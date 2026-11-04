@@ -1,0 +1,456 @@
+/*
+ * skein.h — the C ABI of libskein (DRAFT, 2026-11-04; not implemented).
+ *
+ * libskein builds lazy tensor expressions, collects them into graphs, plans them onto (backend, device) targets and
+ * runs them. Bindings (PHP, Python, Node, Rust) are written against this header; backends against skein_plugin.h.
+ *
+ * Foundational rule: every operation has one defined meaning. Primitives establish the numerical foundation;
+ * composites define new operations through existing ones. Accelerated implementations may change how computation
+ * happens, never what it means.
+ *
+ * Conventions
+ *  - Every function returns sk_status (SK_OK = 0) unless it cannot fail. On failure, sk_last_error() describes it
+ *    (thread-local, valid until the next call on that thread). libskein never aborts the process.
+ *  - Handles are opaque and reference-counted: *_retain / *_release. Functions that hand out a handle hand out a new
+ *    reference the caller owns. Expressions and graphs are immutable and may be shared between threads.
+ *  - Tensors cross the boundary as DLPack (DLManagedTensorVersioned): inputs are borrowed for the duration of the call
+ *    that uses them unless stated otherwise; outputs are handed over (the caller calls the deleter).
+ *  - Strings are UTF-8, NUL-terminated, borrowed unless stated otherwise.
+ *  - Nothing in libskein calls back into a language runtime from a thread the binding did not ask it to run on.
+ */
+#ifndef SKEIN_H
+#define SKEIN_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include "dlpack.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(_WIN32)
+# if defined(SKEIN_BUILDING)
+#  define SK_API __declspec(dllexport)
+# else
+#  define SK_API __declspec(dllimport)
+# endif
+#else
+# define SK_API __attribute__((visibility("default")))
+#endif
+
+#define SKEIN_ABI_VERSION 1     /* incremented on incompatible changes; additions keep it */
+
+/* ===================================================================================================================
+ * Status and errors
+ * =================================================================================================================== */
+
+typedef enum sk_status {
+	SK_OK = 0,
+	SK_E_INVALID_ARGUMENT,   /* malformed call: NULL where a value is required, unknown name, out-of-range enum */
+	SK_E_TYPE,               /* dtype rules: no promotion, wrong dtype for an operation (message names both dtypes and the fix) */
+	SK_E_SHAPE,              /* shape rules: mismatch, rank, bounds exceeded */
+	SK_E_VALUE,              /* a value is out of range (e.g. an int scalar outside the dtype it adopts) */
+	SK_E_UNBOUND,            /* an input has no value */
+	SK_E_UNSUPPORTED,        /* no target can run this (after planning and fallbacks) */
+	SK_E_OUT_OF_MEMORY,      /* host or device memory, after re-planning */
+	SK_E_DOES_NOT_FIT,       /* the plan cannot fit the given devices; sk_last_error() carries the breakdown */
+	SK_E_DEVICE,             /* a device or driver failed */
+	SK_E_BACKEND,            /* a backend reported an error (message includes it) */
+	SK_E_CANCELLED,
+	SK_E_IO,                 /* files: weights, caches, profiles */
+	SK_E_STATE,              /* a call made in the wrong state (e.g. results of an unfinished job) */
+	SK_E_INTERNAL
+} sk_status;
+
+typedef struct sk_error {
+	sk_status status;
+	const char *message;     /* human-readable, includes the fix where one is known */
+	const char *op;          /* operation involved, or NULL */
+	const char *file;        /* call site in the binding's language (see sk_set_call_site), or NULL */
+	int32_t line;
+} sk_error;
+
+SK_API const sk_error *sk_last_error(void);        /* never NULL; status SK_OK if there was no error */
+/* Error ownership:
+ *  - a failing synchronous call populates sk_last_error() on the calling thread;
+ *  - an asynchronous failure (a backend worker, a callback) is stored IN THE JOB, independent of any thread's state;
+ *    sk_job_error() returns it at any time, from any thread, as often as needed; when sk_job_poll/wait/results report
+ *    the failure, they also copy it into the calling thread's sk_last_error() for convenience. */
+SK_API uint32_t sk_abi_version(void);
+SK_API const char *sk_version(void);                /* e.g. "0.1.0" */
+
+/* ===================================================================================================================
+ * Element types (the order and names of ext-buffers' DType; DLPack mapping available)
+ * =================================================================================================================== */
+
+typedef enum sk_dtype {
+	SK_DTYPE_UNKNOWN = -1,
+	SK_BOOL = 0,
+	SK_INT2, SK_INT4, SK_INT8, SK_INT16, SK_INT32, SK_INT64,
+	SK_UINT2, SK_UINT4, SK_UINT8, SK_UINT16, SK_UINT32, SK_UINT64,
+	SK_FLOAT16, SK_FLOAT32, SK_FLOAT64, SK_BFLOAT16,
+	SK_FLOAT8_E3M4, SK_FLOAT8_E4M3, SK_FLOAT8_E4M3B11FNUZ, SK_FLOAT8_E4M3FN, SK_FLOAT8_E4M3FNUZ,
+	SK_FLOAT8_E5M2, SK_FLOAT8_E5M2FNUZ, SK_FLOAT8_E8M0FNU,
+	SK_FLOAT6_E2M3FN, SK_FLOAT6_E3M2FN, SK_FLOAT4_E2M1FN,
+	SK_COMPLEX32, SK_COMPLEX64, SK_COMPLEX128, SK_BCOMPLEX32,
+	SK_DTYPE_COUNT
+} sk_dtype;
+
+SK_API const char *sk_dtype_name(sk_dtype t);                       /* "float8_e4m3fn" */
+SK_API sk_status sk_dtype_from_dlpack(DLDataType d, sk_dtype *out);
+SK_API sk_status sk_dtype_to_dlpack(sk_dtype t, DLDataType *out);
+SK_API sk_status sk_dtype_promote(sk_dtype a, sk_dtype b, sk_dtype *out);   /* the library's promotion table */
+
+/* ===================================================================================================================
+ * Context: allocator, plugins, caches, profile, hints
+ * =================================================================================================================== */
+
+typedef struct sk_context sk_context;
+
+typedef enum sk_hint_level { SK_HINT_INFO, SK_HINT_HINT, SK_HINT_WARNING } sk_hint_level;
+
+/* Called on the thread that made the call producing the hint (never on a backend thread). The binding maps it:
+ * PHP: SK_HINT_WARNING → E_WARNING once per call site; SK_HINT_HINT → stderr when it is a terminal. */
+typedef void (*sk_hint_fn)(void *user_data, sk_hint_level level, const char *code, const char *message,
+                           const char *file, int32_t line);
+
+/* Optional host allocator for libskein's own host allocations. MUST be thread-safe (libskein allocates on backend
+ * threads); bindings whose runtime allocator is not thread-safe pass NULL and query sk_memory_stats() instead. */
+typedef struct sk_allocator {
+	void *(*alloc)(void *user_data, size_t size, size_t alignment);
+	void (*free)(void *user_data, void *ptr, size_t size);
+	void *user_data;
+} sk_allocator;
+
+typedef struct sk_context_options {
+	uint32_t struct_size;                 /* sizeof(sk_context_options): lets the struct grow compatibly */
+	const sk_allocator *allocator;        /* NULL: libskein's default */
+	sk_hint_fn hint;                      /* NULL: hints are dropped, warnings remain readable via sk_last_error */
+	void *hint_user_data;
+	const char *const *plugin_paths;      /* NULL-terminated; NULL: built-in search path + SKEIN_PLUGIN_PATH */
+	const char *cache_dir;                /* compiled modules, optimised sessions, converted weights; NULL: platform cache dir */
+	const char *profile_path;             /* device profile; NULL: <cache_dir>/profile.json */
+	const char *const *options;           /* NULL-terminated "key=value" pairs (e.g. "default_backend=onnxruntime") */
+} sk_context_options;
+
+SK_API sk_status sk_context_create(const sk_context_options *options, sk_context **out);
+SK_API void sk_context_retain(sk_context *ctx);
+SK_API void sk_context_release(sk_context *ctx);
+
+/* The binding's current source location, used in errors, hints and plan explanations (cheap; per thread). */
+SK_API void sk_set_call_site(sk_context *ctx, const char *file, int32_t line);
+
+typedef struct sk_memory_stats {
+	uint64_t host_bytes;                  /* host memory libskein holds (excluding mapped files) */
+	uint64_t host_peak_bytes;
+	uint64_t mapped_bytes;                /* memory-mapped weights and caches */
+} sk_memory_stats;
+SK_API void sk_memory_stats_get(sk_context *ctx, sk_memory_stats *out);
+
+/* ===================================================================================================================
+ * Devices and backends
+ * =================================================================================================================== */
+
+typedef struct sk_device_info {
+	const char *name;                     /* "cuda:0", "vulkan:1", "cpu", "spark1/cuda:0" (remote) */
+	const char *backend;                  /* "iree", "onnxruntime", "reference", ... */
+	const char *physical_id;              /* PCI bus id or equivalent; equal for two names on one physical device */
+	int32_t dlpack_device_type;           /* DLDeviceType, or -1 if DLPack has none */
+	int32_t dlpack_device_id;
+	uint64_t memory_bytes;                /* usable, from the profile if available */
+	bool host_accessible;                 /* unified / mapped memory */
+	bool remote;
+} sk_device_info;
+
+SK_API sk_status sk_devices(sk_context *ctx, const sk_device_info **out, size_t *count);   /* valid until the context changes */
+SK_API sk_status sk_backends(sk_context *ctx, const char *const **names, size_t *count);
+
+/* Device profile: measure (quick or thorough) and save; placement reads it. */
+typedef enum sk_profile_mode { SK_PROFILE_QUICK, SK_PROFILE_THOROUGH } sk_profile_mode;
+SK_API sk_status sk_profile_run(sk_context *ctx, sk_profile_mode mode, const char *path_or_null);
+
+/* ===================================================================================================================
+ * Expressions
+ * =================================================================================================================== */
+
+typedef struct sk_expr sk_expr;
+typedef int32_t sk_op_id;                 /* valid within ONE context only: bindings resolve names with sk_op_lookup
+                                             and cache the ids per context; never assume numeric ids are global */
+
+typedef enum sk_effect {
+	SK_EFFECT_PURE = 0,                   /* may be deduplicated, reordered, cached, sent to nodes */
+	SK_EFFECT_RANDOM,                     /* depends on a seed/state; equal only with equal seeds */
+	SK_EFFECT_CALLBACK,                   /* host code; never merged, never leaves the host process */
+	SK_EFFECT_STATEFUL                    /* observable state; ordered */
+} sk_effect;
+
+/* A dimension: known (value >= 0) or symbolic (value < 0, symbol is a 0-d Int64 expression, name optional). */
+typedef struct sk_dim {
+	int64_t value;
+	sk_expr *symbol;                      /* borrowed in results; NULL when known */
+	const char *name;                     /* "batch", "total_sequence_length", or NULL */
+} sk_dim;
+
+/* An operand: an expression, a tensor (becomes a constant; captured by reference) or a weak scalar. */
+typedef enum sk_value_kind { SK_VALUE_EXPR, SK_VALUE_TENSOR, SK_VALUE_INT, SK_VALUE_FLOAT, SK_VALUE_BOOL } sk_value_kind;
+typedef struct sk_value {
+	sk_value_kind kind;
+	union {
+		sk_expr *expr;
+		DLManagedTensorVersioned *tensor; /* retained by the expression via its deleter contract (see sk_constant) */
+		int64_t i;
+		double f;
+		bool b;
+	} u;
+} sk_value;
+
+/* An attribute: the non-tensor arguments of an operation, typed. */
+typedef enum sk_attr_kind {
+	SK_ATTR_INT, SK_ATTR_FLOAT, SK_ATTR_BOOL, SK_ATTR_STRING, SK_ATTR_DTYPE,
+	SK_ATTR_INTS, SK_ATTR_DIMS                /* DIMS: shapes that may contain symbolic dimensions */
+} sk_attr_kind;
+typedef struct sk_attr {
+	const char *name;
+	sk_attr_kind kind;
+	union {
+		int64_t i; double f; bool b; const char *s; sk_dtype dtype;
+		struct { const int64_t *data; size_t count; } ints;
+		struct { const sk_dim *data; size_t count; } dims;
+	} u;
+} sk_attr;
+
+/* Placeholders. ndim < 0: unknown rank. dims may be NULL when ndim <= 0. */
+SK_API sk_status sk_input(sk_context *ctx, const char *name, sk_dtype dtype, int32_t ndim, const sk_dim *dims, sk_expr **out);
+
+/* A tensor as a constant expression. The expression holds the tensor until released; read-only tensors may be folded,
+ * uploaded once and cached; writable ones are re-read on every run (see buffer versioning in the plan). */
+SK_API sk_status sk_constant(sk_context *ctx, DLManagedTensorVersioned *tensor, sk_expr **out);
+
+SK_API sk_status sk_op_lookup(sk_context *ctx, const char *name, sk_op_id *out);   /* "matmul", "attention", "topk" */
+
+/* Apply an operation. Most operations have one output; some (topk) have several: out has room for `nout` and
+ * receives exactly the operation's output count (query it with sk_op_describe). Inference runs immediately:
+ * dtype/shape errors are reported here, with the call site. Composites are created as composite nodes (their
+ * decomposition is applied lazily by targets that don't claim them). */
+SK_API sk_status sk_apply(sk_context *ctx, sk_op_id op, const sk_value *operands, size_t noperands,
+                          const sk_attr *attrs, size_t nattrs, sk_expr **out, size_t nout);
+
+SK_API void sk_expr_retain(sk_expr *e);
+SK_API void sk_expr_release(sk_expr *e);
+
+typedef struct sk_expr_info {
+	sk_op_id op;                          /* includes the pseudo-ops "input", "constant", "dim", "callback", "output" */
+	const char *op_name;
+	const char *name;                     /* inputs: their name; others NULL */
+	sk_dtype dtype;                       /* SK_DTYPE_UNKNOWN for an untyped placeholder */
+	int32_t ndim;                         /* -1 unknown rank */
+	const sk_dim *dims;                   /* ndim entries; valid while the expression lives */
+	size_t noperands;
+	size_t nattrs;
+	sk_effect effect;
+	uint64_t structural_hash;             /* equal structure ⇒ equal hash (hash-consing, plan caches) */
+} sk_expr_info;
+
+SK_API sk_status sk_expr_get_info(const sk_expr *e, sk_expr_info *out);
+SK_API sk_status sk_expr_operand(const sk_expr *e, size_t index, sk_value *out);       /* borrowed */
+SK_API sk_status sk_expr_attr(const sk_expr *e, size_t index, sk_attr *out);           /* borrowed */
+
+/* Substitute placeholders by name (values: expressions, tensors or scalars). Returns a new expression. */
+typedef struct sk_binding { const char *name; sk_value value; } sk_binding;
+SK_API sk_status sk_expr_with_inputs(const sk_expr *e, const sk_binding *bindings, size_t n, sk_expr **out);
+
+/* ---- host callbacks: run binding code on real data inside a graph ----
+ * fn runs on the binding's thread only, when the binding pumps the job (sk_job_poll). Inputs are read-only tensors
+ * (borrowed for the call); the callback returns its outputs as DLPack tensors (handed over). Never sent to a node. */
+typedef sk_status (*sk_callback_fn)(void *user_data, const DLManagedTensorVersioned *const *inputs, size_t ninputs,
+                                    DLManagedTensorVersioned **outputs, size_t noutputs);
+typedef struct sk_callback_def {
+	sk_callback_fn fn;
+	void *user_data;
+	void (*free_user_data)(void *user_data);   /* called when the last node using it is released */
+	size_t noutputs;
+	const sk_dtype *output_dtypes;              /* noutputs entries; SK_DTYPE_UNKNOWN = same as the first operand */
+	const int32_t *output_ndims;                /* noutputs entries; -1 = same as the first operand */
+	const sk_dim *const *output_dims;
+} sk_callback_def;
+SK_API sk_status sk_callback(sk_context *ctx, const sk_callback_def *def, const sk_value *operands, size_t n,
+                             sk_expr **out, size_t nout);
+
+/* ===================================================================================================================
+ * Operation registry (the schema that bindings are generated from; also queryable at run time)
+ * =================================================================================================================== */
+
+typedef enum sk_op_kind { SK_OP_PRIMITIVE, SK_OP_COMPOSITE, SK_OP_PSEUDO } sk_op_kind;
+
+typedef struct sk_param_schema {
+	const char *name;
+	const char *doc;
+	bool optional;
+	bool variadic;                        /* e.g. concat's list of tensors */
+	const char *dtype_constraint;         /* e.g. "float|complex", "integer", "any" */
+	int32_t min_rank, max_rank;           /* -1 = unconstrained */
+} sk_param_schema;
+
+typedef struct sk_attr_schema {
+	const char *name;
+	const char *doc;
+	sk_attr_kind kind;
+	bool has_default;
+	sk_attr default_value;
+} sk_attr_schema;
+
+typedef struct sk_op_schema {
+	sk_op_id id;
+	const char *name;                     /* "attention" */
+	const char *doc;                      /* summary + examples (Markdown) */
+	sk_op_kind kind;
+	sk_effect effect;
+	size_t noperands; const sk_param_schema *operands;
+	size_t nattrs;    const sk_attr_schema *attrs;
+	size_t noutputs;  const char *const *output_names;
+	const char *numerical_contract;       /* "exact" or tolerances per dtype class, machine-readable (see docs) */
+	bool deterministic;
+	const char *onnx;                     /* mapping summary, e.g. "MatMul" or "function: com.example.Attention" */
+	const char *stablehlo;
+	const char *since;                    /* library version that added it */
+} sk_op_schema;
+
+SK_API sk_status sk_op_count(sk_context *ctx, size_t *out);
+SK_API sk_status sk_op_describe(sk_context *ctx, sk_op_id op, const sk_op_schema **out);   /* valid for the context's life */
+
+/* Composites registered at run time: from a graph file shipped with libskein or a plugin, or defined by a binding
+ * (decompose builds the decomposition with this API on the calling thread; it runs at most once per distinct
+ * structure and must be deterministic). */
+typedef sk_status (*sk_decompose_fn)(void *user_data, sk_context *ctx, const sk_expr *const *operands, size_t noperands,
+                                     const sk_attr *attrs, size_t nattrs, sk_expr **outputs, size_t noutputs);
+typedef struct sk_composite_def {
+	const sk_op_schema *schema;           /* kind must be SK_OP_COMPOSITE */
+	sk_decompose_fn decompose;            /* the canonical decomposition: the definition */
+	void *user_data;
+	void (*free_user_data)(void *user_data);
+} sk_composite_def;
+SK_API sk_status sk_composite_register(sk_context *ctx, const sk_composite_def *def, sk_op_id *out);
+SK_API sk_status sk_composite_load_file(sk_context *ctx, const char *path);              /* graph-file composites */
+
+/* ===================================================================================================================
+ * Graphs
+ * =================================================================================================================== */
+
+typedef struct sk_graph sk_graph;
+
+typedef struct sk_named_expr { const char *name; sk_expr *expr; } sk_named_expr;
+
+/* Inputs are discovered by walking the outputs (deterministic order) unless `inputs` lists them explicitly. Two
+ * distinct inputs with one name are an error. Outputs may be constants (a weights file is a graph without inputs). */
+SK_API sk_status sk_graph_create(sk_context *ctx, const sk_named_expr *outputs, size_t noutputs,
+                                 sk_expr *const *inputs, size_t ninputs, sk_graph **out);
+SK_API void sk_graph_retain(sk_graph *g);
+SK_API void sk_graph_release(sk_graph *g);
+
+SK_API sk_status sk_graph_inputs(const sk_graph *g, const sk_named_expr **out, size_t *count);    /* borrowed */
+SK_API sk_status sk_graph_outputs(const sk_graph *g, const sk_named_expr **out, size_t *count);   /* borrowed */
+SK_API sk_status sk_graph_metadata(const sk_graph *g, const char *const **kv, size_t *count);      /* "key=value" */
+
+/* A model used as a function inside another graph: like with_inputs, but keeps a call boundary (the unit of
+ * residency, result caching and explanations). */
+SK_API sk_status sk_graph_call(const sk_graph *g, const sk_binding *inputs, size_t ninputs, sk_named_expr **outputs, size_t *noutputs);
+
+SK_API sk_status sk_graph_with_inputs(const sk_graph *g, const sk_binding *bindings, size_t n, sk_graph **out);
+
+/* Bounds on named symbolic dimensions: min/typical/max (typical guides optimisation, max sizes memory). */
+typedef struct sk_dim_bound { const char *name; int64_t min, typical, max; } sk_dim_bound;
+SK_API sk_status sk_graph_with_dimensions(const sk_graph *g, const sk_dim_bound *bounds, size_t n, sk_graph **out);
+
+/* Execution target selection. devices: "name" or "name=20G" (memory cap); placement: "auto" | "pipeline" |
+ * "replicate" | "adaptive"; options: backend-specific "key=value". All optional. */
+typedef struct sk_backend_spec {
+	uint32_t struct_size;
+	const char *backend;                  /* NULL: automatic (input devices, then default, then priority) */
+	const char *const *devices; size_t ndevices;
+	const char *placement;
+	const char *const *options; size_t noptions;
+} sk_backend_spec;
+SK_API sk_status sk_graph_with_backend(const sk_graph *g, const sk_backend_spec *spec, sk_graph **out);
+
+/* The plan before running, as JSON: a diagnostic and introspection document, not something to manipulate.
+ * Top level: {"schema_version": N, "devices": [...], "chunks": [...], "transfers": [...], "estimates": {...},
+ * "alternatives": [...], "changes": [...]} — chunk → (backend, device), memory per device, transfers, rejected
+ * alternatives with reasons, adaptive changes with reasons. "schema_version" is independent of SKEIN_ABI_VERSION and
+ * documented with a JSON Schema; every quantity states its provenance explicitly ("estimated" | "measured" |
+ * "profile"), never left to inference. Handed over; free with sk_free_string. */
+SK_API sk_status sk_graph_plan(sk_graph *g, char **json_out);
+SK_API void sk_free_string(char *s);
+
+/* ONNX import/export (the importer lives in libskein). */
+SK_API sk_status sk_onnx_load(sk_context *ctx, const char *path, const sk_backend_spec *spec_or_null, sk_graph **out);
+SK_API sk_status sk_onnx_save(const sk_graph *g, const char *path);
+
+/* ===================================================================================================================
+ * Running: jobs
+ * =================================================================================================================== */
+
+typedef struct sk_job sk_job;
+
+/* Something a binding can wait on: a file descriptor (POSIX: eventfd or pipe read end) or a Windows socket. It becomes
+ * readable when the job needs attention (finished, failed, or has host work such as a callback). */
+typedef struct sk_waitable { int64_t handle; int32_t kind; } sk_waitable;   /* kind: 0 POSIX fd, 1 Windows SOCKET */
+
+typedef struct sk_run_options {
+	uint32_t struct_size;
+	const char *const *outputs; size_t noutputs;          /* names to compute; none = all, in declared order */
+	DLManagedTensorVersioned *const *into; size_t ninto;  /* optional destinations (borrowed, writable), parallel to
+	                                                         outputs: results are written there (computeInto); a
+	                                                         destination may alias an input (in-place update) */
+	int64_t async_min_ns;                                 /* run synchronously below this estimated duration; <0 default */
+} sk_run_options;
+
+/* Start a computation. Always yields a job; inputs (tensors) are borrowed until the job finishes.
+ * Synchronous fast path — a latency optimisation, never a guarantee: sk_run may finish the job before returning only
+ * if (a) the plan is already compiled and its data resident (no compilation, no migration, no transfers of note) and
+ * (b) the MEASURED execution time on its targets is below the threshold (async_min_ns; per-target defaults: CPU work
+ * favours synchronous completion, GPU submission favours returning at once so device work overlaps the caller, remote
+ * nodes never run synchronously). Compilation, data migration and first runs always happen inside the job, so a
+ * binding's waiter (e.g. a PHP fiber) sees them. Preparation (resolving the cached plan and bindings) is the only
+ * work sk_run always does on the calling thread. */
+SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const sk_run_options *opts, sk_job **out);
+
+typedef enum sk_job_state { SK_JOB_RUNNING, SK_JOB_NEEDS_HOST, SK_JOB_DONE, SK_JOB_FAILED, SK_JOB_CANCELLED } sk_job_state;
+
+SK_API sk_status sk_job_waitable(sk_job *job, sk_waitable *out);
+/* Pump: on the binding's thread, run pending host work (callbacks), drain the waitable, return the state. Never blocks. */
+SK_API sk_status sk_job_poll(sk_job *job, sk_job_state *state);
+/* Block until done (pumping host work); timeout_ns < 0 = forever. */
+SK_API sk_status sk_job_wait(sk_job *job, int64_t timeout_ns, sk_job_state *state);
+/* Results after SK_JOB_DONE, in requested order (handed over). Not used for outputs written `into`. */
+SK_API sk_status sk_job_results(sk_job *job, DLManagedTensorVersioned **out, size_t n);
+/* The job's failure (status SK_E_*, message, op, call site of the sk_run that started it). SK_OK while running or
+ * after success. Strings stay valid until the job is released. */
+SK_API sk_status sk_job_error(const sk_job *job, sk_error *out);
+/* Best effort; the job still finishes (state CANCELLED) and must still be released. */
+SK_API void sk_job_cancel(sk_job *job);
+/* Releasing an unfinished job cancels it if its results are unobservable (no `into`), else lets it finish; libskein
+ * keeps everything the job touches alive until the backend has completed. */
+SK_API void sk_job_release(sk_job *job);
+
+/* Convenience: run and wait (pumping host work on this thread). */
+SK_API sk_status sk_run_sync(sk_graph *g, const sk_binding *inputs, size_t ninputs, const sk_run_options *opts,
+                             DLManagedTensorVersioned **results, size_t nresults);
+
+/* Process lifecycle helpers for bindings: cancel and wait for everything (request end, shutdown); mark all jobs
+ * invalid in a forked child. */
+SK_API void sk_context_quiesce(sk_context *ctx);
+SK_API void sk_context_after_fork_child(sk_context *ctx);
+
+/* ===================================================================================================================
+ * Compute nodes (remote devices)
+ * =================================================================================================================== */
+
+SK_API sk_status sk_node_register(sk_context *ctx, const char *address, const char *token, const char *const *options);
+SK_API sk_status sk_node_unregister(sk_context *ctx, const char *address);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* SKEIN_H */
