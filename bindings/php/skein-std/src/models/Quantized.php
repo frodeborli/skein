@@ -4,7 +4,7 @@ namespace Skein\models;
 use Buffers\{Buffer, DType, Tensor};
 use Skein\Expression;
 use Skein\safetensors\Weights;
-use function Skein\{cast, matmul_nbits, repack_zero_points};
+use function Skein\{cast, matmul_nbits, matmul_nbits_swiglu, repack_zero_points};
 
 /**
  * Linear layers whose weights are stored block-quantised. Recognised layouts:
@@ -47,6 +47,20 @@ final class Quantized
             ? $w->derived("$name.weight_zero_point", 'nbits-zeros', intdiv($n * $nb, 2), fn() => repack_zero_points($w->get("$name.weight_zero_point"), $n, $nb)->buffer)->view(DType::UInt4, [$n, $nb])
             : null;
         return self::$cache[$key] = [$b, $w->converted("$name.weight_scale", $dtype), $zeros, $n, $k, $block];
+    }
+
+    /** silu(x Wg^T) * (x Wu^T) for the quantised weights $gate and $up as one composite (matmul_nbits_swiglu); null when they are not two 4-bit weights of the same shape and block */
+    public static function swiglu(Weights $w, string $gate, string $up, Tensor|Expression $x, DType $dtype): ?Expression
+    {
+        if (!self::isQuantized($w, $gate) || !self::isQuantized($w, $up)) {
+            return null;
+        }
+        $g = self::operands($w, $gate, $dtype);
+        $u = self::operands($w, $up, $dtype);
+        if ([$g[3], $g[4], $g[5]] !== [$u[3], $u[4], $u[5]] || ($g[2] === null) !== ($u[2] === null)) {
+            return null;
+        }
+        return matmul_nbits_swiglu($x, array_slice($g, 0, 3), array_slice($u, 0, 3), $g[3], $g[4], $g[5]);
     }
 
     public static function linear(Weights $w, string $name, Tensor|Expression $x, DType $dtype): Expression

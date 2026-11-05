@@ -4,7 +4,7 @@ namespace Skein\models;
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Graph, Input};
 use Skein\safetensors\Weights;
-use function Skein\{cast, matmul, permute_dims, take, reshape};
+use function Skein\{cast, matmul, permute_dims, take, reshape, silu};
 
 /**
  * A decoder-only language model built by hand from its weights: the base of the architectures in this package. A model is a recipe: `step()` returns a Graph that runs ONE token through
@@ -90,6 +90,14 @@ abstract class CausalLM
     }
 
     /** x @ W^T for a weight W of shape [out, in] (a dense weight, or a quantised one: see QuantizedLinear) */
+    /** the SwiGLU MLP under $p (gate_proj, up_proj, down_proj): down(silu(gate(x)) * up(x)); 4-bit gate and up weights as one composite */
+    protected function mlp(Tensor|Expression $x, string $p): Expression
+    {
+        $h = Quantized::swiglu($this->weights, $this->prefix . $p . 'gate_proj', $this->prefix . $p . 'up_proj', $x, $this->dtype)
+            ?? silu($this->linear($x, $p . 'gate_proj')) * $this->linear($x, $p . 'up_proj');
+        return $this->linear($h, $p . 'down_proj');
+    }
+
     protected function linear(Tensor|Expression $x, string $name): Expression
     {
         if ($this->weights->has($this->prefix . $name . '.weight')) {

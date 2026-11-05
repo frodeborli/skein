@@ -238,7 +238,7 @@ final class Qwen3_5 extends CausalLM
             $x = $r + $mix;
             $r = $x;
             $n = $this->norm($x, "layers.$l.post_attention_layernorm.weight");
-            $x = $r + $this->linear(silu($this->linear($n, "layers.$l.mlp.gate_proj")) * $this->linear($n, "layers.$l.mlp.up_proj"), "layers.$l.mlp.down_proj");
+            $x = $r + $this->mlp($n, "layers.$l.mlp.");
         }
         $hidden = $this->norm($x, 'norm.weight');                                                 // [1, T, H]: the input of the head, and of the MTP layer
         // the greedy token: topk(.., 1) is argmax with the same ties (the lower index wins), and a fast kernel (onnxruntime's TopK) where argmax's reductions over the vocabulary are slow
@@ -282,7 +282,7 @@ final class Qwen3_5 extends CausalLM
             $out['out.v.mtp'] = $new['v.mtp'];
             $x = $r + $mix;
             $nn = $this->norm($x, 'mtp.layers.0.post_attention_layernorm.weight');
-            $x = $x + $this->linear(silu($this->linear($nn, 'mtp.layers.0.mlp.gate_proj')) * $this->linear($nn, 'mtp.layers.0.mlp.up_proj'), 'mtp.layers.0.mlp.down_proj');
+            $x = $x + $this->mlp($nn, 'mtp.layers.0.mlp.');
             $y = $this->norm($x, 'mtp.norm.weight');
             $this->prefix = $saved;
             return $y;
@@ -340,7 +340,7 @@ final class Qwen3_5 extends CausalLM
                 $out["out.$name"] = $e;
             }
             [$n, $x] = $this->addNorm($x, $mix, "layers.$l.post_attention_layernorm.weight");
-            $pending = $this->linear(silu($this->linear($n, "layers.$l.mlp.gate_proj")) * $this->linear($n, "layers.$l.mlp.up_proj"), "layers.$l.mlp.down_proj");
+            $pending = $this->mlp($n, "layers.$l.mlp.");
         }
         if (!$head) {
             return new Graph($out);

@@ -40,6 +40,39 @@ function matmul_nbits_decomposed(array $ops, array $attrs): array
     return [matmul($x, permute_dims($w, [1, 0]))];
 }
 
+/**
+ * The gate and up projections of a SwiGLU MLP with block-quantised weights: silu(x Wg^T) * (x Wu^T), [.., N]. $gate and $up: [B, scales, zero points or null] of two weights of the
+ * same shape (the operands of matmul_nbits()). A named composite ("matmul_nbits_swiglu"): the onnxruntime backend runs one CUDA kernel for a single row of Float16 (a decode step:
+ * both products with MatMulNBits's arithmetic, then silu and the product rounded as the unfused graph rounds them), and MatMulNBits twice otherwise; every other backend runs the
+ * decomposition.
+ */
+function matmul_nbits_swiglu(Tensor|Expression $x, array $gate, array $up, int $n, int $k, int $blockSize = 32): Expression
+{
+    if ((($gate[2] ?? null) === null) !== (($up[2] ?? null) === null)) {
+        throw new \InvalidArgumentException('matmul_nbits_swiglu: zero points for both projections or for neither');
+    }
+    $shape = array_map(fn($d) => is_int($d) ? $d : null, $x->shape->toArray());
+    $shape[count($shape) - 1] = $n;
+    $operands = [$x];
+    foreach ([$gate, $up] as $p) {
+        array_push($operands, $p[0], $p[1]);
+        if (($p[2] ?? null) !== null) {
+            $operands[] = $p[2];
+        }
+    }
+    return composite('matmul_nbits_swiglu', $operands, ['N' => $n, 'K' => $k, 'bits' => 4, 'block_size' => $blockSize, 'zero_points' => ($gate[2] ?? null) !== null],
+        [[$x->dtype ?? DType::Float32, $shape]], 'Skein\\matmul_nbits_swiglu_decomposed', ['onnxruntime'])[0];
+}
+
+/** the decomposition of matmul_nbits_swiglu(): silu of the one product times the other */
+function matmul_nbits_swiglu_decomposed(array $ops, array $attrs): array
+{
+    $x = array_shift($ops);
+    $per = $attrs['zero_points'] ? 3 : 2;
+    [$g, $u] = [array_slice($ops, 0, $per), array_slice($ops, $per, $per)];
+    return [silu(matmul_nbits_decomposed([$x, ...$g], $attrs)[0]) * matmul_nbits_decomposed([$x, ...$u], $attrs)[0]];
+}
+
 /** the dense weight [N, K] of a block-quantised one (see the operands above), in $dtype */
 function dequantize_nbits(Tensor|Expression $b, Tensor|Expression $scales, Tensor|Expression|null $zeros, int $n, int $k, int $blockSize, DType $dtype = DType::Float32): Expression
 {

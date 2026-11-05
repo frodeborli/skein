@@ -3,7 +3,7 @@ namespace Skein\models;
 
 use Buffers\DType;
 use Skein\{Graph, Input};
-use function Skein\{apply_rope, argmax, attention_kv, cast, iota, less, permute_dims, reshape, rms_norm, rope_cos_sin, rope_inv_freq, silu, take, topk};
+use function Skein\{apply_rope, argmax, attention_kv, cast, iota, less, permute_dims, reshape, rms_norm, rope_cos_sin, rope_inv_freq, take, topk};
 
 /**
  * The Llama family: RMSNorm, rotary embeddings, grouped-query attention, a gated SiLU MLP (Llama 2/3, SmolLM2, Mistral, Qwen2/3 without the biases and the QK norm...). Weights as in
@@ -91,7 +91,7 @@ class Llama extends CausalLM
             $x = $r + $this->linear($a, $p . 'self_attn.o_proj');
             $r = $x;
             $n = rms_norm($x, $this->w($p . 'post_attention_layernorm.weight'), $eps, castBeforeScale: true);
-            $x = $r + $this->linear(silu($this->linear($n, $p . 'mlp.gate_proj')) * $this->linear($n, $p . 'mlp.up_proj'), $p . 'mlp.down_proj');
+            $x = $r + $this->mlp($n, $p . 'mlp.');
         }
         if (!$head) {
             return new Graph($out);

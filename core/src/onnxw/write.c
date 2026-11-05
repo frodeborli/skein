@@ -36,6 +36,7 @@ static bool is_int(int dt) { return ow_onnx_type(dt) && !is_float(dt) && dt != S
 
 /* the dtype that arithmetic on `dt` runs in; -1 where it is not translated */
 static _Thread_local bool g_half_native;   /* set by ow_translate for the duration of a translation */
+static _Thread_local bool g_cuda_kernels;  /* the same: the plugin's CUDA-only operators can be used */
 
 static int wk(int dt)
 {
@@ -73,6 +74,7 @@ typedef struct {
 	char *err; size_t errlen;
 	bool failed;
 	char ***extout; uint32_t *extn;       /* per slot of an ONNX node: the names of its results */
+	const bool *defined;                  /* per slot: a step of this translation (else an input or initializer of the model) */
 	const char *vi_name[256]; int32_t vi_step[256]; uint32_t nvi;     /* results of passed-through nodes, with their types, as value_info (an importer needs them for operators it cannot type) */
 	const char *domain[8]; int64_t domain_version[8]; uint32_t ndomains;   /* the operator sets that the passed-through nodes need */
 	struct { int32_t src; int64_t k, axis, largest; const char *values, *indices; } topk[16]; uint32_t ntopk;   /* TopK nodes made: topk_values and topk_indices share one */
@@ -503,40 +505,124 @@ static void add_domain(T *c, const char *domain, int64_t version)
 	if (c->ndomains < 8) { c->domain[c->ndomains] = own(c, domain); c->domain_version[c->ndomains++] = version; }
 }
 
+/* com.microsoft MatMulNBits of A and the 4-bit weight b (UInt4 [N, K], given to it as bytes [N, K/block, block/2]) with its scales and zero points (NULL: none) */
+static const char *mnb(T *c, const sk_step *attrs, const char *a, V b, const char *scales, const char *zeros)
+{
+	int64_t kk = cattr_int(attrs, "K", 0), nn = cattr_int(attrs, "N", 0), bsz = cattr_int(attrs, "block_size", 32);
+	int64_t bdims[3] = { nn, bsz ? kk / bsz : 0, bsz / 2 };
+	const char *in[4] = { a, n2(c, "Reshape", b.name, k_i64s(c, bdims, 3)), scales, zeros };
+	A at[4] = { AI("K", kk), AI("N", nn), AI("bits", cattr_int(attrs, "bits", 4)), AI("block_size", bsz) };
+	const char *out = node_domain(c, "MatMulNBits", "com.microsoft", zeros ? 4 : 3, in, at, 4);
+
+	add_domain(c, "com.microsoft", 1);
+	return out;
+}
+
+/* can the matmul_nbits step s be skein.MatMulNBitsM1F16: one row of Float16, the plugin's CUDA kernels, a block of 32, 64 or 128, N a multiple of 8 (where
+ * MatMulNBits runs its kernel for one row, whose arithmetic the plugin's repeats) */
+static bool mnb_m1_ok(T *c, const sk_step *s)
+{
+	const sk_step *xs = &c->p->steps[s->operands[0]];
+	int64_t kk = cattr_int(s, "K", 0), nn = cattr_int(s, "N", 0), bsz = cattr_int(s, "block_size", 32), rows = 1;
+
+	for (int a = 0; a + 1 < xs->ndim; a++) rows = xs->dims[a] > 0 && rows > 0 ? rows * xs->dims[a] : -1;
+	return g_cuda_kernels && xs->dtype == SK_FLOAT16 && rows == 1 && nn > 0 && nn % 8 == 0 && kk % 8 == 0 && (bsz == 32 || bsz == 64 || bsz == 128) && kk / bsz <= 512;
+}
+
+/* the composite's one result is the tensor `name` */
+static void ext1(T *c, int slot, const char *name)
+{
+	c->extout[slot] = safe_emalloc(1, sizeof(char *), 0);
+	c->extn[slot] = 1;
+	c->extout[slot][0] = (char *)name;
+	c->val[slot] = mk("", SK_FLOAT32);
+}
+
 /* the named composites of buffers-std that have a kernel in ONNX Runtime */
 static bool tr_composite(T *c, int slot, const sk_step *s, const char *name, const sk_step *attrs)
 {
 	if (!strcmp(name, "matmul_nbits")) {
 		/* operands: A [.., K], B uint8 [N, K/block, block/2], scales [N, K/block], zero points uint8 [N, ceil(K/block/2)] (optional). com.microsoft MatMulNBits */
-		const char *in[4];
-		A at[4];
-		uint32_t nin = s->noperands;
-		V a = OPV(0), sc = OPV(2);
+		if (s->noperands < 3 || s->noperands > 4) { fail(c, "matmul_nbits takes 3 or 4 operands"); return false; }
+		if (!is_packed4(c->p->steps[s->operands[1]].dtype) || (s->noperands == 4 && !is_packed4(c->p->steps[s->operands[3]].dtype))) { fail(c, "matmul_nbits: the weights and the zero points must be UInt4 tensors"); return false; }
+		if (c->extout[slot]) return true;   /* made with an earlier matmul_nbits of the same x (below) */
+		if (mnb_m1_ok(c, s)) {
+			/* one row of Float16 where the plugin has its CUDA kernels: skein.MatMulNBitsM1F16, MatMulNBits bit for bit, for this product and the later ones
+			 * of this translation that multiply the same x by another weight (two to four in one launch) */
+			int32_t sl[4] = { slot };
+			uint32_t np = 1, ni = 1;
+			int64_t ns[4] = { cattr_int(attrs, "N", 0) }, bdims[3];
+			const char *in[13], *outs[4];
+			A at[3];
 
-		if (nin < 3 || nin > 4) { fail(c, "matmul_nbits takes 3 or 4 operands"); return false; }
-		int64_t kk = cattr_int(attrs, "K", 0), nn = cattr_int(attrs, "N", 0), bsz = cattr_int(attrs, "block_size", 32);
-		int64_t bdims[3] = { nn, bsz ? kk / bsz : 0, bsz / 2 };
+			for (uint32_t j = (uint32_t)slot + 1; j < c->p->nsteps && np < 4; j++) {
+				const sk_step *t = &c->p->steps[j];
+				ow_node nd;
+				bool ok = c->defined[j] && t->kind == SK_STEP_OP && t->op == SKOP_EXTERNAL && t->name && !strcmp(t->name, "matmul_nbits") && !ow_node_of(t, &nd) && !c->extout[j]
+					&& t->noperands == s->noperands && t->operands[0] == s->operands[0] && cattr_int(t, "K", 0) == cattr_int(attrs, "K", 0)
+					&& cattr_int(t, "block_size", 32) == cattr_int(attrs, "block_size", 32) && mnb_m1_ok(c, t);
 
-		if (!is_packed4(c->p->steps[s->operands[1]].dtype) || (nin == 4 && !is_packed4(c->p->steps[s->operands[3]].dtype))) { fail(c, "matmul_nbits: the weights and the zero points must be UInt4 tensors"); return false; }
-		in[0] = a.name;
-		in[1] = n2(c, "Reshape", OPV(1).name, k_i64s(c, bdims, 3));   /* [N, K/block, block/2] bytes */
-		in[2] = sc.name;
-		in[3] = nin == 4 ? OPV(3).name : "";
-		at[0] = AI("K", kk);
-		at[1] = AI("N", nn);
-		at[2] = AI("bits", cattr_int(attrs, "bits", 4));
-		at[3] = AI("block_size", bsz);
-		{
-			const char *out = node_domain(c, "MatMulNBits", "com.microsoft", nin, in, at, 4);
-			bool known = false;
+				for (uint32_t q = 1; ok && q < t->noperands; q++) ok = !c->defined[t->operands[q]];   /* the weights are inputs or initializers: there already */
+				if (ok) { sl[np] = (int32_t)j; ns[np++] = cattr_int(t, "N", 0); }
+			}
+			if (np == 1) goto plain;   /* alone, MatMulNBits's own launch is as fast (the kernel's gain is the launches it saves) */
+			in[0] = OPV(0).name;
+			for (uint32_t q = 0; q < np; q++) {
+				const sk_step *t = &c->p->steps[sl[q]];
+				int64_t bsz = cattr_int(t, "block_size", 32);
 
-			c->extout[slot] = safe_emalloc(1, sizeof(char *), 0);
-			c->extn[slot] = 1;
-			c->extout[slot][0] = (char *)out;
-			for (uint32_t i = 0; i < c->ndomains; i++) if (!strcmp(c->domain[i], "com.microsoft")) known = true;
-			if (!known && c->ndomains < 8) { c->domain[c->ndomains] = own(c, "com.microsoft"); c->domain_version[c->ndomains++] = 1; }
+				bdims[0] = ns[q]; bdims[1] = cattr_int(t, "K", 0) / bsz; bdims[2] = bsz / 2;
+				in[ni++] = n2(c, "Reshape", c->val[t->operands[1]].name, k_i64s(c, bdims, 3));
+				in[ni++] = c->val[t->operands[2]].name;
+				in[ni++] = t->noperands == 4 ? c->val[t->operands[3]].name : "";
+			}
+			at[0] = AI("K", cattr_int(attrs, "K", 0));
+			at[1] = AI("block_size", cattr_int(attrs, "block_size", 32));
+			at[2] = AINTS("Ns", ns, np);
+			node_domain_n(c, "MatMulNBitsM1F16", "skein", ni, in, at, 3, np, outs);
+			add_domain(c, "skein", 1);
+			for (uint32_t q = 0; q < np; q++) ext1(c, sl[q], outs[q]);
+			return true;
 		}
-		c->val[slot] = mk("", SK_FLOAT32);
+	plain:
+		ext1(c, slot, mnb(c, attrs, OPV(0).name, OPV(1), OPV(2).name, s->noperands == 4 ? OPV(3).name : NULL));
+		return true;
+	}
+	if (!strcmp(name, "matmul_nbits_swiglu")) {
+		/* operands: x [.., K], then B, scales (and zero points) of the gate projection, then those of the up projection (the operands of matmul_nbits): silu(gate) * up.
+		 * One row of Float16 where the plugin has its CUDA kernels: skein.MatMulNBitsSwiGLUF16 of the plugin (one kernel, MatMulNBits's arithmetic); else two MatMulNBits and silu(g) * u as the
+		 * decomposition's primitives translate */
+		const sk_step *xs = &c->p->steps[s->operands[0]];
+		bool zp = s->noperands == 7;
+		uint32_t u0 = zp ? 4 : 3;
+		int64_t kk = cattr_int(attrs, "K", 0), nn = cattr_int(attrs, "N", 0), bsz = cattr_int(attrs, "block_size", 32), rows = 1;
+		int xdt = xs->dtype;
+
+		if (s->noperands != 5 && s->noperands != 7) { fail(c, "matmul_nbits_swiglu takes 5 or 7 operands"); return false; }
+		for (uint32_t j = 1; j < s->noperands; j++) {
+			if ((j == 1 || j == u0 || (zp && (j == 3 || j == 6))) != is_packed4(c->p->steps[s->operands[j]].dtype)) { fail(c, "matmul_nbits_swiglu: the weights and the zero points must be UInt4 tensors"); return false; }
+		}
+		for (int a = 0; a + 1 < xs->ndim; a++) rows = xs->dims[a] > 0 && rows > 0 ? rows * xs->dims[a] : -1;
+		if (g_cuda_kernels && xdt == SK_FLOAT16 && rows == 1 && nn % 4 == 0 && kk % 8 == 0 && (bsz == 32 || bsz == 64 || bsz == 128) && kk / bsz <= 512) {
+			int64_t bdims[3] = { nn, kk / bsz, bsz / 2 };
+			const char *bshape = k_i64s(c, bdims, 3), *in[7], *out[1];
+			A at[3] = { AI("K", kk), AI("N", nn), AI("block_size", bsz) };
+
+			in[0] = OPV(0).name;
+			in[1] = n2(c, "Reshape", OPV(1).name, bshape); in[2] = OPV(2).name; in[3] = zp ? OPV(3).name : "";
+			in[4] = n2(c, "Reshape", OPV(u0).name, bshape); in[5] = OPV(u0 + 1).name; in[6] = zp ? OPV(6).name : "";
+			node_domain_n(c, "MatMulNBitsSwiGLUF16", "skein", 7, in, at, 3, 1, out);
+			add_domain(c, "skein", 1);
+			ext1(c, slot, out[0]);
+			return true;
+		}
+		{
+			V g = mk(mnb(c, attrs, OPV(0).name, OPV(1), OPV(2).name, zp ? OPV(3).name : NULL), xdt);
+			V u = mk(mnb(c, attrs, OPV(0).name, OPV(u0), OPV(u0 + 1).name, zp ? OPV(6).name : NULL), xdt);
+			V sg = cv(c, mk(n1(c, "Sigmoid", to_work(c, g, xdt).name), wk(xdt)), xdt);
+
+			ext1(c, slot, tr_arith(c, "Mul", tr_arith(c, "Mul", g, sg, xdt), u, xdt).name);
+		}
 		return true;
 	}
 	if (!strcmp(name, "attention_kv")) {
@@ -1053,6 +1139,10 @@ bool ow_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen
 			if (s->noperands == 4 && cattr_int(ca, "block_size", 32) && (cattr_int(ca, "K", 0) / cattr_int(ca, "block_size", 32)) % 2) NO("matmul_nbits with zero points needs an even number of blocks");
 			return true;
 		}
+		if (!strcmp(cn, "matmul_nbits_swiglu")) {
+			if (s->noperands == 7 && cattr_int(ca, "block_size", 32) && (cattr_int(ca, "K", 0) / cattr_int(ca, "block_size", 32)) % 2) NO("matmul_nbits_swiglu with zero points needs an even number of blocks");
+			return true;
+		}
 		if (!strcmp(cn, "attention_kv")) {
 			const sk_step *qs = &p->steps[s->operands[0]];
 
@@ -1189,8 +1279,9 @@ bool ow_translate(const sk_program *p, const ow_job *job, ow_model *out, char *e
 	bool r;
 
 	g_half_native = job->half_native;
+	g_cuda_kernels = job->cuda_kernels;
 	r = ow_translate_inner(p, job, out, err, errlen);
-	g_half_native = false;
+	g_half_native = g_cuda_kernels = false;
 	return r;
 }
 
@@ -1209,6 +1300,7 @@ static bool ow_translate_inner(const sk_program *p, const ow_job *job, ow_model 
 	c.val = ecalloc(p->nsteps ? p->nsteps : 1, sizeof(V));
 	c.extout = ecalloc(p->nsteps ? p->nsteps : 1, sizeof(char **));
 	c.extn = ecalloc(p->nsteps ? p->nsteps : 1, sizeof(uint32_t));
+	c.defined = defined;
 	pb_init(&c.nodes); pb_init(&c.inits);
 	memset(out, 0, sizeof *out);
 	for (k = 0; k < n; k++) defined[steps[k]] = true;

@@ -6,6 +6,7 @@
 //   S = S * exp(g);  mem_j = sum_i S[i, j] k_i;  delta_j = (v_j - mem_j) * beta;  S[i, j] += k_i delta_j;  o_j = sum_i S[i, j] q_i
 // all in Float32, the state [B, Hv, dk, dv] Float32; with gated: y_j = o_j * rsqrt(mean_j o^2 + eps) * w_j * silu(z_j), in the dtype of y; else y = o.
 #include <cuda_fp16.h>
+#include <stdint.h>
 
 template <typename T> __device__ __forceinline__ float ld(const T *p, size_t i);
 template <> __device__ __forceinline__ float ld<float>(const float *p, size_t i) { return p[i]; }
@@ -147,3 +148,136 @@ __device__ void rms_rows(const T *x, const T *r, const float *w, T *y, T *sum, i
 #define KR(NAME, T) extern "C" __global__ void NAME(const T *x, const T *r, const float *w, T *y, T *sum, int rows, int D, float eps, int offset) { rms_rows<T>(x, r, w, y, sum, rows, D, eps, offset); }
 KR(rms_rows_f16, __half)
 KR(rms_rows_f32, float)
+
+// The gate and up projections of a SwiGLU MLP with 4-bit weights, one token (the composite matmul_nbits_swiglu of skein-std at M = 1):
+// out[n] = silu(x . Wg[n]) * (x . Wu[n]), in Float16. Each product is ONNX Runtime's MatMulNBits for M = 1 bit for bit (its kernel
+// MatMulFloat4BitsKernelM1, contrib_ops/cuda/quantization/matmul_4bits_m1_impl.cuh of 1.31, MIT: the same split of K over the lanes of a warp,
+// the same Float16 arithmetic per lane, the same reduction), rounded to Float16; silu and the product round as the unfused graph does
+// (QuickGelu, then Mul). One warp computes the gate row and the up row of one output, so the activation is read and permuted once for both;
+// one launch instead of four.
+__device__ __forceinline__ void i4_to_h2x4(uint32_t value, half2 *out)
+{
+	uint32_t *h = reinterpret_cast<uint32_t *>(out);
+	constexpr uint32_t lut = (0xf0 & 0xcc) | 0xaa, bottom = 0x000f000f, top = 0x00f000f0, magic = 0x64006400;
+	const uint32_t top_i4s = value >> 8;
+	asm volatile("lop3.b32 %0, %1, %2, %3, %4;\n" : "=r"(h[0]) : "r"(value), "n"(bottom), "n"(magic), "n"(lut));
+	asm volatile("lop3.b32 %0, %1, %2, %3, %4;\n" : "=r"(h[1]) : "r"(value), "n"(top), "n"(magic), "n"(lut));
+	asm volatile("lop3.b32 %0, %1, %2, %3, %4;\n" : "=r"(h[2]) : "r"(top_i4s), "n"(bottom), "n"(magic), "n"(lut));
+	asm volatile("lop3.b32 %0, %1, %2, %3, %4;\n" : "=r"(h[3]) : "r"(top_i4s), "n"(top), "n"(magic), "n"(lut));
+	constexpr uint32_t sixteenth = 0x2c002c00, neg64 = 0xd400d400;
+	asm volatile("sub.f16x2 %0, %1, %2;\n" : "=r"(h[0]) : "r"(h[0]), "r"(magic));
+	asm volatile("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(h[1]) : "r"(h[1]), "r"(sixteenth), "r"(neg64));
+	asm volatile("sub.f16x2 %0, %1, %2;\n" : "=r"(h[2]) : "r"(h[2]), "r"(magic));
+	asm volatile("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(h[3]) : "r"(h[3]), "r"(sixteenth), "r"(neg64));
+}
+// the eight activations of a lane in the order of the nibbles above: (0, 4), (1, 5), (2, 6), (3, 7)
+__device__ __forceinline__ uint4 permute_a(uint4 a)
+{
+	uint4 p;
+	asm volatile("prmt.b32 %0, %1, %2, %3;\n" : "=r"(p.x) : "r"(a.x), "r"(a.z), "r"(0x5410));
+	asm volatile("prmt.b32 %0, %1, %2, %3;\n" : "=r"(p.y) : "r"(a.x), "r"(a.z), "r"(0x7632));
+	asm volatile("prmt.b32 %0, %1, %2, %3;\n" : "=r"(p.z) : "r"(a.y), "r"(a.w), "r"(0x5410));
+	asm volatile("prmt.b32 %0, %1, %2, %3;\n" : "=r"(p.w) : "r"(a.y), "r"(a.w), "r"(0x7632));
+	return p;
+}
+__device__ __forceinline__ void acc8(uint32_t w, half scale, uint8_t zp, uint4 a, half *sums)
+{
+	half2 s2 = {scale, scale};
+	half za = -scale * __short2half_rn(zp);
+	half2 z2 = {za, za};
+	half2 e[4];
+	i4_to_h2x4(w, e);
+	half2 v0 = e[0] * s2 + z2, v1 = e[1] * s2 + z2, v2 = e[2] * s2 + z2, v3 = e[3] * s2 + z2;
+	half2 *s = reinterpret_cast<half2 *>(sums);
+	s[0] = s[0] + v0 * *reinterpret_cast<half2 *>(&a.x);
+	s[1] = s[1] + v1 * *reinterpret_cast<half2 *>(&a.y);
+	s[2] = s[2] + v2 * *reinterpret_cast<half2 *>(&a.z);
+	s[3] = s[3] + v3 * *reinterpret_cast<half2 *>(&a.w);
+}
+// Two rows of 4-bit weights times the activation a (K features), each as one warp of MatMulFloat4BitsKernelM1 computes it; the warp holds both, so a is read
+// and permuted once. b0, b1: the rows' bytes; sg0, sg1 and zg0, zg1: their scales and packed zero points (global memory; NULL: 8), staged in the warp's part
+// of the shared memory sh (scales, then zero points one to a byte). Returns the two sums in Float32 (lane 0; before the rounding to Float16).
+template <int BS, bool ZP>
+__device__ __forceinline__ float2 two_rows(const half *a, const uint8_t *b0, const uint8_t *b1, const half *sg0, const half *sg1, const uint8_t *zg0, const uint8_t *zg1, int k, char *sh)
+{
+	constexpr int KI = 256;
+	const int lane = threadIdx.x, nb = (k + BS - 1) / BS, zk = (nb + 1) / 2;
+	half *sc0 = reinterpret_cast<half *>(sh), *sc1 = sc0 + nb;
+	uint8_t *zp0 = reinterpret_cast<uint8_t *>(sc1 + nb), *zp1 = zp0 + 2 * zk;
+	for (int i = lane; i < nb; i += 32) { sc0[i] = sg0[i]; sc1[i] = sg1[i]; }
+	if (ZP) {
+		for (int i = lane; i < zk; i += 32) {
+			uint8_t z = zg0[i]; zp0[2 * i] = z & 15; zp0[2 * i + 1] = z >> 4;
+			z = zg1[i]; zp1[2 * i] = z & 15; zp1[2 * i + 1] = z >> 4;
+		}
+	}
+	__syncwarp();
+	a += lane << 3;
+	b0 += lane * 4; b1 += lane * 4;
+	half s0[8], s1[8];
+	for (int j = 0; j < 8; j++) { s0[j] = __float2half(0.f); s1[j] = __float2half(0.f); }
+	int kid = 0, t = lane * 8 / BS;
+#define TR_STEP(U)                                                                                             \
+	for (const int bound = k - k % (U * KI); kid < bound; kid += U * KI) {                                       \
+		_Pragma("unroll") for (int i = 0; i < U; i++) {                                                          \
+			uint32_t w0 = *reinterpret_cast<const uint32_t *>(b0 + KI / 2 * i);                                  \
+			uint32_t w1 = *reinterpret_cast<const uint32_t *>(b1 + KI / 2 * i);                                  \
+			uint4 va = permute_a(*reinterpret_cast<const uint4 *>(a + kid + i * KI));                            \
+			int tt = t + KI / BS * i;                                                                            \
+			acc8(w0, sc0[tt], ZP ? zp0[tt] : (uint8_t)8, va, s0);                                                \
+			acc8(w1, sc1[tt], ZP ? zp1[tt] : (uint8_t)8, va, s1);                                                \
+		}                                                                                                        \
+		b0 += KI / 2 * U; b1 += KI / 2 * U; t += KI / BS * U;                                                    \
+	}
+	TR_STEP(8)
+	TR_STEP(4)
+	TR_STEP(1)
+#undef TR_STEP
+	if (kid + lane * 8 < k) {
+		uint4 va = permute_a(*reinterpret_cast<const uint4 *>(a + kid));
+		acc8(*reinterpret_cast<const uint32_t *>(b0), sc0[t], ZP ? zp0[t] : (uint8_t)8, va, s0);
+		acc8(*reinterpret_cast<const uint32_t *>(b1), sc1[t], ZP ? zp1[t] : (uint8_t)8, va, s1);
+	}
+	float g = (float)(s0[0] + s0[1] + s0[2] + s0[3] + s0[4] + s0[5] + s0[6] + s0[7]);
+	float u = (float)(s1[0] + s1[1] + s1[2] + s1[3] + s1[4] + s1[5] + s1[6] + s1[7]);
+	for (int i = 16; i > 0; i >>= 1) { g += __shfl_down_sync(0xffffffffu, g, i); u += __shfl_down_sync(0xffffffffu, u, i); }
+	return make_float2(g, u);
+}
+// the shared memory of a block of 4 warps for two_rows()
+__host__ __device__ constexpr int two_rows_smem(int nb) { return 4 * (2 * nb * 2 + 4 * ((nb + 1) / 2)); }
+
+// matmul_nbits_swiglu: one warp per output n (the gate row n and the up row n), 4 to a block
+template <int BS, bool ZP>
+__device__ void swiglu_nbits(half *out, const half *a, const uint8_t *bg, const half *sg, const uint8_t *zg, const uint8_t *bu, const half *su, const uint8_t *zu, int n, int k)
+{
+	extern __shared__ char sw_sh[];
+	const int row = blockIdx.x * 4 + threadIdx.y, nb = (k + BS - 1) / BS, zk = (nb + 1) / 2;
+	if (row >= n) return;
+	const size_t rb = (size_t)row * nb * (BS / 2);
+	float2 r = two_rows<BS, ZP>(a, bg + rb, bu + rb, sg + (size_t)row * nb, su + (size_t)row * nb, ZP ? zg + (size_t)row * zk : NULL, ZP ? zu + (size_t)row * zk : NULL, k,
+		sw_sh + threadIdx.y * (two_rows_smem(nb) / 4));
+	if (threadIdx.x == 0) out[row] = __float2half_rn(silu_as_ort<__half>(rnd<__half>(r.x)) * rnd<__half>(r.y));
+}
+#define KS(BS, ZP) extern "C" __global__ void __launch_bounds__(128) swiglu_nbits_b##BS##_z##ZP(half *out, const half *a, const uint8_t *bg, const half *sg, const uint8_t *zg, const uint8_t *bu, const half *su, const uint8_t *zu, int n, int k) \
+	{ swiglu_nbits<BS, ZP>(out, a, bg, sg, zg, bu, su, zu, n, k); }
+KS(32, 0) KS(32, 1) KS(64, 0) KS(64, 1) KS(128, 0) KS(128, 1)
+
+// matmul_nbits for one row of Float16, up to four weights that share the activation (the rows of all of them in one launch): one warp per two rows of a
+// weight, 4 warps to a block; y[p] = a Wp^T rounded to Float16 as MatMulNBits does. off: the first row of each weight in the joined row space (off[np] = all).
+struct mnb_args { const half *a; const uint8_t *b[4]; const half *s[4]; const uint8_t *z[4]; half *y[4]; int off[5]; int np, k; };
+template <int BS, bool ZP>
+__device__ void mnb_rows(const mnb_args &A)
+{
+	extern __shared__ char mn_sh[];
+	const int row0 = (blockIdx.x * 4 + threadIdx.y) * 2, nb = (A.k + BS - 1) / BS, zk = (nb + 1) / 2;
+	if (row0 >= A.off[A.np]) return;
+	int p = 0;
+	while (p + 1 < A.np && row0 >= A.off[p + 1]) p++;
+	const int r = row0 - A.off[p];
+	const size_t rb = (size_t)r * nb * (BS / 2);
+	float2 v = two_rows<BS, ZP>(A.a, A.b[p] + rb, A.b[p] + rb + nb * (BS / 2), A.s[p] + (size_t)r * nb, A.s[p] + (size_t)(r + 1) * nb,
+		ZP ? A.z[p] + (size_t)r * zk : NULL, ZP ? A.z[p] + (size_t)(r + 1) * zk : NULL, A.k, mn_sh + threadIdx.y * (two_rows_smem(nb) / 4));
+	if (threadIdx.x == 0) { A.y[p][r] = __float2half_rn(v.x); A.y[p][r + 1] = __float2half_rn(v.y); }
+}
+#define KM(BS, ZP) extern "C" __global__ void __launch_bounds__(128) mnb_m1_b##BS##_z##ZP(mnb_args a) { mnb_rows<BS, ZP>(a); }
+KM(32, 0) KM(32, 1) KM(64, 0) KM(64, 1) KM(128, 0) KM(128, 1)

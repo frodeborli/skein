@@ -168,6 +168,7 @@ typedef struct sk_onnx_job {
 	bool half_native;                                 /* Float16/BFloat16 arithmetic in the type itself (else Float32) */
 	bool file_mode;                                   /* large constants that are mapped files become external data that names the file */
 	const char *blob_name;                            /* file_mode: the external data file of the other large constants (NULL: "data.bin") */
+	bool cuda_kernels;                                /* the session runs the onnxruntime plugin's CUDA-only operators (skein.MatMulNBitsSwiGLUF16) */
 } sk_onnx_job;
 
 typedef struct sk_onnx_ext {                          /* a large constant that is not in the model's bytes */

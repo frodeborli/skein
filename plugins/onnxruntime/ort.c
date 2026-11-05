@@ -166,6 +166,7 @@ bool bo_opts_parse(bo_session_opts *o, const char *const *options, size_t nopt)
 		} else if (!strcmp(key, "threads")) o->threads = (int)skj_int(v, -1);
 		else if (!strcmp(key, "cuda_graph")) o->cuda_graph = skj_true(v);
 		else if (!strcmp(key, "cpu_arena")) o->no_cpu_arena = !skj_true(v);
+		else if (!strcmp(key, "plugin_kernels")) o->no_plugin_kernels = !skj_true(v);
 		else if (!strcmp(key, "optimized_cache")) o->optimized_cache = skj_true(v);
 		else if (!strcmp(key, "session_dir")) copy_text(o->session_dir, sizeof o->session_dir, v);
 		else if (!strcmp(key, "session_cache_max")) { char buf[64]; o->session_cache_max = bo_parse_size(skj_text(v, buf, sizeof buf)); }
@@ -194,7 +195,7 @@ bool bo_opts_parse(bo_session_opts *o, const char *const *options, size_t nopt)
 
 void bo_opts_key(const bo_session_opts *o, char *buf, size_t n)
 {
-	snprintf(buf, n, "t%d;o%d;c%d:%d;g%d;a%d;m%s;%s", o->threads, o->opt_level, o->cuda, o->cuda_device, o->cuda_graph, o->no_cpu_arena, o->optimized_model, o->config);
+	snprintf(buf, n, "t%d;o%d;c%d:%d;g%d;a%d;k%d;m%s;%s", o->threads, o->opt_level, o->cuda, o->cuda_device, o->cuda_graph, o->no_cpu_arena, o->no_plugin_kernels, o->optimized_model, o->config);
 }
 
 /* The physical cores of the NUMA node that the process runs on (and may use): ONNX Runtime's default is one thread per core of the machine, which on a two socket box spreads a

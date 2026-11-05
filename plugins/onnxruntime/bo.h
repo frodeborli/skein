@@ -55,6 +55,7 @@ typedef struct {
 	bool device_given;                /* the option device (placement): it decides the providers */
 	bool cpu_only_listed;
 	bool no_cpu_arena;
+	bool no_plugin_kernels;           /* plugin_kernels => false: the CUDA-only operators of ops.c are not used (ONNX Runtime's own kernels instead) */
 	char config[512];                 /* config => {"key": "value"}: session config entries, as lines 'key=value' */
 	bool optimized_cache;
 	char session_dir[512];

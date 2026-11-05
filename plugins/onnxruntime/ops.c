@@ -13,7 +13,16 @@
  * and the new state. Attribute act (int: 1 silu).
  *
  * skein.RmsNormF16 / F32 and skein.AddRmsNormF16 / F32: the composites rms_norm and add_rms_norm: x [..., D] T, (AddRmsNorm: the residual r, same
- * shape) the weight [D] Float32; outputs y (AddRmsNorm: and the sum x + r). Attributes eps (float), offset (int: the weight is 1 + w). */
+ * shape) the weight [D] Float32; outputs y (AddRmsNorm: and the sum x + r). Attributes eps (float), offset (int: the weight is 1 + w).
+ *
+ * skein.MatMulNBitsSwiGLUF16: the composite matmul_nbits_swiglu for one token, silu(x Wg^T) * (x Wu^T) with 4-bit weights: x [.., K] Float16 (one row),
+ * per projection the operands of com.microsoft MatMulNBits (B UInt8 [N, K/block, block/2], scales Float16 [N, K/block], zero points UInt8
+ * [N, K/block/2] or absent), gate first; output [.., N] Float16. Attributes K, N, block_size (32, 64 or 128). The products are MatMulNBits's bit
+ * for bit (kernels/gdr.cu). CUDA only: the writer uses it where the session has the CUDA kernels (sk_onnx_job.cuda_kernels).
+ *
+ * skein.MatMulNBitsM1F16: com.microsoft MatMulNBits for one row of Float16, for one to four weights that share the input (several matmul_nbits of the same
+ * x), bit for bit, in one launch: x, then B, scales, zero points (or absent) per weight; one output per weight. Attributes K, block_size, Ns (the N of each
+ * weight, each a multiple of 8). CUDA only, like MatMulNBitsSwiGLU. */
 #include "bo.h"
 #include <dlfcn.h>
 #include <math.h>
@@ -30,8 +39,10 @@ static void *drv;
 static CUres (*p_ctx_current)(void **), (*p_module_load)(void **, const void *), (*p_module_fn)(void **, void *, const char *);
 static CUres (*p_launch)(void *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void *, void **, void **);
 static pthread_mutex_t mod_lock = PTHREAD_MUTEX_INITIALIZER;
-#define NFN 8
-static const char *fn_names[NFN] = { "gdr_step_f16_f16", "gdr_step_f16_f32", "gdr_step_f32_f16", "gdr_step_f32_f32", "conv_update_f16", "conv_update_f32", "rms_rows_f16", "rms_rows_f32" };
+#define NFN 20
+static const char *fn_names[NFN] = { "gdr_step_f16_f16", "gdr_step_f16_f32", "gdr_step_f32_f16", "gdr_step_f32_f32", "conv_update_f16", "conv_update_f32", "rms_rows_f16", "rms_rows_f32",
+	"swiglu_nbits_b32_z0", "swiglu_nbits_b32_z1", "swiglu_nbits_b64_z0", "swiglu_nbits_b64_z1", "swiglu_nbits_b128_z0", "swiglu_nbits_b128_z1",
+	"mnb_m1_b32_z0", "mnb_m1_b32_z1", "mnb_m1_b64_z0", "mnb_m1_b64_z1", "mnb_m1_b128_z0", "mnb_m1_b128_z1" };
 static struct { void *ctx; void *fn[NFN]; } mods[16];
 static int nmods;
 
@@ -75,8 +86,8 @@ static void *cuda_fn(int which)
 }
 
 /* ---- GatedDeltaRuleStep ---- */
-enum { OP_GDR, OP_CONV, OP_RMS, OP_ADDRMS, NOPS };
-typedef struct { const OrtApi *api; float scale, eps; int64_t l2, gated, raw, act, offset; int f16, cuda, kind; } gdr_k;
+enum { OP_GDR, OP_CONV, OP_RMS, OP_ADDRMS, OP_SWIGLU, OP_MNB, NOPS };
+typedef struct { const OrtApi *api; float scale, eps; int64_t l2, gated, raw, act, offset, K, N, bs, Ns[4]; int np, f16, cuda, kind; } gdr_k;
 typedef struct { OrtCustomOp op; int f16, cuda, kind; } gdr_op;
 
 static float h2f(uint16_t h)
@@ -135,11 +146,15 @@ static void cpu_step(const gdr_k *kk, const void *q, const void *k, const void *
 
 static OrtStatus *conv_compute(gdr_k *kk, OrtKernelContext *ctx);
 static OrtStatus *rms_compute(gdr_k *kk, OrtKernelContext *ctx);
+static OrtStatus *swiglu_compute(gdr_k *kk, OrtKernelContext *ctx);
+static OrtStatus *mnb_compute(gdr_k *kk, OrtKernelContext *ctx);
 
 static OrtStatus *gdr_compute(void *kernel, OrtKernelContext *ctx)
 {
 	gdr_k *kk = kernel;
 	if (kk->kind == OP_CONV) return conv_compute(kk, ctx);
+	if (kk->kind == OP_SWIGLU) return swiglu_compute(kk, ctx);
+	if (kk->kind == OP_MNB) return mnb_compute(kk, ctx);
 	if (kk->kind == OP_RMS || kk->kind == OP_ADDRMS) return rms_compute(kk, ctx);
 	const OrtApi *api = kk->api;
 	const OrtValue *in[10];
@@ -313,6 +328,101 @@ static OrtStatus *rms_compute(gdr_k *kk, OrtKernelContext *ctx)
 	return NULL;
 }
 
+static OrtStatus *swiglu_compute(gdr_k *kk, OrtKernelContext *ctx)
+{
+	const OrtApi *api = kk->api;
+	const OrtValue *in[7] = { 0 };
+	const void *d[7] = { 0 };
+	int64_t dims[8], rows = 1;
+	size_t nd = 0;
+	OrtTensorTypeAndShapeInfo *ti;
+	OrtValue *yv;
+	void *y;
+	OrtStatus *st;
+	size_t nin = 0;
+
+	if (!kk->f16) return api->CreateStatus(ORT_INVALID_ARGUMENT, "MatMulNBitsSwiGLU: Float16 only");
+	if ((st = api->KernelContext_GetInputCount(ctx, &nin))) return st;
+	for (size_t i = 0; i < 7 && i < nin; i++) {
+		if ((st = api->KernelContext_GetInput(ctx, i, &in[i]))) return st;
+		if (in[i] && (st = api->GetTensorData(in[i], &d[i]))) return st;
+	}
+	if (!d[0] || !d[1] || !d[2] || !d[4] || !d[5] || !d[3] != !d[6]) return api->CreateStatus(ORT_INVALID_ARGUMENT, "MatMulNBitsSwiGLU: x, the weights and scales of both projections, and zero points for both or neither");
+	if ((st = api->GetTensorTypeAndShape(in[0], &ti))) return st;
+	if ((st = api->GetDimensionsCount(ti, &nd)) || nd < 1 || nd > 8 || (st = api->GetDimensions(ti, dims, nd))) { api->ReleaseTensorTypeAndShapeInfo(ti); return st ? st : api->CreateStatus(ORT_INVALID_ARGUMENT, "MatMulNBitsSwiGLU: x of rank 1 to 8"); }
+	api->ReleaseTensorTypeAndShapeInfo(ti);
+	for (size_t a = 0; a + 1 < nd; a++) rows *= dims[a];
+	if (rows != 1 || dims[nd - 1] != kk->K || kk->K % 8 || kk->N % 4) return api->CreateStatus(ORT_INVALID_ARGUMENT, "MatMulNBitsSwiGLU: one row of K features, N a multiple of 4");
+	dims[nd - 1] = kk->N;
+	if ((st = api->KernelContext_GetOutput(ctx, 0, dims, nd, &yv)) || (st = api->GetTensorMutableData(yv, &y))) return st;
+	if (!kk->cuda) return api->CreateStatus(ORT_NOT_IMPLEMENTED, "MatMulNBitsSwiGLU: CUDA only");
+	{
+		int which = 8 + (kk->bs == 32 ? 0 : kk->bs == 64 ? 2 : 4) + (d[3] ? 1 : 0), N = (int)kk->N, K = (int)kk->K;
+		int nb = (K + (int)kk->bs - 1) / (int)kk->bs;
+		void *stream = NULL, *fn = cuda_fn(which);
+		void *args[] = { &y, (void *)&d[0], (void *)&d[1], (void *)&d[2], (void *)&d[3], (void *)&d[4], (void *)&d[5], (void *)&d[6], &N, &K };
+		unsigned smem = (unsigned)(4 * (2 * nb * 2 + 4 * ((nb + 1) / 2)));   /* kernels/gdr.cu two_rows_smem() */
+
+		if ((kk->bs != 32 && kk->bs != 64 && kk->bs != 128) || nb > 512) return api->CreateStatus(ORT_INVALID_ARGUMENT, "MatMulNBitsSwiGLU: block_size 32, 64 or 128, at most 512 blocks in K");
+		if (!fn) return api->CreateStatus(ORT_FAIL, "MatMulNBitsSwiGLU: the CUDA kernels are not available");
+		if ((st = api->KernelContext_GetGPUComputeStream(ctx, &stream))) return st;
+		if (p_launch(fn, (unsigned)(N / 4), 1, 1, 32, 4, 1, smem, stream, args, NULL) != 0) return api->CreateStatus(ORT_FAIL, "MatMulNBitsSwiGLU: the CUDA kernel could not be launched");
+	}
+	return NULL;
+}
+
+/* the kernel's parameters (kernels/gdr.cu struct mnb_args) */
+typedef struct { const void *a; const void *b[4]; const void *s[4]; const void *z[4]; void *y[4]; int off[5]; int np, k; } mnb_args;
+
+static OrtStatus *mnb_compute(gdr_k *kk, OrtKernelContext *ctx)
+{
+	const OrtApi *api = kk->api;
+	const OrtValue *v;
+	const void *d[13] = { 0 };
+	int64_t dims[8], rows = 1;
+	size_t nd = 0, nin = 0;
+	OrtTensorTypeAndShapeInfo *ti;
+	OrtStatus *st;
+	mnb_args A;
+
+	if (!kk->cuda || !kk->f16) return api->CreateStatus(ORT_NOT_IMPLEMENTED, "MatMulNBitsM1: CUDA and Float16 only");
+	if ((st = api->KernelContext_GetInputCount(ctx, &nin))) return st;
+	if (nin < 1 + 3 * (size_t)kk->np - 1) return api->CreateStatus(ORT_INVALID_ARGUMENT, "MatMulNBitsM1: x and three inputs per weight");
+	for (size_t i = 0; i < nin && i < 13; i++) {
+		if ((st = api->KernelContext_GetInput(ctx, i, &v))) return st;
+		if (v && (st = api->GetTensorData(v, &d[i]))) return st;
+		if (i == 0) {
+			if ((st = api->GetTensorTypeAndShape(v, &ti))) return st;
+			if ((st = api->GetDimensionsCount(ti, &nd)) || nd < 1 || nd > 8 || (st = api->GetDimensions(ti, dims, nd))) { api->ReleaseTensorTypeAndShapeInfo(ti); return st ? st : api->CreateStatus(ORT_INVALID_ARGUMENT, "MatMulNBitsM1: x of rank 1 to 8"); }
+			api->ReleaseTensorTypeAndShapeInfo(ti);
+		}
+	}
+	for (size_t a = 0; a + 1 < nd; a++) rows *= dims[a];
+	if (rows != 1 || dims[nd - 1] != kk->K) return api->CreateStatus(ORT_INVALID_ARGUMENT, "MatMulNBitsM1: one row of K features");
+	memset(&A, 0, sizeof A);
+	A.a = d[0]; A.np = kk->np; A.k = (int)kk->K;
+	for (int p = 0; p < kk->np; p++) {
+		OrtValue *yv;
+		dims[nd - 1] = kk->Ns[p];
+		if (!d[1 + 3 * p] || !d[2 + 3 * p] || !d[3 + 3 * p] != !d[3]) return api->CreateStatus(ORT_INVALID_ARGUMENT, "MatMulNBitsM1: B and scales of every weight, zero points for all or none");
+		if ((st = api->KernelContext_GetOutput(ctx, (size_t)p, dims, nd, &yv)) || (st = api->GetTensorMutableData(yv, &A.y[p]))) return st;
+		A.b[p] = d[1 + 3 * p]; A.s[p] = d[2 + 3 * p]; A.z[p] = d[3 + 3 * p];
+		A.off[p + 1] = A.off[p] + (int)kk->Ns[p];
+	}
+	{
+		int nb = (int)((kk->K + kk->bs - 1) / kk->bs);
+		void *stream = NULL, *fn = cuda_fn(14 + (kk->bs == 32 ? 0 : kk->bs == 64 ? 2 : 4) + (d[3] ? 1 : 0));
+		void *args[] = { &A };
+		unsigned smem = (unsigned)(4 * (2 * nb * 2 + 4 * ((nb + 1) / 2))), blocks = (unsigned)((A.off[A.np] / 2 + 3) / 4);
+
+		if (nb > 512) return api->CreateStatus(ORT_INVALID_ARGUMENT, "MatMulNBitsM1: at most 512 blocks in K");
+		if (!fn) return api->CreateStatus(ORT_FAIL, "MatMulNBitsM1: the CUDA kernels are not available");
+		if ((st = api->KernelContext_GetGPUComputeStream(ctx, &stream))) return st;
+		if (p_launch(fn, blocks, 1, 1, 32, 4, 1, smem, stream, args, NULL) != 0) return api->CreateStatus(ORT_FAIL, "MatMulNBitsM1: the CUDA kernel could not be launched");
+	}
+	return NULL;
+}
+
 static OrtStatus *gdr_create(const OrtCustomOp *op, const OrtApi *api, const OrtKernelInfo *info, void **kernel)
 {
 	const gdr_op *g = (const gdr_op *)op;
@@ -322,6 +432,17 @@ static OrtStatus *gdr_create(const OrtCustomOp *op, const OrtApi *api, const Ort
 	kk->api = api; kk->f16 = g->f16; kk->cuda = g->cuda; kk->kind = g->kind;
 	if (g->kind == OP_CONV) {
 		if ((st = api->KernelInfoGetAttribute_int64(info, "act", &kk->act))) { free(kk); return st; }
+	} else if (g->kind == OP_SWIGLU) {
+		if ((st = api->KernelInfoGetAttribute_int64(info, "K", &kk->K)) || (st = api->KernelInfoGetAttribute_int64(info, "N", &kk->N))
+			|| (st = api->KernelInfoGetAttribute_int64(info, "block_size", &kk->bs))) { free(kk); return st; }
+		if (kk->bs < 16 || kk->K % kk->bs) { free(kk); return api->CreateStatus(ORT_INVALID_ARGUMENT, "MatMulNBitsSwiGLU: K must be a multiple of block_size"); }
+	} else if (g->kind == OP_MNB) {
+		size_t cnt = 4;
+		if ((st = api->KernelInfoGetAttribute_int64(info, "K", &kk->K)) || (st = api->KernelInfoGetAttribute_int64(info, "block_size", &kk->bs))
+			|| (st = api->KernelInfoGetAttributeArray_int64(info, "Ns", kk->Ns, &cnt))) { free(kk); return st; }
+		kk->np = (int)cnt;
+		if (cnt < 1 || cnt > 4 || (kk->bs != 32 && kk->bs != 64 && kk->bs != 128) || kk->K % kk->bs || kk->K % 8) { free(kk); return api->CreateStatus(ORT_INVALID_ARGUMENT, "MatMulNBitsM1: one to four weights, block_size 32, 64 or 128 dividing K"); }
+		for (size_t p = 0; p < cnt; p++) if (kk->Ns[p] % 8 || kk->Ns[p] < 8) { free(kk); return api->CreateStatus(ORT_INVALID_ARGUMENT, "MatMulNBitsM1: every N a multiple of 8"); }
 	} else if (g->kind == OP_RMS || g->kind == OP_ADDRMS) {
 		if ((st = api->KernelInfoGetAttribute_float(info, "eps", &kk->eps)) || (st = api->KernelInfoGetAttribute_int64(info, "offset", &kk->offset))) { free(kk); return st; }
 	} else if ((st = api->KernelInfoGetAttribute_float(info, "scale", &kk->scale)) || (st = api->KernelInfoGetAttribute_float(info, "eps", &kk->eps))
@@ -337,6 +458,8 @@ static const char *gdr_name(const OrtCustomOp *op)
 	if (g->kind == OP_CONV) return g->f16 ? "CausalConv1dUpdateF16" : "CausalConv1dUpdateF32";
 	if (g->kind == OP_RMS) return g->f16 ? "RmsNormF16" : "RmsNormF32";
 	if (g->kind == OP_ADDRMS) return g->f16 ? "AddRmsNormF16" : "AddRmsNormF32";
+	if (g->kind == OP_SWIGLU) return g->f16 ? "MatMulNBitsSwiGLUF16" : "MatMulNBitsSwiGLUF32";
+	if (g->kind == OP_MNB) return g->f16 ? "MatMulNBitsM1F16" : "MatMulNBitsM1F32";
 	return g->f16 ? "GatedDeltaRuleStepF16" : "GatedDeltaRuleStepF32";
 }
 static const char *gdr_ep(const OrtCustomOp *op) { return ((const gdr_op *)op)->cuda ? "CUDAExecutionProvider" : "CPUExecutionProvider"; }
@@ -347,12 +470,19 @@ static ONNXTensorElementDataType gdr_in(const OrtCustomOp *op, size_t i)
 	if (g->kind == OP_CONV) return gdr_tt(g);
 	if (g->kind == OP_RMS) return i == 0 ? gdr_tt(g) : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
 	if (g->kind == OP_ADDRMS) return i <= 1 ? gdr_tt(g) : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+	if (g->kind == OP_SWIGLU) return i == 0 || i == 2 || i == 5 ? gdr_tt(g) : ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+	if (g->kind == OP_MNB) return i % 3 == 2 || i == 0 ? gdr_tt(g) : ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
 	return i <= 2 || i == 7 ? gdr_tt(g) : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
 }
-static size_t gdr_nin(const OrtCustomOp *op) { int k = ((const gdr_op *)op)->kind; return k == OP_CONV ? 3 : k == OP_RMS ? 2 : k == OP_ADDRMS ? 3 : 10; }
+static size_t gdr_nin(const OrtCustomOp *op) { int k = ((const gdr_op *)op)->kind; return k == OP_CONV ? 3 : k == OP_RMS ? 2 : k == OP_ADDRMS ? 3 : k == OP_SWIGLU ? 7 : k == OP_MNB ? 13 : 10; }
 static ONNXTensorElementDataType gdr_out(const OrtCustomOp *op, size_t i) { const gdr_op *g = (const gdr_op *)op; return i == 0 || g->kind != OP_GDR ? gdr_tt(g) : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT; }
-static size_t gdr_nout(const OrtCustomOp *op) { return ((const gdr_op *)op)->kind == OP_RMS ? 1 : 2; }
-static OrtCustomOpInputOutputCharacteristic gdr_char(const OrtCustomOp *op, size_t i) { (void)op; (void)i; return INPUT_OUTPUT_REQUIRED; }
+static size_t gdr_nout(const OrtCustomOp *op) { int k = ((const gdr_op *)op)->kind; return k == OP_RMS || k == OP_SWIGLU ? 1 : k == OP_MNB ? 4 : 2; }
+static OrtCustomOpInputOutputCharacteristic gdr_inchar(const OrtCustomOp *op, size_t i)
+{
+	int k = ((const gdr_op *)op)->kind;
+	return (k == OP_SWIGLU && (i == 3 || i == 6)) || (k == OP_MNB && i >= 3) ? INPUT_OUTPUT_OPTIONAL : INPUT_OUTPUT_REQUIRED;
+}
+static OrtCustomOpInputOutputCharacteristic gdr_outchar(const OrtCustomOp *op, size_t i) { return ((const gdr_op *)op)->kind == OP_MNB && i >= 1 ? INPUT_OUTPUT_OPTIONAL : INPUT_OUTPUT_REQUIRED; }
 static OrtMemType gdr_mem(const OrtCustomOp *op, size_t i) { (void)op; (void)i; return OrtMemTypeDefault; }
 static int gdr_one(const OrtCustomOp *op) { (void)op; return 1; }
 static int gdr_vmin(const OrtCustomOp *op) { (void)op; return 1; }
@@ -373,7 +503,7 @@ static void make_domain(void)
 		g->op.version = (uint32_t)(bo_api_version < ORT_API_VERSION ? bo_api_version : ORT_API_VERSION);
 		g->op.GetName = gdr_name; g->op.GetExecutionProviderType = gdr_ep;
 		g->op.GetInputType = gdr_in; g->op.GetInputTypeCount = gdr_nin; g->op.GetOutputType = gdr_out; g->op.GetOutputTypeCount = gdr_nout;
-		g->op.KernelDestroy = gdr_destroy; g->op.GetInputCharacteristic = gdr_char; g->op.GetOutputCharacteristic = gdr_char;
+		g->op.KernelDestroy = gdr_destroy; g->op.GetInputCharacteristic = gdr_inchar; g->op.GetOutputCharacteristic = gdr_outchar;
 		g->op.GetInputMemoryType = gdr_mem; g->op.GetVariadicInputMinArity = gdr_vmin; g->op.GetVariadicInputHomogeneity = gdr_one;
 		g->op.GetVariadicOutputMinArity = gdr_vmin; g->op.GetVariadicOutputHomogeneity = gdr_one;
 		g->op.CreateKernelV2 = gdr_create; g->op.KernelComputeV2 = gdr_compute; g->op.GetStartVersion = gdr_start; g->op.GetEndVersion = gdr_end;

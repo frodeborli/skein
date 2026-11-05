@@ -297,6 +297,7 @@ static bool seg_flush(oplan *pl, const sk_program *p, int32_t *steps, uint32_t *
 		param_consts pc = { p };
 		bo_consts consts = { param_const_get, &pc, param_const_origin };
 		bo_job job = { steps, *n, oslots, (const char *const *)onames, nout, NULL, p->params ? &consts : NULL, opts->cuda, opts->session_dir[0] != 0 };
+		job.cuda_kernels = opts->cuda && bo_have_cuda_ops() && !opts->no_plugin_kernels;
 
 		double t0 = bo_now();
 		tr = bo_translate(p, &job, &s->m, err, sizeof err);
