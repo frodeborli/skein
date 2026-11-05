@@ -705,6 +705,7 @@ static bool tr_composite(T *c, int slot, const sk_step *s, const char *name, con
 
 		if (s->noperands != 8 && s->noperands != 10) { fail(c, "gated_delta_rule_step takes 8 or 10 operands"); return false; }
 		for (int j = 0; j < 8; j++) in[j] = cv(c, OPV(j), j <= 2 || j == 7 ? t : SK_FLOAT32).name;
+		if (s->noperands == 10 && OPV(3).dt == SK_FLOAT16 && OPV(4).dt == SK_FLOAT16) { in[3] = OPV(3).name; in[4] = OPV(4).name; }   /* raw Float16 gates: the kernel reads them (exact) */
 		for (int j = 8; j < 10; j++) in[j] = s->noperands == 10 ? cv(c, OPV(j), SK_FLOAT32).name : k_scalar(c, SK_FLOAT32, 0, 0.0);   /* A_log, dt_bias: the gates computed by the kernel */
 		node_domain_n(c, t == SK_FLOAT16 ? "GatedDeltaRuleStepF16" : "GatedDeltaRuleStepF32", "skein", 10, in, at, 5, 2, outs);
 		add_domain(c, "skein", 1);

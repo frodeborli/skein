@@ -5,7 +5,7 @@
  *
  * skein.GatedDeltaRuleStepF16 / F32 (T = Float16 / Float32): the composite gated_delta_rule_step of skein-std, one decode step of the gated
  * delta rule, optionally with the gated RMSNorm of its output (kernels/gdr.cu says the arithmetic). Inputs: q, k [B, Hk, dk] T, v [B, Hv, dv]
- * T, g, beta [B, Hv] Float32 (with raw = 1: a and b, the gates computed by the kernel), the state [B, Hv, dk, dv] Float32, the norm weight [dv]
+ * T, g, beta [B, Hv] Float32 (with raw = 1: a and b, the gates computed by the kernel, Float32 or both Float16), the state [B, Hv, dk, dv] Float32, the norm weight [dv]
  * Float32, z [B, Hv, dv] T, A_log and dt_bias [Hv] Float32 (used with raw = 1). Outputs: y [B, Hv, dv] T and the new state. Attributes: scale,
  * eps (float), l2, gated, raw (int).
  *
@@ -187,8 +187,28 @@ static OrtStatus *gdr_compute(void *kernel, OrtKernelContext *ctx)
 	if ((st = api->KernelContext_GetOutput(ctx, 0, vd, 3, &yv))) return st;
 	if ((st = api->KernelContext_GetOutput(ctx, 1, sd, 4, &sv))) return st;
 	if ((st = api->GetTensorMutableData(yv, &y)) || (st = api->GetTensorMutableData(sv, &so))) return st;
+	int gh = 0;   /* the gates (raw: a and b) in Float16: read as they are, no Cast before the operator */
+	for (int t = 3; t <= 4; t++) {
+		ONNXTensorElementDataType et;
+		if ((st = api->GetTensorTypeAndShape(in[t], &ti))) return st;
+		st = api->GetTensorElementType(ti, &et);
+		api->ReleaseTensorTypeAndShapeInfo(ti);
+		if (st) return st;
+		if (et == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) gh |= t == 3 ? 1 : 2;
+		else if (et != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) return api->CreateStatus(ORT_INVALID_ARGUMENT, "GatedDeltaRuleStep: the gates are Float32 or Float16");
+	}
+	if (gh && (gh != 3 || !kk->raw)) return api->CreateStatus(ORT_INVALID_ARGUMENT, "GatedDeltaRuleStep: Float16 gates only as the raw a and b, both");
 	if (!kk->cuda) {
-		cpu_step(kk, d[0], d[1], d[2], d[3], d[4], d[5], so, d[6], d[7], y, qd[0], qd[1], vd[1], qd[2], vd[2], d[8], d[9]);
+		const float *ga = d[3], *gb = d[4];
+		float *tmp = NULL;
+		if (gh) {
+			int64_t n = vd[0] * vd[1];
+			tmp = malloc(sizeof(float) * (size_t)(2 * n));
+			for (int64_t i = 0; i < n; i++) { tmp[i] = h2f(((const uint16_t *)d[3])[i]); tmp[n + i] = h2f(((const uint16_t *)d[4])[i]); }
+			ga = tmp; gb = tmp + n;
+		}
+		cpu_step(kk, d[0], d[1], d[2], ga, gb, d[5], so, d[6], d[7], y, qd[0], qd[1], vd[1], qd[2], vd[2], d[8], d[9]);
+		free(tmp);
 		return NULL;
 	}
 	{
@@ -197,7 +217,7 @@ static OrtStatus *gdr_compute(void *kernel, OrtKernelContext *ctx)
 		int l2 = (int)kk->l2, gated = (int)kk->gated, raw = (int)kk->raw;
 		float scale = kk->scale, eps = kk->eps;
 		unsigned block = (unsigned)((dv + 31) / 32 * 32);
-		void *args[] = { (void *)&d[0], (void *)&d[1], (void *)&d[2], (void *)&d[3], (void *)&d[4], (void *)&d[5], &so, (void *)&d[6], (void *)&d[7], &y, &Hk, &Hv, &dk, &dv, &scale, &eps, &l2, &gated, (void *)&d[8], (void *)&d[9], &raw };
+		void *args[] = { (void *)&d[0], (void *)&d[1], (void *)&d[2], (void *)&d[3], (void *)&d[4], (void *)&d[5], &so, (void *)&d[6], (void *)&d[7], &y, &Hk, &Hv, &dk, &dv, &scale, &eps, &l2, &gated, (void *)&d[8], (void *)&d[9], &raw, &gh };
 
 		if (!fn) return api->CreateStatus(ORT_FAIL, "GatedDeltaRuleStep: the CUDA kernels are not available (the plugin was built without nvcc, or no CUDA context)");
 		if (dv > 1024) return api->CreateStatus(ORT_INVALID_ARGUMENT, "GatedDeltaRuleStep: the value head dimension is above 1024");
@@ -472,6 +492,7 @@ static ONNXTensorElementDataType gdr_in(const OrtCustomOp *op, size_t i)
 	if (g->kind == OP_ADDRMS) return i <= 1 ? gdr_tt(g) : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
 	if (g->kind == OP_SWIGLU) return i == 0 || i == 2 || i == 5 ? gdr_tt(g) : ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
 	if (g->kind == OP_MNB) return i % 3 == 2 || i == 0 ? gdr_tt(g) : ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+	if (i == 3 || i == 4) return ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;   /* Float32, or Float16 raw gates */
 	return i <= 2 || i == 7 ? gdr_tt(g) : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
 }
 static size_t gdr_nin(const OrtCustomOp *op) { int k = ((const gdr_op *)op)->kind; return k == OP_CONV ? 3 : k == OP_RMS ? 2 : k == OP_ADDRMS ? 3 : k == OP_SWIGLU ? 7 : k == OP_MNB ? 13 : 10; }

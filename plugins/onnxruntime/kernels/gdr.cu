@@ -34,7 +34,7 @@ __device__ float block_sum(float v, float *red)
 
 template <typename T, typename TZ>
 __device__ void gdr_step(const T *q, const T *k, const T *v, const float *g, const float *beta, const float *S, float *So, const float *w, const TZ *z, T *y,
-	int Hk, int Hv, int dk, int dv, float scale, float eps, int l2, int gated, const float *alog, const float *dtb, int raw)
+	int Hk, int Hv, int dk, int dv, float scale, float eps, int l2, int gated, const float *alog, const float *dtb, int raw, int gh)
 {
 	extern __shared__ float sh[];
 	float *qs = sh, *ks = sh + dk, *red = sh + 2 * dk;
@@ -55,9 +55,10 @@ __device__ void gdr_step(const T *q, const T *k, const T *v, const float *g, con
 	if (j < dv) {
 		float decay, bt, mem = 0.0f;
 		if (raw) {   /* g = -exp(A_log) * softplus(a + dt_bias) in Float32; beta = sigmoid(b) rounded to Float16 (the model computes it in its dtype) */
-			float x = g[bh] + dtb[h], sp = fmaxf(x, 0.0f) + logf(1.0f + expf(-fabsf(x)));
+			float ga = gh ? __half2float(reinterpret_cast<const __half *>(g)[bh]) : g[bh], gb = gh ? __half2float(reinterpret_cast<const __half *>(beta)[bh]) : beta[bh];
+			float x = ga + dtb[h], sp = fmaxf(x, 0.0f) + logf(1.0f + expf(-fabsf(x)));
 			decay = expf(-expf(alog[h]) * sp);
-			bt = __half2float(__float2half_rn(1.0f / (1.0f + expf(-beta[bh]))));
+			bt = __half2float(__float2half_rn(1.0f / (1.0f + expf(-gb))));
 		} else { decay = expf(g[bh]); bt = beta[bh]; }
 		const float *s = S + (size_t)bh * dk * dv + j;
 		float *so = So + (size_t)bh * dk * dv + j;
@@ -96,7 +97,7 @@ __device__ void gdr_step(const T *q, const T *k, const T *v, const float *g, con
 }
 
 #define K(NAME, T, TZ) extern "C" __global__ void NAME(const T *q, const T *k, const T *v, const float *g, const float *beta, const float *S, float *So, const float *w, const TZ *z, T *y, \
-	int Hk, int Hv, int dk, int dv, float scale, float eps, int l2, int gated, const float *alog, const float *dtb, int raw) { gdr_step<T, TZ>(q, k, v, g, beta, S, So, w, z, y, Hk, Hv, dk, dv, scale, eps, l2, gated, alog, dtb, raw); }
+	int Hk, int Hv, int dk, int dv, float scale, float eps, int l2, int gated, const float *alog, const float *dtb, int raw, int gh) { gdr_step<T, TZ>(q, k, v, g, beta, S, So, w, z, y, Hk, Hv, dk, dv, scale, eps, l2, gated, alog, dtb, raw, gh); }
 K(gdr_step_f16_f16, __half, __half)
 K(gdr_step_f16_f32, __half, float)
 K(gdr_step_f32_f16, float, __half)
