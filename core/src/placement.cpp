@@ -16,7 +16,6 @@
 #include <functional>
 #include <unistd.h>
 #include <condition_variable>
-#include <thread>
 
 namespace sk {
 
@@ -1085,19 +1084,41 @@ sk_status p_run(void *, void *plan, const DLManagedTensorVersioned *const *param
 }
 
 /* asynchronous: the same run on a thread of its own */
+/* Asynchronous runs: a plan of one stage (a replica, or one target) is the run of that stage's backend, asynchronous as it makes it
+ * (the iree plugin uploads on the caller's thread and executes on its own: device memory cannot be allocated from any thread). Plans of
+ * several stages run synchronously (pipelining is not done). */
 sk_status p_run_async(void *, void *plan, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs, sk_completion *done)
 {
 	PPlan *pl = (PPlan *)plan;
+	Stage *st = nullptr;
 	{
 		std::lock_guard<std::recursive_mutex> g(pl->mu);
-		if (pl->mode != PL_PLACE_REPLICATE && !pl->placed) return SK_E_UNSUPPORTED;   /* the first run plans (warnings and errors belong to the caller's thread) */
+		if (!pl->resolved) return SK_E_UNSUPPORTED;   /* the first run plans (warnings and errors belong to the synchronous run) */
+		if (pl->mode == PL_PLACE_REPLICATE) {
+			if (pl->reps.empty()) return SK_E_UNSUPPORTED;
+			uint32_t i = pl->rep_next.fetch_add(1) % (uint32_t)pl->reps.size();
+			pl = pl->reps[i].get();
+		}
 	}
-	std::thread([pl, params, inputs, scalars, outputs, done] {
-		sk_status st = run_placed(pl, params, inputs, scalars, outputs);
-		std::string msg = st == SK_OK ? "" : last_error()->message;
-		host_api.complete(done, st, st == SK_OK ? nullptr : msg.c_str());
-	}).detach();
-	return SK_OK;
+	std::lock_guard<std::recursive_mutex> g(pl->mu);
+	if (!pl->placed || pl->stages.size() != 1) return SK_E_UNSUPPORTED;
+	if (pl->dims.empty() && !pl->prog->ndim_ranges && observed_extent(pl->prog, inputs) > pl->planned_extent) return SK_E_UNSUPPORTED;   /* to plan again */
+	st = pl->stages[0].get();
+	const sk_program *p = pl->prog;
+	const SubProg &sp = st->sub;
+	if (st->host_take || !st->be->b.run_async || sp.param_src.size() != p->nparams || sp.in_src.size() != p->ninputs || sp.out_slot.size() != p->noutputs) return SK_E_UNSUPPORTED;
+	/* the stage is the whole program with the same numbering: the arrays pass through as they are */
+	for (size_t k = 0; k < sp.param_src.size(); k++) if (sp.param_src[k] != (int32_t)k) return SK_E_UNSUPPORTED;
+	for (size_t k = 0; k < sp.scalar_src.size(); k++) if (sp.scalar_src[k] != (int32_t)k) return SK_E_UNSUPPORTED;
+	for (size_t k = 0; k < sp.in_src.size(); k++) {
+		const sk_step &s = p->steps[sp.in_src[k]];
+		if (s.kind != SK_STEP_INPUT || s.index != (int32_t)k || !inputs[k] || !on_device(inputs[k], st->t)) return SK_E_UNSUPPORTED;
+	}
+	for (size_t k = 0; k < sp.out_slot.size(); k++) {
+		if (sp.out_slot[k] != p->outputs[k]) return SK_E_UNSUPPORTED;
+		for (size_t j = 0; j < k; j++) if (p->outputs[j] == p->outputs[k]) return SK_E_UNSUPPORTED;
+	}
+	return st->be->b.run_async(st->be->b.state, st->plan, params, inputs, scalars, outputs, done);
 }
 
 } // namespace

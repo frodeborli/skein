@@ -32,6 +32,8 @@ const char *ir_status_text(iree_status_t st, char *buf, size_t n)
 	return buf;
 }
 
+/* true if ok; a failed status is freed */
+static bool ir_ok(iree_status_t s) { if (iree_status_is_ok(s)) return true; iree_status_ignore(s); return false; }
 #define CHECK(st, what) do { iree_status_t st_ = (st); if (!iree_status_is_ok(st_)) { char b_[360]; snprintf(err, errlen, "%s: %s", what, ir_status_text(st_, b_, sizeof b_)); goto fail; } } while (0)
 
 bool ir_init(char *err, size_t errlen)
@@ -423,11 +425,13 @@ iree_hal_buffer_view_t *ir_view_host(ir_dev *d, void *data, size_t len, int dtyp
 		p.usage = IREE_HAL_BUFFER_USAGE_DEFAULT | IREE_HAL_BUFFER_USAGE_MAPPING;
 		r->cb = release_cb; r->ctx = release_ctx;
 		cb.fn = rel_fn; cb.user_data = r;
-		if (iree_status_is_ok(iree_hal_allocator_import_buffer(d->alloc, p, &ext, cb, &buf))) {
+		iree_status_t ist = iree_hal_allocator_import_buffer(d->alloc, p, &ext, cb, &buf);
+		if (iree_status_is_ok(ist)) {
 			CHECK(iree_hal_buffer_view_create(buf, (iree_host_size_t)nd, dims, et, IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR, iree_allocator_system(), &view), "creating a buffer view");
 			iree_hal_buffer_release(buf);
 			return view;
 		}
+		iree_status_ignore(ist);
 		free(r);
 		buf = NULL;
 	}
@@ -435,7 +439,7 @@ iree_hal_buffer_view_t *ir_view_host(ir_dev *d, void *data, size_t len, int dtyp
 	{
 		iree_hal_buffer_params_t p = dev_params(d);
 
-		if (!iree_status_is_ok(iree_hal_allocator_allocate_buffer(d->alloc, p, len ? len : 1, &buf))) { snprintf(err, errlen, "allocating %zu bytes of device memory on %s failed (the device is out of memory, or the allocation is above its limit)", len, d->name); goto fail; }
+		if (!ir_ok(iree_hal_allocator_allocate_buffer(d->alloc, p, len ? len : 1, &buf))) { snprintf(err, errlen, "allocating %zu bytes of device memory on %s failed (the device is out of memory, or the allocation is above its limit)", len, d->name); goto fail; }
 		if (len) CHECK(iree_hal_device_transfer_h2d(d->dev, data, buf, 0, len, IREE_HAL_TRANSFER_BUFFER_FLAG_DEFAULT, iree_infinite_timeout()), "uploading");
 		CHECK(iree_hal_buffer_view_create(buf, (iree_host_size_t)nd, dims, et, IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR, iree_allocator_system(), &view), "creating a buffer view");
 		iree_hal_buffer_release(buf);
@@ -463,7 +467,7 @@ static bool staging(ir_dev *d, bool write)
 	p.type = IREE_HAL_MEMORY_TYPE_HOST_LOCAL | IREE_HAL_MEMORY_TYPE_DEVICE_VISIBLE | (write ? 0 : IREE_HAL_MEMORY_TYPE_HOST_CACHED);
 	p.usage = IREE_HAL_BUFFER_USAGE_TRANSFER | IREE_HAL_BUFFER_USAGE_MAPPING;
 	p.access = IREE_HAL_MEMORY_ACCESS_ALL;
-	if (!iree_status_is_ok(iree_hal_allocator_allocate_buffer(d->alloc, p, STG_SIZE, slot))) { *slot = NULL; return false; }
+	if (!ir_ok(iree_hal_allocator_allocate_buffer(d->alloc, p, STG_SIZE, slot))) { *slot = NULL; return false; }
 	return true;
 }
 

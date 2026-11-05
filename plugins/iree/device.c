@@ -290,7 +290,8 @@ sk_status ir_transfer(const DLManagedTensorVersioned *src, const char *dst_devic
 			iree_hal_dim_t one = 1;
 
 			if (!reg_find(addr, &e)) return ir_fail(SK_E_DEVICE, "The tensor's memory on %s is gone", sd->name), SK_E_DEVICE;
-			if (!iree_status_is_ok(iree_hal_buffer_view_create(e.buf, 1, &one, IREE_HAL_ELEMENT_TYPE_UINT_8, IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR, iree_allocator_system(), &v))) { iree_hal_buffer_release(e.buf); return ir_fail(SK_E_DEVICE, "IREE could not create a buffer view"), SK_E_DEVICE; }
+			iree_status_t vst;
+			if (!iree_status_is_ok(vst = iree_hal_buffer_view_create(e.buf, 1, &one, IREE_HAL_ELEMENT_TYPE_UINT_8, IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR, iree_allocator_system(), &v))) { iree_status_ignore(vst); iree_hal_buffer_release(e.buf); return ir_fail(SK_E_DEVICE, "IREE could not create a buffer view"), SK_E_DEVICE; }
 			iree_hal_buffer_release(e.buf);
 			*out = wrap(sd, v, dt, t->ndim, t->shape, strides, (uint64_t)(addr - e.base), false);
 			return *out ? SK_OK : SK_E_DEVICE;
