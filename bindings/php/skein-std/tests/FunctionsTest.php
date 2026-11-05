@@ -253,3 +253,23 @@ t('causal_conv1d_update: the named composite (a kernel of the onnxruntime plugin
         close(flat($host($got[1])), flat($want[1]), 1e-6, "raw gates {$p[0]} state");
     }
 });
+
+t('add_rms_norm: rms_norm(x + r) and x + r; the named composite (a kernel of the onnxruntime plugin) equals its decomposition', function () {
+    mt_srand(9);
+    $vals = fn($n) => array_map(fn() => mt_rand(-2000, 2000) / 500, range(1, $n));
+    $host = fn($t) => $t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get());
+    $providers = isset(Skein\backends()['onnxruntime']) ? [['cpu']] : [];
+    if ($providers && in_array('cuda:0', Skein\backends()['onnxruntime'], true)) $providers[] = ['cuda', 'cpu'];
+    foreach ([DType::Float32, DType::Float16] as $dt) {
+        $in = ['x' => cast(F($vals(3 * 96), [1, 3, 96]), $dt)->compute(), 'r' => cast(F($vals(3 * 96), [1, 3, 96]), $dt)->compute()];
+        [$y, $sum] = Skein\add_rms_norm(new Input('x', $dt, [1, 3, 96]), new Input('r', $dt, [1, 3, 96]), F($vals(96), [96]), 1e-6, true);
+        $g = new Graph(['y' => $y, 'sum' => $sum]);
+        $want = $g->withBackend('reference')->compute($in);
+        close(flat(cast($want[1], DType::Float32)), flat(cast($in['x'] + $in['r'], DType::Float32)), 0.0, "{$dt->name} sum");
+        foreach ($providers as $p) {
+            $got = $g->withBackend('onnxruntime', ['providers' => $p])->compute($in);
+            close(flat(cast($host($got[1]), DType::Float32)), flat(cast($want[1], DType::Float32)), 0.0, "{$dt->name} {$p[0]} sum");
+            close(flat(cast($host($got[0]), DType::Float32)), flat(cast($want[0], DType::Float32)), $dt === DType::Float16 ? 8e-3 : 4e-6, "{$dt->name} {$p[0]} norm");
+        }
+    }
+});

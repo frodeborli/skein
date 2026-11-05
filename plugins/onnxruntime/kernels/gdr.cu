@@ -119,3 +119,31 @@ __device__ void conv_update(const T *x, const T *state, const T *w, T *y, T *so,
 #define KC(NAME, T) extern "C" __global__ void NAME(const T *x, const T *state, const T *w, T *y, T *so, int B, int C, int K, int act) { conv_update<T>(x, state, w, y, so, B, C, K, act); }
 KC(conv_update_f16, __half)
 KC(conv_update_f32, float)
+
+// RMSNorm over the last axis (the composites rms_norm and add_rms_norm): one block per row; with r, the row is x + r rounded to T (the residual add
+// of the decomposition, also written to sum); the statistics in Float32, y = gamma * v * rsqrt(mean(v^2) + eps) with gamma = w (or 1 + w) in Float32,
+// rounded once to T (the order of ONNX Runtime's SimplifiedLayerNormalization, which the decomposition ran as).
+template <typename T>
+__device__ void rms_rows(const T *x, const T *r, const float *w, T *y, T *sum, int rows, int D, float eps, int offset)
+{
+	extern __shared__ float rsh[];
+	int row = blockIdx.x;
+	if (row >= rows) return;
+	size_t base = (size_t)row * D;
+	float ss = 0.0f;
+	for (int i = threadIdx.x; i < D; i += blockDim.x) {
+		float v = ld(x, base + i);
+		if (r) { v = rnd<T>(v + ld(r, base + i)); st(sum, base + i, v); }
+		ss += v * v;
+	}
+	ss = block_sum(ss, rsh);
+	float inv = rsqrtf(ss / (float)D + eps);
+	for (int i = threadIdx.x; i < D; i += blockDim.x) {
+		float v = r ? ld(sum, base + i) : ld(x, base + i);
+		float g = offset ? 1.0f + w[i] : w[i];
+		st(y, base + i, g * v * inv);
+	}
+}
+#define KR(NAME, T) extern "C" __global__ void NAME(const T *x, const T *r, const float *w, T *y, T *sum, int rows, int D, float eps, int offset) { rms_rows<T>(x, r, w, y, sum, rows, D, eps, offset); }
+KR(rms_rows_f16, __half)
+KR(rms_rows_f32, float)

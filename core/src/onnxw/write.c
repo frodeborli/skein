@@ -580,6 +580,18 @@ static bool tr_composite(T *c, int slot, const sk_step *s, const char *name, con
 		V y;
 
 		if (d < 1) { fail(c, "rms_norm needs a known last dimension"); return false; }
+		if (!before && s->noperands >= 2 && (xdt == SK_FLOAT16 || xdt == SK_FLOAT32)) {   /* the plugin's kernel: x read in its dtype, the statistics in Float32, rounded once */
+			const char *rin[2] = { OPV(0).name, cv(c, OPV(1), SK_FLOAT32).name };
+			A rat[2] = { AF("eps", (float)cattr_dbl(attrs, "eps", 1e-6)), AI("offset", offset) };
+			const char *ro[1];
+			node_domain_n(c, xdt == SK_FLOAT16 ? "RmsNormF16" : "RmsNormF32", "skein", 2, rin, rat, 2, 1, ro);
+			add_domain(c, "skein", 1);
+			c->extout[slot] = safe_emalloc(1, sizeof(char *), 0);
+			c->extn[slot] = 1;
+			c->extout[slot][0] = (char *)ro[0];
+			c->val[slot] = mk("", SK_FLOAT32);
+			return true;
+		}
 		ones = n2(c, "Expand", k_scalar(c, SK_FLOAT32, 0, 1.0), k_i64(c, d));
 		if (s->noperands >= 2) {
 			scale = cv(c, OPV(1), SK_FLOAT32).name;
@@ -609,6 +621,22 @@ static bool tr_composite(T *c, int slot, const sk_step *s, const char *name, con
 		for (int j = 0; j < 8; j++) in[j] = cv(c, OPV(j), j <= 2 || j == 7 ? t : SK_FLOAT32).name;
 		for (int j = 8; j < 10; j++) in[j] = s->noperands == 10 ? cv(c, OPV(j), SK_FLOAT32).name : k_scalar(c, SK_FLOAT32, 0, 0.0);   /* A_log, dt_bias: the gates computed by the kernel */
 		node_domain_n(c, t == SK_FLOAT16 ? "GatedDeltaRuleStepF16" : "GatedDeltaRuleStepF32", "skein", 10, in, at, 5, 2, outs);
+		add_domain(c, "skein", 1);
+		c->extout[slot] = safe_emalloc(2, sizeof(char *), 0);
+		c->extn[slot] = 2;
+		c->extout[slot][0] = (char *)outs[0];
+		c->extout[slot][1] = (char *)outs[1];
+		c->val[slot] = mk("", SK_FLOAT32);
+		return true;
+	}
+	if (!strcmp(name, "add_rms_norm")) {
+		/* operands: x, the residual r (same shape and dtype), the weight [D]: skein.AddRmsNorm of the plugin. Results: rms_norm(x + r), x + r */
+		int t = c->p->steps[s->operands[0]].dtype;
+		const char *in[3] = { OPV(0).name, cv(c, OPV(1), t).name, cv(c, OPV(2), SK_FLOAT32).name }, *outs[2];
+		A at[2] = { AF("eps", (float)cattr_dbl(attrs, "eps", 1e-6)), AI("offset", cattr_int(attrs, "offset", 0)) };
+
+		if (s->noperands != 3 || (t != SK_FLOAT16 && t != SK_FLOAT32)) { fail(c, "add_rms_norm takes x, the residual and the weight, in Float16 or Float32"); return false; }
+		node_domain_n(c, t == SK_FLOAT16 ? "AddRmsNormF16" : "AddRmsNormF32", "skein", 3, in, at, 2, 2, outs);
 		add_domain(c, "skein", 1);
 		c->extout[slot] = safe_emalloc(2, sizeof(char *), 0);
 		c->extn[slot] = 2;
@@ -1038,6 +1066,13 @@ bool ow_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen
 			if ((s->noperands != 8 && s->noperands != 10) || qs->ndim != 3 || vs->ndim != 3 || ss->ndim != 4) NO("gated_delta_rule_step: q, k, v of rank 3, the state of rank 4");
 			if (qs->dtype != SK_FLOAT16 && qs->dtype != SK_FLOAT32) NO("gated_delta_rule_step in %s (the kernel takes Float16 or Float32)", ow_dt_name(qs->dtype));
 			if (vs->dims[2] > 1024) NO("gated_delta_rule_step: a value head of more than 1024");
+			return true;
+		}
+		if (!strcmp(cn, "add_rms_norm")) {
+			const sk_step *xs = &p->steps[s->operands[0]];
+
+			if (s->noperands != 3 || xs->ndim < 1 || xs->dims[xs->ndim - 1] < 1) NO("add_rms_norm needs a known last dimension");
+			if (xs->dtype != SK_FLOAT16 && xs->dtype != SK_FLOAT32) NO("add_rms_norm of %s", ow_dt_name(xs->dtype));
 			return true;
 		}
 		if (!strcmp(cn, "causal_conv1d_update")) {

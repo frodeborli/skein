@@ -3,7 +3,7 @@ namespace Skein\models;
 
 use Buffers\{DType, Tensor};
 use Skein\{Expression, Graph, Input};
-use function Skein\{apply_rope, argmax, attention_kv, cast, causal_conv1d_update, concat, equal, exp, gated_delta_rule_chunk, gated_delta_rule_decode, gated_delta_rule_step, iota, less, matmul, maximum, neg, permute_dims, reshape, repeat_interleave, rms_norm, rope_cos_sin, rope_inv_freq, sigmoid, silu, slice, softplus, sum, take, topk, where};
+use function Skein\{add_rms_norm, apply_rope, argmax, attention_kv, cast, causal_conv1d_update, concat, equal, exp, gated_delta_rule_chunk, gated_delta_rule_decode, gated_delta_rule_step, iota, less, matmul, maximum, neg, permute_dims, reshape, repeat_interleave, rms_norm, rope_cos_sin, rope_inv_freq, sigmoid, silu, slice, softplus, sum, take, topk, where};
 
 /**
  * Qwen3.5 (text): a hybrid of gated delta-rule linear attention layers (a short causal convolution and a recurrent matrix state per layer) and full attention layers (grouped query
@@ -78,6 +78,12 @@ final class Qwen3_5 extends CausalLM
     private function norm(Expression|Tensor $x, string $name): Expression
     {
         return rms_norm($x, $this->weights->converted($this->prefix . $name, DType::Float32), (float)($this->config['rms_norm_eps'] ?? 1e-6), offset: true);
+    }
+
+    /** rms_norm($x + $residual) with the model's norm $name, and the sum: one kernel where the backend has it */
+    private function addNorm(Expression|Tensor $x, Expression|Tensor $residual, string $name): array
+    {
+        return add_rms_norm($x, $residual, $this->weights->converted($this->prefix . $name, DType::Float32), (float)($this->config['rms_norm_eps'] ?? 1e-6), offset: true);
     }
 
     /** the gated delta rule layer for $t tokens ($x [1, T, hidden]). @return array{Expression, array<string, Expression>} the output and the new states */
@@ -322,22 +328,24 @@ final class Qwen3_5 extends CausalLM
         $positions = reshape($position, [1]) + iota(1, 0, $t);                              // [T]
         [$cos, $sin] = rope_cos_sin(reshape($positions, [1, 1, $t]), rope_inv_freq($rd, $theta));   // [1,1,T,rd]
         $out = [];
+        $pending = null;   // the MLP output of the last layer, added to the residual stream by the next norm (add_rms_norm: one kernel)
         foreach ($this->layerTypes() as $l => $type) {
-            $r = $x;
-            $n = $this->norm($x, "layers.$l.input_layernorm.weight");
+            if ($pending === null) {
+                $n = $this->norm($x, "layers.$l.input_layernorm.weight");
+            } else {
+                [$n, $x] = $this->addNorm($x, $pending, "layers.$l.input_layernorm.weight");
+            }
             [$mix, $new] = $type === 'linear_attention' ? $this->linearAttention($l, $n, $state, $t) : $this->fullAttention($l, $n, $state, $cos, $sin, $position, $t);
             foreach ($new as $name => $e) {
                 $out["out.$name"] = $e;
             }
-            $x = $r + $mix;
-            $r = $x;
-            $n = $this->norm($x, "layers.$l.post_attention_layernorm.weight");
-            $x = $r + $this->linear(silu($this->linear($n, "layers.$l.mlp.gate_proj")) * $this->linear($n, "layers.$l.mlp.up_proj"), "layers.$l.mlp.down_proj");
+            [$n, $x] = $this->addNorm($x, $mix, "layers.$l.post_attention_layernorm.weight");
+            $pending = $this->linear(silu($this->linear($n, "layers.$l.mlp.gate_proj")) * $this->linear($n, "layers.$l.mlp.up_proj"), "layers.$l.mlp.down_proj");
         }
         if (!$head) {
             return new Graph($out);
         }
-        $x = $this->norm($x, 'norm.weight');
+        [$x] = $this->addNorm($x, $pending, 'norm.weight');
         $headW = $this->weights->converted($this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName(), $this->dtype);
         $logits = cast(reshape(matmul($x, permute_dims($headW, [1, 0])), [1, $this->vocabSize()]), DType::Float32);
         $extra = [];

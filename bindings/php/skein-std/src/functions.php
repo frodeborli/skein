@@ -77,6 +77,20 @@ function rms_norm(Tensor|Expression $x, Tensor|Expression|null $weight, float $e
     return rms_norm_decomposed($x, $weight, $eps, $offset, $castBeforeScale, $compute);
 }
 
+/**
+ * rms_norm($x + $residual, ...) and the sum itself (the residual stream of a transformer: the sum feeds the next layer, its norm this one), the sum in
+ * the dtype of $x. A named composite ("add_rms_norm"): one kernel of the onnxruntime plugin; the decomposition elsewhere. @return array{Expression, Expression}
+ */
+function add_rms_norm(Tensor|Expression $x, Tensor|Expression $residual, Tensor|Expression $weight, float $eps = 1e-6, bool $offset = false): array
+{
+    $decompose = fn(array $o, array $a) => [rms_norm_decomposed($o[0] + $o[1], $o[2], $a['eps'], (bool)$a['offset']), $o[0] + $o[1]];
+    if (getenv('SKEIN_NO_FUSED_NORM') || $x->dtype === null) {
+        return $decompose([$x, $residual, $weight], ['eps' => $eps, 'offset' => (int)$offset]);
+    }
+    $shape = array_map(fn($d) => is_int($d) ? $d : null, $x->shape->toArray());
+    return composite('add_rms_norm', [$x, $residual, $weight], ['eps' => $eps, 'offset' => (int)$offset], [[$x->dtype, $shape], [$x->dtype, $shape]], $decompose, ['onnxruntime']);
+}
+
 /** the decomposition of rms_norm() */
 function rms_norm_decomposed(Tensor|Expression $x, Tensor|Expression|null $weight, float $eps = 1e-6, bool $offset = false, bool $castBeforeScale = false, DType $compute = DType::Float32): Expression
 {
