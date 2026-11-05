@@ -1,0 +1,108 @@
+<?php
+namespace Skein\models;
+
+use Buffers\DType;
+use Skein\{Graph, Input};
+use function Skein\{apply_rope, argmax, attention_kv, cast, iota, less, permute_dims, reshape, rms_norm, rope_cos_sin, rope_inv_freq, silu, take, topk};
+
+/**
+ * The Llama family: RMSNorm, rotary embeddings, grouped-query attention, a gated SiLU MLP (Llama 2/3, SmolLM2, Mistral, Qwen2/3 without the biases and the QK norm...). Weights as in
+ * transformers: model.embed_tokens, model.layers.N.{input_layernorm, self_attn.{q,k,v,o}_proj, post_attention_layernorm, mlp.{gate,up,down}_proj}, model.norm, lm_head (absent when tied).
+ */
+class Llama extends CausalLM
+{
+    protected function embeddingName(): string
+    {
+        return $this->prefix . 'embed_tokens.weight';
+    }
+
+    private function layers(): int
+    {
+        return (int)$this->config['num_hidden_layers'];
+    }
+
+    private function heads(): int
+    {
+        return (int)$this->config['num_attention_heads'];
+    }
+
+    private function kvHeads(): int
+    {
+        return (int)($this->config['num_key_value_heads'] ?? $this->heads());
+    }
+
+    private function headDim(): int
+    {
+        return (int)($this->config['head_dim'] ?? intdiv($this->hiddenSize(), $this->heads()));
+    }
+
+    public function stateSpec(int $maxLen): array
+    {
+        $spec = [];
+        for ($l = 0; $l < $this->layers(); $l++) {
+            $spec["k.$l"] = [$this->dtype, [1, $this->kvHeads(), $maxLen, $this->headDim()]];
+            $spec["v.$l"] = [$this->dtype, [1, $this->kvHeads(), $maxLen, $this->headDim()]];
+        }
+        return $spec;
+    }
+
+    public function step(int $maxLen, bool $embedInGraph = true, int $sampleK = 0): Graph
+    {
+        return $this->build($maxLen, 1, $embedInGraph, true, $sampleK);
+    }
+
+    public function prefill(int $maxLen, int $chunk, bool $embedInGraph = true): ?Graph
+    {
+        return $this->build($maxLen, $chunk, $embedInGraph, false);
+    }
+
+    private function build(int $maxLen, int $t, bool $embedInGraph, bool $head, int $sampleK = 0): Graph
+    {
+        $c = $this->config;
+        $eps = (float)($c['rms_norm_eps'] ?? 1e-5);
+        $theta = (float)($c['rope_theta'] ?? ($c['rope_parameters']['rope_theta'] ?? 10000.0));
+        $h = $this->heads();
+        $hk = $this->kvHeads();
+        $d = $this->headDim();
+        $position = new Input('position', DType::Int64, [1]);
+        if ($embedInGraph) {
+            $token = new Input($t === 1 ? 'token' : 'tokens', DType::Int64, [$t]);
+            $x = reshape(take($this->weights->converted($this->embeddingName(), $this->dtype), $token, 0), [1, $t, $this->hiddenSize()]);
+        } else {
+            $x = new Input('embeds', $this->dtype, [1, $t, $this->hiddenSize()]);
+        }
+        $state = [];
+        foreach ($this->stateSpec($maxLen) as $name => [$dt, $shape]) {
+            $state[$name] = new Input($name, $dt, $shape);
+        }
+        $positions = reshape($position, [1]) + iota(1, 0, $t);                                // [T]
+        [$cos, $sin] = rope_cos_sin(reshape($positions, [1, 1, $t]), rope_inv_freq($d, $theta));   // [1,1,T,d]
+        $out = [];
+        for ($l = 0; $l < $this->layers(); $l++) {
+            $p = "layers.$l.";
+            $r = $x;
+            $n = rms_norm($x, $this->w($p . 'input_layernorm.weight'), $eps, castBeforeScale: true);
+            $q = permute_dims(reshape($this->linear($n, $p . 'self_attn.q_proj'), [1, $t, $h, $d]), [0, 2, 1, 3]);
+            $k = permute_dims(reshape($this->linear($n, $p . 'self_attn.k_proj'), [1, $t, $hk, $d]), [0, 2, 1, 3]);
+            $v = $this->linear($n, $p . 'self_attn.v_proj');
+            $q = reshape(permute_dims(apply_rope($q, $cos, $sin), [0, 2, 1, 3]), [1, $t, $h * $d]);
+            $k = reshape(permute_dims(apply_rope($k, $cos, $sin), [0, 2, 1, 3]), [1, $t, $hk * $d]);
+            [$a, $out["out.k.$l"], $out["out.v.$l"]] = attention_kv($q, $k, $v, $state["k.$l"], $state["v.$l"], $position, $h, $hk);   // [1,T,h*d]; the caches are written in place where the backend can
+            $x = $r + $this->linear($a, $p . 'self_attn.o_proj');
+            $r = $x;
+            $n = rms_norm($x, $this->w($p . 'post_attention_layernorm.weight'), $eps, castBeforeScale: true);
+            $x = $r + $this->linear(silu($this->linear($n, $p . 'mlp.gate_proj')) * $this->linear($n, $p . 'mlp.up_proj'), $p . 'mlp.down_proj');
+        }
+        if (!$head) {
+            return new Graph($out);
+        }
+        $x = rms_norm($x, $this->w('norm.weight'), $eps, castBeforeScale: true);
+        $headW = $this->weights->converted($this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName(), $this->dtype);
+        $logits = cast(reshape(\Skein\matmul($x, permute_dims($headW, [1, 0])), [1, $this->vocabSize()]), DType::Float32);
+        $extra = [];
+        if ($sampleK > 0) {
+            [$extra['top.values'], $extra['top.indices']] = topk($logits, $sampleK, -1);
+        }
+        return new Graph(['logits' => $logits, 'next' => argmax($logits, -1)] + $extra + $out);
+    }
+}

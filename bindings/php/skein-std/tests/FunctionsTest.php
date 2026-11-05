@@ -1,0 +1,174 @@
+<?php
+use Buffers\DType;
+use Skein\{Graph, Input};
+use function Skein\{abs, mean, min, minimum, rsqrt, log1p, rms_norm, layer_norm, silu, gelu, softplus, l2_normalize, softmax, log_softmax, argmax, repeat_interleave, tril_mask, cast};
+
+t('mean, abs, min, minimum, rsqrt, log1p', function () {
+    $x = F([1, -2, 3, 4, 5, -6], [2, 3]);
+    close(flat(mean($x, 1)), [2 / 3, 1]);
+    close(flat(mean($x, null)), [5 / 6]);
+    close(flat(abs($x)), [1, 2, 3, 4, 5, 6]);
+    close(flat(min($x, 1)), [-2, -6]);
+    close(flat(minimum($x, 0.0)), [0, -2, 0, 0, 0, -6]);
+    close(flat(rsqrt(F([4.0, 16.0]))), [0.5, 0.25]);
+    close(flat(log1p(F([0.0, 1.0]))), [0, log(2)]);
+});
+
+t('rms_norm: Llama and Qwen3.5 conventions', function () {
+    $x = F([1, 2, 3, 4], [1, 4]);
+    $w = F([0.5, 1, 1.5, 2], [4]);
+    $r = 1 / sqrt((1 + 4 + 9 + 16) / 4 + 1e-6);
+    close(flat(rms_norm($x, $w, 1e-6)), array_map(fn($v, $ww) => $v * $r * $ww, [1, 2, 3, 4], [0.5, 1, 1.5, 2]));
+    close(flat(rms_norm($x, $w, 1e-6, offset: true)), array_map(fn($v, $ww) => $v * $r * (1 + $ww), [1, 2, 3, 4], [0.5, 1, 1.5, 2]));
+});
+
+t('layer_norm', function () {
+    $x = F([1, 2, 3, 6], [1, 4]);
+    $mu = 3.0;
+    $var = ((4 + 1 + 0 + 9) / 4);
+    $s = 1 / sqrt($var + 1e-5);
+    close(flat(layer_norm($x, F([1, 1, 1, 1]), F([0, 0, 0, 1]))), [(1 - $mu) * $s, (2 - $mu) * $s, 0, (6 - $mu) * $s + 1]);
+});
+
+t('silu, gelu, softplus, l2_normalize', function () {
+    $v = [-3.0, -0.5, 0.0, 0.5, 3.0, 30.0];
+    close(flat(silu(F($v))), array_map(fn($x) => $x / (1 + exp(-$x)), $v), 1e-5);
+    $erf = function (float $x): float { // Abramowitz-Stegun is too coarse: series
+        $s = 0.0; $t = $x; for ($n = 0; $n < 60; $n++) { $s += $t / (2 * $n + 1); $t *= -$x * $x / ($n + 1); } return 2 / sqrt(M_PI) * $s; };
+    close(flat(gelu(F($v))), array_map(fn($x) => 0.5 * $x * (1 + $erf($x / sqrt(2))), array_slice($v, 0, 5)) + [5 => 30.0], 1e-4);
+    close(flat(gelu(F([0.5, -1.0]), true)), [0.5 * 0.5 * (1 + tanh(0.7978845608 * (0.5 + 0.044715 * 0.125))), 0.5 * -1 * (1 + tanh(0.7978845608 * (-1 - 0.044715)))], 1e-5);
+    close(flat(softplus(F($v))), array_map(fn($x) => $x > 20 ? $x : log(1 + exp($x)), $v), 1e-5);
+    close(flat(l2_normalize(F([3, 4]), -1, 0.0)), [0.6, 0.8]);
+});
+
+t('softmax, log_softmax, argmax', function () {
+    $x = F([1, 2, 3, 1, 1, 1], [2, 3]);
+    $e = [exp(1), exp(2), exp(3)];
+    $s = array_sum($e);
+    close(flat(softmax($x)), [$e[0] / $s, $e[1] / $s, $e[2] / $s, 1 / 3, 1 / 3, 1 / 3]);
+    close(flat(log_softmax($x)), [log($e[0] / $s), log($e[1] / $s), log($e[2] / $s), log(1 / 3), log(1 / 3), log(1 / 3)], 1e-5);
+    check(flat(argmax($x)) === [2, 0], 'argmax: ' . json_encode(flat(argmax($x))));
+    check(flat(argmax(F([5, 5, 1]))) === [0]);
+});
+
+t('repeat_interleave, tril_mask', function () {
+    $x = F([1, 2, 3, 4, 5, 6], [2, 3]);
+    close(flat(repeat_interleave($x, 2, 0)), [1, 2, 3, 1, 2, 3, 4, 5, 6, 4, 5, 6]);
+    close(flat(repeat_interleave($x, 2, 1)), [1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6]);
+    check(array_map('intval', flat(tril_mask(3, 3))) === [1, 0, 0, 1, 1, 0, 1, 1, 1]);
+});
+
+t('norms in a graph with symbolic inputs agree with eager values', function () {
+    $x = new Input('x', DType::Float32, [null, 4]);
+    $g = new Graph(['y' => softmax(rms_norm($x, F([1, 1, 1, 1]), 1e-6))]);
+    [$y] = $g->compute(['x' => F([1, 2, 3, 4, 4, 3, 2, 1], [2, 4])]);
+    $a = flat($y);
+    close([array_sum(array_slice($a, 0, 4)), array_sum(array_slice($a, 4, 4))], [1, 1]);
+});
+
+t('rope: cos/sin tables, rotate_half, full and partial rotary', function () {
+    $inv = Skein\rope_inv_freq(4, 10000.0);
+    close(flat($inv), [1.0, 0.01]);
+    [$c, $s] = Skein\rope_cos_sin(I([0, 3]), $inv);
+    $a = [3 * 1.0, 3 * 0.01];
+    close(flat($c), [1, 1, 1, 1, cos($a[0]), cos($a[1]), cos($a[0]), cos($a[1])]);
+    close(flat(Skein\rotate_half(F([1, 2, 3, 4], [1, 4]))), [-3, -4, 1, 2]);
+    $x = F([1, 2, 3, 4, 5, 6], [1, 6]);
+    [$c, $s] = Skein\rope_cos_sin(I([3]), $inv);
+    $full = flat(Skein\apply_rope(F([1, 2, 3, 4], [1, 4]), $c, $s));
+    $cc = [cos($a[0]), cos($a[1]), cos($a[0]), cos($a[1])]; $ss = [sin($a[0]), sin($a[1]), sin($a[0]), sin($a[1])];
+    close($full, [1 * $cc[0] + -3 * $ss[0], 2 * $cc[1] + -4 * $ss[1], 3 * $cc[2] + 1 * $ss[2], 4 * $cc[3] + 2 * $ss[3]], 1e-5);
+    $part = flat(Skein\apply_rope($x, $c, $s, 4));
+    close(array_slice($part, 4), [5, 6]);
+    close(array_slice($part, 0, 4), $full, 1e-6);
+});
+
+t('attention: GQA agrees with a direct computation; causal mask; cache_set', function () {
+    // 2 query heads share 1 kv head; Tq = 2, S = 3, D = 2
+    $q = F([1, 0, 0, 1, 1, 1, -1, 1], [1, 2, 2, 2]);      // [B=1, Hq=2, Tq=2, D=2]
+    $k = F([1, 0, 0, 1, 1, 1], [1, 1, 3, 2]);
+    $v = F([1, 2, 3, 4, 5, 6], [1, 1, 3, 2]);
+    $mask = Skein\tril_mask(2, 3, 1);                     // query i sees keys <= i + 1
+    $got = flat(Skein\attention($q, $k, $v, $mask));
+    $qs = [[[1, 0], [0, 1]], [[1, 1], [-1, 1]]];
+    $ks = [[1, 0], [0, 1], [1, 1]]; $vs = [[1, 2], [3, 4], [5, 6]];
+    $want = [];
+    foreach ($qs as $head) foreach ($head as $i => $qq) {
+        $sc = []; foreach ($ks as $j => $kk) { $sc[$j] = $j <= $i + 1 ? ($qq[0] * $kk[0] + $qq[1] * $kk[1]) / sqrt(2) : -INF; }
+        $mx = max($sc); $e = array_map(fn($x) => exp($x - $mx), $sc); $z = array_sum($e);
+        $o = [0, 0]; foreach ($e as $j => $ee) { $o[0] += $ee / $z * $vs[$j][0]; $o[1] += $ee / $z * $vs[$j][1]; }
+        array_push($want, ...$o);
+    }
+    close($got, $want, 1e-5);
+    $c = F([0, 0, 0, 0, 0, 0], [1, 1, 3, 2]);
+    close(flat(Skein\cache_set($c, F([7, 8], [1, 1, 1, 2]), I([1]))), [0, 0, 7, 8, 0, 0]);
+});
+
+t('gated delta rule: the chunked form equals the recurrent form token by token', function () {
+    mt_srand(5);
+    $B = 1; $T = 7; $H = 3; $dk = 4; $dv = 5;
+    $rnd = fn($n) => array_map(fn() => mt_rand(-1000, 1000) / 1000.0, range(1, $n));
+    $q = F($rnd($B * $T * $H * $dk), [$B, $T, $H, $dk]);
+    $k = F($rnd($B * $T * $H * $dk), [$B, $T, $H, $dk]);
+    $v = F($rnd($B * $T * $H * $dv), [$B, $T, $H, $dv]);
+    $g = F(array_map(fn($x) => -\abs($x) * 0.5, $rnd($B * $T * $H)), [$B, $T, $H]);
+    $beta = F(array_map(fn($x) => 1 / (1 + exp(-$x)), $rnd($B * $T * $H)), [$B, $T, $H]);
+    $s0 = F($rnd($B * $H * $dk * $dv), [$B, $H, $dk, $dv]);
+    [$o, $sT] = Skein\gated_delta_rule_chunk($q, $k, $v, $g, $beta, $s0);
+    $S = $s0; $want = [];
+    for ($i = 0; $i < $T; $i++) {
+        $sl = fn($x, $nd) => Skein\reshape(Skein\slice($x, array_merge([[null, null]], [[$i, $i + 1]], array_fill(0, $nd - 2, [null, null]))), array_merge([$B], array_slice($x->shape->toArray(), 2)));
+        [$oi, $S] = Skein\gated_delta_rule_step($sl($q, 4), $sl($k, 4), $sl($v, 4), $sl($g, 3), $sl($beta, 3), $S);
+        $S = $S->compute();
+        $want[] = flat($oi);
+    }
+    $got = flat($o);
+    // chunk output is [B, T, H, dv]; the per-token outputs are [B, H, dv]
+    $flatWant = []; foreach ($want as $w) foreach ($w as $x) $flatWant[] = $x;
+    close($got, $flatWant, 1e-4, 'outputs');
+    close(flat($sT), flat($S), 1e-4, 'final state');
+});
+
+t('cache_set_chunk writes T tokens at their positions, leaving the rest', function () {
+    $c = F([1, 1, 2, 2, 3, 3, 4, 4], [1, 1, 4, 2]);
+    $new = F([9, 9, 8, 8], [1, 1, 2, 2]);
+    close(flat(Skein\cache_set_chunk($c, $new, I([1, 3]))), [1, 1, 9, 9, 3, 3, 8, 8]);
+    close(flat(Skein\cache_set_chunk($c, F([7, 7], [1, 1, 1, 2]), I([0]))), [7, 7, 2, 2, 3, 3, 4, 4]);
+});
+
+foreach ([1, 3] as $T) {
+    t("attention_kv ($T token" . ($T > 1 ? 's' : '') . "): the decomposition equals cache_set + attention; the fused kernel equals it, in place", function () use ($T) {
+        [$H, $Hk, $D, $MAX, $pos] = [4, 2, 8, 16, 5];
+        mt_srand(11);
+        $rnd = fn(array $shape) => F(array_map(fn() => mt_rand() / mt_getrandmax() - 0.5, range(1, array_product($shape))), $shape);
+        $in = ['q' => $rnd([1, $T, $H * $D]), 'k' => $rnd([1, $T, $Hk * $D]), 'v' => $rnd([1, $T, $Hk * $D]), 'kc' => $rnd([1, $Hk, $MAX, $D]), 'vc' => $rnd([1, $Hk, $MAX, $D]), 'pos' => I([$pos])];
+        $x = fn(string $n, array $shape, DType $dt = DType::Float32) => new Input($n, $dt, $shape);
+        [$o, $kc2, $vc2] = Skein\attention_kv($x('q', [1, $T, $H * $D]), $x('k', [1, $T, $Hk * $D]), $x('v', [1, $T, $Hk * $D]), $x('kc', [1, $Hk, $MAX, $D]), $x('vc', [1, $Hk, $MAX, $D]), $x('pos', [1], DType::Int64), $H, $Hk);
+        $g = new Graph(['o' => $o, 'kc' => $kc2, 'vc' => $vc2]);
+        // the previous formulation: where / one-hot cache writes, attention over the whole cache with a position mask
+        $q4 = Skein\permute_dims(Skein\reshape($in['q'], [1, $T, $H, $D]), [0, 2, 1, 3]);
+        $k4 = Skein\permute_dims(Skein\reshape($in['k'], [1, $T, $Hk, $D]), [0, 2, 1, 3]);
+        $v4 = Skein\permute_dims(Skein\reshape($in['v'], [1, $T, $Hk, $D]), [0, 2, 1, 3]);
+        $positions = Skein\iota(1, 0, $T) + $pos;
+        $kc = $T === 1 ? Skein\cache_set($in['kc'], $k4, I([$pos])) : Skein\cache_set_chunk($in['kc'], $k4, $positions);
+        $vc = $T === 1 ? Skein\cache_set($in['vc'], $v4, I([$pos])) : Skein\cache_set_chunk($in['vc'], $v4, $positions);
+        $mask = Skein\less(Skein\iota(2, 1, $MAX), Skein\reshape($positions, [$T, 1]) + 1);
+        $want = flat(Skein\reshape(Skein\permute_dims(Skein\attention($q4, $kc, $vc, $mask), [0, 2, 1, 3]), [1, $T, $H * $D]));
+        $ref = $g->withBackend('reference')->compute($in);
+        close(flat($ref[0]), $want, 1e-5, 'output');
+        close(flat($ref[1]), flat($kc), 1e-6, 'key cache');
+        if (!isset(Skein\backends()['onnxruntime'])) { echo "     (skipped: no onnxruntime backend)\n"; return; }
+        $ort = $g->withBackend('onnxruntime');
+        $got = $ort->compute($in);
+        close(flat($got[0]), $want, 1e-5, 'fused output');
+        $kcT = $rnd([1, $Hk, $MAX, $D]); $vcT = $rnd([1, $Hk, $MAX, $D]);
+        mt_srand(11); $rnd2 = fn(array $shape) => F(array_map(fn() => mt_rand() / mt_getrandmax() - 0.5, range(1, array_product($shape))), $shape);
+        $rnd2([1, $T, $H * $D]); $rnd2([1, $T, $Hk * $D]); $rnd2([1, $T, $Hk * $D]);
+        $kcT = $rnd2([1, $Hk, $MAX, $D]); $vcT = $rnd2([1, $Hk, $MAX, $D]);
+        $o2 = new Buffers\Buffer(4 * $T * $H * $D);
+        $ort->computeInto(['o' => $o2->view(DType::Float32, [1, $T, $H * $D]), 'kc' => $kcT, 'vc' => $vcT], ['q' => $in['q'], 'k' => $in['k'], 'v' => $in['v'], 'kc' => $kcT, 'vc' => $vcT, 'pos' => $in['pos']]);
+        close(flat($o2->view(DType::Float32, [1, $T, $H * $D])), $want, 1e-5, 'in place output');
+        close(flat($kcT), flat($kc), 1e-6, 'key cache written in place');
+        close(flat($vcT), flat($vc), 1e-6, 'value cache written in place');
+    });
+}

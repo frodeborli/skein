@@ -1,0 +1,106 @@
+<?php
+namespace Skein\models;
+
+use Buffers\{Buffer, DType, Tensor};
+use Skein\{Expression, Graph, Input};
+use Skein\safetensors\Weights;
+use function Skein\{cast, matmul, permute_dims, take, reshape};
+
+/**
+ * A decoder-only language model built by hand from its weights: the base of the architectures in this package. A model is a recipe: `step()` returns a Graph that runs ONE token through
+ * the network, with the key/value caches and recurrent states as graph inputs and their new values as graph outputs (named "out.<state>"), so that the same graph serves every position:
+ * the shapes never change (the caches have their final length), which is what lets a backend compile it once, and replay it (CUDA graphs).
+ *
+ * Graph inputs: `token` (Int64 [1]) or, with `embedInGraph: false`, `embeds` ([1, 1, hidden], what embed() returns); `position` (Int64 [1]); one input per entry of stateSpec().
+ * Graph outputs: `logits` (Float32 [1, vocab]), `next` (Int64 [1]: the greedy token), with $sampleK > 0 also `top.values` (Float32 [1, K]) and `top.indices` (Int64 [1, K]): the K highest
+ * logits and their tokens, chosen on the device so that sampling needs only those few numbers, and "out.<state>" for every state.
+ */
+abstract class CausalLM
+{
+    /** @var array<string, mixed> the text configuration of config.json */
+    public readonly array $config;
+
+    public function __construct(public readonly Weights $weights, array $config, public readonly DType $dtype = DType::Float32, protected string $prefix = 'model.')
+    {
+        $this->config = $config;
+    }
+
+    public function vocabSize(): int
+    {
+        return (int)$this->config['vocab_size'];
+    }
+
+    public function hiddenSize(): int
+    {
+        return (int)$this->config['hidden_size'];
+    }
+
+    /** @return array<string, array{DType, list<int>}> the state tensors a step takes and returns: name => [dtype, shape] */
+    abstract public function stateSpec(int $maxLen): array;
+
+    /**
+     * The states that a step writes over the memory it read them from (the key/value caches: attention_kv updates them in place where the backend can): the other states are written
+     * to a second set of tensors, so that the new state does not overwrite the old one while it is read.
+     *
+     * @return list<string>
+     */
+    public function inPlaceStates(): array
+    {
+        return array_values(array_filter(array_keys($this->stateSpec(1)), fn($n) => $n[0] === 'k' && $n[1] === '.' || $n[0] === 'v' && $n[1] === '.'));
+    }
+
+    /** the graph of one step (see the class comment) */
+    abstract public function step(int $maxLen, bool $embedInGraph = true, int $sampleK = 0): Graph;
+
+    /** the graph of $chunk tokens at once (inputs `tokens` or `embeds`, `position`, the states; outputs the new states only), or null when the model has no chunked form */
+    public function prefill(int $maxLen, int $chunk, bool $embedInGraph = true): ?Graph
+    {
+        return null;
+    }
+
+    /** zeroed state tensors for a context of $maxLen tokens (host memory; move them with ->to($device)) */
+    public function newState(int $maxLen): array
+    {
+        $out = [];
+        foreach ($this->stateSpec($maxLen) as $name => [$dt, $shape]) {
+            $out[$name] = (new Buffer(max(1, (int)array_product($shape)) * $dt->byteSize()))->view($dt, $shape);
+        }
+        return $out;
+    }
+
+    /** the embedding of one token id as a [1, 1, hidden] tensor in the compute dtype (the row is read from the file; nothing else of the table is touched) */
+    public function embed(int $token): Tensor
+    {
+        $row = $this->weights->row($this->embeddingName(), $token);
+        return cast(reshape($row, [1, 1, $this->hiddenSize()]), $this->dtype)->compute();
+    }
+
+    abstract protected function embeddingName(): string;
+
+    /** the name of the embedding table in the weights */
+    public function embeddingTable(): string
+    {
+        return $this->embeddingName();
+    }
+
+    /** a weight in the compute dtype (a cast of the mapped tensor when the file has another dtype: folded by the backend, or computed on the fly) */
+    protected function w(string $name): Tensor|Expression
+    {
+        return $this->weights->converted($this->prefix . $name, $this->dtype);
+    }
+
+    /** x @ W^T for a weight W of shape [out, in] (a dense weight, or a quantised one: see QuantizedLinear) */
+    protected function linear(Tensor|Expression $x, string $name): Expression
+    {
+        if ($this->weights->has($this->prefix . $name . '.weight')) {
+            return matmul($x, permute_dims($this->w($name . '.weight'), [1, 0]));
+        }
+        return Quantized::linear($this->weights, $this->prefix . $name, $x, $this->dtype);
+    }
+}
+
+/** an Int64 tensor of one element */
+function I64(int $v): Tensor
+{
+    return Buffer::fromString(pack('q', $v))->view(DType::Int64, [1]);
+}

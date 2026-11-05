@@ -16,3 +16,4 @@ bindings/php/tests/test-ext/tests/*.out
 bindings/php/tests/test-ext/tests/*.php
 bindings/php/tests/test-ext/tests/*.sh
 __pycache__/
+bindings/php/skein-std/vendor/

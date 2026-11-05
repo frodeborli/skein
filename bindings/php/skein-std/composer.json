@@ -1,0 +1,40 @@
+{
+    "name": "frodeborli/skein-std",
+    "description": "Building blocks for designing neural networks by hand in PHP on top of ext-buffers and libskein (php-skein): composites (norms, activations, rotary embeddings, attention), safetensors, tokenizers, quantised weights, model builders (Llama, Qwen3.5) and a generation loop.",
+    "type": "library",
+    "license": "MIT",
+    "keywords": [
+        "tensor",
+        "llm",
+        "safetensors",
+        "tokenizer",
+        "transformer",
+        "quantization"
+    ],
+    "authors": [
+        {
+            "name": "Frode B\u00f8rli",
+            "email": "frode@ennerd.com"
+        }
+    ],
+    "require": {
+        "php": ">=8.4",
+        "ext-buffers": "*",
+        "ext-skein": "*"
+    },
+    "suggest": {
+        "ext-skein": "with libskein's onnxruntime plugin: ONNX Runtime (CPU and CUDA) and the fused MatMulNBits / GroupQueryAttention kernels"
+    },
+    "autoload": {
+        "psr-4": {
+            "Skein\\": "src/"
+        },
+        "files": [
+            "src/functions.php",
+            "src/quantized.php",
+            "src/safetensors/functions.php",
+            "src/tokenizers/functions.php",
+            "src/models/functions.php"
+        ]
+    }
+}

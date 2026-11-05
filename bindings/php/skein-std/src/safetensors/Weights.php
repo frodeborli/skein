@@ -1,0 +1,208 @@
+<?php
+namespace Skein\safetensors;
+
+use Buffers\{Buffer, DType, Tensor};
+
+/**
+ * The tensors of a safetensors model (one file, or the shards named by model.safetensors.index.json), as read-only Tensors over memory mapped files: nothing is read until it is used,
+ * and the page cache is shared with every other process that maps the same weights.
+ */
+final class Weights
+{
+    /** @var array<string, array{file: string, dtype: DType, shape: list<int>, offset: int, length: int, dtypeName: string}> */
+    private array $entries = [];
+    /** @var array<string, array<string, string>> the __metadata__ of each file */
+    public private(set) array $metadata = [];
+    /** @var array<string, Tensor> */
+    private array $cache = [];
+
+    private const DTYPES = [
+        'F64' => DType::Float64, 'F32' => DType::Float32, 'F16' => DType::Float16, 'BF16' => DType::BFloat16,
+        'I64' => DType::Int64, 'I32' => DType::Int32, 'I16' => DType::Int16, 'I8' => DType::Int8,
+        'U64' => DType::UInt64, 'U32' => DType::UInt32, 'U16' => DType::UInt16, 'U8' => DType::UInt8,
+        'BOOL' => DType::Bool, 'F8_E4M3' => DType::Float8E4M3FN, 'F8_E5M2' => DType::Float8E5M2,
+    ];
+
+    /** @param string $path a .safetensors file, or a directory with model.safetensors or model.safetensors.index.json */
+    public function __construct(public readonly string $path)
+    {
+        if (is_dir($path)) {
+            $index = "$path/model.safetensors.index.json";
+            if (is_file($index)) {
+                $map = json_decode(file_get_contents($index), true, 512, JSON_THROW_ON_ERROR)['weight_map'] ?? throw new \RuntimeException("$index has no weight_map");
+                foreach (array_unique($map) as $file) {
+                    $this->addFile("$path/$file");
+                }
+                return;
+            }
+            $single = "$path/model.safetensors";
+            if (is_file($single)) {
+                $this->addFile($single);
+                return;
+            }
+            $files = glob("$path/*.safetensors");
+            if (!$files) {
+                throw new \RuntimeException("No safetensors files in $path");
+            }
+            foreach ($files as $f) {
+                $this->addFile($f);
+            }
+            return;
+        }
+        $this->addFile($path);
+    }
+
+    private function addFile(string $file): void
+    {
+        $fh = fopen($file, 'rb') ?: throw new \RuntimeException("Cannot open $file");
+        $len = unpack('P', (string)fread($fh, 8))[1] ?? 0;
+        if ($len <= 0 || $len > 100 * 1024 * 1024) {
+            throw new \RuntimeException("$file is not a safetensors file (header length $len)");
+        }
+        $header = json_decode((string)fread($fh, $len), true, 512, JSON_THROW_ON_ERROR);
+        fclose($fh);
+        $base = 8 + $len;
+        foreach ($header as $name => $h) {
+            if ($name === '__metadata__') {
+                $this->metadata[$file] = $h;
+                continue;
+            }
+            $dt = self::DTYPES[$h['dtype']] ?? null;
+            if ($dt === null) {
+                throw new \RuntimeException("$file: tensor '$name' has the dtype {$h['dtype']}, which Buffers does not have");
+            }
+            [$b, $e] = $h['data_offsets'];
+            $this->entries[$name] = ['file' => $file, 'dtype' => $dt, 'shape' => $h['shape'], 'offset' => $base + $b, 'length' => $e - $b, 'dtypeName' => $h['dtype']];
+        }
+    }
+
+    /** @return list<string> */
+    public function names(): array
+    {
+        return array_keys($this->entries);
+    }
+
+    public function has(string $name): bool
+    {
+        return isset($this->entries[$name]);
+    }
+
+    public function dtype(string $name): DType
+    {
+        return ($this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name'"))['dtype'];
+    }
+
+    /** @return list<int> */
+    public function shape(string $name): array
+    {
+        return ($this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name'"))['shape'];
+    }
+
+    /** the bytes the tensor takes in the file */
+    public function byteLength(string $name): int
+    {
+        return ($this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name'"))['length'];
+    }
+
+    /** the tensor: read-only, mapped, contiguous. The same object for every call. */
+    public function get(string $name): Tensor
+    {
+        if (isset($this->cache[$name])) {
+            return $this->cache[$name];
+        }
+        $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
+        $dt = $e['dtype'];
+        $buf = $e['length'] > 0 ? Buffer::fromFile($e['file'], $e['offset'], $e['length']) : Buffer::fromString("\0");
+        return $this->cache[$name] = $buf->view($dt, $e['shape']);
+    }
+
+    /** @var array<string, Tensor> */
+    private array $converted = [];
+
+    /**
+     * The tensor in another dtype, computed once and kept (read-only, contiguous): a cast left in the graph would run again at every step, because onnxruntime does not fold it
+     * for weights that are mapped (the constant is not in the model).
+     *
+     * Large conversions are kept in a cache directory (SKEIN_STD_CACHE_DIR, default ~/.cache/skein-std), keyed by the checkpoint file (path, size, modification time), the tensor and
+     * the dtype, and mapped from there: the pages are the kernel's to drop and to reload from disk (a converted 27B takes 11 GB of anonymous memory otherwise), and a second process
+     * does not convert again. Without a writable cache directory the copy lives in memory.
+     */
+    public function converted(string $name, DType $dtype): Tensor
+    {
+        $t = $this->get($name);
+        if ($t->dtype === $dtype) {
+            return $t;
+        }
+        return $this->converted[$name . '|' . $dtype->name] ??= $this->convertCached($name, $t, $dtype);
+    }
+
+    private function convertCached(string $name, Tensor $t, DType $dtype): Tensor
+    {
+        $bytes = array_product($t->shape->toArray()) * $dtype->byteSize();
+        $buf = $this->derived($name, 'to-' . $dtype->name, $bytes, fn() => $t->convert($dtype)->buffer);
+        return $buf->view($dtype, $t->shape->toArray());
+    }
+
+    /**
+     * A read-only buffer of $bytes bytes made from the tensor $name of the checkpoint by $make (which returns a Buffer): kept in the cache directory when it is large, keyed by
+     * the checkpoint file, the tensor and $kind, and mapped from there (see converted()).
+     *
+     * @param callable(): Buffer $make
+     */
+    /** SKEIN_STD_CACHE_DIR, default ~/.cache/skein-std */
+    public static function cacheDir(): string
+    {
+        return getenv('SKEIN_STD_CACHE_DIR') ?: (getenv('HOME') ?: sys_get_temp_dir()) . '/.cache/skein-std';
+    }
+
+    public function derived(string $name, string $kind, int $bytes, callable $make): Buffer
+    {
+        $dir = self::cacheDir();
+        $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
+        if ($bytes < (1 << 20) || (!is_dir($dir) && !@mkdir($dir, 0777, true) && !is_dir($dir))) {
+            return $make()->readOnly();
+        }
+        $file = $dir . '/' . sha1(implode("\0", [realpath($e['file']), filesize($e['file']), filemtime($e['file']), $e['offset'], $name, $kind])) . '.bin';
+        if (!is_file($file) || filesize($file) !== $bytes) {
+            $buf = $make();
+            $tmp = $file . '.' . getmypid() . '.tmp';
+            $fh = fopen($tmp, 'wb');
+            $buf->writeTo($fh);
+            fclose($fh);
+            unset($buf);
+            rename($tmp, $file);
+        }
+        return Buffer::fromFile($file);
+    }
+
+    /**
+     * One row of a 2-D (or higher) tensor as a small host tensor of shape [cols...]: read from the file at the row's offset, so an embedding table of gigabytes is not touched except for the
+     * pages of that row.
+     */
+    public function row(string $name, int $row): Tensor
+    {
+        $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
+        $shape = $e['shape'];
+        if (count($shape) < 2 || $row < 0 || $row >= $shape[0]) {
+            throw new \OutOfRangeException("Row $row of '$name' (shape " . json_encode($shape) . ')');
+        }
+        $bytes = intdiv($e['length'], $shape[0]);
+        $fh = fopen($e['file'], 'rb');
+        fseek($fh, $e['offset'] + $row * $bytes);
+        $data = (string)fread($fh, $bytes);
+        fclose($fh);
+        return Buffer::fromString($data)->view($e['dtype'], array_slice($shape, 1));
+    }
+
+    /** the names that start with $prefix, with the prefix removed */
+    public function under(string $prefix): array
+    {
+        $out = [];
+        foreach ($this->entries as $n => $_) {
+            if (str_starts_with($n, $prefix)) {
+                $out[] = substr($n, strlen($prefix));
+            }
+        }
+        return $out;
+    }
+}

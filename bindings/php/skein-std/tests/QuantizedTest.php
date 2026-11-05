@@ -1,0 +1,57 @@
+<?php
+use Buffers\{Buffer, DType};
+use Skein\{Graph, Input};
+use Skein\models\Quantized;
+use Skein\safetensors\Weights;
+use function Skein\safetensors\save;
+
+/** a compressed-tensors pack-quantized layer of random 4-bit weights: [dense float matrix W[N][K], file path] */
+function make_pack_quantized(string $dir, string $name, int $n, int $k, int $group, bool $zeroPoints, int $seed = 1): array
+{
+    mt_srand($seed);
+    $nb = intdiv($k, $group);
+    $q = []; $zp = []; $scale = [];
+    for ($r = 0; $r < $n; $r++) {
+        for ($b = 0; $b < $nb; $b++) {
+            $scale[$r][$b] = (mt_rand(1, 100)) / 1000.0;
+            $zp[$r][$b] = $zeroPoints ? mt_rand(0, 15) : 8;
+        }
+        for ($c = 0; $c < $k; $c++) { $q[$r][$c] = mt_rand(0, 15); }
+    }
+    $w = [];
+    for ($r = 0; $r < $n; $r++) for ($c = 0; $c < $k; $c++) { $w[$r][$c] = ($q[$r][$c] - $zp[$r][intdiv($c, $group)]) * $scale[$r][intdiv($c, $group)]; }
+    // pack: 8 consecutive features to an int32 (feature j in nibble j), zero points 8 rows to an int32
+    $packed = [];
+    for ($r = 0; $r < $n; $r++) for ($j = 0; $j < $k / 8; $j++) { $v = 0; for ($i = 0; $i < 8; $i++) { $v |= $q[$r][$j * 8 + $i] << (4 * $i); } $packed[] = $v > 0x7fffffff ? $v - 0x100000000 : $v; }
+    $tensors = [
+        "$name.weight_packed" => Buffer::fromString(pack('l*', ...$packed))->view(DType::Int32, [$n, intdiv($k, 8)]),
+        "$name.weight_scale" => Buffer::fromString(pack('g*', ...array_merge(...$scale)))->view(DType::Float32, [$n, $nb]),
+        "$name.weight_shape" => Buffer::fromString(pack('q*', $n, $k))->view(DType::Int64, [2]),
+    ];
+    if ($zeroPoints) {
+        $z = [];
+        for ($g = 0; $g < $n / 8; $g++) for ($b = 0; $b < $nb; $b++) { $v = 0; for ($i = 0; $i < 8; $i++) { $v |= $zp[$g * 8 + $i][$b] << (4 * $i); } $z[] = $v > 0x7fffffff ? $v - 0x100000000 : $v; }
+        $tensors["$name.weight_zero_point"] = Buffer::fromString(pack('l*', ...$z))->view(DType::Int32, [intdiv($n, 8), $nb]);
+    }
+    save("$dir/w$seed.safetensors", $tensors);
+    return [$w, "$dir/w$seed.safetensors"];
+}
+
+foreach ([['reference', null], ['onnxruntime', null]] as [$backend]) {
+    t("quantized: compressed-tensors layer on the $backend backend (zero points, 4 blocks)", function () use ($backend) {
+        if ($backend === 'onnxruntime' && !isset(Skein\backends()['onnxruntime'])) { echo "     (skipped: no onnxruntime backend)\n"; return; }
+        $dir = sys_get_temp_dir() . '/bq' . getmypid() . $backend; @mkdir($dir);
+        foreach ([true, false] as $zp) {
+            [$w, $path] = make_pack_quantized($dir, 'layer.fc', 16, 128, 32, $zp, $zp ? 3 : 4);
+            $weights = new Weights($path);
+            $x = new Input('x', DType::Float32, [1, 1, 128]);
+            $g = (new Graph(['y' => Quantized::linear($weights, 'layer.fc', $x, DType::Float32)]))->withBackend($backend);
+            $xv = []; for ($i = 0; $i < 128; $i++) $xv[] = sin($i) + 0.5;
+            $got = flat($g->compute(['x' => F($xv, [1, 1, 128])])[0]);
+            $want = [];
+            for ($r = 0; $r < 16; $r++) { $s = 0.0; for ($c = 0; $c < 128; $c++) $s += $w[$r][$c] * $xv[$c]; $want[] = $s; }
+            close($got, $want, 1e-4, "zero points: " . json_encode($zp));
+        }
+        array_map('unlink', glob("$dir/*")); rmdir($dir);
+    });
+}
