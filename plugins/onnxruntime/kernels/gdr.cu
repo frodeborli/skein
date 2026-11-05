@@ -61,12 +61,28 @@ __device__ void gdr_step(const T *q, const T *k, const T *v, const float *g, con
 		} else { decay = expf(g[bh]); bt = beta[bh]; }
 		const float *s = S + (size_t)bh * dk * dv + j;
 		float *so = So + (size_t)bh * dk * dv + j;
-		for (int i = 0; i < dk; i++) mem += (s[(size_t)i * dv] * decay) * ks[i];
-		float delta = (ld(v, (size_t)bh * dv + j) - mem) * bt;
-		for (int i = 0; i < dk; i++) {
-			float n = s[(size_t)i * dv] * decay + ks[i] * delta;
-			so[(size_t)i * dv] = n;
-			o += n * qs[i];
+		/* the products and sums as explicit Float32 operations (the contraction nvcc chose for the loop as first written; the tokens depend on it) */
+		if (dk == 128) {   /* the column in registers: all of it loaded at once (the loads in flight), read once instead of twice */
+			float c[128];
+#pragma unroll
+			for (int i = 0; i < 128; i++) c[i] = s[(size_t)i * dv];
+#pragma unroll
+			for (int i = 0; i < 128; i++) mem = __fmaf_rn(__fmul_rn(c[i], decay), ks[i], mem);
+			float delta = __fmul_rn(ld(v, (size_t)bh * dv + j) - mem, bt);
+#pragma unroll
+			for (int i = 0; i < 128; i++) {
+				float n = __fmaf_rn(c[i], decay, __fmul_rn(ks[i], delta));
+				so[(size_t)i * dv] = n;
+				o = __fmaf_rn(n, qs[i], o);
+			}
+		} else {
+			for (int i = 0; i < dk; i++) mem = __fmaf_rn(__fmul_rn(s[(size_t)i * dv], decay), ks[i], mem);
+			float delta = __fmul_rn(ld(v, (size_t)bh * dv + j) - mem, bt);
+			for (int i = 0; i < dk; i++) {
+				float n = __fmaf_rn(s[(size_t)i * dv], decay, __fmul_rn(ks[i], delta));
+				so[(size_t)i * dv] = n;
+				o = __fmaf_rn(n, qs[i], o);
+			}
 		}
 	}
 	if (gated) {
