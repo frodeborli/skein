@@ -11,6 +11,9 @@ template <typename T> __device__ __forceinline__ float ld(const T *p, size_t i);
 template <> __device__ __forceinline__ float ld<float>(const float *p, size_t i) { return p[i]; }
 template <> __device__ __forceinline__ float ld<__half>(const __half *p, size_t i) { return __half2float(p[i]); }
 template <typename T> __device__ __forceinline__ void st(T *p, size_t i, float v);
+template <typename T> __device__ __forceinline__ float rnd(float v);   /* v rounded to T */
+template <> __device__ __forceinline__ float rnd<float>(float v) { return v; }
+template <> __device__ __forceinline__ float rnd<__half>(float v) { return __half2float(__float2half_rn(v)); }
 template <> __device__ __forceinline__ void st<float>(float *p, size_t i, float v) { p[i] = v; }
 template <> __device__ __forceinline__ void st<__half>(__half *p, size_t i, float v) { p[i] = __float2half_rn(v); }
 
@@ -30,7 +33,7 @@ __device__ float block_sum(float v, float *red)
 
 template <typename T, typename TZ>
 __device__ void gdr_step(const T *q, const T *k, const T *v, const float *g, const float *beta, const float *S, float *So, const float *w, const TZ *z, T *y,
-	int Hk, int Hv, int dk, int dv, float scale, float eps, int l2, int gated)
+	int Hk, int Hv, int dk, int dv, float scale, float eps, int l2, int gated, const float *alog, const float *dtb, int raw)
 {
 	extern __shared__ float sh[];
 	float *qs = sh, *ks = sh + dk, *red = sh + 2 * dk;
@@ -49,7 +52,12 @@ __device__ void gdr_step(const T *q, const T *k, const T *v, const float *g, con
 	__syncthreads();
 	float o = 0.0f;
 	if (j < dv) {
-		float decay = expf(g[bh]), bt = beta[bh], mem = 0.0f;
+		float decay, bt, mem = 0.0f;
+		if (raw) {   /* g = -exp(A_log) * softplus(a + dt_bias) in Float32; beta = sigmoid(b) rounded to Float16 (the model computes it in its dtype) */
+			float x = g[bh] + dtb[h], sp = fmaxf(x, 0.0f) + logf(1.0f + expf(-fabsf(x)));
+			decay = expf(-expf(alog[h]) * sp);
+			bt = __half2float(__float2half_rn(1.0f / (1.0f + expf(-beta[bh]))));
+		} else { decay = expf(g[bh]); bt = beta[bh]; }
 		const float *s = S + (size_t)bh * dk * dv + j;
 		float *so = So + (size_t)bh * dk * dv + j;
 		for (int i = 0; i < dk; i++) mem += (s[(size_t)i * dv] * decay) * ks[i];
@@ -71,8 +79,43 @@ __device__ void gdr_step(const T *q, const T *k, const T *v, const float *g, con
 }
 
 #define K(NAME, T, TZ) extern "C" __global__ void NAME(const T *q, const T *k, const T *v, const float *g, const float *beta, const float *S, float *So, const float *w, const TZ *z, T *y, \
-	int Hk, int Hv, int dk, int dv, float scale, float eps, int l2, int gated) { gdr_step<T, TZ>(q, k, v, g, beta, S, So, w, z, y, Hk, Hv, dk, dv, scale, eps, l2, gated); }
+	int Hk, int Hv, int dk, int dv, float scale, float eps, int l2, int gated, const float *alog, const float *dtb, int raw) { gdr_step<T, TZ>(q, k, v, g, beta, S, So, w, z, y, Hk, Hv, dk, dv, scale, eps, l2, gated, alog, dtb, raw); }
 K(gdr_step_f16_f16, __half, __half)
 K(gdr_step_f16_f32, __half, float)
 K(gdr_step_f32_f16, float, __half)
 K(gdr_step_f32_f32, float, float)
+
+// silu(x) = x * sigmoid(x) as ONNX Runtime's CUDA kernel computes it in T (the decomposition x * sigmoid(x) becomes its QuickGelu): exp, the sum,
+// the quotient, (1 -) and the product each rounded to T; in Float32 a single rounding
+template <typename T> __device__ __forceinline__ float silu_as_ort(float x)
+{
+	float sg;
+	if (x >= 0.0f) { float e = rnd<T>(expf(-x)); sg = rnd<T>(1.0f / rnd<T>(1.0f + e)); }
+	else { float e = rnd<T>(expf(x)); sg = rnd<T>(1.0f - rnd<T>(1.0f / rnd<T>(1.0f + e))); }
+	return rnd<T>(x * sg);
+}
+
+// causal_conv1d_update with SiLU (the decode step of a short causal convolution, Mamba / gated DeltaNet): per channel c of x [B, C], the window
+// [state[c, 0..K-2], x[c]] times the taps w [C, K], summed, then silu; the new state is the window without its first element. The arithmetic of the
+// decomposition in the dtype T: each product and each partial sum rounded to T, silu(x) = x * sigmoid(x) computed in Float32 and rounded once.
+template <typename T>
+__device__ void conv_update(const T *x, const T *state, const T *w, T *y, T *so, int B, int C, int K, int act)
+{
+	int i = blockIdx.x * blockDim.x + threadIdx.x;
+	if (i >= B * C) return;
+	int b = i / C, c = i % C;
+	const T *sp = state + ((size_t)b * C + c) * (K - 1);
+	T *sn = so + ((size_t)b * C + c) * (K - 1);
+	float acc = 0.0f;
+	for (int j = 0; j < K; j++) {
+		float in = j < K - 1 ? ld(sp, (size_t)j) : ld(x, (size_t)i);
+		float p = rnd<T>(ld(w, (size_t)c * K + j) * in);
+		acc = j == 0 ? p : rnd<T>(acc + p);
+		if (j > 0) st(sn, (size_t)(j - 1), in);
+	}
+	if (act) acc = silu_as_ort<T>(acc);
+	st(y, (size_t)i, acc);
+}
+#define KC(NAME, T) extern "C" __global__ void NAME(const T *x, const T *state, const T *w, T *y, T *so, int B, int C, int K, int act) { conv_update<T>(x, state, w, y, so, B, C, K, act); }
+KC(conv_update_f16, __half)
+KC(conv_update_f32, float)

@@ -5,8 +5,12 @@
  *
  * skein.GatedDeltaRuleStepF16 / F32 (T = Float16 / Float32): the composite gated_delta_rule_step of skein-std, one decode step of the gated
  * delta rule, optionally with the gated RMSNorm of its output (kernels/gdr.cu says the arithmetic). Inputs: q, k [B, Hk, dk] T, v [B, Hv, dv]
- * T, g, beta [B, Hv] Float32, the state [B, Hv, dk, dv] Float32, the norm weight [dv] Float32, z [B, Hv, dv] T. Outputs: y [B, Hv, dv] T and
- * the new state. Attributes: scale, eps (float), l2, gated (int). */
+ * T, g, beta [B, Hv] Float32 (with raw = 1: a and b, the gates computed by the kernel), the state [B, Hv, dk, dv] Float32, the norm weight [dv]
+ * Float32, z [B, Hv, dv] T, A_log and dt_bias [Hv] Float32 (used with raw = 1). Outputs: y [B, Hv, dv] T and the new state. Attributes: scale,
+ * eps (float), l2, gated, raw (int).
+ *
+ * skein.CausalConv1dUpdateF16 / F32: the composite causal_conv1d_update: x [B, C], the state [B, C, K-1], the taps [C, K] (all T); outputs y [B, C]
+ * and the new state. Attribute act (int: 1 silu). */
 #include "bo.h"
 #include <dlfcn.h>
 #include <math.h>
@@ -23,9 +27,10 @@ static void *drv;
 static CUres (*p_ctx_current)(void **), (*p_module_load)(void **, const void *), (*p_module_fn)(void **, void *, const char *);
 static CUres (*p_launch)(void *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void *, void **, void **);
 static pthread_mutex_t mod_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct { void *ctx; void *fn[4]; } mods[16];
+#define NFN 6
+static const char *fn_names[NFN] = { "gdr_step_f16_f16", "gdr_step_f16_f32", "gdr_step_f32_f16", "gdr_step_f32_f32", "conv_update_f16", "conv_update_f32" };
+static struct { void *ctx; void *fn[NFN]; } mods[16];
 static int nmods;
-static const char *gdr_names[4] = { "gdr_step_f16_f16", "gdr_step_f16_f32", "gdr_step_f32_f16", "gdr_step_f32_f32" };
 
 static bool driver(void)
 {
@@ -52,7 +57,7 @@ static void *cuda_fn(int which)
 			void *mod = NULL;
 			if (p_module_load(&mod, skein_ort_kernels_fatbin) == 0) {
 				mods[m].ctx = ctx;
-				for (int i = 0; i < 4; i++) if (p_module_fn(&mods[m].fn[i], mod, gdr_names[i]) != 0) mods[m].fn[i] = NULL;
+				for (int i = 0; i < NFN; i++) if (p_module_fn(&mods[m].fn[i], mod, fn_names[i]) != 0) mods[m].fn[i] = NULL;
 				nmods++;
 			}
 		}
@@ -67,8 +72,9 @@ static void *cuda_fn(int which)
 }
 
 /* ---- GatedDeltaRuleStep ---- */
-typedef struct { const OrtApi *api; float scale, eps; int64_t l2, gated; int f16, cuda; } gdr_k;
-typedef struct { OrtCustomOp op; int f16, cuda; } gdr_op;
+enum { OP_GDR, OP_CONV, NOPS };
+typedef struct { const OrtApi *api; float scale, eps; int64_t l2, gated, raw, act; int f16, cuda, kind; } gdr_k;
+typedef struct { OrtCustomOp op; int f16, cuda, kind; } gdr_op;
 
 static float h2f(uint16_t h)
 {
@@ -89,7 +95,7 @@ static uint16_t f2h(float x)   /* round to nearest even */
 }
 
 static void cpu_step(const gdr_k *kk, const void *q, const void *k, const void *v, const float *g, const float *beta, const float *S, float *So, const float *w, const void *z, void *y,
-	int64_t B, int64_t Hk, int64_t Hv, int64_t dk, int64_t dv)
+	int64_t B, int64_t Hk, int64_t Hv, int64_t dk, int64_t dv, const float *alog, const float *dtb)
 {
 #define LD(p, i) (kk->f16 ? h2f(((const uint16_t *)(p))[i]) : ((const float *)(p))[i])
 	float *qs = malloc(sizeof(float) * (size_t)(2 * dk + dv)), *ks = qs + dk, *o = ks + dk;
@@ -99,7 +105,12 @@ static void cpu_step(const gdr_k *kk, const void *q, const void *k, const void *
 		for (int64_t i = 0; i < dk; i++) { qs[i] = LD(q, qk + i); ks[i] = LD(k, qk + i); sq += qs[i] * qs[i]; sk += ks[i] * ks[i]; }
 		float fq = kk->l2 ? 1.0f / sqrtf(sq + 1e-6f) * kk->scale : kk->scale, fk = kk->l2 ? 1.0f / sqrtf(sk + 1e-6f) : 1.0f;
 		for (int64_t i = 0; i < dk; i++) { qs[i] *= fq; ks[i] *= fk; }
-		float decay = expf(g[bh]), bt = beta[bh], ss = 0;
+		float decay, bt, ss = 0;
+		if (kk->raw) {
+			float x = g[bh] + dtb[h], sp = fmaxf(x, 0.0f) + logf(1.0f + expf(-fabsf(x)));
+			decay = expf(-expf(alog[h]) * sp);
+			bt = h2f(f2h(1.0f / (1.0f + expf(-beta[bh]))));
+		} else { decay = expf(g[bh]); bt = beta[bh]; }
 		const float *s = S + bh * dk * dv;
 		float *so = So + bh * dk * dv;
 		for (int64_t j = 0; j < dv; j++) {
@@ -119,19 +130,22 @@ static void cpu_step(const gdr_k *kk, const void *q, const void *k, const void *
 #undef LD
 }
 
+static OrtStatus *conv_compute(gdr_k *kk, OrtKernelContext *ctx);
+
 static OrtStatus *gdr_compute(void *kernel, OrtKernelContext *ctx)
 {
 	gdr_k *kk = kernel;
+	if (kk->kind == OP_CONV) return conv_compute(kk, ctx);
 	const OrtApi *api = kk->api;
-	const OrtValue *in[8];
-	const void *d[8];
+	const OrtValue *in[10];
+	const void *d[10];
 	int64_t qd[3], vd[3], sd[4];
 	OrtTensorTypeAndShapeInfo *ti;
 	OrtValue *yv, *sv;
 	void *y, *so;
 	OrtStatus *st;
 
-	for (int i = 0; i < 8; i++) {
+	for (int i = 0; i < 10; i++) {
 		if ((st = api->KernelContext_GetInput(ctx, (size_t)i, &in[i]))) return st;
 		if ((st = api->GetTensorData(in[i], (const void **)&d[i]))) return st;
 	}
@@ -154,16 +168,16 @@ static OrtStatus *gdr_compute(void *kernel, OrtKernelContext *ctx)
 	if ((st = api->KernelContext_GetOutput(ctx, 1, sd, 4, &sv))) return st;
 	if ((st = api->GetTensorMutableData(yv, &y)) || (st = api->GetTensorMutableData(sv, &so))) return st;
 	if (!kk->cuda) {
-		cpu_step(kk, d[0], d[1], d[2], d[3], d[4], d[5], so, d[6], d[7], y, qd[0], qd[1], vd[1], qd[2], vd[2]);
+		cpu_step(kk, d[0], d[1], d[2], d[3], d[4], d[5], so, d[6], d[7], y, qd[0], qd[1], vd[1], qd[2], vd[2], d[8], d[9]);
 		return NULL;
 	}
 	{
 		void *stream = NULL, *fn = cuda_fn(kk->f16 ? 0 : 3);
 		int Hk = (int)qd[1], Hv = (int)vd[1], dk = (int)qd[2], dv = (int)vd[2];
-		int l2 = (int)kk->l2, gated = (int)kk->gated;
+		int l2 = (int)kk->l2, gated = (int)kk->gated, raw = (int)kk->raw;
 		float scale = kk->scale, eps = kk->eps;
 		unsigned block = (unsigned)((dv + 31) / 32 * 32);
-		void *args[] = { (void *)&d[0], (void *)&d[1], (void *)&d[2], (void *)&d[3], (void *)&d[4], (void *)&d[5], &so, (void *)&d[6], (void *)&d[7], &y, &Hk, &Hv, &dk, &dv, &scale, &eps, &l2, &gated };
+		void *args[] = { (void *)&d[0], (void *)&d[1], (void *)&d[2], (void *)&d[3], (void *)&d[4], (void *)&d[5], &so, (void *)&d[6], (void *)&d[7], &y, &Hk, &Hv, &dk, &dv, &scale, &eps, &l2, &gated, (void *)&d[8], (void *)&d[9], &raw };
 
 		if (!fn) return api->CreateStatus(ORT_FAIL, "GatedDeltaRuleStep: the CUDA kernels are not available (the plugin was built without nvcc, or no CUDA context)");
 		if (dv > 1024) return api->CreateStatus(ORT_INVALID_ARGUMENT, "GatedDeltaRuleStep: the value head dimension is above 1024");
@@ -174,25 +188,102 @@ static OrtStatus *gdr_compute(void *kernel, OrtKernelContext *ctx)
 	return NULL;
 }
 
+static OrtStatus *conv_compute(gdr_k *kk, OrtKernelContext *ctx)
+{
+	const OrtApi *api = kk->api;
+	const OrtValue *in[3];
+	const void *d[3];
+	int64_t xd[2], sd[3];
+	OrtTensorTypeAndShapeInfo *ti;
+	OrtValue *yv, *sv;
+	void *y, *so;
+	OrtStatus *st;
+
+	for (int i = 0; i < 3; i++) {
+		if ((st = api->KernelContext_GetInput(ctx, (size_t)i, &in[i]))) return st;
+		if ((st = api->GetTensorData(in[i], (const void **)&d[i]))) return st;
+	}
+	for (int t = 0; t < 2; t++) {
+		size_t have = 0, want = t ? 3 : 2;
+		if ((st = api->GetTensorTypeAndShape(in[t], &ti))) return st;
+		if ((st = api->GetDimensionsCount(ti, &have)) || have != want || (st = api->GetDimensions(ti, t ? sd : xd, want))) {
+			api->ReleaseTensorTypeAndShapeInfo(ti);
+			return st ? st : api->CreateStatus(ORT_INVALID_ARGUMENT, "CausalConv1dUpdate: x has rank 2, the state rank 3");
+		}
+		api->ReleaseTensorTypeAndShapeInfo(ti);
+	}
+	if (sd[0] != xd[0] || sd[1] != xd[1]) return api->CreateStatus(ORT_INVALID_ARGUMENT, "CausalConv1dUpdate: the shapes of x and the state do not agree");
+	if ((st = api->KernelContext_GetOutput(ctx, 0, xd, 2, &yv)) || (st = api->KernelContext_GetOutput(ctx, 1, sd, 3, &sv))) return st;
+	if ((st = api->GetTensorMutableData(yv, &y)) || (st = api->GetTensorMutableData(sv, &so))) return st;
+	int B = (int)xd[0], C = (int)xd[1], K = (int)sd[2] + 1, act = (int)kk->act;
+	if (!kk->cuda) {
+#define RD(p, i) (kk->f16 ? h2f(((const uint16_t *)(p))[i]) : ((const float *)(p))[i])
+#define RN(v) (kk->f16 ? h2f(f2h(v)) : (v))
+		for (int i = 0; i < B * C; i++) {
+			int c = i % C;
+			float acc = 0;
+			for (int j = 0; j < K; j++) {
+				float inp = j < K - 1 ? RD(d[1], (size_t)i * (K - 1) + j) : RD(d[0], i);
+				float p = RN(RD(d[2], (size_t)c * K + j) * inp);
+				acc = j == 0 ? p : RN(acc + p);
+				if (j > 0) { if (kk->f16) ((uint16_t *)so)[(size_t)i * (K - 1) + j - 1] = f2h(inp); else ((float *)so)[(size_t)i * (K - 1) + j - 1] = inp; }
+			}
+			if (act) {   /* as ONNX Runtime's QuickGelu in T (kernels/gdr.cu) */
+				float sg;
+				if (acc >= 0) { float e = RN(expf(-acc)); sg = RN(1.0f / RN(1.0f + e)); }
+				else { float e = RN(expf(acc)); sg = RN(1.0f - RN(1.0f / RN(1.0f + e))); }
+				acc = RN(acc * sg);
+			}
+			if (kk->f16) ((uint16_t *)y)[i] = f2h(acc); else ((float *)y)[i] = acc;
+		}
+#undef RD
+#undef RN
+		return NULL;
+	}
+	{
+		void *stream = NULL, *fn = cuda_fn(kk->f16 ? 4 : 5);
+		void *args[] = { (void *)&d[0], (void *)&d[1], (void *)&d[2], &y, &so, &B, &C, &K, &act };
+		unsigned n = (unsigned)(B * C), blk = 256;
+
+		if (!fn) return api->CreateStatus(ORT_FAIL, "CausalConv1dUpdate: the CUDA kernels are not available");
+		if ((st = api->KernelContext_GetGPUComputeStream(ctx, &stream))) return st;
+		if (p_launch(fn, (n + blk - 1) / blk, 1, 1, blk, 1, 1, 0, stream, args, NULL) != 0) return api->CreateStatus(ORT_FAIL, "CausalConv1dUpdate: the CUDA kernel could not be launched");
+	}
+	return NULL;
+}
+
 static OrtStatus *gdr_create(const OrtCustomOp *op, const OrtApi *api, const OrtKernelInfo *info, void **kernel)
 {
 	const gdr_op *g = (const gdr_op *)op;
 	gdr_k *kk = calloc(1, sizeof *kk);
 	OrtStatus *st;
 
-	kk->api = api; kk->f16 = g->f16; kk->cuda = g->cuda;
-	if ((st = api->KernelInfoGetAttribute_float(info, "scale", &kk->scale)) || (st = api->KernelInfoGetAttribute_float(info, "eps", &kk->eps))
-		|| (st = api->KernelInfoGetAttribute_int64(info, "l2", &kk->l2)) || (st = api->KernelInfoGetAttribute_int64(info, "gated", &kk->gated))) { free(kk); return st; }
+	kk->api = api; kk->f16 = g->f16; kk->cuda = g->cuda; kk->kind = g->kind;
+	if (g->kind == OP_CONV) {
+		if ((st = api->KernelInfoGetAttribute_int64(info, "act", &kk->act))) { free(kk); return st; }
+	} else if ((st = api->KernelInfoGetAttribute_float(info, "scale", &kk->scale)) || (st = api->KernelInfoGetAttribute_float(info, "eps", &kk->eps))
+		|| (st = api->KernelInfoGetAttribute_int64(info, "l2", &kk->l2)) || (st = api->KernelInfoGetAttribute_int64(info, "gated", &kk->gated))
+		|| (st = api->KernelInfoGetAttribute_int64(info, "raw", &kk->raw))) { free(kk); return st; }
 	*kernel = kk;
 	return NULL;
 }
 static void gdr_destroy(void *k) { free(k); }
-static const char *gdr_name(const OrtCustomOp *op) { return ((const gdr_op *)op)->f16 ? "GatedDeltaRuleStepF16" : "GatedDeltaRuleStepF32"; }
+static const char *gdr_name(const OrtCustomOp *op)
+{
+	const gdr_op *g = (const gdr_op *)op;
+	if (g->kind == OP_CONV) return g->f16 ? "CausalConv1dUpdateF16" : "CausalConv1dUpdateF32";
+	return g->f16 ? "GatedDeltaRuleStepF16" : "GatedDeltaRuleStepF32";
+}
 static const char *gdr_ep(const OrtCustomOp *op) { return ((const gdr_op *)op)->cuda ? "CUDAExecutionProvider" : "CPUExecutionProvider"; }
 static ONNXTensorElementDataType gdr_tt(const gdr_op *g) { return g->f16 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT; }
-static ONNXTensorElementDataType gdr_in(const OrtCustomOp *op, size_t i) { return i <= 2 || i == 7 ? gdr_tt((const gdr_op *)op) : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT; }
-static size_t gdr_nin(const OrtCustomOp *op) { (void)op; return 8; }
-static ONNXTensorElementDataType gdr_out(const OrtCustomOp *op, size_t i) { return i == 0 ? gdr_tt((const gdr_op *)op) : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT; }
+static ONNXTensorElementDataType gdr_in(const OrtCustomOp *op, size_t i)
+{
+	const gdr_op *g = (const gdr_op *)op;
+	if (g->kind == OP_CONV) return gdr_tt(g);
+	return i <= 2 || i == 7 ? gdr_tt(g) : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+}
+static size_t gdr_nin(const OrtCustomOp *op) { return ((const gdr_op *)op)->kind == OP_CONV ? 3 : 10; }
+static ONNXTensorElementDataType gdr_out(const OrtCustomOp *op, size_t i) { const gdr_op *g = (const gdr_op *)op; return i == 0 || g->kind == OP_CONV ? gdr_tt(g) : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT; }
 static size_t gdr_nout(const OrtCustomOp *op) { (void)op; return 2; }
 static OrtCustomOpInputOutputCharacteristic gdr_char(const OrtCustomOp *op, size_t i) { (void)op; (void)i; return INPUT_OUTPUT_REQUIRED; }
 static OrtMemType gdr_mem(const OrtCustomOp *op, size_t i) { (void)op; (void)i; return OrtMemTypeDefault; }
@@ -201,17 +292,17 @@ static int gdr_vmin(const OrtCustomOp *op) { (void)op; return 1; }
 static int gdr_start(const OrtCustomOp *op) { (void)op; return 1; }
 static int gdr_end(const OrtCustomOp *op) { (void)op; return 2147483647; }
 
-static gdr_op gdr_ops[4];
+static gdr_op gdr_ops[4 * NOPS];
 static OrtCustomOpDomain *domain;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
 static void make_domain(void)
 {
 	if (bo_api->CreateCustomOpDomain("skein", &domain)) { domain = NULL; return; }
-	for (int i = 0; i < 4; i++) {
+	for (int i = 0; i < 4 * NOPS; i++) {
 		gdr_op *g = &gdr_ops[i];
 		memset(g, 0, sizeof *g);
-		g->f16 = i & 1; g->cuda = i >> 1;
+		g->f16 = i & 1; g->cuda = (i >> 1) & 1; g->kind = i >> 2;
 		g->op.version = (uint32_t)(bo_api_version < ORT_API_VERSION ? bo_api_version : ORT_API_VERSION);
 		g->op.GetName = gdr_name; g->op.GetExecutionProviderType = gdr_ep;
 		g->op.GetInputType = gdr_in; g->op.GetInputTypeCount = gdr_nin; g->op.GetOutputType = gdr_out; g->op.GetOutputTypeCount = gdr_nout;

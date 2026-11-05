@@ -380,13 +380,18 @@ function gated_delta_rule_step(Tensor|Expression $q, Tensor|Expression $k, Tenso
  * place of about forty small kernels per layer; other backends run the decomposition (gated_delta_rule_step(), rms_norm(), silu()).
  */
 function gated_delta_rule_decode(Tensor|Expression $q, Tensor|Expression $k, Tensor|Expression $v, Tensor|Expression $g, Tensor|Expression $beta, Tensor|Expression $state,
-    Tensor|Expression $normWeight, Tensor|Expression $z, float $eps = 1e-6, bool $l2 = true): array
+    Tensor|Expression $normWeight, Tensor|Expression $z, float $eps = 1e-6, bool $l2 = true, ?array $rawGates = null): array
 {
     [$b, $hk, $dk] = $q->shape->toArray();
     $hv = $v->shape[1];
     $dv = $v->shape[2];
     $decompose = function (array $o, array $a) use ($hk, $hv, $dk) {
         [$q, $k, $v, $g, $beta, $state, $w, $z] = $o;
+        if (count($o) === 10) {   /* raw gates: g = -exp(A_log) * softplus(a + dt_bias), beta = sigmoid(b) in the dtype of b, as Float32 */
+            [$ga, $gb, $aLog, $dtBias] = [$g, $beta, $o[8], $o[9]];
+            $beta = cast(sigmoid($gb), DType::Float32);
+            $g = neg(exp(cast($aLog, DType::Float32))) * softplus(cast($ga, DType::Float32) + cast($dtBias, DType::Float32));
+        }
         $rep = intdiv($hv, $hk);
         if ($rep > 1) {
             $q = repeat_interleave($q, $rep, 1);
@@ -396,11 +401,40 @@ function gated_delta_rule_decode(Tensor|Expression $q, Tensor|Expression $k, Ten
         $y = rms_norm($out, $w, $a['eps']) * silu(cast($z, DType::Float32));
         return [cast($y, $o[0]->dtype), $s];
     };
-    if (getenv('SKEIN_NO_FUSED_DELTA_RULE')) {
-        return $decompose([$q, $k, $v, $g, $beta, $state, $normWeight, $z], ['l2' => (int)$l2, 'eps' => $eps]);
+    $ops = [$q, $k, $v, $g, $beta, $state, $normWeight, $z];
+    if ($rawGates !== null) {   // g and beta are a and b; the gates are computed with A_log and dt_bias (one kernel on onnxruntime)
+        $ops = [$q, $k, $v, $rawGates['a'], $rawGates['b'], $state, $normWeight, $z, $rawGates['A_log'], $rawGates['dt_bias']];
     }
-    return composite('gated_delta_rule_step', [$q, $k, $v, $g, $beta, $state, $normWeight, $z], ['scale' => 1.0 / \sqrt($dk), 'eps' => $eps, 'l2' => (int)$l2, 'gated' => 1],
+    if (getenv('SKEIN_NO_FUSED_DELTA_RULE')) {
+        return $decompose($ops, ['l2' => (int)$l2, 'eps' => $eps]);
+    }
+    return composite('gated_delta_rule_step', $ops, ['scale' => 1.0 / \sqrt($dk), 'eps' => $eps, 'l2' => (int)$l2, 'gated' => 1],
         [[$q->dtype, [$b, $hv, $dv]], [DType::Float32, [$b, $hv, $dk, $dv]]], $decompose, ['onnxruntime']);
+}
+
+/**
+ * The decode step of a short causal convolution (Mamba, gated DeltaNet): x [B, C] the new input, the state [B, C, K-1] the K-1 inputs before it,
+ * the taps w [C, K]; returns [y [B, C] = silu(sum_j window_j * w_j) (no silu with $silu false), the new state], in the dtype of x (each product and
+ * partial sum in that dtype). A named composite ("causal_conv1d_update"): one kernel of the onnxruntime plugin; the decomposition elsewhere.
+ */
+function causal_conv1d_update(Tensor|Expression $x, Tensor|Expression $state, Tensor|Expression $w, bool $silu = true): array
+{
+    [$b, $c] = $x->shape->toArray();
+    $kk = $w->shape[1];
+    $decompose = function (array $o, array $a) use ($b, $c, $kk) {
+        [$x, $state, $w] = $o;
+        $window = concat([$state, reshape($x, [$b, $c, 1])], 2);                         // [B, C, K]
+        $acc = null;
+        for ($j = 0; $j < $kk; $j++) {
+            $term = reshape(slice($window, [[null, null], [null, null], [$j, $j + 1]]), [$b, $c]) * reshape(slice($w, [[null, null], [$j, $j + 1]]), [1, $c]);
+            $acc = $acc === null ? $term : $acc + $term;
+        }
+        return [$a['silu'] ? silu($acc) : $acc, slice($window, [[null, null], [null, null], [1, $kk]])];
+    };
+    if (getenv('SKEIN_NO_FUSED_CONV')) {
+        return $decompose([$x, $state, $w], ['silu' => (int)$silu]);
+    }
+    return composite('causal_conv1d_update', [$x, $state, $w], ['silu' => (int)$silu], [[$x->dtype, [$b, $c]], [$x->dtype, [$b, $c, $kk - 1]]], $decompose, ['onnxruntime']);
 }
 
 /**

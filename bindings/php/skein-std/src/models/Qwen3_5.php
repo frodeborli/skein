@@ -3,7 +3,7 @@ namespace Skein\models;
 
 use Buffers\{DType, Tensor};
 use Skein\{Expression, Graph, Input};
-use function Skein\{apply_rope, argmax, attention_kv, cast, concat, equal, exp, gated_delta_rule_chunk, gated_delta_rule_decode, gated_delta_rule_step, iota, less, matmul, maximum, neg, permute_dims, reshape, repeat_interleave, rms_norm, rope_cos_sin, rope_inv_freq, sigmoid, silu, slice, softplus, sum, take, topk, where};
+use function Skein\{apply_rope, argmax, attention_kv, cast, causal_conv1d_update, concat, equal, exp, gated_delta_rule_chunk, gated_delta_rule_decode, gated_delta_rule_step, iota, less, matmul, maximum, neg, permute_dims, reshape, repeat_interleave, rms_norm, rope_cos_sin, rope_inv_freq, sigmoid, silu, slice, softplus, sum, take, topk, where};
 
 /**
  * Qwen3.5 (text): a hybrid of gated delta-rule linear attention layers (a short causal convolution and a recurrent matrix state per layer) and full attention layers (grouped query
@@ -94,6 +94,15 @@ final class Qwen3_5 extends CausalLM
         $z = reshape($this->linear($x, $p . 'in_proj_z'), [1, $t, $hv, $dv]);
         $b = reshape($this->linear($x, $p . 'in_proj_b'), [1, $t, $hv]);
         $a = reshape($this->linear($x, $p . 'in_proj_a'), [1, $t, $hv]);
+        if ($t === 1 && $defer === null) {   // one decode step: the convolution, the gates, the recurrence and the gated norm as two composites (two kernels on onnxruntime)
+            [$conv, $newConv] = causal_conv1d_update(reshape($mixed, [1, $convDim]), $state["conv.$l"], reshape($this->w($p . 'conv1d.weight'), [$convDim, $ck]));
+            $q = reshape(slice($conv, [[null, null], [0, $keyDim]]), [1, $hk, $dk]);
+            $k = reshape(slice($conv, [[null, null], [$keyDim, 2 * $keyDim]]), [1, $hk, $dk]);
+            $v = reshape(slice($conv, [[null, null], [2 * $keyDim, $convDim]]), [1, $hv, $dv]);
+            [$y, $s] = gated_delta_rule_decode($q, $k, $v, $a, $b, $state["ssm.$l"], $this->weights->converted($this->prefix . $p . 'norm.weight', $f), reshape($z, [1, $hv, $dv]), $eps,
+                rawGates: ['a' => reshape($a, [1, $hv]), 'b' => reshape($b, [1, $hv]), 'A_log' => $this->weights->converted($this->prefix . $p . 'A_log', $f), 'dt_bias' => $this->weights->converted($this->prefix . $p . 'dt_bias', $f)]);
+            return [$this->linear(reshape($y, [1, 1, $valueDim]), $p . 'out_proj'), ["conv.$l" => $newConv, "ssm.$l" => $s]];
+        }
         // causal depthwise convolution over the last K tokens: the state holds K-1 of them; the output at t is sum_j window[t + j] * w[j]
         $window = concat([$state["conv.$l"], permute_dims($mixed, [0, 2, 1])], 2);        // [1,convDim,K-1+T]
         $w = reshape($this->w($p . 'conv1d.weight'), [1, $convDim, $ck]);
@@ -112,11 +121,6 @@ final class Qwen3_5 extends CausalLM
         $aLog = $this->weights->converted($this->prefix . $p . 'A_log', $f);
         $dtBias = $this->weights->converted($this->prefix . $p . 'dt_bias', $f);
         $g = neg(exp($aLog)) * softplus(cast($a, $f) + $dtBias);                           // [1,T,hv]
-        if ($t === 1 && $defer === null) {   // one decode step: the recurrence and the gated norm as one composite (one kernel on onnxruntime)
-            [$y, $s] = gated_delta_rule_decode(reshape($q, [1, $hk, $dk]), reshape($k, [1, $hk, $dk]), reshape($v, [1, $hv, $dv]), reshape($g, [1, $hv]), reshape($beta, [1, $hv]),
-                $state["ssm.$l"], $this->weights->converted($this->prefix . $p . 'norm.weight', $f), reshape($z, [1, $hv, $dv]), $eps);
-            return [$this->linear(reshape($y, [1, 1, $valueDim]), $p . 'out_proj'), ["conv.$l" => $newConv, "ssm.$l" => $s]];
-        }
         $q = repeat_interleave($q, $rep, 2);
         $k = repeat_interleave($k, $rep, 2);
         if ($defer !== null) {   // speculative: the state after the accepted tokens is made once their number is known (see speculative())

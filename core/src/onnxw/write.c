@@ -601,12 +601,31 @@ static bool tr_composite(T *c, int slot, const sk_step *s, const char *name, con
 		 * skein.GatedDeltaRuleStep of the onnxruntime plugin (a CUDA kernel, or C loops on the CPU): q, k, v and z in the dtype of q (Float16 or Float32),
 		 * the rest Float32. Results: y (dtype of q), the new state. */
 		int t = c->p->steps[s->operands[0]].dtype == SK_FLOAT16 ? SK_FLOAT16 : SK_FLOAT32;
-		const char *in[8], *outs[2];
-		A at[4] = { AF("scale", (float)cattr_dbl(attrs, "scale", 1.0)), AF("eps", (float)cattr_dbl(attrs, "eps", 1e-6)), AI("l2", cattr_int(attrs, "l2", 1)), AI("gated", cattr_int(attrs, "gated", 1)) };
+		const char *in[10], *outs[2];
+		A at[5] = { AF("scale", (float)cattr_dbl(attrs, "scale", 1.0)), AF("eps", (float)cattr_dbl(attrs, "eps", 1e-6)), AI("l2", cattr_int(attrs, "l2", 1)), AI("gated", cattr_int(attrs, "gated", 1)),
+			AI("raw", s->noperands == 10) };
 
-		if (s->noperands != 8) { fail(c, "gated_delta_rule_step takes 8 operands"); return false; }
+		if (s->noperands != 8 && s->noperands != 10) { fail(c, "gated_delta_rule_step takes 8 or 10 operands"); return false; }
 		for (int j = 0; j < 8; j++) in[j] = cv(c, OPV(j), j <= 2 || j == 7 ? t : SK_FLOAT32).name;
-		node_domain_n(c, t == SK_FLOAT16 ? "GatedDeltaRuleStepF16" : "GatedDeltaRuleStepF32", "skein", 8, in, at, 4, 2, outs);
+		for (int j = 8; j < 10; j++) in[j] = s->noperands == 10 ? cv(c, OPV(j), SK_FLOAT32).name : k_scalar(c, SK_FLOAT32, 0, 0.0);   /* A_log, dt_bias: the gates computed by the kernel */
+		node_domain_n(c, t == SK_FLOAT16 ? "GatedDeltaRuleStepF16" : "GatedDeltaRuleStepF32", "skein", 10, in, at, 5, 2, outs);
+		add_domain(c, "skein", 1);
+		c->extout[slot] = safe_emalloc(2, sizeof(char *), 0);
+		c->extn[slot] = 2;
+		c->extout[slot][0] = (char *)outs[0];
+		c->extout[slot][1] = (char *)outs[1];
+		c->val[slot] = mk("", SK_FLOAT32);
+		return true;
+	}
+	if (!strcmp(name, "causal_conv1d_update")) {
+		/* operands: x [B, C], the state [B, C, K-1], the taps [C, K]: skein.CausalConv1dUpdate of the onnxruntime plugin (all in the dtype of x). Results: y, the new state */
+		int t = c->p->steps[s->operands[0]].dtype == SK_FLOAT16 ? SK_FLOAT16 : SK_FLOAT32;
+		const char *in[3], *outs[2];
+		A at[1] = { AI("act", cattr_int(attrs, "silu", 1)) };
+
+		if (s->noperands != 3) { fail(c, "causal_conv1d_update takes 3 operands"); return false; }
+		for (int j = 0; j < 3; j++) in[j] = cv(c, OPV(j), t).name;
+		node_domain_n(c, t == SK_FLOAT16 ? "CausalConv1dUpdateF16" : "CausalConv1dUpdateF32", "skein", 3, in, at, 1, 2, outs);
 		add_domain(c, "skein", 1);
 		c->extout[slot] = safe_emalloc(2, sizeof(char *), 0);
 		c->extn[slot] = 2;
@@ -1016,9 +1035,16 @@ bool ow_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen
 		if (!strcmp(cn, "gated_delta_rule_step")) {
 			const sk_step *qs = &p->steps[s->operands[0]], *vs = &p->steps[s->operands[2]], *ss = &p->steps[s->operands[5]];
 
-			if (s->noperands != 8 || qs->ndim != 3 || vs->ndim != 3 || ss->ndim != 4) NO("gated_delta_rule_step: q, k, v of rank 3, the state of rank 4");
+			if ((s->noperands != 8 && s->noperands != 10) || qs->ndim != 3 || vs->ndim != 3 || ss->ndim != 4) NO("gated_delta_rule_step: q, k, v of rank 3, the state of rank 4");
 			if (qs->dtype != SK_FLOAT16 && qs->dtype != SK_FLOAT32) NO("gated_delta_rule_step in %s (the kernel takes Float16 or Float32)", ow_dt_name(qs->dtype));
 			if (vs->dims[2] > 1024) NO("gated_delta_rule_step: a value head of more than 1024");
+			return true;
+		}
+		if (!strcmp(cn, "causal_conv1d_update")) {
+			const sk_step *xs = &p->steps[s->operands[0]], *ss = &p->steps[s->operands[1]];
+
+			if (s->noperands != 3 || xs->ndim != 2 || ss->ndim != 3) NO("causal_conv1d_update: x of rank 2, the state of rank 3");
+			if (xs->dtype != SK_FLOAT16 && xs->dtype != SK_FLOAT32) NO("causal_conv1d_update in %s", ow_dt_name(xs->dtype));
 			return true;
 		}
 		if (!strcmp(cn, "rms_norm")) {

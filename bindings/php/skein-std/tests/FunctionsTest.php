@@ -217,3 +217,39 @@ t('gated_delta_rule_decode: the named composite (one kernel of the onnxruntime p
         }
     }
 });
+
+t('causal_conv1d_update: the named composite (a kernel of the onnxruntime plugin) equals its decomposition; the raw gates of gated_delta_rule_decode equal theirs', function () {
+    if (!isset(Skein\backends()['onnxruntime'])) { echo "     (skipped: no onnxruntime backend)\n"; return; }
+    mt_srand(5);
+    $rnd = fn(array $shape, float $sc = 1.0) => F(array_map(fn() => (mt_rand() / mt_getrandmax() - 0.5) * 2 * $sc, range(1, array_product($shape))), $shape);
+    $host = fn($t) => $t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get());
+    $providers = [['cpu']];
+    if (in_array('cuda:0', Skein\backends()['onnxruntime'], true)) $providers[] = ['cuda', 'cpu'];
+    [$B, $C, $K] = [1, 64, 4];
+    foreach ([DType::Float32, DType::Float16] as $dt) {
+        $in = ['x' => cast($rnd([$B, $C], 2), $dt)->compute(), 's' => cast($rnd([$B, $C, $K - 1], 2), $dt)->compute()];
+        [$y, $ns] = Skein\causal_conv1d_update(new Input('x', $dt, [$B, $C]), new Input('s', $dt, [$B, $C, $K - 1]), cast($rnd([$C, $K]), $dt)->compute());
+        $g = new Graph(['y' => $y, 'ns' => $ns]);
+        $want = $g->withBackend('reference')->compute($in);
+        foreach ($providers as $p) {
+            $got = $g->withBackend('onnxruntime', ['providers' => $p])->compute($in);
+            // the products and sums are rounded as in the decomposition; silu in Float16 as ONNX Runtime computes it: one Float16 step at most
+            close(flat(cast($host($got[0]), DType::Float32)), flat(cast($want[0], DType::Float32)), $dt === DType::Float16 ? 4e-3 : 1e-6, "conv {$dt->name} {$p[0]} y");
+            close(flat(cast($host($got[1]), DType::Float32)), flat(cast($want[1], DType::Float32)), 0.0, "conv {$dt->name} {$p[0]} state");
+        }
+    }
+    // raw gates: a, b with A_log and dt_bias in place of g and beta
+    [$B, $Hk, $Hv, $dk, $dv] = [1, 2, 4, 32, 32];
+    $in = ['q' => cast($rnd([$B, $Hk, $dk]), DType::Float16)->compute(), 'k' => cast($rnd([$B, $Hk, $dk]), DType::Float16)->compute(), 'v' => cast($rnd([$B, $Hv, $dv]), DType::Float16)->compute(),
+        'a' => cast($rnd([$B, $Hv], 3), DType::Float16)->compute(), 'b' => cast($rnd([$B, $Hv], 3), DType::Float16)->compute(), 's' => $rnd([$B, $Hv, $dk, $dv], 0.3), 'z' => cast($rnd([$B, $Hv, $dv], 2), DType::Float16)->compute()];
+    $I = [];
+    foreach ($in as $n => $t) $I[$n] = new Input($n, $t->dtype, $t->shape->toArray());
+    [$y, $s] = Skein\gated_delta_rule_decode($I['q'], $I['k'], $I['v'], $I['a'], $I['b'], $I['s'], $rnd([$dv]), $I['z'], 1e-6, rawGates: ['a' => $I['a'], 'b' => $I['b'], 'A_log' => $rnd([$Hv]), 'dt_bias' => $rnd([$Hv])]);
+    $g = new Graph(['y' => $y, 's' => $s]);
+    $want = $g->withBackend('reference')->compute($in);
+    foreach ($providers as $p) {
+        $got = $g->withBackend('onnxruntime', ['providers' => $p])->compute($in);
+        close(flat(cast($host($got[0]), DType::Float32)), flat(cast($want[0], DType::Float32)), 2e-3, "raw gates {$p[0]} y");
+        close(flat($host($got[1])), flat($want[1]), 1e-6, "raw gates {$p[0]} state");
+    }
+});
