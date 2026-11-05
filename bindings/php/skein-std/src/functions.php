@@ -68,6 +68,18 @@ function log1p(Tensor|Expression $x): Expression
  */
 function rms_norm(Tensor|Expression $x, Tensor|Expression|null $weight, float $eps = 1e-6, bool $offset = false, bool $castBeforeScale = false, DType $compute = DType::Float32): Expression
 {
+    // a named composite ("rms_norm"): onnxruntime runs it as one SimplifiedLayerNormalization (Float32 statistics, as below) instead of about nine kernels; other backends run the decomposition
+    if ($compute === DType::Float32 && $x->dtype !== null && !getenv('SKEIN_NO_FUSED_NORM')) {
+        $shape = array_map(fn($d) => is_int($d) ? $d : null, $x->shape->toArray());
+        return composite('rms_norm', $weight === null ? [$x] : [$x, $weight], ['eps' => $eps, 'offset' => (int)$offset, 'cast_before_scale' => (int)$castBeforeScale],
+            [[$x->dtype, $shape]], fn(array $o, array $a) => [rms_norm_decomposed($o[0], $o[1] ?? null, $a['eps'], (bool)$a['offset'], (bool)$a['cast_before_scale'])], ['onnxruntime'])[0];
+    }
+    return rms_norm_decomposed($x, $weight, $eps, $offset, $castBeforeScale, $compute);
+}
+
+/** the decomposition of rms_norm() */
+function rms_norm_decomposed(Tensor|Expression $x, Tensor|Expression|null $weight, float $eps = 1e-6, bool $offset = false, bool $castBeforeScale = false, DType $compute = DType::Float32): Expression
+{
     $in = $x->dtype;
     $h = $in === $compute ? $x : cast($x, $compute);
     $h = $h * rsqrt(mean($h * $h, -1, true) + $eps);

@@ -3,7 +3,7 @@ namespace Skein\models;
 
 use Buffers\{DType, Tensor};
 use Skein\{Expression, Graph, Input};
-use function Skein\{apply_rope, argmax, attention_kv, cast, concat, exp, gated_delta_rule_chunk, gated_delta_rule_step, iota, matmul, neg, permute_dims, reshape, repeat_interleave, rms_norm, rope_cos_sin, rope_inv_freq, sigmoid, silu, slice, softplus, sum, take, topk};
+use function Skein\{apply_rope, argmax, attention_kv, cast, concat, equal, exp, gated_delta_rule_chunk, gated_delta_rule_step, iota, less, matmul, maximum, neg, permute_dims, reshape, repeat_interleave, rms_norm, rope_cos_sin, rope_inv_freq, sigmoid, silu, slice, softplus, sum, take, topk, where};
 
 /**
  * Qwen3.5 (text): a hybrid of gated delta-rule linear attention layers (a short causal convolution and a recurrent matrix state per layer) and full attention layers (grouped query
@@ -81,7 +81,7 @@ final class Qwen3_5 extends CausalLM
     }
 
     /** the gated delta rule layer for $t tokens ($x [1, T, hidden]). @return array{Expression, array<string, Expression>} the output and the new states */
-    private function linearAttention(int $l, Expression|Tensor $x, array $state, int $t): array
+    private function linearAttention(int $l, Expression|Tensor $x, array $state, int $t, ?array &$defer = null): array
     {
         ['hv' => $hv, 'hk' => $hk, 'dk' => $dk, 'dv' => $dv, 'ck' => $ck] = $this->dims();
         $p = "layers.$l.linear_attn.";
@@ -114,6 +114,9 @@ final class Qwen3_5 extends CausalLM
         $aLog = $this->weights->converted($this->prefix . $p . 'A_log', $f);
         $dtBias = $this->weights->converted($this->prefix . $p . 'dt_bias', $f);
         $g = neg(exp($aLog)) * softplus(cast($a, $f) + $dtBias);                           // [1,T,hv]
+        if ($defer !== null) {   // speculative: the state after the accepted tokens is made once their number is known (see speculative())
+            $defer = ['q' => $q, 'k' => $k, 'v' => $v, 'g' => $g, 'beta' => $beta, 'window' => $window];
+        }
         if ($t === 1) {
             [$core, $s] = gated_delta_rule_step(reshape($q, [1, $hv, $dk]), reshape($k, [1, $hv, $dk]), reshape($v, [1, $hv, $dv]), reshape($g, [1, $hv]), reshape($beta, [1, $hv]), $state["ssm.$l"]);
             $core = reshape($core, [1, 1, $hv, $dv]);
@@ -127,10 +130,11 @@ final class Qwen3_5 extends CausalLM
     }
 
     /** the full attention layer for $t tokens. @return array{Expression, array<string, Expression>} */
-    private function fullAttention(int $l, Expression|Tensor $x, array $state, $cos, $sin, $position, int $t): array
+    private function fullAttention(int $l, Expression|Tensor $x, array $state, $cos, $sin, $position, int $t, ?string $p = null, ?string $cacheKey = null): array
     {
         $c = $this->config;
-        $p = "layers.$l.self_attn.";
+        $p ??= "layers.$l.self_attn.";
+        $ck = $cacheKey ?? (string)$l;
         $h = (int)$c['num_attention_heads'];
         $hk = (int)$c['num_key_value_heads'];
         [$d, $rd] = $this->rope();
@@ -142,9 +146,143 @@ final class Qwen3_5 extends CausalLM
         $v = $this->linear($x, $p . 'v_proj');
         $q = reshape(permute_dims(apply_rope($q, $cos, $sin, $rd), [0, 2, 1, 3]), [1, $t, $h * $d]);
         $k = reshape(permute_dims(apply_rope($k, $cos, $sin, $rd), [0, 2, 1, 3]), [1, $t, $hk * $d]);
-        [$a, $kc, $vc] = attention_kv($q, $k, $v, $state["k.$l"], $state["v.$l"], $position, $h, $hk);
+        [$a, $kc, $vc] = attention_kv($q, $k, $v, $state["k.$ck"], $state["v.$ck"], $position, $h, $hk);
         $a = $a * sigmoid($gate);
-        return [$this->linear($a, $p . 'o_proj'), ["k.$l" => $kc, "v.$l" => $vc]];
+        return [$this->linear($a, $p . 'o_proj'), ["k.$ck" => $kc, "v.$ck" => $vc]];
+    }
+
+    /** whether the checkpoint has the multi-token-prediction head (mtp.*): speculative() drafts with it */
+    public function hasMtp(): bool
+    {
+        return $this->weights->has('mtp.fc.weight') && ($this->config['mtp_num_hidden_layers'] ?? 0) >= 1;
+    }
+
+    /** the states of speculative(): those of step() and the key/value caches of the MTP layer (k.mtp, v.mtp) */
+    public function speculativeStateSpec(int $maxLen): array
+    {
+        $c = $this->config;
+        [$d] = $this->rope();
+        $kv = [$this->dtype, [1, (int)$c['num_key_value_heads'], $maxLen, $d]];
+        return $this->stateSpec($maxLen) + ['k.mtp' => $kv, 'v.mtp' => $kv];
+    }
+
+    /**
+     * One round of speculative decoding with the model's own multi-token-prediction head, as one graph (fixed shapes: CUDA graphs replay it).
+     *
+     * Inputs: `tokens` Int64 [k+1] (the last token, not yet in the states, then k drafts), `position` Int64 [1] (the position of the first), `fixed` Int64 [1] (-1: accept the
+     * longest prefix of drafts that the model agrees with; n >= 0: take the first n + 1 tokens as they are, which feeds a prompt k + 1 tokens at a time), and the states of
+     * speculativeStateSpec(). The model runs over the k + 1 tokens at once (prediction p_i after token i); m drafts are accepted (d_1..d_m equal p_0..p_{m-1}), so p_0..p_m
+     * are the new tokens of the round. Outputs: `p` Int64 [k+1], `m` Int64 [1], `pm` (both: one read for the caller), `next.tokens` Int64 [k+1] ([p_m, the k new drafts]: the tokens of the next round),
+     * `next.position` Int64 [1] (position + m + 1), and the new states.
+     *
+     * The states are those after the first m + 1 tokens: the key/value caches only by their length (a later round writes over what followed), the recurrent and convolution
+     * states of the linear attention layers by the same chunk computed with the decay and the update of the tokens after the m + 1st set to none (a token with beta = 0 and
+     * g = 0 leaves the state as it is), selected in the graph once m is known. The MTP layer then runs over the k + 1 rows (token i + 1 with the hidden state of token i, which
+     * fills its cache for the accepted positions), drafts the first token from row m and the others one at a time from its own hidden state, as vLLM's MTP does.
+     */
+    public function speculative(int $maxLen, int $k): Graph
+    {
+        if (!$this->hasMtp()) {
+            throw new \RuntimeException('This checkpoint has no multi-token-prediction head (mtp.*)');
+        }
+        $t = $k + 1;
+        $hid = $this->hiddenSize();
+        $tokens = new Input('tokens', DType::Int64, [$t]);
+        $position = new Input('position', DType::Int64, [1]);
+        $fixed = new Input('fixed', DType::Int64, [1]);
+        $state = [];
+        foreach ($this->speculativeStateSpec($maxLen) as $name => [$dt, $shape]) {
+            $state[$name] = new Input($name, $dt, $shape);
+        }
+        $embT = $this->weights->converted($this->embeddingName(), $this->dtype);
+        $headW = permute_dims($this->weights->converted($this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName(), $this->dtype), [1, 0]);
+        [$d, $rd, $theta] = $this->rope();
+        $invFreq = rope_inv_freq($rd, $theta);
+        $rope = function ($pos, int $n) use ($invFreq) {   // cos, sin for n positions from $pos
+            return rope_cos_sin(reshape(reshape($pos, [1]) + iota(1, 0, $n), [1, 1, $n]), $invFreq);
+        };
+
+        // the target model over the k + 1 tokens
+        $x = reshape(take($embT, $tokens, 0), [1, $t, $hid]);
+        [$cos, $sin] = $rope($position, $t);
+        $out = [];
+        $defer = [];
+        foreach ($this->layerTypes() as $l => $type) {
+            $r = $x;
+            $n = $this->norm($x, "layers.$l.input_layernorm.weight");
+            if ($type === 'linear_attention') {
+                $dl = [];
+                [$mix, $new] = $this->linearAttention($l, $n, $state, $t, $dl);
+                $defer[$l] = $dl;
+            } else {
+                [$mix, $new] = $this->fullAttention($l, $n, $state, $cos, $sin, $position, $t);
+                foreach ($new as $name => $e) {
+                    $out["out.$name"] = $e;
+                }
+            }
+            $x = $r + $mix;
+            $r = $x;
+            $n = $this->norm($x, "layers.$l.post_attention_layernorm.weight");
+            $x = $r + $this->linear(silu($this->linear($n, "layers.$l.mlp.gate_proj")) * $this->linear($n, "layers.$l.mlp.up_proj"), "layers.$l.mlp.down_proj");
+        }
+        $hidden = $this->norm($x, 'norm.weight');                                                 // [1, T, H]: the input of the head, and of the MTP layer
+        // the greedy token: topk(.., 1) is argmax with the same ties (the lower index wins), and a fast kernel (onnxruntime's TopK) where argmax's reductions over the vocabulary are slow
+        $greedy = fn($logits) => topk($logits, 1, -1)[1];
+        $p = reshape($greedy(matmul($hidden, $headW)), [$t]);                                    // the prediction after each token
+
+        // how many drafts are accepted: the longest prefix of d_1..d_k equal to p_0..p_{k-1}; or `fixed`
+        $acc = null;
+        $run = null;
+        for ($i = 0; $i < $k; $i++) {
+            $e = cast(equal(slice($tokens, [[$i + 1, $i + 2]]), slice($p, [[$i, $i + 1]])), DType::Int64);
+            $run = $run === null ? $e : $run * $e;
+            $acc = $acc === null ? $run : $acc + $run;
+        }
+        $acc ??= cast(iota(1, 0, 1), DType::Int64) * 0;
+        $m = where(less($fixed, 0), $acc, $fixed);                                               // [1]
+        $keep = less(iota(1, 0, $t), $m + 1);                                                      // [T]: the tokens that stay
+
+        // the linear attention states after the first m + 1 tokens
+        ['hv' => $hv, 'ck' => $ck] = $this->dims();
+        foreach ($defer as $l => $dl) {
+            $mask = reshape(cast($keep, DType::Float32), [1, $t, 1]);
+            [, $s] = gated_delta_rule_chunk($dl['q'], $dl['k'], $dl['v'], $dl['g'] * $mask, $dl['beta'] * $mask, $state["ssm.$l"]);
+            $out["out.ssm.$l"] = $s;
+            $out["out.conv.$l"] = take($dl['window'], reshape($m + 1, [1]) + iota(1, 0, $ck - 1), 2);   // the last K-1 inputs up to token m
+        }
+
+        // the MTP layer over the k + 1 rows: row i is the token after token i (the accepted draft, or p_m) with the hidden state of token i
+        $next = where(less(iota(1, 0, $t), $m), concat([slice($tokens, [[1, $t]]), take($p, $m, 0)], 0), take($p, $m, 0));   // [T]: d_{i+1} before row m, p_m at row m (rows past m are not used)
+        $mtp = function ($tok, $hiddenIn, $pos, int $n) use ($embT, $hid, $rope, $state, &$out) {
+            $saved = $this->prefix;
+            $this->prefix = '';
+            $e = $this->norm(reshape(take($embT, $tok, 0), [1, $n, $hid]), 'mtp.pre_fc_norm_embedding.weight');
+            $h = $this->norm($hiddenIn, 'mtp.pre_fc_norm_hidden.weight');
+            $x = $this->linear(concat([$e, $h], 2), 'mtp.fc');
+            [$cos, $sin] = $rope($pos, $n);
+            $st = ['k.mtp' => $out['out.k.mtp'] ?? $state['k.mtp'], 'v.mtp' => $out['out.v.mtp'] ?? $state['v.mtp']];
+            $r = $x;
+            [$mix, $new] = $this->fullAttention(0, $this->norm($x, 'mtp.layers.0.input_layernorm.weight'), $st, $cos, $sin, $pos, $n, 'mtp.layers.0.self_attn.', 'mtp');
+            $out['out.k.mtp'] = $new['k.mtp'];
+            $out['out.v.mtp'] = $new['v.mtp'];
+            $x = $r + $mix;
+            $nn = $this->norm($x, 'mtp.layers.0.post_attention_layernorm.weight');
+            $x = $x + $this->linear(silu($this->linear($nn, 'mtp.layers.0.mlp.gate_proj')) * $this->linear($nn, 'mtp.layers.0.mlp.up_proj'), 'mtp.layers.0.mlp.down_proj');
+            $y = $this->norm($x, 'mtp.norm.weight');
+            $this->prefix = $saved;
+            return $y;
+        };
+        $hm = $mtp($next, $hidden, $position, $t);                                                // [1, T, H]
+        $h = take($hm, $m, 1);                                                                    // row m: [1, 1, H]
+        $drafts = [];
+        for ($j = 1; $j <= $k; $j++) {
+            $dj = reshape($greedy(matmul($h, $headW)), [1]);
+            $drafts[] = $dj;
+            if ($j < $k) {
+                $h = $mtp($dj, $h, $position + $m + $j, 1);
+            }
+        }
+        return new Graph(['p' => $p, 'm' => $m, 'pm' => concat([$p, $m], 0), 'next.tokens' => concat([take($p, $m, 0), ...$drafts], 0), 'next.position' => $position + $m + 1] + $out);
     }
 
     public function step(int $maxLen, bool $embedInGraph = true, int $sampleK = 0): Graph

@@ -47,7 +47,7 @@ final class Generator
         if ($providers[0] !== 'cpu' && str_starts_with($providers[0], 'cuda')) {
             $this->device = new \Skein\onnx\CudaDevice((int)(explode(':', $providers[0])[1] ?? 0));
         }
-        $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1]);
+        $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1]);
         $this->sampleK = (int)($options['sampleK'] ?? 0);
         if ($backend === 'onnxruntime' && !isset($opts['session_dir'])) {
             // weights that are mapped files are given to onnxruntime as files (it maps them and copies to the device straight from the mapping) instead of as memory it copies first
@@ -58,6 +58,10 @@ final class Generator
         }
         if (($opts['session_dir'] ?? null) === '') {
             unset($opts['session_dir']);
+        }
+        if (($k = (int)($options['mtp'] ?? 0)) > 0) {
+            $this->initSpeculative($k, $backend, $opts);
+            return;
         }
         $stateDev = [];   // per state: the device it lives on (null: host memory)
         if (isset($opts['devices'])) {
@@ -134,6 +138,105 @@ final class Generator
             return new \Skein\iree\Device($device);
         }
         return null;
+    }
+
+    /** speculative decoding with the model's multi-token-prediction head: the round graph of Qwen3_5::speculative() and its tensors (greedy only) */
+    private int $mtpK = 0;
+    private ?Tensor $fixedT = null;
+    private ?Tensor $pmT = null;
+    private ?int $fixedNow = null;
+    private ?Tensor $nextTokensT = null;
+    private ?Tensor $nextPositionT = null;
+    /** rounds after the prompt, and the drafts they accepted (acceptance = accepted / (rounds * k)) */
+    public private(set) int $rounds = 0;
+    public private(set) int $accepted = 0;
+
+    private function initSpeculative(int $k, string $backend, array $opts): void
+    {
+        if (!$this->model instanceof Qwen3_5 || !$this->model->hasMtp()) {
+            throw new \InvalidArgumentException('The option mtp needs a model with a multi-token-prediction head (Qwen3.5 checkpoints with mtp.*)');
+        }
+        $this->mtpK = $k;
+        $this->embedInGraph = true;
+        $this->graph = $this->model->speculative($this->maxLen, $k)->withBackend($backend, $backend === 'reference' ? [] : $opts);
+        $spec = $this->model->speculativeStateSpec($this->maxLen);
+        $dev = fn(Tensor $t) => $this->device ? $t->to($this->device) : $t;
+        $this->state = array_map($dev, $this->model->newState($this->maxLen, $spec));
+        if ($this->graphMode) {   // the states that are not written in place alternate between two sets (a replayed graph keeps its addresses)
+            $this->spare = [];
+            foreach ($this->model->newState($this->maxLen, $spec) as $name => $t) {
+                // the MTP layer's caches are written several times in a round (a chain of draft steps): not over the memory they are read from
+                $inPlace = (str_starts_with($name, 'k.') || str_starts_with($name, 'v.')) && !str_ends_with($name, '.mtp');
+                $this->spare[$name] = $inPlace ? $this->state[$name] : $dev($t);
+            }
+        }
+        $this->tokenT = $dev(self::scalar(0, $k + 1));
+        $this->positionT = $dev(self::scalar(0));
+        $this->fixedT = $dev(self::scalar(0));
+        $this->pmT = $dev(self::scalar(0, $k + 2));
+        $this->nextTokensT = $dev(self::scalar(0, $k + 1));
+        $this->nextPositionT = $dev(self::scalar(0));
+        $this->nextT = $this->nextPositionT;
+    }
+
+    /** one round: $tokens (k + 1 ids) or the next.tokens of the last round, $fixed as in Qwen3_5::speculative(). @return array{list<int>, int} p and m */
+    private function round(?array $tokens, int $fixed): array
+    {
+        $k = $this->mtpK;
+        if ($this->position + $k + 1 > $this->maxLen) {
+            throw new \OverflowException("The context of {$this->maxLen} tokens is full");
+        }
+        if ($tokens !== null) {
+            $this->put($this->tokenT, Buffer::fromString(pack('q*', ...$tokens))->view(DType::Int64, [$k + 1]));
+            $this->put($this->positionT, self::scalar($this->position));
+        } else {   // the tokens and the position of this round are what the last one computed: device to device, no upload
+            copy_into($this->tokenT, $this->nextTokensT);
+            copy_into($this->positionT, $this->nextPositionT);
+        }
+        if ($this->fixedNow !== $fixed) {
+            $this->put($this->fixedT, self::scalar($fixed));
+            $this->fixedNow = $fixed;
+        }
+        $into = ['pm' => $this->pmT, 'next.tokens' => $this->nextTokensT, 'next.position' => $this->nextPositionT];
+        foreach (($this->spare ?? $this->state) as $name => $t) {
+            $into["out.$name"] = $t;
+        }
+        $this->graph->computeInto($into, ['tokens' => $this->tokenT, 'position' => $this->positionT, 'fixed' => $this->fixedT] + $this->state);
+        if ($this->spare !== null) {
+            [$this->state, $this->spare] = [$this->spare, $this->state];
+        }
+        $host = fn(Tensor $t) => $this->device ? $t->to(\Buffers\CpuDevice::get()) : $t;
+        $pm = array_map('intval', $host($this->pmT)->jsonSerialize());   // one read: p_0..p_k and m
+        $m = array_pop($pm);
+        $p = $pm;
+        $this->position += $m + 1;
+        return [$p, $m];
+    }
+
+    /** greedy generation by speculative rounds: the prompt k + 1 tokens at a time, then p_0..p_m of every round */
+    private function generateSpeculative(array $prompt, int $maxNew, array $stop): \Generator
+    {
+        $k = $this->mtpK;
+        $p = [];
+        $m = 0;
+        for ($i = 0; $i < count($prompt); $i += $k + 1) {
+            $chunk = array_slice($prompt, $i, $k + 1);
+            [$p, $m] = $this->round(array_pad($chunk, $k + 1, 0), count($chunk) - 1);
+        }
+        $new = [$p[$m]];
+        $n = 0;
+        while (true) {
+            foreach ($new as $tok) {
+                yield $tok;
+                if (in_array($tok, $stop, true) || ++$n === $maxNew) {
+                    return;
+                }
+            }
+            [$p, $m] = $this->round(null, -1);
+            $this->rounds++;
+            $this->accepted += $m;
+            $new = array_slice($p, 0, $m + 1);
+        }
     }
 
     private static function scalar(int $v, int $n = 1): Tensor
@@ -292,6 +395,13 @@ final class Generator
         $sampler = $temp > 0 ? new Sampler($temp, (float)($sampling['top_p'] ?? 1.0), (int)($sampling['top_k'] ?? 0), $sampling['seed'] ?? null) : null;
         if (!$prompt) {
             throw new \InvalidArgumentException('The prompt is empty');
+        }
+        if ($this->mtpK > 0) {
+            if ($sampler !== null) {
+                throw new \LogicException('Speculative decoding (the option mtp) is greedy: temperature 0');
+            }
+            yield from $this->generateSpeculative($prompt, $maxNew, $stop);
+            return;
         }
         $last = array_pop($prompt);
         $this->feed($prompt);

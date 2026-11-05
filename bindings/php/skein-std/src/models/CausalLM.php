@@ -59,10 +59,10 @@ abstract class CausalLM
     }
 
     /** zeroed state tensors for a context of $maxLen tokens (host memory; move them with ->to($device)) */
-    public function newState(int $maxLen): array
+    public function newState(int $maxLen, ?array $spec = null): array
     {
         $out = [];
-        foreach ($this->stateSpec($maxLen) as $name => [$dt, $shape]) {
+        foreach ($spec ?? $this->stateSpec($maxLen) as $name => [$dt, $shape]) {
             $out[$name] = (new Buffer(max(1, (int)array_product($shape)) * $dt->byteSize()))->view($dt, $shape);
         }
         return $out;

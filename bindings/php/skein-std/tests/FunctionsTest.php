@@ -172,3 +172,23 @@ foreach ([1, 3] as $T) {
         close(flat($vcT), flat($vc), 1e-6, 'value cache written in place');
     });
 }
+
+t('rms_norm: the named composite (one SimplifiedLayerNormalization on onnxruntime) equals its decomposition; Qwen (1 + w) and Llama (cast before the scale) forms, Float32 and Float16', function () {
+    mt_srand(5);
+    $vals = fn($n) => array_map(fn() => mt_rand(-2000, 2000) / 500, range(1, $n));
+    foreach ([DType::Float32, DType::Float16] as $dt) {
+        foreach ([[false, false], [true, false], [false, true]] as [$offset, $before]) {
+            $x = Skein\cast(F($vals(3 * 64), [1, 3, 64]), $dt)->compute();
+            $w = F($vals(64), [64]);
+            $xi = new Skein\Input('x', $dt, [1, 3, 64]);
+            $fused = new Skein\Graph(['y' => Skein\rms_norm($xi, $w, 1e-6, $offset, $before)]);
+            $plain = new Skein\Graph(['y' => Skein\rms_norm_decomposed($xi, $w, 1e-6, $offset, $before)]);
+            $want = flat(Skein\cast($plain->withBackend('reference')->compute(['x' => $x])[0], DType::Float32));
+            close(flat(Skein\cast($fused->withBackend('reference')->compute(['x' => $x])[0], DType::Float32)), $want, 0.0, "reference {$dt->name} offset=$offset before=$before");
+            if (!isset(Skein\backends()['onnxruntime'])) { continue; }
+            // Float32 and the Qwen form: the same arithmetic; the Llama form in Float16 rounds the normalised value where ONNX Runtime's kernel does it a little differently (2 ulp)
+            $tol = $dt === DType::Float16 && $before ? 8e-3 : 2e-6;
+            close(flat(Skein\cast($fused->withBackend('onnxruntime')->compute(['x' => $x])[0], DType::Float32)), $want, $tol, "onnxruntime {$dt->name} offset=$offset before=$before");
+        }
+    }
+});

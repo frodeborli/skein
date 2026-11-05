@@ -566,6 +566,36 @@ static bool tr_composite(T *c, int slot, const sk_step *s, const char *name, con
 		c->val[slot] = mk("", SK_FLOAT32);
 		return true;
 	}
+	if (!strcmp(name, "rms_norm")) {
+		/* operands: x [..., D], the weight [D] (optional). SimplifiedLayerNormalization over the last axis in Float32 (the statistics and the product with the weight: what the
+		 * decomposition does), the result in the dtype of x. offset: the weight is (1 + w); cast_before_scale: the normalised value is rounded to the dtype of x before the
+		 * product (Llama), done here as a Float32 normalisation by ones, a cast and the product in the dtype of x. */
+		const sk_step *xs = &c->p->steps[s->operands[0]];
+		int64_t d = xs->ndim > 0 ? xs->dims[xs->ndim - 1] : -1;
+		bool offset = cattr_int(attrs, "offset", 0) != 0, before = cattr_int(attrs, "cast_before_scale", 0) != 0;
+		int xdt = xs->dtype;
+		V x32 = cv(c, OPV(0), SK_FLOAT32);
+		const char *scale = NULL, *ones, *in[2];
+		A at[3] = { AI("axis", -1), AF("epsilon", (float)cattr_dbl(attrs, "eps", 1e-6)), AI("stash_type", 1) };
+		V y;
+
+		if (d < 1) { fail(c, "rms_norm needs a known last dimension"); return false; }
+		ones = n2(c, "Expand", k_scalar(c, SK_FLOAT32, 0, 1.0), k_i64(c, d));
+		if (s->noperands >= 2) {
+			scale = cv(c, OPV(1), SK_FLOAT32).name;
+			if (offset) scale = n2(c, "Add", scale, k_scalar(c, SK_FLOAT32, 0, 1.0));
+		}
+		in[0] = x32.name;
+		in[1] = before || !scale ? ones : scale;
+		y = mk(node(c, "SimplifiedLayerNormalization", 2, in, at, 3), SK_FLOAT32);
+		if (before && scale) y = mk(n2(c, "Mul", cv(c, y, xdt).name, cv(c, mk(scale, SK_FLOAT32), xdt).name), xdt);
+		y = cv(c, y, xdt);
+		c->extout[slot] = safe_emalloc(1, sizeof(char *), 0);
+		c->extn[slot] = 1;
+		c->extout[slot][0] = (char *)y.name;
+		c->val[slot] = mk("", SK_FLOAT32);
+		return true;
+	}
 	fail(c, "the composite '%s' has no kernel in ONNX Runtime", name);
 	return false;
 }
@@ -962,6 +992,13 @@ bool ow_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen
 
 			if (s->noperands != 6 || qs->ndim != 3 || qs->dims[0] < 1) NO("attention_kv needs static shapes");
 			if (qs->dtype != SK_FLOAT16 && qs->dtype != SK_FLOAT32 && qs->dtype != SK_BFLOAT16) NO("attention_kv in %s (GroupQueryAttention takes Float16, BFloat16 or Float32)", ow_dt_name(qs->dtype));
+			return true;
+		}
+		if (!strcmp(cn, "rms_norm")) {
+			const sk_step *xs = &p->steps[s->operands[0]];
+
+			if (xs->ndim < 1 || xs->dims[xs->ndim - 1] < 1) NO("rms_norm needs a known last dimension");
+			if (xs->dtype != SK_FLOAT16 && xs->dtype != SK_FLOAT32 && xs->dtype != SK_BFLOAT16) NO("rms_norm of %s", ow_dt_name(xs->dtype));
 			return true;
 		}
 		NO("the composite '%s' has no kernel in ONNX Runtime", cn);

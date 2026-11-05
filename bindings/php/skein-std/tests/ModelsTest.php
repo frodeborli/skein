@@ -87,3 +87,21 @@ t('generator: sampleK (top-k chosen in the graph) is greedy at temperature 0 and
     $g->reset();
     check(iterator_to_array($g->generate([5, 17, 3], 6, ['temperature' => 0.8, 'top_k' => 1, 'seed' => 9]), false) === $greedy, 'top_k 1 is greedy');
 });
+
+t('generator: speculative decoding with the model\'s MTP head (mtp => k) gives exactly the greedy tokens, for k = 1..3 (QWEN35_DIR: a Qwen3.5 checkpoint with mtp.*)', function () {
+    $d = getenv('QWEN35_DIR') ?: '';
+    if (!is_file("$d/config.json")) { echo "     (skipped: set QWEN35_DIR)\n"; return; }
+    if (!isset(Skein\backends()['onnxruntime'])) { echo "     (skipped: no onnxruntime backend)\n"; return; }
+    ini_set('memory_limit', '-1');   // a real checkpoint: its converted embedding table alone is 1 GB
+    $m = load($d, DType::Float32);
+    if (!$m instanceof Skein\models\Qwen3_5 || !$m->hasMtp()) { echo "     (skipped: no MTP head)\n"; return; }
+    $prompt = Skein\tokenizers\load($d)->encode("<|im_start|>user\nName three colours.<|im_end|>\n<|im_start|>assistant\n");
+    $opts = ['backend' => 'onnxruntime'];
+    $want = iterator_to_array((new Skein\models\Generator($m, 128, $opts))->generate($prompt, 24), false);
+    foreach ([1, 2, 3] as $k) {
+        $g = new Skein\models\Generator($m, 128, $opts + ['mtp' => $k]);
+        $got = iterator_to_array($g->generate($prompt, 24), false);
+        check($got === $want, "k=$k: " . json_encode($got) . ' want ' . json_encode($want));
+        check($g->rounds > 0 && $g->accepted <= $g->rounds * $k, "k=$k: rounds and accepted drafts are counted");
+    }
+});
