@@ -39,6 +39,11 @@ try {
     echo count($b['devices']), ' devices, ', count($b['stages']), " stages\n";
     foreach ($b['stages'] as $s) echo $s['target'], ': ', $s['operations'] > 0 ? 'ops' : 'none', ', weights ', round($s['weights'] / 2**20), ' MB, needs ', round($s['needed'] / 2**20), ' MB, has ', round($s['available'] / 2**20), ' MB, ', $s['fits'] ? 'fits' : 'does not fit', "\n";
 }
+// int4 weights are packed: 2048 x 1024 elements are 1 MB (they were counted as a byte each: the 27B AWQ model looked twice its size)
+$w4 = Buffer::fromString(str_repeat("\0", 2048 * 1024 / 2))->view(DType::Int4, [2048, 1024]);
+$x4 = new Input('x4', DType::Float32, [1, 2048]);
+$p4 = (new Graph(['y' => matmul($x4, Skein\cast($w4, DType::Float32))]))->withBackend('auto', ['devices' => ['cuda24'], 'simulate' => $sim])->placement();
+echo 'int4 weights: ', $p4['stages'][0]['weights'] / 1024, " KB\n";
 ?>
 --EXPECT--
 onnxruntime:cuda24(12)
@@ -50,3 +55,4 @@ bool(true)
 2 devices, 2 stages
 cuda24: ops, weights 16 MB, needs 16 MB, has 20 MB, fits
 vk8: ops, weights 32 MB, needs 32 MB, has 16 MB, does not fit
+int4 weights: 1024 KB

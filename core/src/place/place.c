@@ -18,11 +18,12 @@
 #include <stdarg.h>
 #include <math.h>
 
-static uint64_t elem_bytes(int dt)
+/* the bytes of n elements (sub-byte dtypes such as int4 are packed) */
+static uint64_t elems_bytes(uint64_t n, int dt)
 {
 	uint32_t sz = pl_dt_size(dt);
 
-	return sz ? sz : (uint64_t)(pl_dt_bits(dt) + 7) / 8;
+	return sz ? n * sz : (n * (uint64_t)pl_dt_bits(dt) + 7) / 8;
 }
 
 typedef struct {
@@ -66,7 +67,7 @@ static uint64_t step_bytes(const pctx *c, const sk_step *s, bool maximum)
 
 	if (s->dtype < 0 || s->ndim < 0) return 0;
 	for (int a = 0; a < s->ndim; a++) n *= dim_size(c, s, a, maximum);
-	return n * elem_bytes(s->dtype);
+	return elems_bytes(n, s->dtype);
 }
 
 static uint64_t tensor_bytes(const DLManagedTensorVersioned *t)
@@ -78,7 +79,7 @@ static uint64_t tensor_bytes(const DLManagedTensorVersioned *t)
 	if (!t || sk_dtype_from_dlpack(t->dl_tensor.dtype, &sd) != SK_OK) return 0;
 	dt = (int)sd;
 	for (int a = 0; a < t->dl_tensor.ndim; a++) n *= (uint64_t)t->dl_tensor.shape[a];
-	return n * elem_bytes(dt);
+	return elems_bytes(n, dt);
 }
 
 static bool op_in_list(const sk_step *s) { return s->kind == SK_STEP_OP && s->op != SKOP_CONSTANT && s->op != SKOP_EXTERNAL_OUTPUT; }
@@ -682,7 +683,7 @@ bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 					}
 					if (s->op == SKOP_MATMUL && s->noperands >= 2) {
 						const sk_step *a0 = &p->steps[s->operands[0]];
-						uint64_t k = a0->ndim > 0 ? dim_size(cc, a0, a0->ndim - 1, false) : 1, oe = s->dtype >= 0 ? cc->bytes_typ[q] / elem_bytes(s->dtype) : 0;
+						uint64_t k = a0->ndim > 0 ? dim_size(cc, a0, a0->ndim - 1, false) : 1, oe = s->dtype >= 0 ? cc->bytes_typ[q] * 8 / (pl_dt_bits(s->dtype) ? pl_dt_bits(s->dtype) : 8) : 0;
 
 						flops = 2.0 * (double)oe * (double)k;
 						cls = s->dtype == SK_FLOAT16 || s->dtype == SK_BFLOAT16 ? 1 : (s->dtype == SK_INT8 || s->dtype == SK_UINT8) ? 2 : 0;

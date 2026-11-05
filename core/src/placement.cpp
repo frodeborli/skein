@@ -261,7 +261,13 @@ skj *load_profile(const skj *given)
 	skj *doc = skj_parse(buf.c_str());
 	if (!doc || doc->kind != SKJ_OBJ) { skj_free(doc); return nullptr; }
 	const skj *fp = skj_get(doc, "fingerprint");
-	if (!stale_said && fp && fp->kind == SKJ_STR && fingerprint_all() != fp->str) {
+	bool stale = false;   /* a loaded device the profile was not measured with (other plugins may be loaded or not) */
+	if (fp && fp->kind == SKJ_STR) {
+		std::string all = fingerprint_all();
+		for (size_t a = 0, b; !stale && (b = all.find(';', a)) != std::string::npos; a = b + 1)
+			if (!strstr(fp->str, all.substr(a, b - a + 1).c_str())) stale = true;
+	}
+	if (!stale_said && stale) {
 		stale_said = true;
 		phint(SK_HINT_INFO, "The device profile %s was measured on other hardware or drivers; run bin/skein-profile to refresh it (it is used as it is)", path.c_str());
 	}

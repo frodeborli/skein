@@ -1169,6 +1169,10 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 	std::lock_guard<std::recursive_mutex> lock(g->mu);
 	std::vector<uint32_t> req;
 	for (uint32_t i = 0; i < g->outs.size(); i++) req.push_back(i);
+	if (!g->cache.count(req)) {   /* the plan of the runs so far (computeInto() of some outputs), not a new one: the hand-over counts are its */
+		size_t most = 0;
+		for (auto &e : g->cache) if (e.second && e.first.size() > most) { most = e.first.size(); req = e.first; }
+	}
 	std::unique_ptr<Bound> &slot = g->cache[req];
 	if (!slot) {
 		std::vector<sk_dim_range> ranges;
