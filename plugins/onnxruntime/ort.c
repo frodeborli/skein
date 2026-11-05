@@ -657,12 +657,13 @@ OrtSession *bo_session_create_ext(const bo_session_opts *o, const void *model_da
 		if (dd) closedir(dd);
 	}
 	if (!bo_check(bo_api->CreateSessionOptions(&so))) return NULL;
+	if (!bo_add_ops(so)) goto fail;   /* skein.* operators (custom kernels of named composites) */
 	if (threads < 0) threads = node_cores();
 	if (threads > 0) {
 		if (!bo_check(bo_api->SetIntraOpNumThreads(so, threads)) || !bo_check(bo_api->SetInterOpNumThreads(so, 1))) goto fail;
 	}
 	if (!bo_check(bo_api->SetSessionGraphOptimizationLevel(so, (GraphOptimizationLevel)o->opt_level))) goto fail;
-	if (!bo_check(bo_api->SetSessionLogSeverityLevel(so, 4))) goto fail;
+	if (!bo_check(bo_api->SetSessionLogSeverityLevel(so, getenv("SKEIN_ONNXRUNTIME_LOG") ? atoi(getenv("SKEIN_ONNXRUNTIME_LOG")) : 4))) goto fail;   /* SKEIN_ONNXRUNTIME_LOG=0: verbose */
 	if (o->no_cpu_arena && !bo_check(bo_api->DisableCpuMemArena(so))) goto fail;
 	if (o->optimized_model[0] && !bo_check(bo_api->SetOptimizedModelFilePath(so, o->optimized_model))) goto fail;
 	if (m && m->file_mode && o->optimized_cache && !have_opt) {   /* the optimized graph is kept next to the model: a later process loads it instead of optimizing again (written apart, then renamed: never half there) */

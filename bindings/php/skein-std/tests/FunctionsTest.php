@@ -192,3 +192,28 @@ t('rms_norm: the named composite (one SimplifiedLayerNormalization on onnxruntim
         }
     }
 });
+
+t('gated_delta_rule_decode: the named composite (one kernel of the onnxruntime plugin, CPU and CUDA) equals its decomposition on the reference backend; heads repeated, gated norm, Float32 and Float16', function () {
+    if (!isset(Skein\backends()['onnxruntime'])) { echo "     (skipped: no onnxruntime backend)\n"; return; }
+    mt_srand(11);
+    $rnd = fn(array $shape, float $sc = 1.0) => F(array_map(fn() => (mt_rand() / mt_getrandmax() - 0.5) * 2 * $sc, range(1, array_product($shape))), $shape);
+    [$B, $Hk, $Hv, $dk, $dv] = [1, 2, 6, 64, 32];
+    $host = fn($t) => $t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get());
+    $providers = [['cpu']];
+    if (in_array('cuda:0', Skein\backends()['onnxruntime'], true)) $providers[] = ['cuda', 'cpu'];
+    foreach ([DType::Float32, DType::Float16] as $dt) {
+        $in = ['q' => cast($rnd([$B, $Hk, $dk]), $dt)->compute(), 'k' => cast($rnd([$B, $Hk, $dk]), $dt)->compute(), 'v' => cast($rnd([$B, $Hv, $dv]), $dt)->compute(),
+            'g' => $rnd([$B, $Hv], 0.5), 'beta' => $rnd([$B, $Hv], 0.5), 's' => $rnd([$B, $Hv, $dk, $dv], 0.3), 'z' => cast($rnd([$B, $Hv, $dv], 2), $dt)->compute()];
+        $I = [];
+        foreach ($in as $n => $t) $I[$n] = new Input($n, $t->dtype, $t->shape->toArray());
+        [$y, $s] = Skein\gated_delta_rule_decode($I['q'], $I['k'], $I['v'], $I['g'], $I['beta'], $I['s'], $rnd([$dv]), $I['z'], 1e-6);
+        $g = new Graph(['y' => $y, 's' => $s]);
+        $want = $g->withBackend('reference')->compute($in);
+        foreach ($providers as $p) {
+            $got = $g->withBackend('onnxruntime', ['providers' => $p])->compute($in);
+            // Float32 throughout: sums in another order (1e-6); a Float16 result: one Float16 step at most
+            close(flat(cast($host($got[0]), DType::Float32)), flat(cast($want[0], DType::Float32)), $dt === DType::Float16 ? 2e-3 : 1e-5, "{$dt->name} {$p[0]} y");
+            close(flat($host($got[1])), flat($want[1]), 1e-6, "{$dt->name} {$p[0]} state");
+        }
+    }
+});

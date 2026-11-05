@@ -372,6 +372,38 @@ function gated_delta_rule_step(Tensor|Expression $q, Tensor|Expression $k, Tenso
 }
 
 /**
+ * One decode step of a gated delta rule layer with the gated RMSNorm of its output, as in Qwen3.5 / Qwen3-Next: q, k [B, Hk, dk] with Hk key heads
+ * (repeated to the Hv value heads), v and z [B, Hv, dv], g and beta [B, Hv], the state [B, Hv, dk, dv] Float32, the norm weight [dv] (applied as w,
+ * not 1 + w). Returns [y [B, Hv, dv] in the dtype of q: rms_norm(o, w, eps) * silu(z), the new state].
+ *
+ * A named composite ("gated_delta_rule_step"): onnxruntime runs it as one kernel of the plugin (skein.GatedDeltaRuleStep: CUDA, or C on the CPU) in
+ * place of about forty small kernels per layer; other backends run the decomposition (gated_delta_rule_step(), rms_norm(), silu()).
+ */
+function gated_delta_rule_decode(Tensor|Expression $q, Tensor|Expression $k, Tensor|Expression $v, Tensor|Expression $g, Tensor|Expression $beta, Tensor|Expression $state,
+    Tensor|Expression $normWeight, Tensor|Expression $z, float $eps = 1e-6, bool $l2 = true): array
+{
+    [$b, $hk, $dk] = $q->shape->toArray();
+    $hv = $v->shape[1];
+    $dv = $v->shape[2];
+    $decompose = function (array $o, array $a) use ($hk, $hv, $dk) {
+        [$q, $k, $v, $g, $beta, $state, $w, $z] = $o;
+        $rep = intdiv($hv, $hk);
+        if ($rep > 1) {
+            $q = repeat_interleave($q, $rep, 1);
+            $k = repeat_interleave($k, $rep, 1);
+        }
+        [$out, $s] = gated_delta_rule_step($q, $k, $v, $g, $beta, $state, (bool)$a['l2']);
+        $y = rms_norm($out, $w, $a['eps']) * silu(cast($z, DType::Float32));
+        return [cast($y, $o[0]->dtype), $s];
+    };
+    if (getenv('SKEIN_NO_FUSED_DELTA_RULE')) {
+        return $decompose([$q, $k, $v, $g, $beta, $state, $normWeight, $z], ['l2' => (int)$l2, 'eps' => $eps]);
+    }
+    return composite('gated_delta_rule_step', [$q, $k, $v, $g, $beta, $state, $normWeight, $z], ['scale' => 1.0 / \sqrt($dk), 'eps' => $eps, 'l2' => (int)$l2, 'gated' => 1],
+        [[$q->dtype, [$b, $hv, $dv]], [DType::Float32, [$b, $hv, $dk, $dv]]], $decompose, ['onnxruntime']);
+}
+
+/**
  * The same for T tokens at once, in the chunked form of the FLA kernels (one chunk of T tokens, T <= 64 is the sensible range): the decays of the chunk are a cumulative sum (a matrix product
  * with a triangular matrix of ones), the dependence of each token on the earlier ones of the chunk is the inverse of a unit lower-triangular matrix (its Neumann series, ceil(log2 T)
  * squarings: the matrix is nilpotent), and the state is updated once for the chunk. Only matmul, elementwise operations and reductions: no loop, no scan.

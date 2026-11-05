@@ -3,7 +3,7 @@ namespace Skein\models;
 
 use Buffers\{DType, Tensor};
 use Skein\{Expression, Graph, Input};
-use function Skein\{apply_rope, argmax, attention_kv, cast, concat, equal, exp, gated_delta_rule_chunk, gated_delta_rule_step, iota, less, matmul, maximum, neg, permute_dims, reshape, repeat_interleave, rms_norm, rope_cos_sin, rope_inv_freq, sigmoid, silu, slice, softplus, sum, take, topk, where};
+use function Skein\{apply_rope, argmax, attention_kv, cast, concat, equal, exp, gated_delta_rule_chunk, gated_delta_rule_decode, gated_delta_rule_step, iota, less, matmul, maximum, neg, permute_dims, reshape, repeat_interleave, rms_norm, rope_cos_sin, rope_inv_freq, sigmoid, silu, slice, softplus, sum, take, topk, where};
 
 /**
  * Qwen3.5 (text): a hybrid of gated delta-rule linear attention layers (a short causal convolution and a recurrent matrix state per layer) and full attention layers (grouped query
@@ -108,12 +108,17 @@ final class Qwen3_5 extends CausalLM
         $k = reshape(slice($conv, [[null, null], [null, null], [$keyDim, 2 * $keyDim]]), [1, $t, $hk, $dk]);
         $v = reshape(slice($conv, [[null, null], [null, null], [2 * $keyDim, $convDim]]), [1, $t, $hv, $dv]);
         $rep = intdiv($hv, $hk);
-        $q = repeat_interleave($q, $rep, 2);
-        $k = repeat_interleave($k, $rep, 2);
         $beta = cast(sigmoid($b), $f);                                                     // [1,T,hv]
         $aLog = $this->weights->converted($this->prefix . $p . 'A_log', $f);
         $dtBias = $this->weights->converted($this->prefix . $p . 'dt_bias', $f);
         $g = neg(exp($aLog)) * softplus(cast($a, $f) + $dtBias);                           // [1,T,hv]
+        if ($t === 1 && $defer === null) {   // one decode step: the recurrence and the gated norm as one composite (one kernel on onnxruntime)
+            [$y, $s] = gated_delta_rule_decode(reshape($q, [1, $hk, $dk]), reshape($k, [1, $hk, $dk]), reshape($v, [1, $hv, $dv]), reshape($g, [1, $hv]), reshape($beta, [1, $hv]),
+                $state["ssm.$l"], $this->weights->converted($this->prefix . $p . 'norm.weight', $f), reshape($z, [1, $hv, $dv]), $eps);
+            return [$this->linear(reshape($y, [1, 1, $valueDim]), $p . 'out_proj'), ["conv.$l" => $newConv, "ssm.$l" => $s]];
+        }
+        $q = repeat_interleave($q, $rep, 2);
+        $k = repeat_interleave($k, $rep, 2);
         if ($defer !== null) {   // speculative: the state after the accepted tokens is made once their number is known (see speculative())
             $defer = ['q' => $q, 'k' => $k, 'v' => $v, 'g' => $g, 'beta' => $beta, 'window' => $window];
         }
