@@ -1123,7 +1123,7 @@ static bool bo_supports(void *state, const sk_program *p, char *why, size_t whyl
 /* ---- devices and transfers ---- */
 
 static sk_backend_device devices[17];
-static char device_names[17][16];
+static char device_names[17][16], device_phys[17][40];
 static size_t ndevices;
 
 static sk_status bo_devices(void *state, const sk_backend_device **out, size_t *count)
@@ -1252,8 +1252,13 @@ sk_status bo_register(sk_register_backend_fn reg)
 			int nd = bo_cuda_device_count() < 16 ? bo_cuda_device_count() : 16;
 
 			for (int i = 0; i < nd; i++) {
+				uint64_t total = 0;
+				char uuid[33];
+
 				snprintf(device_names[1 + i], sizeof device_names[1 + i], "cuda:%d", i);
-				devices[1 + i] = (sk_backend_device){ device_names[1 + i], device_names[1 + i], kDLCUDA, i, 0, false };
+				if (bo_cuda_device_info(i, &total, uuid)) snprintf(device_phys[1 + i], sizeof device_phys[1 + i], "%s", uuid);
+				else snprintf(device_phys[1 + i], sizeof device_phys[1 + i], "cuda:%d", i);
+				devices[1 + i] = (sk_backend_device){ device_names[1 + i], device_phys[1 + i], kDLCUDA, i, total, false };
 			}
 			ndevices = 1 + (size_t)nd;
 		}

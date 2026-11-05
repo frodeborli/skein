@@ -136,17 +136,19 @@ ZEND_FUNCTION(Skein_iree_load)
 	RETURN_OBJ(ps_graph_wrap(g));
 }
 
+/* the placement of libskein for the iree backend's devices: $graph->withBackend('iree', $options)->placement($inputs) */
 ZEND_FUNCTION(Skein_iree_placement)
 {
 	zend_object *go;
 	HashTable *options = NULL, *inputs = NULL;
-	skein_iree_placement_fn f;
-	sk_graph *g;
+	sk_graph *g, *ng = NULL;
 	char **opts = NULL, *json = NULL;
-	size_t nopts = 0, nin = 0;
-	const char **names = NULL;
-	ps_dl *dls = NULL;
-	const DLManagedTensorVersioned **ts = NULL;
+	size_t nopts = 0;
+	sk_backend_spec spec;
+	sk_binding *b = NULL;
+	uint32_t n = 0;
+	zend_string **names = NULL;
+	ps_operand *ops = NULL;
 	sk_status st;
 
 	ZEND_PARSE_PARAMETERS_START(1, 3)
@@ -155,33 +157,24 @@ ZEND_FUNCTION(Skein_iree_placement)
 		Z_PARAM_ARRAY_HT(options)
 		Z_PARAM_ARRAY_HT(inputs)
 	ZEND_PARSE_PARAMETERS_END();
-	if (!(g = graph_arg(go)) || !(f = (skein_iree_placement_fn)plugin_fn("skein_iree_placement"))) RETURN_THROWS();
+	if (!(g = graph_arg(go))) RETURN_THROWS();
 	if (!options || !zend_hash_str_exists(options, "devices", 7)) { zend_argument_value_error(2, "needs the key 'devices' (a list of device names, or a map of names to memory caps)"); RETURN_THROWS(); }
 	if (!ps_encode_options(options, &opts, &nopts)) { ps_free_options(opts, nopts); RETURN_THROWS(); }
-	if (inputs && zend_hash_num_elements(inputs)) {
-		zend_string *k;
-		zval *v;
-
-		names = ecalloc(zend_hash_num_elements(inputs), sizeof *names);
-		dls = ecalloc(zend_hash_num_elements(inputs), sizeof *dls);
-		ts = ecalloc(zend_hash_num_elements(inputs), sizeof *ts);
-		ZEND_HASH_FOREACH_STR_KEY_VAL(inputs, k, v) {
-			ZVAL_DEREF(v);
-			if (!k || Z_TYPE_P(v) != IS_OBJECT || !buffers_is_tensor(Z_OBJ_P(v))) continue;
-			if (!ps_tensor_dlpack(Z_OBJ_P(v), &dls[nin])) goto out;
-			names[nin] = ZSTR_VAL(k);
-			ts[nin] = &dls[nin].m;
-			nin++;
-		} ZEND_HASH_FOREACH_END();
-	}
-	st = f(g, (const char *const *)opts, nopts, names, ts, nin, &json);
-	if (st != SK_OK) ps_throw();
-	else json_value(json, return_value);
-out:
+	memset(&spec, 0, sizeof spec);
+	spec.struct_size = sizeof spec;
+	spec.backend = "iree";
+	spec.options = (const char *const *)opts;
+	spec.noptions = nopts;
+	st = sk_graph_with_backend(g, &spec, &ng);
 	ps_free_options(opts, nopts);
-	if (names) efree(names);
-	if (dls) efree(dls);
-	if (ts) efree(ts);
+	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	if (inputs && !ps_bindings(inputs, &b, &n, &names, &ops)) { sk_graph_release(ng); RETURN_THROWS(); }
+	st = sk_graph_placement(ng, b, n, &json);
+	if (inputs) ps_bindings_free(b, n, names, ops);
+	sk_graph_release(ng);
+	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	php_json_decode_ex(return_value, json, strlen(json), PHP_JSON_OBJECT_AS_ARRAY, 64);
+	sk_free_string(json);
 }
 
 /* ---- Skein\iree\Device ---- */

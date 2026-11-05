@@ -6,27 +6,27 @@
  * from the profile) plus what it costs to move the activations between devices, with every block within the memory of its device. A device may appear twice (cpu -> vulkan -> cuda -> vulkan -> cuda -> cpu),
  * but only when that is at least 10% faster than the best plan that uses each device once.
  *
- * A placement target is a (backend, device) pair: cost data (profile keys: "iree-cuda:0", "onnxruntime:cuda:0", "ggml:cuda:0" ...) is kept per pair, and a stage carries its backend. Only the iree
- * backend executes today, so every target here is ("iree", device). Mixing backends (onnxruntime on cuda:0 for 4-bit matmuls, ggml on cuda:0 for GGUF K-quants, iree on vulkan:0) needs only
- * more candidates in the list the DP runs over and a run of each stage by its backend; hand-overs between targets go through host memory (hop_time()). Where a zero-copy hand-over plugs in: two
- * targets on the same physical device (equal `phys`) could exchange ext-buffers device tensors in place -- a shared device memory object, with CUDA context/stream ordering by events -- and
- * hop_time() would return only the synchronisation cost for such a pair.
+ * A placement target is a (backend, device) pair of any loaded plugin: cost data is kept per pair (profile keys "iree:iree-cuda:0",
+ * "onnxruntime:cuda:0", ...), each stage carries its target, and what a target's backend cannot run (supports() of a program of one step,
+ * the allow callback) is never placed on it. Hand-overs between targets go through host memory (hop_time()); a zero-copy hand-over between
+ * targets on one physical device (equal `phys`) would make hop_time() return only the synchronisation cost for such a pair.
  *
  * Memory of a stage = the weights it reads (captured tensors, once per stage) + the activations (its largest intermediate plus what crosses out of it) + the state: the inputs it consumes (a KV cache) and the
  * program outputs it produces, all at the maximum size of the symbolic dimensions. Devices that are the same physical GPU (equal `phys`, e.g. iree-cuda:0 and iree-vulkan:0 on one card) share
  * one budget. Where a stage ends is chosen among the cut positions of the last fifth of what fits, by the least activation bytes that have to cross. */
-#include "ir.h"
+#include "plc.h"
+#include <stdarg.h>
 #include <math.h>
 
 static uint64_t elem_bytes(int dt)
 {
-	uint32_t sz = ir_dt_size(dt);
+	uint32_t sz = pl_dt_size(dt);
 
-	return sz ? sz : (uint64_t)(ir_dt_bits(dt) + 7) / 8;
+	return sz ? sz : (uint64_t)(pl_dt_bits(dt) + 7) / 8;
 }
 
 typedef struct {
-	const ir_place_in *in;
+	const pl_place_in *in;
 	uint64_t E_typ, E_max;             /* the size assumed for dimensions of unknown size (typical: time and transfers; maximum: memory) */
 	uint32_t n;                        /* ops */
 	int32_t *op_step;                  /* position -> program step */
@@ -42,6 +42,12 @@ typedef struct {
 static uint64_t dim_size(const pctx *c, const sk_step *s, int ax, bool maximum)
 {
 	if (s->dims[ax] >= 0) return (uint64_t)s->dims[ax];
+	{   /* propagated from the inputs */
+		const int64_t *pd = maximum ? c->in->dims_max : c->in->dims_typ;
+		size_t i = (size_t)(s - c->in->p->steps);
+
+		if (pd && ax < SK_MAX_NDIM && pd[i * SK_MAX_NDIM + ax] >= 0) return (uint64_t)pd[i * SK_MAX_NDIM + ax];
+	}
 	if (s->kind == SK_STEP_INPUT) {
 		uint64_t actual = 0;
 
@@ -68,14 +74,16 @@ static uint64_t tensor_bytes(const DLManagedTensorVersioned *t)
 	uint64_t n = 1;
 	int dt;
 
-	if (!t || (dt = ir_dtype_of(t)) < 0) return 0;
+	sk_dtype sd;
+	if (!t || sk_dtype_from_dlpack(t->dl_tensor.dtype, &sd) != SK_OK) return 0;
+	dt = (int)sd;
 	for (int a = 0; a < t->dl_tensor.ndim; a++) n *= (uint64_t)t->dl_tensor.shape[a];
 	return n * elem_bytes(dt);
 }
 
 static bool op_in_list(const sk_step *s) { return s->kind == SK_STEP_OP && s->op != SKOP_CONSTANT && s->op != SKOP_EXTERNAL_OUTPUT; }
 
-static void pctx_init(pctx *c, const ir_place_in *in)
+static void pctx_init(pctx *c, const pl_place_in *in)
 {
 	const sk_program *p = in->p;
 	uint64_t typ = 1, mx = 1;
@@ -205,7 +213,7 @@ static uint64_t sacc_total(const sacc *a, const pctx *c, uint32_t end_cut)
 /* ---- devices ---- */
 
 typedef struct {
-	ir_dev *dev;
+	pl_target *dev;
 	uint64_t usable;                   /* bytes this plan may use (the cap, or what the device has) */
 	int group;                         /* physical device: devices with the same group share one budget */
 	uint64_t workspace;                /* what the backend keeps on the device for itself (not usable by the plan) */
@@ -213,7 +221,7 @@ typedef struct {
 
 #define RESERVE (256ull << 20)   /* the runtime's own buffers and the driver's context */
 
-static uint64_t device_usable_ws(const ir_dev *d, uint64_t cap, uint64_t reserve)
+static uint64_t device_usable_ws(const pl_target *d, uint64_t cap, uint64_t reserve)
 {
 	uint64_t have = d->mem_total ? (d->mem_total > reserve * 2 ? d->mem_total - reserve : d->mem_total / 2) : UINT64_MAX;
 
@@ -239,21 +247,20 @@ static const char *const op_names[] = {
 };
 _Static_assert(sizeof(op_names) / sizeof(op_names[0]) == SKOP_COUNT, "op_names follows the Op enum");
 
-const char *ir_op_name(int op) { return op >= 0 && op < SKOP_COUNT ? op_names[op] : "?"; }
+const char *pl_op_name(int op) { return op >= 0 && op < SKOP_COUNT ? op_names[op] : "?"; }
 static const char *op_name(int op) { return op >= 0 && op < SKOP_COUNT ? op_names[op] : "?"; }
 
-void ir_place_free(ir_plan_out *o)
+void pl_place_free(pl_plan_out *o)
 {
 	if (o->st) efree(o->st);
 	if (o->step_stage) efree(o->step_stage);
 	if (o->host_take) efree(o->host_take);
-	if (o->report) efree(o->report);
 	free(o->fit_detail);
 	memset(o, 0, sizeof *o);
 }
 
 /* the breakdown that goes into the error of a plan that does not fit */
-static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *is_output, const bool *host_take, char *err, size_t errlen, char **detail)
+static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *is_output, const bool *host_take, const uint32_t *allow, char *err, size_t errlen, char **detail)
 {
 	const sk_program *p = c->in->p;
 	uint64_t w = 0, st = 0, mx = 0, avail = 0, outb = 0, need;
@@ -299,6 +306,44 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 			if (devs[i].usable == UINT64_MAX) smart_str_appends(&d, "null"); else smart_str_append_printf(&d, "%" PRIu64, devs[i].usable);
 			smart_str_append_printf(&d, ",\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"activations\":%" PRIu64 ",\"workspace\":%" PRIu64 "}", w, st + outb, 2 * mx, devs[i].workspace);
 		}
+		/* the stages a pass over the targets in their order would make (each filled up to what it has, the last one takes the rest): where it does not fit */
+		smart_str_appends(&d, "],\"stages\":[");
+		{
+			sacc a;
+			uint32_t dv = 0, first = 0, ns = 0;
+
+			sacc_init(&a, p);
+			for (uint32_t q = 0; q <= c->n && nd; q++) {
+				bool close = q == c->n;
+
+				if (!close && dv + 1 < nd) {   /* would this op overflow the current target, or is it not allowed there? */
+					sacc t = a;
+					uint64_t need_q;
+
+					t.param_in = ecalloc(p->nparams + 1, 1); t.input_in = ecalloc(p->ninputs + 1, 1);
+					memcpy(t.param_in, a.param_in, p->nparams + 1); memcpy(t.input_in, a.input_in, p->ninputs + 1);
+					sacc_add(&t, c, q, is_output, host_take);
+					need_q = sacc_total(&t, c, q + 1) + devs[dv].workspace;
+					sacc_free(&t);
+					if ((q > first && devs[dv].usable != UINT64_MAX && need_q > devs[dv].usable + devs[dv].workspace) || !(allow[q] >> dv & 1u)) close = q > first;
+				}
+				if (close) {
+					uint64_t acts = a.maxstep + c->cross_max[q], need_s = a.weights + a.state + acts;
+
+					smart_str_append_printf(&d, "%s{\"target\":\"%s\",\"first_step\":%d,\"operations\":%u,\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"activations\":%" PRIu64 ",\"workspace\":%" PRIu64 ",\"needed\":%" PRIu64 ",\"available\":",
+						ns ? "," : "", devs[dv].dev->name, first < c->n ? c->op_step[first] : -1, q - first, a.weights, a.state, acts, devs[dv].workspace, need_s);
+					if (devs[dv].usable == UINT64_MAX) smart_str_appends(&d, "null"); else smart_str_append_printf(&d, "%" PRIu64, devs[dv].usable);
+					smart_str_append_printf(&d, ",\"fits\":%s}", devs[dv].usable == UINT64_MAX || need_s <= devs[dv].usable ? "true" : "false");
+					ns++;
+					if (q == c->n) break;
+					sacc_reset(&a, p);
+					first = q;
+					if (dv + 1 < nd) dv++;
+				}
+				sacc_add(&a, c, q, is_output, host_take);
+			}
+			sacc_free(&a);
+		}
 		smart_str_appends(&d, "]}");
 		free(*detail);
 		*detail = strdup(ZSTR_VAL(d.s));
@@ -321,7 +366,7 @@ typedef struct {
 	uint64_t *mem;                     /* M x M: memory of the block between two candidates, UINT64_MAX: nothing holds it */
 	uint32_t *bad;                     /* (nd+1) x (n+1): positions before q that do not allow the device */
 	double *tp;                        /* (nd+1) x (n+1): prefix sums of the time of the operations on the device */
-	const ir_prof *pr;                 /* nd profiles */
+	const pl_prof *pr;                 /* nd profiles */
 	double pen;                        /* what a block costs besides its time: a gain has to be worth it */
 } dpc;
 
@@ -448,20 +493,28 @@ static int find_op(const char *name)
 
 static bool param_on_host(const DLManagedTensorVersioned *t)
 {
-	int64_t n;
+	int64_t acc = 1;
+	int dt;
 
-	return t && ir_is_host(t) && ir_contiguous(t, &n);
+	if (!t || (t->dl_tensor.device.device_type != kDLCPU && t->dl_tensor.device.device_type != kDLCUDAHost)) return false;
+	for (int i = t->dl_tensor.ndim - 1; i >= 0; i--) {
+		int64_t st = t->dl_tensor.strides ? t->dl_tensor.strides[i] : acc;
+		if (t->dl_tensor.shape[i] > 1 && st != acc) return false;
+		acc *= t->dl_tensor.shape[i] ? t->dl_tensor.shape[i] : 1;
+	}
+	(void)dt;
+	return true;
 }
 
 #define HOST_TAKE_MIN (16ull << 20)
 
 /* Plans the placement. false: err says why (a ValueError is thrown by the caller). */
-bool ir_place(const ir_place_in *in, ir_plan_out *out, char *err, size_t errlen)
+bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 {
 	const sk_program *p = in->p;
 	pctx c;
 	pdev devs[32];
-	ir_prof pr[32], pr_host;
+	pl_prof pr[32], pr_host;
 	uint32_t nd = 0;
 	bool *is_output = ecalloc(p->nsteps + 1, 1), *host_take = ecalloc(p->nsteps + 1, 1);
 	int32_t *stage_of_pos = NULL;
@@ -469,7 +522,7 @@ bool ir_place(const ir_place_in *in, ir_plan_out *out, char *err, size_t errlen)
 	int group[32];
 	char *phys_seen[32];
 	int ngroups = 0;
-	skj *profdoc = NULL;
+	const skj *profdoc = NULL;
 	bool ok = false;
 	uint32_t *allow = NULL, *cand = NULL;
 	uint64_t *mem = NULL;
@@ -477,18 +530,18 @@ bool ir_place(const ir_place_in *in, ir_plan_out *out, char *err, size_t errlen)
 	double *tp = NULL;
 	blk blks[256], blks_m[256], blks_f[256];
 	uint32_t nb = 0, nb_m = 0, nb_f = 0, M = 0;
-	ir_stage *st = NULL;
+	pl_stage *st = NULL;
 
 	memset(out, 0, sizeof *out);
 	for (uint32_t k = 0; k < p->noutputs; k++) is_output[p->outputs[k]] = true;
 	pctx_init(&c, in);
-	profdoc = ir_profile_load(in->profile);
-	ir_profile_for(ir_cpu_dev(), profdoc, &pr_host);
+	profdoc = in->profile;
+	pl_profile_for(in->host, profdoc, &pr_host, NULL, NULL);
 	for (uint32_t i = 0; i < in->ndev && nd < 32; i++) {
 		int g = -1;
 
 		devs[nd].dev = in->devs[i];
-		ir_profile_for(in->devs[i], profdoc, &pr[nd]);
+		pl_profile_for(in->devs[i], profdoc, &pr[nd], in->probe, in->ctx);
 		{ uint64_t ws = pr[nd].workspace > 0 ? (uint64_t)pr[nd].workspace : RESERVE;
 		devs[nd].usable = device_usable_ws(in->devs[i], in->caps ? in->caps[i] : 0, ws);
 		devs[nd].workspace = ws;
@@ -509,16 +562,16 @@ bool ir_place(const ir_place_in *in, ir_plan_out *out, char *err, size_t errlen)
 		if (in->pins && in->pins->kind == SKJ_OBJ) {
 			for (const skj *z = in->pins->child; z; z = z->next) {
 				int op = z->key ? find_op(z->key) : -1;
-				ir_dev *pd;
+				pl_target *pd;
 
 				if (op < 0) { snprintf(err, errlen, "The option 'pins' names an operation that does not exist: '%s'", z->key ? z->key : "?"); goto done; }
 				pd = NULL;
 				if (z->kind == SKJ_STR) for (uint32_t d = 0; d < nd; d++) if (!strcmp(devs[d].dev->name, z->str)) pd = devs[d].dev;
-				if (!pd && z->kind == SKJ_STR) pd = ir_dev_find(z->str);
+				if (!pd && z->kind == SKJ_STR) pd = in->find ? in->find(in->ctx, z->str) : NULL;
 				if (!pd) { snprintf(err, errlen, "The option 'pins' maps '%s' to a device that does not exist", z->key); goto done; }
 				for (uint32_t d = 0; d < nd; d++) if (devs[d].dev == pd) pin_dev[op] = (int)d;
 				if (pin_dev[op] < 0) {
-					if (pd == ir_cpu_dev()) pin_host[op] = true;
+					if (pd == in->host) pin_host[op] = true;
 					else { snprintf(err, errlen, "The option 'pins' puts '%s' on %s, which is not among the devices", z->key, pd->name); goto done; }
 				}
 			}
@@ -532,7 +585,7 @@ bool ir_place(const ir_place_in *in, ir_plan_out *out, char *err, size_t errlen)
 				int ax = (int)s->iv[0];
 
 				if (ax < 0) ax += tab->ndim;
-				if (ax == 0 && tab->ndim >= 1 && param_on_host(in->params[tab->index]) && (c.param_bytes[tab->index] >= HOST_TAKE_MIN || pin_host[s->op] || (pin_dev[s->op] >= 0 && devs[pin_dev[s->op]].dev == ir_cpu_dev() && c.param_bytes[tab->index] >= (1ull << 20)))) {
+				if (ax == 0 && tab->ndim >= 1 && param_on_host(in->params[tab->index]) && (c.param_bytes[tab->index] >= HOST_TAKE_MIN || pin_host[s->op] || (pin_dev[s->op] >= 0 && devs[pin_dev[s->op]].dev == in->host && c.param_bytes[tab->index] >= (1ull << 20)))) {
 					host_take[c.op_step[q]] = true;
 					m = 1u << nd;
 					allow[q] = m;
@@ -541,6 +594,12 @@ bool ir_place(const ir_place_in *in, ir_plan_out *out, char *err, size_t errlen)
 			}
 			if (pin_dev[s->op] >= 0) m = 1u << pin_dev[s->op];
 			else if (pin_host[s->op]) { snprintf(err, errlen, "The option 'pins' puts '%s' on the host, which only a take from a mapped table can do (the operation here is not one)", op_name(s->op)); goto done; }
+			if (in->allow) for (uint32_t d = 0; d < nd; d++) if ((m >> d & 1u) && !in->allow(in->allow_ctx, (uint32_t)c.op_step[q], d)) m &= ~(1u << d);
+			if (!m) {
+				snprintf(err, errlen, "No target of the placement can run the operation '%s' (step %d)%s", s->op == SKOP_EXTERNAL && s->name ? s->name : op_name(s->op), c.op_step[q],
+					pin_dev[s->op] >= 0 ? ": it is pinned to a target whose backend does not run it" : "");
+				goto done;
+			}
 			allow[q] = m;
 		}
 	}
@@ -579,7 +638,7 @@ bool ir_place(const ir_place_in *in, ir_plan_out *out, char *err, size_t errlen)
 			}
 			for (uint32_t wi = 0; wi < (nw ? nw : 1); wi++, entry = entry ? entry->next : NULL) {
 				pctx cw;
-				ir_place_in iw;
+				pl_place_in iw;
 				sk_dim_range *dw = NULL;
 				uint32_t ndw = 0;
 				pctx *cc = &c;
@@ -605,7 +664,7 @@ bool ir_place(const ir_place_in *in, ir_plan_out *out, char *err, size_t errlen)
 						if (k == ndw) ndw++;
 						dw[k].name = v->key; dw[k].min = sz; dw[k].typical = sz; dw[k].max = mx;
 					}
-					iw = *in; iw.dims = dw; iw.ndims = ndw; iw.inputs = NULL; iw.have_actual = false;
+					iw = *in; iw.dims = dw; iw.ndims = ndw; iw.inputs = NULL; iw.have_actual = false; iw.dims_typ = NULL;
 					pctx_init(&cw, &iw);
 					cc = &cw;
 				}
@@ -629,7 +688,7 @@ bool ir_place(const ir_place_in *in, ir_plan_out *out, char *err, size_t errlen)
 						cls = s->dtype == SK_FLOAT16 || s->dtype == SK_BFLOAT16 ? 1 : (s->dtype == SK_INT8 || s->dtype == SK_UINT8) ? 2 : 0;
 					}
 					for (uint32_t d = 0; d <= nd; d++) {
-						const ir_prof *pf = d < nd ? &pr[d] : &pr_host;
+						const pl_prof *pf = d < nd ? &pr[d] : &pr_host;
 						double bw = pf->opbw[s->op] > 0 ? pf->opbw[s->op] : pf->bw;
 						double tc = flops > 0 && pf->tput[cls] > 0 ? flops / pf->tput[cls] : 0, tm = bw > 0 ? (double)touch / bw : 0;
 
@@ -694,7 +753,7 @@ bool ir_place(const ir_place_in *in, ir_plan_out *out, char *err, size_t errlen)
 			x.c = &c; x.is_output = is_output; x.host_take = host_take; x.nd = nd; x.M = M; x.cand = cand; x.mem = mem; x.bad = bad; x.tp = tp; x.pr = pr;
 			x.pen = t0 * 0.03 > 20e-6 ? t0 * 0.03 : 20e-6;
 			lim.usable = usable; lim.group = group; lim.group_cap = group_cap; lim.nd = nd; lim.ngroups = ngroups;
-			if (in->mode != IR_PLACE_PIPELINE) {   /* one device: the cheapest of those that hold it (the gathers in place aside) */
+			if (in->mode != PL_PLACE_PIPELINE) {   /* one device: the cheapest of those that hold it (the gathers in place aside) */
 				for (uint32_t d = 0; d < nd; d++) {
 					blk tb[256];
 					uint32_t nt = 0;
@@ -705,12 +764,12 @@ bool ir_place(const ir_place_in *in, ir_plan_out *out, char *err, size_t errlen)
 					if (cs < best_single) { best_single = cs; memcpy(bs, tb, nt * sizeof(blk)); nbs = nt; single = true; }
 				}
 			}
-			if (!single && in->mode == IR_PLACE_SINGLE) { efree(u1); fit_error(&c, devs, nd, is_output, host_take, err, errlen, &out->fit_detail); goto done_dp; }
-			if (in->mode != IR_PLACE_SINGLE) {
+			if (!single && in->mode == PL_PLACE_SINGLE) { efree(u1); fit_error(&c, devs, nd, is_output, host_take, allow, err, errlen, &out->fit_detail); goto done_dp; }
+			if (in->mode != PL_PLACE_SINGLE) {
 				have_mono = search(&x, true, &lim, blks_m, &nb_m, &cost_m);
 				have_free = nd > 1 && search(&x, false, &lim, blks_f, &nb_f, &cost_f);
 			}
-			if (!single && !have_mono && !have_free) { efree(u1); fit_error(&c, devs, nd, is_output, host_take, err, errlen, &out->fit_detail); goto done_dp; }
+			if (!single && !have_mono && !have_free) { efree(u1); fit_error(&c, devs, nd, is_output, host_take, allow, err, errlen, &out->fit_detail); goto done_dp; }
 			{   /* the plan that uses one device, if there is one; another plan has to be at least 10% faster to replace it, and interleaving 10% faster than one pass over the devices */
 				int pick = single ? 0 : have_mono ? 1 : 2;
 				double cur = single ? best_single : have_mono ? cost_m : cost_f;
@@ -740,20 +799,20 @@ done_dp:;
 			uint32_t first = cand[blks[s].first], last = cand[blks[s].last];
 			bool host = blks[s].dev >= (int)nd;
 			size_t W = (size_t)c.n + 1;
-			const ir_prof *pf = host ? &pr_host : &pr[blks[s].dev];
+			const pl_prof *pf = host ? &pr_host : &pr[blks[s].dev];
 
 			sacc_reset(&a, p);
 			for (uint32_t k = first; k < last; k++) { sacc_add(&a, &c, k, is_output, host_take); stage_of_pos[k] = (int32_t)s; }
-			st[s].backend = "iree";
-			st[s].dev = host ? ir_cpu_dev() : devs[blks[s].dev].dev;
+			st[s].dev = host ? in->host : devs[blks[s].dev].dev;
 			st[s].first = first; st[s].last = last; st[s].host_take = host;
 			st[s].usable = host ? 0 : usable[blks[s].dev];
+			st[s].workspace = host ? 0 : devs[blks[s].dev].workspace;
 			st[s].weights = a.weights; st[s].state = a.state; st[s].acts = a.maxstep + c.cross_max[last];
 			st[s].cross_out = last < c.n ? c.cross_typ[last] : 0;
 			st[s].time = tp[(size_t)blks[s].dev * W + last] - tp[(size_t)blks[s].dev * W + first] + (host ? 0 : pf->run_ovh);
 			if (s > 0) st[s].time += hop_time(&(dpc){ .nd = nd, .pr = pr }, blks[s - 1].dev, blks[s].dev, c.cross_typ[first]);
 			total += st[s].time;
-			if (!host && st[s].dev->kind == IR_CPU) {
+			if (!host && st[s].dev->kind == PL_CPU) {
 				out->cpu_weights += a.weights;
 				for (uint32_t k = first; k < last; k++) if (p->steps[c.op_step[k]].op == SKOP_MATMUL) out->cpu_ops++;
 			}
@@ -786,8 +845,48 @@ done:
 	if (host_take) efree(host_take);
 	efree(is_output);
 	pctx_free(&c);
-	skj_free(profdoc);
 	return ok;
+}
+
+void smart_str_append_printf(smart_str *s, const char *fmt, ...)
+{
+	char buf[1024];
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(buf, sizeof buf, fmt, ap);
+	va_end(ap);
+	if (n < (int)sizeof buf) { smart_str_appendl(s, buf, (size_t)n); return; }
+	{
+		char *big = malloc((size_t)n + 1);
+		va_start(ap, fmt);
+		vsnprintf(big, (size_t)n + 1, fmt, ap);
+		va_end(ap);
+		smart_str_appendl(s, big, (size_t)n);
+		free(big);
+	}
+}
+
+uint64_t pl_parse_cap(const skj *z)
+{
+	if (z && z->kind == SKJ_NUM && z->num > 0) return (uint64_t)z->num;
+	if (z && z->kind == SKJ_STR) {
+		char *end;
+		double v = strtod(z->str, &end);
+
+		if (end != z->str && v > 0) {
+			while (*end == ' ') end++;
+			switch (*end) {
+			case 0: case 'b': case 'B': return (uint64_t)v;
+			case 'k': case 'K': return (uint64_t)(v * 1024);
+			case 'm': case 'M': return (uint64_t)(v * 1048576.0);
+			case 'g': case 'G': return (uint64_t)(v * 1073741824.0);
+			case 't': case 'T': return (uint64_t)(v * 1099511627776.0);
+			}
+		}
+	}
+	return 0;
 }
 
 /* ---- the report ---- */
@@ -799,12 +898,12 @@ static void fmt_time(char *o, size_t n, double s)
 	else snprintf(o, n, "%.0f us", s * 1e6);
 }
 
-void ir_place_report(const ir_place_in *in, const ir_plan_out *o, smart_str *s)
+void pl_place_report(const pl_place_in *in, const pl_plan_out *o, smart_str *s)
 {
 	const sk_program *p = in->p;
 	char b1[32], b2[32], b3[32], b4[32], tt[32];
 	uint64_t used[32] = {0};
-	ir_dev *dv[32];
+	pl_target *dv[32];
 	uint32_t nd = 0;
 
 	smart_str_appends(s, "placement: ");
@@ -816,7 +915,7 @@ void ir_place_report(const ir_place_in *in, const ir_plan_out *o, smart_str *s)
 		smart_str_appends(s, t);
 	}
 	for (uint32_t i = 0; i < o->n; i++) {
-		const ir_stage *st = &o->st[i];
+		const pl_stage *st = &o->st[i];
 		char line[700], ops[260] = "";
 		uint32_t k, cnt[SKOP_COUNT] = {0}, total = 0;
 		size_t op = 0;

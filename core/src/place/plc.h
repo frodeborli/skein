@@ -1,0 +1,140 @@
+/* The placement planner of libskein (moved from the iree plugin, where it was place.c and profile.c): which target runs which part of a
+ * program. A target is a (backend, device) pair of any loaded plugin. C, shared unchanged in its logic with what the iree plugin ran. */
+#ifndef SK_PLC_H
+#define SK_PLC_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <inttypes.h>
+#include "skein_plugin.h"
+#include "json.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define emalloc(n) malloc(n)
+#define ecalloc(n, s) calloc((n), (s))
+#define erealloc(p, n) realloc((p), (n))
+#define efree(p) free(p)
+#define estrdup(s) strdup(s)
+
+/* ---- a growing string ---- */
+typedef struct { size_t len; char val[]; } pl_zstr;
+typedef struct { pl_zstr *s; size_t a; } smart_str;
+#define ZSTR_VAL(z) ((z)->val)
+#define ZSTR_LEN(z) ((z)->len)
+static inline void smart_str_grow_(smart_str *s, size_t add)
+{
+	size_t need = (s->s ? s->s->len : 0) + add + 1;
+	if (!s->s || need > s->a) {
+		size_t a = s->a ? s->a : 256;
+		while (a < need) a *= 2;
+		pl_zstr *n = (pl_zstr *)realloc(s->s, sizeof(pl_zstr) + a);
+		if (!s->s) n->len = 0;
+		s->s = n; s->a = a;
+	}
+}
+static inline void smart_str_appendl(smart_str *s, const char *p, size_t n) { smart_str_grow_(s, n); memcpy(s->s->val + s->s->len, p, n); s->s->len += n; s->s->val[s->s->len] = 0; }
+static inline void smart_str_appends(smart_str *s, const char *p) { smart_str_appendl(s, p, strlen(p)); }
+static inline void smart_str_appendc(smart_str *s, char c) { smart_str_appendl(s, &c, 1); }
+static inline void smart_str_0(smart_str *s) { smart_str_grow_(s, 0); s->s->val[s->s->len] = 0; }
+static inline void smart_str_free(smart_str *s) { free(s->s); s->s = NULL; s->a = 0; }
+void smart_str_append_printf(smart_str *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
+static inline uint32_t pl_dt_size(int dt) { sk_dtype_info i; return sk_dtype_describe((sk_dtype)dt, &i) == SK_OK ? i.size : 0; }
+static inline uint32_t pl_dt_bits(int dt) { sk_dtype_info i; return sk_dtype_describe((sk_dtype)dt, &i) == SK_OK ? i.bits : 0; }
+
+/* ---- targets ---- */
+enum { PL_CPU, PL_CUDA, PL_VULKAN, PL_HIP, PL_METAL, PL_NKINDS };
+
+typedef struct pl_target {
+	char name[128];             /* "iree:iree-cuda:0", "onnxruntime:cuda:0", "reference:cpu" (a simulated one: its own name) */
+	char backend[48];
+	char device[64];            /* the backend's device name */
+	char legacy[2][64];         /* profile keys of earlier versions: "iree-cuda:0", "cpu", "reference" ("": none) */
+	char label[128];
+	char phys[64];              /* the physical device: targets on one card share one memory budget */
+	int kind;                   /* PL_* (defaults of the profile) */
+	uint64_t mem_total;         /* bytes, 0 unknown */
+	bool unified;               /* shares the host's memory */
+	bool host;                  /* host memory: no transfer into it */
+	double link_gbps;           /* measured link (0: not measured) */
+	double probe_hop_s;
+	bool failed;                /* left out after a failure at run time */
+	bool simulated;
+	void *user;                 /* libskein's backend record (NULL when simulated) */
+} pl_target;
+
+typedef struct {
+	double bw;                         /* device memory bandwidth, B/s */
+	double link;                       /* host <-> device, B/s; 0: shares the host's memory */
+	double op_lat, run_ovh, hop_lat;   /* seconds: per operation, per run, per transfer */
+	double tput[3];                    /* matmul op/s for f32, f16, i8 */
+	double workspace;                  /* bytes the backend keeps on the device for itself; 0: the default */
+	double opbw[SKOP_COUNT];           /* effective B/s of operations that differ from the plain bandwidth, 0: bw */
+	bool measured;
+} pl_prof;
+
+const char *pl_op_name(int op);
+int pl_op_by_name(const char *name);
+/* the profile of a target: its entry in the profile document (by name, then the legacy keys), else defaults by kind (with a measured link
+ * when probe is given) */
+void pl_profile_for(pl_target *t, const skj *doc, pl_prof *p, void (*probe)(void *ctx, pl_target *t), void *probe_ctx);
+
+/* ---- the planner ---- */
+enum { PL_PLACE_AUTO, PL_PLACE_PIPELINE, PL_PLACE_SINGLE, PL_PLACE_REPLICATE };
+
+typedef struct {
+	const sk_program *p;
+	const DLManagedTensorVersioned *const *params, *const *inputs;   /* the actual tensors (inputs or its entries may be NULL) */
+	bool have_actual;
+	pl_target **devs; const uint64_t *caps; uint32_t ndev;   /* the candidate targets in order, their caps (0: what the device has) */
+	pl_target *host;                   /* the target of gathers in place on the host (a reference backend on the CPU) */
+	const sk_dim_range *dims; uint32_t ndims;
+	const skj *pins;                   /* operation name => target name */
+	const skj *profile;                /* the profile document (NULL: defaults) */
+	const skj *workload;
+	uint64_t extent;
+	/* optional: the dimensions of every step at the maximum and the typical sizes, propagated from the inputs by libskein
+	 * (nsteps x SK_MAX_NDIM, -1 unknown): the estimates use them before the extent */
+	const int64_t *dims_max, *dims_typ;
+	int mode;
+	/* can target d run step i (a program of that one step)? NULL: every target runs everything */
+	bool (*allow)(void *ctx, uint32_t step, uint32_t d);
+	void *allow_ctx;
+	pl_target *(*find)(void *ctx, const char *name);   /* a target by name (pins) */
+	void (*probe)(void *ctx, pl_target *t);
+	void *ctx;
+} pl_place_in;
+
+typedef struct {
+	pl_target *dev;
+	uint32_t first, last, nsteps;
+	uint64_t weights, state, acts, cross_out;
+	uint64_t usable, workspace;
+	double time;
+	bool host_take;
+} pl_stage;
+
+typedef struct {
+	pl_stage *st; uint32_t n; int32_t *step_stage; uint64_t E_typ, E_max;
+	bool *host_take;
+	double time_s;
+	uint64_t cpu_weights; uint32_t cpu_ops;
+	bool measured;
+	char *fit_detail;                  /* a plan that does not fit: the breakdown as JSON (sk_error.detail) */
+} pl_plan_out;
+
+bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen);
+void pl_place_free(pl_plan_out *o);
+void pl_place_report(const pl_place_in *in, const pl_plan_out *o, smart_str *s);
+uint64_t pl_parse_cap(const skj *z);   /* "20G", "512M", 123456: bytes; 0 if it is not one */
+
+#ifdef __cplusplus
+}
+#endif
+#endif

@@ -623,6 +623,22 @@ static Bound *expand_bound(sk_context *ctx, Bound *b, int mode)
 	return nb;
 }
 
+/* placed: does every target's backend name every composite of the program? */
+static bool composites_run_whole(sk_graph *g, Bound *b)
+{
+	std::vector<std::string> bes = placement_backends(g->options, g->backend);
+
+	for (const sk_step &s : b->prog->steps) {
+		if (s.kind != SK_STEP_OP || s.op != SKOP_EXTERNAL || !s.decomposable) continue;
+		for (const std::string &be : bes) {
+			bool named = false;
+			for (uint32_t k = 0; k < s.nbackends; k++) if (be == s.backends[k]) named = true;
+			if (!named) return false;
+		}
+	}
+	return true;
+}
+
 static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings, size_t nb, RunPrep &rp)
 {
 	sk_context *ctx = g->ctx;
@@ -632,7 +648,11 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 		if (!b->expanded_u && !(b->expanded_u.reset(expand_bound(ctx, b, 2)), b->expanded_u)) return last_status();
 		return prepare_bound(g, b->expanded_u.get(), bindings, nb, rp);
 	}
-	if (b->has_decomp && !backend_runs(g->backend, &b->prog->p)) {   /* a composite that the backend does not name: its decomposition */
+	if (b->has_decomp && placement_requested(g->options) && !composites_run_whole(g, b)) {   /* placed: a composite runs whole only where every target names it */
+		if (!b->expanded && !(b->expanded.reset(expand_bound(ctx, b, 1)), b->expanded)) return last_status();
+		return prepare_bound(g, b->expanded.get(), bindings, nb, rp);
+	}
+	if (b->has_decomp && !placement_requested(g->options) && !backend_runs(g->backend, &b->prog->p)) {   /* a composite that the backend does not name: its decomposition */
 		if (!b->expanded && !(b->expanded.reset(expand_bound(ctx, b, 1)), b->expanded)) return last_status();
 		return prepare_bound(g, b->expanded.get(), bindings, nb, rp);
 	}
@@ -652,9 +672,13 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 	if (nb > b->names.size() && !check_unknown(b, bindings, nb, &g->in_names)) return last_status();
 	rp.params.clear();
 	for (sk_expr *p : b->params) rp.params.push_back(p->tensor);
-	if (!(be = select_backend(ctx, g->backend, rp.params, rp.ins, &b->prog->p))) return last_status();
+	if (placement_requested(g->options)) be = &placer_rec;   /* several targets: the placer runs the stages */
+	else if (!(be = select_backend(ctx, g->backend, rp.params, rp.ins, &b->prog->p))) return last_status();
 	if (b->be != be || !b->compiled) {
-		std::shared_ptr<Compiled> c = plan_for(ctx, b, be, g->opt_key, g->options);
+		std::vector<std::string> opts = g->options;
+		std::string key = g->opt_key;
+		if (be == &placer_rec) { opts.push_back("__backend=\"" + g->backend + "\""); key += g->backend; }
+		std::shared_ptr<Compiled> c = plan_for(ctx, b, be, key, opts);
 
 		if (!c) return last_status();
 		b->compiled = c;
@@ -1113,18 +1137,68 @@ SK_API sk_status sk_graph_with_backend(const sk_graph *g, const sk_backend_spec 
 	sk_graph *ng;
 
 	if (!spec) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_with_backend(): NULL spec");
-	if (spec->backend && *spec->backend && !backend_find(spec->backend)) return fail(SK_E_VALUE, "Unknown backend '%s'", spec->backend);
+	bool automatic = !spec->backend || !*spec->backend || !strcmp(spec->backend, "auto");
+	if (!automatic && !backend_find(spec->backend)) return fail(SK_E_VALUE, "Unknown backend '%s'", spec->backend);
 	ng = graph_copy(g, true);
-	ng->backend = spec->backend ? spec->backend : "";
+	ng->backend = automatic ? "" : spec->backend;
 	ng->options.clear();
 	ng->opt_key.clear();
-	for (size_t i = 0; i < spec->noptions; i++) {
-		ng->options.push_back(spec->options[i]);
-		ng->opt_key.append(spec->options[i]);
-		ng->opt_key.push_back(0);
+	for (size_t i = 0; i < spec->noptions; i++) ng->options.push_back(spec->options[i]);
+	if (spec->ndevices) {   /* the spec's devices and placement: the placement options */
+		std::string d = "devices=[";
+		for (size_t i = 0; i < spec->ndevices; i++) {
+			d += i ? ",\"" : "\"";
+			for (const char *c = spec->devices[i]; *c; c++) { if (*c == '"' || *c == '\\') d += '\\'; d += *c; }
+			d += "\"";
+		}
+		ng->options.push_back(d + "]");
 	}
+	if (spec->placement && *spec->placement) ng->options.push_back(std::string("placement=\"") + spec->placement + "\"");
+	for (const std::string &o : ng->options) { ng->opt_key.append(o); ng->opt_key.push_back(0); }
 	ng->views();
 	*out = ng;
+	return SK_OK;
+}
+
+SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_t n, char **json_out)
+{
+	if (!g || !json_out || (n && !inputs)) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_placement(): NULL argument");
+	*json_out = nullptr;
+	if (!placement_requested(g->options)) return fail(SK_E_VALUE, "placement(): the graph's backend options list no 'devices'");
+	HintScope hs(g->ctx);
+	std::lock_guard<std::recursive_mutex> lock(g->mu);
+	std::vector<uint32_t> req;
+	for (uint32_t i = 0; i < g->outs.size(); i++) req.push_back(i);
+	std::unique_ptr<Bound> &slot = g->cache[req];
+	if (!slot) {
+		std::vector<sk_dim_range> ranges;
+		for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
+		slot.reset(bound_build(g->outs, ranges));
+		if (!slot) { g->cache.erase(req); return last_status(); }
+	}
+	Bound *b = slot.get();
+	if (b->has_unnamed) { if (!b->expanded_u && !(b->expanded_u.reset(expand_bound(g->ctx, b, 2)), b->expanded_u)) return last_status(); b = b->expanded_u.get(); }
+	if (b->has_decomp && !composites_run_whole(g, b)) { if (!b->expanded && !(b->expanded.reset(expand_bound(g->ctx, b, 1)), b->expanded)) return last_status(); b = b->expanded.get(); }
+	std::vector<std::string> opts = g->options;
+	opts.push_back("__backend=\"" + g->backend + "\"");
+	std::shared_ptr<Compiled> c = plan_for(g->ctx, b, &placer_rec, g->opt_key + g->backend, opts);
+	if (!c) return last_status();
+	std::vector<const DLManagedTensorVersioned *> ins(b->names.size(), nullptr);
+	for (size_t k = 0; k < n; k++) {
+		for (size_t i = 0; i < b->names.size(); i++) if (inputs[k].name && b->names[i] == inputs[k].name && inputs[k].value.kind == SK_VALUE_TENSOR) ins[i] = inputs[k].value.u.tensor;
+	}
+	std::string json;
+	sk_status st = placement_json(c->plan, n ? ins.data() : nullptr, json);
+	if (st != SK_OK) return st;
+	*json_out = strdup(json.c_str());
+	return SK_OK;
+}
+
+SK_API sk_status sk_devices_fingerprint(sk_context *ctx, char **out)
+{
+	(void)ctx;
+	if (!out) return fail(SK_E_INVALID_ARGUMENT, "sk_devices_fingerprint(): NULL argument");
+	*out = strdup(profile_fingerprint().c_str());
 	return SK_OK;
 }
 

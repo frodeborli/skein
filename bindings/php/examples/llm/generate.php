@@ -3,6 +3,7 @@
  * Greedy text generation with a Hugging Face ONNX export of a Llama-style model (SmolLM2-135M-Instruct, "with past" export), KV cache included.
  *
  *   php generate.php <model.onnx> <tokenizer.json> "prompt" [--tokens=50] [--chat] [--providers=cpu|cuda,cpu] [--backend=reference|onnxruntime|iree] [--target=cuda:0] [--ids]
+ *                    [--devices='{"onnxruntime:cuda:0": "120M", "iree:iree-vulkan:0": "100M", "0": "iree:cpu"}'] [--placement=pipeline]
  *
  * The model is a node in a Buffers graph; the choice of the next token (an argmax) is written with Buffers primitives on top of its logits
  * and runs in the same graph, so only a single Int32 comes back per token, besides the new key/value tensors that are fed straight back in.
@@ -14,10 +15,10 @@ use Skein\Graph;
 use function Skein\{arange, cast, equal, flip, max, reshape, slice, sub, where};
 
 $args = array_slice($argv, 1);
-$opts = ['tokens' => 50, 'chat' => false, 'providers' => 'cpu', 'ids' => false, 'backend' => null, 'threads' => null, 'cache' => 'shared', 'device' => 'cpu', 'graph' => false, 'target' => null];
+$opts = ['tokens' => 50, 'chat' => false, 'providers' => 'cpu', 'ids' => false, 'backend' => null, 'threads' => null, 'cache' => 'shared', 'device' => 'cpu', 'graph' => false, 'target' => null, 'devices' => null, 'placement' => null];
 $pos = [];
 foreach ($args as $a) {
-    if (preg_match('/^--(tokens|providers|backend|threads|cache|device|target)=(.*)$/', $a, $m)) {
+    if (preg_match('/^--(tokens|providers|backend|threads|cache|device|target|devices|placement)=(.*)$/s', $a, $m)) {
         $opts[$m[1]] = $m[2];
     } elseif ($a === '--chat' || $a === '--ids' || $a === '--graph') {
         $opts[substr($a, 2)] = true;
@@ -64,6 +65,11 @@ $step = new Graph($outputs);
 // the backend and its options belong to the Graph that is computed (load() returned another one): "reference" runs the decompositions into primitives, slowly
 if ($opts['backend'] === 'reference') {
     $step = $step->withBackend('reference');
+} elseif ($opts['devices'] !== null) {   // placement: stages on several targets (backend:device), split by the memory caps
+    // bounds: one sequence, the prompt as the longest step, the cache as long as the generation (the planner plans memory for the maximum sizes)
+    $longest = count($tok->encode($prompt)) + (int)$opts['tokens'];
+    $step = $step->withDimensions(['batch_size' => 1, 'sequence_length' => [1, 1, $longest], 'past_sequence_length' => [1, $longest, $longest], 'total_sequence_length' => [1, $longest, $longest]]);
+    $step = $step->withBackend($opts['backend'] ?? 'auto', ['devices' => json_decode($opts['devices'], true, 8, JSON_THROW_ON_ERROR)] + ($opts['placement'] ? ['placement' => $opts['placement']] : []));
 } elseif ($opts['backend'] === 'iree') {   // --target: an IREE device (iree-cuda:0, iree-vulkan:0), default the host CPU
     $step = $step->withBackend('iree', $opts['target'] !== null ? ['target' => $opts['target']] : []);
 } elseif ($opts['backend'] || $opts['threads'] !== null || $opts['providers'] !== 'cpu') {
@@ -168,6 +174,11 @@ for ($i = 0; $i < (int)$opts['tokens']; $i++) {
     }
 }
 $t1 = microtime(true);
+if ($opts['devices'] !== null) {   // the plan, and what the hand-overs between the stages cost
+    $pp = $step->placement();
+    fwrite(STDERR, $pp['report']);
+    fprintf(STDERR, "hand-overs: %.1f per step, %.1f KB, %.3f ms of %.2f ms per step\n", $pp['handover']['transfers_per_run'], $pp['handover']['bytes_per_run'] / 1024, $pp['handover']['ms_per_run'], $pp['handover']['run_ms']);
+}
 
 if ($opts['ids']) {
     echo json_encode($generated), "\n";

@@ -27,11 +27,6 @@ typedef char *(*skein_iree_fingerprint_fn)(void);
 typedef sk_status (*skein_iree_compile_fn)(const sk_graph *g, const char *path, const char *target, const char *const *options, size_t noptions);
 /* "skein_iree_load": a file written by compile as a graph (one external node run by this backend; the weights are the mapped file) */
 typedef sk_status (*skein_iree_load_fn)(sk_context *ctx, const char *path, sk_graph **out);
-/* "skein_iree_placement": where the backend would run a graph, as JSON {stages, seconds, measured_profile, extent, report}. options as for
- * withBackend('iree', ...): devices, placement, dimensions, pins, profile, workload, simulate; inputs (by name) give the sizes of unknown
- * dimensions when there are no bounds */
-typedef sk_status (*skein_iree_placement_fn)(const sk_graph *g, const char *const *options, size_t noptions, const char *const *input_names,
-                                             const DLManagedTensorVersioned *const *input_tensors, size_t ninputs, char **json);
 /* "skein_iree_free" */
 typedef void (*skein_iree_free_fn)(void *p);
 

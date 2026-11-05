@@ -225,61 +225,8 @@ void ir_built_free(built *b);
 const char *ir_cache_dir(void);
 void ir_sha256_hex(const void *a, size_t al, const void *b, size_t bl, char out[65]);   /* of a, a NUL byte and b */
 
-/* ---- profile.c: what the placement knows about the speed of the devices ---- */
-
-typedef struct {
-	double bw;                         /* device memory bandwidth, B/s */
-	double link;                       /* host <-> device, B/s; 0: shares the host's memory (the CPU, a unified device) */
-	double op_lat, run_ovh, hop_lat;   /* seconds: per operation, per module run, per transfer */
-	double tput[3];                    /* matmul op/s for f32, f16, i8 */
-	double workspace;                  /* bytes the backend keeps for itself on the device (context, pools, libraries); 0: the default */
-	double opbw[SKOP_COUNT];           /* effective B/s of operations that differ from the plain bandwidth (exp, take...), 0: bw */
-	bool measured;                     /* from a profile (else defaults by kind) */
-} ir_prof;
+/* the identity of the devices and their drivers (rt.c) */
 void ir_fingerprint(smart_str *s);
-/* the profile document (the option 'profile', else the file): a new tree to skj_free, or NULL for none */
-skj *ir_profile_load(const skj *given);
-void ir_profile_for(const ir_dev *d, const skj *doc, ir_prof *p);
-
-/* ---- place.c: which device runs which part of a program ---- */
-
-enum { IR_PLACE_AUTO, IR_PLACE_PIPELINE, IR_PLACE_SINGLE, IR_PLACE_REPLICATE };
-typedef struct {
-	const sk_program *p;
-	const DLManagedTensorVersioned *const *params, *const *inputs;   /* the actual tensors (inputs or its entries may be NULL: plan from the declared shapes and the bounds) */
-	bool have_actual;
-	ir_dev **devs; const uint64_t *caps; uint32_t ndev;   /* the candidate devices in order, their caps in bytes (0: what the device has) */
-	const sk_dim_range *dims; uint32_t ndims;   /* the bounds */
-	const skj *pins;                   /* operation name => device name */
-	const skj *profile;                /* the option 'profile' (else the profile file) */
-	const skj *workload;               /* the option 'workload': a list of {"<dimension>": size, ..., "weight": w} */
-	uint64_t extent;                   /* 0, or the size to assume for dimensions of unknown size (a re-plan) */
-	int mode;
-} ir_place_in;
-typedef struct {
-	const char *backend;
-	ir_dev *dev;
-	uint32_t first, last, nsteps;
-	uint64_t weights, state, acts, cross_out;
-	uint64_t usable;
-	double time;
-	bool host_take;
-} ir_stage;
-typedef struct {
-	ir_stage *st; uint32_t n; int32_t *step_stage; uint64_t E_typ, E_max; char *report;
-	bool *host_take;
-	double time_s;
-	uint64_t cpu_weights; uint32_t cpu_ops;
-	bool measured;
-	char *fit_detail;                  /* a plan that does not fit: the breakdown as JSON (sk_error.detail) */
-} ir_plan_out;
-bool ir_place(const ir_place_in *in, ir_plan_out *out, char *err, size_t errlen);
-void ir_place_free(ir_plan_out *o);
-void ir_place_report(const ir_place_in *in, const ir_plan_out *o, smart_str *s);
-uint64_t ir_parse_cap(const skj *z, const char *dev);   /* 0 after the error */
-const char *ir_op_name(int op);
-int ir_op_by_name(const char *name);
-bool ir_resolve_devices(const skj *devices_opt, ir_dev **devs, uint64_t *caps, uint32_t *n);   /* names (list) or name => cap (map): false after the error */
 
 /* ---- backend.c ---- */
 sk_status ir_register(sk_register_backend_fn reg);

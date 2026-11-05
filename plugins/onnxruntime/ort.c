@@ -158,6 +158,11 @@ bool bo_opts_parse(bo_session_opts *o, const char *const *options, size_t nopt)
 					if (e->str[4] == ':') o->cuda_device = atoi(e->str + 5);
 				} else ok = bo_fail(SK_E_VALUE, "Unknown provider '%s' (this version knows 'cpu' and 'cuda')", e->str);
 			}
+		} else if (!strcmp(key, "device") && v->kind == SKJ_STR) {   /* the target device of a placement stage */
+			o->device_given = true;
+			if (!strncasecmp(v->str, "cuda:", 5)) { o->cuda = true; o->cuda_device = atoi(v->str + 5); }
+			else if (!strcasecmp(v->str, "cpu")) { o->cuda = false; o->cpu_only_listed = true; }
+			else ok = bo_fail(SK_E_VALUE, "The onnxruntime backend has no device '%s'", v->str);
 		} else if (!strcmp(key, "threads")) o->threads = (int)skj_int(v, -1);
 		else if (!strcmp(key, "cuda_graph")) o->cuda_graph = skj_true(v);
 		else if (!strcmp(key, "cpu_arena")) o->no_cpu_arena = !skj_true(v);

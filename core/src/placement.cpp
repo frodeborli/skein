@@ -1,0 +1,1193 @@
+/* Placement in libskein: a graph whose backend options list "devices" runs on several targets, (backend, device) pairs of any loaded
+ * plugin. The planner (place/place.c, moved from the iree plugin) cuts the program into stages along its order; each stage is a program
+ * of its own, compiled by its target's backend for its device (the compile option "device") and run with run(). Values that cross a
+ * stage boundary are DLPack tensors: a stage on another device receives them through host memory (sk_transfer to "cpu"; the backend
+ * uploads), one on the same device as it is. A zero-copy hand-over between two backends on one physical device is not done yet.
+ *
+ * The placement is made at the first run (the sizes of the inputs decide the unknown dimensions when there are no bounds), again when an
+ * input outgrows what it assumed, and again without a target whose stage failed at run time (with a warning). "placement": "replicate"
+ * makes one single-target placement per device and sends each run to the least busy one. The placer is a backend of libskein's own,
+ * not in the registry: graph.cpp selects it when the options ask for placement. */
+#include "graph.h"
+#include "place/plc.h"
+
+#include <algorithm>
+#include <chrono>
+#include <functional>
+#include <unistd.h>
+#include <condition_variable>
+#include <thread>
+
+namespace sk {
+
+namespace {
+
+const char *const PLACE_KEYS[] = { "devices", "placement", "pins", "profile", "workload", "simulate", "dimensions" };
+
+bool is_place_key(const std::string &k) { for (const char *p : PLACE_KEYS) if (k == p) return true; return false; }
+
+std::string opt_key_of(const std::string &o) { size_t e = o.find('='); return e == std::string::npos ? o : o.substr(0, e); }
+std::string opt_val_of(const std::string &o) { size_t e = o.find('='); return e == std::string::npos ? "" : o.substr(e + 1); }
+
+int kind_of(const std::string &dev, bool host)
+{
+	if (host) return PL_CPU;
+	if (dev.find("cuda") != std::string::npos) return PL_CUDA;
+	if (dev.find("vulkan") != std::string::npos) return PL_VULKAN;
+	if (dev.find("hip") != std::string::npos || dev.find("rocm") != std::string::npos) return PL_HIP;
+	if (dev.find("metal") != std::string::npos) return PL_METAL;
+	return PL_CPU;
+}
+
+/* ---- a stage: a program of its own over a part of the full program ---- */
+
+struct SubProg {
+	sk_program p{};
+	std::vector<sk_step> steps;
+	std::vector<std::vector<int32_t>> ops;
+	std::vector<std::vector<int64_t>> dims;
+	std::vector<int32_t> outputs;
+	std::vector<const DLManagedTensorVersioned *> params;
+	std::vector<const char *> param_paths;
+	std::vector<uint64_t> param_offsets;
+	std::vector<int32_t> param_src;            /* per param: the index of the full program's param */
+	std::vector<int32_t> in_src;               /* per input: the full program's step (an INPUT step, or a value of an earlier stage) */
+	std::vector<int32_t> scalar_src;           /* per scalar: the full program's scalar */
+	std::vector<int32_t> out_slot;             /* per output: the full program's step */
+};
+
+/* the program of the op steps `set` of p (in program order); outs: the full program's steps the stage hands on */
+void build_sub(const sk_program *p, const std::vector<int32_t> &set, const std::vector<int32_t> &outs, SubProg &s)
+{
+	std::vector<int32_t> map(p->nsteps, -1);
+	std::vector<int32_t> order;
+	std::vector<bool> in_set(p->nsteps, false);
+
+	for (int32_t i : set) in_set[i] = true;
+	for (uint32_t i = 0; i < p->nsteps; i++) {   /* the results of an external node go with it */
+		const sk_step &st = p->steps[i];
+		if (st.kind == SK_STEP_OP && st.op == SKOP_EXTERNAL_OUTPUT && in_set[st.operands[0]]) in_set[i] = true;
+	}
+	s.steps.reserve(p->nsteps);
+	auto add_leaf = [&](int32_t o) -> int32_t {   /* an operand that is not computed here */
+		if (map[o] >= 0) return map[o];
+		const sk_step &os = p->steps[o];
+		sk_step n = os;
+		n.operands = nullptr; n.noperands = 0;
+		if (os.kind == SK_STEP_PARAM) {
+			n.index = (int32_t)s.param_src.size();
+			s.param_src.push_back(os.index);
+		} else if (os.kind == SK_STEP_OP && os.op == SKOP_CONSTANT) {
+			n.index = (int32_t)s.scalar_src.size();
+			s.scalar_src.push_back(os.index);
+		} else {   /* an input of the full program, or a value of an earlier stage */
+			n.kind = SK_STEP_INPUT;
+			n.op = SKOP_INPUT;
+			n.op_name = "input";
+			n.iv = nullptr; n.niv = 0;
+			n.name = nullptr; n.attrs = nullptr; n.nattrs = 0; n.backends = nullptr; n.nbackends = 0;
+			if (os.kind != SK_STEP_INPUT) n.dim_names = nullptr;
+			n.index = (int32_t)s.in_src.size();
+			s.in_src.push_back(o);
+		}
+		map[o] = (int32_t)s.steps.size();
+		s.steps.push_back(n);
+		s.ops.emplace_back();
+		return map[o];
+	};
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		if (!in_set[i]) continue;
+		const sk_step &st = p->steps[i];
+		std::vector<int32_t> ops;
+		for (uint32_t j = 0; j < st.noperands; j++) {
+			int32_t o = st.operands[j];
+			ops.push_back(in_set[o] ? map[o] : add_leaf(o));
+		}
+		map[i] = (int32_t)s.steps.size();
+		s.steps.push_back(st);
+		s.ops.push_back(ops);
+	}
+	for (int32_t o : outs) {
+		if (map[o] < 0) continue;
+		s.outputs.push_back(map[o]);
+		s.out_slot.push_back(o);
+	}
+	s.dims.resize(s.steps.size());
+	for (size_t k = 0; k < s.steps.size(); k++) {
+		sk_step &st = s.steps[k];
+		st.operands = s.ops[k].empty() ? nullptr : s.ops[k].data();
+		st.noperands = (uint32_t)s.ops[k].size();
+		if (st.ndim > 0) { s.dims[k].assign(st.dims, st.dims + st.ndim); st.dims = s.dims[k].data(); }
+	}
+	s.p.nsteps = (uint32_t)s.steps.size();
+	s.p.steps = s.steps.data();
+	s.p.nparams = (uint32_t)s.param_src.size();
+	s.p.ninputs = (uint32_t)s.in_src.size();
+	s.p.nscalars = (uint32_t)s.scalar_src.size();
+	s.p.noutputs = (uint32_t)s.outputs.size();
+	s.p.outputs = s.outputs.data();
+	s.p.ndim_ranges = p->ndim_ranges;
+	s.p.dim_ranges = p->dim_ranges;
+}
+
+struct Stage {
+	pl_target *t = nullptr;
+	BackendRec *be = nullptr;
+	SubProg sub;
+	void *plan = nullptr;
+	void *ref_plan = nullptr;
+	bool host_take = false;
+	~Stage()
+	{
+		if (plan && be) be->b.free_plan(be->b.state, plan);
+		if (ref_plan) reference_backend.free_plan(nullptr, ref_plan);
+	}
+};
+
+/* ---- the plan of a placed program ---- */
+
+struct PPlan {
+	const sk_program *prog = nullptr;
+	std::vector<const DLManagedTensorVersioned *> params;
+	std::vector<const char *> param_paths;
+	std::vector<uint64_t> param_offsets;
+	std::string deflt;                         /* the backend that targets without one belong to */
+	std::vector<std::string> rest;             /* the options that are not the placement's: for stages of the default backend */
+	skj *devices = nullptr, *pins = nullptr, *profile_opt = nullptr, *workload = nullptr, *simulate = nullptr, *dims_doc = nullptr;
+	skj *profile_doc = nullptr;                /* the profile in use (the option, else the file); owned */
+	std::vector<sk_dim_range> dims;
+	int mode = PL_PLACE_AUTO;
+	std::vector<std::unique_ptr<pl_target>> targets;
+	std::vector<uint64_t> caps;
+	std::unique_ptr<pl_target> host;
+	bool resolved = false;
+	std::recursive_mutex mu;
+	pl_plan_out out{};
+	bool placed = false, warned = false;
+	uint64_t planned_extent = 0;
+	std::vector<std::unique_ptr<Stage>> stages;
+	std::vector<std::vector<std::unique_ptr<Stage>>> retired;   /* stages of earlier placements: a run may still use them */
+	std::vector<int32_t> last_use;             /* per step: the last stage that reads it (program outputs: past the end) */
+	std::map<std::pair<BackendRec *, uint32_t>, bool> allow_cache;
+	/* replicas */
+	std::vector<std::unique_ptr<PPlan>> reps;
+	std::unique_ptr<std::atomic<int>[]> busy;
+	std::atomic<uint32_t> rep_next{0};
+	/* hand-overs between stages, for the report */
+	std::atomic<uint64_t> runs{0}, moves{0}, moved_bytes{0}, move_ns{0}, run_ns{0};
+
+	~PPlan()
+	{
+		pl_place_free(&out);
+		skj_free(devices); skj_free(pins); skj_free(profile_opt); skj_free(workload); skj_free(simulate); skj_free(dims_doc); skj_free(profile_doc);
+	}
+};
+
+sk_status pfail(sk_status st, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+sk_status pfail(sk_status st, const char *fmt, ...)
+{
+	char buf[1500];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof buf, fmt, ap);
+	va_end(ap);
+	return fail(st, "%s", buf);
+}
+
+void phint(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+void phint(int level, const char *fmt, ...)
+{
+	char buf[1500];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof buf, fmt, ap);
+	va_end(ap);
+	hint(level, buf);
+}
+
+/* ---- the profile: the option, else the file (SKEIN_PROFILE; empty or "none": none) ---- */
+
+std::string fingerprint_all()
+{
+	std::string s;
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *r = backend_at(i);
+		const sk_backend_device *ds;
+		size_t n = 0;
+		if (!r->b.devices || r->b.devices(r->b.state, &ds, &n) != SK_OK) continue;
+		for (size_t k = 0; k < n; k++) {
+			char t[400];
+			snprintf(t, sizeof t, "%s:%s|%s|%" PRIu64 ";", r->name.c_str(), ds[k].name, ds[k].physical_id ? ds[k].physical_id : "", ds[k].memory_bytes >> 20);
+			s += t;
+		}
+	}
+	return s;
+}
+
+skj *skj_copy(const skj *v)
+{
+	skj *c = (skj *)calloc(1, sizeof *c), **tail = &c->child;
+	c->kind = v->kind; c->b = v->b; c->num = v->num; c->n = v->n;
+	if (v->str) c->str = strdup(v->str);
+	if (v->key) c->key = strdup(v->key);
+	for (const skj *e = v->child; e; e = e->next) { *tail = skj_copy(e); tail = &(*tail)->next; }
+	return c;
+}
+
+std::string profile_path()
+{
+	const char *env = getenv("SKEIN_PROFILE"), *old = getenv("BUFFERS_PROFILE"), *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+	if (env) return *env && strcmp(env, "none") ? env : "";
+	if (old && *old) return old;
+	std::string mine = std::string(host_api.cache_dir()) + "/profile.json";
+	if (access(mine.c_str(), R_OK) == 0) return mine;
+	if (xdg && *xdg) return std::string(xdg) + "/buffers/profile.json";   /* written by earlier versions (bin/buffers-profile) */
+	if (home && *home) return std::string(home) + "/.cache/buffers/profile.json";
+	return "";
+}
+
+skj *load_profile(const skj *given)
+{
+	static bool stale_said;
+	if (given) return skj_copy(given);
+	std::string path = profile_path();
+	if (path.empty()) return nullptr;
+	FILE *f = fopen(path.c_str(), "rb");
+	if (!f) return nullptr;
+	std::string buf;
+	char chunk[65536];
+	size_t n;
+	while ((n = fread(chunk, 1, sizeof chunk, f)) > 0 && buf.size() < (8u << 20)) buf.append(chunk, n);
+	fclose(f);
+	skj *doc = skj_parse(buf.c_str());
+	if (!doc || doc->kind != SKJ_OBJ) { skj_free(doc); return nullptr; }
+	const skj *fp = skj_get(doc, "fingerprint");
+	if (!stale_said && fp && fp->kind == SKJ_STR && fingerprint_all() != fp->str) {
+		stale_said = true;
+		phint(SK_HINT_INFO, "The device profile %s was measured on other hardware or drivers; run bin/skein-profile to refresh it (it is used as it is)", path.c_str());
+	}
+	return doc;
+}
+
+/* the link of a GPU target: a few 32 MB copies and the latency of a small one (once, when the profile has no entry for it) */
+void probe_link(void *, pl_target *t)
+{
+	const size_t nb = (size_t)32 << 20;
+	std::vector<uint8_t> host(nb, 1), small(4, 1);
+	int64_t shape[1] = { (int64_t)nb }, sshape[1] = { 4 };
+	DLManagedTensorVersioned h{}, s{};
+	auto mk = [](DLManagedTensorVersioned &m, void *data, int64_t *shape) {
+		m.dl_tensor.data = data; m.dl_tensor.device = { kDLCPU, 0 }; m.dl_tensor.ndim = 1;
+		m.dl_tensor.dtype = { kDLUInt, 8, 1 }; m.dl_tensor.shape = shape;
+	};
+	mk(h, host.data(), shape);
+	mk(s, small.data(), sshape);
+	auto now = [] { return std::chrono::steady_clock::now(); };
+	auto secs = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
+	DLManagedTensorVersioned *d = nullptr, *back = nullptr;
+	if (sk_transfer(nullptr, &h, t->device, &d) != SK_OK) { clear_error(); return; }
+	if (sk_transfer(nullptr, d, "cpu", &back) != SK_OK) { clear_error(); d->deleter(d); return; }
+	back->deleter(back);
+	d->deleter(d); d = nullptr;
+	auto a = now();
+	for (int i = 0; i < 3; i++) { if (sk_transfer(nullptr, &h, t->device, &d) != SK_OK) { clear_error(); return; } if (i < 2) { d->deleter(d); d = nullptr; } }
+	double up = 3.0 * (double)nb / secs(a, now()) / 1e9;
+	a = now();
+	for (int i = 0; i < 3; i++) { if (sk_transfer(nullptr, d, "cpu", &back) != SK_OK) { clear_error(); d->deleter(d); return; } back->deleter(back); }
+	double down = 3.0 * (double)nb / secs(a, now()) / 1e9;
+	d->deleter(d);
+	a = now();
+	for (int i = 0; i < 20; i++) {
+		DLManagedTensorVersioned *x = nullptr, *y = nullptr;
+		if (sk_transfer(nullptr, &s, t->device, &x) != SK_OK) { clear_error(); return; }
+		if (sk_transfer(nullptr, x, "cpu", &y) == SK_OK) y->deleter(y); else clear_error();
+		x->deleter(x);
+	}
+	if (up > 0 && down > 0) { t->link_gbps = 2.0 / (1.0 / up + 1.0 / down); t->probe_hop_s = secs(a, now()) / 40.0; }
+}
+
+/* ---- targets ---- */
+
+/* a target by name: "backend:device", or a device of the default backend ("cuda:0" may name "iree-cuda:0") */
+sk_status make_target(PPlan *pl, const std::string &spec, std::unique_ptr<pl_target> &out)
+{
+	std::string name = spec, bname = pl->deflt;
+	size_t colon = spec.find(':');
+	if (colon != std::string::npos && backend_find(spec.substr(0, colon).c_str())) { bname = spec.substr(0, colon); name = spec.substr(colon + 1); }
+	BackendRec *be = bname.empty() ? nullptr : backend_find(bname.c_str());
+	if (!be) {
+		if (bname.empty()) return pfail(SK_E_VALUE, "The placement target '%s' names no backend: write it as '<backend>:<device>' (e.g. 'onnxruntime:cuda:0', 'iree:iree-vulkan:0', 'reference:cpu') or choose a backend with withBackend()", spec.c_str());
+		return pfail(SK_E_VALUE, "Unknown backend '%s' in the placement target '%s'", bname.c_str(), spec.c_str());
+	}
+	std::unique_ptr<pl_target> t(new pl_target());
+	memset(t.get(), 0, sizeof *t);
+	snprintf(t->backend, sizeof t->backend, "%s", be->name.c_str());
+	t->user = be;
+	std::string dev;
+	const sk_backend_device *ds = nullptr;
+	size_t n = 0;
+	if (be->b.devices) be->b.devices(be->b.state, &ds, &n);
+	const sk_backend_device *found = nullptr;
+	if (name == "cpu" || name == "llvm-cpu" || name == "host") dev = "cpu";
+	else {
+		for (size_t k = 0; k < n && !found; k++) if (name == ds[k].name) found = &ds[k];
+		for (size_t k = 0; k < n && !found; k++) {   /* "cuda:0" for "iree-cuda:0" */
+			std::string dn = ds[k].name;
+			if (dn.size() > name.size() && dn.compare(dn.size() - name.size(), name.size(), name) == 0 && dn[dn.size() - name.size() - 1] == '-') found = &ds[k];
+		}
+		if (!found) return pfail(SK_E_VALUE, "The backend '%s' has no device '%s' (Skein\\devices() lists them)", be->name.c_str(), name.c_str());
+		dev = found->name;
+	}
+	snprintf(t->device, sizeof t->device, "%s", dev.c_str());
+	snprintf(t->name, sizeof t->name, "%s:%s", be->name.c_str(), dev.c_str());
+	t->host = dev == "cpu";
+	t->unified = t->host || (found && found->host_accessible);
+	t->kind = kind_of(dev, t->host);
+	if (found) {
+		t->mem_total = found->memory_bytes;
+		snprintf(t->phys, sizeof t->phys, "%s", found->physical_id && *found->physical_id ? found->physical_id : found->name);
+	} else {
+		long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGE_SIZE);
+		if (pages > 0 && psz > 0) t->mem_total = (uint64_t)pages * (uint64_t)psz;
+		snprintf(t->phys, sizeof t->phys, "host");
+	}
+	snprintf(t->label, sizeof t->label, "%s", t->name);
+	/* the keys of profiles of earlier versions */
+	if (be->name == "iree") snprintf(t->legacy[0], sizeof t->legacy[0], "%s", dev.c_str());
+	if (be->name == "reference") snprintf(t->legacy[0], sizeof t->legacy[0], "reference");
+	out = std::move(t);
+	return SK_OK;
+}
+
+/* a simulated target (planning only): name => {"kind", "memory", "phys", "unified", "backend", + profile keys} */
+sk_status sim_target(PPlan *pl, const std::string &name, const skj *d, std::unique_ptr<pl_target> &out)
+{
+	static const struct { const char *n; int kind; } kinds[] = { { "cpu", PL_CPU }, { "cuda", PL_CUDA }, { "vulkan", PL_VULKAN }, { "hip", PL_HIP }, { "metal", PL_METAL } };
+	std::unique_ptr<pl_target> t(new pl_target());
+	const skj *f;
+
+	memset(t.get(), 0, sizeof *t);
+	snprintf(t->name, sizeof t->name, "%s", name.c_str());
+	snprintf(t->device, sizeof t->device, "%s", name.c_str());
+	snprintf(t->label, sizeof t->label, "%s (simulated)", name.c_str());
+	snprintf(t->phys, sizeof t->phys, "sim:%s", name.c_str());
+	snprintf(t->backend, sizeof t->backend, "%s", (f = skj_get(d, "backend")) && f->kind == SKJ_STR ? f->str : pl->deflt.c_str());
+	t->simulated = true;
+	t->kind = PL_CPU;
+	if ((f = skj_get(d, "kind")) && f->kind == SKJ_STR) {
+		bool ok = false;
+		for (auto &k : kinds) if (!strcmp(k.n, f->str)) { t->kind = k.kind; ok = true; }
+		if (!ok) return pfail(SK_E_VALUE, "Simulated device '%s': unknown kind '%s'", name.c_str(), f->str);
+	}
+	t->host = t->kind == PL_CPU;
+	if ((f = skj_get(d, "phys")) && f->kind == SKJ_STR) snprintf(t->phys, sizeof t->phys, "%s", f->str);
+	if ((f = skj_get(d, "memory")) && !(t->mem_total = pl_parse_cap(f))) return pfail(SK_E_VALUE, "The memory of the simulated device '%s' must be a number of bytes or a string like '20G'", name.c_str());
+	if ((f = skj_get(d, "unified"))) t->unified = skj_true(f);
+	out = std::move(t);
+	return SK_OK;
+}
+
+sk_status resolve(PPlan *pl)
+{
+	if (pl->resolved) return SK_OK;
+	const skj *devs = pl->devices;
+	if (!devs || (devs->kind != SKJ_ARR && devs->kind != SKJ_OBJ) || !devs->n) return pfail(SK_E_VALUE, "The option 'devices' is a list of targets, or a map of targets to memory caps");
+	for (const skj *z = devs->child; z; z = z->next) {
+		std::string name;
+		uint64_t cap = 0;
+		bool listed = devs->kind == SKJ_ARR || (z->key && *z->key && strspn(z->key, "0123456789") == strlen(z->key));   /* PHP: a list entry of a mixed array */
+		if (!listed) {
+			name = z->key;
+			if (!(cap = pl_parse_cap(z))) return pfail(SK_E_VALUE, "The memory cap of the device '%s' must be a number of bytes or a string like '20G' or '512M'", name.c_str());
+		} else if (z->kind == SKJ_STR) name = z->str;
+		else return pfail(SK_E_VALUE, "The option 'devices' is a list of targets, or a map of targets to memory caps");
+		std::unique_ptr<pl_target> t;
+		const skj *sd = pl->simulate ? skj_get(pl->simulate, name.c_str()) : nullptr;
+		sk_status st = pl->simulate ? (sd && sd->kind == SKJ_OBJ ? sim_target(pl, name, sd, t) : pfail(SK_E_VALUE, "The option 'simulate' does not describe the device '%s'", name.c_str())) : make_target(pl, name, t);
+		if (st != SK_OK) return st;
+		for (auto &o : pl->targets) if (!strcmp(o->name, t->name)) return pfail(SK_E_VALUE, "The device '%s' is listed twice", name.c_str());
+		if (pl->targets.size() >= 31) return pfail(SK_E_VALUE, "At most 31 targets");
+		pl->targets.push_back(std::move(t));
+		pl->caps.push_back(cap);
+	}
+	/* the host: gathers in place on mapped tables run there, on the reference backend */
+	pl->host.reset(new pl_target());
+	memset(pl->host.get(), 0, sizeof(pl_target));
+	snprintf(pl->host->name, sizeof pl->host->name, "reference:cpu");
+	snprintf(pl->host->backend, sizeof pl->host->backend, "reference");
+	snprintf(pl->host->device, sizeof pl->host->device, "cpu");
+	snprintf(pl->host->legacy[0], sizeof pl->host->legacy[0], "reference");
+	snprintf(pl->host->phys, sizeof pl->host->phys, "host");
+	pl->host->host = pl->host->unified = true;
+	pl->host->user = backend_find("reference");
+	pl->profile_doc = load_profile(pl->profile_opt ? pl->profile_opt : (pl->simulate ? pl->simulate : nullptr));
+	pl->resolved = true;
+	return SK_OK;
+}
+
+/* ---- planning ---- */
+
+struct AllowCtx { PPlan *pl; std::vector<pl_target *> devs; };
+
+bool allow_step(void *ctx, uint32_t step, uint32_t d)
+{
+	AllowCtx *a = (AllowCtx *)ctx;
+	pl_target *t = a->devs[d];
+	BackendRec *be = (BackendRec *)t->user;
+	if (!be) return true;   /* simulated */
+	auto key = std::make_pair(be, step);
+	auto it = a->pl->allow_cache.find(key);
+	if (it != a->pl->allow_cache.end()) return it->second;
+	const sk_step &s = a->pl->prog->steps[step];
+	bool ok;
+	if (s.kind == SK_STEP_OP && s.op == SKOP_EXTERNAL) {   /* only the backends it names run an external node */
+		ok = false;
+		for (uint32_t k = 0; k < s.nbackends; k++) if (be->name == s.backends[k]) ok = true;
+	} else if (!be->b.supports) ok = true;
+	else {
+		SubProg sp;
+		std::vector<int32_t> outs{ (int32_t)step };
+		build_sub(a->pl->prog, { (int32_t)step }, outs, sp);
+		char why[200] = "";
+		ok = be->b.supports(be->b.state, &sp.p, why, sizeof why);
+	}
+	a->pl->allow_cache[key] = ok;
+	return ok;
+}
+
+pl_target *find_target(void *ctx, const char *name)
+{
+	AllowCtx *a = (AllowCtx *)ctx;
+	for (pl_target *t : a->devs) if (!strcmp(t->name, name) || !strcmp(t->device, name)) return t;
+	if (!strcmp(name, "cpu") || !strcmp(name, "reference:cpu") || !strcmp(name, "host")) return a->pl->host.get();
+	return nullptr;
+}
+
+uint64_t observed_extent(const sk_program *p, const DLManagedTensorVersioned *const *inputs)
+{
+	uint64_t m = 1;
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step &s = p->steps[i];
+		if (s.kind != SK_STEP_INPUT || !inputs || !inputs[s.index]) continue;
+		for (int a = 0; a < s.ndim && a < inputs[s.index]->dl_tensor.ndim; a++) if (s.dims[a] < 0 && (uint64_t)inputs[s.index]->dl_tensor.shape[a] > m) m = (uint64_t)inputs[s.index]->dl_tensor.shape[a];
+	}
+	return m;
+}
+
+/* ---- the sizes of every step, from the sizes of the inputs ----
+ * Inference at build time leaves the dimensions that depend on the inputs unknown; the planner would assume the extent for all of them
+ * (a batch dimension of 1 becomes as large as the sequence). Here the shapes are propagated through the program from concrete input
+ * shapes (the maximum or the typical sizes), with the small integer values that shapes are computed from (dimensions, shape_of, scalar
+ * arithmetic) evaluated where they are known. What stays unknown falls back to the planner's extent. */
+
+struct Shp {
+	Type t;
+	bool has_val = false;
+	int nval = 0;
+	int64_t val[SK_MAX_NDIM];        /* a 0-d or small 1-d integer value */
+};
+
+bool int_dtype(int dt) { return dt >= SK_INT2 && dt <= SK_UINT64; }
+
+void propagate(const sk_program *p, const DLManagedTensorVersioned *const *params, const sk_scalar *scalars, const std::function<int64_t(const sk_step &, int)> &input_dim, std::vector<int64_t> &out)
+{
+	std::vector<Shp> v(p->nsteps);
+	out.assign((size_t)p->nsteps * SK_MAX_NDIM, -1);
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step &s = p->steps[i];
+		Shp &r = v[i];
+		r.t.dtype = s.dtype;
+		r.t.ndim = s.ndim;
+		for (int a = 0; a < s.ndim && a < SK_MAX_NDIM; a++) r.t.dims[a] = s.dims[a];
+		if (s.kind == SK_STEP_INPUT) {
+			for (int a = 0; a < s.ndim; a++) if (r.t.dims[a] < 0) r.t.dims[a] = input_dim(s, a);
+		} else if (s.kind == SK_STEP_PARAM) {
+			const DLManagedTensorVersioned *t = params ? params[s.index] : nullptr;
+			int64_t n = 1;
+			for (int a = 0; a < s.ndim; a++) n *= s.dims[a];
+			if (t && int_dtype(s.dtype) && s.ndim <= 1 && n >= 1 && n <= SK_MAX_NDIM && device_is_host(t->dl_tensor.device)) {   /* a shape constant */
+				int64_t st = s.ndim == 1 && t->dl_tensor.strides ? t->dl_tensor.strides[0] : 1;
+				sk_convert((sk_dtype)s.dtype, (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset, st, SK_INT64, r.val, 1, n);
+				r.has_val = true; r.nval = (int)n;
+			}
+		} else if (s.op == SKOP_CONSTANT) {
+			if (scalars && s.niv > 1 && s.iv[1] == 1) { r.has_val = true; r.nval = 1; r.val[0] = scalars[s.index].i; }
+		} else if (s.op == SKOP_EXTERNAL || s.op == SKOP_EXTERNAL_OUTPUT) {
+			/* the declared outputs */
+		} else {
+			std::vector<Type> in(s.noperands);
+			for (uint32_t j = 0; j < s.noperands; j++) {
+				in[j] = v[s.operands[j]].t;
+				if (p->steps[s.operands[j]].op == SKOP_CONSTANT && p->steps[s.operands[j]].dtype < 0) { in[j].weak = p->steps[s.operands[j]].niv > 1 ? (int)p->steps[s.operands[j]].iv[1] + 1 : 2; in[j].dtype = -1; }
+			}
+			auto value_of = [&](int64_t opi, int64_t &x) -> bool {   /* the 0-d integer value of operand opi */
+				if (opi < 0 || opi >= (int64_t)s.noperands) return false;
+				const Shp &o = v[s.operands[opi]];
+				if (!o.has_val || o.nval != 1) return false;
+				x = o.val[0];
+				return true;
+			};
+			std::vector<int64_t> iv(s.iv, s.iv + s.niv);
+			switch (s.op) {
+			case SKOP_RESHAPE: case SKOP_BROADCAST_TO: case SKOP_FULL: {
+				uint32_t nd = s.op == SKOP_FULL ? (uint32_t)s.ndim : s.niv;
+				for (uint32_t k = 0; k < nd && k < iv.size(); k++) { int64_t x; if (iv[k] <= -SK_DYN && value_of(-iv[k] - SK_DYN, x) && x >= 0) iv[k] = x; }
+				break;
+			}
+			case SKOP_SLICE:
+				for (size_t k = 0; k + 3 < iv.size(); k += 4) {
+					int64_t f = iv[k + 3], x;
+					int ds = (int)((f >> 8) & 0xff), de = (int)((f >> 16) & 0xff);
+					if (ds && value_of(ds, x)) { iv[k] = x; f &= ~((int64_t)0xff << 8); }
+					if (de && value_of(de, x)) { iv[k + 1] = x; f &= ~((int64_t)0xff << 16); }
+					iv[k + 3] = f;
+				}
+				break;
+			case SKOP_ARANGE:
+				if (iv.size() >= 6 && iv[5] && !iv[3]) {   /* integer bounds read when computing: known now? */
+					int64_t b[3] = { iv[0], iv[1], iv[2] }, x;
+					int next = 0;
+					bool ok = true;
+					for (int k = 0; k < 3; k++) if (iv[5] & (1 << k)) { if (value_of(next++, x)) b[k] = x; else ok = false; }
+					if (ok && b[2] != 0) {
+						int64_t len = b[2] > 0 ? (b[1] - b[0] + b[2] - 1) / b[2] : (b[0] - b[1] - b[2] - 1) / -b[2];
+						iv[4] = len > 0 ? len : 0;
+					}
+				}
+				break;
+			default: break;
+			}
+			Type t;
+			Err e;
+			if (infer(s.op, iv.data(), (uint32_t)iv.size(), s.dtype, in.data(), (uint32_t)in.size(), &t, &e) && t.ndim == s.ndim) {
+				for (int a = 0; a < s.ndim; a++) if (r.t.dims[a] < 0 && t.dims[a] >= 0) r.t.dims[a] = t.dims[a];
+				if (s.op == SKOP_ARANGE && s.ndim == 1 && r.t.dims[0] < 0 && iv.size() > 4 && iv[4] >= 0) r.t.dims[0] = iv[4];
+			}
+			/* the values shapes are computed from */
+			if (int_dtype(s.dtype) || s.op == SKOP_SHAPE_OF || s.op == SKOP_DIM) {
+				auto vals = [&](uint32_t j) -> const Shp & { return v[s.operands[j]]; };
+				switch (s.op) {
+				case SKOP_DIM: {
+					const Shp &o = vals(0);
+					int64_t ax = s.niv ? s.iv[0] : 0;
+					if (ax >= 0 && ax < o.t.ndim && o.t.dims[ax] >= 0) { r.has_val = true; r.nval = 1; r.val[0] = o.t.dims[ax]; }
+					break;
+				}
+				case SKOP_SHAPE_OF: {
+					const Shp &o = vals(0);
+					bool ok = o.t.ndim >= 0 && o.t.ndim <= SK_MAX_NDIM;
+					for (int a = 0; ok && a < o.t.ndim; a++) if (o.t.dims[a] < 0) ok = false;
+					if (ok) { r.has_val = true; r.nval = o.t.ndim; for (int a = 0; a < o.t.ndim; a++) r.val[a] = o.t.dims[a]; }
+					break;
+				}
+				case SKOP_CAST: case SKOP_RESHAPE: case SKOP_CONTIGUOUS:
+					if (vals(0).has_val) { r.has_val = true; r.nval = vals(0).nval; memcpy(r.val, vals(0).val, sizeof r.val); }
+					break;
+				case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_FLOOR_DIVIDE: case SKOP_MAXIMUM: {
+					const Shp &a = vals(0), &b = vals(1);
+					if (!a.has_val || !b.has_val || (a.nval != b.nval && a.nval != 1 && b.nval != 1)) break;
+					int n = std::max(a.nval, b.nval);
+					bool ok = true;
+					for (int k = 0; k < n; k++) {
+						int64_t x = a.val[a.nval == 1 ? 0 : k], y = b.val[b.nval == 1 ? 0 : k];
+						switch (s.op) {
+						case SKOP_ADD: r.val[k] = (int64_t)((uint64_t)x + (uint64_t)y); break;
+						case SKOP_SUB: r.val[k] = (int64_t)((uint64_t)x - (uint64_t)y); break;
+						case SKOP_MUL: r.val[k] = (int64_t)((uint64_t)x * (uint64_t)y); break;
+						case SKOP_MAXIMUM: r.val[k] = std::max(x, y); break;
+						default: if (y == 0 || (x == INT64_MIN && y == -1)) ok = false; else { int64_t q = x / y; if ((x % y != 0) && ((x < 0) != (y < 0))) q--; r.val[k] = q; }
+						}
+					}
+					if (ok) { r.has_val = true; r.nval = n; }
+					break;
+				}
+				case SKOP_TAKE: {
+					const Shp &a = vals(0), &b = vals(1);
+					if (!a.has_val || !b.has_val || (s.niv && s.iv[0] != 0)) break;
+					bool ok = true;
+					for (int k = 0; k < b.nval; k++) { int64_t q = b.val[k] < 0 ? b.val[k] + a.nval : b.val[k]; if (q < 0 || q >= a.nval) ok = false; else r.val[k] = a.val[q]; }
+					if (ok) { r.has_val = true; r.nval = b.nval; }
+					break;
+				}
+				case SKOP_CONCAT: {
+					int n = 0;
+					bool ok = true;
+					for (uint32_t j = 0; j < s.noperands && ok; j++) { const Shp &a = vals(j); if (!a.has_val || n + a.nval > SK_MAX_NDIM) ok = false; else { memcpy(r.val + n, a.val, sizeof(int64_t) * a.nval); n += a.nval; } }
+					if (ok) { r.has_val = true; r.nval = n; }
+					break;
+				}
+				default: break;
+				}
+			}
+		}
+		for (int a = 0; a < s.ndim && a < SK_MAX_NDIM; a++) out[(size_t)i * SK_MAX_NDIM + a] = r.t.dims[a];
+	}
+}
+
+/* the placement into out (targets that failed left out); report: the input of the planner for pl_place_report */
+sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, pl_plan_out &out, AllowCtx &ac, pl_place_in &in, std::vector<uint64_t> &caps, int mode,
+	std::vector<int64_t> &dmax, std::vector<int64_t> &dtyp)
+{
+	ac.pl = pl;
+	ac.devs.clear();
+	caps.clear();
+	for (size_t i = 0; i < pl->targets.size(); i++) if (!pl->targets[i]->failed) { ac.devs.push_back(pl->targets[i].get()); caps.push_back(pl->caps[i]); }
+	if (ac.devs.empty()) return pfail(SK_E_DEVICE, "Every target of the placement failed at run time (%zu of them): there is nothing left to run on", pl->targets.size());
+	memset(&in, 0, sizeof in);
+	in.p = pl->prog;
+	in.params = pl->params.data();
+	in.inputs = inputs;
+	in.have_actual = inputs != nullptr;
+	in.devs = ac.devs.data();
+	in.caps = caps.data();
+	in.ndev = (uint32_t)ac.devs.size();
+	in.host = pl->host.get();
+	in.dims = pl->dims.empty() ? pl->prog->dim_ranges : pl->dims.data();
+	in.ndims = pl->dims.empty() ? pl->prog->ndim_ranges : (uint32_t)pl->dims.size();
+	in.pins = pl->pins;
+	in.profile = pl->profile_doc;
+	in.workload = pl->workload;
+	in.mode = mode;
+	in.allow = allow_step;
+	in.allow_ctx = &ac;
+	in.find = find_target;
+	in.probe = probe_link;
+	in.ctx = &ac;
+	if (!in.ndims) { uint64_t o = observed_extent(pl->prog, inputs), e = 64; while (e < o * 2) e *= 2; in.extent = e; }
+	{   /* the sizes of every step at the maximum and the typical sizes of the inputs */
+		auto bound = [&](const sk_step &s, int a, bool mx) -> int64_t {
+			if (s.dim_names && s.dim_names[a])
+				for (uint32_t k = 0; k < in.ndims; k++) if (!strcmp(in.dims[k].name, s.dim_names[a])) return mx ? in.dims[k].max : in.dims[k].typical;
+			if (inputs && inputs[s.index] && a < inputs[s.index]->dl_tensor.ndim) {
+				int64_t x = inputs[s.index]->dl_tensor.shape[a];
+				return mx && in.extent && (uint64_t)x < in.extent ? (int64_t)in.extent : x;
+			}
+			return -1;
+		};
+		propagate(pl->prog, pl->params.empty() ? nullptr : pl->params.data(), scalars, [&](const sk_step &s, int a) { return bound(s, a, true); }, dmax);
+		propagate(pl->prog, pl->params.empty() ? nullptr : pl->params.data(), scalars, [&](const sk_step &s, int a) { return bound(s, a, false); }, dtyp);
+		in.dims_max = dmax.data();
+		in.dims_typ = dtyp.data();
+	}
+	char err[1500];
+	memset(&out, 0, sizeof out);
+	if (!pl_place(&in, &out, err, sizeof err)) {
+		sk_status st = out.fit_detail ? SK_E_DOES_NOT_FIT : SK_E_VALUE;
+		fail_detail(st, err, out.fit_detail);
+		pl_place_free(&out);
+		return st;
+	}
+	return SK_OK;
+}
+
+/* the stages of the placement: their programs, compiled by their targets' backends */
+sk_status build_stages(PPlan *pl)
+{
+	const sk_program *p = pl->prog;
+	std::vector<std::unique_ptr<Stage>> stages;
+	std::vector<int32_t> last(p->nsteps, -1);
+	std::vector<bool> is_out(p->nsteps, false);
+
+	for (uint32_t k = 0; k < p->noutputs; k++) is_out[p->outputs[k]] = true;
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step &s = p->steps[i];
+		int32_t si = pl->out.step_stage[i];
+		if (si < 0 || s.kind != SK_STEP_OP) continue;
+		for (uint32_t j = 0; j < s.noperands; j++) if (last[s.operands[j]] < si) last[s.operands[j]] = si;
+	}
+	for (uint32_t k = 0; k < p->noutputs; k++) last[p->outputs[k]] = (int32_t)pl->out.n;
+	for (uint32_t si = 0; si < pl->out.n; si++) {
+		std::unique_ptr<Stage> st(new Stage());
+		const pl_stage &ps = pl->out.st[si];
+		std::vector<int32_t> set, outs;
+
+		st->t = ps.host_take ? pl->host.get() : ps.dev;
+		st->host_take = ps.host_take;
+		st->be = (BackendRec *)st->t->user;
+		if (!st->be) return pfail(SK_E_VALUE, "The simulated device '%s' cannot run a graph (it is for placement() only)", st->t->name);
+		for (uint32_t i = 0; i < p->nsteps; i++) {
+			const sk_step &s = p->steps[i];
+			if (pl->out.step_stage[i] != (int32_t)si || s.kind != SK_STEP_OP || s.op == SKOP_CONSTANT || s.op == SKOP_EXTERNAL_OUTPUT) continue;
+			set.push_back((int32_t)i);
+		}
+		for (uint32_t i = 0; i < p->nsteps; i++) if (pl->out.step_stage[i] == (int32_t)si && p->steps[i].op != SKOP_EXTERNAL && (last[i] > (int32_t)si || is_out[i])) outs.push_back((int32_t)i);
+		build_sub(p, set, outs, st->sub);
+		for (int32_t ps_i : st->sub.param_src) {
+			st->sub.params.push_back(pl->params.empty() ? nullptr : pl->params[ps_i]);
+			st->sub.param_paths.push_back(pl->param_paths.empty() ? nullptr : pl->param_paths[ps_i]);
+			st->sub.param_offsets.push_back(pl->param_offsets.empty() ? 0 : pl->param_offsets[ps_i]);
+		}
+		if (st->host_take) { stages.push_back(std::move(st)); continue; }   /* a gather in place: libskein copies the rows itself (run_host_take) */
+		/* compile: the default backend's options for its stages, and the device */
+		std::vector<std::string> opts;
+		if (st->be->name == pl->deflt) opts = pl->rest;
+		opts.push_back(std::string("device=\"") + st->t->device + "\"");
+		std::vector<const char *> ov;
+		for (const std::string &o : opts) ov.push_back(o.c_str());
+		char why[300] = "";
+		if (st->be->b.supports && !st->be->b.supports(st->be->b.state, &st->sub.p, why, sizeof why))
+			return pfail(SK_E_VALUE, "Stage %u of the placement (on %s) cannot run there: %s", si, st->t->name, why[0] ? why : "the backend does not support it");
+		if (st->be->b.flags & SK_BACKEND_CONST_PARAMS) {
+			st->sub.p.params = st->sub.params.data();
+			st->sub.p.param_paths = st->sub.param_paths.data();
+			st->sub.p.param_offsets = st->sub.param_offsets.data();
+		}
+		clear_error();
+		sk_status cst = st->be->b.compile(st->be->b.state, &st->sub.p, ov.data(), ov.size(), &st->plan);
+		st->sub.p.params = nullptr; st->sub.p.param_paths = nullptr; st->sub.p.param_offsets = nullptr;
+		if (cst != SK_OK || !st->plan) {
+			st->plan = nullptr;
+			if (last_status() == SK_OK) fail(cst != SK_OK ? cst : SK_E_BACKEND, "Backend '%s' could not compile stage %u of the placement", st->be->name.c_str(), si);
+			return last_status();
+		}
+		if (st->be->b.plan_memory) {   /* what the backend says the stage needs: a warning when it is more than the placement allowed */
+			uint64_t need = 0;
+			if (st->be->b.plan_memory(st->be->b.state, st->plan, &need) == SK_OK && ps.usable && need > ps.usable)
+				phint(SK_HINT_WARNING, "Stage %u on %s needs %" PRIu64 " bytes by the backend's own estimate, more than the %" PRIu64 " the placement allows it", si, st->t->name, need, ps.usable);
+		}
+		stages.push_back(std::move(st));
+	}
+	if (!pl->stages.empty()) pl->retired.push_back(std::move(pl->stages));
+	pl->stages = std::move(stages);
+	pl->last_use = last;
+	return SK_OK;
+}
+
+sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars)
+{
+	AllowCtx ac;
+	pl_place_in in;
+	std::vector<uint64_t> caps;
+	std::vector<int64_t> dmax, dtyp;
+	pl_plan_out out;
+	sk_status st;
+	bool replan = pl->placed;
+	uint64_t was = pl->planned_extent;
+
+	if ((st = plan_placement(pl, inputs, scalars, out, ac, in, caps, pl->mode == PL_PLACE_REPLICATE ? PL_PLACE_SINGLE : pl->mode, dmax, dtyp)) != SK_OK) return st;
+	pl_place_free(&pl->out);
+	pl->out = out;
+	pl->planned_extent = in.extent;
+	pl->placed = true;
+	if ((st = build_stages(pl)) != SK_OK) { pl->placed = false; return st; }
+	if (!pl->warned && pl->out.cpu_ops) {
+		bool gpu = false;
+		for (pl_target *t : ac.devs) if (t->kind != PL_CPU) gpu = true;
+		if (gpu) {
+			char b[32];
+			pl->warned = true;
+			if (pl->out.cpu_weights >= (1ull << 30)) snprintf(b, sizeof b, "%.1f GB", (double)pl->out.cpu_weights / (double)(1ull << 30));
+			else snprintf(b, sizeof b, "%.0f MB", (double)pl->out.cpu_weights / (double)(1ull << 20));
+			phint(SK_HINT_WARNING, "The placement could not put the whole model on the listed GPUs: %u matrix multiplications with %s of weights run on the CPU (it is slower; "
+				"see Graph::placement() for the plan, and give the GPUs more memory, use smaller weights or bound the dimensions with Graph::withDimensions())", pl->out.cpu_ops, b);
+		}
+	}
+	if (replan && !pl->dims.size() && !pl->prog->ndim_ranges && in.extent > was)
+		phint(SK_HINT_INFO, "The placement was planned again: an input outgrew the size of its unknown dimensions that the plan assumed (%" PRIu64 "). Bound the dimensions with Graph::withDimensions() to plan once, for the largest size", was);
+	return SK_OK;
+}
+
+/* ---- running ---- */
+
+bool on_device(const DLManagedTensorVersioned *t, const pl_target *dst)
+{
+	if (device_is_host(t->dl_tensor.device)) return true;   /* every backend takes host memory */
+	return device_name_of(t->dl_tensor.device) == dst->device;
+}
+
+struct Env {
+	std::vector<DLManagedTensorVersioned *> v;   /* per step: a value made by a stage (owned) */
+	~Env() { for (DLManagedTensorVersioned *t : v) if (t && t->deleter) t->deleter(t); }
+};
+
+/* a gather from a mapped table in place: only the selected rows are copied (the reference backend would read the whole table) */
+struct HostOut { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM]; uint8_t *mem; };
+void host_out_deleter(DLManagedTensorVersioned *m) { HostOut *h = (HostOut *)m->manager_ctx; free(h->mem); delete h; }
+
+sk_status run_host_take(PPlan *pl, Stage *st, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, Env &env)
+{
+	const sk_program *p = pl->prog;
+	SubProg &sp = st->sub;
+	const sk_step *ts = nullptr;
+	for (const sk_step &x : sp.steps) if (x.kind == SK_STEP_OP && x.op == SKOP_TAKE) ts = &x;
+	if (!ts || sp.outputs.empty()) return pfail(SK_E_INTERNAL, "placement: a host gather without its take");
+	const sk_step &tab_s = sp.steps[ts->operands[0]], &idx_s = sp.steps[ts->operands[1]];
+	if (tab_s.kind != SK_STEP_PARAM) return pfail(SK_E_INTERNAL, "placement: a host gather from a value that is not a captured tensor");
+	const DLManagedTensorVersioned *tab = params[sp.param_src[tab_s.index]];
+	int32_t isrc = sp.in_src[idx_s.index];
+	const DLManagedTensorVersioned *ix = p->steps[isrc].kind == SK_STEP_INPUT ? inputs[p->steps[isrc].index] : env.v[isrc];
+	DLManagedTensorVersioned *moved = nullptr;
+	if (!ix) return pfail(SK_E_INTERNAL, "placement: the indices of a host gather are not available");
+	if (!device_is_host(ix->dl_tensor.device)) { if (sk_transfer(nullptr, ix, "cpu", &moved) != SK_OK) return last_status(); ix = moved; }
+	sk_dtype tdt, idt;
+	sk_dtype_from_dlpack(tab->dl_tensor.dtype, &tdt);
+	sk_dtype_from_dlpack(ix->dl_tensor.dtype, &idt);
+	sk_dtype_info ti;
+	sk_dtype_describe(tdt, &ti);
+	int64_t rows = tab->dl_tensor.ndim ? tab->dl_tensor.shape[0] : 1, rowelems = 1, n = 1;
+	for (int a = 1; a < tab->dl_tensor.ndim; a++) rowelems *= tab->dl_tensor.shape[a];
+	for (int a = 0; a < ix->dl_tensor.ndim; a++) n *= ix->dl_tensor.shape[a];
+	int nd = ix->dl_tensor.ndim + tab->dl_tensor.ndim - 1;
+	if (nd > SK_MAX_NDIM || ti.size == 0) { if (moved) moved->deleter(moved); return pfail(SK_E_VALUE, "placement: a gather of this shape or dtype cannot run in place"); }
+	std::vector<int64_t> id((size_t)(n ? n : 1));
+	{   /* the indices, contiguous, as int64 */
+		int64_t idx[SK_MAX_NDIM] = { 0 }, off = 0, acc = 1, strd[SK_MAX_NDIM];
+		sk_dtype_info ii;
+		sk_dtype_describe(idt, &ii);
+		for (int a = ix->dl_tensor.ndim - 1; a >= 0; a--) { strd[a] = ix->dl_tensor.strides ? ix->dl_tensor.strides[a] : acc; acc *= ix->dl_tensor.shape[a] ? ix->dl_tensor.shape[a] : 1; }
+		const uint8_t *base = (const uint8_t *)ix->dl_tensor.data + ix->dl_tensor.byte_offset;
+		for (int64_t k = 0; k < n; k++) {
+			sk_convert(idt, base + off * (int64_t)ii.size, 1, SK_INT64, &id[k], 1, 1);
+			for (int a = ix->dl_tensor.ndim - 1; a >= 0; a--) { off += strd[a]; if (++idx[a] < ix->dl_tensor.shape[a]) break; off -= strd[a] * ix->dl_tensor.shape[a]; idx[a] = 0; }
+		}
+	}
+	HostOut *h = new HostOut();
+	size_t rowbytes = (size_t)rowelems * ti.size;
+	h->mem = (uint8_t *)malloc((size_t)n * rowbytes + 1);
+	const uint8_t *tb = (const uint8_t *)tab->dl_tensor.data + tab->dl_tensor.byte_offset;
+	for (int64_t k = 0; k < n; k++) {
+		int64_t r = id[k] < 0 ? id[k] + rows : id[k];
+		if (r < 0 || r >= rows) {
+			free(h->mem); delete h; if (moved) moved->deleter(moved);
+			return pfail(SK_E_VALUE, "take(): index %" PRId64 " is out of bounds for axis 0 with size %" PRId64, id[k], rows);
+		}
+		memcpy(h->mem + (size_t)k * rowbytes, tb + (size_t)r * rowbytes, rowbytes);
+	}
+	for (int a = 0; a < ix->dl_tensor.ndim; a++) h->shape[a] = ix->dl_tensor.shape[a];
+	for (int a = 1; a < tab->dl_tensor.ndim; a++) h->shape[ix->dl_tensor.ndim + a - 1] = tab->dl_tensor.shape[a];
+	if (moved) moved->deleter(moved);
+	memset(&h->m, 0, sizeof h->m);
+	h->m.version.major = DLPACK_MAJOR_VERSION; h->m.version.minor = DLPACK_MINOR_VERSION;
+	h->m.manager_ctx = h; h->m.deleter = host_out_deleter;
+	h->m.dl_tensor.data = h->mem; h->m.dl_tensor.device = { kDLCPU, 0 };
+	h->m.dl_tensor.ndim = nd; h->m.dl_tensor.dtype = tab->dl_tensor.dtype; h->m.dl_tensor.shape = h->shape;
+	int32_t slot = sp.out_slot[0];
+	if (env.v[slot] && env.v[slot]->deleter) env.v[slot]->deleter(env.v[slot]);
+	env.v[slot] = &h->m;
+	return SK_OK;
+}
+
+sk_status run_stage(PPlan *pl, Stage *st, uint32_t si, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, Env &env)
+{
+	const sk_program *p = pl->prog;
+	SubProg &sp = st->sub;
+	std::vector<const DLManagedTensorVersioned *> ins(sp.in_src.size()), ps(sp.param_src.size());
+	std::vector<sk_scalar> sc(sp.scalar_src.size());
+	std::vector<DLManagedTensorVersioned *> moved, outs(sp.outputs.size(), nullptr);
+	sk_status rs = SK_OK;
+
+	if (st->host_take) {
+		if ((rs = run_host_take(pl, st, params, inputs, env)) != SK_OK) return rs;
+		for (uint32_t i = 0; i < p->nsteps; i++) if (env.v[i] && pl->last_use[i] == (int32_t)si) { env.v[i]->deleter(env.v[i]); env.v[i] = nullptr; }
+		return SK_OK;
+	}
+
+	for (size_t k = 0; k < ps.size(); k++) ps[k] = params[sp.param_src[k]];
+	for (size_t k = 0; k < sc.size(); k++) sc[k] = scalars[sp.scalar_src[k]];
+	for (size_t k = 0; k < ins.size() && rs == SK_OK; k++) {
+		int32_t src = sp.in_src[k];
+		const sk_step &s = p->steps[src];
+		const DLManagedTensorVersioned *t = s.kind == SK_STEP_INPUT ? inputs[s.index] : env.v[src];
+		if (!t) { rs = pfail(SK_E_INTERNAL, "placement: the value %d of the program is not available for stage %u", src, si); break; }
+		if (!on_device(t, st->t)) {   /* through host memory */
+			DLManagedTensorVersioned *h = nullptr;
+			auto a = std::chrono::steady_clock::now();
+			if ((rs = sk_transfer(nullptr, t, "cpu", &h)) != SK_OK) break;
+			int64_t n = 1;
+			sk_dtype dt;
+			for (int i = 0; i < h->dl_tensor.ndim; i++) n *= h->dl_tensor.shape[i];
+			sk_dtype_from_dlpack(h->dl_tensor.dtype, &dt);
+			sk_dtype_info di;
+			sk_dtype_describe(dt, &di);
+			pl->moves++;
+			pl->moved_bytes += (uint64_t)n * di.size;
+			pl->move_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - a).count();
+			moved.push_back(h);
+			t = h;
+		}
+		ins[k] = t;
+	}
+	if (rs == SK_OK) {
+		clear_error();
+		rs = st->be->b.run(st->be->b.state, st->plan, ps.data(), ins.data(), sc.data(), outs.data());
+		if (rs == SK_E_UNSUPPORTED && st->be->b.run != reference_backend.run) {   /* the reference backend defines this run (empty tensors ...): on the host */
+			for (auto &o : outs) o = nullptr;
+			clear_error();
+			for (size_t k = 0; k < ins.size() && rs != SK_OK; k++) {
+				if (device_is_host(ins[k]->dl_tensor.device)) continue;
+				DLManagedTensorVersioned *h = nullptr;
+				if (sk_transfer(nullptr, ins[k], "cpu", &h) != SK_OK) goto done;
+				moved.push_back(h);
+				ins[k] = h;
+			}
+			if (!st->ref_plan && reference_backend.compile(nullptr, &sp.p, nullptr, 0, &st->ref_plan) != SK_OK) goto done;
+			rs = reference_backend.run(nullptr, st->ref_plan, ps.data(), ins.data(), sc.data(), outs.data());
+		}
+		if (rs != SK_OK && last_status() == SK_OK) fail(rs, "Stage %u of the placement (on %s) failed", si, st->t->name);
+	}
+done:
+	for (DLManagedTensorVersioned *h : moved) h->deleter(h);
+	if (rs != SK_OK) { for (auto o : outs) if (o && o->deleter) o->deleter(o); return rs; }
+	for (size_t k = 0; k < outs.size(); k++) {
+		int32_t slot = sp.out_slot[k];
+		if (env.v[slot] && env.v[slot]->deleter) env.v[slot]->deleter(env.v[slot]);
+		env.v[slot] = outs[k];
+	}
+	/* values that nothing later needs */
+	for (uint32_t i = 0; i < p->nsteps; i++) if (env.v[i] && pl->last_use[i] == (int32_t)si) { env.v[i]->deleter(env.v[i]); env.v[i] = nullptr; }
+	return SK_OK;
+}
+
+sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
+{
+	const sk_program *p = pl->prog;
+	std::vector<Stage *> stages;
+	sk_status st;
+
+	if (pl->mode == PL_PLACE_REPLICATE) {   /* the replica with the fewest runs in flight (ties: round robin) */
+		{
+			std::lock_guard<std::recursive_mutex> g(pl->mu);
+			if ((st = resolve(pl)) != SK_OK) return st;
+			if (pl->reps.empty()) {
+				for (size_t i = 0; i < pl->targets.size(); i++) {
+					std::unique_ptr<PPlan> r(new PPlan());
+					r->prog = pl->prog; r->params = pl->params; r->param_paths = pl->param_paths; r->param_offsets = pl->param_offsets;
+					r->deflt = pl->deflt; r->rest = pl->rest; r->dims = pl->dims; r->mode = PL_PLACE_SINGLE;
+					r->devices = skj_parse(("[\"" + std::string(pl->targets[i]->name) + "\"]").c_str());
+					if (pl->caps[i]) { skj_free(r->devices); char b[300]; snprintf(b, sizeof b, "{\"%s\": %" PRIu64 "}", pl->targets[i]->name, pl->caps[i]); r->devices = skj_parse(b); }
+					if (pl->profile_opt) r->profile_opt = skj_copy(pl->profile_opt);
+					if ((st = resolve(r.get())) != SK_OK) { pl->reps.clear(); return st; }
+					pl->reps.push_back(std::move(r));
+				}
+				pl->busy.reset(new std::atomic<int>[pl->reps.size()]);
+				for (size_t i = 0; i < pl->reps.size(); i++) pl->busy[i] = 0;
+			}
+		}
+		uint32_t start = pl->rep_next.fetch_add(1), best = 0;
+		int bl = INT32_MAX;
+		for (uint32_t k = 0; k < pl->reps.size(); k++) {
+			uint32_t i = (start + k) % (uint32_t)pl->reps.size();
+			int l = pl->busy[i].load();
+			if (l < bl) { bl = l; best = i; }
+		}
+		pl->busy[best]++;
+		st = run_placed(pl->reps[best].get(), params, inputs, scalars, outputs);
+		pl->busy[best]--;
+		return st;
+	}
+	{
+		std::lock_guard<std::recursive_mutex> g(pl->mu);
+		if ((st = resolve(pl)) != SK_OK) return st;
+		bool need = !pl->placed;
+		if (!need && pl->dims.empty() && !p->ndim_ranges && observed_extent(p, inputs) > pl->planned_extent) need = true;
+		if (need && (st = make_placement(pl, inputs, scalars)) != SK_OK) return st;
+		for (auto &s : pl->stages) stages.push_back(s.get());
+	}
+	auto t0 = std::chrono::steady_clock::now();
+	uint64_t moves0 = pl->moves.load(), bytes0 = pl->moved_bytes.load(), ns0 = pl->move_ns.load();
+	Env env;
+	env.v.assign(p->nsteps, nullptr);
+	for (uint32_t si = 0; si < stages.size(); si++) {
+		if ((st = run_stage(pl, stages[si], si, params, inputs, scalars, env)) == SK_OK) continue;
+		/* a stage that failed on a GPU: the placement without it, and the run again */
+		pl_target *t = stages[si]->t;
+		std::lock_guard<std::recursive_mutex> g(pl->mu);
+		size_t alive = 0;
+		for (auto &x : pl->targets) if (!x->failed) alive++;
+		if ((st == SK_E_BACKEND || st == SK_E_DEVICE) && t->kind != PL_CPU && alive > 1 && !stages[si]->host_take) {
+			std::string msg = last_error()->message;
+			sk_status orig = st;
+			t->failed = true;
+			if (make_placement(pl, inputs, scalars) != SK_OK) {   /* nothing fits without it: the first failure is the error */
+				t->failed = false;
+				return fail(orig, "%s", msg.c_str());
+			}
+			phint(SK_HINT_WARNING, "A stage of the placement failed on %s (%.300s); the model is placed again without it", t->name, msg.c_str());
+			return run_placed(pl, params, inputs, scalars, outputs);
+		}
+		return st;
+	}
+	{
+		std::map<int32_t, std::vector<DLManagedTensorVersioned *>> shared;   /* a value returned as several outputs: views that share it */
+		for (uint32_t k = 0; k < p->noutputs; k++) {
+			int32_t slot = p->outputs[k];
+			DLManagedTensorVersioned *v = env.v[slot];
+			if (!v && !shared.count(slot)) return pfail(SK_E_INTERNAL, "placement: output %u of the program was not produced", k);
+			if (outputs[k]) {
+				if ((st = copy_any(nullptr, outputs[k], v ? v : shared[slot].back(), "output")) != SK_OK) return st;
+				continue;
+			}
+			if (!shared.count(slot)) {
+				int uses = 0;
+				for (uint32_t j = 0; j < p->noutputs; j++) if (p->outputs[j] == slot && !outputs[j]) uses++;
+				shared_view(v, uses, shared[slot]);
+				env.v[slot] = nullptr;
+			}
+			outputs[k] = shared[slot].back();
+			shared[slot].pop_back();
+		}
+	}
+	pl->runs++;
+	pl->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+	if (getenv("SKEIN_PLACE_DEBUG"))
+		fprintf(stderr, "placement run: %zu stages, %.2f ms; %" PRIu64 " hand-overs through the host, %.1f KB, %.3f ms\n", stages.size(),
+			std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), pl->moves.load() - moves0, (double)(pl->moved_bytes.load() - bytes0) / 1024.0, (double)(pl->move_ns.load() - ns0) / 1e6);
+	return SK_OK;
+}
+
+/* ---- the placer as a backend ---- */
+
+sk_status p_compile(void *, const sk_program *p, const char *const *options, size_t n, void **plan_out)
+{
+	std::unique_ptr<PPlan> pl(new PPlan());
+
+	pl->prog = p;
+	for (uint32_t i = 0; i < p->nparams && p->params; i++) {
+		pl->params.push_back(p->params[i]);
+		pl->param_paths.push_back(p->param_paths ? p->param_paths[i] : nullptr);
+		pl->param_offsets.push_back(p->param_offsets ? p->param_offsets[i] : 0);
+	}
+	for (size_t i = 0; i < n; i++) {
+		std::string o = options[i], k = opt_key_of(o), v = opt_val_of(o);
+		if (k == "__backend") { skj *x = skj_parse(v.c_str()); pl->deflt = x->kind == SKJ_STR ? x->str : ""; skj_free(x); continue; }
+		if (!is_place_key(k)) { pl->rest.push_back(o); continue; }
+		skj *x = skj_parse(v.c_str());
+		if (k == "devices") pl->devices = x;
+		else if (k == "pins") pl->pins = x;
+		else if (k == "profile") pl->profile_opt = x;
+		else if (k == "workload") pl->workload = x;
+		else if (k == "simulate") pl->simulate = x;
+		else if (k == "dimensions") {
+			if (x->kind != SKJ_OBJ) { skj_free(x); return pfail(SK_E_VALUE, "The option 'dimensions' maps names to [min, opt, max]"); }
+			pl->dims_doc = x;
+			for (skj *e = x->child; e; e = e->next) {
+				int64_t r[3] = { 0, 0, 0 };
+				int q = 0;
+				for (skj *y = e->kind == SKJ_ARR ? e->child : nullptr; y && q < 3; y = y->next) r[q++] = (int64_t)y->num;
+				pl->dims.push_back({ e->key, r[0], r[1], r[2] });
+			}
+		} else if (k == "placement") {
+			std::string m = x->kind == SKJ_STR ? x->str : "";
+			skj_free(x);
+			if (m == "auto") pl->mode = PL_PLACE_AUTO; else if (m == "pipeline") pl->mode = PL_PLACE_PIPELINE; else if (m == "single") pl->mode = PL_PLACE_SINGLE; else if (m == "replicate") pl->mode = PL_PLACE_REPLICATE;
+			else return pfail(SK_E_VALUE, "The option 'placement' must be auto, pipeline, single or replicate, got '%s'", m.c_str());
+		} else skj_free(x);
+	}
+	*plan_out = pl.release();
+	return SK_OK;
+}
+
+void p_free(void *, void *plan) { delete (PPlan *)plan; }
+
+sk_status p_run(void *, void *plan, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
+{
+	return run_placed((PPlan *)plan, params, inputs, scalars, outputs);
+}
+
+/* asynchronous: the same run on a thread of its own */
+sk_status p_run_async(void *, void *plan, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs, sk_completion *done)
+{
+	PPlan *pl = (PPlan *)plan;
+	{
+		std::lock_guard<std::recursive_mutex> g(pl->mu);
+		if (pl->mode != PL_PLACE_REPLICATE && !pl->placed) return SK_E_UNSUPPORTED;   /* the first run plans (warnings and errors belong to the caller's thread) */
+	}
+	std::thread([pl, params, inputs, scalars, outputs, done] {
+		sk_status st = run_placed(pl, params, inputs, scalars, outputs);
+		std::string msg = st == SK_OK ? "" : last_error()->message;
+		host_api.complete(done, st, st == SK_OK ? nullptr : msg.c_str());
+	}).detach();
+	return SK_OK;
+}
+
+} // namespace
+
+BackendRec placer_rec = [] {
+	BackendRec r;
+	memset(&r.b, 0, sizeof r.b);
+	r.name = "placement";
+	r.b.struct_size = sizeof r.b;
+	r.b.name = "placement";
+	r.b.flags = SK_BACKEND_CONST_PARAMS;
+	r.b.compile = p_compile;
+	r.b.free_plan = p_free;
+	r.b.run = p_run;
+	r.b.run_async = p_run_async;
+	r.builtin = true;
+	return r;
+}();
+
+bool placement_requested(const std::vector<std::string> &options)
+{
+	for (const std::string &o : options) if (opt_key_of(o) == "devices") return true;
+	return false;
+}
+
+/* the backends of the listed targets (for the composites: one runs whole only where every target names it) */
+std::vector<std::string> placement_backends(const std::vector<std::string> &options, const std::string &deflt)
+{
+	std::vector<std::string> out;
+	for (const std::string &o : options) {
+		if (opt_key_of(o) != "devices") continue;
+		skj *d = skj_parse(opt_val_of(o).c_str());
+		for (const skj *z = d->child; z; z = z->next) {
+			bool listed = d->kind == SKJ_ARR || (z->key && *z->key && strspn(z->key, "0123456789") == strlen(z->key));
+			std::string name = !listed ? z->key : z->kind == SKJ_STR ? z->str : "";
+			size_t c = name.find(':');
+			std::string b = c != std::string::npos && backend_find(name.substr(0, c).c_str()) ? name.substr(0, c) : deflt;
+			if (std::find(out.begin(), out.end(), b) == out.end()) out.push_back(b);
+		}
+		skj_free(d);
+	}
+	return out;
+}
+
+/* placement(): the plan for these inputs (by program input; entries may be NULL) as JSON */
+sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, std::string &json)
+{
+	PPlan *pl = (PPlan *)plan;
+	std::lock_guard<std::recursive_mutex> g(pl->mu);
+	sk_status st;
+	if ((st = resolve(pl)) != SK_OK) return st;
+	AllowCtx ac;
+	pl_place_in in;
+	std::vector<uint64_t> caps;
+	std::vector<int64_t> dmax, dtyp;
+	pl_plan_out out;
+	if ((st = plan_placement(pl, inputs, nullptr, out, ac, in, caps, pl->mode == PL_PLACE_REPLICATE ? PL_PLACE_SINGLE : pl->mode, dmax, dtyp)) != SK_OK) return st;
+	smart_str rep = {}, s = {};
+	const sk_program *p = pl->prog;
+	pl_place_report(&in, &out, &rep);
+	smart_str_appends(&s, "{\"stages\":[");
+	for (uint32_t i = 0; i < out.n; i++) {
+		std::vector<uint32_t> cnt(SKOP_COUNT, 0);
+		bool first = true;
+		const pl_target *t = out.st[i].host_take ? pl->host.get() : out.st[i].dev;
+		smart_str_append_printf(&s, "%s{\"backend\":\"%s\",\"device\":\"%s\",\"target\":\"%s\",\"first_step\":%u,\"operations\":%u,\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"activations\":%" PRIu64 ",\"passed_on\":%" PRIu64 ",\"workspace\":%" PRIu64 ",\"available\":%" PRIu64 ",\"seconds\":%.17g,\"host_in_place\":%s,\"op_counts\":{",
+			i ? "," : "", t->backend, t->simulated ? t->name : t->device, t->name, out.st[i].first, out.st[i].nsteps, out.st[i].weights, out.st[i].state, out.st[i].acts, out.st[i].cross_out, out.st[i].workspace,
+			out.st[i].usable == UINT64_MAX ? (uint64_t)0 : out.st[i].usable, out.st[i].time, out.st[i].host_take ? "true" : "false");
+		for (uint32_t q = 0; q < p->nsteps; q++) if (out.step_stage[q] == (int32_t)i && p->steps[q].kind == SK_STEP_OP && p->steps[q].op != SKOP_EXTERNAL_OUTPUT) cnt[p->steps[q].op]++;
+		for (int o = 0; o < SKOP_COUNT; o++) if (cnt[o]) { smart_str_append_printf(&s, "%s\"%s\":%u", first ? "" : ",", pl_op_name(o), cnt[o]); first = false; }
+		smart_str_appends(&s, "}}");
+	}
+	uint64_t runs = pl->runs.load();
+	smart_str_append_printf(&s, "],\"seconds\":%.17g,\"measured_profile\":%s,\"extent\":{\"typical\":%" PRIu64 ",\"max\":%" PRIu64 "},\"handover\":{\"runs\":%" PRIu64 ",\"transfers_per_run\":%.17g,\"bytes_per_run\":%.17g,\"ms_per_run\":%.17g,\"run_ms\":%.17g},\"report\":\"",
+		out.time_s, out.measured ? "true" : "false", out.E_typ, out.E_max, runs, runs ? (double)pl->moves.load() / runs : 0.0, runs ? (double)pl->moved_bytes.load() / runs : 0.0,
+		runs ? (double)pl->move_ns.load() / runs / 1e6 : 0.0, runs ? (double)pl->run_ns.load() / runs / 1e6 : 0.0);
+	for (const char *c = rep.s ? ZSTR_VAL(rep.s) : ""; *c; c++) {
+		if (*c == '"' || *c == '\\') { smart_str_appendc(&s, '\\'); smart_str_appendc(&s, *c); }
+		else if (*c == '\n') smart_str_appends(&s, "\\n");
+		else if ((unsigned char)*c < 0x20) smart_str_append_printf(&s, "\\u%04x", (unsigned char)*c);
+		else smart_str_appendc(&s, *c);
+	}
+	smart_str_appends(&s, "\"}");
+	json = ZSTR_VAL(s.s);
+	smart_str_free(&s);
+	smart_str_free(&rep);
+	pl_place_free(&out);
+	return SK_OK;
+}
+
+std::string profile_fingerprint() { return fingerprint_all(); }
+
+} // namespace sk

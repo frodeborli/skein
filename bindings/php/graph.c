@@ -585,6 +585,27 @@ bool ps_encode_options(HashTable *options, char ***out, size_t *n)
 
 void ps_free_options(char **o, size_t n) { for (size_t i = 0; i < n; i++) efree(o[i]); if (o) efree(o); }
 
+PHP_METHOD(Skein_Graph, placement)
+{
+	ps_graph *g = graph_from(Z_OBJ_P(ZEND_THIS));
+	HashTable *inputs = NULL;
+	sk_binding *b = NULL;
+	uint32_t n = 0;
+	zend_string **names = NULL;
+	ps_operand *ops = NULL;
+	char *json = NULL;
+	sk_status st;
+
+	ZEND_PARSE_PARAMETERS_START(0, 1) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(inputs) ZEND_PARSE_PARAMETERS_END();
+	if (!graph_of(ZEND_THIS)) RETURN_THROWS();
+	if (inputs && !ps_bindings(inputs, &b, &n, &names, &ops)) RETURN_THROWS();
+	st = sk_graph_placement(g->g, b, n, &json);
+	if (inputs) ps_bindings_free(b, n, names, ops);
+	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	php_json_decode_ex(return_value, json, strlen(json), PHP_JSON_OBJECT_AS_ARRAY, 64);
+	sk_free_string(json);
+}
+
 PHP_METHOD(Skein_Graph, withBackend)
 {
 	ps_graph *g = graph_from(Z_OBJ_P(ZEND_THIS));

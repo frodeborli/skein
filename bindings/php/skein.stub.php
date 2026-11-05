@@ -147,8 +147,19 @@ final class Graph
      * A new Graph with inputs substituted by Expressions, Tensors or scalars; its inputs are found again by walking.
      */
     public function withInputs(array $bindings): Graph {}
-    /** A new Graph that computes on the named backend, with backend specific options. */
+    /**
+     * A new Graph that computes on the named backend, with backend specific options. With the option 'devices' (a list of targets, or target => memory cap: `['onnxruntime:cuda:0' => '20G',
+     * 'iree:iree-vulkan:0', 'cpu']`; a target is "<backend>:<device>", or a device of the named backend; '' or 'auto' names none) the graph runs as stages on those targets: see placement().
+     */
     public function withBackend(string $name, array $options = []): Graph {}
+    /**
+     * Where a graph with the option 'devices' would run: the stages (backend, device, the program steps, the memory of weights, state and activations, the bytes passed on), the estimated time,
+     * the hand-overs of the runs so far, and a readable report. Options of withBackend(): 'placement' (auto | pipeline | single | replicate), 'dimensions' (bounds, default withDimensions()),
+     * 'pins' (operation => target), 'profile' (else the profile file), 'workload' (a list of ['<dimension>' => size, ..., 'weight' => w]), 'simulate' (target => ['kind' => 'cuda', 'memory' => '24G',
+     * 'backend' => ...]: devices that do not exist, planning only). $inputs give the sizes of unknown dimensions when there are no bounds. A plan that does not fit throws Skein\DoesNotFitException
+     * with the breakdown (per device and per stage).
+     */
+    public function placement(array $inputs = []): array {}
     /**
      * A new Graph with bounds on its symbolic dimensions: `['batch' => 8, 'seq' => [1, 256, 4096]]`. The keys are the names given to unknown dimensions of Inputs
      * (`new Input('x', DType::Float32, ['batch', 64])`; imported models keep their dim_param names); an unknown name is a ValueError. A value is the largest size, or [min, opt, max] (the
@@ -175,6 +186,9 @@ function composite(string $name, array $operands, array $attributes, array $outp
 
 /** Registered backends: name => list of the devices it computes on. */
 function backends(): array {}
+
+/** The identity of the devices of all loaded backends: a device profile (bin/skein-profile) carries it and is stale when it differs. */
+function devices_fingerprint(): string {}
 
 /** Shapes ($shape of reshape(), broadcast_to(), full()) may contain 0-d integer Tensors or Expressions (for example $x->shape[0]): resolved when computing. */
 function reshape(\Buffers\Tensor|Expression|int|float|bool $x, array $shape): Expression {}

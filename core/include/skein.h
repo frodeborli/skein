@@ -466,6 +466,19 @@ SK_API sk_status sk_graph_with_backend(const sk_graph *g, const sk_backend_spec 
 SK_API sk_status sk_graph_plan(sk_graph *g, char **json_out);   /* not implemented in 0.1 */
 SK_API void sk_free_string(char *s);
 
+/* Placement: a graph whose backend spec lists devices (spec->devices, or the option "devices": a list of targets, or a map of targets
+ * to memory caps; a target is "<backend>:<device>", or a device of spec->backend) runs as stages, each on its target. Options:
+ * "placement" (auto | pipeline | single | replicate), "dimensions" (name => [min, opt, max]), "pins" (operation => target),
+ * "profile" (the device profile, else the file: SKEIN_PROFILE, empty or "none" for none), "workload" (a list of {dimension: size,
+ * "weight": w}), "simulate" (targets that do not exist: name => {"kind", "memory", "backend", ...}; planning only).
+ * sk_graph_placement: the plan for these inputs (they decide the unknown dimensions when there are no bounds; any may be missing) as
+ * JSON {"stages": [{"backend", "device", "target", "first_step", "operations", "weights", "state", "activations", "passed_on",
+ * "workspace", "available", "seconds", "host_in_place", "op_counts"}], "seconds", "measured_profile", "extent", "handover", "report"}.
+ * A placement that does not fit fails with SK_E_DOES_NOT_FIT, the breakdown in sk_error.detail. Handed over; sk_free_string. */
+SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_t ninputs, char **json_out);
+/* The identity of the devices of all loaded backends: a device profile carries it, and is stale when it differs. sk_free_string. */
+SK_API sk_status sk_devices_fingerprint(sk_context *ctx, char **out);
+
 /* ONNX import/export (the importer lives in libskein). */
 /* An ONNX model as a graph of expressions: primitives, composites (the node with a decomposition: LayerNormalization, RotaryEmbedding,
  * GroupQueryAttention ...) and opaque external nodes (onnxruntime only) for operators without a mapping. Constant subgraphs are computed

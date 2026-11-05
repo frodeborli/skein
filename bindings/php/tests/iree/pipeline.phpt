@@ -1,5 +1,5 @@
 --TEST--
-iree placement at run time: a pipeline over a GPU and the CPU gives the reference results, warns once about layers on the CPU, plans again (with a hint) when an input outgrows the plan, reads a mapped table in place, replicas
+placement at run time (libskein's planner, iree targets): a pipeline over a GPU and the CPU gives the reference results, warns once about layers on the CPU, plans again (with a hint) when an input outgrows the plan, reads a mapped table in place, replicas
 --SKIPIF--
 <?php require __DIR__ . '/helpers.inc'; skip_without_compiler(); if (getenv('SKEIN_IREE_NO_GPU')) die('skip no GPU tests under valgrind'); $g = false; foreach (Skein\iree\devices() as $d) if (in_array($d['kind'], ['cuda', 'vulkan']) && !str_contains($d['label'], 'llvmpipe')) $g = true; if (!$g) die('skip no GPU'); ?>
 --INI--
@@ -90,14 +90,14 @@ restore_error_handler();
 --EXPECT--
 2 stages: gpu > cpu
 bool(true)
-["warning: Skein\\Graph::compute(): The iree backend could no"]
+["warning: Skein\\Graph::compute(): The placement could not p"]
 The program does not fit the devices: weights
 bool(true)
 bool(true)
 notice given
-warning: Skein\Graph::compute(): The iree backend could not place th | notice: Skein\Graph::compute(): The iree backend planned the placeme
+warning: Skein\Graph::compute(): The placement could not put the who | notice: Skein\Graph::compute(): The placement was planned again: an 
 bool(true)
-warning: Skein\Graph::compute(): A stage of the placement failed on iree-cuda:0 (simulat
+warning: Skein\Graph::compute(): A stage of the placement failed on iree:iree-cuda:0 (si
 bool(true)
 bool(true)
 bool(true)

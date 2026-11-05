@@ -133,6 +133,16 @@ void ps_throw(void)
 	ps_throw_status(e->status == SK_OK ? SK_E_INTERNAL : e->status, e->message);
 }
 
+PHP_FUNCTION(Skein_devices_fingerprint)
+{
+	char *s = NULL;
+
+	ZEND_PARSE_PARAMETERS_NONE();
+	if (sk_devices_fingerprint(ps_ctx(), &s) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	RETVAL_STRING(s);
+	sk_free_string(s);
+}
+
 PHP_FUNCTION(Skein_backends)
 {
 	const sk_device_info *devs;

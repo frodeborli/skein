@@ -104,6 +104,7 @@ void load_path(const std::string &p)
 } // namespace
 
 thread_local sk_context *tl_hint_ctx = nullptr;
+void hint(int level, const char *message) { host_log(level, message); }
 
 void complete_from_host(sk_completion *c, sk_status status, const char *message);
 sk_status graph_program(const sk_graph *g, sk_graph_program *out);

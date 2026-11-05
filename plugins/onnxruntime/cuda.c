@@ -11,6 +11,7 @@ static char rt_error[512];
 static int rt_devices;
 static int (*p_count)(int *), (*p_set)(int), (*p_malloc)(void **, size_t), (*p_free)(void *), (*p_memcpy)(void *, const void *, size_t, int), (*p_sync)(void);
 static const char *(*p_errstr)(int);
+static int (*p_props)(void *, int);
 
 static OrtMemoryInfo *infos[16];
 static pthread_mutex_t info_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -18,6 +19,19 @@ static bool rt_tried;
 static pthread_mutex_t rt_lock = PTHREAD_MUTEX_INITIALIZER;
 
 const char *bo_cuda_error(void) { return rt_error; }
+static void ensure_runtime(void);
+
+/* the memory and the UUID (32 hex digits: the physical identity that other backends report for the same card) of a GPU */
+bool bo_cuda_device_info(int dev, uint64_t *total, char uuid[33])
+{
+	unsigned char props[4096];   /* cudaDeviceProp: name[256], cudaUUID_t uuid, luid[8], luidDeviceNodeMask, size_t totalGlobalMem, ... (CUDA 10 to 12) */
+
+	ensure_runtime();
+	if (!p_props || p_props(props, dev) != 0) return false;
+	for (int i = 0; i < 16; i++) snprintf(uuid + 2 * i, 3, "%02x", props[256 + i]);
+	memcpy(total, props + 288, sizeof *total);
+	return true;
+}
 
 static bool load_runtime(void)
 {
@@ -37,6 +51,8 @@ static bool load_runtime(void)
 	*(void **)&p_memcpy = dlsym(rt, "cudaMemcpy");
 	*(void **)&p_sync = dlsym(rt, "cudaDeviceSynchronize");
 	*(void **)&p_errstr = dlsym(rt, "cudaGetErrorString");
+	*(void **)&p_props = dlsym(rt, "cudaGetDeviceProperties_v2");
+	if (!p_props) *(void **)&p_props = dlsym(rt, "cudaGetDeviceProperties");
 	if (!p_count || !p_set || !p_malloc || !p_free || !p_memcpy || !p_sync || !p_errstr) {
 		snprintf(rt_error, sizeof rt_error, "The CUDA runtime library lacks cudaMalloc/cudaMemcpy and friends: it is not a CUDA runtime");
 		rt = NULL;

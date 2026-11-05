@@ -108,4 +108,11 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 sk_status copy_any(sk_context *ctx, DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src, const char *what);
 DLManagedTensorVersioned *shared_view(DLManagedTensorVersioned *t, int uses, std::vector<DLManagedTensorVersioned *> &views);
 
+/* placement (placement.cpp) */
+extern BackendRec placer_rec;
+bool placement_requested(const std::vector<std::string> &options);
+std::vector<std::string> placement_backends(const std::vector<std::string> &options, const std::string &deflt);
+sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, std::string &json);
+std::string profile_fingerprint();
+
 } // namespace sk

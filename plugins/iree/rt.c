@@ -672,3 +672,19 @@ void ir_vulkan_check_fz(ir_dev *d)
 	}
 	pthread_mutex_unlock(&g_lock);
 }
+
+/* The identity of the devices and drivers IREE sees (skein_iree_fingerprint). */
+void ir_fingerprint(smart_str *s)
+{
+	uint32_t n = ir_discover();
+
+	for (uint32_t i = 0; i < n; i++) {
+		const ir_dev *d = ir_dev_at(i);
+		char t[400];
+
+		if (!d) continue;
+		snprintf(t, sizeof t, "%s|%s|%" PRIu64 ";", d->name, d->label, (uint64_t)d->mem_total >> 20);
+		smart_str_appends(s, t);
+	}
+	smart_str_0(s);
+}
