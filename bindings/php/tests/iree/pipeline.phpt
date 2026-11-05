@@ -28,7 +28,7 @@ $x = fn(int $n) => f32(array_map(fn($i) => ($i % 11) * 0.1 - 0.5, range(0, $n * 
 
 // 6 layers of 256 KB; the GPU may use 700 KB: two or three layers there, the rest on the CPU
 $g = chain(6, 256);
-$slowcpu = [$gpu => ['bw_gbps' => 600, 'link_gbps' => 12, 'matmul_gflops' => ['f32' => 10000, 'f16' => 10000, 'i8' => 10000]], 'cpu' => ['bw_gbps' => 1, 'matmul_gflops' => ['f32' => 10, 'f16' => 10, 'i8' => 10]]];
+$slowcpu = [$gpu => ['workspace_mb' => 0, 'bw_gbps' => 600, 'link_gbps' => 12, 'matmul_gflops' => ['f32' => 10000, 'f16' => 10000, 'i8' => 10000]], 'cpu' => ['bw_gbps' => 1, 'matmul_gflops' => ['f32' => 10, 'f16' => 10, 'i8' => 10]]];
 $opts = ['devices' => [$gpu => '700K', 'cpu' => '4G'], 'dimensions' => ['n' => [1, 4, 8]], 'profile' => $slowcpu];
 $plan = Skein\iree\placement($g, $opts);
 echo count($plan['stages']), ' stages: ', implode(' > ', array_map(fn($s) => $s['device'], $plan['stages'])) === "$gpu > cpu" ? 'gpu > cpu' : 'other', "\n";
@@ -75,7 +75,7 @@ $table = Buffer::fromFile($path, 4, $bytes, true, true)->view(DType::Float32, [3
 $ids = new Input('ids', DType::Int64, [null]);
 $gt = new Graph(['y' => matmul(take($table, $ids, 0), weights(1024 * 1024, 0.0))]);
 $peak = function () { preg_match('/VmHWM:\s+(\d+)/', file_get_contents('/proc/self/status'), $m); return (int)$m[1] * 1024; };
-$gtp = $gt->withBackend('iree', ['devices' => [$gpu => '64M', 'cpu' => '4G']]);
+$gtp = $gt->withBackend('iree', ['devices' => [$gpu => '64M', 'cpu' => '4G'], 'profile' => [$gpu => ['workspace_mb' => 0]]]);   // caps of a few MB: no backend workspace to take out of them
 $out = $gtp->compute(['ids' => i64([1], [1])])[0];
 $before = $peak();
 $out = $gtp->compute(['ids' => i64([5, 17000, 32767], [3])])[0];

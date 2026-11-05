@@ -74,7 +74,7 @@ typedef struct {
 	double link;                       /* host <-> device, B/s; 0: shares the host's memory */
 	double op_lat, run_ovh, hop_lat;   /* seconds: per operation, per run, per transfer */
 	double tput[3];                    /* matmul op/s for f32, f16, i8 */
-	double workspace;                  /* bytes the backend keeps on the device for itself; 0: the default */
+	double workspace;                  /* bytes the backend keeps on the device for itself (the profile's workspace_mb, else a default by kind) */
 	double opbw[SKOP_COUNT];           /* effective B/s of operations that differ from the plain bandwidth, 0: bw */
 	bool measured;
 } pl_prof;

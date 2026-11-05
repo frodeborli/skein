@@ -31,6 +31,15 @@ static void defaults(const pl_target *d, pl_prof *p)
 	}
 	if (d->link_gbps > 0) p->link = d->link_gbps * 1e9;
 	if (d->unified || d->host) p->link = 0;
+	/* what the backend keeps on the device for itself (context, arenas, workspaces) when the profile has no measurement (bin/skein-profile measures
+	 * it: onnxruntime CUDA about 540 MB, iree Vulkan about 480 MB on an RTX 3090); none for the host and for simulated devices */
+	switch (d->kind) {
+	case PL_CUDA: case PL_HIP: p->workspace = 544.0 * 1048576.0; break;
+	case PL_VULKAN: p->workspace = 480.0 * 1048576.0; break;
+	case PL_METAL: p->workspace = 256.0 * 1048576.0; break;
+	default: p->workspace = 0;
+	}
+	if (d->simulated || d->host) p->workspace = 0;
 }
 
 static void apply(const skj *e, pl_prof *p)
@@ -53,7 +62,7 @@ static void apply(const skj *e, pl_prof *p)
 			if (op >= 0 && v->kind == SKJ_NUM && v->num > 0) p->opbw[op] = v->num * 1e9;
 		}
 	}
-	if (skj_get(e, "workspace_mb")) p->workspace = num(e, "workspace_mb", 0) * 1048576.0;
+	if (skj_get(e, "workspace_mb")) p->workspace = num(e, "workspace_mb", 0) * 1048576.0;   /* measured, or given (0 included) */
 	p->measured = true;
 }
 

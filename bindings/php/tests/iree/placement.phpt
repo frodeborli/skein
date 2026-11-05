@@ -94,7 +94,7 @@ g1(3) > c(3)
 g1(6)
 ValueError: The program does not fit the devices: weights 96.0 MB, state
 ValueError: The program does not fit the devices: weights 96.0 MB, state
-g1(1) > g2(1) > c(4)
+g1(2) > g2(2) > c(2)
 has weights 96.0 MB
 has state
 has activations

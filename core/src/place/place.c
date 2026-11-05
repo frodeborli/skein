@@ -37,6 +37,7 @@ typedef struct {
 	uint64_t *cross_max;
 	uint64_t *param_bytes;             /* per param index */
 	uint64_t *param_extra;             /* scratch */
+	bool *folded;                      /* per program step: a constant converted when loading (a cast, reshape or permute_dims of weights; backends fold it) */
 } pctx;
 
 /* the size of dimension `ax` of `s`: its declared size, the named bound, or what the actual input had, or the assumed extent */
@@ -122,6 +123,17 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 	c->param_bytes = ecalloc(p->nparams + 1, sizeof(uint64_t));
 	c->param_extra = ecalloc(p->nparams + 1, sizeof(uint64_t));
 	for (uint32_t k = 0; k < p->nparams; k++) c->param_bytes[k] = in->params ? tensor_bytes(in->params[k]) : 0;
+	c->folded = ecalloc(p->nsteps + 1, 1);
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step *s = &p->steps[i];
+		bool f = s->kind == SK_STEP_OP && (s->op == SKOP_CAST || s->op == SKOP_RESHAPE || s->op == SKOP_PERMUTE_DIMS) && s->noperands >= 1;
+
+		for (uint32_t j = 0; f && j < s->noperands; j++) {
+			const sk_step *o = &p->steps[s->operands[j]];
+			if (!(o->kind == SK_STEP_PARAM || c->folded[s->operands[j]] || (o->kind == SK_STEP_OP && o->op == SKOP_CONSTANT))) f = false;
+		}
+		c->folded[i] = f && s->dtype >= 0 && s->ndim >= 0;
+	}
 	for (uint32_t q = 0; q < c->n; q++) {
 		const sk_step *s = &p->steps[c->op_step[q]];
 
@@ -140,7 +152,7 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 				int32_t o = s->operands[j], po = c->step_pos[o];
 
 				if (po < 0 && p->steps[o].op == SKOP_EXTERNAL_OUTPUT && c->step_pos[p->steps[o].operands[0]] >= 0) po = c->step_pos[p->steps[o].operands[0]];
-				if (po >= 0 && last[o] < (int32_t)q) last[o] = (int32_t)q;
+				if (po >= 0 && !c->folded[o] && last[o] < (int32_t)q) last[o] = (int32_t)q;   /* a folded constant is a weight of the stage that uses it, not an activation */
 			}
 		}
 		for (uint32_t q = 0; q < c->n; q++) {
@@ -162,7 +174,7 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 
 static void pctx_free(pctx *c)
 {
-	efree(c->step_pos); efree(c->op_step); efree(c->bytes_max); efree(c->bytes_typ); efree(c->cross_typ); efree(c->cross_max); efree(c->param_bytes); efree(c->param_extra);
+	efree(c->step_pos); efree(c->op_step); efree(c->bytes_max); efree(c->bytes_typ); efree(c->cross_typ); efree(c->cross_max); efree(c->param_bytes); efree(c->param_extra); efree(c->folded);
 }
 
 /* ---- the memory of a stage ---- */
@@ -170,20 +182,20 @@ static void pctx_free(pctx *c)
 typedef struct {
 	uint64_t weights, state, maxstep;
 	uint64_t acts;                     /* 2 * maxstep + the bytes that cross out of it */
-	bool *param_in;                    /* params already counted in this stage */
+	bool *param_in;                    /* params (then folded constants, at nparams + step) already counted in this stage */
 	bool *input_in;
 } sacc;
 
 static void sacc_init(sacc *a, const sk_program *p)
 {
 	memset(a, 0, sizeof *a);
-	a->param_in = ecalloc(p->nparams + 1, 1);
+	a->param_in = ecalloc(p->nparams + p->nsteps + 1, 1);
 	a->input_in = ecalloc(p->ninputs + 1, 1);
 }
 static void sacc_free(sacc *a) { efree(a->param_in); efree(a->input_in); }
 static void sacc_reset(sacc *a, const sk_program *p)
 {
-	memset(a->param_in, 0, p->nparams + 1);
+	memset(a->param_in, 0, p->nparams + p->nsteps + 1);
 	memset(a->input_in, 0, p->ninputs + 1);
 	a->weights = a->state = a->maxstep = a->acts = 0;
 }
@@ -195,9 +207,14 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 	int32_t slot = c->op_step[q];
 	const sk_step *s = &p->steps[slot];
 
+	if (c->folded[slot] && !is_output[slot]) return;   /* converted when loading: counted, in its dtype, where it is used */
 	for (uint32_t j = 0; j < s->noperands; j++) {
 		const sk_step *o = &p->steps[s->operands[j]];
 
+		if (c->folded[s->operands[j]]) {   /* a converted constant: its converted size, once per stage (the original counts only where it is used as it is) */
+			if (!a->param_in[p->nparams + s->operands[j]]) { a->param_in[p->nparams + s->operands[j]] = true; a->weights += step_bytes(c, o, true); }
+			continue;
+		}
 		if (host_take && host_take[slot] && o->kind == SK_STEP_PARAM) continue;   /* mapped, used in place */
 		if (o->kind == SK_STEP_PARAM && !a->param_in[o->index]) { a->param_in[o->index] = true; a->weights += c->param_bytes[o->index]; }
 		else if (o->kind == SK_STEP_INPUT && !a->input_in[o->index]) { a->input_in[o->index] = true; a->state += step_bytes(c, o, true); }
@@ -220,14 +237,16 @@ typedef struct {
 	uint64_t workspace;                /* what the backend keeps on the device for itself (not usable by the plan) */
 } pdev;
 
-#define RESERVE (256ull << 20)   /* the runtime's own buffers and the driver's context */
 
+/* the memory the plan's tensors may use on a device: a cap is the device memory the placement may take in total, so the backend's own
+ * memory (the workspace) comes out of it as it comes out of what the device has */
 static uint64_t device_usable_ws(const pl_target *d, uint64_t cap, uint64_t reserve)
 {
-	uint64_t have = d->mem_total ? (d->mem_total > reserve * 2 ? d->mem_total - reserve : d->mem_total / 2) : UINT64_MAX;
+	uint64_t have = d->mem_total ? (uint64_t)((double)d->mem_total * 0.96) : UINT64_MAX;
 
-	if (d->mem_total) have = (uint64_t)((double)have * 0.96);
-	return cap && cap < have ? cap : (cap ? cap : have);
+	if (cap && cap < have) have = cap;
+	if (have == UINT64_MAX) return have;
+	return have > reserve ? have - reserve : 0;
 }
 
 
@@ -265,16 +284,18 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 {
 	const sk_program *p = c->in->p;
 	uint64_t w = 0, st = 0, mx = 0, avail = 0, outb = 0, need;
-	bool *seen = ecalloc(p->nparams + 1, 1), *iseen = ecalloc(p->ninputs + 1, 1);
+	bool *seen = ecalloc(p->nparams + 1, 1), *iseen = ecalloc(p->ninputs + 1, 1), *fseen = ecalloc(p->nsteps + 1, 1);
 	char b1[32], b2[32], b3[32], b4[32], b5[32], list[600] = "";
 	size_t lp = 0;
 
 	for (uint32_t q = 0; q < c->n; q++) {
 		const sk_step *s = &p->steps[c->op_step[q]];
 
+		if (c->folded[c->op_step[q]] && !is_output[c->op_step[q]]) continue;
 		for (uint32_t j = 0; j < s->noperands; j++) {
 			const sk_step *o = &p->steps[s->operands[j]];
 
+			if (c->folded[s->operands[j]]) { if (!fseen[s->operands[j]]) { fseen[s->operands[j]] = true; w += step_bytes(c, o, true); } continue; }
 			if (host_take[c->op_step[q]] && o->kind == SK_STEP_PARAM) continue;
 			if (o->kind == SK_STEP_PARAM && !seen[o->index]) { seen[o->index] = true; w += c->param_bytes[o->index]; }
 			else if (o->kind == SK_STEP_INPUT && !iseen[o->index]) { iseen[o->index] = true; st += step_bytes(c, o, true); }
@@ -282,7 +303,7 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 		if (is_output[c->op_step[q]]) outb += c->bytes_max[q];
 		if (c->bytes_max[q] > mx) mx = c->bytes_max[q];
 	}
-	efree(seen); efree(iseen);
+	efree(seen); efree(iseen); efree(fseen);
 	for (uint32_t i = 0; i < nd; i++) {
 		char b[32];
 
@@ -321,8 +342,8 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 					sacc t = a;
 					uint64_t need_q;
 
-					t.param_in = ecalloc(p->nparams + 1, 1); t.input_in = ecalloc(p->ninputs + 1, 1);
-					memcpy(t.param_in, a.param_in, p->nparams + 1); memcpy(t.input_in, a.input_in, p->ninputs + 1);
+					t.param_in = ecalloc(p->nparams + p->nsteps + 1, 1); t.input_in = ecalloc(p->ninputs + 1, 1);
+					memcpy(t.param_in, a.param_in, p->nparams + p->nsteps + 1); memcpy(t.input_in, a.input_in, p->ninputs + 1);
 					sacc_add(&t, c, q, is_output, host_take);
 					need_q = sacc_total(&t, c, q + 1) + devs[dv].workspace;
 					sacc_free(&t);
@@ -543,7 +564,7 @@ bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 
 		devs[nd].dev = in->devs[i];
 		pl_profile_for(in->devs[i], profdoc, &pr[nd], in->probe, in->ctx);
-		{ uint64_t ws = pr[nd].workspace > 0 ? (uint64_t)pr[nd].workspace : RESERVE;
+		{ uint64_t ws = pr[nd].workspace > 0 ? (uint64_t)pr[nd].workspace : 0;
 		devs[nd].usable = device_usable_ws(in->devs[i], in->caps ? in->caps[i] : 0, ws);
 		devs[nd].workspace = ws;
 		for (int q = 0; q < ngroups; q++) if (!strcmp(phys_seen[q], in->devs[i]->phys)) g = q;

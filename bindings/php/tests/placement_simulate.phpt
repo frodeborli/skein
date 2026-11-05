@@ -41,9 +41,14 @@ try {
 }
 // int4 weights are packed: 2048 x 1024 elements are 1 MB (they were counted as a byte each: the 27B AWQ model looked twice its size)
 $w4 = Buffer::fromString(str_repeat("\0", 2048 * 1024 / 2))->view(DType::Int4, [2048, 1024]);
-$x4 = new Input('x4', DType::Float32, [1, 2048]);
-$p4 = (new Graph(['y' => matmul($x4, Skein\cast($w4, DType::Float32))]))->withBackend('auto', ['devices' => ['cuda24'], 'simulate' => $sim])->placement();
+$i4 = new Input('i4', DType::Int64, [1]);
+$p4 = (new Graph(['y' => Skein\cast(Skein\take($w4, $i4, 0), DType::Float32)]))->withBackend('auto', ['devices' => ['cuda24'], 'simulate' => $sim])->placement();
 echo 'int4 weights: ', $p4['stages'][0]['weights'] / 1024, " KB\n";
+// a cast of weights is folded when loading: it counts as weights in the new dtype, not as activations (the 27B's lm_head bf16 -> fp16 was 2.37 GB of activations)
+$wb = Buffer::fromString(str_repeat("\0", 1024 * 1024 * 2))->view(DType::BFloat16, [1024, 1024]);
+$xb = new Input('xb', DType::Float16, [1, 1024]);
+$pb = (new Graph(['y' => matmul($xb, Skein\cast($wb, DType::Float16))]))->withBackend('auto', ['devices' => ['cuda24'], 'simulate' => $sim])->placement();
+echo 'cast weights: ', $pb['stages'][0]['weights'] / 2**20, ' MB, activations under 1 MB: ', var_export($pb['stages'][0]['activations'] < 2**20, true), "\n";
 ?>
 --EXPECT--
 onnxruntime:cuda24(12)
@@ -56,3 +61,4 @@ bool(true)
 cuda24: ops, weights 16 MB, needs 16 MB, has 20 MB, fits
 vk8: ops, weights 32 MB, needs 32 MB, has 16 MB, does not fit
 int4 weights: 1024 KB
+cast weights: 2 MB, activations under 1 MB: true

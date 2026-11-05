@@ -150,11 +150,13 @@ final class Graph
     /**
      * A new Graph that computes on the named backend, with backend specific options. With the option 'devices' (a list of targets, or target => memory cap: `['onnxruntime:cuda:0' => '20G',
      * 'iree:iree-vulkan:0', 'cpu']`; a target is "<backend>:<device>", or a device of the named backend; '' or 'auto' names none) the graph runs as stages on those targets: see placement().
+     * A cap is the device memory the placement may take in total, the backend's own memory included (the profile's workspace_mb, else a default per device kind: 544 MB for CUDA, 480 MB for Vulkan).
      */
     public function withBackend(string $name, array $options = []): Graph {}
     /**
      * Where a graph with the option 'devices' would run: the stages (backend, device, the program steps, the memory of weights, state and activations, the bytes passed on), the estimated time,
-     * the hand-overs of the runs so far, and a readable report. Options of withBackend(): 'placement' (auto | pipeline | single | replicate), 'dimensions' (bounds, default withDimensions()),
+     * per input the stage that reads it ('inputs' => [name => ['stage', 'backend', 'device']]: keep a state there and it is updated in place, never moved), the hand-overs of the
+     * runs so far (with the bytes between host and device per run), and a readable report. Options of withBackend(): 'placement' (auto | pipeline | single | replicate), 'dimensions' (bounds, default withDimensions()),
      * 'pins' (operation => target), 'profile' (else the profile file), 'workload' (a list of ['<dimension>' => size, ..., 'weight' => w]), 'simulate' (target => ['kind' => 'cuda', 'memory' => '24G',
      * 'backend' => ...]: devices that do not exist, planning only). $inputs give the sizes of unknown dimensions when there are no bounds. A plan that does not fit throws Skein\DoesNotFitException
      * with the breakdown (per device and per stage).

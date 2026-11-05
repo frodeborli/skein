@@ -467,13 +467,19 @@ SK_API sk_status sk_graph_plan(sk_graph *g, char **json_out);   /* not implement
 SK_API void sk_free_string(char *s);
 
 /* Placement: a graph whose backend spec lists devices (spec->devices, or the option "devices": a list of targets, or a map of targets
- * to memory caps; a target is "<backend>:<device>", or a device of spec->backend) runs as stages, each on its target. Options:
+ * to memory caps; a target is "<backend>:<device>", or a device of spec->backend) runs as stages, each on its target. A cap is the device memory
+ * the placement may take in total: the backend's own memory (context, arenas: the profile's "workspace_mb", measured by bin/skein-profile, else
+ * 544 MB for CUDA and HIP, 480 MB for Vulkan, 256 MB for Metal, none for the host) comes out of it. A state that a run writes into the memory it
+ * read it from (a key/value cache given as the output of itself) is updated in place on its stage's device: keep it there (the "inputs" of the
+ * plan say where each input is read), and a one-stage plan runs as its backend runs (in-place caches, CUDA graphs). Options:
  * "placement" (auto | pipeline | single | replicate), "dimensions" (name => [min, opt, max]), "pins" (operation => target),
  * "profile" (the device profile, else the file: SKEIN_PROFILE, empty or "none" for none), "workload" (a list of {dimension: size,
  * "weight": w}), "simulate" (targets that do not exist: name => {"kind", "memory", "backend", ...}; planning only).
  * sk_graph_placement: the plan for these inputs (they decide the unknown dimensions when there are no bounds; any may be missing) as
  * JSON {"stages": [{"backend", "device", "target", "first_step", "operations", "weights", "state", "activations", "passed_on",
- * "workspace", "available", "seconds", "host_in_place", "op_counts"}], "seconds", "measured_profile", "extent", "handover", "report"}.
+ * "workspace", "available", "seconds", "host_in_place", "op_counts"}], "inputs": {name: {"stage", "backend", "device"}}, "seconds",
+ * "measured_profile", "extent", "handover": {"runs", "transfers_per_run", "bytes_per_run", "ms_per_run", "run_ms", "host_device_bytes_per_run"},
+ * "report"}. Weights include constants converted when loading (a cast of weights counts in its new dtype, not as an activation).
  * A placement that does not fit fails with SK_E_DOES_NOT_FIT, the breakdown in sk_error.detail. Handed over; sk_free_string. */
 SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_t ninputs, char **json_out);
 /* The identity of the devices of all loaded backends: a device profile carries it, and is stale when it differs. sk_free_string. */

@@ -3,7 +3,7 @@
  * Greedy text generation with a Hugging Face ONNX export of a Llama-style model (SmolLM2-135M-Instruct, "with past" export), KV cache included.
  *
  *   php generate.php <model.onnx> <tokenizer.json> "prompt" [--tokens=50] [--chat] [--providers=cpu|cuda,cpu] [--backend=reference|onnxruntime|iree] [--target=cuda:0] [--ids]
- *                    [--devices='{"onnxruntime:cuda:0": "120M", "iree:iree-vulkan:0": "100M", "0": "iree:cpu"}'] [--placement=pipeline]
+ *                    [--devices='{"onnxruntime:cuda:0": "664M", "iree:iree-vulkan:0": "580M", "0": "iree:cpu"}'] (caps include the backend's own memory) [--placement=pipeline]
  *
  * The model is a node in a Buffers graph; the choice of the next token (an argmax) is written with Buffers primitives on top of its logits
  * and runs in the same graph, so only a single Int32 comes back per token, besides the new key/value tensors that are fed straight back in.
