@@ -148,7 +148,7 @@ static plan *plan_new(const sk_program *p)
 	plan *pl = calloc(1, sizeof *pl);
 
 	pl->prog = p;
-	pl->checks = true;
+	pl->checks = !(getenv("SKEIN_IREE_CHECKS") && !strcmp(getenv("SKEIN_IREE_CHECKS"), "0"));   /* the option checks, or SKEIN_IREE_CHECKS=0 (to measure) */
 	pl->cache_dir = strdup("");
 	pl->target = strdup("");
 	pl->copt_store = strdup("");
@@ -961,8 +961,9 @@ static sk_status bi_run(void *state, void *plan_, const DLManagedTensorVersioned
 		t1 = now_ms();
 		execute(&rc);
 		if (rc.failed && strstr(rc.err, "empty buffer range")) { rc_release(&rc); return SK_E_UNSUPPORTED; }   /* a result with a zero-length dimension (the Vulkan driver refuses to bind it): nothing was written */
+		double t2 = now_ms();
 		st = rc.failed ? rc_fail(&rc) : rc_outputs(&rc, outputs);
-		if (getenv("SKEIN_IREE_DEBUG")) fprintf(stderr, "iree run: prepare %.1f ms, execute %.1f ms (calls %.1f ms, %u transfers between devices: %.1f KB in %.2f ms)\n", t1 - t0, now_ms() - t1, rc.t_call_ns / 1e6, rc.nmoves, rc.moved_bytes / 1024.0, rc.t_move_ns / 1e6);
+		if (getenv("SKEIN_IREE_DEBUG")) fprintf(stderr, "iree run: %u segments; prepare %.2f ms, execute %.2f ms (calls %.2f ms, %u transfers between devices: %.1f KB in %.2f ms), results %.2f ms\n", rc.nseg, t1 - t0, t2 - t1, rc.t_call_ns / 1e6, rc.nmoves, rc.moved_bytes / 1024.0, rc.t_move_ns / 1e6, now_ms() - t2);
 	}
 	rc_release(&rc);
 	return st;
@@ -1095,7 +1096,9 @@ sk_status ir_register(sk_register_backend_fn reg)
 	b.struct_size = sizeof b;
 	b.name = "iree";
 	b.priority = 5;
-	b.flags = SK_BACKEND_CONST_PARAMS;
+	/* SKEIN_IREE_STATIC_SHAPES=1: modules specialised to the input shapes (no shape arithmetic at run time). Not the default yet: with the
+	 * run-time checks on, a static SmolLM2 module raises a false "take(): an index is out of bounds" (see plugins/iree/NOTES.md) */
+	b.flags = SK_BACKEND_CONST_PARAMS | (getenv("SKEIN_IREE_STATIC_SHAPES") && !strcmp(getenv("SKEIN_IREE_STATIC_SHAPES"), "1") ? SK_BACKEND_STATIC_SHAPES : 0);
 	b.devices = bi_devices;
 	b.supports = bi_supports;
 	b.compile = bi_compile;

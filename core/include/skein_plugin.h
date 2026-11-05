@@ -227,6 +227,10 @@ typedef struct sk_backend_device {
 	bool host_accessible;
 } sk_backend_device;
 
+#define SK_BACKEND_STATIC_SHAPES 2u        /* compile() gets the program specialised to the input shapes of the runs: every dimension that follows from
+                                              them is known, and the shape operands of reshape, broadcast_to, full, arange and slice that were values
+                                              computed from shapes are constants. One plan per input shape signature (a backend that compiles static
+                                              code, IREE: no shape arithmetic and no values read back at run time) */
 #define SK_BACKEND_CONST_PARAMS 1u         /* compile() may bake the values of read-only captured tensors into the plan: plans are then shared
                                               only by programs that capture the same memory, and the plan holds those tensors */
 

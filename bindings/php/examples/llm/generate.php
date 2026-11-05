@@ -15,12 +15,12 @@ use Skein\Graph;
 use function Skein\{arange, cast, equal, flip, max, reshape, slice, sub, where};
 
 $args = array_slice($argv, 1);
-$opts = ['tokens' => 50, 'chat' => false, 'providers' => 'cpu', 'ids' => false, 'backend' => null, 'threads' => null, 'cache' => 'shared', 'device' => 'cpu', 'graph' => false, 'target' => null, 'devices' => null, 'placement' => null];
+$opts = ['tokens' => 50, 'chat' => false, 'providers' => 'cpu', 'ids' => false, 'backend' => null, 'threads' => null, 'cache' => 'shared', 'device' => 'cpu', 'graph' => false, 'fixed' => false, 'target' => null, 'devices' => null, 'placement' => null];
 $pos = [];
 foreach ($args as $a) {
     if (preg_match('/^--(tokens|providers|backend|threads|cache|device|target|devices|placement)=(.*)$/s', $a, $m)) {
         $opts[$m[1]] = $m[2];
-    } elseif ($a === '--chat' || $a === '--ids' || $a === '--graph') {
+    } elseif ($a === '--chat' || $a === '--ids' || $a === '--graph' || $a === '--fixed') {
         $opts[substr($a, 2)] = true;
     } else {
         $pos[] = $a;
@@ -93,7 +93,11 @@ $kvBytes = $kvType->byteSize();
 $empty = (new Buffer(\max(4, $kvBytes * $heads * $cap * $headDim)))->view($kvType, [1, $heads, $cap, $headDim]);
 $nextOut = (new Buffer(4))->view(DType::Int32, []);
 // --device=cuda: the cache (and the token) live in GPU memory between the steps; only the next token id is read back
-$device = $opts['device'] === 'cuda' ? new Skein\onnx\CudaDevice(0) : null;
+$device = match (true) {
+    $opts['device'] === 'cuda' => new Skein\onnx\CudaDevice(0),
+    str_starts_with($opts['device'], 'iree-') => new Skein\iree\Device($opts['device']),   // --device=iree-cuda:0, iree-vulkan:0: the cache stays in that device's memory
+    default => null,
+};
 if ($device && !$shared) {
     fwrite(STDERR, "--device=cuda needs --cache=shared\n");
     exit(2);
@@ -110,6 +114,16 @@ for ($l = 0; $l < $layers; $l++) {
 }
 // --graph (with --device=cuda): ONNX Runtime captures the step once and replays it. That needs the same device addresses and shapes at every step: the cache and these three fixed tensors, written
 // in place before each step; the attention mask has the final length with ones for the tokens so far, and the prompt goes through one token at a time
+// --fixed (implied by --graph and by the iree backend): every step has the same shapes (one token, the attention mask at its final length), so a backend that
+// compiles for static shapes (iree) compiles one module for the whole generation
+$fixed = $opts['graph'] || $opts['fixed'] || $opts['backend'] === 'iree';
+if ($fixed && !$shared) {
+    fwrite(STDERR, "fixed shapes need --cache=shared\n");
+    exit(2);
+}
+if ($fixed) {
+    $mask = array_fill(0, $cap, 0);
+}
 if ($opts['graph']) {
     if (!$device) {
         fwrite(STDERR, "--graph needs --device=cuda\n");
@@ -128,14 +142,18 @@ $t0 = microtime(true);
 $first = null;
 for ($i = 0; $i < (int)$opts['tokens']; $i++) {
     $n = count($feed);
-    if ($opts['graph']) {
+    if ($fixed) {
         foreach ($feed as $f) {
             $mask[$total] = 1;
-            Skein\onnx\copy_into($gIds, ints([$f]));
-            Skein\onnx\copy_into($gPos, ints([$total]));
-            Skein\onnx\copy_into($gMask, ints($mask));
-            $step->computeInto(['next' => $nextOut] + array_combine(array_map(fn($k) => 'present.' . substr($k, 16), array_keys($past)), $past),
-                ['input_ids' => $gIds, 'attention_mask' => $gMask, 'position_ids' => $gPos] + $past);
+            if ($opts['graph']) {   // CUDA graph replay: the same device addresses at every step
+                Skein\onnx\copy_into($gIds, ints([$f]));
+                Skein\onnx\copy_into($gPos, ints([$total]));
+                Skein\onnx\copy_into($gMask, ints($mask));
+                $fin = ['input_ids' => $gIds, 'attention_mask' => $gMask, 'position_ids' => $gPos];
+            } else {
+                $fin = ['input_ids' => ints([$f]), 'attention_mask' => ints($mask), 'position_ids' => ints([$total])];
+            }
+            $step->computeInto(['next' => $nextOut] + array_combine(array_map(fn($k) => 'present.' . substr($k, 16), array_keys($past)), $past), $fin + $past);
             $total++;
         }
         $next = (int)$nextOut->to(Buffers\CpuDevice::get())->value;

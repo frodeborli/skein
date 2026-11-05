@@ -482,9 +482,11 @@ static void tensor_identity(std::string &k, const DLManagedTensorVersioned *m)
 	k.push_back((m->flags & DLPACK_FLAG_BITMASK_READ_ONLY) ? 1 : 0);
 }
 
-static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec *be, const std::string &opt_key, const std::vector<std::string> &options)
+static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec *be, const std::string &opt_key, const std::vector<std::string> &options,
+	std::shared_ptr<Prog> sprog = nullptr, const std::string &spec_key = "")
 {
-	std::string key = b->key;
+	std::string key = b->key + spec_key;
+	std::shared_ptr<Prog> prog = sprog ? sprog : b->prog;  
 	std::shared_ptr<Compiled> c;
 	char why[300];
 
@@ -494,15 +496,15 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 	key.append(opt_key);
 	if (be->b.flags & SK_BACKEND_CONST_PARAMS) {   /* the plan holds the values of these very tensors */
 		key.push_back(0);
-		for (const DLManagedTensorVersioned *t : b->prog->params) tensor_identity(key, t);
+		for (const DLManagedTensorVersioned *t : prog->params) tensor_identity(key, t);
 	}
 	{
 		std::lock_guard<std::mutex> g(ctx->plans->mu);
 		auto it = ctx->plans->m.find(key);
 		if (it != ctx->plans->m.end()) return it->second;
 	}
-	if (!supports(be, &b->prog->p, why, sizeof why)) {
-		for (const sk_step &s : b->prog->steps) {
+	if (!supports(be, &prog->p, why, sizeof why)) {
+		for (const sk_step &s : prog->steps) {
 			if (s.kind == SK_STEP_OP && s.op == SKOP_EXTERNAL) {
 				fail(SK_E_VALUE, "Backend '%s' cannot run this graph: it contains '%s', an external node that only the backends it names can run", be->name.c_str(), s.name);
 				return nullptr;
@@ -519,17 +521,17 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 
 		for (const std::string &o : options) opts.push_back(o.c_str());
 		if (be->b.flags & SK_BACKEND_CONST_PARAMS) {   /* only a backend that may bake them sees the captured tensors */
-			b->prog->p.params = b->prog->params.data();
-			b->prog->p.param_paths = b->prog->param_paths.data();
-			b->prog->p.param_offsets = b->prog->param_offsets.data();
+			prog->p.params = prog->params.data();
+			prog->p.param_paths = prog->param_paths.data();
+			prog->p.param_offsets = prog->param_offsets.data();
 		}
 		clear_error();
 		auto tc = std::chrono::steady_clock::now();
-		st = be->b.compile(be->b.state, &b->prog->p, opts.data(), opts.size(), &plan);
-		if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] libskein: compile of %u steps by %s %.2f s\n", b->prog->p.nsteps, be->name.c_str(), std::chrono::duration<double>(std::chrono::steady_clock::now() - tc).count());
-		b->prog->p.params = nullptr;
-		b->prog->p.param_paths = nullptr;
-		b->prog->p.param_offsets = nullptr;
+		st = be->b.compile(be->b.state, &prog->p, opts.data(), opts.size(), &plan);
+		if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] libskein: compile of %u steps by %s %.2f s\n", prog->p.nsteps, be->name.c_str(), std::chrono::duration<double>(std::chrono::steady_clock::now() - tc).count());
+		prog->p.params = nullptr;
+		prog->p.param_paths = nullptr;
+		prog->p.param_offsets = nullptr;
 		if (st != SK_OK || !plan) {
 			if (last_status() == SK_OK) fail(st != SK_OK ? st : SK_E_BACKEND, "Backend '%s' could not compile the graph", be->name.c_str());
 			return nullptr;
@@ -537,7 +539,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		c = std::make_shared<Compiled>();
 		c->be = be;
 		c->plan = plan;
-		c->prog = b->prog;
+		c->prog = prog;
 		if (be->b.flags & SK_BACKEND_CONST_PARAMS) for (sk_expr *e : b->params) c->held.push_back(retain(e));
 	}
 	{
@@ -641,6 +643,61 @@ static bool composites_run_whole(sk_graph *g, Bound *b)
 	return true;
 }
 
+/* the plan of b's program specialised to the shapes of rp's inputs (and the scalars that shape values were computed from), or b's own plan when
+ * nothing about the program changes with them */
+static std::shared_ptr<Compiled> specialised(sk_graph *g, Bound *b, BackendRec *be, RunPrep &rp)
+{
+	const sk_program *p = &b->prog->p;
+	std::vector<int64_t> dims;
+	std::vector<std::vector<int64_t>> ivs;
+	std::vector<bool> sread;
+
+	propagate(p, rp.params.empty() ? nullptr : rp.params.data(), b->scalars.empty() ? nullptr : b->scalars.data(),
+		[&](const sk_step &s, int a) -> int64_t { const DLManagedTensorVersioned *t = rp.ins[s.index]; return t && a < t->dl_tensor.ndim ? t->dl_tensor.shape[a] : -1; },
+		dims, &ivs, &sread);
+	bool changed = false;
+	for (uint32_t i = 0; i < p->nsteps && !changed; i++) {
+		const sk_step &s = p->steps[i];
+		if (!ivs[i].empty()) changed = true;
+		for (int a = 0; a < s.ndim && a < SK_MAX_NDIM && !changed; a++) if (s.dims[a] < 0 && dims[(size_t)i * SK_MAX_NDIM + a] >= 0) changed = true;
+	}
+	if (!changed) return b->compiled;
+	std::string sig = "\x01shapes";
+	for (const DLManagedTensorVersioned *t : rp.ins) {
+		char buf[32];
+		snprintf(buf, sizeof buf, ";%d:", t->dl_tensor.ndim);
+		sig += buf;
+		for (int a = 0; a < t->dl_tensor.ndim; a++) { snprintf(buf, sizeof buf, "%" PRId64 ",", t->dl_tensor.shape[a]); sig += buf; }
+	}
+	for (size_t k = 0; k < sread.size(); k++) if (sread[k]) { char buf[48]; snprintf(buf, sizeof buf, ";s%zu=%" PRId64, k, b->scalars[k].i); sig += buf; }
+	auto it = b->spec.find(sig);
+	if (it != b->spec.end()) return it->second;
+	/* a program whose steps say the known dimensions and shape values; everything else is still the base's storage */
+	auto sp = std::make_shared<Prog>();
+	sp->base = b->prog;
+	sp->p = *p;
+	sp->steps.assign(p->steps, p->steps + p->nsteps);
+	sp->dims = dims;
+	sp->spec_ivs = ivs;
+	sp->params = b->prog->params;
+	sp->param_paths = b->prog->param_paths;
+	sp->param_offsets = b->prog->param_offsets;
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		sk_step &s = sp->steps[i];
+		if (s.ndim > 0) {
+			int64_t *d = &sp->dims[(size_t)i * SK_MAX_NDIM];
+			for (int a = 0; a < s.ndim && a < SK_MAX_NDIM; a++) if (d[a] < 0) d[a] = s.dims[a];
+			s.dims = d;
+		}
+		if (!sp->spec_ivs[i].empty()) { s.iv = sp->spec_ivs[i].data(); s.niv = (uint32_t)sp->spec_ivs[i].size(); }
+	}
+	sp->p.steps = sp->steps.data();
+	std::vector<std::string> opts = g->options;
+	std::shared_ptr<Compiled> c = plan_for(g->ctx, b, be, g->opt_key, opts, sp, sig);
+	if (c) b->spec[sig] = c;
+	return c;
+}
+
 static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings, size_t nb, RunPrep &rp)
 {
 	sk_context *ctx = g->ctx;
@@ -688,6 +745,11 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 	}
 	rp.b = b;
 	rp.c = b->compiled;
+	if ((be->b.flags & SK_BACKEND_STATIC_SHAPES) || getenv("SKEIN_SPECIALIZE_ALL")) {   /* the program specialised to these input shapes, compiled once per shape signature (the variable: to test the specialisation on any backend) */
+		std::shared_ptr<Compiled> c = specialised(g, b, be, rp);
+		if (!c) return last_status();
+		rp.c = c;
+	}
 	return SK_OK;
 }
 

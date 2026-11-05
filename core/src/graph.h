@@ -4,6 +4,8 @@
 
 #include "core.h"
 #include <set>
+#include <map>
+#include <functional>
 
 namespace sk {
 
@@ -21,6 +23,8 @@ struct Prog {
 	std::vector<const DLManagedTensorVersioned *> params;
 	std::vector<const char *> param_paths;
 	std::vector<uint64_t> param_offsets;
+	std::shared_ptr<Prog> base;                /* a program specialised to input shapes: the one whose storage its steps still point into */
+	std::vector<std::vector<int64_t>> spec_ivs;
 };
 
 struct Compiled {
@@ -53,8 +57,14 @@ struct Bound {
 	std::atomic<uint64_t> avg_ns{0};
 	std::atomic<uint32_t> nruns{0};
 	std::unique_ptr<Bound> expanded, expanded_u;
+	std::map<std::string, std::shared_ptr<Compiled>> spec;   /* SK_BACKEND_STATIC_SHAPES: per input shape signature */
 	~Bound();
 };
+
+/* specialize.cpp: the dimensions of every step (nsteps x SK_MAX_NDIM, -1 unknown) from input_dim (a step and an axis: its size, or -1),
+ * and per step the operand codes rewritten to known shape values (empty: unchanged); scalars_read: the scalars the values came from */
+void propagate(const sk_program *p, const DLManagedTensorVersioned *const *params, const sk_scalar *scalars, const std::function<int64_t(const sk_step &, int)> &input_dim,
+	std::vector<int64_t> &out, std::vector<std::vector<int64_t>> *out_iv = nullptr, std::vector<bool> *scalars_read = nullptr);
 
 /* the program of these roots; NULL after fail() */
 Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges);
