@@ -33,8 +33,7 @@ static void expr_free(zend_object *o)
 	ps_expr *x = ps_expr_from(o);
 
 	if (x->e) {
-		zval *z = zend_hash_index_find(&PSG(objs), PKEY(x->e));
-		if (z && Z_PTR_P(z) == o) zend_hash_index_del(&PSG(objs), PKEY(x->e));
+		if (sk_expr_binding_data(x->e) == o) sk_expr_set_binding_data(x->e, NULL);
 		sk_expr_release(x->e);
 	}
 	if (x->g) sk_graph_release(x->g);
@@ -50,24 +49,24 @@ static int op_index(const sk_expr *e)
 	return -1;
 }
 
-zend_object *ps_expr_object(sk_expr *e)
+zend_object *ps_expr_object_as(sk_expr *e, int op)
 {
-	zval *z = zend_hash_index_find(&PSG(objs), PKEY(e));
-	zend_object *o;
+	zend_object *o = sk_expr_binding_data(e);
 	ps_expr *x;
 
-	if (z) {
-		o = Z_PTR_P(z);
+	if (o) {
 		GC_ADDREF(o);
 		return o;
 	}
-	o = expr_create(op_index(e) == PS_OP_Input ? ps_ce_input : ps_ce_expression);
+	o = expr_create((op >= 0 ? op : op_index(e)) == PS_OP_Input ? ps_ce_input : ps_ce_expression);
 	x = ps_expr_from(o);
 	x->e = e;
 	sk_expr_retain(e);
-	zend_hash_index_add_new_ptr(&PSG(objs), PKEY(e), o);
+	sk_expr_set_binding_data(e, o);
 	return o;
 }
+
+zend_object *ps_expr_object(sk_expr *e) { return ps_expr_object_as(e, -1); }
 
 void ps_expr_to_zval(sk_expr *e, zval *rv)
 {
@@ -570,7 +569,7 @@ PHP_METHOD(Skein_Input, __construct)
 	}
 	if (sk_input(ps_ctx(), ZSTR_VAL(name), dt ? (sk_dtype)buffers_dtype_from_object(dt) : SK_DTYPE_UNKNOWN, ndim, dims, &e) != SK_OK) { ps_throw(); RETURN_THROWS(); }
 	x->e = e;
-	zend_hash_index_add_new_ptr(&PSG(objs), PKEY(e), Z_OBJ_P(ZEND_THIS));
+	sk_expr_set_binding_data(e, Z_OBJ_P(ZEND_THIS));
 }
 
 /* ---- registration ---- */

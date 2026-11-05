@@ -110,7 +110,7 @@ Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim
 		} else {
 			for (uint32_t j = 0; j < x->n; j++) slot_lists[oi].push_back(expr_slot[d.index(x->in[j])]);
 			s.kind = SK_STEP_OP;
-			iv_lists[oi] = x->iv;
+			iv_lists[oi].assign(x->iv.begin(), x->iv.end());
 			s.fv = x->fv;
 			if (x->op == SKOP_EXTERNAL) {
 				s.name = x->ext->name.c_str();
@@ -407,7 +407,7 @@ static bool backend_runs(const std::string &explicit_name, const sk_program *p)
 	return false;
 }
 
-static BackendRec *select_backend(sk_context *ctx, const std::string &explicit_name, const std::vector<const DLManagedTensorVersioned *> &tensors, const sk_program *p)
+static BackendRec *select_backend(sk_context *ctx, const std::string &explicit_name, const std::vector<const DLManagedTensorVersioned *> &params, const std::vector<const DLManagedTensorVersioned *> &ins, const sk_program *p)
 {
 	const DLDevice *dev = nullptr;
 	std::string devname = "cpu", deflt;
@@ -417,8 +417,8 @@ static BackendRec *select_backend(sk_context *ctx, const std::string &explicit_n
 		if (!r) fail(SK_E_VALUE, "Unknown backend '%s'", explicit_name.c_str());
 		return r;
 	}
-	for (const DLManagedTensorVersioned *t : tensors) {
-		const DLDevice &d = t->dl_tensor.device;
+	for (size_t q = 0; q < params.size() + ins.size(); q++) {
+		const DLDevice &d = (q < params.size() ? params[q] : ins[q - params.size()])->dl_tensor.device;
 
 		if (device_is_host(d)) continue;
 		if (dev && (dev->device_type != d.device_type || dev->device_id != d.device_id)) {
@@ -626,7 +626,6 @@ static Bound *expand_bound(sk_context *ctx, Bound *b, int mode)
 static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings, size_t nb, RunPrep &rp)
 {
 	sk_context *ctx = g->ctx;
-	std::vector<const DLManagedTensorVersioned *> all;
 	BackendRec *be;
 
 	if (b->has_unnamed) {   /* composites that no backend runs as one kernel: their decompositions, whichever backend computes */
@@ -653,9 +652,7 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 	if (nb > b->names.size() && !check_unknown(b, bindings, nb, &g->in_names)) return last_status();
 	rp.params.clear();
 	for (sk_expr *p : b->params) rp.params.push_back(p->tensor);
-	all = rp.params;
-	all.insert(all.end(), rp.ins.begin(), rp.ins.end());
-	if (!(be = select_backend(ctx, g->backend, all, &b->prog->p))) return last_status();
+	if (!(be = select_backend(ctx, g->backend, rp.params, rp.ins, &b->prog->p))) return last_status();
 	if (b->be != be || !b->compiled) {
 		std::shared_ptr<Compiled> c = plan_for(ctx, b, be, g->opt_key, g->options);
 
@@ -683,7 +680,7 @@ sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const s
 		if (!slot) { g->cache.erase(req); return last_status(); }
 	}
 	if (!check_dims(g, inputs, ninputs)) return last_status();
-	for (uint32_t i : req) rp.names.push_back(g->out_names[i]);
+	for (uint32_t i : req) rp.names.push_back(g->out_names[i].c_str());
 	return prepare_bound(g, slot.get(), inputs, ninputs, rp);
 }
 

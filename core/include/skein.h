@@ -281,6 +281,10 @@ SK_API sk_status sk_apply(sk_context *ctx, sk_op_id op, const sk_value *operands
 
 SK_API void sk_expr_retain(sk_expr *e);
 SK_API void sk_expr_release(sk_expr *e);
+/* One pointer a binding may keep in each expression (e.g. its own object for the node, so that identity is kept without a lookup
+ * table). libskein never touches it; it is not part of the structure. NULL until set. */
+SK_API void sk_expr_set_binding_data(sk_expr *e, void *data);
+SK_API void *sk_expr_binding_data(const sk_expr *e);
 
 typedef struct sk_expr_info {
 	sk_op_id op;                          /* includes the pseudo-ops "input", "constant" (a scalar), "tensor" (sk_constant), "dim",

@@ -89,6 +89,33 @@ struct Ext {
 
 } // namespace sk
 
+namespace sk {
+/* a vector with room for N elements inside the object: nodes and operand lists are made by the hundred thousand */
+template <typename T, size_t N> struct SmallVec {
+	T inl[N];
+	T *p = inl;
+	size_t n = 0, cap = N;
+	SmallVec() = default;
+	SmallVec(const SmallVec &) = delete;
+	SmallVec &operator=(const SmallVec &) = delete;
+	~SmallVec() { if (p != inl) delete[] p; }
+	void reserve(size_t c) { if (c <= cap) return; T *q = new T[c]; for (size_t i = 0; i < n; i++) q[i] = p[i]; if (p != inl) delete[] p; p = q; cap = c; }
+	void push_back(const T &v) { if (n == cap) reserve(cap * 2); p[n++] = v; }
+	void assign(const T *a, const T *b) { n = 0; reserve((size_t)(b - a)); for (; a < b; a++) p[n++] = *a; }
+	T *data() { return p; }
+	const T *data() const { return p; }
+	size_t size() const { return n; }
+	bool empty() const { return n == 0; }
+	T &operator[](size_t i) { return p[i]; }
+	const T &operator[](size_t i) const { return p[i]; }
+	T *begin() { return p; }
+	T *end() { return p + n; }
+	const T *begin() const { return p; }
+	const T *end() const { return p + n; }
+	T &back() { return p[n - 1]; }
+};
+}
+
 /* ---- an expression ---- */
 
 struct sk_expr {
@@ -96,8 +123,9 @@ struct sk_expr {
 	int op = SKOP_CONSTANT;
 	sk::Type t;
 	uint32_t n = 0;
-	sk_expr **in = nullptr;          /* operands, owned references */
-	std::vector<int64_t> iv;
+	sk_expr **in = nullptr;          /* operands, owned references (in_inline for up to 4) */
+	sk_expr *in_inline[4];
+	sk::SmallVec<int64_t, 6> iv;
 	double fv = 0;
 	char *name = nullptr;            /* inputs */
 	char **dim_names = nullptr;      /* inputs: t.ndim entries, NULL for an unnamed dimension; or NULL */
@@ -105,9 +133,10 @@ struct sk_expr {
 	DLManagedTensorVersioned *tensor = nullptr;   /* OP_TENSOR: owned */
 	char *origin_path = nullptr; uint64_t origin_off = 0;
 	sk_context *ctx = nullptr;
-	/* introspection, built on first use (under the context's lock) */
-	sk::AttrList *info_attrs = nullptr;
-	sk_dim *info_dims = nullptr;
+	void *binding = nullptr;         /* sk_expr_set_binding_data() */
+	/* introspection, built on first use */
+	std::atomic<sk::AttrList *> info_attrs{nullptr};
+	std::atomic<sk_dim *> info_dims{nullptr};
 };
 
 namespace sk {

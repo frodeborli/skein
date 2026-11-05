@@ -53,7 +53,6 @@ static inline bool ps_is_expr(const zend_object *o) { return o && instanceof_fun
 ZEND_BEGIN_MODULE_GLOBALS(skein)
 	sk_context *ctx;
 	sk_op_id ops[PS_OP_ALL];
-	HashTable objs;                   /* sk_expr * -> its PHP object (not counted) */
 	HashTable leaves;                 /* Tensor object -> the sk_expr that captures it (not counted) */
 	zend_string *ini_backend;
 	zval waiter;
@@ -78,6 +77,7 @@ void ps_expr_minit(void);
 /* the PHP value of an expression: the same object for the same node while it lives; a captured tensor gives its Tensor (new reference in rv) */
 void ps_expr_to_zval(sk_expr *e, zval *rv);
 zend_object *ps_expr_object(sk_expr *e);   /* new reference; e is borrowed */
+zend_object *ps_expr_object_as(sk_expr *e, int op);   /* the same, the op (PS_OP_*) known: no lookup */
 
 /* tensor.c */
 /* an operand from a PHP value: a Tensor or Expression (an sk_expr reference in *out, kind 0) or a scalar (kind 1 bool, 2 int, 3 float) */

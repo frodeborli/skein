@@ -472,7 +472,9 @@ static cx ckern(int op, cx a, cx b)
 
 static bool infer_or_throw(int op, const int64_t *iv, uint32_t niv, int adt, rv **ops, uint32_t n, Type *out)
 {
-	Type ts[64];
+	Type small[4];
+	std::vector<Type> big(n > 4 ? n : 0);
+	Type *ts = n > 4 ? big.data() : small;
 	Err e;
 
 	for (uint32_t i = 0; i < n; i++) rv_type(ops[i], &ts[i]);
@@ -1178,7 +1180,8 @@ bad:
 
 static rv *do_concat(const sk_step *s, rv **ops, uint32_t n)
 {
-	Type ts[64], out;
+	std::vector<Type> ts(n);
+	Type out;
 	rv *r, *own[64] = {0};
 	int64_t axis = s->iv[0], outer = 1, inner = 1, off = 0;
 	size_t es;
@@ -1186,7 +1189,7 @@ static rv *do_concat(const sk_step *s, rv **ops, uint32_t n)
 	bool ok = true;
 
 	for (uint32_t i = 0; i < n; i++) rv_type(ops[i], &ts[i]);
-	if (infer(SKOP_CONCAT, s->iv, s->niv, -1, ts, n, &out, &e) == false) { fail_err(e); return NULL; }
+	if (infer(SKOP_CONCAT, s->iv, s->niv, -1, ts.data(), n, &out, &e) == false) { fail_err(e); return NULL; }
 	r = rv_new(out.dtype, out.ndim, out.dims);
 	if (!r) return NULL;
 	es = wsz[r->cls];

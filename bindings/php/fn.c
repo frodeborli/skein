@@ -20,7 +20,7 @@ sk_expr *ps_apply1(int op, const ps_operand *ops, uint32_t n, const sk_attr *att
 static void release_ops(ps_operand *ops, uint32_t n) { for (uint32_t i = 0; i < n; i++) ps_operand_release(&ops[i]); }
 
 /* the PHP object of a new expression (takes the reference) */
-#define RETURN_EXPR(r) do { sk_expr *_r = (r); if (!_r) RETURN_THROWS(); RETVAL_OBJ(ps_expr_object(_r)); sk_expr_release(_r); return; } while (0)
+#define RETURN_EXPR(r) do { sk_expr *_r = (r); if (!_r) RETURN_THROWS(); RETVAL_OBJ(ps_expr_object_as(_r, PS_OP_Add)); sk_expr_release(_r); return; } while (0)   /* any op but Input */
 
 static sk_attr a_int(const char *name, int64_t v) { sk_attr a; memset(&a, 0, sizeof a); a.name = name; a.kind = SK_ATTR_INT; a.u.i = v; return a; }
 static sk_attr a_bool(const char *name, bool v) { sk_attr a; memset(&a, 0, sizeof a); a.name = name; a.kind = SK_ATTR_BOOL; a.u.b = v; return a; }
@@ -784,7 +784,7 @@ zend_result ps_operator_handler(uint8_t opcode, zval *result, zval *op1, zval *o
 	}
 	release_ops(o, 2);
 	if (!r) return FAILURE;   /* the exception is pending */
-	ZVAL_OBJ(result, ps_expr_object(r));
+	ZVAL_OBJ(result, ps_expr_object_as(r, PS_OP_Add));
 	sk_expr_release(r);
 	return SUCCESS;
 }

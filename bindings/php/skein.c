@@ -33,7 +33,6 @@ static PHP_GINIT_FUNCTION(skein)
 	ZEND_TSRMLS_CACHE_UPDATE();
 #endif
 	memset(skein_globals, 0, sizeof(*skein_globals));
-	zend_hash_init(&skein_globals->objs, 64, NULL, ptr_dtor_none, 1);
 	zend_hash_init(&skein_globals->leaves, 64, NULL, ptr_dtor_none, 1);
 	ZVAL_UNDEF(&skein_globals->waiter);
 }
@@ -42,7 +41,6 @@ static PHP_GSHUTDOWN_FUNCTION(skein)
 {
 	if (skein_globals->ctx) sk_context_release(skein_globals->ctx);
 	skein_globals->ctx = NULL;
-	zend_hash_destroy(&skein_globals->objs);
 	zend_hash_destroy(&skein_globals->leaves);
 }
 

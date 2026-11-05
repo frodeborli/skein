@@ -18,7 +18,7 @@ sk_expr *expr_new(sk_context *ctx, int op, const Type &t, sk_expr **operands, ui
 	x->t = t;
 	x->n = n;
 	if (n) {
-		x->in = new sk_expr *[n];
+		x->in = n <= 4 ? x->in_inline : new sk_expr *[n];
 		memcpy(x->in, operands, n * sizeof(sk_expr *));
 	}
 	if (niv) x->iv.assign(iv, iv + niv);
@@ -67,7 +67,7 @@ sk_expr *tensor_new(sk_context *ctx, DLManagedTensorVersioned *m)
 
 static void destroy(sk_expr *x)
 {
-	delete[] x->in;
+	if (x->in != x->in_inline) delete[] x->in;
 	free(x->name);
 	if (x->dim_names) {
 		for (int i = 0; i < x->t.ndim; i++) free(x->dim_names[i]);
@@ -75,8 +75,8 @@ static void destroy(sk_expr *x)
 	}
 	if (x->tensor && x->tensor->deleter) x->tensor->deleter(x->tensor);
 	free(x->origin_path);
-	delete x->info_attrs;
-	delete[] x->info_dims;
+	delete x->info_attrs.load();
+	delete[] x->info_dims.load();
 	delete x;
 }
 
@@ -84,12 +84,13 @@ static void destroy(sk_expr *x)
 void release(sk_expr *e)
 {
 	if (!e || e->rc.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
-	std::vector<sk_expr *> stack{e};
+	SmallVec<sk_expr *, 32> stack;
 
+	stack.push_back(e);
 	while (!stack.empty()) {
 		sk_expr *x = stack.back();
 
-		stack.pop_back();
+		stack.n--;
 		for (uint32_t i = 0; i < x->n; i++) {
 			if (x->in[i]->rc.fetch_sub(1, std::memory_order_acq_rel) == 1) stack.push_back(x->in[i]);
 		}
@@ -106,7 +107,9 @@ int scalar_info(const Operand &o, int64_t *i, double *d)
 
 sk_expr *build(sk_context *ctx, int op, const Operand *ops, uint32_t n, const int64_t *iv, uint32_t niv, double fv, int adt)
 {
-	Type ts[64], out;
+	Type tsbuf[4], out;
+	std::unique_ptr<Type[]> big;
+	Type *ts = tsbuf;
 	sk_expr *res[64];
 	int kinds[64];
 	int64_t vi[64];
@@ -115,6 +118,7 @@ sk_expr *build(sk_context *ctx, int op, const Operand *ops, uint32_t n, const in
 	Err err;
 
 	if (n > 64) { fail(SK_E_VALUE, "Too many operands"); return nullptr; }
+	if (n > 4) { big.reset(new Type[n]); ts = big.get(); }
 	if (op >= SKOP_ADD && op <= SKOP_BITWISE_RIGHT_SHIFT) { lo = 0; hi = 2; }
 	else if (op == SKOP_WHERE) { lo = 1; hi = 3; }
 	else if (op == SKOP_CONCAT) { lo = 0; hi = (int)n; }
@@ -161,8 +165,8 @@ struct Args {
 	sk_context *ctx;
 	const sk_attr *attrs;
 	size_t nattrs;
-	std::vector<Operand> ops;
-	std::vector<sk_expr *> made;      /* nodes made here for tensor operands (their tensors go back to the caller on failure) */
+	SmallVec<Operand, 8> ops;
+	SmallVec<sk_expr *, 4> made;      /* nodes made here for tensor operands (their tensors go back to the caller on failure) */
 
 	const sk_attr *get(const char *name) const
 	{
@@ -293,23 +297,23 @@ bool scalar_for_dtype(int kind, int64_t vi, int dt, const char *fn)
 	return true;
 }
 
-sk_expr *leaf(sk_context *ctx, int op, std::vector<Operand> &ops, const int64_t *iv, uint32_t niv, double fv, int dtype, int ndim, const int64_t *dims)
+sk_expr *leaf(sk_context *ctx, int op, const Operand *ops, size_t nops, const int64_t *iv, uint32_t niv, double fv, int dtype, int ndim, const int64_t *dims)
 {
 	Type t;
-	std::vector<sk_expr *> in;
+	sk_expr *in[64];
 
 	t.dtype = dtype;
 	t.ndim = ndim;
 	for (int i = 0; i < ndim; i++) t.dims[i] = dims[i] < 0 ? -1 : dims[i];
-	for (Operand &o : ops) in.push_back(retain(o.e));
-	return expr_new(ctx, op, t, in.data(), (uint32_t)in.size(), iv, niv, fv);
+	for (size_t i = 0; i < nops && i < 64; i++) in[i] = retain(ops[i].e);
+	return expr_new(ctx, op, t, in, (uint32_t)nops, iv, niv, fv);
 }
 
 sk_status apply(Args &A, int op, sk_expr **out, size_t nout)
 {
 	const char *fn = op < OP_REGISTRY_COUNT ? op_names[op] : "?";
 	std::vector<int64_t> iv;
-	std::vector<Operand> &ops = A.ops;
+	SmallVec<Operand, 8> &ops = A.ops;
 	uint32_t n = (uint32_t)ops.size();
 	bool present;
 	sk_expr *r = nullptr;
@@ -536,7 +540,6 @@ sk_status apply(Args &A, int op, sk_expr **out, size_t nout)
 		int64_t vi;
 		double vd;
 		int kind, dtype;
-		std::vector<Operand> none;
 
 		if (!need(0, 0) || !A.get_shape("shape", iv, false, fn)) return last_status();
 		kind = A.get_scalar("value", &vi, &vd);
@@ -545,13 +548,14 @@ sk_status apply(Args &A, int op, sk_expr **out, size_t nout)
 		if (!scalar_for_dtype(kind, vi, dtype, fn)) return last_status();
 		size_t nd = iv.size();
 		iv.push_back(vi);
-		r = leaf(A.ctx, SKOP_FULL, ops, iv.data(), (uint32_t)iv.size(), vd, dtype, (int)nd, iv.data());
+		r = leaf(A.ctx, SKOP_FULL, ops.data(), ops.size(), iv.data(), (uint32_t)iv.size(), vd, dtype, (int)nd, iv.data());
 		break;
 	}
 	case SKOP_ARANGE: {
 		const sk_attr *dta = A.get("dtype");
 		const Operand *v[3] = { nullptr, nullptr, nullptr };
-		std::vector<Operand> dyn;
+		Operand dyn[3];
+		size_t ndyn = 0;
 		double d[3];
 		int64_t l[3], len, dims[1];
 		uint32_t mask = 0;
@@ -570,7 +574,7 @@ sk_status apply(Args &A, int op, sk_expr **out, size_t nout)
 				const sk_expr *e = v[k]->e;
 				if (e->t.ndim != 0 || (e->t.dtype >= 0 && !is_int(e->t.dtype))) return fail(SK_E_TYPE, "arange(): a dynamic bound must be a 0-d integer tensor");
 				mask |= 1u << k;
-				dyn.push_back(*v[k]);
+				dyn[ndyn++] = *v[k];
 				l[k] = 0; d[k] = 0;
 			}
 		}
@@ -602,7 +606,7 @@ sk_status apply(Args &A, int op, sk_expr **out, size_t nout)
 		iv[4] = len;
 		iv[5] = mask;
 		dims[0] = len;
-		r = leaf(A.ctx, SKOP_ARANGE, dyn, iv.data(), 6, 0, dtype, 1, dims);
+		r = leaf(A.ctx, SKOP_ARANGE, dyn, ndyn, iv.data(), 6, 0, dtype, 1, dims);
 		break;
 	}
 	case SKOP_DIM: {
@@ -770,6 +774,8 @@ SK_API sk_status sk_external(sk_context *ctx, const sk_external_def *def, const 
 }
 
 SK_API void sk_expr_retain(sk_expr *e) { if (e) retain(e); }
+SK_API void sk_expr_set_binding_data(sk_expr *e, void *data) { e->binding = data; }
+SK_API void *sk_expr_binding_data(const sk_expr *e) { return e->binding; }
 SK_API void sk_expr_release(sk_expr *e) { release(e); }
 
 SK_API sk_status sk_expr_dim(const sk_expr *e, int32_t axis, sk_expr **out)
@@ -900,7 +906,39 @@ AttrList *make_attrs(const sk_expr *x)
 	return l;
 }
 
-std::mutex info_mu;
+size_t attr_count(const sk_expr *x)
+{
+	switch (x->op) {
+	case SKOP_SLICE: return 4;
+	case SKOP_TOPK_VALUES: case SKOP_TOPK_INDICES: case SKOP_ARANGE: return 3;
+	case SKOP_PAD: case SKOP_FULL: return 2;
+	case SKOP_SUM: case SKOP_MAX: case SKOP_PROD: return x->iv[1] ? 1 : 2;
+	case SKOP_RESHAPE: case SKOP_BROADCAST_TO: case SKOP_PERMUTE_DIMS: case SKOP_FLIP: case SKOP_UPDATE_SLICE: case SKOP_TAKE: case SKOP_DIM:
+	case SKOP_SCATTER_ADD: case SKOP_CONCAT: case SKOP_CAST: case SKOP_CONSTANT: case SKOP_EXTERNAL_OUTPUT: return 1;
+	case SKOP_EXTERNAL: return x->ext->attrs.v.size();
+	}
+	return 0;
+}
+
+/* built on first use; two threads may race to build it: one wins, the other's copy is dropped */
+template <typename T> T *lazy(std::atomic<T *> &slot, T *(*make)(const sk_expr *), void (*drop)(T *), const sk_expr *x)
+{
+	T *cur = slot.load(std::memory_order_acquire);
+	if (cur) return cur;
+	T *made = make(x);
+	if (slot.compare_exchange_strong(cur, made, std::memory_order_acq_rel)) return made;
+	drop(made);
+	return cur;
+}
+
+sk_dim *make_dims(const sk_expr *x)
+{
+	sk_dim *d = new sk_dim[x->t.ndim];
+	for (int i = 0; i < x->t.ndim; i++) { d[i].value = x->t.dims[i]; d[i].symbol = nullptr; d[i].name = x->dim_names ? x->dim_names[i] : nullptr; }
+	return d;
+}
+void drop_dims(sk_dim *d) { delete[] d; }
+void drop_attrs(AttrList *l) { delete l; }
 
 } // namespace
 
@@ -911,23 +949,15 @@ SK_API sk_status sk_expr_get_info(const sk_expr *e, sk_expr_info *out)
 	sk_expr *x = const_cast<sk_expr *>(e);
 
 	if (!e || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_expr_get_info(): NULL argument");
-	{
-		std::lock_guard<std::mutex> g(info_mu);
-		if (!x->info_attrs) x->info_attrs = make_attrs(x);
-		if (!x->info_dims && x->t.ndim > 0) {
-			x->info_dims = new sk_dim[x->t.ndim];
-			for (int i = 0; i < x->t.ndim; i++) { x->info_dims[i].value = x->t.dims[i]; x->info_dims[i].symbol = nullptr; x->info_dims[i].name = x->dim_names ? x->dim_names[i] : nullptr; }
-		}
-	}
 	memset(out, 0, sizeof *out);
 	out->op = x->op;
 	out->op_name = op_names[x->op];
 	out->name = x->name ? x->name : x->ext ? x->ext->name.c_str() : nullptr;
 	out->dtype = (sk_dtype)x->t.dtype;
 	out->ndim = x->t.ndim;
-	out->dims = x->info_dims;
+	out->dims = x->t.ndim > 0 ? lazy<sk_dim>(x->info_dims, make_dims, drop_dims, x) : nullptr;
 	out->noperands = x->n;
-	out->nattrs = x->info_attrs->v.size();
+	out->nattrs = attr_count(x);
 	out->effect = SK_EFFECT_PURE;
 	out->structural_hash = 0;
 	if (x->ext) {
@@ -949,11 +979,12 @@ SK_API sk_status sk_expr_operand(const sk_expr *e, size_t index, sk_value *out)
 
 SK_API sk_status sk_expr_attr(const sk_expr *e, size_t index, sk_attr *out)
 {
-	sk_expr_info info;
+	AttrList *l;
 
-	if (sk_expr_get_info(e, &info) != SK_OK) return last_status();
-	if (index >= e->info_attrs->v.size()) return fail(SK_E_INVALID_ARGUMENT, "sk_expr_attr(): no attribute %zu", index);
-	*out = e->info_attrs->v[index];
+	if (!e || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_expr_attr(): NULL argument");
+	l = lazy<AttrList>(const_cast<sk_expr *>(e)->info_attrs, make_attrs, drop_attrs, e);
+	if (index >= l->v.size()) return fail(SK_E_INVALID_ARGUMENT, "sk_expr_attr(): no attribute %zu", index);
+	*out = l->v[index];
 	return SK_OK;
 }
 

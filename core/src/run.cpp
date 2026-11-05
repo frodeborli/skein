@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <sched.h>
 #include <unistd.h>
+#include <pthread.h>
 #ifdef __linux__
 #include <sys/eventfd.h>
 #endif
@@ -86,6 +87,16 @@ static bool chan_wait(sk_job *j, int64_t timeout_ns)
 	return r > 0;
 }
 
+/* getpid() is a system call: the pid is kept and renewed in a forked child */
+static pid_t cur_pid;
+static std::once_flag pid_once;
+static void pid_refresh() { cur_pid = getpid(); }
+static pid_t my_pid()
+{
+	std::call_once(pid_once, [] { cur_pid = getpid(); pthread_atfork(nullptr, nullptr, pid_refresh); });
+	return cur_pid;
+}
+
 static inline bool job_done(const sk_job *j) { return j->done.load(std::memory_order_acquire) != 0; }
 
 static void job_complete(sk_completion *c, sk_status status, const char *message)
@@ -121,7 +132,7 @@ static sk_status job_finish(sk_job *j)
 			const Alias &al = b->amap[i];
 			const DLManagedTensorVersioned *src;
 
-			snprintf(what, sizeof what, "output '%s'", i < j->rp.names.size() ? j->rp.names[i].c_str() : "result");
+			snprintf(what, sizeof what, "output '%s'", i < j->rp.names.size() ? j->rp.names[i] : "result");
 			if (al.kind == ALIAS_COMPUTED) {
 				if (j->into[i] == j->dst[al.idx]) continue;
 				src = j->dst[al.idx] ? j->dst[al.idx] : j->outs[al.idx];
@@ -129,6 +140,14 @@ static sk_status job_finish(sk_job *j)
 			if (src != j->into[i] && copy_any(j->ctx, j->into[i], src, what) != SK_OK) return last_status();
 		}
 		return SK_OK;
+	}
+	{
+		bool simple = b->amap.size() == nc;   /* the common case: every requested output computed, once */
+		for (size_t i = 0; simple && i < b->amap.size(); i++) if (b->amap[i].kind != ALIAS_COMPUTED || b->amap[i].idx != (int32_t)i) simple = false;
+		if (simple) {
+			for (uint32_t k = 0; k < nc; k++) { j->results.push_back(j->outs[k]); j->outs[k] = nullptr; }
+			return SK_OK;
+		}
 	}
 	{
 		std::vector<int> uses(nc, 0);
@@ -196,7 +215,7 @@ static void job_free(sk_job *j)
 	if (!j->results_taken) for (DLManagedTensorVersioned *r : j->results) if (r && r->deleter) r->deleter(r);
 	if (j->rfd >= 0) close(j->rfd);
 	if (!j->one_fd && j->wfd >= 0) close(j->wfd);
-	if (j->ctx && j->ctx->jobs) {
+	if (j->async && j->ctx && j->ctx->jobs) {
 		std::lock_guard<std::mutex> g(j->ctx->jobs->mu);
 		j->ctx->jobs->jobs.erase(j);
 	}
@@ -217,7 +236,7 @@ static void job_wait_done(sk_job *j)
 
 static void job_cancel(sk_job *j)
 {
-	if (j->async && !job_done(j) && !j->cancelled && j->rp.c->be->b.cancel && j->pid == getpid()) {
+	if (j->async && !job_done(j) && !j->cancelled && j->rp.c->be->b.cancel && j->pid == my_pid()) {
 		j->cancelled = true;
 		j->rp.c->be->b.cancel(j->rp.c->be->b.state, j->rp.c->plan, &j->done_c);
 	}
@@ -234,7 +253,7 @@ void jobs_quiesce(sk_context *ctx)
 		v.assign(ctx->jobs->jobs.begin(), ctx->jobs->jobs.end());
 	}
 	for (sk_job *j : v) job_cancel(j);
-	for (sk_job *j : v) if (j->pid == getpid()) job_wait_done(j);
+	for (sk_job *j : v) if (j->pid == my_pid()) job_wait_done(j);
 }
 
 void jobs_after_fork(sk_context *ctx)
@@ -273,7 +292,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	j = new sk_job;
 	j->ctx = g->ctx;
 	sk_context_retain(g->ctx);
-	j->pid = getpid();
+	j->pid = my_pid();
 	j->graph = g;
 	sk_graph_retain(g);
 	if ((st = prepare(g, inputs, ninputs, req, j->rp)) != SK_OK) { j->rp = RunPrep(); job_free(j); return st; }
@@ -290,20 +309,25 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			}
 		}
 	}
-	if (!chan_open(j)) { job_free(j); return fail(SK_E_IO, "Cannot create the completion channel of a job"); }
-	register_job(g->ctx, j);
 	{
 		const sk_backend &b = j->rp.c->be->b;
 		bool go_async = b.run_async && j->rp.c->prog->p.noutputs && j->rp.b->nruns.load() > 0 && (uint64_t)j->rp.b->avg_ns.load() >= (uint64_t)min_ns && min_ns != INT64_MAX;
 
+		if (go_async && !chan_open(j)) { job_free(j); return fail(SK_E_IO, "Cannot create the completion channel of a job"); }
+		if (go_async) register_job(g->ctx, j);   /* only work in flight needs finding at request end or fork */
 		if (go_async) {
 			j->async = true;
 			clear_error();
-			st = b.run_async(b.state, j->rp.c->plan, j->rp.params.data(), j->rp.ins.data(), j->rp.b->scalars.data(), j->dst.empty() ? nullptr : j->dst.data(), &j->done_c);
+			for (size_t k = 0; k < j->outs.size(); k++) j->outs[k] = j->dst[k];   /* the slots the backend fills (or the destinations it writes) */
+			st = b.run_async(b.state, j->rp.c->plan, j->rp.params.data(), j->rp.ins.data(), j->rp.b->scalars.data(), j->outs.data(), &j->done_c);
 			if (st == SK_OK) {
-				for (size_t k = 0; k < j->outs.size(); k++) j->outs[k] = nullptr;
 				*out = j;
 				return SK_OK;
+			}
+			for (auto &o : j->outs) o = nullptr;
+			{
+				std::lock_guard<std::mutex> g2(j->ctx->jobs->mu);
+				j->ctx->jobs->jobs.erase(j);
 			}
 			j->async = false;
 			if (st != SK_E_UNSUPPORTED) {
@@ -334,6 +358,10 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 
 SK_API sk_status sk_job_waitable(sk_job *job, sk_waitable *out)
 {
+	if (job->rfd < 0) {   /* a job that finished synchronously has no channel yet: one that is readable at once */
+		if (!chan_open(job)) return fail(SK_E_IO, "Cannot create the completion channel of a job");
+		chan_signal(job);
+	}
 	out->handle = job->rfd;
 	out->kind = 0;
 	return SK_OK;
@@ -341,7 +369,7 @@ SK_API sk_status sk_job_waitable(sk_job *job, sk_waitable *out)
 
 static sk_status check_pid(sk_job *j)
 {
-	if (j->pid != getpid()) return fail(SK_E_STATE, "This computation was started before fork() and is not valid in this process");
+	if (j->pid != my_pid()) return fail(SK_E_STATE, "This computation was started before fork() and is not valid in this process");
 	return SK_OK;
 }
 
@@ -401,7 +429,7 @@ SK_API void sk_job_cancel(sk_job *job) { job_cancel(job); }
 SK_API void sk_job_release(sk_job *job)
 {
 	if (!job) return;
-	if (job->pid != getpid()) return;   /* a job of the parent process: nothing is released that would wait for threads that do not exist here */
+	if (job->pid != my_pid()) return;   /* a job of the parent process: nothing is released that would wait for threads that do not exist here */
 	if (job->async && !job_done(job)) {
 		if (job->into.empty()) job_cancel(job);   /* its results cannot be observed */
 		job_wait_done(job);

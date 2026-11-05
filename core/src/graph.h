@@ -101,7 +101,7 @@ struct RunPrep {
 	std::shared_ptr<Compiled> c;
 	std::vector<const DLManagedTensorVersioned *> ins;
 	std::vector<const DLManagedTensorVersioned *> params;
-	std::vector<std::string> names;            /* requested output names, for messages */
+	std::vector<const char *> names;           /* requested output names, for messages (the graph's strings) */
 };
 sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, RunPrep &rp);
 sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorVersioned **outs, bool *wrote);   /* dst/outs per program output; *wrote: the backend wrote into dst */
