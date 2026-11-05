@@ -73,6 +73,8 @@ typedef struct sk_error {
 	const char *op;          /* operation involved, or NULL */
 	const char *file;        /* call site in the binding's language (see sk_set_call_site), or NULL */
 	int32_t line;
+	const char *detail;      /* structured detail as JSON, or NULL: SK_E_DOES_NOT_FIT carries the memory breakdown
+	                            {"devices": [{"device", "needed", "available", "weights", "activations", "state", "workspace"}, ...]} */
 } sk_error;
 
 SK_API const sk_error *sk_last_error(void);        /* never NULL; status SK_OK if there was no error */
@@ -157,6 +159,9 @@ typedef struct sk_context_options {
 SK_API sk_status sk_context_create(const sk_context_options *options, sk_context **out);
 SK_API void sk_context_retain(sk_context *ctx);
 SK_API void sk_context_release(sk_context *ctx);
+/* Process end: calls every backend's shutdown (devices, drivers and runtimes are released while the process can still do it; a GPU driver's
+ * own exit handlers may otherwise run first). Call it once, after the last context is released; libskein is not used afterwards. */
+SK_API void sk_shutdown(void);
 /* Changes one "key=value" option of the context after creation (e.g. "default_backend=onnxruntime"; an empty value removes it). */
 SK_API sk_status sk_context_set_option(sk_context *ctx, const char *key_value);
 

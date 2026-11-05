@@ -127,7 +127,8 @@ void ic_flags(const ir_dev *d, const ic_opts *o, smart_str *f)
 	case IR_VULKAN: {
 		const char *t = o->vulkan_target && o->vulkan_target[0] ? o->vulkan_target : d->arch;
 
-		smart_str_appends(f, "--iree-hal-target-device=vulkan\n#spirv-signed-zero-inf-nan-preserve\n");   /* part of the cache key: modules from before the patch are not reused */
+		/* part of the cache key: modules without the patch (from before it, or compiled in process) are not mixed with patched ones */
+		smart_str_appends(f, getenv("SKEIN_IREE_COMPILE_INPROC") || getenv("SKEIN_IREE_NO_SPIRV_PATCH") ? "--iree-hal-target-device=vulkan\n#spirv-unpatched\n" : "--iree-hal-target-device=vulkan\n#spirv-signed-zero-inf-nan-preserve\n");
 		if (t[0]) { smart_str_appends(f, "--iree-vulkan-target="); smart_str_appends(f, t); smart_str_appendc(f, '\n'); }
 		break;
 	}
@@ -314,6 +315,15 @@ static bool compile_inproc(const char *mlir, size_t len, const char *flags, uint
 	bool ok;
 
 	/* the substitution is a process-wide (global) flag of the compiler: it is set only in the forked child, which exits after the module */
+	if (strstr(flags, "--iree-hal-target-device=vulkan") && !in_child && !getenv("SKEIN_IREE_NO_SPIRV_PATCH")) {
+		static bool said;
+
+		if (!said) {
+			said = true;
+			ir_warn(SK_HINT_WARNING, "SKEIN_IREE_COMPILE_INPROC: modules for Vulkan are compiled without the SPIR-V patch that declares SignedZeroInfNanPreserve, "
+				"so NaN, infinities and signed zeros may not follow IEEE there (x * 0 and 0 / x may give 0)");
+		}
+	}
 	if (!strstr(flags, "--iree-hal-target-device=vulkan") || !in_child || getenv("SKEIN_IREE_NO_SPIRV_PATCH")) return compile_once(mlir, len, flags, out, outlen, err, errlen);
 	snprintf(dir, sizeof dir, "%s/skein-iree-spv-XXXXXX", tmp && *tmp ? tmp : "/tmp");
 	if (!mkdtemp(dir)) return compile_once(mlir, len, flags, out, outlen, err, errlen);

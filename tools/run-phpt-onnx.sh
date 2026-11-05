@@ -7,6 +7,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 : "${SKEIN_ONNXRUNTIME_LIBRARY:=$(ls "${ONNXRUNTIME_CACHE:-$HOME/.cache/buffers-onnx}"/onnxruntime-linux-*-[0-9]*/lib/libonnxruntime.so 2>/dev/null | grep -v gpu | head -1)}"
 export SKEIN_ONNXRUNTIME_LIBRARY
 export SKEIN_PLUGIN_PATH=$b/cmake/plugins/onnxruntime/libskein-backend-onnxruntime.so
+export SKEIN_PROFILE=none   # no device profile: the output must not depend on the user's profile file (run-tests.php drops empty variables)
 out=$(mktemp)
 exts="-d extension=$b/buffers/modules/buffers.so -d extension=$b/php/modules/skein.so"
 status=0

@@ -47,6 +47,7 @@ struct Err {
 /* the thread's last error */
 sk_status fail(sk_status st, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 sk_status fail_err(const Err &e);
+sk_status fail_detail(sk_status st, const char *message, const char *detail);   /* detail: JSON or NULL */
 void clear_error();
 const sk_error *last_error();
 sk_status last_status();
@@ -162,6 +163,7 @@ struct BackendRec {
 };
 void backends_init(const char *const *paths);
 size_t backend_count();
+void backends_shutdown();
 BackendRec *backend_at(size_t i);         /* by priority, highest first */
 BackendRec *backend_find(const char *name);
 std::string device_name_of(const DLDevice &d);   /* "cpu" for host memory */

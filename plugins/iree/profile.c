@@ -30,7 +30,7 @@ static const char *profile_path(char *buf, size_t n)
 {
 	const char *env = getenv("SKEIN_PROFILE"), *old = getenv("BUFFERS_PROFILE"), *home = getenv("HOME"), *xdg = getenv("XDG_CACHE_HOME");
 
-	if (env && *env) return env;
+	if (env) return *env && strcmp(env, "none") ? env : NULL;   /* empty or "none": no profile (defaults by kind) */
 	if (old && *old) return old;
 	if (xdg && *xdg) snprintf(buf, n, "%s/buffers/profile.json", xdg);
 	else if (home && *home) snprintf(buf, n, "%s/.cache/buffers/profile.json", home);

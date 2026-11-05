@@ -208,6 +208,7 @@ typedef struct {
 	ir_dev *dev;
 	uint64_t usable;                   /* bytes this plan may use (the cap, or what the device has) */
 	int group;                         /* physical device: devices with the same group share one budget */
+	uint64_t workspace;                /* what the backend keeps on the device for itself (not usable by the plan) */
 } pdev;
 
 #define RESERVE (256ull << 20)   /* the runtime's own buffers and the driver's context */
@@ -247,11 +248,12 @@ void ir_place_free(ir_plan_out *o)
 	if (o->step_stage) efree(o->step_stage);
 	if (o->host_take) efree(o->host_take);
 	if (o->report) efree(o->report);
+	free(o->fit_detail);
 	memset(o, 0, sizeof *o);
 }
 
 /* the breakdown that goes into the error of a plan that does not fit */
-static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *is_output, const bool *host_take, char *err, size_t errlen)
+static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *is_output, const bool *host_take, char *err, size_t errlen, char **detail)
 {
 	const sk_program *p = c->in->p;
 	uint64_t w = 0, st = 0, mx = 0, avail = 0, outb = 0, need;
@@ -287,6 +289,21 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 		"available: %s (total %s, short by about %s). Reduce the bounds of the dimensions (Graph::withDimensions(), e.g. the context length), add a device or raise a cap (e.g. 'cpu' => '16G' as the last resort), "
 		"or use smaller weights (a quantised model, Float16).",
 		b1, b2, c->E_max, b3, list, b4, b5);
+	{   /* the same as data (sk_error.detail): what the program needs on a device that would run it alone, and what each device has */
+		smart_str d = {0};
+
+		smart_str_append_printf(&d, "{\"needed\":%" PRIu64 ",\"available\":%" PRIu64 ",\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"activations\":%" PRIu64 ",\"extent\":%" PRIu64 ",\"devices\":[",
+			need, avail, w, st + outb, 2 * mx, c->E_max);
+		for (uint32_t i = 0; i < nd; i++) {
+			smart_str_append_printf(&d, "%s{\"device\":\"%s\",\"needed\":%" PRIu64 ",\"available\":", i ? "," : "", devs[i].dev->name, need);
+			if (devs[i].usable == UINT64_MAX) smart_str_appends(&d, "null"); else smart_str_append_printf(&d, "%" PRIu64, devs[i].usable);
+			smart_str_append_printf(&d, ",\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"activations\":%" PRIu64 ",\"workspace\":%" PRIu64 "}", w, st + outb, 2 * mx, devs[i].workspace);
+		}
+		smart_str_appends(&d, "]}");
+		free(*detail);
+		*detail = strdup(ZSTR_VAL(d.s));
+		smart_str_free(&d);
+	}
 }
 
 /* ---- the search ---- */
@@ -474,6 +491,7 @@ bool ir_place(const ir_place_in *in, ir_plan_out *out, char *err, size_t errlen)
 		ir_profile_for(in->devs[i], profdoc, &pr[nd]);
 		{ uint64_t ws = pr[nd].workspace > 0 ? (uint64_t)pr[nd].workspace : RESERVE;
 		devs[nd].usable = device_usable_ws(in->devs[i], in->caps ? in->caps[i] : 0, ws);
+		devs[nd].workspace = ws;
 		for (int q = 0; q < ngroups; q++) if (!strcmp(phys_seen[q], in->devs[i]->phys)) g = q;
 		if (g < 0) { g = ngroups; phys_seen[ngroups] = in->devs[i]->phys; group_cap[ngroups] = device_usable_ws(in->devs[i], 0, ws); ngroups++; } }
 		devs[nd].group = g; group[nd] = g;
@@ -687,12 +705,12 @@ bool ir_place(const ir_place_in *in, ir_plan_out *out, char *err, size_t errlen)
 					if (cs < best_single) { best_single = cs; memcpy(bs, tb, nt * sizeof(blk)); nbs = nt; single = true; }
 				}
 			}
-			if (!single && in->mode == IR_PLACE_SINGLE) { efree(u1); fit_error(&c, devs, nd, is_output, host_take, err, errlen); goto done_dp; }
+			if (!single && in->mode == IR_PLACE_SINGLE) { efree(u1); fit_error(&c, devs, nd, is_output, host_take, err, errlen, &out->fit_detail); goto done_dp; }
 			if (in->mode != IR_PLACE_SINGLE) {
 				have_mono = search(&x, true, &lim, blks_m, &nb_m, &cost_m);
 				have_free = nd > 1 && search(&x, false, &lim, blks_f, &nb_f, &cost_f);
 			}
-			if (!single && !have_mono && !have_free) { efree(u1); fit_error(&c, devs, nd, is_output, host_take, err, errlen); goto done_dp; }
+			if (!single && !have_mono && !have_free) { efree(u1); fit_error(&c, devs, nd, is_output, host_take, err, errlen, &out->fit_detail); goto done_dp; }
 			{   /* the plan that uses one device, if there is one; another plan has to be at least 10% faster to replace it, and interleaving 10% faster than one pass over the devices */
 				int pick = single ? 0 : have_mono ? 1 : 2;
 				double cur = single ? best_single : have_mono ? cost_m : cost_f;

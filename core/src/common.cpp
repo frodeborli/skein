@@ -6,8 +6,8 @@ namespace sk {
 
 namespace {
 struct ErrorState {
-	sk_error e = { SK_OK, "", nullptr, nullptr, 0 };
-	std::string msg;
+	sk_error e = { SK_OK, "", nullptr, nullptr, 0, nullptr };
+	std::string msg, detail;
 };
 thread_local ErrorState tls_error;
 }
@@ -23,6 +23,14 @@ sk_status fail(sk_status st, const char *fmt, ...)
 	tls_error.msg = buf;
 	tls_error.e.status = st;
 	tls_error.e.message = tls_error.msg.c_str();
+	tls_error.e.detail = nullptr;
+	return st;
+}
+
+sk_status fail_detail(sk_status st, const char *message, const char *detail)
+{
+	fail(st, "%s", message ? message : "");
+	if (detail) { tls_error.detail = detail; tls_error.e.detail = tls_error.detail.c_str(); }
 	return st;
 }
 
@@ -33,6 +41,7 @@ void clear_error()
 	tls_error.msg.clear();
 	tls_error.e.status = SK_OK;
 	tls_error.e.message = "";
+	tls_error.e.detail = nullptr;
 }
 
 const sk_error *last_error() { return &tls_error.e; }

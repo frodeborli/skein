@@ -271,6 +271,7 @@ typedef struct {
 	double time_s;
 	uint64_t cpu_weights; uint32_t cpu_ops;
 	bool measured;
+	char *fit_detail;                  /* a plan that does not fit: the breakdown as JSON (sk_error.detail) */
 } ir_plan_out;
 bool ir_place(const ir_place_in *in, ir_plan_out *out, char *err, size_t errlen);
 void ir_place_free(ir_plan_out *o);

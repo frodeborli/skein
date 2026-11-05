@@ -4,6 +4,7 @@
 # loaded as well (it is also a libskein plugin: SKEIN_PLUGIN_PATH points at it). Exit status 1 if either run fails.
 php=$1 b=$2 t=$3; shift 3
 status=0
+export SKEIN_PROFILE=none   # no device profile: the output must not depend on the user's profile file (run-tests.php drops empty variables)
 out=$(mktemp)
 base="-d extension=$b/buffers/modules/buffers.so -d extension=$b/php/modules/skein.so"
 for pass in base test; do

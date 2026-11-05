@@ -32,8 +32,8 @@ struct sk_job {
 	sk_job_state state = SK_JOB_RUNNING;
 	sk_status status = SK_OK;          /* written by the completing thread before `done` */
 	std::string message;
-	std::string err_msg;
-	sk_error err{ SK_OK, "", nullptr, nullptr, 0 };
+	std::string err_msg, err_detail;
+	sk_error err{ SK_OK, "", nullptr, nullptr, 0, nullptr };
 	RunPrep rp;
 	std::vector<DLManagedTensorVersioned *> into;   /* per requested output, or empty */
 	std::vector<DLManagedTensorVersioned *> dst;    /* per program output */
@@ -169,13 +169,15 @@ static sk_status job_finish(sk_job *j)
 	return SK_OK;
 }
 
-static void set_failed(sk_job *j, sk_status st, const char *msg)
+static void set_failed(sk_job *j, sk_status st, const char *msg, const char *detail = nullptr)
 {
 	j->state = st == SK_E_CANCELLED ? SK_JOB_CANCELLED : SK_JOB_FAILED;
 	j->status = st;
 	j->err_msg = msg ? msg : "";
 	j->err.status = st;
 	j->err.message = j->err_msg.c_str();
+	j->err_detail = detail ? detail : "";
+	j->err.detail = detail ? j->err_detail.c_str() : nullptr;
 }
 
 /* the polling thread sees the end of an asynchronous run */
@@ -189,10 +191,10 @@ static void job_collect(sk_job *j)
 
 		for (auto &o : j->outs) o = nullptr;
 		st = run_sync(j->rp, j->into.empty() ? nullptr : j->dst.data(), j->outs.data(), &wrote);
-		if (st != SK_OK) { set_failed(j, st, last_error()->message); return; }
+		if (st != SK_OK) { set_failed(j, st, last_error()->message, last_error()->detail); return; }
 		if (!wrote) for (auto &d : j->dst) d = nullptr;
 		for (size_t k = 0; k < j->outs.size(); k++) if (j->outs[k] && j->outs[k] == j->dst[k]) j->outs[k] = nullptr;
-		if (job_finish(j) != SK_OK) { set_failed(j, last_status(), last_error()->message); return; }
+		if (job_finish(j) != SK_OK) { set_failed(j, last_status(), last_error()->message, last_error()->detail); return; }
 		j->state = SK_JOB_DONE;
 		return;
 	}
@@ -201,13 +203,13 @@ static void job_collect(sk_job *j)
 		set_failed(j, j->status, j->message.c_str());
 		return;
 	}
-	if (job_finish(j) != SK_OK) { set_failed(j, last_status(), last_error()->message); return; }
+	if (job_finish(j) != SK_OK) { set_failed(j, last_status(), last_error()->message, last_error()->detail); return; }
 	j->state = SK_JOB_DONE;
 }
 
 static void report(const sk_job *j)
 {
-	if (j->state == SK_JOB_FAILED || j->state == SK_JOB_CANCELLED) fail(j->err.status, "%s", j->err.message);
+	if (j->state == SK_JOB_FAILED || j->state == SK_JOB_CANCELLED) fail_detail(j->err.status, j->err.message, j->err.detail);
 }
 
 /* ---- the job registry of a context ---- */
@@ -361,9 +363,9 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			if (!wrote) for (auto &d : j->dst) d = nullptr;   /* fresh results: job_finish copies them into the destinations */
 			for (size_t k = 0; k < j->outs.size(); k++) if (j->outs[k] && j->outs[k] == j->dst[k]) j->outs[k] = nullptr;   /* written into a destination: not ours */
 			if (job_finish(j) == SK_OK) j->state = SK_JOB_DONE;
-			else set_failed(j, last_status(), last_error()->message);
+			else set_failed(j, last_status(), last_error()->message, last_error()->detail);
 		} else {
-			set_failed(j, st, last_error()->message);
+			set_failed(j, st, last_error()->message, last_error()->detail);
 		}
 	}
 	*out = j;

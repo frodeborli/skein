@@ -1166,7 +1166,7 @@ static bool make_placement(plan *pl, const DLManagedTensorVersioned *const *para
 	in.devs = devs; in.caps = caps; in.ndev = nd; in.dims = pl->dims; in.ndims = pl->ndims; in.pins = pl->pins; in.profile = pl->profile; in.workload = pl->workload; in.mode = pl->pmode == IR_PLACE_REPLICATE ? IR_PLACE_SINGLE : pl->pmode;
 	if (!pl->ndims) { uint64_t e = 64; while (e < obs * 2) e *= 2; in.extent = e; }
 	ir_place_free(&pl->placed);
-	if (!ir_place(&in, &pl->placed, err, sizeof err)) return ir_fail(SK_E_DOES_NOT_FIT, "%s", err);
+	if (!ir_place(&in, &pl->placed, err, sizeof err)) { ir_host->fail_detail(pl->placed.fit_detail ? SK_E_DOES_NOT_FIT : SK_E_VALUE, err, pl->placed.fit_detail); ir_place_free(&pl->placed); return false; }
 	pl->planned_extent = in.extent;
 	pl->is_placed = true;
 	if (!pl->warned && pl->placed.cpu_ops) {
@@ -1221,7 +1221,13 @@ static bool ensure_segments(plan *pl, const DLManagedTensorVersioned *const *par
 				memset(&in, 0, sizeof in);
 				in.p = pl->prog; in.params = params; in.inputs = inputs; in.have_actual = inputs != NULL; in.devs = one; in.caps = cap1; in.ndev = 1; in.dims = pl->dims; in.ndims = pl->ndims; in.mode = IR_PLACE_SINGLE;
 				if (!pl->ndims) { uint64_t o = observed_extent(pl->prog, inputs), e = 64; while (e < o * 2) e *= 2; in.extent = e; }
-				if (!ir_place(&in, &po, err, sizeof err)) { ir_fail(SK_E_DOES_NOT_FIT, "Replica on %s: %s", devs[i]->name, err); ok = false; bi_free_plan(NULL, r); break; }
+				if (!ir_place(&in, &po, err, sizeof err)) {
+					char m[1600];
+
+					snprintf(m, sizeof m, "Replica on %s: %s", devs[i]->name, err);
+					ir_host->fail_detail(po.fit_detail ? SK_E_DOES_NOT_FIT : SK_E_VALUE, m, po.fit_detail);
+					ir_place_free(&po); ok = false; bi_free_plan(NULL, r); break;
+				}
 				ir_place_free(&po);
 				pl->reps = erealloc(pl->reps, (pl->nrep + 1) * sizeof(plan *));
 				pl->reps[pl->nrep++] = r;
@@ -1612,7 +1618,7 @@ SK_API sk_status skein_iree_placement(const sk_graph *g, const char *const *opti
 		in.dims = dr; in.ndims = n;
 	} else { in.dims = gp.program->dim_ranges; in.ndims = gp.program->ndim_ranges; }
 	if (!in.ndims && ninputs) in.extent = 64;
-	if (!ir_place(&in, &po, err, sizeof err)) { st = SK_E_DOES_NOT_FIT; ir_fail(st, "%s", err); }
+	if (!ir_place(&in, &po, err, sizeof err)) { st = po.fit_detail ? SK_E_DOES_NOT_FIT : SK_E_VALUE; ir_host->fail_detail(st, err, po.fit_detail); ir_place_free(&po); }
 	else {
 		smart_str rep = {0}, s = {0};
 

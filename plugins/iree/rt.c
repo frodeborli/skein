@@ -325,12 +325,6 @@ bool ir_open(ir_dev *d, char *err, size_t errlen)
 		return false;
 	}
 	d->alloc = iree_hal_device_allocator(d->dev);
-	{   /* the devices are released at exit before the drivers' own exit handlers run (registered after them, so called before them):
-	     * a Vulkan queue thread of a device that is still open crashes in the NVIDIA driver while the process ends */
-		static bool registered;
-
-		if (!registered) { registered = true; atexit(ir_shutdown); }
-	}
 	pthread_mutex_init(&d->stg_lock, NULL);
 	{   /* the Vulkan driver assigns the queues of the device when a session (a VM context) is made: transfers before that fail */
 		iree_runtime_session_options_t so;

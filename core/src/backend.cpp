@@ -44,6 +44,7 @@ void host_log(int level, const char *message)
 	else if (getenv("SKEIN_DEBUG")) fprintf(stderr, "skein[%d]: %s\n", level, message);
 }
 sk_status host_fail(sk_status st, const char *message) { return fail(st, "%s", message ? message : ""); }
+sk_status host_fail_detail(sk_status st, const char *message, const char *detail) { return fail_detail(st, message, detail); }
 
 const char *host_cache_dir()
 {
@@ -106,7 +107,7 @@ void graph_program_release(sk_graph_program *p);
 
 const sk_host_api host_api = {
 	sizeof(sk_host_api), SKEIN_PLUGIN_ABI_VERSION,
-	complete_from_host, host_fail, host_log, host_cache_dir, graph_program, graph_program_release,
+	complete_from_host, host_fail, host_log, host_cache_dir, graph_program, graph_program_release, host_fail_detail,
 };
 
 void backends_init(const char *const *paths)
@@ -136,6 +137,16 @@ void backends_init(const char *const *paths)
 }
 
 size_t backend_count() { return registry.size(); }
+
+void backends_shutdown()
+{
+	std::lock_guard<std::mutex> g(reg_mu);
+	static bool done;
+
+	if (done) return;
+	done = true;
+	for (size_t i = registry.size(); i-- > 0;) if (registry[i]->b.shutdown) registry[i]->b.shutdown(registry[i]->b.state);
+}
 static std::vector<void *> &plugin_handles() { return handles; }
 BackendRec *backend_at(size_t i) { return registry[i].get(); }
 BackendRec *backend_find(const char *name)
@@ -252,6 +263,8 @@ static BackendRec *owner_of(const char *device)
 	}
 	return nullptr;
 }
+
+SK_API void sk_shutdown(void) { backends_shutdown(); }
 
 SK_API sk_status sk_transfer(sk_context *ctx, const DLManagedTensorVersioned *src, const char *dst_device, DLManagedTensorVersioned **out)
 {

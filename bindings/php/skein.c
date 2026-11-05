@@ -3,6 +3,7 @@
 #include "ext/standard/info.h"
 #include "ext/spl/spl_exceptions.h"
 #include "zend_exceptions.h"
+#include "ext/json/php_json.h"
 #include "skein_arginfo.h"
 #include "onnx/onnx.h"
 
@@ -93,6 +94,23 @@ sk_context *ps_ctx(void)
 	return PSG(ctx);
 }
 
+zend_class_entry *ps_ce_does_not_fit;
+
+/* Skein\DoesNotFitException: the plan does not fit the devices; $breakdown is sk_error.detail decoded */
+static void throw_does_not_fit(const char *msg, const char *detail)
+{
+	zval ex, bd;
+
+	object_init_ex(&ex, ps_ce_does_not_fit);
+	zend_update_property_string(zend_ce_error, Z_OBJ(ex), "message", sizeof("message") - 1, msg && *msg ? msg : "The program does not fit the devices");
+	ZVAL_UNDEF(&bd);
+	if (detail) php_json_decode_ex(&bd, detail, strlen(detail), PHP_JSON_OBJECT_AS_ARRAY, 64);
+	if (Z_TYPE(bd) != IS_ARRAY) { zval_ptr_dtor(&bd); array_init(&bd); }
+	zend_update_property(ps_ce_does_not_fit, Z_OBJ(ex), "breakdown", sizeof("breakdown") - 1, &bd);
+	zval_ptr_dtor(&bd);
+	zend_throw_exception_object(&ex);
+}
+
 void ps_throw_status(sk_status st, const char *msg)
 {
 	zend_class_entry *ce;
@@ -111,6 +129,7 @@ void ps_throw(void)
 {
 	const sk_error *e = sk_last_error();
 
+	if (e->status == SK_E_DOES_NOT_FIT && !EG(exception)) { throw_does_not_fit(e->message, e->detail); return; }
 	ps_throw_status(e->status == SK_OK ? SK_E_INTERNAL : e->status, e->message);
 }
 
@@ -134,6 +153,15 @@ PHP_FUNCTION(Skein_backends)
 
 PHP_MINIT_FUNCTION(skein)
 {
+	{
+		zend_class_entry ce;
+		zval empty;
+
+		INIT_CLASS_ENTRY(ce, "Skein\\DoesNotFitException", NULL);
+		ps_ce_does_not_fit = zend_register_internal_class_ex(&ce, zend_ce_value_error);
+		ZVAL_EMPTY_ARRAY(&empty);
+		zend_declare_typed_property(ps_ce_does_not_fit, zend_string_init_interned("breakdown", sizeof("breakdown") - 1, 1), &empty, ZEND_ACC_PUBLIC, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY));
+	}
 	if (buffers_api_version() != BUFFERS_API_VERSION) {
 		zend_error(E_CORE_ERROR, "skein was built for ext-buffers API %d, found %d", BUFFERS_API_VERSION, buffers_api_version());
 		return FAILURE;
@@ -157,6 +185,9 @@ PHP_MINIT_FUNCTION(skein)
 
 PHP_MSHUTDOWN_FUNCTION(skein)
 {
+	/* the plans (which hold device memory) go with the context, then the backends release their devices and runtimes */
+	if (PSG(ctx)) { sk_context_release(PSG(ctx)); PSG(ctx) = NULL; }
+	sk_shutdown();
 	ps_onnx_mshutdown();
 	ps_iree_mshutdown();
 	UNREGISTER_INI_ENTRIES();

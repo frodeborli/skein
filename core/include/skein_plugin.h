@@ -173,6 +173,8 @@ typedef struct sk_host_api {
 	const char *(*cache_dir)(void);       /* where the plugin may keep compiled artefacts (keyed by its own hashes) */
 	sk_status (*graph_program)(const sk_graph *g, sk_graph_program *out);
 	void (*graph_program_release)(sk_graph_program *p);
+	/* fail() with a structured detail (JSON, see sk_error.detail) */
+	sk_status (*fail_detail)(sk_status status, const char *message, const char *detail);
 } sk_host_api;
 
 /* ---- a backend ---- */
