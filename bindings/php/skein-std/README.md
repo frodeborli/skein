@@ -33,7 +33,7 @@ A model is a recipe: `$model->step($maxLen)` returns the Graph of **one token** 
 
 ### Memory, start-up and the cache directory
 
-`Weights::converted()` (a weight in the compute dtype) and the repacked zero points are computed once per checkpoint and kept as files in `BUFFERS_CACHE_DIR` (default `~/.cache/buffers-std`; keyed by the checkpoint file's path, size and
+`Weights::converted()` (a weight in the compute dtype) and the repacked zero points are computed once per checkpoint and kept as files in `SKEIN_STD_CACHE_DIR` (default `~/.cache/skein-std`; from 4 KB up; keyed by the checkpoint file's path, size and
 modification time, the tensor and the conversion) and mapped read-only from there: they are page cache, not anonymous memory (a 27B model: 11 GB less anonymous memory, and a second process does not convert or repack again). `Generator` passes
 `session_dir` (`sessions/` there) to the onnxruntime backend, so the weights are mapped files all the way to the device (see ext-buffers-onnx). `Generator` option `sampleK` keeps the top-K selection on the device. The key/value caches are updated in place
 (`attention_kv`, `CausalLM::inPlaceStates()`).
@@ -59,9 +59,32 @@ Speed and memory of the 27B on the 3090 (Float16, onnxruntime CUDA, CUDA graph r
 | 16384 | 23.4 GB | 9.7 tokens/s (every step rewrites the whole cache and attends over all of it) |
 | 32768 | does not fit | |
 
-Host: the 20 GB of weights are mapped (page cache, shared), 19 GB resident after the upload, 32 GB peak while uploading. Loading takes 2 to 3 minutes (the zero points of 448 tensors are
-repacked) and the first run 4 minutes (ONNX Runtime optimises 8000 nodes and uploads 18 GB; with `optimization => 'basic'` 2 minutes, at 13 to 20 tokens/s), after which a new prompt costs a
-fraction of a second. A step costs about 0.5 ms per layer (130 small kernels, replayed from a CUDA graph) plus 3 ms for the output head.
+Host: the 20 GB of weights are mapped (page cache, shared), 19 GB resident after the upload, 32 GB peak while uploading.
+
+Round 6 (the embedding table in the graph, `sampleK` 8, RMSNorm as one kernel): **31.5 tokens/s** at 512 and at 4096 tokens of context, 20.3 GB of GPU memory; a step is 33 ms with
+5,100 kernels (the 4-bit matrix products 58%, elementwise 15%, the output head and dense products 11%, norms and reductions 9%). First token: 47 s warm (35 s of it is ONNX
+Runtime optimising the graph), 58 s with a cold page cache (the weight files are read ahead), the first time for a checkpoint a few minutes more (the converted weights and
+the repacked zero points are written to the cache directory, and the session directory is made). `SKEIN_TIMING=1` prints where the time goes.
+
+### Speculative decoding (`Generator` option `mtp`)
+
+Qwen3.5 checkpoints carry a multi-token-prediction layer (`mtp.*`). `new Generator($model, $maxLen, [..., 'mtp' => $k])` drafts $k tokens with it and verifies them in one pass
+of the model over $k + 1 positions (one graph per round, `Qwen3_5::speculative()`, replayed from a CUDA graph), greedy only. On the 27B (3090, 512 or 4096 tokens of context):
+
+| k | tokens/s | drafts accepted | tokens per round |
+|---|---|---|---|
+| 0 (plain greedy) | 31.4 | | 1 |
+| 1 | 40.7 | 87% | 1.87 |
+| 2 | 51.6 | 80% | 2.60 |
+| **3** | **56.0** | 70% | 3.08 |
+| 4 | 49.8 | 64% | 3.56 |
+
+**Identity**: the tokens are those of plain greedy decoding except at fp16 ties: where the two highest logits are within two steps of Float16 at that size, the batched
+verification (other matrix kernels than the single-token step, which sum in another order) may round the other way and pick the other token. On the 27B the first
+such place in the test prompt is token 134 (the two logits 0.0156 apart, one Float16 step); everything before it is identical for every k, and k = 4 was identical over all
+256 tokens. `Skein\models\greedy_agrees()` compares two runs this way (tests/ModelsTest.php uses it, with Qwen3.5-0.8B: identical for k = 1..3). The same holds for a model split
+across backends by the placement: SmolLM2 over onnxruntime CUDA and IREE CPU differs from transformers at one token of one prompt, where float32 transformers has the two
+logits 0.020 apart.
 
 ## Not done, and why
 

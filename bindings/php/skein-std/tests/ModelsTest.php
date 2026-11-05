@@ -88,7 +88,28 @@ t('generator: sampleK (top-k chosen in the graph) is greedy at temperature 0 and
     check(iterator_to_array($g->generate([5, 17, 3], 6, ['temperature' => 0.8, 'top_k' => 1, 'seed' => 9]), false) === $greedy, 'top_k 1 is greedy');
 });
 
-t('generator: speculative decoding with the model\'s MTP head (mtp => k) gives exactly the greedy tokens, for k = 1..3 (QWEN35_DIR: a Qwen3.5 checkpoint with mtp.*)', function () {
+/**
+ * Greedy decoding with the gap between the two highest logits at every step (sampleK 2: the graph picks them): the reference for comparisons that
+ * allow a different token only where the model itself could not tell the two apart.
+ * @return array{list<int>, list<float>, list<float>} tokens, gaps, the highest logit
+ */
+function greedy_with_gaps(Skein\models\CausalLM $m, array $prompt, int $n, array $opts): array
+{
+    $g = new Skein\models\Generator($m, 128, $opts + ['sampleK' => 2]);
+    $last = array_pop($prompt);
+    $g->feed($prompt);
+    $tokens = $gaps = $tops = [];
+    for ($i = 0, $t = $last; $i < $n; $i++) {
+        $t = $g->step($t);
+        [$v] = $g->candidates();
+        $tokens[] = $t;
+        $gaps[] = $v[0] - $v[1];
+        $tops[] = $v[0];
+    }
+    return [$tokens, $gaps, $tops];
+}
+
+t('generator: speculative decoding with the model\'s MTP head (mtp => k) gives the greedy tokens, for k = 1..3, except where the two best logits are a near-tie (QWEN35_DIR: a Qwen3.5 checkpoint with mtp.*)', function () {
     $d = getenv('QWEN35_DIR') ?: '';
     if (!is_file("$d/config.json")) { echo "     (skipped: set QWEN35_DIR)\n"; return; }
     if (!isset(Skein\backends()['onnxruntime'])) { echo "     (skipped: no onnxruntime backend)\n"; return; }
@@ -97,11 +118,18 @@ t('generator: speculative decoding with the model\'s MTP head (mtp => k) gives e
     if (!$m instanceof Skein\models\Qwen3_5 || !$m->hasMtp()) { echo "     (skipped: no MTP head)\n"; return; }
     $prompt = Skein\tokenizers\load($d)->encode("<|im_start|>user\nName three colours.<|im_end|>\n<|im_start|>assistant\n");
     $opts = ['backend' => 'onnxruntime'];
-    $want = iterator_to_array((new Skein\models\Generator($m, 128, $opts))->generate($prompt, 24), false);
+    [$want, $gaps, $tops] = greedy_with_gaps($m, $prompt, 24, $opts);
+    check($want === iterator_to_array((new Skein\models\Generator($m, 128, $opts))->generate($prompt, 24), false), 'greedy_with_gaps() is greedy decoding');
     foreach ([1, 2, 3] as $k) {
         $g = new Skein\models\Generator($m, 128, $opts + ['mtp' => $k]);
         $got = iterator_to_array($g->generate($prompt, 24), false);
-        check($got === $want, "k=$k: " . json_encode($got) . ' want ' . json_encode($want));
+        $why = Skein\models\greedy_agrees($got, $want, $gaps, $tops, DType::Float32);
+        check($why === null, "k=$k: $why: " . json_encode($got) . ' want ' . json_encode($want));
         check($g->rounds > 0 && $g->accepted <= $g->rounds * $k, "k=$k: rounds and accepted drafts are counted");
     }
+    // the comparison itself: a different token where the logits are far apart is a divergence, one at a near-tie is not
+    $far = $want; $far[3] = $far[3] + 1; $gapsFar = $gaps; $gapsFar[3] = 1.0;
+    check(Skein\models\greedy_agrees($far, $want, $gapsFar, $tops, DType::Float32) !== null, 'a real divergence is reported');
+    $gapsTie = $gaps; $gapsTie[3] = 0.0;
+    check(Skein\models\greedy_agrees($far, $want, $gapsTie, $tops, DType::Float32) === null, 'a near-tie is not');
 });

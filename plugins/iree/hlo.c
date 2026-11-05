@@ -1335,9 +1335,11 @@ static V topk_step(T *c, const sk_step *s, int slot, V x)
 	const char *tn = NULL;
 
 	for (int a = 0; a < nd; a++) if (x.d[a] < 0) dyn = true;
+	/* the positions in Int32 when the axis fits (IREE turns the sort and slice into chlo.top_k, which only takes Int32 indices), converted at the end */
+	int idt = !dyn && x.d[ax] <= INT32_MAX ? SK_INT32 : SK_INT64;
 	for (ci = 0; ci < c->ntk; ci++) if (c->tk[ci].slot == s->operands[0] && c->tk[ci].iv[0] == s->iv[0] && c->tk[ci].iv[1] == s->iv[1] && c->tk[ci].iv[2] == s->iv[2]) break;
 	if (ci == c->ntk) {
-		V ik = nv(c, wdt, nd, x.d), ii = nv(c, SK_INT64, nd, x.d), ky = convert(c, x, wdt), io = nv(c, SK_INT64, nd, x.d);
+		V ik = nv(c, wdt, nd, x.d), ii = nv(c, idt, nd, x.d), ky = convert(c, x, wdt), io = nv(c, idt, nd, x.d);
 		unsigned u = c->uniq++;
 		char cmpk[2600];
 
@@ -1378,14 +1380,14 @@ static V topk_step(T *c, const sk_step *s, int slot, V x)
 				"        %%t1%u = stablehlo.not %%o%u : tensor<i1>\n"
 				"        %%t2%u = stablehlo.not %%o%u : tensor<i1>\n"
 				"        %%tie%u = stablehlo.and %%t1%u, %%t2%u : tensor<i1>\n"
-				"        %%pos%u = stablehlo.compare LT, %%li%u, %%ri%u, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>\n"
+				"        %%pos%u = stablehlo.compare LT, %%li%u, %%ri%u, SIGNED : (%s, %s) -> tensor<i1>\n"
 				"        %%w%u = stablehlo.and %%tie%u, %%pos%u : tensor<i1>\n"
 				"        %%fin%u = stablehlo.or %%o%u, %%w%u : tensor<i1>\n",
-				before1, before2, u, u * 2, u, u * 2 + 1, u, u, u, u, u, u, u, u, u, u, u * 2, u);
+				before1, before2, u, u * 2, u, u * 2 + 1, u, u, u, u, u, u, TYS(idt), TYS(idt), u, u, u, u, u * 2, u);
 		}
 		E(c, "    %s:2 = \"stablehlo.sort\"(%s, %s) <{dimension = %d : i64, is_stable = true}> ({\n"
-			"      ^bb0(%%l%u: %s, %%r%u: %s, %%li%u: tensor<i64>, %%ri%u: tensor<i64>):\n%s        stablehlo.return %%fin%u : tensor<i1>\n"
-			"    }) : (%s, %s) -> (%s, %s)\n", tn, ky.n, io.n, ax, u, TYS(wdt), u, TYS(wdt), u, u, cmpk, u, TY(&ky), TY(&io), TY(&ik), TY(&ii));
+			"      ^bb0(%%l%u: %s, %%r%u: %s, %%li%u: %s, %%ri%u: %s):\n%s        stablehlo.return %%fin%u : tensor<i1>\n"
+			"    }) : (%s, %s) -> (%s, %s)\n", tn, ky.n, io.n, ax, u, TYS(wdt), u, TYS(wdt), u, TYS(idt), u, TYS(idt), cmpk, u, TY(&ky), TY(&io), TY(&ik), TY(&ii));
 		snprintf(ik.n, sizeof ik.n, "%s#0", tn);
 		snprintf(ii.n, sizeof ii.n, "%s#1", tn);
 		c->tk[ci].slot = s->operands[0]; memcpy(c->tk[ci].iv, s->iv, sizeof c->tk[ci].iv); c->tk[ci].key = ik; c->tk[ci].idx = ii;
@@ -1410,7 +1412,7 @@ static V topk_step(T *c, const sk_step *s, int slot, V x)
 			for (int a = 0; a < nd; a++) { st[a] = ic(c, 0); li[a] = a == ax ? ic(c, k) : dimv(c, &x, a); sr[a] = ic(c, 1); }
 			E(c, "    %s = stablehlo.real_dynamic_slice %s, %s, %s, %s : (%s, tensor<%dxi64>, tensor<%dxi64>, tensor<%dxi64>) -> %s\n", r.n, src.n, shape_tensor(c, st, nd), shape_tensor(c, li, nd), shape_tensor(c, sr, nd), TY(&src), nd, nd, nd, TY(&r));
 		}
-		if (s->op == SKOP_TOPK_VALUES && r.dt != s->dtype) r = convert(c, r, s->dtype);
+		if (r.dt != s->dtype) r = convert(c, r, s->dtype);   /* the values in the dtype of x, the indices in Int64 */
 	}
 	return r;
 }
