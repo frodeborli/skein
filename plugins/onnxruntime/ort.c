@@ -10,6 +10,9 @@
 #include <errno.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <time.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -113,6 +116,20 @@ void bo_opts_default(bo_session_opts *o)
 	memset(o, 0, sizeof *o);
 	o->threads = t && *t ? atoi(t) : -1;
 	o->opt_level = ORT_ENABLE_ALL;
+	{
+		const char *m = getenv("SKEIN_SESSION_CACHE_MAX");
+		o->session_cache_max = m && *m ? bo_parse_size(m) : (uint64_t)100 << 30;
+	}
+}
+
+uint64_t bo_parse_size(const char *s)
+{
+	char *end;
+	double v = strtod(s, &end);
+	int sh = 0;
+
+	switch (*end) { case 'k': case 'K': sh = 10; break; case 'm': case 'M': sh = 20; break; case 'g': case 'G': sh = 30; break; case 't': case 'T': sh = 40; break; }
+	return v > 0 ? (uint64_t)(v * (double)((uint64_t)1 << sh)) : 0;
 }
 
 static bool lower_eq(const char *s, const char *lit) { return !strcasecmp(s, lit); }
@@ -146,6 +163,7 @@ bool bo_opts_parse(bo_session_opts *o, const char *const *options, size_t nopt)
 		else if (!strcmp(key, "cpu_arena")) o->no_cpu_arena = !skj_true(v);
 		else if (!strcmp(key, "optimized_cache")) o->optimized_cache = skj_true(v);
 		else if (!strcmp(key, "session_dir")) copy_text(o->session_dir, sizeof o->session_dir, v);
+		else if (!strcmp(key, "session_cache_max")) { char buf[64]; o->session_cache_max = bo_parse_size(skj_text(v, buf, sizeof buf)); }
 		else if (!strcmp(key, "optimized_model")) copy_text(o->optimized_model, sizeof o->optimized_model, v);
 		else if (!strcmp(key, "config") && v->kind == SKJ_OBJ) {
 			for (skj *e = v->child; e && ok; e = e->next) {
@@ -257,7 +275,7 @@ OrtSession *bo_session_create(const bo_session_opts *o, const void *model_data, 
 
 /* ---- sessions kept on disk -------------------------------------------------------------------------------------
  * With the session_dir option, a program whose weights are large is not given to ONNX Runtime as memory (which copies every initializer once while the session is made: a 27B model
- * peaks at twice its weights in anonymous memory), but as a directory: model.onnx, the files the weights are mapped from (hard links, or copies where that is not possible) and
+ * peaks at twice its weights in anonymous memory), but as a directory: model.onnx, the files the weights are mapped from (hard links to the weight store below) and
  * 'data.bin' for the constants that are not files. ONNX Runtime maps those files and copies them to the device straight from the mapping. The directory is named by a hash of the
  * model, the options, the ONNX Runtime version and the identity (size, modification time) of the files, so another process with the same program finds it and skips the translation's
  * file writing; the optimized graph is saved there too (optimized.onnx) and loaded instead of optimizing again. */
@@ -325,25 +343,261 @@ static bool session_dir_for(const bo_session_opts *o, const void *model_data, si
 	return true;
 }
 
-static bool session_dir_fill(const char *dir, const void *model_data, size_t model_len, const bo_model *m)
+/* ---- the weight store of the session directories ----
+ * Weight files and data.bin are kept once, in <session_dir>/blobs/<content hash>-<size>, and a session directory holds hard links to
+ * them: sessions that differ only in their options or graph share the bytes. The content hash of a weight file is computed once per
+ * file identity (device, inode, size, modification time) and remembered in blobs/ids/. After a new session directory is made, the
+ * least recently used directories (by the time of their 'ready' file, touched on every use) are removed while the cache is larger than
+ * session_cache_max, and then every blob that no directory links any more. Directories used in the last minute are never removed. */
+
+typedef struct { uint64_t a, b; } bh;
+
+static void bh_update(bh *h, const void *data, size_t n)
 {
-	char path[1200], to[1200];
+	const uint8_t *p = data;
+	size_t i = 0;
+
+	for (; i + 8 <= n; i += 8) {
+		uint64_t w;
+		memcpy(&w, p + i, 8);
+		h->a = (h->a ^ w) * 0x9e3779b97f4a7c15ULL; h->a ^= h->a >> 31;
+		h->b = (h->b + w) * 0xc2b2ae3d27d4eb4fULL; h->b ^= h->b >> 29;
+	}
+	for (; i < n; i++) { h->a = (h->a ^ p[i]) * 0x100000001b3ULL; h->b = (h->b + p[i]) * 0xc2b2ae3d27d4eb4fULL; }
+}
+
+static void bh_name(const bh *h, uint64_t size, char *out, size_t n) { snprintf(out, n, "%016llx%016llx-%llu", (unsigned long long)h->a, (unsigned long long)h->b, (unsigned long long)size); }
+
+/* the blob name of a file's content: remembered by the file's identity */
+static bool blob_name_of_file(const char *store, const char *path, char *name, size_t n)
+{
+	struct stat st;
+	char idp[2400];
+	FILE *f;
+	bh h = { 0x243f6a8885a308d3ULL, 0x13198a2e03707344ULL };
+	uint8_t *buf;
+	size_t got;
+
+	if (stat(path, &st) != 0) return false;
+	snprintf(idp, sizeof idp, "%s/ids/%llx-%llx-%llx-%lld.%ld", store, (unsigned long long)st.st_dev, (unsigned long long)st.st_ino, (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec);
+	if ((f = fopen(idp, "r"))) {
+		bool ok = fgets(name, (int)n, f) != NULL;
+		fclose(f);
+		if (ok && name[0]) return true;
+	}
+	if (!(f = fopen(path, "rb"))) return false;
+	buf = malloc(1 << 22);
+	while ((got = fread(buf, 1, 1 << 22, f)) > 0) bh_update(&h, buf, got);
+	free(buf);
+	fclose(f);
+	bh_name(&h, (uint64_t)st.st_size, name, n);
+	if ((f = fopen(idp, "w"))) { fputs(name, f); fclose(f); }
+	return true;
+}
+
+/* puts tmp (a complete file) into the store as `name` (unless a blob of that name is there already) */
+static bool blob_commit(const char *store, const char *tmp, const char *name, char *blob, size_t n)
+{
+	snprintf(blob, n, "%s/%s", store, name);
+	if (access(blob, F_OK) == 0) { unlink(tmp); return true; }
+	if (rename(tmp, blob) == 0) return true;
+	unlink(tmp);
+	return false;
+}
+
+static bool blob_of_file(const char *store, const char *path, char *blob, size_t n)
+{
+	char name[96], tmp[2400];
+	static unsigned seq;
+
+	if (!blob_name_of_file(store, path, name, sizeof name)) return false;
+	snprintf(blob, n, "%s/%s", store, name);
+	if (access(blob, F_OK) == 0) return true;
+	snprintf(tmp, sizeof tmp, "%s/.tmp.%d.%u", store, (int)getpid(), __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED));
+	if (link(path, tmp) != 0 && !file_copy(path, tmp)) { unlink(tmp); return false; }
+	return blob_commit(store, tmp, name, blob, n);
+}
+
+/* links `to` to the blob (a copy where links do not work) */
+static bool blob_place(const char *blob, const char *to)
+{
+	unlink(to);
+	return link(blob, to) == 0 || file_copy(blob, to);
+}
+
+/* the file at path becomes a link to the blob of its content (files that ONNX Runtime wrote itself: optimized.bin) */
+static void blob_adopt(const char *store, const char *path)
+{
+	char blob[2400], tmp[2400];
+
+	if (!blob_of_file(store, path, blob, sizeof blob)) return;
+	snprintf(tmp, sizeof tmp, "%s.adopt.%d", path, (int)getpid());
+	if (link(blob, tmp) == 0 && rename(tmp, path) != 0) unlink(tmp);
+}
+
+/* ---- the size cap ---- */
+
+typedef struct { dev_t dev; ino_t ino; uint32_t seen; nlink_t nlink; uint64_t bytes; } inode_use;
+typedef struct { inode_use *v; size_t n, cap; } inode_set;
+
+static inode_use *inode_note(inode_set *s, const struct stat *st)
+{
+	for (size_t i = 0; i < s->n; i++) if (s->v[i].ino == st->st_ino && s->v[i].dev == st->st_dev) { s->v[i].seen++; return &s->v[i]; }
+	if (s->n == s->cap) { s->cap = s->cap ? s->cap * 2 : 256; s->v = realloc(s->v, s->cap * sizeof *s->v); }
+	s->v[s->n] = (inode_use){ st->st_dev, st->st_ino, 1, st->st_nlink, (uint64_t)st->st_blocks * 512 };
+	return &s->v[s->n++];
+}
+
+static void inode_walk(inode_set *s, const char *dir, int depth)
+{
+	DIR *d = opendir(dir);
+	struct dirent *e;
+	char p[2400];
+	struct stat st;
+
+	if (!d) return;
+	while ((e = readdir(d))) {
+		if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue;
+		snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+		if (lstat(p, &st) != 0) continue;
+		if (S_ISDIR(st.st_mode)) { if (depth < 3) inode_walk(s, p, depth + 1); }
+		else if (S_ISREG(st.st_mode)) inode_note(s, &st);
+	}
+	closedir(d);
+}
+
+/* the bytes the cache takes: every inode once, not counting files that are also linked from outside it (a weight file the store links) */
+static uint64_t cache_bytes(const char *root)
+{
+	inode_set s = { 0 };
+	uint64_t total = 0;
+
+	inode_walk(&s, root, 0);
+	for (size_t i = 0; i < s.n; i++) if (s.v[i].seen >= s.v[i].nlink) total += s.v[i].bytes;
+	free(s.v);
+	return total;
+}
+
+static void tree_remove(const char *dir)
+{
+	DIR *d = opendir(dir);
+	struct dirent *e;
+	char p[2400];
+	struct stat st;
+
+	if (d) {
+		while ((e = readdir(d))) {
+			if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue;
+			snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+			if (lstat(p, &st) == 0 && S_ISDIR(st.st_mode)) tree_remove(p); else unlink(p);
+		}
+		closedir(d);
+	}
+	rmdir(dir);
+}
+
+static bool is_session_name(const char *n) { size_t k = strspn(n, "0123456789abcdef"); return k == 32 && !n[k]; }
+
+/* blobs that no session directory links any more (and their remembered names) */
+static void blobs_collect(const char *store)
+{
+	DIR *d = opendir(store);
+	struct dirent *e;
+	char p[2700], ids[2400];
+	struct stat st;
+
+	if (!d) return;
+	while ((e = readdir(d))) {
+		if (e->d_name[0] == '.' && strncmp(e->d_name, ".tmp.", 5)) continue;
+		snprintf(p, sizeof p, "%s/%s", store, e->d_name);
+		if (lstat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+		if (!strncmp(e->d_name, ".tmp.", 5)) { if (st.st_mtime < time(NULL) - 86400) unlink(p); continue; }   /* a writer that died */
+		if (st.st_nlink == 1) unlink(p);
+	}
+	closedir(d);
+	snprintf(ids, sizeof ids, "%s/ids", store);
+	if ((d = opendir(ids))) {   /* names of blobs that are gone are computed again when needed: drop those of files that changed or vanished */
+		while ((e = readdir(d))) {
+			char name[96] = "", bp[2400];
+			FILE *f;
+
+			if (e->d_name[0] == '.') continue;
+			snprintf(p, sizeof p, "%s/%s", ids, e->d_name);
+			if ((f = fopen(p, "r"))) { if (!fgets(name, sizeof name, f)) name[0] = 0; fclose(f); }
+			snprintf(bp, sizeof bp, "%s/%s", store, name);
+			if (!name[0] || access(bp, F_OK) != 0) unlink(p);
+		}
+		closedir(d);
+	}
+}
+
+typedef struct { char name[256]; time_t used; } sess_use;
+static int sess_cmp(const void *a, const void *b) { time_t x = ((const sess_use *)a)->used, y = ((const sess_use *)b)->used; return x < y ? -1 : x > y; }
+
+static void cache_trim(const char *root, uint64_t cap, const char *keep)
+{
+	DIR *d;
+	struct dirent *e;
+	sess_use *v = NULL;
+	size_t n = 0, cap_v = 0;
+	char p[2400], store[2400];
+	time_t now = time(NULL);
+
+	snprintf(store, sizeof store, "%s/blobs", root);
+	blobs_collect(store);
+	if (!cap || cache_bytes(root) <= cap || !(d = opendir(root))) return;
+	while ((e = readdir(d))) {
+		struct stat st;
+
+		if (!is_session_name(e->d_name) || !strcmp(e->d_name, keep)) continue;
+		snprintf(p, sizeof p, "%s/%s/ready", root, e->d_name);
+		if (stat(p, &st) != 0) { snprintf(p, sizeof p, "%s/%s", root, e->d_name); if (stat(p, &st) != 0) continue; }   /* unfinished: by the directory's own time */
+		if (st.st_mtime > now - 60) continue;
+		if (n == cap_v) { cap_v = cap_v ? cap_v * 2 : 32; v = realloc(v, cap_v * sizeof *v); }
+		snprintf(v[n].name, sizeof v[n].name, "%s", e->d_name);
+		v[n++].used = st.st_mtime;
+	}
+	closedir(d);
+	qsort(v, n, sizeof *v, sess_cmp);
+	for (size_t i = 0; i < n && cache_bytes(root) > cap; i++) {
+		snprintf(p, sizeof p, "%s/%s", root, v[i].name);
+		tree_remove(p);
+		blobs_collect(store);
+	}
+	free(v);
+}
+
+static bool session_dir_fill(const char *root, const char *dir, const void *model_data, size_t model_len, const bo_model *m)
+{
+	char path[1200], to[1200], store[1200], ids[2400], blob[2400];
 	FILE *f;
 
-	if (!dir_make(dir)) return false;
+	snprintf(store, sizeof store, "%s/blobs", root);
+	snprintf(ids, sizeof ids, "%s/ids", store);
+	if (!dir_make(dir) || !dir_make(ids)) return false;
 	for (uint32_t i = 0; i < m->nfiles; i++) {
 		snprintf(to, sizeof to, "%s/f%u", dir, i);
-		unlink(to);
-		if (link(m->files[i], to) != 0 && !file_copy(m->files[i], to)) return false;
+		if (!blob_of_file(store, m->files[i], blob, sizeof blob) || !blob_place(blob, to)) return false;
 	}
 	if (m->blob_len) {
-		snprintf(path, sizeof path, "%s/data.bin", dir);
-		if (!(f = fopen(path, "wb"))) return false;
-		for (uint32_t i = 0; i < m->next; i++) {
+		bh h = { 0x243f6a8885a308d3ULL, 0x13198a2e03707344ULL };
+		char name[96], tmp[2400];
+		uint64_t at = 0;
+		static const char zeros[4096];
+
+		snprintf(tmp, sizeof tmp, "%s/.tmp.%d.data", store, (int)getpid());
+		if (!(f = fopen(tmp, "wb"))) return false;
+		for (uint32_t i = 0; i < m->next; i++) {   /* in file order (the hash is of the bytes as they lie in the file, gaps zero) */
 			if (!m->ext[i].in_blob) continue;
-			if (fseek(f, (long)m->ext[i].blob_off, SEEK_SET) != 0 || fwrite(m->ext[i].ptr, 1, m->ext[i].len, f) != m->ext[i].len) { fclose(f); return false; }
+			while (at < m->ext[i].blob_off) { size_t k = m->ext[i].blob_off - at > sizeof zeros ? sizeof zeros : (size_t)(m->ext[i].blob_off - at); bh_update(&h, zeros, k); at += k; }
+			if (fseek(f, (long)m->ext[i].blob_off, SEEK_SET) != 0 || fwrite(m->ext[i].ptr, 1, m->ext[i].len, f) != m->ext[i].len) { fclose(f); unlink(tmp); return false; }
+			bh_update(&h, m->ext[i].ptr, m->ext[i].len);
+			at += m->ext[i].len;
 		}
-		if (fclose(f) != 0) return false;
+		if (fclose(f) != 0) { unlink(tmp); return false; }
+		bh_name(&h, at, name, sizeof name);
+		snprintf(path, sizeof path, "%s/data.bin", dir);
+		if (!blob_commit(store, tmp, name, blob, sizeof blob) || !blob_place(blob, path)) return false;
 	}
 	snprintf(path, sizeof path, "%s/model.onnx", dir);
 	if (!(f = fopen(path, "wb"))) return false;
@@ -367,7 +621,7 @@ OrtSession *bo_session_create_ext(const bo_session_opts *o, const void *model_da
 	if (!e) return NULL;
 	if (m && m->file_mode) {
 		if (!session_dir_for(o, model_data, model_len, m, dir, sizeof dir, &fresh)) { bo_fail(SK_E_IO, "Cannot read the weight files of the session"); return NULL; }
-		if (fresh && !session_dir_fill(dir, model_data, model_len, m)) { bo_fail(SK_E_IO, "Cannot write the session directory '%s': %s", dir, strerror(errno)); return NULL; }
+		if (fresh && !session_dir_fill(o->session_dir, dir, model_data, model_len, m)) { bo_fail(SK_E_IO, "Cannot write the session directory '%s': %s", dir, strerror(errno)); return NULL; }
 		snprintf(opath, sizeof opath, "%s/opt/optimized.onnx", dir);
 		have_opt = o->optimized_cache && access(opath, F_OK) == 0;
 		snprintf(mpath, sizeof mpath, "%s/%s", dir, have_opt ? "opt/optimized.onnx" : "model.onnx");
@@ -449,12 +703,20 @@ OrtSession *bo_session_create_ext(const bo_session_opts *o, const void *model_da
 		if (!bo_check(sst)) goto fail;
 	}
 	bo_api->ReleaseSessionOptions(so);
-	if (save_opt) rename(otmp, odir);
-	if (fresh) {
+	if (save_opt && rename(otmp, odir) == 0) {
+		char store[1200], ob[1300];
+
+		snprintf(store, sizeof store, "%s/blobs", o->session_dir);
+		snprintf(ob, sizeof ob, "%s/optimized.bin", odir);
+		if (access(ob, F_OK) == 0) blob_adopt(store, ob);
+	}
+	if (m && m->file_mode) {
 		FILE *rf;
 
 		snprintf(opath, sizeof opath, "%s/ready", dir);
-		if ((rf = fopen(opath, "wb"))) fclose(rf);
+		if (fresh) { if ((rf = fopen(opath, "wb"))) fclose(rf); }
+		else utimensat(AT_FDCWD, opath, NULL, 0);   /* the time of the last use, for the eviction */
+		if (fresh || save_opt) cache_trim(o->session_dir, o->session_cache_max, strrchr(dir, '/') + 1);
 	}
 #if defined(__GLIBC__)
 	/* creating the session copied every initializer once (ONNX Runtime does that for the memory it is given) and freed the copies when they were on the device: the heap would keep them */

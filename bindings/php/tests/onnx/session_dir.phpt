@@ -1,5 +1,5 @@
 --TEST--
-session_dir: weights that are mapped files are given to onnxruntime as files (a session directory with the model and links), with and without the saved optimized graph; results equal the reference backend
+session_dir: weights that are mapped files are given to onnxruntime as files (a session directory with the model and links), with and without the saved optimized graph; weights stored once per cache, least recently used directories evicted under the cap; results equal the reference backend
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !\Skein\onnx\available()) die('skip ONNX Runtime not available (set SKEIN_ONNXRUNTIME_LIBRARY)'); ?>
 --FILE--
@@ -29,6 +29,14 @@ foreach ([['session_dir' => "$dir/s"], ['session_dir' => "$dir/s"], ['session_di
 $s = glob("$dir/s/*/model.onnx"); $o = glob("$dir/o/*/opt/optimized.onnx");
 echo count($s), ' session directory, ', is_file(glob("$dir/s/*/ready")[0]) ? 'ready' : 'not ready', ', ', count(glob("$dir/s/*/f0")), " link\n";
 echo count($o), " optimized graph\n";
+// another variant in the same cache shares the weights (one blob, linked from both directories)
+Skein\contiguous($g->withBackend('onnxruntime', ['session_dir' => "$dir/s", 'threads' => 1])->compute(['x' => $xt])[0])->compute();
+$f = glob("$dir/s/*/f0");
+echo count($f), ' directories, ', fileinode($f[0]) === fileinode($f[1]) ? 'one copy' : 'two copies', ' of the weights, ', count(glob("$dir/s/blobs/*-*")), " blob\n";
+// the cap: directories not used for an hour are evicted while the cache is too large; the blob stays while a directory links it
+foreach (glob("$dir/s/*/ready") as $r) touch($r, time() - 3600);
+Skein\contiguous($g->withBackend('onnxruntime', ['session_dir' => "$dir/s", 'threads' => 2, 'session_cache_max' => 1])->compute(['x' => $xt])[0])->compute();
+echo count(glob("$dir/s/*/f0")), ' directory after the cap, ', count(glob("$dir/s/blobs/*-*")), " blob\n";
 exec('rm -rf ' . escapeshellarg($dir));
 ?>
 --EXPECT--
@@ -38,3 +46,5 @@ run 2: ok
 run 3: ok
 1 session directory, ready, 1 link
 1 optimized graph
+2 directories, one copy of the weights, 1 blob
+1 directory after the cap, 1 blob

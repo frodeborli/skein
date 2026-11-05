@@ -58,10 +58,12 @@ typedef struct {
 	char config[512];                 /* config => {"key": "value"}: session config entries, as lines 'key=value' */
 	bool optimized_cache;
 	char session_dir[512];
+	uint64_t session_cache_max;       /* bytes the session_dir cache may hold (least recently used sessions are evicted); 0: no cap */
 	char optimized_model[512];
 } bo_session_opts;
 void bo_opts_default(bo_session_opts *o);
 /* the options of sk_backend_spec ("key=<json>"); unknown keys are ignored (they may be another layer's) */
+uint64_t bo_parse_size(const char *s);   /* "100G", "512M", "123456": bytes */
 bool bo_opts_parse(bo_session_opts *o, const char *const *options, size_t n);
 void bo_opts_key(const bo_session_opts *o, char *buf, size_t n);
 OrtSession *bo_session_shared(const bo_session_opts *o, const uint8_t *model, size_t len);
