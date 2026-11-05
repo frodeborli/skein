@@ -38,10 +38,6 @@ function cuda_info(): array {}
 function copy_into(\Buffers\Tensor $dst, \Buffers\Tensor $src): void {}
 /** @internal A read-only Tensor over the memory of a Tensor (constants of the importer are folded into memory that may then be treated as weights: baked into the plan). */
 function _freeze(\Buffers\Tensor $t): \Buffers\Tensor {}
-/** @internal The reader of ONNX files, for the importer. */
-function _parse(string $path): array {}
-/** @internal An ONNX operator as an external node of the graph. */
-function _external(string $raw, string $op, string $domain, int $opset, array $present, array $operands, array $outputs, ?string $decomposer = null): array {}
 
 /** The CUDA device `cuda:N` of the onnxruntime backend, as a Buffers\Device: tensors on it are CUDA memory ($t->to(new CudaDevice(0)) uploads, ->to(CpuDevice::get()) downloads). */
 final class CudaDevice

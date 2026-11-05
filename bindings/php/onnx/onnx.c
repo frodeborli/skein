@@ -1,6 +1,6 @@
-/* Skein\onnx\: the ONNX importer (importer.php, run in PHP over the parser of parse.c), save() and the state of the onnxruntime plugin (through its
- * own API, skein_onnxruntime.h), ONNX operators as external nodes, and Skein\onnx\CudaDevice (a Buffers\Device for CUDA memory of that backend).
- * Ported from ext-buffers-onnx (model.c, node.c, cuda.c, buffers_onnx.c); the backend itself is the plugin now. */
+/* Skein\onnx\: load() over libskein's ONNX importer (sk_onnx_load), save() and the state of the onnxruntime plugin (through its own API,
+ * skein_onnxruntime.h), and Skein\onnx\CudaDevice (a Buffers\Device for CUDA memory of that backend). Ported from ext-buffers-onnx
+ * (model.c, node.c, cuda.c, buffers_onnx.c); the backend itself is the plugin now. */
 #include "../php_skein.h"
 #include "onnx.h"
 #include "skein_onnxruntime.h"
@@ -10,7 +10,6 @@
 #include "ext/spl/spl_exceptions.h"
 #include "SAPI.h"
 #include "onnx_arginfo.h"
-#include "importer_php.h"
 
 static zend_class_entry *ce_cuda;
 static zend_object_handlers cuda_handlers;
@@ -94,24 +93,67 @@ static bool encode(zval *v, smart_str *s)
 	return php_json_encode(s, v, PHP_JSON_UNESCAPED_SLASHES | PHP_JSON_UNESCAPED_UNICODE | PHP_JSON_PRESERVE_ZERO_FRACTION) == SUCCESS;
 }
 
-/* Skein\onnx\load() as an importer: the file becomes Expressions (importer.php) */
+/* Skein\onnx\load() as an importer: libskein's sk_onnx_load() turns the file into expressions. The providers and options other than the
+ * importer's own (fold, kv_cache) pin the graph to the onnxruntime backend with them. */
 static void import_model(zend_string *path, HashTable *providers, HashTable *options, zval *return_value)
 {
-	zval fname, params[3], ret;
+	smart_str *opts;
+	const char **optv;
+	uint32_t n = 0, cap = (options ? zend_hash_num_elements(options) : 0) + 2;
+	bool explicit_ = false;
+	sk_backend_spec spec;
+	sk_graph *g = NULL;
+	zval *p, pv;
 
-	if (!zend_hash_str_exists(CG(class_table), ZEND_STRL("skein\\onnx\\importer"))) {
-		if (zend_eval_stringl(importer_src, sizeof importer_src - 1, NULL, "skein onnx importer") == FAILURE || EG(exception)) {
-			if (!EG(exception)) zend_throw_error(NULL, "The ONNX importer could not be compiled");
-			return;
-		}
+	if (providers) {
+		ZEND_HASH_FOREACH_VAL(providers, p) {
+			ZVAL_DEREF(p);
+			if (Z_TYPE_P(p) != IS_STRING) { zend_value_error("Unknown provider '%s' (this version knows 'cpu' and 'cuda')", zend_zval_type_name(p)); return; }
+			{
+				const char *v = Z_STRVAL_P(p);
+				bool ok = !strcasecmp(v, "cpu") || !strcasecmp(v, "cuda");
+
+				if (!ok && !strncasecmp(v, "cuda:", 5) && v[5]) { ok = true; for (const char *q = v + 5; *q; q++) if (*q < '0' || *q > '9') ok = false; }
+				if (!ok) { zend_value_error("Unknown provider '%s' (this version knows 'cpu' and 'cuda')", v); return; }
+			}
+		} ZEND_HASH_FOREACH_END();
+		explicit_ = !(zend_hash_num_elements(providers) == 1 && (p = zend_hash_index_find(providers, 0)) && Z_TYPE_P(p) == IS_STRING && !strcmp(Z_STRVAL_P(p), "cpu"));
 	}
-	ZVAL_STR_COPY(&params[0], path);
-	if (providers) { ZVAL_ARR(&params[1], zend_array_dup(providers)); } else { array_init(&params[1]); add_next_index_string(&params[1], "cpu"); }
-	if (options) { ZVAL_ARR(&params[2], zend_array_dup(options)); } else array_init(&params[2]);
-	ZVAL_STRING(&fname, "Skein\\onnx\\Importer::load");
-	if (call_user_function(NULL, NULL, &fname, &ret, 3, params) == SUCCESS && !EG(exception)) ZVAL_COPY_VALUE(return_value, &ret);
-	zval_ptr_dtor(&fname);
-	for (int i = 0; i < 3; i++) zval_ptr_dtor(&params[i]);
+	opts = ecalloc(cap, sizeof *opts);
+	optv = ecalloc(cap, sizeof *optv);
+	if (options) {
+		zend_string *k;
+		zval *v;
+
+		ZEND_HASH_FOREACH_STR_KEY_VAL(options, k, v) {
+			if (!k || zend_string_equals_literal(k, "import")) continue;
+			if (!zend_string_equals_literal(k, "fold") && !zend_string_equals_literal(k, "kv_cache")) explicit_ = true;
+			smart_str_append(&opts[n], k);
+			smart_str_appendc(&opts[n], '=');
+			if (zend_string_equals_literal(k, "fold")) smart_str_appends(&opts[n], zend_is_true(v) ? "true" : "false");
+			else encode(v, &opts[n]);
+			smart_str_0(&opts[n]);
+			n++;
+		} ZEND_HASH_FOREACH_END();
+	}
+	if (explicit_) {
+		if (providers) ZVAL_ARR(&pv, providers); else { array_init(&pv); add_next_index_string(&pv, "cpu"); }
+		smart_str_appends(&opts[n], "providers=");
+		encode(&pv, &opts[n]);
+		smart_str_0(&opts[n]);
+		n++;
+		if (!providers) zval_ptr_dtor(&pv);
+	}
+	for (uint32_t i = 0; i < n; i++) optv[i] = ZSTR_VAL(opts[i].s);
+	memset(&spec, 0, sizeof spec);
+	spec.struct_size = sizeof spec;
+	spec.backend = explicit_ ? "onnxruntime" : NULL;
+	spec.options = optv;
+	spec.noptions = n;
+	if (sk_onnx_load(ps_ctx(), ZSTR_VAL(path), &spec, &g) != SK_OK) ps_throw();
+	for (uint32_t i = 0; i < n; i++) smart_str_free(&opts[i]);
+	efree(opts); efree(optv);
+	if (g) RETVAL_OBJ(ps_graph_wrap(g));
 }
 
 zend_object *ps_graph_wrap(sk_graph *g);   /* graph.c */
@@ -223,72 +265,6 @@ ZEND_FUNCTION(Skein_onnx__freeze)
 	RETURN_OBJ(nt);
 }
 
-/* ---- ONNX operators as external nodes ---- */
-
-typedef struct {
-	char *decomposer;     /* the PHP callable (a static method name) that builds the decomposition */
-	uint8_t *raw; size_t rawlen;
-	char *op;
-	int64_t opset;
-	uint32_t nin, nout;
-	bool *present;
-} node_data;
-
-static void node_free(void *p)
-{
-	node_data *n = p;
-
-	free(n->decomposer); free(n->raw); free(n->op); free(n->present);
-	free(n);
-}
-
-static sk_status node_decompose(void *user_data, sk_context *ctx, const sk_expr *const *operands, size_t n, const sk_attr *attrs, size_t nattrs, sk_expr **outputs, size_t noutputs)
-{
-	node_data *nd = user_data;
-	zval inputs, node, fname, ret, params[3], *at;
-	uint32_t k = 0;
-	sk_status res = SK_E_VALUE;
-
-	(void)ctx; (void)n; (void)attrs; (void)nattrs;
-	if (!bo_parse_node_public(nd->raw, nd->rawlen, &node)) return SK_E_VALUE;
-	at = zend_hash_str_find(Z_ARRVAL(node), "attrs", 5);
-	array_init(&inputs);
-	for (uint32_t i = 0; i < nd->nin; i++) {
-		zval z;
-
-		if (nd->present[i]) ps_expr_to_zval((sk_expr *)operands[k++], &z); else ZVAL_NULL(&z);
-		add_next_index_zval(&inputs, &z);
-	}
-	ZVAL_COPY_VALUE(&params[0], &inputs);
-	ZVAL_COPY_VALUE(&params[1], at);
-	ZVAL_LONG(&params[2], nd->opset);
-	ZVAL_STRING(&fname, nd->decomposer);
-	if (call_user_function(NULL, NULL, &fname, &ret, 3, params) == SUCCESS && !EG(exception)) {
-		if (Z_TYPE(ret) == IS_ARRAY) {
-			zval *z;
-			uint32_t o = 0;
-
-			res = SK_OK;
-			ZEND_HASH_FOREACH_VAL(Z_ARRVAL(ret), z) {
-				ps_operand op;
-
-				if (o >= noutputs) break;
-				ZVAL_DEREF(z);
-				if (Z_TYPE_P(z) == IS_OBJECT) {
-					if (!ps_operand_from_zval(z, 0, &op)) { res = SK_E_VALUE; break; }
-					outputs[o] = op.e;
-				}
-				o++;
-			} ZEND_HASH_FOREACH_END();
-		} else zend_throw_error(NULL, "The decomposition of '%s' must return a list of outputs", nd->op);
-		zval_ptr_dtor(&ret);
-	}
-	zval_ptr_dtor(&fname);
-	zval_ptr_dtor(&inputs);
-	zval_ptr_dtor(&node);
-	return res;
-}
-
 /* Expression::$attributes of an ONNX node: its operator's attributes, parsed from the NodeProto */
 static void describe_node(const sk_attr *a, zval *attrs)
 {
@@ -302,127 +278,6 @@ static void describe_node(const sk_attr *a, zval *attrs)
 	} else zend_clear_exception();
 }
 extern void (*ps_describe_bytes)(const sk_attr *a, zval *attrs);
-
-/* Skein\onnx\_external(string $raw, string $op, string $domain, int $opset, array $present, array $operands, array $outputs, ?string $decomposer = null): array
- * $present: bool per input slot of the node; $operands: the Tensors/Expressions of the slots that are present; $outputs: [DType, ?shape] per output slot, null for an unused one */
-ZEND_FUNCTION(Skein_onnx__external)
-{
-	zend_string *raw, *op, *domain, *decomposer = NULL;
-	zend_long opset;
-	HashTable *present, *operands, *outputs;
-	node_data *nd;
-	sk_external_def def;
-	sk_attr at[6];
-	int64_t *pres;
-	sk_dtype *dts;
-	int32_t *nds;
-	int64_t (*dims)[BUFFERS_MAX_NDIM];
-	const int64_t **dimp;
-	ps_operand *ops;
-	sk_value *vals;
-	sk_expr **outs;
-	uint32_t i, nops = 0, nout;
-	smart_str key = {0};
-	const char *backends[1] = { "onnxruntime" };
-	zval *z;
-
-	ZEND_PARSE_PARAMETERS_START(7, 8)
-		Z_PARAM_STR(raw)
-		Z_PARAM_STR(op)
-		Z_PARAM_STR(domain)
-		Z_PARAM_LONG(opset)
-		Z_PARAM_ARRAY_HT(present)
-		Z_PARAM_ARRAY_HT(operands)
-		Z_PARAM_ARRAY_HT(outputs)
-		Z_PARAM_OPTIONAL
-		Z_PARAM_STR_OR_NULL(decomposer)
-	ZEND_PARSE_PARAMETERS_END();
-	nd = calloc(1, sizeof *nd);
-	nd->raw = malloc(ZSTR_LEN(raw) ? ZSTR_LEN(raw) : 1);
-	memcpy(nd->raw, ZSTR_VAL(raw), ZSTR_LEN(raw));
-	nd->rawlen = ZSTR_LEN(raw);
-	nd->op = strdup(ZSTR_VAL(op));
-	nd->opset = opset;
-	nd->nin = zend_hash_num_elements(present);
-	nd->present = calloc(nd->nin ? nd->nin : 1, sizeof(bool));
-	nd->nout = nout = zend_hash_num_elements(outputs);
-	if (decomposer) nd->decomposer = strdup(ZSTR_VAL(decomposer));
-	pres = ecalloc(nd->nin ? nd->nin : 1, sizeof *pres);
-	i = 0;
-	ZEND_HASH_FOREACH_VAL(present, z) { nd->present[i] = zend_is_true(z); pres[i] = nd->present[i]; i++; } ZEND_HASH_FOREACH_END();
-	dts = ecalloc(nout ? nout : 1, sizeof *dts);
-	nds = ecalloc(nout ? nout : 1, sizeof *nds);
-	dims = ecalloc(nout ? nout : 1, sizeof *dims);
-	dimp = ecalloc(nout ? nout : 1, sizeof *dimp);
-	i = 0;
-	ZEND_HASH_FOREACH_VAL(outputs, z) {
-		dts[i] = SK_DTYPE_UNKNOWN; nds[i] = -1; dimp[i] = dims[i];
-		if (Z_TYPE_P(z) == IS_ARRAY) {
-			zval *dt = zend_hash_index_find(Z_ARRVAL_P(z), 0), *sh = zend_hash_index_find(Z_ARRVAL_P(z), 1), *d;
-
-			if (dt && Z_TYPE_P(dt) == IS_OBJECT) dts[i] = (sk_dtype)buffers_dtype_from_object(Z_OBJ_P(dt));
-			if (sh && Z_TYPE_P(sh) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL_P(sh)) <= BUFFERS_MAX_NDIM) {
-				nds[i] = 0;
-				ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(sh), d) { dims[i][nds[i]++] = Z_TYPE_P(d) == IS_LONG ? Z_LVAL_P(d) : -1; } ZEND_HASH_FOREACH_END();
-			}
-		}
-		i++;
-	} ZEND_HASH_FOREACH_END();
-	/* the key: everything that decides what the node does (the attributes carry the bytes too) */
-	smart_str_appends(&key, "onnx-node:");
-	smart_str_appendl(&key, ZSTR_VAL(op), ZSTR_LEN(op));
-	smart_str_appendc(&key, ':');
-	smart_str_append_long(&key, opset);
-	smart_str_0(&key);
-	memset(at, 0, sizeof at);
-	at[0].name = "onnx_op"; at[0].kind = SK_ATTR_STRING; at[0].u.s = ZSTR_VAL(op);
-	at[1].name = "onnx_domain"; at[1].kind = SK_ATTR_STRING; at[1].u.s = ZSTR_VAL(domain);
-	at[2].name = "onnx_opset"; at[2].kind = SK_ATTR_INT; at[2].u.i = opset;
-	at[3].name = "onnx_present"; at[3].kind = SK_ATTR_INTS; at[3].u.ints.data = pres; at[3].u.ints.count = nd->nin;
-	at[4].name = "onnx_noutputs"; at[4].kind = SK_ATTR_INT; at[4].u.i = nout;
-	at[5].name = "onnx_node"; at[5].kind = SK_ATTR_BYTES; at[5].u.bytes.data = ZSTR_VAL(raw); at[5].u.bytes.size = ZSTR_LEN(raw);
-	ops = ecalloc(zend_hash_num_elements(operands) + 1, sizeof *ops);
-	vals = ecalloc(zend_hash_num_elements(operands) + 1, sizeof *vals);
-	outs = ecalloc(nout ? nout : 1, sizeof *outs);
-	ZEND_HASH_FOREACH_VAL(operands, z) {
-		ZVAL_DEREF(z);
-		if (Z_TYPE_P(z) != IS_OBJECT || !ps_operand_from_zval(z, 0, &ops[nops])) {
-			if (!EG(exception)) zend_type_error("An operand of '%s' must be a Tensor or an Expression", ZSTR_VAL(op));
-			goto fail;
-		}
-		vals[nops] = ps_operand_value(&ops[nops]);
-		nops++;
-	} ZEND_HASH_FOREACH_END();
-	memset(&def, 0, sizeof def);
-	def.struct_size = sizeof def;
-	def.name = nd->op;
-	def.key = ZSTR_VAL(key.s);
-	def.attrs = at;
-	def.nattrs = 6;
-	def.backends = backends;
-	def.nbackends = 1;
-	def.noutputs = nout;
-	def.output_dtypes = dts;
-	def.output_ndims = nds;
-	def.output_dims = dimp;
-	def.decompose = nd->decomposer ? node_decompose : NULL;
-	def.user_data = nd;
-	def.free_user_data = node_free;
-	if (sk_external(ps_ctx(), &def, vals, nops, outs, nout) != SK_OK) { ps_throw(); goto fail; }
-	nd = NULL;
-	array_init(return_value);
-	for (i = 0; i < nout; i++) {
-		zval o;
-		ps_expr_to_zval(outs[i], &o);
-		sk_expr_release(outs[i]);
-		add_next_index_zval(return_value, &o);
-	}
-fail:
-	if (nd) node_free(nd);
-	for (i = 0; i < nops; i++) ps_operand_release(&ops[i]);
-	efree(ops); efree(vals); efree(outs); efree(pres); efree(dts); efree(nds); efree(dims); efree(dimp);
-	smart_str_free(&key);
-}
 
 /* ---- Skein\onnx\CudaDevice ---- */
 

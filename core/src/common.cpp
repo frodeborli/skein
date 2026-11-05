@@ -154,8 +154,6 @@ SK_API sk_status sk_composite_load_file(sk_context *, const char *) { return NOT
 SK_API sk_status sk_graph_call(const sk_graph *, const sk_binding *, size_t, sk_named_expr **, size_t *) { return NOT_IMPLEMENTED("sk_graph_call()"); }
 SK_API sk_status sk_graph_plan(sk_graph *, char **) { return NOT_IMPLEMENTED("sk_graph_plan()"); }
 SK_API void sk_free_string(char *s) { free(s); }
-SK_API sk_status sk_onnx_load(sk_context *, const char *, const sk_backend_spec *, sk_graph **) { return NOT_IMPLEMENTED("sk_onnx_load()"); }
-SK_API sk_status sk_onnx_save(const sk_graph *, const char *) { return NOT_IMPLEMENTED("sk_onnx_save()"); }
 SK_API sk_status sk_node_register(sk_context *, const char *, const char *, const char *const *) { return NOT_IMPLEMENTED("sk_node_register()"); }
 SK_API sk_status sk_node_unregister(sk_context *, const char *) { return NOT_IMPLEMENTED("sk_node_unregister()"); }
 

@@ -467,8 +467,14 @@ SK_API sk_status sk_graph_plan(sk_graph *g, char **json_out);   /* not implement
 SK_API void sk_free_string(char *s);
 
 /* ONNX import/export (the importer lives in libskein). */
-SK_API sk_status sk_onnx_load(sk_context *ctx, const char *path, const sk_backend_spec *spec_or_null, sk_graph **out);   /* not implemented in 0.1 */
-SK_API sk_status sk_onnx_save(const sk_graph *g, const char *path);   /* not implemented in 0.1 */
+/* An ONNX model as a graph of expressions: primitives, composites (the node with a decomposition: LayerNormalization, RotaryEmbedding,
+ * GroupQueryAttention ...) and opaque external nodes (onnxruntime only) for operators without a mapping. Constant subgraphs are computed
+ * once at import (fold); initializers of 4 KiB or more stay views of the mapped model or external data files (sk_constant_file).
+ * spec: NULL, or options for the importer, "fold=false" and "kv_cache=\"shared\"" (GroupQueryAttention with one key/value buffer
+ * for past and present), and when spec->backend is set the graph is returned with that backend and the remaining options. */
+SK_API sk_status sk_onnx_load(sk_context *ctx, const char *path, const sk_backend_spec *spec_or_null, sk_graph **out);
+/* The program of a graph as an ONNX model file: the onnxruntime plugin's translation (SK_E_UNSUPPORTED without the plugin). */
+SK_API sk_status sk_onnx_save(const sk_graph *g, const char *path);
 
 /* ===================================================================================================================
  * Running: jobs
