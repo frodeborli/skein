@@ -123,7 +123,9 @@ typedef struct sk_completion sk_completion;
  *     outputs[i] (the slot, owned by libskein) before calling complete(). Ownership of those allocated tensors
  *     transfers to libskein AT the call complete(c, SK_OK, ...).
  *   - complete() with any status other than SK_OK: the backend must first release whatever it allocated for the
- *     run and leave those slots NULL; libskein takes ownership of nothing. Destinations given by libskein
+ *     run and leave those slots NULL; libskein takes ownership of nothing. complete(c, SK_E_UNSUPPORTED, ...) asks libskein to make
+ *     the run again synchronously with run() on the thread that collects the job (a backend words some errors there, or hands the
+ *     run to the reference backend). Destinations given by libskein
  *     (outputs[i] != NULL on entry) may contain partial data and are reported as unspecified.
  *   - The plan stays valid while any of its runs is in flight: libskein calls free_plan() only after every run of
  *     that plan has completed.

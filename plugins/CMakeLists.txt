@@ -1,1 +1,6 @@
-
+if(SKEIN_PLUGIN_ONNXRUNTIME)
+  add_subdirectory(onnxruntime)
+endif()
+if(SKEIN_PLUGIN_IREE)
+  add_subdirectory(iree)
+endif()

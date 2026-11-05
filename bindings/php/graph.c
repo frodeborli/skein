@@ -687,6 +687,27 @@ static ZEND_NAMED_FUNCTION(hook_dimensions)
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_graph_hook_array, 0, 0, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
 
+/* a Graph object over a libskein graph (taken): outputs and inputs as libskein names them */
+zend_object *ps_graph_wrap(sk_graph *sg)
+{
+	zval obj;
+	ps_graph *n;
+	const sk_named_expr *outs;
+	size_t nout;
+
+	object_init_ex(&obj, ps_ce_graph);
+	n = graph_from(Z_OBJ(obj));
+	n->g = sg;
+	sk_graph_outputs(sg, &outs, &nout);
+	for (size_t i = 0; i < nout; i++) {
+		zval z;
+		ps_expr_to_zval(outs[i].expr, &z);
+		zend_symtable_str_update(&n->outs, outs[i].name, strlen(outs[i].name), &z);
+	}
+	graph_fill_inputs(n);
+	return Z_OBJ(obj);
+}
+
 /* the libskein graph of a Graph object (for the other parts of the binding: onnx save, iree compile) */
 sk_graph *ps_graph_handle(zend_object *o) { return o && o->ce == ps_ce_graph ? graph_from(o)->g : NULL; }
 

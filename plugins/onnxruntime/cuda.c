@@ -1,0 +1,112 @@
+/* The CUDA runtime, loaded with dlopen like ONNX Runtime itself (nothing is linked: a machine without CUDA only loses the CUDA devices). It copies
+ * between host and device memory and allocates device memory for the scalars of CUDA graph runs. The runtime API shares the primary context with
+ * ONNX Runtime's CUDA execution provider, so the memory of both is the same memory. Ported from ext-buffers-onnx (cuda.c; the PHP device class
+ * lives in php-skein now). */
+#include "bo.h"
+#include <dlfcn.h>
+#include <pthread.h>
+
+static void *rt;
+static char rt_error[512];
+static int rt_devices;
+static int (*p_count)(int *), (*p_set)(int), (*p_malloc)(void **, size_t), (*p_free)(void *), (*p_memcpy)(void *, const void *, size_t, int), (*p_sync)(void);
+static const char *(*p_errstr)(int);
+
+static OrtMemoryInfo *infos[16];
+static pthread_mutex_t info_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool rt_tried;
+static pthread_mutex_t rt_lock = PTHREAD_MUTEX_INITIALIZER;
+
+const char *bo_cuda_error(void) { return rt_error; }
+
+static bool load_runtime(void)
+{
+	const char *env = getenv("SKEIN_CUDART");
+	const char *names[] = { env && env[0] ? env : "libcudart.so.12", "libcudart.so", NULL };
+
+	for (int i = 0; names[i] && !rt; i++) rt = dlopen(names[i], RTLD_NOW | RTLD_GLOBAL);
+	if (!rt) {
+		snprintf(rt_error, sizeof rt_error, "The CUDA runtime was not found (dlopen of %s: %s). Install CUDA 12 (libcudart.so.12, with cuBLAS 12 and cuDNN 9 for ONNX Runtime) and put it on the library path (LD_LIBRARY_PATH or ldconfig), or name the library in SKEIN_CUDART",
+			names[0], dlerror());
+		return false;
+	}
+	*(void **)&p_count = dlsym(rt, "cudaGetDeviceCount");
+	*(void **)&p_set = dlsym(rt, "cudaSetDevice");
+	*(void **)&p_malloc = dlsym(rt, "cudaMalloc");
+	*(void **)&p_free = dlsym(rt, "cudaFree");
+	*(void **)&p_memcpy = dlsym(rt, "cudaMemcpy");
+	*(void **)&p_sync = dlsym(rt, "cudaDeviceSynchronize");
+	*(void **)&p_errstr = dlsym(rt, "cudaGetErrorString");
+	if (!p_count || !p_set || !p_malloc || !p_free || !p_memcpy || !p_sync || !p_errstr) {
+		snprintf(rt_error, sizeof rt_error, "The CUDA runtime library lacks cudaMalloc/cudaMemcpy and friends: it is not a CUDA runtime");
+		rt = NULL;
+		return false;
+	}
+	if (p_count(&rt_devices) != 0 || rt_devices < 1) {
+		snprintf(rt_error, sizeof rt_error, "The CUDA runtime found no GPU (driver missing or no device)");
+		rt_devices = 0;
+		return false;
+	}
+	return true;
+}
+
+/* the CUDA runtime is loaded (and the driver started: that is not free) the first time anything asks for it */
+static void ensure_runtime(void)
+{
+	pthread_mutex_lock(&rt_lock);
+	if (!rt_tried) { rt_tried = true; load_runtime(); }
+	pthread_mutex_unlock(&rt_lock);
+}
+
+int bo_cuda_device_count(void) { ensure_runtime(); return rt_devices; }
+
+static bool cuda_ok(int rc, const char *what)
+{
+	if (rc == 0) return true;
+	return bo_fail(SK_E_DEVICE, "CUDA %s failed: %s", what, p_errstr ? p_errstr(rc) : "error");
+}
+
+static bool need_runtime(void)
+{
+	ensure_runtime();
+	if (rt && rt_devices) return true;
+	return bo_fail(SK_E_DEVICE, "%s", rt_error[0] ? rt_error : "CUDA is not available");
+}
+
+OrtMemoryInfo *bo_cuda_meminfo(int dev)
+{
+	OrtMemoryInfo *mi = NULL;
+
+	if (dev < 0 || dev >= 16 || !bo_api) return NULL;
+	pthread_mutex_lock(&info_lock);
+	if (!infos[dev]) {
+		OrtStatus *st = bo_api->CreateMemoryInfo("Cuda", OrtDeviceAllocator, dev, OrtMemTypeDefault, &infos[dev]);
+
+		if (st) { bo_api->ReleaseStatus(st); infos[dev] = NULL; }
+	}
+	mi = infos[dev];
+	pthread_mutex_unlock(&info_lock);
+	return mi;
+}
+
+bool bo_cuda_copy(void *dst, const void *src, size_t n, int kind, int dev)
+{
+	if (!need_runtime()) return false;
+	if (dev >= 0 && !cuda_ok(p_set(dev), "cudaSetDevice")) return false;
+	return cuda_ok(p_memcpy(dst, src, n, kind), "cudaMemcpy");
+}
+
+void *bo_cuda_alloc(size_t n, int dev)
+{
+	void *p = NULL;
+
+	if (!need_runtime() || !cuda_ok(p_set(dev), "cudaSetDevice") || !cuda_ok(p_malloc(&p, n ? n : 1), "cudaMalloc")) return NULL;
+	return p;
+}
+
+void bo_cuda_release(void *p) { if (p && p_free) p_free(p); }
+
+void bo_cuda_shutdown(void)
+{
+	for (int i = 0; i < 16; i++) if (infos[i] && bo_api) { bo_api->ReleaseMemoryInfo(infos[i]); infos[i] = NULL; }
+}

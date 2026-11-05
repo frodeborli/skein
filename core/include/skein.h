@@ -200,7 +200,9 @@ SK_API sk_status sk_transfer(sk_context *ctx, const DLManagedTensorVersioned *sr
 SK_API sk_status sk_copy(sk_context *ctx, DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src);
 
 /* A function a plugin exports for its own, backend-specific API (an AOT compiler, a model loader): dlsym() on the plugin that
- * registered `backend`. NULL with SK_E_UNSUPPORTED when it has none. The plugin documents its symbols in its own header. */
+ * registered `backend`, or, when no backend of that name is registered, on any loaded plugin that exports the symbol (a plugin
+ * whose runtime library is missing registers no backend but can still say why). NULL with SK_E_UNSUPPORTED when there is none.
+ * The plugin documents its symbols in its own header. */
 SK_API sk_status sk_plugin_symbol(sk_context *ctx, const char *backend, const char *symbol, void **out);
 
 /* ===================================================================================================================

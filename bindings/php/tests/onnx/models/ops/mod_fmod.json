@@ -1,0 +1,1 @@
+{"inputs": {"a": {"dtype": "float32", "shape": [4], "data": [7.5, -7.5, 7.5, -7.5]}, "b": {"dtype": "float32", "shape": [4], "data": [2.0, 2.0, -2.0, -2.0]}}, "outputs": {"c": {"dtype": "float32", "shape": [4], "data": [1.5, -1.5, 1.5, -1.5]}}, "opaque": false}

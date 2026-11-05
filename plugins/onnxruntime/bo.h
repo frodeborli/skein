@@ -1,0 +1,147 @@
+/* The onnxruntime backend plugin of libskein: internal declarations. Ported from ext-buffers-onnx (php_buffers_onnx.h): the same
+ * translation and runtime code, with libskein programs and DLPack tensors in place of PHP objects, and errors reported through the host. */
+#ifndef BO_H
+#define BO_H
+
+#define _GNU_SOURCE 1
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "skein_plugin.h"
+#include "onnxruntime/onnxruntime_c_api.h"
+#include "pb.h"
+
+/* the allocator of the code this was ported from: plain malloc here */
+#define emalloc(n) malloc(n)
+#define ecalloc(n, s) calloc((n), (s))
+#define erealloc(p, n) realloc((p), (n))
+#define safe_emalloc(n, s, o) malloc((size_t)(n) * (s) + (o))
+#define safe_erealloc(p, n, s, o) realloc((p), (size_t)(n) * (s) + (o))
+#define efree(p) free(p)
+#define estrdup(s) strdup(s)
+#define estrndup(s, n) strndup((s), (n))
+
+extern const sk_host_api *bo_host;
+/* reports an error of a synchronous call (formatted) and returns false */
+bool bo_fail(sk_status st, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+#define bo_value_error(...) bo_fail(SK_E_VALUE, __VA_ARGS__)
+#define bo_error(...) bo_fail(SK_E_BACKEND, __VA_ARGS__)
+
+static inline uint32_t bo_dt_size(int dt) { sk_dtype_info i; return sk_dtype_describe((sk_dtype)dt, &i) == SK_OK ? i.size : 0; }
+static inline uint32_t bo_dt_bits(int dt) { sk_dtype_info i; return sk_dtype_describe((sk_dtype)dt, &i) == SK_OK ? i.bits : 0; }
+static inline const char *bo_dt_name(int dt) { sk_dtype_info i; return dt >= 0 && sk_dtype_describe((sk_dtype)dt, &i) == SK_OK ? i.name : "unknown"; }
+static inline int bo_promote(int a, int b) { sk_dtype r; return sk_dtype_promote((sk_dtype)a, (sk_dtype)b, &r) == SK_OK ? (int)r : -1; }
+static inline void bo_convert(int sdt, const void *s, int ddt, void *d) { sk_convert((sk_dtype)sdt, s, 1, (sk_dtype)ddt, d, 1, 1); }
+
+/* ---- ort.c: the library, loaded with dlopen ---- */
+
+extern const OrtApi *bo_api;          /* NULL until the library has been loaded */
+extern int bo_api_version;
+extern char bo_library_path[1024];
+extern char bo_library_version[64];
+extern char bo_load_error[600];
+bool bo_ort_load(void);               /* SKEIN_ONNXRUNTIME_LIBRARY (or BUFFERS_ONNX_LIBRARY); bo_load_error says why not */
+OrtEnv *bo_env(void);
+bool bo_check(OrtStatus *st);         /* false after reporting the status message (releases the status) */
+bool bo_require(void);
+
+typedef struct {
+	int threads;                      /* -1: the physical cores of the NUMA node (SKEIN_ONNXRUNTIME_THREADS overrides) */
+	int opt_level;
+	bool cuda;
+	bool cuda_graph;
+	int cuda_device;
+	bool cpu_only_listed;
+	bool no_cpu_arena;
+	char config[512];                 /* config => {"key": "value"}: session config entries, as lines 'key=value' */
+	bool optimized_cache;
+	char session_dir[512];
+	char optimized_model[512];
+} bo_session_opts;
+void bo_opts_default(bo_session_opts *o);
+/* the options of sk_backend_spec ("key=<json>"); unknown keys are ignored (they may be another layer's) */
+bool bo_opts_parse(bo_session_opts *o, const char *const *options, size_t n);
+void bo_opts_key(const bo_session_opts *o, char *buf, size_t n);
+OrtSession *bo_session_shared(const bo_session_opts *o, const uint8_t *model, size_t len);
+void bo_session_unref(OrtSession *s);
+void bo_sessions_free(void);
+uint32_t bo_sessions_count(void);
+struct bo_ext;
+OrtSession *bo_session_create(const bo_session_opts *o, const void *model_data, size_t model_len, const char *model_path);
+OrtSession *bo_session_create_ext(const bo_session_opts *o, const void *model_data, size_t model_len, const char *model_path, const void *model);
+
+/* ---- build.c: the translation of a program to an ONNX model ---- */
+
+typedef struct {
+	uint8_t *model; size_t model_len;
+	uint32_t nin;  int32_t *in_slot;  char **in_name;
+	uint32_t nout; int32_t *out_slot; char **out_name;
+	uint32_t nchk; char **chk_name; const char **chk_msg;
+	uint32_t next; struct bo_ext *ext;
+	bool file_mode;
+	uint32_t nfiles; char **files;
+	size_t blob_len;
+} bo_model;
+typedef struct bo_ext { char *name; const void *ptr; size_t len; int dtype; int nd; int64_t dims[SK_MAX_NDIM]; bool in_blob; uint64_t blob_off; } bo_ext;
+void bo_model_free(bo_model *m);
+typedef struct {
+	bool (*get)(void *ctx, int32_t slot, int *dtype, const int64_t **dims, int *ndim, const void **raw, size_t *len);
+	void *ctx;
+	bool (*origin)(void *ctx, int32_t slot, const char **path, uint64_t *off);
+} bo_consts;
+typedef struct {
+	const int32_t *steps; uint32_t n;
+	const int32_t *out_slots; const char *const *out_names; uint32_t nout;
+	const char *const *slot_names;
+	const bo_consts *consts;
+	bool half_native;
+	bool file_mode;
+} bo_job;
+bool bo_translate(const sk_program *p, const bo_job *job, bo_model *out, char *err, size_t errlen);
+bool bo_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen);
+int bo_onnx_type(int dtype);
+int bo_dtype_from_onnx(int onnx_type);
+
+/* ---- node.c: ONNX operators carried by external nodes (attributes onnx_node, onnx_op, onnx_domain, onnx_opset, onnx_present, onnx_noutputs) ---- */
+typedef struct {
+	const uint8_t *raw; size_t rawlen;
+	const char *op, *domain;
+	int64_t opset;
+	uint32_t nin;
+	const int64_t *present;
+	uint32_t nout;
+} bo_node;
+bool bo_node_of(const sk_step *s, bo_node *out);     /* false if the step is not an ONNX operator */
+void bo_node_emit(const bo_node *n, const char *const *ins, const char *const *outs, const char *name, pb *out);
+const sk_attr *bo_attr(const sk_step *s, const char *name);
+int64_t bo_attr_int(const sk_step *s, const char *name, int64_t def);
+double bo_attr_dbl(const sk_step *s, const char *name, double def);
+
+/* ---- cuda.c: the CUDA runtime (dlopen), for transfers and the memory of plans on a GPU ---- */
+const char *bo_cuda_error(void);
+int bo_cuda_device_count(void);
+OrtMemoryInfo *bo_cuda_meminfo(int dev);
+void *bo_cuda_alloc(size_t n, int dev);
+void bo_cuda_release(void *p);
+bool bo_cuda_copy(void *dst, const void *src, size_t n, int kind, int dev);   /* kind: 1 host to device, 2 device to host, 3 device to device */
+void bo_cuda_shutdown(void);
+
+/* ---- model.c: whole models run as one node (load(..., ['import' => false])) ---- */
+typedef struct bo_loaded bo_loaded;
+bo_loaded *bo_loaded_of(const sk_step *s, const bo_session_opts *opts);   /* a new reference, NULL (with the error) if the step is not one */
+bool bo_loaded_run(bo_loaded *m, OrtValue **in, OrtValue **out);
+void bo_loaded_release(bo_loaded *m);
+uint32_t bo_loaded_nout(bo_loaded *m);
+void bo_models_free(void);
+
+/* ---- backend.c ---- */
+extern OrtMemoryInfo *bo_cpu_info;
+OrtValue *bo_value_from_tensor(const DLManagedTensorVersioned *t, void **tmp);   /* zero-copy where contiguous; *tmp is a copy to free after the run */
+DLManagedTensorVersioned *bo_tensor_from_value(OrtValue *v);                     /* takes v; NULL after the error */
+bool bo_is_ours(const DLManagedTensorVersioned *t);
+sk_status bo_register(sk_register_backend_fn reg);
+void bo_backend_shutdown(void);
+
+#endif

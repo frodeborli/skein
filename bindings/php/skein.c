@@ -4,6 +4,7 @@
 #include "ext/spl/spl_exceptions.h"
 #include "zend_exceptions.h"
 #include "skein_arginfo.h"
+#include "onnx/onnx.h"
 
 ZEND_DECLARE_MODULE_GLOBALS(skein)
 
@@ -23,6 +24,9 @@ static PHP_INI_MH(OnUpdateBackend)
 PHP_INI_BEGIN()
 	PHP_INI_ENTRY("skein.backend", "", PHP_INI_ALL, OnUpdateBackend)
 	PHP_INI_ENTRY("skein.plugins", "", PHP_INI_SYSTEM, NULL)
+	PHP_INI_ENTRY("skein.onnxruntime_library", "", PHP_INI_SYSTEM, NULL)
+	PHP_INI_ENTRY("skein.onnxruntime_threads", "-1", PHP_INI_SYSTEM, NULL)
+	PHP_INI_ENTRY("skein.cudart", "", PHP_INI_SYSTEM, NULL)
 PHP_INI_END()
 
 static void ptr_dtor_none(zval *z) { (void)z; }
@@ -130,6 +134,7 @@ PHP_MINIT_FUNCTION(skein)
 	ps_expr_minit();
 	ps_graph_minit();
 	ps_composite_minit();
+	ps_onnx_minit();
 	if (buffers_set_operator_handler(ps_operator_handler) == FAILURE) {
 		zend_error(E_CORE_ERROR, "skein: another extension already registered the ext-buffers operator handler");
 		return FAILURE;
@@ -139,6 +144,7 @@ PHP_MINIT_FUNCTION(skein)
 
 PHP_MSHUTDOWN_FUNCTION(skein)
 {
+	ps_onnx_mshutdown();
 	UNREGISTER_INI_ENTRIES();
 	return SUCCESS;
 }

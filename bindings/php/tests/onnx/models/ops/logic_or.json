@@ -1,0 +1,1 @@
+{"inputs": {"a": {"dtype": "bool", "shape": [2, 3], "data": [0, 0, 0, 0, 1, 0]}, "b": {"dtype": "bool", "shape": [2, 3], "data": [1, 0, 1, 1, 0, 1]}}, "outputs": {"c": {"dtype": "bool", "shape": [2, 3], "data": [1, 0, 1, 1, 1, 1]}}, "opaque": false}

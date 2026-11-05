@@ -1,0 +1,1 @@
+{"inputs": {"a": {"dtype": "int64", "shape": [5], "data": [7, -7, 7, -7, 5]}, "b": {"dtype": "int64", "shape": [5], "data": [3, 3, -3, -3, 5]}}, "outputs": {"c": {"dtype": "int64", "shape": [5], "data": [1, -1, 1, -1, 0]}}, "opaque": false}

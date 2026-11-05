@@ -183,6 +183,19 @@ static void job_collect(sk_job *j)
 {
 	if (j->finished) return;
 	j->finished = true;
+	if (j->status == SK_E_UNSUPPORTED) {   /* the backend asks for this run to be made synchronously (it words errors there, or hands it to the reference) */
+		bool wrote = false;
+		sk_status st;
+
+		for (auto &o : j->outs) o = nullptr;
+		st = run_sync(j->rp, j->into.empty() ? nullptr : j->dst.data(), j->outs.data(), &wrote);
+		if (st != SK_OK) { set_failed(j, st, last_error()->message); return; }
+		if (!wrote) for (auto &d : j->dst) d = nullptr;
+		for (size_t k = 0; k < j->outs.size(); k++) if (j->outs[k] && j->outs[k] == j->dst[k]) j->outs[k] = nullptr;
+		if (job_finish(j) != SK_OK) { set_failed(j, last_status(), last_error()->message); return; }
+		j->state = SK_JOB_DONE;
+		return;
+	}
 	if (j->status != SK_OK) {
 		for (auto &o : j->outs) o = nullptr;   /* the backend released what it made */
 		set_failed(j, j->status, j->message.c_str());

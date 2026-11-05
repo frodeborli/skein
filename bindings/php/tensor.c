@@ -149,6 +149,9 @@ zend_object *ps_leaf_tensor(sk_expr *leaf)
 	return ps_tensor_from_dlpack(&v->m, NULL);
 }
 
+/* the Device object for a result on a device: set by the parts that know devices (onnx.c: CUDA), NULL for host memory */
+zend_object *(*ps_device_object)(const DLDevice *d) = NULL;
+
 zend_object *ps_tensor_from_dlpack(DLManagedTensorVersioned *m, const char *backend)
 {
 	const DLTensor *t = &m->dl_tensor;
@@ -184,12 +187,16 @@ zend_object *ps_tensor_from_dlpack(DLManagedTensorVersioned *m, const char *back
 		lo = (lo * d->bits) / 8;
 	}
 	if (t->device.device_type != kDLCPU && t->device.device_type != kDLCUDAHost) {
-		if (m->deleter) m->deleter(m);
-		zend_throw_error(NULL, "A result is on a device (DLPack type %d) that this build of php-skein cannot wrap", (int)t->device.device_type);
-		return NULL;
+		if (ps_device_object) dev = ps_device_object(&t->device);
+		if (!dev) {
+			if (m->deleter) m->deleter(m);
+			zend_throw_error(NULL, "A result is on a device (DLPack type %d) that this build of php-skein cannot wrap", (int)t->device.device_type);
+			return NULL;
+		}
 	}
 	base = (uint8_t *)t->data + t->byte_offset + lo;
 	buf = buffers_buffer_create_foreign(base, length, !(m->flags & DLPACK_FLAG_BITMASK_READ_ONLY), dev, dlpack_buffer_deleter, m);
+	if (dev) OBJ_RELEASE(dev);   /* the buffer holds the device */
 	if (!buf) return NULL;   /* the buffer's deleter released m */
 	view = buffers_tensor_create(buf, dt, t->ndim, shape, t->ndim ? strides : NULL, -lo);
 	OBJ_RELEASE(buf);

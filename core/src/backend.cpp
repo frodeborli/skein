@@ -15,6 +15,7 @@ namespace {
 std::mutex reg_mu;
 std::vector<std::unique_ptr<BackendRec>> registry;   /* sorted by priority, highest first */
 std::vector<std::string> loaded_paths;
+std::vector<void *> handles;
 void *loading_dl = nullptr;                          /* the plugin whose init runs */
 bool builtin_done = false;
 
@@ -59,6 +60,7 @@ void load_plugin(const std::string &path)
 	if (!dl) { host_log(1, dlerror()); return; }
 	init = (skein_plugin_init_fn)dlsym(dl, "skein_plugin_init");
 	if (!init) { host_log(1, ("no skein_plugin_init in " + path).c_str()); dlclose(dl); return; }
+	handles.push_back(dl);
 	loading_dl = dl;
 	if (init(&host_api, register_backend) != SK_OK) host_log(1, ("the plugin failed to initialise: " + path + ": " + last_error()->message).c_str());
 	loading_dl = nullptr;
@@ -125,6 +127,7 @@ void backends_init(const char *const *paths)
 }
 
 size_t backend_count() { return registry.size(); }
+static std::vector<void *> &plugin_handles() { return handles; }
 BackendRec *backend_at(size_t i) { return registry[i].get(); }
 BackendRec *backend_find(const char *name)
 {
@@ -277,10 +280,13 @@ SK_API sk_status sk_plugin_symbol(sk_context *ctx, const char *backend, const ch
 
 	(void)ctx;
 	*out = nullptr;
-	if (!r || !r->dl) return fail(SK_E_UNSUPPORTED, "No plugin registered a backend named '%s'", backend);
-	*out = dlsym(r->dl, symbol);
-	if (!*out) return fail(SK_E_UNSUPPORTED, "The plugin of backend '%s' has no symbol '%s'", backend, symbol);
-	return SK_OK;
+	if (r && r->dl) {
+		*out = dlsym(r->dl, symbol);
+		if (!*out) return fail(SK_E_UNSUPPORTED, "The plugin of backend '%s' has no symbol '%s'", backend, symbol);
+		return SK_OK;
+	}
+	for (void *dl : plugin_handles()) if ((*out = dlsym(dl, symbol))) return SK_OK;   /* a plugin that registered no backend (its runtime is missing) can still say why */
+	return fail(SK_E_UNSUPPORTED, "No plugin registered a backend named '%s' or exports '%s'", backend, symbol);
 }
 
 }
