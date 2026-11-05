@@ -42,3 +42,7 @@ dynamic types; `--fixed` (implied for iree) keeps the shapes of every decode ste
    results written in place (`iree.abi.output` storage) instead of copied.
 
 Other leads not yet tried: `--iree-llvmcpu-enable-ukernels` and data tiling on the CPU; the Vulkan target settings.
+
+topk on the CUDA target: `topk(.., 1)` over a vocabulary of 49,152 lowers to one sort dispatch that needs 196,608 bytes of shared memory (the
+3090 has 166,912), so the compile fails. A chunked lowering (top-k per chunk, then over the chunk winners) is the fix; until then
+examples/llm/generate.php picks the next token with reductions (max, where) on iree.
