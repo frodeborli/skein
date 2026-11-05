@@ -1,0 +1,286 @@
+/* The backend registry (the built-in reference backend and the plugins, process-wide), plugin loading, the host API, devices and
+ * transfers. */
+#include "graph.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <sys/stat.h>
+
+namespace sk {
+
+namespace {
+
+std::mutex reg_mu;
+std::vector<std::unique_ptr<BackendRec>> registry;   /* sorted by priority, highest first */
+std::vector<std::string> loaded_paths;
+void *loading_dl = nullptr;                          /* the plugin whose init runs */
+bool builtin_done = false;
+
+sk_status register_backend(const sk_backend *b)
+{
+	if (!b || !b->name || !b->compile || !b->run || !b->free_plan || b->struct_size > sizeof(sk_backend)) return fail(SK_E_INVALID_ARGUMENT, "register_backend(): incomplete backend");
+	for (auto &r : registry) if (r->name == b->name) return fail(SK_E_STATE, "A backend named '%s' is registered already", b->name);
+	std::unique_ptr<BackendRec> r(new BackendRec);
+	memset(&r->b, 0, sizeof r->b);
+	memcpy(&r->b, b, b->struct_size ? b->struct_size : sizeof(sk_backend));
+	r->name = b->name;
+	r->b.name = r->name.c_str();
+	r->dl = loading_dl;
+	r->builtin = loading_dl == nullptr;
+	auto at = std::find_if(registry.begin(), registry.end(), [&](const std::unique_ptr<BackendRec> &x) { return x->b.priority < b->priority; });
+	registry.insert(at, std::move(r));
+	return SK_OK;
+}
+
+void host_log(int level, const char *message) { if (getenv("SKEIN_DEBUG")) fprintf(stderr, "skein[%d]: %s\n", level, message); }
+sk_status host_fail(sk_status st, const char *message) { return fail(st, "%s", message ? message : ""); }
+
+const char *host_cache_dir()
+{
+	static std::string dir;
+	static std::once_flag once;
+	std::call_once(once, [] {
+		const char *e = getenv("SKEIN_CACHE_DIR"), *x = getenv("XDG_CACHE_HOME"), *h = getenv("HOME");
+		dir = e && *e ? e : x && *x ? std::string(x) + "/skein" : h ? std::string(h) + "/.cache/skein" : "/tmp/skein-cache";
+	});
+	return dir.c_str();
+}
+
+void load_plugin(const std::string &path)
+{
+	void *dl;
+	skein_plugin_init_fn init;
+
+	for (const std::string &p : loaded_paths) if (p == path) return;
+	loaded_paths.push_back(path);
+	dl = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	if (!dl) { host_log(1, dlerror()); return; }
+	init = (skein_plugin_init_fn)dlsym(dl, "skein_plugin_init");
+	if (!init) { host_log(1, ("no skein_plugin_init in " + path).c_str()); dlclose(dl); return; }
+	loading_dl = dl;
+	if (init(&host_api, register_backend) != SK_OK) host_log(1, ("the plugin failed to initialise: " + path + ": " + last_error()->message).c_str());
+	loading_dl = nullptr;
+}
+
+void load_path(const std::string &p)
+{
+	struct stat st;
+
+	if (stat(p.c_str(), &st) != 0) return;
+	if (S_ISDIR(st.st_mode)) {
+		DIR *d = opendir(p.c_str());
+		std::vector<std::string> files;
+		struct dirent *e;
+
+		if (!d) return;
+		while ((e = readdir(d))) {
+			std::string n = e->d_name;
+			if (n.size() > 3 && n.compare(n.size() - 3, 3, ".so") == 0 && n.compare(0, 15, "libskein-backend") == 0) files.push_back(p + "/" + n);
+		}
+		closedir(d);
+		std::sort(files.begin(), files.end());
+		for (const std::string &f : files) load_plugin(f);
+	} else {
+		load_plugin(p);
+	}
+}
+
+} // namespace
+
+void complete_from_host(sk_completion *c, sk_status status, const char *message);
+sk_status graph_program(const sk_graph *g, sk_graph_program *out);
+void graph_program_release(sk_graph_program *p);
+
+const sk_host_api host_api = {
+	sizeof(sk_host_api), SKEIN_PLUGIN_ABI_VERSION,
+	complete_from_host, host_fail, host_log, host_cache_dir, graph_program, graph_program_release,
+};
+
+void backends_init(const char *const *paths)
+{
+	std::lock_guard<std::mutex> g(reg_mu);
+
+	if (!builtin_done) {
+		register_backend(&reference_backend);
+		builtin_done = true;
+	}
+	if (paths) {
+		for (const char *const *p = paths; *p; p++) load_path(*p);
+	} else {
+		const char *env = getenv("SKEIN_PLUGIN_PATH");
+		std::string list = env ? env : "";
+#ifdef SKEIN_PLUGIN_DIR
+		if (list.empty()) list = SKEIN_PLUGIN_DIR;
+#endif
+		size_t a = 0;
+		while (a <= list.size() && !list.empty()) {
+			size_t b = list.find(':', a);
+			if (b == std::string::npos) b = list.size();
+			if (b > a) load_path(list.substr(a, b - a));
+			a = b + 1;
+		}
+	}
+}
+
+size_t backend_count() { return registry.size(); }
+BackendRec *backend_at(size_t i) { return registry[i].get(); }
+BackendRec *backend_find(const char *name)
+{
+	for (auto &r : registry) if (r->name == name) return r.get();
+	return nullptr;
+}
+
+/* ---- the program of a whole graph, for plugins' own APIs ---- */
+
+struct GraphProgram {
+	std::unique_ptr<Bound> b;
+	std::vector<const char *> in_names, out_names;
+	std::vector<const DLManagedTensorVersioned *> params;
+};
+
+sk_status graph_program(const sk_graph *g, sk_graph_program *out)
+{
+	GraphProgram *gp = new GraphProgram;
+	std::vector<sk_dim_range> ranges;
+
+	for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
+	gp->b.reset(bound_build(g->outs, ranges));
+	if (!gp->b) { delete gp; return last_status(); }
+	for (const std::string &n : gp->b->names) gp->in_names.push_back(n.c_str());
+	for (const std::string &n : g->out_names) gp->out_names.push_back(n.c_str());
+	for (sk_expr *p : gp->b->params) gp->params.push_back(p->tensor);
+	memset(out, 0, sizeof *out);
+	out->program = &gp->b->prog->p;
+	gp->b->prog->p.params = gp->params.data();
+	gp->b->prog->p.param_paths = gp->b->prog->param_paths.data();
+	gp->b->prog->p.param_offsets = gp->b->prog->param_offsets.data();
+	out->ninputs = (uint32_t)gp->in_names.size();
+	out->input_names = gp->in_names.data();
+	out->input_steps = gp->b->in_step.data();
+	out->params = gp->params.data();
+	out->scalars = gp->b->scalars.data();
+	out->noutputs = (uint32_t)gp->out_names.size();
+	out->output_names = gp->out_names.data();
+	out->output_steps = gp->b->out_slot.data();
+	out->priv = gp;
+	return SK_OK;
+}
+
+void graph_program_release(sk_graph_program *p)
+{
+	delete (GraphProgram *)p->priv;
+	p->priv = nullptr;
+}
+
+} // namespace sk
+
+using namespace sk;
+
+extern "C" {
+
+SK_API sk_status sk_devices(sk_context *ctx, const sk_device_info **out, size_t *count)
+{
+	std::lock_guard<std::mutex> g(ctx->mu);
+
+	ctx->devinfo.clear();
+	ctx->devstrings.clear();
+	ctx->devstrings.reserve(backend_count() * 64);
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *r = backend_at(i);
+		const sk_backend_device *ds;
+		size_t n = 0;
+
+		if (!r->b.devices) {
+			sk_device_info d{};
+			d.name = "cpu"; d.backend = r->b.name; d.physical_id = "host"; d.dlpack_device_type = kDLCPU; d.host_accessible = true;
+			ctx->devinfo.push_back(d);
+			continue;
+		}
+		if (r->b.devices(r->b.state, &ds, &n) != SK_OK) continue;
+		for (size_t k = 0; k < n; k++) {
+			sk_device_info d{};
+			d.name = ds[k].name;
+			d.backend = r->b.name;
+			d.physical_id = ds[k].physical_id;
+			d.dlpack_device_type = ds[k].dlpack_device_type;
+			d.dlpack_device_id = ds[k].dlpack_device_id;
+			d.memory_bytes = ds[k].memory_bytes;
+			d.host_accessible = ds[k].host_accessible;
+			ctx->devinfo.push_back(d);
+		}
+	}
+	*out = ctx->devinfo.data();
+	*count = ctx->devinfo.size();
+	return SK_OK;
+}
+
+SK_API sk_status sk_backends(sk_context *ctx, const char *const **names, size_t *count)
+{
+	std::lock_guard<std::mutex> g(ctx->mu);
+
+	ctx->backend_names.clear();
+	for (size_t i = 0; i < backend_count(); i++) ctx->backend_names.push_back(backend_at(i)->b.name);
+	*names = ctx->backend_names.data();
+	*count = ctx->backend_names.size();
+	return SK_OK;
+}
+
+/* the backend that owns a device name */
+static BackendRec *owner_of(const char *device)
+{
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *r = backend_at(i);
+		const sk_backend_device *ds;
+		size_t n = 0;
+
+		if (!r->b.devices || r->b.devices(r->b.state, &ds, &n) != SK_OK) continue;
+		for (size_t k = 0; k < n; k++) if (!strcmp(ds[k].name, device) && strcmp(device, "cpu")) return r;
+	}
+	return nullptr;
+}
+
+SK_API sk_status sk_transfer(sk_context *ctx, const DLManagedTensorVersioned *src, const char *dst_device, DLManagedTensorVersioned **out)
+{
+	(void)ctx;
+	if (!src || !dst_device || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_transfer(): NULL argument");
+	if (strcmp(dst_device, "cpu")) {
+		BackendRec *r = owner_of(dst_device);
+
+		if (!r) return fail(SK_E_VALUE, "Unknown device '%s'", dst_device);
+		if (!r->b.transfer) return fail(SK_E_UNSUPPORTED, "Backend '%s' cannot transfer tensors", r->b.name);
+		clear_error();
+		return r->b.transfer(r->b.state, src, dst_device, out);
+	}
+	for (size_t i = 0; i < backend_count(); i++) {   /* a download: the backend that owns the tensor */
+		BackendRec *r = backend_at(i);
+		sk_status st;
+
+		if (!r->b.transfer) continue;
+		clear_error();
+		st = r->b.transfer(r->b.state, src, "cpu", out);
+		if (st != SK_E_UNSUPPORTED) return st;
+	}
+	return fail(SK_E_UNSUPPORTED, "No backend can move this tensor (on %s) to the host", device_name_of(src->dl_tensor.device).c_str());
+}
+
+SK_API sk_status sk_copy(sk_context *ctx, DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src)
+{
+	if (!dst || !src) return fail(SK_E_INVALID_ARGUMENT, "sk_copy(): NULL argument");
+	return copy_any(ctx, dst, src, "the source");
+}
+
+SK_API sk_status sk_plugin_symbol(sk_context *ctx, const char *backend, const char *symbol, void **out)
+{
+	BackendRec *r = backend_find(backend);
+
+	(void)ctx;
+	*out = nullptr;
+	if (!r || !r->dl) return fail(SK_E_UNSUPPORTED, "No plugin registered a backend named '%s'", backend);
+	*out = dlsym(r->dl, symbol);
+	if (!*out) return fail(SK_E_UNSUPPORTED, "The plugin of backend '%s' has no symbol '%s'", backend, symbol);
+	return SK_OK;
+}
+
+}

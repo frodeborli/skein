@@ -1,0 +1,242 @@
+<?php
+
+/** @generate-function-entries */
+
+namespace Skein;
+
+
+/**
+ * The primitive operations of an Expression, plus Input (a named placeholder), Constant (a scalar) and Dim (the extraction of
+ * one dimension of a tensor, for symbolic shapes). Case order is stable.
+ */
+enum Op: string
+{
+    case Reshape = 'reshape';
+    case PermuteDims = 'permute_dims';
+    case BroadcastTo = 'broadcast_to';
+    case Slice = 'slice';
+    case Pad = 'pad';
+    case Flip = 'flip';
+    case UpdateSlice = 'update_slice';
+    case Neg = 'neg';
+    case Exp = 'exp';
+    case Log = 'log';
+    case Sqrt = 'sqrt';
+    case Sin = 'sin';
+    case Reciprocal = 'reciprocal';
+    case Add = 'add';
+    case Sub = 'sub';
+    case Mul = 'mul';
+    case Div = 'div';
+    case Pow = 'pow';
+    case Maximum = 'maximum';
+    case Less = 'less';
+    case Equal = 'equal';
+    case FloorDivide = 'floor_divide';
+    case Remainder = 'remainder';
+    case BitwiseAnd = 'bitwise_and';
+    case BitwiseOr = 'bitwise_or';
+    case BitwiseXor = 'bitwise_xor';
+    case BitwiseLeftShift = 'bitwise_left_shift';
+    case BitwiseRightShift = 'bitwise_right_shift';
+    case Where = 'where';
+    case Cast = 'cast';
+    case Sum = 'sum';
+    case Max = 'max';
+    case Prod = 'prod';
+    case Matmul = 'matmul';
+    case Take = 'take';
+    case Full = 'full';
+    case Arange = 'arange';
+    case Contiguous = 'contiguous';
+    case ScatterAdd = 'scatter_add';
+    case ShapeOf = 'shape_of';
+    case Concat = 'concat';
+    case Cos = 'cos';
+    case Tanh = 'tanh';
+    case Erf = 'erf';
+    case Sigmoid = 'sigmoid';
+    case External = 'external';
+    case ExternalOutput = 'external_output';
+    case Input = 'input';
+    case Constant = 'constant';
+    case Dim = 'dim';
+    case TopkValues = 'topk_values';
+    case TopkIndices = 'topk_indices';
+}
+
+/**
+ * One lazy tensor-valued computation: an operation, its operands and the dtype and shape inferred for the result. Immutable; built
+ * only by the functions of this namespace, by operators (+ - * / % ** and unary - on a Tensor or an Expression), by indexing, and by
+ * `new Input()`. Nothing runs until compute(). Only internal classes can extend it. Its properties are read-only and computed when
+ * read (the three of TensorInterface, and these):
+ *
+ * @property-read Op $op
+ * @property-read list<Expression|Tensor> $inputs the operands (a scalar operand is a Constant expression)
+ * @property-read array<string, mixed> $attributes the non-tensor arguments of the primitive ("shape", "axes", "keepdims" ...)
+ * @property-read ?DType $dtype (from TensorInterface) null if it depends on an input whose dtype is not declared
+ * @property-read Shape $shape (from TensorInterface) each dimension an int, or a 0-d Int64 Expression when it is symbolic;
+ *     Error if the rank is unknown
+ * @property-read int $ndim (from TensorInterface) Error if the rank is unknown
+ * @property-read ?string $name set for Input
+ *
+ * @implements \ArrayAccess<int, Expression>
+ */
+class Expression implements \Buffers\TensorInterface, \ArrayAccess
+{
+    /**
+     * Computes the value. $inputs maps input names to Tensors. The plan is cached by the structure of the expression (ops, attributes,
+     * dtypes, shapes), never by the values of captured Tensors. If the expression is itself an Input or a Tensor operand
+     * it returns that Tensor, otherwise a fresh Tensor (see the aliasing rule in the README).
+     */
+    public function compute(array $inputs = []): \Buffers\Tensor {}
+    /**
+     * Writes the result into $out, an existing Tensor of the same dtype and shape (writable; a strided view is fine). $out may be one of the inputs or a tensor the expression
+     * captured: the result is the same as if it did not alias them (an in-place update).
+     */
+    public function computeInto(\Buffers\Tensor $out, array $inputs = []): void {}
+    /**
+     * A new Expression with inputs substituted by Expressions, Tensors or scalars, keyed by input name.
+     */
+    public function withInputs(array $bindings): Expression {}
+    /** Whether $offset is an int (it is not checked against the shape). */
+    public function offsetExists(mixed $offset): bool {}
+    /** A lazy slice along the first axis, like Tensor indexing: the axis is dropped. $offset must be an int in range, like Tensor indexing. */
+    public function offsetGet(mixed $offset): mixed {}
+    /** Always throws: an Expression is immutable; use update_slice(). */
+    public function offsetSet(mixed $offset, mixed $value): void {}
+    /** Always throws: an Expression is immutable. */
+    public function offsetUnset(mixed $offset): void {}
+}
+
+/** A placeholder for a Tensor that is supplied to compute(). Two Input objects with the same name are different inputs. */
+final class Input extends Expression
+{
+    /**
+     * $shape: a list of ints, nulls and strings; a null dimension is unknown (symbolic), a string too, and its name is kept (it shows in
+     * Expression::$attributes["dims"]); a null $shape is an unknown rank.
+     */
+    public function __construct(string $name, ?\Buffers\DType $dtype = null, ?array $shape = null) {}
+}
+
+/**
+ * Named outputs (Expressions or Tensors) and the Inputs they depend on. Immutable.
+ *
+ * @property-read array<string, Input> $inputs in discovery order
+ * @property-read array<string, Expression|Tensor> $outputs in declared order
+ * @property-read array<string, array{min: int, opt: int, max: int}> $dimensions the bounds declared with withDimensions()
+ */
+final class Graph
+{
+    /**
+     * The inputs are found by walking the outputs (every node once, by object identity; deterministic order: first reached, outputs in the
+     * given order, operands left to right). With $inputs (a list of Input objects) the order is fixed and the list must match exactly.
+     * Two different Input objects with the same name are an error.
+     */
+    public function __construct(array $outputs, ?array $inputs = null) {}
+    /**
+     * Computes the named outputs (all of them, in declared order, if none are named) in one plan: shared nodes run once.
+     */
+    public function compute(array $inputs, string ...$names): array {}
+    /**
+     * Writes the named outputs ($outputs: name => existing Tensor of the dtype and shape of the output, writable, strided views allowed) instead of returning new tensors; the other outputs
+     * are not computed. A destination may alias an input (the update of a parameter or a KV cache in place): the results are those of a computation that finished before anything was written.
+     */
+    public function computeInto(array $outputs, array $inputs): void {}
+    /**
+     * A new Graph with inputs substituted by Expressions, Tensors or scalars; its inputs are found again by walking.
+     */
+    public function withInputs(array $bindings): Graph {}
+    /** A new Graph that computes on the named backend, with backend specific options. */
+    public function withBackend(string $name, array $options = []): Graph {}
+    /**
+     * A new Graph with bounds on its symbolic dimensions: `['batch' => 8, 'seq' => [1, 256, 4096]]`. The keys are the names given to unknown dimensions of Inputs
+     * (`new Input('x', DType::Float32, ['batch', 64])`; imported models keep their dim_param names); an unknown name is a ValueError. A value is the largest size, or [min, opt, max] (the
+     * typical size is `opt`; compilers can compile for the range, placement plans memory for `max`). compute() throws when an input is outside its bounds. The bounds reach the
+     * backends as the option "dimensions" of compile(); a graph without symbolic dimensions ignores them, and without bounds backends plan from the shapes they see.
+     */
+    public function withDimensions(array $bounds): Graph {}
+}
+
+/**
+ * Transparent async: with a waiter set, a compute() or computeInto() (Graph or Expression) that runs inside a Fiber on a backend that can run asynchronously starts the work as a job and calls
+ * $waiter($job->stream); the waiter returns when the stream is readable (it suspends the fiber), then the results are collected and compute() returns normally. Outside a fiber, without a
+ * waiter, for runs that are too small to be worth it (withBackend() option async_min_ns, default 200000: the run is timed synchronously the first time) and inside the waiter itself, compute() blocks as it always did.
+ * If the waiter throws, the job is cancelled, its native state lives until the work has ended, and the exception propagates. null removes the waiter; it is reset at the end of the request.
+ */
+function set_waiter(?callable $waiter): void {}
+/**
+ * A named composite: an operation with a decomposition into primitives (which every backend can run) and a name by which a backend may recognise it and run a fused kernel instead
+ * (onnxruntime: MatMulNBits and others, see the package buffers-std). $operands: Tensors and Expressions; $attributes: scalars and lists, part of the identity of the operation (programs with equal
+ * name and attributes share a plan); $outputs: a list of [DType, shape] (null for an unknown dimension); $decompose: fn(array $operands, array $attributes): list<Expression|Tensor>, called
+ * when the backend that computes does not list the name in $backends. Returns the list of output Expressions.
+ */
+function composite(string $name, array $operands, array $attributes, array $outputs, callable $decompose, array $backends = []): array {}
+
+/** Registered backends: name => list of the devices it computes on. */
+function backends(): array {}
+
+/** Shapes ($shape of reshape(), broadcast_to(), full()) may contain 0-d integer Tensors or Expressions (for example $x->shape[0]): resolved when computing. */
+function reshape(\Buffers\Tensor|Expression|int|float|bool $x, array $shape): Expression {}
+function permute_dims(\Buffers\Tensor|Expression|int|float|bool $x, array $axes): Expression {}
+function broadcast_to(\Buffers\Tensor|Expression|int|float|bool $x, array $shape): Expression {}
+function slice(\Buffers\Tensor|Expression|int|float|bool $x, array $ranges): Expression {}
+function pad(\Buffers\Tensor|Expression|int|float|bool $x, array $widths, int|float|bool $value = 0): Expression {}
+function flip(\Buffers\Tensor|Expression|int|float|bool $x, int|array|null $axes = null): Expression {}
+/** $start: the position of the region, one int or 0-d integer Tensor/Expression per axis */
+function update_slice(\Buffers\Tensor|Expression|int|float|bool $x, \Buffers\Tensor|Expression|int|float|bool $values, array $start): Expression {}
+
+function neg(\Buffers\Tensor|Expression|int|float|bool $x): Expression {}
+function exp(\Buffers\Tensor|Expression|int|float|bool $x): Expression {}
+function log(\Buffers\Tensor|Expression|int|float|bool $x): Expression {}
+function sqrt(\Buffers\Tensor|Expression|int|float|bool $x): Expression {}
+function sin(\Buffers\Tensor|Expression|int|float|bool $x): Expression {}
+function reciprocal(\Buffers\Tensor|Expression|int|float|bool $x): Expression {}
+/** cos, tanh, erf and sigmoid (1 / (1 + exp(-x))) are defined for real floating point types only. */
+function cos(\Buffers\Tensor|Expression|int|float|bool $x): Expression {}
+function tanh(\Buffers\Tensor|Expression|int|float|bool $x): Expression {}
+function erf(\Buffers\Tensor|Expression|int|float|bool $x): Expression {}
+function sigmoid(\Buffers\Tensor|Expression|int|float|bool $x): Expression {}
+/** Joins tensors along an existing axis. The dtype is the promotion of all operands; the other dimensions must agree. At least one tensor (no scalars). */
+function concat(array $tensors, int $axis = 0): Expression {}
+
+function add(\Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b): Expression {}
+function sub(\Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b): Expression {}
+function mul(\Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b): Expression {}
+/** True division: the result is always floating point (or complex). */
+function div(\Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b): Expression {}
+function pow(\Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b): Expression {}
+function maximum(\Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b): Expression {}
+function less(\Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b): Expression {}
+function equal(\Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b): Expression {}
+function floor_divide(\Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b): Expression {}
+/** The result has the sign of the divisor. */
+function remainder(\Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b): Expression {}
+function bitwise_and(\Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b): Expression {}
+function bitwise_or(\Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b): Expression {}
+function bitwise_xor(\Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b): Expression {}
+function bitwise_left_shift(\Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b): Expression {}
+function bitwise_right_shift(\Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b): Expression {}
+function where(\Buffers\Tensor|Expression|int|float|bool $cond, \Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b): Expression {}
+function cast(\Buffers\Tensor|Expression|int|float|bool $x, \Buffers\DType $dtype): Expression {}
+
+/** $axis: an int, a list of ints, or null for all axes. Integer and Bool sums accumulate in Int64 (UInt64 for unsigned types). */
+function sum(\Buffers\Tensor|Expression|int|float|bool $x, int|array|null $axis = null, bool $keepdims = false): Expression {}
+function max(\Buffers\Tensor|Expression|int|float|bool $x, int|array|null $axis = null, bool $keepdims = false): Expression {}
+function prod(\Buffers\Tensor|Expression|int|float|bool $x, int|array|null $axis = null, bool $keepdims = false): Expression {}
+function matmul(\Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b): Expression {}
+function take(\Buffers\Tensor|Expression|int|float|bool $x, \Buffers\Tensor|Expression|int|float|bool $indices, int $axis = 0): Expression {}
+function full(array $shape, int|float|bool $value, ?\Buffers\DType $dtype = null): Expression {}
+function arange(int|float|\Buffers\Tensor|Expression $start, int|float|\Buffers\Tensor|Expression|null $stop = null, int|float|\Buffers\Tensor|Expression $step = 1, ?\Buffers\DType $dtype = null): Expression {}
+function contiguous(\Buffers\Tensor|Expression|int|float|bool $x): Expression {}
+/**
+ * The $k largest ($largest = false: smallest) elements along $axis, in order, and their positions: [values, indices] (indices Int64). Ties are broken by the lower index, as a stable sort does; a NaN
+ * counts as greater than every number (the largest are NaNs first, the smallest end with them). Defined for integer and real floating point tensors; $k must not exceed the size of the axis.
+ * Two operations over the same operand: a backend that computes both together (ONNX TopK) shares the work.
+ */
+function topk(\Buffers\Tensor|Expression|int|float|bool $x, int $k, int $axis = -1, bool $largest = true): array {}
+
+/** $x with $updates added at the positions $indices along $axis (functional; duplicate indices accumulate; negative indices count from the end). $updates has the shape of take($x, $indices, $axis). The gradient of take(). */
+function scatter_add(\Buffers\Tensor|Expression|int|float|bool $x, \Buffers\Tensor|Expression|int|float|bool $indices, \Buffers\Tensor|Expression|int|float|bool $updates, int $axis = 0): Expression {}
+/** The dimensions of $x as a 1-D Int64 Expression (the rank must be known). */
+function shape_of(\Buffers\Tensor|Expression|int|float|bool $x): Expression {}

@@ -1,0 +1,252 @@
+/* The dtype table, element conversion and the DLPack mapping. Conversion is the one of ext-buffers (buffers_convert): every element
+ * is decoded into a wide value (int64, uint64, double or a pair of doubles), converted to the class of the destination and encoded.
+ * A loop with a switch per element: simple and exact, not fast. */
+#include "dtype.h"
+#include "codec.h"
+#include <cstring>
+#include <mutex>
+
+namespace sk {
+
+const DTypeDesc dtypes[SK_DTYPE_COUNT] = {
+	{ "Bool", "bool", K_BOOL, 8, 1, kDLBool },
+	{ "Int2", "int2", K_INT, 2, 0, kDLInt },
+	{ "Int4", "int4", K_INT, 4, 0, kDLInt },
+	{ "Int8", "int8", K_INT, 8, 1, kDLInt },
+	{ "Int16", "int16", K_INT, 16, 2, kDLInt },
+	{ "Int32", "int32", K_INT, 32, 4, kDLInt },
+	{ "Int64", "int64", K_INT, 64, 8, kDLInt },
+	{ "UInt2", "uint2", K_UINT, 2, 0, kDLUInt },
+	{ "UInt4", "uint4", K_UINT, 4, 0, kDLUInt },
+	{ "UInt8", "uint8", K_UINT, 8, 1, kDLUInt },
+	{ "UInt16", "uint16", K_UINT, 16, 2, kDLUInt },
+	{ "UInt32", "uint32", K_UINT, 32, 4, kDLUInt },
+	{ "UInt64", "uint64", K_UINT, 64, 8, kDLUInt },
+	{ "Float16", "float16", K_FLOAT, 16, 2, kDLFloat },
+	{ "Float32", "float32", K_FLOAT, 32, 4, kDLFloat },
+	{ "Float64", "float64", K_FLOAT, 64, 8, kDLFloat },
+	{ "BFloat16", "bfloat16", K_FLOAT, 16, 2, kDLBfloat },
+	{ "Float8E3M4", "float8_e3m4", K_FLOAT, 8, 1, kDLFloat8_e3m4 },
+	{ "Float8E4M3", "float8_e4m3", K_FLOAT, 8, 1, kDLFloat8_e4m3 },
+	{ "Float8E4M3B11FNUZ", "float8_e4m3b11fnuz", K_FLOAT, 8, 1, kDLFloat8_e4m3b11fnuz },
+	{ "Float8E4M3FN", "float8_e4m3fn", K_FLOAT, 8, 1, kDLFloat8_e4m3fn },
+	{ "Float8E4M3FNUZ", "float8_e4m3fnuz", K_FLOAT, 8, 1, kDLFloat8_e4m3fnuz },
+	{ "Float8E5M2", "float8_e5m2", K_FLOAT, 8, 1, kDLFloat8_e5m2 },
+	{ "Float8E5M2FNUZ", "float8_e5m2fnuz", K_FLOAT, 8, 1, kDLFloat8_e5m2fnuz },
+	{ "Float8E8M0FNU", "float8_e8m0fnu", K_FLOAT, 8, 1, kDLFloat8_e8m0fnu },
+	{ "Float6E2M3FN", "float6_e2m3fn", K_FLOAT, 6, 0, kDLFloat6_e2m3fn },
+	{ "Float6E3M2FN", "float6_e3m2fn", K_FLOAT, 6, 0, kDLFloat6_e3m2fn },
+	{ "Float4E2M1FN", "float4_e2m1fn", K_FLOAT, 4, 0, kDLFloat4_e2m1fn },
+	{ "Complex32", "complex32", K_COMPLEX, 32, 4, kDLComplex },
+	{ "Complex64", "complex64", K_COMPLEX, 64, 8, kDLComplex },
+	{ "Complex128", "complex128", K_COMPLEX, 128, 16, kDLComplex },
+	{ "BComplex32", "bcomplex32", K_COMPLEX, 32, 4, kDLBcomplex },
+};
+
+/* decode tables of the formats of at most 8 bits, indexed by dtype - SK_FLOAT8_E3M4 */
+static double tab[SK_FLOAT4_E2M1FN - SK_FLOAT8_E3M4 + 1][256];
+static std::once_flag tab_once;
+
+static void tab_init()
+{
+	for (int c = 0; c < 256; c++) {
+		tab[SK_FLOAT8_E3M4 - SK_FLOAT8_E3M4][c] = buf_dec_generic(c, 3, 4, 3, BUF_K_IEEE);
+		tab[SK_FLOAT8_E4M3 - SK_FLOAT8_E3M4][c] = buf_dec_generic(c, 4, 3, 7, BUF_K_IEEE);
+		tab[SK_FLOAT8_E4M3B11FNUZ - SK_FLOAT8_E3M4][c] = buf_dec_generic(c, 4, 3, 11, BUF_K_FNUZ);
+		tab[SK_FLOAT8_E4M3FN - SK_FLOAT8_E3M4][c] = buf_dec_generic(c, 4, 3, 7, BUF_K_FN);
+		tab[SK_FLOAT8_E4M3FNUZ - SK_FLOAT8_E3M4][c] = buf_dec_generic(c, 4, 3, 8, BUF_K_FNUZ);
+		tab[SK_FLOAT8_E5M2 - SK_FLOAT8_E3M4][c] = buf_dec_generic(c, 5, 2, 15, BUF_K_IEEE);
+		tab[SK_FLOAT8_E5M2FNUZ - SK_FLOAT8_E3M4][c] = buf_dec_generic(c, 5, 2, 16, BUF_K_FNUZ);
+		tab[SK_FLOAT8_E8M0FNU - SK_FLOAT8_E3M4][c] = buf_dec_e8m0(c);
+		tab[SK_FLOAT6_E2M3FN - SK_FLOAT8_E3M4][c] = buf_dec_generic(c, 2, 3, 1, BUF_K_SAT);
+		tab[SK_FLOAT6_E3M2FN - SK_FLOAT8_E3M4][c] = buf_dec_generic(c, 3, 2, 3, BUF_K_SAT);
+		tab[SK_FLOAT4_E2M1FN - SK_FLOAT8_E3M4][c] = buf_dec_generic(c, 2, 1, 1, BUF_K_SAT);
+	}
+}
+
+static inline unsigned pk_get(const uint8_t *row, uint64_t i, unsigned bits)
+{
+	uint64_t bit = i * bits;
+	const uint8_t *p = row + (bit >> 3);
+	unsigned sh = bit & 7, w = p[0];
+
+	if (sh + bits > 8) w |= (unsigned)p[1] << 8;
+	return (w >> sh) & ((1u << bits) - 1);
+}
+
+static inline void pk_put(uint8_t *row, uint64_t i, unsigned bits, unsigned code)
+{
+	uint64_t bit = i * bits;
+	uint8_t *p = row + (bit >> 3);
+	unsigned sh = bit & 7, mask = ((1u << bits) - 1) << sh, w = p[0];
+
+	if (sh + bits > 8) {
+		w |= (unsigned)p[1] << 8;
+		w = (w & ~mask) | (code << sh);
+		p[0] = (uint8_t)w;
+		p[1] = (uint8_t)(w >> 8);
+	} else {
+		p[0] = (uint8_t)((w & ~mask) | (code << sh));
+	}
+}
+
+namespace {
+
+struct wide { int cls; int64_t i; double re, im; };   /* cls: K_INT (also bool), K_UINT, K_FLOAT, K_COMPLEX; uint64 kept in i */
+
+template <typename T> T ld(const uint8_t *p) { T v; memcpy(&v, p, sizeof v); return v; }
+template <typename T> void st(uint8_t *p, T v) { memcpy(p, &v, sizeof v); }
+
+void load(int dt, const uint8_t *p, int64_t i, wide *w)
+{
+	int bits = dtypes[dt].bits;
+
+	w->re = w->im = 0; w->i = 0; w->cls = K_INT;
+	switch (dt) {
+	case SK_BOOL: w->i = p[i] != 0; return;
+	case SK_INT2: case SK_INT4: {
+		int64_t c = pk_get(p, (uint64_t)i, bits);
+		w->i = c >= (1 << (bits - 1)) ? c - (1 << bits) : c; return;
+	}
+	case SK_UINT2: case SK_UINT4: w->cls = K_UINT; w->i = pk_get(p, (uint64_t)i, bits); return;
+	case SK_INT8: w->i = ld<int8_t>(p + i); return;
+	case SK_INT16: w->i = ld<int16_t>(p + i * 2); return;
+	case SK_INT32: w->i = ld<int32_t>(p + i * 4); return;
+	case SK_INT64: w->i = ld<int64_t>(p + i * 8); return;
+	case SK_UINT8: w->cls = K_UINT; w->i = ld<uint8_t>(p + i); return;
+	case SK_UINT16: w->cls = K_UINT; w->i = ld<uint16_t>(p + i * 2); return;
+	case SK_UINT32: w->cls = K_UINT; w->i = ld<uint32_t>(p + i * 4); return;
+	case SK_UINT64: w->cls = K_UINT; w->i = (int64_t)ld<uint64_t>(p + i * 8); return;
+	case SK_FLOAT16: w->cls = K_FLOAT; w->re = buf_dec_FLOAT16(ld<uint16_t>(p + i * 2)); return;
+	case SK_BFLOAT16: w->cls = K_FLOAT; w->re = buf_dec_BFLOAT16(ld<uint16_t>(p + i * 2)); return;
+	case SK_FLOAT32: w->cls = K_FLOAT; w->re = ld<float>(p + i * 4); return;
+	case SK_FLOAT64: w->cls = K_FLOAT; w->re = ld<double>(p + i * 8); return;
+	case SK_FLOAT8_E3M4: case SK_FLOAT8_E4M3: case SK_FLOAT8_E4M3B11FNUZ: case SK_FLOAT8_E4M3FN: case SK_FLOAT8_E4M3FNUZ:
+	case SK_FLOAT8_E5M2: case SK_FLOAT8_E5M2FNUZ: case SK_FLOAT8_E8M0FNU:
+		w->cls = K_FLOAT; w->re = tab[dt - SK_FLOAT8_E3M4][p[i]]; return;
+	case SK_FLOAT6_E2M3FN: case SK_FLOAT6_E3M2FN: case SK_FLOAT4_E2M1FN:
+		w->cls = K_FLOAT; w->re = tab[dt - SK_FLOAT8_E3M4][pk_get(p, (uint64_t)i, bits)]; return;
+	case SK_COMPLEX32: w->cls = K_COMPLEX; w->re = buf_dec_FLOAT16(ld<uint16_t>(p + i * 4)); w->im = buf_dec_FLOAT16(ld<uint16_t>(p + i * 4 + 2)); return;
+	case SK_BCOMPLEX32: w->cls = K_COMPLEX; w->re = buf_dec_BFLOAT16(ld<uint16_t>(p + i * 4)); w->im = buf_dec_BFLOAT16(ld<uint16_t>(p + i * 4 + 2)); return;
+	case SK_COMPLEX64: w->cls = K_COMPLEX; w->re = ld<float>(p + i * 8); w->im = ld<float>(p + i * 8 + 4); return;
+	case SK_COMPLEX128: w->cls = K_COMPLEX; w->re = ld<double>(p + i * 16); w->im = ld<double>(p + i * 16 + 8); return;
+	}
+}
+
+/* double -> int64 and uint64: out-of-range values and NaN are unspecified */
+int64_t d2i(double d) { return d >= -9223372036854775808.0 && d < 9223372036854775808.0 ? (int64_t)d : INT64_MIN; }
+uint64_t d2u(double d)
+{
+	if (d >= 0 && d < 9223372036854775808.0) return (uint64_t)(int64_t)d;
+	if (d >= 9223372036854775808.0 && d < 18446744073709551616.0) return (uint64_t)(int64_t)(d - 9223372036854775808.0) + (1ull << 63);
+	return (uint64_t)d2i(d);
+}
+
+uint64_t as_bits(const wide *w)
+{
+	switch (w->cls) {
+	case K_INT: case K_UINT: return (uint64_t)w->i;
+	default: return w->re < 0 ? (uint64_t)d2i(w->re) : d2u(w->re);
+	}
+}
+
+double as_double(const wide *w)
+{
+	switch (w->cls) {
+	case K_INT: return (double)w->i;
+	case K_UINT: return (double)(uint64_t)w->i;
+	default: return w->re;
+	}
+}
+
+void store(int dt, uint8_t *p, int64_t i, const wide *w)
+{
+	int bits = dtypes[dt].bits;
+	int kind = dtypes[dt].kind;
+	uint64_t u = 0;
+	double d = 0;
+
+	if (kind == K_BOOL) {
+		p[i] = w->cls == K_COMPLEX ? (w->re != 0 || w->im != 0) : w->cls == K_FLOAT ? w->re != 0 : w->i != 0;
+		return;
+	}
+	if (kind == K_INT || kind == K_UINT) u = as_bits(w);
+	else d = as_double(w);
+	switch (dt) {
+	case SK_INT2: case SK_INT4: case SK_UINT2: case SK_UINT4:
+		pk_put(p, (uint64_t)i, bits, (unsigned)u & ((1u << bits) - 1)); return;
+	case SK_INT8: case SK_UINT8: p[i] = (uint8_t)u; return;
+	case SK_INT16: case SK_UINT16: st<uint16_t>(p + i * 2, (uint16_t)u); return;
+	case SK_INT32: case SK_UINT32: st<uint32_t>(p + i * 4, (uint32_t)u); return;
+	case SK_INT64: case SK_UINT64: st<uint64_t>(p + i * 8, u); return;
+	case SK_FLOAT16: st<uint16_t>(p + i * 2, buf_enc_FLOAT16(d)); return;
+	case SK_BFLOAT16: st<uint16_t>(p + i * 2, buf_enc_BFLOAT16(d)); return;
+	case SK_FLOAT32: st<float>(p + i * 4, (float)d); return;
+	case SK_FLOAT64: st<double>(p + i * 8, d); return;
+	case SK_FLOAT8_E3M4: p[i] = buf_enc_F8E3M4(d); return;
+	case SK_FLOAT8_E4M3: p[i] = buf_enc_F8E4M3(d); return;
+	case SK_FLOAT8_E4M3B11FNUZ: p[i] = buf_enc_F8E4M3B11FNUZ(d); return;
+	case SK_FLOAT8_E4M3FN: p[i] = buf_enc_F8E4M3FN(d); return;
+	case SK_FLOAT8_E4M3FNUZ: p[i] = buf_enc_F8E4M3FNUZ(d); return;
+	case SK_FLOAT8_E5M2: p[i] = buf_enc_F8E5M2(d); return;
+	case SK_FLOAT8_E5M2FNUZ: p[i] = buf_enc_F8E5M2FNUZ(d); return;
+	case SK_FLOAT8_E8M0FNU: p[i] = buf_enc_F8E8M0FNU(d); return;
+	case SK_FLOAT6_E2M3FN: pk_put(p, (uint64_t)i, 6, buf_enc_F6E2M3FN(d)); return;
+	case SK_FLOAT6_E3M2FN: pk_put(p, (uint64_t)i, 6, buf_enc_F6E3M2FN(d)); return;
+	case SK_FLOAT4_E2M1FN: pk_put(p, (uint64_t)i, 4, buf_enc_F4E2M1FN(d)); return;
+	case SK_COMPLEX32: st<uint16_t>(p + i * 4, buf_enc_FLOAT16(w->cls == K_COMPLEX ? w->re : d)); st<uint16_t>(p + i * 4 + 2, buf_enc_FLOAT16(w->im)); return;
+	case SK_BCOMPLEX32: st<uint16_t>(p + i * 4, buf_enc_BFLOAT16(w->cls == K_COMPLEX ? w->re : d)); st<uint16_t>(p + i * 4 + 2, buf_enc_BFLOAT16(w->im)); return;
+	case SK_COMPLEX64: st<float>(p + i * 8, (float)(w->cls == K_COMPLEX ? w->re : d)); st<float>(p + i * 8 + 4, (float)w->im); return;
+	case SK_COMPLEX128: st<double>(p + i * 16, w->cls == K_COMPLEX ? w->re : d); st<double>(p + i * 16 + 8, w->im); return;
+	}
+}
+
+} // namespace
+
+void convert(int src_dtype, const uint8_t *src, int64_t src_stride, int dst_dtype, uint8_t *dst, int64_t dst_stride, int64_t n)
+{
+	bool sp = dtypes[src_dtype].size == 0, dp = dtypes[dst_dtype].size == 0;
+
+	std::call_once(tab_once, tab_init);
+	for (int64_t k = 0; k < n; k++) {
+		wide w;
+
+		load(src_dtype, src, sp ? k : k * src_stride, &w);
+		store(dst_dtype, dst, dp ? k : k * dst_stride, &w);
+	}
+}
+
+int dtype_from_dlpack(uint8_t code, uint8_t bits, uint16_t lanes)
+{
+	if (lanes != 1) return -1;
+	for (int i = 0; i < SK_DTYPE_COUNT; i++) if (dtypes[i].dlpack_code == code && dtypes[i].bits == bits) return i;
+	return -1;
+}
+
+} // namespace sk
+
+/* ---- the C API ---- */
+
+extern "C" {
+
+SK_API const char *sk_dtype_name(sk_dtype t) { return t >= 0 && t < SK_DTYPE_COUNT ? sk::dtypes[t].value : "unknown"; }
+
+SK_API sk_status sk_dtype_from_dlpack(DLDataType d, sk_dtype *out)
+{
+	int dt = sk::dtype_from_dlpack(d.code, d.bits, d.lanes);
+
+	if (dt < 0) { *out = SK_DTYPE_UNKNOWN; return SK_E_TYPE; }
+	*out = (sk_dtype)dt;
+	return SK_OK;
+}
+
+SK_API sk_status sk_dtype_to_dlpack(sk_dtype t, DLDataType *out)
+{
+	if (t < 0 || t >= SK_DTYPE_COUNT) return SK_E_INVALID_ARGUMENT;
+	out->code = sk::dtypes[t].dlpack_code;
+	out->bits = sk::dtypes[t].bits;
+	out->lanes = 1;
+	return SK_OK;
+}
+
+}

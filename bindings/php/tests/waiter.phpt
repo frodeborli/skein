@@ -1,0 +1,38 @@
+--TEST--
+set_waiter(): argument checks; the waiter is only used for backends that run asynchronously (not the reference backend), compute() stays synchronous elsewhere
+--SKIPIF--
+<?php if (!extension_loaded('skein')) die('skip'); ?>
+--FILE--
+<?php
+use Buffers\{Buffer, DType};
+use Skein\{Graph, Input};
+use function Skein\{add, mul, set_waiter};
+
+function T(array $v) { return Buffer::fromString(pack('f*', ...$v))->view(DType::Float32, [count($v)]); }
+$x = new Input('x', DType::Float32, [null]);
+$g = new Graph(['y' => add(mul($x, 2), 1)]);
+
+try { set_waiter('no_such_function'); } catch (TypeError $e) { echo "TypeError\n"; }
+$calls = 0;
+set_waiter(function ($stream) use (&$calls) { $calls++; });
+
+echo json_encode($g->compute(['x' => T([1, 2])])[0]->jsonSerialize()), "\n";   // not in a fiber
+$f = new Fiber(function () use ($g) {
+    return json_encode($g->compute(['x' => T([3])])[0]->jsonSerialize());     // in a fiber, but the reference backend has no run_async
+});
+$f->start();
+echo $f->getReturn(), "\n";
+$dst = T([0, 0]);
+(new Fiber(fn() => $g->computeInto(['y' => $dst], ['x' => T([1, 2])])))->start();
+echo json_encode($dst->jsonSerialize()), "\n";
+var_dump($calls);
+set_waiter(null);
+echo "ok\n";
+?>
+--EXPECT--
+TypeError
+[3,5]
+[7]
+[3,5]
+int(0)
+ok

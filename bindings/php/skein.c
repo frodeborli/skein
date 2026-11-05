@@ -1,0 +1,223 @@
+/* The module: INI settings, the libskein context of the thread, errors, backends(). */
+#include "php_skein.h"
+#include "ext/standard/info.h"
+#include "ext/spl/spl_exceptions.h"
+#include "zend_exceptions.h"
+#include "skein_arginfo.h"
+
+ZEND_DECLARE_MODULE_GLOBALS(skein)
+
+const char *const ps_op_names[PS_OP_ALL] = {
+#define X(c, n) n,
+	PS_OPS(X)
+#undef X
+	"topk",
+};
+
+static PHP_INI_MH(OnUpdateBackend)
+{
+	PSG(ini_backend) = new_value;
+	return SUCCESS;
+}
+
+PHP_INI_BEGIN()
+	PHP_INI_ENTRY("skein.backend", "", PHP_INI_ALL, OnUpdateBackend)
+	PHP_INI_ENTRY("skein.plugins", "", PHP_INI_SYSTEM, NULL)
+PHP_INI_END()
+
+static void ptr_dtor_none(zval *z) { (void)z; }
+
+static PHP_GINIT_FUNCTION(skein)
+{
+#if defined(ZTS) && defined(COMPILE_DL_SKEIN)
+	ZEND_TSRMLS_CACHE_UPDATE();
+#endif
+	memset(skein_globals, 0, sizeof(*skein_globals));
+	zend_hash_init(&skein_globals->objs, 64, NULL, ptr_dtor_none, 1);
+	zend_hash_init(&skein_globals->leaves, 64, NULL, ptr_dtor_none, 1);
+	ZVAL_UNDEF(&skein_globals->waiter);
+}
+
+static PHP_GSHUTDOWN_FUNCTION(skein)
+{
+	if (skein_globals->ctx) sk_context_release(skein_globals->ctx);
+	skein_globals->ctx = NULL;
+	zend_hash_destroy(&skein_globals->objs);
+	zend_hash_destroy(&skein_globals->leaves);
+}
+
+/* The context of this thread, made on first use: the plugins named by skein.plugins (a list separated by ':'; files or directories)
+ * or SKEIN_PLUGIN_PATH are loaded once per process. */
+sk_context *ps_ctx(void)
+{
+	if (!PSG(ctx)) {
+		sk_context_options o;
+		const char *ini = INI_STR("skein.plugins");
+		char *copy = NULL;
+		const char *paths[33];
+		int n = 0;
+
+		memset(&o, 0, sizeof o);
+		o.struct_size = sizeof o;
+		if (ini && *ini) {
+			char *save = NULL, *tok;
+
+			copy = estrdup(ini);
+			for (tok = strtok_r(copy, ":", &save); tok && n < 32; tok = strtok_r(NULL, ":", &save)) paths[n++] = tok;
+			paths[n] = NULL;
+			o.plugin_paths = paths;
+		}
+		if (sk_context_create(&o, &PSG(ctx)) != SK_OK) {
+			if (copy) efree(copy);
+			zend_error_noreturn(E_CORE_ERROR, "skein: cannot create the libskein context: %s", sk_last_error()->message);
+		}
+		if (copy) efree(copy);
+		for (int i = 0; i < PS_OP_ALL; i++) {
+			if (sk_op_lookup(PSG(ctx), ps_op_names[i], &PSG(ops)[i]) != SK_OK) PSG(ops)[i] = -1;
+		}
+	}
+	return PSG(ctx);
+}
+
+void ps_throw_status(sk_status st, const char *msg)
+{
+	zend_class_entry *ce;
+
+	if (EG(exception)) return;   /* a PHP callback (a decomposition) threw: that is the error */
+	switch (st) {
+	case SK_E_TYPE: ce = zend_ce_type_error; break;
+	case SK_E_VALUE: case SK_E_SHAPE: case SK_E_UNBOUND: case SK_E_INVALID_ARGUMENT: case SK_E_DOES_NOT_FIT: ce = zend_ce_value_error; break;
+	case SK_E_BACKEND: case SK_E_DEVICE: case SK_E_IO: ce = spl_ce_RuntimeException; break;
+	default: ce = zend_ce_error; break;
+	}
+	zend_throw_exception(ce, msg && *msg ? msg : "libskein reported an error", 0);
+}
+
+void ps_throw(void)
+{
+	const sk_error *e = sk_last_error();
+
+	ps_throw_status(e->status == SK_OK ? SK_E_INTERNAL : e->status, e->message);
+}
+
+PHP_FUNCTION(Skein_backends)
+{
+	const sk_device_info *devs;
+	size_t n, nb;
+	const char *const *names;
+
+	ZEND_PARSE_PARAMETERS_NONE();
+	if (sk_backends(ps_ctx(), &names, &nb) != SK_OK || sk_devices(ps_ctx(), &devs, &n) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	array_init(return_value);
+	for (size_t b = 0; b < nb; b++) {
+		zval list;
+
+		array_init(&list);
+		for (size_t i = 0; i < n; i++) if (!strcmp(devs[i].backend, names[b])) add_next_index_string(&list, devs[i].name);
+		add_assoc_zval(return_value, names[b], &list);
+	}
+}
+
+PHP_MINIT_FUNCTION(skein)
+{
+	if (buffers_api_version() != BUFFERS_API_VERSION) {
+		zend_error(E_CORE_ERROR, "skein was built for ext-buffers API %d, found %d", BUFFERS_API_VERSION, buffers_api_version());
+		return FAILURE;
+	}
+	if (sk_abi_version() != SKEIN_ABI_VERSION) {
+		zend_error(E_CORE_ERROR, "skein was built for libskein ABI %d, found %u", SKEIN_ABI_VERSION, sk_abi_version());
+		return FAILURE;
+	}
+	REGISTER_INI_ENTRIES();
+	ps_expr_minit();
+	ps_graph_minit();
+	ps_composite_minit();
+	if (buffers_set_operator_handler(ps_operator_handler) == FAILURE) {
+		zend_error(E_CORE_ERROR, "skein: another extension already registered the ext-buffers operator handler");
+		return FAILURE;
+	}
+	return SUCCESS;
+}
+
+PHP_MSHUTDOWN_FUNCTION(skein)
+{
+	UNREGISTER_INI_ENTRIES();
+	return SUCCESS;
+}
+
+PHP_RINIT_FUNCTION(skein)
+{
+#if defined(ZTS) && defined(COMPILE_DL_SKEIN)
+	ZEND_TSRMLS_CACHE_UPDATE();
+#endif
+	return SUCCESS;
+}
+
+PHP_RSHUTDOWN_FUNCTION(skein)
+{
+	ps_job_rshutdown();
+	if (PSG(ctx)) sk_context_quiesce(PSG(ctx));   /* in-flight work is cancelled and waited for; cached plans (and the tensors they hold) go */
+	return SUCCESS;
+}
+
+PHP_MINFO_FUNCTION(skein)
+{
+	php_info_print_table_start();
+	php_info_print_table_row(2, "skein support", "enabled");
+	php_info_print_table_row(2, "extension version", PHP_SKEIN_VERSION);
+	php_info_print_table_row(2, "libskein version", sk_version());
+	php_info_print_table_end();
+	DISPLAY_INI_ENTRIES();
+}
+
+static const zend_module_dep skein_deps[] = {
+	ZEND_MOD_REQUIRED("buffers")
+	ZEND_MOD_REQUIRED("standard")
+	ZEND_MOD_END
+};
+
+zend_module_entry skein_module_entry = {
+	STANDARD_MODULE_HEADER_EX, NULL, skein_deps,
+	"skein",
+	ext_functions,
+	PHP_MINIT(skein),
+	PHP_MSHUTDOWN(skein),
+	PHP_RINIT(skein),
+	PHP_RSHUTDOWN(skein),
+	PHP_MINFO(skein),
+	PHP_SKEIN_VERSION,
+	PHP_MODULE_GLOBALS(skein),
+	PHP_GINIT(skein),
+	PHP_GSHUTDOWN(skein),
+	NULL,
+	STANDARD_MODULE_PROPERTIES_EX
+};
+
+#ifdef COMPILE_DL_SKEIN
+# ifdef ZTS
+ZEND_TSRMLS_CACHE_DEFINE()
+# endif
+ZEND_GET_MODULE(skein)
+#endif
+
+/* ---- the C API for other extensions ---- */
+#include "php_skein_api.h"
+
+PHP_SKEIN_API int php_skein_api_version(void) { return PHP_SKEIN_API_VERSION; }
+PHP_SKEIN_API sk_context *php_skein_context(void) { return ps_ctx(); }
+PHP_SKEIN_API void php_skein_expr_to_zval(sk_expr *e, zval *rv) { ps_expr_to_zval(e, rv); }
+PHP_SKEIN_API void php_skein_throw(void) { ps_throw(); }
+
+PHP_SKEIN_API bool php_skein_expr_from_zval(zval *value, sk_expr **out)
+{
+	ps_operand o;
+
+	ZVAL_DEREF(value);
+	if (Z_TYPE_P(value) != IS_OBJECT) { zend_type_error("Expected a Buffers\\Tensor or a Skein\\Expression, %s given", zend_zval_type_name(value)); return false; }
+	if (!ps_operand_from_zval(value, 0, &o)) {
+		if (!EG(exception)) zend_type_error("Expected a Buffers\\Tensor or a Skein\\Expression, %s given", zend_zval_type_name(value));
+		return false;
+	}
+	*out = o.e;
+	return true;
+}

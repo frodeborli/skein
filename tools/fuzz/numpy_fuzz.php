@@ -1,0 +1,177 @@
+<?php
+use Buffers\{DType, Buffer};
+use Skein\{Input, Graph};
+use function Skein\{reshape, permute_dims, broadcast_to, slice, pad, flip, update_slice, neg, exp, log, sqrt, sin, reciprocal, add, sub, mul, div, pow,
+    maximum, less, equal, floor_divide, remainder, bitwise_and, bitwise_or, bitwise_xor, bitwise_left_shift, bitwise_right_shift, where, cast, sum, max, prod,
+    matmul, take, full, arange, contiguous};
+
+/* Helper of numpy_fuzz.py: builds every case's inputs and expression tree from the JSON spec, computes it with the reference backend
+ * and prints {dtype, shape, hex} or {error} per case. */
+$cases = json_decode(file_get_contents($argv[1]), true);
+$out = [];
+
+function dt(string $n): DType { return constant("Buffers\\DType::$n"); }
+function dec($v) {   // floats travel as hex bits, ints as ints
+    if (is_array($v) && isset($v['f'])) return $v['f'] === 'nan' ? NAN : unpack('E', hex2bin($v['f']))[1];
+    return $v;
+}
+
+function dyn($v, array $inputs, array &$bind, bool $use_inputs) {   // {"dimof": tree}: the first dimension of that tree, an Expression when it is symbolic
+    if (is_array($v) && isset($v['dimof'])) { $t = $v['dimof']; $t['declare'] = [null]; return build($t, $inputs, $bind, $use_inputs)->shape[0]; }
+    return dec($v);
+}
+function dyns(array $l, array $inputs, array &$bind, bool $use_inputs): array { $o = []; foreach ($l as $v) $o[] = dyn($v, $inputs, $bind, $use_inputs); return $o; }
+
+function build(array $n, array $inputs, array &$bind, bool $use_inputs) {
+    switch ($n['t']) {
+    case 'in':
+        $t = $inputs[$n['i']];
+        if (!$use_inputs) return $t;
+        $name = "in{$n['i']}";
+        $bind[$name] = $t;
+        $shape = $n['declare'] ?? null;
+        return new Input($name, $n['typed'] ? $t->dtype : null, $shape);
+    case 'scalar': return dec($n['v']);
+    }
+    $a = [];
+    foreach ($n['args'] as $x) $a[] = build($x, $inputs, $bind, $use_inputs);
+    $at = $n['attrs'] ?? [];
+    $op = $n['op'];
+    if (!empty($n['operator'])) {
+        switch ($op) {
+        case 'add': return $a[0] + $a[1];
+        case 'sub': return $a[0] - $a[1];
+        case 'mul': return $a[0] * $a[1];
+        case 'div': return $a[0] / $a[1];
+        case 'remainder': return $a[0] % $a[1];
+        case 'pow': return $a[0] ** $a[1];
+        case 'neg': return -$a[0];
+        }
+    }
+    switch ($op) {
+    case 'reshape': return reshape($a[0], dyns($at['shape'], $inputs, $bind, $use_inputs));
+    case 'index': $ix = $a[0] instanceof Buffers\Tensor ? Skein\contiguous($a[0]) : $a[0]; return $ix[$at['i']];
+    case 'scatter_add': return Skein\scatter_add($a[0], $a[1], $a[2], $at['axis']);
+    case 'permute_dims': return permute_dims($a[0], $at['axes']);
+    case 'broadcast_to': return broadcast_to($a[0], dyns($at['shape'], $inputs, $bind, $use_inputs));
+    case 'slice': return slice($a[0], array_map(fn($r) => array_map(fn($x) => is_array($x) ? $a[$x['arg']] : $x, $r), $at['ranges']));
+    case 'pad': return pad($a[0], $at['widths'], dec($at['value']));
+    case 'flip': return flip($a[0], $at['axes']);
+    case 'update_slice': return update_slice($a[0], $a[1], $at['start']);
+    case 'where': return where($a[0], $a[1], $a[2]);
+    case 'cast': return cast($a[0], dt($at['dtype']));
+    case 'sum': return sum($a[0], $at['axis'], $at['keepdims']);
+    case 'max': return max($a[0], $at['axis'], $at['keepdims']);
+    case 'prod': return prod($a[0], $at['axis'], $at['keepdims']);
+    case 'take': return take($a[0], $a[1], $at['axis']);
+    case 'topk_values': return Skein\topk($a[0], $at['k'], $at['axis'], $at['largest'])[0];
+    case 'topk_indices': return Skein\topk($a[0], $at['k'], $at['axis'], $at['largest'])[1];
+    case 'concat': return Skein\concat($a, $at['axis']);
+    case 'full': return full(dyns($at['shape'], $inputs, $bind, $use_inputs), dec($at['value']), isset($at['dtype']) ? dt($at['dtype']) : null);
+    case 'arange': return arange(dyn($at['start'], $inputs, $bind, $use_inputs), isset($at['stop']) ? dyn($at['stop'], $inputs, $bind, $use_inputs) : null, dyn($at['step'], $inputs, $bind, $use_inputs), isset($at['dtype']) ? dt($at['dtype']) : null);
+    }
+    return ('Skein\\' . $op)(...$a);
+}
+
+function mk_inputs(array $c): array {
+    $inputs = [];
+    foreach ($c['inputs'] as $in) {
+        $buf = Buffer::fromString(hex2bin($in['hex']));
+        $inputs[] = $buf->view(dt($in['dtype']), $in['shape'], $in['strides'], $in['offset']);
+    }
+    return $inputs;
+}
+function bytes_of(Buffers\Tensor $t): string { return bin2hex(Skein\contiguous($t)->compute()->buffer->toString()); }
+
+/* FUZZ_INTO: the same expression computed into a fresh tensor, a strided one and an input of the expression (in place) must give what compute() gave */
+/* FUZZ_ASYNC: the same expression computed inside a fiber with a waiter set (asynchronously, on a backend that can) must give the bytes compute() gave; with compute() and computeInto() */
+function in_fiber(callable $fn) {
+    static $set = false;
+    if (!$set) { Skein\set_waiter(fn($s) => Fiber::suspend($s)); $set = true; }
+    $f = new Fiber($fn);
+    $s = $f->start();
+    while (!$f->isTerminated()) {
+        $r = [$s]; $w = $e = null;
+        stream_select($r, $w, $e, 10);
+        $s = $f->resume();
+    }
+    return $f->getReturn();
+}
+/** BG_OPTS: a JSON object, the options of withBackend() (e.g. {"target":"cuda:0"}) */
+function backend_opts(): array { return getenv('BG_OPTS') ? json_decode(getenv('BG_OPTS'), true, 8, JSON_THROW_ON_ERROR) : []; }
+/** a result that a device backend left on its device is read back */
+function on_host(Buffers\Tensor $r): Buffers\Tensor { return $r->buffer->device->hostAccessible ? $r : $r->to(Buffers\CpuDevice::get()); }
+function check_async(array $c, Buffers\Tensor $r): void {
+    $want = bytes_of($r);
+    $ins = mk_inputs($c);
+    $bind = [];
+    $e = build($c['tree'], $ins, $bind, !empty($c['use_inputs']));
+    if (!is_object($e) || $e instanceof Buffers\Tensor) return;
+    $g = new Graph(['y' => $e]);
+    if (getenv('BG_BACKEND')) $g = $g->withBackend(getenv('BG_BACKEND'), backend_opts() + ['async_min_ns' => 0]);
+    $g->compute($bind);   // the first run of a graph is synchronous
+    $got = in_fiber(fn() => $g->compute($bind)[0]);
+    if (bytes_of($got) !== $want) throw new Error("compute in a fiber differs from compute");
+    $dt = $r->dtype;
+    if ($dt->byteSize()) {
+        $shape = $r->shape->toArray();
+        $dst = (new Buffer(\max(1, (int)array_product($shape)) * $dt->byteSize()))->view($dt, $shape);
+        in_fiber(fn() => $g->computeInto(['y' => $dst], $bind));
+        if (bytes_of($dst) !== $want) throw new Error("computeInto in a fiber differs from compute");
+    }
+}
+
+function check_into(array $c, Buffers\Tensor $r): void {
+    $dt = $r->dtype;
+    if (!$dt->byteSize()) return;
+    $shape = $r->shape->toArray();
+    $n = (int)array_product($shape);
+    $want = bytes_of($r);
+    foreach (['fresh', 'strided', 'alias'] as $mode) {
+        $ins = mk_inputs($c);
+        $bind = [];
+        $e = build($c['tree'], $ins, $bind, !empty($c['use_inputs']));
+        if ($mode === 'fresh') $dst = (new Buffer(\max(1, $n) * $dt->byteSize()))->view($dt, $shape);
+        elseif ($mode === 'strided') {
+            $strides = []; $acc = 2;
+            for ($i = count($shape) - 1; $i >= 0; $i--) { $strides[$i] = $acc; $acc *= \max(1, $shape[$i]); }
+            ksort($strides);
+            $dst = (new Buffer((2 * \max(1, $n) + 2) * $dt->byteSize()))->view($dt, $shape, array_values($strides));
+        } else {
+            $dst = null;
+            foreach ($c['inputs'] as $j => $in) {
+                if ($in['strides'] === null && $in['offset'] == 0 && $in['dtype'] === $dt->name && $in['shape'] === $shape) { $dst = $ins[$j]; break; }
+            }
+            if (!$dst) continue;
+        }
+        $g = new Graph(['y' => $e]);
+        if (getenv('BG_BACKEND')) $g = $g->withBackend(getenv('BG_BACKEND'), backend_opts());
+        $g->computeInto(['y' => $dst], $bind);
+        if (bytes_of($dst) !== $want) throw new Error("computeInto ($mode) differs from compute");
+    }
+}
+
+foreach ($cases as $c) {
+    try {
+        $inputs = mk_inputs($c);
+        $bind = [];
+        $use_inputs = !empty($c['use_inputs']);
+        $e = build($c['tree'], $inputs, $bind, $use_inputs);
+        if ($e instanceof Buffers\Tensor) { $r = $e; }
+        elseif (!is_object($e)) { throw new Error("tree is a scalar"); }
+        elseif (!empty($c['graph']) || getenv('BG_BACKEND')) {
+            $g = new Graph(['y' => $e]);
+            if (getenv('BG_BACKEND')) $g = $g->withBackend(getenv('BG_BACKEND'), backend_opts());
+            [$r] = $g->compute($bind);
+            $r = on_host($r);
+        }
+        else { $r = $e->compute($bind); }
+        if (getenv('FUZZ_INTO') && is_object($e) && !($e instanceof Buffers\Tensor)) check_into($c, $r);
+        if (getenv('FUZZ_ASYNC') && is_object($e) && !($e instanceof Buffers\Tensor)) check_async($c, $r);
+        $out[] = ['dtype' => $r->dtype->name, 'shape' => $r->shape->toArray(), 'hex' => bin2hex($r->buffer->toString())];
+    } catch (Throwable $t) {
+        if (getenv('BG_BACKEND') && (str_contains($t->getMessage(), 'cannot run this graph') || str_contains($t->getMessage(), 'cannot translate'))) { $out[] = ['unsupported' => $t->getMessage()]; continue; }
+        $out[] = ['error' => get_class($t) . ': ' . $t->getMessage()];
+    }
+}
+echo json_encode($out);

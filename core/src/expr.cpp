@@ -1,0 +1,960 @@
+/* Expressions: nodes, the builder (weak scalars, inference), sk_apply() with the attributes of every operation, introspection. */
+#include "core.h"
+#include <cinttypes>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+
+namespace sk {
+
+static char *dupstr(const char *s) { size_t n = strlen(s) + 1; char *r = (char *)malloc(n); memcpy(r, s, n); return r; }
+
+sk_expr *expr_new(sk_context *ctx, int op, const Type &t, sk_expr **operands, uint32_t n, const int64_t *iv, uint32_t niv, double fv)
+{
+	sk_expr *x = new sk_expr;
+
+	x->ctx = ctx;
+	x->op = op;
+	x->t = t;
+	x->n = n;
+	if (n) {
+		x->in = new sk_expr *[n];
+		memcpy(x->in, operands, n * sizeof(sk_expr *));
+	}
+	if (niv) x->iv.assign(iv, iv + niv);
+	x->fv = fv;
+	return x;
+}
+
+sk_expr *constant_new(sk_context *ctx, int kind, int64_t i, double d, int dtype)
+{
+	Type t;
+	int64_t iv[2] = { i, kind - 1 };
+
+	t.dtype = dtype;
+	t.ndim = 0;
+	t.weak = dtype < 0 ? kind : 0;
+	return expr_new(ctx, SKOP_CONSTANT, t, nullptr, 0, iv, 2, d);
+}
+
+bool type_of_tensor(const DLManagedTensorVersioned *m, Type *out)
+{
+	const DLTensor *d = &m->dl_tensor;
+	int dt = dtype_from_dlpack(d->dtype.code, d->dtype.bits, d->dtype.lanes);
+
+	*out = Type();
+	if (dt < 0 || d->ndim < 0 || d->ndim > MAX_NDIM) return false;
+	out->dtype = dt;
+	out->ndim = d->ndim;
+	for (int i = 0; i < d->ndim; i++) out->dims[i] = d->shape[i];
+	return true;
+}
+
+sk_expr *tensor_new(sk_context *ctx, DLManagedTensorVersioned *m)
+{
+	Type t;
+	sk_expr *x;
+
+	if (!type_of_tensor(m, &t)) {
+		fail(SK_E_TYPE, "The tensor has a dtype (code %u, %u bits, %u lanes) or a rank (%d) that libskein does not support",
+			(unsigned)m->dl_tensor.dtype.code, (unsigned)m->dl_tensor.dtype.bits, (unsigned)m->dl_tensor.dtype.lanes, (int)m->dl_tensor.ndim);
+		return nullptr;
+	}
+	x = expr_new(ctx, OP_TENSOR, t, nullptr, 0, nullptr, 0, 0);
+	x->tensor = m;
+	return x;
+}
+
+static void destroy(sk_expr *x)
+{
+	delete[] x->in;
+	free(x->name);
+	if (x->dim_names) {
+		for (int i = 0; i < x->t.ndim; i++) free(x->dim_names[i]);
+		free(x->dim_names);
+	}
+	if (x->tensor && x->tensor->deleter) x->tensor->deleter(x->tensor);
+	free(x->origin_path);
+	delete x->info_attrs;
+	delete[] x->info_dims;
+	delete x;
+}
+
+/* Releasing a long chain must not recurse once per node (a chain of 100000 would exhaust the C stack): an explicit stack. */
+void release(sk_expr *e)
+{
+	if (!e || e->rc.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+	std::vector<sk_expr *> stack{e};
+
+	while (!stack.empty()) {
+		sk_expr *x = stack.back();
+
+		stack.pop_back();
+		for (uint32_t i = 0; i < x->n; i++) {
+			if (x->in[i]->rc.fetch_sub(1, std::memory_order_acq_rel) == 1) stack.push_back(x->in[i]);
+		}
+		destroy(x);
+	}
+}
+
+int scalar_info(const Operand &o, int64_t *i, double *d)
+{
+	if (o.kind) { *i = o.i; *d = o.d; return o.kind; }
+	if (o.e && o.e->op == SKOP_CONSTANT && o.e->t.weak) { *i = o.e->iv[0]; *d = o.e->fv; return o.e->t.weak; }
+	return 0;
+}
+
+sk_expr *build(sk_context *ctx, int op, const Operand *ops, uint32_t n, const int64_t *iv, uint32_t niv, double fv, int adt)
+{
+	Type ts[64], out;
+	sk_expr *res[64];
+	int kinds[64];
+	int64_t vi[64];
+	double vd[64];
+	int lo = 0, hi = 0, c = -1;
+	Err err;
+
+	if (n > 64) { fail(SK_E_VALUE, "Too many operands"); return nullptr; }
+	if (op >= SKOP_ADD && op <= SKOP_BITWISE_RIGHT_SHIFT) { lo = 0; hi = 2; }
+	else if (op == SKOP_WHERE) { lo = 1; hi = 3; }
+	else if (op == SKOP_CONCAT) { lo = 0; hi = (int)n; }
+	for (uint32_t i = 0; i < n; i++) {
+		kinds[i] = scalar_info(ops[i], &vi[i], &vd[i]);
+		if (kinds[i]) { ts[i] = Type(); ts[i].ndim = 0; ts[i].weak = kinds[i]; }
+		else ts[i] = ops[i].e->t;
+	}
+	if (hi > lo && (c = resolve(ts + lo, hi - lo, &err)) == -2) { fail_err(err); return nullptr; }
+	if (op == SKOP_DIV && c >= 0 && !is_float(c) && !is_complex(c)) c = SK_FLOAT64;   /* true division works in floating point */
+	for (uint32_t i = 0; i < n; i++) {
+		if (kinds[i]) {
+			int dt = (int)i >= lo && (int)i < hi ? c : default_dtype(kinds[i]);
+
+			if (kinds[i] == 2 && dt >= 0 && !int_fits(dt, vi[i])) {
+				for (uint32_t j = 0; j < i; j++) release(res[j]);
+				fail(SK_E_VALUE, "%" PRId64 " is out of range for %s; cast() the tensor first", vi[i], dtname(dt));
+				return nullptr;
+			}
+			res[i] = constant_new(ctx, kinds[i], vi[i], vd[i], dt);
+			ts[i].dtype = dt;
+			ts[i].weak = dt < 0 ? kinds[i] : 0;
+		} else {
+			res[i] = retain(ops[i].e);
+		}
+	}
+	if (!infer(op, iv, niv, adt, ts, n, &out, &err)) {
+		for (uint32_t i = 0; i < n; i++) release(res[i]);
+		fail_err(err);
+		return nullptr;
+	}
+	return expr_new(ctx, op, out, res, n, iv, niv, fv);
+}
+
+} // namespace sk
+
+using namespace sk;
+
+/* ---- sk_apply: the attributes of every operation ---- */
+
+namespace {
+
+struct Args {
+	sk_context *ctx;
+	const sk_attr *attrs;
+	size_t nattrs;
+	std::vector<Operand> ops;
+	std::vector<sk_expr *> made;      /* nodes made here for tensor operands (their tensors go back to the caller on failure) */
+
+	const sk_attr *get(const char *name) const
+	{
+		for (size_t i = 0; i < nattrs; i++) if (attrs[i].name && !strcmp(attrs[i].name, name)) return &attrs[i];
+		return nullptr;
+	}
+	bool get_int(const char *name, int64_t def, int64_t *out, const char *fn) const
+	{
+		const sk_attr *a = get(name);
+
+		*out = def;
+		if (!a) return true;
+		if (a->kind == SK_ATTR_INT) { *out = a->u.i; return true; }
+		if (a->kind == SK_ATTR_BOOL) { *out = a->u.b; return true; }
+		fail(SK_E_INVALID_ARGUMENT, "%s(): attribute '%s' must be an int", fn, name);
+		return false;
+	}
+	bool get_bool(const char *name, bool def, bool *out, const char *fn) const
+	{
+		int64_t v;
+
+		if (!get_int(name, def, &v, fn)) return false;
+		*out = v != 0;
+		return true;
+	}
+	bool get_ints(const char *name, std::vector<int64_t> &out, bool *present, const char *fn) const
+	{
+		const sk_attr *a = get(name);
+
+		out.clear();
+		*present = a != nullptr;
+		if (!a) return true;
+		if (a->kind == SK_ATTR_INT) { out.push_back(a->u.i); return true; }
+		if (a->kind != SK_ATTR_INTS) { fail(SK_E_INVALID_ARGUMENT, "%s(): attribute '%s' must be a list of ints", fn, name); return false; }
+		if (a->u.ints.count > MAX_NDIM * 4) { fail(SK_E_VALUE, "%s(): attribute '%s' has too many entries", fn, name); return false; }
+		out.assign(a->u.ints.data, a->u.ints.data + a->u.ints.count);
+		return true;
+	}
+	/* a scalar attribute (pad, full): kind 1 bool, 2 int, 3 float; 0 when absent */
+	int get_scalar(const char *name, int64_t *i, double *d) const
+	{
+		const sk_attr *a = get(name);
+
+		*i = 0; *d = 0;
+		if (!a) return 0;
+		switch (a->kind) {
+		case SK_ATTR_BOOL: *i = a->u.b; *d = a->u.b; return 1;
+		case SK_ATTR_INT: *i = a->u.i; *d = (double)a->u.i; return 2;
+		case SK_ATTR_FLOAT: *d = a->u.f; return 3;
+		default: return -1;
+		}
+	}
+	/* a dimension list; dynamic entries (a symbol) are appended to ops and coded -DYN - (their operand index). allow_infer: -1 is the
+	 * inferred dimension. */
+	bool get_shape(const char *name, std::vector<int64_t> &iv, bool allow_infer, const char *fn)
+	{
+		const sk_attr *a = get(name);
+
+		iv.clear();
+		if (!a) { fail(SK_E_INVALID_ARGUMENT, "%s(): attribute '%s' is required", fn, name); return false; }
+		if (a->kind == SK_ATTR_INTS) {
+			for (size_t k = 0; k < a->u.ints.count; k++) iv.push_back(a->u.ints.data[k]);
+		} else if (a->kind == SK_ATTR_DIMS) {
+			for (size_t k = 0; k < a->u.dims.count; k++) {
+				const sk_dim &d = a->u.dims.data[k];
+
+				if (d.symbol) {
+					if (!dynamic_ok(d.symbol, fn)) return false;
+					iv.push_back(-DYN - (int64_t)ops.size());
+					Operand o; o.e = d.symbol;
+					ops.push_back(o);
+				} else {
+					iv.push_back(d.value);
+				}
+			}
+		} else {
+			fail(SK_E_INVALID_ARGUMENT, "%s(): attribute '%s' must be a list of dimensions", fn, name);
+			return false;
+		}
+		if (iv.size() > MAX_NDIM) { fail(SK_E_VALUE, "%s(): at most %d dimensions", fn, MAX_NDIM); return false; }
+		int minus = 0;
+		for (int64_t v : iv) {
+			if (v <= -DYN) continue;
+			if (v == -1 && allow_infer) { minus++; continue; }
+			if (v < 0) { fail(SK_E_VALUE, "%s(): dimensions must not be negative, got %" PRId64, fn, v); return false; }
+		}
+		if (minus > 1) { fail(SK_E_VALUE, "%s(): at most one -1 in a shape", fn); return false; }
+		return true;
+	}
+	bool dynamic_ok(sk_expr *s, const char *fn) const
+	{
+		if (s->t.ndim != 0) { fail(SK_E_VALUE, "%s(): a dynamic dimension must be a 0-d tensor", fn); return false; }
+		if (s->t.dtype >= 0 && !is_int(s->t.dtype)) { fail(SK_E_TYPE, "%s(): a dynamic dimension must be an integer tensor, %s given", fn, dtname(s->t.dtype)); return false; }
+		if (ops.size() >= 60) { fail(SK_E_VALUE, "%s(): too many dynamic dimensions", fn); return false; }
+		return true;
+	}
+};
+
+int ndim_of(const Operand &o) { return o.kind ? 0 : o.e->t.ndim; }
+
+/* axes: absent (all), normalised, sorted and checked when the rank is known */
+bool norm_axes(std::vector<int64_t> &ax, int ndim, const char *fn)
+{
+	if (ndim < 0) return true;
+	bool seen[MAX_NDIM] = {false};
+
+	for (int64_t &a : ax) {
+		if (a < -ndim || a >= ndim) { fail(SK_E_VALUE, "%s(): axis %" PRId64 " is out of bounds for a tensor of %d dimensions", fn, a, ndim); return false; }
+		if (a < 0) a += ndim;
+		if (seen[a]) { fail(SK_E_VALUE, "%s(): axis %" PRId64 " is given twice", fn, a); return false; }
+		seen[a] = true;
+	}
+	for (size_t i = 1; i < ax.size(); i++) {
+		int64_t k = ax[i];
+		size_t j = i;
+		while (j > 0 && ax[j - 1] > k) { ax[j] = ax[j - 1]; j--; }
+		ax[j] = k;
+	}
+	return true;
+}
+
+/* a scalar stored in a tensor of dtype dt (-1: not known yet) */
+bool scalar_for_dtype(int kind, int64_t vi, int dt, const char *fn)
+{
+	if (kind == 3 && dt >= 0 && !is_float(dt) && !is_complex(dt)) { fail(SK_E_TYPE, "%s(): the float value does not fit a %s tensor; use cast()", fn, dtname(dt)); return false; }
+	if (kind == 2 && dt >= 0 && !int_fits(dt, vi)) { fail(SK_E_VALUE, "%s(): %" PRId64 " is out of range for %s; cast() the tensor first", fn, vi, dtname(dt)); return false; }
+	if (dt == SK_BOOL && kind != 1) { fail(SK_E_TYPE, "%s(): a bool tensor can only hold bool values", fn); return false; }
+	return true;
+}
+
+sk_expr *leaf(sk_context *ctx, int op, std::vector<Operand> &ops, const int64_t *iv, uint32_t niv, double fv, int dtype, int ndim, const int64_t *dims)
+{
+	Type t;
+	std::vector<sk_expr *> in;
+
+	t.dtype = dtype;
+	t.ndim = ndim;
+	for (int i = 0; i < ndim; i++) t.dims[i] = dims[i] < 0 ? -1 : dims[i];
+	for (Operand &o : ops) in.push_back(retain(o.e));
+	return expr_new(ctx, op, t, in.data(), (uint32_t)in.size(), iv, niv, fv);
+}
+
+sk_status apply(Args &A, int op, sk_expr **out, size_t nout)
+{
+	const char *fn = op < OP_REGISTRY_COUNT ? op_names[op] : "?";
+	std::vector<int64_t> iv;
+	std::vector<Operand> &ops = A.ops;
+	uint32_t n = (uint32_t)ops.size();
+	bool present;
+	sk_expr *r = nullptr;
+	auto need = [&](uint32_t lo, uint32_t hi) {
+		if (n < lo || n > hi) { fail(SK_E_INVALID_ARGUMENT, "%s() takes %u to %u operands, %u given", fn, lo, hi, n); return false; }
+		return true;
+	};
+	auto tensors_only = [&](uint32_t from) {
+		for (uint32_t i = from; i < n; i++) if (ops[i].kind) { fail(SK_E_TYPE, "%s(): operand %u must be a tensor, not a scalar", fn, i); return false; }
+		return true;
+	};
+
+	if (nout < 1) return fail(SK_E_INVALID_ARGUMENT, "%s(): no room for the result", fn);
+	switch (op) {
+	case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_RECIPROCAL: case SKOP_COS: case SKOP_TANH:
+	case SKOP_ERF: case SKOP_SIGMOID: case SKOP_CONTIGUOUS: case SKOP_SHAPE_OF:
+		if (!need(1, 1)) return last_status();
+		r = build(A.ctx, op, ops.data(), 1, nullptr, 0, 0, -1);
+		break;
+	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_LESS: case SKOP_EQUAL:
+	case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: case SKOP_BITWISE_AND: case SKOP_BITWISE_OR: case SKOP_BITWISE_XOR:
+	case SKOP_BITWISE_LEFT_SHIFT: case SKOP_BITWISE_RIGHT_SHIFT: case SKOP_MATMUL:
+		if (!need(2, 2)) return last_status();
+		r = build(A.ctx, op, ops.data(), 2, nullptr, 0, 0, -1);
+		break;
+	case SKOP_WHERE:
+		if (!need(3, 3)) return last_status();
+		r = build(A.ctx, op, ops.data(), 3, nullptr, 0, 0, -1);
+		break;
+	case SKOP_CAST: {
+		const sk_attr *a = A.get("dtype");
+
+		if (!need(1, 1)) return last_status();
+		if (!a || a->kind != SK_ATTR_DTYPE || a->u.dtype < 0 || a->u.dtype >= SK_DTYPE_COUNT) return fail(SK_E_INVALID_ARGUMENT, "cast(): attribute 'dtype' (a dtype) is required");
+		r = build(A.ctx, op, ops.data(), 1, nullptr, 0, 0, a->u.dtype);
+		break;
+	}
+	case SKOP_CONCAT: {
+		int64_t axis;
+		int nd;
+
+		if (!need(1, 64) || !tensors_only(0) || !A.get_int("axis", 0, &axis, fn)) return last_status();
+		nd = ndim_of(ops[0]);
+		if (nd == 0) return fail(SK_E_VALUE, "concat(): a 0-d tensor cannot be concatenated; reshape() it first");
+		if (axis < 0 && nd >= 0) axis += nd;
+		if (axis < 0 || (nd >= 0 && axis >= nd)) return fail(SK_E_VALUE, "concat(): axis is out of bounds for tensors of %d dimensions", nd);
+		iv.push_back(axis);
+		r = build(A.ctx, op, ops.data(), n, iv.data(), 1, 0, -1);
+		break;
+	}
+	case SKOP_RESHAPE: case SKOP_BROADCAST_TO:
+		if (!need(1, 1) || !A.get_shape("shape", iv, op == SKOP_RESHAPE, fn)) return last_status();
+		r = build(A.ctx, op, ops.data(), (uint32_t)ops.size(), iv.data(), (uint32_t)iv.size(), 0, -1);
+		break;
+	case SKOP_PERMUTE_DIMS: {
+		int nd;
+
+		if (!need(1, 1) || !A.get_ints("axes", iv, &present, fn)) return last_status();
+		if (!present) return fail(SK_E_INVALID_ARGUMENT, "permute_dims(): attribute 'axes' is required");
+		nd = ndim_of(ops[0]);
+		for (int64_t &v : iv) if (nd >= 0 && v < 0 && v >= -nd) v += nd;
+		r = build(A.ctx, op, ops.data(), 1, iv.data(), (uint32_t)iv.size(), 0, -1);
+		break;
+	}
+	case SKOP_FLIP: {
+		int nd;
+
+		if (!need(1, 1) || !A.get_ints("axes", iv, &present, fn)) return last_status();
+		nd = ndim_of(ops[0]);
+		if (!present) {
+			if (nd < 0) return fail(SK_E_VALUE, "flip(): needs a known rank to flip all axes");
+			for (int i = 0; i < nd; i++) iv.push_back(i);
+		} else if (!norm_axes(iv, nd, fn)) return last_status();
+		r = build(A.ctx, op, ops.data(), 1, iv.data(), (uint32_t)iv.size(), 0, -1);
+		break;
+	}
+	case SKOP_SLICE: {
+		const sk_attr *st = A.get("start"), *sp = A.get("stop");
+		std::vector<int64_t> steps, omit;
+		bool has_steps, has_omit;
+		size_t na;
+
+		if (!need(1, 1) || !A.get_ints("step", steps, &has_steps, fn) || !A.get_ints("omit", omit, &has_omit, fn)) return last_status();
+		na = st ? (st->kind == SK_ATTR_DIMS ? st->u.dims.count : st->kind == SK_ATTR_INTS ? st->u.ints.count : 0) : has_steps ? steps.size() : 0;
+		if (na > MAX_NDIM) return fail(SK_E_VALUE, "slice(): more than %d ranges", MAX_NDIM);
+		for (size_t i = 0; i < na; i++) {
+			int64_t v[2] = { 0, 0 }, flags = i < omit.size() ? omit[i] & 3 : 0, step = i < steps.size() ? steps[i] : 1;
+			const sk_attr *b[2] = { st, sp };
+
+			for (int k = 0; k < 2; k++) {
+				if (flags & (1 << k)) continue;
+				if (!b[k]) { flags |= 1 << k; continue; }
+				if (b[k]->kind == SK_ATTR_INTS) {
+					if (i >= b[k]->u.ints.count) { flags |= 1 << k; continue; }
+					v[k] = b[k]->u.ints.data[i];
+				} else if (b[k]->kind == SK_ATTR_DIMS) {
+					if (i >= b[k]->u.dims.count) { flags |= 1 << k; continue; }
+					const sk_dim &d = b[k]->u.dims.data[i];
+					if (d.symbol) {
+						if (d.symbol->t.ndim != 0) return fail(SK_E_VALUE, "slice(): a dynamic start or stop must be a 0-d tensor");
+						if (d.symbol->t.dtype >= 0 && !is_int(d.symbol->t.dtype)) return fail(SK_E_TYPE, "slice(): a dynamic start or stop must be an integer tensor, %s given", dtname(d.symbol->t.dtype));
+						if (ops.size() >= 63) return fail(SK_E_VALUE, "slice(): too many dynamic bounds");
+						flags |= (int64_t)ops.size() << (8 + 8 * k);
+						Operand o; o.e = d.symbol;
+						ops.push_back(o);
+					} else v[k] = d.value;
+				} else return fail(SK_E_INVALID_ARGUMENT, "slice(): attributes 'start' and 'stop' must be lists of dimensions");
+			}
+			if (step == 0) return fail(SK_E_VALUE, "slice(): the step cannot be zero");
+			iv.push_back(v[0]); iv.push_back(v[1]); iv.push_back(step); iv.push_back(flags);
+		}
+		r = build(A.ctx, op, ops.data(), (uint32_t)ops.size(), iv.data(), (uint32_t)iv.size(), 0, -1);
+		break;
+	}
+	case SKOP_PAD: {
+		int64_t vi;
+		double vd;
+		int kind, dt;
+
+		if (!need(1, 1) || !A.get_ints("widths", iv, &present, fn)) return last_status();
+		if (!present || iv.size() % 2) return fail(SK_E_INVALID_ARGUMENT, "pad(): attribute 'widths' (pairs of ints) is required");
+		for (int64_t v : iv) if (v < 0) return fail(SK_E_VALUE, "pad(): widths must be non-negative ints");
+		kind = A.get_scalar("value", &vi, &vd);
+		if (kind < 0) return fail(SK_E_INVALID_ARGUMENT, "pad(): attribute 'value' must be a bool, int or float");
+		dt = ops[0].kind ? -1 : ops[0].e->t.dtype;
+		if (kind && !scalar_for_dtype(kind, vi, dt, fn)) return last_status();
+		iv.push_back(vi);
+		r = build(A.ctx, op, ops.data(), 1, iv.data(), (uint32_t)iv.size(), vd, -1);
+		break;
+	}
+	case SKOP_UPDATE_SLICE: {
+		const sk_attr *a = A.get("start");
+		sk_expr *vals = nullptr;
+
+		if (!need(2, 2)) return last_status();
+		if (!a || (a->kind != SK_ATTR_DIMS && a->kind != SK_ATTR_INTS)) return fail(SK_E_INVALID_ARGUMENT, "update_slice(): attribute 'start' (a list of dimensions) is required");
+		if (ops[1].kind) {   /* a scalar is weak: it takes the dtype of the tensor and writes one element */
+			int dt = ops[0].kind ? -1 : ops[0].e->t.dtype, nd = ndim_of(ops[0]);
+			int64_t ones[MAX_NDIM];
+			Operand c;
+
+			if (nd < 0) return fail(SK_E_VALUE, "update_slice(): a scalar needs a tensor of known rank");
+			if (!scalar_for_dtype(ops[1].kind, ops[1].i, dt, fn)) return last_status();
+			c.e = constant_new(A.ctx, ops[1].kind, ops[1].i, ops[1].d, dt);
+			for (int k = 0; k < nd; k++) ones[k] = 1;
+			vals = build(A.ctx, SKOP_RESHAPE, &c, 1, ones, (uint32_t)nd, 0, -1);
+			release(c.e);
+			if (!vals) return last_status();
+			ops[1] = Operand();
+			ops[1].e = vals;
+		}
+		size_t cnt = a->kind == SK_ATTR_DIMS ? a->u.dims.count : a->u.ints.count;
+		for (size_t k = 0; k < cnt && iv.size() < 2 * MAX_NDIM; k++) {
+			if (a->kind == SK_ATTR_DIMS && a->u.dims.data[k].symbol) {
+				sk_expr *s = a->u.dims.data[k].symbol;
+				if (s->t.ndim != 0) { release(vals); return fail(SK_E_VALUE, "update_slice(): a dynamic position must be a 0-d tensor"); }
+				if (s->t.dtype >= 0 && !is_int(s->t.dtype)) { release(vals); return fail(SK_E_TYPE, "update_slice(): a dynamic position must be an integer tensor"); }
+				iv.push_back(0);
+				iv.push_back((int64_t)ops.size());
+				Operand o; o.e = s;
+				ops.push_back(o);
+			} else {
+				int64_t v = a->kind == SK_ATTR_DIMS ? a->u.dims.data[k].value : a->u.ints.data[k];
+				if (v < 0) { release(vals); return fail(SK_E_VALUE, "update_slice(): positions must not be negative"); }
+				iv.push_back(v);
+				iv.push_back(0);
+			}
+		}
+		r = build(A.ctx, op, ops.data(), (uint32_t)ops.size(), iv.data(), (uint32_t)iv.size(), 0, -1);
+		release(vals);
+		break;
+	}
+	case SKOP_SUM: case SKOP_MAX: case SKOP_PROD: {
+		std::vector<int64_t> axes;
+		bool keep;
+
+		if (!need(1, 1) || !A.get_ints("axes", axes, &present, fn) || !A.get_bool("keepdims", false, &keep, fn)) return last_status();
+		if (present && !norm_axes(axes, ndim_of(ops[0]), fn)) return last_status();
+		iv.push_back(keep);
+		iv.push_back(!present);
+		iv.insert(iv.end(), axes.begin(), axes.end());
+		r = build(A.ctx, op, ops.data(), 1, iv.data(), (uint32_t)iv.size(), 0, -1);
+		break;
+	}
+	case SKOP_TAKE: case SKOP_SCATTER_ADD: {
+		int64_t axis;
+		int nd;
+
+		if (!need(op == SKOP_TAKE ? 2 : 3, op == SKOP_TAKE ? 2 : 3) || !A.get_int("axis", 0, &axis, fn)) return last_status();
+		nd = ndim_of(ops[0]);
+		if (nd > 0) {
+			if (axis < -nd || axis >= nd) return fail(SK_E_VALUE, "%s(): axis %" PRId64 " is out of bounds for a tensor of %d dimensions", fn, axis, nd);
+			if (axis < 0) axis += nd;
+		}
+		iv.push_back(axis);
+		r = build(A.ctx, op, ops.data(), n, iv.data(), 1, 0, -1);
+		break;
+	}
+	case OP_TOPK: {
+		int64_t k, axis;
+		bool largest;
+		int nd;
+		sk_expr *vals, *idx;
+
+		if (!need(1, 1) || !A.get_int("k", -1, &k, fn) || !A.get_int("axis", -1, &axis, fn) || !A.get_bool("largest", true, &largest, fn)) return last_status();
+		if (!A.get("k")) return fail(SK_E_INVALID_ARGUMENT, "topk(): attribute 'k' is required");
+		if (nout < 2) return fail(SK_E_INVALID_ARGUMENT, "topk() has two results");
+		nd = ndim_of(ops[0]);
+		if (nd > 0) {
+			if (axis < -nd || axis >= nd) return fail(SK_E_VALUE, "topk(): axis %" PRId64 " is out of bounds for a tensor of %d dimensions", axis, nd);
+			if (axis < 0) axis += nd;
+		}
+		iv = { k, axis, largest ? 1 : 0 };
+		vals = build(A.ctx, SKOP_TOPK_VALUES, ops.data(), 1, iv.data(), 3, 0, -1);
+		if (!vals) return last_status();
+		idx = build(A.ctx, SKOP_TOPK_INDICES, ops.data(), 1, iv.data(), 3, 0, -1);
+		if (!idx) { release(vals); return last_status(); }
+		out[0] = vals;
+		out[1] = idx;
+		return SK_OK;
+	}
+	case SKOP_FULL: {
+		const sk_attr *dta = A.get("dtype");
+		int64_t vi;
+		double vd;
+		int kind, dtype;
+		std::vector<Operand> none;
+
+		if (!need(0, 0) || !A.get_shape("shape", iv, false, fn)) return last_status();
+		kind = A.get_scalar("value", &vi, &vd);
+		if (kind <= 0) return fail(SK_E_INVALID_ARGUMENT, "full(): attribute 'value' (a bool, int or float) is required");
+		dtype = dta && dta->kind == SK_ATTR_DTYPE && dta->u.dtype >= 0 ? dta->u.dtype : kind == 3 ? SK_FLOAT64 : kind == 2 ? SK_INT64 : SK_BOOL;
+		if (!scalar_for_dtype(kind, vi, dtype, fn)) return last_status();
+		size_t nd = iv.size();
+		iv.push_back(vi);
+		r = leaf(A.ctx, SKOP_FULL, ops, iv.data(), (uint32_t)iv.size(), vd, dtype, (int)nd, iv.data());
+		break;
+	}
+	case SKOP_ARANGE: {
+		const sk_attr *dta = A.get("dtype");
+		const Operand *v[3] = { nullptr, nullptr, nullptr };
+		std::vector<Operand> dyn;
+		double d[3];
+		int64_t l[3], len, dims[1];
+		uint32_t mask = 0;
+		bool is_float_ = false;
+		int dtype;
+
+		if (!need(1, 3)) return last_status();
+		if (n == 1) v[1] = &ops[0];
+		else { v[0] = &ops[0]; v[1] = &ops[1]; if (n == 3) v[2] = &ops[2]; }
+		for (int k = 0; k < 3; k++) {
+			if (!v[k]) { l[k] = k == 0 ? 0 : 1; d[k] = (double)l[k]; continue; }
+			if (v[k]->kind == 2) { l[k] = v[k]->i; d[k] = (double)l[k]; }
+			else if (v[k]->kind == 3) { d[k] = v[k]->d; l[k] = 0; is_float_ = true; }
+			else if (v[k]->kind == 1) return fail(SK_E_TYPE, "arange(): the bounds must be int, float or 0-d integer tensors, bool given");
+			else {
+				const sk_expr *e = v[k]->e;
+				if (e->t.ndim != 0 || (e->t.dtype >= 0 && !is_int(e->t.dtype))) return fail(SK_E_TYPE, "arange(): a dynamic bound must be a 0-d integer tensor");
+				mask |= 1u << k;
+				dyn.push_back(*v[k]);
+				l[k] = 0; d[k] = 0;
+			}
+		}
+		if (dta && dta->kind == SK_ATTR_DTYPE && dta->u.dtype >= 0) {
+			dtype = dta->u.dtype;
+			if (!is_int(dtype) && !is_float(dtype)) return fail(SK_E_TYPE, "arange(): the dtype must be an integer or floating point type");
+			if (is_int(dtype) && is_float_) return fail(SK_E_TYPE, "arange(): the dtype cannot be an integer type when a bound is a float");
+			is_float_ = is_float_ || is_float(dtype);
+		} else {
+			dtype = is_float_ ? SK_FLOAT64 : SK_INT64;
+		}
+		if (!(mask & 4) && (is_float_ ? d[2] == 0 : l[2] == 0)) return fail(SK_E_VALUE, "arange(): the step must not be zero");
+		iv.assign(6, 0);
+		if (mask) {
+			len = -1;
+			for (int k = 0; k < 3; k++) { if (is_float_) memcpy(&iv[k], &d[k], 8); else iv[k] = l[k]; }
+		} else if (is_float_) {
+			double cnt = ceil((d[1] - d[0]) / d[2]);
+			if (!(cnt > -1e18 && cnt < 1e18)) return fail(SK_E_VALUE, "The length of the range is not finite or too large");
+			len = cnt > 0 ? (int64_t)cnt : 0;
+			for (int k = 0; k < 3; k++) memcpy(&iv[k], &d[k], 8);
+		} else {
+			if (l[2] > 0) len = l[0] < l[1] ? (int64_t)(((uint64_t)l[1] - (uint64_t)l[0] - 1) / (uint64_t)l[2]) + 1 : 0;
+			else len = l[0] > l[1] ? (int64_t)(((uint64_t)l[0] - (uint64_t)l[1] - 1) / ((uint64_t)0 - (uint64_t)l[2])) + 1 : 0;
+			if (len < 0) return fail(SK_E_VALUE, "The length of the range is too large");
+			for (int k = 0; k < 3; k++) iv[k] = l[k];
+		}
+		iv[3] = is_float_;
+		iv[4] = len;
+		iv[5] = mask;
+		dims[0] = len;
+		r = leaf(A.ctx, SKOP_ARANGE, dyn, iv.data(), 6, 0, dtype, 1, dims);
+		break;
+	}
+	case SKOP_DIM: {
+		int64_t axis;
+		Type t;
+		sk_expr *x;
+
+		if (!need(1, 1) || !tensors_only(0) || !A.get_int("axis", 0, &axis, fn)) return last_status();
+		x = ops[0].e;
+		if (x->t.ndim >= 0 && (axis < 0 || axis >= x->t.ndim)) return fail(SK_E_VALUE, "dim(): dimension %" PRId64 " does not exist", axis);
+		t.dtype = SK_INT64;
+		t.ndim = 0;
+		sk_expr *in[1] = { retain(x) };
+		r = expr_new(A.ctx, SKOP_DIM, t, in, 1, &axis, 1, 0);
+		break;
+	}
+	default:
+		return fail(SK_E_INVALID_ARGUMENT, "Operation '%s' cannot be applied with sk_apply()%s", fn,
+			op == SKOP_INPUT ? ": use sk_input()" : op == OP_TENSOR ? ": use sk_constant()" : op == SKOP_EXTERNAL || op == SKOP_EXTERNAL_OUTPUT ? ": use sk_external()" : "");
+	}
+	if (!r) return last_status();
+	out[0] = r;
+	return SK_OK;
+}
+
+} // namespace
+
+extern "C" {
+
+SK_API sk_status sk_op_lookup(sk_context *ctx, const char *name, sk_op_id *out)
+{
+	(void)ctx;
+	for (int i = 0; i < OP_REGISTRY_COUNT; i++) if (!strcmp(op_names[i], name)) { *out = i; return SK_OK; }
+	return fail(SK_E_INVALID_ARGUMENT, "Unknown operation '%s'", name);
+}
+
+SK_API sk_status sk_apply(sk_context *ctx, sk_op_id op, const sk_value *operands, size_t noperands, const sk_attr *attrs, size_t nattrs, sk_expr **out, size_t nout)
+{
+	Args A;
+	sk_status st;
+
+	if (!ctx || (noperands && !operands) || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_apply(): NULL argument");
+	if (op < 0 || op >= OP_REGISTRY_COUNT) return fail(SK_E_INVALID_ARGUMENT, "sk_apply(): unknown operation %d", (int)op);
+	if (noperands > 64) return fail(SK_E_VALUE, "%s(): at most 64 operands", op_names[op]);
+	A.ctx = ctx;
+	A.attrs = attrs;
+	A.nattrs = nattrs;
+	for (size_t i = 0; i < noperands; i++) {
+		Operand o;
+
+		switch (operands[i].kind) {
+		case SK_VALUE_EXPR:
+			if (!operands[i].u.expr) return fail(SK_E_INVALID_ARGUMENT, "sk_apply(): operand %zu is NULL", i);
+			o.e = operands[i].u.expr;
+			break;
+		case SK_VALUE_TENSOR: {
+			sk_expr *t = tensor_new(ctx, operands[i].u.tensor);
+			if (!t) { st = last_status(); goto fail_tensors; }
+			A.made.push_back(t);
+			o.e = t;
+			break;
+		}
+		case SK_VALUE_INT: o.kind = 2; o.i = operands[i].u.i; o.d = (double)o.i; break;
+		case SK_VALUE_FLOAT: o.kind = 3; o.d = operands[i].u.f; o.i = o.d >= -9.2e18 && o.d <= 9.2e18 ? (int64_t)o.d : 0; break;
+		case SK_VALUE_BOOL: o.kind = 1; o.i = operands[i].u.b; o.d = o.i; break;
+		default: return fail(SK_E_INVALID_ARGUMENT, "sk_apply(): operand %zu has an unknown kind", i);
+		}
+		A.ops.push_back(o);
+	}
+	st = apply(A, op, out, nout);
+	if (st == SK_OK) {
+		for (sk_expr *t : A.made) release(t);   /* the result holds them */
+		return SK_OK;
+	}
+fail_tensors:
+	for (sk_expr *t : A.made) { t->tensor = nullptr; release(t); }   /* the caller keeps its tensors */
+	return st;
+}
+
+SK_API sk_status sk_input(sk_context *ctx, const char *name, sk_dtype dtype, int32_t ndim, const sk_dim *dims, sk_expr **out)
+{
+	Type t;
+	sk_expr *x;
+	bool named = false;
+
+	if (!ctx || !name || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_input(): NULL argument");
+	if (!*name) return fail(SK_E_INVALID_ARGUMENT, "An input needs a name");
+	if (ndim > MAX_NDIM) return fail(SK_E_VALUE, "An input has at most %d dimensions", MAX_NDIM);
+	if (dtype < SK_DTYPE_UNKNOWN || dtype >= SK_DTYPE_COUNT) return fail(SK_E_INVALID_ARGUMENT, "sk_input(): not a dtype");
+	t.dtype = dtype;
+	t.ndim = ndim < 0 ? -1 : ndim;
+	for (int i = 0; i < t.ndim; i++) { t.dims[i] = dims[i].value < 0 ? -1 : dims[i].value; if (dims[i].name && *dims[i].name) named = true; }
+	x = expr_new(ctx, SKOP_INPUT, t, nullptr, 0, nullptr, 0, 0);
+	x->name = dupstr(name);
+	if (named) {
+		x->dim_names = (char **)calloc((size_t)t.ndim, sizeof(char *));
+		for (int i = 0; i < t.ndim; i++) if (dims[i].name && *dims[i].name) x->dim_names[i] = dupstr(dims[i].name);
+	}
+	*out = x;
+	return SK_OK;
+}
+
+SK_API sk_status sk_constant(sk_context *ctx, DLManagedTensorVersioned *tensor, sk_expr **out)
+{
+	if (!ctx || !tensor || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_constant(): NULL argument");
+	*out = tensor_new(ctx, tensor);
+	return *out ? SK_OK : last_status();
+}
+
+SK_API sk_status sk_constant_file(sk_context *ctx, DLManagedTensorVersioned *tensor, const char *path, uint64_t offset, sk_expr **out)
+{
+	sk_status st = sk_constant(ctx, tensor, out);
+
+	if (st == SK_OK && path) { (*out)->origin_path = dupstr(path); (*out)->origin_off = offset; }
+	return st;
+}
+
+SK_API sk_status sk_external(sk_context *ctx, const sk_external_def *def, const sk_value *operands, size_t n, sk_expr **out, size_t nout)
+{
+	std::vector<sk_expr *> ops;
+	std::shared_ptr<Ext> ext;
+	sk_expr *node;
+	Type t;
+
+	if (!ctx || !def || !def->name || (n && !operands) || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_external(): NULL argument");
+	if (nout < def->noutputs) return fail(SK_E_INVALID_ARGUMENT, "sk_external(): no room for the %zu outputs", def->noutputs);
+	for (size_t i = 0; i < n; i++) {
+		if (operands[i].kind == SK_VALUE_EXPR && operands[i].u.expr) ops.push_back(retain(operands[i].u.expr));
+		else if (operands[i].kind == SK_VALUE_TENSOR) {
+			sk_expr *x = tensor_new(ctx, operands[i].u.tensor);
+			if (!x) { for (sk_expr *o : ops) release(o); return last_status(); }
+			ops.push_back(x);
+		} else {
+			for (sk_expr *o : ops) release(o);
+			return fail(SK_E_TYPE, "An operand of '%s' must be a tensor or an expression", def->name);
+		}
+	}
+	ext = std::make_shared<Ext>();
+	ext->name = def->name;
+	ext->key = def->key ? def->key : def->name;
+	ext->attrs.copy_from(def->attrs, def->nattrs);
+	for (size_t i = 0; i < def->nbackends; i++) ext->backends.push_back(def->backends[i]);
+	for (auto &b : ext->backends) ext->backend_ptrs.push_back(b.c_str());
+	for (size_t k = 0; k < def->noutputs; k++) {
+		Type o;
+		o.dtype = def->output_dtypes ? def->output_dtypes[k] : -1;
+		o.ndim = def->output_ndims ? def->output_ndims[k] : -1;
+		if (o.ndim > MAX_NDIM) o.ndim = -1;
+		for (int i = 0; i < o.ndim; i++) o.dims[i] = def->output_dims && def->output_dims[k] && def->output_dims[k][i] >= 0 ? def->output_dims[k][i] : -1;
+		ext->outputs.push_back(o);
+	}
+	ext->decompose = def->decompose;
+	ext->user_data = def->user_data;
+	ext->free_user_data = def->free_user_data;
+	ext->ctx = ctx;
+	node = expr_new(ctx, SKOP_EXTERNAL, t, ops.data(), (uint32_t)ops.size(), nullptr, 0, 0);
+	node->ext = ext;
+	for (size_t k = 0; k < def->noutputs; k++) {
+		int64_t iv = (int64_t)k;
+		sk_expr *in[1] = { retain(node) };
+		out[k] = expr_new(ctx, SKOP_EXTERNAL_OUTPUT, ext->outputs[k], in, 1, &iv, 1, 0);
+	}
+	release(node);
+	return SK_OK;
+}
+
+SK_API void sk_expr_retain(sk_expr *e) { if (e) retain(e); }
+SK_API void sk_expr_release(sk_expr *e) { release(e); }
+
+SK_API sk_status sk_expr_dim(const sk_expr *e, int32_t axis, sk_expr **out)
+{
+	Type t;
+	int64_t iv = axis;
+
+	if (!e || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_expr_dim(): NULL argument");
+	if (e->t.ndim < 0) return fail(SK_E_STATE, "The rank of this Expression is unknown");
+	if (axis < 0 || axis >= e->t.ndim) return fail(SK_E_VALUE, "Dimension %d does not exist", (int)axis);
+	t.dtype = SK_INT64;
+	t.ndim = 0;
+	sk_expr *in[1] = { retain(const_cast<sk_expr *>(e)) };
+	*out = expr_new(e->ctx, SKOP_DIM, t, in, 1, &iv, 1, 0);
+	return SK_OK;
+}
+
+}
+
+/* ---- introspection ---- */
+
+namespace {
+
+void add_int(AttrList &l, const char *name, int64_t v) { sk_attr a{}; a.name = name; a.kind = SK_ATTR_INT; a.u.i = v; l.add(a); }
+void add_bool(AttrList &l, const char *name, bool v) { sk_attr a{}; a.name = name; a.kind = SK_ATTR_BOOL; a.u.b = v; l.add(a); }
+void add_float(AttrList &l, const char *name, double v) { sk_attr a{}; a.name = name; a.kind = SK_ATTR_FLOAT; a.u.f = v; l.add(a); }
+void add_ints(AttrList &l, const char *name, const int64_t *v, size_t n) { sk_attr a{}; a.name = name; a.kind = SK_ATTR_INTS; a.u.ints.data = v; a.u.ints.count = n; l.add(a); }
+void add_value(AttrList &l, const char *name, int dtype, int64_t i, double d)
+{
+	if (dtype >= 0 && (is_float(dtype) || is_complex(dtype))) add_float(l, name, d);
+	else if (dtype == SK_BOOL) add_bool(l, name, i != 0);
+	else add_int(l, name, i);
+}
+/* DIMS whose dynamic entries point at the operands that hold them (borrowed); AttrList::add() drops symbols, so they are set after */
+void add_dims(AttrList &l, const char *name, const std::vector<sk_dim> &d)
+{
+	sk_attr a{};
+	a.name = name; a.kind = SK_ATTR_DIMS; a.u.dims.data = d.data(); a.u.dims.count = d.size();
+	l.add(a);
+	sk_dim *mine = const_cast<sk_dim *>(l.v.back().u.dims.data);
+	for (size_t i = 0; i < d.size(); i++) mine[i].symbol = d[i].symbol;
+}
+sk_dim dim_of_code(const sk_expr *x, int64_t v)
+{
+	sk_dim d{};
+	if (v <= -DYN) { d.value = -1; d.symbol = x->in[-v - DYN]; }
+	else d.value = v;
+	return d;
+}
+
+AttrList *make_attrs(const sk_expr *x)
+{
+	AttrList *l = new AttrList;
+	const int64_t *iv = x->iv.data();
+	uint32_t niv = (uint32_t)x->iv.size();
+	std::vector<sk_dim> d;
+
+	switch (x->op) {
+	case SKOP_RESHAPE: case SKOP_BROADCAST_TO:
+		for (uint32_t i = 0; i < niv; i++) d.push_back(dim_of_code(x, iv[i]));
+		add_dims(*l, "shape", d);
+		break;
+	case SKOP_PERMUTE_DIMS: case SKOP_FLIP: add_ints(*l, "axes", iv, niv); break;
+	case SKOP_SLICE: {
+		std::vector<sk_dim> st, sp;
+		std::vector<int64_t> steps, omit;
+		for (uint32_t i = 0; i < niv / 4; i++) {
+			int64_t f = iv[4 * i + 3];
+			for (int k = 0; k < 2; k++) {
+				sk_dim e{};
+				int dyn = (int)((f >> (8 + 8 * k)) & 0xff);
+				if (dyn) { e.value = -1; e.symbol = x->in[dyn]; } else e.value = iv[4 * i + k];
+				(k ? sp : st).push_back(e);
+			}
+			steps.push_back(iv[4 * i + 2]);
+			omit.push_back(f & 3);
+		}
+		add_dims(*l, "start", st);
+		add_dims(*l, "stop", sp);
+		add_ints(*l, "step", steps.data(), steps.size());
+		add_ints(*l, "omit", omit.data(), omit.size());
+		break;
+	}
+	case SKOP_PAD:
+		add_ints(*l, "widths", iv, niv - 1);
+		add_value(*l, "value", x->t.dtype, iv[niv - 1], x->fv);
+		break;
+	case SKOP_UPDATE_SLICE:
+		for (uint32_t i = 0; i < niv / 2; i++) {
+			sk_dim e{};
+			if (iv[2 * i + 1]) { e.value = -1; e.symbol = x->in[iv[2 * i + 1]]; } else e.value = iv[2 * i];
+			d.push_back(e);
+		}
+		add_dims(*l, "start", d);
+		break;
+	case SKOP_SUM: case SKOP_MAX: case SKOP_PROD:
+		if (!iv[1]) add_ints(*l, "axes", iv + 2, niv - 2);
+		add_bool(*l, "keepdims", iv[0] != 0);
+		break;
+	case SKOP_TAKE: case SKOP_DIM: case SKOP_SCATTER_ADD: case SKOP_CONCAT: add_int(*l, "axis", iv[0]); break;
+	case SKOP_TOPK_VALUES: case SKOP_TOPK_INDICES:
+		add_int(*l, "k", iv[0]); add_int(*l, "axis", iv[1]); add_bool(*l, "largest", iv[2] != 0);
+		break;
+	case SKOP_CAST: { sk_attr a{}; a.name = "dtype"; a.kind = SK_ATTR_DTYPE; a.u.dtype = (sk_dtype)x->t.dtype; l->add(a); break; }
+	case SKOP_FULL:
+		for (uint32_t i = 0; i + 1 < niv; i++) d.push_back(dim_of_code(x, iv[i]));
+		add_dims(*l, "shape", d);
+		add_value(*l, "value", x->t.dtype, iv[niv - 1], x->fv);
+		break;
+	case SKOP_ARANGE: {
+		const char *names[3] = { "start", "stop", "step" };
+		uint32_t next = 0;
+		for (int k = 0; k < 3; k++) {
+			if (iv[5] & (1 << k)) { std::vector<sk_dim> one(1); one[0].value = -1; one[0].symbol = x->in[next++]; add_dims(*l, names[k], one); }
+			else if (iv[3]) { double v; memcpy(&v, &iv[k], 8); add_float(*l, names[k], v); }
+			else add_int(*l, names[k], iv[k]);
+		}
+		break;
+	}
+	case SKOP_CONSTANT:
+		if (iv[1] == 0) add_bool(*l, "value", iv[0] != 0);
+		else if (iv[1] == 1) add_int(*l, "value", iv[0]);
+		else add_float(*l, "value", x->fv);
+		break;
+	case SKOP_EXTERNAL: for (const sk_attr &a : x->ext->attrs.v) l->add(a); break;
+	case SKOP_EXTERNAL_OUTPUT: add_int(*l, "index", iv[0]); break;
+	}
+	return l;
+}
+
+std::mutex info_mu;
+
+} // namespace
+
+extern "C" {
+
+SK_API sk_status sk_expr_get_info(const sk_expr *e, sk_expr_info *out)
+{
+	sk_expr *x = const_cast<sk_expr *>(e);
+
+	if (!e || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_expr_get_info(): NULL argument");
+	{
+		std::lock_guard<std::mutex> g(info_mu);
+		if (!x->info_attrs) x->info_attrs = make_attrs(x);
+		if (!x->info_dims && x->t.ndim > 0) {
+			x->info_dims = new sk_dim[x->t.ndim];
+			for (int i = 0; i < x->t.ndim; i++) { x->info_dims[i].value = x->t.dims[i]; x->info_dims[i].symbol = nullptr; x->info_dims[i].name = x->dim_names ? x->dim_names[i] : nullptr; }
+		}
+	}
+	memset(out, 0, sizeof *out);
+	out->op = x->op;
+	out->op_name = op_names[x->op];
+	out->name = x->name ? x->name : x->ext ? x->ext->name.c_str() : nullptr;
+	out->dtype = (sk_dtype)x->t.dtype;
+	out->ndim = x->t.ndim;
+	out->dims = x->info_dims;
+	out->noperands = x->n;
+	out->nattrs = x->info_attrs->v.size();
+	out->effect = SK_EFFECT_PURE;
+	out->structural_hash = 0;
+	if (x->ext) {
+		out->backends = x->ext->backend_ptrs.data();
+		out->nbackends = x->ext->backend_ptrs.size();
+		out->decomposable = x->ext->decompose != nullptr;
+	}
+	out->tensor = x->tensor;
+	return SK_OK;
+}
+
+SK_API sk_status sk_expr_operand(const sk_expr *e, size_t index, sk_value *out)
+{
+	if (!e || !out || index >= e->n) return fail(SK_E_INVALID_ARGUMENT, "sk_expr_operand(): no operand %zu", index);
+	out->kind = SK_VALUE_EXPR;
+	out->u.expr = e->in[index];
+	return SK_OK;
+}
+
+SK_API sk_status sk_expr_attr(const sk_expr *e, size_t index, sk_attr *out)
+{
+	sk_expr_info info;
+
+	if (sk_expr_get_info(e, &info) != SK_OK) return last_status();
+	if (index >= e->info_attrs->v.size()) return fail(SK_E_INVALID_ARGUMENT, "sk_expr_attr(): no attribute %zu", index);
+	*out = e->info_attrs->v[index];
+	return SK_OK;
+}
+
+}

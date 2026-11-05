@@ -1,0 +1,1150 @@
+/* Graphs: program construction from an expression DAG, plan caching, backend selection, substitution (with_inputs, composites),
+ * synchronous runs and copies. Ported from ext-buffers-graph (graph.c, backend.c). */
+#include "graph.h"
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <chrono>
+#include <unordered_map>
+
+namespace sk {
+
+/* ---- depth first walk (iterative: a long chain of expressions must not exhaust the stack) ---- */
+
+struct Dfs {
+	std::vector<sk_expr *> order;
+	std::unordered_map<const sk_expr *, uint32_t> seen;   /* discovery index + 1 (0 while on the stack) */
+
+	void visit(sk_expr *root)
+	{
+		struct Frame { sk_expr *o; uint32_t i; };
+		std::vector<Frame> stack;
+
+		if (seen.count(root)) return;
+		seen[root] = 0;
+		stack.push_back({ root, 0 });
+		while (!stack.empty()) {
+			Frame &f = stack.back();
+
+			if (f.i < f.o->n) {
+				sk_expr *c = f.o->in[f.i++];
+
+				if (!seen.count(c)) {
+					seen[c] = 0;
+					stack.push_back({ c, 0 });
+				}
+			} else {
+				order.push_back(f.o);
+				seen[f.o] = (uint32_t)order.size();
+				stack.pop_back();
+			}
+		}
+	}
+	uint32_t index(const sk_expr *o) const { return seen.at(o) - 1; }
+};
+
+Compiled::~Compiled()
+{
+	if (plan) be->b.free_plan(be->b.state, plan);
+	if (ref_plan) reference_backend.free_plan(nullptr, ref_plan);
+	for (sk_expr *e : held) release(e);
+}
+
+Bound::~Bound()
+{
+	for (sk_expr *e : params) release(e);
+	for (sk_expr *e : roots) release(e);
+}
+
+/* ---- building a program ---- */
+
+Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges)
+{
+	Dfs d;
+	std::unique_ptr<Bound> b(new Bound);
+	auto prog = std::make_shared<Prog>();
+	std::map<std::string, sk_expr *> names;
+	std::vector<int32_t> expr_slot;
+	std::vector<std::vector<int32_t>> slot_lists;
+	std::vector<std::vector<int64_t>> iv_lists;
+	std::string extkeys;
+	uint32_t nscalars = 0;
+
+	for (sk_expr *r : roots) d.visit(r);
+	expr_slot.resize(d.order.size());
+	slot_lists.resize(d.order.size());
+	iv_lists.resize(d.order.size());
+	prog->dims.assign(d.order.size() * MAX_NDIM, 0);
+	prog->dimnames.resize(d.order.size());
+	for (uint32_t oi = 0; oi < d.order.size(); oi++) {
+		sk_expr *x = d.order[oi];
+		sk_step s{};
+
+		s.op = x->op;
+		s.op_name = op_names[x->op];
+		if (x->op == SKOP_INPUT) {
+			auto it = names.find(x->name);
+
+			if (it != names.end() && it->second != x) { fail(SK_E_VALUE, "Two different inputs are named '%s'", x->name); return nullptr; }
+			names[x->name] = x;
+			s.kind = SK_STEP_INPUT;
+			s.index = (int32_t)b->names.size();
+			b->names.push_back(x->name);
+			b->in_step.push_back((int32_t)prog->steps.size());
+			b->input_nodes.push_back(x);
+			if (x->dim_names) {   /* copied: a plan outlives the inputs of the graph that made it */
+				for (int q = 0; q < x->t.ndim; q++) {
+					if (x->dim_names[q]) { prog->strs.emplace_back(new std::string(x->dim_names[q])); prog->dimnames[oi].push_back(prog->strs.back()->c_str()); }
+					else prog->dimnames[oi].push_back(nullptr);
+				}
+			}
+		} else if (x->op == OP_TENSOR) {
+			s.kind = SK_STEP_PARAM;
+			s.op = SKOP_CONSTANT;   /* not an operation: PARAM steps are identified by their kind */
+			s.op_name = "tensor";
+			s.index = (int32_t)b->params.size();
+			b->params.push_back(retain(x));
+			prog->params.push_back(x->tensor);
+			prog->param_paths.push_back(x->origin_path);
+			prog->param_offsets.push_back(x->origin_off);
+		} else {
+			for (uint32_t j = 0; j < x->n; j++) slot_lists[oi].push_back(expr_slot[d.index(x->in[j])]);
+			s.kind = SK_STEP_OP;
+			iv_lists[oi] = x->iv;
+			s.fv = x->fv;
+			if (x->op == SKOP_EXTERNAL) {
+				s.name = x->ext->name.c_str();
+				s.attrs = x->ext->attrs.v.data();
+				s.nattrs = (uint32_t)x->ext->attrs.v.size();
+				s.backends = x->ext->backend_ptrs.data();
+				s.nbackends = (uint32_t)x->ext->backend_ptrs.size();
+				s.decomposable = x->ext->decompose != nullptr;
+				if (x->ext->decompose) { b->has_decomp = true; if (x->ext->backends.empty()) b->has_unnamed = true; }
+				prog->exts.push_back(x->ext);
+				extkeys.append(x->ext->key);
+				extkeys.push_back(0);
+				x->ext->attrs.key(extkeys);
+				extkeys.push_back(0);
+			}
+			if (x->op == SKOP_CONSTANT) {   /* the value is a run-time parameter: it must not make plans differ */
+				s.index = (int32_t)nscalars++;
+				b->scalars.push_back({ x->iv[0], x->fv });
+				iv_lists[oi][0] = 0;
+				if (x->t.dtype >= 0) iv_lists[oi][1] = 0;   /* the kind only matters while the dtype is unknown */
+				s.fv = 0;
+			}
+		}
+		s.dtype = x->t.dtype;
+		s.ndim = x->t.ndim;
+		for (int i = 0; i < x->t.ndim; i++) prog->dims[oi * MAX_NDIM + i] = x->t.dims[i];
+		expr_slot[oi] = (int32_t)prog->steps.size();
+		prog->steps.push_back(s);
+	}
+	/* outputs */
+	{
+		std::vector<int32_t> comp_of_slot(prog->steps.size(), 0);
+
+		for (sk_expr *o : roots) {
+			int32_t sl = expr_slot[d.index(o)];
+			const sk_step &st = prog->steps[sl];
+
+			b->roots.push_back(retain(o));
+			b->out_slot.push_back(sl);
+			if (st.kind == SK_STEP_INPUT) { b->amap.push_back({ ALIAS_INPUT, st.index }); continue; }
+			if (st.kind == SK_STEP_PARAM) { b->amap.push_back({ ALIAS_PARAM, st.index }); continue; }
+			if (!comp_of_slot[sl]) { prog->outs.push_back(sl); comp_of_slot[sl] = (int32_t)prog->outs.size(); }
+			b->amap.push_back({ ALIAS_COMPUTED, comp_of_slot[sl] - 1 });
+		}
+	}
+	/* the pointers into the arrays, now that they do not move */
+	{
+		size_t nslots = 0, niv = 0;
+
+		for (auto &l : slot_lists) nslots += l.size();
+		for (auto &l : iv_lists) niv += l.size();
+		prog->slots.reserve(nslots);
+		prog->ivs.reserve(niv);
+		for (uint32_t i = 0; i < prog->steps.size(); i++) {
+			sk_step &s = prog->steps[i];
+
+			s.operands = prog->slots.data() + prog->slots.size();
+			s.noperands = (uint32_t)slot_lists[i].size();
+			prog->slots.insert(prog->slots.end(), slot_lists[i].begin(), slot_lists[i].end());
+			s.iv = prog->ivs.data() + prog->ivs.size();
+			s.niv = (uint32_t)iv_lists[i].size();
+			prog->ivs.insert(prog->ivs.end(), iv_lists[i].begin(), iv_lists[i].end());
+			s.dims = &prog->dims[i * MAX_NDIM];
+			s.dim_names = prog->dimnames[i].empty() ? nullptr : prog->dimnames[i].data();
+		}
+	}
+	prog->ranges = ranges;
+	prog->p.nsteps = (uint32_t)prog->steps.size();
+	prog->p.steps = prog->steps.data();
+	prog->p.nparams = (uint32_t)b->params.size();
+	prog->p.ninputs = (uint32_t)b->names.size();
+	prog->p.nscalars = nscalars;
+	prog->p.noutputs = (uint32_t)prog->outs.size();
+	prog->p.outputs = prog->outs.data();
+	prog->p.ndim_ranges = (uint32_t)prog->ranges.size();
+	prog->p.dim_ranges = prog->ranges.data();
+	/* the structure of the program is the key of its plan: never the values of captured tensors */
+	for (const sk_step &s : prog->steps) {
+		int32_t hdr[5] = { (int32_t)s.kind, s.op, s.index, s.dtype, s.ndim };
+
+		b->key.append((const char *)hdr, sizeof hdr);
+		if (s.ndim > 0) b->key.append((const char *)s.dims, sizeof(int64_t) * s.ndim);
+		b->key.append((const char *)&s.noperands, sizeof s.noperands);
+		if (s.noperands) b->key.append((const char *)s.operands, sizeof(int32_t) * s.noperands);
+		b->key.append((const char *)&s.niv, sizeof s.niv);
+		if (s.niv) b->key.append((const char *)s.iv, sizeof(int64_t) * s.niv);
+		b->key.append((const char *)&s.fv, sizeof s.fv);
+		if (s.dim_names) for (int q = 0; q < s.ndim; q++) { if (s.dim_names[q]) b->key.append(s.dim_names[q]); b->key.push_back(0); }
+	}
+	{
+		uint32_t nc = prog->p.noutputs;
+		b->key.append((const char *)&nc, sizeof nc);
+		if (nc) b->key.append((const char *)prog->outs.data(), sizeof(int32_t) * nc);
+	}
+	for (const sk_dim_range &r : prog->ranges) { b->key.append(r.name); b->key.push_back(0); b->key.append((const char *)&r.min, 24); }
+	b->key.append(extkeys);
+	b->prog = prog;
+	return b.release();
+}
+
+/* ---- substitution (with_inputs, decompositions) ---- */
+
+static sk_expr *value_node(sk_context *ctx, const sk_value &v)
+{
+	switch (v.kind) {
+	case SK_VALUE_EXPR: return v.u.expr ? retain(v.u.expr) : nullptr;
+	case SK_VALUE_TENSOR: return tensor_new(ctx, v.u.tensor);
+	case SK_VALUE_INT: return constant_new(ctx, 2, v.u.i, (double)v.u.i, -1);
+	case SK_VALUE_FLOAT: return constant_new(ctx, 3, 0, v.u.f, -1);
+	case SK_VALUE_BOOL: return constant_new(ctx, 1, v.u.b, v.u.b, -1);
+	}
+	return nullptr;
+}
+
+/* a rebuilt node: inference again (it may now know more), except for the leaves whose type is their own */
+static sk_expr *rebuild(sk_context *ctx, const sk_expr *x, std::vector<sk_expr *> &ops)
+{
+	if (x->op == SKOP_FULL || x->op == SKOP_ARANGE || x->op == SKOP_EXTERNAL || x->op == SKOP_EXTERNAL_OUTPUT) {
+		for (sk_expr *o : ops) retain(o);
+		sk_expr *r = expr_new(ctx, x->op, x->t, ops.data(), (uint32_t)ops.size(), x->iv.data(), (uint32_t)x->iv.size(), x->fv);
+		r->ext = x->ext;
+		return r;
+	}
+	std::vector<Operand> o(ops.size());
+	for (size_t j = 0; j < ops.size(); j++) o[j].e = ops[j];
+	return build(ctx, x->op, o.data(), (uint32_t)o.size(), x->iv.data(), (uint32_t)x->iv.size(), x->fv, x->op == SKOP_CAST ? x->t.dtype : -1);
+}
+
+bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const std::vector<sk_expr *> &roots, std::vector<sk_expr *> &results,
+	const std::vector<std::string> *known_inputs, int expand)
+{
+	Dfs d;
+	std::unordered_map<const sk_expr *, sk_expr *> memo;                     /* node -> its replacement (owned) */
+	std::unordered_map<const sk_expr *, std::vector<sk_expr *>> xout;        /* composite -> the outputs of its decomposition (owned) */
+	std::vector<bool> used(nb, false);
+	bool ok = true;
+
+	for (sk_expr *r : roots) d.visit(r);
+	for (uint32_t oi = 0; oi < d.order.size() && ok; oi++) {
+		sk_expr *x = d.order[oi], *nv = nullptr;
+
+		if (expand && x->op == SKOP_EXTERNAL_OUTPUT) {
+			auto it = xout.find(x->in[0]);
+
+			if (it != xout.end()) {
+				size_t k = (size_t)x->iv[0];
+
+				if (k >= it->second.size() || !it->second[k]) {
+					fail(SK_E_INTERNAL, "The decomposition of '%s' does not provide output %zu", x->in[0]->ext->name.c_str(), k);
+					ok = false;
+					break;
+				}
+				memo[x] = retain(it->second[k]);
+				continue;
+			}
+		}
+		if (x->op == SKOP_INPUT) {
+			const sk_binding *bnd = nullptr;
+
+			for (size_t i = 0; i < nb; i++) if (bindings[i].name && !strcmp(bindings[i].name, x->name)) { bnd = &bindings[i]; used[i] = true; }
+			if (bnd) {
+				nv = value_node(ctx, bnd->value);
+				if (!nv) {
+					if (last_status() == SK_OK) fail(SK_E_TYPE, "An input can be replaced by a tensor, an expression, an int, a float or a bool");
+					ok = false;
+					break;
+				}
+			} else nv = retain(x);
+		} else if (x->n == 0) {
+			nv = retain(x);
+		} else {
+			std::vector<sk_expr *> ops(x->n);
+			bool changed = false;
+
+			for (uint32_t j = 0; j < x->n; j++) {
+				ops[j] = memo.at(x->in[j]);
+				if (ops[j] != x->in[j]) changed = true;
+			}
+			if (expand && x->op == SKOP_EXTERNAL && x->ext->decompose && (expand == 1 || x->ext->backends.empty())) {
+				std::vector<sk_expr *> outs(x->ext->outputs.size(), nullptr);
+				sk_status st;
+
+				clear_error();
+				st = x->ext->decompose(x->ext->user_data, ctx, (const sk_expr *const *)ops.data(), ops.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size(), outs.data(), outs.size());
+				if (st != SK_OK) {
+					for (sk_expr *o : outs) release(o);
+					if (last_status() == SK_OK) fail(st, "The decomposition of '%s' failed", x->ext->name.c_str());
+					ok = false;
+					break;
+				}
+				xout[x] = outs;
+				nv = nullptr;
+			} else if (changed && x->op == SKOP_EXTERNAL) {
+				std::vector<sk_expr *> cp(ops);
+
+				for (uint32_t j = 0; j < x->n; j++) {
+					/* a scalar bound to an input of a model takes the dtype that the input declared */
+					sk_expr *c = cp[j];
+					int odt = x->in[j]->t.dtype;
+
+					if (c->op != SKOP_CONSTANT || c->t.dtype >= 0 || odt < 0) continue;
+					if (is_int(odt) && c->t.weak == 2 && !int_fits(odt, c->iv[0])) {
+						fail(SK_E_VALUE, "%" PRId64 " is out of range for %s, the dtype of input %u of '%s'", c->iv[0], dtname(odt), j, x->ext->name.c_str());
+						ok = false;
+						break;
+					}
+					cp[j] = constant_new(ctx, (int)(c->iv[1] + 1), c->iv[0], c->fv, odt);
+					memo[cp[j]] = cp[j];   /* owned through the memo, released at the end */
+				}
+				if (ok) nv = rebuild(ctx, x, cp);
+			} else if (changed) {
+				nv = rebuild(ctx, x, ops);
+				if (!nv) { ok = false; break; }
+			} else {
+				nv = retain(x);
+			}
+		}
+		if (!ok) break;
+		memo[x] = nv;
+	}
+	if (ok) {
+		results.clear();
+		for (sk_expr *r : roots) results.push_back(retain(memo.at(r)));
+		/* every binding must name an input of the trees */
+		for (size_t i = 0; i < nb && ok; i++) {
+			bool found = used[i];
+
+			if (!found && known_inputs) for (const std::string &k : *known_inputs) if (k == bindings[i].name) found = true;
+			if (!found) {
+				fail(SK_E_VALUE, "Unknown input '%s'", bindings[i].name ? bindings[i].name : "");
+				for (sk_expr *r : results) release(r);
+				results.clear();
+				ok = false;
+			}
+		}
+	}
+	for (auto &kv : memo) if (kv.second) release(kv.second);
+	for (auto &kv : xout) for (sk_expr *o : kv.second) release(o);
+	return ok;
+}
+
+/* ---- devices and backend selection ---- */
+
+bool device_is_host(const DLDevice &d)
+{
+	return d.device_type == kDLCPU || d.device_type == kDLCUDAHost || d.device_type == kDLROCMHost || d.device_type == kDLCUDAManaged;
+}
+
+static bool backend_lists(BackendRec *r, const DLDevice *dev)
+{
+	const sk_backend_device *ds;
+	size_t n = 0;
+
+	if (!r->b.devices) return !dev;
+	if (r->b.devices(r->b.state, &ds, &n) != SK_OK) return false;
+	for (size_t i = 0; i < n; i++) {
+		if (!dev ? !strcmp(ds[i].name, "cpu") : (ds[i].dlpack_device_type == dev->device_type && ds[i].dlpack_device_id == dev->device_id)) return true;
+	}
+	return false;
+}
+
+std::string device_name_of(const DLDevice &d)
+{
+	char buf[64];
+
+	if (device_is_host(d)) return "cpu";
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *r = backend_at(i);
+		const sk_backend_device *ds;
+		size_t n = 0;
+
+		if (r->b.devices && r->b.devices(r->b.state, &ds, &n) == SK_OK) {
+			for (size_t k = 0; k < n; k++) if (ds[k].dlpack_device_type == d.device_type && ds[k].dlpack_device_id == d.device_id) return ds[k].name;
+		}
+	}
+	snprintf(buf, sizeof buf, "dlpack:%d:%d", (int)d.device_type, (int)d.device_id);
+	return buf;
+}
+
+static bool supports(BackendRec *r, const sk_program *p, char *why, size_t n)
+{
+	if (why && n) why[0] = 0;
+	return !r->b.supports || r->b.supports(r->b.state, p, why, n);
+}
+
+/* can the named backend (or, without a name, some backend) run the program as it is? true for an unknown name: selecting it reports */
+static bool backend_runs(const std::string &explicit_name, const sk_program *p)
+{
+	if (!explicit_name.empty()) {
+		BackendRec *r = backend_find(explicit_name.c_str());
+		return !r || supports(r, p, nullptr, 0);
+	}
+	for (size_t i = 0; i < backend_count(); i++) if (supports(backend_at(i), p, nullptr, 0)) return true;
+	return false;
+}
+
+static BackendRec *select_backend(sk_context *ctx, const std::string &explicit_name, const std::vector<const DLManagedTensorVersioned *> &tensors, const sk_program *p)
+{
+	const DLDevice *dev = nullptr;
+	std::string devname = "cpu", deflt;
+
+	if (!explicit_name.empty()) {
+		BackendRec *r = backend_find(explicit_name.c_str());
+		if (!r) fail(SK_E_VALUE, "Unknown backend '%s'", explicit_name.c_str());
+		return r;
+	}
+	for (const DLManagedTensorVersioned *t : tensors) {
+		const DLDevice &d = t->dl_tensor.device;
+
+		if (device_is_host(d)) continue;
+		if (dev && (dev->device_type != d.device_type || dev->device_id != d.device_id)) {
+			fail(SK_E_VALUE, "The tensors are on different devices (%s and %s)", device_name_of(*dev).c_str(), device_name_of(d).c_str());
+			return nullptr;
+		}
+		dev = &d;
+	}
+	if (dev) devname = device_name_of(*dev);
+	{
+		std::lock_guard<std::mutex> g(ctx->mu);
+		auto it = ctx->options.find("default_backend");
+		if (it != ctx->options.end()) deflt = it->second;
+	}
+	if (!deflt.empty()) {
+		BackendRec *r = backend_find(deflt.c_str());
+
+		if (!r) { fail(SK_E_VALUE, "The default backend is an unknown backend '%s'", deflt.c_str()); return nullptr; }
+		if (backend_lists(r, dev) && supports(r, p, nullptr, 0)) return r;
+	}
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *r = backend_at(i);
+		if (backend_lists(r, dev) && supports(r, p, nullptr, 0)) return r;
+	}
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		if (p->steps[i].kind == SK_STEP_OP && p->steps[i].op == SKOP_EXTERNAL) {
+			fail(SK_E_UNSUPPORTED, "The graph contains '%s', which only an external backend can run (for an ONNX model: the onnxruntime plugin); the reference backend cannot", p->steps[i].name);
+			return nullptr;
+		}
+	}
+	fail(SK_E_UNSUPPORTED, "No backend can compute this graph on the device '%s'", devname.c_str());
+	return nullptr;
+}
+
+/* ---- compiled plans (cached by structure, backend and options) ---- */
+
+void plans_clear(sk_context *ctx)
+{
+	std::map<std::string, std::shared_ptr<Compiled>> drop;   /* released outside the lock: freeing plans may take time */
+	if (!ctx->plans) return;
+	{
+		std::lock_guard<std::mutex> g(ctx->plans->mu);
+		drop.swap(ctx->plans->m);
+	}
+}
+
+static void tensor_identity(std::string &k, const DLManagedTensorVersioned *m)
+{
+	const DLTensor &t = m->dl_tensor;
+	uintptr_t p = (uintptr_t)t.data;
+
+	k.append((const char *)&p, sizeof p);
+	k.append((const char *)&t.byte_offset, sizeof t.byte_offset);
+	k.append((const char *)&t.dtype, sizeof t.dtype);
+	k.append((const char *)&t.device, sizeof t.device);
+	k.append((const char *)&t.ndim, sizeof t.ndim);
+	if (t.ndim > 0) {
+		k.append((const char *)t.shape, sizeof(int64_t) * t.ndim);
+		if (t.strides) k.append((const char *)t.strides, sizeof(int64_t) * t.ndim);
+	}
+	k.push_back((m->flags & DLPACK_FLAG_BITMASK_READ_ONLY) ? 1 : 0);
+}
+
+static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec *be, const std::string &opt_key, const std::vector<std::string> &options)
+{
+	std::string key = b->key;
+	std::shared_ptr<Compiled> c;
+	char why[300];
+
+	key.push_back(0);
+	key.append(be->name);
+	key.push_back(0);
+	key.append(opt_key);
+	if (be->b.flags & SK_BACKEND_CONST_PARAMS) {   /* the plan holds the values of these very tensors */
+		key.push_back(0);
+		for (const DLManagedTensorVersioned *t : b->prog->params) tensor_identity(key, t);
+	}
+	{
+		std::lock_guard<std::mutex> g(ctx->plans->mu);
+		auto it = ctx->plans->m.find(key);
+		if (it != ctx->plans->m.end()) return it->second;
+	}
+	if (!supports(be, &b->prog->p, why, sizeof why)) {
+		for (const sk_step &s : b->prog->steps) {
+			if (s.kind == SK_STEP_OP && s.op == SKOP_EXTERNAL) {
+				fail(SK_E_VALUE, "Backend '%s' cannot run this graph: it contains '%s', an external node that only the backends it names can run", be->name.c_str(), s.name);
+				return nullptr;
+			}
+		}
+		if (why[0]) fail(SK_E_VALUE, "Backend '%s' cannot run this graph: %s", be->name.c_str(), why);
+		else fail(SK_E_VALUE, "Backend '%s' cannot run this graph", be->name.c_str());
+		return nullptr;
+	}
+	{
+		std::vector<const char *> opts;
+		void *plan = nullptr;
+		sk_status st;
+
+		for (const std::string &o : options) opts.push_back(o.c_str());
+		if (be->b.flags & SK_BACKEND_CONST_PARAMS) {   /* only a backend that may bake them sees the captured tensors */
+			b->prog->p.params = b->prog->params.data();
+			b->prog->p.param_paths = b->prog->param_paths.data();
+			b->prog->p.param_offsets = b->prog->param_offsets.data();
+		}
+		clear_error();
+		st = be->b.compile(be->b.state, &b->prog->p, opts.data(), opts.size(), &plan);
+		b->prog->p.params = nullptr;
+		b->prog->p.param_paths = nullptr;
+		b->prog->p.param_offsets = nullptr;
+		if (st != SK_OK || !plan) {
+			if (last_status() == SK_OK) fail(st != SK_OK ? st : SK_E_BACKEND, "Backend '%s' could not compile the graph", be->name.c_str());
+			return nullptr;
+		}
+		c = std::make_shared<Compiled>();
+		c->be = be;
+		c->plan = plan;
+		c->prog = b->prog;
+		if (be->b.flags & SK_BACKEND_CONST_PARAMS) for (sk_expr *e : b->params) c->held.push_back(retain(e));
+	}
+	{
+		std::map<std::string, std::shared_ptr<Compiled>> drop;
+		std::lock_guard<std::mutex> g(ctx->plans->mu);
+
+		if (ctx->plans->m.size() >= 512) drop.swap(ctx->plans->m);   /* bounded: plans that are still in use survive through their references */
+		ctx->plans->m[key] = c;
+	}
+	return c;
+}
+
+/* ---- inputs ---- */
+
+static bool check_input(const sk_step &s, const std::string &name, const DLManagedTensorVersioned *t)
+{
+	Type ti;
+
+	if (!type_of_tensor(t, &ti)) { fail(SK_E_TYPE, "Input '%s' has a dtype or rank libskein does not support", name.c_str()); return false; }
+	if (s.dtype >= 0 && s.dtype != ti.dtype) {
+		fail(SK_E_VALUE, "Input '%s' must be %s, got %s", name.c_str(), dtname(s.dtype), dtname(ti.dtype));
+		return false;
+	}
+	if (s.ndim >= 0) {
+		bool ok = s.ndim == ti.ndim;
+
+		for (int i = 0; ok && i < ti.ndim; i++) if (s.dims[i] >= 0 && s.dims[i] != ti.dims[i]) ok = false;
+		if (!ok) {
+			char a[96], b[96];
+			shape_fmt(a, sizeof a, s.dims, s.ndim);
+			shape_fmt(b, sizeof b, ti.dims, ti.ndim);
+			fail(SK_E_VALUE, "Input '%s' must have shape %s, got %s", name.c_str(), a, b);
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool check_unknown(Bound *b, const sk_binding *bindings, size_t n, const std::vector<std::string> *known)
+{
+	for (size_t i = 0; i < n; i++) {
+		bool found = false;
+		const char *k = bindings[i].name ? bindings[i].name : "";
+
+		for (const std::string &nm : b->names) if (nm == k) { found = true; break; }
+		if (!found && known) for (const std::string &nm : *known) if (nm == k) { found = true; break; }
+		if (!found) { fail(SK_E_VALUE, "Unknown input '%s'", k); return false; }
+	}
+	return true;
+}
+
+static bool check_dims(sk_graph *g, const sk_binding *bindings, size_t n)
+{
+	if (g->dims.empty()) return true;
+	for (size_t q = 0; q < g->ins.size(); q++) {
+		sk_expr *x = g->ins[q];
+		const DLManagedTensorVersioned *t = nullptr;
+
+		if (!x->dim_names) continue;
+		for (size_t i = 0; i < n; i++) if (bindings[i].name && g->in_names[q] == bindings[i].name && bindings[i].value.kind == SK_VALUE_TENSOR) t = bindings[i].value.u.tensor;
+		if (!t) continue;
+		for (int i = 0; i < x->t.ndim && i < t->dl_tensor.ndim; i++) {
+			if (!x->dim_names[i]) continue;
+			for (const DimBound &d : g->dims) {
+				int64_t v = t->dl_tensor.shape[i];
+
+				if (d.name != x->dim_names[i]) continue;
+				if (v > d.max) { fail(SK_E_VALUE, "The input '%s' has %" PRId64 " in dimension %d ('%s'), above the declared maximum of %" PRId64 " (Graph::withDimensions())", g->in_names[q].c_str(), v, i, x->dim_names[i], d.max); return false; }
+				if (v < d.min) { fail(SK_E_VALUE, "The input '%s' has %" PRId64 " in dimension %d ('%s'), below the declared minimum of %" PRId64 " (Graph::withDimensions())", g->in_names[q].c_str(), v, i, x->dim_names[i], d.min); return false; }
+			}
+		}
+	}
+	return true;
+}
+
+/* the same outputs with composites replaced by their decompositions */
+static Bound *expand_bound(sk_context *ctx, Bound *b, int mode)
+{
+	std::vector<sk_expr *> res;
+	Bound *nb;
+
+	if (!substitute(ctx, nullptr, 0, b->roots, res, nullptr, mode)) return nullptr;
+	nb = bound_build(res, b->prog->ranges);
+	for (sk_expr *r : res) release(r);
+	return nb;
+}
+
+static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings, size_t nb, RunPrep &rp)
+{
+	sk_context *ctx = g->ctx;
+	std::vector<const DLManagedTensorVersioned *> all;
+	BackendRec *be;
+
+	if (b->has_unnamed) {   /* composites that no backend runs as one kernel: their decompositions, whichever backend computes */
+		if (!b->expanded_u && !(b->expanded_u.reset(expand_bound(ctx, b, 2)), b->expanded_u)) return last_status();
+		return prepare_bound(g, b->expanded_u.get(), bindings, nb, rp);
+	}
+	if (b->has_decomp && !backend_runs(g->backend, &b->prog->p)) {   /* a composite that the backend does not name: its decomposition */
+		if (!b->expanded && !(b->expanded.reset(expand_bound(ctx, b, 1)), b->expanded)) return last_status();
+		return prepare_bound(g, b->expanded.get(), bindings, nb, rp);
+	}
+	rp.ins.assign(b->names.size(), nullptr);
+	for (size_t i = 0; i < b->names.size(); i++) {
+		const sk_binding *z = nullptr;
+
+		for (size_t k = 0; k < nb; k++) if (bindings[k].name && b->names[i] == bindings[k].name) z = &bindings[k];
+		if (!z) {
+			if (nb && !check_unknown(b, bindings, nb, &g->in_names)) return last_status();
+			return fail(SK_E_VALUE, "Missing input '%s'", b->names[i].c_str());
+		}
+		if (z->value.kind != SK_VALUE_TENSOR || !z->value.u.tensor) return fail(SK_E_TYPE, "Input '%s' must be a tensor", b->names[i].c_str());
+		if (!check_input(b->prog->steps[b->in_step[i]], b->names[i], z->value.u.tensor)) return last_status();
+		rp.ins[i] = z->value.u.tensor;
+	}
+	if (nb > b->names.size() && !check_unknown(b, bindings, nb, &g->in_names)) return last_status();
+	rp.params.clear();
+	for (sk_expr *p : b->params) rp.params.push_back(p->tensor);
+	all = rp.params;
+	all.insert(all.end(), rp.ins.begin(), rp.ins.end());
+	if (!(be = select_backend(ctx, g->backend, all, &b->prog->p))) return last_status();
+	if (b->be != be || !b->compiled) {
+		std::shared_ptr<Compiled> c = plan_for(ctx, b, be, g->opt_key, g->options);
+
+		if (!c) return last_status();
+		b->compiled = c;
+		b->be = be;
+	}
+	rp.b = b;
+	rp.c = b->compiled;
+	return SK_OK;
+}
+
+sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, RunPrep &rp)
+{
+	std::lock_guard<std::recursive_mutex> lock(g->mu);
+	std::unique_ptr<Bound> &slot = g->cache[req];
+
+	if (!slot) {
+		std::vector<sk_expr *> roots;
+		std::vector<sk_dim_range> ranges;
+
+		for (uint32_t i : req) roots.push_back(g->outs[i]);
+		for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
+		slot.reset(bound_build(roots, ranges));
+		if (!slot) { g->cache.erase(req); return last_status(); }
+	}
+	if (!check_dims(g, inputs, ninputs)) return last_status();
+	for (uint32_t i : req) rp.names.push_back(g->out_names[i]);
+	return prepare_bound(g, slot.get(), inputs, ninputs, rp);
+}
+
+/* ---- running ---- */
+
+static sk_status run_reference(RunPrep &rp, DLManagedTensorVersioned **outs)
+{
+	Compiled *c = rp.c.get();
+	{
+		std::lock_guard<std::mutex> g(c->ref_mu);
+		if (!c->ref_plan && reference_backend.compile(nullptr, &c->prog->p, nullptr, 0, &c->ref_plan) != SK_OK) return last_status();
+	}
+	return reference_backend.run(nullptr, c->ref_plan, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), outs);
+}
+
+sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorVersioned **outs, bool *wrote)
+{
+	Compiled *c = rp.c.get();
+	uint32_t nc = c->prog->p.noutputs;
+	auto t0 = std::chrono::steady_clock::now();
+	bool builtin = c->be->b.run == reference_backend.run;
+	sk_status st;
+
+	/* the reference backend makes fresh results; libskein copies them into the destinations (with the names of the outputs) */
+	*wrote = dst && !builtin;
+	for (uint32_t i = 0; i < nc; i++) outs[i] = *wrote ? dst[i] : nullptr;
+	if (!nc) return SK_OK;
+	clear_error();
+	st = c->be->b.run(c->be->b.state, c->plan, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), outs);
+	if (st == SK_E_UNSUPPORTED && !builtin) {
+		for (uint32_t i = 0; i < nc; i++) outs[i] = nullptr;
+		*wrote = false;
+		clear_error();
+		st = run_reference(rp, outs);
+	}
+	if (st != SK_OK) {
+		if (last_status() == SK_OK) fail(st, "Backend '%s' failed to run the graph", c->be->name.c_str());
+		return st;
+	}
+	{
+		uint64_t d = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+		uint32_t n = rp.b->nruns.load();
+		rp.b->avg_ns = n ? (rp.b->avg_ns.load() * 3 + d) / 4 : d;
+		rp.b->nruns = n + 1;
+	}
+	return SK_OK;
+}
+
+/* ---- copies and views ---- */
+
+struct ViewHolder {
+	DLManagedTensorVersioned m;
+	int64_t shape[MAX_NDIM], strides[MAX_NDIM];
+	void (*release)(void *);
+	void *ctx;
+};
+
+static void view_deleter(DLManagedTensorVersioned *m)
+{
+	ViewHolder *h = (ViewHolder *)m->manager_ctx;
+
+	if (h->release) h->release(h->ctx);
+	delete h;
+}
+
+DLManagedTensorVersioned *view_of(const DLManagedTensorVersioned *t, void (*rel)(void *), void *ctx)
+{
+	ViewHolder *h = new ViewHolder;
+	const DLTensor &s = t->dl_tensor;
+
+	memset(&h->m, 0, sizeof h->m);
+	h->m.version.major = DLPACK_MAJOR_VERSION;
+	h->m.version.minor = DLPACK_MINOR_VERSION;
+	h->m.manager_ctx = h;
+	h->m.deleter = view_deleter;
+	h->m.flags = t->flags;
+	h->m.dl_tensor = s;
+	for (int i = 0; i < s.ndim; i++) {
+		h->shape[i] = s.shape[i];
+		if (s.strides) h->strides[i] = s.strides[i];
+	}
+	if (!s.strides) {
+		int64_t acc = 1;
+		for (int i = s.ndim - 1; i >= 0; i--) { h->strides[i] = acc; acc *= s.shape[i] ? s.shape[i] : 1; }
+	}
+	h->m.dl_tensor.shape = h->shape;
+	h->m.dl_tensor.strides = h->strides;
+	h->release = rel;
+	h->ctx = ctx;
+	return &h->m;
+}
+
+struct Shared { DLManagedTensorVersioned *t; std::atomic<int> rc; };
+static void shared_release(void *p)
+{
+	Shared *s = (Shared *)p;
+	if (s->rc.fetch_sub(1) == 1) { if (s->t->deleter) s->t->deleter(s->t); delete s; }
+}
+
+/* uses > 1: t (handed over) is shared by `uses` views; the views are appended to `views` */
+DLManagedTensorVersioned *shared_view(DLManagedTensorVersioned *t, int uses, std::vector<DLManagedTensorVersioned *> &views)
+{
+	if (uses <= 1) { views.push_back(t); return t; }
+	Shared *s = new Shared{ t, { uses } };
+	for (int i = 0; i < uses; i++) views.push_back(view_of(t, shared_release, s));
+	return views.back();
+}
+
+static int64_t elements(const DLTensor &t) { int64_t n = 1; for (int i = 0; i < t.ndim; i++) n *= t.shape[i]; return n; }
+
+static void strides_of(const DLTensor &t, int64_t *st)
+{
+	int64_t acc = 1;
+	for (int i = t.ndim - 1; i >= 0; i--) { st[i] = t.strides ? t.strides[i] : acc; acc *= t.shape[i] ? t.shape[i] : 1; }
+}
+
+/* the bytes a tensor spans [lo, hi) */
+static void span(const DLTensor &t, size_t es, const uint8_t **lo, const uint8_t **hi)
+{
+	int64_t st[MAX_NDIM], a = 0, b = 0;
+	const uint8_t *base = (const uint8_t *)t.data + t.byte_offset;
+
+	strides_of(t, st);
+	for (int i = 0; i < t.ndim; i++) {
+		if (t.shape[i] == 0) { *lo = *hi = base; return; }
+		if (st[i] < 0) a += st[i] * (t.shape[i] - 1); else b += st[i] * (t.shape[i] - 1);
+	}
+	*lo = base + a * (int64_t)es;
+	*hi = base + (b + 1) * (int64_t)es;
+}
+
+sk_status copy_host(DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src, const char *what)
+{
+	Type dt, st;
+	const DLTensor &d = dst->dl_tensor, &s = src->dl_tensor;
+	int64_t n, ds[MAX_NDIM], ss[MAX_NDIM], idx[MAX_NDIM] = {0}, doff = 0, soff = 0;
+	size_t es;
+	std::vector<uint8_t> tmp;
+	const uint8_t *sp;
+	uint8_t *dp;
+	bool dcont = true, scont = true;
+
+	if (!type_of_tensor(dst, &dt) || !type_of_tensor(src, &st)) return fail(SK_E_TYPE, "%s: a dtype libskein does not support", what);
+	if (dt.dtype != st.dtype) return fail(SK_E_VALUE, "%s is %s, but the tensor to write it to is %s", what, dtname(st.dtype), dtname(dt.dtype));
+	if (dt.ndim != st.ndim) goto shape;
+	for (int i = 0; i < dt.ndim; i++) if (dt.dims[i] != st.dims[i]) goto shape;
+	if (dst->flags & DLPACK_FLAG_BITMASK_READ_ONLY) return fail(SK_E_STATE, "%s cannot be written: the buffer of the tensor is read-only", what);
+	if (!device_is_host(d.device) || !device_is_host(s.device)) return fail(SK_E_UNSUPPORTED, "%s: the tensors are not on host memory (this backend cannot compute into device memory)", what);
+	if (is_packed(dt.dtype)) return fail(SK_E_UNSUPPORTED, "%s: packed %s tensors cannot be written by computeInto()", what, dtname(dt.dtype));
+	es = desc(dt.dtype).size;
+	n = elements(d);
+	if (n == 0) return SK_OK;
+	strides_of(d, ds);
+	strides_of(s, ss);
+	{
+		int64_t da = 1, sa = 1;
+		for (int i = d.ndim - 1; i >= 0; i--) {
+			if (d.shape[i] > 1 && ds[i] != da) dcont = false;
+			if (s.shape[i] > 1 && ss[i] != sa) scont = false;
+			da *= d.shape[i] ? d.shape[i] : 1;
+			sa *= s.shape[i] ? s.shape[i] : 1;
+		}
+	}
+	sp = (const uint8_t *)s.data + s.byte_offset;
+	dp = (uint8_t *)d.data + d.byte_offset;
+	{   /* overlapping memory: read src first */
+		const uint8_t *s0, *s1, *d0, *d1;
+
+		span(s, es, &s0, &s1);
+		span(d, es, &d0, &d1);
+		if (s0 < d1 && d0 < s1 && !(dcont && scont && sp == dp)) {
+			tmp.resize((size_t)n * es);
+			if (scont) memcpy(tmp.data(), sp, (size_t)n * es);
+			else {
+				int64_t i2[MAX_NDIM] = {0}, o = 0;
+				for (int64_t k = 0; k < n; k++) {
+					memcpy(tmp.data() + k * es, sp + o * (int64_t)es, es);
+					for (int a = s.ndim - 1; a >= 0; a--) { o += ss[a]; if (++i2[a] < s.shape[a]) break; o -= ss[a] * s.shape[a]; i2[a] = 0; }
+				}
+			}
+			sp = tmp.data();
+			scont = true;
+			if (dcont) { memmove(dp, sp, (size_t)n * es); return SK_OK; }
+		}
+	}
+	if (dcont && scont) { if (dp != sp) memcpy(dp, sp, (size_t)n * es); return SK_OK; }
+	for (int64_t k = 0; k < n; k++) {
+		memcpy(dp + doff * (int64_t)es, sp + (scont ? k : soff) * (int64_t)es, es);
+		for (int a = d.ndim - 1; a >= 0; a--) {
+			doff += ds[a];
+			if (!scont) soff += ss[a];
+			if (++idx[a] < d.shape[a]) break;
+			doff -= ds[a] * d.shape[a];
+			if (!scont) soff -= ss[a] * s.shape[a];
+			idx[a] = 0;
+		}
+	}
+	return SK_OK;
+shape: {
+		char a[96], b[96];
+
+		shape_fmt(a, sizeof a, st.dims, st.ndim);
+		shape_fmt(b, sizeof b, dt.dims, dt.ndim);
+		return fail(SK_E_VALUE, "%s has shape %s, but the tensor to write it to has shape %s", what, a, b);
+	}
+}
+
+sk_status copy_any(sk_context *ctx, DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src, const char *what)
+{
+	(void)ctx;
+	if (device_is_host(dst->dl_tensor.device) && device_is_host(src->dl_tensor.device)) return copy_host(dst, src, what);
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *r = backend_at(i);
+		sk_status st;
+
+		if (!r->b.copy) continue;
+		if (!(device_is_host(dst->dl_tensor.device) || backend_lists(r, &dst->dl_tensor.device))) continue;
+		if (!(device_is_host(src->dl_tensor.device) || backend_lists(r, &src->dl_tensor.device))) continue;
+		clear_error();
+		st = r->b.copy(r->b.state, dst, src);
+		if (st == SK_OK) return SK_OK;
+		if (st != SK_E_UNSUPPORTED) {
+			if (last_status() == SK_OK) fail(st, "%s: the copy failed", what);
+			return st;
+		}
+	}
+	return copy_host(dst, src, what);   /* says why it cannot */
+}
+
+} // namespace sk
+
+using namespace sk;
+
+/* ---- the graph object ---- */
+
+void sk_graph::views()
+{
+	outs_view.clear();
+	ins_view.clear();
+	for (size_t i = 0; i < outs.size(); i++) outs_view.push_back({ out_names[i].c_str(), outs[i] });
+	for (size_t i = 0; i < ins.size(); i++) ins_view.push_back({ in_names[i].c_str(), ins[i] });
+}
+
+static bool discover(sk_graph *g)
+{
+	Dfs d;
+	std::map<std::string, sk_expr *> names;
+
+	for (sk_expr *o : g->outs) d.visit(o);
+	for (sk_expr *x : d.order) {
+		if (x->op != SKOP_INPUT) continue;
+		auto it = names.find(x->name);
+		if (it != names.end()) {
+			if (it->second != x) { fail(SK_E_VALUE, "Two different inputs are named '%s'", x->name); return false; }
+			continue;
+		}
+		names[x->name] = x;
+		g->in_names.push_back(x->name);
+		g->ins.push_back(retain(x));
+	}
+	return true;
+}
+
+static sk_graph *graph_new(sk_context *ctx)
+{
+	sk_graph *g = new sk_graph;
+	g->ctx = ctx;
+	sk_context_retain(ctx);
+	return g;
+}
+
+static sk_graph *graph_copy(const sk_graph *g, bool with_outputs)
+{
+	sk_graph *n = graph_new(g->ctx);
+
+	if (with_outputs) {
+		n->out_names = g->out_names;
+		for (sk_expr *o : g->outs) n->outs.push_back(retain(o));
+		n->in_names = g->in_names;
+		for (sk_expr *o : g->ins) n->ins.push_back(retain(o));
+	}
+	n->backend = g->backend;
+	n->options = g->options;
+	n->opt_key = g->opt_key;
+	n->dims = g->dims;
+	return n;
+}
+
+extern "C" {
+
+SK_API sk_status sk_graph_create(sk_context *ctx, const sk_named_expr *outputs, size_t noutputs, sk_expr *const *inputs, size_t ninputs, sk_graph **out)
+{
+	sk_graph *g;
+
+	if (!ctx || (noutputs && !outputs) || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_create(): NULL argument");
+	g = graph_new(ctx);
+	for (size_t i = 0; i < noutputs; i++) {
+		if (!outputs[i].expr || !outputs[i].name) { sk_graph_release(g); return fail(SK_E_INVALID_ARGUMENT, "sk_graph_create(): output %zu is NULL", i); }
+		g->out_names.push_back(outputs[i].name);
+		g->outs.push_back(retain(outputs[i].expr));
+	}
+	if (!discover(g)) { sk_graph_release(g); return last_status(); }
+	if (inputs) {
+		std::vector<std::string> names;
+		std::vector<sk_expr *> fixed;
+
+		for (size_t i = 0; i < ninputs; i++) {
+			sk_expr *e = inputs[i];
+			bool found = false;
+
+			if (!e || e->op != SKOP_INPUT) { sk_graph_release(g); return fail(SK_E_TYPE, "The inputs must be a list of Input expressions"); }
+			for (size_t k = 0; k < g->ins.size(); k++) if (g->ins[k] == e) found = true;
+			if (!found) { sk_graph_release(g); return fail(SK_E_VALUE, "Input '%s' is not used by the outputs", e->name); }
+			for (const std::string &nm : names) if (nm == e->name) { sk_graph_release(g); return fail(SK_E_VALUE, "Input '%s' is listed twice", e->name); }
+			names.push_back(e->name);
+			fixed.push_back(e);
+		}
+		if (fixed.size() != g->ins.size()) {
+			std::string missing;
+			for (size_t k = 0; k < g->ins.size(); k++) {
+				bool has = false;
+				for (sk_expr *f : fixed) if (f == g->ins[k]) has = true;
+				if (!has) { missing = g->in_names[k]; break; }
+			}
+			sk_graph_release(g);
+			return fail(SK_E_VALUE, "The inputs list is missing input '%s'", missing.c_str());
+		}
+		for (sk_expr *e : g->ins) release(e);
+		g->ins.clear();
+		g->in_names = names;
+		for (sk_expr *e : fixed) g->ins.push_back(retain(e));
+	}
+	g->views();
+	*out = g;
+	return SK_OK;
+}
+
+SK_API void sk_graph_retain(sk_graph *g) { if (g) g->rc.fetch_add(1); }
+
+SK_API void sk_graph_release(sk_graph *g)
+{
+	if (!g || g->rc.fetch_sub(1) != 1) return;
+	g->cache.clear();
+	for (sk_expr *e : g->outs) release(e);
+	for (sk_expr *e : g->ins) release(e);
+	sk_context *ctx = g->ctx;
+	delete g;
+	sk_context_release(ctx);
+}
+
+SK_API sk_status sk_graph_inputs(const sk_graph *g, const sk_named_expr **out, size_t *count)
+{
+	*out = g->ins_view.data();
+	*count = g->ins_view.size();
+	return SK_OK;
+}
+
+SK_API sk_status sk_graph_outputs(const sk_graph *g, const sk_named_expr **out, size_t *count)
+{
+	*out = g->outs_view.data();
+	*count = g->outs_view.size();
+	return SK_OK;
+}
+
+SK_API sk_status sk_graph_metadata(const sk_graph *g, const char *const **kv, size_t *count)
+{
+	(void)g;
+	*kv = nullptr;
+	*count = 0;
+	return SK_OK;
+}
+
+SK_API sk_status sk_graph_with_inputs(const sk_graph *g, const sk_binding *bindings, size_t n, sk_graph **out)
+{
+	std::vector<sk_expr *> res;
+	sk_graph *ng;
+
+	if (!substitute(g->ctx, bindings, n, g->outs, res, &g->in_names, 0)) return last_status();
+	ng = graph_copy(g, false);
+	ng->out_names = g->out_names;
+	ng->outs = res;
+	if (!discover(ng)) { sk_graph_release(ng); return last_status(); }
+	ng->views();
+	*out = ng;
+	return SK_OK;
+}
+
+SK_API sk_status sk_graph_with_dimensions(const sk_graph *g, const sk_dim_bound *bounds, size_t n, sk_graph **out)
+{
+	std::vector<std::string> known;
+	sk_graph *ng;
+
+	for (sk_expr *x : g->ins) {
+		if (!x->dim_names) continue;
+		for (int i = 0; i < x->t.ndim; i++) {
+			if (!x->dim_names[i]) continue;
+			bool have = false;
+			for (const std::string &k : known) if (k == x->dim_names[i]) have = true;
+			if (!have) known.push_back(x->dim_names[i]);
+		}
+	}
+	ng = graph_copy(g, true);
+	for (size_t i = 0; i < n; i++) {
+		const sk_dim_bound &b = bounds[i];
+		bool found = false;
+
+		for (const std::string &k : known) if (b.name && k == b.name) found = true;
+		if (!found) {
+			std::string names;
+			for (const std::string &k : known) { if (!names.empty()) names += ", "; names += k; }
+			sk_graph_release(ng);
+			return fail(SK_E_VALUE, "withDimensions(): the graph has no symbolic dimension named '%s'%s%s", b.name ? b.name : "",
+				names.empty() ? " (name the dimensions of the Inputs: new Input('x', DType::Float32, ['batch', 64]))" : "; it has: ", names.c_str());
+		}
+		if (b.min < 0 || b.min > b.typical || b.typical > b.max || b.max < 1) {
+			sk_graph_release(ng);
+			return fail(SK_E_VALUE, "withDimensions(): '%s' must be the maximum size (an int >= 1) or [min, opt, max] with 0 <= min <= opt <= max", b.name);
+		}
+		bool replaced = false;
+		for (DimBound &d : ng->dims) if (d.name == b.name) { d.min = b.min; d.typical = b.typical; d.max = b.max; replaced = true; }
+		if (!replaced) ng->dims.push_back({ b.name, b.min, b.typical, b.max });
+	}
+	ng->views();
+	*out = ng;
+	return SK_OK;
+}
+
+SK_API sk_status sk_graph_with_backend(const sk_graph *g, const sk_backend_spec *spec, sk_graph **out)
+{
+	sk_graph *ng;
+
+	if (!spec) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_with_backend(): NULL spec");
+	if (spec->backend && *spec->backend && !backend_find(spec->backend)) return fail(SK_E_VALUE, "Unknown backend '%s'", spec->backend);
+	ng = graph_copy(g, true);
+	ng->backend = spec->backend ? spec->backend : "";
+	ng->options.clear();
+	ng->opt_key.clear();
+	for (size_t i = 0; i < spec->noptions; i++) {
+		ng->options.push_back(spec->options[i]);
+		ng->opt_key.append(spec->options[i]);
+		ng->opt_key.push_back(0);
+	}
+	ng->views();
+	*out = ng;
+	return SK_OK;
+}
+
+SK_API sk_status sk_expr_with_inputs(const sk_expr *e, const sk_binding *bindings, size_t n, sk_expr **out)
+{
+	std::vector<sk_expr *> roots{ const_cast<sk_expr *>(e) }, res;
+
+	if (!substitute(e->ctx, bindings, n, roots, res, nullptr, 0)) return last_status();
+	if (res[0]->op == OP_TENSOR) {   /* the whole expression was an input that became a tensor */
+		Operand o;
+		o.e = res[0];
+		*out = build(e->ctx, SKOP_CONTIGUOUS, &o, 1, nullptr, 0, 0, -1);
+		release(res[0]);
+		return *out ? SK_OK : last_status();
+	}
+	*out = res[0];
+	return SK_OK;
+}
+
+}

@@ -1,10 +1,11 @@
 /*
- * skein_plugin.h — the backend plugin ABI of libskein (DRAFT, 2026-11-04; not implemented).
+ * skein_plugin.h — the backend plugin ABI of libskein (version 0.1, 2026-11-04).
  *
- * A backend is a shared library exporting `skein_plugin_init`. libskein loads it, passes the host API, and the
- * plugin registers one or more backends. Plugins see programs (a flat, typed SSA form of a plan's chunk), never
- * language objects. Kernels are accelerations: a backend may claim composites, but must match their canonical
- * decomposition within the operation's numerical contract (verified by CI against the reference).
+ * A backend is a shared library exporting `skein_plugin_init`. libskein loads it once per process, passes the host API, and the
+ * plugin registers one or more backends. Plugins see programs (a flat, typed SSA form of a graph), never language objects. They
+ * may call the public API of skein.h (dtype descriptions, sk_convert, sk_external for nodes of their own) and link libskein for it.
+ * Kernels are accelerations: a backend may run a composite as one kernel, but must match its canonical decomposition within the
+ * operation's numerical contract (verified against the reference backend).
  */
 #ifndef SKEIN_PLUGIN_H
 #define SKEIN_PLUGIN_H
@@ -17,35 +18,97 @@ extern "C" {
 
 #define SKEIN_PLUGIN_ABI_VERSION 1
 
-/* ---- programs: what a backend compiles ---- */
+/* ---- programs: what a backend compiles ----
+ *
+ * A program is the DAG of a graph flattened into steps in topological order. Step i is steps[i]: a named input (SK_STEP_INPUT), a
+ * captured tensor (SK_STEP_PARAM), or an operation whose operands are earlier steps (SK_STEP_OP). The program describes structure
+ * only: the tensors and scalar values come with run(), which is why one compiled plan serves every graph of the same structure.
+ *
+ * Operations and their encoding (op codes below; iv/fv per operation; "dyn" means an operand index, >= 1: the position in the
+ * step's operand list):
+ *   RESHAPE        iv = target shape: >= 0 literal, -1 the one inferred dimension, <= -1000 a dynamic dimension: the 0-d integer
+ *                  operand with index -v - 1000 (read at run time, must be >= 0)
+ *   PERMUTE_DIMS   iv = axes (normalised, a permutation)
+ *   BROADCAST_TO   iv = target shape: >= 0 literal, <= -1000 a dynamic dimension as in RESHAPE (operands: x, then the dimensions)
+ *   SLICE          iv = 4 values per leading axis: start, stop, step, flags; flags bit 0: start is None, bit 1: stop is None,
+ *                  bits 8-15: operand index of a dynamic start (0 = static), bits 16-23: operand index of a dynamic stop.
+ *                  Python slice semantics (negative values count from the end, clamping); axes not listed are taken whole
+ *   PAD            iv = lo0, hi0, lo1, hi1, ..., value as int64 bits (Bool, integers); fv = the value for floating and complex dtypes
+ *   FLIP           iv = axes (normalised, sorted, unique)
+ *   UPDATE_SLICE   operands x, values, then dynamic starts; iv = 2 values per axis: static start, operand index of a dynamic start (0 = static)
+ *   SUM, MAX, PROD iv[0] = keepdims, iv[1] = 1 if all axes are reduced, else the axes follow (iv[2..], normalised, sorted)
+ *   TAKE           iv[0] = axis
+ *   CAST           the dtype of the step is the target
+ *   FULL           iv = shape (entries as in BROADCAST_TO; the operands are the dynamic dimensions, from index 0), then the value as int64
+ *                  bits (Bool, integers); fv = the value for floating and complex dtypes
+ *   ARANGE         iv = start, stop, step as IEEE double bits if iv[3] = 1, else as int64; iv[3] = is_float; iv[4] = length (-1 if a
+ *                  bound is dynamic); iv[5] = bit mask of the dynamic bounds (1 start, 2 stop, 4 step): 0-d integer operands, in order
+ *   CONSTANT       a scalar: iv[1] = kind (0 bool, 1 int, 2 float). The VALUE is not part of the program (one plan serves every value):
+ *                  run() passes it in scalars[step.index]. dtype -1 (SK_DTYPE_UNKNOWN) is a weak scalar: it takes the dtype of the
+ *                  other operand of the operation that uses it
+ *   SCATTER_ADD    operands x, indices, updates; iv[0] = axis: x with updates[o][t][p] added at [o][indices[t]][p] (negative indices
+ *                  count from the end, duplicates accumulate); updates has the shape of take(x, indices, axis)
+ *   SHAPE_OF       the 1-D Int64 tensor of the dimensions of the operand
+ *   CONCAT         iv[0] = axis (not negative); the dtype of the step is the promotion of the operands
+ *   EXTERNAL       an external node (sk_external): step.name, step.attrs, step.backends describe it. Its operands are its inputs. It has
+ *                  no tensor value of its own (dtype -1): its results are the EXTERNAL_OUTPUT steps that use it as their only operand,
+ *                  iv[0] = the output number. A backend runs it only if it is listed in step.backends; supports() must be false for
+ *                  programs with an EXTERNAL step the backend cannot run
+ *   DIM            iv[0] = axis; the result is a 0-d Int64 tensor holding that dimension of the operand
+ *   TOPK_VALUES, TOPK_INDICES   iv = k, axis (not negative), largest (0 or 1): the k largest (smallest) along the axis, best first,
+ *                  ties by the lower index, NaN greater than every number; the two results of topk() are two steps over one operand
+ *   All other operations have no attributes. dtype, ndim and dims entries of -1 are unknown at build time.
+ */
+typedef enum sk_program_op {
+	SKOP_RESHAPE, SKOP_PERMUTE_DIMS, SKOP_BROADCAST_TO, SKOP_SLICE, SKOP_PAD, SKOP_FLIP, SKOP_UPDATE_SLICE,
+	SKOP_NEG, SKOP_EXP, SKOP_LOG, SKOP_SQRT, SKOP_SIN, SKOP_RECIPROCAL,
+	SKOP_ADD, SKOP_SUB, SKOP_MUL, SKOP_DIV, SKOP_POW, SKOP_MAXIMUM, SKOP_LESS, SKOP_EQUAL, SKOP_FLOOR_DIVIDE, SKOP_REMAINDER,
+	SKOP_BITWISE_AND, SKOP_BITWISE_OR, SKOP_BITWISE_XOR, SKOP_BITWISE_LEFT_SHIFT, SKOP_BITWISE_RIGHT_SHIFT,
+	SKOP_WHERE, SKOP_CAST, SKOP_SUM, SKOP_MAX, SKOP_PROD, SKOP_MATMUL, SKOP_TAKE, SKOP_FULL, SKOP_ARANGE, SKOP_CONTIGUOUS,
+	SKOP_SCATTER_ADD, SKOP_SHAPE_OF, SKOP_CONCAT, SKOP_COS, SKOP_TANH, SKOP_ERF, SKOP_SIGMOID,
+	SKOP_EXTERNAL, SKOP_EXTERNAL_OUTPUT, SKOP_INPUT, SKOP_CONSTANT, SKOP_DIM, SKOP_TOPK_VALUES, SKOP_TOPK_INDICES,
+	SKOP_COUNT
+} sk_program_op;
 
-typedef enum sk_step_kind { SK_STEP_OP, SK_STEP_INPUT, SK_STEP_PARAM, SK_STEP_SCALAR } sk_step_kind;
+#define SK_DYN 1000          /* shape codes <= -SK_DYN: a dynamic dimension, the operand -v - SK_DYN */
+#define SK_MAX_NDIM 8
+
+typedef enum sk_step_kind { SK_STEP_OP, SK_STEP_INPUT, SK_STEP_PARAM } sk_step_kind;
 
 typedef struct sk_step {
 	sk_step_kind kind;
-	sk_op_id op;                          /* SK_STEP_OP: a primitive, or a composite the backend claimed */
+	int32_t op;                           /* SK_STEP_OP: an sk_program_op (INPUT steps say SKOP_INPUT) */
 	const char *op_name;
-	int32_t index;                        /* INPUT: position in run inputs; PARAM: in params; SCALAR: in scalars */
-	sk_dtype dtype;
+	int32_t index;                        /* INPUT: position in run inputs; PARAM: in params; CONSTANT: in scalars */
+	int32_t dtype;                        /* an sk_dtype, -1 unknown */
 	int32_t ndim;                         /* -1 unknown */
-	const int64_t *dims;                  /* -1 unknown; ndim entries */
-	const char *const *dim_names;         /* ndim entries or NULL */
+	const int64_t *dims;                  /* ndim entries, -1 unknown */
+	const char *const *dim_names;         /* INPUT steps with named symbolic dimensions: ndim entries (NULL for an unnamed one); else NULL */
 	const int32_t *operands; uint32_t noperands;   /* earlier step indices */
-	const sk_attr *attrs; uint32_t nattrs;
-	int32_t output_index;                 /* for multi-output ops: which output this step is */
+	const int64_t *iv; uint32_t niv;      /* the encoding above */
+	double fv;
+	const char *name;                     /* EXTERNAL: the name of the node */
+	const sk_attr *attrs; uint32_t nattrs;           /* EXTERNAL: its attributes */
+	const char *const *backends; uint32_t nbackends; /* EXTERNAL: the backends that run it as one kernel */
+	bool decomposable;                    /* EXTERNAL: it has a decomposition (libskein substitutes it for backends not listed) */
 } sk_step;
 
 typedef struct sk_dim_range { const char *name; int64_t min, typical, max; } sk_dim_range;
 
 typedef struct sk_program {
 	uint32_t nsteps; const sk_step *steps;
-	uint32_t nparams;                     /* captured constants */
-	const DLManagedTensorVersioned *const *params;   /* during compile only, for backends that bake constants (read-only ones) */
-	const bool *param_read_only;
+	uint32_t nparams;                     /* captured tensors */
+	/* compile() of a backend with SK_BACKEND_CONST_PARAMS only (else NULL): the captured tensors (borrowed; read-only ones may become
+	 * constants of the plan), and the mapped file each one comes from (NULL entries when it does not). */
+	const DLManagedTensorVersioned *const *params;
+	const char *const *param_paths; const uint64_t *param_offsets;
 	uint32_t ninputs, nscalars;
-	uint32_t noutputs; const int32_t *outputs;       /* step indices */
-	uint32_t ndim_ranges; const sk_dim_range *dim_ranges;
+	uint32_t noutputs; const int32_t *outputs;       /* steps whose values the run returns (operations only) */
+	uint32_t ndim_ranges; const sk_dim_range *dim_ranges;   /* sk_graph_with_dimensions() */
 } sk_program;
+
+/* The value of a CONSTANT step for one run: i for Bool and integer dtypes (and kinds), d for floating and complex dtypes. */
+typedef struct sk_scalar { int64_t i; double d; } sk_scalar;
 
 /* ---- completion signalling for asynchronous runs ---- */
 typedef struct sk_completion sk_completion;
@@ -66,9 +129,10 @@ typedef struct sk_completion sk_completion;
  *     that plan has completed.
  *
  *  Completion
- *   - complete() is called exactly once per run_async, from any thread, as the backend's last action for that run.
+ *   - complete() is called exactly once per run_async that returned SK_OK, from any thread, as the backend's last action for that run.
  *     After it returns, `done` and everything listed above are invalid for the backend.
- *   - A run_async that returns an error status does not start a run and must not call complete().
+ *   - A run_async that returns another status does not start a run and must not call complete(); SK_E_UNSUPPORTED means "not a run
+ *     this backend does asynchronously": libskein runs it with run() instead.
  *
  *  Cancellation (best effort, racy by nature)
  *   - libskein may call cancel(plan, done) at most once per run, from any thread, and only before it has observed
@@ -82,67 +146,85 @@ typedef struct sk_completion sk_completion;
  *     only after complete(), whatever cancel() did.
  */
 
+/* The whole program of a graph (every output, in declared order) with its tensors and names: for a plugin's own API (an exporter,
+ * an AOT compiler). Valid until graph_program_release(). */
+typedef struct sk_graph_program {
+	const sk_program *program;
+	uint32_t ninputs; const char *const *input_names; const int32_t *input_steps;
+	const DLManagedTensorVersioned *const *params;   /* program->nparams */
+	const sk_scalar *scalars;                        /* program->nscalars */
+	uint32_t noutputs; const char *const *output_names; const int32_t *output_steps;   /* any step: an operation, an input or a param */
+	void *priv;
+} sk_graph_program;
+
 /* ---- what libskein offers plugins ---- */
 typedef struct sk_host_api {
 	uint32_t struct_size;
 	uint32_t abi_version;
 	void (*complete)(sk_completion *c, sk_status status, const char *message);   /* exactly once, any thread, last */
-	sk_status (*infer)(sk_op_id op, const sk_attr *attrs, uint32_t nattrs, const sk_dtype *in_dtypes,
-	                   const int32_t *in_ndims, const int64_t *const *in_dims, uint32_t n,
-	                   sk_dtype *out_dtype, int32_t *out_ndim, int64_t *out_dims);    /* shared shape/dtype inference */
-	const sk_op_schema *(*op_schema)(sk_op_id op);
+	/* Reports the failure of a synchronous call (compile, run, transfer ...): stores status and message as the error of the calling
+	 * thread and returns status, so `return host->fail(SK_E_BACKEND, msg);`. */
+	sk_status (*fail)(sk_status status, const char *message);
 	void (*log)(int level, const char *message);
 	const char *(*cache_dir)(void);       /* where the plugin may keep compiled artefacts (keyed by its own hashes) */
+	sk_status (*graph_program)(const sk_graph *g, sk_graph_program *out);
+	void (*graph_program_release)(sk_graph_program *p);
 } sk_host_api;
 
 /* ---- a backend ---- */
 typedef struct sk_backend_device {
-	const char *name;                     /* "cuda:0" (libskein prefixes remote nodes) */
+	const char *name;                     /* "cuda:0", "iree-vulkan:0" (unique among the devices of all backends, "cpu" for the host) */
 	const char *physical_id;
 	int32_t dlpack_device_type, dlpack_device_id;
 	uint64_t memory_bytes;
 	bool host_accessible;
 } sk_backend_device;
 
+#define SK_BACKEND_CONST_PARAMS 1u         /* compile() may bake the values of read-only captured tensors into the plan: plans are then shared
+                                              only by programs that capture the same memory, and the plan holds those tensors */
+
 typedef struct sk_backend {
 	uint32_t struct_size;
 	const char *name;                     /* "iree", "onnxruntime", "ggml", ... */
-	int32_t priority;
+	int32_t priority;                     /* the highest priority that can run a graph wins when nothing else decides */
+	uint32_t flags;                       /* SK_BACKEND_* */
 	void *state;
 
 	sk_status (*devices)(void *state, const sk_backend_device **out, size_t *count);
 
-	/* Which composites this backend accelerates, and where (capability predicate, e.g. dtypes/head_dim/mask kinds;
-	 * called during planning; must be cheap and deterministic). */
-	bool (*claims)(void *state, const char *composite_name, const sk_attr *attrs, uint32_t nattrs,
-	               const sk_dtype *dtypes, const int32_t *ndims, const int64_t *const *dims, uint32_t n);
+	/* Optional: can this backend run the program as it is (dtypes, operations, external nodes)? Called during selection; must be cheap
+	 * and deterministic. false: libskein falls back to another backend unless this one was named explicitly (then an error with `why`). */
+	bool (*supports)(void *state, const sk_program *program, char *why, size_t whylen);
 
-	/* Compile a chunk for one device. Options: "key=value" from sk_backend_spec. Returns an opaque plan. */
-	sk_status (*compile)(void *state, const char *device, const sk_program *program,
-	                     const char *const *options, size_t noptions, void **plan_out);
+	/* Compile a program. Options: "key=<json>" from sk_backend_spec. Returns an opaque plan; the program stays valid until free_plan(). */
+	sk_status (*compile)(void *state, const sk_program *program, const char *const *options, size_t noptions, void **plan_out);
 	void (*free_plan)(void *state, void *plan);   /* only when no run of the plan is in flight */
 
-	/* Memory the plan needs on its device beyond inputs/outputs (weights, workspace, arenas): for honest placement. */
+	/* Optional: memory the plan needs on its device beyond inputs/outputs (weights, workspace, arenas): for honest placement. */
 	sk_status (*plan_memory)(void *state, void *plan, uint64_t *bytes);
 
-	/* Run. Tensors are DLPack (on the plan's device, or host-accessible). outputs[i] NULL: the backend allocates and
-	 * hands the result over; non-NULL: write into it (may alias an input). run_async may be NULL. */
+	/* Run. Tensors are DLPack (host memory or the backend's devices). outputs[i] NULL: the backend allocates and hands the result over;
+	 * non-NULL: it writes the result into that tensor (may be strided, may alias an input or a param: the result must be the one a
+	 * computation that finished before anything was written gives). SK_E_UNSUPPORTED before doing anything: libskein runs this call on
+	 * the reference backend instead (host tensors only), e.g. for empty tensors. run_async may be NULL. */
 	sk_status (*run)(void *state, void *plan, const DLManagedTensorVersioned *const *params,
-	                 const DLManagedTensorVersioned *const *inputs, const sk_value *scalars,
+	                 const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars,
 	                 DLManagedTensorVersioned **outputs);
 	sk_status (*run_async)(void *state, void *plan, const DLManagedTensorVersioned *const *params,
-	                       const DLManagedTensorVersioned *const *inputs, const sk_value *scalars,
+	                       const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars,
 	                       DLManagedTensorVersioned **outputs, sk_completion *done);
 	void (*cancel)(void *state, void *plan, sk_completion *done);   /* best effort; may be NULL; see the contract above */
 
-	/* Transfers between this backend's devices and host memory (NULL: libskein copies via host-accessible memory). */
-	sk_status (*transfer)(void *state, const DLManagedTensorVersioned *src, const char *dst_device,
-	                      DLManagedTensorVersioned **dst_out);
+	/* Optional transfers: a new tensor on dst_device (one of this backend's devices, or "cpu"); and copies into an existing tensor.
+	 * SK_E_UNSUPPORTED when the tensors are not this backend's (libskein then asks the next backend that lists the device). */
+	sk_status (*transfer)(void *state, const DLManagedTensorVersioned *src, const char *dst_device, DLManagedTensorVersioned **dst_out);
+	sk_status (*copy)(void *state, DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src);
 
 	void (*shutdown)(void *state);
 } sk_backend;
 
-/* The plugin entry point. Return SK_OK after registering zero or more backends via `register_backend`. */
+/* The plugin entry point. Return SK_OK after registering zero or more backends via `register_backend` (the structure and the strings
+ * it points to are copied). */
 typedef sk_status (*sk_register_backend_fn)(const sk_backend *backend);
 typedef sk_status (*skein_plugin_init_fn)(const sk_host_api *host, sk_register_backend_fn register_backend);
 /* exported symbol name: "skein_plugin_init" */

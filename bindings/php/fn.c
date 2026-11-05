@@ -1,0 +1,790 @@
+/* The functions of the Skein namespace: PHP argument parsing (with PHP's argument errors) and sk_apply(). */
+#include "php_skein.h"
+#include "zend_exceptions.h"
+#include "skein_arginfo.h"
+
+#define MAX_OPERANDS 64
+#define MAXD BUFFERS_MAX_NDIM
+
+sk_expr *ps_apply1(int op, const ps_operand *ops, uint32_t n, const sk_attr *attrs, size_t nattrs)
+{
+	sk_value v[MAX_OPERANDS];
+	sk_expr *out = NULL;
+	sk_context *ctx = ps_ctx();   /* first: it also fills PSG(ops) */
+
+	for (uint32_t i = 0; i < n; i++) v[i] = ps_operand_value(&ops[i]);
+	if (sk_apply(ctx, PSG(ops)[op], v, n, attrs, nattrs, &out, 1) != SK_OK) { ps_throw(); return NULL; }
+	return out;
+}
+
+static void release_ops(ps_operand *ops, uint32_t n) { for (uint32_t i = 0; i < n; i++) ps_operand_release(&ops[i]); }
+
+/* the PHP object of a new expression (takes the reference) */
+#define RETURN_EXPR(r) do { sk_expr *_r = (r); if (!_r) RETURN_THROWS(); RETVAL_OBJ(ps_expr_object(_r)); sk_expr_release(_r); return; } while (0)
+
+static sk_attr a_int(const char *name, int64_t v) { sk_attr a; memset(&a, 0, sizeof a); a.name = name; a.kind = SK_ATTR_INT; a.u.i = v; return a; }
+static sk_attr a_bool(const char *name, bool v) { sk_attr a; memset(&a, 0, sizeof a); a.name = name; a.kind = SK_ATTR_BOOL; a.u.b = v; return a; }
+static sk_attr a_ints(const char *name, const int64_t *v, size_t n) { sk_attr a; memset(&a, 0, sizeof a); a.name = name; a.kind = SK_ATTR_INTS; a.u.ints.data = v; a.u.ints.count = n; return a; }
+static sk_attr a_dims(const char *name, const sk_dim *v, size_t n) { sk_attr a; memset(&a, 0, sizeof a); a.name = name; a.kind = SK_ATTR_DIMS; a.u.dims.data = v; a.u.dims.count = n; return a; }
+static sk_attr a_dtype(const char *name, int dt) { sk_attr a; memset(&a, 0, sizeof a); a.name = name; a.kind = SK_ATTR_DTYPE; a.u.dtype = (sk_dtype)dt; return a; }
+static sk_attr a_scalar(const char *name, zval *v)
+{
+	sk_attr a;
+	memset(&a, 0, sizeof a);
+	a.name = name;
+	ZVAL_DEREF(v);
+	switch (Z_TYPE_P(v)) {
+	case IS_TRUE: a.kind = SK_ATTR_BOOL; a.u.b = true; break;
+	case IS_FALSE: a.kind = SK_ATTR_BOOL; a.u.b = false; break;
+	case IS_LONG: a.kind = SK_ATTR_INT; a.u.i = Z_LVAL_P(v); break;
+	default: a.kind = SK_ATTR_FLOAT; a.u.f = zval_get_double(v); break;
+	}
+	return a;
+}
+
+static int ndim_of(zval *operand)
+{
+	int dt, nd = 0;
+	return ps_type_of(operand, &dt, &nd, NULL) ? nd : 0;
+}
+
+static int dtype_of(zval *operand)
+{
+	int dt = -1, nd;
+	return ps_type_of(operand, &dt, &nd, NULL) ? dt : -1;
+}
+
+static bool is_tensorish(zval *v) { return Z_TYPE_P(v) == IS_OBJECT && (ps_is_expr(Z_OBJ_P(v)) || buffers_is_tensor(Z_OBJ_P(v))); }
+
+/* the expression of a Tensor or Expression zval (new reference) */
+static sk_expr *expr_of(zval *v)
+{
+	ps_operand o;
+	if (!ps_operand_from_zval(v, 0, &o)) return NULL;
+	return o.e;
+}
+
+/* ---- argument helpers ---- */
+
+static bool parse_ints(HashTable *ht, int64_t *out, uint32_t *n, int argno, const char *name, int64_t min)
+{
+	zval *v;
+
+	*n = 0;
+	ZEND_HASH_FOREACH_VAL(ht, v) {
+		ZVAL_DEREF(v);
+		if (Z_TYPE_P(v) != IS_LONG) {
+			zend_argument_type_error(argno, "must be a list of ints, %s given in $%s", zend_zval_type_name(v), name);
+			return false;
+		}
+		if (*n == MAXD) { zend_argument_value_error(argno, "must have at most %d entries", MAXD); return false; }
+		if (Z_LVAL_P(v) < min) { zend_argument_value_error(argno, "must not contain " ZEND_LONG_FMT, Z_LVAL_P(v)); return false; }
+		out[(*n)++] = Z_LVAL_P(v);
+	} ZEND_HASH_FOREACH_END();
+	return true;
+}
+
+/* A shape: ints >= min and 0-d integer Tensors/Expressions (dynamic dimensions: an expression reference in dims[i].symbol, released by
+ * release_dims) */
+static void release_dims(sk_dim *d, uint32_t n) { for (uint32_t i = 0; i < n; i++) if (d[i].symbol) { sk_expr_release(d[i].symbol); d[i].symbol = NULL; } }
+
+static bool parse_shape(HashTable *ht, sk_dim *out, uint32_t *n, int argno, int64_t min)
+{
+	zval *v;
+	uint32_t ndyn = 0;
+
+	*n = 0;
+	ZEND_HASH_FOREACH_VAL(ht, v) {
+		ZVAL_DEREF(v);
+		if (*n == MAXD) { zend_argument_value_error(argno, "must have at most %d entries", MAXD); goto fail; }
+		memset(&out[*n], 0, sizeof out[*n]);
+		if (Z_TYPE_P(v) == IS_LONG) {
+			if (Z_LVAL_P(v) < min) { zend_argument_value_error(argno, "must not contain " ZEND_LONG_FMT, Z_LVAL_P(v)); goto fail; }
+			out[(*n)++].value = Z_LVAL_P(v);
+		} else if (is_tensorish(v)) {
+			int dt = -1, nd = -1;
+
+			ps_type_of(v, &dt, &nd, NULL);
+			if (nd != 0) { zend_argument_value_error(argno, "a dynamic dimension must be a 0-d tensor"); goto fail; }
+			if (dt >= 0 && !(buffers_dtype_describe(dt)->kind == BUFFERS_KIND_INT || buffers_dtype_describe(dt)->kind == BUFFERS_KIND_UINT)) {
+				zend_argument_type_error(argno, "a dynamic dimension must be an integer tensor, %s given", buffers_dtype_describe(dt)->name);
+				goto fail;
+			}
+			if (ndyn >= 20) { zend_argument_value_error(argno, "has too many dynamic dimensions"); goto fail; }
+			if (!(out[*n].symbol = expr_of(v))) goto fail;
+			out[(*n)++].value = -1;
+			ndyn++;
+		} else {
+			zend_argument_type_error(argno, "must be a list of ints and 0-d integer tensors, %s given", zend_zval_type_name(v));
+			goto fail;
+		}
+	} ZEND_HASH_FOREACH_END();
+	return true;
+fail:
+	release_dims(out, *n);
+	return false;
+}
+
+/* axis: null (all), an int or a list of ints. Normalised, sorted and checked when the rank is known. */
+static bool parse_axes(zval *axis, int ndim, int64_t *out, uint32_t *n, bool *all, int argno)
+{
+	*all = false;
+	*n = 0;
+	if (!axis || Z_TYPE_P(axis) == IS_NULL) { *all = true; return true; }
+	if (Z_TYPE_P(axis) == IS_LONG) out[(*n)++] = Z_LVAL_P(axis);
+	else if (Z_TYPE_P(axis) == IS_ARRAY) { if (!parse_ints(Z_ARRVAL_P(axis), out, n, argno, "axis", ZEND_LONG_MIN)) return false; }
+	else { zend_argument_type_error(argno, "must be of type int|array|null, %s given", zend_zval_type_name(axis)); return false; }
+	if (ndim >= 0) {
+		bool seen[MAXD] = {0};
+
+		for (uint32_t i = 0; i < *n; i++) {
+			if (out[i] < -ndim || out[i] >= ndim) { zend_argument_value_error(argno, "axis %" PRId64 " is out of bounds for a tensor of %d dimensions", out[i], ndim); return false; }
+			if (out[i] < 0) out[i] += ndim;
+			if (seen[out[i]]) { zend_argument_value_error(argno, "contains axis %" PRId64 " twice", out[i]); return false; }
+			seen[out[i]] = true;
+		}
+		for (uint32_t i = 1; i < *n; i++) {
+			int64_t k = out[i];
+			uint32_t j = i;
+			while (j > 0 && out[j - 1] > k) { out[j] = out[j - 1]; j--; }
+			out[j] = k;
+		}
+	}
+	return true;
+}
+
+/* a scalar that is stored in a tensor of dtype `dt` (-1: not known yet) */
+static bool scalar_for_dtype(zval *v, int dt, int argno)
+{
+	ZVAL_DEREF(v);
+	switch (Z_TYPE_P(v)) {
+	case IS_TRUE: case IS_FALSE: case IS_LONG: break;
+	case IS_DOUBLE:
+		if (dt >= 0 && buffers_dtype_describe(dt)->kind != BUFFERS_KIND_FLOAT && buffers_dtype_describe(dt)->kind != BUFFERS_KIND_COMPLEX) {
+			zend_argument_type_error(argno, "the float value does not fit a %s tensor; use cast()", buffers_dtype_describe(dt)->name);
+			return false;
+		}
+		break;
+	default:
+		zend_argument_type_error(argno, "must be of type int|float|bool, %s given", zend_zval_type_name(v));
+		return false;
+	}
+	if (Z_TYPE_P(v) == IS_LONG && dt >= 0) {
+		const buffers_dtype_desc *d = buffers_dtype_describe(dt);
+		int64_t i = Z_LVAL_P(v);
+		bool fits = true;
+
+		if (d->kind == BUFFERS_KIND_INT) fits = d->bits >= 64 || (i >= -((int64_t)1 << (d->bits - 1)) && i < ((int64_t)1 << (d->bits - 1)));
+		else if (d->kind == BUFFERS_KIND_UINT) fits = i >= 0 && (d->bits >= 64 || i < ((int64_t)1 << d->bits));
+		if (!fits) { zend_argument_value_error(argno, "%" PRId64 " is out of range for %s; cast() the tensor first", i, d->name); return false; }
+	}
+	if (dt == BUFFERS_DT_BOOL && Z_TYPE_P(v) != IS_TRUE && Z_TYPE_P(v) != IS_FALSE) {
+		zend_argument_type_error(argno, "a bool tensor can only hold bool values");
+		return false;
+	}
+	return true;
+}
+
+/* ---- unary and binary ---- */
+
+#define FN_UNARY(fname, OP) \
+	ZEND_FUNCTION(Skein_##fname) \
+	{ \
+		zval *a; \
+		ps_operand o; \
+		sk_expr *r; \
+		ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_ZVAL(a) ZEND_PARSE_PARAMETERS_END(); \
+		if (!ps_operand_from_zval(a, 1, &o)) RETURN_THROWS(); \
+		r = ps_apply1(OP, &o, 1, NULL, 0); \
+		ps_operand_release(&o); \
+		RETURN_EXPR(r); \
+	}
+
+#define FN_BINARY(fname, OP) \
+	ZEND_FUNCTION(Skein_##fname) \
+	{ \
+		zval *a, *b; \
+		ps_operand o[2]; \
+		sk_expr *r; \
+		ZEND_PARSE_PARAMETERS_START(2, 2) Z_PARAM_ZVAL(a) Z_PARAM_ZVAL(b) ZEND_PARSE_PARAMETERS_END(); \
+		if (!ps_operand_from_zval(a, 1, &o[0])) RETURN_THROWS(); \
+		if (!ps_operand_from_zval(b, 2, &o[1])) { ps_operand_release(&o[0]); RETURN_THROWS(); } \
+		r = ps_apply1(OP, o, 2, NULL, 0); \
+		release_ops(o, 2); \
+		RETURN_EXPR(r); \
+	}
+
+FN_UNARY(neg, PS_OP_Neg) FN_UNARY(exp, PS_OP_Exp) FN_UNARY(log, PS_OP_Log) FN_UNARY(sqrt, PS_OP_Sqrt)
+FN_UNARY(cos, PS_OP_Cos) FN_UNARY(tanh, PS_OP_Tanh) FN_UNARY(erf, PS_OP_Erf) FN_UNARY(sigmoid, PS_OP_Sigmoid)
+FN_UNARY(sin, PS_OP_Sin) FN_UNARY(reciprocal, PS_OP_Reciprocal) FN_UNARY(contiguous, PS_OP_Contiguous) FN_UNARY(shape_of, PS_OP_ShapeOf)
+FN_BINARY(add, PS_OP_Add) FN_BINARY(sub, PS_OP_Sub) FN_BINARY(mul, PS_OP_Mul) FN_BINARY(div, PS_OP_Div)
+FN_BINARY(pow, PS_OP_Pow) FN_BINARY(maximum, PS_OP_Maximum) FN_BINARY(less, PS_OP_Less) FN_BINARY(equal, PS_OP_Equal)
+FN_BINARY(floor_divide, PS_OP_FloorDivide) FN_BINARY(remainder, PS_OP_Remainder)
+FN_BINARY(bitwise_and, PS_OP_BitwiseAnd) FN_BINARY(bitwise_or, PS_OP_BitwiseOr) FN_BINARY(bitwise_xor, PS_OP_BitwiseXor)
+FN_BINARY(bitwise_left_shift, PS_OP_BitwiseLeftShift) FN_BINARY(bitwise_right_shift, PS_OP_BitwiseRightShift)
+FN_BINARY(matmul, PS_OP_Matmul)
+
+ZEND_FUNCTION(Skein_where)
+{
+	zval *a, *b, *c;
+	ps_operand o[3];
+	sk_expr *r;
+
+	ZEND_PARSE_PARAMETERS_START(3, 3) Z_PARAM_ZVAL(c) Z_PARAM_ZVAL(a) Z_PARAM_ZVAL(b) ZEND_PARSE_PARAMETERS_END();
+	if (!ps_operand_from_zval(c, 1, &o[0])) RETURN_THROWS();
+	if (!ps_operand_from_zval(a, 2, &o[1])) { release_ops(o, 1); RETURN_THROWS(); }
+	if (!ps_operand_from_zval(b, 3, &o[2])) { release_ops(o, 2); RETURN_THROWS(); }
+	r = ps_apply1(PS_OP_Where, o, 3, NULL, 0);
+	release_ops(o, 3);
+	RETURN_EXPR(r);
+}
+
+ZEND_FUNCTION(Skein_cast)
+{
+	zval *a;
+	zend_object *dt;
+	ps_operand o;
+	sk_attr at;
+	sk_expr *r;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2)
+		Z_PARAM_ZVAL(a)
+		Z_PARAM_OBJ_OF_CLASS(dt, buffers_get_class(BUFFERS_CE_DTYPE))
+	ZEND_PARSE_PARAMETERS_END();
+	if (!ps_operand_from_zval(a, 1, &o)) RETURN_THROWS();
+	at = a_dtype("dtype", buffers_dtype_from_object(dt));
+	r = ps_apply1(PS_OP_Cast, &o, 1, &at, 1);
+	ps_operand_release(&o);
+	RETURN_EXPR(r);
+}
+
+/* ---- movement ---- */
+
+ZEND_FUNCTION(Skein_concat)
+{
+	HashTable *list;
+	zend_long axis = 0;
+	ps_operand ops[MAX_OPERANDS];
+	zval *v;
+	uint32_t n = 0;
+	int nd = 0;
+	sk_attr at;
+	sk_expr *r;
+
+	ZEND_PARSE_PARAMETERS_START(1, 2)
+		Z_PARAM_ARRAY_HT(list)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_LONG(axis)
+	ZEND_PARSE_PARAMETERS_END();
+	if (!zend_hash_num_elements(list)) { zend_argument_value_error(1, "must contain at least one tensor"); RETURN_THROWS(); }
+	if (zend_hash_num_elements(list) > MAX_OPERANDS) { zend_argument_value_error(1, "can contain at most %d tensors", MAX_OPERANDS); RETURN_THROWS(); }
+	ZEND_HASH_FOREACH_VAL(list, v) {
+		ZVAL_DEREF(v);
+		if (!is_tensorish(v)) { zend_argument_type_error(1, "must be a list of Tensors or Expressions, %s given", zend_zval_type_name(v)); goto fail; }
+		if (!ps_operand_from_zval(v, 0, &ops[n])) goto fail;
+		if (n == 0) nd = ndim_of(v);
+		n++;
+	} ZEND_HASH_FOREACH_END();
+	if (nd == 0) { zend_argument_value_error(1, "must not contain a 0-d tensor: reshape() it first"); goto fail; }
+	if (axis < 0 && nd >= 0) axis += nd;
+	if (axis < 0 || (nd >= 0 && axis >= nd)) { zend_argument_value_error(2, "is out of bounds for tensors of %d dimensions", nd); goto fail; }
+	at = a_int("axis", axis);
+	r = ps_apply1(PS_OP_Concat, ops, n, &at, 1);
+	release_ops(ops, n);
+	RETURN_EXPR(r);
+fail:
+	release_ops(ops, n);
+	RETURN_THROWS();
+}
+
+static void shape_fn(INTERNAL_FUNCTION_PARAMETERS, int op)
+{
+	zval *a;
+	HashTable *shape;
+	sk_dim dims[MAXD];
+	uint32_t n, minus = 0;
+	ps_operand o;
+	sk_attr at;
+	sk_expr *r;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2) Z_PARAM_ZVAL(a) Z_PARAM_ARRAY_HT(shape) ZEND_PARSE_PARAMETERS_END();
+	if (!ps_operand_from_zval(a, 1, &o)) RETURN_THROWS();
+	if (!parse_shape(shape, dims, &n, 2, op == PS_OP_Reshape ? -1 : 0)) { ps_operand_release(&o); RETURN_THROWS(); }
+	for (uint32_t i = 0; i < n; i++) if (!dims[i].symbol && dims[i].value == -1) minus++;
+	if (minus > 1) { zend_argument_value_error(2, "can contain at most one -1"); release_dims(dims, n); ps_operand_release(&o); RETURN_THROWS(); }
+	at = a_dims("shape", dims, n);
+	r = ps_apply1(op, &o, 1, &at, 1);
+	release_dims(dims, n);
+	ps_operand_release(&o);
+	RETURN_EXPR(r);
+}
+
+ZEND_FUNCTION(Skein_reshape) { shape_fn(INTERNAL_FUNCTION_PARAM_PASSTHRU, PS_OP_Reshape); }
+ZEND_FUNCTION(Skein_broadcast_to) { shape_fn(INTERNAL_FUNCTION_PARAM_PASSTHRU, PS_OP_BroadcastTo); }
+
+ZEND_FUNCTION(Skein_permute_dims)
+{
+	zval *a;
+	HashTable *axes;
+	int64_t iv[MAXD];
+	uint32_t n;
+	int nd;
+	ps_operand o;
+	sk_attr at;
+	sk_expr *r;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2) Z_PARAM_ZVAL(a) Z_PARAM_ARRAY_HT(axes) ZEND_PARSE_PARAMETERS_END();
+	if (!ps_operand_from_zval(a, 1, &o)) RETURN_THROWS();
+	if (!parse_ints(axes, iv, &n, 2, "axes", ZEND_LONG_MIN)) { ps_operand_release(&o); RETURN_THROWS(); }
+	nd = ndim_of(a);
+	for (uint32_t i = 0; i < n; i++) if (nd >= 0 && iv[i] < 0 && iv[i] >= -nd) iv[i] += nd;
+	at = a_ints("axes", iv, n);
+	r = ps_apply1(PS_OP_PermuteDims, &o, 1, &at, 1);
+	ps_operand_release(&o);
+	RETURN_EXPR(r);
+}
+
+ZEND_FUNCTION(Skein_flip)
+{
+	zval *a, *axis = NULL;
+	int64_t iv[MAXD];
+	uint32_t n;
+	bool all;
+	ps_operand o;
+	sk_attr at;
+	sk_expr *r;
+
+	ZEND_PARSE_PARAMETERS_START(1, 2) Z_PARAM_ZVAL(a) Z_PARAM_OPTIONAL Z_PARAM_ZVAL(axis) ZEND_PARSE_PARAMETERS_END();
+	if (!ps_operand_from_zval(a, 1, &o)) RETURN_THROWS();
+	if (!parse_axes(axis, ndim_of(a), iv, &n, &all, 2)) { ps_operand_release(&o); RETURN_THROWS(); }
+	if (all) {
+		int nd = ndim_of(a);
+		if (nd < 0) { ps_operand_release(&o); zend_argument_value_error(1, "needs a known rank to flip all axes"); RETURN_THROWS(); }
+		for (int i = 0; i < nd; i++) iv[i] = i;
+		n = (uint32_t)nd;
+	}
+	at = a_ints("axes", iv, n);
+	r = ps_apply1(PS_OP_Flip, &o, 1, &at, 1);
+	ps_operand_release(&o);
+	RETURN_EXPR(r);
+}
+
+/* start/stop of a slice: an int, null, or a 0-d integer tensor */
+static bool slice_bound(zval *v, int k, sk_dim *out, int64_t *flags)
+{
+	ZVAL_DEREF(v);
+	memset(out, 0, sizeof *out);
+	switch (Z_TYPE_P(v)) {
+	case IS_NULL: *flags |= 1 << k; return true;
+	case IS_LONG: out->value = Z_LVAL_P(v); return true;
+	case IS_OBJECT:
+		if (is_tensorish(v)) {
+			int dt = -1, nd = -1;
+
+			ps_type_of(v, &dt, &nd, NULL);
+			if (nd != 0) { zend_argument_value_error(2, "a dynamic start or stop must be a 0-d tensor"); return false; }
+			if (dt >= 0 && !(buffers_dtype_describe(dt)->kind == BUFFERS_KIND_INT || buffers_dtype_describe(dt)->kind == BUFFERS_KIND_UINT)) {
+				zend_argument_type_error(2, "a dynamic start or stop must be an integer tensor, %s given", buffers_dtype_describe(dt)->name);
+				return false;
+			}
+			out->symbol = expr_of(v);
+			out->value = -1;
+			return out->symbol != NULL;
+		}
+	}
+	zend_argument_type_error(2, "start and stop must be int, null or a 0-d integer tensor, %s given", zend_zval_type_name(v));
+	return false;
+}
+
+ZEND_FUNCTION(Skein_slice)
+{
+	zval *a, *rng;
+	HashTable *ranges;
+	sk_dim st[MAXD], sp[MAXD];
+	int64_t steps[MAXD], omit[MAXD];
+	uint32_t na = 0;
+	ps_operand o;
+	sk_attr at[4];
+	sk_expr *r;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2) Z_PARAM_ZVAL(a) Z_PARAM_ARRAY_HT(ranges) ZEND_PARSE_PARAMETERS_END();
+	if (!ps_operand_from_zval(a, 1, &o)) RETURN_THROWS();
+	memset(st, 0, sizeof st);
+	memset(sp, 0, sizeof sp);
+	ZEND_HASH_FOREACH_VAL(ranges, rng) {
+		zval *e[3] = {NULL, NULL, NULL}, *v;
+		int64_t flags = 0, step = 1;
+		uint32_t k = 0;
+
+		ZVAL_DEREF(rng);
+		if (na == MAXD) { zend_argument_value_error(2, "has more than %d ranges", MAXD); goto fail; }
+		if (Z_TYPE_P(rng) != IS_ARRAY || zend_hash_num_elements(Z_ARRVAL_P(rng)) > 3) {
+			zend_argument_type_error(2, "must be a list of [start, stop, step] arrays (up to three entries each)");
+			goto fail;
+		}
+		ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(rng), v) { e[k++] = v; } ZEND_HASH_FOREACH_END();
+		if (e[0]) { if (!slice_bound(e[0], 0, &st[na], &flags)) goto fail; } else flags |= 1;
+		if (e[1]) { if (!slice_bound(e[1], 1, &sp[na], &flags)) goto fail; } else flags |= 2;
+		if (e[2]) {
+			ZVAL_DEREF(e[2]);
+			if (Z_TYPE_P(e[2]) == IS_LONG) step = Z_LVAL_P(e[2]);
+			else if (Z_TYPE_P(e[2]) != IS_NULL) { zend_argument_type_error(2, "the step must be an int or null"); goto fail; }
+		}
+		if (step == 0) { zend_argument_value_error(2, "the step cannot be zero"); goto fail; }
+		steps[na] = step;
+		omit[na] = flags;
+		na++;
+	} ZEND_HASH_FOREACH_END();
+	at[0] = a_dims("start", st, na);
+	at[1] = a_dims("stop", sp, na);
+	at[2] = a_ints("step", steps, na);
+	at[3] = a_ints("omit", omit, na);
+	r = ps_apply1(PS_OP_Slice, &o, 1, at, 4);
+	release_dims(st, na + (na < MAXD)); release_dims(sp, na + (na < MAXD));
+	ps_operand_release(&o);
+	RETURN_EXPR(r);
+fail:
+	release_dims(st, na + (na < MAXD)); release_dims(sp, na + (na < MAXD));
+	ps_operand_release(&o);
+	RETURN_THROWS();
+}
+
+ZEND_FUNCTION(Skein_pad)
+{
+	zval *a, *value = NULL, *w;
+	HashTable *widths;
+	int64_t iv[2 * MAXD];
+	uint32_t n = 0;
+	ps_operand o;
+	sk_attr at[2];
+	size_t nat = 1;
+	sk_expr *r;
+
+	ZEND_PARSE_PARAMETERS_START(2, 3) Z_PARAM_ZVAL(a) Z_PARAM_ARRAY_HT(widths) Z_PARAM_OPTIONAL Z_PARAM_ZVAL(value) ZEND_PARSE_PARAMETERS_END();
+	if (!ps_operand_from_zval(a, 1, &o)) RETURN_THROWS();
+	ZEND_HASH_FOREACH_VAL(widths, w) {
+		zval *x;
+		int k = 0;
+
+		ZVAL_DEREF(w);
+		if (n == 2 * MAXD) { zend_argument_value_error(2, "has more than %d pairs", MAXD); goto fail; }
+		if (Z_TYPE_P(w) != IS_ARRAY || zend_hash_num_elements(Z_ARRVAL_P(w)) != 2) { zend_argument_type_error(2, "must be a list of [before, after] pairs"); goto fail; }
+		ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(w), x) {
+			ZVAL_DEREF(x);
+			if (Z_TYPE_P(x) != IS_LONG || Z_LVAL_P(x) < 0) { zend_argument_value_error(2, "widths must be non-negative ints"); goto fail; }
+			iv[n + k++] = Z_LVAL_P(x);
+		} ZEND_HASH_FOREACH_END();
+		n += 2;
+	} ZEND_HASH_FOREACH_END();
+	if (value && !scalar_for_dtype(value, dtype_of(a), 3)) goto fail;
+	at[0] = a_ints("widths", iv, n);
+	if (value) at[nat++] = a_scalar("value", value);
+	r = ps_apply1(PS_OP_Pad, &o, 1, at, nat);
+	ps_operand_release(&o);
+	RETURN_EXPR(r);
+fail:
+	ps_operand_release(&o);
+	RETURN_THROWS();
+}
+
+ZEND_FUNCTION(Skein_update_slice)
+{
+	zval *a, *b, *s;
+	HashTable *start;
+	sk_dim st[MAXD];
+	uint32_t n = 0;
+	ps_operand o[2];
+	sk_attr at;
+	sk_expr *r;
+
+	ZEND_PARSE_PARAMETERS_START(3, 3) Z_PARAM_ZVAL(a) Z_PARAM_ZVAL(b) Z_PARAM_ARRAY_HT(start) ZEND_PARSE_PARAMETERS_END();
+	if (!ps_operand_from_zval(a, 1, &o[0])) RETURN_THROWS();
+	if (!ps_operand_from_zval(b, 2, &o[1])) { release_ops(o, 1); RETURN_THROWS(); }
+	if (o[1].kind) {   /* a scalar is weak: it takes the dtype of the tensor and writes one element */
+		if (o[0].kind == 0 && ndim_of(a) < 0) { zend_argument_value_error(2, "a scalar needs a tensor of known rank"); goto fail; }
+		if (!scalar_for_dtype(b, o[0].kind ? -1 : dtype_of(a), 2)) goto fail;
+	}
+	memset(st, 0, sizeof st);
+	ZEND_HASH_FOREACH_VAL(start, s) {
+		ZVAL_DEREF(s);
+		if (n == MAXD) { zend_argument_value_error(3, "has more than %d positions", MAXD); goto fail; }
+		if (Z_TYPE_P(s) == IS_LONG) {
+			if (Z_LVAL_P(s) < 0) { zend_argument_value_error(3, "positions must not be negative"); goto fail; }
+			st[n++].value = Z_LVAL_P(s);
+		} else if (is_tensorish(s)) {
+			int dt = -1, nd = -1;
+
+			ps_type_of(s, &dt, &nd, NULL);
+			if (nd != 0) { zend_argument_value_error(3, "a dynamic position must be a 0-d tensor"); goto fail; }
+			if (dt >= 0 && !(buffers_dtype_describe(dt)->kind == BUFFERS_KIND_INT || buffers_dtype_describe(dt)->kind == BUFFERS_KIND_UINT)) { zend_argument_type_error(3, "a dynamic position must be an integer tensor"); goto fail; }
+			if (!(st[n].symbol = expr_of(s))) goto fail;
+			st[n++].value = -1;
+		} else {
+			zend_argument_type_error(3, "must be a list of ints and 0-d integer tensors, %s given", zend_zval_type_name(s));
+			goto fail;
+		}
+	} ZEND_HASH_FOREACH_END();
+	at = a_dims("start", st, n);
+	r = ps_apply1(PS_OP_UpdateSlice, o, 2, &at, 1);
+	release_dims(st, n);
+	release_ops(o, 2);
+	RETURN_EXPR(r);
+fail:
+	release_dims(st, n);
+	release_ops(o, 2);
+	RETURN_THROWS();
+}
+
+/* ---- reductions, take, creation ---- */
+
+static void reduce_fn(INTERNAL_FUNCTION_PARAMETERS, int op)
+{
+	zval *a, *axis = NULL;
+	bool keep = false, all;
+	int64_t iv[MAXD];
+	uint32_t n;
+	ps_operand o;
+	sk_attr at[2];
+	sk_expr *r;
+
+	ZEND_PARSE_PARAMETERS_START(1, 3) Z_PARAM_ZVAL(a) Z_PARAM_OPTIONAL Z_PARAM_ZVAL(axis) Z_PARAM_BOOL(keep) ZEND_PARSE_PARAMETERS_END();
+	if (!ps_operand_from_zval(a, 1, &o)) RETURN_THROWS();
+	if (!parse_axes(axis, ndim_of(a), iv, &n, &all, 2)) { ps_operand_release(&o); RETURN_THROWS(); }
+	at[0] = a_bool("keepdims", keep);
+	at[1] = a_ints("axes", iv, n);
+	r = ps_apply1(op, &o, 1, at, all ? 1 : 2);
+	ps_operand_release(&o);
+	RETURN_EXPR(r);
+}
+
+ZEND_FUNCTION(Skein_sum) { reduce_fn(INTERNAL_FUNCTION_PARAM_PASSTHRU, PS_OP_Sum); }
+ZEND_FUNCTION(Skein_max) { reduce_fn(INTERNAL_FUNCTION_PARAM_PASSTHRU, PS_OP_Max); }
+ZEND_FUNCTION(Skein_prod) { reduce_fn(INTERNAL_FUNCTION_PARAM_PASSTHRU, PS_OP_Prod); }
+
+/* an axis argument checked against a known rank (argno for the message) */
+static bool norm_axis(zval *x, zend_long *axis, int argno)
+{
+	int nd = ndim_of(x);
+
+	if (nd > 0) {
+		if (*axis < -nd || *axis >= nd) { zend_argument_value_error(argno, "axis " ZEND_LONG_FMT " is out of bounds for a tensor of %d dimensions", *axis, nd); return false; }
+		if (*axis < 0) *axis += nd;
+	}
+	return true;
+}
+
+ZEND_FUNCTION(Skein_take)
+{
+	zval *a, *b;
+	zend_long axis = 0;
+	ps_operand o[2];
+	sk_attr at;
+	sk_expr *r;
+
+	ZEND_PARSE_PARAMETERS_START(2, 3) Z_PARAM_ZVAL(a) Z_PARAM_ZVAL(b) Z_PARAM_OPTIONAL Z_PARAM_LONG(axis) ZEND_PARSE_PARAMETERS_END();
+	if (!ps_operand_from_zval(a, 1, &o[0])) RETURN_THROWS();
+	if (!ps_operand_from_zval(b, 2, &o[1])) { release_ops(o, 1); RETURN_THROWS(); }
+	if (!norm_axis(a, &axis, 3)) { release_ops(o, 2); RETURN_THROWS(); }
+	at = a_int("axis", axis);
+	r = ps_apply1(PS_OP_Take, o, 2, &at, 1);
+	release_ops(o, 2);
+	RETURN_EXPR(r);
+}
+
+ZEND_FUNCTION(Skein_topk)
+{
+	zval *a;
+	zend_long k, axis = -1;
+	bool largest = true;
+	ps_operand o;
+	sk_attr at[3];
+	sk_value v;
+	sk_expr *out[2];
+
+	ZEND_PARSE_PARAMETERS_START(2, 4) Z_PARAM_ZVAL(a) Z_PARAM_LONG(k) Z_PARAM_OPTIONAL Z_PARAM_LONG(axis) Z_PARAM_BOOL(largest) ZEND_PARSE_PARAMETERS_END();
+	if (!ps_operand_from_zval(a, 1, &o)) RETURN_THROWS();
+	if (!norm_axis(a, &axis, 3)) { ps_operand_release(&o); RETURN_THROWS(); }
+	at[0] = a_int("k", k);
+	at[1] = a_int("axis", axis);
+	at[2] = a_bool("largest", largest);
+	v = ps_operand_value(&o);
+	ps_ctx();
+	if (sk_apply(ps_ctx(), PSG(ops)[PS_OP_TOPK], &v, 1, at, 3, out, 2) != SK_OK) { ps_operand_release(&o); ps_throw(); RETURN_THROWS(); }
+	ps_operand_release(&o);
+	array_init_size(return_value, 2);
+	add_next_index_object(return_value, ps_expr_object(out[0]));
+	add_next_index_object(return_value, ps_expr_object(out[1]));
+	sk_expr_release(out[0]);
+	sk_expr_release(out[1]);
+}
+
+ZEND_FUNCTION(Skein_full)
+{
+	HashTable *shape;
+	zval *value;
+	zend_object *dt = NULL;
+	sk_dim dims[MAXD];
+	uint32_t n;
+	int dtype;
+	sk_attr at[3];
+	sk_expr *r;
+
+	ZEND_PARSE_PARAMETERS_START(2, 3)
+		Z_PARAM_ARRAY_HT(shape)
+		Z_PARAM_ZVAL(value)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_OBJ_OF_CLASS_OR_NULL(dt, buffers_get_class(BUFFERS_CE_DTYPE))
+	ZEND_PARSE_PARAMETERS_END();
+	if (!parse_shape(shape, dims, &n, 1, 0)) RETURN_THROWS();
+	ZVAL_DEREF(value);
+	dtype = dt ? buffers_dtype_from_object(dt) : Z_TYPE_P(value) == IS_DOUBLE ? BUFFERS_DT_FLOAT64 : Z_TYPE_P(value) == IS_LONG ? BUFFERS_DT_INT64 : BUFFERS_DT_BOOL;
+	if (!scalar_for_dtype(value, dtype, 2)) { release_dims(dims, n); RETURN_THROWS(); }
+	at[0] = a_dims("shape", dims, n);
+	at[1] = a_scalar("value", value);
+	at[2] = a_dtype("dtype", dtype);
+	r = ps_apply1(PS_OP_Full, NULL, 0, at, 3);
+	release_dims(dims, n);
+	RETURN_EXPR(r);
+}
+
+ZEND_FUNCTION(Skein_arange)
+{
+	zval *zs, *ze = NULL, *zp = NULL, *v[3];
+	zend_object *dt = NULL;
+	ps_operand ops[3];
+	uint32_t n = 0;
+	bool is_float = false;
+	sk_attr at;
+	sk_expr *r;
+
+	ZEND_PARSE_PARAMETERS_START(1, 4)
+		Z_PARAM_ZVAL(zs)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_ZVAL(ze)
+		Z_PARAM_ZVAL(zp)
+		Z_PARAM_OBJ_OF_CLASS_OR_NULL(dt, buffers_get_class(BUFFERS_CE_DTYPE))
+	ZEND_PARSE_PARAMETERS_END();
+	if (ze && Z_TYPE_P(ze) == IS_NULL) ze = NULL;
+	if (ze) { v[0] = zs; v[1] = ze; } else { v[0] = NULL; v[1] = zs; }
+	v[2] = zp;
+	for (int k = 0; k < 3; k++) {
+		zval *x = v[k];
+
+		if (!x) {   /* defaults: start 0, step 1 */
+			memset(&ops[n], 0, sizeof ops[n]);
+			ops[n].kind = 2;
+			ops[n].i = k == 0 ? 0 : 1;
+			ops[n].d = (double)ops[n].i;
+			n++;
+			continue;
+		}
+		ZVAL_DEREF(x);
+		if (Z_TYPE_P(x) == IS_DOUBLE) is_float = true;
+		if (Z_TYPE_P(x) == IS_LONG || Z_TYPE_P(x) == IS_DOUBLE) { if (!ps_operand_from_zval(x, 0, &ops[n])) goto fail; n++; continue; }
+		if (is_tensorish(x)) {
+			int d = -1, nd = -1;
+
+			ps_type_of(x, &d, &nd, NULL);
+			if (nd != 0 || (d >= 0 && !(buffers_dtype_describe(d)->kind == BUFFERS_KIND_INT || buffers_dtype_describe(d)->kind == BUFFERS_KIND_UINT))) {
+				zend_argument_type_error(k + 1 - (k < 2 && !ze ? 1 : 0), "a dynamic bound must be a 0-d integer tensor");
+				goto fail;
+			}
+			if (!ps_operand_from_zval(x, 0, &ops[n])) goto fail;
+			n++;
+			continue;
+		}
+		zend_argument_type_error(k == 2 ? 3 : k + 1 - (ze ? 0 : 1), "must be of type int|float|Tensor|Expression, %s given", zend_zval_type_name(x));
+		goto fail;
+	}
+	if (dt) {
+		const buffers_dtype_desc *d = buffers_dtype_describe(buffers_dtype_from_object(dt));
+		bool di = d->kind == BUFFERS_KIND_INT || d->kind == BUFFERS_KIND_UINT;
+
+		if (!di && d->kind != BUFFERS_KIND_FLOAT) { zend_argument_type_error(4, "must be an integer or floating point type"); goto fail; }
+		if (di && is_float) { zend_argument_type_error(4, "cannot be an integer type when an argument is a float"); goto fail; }
+	}
+	if (ops[2].kind && (ops[2].kind == 3 ? ops[2].d == 0 : ops[2].i == 0)) { zend_argument_value_error(3, "must not be zero"); goto fail; }
+	at = a_dtype("dtype", dt ? buffers_dtype_from_object(dt) : -1);
+	r = ps_apply1(PS_OP_Arange, ops, 3, &at, dt ? 1 : 0);
+	release_ops(ops, n);
+	RETURN_EXPR(r);
+fail:
+	release_ops(ops, n);
+	RETURN_THROWS();
+}
+
+ZEND_FUNCTION(Skein_scatter_add)
+{
+	zval *a, *b, *c;
+	zend_long axis = 0;
+	ps_operand o[3];
+	sk_attr at;
+	sk_expr *r;
+
+	ZEND_PARSE_PARAMETERS_START(3, 4) Z_PARAM_ZVAL(a) Z_PARAM_ZVAL(b) Z_PARAM_ZVAL(c) Z_PARAM_OPTIONAL Z_PARAM_LONG(axis) ZEND_PARSE_PARAMETERS_END();
+	if (!ps_operand_from_zval(a, 1, &o[0])) RETURN_THROWS();
+	if (!ps_operand_from_zval(b, 2, &o[1])) { release_ops(o, 1); RETURN_THROWS(); }
+	if (!ps_operand_from_zval(c, 3, &o[2])) { release_ops(o, 2); RETURN_THROWS(); }
+	if (!norm_axis(a, &axis, 4)) { release_ops(o, 3); RETURN_THROWS(); }
+	at = a_int("axis", axis);
+	r = ps_apply1(PS_OP_ScatterAdd, o, 3, &at, 1);
+	release_ops(o, 3);
+	RETURN_EXPR(r);
+}
+
+/* ---- indexing and operators ---- */
+
+zend_object *ps_index(zend_object *self, zend_long i)
+{
+	sk_expr *e = ps_expr_from(self)->e, *r;
+	sk_expr_info info;
+	ps_operand o[2];
+	sk_attr at;
+
+	sk_expr_get_info(e, &info);
+	if (info.ndim < 0) { zend_throw_error(NULL, "Cannot index an Expression of unknown rank"); return NULL; }
+	if (info.ndim == 0) { zend_throw_error(NULL, "Cannot index a 0-d Expression"); return NULL; }
+	if (i < 0 || (info.dims[0].value >= 0 && i >= info.dims[0].value)) {
+		if (info.dims[0].value >= 0) zend_value_error("Index " ZEND_LONG_FMT " is out of range for an axis of length %" PRId64, i, info.dims[0].value);
+		else zend_value_error("Index " ZEND_LONG_FMT " is out of range", i);
+		return NULL;
+	}
+	memset(o, 0, sizeof o);
+	o[0].e = e;
+	o[1].kind = 2; o[1].i = i; o[1].d = (double)i;
+	at = a_int("axis", 0);
+	r = ps_apply1(PS_OP_Take, o, 2, &at, 1);
+	if (!r) return NULL;
+	zend_object *obj = ps_expr_object(r);
+	sk_expr_release(r);
+	return obj;
+}
+
+zend_result ps_operator_handler(uint8_t opcode, zval *result, zval *op1, zval *op2)
+{
+	int op;
+	ps_operand o[2];
+	sk_expr *r;
+
+	switch (opcode) {
+	case ZEND_ADD: op = PS_OP_Add; break;
+	case ZEND_SUB: op = PS_OP_Sub; break;
+	case ZEND_MUL: op = PS_OP_Mul; break;
+	case ZEND_DIV: op = PS_OP_Div; break;
+	case ZEND_MOD: op = PS_OP_Remainder; break;
+	case ZEND_POW: op = PS_OP_Pow; break;
+	default: return FAILURE;
+	}
+	if (!ps_operand_from_zval(op1, 0, &o[0])) return FAILURE;
+	if (!ps_operand_from_zval(op2, 0, &o[1])) { release_ops(o, 1); return FAILURE; }
+	if (op == PS_OP_Mul && !o[0].kind && o[1].kind == 2 && o[1].i == -1 && dtype_of(op1) != BUFFERS_DT_BOOL) {
+		r = ps_apply1(PS_OP_Neg, o, 1, NULL, 0);   /* PHP compiles -$x as $x * -1 */
+	} else {
+		r = ps_apply1(op, o, 2, NULL, 0);
+	}
+	release_ops(o, 2);
+	if (!r) return FAILURE;   /* the exception is pending */
+	ZVAL_OBJ(result, ps_expr_object(r));
+	sk_expr_release(r);
+	return SUCCESS;
+}

@@ -1,0 +1,118 @@
+/* php-skein: the PHP binding of libskein (namespace Skein). A thin layer over the C ABI of skein.h: PHP objects wrap expressions and
+ * graphs, tensors cross as DLPack, errors become exceptions. */
+#ifndef PHP_SKEIN_H
+#define PHP_SKEIN_H
+
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
+
+#include "php.h"
+#include <ext/buffers/php_buffers_api.h>
+#include "skein.h"
+
+extern zend_module_entry skein_module_entry;
+#define phpext_skein_ptr &skein_module_entry
+#define PHP_SKEIN_VERSION "0.1.0"
+
+#if defined(ZTS) && defined(COMPILE_DL_SKEIN)
+ZEND_TSRMLS_CACHE_EXTERN()
+#endif
+
+/* the operations, in the order of the cases of Skein\Op (the program op codes of skein_plugin.h), then topk */
+#define PS_OPS(X) \
+	X(Reshape, "reshape") X(PermuteDims, "permute_dims") X(BroadcastTo, "broadcast_to") X(Slice, "slice") X(Pad, "pad") X(Flip, "flip") \
+	X(UpdateSlice, "update_slice") X(Neg, "neg") X(Exp, "exp") X(Log, "log") X(Sqrt, "sqrt") X(Sin, "sin") X(Reciprocal, "reciprocal") \
+	X(Add, "add") X(Sub, "sub") X(Mul, "mul") X(Div, "div") X(Pow, "pow") X(Maximum, "maximum") X(Less, "less") X(Equal, "equal") \
+	X(FloorDivide, "floor_divide") X(Remainder, "remainder") X(BitwiseAnd, "bitwise_and") X(BitwiseOr, "bitwise_or") X(BitwiseXor, "bitwise_xor") \
+	X(BitwiseLeftShift, "bitwise_left_shift") X(BitwiseRightShift, "bitwise_right_shift") X(Where, "where") X(Cast, "cast") X(Sum, "sum") \
+	X(Max, "max") X(Prod, "prod") X(Matmul, "matmul") X(Take, "take") X(Full, "full") X(Arange, "arange") X(Contiguous, "contiguous") \
+	X(ScatterAdd, "scatter_add") X(ShapeOf, "shape_of") X(Concat, "concat") X(Cos, "cos") X(Tanh, "tanh") X(Erf, "erf") X(Sigmoid, "sigmoid") \
+	X(External, "external") X(ExternalOutput, "external_output") X(Input, "input") X(Constant, "constant") X(Dim, "dim") \
+	X(TopkValues, "topk_values") X(TopkIndices, "topk_indices")
+
+enum {
+#define X(c, n) PS_OP_##c,
+	PS_OPS(X)
+#undef X
+	PS_OP_COUNT, PS_OP_TOPK = PS_OP_COUNT, PS_OP_ALL
+};
+
+extern const char *const ps_op_names[PS_OP_ALL];
+extern zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_graph, *ps_ce_op;
+
+typedef struct {
+	sk_expr *e;                       /* owned */
+	sk_graph *g;                      /* compute(): the graph of this expression alone, made once */
+	zend_object std;
+} ps_expr;
+
+static inline ps_expr *ps_expr_from(zend_object *o) { return (ps_expr *)((char *)o - XtOffsetOf(ps_expr, std)); }
+static inline bool ps_is_expr(const zend_object *o) { return o && instanceof_function(o->ce, ps_ce_expression); }
+
+ZEND_BEGIN_MODULE_GLOBALS(skein)
+	sk_context *ctx;
+	sk_op_id ops[PS_OP_ALL];
+	HashTable objs;                   /* sk_expr * -> its PHP object (not counted) */
+	HashTable leaves;                 /* Tensor object -> the sk_expr that captures it (not counted) */
+	zend_string *ini_backend;
+	zval waiter;
+	bool in_waiter;
+	bool ready;
+ZEND_END_MODULE_GLOBALS(skein)
+ZEND_EXTERN_MODULE_GLOBALS(skein)
+#ifdef ZTS
+#define PSG(v) ZEND_MODULE_GLOBALS_ACCESSOR(skein, v)
+#else
+#define PSG(v) (skein_globals.v)
+#endif
+
+/* skein.c */
+sk_context *ps_ctx(void);
+/* throws the error of the last failed call (unless a PHP exception is pending already: it is the cause) */
+void ps_throw(void);
+void ps_throw_status(sk_status st, const char *msg);
+
+/* expr.c */
+void ps_expr_minit(void);
+/* the PHP value of an expression: the same object for the same node while it lives; a captured tensor gives its Tensor (new reference in rv) */
+void ps_expr_to_zval(sk_expr *e, zval *rv);
+zend_object *ps_expr_object(sk_expr *e);   /* new reference; e is borrowed */
+
+/* tensor.c */
+/* an operand from a PHP value: a Tensor or Expression (an sk_expr reference in *out, kind 0) or a scalar (kind 1 bool, 2 int, 3 float) */
+typedef struct { sk_expr *e; int kind; zend_long i; double d; } ps_operand;
+bool ps_operand_from_zval(zval *arg, int argno, ps_operand *out);   /* false after throwing (argno > 0) or without (argno 0) */
+void ps_operand_release(ps_operand *o);
+sk_value ps_operand_value(const ps_operand *o);
+sk_expr *ps_tensor_leaf(zend_object *tensor);                     /* new reference, NULL after throwing */
+/* a borrowed DLPack view of a Tensor, for the duration of a call (filled into *m, shape/strides into the arrays) */
+typedef struct { DLManagedTensorVersioned m; int64_t shape[BUFFERS_MAX_NDIM], strides[BUFFERS_MAX_NDIM]; } ps_dl;
+bool ps_tensor_dlpack(zend_object *tensor, ps_dl *out);           /* false after throwing */
+zend_object *ps_tensor_from_dlpack(DLManagedTensorVersioned *m, const char *backend);   /* takes m; NULL after throwing */
+zend_object *ps_leaf_tensor(sk_expr *leaf);                       /* the Tensor of a "tensor" expression, new reference */
+bool ps_type_of(zval *operand, int *dtype, int *ndim, int64_t *dims);   /* Tensor or Expression */
+
+/* fn.c */
+zend_result ps_operator_handler(uint8_t opcode, zval *result, zval *op1, zval *op2);
+zend_object *ps_index(zend_object *self, zend_long i);
+sk_expr *ps_apply1(int op, const ps_operand *ops, uint32_t n, const sk_attr *attrs, size_t nattrs);   /* NULL after throwing */
+
+/* graph.c */
+void ps_graph_minit(void);
+void ps_compute_expr(zend_object *self, HashTable *bindings, zend_object *into, zval *return_value);
+sk_expr *ps_expr_with_inputs(sk_expr *e, HashTable *bindings);   /* NULL after throwing */
+/* bindings for sk_with_inputs: from a PHP array (values: Tensor, Expression, int, float, bool) */
+bool ps_bindings(HashTable *ht, sk_binding **out, uint32_t *n, zend_string ***names, ps_operand **ops);
+void ps_bindings_free(sk_binding *b, uint32_t n, zend_string **names, ps_operand *ops);
+
+/* job.c */
+void ps_job_rshutdown(void);
+zval *ps_waiter(void);
+/* waits for a job with the waiter ($waiter($stream)); false with an exception pending */
+bool ps_job_wait_with(sk_job *job, zval *waiter);
+
+/* composite.c */
+void ps_composite_minit(void);
+
+#endif

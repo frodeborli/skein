@@ -1,0 +1,63 @@
+--TEST--
+concat: promotion, axes, shapes, symbolic dimensions, errors; cos, tanh, erf and sigmoid
+--SKIPIF--
+<?php if (!extension_loaded('skein')) die('skip buffers_graph extension not loaded'); ?>
+--FILE--
+<?php
+require __DIR__ . '/helpers.inc';
+use Buffers\DType;
+use Skein\{Input, Graph};
+use function Skein\{concat, cos, tanh, erf, sigmoid, add, cast};
+
+$a = T(DType::Int8, [2, 2], [1, 2, 3, 4]);
+$b = T(DType::Int32, [1, 2], [9, 8]);
+echo C(concat([$a, $b])), C(concat([$a, T(DType::Int8, [2, 1], [7, 8])], -1)), C(concat([T(DType::Float32, [1], [0.5]), T(DType::Int64, [2], [1, 2]), T(DType::Bool, [1], [true])])), "\n";
+echo C(concat([$a])), C(concat([$a, T(DType::Int8, [0, 2])])), C(concat([$a, $a, $a], 1)), "\n";
+// one node, the dtype of the promotion, the shape of the sum
+$c = concat([$a, $b]);
+echo $c->op->name, ' ', $c->dtype->name, shape($c), ' ', json_encode($c->attributes), ' ', count($c->inputs), "\n";
+// unknown and symbolic dimensions
+$x = new Input('x', DType::Float32, [null, 2]);
+$y = new Input('y', DType::Float32, [3, 2]);
+echo shape(concat([$x, $y])), shape(concat([$y, $y], 0)), shape(concat([$x, $x], 1)), shape(concat([$y, $x], -2)), "\n";
+$g = new Graph(['z' => concat([$x, $y, $x])]);
+echo json_encode($g->compute(['x' => T(DType::Float32, [1, 2], [1, 2]), 'y' => T(DType::Float32, [3, 2], [3, 4, 5, 6, 7, 8])])[0]->jsonSerialize()), "\n";
+echo E(fn() => $g->compute(['x' => T(DType::Float32, [1, 3]), 'y' => T(DType::Float32, [3, 2])])), "\n";
+// 64 operands
+echo shape(concat(array_fill(0, 64, $y))), E(fn() => concat(array_fill(0, 65, $y))), "\n";
+// errors
+echo E(fn() => concat([])), "\n", E(fn() => concat([$a, T(DType::Int8, [3, 1])], 1)), "\n", E(fn() => concat([$a, T(DType::Int8, [2])])), "\n", E(fn() => concat([$a, 3])), "\n";
+echo E(fn() => concat([T(DType::Int8, [], [1])])), "\n", E(fn() => concat([$a], 2)), "\n", E(fn() => concat([$a, T(DType::Bool, [2, 2])], -3)), "\n", E(fn() => concat([$a, T(DType::UInt64, [2, 2])])), "\n";
+// an empty operand with a wrong shape is an error when it is only known when computing
+$e = new Input('e', DType::Float32, [null, null]);
+echo E(fn() => concat([$e, T(DType::Float32, [2, 2])])->compute(['e' => T(DType::Float32, [0, 5])])), "\n";
+
+// cos, tanh, erf, sigmoid: floating point only
+$f = T(DType::Float32, [5], [-2.0, 0.0, 0.5, 30.0, -30.0]);
+echo C(cos($f)), C(tanh($f)), C(erf($f)), C(sigmoid($f)), "\n";
+echo C(cos(T(DType::Float16, [2], [0.0, 1.0]))), C(erf(T(DType::BFloat16, [2], [0.5, -1.0]))), C(sigmoid(T(DType::Float64, [2], [0.0, 800.0]))), C(tanh(T(DType::Float64, [2], [NAN, -INF]))), "\n";
+echo E(fn() => cos(T(DType::Int32, [1]))), "\n", E(fn() => erf(T(DType::Complex64, [1]))), "\n", E(fn() => sigmoid(T(DType::Bool, [1]))), "\n";
+echo cos($x)->op->name, tanh($x)->dtype->name, ' ', json_encode(erf($f)->attributes), "\n";
+--EXPECT--
+Int32[[1,2],[3,4],[9,8]]Int8[[1,2,7],[3,4,8]]Float32[0.5,1.0,2.0,1.0]
+Int8[[1,2],[3,4]]Int8[[1,2],[3,4]]Int8[[1,2,1,2,1,2],[3,4,3,4,3,4]]
+Concat Int32[3,2] [] 2
+[?,2][6,2][?,4][?,2]
+[[1,2],[3,4],[5,6],[7,8],[1,2]]
+ValueError: Input 'x' must have shape [?, 2], got [1, 3]
+[192,2]ValueError: Skein\concat(): Argument #1 ($tensors) can contain at most 64 tensors
+ValueError: Skein\concat(): Argument #1 ($tensors) must contain at least one tensor
+ValueError: concat(): the dimensions other than axis 1 must agree, but dimension 0 is 2 and 3
+ValueError: concat(): all tensors must have the same number of dimensions, got 2 and 1
+TypeError: Skein\concat(): Argument #1 ($tensors) must be a list of Tensors or Expressions, int given
+ValueError: Skein\concat(): Argument #1 ($tensors) must not contain a 0-d tensor: reshape() it first
+ValueError: Skein\concat(): Argument #2 ($axis) is out of bounds for tensors of 2 dimensions
+ValueError: Skein\concat(): Argument #2 ($axis) is out of bounds for tensors of 2 dimensions
+TypeError: Cannot promote Int8 and UInt64: no integer type holds both; cast() both to Float64 (cast($x, DType::Float64)), or one of them to the other's type
+ValueError: concat(): the dimensions other than axis 0 must agree, but dimension 1 is 5 and 2
+Float32[-0.416146844625473,1.0,0.8775825500488281,0.15425145626068115,0.15425145626068115]Float32[-0.9640275835990906,0.0,0.46211716532707214,1.0,-1.0]Float32[-0.9953222870826721,0.0,0.5204998850822449,1.0,-1.0]Float32[0.11920291930437088,0.5,0.622459352016449,1.0,9.357622912219837e-14]
+Float16[1.0,0.54052734375]BFloat16[0.51953125,-0.84375]Float64[0.5,1.0]Float64["NaN",-1.0]
+TypeError: cos() is not defined for Int32; cast() it to a floating point type first (cast($x, DType::Float32))
+TypeError: erf() is not defined for Complex64; cast() it to a floating point type first (cast($x, DType::Float32))
+TypeError: sigmoid() is not defined for Bool; cast() it to a floating point type first (cast($x, DType::Float32))
+CosFloat32 []

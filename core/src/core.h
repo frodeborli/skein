@@ -1,0 +1,171 @@
+/* libskein internals: expressions, inference, programs, plans, backends, jobs. */
+#pragma once
+
+#define SKEIN_BUILDING 1
+#include "skein.h"
+#include "skein_plugin.h"
+#include "dtype.h"
+
+#include <atomic>
+#include <cstdarg>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace sk {
+
+constexpr int MAX_NDIM = SK_MAX_NDIM;
+constexpr int64_t DYN = SK_DYN;
+
+/* pseudo-ops beyond the program ops: a captured tensor (a PARAM step), and topk (two nodes) for sk_apply */
+constexpr int OP_TENSOR = SKOP_COUNT;
+constexpr int OP_TOPK = SKOP_COUNT + 1;
+constexpr int OP_REGISTRY_COUNT = SKOP_COUNT + 2;
+extern const char *const op_names[OP_REGISTRY_COUNT];
+
+/* what is known about a value at build time (or exactly, when running) */
+struct Type {
+	int dtype = -1;          /* -1 unknown */
+	int ndim = -1;           /* -1 unknown rank */
+	int64_t dims[MAX_NDIM] = {0};
+	int weak = 0;            /* 0, or 1 bool, 2 int, 3 float: a scalar that has not got its dtype yet (dtype -1) */
+};
+
+/* ---- errors ---- */
+
+struct Err {
+	sk_status st = SK_OK;
+	char msg[400] = {0};
+};
+#define ETYPE(e, ...) do { (e)->st = SK_E_TYPE; snprintf((e)->msg, sizeof (e)->msg, __VA_ARGS__); } while (0)
+#define EVALUE(e, ...) do { (e)->st = SK_E_VALUE; snprintf((e)->msg, sizeof (e)->msg, __VA_ARGS__); } while (0)
+
+/* the thread's last error */
+sk_status fail(sk_status st, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+sk_status fail_err(const Err &e);
+void clear_error();
+const sk_error *last_error();
+sk_status last_status();
+
+/* ---- inference (infer.cpp) ---- */
+
+int promote(int a, int b, Err *e);                         /* -2 after filling e */
+int default_dtype(int weak);
+int resolve(const Type *ts, int n, Err *e);                /* the dtype all operands of an elementwise op are brought to: -2 error, -1 unknown */
+bool infer(int op, const int64_t *iv, uint32_t niv, int attr_dtype, const Type *in, uint32_t n, Type *out, Err *e);
+bool int_fits(int dt, int64_t v);
+int64_t slice_range(int64_t dim, int64_t start, int64_t stop, int64_t step, int flags, int64_t *first);
+void shape_fmt(char *buf, size_t n, const int64_t *dims, int ndim);
+
+/* ---- attributes: an owned, deep-copied list of sk_attr ---- */
+
+struct AttrList {
+	std::vector<sk_attr> v;
+	std::vector<std::unique_ptr<char[]>> blobs;   /* strings, arrays, bytes */
+	void add(const sk_attr &a);                     /* copies */
+	void copy_from(const sk_attr *a, size_t n) { for (size_t i = 0; i < n; i++) add(a[i]); }
+	const sk_attr *find(const char *name) const;
+	void key(std::string &k) const;                 /* a byte string of the attributes, for plan keys */
+};
+
+/* ---- external nodes ---- */
+
+struct Ext {
+	std::string name, key;
+	AttrList attrs;
+	std::vector<std::string> backends;
+	std::vector<const char *> backend_ptrs;
+	std::vector<Type> outputs;
+	sk_decompose_fn decompose = nullptr;
+	void *user_data = nullptr;
+	void (*free_user_data)(void *) = nullptr;
+	sk_context *ctx = nullptr;
+	~Ext() { if (free_user_data) free_user_data(user_data); }
+};
+
+} // namespace sk
+
+/* ---- an expression ---- */
+
+struct sk_expr {
+	std::atomic<uint32_t> rc{1};
+	int op = SKOP_CONSTANT;
+	sk::Type t;
+	uint32_t n = 0;
+	sk_expr **in = nullptr;          /* operands, owned references */
+	std::vector<int64_t> iv;
+	double fv = 0;
+	char *name = nullptr;            /* inputs */
+	char **dim_names = nullptr;      /* inputs: t.ndim entries, NULL for an unnamed dimension; or NULL */
+	std::shared_ptr<sk::Ext> ext;    /* EXTERNAL */
+	DLManagedTensorVersioned *tensor = nullptr;   /* OP_TENSOR: owned */
+	char *origin_path = nullptr; uint64_t origin_off = 0;
+	sk_context *ctx = nullptr;
+	/* introspection, built on first use (under the context's lock) */
+	sk::AttrList *info_attrs = nullptr;
+	sk_dim *info_dims = nullptr;
+};
+
+namespace sk {
+
+sk_expr *expr_new(sk_context *ctx, int op, const Type &t, sk_expr **operands, uint32_t n, const int64_t *iv, uint32_t niv, double fv);   /* takes the operand references */
+sk_expr *constant_new(sk_context *ctx, int kind, int64_t i, double d, int dtype);    /* kind 1 bool, 2 int, 3 float */
+sk_expr *tensor_new(sk_context *ctx, DLManagedTensorVersioned *t);                   /* takes the tensor */
+inline sk_expr *retain(sk_expr *e) { e->rc.fetch_add(1, std::memory_order_relaxed); return e; }
+void release(sk_expr *e);
+bool type_of_tensor(const DLManagedTensorVersioned *t, Type *out);
+/* builds an operation node (scalars among ops get their dtype); ops are borrowed, scalars are given by kinds[] (0: a node) */
+struct Operand { sk_expr *e = nullptr; int kind = 0; int64_t i = 0; double d = 0; };
+sk_expr *build(sk_context *ctx, int op, const Operand *ops, uint32_t n, const int64_t *iv, uint32_t niv, double fv, int attr_dtype);   /* NULL after fail() */
+int scalar_info(const Operand &o, int64_t *i, double *d);   /* 0 if a tensor */
+
+/* ---- backends (backend.cpp) ---- */
+
+struct BackendRec {
+	sk_backend b;
+	std::string name;
+	void *dl = nullptr;                    /* the plugin's handle */
+	bool builtin = false;
+};
+void backends_init(const char *const *paths);
+size_t backend_count();
+BackendRec *backend_at(size_t i);         /* by priority, highest first */
+BackendRec *backend_find(const char *name);
+std::string device_name_of(const DLDevice &d);   /* "cpu" for host memory */
+bool device_is_host(const DLDevice &d);
+extern const sk_host_api host_api;
+extern const sk_backend reference_backend;
+
+/* ---- copies between tensors (graph.cpp) ---- */
+sk_status copy_host(DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src, const char *what);
+DLManagedTensorVersioned *view_of(const DLManagedTensorVersioned *t, void (*release)(void *), void *ctx);   /* a view of t's memory; release(ctx) when deleted */
+
+} // namespace sk
+
+/* ---- the context ---- */
+
+struct sk_context {
+	std::atomic<uint32_t> rc{1};
+	std::mutex mu;
+	std::map<std::string, std::string> options;
+	std::string cache_dir;
+	sk_hint_fn hint = nullptr;
+	void *hint_user_data = nullptr;
+	struct PlanCache *plans = nullptr;     /* graph.cpp */
+	struct JobList *jobs = nullptr;        /* job.cpp */
+	std::vector<sk_device_info> devinfo;   /* sk_devices() */
+	std::vector<std::string> devstrings;
+	std::vector<const char *> backend_names;
+	std::vector<sk_op_schema> schemas;     /* sk_op_describe() */
+};
+
+namespace sk {
+void plans_clear(sk_context *ctx);
+void jobs_quiesce(sk_context *ctx);
+void jobs_after_fork(sk_context *ctx);
+void schemas_init(sk_context *ctx);
+}
