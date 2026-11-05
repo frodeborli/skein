@@ -60,6 +60,8 @@ function repack_zero_points(Tensor $packed, int $n, int $blocks): Tensor
         $nibbles[] = reshape(remainder(floor_divide($packed, 16 ** $r), 16), [intdiv($n, 8), 1, $blocks]);
     }
     $u = reshape(concat($nibbles, 1), [$n * $blocks / 2, 2]);                                // row-major nibbles, two to a byte
-    $bytes = cast(reshape(slice($u, [[null, null], [0, 1]]), [intdiv($n * $blocks, 2)]) + reshape(slice($u, [[null, null], [1, 2]]), [intdiv($n * $blocks, 2)]) * 16, DType::UInt8)->compute();
-    return Buffer::fromString(contiguous($bytes)->compute()->buffer->toString(), false)->view(DType::UInt4, [$n, $blocks]);
+    $bytes = cast(reshape(slice($u, [[null, null], [0, 1]]), [intdiv($n * $blocks, 2)]) + reshape(slice($u, [[null, null], [1, 2]]), [intdiv($n * $blocks, 2)]) * 16, DType::UInt8);
+    // on the reference backend: a few MB, once per layer; a GPU backend would make a session for each (405 sessions, two minutes, for a 27B)
+    $bytes = (new \Skein\Graph(['b' => contiguous($bytes)]))->withBackend('reference')->compute([])[0];
+    return Buffer::fromString($bytes->buffer->toString(), false)->view(DType::UInt4, [$n, $blocks]);
 }

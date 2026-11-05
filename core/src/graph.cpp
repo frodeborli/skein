@@ -524,7 +524,9 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 			b->prog->p.param_offsets = b->prog->param_offsets.data();
 		}
 		clear_error();
+		auto tc = std::chrono::steady_clock::now();
 		st = be->b.compile(be->b.state, &b->prog->p, opts.data(), opts.size(), &plan);
+		if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] libskein: compile of %u steps by %s %.2f s\n", b->prog->p.nsteps, be->name.c_str(), std::chrono::duration<double>(std::chrono::steady_clock::now() - tc).count());
 		b->prog->p.params = nullptr;
 		b->prog->p.param_paths = nullptr;
 		b->prog->p.param_offsets = nullptr;
@@ -701,8 +703,10 @@ sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const s
 
 		for (uint32_t i : req) roots.push_back(g->outs[i]);
 		for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
+		auto tb = std::chrono::steady_clock::now();
 		slot.reset(bound_build(roots, ranges));
 		if (!slot) { g->cache.erase(req); return last_status(); }
+		if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] libskein: program of %u steps %.2f s\n", slot->prog->p.nsteps, std::chrono::duration<double>(std::chrono::steady_clock::now() - tb).count());
 	}
 	if (!check_dims(g, inputs, ninputs)) return last_status();
 	for (uint32_t i : req) rp.names.push_back(g->out_names[i].c_str());
@@ -748,6 +752,7 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 	{
 		uint64_t d = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
 		uint32_t n = rp.b->nruns.load();
+		if (n < 2 && getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] libskein: run %u on %s %.2f s\n", n + 1, c->be->name.c_str(), (double)d / 1e9);
 		rp.b->avg_ns = n ? (rp.b->avg_ns.load() * 3 + d) / 4 : d;
 		rp.b->nruns = n + 1;
 	}

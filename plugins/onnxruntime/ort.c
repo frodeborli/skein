@@ -273,6 +273,13 @@ static void cuda_failed(OrtStatus *st)
 }
 
 
+double bo_now(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
 OrtSession *bo_session_create(const bo_session_opts *o, const void *model_data, size_t model_len, const char *model_path)
 {
 	return bo_session_create_ext(o, model_data, model_len, model_path, NULL);
@@ -624,6 +631,7 @@ OrtSession *bo_session_create_ext(const bo_session_opts *o, const void *model_da
 	int threads = o->threads;
 
 	if (!e) return NULL;
+	double t0 = bo_now(), t1;
 	if (m && m->file_mode) {
 		if (!session_dir_for(o, model_data, model_len, m, dir, sizeof dir, &fresh)) { bo_fail(SK_E_IO, "Cannot read the weight files of the session"); return NULL; }
 		if (fresh && !session_dir_fill(o->session_dir, dir, model_data, model_len, m)) { bo_fail(SK_E_IO, "Cannot write the session directory '%s': %s", dir, strerror(errno)); return NULL; }
@@ -634,6 +642,19 @@ OrtSession *bo_session_create_ext(const bo_session_opts *o, const void *model_da
 		model_data = NULL;
 		ext = NULL;
 		next = 0;
+	}
+	double tdir = bo_now();
+	if (m && m->file_mode) {   /* the weight files are read ahead, in large sequential reads (ONNX Runtime reads them through a mapping, a page fault at a time: 300 s instead of 30 for a 27B from an SSD) */
+		DIR *dd = opendir(dir);
+		struct dirent *de;
+		while (dd && (de = readdir(dd))) {
+			char fp[1400];
+			int fd;
+			if (de->d_name[0] == '.') continue;
+			snprintf(fp, sizeof fp, "%s/%s", dir, de->d_name);
+			if ((fd = open(fp, O_RDONLY)) >= 0) { posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED); close(fd); }
+		}
+		if (dd) closedir(dd);
 	}
 	if (!bo_check(bo_api->CreateSessionOptions(&so))) return NULL;
 	if (threads < 0) threads = node_cores();
@@ -669,13 +690,15 @@ OrtSession *bo_session_create_ext(const bo_session_opts *o, const void *model_da
 	if (o->cuda) {
 		OrtCUDAProviderOptionsV2 *co = NULL;
 		char dev[16];
-		const char *keys[2] = { "device_id", "enable_cuda_graph" }, *vals[2] = { dev, "1" };
+		/* the arena grows by what is asked (not to the next power of two) and the weights are allocated outside it: about 200 MB less on a 27B split */
+		const char *keys[3] = { "device_id", "arena_extend_strategy", "enable_cuda_graph" }, *vals[3] = { dev, "kSameAsRequested", "1" };
 
 		snprintf(dev, sizeof dev, "%d", o->cuda_device);
+		if (!bo_check(bo_api->AddSessionConfigEntry(so, "session.use_device_allocator_for_initializers", "1"))) goto fail;
 		OrtStatus *pst = bo_api->CreateCUDAProviderOptions(&co);
 
 		if (pst) { cuda_failed(pst); goto fail; }
-		OrtStatus *cst = bo_api->UpdateCUDAProviderOptions(co, keys, vals, o->cuda_graph ? 2 : 1);
+		OrtStatus *cst = bo_api->UpdateCUDAProviderOptions(co, keys, vals, o->cuda_graph ? 3 : 2);
 
 		if (!cst) cst = bo_api->SessionOptionsAppendExecutionProvider_CUDA_V2(so, co);
 		if (cst) {
@@ -701,8 +724,12 @@ OrtSession *bo_session_create_ext(const bo_session_opts *o, const void *model_da
 		efree(names); efree(vals);
 		if (!eok) goto fail;
 	}
+	t1 = bo_now();
 	{
 		OrtStatus *sst = model_data ? bo_api->CreateSessionFromArray(e, model_data, model_len, so, &session) : bo_api->CreateSession(e, model_path, so, &session);
+		if (getenv("SKEIN_TIMING"))
+			fprintf(stderr, "[timing] onnxruntime: session directory and options (execution providers loaded) %.2f s (%s, read-ahead started after %.2f s), session creation %.2f s (%s)\n", t1 - t0, m && m->file_mode ? (fresh ? "new" : "found") : "none", tdir - t0, bo_now() - t1,
+				have_opt ? "the optimized graph loaded from the cache" : save_opt ? "optimized, saved to the cache" : "optimized");
 
 		if (sst && o->cuda && strstr(bo_api->GetErrorMessage(sst), "CUDA")) { cuda_failed(sst); goto fail; }
 		if (!bo_check(sst)) goto fail;
@@ -725,7 +752,7 @@ OrtSession *bo_session_create_ext(const bo_session_opts *o, const void *model_da
 	}
 #if defined(__GLIBC__)
 	/* creating the session copied every initializer once (ONNX Runtime does that for the memory it is given) and freed the copies when they were on the device: the heap would keep them */
-	malloc_trim(0);
+	{ double tm = bo_now(); malloc_trim(0); if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] onnxruntime: malloc_trim %.2f s\n", bo_now() - tm); }
 #endif
 	return session;
 fail:

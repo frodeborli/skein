@@ -66,6 +66,7 @@ typedef struct pl_target {
 	double probe_hop_s;
 	bool failed;                /* left out after a failure at run time */
 	bool simulated;
+	uint64_t learned_ws;        /* what the backend kept for itself on this device in an earlier run of this program (0: not learned) */
 	void *user;                 /* libskein's backend record (NULL when simulated) */
 } pl_target;
 

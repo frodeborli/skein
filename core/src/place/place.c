@@ -564,7 +564,7 @@ bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 
 		devs[nd].dev = in->devs[i];
 		pl_profile_for(in->devs[i], profdoc, &pr[nd], in->probe, in->ctx);
-		{ uint64_t ws = pr[nd].workspace > 0 ? (uint64_t)pr[nd].workspace : 0;
+		{ uint64_t ws = in->devs[i]->learned_ws ? in->devs[i]->learned_ws : pr[nd].workspace > 0 ? (uint64_t)pr[nd].workspace : 0;   /* learned, else the profile's or the default */
 		devs[nd].usable = device_usable_ws(in->devs[i], in->caps ? in->caps[i] : 0, ws);
 		devs[nd].workspace = ws;
 		for (int q = 0; q < ngroups; q++) if (!strcmp(phys_seen[q], in->devs[i]->phys)) g = q;

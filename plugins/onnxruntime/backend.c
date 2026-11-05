@@ -298,7 +298,9 @@ static bool seg_flush(oplan *pl, const sk_program *p, int32_t *steps, uint32_t *
 		bo_consts consts = { param_const_get, &pc, param_const_origin };
 		bo_job job = { steps, *n, oslots, (const char *const *)onames, nout, NULL, p->params ? &consts : NULL, opts->cuda, opts->session_dir[0] != 0 };
 
+		double t0 = bo_now();
 		tr = bo_translate(p, &job, &s->m, err, sizeof err);
+		if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] onnxruntime: translation of %u steps to ONNX %.2f s\n", *n, bo_now() - t0);
 		s->own_session = pc.used > 0;
 	}
 	for (uint32_t i = 0; i < nout; i++) free(onames[i]);
@@ -313,7 +315,9 @@ static bool seg_flush(oplan *pl, const sk_program *p, int32_t *steps, uint32_t *
 		if ((f = fopen(path, "wb"))) { fwrite(s->m.model, 1, s->m.model_len, f); fclose(f); }
 	}
 	if (s->own_session) {   /* the model holds the values of captured tensors: not shared, and its bytes are not needed any more */
+		double ts = bo_now();
 		s->session = bo_session_create_ext(opts, s->m.model, s->m.model_len, NULL, &s->m);
+		if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] onnxruntime: segment session in all %.2f s\n", bo_now() - ts);
 		free(s->m.model);
 		s->m.model = NULL;
 		s->m.model_len = 0;
@@ -1126,6 +1130,13 @@ static sk_backend_device devices[17];
 static char device_names[17][16], device_phys[17][40];
 static size_t ndevices;
 
+static sk_status bo_memory_in_use(void *state, const char *device, uint64_t *used, uint64_t *total)
+{
+	(void)state;
+	if (strncmp(device, "cuda:", 5) || !bo_cuda_mem_used(atoi(device + 5), used, total)) return SK_E_UNSUPPORTED;
+	return SK_OK;
+}
+
 static sk_status bo_devices(void *state, const sk_backend_device **out, size_t *count)
 {
 	(void)state;
@@ -1278,6 +1289,7 @@ sk_status bo_register(sk_register_backend_fn reg)
 	b.transfer = bo_transfer;
 	b.copy = bo_copy;
 	b.shutdown = bo_shutdown;
+	b.memory_in_use = bo_memory_in_use;
 	return reg(&b);
 }
 

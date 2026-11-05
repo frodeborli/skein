@@ -101,6 +101,8 @@ double bo_attr_dbl(const sk_step *s, const char *name, double def);
 
 /* ---- cuda.c: the CUDA runtime (dlopen), for transfers and the memory of plans on a GPU ---- */
 const char *bo_cuda_error(void);
+double bo_now(void);   /* seconds, monotonic */
+bool bo_cuda_mem_used(int dev, uint64_t *used, uint64_t *total);
 bool bo_cuda_device_info(int dev, uint64_t *total, char uuid[33]);
 int bo_cuda_device_count(void);
 OrtMemoryInfo *bo_cuda_meminfo(int dev);

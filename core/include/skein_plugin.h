@@ -268,6 +268,11 @@ typedef struct sk_backend {
 	sk_status (*copy)(void *state, DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src);
 
 	void (*shutdown)(void *state);
+
+	/* Optional: the memory this process holds on one of this backend's devices (its context included; when the backend cannot tell, the
+	 * memory in use on the device) and the device's size. After a plan's first run, the placement takes what is held beyond the plan's
+	 * weights, state and activations as the backend's own memory for that program (SK_E_UNSUPPORTED: not known). */
+	sk_status (*memory_in_use)(void *state, const char *device, uint64_t *used, uint64_t *total);
 } sk_backend;
 
 /* The plugin entry point. Return SK_OK after registering zero or more backends via `register_backend` (the structure and the strings

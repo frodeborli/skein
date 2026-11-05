@@ -159,7 +159,8 @@ final class Weights
     {
         $dir = self::cacheDir();
         $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
-        if ($bytes < (1 << 20) || (!is_dir($dir) && !@mkdir($dir, 0777, true) && !is_dir($dir))) {
+        // kept from 4 KB up: the zero points of a 4-bit layer are under 1 MB, and repacking them for every layer took 80% of building a 27B graph (17 s)
+        if ($bytes < 4096 || (!is_dir($dir) && !@mkdir($dir, 0777, true) && !is_dir($dir))) {
             return $make()->readOnly();
         }
         $file = $dir . '/' . sha1(implode("\0", [realpath($e['file']), filesize($e['file']), filemtime($e['file']), $e['offset'], $name, $kind])) . '.bin';

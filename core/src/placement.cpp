@@ -13,6 +13,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <sys/stat.h>
+#include <cstddef>
 #include <functional>
 #include <unistd.h>
 #include <condition_variable>
@@ -174,7 +176,12 @@ struct PPlan {
 	std::atomic<uint32_t> rep_next{0};
 	/* hand-overs between stages, for the report */
 	std::atomic<uint64_t> runs{0}, moves{0}, moved_bytes{0}, move_ns{0}, run_ns{0};
-	std::atomic<uint64_t> hd_bytes{0};         /* bytes between host and device memory: hand-overs, host inputs of GPU stages (the backend uploads them), results copied across */
+	std::atomic<uint64_t> hd_bytes{0};
+	/* the backend's own memory, learned around the first run of a placement */
+	std::string ghash;                         /* the program's structure: the key of what was learned */
+	std::map<pl_target *, uint64_t> mem0;      /* device memory in use before the stages were compiled */
+	bool learn_pending = false, drop_old = false, learned_once = false;
+	uint64_t async_runs = 0;         /* bytes between host and device memory: hand-overs, host inputs of GPU stages (the backend uploads them), results copied across */
 
 	~PPlan()
 	{
@@ -759,6 +766,118 @@ sk_status build_stages(PPlan *pl)
 	return SK_OK;
 }
 
+/* ---- what a backend keeps for itself, learned: <cache dir>/placement-learned.json {"<program hash>|<target>": bytes} ---- */
+
+std::string program_hash(const sk_program *p)
+{
+	uint64_t h = 1469598103934665603ull;
+	auto mix = [&](int64_t v) { for (int i = 0; i < 8; i++) { h ^= (uint64_t)(v >> (8 * i)) & 0xff; h *= 1099511628211ull; } };
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step &s = p->steps[i];
+		mix(s.kind); mix(s.op); mix(s.dtype); mix(s.ndim); mix(s.index);
+		for (int a = 0; a < s.ndim && a < SK_MAX_NDIM; a++) mix(s.dims[a]);
+		for (uint32_t j = 0; j < s.niv; j++) mix(s.iv[j]);
+		for (uint32_t j = 0; j < s.noperands; j++) mix(s.operands[j]);
+	}
+	char b[24];
+	snprintf(b, sizeof b, "%016" PRIx64, h);
+	return b;
+}
+
+std::string learned_path() { return std::string(host_api.cache_dir()) + "/placement-learned.json"; }
+
+skj *learned_doc()
+{
+	FILE *f = fopen(learned_path().c_str(), "rb");
+	if (!f) return nullptr;
+	std::string buf;
+	char chunk[8192];
+	size_t n;
+	while ((n = fread(chunk, 1, sizeof chunk, f)) > 0 && buf.size() < (1u << 20)) buf.append(chunk, n);
+	fclose(f);
+	skj *d = skj_parse(buf.c_str());
+	if (d && d->kind != SKJ_OBJ) { skj_free(d); d = nullptr; }
+	return d;
+}
+
+uint64_t learned_load(const std::string &key)
+{
+	skj *d = learned_doc();
+	const skj *v = d ? skj_get(d, key.c_str()) : nullptr;
+	uint64_t r = v && v->kind == SKJ_NUM && v->num > 0 ? (uint64_t)v->num : 0;
+	skj_free(d);
+	return r;
+}
+
+void learned_store(const std::string &key, uint64_t bytes)
+{
+	skj *d = learned_doc();
+	std::string out = "{";
+	bool first = true;
+	for (const skj *e = d ? d->child : nullptr; e; e = e->next) {
+		if (!e->key || key == e->key || e->kind != SKJ_NUM) continue;
+		char b[64];
+		snprintf(b, sizeof b, "%.0f", e->num);
+		out += (first ? "\n\"" : ",\n\"") + std::string(e->key) + "\": " + b;
+		first = false;
+	}
+	skj_free(d);
+	char b[64];
+	snprintf(b, sizeof b, "%" PRIu64, bytes);
+	out += (first ? "\n\"" : ",\n\"") + key + "\": " + b + "\n}\n";
+	std::string dir = host_api.cache_dir(), tmp = learned_path() + ".tmp" + std::to_string(getpid());
+	mkdir(dir.c_str(), 0777);
+	FILE *f = fopen(tmp.c_str(), "wb");
+	if (!f) return;
+	bool ok = fwrite(out.data(), 1, out.size(), f) == out.size();
+	if (fclose(f) != 0 || !ok || rename(tmp.c_str(), learned_path().c_str()) != 0) unlink(tmp.c_str());
+}
+
+bool target_memory(pl_target *t, uint64_t *used)
+{
+	BackendRec *r = (BackendRec *)t->user;
+	uint64_t total = 0;
+	if (!r || t->simulated || t->kind == PL_CPU || r->b.struct_size < offsetof(sk_backend, memory_in_use) + sizeof(void *) || !r->b.memory_in_use) return false;
+	return r->b.memory_in_use(r->b.state, t->device, used, &total) == SK_OK;
+}
+
+/* after the first run of a placement: what each device's backend took beyond the planned weights and activations; remembered for this program,
+ * and a placement that went over a cap is planned again (for the next run) with it */
+void learn_overhead(PPlan *pl)
+{
+	pl->learn_pending = false;
+	bool again = false;
+	for (auto &m : pl->mem0) {
+		pl_target *t = m.first;
+		uint64_t used1;
+		if (!target_memory(t, &used1)) continue;
+		uint64_t w = 0, a = 0, st = 0;
+		for (uint32_t i = 0; i < pl->out.n; i++) if (!pl->out.st[i].host_take && pl->out.st[i].dev == t) { w += pl->out.st[i].weights; a += pl->out.st[i].acts; st += pl->out.st[i].state; }
+		uint64_t planned = w + a + st, learned = used1 > planned ? used1 - planned : 1;   /* what the process holds there beyond the plan's tensors: context, arenas, workspaces */
+		learned = (learned + (1u << 20) - 1) & ~(uint64_t)((1u << 20) - 1);
+		uint64_t before = t->learned_ws;
+		if (learned < before) learned = before;   /* the largest seen: a process that already holds a context or freed sessions measures less than a fresh one */
+		learned_store(pl->ghash + "|" + t->name, learned);
+		t->learned_ws = learned;
+		size_t ti = 0;
+		for (; ti < pl->targets.size() && pl->targets[ti].get() != t; ti++) {}
+		uint64_t cap = ti < pl->caps.size() ? pl->caps[ti] : 0;
+		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: the process holds %.0f MB on %s: %.0f MB beyond the plan's weights, state and activations (%.0f, %.0f, %.0f MB)\n", used1 / 1048576.0, t->name, learned / 1048576.0, w / 1048576.0, st / 1048576.0, a / 1048576.0);
+		if (cap && w + a + st + learned > cap && learned > before) {
+			char b1[32], b2[32];
+			snprintf(b1, sizeof b1, "%.0f MB", (double)learned / 1048576.0);
+			snprintf(b2, sizeof b2, "%.1f GB", (double)cap / 1073741824.0);
+			phint(SK_HINT_INFO, "The backend on %s keeps %s for itself, more than the placement reserved: the plan went over the cap of %s and is made again for the next run (what was measured is remembered for this model)", t->name, b1, b2);
+			again = true;
+		}
+	}
+	pl->mem0.clear();
+	if (again) {
+		pl->placed = false;
+		pl->drop_old = !pl->async_runs;   /* the old stages' memory is given back before the new ones are made (no asynchronous run of them can be in flight) */
+	}
+}
+
 sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars)
 {
 	AllowCtx ac;
@@ -770,11 +889,22 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	bool replan = pl->placed;
 	uint64_t was = pl->planned_extent;
 
+	if (pl->ghash.empty()) pl->ghash = program_hash(pl->prog);
+	for (auto &t : pl->targets) if (!t->learned_ws && !t->simulated) t->learned_ws = learned_load(pl->ghash + "|" + t->name);
 	if ((st = plan_placement(pl, inputs, scalars, out, ac, in, caps, pl->mode == PL_PLACE_REPLICATE ? PL_PLACE_SINGLE : pl->mode, dmax, dtyp)) != SK_OK) return st;
 	pl_place_free(&pl->out);
 	pl->out = out;
 	pl->planned_extent = in.extent;
 	pl->placed = true;
+	if (pl->drop_old) { pl->stages.clear(); pl->retired.clear(); pl->drop_old = false; }
+	pl->mem0.clear();
+	for (uint32_t i = 0; i < pl->out.n; i++) {
+		uint64_t u;
+		pl_target *t = pl->out.st[i].host_take ? nullptr : pl->out.st[i].dev;
+		if (t && !pl->mem0.count(t) && target_memory(t, &u)) pl->mem0[t] = u;
+	}
+	pl->learn_pending = !pl->mem0.empty() && !pl->learned_once;   /* measured once, around the first placement (after a re-plan the baseline holds what the freed stages left) */
+	pl->learned_once = true;
 	if ((st = build_stages(pl)) != SK_OK) { pl->placed = false; return st; }
 	if (!pl->warned && pl->out.cpu_ops) {
 		bool gpu = false;
@@ -1057,6 +1187,7 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 		if (st == SK_OK) {
 			pl->runs++;
 			pl->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+			if (pl->learn_pending) { std::lock_guard<std::recursive_mutex> g(pl->mu); learn_overhead(pl); }
 			return SK_OK;
 		}
 		clear_error();   /* the general path below: what the backend does not run (empty tensors ...) on the host, a failed device left out */
@@ -1110,6 +1241,7 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 	}
 	pl->runs++;
 	pl->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+	if (pl->learn_pending) { std::lock_guard<std::recursive_mutex> g(pl->mu); learn_overhead(pl); }
 	if (getenv("SKEIN_PLACE_DEBUG"))
 		fprintf(stderr, "placement run: %zu stages, %.2f ms; %" PRIu64 " hand-overs through the host, %.1f KB, %.3f ms\n", stages.size(),
 			std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), pl->moves.load() - moves0, (double)(pl->moved_bytes.load() - bytes0) / 1024.0, (double)(pl->move_ns.load() - ns0) / 1e6);
@@ -1183,7 +1315,8 @@ sk_status p_run_async(void *, void *plan, const DLManagedTensorVersioned *const 
 		}
 	}
 	std::lock_guard<std::recursive_mutex> g(pl->mu);
-	if (!pl->placed || !(st = whole_program_stage(pl, inputs)) || !st->be->b.run_async) return SK_E_UNSUPPORTED;
+	if (!pl->placed || pl->learn_pending || !(st = whole_program_stage(pl, inputs)) || !st->be->b.run_async) return SK_E_UNSUPPORTED;
+	pl->async_runs++;
 	return st->be->b.run_async(st->be->b.state, st->plan, params, inputs, scalars, outputs, done);
 }
 

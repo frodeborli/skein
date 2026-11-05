@@ -18,7 +18,7 @@ final class Generator
 {
     public private(set) int $position = 0;
     private Graph $graph;
-    private array $state;
+    private ?array $state = null;
     /** with CUDA graphs the new state goes to a second set of tensors and the roles swap every step: a run that writes over its own input cannot be replayed (the output aliases an input) */
     private ?array $spare = null;
     private Tensor $tokenT;
@@ -65,7 +65,9 @@ final class Generator
             // CUDA graphs only for a plan of one stage on a GPU (stages of a split take activations that move every step)
             $step = $model->step($maxLen, $this->embedInGraph, $this->sampleK);
             $this->graph = $step->withBackend($options['backend'] ?? 'auto', array_diff_key($opts, ['cuda_graph' => 1]));
-            $plan = $this->graph->placement();
+            $this->state = $model->newState($maxLen);   // the plan for the tensors the runs will take
+            $planInputs = ['position' => self::scalar(0)] + $this->state + ($this->embedInGraph ? ['token' => self::scalar(0)] : []);
+            $plan = $this->graph->placement($planInputs);
             $at = fn(array $i) => self::deviceOf($i['backend'], $i['device']);
             foreach (array_keys($model->newState(1)) as $k) {
                 $stateDev[$k] = isset($plan['inputs'][$k]) ? $at($plan['inputs'][$k]) : null;
@@ -80,7 +82,7 @@ final class Generator
         } else {
             $this->graph = $model->step($maxLen, $this->embedInGraph, $this->sampleK)->withBackend($backend, $backend === 'reference' ? [] : $opts);
         }
-        $this->state = $model->newState($maxLen);
+        $this->state ??= $model->newState($maxLen);
         foreach ($this->state as $k => $t) {
             $d = array_key_exists($k, $stateDev) ? $stateDev[$k] : $this->device;
             if ($d) {
