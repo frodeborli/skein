@@ -90,6 +90,7 @@ struct sk_graph {
 	std::vector<sk::DimBound> dims;
 	std::recursive_mutex mu;
 	std::map<std::vector<uint32_t>, std::unique_ptr<sk::Bound>> cache;
+	std::vector<uint32_t> last_req;            /* the outputs the last run computed (placement() reports that run's plan) */
 	void views();
 };
 
@@ -112,7 +113,7 @@ DLManagedTensorVersioned *shared_view(DLManagedTensorVersioned *t, int uses, std
 extern BackendRec placer_rec;
 bool placement_requested(const std::vector<std::string> &options);
 std::vector<std::string> placement_backends(const std::vector<std::string> &options, const std::string &deflt);
-sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, std::string &json);
+sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, const std::vector<std::string> &names, std::string &json);
 std::string profile_fingerprint();
 
 } // namespace sk

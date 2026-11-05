@@ -59,12 +59,34 @@ final class Generator
         if (($opts['session_dir'] ?? null) === '') {
             unset($opts['session_dir']);
         }
-        $this->graph = $model->step($maxLen, $this->embedInGraph, $this->sampleK)->withBackend($backend, $backend === 'reference' ? [] : $opts);
-        $this->state = $model->newState($maxLen);
-        if ($this->device) {
-            foreach ($this->state as $k => $t) {
-                $this->state[$k] = $t->to($this->device);
+        $stateDev = [];   // per state: the device it lives on (null: host memory)
+        if (isset($opts['devices'])) {
+            // placement: every state lives on the device of the stage that reads it and is updated in place there (no state crosses between host and device per step);
+            // CUDA graphs only for a plan of one stage on a GPU (stages of a split take activations that move every step)
+            $step = $model->step($maxLen, $this->embedInGraph, $this->sampleK);
+            $this->graph = $step->withBackend($options['backend'] ?? 'auto', array_diff_key($opts, ['cuda_graph' => 1]));
+            $plan = $this->graph->placement();
+            $at = fn(array $i) => self::deviceOf($i['backend'], $i['device']);
+            foreach (array_keys($model->newState(1)) as $k) {
+                $stateDev[$k] = isset($plan['inputs'][$k]) ? $at($plan['inputs'][$k]) : null;
             }
+            $one = count($plan['stages']) === 1 ? $at($plan['stages'][0]) : null;
+            $this->device = $one;   // the small inputs and outputs: on the device of a one-stage plan, else in host memory
+            if ($this->graphMode && $one !== null) {
+                $this->graph = $step->withBackend($options['backend'] ?? 'auto', $opts);
+            } else {
+                $this->graphMode = false;
+            }
+        } else {
+            $this->graph = $model->step($maxLen, $this->embedInGraph, $this->sampleK)->withBackend($backend, $backend === 'reference' ? [] : $opts);
+        }
+        $this->state = $model->newState($maxLen);
+        foreach ($this->state as $k => $t) {
+            $d = array_key_exists($k, $stateDev) ? $stateDev[$k] : $this->device;
+            if ($d) {
+                $this->state[$k] = $t->to($d);
+            }
+            $stateDev[$k] = $d;
         }
         $dev = fn(Tensor $t) => $this->device ? $t->to($this->device) : $t;
         $this->tokenT = $dev(self::scalar(0));
@@ -89,15 +111,27 @@ final class Generator
         }
         if ($this->graphMode) {
             $this->spare = $model->newState($maxLen);
-            if ($this->device) {
-                foreach ($this->spare as $k => $t) {
-                    $this->spare[$k] = $t->to($this->device);
+            foreach ($this->spare as $k => $t) {
+                if ($stateDev[$k]) {
+                    $this->spare[$k] = $t->to($stateDev[$k]);
                 }
             }
             foreach ($model->inPlaceStates() as $k) {
                 $this->spare[$k] = $this->state[$k];   // written over itself: no second copy of a cache that is gigabytes at a long context
             }
         }
+    }
+
+    /** the Buffers\Device of a placement target's device (null: host memory) */
+    private static function deviceOf(string $backend, string $device): ?object
+    {
+        if ($backend === 'onnxruntime' && str_starts_with($device, 'cuda')) {
+            return new \Skein\onnx\CudaDevice((int)(explode(':', $device)[1] ?? 0));
+        }
+        if ($backend === 'iree' && $device !== 'cpu') {
+            return new \Skein\iree\Device($device);
+        }
+        return null;
     }
 
     private static function scalar(int $v, int $n = 1): Tensor

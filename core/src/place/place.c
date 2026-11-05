@@ -577,6 +577,14 @@ bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 				}
 			}
 		}
+		/* a large table in host memory is gathered on the host (only the selected rows move) when no GPU holds all the weights: the plan has several
+		 * stages anyway and the table stays out of GPU memory. When one does, the table goes there too: one stage (in-place state, CUDA graphs). */
+		bool gpu_holds_all = false;
+		{
+			uint64_t wall = 0;
+			for (uint32_t k = 0; k < p->nparams; k++) wall += c.param_bytes[k];
+			for (uint32_t d = 0; d < nd; d++) if (devs[d].dev->kind != PL_CPU && (devs[d].usable == UINT64_MAX || devs[d].usable >= wall + wall / 10)) gpu_holds_all = true;
+		}
 		for (uint32_t q = 0; q < c.n; q++) {
 			const sk_step *s = &p->steps[c.op_step[q]];
 			uint32_t m = all;
@@ -586,7 +594,7 @@ bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 				int ax = (int)s->iv[0];
 
 				if (ax < 0) ax += tab->ndim;
-				if (ax == 0 && tab->ndim >= 1 && param_on_host(in->params[tab->index]) && (c.param_bytes[tab->index] >= HOST_TAKE_MIN || pin_host[s->op] || (pin_dev[s->op] >= 0 && devs[pin_dev[s->op]].dev == in->host && c.param_bytes[tab->index] >= (1ull << 20)))) {
+				if (ax == 0 && tab->ndim >= 1 && param_on_host(in->params[tab->index]) && ((c.param_bytes[tab->index] >= HOST_TAKE_MIN && !gpu_holds_all) || pin_host[s->op] || (pin_dev[s->op] >= 0 && devs[pin_dev[s->op]].dev == in->host && c.param_bytes[tab->index] >= (1ull << 20)))) {
 					host_take[c.op_step[q]] = true;
 					m = 1u << nd;
 					allow[q] = m;

@@ -52,9 +52,10 @@ $ids = new Input('ids', DType::Int64, [null]);
 $h = take(zeros([8192, 2048]), $ids, 0);
 for ($i = 0; $i < 2; $i++) $h = matmul($h, zeros([2048, 2048])) + 1.0;
 $ge = new Graph(['y' => $h]);
-echo plan($ge, ['devices' => ['g1' => '200M', 'c' => '4G'], 'simulate' => $sim]), "\n";
-$r = Skein\iree\placement($ge, ['devices' => ['g1' => '200M', 'c' => '4G'], 'simulate' => $sim]);
+echo plan($ge, ['devices' => ['g1' => '100M', 'c' => '4G'], 'simulate' => $sim]), "\n";   // the GPU cannot hold all the weights
+$r = Skein\iree\placement($ge, ['devices' => ['g1' => '100M', 'c' => '4G'], 'simulate' => $sim]);
 var_dump($r['stages'][0]['weights'], $r['stages'][1]['weights'] === 2 * 2048 * 2048 * 4);
+echo plan($ge, ['devices' => ['g1' => '200M', 'c' => '4G'], 'simulate' => $sim]), "\n";   // it can: the table goes there too, one stage
 // interleaving: compute bound work on a device with throughput, bandwidth bound work on one with bandwidth
 $x = new Input('x', DType::Float32, [1024, 1024]);
 $h = matmul($x, zeros([1024, 1024]));
@@ -106,6 +107,7 @@ c(6)
 host:cpu(1) > g1(2)
 int(0)
 bool(true)
+g1(2)
 P[matmul 1] > Q[add 20] > P[matmul 1]
 P[add 20,matmul 2]
 d0(1) > d1(1) > d2(1) > d3(1) > d4(1) > d5(1) > d6(1) > d7(1)

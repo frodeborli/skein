@@ -693,6 +693,7 @@ sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const s
 {
 	std::lock_guard<std::recursive_mutex> lock(g->mu);
 	std::unique_ptr<Bound> &slot = g->cache[req];
+	g->last_req = req;
 
 	if (!slot) {
 		std::vector<sk_expr *> roots;
@@ -1169,10 +1170,7 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 	std::lock_guard<std::recursive_mutex> lock(g->mu);
 	std::vector<uint32_t> req;
 	for (uint32_t i = 0; i < g->outs.size(); i++) req.push_back(i);
-	if (!g->cache.count(req)) {   /* the plan of the runs so far (computeInto() of some outputs), not a new one: the hand-over counts are its */
-		size_t most = 0;
-		for (auto &e : g->cache) if (e.second && e.first.size() > most) { most = e.first.size(); req = e.first; }
-	}
+	if (!g->last_req.empty() && g->cache.count(g->last_req)) req = g->last_req;   /* the plan of the last run (computeInto() of some outputs): the hand-over counts are its */
 	std::unique_ptr<Bound> &slot = g->cache[req];
 	if (!slot) {
 		std::vector<sk_dim_range> ranges;
@@ -1192,7 +1190,7 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 		for (size_t i = 0; i < b->names.size(); i++) if (inputs[k].name && b->names[i] == inputs[k].name && inputs[k].value.kind == SK_VALUE_TENSOR) ins[i] = inputs[k].value.u.tensor;
 	}
 	std::string json;
-	sk_status st = placement_json(c->plan, n ? ins.data() : nullptr, json);
+	sk_status st = placement_json(c->plan, n ? ins.data() : nullptr, b->names, json);
 	if (st != SK_OK) return st;
 	*json_out = strdup(json.c_str());
 	return SK_OK;

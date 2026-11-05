@@ -174,6 +174,7 @@ struct PPlan {
 	std::atomic<uint32_t> rep_next{0};
 	/* hand-overs between stages, for the report */
 	std::atomic<uint64_t> runs{0}, moves{0}, moved_bytes{0}, move_ns{0}, run_ns{0};
+	std::atomic<uint64_t> hd_bytes{0};         /* bytes between host and device memory: hand-overs, host inputs of GPU stages (the backend uploads them), results copied across */
 
 	~PPlan()
 	{
@@ -872,8 +873,34 @@ sk_status run_host_take(PPlan *pl, Stage *st, const DLManagedTensorVersioned *co
 	return SK_OK;
 }
 
-sk_status run_stage(PPlan *pl, Stage *st, uint32_t si, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, Env &env)
+/* the bytes of a tensor's elements (packed) */
+uint64_t dl_bytes(const DLManagedTensorVersioned *t)
 {
+	if (!t) return 0;
+	uint64_t n = 1;
+	for (int i = 0; i < t->dl_tensor.ndim; i++) n *= (uint64_t)t->dl_tensor.shape[i];
+	return (n * t->dl_tensor.dtype.bits * t->dl_tensor.dtype.lanes + 7) / 8;
+}
+
+/* the program output a stage result can be written into directly: preallocated by the caller on the stage's device, the only output of that value,
+ * and read by no later stage (a state such as a key/value cache is then updated in place where the backend does that, and never copied) */
+int32_t direct_output(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, int32_t slot, DLManagedTensorVersioned *const *outputs)
+{
+	const sk_program *p = pl->prog;
+	int32_t found = -1;
+	for (uint32_t k = 0; k < p->noutputs; k++) if (p->outputs[k] == slot) { if (found >= 0) return -1; found = (int32_t)k; }
+	if (found < 0 || !outputs[found]) return -1;
+	const DLManagedTensorVersioned *o = outputs[found];
+	if (device_is_host(o->dl_tensor.device) ? stages[si]->t->kind != PL_CPU : device_name_of(o->dl_tensor.device) != stages[si]->t->device) return -1;
+	for (uint32_t j = si + 1; j < stages.size(); j++)
+		for (int32_t src : stages[j]->sub.in_src) if (src == slot) return -1;
+	return found;
+}
+
+sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars,
+	DLManagedTensorVersioned **outputs, std::vector<bool> &done_out, Env &env)
+{
+	Stage *st = stages[si];
 	const sk_program *p = pl->prog;
 	SubProg &sp = st->sub;
 	std::vector<const DLManagedTensorVersioned *> ins(sp.in_src.size()), ps(sp.param_src.size());
@@ -889,6 +916,8 @@ sk_status run_stage(PPlan *pl, Stage *st, uint32_t si, const DLManagedTensorVers
 
 	for (size_t k = 0; k < ps.size(); k++) ps[k] = params[sp.param_src[k]];
 	for (size_t k = 0; k < sc.size(); k++) sc[k] = scalars[sp.scalar_src[k]];
+	std::vector<int32_t> direct(outs.size(), -1);
+	for (size_t k = 0; k < outs.size(); k++) if ((direct[k] = direct_output(pl, stages, si, sp.out_slot[k], outputs)) >= 0) outs[k] = outputs[direct[k]];
 	for (size_t k = 0; k < ins.size() && rs == SK_OK; k++) {
 		int32_t src = sp.in_src[k];
 		const sk_step &s = p->steps[src];
@@ -906,6 +935,7 @@ sk_status run_stage(PPlan *pl, Stage *st, uint32_t si, const DLManagedTensorVers
 			sk_dtype_describe(dt, &di);
 			pl->moves++;
 			pl->moved_bytes += (uint64_t)n * di.size;
+			pl->hd_bytes += (uint64_t)n * di.size;
 			pl->move_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - a).count();
 			moved.push_back(h);
 			t = h;
@@ -913,10 +943,14 @@ sk_status run_stage(PPlan *pl, Stage *st, uint32_t si, const DLManagedTensorVers
 		ins[k] = t;
 	}
 	if (rs == SK_OK) {
+		if (st->t->kind != PL_CPU) {   /* host memory a GPU stage takes (its backend uploads it) and results it hands to host memory */
+			for (const DLManagedTensorVersioned *t : ins) if (device_is_host(t->dl_tensor.device)) pl->hd_bytes += dl_bytes(t);
+			for (size_t k = 0; k < outs.size(); k++) if (outs[k] && device_is_host(outs[k]->dl_tensor.device)) pl->hd_bytes += dl_bytes(outs[k]);
+		}
 		clear_error();
 		rs = st->be->b.run(st->be->b.state, st->plan, ps.data(), ins.data(), sc.data(), outs.data());
 		if (rs == SK_E_UNSUPPORTED && st->be->b.run != reference_backend.run) {   /* the reference backend defines this run (empty tensors ...): on the host */
-			for (auto &o : outs) o = nullptr;
+			for (size_t k = 0; k < outs.size(); k++) outs[k] = direct[k] >= 0 ? outputs[direct[k]] : nullptr;
 			clear_error();
 			for (size_t k = 0; k < ins.size() && rs != SK_OK; k++) {
 				if (device_is_host(ins[k]->dl_tensor.device)) continue;
@@ -932,15 +966,39 @@ sk_status run_stage(PPlan *pl, Stage *st, uint32_t si, const DLManagedTensorVers
 	}
 done:
 	for (DLManagedTensorVersioned *h : moved) h->deleter(h);
-	if (rs != SK_OK) { for (auto o : outs) if (o && o->deleter) o->deleter(o); return rs; }
+	if (rs != SK_OK) { for (size_t k = 0; k < outs.size(); k++) if (direct[k] < 0 && outs[k] && outs[k]->deleter) outs[k]->deleter(outs[k]); return rs; }
 	for (size_t k = 0; k < outs.size(); k++) {
 		int32_t slot = sp.out_slot[k];
+		if (direct[k] >= 0) { done_out[direct[k]] = true; continue; }
 		if (env.v[slot] && env.v[slot]->deleter) env.v[slot]->deleter(env.v[slot]);
 		env.v[slot] = outs[k];
 	}
 	/* values that nothing later needs */
 	for (uint32_t i = 0; i < p->nsteps; i++) if (env.v[i] && pl->last_use[i] == (int32_t)si) { env.v[i]->deleter(env.v[i]); env.v[i] = nullptr; }
 	return SK_OK;
+}
+
+/* the stage of a one-stage plan when it is the whole program with the same numbering of params, inputs, scalars and outputs (the arrays of a run
+ * then pass through to its backend as they are), and the inputs are where it takes them; else NULL. Called with pl->mu held or from the run. */
+Stage *whole_program_stage(PPlan *pl, const DLManagedTensorVersioned *const *inputs)
+{
+	if (!pl->placed || pl->stages.size() != 1) return nullptr;
+	const sk_program *p = pl->prog;
+	if (pl->dims.empty() && !p->ndim_ranges && observed_extent(p, inputs) > pl->planned_extent) return nullptr;   /* to plan again */
+	Stage *st = pl->stages[0].get();
+	const SubProg &sp = st->sub;
+	if (st->host_take || sp.param_src.size() != p->nparams || sp.in_src.size() != p->ninputs || sp.out_slot.size() != p->noutputs) return nullptr;
+	for (size_t k = 0; k < sp.param_src.size(); k++) if (sp.param_src[k] != (int32_t)k) return nullptr;
+	for (size_t k = 0; k < sp.scalar_src.size(); k++) if (sp.scalar_src[k] != (int32_t)k) return nullptr;
+	for (size_t k = 0; k < sp.in_src.size(); k++) {
+		const sk_step &s = p->steps[sp.in_src[k]];
+		if (s.kind != SK_STEP_INPUT || s.index != (int32_t)k || !inputs[k] || !on_device(inputs[k], st->t)) return nullptr;
+	}
+	for (size_t k = 0; k < sp.out_slot.size(); k++) {
+		if (sp.out_slot[k] != p->outputs[k]) return nullptr;
+		for (size_t j = 0; j < k; j++) if (p->outputs[j] == p->outputs[k]) return nullptr;
+	}
+	return st;
 }
 
 sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
@@ -989,11 +1047,26 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 		for (auto &s : pl->stages) stages.push_back(s.get());
 	}
 	auto t0 = std::chrono::steady_clock::now();
+	if (Stage *one = whole_program_stage(pl, inputs)) {   /* one stage that is the whole program: the backend's run as it is (in-place state, CUDA graphs) */
+		if (one->t->kind != PL_CPU) {
+			for (uint32_t k = 0; k < p->ninputs; k++) if (device_is_host(inputs[k]->dl_tensor.device)) pl->hd_bytes += dl_bytes(inputs[k]);
+			for (uint32_t k = 0; k < p->noutputs; k++) if (outputs[k] && device_is_host(outputs[k]->dl_tensor.device)) pl->hd_bytes += dl_bytes(outputs[k]);
+		}
+		clear_error();
+		st = one->be->b.run(one->be->b.state, one->plan, params, inputs, scalars, outputs);
+		if (st == SK_OK) {
+			pl->runs++;
+			pl->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+			return SK_OK;
+		}
+		clear_error();   /* the general path below: what the backend does not run (empty tensors ...) on the host, a failed device left out */
+	}
+	std::vector<bool> done_out(p->noutputs, false);
 	uint64_t moves0 = pl->moves.load(), bytes0 = pl->moved_bytes.load(), ns0 = pl->move_ns.load();
 	Env env;
 	env.v.assign(p->nsteps, nullptr);
 	for (uint32_t si = 0; si < stages.size(); si++) {
-		if ((st = run_stage(pl, stages[si], si, params, inputs, scalars, env)) == SK_OK) continue;
+		if ((st = run_stage(pl, stages, si, params, inputs, scalars, outputs, done_out, env)) == SK_OK) continue;
 		/* a stage that failed on a GPU: the placement without it, and the run again */
 		pl_target *t = stages[si]->t;
 		std::lock_guard<std::recursive_mutex> g(pl->mu);
@@ -1015,11 +1088,14 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 	{
 		std::map<int32_t, std::vector<DLManagedTensorVersioned *>> shared;   /* a value returned as several outputs: views that share it */
 		for (uint32_t k = 0; k < p->noutputs; k++) {
+			if (done_out[k]) continue;   /* written in place by its stage */
 			int32_t slot = p->outputs[k];
 			DLManagedTensorVersioned *v = env.v[slot];
 			if (!v && !shared.count(slot)) return pfail(SK_E_INTERNAL, "placement: output %u of the program was not produced", k);
 			if (outputs[k]) {
-				if ((st = copy_any(nullptr, outputs[k], v ? v : shared[slot].back(), "output")) != SK_OK) return st;
+				const DLManagedTensorVersioned *src = v ? v : shared[slot].back();
+				if (device_is_host(src->dl_tensor.device) != device_is_host(outputs[k]->dl_tensor.device)) pl->hd_bytes += dl_bytes(src);
+				if ((st = copy_any(nullptr, outputs[k], src, "output")) != SK_OK) return st;
 				continue;
 			}
 			if (!shared.count(slot)) {
@@ -1107,23 +1183,7 @@ sk_status p_run_async(void *, void *plan, const DLManagedTensorVersioned *const 
 		}
 	}
 	std::lock_guard<std::recursive_mutex> g(pl->mu);
-	if (!pl->placed || pl->stages.size() != 1) return SK_E_UNSUPPORTED;
-	if (pl->dims.empty() && !pl->prog->ndim_ranges && observed_extent(pl->prog, inputs) > pl->planned_extent) return SK_E_UNSUPPORTED;   /* to plan again */
-	st = pl->stages[0].get();
-	const sk_program *p = pl->prog;
-	const SubProg &sp = st->sub;
-	if (st->host_take || !st->be->b.run_async || sp.param_src.size() != p->nparams || sp.in_src.size() != p->ninputs || sp.out_slot.size() != p->noutputs) return SK_E_UNSUPPORTED;
-	/* the stage is the whole program with the same numbering: the arrays pass through as they are */
-	for (size_t k = 0; k < sp.param_src.size(); k++) if (sp.param_src[k] != (int32_t)k) return SK_E_UNSUPPORTED;
-	for (size_t k = 0; k < sp.scalar_src.size(); k++) if (sp.scalar_src[k] != (int32_t)k) return SK_E_UNSUPPORTED;
-	for (size_t k = 0; k < sp.in_src.size(); k++) {
-		const sk_step &s = p->steps[sp.in_src[k]];
-		if (s.kind != SK_STEP_INPUT || s.index != (int32_t)k || !inputs[k] || !on_device(inputs[k], st->t)) return SK_E_UNSUPPORTED;
-	}
-	for (size_t k = 0; k < sp.out_slot.size(); k++) {
-		if (sp.out_slot[k] != p->outputs[k]) return SK_E_UNSUPPORTED;
-		for (size_t j = 0; j < k; j++) if (p->outputs[j] == p->outputs[k]) return SK_E_UNSUPPORTED;
-	}
+	if (!pl->placed || !(st = whole_program_stage(pl, inputs)) || !st->be->b.run_async) return SK_E_UNSUPPORTED;
 	return st->be->b.run_async(st->be->b.state, st->plan, params, inputs, scalars, outputs, done);
 }
 
@@ -1170,7 +1230,7 @@ std::vector<std::string> placement_backends(const std::vector<std::string> &opti
 }
 
 /* placement(): the plan for these inputs (by program input; entries may be NULL) as JSON */
-sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, std::string &json)
+sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, const std::vector<std::string> &names, std::string &json)
 {
 	PPlan *pl = (PPlan *)plan;
 	std::lock_guard<std::recursive_mutex> g(pl->mu);
@@ -1197,10 +1257,28 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 		for (int o = 0; o < SKOP_COUNT; o++) if (cnt[o]) { smart_str_append_printf(&s, "%s\"%s\":%u", first ? "" : ",", pl_op_name(o), cnt[o]); first = false; }
 		smart_str_appends(&s, "}}");
 	}
+	/* per input: the stage that reads it first (where a caller keeps it: a state such as a key/value cache is then never moved) */
+	smart_str_appends(&s, "],\"inputs\":{");
+	{
+		bool firsti = true;
+		for (uint32_t i = 0; i < p->nsteps; i++) {
+			const sk_step &in_s = p->steps[i];
+			if (in_s.kind != SK_STEP_INPUT || in_s.index < 0 || (size_t)in_s.index >= names.size()) continue;
+			int32_t stage = -1;
+			for (uint32_t q = i + 1; q < p->nsteps && stage < 0; q++) {
+				if (out.step_stage[q] < 0) continue;
+				for (uint32_t j = 0; j < p->steps[q].noperands; j++) if (p->steps[q].operands[j] == (int32_t)i) { stage = out.step_stage[q]; break; }
+			}
+			if (stage < 0) continue;
+			const pl_target *t = out.st[stage].host_take ? pl->host.get() : out.st[stage].dev;
+			smart_str_append_printf(&s, "%s\"%s\":{\"stage\":%d,\"backend\":\"%s\",\"device\":\"%s\"}", firsti ? "" : ",", names[in_s.index].c_str(), stage, t->backend, t->simulated ? t->name : t->device);
+			firsti = false;
+		}
+	}
 	uint64_t runs = pl->runs.load();
-	smart_str_append_printf(&s, "],\"seconds\":%.17g,\"measured_profile\":%s,\"extent\":{\"typical\":%" PRIu64 ",\"max\":%" PRIu64 "},\"handover\":{\"runs\":%" PRIu64 ",\"transfers_per_run\":%.17g,\"bytes_per_run\":%.17g,\"ms_per_run\":%.17g,\"run_ms\":%.17g},\"report\":\"",
+	smart_str_append_printf(&s, "},\"seconds\":%.17g,\"measured_profile\":%s,\"extent\":{\"typical\":%" PRIu64 ",\"max\":%" PRIu64 "},\"handover\":{\"runs\":%" PRIu64 ",\"transfers_per_run\":%.17g,\"bytes_per_run\":%.17g,\"ms_per_run\":%.17g,\"run_ms\":%.17g,\"host_device_bytes_per_run\":%.17g},\"report\":\"",
 		out.time_s, out.measured ? "true" : "false", out.E_typ, out.E_max, runs, runs ? (double)pl->moves.load() / runs : 0.0, runs ? (double)pl->moved_bytes.load() / runs : 0.0,
-		runs ? (double)pl->move_ns.load() / runs / 1e6 : 0.0, runs ? (double)pl->run_ns.load() / runs / 1e6 : 0.0);
+		runs ? (double)pl->move_ns.load() / runs / 1e6 : 0.0, runs ? (double)pl->run_ns.load() / runs / 1e6 : 0.0, runs ? (double)pl->hd_bytes.load() / runs : 0.0);
 	for (const char *c = rep.s ? ZSTR_VAL(rep.s) : ""; *c; c++) {
 		if (*c == '"' || *c == '\\') { smart_str_appendc(&s, '\\'); smart_str_appendc(&s, *c); }
 		else if (*c == '\n') smart_str_appends(&s, "\\n");
