@@ -214,7 +214,6 @@ ZEND_FUNCTION(Skein_onnx_save)
 {
 	zval *graph;
 	zend_string *path;
-	skein_onnxruntime_save_fn save;
 	sk_graph *g;
 
 	ZEND_PARSE_PARAMETERS_START(2, 2)
@@ -222,8 +221,7 @@ ZEND_FUNCTION(Skein_onnx_save)
 		Z_PARAM_PATH_STR(path)
 	ZEND_PARSE_PARAMETERS_END();
 	if (!(g = ps_graph_handle(Z_OBJ_P(graph)))) { zend_throw_error(NULL, "This Graph was not constructed"); RETURN_THROWS(); }
-	if (!(save = (skein_onnxruntime_save_fn)plugin_fn("skein_onnxruntime_save", true))) RETURN_THROWS();
-	if (save(g, ZSTR_VAL(path)) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	if (sk_onnx_save(g, ZSTR_VAL(path)) != SK_OK) { ps_throw(); RETURN_THROWS(); }
 }
 
 ZEND_FUNCTION(Skein_onnx_copy_into)

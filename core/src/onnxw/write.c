@@ -4,9 +4,9 @@
  * negative numbers, NaN in maximum, narrow integers that wrap), the model is built from several operators. Integer arithmetic runs in Int64 and
  * is cast back (which wraps, like the reference backend), floats in Float32 (Float64 stays) and are cast back. Dtypes that ONNX Runtime has no
  * kernels for (Float8, packed formats, complex) and a few operations (shifts, integer pow, UInt64 arithmetic) are not translated:
- * bo_step_supported() says so and the graph layer falls back to the reference backend. */
-#define BO_EXT_MIN (1u << 20)
-#include "bo.h"
+ * ow_step_supported() says so and the graph layer falls back to the reference backend. */
+#define OW_EXT_MIN (1u << 20)
+#include "onnxw.h"
 #include <math.h>
 #include <inttypes.h>
 #include <stdarg.h>
@@ -14,7 +14,7 @@
 enum { OT_FLOAT = 1, OT_UINT8 = 2, OT_INT8 = 3, OT_UINT16 = 4, OT_INT16 = 5, OT_INT32 = 6, OT_INT64 = 7, OT_BOOL = 9, OT_FLOAT16 = 10, OT_DOUBLE = 11,
 	OT_UINT32 = 12, OT_UINT64 = 13, OT_BFLOAT16 = 16 };
 
-int bo_onnx_type(int dt)
+int ow_onnx_type(int dt)
 {
 	switch (dt) {
 	case SK_BOOL: return OT_BOOL;
@@ -25,17 +25,17 @@ int bo_onnx_type(int dt)
 	return 0;
 }
 
-int bo_dtype_from_onnx(int t)
+int ow_dtype_from_onnx(int t)
 {
-	for (int dt = 0; dt < SK_DTYPE_COUNT; dt++) if (bo_onnx_type(dt) == t) return dt;
+	for (int dt = 0; dt < SK_DTYPE_COUNT; dt++) if (ow_onnx_type(dt) == t) return dt;
 	return -1;
 }
 
 static bool is_float(int dt) { return dt == SK_FLOAT16 || dt == SK_FLOAT32 || dt == SK_FLOAT64 || dt == SK_BFLOAT16; }
-static bool is_int(int dt) { return bo_onnx_type(dt) && !is_float(dt) && dt != SK_BOOL; }
+static bool is_int(int dt) { return ow_onnx_type(dt) && !is_float(dt) && dt != SK_BOOL; }
 
 /* the dtype that arithmetic on `dt` runs in; -1 where it is not translated */
-static _Thread_local bool g_half_native;   /* set by bo_translate for the duration of a translation */
+static _Thread_local bool g_half_native;   /* set by ow_translate for the duration of a translation */
 
 static int wk(int dt)
 {
@@ -43,7 +43,7 @@ static int wk(int dt)
 	if (dt == SK_FLOAT64) return SK_FLOAT64;
 	if (is_float(dt)) return SK_FLOAT32;
 	if (dt == SK_UINT64) return -1;
-	return bo_onnx_type(dt) ? SK_INT64 : -1;
+	return ow_onnx_type(dt) ? SK_INT64 : -1;
 }
 
 static bool is_packed4(int dt) { return dt == SK_UINT4 || dt == SK_INT4; }
@@ -208,7 +208,7 @@ static const char *tensor_init(T *c, int dt, const int64_t *dims, uint32_t nd, c
 
 	pb_init(&t);
 	for (uint32_t i = 0; i < nd; i++) pb_int(&t, 1, dims[i]);
-	pb_int(&t, 2, bo_onnx_type(dt));
+	pb_int(&t, 2, ow_onnx_type(dt));
 	pb_str(&t, 8, name);
 	pb_bytes(&t, 9, raw, len);
 	pb_msg(&c->inits, 5, &t);
@@ -219,9 +219,9 @@ static const char *tensor_init(T *c, int dt, const int64_t *dims, uint32_t nd, c
 /* the little-endian bytes of one value of dtype dt */
 static size_t scalar_bytes(int dt, int64_t i, double f, uint8_t *buf)
 {
-	if (is_float(dt)) bo_convert(SK_FLOAT64, &f, dt, buf);
-	else bo_convert(SK_INT64, &i, dt, buf);
-	return bo_dt_size(dt);
+	if (is_float(dt)) ow_convert(SK_FLOAT64, &f, dt, buf);
+	else ow_convert(SK_INT64, &i, dt, buf);
+	return ow_dt_size(dt);
 }
 
 static const char *k_scalar(T *c, int dt, int64_t i, double f)
@@ -248,7 +248,7 @@ static V cv(T *c, V v, int to)
 	V r;
 
 	if (v.dt == to) return v;
-	r.name = n1a(c, "Cast", v.name, AI("to", bo_onnx_type(to)));
+	r.name = n1a(c, "Cast", v.name, AI("to", ow_onnx_type(to)));
 	r.dt = to;
 	return r;
 }
@@ -477,8 +477,8 @@ static bool tr_step(T *c, int slot, const sk_step *s)
 }
 
 /* the attribute `key` of a composite (default def) */
-#define cattr_int(s, key, def) bo_attr_int((s), (key), (def))
-#define cattr_dbl(s, key, def) bo_attr_dbl((s), (key), (def))
+#define cattr_int(s, key, def) ow_attr_int((s), (key), (def))
+#define cattr_dbl(s, key, def) ow_attr_dbl((s), (key), (def))
 
 /* a node of another operator domain with several results */
 static void node_domain_n(T *c, const char *op, const char *domain, uint32_t nin, const char *const *in, const A *attrs, uint32_t na, uint32_t nout, const char **outs)
@@ -759,7 +759,7 @@ static bool tr_step_inner(T *c, int slot, const sk_step *s)
 		break;
 	}
 	case SKOP_LESS: case SKOP_EQUAL: {
-		int cdt = bo_promote(OPV(0).dt, OPV(1).dt);
+		int cdt = ow_promote(OPV(0).dt, OPV(1).dt);
 		V x = to_work(c, OPV(0), cdt), y = to_work(c, OPV(1), cdt);
 
 		r.name = n2(c, s->op == SKOP_LESS ? "Less" : "Equal", x.name, y.name);
@@ -791,7 +791,7 @@ static bool tr_step_inner(T *c, int slot, const sk_step *s)
 		if (is_float(x.dt) && is_int(out) && out != SK_INT64) {
 			x = cv(c, x, SK_INT64);
 			if (out != SK_UINT64) {   /* the mask keeps ONNX Runtime from fusing the two casts into one saturating conversion */
-				x = mk(n2(c, "BitwiseAnd", x.name, k_scalar(c, SK_INT64, (int64_t)((1ull << bo_dt_bits(out)) - 1), 0)), SK_INT64);
+				x = mk(n2(c, "BitwiseAnd", x.name, k_scalar(c, SK_INT64, (int64_t)((1ull << ow_dt_bits(out)) - 1), 0)), SK_INT64);
 			}
 		}
 		r = cv(c, x, out);
@@ -846,7 +846,7 @@ static bool tr_step_inner(T *c, int slot, const sk_step *s)
 	case SKOP_FULL: {
 		uint8_t buf[16];
 		size_t n = scalar_bytes(out, s->iv[s->niv - 1], s->fv, buf);
-		A val = { .name = "value", .kind = 5, .tdt = bo_onnx_type(out), .traw = buf, .tlen = n };
+		A val = { .name = "value", .kind = 5, .tdt = ow_onnx_type(out), .traw = buf, .tlen = n };
 		const char *shp = s->niv - 1 == 0 ? k_i64s(c, NULL, 0) : dims_tensor(c, s, 0, s->niv - 1, NULL);
 
 		r.name = node(c, "ConstantOfShape", 1, &shp, &val, 1);
@@ -876,13 +876,13 @@ static bool tr_step_inner(T *c, int slot, const sk_step *s)
 		break;
 	}
 	case SKOP_EXTERNAL: {   /* an ONNX node of the imported model, emitted again as it was */
-		bo_node nodev, *nd = &nodev;
+		ow_node nodev, *nd = &nodev;
 		const char **ins, **outs;
 		bool *used;
 		uint32_t k = 0;
 		pb n;
 
-		if (!bo_node_of(s, nd)) return tr_composite(c, slot, s, s->name, s);   /* a named composite this backend has a kernel for */
+		if (!ow_node_of(s, nd)) return tr_composite(c, slot, s, s->name, s);   /* a named composite this backend has a kernel for */
 		ins = safe_emalloc(nd->nin ? nd->nin : 1, sizeof(char *), 0);
 		outs = safe_emalloc(nd->nout ? nd->nout : 1, sizeof(char *), 0);
 		used = ecalloc(nd->nout ? nd->nout : 1, 1);
@@ -899,7 +899,7 @@ static bool tr_step_inner(T *c, int slot, const sk_step *s)
 			outs[i] = c->extout[slot][i];
 		}
 		pb_init(&n);
-		bo_node_emit(nd, ins, outs, nm(c, "node"), &n);
+		ow_node_emit(nd, ins, outs, nm(c, "node"), &n);
 		pb_msg(&c->nodes, 1, &n);
 		pb_free(&n);
 		if (nd->domain[0]) {
@@ -931,7 +931,7 @@ static bool tr_step_inner(T *c, int slot, const sk_step *s)
 
 /* ---- support check --------------------------------------------------------------------------------------------------- */
 
-bool bo_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen)
+bool ow_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen)
 {
 	const sk_step *s = &p->steps[i];
 	bool arith;
@@ -940,19 +940,19 @@ bool bo_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen
 	if (s->kind != SK_STEP_OP) {
 		for (int a = 0; a < s->ndim; a++) if (s->dims[a] == 0) NO("a tensor with a zero-length dimension (the reference backend defines those)");
 		if (s->kind == SK_STEP_PARAM && (s->dtype == SK_UINT4 || s->dtype == SK_INT4)) return true;   /* a 4-bit weight: only matmul_nbits can use it (checked when translating) */
-		if (!bo_onnx_type(s->dtype)) NO("input of dtype %s has no ONNX Runtime kernels", bo_dt_name(s->dtype));
+		if (!ow_onnx_type(s->dtype)) NO("input of dtype %s has no ONNX Runtime kernels", ow_dt_name(s->dtype));
 		return true;
 	}
 	if (s->op == SKOP_EXTERNAL) {
-		bo_node nd;
+		ow_node nd;
 		const char *cn = s->name;
 		const sk_step *ca = s;
 		bool listed = false;
 
 		for (uint32_t b = 0; b < s->nbackends; b++) if (!strcmp(s->backends[b], "onnxruntime")) listed = true;
 		if (!listed) NO("'%s' is an external node for other backends", s->name);
-		if (bo_node_of(s, &nd)) return true;
-		if (bo_attr(s, "onnx_model")) return true;   /* a loaded model: a segment of its own */
+		if (ow_node_of(s, &nd)) return true;
+		if (ow_attr(s, "onnx_model")) return true;   /* a loaded model: a segment of its own */
 		if (!strcmp(cn, "matmul_nbits")) {
 			if (s->noperands == 4 && cattr_int(ca, "block_size", 32) && (cattr_int(ca, "K", 0) / cattr_int(ca, "block_size", 32)) % 2) NO("matmul_nbits with zero points needs an even number of blocks");
 			return true;
@@ -961,23 +961,23 @@ bool bo_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen
 			const sk_step *qs = &p->steps[s->operands[0]];
 
 			if (s->noperands != 6 || qs->ndim != 3 || qs->dims[0] < 1) NO("attention_kv needs static shapes");
-			if (qs->dtype != SK_FLOAT16 && qs->dtype != SK_FLOAT32 && qs->dtype != SK_BFLOAT16) NO("attention_kv in %s (GroupQueryAttention takes Float16, BFloat16 or Float32)", bo_dt_name(qs->dtype));
+			if (qs->dtype != SK_FLOAT16 && qs->dtype != SK_FLOAT32 && qs->dtype != SK_BFLOAT16) NO("attention_kv in %s (GroupQueryAttention takes Float16, BFloat16 or Float32)", ow_dt_name(qs->dtype));
 			return true;
 		}
 		NO("the composite '%s' has no kernel in ONNX Runtime", cn);
 	}
-	if (s->op == SKOP_EXTERNAL_OUTPUT) return bo_onnx_type(s->dtype) != 0 || (snprintf(why, whylen, "model output of dtype %d", s->dtype), false);
+	if (s->op == SKOP_EXTERNAL_OUTPUT) return ow_onnx_type(s->dtype) != 0 || (snprintf(why, whylen, "model output of dtype %d", s->dtype), false);
 	if (s->op == SKOP_CONSTANT) {
 		if (s->dtype < 0) NO("a scalar whose dtype is not known yet");
-		if (!bo_onnx_type(s->dtype)) NO("scalar of dtype %s", bo_dt_name(s->dtype));
+		if (!ow_onnx_type(s->dtype)) NO("scalar of dtype %s", ow_dt_name(s->dtype));
 		return true;
 	}
-	if (!bo_onnx_type(s->dtype)) NO("%s of dtype %s has no ONNX Runtime kernels", "an operation", bo_dt_name(s->dtype));
+	if (!ow_onnx_type(s->dtype)) NO("%s of dtype %s has no ONNX Runtime kernels", "an operation", ow_dt_name(s->dtype));
 	for (int a = 0; a < s->ndim; a++) if (s->dims[a] == 0) NO("a tensor with a zero-length dimension (the reference backend defines those)");
 	for (uint32_t j = 0; j < s->noperands; j++) {
 		int dt = p->steps[s->operands[j]].dtype;
 
-		if (!bo_onnx_type(dt)) NO("an operand of dtype %s has no ONNX Runtime kernels", bo_dt_name(dt));
+		if (!ow_onnx_type(dt)) NO("an operand of dtype %s has no ONNX Runtime kernels", ow_dt_name(dt));
 	}
 	arith = true;
 	switch (s->op) {
@@ -990,7 +990,7 @@ bool bo_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen
 	if (s->op == SKOP_BITWISE_LEFT_SHIFT || s->op == SKOP_BITWISE_RIGHT_SHIFT) NO("shifts (ONNX leaves the result for shifts of at least the bit width undefined)");
 	if (s->op == SKOP_ERF && s->dtype == SK_FLOAT64) NO("Erf of Float64 (ONNX Runtime has no double kernel)");
 	if (s->op == SKOP_POW && is_int(s->dtype)) NO("integer pow (a negative exponent must be an error)");
-	if (s->op == SKOP_ARANGE && !bo_onnx_type(s->dtype)) NO("arange of this dtype");
+	if (s->op == SKOP_ARANGE && !ow_onnx_type(s->dtype)) NO("arange of this dtype");
 	if (arith) {
 		for (uint32_t j = 0; j < s->noperands; j++) if (p->steps[s->operands[j]].dtype == SK_UINT64) NO("UInt64 arithmetic");
 		if (s->dtype == SK_UINT64 && s->op != SKOP_SUM && s->op != SKOP_PROD && s->op != SKOP_ARANGE) NO("UInt64 arithmetic");
@@ -1012,7 +1012,7 @@ bool bo_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen
 
 /* ---- a segment -------------------------------------------------------------------------------------------------------- */
 
-void bo_model_free(bo_model *m)
+void ow_model_free(ow_model *m)
 {
 	for (uint32_t i = 0; i < m->next; i++) efree(m->ext[i].name);
 	if (m->ext) efree(m->ext);
@@ -1037,7 +1037,7 @@ static void value_info(pb *out, int field, const char *name, int dt, const sk_st
 
 	pb_init(&vi); pb_init(&ty); pb_init(&tt); pb_init(&sh);
 	pb_str(&vi, 1, name);
-	pb_int(&tt, 1, bo_onnx_type(dt));
+	pb_int(&tt, 1, ow_onnx_type(dt));
 	if (shape_of_step && shape_of_step->ndim >= 0) {
 		for (int i = 0; i < shape_of_step->ndim; i++) {
 			pb dim;
@@ -1057,19 +1057,19 @@ static void value_info(pb *out, int field, const char *name, int dt, const sk_st
 	pb_free(&vi); pb_free(&ty); pb_free(&tt); pb_free(&sh);
 }
 
-static bool bo_translate_inner(const sk_program *p, const bo_job *job, bo_model *out, char *err, size_t errlen);
+static bool ow_translate_inner(const sk_program *p, const ow_job *job, ow_model *out, char *err, size_t errlen);
 
-bool bo_translate(const sk_program *p, const bo_job *job, bo_model *out, char *err, size_t errlen)
+bool ow_translate(const sk_program *p, const ow_job *job, ow_model *out, char *err, size_t errlen)
 {
 	bool r;
 
 	g_half_native = job->half_native;
-	r = bo_translate_inner(p, job, out, err, errlen);
+	r = ow_translate_inner(p, job, out, err, errlen);
 	g_half_native = false;
 	return r;
 }
 
-static bool bo_translate_inner(const sk_program *p, const bo_job *job, bo_model *out, char *err, size_t errlen)
+static bool ow_translate_inner(const sk_program *p, const ow_job *job, ow_model *out, char *err, size_t errlen)
 {
 	T c;
 	bool *defined = ecalloc(p->nsteps ? p->nsteps : 1, 1), *is_in = ecalloc(p->nsteps ? p->nsteps : 1, 1);
@@ -1115,13 +1115,13 @@ static bool bo_translate_inner(const sk_program *p, const bo_job *job, bo_model 
 
 				pb_init(&t);
 				for (int d = 0; d < cnd; d++) pb_int(&t, 1, cdims[d]);
-				pb_int(&t, 2, bo_onnx_type(cdt));
+				pb_int(&t, 2, ow_onnx_type(cdt));
 				pb_str(&t, 8, buf);
-				if (clen >= BO_EXT_MIN && !getenv("SKEIN_ONNXRUNTIME_NO_EXTERNAL")) {
+				if (clen >= OW_EXT_MIN && !getenv("SKEIN_ONNXRUNTIME_NO_EXTERNAL")) {
 					/* a large constant stays where it is: the model says "external data" and the session is given the memory, or (file_mode) the file */
 					const char *kv[3][2] = { { "location", "buffers" }, { "offset", "0" }, { "length", NULL } };
 					char lenbuf[24], offbuf[24], locbuf[24];
-					bo_ext *e;
+					ow_ext *e;
 					bool in_blob = false;
 					uint64_t boff = 0;
 
@@ -1141,7 +1141,7 @@ static bool bo_translate_inner(const sk_program *p, const bo_job *job, bo_model 
 							boff = (out->blob_len + 63) & ~(size_t)63;
 							out->blob_len = boff + clen;
 							in_blob = true;
-							snprintf(locbuf, sizeof locbuf, "data.bin");
+							snprintf(locbuf, sizeof locbuf, "%s", job->blob_name ? job->blob_name : "data.bin");
 							snprintf(offbuf, sizeof offbuf, "%" PRIu64, boff);
 						}
 						kv[0][1] = locbuf;
@@ -1159,7 +1159,7 @@ static bool bo_translate_inner(const sk_program *p, const bo_job *job, bo_model 
 						pb_free(&ent);
 					}
 					pb_int(&t, 14, 1);   /* data_location: EXTERNAL */
-					out->ext = safe_erealloc(out->ext, out->next + 1, sizeof(bo_ext), 0);
+					out->ext = safe_erealloc(out->ext, out->next + 1, sizeof(ow_ext), 0);
 					e = &out->ext[out->next++];
 					memset(e, 0, sizeof *e);
 					e->name = estrdup(buf);
@@ -1261,6 +1261,6 @@ static bool bo_translate_inner(const sk_program *p, const bo_job *job, bo_model 
 	for (uint32_t i = 0; i < p->nsteps; i++) if (c.extout[i]) efree(c.extout[i]);
 	efree(c.extout); efree(c.extn);
 	efree(c.val); efree(defined); efree(is_in);
-	if (!ok) bo_model_free(out);
+	if (!ok) ow_model_free(out);
 	return ok;
 }

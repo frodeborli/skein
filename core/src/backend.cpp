@@ -1,6 +1,7 @@
 /* The backend registry (the built-in reference backend and the plugins, process-wide), plugin loading, the host API, devices and
  * transfers. */
 #include "graph.h"
+#include "onnxw/onnxw.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -45,6 +46,9 @@ void host_log(int level, const char *message)
 }
 sk_status host_fail(sk_status st, const char *message) { return fail(st, "%s", message ? message : ""); }
 sk_status host_fail_detail(sk_status st, const char *message, const char *detail) { return fail_detail(st, message, detail); }
+bool host_onnx_translate(const sk_program *p, const sk_onnx_job *job, sk_onnx_model *out, char *err, size_t errlen) { return ow_translate(p, job, out, err, errlen); }
+void host_onnx_model_free(sk_onnx_model *m) { ow_model_free(m); }
+bool host_onnx_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen) { return ow_step_supported(p, i, why, whylen); }
 
 const char *host_cache_dir()
 {
@@ -108,6 +112,7 @@ void graph_program_release(sk_graph_program *p);
 const sk_host_api host_api = {
 	sizeof(sk_host_api), SKEIN_PLUGIN_ABI_VERSION,
 	complete_from_host, host_fail, host_log, host_cache_dir, graph_program, graph_program_release, host_fail_detail,
+	host_onnx_translate, host_onnx_model_free, host_onnx_step_supported,
 };
 
 void backends_init(const char *const *paths)

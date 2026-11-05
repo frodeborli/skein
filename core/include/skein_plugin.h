@@ -148,6 +148,43 @@ typedef struct sk_completion sk_completion;
  *     only after complete(), whatever cancel() did.
  */
 
+/* ---- the ONNX writer of libskein (host API onnx_*): a program, or a part of it, as an ONNX model ----
+ * With the semantics of the reference backend (several ONNX operators where one differs). External nodes that carry an ONNX node
+ * (attributes onnx_node, onnx_op, onnx_domain, onnx_opset, onnx_present, onnx_noutputs) are written as that node. Used by sk_onnx_save()
+ * and by backends that run ONNX models. */
+typedef struct sk_onnx_consts {
+	/* the value of a captured tensor or scalar of the program (slot = step index): false if the slot is not a constant */
+	bool (*get)(void *ctx, int32_t slot, int *dtype, const int64_t **dims, int *ndim, const void **raw, size_t *len);
+	void *ctx;
+	/* optional: the mapped file a constant's bytes are in (the model then names the file as external data instead of copying) */
+	bool (*origin)(void *ctx, int32_t slot, const char **path, uint64_t *off);
+} sk_onnx_consts;
+
+typedef struct sk_onnx_job {
+	const int32_t *steps; uint32_t n;                 /* the steps to translate, in program order */
+	const int32_t *out_slots; const char *const *out_names; uint32_t nout;
+	const char *const *slot_names;                    /* per step: the name of an input of the model, or NULL */
+	const sk_onnx_consts *consts;                     /* NULL: captured tensors and scalars are inputs of the model */
+	bool half_native;                                 /* Float16/BFloat16 arithmetic in the type itself (else Float32) */
+	bool file_mode;                                   /* large constants that are mapped files become external data that names the file */
+	const char *blob_name;                            /* file_mode: the external data file of the other large constants (NULL: "data.bin") */
+} sk_onnx_job;
+
+typedef struct sk_onnx_ext {                          /* a large constant that is not in the model's bytes */
+	char *name; const void *ptr; size_t len; int dtype; int nd; int64_t dims[SK_MAX_NDIM]; bool in_blob; uint64_t blob_off;
+} sk_onnx_ext;
+
+typedef struct sk_onnx_model {
+	uint8_t *model; size_t model_len;                 /* the ModelProto */
+	uint32_t nin;  int32_t *in_slot;  char **in_name;
+	uint32_t nout; int32_t *out_slot; char **out_name;
+	uint32_t nchk; char **chk_name; const char **chk_msg;   /* Bool outputs of run-time checks: false = the message */
+	uint32_t next; sk_onnx_ext *ext;                 /* large constants given apart (memory, or files with file_mode) */
+	bool file_mode;
+	uint32_t nfiles; char **files;
+	size_t blob_len;
+} sk_onnx_model;
+
 /* The whole program of a graph (every output, in declared order) with its tensors and names: for a plugin's own API (an exporter,
  * an AOT compiler). Valid until graph_program_release(). */
 typedef struct sk_graph_program {
@@ -175,6 +212,10 @@ typedef struct sk_host_api {
 	void (*graph_program_release)(sk_graph_program *p);
 	/* fail() with a structured detail (JSON, see sk_error.detail) */
 	sk_status (*fail_detail)(sk_status status, const char *message, const char *detail);
+	/* the ONNX writer (see sk_onnx_job): false with err filled; onnx_step_supported: can the step be written (why: the reason) */
+	bool (*onnx_translate)(const sk_program *p, const sk_onnx_job *job, sk_onnx_model *out, char *err, size_t errlen);
+	void (*onnx_model_free)(sk_onnx_model *m);
+	bool (*onnx_step_supported)(const sk_program *p, uint32_t step, char *why, size_t whylen);
 } sk_host_api;
 
 /* ---- a backend ---- */

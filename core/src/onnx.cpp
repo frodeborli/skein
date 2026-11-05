@@ -9,6 +9,8 @@
  * in the PHP importer: a Reshape whose target comes from Shape -> Gather -> Concat ends up with static dimensions where they are known. */
 #include "core.h"
 #include "pbr.h"
+#include "onnxw/onnxw.h"
+#include <array>
 
 #include <cinttypes>
 #include <cmath>
@@ -2205,13 +2207,137 @@ SK_API sk_status sk_onnx_load(sk_context *ctx, const char *path, const sk_backen
 	}
 }
 
-/* Saving is the onnxruntime plugin's translation (its build.c): the plugin's skein_onnxruntime_save, when it is loaded. */
+/* ---- saving: the program of a graph through the ONNX writer (onnxw/) ---- */
+
+namespace {
+
+struct SaveConsts {
+	const sk_graph_program *e;
+	std::vector<DLManagedTensorVersioned *> host;     /* per slot: a host copy of a captured tensor that is not contiguous host memory */
+	std::vector<std::array<uint8_t, 16>> sb;          /* per slot: the bytes of a scalar */
+	int64_t dims[SK_MAX_NDIM];
+	~SaveConsts() { for (DLManagedTensorVersioned *t : host) if (t && t->deleter) t->deleter(t); }
+};
+
+bool save_const_get(void *ctx, int32_t slot, int *dt, const int64_t **dims, int *ndim, const void **raw, size_t *len)
+{
+	SaveConsts *sc = (SaveConsts *)ctx;
+	const sk_step *s = &sc->e->program->steps[slot];
+
+	if (s->kind == SK_STEP_PARAM) {
+		const DLManagedTensorVersioned *t = sc->e->params[s->index];
+		int64_t count = 1, acc = 1;
+		bool contiguous = true;
+
+		for (int i = t->dl_tensor.ndim - 1; i >= 0; i--) {
+			int64_t st = t->dl_tensor.strides ? t->dl_tensor.strides[i] : acc;
+			if (t->dl_tensor.shape[i] > 1 && st != acc) contiguous = false;
+			acc *= t->dl_tensor.shape[i] ? t->dl_tensor.shape[i] : 1;
+			count *= t->dl_tensor.shape[i];
+		}
+		if (!device_is_host(t->dl_tensor.device) || !contiguous) {   /* a contiguous host copy, made once */
+			if (!sc->host[slot]) {
+				DLManagedTensorVersioned *h = nullptr;
+				if (device_is_host(t->dl_tensor.device)) {
+					std::vector<int64_t> shape(t->dl_tensor.shape, t->dl_tensor.shape + t->dl_tensor.ndim);
+					ConstTensor *c = const_new(s->dtype, shape);
+					size_t n = (size_t)count * dtype_size(s->dtype);
+					c->own = (uint8_t *)malloc(n ? n : 1);
+					c->m.dl_tensor.data = c->own;
+					if (copy_host(&c->m, t, "a captured tensor") != SK_OK) { const_deleter(&c->m); return false; }
+					h = &c->m;
+				} else if (sk_transfer(nullptr, t, "cpu", &h) != SK_OK) return false;
+				sc->host[slot] = h;
+			}
+			t = sc->host[slot];
+		}
+		for (int i = 0; i < s->ndim; i++) sc->dims[i] = s->dims[i];
+		*dt = s->dtype; *dims = sc->dims; *ndim = s->ndim;
+		*raw = (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset;
+		*len = (size_t)count * dtype_size(s->dtype);
+		return true;
+	}
+	if (s->kind == SK_STEP_OP && s->op == SKOP_CONSTANT) {
+		const sk_scalar *v = &sc->e->scalars[s->index];
+		if (float_dtype(s->dtype)) sk_convert(SK_FLOAT64, &v->d, 1, (sk_dtype)s->dtype, sc->sb[slot].data(), 1, 1);
+		else sk_convert(SK_INT64, &v->i, 1, (sk_dtype)s->dtype, sc->sb[slot].data(), 1, 1);
+		*dt = s->dtype; *dims = nullptr; *ndim = 0; *raw = sc->sb[slot].data();
+		*len = dtype_size(s->dtype);
+		return true;
+	}
+	return false;
+}
+
+} // namespace
+
 SK_API sk_status sk_onnx_save(const sk_graph *g, const char *path)
 {
-	void *f = nullptr;
+	sk_graph_program e;
+	char why[200], err[300];
+	sk_status st = SK_OK;
 
 	if (!g || !path) return fail(SK_E_INVALID_ARGUMENT, "sk_onnx_save(): NULL argument");
-	if (sk_plugin_symbol(nullptr, "onnxruntime", "skein_onnxruntime_save", &f) != SK_OK || !f)
-		return fail(SK_E_UNSUPPORTED, "Saving ONNX needs the onnxruntime plugin (libskein-backend-onnxruntime.so), whose translation writes the model");
-	return ((sk_status (*)(const sk_graph *, const char *))f)(g, path);
+	if ((st = graph_program(g, &e)) != SK_OK) return st;
+	const sk_program *p = e.program;
+	std::vector<int32_t> steps;
+	std::vector<const char *> slot_names(p->nsteps ? p->nsteps : 1, nullptr);
+	SaveConsts sc;
+	sc.e = &e;
+	sc.host.assign(p->nsteps ? p->nsteps : 1, nullptr);
+	sc.sb.resize(p->nsteps ? p->nsteps : 1);
+	for (uint32_t i = 0; i < p->nsteps && st == SK_OK; i++) {
+		const sk_step *s = &p->steps[i];
+		if (s->kind != SK_STEP_OP || s->op == SKOP_CONSTANT) continue;
+		if ((s->op == SKOP_EXTERNAL && ow_attr(s, "onnx_model")) || (s->op == SKOP_EXTERNAL_OUTPUT && ow_attr(&p->steps[s->operands[0]], "onnx_model")))
+			st = fail(SK_E_BACKEND, "save(): graphs that contain a whole loaded ONNX model (load() with import false) are not supported");
+		else if (!ow_step_supported(p, i, why, sizeof why)) st = fail(SK_E_BACKEND, "save(): cannot be written as ONNX: %s", why);
+		steps.push_back((int32_t)i);
+	}
+	for (uint32_t i = 0; i < e.ninputs && st == SK_OK; i++) {
+		if (e.input_names[i][0] == '_') st = fail(SK_E_VALUE, "save(): the input name '%s' starts with an underscore, which is reserved", e.input_names[i]);
+		else if (!ow_onnx_type(p->steps[e.input_steps[i]].dtype)) st = fail(SK_E_VALUE, "save(): input '%s' has a dtype ONNX cannot represent", e.input_names[i]);
+		else slot_names[e.input_steps[i]] = e.input_names[i];
+	}
+	for (uint32_t i = 0; i < e.noutputs && st == SK_OK; i++) {
+		for (uint32_t j = 0; j < e.ninputs && st == SK_OK; j++)
+			if (!strcmp(e.output_names[i], e.input_names[j])) st = fail(SK_E_VALUE, "save(): the output '%s' has the name of an input; a model cannot have both", e.output_names[i]);
+		if (st != SK_OK) break;
+		if (e.output_names[i][0] == '_') st = fail(SK_E_VALUE, "save(): the output name '%s' starts with an underscore, which is reserved", e.output_names[i]);
+		else if (!ow_onnx_type(p->steps[e.output_steps[i]].dtype)) st = fail(SK_E_VALUE, "save(): output '%s' has a dtype ONNX cannot represent", e.output_names[i]);
+	}
+	if (st == SK_OK) {
+		sk_onnx_consts consts = { save_const_get, &sc, nullptr };
+		/* large constants go to <model>.data next to the model (a ModelProto is limited to 2 GB) */
+		std::string blob = std::string(path) + ".data", blob_name = blob.substr(blob.rfind('/') == std::string::npos ? 0 : blob.rfind('/') + 1);
+		sk_onnx_job job = { steps.data(), (uint32_t)steps.size(), e.output_steps, e.output_names, e.noutputs, slot_names.data(), &consts, false, true, blob_name.c_str() };
+		sk_onnx_model m;
+		clear_error();
+		if (!ow_translate(p, &job, &m, err, sizeof err)) st = last_status() != SK_OK ? last_status() : fail(SK_E_BACKEND, "save(): cannot be written as ONNX: %s", err);
+		else {
+			FILE *f = fopen(path, "wb");
+			if (!f) st = fail(SK_E_IO, "save(): cannot open '%s' for writing", path);
+			else {
+				if (fwrite(m.model, 1, m.model_len, f) != m.model_len) st = fail(SK_E_IO, "save(): could not write %s", path);
+				if (fclose(f) != 0 && st == SK_OK) st = fail(SK_E_IO, "save(): could not write %s", path);
+			}
+			if (st == SK_OK && m.blob_len) {
+				FILE *b = fopen(blob.c_str(), "wb");
+				bool ok = b != nullptr;
+				uint64_t at = 0;
+				static const char zeros[64] = { 0 };
+
+				for (uint32_t i = 0; ok && i < m.next; i++) {
+					if (!m.ext[i].in_blob) continue;
+					while (ok && at < m.ext[i].blob_off) { size_t k = (size_t)std::min<uint64_t>(sizeof zeros, m.ext[i].blob_off - at); ok = fwrite(zeros, 1, k, b) == k; at += k; }
+					ok = ok && fwrite(m.ext[i].ptr, 1, m.ext[i].len, b) == m.ext[i].len;
+					at += m.ext[i].len;
+				}
+				if (b && fclose(b) != 0) ok = false;
+				if (!ok) st = fail(SK_E_IO, "save(): could not write %s", blob.c_str());
+			} else if (st == SK_OK) unlink(blob.c_str());   /* none: no stale data file from an earlier save */
+			ow_model_free(&m);
+		}
+	}
+	graph_program_release(&e);
+	return st;
 }

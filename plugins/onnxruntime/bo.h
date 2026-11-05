@@ -11,7 +11,6 @@
 #include <string.h>
 #include "skein_plugin.h"
 #include "onnxruntime/onnxruntime_c_api.h"
-#include "pb.h"
 
 /* the allocator of the code this was ported from: plain malloc here */
 #define emalloc(n) malloc(n)
@@ -74,39 +73,18 @@ struct bo_ext;
 OrtSession *bo_session_create(const bo_session_opts *o, const void *model_data, size_t model_len, const char *model_path);
 OrtSession *bo_session_create_ext(const bo_session_opts *o, const void *model_data, size_t model_len, const char *model_path, const void *model);
 
-/* ---- build.c: the translation of a program to an ONNX model ---- */
-
-typedef struct {
-	uint8_t *model; size_t model_len;
-	uint32_t nin;  int32_t *in_slot;  char **in_name;
-	uint32_t nout; int32_t *out_slot; char **out_name;
-	uint32_t nchk; char **chk_name; const char **chk_msg;
-	uint32_t next; struct bo_ext *ext;
-	bool file_mode;
-	uint32_t nfiles; char **files;
-	size_t blob_len;
-} bo_model;
-typedef struct bo_ext { char *name; const void *ptr; size_t len; int dtype; int nd; int64_t dims[SK_MAX_NDIM]; bool in_blob; uint64_t blob_off; } bo_ext;
-void bo_model_free(bo_model *m);
-typedef struct {
-	bool (*get)(void *ctx, int32_t slot, int *dtype, const int64_t **dims, int *ndim, const void **raw, size_t *len);
-	void *ctx;
-	bool (*origin)(void *ctx, int32_t slot, const char **path, uint64_t *off);
-} bo_consts;
-typedef struct {
-	const int32_t *steps; uint32_t n;
-	const int32_t *out_slots; const char *const *out_names; uint32_t nout;
-	const char *const *slot_names;
-	const bo_consts *consts;
-	bool half_native;
-	bool file_mode;
-} bo_job;
-bool bo_translate(const sk_program *p, const bo_job *job, bo_model *out, char *err, size_t errlen);
-bool bo_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen);
-int bo_onnx_type(int dtype);
+/* ---- the ONNX translation: libskein's writer, through the host API ---- */
+typedef sk_onnx_model bo_model;
+typedef sk_onnx_ext bo_ext;
+typedef sk_onnx_consts bo_consts;
+typedef sk_onnx_job bo_job;
+#define bo_translate(p, job, out, err, errlen) bo_host->onnx_translate((p), (job), (out), (err), (errlen))
+#define bo_model_free(m) bo_host->onnx_model_free(m)
+#define bo_step_supported(p, i, why, whylen) bo_host->onnx_step_supported((p), (i), (why), (whylen))
+int bo_onnx_type(int dtype);              /* ONNX Runtime's element type of a dtype, 0 if none */
 int bo_dtype_from_onnx(int onnx_type);
 
-/* ---- node.c: ONNX operators carried by external nodes (attributes onnx_node, onnx_op, onnx_domain, onnx_opset, onnx_present, onnx_noutputs) ---- */
+/* ---- node.c: element types, and ONNX operators carried by external nodes (attributes onnx_node, onnx_op, onnx_domain, onnx_opset, onnx_present, onnx_noutputs) ---- */
 typedef struct {
 	const uint8_t *raw; size_t rawlen;
 	const char *op, *domain;
@@ -116,7 +94,6 @@ typedef struct {
 	uint32_t nout;
 } bo_node;
 bool bo_node_of(const sk_step *s, bo_node *out);     /* false if the step is not an ONNX operator */
-void bo_node_emit(const bo_node *n, const char *const *ins, const char *const *outs, const char *name, pb *out);
 const sk_attr *bo_attr(const sk_step *s, const char *name);
 int64_t bo_attr_int(const sk_step *s, const char *name, int64_t def);
 double bo_attr_dbl(const sk_step *s, const char *name, double def);

@@ -1,6 +1,6 @@
 /* A minimal protobuf writer: enough for the ONNX ModelProto. */
-#ifndef BO_PB_H
-#define BO_PB_H
+#ifndef OW_PB_H
+#define OW_PB_H
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
@@ -14,7 +14,7 @@ static inline void pb_reserve(pb *b, size_t more)
 	if (b->n + more > b->cap) {
 		b->cap = b->cap ? b->cap * 2 : 256;
 		while (b->cap < b->n + more) b->cap *= 2;
-		b->p = realloc(b->p, b->cap);
+		b->p = (uint8_t *)realloc(b->p, b->cap);
 	}
 }
 static inline void pb_raw(pb *b, const void *d, size_t n) { pb_reserve(b, n); if (n) memcpy(b->p + b->n, d, n); b->n += n; }

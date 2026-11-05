@@ -169,6 +169,8 @@ BackendRec *backend_find(const char *name);
 std::string device_name_of(const DLDevice &d);   /* "cpu" for host memory */
 bool device_is_host(const DLDevice &d);
 extern const sk_host_api host_api;
+sk_status graph_program(const sk_graph *g, sk_graph_program *out);   /* the whole program of a graph (host API graph_program) */
+void graph_program_release(sk_graph_program *p);
 extern const sk_backend reference_backend;
 
 /* ---- copies between tensors (graph.cpp) ---- */

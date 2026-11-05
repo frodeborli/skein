@@ -23,8 +23,8 @@ function load(string $path, array $providers = ['cpu'], array $options = []): \S
 
 /**
  * Writes the program of a graph as an ONNX model (opset 21): inputs and outputs keep their names (not starting with _, no output named like an input),
- * captured tensors and scalars become initializers, composites and opaque nodes are written as the operators they were. Needs the ONNX Runtime
- * library (the translation is the backend's).
+ * captured tensors and scalars become initializers, composites and opaque nodes are written as the operators they were. libskein's writer:
+ * no ONNX Runtime library is needed.
  */
 function save(\Skein\Graph $graph, string $path): void {}
 

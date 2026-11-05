@@ -1,8 +1,6 @@
-/* ONNX operators as external nodes: an operator the primitives cannot express (opaque), or one that is better kept whole, such as
- * com.microsoft.GroupQueryAttention (a composite: the importer gives it a decomposition into primitives for the other backends). The node's
- * attributes carry the NodeProto of the original model (onnx_node) and what is needed to emit it again inside one session. */
+/* ONNX element types, and ONNX operators as external nodes (the attributes onnx_node, onnx_op, ... that the importer gives them): what the
+ * backend reads of them. Writing them into a model is libskein's writer (core/src/onnxw). */
 #include "bo.h"
-#include "pbr.h"
 
 const sk_attr *bo_attr(const sk_step *s, const char *name)
 {
@@ -54,21 +52,20 @@ bool bo_node_of(const sk_step *s, bo_node *n)
 	return true;
 }
 
-/* the NodeProto again, with the names of its operands and results replaced: ins[i] for the slots that have an operand ("" otherwise), outs[k] ("" for a result nobody uses) */
-void bo_node_emit(const bo_node *n, const char *const *ins, const char *const *outs, const char *name, pb *out)
+/* ONNX element types (TensorProto.DataType) */
+int bo_onnx_type(int dt)
 {
-	pbr r = { n->raw, n->raw + n->rawlen, false };
-	uint32_t field, wire;
-
-	for (uint32_t i = 0; i < n->nin; i++) pb_str(out, 1, ins[i]);
-	for (uint32_t k = 0; k < n->nout; k++) pb_str(out, 2, outs[k]);
-	pb_str(out, 3, name);
-	while (true) {
-		const uint8_t *start = r.p;
-
-		if (!pbr_field(&r, &field, &wire)) break;
-		if (!pbr_skip(&r, wire)) break;
-		if (field == 1 || field == 2 || field == 3) continue;
-		pb_raw(out, start, (size_t)(r.p - start));
+	switch (dt) {
+	case SK_BOOL: return 9;
+	case SK_INT8: return 3; case SK_INT16: return 5; case SK_INT32: return 6; case SK_INT64: return 7;
+	case SK_UINT8: return 2; case SK_UINT16: return 4; case SK_UINT32: return 12; case SK_UINT64: return 13;
+	case SK_FLOAT16: return 10; case SK_FLOAT32: return 1; case SK_FLOAT64: return 11; case SK_BFLOAT16: return 16;
 	}
+	return 0;
+}
+
+int bo_dtype_from_onnx(int t)
+{
+	for (int dt = 0; dt < SK_DTYPE_COUNT; dt++) if (bo_onnx_type(dt) == t) return dt;
+	return -1;
 }
