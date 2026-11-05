@@ -594,6 +594,7 @@ static variant *get_variant(plan *pl, seg *sg, ir_dev *d)
 		v->own_hm = true;
 		v->vmfb = b.vmfb;
 		v->keep_vmfb = !reused;
+		if (!reused) ir_dev_keep(d, b.vmfb);   /* IREE keeps pointers into a loaded module: its bytes live as long as the device */
 		b.vmfb = NULL;
 		v->narg = v->hm.narg;
 		v->arg_slot = v->hm.arg_slot;
@@ -634,7 +635,10 @@ static void host_region(const DLManagedTensorVersioned *t, uint8_t **data, size_
 }
 
 /* the buffer view of a tensor on `d`; NULL after the error. keep: the tensor cannot change while the plan lives, its device copy is kept in *keep */
-static iree_hal_buffer_view_t *arg_view(ir_dev *d, const DLManagedTensorVersioned *t, iree_hal_buffer_view_t **keep, uint32_t argno)
+typedef struct { const uint8_t *p; size_t n; } region;
+typedef struct { region r[64]; uint32_t n; bool overflow; } regions;
+
+static iree_hal_buffer_view_t *arg_view(ir_dev *d, const DLManagedTensorVersioned *t, iree_hal_buffer_view_t **keep, uint32_t argno, regions *imported)
 {
 	char err[400];
 	iree_hal_buffer_view_t *v;
@@ -674,6 +678,9 @@ static iree_hal_buffer_view_t *arg_view(ir_dev *d, const DLManagedTensorVersione
 		v = ir_view_host(d, data, len, dt, t->dl_tensor.ndim, t->dl_tensor.shape, tmp ? free_cb : NULL, tmp, err, sizeof err);
 		if (!v) { ir_fail(SK_E_DEVICE, "Argument %u: %s", argno, err); return NULL; }
 		if (constant && (d->kind != IR_CPU || tmp)) { iree_hal_buffer_view_retain(v); *keep = v; }   /* an upload or an aligned copy: once */
+		if (d->kind == IR_CPU && !tmp && len) {   /* the caller's memory, imported: a result may be that memory (a reshape), which the caller may free */
+			if (imported->n < 64) imported->r[imported->n++] = (region){ data, len }; else imported->overflow = true;
+		}
 	}
 	return v;
 }
@@ -720,6 +727,7 @@ typedef struct {
 	bool failed;
 	sk_status err_st;
 	const char *check_msg;             /* the first check that failed */
+	regions imported;                  /* host memory of the caller that the CPU device uses in place */
 	ir_dev *cur_dev;                   /* the device of the segment being prepared or run (the one a failure belongs to) */
 	int64_t t_call_ns;
 	int64_t t_move_ns, moved_bytes; uint32_t nmoves;   /* transfers between devices (a pipeline's hand-overs) */
@@ -810,8 +818,8 @@ static bool prepare(rctx *rc)
 			int32_t slot = es ? es->operands[i] : v->arg_slot[i];
 			const sk_step *s = &p->steps[slot];
 
-			if (s->kind == SK_STEP_PARAM) rc->pre[si][i] = arg_view(d, rc->params[s->index], &v->pview[i], i);
-			else if (s->kind == SK_STEP_INPUT) rc->pre[si][i] = arg_view(d, rc->inputs[s->index], NULL, i);
+			if (s->kind == SK_STEP_PARAM) rc->pre[si][i] = arg_view(d, rc->params[s->index], &v->pview[i], i, &rc->imported);
+			else if (s->kind == SK_STEP_INPUT) rc->pre[si][i] = arg_view(d, rc->inputs[s->index], NULL, i, &rc->imported);
 			else if (s->kind == SK_STEP_OP && s->op == SKOP_CONSTANT) rc->pre[si][i] = scalar_view(d, s, &rc->scalars[s->index], i, v);
 			else continue;   /* a value of an earlier segment */
 			if (!rc->pre[si][i]) return false;
@@ -1015,6 +1023,18 @@ static sk_status copy_view_into(DLManagedTensorVersioned *dst, iree_hal_buffer_v
 	return st;
 }
 
+static bool overlaps(const regions *im, const DLManagedTensorVersioned *t)
+{
+	const uint8_t *p = (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset;
+	int64_t count;
+	size_t n;
+
+	ir_contiguous(t, &count);
+	n = (size_t)count * ir_dt_size(ir_dtype_of(t));
+	for (uint32_t i = 0; i < im->n; i++) if (p < im->r[i].p + im->r[i].n && im->r[i].p < p + n) return true;
+	return false;
+}
+
 /* the program's results: new tensors in the empty slots, copies into the given destinations */
 static sk_status rc_outputs(rctx *rc, DLManagedTensorVersioned **outputs)
 {
@@ -1030,7 +1050,16 @@ static sk_status rc_outputs(rctx *rc, DLManagedTensorVersioned **outputs)
 		else {
 			iree_hal_buffer_view_retain(v->view);
 			outputs[k] = ir_tensor_from_view(v->dev, v->view);
-			if (!outputs[k]) st = last_st(); else made |= k < 32 ? 1u << k : 0;
+			if (!outputs[k]) st = last_st();
+			else {
+				made |= k < 32 ? 1u << k : 0;
+				if (ir_is_host(outputs[k]) && (rc->imported.overflow || overlaps(&rc->imported, outputs[k]))) {   /* a result in the caller's memory: a copy of its own */
+					DLManagedTensorVersioned *c = ir_host_copy(outputs[k]);
+
+					outputs[k]->deleter(outputs[k]);
+					outputs[k] = c;
+				}
+			}
 		}
 		if (st != SK_OK) {   /* what was made for this run is released; the slots stay empty */
 			for (uint32_t j = 0; j < k && j < 32; j++) if (made >> j & 1) { outputs[j]->deleter(outputs[j]); outputs[j] = NULL; }

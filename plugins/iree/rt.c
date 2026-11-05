@@ -553,6 +553,14 @@ ir_session *ir_session_new(ir_dev *d, const uint8_t *vmfb, size_t len, const cha
 
 void ir_session_free(ir_session *s) { free(s); }
 
+void ir_dev_keep(ir_dev *d, void *bytes)
+{
+	pthread_mutex_lock(&d->lock);
+	d->keep = realloc(d->keep, (d->nkeep + 1) * sizeof(void *));
+	d->keep[d->nkeep++] = bytes;
+	pthread_mutex_unlock(&d->lock);
+}
+
 bool ir_call(ir_session *s, iree_hal_buffer_view_t **in, uint32_t nin, iree_hal_buffer_view_t **out, uint32_t nout, char *err, size_t errlen)
 {
 	iree_runtime_call_t call;
@@ -589,6 +597,9 @@ void ir_shutdown(void)
 		if (devs[i].driver) iree_hal_driver_release(devs[i].driver);   /* one reference per device */
 		devs[i].driver = NULL;
 		for (uint32_t m = 0; m < devs[i].nmods; m++) free(devs[i].mods[m]);
+		for (uint32_t m = 0; m < devs[i].nkeep; m++) free(devs[i].keep[m]);
+		free(devs[i].keep);
+		devs[i].keep = NULL; devs[i].nkeep = 0;
 		free(devs[i].mods);
 		devs[i].mods = NULL; devs[i].nmods = 0;
 	}

@@ -2,20 +2,21 @@
 # usage: tools/asan.sh [build dir] [test dir]   - builds everything with AddressSanitizer/UBSan (libskein, plugins, ext-buffers, php-skein, the
 # test extension) and runs the phpt suite with libasan preloaded into an uninstrumented PHP (USE_ZEND_ALLOC=0: every allocation is a malloc,
 # so LeakSanitizer sees it). Reports go to <build dir>/asan/; any report that names skein code fails. Also runs the C smoke test.
+# RUNNER=run-phpt-iree.sh or run-phpt-onnx.sh runs that plugin's suite instead of the core one (CMAKE_ARGS selects the plugins to build).
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd)
 b=${1:-/home-lvm/frode/skein-asan}
 t=${2:-$here/bindings/php/tests}
 CMAKE_ARGS="-DSKEIN_ASAN=ON -DCMAKE_BUILD_TYPE=Debug $CMAKE_ARGS" EXTRA_CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" "$here/tools/build.sh" "$b" >/dev/null
 rm -rf "$b/asan" && mkdir -p "$b/asan"
-export ASAN_OPTIONS="detect_leaks=1:log_path=$b/asan/report:halt_on_error=0:detect_odr_violation=0"
+export ASAN_OPTIONS="detect_leaks=1:log_path=$b/asan/report:halt_on_error=0:detect_odr_violation=0:protect_shadow_gap=0"   # protect_shadow_gap=0: the CUDA driver maps memory where the shadow gap would be
 export UBSAN_OPTIONS="print_stacktrace=1:log_path=$b/asan/ubsan"
 export LSAN_OPTIONS="suppressions=$here/tools/lsan.supp"
 "$b/cmake/tests/core_smoke"
 export USE_ZEND_ALLOC=0 ZEND_DONT_UNLOAD_MODULES=1
 export LD_PRELOAD="$(gcc -print-file-name=libasan.so) $(gcc -print-file-name=libubsan.so)"
 status=0
-"$here/tools/run-phpt.sh" /usr/bin/php "$b" "$t" || status=1
+if [ -n "$RUNNER" ]; then "$here/tools/$RUNNER" /usr/bin/php "$b" || status=1; else "$here/tools/run-phpt.sh" /usr/bin/php "$b" "$t" || status=1; fi
 unset LD_PRELOAD
 n=$(cat "$b"/asan/* 2>/dev/null | grep -cE "skein|libskein|ps_|sk_" || true)
 echo "sanitizer reports: $(ls "$b/asan" | wc -l) files, $n lines naming skein code"

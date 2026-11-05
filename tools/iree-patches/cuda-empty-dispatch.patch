@@ -1,0 +1,18 @@
+diff --git a/runtime/src/iree/hal/drivers/cuda/stream_command_buffer.c b/runtime/src/iree/hal/drivers/cuda/stream_command_buffer.c
+index 3d7bc32..3a63105 100644
+--- a/runtime/src/iree/hal/drivers/cuda/stream_command_buffer.c
++++ b/runtime/src/iree/hal/drivers/cuda/stream_command_buffer.c
+@@ -586,6 +586,13 @@ static iree_status_t iree_hal_cuda_stream_command_buffer_dispatch(
+         ((const uint32_t*)constants.data)[i];
+   }
+ 
++  // buffers_iree: a dispatch over an empty tensor has no workgroups, and cuLaunchKernel rejects a grid of zero blocks (and poisons the stream):
++  // there is nothing to do.
++  if (!config.workgroup_count[0] || !config.workgroup_count[1] ||
++      !config.workgroup_count[2]) {
++    IREE_TRACE_ZONE_END(z0);
++    return iree_ok_status();
++  }
+   IREE_CUDA_RETURN_AND_END_ZONE_IF_ERROR(
+       z0, command_buffer->cuda_symbols,
+       cuLaunchKernel(kernel_params->function, config.workgroup_count[0],

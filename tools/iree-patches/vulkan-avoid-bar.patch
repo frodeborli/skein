@@ -1,0 +1,24 @@
+--- a/runtime/src/iree/hal/drivers/vulkan/allocator.c	2026-11-04 17:24:08.397250993 +0000
++++ b/runtime/src/iree/hal/drivers/vulkan/allocator.c	2026-11-04 17:24:08.399250994 +0000
+@@ -426,7 +426,7 @@
+     priority += 100;
+   }
+   if (iree_all_bits_set(memory_type, IREE_HAL_MEMORY_TYPE_HOST_VISIBLE)) {
+-    priority += 10;
++    priority -= 10;  // buffers_iree: prefer pure device local over the host visible window (256 MB BAR)
+   }
+   if (iree_all_bits_set(memory_type, IREE_HAL_MEMORY_TYPE_HOST_CACHED)) {
+     priority += 5;
+@@ -886,6 +886,12 @@
+       iree_all_bits_set(memory_type, IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL)) {
+     score += 50;
+   }
++  // buffers_iree: an allocation that does not ask for device local memory (the staging of a transfer) stays out of it: the device local, host visible window
++  // of a GPU without resizable BAR is 256 MB, and it is exhausted by a few staging rings.
++  if (!iree_all_bits_set(params->type, IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL) &&
++      iree_all_bits_set(memory_type, IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL)) {
++    score -= 200;
++  }
+   return score;
+ }
+ 

@@ -17,7 +17,7 @@ static inline void pb_reserve(pb *b, size_t more)
 		b->p = realloc(b->p, b->cap);
 	}
 }
-static inline void pb_raw(pb *b, const void *d, size_t n) { pb_reserve(b, n); memcpy(b->p + b->n, d, n); b->n += n; }
+static inline void pb_raw(pb *b, const void *d, size_t n) { pb_reserve(b, n); if (n) memcpy(b->p + b->n, d, n); b->n += n; }
 static inline void pb_varint(pb *b, uint64_t v)
 {
 	pb_reserve(b, 10);

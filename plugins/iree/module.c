@@ -208,6 +208,7 @@ SK_API sk_status skein_iree_load(sk_context *ctx, const char *path, sk_graph **o
 	sk_dtype dts[64];
 	int32_t nds[64];
 	const int64_t *dims[64];
+	int64_t odims[64][SK_MAX_NDIM];   /* aligned copies: the file's records are packed */
 	char names[64][65];
 	sk_named_expr named[64];
 	sk_attr attrs[2];
@@ -230,17 +231,16 @@ SK_API sk_status skein_iree_load(sk_context *ctx, const char *path, sk_graph **o
 			char nm[65];
 
 			snprintf(nm, sizeof nm, "%.64s", a->name);
-			for (int k = 0; k < a->nd; k++) { d[k].value = a->dims[k]; d[k].symbol = NULL; d[k].name = NULL; }
+			for (int k = 0; k < a->nd; k++) { int64_t v; memcpy(&v, &a->dims[k], 8); d[k].value = v; d[k].symbol = NULL; d[k].name = NULL; }
 			st = sk_input(ctx, nm, (sk_dtype)a->dtype, a->nd, d, &ops[i]);
 		} else {
 			weight *w = calloc(1, sizeof *w);
 			DLDataType dl;
 			uint64_t need = ir_dt_size(a->dtype);
 
-			for (int k = 0; k < a->nd; k++) need *= (uint64_t)a->dims[k];
+			for (int k = 0; k < a->nd; k++) { int64_t v; memcpy(&v, &a->dims[k], 8); need *= (uint64_t)v; w->shape[k] = v; }
 			if (a->off + need > m->flen) { free(w); st = SK_E_IO; ir_fail(st, "%s is damaged", path); break; }
 			sk_dtype_to_dlpack((sk_dtype)a->dtype, &dl);
-			for (int k = 0; k < a->nd; k++) w->shape[k] = a->dims[k];
 			w->m.version.major = DLPACK_MAJOR_VERSION; w->m.version.minor = DLPACK_MINOR_VERSION;
 			w->m.flags = DLPACK_FLAG_BITMASK_READ_ONLY;
 			w->m.manager_ctx = w; w->m.deleter = weight_deleter;
@@ -255,7 +255,7 @@ SK_API sk_status skein_iree_load(sk_context *ctx, const char *path, sk_graph **o
 		vals[i].kind = SK_VALUE_EXPR;
 		vals[i].u.expr = ops[i];
 	}
-	for (uint32_t k = 0; k < h->nout; k++) { dts[k] = (sk_dtype)outs[k].dtype; nds[k] = outs[k].nd > SK_MAX_NDIM ? SK_MAX_NDIM : outs[k].nd; dims[k] = outs[k].dims; snprintf(names[k], sizeof names[k], "%.64s", outs[k].name); }
+	for (uint32_t k = 0; k < h->nout; k++) { dts[k] = (sk_dtype)outs[k].dtype; nds[k] = outs[k].nd > SK_MAX_NDIM ? SK_MAX_NDIM : outs[k].nd; memcpy(odims[k], outs[k].dims, sizeof odims[k]); dims[k] = odims[k]; snprintf(names[k], sizeof names[k], "%.64s", outs[k].name); }
 	if (st == SK_OK) {
 		memset(attrs, 0, sizeof attrs);
 		attrs[0].name = "iree_module_key"; attrs[0].kind = SK_ATTR_STRING; attrs[0].u.s = m->key;

@@ -122,6 +122,8 @@ struct ir_dev {
 	bool failed;                    /* a device error that IREE cannot recover from (CUDA: an asynchronous error): no more work is sent to it */
 	char **mods;                    /* the names of the modules in the session */
 	uint32_t nmods;
+	void **keep;                    /* the bytes of modules loaded into the session (malloc'd): freed when the device is released */
+	uint32_t nkeep;
 	int fz_checked;                 /* Vulkan: 0 not yet, 1 the driver preserves signed zeros, Inf and NaN for every float width, -1 it does not (warned once) */
 };
 
@@ -140,6 +142,7 @@ void ir_vulkan_check_fz(ir_dev *d);                        /* Vulkan: warns once
 typedef struct ir_session ir_session;
 ir_session *ir_session_new(ir_dev *d, const uint8_t *vmfb, size_t len, const char *modname, bool *reused, char *err, size_t errlen);
 void ir_session_free(ir_session *s);
+void ir_dev_keep(ir_dev *d, void *bytes);                  /* the device frees the bytes of a module it loaded when it is released */
 bool ir_call(ir_session *s, iree_hal_buffer_view_t **in, uint32_t nin, iree_hal_buffer_view_t **out, uint32_t nout, char *err, size_t errlen);
 
 int ir_dtype_from_element(iree_hal_element_type_t t);      /* SK_*, -1 */
@@ -186,7 +189,8 @@ int ir_dtype_of(const DLManagedTensorVersioned *t);
 bool ir_is_host(const DLManagedTensorVersioned *t);
 bool ir_contiguous(const DLManagedTensorVersioned *t, int64_t *count);
 void ir_gather(const DLManagedTensorVersioned *t, uint8_t *dst);   /* the elements of a host tensor, contiguous, in order */
-void ir_scatter(DLManagedTensorVersioned *t, const uint8_t *src);  /* and back into a (strided) host tensor */
+void ir_scatter(DLManagedTensorVersioned *t, const uint8_t *src);
+DLManagedTensorVersioned *ir_host_copy(const DLManagedTensorVersioned *t);   /* a contiguous copy in memory of its own */  /* and back into a (strided) host tensor */
 
 /* ---- module.c: compiled modules on disk (skein_iree_compile / skein_iree_load) ---- */
 

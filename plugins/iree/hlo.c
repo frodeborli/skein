@@ -982,7 +982,7 @@ static V matmul_step(T *c, const sk_step *s, V a, V b)
 		}
 		{
 			int rn = 0;
-			char bs[64] = "";
+			char bs[160] = "";
 
 			if (nb > 2) {
 				snprintf(bs, sizeof bs, "batching_dims = [%s] x [%s], ", bat, bat);

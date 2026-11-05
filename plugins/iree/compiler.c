@@ -12,7 +12,7 @@
 
 static void *lib;
 static bool tried;
-static char load_err[600];
+static char load_err[2600];
 static char version[200];
 static char lib_dir[600];
 static pthread_mutex_t clock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -77,7 +77,7 @@ bool ic_available(char *err, size_t errlen)
 		{
 			const char *cands[5];
 			int nc = 0;
-			char all[900] = "";
+			char all[2000] = "";
 
 			if (ini && ini[0]) cands[nc++] = ini;
 			if (env && env[0]) cands[nc++] = env;
@@ -85,7 +85,7 @@ bool ic_available(char *err, size_t errlen)
 			if (home[0]) cands[nc++] = home;
 			for (int i = 0; i < nc; i++) {
 				if (load_from(cands[i])) break;
-				snprintf(all + strlen(all), sizeof all - strlen(all), "%s%s: %s", all[0] ? "; " : "", cands[i], load_err);
+				snprintf(all + strlen(all), sizeof all - strlen(all), "%s%s: %.400s", all[0] ? "; " : "", cands[i], load_err);
 			}
 			if (!lib) snprintf(load_err, sizeof load_err, "The IREE compiler library was not found (%s). Only modules that are already compiled can be used. Install it with tools/fetch-iree-compiler.sh, or set the environment variable SKEIN_IREE_COMPILER (php: the INI skein.iree_compiler) to libIREECompiler.so.", all);
 		}
@@ -330,7 +330,7 @@ static bool compile_inproc(const char *mlir, size_t len, const char *flags, uint
 		size_t ml = strlen(mod);
 
 		while ((e = readdir(d))) {
-			char exe[256], bdir[800], prefix[300], path[1200];
+			char exe[256], bdir[800], prefix[400], path[1200];
 			size_t nl = strlen(e->d_name);
 			DIR *bd;
 			struct dirent *be;

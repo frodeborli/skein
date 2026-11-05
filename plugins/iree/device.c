@@ -240,6 +240,27 @@ static void free_deleter(DLManagedTensorVersioned *m) { free(m->manager_ctx); }
 typedef struct { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM], strides[SK_MAX_NDIM]; void *mem; } host_tensor;
 static void host_deleter(DLManagedTensorVersioned *m) { host_tensor *h = m->manager_ctx; free(h->mem); free(h); }
 
+DLManagedTensorVersioned *ir_host_copy(const DLManagedTensorVersioned *t)
+{
+	host_tensor *h = calloc(1, sizeof *h);
+	int64_t count, acc = 1;
+	size_t es = ir_dt_size(ir_dtype_of(t));
+
+	ir_contiguous(t, &count);
+	size_t bytes = (size_t)count * es;
+
+	h->mem = aligned_alloc(64, ((bytes ? bytes : 1) + 63) & ~(size_t)63);
+	ir_gather(t, h->mem);
+	for (int i = t->dl_tensor.ndim - 1; i >= 0; i--) { h->shape[i] = t->dl_tensor.shape[i]; h->strides[i] = acc; acc *= h->shape[i] ? h->shape[i] : 1; }
+	h->m.version.major = DLPACK_MAJOR_VERSION; h->m.version.minor = DLPACK_MINOR_VERSION;
+	h->m.manager_ctx = h; h->m.deleter = host_deleter;
+	h->m.dl_tensor.data = h->mem;
+	h->m.dl_tensor.device = (DLDevice){ kDLCPU, 0 };
+	h->m.dl_tensor.ndim = t->dl_tensor.ndim; h->m.dl_tensor.dtype = t->dl_tensor.dtype;
+	h->m.dl_tensor.shape = h->shape; h->m.dl_tensor.strides = h->strides;
+	return &h->m;
+}
+
 sk_status ir_transfer(const DLManagedTensorVersioned *src, const char *dst_device, DLManagedTensorVersioned **out)
 {
 	const DLTensor *t = &src->dl_tensor;
