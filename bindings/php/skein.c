@@ -143,6 +143,27 @@ PHP_FUNCTION(Skein_devices_fingerprint)
 	sk_free_string(s);
 }
 
+PHP_FUNCTION(Skein_devices)
+{
+	const sk_device_info *devs;
+	size_t n;
+
+	ZEND_PARSE_PARAMETERS_NONE();
+	if (sk_devices(ps_ctx(), &devs, &n) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	array_init(return_value);
+	for (size_t i = 0; i < n; i++) {
+		zval d;
+
+		array_init(&d);
+		add_assoc_string(&d, "backend", devs[i].backend);
+		add_assoc_string(&d, "name", devs[i].name);
+		add_assoc_string(&d, "physical_id", devs[i].physical_id ? devs[i].physical_id : "");
+		add_assoc_long(&d, "memory_bytes", (zend_long)devs[i].memory_bytes);
+		add_assoc_bool(&d, "host_accessible", devs[i].host_accessible);
+		add_next_index_zval(return_value, &d);
+	}
+}
+
 PHP_FUNCTION(Skein_backends)
 {
 	const sk_device_info *devs;

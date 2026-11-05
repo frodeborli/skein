@@ -17,6 +17,8 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_backends, 0, 0, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
 
+#define arginfo_Skein_devices arginfo_Skein_backends
+
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_devices_fingerprint, 0, 0, IS_STRING, 0)
 ZEND_END_ARG_INFO()
 
@@ -245,6 +247,7 @@ ZEND_END_ARG_INFO()
 ZEND_FUNCTION(Skein_set_waiter);
 ZEND_FUNCTION(Skein_composite);
 ZEND_FUNCTION(Skein_backends);
+ZEND_FUNCTION(Skein_devices);
 ZEND_FUNCTION(Skein_devices_fingerprint);
 ZEND_FUNCTION(Skein_reshape);
 ZEND_FUNCTION(Skein_permute_dims);
@@ -312,6 +315,7 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "set_waiter"), zif_Skein_set_waiter, arginfo_Skein_set_waiter, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "composite"), zif_Skein_composite, arginfo_Skein_composite, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "backends"), zif_Skein_backends, arginfo_Skein_backends, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "devices"), zif_Skein_devices, arginfo_Skein_devices, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "devices_fingerprint"), zif_Skein_devices_fingerprint, arginfo_Skein_devices_fingerprint, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "reshape"), zif_Skein_reshape, arginfo_Skein_reshape, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "permute_dims"), zif_Skein_permute_dims, arginfo_Skein_permute_dims, 0, NULL, NULL)

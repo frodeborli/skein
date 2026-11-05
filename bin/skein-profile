@@ -1,0 +1,219 @@
+#!/usr/bin/env php
+<?php
+/**
+ * skein-profile: measures every device of every loaded libskein backend and writes the device profile that placement reads
+ * (Graph::withBackend('auto', ['devices' => ...]), Graph::placement()).
+ *
+ *   php -d extension=buffers.so -d extension=skein.so bin/skein-profile [--thorough] [--json] [--out=FILE] [--no-save] [--backends=iree,onnxruntime,reference]
+ *
+ * quick (the default): run overhead, per-operation latency, memory bandwidth, matmul throughput for f32 / f16 / i8, the host link.
+ * --thorough: larger sizes, more repetitions, and per-operation bandwidths (exp, sum, take, permute_dims, cast).
+ * Plugins are found as libskein finds them (SKEIN_PLUGIN_PATH). Every (backend, device) pair is a target, keyed "backend:device" as
+ * placement names them: "iree:iree-cuda:0", "iree:cpu", "onnxruntime:cuda:0", "reference:cpu".
+ *
+ * The file is the one libskein reads: $SKEIN_PROFILE, else $BUFFERS_PROFILE, else <cache dir>/profile.json (cache dir: $SKEIN_CACHE_DIR,
+ * else $XDG_CACHE_HOME/skein, else ~/.cache/skein). The format is the one bin/buffers-profile wrote (version 1) with new keys; libskein
+ * still reads the old keys ("iree-cuda:0", "cpu", "onnxruntime:cuda:0", "reference") and the old file (~/.cache/buffers/profile.json)
+ * when there is no new one, so nothing has to be migrated: a run of this tool writes the new file, which is then read instead. The
+ * fingerprint is Skein\devices_fingerprint(); an old profile has an older fingerprint and is reported as stale once (it is still used).
+ */
+
+use Buffers\{Buffer, CpuDevice, DType, Tensor};
+use Skein\{Graph, Input};
+use function Skein\{matmul, exp, sum, take};
+
+if (!extension_loaded('skein')) { fwrite(STDERR, "skein-profile needs ext-buffers and php-skein, and libskein plugins on SKEIN_PLUGIN_PATH\n"); exit(2); }
+$o = getopt('', ['thorough', 'json', 'out::', 'no-save', 'backends::', 'help']);
+if (isset($o['help'])) { echo "usage: skein-profile [--thorough] [--json] [--out=FILE] [--no-save] [--backends=iree,onnxruntime,reference]\n"; exit(0); }
+$thorough = isset($o['thorough']);
+$only = isset($o['backends']) ? explode(',', $o['backends']) : null;
+$log = fn(string $m) => isset($o['json']) ? null : fwrite(STDERR, $m);
+
+// ---- what there is to measure: every (backend, device) pair -----------------------------
+
+function targets(?array $only): array
+{
+    $info = [];   // iree knows more (kind, label, its CPU target)
+    if (function_exists('Skein\iree\devices')) foreach (Skein\iree\devices() as $d) $info[$d['name']] = $d;
+    $list = Skein\devices();
+    if ($info && !array_filter($list, fn($d) => $d['backend'] === 'iree' && $d['name'] === 'cpu'))
+        $list[] = ['backend' => 'iree', 'name' => 'cpu', 'memory_bytes' => 0, 'host_accessible' => true];
+    $t = [];
+    foreach ($list as $d) {
+        [$b, $n] = [$d['backend'], $d['name']];
+        if ($only && !in_array($b, $only, true)) continue;
+        $host = $n === 'cpu' || $d['host_accessible'];
+        $i = $b === 'iree' ? ($info[$n] ?? null) : null;
+        if ($i && str_contains($i['label'], 'llvmpipe')) continue;   // software Vulkan
+        $device = null;
+        if ($n !== 'cpu') {
+            if ($b === 'iree') $device = new Skein\iree\Device($n);
+            elseif ($b === 'onnxruntime' && str_starts_with($n, 'cuda:')) $device = new Skein\onnx\CudaDevice((int)substr($n, 5));
+        }
+        $kind = $i['kind'] ?? ($n === 'cpu' ? 'cpu' : explode(':', $n)[0]);
+        $t[] = ['key' => "$b:$n", 'backend' => $b, 'opts' => ['device' => $n], 'device' => $device, 'kind' => $kind,
+            'memory' => (int)($d['memory_bytes'] ?: ($i['memory'] ?? 0)), 'unified' => $host, 'label' => $i['label'] ?? "$b $n"];
+    }
+    return $t;
+}
+
+// ---- measuring ----------------------------------------------------------------------------
+
+function filled(DType $t, array $shape): Tensor
+{
+    $n = array_product($shape);
+    $one = match ($t) { DType::Float32 => pack('g', 1.0), DType::Float16 => "\x00\x3c", DType::Int8 => "\x01", DType::Int32 => pack('V', 1), DType::Int64 => pack('P', 1), default => throw new LogicException() };
+    return Buffer::fromString(str_repeat($one, $n))->view($t, $shape);
+}
+
+/** median seconds of $f over $reps runs after $warm warm-up runs (null: it failed) */
+function timeit(callable $f, int $warm, int $reps): ?float
+{
+    try { for ($i = 0; $i < $warm; $i++) $f(); } catch (Throwable $e) { return null; }
+    $ts = [];
+    for ($i = 0; $i < $reps; $i++) { $s = hrtime(true); $f(); $ts[] = (hrtime(true) - $s) / 1e9; }
+    sort($ts);
+    return $ts[intdiv(count($ts), 2)];
+}
+
+function measure(array $t, bool $thorough): array
+{
+    $dev = $t['device'];
+    $cpuish = $t['kind'] === 'cpu';
+    $put = fn(Tensor $x) => $dev ? $x->to($dev) : $x;
+    $backend = fn(Graph $g) => $g->withBackend($t['backend'], $t['opts']);
+    $reps = $thorough ? 21 : 7;
+    $r = ['kind' => $t['kind'], 'label' => $t['label'], 'memory_bytes' => $t['memory'], 'unified' => $t['unified']];
+
+    // GPUs run at low clocks until they are busy: some work first, then measure
+    if (!$cpuish) {
+        try {
+            $bm = 1024;
+            $ba = new Input('a', DType::Float32, [$bm, $bm]);
+            $bg = $backend(new Graph(['y' => matmul($ba, $ba)]));
+            $bi = $put(filled(DType::Float32, [$bm, $bm]));
+            $until = hrtime(true) + 600_000_000;
+            while (hrtime(true) < $until) $bg->compute(['a' => $bi]);
+        } catch (Throwable $e) {}
+    }
+    // per run: a graph of one tiny operation; per operation: a chain of separate (unfused) small matrix products
+    $x = new Input('x', DType::Float32, [1]);
+    $one = $backend(new Graph(['y' => $x + 1.0]));
+    $xs = $put(filled(DType::Float32, [1]));
+    $t1 = timeit(fn() => $one->compute(['x' => $xs]), 3, $reps * 3);
+    $r['run_overhead_us'] = $t1 === null ? null : round($t1 * 1e6, 1);
+    $q = new Input('q', DType::Float32, [16, 16]);
+    $w = filled(DType::Float32, [16, 16]);
+    $h1 = matmul($q, $w) * 0.5; $h32 = $q; for ($i = 0; $i < 32; $i++) $h32 = matmul($h32, $w) * 0.5;
+    $c1 = $backend(new Graph(['y' => $h1])); $c32 = $backend(new Graph(['y' => $h32]));
+    $qs = $put(filled(DType::Float32, [16, 16]));
+    $tc1 = timeit(fn() => $c1->compute(['q' => $qs]), 3, $reps * 3);
+    $tc32 = timeit(fn() => $c32->compute(['q' => $qs]), 3, $reps * 3);
+    $r['op_latency_us'] = $tc1 === null || $tc32 === null ? null : round(max(0.05, ($tc32 - $tc1) / 31 * 1e6 / 2), 2);   // a matmul and a multiply
+
+    // memory bandwidth: y = x + 1 over a large vector (reads and writes it); the difference of two sizes removes the cost of a run
+    $n = $cpuish ? ($thorough ? 1 << 24 : 1 << 22) : ($thorough ? 1 << 26 : 1 << 24);
+    if ($t['memory'] && $n * 4 * 3 * 4 > $t['memory'] / 2) $n = 1 << 22;
+    $bwt = [];
+    foreach ([$n, 4 * $n] as $nn) {
+        $xv = new Input('x', DType::Float32, [$nn]);
+        $bw = $backend(new Graph(['y' => $xv + 1.0]));
+        $xb = $put(filled(DType::Float32, [$nn]));
+        $bwt[$nn] = timeit(fn() => $bw->compute(['x' => $xb]), 2, $reps);
+        unset($xb, $bw);
+    }
+    $r['bw_gbps'] = in_array(null, $bwt, true) || $bwt[4 * $n] <= $bwt[$n] ? null : round(2 * 3 * $n * 4 / ($bwt[4 * $n] - $bwt[$n]) / 1e9, 1);
+
+    // matrix products
+    $m = $cpuish ? ($thorough ? 1024 : 512) : ($thorough ? 4096 : 2048);
+    $mm = [];
+    foreach (['f32' => DType::Float32, 'f16' => DType::Float16, 'i8' => DType::Int8] as $name => $dt) {
+        try {
+            $a = new Input('a', $dt, [$m, $m]);
+            $g = $backend(new Graph(['y' => matmul($a, $a)]));
+            $in = $put(filled($dt, [$m, $m]));
+            $tm = timeit(fn() => $g->compute(['a' => $in]), 2, $thorough ? 11 : 5);
+            $mm[$name] = $tm === null ? null : round(2.0 * $m ** 3 / $tm / 1e9, 1);
+        } catch (Throwable $e) { $mm[$name] = null; }
+    }
+    $r['matmul_gflops'] = $mm;
+
+    // the link to the host
+    if ($dev && !$t['unified']) {
+        $nb = 1 << 25;
+        $host = filled(DType::Int8, [$nb]);
+        $up = timeit(fn() => $host->to($dev), 2, 5);
+        $d = $host->to($dev);
+        $down = timeit(fn() => $d->to(CpuDevice::get()), 2, 5);
+        $small = filled(DType::Int8, [4]);
+        $sm = timeit(function () use ($small, $dev) { $small->to($dev)->to(CpuDevice::get()); }, 5, 41);
+        $r['link_gbps'] = $up && $down ? round(2 / (1 / ($nb / $up / 1e9) + 1 / ($nb / $down / 1e9)), 2) : null;
+        $r['link_up_gbps'] = $up ? round($nb / $up / 1e9, 2) : null;
+        $r['link_down_gbps'] = $down ? round($nb / $down / 1e9, 2) : null;
+        $r['hop_latency_us'] = $sm === null ? null : round($sm / 2 * 1e6, 1);
+    } else { $r['link_gbps'] = 0; }
+
+    if ($thorough) {   // what differs from plain streaming, in GB/s of memory touched
+        $nn = $cpuish ? 1 << 22 : 1 << 24;
+        $cols = 1024 >> ($cpuish ? 2 : 0);
+        $v = new Input('v', DType::Float32, [$nn]);
+        $mat = new Input('q', DType::Float32, [4096, $cols]);
+        $ids = new Input('i', DType::Int64, [4096]);
+        $cases = [
+            'exp' => [new Graph(['y' => exp($v)]), ['v' => filled(DType::Float32, [$nn])], 2 * $nn * 4],
+            'sum' => [new Graph(['y' => sum($v)]), ['v' => filled(DType::Float32, [$nn])], $nn * 4],
+            'permute_dims' => [new Graph(['y' => Skein\permute_dims($mat, [1, 0])]), ['q' => filled(DType::Float32, [4096, $cols])], 2 * 4096 * $cols * 4],
+            'take' => [new Graph(['y' => take($mat, $ids, 0)]), ['q' => filled(DType::Float32, [4096, $cols]), 'i' => filled(DType::Int64, [4096])], 2 * 4096 * $cols * 4],
+            'cast' => [new Graph(['y' => Skein\cast($v, DType::Float16)]), ['v' => filled(DType::Float32, [$nn])], $nn * 6],
+        ];
+        $ob = [];
+        foreach ($cases as $name => [$g, $ins, $bytes]) {
+            try { $gb = $backend($g); $ins = array_map($put, $ins); $tt = timeit(fn() => $gb->compute($ins), 2, 9); if ($tt) $ob[$name] = round($bytes / $tt / 1e9, 1); } catch (Throwable $e) {}
+        }
+        $r['op_gbps'] = $ob;
+    }
+    return $r;
+}
+
+// ---- the machine ---------------------------------------------------------------------------
+
+function host_info(): array
+{
+    $cpu = '';
+    foreach (@file('/proc/cpuinfo') ?: [] as $l) if (str_starts_with($l, 'model name')) { $cpu = trim(explode(':', $l, 2)[1]); break; }
+    $nodes = glob('/sys/devices/system/node/node[0-9]*') ?: [];
+    $pci = [];
+    foreach (glob('/sys/bus/pci/devices/*') ?: [] as $p) {
+        if (!str_starts_with(trim(@file_get_contents("$p/class") ?: ''), '0x03')) continue;   // display controllers
+        $pci[] = ['address' => basename($p), 'vendor' => trim(@file_get_contents("$p/vendor") ?: ''), 'numa_node' => (int)trim(@file_get_contents("$p/numa_node") ?: '-1'),
+            'link_speed' => trim(@file_get_contents("$p/current_link_speed") ?: ''), 'link_width' => trim(@file_get_contents("$p/current_link_width") ?: ''),
+            'max_link_speed' => trim(@file_get_contents("$p/max_link_speed") ?: ''), 'max_link_width' => trim(@file_get_contents("$p/max_link_width") ?: '')];
+    }
+    return ['cpu' => $cpu, 'threads' => (int)trim((string)@shell_exec('nproc')), 'numa_nodes' => count($nodes), 'pci_display' => $pci, 'php' => PHP_VERSION];
+}
+
+$started = microtime(true);
+$profile = ['version' => 1, 'created' => date('c'), 'mode' => $thorough ? 'thorough' : 'quick', 'fingerprint' => Skein\devices_fingerprint(), 'host' => host_info(), 'devices' => []];
+foreach (targets($only) as $t) {
+    $log("profiling {$t['key']} ({$t['label']}) ...\n");
+    try { $profile['devices'][$t['key']] = measure($t, $thorough); }
+    catch (Throwable $e) { $log("  failed: " . get_class($e) . ": " . $e->getMessage() . "\n"); }
+}
+$profile['seconds'] = round(microtime(true) - $started, 1);
+
+$path = null;
+if (!isset($o['no-save'])) {
+    $env = getenv('SKEIN_PROFILE');
+    if ($env !== false && ($env === '' || $env === 'none') && !isset($o['out'])) { fwrite(STDERR, "SKEIN_PROFILE is '$env' (no profile): pass --out=FILE or --no-save\n"); exit(2); }
+    $cache = getenv('SKEIN_CACHE_DIR') ?: ((getenv('XDG_CACHE_HOME') ?: getenv('HOME') . '/.cache') . '/skein');
+    $path = $o['out'] ?? ($env ?: (getenv('BUFFERS_PROFILE') ?: "$cache/profile.json"));
+    if (!is_dir(dirname($path))) mkdir(dirname($path), 0777, true);
+    file_put_contents($path, json_encode($profile, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+}
+if (isset($o['json'])) { echo json_encode($profile, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n"; exit(0); }
+printf("%-24s %9s %9s %9s %9s %9s %9s %9s %9s\n", 'target', 'run us', 'op us', 'GB/s', 'f32 GF', 'f16 GF', 'i8 GF', 'link GB/s', 'hop us');
+foreach ($profile['devices'] as $k => $d) {
+    $f = fn($v) => $v === null ? '-' : (string)$v;
+    printf("%-24s %9s %9s %9s %9s %9s %9s %9s %9s\n", $k, $f($d['run_overhead_us'] ?? null), $f($d['op_latency_us'] ?? null), $f($d['bw_gbps'] ?? null), $f($d['matmul_gflops']['f32'] ?? null), $f($d['matmul_gflops']['f16'] ?? null), $f($d['matmul_gflops']['i8'] ?? null), $d['link_gbps'] ? $f($d['link_gbps']) : 'host', $f($d['hop_latency_us'] ?? null));
+}
+echo "{$profile['seconds']} s", $path ? ", saved to $path" : '', "\n";

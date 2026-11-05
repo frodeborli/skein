@@ -911,7 +911,7 @@ void pl_place_report(const pl_place_in *in, const pl_plan_out *o, smart_str *s)
 		char t[240];
 
 		fmt_time(tt, sizeof tt, o->time_s);
-		snprintf(t, sizeof t, "%u stage%s, estimated %s per run at the typical sizes (%s); unknown dimensions assumed %" PRIu64 " (typical) and %" PRIu64 " (for memory)\n", o->n, o->n == 1 ? "" : "s", tt, o->measured ? "from the device profile" : "from default speeds: run bin/buffers-profile", o->E_typ, o->E_max);
+		snprintf(t, sizeof t, "%u stage%s, estimated %s per run at the typical sizes (%s); unknown dimensions assumed %" PRIu64 " (typical) and %" PRIu64 " (for memory)\n", o->n, o->n == 1 ? "" : "s", tt, o->measured ? "from the device profile" : "from default speeds: run bin/skein-profile", o->E_typ, o->E_max);
 		smart_str_appends(s, t);
 	}
 	for (uint32_t i = 0; i < o->n; i++) {

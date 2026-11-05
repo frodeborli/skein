@@ -187,6 +187,10 @@ function composite(string $name, array $operands, array $attributes, array $outp
 /** Registered backends: name => list of the devices it computes on. */
 function backends(): array {}
 
+/** The devices of all loaded backends: list of ['backend' => string, 'name' => string, 'physical_id' => string ("" if unknown; equal for two
+ *  names on one physical device), 'memory_bytes' => int (0 if unknown), 'host_accessible' => bool]. A placement target is "backend:name". */
+function devices(): array {}
+
 /** The identity of the devices of all loaded backends: a device profile (bin/skein-profile) carries it and is stale when it differs. */
 function devices_fingerprint(): string {}
 
