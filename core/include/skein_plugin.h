@@ -167,6 +167,8 @@ typedef struct sk_host_api {
 	/* Reports the failure of a synchronous call (compile, run, transfer ...): stores status and message as the error of the calling
 	 * thread and returns status, so `return host->fail(SK_E_BACKEND, msg);`. */
 	sk_status (*fail)(sk_status status, const char *message);
+	/* A warning or notice for the user (level: an sk_hint_level). During a call that libskein makes for sk_run() it goes to the hint
+	 * function of that context (PHP: E_WARNING / E_NOTICE), otherwise it is dropped (SKEIN_DEBUG=1: stderr). */
 	void (*log)(int level, const char *message);
 	const char *(*cache_dir)(void);       /* where the plugin may keep compiled artefacts (keyed by its own hashes) */
 	sk_status (*graph_program)(const sk_graph *g, sk_graph_program *out);

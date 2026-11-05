@@ -291,6 +291,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 
 	if (!g || !out || (ninputs && !inputs)) return fail(SK_E_INVALID_ARGUMENT, "sk_run(): NULL argument");
 	*out = nullptr;
+	HintScope hs(g->ctx);
 	if (opts && opts->noutputs) {
 		for (size_t i = 0; i < opts->noutputs; i++) {
 			bool found = false;

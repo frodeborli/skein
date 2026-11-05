@@ -1,0 +1,2101 @@
+/* The translation of a libskein program to StableHLO (MLIR text).
+ *
+ * Semantics are those of the reference backend where StableHLO differs: integer division by zero, floor_divide and remainder of negative numbers
+ * (NumPy's algorithm), shifts of at least the bit width, wrapping float -> integer casts, sums of integers in 64 bits, NaN propagating maximum.
+ * Shapes with dimensions that are unknown at build time become `?`; the arithmetic on them is written with the arith and tensor dialects (scalar
+ * i64 values, tensor.dim), which every MLIR based consumer has. Where a consumer lacks a lowering, the quirk is isolated in one helper:
+ * reshape_to() (tensor.reshape for dynamic results), take (torch_index_select for dynamic shapes: gather's lowering in IREE fails), update_slice
+ * (index_select and a mask for dynamic shapes: dynamic_update_slice needs static shapes), broadcasts of dimensions of unknown size (an index select that is the
+ * identity for equal sizes: dynamic_broadcast_in_dim needs to be told which dimensions expand, and a stablehlo.if with tensors cannot run on IREE's host devices). Nothing here knows IREE. */
+#include "ir.h"
+#include <math.h>
+#include <stdarg.h>
+
+#define ND SK_MAX_NDIM
+
+typedef struct { int dt, nd; int64_t d[ND]; int sy[ND]; char n[24]; char hv[24]; char w[24]; } V;   /* w: for Float16 and BFloat16 results, the same value in Float32 before it was rounded (excess precision, as XLA allows it: a chain of elementwise operations is not rounded in between); sy: the symbol of a dimension of unknown size: equal symbols are equal sizes */   /* hv: the value as a host i64 scalar, for 0-d integers computed from dimensions */
+
+typedef struct {
+	const sk_program *p;
+	const hlo_opts *o;
+	smart_str b;
+	uint32_t uniq;
+	V *val;
+	char **arena; uint32_t narena, cap;
+	char *err; size_t errlen; bool failed;
+	struct { int64_t v; const char *n; } ic[256]; uint32_t nic;
+	struct { char x[24]; int ax; const char *n; } dc[256]; uint32_t ndc;
+	V *chk; char **chk_msg; uint32_t nchk, capchk;
+	struct { const char *msg, *acc; } sg[64]; uint32_t nsg;
+	struct { int slot; int64_t iv[3]; V key, idx; } tk[8]; uint32_t ntk;   /* topk: the sorted operand and positions, for the values and the indices */   /* checks of host scalars (i1), and-ed per message as they come */
+	int ifdepth;
+	int nsym;
+	bool libm64;
+} T;
+
+const char *hlo_element_type(int dt)
+{
+	switch (dt) {
+	case SK_BOOL: return "i1";
+	case SK_INT8: return "i8"; case SK_INT16: return "i16"; case SK_INT32: return "i32"; case SK_INT64: return "i64";
+	case SK_UINT8: return "ui8"; case SK_UINT16: return "ui16"; case SK_UINT32: return "ui32"; case SK_UINT64: return "ui64";
+	case SK_FLOAT16: return "f16"; case SK_FLOAT32: return "f32"; case SK_FLOAT64: return "f64"; case SK_BFLOAT16: return "bf16";
+	}
+	return NULL;
+}
+
+static bool is_float(int dt) { return dt == SK_FLOAT16 || dt == SK_FLOAT32 || dt == SK_FLOAT64 || dt == SK_BFLOAT16; }
+static bool is_low(int dt) { return dt == SK_FLOAT16 || dt == SK_BFLOAT16; }
+static bool is_uint(int dt) { return dt >= SK_UINT8 && dt <= SK_UINT64 && hlo_element_type(dt); }
+static bool is_sint(int dt) { return dt >= SK_INT8 && dt <= SK_INT64; }
+static bool is_int(int dt) { return is_sint(dt) || is_uint(dt); }
+static int bits(int dt) { return ir_dt_bits(dt); }
+
+static void fail(T *c, const char *fmt, ...)
+{
+	va_list ap;
+
+	if (c->failed) return;
+	c->failed = true;
+	va_start(ap, fmt);
+	vsnprintf(c->err, c->errlen, fmt, ap);
+	va_end(ap);
+}
+
+static void E(T *c, const char *fmt, ...)
+{
+	char buf[2048];
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(buf, sizeof buf, fmt, ap);
+	va_end(ap);
+	if (n >= (int)sizeof buf) {   /* a long attribute list: format again with the exact size */
+		char *big = emalloc((size_t)n + 1);
+
+		va_start(ap, fmt);
+		vsnprintf(big, (size_t)n + 1, fmt, ap);
+		va_end(ap);
+		smart_str_appendl(&c->b, big, (size_t)n);
+		efree(big);
+		return;
+	}
+	smart_str_appendl(&c->b, buf, (size_t)n);
+}
+
+static const char *own(T *c, const char *s)
+{
+	char *d = estrdup(s);
+
+	if (c->narena == c->cap) { c->cap = c->cap ? c->cap * 2 : 128; c->arena = erealloc(c->arena, c->cap * sizeof(char *)); }
+	c->arena[c->narena++] = d;
+	return d;
+}
+
+static const char *sn(T *c)   /* a fresh SSA name */
+{
+	char b[24];
+
+	snprintf(b, sizeof b, "%%s%u", c->uniq++);
+	return own(c, b);
+}
+
+/* ---- types ---- */
+
+static const char *TYD(int dt, int nd, const int64_t *d)
+{
+	static _Thread_local char ring[8][320];
+	static _Thread_local int k;
+	char *o = ring[k++ & 7], *p = o;
+
+	p += sprintf(p, "tensor<");
+	for (int i = 0; i < nd; i++) {
+		if (d[i] < 0) p += sprintf(p, "?x"); else p += sprintf(p, "%" PRId64 "x", d[i]);
+	}
+	sprintf(p, "%s>", hlo_element_type(dt));
+	return o;
+}
+static const char *TY(const V *v) { return TYD(v->dt, v->nd, v->d); }
+static const char *TYS(int dt) { return TYD(dt, 0, NULL); }
+
+static V nv(T *c, int dt, int nd, const int64_t *d)
+{
+	V v;
+
+	memset(&v, 0, sizeof v);
+	v.dt = dt; v.nd = nd;
+	for (int i = 0; i < nd; i++) { v.d[i] = d && d[i] >= 0 ? d[i] : -1; if (v.d[i] < 0) v.sy[i] = ++c->nsym; }
+	snprintf(v.n, sizeof v.n, "%%v%u", c->uniq++);
+	return v;
+}
+static V nvlike(T *c, const V *x, int dt) { V v = nv(c, dt, x->nd, x->d); memcpy(v.sy, x->sy, sizeof v.sy); return v; }
+static bool dynamic(const V *x) { for (int i = 0; i < x->nd; i++) if (x->d[i] < 0) return true; return false; }
+
+/* ---- scalars (host i64 values) ---- */
+
+static const char *ic(T *c, int64_t v)
+{
+	char b[24];
+	const char *n;
+
+	for (uint32_t i = 0; i < c->nic; i++) if (c->ic[i].v == v) return c->ic[i].n;
+	n = sn(c);
+	E(c, "    %s = arith.constant %" PRId64 " : i64\n", n, v);
+	snprintf(b, sizeof b, "%s", n);
+	if (c->nic < 256 && c->ifdepth == 0) { c->ic[c->nic].v = v; c->ic[c->nic++].n = n; }
+	return n;
+}
+
+static const char *ar2(T *c, const char *op, const char *a, const char *b)
+{
+	const char *n = sn(c);
+
+	E(c, "    %s = arith.%s %s, %s : i64\n", n, op, a, b);
+	return n;
+}
+static const char *arsel(T *c, const char *cond, const char *a, const char *b)
+{
+	const char *n = sn(c);
+
+	E(c, "    %s = arith.select %s, %s, %s : i64\n", n, cond, a, b);
+	return n;
+}
+static const char *arcmp(T *c, const char *pred, const char *a, const char *b)   /* an i1 */
+{
+	const char *n = sn(c);
+
+	E(c, "    %s = arith.cmpi %s, %s, %s : i64\n", n, pred, a, b);
+	return n;
+}
+static const char *arb(T *c, const char *op, const char *a, const char *b)   /* i1 and/or */
+{
+	const char *n = sn(c);
+
+	E(c, "    %s = arith.%s %s, %s : i1\n", n, op, a, b);
+	return n;
+}
+
+/* the tensor dialect's ops do not take unsigned element types: a signless bitcast of the same value */
+static V signless(T *c, V x)
+{
+	V r;
+	int dt;
+
+	if (!is_uint(x.dt)) return x;
+	dt = x.dt == SK_UINT8 ? SK_INT8 : x.dt == SK_UINT16 ? SK_INT16 : x.dt == SK_UINT32 ? SK_INT32 : SK_INT64;
+	r = nvlike(c, &x, dt);
+	E(c, "    %s = stablehlo.bitcast_convert %s : (%s) -> %s\n", r.n, x.n, TY(&x), TY(&r));
+	return r;
+}
+static V unsigned_again(T *c, V y, int dt)
+{
+	V r;
+
+	if (y.dt == dt) return y;
+	r = nvlike(c, &y, dt);
+	E(c, "    %s = stablehlo.bitcast_convert %s : (%s) -> %s\n", r.n, y.n, TY(&y), TY(&r));
+	return r;
+}
+
+static const char *dimv(T *c, const V *x0, int ax)
+{
+	const char *idx, *d, *r;
+	V xs;
+	const V *x = x0;
+
+	if (x0->d[ax] < 0 && is_uint(x0->dt)) { xs = signless(c, *x0); xs.d[ax] = -1; x = &xs; }
+
+	if (x->d[ax] >= 0) return ic(c, x->d[ax]);
+	for (uint32_t i = 0; i < c->ndc; i++) if (c->dc[i].ax == ax && !strcmp(c->dc[i].x, x->n)) return c->dc[i].n;
+	idx = sn(c); d = sn(c); r = sn(c);
+	E(c, "    %s = arith.constant %d : index\n    %s = tensor.dim %s, %s : %s\n    %s = arith.index_cast %s : index to i64\n", idx, ax, d, x->n, idx, TY(x), r, d);
+	if (c->ndc < 256 && c->ifdepth == 0 && x == x0) { snprintf(c->dc[c->ndc].x, 24, "%s", x->n); c->dc[c->ndc].ax = ax; c->dc[c->ndc++].n = r; }
+	return r;
+}
+
+/* a tensor<Nxi64> from scalars */
+static const char *shape_tensor(T *c, const char *const *v, int n)
+{
+	const char *r = sn(c);
+
+	E(c, "    %s = tensor.from_elements", r);
+	for (int i = 0; i < n; i++) E(c, "%s %s", i ? "," : "", v[i]);
+	E(c, " : tensor<%dxi64>\n", n);
+	return r;
+}
+
+static V convert(T *c, V x, int dt);
+static V fillt(T *c, V k, const V *like);
+
+/* the value of a 0-d integer tensor as a host i64 */
+static const char *scalarv(T *c, const V *x)
+{
+	V t;
+	const char *r = sn(c);
+
+	if (x->hv[0]) return x->hv;
+	t = convert(c, *x, SK_INT64);
+	E(c, "    %s = tensor.extract %s[] : %s\n", r, t.n, TY(&t));
+	return r;
+}
+
+/* a 0-d tensor of dtype dt from a host i64 (values of other widths wrap) */
+static V tensor_from_scalar(T *c, const char *s, int dt)
+{
+	V t = nv(c, SK_INT64, 0, NULL), r;
+
+	E(c, "    %s = tensor.from_elements %s : tensor<i64>\n", t.n, s);
+	if (dt == SK_INT64) return t;
+	r = convert(c, t, dt);
+	return r;
+}
+
+/* ---- constants ---- */
+
+static void lit(char *o, size_t n, int dt, int64_t i, double f)
+{
+	if (is_float(dt)) {
+		uint8_t buf[8] = {0};
+		uint64_t bitsv = 0;
+		int w = dt == SK_FLOAT64 ? 8 : dt == SK_FLOAT32 ? 4 : 2;
+
+		ir_convert(SK_FLOAT64, (const uint8_t *)&f, 1, dt, buf, 1, 1);
+		memcpy(&bitsv, buf, (size_t)w);
+		snprintf(o, n, "0x%0*" PRIX64, w * 2, bitsv);
+	} else if (dt == SK_BOOL) {
+		snprintf(o, n, i ? "true" : "false");
+	} else if (is_uint(dt)) {
+		snprintf(o, n, "%" PRIu64, (uint64_t)((uint64_t)i & (bits(dt) == 64 ? UINT64_MAX : (((uint64_t)1 << bits(dt)) - 1))));
+	} else {
+		snprintf(o, n, "%" PRId64, i);
+	}
+}
+
+static V konst(T *c, int dt, int64_t i, double f)
+{
+	V v = nv(c, dt, 0, NULL);
+	char l[40];
+
+	lit(l, sizeof l, dt, i, f);
+	E(c, "    %s = stablehlo.constant dense<%s> : %s\n", v.n, l, TYS(dt));
+	return v;
+}
+
+/* a constant of the same type as x */
+static V fillv(T *c, const V *x, int64_t i, double f)
+{
+	V k = konst(c, x->dt, i, f), r = nvlike(c, x, x->dt);
+
+	if (x->nd == 0) return k;
+	if (dynamic(x)) {
+		const char *dims[ND];
+		const char *sh;
+		int n = x->nd;
+
+		for (int a = 0; a < n; a++) dims[a] = dimv(c, x, a);
+		sh = shape_tensor(c, dims, n);
+		E(c, "    %s = \"stablehlo.dynamic_broadcast_in_dim\"(%s, %s) <{broadcast_dimensions = array<i64>, known_expanding_dimensions = array<i64>, known_nonexpanding_dimensions = array<i64>}> : (%s, tensor<%dxi64>) -> %s\n",
+			r.n, k.n, sh, TYS(x->dt), n, TY(&r));
+	} else {
+		E(c, "    %s = stablehlo.broadcast_in_dim %s, dims = [] : (%s) -> %s\n", r.n, k.n, TYS(x->dt), TY(&r));
+	}
+	return r;
+}
+
+/* ---- elementary builders ---- */
+
+static V un(T *c, const char *op, V x)
+{
+	V r = nvlike(c, &x, x.dt);
+
+	E(c, "    %s = stablehlo.%s %s : %s\n", r.n, op, x.n, TY(&x));
+	return r;
+}
+static V bin(T *c, const char *op, V a, V b)
+{
+	V r = nvlike(c, &a, a.dt);
+
+	E(c, "    %s = stablehlo.%s %s, %s : %s\n", r.n, op, a.n, b.n, TY(&a));
+	return r;
+}
+static V cmp(T *c, const char *dir, V a, V b)
+{
+	V r = nvlike(c, &a, SK_BOOL);
+
+	E(c, "    %s = stablehlo.compare %s, %s, %s, %s : (%s, %s) -> %s\n", r.n, dir, a.n, b.n, is_float(a.dt) ? "FLOAT" : is_sint(a.dt) ? "SIGNED" : "UNSIGNED", TY(&a), TY(&b), TY(&r));
+	return r;
+}
+static V sel(T *c, V p, V a, V b)
+{
+	V r = nvlike(c, &a, a.dt);
+
+	E(c, "    %s = stablehlo.select %s, %s, %s : (%s, %s, %s) -> %s\n", r.n, p.n, a.n, b.n, TY(&p), TY(&a), TY(&b), TY(&r));
+	return r;
+}
+
+static V convert(T *c, V x, int dt)
+{
+	V r;
+
+	if (x.dt == dt) return x;
+	if (x.w[0] && (dt == SK_FLOAT32 || dt == SK_FLOAT64 || dt == SK_BOOL)) {   /* the unrounded value */
+		V wide = x;
+
+		wide.dt = SK_FLOAT32;
+		snprintf(wide.n, sizeof wide.n, "%s", x.w);
+		wide.w[0] = 0;
+		if (dt == SK_FLOAT32) return wide;
+		return convert(c, wide, dt);
+	}
+	if (dt == SK_BOOL) {
+		V z = fillv(c, &x, 0, 0);
+
+		return cmp(c, "NE", x, z);
+	}
+	if (x.dt == SK_BOOL) {   /* a select: IREE converts an i1 that it fuses into a contraction as a signed integer (true is -1) */
+		V one = fillt(c, konst(c, dt, 1, 1.0), &x), zero = fillt(c, konst(c, dt, 0, 0.0), &x);
+
+		return sel(c, x, one, zero);
+	}
+	if (is_float(x.dt) && is_int(dt) && dt != SK_INT64) {   /* through Int64, so that the result wraps like the reference backend (StableHLO saturates or is undefined) */
+		x = convert(c, x, SK_INT64);
+	}
+	if (c->o->soft_bf16 && (x.dt == SK_BFLOAT16 || dt == SK_BFLOAT16)) {
+		if (x.dt == SK_BFLOAT16 && dt != SK_FLOAT32) return convert(c, convert(c, x, SK_FLOAT32), dt);
+		if (dt == SK_BFLOAT16 && x.dt != SK_FLOAT32) return convert(c, convert(c, x, SK_FLOAT32), dt);
+		if (x.dt == SK_BFLOAT16) {   /* the bits, shifted into the high half of a float */
+			V u = nvlike(c, &x, SK_UINT16), w, sh, k16, f;
+
+			E(c, "    %s = stablehlo.bitcast_convert %s : (%s) -> %s\n", u.n, x.n, TY(&x), TY(&u));
+			w = convert(c, u, SK_UINT32);
+			k16 = fillv(c, &w, 16, 0);
+			sh = bin(c, "shift_left", w, k16);
+			f = nvlike(c, &x, SK_FLOAT32);
+			E(c, "    %s = stablehlo.bitcast_convert %s : (%s) -> %s\n", f.n, sh.n, TY(&sh), TY(&f));
+			return f;
+		} else {   /* round to nearest even; NaN stays NaN */
+			V u = nvlike(c, &x, SK_UINT32), k16, one, rnd, lsb, sum, hi, h16, nanv, isnan, quiet, res, b;
+
+			E(c, "    %s = stablehlo.bitcast_convert %s : (%s) -> %s\n", u.n, x.n, TY(&x), TY(&u));
+			k16 = fillv(c, &u, 16, 0);
+			one = fillv(c, &u, 1, 0);
+			lsb = bin(c, "and", bin(c, "shift_right_logical", u, k16), one);
+			rnd = bin(c, "add", fillv(c, &u, 0x7FFF, 0), lsb);
+			sum = bin(c, "add", u, rnd);
+			hi = bin(c, "shift_right_logical", sum, k16);
+			quiet = bin(c, "or", bin(c, "shift_right_logical", u, k16), fillv(c, &u, 0x40, 0));
+			isnan = cmp(c, "NE", x, x);
+			nanv = quiet;
+			res = sel(c, isnan, nanv, hi);
+			h16 = convert(c, res, SK_UINT16);
+			b = nvlike(c, &x, SK_BFLOAT16);
+			E(c, "    %s = stablehlo.bitcast_convert %s : (%s) -> %s\n", b.n, h16.n, TY(&h16), TY(&b));
+			return b;
+		}
+	}
+	r = nvlike(c, &x, dt);
+	E(c, "    %s = stablehlo.convert %s : (%s) -> %s\n", r.n, x.n, TY(&x), TY(&r));
+	return r;
+}
+
+/* r is a Float32 result of an operation on Float16/BFloat16 values: the value of dtype dt, remembering r */
+static V round_wide(T *c, V r, int dt)
+{
+	V y;
+
+	if (!is_low(dt) || r.dt != SK_FLOAT32) return convert(c, r, dt);
+	y = convert(c, r, dt);
+	if (!c->o->exact_half) snprintf(y.w, sizeof y.w, "%s", r.n);
+	return y;
+}
+
+/* the type of x with dimensions replaced where x has a different spelling (static where the step knows more): tensor.cast */
+static V castto(T *c, V x, const int64_t *d)
+{
+	V r = nv(c, x.dt, x.nd, d);
+	bool same = true;
+
+	memcpy(r.sy, x.sy, sizeof r.sy);
+	for (int i = 0; i < x.nd; i++) if (x.d[i] != r.d[i]) same = false;
+	if (same) return x;
+	if (is_uint(x.dt)) {
+		V xs = signless(c, x), rs = nv(c, xs.dt, x.nd, d);
+
+		E(c, "    %s = tensor.cast %s : %s to %s\n", rs.n, xs.n, TY(&xs), TY(&rs));
+		r = unsigned_again(c, rs, x.dt);
+		memcpy(r.sy, x.sy, sizeof r.sy);
+		return r;
+	}
+	E(c, "    %s = tensor.cast %s : %s to %s\n", r.n, x.n, TY(&x), TY(&r));
+	return r;
+}
+
+/* reshape to dimensions that are literal (>= 0) or host scalars (names in dv, used where d < 0) */
+static V reshape_to(T *c, V x, int nd, const int64_t *d, const char **dv)
+{
+	V r = nv(c, x.dt, nd, d);
+
+	if (!dynamic(&r)) {
+		E(c, "    %s = stablehlo.reshape %s : (%s) -> %s\n", r.n, x.n, TY(&x), TY(&r));
+	} else {
+		const char *sc[ND];
+		const char *sh;
+		V xs = signless(c, x), rs = nv(c, xs.dt, nd, d);
+
+		for (int i = 0; i < nd; i++) sc[i] = d[i] >= 0 ? ic(c, d[i]) : dv[i];
+		sh = shape_tensor(c, sc, nd);
+		E(c, "    %s = tensor.reshape %s(%s) : (%s, tensor<%dxi64>) -> %s\n", rs.n, xs.n, sh, TY(&xs), nd, TY(&rs));
+		if (xs.dt != x.dt) { r = unsigned_again(c, rs, x.dt); memcpy(r.sy, rs.sy, sizeof r.sy); } else r = rs;
+	}
+	return r;
+}
+
+static void add_chk(T *c, V flag, const char *msg)   /* flag: a 0-d Int32, 0 = the error */
+{
+	if (!c->o->checks) return;
+	if (c->nchk == c->capchk) {
+		c->capchk = c->capchk ? c->capchk * 2 : 16;
+		c->chk = erealloc(c->chk, c->capchk * sizeof(V));
+		c->chk_msg = erealloc(c->chk_msg, c->capchk * sizeof(char *));
+	}
+	c->chk[c->nchk] = flag;
+	c->chk_msg[c->nchk++] = (char *)msg;
+}
+
+static V bool_scalar(T *c, const char *i1)
+{
+	/* through an i64 tensor: IREE mis-folds reshapes of tensor.from_elements of i1 */
+	const char *w = sn(c);
+	V t = nv(c, SK_INT64, 0, NULL), z = konst(c, SK_INT64, 0, 0);
+
+	E(c, "    %s = arith.extui %s : i1 to i64\n", w, i1);
+	E(c, "    %s = tensor.from_elements %s : tensor<i64>\n", t.n, w);
+	return cmp(c, "NE", t, z);
+}
+
+/* the flag of a check: a 0-d Int32 (1 = fine). Checks stay out of narrow (i1, i8) tensors: a tiny tensor of narrow elements races on Vulkan */
+static V chk_scalar(T *c, const char *i1)
+{
+	const char *w = sn(c);
+	V t = nv(c, SK_INT32, 0, NULL);
+
+	E(c, "    %s = arith.extui %s : i1 to i32\n", w, i1);
+	E(c, "    %s = tensor.from_elements %s : tensor<i32>\n", t.n, w);
+	return t;
+}
+
+/* a check on host scalars: and-ed with the earlier checks of the same message on the host (a tree of tiny tensor reductions miscomputes on Vulkan) */
+static void add_chk_i1(T *c, const char *i1, const char *msg)
+{
+	uint32_t g;
+
+	if (!c->o->checks) return;
+	for (g = 0; g < c->nsg; g++) if (!strcmp(c->sg[g].msg, msg)) break;
+	if (g == c->nsg) {
+		if (g == 64) { fail(c, "too many kinds of checks"); return; }
+		c->sg[g].msg = msg; c->sg[g].acc = i1; c->nsg++;
+		return;
+	}
+	{
+		const char *w = sn(c);
+
+		E(c, "    %s = arith.andi %s, %s : i1\n", w, c->sg[g].acc, i1);
+		c->sg[g].acc = w;
+	}
+}
+
+static void flush_chk_i1(T *c)
+{
+	for (uint32_t g = 0; g < c->nsg; g++) add_chk(c, chk_scalar(c, c->sg[g].acc), c->sg[g].msg);
+	c->nsg = 0;
+}
+
+/* a 0-d Int32 flag: every element of the Bool tensor x is true */
+static V all_true(T *c, V x)
+{
+	V t, init, r;
+
+	if (x.nd == 0) return convert(c, x, SK_INT32);
+	t = convert(c, x, SK_INT32);
+	init = konst(c, SK_INT32, 1, 0);
+	r = nv(c, SK_INT32, 0, NULL);
+	E(c, "    %s = stablehlo.reduce(%s init: %s) applies stablehlo.and across dimensions = [", r.n, t.n, init.n);
+	for (int i = 0; i < x.nd; i++) E(c, "%s%d", i ? ", " : "", i);
+	E(c, "] : (%s, %s) -> %s\n", TY(&t), TYS(SK_INT32), TYS(SK_INT32));
+	return r;
+}
+
+/* ---- broadcasting ---- */
+
+/* The index vector idx[j] = (dx == 1) ? 0 : j, j < n: expands a dimension of size 1 and keeps one of size n; with torch_index_select it is the
+ * general case of a dimension of unknown size. */
+static V expand_axis(T *c, V x, int ax, const char *outdim)
+{
+	V io = nv(c, SK_INT64, 1, (int64_t[]){ -1 }), z, one, isone, r;
+	const char *sh = shape_tensor(c, (const char *[]){ outdim }, 1);
+	int64_t d[ND];
+
+	E(c, "    %s = \"stablehlo.dynamic_iota\"(%s) <{iota_dimension = 0 : i64}> : (tensor<1xi64>) -> %s\n", io.n, sh, TY(&io));
+	z = fillv(c, &io, 0, 0);
+	{   /* dx == 1 as a tensor */
+		V k = fillv(c, &io, 0, 0);
+		const char *dx = dimv(c, &x, ax), *e = arcmp(c, "eq", dx, ic(c, 1));
+		V p = bool_scalar(c, e);
+		V pb = nvlike(c, &io, SK_BOOL);
+
+		(void)k; (void)one; (void)isone;
+		E(c, "    %s = \"stablehlo.dynamic_broadcast_in_dim\"(%s, %s) <{broadcast_dimensions = array<i64>, known_expanding_dimensions = array<i64>, known_nonexpanding_dimensions = array<i64>}> : (tensor<i1>, tensor<1xi64>) -> %s\n", pb.n, p.n, sh, TY(&pb));
+		io = sel(c, pb, z, io);
+	}
+	memcpy(d, x.d, sizeof d);
+	d[ax] = -1;
+	r = nv(c, x.dt, x.nd, d);
+	E(c, "    %s = \"stablehlo.torch_index_select\"(%s, %s) <{dim = %d : i64, batch_dims = 0 : i64}> : (%s, %s) -> %s\n", r.n, x.n, io.n, ax, TY(&x), TY(&io), TY(&r));
+	return r;
+}
+
+/* The shape the broadcast result has: its symbols too (equal where every operand with a dimension there agrees) */
+static void result_syms(const V *ops, int n, int rnd, const int64_t *rd, int *rs)
+{
+	for (int k = 0; k < rnd; k++) {
+		int sym = 0;
+		bool agree = true;
+
+		rs[k] = 0;
+		if (rd[k] >= 0) continue;
+		for (int i = 0; i < n; i++) {
+			int oi = k - (rnd - ops[i].nd);
+
+			if (oi < 0 || ops[i].d[oi] == 1) continue;
+			if (ops[i].d[oi] >= 0 || !ops[i].sy[oi]) { agree = false; continue; }
+			if (!sym) sym = ops[i].sy[oi]; else if (sym != ops[i].sy[oi]) agree = false;
+		}
+		rs[k] = agree ? sym : 0;
+	}
+}
+
+static V bcast_dyn(T *c, V x, int rnd, const int64_t *rd, const char *const *dv, const char *dims, const char *ex, const char *nex)
+{
+	V r = nv(c, x.dt, rnd, rd);
+	const char *sh = shape_tensor(c, dv, rnd);
+
+	E(c, "    %s = \"stablehlo.dynamic_broadcast_in_dim\"(%s, %s) <{broadcast_dimensions = array<i64: %s>, known_expanding_dimensions = array<i64: %s>, known_nonexpanding_dimensions = array<i64: %s>}> : (%s, tensor<%dxi64>) -> %s\n",
+		r.n, x.n, sh, dims, ex, nex, TY(&x), rnd, TY(&r));
+	return r;
+}
+
+/* Brings the operands of an elementwise operation to the shape rd by NumPy broadcasting. A dimension of unknown size that is not provably the result's (no common
+ * symbol with its peers) is assumed to be, with a run-time branch for the case that it is 1 (stablehlo.if): dynamic_broadcast_in_dim cannot be lowered without
+ * knowing which dimensions expand. */
+static bool align_ex(T *c, V *ops, int n, int rnd, const int64_t *rd, const char *const *dvo)
+{
+	const char *outd[ND];
+	int rs[ND];
+
+	result_syms(ops, n, rnd, rd, rs);
+	for (int k = 0; k < rnd; k++) {
+		outd[k] = NULL;
+		if (rd[k] >= 0) { outd[k] = ic(c, rd[k]); continue; }
+		if (dvo) { outd[k] = dvo[k]; continue; }
+		for (int i = 0; i < n; i++) {
+			int oi = k - (rnd - ops[i].nd);
+
+			if (oi < 0) continue;
+			{
+				const char *dv = dimv(c, &ops[i], oi);
+
+				outd[k] = outd[k] ? arsel(c, arcmp(c, "eq", outd[k], ic(c, 1)), dv, outd[k]) : dv;   /* a size of 1 stretches to the other, also to 0 */
+			}
+		}
+		if (!outd[k]) outd[k] = ic(c, 1);
+	}
+	for (int i = 0; i < n; i++) {
+		V x = ops[i];
+		int off = rnd - x.nd;
+		bool need = x.nd != rnd, unknown = false, unk[ND] = {false};
+		const char *okc = NULL;
+		char dims[96] = "", ex[96] = "", nex[96] = "";
+		size_t p1 = 0, p2 = 0, p3 = 0;
+		int ne = 0, nn = 0;
+		const char *dv[ND];
+
+		for (int a = 0; a < x.nd; a++) {
+			int k = a + off;
+			bool expanding = false;
+
+			if (x.d[a] >= 0 && rd[k] >= 0) {
+				if (x.d[a] != rd[k]) { if (x.d[a] == 1) { expanding = true; need = true; } else { fail(c, "operand dimensions %" PRId64 " and %" PRId64 " cannot be broadcast", x.d[a], rd[k]); return false; } }
+			} else if (x.d[a] >= 0) {
+				if (x.d[a] == 1) { expanding = true; need = true; }
+				else if (dvo) add_chk_i1(c, (arcmp(c, "eq", ic(c, x.d[a]), outd[k])), "broadcast_to(): the shapes do not match");
+			} else {
+				bool free_ = true;
+
+				for (int j = 0; j < n; j++) {
+					int pj = k - (rnd - ops[j].nd);
+
+					if (j == i || pj < 0 || ops[j].d[pj] == 1) continue;
+					if (ops[j].d[pj] >= 0 || !ops[j].sy[pj] || ops[j].sy[pj] != x.sy[a]) free_ = false;
+				}
+				if (!x.sy[a] && n > 1) free_ = false;
+				if (rd[k] >= 0 && rd[k] != 1) free_ = false;
+				if (!free_) {
+					const char *dx = dimv(c, &x, a), *ok = arb(c, "ori", arcmp(c, "eq", dx, outd[k]), arcmp(c, "eq", dx, ic(c, 1)));
+
+					unknown = true;
+					unk[a] = true;
+					okc = okc ? arb(c, "andi", okc, ok) : ok;
+				}
+			}
+			p1 += snprintf(dims + p1, sizeof dims - p1, "%s%d", a ? ", " : "", k);
+			if (expanding) { p2 += snprintf(ex + p2, sizeof ex - p2, "%s%d", ne++ ? ", " : "", a); }
+			else { p3 += snprintf(nex + p3, sizeof nex - p3, "%s%d", nn++ ? ", " : "", a); }
+		}
+		if (!need && !unknown) {
+			V y = castto(c, x, rd);
+
+			memcpy(y.sy, rs, sizeof rs);
+			ops[i] = y;
+			continue;
+		}
+		for (int k = 0; k < rnd; k++) dv[k] = outd[k];
+		if (unknown && !c->o->expand_unknown) {   /* assumed equal to the result's: checked at run time, an error says that this target cannot do the broadcast */
+			if (c->o->checks) {
+				const char *eqall = NULL;
+
+				for (int a = 0; a < x.nd; a++) if (unk[a]) { const char *e = arcmp(c, "eq", dimv(c, &x, a), outd[a + off]); eqall = eqall ? arb(c, "andi", eqall, e) : e; }
+				add_chk_i1(c, (eqall), "the iree backend cannot translate this graph for this device: operands have dimensions of unknown size that differ (one would have to broadcast from 1)");
+			}
+			unknown = false;
+			for (int a = 0; a < x.nd; a++) unk[a] = false;
+		}
+		if (unknown) {   /* a dimension that may be 1 or the result's: expanded with an index select (idx = size 1 ? 0 : j), which is also the identity for the equal size. No branch: a stablehlo.if with tensors cannot run on the host devices of IREE */
+			if (okc) add_chk_i1(c, (okc), "operands cannot be broadcast together (a dimension of unknown size differs)");
+			for (int a = 0; a < x.nd; a++) if (unk[a]) x = expand_axis(c, x, a, outd[a + off]);
+		}
+		{
+			V r;
+			bool dyn_out = false;
+
+			for (int k = 0; k < rnd; k++) if (rd[k] < 0) dyn_out = true;
+			if (!dyn_out) {
+				r = nv(c, x.dt, rnd, rd);
+				E(c, "    %s = stablehlo.broadcast_in_dim %s, dims = [%s] : (%s) -> %s\n", r.n, x.n, dims, TY(&x), TY(&r));
+			} else r = bcast_dyn(c, x, rnd, rd, dv, dims, ex, nex);
+			memcpy(r.sy, rs, sizeof rs);
+			ops[i] = r;
+		}
+	}
+	return !c->failed;
+}
+
+static bool align(T *c, V *ops, int n, int rnd, const int64_t *rd, bool unused) { (void)unused; return align_ex(c, ops, n, rnd, rd, NULL); }
+
+/* ---- elementwise arithmetic (operands already in the dtype and shape of the computation) ---- */
+
+static V cmpz(T *c, V x, const char *dir) { V z = fillv(c, &x, 0, 0); return cmp(c, dir, x, z); }
+
+/* numpy's floor_divide / remainder of floats (npy_divmod) */
+static V fdivmod(T *c, int op, V a, V b)
+{
+	if (a.dt == SK_FLOAT64) c->libm64 = true;
+	V m = bin(c, "remainder", a, b), diff = bin(c, "subtract", a, m), div = bin(c, "divide", diff, b);
+	V mnz = cmpz(c, m, "NE"), bneg = cmpz(c, b, "LT"), mneg = cmpz(c, m, "LT");
+	V adjust = bin(c, "and", mnz, cmp(c, "NE", bneg, mneg));   /* bool tensors: and/xor are fine on i1 */
+	V m2 = sel(c, adjust, bin(c, "add", m, b), m);
+
+	if (op == SKOP_REMAINDER) return m2;
+	{
+		V one = fillv(c, &a, 1, 1.0), d2 = sel(c, adjust, bin(c, "subtract", div, one), div);
+		V fl = un(c, "floor", d2), frac = bin(c, "subtract", d2, fl), half = fillv(c, &a, 0, 0.5);
+		V fl2 = sel(c, cmp(c, "GT", frac, half), bin(c, "add", fl, one), fl);
+		V bz = cmpz(c, b, "EQ"), q = bin(c, "divide", a, b);
+
+		return sel(c, bz, q, fl2);
+	}
+}
+
+static V idivmod(T *c, int op, V a, V b)
+{
+	V zero = fillv(c, &b, 0, 0), one = fillv(c, &b, 1, 0), bz = cmp(c, "EQ", b, zero);
+
+	if (is_uint(a.dt)) {
+		V bs = sel(c, bz, one, b), q = bin(c, op == SKOP_REMAINDER ? "remainder" : "divide", a, bs);
+
+		return sel(c, bz, zero, q);
+	} else {
+		V m1 = fillv(c, &b, -1, 0), bm = cmp(c, "EQ", b, m1), unsafe = bin(c, "or", bz, bm), bs = sel(c, unsafe, one, b);
+		V q = bin(c, "divide", a, bs), r = bin(c, "remainder", a, bs);
+		V rnz = cmp(c, "NE", r, zero), rneg = cmp(c, "LT", r, zero), bneg = cmp(c, "LT", bs, zero);
+		V adjust = bin(c, "and", rnz, cmp(c, "NE", rneg, bneg));
+
+		if (op == SKOP_REMAINDER) {
+			V r2 = sel(c, adjust, bin(c, "add", r, bs), r);
+
+			return sel(c, unsafe, zero, r2);   /* b == 0 and b == -1 give 0 */
+		} else {
+			V q2 = sel(c, adjust, bin(c, "subtract", q, one), q), neg = bin(c, "subtract", zero, a);
+
+			return sel(c, bz, zero, sel(c, bm, neg, q2));
+		}
+	}
+}
+
+/* C's pow for floats: IREE lowers power as exp(y*log(x)), which is NaN for a negative base and wrong for pow(x, 0) with x NaN */
+static V fpow(T *c, V a, V b)
+{
+	V ax = un(c, "abs", a), p = bin(c, "power", ax, b), zero = fillv(c, &a, 0, 0), one = fillv(c, &a, 1, 1.0), two = fillv(c, &a, 0, 2.0), half = fillv(c, &a, 0, 0.5);
+	V neg = cmp(c, "LT", a, zero), yint = cmp(c, "EQ", un(c, "floor", b), b);
+	V odd = bin(c, "and", yint, cmp(c, "NE", bin(c, "multiply", un(c, "floor", bin(c, "multiply", b, half)), two), b));
+	V nanv = bin(c, "divide", zero, zero), np = un(c, "negate", p);
+	V r = sel(c, neg, sel(c, yint, sel(c, odd, np, p), nanv), p);
+	V trivial = bin(c, "or", cmp(c, "EQ", b, zero), cmp(c, "EQ", a, one));
+
+	return sel(c, trivial, one, r);
+}
+
+static V num2(T *c, int op, V a, V b)
+{
+	switch (op) {
+	case SKOP_ADD: return bin(c, "add", a, b);
+	case SKOP_SUB: return bin(c, "subtract", a, b);
+	case SKOP_MUL: return bin(c, "multiply", a, b);
+	case SKOP_DIV: return bin(c, "divide", a, b);
+	case SKOP_POW: if (a.dt == SK_FLOAT64) c->libm64 = true; return is_float(a.dt) ? fpow(c, a, b) : bin(c, "power", a, b);
+	case SKOP_MAXIMUM: return bin(c, "maximum", a, b);
+	case SKOP_LESS: return cmp(c, "LT", a, b);
+	case SKOP_EQUAL: return cmp(c, "EQ", a, b);
+	case SKOP_BITWISE_AND: return bin(c, "and", a, b);
+	case SKOP_BITWISE_OR: return bin(c, "or", a, b);
+	case SKOP_BITWISE_XOR: return bin(c, "xor", a, b);
+	case SKOP_BITWISE_LEFT_SHIFT: return bin(c, "shift_left", a, b);
+	case SKOP_BITWISE_RIGHT_SHIFT: return bin(c, is_sint(a.dt) ? "shift_right_arithmetic" : "shift_right_logical", a, b);
+	case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: return is_float(a.dt) ? fdivmod(c, op, a, b) : idivmod(c, op, a, b);
+	}
+	fail(c, "operation %d is not an elementwise operation", op);
+	return a;
+}
+
+/* shifts: a negative signed count gives 0 (or -1 for negative right shifts), as the reference backend; StableHLO treats the count as unsigned, which does the same */
+
+static V binary_step(T *c, const sk_step *s, V a, V b)
+{
+	int cdt = s->dtype;
+	V ops[2];
+
+	if (s->op == SKOP_LESS || s->op == SKOP_EQUAL) cdt = ir_promote(a.dt, b.dt);
+	if (cdt < 0 || !hlo_element_type(cdt)) { fail(c, "no common dtype"); return a; }
+	{
+		int wdt = cdt;
+		bool lowf = is_low(cdt);   /* in Float32, the rounded result remembers the unrounded one */
+
+		if (lowf) wdt = SK_FLOAT32;
+		ops[0] = convert(c, a, wdt); ops[1] = convert(c, b, wdt);
+		if (!align(c, ops, 2, s->ndim, s->dims, false)) return a;
+		{
+			V r = num2(c, s->op, ops[0], ops[1]);
+
+			if (s->op == SKOP_LESS || s->op == SKOP_EQUAL) return r;
+			return round_wide(c, r, s->dtype);
+		}
+	}
+}
+
+/* ---- reductions ---- */
+
+static void axes_list(char *o, size_t n, const bool *mask, int nd)
+{
+	size_t p = 0;
+	bool first = true;
+
+	o[0] = 0;
+	for (int i = 0; i < nd; i++) if (mask[i]) { p += snprintf(o + p, n - p, "%s%d", first ? "" : ", ", i); first = false; }
+}
+
+static V reduce_step(T *c, const sk_step *s, V x)
+{
+	bool mask[ND] = {0}, keep = s->iv[0];
+	int acc, nd = x.nd, od = 0;
+	int64_t rd[ND];
+	char ax[64];
+	V init, xv, r;
+	const char *fn = s->op == SKOP_SUM ? "add" : s->op == SKOP_PROD ? "multiply" : "maximum";
+
+	if (s->iv[1]) { for (int i = 0; i < nd; i++) mask[i] = true; }
+	else for (uint32_t k = 2; k < s->niv; k++) mask[s->iv[k] < 0 ? s->iv[k] + nd : s->iv[k]] = true;
+	for (int i = 0; i < nd; i++) if (!mask[i]) rd[od++] = x.d[i];
+	if (s->op == SKOP_MAX) {
+		acc = x.dt == SK_BOOL ? SK_UINT8 : x.dt;
+	} else if (x.dt == SK_BOOL || is_sint(x.dt)) acc = SK_INT64;
+	else if (is_uint(x.dt)) acc = SK_UINT64;
+	else acc = is_low(x.dt) ? SK_FLOAT32 : x.dt;
+	xv = convert(c, x, acc);
+	if (s->op == SKOP_MAX) {
+		if (is_float(acc)) init = konst(c, acc, 0, -INFINITY);
+		else if (is_uint(acc)) init = konst(c, acc, 0, 0);
+		else init = konst(c, acc, bits(acc) == 64 ? INT64_MIN : -(1LL << (bits(acc) - 1)), 0);
+	} else init = konst(c, acc, s->op == SKOP_SUM ? 0 : 1, s->op == SKOP_SUM ? 0.0 : 1.0);
+	r = nv(c, acc, od, rd);
+	{ int q = 0; for (int i = 0; i < nd; i++) if (!mask[i]) r.sy[q++] = x.sy[i]; }
+	axes_list(ax, sizeof ax, mask, nd);
+	E(c, "    %s = stablehlo.reduce(%s init: %s) applies stablehlo.%s across dimensions = [%s] : (%s, %s) -> %s\n", r.n, xv.n, init.n, fn, ax, TY(&xv), TYS(acc), TY(&r));
+	if (keep) {
+		const char *dv[ND];
+		int64_t kd[ND] = {0};
+
+		for (int i = 0; i < nd; i++) { kd[i] = mask[i] ? 1 : x.d[i]; dv[i] = mask[i] ? NULL : dimv(c, &x, i); }
+		r = reshape_to(c, r, nd, kd, dv);
+		for (int i = 0; i < nd; i++) if (!mask[i]) r.sy[i] = x.sy[i];
+	}
+	if (x.dt == SK_BOOL && s->op == SKOP_MAX) return convert(c, r, SK_BOOL);
+	return s->op == SKOP_MAX ? convert(c, r, s->dtype) : round_wide(c, r, s->dtype);
+}
+
+/* ---- matmul ---- */
+
+static V matmul_step(T *c, const sk_step *s, V a, V b)
+{
+	int out = s->dtype, accdt = is_low(out) ? SK_FLOAT32 : out;
+	int na = a.nd, nb = b.nd;
+	V r;
+	int64_t rd[ND];
+	char bat[64] = "", con[64] = "";
+	bool a1 = na == 1, b1 = nb == 1;
+
+	a = convert(c, a, out); b = convert(c, b, out);
+	if (a1) {   /* [k] -> [1,k] */
+		int64_t d2[2] = { 1, a.d[0] };
+		const char *dv[2] = { NULL, dimv(c, &a, 0) };
+
+		a = reshape_to(c, a, 2, d2, dv); na = 2;
+	}
+	if (b1) {
+		int64_t d2[2] = { b.d[0], 1 };
+		const char *dv[2] = { dimv(c, &b, 0), NULL };
+
+		b = reshape_to(c, b, 2, d2, dv); nb = 2;
+	}
+	if (nb == 2 && b.d[1] == 1 && b.d[0] >= 0 && dynamic(&a) && na >= 2) {   /* a matrix-vector product with a dynamic number of rows: IREE cannot legalize the dot (a reshape with a dynamic result): multiply and reduce */
+		V aa = convert(c, a, accdt), bb = convert(c, b, accdt), brow, prod, init, red;
+		int64_t kd[1] = { b.d[0] }, od[ND];
+		const char *dv[ND], *dvo[ND];
+		char ax[16];
+
+		brow = reshape_to(c, bb, 1, kd, NULL);
+		for (int k = 0; k < na; k++) dv[k] = dimv(c, &aa, k);
+		{
+			V bcast = nv(c, accdt, na, aa.d);
+			const char *sh = shape_tensor(c, dv, na);
+
+			E(c, "    %s = \"stablehlo.dynamic_broadcast_in_dim\"(%s, %s) <{broadcast_dimensions = array<i64: %d>, known_expanding_dimensions = array<i64>, known_nonexpanding_dimensions = array<i64: 0>}> : (%s, tensor<%dxi64>) -> %s\n",
+				bcast.n, brow.n, sh, na - 1, TY(&brow), na, TY(&bcast));
+			prod = bin(c, "multiply", aa, bcast);
+		}
+		init = konst(c, accdt, 0, 0.0);
+		for (int k = 0; k < na - 1; k++) od[k] = aa.d[k];
+		red = nv(c, accdt, na - 1, od);
+		snprintf(ax, sizeof ax, "%d", na - 1);
+		E(c, "    %s = stablehlo.reduce(%s init: %s) applies stablehlo.add across dimensions = [%s] : (%s, %s) -> %s\n", red.n, prod.n, init.n, ax, TY(&prod), TYS(accdt), TY(&red));
+		for (int k = 0; k < na - 1; k++) { dvo[k] = aa.d[k] < 0 ? dimv(c, &aa, k) : NULL; }
+		od[na - 1] = 1; dvo[na - 1] = NULL;
+		if (b1) {   /* a vector: the added dimension is not kept */
+			for (int k = 0; k < na - 1; k++) red.sy[k] = a.sy[k];
+			return round_wide(c, red, out);
+		}
+		{
+			V r2 = reshape_to(c, red, na, od, dvo);
+
+			for (int k = 0; k < na - 1; k++) r2.sy[k] = a.sy[k];
+			return round_wide(c, r2, out);
+		}
+	}
+	if (nb == 2 && na > 2 && dynamic(&a)) {   /* IREE cannot legalize the flattening that dot_general of a dynamic [..., k] by [k, n] needs: do it here */
+		int64_t fd[2] = { -1, a.d[na - 1] };
+		const char *cnt = ic(c, 1), *dv2[2];
+		int64_t n1 = 1;
+		bool stat = true;
+		V fa, fr;
+		int64_t rd2[2], od[ND];
+		const char *dvo[ND];
+
+		for (int k = 0; k < na - 1; k++) { cnt = ar2(c, "muli", cnt, dimv(c, &a, k)); if (a.d[k] < 0) stat = false; else n1 *= a.d[k]; }
+		if (stat) fd[0] = n1;
+		dv2[0] = cnt; dv2[1] = NULL;
+		fa = reshape_to(c, a, 2, fd, dv2);
+		rd2[0] = fd[0]; rd2[1] = b.d[1];
+		fr = nv(c, accdt, 2, rd2);
+		E(c, "    %s = stablehlo.dot_general %s, %s, contracting_dims = [1] x [0] : (%s, %s) -> %s\n", fr.n, fa.n, b.n, TY(&fa), TY(&b), TY(&fr));
+		for (int k = 0; k < na - 1; k++) { od[k] = a.d[k]; dvo[k] = a.d[k] < 0 ? dimv(c, &a, k) : NULL; }
+		od[na - 1] = b.d[1]; dvo[na - 1] = NULL;
+		r = reshape_to(c, fr, na, od, dvo);
+		for (int k = 0; k < na - 1; k++) r.sy[k] = a.sy[k];
+		return round_wide(c, r, out);
+	}
+	{
+		int nbat = nb > 2 ? (na > 2 ? (na < nb ? nb : na) - 2 : nb - 2) : 0;
+		int64_t bd[ND];
+
+		if (nb > 2) {
+			/* batch dimensions: broadcast both operands to the common batch shape; dimensions of unknown size must be statically the same */
+			int64_t ra[ND], rb[ND];
+			V ab[2];
+
+			for (int k = 0; k < nbat; k++) {
+				int ia = k - (nbat - (na - 2)), ib = k - (nbat - (nb - 2));
+				int64_t da = ia >= 0 ? a.d[ia] : 1, db = ib >= 0 ? b.d[ib] : 1;
+
+				if (da < 0 || db < 0) { if (!(da < 0 && db < 0) && !(da < 0 ? db == 1 : da == 1)) {} }
+				bd[k] = da < 0 || db < 0 ? -1 : (da == 1 ? db : da);
+				if ((da < 0 && db != 1 && db >= 0) || (db < 0 && da != 1 && da >= 0) || (da < 0 && db < 0)) { /* equality assumed, see hlo_step_supported */ }
+				if (da < 0 || db < 0) bd[k] = da < 0 ? da : db;
+			}
+			for (int k = 0; k < nbat; k++) { ra[k] = bd[k]; rb[k] = bd[k]; }
+			ra[nbat] = a.d[na - 2]; ra[nbat + 1] = a.d[na - 1]; rb[nbat] = b.d[nb - 2]; rb[nbat + 1] = b.d[nb - 1];
+			ab[0] = a; ab[1] = b;
+			for (int k = 0; k < 2; k++) {
+				V x = ab[k];
+
+				if (x.nd == nbat + 2) { bool same = true; for (int q = 0; q < nbat; q++) if (x.d[q] != bd[q]) same = false; if (same) continue; }
+				{   /* a static expansion */
+					int64_t *rr = k == 0 ? ra : rb;
+					V one = x;
+					V y = nv(c, x.dt, nbat + 2, rr);
+					char dims[64] = "";
+					size_t p = 0;
+
+					for (int q = 0; q < x.nd; q++) p += snprintf(dims + p, sizeof dims - p, "%s%d", q ? ", " : "", q + (nbat + 2 - x.nd));
+					if (dynamic(&y)) { fail(c, "matmul: batch dimensions of unknown size that differ in rank"); return a; }
+					E(c, "    %s = stablehlo.broadcast_in_dim %s, dims = [%s] : (%s) -> %s\n", y.n, one.n, dims, TY(&one), TY(&y));
+					ab[k] = y;
+				}
+			}
+			a = ab[0]; b = ab[1]; na = a.nd; nb = b.nd;
+			{
+				size_t p = 0, q = 0;
+
+				for (int k = 0; k < nbat; k++) {
+					p += snprintf(bat + p, sizeof bat - p, "%s%d", k ? ", " : "", k);
+					(void)q;
+				}
+			}
+		}
+		{
+			int rn = 0;
+			char bs[64] = "";
+
+			if (nb > 2) {
+				snprintf(bs, sizeof bs, "batching_dims = [%s] x [%s], ", bat, bat);
+				for (int k = 0; k < nbat; k++) rd[rn++] = bd[k];
+			}
+			for (int k = 0; k < na - 1 - (nb > 2 ? nbat : 0) ; k++) rd[rn++] = a.d[(nb > 2 ? nbat : 0) + k];
+			rd[rn++] = b.d[nb - 1];
+			snprintf(con, sizeof con, "contracting_dims = [%d] x [%d]", na - 1, nb > 2 ? nbat : 0);
+			r = nv(c, accdt, rn, rd);
+			{ int q = 0; if (nb > 2) for (int k = 0; k < nbat; k++) r.sy[q++] = a.sy[k]; for (int k = 0; k < na - 1 - (nb > 2 ? nbat : 0); k++) r.sy[q++] = a.sy[(nb > 2 ? nbat : 0) + k]; r.sy[q] = b.sy[nb - 1]; }
+			E(c, "    %s = stablehlo.dot_general %s, %s, %s%s : (%s, %s) -> %s\n", r.n, a.n, b.n, bs, con, TY(&a), TY(&b), TY(&r));
+		}
+	}
+	if (a1 || b1) {   /* remove the added dimensions */
+		int64_t d2[ND];
+		const char *dv[ND];
+		int n2 = 0;
+
+		for (int k = 0; k < r.nd; k++) {
+			bool drop = (a1 && k == r.nd - 2) || (b1 && k == r.nd - 1);
+
+			if (a1 && b1 && (k == r.nd - 2 || k == r.nd - 1)) drop = true;
+			if (!drop) { d2[n2] = r.d[k]; dv[n2++] = r.d[k] < 0 ? dimv(c, &r, k) : NULL; }
+		}
+		r = reshape_to(c, r, n2, d2, dv);
+	}
+	return round_wide(c, r, out);
+}
+
+/* reverse; unsigned elements go through a signless bitcast (IREE cannot legalize the reversal of unsigned values) */
+static V reverse_v(T *c, V x, const char *dims)
+{
+	V xs = signless(c, x), r = nvlike(c, &xs, xs.dt);
+
+	E(c, "    %s = stablehlo.reverse %s, dims = [%s] : %s\n", r.n, xs.n, dims, TY(&xs));
+	if (xs.dt != x.dt) { V u = unsigned_again(c, r, x.dt); memcpy(u.sy, x.sy, sizeof u.sy); return u; }
+	memcpy(r.sy, x.sy, sizeof r.sy);
+	return r;
+}
+
+/* ---- movement ---- */
+
+#define OPV(i) getv(c, s->operands[i])
+
+static V getv(T *c, int32_t slot);
+static V *getp(T *c, int32_t slot);
+
+/* Python slice semantics: the length, and the first index in *first (dim >= 0) */
+static int64_t slice_range(int64_t dim, int64_t start, int64_t stop, int64_t step, int flags, int64_t *first)
+{
+	int64_t lo = step > 0 ? 0 : -1, hi = step > 0 ? dim : dim - 1, s, e;
+
+	if (flags & 1) s = step > 0 ? 0 : dim - 1; else { s = start < 0 ? start + dim : start; s = s < lo ? lo : s > hi ? hi : s; }
+	if (flags & 2) e = step > 0 ? dim : -1; else { e = stop < 0 ? stop + dim : stop; e = e < lo ? lo : e > hi ? hi : e; }
+	*first = s;
+	if (step > 0) return e > s ? (e - s + step - 1) / step : 0;
+	return s > e ? (s - e - step - 1) / -step : 0;
+}
+
+/* a scalar broadcast to the shape of `like` */
+static V fillt(T *c, V k, const V *like)
+{
+	V r = nvlike(c, like, k.dt);
+	const char *dims[ND], *sh;
+
+	if (like->nd == 0) return k;
+	for (int a = 0; a < like->nd; a++) dims[a] = dimv(c, like, a);
+	sh = shape_tensor(c, dims, like->nd);
+	E(c, "    %s = \"stablehlo.dynamic_broadcast_in_dim\"(%s, %s) <{broadcast_dimensions = array<i64>, known_expanding_dimensions = array<i64>, known_nonexpanding_dimensions = array<i64>}> : (%s, tensor<%dxi64>) -> %s\n",
+		r.n, k.n, sh, TY(&k), like->nd, TY(&r));
+	return r;
+}
+
+/* a Bool 0-d from a Bool tensor and a message */
+static void chk_tensor(T *c, V ok, const char *msg) { if (c->o->checks) add_chk(c, all_true(c, ok), msg); }
+
+/* Python slice normalisation as host scalars; n is the dimension. start/stop: NULL for None. Positive step: [s, e), else on the reversed axis */
+static void slice_bounds(T *c, const char *n, const char *start, const char *stop, int64_t step, const char **so, const char **eo)
+{
+	const char *zero = ic(c, 0), *m1 = ic(c, -1), *s, *e;
+
+	if (step > 0) {
+		if (start) { s = arsel(c, arcmp(c, "slt", start, zero), ar2(c, "addi", start, n), start); s = ar2(c, "maxsi", s, zero); s = ar2(c, "minsi", s, n); } else s = zero;
+		if (stop) { e = arsel(c, arcmp(c, "slt", stop, zero), ar2(c, "addi", stop, n), stop); e = ar2(c, "maxsi", e, zero); e = ar2(c, "minsi", e, n); } else e = n;
+		e = ar2(c, "maxsi", e, s);
+		*so = s; *eo = e;
+	} else {
+		const char *nm1 = ar2(c, "addi", n, m1);
+
+		if (start) { s = arsel(c, arcmp(c, "slt", start, zero), ar2(c, "addi", start, n), start); s = ar2(c, "maxsi", s, m1); s = ar2(c, "minsi", s, nm1); } else s = nm1;
+		if (stop) { e = arsel(c, arcmp(c, "slt", stop, zero), ar2(c, "addi", stop, n), stop); e = ar2(c, "maxsi", e, m1); e = ar2(c, "minsi", e, nm1); } else e = m1;
+		{   /* on the reversed axis: s' = n-1-s, e' = n-1-e */
+			const char *s2 = ar2(c, "subi", nm1, s), *e2 = ar2(c, "subi", nm1, e);
+
+			e2 = ar2(c, "maxsi", e2, s2);
+			*so = s2; *eo = e2;
+		}
+	}
+}
+
+static V slice_step(T *c, const sk_step *s, V x)
+{
+	uint32_t na = s->niv / 4;
+	V r = nv(c, x.dt, s->ndim, s->dims);
+	bool dyn_needed = false;
+
+	for (int a = (int)na; a < x.nd; a++) r.sy[a] = x.sy[a];
+
+	for (uint32_t i = 0; i < na; i++) {
+		int64_t flags = s->iv[4 * i + 3];
+
+		if (((flags >> 8) & 0xff) || ((flags >> 16) & 0xff) || x.d[i] < 0) dyn_needed = true;
+	}
+	if (na == 0) return x;
+	if (!dyn_needed) {
+		char rev[64] = "";
+		size_t rp = 0;
+		char spec[256] = "";
+		size_t sp = 0;
+		int nrev = 0;
+
+		for (int a = 0; a < x.nd; a++) {
+			int64_t st = 0, lim = x.d[a], stp = 1;
+
+			if ((uint32_t)a < na) {
+				int64_t first, len, flags = s->iv[4 * a + 3];
+
+				stp = s->iv[4 * a + 2];
+				len = slice_range(x.d[a], s->iv[4 * a], s->iv[4 * a + 1], stp, (int)flags, &first);
+				if (stp > 0) { st = first; lim = first + (len ? (len - 1) * stp + 1 : 0); }
+				else { int64_t last = first + (len - 1) * stp; st = len ? last : 0; lim = len ? first + 1 : 0; stp = -stp; rp += snprintf(rev + rp, sizeof rev - rp, "%s%d", nrev++ ? ", " : "", a); }
+			}
+			sp += snprintf(spec + sp, sizeof spec - sp, "%s%" PRId64 ":%" PRId64 ":%" PRId64, a ? ", " : "", st, lim, stp);
+		}
+		if (nrev) {   /* a negative step: slice (ascending) then reverse */
+			V t = nv(c, x.dt, s->ndim, s->dims);
+
+			E(c, "    %s = stablehlo.slice %s [%s] : (%s) -> %s\n", t.n, x.n, spec, TY(&x), TY(&t));
+			r = reverse_v(c, t, rev);
+			return r;
+		}
+		E(c, "    %s = stablehlo.slice %s [%s] : (%s) -> %s\n", r.n, x.n, spec, TY(&x), TY(&r));
+		return r;
+	}
+	{
+		const char *st[ND], *li[ND], *sr[ND], *sh_s, *sh_l, *sh_r;
+		V cur = x;
+		char rev[64] = "";
+		size_t rp = 0;
+		int nrev = 0;
+
+		for (int a = 0; a < x.nd; a++) {
+			if ((uint32_t)a < na && s->iv[4 * a + 2] < 0) { rp += snprintf(rev + rp, sizeof rev - rp, "%s%d", nrev++ ? ", " : "", a); }
+		}
+		if (nrev) cur = reverse_v(c, x, rev);
+		for (int a = 0; a < x.nd; a++) {
+			const char *n = dimv(c, &x, a);
+
+			if ((uint32_t)a < na) {
+				int64_t stp = s->iv[4 * a + 2], flags = s->iv[4 * a + 3];
+				int ds = (int)((flags >> 8) & 0xff), de = (int)((flags >> 16) & 0xff);
+				const char *a0 = (flags & 1) ? NULL : ds ? scalarv(c, getp(c, s->operands[ds])) : ic(c, s->iv[4 * a]);
+				const char *a1 = (flags & 2) ? NULL : de ? scalarv(c, getp(c, s->operands[de])) : ic(c, s->iv[4 * a + 1]);
+
+				if (ds && !(flags & 1)) a0 = scalarv(c, getp(c, s->operands[ds]));
+				slice_bounds(c, n, a0, a1, stp, &st[a], &li[a]);
+				sr[a] = ic(c, stp < 0 ? -stp : stp);
+			} else { st[a] = ic(c, 0); li[a] = n; sr[a] = ic(c, 1); }
+		}
+		sh_s = shape_tensor(c, st, x.nd); sh_l = shape_tensor(c, li, x.nd); sh_r = shape_tensor(c, sr, x.nd);
+		{
+			V t = nv(c, x.dt, s->ndim, s->dims);
+
+			for (int a = (int)na; a < x.nd; a++) t.sy[a] = x.sy[a];
+			E(c, "    %s = stablehlo.real_dynamic_slice %s, %s, %s, %s : (%s, tensor<%dxi64>, tensor<%dxi64>, tensor<%dxi64>) -> %s\n", t.n, cur.n, sh_s, sh_l, sh_r, TY(&cur), x.nd, x.nd, x.nd, TY(&t));
+			if (nrev) {   /* the result was cut from the reversed axes: its order is already the python order */
+				return t;
+			}
+			return t;
+		}
+	}
+}
+
+/* indices into [0, n): what an out of range index becomes once the check has recorded it (a gather or scatter of IREE does not bounds check on the CPU) */
+static V clamp_index(T *c, V v, V nb, V zb)
+{
+	V hi = bin(c, "subtract", nb, fillt(c, konst(c, SK_INT64, 1, 0), &v));
+
+	v = sel(c, cmp(c, "GT", v, hi), hi, v);
+	return sel(c, cmp(c, "LT", v, zb), zb, v);
+}
+
+static V take_step(T *c, const sk_step *s, V x, V idx)
+{
+	int ax = (int)s->iv[0], xn = x.nd, in = idx.nd;
+	V r = nv(c, x.dt, s->ndim, s->dims);
+	V i64v = convert(c, idx, SK_INT64);
+
+	if (ax < 0) ax += xn;
+	{ int q = 0; for (int a = 0; a < ax; a++) r.sy[q++] = x.sy[a]; for (int k = 0; k < in; k++) r.sy[q++] = idx.sy[k]; for (int a = ax + 1; a < xn; a++) r.sy[q++] = x.sy[a]; }
+	{   /* negative indices count from the end: -n <= idx < n */
+		V n = tensor_from_scalar(c, dimv(c, &x, ax), SK_INT64), z = konst(c, SK_INT64, 0, 0);
+		V nb = fillt(c, n, &i64v), zb = fillt(c, z, &i64v);
+		V neg = cmp(c, "LT", i64v, zb);
+
+		if (c->o->checks) {
+			V ge = cmp(c, "GE", i64v, bin(c, "subtract", zb, nb)), lt = cmp(c, "LT", i64v, nb);
+
+			chk_tensor(c, bin(c, "and", ge, lt), "take(): an index is out of bounds");
+		}
+		i64v = sel(c, neg, bin(c, "add", i64v, nb), i64v);
+		i64v = clamp_index(c, i64v, nb, zb);
+	}
+	if (dynamic(&x) || dynamic(&idx)) {
+		/* IREE lowers index_select with dynamic shapes only for a vector of indices: flatten them, select, and reshape the result */
+		V flat = i64v, sel_;
+		int64_t fd[1] = { -1 }, od[ND];
+		const char *dv1[1], *dvo[ND];
+		int q = 0;
+
+		if (idx.nd != 1) {
+			const char *cnt = ic(c, 1);
+
+			for (int k = 0; k < idx.nd; k++) cnt = ar2(c, "muli", cnt, dimv(c, &idx, k));
+			dv1[0] = cnt;
+			fd[0] = -1;
+			{
+				bool stat = true;
+				int64_t n1 = 1;
+
+				for (int k = 0; k < idx.nd; k++) { if (idx.d[k] < 0) stat = false; else n1 *= idx.d[k]; }
+				if (stat) fd[0] = n1;
+			}
+			flat = reshape_to(c, i64v, 1, fd, dv1);
+		}
+		{
+			int64_t sd[ND];
+
+			for (int a = 0; a < xn; a++) sd[a] = a == ax ? flat.d[0] : x.d[a];
+			sel_ = nv(c, x.dt, xn, sd);
+			E(c, "    %s = \"stablehlo.torch_index_select\"(%s, %s) <{dim = %d : i64, batch_dims = 0 : i64}> : (%s, %s) -> %s\n", sel_.n, x.n, flat.n, ax, TY(&x), TY(&flat), TY(&sel_));
+		}
+		if (idx.nd == 1) { memcpy(r.sy, sel_.sy, sizeof r.sy); return castto(c, sel_, r.d); }
+		for (int a = 0; a < ax; a++) { od[q] = x.d[a]; dvo[q++] = x.d[a] >= 0 ? NULL : dimv(c, &x, a); }
+		for (int k = 0; k < idx.nd; k++) { od[q] = idx.d[k]; dvo[q++] = idx.d[k] >= 0 ? NULL : dimv(c, &idx, k); }
+		for (int a = ax + 1; a < xn; a++) { od[q] = x.d[a]; dvo[q++] = x.d[a] >= 0 ? NULL : dimv(c, &x, a); }
+		{
+			V out = reshape_to(c, sel_, q, od, dvo);
+
+			memcpy(out.sy, r.sy, sizeof out.sy);
+			return castto(c, out, r.d);
+		}
+	}
+	{
+		int64_t d2[ND];
+		V ix;
+		char off[64] = "", ss[96] = "";
+		size_t p = 0, q = 0;
+		int no = 0;
+
+		for (int k = 0; k < in; k++) d2[k] = idx.d[k];
+		d2[in] = 1;
+		ix = nv(c, SK_INT64, in + 1, d2);
+		E(c, "    %s = stablehlo.reshape %s : (%s) -> %s\n", ix.n, i64v.n, TY(&i64v), TY(&ix));
+		for (int a = 0; a < xn; a++) {
+			q += snprintf(ss + q, sizeof ss - q, "%s%" PRId64, a ? ", " : "", a == ax ? 1 : x.d[a]);
+			if (a != ax) p += snprintf(off + p, sizeof off - p, "%s%d", no++ ? ", " : "", a < ax ? a : a - 1 + in);
+		}
+		E(c, "    %s = \"stablehlo.gather\"(%s, %s) <{dimension_numbers = #stablehlo.gather<offset_dims = [%s], collapsed_slice_dims = [%d], start_index_map = [%d], index_vector_dim = %d>, indices_are_sorted = false, slice_sizes = array<i64: %s>}> : (%s, %s) -> %s\n",
+			r.n, x.n, ix.n, off, ax, ax, in, ss, TY(&x), TY(&ix), TY(&r));
+	}
+	return r;
+}
+
+static V scatter_step(T *c, const sk_step *s, V x, V idx, V upd)
+{
+	int ax = (int)s->iv[0], xn = x.nd, in = idx.nd, wd = x.dt;
+	V i64v = convert(c, idx, SK_INT64), n, z, neg, ix, r, xx, uu;
+	int64_t d2[ND];
+	char win[64] = "";
+	size_t p = 0;
+	int nw = 0;
+
+	if (ax < 0) ax += xn;
+	n = tensor_from_scalar(c, dimv(c, &x, ax), SK_INT64);
+	z = konst(c, SK_INT64, 0, 0);
+	neg = cmp(c, "LT", i64v, fillt(c, z, &i64v));
+	i64v = sel(c, neg, bin(c, "add", i64v, fillt(c, n, &i64v)), i64v);
+	if (c->o->checks) {
+		V ge = cmp(c, "GE", i64v, fillt(c, z, &i64v)), lt = cmp(c, "LT", i64v, fillt(c, n, &i64v));
+
+		chk_tensor(c, bin(c, "and", ge, lt), "scatter_add(): an index is out of range");
+	}
+	i64v = clamp_index(c, i64v, fillt(c, n, &i64v), fillt(c, z, &i64v));
+	for (int k = 0; k < in; k++) d2[k] = idx.d[k];
+	d2[in] = 1;
+	ix = nv(c, SK_INT64, in + 1, d2);
+	{
+		const char *dv[ND];
+
+		for (int k = 0; k < in; k++) dv[k] = idx.d[k] < 0 ? dimv(c, &idx, k) : NULL;
+		dv[in] = NULL;
+		ix = reshape_to(c, i64v, in + 1, d2, dv);
+	}
+	for (int a = 0; a < xn; a++) if (a != ax) p += snprintf(win + p, sizeof win - p, "%s%d", nw++ ? ", " : "", a < ax ? a : a - 1 + in);
+	if (is_low(wd)) { xx = convert(c, x, SK_FLOAT32); uu = convert(c, upd, SK_FLOAT32); } else { xx = x; uu = convert(c, upd, wd); }
+	{   /* the updates take the static sizes that the indices and x know (IREE compares them statically) */
+		int64_t md[ND] = {0};
+		int q = 0;
+
+		for (int k = 0; k < ax; k++, q++) md[q] = xx.d[k] >= 0 ? xx.d[k] : uu.d[q];
+		for (int k = 0; k < in; k++, q++) md[q] = idx.d[k] >= 0 ? idx.d[k] : uu.d[q];
+		for (int k = ax + 1; k < xn; k++, q++) md[q] = xx.d[k] >= 0 ? xx.d[k] : uu.d[q];
+		uu = castto(c, uu, md);
+	}
+	{   /* IREE's scatter wants the update dimensions as [indices..., window...]: transpose */
+		int perm[ND], np_ = 0;
+		int64_t td[ND];
+		char pl[96] = "";
+		size_t pp = 0;
+		V tu;
+
+		for (int k = ax; k < ax + in; k++) perm[np_++] = k;
+		for (int k = 0; k < ax; k++) perm[np_++] = k;
+		for (int k = ax + in; k < uu.nd; k++) perm[np_++] = k;
+		for (int k = 0; k < np_; k++) { td[k] = uu.d[perm[k]]; pp += snprintf(pl + pp, sizeof pl - pp, "%s%d", k ? ", " : "", perm[k]); }
+		tu = nv(c, uu.dt, uu.nd, td);
+		E(c, "    %s = stablehlo.transpose %s, dims = [%s] : (%s) -> %s\n", tu.n, uu.n, pl, TY(&uu), TY(&tu));
+		uu = tu;
+		win[0] = 0;
+		pp = 0;
+		for (int k = 0; k < xn - 1; k++) pp += snprintf(win + pp, sizeof win - pp, "%s%d", k ? ", " : "", in + k);
+	}
+	r = nvlike(c, &xx, xx.dt);
+	E(c, "    %s = \"stablehlo.scatter\"(%s, %s, %s) <{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [%s], inserted_window_dims = [%d], scatter_dims_to_operand_dims = [%d], index_vector_dim = %d>, indices_are_sorted = false, unique_indices = false}> ({\n"
+		"      ^bb0(%%a%u: %s, %%b%u: %s):\n        %%s%u = stablehlo.add %%a%u, %%b%u : %s\n        stablehlo.return %%s%u : %s\n    }) : (%s, %s, %s) -> %s\n",
+		r.n, xx.n, ix.n, uu.n, win, ax, ax, in, c->uniq, TYS(xx.dt), c->uniq, TYS(xx.dt), c->uniq, c->uniq, c->uniq, TYS(xx.dt), c->uniq, TYS(xx.dt), TY(&xx), TY(&ix), TY(&uu), TY(&r));
+	c->uniq++;
+	return convert(c, r, s->dtype);
+}
+
+/* topk(): one stable sort of the operand along the axis with its positions (NaN is the greatest, ties keep the lower position first), then the first k */
+static V topk_step(T *c, const sk_step *s, int slot, V x)
+{
+	int64_t k = s->iv[0];
+	int ax = (int)s->iv[1], nd = x.nd, wdt = is_low(x.dt) ? SK_FLOAT32 : x.dt;
+	bool largest = s->iv[2] != 0, dyn = false, fl = is_float(x.dt);
+	V key, idx, r;
+	uint32_t ci;
+	const char *tn = NULL;
+
+	for (int a = 0; a < nd; a++) if (x.d[a] < 0) dyn = true;
+	for (ci = 0; ci < c->ntk; ci++) if (c->tk[ci].slot == s->operands[0] && c->tk[ci].iv[0] == s->iv[0] && c->tk[ci].iv[1] == s->iv[1] && c->tk[ci].iv[2] == s->iv[2]) break;
+	if (ci == c->ntk) {
+		V ik = nv(c, wdt, nd, x.d), ii = nv(c, SK_INT64, nd, x.d), ky = convert(c, x, wdt), io = nv(c, SK_INT64, nd, x.d);
+		unsigned u = c->uniq++;
+		char cmpk[2600];
+
+		(void)slot;
+		if (c->ntk == 8) { fail(c, "too many topk operations in one module"); return x; }
+		if (!dyn) E(c, "    %s = stablehlo.iota dim = %d : %s\n", io.n, ax, TY(&io));
+		else {
+			const char *dv[ND];
+
+			for (int a = 0; a < nd; a++) dv[a] = dimv(c, &x, a);
+			E(c, "    %s = \"stablehlo.dynamic_iota\"(%s) <{iota_dimension = %d : i64}> : (tensor<%dxi64>) -> %s\n", io.n, shape_tensor(c, dv, nd), ax, nd, TY(&io));
+		}
+		tn = sn(c);
+		{   /* "x goes before y": the key order (NaN the greatest), and equal keys by position: the sort need not be stable for the result to be */
+			char before1[700], before2[700];
+
+			for (int side = 0; side < 2; side++) {
+				const char *x1 = side ? "r" : "l", *y1 = side ? "l" : "r";
+				char *dst = side ? before2 : before1;
+				unsigned v = u * 2 + (unsigned)side;
+
+				if (fl) snprintf(dst, 700,
+					"        %%g%u = stablehlo.compare %s, %%%s%u, %%%s%u, FLOAT : (%s, %s) -> tensor<i1>\n"
+					"        %%nl%u = stablehlo.compare NE, %%%s%u, %%%s%u, FLOAT : (%s, %s) -> tensor<i1>\n"
+					"        %%nr%u = stablehlo.compare NE, %%%s%u, %%%s%u, FLOAT : (%s, %s) -> tensor<i1>\n"
+					"        %%q%u = stablehlo.not %%%s%u : tensor<i1>\n"
+					"        %%a%u = stablehlo.and %%%s%u, %%q%u : tensor<i1>\n"
+					"        %%o%u = stablehlo.or %%g%u, %%a%u : tensor<i1>\n",
+					v, largest ? "GT" : "LT", x1, u, y1, u, TYS(wdt), TYS(wdt),
+					v, x1, u, x1, u, TYS(wdt), TYS(wdt),
+					v, y1, u, y1, u, TYS(wdt), TYS(wdt),
+					v, largest ? "nr" : "nl", v,
+					v, largest ? "nl" : "nr", v, v,
+					v, v, v);
+				else snprintf(dst, 700, "        %%o%u = stablehlo.compare %s, %%%s%u, %%%s%u, SIGNED : (%s, %s) -> tensor<i1>\n", v, largest ? "GT" : "LT", x1, u, y1, u, TYS(wdt), TYS(wdt));
+			}
+			snprintf(cmpk, sizeof cmpk, "%s%s"
+				"        %%t1%u = stablehlo.not %%o%u : tensor<i1>\n"
+				"        %%t2%u = stablehlo.not %%o%u : tensor<i1>\n"
+				"        %%tie%u = stablehlo.and %%t1%u, %%t2%u : tensor<i1>\n"
+				"        %%pos%u = stablehlo.compare LT, %%li%u, %%ri%u, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>\n"
+				"        %%w%u = stablehlo.and %%tie%u, %%pos%u : tensor<i1>\n"
+				"        %%fin%u = stablehlo.or %%o%u, %%w%u : tensor<i1>\n",
+				before1, before2, u, u * 2, u, u * 2 + 1, u, u, u, u, u, u, u, u, u, u, u * 2, u);
+		}
+		E(c, "    %s:2 = \"stablehlo.sort\"(%s, %s) <{dimension = %d : i64, is_stable = true}> ({\n"
+			"      ^bb0(%%l%u: %s, %%r%u: %s, %%li%u: tensor<i64>, %%ri%u: tensor<i64>):\n%s        stablehlo.return %%fin%u : tensor<i1>\n"
+			"    }) : (%s, %s) -> (%s, %s)\n", tn, ky.n, io.n, ax, u, TYS(wdt), u, TYS(wdt), u, u, cmpk, u, TY(&ky), TY(&io), TY(&ik), TY(&ii));
+		snprintf(ik.n, sizeof ik.n, "%s#0", tn);
+		snprintf(ii.n, sizeof ii.n, "%s#1", tn);
+		c->tk[ci].slot = s->operands[0]; memcpy(c->tk[ci].iv, s->iv, sizeof c->tk[ci].iv); c->tk[ci].key = ik; c->tk[ci].idx = ii;
+		c->ntk++;
+		if (c->o->checks && x.d[ax] < 0) add_chk_i1(c, arcmp(c, "sle", ic(c, k), dimv(c, &x, ax)), "topk(): k is larger than the axis");
+	}
+	key = c->tk[ci].key; idx = c->tk[ci].idx;
+	{
+		V src = s->op == SKOP_TOPK_INDICES ? idx : key;
+
+		r = nv(c, src.dt, s->ndim, s->dims);
+		for (int a = 0; a < nd; a++) if (a != ax) r.sy[a] = x.sy[a];
+		if (!dyn) {
+			char spec[256] = "";
+			size_t sp = 0;
+
+			for (int a = 0; a < nd; a++) sp += (size_t)snprintf(spec + sp, sizeof spec - sp, "%s0:%" PRId64 ":1", a ? ", " : "", a == ax ? k : x.d[a]);
+			E(c, "    %s = stablehlo.slice %s [%s] : (%s) -> %s\n", r.n, src.n, spec, TY(&src), TY(&r));
+		} else {
+			const char *st[ND], *li[ND], *sr[ND];
+
+			for (int a = 0; a < nd; a++) { st[a] = ic(c, 0); li[a] = a == ax ? ic(c, k) : dimv(c, &x, a); sr[a] = ic(c, 1); }
+			E(c, "    %s = stablehlo.real_dynamic_slice %s, %s, %s, %s : (%s, tensor<%dxi64>, tensor<%dxi64>, tensor<%dxi64>) -> %s\n", r.n, src.n, shape_tensor(c, st, nd), shape_tensor(c, li, nd), shape_tensor(c, sr, nd), TY(&src), nd, nd, nd, TY(&r));
+		}
+		if (s->op == SKOP_TOPK_VALUES && r.dt != s->dtype) r = convert(c, r, s->dtype);
+	}
+	return r;
+}
+
+static V update_slice_step(T *c, const sk_step *s, V x, V v)
+{
+	int nd = x.nd;
+	const char *st[ND];
+	V r;
+	const char *okc = NULL;
+
+	for (int a = 0; a < nd; a++) {
+		const char *start = s->iv[2 * a + 1] ? scalarv(c, getp(c, s->operands[s->iv[2 * a + 1]])) : ic(c, s->iv[2 * a]);
+		const char *fits = arb(c, "andi", arcmp(c, "sge", start, ic(c, 0)), arcmp(c, "sle", ar2(c, "addi", start, dimv(c, &v, a)), dimv(c, &x, a)));
+
+		st[a] = start;
+		okc = okc ? arb(c, "andi", okc, fits) : fits;
+	}
+	if (okc && c->o->checks) add_chk_i1(c, (okc), "update_slice(): the region does not fit the tensor");
+	v = convert(c, v, x.dt);
+	if (!dynamic(&x) && !dynamic(&v)) {
+		V idx[ND];
+		char al[512] = "", ty[512] = "";
+		size_t p = 0, q = 0;
+
+		for (int a = 0; a < nd; a++) {
+			idx[a] = s->iv[2 * a + 1] ? convert(c, getv(c, s->operands[s->iv[2 * a + 1]]), SK_INT64) : konst(c, SK_INT64, s->iv[2 * a], 0);
+			p += snprintf(al + p, sizeof al - p, ", %s", idx[a].n);
+			q += snprintf(ty + q, sizeof ty - q, ", %s", TYS(SK_INT64));
+		}
+		r = nvlike(c, &x, x.dt);
+		E(c, "    %s = stablehlo.dynamic_update_slice %s, %s%s : (%s, %s%s) -> %s\n", r.n, x.n, v.n, al, TY(&x), TY(&v), ty, TY(&r));
+		return r;
+	}
+	/* dynamic shapes: v is expanded to the size of x along every axis with an index select (clamped), and a mask picks the region */
+	{
+		V g = v, mask = fillv(c, &x, 1, 0);
+		V mk;
+
+		(void)mk;
+		mask = nvlike(c, &x, SK_BOOL);
+		{
+			V tr = konst(c, SK_BOOL, 1, 0);
+
+			mask = fillt(c, tr, &x);
+		}
+		for (int a = 0; a < nd; a++) {
+			const char *xd = dimv(c, &x, a), *vd = dimv(c, &v, a);
+			V io = nv(c, SK_INT64, 1, (int64_t[]){ -1 }), ix, sk, lo, hi, cl;
+			const char *sh = shape_tensor(c, (const char *[]){ xd }, 1);
+			int64_t gd[ND];
+			V ng;
+
+			E(c, "    %s = \"stablehlo.dynamic_iota\"(%s) <{iota_dimension = 0 : i64}> : (tensor<1xi64>) -> %s\n", io.n, sh, TY(&io));
+			sk = tensor_from_scalar(c, st[a], SK_INT64);
+			{
+				V skb = fillt(c, sk, &io), rel = bin(c, "subtract", io, skb);
+				V z = konst(c, SK_INT64, 0, 0), top = tensor_from_scalar(c, ar2(c, "subi", vd, ic(c, 1)), SK_INT64);
+
+				lo = z; hi = top;
+				cl = nvlike(c, &rel, SK_INT64);
+				E(c, "    %s = stablehlo.clamp %s, %s, %s : (%s, %s, %s) -> %s\n", cl.n, lo.n, rel.n, hi.n, TYS(SK_INT64), TY(&rel), TYS(SK_INT64), TY(&cl));
+				ix = cl;
+				{
+					V inr = bin(c, "and", cmp(c, "GE", rel, fillt(c, z, &rel)), cmp(c, "LT", rel, fillt(c, tensor_from_scalar(c, vd, SK_INT64), &rel)));
+					V bm = nvlike(c, &x, SK_BOOL);
+					const char *dv[ND], *shx;
+
+					for (int k = 0; k < nd; k++) dv[k] = dimv(c, &x, k);
+					shx = shape_tensor(c, dv, nd);
+					E(c, "    %s = \"stablehlo.dynamic_broadcast_in_dim\"(%s, %s) <{broadcast_dimensions = array<i64: %d>, known_expanding_dimensions = array<i64>, known_nonexpanding_dimensions = array<i64: 0>}> : (%s, tensor<%dxi64>) -> %s\n",
+						bm.n, inr.n, shx, a, TY(&inr), nd, TY(&bm));
+					mask = bin(c, "and", mask, bm);
+				}
+			}
+			memcpy(gd, g.d, sizeof gd);
+			gd[a] = x.d[a];
+			ng = nv(c, g.dt, nd, gd);
+			E(c, "    %s = \"stablehlo.torch_index_select\"(%s, %s) <{dim = %d : i64, batch_dims = 0 : i64}> : (%s, %s) -> %s\n", ng.n, g.n, ix.n, a, TY(&g), TY(&ix), TY(&ng));
+			g = ng;
+		}
+		{
+			V gx = castto(c, g, x.d);
+
+			return sel(c, mask, gx, x);
+		}
+	}
+}
+
+/* ---- the step switch ---- */
+
+typedef struct { T *c; int32_t *arg_slot; uint32_t narg, cap; bool *defined; } G;
+static _Thread_local G *cur_g;
+
+static V *getp(T *c, int32_t slot)
+{
+	G *g = cur_g;
+	V *v = &c->val[slot];
+
+	if (!g->defined[slot] && !v->n[0]) {
+		const sk_step *s = &c->p->steps[slot];
+
+		if (s->ndim < 0) { fail(c, "a value of unknown rank"); v->dt = SK_FLOAT32; snprintf(v->n, sizeof v->n, "%%bad"); return v; }
+		if (s->dtype < 0 || !hlo_element_type(s->dtype)) { fail(c, "a value of dtype %s", s->dtype < 0 ? "unknown" : ir_dt_name(s->dtype)); v->dt = SK_FLOAT32; snprintf(v->n, sizeof v->n, "%%bad"); return v; }
+		v->dt = s->dtype; v->nd = s->ndim;
+		for (int i = 0; i < s->ndim; i++) { v->d[i] = s->dims[i] >= 0 ? s->dims[i] : -1; if (v->d[i] < 0) v->sy[i] = ++c->nsym; }
+		snprintf(v->n, sizeof v->n, "%%arg%u", g->narg);
+		if (g->narg == g->cap) { g->cap = g->cap ? g->cap * 2 : 16; g->arg_slot = erealloc(g->arg_slot, g->cap * sizeof(int32_t)); }
+		g->arg_slot[g->narg++] = slot;
+	}
+	return v;
+}
+static V getv(T *c, int32_t slot) { return *getp(c, slot); }
+
+static V arange_step(T *c, const sk_step *s)
+{
+	bool is_f = s->iv[3];
+	uint32_t mask = (uint32_t)s->iv[5], next = 0;
+	int w = is_f ? SK_FLOAT64 : SK_INT64;
+	V io, r;
+	int64_t len = s->iv[4];
+	const char *bnd[3] = { NULL, NULL, NULL };
+	double fb[3] = {0};
+	int64_t ib[3] = {0};
+
+	for (int k = 0; k < 3; k++) {
+		if (mask & (1u << k)) bnd[k] = scalarv(c, getp(c, s->operands[next++]));
+		else if (is_f) memcpy(&fb[k], &s->iv[k], 8);
+		else ib[k] = s->iv[k];
+	}
+	if (is_f && mask) { fail(c, "arange of floating point values with run-time bounds"); return konst(c, SK_FLOAT32, 0, 0); }
+	if (len >= 0) {
+		io = nv(c, w, 1, &len);
+		E(c, "    %s = stablehlo.iota dim = 0 : %s\n", io.n, TY(&io));
+	} else {   /* run-time bounds: length = max(0, ceil((stop - start) / step)) */
+		const char *a = bnd[0] ? bnd[0] : ic(c, ib[0]), *b = bnd[1] ? bnd[1] : ic(c, ib[1]), *st = bnd[2] ? bnd[2] : ic(c, ib[2]);
+		const char *diff = ar2(c, "subi", b, a), *one = ic(c, 1), *neg = arcmp(c, "slt", st, ic(c, 0));
+		const char *num = arsel(c, neg, ar2(c, "subi", diff, ar2(c, "addi", st, ar2(c, "subi", ic(c, 0), one))), ar2(c, "addi", diff, ar2(c, "subi", st, one)));
+		const char *ln = ar2(c, "maxsi", ic(c, 0), ar2(c, "divsi", num, st));
+		const char *sh = shape_tensor(c, &ln, 1);
+
+		io = nv(c, w, 1, (int64_t[]){ -1 });
+		E(c, "    %s = \"stablehlo.dynamic_iota\"(%s) <{iota_dimension = 0 : i64}> : (tensor<1xi64>) -> %s\n", io.n, sh, TY(&io));
+	}
+	{
+		V st, a0, prod, sum;
+
+		if (is_f) { st = konst(c, w, 0, fb[2]); a0 = konst(c, w, 0, fb[0]); }
+		else {
+			st = bnd[2] ? tensor_from_scalar(c, bnd[2], w) : konst(c, w, ib[2], 0);
+			a0 = bnd[0] ? tensor_from_scalar(c, bnd[0], w) : konst(c, w, ib[0], 0);
+		}
+		prod = bin(c, "multiply", io, fillt(c, st, &io));
+		sum = bin(c, "add", prod, fillt(c, a0, &io));
+		r = convert(c, sum, s->dtype);
+	}
+	return r;
+}
+
+static V full_step(T *c, const sk_step *s)
+{
+	int nd = (int)s->niv - 1;
+	V k = konst(c, s->dtype, s->iv[s->niv - 1], s->fv), r;
+	int64_t d[ND] = {0};
+	const char *dv[ND];
+	bool dyn = false;
+
+	for (int a = 0; a < nd; a++) {
+		int64_t e = s->iv[a];
+
+		if (e <= -SK_DYN) { d[a] = -1; dv[a] = scalarv(c, getp(c, s->operands[-e - SK_DYN])); dyn = true; }
+		else { d[a] = e; dv[a] = ic(c, e); }
+	}
+	r = nv(c, s->dtype, nd, d);
+	if (nd == 0) return k;
+	if (!dyn) { E(c, "    %s = stablehlo.broadcast_in_dim %s, dims = [] : (%s) -> %s\n", r.n, k.n, TYS(s->dtype), TY(&r)); return r; }
+	{
+		const char *sh = shape_tensor(c, dv, nd);
+
+		E(c, "    %s = \"stablehlo.dynamic_broadcast_in_dim\"(%s, %s) <{broadcast_dimensions = array<i64>, known_expanding_dimensions = array<i64>, known_nonexpanding_dimensions = array<i64>}> : (%s, tensor<%dxi64>) -> %s\n", r.n, k.n, sh, TYS(s->dtype), nd, TY(&r));
+	}
+	return r;
+}
+
+/* dimension values of a reshape/broadcast target; entries: literal, -1 (inferred, reshape), -9..-2 (copy), <= -1000 (operand). `dv` receives the scalars */
+static V reshape_step(T *c, const sk_step *s, V x)
+{
+	int nd = (int)s->niv;
+	int64_t d[ND];
+	const char *dv[ND], *infer_at = NULL;
+	int inf = -1;
+	bool dyn = false;
+
+	for (int a = 0; a < nd; a++) {
+		int64_t e = s->iv[a];
+
+		d[a] = s->dims[a] >= 0 ? s->dims[a] : -1;
+		if (e >= 0) dv[a] = ic(c, e);
+		else if (e == -1) { dv[a] = NULL; inf = a; }
+		else if (e >= -9) dv[a] = dimv(c, &x, (int)(-e - 2));
+		else if (e <= -SK_DYN) dv[a] = scalarv(c, getp(c, s->operands[-e - SK_DYN]));
+		else { fail(c, "bad reshape attribute"); return x; }
+		if (d[a] < 0) dyn = true;
+	}
+	if (inf >= 0 && d[inf] < 0) {
+		const char *tot = ic(c, 1), *oth = ic(c, 1);
+
+		for (int a = 0; a < x.nd; a++) tot = ar2(c, "muli", tot, dimv(c, &x, a));
+		for (int a = 0; a < nd; a++) if (a != inf) oth = ar2(c, "muli", oth, dv[a]);
+		dv[inf] = ar2(c, "divsi", tot, oth);
+		infer_at = dv[inf];
+	} else if (inf >= 0) dv[inf] = ic(c, d[inf]);
+	(void)infer_at;
+	if (c->o->checks && dyn) {   /* the element count must be preserved */
+		const char *tot = ic(c, 1), *prod = ic(c, 1);
+
+		for (int a = 0; a < x.nd; a++) tot = ar2(c, "muli", tot, dimv(c, &x, a));
+		for (int a = 0; a < nd; a++) prod = ar2(c, "muli", prod, dv[a]);
+		add_chk_i1(c, (arcmp(c, "eq", tot, prod)), "reshape(): the number of elements does not match the target shape");
+	}
+	return reshape_to(c, x, nd, d, dv);
+}
+
+static V broadcast_step(T *c, const sk_step *s, V x)
+{
+	int nd = (int)s->niv;
+	V one[1] = { x };
+	int64_t d[ND];
+	const char *dv[ND];
+	bool dyn = false;
+
+	for (int a = 0; a < nd; a++) {
+		int64_t e = s->iv[a];
+
+		d[a] = s->dims[a] >= 0 ? s->dims[a] : -1;
+		if (e >= 0) dv[a] = ic(c, e);
+		else dv[a] = scalarv(c, getp(c, s->operands[-e - SK_DYN]));
+		if (d[a] < 0) dyn = true;
+	}
+	if (!dyn) {
+		if (!align(c, one, 1, nd, d, true)) return x;
+		return one[0];
+	}
+	/* dimensions known only at run time */
+	if (!align_ex(c, one, 1, nd, d, dv)) return x;
+	return one[0];
+}
+
+static V unary_step(T *c, const sk_step *s, V x)
+{
+	int out = s->dtype;
+
+	if (s->op == SKOP_NEG) {
+		x = convert(c, x, out);
+		if (is_uint(out)) return bin(c, "subtract", fillv(c, &x, 0, 0), x);
+		return un(c, "negate", x);
+	}
+	{
+		int wdt = is_low(out) ? SK_FLOAT32 : out;
+		V r, xx = convert(c, x, wdt);
+
+		if (wdt == SK_FLOAT64 && s->op != SKOP_SQRT && s->op != SKOP_RECIPROCAL) c->libm64 = true;
+		switch (s->op) {
+		case SKOP_EXP: r = un(c, "exponential", xx); break;
+		case SKOP_LOG: r = un(c, "log", xx); break;
+		case SKOP_SQRT: r = un(c, "sqrt", xx); break;
+		case SKOP_SIN: r = un(c, "sine", xx); break;
+		case SKOP_COS: r = un(c, "cosine", xx); break;
+		case SKOP_TANH: r = un(c, "tanh", xx); break;
+		case SKOP_SIGMOID: r = un(c, "logistic", xx); break;
+		case SKOP_ERF: r = nvlike(c, &xx, xx.dt); E(c, "    %s = chlo.erf %s : %s -> %s\n", r.n, xx.n, TY(&xx), TY(&r)); break;
+		case SKOP_RECIPROCAL: r = bin(c, "divide", fillv(c, &xx, 1, 1.0), xx); break;
+		default: fail(c, "unary operation %d", s->op); return x;
+		}
+		return round_wide(c, r, out);
+	}
+}
+
+static bool host_binary(T *c, const sk_step *s, int slot)
+{
+	const char *op = NULL, *a, *b, *r;
+	V *va, *vb, t;
+
+	if (s->ndim != 0 || s->dtype != SK_INT64 || s->noperands != 2) return false;
+	switch (s->op) {
+	case SKOP_ADD: op = "addi"; break; case SKOP_SUB: op = "subi"; break; case SKOP_MUL: op = "muli"; break;
+	case SKOP_MAXIMUM: op = "maxsi"; break;
+	default: return false;
+	}
+	va = getp(c, s->operands[0]); vb = getp(c, s->operands[1]);
+	if (!va->hv[0] && !vb->hv[0]) return false;
+	if (va->nd != 0 || vb->nd != 0 || !is_int(va->dt) || !is_int(vb->dt)) return false;
+	a = scalarv(c, va); b = scalarv(c, vb);
+	r = ar2(c, op, a, b);
+	t = tensor_from_scalar(c, r, SK_INT64);
+	snprintf(t.hv, sizeof t.hv, "%s", r);
+	c->val[slot] = t;
+	return true;
+}
+
+static void step_op(T *c, int slot)
+{
+	const sk_step *s = &c->p->steps[slot];
+	V r;
+
+	switch (s->op) {
+	case SKOP_CONSTANT: fail(c, "internal: a CONSTANT in the translated steps"); return;
+	case SKOP_EXTERNAL: case SKOP_EXTERNAL_OUTPUT:
+		fail(c, "'%s' is an opaque external node (an operator without a decomposition into primitives): only the backend that names it can run it", s->name ? s->name : "?");
+		return;
+	case SKOP_RESHAPE: r = reshape_step(c, s, OPV(0)); break;
+	case SKOP_PERMUTE_DIMS: {
+		V x = OPV(0);
+		char p[64] = "";
+		size_t o = 0;
+
+		r = nv(c, x.dt, s->ndim, s->dims);
+		for (uint32_t i = 0; i < s->niv; i++) { o += snprintf(p + o, sizeof p - o, "%s%" PRId64, i ? ", " : "", s->iv[i]); r.sy[i] = x.sy[s->iv[i]]; }
+		E(c, "    %s = stablehlo.transpose %s, dims = [%s] : (%s) -> %s\n", r.n, x.n, p, TY(&x), TY(&r));
+		break;
+	}
+	case SKOP_BROADCAST_TO: r = broadcast_step(c, s, OPV(0)); break;
+	case SKOP_SLICE: r = slice_step(c, s, OPV(0)); break;
+	case SKOP_PAD: {
+		V x = OPV(0), pv = konst(c, x.dt, s->iv[s->niv - 1], s->fv);
+		int n = (int)(s->niv - 1) / 2;
+		char lo[96] = "", hi[96] = "", in[96] = "";
+		size_t a = 0, b = 0, d = 0;
+
+		r = nv(c, x.dt, s->ndim, s->dims);
+		for (int i = 0; i < n; i++) if (s->iv[2 * i] == 0 && s->iv[2 * i + 1] == 0) r.sy[i] = x.sy[i];
+		for (int i = 0; i < n; i++) {
+			a += snprintf(lo + a, sizeof lo - a, "%s%" PRId64, i ? ", " : "", s->iv[2 * i]);
+			b += snprintf(hi + b, sizeof hi - b, "%s%" PRId64, i ? ", " : "", s->iv[2 * i + 1]);
+			d += snprintf(in + d, sizeof in - d, "%s0", i ? ", " : "");
+		}
+		E(c, "    %s = stablehlo.pad %s, %s, low = [%s], high = [%s], interior = [%s] : (%s, %s) -> %s\n", r.n, x.n, pv.n, lo, hi, in, TY(&x), TYS(x.dt), TY(&r));
+		break;
+	}
+	case SKOP_FLIP: {
+		V x = OPV(0);
+		char p[64] = "";
+		size_t o = 0;
+
+		if (s->niv == 0) { r = x; break; }
+		for (uint32_t i = 0; i < s->niv; i++) o += snprintf(p + o, sizeof p - o, "%s%" PRId64, i ? ", " : "", s->iv[i]);
+		r = reverse_v(c, x, p);
+		break;
+	}
+	case SKOP_UPDATE_SLICE: r = update_slice_step(c, s, OPV(0), OPV(1)); break;
+	case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_RECIPROCAL:
+	case SKOP_COS: case SKOP_TANH: case SKOP_ERF: case SKOP_SIGMOID:
+		r = unary_step(c, s, OPV(0)); break;
+	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_MAXIMUM:
+		if (host_binary(c, s, slot)) return;
+		/* fall through */
+	case SKOP_DIV: case SKOP_POW: case SKOP_LESS: case SKOP_EQUAL: case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER:
+	case SKOP_BITWISE_AND: case SKOP_BITWISE_OR: case SKOP_BITWISE_XOR: case SKOP_BITWISE_LEFT_SHIFT: case SKOP_BITWISE_RIGHT_SHIFT: {
+		V a = OPV(0), b = OPV(1);
+
+		if (s->op == SKOP_POW && is_sint(s->dtype) && c->o->checks) {   /* a negative integer exponent is an error */
+			V e = convert(c, b, s->dtype), z = fillv(c, &e, 0, 0);
+
+			chk_tensor(c, cmp(c, "GE", e, z), "pow(): integers to negative integer powers are not allowed");
+		}
+		r = binary_step(c, s, a, b);
+		break;
+	}
+	case SKOP_WHERE: {
+		int wdt = is_low(s->dtype) ? SK_FLOAT32 : s->dtype;
+		V cnd = OPV(0), a = convert(c, OPV(1), wdt), b = convert(c, OPV(2), wdt), ops[3];
+
+		ops[0] = cnd; ops[1] = a; ops[2] = b;
+		if (!align(c, ops, 3, s->ndim, s->dims, false)) return;
+		r = round_wide(c, sel(c, ops[0], ops[1], ops[2]), s->dtype);
+		break;
+	}
+	case SKOP_CAST: r = convert(c, OPV(0), s->dtype); if (r.n == OPV(0).n || !strcmp(r.n, OPV(0).n)) { /* same dtype: still a new value */ } break;
+	case SKOP_SUM: case SKOP_MAX: case SKOP_PROD: r = reduce_step(c, s, OPV(0)); break;
+	case SKOP_MATMUL: r = matmul_step(c, s, OPV(0), OPV(1)); break;
+	case SKOP_TAKE: r = take_step(c, s, OPV(0), OPV(1)); break;
+	case SKOP_SCATTER_ADD: r = scatter_step(c, s, OPV(0), OPV(1), OPV(2)); break;
+	case SKOP_TOPK_VALUES: case SKOP_TOPK_INDICES: r = topk_step(c, s, slot, OPV(0)); break;
+	case SKOP_FULL: r = full_step(c, s); break;
+	case SKOP_ARANGE: r = arange_step(c, s); break;
+	case SKOP_CONTIGUOUS: r = OPV(0); break;
+	case SKOP_SHAPE_OF: {
+		V x = OPV(0);
+		const char *dv[ND];
+		int64_t n = x.nd;
+
+		for (int a = 0; a < x.nd; a++) dv[a] = dimv(c, &x, a);
+		r = nv(c, SK_INT64, 1, &n);
+		E(c, "    %s = tensor.from_elements", r.n);
+		for (int a = 0; a < x.nd; a++) E(c, "%s %s", a ? "," : "", dv[a]);
+		E(c, " : %s\n", TY(&r));
+		break;
+	}
+	case SKOP_DIM: {
+		V x = OPV(0);
+		const char *d = dimv(c, &x, (int)s->iv[0]);
+
+		r = tensor_from_scalar(c, d, SK_INT64);
+		snprintf(r.hv, sizeof r.hv, "%s", d);
+		break;
+	}
+	case SKOP_CONCAT: {
+		V ops[64], x;
+		char list[2048] = "", tys[4096] = "";
+		size_t a = 0, b = 0;
+
+		if (s->noperands > 64) { fail(c, "concat of more than 64 tensors"); return; }
+		r = nv(c, s->dtype, s->ndim, s->dims);
+		for (uint32_t j = 0; j < s->noperands; j++) {
+			ops[j] = convert(c, OPV(j), s->dtype);
+			a += snprintf(list + a, sizeof list - a, "%s%s", j ? ", " : "", ops[j].n);
+			b += snprintf(tys + b, sizeof tys - b, "%s%s", j ? ", " : "", TY(&ops[j]));
+		}
+		x = ops[0];
+		for (int a = 0; a < r.nd; a++) if (a != s->iv[0]) r.sy[a] = x.sy[a];
+		E(c, "    %s = stablehlo.concatenate %s, dim = %" PRId64 " : (%s) -> %s\n", r.n, list, s->iv[0], tys, TY(&r));
+		break;
+	}
+	default: fail(c, "operation %d is not translated", s->op); return;
+	}
+	if (c->failed) return;
+	/* the declared type of the step wins where this translation knows less (a dimension the builder resolved): tensor.cast */
+	if (r.nd == s->ndim && s->ndim > 0 && r.dt == s->dtype) {
+		int64_t d[ND] = {0};
+
+		for (int i = 0; i < s->ndim; i++) d[i] = s->dims[i] >= 0 ? s->dims[i] : -1;
+		r = castto(c, r, d);
+	}
+	c->val[slot] = r;
+}
+
+/* ---- support ---- */
+
+bool hlo_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen)
+{
+	const sk_step *s = &p->steps[i];
+
+#define NO(...) do { snprintf(why, whylen, __VA_ARGS__); return false; } while (0)
+	if (s->kind != SK_STEP_OP || s->op == SKOP_CONSTANT) {
+		if (s->dtype < 0) NO("a value whose dtype is not known yet");
+		if (!hlo_element_type(s->dtype)) NO("dtype %s has no StableHLO type here", ir_dt_name(s->dtype));
+		if (s->ndim < 0) NO("a value of unknown rank");
+		for (int a = 0; a < s->ndim; a++) if (s->dims[a] == 0) NO("a tensor with a zero-length dimension (the reference backend defines those)");
+		return true;
+	}
+	if (s->op == SKOP_EXTERNAL || s->op == SKOP_EXTERNAL_OUTPUT) NO("'%s' is an opaque external node: only the backend that names it can run it", s->name ? s->name : "external");
+	if (s->dtype >= 0 && !hlo_element_type(s->dtype)) NO("an operation of dtype %s has no StableHLO type here", ir_dt_name(s->dtype));
+	if (s->dtype < 0 || s->ndim < 0) NO("an operation whose dtype or rank is not known at build time");
+	for (int a = 0; a < s->ndim; a++) if (s->dims[a] == 0) NO("a tensor with a zero-length dimension (the reference backend defines those)");
+	if (is_uint(s->dtype)) for (int a = 0; a < s->ndim; a++) if (s->dims[a] < 0) NO("an unsigned tensor with a dimension of unknown size (IREE cannot legalize the dimension queries of unsigned types)");
+	for (uint32_t j = 0; j < s->noperands; j++) {
+		const sk_step *o = &p->steps[s->operands[j]];
+
+		if (o->op == SKOP_EXTERNAL) continue;
+		if (o->dtype >= 0 && is_uint(o->dtype)) for (int a = 0; a < o->ndim; a++) if (o->dims[a] < 0) NO("an unsigned tensor with a dimension of unknown size (IREE cannot legalize the dimension queries of unsigned types)");
+		if (o->dtype < 0 || !hlo_element_type(o->dtype)) NO("an operand of dtype %s", o->dtype < 0 ? "unknown (a weak scalar)" : ir_dt_name(o->dtype));
+		if (o->ndim < 0) NO("an operand of unknown rank");
+	}
+	if (s->op == SKOP_SLICE) for (uint32_t k = 0; k < s->niv / 4; k++) if (s->iv[4 * k + 2] < -1) NO("a slice with a negative step other than -1 (IREE miscompiles a strided slice that is reversed)");
+	if (s->op == SKOP_FLIP) {
+		const sk_step *o = &p->steps[s->operands[0]];
+
+		if (o->kind == SK_STEP_OP && o->op == SKOP_SLICE) for (uint32_t k = 0; k < o->niv / 4; k++) if (o->iv[4 * k + 2] > 1) NO("a flip of a strided slice (IREE miscompiles it)");
+	}
+	switch (s->op) {
+	case SKOP_MATMUL: {
+		const sk_step *a = &p->steps[s->operands[0]], *b = &p->steps[s->operands[1]];
+
+		if (is_uint(a->dtype) && a->dtype != s->dtype) NO("a matmul of an unsigned operand converted to another dtype (IREE sign extends it wrongly when it fuses the conversion into the contraction)");
+		if (is_uint(b->dtype) && b->dtype != s->dtype) NO("a matmul of an unsigned operand converted to another dtype (IREE sign extends it wrongly when it fuses the conversion into the contraction)");
+		if (!is_float(s->dtype) && (a->dtype != s->dtype || b->dtype != s->dtype)) NO("an integer matmul of operands of other dtypes than the result (IREE sign extends them wrongly after the conversion)");
+
+		if (b->ndim > 2 && a->ndim > 2) {
+			int nb = (a->ndim > b->ndim ? a->ndim : b->ndim) - 2;
+
+			for (int k = 0; k < nb; k++) {
+				int ia = k - (nb - (a->ndim - 2)), ib = k - (nb - (b->ndim - 2));
+				int64_t da = ia >= 0 ? a->dims[ia] : 1, db = ib >= 0 ? b->dims[ib] : 1;
+
+				if ((da < 0) != (db < 0) && da != 1 && db != 1) NO("matmul with batch dimensions of which only one is known");
+				if (da < 0 && db < 0 && ia != ib) NO("matmul with batch dimensions of unknown size and different ranks");
+			}
+		}
+		break;
+	}
+	case SKOP_TOPK_VALUES: case SKOP_TOPK_INDICES:
+		if (is_uint(p->steps[s->operands[0]].dtype)) NO("topk of unsigned integers (kept to the reference backend)");
+		break;
+	case SKOP_ARANGE:
+		if (s->iv[3] && s->iv[5]) NO("arange of floating point values with run-time bounds");
+		break;
+	case SKOP_BITWISE_LEFT_SHIFT: case SKOP_BITWISE_RIGHT_SHIFT:
+		break;
+	case SKOP_POW:
+		if (is_int(s->dtype)) NO("integer pow (IREE's does not wrap like the reference backend)");
+		break;
+	}
+	return true;
+#undef NO
+}
+
+/* The conjunction of n 0-d Bool tensors, in a tree of chunks of 8: each chunk is a concatenation and a reduction, one dispatch of at most 9 buffers (CUDA allows 16 buffers per
+ * dispatch, and a chain of elementwise `and` of hundreds of checks would be fused into one) */
+static V and_many(T *c, V *f, uint32_t n)
+{
+	while (n > 1) {
+		uint32_t m = 0;
+
+		for (uint32_t i = 0; i < n; i += 8) {
+			uint32_t k = n - i < 8 ? n - i : 8;
+
+			if (k == 1) { f[m++] = f[i]; continue; }
+			{
+				smart_str list = {0}, tys = {0};
+				int64_t cnt = k;
+				V vec;
+
+				for (uint32_t j = 0; j < k; j++) {
+					V one = nv(c, SK_INT32, 1, (int64_t[]){ 1 });
+					V w = convert(c, f[i + j], SK_INT32);
+
+					E(c, "    %s = stablehlo.reshape %s : (tensor<i32>) -> tensor<1xi32>\n", one.n, w.n);
+					if (j) { smart_str_appends(&list, ", "); smart_str_appends(&tys, ", "); }
+					smart_str_appends(&list, one.n);
+					smart_str_appends(&tys, "tensor<1xi32>");
+				}
+				smart_str_0(&list); smart_str_0(&tys);
+				vec = nv(c, SK_INT32, 1, &cnt);
+				E(c, "    %s = stablehlo.concatenate %s, dim = 0 : (%s) -> %s\n", vec.n, ZSTR_VAL(list.s), ZSTR_VAL(tys.s), TY(&vec));
+				smart_str_free(&list); smart_str_free(&tys);
+				f[m++] = all_true(c, vec);
+			}
+		}
+		n = m;
+	}
+	return f[0];
+}
+
+/* ---- the module ---- */
+
+bool hlo_translate(const sk_program *p, const int32_t *steps, uint32_t n, const int32_t *out_slots, uint32_t nout, const hlo_opts *o, hlo_module *m, char *err, size_t errlen)
+{
+	T c;
+	G g;
+	smart_str head = {0};
+	bool ok;
+
+	memset(&c, 0, sizeof c);
+	memset(&g, 0, sizeof g);
+	memset(m, 0, sizeof *m);
+	c.p = p; c.o = o; c.err = err; c.errlen = errlen;
+	c.val = ecalloc(p->nsteps, sizeof(V));
+	g.defined = ecalloc(p->nsteps, 1);
+	cur_g = &g;
+	for (uint32_t i = 0; i < n; i++) {
+		const sk_step *s = &p->steps[steps[i]];
+
+		if (s->kind == SK_STEP_OP && s->op != SKOP_CONSTANT) g.defined[steps[i]] = true;
+	}
+	for (uint32_t i = 0; i < n && !c.failed; i++) {
+		if (!g.defined[steps[i]]) continue;
+		step_op(&c, steps[i]);
+	}
+	ok = !c.failed;
+	if (ok) flush_chk_i1(&c);
+	if (ok) {
+		V ret[256];
+		uint32_t nr = 0;
+		V chk = {0};
+
+		for (uint32_t k = 0; k < nout; k++) {
+			V *v = getp(&c, out_slots[k]);
+
+			if (!v->n[0] || c.failed) { ok = false; break; }
+			ret[nr++] = *v;
+			if (nr >= 255) { fail(&c, "too many outputs"); ok = false; break; }
+		}
+		if (ok && c.nchk) {
+			/* the checks: 0-d Bool tensors; those with the same message are and-ed, and the vector of them is the last result */
+			uint32_t ng = 0;
+			V *grp = emalloc(c.nchk * sizeof(V));
+			char **gmsg = emalloc(c.nchk * sizeof(char *));
+			smart_str list = {0}, tys = {0};
+			int64_t cnt;
+
+			{
+				V **lists = emalloc(c.nchk * sizeof(V *));
+				uint32_t *cnts = ecalloc(c.nchk, sizeof(uint32_t));
+
+				for (uint32_t k = 0; k < c.nchk; k++) {
+					uint32_t g;
+
+					for (g = 0; g < ng; g++) if (!strcmp(gmsg[g], c.chk_msg[k])) break;
+					if (g == ng) { gmsg[ng] = c.chk_msg[k]; lists[ng] = emalloc(c.nchk * sizeof(V)); cnts[ng] = 0; ng++; }
+					lists[g][cnts[g]++] = c.chk[k];
+				}
+				for (uint32_t g = 0; g < ng; g++) { grp[g] = and_many(&c, lists[g], cnts[g]); efree(lists[g]); }
+				efree(lists); efree(cnts);
+			}
+			for (uint32_t g = 0; g < ng; g++) {   /* as 32-bit integers: narrow stores of tiny tensors race on Vulkan */
+				V f32 = convert(&c, grp[g], SK_INT32), one = nv(&c, SK_INT32, 1, (int64_t[]){ 1 });
+
+				E(&c, "    %s = stablehlo.reshape %s : (tensor<i32>) -> tensor<1xi32>\n", one.n, f32.n);
+				if (g) { smart_str_appends(&list, ", "); smart_str_appends(&tys, ", "); }
+				smart_str_appends(&list, one.n);
+				smart_str_appends(&tys, "tensor<1xi32>");
+				c.chk_msg[g] = gmsg[g];
+			}
+			smart_str_0(&list); smart_str_0(&tys);
+			cnt = (int64_t)ng;
+			c.nchk = ng;
+			chk = nv(&c, SK_INT32, 1, &cnt);
+			if (ng == 1) snprintf(chk.n, sizeof chk.n, "%s", ZSTR_VAL(list.s));   /* (IREE cannot lower the concatenation of one vector) */
+			else E(&c, "    %s = stablehlo.concatenate %s, dim = 0 : (%s) -> %s\n", chk.n, ZSTR_VAL(list.s), ZSTR_VAL(tys.s), TY(&chk));
+			ret[nr++] = chk;
+			smart_str_free(&list); smart_str_free(&tys);
+			efree(grp); efree(gmsg);
+		}
+		if (ok) {
+			smart_str_appends(&head, "module @m {\n  func.func @main(");
+			for (uint32_t i = 0; i < g.narg; i++) {
+				V *a = &c.val[g.arg_slot[i]];
+
+				smart_str_appends(&head, i ? ", " : "");
+				smart_str_appends(&head, a->n);
+				smart_str_appends(&head, ": ");
+				smart_str_appends(&head, TY(a));
+			}
+			smart_str_appends(&head, ") -> (");
+			for (uint32_t i = 0; i < nr; i++) { if (i) smart_str_appends(&head, ", "); smart_str_appends(&head, TY(&ret[i])); }
+			smart_str_appends(&head, ") {\n");
+			smart_str_append_smart_str(&head, &c.b);
+			smart_str_appends(&head, "    return ");
+			for (uint32_t i = 0; i < nr; i++) { if (i) smart_str_appends(&head, ", "); smart_str_appends(&head, ret[i].n); }
+			smart_str_appends(&head, " : ");
+			for (uint32_t i = 0; i < nr; i++) { if (i) smart_str_appends(&head, ", "); smart_str_appends(&head, TY(&ret[i])); }
+			smart_str_appends(&head, "\n  }\n}\n");
+			smart_str_0(&head);
+			{   /* an empty list is spelled array<i64> */
+				static const char pat[] = "array<i64: >";
+				smart_str t = {0};
+				const char *q = ZSTR_VAL(head.s), *hit;
+
+				while ((hit = strstr(q, pat))) { smart_str_appendl(&t, q, (size_t)(hit - q)); smart_str_appends(&t, "array<i64>"); q = hit + sizeof pat - 1; }
+				smart_str_appends(&t, q);
+				smart_str_free(&head);
+				head = t;
+			}
+			m->text = head;
+			m->narg = g.narg;
+			m->arg_slot = g.arg_slot;
+			m->nout = nout;
+			m->out_slot = nout ? emalloc(nout * sizeof(int32_t)) : NULL;
+			m->out_dynamic = ecalloc(nout ? nout : 1, 1);
+			for (uint32_t k = 0; k < nout; k++) { m->out_slot[k] = out_slots[k]; m->out_dynamic[k] = dynamic(&ret[k]); }
+			m->libm64 = c.libm64;
+			m->nchk = c.nchk;
+			m->chk_msg = c.nchk ? emalloc(c.nchk * sizeof(char *)) : NULL;
+			for (uint32_t k = 0; k < c.nchk; k++) m->chk_msg[k] = estrdup(c.chk_msg[k]);
+			g.arg_slot = NULL;
+		}
+	}
+	smart_str_free(&c.b);
+	if (!ok) { smart_str_free(&head); if (g.arg_slot) efree(g.arg_slot); }
+	for (uint32_t i = 0; i < c.narena; i++) efree(c.arena[i]);
+	if (c.arena) efree(c.arena);
+	if (c.chk) efree(c.chk);
+	if (c.chk_msg) efree(c.chk_msg);
+	efree(c.val); efree(g.defined);
+	cur_g = NULL;
+	return ok;
+}
+
+void hlo_module_free(hlo_module *m)
+{
+	smart_str_free(&m->text);
+	if (m->arg_slot) efree(m->arg_slot);
+	if (m->out_slot) efree(m->out_slot);
+	if (m->out_dynamic) efree(m->out_dynamic);
+	for (uint32_t i = 0; i < m->nchk; i++) efree(m->chk_msg[i]);
+	if (m->chk_msg) efree(m->chk_msg);
+	memset(m, 0, sizeof *m);
+}

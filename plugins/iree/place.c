@@ -1,0 +1,835 @@
+/* Placement: which device runs which part of a program. A program that does not fit one device is cut along the program order into stages, each on a device, activations move between
+ * devices through host memory. The plan is a pure function of the program, the candidate devices with their memory (or the caps the caller gave), their profile (measured, or the defaults by
+ * kind), the bounds of the symbolic dimensions (or the shapes of the first inputs) and the pins: the same arguments give the same plan.
+ *
+ * The choice is a dynamic programme over the cut positions of the program and the devices: the cheapest sequence of blocks (a device each) by the estimated time of the blocks (a roofline per operation
+ * from the profile) plus what it costs to move the activations between devices, with every block within the memory of its device. A device may appear twice (cpu -> vulkan -> cuda -> vulkan -> cuda -> cpu),
+ * but only when that is at least 10% faster than the best plan that uses each device once.
+ *
+ * A placement target is a (backend, device) pair: cost data (profile keys: "iree-cuda:0", "onnxruntime:cuda:0", "ggml:cuda:0" ...) is kept per pair, and a stage carries its backend. Only the iree
+ * backend executes today, so every target here is ("iree", device). Mixing backends (onnxruntime on cuda:0 for 4-bit matmuls, ggml on cuda:0 for GGUF K-quants, iree on vulkan:0) needs only
+ * more candidates in the list the DP runs over and a run of each stage by its backend; hand-overs between targets go through host memory (hop_time()). Where a zero-copy hand-over plugs in: two
+ * targets on the same physical device (equal `phys`) could exchange ext-buffers device tensors in place -- a shared device memory object, with CUDA context/stream ordering by events -- and
+ * hop_time() would return only the synchronisation cost for such a pair.
+ *
+ * Memory of a stage = the weights it reads (captured tensors, once per stage) + the activations (its largest intermediate plus what crosses out of it) + the state: the inputs it consumes (a KV cache) and the
+ * program outputs it produces, all at the maximum size of the symbolic dimensions. Devices that are the same physical GPU (equal `phys`, e.g. iree-cuda:0 and iree-vulkan:0 on one card) share
+ * one budget. Where a stage ends is chosen among the cut positions of the last fifth of what fits, by the least activation bytes that have to cross. */
+#include "ir.h"
+#include <math.h>
+
+static uint64_t elem_bytes(int dt)
+{
+	uint32_t sz = ir_dt_size(dt);
+
+	return sz ? sz : (uint64_t)(ir_dt_bits(dt) + 7) / 8;
+}
+
+typedef struct {
+	const ir_place_in *in;
+	uint64_t E_typ, E_max;             /* the size assumed for dimensions of unknown size (typical: time and transfers; maximum: memory) */
+	uint32_t n;                        /* ops */
+	int32_t *op_step;                  /* position -> program step */
+	int32_t *step_pos;                 /* program step -> position (-1: not an op in the list) */
+	uint64_t *bytes_max, *bytes_typ;   /* per position: bytes of the result */
+	uint64_t *cross_typ;               /* per cut position p (0..n): activation bytes alive across a cut before position p (typical sizes) */
+	uint64_t *cross_max;
+	uint64_t *param_bytes;             /* per param index */
+	uint64_t *param_extra;             /* scratch */
+} pctx;
+
+/* the size of dimension `ax` of `s`: its declared size, the named bound, or what the actual input had, or the assumed extent */
+static uint64_t dim_size(const pctx *c, const sk_step *s, int ax, bool maximum)
+{
+	if (s->dims[ax] >= 0) return (uint64_t)s->dims[ax];
+	if (s->kind == SK_STEP_INPUT) {
+		uint64_t actual = 0;
+
+		if (c->in->inputs && c->in->inputs[s->index] && ax < c->in->inputs[s->index]->dl_tensor.ndim) actual = (uint64_t)c->in->inputs[s->index]->dl_tensor.shape[ax];
+		if (s->dim_names && s->dim_names[ax]) {
+			for (uint32_t k = 0; k < c->in->ndims; k++) if (!strcmp(c->in->dims[k].name, s->dim_names[ax])) return (uint64_t)(maximum ? c->in->dims[k].max : c->in->dims[k].typical);
+		}
+		if (actual) return maximum && actual < c->E_max ? c->E_max : actual;
+	}
+	return maximum ? c->E_max : c->E_typ;
+}
+
+static uint64_t step_bytes(const pctx *c, const sk_step *s, bool maximum)
+{
+	uint64_t n = 1;
+
+	if (s->dtype < 0 || s->ndim < 0) return 0;
+	for (int a = 0; a < s->ndim; a++) n *= dim_size(c, s, a, maximum);
+	return n * elem_bytes(s->dtype);
+}
+
+static uint64_t tensor_bytes(const DLManagedTensorVersioned *t)
+{
+	uint64_t n = 1;
+	int dt;
+
+	if (!t || (dt = ir_dtype_of(t)) < 0) return 0;
+	for (int a = 0; a < t->dl_tensor.ndim; a++) n *= (uint64_t)t->dl_tensor.shape[a];
+	return n * elem_bytes(dt);
+}
+
+static bool op_in_list(const sk_step *s) { return s->kind == SK_STEP_OP && s->op != SKOP_CONSTANT && s->op != SKOP_EXTERNAL_OUTPUT; }
+
+static void pctx_init(pctx *c, const ir_place_in *in)
+{
+	const sk_program *p = in->p;
+	uint64_t typ = 1, mx = 1;
+
+	memset(c, 0, sizeof *c);
+	c->in = in;
+	/* the extent of unknown dimensions: the largest actual input dimension that is unknown at build time, and the largest bound */
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step *s = &p->steps[i];
+
+		if (s->kind != SK_STEP_INPUT || !in->inputs || !in->inputs[s->index]) continue;
+		{
+			const DLTensor *ti = &in->inputs[s->index]->dl_tensor;
+
+			for (int a = 0; a < s->ndim && a < ti->ndim; a++) if (s->dims[a] < 0 && (uint64_t)ti->shape[a] > typ) typ = (uint64_t)ti->shape[a];
+		}
+	}
+	mx = typ;
+	for (uint32_t k = 0; k < in->ndims; k++) {
+		if ((uint64_t)in->dims[k].max > mx) mx = (uint64_t)in->dims[k].max;
+		if (!in->have_actual && (uint64_t)in->dims[k].typical > typ) typ = (uint64_t)in->dims[k].typical;
+	}
+	c->E_typ = typ;
+	c->E_max = mx;
+	c->step_pos = emalloc((p->nsteps + 1) * sizeof(int32_t));
+	c->op_step = emalloc((p->nsteps + 1) * sizeof(int32_t));
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		c->step_pos[i] = -1;
+		if (op_in_list(&p->steps[i])) { c->step_pos[i] = (int32_t)c->n; c->op_step[c->n++] = (int32_t)i; }
+	}
+	c->bytes_max = ecalloc(c->n + 1, sizeof(uint64_t));
+	c->bytes_typ = ecalloc(c->n + 1, sizeof(uint64_t));
+	c->cross_typ = ecalloc(c->n + 2, sizeof(uint64_t));
+	c->cross_max = ecalloc(c->n + 2, sizeof(uint64_t));
+	c->param_bytes = ecalloc(p->nparams + 1, sizeof(uint64_t));
+	c->param_extra = ecalloc(p->nparams + 1, sizeof(uint64_t));
+	for (uint32_t k = 0; k < p->nparams; k++) c->param_bytes[k] = in->params ? tensor_bytes(in->params[k]) : 0;
+	for (uint32_t q = 0; q < c->n; q++) {
+		const sk_step *s = &p->steps[c->op_step[q]];
+
+		c->bytes_max[q] = step_bytes(c, s, true);
+		c->bytes_typ[q] = step_bytes(c, s, false);
+	}
+	{   /* the activation bytes alive across each cut: produced before it, used at or after it */
+		int64_t *dt = ecalloc(c->n + 2, sizeof(int64_t)), *dm = ecalloc(c->n + 2, sizeof(int64_t));
+		int32_t *last = emalloc((p->nsteps + 1) * sizeof(int32_t));
+
+		for (uint32_t i = 0; i < p->nsteps; i++) last[i] = -1;
+		for (uint32_t q = 0; q < c->n; q++) {
+			const sk_step *s = &p->steps[c->op_step[q]];
+
+			for (uint32_t j = 0; j < s->noperands; j++) {
+				int32_t o = s->operands[j], po = c->step_pos[o];
+
+				if (po < 0 && p->steps[o].op == SKOP_EXTERNAL_OUTPUT && c->step_pos[p->steps[o].operands[0]] >= 0) po = c->step_pos[p->steps[o].operands[0]];
+				if (po >= 0 && last[o] < (int32_t)q) last[o] = (int32_t)q;
+			}
+		}
+		for (uint32_t q = 0; q < c->n; q++) {
+			int32_t slot = c->op_step[q];
+
+			if (last[slot] > (int32_t)q) {   /* alive across the cuts q+1 .. last */
+				dt[q + 1] += (int64_t)c->bytes_typ[q]; dt[last[slot] + 1] -= (int64_t)c->bytes_typ[q];
+				dm[q + 1] += (int64_t)c->bytes_max[q]; dm[last[slot] + 1] -= (int64_t)c->bytes_max[q];
+			}
+		}
+		{
+			int64_t at = 0, am = 0;
+
+			for (uint32_t q = 0; q <= c->n; q++) { at += dt[q]; am += dm[q]; c->cross_typ[q] = (uint64_t)at; c->cross_max[q] = (uint64_t)am; }
+		}
+		efree(dt); efree(dm); efree(last);
+	}
+}
+
+static void pctx_free(pctx *c)
+{
+	efree(c->step_pos); efree(c->op_step); efree(c->bytes_max); efree(c->bytes_typ); efree(c->cross_typ); efree(c->cross_max); efree(c->param_bytes); efree(c->param_extra);
+}
+
+/* ---- the memory of a stage ---- */
+
+typedef struct {
+	uint64_t weights, state, maxstep;
+	uint64_t acts;                     /* 2 * maxstep + the bytes that cross out of it */
+	bool *param_in;                    /* params already counted in this stage */
+	bool *input_in;
+} sacc;
+
+static void sacc_init(sacc *a, const sk_program *p)
+{
+	memset(a, 0, sizeof *a);
+	a->param_in = ecalloc(p->nparams + 1, 1);
+	a->input_in = ecalloc(p->ninputs + 1, 1);
+}
+static void sacc_free(sacc *a) { efree(a->param_in); efree(a->input_in); }
+static void sacc_reset(sacc *a, const sk_program *p)
+{
+	memset(a->param_in, 0, p->nparams + 1);
+	memset(a->input_in, 0, p->ninputs + 1);
+	a->weights = a->state = a->maxstep = a->acts = 0;
+}
+
+/* adds the op at position q to the stage: its weights, inputs and (if the program returns it) its result */
+static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, const bool *host_take)
+{
+	const sk_program *p = c->in->p;
+	int32_t slot = c->op_step[q];
+	const sk_step *s = &p->steps[slot];
+
+	for (uint32_t j = 0; j < s->noperands; j++) {
+		const sk_step *o = &p->steps[s->operands[j]];
+
+		if (host_take && host_take[slot] && o->kind == SK_STEP_PARAM) continue;   /* mapped, used in place */
+		if (o->kind == SK_STEP_PARAM && !a->param_in[o->index]) { a->param_in[o->index] = true; a->weights += c->param_bytes[o->index]; }
+		else if (o->kind == SK_STEP_INPUT && !a->input_in[o->index]) { a->input_in[o->index] = true; a->state += step_bytes(c, o, true); }
+	}
+	if (is_output[slot]) a->state += c->bytes_max[q];
+	if (c->bytes_max[q] > a->maxstep) a->maxstep = c->bytes_max[q];
+}
+
+static uint64_t sacc_total(const sacc *a, const pctx *c, uint32_t end_cut)
+{
+	return a->weights + a->state + a->maxstep + c->cross_max[end_cut];
+}
+
+/* ---- devices ---- */
+
+typedef struct {
+	ir_dev *dev;
+	uint64_t usable;                   /* bytes this plan may use (the cap, or what the device has) */
+	int group;                         /* physical device: devices with the same group share one budget */
+} pdev;
+
+#define RESERVE (256ull << 20)   /* the runtime's own buffers and the driver's context */
+
+static uint64_t device_usable_ws(const ir_dev *d, uint64_t cap, uint64_t reserve)
+{
+	uint64_t have = d->mem_total ? (d->mem_total > reserve * 2 ? d->mem_total - reserve : d->mem_total / 2) : UINT64_MAX;
+
+	if (d->mem_total) have = (uint64_t)((double)have * 0.96);
+	return cap && cap < have ? cap : (cap ? cap : have);
+}
+
+
+static void fmt_bytes(char *o, size_t n, uint64_t b)
+{
+	if (b == UINT64_MAX) snprintf(o, n, "unlimited");
+	else if (b >= (1ull << 30)) snprintf(o, n, "%.2f GB", (double)b / (double)(1ull << 30));
+	else if (b >= (1ull << 20)) snprintf(o, n, "%.1f MB", (double)b / (double)(1ull << 20));
+	else snprintf(o, n, "%.1f KB", (double)b / 1024.0);
+}
+
+/* ---- the plan ---- */
+
+static const char *const op_names[] = {
+	"reshape", "permute_dims", "broadcast_to", "slice", "pad", "flip", "update_slice", "neg", "exp", "log", "sqrt", "sin", "reciprocal", "add", "sub", "mul", "div", "pow", "maximum", "less",
+	"equal", "floor_divide", "remainder", "bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift", "bitwise_right_shift", "where", "cast", "sum", "max", "prod", "matmul", "take",
+	"full", "arange", "contiguous", "scatter_add", "shape_of", "concat", "cos", "tanh", "erf", "sigmoid", "external", "external_output", "input", "constant", "dim", "topk_values", "topk_indices"
+};
+_Static_assert(sizeof(op_names) / sizeof(op_names[0]) == SKOP_COUNT, "op_names follows the Op enum");
+
+const char *ir_op_name(int op) { return op >= 0 && op < SKOP_COUNT ? op_names[op] : "?"; }
+static const char *op_name(int op) { return op >= 0 && op < SKOP_COUNT ? op_names[op] : "?"; }
+
+void ir_place_free(ir_plan_out *o)
+{
+	if (o->st) efree(o->st);
+	if (o->step_stage) efree(o->step_stage);
+	if (o->host_take) efree(o->host_take);
+	if (o->report) efree(o->report);
+	memset(o, 0, sizeof *o);
+}
+
+/* the breakdown that goes into the error of a plan that does not fit */
+static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *is_output, const bool *host_take, char *err, size_t errlen)
+{
+	const sk_program *p = c->in->p;
+	uint64_t w = 0, st = 0, mx = 0, avail = 0, outb = 0, need;
+	bool *seen = ecalloc(p->nparams + 1, 1), *iseen = ecalloc(p->ninputs + 1, 1);
+	char b1[32], b2[32], b3[32], b4[32], b5[32], list[600] = "";
+	size_t lp = 0;
+
+	for (uint32_t q = 0; q < c->n; q++) {
+		const sk_step *s = &p->steps[c->op_step[q]];
+
+		for (uint32_t j = 0; j < s->noperands; j++) {
+			const sk_step *o = &p->steps[s->operands[j]];
+
+			if (host_take[c->op_step[q]] && o->kind == SK_STEP_PARAM) continue;
+			if (o->kind == SK_STEP_PARAM && !seen[o->index]) { seen[o->index] = true; w += c->param_bytes[o->index]; }
+			else if (o->kind == SK_STEP_INPUT && !iseen[o->index]) { iseen[o->index] = true; st += step_bytes(c, o, true); }
+		}
+		if (is_output[c->op_step[q]]) outb += c->bytes_max[q];
+		if (c->bytes_max[q] > mx) mx = c->bytes_max[q];
+	}
+	efree(seen); efree(iseen);
+	for (uint32_t i = 0; i < nd; i++) {
+		char b[32];
+
+		fmt_bytes(b, sizeof b, devs[i].usable);
+		lp += (size_t)snprintf(list + lp, sizeof list - lp, "%s%s %s", i ? ", " : "", devs[i].dev->name, b);
+		if (devs[i].usable != UINT64_MAX) avail += devs[i].usable;
+	}
+	need = w + st + outb + 2 * mx;
+	fmt_bytes(b1, sizeof b1, w); fmt_bytes(b2, sizeof b2, st + outb); fmt_bytes(b3, sizeof b3, 2 * mx); fmt_bytes(b4, sizeof b4, avail);
+	fmt_bytes(b5, sizeof b5, need > avail ? need - avail : 0);
+	snprintf(err, errlen, "The program does not fit the devices: weights %s, state (inputs such as a KV cache, and results) %s at the maximum sizes of the symbolic dimensions (%" PRIu64 "), activations about %s; "
+		"available: %s (total %s, short by about %s). Reduce the bounds of the dimensions (Graph::withDimensions(), e.g. the context length), add a device or raise a cap (e.g. 'cpu' => '16G' as the last resort), "
+		"or use smaller weights (a quantised model, Float16).",
+		b1, b2, c->E_max, b3, list, b4, b5);
+}
+
+/* ---- the search ---- */
+
+typedef struct {
+	uint32_t first, last;              /* indices into cand[] */
+	int dev;                           /* 0..nd-1, nd = the host (a gather in place) */
+} blk;
+
+typedef struct {
+	const pctx *c;
+	const bool *is_output, *host_take;
+	uint32_t nd, M;                    /* real devices; cut candidates */
+	uint32_t *cand;                    /* positions */
+	uint64_t *mem;                     /* M x M: memory of the block between two candidates, UINT64_MAX: nothing holds it */
+	uint32_t *bad;                     /* (nd+1) x (n+1): positions before q that do not allow the device */
+	double *tp;                        /* (nd+1) x (n+1): prefix sums of the time of the operations on the device */
+	const ir_prof *pr;                 /* nd profiles */
+	double pen;                        /* what a block costs besides its time: a gain has to be worth it */
+} dpc;
+
+static double hop_time(const dpc *x, int a, int b, uint64_t bytes)
+{
+	double h = 0;
+
+	if (a < (int)x->nd) h += x->pr[a].hop_lat + (x->pr[a].link > 0 ? (double)bytes / x->pr[a].link : 0);
+	if (b < (int)x->nd) h += x->pr[b].hop_lat + (x->pr[b].link > 0 ? (double)bytes / x->pr[b].link : 0);
+	return h;
+}
+
+static double block_time(const dpc *x, int d, uint32_t i, uint32_t j)
+{
+	size_t W = (size_t)x->c->n + 1;
+	double t = x->tp[(size_t)d * W + x->cand[j]] - x->tp[(size_t)d * W + x->cand[i]];
+
+	return d < (int)x->nd ? t + x->pr[d].run_ovh : t;
+}
+
+static bool block_allowed(const dpc *x, int d, uint32_t i, uint32_t j)
+{
+	size_t W = (size_t)x->c->n + 1;
+
+	return x->bad[(size_t)d * W + x->cand[j]] == x->bad[(size_t)d * W + x->cand[i]];
+}
+
+/* the cheapest chain of blocks; usable: the memory each device may use in this attempt. monotone: a device appears at most once, in the order listed */
+static bool run_dp(const dpc *x, bool monotone, const uint64_t *usable, blk *out, uint32_t *nout, double *cost_out)
+{
+	size_t M = x->M, D = (size_t)x->nd + 1;
+	double *f = emalloc(M * D * sizeof(double));
+	int32_t *pi = emalloc(M * D * sizeof(int32_t)), *pd = emalloc(M * D * sizeof(int32_t));
+	bool ok = false;
+	double best = INFINITY;
+	int bd = -1;
+
+	for (size_t k = 0; k < M * D; k++) { f[k] = INFINITY; pi[k] = -1; pd[k] = -1; }
+	for (uint32_t j = 1; j < M; j++) {
+		for (uint32_t i = 0; i < j; i++) {
+			uint64_t mm = x->mem[(size_t)i * M + j];
+
+			if (mm == UINT64_MAX) continue;
+			for (int d = 0; d < (int)D; d++) {
+				double bc;
+
+				if (!block_allowed(x, d, i, j)) continue;
+				if (d < (int)x->nd && mm > usable[d]) continue;
+				bc = block_time(x, d, i, j);
+				if (i == 0) {
+					if (bc < f[(size_t)j * D + d]) { f[(size_t)j * D + d] = bc; pi[(size_t)j * D + d] = -1; pd[(size_t)j * D + d] = -1; }
+					continue;
+				}
+				for (int q = 0; q < (int)D; q++) {
+					double cost;
+					double fp = f[(size_t)i * D + q];
+
+					if (q == d || fp == INFINITY) continue;
+					if (monotone && q < (int)x->nd && d < (int)x->nd && q > d) continue;
+					cost = fp + bc + x->pen + hop_time(x, q, d, x->c->cross_typ[x->cand[i]]);
+					if (cost < f[(size_t)j * D + d]) { f[(size_t)j * D + d] = cost; pi[(size_t)j * D + d] = (int32_t)i; pd[(size_t)j * D + d] = q; }
+				}
+			}
+		}
+	}
+	for (int d = 0; d < (int)D; d++) if (f[(M - 1) * D + d] < best) { best = f[(M - 1) * D + d]; bd = d; }
+	if (bd >= 0) {
+		blk tmp[256];
+		uint32_t nt = 0, j = (uint32_t)(M - 1);
+		int d = bd;
+
+		for (;;) {
+			int32_t i = pi[(size_t)j * D + d], q = pd[(size_t)j * D + d];
+
+			if (nt == 256) { best = INFINITY; break; }
+			tmp[nt].first = i < 0 ? 0 : (uint32_t)i; tmp[nt].last = j; tmp[nt].dev = d; nt++;
+			if (i < 0) break;
+			j = (uint32_t)i; d = q;
+		}
+		if (best < INFINITY) {
+			for (uint32_t k = 0; k < nt; k++) out[k] = tmp[nt - 1 - k];
+			*nout = nt; *cost_out = best; ok = true;
+		}
+	}
+	efree(f); efree(pi); efree(pd);
+	return ok;
+}
+
+/* the plan under the memory limits of the devices that share a physical device and of a device that holds several blocks: the chain is searched with the limits made smaller until it fits */
+typedef struct { uint64_t *usable; int *group; uint64_t *group_cap; uint32_t nd; int ngroups; } limits;
+
+static bool search(const dpc *x, bool monotone, const limits *lim, blk *out, uint32_t *nout, double *cost)
+{
+	uint64_t *u = emalloc((lim->nd + 1) * sizeof(uint64_t));
+	bool ok = false;
+
+	memcpy(u, lim->usable, lim->nd * sizeof(uint64_t));
+	for (int attempt = 0; attempt < 12; attempt++) {
+		uint64_t used[32] = {0}, gused[32] = {0};
+		bool bad_dev[32] = {0}, bad_grp[32] = {0}, any = false;
+
+		if (!run_dp(x, monotone, u, out, nout, cost)) break;
+		for (uint32_t k = 0; k < *nout; k++) {
+			if (out[k].dev >= (int)lim->nd) continue;
+			used[out[k].dev] += x->mem[(size_t)out[k].first * x->M + out[k].last];
+			gused[lim->group[out[k].dev]] += x->mem[(size_t)out[k].first * x->M + out[k].last];
+		}
+		for (uint32_t d = 0; d < lim->nd; d++) {
+			if (used[d] > lim->usable[d]) { bad_dev[d] = true; any = true; }
+			if (gused[lim->group[d]] > lim->group_cap[lim->group[d]]) { bad_grp[lim->group[d]] = true; any = true; }
+		}
+		if (!any) { ok = true; break; }
+		for (uint32_t d = 0; d < lim->nd; d++) if (bad_dev[d] || bad_grp[lim->group[d]]) u[d] = u[d] / 10 * 7;
+	}
+	efree(u);
+	return ok;
+}
+
+static int find_op(const char *name)
+{
+	for (int i = 0; i < SKOP_COUNT; i++) if (!strcmp(op_names[i], name)) return i;
+	return -1;
+}
+
+static bool param_on_host(const DLManagedTensorVersioned *t)
+{
+	int64_t n;
+
+	return t && ir_is_host(t) && ir_contiguous(t, &n);
+}
+
+#define HOST_TAKE_MIN (16ull << 20)
+
+/* Plans the placement. false: err says why (a ValueError is thrown by the caller). */
+bool ir_place(const ir_place_in *in, ir_plan_out *out, char *err, size_t errlen)
+{
+	const sk_program *p = in->p;
+	pctx c;
+	pdev devs[32];
+	ir_prof pr[32], pr_host;
+	uint32_t nd = 0;
+	bool *is_output = ecalloc(p->nsteps + 1, 1), *host_take = ecalloc(p->nsteps + 1, 1);
+	int32_t *stage_of_pos = NULL;
+	uint64_t group_cap[32], usable[32];
+	int group[32];
+	char *phys_seen[32];
+	int ngroups = 0;
+	skj *profdoc = NULL;
+	bool ok = false;
+	uint32_t *allow = NULL, *cand = NULL;
+	uint64_t *mem = NULL;
+	uint32_t *bad = NULL;
+	double *tp = NULL;
+	blk blks[256], blks_m[256], blks_f[256];
+	uint32_t nb = 0, nb_m = 0, nb_f = 0, M = 0;
+	ir_stage *st = NULL;
+
+	memset(out, 0, sizeof *out);
+	for (uint32_t k = 0; k < p->noutputs; k++) is_output[p->outputs[k]] = true;
+	pctx_init(&c, in);
+	profdoc = ir_profile_load(in->profile);
+	ir_profile_for(ir_cpu_dev(), profdoc, &pr_host);
+	for (uint32_t i = 0; i < in->ndev && nd < 32; i++) {
+		int g = -1;
+
+		devs[nd].dev = in->devs[i];
+		ir_profile_for(in->devs[i], profdoc, &pr[nd]);
+		{ uint64_t ws = pr[nd].workspace > 0 ? (uint64_t)pr[nd].workspace : RESERVE;
+		devs[nd].usable = device_usable_ws(in->devs[i], in->caps ? in->caps[i] : 0, ws);
+		for (int q = 0; q < ngroups; q++) if (!strcmp(phys_seen[q], in->devs[i]->phys)) g = q;
+		if (g < 0) { g = ngroups; phys_seen[ngroups] = in->devs[i]->phys; group_cap[ngroups] = device_usable_ws(in->devs[i], 0, ws); ngroups++; } }
+		devs[nd].group = g; group[nd] = g;
+		usable[nd] = devs[nd].usable < group_cap[g] ? devs[nd].usable : group_cap[g];
+		nd++;
+	}
+	/* which operations are gathers in place on the host, and what is pinned where */
+	allow = emalloc((c.n + 1) * sizeof(uint32_t));
+	{
+		const uint32_t all = nd >= 32 ? 0xffffffffu : (1u << nd) - 1;
+		int pin_dev[SKOP_COUNT];
+		bool pin_host[SKOP_COUNT];
+
+		for (int i = 0; i < SKOP_COUNT; i++) { pin_dev[i] = -1; pin_host[i] = false; }
+		if (in->pins && in->pins->kind == SKJ_OBJ) {
+			for (const skj *z = in->pins->child; z; z = z->next) {
+				int op = z->key ? find_op(z->key) : -1;
+				ir_dev *pd;
+
+				if (op < 0) { snprintf(err, errlen, "The option 'pins' names an operation that does not exist: '%s'", z->key ? z->key : "?"); goto done; }
+				pd = NULL;
+				if (z->kind == SKJ_STR) for (uint32_t d = 0; d < nd; d++) if (!strcmp(devs[d].dev->name, z->str)) pd = devs[d].dev;
+				if (!pd && z->kind == SKJ_STR) pd = ir_dev_find(z->str);
+				if (!pd) { snprintf(err, errlen, "The option 'pins' maps '%s' to a device that does not exist", z->key); goto done; }
+				for (uint32_t d = 0; d < nd; d++) if (devs[d].dev == pd) pin_dev[op] = (int)d;
+				if (pin_dev[op] < 0) {
+					if (pd == ir_cpu_dev()) pin_host[op] = true;
+					else { snprintf(err, errlen, "The option 'pins' puts '%s' on %s, which is not among the devices", z->key, pd->name); goto done; }
+				}
+			}
+		}
+		for (uint32_t q = 0; q < c.n; q++) {
+			const sk_step *s = &p->steps[c.op_step[q]];
+			uint32_t m = all;
+
+			if (s->op == SKOP_TAKE && s->noperands >= 1 && p->steps[s->operands[0]].kind == SK_STEP_PARAM && in->params) {
+				const sk_step *tab = &p->steps[s->operands[0]];
+				int ax = (int)s->iv[0];
+
+				if (ax < 0) ax += tab->ndim;
+				if (ax == 0 && tab->ndim >= 1 && param_on_host(in->params[tab->index]) && (c.param_bytes[tab->index] >= HOST_TAKE_MIN || pin_host[s->op] || (pin_dev[s->op] >= 0 && devs[pin_dev[s->op]].dev == ir_cpu_dev() && c.param_bytes[tab->index] >= (1ull << 20)))) {
+					host_take[c.op_step[q]] = true;
+					m = 1u << nd;
+					allow[q] = m;
+					continue;
+				}
+			}
+			if (pin_dev[s->op] >= 0) m = 1u << pin_dev[s->op];
+			else if (pin_host[s->op]) { snprintf(err, errlen, "The option 'pins' puts '%s' on the host, which only a take from a mapped table can do (the operation here is not one)", op_name(s->op)); goto done; }
+			allow[q] = m;
+		}
+	}
+	stage_of_pos = emalloc((c.n + 1) * sizeof(int32_t));
+	for (uint32_t q = 0; q < c.n; q++) stage_of_pos[q] = -1;
+	if (!c.n) {   /* nothing to compute: no stage */
+		out->step_stage = emalloc((p->nsteps + 1) * sizeof(int32_t));
+		for (uint32_t i = 0; i < p->nsteps; i++) out->step_stage[i] = -1;
+		out->host_take = host_take; host_take = NULL;
+		out->E_typ = c.E_typ; out->E_max = c.E_max;
+		ok = true;
+		goto done;
+	}
+	{
+		const size_t W = (size_t)c.n + 1, D = (size_t)nd + 1;
+		sacc a;
+		uint64_t maxcap = 0;
+		bool *isc = ecalloc(c.n + 2, 1);
+		double t0 = INFINITY;
+
+		for (uint32_t d = 0; d < nd; d++) if (usable[d] > maxcap) maxcap = usable[d];
+		/* the time of every operation on every device, averaged over the workloads (the sizes the program is used with, by weight), then prefix sums; the allowed-device counts */
+		tp = ecalloc(D * W, sizeof(double));
+		bad = ecalloc(D * W, sizeof(uint32_t));
+		{
+			const skj *wl = in->workload && in->workload->kind == SKJ_ARR ? in->workload : NULL;
+			uint32_t nw = wl ? (uint32_t)wl->n : 0;
+			uint64_t *cross_acc = nw ? ecalloc(c.n + 2, sizeof(uint64_t)) : NULL;
+			double wtotal = 0;
+			const skj *entry = wl ? wl->child : NULL;
+
+			for (const skj *wz = entry; wz; wz = wz->next) {
+				const skj *wt = skj_get(wz, "weight");
+
+				wtotal += wt && wt->kind == SKJ_NUM ? wt->num : 1.0;
+			}
+			for (uint32_t wi = 0; wi < (nw ? nw : 1); wi++, entry = entry ? entry->next : NULL) {
+				pctx cw;
+				ir_place_in iw;
+				sk_dim_range *dw = NULL;
+				uint32_t ndw = 0;
+				pctx *cc = &c;
+				double weight = 1.0;
+
+				if (nw) {   /* this workload's sizes of the named dimensions, instead of the typical ones */
+					const skj *wt;
+
+					if (!entry || entry->kind != SKJ_OBJ) { snprintf(err, errlen, "The option 'workload' is a list of arrays: ['<dimension>' => size, ..., 'weight' => w]"); goto done; }
+					wt = skj_get(entry, "weight");
+					if (wt && wt->kind == SKJ_NUM) weight = wt->num;
+					weight /= wtotal > 0 ? wtotal : 1;
+					dw = ecalloc(in->ndims + entry->n + 1, sizeof *dw);
+					for (uint32_t k = 0; k < in->ndims; k++) dw[ndw++] = in->dims[k];
+					for (const skj *v = entry->child; v; v = v->next) {
+						int64_t sz, mx;
+						uint32_t k;
+
+						if (!v->key || !strcmp(v->key, "weight") || v->kind != SKJ_NUM) continue;
+						sz = (int64_t)v->num; mx = sz;
+						for (k = 0; k < ndw; k++) if (!strcmp(dw[k].name, v->key)) break;
+						if (k < ndw && dw[k].max > mx) mx = dw[k].max;
+						if (k == ndw) ndw++;
+						dw[k].name = v->key; dw[k].min = sz; dw[k].typical = sz; dw[k].max = mx;
+					}
+					iw = *in; iw.dims = dw; iw.ndims = ndw; iw.inputs = NULL; iw.have_actual = false;
+					pctx_init(&cw, &iw);
+					cc = &cw;
+				}
+				for (uint32_t q = 0; q < c.n; q++) {
+					const sk_step *s = &p->steps[c.op_step[q]];
+					uint64_t touch = cc->bytes_typ[q];
+					double flops = 0;
+					int cls = 0;
+
+					for (uint32_t j = 0; j < s->noperands; j++) {
+						const sk_step *o = &p->steps[s->operands[j]];
+
+						if (s->op == SKOP_TAKE && j == 0) continue;   /* only the selected rows are read */
+						touch += o->kind == SK_STEP_PARAM ? cc->param_bytes[o->index] : (o->kind == SK_STEP_INPUT || (o->kind == SK_STEP_OP && cc->step_pos[s->operands[j]] >= 0)) ? step_bytes(cc, o, false) : 0;
+					}
+					if (s->op == SKOP_MATMUL && s->noperands >= 2) {
+						const sk_step *a0 = &p->steps[s->operands[0]];
+						uint64_t k = a0->ndim > 0 ? dim_size(cc, a0, a0->ndim - 1, false) : 1, oe = s->dtype >= 0 ? cc->bytes_typ[q] / elem_bytes(s->dtype) : 0;
+
+						flops = 2.0 * (double)oe * (double)k;
+						cls = s->dtype == SK_FLOAT16 || s->dtype == SK_BFLOAT16 ? 1 : (s->dtype == SK_INT8 || s->dtype == SK_UINT8) ? 2 : 0;
+					}
+					for (uint32_t d = 0; d <= nd; d++) {
+						const ir_prof *pf = d < nd ? &pr[d] : &pr_host;
+						double bw = pf->opbw[s->op] > 0 ? pf->opbw[s->op] : pf->bw;
+						double tc = flops > 0 && pf->tput[cls] > 0 ? flops / pf->tput[cls] : 0, tm = bw > 0 ? (double)touch / bw : 0;
+
+						tp[d * W + q + 1] += weight * ((tc > tm ? tc : tm) + pf->op_lat);
+						if (wi == 0) bad[d * W + q + 1] = bad[d * W + q] + ((allow[q] >> d) & 1u ? 0u : 1u);
+					}
+				}
+				if (nw) {
+					for (uint32_t q = 0; q <= c.n; q++) cross_acc[q] += (uint64_t)(weight * (double)cc->cross_typ[q]);
+					pctx_free(&cw);
+					efree(dw);
+				}
+			}
+			for (uint32_t d = 0; d <= nd; d++) for (uint32_t q = 0; q < c.n; q++) tp[d * W + q + 1] += tp[d * W + q];
+			if (nw) { memcpy(c.cross_typ, cross_acc, (c.n + 1) * sizeof(uint64_t)); efree(cross_acc); }
+		}
+		for (uint32_t d = 0; d < nd; d++) { double t = tp[d * W + c.n] + pr[d].run_ovh; if (t < t0) t0 = t; }
+		/* where a block may end: where least has to cross, and where what is allowed changes */
+		isc[0] = isc[c.n] = true;
+		for (uint32_t q = 1; q < c.n; q++) {
+			uint64_t lo = UINT64_MAX;
+
+			for (uint32_t k = q > 24 ? q - 24 : 1; k <= q + 24 && k < c.n; k++) if (c.cross_typ[k] < lo) lo = c.cross_typ[k];
+			if (c.cross_typ[q] <= lo + lo / 8) isc[q] = true;
+			if (allow[q] != allow[q - 1]) isc[q] = true;
+		}
+		for (uint32_t q = 0; q <= c.n; q++) if (isc[q]) M++;
+		if (M > 1500) {   /* thin out: every k-th, keeping the forced ones */
+			uint32_t keep = (M + 1499) / 1500, seen = 0;
+
+			for (uint32_t q = 1; q < c.n; q++) if (isc[q] && allow[q] == allow[q - 1]) { if (seen++ % keep) isc[q] = false; }
+			M = 0;
+			for (uint32_t q = 0; q <= c.n; q++) if (isc[q]) M++;
+		}
+		cand = emalloc((M + 1) * sizeof(uint32_t));
+		{ uint32_t m = 0; for (uint32_t q = 0; q <= c.n; q++) if (isc[q]) cand[m++] = q; }
+		efree(isc);
+		mem = emalloc((size_t)M * M * sizeof(uint64_t));
+		sacc_init(&a, p);
+		for (uint32_t i = 0; i < M; i++) {
+			uint32_t j = i + 1;
+
+			sacc_reset(&a, p);
+			for (uint32_t k = 0; k < M; k++) mem[(size_t)i * M + k] = UINT64_MAX;
+			for (uint32_t q = cand[i]; q < c.n && j < M; q++) {
+				sacc_add(&a, &c, q, is_output, host_take);
+				while (j < M && cand[j] == q + 1) { mem[(size_t)i * M + j] = sacc_total(&a, &c, q + 1); j++; }
+				if (a.weights + a.state + a.maxstep > (maxcap ? maxcap : UINT64_MAX) && !host_take[c.op_step[q]]) break;   /* no device holds more */
+			}
+		}
+		sacc_free(&a);
+		{
+			dpc x;
+			limits lim;
+			double cost_f = INFINITY, cost_m = INFINITY, best_single = INFINITY;
+			bool have_free = false, have_mono = false, single = false;
+			blk bs[256];
+			uint32_t nbs = 0;
+			uint64_t *u1 = emalloc((nd + 1) * sizeof(uint64_t));
+
+			memset(&x, 0, sizeof x);
+			x.c = &c; x.is_output = is_output; x.host_take = host_take; x.nd = nd; x.M = M; x.cand = cand; x.mem = mem; x.bad = bad; x.tp = tp; x.pr = pr;
+			x.pen = t0 * 0.03 > 20e-6 ? t0 * 0.03 : 20e-6;
+			lim.usable = usable; lim.group = group; lim.group_cap = group_cap; lim.nd = nd; lim.ngroups = ngroups;
+			if (in->mode != IR_PLACE_PIPELINE) {   /* one device: the cheapest of those that hold it (the gathers in place aside) */
+				for (uint32_t d = 0; d < nd; d++) {
+					blk tb[256];
+					uint32_t nt = 0;
+					double cs;
+
+					for (uint32_t k = 0; k < nd; k++) u1[k] = k == d ? usable[k] : 0;
+					if (!run_dp(&x, true, u1, tb, &nt, &cs)) continue;
+					if (cs < best_single) { best_single = cs; memcpy(bs, tb, nt * sizeof(blk)); nbs = nt; single = true; }
+				}
+			}
+			if (!single && in->mode == IR_PLACE_SINGLE) { efree(u1); fit_error(&c, devs, nd, is_output, host_take, err, errlen); goto done_dp; }
+			if (in->mode != IR_PLACE_SINGLE) {
+				have_mono = search(&x, true, &lim, blks_m, &nb_m, &cost_m);
+				have_free = nd > 1 && search(&x, false, &lim, blks_f, &nb_f, &cost_f);
+			}
+			if (!single && !have_mono && !have_free) { efree(u1); fit_error(&c, devs, nd, is_output, host_take, err, errlen); goto done_dp; }
+			{   /* the plan that uses one device, if there is one; another plan has to be at least 10% faster to replace it, and interleaving 10% faster than one pass over the devices */
+				int pick = single ? 0 : have_mono ? 1 : 2;
+				double cur = single ? best_single : have_mono ? cost_m : cost_f;
+
+				if (have_mono && pick == 0 && cost_m < 0.9 * cur) { pick = 1; cur = cost_m; }
+				if (have_free && pick != 2 && cost_f < 0.9 * cur) { pick = 2; cur = cost_f; }
+				if (pick == 0) { memcpy(blks, bs, nbs * sizeof(blk)); nb = nbs; }
+				else if (pick == 1) { memcpy(blks, blks_m, nb_m * sizeof(blk)); nb = nb_m; }
+				else { memcpy(blks, blks_f, nb_f * sizeof(blk)); nb = nb_f; }
+			}
+			efree(u1);
+			ok = true;
+done_dp:;
+		}
+	}
+	if (!ok) goto done;
+	ok = false;
+	/* the stages */
+	{
+		sacc a;
+		double total = 0;
+
+		st = emalloc((nb ? nb : 1) * sizeof *st);
+		memset(st, 0, (nb ? nb : 1) * sizeof *st);
+		sacc_init(&a, p);
+		for (uint32_t s = 0; s < nb; s++) {
+			uint32_t first = cand[blks[s].first], last = cand[blks[s].last];
+			bool host = blks[s].dev >= (int)nd;
+			size_t W = (size_t)c.n + 1;
+			const ir_prof *pf = host ? &pr_host : &pr[blks[s].dev];
+
+			sacc_reset(&a, p);
+			for (uint32_t k = first; k < last; k++) { sacc_add(&a, &c, k, is_output, host_take); stage_of_pos[k] = (int32_t)s; }
+			st[s].backend = "iree";
+			st[s].dev = host ? ir_cpu_dev() : devs[blks[s].dev].dev;
+			st[s].first = first; st[s].last = last; st[s].host_take = host;
+			st[s].usable = host ? 0 : usable[blks[s].dev];
+			st[s].weights = a.weights; st[s].state = a.state; st[s].acts = a.maxstep + c.cross_max[last];
+			st[s].cross_out = last < c.n ? c.cross_typ[last] : 0;
+			st[s].time = tp[(size_t)blks[s].dev * W + last] - tp[(size_t)blks[s].dev * W + first] + (host ? 0 : pf->run_ovh);
+			if (s > 0) st[s].time += hop_time(&(dpc){ .nd = nd, .pr = pr }, blks[s - 1].dev, blks[s].dev, c.cross_typ[first]);
+			total += st[s].time;
+			if (!host && st[s].dev->kind == IR_CPU) {
+				out->cpu_weights += a.weights;
+				for (uint32_t k = first; k < last; k++) if (p->steps[c.op_step[k]].op == SKOP_MATMUL) out->cpu_ops++;
+			}
+		}
+		sacc_free(&a);
+		out->time_s = total;
+		out->measured = profdoc != NULL;
+	}
+	/* the program step of every op to its stage; results of external nodes with their node */
+	out->step_stage = emalloc((p->nsteps + 1) * sizeof(int32_t));
+	for (uint32_t i = 0; i < p->nsteps; i++) out->step_stage[i] = -1;
+	for (uint32_t q = 0; q < c.n; q++) out->step_stage[c.op_step[q]] = stage_of_pos[q];
+	for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_OP && p->steps[i].op == SKOP_EXTERNAL_OUTPUT) out->step_stage[i] = out->step_stage[p->steps[i].operands[0]];
+	for (uint32_t s = 0; s < nb; s++) {   /* the stage list refers to program steps now */
+		st[s].nsteps = st[s].last - st[s].first;
+		st[s].first = (uint32_t)c.op_step[st[s].first];
+	}
+	out->st = st; out->n = nb; st = NULL;
+	out->host_take = host_take; host_take = NULL;
+	out->E_typ = c.E_typ; out->E_max = c.E_max;
+	ok = true;
+done:
+	if (st) efree(st);
+	if (stage_of_pos) efree(stage_of_pos);
+	if (allow) efree(allow);
+	if (cand) efree(cand);
+	if (mem) efree(mem);
+	if (bad) efree(bad);
+	if (tp) efree(tp);
+	if (host_take) efree(host_take);
+	efree(is_output);
+	pctx_free(&c);
+	skj_free(profdoc);
+	return ok;
+}
+
+/* ---- the report ---- */
+
+static void fmt_time(char *o, size_t n, double s)
+{
+	if (s >= 1) snprintf(o, n, "%.2f s", s);
+	else if (s >= 1e-3) snprintf(o, n, "%.2f ms", s * 1e3);
+	else snprintf(o, n, "%.0f us", s * 1e6);
+}
+
+void ir_place_report(const ir_place_in *in, const ir_plan_out *o, smart_str *s)
+{
+	const sk_program *p = in->p;
+	char b1[32], b2[32], b3[32], b4[32], tt[32];
+	uint64_t used[32] = {0};
+	ir_dev *dv[32];
+	uint32_t nd = 0;
+
+	smart_str_appends(s, "placement: ");
+	{
+		char t[240];
+
+		fmt_time(tt, sizeof tt, o->time_s);
+		snprintf(t, sizeof t, "%u stage%s, estimated %s per run at the typical sizes (%s); unknown dimensions assumed %" PRIu64 " (typical) and %" PRIu64 " (for memory)\n", o->n, o->n == 1 ? "" : "s", tt, o->measured ? "from the device profile" : "from default speeds: run bin/buffers-profile", o->E_typ, o->E_max);
+		smart_str_appends(s, t);
+	}
+	for (uint32_t i = 0; i < o->n; i++) {
+		const ir_stage *st = &o->st[i];
+		char line[700], ops[260] = "";
+		uint32_t k, cnt[SKOP_COUNT] = {0}, total = 0;
+		size_t op = 0;
+
+		for (uint32_t q = 0; q < p->nsteps; q++) if (o->step_stage[q] == (int32_t)i && p->steps[q].kind == SK_STEP_OP && p->steps[q].op != SKOP_EXTERNAL_OUTPUT) { cnt[p->steps[q].op]++; total++; }
+		for (int rounds = 0; rounds < 4; rounds++) {   /* the most frequent operations */
+			int bo = -1;
+
+			for (int k2 = 0; k2 < SKOP_COUNT; k2++) if (cnt[k2] && (bo < 0 || cnt[k2] > cnt[bo])) bo = k2;
+			if (bo < 0) break;
+			op += (size_t)snprintf(ops + op, sizeof ops - op, "%s%s %u", op ? ", " : "", op_names[bo], cnt[bo]);
+			cnt[bo] = 0;
+		}
+		fmt_bytes(b1, sizeof b1, st->weights); fmt_bytes(b2, sizeof b2, st->state); fmt_bytes(b3, sizeof b3, st->acts); fmt_bytes(b4, sizeof b4, st->cross_out);
+		fmt_time(tt, sizeof tt, st->time);
+		snprintf(line, sizeof line, "  stage %u: %s%s: %u operations (%s), weights %s, state %s, activations %s, about %s%s%s\n", i, st->host_take ? "host, in place (only the selected rows move)" : st->dev->name, st->host_take ? "" : "", total, ops, b1, b2, b3, tt, i + 1 < o->n ? ", passes on " : "", i + 1 < o->n ? b4 : "");
+		smart_str_appends(s, line);
+		if (st->host_take) continue;
+		for (k = 0; k < nd; k++) if (dv[k] == st->dev) break;
+		if (k == nd) { dv[nd] = st->dev; nd++; }
+		used[k] += st->weights + st->state + st->acts;
+	}
+	for (uint32_t k = 0; k < nd; k++) {
+		char line[200];
+		uint64_t cap = 0, usable_k = 0;
+
+		for (uint32_t i = 0; i < in->ndev; i++) if (in->devs[i] == dv[k]) cap = in->caps ? in->caps[i] : 0;
+		(void)cap;
+		for (uint32_t i2 = 0; i2 < o->n; i2++) if (o->st[i2].dev == dv[k] && !o->st[i2].host_take) usable_k = o->st[i2].usable;
+		fmt_bytes(b1, sizeof b1, used[k]); fmt_bytes(b2, sizeof b2, usable_k);
+		snprintf(line, sizeof line, "  %s: %s of %s\n", dv[k]->name, b1, b2);
+		smart_str_appends(s, line);
+	}
+}

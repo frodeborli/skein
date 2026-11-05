@@ -35,7 +35,14 @@ sk_status register_backend(const sk_backend *b)
 	return SK_OK;
 }
 
-void host_log(int level, const char *message) { if (getenv("SKEIN_DEBUG")) fprintf(stderr, "skein[%d]: %s\n", level, message); }
+/* a plugin's warning or notice: the hint function of the context whose sk_run() is on this thread's stack, else (SKEIN_DEBUG) stderr */
+void host_log(int level, const char *message)
+{
+	sk_context *c = tl_hint_ctx;
+
+	if (c && c->hint) c->hint(c->hint_user_data, (sk_hint_level)level, "backend", message, nullptr, 0);
+	else if (getenv("SKEIN_DEBUG")) fprintf(stderr, "skein[%d]: %s\n", level, message);
+}
 sk_status host_fail(sk_status st, const char *message) { return fail(st, "%s", message ? message : ""); }
 
 const char *host_cache_dir()
@@ -90,6 +97,8 @@ void load_path(const std::string &p)
 }
 
 } // namespace
+
+thread_local sk_context *tl_hint_ctx = nullptr;
 
 void complete_from_host(sk_completion *c, sk_status status, const char *message);
 sk_status graph_program(const sk_graph *g, sk_graph_program *out);

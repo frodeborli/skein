@@ -103,6 +103,11 @@ void ps_graph_minit(void);
 void ps_compute_expr(zend_object *self, HashTable *bindings, zend_object *into, zval *return_value);
 sk_expr *ps_expr_with_inputs(sk_expr *e, HashTable *bindings);   /* NULL after throwing */
 /* bindings for sk_with_inputs: from a PHP array (values: Tensor, Expression, int, float, bool) */
+zend_object *ps_graph_wrap(sk_graph *g);    /* takes g */
+sk_graph *ps_graph_handle(zend_object *o);   /* borrowed; NULL if o is not a Skein\Graph */
+/* "key=<json>" options for sk_backend_spec and plugin APIs, from a PHP array (free with ps_free_options); false after throwing */
+bool ps_encode_options(HashTable *options, char ***out, size_t *n);
+void ps_free_options(char **o, size_t n);
 bool ps_bindings(HashTable *ht, sk_binding **out, uint32_t *n, zend_string ***names, ps_operand **ops);
 void ps_bindings_free(sk_binding *b, uint32_t n, zend_string **names, ps_operand *ops);
 
@@ -111,6 +116,10 @@ void ps_job_rshutdown(void);
 zval *ps_waiter(void);
 /* waits for a job with the waiter ($waiter($stream)); false with an exception pending */
 bool ps_job_wait_with(sk_job *job, zval *waiter);
+
+/* iree/iree.c */
+void ps_iree_minit(void);
+void ps_iree_mshutdown(void);
 
 /* composite.c */
 void ps_composite_minit(void);

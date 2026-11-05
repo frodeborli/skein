@@ -194,6 +194,13 @@ struct sk_context {
 
 namespace sk {
 void plans_clear(sk_context *ctx);
+/* the context whose hint function receives plugins' log messages on this thread (set for the duration of sk_run()) */
+extern thread_local sk_context *tl_hint_ctx;
+struct HintScope {
+	sk_context *prev;
+	explicit HintScope(sk_context *c) : prev(tl_hint_ctx) { tl_hint_ctx = c; }
+	~HintScope() { tl_hint_ctx = prev; }
+};
 void jobs_quiesce(sk_context *ctx);
 void jobs_after_fork(sk_context *ctx);
 void schemas_init(sk_context *ctx);

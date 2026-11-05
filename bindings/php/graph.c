@@ -553,7 +553,7 @@ PHP_METHOD(Skein_Graph, withInputs)
 }
 
 /* "key=<json>" options from a PHP array */
-static bool encode_options(HashTable *options, char ***out, size_t *n)
+bool ps_encode_options(HashTable *options, char ***out, size_t *n)
 {
 	zend_string *k;
 	zend_ulong h;
@@ -583,7 +583,7 @@ static bool encode_options(HashTable *options, char ***out, size_t *n)
 	return true;
 }
 
-static void free_options(char **o, size_t n) { for (size_t i = 0; i < n; i++) efree(o[i]); if (o) efree(o); }
+void ps_free_options(char **o, size_t n) { for (size_t i = 0; i < n; i++) efree(o[i]); if (o) efree(o); }
 
 PHP_METHOD(Skein_Graph, withBackend)
 {
@@ -598,14 +598,14 @@ PHP_METHOD(Skein_Graph, withBackend)
 
 	ZEND_PARSE_PARAMETERS_START(1, 2) Z_PARAM_STR(name) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(options) ZEND_PARSE_PARAMETERS_END();
 	if (!graph_of(ZEND_THIS)) RETURN_THROWS();
-	if (!encode_options(options, &opts, &nopts)) { free_options(opts, nopts); RETURN_THROWS(); }
+	if (!ps_encode_options(options, &opts, &nopts)) { ps_free_options(opts, nopts); RETURN_THROWS(); }
 	memset(&spec, 0, sizeof spec);
 	spec.struct_size = sizeof spec;
 	spec.backend = ZSTR_VAL(name);
 	spec.options = (const char *const *)opts;
 	spec.noptions = nopts;
-	if (sk_graph_with_backend(g->g, &spec, &ng) != SK_OK) { free_options(opts, nopts); ps_throw(); RETURN_THROWS(); }
-	free_options(opts, nopts);
+	if (sk_graph_with_backend(g->g, &spec, &ng) != SK_OK) { ps_free_options(opts, nopts); ps_throw(); RETURN_THROWS(); }
+	ps_free_options(opts, nopts);
 	r = graph_derive(g, ng, true);
 	if (graph_from(r)->backend) zend_string_release(graph_from(r)->backend);
 	graph_from(r)->backend = zend_string_copy(name);

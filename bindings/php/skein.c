@@ -26,6 +26,9 @@ PHP_INI_BEGIN()
 	PHP_INI_ENTRY("skein.plugins", "", PHP_INI_SYSTEM, NULL)
 	PHP_INI_ENTRY("skein.onnxruntime_library", "", PHP_INI_SYSTEM, NULL)
 	PHP_INI_ENTRY("skein.onnxruntime_threads", "-1", PHP_INI_SYSTEM, NULL)
+	PHP_INI_ENTRY("skein.iree_compiler", "", PHP_INI_SYSTEM, NULL)
+	PHP_INI_ENTRY("skein.iree_cache_dir", "", PHP_INI_SYSTEM, NULL)
+	PHP_INI_ENTRY("skein.profile", "", PHP_INI_SYSTEM, NULL)
 	PHP_INI_ENTRY("skein.cudart", "", PHP_INI_SYSTEM, NULL)
 PHP_INI_END()
 
@@ -50,6 +53,14 @@ static PHP_GSHUTDOWN_FUNCTION(skein)
 
 /* The context of this thread, made on first use: the plugins named by skein.plugins (a list separated by ':'; files or directories)
  * or SKEIN_PLUGIN_PATH are loaded once per process. */
+/* warnings and notices of libskein and its plugins (a placement planned again, a device left out) */
+static void ps_hint(void *user, sk_hint_level level, const char *code, const char *message, const char *file, int32_t line)
+{
+	(void)user; (void)code; (void)file; (void)line;
+	if (level == SK_HINT_WARNING) php_error_docref(NULL, E_WARNING, "%s", message);
+	else if (level == SK_HINT_INFO) php_error_docref(NULL, E_NOTICE, "%s", message);
+}
+
 sk_context *ps_ctx(void)
 {
 	if (!PSG(ctx)) {
@@ -61,6 +72,7 @@ sk_context *ps_ctx(void)
 
 		memset(&o, 0, sizeof o);
 		o.struct_size = sizeof o;
+		o.hint = ps_hint;
 		if (ini && *ini) {
 			char *save = NULL, *tok;
 
@@ -135,6 +147,7 @@ PHP_MINIT_FUNCTION(skein)
 	ps_graph_minit();
 	ps_composite_minit();
 	ps_onnx_minit();
+	ps_iree_minit();
 	if (buffers_set_operator_handler(ps_operator_handler) == FAILURE) {
 		zend_error(E_CORE_ERROR, "skein: another extension already registered the ext-buffers operator handler");
 		return FAILURE;
@@ -145,6 +158,7 @@ PHP_MINIT_FUNCTION(skein)
 PHP_MSHUTDOWN_FUNCTION(skein)
 {
 	ps_onnx_mshutdown();
+	ps_iree_mshutdown();
 	UNREGISTER_INI_ENTRIES();
 	return SUCCESS;
 }
