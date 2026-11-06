@@ -38,9 +38,12 @@ llama.cpp's ggml with CUDA (arch 86) and Vulkan). Devices `ggml-vulkan:N`, `ggml
   (ggml's mask is additive Float16) and gated_delta_rule with dk != dv (ggml_gated_delta_net has square states) are not claimed and their
   decompositions need 5-dimensional values (ggml has 4); ggml-cuda's flash attention has no kernel for 16 features per head (the test's; the models'
   64 .. 256 it has).
-* Qwen3.5-0.8B (Float16, greedy, 50 tokens) on ggml-vulkan:0 and on ggml-cuda:0: the same tokens as IREE-cuda; onnxruntime-cuda differs from the
-  ninth token on (a near-tie that its fused kernels round the other way). 89-95 tokens/s on Vulkan (the step graph is about 3,000 nodes, 8.5 ms;
-  ggml-vulkan spends about 2.5 us per node: the speed is the node count, not the bandwidth).
+* Qwen3.5-0.8B (Float16, greedy, 50 tokens) on ggml-vulkan:0 and on ggml-cuda:0: the same tokens as onnxruntime-cuda and IREE-cuda.
+  82-95 tokens/s on Vulkan (onnxruntime-cuda with CUDA graphs: 280-294): the step graph is about 3,000 nodes, 7.8 ms, and ggml-vulkan spends
+  about 2.5-3.5 us per node: the speed is the node count, not the bandwidth.
+* AWQ on Vulkan: the first form, Q4_0(q, s) x + C b(x), cost two more nodes and a Float32 product over K/32 per projection (2.4 ms of a 27B
+  stage of 15.7 ms). Q5_0 holds the exact weights in one block type: q - z + 16 is in [1, 31], d = s, so (q5 - 16) d = (q - z) s. 22 bytes per
+  32 weights; its matrix-vector product runs at about 775 GB/s on the 27B's gate/up shapes inside the step graph.
 * ggml-vulkan defect, open: the products of Qwen3.5's k and v projections (K 1024, N 512) with **Float16** activations go wrong inside the step graph
   (every logit wrong, token 0), with and without `GGML_VK_DISABLE_FUSION` / `GGML_VK_DISABLE_GRAPH_OPTIMIZE`, although the same product alone is exact
   and ggml-cuda runs the same graph right. On Vulkan the plugin casts Float16 activations to Float32 before a product (2 x 187 casts a step).
@@ -48,3 +51,31 @@ llama.cpp's ggml with CUDA (arch 86) and Vulkan). Devices `ggml-vulkan:N`, `ggml
 * The process exits through ggml's registry unloading its backend libraries under the threads of the NVIDIA driver; the plugin pins them
   (RTLD_NODELETE) at initialisation.
 * `SKEIN_GGML_TRACE=1`: the dispatched nodes of each large plan per skein operation, and the time of each run.
+
+## The split (round 10, step 4): onnxruntime-cuda + ggml-vulkan on the one RTX 3090
+
+Placement with `devices` {onnxruntime:cuda:0, ggml:ggml-vulkan:0}, the profile below (`SKEIN_PROFILE`; without one the default speeds put the two
+GPUs alike and the plan alternates between them every few layers), greedy decoding, the hidden state (and the logits, for the argmax on
+onnxruntime) handed over through host memory.
+
+```json
+{"devices": {"onnxruntime:cuda:0": {"bw_gbps": 700, "op_latency_us": 5, "run_overhead_us": 50, "hop_latency_us": 30},
+             "ggml:ggml-vulkan:0": {"bw_gbps": 600, "op_latency_us": 7, "run_overhead_us": 450, "hop_latency_us": 30}}}
+```
+
+| model | caps | stages (weights) | ms per stage | hand-overs | tok/s | tokens |
+|---|---|---|---|---|---|---|
+| Qwen3.5-0.8B Float16 | ort 1200M, vk 1500M | ort 396 MB, vk 1,109 MB (lm_head included), ort argmax | 3.7, 5.6, 1.4 | 973 KB, 0.8-1.2 ms | 93-95 | as onnxruntime alone (50 tokens) |
+| Qwen3.5-27B AWQ int4 | ort 13G, vk 10G | ort 6.07 GB, vk 4.57 GB (5.4 GB as Q5_0), ort 6.07 GB + head | 11.6, 14.8, 9.3 | 20 KB, 0.1 ms | 27.0 | 256 tokens: greedy_agrees (first difference at 134, a near-tie, as MTP's) |
+
+27B, the bandwidth model (each target's products at the speed of its own kernels: onnxruntime's MatMulNBits about 780 GB/s, ggml-vulkan's Q5_0
+about 775 GB/s; 12.1 GB + 5.4 GB) predicts 22.7 ms a step; measured 37.0 ms: **61 %**, short of the 90 % aimed at. Per target: the onnxruntime
+stages 566 GB/s (60 % of 936; alone, with CUDA graphs, onnxruntime does the whole model at 725 GB/s: a stage of a split runs without them), the
+ggml-vulkan stage 365 GB/s on its Q5_0 bytes (39 %): its kernels are 14 ms of GPU time of which the products are 7.5, and the rest is about
+1,900 small nodes (casts, conts, elementwise) at 3-4 us each. The hop is not the cost (0.1 ms).
+
+What the split needed in libskein (round 10): physical ids that match across plugins (ggml reports the NVML UUID, as onnxruntime and IREE do), the
+process memory on the card from NVML for ggml, the learned overhead of a card divided among its targets (it was counted once per target: twice
+on one card), copies and transfers between two backends' devices through host memory, and the Generator moving its states to the stages of the
+plan that actually runs (the plan for fresh states and the plan for states in device memory can differ by a layer at each boundary, and a state
+on the wrong device crosses the host at every step: 7 MB and 1.4 ms a step on the 27B before).

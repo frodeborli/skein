@@ -300,7 +300,15 @@ SK_API sk_status sk_transfer(sk_context *ctx, const DLManagedTensorVersioned *sr
 		if (!r) return fail(SK_E_VALUE, "Unknown device '%s'", dst_device);
 		if (!r->b.transfer) return fail(SK_E_UNSUPPORTED, "Backend '%s' cannot transfer tensors", r->b.name);
 		clear_error();
-		return r->b.transfer(r->b.state, src, dst_device, out);
+		sk_status st = r->b.transfer(r->b.state, src, dst_device, out);
+		if (st == SK_E_UNSUPPORTED && !device_is_host(src->dl_tensor.device)) {   /* from another backend's device: through host memory */
+			DLManagedTensorVersioned *h = nullptr;
+			if (sk_transfer(ctx, src, "cpu", &h) != SK_OK) return last_status();
+			clear_error();
+			st = r->b.transfer(r->b.state, h, dst_device, out);
+			h->deleter(h);
+		}
+		return st;
 	}
 	for (size_t i = 0; i < backend_count(); i++) {   /* a download: the backend that owns the tensor */
 		BackendRec *r = backend_at(i);

@@ -1233,7 +1233,7 @@ static sk_status bo_transfer(void *state, const DLManagedTensorVersioned *src, c
 
 	(void)state;
 	if (!upload && (strcmp(dst_device, "cpu") || sdev < 0)) return SK_E_UNSUPPORTED;   /* downloads: CUDA memory (the runtime shares the primary context) */
-	if (upload && !host_tensor(src) && sdev < 0) return bo_host->fail(SK_E_DEVICE, "The tensor must be on host memory (or on a CUDA device) to be copied to CUDA");
+	if (upload && !host_tensor(src) && sdev < 0) return bo_host->fail(SK_E_UNSUPPORTED, "The tensor must be on host memory (or on a CUDA device) to be copied to CUDA");   /* libskein then moves it through host memory */
 	len = span_of(src, &off);
 	t = calloc(1, sizeof *t);
 	t->m = *src;

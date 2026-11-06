@@ -884,7 +884,13 @@ void learn_overhead(PPlan *pl)
 			if (pl->out.st[i].host_take || !d || (d != t && (!t->phys[0] || strcmp(d->phys, t->phys)))) continue;
 			w += pl->out.st[i].weights; a += pl->out.st[i].acts; st += pl->out.st[i].state;
 		}
-		uint64_t planned = w + a + st, learned = used1 > planned ? used1 - planned : 1;   /* what the process holds there beyond the plan's tensors: context, arenas, workspaces */
+		uint32_t sharing = 0;   /* the targets of this card with stages: what the process holds beyond the plan is their overheads together, counted once on the card */
+		for (auto &m2 : pl->mem0) {
+			const pl_target *u = m2.first;
+			if (u != t && (!t->phys[0] || strcmp(u->phys, t->phys))) continue;
+			for (uint32_t i = 0; i < pl->out.n; i++) if (!pl->out.st[i].host_take && pl->out.st[i].dev == u) { sharing++; break; }
+		}
+		uint64_t planned = w + a + st, learned = used1 > planned ? (used1 - planned) / (sharing ? sharing : 1) : 1;   /* what the process holds there beyond the plan's tensors: context, arenas, workspaces */
 		learned = (learned + (1u << 20) - 1) & ~(uint64_t)((1u << 20) - 1);
 		uint64_t before = t->learned_ws;
 		if (learned < before) learned = before;   /* the largest seen: a process that already holds a context or freed sessions measures less than a fresh one */
@@ -1097,6 +1103,7 @@ sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, 
 			sk_dtype_info di;
 			sk_dtype_describe(dt, &di);
 			pl->moves++;
+			if (getenv("SKEIN_PLACE_DEBUG") && pl->runs == 1) fprintf(stderr, "placement: stage %u (%s) takes value %d (%s, %" PRId64 " bytes) from %s through the host\n", si, st->t->name, src, s.kind == SK_STEP_INPUT ? "an input" : s.op_name, n * (int64_t)di.size, device_name_of(t->dl_tensor.device).c_str());
 			pl->moved_bytes += (uint64_t)n * di.size;
 			pl->hd_bytes += (uint64_t)n * di.size;
 			pl->move_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - a).count();
@@ -1113,6 +1120,7 @@ sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, 
 		clear_error();
 		rs = st->be->b.run(st->be->b.state, st->plan, ps.data(), ins.data(), sc.data(), outs.data());
 		if (rs == SK_E_UNSUPPORTED && st->be->b.run != reference_backend.run) {   /* the reference backend defines this run (empty tensors ...): on the host */
+			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s: %s; on the host instead\n", si, st->t->name, last_error()->message);
 			for (size_t k = 0; k < outs.size(); k++) outs[k] = direct[k] >= 0 ? outputs[direct[k]] : nullptr;
 			clear_error();
 			for (size_t k = 0; k < ins.size() && rs != SK_OK; k++) {
@@ -1238,6 +1246,7 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 		}
 		/* a stage that failed on a GPU: the placement without it, and the run again */
 		pl_target *t = stages[si]->t;
+		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u of %zu on %s failed (%d): %s\n", si, stages.size(), t->name, (int)st, last_error()->message);
 		std::lock_guard<std::recursive_mutex> g(pl->mu);
 		size_t alive = 0;
 		for (auto &x : pl->targets) if (!x->failed) alive++;

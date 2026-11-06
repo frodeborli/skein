@@ -1,0 +1,40 @@
+--TEST--
+ggml with onnxruntime on one card: tensors move between their devices (through host memory), a placement writes its results into another backend's device memory, and a placement over both computes as the reference backend
+--SKIPIF--
+<?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'], Skein\backends()['onnxruntime']) || !in_array('cuda:0', Skein\backends()['onnxruntime'], true) || !in_array('ggml-vulkan:0', Skein\backends()['ggml'], true)) die('skip needs the ggml plugin with ggml-vulkan:0 and the onnxruntime plugin with cuda:0'); ?>
+--FILE--
+<?php
+use Buffers\{Buffer, CpuDevice, DType};
+use Skein\{Graph, Input};
+$cuda = new Skein\onnx\CudaDevice(0);
+$vk = new Skein\ggml\Device('ggml-vulkan:0');
+$t = Buffer::fromString(pack('g*', 1, -2, 3.5, 4))->view(DType::Float32, [2, 2]);
+$back = fn($x) => json_encode(array_values(unpack('g*', $x->to(CpuDevice::get())->buffer->toString())));
+echo "cuda -> ggml-vulkan: ", $back($t->to($cuda)->to($vk)), "\n";
+echo "ggml-vulkan -> cuda: ", $back($t->to($vk)->to($cuda)), "\n";
+
+$x = new Input('x', DType::Float32, [4, 64]);
+$w = Skein\cast(Buffer::fromString(pack('g*', ...array_map(fn($i) => sin($i) / 8, range(1, 64 * 64))))->view(DType::Float32, [64, 64]), DType::Float32)->compute();
+$h = $x;
+for ($i = 0; $i < 6; $i++) $h = Skein\silu(Skein\matmul(Skein\rms_norm($h, null, 1e-6), $w));
+$g = new Graph(['y' => $h]);
+$in = ['x' => Buffer::fromString(pack('g*', ...array_map(fn($i) => cos($i), range(1, 256))))->view(DType::Float32, [4, 64])];
+$want = $back($g->withBackend('reference')->compute($in)[0]);
+$near = function (string $a, string $b): string { $a = json_decode($a); $b = json_decode($b); $d = 0; foreach ($a as $i => $v) $d = max($d, abs($v - $b[$i])); return $d < 1e-4 ? 'as the reference' : "differs by $d"; };
+
+$dst = Buffer::fromString(str_repeat("\0", 1024))->view(DType::Float32, [4, 64])->to($cuda);
+$g->withBackend('auto', ['devices' => ['ggml:ggml-vulkan:0' => '2G']])->computeInto(['y' => $dst], $in);
+echo "placed on ggml-vulkan, into cuda memory: ", $near($back($dst), $want), "\n";
+
+$both = $g->withBackend('auto', ['devices' => ['onnxruntime:cuda:0' => '2G', 'ggml:ggml-vulkan:0' => '2G'], 'pins' => ['silu' => 'ggml:ggml-vulkan:0', 'matmul' => 'onnxruntime:cuda:0']]);
+echo "placed over both: ", $near($back($both->compute($in)[0]), $want), "\n";
+$ts = array_values(array_unique(array_map(fn($s) => $s['target'], $both->placement($in)['stages'])));
+sort($ts);
+echo "targets: ", implode(', ', $ts), "\n";
+?>
+--EXPECTF--
+cuda -> ggml-vulkan: [1,-2,3.5,4]
+ggml-vulkan -> cuda: [1,-2,3.5,4]
+placed on ggml-vulkan, into cuda memory: as the reference
+placed over both: as the reference
+targets: ggml:ggml-vulkan:0, onnxruntime:cuda:0

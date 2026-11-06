@@ -5,8 +5,8 @@
  * values (Int64 positions and token ids) are held as Int32 and their arithmetic (add, sub, mul, arange, the cast to a float) runs in Float32, exact
  * below 2^24 in magnitude. A product with a block-quantised weight multiplies in floating point: ggml's integer dot products, which quantise the
  * activation to 8 bits, are turned off on Vulkan (GGML_VK_DISABLE_MMVQ); on CUDA, where they cannot be, such products are not supported. The
- * 4-bit AWQ product (matmul_nbits, group 32) is exact: (q - z) s = (q - 8) s + (8 - z) s, so W x = Q4_0(q, s) x + C b(x), C = (8 - z) s in
- * Float32 and b(x) the sums of x per block; on CUDA (and for Float32 scales) its weight is (q - z) s as a dense Float32 matrix (NOTES.md).
+ * 4-bit AWQ product (matmul_nbits, group 32) multiplies the exact weights (q - z) s: with zero points they are Q5_0 blocks (d = s, the 5-bit
+ * value q - z + 16), without them Q4_0 (q - 8); on CUDA (and for Float32 scales) a dense Float32 matrix (NOTES.md).
  * argmax as skein_std writes it (the first index of the largest) is found exactly with ggml_argmax (Tr::argmax).
  *
  * Claims: rms_norm, silu, gelu, softmax (last axis), softplus (its decomposition in ggml's operations), rope, attention without a mask (ggml's
@@ -24,6 +24,7 @@
 #include <cmath>
 #include <dlfcn.h>
 #include <link.h>
+#include <unistd.h>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -48,6 +49,7 @@ sk_status fail(sk_status st, const char *fmt, ...)
 	va_start(ap, fmt);
 	vsnprintf(buf, sizeof buf, fmt, ap);
 	va_end(ap);
+	if (getenv("SKEIN_GGML_TRACE")) fprintf(stderr, "ggml plugin: %s\n", buf);
 	host->fail(st, buf);
 	return st;
 }
@@ -452,9 +454,9 @@ bool Tr::step(uint32_t i)
 			off += (size_t)start * src->nb[k];
 			nb[k] = src->nb[k] * (size_t)step;
 		}
-		r = ggml_cont(g, ggml_view_4d(g, src, ne[0], ne[1], ne[2], ne[3], nb[1], nb[2], nb[3], off));
-		dt = O(0).dt;
-		break;
+		r = ggml_view_4d(g, src, ne[0], ne[1], ne[2], ne[3], nb[1], nb[2], nb[3], off);   /* a view: its readers copy it where they need it contiguous */
+		v[i] = { r, O(0).dt };
+		return true;
 	}
 	case SKOP_CONCAT: {
 		int k = nd - 1 - (int)s.iv[0];
@@ -791,43 +793,31 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			v[i] = { as_dt(shaped(y, ne), x.dtype), x.dtype };
 			return true;
 		}
-		std::vector<uint8_t> q4(check ? 0 : (size_t)N * nb * 18), cm;
-		auto scale_at = [&](int64_t idx) -> uint16_t {   /* the scale as Float16 (a Float32 scale: converted, as the decomposition multiplies in Float32 ... only Float16 scales are exact here) */
-			uint16_t h; memcpy(&h, sb + idx * 2, 2); return h;
-		};
-		if (st(2).dtype != SK_FLOAT16) return no("matmul_nbits: Float32 scales");
+		/* the exact weights (q - z) s as a ggml block type: with zero points q - z + 16 in [1, 31] is Q5_0 (d = s, 5-bit values minus 16), without
+		 * them q - 8 is Q4_0; 22 or 18 bytes per 32 weights, one product */
+		bool q5 = zb != nullptr;
+		size_t bb = q5 ? 22 : 18;
+		std::vector<uint8_t> wbytes(check ? 0 : (size_t)N * nb * bb);
 		for (int64_t n = 0; n < N && !check; n++) for (int64_t b = 0; b < nb; b++) {
-			uint8_t *blk = q4.data() + (size_t)(n * nb + b) * 18;
-			uint16_t h = scale_at(n * nb + b);
-			memcpy(blk, &h, 2);
+			int64_t idx = n * nb + b;
+			uint8_t *blk = wbytes.data() + (size_t)idx * bb;
+			memcpy(blk, sb + idx * 2, 2);   /* d = s (Float16) */
 			const uint8_t *src = qb + (size_t)n * (K / 2) + (size_t)b * 16;   /* AWQ UInt4: element 2j in the low nibble of byte j */
+			int z = q5 ? (zb[idx / 2] >> (4 * (idx & 1))) & 15 : 8;
 			uint8_t e[32];
 			for (int j = 0; j < 16; j++) { e[2 * j] = src[j] & 15; e[2 * j + 1] = src[j] >> 4; }
-			for (int j = 0; j < 16; j++) blk[2 + j] = (uint8_t)(e[j] | e[j + 16] << 4);   /* Q4_0: element j low, j + 16 high */
+			if (q5) {
+				uint32_t qh = 0;
+				for (int j = 0; j < 32; j++) { e[j] = (uint8_t)(e[j] - z + 16); qh |= (uint32_t)(e[j] >> 4 & 1) << j; }
+				memcpy(blk + 2, &qh, 4);
+				for (int j = 0; j < 16; j++) blk[6 + j] = (uint8_t)((e[j] & 15) | (e[j + 16] & 15) << 4);   /* element j low, j + 16 high */
+			} else for (int j = 0; j < 16; j++) blk[2 + j] = (uint8_t)(e[j] | e[j + 16] << 4);
 		}
 		int64_t wne[4] = { K, N, 1, 1 };
-		ggml_tensor *wq = host_weight(GGML_TYPE_Q4_0, wne, std::move(q4));
+		ggml_tensor *wq = host_weight(q5 ? GGML_TYPE_Q5_0 : GGML_TYPE_Q4_0, wne, std::move(wbytes));
 		ggml_tensor *xa = f32(cont(O(0).t));
-		int64_t rows = ggml_nelements(xa) / K;
-		ggml_tensor *x2 = ggml_reshape_2d(g, xa, K, rows);
-		ggml_tensor *y = ggml_mul_mat(g, wq, x2);   /* (q - 8) s x */
+		ggml_tensor *y = ggml_mul_mat(g, wq, ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K));
 		ggml_mul_mat_set_prec(y, GGML_PREC_F32);
-		if (zb) {   /* + C b(x), C = (8 - z) s: exact in Float32 */
-			cm.resize(check ? 0 : (size_t)N * nb * 4);
-			for (int64_t n = 0; n < N && !check; n++) for (int64_t b = 0; b < nb; b++) {
-				int64_t idx = n * nb + b;
-				int z = (zb[idx / 2] >> (4 * (idx & 1))) & 15;
-				uint16_t h = scale_at(idx);
-				float sf;
-				{ uint32_t sign = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023; double v2 = e == 0 ? std::ldexp((double)m, -24) : e == 31 ? (m ? NAN : INFINITY) : std::ldexp((double)(m | 1024), (int)e - 25); sf = (float)(sign ? -v2 : v2); }
-				float c = (float)(8 - z) * sf;
-				memcpy(cm.data() + idx * 4, &c, 4);
-			}
-			int64_t cne[4] = { nb, N, 1, 1 };
-			ggml_tensor *ct = host_weight(GGML_TYPE_F32, cne, std::move(cm));
-			ggml_tensor *bsum = ggml_reshape_2d(g, ggml_sum_rows(g, ggml_reshape_3d(g, x2, 32, nb, rows)), nb, rows);
-			y = ggml_add(g, y, ggml_mul_mat(g, ct, bsum));
-		}
 		int64_t ne[4];
 		if (!ne_of(s, ne)) return false;
 		v[i] = { as_dt(shaped(y, ne), x.dtype), x.dtype };
@@ -879,7 +869,7 @@ bool translate(Plan *pl, const sk_program *p, bool check, char *why, size_t whyl
 		OutSpec o; o.step = sl;
 		if (!v.t) { snprintf(why, whylen, "%s", tr.lazy[sl].empty() ? "an output is not made" : tr.lazy[sl].c_str()); return false; }
 		int want = p->steps[sl].dtype == SK_INT64 ? SK_INT32 : p->steps[sl].dtype;
-		o.t = v.t->type == gtype(want) ? v.t : ggml_cast(pl->gctx, v.t, gtype(want));
+		o.t = v.t->type == gtype(want) ? (ggml_is_contiguous(v.t) ? v.t : ggml_cont(pl->gctx, v.t)) : ggml_cast(pl->gctx, v.t, gtype(want));
 		o.dt = p->steps[sl].dtype;
 		ggml_set_output(o.t);
 		ggml_build_forward_expand(pl->gf, o.t);
@@ -996,12 +986,28 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			ggml_backend_tensor_set(a.t, m.data(), 0, m.size() * 2);
 		}
 	}
+	/* views of a leaf bound to other memory this run (a cache written in place): ggml set their address at the first allocation and keeps it */
+	if (!restore.empty()) {
+		std::set<ggml_tensor *> bound;
+		for (auto &r : restore) bound.insert(r.first);
+		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {
+			ggml_tensor *t = ggml_graph_node(pl->gf, k);
+			if (t->view_src && bound.count(t->view_src)) { t->data = (char *)t->view_src->data + t->view_offs; t->buffer = t->view_src->buffer; }
+		}
+	}
 	if (!ggml_gallocr_alloc_graph(pl->galloc, pl->gf)) {
 		for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 		for (auto *m : made) if (m) m->deleter(m);
 		return fail(SK_E_DEVICE, "ggml: the graph's memory");
 	}
 	static bool tm = getenv("SKEIN_GGML_TRACE") != nullptr;   /* stderr: the nodes per operation of each large plan, the time of each run */
+	if (tm) for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {
+		ggml_tensor *t = ggml_graph_node(pl->gf, k);
+		for (int j = -1; j < GGML_MAX_SRC; j++) {
+			ggml_tensor *x = j < 0 ? t : t->src[j];
+			if (x && !x->buffer && !(x->view_src && x->view_src->buffer)) fprintf(stderr, "ggml plugin: node %d %s: %s %s (%s) has no buffer\n", k, ggml_op_desc(t), j < 0 ? "itself" : "src", x->name, ggml_op_desc(x));
+		}
+	}
 	auto t0 = std::chrono::steady_clock::now();
 	ggml_status gs = ggml_backend_graph_compute(pl->be, pl->gf);
 	static bool once = false;
@@ -1192,13 +1198,17 @@ sk_status g_copy(void *, DLManagedTensorVersioned *dst, const DLManagedTensorVer
 
 bool g_claims(void *, const sk_program *p, uint32_t step, char *why, size_t whylen) { return claims_step(p, step, why, whylen); }
 
+bool process_mem(const std::string &phys, uint64_t *used);
+
+/* the memory this process holds on the card (NVML: what a placement learns per card, as the onnxruntime plugin reports it), else all in use on it */
 sk_status g_memory(void *, const char *device, uint64_t *used, uint64_t *total)
 {
 	int d = dev_by_name(device);
 	if (d < 0) return SK_E_UNSUPPORTED;
 	size_t fr = 0, tot = 0;
 	ggml_backend_dev_memory(devs[d].dev, &fr, &tot);
-	*used = tot - fr; *total = tot;
+	*total = tot;
+	if (!process_mem(devs[d].phys, used)) *used = tot - fr;
 	return SK_OK;
 }
 
@@ -1209,16 +1219,44 @@ void g_shutdown(void *)
 
 /* the physical id the other plugins give the same card (onnxruntime, IREE: the device UUID as 32 hex digits) from ggml's PCI bus id, through NVML;
  * the bus id where NVML has no such card */
-std::string phys_of(const char *pci)
+void *nvml_lib()
 {
 	typedef int (*init_fn)(void);
+	static void *nvml = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+	static bool ok = nvml && dlsym(nvml, "nvmlInit_v2") && ((init_fn)dlsym(nvml, "nvmlInit_v2"))() == 0;
+	return ok ? nvml : nullptr;
+}
+
+bool process_mem(const std::string &phys, uint64_t *used)
+{
+	struct proc { unsigned int pid; unsigned long long used; unsigned int gi, ci; };
+	typedef int (*by_uuid_fn)(const char *, void **);
+	typedef int (*procs_fn)(void *, unsigned int *, proc *);
+	void *nvml = nvml_lib(), *h = nullptr;
+	if (!nvml || phys.size() != 32) return false;
+	by_uuid_fn by_uuid = (by_uuid_fn)dlsym(nvml, "nvmlDeviceGetHandleByUUID");
+	std::string u = "GPU-" + phys.substr(0, 8) + "-" + phys.substr(8, 4) + "-" + phys.substr(12, 4) + "-" + phys.substr(16, 4) + "-" + phys.substr(20);
+	if (!by_uuid || by_uuid(u.c_str(), &h) != 0) return false;
+	*used = 0;
+	bool any = false;
+	for (const char *fn : { "nvmlDeviceGetComputeRunningProcesses_v3", "nvmlDeviceGetGraphicsRunningProcesses_v3" }) {   /* a Vulkan context is a graphics one */
+		procs_fn f = (procs_fn)dlsym(nvml, fn);
+		proc pr[256];
+		unsigned int n = 256;
+		if (!f || f(h, &n, pr) != 0) continue;
+		any = true;
+		for (unsigned int i = 0; i < n; i++) if (pr[i].pid == (unsigned int)getpid() && pr[i].used > *used) *used = pr[i].used;
+	}
+	return any;
+}
+
+std::string phys_of(const char *pci)
+{
 	typedef int (*by_pci_fn)(const char *, void **);
 	typedef int (*uuid_fn)(void *, char *, unsigned int);
-	static void *nvml = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
-	static bool ok = nvml && ((init_fn)dlsym(nvml, "nvmlInit_v2")) && ((init_fn)dlsym(nvml, "nvmlInit_v2"))() == 0;
-	void *h = nullptr;
+	void *nvml = nvml_lib(), *h = nullptr;
 	char u[96] = "";
-	if (!ok) return pci;
+	if (!nvml) return pci;
 	by_pci_fn by_pci = (by_pci_fn)dlsym(nvml, "nvmlDeviceGetHandleByPciBusId_v2");
 	uuid_fn get_uuid = (uuid_fn)dlsym(nvml, "nvmlDeviceGetUUID");
 	if (!by_pci || !get_uuid || by_pci(pci, &h) != 0 || get_uuid(h, u, sizeof u) != 0) return pci;

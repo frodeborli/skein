@@ -936,6 +936,7 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 	clear_error();
 	st = c->be->b.run(c->be->b.state, c->plan, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), outs);
 	if (st == SK_E_UNSUPPORTED && !builtin) {
+		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "run: backend '%s' does not run this (%s); the reference backend instead\n", c->be->name.c_str(), last_error()->message);
 		for (uint32_t i = 0; i < nc; i++) outs[i] = nullptr;
 		*wrote = false;
 		clear_error();
@@ -1130,6 +1131,15 @@ sk_status copy_any(sk_context *ctx, DLManagedTensorVersioned *dst, const DLManag
 		if (st == SK_OK) return SK_OK;
 		if (st != SK_E_UNSUPPORTED) {
 			if (last_status() == SK_OK) fail(st, "%s: the copy failed", what);
+			return st;
+		}
+	}
+	if (!device_is_host(dst->dl_tensor.device) && !device_is_host(src->dl_tensor.device)) {   /* between two backends' devices: through host memory */
+		DLManagedTensorVersioned *h = nullptr;
+		clear_error();
+		if (sk_transfer(nullptr, src, "cpu", &h) == SK_OK) {
+			sk_status st = copy_any(ctx, dst, h, what);
+			h->deleter(h);
 			return st;
 		}
 	}

@@ -30,6 +30,8 @@ final class Generator
     private ?Tensor $topV = null;
     private ?Tensor $topI = null;
     private ?object $device = null;
+    /** runs after which a placement's plan is checked for the devices of the states */
+    private int $settle = 0;
     private bool $embedInGraph;
     private bool $graphMode;
     private ?Graph $embedGraph = null;
@@ -97,6 +99,7 @@ final class Generator
             }
             $stateDev[$k] = $d;
         }
+        $this->settle = isset($opts['devices']) && $this->spare === null ? 3 : 0;
         $dev = fn(Tensor $t) => $this->device ? $t->to($this->device) : $t;
         $this->tokenT = $dev(self::scalar(0));
         $this->positionT = $dev(self::scalar(0));
@@ -318,6 +321,23 @@ final class Generator
             $into['next'] = $this->nextT;
         }
         $this->graph->computeInto($into, $inputs);
+        if ($this->settle > 0) {
+            // the plan the placement runs for states already in device memory can put a stage boundary a layer away from the plan made for the
+            // fresh states (the memory and the moves it counts differ): the states follow it, else one would cross between devices at every step
+            $this->settle--;
+            $plan = $this->graph->placement();
+            $moved = false;
+            foreach ($this->state as $k => $t) {
+                $want = isset($plan['inputs'][$k]) ? self::deviceOf($plan['inputs'][$k]['backend'], $plan['inputs'][$k]['device']) : null;
+                if (($want?->name ?? 'cpu') !== ($t->buffer->device->hostAccessible ? 'cpu' : $t->buffer->device->name)) {
+                    $this->state[$k] = $t->to($want ?? \Buffers\CpuDevice::get());
+                    $moved = true;
+                }
+            }
+            if (!$moved) {
+                $this->settle = 0;
+            }
+        }
         if ($this->spare !== null) {
             [$this->state, $this->spare] = [$this->spare, $this->state];
         }
