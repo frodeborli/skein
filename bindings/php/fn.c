@@ -948,3 +948,26 @@ ZEND_FUNCTION(Skein_matmul_nbits)
 	sk_attr at[3] = { a_int("N", n), a_int("K", k), a_int("block_size", bs) };
 	named(return_value, PS_OP_MatmulNbits, zs, 4, at, 3, 1);
 }
+
+ZEND_FUNCTION(Skein_quantized)
+{
+	zend_object *t;
+	zend_string *fmt;
+	HashTable *shape;
+	int64_t dims[BUFFERS_MAX_NDIM];
+	int nd = 0, dt;
+	zval *z;
+
+	ZEND_PARSE_PARAMETERS_START(3, 3) Z_PARAM_OBJ_OF_CLASS(t, buffers_get_class(BUFFERS_CE_TENSOR)) Z_PARAM_STR(fmt) Z_PARAM_ARRAY_HT(shape) ZEND_PARSE_PARAMETERS_END();
+	if (zend_string_equals_literal(fmt, "q4_0")) dt = SK_Q4_0;
+	else if (zend_string_equals_literal(fmt, "q4_1")) dt = SK_Q4_1;
+	else if (zend_string_equals_literal(fmt, "q5_0")) dt = SK_Q5_0;
+	else if (zend_string_equals_literal(fmt, "q8_0")) dt = SK_Q8_0;
+	else if (zend_string_equals_literal(fmt, "q4_k")) dt = SK_Q4_K;
+	else { zend_argument_value_error(2, "must be one of q4_0, q4_1, q5_0, q8_0, q4_k"); RETURN_THROWS(); }
+	ZEND_HASH_FOREACH_VAL(shape, z) {
+		if (nd == BUFFERS_MAX_NDIM || Z_TYPE_P(z) != IS_LONG || Z_LVAL_P(z) < 0) { zend_argument_value_error(3, "must be a list of at most %d sizes", BUFFERS_MAX_NDIM); RETURN_THROWS(); }
+		dims[nd++] = Z_LVAL_P(z);
+	} ZEND_HASH_FOREACH_END();
+	RETURN_EXPR(ps_quantized_leaf(t, dt, dims, nd));
+}

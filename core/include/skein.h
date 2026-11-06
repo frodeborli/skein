@@ -101,8 +101,14 @@ typedef enum sk_dtype {
 	SK_FLOAT8_E5M2, SK_FLOAT8_E5M2FNUZ, SK_FLOAT8_E8M0FNU,
 	SK_FLOAT6_E2M3FN, SK_FLOAT6_E3M2FN, SK_FLOAT4_E2M1FN,
 	SK_COMPLEX32, SK_COMPLEX64, SK_COMPLEX128, SK_BCOMPLEX32,
+	/* block-quantised formats (GGUF's, bit for bit; not in ext-buffers' DType): a tensor of logical elements whose last dimension is a whole
+	 * number of blocks, stored block after block. Only cast() reads them: the dequantisation to a floating point dtype, whose values are
+	 * llama.cpp's to_float() (Float32) converted to the target. DLPack: code SK_DLPACK_QUANT + (dtype - SK_Q4_0), bits as below, lanes 1 */
+	SK_Q4_0, SK_Q4_1, SK_Q5_0, SK_Q8_0, SK_Q4_K,
 	SK_DTYPE_COUNT
 } sk_dtype;
+#define SK_DLPACK_QUANT 0xC0
+#define SK_DTYPE_IS_QUANT(t) ((t) >= SK_Q4_0 && (t) <= SK_Q4_K)
 
 SK_API const char *sk_dtype_name(sk_dtype t);                       /* "float8_e4m3fn" */
 SK_API sk_status sk_dtype_from_dlpack(DLDataType d, sk_dtype *out);
@@ -116,7 +122,10 @@ typedef struct sk_dtype_info {
 	sk_dtype_kind kind;
 	uint32_t bits;                        /* of one element */
 	uint32_t size;                        /* bytes of one element; 0 for the packed sub-byte formats (int2, int4, uint2, uint4, float6, float4) */
+	uint32_t block_elems, block_bytes;    /* the block-quantised formats: elements and bytes of one block (Q4_0: 32, 18); else 0 */
 } sk_dtype_info;
+/* bytes of n elements of t (a row: the packed formats start every row on a byte, the block formats are whole blocks) */
+SK_API uint64_t sk_dtype_bytes(sk_dtype t, int64_t n);
 SK_API sk_status sk_dtype_describe(sk_dtype t, sk_dtype_info *out);
 
 /* Element conversion between any two dtypes, the rounding every backend matches: element k is read at src + k * src_stride and

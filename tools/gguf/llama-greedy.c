@@ -1,0 +1,38 @@
+/* llama-greedy <model.gguf> <n> <prompt>: llama.cpp's greedy decoding on the CPU, for comparisons (skein-std tests/GgufTest.php): {"prompt": [ids], "ids": [[best, second, top logit, gap] per step]}.
+ * cc -O2 -I $LLAMA/include -I $LLAMA/ggml/include llama-greedy.c $LLAMA_BUILD/bin/libllama.so -Wl,-rpath,$LLAMA_BUILD/bin -o llama-greedy */
+#include "llama.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(int argc, char **argv)
+{
+	llama_backend_init();
+	struct llama_model_params mp = llama_model_default_params();
+	mp.n_gpu_layers = 0;
+	struct llama_model *m = llama_model_load_from_file(argv[1], mp);
+	if (!m) return 1;
+	const struct llama_vocab *v = llama_model_get_vocab(m);
+	int n = atoi(argv[2]);
+	struct llama_context_params cp = llama_context_default_params();
+	cp.n_ctx = 512; cp.n_batch = 512; cp.no_perf = true;
+	struct llama_context *c = llama_init_from_model(m, cp);
+	llama_token toks[512];
+	int nt = llama_tokenize(v, argv[3], (int)strlen(argv[3]), toks, 512, false, true);
+	printf("{\"prompt\":[");
+	for (int i = 0; i < nt; i++) printf("%s%d", i ? "," : "", toks[i]);
+	printf("],\"ids\":[");
+	struct llama_batch b = llama_batch_get_one(toks, nt);
+	int nv = llama_vocab_n_tokens(v);
+	for (int k = 0; k < n; k++) {
+		if (llama_decode(c, b)) return 2;
+		const float *lg = llama_get_logits_ith(c, -1);
+		int best = 0, second = -1;
+		for (int i = 1; i < nv; i++) if (lg[i] > lg[best]) best = i;
+		for (int i = 0; i < nv; i++) if (i != best && (second < 0 || lg[i] > lg[second])) second = i;
+		printf("%s[%d,%d,%.6g,%.6g]", k ? "," : "", best, second, lg[best], lg[best] - lg[second]);
+		toks[0] = best;
+		b = llama_batch_get_one(toks, 1);
+	}
+	printf("]}\n");
+	return 0;
+}

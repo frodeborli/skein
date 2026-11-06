@@ -142,10 +142,10 @@ function rope_inv_freq(int $dim, float $theta = 10000.0): Tensor
  *
  * @return array{Expression, Expression}
  */
-function rope_cos_sin(Tensor|Expression $positions, Tensor|Expression $invFreq): array
+function rope_cos_sin(Tensor|Expression $positions, Tensor|Expression $invFreq, bool $interleaved = false): array
 {
     $angles = reshape(cast($positions, DType::Float32), [...$positions->shape->toArray(), 1]) * $invFreq;
-    $emb = concat([$angles, $angles], -1);
+    $emb = $interleaved ? repeat_interleave($angles, 2, -1) : concat([$angles, $angles], -1);   /* [f0, f0, f1, f1 ...] for rope(..., interleaved: true) */
     return [cos($emb), sin($emb)];
 }
 

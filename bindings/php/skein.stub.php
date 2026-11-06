@@ -75,6 +75,8 @@ enum Op: string
     case GatedDeltaRule = 'gated_delta_rule';
     case CausalConv1d = 'causal_conv1d';
     case MatmulNbits = 'matmul_nbits';
+    /** a captured tensor that is not a Buffers\Tensor: a block-quantised one (quantized()) */
+    case Tensor = 'tensor';
 }
 
 /**
@@ -294,5 +296,11 @@ function attention_kv(\Buffers\Tensor|Expression $q, \Buffers\Tensor|Expression 
 function gated_delta_rule(\Buffers\Tensor|Expression $q, \Buffers\Tensor|Expression $k, \Buffers\Tensor|Expression $v, \Buffers\Tensor|Expression $g, \Buffers\Tensor|Expression $beta, \Buffers\Tensor|Expression $state, ?float $scale = null, bool $l2 = true): array {}
 /** a short causal depthwise convolution over T tokens: x [B, T, C], the state [B, C, K-1], the taps [C, K]: [y [B, T, C] (through silu with $silu), the new state] */
 function causal_conv1d(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $state, \Buffers\Tensor|Expression $weight, bool $silu = false): array {}
+/**
+ * A block-quantised tensor (GGUF's formats, bit for bit: "q4_0", "q4_1", "q5_0", "q8_0", "q4_k") over $bytes, a contiguous UInt8 Tensor of its blocks (a view of a
+ * mapped GGUF file stays one: nothing is copied). $shape: the logical shape, the last dimension a whole number of blocks (32; 256 for q4_k). Only cast()
+ * reads it: the dequantisation, whose values are llama.cpp's (Float32, then rounded to the target). Its dtype is not one of Buffers\DType: $dtype is null.
+ */
+function quantized(\Buffers\Tensor $bytes, string $format, array $shape): Expression {}
 /** x [.., K] times the transpose of a 4-bit block-quantised weight: B UInt4 [N, K], scales [N, K/block], zero points UInt4 [N, K/block] or null (8) */
 function matmul_nbits(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $b, \Buffers\Tensor|Expression $scales, \Buffers\Tensor|Expression|null $zeros, int $n, int $k, int $blockSize = 32): Expression {}

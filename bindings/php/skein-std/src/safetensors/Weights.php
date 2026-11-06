@@ -2,15 +2,17 @@
 namespace Skein\safetensors;
 
 use Buffers\{Buffer, DType, Tensor};
+use Skein\Expression;
 
 /**
  * The tensors of a safetensors model (one file, or the shards named by model.safetensors.index.json), as read-only Tensors over memory mapped files: nothing is read until it is used,
- * and the page cache is shared with every other process that maps the same weights.
+ * and the page cache is shared with every other process that maps the same weights. A subclass gives other files' tensors the same way (Skein\gguf\Weights), including
+ * block-quantised ones, which are Expressions (Skein\quantized()) that converted() dequantises.
  */
-final class Weights
+class Weights
 {
-    /** @var array<string, array{file: string, dtype: DType, shape: list<int>, offset: int, length: int, dtypeName: string}> */
-    private array $entries = [];
+    /** @var array<string, array{file: string, dtype: ?DType, shape: list<int>, offset: int, length: int, dtypeName: string, quant?: string}> quant: a block-quantised format */
+    protected array $entries = [];
     /** @var array<string, array<string, string>> the __metadata__ of each file */
     public private(set) array $metadata = [];
     /** @var array<string, Tensor> */
@@ -23,9 +25,13 @@ final class Weights
         'BOOL' => DType::Bool, 'F8_E4M3' => DType::Float8E4M3FN, 'F8_E5M2' => DType::Float8E5M2,
     ];
 
-    /** @param string $path a .safetensors file, or a directory with model.safetensors or model.safetensors.index.json */
-    public function __construct(public readonly string $path)
+    /** @param string $path a .safetensors file, or a directory with model.safetensors or model.safetensors.index.json; $entries: the directory of another file (a subclass) */
+    public function __construct(public readonly string $path, ?array $entries = null)
     {
+        if ($entries !== null) {
+            $this->entries = $entries;
+            return;
+        }
         if (is_dir($path)) {
             $index = "$path/model.safetensors.index.json";
             if (is_file($index)) {
@@ -87,9 +93,10 @@ final class Weights
         return isset($this->entries[$name]);
     }
 
+    /** the dtype of the tensor in the file (a block-quantised one: Float32, the dtype it dequantises to; quantFormat() says the format) */
     public function dtype(string $name): DType
     {
-        return ($this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name'"))['dtype'];
+        return ($this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name'"))['dtype'] ?? DType::Float32;
     }
 
     /** @return list<int> */
@@ -104,6 +111,25 @@ final class Weights
         return ($this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name'"))['length'];
     }
 
+    /** the block-quantised format of a tensor ("q4_0", ...), or null for a dense one */
+    public function quantFormat(string $name): ?string
+    {
+        return ($this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name'"))['quant'] ?? null;
+    }
+
+    /** @var array<string, Expression> */
+    private array $quantized = [];
+
+    /** a block-quantised tensor as an Expression over its mapped bytes (Skein\quantized()): only cast() reads it */
+    public function quantized(string $name): Expression
+    {
+        $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
+        if (!isset($e['quant'])) {
+            throw new \LogicException("'$name' is not block-quantised");
+        }
+        return $this->quantized[$name] ??= \Skein\quantized(Buffer::fromFile($e['file'], $e['offset'], $e['length'])->view(DType::UInt8, [$e['length']]), $e['quant'], $e['shape']);
+    }
+
     /** the tensor: read-only, mapped, contiguous. The same object for every call. */
     public function get(string $name): Tensor
     {
@@ -111,12 +137,15 @@ final class Weights
             return $this->cache[$name];
         }
         $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
+        if (isset($e['quant'])) {
+            throw new \LogicException("'$name' is block-quantised ({$e['quant']}): converted() dequantises it, quantized() is the Expression");
+        }
         $dt = $e['dtype'];
         $buf = $e['length'] > 0 ? Buffer::fromFile($e['file'], $e['offset'], $e['length']) : Buffer::fromString("\0");
         return $this->cache[$name] = $buf->view($dt, $e['shape']);
     }
 
-    /** @var array<string, Tensor> */
+    /** @var array<string, Tensor|Expression> */
     private array $converted = [];
 
     /**
@@ -126,9 +155,15 @@ final class Weights
      * Large conversions are kept in a cache directory (SKEIN_STD_CACHE_DIR, default ~/.cache/skein-std), keyed by the checkpoint file (path, size, modification time), the tensor and
      * the dtype, and mapped from there: the pages are the kernel's to drop and to reload from disk (a converted 27B takes 11 GB of anonymous memory otherwise), and a second process
      * does not convert again. Without a writable cache directory the copy lives in memory.
+     *
+     * A block-quantised tensor gives an Expression: its dequantisation, cast($this->quantized($name), $dtype), in the graph (a backend runs it whole with the product
+     * that reads it, or folds it into the weight once; the 4-bit bytes are what is mapped).
      */
-    public function converted(string $name, DType $dtype): Tensor
+    public function converted(string $name, DType $dtype): Tensor|Expression
     {
+        if (isset($this->entries[$name]['quant'])) {
+            return $this->converted[$name . '|' . $dtype->name] ??= \Skein\cast($this->quantized($name), $dtype);
+        }
         $t = $this->get($name);
         if ($t->dtype === $dtype) {
             return $t;
@@ -192,6 +227,10 @@ final class Weights
         fseek($fh, $e['offset'] + $row * $bytes);
         $data = (string)fread($fh, $bytes);
         fclose($fh);
+        if (isset($e['quant'])) {   /* the row's blocks, dequantised to Float32 on the reference backend */
+            $q = \Skein\quantized(Buffer::fromString($data)->view(DType::UInt8, [$bytes]), $e['quant'], array_slice($shape, 1));
+            return (new \Skein\Graph(['r' => \Skein\cast($q, DType::Float32)]))->withBackend('reference')->compute([])[0];
+        }
         return Buffer::fromString($data)->view($e['dtype'], array_slice($shape, 1));
     }
 

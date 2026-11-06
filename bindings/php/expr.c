@@ -73,7 +73,7 @@ void ps_expr_to_zval(sk_expr *e, zval *rv)
 	sk_expr_info info;
 
 	sk_expr_get_info(e, &info);
-	if (!strcmp(info.op_name, "tensor")) ZVAL_OBJ(rv, ps_leaf_tensor(e));
+	if (!strcmp(info.op_name, "tensor") && !SK_DTYPE_IS_QUANT(info.dtype)) ZVAL_OBJ(rv, ps_leaf_tensor(e));   /* a block-quantised one stays an Expression */
 	else ZVAL_OBJ(rv, ps_expr_object(e));
 }
 
@@ -228,7 +228,7 @@ static void put_attr_value(zval *rv, const sk_attr *a)
 	case SK_ATTR_FLOAT: ZVAL_DOUBLE(rv, a->u.f); break;
 	case SK_ATTR_BOOL: ZVAL_BOOL(rv, a->u.b); break;
 	case SK_ATTR_STRING: ZVAL_STRING(rv, a->u.s); break;
-	case SK_ATTR_DTYPE: buffers_dtype_to_zval(a->u.dtype, rv); break;
+	case SK_ATTR_DTYPE: if (SK_DTYPE_IS_QUANT(a->u.dtype)) ZVAL_STRING(rv, sk_dtype_name(a->u.dtype)); else buffers_dtype_to_zval(a->u.dtype, rv); break;
 	case SK_ATTR_INTS:
 		array_init_size(rv, (uint32_t)a->u.ints.count);
 		for (size_t i = 0; i < a->u.ints.count; i++) add_next_index_long(rv, a->u.ints.data[i]);
@@ -373,7 +373,7 @@ static ZEND_NAMED_FUNCTION(hook_attributes)
 	}
 	case PS_OP_Constant: add_attr(return_value, "value", e, "value"); break;
 	default:   /* the named operations: their attributes by name */
-		if (op >= PS_OP_RmsNorm && op < PS_OP_COUNT) {
+		if (op >= PS_OP_RmsNorm && op <= PS_OP_MatmulNbits) {
 			for (size_t i = 0; i < info.nattrs; i++) {
 				sk_attr a;
 				sk_expr_attr(e, i, &a);
@@ -392,7 +392,7 @@ static ZEND_NAMED_FUNCTION(hook_dtype)
 	ZEND_PARSE_PARAMETERS_NONE();
 	SELF_E();
 	sk_expr_get_info(e, &info);
-	if (info.dtype < 0) RETURN_NULL();
+	if (info.dtype < 0 || SK_DTYPE_IS_QUANT(info.dtype)) RETURN_NULL();   /* a block-quantised tensor's dtype is not one of Buffers\DType */
 	buffers_dtype_to_zval(info.dtype, return_value);
 }
 

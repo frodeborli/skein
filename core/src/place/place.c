@@ -21,9 +21,7 @@
 /* the bytes of n elements (sub-byte dtypes such as int4 are packed) */
 static uint64_t elems_bytes(uint64_t n, int dt)
 {
-	uint32_t sz = pl_dt_size(dt);
-
-	return sz ? n * sz : (n * (uint64_t)pl_dt_bits(dt) + 7) / 8;
+	return sk_dtype_bytes((sk_dtype)dt, (int64_t)n);   /* packed sub-byte formats; block-quantised formats by whole blocks */
 }
 
 typedef struct {

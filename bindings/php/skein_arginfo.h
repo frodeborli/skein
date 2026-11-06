@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: be3e85a3b9397546a4f9fab795cb73fc53e8d4ca */
+ * Stub hash: d5d2c4c72e4e3d7c28362ddc4d1da88d11ee2258 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
@@ -244,6 +244,12 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_causal_conv1d, 0, 3, IS_AR
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, silu, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_quantized, 0, 3, Skein\\Expression, 0)
+	ZEND_ARG_OBJ_INFO(0, bytes, Buffers\\Tensor, 0)
+	ZEND_ARG_TYPE_INFO(0, format, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO(0, shape, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_matmul_nbits, 0, 6, Skein\\Expression, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, 0, NULL)
 	ZEND_ARG_OBJ_TYPE_MASK(0, b, Buffers\\Tensor|Skein\\Expression, 0, NULL)
@@ -383,6 +389,7 @@ ZEND_FUNCTION(Skein_attention);
 ZEND_FUNCTION(Skein_attention_kv);
 ZEND_FUNCTION(Skein_gated_delta_rule);
 ZEND_FUNCTION(Skein_causal_conv1d);
+ZEND_FUNCTION(Skein_quantized);
 ZEND_FUNCTION(Skein_matmul_nbits);
 ZEND_METHOD(Skein_Expression, compute);
 ZEND_METHOD(Skein_Expression, computeInto);
@@ -462,6 +469,7 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "attention_kv"), zif_Skein_attention_kv, arginfo_Skein_attention_kv, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "gated_delta_rule"), zif_Skein_gated_delta_rule, arginfo_Skein_gated_delta_rule, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "causal_conv1d"), zif_Skein_causal_conv1d, arginfo_Skein_causal_conv1d, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "quantized"), zif_Skein_quantized, arginfo_Skein_quantized, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "matmul_nbits"), zif_Skein_matmul_nbits, arginfo_Skein_matmul_nbits, 0, NULL, NULL)
 	ZEND_FE_END
 };

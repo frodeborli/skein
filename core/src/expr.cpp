@@ -60,6 +60,17 @@ sk_expr *tensor_new(sk_context *ctx, DLManagedTensorVersioned *m)
 			(unsigned)m->dl_tensor.dtype.code, (unsigned)m->dl_tensor.dtype.bits, (unsigned)m->dl_tensor.dtype.lanes, (int)m->dl_tensor.ndim);
 		return nullptr;
 	}
+	if (is_quant(t.dtype)) {   /* whole blocks per row, stored block after block */
+		const DLTensor &d = m->dl_tensor;
+		int64_t acc = 1;
+		bool contig = true;
+		if (t.ndim < 1 || t.dims[t.ndim - 1] % desc(t.dtype).block) {
+			fail(SK_E_VALUE, "A %s tensor needs a last dimension of whole blocks of %d", dtname(t.dtype), (int)desc(t.dtype).block);
+			return nullptr;
+		}
+		for (int i = d.ndim - 1; i >= 0 && d.strides; i--) { if (d.shape[i] > 1 && d.strides[i] != acc) contig = false; acc *= d.shape[i]; }
+		if (!contig) { fail(SK_E_VALUE, "A %s tensor must be contiguous", dtname(t.dtype)); return nullptr; }
+	}
 	x = expr_new(ctx, OP_TENSOR, t, nullptr, 0, nullptr, 0, 0);
 	x->tensor = m;
 	return x;

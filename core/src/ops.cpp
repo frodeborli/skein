@@ -120,6 +120,7 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 	const NOp &d = nop(op);
 	sk_expr *x = in[0];
 
+	for (uint32_t k = 0; k < n; k++) if (in[k]->t.dtype >= 0 && is_quant(in[k]->t.dtype)) { fail(SK_E_TYPE, "%s() cannot read a %s tensor: cast() it first (the dequantisation)", d.name, dtname(in[k]->t.dtype)); return false; }
 	if (n < d.min_ops || n > d.max_ops) {
 		if (d.min_ops == d.max_ops) fail(SK_E_INVALID_ARGUMENT, "%s() takes %u operands, %u given", d.name, d.min_ops, n);
 		else fail(SK_E_INVALID_ARGUMENT, "%s() takes %u to %u operands, %u given", d.name, d.min_ops, d.max_ops, n);

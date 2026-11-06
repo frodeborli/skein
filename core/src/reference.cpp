@@ -151,7 +151,7 @@ static rv *rv_from_tensor(const DLManagedTensorVersioned *m)
 	for (int64_t row = 0, rows = r->n / ti.dims[ti.ndim - 1]; row < rows; row++) {
 		int64_t off = 0;
 
-		for (int a = 0; a < ti.ndim - 1; a++) off += idx[a] * st[a] * (d.size ? (int64_t)d.size : (int64_t)d.bits) / (d.size ? 1 : 8);
+		for (int a = 0; a < ti.ndim - 1; a++) off += d.block ? (int64_t)bytes_of(ti.dtype, idx[a] * st[a]) : idx[a] * st[a] * (d.size ? (int64_t)d.size : (int64_t)d.bits) / (d.size ? 1 : 8);
 		convert(ti.dtype, data + off, st[ti.ndim - 1], wdt[r->cls], (uint8_t *)r->data + row * ti.dims[ti.ndim - 1] * wsz[r->cls], 1, ti.dims[ti.ndim - 1]);
 		odo1(ti.ndim - 1, ti.dims, idx);
 	}

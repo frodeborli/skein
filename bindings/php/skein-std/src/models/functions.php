@@ -34,12 +34,17 @@ function copy_into(\Buffers\Tensor $dst, \Buffers\Tensor $src): void
 }
 
 /**
- * The model of a model directory (config.json and safetensors): dispatches on "model_type". Text only: the vision tower of a multimodal checkpoint is ignored.
+ * The model of a model directory (config.json and safetensors), or of a GGUF file (llama, qwen2, qwen3: Skein\gguf\Weights): dispatches on "model_type". Text only:
+ * the vision tower of a multimodal checkpoint is ignored.
  *
  * @param DType $dtype the compute dtype: weights of other dtypes are cast (and the cast folded away by the backend where it can)
  */
 function load(string $dir, DType $dtype = DType::Float32): CausalLM
 {
+    if (is_file($dir) && str_ends_with(strtolower($dir), '.gguf')) {   /* a GGUF file: its tensors under the Hugging Face names, its metadata as the configuration */
+        $weights = new \Skein\gguf\Weights($dir);
+        return new Llama($weights, $weights->config(), $dtype);
+    }
     $config = config($dir);
     $weights = new Weights($dir);
     $type = $config['model_type'] ?? '';

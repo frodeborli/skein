@@ -135,8 +135,12 @@ SK_API sk_status sk_dtype_describe(sk_dtype t, sk_dtype_info *out)
 	out->kind = (sk_dtype_kind)sk::dtypes[t].kind;
 	out->bits = sk::dtypes[t].bits;
 	out->size = sk::dtypes[t].size;
+	out->block_elems = sk::dtypes[t].block;
+	out->block_bytes = sk::dtypes[t].block_bytes;
 	return SK_OK;
 }
+
+SK_API uint64_t sk_dtype_bytes(sk_dtype t, int64_t n) { return t >= 0 && t < SK_DTYPE_COUNT && n >= 0 ? sk::bytes_of(t, n) : 0; }
 
 SK_API void sk_convert(sk_dtype src_dtype, const void *src, int64_t src_stride, sk_dtype dst_dtype, void *dst, int64_t dst_stride, int64_t n)
 {

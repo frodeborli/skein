@@ -97,6 +97,55 @@ sk_expr *ps_tensor_leaf(zend_object *tensor)
 	return e;
 }
 
+/* a block-quantised tensor over the bytes of a Tensor (contiguous UInt8, or Int8: the blocks, as a GGUF file stores them): a captured leaf of
+ * libskein's dtype `dt` and the logical shape; the Tensor is held (zero copy: a view of a mapped file stays one, and says its origin) */
+sk_expr *ps_quantized_leaf(zend_object *tensor, int dt, const int64_t *shape, int nd)
+{
+	ps_captured *c;
+	buffers_tensor_info ti;
+	buffers_buffer_info bi;
+	const char *path = NULL;
+	uint64_t off = 0, n = 1, want;
+	DLDataType dl;
+	sk_expr *e;
+	sk_status st;
+
+	c = calloc(1, sizeof *c);
+	if (!fill_dlpack(tensor, &c->m, c->shape, c->strides, &ti, &bi)) { free(c); return NULL; }
+	if (ti.dtype != BUFFERS_DT_UINT8 && ti.dtype != BUFFERS_DT_INT8) { free(c); zend_argument_type_error(1, "must be a Tensor of bytes (UInt8)"); return NULL; }
+	for (int i = 0; i < ti.ndim; i++) n *= (uint64_t)ti.shape[i];
+	{
+		int64_t acc = 1;
+		for (int i = ti.ndim - 1; i >= 0; i--) { if (ti.shape[i] > 1 && ti.strides[i] != acc) { free(c); zend_argument_value_error(1, "must be contiguous"); return NULL; } acc *= ti.shape[i]; }
+	}
+	{
+		int64_t elems = 1;
+		sk_dtype_info di;
+		sk_dtype_describe((sk_dtype)dt, &di);
+		if (nd < 1 || shape[nd - 1] % di.block_elems) { free(c); zend_argument_value_error(3, "must end in a whole number of blocks of %u", di.block_elems); return NULL; }
+		for (int i = 0; i < nd; i++) elems *= shape[i];
+		want = sk_dtype_bytes((sk_dtype)dt, elems);
+	}
+	if (n != want) { free(c); zend_argument_value_error(1, "has %" PRIu64 " bytes; the shape needs %" PRIu64, n, want); return NULL; }
+	sk_dtype_to_dlpack((sk_dtype)dt, &dl);
+	c->m.dl_tensor.dtype = dl;
+	c->m.dl_tensor.ndim = nd;
+	for (int i = 0; i < nd; i++) c->shape[i] = shape[i];
+	c->m.dl_tensor.strides = NULL;
+	c->m.manager_ctx = c;
+	c->m.deleter = captured_deleter;
+	c->tensor = tensor;
+	if (bi.host_accessible && buffers_buffer_file_origin(ti.buffer, &path, &off)) {
+		off += (uint64_t)(ti.data - bi.base);
+		st = sk_constant_file(ps_ctx(), &c->m, path, off, &e);
+	} else {
+		st = sk_constant(ps_ctx(), &c->m, &e);
+	}
+	if (st != SK_OK) { free(c); ps_throw(); return NULL; }
+	GC_ADDREF(tensor);
+	return e;
+}
+
 /* ---- DLPack results as Tensors ---- */
 
 static void dlpack_buffer_deleter(void *ctx)

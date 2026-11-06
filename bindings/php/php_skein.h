@@ -31,7 +31,8 @@ ZEND_TSRMLS_CACHE_EXTERN()
 	X(External, "external") X(Result, "result") X(Input, "input") X(Constant, "constant") X(Dim, "dim") \
 	X(TopkValues, "topk_values") X(TopkIndices, "topk_indices") \
 	X(RmsNorm, "rms_norm") X(LayerNorm, "layer_norm") X(Softmax, "softmax") X(Silu, "silu") X(Gelu, "gelu") X(Softplus, "softplus") X(Rope, "rope") \
-	X(Attention, "attention") X(AttentionKv, "attention_kv") X(GatedDeltaRule, "gated_delta_rule") X(CausalConv1d, "causal_conv1d") X(MatmulNbits, "matmul_nbits")
+	X(Attention, "attention") X(AttentionKv, "attention_kv") X(GatedDeltaRule, "gated_delta_rule") X(CausalConv1d, "causal_conv1d") X(MatmulNbits, "matmul_nbits") \
+	X(Tensor, "tensor")
 
 enum {
 #define X(c, n) PS_OP_##c,
@@ -88,6 +89,7 @@ bool ps_operand_from_zval(zval *arg, int argno, ps_operand *out);   /* false aft
 void ps_operand_release(ps_operand *o);
 sk_value ps_operand_value(const ps_operand *o);
 sk_expr *ps_tensor_leaf(zend_object *tensor);                     /* new reference, NULL after throwing */
+sk_expr *ps_quantized_leaf(zend_object *tensor, int dt, const int64_t *shape, int nd);   /* the same, of a block-quantised dtype over its bytes */
 /* a borrowed DLPack view of a Tensor, for the duration of a call (filled into *m, shape/strides into the arrays) */
 typedef struct { DLManagedTensorVersioned m; int64_t shape[BUFFERS_MAX_NDIM], strides[BUFFERS_MAX_NDIM]; } ps_dl;
 bool ps_tensor_dlpack(zend_object *tensor, ps_dl *out);           /* false after throwing */

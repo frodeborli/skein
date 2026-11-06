@@ -76,7 +76,8 @@ class Llama extends CausalLM
             $state[$name] = new Input($name, $dt, $shape);
         }
         $positions = reshape($position, [1]) + iota(1, 0, $t);                                // [T]
-        [$cos, $sin] = rope_cos_sin(reshape($positions, [1, 1, $t]), rope_inv_freq($d, $theta));   // [1,1,T,d]
+        $pairs = (bool)($c['rope_interleaved'] ?? false);   // GGUF's llama weights: llama.cpp rotates adjacent pairs
+        [$cos, $sin] = rope_cos_sin(reshape($positions, [1, 1, $t]), rope_inv_freq($d, $theta), $pairs);   // [1,1,T,d]
         $out = [];
         for ($l = 0; $l < $this->layers(); $l++) {
             $p = "layers.$l.";
@@ -85,8 +86,8 @@ class Llama extends CausalLM
             $q = permute_dims(reshape($this->linear($n, $p . 'self_attn.q_proj'), [1, $t, $h, $d]), [0, 2, 1, 3]);
             $k = permute_dims(reshape($this->linear($n, $p . 'self_attn.k_proj'), [1, $t, $hk, $d]), [0, 2, 1, 3]);
             $v = $this->linear($n, $p . 'self_attn.v_proj');
-            $q = reshape(permute_dims(rope($q, $cos, $sin), [0, 2, 1, 3]), [1, $t, $h * $d]);
-            $k = reshape(permute_dims(rope($k, $cos, $sin), [0, 2, 1, 3]), [1, $t, $hk * $d]);
+            $q = reshape(permute_dims(rope($q, $cos, $sin, 0, $pairs), [0, 2, 1, 3]), [1, $t, $h * $d]);
+            $k = reshape(permute_dims(rope($k, $cos, $sin, 0, $pairs), [0, 2, 1, 3]), [1, $t, $hk * $d]);
             [$a, $out["out.k.$l"], $out["out.v.$l"]] = attention_kv($q, $k, $v, $state["k.$l"], $state["v.$l"], $position, $h, $hk);   // [1,T,h*d]; the caches are written in place where the backend can
             $x = $r + $this->linear($a, $p . 'self_attn.o_proj');
             $r = $x;

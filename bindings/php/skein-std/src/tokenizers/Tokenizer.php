@@ -33,9 +33,10 @@ final class Tokenizer
     private array $template = ['A'];
     private bool $ignoreMerges = false;
 
-    public function __construct(string $path)
+    /** @param string|array $source a tokenizer.json file, or its contents decoded (fromGguf() makes them from a GGUF file's metadata) */
+    public function __construct(string|array $source)
     {
-        $json = json_decode(file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
+        $json = is_array($source) ? $source : json_decode(file_get_contents($source), true, 512, JSON_THROW_ON_ERROR);
         if (($json['model']['type'] ?? '') !== 'BPE') {
             throw new \RuntimeException('Only BPE tokenizers are supported');
         }
@@ -71,6 +72,38 @@ final class Tokenizer
             $this->byteToChar[$b] = $ch;
             $this->charToByte[$ch] = $b;
         }
+    }
+
+    /** the pre-tokenizers of llama.cpp's pre-tokenizer names (tokenizer.ggml.pre), as tokenizer.json says them */
+    private const GGUF_PRE = [
+        'smollm' => ['type' => 'Sequence', 'pretokenizers' => [['type' => 'Digits', 'individual_digits' => true], ['type' => 'ByteLevel', 'add_prefix_space' => false, 'use_regex' => true]]],
+        'gpt2' => ['type' => 'ByteLevel', 'add_prefix_space' => false, 'use_regex' => true],
+        'default' => ['type' => 'ByteLevel', 'add_prefix_space' => false, 'use_regex' => true],
+        'qwen2' => ['type' => 'Sequence', 'pretokenizers' => [['type' => 'Split', 'pattern' => ['Regex' => "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"], 'behavior' => 'Isolated', 'invert' => false],
+            ['type' => 'ByteLevel', 'add_prefix_space' => false, 'use_regex' => false]]],
+        'llama-bpe' => ['type' => 'Sequence', 'pretokenizers' => [['type' => 'Split', 'pattern' => ['Regex' => "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"], 'behavior' => 'Isolated', 'invert' => false],
+            ['type' => 'ByteLevel', 'add_prefix_space' => false, 'use_regex' => false]]],
+    ];
+
+    /**
+     * The tokenizer of a GGUF file's metadata (tokenizer.ggml.*): byte-level BPE ("gpt2") with the pre-tokenizer llama.cpp names (tokenizer.ggml.pre: smollm, gpt2,
+     * qwen2, llama-bpe); control and user-defined tokens are special (matched literally).
+     */
+    public static function fromGguf(array $meta): self
+    {
+        if (($meta['tokenizer.ggml.model'] ?? '') !== 'gpt2') {
+            throw new \RuntimeException("Only byte-level BPE GGUF tokenizers (tokenizer.ggml.model gpt2) are supported, not '" . ($meta['tokenizer.ggml.model'] ?? '') . "'");
+        }
+        $pre = $meta['tokenizer.ggml.pre'] ?? 'default';
+        $tokens = $meta['tokenizer.ggml.tokens'];
+        $types = $meta['tokenizer.ggml.token_type'] ?? [];
+        $added = [];
+        foreach ($types as $id => $t) if ($t === 3 || $t === 4) $added[] = ['id' => $id, 'content' => $tokens[$id]];
+        return new self([
+            'model' => ['type' => 'BPE', 'vocab' => array_flip($tokens), 'merges' => $meta['tokenizer.ggml.merges'] ?? []],
+            'added_tokens' => $added,
+            'pre_tokenizer' => self::GGUF_PRE[$pre] ?? throw new \RuntimeException("The GGUF pre-tokenizer '$pre' is not known here"),
+        ]);
     }
 
     private function readNormalizer(?array $n): void

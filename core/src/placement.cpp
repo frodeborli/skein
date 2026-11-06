@@ -1040,6 +1040,8 @@ uint64_t dl_bytes(const DLManagedTensorVersioned *t)
 	if (!t) return 0;
 	uint64_t n = 1;
 	for (int i = 0; i < t->dl_tensor.ndim; i++) n *= (uint64_t)t->dl_tensor.shape[i];
+	sk_dtype dt;
+	if (sk_dtype_from_dlpack(t->dl_tensor.dtype, &dt) == SK_OK) return sk_dtype_bytes(dt, (int64_t)n);
 	return (n * t->dl_tensor.dtype.bits * t->dl_tensor.dtype.lanes + 7) / 8;
 }
 

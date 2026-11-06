@@ -294,6 +294,12 @@ bool infer(int op, const int64_t *iv, uint32_t niv, int adt, const Type *in, uin
 	*out = Type();
 	out->dtype = -1;
 	out->ndim = -1;
+	for (uint32_t k = 0; k < n; k++) {   /* a block-quantised tensor is read by cast() only: the dequantisation */
+		if (in[k].dtype >= 0 && is_quant(in[k].dtype) && op != SKOP_CAST) {
+			ETYPE(e, "%s() cannot read a %s tensor: cast() it to a floating point dtype (the dequantisation) first", op_names[op], dtname(in[k].dtype));
+			return false;
+		}
+	}
 	switch (op) {
 	case SKOP_RESHAPE: {
 		int64_t tot = known_total(x), others = 1;
@@ -456,6 +462,8 @@ bool infer(int op, const int64_t *iv, uint32_t niv, int adt, const Type *in, uin
 		return true;
 	}
 	case SKOP_CAST:
+		if (adt >= 0 && is_quant(adt) && x->dtype != adt) { ETYPE(e, "cast() cannot make a %s tensor (the block-quantised formats are read only)", dtname(adt)); return false; }
+		if (x->dtype >= 0 && is_quant(x->dtype) && adt >= 0 && !is_float(adt)) { ETYPE(e, "a %s tensor dequantises to a floating point dtype, not %s", dtname(x->dtype), dtname(adt)); return false; }
 		*out = *x;
 		out->weak = 0;
 		out->dtype = adt;

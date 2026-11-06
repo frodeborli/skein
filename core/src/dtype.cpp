@@ -41,7 +41,51 @@ const DTypeDesc dtypes[SK_DTYPE_COUNT] = {
 	{ "Complex64", "complex64", K_COMPLEX, 64, 8, kDLComplex },
 	{ "Complex128", "complex128", K_COMPLEX, 128, 16, kDLComplex },
 	{ "BComplex32", "bcomplex32", K_COMPLEX, 32, 4, kDLBcomplex },
+	{ "Q4_0", "q4_0", K_FLOAT, 4, 0, SK_DLPACK_QUANT + 0, 32, 18 },
+	{ "Q4_1", "q4_1", K_FLOAT, 4, 0, SK_DLPACK_QUANT + 1, 32, 20 },
+	{ "Q5_0", "q5_0", K_FLOAT, 5, 0, SK_DLPACK_QUANT + 2, 32, 22 },
+	{ "Q8_0", "q8_0", K_FLOAT, 8, 0, SK_DLPACK_QUANT + 3, 32, 34 },
+	{ "Q4_K", "q4_k", K_FLOAT, 4, 0, SK_DLPACK_QUANT + 4, 256, 144 },
 };
+
+/* the value of element i of a block-quantised row (base: the row's first block) as llama.cpp's to_float() gives it (dequantize_row_*):
+ * the products of a nibble or byte with the Float16 scales are exact in Float32, so the one rounding is that of the sum, done here in
+ * double and rounded to Float32 (as llama.cpp's fused or unfused arithmetic rounds it) */
+static double quant_get(int dt, const uint8_t *base, int64_t i)
+{
+	const DTypeDesc &d = dtypes[dt];
+	const uint8_t *b = base + (i / d.block) * d.block_bytes;
+	int64_t j = i % d.block;
+	auto h = [&](int o) { return buf_dec_FLOAT16((uint16_t)(b[o] | b[o + 1] << 8)); };
+
+	switch (dt) {
+	case SK_Q4_0: {   /* d, 16 bytes: element j < 16 the low nibble of byte j, j >= 16 the high nibble of byte j - 16; (q - 8) * d */
+		int q = j < 16 ? (b[2 + j] & 15) : (b[2 + j - 16] >> 4);
+		return (float)((q - 8) * h(0));
+	}
+	case SK_Q4_1: {   /* d, m, 16 bytes as Q4_0: q * d + m */
+		int q = j < 16 ? (b[4 + j] & 15) : (b[4 + j - 16] >> 4);
+		return (float)(q * h(0) + h(2));
+	}
+	case SK_Q5_0: {   /* d, the fifth bits (32 in a little-endian uint32), 16 bytes as Q4_0: (q - 16) * d */
+		uint32_t qh = (uint32_t)b[2] | (uint32_t)b[3] << 8 | (uint32_t)b[4] << 16 | (uint32_t)b[5] << 24;
+		int q = j < 16 ? ((b[6 + j] & 15) | (int)(((qh >> j) << 4) & 0x10)) : ((b[6 + j - 16] >> 4) | (int)((qh >> (j - 16 + 12)) & 0x10));
+		return (float)((q - 16) * h(0));
+	}
+	case SK_Q8_0: return (float)((int8_t)b[2 + j] * h(0));   /* d, 32 int8: q * d */
+	case SK_Q4_K: {   /* d, dmin, 12 bytes of 6-bit scales and mins for 8 sub-blocks of 32, 128 bytes: chunks of 64 elements, the low nibbles the first 32 */
+		const uint8_t *sc = b + 4, *qs = b + 16;
+		int chunk = (int)(j / 64), within = (int)(j % 64), sub = chunk * 2 + (within >= 32), qbyte = chunk * 32 + within % 32;
+		int s, m;
+		if (sub < 4) { s = sc[sub] & 63; m = sc[sub + 4] & 63; }
+		else { s = (sc[sub + 4] & 0xF) | ((sc[sub - 4] >> 6) << 4); m = (sc[sub + 4] >> 4) | ((sc[sub] >> 6) << 4); }
+		int q = within < 32 ? (qs[qbyte] & 15) : (qs[qbyte] >> 4);
+		float d1 = (float)(h(0) * s), m1 = (float)(h(2) * m);
+		return (float)((double)d1 * q - m1);
+	}
+	}
+	return 0;
+}
 
 /* decode tables of the formats of at most 8 bits, indexed by dtype - SK_FLOAT8_E3M4 */
 static double tab[SK_FLOAT4_E2M1FN - SK_FLOAT8_E3M4 + 1][256];
@@ -130,6 +174,7 @@ void load(int dt, const uint8_t *p, int64_t i, wide *w)
 	case SK_BCOMPLEX32: w->cls = K_COMPLEX; w->re = buf_dec_BFLOAT16(ld<uint16_t>(p + i * 4)); w->im = buf_dec_BFLOAT16(ld<uint16_t>(p + i * 4 + 2)); return;
 	case SK_COMPLEX64: w->cls = K_COMPLEX; w->re = ld<float>(p + i * 8); w->im = ld<float>(p + i * 8 + 4); return;
 	case SK_COMPLEX128: w->cls = K_COMPLEX; w->re = ld<double>(p + i * 16); w->im = ld<double>(p + i * 16 + 8); return;
+	case SK_Q4_0: case SK_Q4_1: case SK_Q5_0: case SK_Q8_0: case SK_Q4_K: w->cls = K_FLOAT; w->re = quant_get(dt, p, i); return;
 	}
 }
 
@@ -198,6 +243,7 @@ void store(int dt, uint8_t *p, int64_t i, const wide *w)
 	case SK_BCOMPLEX32: st<uint16_t>(p + i * 4, buf_enc_BFLOAT16(w->cls == K_COMPLEX ? w->re : d)); st<uint16_t>(p + i * 4 + 2, buf_enc_BFLOAT16(w->im)); return;
 	case SK_COMPLEX64: st<float>(p + i * 8, (float)(w->cls == K_COMPLEX ? w->re : d)); st<float>(p + i * 8 + 4, (float)w->im); return;
 	case SK_COMPLEX128: st<double>(p + i * 16, w->cls == K_COMPLEX ? w->re : d); st<double>(p + i * 16 + 8, w->im); return;
+	default: return;   /* the block-quantised formats are read only (cast() into them is a type error) */
 	}
 }
 
