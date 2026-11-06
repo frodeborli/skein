@@ -58,6 +58,7 @@ struct Bound {
 	std::atomic<uint32_t> nruns{0};
 	std::unique_ptr<Bound> expanded, expanded_u;
 	std::map<std::string, std::shared_ptr<Compiled>> spec;   /* SK_BACKEND_STATIC_SHAPES: per input shape signature */
+	std::vector<bool> spec_sread; bool spec_sread_known = false;   /* the scalars that shape values are computed from (structural: found once) */
 	~Bound();
 };
 

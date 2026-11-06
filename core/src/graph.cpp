@@ -653,25 +653,34 @@ static std::shared_ptr<Compiled> specialised(sk_graph *g, Bound *b, BackendRec *
 	std::vector<int64_t> dims;
 	std::vector<std::vector<int64_t>> ivs;
 	std::vector<bool> sread;
+	auto signature = [&](const std::vector<bool> &sr) {
+		std::string sig = "\x01shapes";
+		for (const DLManagedTensorVersioned *t : rp.ins) {
+			char buf[32];
+			snprintf(buf, sizeof buf, ";%d:", t->dl_tensor.ndim);
+			sig += buf;
+			for (int a = 0; a < t->dl_tensor.ndim; a++) { snprintf(buf, sizeof buf, "%" PRId64 ",", t->dl_tensor.shape[a]); sig += buf; }
+		}
+		for (size_t k = 0; k < sr.size(); k++) if (sr[k]) { char buf[48]; snprintf(buf, sizeof buf, ";s%zu=%" PRId64, k, b->scalars[k].i); sig += buf; }
+		return sig;
+	};
 
+	if (b->spec_sread_known) {   /* the plan of a signature seen before: found without going through the program again (a run of a decode step) */
+		auto it = b->spec.find(signature(b->spec_sread));
+		if (it != b->spec.end()) return it->second;
+	}
 	propagate(p, rp.params.empty() ? nullptr : rp.params.data(), b->scalars.empty() ? nullptr : b->scalars.data(),
 		[&](const sk_step &s, int a) -> int64_t { const DLManagedTensorVersioned *t = rp.ins[s.index]; return t && a < t->dl_tensor.ndim ? t->dl_tensor.shape[a] : -1; },
 		dims, &ivs, &sread);
+	b->spec_sread = sread; b->spec_sread_known = true;
+	std::string sig = signature(sread);
 	bool changed = false;
 	for (uint32_t i = 0; i < p->nsteps && !changed; i++) {
 		const sk_step &s = p->steps[i];
 		if (!ivs[i].empty()) changed = true;
 		for (int a = 0; a < s.ndim && a < SK_MAX_NDIM && !changed; a++) if (s.dims[a] < 0 && dims[(size_t)i * SK_MAX_NDIM + a] >= 0) changed = true;
 	}
-	if (!changed) return b->compiled;
-	std::string sig = "\x01shapes";
-	for (const DLManagedTensorVersioned *t : rp.ins) {
-		char buf[32];
-		snprintf(buf, sizeof buf, ";%d:", t->dl_tensor.ndim);
-		sig += buf;
-		for (int a = 0; a < t->dl_tensor.ndim; a++) { snprintf(buf, sizeof buf, "%" PRId64 ",", t->dl_tensor.shape[a]); sig += buf; }
-	}
-	for (size_t k = 0; k < sread.size(); k++) if (sread[k]) { char buf[48]; snprintf(buf, sizeof buf, ";s%zu=%" PRId64, k, b->scalars[k].i); sig += buf; }
+	if (!changed) { b->spec[sig] = b->compiled; return b->compiled; }
 	auto it = b->spec.find(sig);
 	if (it != b->spec.end()) return it->second;
 	/* a program whose steps say the known dimensions and shape values; everything else is still the base's storage */
