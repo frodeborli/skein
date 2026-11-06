@@ -1,0 +1,50 @@
+# ggml backend: notes
+
+## The first measurement (round 10, before the plugin): ggml's matrix-vector product at the 27B's shapes
+
+`bench-gemv.c` (built against ggml from llama.cpp's tree with CUDA and Vulkan, on the RTX 3090): one row of x (Float32) times a weight, eight products in one
+graph (`REPS=8`, the per-graph cost shared), 30 runs; GB/s of the weight tensor's bytes, blocks with their scales (Q4_1: 20 bytes per 32 weights, Q4_K: 144 per
+256, Q4_0: 18 per 32). The card's bandwidth is 936 GB/s (about 900 in practice).
+
+| shape (N x K) | cuda Q4_1 | cuda Q4_K | vulkan Q4_1 | vulkan Q4_K | vulkan Q4_0, float activations | vulkan Q4_1, float activations |
+|---|---|---|---|---|---|---|
+| gate, up 17408 x 5120 | 851 | 839 | 632 | 601 | 600 | 615 |
+| down 5120 x 17408 | 850 | 827 | 644 | 527 | 601 | 621 |
+| in_proj_qkv 10240 x 5120 | 817 | 796 | 537 | 476 | 494 | 513 |
+| in_proj_z 6144 x 5120 | 764 | 736 | 415 | 402 | 376 | 399 |
+| q_proj 12288 x 5120 | 832 | 814 | 568 | 534 | 538 | 547 |
+| k, v 1024 x 5120 | 428 | 381 | 109 | 97 | 100 | 111 |
+| lm_head F16 248320 x 5120 (one product a graph) | 908 | | 891 | | | |
+
+For comparison (round 9): our CUDA int4 kernel about 860 GB/s, ONNX Runtime's MatMulNBits 740-810, IREE int4 72-111 on CUDA and about 1 on Vulkan.
+ggml-vulkan reaches 64-69 % of the bandwidth on the large products (one product a graph: 340 GB/s; the per-graph cost is about 47 us on Vulkan, 6 us on
+CUDA), above the 50 % of the decision rule: the plugin is built.
+
+Numerics: ggml quantises the activation to 8-bit blocks (Q8_1) for its integer dot products on CUDA (MMVQ, one row) and on Vulkan for NVIDIA when K > 4096.
+That is not the meaning of a product with a dequantised weight; with `GGML_VK_DISABLE_MMVQ=1` Vulkan dequantises and multiplies in floating point at the
+same speed (the two right-hand columns), so the plugin sets it.
+
+AWQ (group 32, zero points) on Q4_1 (d = s, m = -z s): **not exact**. m is rounded to Float16 (z s needs up to 15 bits); on random AWQ blocks 55 % of the
+values differ, by up to 0.7 % of a scale step. Exact instead: (q - z) s = (q - 8) s + (8 - z) s, so W x = Q4_0(q, d = s) x + C b(x) with C [N, K/32]
+= (8 - z) s in Float32 (exact: a 5-bit integer times a Float16) and b(x) the sums of x over each block of 32. 22 bytes per 32 weights against Q4_1's 20.
+
+## The plugin (round 10, step 3)
+
+`libskein-backend-ggml.so`, dlopen'd like the other plugins (`-DSKEIN_PLUGIN_GGML=ON -DGGML_LIB_DIR=... -DGGML_INCLUDE_DIR=...`; built here against
+llama.cpp's ggml with CUDA (arch 86) and Vulkan). Devices `ggml-vulkan:N`, `ggml-cuda:N` (`ggml-hip:N` when ggml has HIP); PHP `Skein\ggml\Device`.
+
+* Named operations it claims, and their numerics: see the header of `backend.cpp`. `tests/ggml/named_ops.phpt` runs every named operation on every
+  ggml device against the reference backend within the contract of `tests/named_ops.inc`. Not run (listed as known): attention with a boolean mask
+  (ggml's mask is additive Float16) and gated_delta_rule with dk != dv (ggml_gated_delta_net has square states) are not claimed and their
+  decompositions need 5-dimensional values (ggml has 4); ggml-cuda's flash attention has no kernel for 16 features per head (the test's; the models'
+  64 .. 256 it has).
+* Qwen3.5-0.8B (Float16, greedy, 50 tokens) on ggml-vulkan:0 and on ggml-cuda:0: the same tokens as IREE-cuda; onnxruntime-cuda differs from the
+  ninth token on (a near-tie that its fused kernels round the other way). 89-95 tokens/s on Vulkan (the step graph is about 3,000 nodes, 8.5 ms;
+  ggml-vulkan spends about 2.5 us per node: the speed is the node count, not the bandwidth).
+* ggml-vulkan defect, open: the products of Qwen3.5's k and v projections (K 1024, N 512) with **Float16** activations go wrong inside the step graph
+  (every logit wrong, token 0), with and without `GGML_VK_DISABLE_FUSION` / `GGML_VK_DISABLE_GRAPH_OPTIMIZE`, although the same product alone is exact
+  and ggml-cuda runs the same graph right. On Vulkan the plugin casts Float16 activations to Float32 before a product (2 x 187 casts a step).
+  Whether it is the defect behind IREE-vulkan's Qwen NaN is not established.
+* The process exits through ggml's registry unloading its backend libraries under the threads of the NVIDIA driver; the plugin pins them
+  (RTLD_NODELETE) at initialisation.
+* `SKEIN_GGML_TRACE=1`: the dispatched nodes of each large plan per skein operation, and the time of each run.

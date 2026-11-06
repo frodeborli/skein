@@ -45,9 +45,9 @@ function nop_cases(): array
             $c["attention_kv $n T=$T"] = [['q' => nop_rand([1, $T, 4 * 16], 1, $dt), 'k' => nop_rand([1, $T, 2 * 16], 1, $dt), 'v' => nop_rand([1, $T, 2 * 16], 1, $dt),
                 'kc' => nop_rand([1, 2, 12, 16], 1, $dt), 'vc' => nop_rand([1, 2, 12, 16], 1, $dt), 'pos' => Buffer::fromString(pack('q', 4))->view(DType::Int64, [1])],
                 fn($i) => Skein\attention_kv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], $i['pos'], 4, 2), $dt === $f16 ? 8e-3 : 1e-3];
-        foreach ([1, 5] as $T)
-            $c["gated_delta_rule $n T=$T"] = [['q' => nop_rand([1, $T, 2, 16], 1, $dt), 'k' => nop_rand([1, $T, 2, 16], 1, $dt), 'v' => nop_rand([1, $T, 4, 8], 1, $dt),
-                'g' => nop_rand([1, $T, 4], 0.5), 'b' => nop_rand([1, $T, 4], 0.5), 's' => nop_rand([1, 4, 16, 8], 0.3)],
+        foreach ([[1, 8], [5, 8], [1, 16], [5, 16]] as [$T, $dv])
+            $c["gated_delta_rule $n T=$T dv=$dv"] = [['q' => nop_rand([1, $T, 2, 16], 1, $dt), 'k' => nop_rand([1, $T, 2, 16], 1, $dt), 'v' => nop_rand([1, $T, 4, $dv], 1, $dt),
+                'g' => nop_rand([1, $T, 4], 0.5), 'b' => nop_rand([1, $T, 4], 0.5), 's' => nop_rand([1, 4, 16, $dv], 0.3)],
                 fn($i) => Skein\gated_delta_rule($i['q'], $i['k'], $i['v'], Skein\neg(Skein\exp($i['g'])), Skein\sigmoid($i['b']), $i['s']), 1e-4];
         foreach ([1, 3] as $T)
             $c["causal_conv1d $n T=$T"] = [['x' => nop_rand([1, $T, 24], 2, $dt), 's' => nop_rand([1, 24, 3], 2, $dt), 'w' => nop_rand([24, 4], 1, $dt)],

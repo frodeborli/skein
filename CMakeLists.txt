@@ -12,6 +12,7 @@ endif()
 option(SKEIN_ASAN "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(SKEIN_PLUGIN_ONNXRUNTIME "Build the onnxruntime backend plugin" ON)
 option(SKEIN_PLUGIN_IREE "Build the iree backend plugin (needs the IREE runtime: -DIREE_RUNTIME_DIR=...)" OFF)
+option(SKEIN_PLUGIN_GGML "Build the ggml backend plugin (needs a ggml build: -DGGML_LIB_DIR=<dir of libggml.so> -DGGML_INCLUDE_DIR=<ggml/include>)" OFF)
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
 if(SKEIN_ASAN)

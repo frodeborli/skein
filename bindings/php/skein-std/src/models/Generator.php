@@ -9,7 +9,7 @@ use Skein\Graph;
  * old one with computeInto() (no allocation per token). With the CUDA graph option the whole step is replayed from a captured graph: the state, the inputs and the outputs then live in GPU
  * memory at fixed addresses, and only the next token id (or the logits, when sampling) comes back.
  *
- * Options: backend ('onnxruntime' by default when it is there), providers (['cuda', 'cpu']), cuda_graph (bool), embedInGraph (false: the embedding row is looked up on the host and given to the
+ * Options: backend ('onnxruntime' by default when it is there; 'ggml' with device 'ggml-vulkan:0' / 'ggml-cuda:0', the first ggml device by default), providers (['cuda', 'cpu']), cuda_graph (bool), embedInGraph (false: the embedding row is looked up on the host and given to the
  * graph, which keeps the embedding table out of GPU memory), session_dir (default: sessions/ in the cache directory, '' to turn it off: weights that are mapped files are handed to onnxruntime as files, not as memory it copies), sampleK (K > 0: the graph also picks the K highest logits on the device, and greedy and sampled decoding both use them: only K numbers
  * and K token ids come back per token; sampling is then limited to the K most likely tokens), prefillChunk (N > 1: the prompt goes through the model N tokens at a time in a second graph, where the model has one: much faster
  * than token by token, but it is a second session, so on a GPU the weights are uploaded twice), threads, and any other option of withBackend().
@@ -46,6 +46,9 @@ final class Generator
         $providers = $options['providers'] ?? ['cpu'];
         if ($providers[0] !== 'cpu' && str_starts_with($providers[0], 'cuda')) {
             $this->device = new \Skein\onnx\CudaDevice((int)(explode(':', $providers[0])[1] ?? 0));
+        }
+        if ($backend === 'ggml') {   // the states, the token and the position live on its device
+            $this->device = self::deviceOf('ggml', $options['device'] ?? (\Skein\backends()['ggml'][0] ?? throw new \RuntimeException('The ggml plugin has no device')));
         }
         $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1]);
         $this->sampleK = (int)($options['sampleK'] ?? 0);
@@ -136,6 +139,9 @@ final class Generator
         }
         if ($backend === 'iree' && $device !== 'cpu') {
             return new \Skein\iree\Device($device);
+        }
+        if ($backend === 'ggml') {
+            return new \Skein\ggml\Device($device);
         }
         return null;
     }

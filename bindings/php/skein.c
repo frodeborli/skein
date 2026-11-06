@@ -206,6 +206,7 @@ PHP_MINIT_FUNCTION(skein)
 	ps_graph_minit();
 	ps_onnx_minit();
 	ps_iree_minit();
+	ps_ggml_minit();
 	if (buffers_set_operator_handler(ps_operator_handler) == FAILURE) {
 		zend_error(E_CORE_ERROR, "skein: another extension already registered the ext-buffers operator handler");
 		return FAILURE;

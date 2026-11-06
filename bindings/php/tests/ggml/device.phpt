@@ -1,0 +1,39 @@
+--TEST--
+ggml: Skein\ggml\Device moves tensors (Int64 too, held as Int32 on the device) to and from its memory; argmax gives the first index of the largest (ties included) as the reference backend does; a graph with an operation it cannot run fails naming the step
+--SKIPIF--
+<?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
+--FILE--
+<?php
+use Buffers\{Buffer, CpuDevice, DType};
+use Skein\{Graph, Input};
+foreach (Skein\backends()['ggml'] as $name) {
+    $d = new Skein\ggml\Device($name);
+    $i = Buffer::fromString(pack('q*', 5, -7, 248319))->view(DType::Int64, [3]);
+    $back = $i->to($d)->to(CpuDevice::get());
+    $f = Buffer::fromString(pack('g*', 1.5, -2.25))->view(DType::Float32, [1, 2]);
+    printf("%s: %s %s %s\n", $name, $i->to($d)->buffer->device->name === $name ? 'on the device' : 'elsewhere', json_encode(array_values(unpack('q*', $back->buffer->toString()))),
+        json_encode(array_values(unpack('g*', $f->to($d)->to(CpuDevice::get())->buffer->toString()))));
+    $x = new Input('x', DType::Float32, [1, 10]);
+    /* skein-std's argmax(): the first index of the largest */
+    $hit = Skein\equal($x, Skein\max($x, 1, true));
+    $g = new Graph(['o' => Skein\cast(Skein\neg(Skein\max(Skein\neg(Skein\where($hit, Skein\reshape(Skein\arange(0, 10, 1, DType::Int32), [1, 10]), 10)), 1)), DType::Int64)]);
+    foreach ([[1, 5, 2, 5, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [-1, -3, -1, -9, -2, -1, -5, -6, -7, -8], [0, 0, 0, 0, 0, 0, 0, 0, 0, 7]] as $v) {
+        $t = Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, [1, 10]);
+        $want = $g->withBackend('reference')->compute(['x' => $t])[0];
+        $got = $g->withBackend('ggml', ['device' => $name])->compute(['x' => $t])[0]->to(CpuDevice::get());
+        printf("  argmax %s: %d %s\n", json_encode($v), unpack('q', $got->buffer->toString())[1], $got->buffer->toString() === $want->buffer->toString() ? 'as the reference' : 'DIFFERS');
+    }
+    try {
+        (new Graph(['o' => Skein\cast(Skein\cast($x, DType::Int64), DType::Float32)]))->withBackend('ggml', ['device' => $name])->compute(['x' => Buffer::fromString(str_repeat("\0", 40))->view(DType::Float32, [1, 10])]);
+        echo "  no error\n";
+    } catch (Throwable $e) { echo '  ', get_class($e), ': ', preg_replace('/^.*step/', 'step', $e->getMessage()), "\n"; }
+}
+?>
+--EXPECTF--
+%A: on the device [5,-7,248319] [1.5,-2.25]
+  argmax [1,5,2,5,0,0,0,0,0,0]: 1 as the reference
+  argmax [0,0,0,0,0,0,0,0,0,0]: 0 as the reference
+  argmax [-1,-3,-1,-9,-2,-1,-5,-6,-7,-8]: 0 as the reference
+  argmax [0,0,0,0,0,0,0,0,0,7]: 9 as the reference
+  ValueError: step %d (cast): cast from 14 to 6
+%A
