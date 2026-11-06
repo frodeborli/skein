@@ -70,6 +70,8 @@ typedef struct {
 	bool expand_unknown;   /* a dimension of unknown size that may be 1 where the other operand has n is expanded with an index select; else assumed equal (checked at run time) */
 	bool exact_half;       /* round Float16/BFloat16 results after every operation (the reference semantics) instead of carrying the unrounded value into the next operation */
 	bool checks;           /* emit the run-time checks (errors the program cannot raise itself: take out of range, reshape mismatch, ...) as an extra output */
+	bool reduce_barrier;
+	bool int_reduce_float; /* integer sums and maximums of 32 bits or less in Float64 (CUDA, HIP: see hlo.c) */   /* a reduction's result compared with something passes an optimization barrier first (CUDA: see hlo.c) */
 	bool split_k;          /* one row times a matrix with a large K as a batched product of K chunks and a sum (GPU targets) */
 	int sort_chunk;        /* the longest axis one sort dispatch takes (topk sorts longer ones in chunks; a GPU sorts in shared memory); 0: no limit */
 	const uint8_t *out_storage;   /* per output (NULL: none): 1 = the function takes a !hal.buffer to write that result into (iree.abi.output), after the arguments */

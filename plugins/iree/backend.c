@@ -328,6 +328,8 @@ bool ir_build(const sk_program *p, const int32_t *steps, uint32_t n, const int32
 	/* one sort dispatch sorts its axis in workgroup memory on a GPU (CUDA's limit, about 160 KB on Ampere, is reached by a vocabulary of 49,152 Float32
 	 * keys; Vulkan guarantees 16 KB, NVIDIA and AMD give 48 to 64 KB) and on the stack on the CPU (32 KB): longer axes are sorted in chunks (topk) */
 	ho.sort_chunk = d->kind == IR_CUDA ? 16384 : d->kind == IR_CPU ? 2048 : 4096;
+	ho.reduce_barrier = d->kind != IR_CPU;   /* Vulkan: the argmax fused into one dispatch does not compile (workgroup memory of indices) */
+	ho.int_reduce_float = d->kind != IR_CPU;
 	ho.split_k = d->kind != IR_CPU && !(getenv("SKEIN_IREE_SPLIT_K") && !strcmp(getenv("SKEIN_IREE_SPLIT_K"), "0"));
 	ho.expand_unknown = d->kind != IR_CUDA;
 	ho.out_storage = out_storage;
@@ -819,6 +821,8 @@ static bool prepare(rctx *rc)
 				/* IREE writes an argument that is the base of an update in place: the caller's tensor (or the kept copy of a captured one) is not
 				 * to change, so the module gets a copy. An input that is also the destination of a result (a KV cache) is updated where it is. */
 				iree_hal_buffer_view_t *cl = ir_view_clone(d, rc->pre[si][i], rc->err, sizeof rc->err);
+
+				if (getenv("SKEIN_IREE_DEBUG")) fprintf(stderr, "iree: argument %u (slot %d, %s) given a copy: the module may write it\n", i, slot, s->kind == SK_STEP_PARAM ? "captured" : "input");
 
 				iree_hal_buffer_view_release(rc->pre[si][i]);
 				rc->pre[si][i] = cl;

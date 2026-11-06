@@ -239,13 +239,14 @@ uint32_t ir_discover(void)
 		iree_hal_device_info_t *infos = NULL;
 		iree_status_t st;
 
-		if (k == IR_CUDA && getenv("SKEIN_IREE_CUDA_MODE")) {   /* experiments: "graph" or "stream" command buffers */
+		if (k == IR_CUDA && (getenv("SKEIN_IREE_CUDA_MODE") || getenv("SKEIN_IREE_CUDA_SYNC_ALLOC"))) {   /* experiments: "graph" or "stream" command buffers; allocations not stream-ordered */
 			iree_hal_cuda_device_params_t cp;
 			iree_hal_cuda_driver_options_t co;
 
 			iree_hal_cuda_device_params_initialize(&cp);
 			iree_hal_cuda_driver_options_initialize(&co);
-			cp.command_buffer_mode = !strcmp(getenv("SKEIN_IREE_CUDA_MODE"), "graph") ? IREE_HAL_CUDA_COMMAND_BUFFER_MODE_GRAPH : IREE_HAL_CUDA_COMMAND_BUFFER_MODE_STREAM;
+			if (getenv("SKEIN_IREE_CUDA_MODE")) cp.command_buffer_mode = !strcmp(getenv("SKEIN_IREE_CUDA_MODE"), "graph") ? IREE_HAL_CUDA_COMMAND_BUFFER_MODE_GRAPH : IREE_HAL_CUDA_COMMAND_BUFFER_MODE_STREAM;
+			if (getenv("SKEIN_IREE_CUDA_SYNC_ALLOC")) cp.async_allocations = false;
 			st = iree_hal_cuda_driver_create(iree_make_cstring_view("cuda"), &co, &cp, iree_allocator_system(), &drv);
 		} else st = iree_hal_driver_registry_try_create(iree_runtime_instance_driver_registry(inst), iree_make_cstring_view(names[k]), iree_allocator_system(), &drv);
 

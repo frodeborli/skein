@@ -121,7 +121,12 @@ void ic_flags(const ir_dev *d, const ic_opts *o, smart_str *f)
 		smart_str_appends(f, "--iree-hal-target-device=cuda\n--iree-cuda-target=");
 		smart_str_appends(f, arch);
 		smart_str_appendc(f, '\n');
-		if (!o->cuda_ptx || o->cuda_ptx[0]) { smart_str_appends(f, "--iree-cuda-target-features="); smart_str_appends(f, o->cuda_ptx ? o->cuda_ptx : "+ptx70"); smart_str_appendc(f, '\n'); }
+		if (!o->cuda_ptx || o->cuda_ptx[0]) {   /* PTX 7.0 (a driver of 450.80 or newer) where the architecture allows it; a newer one needs a newer ISA version */
+			int cc = atoi(arch + 3);
+			const char *ptx = o->cuda_ptx ? o->cuda_ptx : cc >= 90 ? "+ptx78" : cc >= 89 ? "+ptx78" : cc >= 87 ? "+ptx74" : cc >= 86 ? "+ptx71" : "+ptx70";
+
+			smart_str_appends(f, "--iree-cuda-target-features="); smart_str_appends(f, ptx); smart_str_appendc(f, '\n');
+		}
 		break;
 	}
 	case IR_VULKAN: {
@@ -129,6 +134,9 @@ void ic_flags(const ir_dev *d, const ic_opts *o, smart_str *f)
 
 		/* part of the cache key: modules without the patch (from before it, or compiled in process) are not mixed with patched ones */
 		smart_str_appends(f, getenv("SKEIN_IREE_COMPILE_INPROC") || getenv("SKEIN_IREE_NO_SPIRV_PATCH") ? "--iree-hal-target-device=vulkan\n#spirv-unpatched\n" : "--iree-hal-target-device=vulkan\n#spirv-signed-zero-inf-nan-preserve\n");
+		/* IREE knows the AMD architectures from RDNA and CDNA on; an older one (gfx906: MI50/MI60, Vega) makes the compiler crash: such a GPU gets the
+		 * generic Vulkan target */
+		if (t[0] && !strncmp(t, "gfx", 3) && strtol(t + 3, NULL, 16) < 0x908) t = "";
 		if (t[0]) { smart_str_appends(f, "--iree-vulkan-target="); smart_str_appends(f, t); smart_str_appendc(f, '\n'); }
 		break;
 	}

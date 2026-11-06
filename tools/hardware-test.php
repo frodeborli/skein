@@ -14,8 +14,8 @@
  *    one graph per operation family (elementwise and transcendental, reductions, matmul Float32 / Float16 / one row, take and scatter_add, topk on a
  *    small axis and over a whole vocabulary of 248,320, pad / slice / concat, update_slice, casts, softmax-like chains, dynamic dimensions) equals
  *    the reference backend; an input is not written by the run; the largest tensor the device accepts; the transfer speed both ways;
- *  - the IREE compiler builds modules for the device's architecture (HIP: gfx906 is not a target IREE 3.12 knows; the MI50/MI60 run through
- *    Vulkan, RADV, and the check says so);
+ *  - the IREE compiler builds modules for the device's architecture (HIP: gfx906 is not a target this IREE knows; an MI50/MI60 runs through
+ *    Vulkan, RADV, which gets IREE's generic Vulkan target; a HIP module needs the ROCm device libraries);
  *  - with --smollm2: greedy decoding of SmolLM2 (examples/llm/generate.php, 50 tokens) on every target, tok/s and the tokens against the first
  *    target's; with two or more GPUs (any backends): the model split over them by memory caps, tokens against one stage;
  *  - with --qwen08: Qwen3.5-0.8B through skein-std's Generator on every target that runs it, tok/s and tokens.
@@ -147,8 +147,11 @@ if ($info) {
         $path = tempnam(sys_get_temp_dir(), 'hwt') . '.mod';
         try { Skein\iree\compile($probe, $path, $t); check("compile for $t", filesize($path) > 0, filesize($path) . ' bytes'); }
         catch (Throwable $e) {
-            $known = $t === 'hip:gfx906' && str_contains($e->getMessage(), 'Unknown ROCM target');
-            check("compile for $t", $known, $known ? 'IREE 3.12 has no HIP target for gfx906 (MI50/MI60): those cards run through Vulkan (RADV), see vulkan:gfx906' : substr($e->getMessage(), 0, 200));
+            $m = $e->getMessage();
+            $known = str_starts_with($t, 'hip:') && (str_contains($m, 'Unknown ROCM target') || str_contains($m, 'ROCM bitcode'));
+            check("compile for $t", $known, $known ? (str_contains($m, 'Unknown ROCM target')
+                ? 'this IREE has no HIP target for ' . substr($t, 4) . ': an MI50/MI60 (gfx906) runs through Vulkan (RADV), see vulkan:gfx906'
+                : 'the HIP target needs the ROCm device libraries (bitcode) on this machine: install ROCm, or pass flags => --iree-rocm-bc-dir=<dir>') : substr($m, 0, 200));
         }
         @unlink($path);
     }

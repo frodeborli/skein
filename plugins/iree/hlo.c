@@ -814,6 +814,50 @@ static void axes_list(char *o, size_t n, const bool *mask, int nd)
 	for (int i = 0; i < nd; i++) if (mask[i]) { p += snprintf(o + p, n - p, "%s%d", first ? "" : ", ", i); first = false; }
 }
 
+/* A reduction of 64-bit values over the masked axes as a tree of elementwise operations (static shapes): IREE's CUDA code does not compile 64-bit
+ * reductions ("failed to distribute", round 8). The reduced axes go last and become one; each level pads it to an even length with the identity and
+ * combines the two halves of [.., n/2, 2]. fn: "add", "multiply" or "maximum"; init: the identity. Result: the reduced shape (rd, od) in x.dt */
+static V tree_reduce(T *c, V x, const bool *mask, const char *fn, V init, const int64_t *rd, int od)
+{
+	int nd = x.nd, perm[ND], np = 0;
+	int64_t td[ND], R = 1, n = 1, d2[2];
+	char ps[128] = "";
+	size_t pp = 0;
+	V t = x;
+
+	for (int i = 0; i < nd; i++) if (!mask[i]) { perm[np++] = i; R *= x.d[i]; }
+	for (int i = 0; i < nd; i++) if (mask[i]) { perm[np++] = i; n *= x.d[i]; }
+	for (int i = 0; i < nd; i++) { td[i] = x.d[perm[i]]; pp += (size_t)snprintf(ps + pp, sizeof ps - pp, "%s%d", i ? ", " : "", perm[i]); }
+	if (nd) {
+		bool ident = true;
+
+		for (int i = 0; i < nd; i++) if (perm[i] != i) ident = false;
+		if (!ident) { t = nv(c, x.dt, nd, td); E(c, "    %s = stablehlo.transpose %s, dims = [%s] : (%s) -> %s\n", t.n, x.n, ps, TY(&x), TY(&t)); }
+	}
+	d2[0] = R; d2[1] = n;
+	t = reshape_to(c, t, 2, d2, NULL);
+	while (t.d[1] > 1) {
+		int64_t L = t.d[1], P = (L + 1) / 2 * 2, d3[3] = { R, P / 2, 2 }, dh[2] = { R, P / 2 };
+		V a, b, lo, hi;
+
+		if (P != L) {
+			V pt = nv(c, x.dt, 2, (int64_t[]){ R, P });
+
+			E(c, "    %s = stablehlo.pad %s, %s, low = [0, 0], high = [0, 1], interior = [0, 0] : (%s, %s) -> %s\n", pt.n, t.n, init.n, TY(&t), TYS(x.dt), TY(&pt));
+			t = pt;
+		}
+		a = reshape_to(c, t, 3, d3, NULL);
+		lo = nv(c, x.dt, 3, (int64_t[]){ R, P / 2, 1 }); hi = nv(c, x.dt, 3, (int64_t[]){ R, P / 2, 1 });
+		E(c, "    %s = stablehlo.slice %s [0:%" PRId64 ":1, 0:%" PRId64 ":1, 0:1:1] : (%s) -> %s\n", lo.n, a.n, R, P / 2, TY(&a), TY(&lo));
+		E(c, "    %s = stablehlo.slice %s [0:%" PRId64 ":1, 0:%" PRId64 ":1, 1:2:1] : (%s) -> %s\n", hi.n, a.n, R, P / 2, TY(&a), TY(&hi));
+		b = nv(c, x.dt, 3, (int64_t[]){ R, P / 2, 1 });
+		E(c, "    %s = stablehlo.%s %s, %s : %s\n", b.n, fn, lo.n, hi.n, TY(&lo));
+		t = reshape_to(c, b, 2, dh, NULL);
+	}
+	return reshape_to(c, t, od, rd, NULL);
+}
+
+static V getv(T *c, int32_t slot);
 static V reduce_step(T *c, const sk_step *s, V x)
 {
 	bool mask[ND] = {0}, keep = s->iv[0];
@@ -831,16 +875,57 @@ static V reduce_step(T *c, const sk_step *s, V x)
 	} else if (x.dt == SK_BOOL || is_sint(x.dt)) acc = SK_INT64;
 	else if (is_uint(x.dt)) acc = SK_UINT64;
 	else acc = is_low(x.dt) ? SK_FLOAT32 : x.dt;
+	if (c->o->reduce_barrier && !is_float(x.dt) && !dynamic(&x)) {
+		/* integer reductions read a materialised operand: fused with what computes it (positions from an iota: argmax), the Vulkan target
+		 * could not compile it (workgroup memory of indices) and CUDA computed it wrongly (round 8) */
+		V b = nvlike(c, &x, x.dt);
+
+		E(c, "    %s = stablehlo.optimization_barrier %s : %s\n", b.n, x.n, TY(&x));
+		x = b;
+	}
+	if (c->o->int_reduce_float && s->op == SKOP_MAX && is_sint(x.dt) && bits(x.dt) <= 32) {
+		/* IREE's CUDA code pads a maximum of signed integers with 0 instead of the lowest value (the maximum of negative values comes out 0,
+		 * so min(), written -max(-x), was wrong: an argmax over a vocabulary, round 8). As unsigned integers with the sign bit flipped (the same
+		 * order, 0 the lowest) the padding is harmless */
+		V w32 = convert(c, x, SK_INT32), u = nvlike(c, &w32, SK_UINT32), fl = nvlike(c, &w32, SK_UINT32), red, back, sres;
+		char sgn[64];
+
+		E(c, "    %s = stablehlo.bitcast_convert %s : (%s) -> %s\n", u.n, w32.n, TY(&w32), TY(&u));
+		snprintf(sgn, sizeof sgn, "%s", fillt(c, konst(c, SK_UINT32, 0x80000000LL, 0), &u).n);
+		E(c, "    %s = stablehlo.xor %s, %s : %s\n", fl.n, u.n, sgn, TY(&u));
+		init = konst(c, SK_UINT32, 0, 0);
+		red = nv(c, SK_UINT32, od, rd);
+		{ int q = 0; for (int i = 0; i < nd; i++) if (!mask[i]) red.sy[q++] = x.sy[i]; }
+		axes_list(ax, sizeof ax, mask, nd);
+		E(c, "    %s = stablehlo.reduce(%s init: %s) applies stablehlo.maximum across dimensions = [%s] : (%s, %s) -> %s\n", red.n, fl.n, init.n, ax, TY(&fl), TYS(SK_UINT32), TY(&red));
+		back = nvlike(c, &red, SK_UINT32);
+		E(c, "    %s = stablehlo.xor %s, %s : %s\n", back.n, red.n, fillt(c, konst(c, SK_UINT32, 0x80000000LL, 0), &red).n, TY(&red));
+		sres = nvlike(c, &red, SK_INT32);
+		E(c, "    %s = stablehlo.bitcast_convert %s : (%s) -> %s\n", sres.n, back.n, TY(&back), TY(&sres));
+		r = sres;
+		if (keep) {
+			const char *dv[ND];
+			int64_t kd[ND] = {0};
+
+			for (int i = 0; i < nd; i++) { kd[i] = mask[i] ? 1 : x.d[i]; dv[i] = mask[i] ? NULL : dimv(c, &x, i); }
+			r = reshape_to(c, r, nd, kd, dv);
+			for (int i = 0; i < nd; i++) if (!mask[i]) r.sy[i] = x.sy[i];
+		}
+		return convert(c, r, s->dtype);
+	}
 	xv = convert(c, x, acc);
 	if (s->op == SKOP_MAX) {
 		if (is_float(acc)) init = konst(c, acc, 0, -INFINITY);
 		else if (is_uint(acc)) init = konst(c, acc, 0, 0);
 		else init = konst(c, acc, bits(acc) == 64 ? INT64_MIN : -(1LL << (bits(acc) - 1)), 0);
 	} else init = konst(c, acc, s->op == SKOP_SUM ? 0 : 1, s->op == SKOP_SUM ? 0.0 : 1.0);
-	r = nv(c, acc, od, rd);
-	{ int q = 0; for (int i = 0; i < nd; i++) if (!mask[i]) r.sy[q++] = x.sy[i]; }
-	axes_list(ax, sizeof ax, mask, nd);
-	E(c, "    %s = stablehlo.reduce(%s init: %s) applies stablehlo.%s across dimensions = [%s] : (%s, %s) -> %s\n", r.n, xv.n, init.n, fn, ax, TY(&xv), TYS(acc), TY(&r));
+	if (c->o->int_reduce_float && bits(acc) == 64 && !dynamic(&x)) r = tree_reduce(c, xv, mask, fn, init, rd, od);   /* (CUDA: see tree_reduce) */
+	else {
+		r = nv(c, acc, od, rd);
+		{ int q = 0; for (int i = 0; i < nd; i++) if (!mask[i]) r.sy[q++] = x.sy[i]; }
+		axes_list(ax, sizeof ax, mask, nd);
+		E(c, "    %s = stablehlo.reduce(%s init: %s) applies stablehlo.%s across dimensions = [%s] : (%s, %s) -> %s\n", r.n, xv.n, init.n, fn, ax, TY(&xv), TYS(acc), TY(&r));
+	}
 	if (keep) {
 		const char *dv[ND];
 		int64_t kd[ND] = {0};
@@ -1619,6 +1704,12 @@ static V topk_step(T *c, const sk_step *s, int slot, V x)
 			else {
 			io = nv(c, idt, 2, d2);
 			E(c, "    %s = stablehlo.iota dim = 1 : %s\n", io.n, TY(&io));
+			{   /* not a constant of the module: it is sorted in place (see below) */
+				V b = nvlike(c, &io, idt);
+
+				E(c, "    %s = stablehlo.optimization_barrier %s : %s\n", b.n, io.n, TY(&io));
+				io = b;
+			}
 			while (t.d[1] > C) {
 				int64_t L, mc;
 				V sk, si, a, b;
@@ -1677,6 +1768,13 @@ static V topk_step(T *c, const sk_step *s, int slot, V x)
 				E(c, "    %s = \"stablehlo.dynamic_iota\"(%s) <{iota_dimension = %d : i64}> : (tensor<%dxi64>) -> %s\n", io.n, shape_tensor(c, dv, nd), ax, nd, TY(&io));
 			}
 			memcpy(io.sy, x.sy, sizeof io.sy);
+			if (!dyn) {   /* the positions as a value of the run: hoisted into a constant of the module, IREE's CUDA code sorted a buffer it had not
+				 * filled when the memory was reused (a wrong order on the second run, round 8) */
+				V b = nvlike(c, &io, idt);
+
+				E(c, "    %s = stablehlo.optimization_barrier %s : %s\n", b.n, io.n, TY(&io));
+				io = b;
+			}
 			sort_kv(c, ky, io, ax, largest, &ik, &ii);
 		}
 		c->tk[ci].slot = s->operands[0]; memcpy(c->tk[ci].iv, s->iv, sizeof c->tk[ci].iv); c->tk[ci].key = ik; c->tk[ci].idx = ii;
@@ -1704,6 +1802,21 @@ static V topk_step(T *c, const sk_step *s, int slot, V x)
 		if (r.dt != s->dtype) r = convert(c, r, s->dtype);   /* the values in the dtype of x, the indices in Int64 */
 	}
 	return r;
+}
+
+static void mark_mut(T *c, int32_t slot);
+/* whether the slot is the result of a reduction (through reshapes and broadcasts) */
+static bool from_reduce(T *c, int32_t slot)
+{
+	while (slot >= 0) {
+		const sk_step *s = &c->p->steps[slot];
+
+		if (s->kind != SK_STEP_OP) return false;
+		if (s->op == SKOP_SUM || s->op == SKOP_MAX || s->op == SKOP_PROD) return true;
+		if ((s->op != SKOP_RESHAPE && s->op != SKOP_BROADCAST_TO) || !s->noperands) return false;
+		slot = s->operands[0];
+	}
+	return false;
 }
 
 /* the slot whose buffer IREE may write in place (the base of an update): followed through reshapes, which are views */
@@ -1847,6 +1960,13 @@ static V arange_step(T *c, const sk_step *s)
 		else ib[k] = s->iv[k];
 	}
 	if (is_f && mask) { fail(c, "arange of floating point values with run-time bounds"); return konst(c, SK_FLOAT32, 0, 0); }
+	if (!is_f && !mask && len >= 0 && (s->dtype == SK_INT32 || s->dtype == SK_FLOAT32)) {
+		/* static bounds that fit 32 bits (exactly, for Float32): computed in Int32, without the 64-bit integers that IREE's GPU code handles badly
+		 * (an argmax over a vocabulary went wrong on CUDA, round 8) */
+		int64_t last = ib[0] + ib[2] * (len > 0 ? len - 1 : 0), lim = s->dtype == SK_INT32 ? INT32_MAX : (1 << 24);
+
+		if (ib[0] >= -lim && ib[0] <= lim && last >= -lim && last <= lim) w = SK_INT32;
+	}
 	if (len >= 0) {
 		io = nv(c, w, 1, &len);
 		E(c, "    %s = stablehlo.iota dim = 0 : %s\n", io.n, TY(&io));
@@ -2076,6 +2196,20 @@ static void step_op(T *c, int slot)
 	case SKOP_BITWISE_AND: case SKOP_BITWISE_OR: case SKOP_BITWISE_XOR: case SKOP_BITWISE_LEFT_SHIFT: case SKOP_BITWISE_RIGHT_SHIFT: {
 		V a = OPV(0), b = OPV(1);
 
+		if ((s->op == SKOP_LESS || s->op == SKOP_EQUAL) && c->o->reduce_barrier) {
+			/* a comparison with a reduction's result (x == max(x): argmax, a mask of the maximum): IREE's CUDA code fuses that with a following
+			 * reduction into one dispatch and computes it wrongly or not at all (round 8): the reduced value as a value of its own */
+			V *ops[2] = { &a, &b };
+
+			for (int j = 0; j < 2; j++) if (from_reduce(c, s->operands[j])) {
+				V bv = nvlike(c, ops[j], ops[j]->dt);
+
+				memcpy(bv.hv, ops[j]->hv, sizeof bv.hv);
+				E(c, "    %s = stablehlo.optimization_barrier %s : %s\n", bv.n, ops[j]->n, TY(ops[j]));
+				*ops[j] = bv;
+			}
+		}
+
 		if (s->op == SKOP_POW && is_sint(s->dtype) && c->o->checks) {   /* a negative integer exponent is an error */
 			V e = convert(c, b, s->dtype), z = fillv(c, &e, 0, 0);
 
@@ -2098,7 +2232,7 @@ static void step_op(T *c, int slot)
 	case SKOP_MATMUL: r = matmul_step(c, s, OPV(0), OPV(1)); break;
 	case SKOP_TAKE: r = take_step(c, s, OPV(0), OPV(1)); break;
 	case SKOP_SCATTER_ADD: mark_mut(c, s->operands[0]); r = scatter_step(c, s, OPV(0), OPV(1), OPV(2)); break;
-	case SKOP_TOPK_VALUES: case SKOP_TOPK_INDICES: r = topk_step(c, s, slot, OPV(0)); break;
+	case SKOP_TOPK_VALUES: case SKOP_TOPK_INDICES: mark_mut(c, s->operands[0]); r = topk_step(c, s, slot, OPV(0)); break;   /* a sort runs in place on its operand */
 	case SKOP_FULL: r = full_step(c, s); break;
 	case SKOP_ARANGE: r = arange_step(c, s); break;
 	case SKOP_CONTIGUOUS: r = OPV(0); break;
