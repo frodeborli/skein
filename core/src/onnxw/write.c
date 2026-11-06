@@ -77,6 +77,8 @@ typedef struct {
 	const bool *defined;                  /* per slot: a step of this translation (else an input or initializer of the model) */
 	const char *vi_name[256]; int32_t vi_step[256]; uint32_t nvi;     /* results of passed-through nodes, with their types, as value_info (an importer needs them for operators it cannot type) */
 	const char *domain[8]; int64_t domain_version[8]; uint32_t ndomains;   /* the operator sets that the passed-through nodes need */
+	const int32_t *grp;                   /* per slot: its fusion (-1: none) */
+	bool *done;                           /* per slot: translated */
 	struct { int32_t src; int64_t k, axis, largest; const char *values, *indices; } topk[16]; uint32_t ntopk;   /* TopK nodes made: topk_values and topk_indices share one */
 } T;
 
@@ -453,7 +455,7 @@ static bool tr_step_inner(T *c, int slot, const sk_step *s);
 /* Data movement on BFloat16: ONNX Runtime lacks some kernels (Expand, ...): run them in Float32 and cast back (exact) */
 static bool tr_step(T *c, int slot, const sk_step *s)
 {
-	if (s->op != SKOP_EXTERNAL) {
+	if (s->op != SKOP_EXTERNAL && s->op != SKOP_MATMUL_NBITS) {
 		for (uint32_t j = 0; j < s->noperands; j++) {
 			if (is_packed4(c->p->steps[s->operands[j]].dtype)) { fail(c, "a 4-bit tensor can only be an operand of matmul_nbits on this backend (cast it on the reference backend)"); return false; }
 		}
@@ -478,7 +480,7 @@ static bool tr_step(T *c, int slot, const sk_step *s)
 	return tr_step_inner(c, slot, s);
 }
 
-/* the attribute `key` of a composite (default def) */
+/* the attribute `key` of a named operation (default def) */
 #define cattr_int(s, key, def) ow_attr_int((s), (key), (def))
 #define cattr_dbl(s, key, def) ow_attr_dbl((s), (key), (def))
 
@@ -529,23 +531,325 @@ static bool mnb_m1_ok(T *c, const sk_step *s)
 	return g_cuda_kernels && xs->dtype == SK_FLOAT16 && rows == 1 && nn > 0 && nn % 8 == 0 && kk % 8 == 0 && (bsz == 32 || bsz == 64 || bsz == 128) && kk / bsz <= 512;
 }
 
-/* the composite's one result is the tensor `name` */
-static void ext1(T *c, int slot, const char *name)
+/* ---- fusions: the canonical decompositions around a named operation that one kernel of the plugin runs -------------------------------
+ *
+ * The program says what to compute with named operations and primitives; a fusion is this backend's choice (not an operation): a pattern of
+ * steps whose intermediate values nothing else reads, emitted as one node. The same matchers decide claims (ow_claims) and the translation. */
+
+enum { FU_NONE, FU_SWIGLU, FU_ADDNORM, FU_GDR };
+#define FU_MAX 24
+typedef struct {
+	int kind;
+	uint32_t n; int32_t m[FU_MAX];          /* the member steps (m[0]: the anchor: the mul, the add, the gated delta rule) */
+	int32_t out;                             /* SWIGLU: the mul; ADDNORM: the norm; GDR: the step whose value is y (-1: no gated norm) */
+	int32_t g_mul, a, b, alog, dtb;          /* GDR: the raw gates (a, b, A_log, dt_bias; -1: g and beta as they are) */
+	int32_t r0, norm, z;                     /* GDR: the result o, the norm (its weight and eps), z */
+} ow_fusion;
+
+static bool op_is(const sk_program *p, int32_t i, int op) { return i >= 0 && (uint32_t)i < p->nsteps && p->steps[i].kind == SK_STEP_OP && p->steps[i].op == op; }
+
+/* how many times each step is read: by the program's steps, its outputs, and the extra slots (the outputs of a translation) */
+static uint32_t *uses_of(const sk_program *p, const int32_t *extra, uint32_t nextra)
 {
-	c->extout[slot] = safe_emalloc(1, sizeof(char *), 0);
-	c->extn[slot] = 1;
-	c->extout[slot][0] = (char *)name;
+	uint32_t *u = ecalloc(p->nsteps ? p->nsteps : 1, sizeof(uint32_t));
+
+	for (uint32_t i = 0; i < p->nsteps; i++) for (uint32_t j = 0; j < p->steps[i].noperands; j++) u[p->steps[i].operands[j]]++;
+	for (uint32_t i = 0; i < p->noutputs; i++) u[p->outputs[i]]++;
+	for (uint32_t i = 0; i < nextra; i++) u[extra[i]]++;
+	return u;
+}
+
+static void fu_add(ow_fusion *f, int32_t s) { if (f->n < FU_MAX) f->m[f->n++] = s; }
+static int64_t rows_of(const sk_step *x) { int64_t r = 1; for (int a = 0; a + 1 < x->ndim; a++) r = x->dims[a] > 0 && r > 0 ? r * x->dims[a] : -1; return r; }
+
+/* the plugin's SwiGLU kernel: mul(silu(matmul_nbits(x, Wg)), matmul_nbits(x, Wu)), one row of Float16 */
+static bool match_swiglu(const sk_program *p, const uint32_t *uses, int32_t m, ow_fusion *f)
+{
+	const sk_step *ms = &p->steps[m], *g, *u, *xs;
+	int32_t si = -1, gi, ui = -1;
+
+	if (!op_is(p, m, SKOP_MUL) || ms->noperands != 2) return false;
+	for (int k = 0; k < 2; k++) if (op_is(p, ms->operands[k], SKOP_SILU)) { si = ms->operands[k]; ui = ms->operands[1 - k]; }
+	if (si < 0 || !op_is(p, ui, SKOP_MATMUL_NBITS)) return false;
+	gi = p->steps[si].operands[0];
+	if (!op_is(p, gi, SKOP_MATMUL_NBITS) || gi == ui || uses[si] != 1 || uses[gi] != 1 || uses[ui] != 1) return false;
+	g = &p->steps[gi]; u = &p->steps[ui]; xs = &p->steps[g->operands[0]];
+	int64_t kk = ow_attr_int(g, "K", 0), nn = ow_attr_int(g, "N", 0), bsz = ow_attr_int(g, "block_size", 32);
+	if (g->operands[0] != u->operands[0] || g->noperands != u->noperands || kk != ow_attr_int(u, "K", 0) || nn != ow_attr_int(u, "N", 0) || bsz != ow_attr_int(u, "block_size", 32)) return false;
+	if (xs->dtype != SK_FLOAT16 || ms->dtype != SK_FLOAT16 || rows_of(xs) != 1 || nn % 4 || kk % 8 || (bsz != 32 && bsz != 64 && bsz != 128) || kk / bsz > 512) return false;
+	memset(f, 0, sizeof *f);
+	f->kind = FU_SWIGLU;
+	fu_add(f, m); fu_add(f, si); fu_add(f, gi); fu_add(f, ui);
+	f->out = m;
+	return true;
+}
+
+/* the plugin's AddRmsNorm: rms_norm(x + r, w) and x + r, Float16 or Float32 */
+static bool match_addnorm(const sk_program *p, int32_t a, int32_t r, ow_fusion *f)
+{
+	const sk_step *as = &p->steps[a], *rs = &p->steps[r];
+
+	if (!op_is(p, a, SKOP_ADD) || !op_is(p, r, SKOP_RMS_NORM) || rs->operands[0] != a || rs->noperands != 2 || ow_attr_int(rs, "cast_before_scale", 0)) return false;
+	if ((as->dtype != SK_FLOAT16 && as->dtype != SK_FLOAT32) || as->ndim < 1 || as->dims[as->ndim - 1] < 1) return false;
+	for (uint32_t j = 0; j < 2; j++) {
+		const sk_step *o = &p->steps[as->operands[j]];
+		if (o->dtype != as->dtype || o->ndim != as->ndim) return false;
+		for (int d = 0; d < o->ndim; d++) if (o->dims[d] != as->dims[d] || o->dims[d] < 0) return false;   /* no broadcasting: the kernel adds elementwise */
+	}
+	memset(f, 0, sizeof *f);
+	f->kind = FU_ADDNORM;
+	fu_add(f, a); fu_add(f, r);
+	f->out = r;
+	return true;
+}
+
+/* can the gated delta rule step i run as the plugin's kernel (one token, Float16 or Float32)? */
+static bool gdr_ok(const sk_program *p, int32_t i, char *why, size_t whylen)
+{
+	const sk_step *s = &p->steps[i], *qs = &p->steps[s->operands[0]], *ks = &p->steps[s->operands[1]], *vs = &p->steps[s->operands[2]];
+
+#define WHY(...) do { if (why && whylen) snprintf(why, whylen, __VA_ARGS__); return false; } while (0)
+	if (qs->ndim != 4 || vs->ndim != 4 || qs->dims[1] != 1) WHY("gated_delta_rule: the kernel runs one token (T = %" PRId64 ")", qs->ndim == 4 ? qs->dims[1] : -1);
+	for (int d = 1; d < 4; d++) if (qs->dims[d] < 1 || vs->dims[d] < 1) WHY("gated_delta_rule: unknown dimensions");
+	if (qs->dtype != SK_FLOAT16 && qs->dtype != SK_FLOAT32) WHY("gated_delta_rule in %s (the kernel takes Float16 or Float32)", ow_dt_name(qs->dtype));
+	if (ks->dtype != qs->dtype || (vs->dtype != SK_FLOAT16 && vs->dtype != SK_FLOAT32)) WHY("gated_delta_rule: q and k of one dtype");
+	if (vs->dims[3] > 1024) WHY("gated_delta_rule: a value head of more than 1024");
+	return true;
+#undef WHY
+}
+
+/* the gated delta rule G with the gates computed from the raw a, b (g = -exp(A_log) * softplus(a + dt_bias), beta = sigmoid(b)) and the gated
+ * RMSNorm of its output (rms_norm(o, w) * silu(z), rounded to the dtype of q): what the plugin's GatedDeltaRuleStep computes in one kernel */
+static void match_gdr(const sk_program *p, const uint32_t *uses, int32_t gi, ow_fusion *f)
+{
+	const sk_step *G = &p->steps[gi];
+	int T = p->steps[G->operands[0]].dtype;
+
+	memset(f, 0, sizeof *f);
+	f->kind = FU_GDR;
+	f->out = f->g_mul = f->a = f->b = f->alog = f->dtb = f->r0 = f->norm = f->z = -1;
+	fu_add(f, gi);
+	{   /* the gates */
+		int32_t gm = G->operands[3], bt = G->operands[4], ng = -1, sp = -1, ex = -1, ad = -1, ca = -1, sg = -1, cb = -1, a = -1, b = -1;
+
+		if (op_is(p, gm, SKOP_MUL) && uses[gm] == 1) {
+			for (int k = 0; k < 2; k++) if (op_is(p, p->steps[gm].operands[k], SKOP_NEG) && op_is(p, p->steps[gm].operands[1 - k], SKOP_SOFTPLUS)) { ng = p->steps[gm].operands[k]; sp = p->steps[gm].operands[1 - k]; }
+		}
+		if (ng >= 0 && uses[ng] == 1 && uses[sp] == 1 && op_is(p, p->steps[ng].operands[0], SKOP_EXP) && uses[p->steps[ng].operands[0]] == 1) ex = p->steps[ng].operands[0];
+		if (ex >= 0 && op_is(p, p->steps[sp].operands[0], SKOP_ADD) && uses[p->steps[sp].operands[0]] == 1) ad = p->steps[sp].operands[0];
+		if (ad >= 0) {
+			int32_t o0 = p->steps[ad].operands[0], o1 = p->steps[ad].operands[1];
+			if (op_is(p, o0, SKOP_CAST) && uses[o0] == 1 && p->steps[o0].dtype == SK_FLOAT32) { ca = o0; a = p->steps[o0].operands[0]; }
+			else if (p->steps[o0].dtype == SK_FLOAT32) a = o0;
+			if (p->steps[o1].dtype != SK_FLOAT32 || p->steps[p->steps[ex].operands[0]].dtype != SK_FLOAT32) a = -1;
+		}
+		if (op_is(p, bt, SKOP_CAST) && uses[bt] == 1 && p->steps[bt].dtype == SK_FLOAT32 && op_is(p, p->steps[bt].operands[0], SKOP_SIGMOID) && uses[p->steps[bt].operands[0]] == 1) { cb = bt; sg = p->steps[bt].operands[0]; }
+		else if (op_is(p, bt, SKOP_SIGMOID) && uses[bt] == 1 && p->steps[bt].dtype == SK_FLOAT32) sg = bt;
+		if (sg >= 0) b = p->steps[sg].operands[0];
+		if (a >= 0 && b >= 0 && p->steps[a].dtype == p->steps[b].dtype && (p->steps[a].dtype == SK_FLOAT16 || p->steps[a].dtype == SK_FLOAT32)) {
+			f->g_mul = gm; f->a = a; f->b = b; f->alog = p->steps[ex].operands[0]; f->dtb = p->steps[ad].operands[1];
+			fu_add(f, gm); fu_add(f, ng); fu_add(f, ex); fu_add(f, sp); fu_add(f, ad); if (ca >= 0) fu_add(f, ca);
+			fu_add(f, sg); if (cb >= 0) fu_add(f, cb);
+		}
+	}
+	{   /* the gated norm of the output */
+		int32_t r0 = -1, rn = -1, mu = -1, sl = -1, cz = -1, z = -1, cf = -1;
+
+		for (uint32_t i = (uint32_t)gi + 1; i < p->nsteps; i++) if (op_is(p, (int32_t)i, SKOP_RESULT) && p->steps[i].operands[0] == gi && p->steps[i].iv[0] == 0) r0 = (int32_t)i;
+		if (r0 < 0 || uses[r0] != 1) return;
+		for (uint32_t i = (uint32_t)r0 + 1; i < p->nsteps && rn < 0; i++) if (op_is(p, (int32_t)i, SKOP_RMS_NORM) && p->steps[i].operands[0] == r0) rn = (int32_t)i;
+		if (rn < 0 || uses[rn] != 1 || p->steps[rn].noperands != 2 || ow_attr_int(&p->steps[rn], "offset", 0) || ow_attr_int(&p->steps[rn], "cast_before_scale", 0) || p->steps[rn].dtype != SK_FLOAT32) return;
+		if (p->steps[p->steps[rn].operands[1]].dtype != SK_FLOAT32) return;
+		for (uint32_t i = (uint32_t)rn + 1; i < p->nsteps && mu < 0; i++) {
+			const sk_step *q = &p->steps[i];
+			if (op_is(p, (int32_t)i, SKOP_MUL) && q->noperands == 2 && (q->operands[0] == rn || q->operands[1] == rn)) mu = (int32_t)i;
+		}
+		if (mu < 0 || p->steps[mu].dtype != SK_FLOAT32) return;
+		sl = p->steps[mu].operands[0] == rn ? p->steps[mu].operands[1] : p->steps[mu].operands[0];
+		if (!op_is(p, sl, SKOP_SILU) || uses[sl] != 1) return;
+		z = p->steps[sl].operands[0];
+		if (op_is(p, z, SKOP_CAST) && uses[z] == 1 && p->steps[z].dtype == SK_FLOAT32 && p->steps[p->steps[z].operands[0]].dtype == T) { cz = z; z = p->steps[z].operands[0]; }
+		else if (p->steps[z].dtype != SK_FLOAT32 || T != SK_FLOAT32) return;
+		if (T != SK_FLOAT32) {   /* y in the dtype of q: the product rounded once */
+			if (uses[mu] != 1) return;
+			for (uint32_t i = (uint32_t)mu + 1; i < p->nsteps && cf < 0; i++) if (op_is(p, (int32_t)i, SKOP_CAST) && p->steps[i].operands[0] == mu) cf = (int32_t)i;
+			if (cf < 0 || p->steps[cf].dtype != T) return;
+		}
+		f->r0 = r0; f->norm = rn; f->z = z;
+		fu_add(f, r0); fu_add(f, rn); fu_add(f, sl); if (cz >= 0) fu_add(f, cz); fu_add(f, mu); if (cf >= 0) fu_add(f, cf);
+		f->out = cf >= 0 ? cf : mu;
+	}
+}
+
+/* the fusions of a translation: per step, its group (-1: none). Members are steps of the job whose intermediate values nothing else reads */
+static int32_t *plan_fusions(const sk_program *p, const bool *defined, const int32_t *extra, uint32_t nextra, bool cuda, ow_fusion **out, uint32_t *nout)
+{
+	uint32_t *uses = uses_of(p, extra, nextra);
+	int32_t *grp = emalloc((p->nsteps ? p->nsteps : 1) * sizeof(int32_t));
+	ow_fusion *fs = NULL, f;
+	uint32_t nf = 0;
+
+	for (uint32_t i = 0; i < p->nsteps; i++) grp[i] = -1;
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		bool ok = false;
+
+		if (!defined[i] || grp[i] >= 0) continue;
+		if (op_is(p, (int32_t)i, SKOP_MUL) && cuda) ok = match_swiglu(p, uses, (int32_t)i, &f);
+		else if (op_is(p, (int32_t)i, SKOP_ADD)) {
+			for (uint32_t r = i + 1; r < p->nsteps && !ok; r++) if (defined[r] && grp[r] < 0 && op_is(p, (int32_t)r, SKOP_RMS_NORM) && p->steps[r].operands[0] == (int32_t)i) ok = match_addnorm(p, (int32_t)i, (int32_t)r, &f);
+		} else if (op_is(p, (int32_t)i, SKOP_GATED_DELTA_RULE) && gdr_ok(p, (int32_t)i, NULL, 0)) { match_gdr(p, uses, (int32_t)i, &f); ok = true; }
+		for (uint32_t k = 0; ok && k < f.n; k++) if (!defined[f.m[k]] || grp[f.m[k]] >= 0) ok = false;
+		if (!ok) continue;
+		fs = erealloc(fs, (nf + 1) * sizeof *fs);
+		fs[nf] = f;
+		for (uint32_t k = 0; k < f.n; k++) grp[f.m[k]] = (int32_t)nf;
+		nf++;
+	}
+	efree(uses);
+	*out = fs; *nout = nf;
+	return grp;
+}
+
+/* ---- claims: the named operations (and external nodes) that this backend runs whole ---- */
+
+bool ow_claims(const sk_program *p, uint32_t i, bool cuda_kernels, char *why, size_t whylen)
+{
+	const sk_step *s = &p->steps[i];
+
+#define NOC(...) do { if (why && whylen) snprintf(why, whylen, __VA_ARGS__); return false; } while (0)
+	if (s->kind != SK_STEP_OP) NOC("not an operation");
+	switch (s->op) {
+	case SKOP_EXTERNAL: {
+		ow_node nd;
+		if (ow_node_of(s, &nd) || ow_attr(s, "onnx_model")) return true;
+		NOC("'%s' is an external node of another backend", s->name ? s->name : "external");
+	}
+	case SKOP_MATMUL_NBITS:
+		if (s->noperands == 4 && ow_attr_int(s, "block_size", 32) && (ow_attr_int(s, "K", 0) / ow_attr_int(s, "block_size", 32)) % 2) NOC("MatMulNBits with zero points needs an even number of blocks");
+		if (!ow_onnx_type(p->steps[s->operands[0]].dtype) || !is_float(p->steps[s->operands[0]].dtype)) NOC("matmul_nbits of %s", ow_dt_name(p->steps[s->operands[0]].dtype));
+		return true;
+	case SKOP_RMS_NORM: {
+		const sk_step *xs = &p->steps[s->operands[0]];
+		if (xs->ndim < 1 || xs->dims[xs->ndim - 1] < 1) NOC("rms_norm needs a known last dimension");
+		if (xs->dtype != SK_FLOAT16 && xs->dtype != SK_FLOAT32 && xs->dtype != SK_BFLOAT16) NOC("rms_norm of %s", ow_dt_name(xs->dtype));
+		return true;
+	}
+	case SKOP_SILU:   /* Sigmoid and Mul as its decomposition translates (exact), or inside a fusion */
+		if (s->dtype != SK_FLOAT16 && s->dtype != SK_FLOAT32 && s->dtype != SK_BFLOAT16 && s->dtype != SK_FLOAT64) NOC("silu of %s", ow_dt_name(s->dtype));
+		return true;
+	case SKOP_SOFTPLUS: {   /* only as the gate of a gated delta rule that the kernel computes */
+		uint32_t *uses = uses_of(p, NULL, 0);
+		bool found = false;
+		ow_fusion f;
+		for (uint32_t g = i + 1; g < p->nsteps && !found; g++) {
+			if (!op_is(p, (int32_t)g, SKOP_GATED_DELTA_RULE) || !gdr_ok(p, (int32_t)g, NULL, 0)) continue;
+			match_gdr(p, uses, (int32_t)g, &f);
+			for (uint32_t k = 0; k < f.n; k++) if (f.m[k] == (int32_t)i) found = true;
+		}
+		efree(uses);
+		if (!found) NOC("softplus has no kernel of its own (only as the gate of the gated delta rule kernel)");
+		return true;
+	}
+	case SKOP_ATTENTION_KV: {
+		const sk_step *qs = &p->steps[s->operands[0]], *cs = &p->steps[s->operands[3]];
+		if (qs->ndim != 3 || qs->dims[0] < 1 || qs->dims[1] < 1 || cs->ndim != 4 || cs->dims[2] < 1) NOC("attention_kv: GroupQueryAttention needs static shapes");
+		if (qs->dtype != SK_FLOAT16 && qs->dtype != SK_FLOAT32 && qs->dtype != SK_BFLOAT16) NOC("attention_kv in %s (GroupQueryAttention takes Float16, BFloat16 or Float32)", ow_dt_name(qs->dtype));
+		if (p->steps[s->operands[1]].dtype != qs->dtype || cs->dtype != qs->dtype || p->steps[s->operands[4]].dtype != qs->dtype) NOC("attention_kv: q, k, v and the caches of one dtype");
+		return true;
+	}
+	case SKOP_GATED_DELTA_RULE: return gdr_ok(p, (int32_t)i, why, whylen);
+	case SKOP_CAUSAL_CONV1D: {
+		const sk_step *xs = &p->steps[s->operands[0]], *ss = &p->steps[s->operands[1]], *ws = &p->steps[s->operands[2]];
+		if (xs->ndim != 3 || xs->dims[1] != 1 || xs->dims[2] < 1 || ss->ndim != 3) NOC("causal_conv1d: the kernel runs one token");
+		if (xs->dtype != SK_FLOAT16 && xs->dtype != SK_FLOAT32) NOC("causal_conv1d in %s", ow_dt_name(xs->dtype));
+		if (ss->dtype != xs->dtype || ws->dtype != xs->dtype) NOC("causal_conv1d: x, the state and the taps of one dtype (the kernel computes in it)");
+		return true;
+	}
+	default:
+		NOC("%s has no kernel in this backend", s->op_name ? s->op_name : "the operation");
+	}
+#undef NOC
+	(void)cuda_kernels;
+}
+
+/* x [B, 1, ...] as [B, ...] (one token): a Reshape of known trailing dimensions, the batch copied */
+static const char *drop_t(T *c, const char *x, const int64_t *tail, uint32_t n)
+{
+	int64_t d[SK_MAX_NDIM];
+	d[0] = 0;
+	for (uint32_t k = 0; k < n; k++) d[k + 1] = tail[k];
+	return n2(c, "Reshape", x, k_i64s(c, d, n + 1));
+}
+static const char *add_t(T *c, const char *x, const int64_t *tail, uint32_t n)
+{
+	int64_t d[SK_MAX_NDIM];
+	d[0] = 0; d[1] = 1;
+	for (uint32_t k = 0; k < n; k++) d[k + 2] = tail[k];
+	return n2(c, "Reshape", x, k_i64s(c, d, n + 2));
+}
+
+/* the results of a node with several, for the RESULT steps */
+static void set_results(T *c, int slot, const char **outs, uint32_t n)
+{
+	c->extout[slot] = safe_emalloc(n, sizeof(char *), 0);
+	c->extn[slot] = n;
+	for (uint32_t k = 0; k < n; k++) c->extout[slot][k] = (char *)outs[k];
 	c->val[slot] = mk("", SK_FLOAT32);
 }
 
-/* the named composites of buffers-std that have a kernel in ONNX Runtime */
-static bool tr_composite(T *c, int slot, const sk_step *s, const char *name, const sk_step *attrs)
+/* the plugin's GatedDeltaRuleStep for the gated delta rule step G, with the gates and the gated norm of the fusion f (NULL: neither) */
+static bool tr_gdr(T *c, int32_t gi, const ow_fusion *f)
 {
-	if (!strcmp(name, "matmul_nbits")) {
-		/* operands: A [.., K], B uint8 [N, K/block, block/2], scales [N, K/block], zero points uint8 [N, ceil(K/block/2)] (optional). com.microsoft MatMulNBits */
-		if (s->noperands < 3 || s->noperands > 4) { fail(c, "matmul_nbits takes 3 or 4 operands"); return false; }
+	const sk_step *s = &c->p->steps[gi], *qs = &c->p->steps[s->operands[0]], *vs = &c->p->steps[s->operands[2]];
+	bool raw = f && f->a >= 0, gated = f && f->norm >= 0;
+	int t = gated ? qs->dtype : SK_FLOAT32;   /* without the norm the output is o itself, Float32 */
+	int64_t hk = qs->dims[2], dk = qs->dims[3], hv = vs->dims[2], dv = vs->dims[3], qd[2] = { hk, dk }, vd[2] = { hv, dv }, gd[1] = { hv };
+	const sk_step *ns = gated ? &c->p->steps[f->norm] : NULL;
+	const char *in[10], *outs[2];
+	A at[5] = { AF("scale", (float)cattr_dbl(s, "scale", 1.0)), AF("eps", (float)(ns ? cattr_dbl(ns, "eps", 1e-6) : 1e-6)), AI("l2", cattr_int(s, "l2", 1)), AI("gated", gated), AI("raw", raw) };
+
+	in[0] = drop_t(c, cv(c, OPV(0), t).name, qd, 2);
+	in[1] = drop_t(c, cv(c, OPV(1), t).name, qd, 2);
+	in[2] = drop_t(c, cv(c, OPV(2), t).name, vd, 2);
+	if (raw) {
+		V a = c->val[f->a], b = c->val[f->b];
+		if (a.dt == SK_FLOAT16 && b.dt == SK_FLOAT16) { in[3] = drop_t(c, a.name, gd, 1); in[4] = drop_t(c, b.name, gd, 1); }   /* raw Float16 gates: the kernel reads them (exact) */
+		else { in[3] = drop_t(c, cv(c, a, SK_FLOAT32).name, gd, 1); in[4] = drop_t(c, cv(c, b, SK_FLOAT32).name, gd, 1); }
+		in[8] = cv(c, c->val[f->alog], SK_FLOAT32).name;
+		in[9] = cv(c, c->val[f->dtb], SK_FLOAT32).name;
+	} else {
+		in[3] = drop_t(c, cv(c, OPV(3), SK_FLOAT32).name, gd, 1);
+		in[4] = drop_t(c, cv(c, OPV(4), SK_FLOAT32).name, gd, 1);
+		in[8] = in[9] = k_scalar(c, SK_FLOAT32, 0, 0.0);
+	}
+	in[5] = cv(c, OPV(5), SK_FLOAT32).name;
+	if (gated) {
+		in[6] = cv(c, c->val[c->p->steps[f->norm].operands[1]], SK_FLOAT32).name;
+		in[7] = drop_t(c, cv(c, c->val[f->z], t).name, vd, 2);
+	} else {
+		in[6] = k_scalar(c, SK_FLOAT32, 0, 0.0);
+		in[7] = in[2];
+	}
+	node_domain_n(c, t == SK_FLOAT16 ? "GatedDeltaRuleStepF16" : "GatedDeltaRuleStepF32", "skein", 10, in, at, 5, 2, outs);
+	add_domain(c, "skein", 1);
+	{
+		const char *y = add_t(c, outs[0], vd, 2), *res[2] = { y, outs[1] };
+		set_results(c, gi, res, 2);
+		if (gated) c->val[f->out] = mk(y, c->p->steps[f->out].dtype);
+	}
+	return true;
+}
+
+/* the named operations this backend claims, and the fusions */
+static bool tr_named(T *c, int slot, const sk_step *s)
+{
+	const sk_step *attrs = s;
+
+	switch (s->op) {
+	case SKOP_MATMUL_NBITS: {
+		/* operands: A [.., K], B UInt4 [N, K], scales [N, K/block], zero points UInt4 [N, K/block] (optional): com.microsoft MatMulNBits */
 		if (!is_packed4(c->p->steps[s->operands[1]].dtype) || (s->noperands == 4 && !is_packed4(c->p->steps[s->operands[3]].dtype))) { fail(c, "matmul_nbits: the weights and the zero points must be UInt4 tensors"); return false; }
-		if (c->extout[slot]) return true;   /* made with an earlier matmul_nbits of the same x (below) */
+		if (c->val[slot].name) return true;   /* made with an earlier matmul_nbits of the same x (below) */
 		if (mnb_m1_ok(c, s)) {
 			/* one row of Float16 where the plugin has its CUDA kernels: skein.MatMulNBitsM1F16, MatMulNBits bit for bit, for this product and the later ones
 			 * of this translation that multiply the same x by another weight (two to four in one launch) */
@@ -557,8 +861,7 @@ static bool tr_composite(T *c, int slot, const sk_step *s, const char *name, con
 
 			for (uint32_t j = (uint32_t)slot + 1; j < c->p->nsteps && np < 4; j++) {
 				const sk_step *t = &c->p->steps[j];
-				ow_node nd;
-				bool ok = c->defined[j] && t->kind == SK_STEP_OP && t->op == SKOP_EXTERNAL && t->name && !strcmp(t->name, "matmul_nbits") && !ow_node_of(t, &nd) && !c->extout[j]
+				bool ok = c->defined[j] && op_is(c->p, (int32_t)j, SKOP_MATMUL_NBITS) && !c->val[j].name && (!c->grp || c->grp[j] < 0)
 					&& t->noperands == s->noperands && t->operands[0] == s->operands[0] && cattr_int(t, "K", 0) == cattr_int(attrs, "K", 0)
 					&& cattr_int(t, "block_size", 32) == cattr_int(attrs, "block_size", 32) && mnb_m1_ok(c, t);
 
@@ -581,59 +884,27 @@ static bool tr_composite(T *c, int slot, const sk_step *s, const char *name, con
 			at[2] = AINTS("Ns", ns, np);
 			node_domain_n(c, "MatMulNBitsM1F16", "skein", ni, in, at, 3, np, outs);
 			add_domain(c, "skein", 1);
-			for (uint32_t q = 0; q < np; q++) ext1(c, sl[q], outs[q]);
+			for (uint32_t q = 0; q < np; q++) { c->val[sl[q]] = mk(outs[q], c->p->steps[sl[q]].dtype); if (c->done) c->done[sl[q]] = true; }
 			return true;
 		}
 	plain:
-		ext1(c, slot, mnb(c, attrs, OPV(0).name, OPV(1), OPV(2).name, s->noperands == 4 ? OPV(3).name : NULL));
+		c->val[slot] = mk(mnb(c, attrs, OPV(0).name, OPV(1), OPV(2).name, s->noperands == 4 ? OPV(3).name : NULL), s->dtype);
 		return true;
 	}
-	if (!strcmp(name, "matmul_nbits_swiglu")) {
-		/* operands: x [.., K], then B, scales (and zero points) of the gate projection, then those of the up projection (the operands of matmul_nbits): silu(gate) * up.
-		 * One row of Float16 where the plugin has its CUDA kernels: skein.MatMulNBitsSwiGLUF16 of the plugin (one kernel, MatMulNBits's arithmetic); else two MatMulNBits and silu(g) * u as the
-		 * decomposition's primitives translate */
-		const sk_step *xs = &c->p->steps[s->operands[0]];
-		bool zp = s->noperands == 7;
-		uint32_t u0 = zp ? 4 : 3;
-		int64_t kk = cattr_int(attrs, "K", 0), nn = cattr_int(attrs, "N", 0), bsz = cattr_int(attrs, "block_size", 32), rows = 1;
-		int xdt = xs->dtype;
-
-		if (s->noperands != 5 && s->noperands != 7) { fail(c, "matmul_nbits_swiglu takes 5 or 7 operands"); return false; }
-		for (uint32_t j = 1; j < s->noperands; j++) {
-			if ((j == 1 || j == u0 || (zp && (j == 3 || j == 6))) != is_packed4(c->p->steps[s->operands[j]].dtype)) { fail(c, "matmul_nbits_swiglu: the weights and the zero points must be UInt4 tensors"); return false; }
-		}
-		for (int a = 0; a + 1 < xs->ndim; a++) rows = xs->dims[a] > 0 && rows > 0 ? rows * xs->dims[a] : -1;
-		if (g_cuda_kernels && xdt == SK_FLOAT16 && rows == 1 && nn % 4 == 0 && kk % 8 == 0 && (bsz == 32 || bsz == 64 || bsz == 128) && kk / bsz <= 512) {
-			int64_t bdims[3] = { nn, kk / bsz, bsz / 2 };
-			const char *bshape = k_i64s(c, bdims, 3), *in[7], *out[1];
-			A at[3] = { AI("K", kk), AI("N", nn), AI("block_size", bsz) };
-
-			in[0] = OPV(0).name;
-			in[1] = n2(c, "Reshape", OPV(1).name, bshape); in[2] = OPV(2).name; in[3] = zp ? OPV(3).name : "";
-			in[4] = n2(c, "Reshape", OPV(u0).name, bshape); in[5] = OPV(u0 + 1).name; in[6] = zp ? OPV(6).name : "";
-			node_domain_n(c, "MatMulNBitsSwiGLUF16", "skein", 7, in, at, 3, 1, out);
-			add_domain(c, "skein", 1);
-			ext1(c, slot, out[0]);
-			return true;
-		}
-		{
-			V g = mk(mnb(c, attrs, OPV(0).name, OPV(1), OPV(2).name, zp ? OPV(3).name : NULL), xdt);
-			V u = mk(mnb(c, attrs, OPV(0).name, OPV(u0), OPV(u0 + 1).name, zp ? OPV(6).name : NULL), xdt);
-			V sg = cv(c, mk(n1(c, "Sigmoid", to_work(c, g, xdt).name), wk(xdt)), xdt);
-
-			ext1(c, slot, tr_arith(c, "Mul", tr_arith(c, "Mul", g, sg, xdt), u, xdt).name);
-		}
+	case SKOP_SILU: {   /* x * sigmoid(x), as the decomposition's primitives translate */
+		V x = OPV(0), sg = cv(c, mk(n1(c, "Sigmoid", to_work(c, x, s->dtype).name), wk(s->dtype)), s->dtype);
+		c->val[slot] = tr_arith(c, "Mul", x, sg, s->dtype);
 		return true;
 	}
-	if (!strcmp(name, "attention_kv")) {
+	case SKOP_ATTENTION_KV: {
 		/* operands: q [B, T, Hq*D], k [B, T, Hk*D], v [B, T, Hk*D], key cache [B, Hk, MAX, D], value cache, position Int64 [1]. com.microsoft GroupQueryAttention over one shared past/present buffer:
 		 * the new keys and values are written into the caches at seqlens_k - T + 1 (in place when the output cache is the memory of the input cache), attention is causal, rotary is done by the model. */
 		const sk_step *qs = &c->p->steps[s->operands[0]], *cs = &c->p->steps[s->operands[3]];
-		int64_t t = cattr_int(attrs, "tokens", 1), bsz = qs->dims[0], max = cs->dims[2];
+		int64_t t = qs->dims[1], bsz = qs->dims[0], max = cs->dims[2];
 		const char *in[7], *outs[3], *seq;
 		A at[5];
 
-		if (s->noperands != 6 || qs->ndim != 3 || cs->ndim != 4 || bsz < 1 || max < 1) { fail(c, "attention_kv needs static shapes"); return false; }
+		if (s->noperands != 6 || qs->ndim != 3 || cs->ndim != 4 || bsz < 1 || max < 1 || t < 1) { fail(c, "attention_kv needs static shapes"); return false; }
 		seq = n2(c, "Add", cv(c, OPV(5), SK_INT32).name, k_scalar(c, SK_INT32, t - 1, 0));
 		if (bsz > 1) seq = n2(c, "Expand", seq, k_i64(c, bsz));
 		in[0] = OPV(0).name; in[1] = OPV(1).name; in[2] = OPV(2).name; in[3] = OPV(3).name; in[4] = OPV(4).name;
@@ -646,13 +917,10 @@ static bool tr_composite(T *c, int slot, const sk_step *s, const char *name, con
 		at[4] = AI("local_window_size", -1);
 		node_domain_n(c, "GroupQueryAttention", "com.microsoft", 7, in, at, 5, 3, outs);
 		add_domain(c, "com.microsoft", 1);
-		c->extout[slot] = safe_emalloc(3, sizeof(char *), 0);
-		c->extn[slot] = 3;
-		for (int k = 0; k < 3; k++) c->extout[slot][k] = (char *)outs[k];
-		c->val[slot] = mk("", SK_FLOAT32);
+		set_results(c, slot, outs, 3);
 		return true;
 	}
-	if (!strcmp(name, "rms_norm")) {
+	case SKOP_RMS_NORM: {
 		/* operands: x [..., D], the weight [D] (optional). SimplifiedLayerNormalization over the last axis in Float32 (the statistics and the product with the weight: what the
 		 * decomposition does), the result in the dtype of x. offset: the weight is (1 + w); cast_before_scale: the normalised value is rounded to the dtype of x before the
 		 * product (Llama), done here as a Float32 normalisation by ones, a cast and the product in the dtype of x. */
@@ -672,10 +940,7 @@ static bool tr_composite(T *c, int slot, const sk_step *s, const char *name, con
 			const char *ro[1];
 			node_domain_n(c, xdt == SK_FLOAT16 ? "RmsNormF16" : "RmsNormF32", "skein", 2, rin, rat, 2, 1, ro);
 			add_domain(c, "skein", 1);
-			c->extout[slot] = safe_emalloc(1, sizeof(char *), 0);
-			c->extn[slot] = 1;
-			c->extout[slot][0] = (char *)ro[0];
-			c->val[slot] = mk("", SK_FLOAT32);
+			c->val[slot] = mk(ro[0], s->dtype);
 			return true;
 		}
 		ones = n2(c, "Expand", k_scalar(c, SK_FLOAT32, 0, 1.0), k_i64(c, d));
@@ -687,69 +952,66 @@ static bool tr_composite(T *c, int slot, const sk_step *s, const char *name, con
 		in[1] = before || !scale ? ones : scale;
 		y = mk(node(c, "SimplifiedLayerNormalization", 2, in, at, 3), SK_FLOAT32);
 		if (before && scale) y = mk(n2(c, "Mul", cv(c, y, xdt).name, cv(c, mk(scale, SK_FLOAT32), xdt).name), xdt);
-		y = cv(c, y, xdt);
-		c->extout[slot] = safe_emalloc(1, sizeof(char *), 0);
-		c->extn[slot] = 1;
-		c->extout[slot][0] = (char *)y.name;
-		c->val[slot] = mk("", SK_FLOAT32);
+		c->val[slot] = cv(c, y, xdt);
 		return true;
 	}
-	if (!strcmp(name, "gated_delta_rule_step")) {
-		/* operands: q, k [B, Hk, dk], v [B, Hv, dv], g, beta [B, Hv], the state [B, Hv, dk, dv], the norm weight [dv], z [B, Hv, dv]. The custom operator
-		 * skein.GatedDeltaRuleStep of the onnxruntime plugin (a CUDA kernel, or C loops on the CPU): q, k, v and z in the dtype of q (Float16 or Float32),
-		 * the rest Float32. Results: y (dtype of q), the new state. */
-		int t = c->p->steps[s->operands[0]].dtype == SK_FLOAT16 ? SK_FLOAT16 : SK_FLOAT32;
-		const char *in[10], *outs[2];
-		A at[5] = { AF("scale", (float)cattr_dbl(attrs, "scale", 1.0)), AF("eps", (float)cattr_dbl(attrs, "eps", 1e-6)), AI("l2", cattr_int(attrs, "l2", 1)), AI("gated", cattr_int(attrs, "gated", 1)),
-			AI("raw", s->noperands == 10) };
-
-		if (s->noperands != 8 && s->noperands != 10) { fail(c, "gated_delta_rule_step takes 8 or 10 operands"); return false; }
-		for (int j = 0; j < 8; j++) in[j] = cv(c, OPV(j), j <= 2 || j == 7 ? t : SK_FLOAT32).name;
-		if (s->noperands == 10 && OPV(3).dt == SK_FLOAT16 && OPV(4).dt == SK_FLOAT16) { in[3] = OPV(3).name; in[4] = OPV(4).name; }   /* raw Float16 gates: the kernel reads them (exact) */
-		for (int j = 8; j < 10; j++) in[j] = s->noperands == 10 ? cv(c, OPV(j), SK_FLOAT32).name : k_scalar(c, SK_FLOAT32, 0, 0.0);   /* A_log, dt_bias: the gates computed by the kernel */
-		node_domain_n(c, t == SK_FLOAT16 ? "GatedDeltaRuleStepF16" : "GatedDeltaRuleStepF32", "skein", 10, in, at, 5, 2, outs);
-		add_domain(c, "skein", 1);
-		c->extout[slot] = safe_emalloc(2, sizeof(char *), 0);
-		c->extn[slot] = 2;
-		c->extout[slot][0] = (char *)outs[0];
-		c->extout[slot][1] = (char *)outs[1];
-		c->val[slot] = mk("", SK_FLOAT32);
-		return true;
-	}
-	if (!strcmp(name, "add_rms_norm")) {
-		/* operands: x, the residual r (same shape and dtype), the weight [D]: skein.AddRmsNorm of the plugin. Results: rms_norm(x + r), x + r */
+	case SKOP_GATED_DELTA_RULE: return tr_gdr(c, slot, NULL);
+	case SKOP_CAUSAL_CONV1D: {
+		/* operands: x [B, 1, C], the state [B, C, K-1], the taps [C, K]: skein.CausalConv1dUpdate of the onnxruntime plugin (all in the dtype of x). Results: y, the new state */
 		int t = c->p->steps[s->operands[0]].dtype;
-		const char *in[3] = { OPV(0).name, cv(c, OPV(1), t).name, cv(c, OPV(2), SK_FLOAT32).name }, *outs[2];
-		A at[2] = { AF("eps", (float)cattr_dbl(attrs, "eps", 1e-6)), AI("offset", cattr_int(attrs, "offset", 0)) };
-
-		if (s->noperands != 3 || (t != SK_FLOAT16 && t != SK_FLOAT32)) { fail(c, "add_rms_norm takes x, the residual and the weight, in Float16 or Float32"); return false; }
-		node_domain_n(c, t == SK_FLOAT16 ? "AddRmsNormF16" : "AddRmsNormF32", "skein", 3, in, at, 2, 2, outs);
-		add_domain(c, "skein", 1);
-		c->extout[slot] = safe_emalloc(2, sizeof(char *), 0);
-		c->extn[slot] = 2;
-		c->extout[slot][0] = (char *)outs[0];
-		c->extout[slot][1] = (char *)outs[1];
-		c->val[slot] = mk("", SK_FLOAT32);
-		return true;
-	}
-	if (!strcmp(name, "causal_conv1d_update")) {
-		/* operands: x [B, C], the state [B, C, K-1], the taps [C, K]: skein.CausalConv1dUpdate of the onnxruntime plugin (all in the dtype of x). Results: y, the new state */
-		int t = c->p->steps[s->operands[0]].dtype == SK_FLOAT16 ? SK_FLOAT16 : SK_FLOAT32;
+		int64_t ch = c->p->steps[s->operands[0]].dims[2];
 		const char *in[3], *outs[2];
-		A at[1] = { AI("act", cattr_int(attrs, "silu", 1)) };
+		A at[1] = { AI("act", cattr_int(attrs, "silu", 0)) };
 
-		if (s->noperands != 3) { fail(c, "causal_conv1d_update takes 3 operands"); return false; }
-		for (int j = 0; j < 3; j++) in[j] = cv(c, OPV(j), t).name;
+		in[0] = drop_t(c, OPV(0).name, &ch, 1); in[1] = OPV(1).name; in[2] = OPV(2).name;
 		node_domain_n(c, t == SK_FLOAT16 ? "CausalConv1dUpdateF16" : "CausalConv1dUpdateF32", "skein", 3, in, at, 1, 2, outs);
 		add_domain(c, "skein", 1);
-		c->extout[slot] = safe_emalloc(2, sizeof(char *), 0);
-		c->extn[slot] = 2;
-		c->extout[slot][0] = (char *)outs[0];
-		c->extout[slot][1] = (char *)outs[1];
-		c->val[slot] = mk("", SK_FLOAT32);
+		outs[0] = add_t(c, outs[0], &ch, 1);
+		set_results(c, slot, outs, 2);
 		return true;
 	}
-	fail(c, "the composite '%s' has no kernel in ONNX Runtime", name);
+	}
+	fail(c, "%s is not claimed by this backend", s->op_name ? s->op_name : "the operation");
+	return false;
+}
+
+/* a fusion, when the values it reads are all there: one node for its members */
+static bool tr_fusion(T *c, const ow_fusion *f)
+{
+	const sk_program *p = c->p;
+
+	switch (f->kind) {
+	case FU_SWIGLU: {
+		const sk_step *m = &p->steps[f->m[0]], *g = &p->steps[f->m[2]], *u = &p->steps[f->m[3]];
+		bool zp = g->noperands == 4;
+		int64_t kk = cattr_int(g, "K", 0), nn = cattr_int(g, "N", 0), bsz = cattr_int(g, "block_size", 32);
+		int64_t bdims[3] = { nn, kk / bsz, bsz / 2 };
+		const char *bshape = k_i64s(c, bdims, 3), *in[7], *out[1];
+		A at[3] = { AI("K", kk), AI("N", nn), AI("block_size", bsz) };
+		V *v = c->val;
+
+		in[0] = v[g->operands[0]].name;
+		in[1] = n2(c, "Reshape", v[g->operands[1]].name, bshape); in[2] = v[g->operands[2]].name; in[3] = zp ? v[g->operands[3]].name : "";
+		in[4] = n2(c, "Reshape", v[u->operands[1]].name, bshape); in[5] = v[u->operands[2]].name; in[6] = zp ? v[u->operands[3]].name : "";
+		node_domain_n(c, "MatMulNBitsSwiGLUF16", "skein", 7, in, at, 3, 1, out);
+		add_domain(c, "skein", 1);
+		c->val[f->m[0]] = mk(out[0], m->dtype);
+		return true;
+	}
+	case FU_ADDNORM: {
+		const sk_step *a = &p->steps[f->m[0]], *r = &p->steps[f->m[1]];
+		int t = a->dtype;
+		const char *in[3] = { c->val[a->operands[0]].name, c->val[a->operands[1]].name, cv(c, c->val[r->operands[1]], SK_FLOAT32).name }, *outs[2];
+		A at[2] = { AF("eps", (float)cattr_dbl(r, "eps", 1e-6)), AI("offset", cattr_int(r, "offset", 0)) };
+
+		node_domain_n(c, t == SK_FLOAT16 ? "AddRmsNormF16" : "AddRmsNormF32", "skein", 3, in, at, 2, 2, outs);
+		add_domain(c, "skein", 1);
+		c->val[f->m[1]] = mk(outs[0], r->dtype);
+		c->val[f->m[0]] = mk(outs[1], a->dtype);
+		return true;
+	}
+	case FU_GDR: return tr_gdr(c, f->m[0], f);
+	}
 	return false;
 }
 
@@ -758,6 +1020,7 @@ static bool tr_step_inner(T *c, int slot, const sk_step *s)
 	int out = s->dtype;
 	V r = { NULL, out };
 
+	if (SKOP_IS_NAMED(s->op)) return tr_named(c, slot, s);
 	switch (s->op) {
 	case SKOP_RESHAPE: {
 		V x = OPV(0);
@@ -1065,7 +1328,7 @@ static bool tr_step_inner(T *c, int slot, const sk_step *s)
 		uint32_t k = 0;
 		pb n;
 
-		if (!ow_node_of(s, nd)) return tr_composite(c, slot, s, s->name, s);   /* a named composite this backend has a kernel for */
+		if (!ow_node_of(s, nd)) { fail(c, "'%s' is an external node of another backend", s->name ? s->name : "external"); return false; }
 		ins = safe_emalloc(nd->nin ? nd->nin : 1, sizeof(char *), 0);
 		outs = safe_emalloc(nd->nout ? nd->nout : 1, sizeof(char *), 0);
 		used = ecalloc(nd->nout ? nd->nout : 1, 1);
@@ -1073,7 +1336,7 @@ static bool tr_step_inner(T *c, int slot, const sk_step *s)
 		for (uint32_t j = 0; j < c->p->nsteps; j++) {   /* results that nothing asks for are left out: some are optional and expensive */
 			const sk_step *o = &c->p->steps[j];
 
-			if (o->kind == SK_STEP_OP && o->op == SKOP_EXTERNAL_OUTPUT && o->operands[0] == slot && (uint32_t)o->iv[0] < nd->nout) used[o->iv[0]] = true;
+			if (o->kind == SK_STEP_OP && o->op == SKOP_RESULT && o->operands[0] == slot && (uint32_t)o->iv[0] < nd->nout) used[o->iv[0]] = true;
 		}
 		c->extout[slot] = safe_emalloc(nd->nout ? nd->nout : 1, sizeof(char *), 0);
 		c->extn[slot] = nd->nout;
@@ -1095,11 +1358,11 @@ static bool tr_step_inner(T *c, int slot, const sk_step *s)
 		c->val[slot] = r;
 		return true;
 	}
-	case SKOP_EXTERNAL_OUTPUT: {
+	case SKOP_RESULT: {
 		int32_t es = s->operands[0];
 		uint32_t k = (uint32_t)s->iv[0];
 
-		if (!c->extout[es] || k >= c->extn[es] || !c->extout[es][k][0]) { fail(c, "the result %u of an ONNX node is not available", k); return false; }
+		if (!c->extout[es] || k >= c->extn[es] || !c->extout[es][k][0]) { fail(c, "the result %u of %s is not available", k, c->p->steps[es].op_name); return false; }
 		r.name = c->extout[es][k];
 		if (c->nvi < 256) { c->vi_name[c->nvi] = r.name; c->vi_step[c->nvi++] = slot; }
 		break;
@@ -1126,63 +1389,12 @@ bool ow_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen
 		if (!ow_onnx_type(s->dtype)) NO("input of dtype %s has no ONNX Runtime kernels", ow_dt_name(s->dtype));
 		return true;
 	}
-	if (s->op == SKOP_EXTERNAL) {
-		ow_node nd;
-		const char *cn = s->name;
-		const sk_step *ca = s;
-		bool listed = false;
-
-		for (uint32_t b = 0; b < s->nbackends; b++) if (!strcmp(s->backends[b], "onnxruntime")) listed = true;
-		if (!listed) NO("'%s' is an external node for other backends", s->name);
-		if (ow_node_of(s, &nd)) return true;
-		if (ow_attr(s, "onnx_model")) return true;   /* a loaded model: a segment of its own */
-		if (!strcmp(cn, "matmul_nbits")) {
-			if (s->noperands == 4 && cattr_int(ca, "block_size", 32) && (cattr_int(ca, "K", 0) / cattr_int(ca, "block_size", 32)) % 2) NO("matmul_nbits with zero points needs an even number of blocks");
-			return true;
-		}
-		if (!strcmp(cn, "matmul_nbits_swiglu")) {
-			if (s->noperands == 7 && cattr_int(ca, "block_size", 32) && (cattr_int(ca, "K", 0) / cattr_int(ca, "block_size", 32)) % 2) NO("matmul_nbits_swiglu with zero points needs an even number of blocks");
-			return true;
-		}
-		if (!strcmp(cn, "attention_kv")) {
-			const sk_step *qs = &p->steps[s->operands[0]];
-
-			if (s->noperands != 6 || qs->ndim != 3 || qs->dims[0] < 1) NO("attention_kv needs static shapes");
-			if (qs->dtype != SK_FLOAT16 && qs->dtype != SK_FLOAT32 && qs->dtype != SK_BFLOAT16) NO("attention_kv in %s (GroupQueryAttention takes Float16, BFloat16 or Float32)", ow_dt_name(qs->dtype));
-			return true;
-		}
-		if (!strcmp(cn, "gated_delta_rule_step")) {
-			const sk_step *qs = &p->steps[s->operands[0]], *vs = &p->steps[s->operands[2]], *ss = &p->steps[s->operands[5]];
-
-			if ((s->noperands != 8 && s->noperands != 10) || qs->ndim != 3 || vs->ndim != 3 || ss->ndim != 4) NO("gated_delta_rule_step: q, k, v of rank 3, the state of rank 4");
-			if (qs->dtype != SK_FLOAT16 && qs->dtype != SK_FLOAT32) NO("gated_delta_rule_step in %s (the kernel takes Float16 or Float32)", ow_dt_name(qs->dtype));
-			if (vs->dims[2] > 1024) NO("gated_delta_rule_step: a value head of more than 1024");
-			return true;
-		}
-		if (!strcmp(cn, "add_rms_norm")) {
-			const sk_step *xs = &p->steps[s->operands[0]];
-
-			if (s->noperands != 3 || xs->ndim < 1 || xs->dims[xs->ndim - 1] < 1) NO("add_rms_norm needs a known last dimension");
-			if (xs->dtype != SK_FLOAT16 && xs->dtype != SK_FLOAT32) NO("add_rms_norm of %s", ow_dt_name(xs->dtype));
-			return true;
-		}
-		if (!strcmp(cn, "causal_conv1d_update")) {
-			const sk_step *xs = &p->steps[s->operands[0]], *ss = &p->steps[s->operands[1]];
-
-			if (s->noperands != 3 || xs->ndim != 2 || ss->ndim != 3) NO("causal_conv1d_update: x of rank 2, the state of rank 3");
-			if (xs->dtype != SK_FLOAT16 && xs->dtype != SK_FLOAT32) NO("causal_conv1d_update in %s", ow_dt_name(xs->dtype));
-			return true;
-		}
-		if (!strcmp(cn, "rms_norm")) {
-			const sk_step *xs = &p->steps[s->operands[0]];
-
-			if (xs->ndim < 1 || xs->dims[xs->ndim - 1] < 1) NO("rms_norm needs a known last dimension");
-			if (xs->dtype != SK_FLOAT16 && xs->dtype != SK_FLOAT32 && xs->dtype != SK_BFLOAT16) NO("rms_norm of %s", ow_dt_name(xs->dtype));
-			return true;
-		}
-		NO("the composite '%s' has no kernel in ONNX Runtime", cn);
+	if (s->op == SKOP_EXTERNAL || SKOP_IS_NAMED(s->op)) {   /* only claimed ones reach the writer (the rest are decomposed) */
+		if (!ow_claims(p, i, true, why, whylen)) return false;
+		if (SKOP_IS_NAMED(s->op) && s->op != SKOP_MATMUL_NBITS && s->op != SKOP_GATED_DELTA_RULE && !ow_onnx_type(s->dtype < 0 ? SK_FLOAT32 : s->dtype)) NO("%s of dtype %s", s->op_name, ow_dt_name(s->dtype));
+		return true;
 	}
-	if (s->op == SKOP_EXTERNAL_OUTPUT) return ow_onnx_type(s->dtype) != 0 || (snprintf(why, whylen, "model output of dtype %d", s->dtype), false);
+	if (s->op == SKOP_RESULT) return ow_onnx_type(s->dtype) != 0 || (snprintf(why, whylen, "model output of dtype %d", s->dtype), false);
 	if (s->op == SKOP_CONSTANT) {
 		if (s->dtype < 0) NO("a scalar whose dtype is not known yet");
 		if (!ow_onnx_type(s->dtype)) NO("scalar of dtype %s", ow_dt_name(s->dtype));
@@ -1397,7 +1609,51 @@ static bool ow_translate_inner(const sk_program *p, const ow_job *job, ow_model 
 			c.val[sl] = mk(out->in_name[out->nin - 1], st->dtype);
 		}
 	}
-	for (k = 0; k < n && ok; k++) ok = tr_step(&c, steps[k], &p->steps[steps[k]]);
+	{   /* the steps in program order, a fusion as soon as everything it reads is there (its members may come before or after that point) */
+		ow_fusion *fs = NULL;
+		uint32_t nfs = 0, left = n;
+		int32_t *grp = plan_fusions(p, defined, job->out_slots, job->nout, job->cuda_kernels, &fs, &nfs);
+		bool *done = ecalloc(p->nsteps ? p->nsteps : 1, 1), *fdone = ecalloc(nfs ? nfs : 1, 1);
+
+		c.grp = grp;
+		c.done = done;
+		while (left && ok) {
+			uint32_t before = left;
+
+			for (k = 0; k < n && ok; k++) {
+				int32_t sl = steps[k];
+				const sk_step *st = &p->steps[sl];
+				bool ready = true;
+
+				if (done[sl]) continue;
+				if (grp[sl] >= 0) {
+					const ow_fusion *f = &fs[grp[sl]];
+					if (fdone[grp[sl]]) { done[sl] = true; continue; }
+					for (uint32_t q = 0; q < f->n && ready; q++) {
+						const sk_step *ms = &p->steps[f->m[q]];
+						for (uint32_t j = 0; j < ms->noperands && ready; j++) {
+							int32_t o = ms->operands[j];
+							if (defined[o] && !done[o] && grp[o] != grp[sl]) ready = false;
+						}
+					}
+					if (!ready) continue;
+					ok = tr_fusion(&c, f);
+					fdone[grp[sl]] = true;
+					for (uint32_t q = 0; q < f->n; q++) done[f->m[q]] = true;
+					continue;
+				}
+				for (uint32_t j = 0; j < st->noperands && ready; j++) if (defined[st->operands[j]] && !done[st->operands[j]]) ready = false;
+				if (!ready) continue;
+				ok = tr_step(&c, sl, st);
+				done[sl] = true;
+			}
+			left = 0;
+			for (k = 0; k < n; k++) if (!done[steps[k]]) left++;
+			if (ok && left == before) { fail(&c, "the translation cannot order %u steps (a fusion that reads its own result?)", left); ok = false; }
+		}
+		efree(grp); efree(done); efree(fdone); if (fs) efree(fs);
+		c.grp = NULL; c.done = NULL;
+	}
 	if (ok) {
 		out->out_slot = safe_emalloc(job->nout ? job->nout : 1, sizeof(int32_t), 0);
 		out->out_name = safe_emalloc(job->nout ? job->nout : 1, sizeof(char *), 0);

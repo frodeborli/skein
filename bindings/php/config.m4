@@ -23,7 +23,7 @@ if test "$PHP_SKEIN" != "no"; then
   PHP_ADD_LIBRARY_WITH_PATH(skein, $SKEIN_LIB, SKEIN_SHARED_LIBADD)
   PHP_SUBST(SKEIN_SHARED_LIBADD)
   AC_DEFINE(HAVE_SKEIN, 1, [ Have skein support ])
-  PHP_NEW_EXTENSION(skein, skein.c expr.c fn.c graph.c tensor.c job.c composite.c onnx/onnx.c onnx/parse.c iree/iree.c, $ext_shared)
+  PHP_NEW_EXTENSION(skein, skein.c expr.c fn.c graph.c tensor.c job.c onnx/onnx.c onnx/parse.c iree/iree.c, $ext_shared)
   PHP_ADD_BUILD_DIR($ext_builddir/onnx)
   PHP_ADD_BUILD_DIR($ext_builddir/iree)
   PHP_INSTALL_HEADERS([ext/skein], [php_skein_api.h])

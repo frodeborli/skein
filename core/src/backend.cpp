@@ -49,6 +49,7 @@ sk_status host_fail_detail(sk_status st, const char *message, const char *detail
 bool host_onnx_translate(const sk_program *p, const sk_onnx_job *job, sk_onnx_model *out, char *err, size_t errlen) { return ow_translate(p, job, out, err, errlen); }
 void host_onnx_model_free(sk_onnx_model *m) { ow_model_free(m); }
 bool host_onnx_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen) { return ow_step_supported(p, i, why, whylen); }
+bool host_onnx_claims(const sk_program *p, uint32_t i, char *why, size_t whylen) { return ow_claims(p, i, true, why, whylen); }
 
 const char *host_cache_dir()
 {
@@ -114,7 +115,7 @@ void graph_program_release(sk_graph_program *p);
 const sk_host_api host_api = {
 	sizeof(sk_host_api), SKEIN_PLUGIN_ABI_VERSION,
 	complete_from_host, host_fail, host_log, host_cache_dir, graph_program, graph_program_release, host_fail_detail,
-	host_onnx_translate, host_onnx_model_free, host_onnx_step_supported, graph_program_primitives,
+	host_onnx_translate, host_onnx_model_free, host_onnx_step_supported, graph_program_primitives, host_onnx_claims,
 };
 
 void backends_init(const char *const *paths)
@@ -182,11 +183,11 @@ static sk_status graph_program_mode(const sk_graph *g, sk_graph_program *out, bo
 	for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
 	gp->b.reset(bound_build(g->outs, ranges));
 	if (!gp->b) { delete gp; return last_status(); }
-	{   /* for a plugin's own compiler (an AOT export): the composites as their primitives (operators of a loaded ONNX model without a kernel of
+	{   /* for a plugin's own compiler (an AOT export): the named operations (and the ONNX nodes of a loaded model that have one) as their decompositions (
 		 * the plugin, rms_norm, ...); opaque nodes without a decomposition stay */
 		bool any = false;
 
-		for (const sk_step &s : gp->b->prog->steps) if (primitives && s.kind == SK_STEP_OP && s.op == SKOP_EXTERNAL && s.decomposable) any = true;
+		for (const sk_step &s : gp->b->prog->steps) if (primitives && s.decomposable) any = true;
 		if (any) {
 			Bound *d = bound_decomposed(g->ctx, gp->b.get());
 

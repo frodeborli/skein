@@ -204,7 +204,6 @@ PHP_MINIT_FUNCTION(skein)
 	REGISTER_INI_ENTRIES();
 	ps_expr_minit();
 	ps_graph_minit();
-	ps_composite_minit();
 	ps_onnx_minit();
 	ps_iree_minit();
 	if (buffers_set_operator_handler(ps_operator_handler) == FAILURE) {

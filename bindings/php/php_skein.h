@@ -28,8 +28,10 @@ ZEND_TSRMLS_CACHE_EXTERN()
 	X(BitwiseLeftShift, "bitwise_left_shift") X(BitwiseRightShift, "bitwise_right_shift") X(Where, "where") X(Cast, "cast") X(Sum, "sum") \
 	X(Max, "max") X(Prod, "prod") X(Matmul, "matmul") X(Take, "take") X(Full, "full") X(Arange, "arange") X(Contiguous, "contiguous") \
 	X(ScatterAdd, "scatter_add") X(ShapeOf, "shape_of") X(Concat, "concat") X(Cos, "cos") X(Tanh, "tanh") X(Erf, "erf") X(Sigmoid, "sigmoid") \
-	X(External, "external") X(ExternalOutput, "external_output") X(Input, "input") X(Constant, "constant") X(Dim, "dim") \
-	X(TopkValues, "topk_values") X(TopkIndices, "topk_indices")
+	X(External, "external") X(Result, "result") X(Input, "input") X(Constant, "constant") X(Dim, "dim") \
+	X(TopkValues, "topk_values") X(TopkIndices, "topk_indices") \
+	X(RmsNorm, "rms_norm") X(LayerNorm, "layer_norm") X(Softmax, "softmax") X(Silu, "silu") X(Gelu, "gelu") X(Softplus, "softplus") X(Rope, "rope") \
+	X(Attention, "attention") X(AttentionKv, "attention_kv") X(GatedDeltaRule, "gated_delta_rule") X(CausalConv1d, "causal_conv1d") X(MatmulNbits, "matmul_nbits")
 
 enum {
 #define X(c, n) PS_OP_##c,
@@ -121,7 +123,5 @@ bool ps_job_wait_with(sk_job *job, zval *waiter);
 void ps_iree_minit(void);
 void ps_iree_mshutdown(void);
 
-/* composite.c */
-void ps_composite_minit(void);
 
 #endif

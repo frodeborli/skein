@@ -34,6 +34,6 @@ try { Skein\iree\compile(new Graph(['y' => $l]), '/tmp/x.mod', 'quantum'); } cat
 ["x"]["logits"]
 [[39,45,51,57],[84,99,114,129]]
 [[1039,1045,1051,1057],[1084,1099,1114,1129]]
-Backend 'reference' cannot run this graph: it contains 'iree_module', an external node that only the backends it names can run
+Backend 'reference' cannot run this graph: it contains 'iree_module', an external node that only a backend that claims it can run
 bad file
 bad target

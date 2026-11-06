@@ -1,0 +1,93 @@
+<?php
+/* Every named operation on random inputs: a backend's result (its kernel where it claims the operation, else the decomposition it compiles)
+ * against the reference backend (the decomposition, the definition), within the operation's numerical contract. Used by onnx/named_ops.phpt
+ * and iree/named_ops.phpt. named_ops_check($targets) prints one line per case that is out of tolerance, then a summary. */
+use Buffers\{Buffer, DType, Tensor};
+use Skein\{Graph, Input};
+
+function nop_rand(array $shape, float $scale = 1.0, ?DType $dt = null): Tensor
+{
+    $n = array_product($shape);
+    $v = [];
+    for ($i = 0; $i < $n; $i++) $v[] = (mt_rand() / mt_getrandmax() - 0.5) * 2 * $scale;
+    $t = Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, $shape);
+    return $dt === null || $dt === DType::Float32 ? $t : Skein\cast($t, $dt)->compute();
+}
+
+function nop_flat($t): array
+{
+    $t = $t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get());
+    $t = Skein\contiguous(Skein\cast($t, DType::Float64))->compute();   /* NaN and infinities too (JSON has none) */
+    return array_values(unpack('e*', $t->buffer->toString()));
+}
+
+/** the cases: name => [inputs, fn(array $inputs as Inputs): list of results, relative tolerance (of the largest magnitude) per dtype class] */
+function nop_cases(): array
+{
+    mt_srand(17);
+    $c = [];
+    $f16 = DType::Float16;
+    foreach ([DType::Float32, $f16] as $dt) {
+        $t = $dt === $f16 ? 4e-3 : 2e-6;
+        $n = $dt->name;
+        foreach ([[false, false], [true, false], [false, true]] as [$off, $before])
+            $c["rms_norm $n offset=" . (int)$off . " before=" . (int)$before] = [['x' => nop_rand([2, 3, 64], 2, $dt), 'w' => nop_rand([64])], fn($i) => [Skein\rms_norm($i['x'], $i['w'], 1e-6, $off, $before)], $dt === $f16 && $before ? 8e-3 : $t];
+        $c["layer_norm $n"] = [['x' => nop_rand([3, 48], 2, $dt), 'w' => nop_rand([48]), 'b' => nop_rand([48])], fn($i) => [Skein\layer_norm($i['x'], $i['w'], $i['b'])], $t];
+        $c["softmax $n"] = [['x' => nop_rand([4, 33], 4, $dt)], fn($i) => [Skein\softmax($i['x'], -1)], $t];
+        $c["silu $n"] = [['x' => nop_rand([5, 40], 4, $dt)], fn($i) => [Skein\silu($i['x'])], $t];
+        $c["gelu $n"] = [['x' => nop_rand([5, 40], 4, $dt)], fn($i) => [Skein\gelu($i['x']), Skein\gelu($i['x'], true)], $t];
+        $c["softplus $n"] = [['x' => nop_rand([5, 40], 25, $dt)], fn($i) => [Skein\softplus($i['x'])], $t];
+        $c["rope $n"] = [['x' => nop_rand([1, 2, 3, 16], 1, $dt), 'c' => nop_rand([3, 8]), 's' => nop_rand([3, 8])],
+            fn($i) => [Skein\rope($i['x'], $i['c'], $i['s'], 8), Skein\rope($i['x'], $i['c'], $i['s'], 8, true)], $t];
+        $c["attention $n"] = [['q' => nop_rand([1, 4, 3, 16], 1, $dt), 'k' => nop_rand([1, 2, 5, 16], 1, $dt), 'v' => nop_rand([1, 2, 5, 8], 1, $dt)],
+            fn($i) => [Skein\attention($i['q'], $i['k'], $i['v']), Skein\attention($i['q'], $i['k'], $i['v'], Skein\less(Skein\reshape(Skein\arange(0, 5), [1, 5]), Skein\reshape(Skein\arange(0, 3), [3, 1]) + 3))], $dt === $f16 ? 8e-3 : 1e-3];
+        foreach ([1, 3] as $T)
+            $c["attention_kv $n T=$T"] = [['q' => nop_rand([1, $T, 4 * 16], 1, $dt), 'k' => nop_rand([1, $T, 2 * 16], 1, $dt), 'v' => nop_rand([1, $T, 2 * 16], 1, $dt),
+                'kc' => nop_rand([1, 2, 12, 16], 1, $dt), 'vc' => nop_rand([1, 2, 12, 16], 1, $dt), 'pos' => Buffer::fromString(pack('q', 4))->view(DType::Int64, [1])],
+                fn($i) => Skein\attention_kv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], $i['pos'], 4, 2), $dt === $f16 ? 8e-3 : 1e-3];
+        foreach ([1, 5] as $T)
+            $c["gated_delta_rule $n T=$T"] = [['q' => nop_rand([1, $T, 2, 16], 1, $dt), 'k' => nop_rand([1, $T, 2, 16], 1, $dt), 'v' => nop_rand([1, $T, 4, 8], 1, $dt),
+                'g' => nop_rand([1, $T, 4], 0.5), 'b' => nop_rand([1, $T, 4], 0.5), 's' => nop_rand([1, 4, 16, 8], 0.3)],
+                fn($i) => Skein\gated_delta_rule($i['q'], $i['k'], $i['v'], Skein\neg(Skein\exp($i['g'])), Skein\sigmoid($i['b']), $i['s']), 1e-4];
+        foreach ([1, 3] as $T)
+            $c["causal_conv1d $n T=$T"] = [['x' => nop_rand([1, $T, 24], 2, $dt), 's' => nop_rand([1, 24, 3], 2, $dt), 'w' => nop_rand([24, 4], 1, $dt)],
+                fn($i) => Skein\causal_conv1d($i['x'], $i['s'], $i['w'], true), $t];
+    }
+    $nb = ''; for ($i = 0; $i < 16 * 64 / 2; $i++) $nb .= chr(mt_rand(0, 255));
+    $zb = ''; for ($i = 0; $i < 16 * 2 / 2; $i++) $zb .= chr(mt_rand(0, 255));
+    $W = Buffer::fromString($nb, false)->view(DType::UInt4, [16, 64]);
+    $Z = Buffer::fromString($zb, false)->view(DType::UInt4, [16, 2]);
+    foreach ([DType::Float32, $f16] as $dt) {
+        $S = nop_rand([16, 2], 0.05, $dt);
+        foreach ([1, 3] as $T)
+            $c["matmul_nbits {$dt->name} T=$T"] = [['x' => nop_rand([1, $T, 64], 1, $dt)], fn($i) => [Skein\matmul_nbits($i['x'], $W, $S, $Z, 16, 64, 32), Skein\matmul_nbits($i['x'], $W, $S, null, 16, 64, 32)], $dt === $f16 ? 8e-3 : 1e-5];
+    }
+    return $c;
+}
+
+/** $targets: label => [backend, options]; $known: "case@target" pairs of a known defect of a backend (reported, not counted) */
+function named_ops_check(array $targets, array $known = []): void
+{
+    $bad = 0; $n = 0; $kn = 0;
+    foreach (nop_cases() as $name => [$in, $fn, $tol]) {
+        $I = [];
+        foreach ($in as $k => $t) $I[$k] = new Input($k, $t->dtype, $t->shape->toArray());
+        $outs = $fn($I);
+        $g = new Graph(array_combine(array_map(fn($k) => "o$k", array_keys($outs)), $outs));
+        $want = array_map('nop_flat', $g->withBackend('reference')->compute($in));
+        foreach ($targets as $label => [$be, $opts]) {
+            if (in_array("$name@$label", $known, true)) { $kn++; continue; }
+            $n++;
+            try { $got = array_map('nop_flat', $g->withBackend($be, $opts)->compute($in)); }
+            catch (Throwable $e) { $bad++; echo "$name on $label: ", get_class($e), ': ', substr($e->getMessage(), 0, 200), "\n"; continue; }
+            foreach ($want as $k => $w) {
+                $scale = max(1e-30, max(array_map('abs', $w)));
+                $d = 0.0;
+                foreach ($w as $j => $v) $d = max($d, is_nan($got[$k][$j]) !== is_nan($v) ? INF : (is_nan($v) ? 0.0 : abs($v - $got[$k][$j])));
+                if (!($d <= $tol * $scale)) { $bad++; printf("%s on %s: result %d differs by %.3g (tolerance %.3g of the largest %.3g)\n", $name, $label, $k, $d, $tol, $scale); }
+            }
+        }
+    }
+    echo $bad ? "$bad of $n cases out of tolerance\n" : "every case within the contract\n";
+    if ($kn) echo "($kn known defects not run)\n";
+}

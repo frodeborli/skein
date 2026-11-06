@@ -2172,7 +2172,7 @@ static void step_op(T *c, int slot)
 
 	switch (s->op) {
 	case SKOP_CONSTANT: fail(c, "internal: a CONSTANT in the translated steps"); return;
-	case SKOP_EXTERNAL: case SKOP_EXTERNAL_OUTPUT:
+	case SKOP_EXTERNAL: case SKOP_RESULT:
 		fail(c, "'%s' is an opaque external node (an operator without a decomposition into primitives): only the backend that names it can run it", s->name ? s->name : "?");
 		return;
 	case SKOP_RESHAPE: r = reshape_step(c, s, OPV(0)); break;
@@ -2329,7 +2329,7 @@ bool hlo_step_supported(const sk_program *p, uint32_t i, char *why, size_t whyle
 		for (int a = 0; a < s->ndim; a++) if (s->dims[a] == 0) NO("a tensor with a zero-length dimension (the reference backend defines those)");
 		return true;
 	}
-	if (s->op == SKOP_EXTERNAL || s->op == SKOP_EXTERNAL_OUTPUT) NO("'%s' is an opaque external node: only the backend that names it can run it", s->name ? s->name : "external");
+	if (s->op == SKOP_EXTERNAL || s->op == SKOP_RESULT) NO("'%s' is an opaque external node: only the backend that names it can run it", s->name ? s->name : "external");
 	if (s->dtype >= 0 && !hlo_element_type(s->dtype)) NO("an operation of dtype %s has no StableHLO type here", ir_dt_name(s->dtype));
 	if (s->dtype < 0 || s->ndim < 0) NO("an operation whose dtype or rank is not known at build time");
 	for (int a = 0; a < s->ndim; a++) if (s->dims[a] == 0) NO("a tensor with a zero-length dimension (the reference backend defines those)");

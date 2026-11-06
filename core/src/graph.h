@@ -11,6 +11,8 @@ namespace sk {
 
 struct Prog {
 	sk_program p{};
+	uint32_t magic = 0x50524f47;               /* "PROG": libskein's own backends (the placer) find the Prog of a program they compile */
+	std::vector<sk_expr *> step_expr;          /* per step: the expression it comes from (borrowed: the Bound's roots hold them; empty in a specialised copy) */
 	std::vector<sk_step> steps;
 	std::vector<int32_t> slots;
 	std::vector<int64_t> ivs;
@@ -53,10 +55,12 @@ struct Bound {
 	std::vector<sk_expr *> roots;              /* held */
 	BackendRec *be = nullptr;
 	std::shared_ptr<Compiled> compiled;
-	bool has_decomp = false, has_unnamed = false;
+	bool has_named = false;                    /* named operations or decomposable external nodes */
 	std::atomic<uint64_t> avg_ns{0};
 	std::atomic<uint32_t> nruns{0};
-	std::unique_ptr<Bound> expanded, expanded_u;
+	std::map<std::string, std::unique_ptr<Bound>> expanded;   /* per backend: the steps it does not claim decomposed ("*": all of them) */
+	std::map<std::string, Bound *> resolved;  /* per backend: the bound it runs (this one, or the end of the chain of expansions) */
+	std::vector<std::string> decomposed;      /* this bound as an expansion: "op on backend: reason" for every named step it decomposed */
 	std::map<std::string, std::shared_ptr<Compiled>> spec;   /* SK_BACKEND_STATIC_SHAPES: per input shape signature */
 	std::vector<bool> spec_sread; bool spec_sread_known = false;   /* the scalars that shape values are computed from (structural: found once) */
 	~Bound();
@@ -69,10 +73,19 @@ void propagate(const sk_program *p, const DLManagedTensorVersioned *const *param
 
 /* the program of these roots; NULL after fail() */
 Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges);
-Bound *bound_decomposed(sk_context *ctx, Bound *b);   /* every composite with a decomposition replaced by it (NULL after the error) */
-/* replaces inputs (bindings) and/or composites (expand: 1 every composite, 2 those that no backend names) in the trees of roots;
- * results get new references. known_inputs: the input names that bindings may name (NULL: the inputs of the trees). */
-bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const std::vector<sk_expr *> &roots, std::vector<sk_expr *> &results, const std::vector<std::string> *known_inputs, int expand);
+Bound *bound_decomposed(sk_context *ctx, Bound *b);   /* every named operation (and decomposable external node) replaced by primitives (NULL after the error) */
+Bound *bound_expand(sk_context *ctx, Bound *b, const std::set<const sk_expr *> &nodes);   /* those nodes replaced by their decompositions (one level) */
+/* replaces inputs (bindings) and/or the nodes in `expand` by their decompositions (one level: a decomposition may contain named operations)
+ * in the trees of roots; results get new references. known_inputs: the input names that bindings may name (NULL: the inputs of the trees). */
+bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const std::vector<sk_expr *> &roots, std::vector<sk_expr *> &results, const std::vector<std::string> *known_inputs,
+	const std::set<const sk_expr *> *expand, const std::map<const sk_expr *, sk_expr *> *replace = nullptr);   /* replace: nodes by other ones (borrowed) */
+/* does the backend claim step i of p (a named operation or an external node)? why: the reason when not */
+bool backend_claims(BackendRec *be, const sk_program *p, uint32_t i, char *why, size_t whylen);
+/* what the decomposition of the node x (a named operation or a decomposable external node) costs for operands of the types `in`, down to primitives:
+ * its operations, the bytes of their results, the largest of them */
+bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t *ops, uint64_t *bytes, uint64_t *peak);
+/* the option that makes the decomposition of a named operation an error (require_kernels=true) */
+bool kernels_required(const std::vector<std::string> &options);
 
 struct DimBound { std::string name; int64_t min, typical, max; };
 
@@ -124,7 +137,6 @@ DLManagedTensorVersioned *shared_view(DLManagedTensorVersioned *t, int uses, std
 /* placement (placement.cpp) */
 extern BackendRec placer_rec;
 bool placement_requested(const std::vector<std::string> &options);
-std::vector<std::string> placement_backends(const std::vector<std::string> &options, const std::string &deflt);
 sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, const std::vector<std::string> &names, std::string &json);
 std::string profile_fingerprint();
 

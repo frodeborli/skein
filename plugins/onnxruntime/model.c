@@ -196,7 +196,6 @@ SK_API sk_status skein_onnxruntime_load_opaque(sk_context *ctx, const char *path
 	sk_external_def def;
 	sk_attr attr;
 	sk_named_expr *named;
-	const char *backends[1] = { "onnxruntime" };
 	sk_status st = SK_OK;
 
 	if (!bo_require()) return SK_E_BACKEND;
@@ -229,8 +228,6 @@ SK_API sk_status skein_onnxruntime_load_opaque(sk_context *ctx, const char *path
 		def.key = m->key;
 		def.attrs = &attr;
 		def.nattrs = 1;
-		def.backends = backends;
-		def.nbackends = 1;
 		def.noutputs = m->nout;
 		def.output_dtypes = dts;
 		def.output_ndims = nds;

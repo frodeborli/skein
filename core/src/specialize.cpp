@@ -25,12 +25,47 @@ struct Shp {
 
 bool int_dtype(int dt) { return dt >= SK_INT2 && dt <= SK_UINT64; }
 
+/* the types of the results of step i (a named operation, or an external node with a decomposition) for operands of the types `in`: the operation
+ * built again over placeholders of those types (an external node: its decomposition). false when the program has no expressions */
+static bool result_types(const sk_program *p, uint32_t i, const std::vector<Type> &in, std::vector<Type> &outs)
+{
+	const Prog *g = reinterpret_cast<const Prog *>(p);
+	if (g->magic != 0x50524f47) return false;
+	if (g->step_expr.size() != p->nsteps) g = g->base.get();
+	if (!g || g->magic != 0x50524f47 || g->step_expr.size() != p->nsteps) return false;
+	const sk_expr *x = g->step_expr[i];
+	if (!x || !x->ext || (!SKOP_IS_NAMED(x->op) && !x->ext->decompose)) return false;
+	sk_context *ctx = x->ctx;
+	std::vector<sk_expr *> ph;
+	bool ok = true;
+	for (size_t j = 0; j < in.size() && ok; j++) {
+		sk_dim d[SK_MAX_NDIM];
+		sk_expr *e = nullptr;
+		for (int a = 0; a < in[j].ndim && a < SK_MAX_NDIM; a++) { d[a].value = in[j].dims[a]; d[a].symbol = nullptr; d[a].name = nullptr; }
+		if (sk_input(ctx, "#", (sk_dtype)in[j].dtype, in[j].ndim, d, &e) != SK_OK) ok = false; else ph.push_back(e);
+	}
+	if (ok && SKOP_IS_NAMED(x->op)) {
+		sk_expr *n = named_node(ctx, x->op, ph.data(), (uint32_t)ph.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size());
+		if (n) { outs = n->ext->outputs; release(n); } else ok = false;
+	} else if (ok) {
+		std::vector<sk_expr *> o(x->ext->outputs.size(), nullptr);
+		if (x->ext->decompose(x->ext->user_data, ctx, (const sk_expr *const *)ph.data(), ph.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size(), o.data(), o.size()) == SK_OK) {
+			outs.clear();
+			for (sk_expr *e : o) { outs.push_back(e ? e->t : Type()); if (e) release(e); }
+		} else { for (sk_expr *e : o) if (e) release(e); ok = false; }
+	}
+	for (sk_expr *e : ph) release(e);
+	if (!ok) clear_error();
+	return ok;
+}
+
 void propagate(const sk_program *p, const DLManagedTensorVersioned *const *params, const sk_scalar *scalars, const std::function<int64_t(const sk_step &, int)> &input_dim, std::vector<int64_t> &out,
 	std::vector<std::vector<int64_t>> *out_iv, std::vector<bool> *scalars_read)
 {
 	if (out_iv) out_iv->assign(p->nsteps, {});
 	if (scalars_read) scalars_read->assign(p->nscalars, false);
 	std::vector<Shp> v(p->nsteps);
+	std::vector<std::vector<Type>> res(p->nsteps);   /* the results of named operations and decomposable external nodes */
 	out.assign((size_t)p->nsteps * SK_MAX_NDIM, -1);
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		const sk_step &s = p->steps[i];
@@ -51,7 +86,16 @@ void propagate(const sk_program *p, const DLManagedTensorVersioned *const *param
 			}
 		} else if (s.op == SKOP_CONSTANT) {
 			if (scalars && s.niv > 1 && s.iv[1] == 1) { r.has_val = true; r.nval = 1; r.val[0] = scalars[s.index].i; if (scalars_read && (size_t)s.index < scalars_read->size()) (*scalars_read)[s.index] = true; }
-		} else if (s.op == SKOP_EXTERNAL || s.op == SKOP_EXTERNAL_OUTPUT) {
+		} else if (s.op == SKOP_RESULT) {
+			const std::vector<Type> &o = res[s.operands[0]];
+			size_t k = s.niv ? (size_t)s.iv[0] : 0;
+			if (k < o.size() && o[k].ndim == s.ndim) for (int a = 0; a < s.ndim; a++) if (r.t.dims[a] < 0 && o[k].dims[a] >= 0) r.t.dims[a] = o[k].dims[a];
+		} else if (s.decomposable) {   /* inferred again from the operands' sizes */
+			std::vector<Type> in(s.noperands);
+			for (uint32_t j = 0; j < s.noperands; j++) in[j] = v[s.operands[j]].t;
+			if (result_types(p, i, in, res[i]) && SKOP_IS_NAMED(s.op) && res[i].size() == 1 && res[i][0].ndim == s.ndim)
+				for (int a = 0; a < s.ndim; a++) if (r.t.dims[a] < 0 && res[i][0].dims[a] >= 0) r.t.dims[a] = res[i][0].dims[a];
+		} else if (s.op == SKOP_EXTERNAL) {
 			/* the declared outputs */
 		} else {
 			std::vector<Type> in(s.noperands);

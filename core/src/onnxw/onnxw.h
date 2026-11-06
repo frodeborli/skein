@@ -38,6 +38,8 @@ typedef sk_onnx_job ow_job;
 bool ow_translate(const sk_program *p, const ow_job *job, ow_model *out, char *err, size_t errlen);
 void ow_model_free(ow_model *m);
 bool ow_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen);
+/* the named operations (and external nodes) the onnxruntime translation runs whole (sk_backend.claims of that plugin) */
+bool ow_claims(const sk_program *p, uint32_t i, bool cuda_kernels, char *why, size_t whylen);
 int ow_onnx_type(int dtype);
 int ow_dtype_from_onnx(int onnx_type);
 

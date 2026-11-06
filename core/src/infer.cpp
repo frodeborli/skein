@@ -13,7 +13,9 @@ const char *const op_names[OP_REGISTRY_COUNT] = {
 	"bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift", "bitwise_right_shift",
 	"where", "cast", "sum", "max", "prod", "matmul", "take", "full", "arange", "contiguous",
 	"scatter_add", "shape_of", "concat", "cos", "tanh", "erf", "sigmoid",
-	"external", "external_output", "input", "constant", "dim", "topk_values", "topk_indices",
+	"external", "result", "input", "constant", "dim", "topk_values", "topk_indices",
+	"rms_norm", "layer_norm", "softmax", "silu", "gelu", "softplus", "rope",
+	"attention", "attention_kv", "gated_delta_rule", "causal_conv1d", "matmul_nbits",
 	"tensor", "topk",
 };
 

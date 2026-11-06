@@ -4,8 +4,8 @@
  * A backend is a shared library exporting `skein_plugin_init`. libskein loads it once per process, passes the host API, and the
  * plugin registers one or more backends. Plugins see programs (a flat, typed SSA form of a graph), never language objects. They
  * may call the public API of skein.h (dtype descriptions, sk_convert, sk_external for nodes of their own) and link libskein for it.
- * Kernels are accelerations: a backend may run a composite as one kernel, but must match its canonical decomposition within the
- * operation's numerical contract (verified against the reference backend).
+ * Kernels are accelerations: a backend may claim a named operation and run it as one kernel (or fuse it with its neighbours), but must
+ * match the operation's decomposition within its numerical contract (verified against the reference backend, which runs decompositions).
  */
 #ifndef SKEIN_PLUGIN_H
 #define SKEIN_PLUGIN_H
@@ -50,10 +50,13 @@ extern "C" {
  *                  count from the end, duplicates accumulate); updates has the shape of take(x, indices, axis)
  *   SHAPE_OF       the 1-D Int64 tensor of the dimensions of the operand
  *   CONCAT         iv[0] = axis (not negative); the dtype of the step is the promotion of the operands
- *   EXTERNAL       an external node (sk_external): step.name, step.attrs, step.backends describe it. Its operands are its inputs. It has
- *                  no tensor value of its own (dtype -1): its results are the EXTERNAL_OUTPUT steps that use it as their only operand,
- *                  iv[0] = the output number. A backend runs it only if it is listed in step.backends; supports() must be false for
- *                  programs with an EXTERNAL step the backend cannot run
+ *   EXTERNAL       an external node (sk_external): step.name and step.attrs describe it. Its operands are its inputs. It has no tensor
+ *                  value of its own (dtype -1): its results are RESULT steps. A backend runs it only if it claims it (sk_backend.claims);
+ *                  supports() must be false for programs with an EXTERNAL step the backend cannot run
+ *   RESULT         result iv[0] of the step that is its only operand: an EXTERNAL node, or a named operation with several results
+ *   named operations (SKOP_FIRST_NAMED ..)  step.name is the operation's name, step.attrs its attributes (the schema: sk_op_describe). One
+ *                  result: the step is that value; several (attention_kv, gated_delta_rule, causal_conv1d): dtype -1 and RESULT steps.
+ *                  A backend gets them only where it claims them; elsewhere libskein substitutes their decompositions
  *   DIM            iv[0] = axis; the result is a 0-d Int64 tensor holding that dimension of the operand
  *   TOPK_VALUES, TOPK_INDICES   iv = k, axis (not negative), largest (0 or 1): the k largest (smallest) along the axis, best first,
  *                  ties by the lower index, NaN greater than every number; the two results of topk() are two steps over one operand
@@ -66,9 +69,14 @@ typedef enum sk_program_op {
 	SKOP_BITWISE_AND, SKOP_BITWISE_OR, SKOP_BITWISE_XOR, SKOP_BITWISE_LEFT_SHIFT, SKOP_BITWISE_RIGHT_SHIFT,
 	SKOP_WHERE, SKOP_CAST, SKOP_SUM, SKOP_MAX, SKOP_PROD, SKOP_MATMUL, SKOP_TAKE, SKOP_FULL, SKOP_ARANGE, SKOP_CONTIGUOUS,
 	SKOP_SCATTER_ADD, SKOP_SHAPE_OF, SKOP_CONCAT, SKOP_COS, SKOP_TANH, SKOP_ERF, SKOP_SIGMOID,
-	SKOP_EXTERNAL, SKOP_EXTERNAL_OUTPUT, SKOP_INPUT, SKOP_CONSTANT, SKOP_DIM, SKOP_TOPK_VALUES, SKOP_TOPK_INDICES,
+	SKOP_EXTERNAL, SKOP_RESULT, SKOP_INPUT, SKOP_CONSTANT, SKOP_DIM, SKOP_TOPK_VALUES, SKOP_TOPK_INDICES,
+	/* the named operations (SKOP_FIRST_NAMED ..): attributes in step.attrs, each with a decomposition into the primitives above */
+	SKOP_RMS_NORM, SKOP_LAYER_NORM, SKOP_SOFTMAX, SKOP_SILU, SKOP_GELU, SKOP_SOFTPLUS, SKOP_ROPE,
+	SKOP_ATTENTION, SKOP_ATTENTION_KV, SKOP_GATED_DELTA_RULE, SKOP_CAUSAL_CONV1D, SKOP_MATMUL_NBITS,
 	SKOP_COUNT
 } sk_program_op;
+#define SKOP_FIRST_NAMED SKOP_RMS_NORM
+#define SKOP_IS_NAMED(op) ((op) >= SKOP_FIRST_NAMED && (op) < SKOP_COUNT)
 
 #define SK_DYN 1000          /* shape codes <= -SK_DYN: a dynamic dimension, the operand -v - SK_DYN */
 #define SK_MAX_NDIM 8
@@ -87,10 +95,10 @@ typedef struct sk_step {
 	const int32_t *operands; uint32_t noperands;   /* earlier step indices */
 	const int64_t *iv; uint32_t niv;      /* the encoding above */
 	double fv;
-	const char *name;                     /* EXTERNAL: the name of the node */
-	const sk_attr *attrs; uint32_t nattrs;           /* EXTERNAL: its attributes */
-	const char *const *backends; uint32_t nbackends; /* EXTERNAL: the backends that run it as one kernel */
-	bool decomposable;                    /* EXTERNAL: it has a decomposition (libskein substitutes it for backends not listed) */
+	const char *name;                     /* EXTERNAL: the name of the node; a named operation: its name */
+	const sk_attr *attrs; uint32_t nattrs;           /* EXTERNAL and the named operations: the attributes */
+	bool decomposable;                    /* a named operation, or an EXTERNAL node with a decomposition (an ONNX node of an imported model): libskein
+	                                         substitutes the decomposition wherever the backend does not claim the step (sk_backend.claims) */
 } sk_step;
 
 typedef struct sk_dim_range { const char *name; int64_t min, typical, max; } sk_dim_range;
@@ -217,8 +225,11 @@ typedef struct sk_host_api {
 	bool (*onnx_translate)(const sk_program *p, const sk_onnx_job *job, sk_onnx_model *out, char *err, size_t errlen);
 	void (*onnx_model_free)(sk_onnx_model *m);
 	bool (*onnx_step_supported)(const sk_program *p, uint32_t step, char *why, size_t whylen);
-	/* graph_program() with every composite that has a decomposition replaced by it (a compiler of primitives: the iree AOT export) */
+	/* graph_program() with every named operation (and decomposable external node) replaced by its decomposition (a compiler of primitives: the iree AOT export) */
 	sk_status (*graph_program_primitives)(const sk_graph *g, sk_graph_program *out);
+	/* the claims of the ONNX writer (for sk_backend.claims of a backend that runs its models): the named operations it runs whole, or as a
+	 * fusion with the steps around them, and the external nodes that carry ONNX nodes or models */
+	bool (*onnx_claims)(const sk_program *p, uint32_t step, char *why, size_t whylen);
 } sk_host_api;
 
 /* ---- a backend ---- */
@@ -280,6 +291,13 @@ typedef struct sk_backend {
 	 * memory in use on the device) and the device's size. After a plan's first run, the placement takes what is held beyond the plan's
 	 * weights, state and activations as the backend's own memory for that program (SK_E_UNSUPPORTED: not known). */
 	sk_status (*memory_in_use)(void *state, const char *device, uint64_t *used, uint64_t *total);
+
+	/* Optional: does this backend run the step (a named operation or an EXTERNAL node) whole, as a kernel of its own or as part of a fusion
+	 * with the steps around it? Called with the program the backend will get, for each such step; must be deterministic. A named operation
+	 * that is not claimed is replaced by its decomposition before compile() (and claims are asked again on the result); an EXTERNAL node
+	 * without a decomposition that no backend claims cannot run. false: why says the reason (no kernel, attributes or dtypes out of
+	 * range, a fusion partner missing). NULL: the backend claims nothing. */
+	bool (*claims)(void *state, const sk_program *program, uint32_t step, char *why, size_t whylen);
 } sk_backend;
 
 /* The plugin entry point. Return SK_OK after registering zero or more backends via `register_backend` (the structure and the strings

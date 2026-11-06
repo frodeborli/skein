@@ -73,15 +73,17 @@ struct AttrList {
 	void key(std::string &k) const;                 /* a byte string of the attributes, for plan keys */
 };
 
-/* ---- external nodes ---- */
+/* ---- external nodes and the named operations: name, attributes, the types of the results ---- */
+
+/* the decomposition of an external node (the ONNX importer's nodes): builds the outputs from the operands with the public API */
+typedef sk_status (*sk_decompose_fn)(void *user_data, sk_context *ctx, const sk_expr *const *operands, size_t noperands,
+                                     const sk_attr *attrs, size_t nattrs, sk_expr **outputs, size_t noutputs);
 
 struct Ext {
 	std::string name, key;
 	AttrList attrs;
-	std::vector<std::string> backends;
-	std::vector<const char *> backend_ptrs;
 	std::vector<Type> outputs;
-	sk_decompose_fn decompose = nullptr;
+	sk_decompose_fn decompose = nullptr;   /* external nodes only: NULL for an opaque one; the named operations decompose in ops.cpp */
 	void *user_data = nullptr;
 	void (*free_user_data)(void *) = nullptr;
 	sk_context *ctx = nullptr;
@@ -130,7 +132,7 @@ struct sk_expr {
 	double fv = 0;
 	char *name = nullptr;            /* inputs */
 	char **dim_names = nullptr;      /* inputs: t.ndim entries, NULL for an unnamed dimension; or NULL */
-	std::shared_ptr<sk::Ext> ext;    /* EXTERNAL */
+	std::shared_ptr<sk::Ext> ext;    /* EXTERNAL and the named operations */
 	DLManagedTensorVersioned *tensor = nullptr;   /* OP_TENSOR: owned */
 	char *origin_path = nullptr; uint64_t origin_off = 0;
 	sk_context *ctx = nullptr;
@@ -152,6 +154,15 @@ bool type_of_tensor(const DLManagedTensorVersioned *t, Type *out);
 struct Operand { sk_expr *e = nullptr; int kind = 0; int64_t i = 0; double d = 0; };
 sk_expr *build(sk_context *ctx, int op, const Operand *ops, uint32_t n, const int64_t *iv, uint32_t niv, double fv, int attr_dtype);   /* NULL after fail() */
 int scalar_info(const Operand &o, int64_t *i, double *d);   /* 0 if a tensor */
+
+/* ---- the named operations (ops.cpp) ---- */
+const char *named_name(int op);
+uint32_t named_noutputs(int op);
+sk_expr *named_node(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, const sk_attr *attrs, size_t nattrs);   /* ops borrowed; NULL after fail() */
+sk_status apply_named(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, const sk_attr *attrs, size_t nattrs, sk_expr **out, size_t nout);
+bool decompose_named(sk_context *ctx, const sk_expr *x, const std::vector<sk_expr *> &ops, std::vector<sk_expr *> &outs);   /* new references */
+/* an external node made by the ONNX importer: with a decomposition (no backend list: a backend claims it) */
+sk_status external_decomposable(sk_context *ctx, const sk_external_def *def, sk_decompose_fn decompose, const sk_value *operands, size_t n, sk_expr **out, size_t nout);
 
 /* ---- backends (backend.cpp) ---- */
 

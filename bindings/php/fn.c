@@ -788,3 +788,163 @@ zend_result ps_operator_handler(uint8_t opcode, zval *result, zval *op1, zval *o
 	sk_expr_release(r);
 	return SUCCESS;
 }
+
+/* ---- the named operations ---- */
+
+static sk_attr a_float(const char *name, double v) { sk_attr a; memset(&a, 0, sizeof a); a.name = name; a.kind = SK_ATTR_FLOAT; a.u.f = v; return a; }
+
+/* sk_apply() of a named operation on the operands (NULL entries are left out: absent optional operands, which come last); one result as an
+ * Expression, several as a list */
+static void named(zval *return_value, int op, zval **zs, uint32_t nz, const sk_attr *at, size_t nat, uint32_t nout)
+{
+	ps_operand o[8];
+	sk_value v[8];
+	sk_expr *out[4] = { NULL };
+	uint32_t n = 0;
+	sk_context *ctx = ps_ctx();
+
+	for (uint32_t i = 0; i < nz; i++) {
+		if (!zs[i] || Z_TYPE_P(zs[i]) == IS_NULL) continue;
+		if (!ps_operand_from_zval(zs[i], i + 1, &o[n])) { release_ops(o, n); RETURN_THROWS(); }
+		v[n] = ps_operand_value(&o[n]);
+		n++;
+	}
+	if (sk_apply(ctx, PSG(ops)[op], v, n, at, nat, out, nout) != SK_OK) { release_ops(o, n); ps_throw(); RETURN_THROWS(); }
+	release_ops(o, n);
+	if (nout == 1) RETURN_EXPR(out[0]);
+	array_init_size(return_value, nout);
+	for (uint32_t k = 0; k < nout; k++) { add_next_index_object(return_value, ps_expr_object(out[k])); sk_expr_release(out[k]); }
+}
+
+ZEND_FUNCTION(Skein_rms_norm)
+{
+	zval *x, *w = NULL;
+	double eps = 1e-6;
+	bool offset = false, before = false;
+
+	ZEND_PARSE_PARAMETERS_START(1, 5) Z_PARAM_ZVAL(x) Z_PARAM_OPTIONAL Z_PARAM_ZVAL_OR_NULL(w) Z_PARAM_DOUBLE(eps) Z_PARAM_BOOL(offset) Z_PARAM_BOOL(before) ZEND_PARSE_PARAMETERS_END();
+	zval *zs[2] = { x, w };
+	sk_attr at[3] = { a_float("eps", eps), a_bool("offset", offset), a_bool("cast_before_scale", before) };
+	named(return_value, PS_OP_RmsNorm, zs, 2, at, 3, 1);
+}
+
+ZEND_FUNCTION(Skein_layer_norm)
+{
+	zval *x, *w = NULL, *b = NULL;
+	double eps = 1e-5;
+
+	ZEND_PARSE_PARAMETERS_START(1, 4) Z_PARAM_ZVAL(x) Z_PARAM_OPTIONAL Z_PARAM_ZVAL_OR_NULL(w) Z_PARAM_ZVAL_OR_NULL(b) Z_PARAM_DOUBLE(eps) ZEND_PARSE_PARAMETERS_END();
+	if ((!w || Z_TYPE_P(w) == IS_NULL) && b && Z_TYPE_P(b) != IS_NULL) { zend_argument_value_error(3, "needs a weight (pass ones for none)"); RETURN_THROWS(); }
+	zval *zs[3] = { x, w, b };
+	sk_attr at[1] = { a_float("eps", eps) };
+	named(return_value, PS_OP_LayerNorm, zs, 3, at, 1, 1);
+}
+
+ZEND_FUNCTION(Skein_softmax)
+{
+	zval *x;
+	zend_long axis = -1;
+
+	ZEND_PARSE_PARAMETERS_START(1, 2) Z_PARAM_ZVAL(x) Z_PARAM_OPTIONAL Z_PARAM_LONG(axis) ZEND_PARSE_PARAMETERS_END();
+	sk_attr at[1] = { a_int("axis", axis) };
+	named(return_value, PS_OP_Softmax, &x, 1, at, 1, 1);
+}
+
+ZEND_FUNCTION(Skein_silu)
+{
+	zval *x;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_ZVAL(x) ZEND_PARSE_PARAMETERS_END();
+	named(return_value, PS_OP_Silu, &x, 1, NULL, 0, 1);
+}
+
+ZEND_FUNCTION(Skein_gelu)
+{
+	zval *x;
+	bool approx = false;
+
+	ZEND_PARSE_PARAMETERS_START(1, 2) Z_PARAM_ZVAL(x) Z_PARAM_OPTIONAL Z_PARAM_BOOL(approx) ZEND_PARSE_PARAMETERS_END();
+	sk_attr at[1] = { a_bool("approximate", approx) };
+	named(return_value, PS_OP_Gelu, &x, 1, at, 1, 1);
+}
+
+ZEND_FUNCTION(Skein_softplus)
+{
+	zval *x;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_ZVAL(x) ZEND_PARSE_PARAMETERS_END();
+	named(return_value, PS_OP_Softplus, &x, 1, NULL, 0, 1);
+}
+
+ZEND_FUNCTION(Skein_rope)
+{
+	zval *x, *c, *s;
+	zend_long rd = 0;
+	bool inter = false;
+
+	ZEND_PARSE_PARAMETERS_START(3, 5) Z_PARAM_ZVAL(x) Z_PARAM_ZVAL(c) Z_PARAM_ZVAL(s) Z_PARAM_OPTIONAL Z_PARAM_LONG(rd) Z_PARAM_BOOL(inter) ZEND_PARSE_PARAMETERS_END();
+	zval *zs[3] = { x, c, s };
+	sk_attr at[2] = { a_int("rotary_dim", rd), a_bool("interleaved", inter) };
+	named(return_value, PS_OP_Rope, zs, 3, at, 2, 1);
+}
+
+ZEND_FUNCTION(Skein_attention)
+{
+	zval *q, *k, *v, *m = NULL;
+	double scale = 0;
+	bool scale_null = true;
+
+	ZEND_PARSE_PARAMETERS_START(3, 5) Z_PARAM_ZVAL(q) Z_PARAM_ZVAL(k) Z_PARAM_ZVAL(v) Z_PARAM_OPTIONAL Z_PARAM_ZVAL_OR_NULL(m) Z_PARAM_DOUBLE_OR_NULL(scale, scale_null) ZEND_PARSE_PARAMETERS_END();
+	zval *zs[4] = { q, k, v, m };
+	sk_attr at[1] = { a_float("scale", scale) };
+	named(return_value, PS_OP_Attention, zs, 4, at, scale_null ? 0 : 1, 1);
+}
+
+ZEND_FUNCTION(Skein_attention_kv)
+{
+	zval *q, *k, *v, *kc, *vc, *pos;
+	zend_long h, hk;
+	double scale = 0;
+	bool scale_null = true;
+
+	ZEND_PARSE_PARAMETERS_START(8, 9) Z_PARAM_ZVAL(q) Z_PARAM_ZVAL(k) Z_PARAM_ZVAL(v) Z_PARAM_ZVAL(kc) Z_PARAM_ZVAL(vc) Z_PARAM_ZVAL(pos) Z_PARAM_LONG(h) Z_PARAM_LONG(hk)
+		Z_PARAM_OPTIONAL Z_PARAM_DOUBLE_OR_NULL(scale, scale_null) ZEND_PARSE_PARAMETERS_END();
+	zval *zs[6] = { q, k, v, kc, vc, pos };
+	sk_attr at[3] = { a_int("heads", h), a_int("kv_heads", hk), a_float("scale", scale) };
+	named(return_value, PS_OP_AttentionKv, zs, 6, at, scale_null ? 2 : 3, 3);
+}
+
+ZEND_FUNCTION(Skein_gated_delta_rule)
+{
+	zval *q, *k, *v, *g, *b, *st;
+	double scale = 0;
+	bool scale_null = true, l2 = true;
+
+	ZEND_PARSE_PARAMETERS_START(6, 8) Z_PARAM_ZVAL(q) Z_PARAM_ZVAL(k) Z_PARAM_ZVAL(v) Z_PARAM_ZVAL(g) Z_PARAM_ZVAL(b) Z_PARAM_ZVAL(st)
+		Z_PARAM_OPTIONAL Z_PARAM_DOUBLE_OR_NULL(scale, scale_null) Z_PARAM_BOOL(l2) ZEND_PARSE_PARAMETERS_END();
+	zval *zs[6] = { q, k, v, g, b, st };
+	sk_attr at[2] = { a_bool("l2", l2), a_float("scale", scale) };
+	named(return_value, PS_OP_GatedDeltaRule, zs, 6, at, scale_null ? 1 : 2, 2);
+}
+
+ZEND_FUNCTION(Skein_causal_conv1d)
+{
+	zval *x, *st, *w;
+	bool silu = false;
+
+	ZEND_PARSE_PARAMETERS_START(3, 4) Z_PARAM_ZVAL(x) Z_PARAM_ZVAL(st) Z_PARAM_ZVAL(w) Z_PARAM_OPTIONAL Z_PARAM_BOOL(silu) ZEND_PARSE_PARAMETERS_END();
+	zval *zs[3] = { x, st, w };
+	sk_attr at[1] = { a_bool("silu", silu) };
+	named(return_value, PS_OP_CausalConv1d, zs, 3, at, 1, 2);
+}
+
+ZEND_FUNCTION(Skein_matmul_nbits)
+{
+	zval *x, *b, *s, *z;
+	zend_long n, k, bs = 32;
+
+	ZEND_PARSE_PARAMETERS_START(6, 7) Z_PARAM_ZVAL(x) Z_PARAM_ZVAL(b) Z_PARAM_ZVAL(s) Z_PARAM_ZVAL_OR_NULL(z) Z_PARAM_LONG(n) Z_PARAM_LONG(k) Z_PARAM_OPTIONAL Z_PARAM_LONG(bs) ZEND_PARSE_PARAMETERS_END();
+	zval *zs[4] = { x, b, s, z };
+	sk_attr at[3] = { a_int("N", n), a_int("K", k), a_int("block_size", bs) };
+	named(return_value, PS_OP_MatmulNbits, zs, 4, at, 3, 1);
+}

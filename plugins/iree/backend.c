@@ -427,7 +427,7 @@ static bool build_segments(plan *pl)
 			cur = -1;
 			continue;
 		}
-		if (s->op == SKOP_EXTERNAL_OUTPUT) { seg_of[i] = seg_of[s->operands[0]]; continue; }
+		if (s->op == SKOP_RESULT) { seg_of[i] = seg_of[s->operands[0]]; continue; }
 		if (cur < 0) {
 			pl->segs = erealloc(pl->segs, (pl->nseg + 1) * sizeof(seg));
 			memset(&pl->segs[pl->nseg], 0, sizeof(seg));
@@ -444,14 +444,14 @@ static bool build_segments(plan *pl)
 		const sk_step *s = &p->steps[i];
 
 		if (seg_of[i] < 0 || s->kind != SK_STEP_OP) continue;
-		if (s->op == SKOP_EXTERNAL_OUTPUT) continue;
+		if (s->op == SKOP_RESULT) continue;
 		for (uint32_t j = 0; j < s->noperands; j++) {
 			int32_t o = s->operands[j];
 
 			if (seg_of[o] < 0) continue;
 			if (pl->last_use[o] < seg_of[i]) pl->last_use[o] = seg_of[i];
-			if (seg_of[o] != seg_of[i] || p->steps[o].op == SKOP_EXTERNAL_OUTPUT) {
-				if (p->steps[o].op == SKOP_EXTERNAL_OUTPUT) { seg *os = &pl->segs[seg_of[o]]; seg_add_slot(&os->outs, &os->nouts, o); }
+			if (seg_of[o] != seg_of[i] || p->steps[o].op == SKOP_RESULT) {
+				if (p->steps[o].op == SKOP_RESULT) { seg *os = &pl->segs[seg_of[o]]; seg_add_slot(&os->outs, &os->nouts, o); }
 				else { seg *os = &pl->segs[seg_of[o]]; seg_add_slot(&os->outs, &os->nouts, o); }
 			}
 		}
@@ -1130,7 +1130,7 @@ static bool bi_supports(void *state, const sk_program *p, char *why, size_t whyl
 			snprintf(why, whylen, "'%s' is an opaque external node: only the backend that names it can run it", s->name ? s->name : "external");
 			return false;
 		}
-		if (s->kind == SK_STEP_OP && s->op == SKOP_EXTERNAL_OUTPUT) continue;
+		if (s->kind == SK_STEP_OP && s->op == SKOP_RESULT) continue;
 		if (!hlo_step_supported(p, i, why, whylen)) return false;
 	}
 	return true;
@@ -1237,6 +1237,17 @@ static sk_status bi_transfer(void *state, const DLManagedTensorVersioned *src, c
 static sk_status bi_copy(void *state, DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src) { (void)state; return ir_copy(dst, src); }
 static void bi_shutdown(void *state) { (void)state; ir_shutdown(); }
 
+/* IREE compiles primitives: it claims no named operation (libskein gives it their decompositions), only the nodes of its own compiled modules */
+static bool bi_claims(void *state, const sk_program *p, uint32_t step, char *why, size_t whylen)
+{
+	ir_module *m;
+
+	(void)state;
+	if ((m = ir_module_of_step(&p->steps[step]))) { ir_module_release(m); return true; }
+	if (why && whylen) snprintf(why, whylen, "IREE compiles the decomposition");
+	return false;
+}
+
 sk_status ir_register(sk_register_backend_fn reg)
 {
 	sk_backend b;
@@ -1259,6 +1270,7 @@ sk_status ir_register(sk_register_backend_fn reg)
 	b.transfer = bi_transfer;
 	b.copy = bi_copy;
 	b.shutdown = bi_shutdown;
+	b.claims = bi_claims;
 	return reg(&b);
 }
 

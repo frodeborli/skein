@@ -1,5 +1,5 @@
 --TEST--
-External nodes: opaque nodes with several outputs that compose with primitives, run by the backend they name
+External nodes: opaque nodes with several outputs that compose with primitives, run by the backend that claims them
 --SKIPIF--
 <?php if (!extension_loaded('skein_test')) die('skip needs the skein_test extension'); ?>
 --FILE--
@@ -19,7 +19,7 @@ echo implode(',', array_keys($g->inputs)), "\n";
 // the reference backend cannot run it
 echo E(fn() => $a->compute(['x' => T(DType::Float64, [2], [1, 2]), 'w' => T(DType::Float64, [2], [3, 4])])), "\n";
 echo E(fn() => $g->withBackend('reference')->compute(['x' => T(DType::Float64, [2], [1, 2]), 'w' => T(DType::Float64, [2], [3, 4])])), "\n";
-// the backend the node names runs it, all outputs of the node in one run
+// the backend that claims the node runs it, all outputs of the node in one run
 $in = ['x' => T(DType::Float64, [2], [1, 2]), 'w' => T(DType::Float64, [2], [3, 4])];
 [$y, $z] = $g->withBackend('test')->compute($in);
 echo count(bgt_stats()) > 0 ? 'ran' : '', ' steps=', bgt_stats()['nsteps'], ' ninputs=', bgt_stats()['ninputs'], "\n";
@@ -39,13 +39,13 @@ unset($a, $b, $a2, $e2, $g, $g2, $y, $z);
 gc_collect_cycles();
 echo 'payloads freed: ', bgt_payloads_freed() >= 1 ? 'yes' : bgt_payloads_freed(), "\n";
 --EXPECT--
-ExternalOutput Float64[3] {"index":0} 1 one node External {"name":"bgt-model","backends":["test"],"composite":false}2
+Result Float64[3] {"index":0} 1 one node External {"name":"bgt-model","decomposable":false}2
 x,w
 Float64[4.0,2.0,0.0]
-ValueError: Backend 'reference' cannot run this graph: it contains 'bgt-model', an external node that only the backends it names can run
+ValueError: Backend 'reference' cannot run this graph: it contains 'bgt-model', an external node that only a backend that claims it can run
 ran steps=8 ninputs=2
 x ["Float64","Float64"] nparams=1
-ExternalOutput External original intact
+Result External original intact
 compiles +1
 TypeError: An operand of 'bgt-model' must be a Tensor or an Expression
 payloads freed: yes

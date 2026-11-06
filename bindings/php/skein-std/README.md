@@ -22,8 +22,8 @@ foreach ($gen->generate($tok->encode($prompt), 100, ['temperature' => 0.7, 'top_
 
 | | |
 |---|---|
-| `src/functions.php` | composites: `rms_norm`, `layer_norm`, `silu`, `gelu`, `softplus`, `l2_normalize`, `softmax`, `log_softmax`, `argmax`, `mean`, `abs`, `min`, `rsqrt`, `repeat_interleave`, `rope_inv_freq` / `rope_cos_sin` / `apply_rope` (full and partial), `attention` (grouped-query, masked), `cache_set`, `iota`, `tril_mask` |
-| `src/quantized.php` | `matmul_nbits()` (a named composite: fused MatMulNBits on onnxruntime, dequantise-and-multiply elsewhere), `dequantize_nbits()`, `repack_zero_points()` |
+| `src/functions.php` | building blocks over the primitives and the named operations of the extension (`rms_norm`, `layer_norm`, `silu`, `gelu`, `softplus`, `softmax`, `rope`, `attention`, `attention_kv`, `gated_delta_rule`, `causal_conv1d`, `matmul_nbits` are its functions): `l2_normalize`, `softmax`, `log_softmax`, `argmax`, `mean`, `abs`, `min`, `rsqrt`, `repeat_interleave`, `rope_inv_freq` / `rope_cos_sin` (the tables of `rope()`), `add_rms_norm`, `cache_set`, `cache_set_chunk`, `iota`, `tril_mask` |
+| `src/quantized.php` | the loaders of 4-bit weights for `matmul_nbits()` (a named operation: MatMulNBits on onnxruntime, dequantise-and-multiply elsewhere), `dequantize_nbits()`, `repack_zero_points()` |
 | `Skein\safetensors\` | `open()` (a `Weights` object: mapped read-only tensors, sharded index, metadata, single rows, converted copies), `load()` (a Graph with outputs and no inputs), `save()` |
 | `Skein\tokenizers\` | `load()`: byte-level BPE from `tokenizer.json` (regex Split, Digits, ByteLevel, NFC/NFD/NFKC/NFKD/Lowercase, added tokens, template post-processing); checked against Hugging Face `tokenizers` on 2 corpora |
 | `Skein\models\` | `llama()` (Llama, SmolLM2, Mistral, Qwen2/3 ...), `qwen3_5()` (hybrid gated delta-rule + gated GQA), `load($dir)` (dispatch on `model_type`), `Quantized` (compressed-tensors int4), `Generator` (state, `computeInto`, CUDA graphs, ping-pong state), `Sampler` |

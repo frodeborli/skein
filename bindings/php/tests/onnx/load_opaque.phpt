@@ -54,7 +54,7 @@ Float32[[2581.5146484375,1.0,1.0],[1.0,13.270824432373047,19.37740135192871]]
 Float32[15.712263107299805,11.099350929260254]
 0 Float32[7.856131553649902,5.549675464630127]
 Float32[7.856131553649902,5.549675464630127]
-ValueError: Backend 'reference' cannot run this graph: it contains 'DIR/models/A.onnx', an external node that only the backends it names can run
+ValueError: Backend 'reference' cannot run this graph: it contains 'DIR/models/A.onnx', an external node that only a backend that claims it can run
 Float32[7.856131553649902,5.549675464630127]
 emb,ids,scale
 ids Float32[[22.5,23.0,23.5,24.0,24.5],[0.0,0.5,1.0,1.5,2.0],[10.0,10.5,11.0,11.5,12.0]]

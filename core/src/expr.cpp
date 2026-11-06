@@ -327,6 +327,12 @@ sk_status apply(Args &A, int op, sk_expr **out, size_t nout)
 	};
 
 	if (nout < 1) return fail(SK_E_INVALID_ARGUMENT, "%s(): no room for the result", fn);
+	if (SKOP_IS_NAMED(op)) {
+		std::vector<sk_expr *> es;
+		if (!tensors_only(0)) return last_status();
+		for (uint32_t i = 0; i < n; i++) es.push_back(ops[i].e);
+		return apply_named(A.ctx, op, es.data(), n, A.attrs, A.nattrs, out, nout);
+	}
 	switch (op) {
 	case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_RECIPROCAL: case SKOP_COS: case SKOP_TANH:
 	case SKOP_ERF: case SKOP_SIGMOID: case SKOP_CONTIGUOUS: case SKOP_SHAPE_OF:
@@ -625,7 +631,7 @@ sk_status apply(Args &A, int op, sk_expr **out, size_t nout)
 	}
 	default:
 		return fail(SK_E_INVALID_ARGUMENT, "Operation '%s' cannot be applied with sk_apply()%s", fn,
-			op == SKOP_INPUT ? ": use sk_input()" : op == OP_TENSOR ? ": use sk_constant()" : op == SKOP_EXTERNAL || op == SKOP_EXTERNAL_OUTPUT ? ": use sk_external()" : "");
+			op == SKOP_INPUT ? ": use sk_input()" : op == OP_TENSOR ? ": use sk_constant()" : op == SKOP_EXTERNAL ? ": use sk_external()" : "");
 	}
 	if (!r) return last_status();
 	out[0] = r;
@@ -724,7 +730,7 @@ SK_API sk_status sk_constant_file(sk_context *ctx, DLManagedTensorVersioned *ten
 	return st;
 }
 
-SK_API sk_status sk_external(sk_context *ctx, const sk_external_def *def, const sk_value *operands, size_t n, sk_expr **out, size_t nout)
+static sk_status make_external(sk_context *ctx, const sk_external_def *def, sk_decompose_fn decompose, const sk_value *operands, size_t n, sk_expr **out, size_t nout)
 {
 	std::vector<sk_expr *> ops;
 	std::shared_ptr<Ext> ext;
@@ -748,8 +754,6 @@ SK_API sk_status sk_external(sk_context *ctx, const sk_external_def *def, const 
 	ext->name = def->name;
 	ext->key = def->key ? def->key : def->name;
 	ext->attrs.copy_from(def->attrs, def->nattrs);
-	for (size_t i = 0; i < def->nbackends; i++) ext->backends.push_back(def->backends[i]);
-	for (auto &b : ext->backends) ext->backend_ptrs.push_back(b.c_str());
 	for (size_t k = 0; k < def->noutputs; k++) {
 		Type o;
 		o.dtype = def->output_dtypes ? def->output_dtypes[k] : -1;
@@ -758,7 +762,7 @@ SK_API sk_status sk_external(sk_context *ctx, const sk_external_def *def, const 
 		for (int i = 0; i < o.ndim; i++) o.dims[i] = def->output_dims && def->output_dims[k] && def->output_dims[k][i] >= 0 ? def->output_dims[k][i] : -1;
 		ext->outputs.push_back(o);
 	}
-	ext->decompose = def->decompose;
+	ext->decompose = decompose;
 	ext->user_data = def->user_data;
 	ext->free_user_data = def->free_user_data;
 	ext->ctx = ctx;
@@ -767,10 +771,15 @@ SK_API sk_status sk_external(sk_context *ctx, const sk_external_def *def, const 
 	for (size_t k = 0; k < def->noutputs; k++) {
 		int64_t iv = (int64_t)k;
 		sk_expr *in[1] = { retain(node) };
-		out[k] = expr_new(ctx, SKOP_EXTERNAL_OUTPUT, ext->outputs[k], in, 1, &iv, 1, 0);
+		out[k] = expr_new(ctx, SKOP_RESULT, ext->outputs[k], in, 1, &iv, 1, 0);
 	}
 	release(node);
 	return SK_OK;
+}
+
+SK_API sk_status sk_external(sk_context *ctx, const sk_external_def *def, const sk_value *operands, size_t n, sk_expr **out, size_t nout)
+{
+	return make_external(ctx, def, nullptr, operands, n, out, nout);
 }
 
 SK_API void sk_expr_retain(sk_expr *e) { if (e) retain(e); }
@@ -793,6 +802,11 @@ SK_API sk_status sk_expr_dim(const sk_expr *e, int32_t axis, sk_expr **out)
 	return SK_OK;
 }
 
+}
+
+sk_status sk::external_decomposable(sk_context *ctx, const sk_external_def *def, sk_decompose_fn decompose, const sk_value *operands, size_t n, sk_expr **out, size_t nout)
+{
+	return make_external(ctx, def, decompose, operands, n, out, nout);
 }
 
 /* ---- introspection ---- */
@@ -900,8 +914,8 @@ AttrList *make_attrs(const sk_expr *x)
 		else if (iv[1] == 1) add_int(*l, "value", iv[0]);
 		else add_float(*l, "value", x->fv);
 		break;
-	case SKOP_EXTERNAL: for (const sk_attr &a : x->ext->attrs.v) l->add(a); break;
-	case SKOP_EXTERNAL_OUTPUT: add_int(*l, "index", iv[0]); break;
+	case SKOP_RESULT: add_int(*l, "index", iv[0]); break;
+	default: if (x->ext) for (const sk_attr &a : x->ext->attrs.v) l->add(a); break;   /* external nodes and the named operations */
 	}
 	return l;
 }
@@ -914,10 +928,9 @@ size_t attr_count(const sk_expr *x)
 	case SKOP_PAD: case SKOP_FULL: return 2;
 	case SKOP_SUM: case SKOP_MAX: case SKOP_PROD: return x->iv[1] ? 1 : 2;
 	case SKOP_RESHAPE: case SKOP_BROADCAST_TO: case SKOP_PERMUTE_DIMS: case SKOP_FLIP: case SKOP_UPDATE_SLICE: case SKOP_TAKE: case SKOP_DIM:
-	case SKOP_SCATTER_ADD: case SKOP_CONCAT: case SKOP_CAST: case SKOP_CONSTANT: case SKOP_EXTERNAL_OUTPUT: return 1;
-	case SKOP_EXTERNAL: return x->ext->attrs.v.size();
+	case SKOP_SCATTER_ADD: case SKOP_CONCAT: case SKOP_CAST: case SKOP_CONSTANT: case SKOP_RESULT: return 1;
 	}
-	return 0;
+	return x->ext ? x->ext->attrs.v.size() : 0;
 }
 
 /* built on first use; two threads may race to build it: one wins, the other's copy is dropped */
@@ -960,11 +973,7 @@ SK_API sk_status sk_expr_get_info(const sk_expr *e, sk_expr_info *out)
 	out->nattrs = attr_count(x);
 	out->effect = SK_EFFECT_PURE;
 	out->structural_hash = 0;
-	if (x->ext) {
-		out->backends = x->ext->backend_ptrs.data();
-		out->nbackends = x->ext->backend_ptrs.size();
-		out->decomposable = x->ext->decompose != nullptr;
-	}
+	out->decomposable = SKOP_IS_NAMED(x->op) || (x->ext && x->ext->decompose);
 	out->tensor = x->tensor;
 	return SK_OK;
 }

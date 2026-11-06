@@ -658,7 +658,7 @@ OrtSession *bo_session_create_ext(const bo_session_opts *o, const void *model_da
 		if (dd) closedir(dd);
 	}
 	if (!bo_check(bo_api->CreateSessionOptions(&so))) return NULL;
-	if (!bo_add_ops(so)) goto fail;   /* skein.* operators (custom kernels of named composites) */
+	if (!bo_add_ops(so)) goto fail;   /* skein.* operators (kernels of named operations and fusions) */
 	if (threads < 0) threads = node_cores();
 	if (threads > 0) {
 		if (!bo_check(bo_api->SetIntraOpNumThreads(so, threads)) || !bo_check(bo_api->SetInterOpNumThreads(so, 1))) goto fail;

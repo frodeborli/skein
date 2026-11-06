@@ -1,0 +1,551 @@
+/* The named operations: operations beyond the primitives that libskein knows by name (SKOP_FIRST_NAMED ..). Each one exists because a
+ * compiler could not derive its fast kernel from the primitives (attention with an online softmax, the chunked gated delta rule) or
+ * because it is a common named concept across model families (rms_norm, layer_norm, softmax, silu, gelu, softplus, rope). Each one is
+ * DEFINED by its decomposition into primitives here: the reference backend runs it, and every backend that does not claim the operation
+ * (sk_backend.claims) gets it substituted. A backend's kernel must agree with the decomposition within the operation's numerical
+ * contract (context.cpp). Fusions (a SwiGLU of two quantised products, an add before a norm) are not operations: a backend finds them
+ * in the program. */
+#include "graph.h"
+#include "build.h"
+#include <cmath>
+
+namespace sk {
+
+namespace {
+
+using namespace bld;
+
+/* ---- attributes ---- */
+
+struct NAttr { const char *name; sk_attr_kind kind; double def; bool required; };
+struct NOp {
+	const char *name;
+	uint32_t min_ops, max_ops;
+	uint32_t nout;
+	std::vector<NAttr> attrs;
+};
+
+const double AUTO = NAN;   /* a default computed from the operands (the scale of attention: 1 / sqrt(D)) */
+
+const NOp &nop(int op)
+{
+	static const NOp t[SKOP_COUNT - SKOP_FIRST_NAMED] = {
+		{ "rms_norm", 1, 2, 1, { { "eps", SK_ATTR_FLOAT, 1e-6, false }, { "offset", SK_ATTR_BOOL, 0, false }, { "cast_before_scale", SK_ATTR_BOOL, 0, false } } },
+		{ "layer_norm", 1, 3, 1, { { "eps", SK_ATTR_FLOAT, 1e-5, false } } },
+		{ "softmax", 1, 1, 1, { { "axis", SK_ATTR_INT, -1, false } } },
+		{ "silu", 1, 1, 1, {} },
+		{ "gelu", 1, 1, 1, { { "approximate", SK_ATTR_BOOL, 0, false } } },
+		{ "softplus", 1, 1, 1, {} },
+		{ "rope", 3, 3, 1, { { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false } } },
+		{ "attention", 3, 4, 1, { { "scale", SK_ATTR_FLOAT, AUTO, false } } },
+		{ "attention_kv", 6, 6, 3, { { "heads", SK_ATTR_INT, 0, true }, { "kv_heads", SK_ATTR_INT, 0, true }, { "scale", SK_ATTR_FLOAT, AUTO, false } } },
+		{ "gated_delta_rule", 6, 6, 2, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "l2", SK_ATTR_BOOL, 1, false } } },
+		{ "causal_conv1d", 3, 3, 2, { { "silu", SK_ATTR_BOOL, 0, false } } },
+		{ "matmul_nbits", 3, 4, 1, { { "N", SK_ATTR_INT, 0, true }, { "K", SK_ATTR_INT, 0, true }, { "bits", SK_ATTR_INT, 4, false }, { "block_size", SK_ATTR_INT, 32, false } } },
+	};
+	return t[op - SKOP_FIRST_NAMED];
+}
+
+const sk_attr *find_attr(const sk_attr *a, size_t n, const char *name)
+{
+	for (size_t i = 0; i < n; i++) if (a[i].name && !strcmp(a[i].name, name)) return &a[i];
+	return nullptr;
+}
+
+/* the attributes in schema order, every one present (defaults filled in; AUTO ones as NaN until the operands say) */
+bool normalise(int op, const sk_attr *in, size_t n, AttrList &out)
+{
+	const NOp &d = nop(op);
+
+	for (size_t i = 0; i < n; i++) {
+		bool known = false;
+		for (const NAttr &a : d.attrs) if (in[i].name && !strcmp(in[i].name, a.name)) known = true;
+		if (!known) { fail(SK_E_INVALID_ARGUMENT, "%s(): unknown attribute '%s'", d.name, in[i].name ? in[i].name : "(null)"); return false; }
+	}
+	for (const NAttr &a : d.attrs) {
+		const sk_attr *g = find_attr(in, n, a.name);
+		sk_attr r{};
+
+		r.name = a.name;
+		r.kind = a.kind;
+		if (!g) {
+			if (a.required) { fail(SK_E_INVALID_ARGUMENT, "%s(): the attribute '%s' is required", d.name, a.name); return false; }
+			if (a.kind == SK_ATTR_FLOAT) r.u.f = a.def; else if (a.kind == SK_ATTR_BOOL) r.u.b = a.def != 0; else r.u.i = (int64_t)a.def;
+		} else if (a.kind == SK_ATTR_FLOAT) {
+			if (g->kind == SK_ATTR_FLOAT) r.u.f = g->u.f;
+			else if (g->kind == SK_ATTR_INT) r.u.f = (double)g->u.i;
+			else { fail(SK_E_INVALID_ARGUMENT, "%s(): the attribute '%s' must be a number", d.name, a.name); return false; }
+		} else {
+			int64_t v;
+			if (g->kind == SK_ATTR_INT) v = g->u.i;
+			else if (g->kind == SK_ATTR_BOOL) v = g->u.b;
+			else if (g->kind == SK_ATTR_FLOAT && g->u.f == std::floor(g->u.f) && std::fabs(g->u.f) < 9e15) v = (int64_t)g->u.f;
+			else { fail(SK_E_INVALID_ARGUMENT, "%s(): the attribute '%s' must be an %s", d.name, a.name, a.kind == SK_ATTR_BOOL ? "bool" : "int"); return false; }
+			if (a.kind == SK_ATTR_BOOL) r.u.b = v != 0; else r.u.i = v;
+		}
+		out.add(r);
+	}
+	return true;
+}
+
+double attr_f(const AttrList &a, const char *n) { const sk_attr *x = a.find(n); return x ? x->u.f : 0; }
+int64_t attr_i(const AttrList &a, const char *n) { const sk_attr *x = a.find(n); return !x ? 0 : x->kind == SK_ATTR_BOOL ? x->u.b : x->u.i; }
+void set_f(AttrList &a, const char *n, double v) { for (sk_attr &x : a.v) if (!strcmp(x.name, n)) x.u.f = v; }
+
+/* ---- inference: the types of the results ---- */
+
+bool is_floatish(int dt) { return dt < 0 || is_float(dt); }
+
+Type like(const Type &t, int dtype, std::initializer_list<int64_t> dims)
+{
+	Type r;
+	r.dtype = dtype;
+	r.ndim = (int)dims.size();
+	int i = 0;
+	for (int64_t d : dims) r.dims[i++] = d < 0 ? -1 : d;
+	(void)t;
+	return r;
+}
+
+int64_t dim(const sk_expr *x, int a) { return x->t.ndim > a && a >= 0 ? x->t.dims[a] : -1; }
+
+bool rank(const NOp &d, const sk_expr *x, int n, const char *what)
+{
+	if (x->t.ndim >= 0 && x->t.ndim != n) { fail(SK_E_VALUE, "%s(): %s must have %d dimensions, not %d", d.name, what, n, x->t.ndim); return false; }
+	return true;
+}
+
+bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vector<Type> &outs)
+{
+	const NOp &d = nop(op);
+	sk_expr *x = in[0];
+
+	if (n < d.min_ops || n > d.max_ops) {
+		if (d.min_ops == d.max_ops) fail(SK_E_INVALID_ARGUMENT, "%s() takes %u operands, %u given", d.name, d.min_ops, n);
+		else fail(SK_E_INVALID_ARGUMENT, "%s() takes %u to %u operands, %u given", d.name, d.min_ops, d.max_ops, n);
+		return false;
+	}
+	switch (op) {
+	case SKOP_RMS_NORM: case SKOP_LAYER_NORM: case SKOP_SOFTMAX: case SKOP_SILU: case SKOP_GELU: case SKOP_SOFTPLUS:
+		if (!is_floatish(x->t.dtype)) { fail(SK_E_TYPE, "%s(): x must be of a floating point dtype, not %s", d.name, dtname(x->t.dtype)); return false; }
+		if (op == SKOP_SOFTMAX && x->t.ndim >= 0) {
+			int64_t ax = attr_i(at, "axis");
+			if (ax < -x->t.ndim || ax >= x->t.ndim) { fail(SK_E_VALUE, "softmax(): axis %" PRId64 " is out of bounds for %d dimensions", ax, x->t.ndim); return false; }
+		}
+		outs.push_back(x->t);
+		return true;
+	case SKOP_ROPE: {
+		int64_t rd = attr_i(at, "rotary_dim"), last = dim(x, x->t.ndim - 1);
+		if (!is_floatish(x->t.dtype)) { fail(SK_E_TYPE, "rope(): x must be of a floating point dtype"); return false; }
+		if (x->t.ndim == 0) { fail(SK_E_VALUE, "rope(): x needs a feature axis"); return false; }
+		if (rd < 0 || rd % 2 || (last >= 0 && rd > last)) { fail(SK_E_VALUE, "rope(): rotary_dim %" PRId64 " must be even and at most the last dimension", rd); return false; }
+		if (last >= 0 && rd == 0 && last % 2) { fail(SK_E_VALUE, "rope(): the last dimension must be even"); return false; }
+		outs.push_back(x->t);
+		return true;
+	}
+	case SKOP_ATTENTION: {
+		if (!rank(d, in[0], 4, "q") || !rank(d, in[1], 4, "k") || !rank(d, in[2], 4, "v")) return false;
+		int64_t hq = dim(in[0], 1), hk = dim(in[1], 1);
+		if (hq > 0 && hk > 0 && hq % hk) { fail(SK_E_VALUE, "attention(): %" PRId64 " query heads are not a multiple of %" PRId64 " key heads", hq, hk); return false; }
+		if (n == 4 && in[3]->t.dtype >= 0 && in[3]->t.dtype != SK_BOOL) { fail(SK_E_TYPE, "attention(): the mask must be Bool"); return false; }
+		if (std::isnan(attr_f(at, "scale")) && dim(in[0], 3) > 0) set_f(at, "scale", 1.0 / std::sqrt((double)dim(in[0], 3)));
+		outs.push_back(like(x->t, x->t.dtype, { dim(in[0], 0), hq, dim(in[0], 2), dim(in[2], 3) }));
+		return true;
+	}
+	case SKOP_ATTENTION_KV: {
+		int64_t h = attr_i(at, "heads"), hk = attr_i(at, "kv_heads"), hd = dim(in[0], 2);
+		if (!rank(d, in[0], 3, "q") || !rank(d, in[3], 4, "the key cache") || !rank(d, in[4], 4, "the value cache")) return false;
+		if (h < 1 || hk < 1 || h % hk) { fail(SK_E_VALUE, "attention_kv(): heads %" PRId64 " must be a positive multiple of kv_heads %" PRId64, h, hk); return false; }
+		if (hd >= 0 && hd % h) { fail(SK_E_VALUE, "attention_kv(): the last dimension of q (%" PRId64 ") is not a multiple of %" PRId64 " heads", hd, h); return false; }
+		if (std::isnan(attr_f(at, "scale")) && hd > 0) set_f(at, "scale", 1.0 / std::sqrt((double)(hd / h)));
+		outs.push_back(x->t);
+		outs.push_back(in[3]->t);
+		outs.push_back(in[4]->t);
+		return true;
+	}
+	case SKOP_GATED_DELTA_RULE: {
+		if (!rank(d, in[0], 4, "q") || !rank(d, in[1], 4, "k") || !rank(d, in[2], 4, "v") || !rank(d, in[3], 3, "g") || !rank(d, in[4], 3, "beta") || !rank(d, in[5], 4, "the state")) return false;
+		int64_t hk = dim(in[0], 2), hv = dim(in[2], 2), dk = dim(in[0], 3);
+		if (hk > 0 && hv > 0 && hv % hk) { fail(SK_E_VALUE, "gated_delta_rule(): %" PRId64 " value heads are not a multiple of %" PRId64 " key heads", hv, hk); return false; }
+		if (std::isnan(attr_f(at, "scale")) && dk > 0) set_f(at, "scale", 1.0 / std::sqrt((double)dk));
+		outs.push_back(like(x->t, SK_FLOAT32, { dim(in[2], 0), dim(in[2], 1), hv, dim(in[2], 3) }));
+		Type s = in[5]->t; s.dtype = SK_FLOAT32;
+		outs.push_back(s);
+		return true;
+	}
+	case SKOP_CAUSAL_CONV1D: {
+		if (!rank(d, in[0], 3, "x") || !rank(d, in[1], 3, "the state") || !rank(d, in[2], 2, "the taps")) return false;
+		int64_t k = dim(in[2], 1), s = dim(in[1], 2);
+		if (k > 0 && s >= 0 && s != k - 1) { fail(SK_E_VALUE, "causal_conv1d(): the state holds %" PRId64 " inputs, the taps need %" PRId64, s, k - 1); return false; }
+		outs.push_back(x->t);
+		Type st = in[1]->t;
+		st.dtype = x->t.dtype;
+		outs.push_back(st);
+		return true;
+	}
+	case SKOP_MATMUL_NBITS: {
+		int64_t nn = attr_i(at, "N"), kk = attr_i(at, "K"), bs = attr_i(at, "block_size"), bits = attr_i(at, "bits");
+		if (bits != 4) { fail(SK_E_VALUE, "matmul_nbits(): only 4 bits"); return false; }
+		if (nn < 1 || kk < 1 || bs < 2 || kk % bs) { fail(SK_E_VALUE, "matmul_nbits(): K (%" PRId64 ") must be a multiple of block_size (%" PRId64 ")", kk, bs); return false; }
+		if (in[1]->t.dtype >= 0 && in[1]->t.dtype != SK_UINT4) { fail(SK_E_TYPE, "matmul_nbits(): the weight must be UInt4"); return false; }
+		if (n == 4 && in[3]->t.dtype >= 0 && in[3]->t.dtype != SK_UINT4) { fail(SK_E_TYPE, "matmul_nbits(): the zero points must be UInt4"); return false; }
+		if (x->t.ndim == 0) { fail(SK_E_VALUE, "matmul_nbits(): x needs a feature axis"); return false; }
+		if (dim(x, x->t.ndim - 1) >= 0 && dim(x, x->t.ndim - 1) != kk) { fail(SK_E_VALUE, "matmul_nbits(): x has %" PRId64 " features, K is %" PRId64, dim(x, x->t.ndim - 1), kk); return false; }
+		Type t = x->t;
+		if (t.ndim > 0) t.dims[t.ndim - 1] = nn;
+		outs.push_back(t);
+		return true;
+	}
+	}
+	fail(SK_E_INTERNAL, "not a named operation: %d", op);
+	return false;
+}
+
+/* ---- decompositions ---- */
+
+struct Dec : Builder {
+	using Builder::Builder;
+
+	Ref mean_last(const Ref &x)
+	{
+		int nd = ndim(x);
+		Item n = dim(x, nd - 1);
+		return div(sum1(x, nd - 1, true), n.is_int ? Opd(n.v) : Opd(mul(1, n.e)));
+	}
+	Ref rsqrt(const Opd &x) { return un("reciprocal", Ref(un("sqrt", x))); }
+	Ref silu(const Ref &x) { return apply("silu", { x }); }
+	Ref sigmoid(const Ref &x) { return un("sigmoid", x); }
+	Ref ex(const Opd &x) { return un("exp", x); }
+	Ref neg(const Opd &x) { return un("neg", x); }
+	std::vector<Range> all(int n) { return std::vector<Range>((size_t)n); }
+	Range rng(const bld::Bound &a, const bld::Bound &b) { Range r; r.start = a; r.stop = b; return r; }
+	/* reshape(arange(0, n), [1 .. n at axis .. 1]) */
+	Ref iota(int nd, int axis, const Item &n)
+	{
+		Items s((size_t)nd, Item(1));
+		s[(size_t)axis] = n;
+		return reshape(arange(0, n.opd(), 1, SK_INT64), s);
+	}
+	Ref l2(const Ref &x) { return mul(x, rsqrt(add(sum1(mul(x, x), ndim(x) - 1, true), 1e-6))); }
+	Ref repeat_interleave(const Ref &x, int64_t times, int ax)
+	{
+		if (times == 1) return x;
+		Items s = dims(x), before(s.begin(), s.begin() + ax + 1), after(s.begin() + ax + 1, s.end()), target, joined(s.begin(), s.begin() + ax);
+		Items ex1 = before;
+		ex1.push_back(Item(1));
+		ex1.insert(ex1.end(), after.begin(), after.end());
+		target = before;
+		target.push_back(Item(times));
+		target.insert(target.end(), after.begin(), after.end());
+		if (!s[(size_t)ax].is_int) raise(SK_E_VALUE, "repeat_interleave() needs a known dimension");
+		joined.push_back(Item(s[(size_t)ax].v * times));
+		joined.insert(joined.end(), after.begin(), after.end());
+		return reshape(broadcast_to(reshape(x, ex1), target), joined);
+	}
+	int64_t known(const Item &i, const char *what) { if (!i.is_int) raise(SK_E_VALUE, "%s must be known when the graph is built", what); return i.v; }
+};
+
+Ref rms_norm(Dec &b, const Ref &x, const Ref *w, double eps, bool offset, bool before)
+{
+	int in = dtype(x);
+	Ref h = in == SK_FLOAT32 ? x : b.cast(x, SK_FLOAT32);
+
+	h = b.mul(h, b.rsqrt(b.add(b.mean_last(b.mul(h, h)), eps)));
+	if (before && in >= 0 && in != SK_FLOAT32) h = b.cast(h, in);
+	if (w) {
+		int hd = dtype(h);
+		Ref wv = dtype(*w) == hd ? *w : b.cast(*w, hd >= 0 ? hd : SK_FLOAT32);
+		h = b.mul(h, offset ? b.add(wv, 1.0) : wv);
+	}
+	return in >= 0 && dtype(h) != in ? b.cast(h, in) : h;
+}
+
+int compute_of(int in) { return in == SK_FLOAT64 ? SK_FLOAT64 : SK_FLOAT32; }
+
+Ref softmax(Dec &b, const Ref &x, int64_t axis)
+{
+	int in = dtype(x), c = compute_of(in), nd = ndim(x);
+	Ref h = in == c ? x : b.cast(x, c);
+	if (axis < 0) axis += nd;
+	Ref e = b.ex(b.sub(h, b.max1(h, axis, true)));
+	Ref p = b.div(e, b.sum1(e, axis, true));
+	return in >= 0 && dtype(p) != in ? b.cast(p, in) : p;
+}
+
+/* the attention of q [B, Hq, Tq, D] over k [B, Hk, S, D], v [B, Hk, S, Dv]: the query heads of a group are a batch dimension of the
+ * products (the key and value heads are not repeated); scores and softmax in Float32 */
+Ref attention(Dec &b, const Ref &q, const Ref &k, const Ref &v, const Ref *mask, double scale)
+{
+	Items qd = b.dims(q), kd = b.dims(k), vd = b.dims(v);
+	int64_t hq = b.known(qd[1], "the number of query heads"), hk = b.known(kd[1], "the number of key heads");
+	Item bb = qd[0], tq = qd[2], d = qd[3], s = kd[2], dv = vd[3];
+	int64_t g = hq / hk;
+	int in = dtype(q);
+	Ref q5 = b.reshape(q, { bb, hk, g, tq, d });
+	Ref k5 = b.permute_dims(b.reshape(k, { bb, hk, 1, s, d }), { 0, 1, 2, 4, 3 });
+	Ref sc = b.mul(b.cast(b.matmul(q5, k5), SK_FLOAT32), scale);
+
+	if (mask) {
+		Ref m = ndim(*mask) == 2 ? b.reshape(*mask, { 1, 1, 1, tq, s }) : b.reshape(*mask, { bb, 1, 1, tq, s });
+		sc = b.where(m, sc, -INFINITY);
+	}
+	Ref e = b.ex(b.sub(sc, b.max1(sc, 4, true)));
+	Ref p = b.div(e, b.sum1(e, 4, true));
+	if (in >= 0 && in != SK_FLOAT32) p = b.cast(p, in);
+	return b.reshape(b.matmul(p, b.reshape(v, { bb, hk, 1, s, dv })), { bb, hq, tq, dv });
+}
+
+std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const AttrList &at)
+{
+	switch (op) {
+	case SKOP_RMS_NORM: return { rms_norm(b, o[0], o.size() > 1 ? &o[1] : nullptr, attr_f(at, "eps"), attr_i(at, "offset"), attr_i(at, "cast_before_scale")) };
+	case SKOP_LAYER_NORM: {
+		int in = dtype(o[0]);
+		Ref h = in == SK_FLOAT32 ? o[0] : b.cast(o[0], SK_FLOAT32);
+		Ref c = b.sub(h, b.mean_last(h));
+		h = b.mul(c, b.rsqrt(b.add(b.mean_last(b.mul(c, c)), attr_f(at, "eps"))));
+		if (o.size() > 1) h = b.mul(h, dtype(o[1]) == SK_FLOAT32 ? o[1] : b.cast(o[1], SK_FLOAT32));
+		if (o.size() > 2) h = b.add(h, dtype(o[2]) == SK_FLOAT32 ? o[2] : b.cast(o[2], SK_FLOAT32));
+		return { in >= 0 && in != SK_FLOAT32 ? b.cast(h, in) : h };
+	}
+	case SKOP_SOFTMAX: return { softmax(b, o[0], attr_i(at, "axis")) };
+	case SKOP_SILU: return { b.mul(o[0], b.sigmoid(o[0])) };
+	case SKOP_GELU: {
+		const Ref &x = o[0];
+		if (attr_i(at, "approximate"))
+			return { b.mul(b.mul(0.5, x), b.add(1.0, b.un("tanh", Ref(b.mul(0.7978845608028654, b.add(x, b.mul(b.mul(b.mul(0.044715, x), x), x))))))) };
+		return { b.mul(b.mul(0.5, x), b.add(1.0, b.un("erf", Ref(b.mul(x, 0.7071067811865476))))) };
+	}
+	case SKOP_SOFTPLUS: {
+		const Ref &x = o[0];
+		return { b.add(b.maximum(x, 0.0), b.un("log", Ref(b.add(1.0, b.ex(b.neg(b.maximum(x, b.neg(x)))))))) };
+	}
+	case SKOP_ROPE: {
+		const Ref &x = o[0], &cs = o[1], &sn = o[2];
+		int nd = ndim(x), in = dtype(x);
+		int64_t d = b.known(b.dim(x, nd - 1), "the feature dimension of rope()"), rd = attr_i(at, "rotary_dim");
+		if (!rd) rd = d;
+		std::vector<Range> head = b.all(nd - 1);
+		auto last = [&](const bld::Bound &lo, const bld::Bound &hi) { std::vector<Range> r = head; r.push_back(b.rng(lo, hi)); return r; };
+		Ref xr = rd == d ? x : b.slice(x, last(0, rd));
+		if (in >= 0 && in != dtype(cs)) xr = b.cast(xr, dtype(cs));
+		Ref rot;
+		if (attr_i(at, "interleaved")) {   /* pairs (x0, x1), (x2, x3) ...: [-x1, x0, -x3, x2 ...] */
+			Items s = b.dims(xr), p = s;
+			p.back() = Item(rd / 2);
+			p.push_back(Item(2));
+			Ref xp = b.reshape(xr, p);
+			std::vector<Range> h2 = b.all(nd);
+			std::vector<Range> r0 = h2, r1 = h2;
+			r0.push_back(b.rng(0, 1));
+			r1.push_back(b.rng(1, 2));
+			rot = b.reshape(b.concat({ b.neg(b.slice(xp, r1)), b.slice(xp, r0) }, -1), s);
+		} else {   /* rotate half: [-x2, x1] */
+			rot = b.concat({ b.neg(b.slice(xr, last(rd / 2, bld::Bound()))), b.slice(xr, last(0, rd / 2)) }, -1);
+		}
+		Ref r = b.add(b.mul(xr, cs), b.mul(rot, sn));
+		if (in >= 0 && in != dtype(r)) r = b.cast(r, in);
+		return { rd == d ? r : b.concat({ r, b.slice(x, last(rd, bld::Bound())) }, -1) };
+	}
+	case SKOP_ATTENTION: return { attention(b, o[0], o[1], o[2], o.size() > 3 ? &o[3] : nullptr, attr_f(at, "scale")) };
+	case SKOP_ATTENTION_KV: {
+		const Ref &q = o[0], &k = o[1], &v = o[2], &kc = o[3], &vc = o[4], &pos = o[5];
+		Items qd = b.dims(q), cd = b.dims(kc);
+		int64_t h = attr_i(at, "heads"), hk = attr_i(at, "kv_heads"), d = b.known(qd[2], "the feature dimension of q") / h;
+		Item bb = qd[0], t = qd[1], mx = cd[2];
+		Ref q4 = b.permute_dims(b.reshape(q, { bb, t, h, d }), { 0, 2, 1, 3 });
+		Ref k4 = b.permute_dims(b.reshape(k, { bb, t, hk, d }), { 0, 2, 1, 3 });
+		Ref v4 = b.permute_dims(b.reshape(v, { bb, t, hk, d }), { 0, 2, 1, 3 });
+		Ref p = b.reshape(pos, {});
+		Ref kc2 = b.update_slice(kc, k4, { 0, 0, Item(p), 0 });
+		Ref vc2 = b.update_slice(vc, v4, { 0, 0, Item(p), 0 });
+		Ref mask = b.less(b.iota(2, 1, mx), b.add(b.add(b.reshape(pos, { 1, 1 }), b.iota(2, 0, t)), 1));   /* [T, MAX]: key m is visible to the token at p + i when m <= p + i */
+		std::vector<sk_attr> sa{ Builder::a_float("scale", attr_f(at, "scale")) };
+		Ref a = b.apply("attention", { q4, kc2, vc2, mask }, sa);
+		return { b.reshape(b.permute_dims(a, { 0, 2, 1, 3 }), { bb, t, Item(h * d) }), kc2, vc2 };
+	}
+	case SKOP_GATED_DELTA_RULE: {
+		Ref q = o[0], k = o[1], v = o[2], g = o[3], beta = o[4], st = o[5];
+		Items qd = b.dims(q), vd = b.dims(v);
+		int64_t t = b.known(qd[1], "the number of tokens of gated_delta_rule()"), hk = b.known(qd[2], "the key heads"), hv = b.known(vd[2], "the value heads");
+		int64_t dk = b.known(qd[3], "dk"), dv = b.known(vd[3], "dv");
+		Item bb = qd[0];
+		double scale = attr_f(at, "scale");
+		bool l2 = attr_i(at, "l2");
+		int f = SK_FLOAT32;
+		if (hv != hk) { q = b.repeat_interleave(q, hv / hk, 2); k = b.repeat_interleave(k, hv / hk, 2); }
+		if (t == 1) {   /* the recurrent form: S' = S * exp(g); d = (v - sum_k(S' * k)) * beta; S'' = S' + k (x) d; o = sum_k(S'' * q) */
+			int64_t h = hv;
+			q = b.reshape(q, { bb, h, dk });
+			k = b.reshape(k, { bb, h, dk });
+			if (l2) { q = b.l2(b.cast(q, f)); k = b.l2(b.cast(k, f)); }
+			else { q = b.cast(q, f); k = b.cast(k, f); }
+			q = b.mul(q, scale);
+			Ref s = b.mul(st, b.reshape(b.ex(b.cast(b.reshape(g, { bb, h }), f)), { bb, h, 1, 1 }));
+			Ref kv = b.reshape(k, { bb, h, dk, 1 });
+			Ref mem = b.sum1(b.mul(s, kv), 2, false);
+			Ref delta = b.mul(b.sub(b.cast(b.reshape(v, { bb, h, dv }), f), mem), b.reshape(b.cast(b.reshape(beta, { bb, h }), f), { bb, h, 1 }));
+			s = b.add(s, b.mul(kv, b.reshape(delta, { bb, h, 1, dv })));
+			Ref out = b.sum1(b.mul(s, b.reshape(q, { bb, h, dk, 1 })), 2, false);
+			return { b.reshape(out, { bb, 1, h, dv }), s };
+		}
+		/* T tokens: the chunked form of the FLA kernels (cumulative decays as a product with a triangular matrix, the dependence of each token
+		 * on the earlier ones of the chunk as the Neumann series of a nilpotent matrix: ceil(log2 T) squarings) */
+		int64_t h = hv;
+		q = b.cast(q, f);
+		k = b.cast(k, f);
+		if (l2) { q = b.l2(q); k = b.l2(k); }
+		auto to = [&](const Ref &x) { return b.permute_dims(b.cast(x, f), { 0, 2, 1, 3 }); };
+		q = b.mul(to(q), scale);
+		k = to(k);
+		v = to(v);
+		g = b.permute_dims(b.cast(g, f), { 0, 2, 1 });
+		beta = b.permute_dims(b.cast(beta, f), { 0, 2, 1 });
+		Ref vb = b.mul(v, b.reshape(beta, { bb, h, t, 1 }));
+		Ref kb = b.mul(k, b.reshape(beta, { bb, h, t, 1 }));
+		Ref upper = b.reshape(b.cast(b.less(b.iota(2, 0, t), b.add(b.iota(2, 1, t), 1)), f), { 1, 1, t, t });
+		Ref gc = b.reshape(b.matmul(b.reshape(g, { bb, h, 1, t }), upper), { bb, h, t });
+		Ref lower = b.less(b.iota(2, 1, t), b.add(b.iota(2, 0, t), 1));
+		Ref strict = b.less(b.iota(2, 1, t), b.add(b.iota(2, 0, t), 0));
+		Ref diff = b.sub(b.reshape(gc, { bb, h, t, 1 }), b.reshape(gc, { bb, h, 1, t }));
+		Ref decay = b.ex(b.where(lower, diff, -INFINITY));
+		Ref nil = b.neg(b.where(strict, b.mul(b.matmul(kb, b.permute_dims(k, { 0, 1, 3, 2 })), decay), 0.0));
+		Ref eye = b.cast(b.equal(b.iota(2, 0, t), b.iota(2, 1, t)), f);
+		Ref m = b.add(eye, nil), pw = nil;
+		for (int64_t e = 2; e < t; e *= 2) { pw = b.matmul(pw, pw); m = b.matmul(m, b.add(eye, pw)); }
+		Ref value = b.matmul(m, vb);
+		Ref kcum = b.matmul(m, b.mul(kb, b.reshape(b.ex(gc), { bb, h, t, 1 })));
+		Ref attn = b.mul(b.matmul(q, b.permute_dims(k, { 0, 1, 3, 2 })), decay);
+		Ref vnew = b.sub(value, b.matmul(kcum, st));
+		Ref out = b.add(b.matmul(b.mul(q, b.reshape(b.ex(gc), { bb, h, t, 1 })), st), b.matmul(attn, vnew));
+		std::vector<Range> lr = b.all(2);
+		lr.push_back(b.rng(-1, bld::Bound()));
+		Ref lastg = b.slice(gc, lr);
+		Ref s = b.add(b.mul(st, b.reshape(b.ex(lastg), { bb, h, 1, 1 })),
+			b.matmul(b.permute_dims(b.mul(k, b.reshape(b.ex(b.sub(lastg, gc)), { bb, h, t, 1 })), { 0, 1, 3, 2 }), vnew));
+		return { b.permute_dims(out, { 0, 2, 1, 3 }), s };
+	}
+	case SKOP_CAUSAL_CONV1D: {
+		const Ref &x = o[0], &st = o[1], &w = o[2];
+		Items xd = b.dims(x);
+		Item bb = xd[0], c = xd[2];
+		int64_t t = b.known(xd[1], "the number of tokens of causal_conv1d()"), kk = b.known(b.dim(w, 1), "the number of taps");
+		bool act = attr_i(at, "silu");
+		std::vector<Range> two = b.all(2);
+		if (t == 1) {   /* one step: sum_j window_j * w_j */
+			Ref win = b.concat({ st, b.reshape(x, { bb, c, 1 }) }, 2);
+			Ref acc;
+			for (int64_t j = 0; j < kk; j++) {
+				std::vector<Range> rw = two, ru = b.all(1);
+				rw.push_back(b.rng(j, j + 1));
+				ru.push_back(b.rng(j, j + 1));
+				Ref term = b.mul(b.reshape(b.slice(win, rw), { bb, c }), b.reshape(b.slice(w, ru), { 1, c }));
+				acc = acc ? b.add(acc, term) : term;
+			}
+			std::vector<Range> rs = two;
+			rs.push_back(b.rng(1, kk));
+			return { b.reshape(act ? b.silu(acc) : acc, { bb, 1, c }), b.slice(win, rs) };
+		}
+		Ref win = b.concat({ st, b.permute_dims(x, { 0, 2, 1 }) }, 2);   /* [B, C, K-1+T] */
+		Ref w3 = b.reshape(w, { 1, c, kk });
+		Ref acc;
+		for (int64_t j = 0; j < kk; j++) {
+			std::vector<Range> rw = two, ru = two;
+			rw.push_back(b.rng(j, j + t));
+			ru.push_back(b.rng(j, j + 1));
+			Ref term = b.mul(b.slice(win, rw), b.reshape(b.slice(w3, ru), { 1, c, 1 }));
+			acc = acc ? b.add(acc, term) : term;
+		}
+		std::vector<Range> rs = two;
+		rs.push_back(b.rng(t, t + kk - 1));
+		return { b.permute_dims(act ? b.silu(acc) : acc, { 0, 2, 1 }), b.slice(win, rs) };
+	}
+	case SKOP_MATMUL_NBITS: {
+		const Ref &x = o[0], &bw = o[1], &sc = o[2];
+		int64_t n = attr_i(at, "N"), k = attr_i(at, "K"), bs = attr_i(at, "block_size"), nb = k / bs;
+		int f = SK_FLOAT32, xdt = dtype(x) >= 0 ? dtype(x) : f;
+		Items lead = b.dims(x);
+		lead.pop_back();
+		bool one = true;
+		for (const Item &i : lead) if (!i.is_int || i.v != 1) one = false;
+		Ref q = b.reshape(b.cast(bw, f), { n, nb, bs });
+		Opd z = o.size() > 3 ? Opd(b.reshape(b.cast(o[3], f), { n, nb, 1 })) : Opd(8.0);
+		Ref wq = b.mul(b.sub(q, z), b.reshape(b.cast(sc, f), { n, nb, 1 }));
+		if (one) {   /* one row (a decode step): elementwise and a reduction, which a compiler fuses into one pass over the 4-bit weight */
+			Ref y = b.sum(b.mul(wq, b.reshape(b.cast(x, f), { 1, nb, bs })), { 1, 2 }, false);
+			Items s = lead;
+			s.push_back(Item(n));
+			return { b.cast(b.reshape(y, s), xdt) };
+		}
+		Ref wd = b.cast(b.reshape(wq, { n, k }), xdt);
+		return { b.matmul(x, b.permute_dims(wd, { 1, 0 })) };
+	}
+	}
+	raise(SK_E_INTERNAL, "no decomposition for operation %d", op);
+}
+
+} // namespace
+
+/* ---- what the rest of libskein uses ---- */
+
+const char *named_name(int op) { return nop(op).name; }
+uint32_t named_noutputs(int op) { return nop(op).nout; }
+
+/* the node of a named operation (its value, or with several results the node the RESULT nodes read); ops borrowed */
+sk_expr *named_node(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, const sk_attr *attrs, size_t nattrs)
+{
+	auto ext = std::make_shared<Ext>();
+	std::vector<Type> outs;
+	Type t;
+
+	if (!normalise(op, attrs, nattrs, ext->attrs)) return nullptr;
+	for (uint32_t i = 0; i < n; i++) if (!ops[i]) { fail(SK_E_INVALID_ARGUMENT, "%s(): operand %u is missing", nop(op).name, i); return nullptr; }
+	if (!infer_named(op, ops, n, ext->attrs, outs)) return nullptr;
+	ext->name = nop(op).name;
+	ext->key = ext->name;
+	ext->outputs = outs;
+	ext->ctx = ctx;
+	if (outs.size() == 1) t = outs[0];
+	std::vector<sk_expr *> in(ops, ops + n);
+	for (sk_expr *e : in) retain(e);
+	sk_expr *x = expr_new(ctx, op, t, in.data(), n, nullptr, 0, 0);
+	x->ext = ext;
+	return x;
+}
+
+/* sk_apply() of a named operation: out[0] (one result) or out[0 .. nout) */
+sk_status apply_named(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, const sk_attr *attrs, size_t nattrs, sk_expr **out, size_t nout)
+{
+	uint32_t k = nop(op).nout;
+	sk_expr *x;
+
+	if (nout < k) return fail(SK_E_INVALID_ARGUMENT, "%s() has %u results: no room for them", nop(op).name, k);
+	if (!(x = named_node(ctx, op, ops, n, attrs, nattrs))) return last_status();
+	if (k == 1) { out[0] = x; return SK_OK; }
+	for (uint32_t i = 0; i < k; i++) {
+		int64_t iv = i;
+		sk_expr *in[1] = { retain(x) };
+		out[i] = expr_new(ctx, SKOP_RESULT, x->ext->outputs[i], in, 1, &iv, 1, 0);
+	}
+	release(x);
+	return SK_OK;
+}
+
+/* the decomposition of the named node x applied to ops (x's operands, or replacements of them): new references in outs */
+bool decompose_named(sk_context *ctx, const sk_expr *x, const std::vector<sk_expr *> &ops, std::vector<sk_expr *> &outs)
+{
+	try {
+		Dec b(ctx);
+		std::vector<Ref> o;
+		for (sk_expr *e : ops) o.push_back(Ref::borrow(e));
+		std::vector<Ref> r = decompose_op(b, x->op, o, x->ext->attrs);
+		outs.clear();
+		for (Ref &e : r) { outs.push_back(e.p); e.p = nullptr; }
+		return true;
+	} catch (const Fail &f) {
+		fail(f.st, "The decomposition of %s(): %s", nop(x->op).name, f.msg.c_str());
+		return false;
+	}
+}
+
+} // namespace sk

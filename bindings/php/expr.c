@@ -342,9 +342,6 @@ static ZEND_NAMED_FUNCTION(hook_attributes)
 		bool any = false;
 
 		add_assoc_string(return_value, "name", info.name);
-		array_init(&z);
-		for (size_t i = 0; i < info.nbackends; i++) add_next_index_string(&z, info.backends[i]);
-		add_assoc_zval(return_value, "backends", &z);
 		array_init(&others);
 		for (size_t i = 0; i < info.nattrs; i++) {
 			sk_attr a;
@@ -356,10 +353,10 @@ static ZEND_NAMED_FUNCTION(hook_attributes)
 			else { add_assoc_zval(&others, a.name, &z); any = true; }
 		}
 		if (any) add_assoc_zval(return_value, "attributes", &others); else zval_ptr_dtor(&others);
-		add_assoc_bool(return_value, "composite", info.decomposable);
+		add_assoc_bool(return_value, "decomposable", info.decomposable);
 		break;
 	}
-	case PS_OP_ExternalOutput: add_attr(return_value, "index", e, "index"); break;
+	case PS_OP_Result: add_attr(return_value, "index", e, "index"); break;
 	case PS_OP_Input: {
 		bool named = false;
 		for (int i = 0; i < info.ndim; i++) if (info.dims[i].name) named = true;
@@ -375,6 +372,16 @@ static ZEND_NAMED_FUNCTION(hook_attributes)
 		break;
 	}
 	case PS_OP_Constant: add_attr(return_value, "value", e, "value"); break;
+	default:   /* the named operations: their attributes by name */
+		if (op >= PS_OP_RmsNorm && op < PS_OP_COUNT) {
+			for (size_t i = 0; i < info.nattrs; i++) {
+				sk_attr a;
+				sk_expr_attr(e, i, &a);
+				put_attr_value(&z, &a);
+				add_assoc_zval(return_value, a.name, &z);
+			}
+		}
+		break;
 	}
 }
 

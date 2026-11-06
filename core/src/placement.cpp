@@ -51,10 +51,13 @@ struct SubProg {
 	std::vector<const DLManagedTensorVersioned *> params;
 	std::vector<const char *> param_paths;
 	std::vector<uint64_t> param_offsets;
-	std::vector<int32_t> param_src;            /* per param: the index of the full program's param */
+	std::vector<int32_t> param_src;            /* per param: the index of the full program's param; -1 - k: own_params[k] (a tensor of a decomposition) */
+	std::vector<const DLManagedTensorVersioned *> own_params;
 	std::vector<int32_t> in_src;               /* per input: the full program's step (an INPUT step, or a value of an earlier stage) */
-	std::vector<int32_t> scalar_src;           /* per scalar: the full program's scalar */
+	std::vector<int32_t> scalar_src;           /* per scalar: the full program's scalar; -1 - k: fixed[k] (a constant of a decomposition) */
+	std::vector<sk_scalar> fixed;
 	std::vector<int32_t> out_slot;             /* per output: the full program's step */
+	std::vector<int32_t> step_src;             /* per step: the full program's step it comes from */
 };
 
 /* the program of the op steps `set` of p (in program order); outs: the full program's steps the stage hands on */
@@ -67,7 +70,7 @@ void build_sub(const sk_program *p, const std::vector<int32_t> &set, const std::
 	for (int32_t i : set) in_set[i] = true;
 	for (uint32_t i = 0; i < p->nsteps; i++) {   /* the results of an external node go with it */
 		const sk_step &st = p->steps[i];
-		if (st.kind == SK_STEP_OP && st.op == SKOP_EXTERNAL_OUTPUT && in_set[st.operands[0]]) in_set[i] = true;
+		if (st.kind == SK_STEP_OP && st.op == SKOP_RESULT && in_set[st.operands[0]]) in_set[i] = true;
 	}
 	s.steps.reserve(p->nsteps);
 	auto add_leaf = [&](int32_t o) -> int32_t {   /* an operand that is not computed here */
@@ -86,7 +89,7 @@ void build_sub(const sk_program *p, const std::vector<int32_t> &set, const std::
 			n.op = SKOP_INPUT;
 			n.op_name = "input";
 			n.iv = nullptr; n.niv = 0;
-			n.name = nullptr; n.attrs = nullptr; n.nattrs = 0; n.backends = nullptr; n.nbackends = 0;
+			n.name = nullptr; n.attrs = nullptr; n.nattrs = 0; n.decomposable = false;
 			if (os.kind != SK_STEP_INPUT) n.dim_names = nullptr;
 			n.index = (int32_t)s.in_src.size();
 			s.in_src.push_back(o);
@@ -94,6 +97,7 @@ void build_sub(const sk_program *p, const std::vector<int32_t> &set, const std::
 		map[o] = (int32_t)s.steps.size();
 		s.steps.push_back(n);
 		s.ops.emplace_back();
+		s.step_src.push_back(o);
 		return map[o];
 	};
 	for (uint32_t i = 0; i < p->nsteps; i++) {
@@ -107,6 +111,7 @@ void build_sub(const sk_program *p, const std::vector<int32_t> &set, const std::
 		map[i] = (int32_t)s.steps.size();
 		s.steps.push_back(st);
 		s.ops.push_back(ops);
+		s.step_src.push_back((int32_t)i);
 	}
 	for (int32_t o : outs) {
 		if (map[o] < 0) continue;
@@ -135,6 +140,9 @@ struct Stage {
 	pl_target *t = nullptr;
 	BackendRec *be = nullptr;
 	SubProg sub;
+	std::unique_ptr<Bound> bound;              /* the stage with the named operations its backend does not claim decomposed (sub.p is its program) */
+	std::vector<std::string> named;            /* per named operation of the stage: "op: kernel" or "op: decomposed (reason)" */
+	std::atomic<uint64_t> ns{0}, runs{0};      /* wall time of its runs after the first (inputs brought over included) */
 	void *plan = nullptr;
 	void *ref_plan = nullptr;
 	bool host_take = false;
@@ -170,6 +178,9 @@ struct PPlan {
 	std::vector<std::vector<std::unique_ptr<Stage>>> retired;   /* stages of earlier placements: a run may still use them */
 	std::vector<int32_t> last_use;             /* per step: the last stage that reads it (program outputs: past the end) */
 	std::map<std::pair<BackendRec *, uint32_t>, bool> allow_cache;
+	bool require_kernels = false;              /* the decomposition of a named operation is an error */
+	std::vector<uint32_t> dc_ops;              /* the planner's costs of decompositions (decomp_costs) */
+	std::vector<uint64_t> dc_bytes, dc_peak;
 	/* replicas */
 	std::vector<std::unique_ptr<PPlan>> reps;
 	std::unique_ptr<std::atomic<int>[]> busy;
@@ -453,10 +464,9 @@ bool allow_step(void *ctx, uint32_t step, uint32_t d)
 	if (it != a->pl->allow_cache.end()) return it->second;
 	const sk_step &s = a->pl->prog->steps[step];
 	bool ok;
-	if (s.kind == SK_STEP_OP && s.op == SKOP_EXTERNAL) {   /* only the backends it names run an external node */
-		ok = false;
-		for (uint32_t k = 0; k < s.nbackends; k++) if (be->name == s.backends[k]) ok = true;
-	} else if (!be->b.supports) ok = true;
+	if (s.kind == SK_STEP_OP && s.decomposable) ok = true;   /* a named operation (or an ONNX node): claimed, or decomposed for the stage */
+	else if (s.kind == SK_STEP_OP && s.op == SKOP_EXTERNAL) ok = backend_claims(be, a->pl->prog, step, nullptr, 0);   /* an opaque external node: only where it is claimed */
+	else if (!be->b.supports) ok = true;
 	else {
 		SubProg sp;
 		std::vector<int32_t> outs{ (int32_t)step };
@@ -488,6 +498,52 @@ uint64_t observed_extent(const sk_program *p, const DLManagedTensorVersioned *co
 }
 
 /* the placement into out (targets that failed left out); report: the input of the planner for pl_place_report */
+/* the Prog of a program libskein built (the placer is compiled with one), or NULL */
+static const Prog *prog_of(const sk_program *p)
+{
+	const Prog *g = reinterpret_cast<const Prog *>(p);
+	return g->magic == 0x50524f47 && g->step_expr.size() == p->nsteps ? g : nullptr;
+}
+
+/* per step and target: what running the decomposition of a named operation there costs (the planner's time and memory) */
+static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dmax, const std::vector<int64_t> &dtyp, std::vector<uint32_t> &ops, std::vector<uint64_t> &bytes, std::vector<uint64_t> &peak)
+{
+	const sk_program *p = pl->prog;
+	const Prog *g = prog_of(p);
+	size_t nd = ac.devs.size();
+
+	ops.assign((size_t)p->nsteps * nd, 0); bytes.assign((size_t)p->nsteps * nd, 0); peak.assign((size_t)p->nsteps * nd, 0);
+	if (!g) return;
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step &s = p->steps[i];
+		bool have = false;
+		uint32_t o = 0, o2;
+		uint64_t b = 0, pk = 0, b2, pk2;
+		if (s.kind != SK_STEP_OP || !s.decomposable) continue;
+		for (size_t d = 0; d < nd; d++) {
+			BackendRec *be = (BackendRec *)ac.devs[d]->user;
+			if (!be || backend_claims(be, p, i, nullptr, 0)) continue;
+			if (!have) {   /* the decomposition at the typical and the maximum sizes of its operands */
+				std::vector<Type> ti(s.noperands), tm(s.noperands);
+				for (uint32_t j = 0; j < s.noperands; j++) {
+					const sk_step &os = p->steps[s.operands[j]];
+					ti[j].dtype = tm[j].dtype = os.dtype; ti[j].ndim = tm[j].ndim = os.ndim;
+					for (int a = 0; a < os.ndim && a < SK_MAX_NDIM; a++) {
+						ti[j].dims[a] = dtyp[(size_t)s.operands[j] * SK_MAX_NDIM + a];
+						tm[j].dims[a] = dmax[(size_t)s.operands[j] * SK_MAX_NDIM + a];
+					}
+				}
+				decomposition_stats(g->step_expr[i], ti, &o, &b, &pk2);
+				decomposition_stats(g->step_expr[i], tm, &o2, &b2, &pk);
+				have = true;
+			}
+			ops[(size_t)i * nd + d] = o > 1 ? o - 1 : 0;
+			bytes[(size_t)i * nd + d] = b;
+			peak[(size_t)i * nd + d] = pk;
+		}
+	}
+}
+
 sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, pl_plan_out &out, AllowCtx &ac, pl_place_in &in, std::vector<uint64_t> &caps, int mode,
 	std::vector<int64_t> &dmax, std::vector<int64_t> &dtyp)
 {
@@ -532,6 +588,8 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		in.dims_max = dmax.data();
 		in.dims_typ = dtyp.data();
 	}
+	decomp_costs(pl, ac, dmax, dtyp, pl->dc_ops, pl->dc_bytes, pl->dc_peak);
+	in.decomp_ops = pl->dc_ops.data(); in.decomp_bytes = pl->dc_bytes.data(); in.decomp_peak = pl->dc_peak.data();
 	char err[1500];
 	memset(&out, 0, sizeof out);
 	if (!pl_place(&in, &out, err, sizeof err)) {
@@ -544,6 +602,120 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 }
 
 /* the stages of the placement: their programs, compiled by their targets' backends */
+
+/* a stage whose backend does not claim some of its named operations: the stage's expressions (its inputs as placeholders "#<step>"), those operations
+ * replaced by their decompositions (again on the result until the backend claims every named step left), and the stage's program made from that */
+static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
+{
+	const sk_program *p = pl->prog, *sp = &st->sub.p;
+	std::vector<uint32_t> unclaimed;
+
+	for (uint32_t i = 0; i < sp->nsteps; i++) {   /* the report, and whether there is anything to do */
+		const sk_step &s = sp->steps[i];
+		char why[200];
+		if (!s.decomposable) continue;
+		bool ok = backend_claims(st->be, sp, i, why, sizeof why);
+		if (SKOP_IS_NAMED(s.op)) st->named.push_back(std::string(s.op_name) + (ok ? ": kernel" : std::string(": decomposed (") + why + ")"));
+		if (!ok) {
+			if (pl->require_kernels && SKOP_IS_NAMED(s.op)) return pfail(SK_E_VALUE, "require_kernels: %s in stage %u would be decomposed on %s: %s", s.op_name, si, st->t->name, why);
+			unclaimed.push_back(i);
+		}
+	}
+	if (unclaimed.empty()) return SK_OK;
+	const Prog *g = prog_of(p);
+	if (!g) return pfail(SK_E_INTERNAL, "placement: stage %u on %s needs decompositions, but its program has no expressions", si, st->t->name);
+	SubProg &sb = st->sub;
+	sk_context *ctx = nullptr;
+	for (sk_expr *e : g->step_expr) if (e) { ctx = e->ctx; break; }
+	/* the stage's expressions: its outputs, with the values it takes from outside as named placeholders */
+	std::map<const sk_expr *, sk_expr *> repl;
+	std::vector<sk_expr *> made, roots, res;
+	for (int32_t src : sb.in_src) {
+		const sk_step &s = p->steps[src];
+		sk_dim dims[SK_MAX_NDIM];
+		char nm[24];
+		sk_expr *x = nullptr;
+		for (int a = 0; a < s.ndim && a < SK_MAX_NDIM; a++) { dims[a].value = s.dims[a]; dims[a].symbol = nullptr; dims[a].name = s.dim_names ? s.dim_names[a] : nullptr; }
+		snprintf(nm, sizeof nm, "#%d", src);
+		if (sk_input(ctx, nm, (sk_dtype)s.dtype, s.ndim, dims, &x) != SK_OK) { for (sk_expr *m : made) release(m); return last_status(); }
+		made.push_back(x);
+		repl[g->step_expr[src]] = x;
+	}
+	for (int32_t o : sb.out_slot) roots.push_back(g->step_expr[o]);
+	std::set<const sk_expr *> nodes;
+	for (uint32_t i : unclaimed) nodes.insert(g->step_expr[sb.step_src[i]]);
+	bool ok = substitute(ctx, nullptr, 0, roots, res, nullptr, &nodes, &repl);
+	for (sk_expr *m : made) release(m);
+	if (!ok) return last_status();
+	std::vector<sk_dim_range> ranges(p->dim_ranges, p->dim_ranges + p->ndim_ranges);
+	std::unique_ptr<Bound> b(bound_build(res, ranges));
+	for (sk_expr *r : res) release(r);
+	if (!b) return last_status();
+	Bound *cur = b.get();
+	for (int round = 0; round < 16; round++) {   /* what the decompositions brought: claimed, or decomposed in turn */
+		std::set<const sk_expr *> more;
+		for (uint32_t i = 0; i < cur->prog->p.nsteps; i++) {
+			const sk_step &s = cur->prog->steps[i];
+			char why[200];
+			if (!s.decomposable || backend_claims(st->be, &cur->prog->p, i, why, sizeof why)) continue;
+			if (pl->require_kernels && SKOP_IS_NAMED(s.op)) return pfail(SK_E_VALUE, "require_kernels: %s in stage %u would be decomposed on %s: %s", s.op_name, si, st->t->name, why);
+			more.insert(cur->prog->step_expr[i]);
+		}
+		if (more.empty()) break;
+		std::unique_ptr<Bound> &slot = cur->expanded[st->be->name];
+		if (!slot && !(slot.reset(bound_expand(ctx, cur, more)), slot)) return last_status();
+		cur = slot.get();
+	}
+	/* the stage's program: the bound's, with where its inputs, params and scalars come from */
+	const Prog *bp = cur->prog.get();
+	SubProg n;
+	n.p = bp->p;
+	for (size_t k = 0; k < cur->names.size(); k++) {
+		const std::string &nm = cur->names[k];
+		if (nm.size() < 2 || nm[0] != '#') return pfail(SK_E_INTERNAL, "placement: stage %u reads '%s'", si, nm.c_str());
+		n.in_src.push_back((int32_t)atoi(nm.c_str() + 1));
+	}
+	for (sk_expr *pe : cur->params) {
+		int32_t src = -1;
+		for (uint32_t q = 0; q < p->nsteps && src < 0; q++) if (p->steps[q].kind == SK_STEP_PARAM && g->step_expr[q] == pe) src = p->steps[q].index;
+		if (src < 0) {   /* a tensor a decomposition captured (the bound holds it) */
+			n.param_src.push_back(-1 - (int32_t)n.own_params.size());
+			n.own_params.push_back(pe->tensor);
+			n.params.push_back(pe->tensor);
+			n.param_paths.push_back(nullptr);
+			n.param_offsets.push_back(0);
+			continue;
+		}
+		n.param_src.push_back(src);
+		n.params.push_back(pl->params.empty() ? nullptr : pl->params[src]);
+		n.param_paths.push_back(pl->param_paths.empty() ? nullptr : pl->param_paths[src]);
+		n.param_offsets.push_back(pl->param_offsets.empty() ? 0 : pl->param_offsets[src]);
+	}
+	{   /* scalars: the program's own (the same constant node) carry the value of each run; those of the decompositions are fixed */
+		std::map<const sk_expr *, int32_t> full_scalar;
+		for (uint32_t q = 0; q < p->nsteps; q++) if (p->steps[q].kind == SK_STEP_OP && p->steps[q].op == SKOP_CONSTANT) full_scalar[g->step_expr[q]] = p->steps[q].index;
+		n.scalar_src.assign(cur->scalars.size(), 0);
+		for (uint32_t i = 0; i < bp->p.nsteps; i++) {
+			const sk_step &s = bp->steps[i];
+			if (s.kind != SK_STEP_OP || s.op != SKOP_CONSTANT) continue;
+			auto it = full_scalar.find(bp->step_expr[i]);
+			if (it != full_scalar.end()) n.scalar_src[s.index] = it->second;
+			else { n.scalar_src[s.index] = -1 - (int32_t)n.fixed.size(); n.fixed.push_back(cur->scalars[s.index]); }
+		}
+	}
+	for (size_t k = 0; k < cur->amap.size(); k++) {
+		if (cur->amap[k].kind != ALIAS_COMPUTED) return pfail(SK_E_INTERNAL, "placement: an output of stage %u is not computed by it after the decompositions", si);
+		n.outputs.push_back(bp->p.outputs[cur->amap[k].idx]);
+		n.out_slot.push_back(sb.out_slot[k]);
+	}
+	n.p.outputs = n.outputs.data();
+	n.p.noutputs = (uint32_t)n.outputs.size();
+	st->sub = std::move(n);
+	st->sub.p.outputs = st->sub.outputs.data();
+	st->bound = std::move(b);
+	return SK_OK;
+}
+
 sk_status build_stages(PPlan *pl)
 {
 	const sk_program *p = pl->prog;
@@ -570,7 +742,7 @@ sk_status build_stages(PPlan *pl)
 		if (!st->be) return pfail(SK_E_VALUE, "The simulated device '%s' cannot run a graph (it is for placement() only)", st->t->name);
 		for (uint32_t i = 0; i < p->nsteps; i++) {
 			const sk_step &s = p->steps[i];
-			if (pl->out.step_stage[i] != (int32_t)si || s.kind != SK_STEP_OP || s.op == SKOP_CONSTANT || s.op == SKOP_EXTERNAL_OUTPUT) continue;
+			if (pl->out.step_stage[i] != (int32_t)si || s.kind != SK_STEP_OP || s.op == SKOP_CONSTANT || s.op == SKOP_RESULT) continue;
 			set.push_back((int32_t)i);
 		}
 		for (uint32_t i = 0; i < p->nsteps; i++) if (pl->out.step_stage[i] == (int32_t)si && p->steps[i].op != SKOP_EXTERNAL && (last[i] > (int32_t)si || is_out[i])) outs.push_back((int32_t)i);
@@ -581,6 +753,10 @@ sk_status build_stages(PPlan *pl)
 			st->sub.param_offsets.push_back(pl->param_offsets.empty() ? 0 : pl->param_offsets[ps_i]);
 		}
 		if (st->host_take) { stages.push_back(std::move(st)); continue; }   /* a gather in place: libskein copies the rows itself (run_host_take) */
+		{   /* the named operations its backend does not claim: their decompositions, for this stage only */
+			sk_status dst = decompose_stage(pl, st.get(), si);
+			if (dst != SK_OK) return dst;
+		}
 		/* compile: the default backend's options for its stages, and the device */
 		std::vector<std::string> opts;
 		if (st->be->name == pl->deflt) opts = pl->rest;
@@ -702,7 +878,12 @@ void learn_overhead(PPlan *pl)
 		uint64_t used1;
 		if (!target_memory(t, &used1)) continue;
 		uint64_t w = 0, a = 0, st = 0;
-		for (uint32_t i = 0; i < pl->out.n; i++) if (!pl->out.st[i].host_take && pl->out.st[i].dev == t) { w += pl->out.st[i].weights; a += pl->out.st[i].acts; st += pl->out.st[i].state; }
+		/* the stages on this physical device: another target on the same card (a second backend) holds its share of what the device reports */
+		for (uint32_t i = 0; i < pl->out.n; i++) {
+			const pl_target *d = pl->out.st[i].dev;
+			if (pl->out.st[i].host_take || !d || (d != t && (!t->phys[0] || strcmp(d->phys, t->phys)))) continue;
+			w += pl->out.st[i].weights; a += pl->out.st[i].acts; st += pl->out.st[i].state;
+		}
 		uint64_t planned = w + a + st, learned = used1 > planned ? used1 - planned : 1;   /* what the process holds there beyond the plan's tensors: context, arenas, workspaces */
 		learned = (learned + (1u << 20) - 1) & ~(uint64_t)((1u << 20) - 1);
 		uint64_t before = t->learned_ws;
@@ -894,8 +1075,8 @@ sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, 
 		return SK_OK;
 	}
 
-	for (size_t k = 0; k < ps.size(); k++) ps[k] = params[sp.param_src[k]];
-	for (size_t k = 0; k < sc.size(); k++) sc[k] = scalars[sp.scalar_src[k]];
+	for (size_t k = 0; k < ps.size(); k++) ps[k] = sp.param_src[k] >= 0 ? params[sp.param_src[k]] : sp.own_params[(size_t)(-1 - sp.param_src[k])];
+	for (size_t k = 0; k < sc.size(); k++) sc[k] = sp.scalar_src[k] >= 0 ? scalars[sp.scalar_src[k]] : sp.fixed[(size_t)(-1 - sp.scalar_src[k])];
 	std::vector<int32_t> direct(outs.size(), -1);
 	for (size_t k = 0; k < outs.size(); k++) if ((direct[k] = direct_output(pl, stages, si, sp.out_slot[k], outputs)) >= 0) outs[k] = outputs[direct[k]];
 	for (size_t k = 0; k < ins.size() && rs == SK_OK; k++) {
@@ -1047,7 +1228,12 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 	Env env;
 	env.v.assign(p->nsteps, nullptr);
 	for (uint32_t si = 0; si < stages.size(); si++) {
-		if ((st = run_stage(pl, stages, si, params, inputs, scalars, outputs, done_out, env)) == SK_OK) continue;
+		auto ts = std::chrono::steady_clock::now();
+		if ((st = run_stage(pl, stages, si, params, inputs, scalars, outputs, done_out, env)) == SK_OK) {
+			if (stages[si]->runs++)   /* the first run (compiling, warming up) is not counted */
+				stages[si]->ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - ts).count();
+			continue;
+		}
 		/* a stage that failed on a GPU: the placement without it, and the run again */
 		pl_target *t = stages[si]->t;
 		std::lock_guard<std::recursive_mutex> g(pl->mu);
@@ -1113,6 +1299,7 @@ sk_status p_compile(void *, const sk_program *p, const char *const *options, siz
 	for (size_t i = 0; i < n; i++) {
 		std::string o = options[i], k = opt_key_of(o), v = opt_val_of(o);
 		if (k == "__backend") { skj *x = skj_parse(v.c_str()); pl->deflt = x->kind == SKJ_STR ? x->str : ""; skj_free(x); continue; }
+		if (k == "require_kernels") { pl->require_kernels = v == "true" || v == "1"; continue; }
 		if (!is_place_key(k)) { pl->rest.push_back(o); continue; }
 		skj *x = skj_parse(v.c_str());
 		if (k == "devices") pl->devices = x;
@@ -1193,25 +1380,6 @@ bool placement_requested(const std::vector<std::string> &options)
 	return false;
 }
 
-/* the backends of the listed targets (for the composites: one runs whole only where every target names it) */
-std::vector<std::string> placement_backends(const std::vector<std::string> &options, const std::string &deflt)
-{
-	std::vector<std::string> out;
-	for (const std::string &o : options) {
-		if (opt_key_of(o) != "devices") continue;
-		skj *d = skj_parse(opt_val_of(o).c_str());
-		for (const skj *z = d->child; z; z = z->next) {
-			bool listed = d->kind == SKJ_ARR || (z->key && *z->key && strspn(z->key, "0123456789") == strlen(z->key));
-			std::string name = !listed ? z->key : z->kind == SKJ_STR ? z->str : "";
-			size_t c = name.find(':');
-			std::string b = c != std::string::npos && backend_find(name.substr(0, c).c_str()) ? name.substr(0, c) : deflt;
-			if (std::find(out.begin(), out.end(), b) == out.end()) out.push_back(b);
-		}
-		skj_free(d);
-	}
-	return out;
-}
-
 /* placement(): the plan for these inputs (by program input; entries may be NULL) as JSON */
 sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, const std::vector<std::string> &names, std::string &json)
 {
@@ -1236,7 +1404,7 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 		smart_str_append_printf(&s, "%s{\"backend\":\"%s\",\"device\":\"%s\",\"target\":\"%s\",\"first_step\":%u,\"operations\":%u,\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"activations\":%" PRIu64 ",\"passed_on\":%" PRIu64 ",\"workspace\":%" PRIu64 ",\"available\":%" PRIu64 ",\"seconds\":%.17g,\"host_in_place\":%s,\"op_counts\":{",
 			i ? "," : "", t->backend, t->simulated ? t->name : t->device, t->name, out.st[i].first, out.st[i].nsteps, out.st[i].weights, out.st[i].state, out.st[i].acts, out.st[i].cross_out, out.st[i].workspace,
 			out.st[i].usable == UINT64_MAX ? (uint64_t)0 : out.st[i].usable, out.st[i].time, out.st[i].host_take ? "true" : "false");
-		for (uint32_t q = 0; q < p->nsteps; q++) if (out.step_stage[q] == (int32_t)i && p->steps[q].kind == SK_STEP_OP && p->steps[q].op != SKOP_EXTERNAL_OUTPUT) cnt[p->steps[q].op]++;
+		for (uint32_t q = 0; q < p->nsteps; q++) if (out.step_stage[q] == (int32_t)i && p->steps[q].kind == SK_STEP_OP && p->steps[q].op != SKOP_RESULT) cnt[p->steps[q].op]++;
 		for (int o = 0; o < SKOP_COUNT; o++) if (cnt[o]) { smart_str_append_printf(&s, "%s\"%s\":%u", first ? "" : ",", pl_op_name(o), cnt[o]); first = false; }
 		smart_str_appends(&s, "}}");
 	}
@@ -1258,8 +1426,21 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 			firsti = false;
 		}
 	}
+	/* the stages that ran (the plan above is made again for these inputs): measured time, and how each named operation ran there */
+	smart_str_appends(&s, "},\"ran\":[");
+	for (size_t i = 0; i < pl->stages.size(); i++) {
+		Stage *st = pl->stages[i].get();
+		uint64_t r = st->runs.load() > 1 ? st->runs.load() - 1 : 0;
+		smart_str_append_printf(&s, "%s{\"target\":\"%s\",\"runs\":%" PRIu64 ",\"ms_per_run\":%.17g,\"named\":[", i ? "," : "", st->t->name, r, r ? (double)st->ns.load() / r / 1e6 : 0.0);
+		for (size_t k = 0; k < st->named.size(); k++) {
+			smart_str_appends(&s, k ? ",\"" : "\"");
+			for (const char *c = st->named[k].c_str(); *c; c++) { if (*c == '"' || *c == '\\') smart_str_appendc(&s, '\\'); smart_str_appendc(&s, (unsigned char)*c < 0x20 ? ' ' : *c); }
+			smart_str_appendc(&s, '"');
+		}
+		smart_str_appends(&s, "]}");
+	}
 	uint64_t runs = pl->runs.load();
-	smart_str_append_printf(&s, "},\"seconds\":%.17g,\"measured_profile\":%s,\"extent\":{\"typical\":%" PRIu64 ",\"max\":%" PRIu64 "},\"handover\":{\"runs\":%" PRIu64 ",\"transfers_per_run\":%.17g,\"bytes_per_run\":%.17g,\"ms_per_run\":%.17g,\"run_ms\":%.17g,\"host_device_bytes_per_run\":%.17g},\"report\":\"",
+	smart_str_append_printf(&s, "],\"seconds\":%.17g,\"measured_profile\":%s,\"extent\":{\"typical\":%" PRIu64 ",\"max\":%" PRIu64 "},\"handover\":{\"runs\":%" PRIu64 ",\"transfers_per_run\":%.17g,\"bytes_per_run\":%.17g,\"ms_per_run\":%.17g,\"run_ms\":%.17g,\"host_device_bytes_per_run\":%.17g},\"report\":\"",
 		out.time_s, out.measured ? "true" : "false", out.E_typ, out.E_max, runs, runs ? (double)pl->moves.load() / runs : 0.0, runs ? (double)pl->moved_bytes.load() / runs : 0.0,
 		runs ? (double)pl->move_ns.load() / runs / 1e6 : 0.0, runs ? (double)pl->run_ns.load() / runs / 1e6 : 0.0, runs ? (double)pl->hd_bytes.load() / runs : 0.0);
 	for (const char *c = rep.s ? ZSTR_VAL(rep.s) : ""; *c; c++) {

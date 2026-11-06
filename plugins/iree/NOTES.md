@@ -108,6 +108,14 @@ step instead of 600). The hand-over itself is 2.2 KB, 0.03 ms. Keeping the compo
 planner put every layer on onnxruntime (149 tok/s, no split); a real split needs the decomposition per stage (a composite decomposed only in
 the stage of a backend that does not name it): open.
 
+Round 10: done (each stage keeps what its backend claims). SmolLM2, the same caps (onnxruntime-cuda 690M, iree-cuda 700M, `--fixed`, the learned
+memory reset): 3 stages (the embedding on the host, about 55 % of the layers on onnxruntime, the rest and the head on IREE), 44-48 tok/s against
+27.6; the stages measured after the first run: onnxruntime 6.2-7.3 ms, IREE 8.8-9.1 ms a step, the hand-over 3 tensors, 4.5 KB, 0.05 ms. Placed
+on onnxruntime alone: 133-166 tok/s. What is left is IREE's own time per dispatch (section above), not the decompositions. Two placement fixes on
+the way: the planner propagates the sizes through named operations and ONNX nodes with a decomposition (their declared outputs had unknown
+dimensions: the lm_head was estimated at 428 MB, so the plan did not fit), and the memory a backend keeps for itself is learned per physical card
+(the stages of the other backend on the same card were counted as the first one's own memory).
+
 ## 4-bit weights (round 9)
 
 UInt4 and Int4 are element types of the plugin (byte lengths from bits; ui4/i4 in the StableHLO). Vulkan cannot load i4 ("failed to
@@ -134,3 +142,11 @@ Dispatches per decode step, Qwen3.5-0.8B on iree-cuda (nsys, 6 steps): split-K o
 
 The UInt4 weights load (section above), but at ~100 GB/s for the int4 products a step reads 14 GB at about 11 % of the card's bandwidth:
 not a backend for the 27B's matrix products.
+
+## Round 10: named operations
+
+IREE claims no named operation: libskein hands it the decompositions (per stage of a placement, too). tests/iree/named_ops.phpt compiles every named
+operation's decomposition on every target against the reference backend: all within the contracts on iree-cpu, iree-cuda and iree-vulkan, except
+`attention_kv` in Float16 for one token on iree-cuda, whose output has non-finite values (Float32, and Float16 on Vulkan and the CPU, are right). A
+known defect of IREE's CUDA code (the test lists it), not looked into further: IREE is kept as it is for the CPU and Float16 (round 10).
+

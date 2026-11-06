@@ -330,10 +330,10 @@ static bool seg_flush(oplan *pl, const sk_program *p, int32_t *steps, uint32_t *
 	return s->session != NULL;
 }
 
-/* an ONNX node or a named composite (translated into the segment's model), not a whole loaded model (a segment of its own) */
+/* an ONNX node or a named operation (translated into the segment's model), not a whole loaded model (a segment of its own) */
 static bool is_node(const sk_step *s)
 {
-	return s->op == SKOP_EXTERNAL && !bo_attr(s, "onnx_model");
+	return (s->op == SKOP_EXTERNAL && !bo_attr(s, "onnx_model")) || SKOP_IS_NAMED(s->op);
 }
 
 static sk_status bo_compile(void *state, const sk_program *p, const char *const *options, size_t noptions, void **plan_out)
@@ -365,7 +365,7 @@ static sk_status bo_compile(void *state, const sk_program *p, const char *const 
 			seg_of[i] = -1;
 			if (s->kind != SK_STEP_OP || s->op == SKOP_CONSTANT) continue;
 			if (s->op == SKOP_EXTERNAL && !is_node(s)) { sg += ncur ? 1 : 0; ncur = 0; seg_of[i] = sg++; continue; }
-			if (s->op == SKOP_EXTERNAL_OUTPUT && !is_node(&p->steps[s->operands[0]])) { seg_of[i] = seg_of[s->operands[0]]; continue; }
+			if (s->op == SKOP_RESULT && !is_node(&p->steps[s->operands[0]])) { seg_of[i] = seg_of[s->operands[0]]; continue; }
 			seg_of[i] = sg;
 			ncur++;
 		}
@@ -379,7 +379,7 @@ static sk_status bo_compile(void *state, const sk_program *p, const char *const 
 			int32_t sl = s->operands[j];
 
 			if (seg_of[sl] >= 0 && seg_of[sl] != seg_of[i]) keep[sl] = true;
-			if (s->op == SKOP_EXTERNAL_OUTPUT && !is_node(&p->steps[sl])) keep[sl] = false;
+			if (s->op == SKOP_RESULT && !is_node(&p->steps[sl])) keep[sl] = false;
 		}
 	}
 	for (uint32_t i = 0; i < p->noutputs; i++) keep[p->outputs[i]] = true;
@@ -390,7 +390,7 @@ static sk_status bo_compile(void *state, const sk_program *p, const char *const 
 		const sk_step *s = &p->steps[i];
 
 		if (s->kind != SK_STEP_OP || s->op == SKOP_CONSTANT) continue;
-		if (s->op == SKOP_EXTERNAL_OUTPUT && !is_node(&p->steps[s->operands[0]])) continue;
+		if (s->op == SKOP_RESULT && !is_node(&p->steps[s->operands[0]])) continue;
 		if (s->op == SKOP_EXTERNAL && !is_node(s)) {
 			seg *e;
 
@@ -409,7 +409,7 @@ static sk_status bo_compile(void *state, const sk_program *p, const char *const 
 			for (uint32_t j = 0; j < p->nsteps; j++) {
 				const sk_step *o = &p->steps[j];
 
-				if (o->kind == SK_STEP_OP && o->op == SKOP_EXTERNAL_OUTPUT && o->operands[0] == (int32_t)i && (uint32_t)o->iv[0] < e->nouts) e->out_slots[o->iv[0]] = (int32_t)j;
+				if (o->kind == SK_STEP_OP && o->op == SKOP_RESULT && o->operands[0] == (int32_t)i && (uint32_t)o->iv[0] < e->nouts) e->out_slots[o->iv[0]] = (int32_t)j;
 			}
 			continue;
 		}
@@ -553,27 +553,35 @@ static const DLManagedTensorVersioned *slot_tensor(const sk_program *p, const DL
 
 /* A GroupQueryAttention present key or value written over the very tensor that is its past key or value, which nothing else reads: the operator
  * updates its cache in place (the buffer is shared) and that is how it is meant to be used. */
-static bool gqa_in_place(const sk_program *p, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, int32_t slot, const DLManagedTensorVersioned *dst)
+/* the slot of the past key or value whose buffer the GroupQueryAttention result `slot` (a present key or value) updates, or -1 */
+static int32_t gqa_past_slot(const sk_program *p, int32_t slot)
 {
 	const sk_step *o = &p->steps[slot], *es;
 	bo_node nd;
 	uint32_t want, pos = 0;
-	const DLManagedTensorVersioned *past;
 
-	if (o->kind != SK_STEP_OP || o->op != SKOP_EXTERNAL_OUTPUT) return false;
+	if (o->kind != SK_STEP_OP || o->op != SKOP_RESULT) return -1;
 	es = &p->steps[o->operands[0]];
-	if (es->op != SKOP_EXTERNAL || (o->iv[0] != 1 && o->iv[0] != 2)) return false;
+	if ((es->op != SKOP_EXTERNAL && es->op != SKOP_ATTENTION_KV) || (o->iv[0] != 1 && o->iv[0] != 2)) return -1;
 	if (bo_node_of(es, &nd)) {
-		if (strcmp(nd.op, "GroupQueryAttention")) return false;
+		if (strcmp(nd.op, "GroupQueryAttention")) return -1;
 		want = o->iv[0] == 1 ? 3 : 4;   /* past_key, past_value */
-		if (want >= nd.nin || !nd.present[want]) return false;
+		if (want >= nd.nin || !nd.present[want]) return -1;
 		for (uint32_t i = 0; i < want; i++) if (nd.present[i]) pos++;
 	} else {
-		if (!es->name || strcmp(es->name, "attention_kv")) return false;
+		if (es->op != SKOP_ATTENTION_KV) return -1;
 		pos = o->iv[0] == 1 ? 3 : 4;   /* the key cache, the value cache */
 	}
-	if (pos >= es->noperands || consumers(p, es->operands[pos]) != 1) return false;
-	past = slot_tensor(p, params, inputs, es->operands[pos]);
+	return pos < es->noperands ? es->operands[pos] : -1;
+}
+
+static bool gqa_in_place(const sk_program *p, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, int32_t slot, const DLManagedTensorVersioned *dst)
+{
+	int32_t ps = gqa_past_slot(p, slot);
+	const DLManagedTensorVersioned *past;
+
+	if (ps < 0 || consumers(p, ps) != 1) return false;
+	past = slot_tensor(p, params, inputs, ps);
 	return past && same_tensor(past, dst);
 }
 
@@ -754,13 +762,16 @@ static bool copy_into(DLManagedTensorVersioned *dst, DLManagedTensorVersioned *s
 
 /* outputs: per program output, a destination (written) or NULL (a new tensor is stored there). Returns SK_E_UNSUPPORTED (nothing done) for runs
  * the reference backend defines. */
+static sk_status bo_transfer(void *state, const DLManagedTensorVersioned *src, const char *dst_device, DLManagedTensorVersioned **out);
+static sk_status private_copy(const DLManagedTensorVersioned *src, DLManagedTensorVersioned **out);
+
 static sk_status run_plan(oplan *pl, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
 {
 	const sk_program *p = pl->prog;
 	run r;
 	bool ok = true, redo = false, any_dst = false;
 	uint32_t made = 0;
-	DLManagedTensorVersioned **dst = malloc((p->noutputs ? p->noutputs : 1) * sizeof *dst), **slot_dst = NULL;
+	DLManagedTensorVersioned **dst = malloc((p->noutputs ? p->noutputs : 1) * sizeof *dst), **slot_dst = NULL, **priv = NULL;
 	bool *is_direct = NULL;
 	sk_status st;
 
@@ -804,6 +815,7 @@ static sk_status run_plan(oplan *pl, const DLManagedTensorVersioned *const *para
 			const char **out_names = malloc((nall ? nall : 1) * sizeof(char *));
 			OrtValue **out = calloc(nall ? nall : 1, sizeof(OrtValue *));
 			OrtValue **direct = NULL;
+			OrtValue **privin = calloc(s->m.nout ? s->m.nout : 1, sizeof(OrtValue *));
 			bool bound = pl->dev >= 0;
 
 			for (uint32_t j = 0; j < s->m.nin && ok; j++) {
@@ -821,11 +833,39 @@ static sk_status run_plan(oplan *pl, const DLManagedTensorVersioned *const *para
 					if (slot_dst[sl] && (direct[k] = direct_value(pl, params, inputs, sl, slot_dst[sl]))) { is_direct[sl] = true; bound = true; }
 				}
 			}
+			/* a key or value cache of GroupQueryAttention that is not written over its past: ONNX Runtime would write the new rows into a buffer of its
+			 * own and leave the other rows undefined, where attention_kv keeps them. The past is copied into a tensor of ours, which the operator then
+			 * updates in place (the input and the output are bound to it) */
+			for (uint32_t k = 0; k < s->m.nout && ok; k++) {
+				int32_t sl = s->m.out_slot[k], ps = gqa_past_slot(p, sl);
+				const DLManagedTensorVersioned *past;
+				DLManagedTensorVersioned *cp = NULL;
+				void *t1 = NULL, *t2 = NULL;
+				uint32_t j = 0;
+
+				if (ps < 0 || (direct && direct[k])) continue;
+				{   /* one buffer for the past and the present (the cache of a fixed size), as attention_kv and kv_cache="shared" models have it */
+					const sk_step *rs = &p->steps[sl], *pst = &p->steps[ps];
+					bool same = rs->ndim == pst->ndim && rs->ndim > 0 && rs->dtype == pst->dtype;
+					for (int a = 0; same && a < rs->ndim; a++) if (rs->dims[a] < 0 || rs->dims[a] != pst->dims[a]) same = false;
+					if (!same) continue;
+				}
+				for (; j < s->m.nin && s->m.in_slot[j] != ps; j++) {}
+				if (j == s->m.nin || !(past = slot_tensor(p, params, inputs, ps))) continue;
+				if (private_copy(past, &cp) != SK_OK) { ok = false; break; }
+				if (!direct) direct = calloc(s->m.nout ? s->m.nout : 1, sizeof(OrtValue *));
+				if (!priv) priv = calloc(p->nsteps ? p->nsteps : 1, sizeof *priv);
+				priv[sl] = cp;
+				in[j] = privin[k] = bo_value_from_tensor(cp, &t1);
+				direct[k] = bo_value_from_tensor(cp, &t2);
+				if (!in[j] || !direct[k] || t1 || t2) { ok = bo_fail(SK_E_BACKEND, "GroupQueryAttention: the private copy of a cache cannot be bound"); break; }
+				bound = true;
+			}
 			if (ok) {
 				OrtStatus *rs = NULL;
 
 				if (bound) {
-					uint64_t gsig = s->graph ? graph_sig(pl, s, inputs, dst, scalars) : 0;
+					uint64_t gsig = s->graph && !priv ? graph_sig(pl, s, inputs, dst, scalars) : 0;   /* a private copy is at a new address every run: not captured */
 					void **smem = NULL;
 					OrtValue **dvs = NULL;
 					uint32_t nsmem = 0;
@@ -854,7 +894,7 @@ static sk_status run_plan(oplan *pl, const DLManagedTensorVersioned *const *para
 					if (!ok && direct) {
 						/* probably a destination of the wrong shape (a dimension that is only known now): made apart, the copy says what is wrong */
 						bool had = false;
-						for (uint32_t k = 0; k < s->m.nout; k++) if (direct[k]) { bo_api->ReleaseValue(direct[k]); direct[k] = NULL; is_direct[s->m.out_slot[k]] = false; had = true; }
+						for (uint32_t k = 0; k < s->m.nout; k++) if (direct[k] && !(priv && priv[s->m.out_slot[k]])) { bo_api->ReleaseValue(direct[k]); direct[k] = NULL; if (is_direct) is_direct[s->m.out_slot[k]] = false; had = true; }
 						if (had) ok = run_bound(pl, s, in_names, in, out_names, nall, NULL, out, 0, NULL, 0, NULL);
 					}
 				} else {
@@ -892,10 +932,17 @@ static sk_status run_plan(oplan *pl, const DLManagedTensorVersioned *const *para
 				}
 			}
 			for (uint32_t k = 0; k < s->m.nout; k++) {
-				if (ok && out[k]) { r.vals[s->m.out_slot[k]] = out[k]; r.owned[s->m.out_slot[k]] = true; }
+				int32_t sl = s->m.out_slot[k];
+				if (priv && priv[sl]) {   /* the private copy holds the result: a value over it for later segments */
+					void *tmp = NULL;
+					if (out[k]) { bo_api->ReleaseValue(out[k]); out[k] = NULL; }
+					if (ok) { r.vals[sl] = bo_value_from_tensor(priv[sl], &tmp); r.owned[sl] = true; }
+				} else if (ok && out[k]) { r.vals[sl] = out[k]; r.owned[sl] = true; }
 				else if (out[k]) bo_api->ReleaseValue(out[k]);
 				if (direct && direct[k]) bo_api->ReleaseValue(direct[k]);
+				if (privin[k]) bo_api->ReleaseValue(privin[k]);
 			}
+			free(privin);
 			for (uint32_t k = 0; k < s->m.nchk; k++) if (out[s->m.nout + k]) bo_api->ReleaseValue(out[s->m.nout + k]);
 			free(direct);
 			free(in_names); free(in); free(out_names); free(out);
@@ -908,6 +955,14 @@ static sk_status run_plan(oplan *pl, const DLManagedTensorVersioned *const *para
 			DLManagedTensorVersioned *t;
 
 			if (dst[made] && is_direct[sl] && slot_dst[sl] == dst[made]) continue;   /* ONNX Runtime wrote it where it belongs */
+			if (priv && priv[sl]) {   /* a cache updated in a private copy: copied, or handed over */
+				if (dst[made]) { if (!(ok = copy_into(dst[made], priv[sl]))) break; continue; }
+				outputs[made] = priv[sl];
+				priv[sl] = NULL;
+				if (r.vals[sl] && r.owned[sl]) { bo_api->ReleaseValue(r.vals[sl]); }
+				r.vals[sl] = NULL; r.owned[sl] = false;
+				continue;
+			}
 			if (!v) { ok = bo_fail(SK_E_INTERNAL, "Internal error: output slot %d was not computed", sl); break; }
 			r.vals[sl] = NULL;   /* the DLPack tensor owns it now */
 			r.owned[sl] = false;
@@ -923,7 +978,8 @@ static sk_status run_plan(oplan *pl, const DLManagedTensorVersioned *const *para
 	}
 	if (!ok) for (uint32_t i = 0; i < made && i < p->noutputs; i++) if (!dst[i] && outputs[i]) { outputs[i]->deleter(outputs[i]); outputs[i] = NULL; }
 	st = ok ? SK_OK : redo ? SK_E_UNSUPPORTED : sk_last_error()->status != SK_OK ? sk_last_error()->status : SK_E_BACKEND;
-	run_free(&r);
+	run_free(&r);   /* the values over private copies first, then the copies */
+	if (priv) { for (uint32_t i = 0; i < p->nsteps; i++) if (priv[i]) priv[i]->deleter(priv[i]); free(priv); }
 	free(slot_dst); free(is_direct); free(dst);
 	return st;
 }
@@ -1083,6 +1139,8 @@ static sk_status bo_run_async(void *state, void *plan, const DLManagedTensorVers
 				if (d && (a->direct[k] = direct_value(pl, params, inputs, sl, d))) a->outv[k] = a->direct[k];
 			}
 		}
+		for (uint32_t k = 0; k < a->nout; k++)   /* a GroupQueryAttention cache that is not written over its past: the synchronous path copies it first */
+			if (gqa_past_slot(p, s->m.out_slot[k]) >= 0 && !(a->direct && a->direct[k])) { actx_free(a); return SK_E_UNSUPPORTED; }
 	}
 	if (ok && !bo_check(bo_api->CreateRunOptions(&a->ro))) ok = false;
 	if (!ok) { actx_free(a); return sk_last_error()->status != SK_OK ? sk_last_error()->status : SK_E_BACKEND; }
@@ -1208,6 +1266,37 @@ static sk_status bo_transfer(void *state, const DLManagedTensorVersioned *src, c
 	return SK_OK;
 }
 
+/* a copy of src in memory of its own on the same device (host memory, or the same CUDA device) */
+static sk_status private_copy(const DLManagedTensorVersioned *src, DLManagedTensorVersioned **out)
+{
+	char devn[24];
+
+	if (!host_tensor(src)) {
+		snprintf(devn, sizeof devn, "cuda:%d", (int)src->dl_tensor.device.device_id);
+		return bo_transfer(NULL, src, devn, out);
+	}
+	{
+		int64_t off, st[SK_MAX_NDIM];
+		size_t len = span_of(src, &off);
+		moved *t = calloc(1, sizeof *t);
+
+		t->m = *src;
+		strides_of(&src->dl_tensor, st);
+		for (int i = 0; i < src->dl_tensor.ndim; i++) { t->shape[i] = src->dl_tensor.shape[i]; t->strides[i] = st[i]; }
+		t->mem = malloc(len ? len : 1);
+		if (len) memcpy(t->mem, data_of(src) - off, len);
+		t->m.flags = 0;
+		t->m.dl_tensor.data = t->mem;
+		t->m.dl_tensor.byte_offset = (uint64_t)off;
+		t->m.dl_tensor.shape = t->shape;
+		t->m.dl_tensor.strides = t->strides;
+		t->m.manager_ctx = t;
+		t->m.deleter = moved_deleter;
+		*out = &t->m;
+		return SK_OK;
+	}
+}
+
 /* copies between host and CUDA memory (contiguous tensors) */
 static sk_status bo_copy(void *state, DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src)
 {
@@ -1235,6 +1324,14 @@ static void bo_shutdown(void *state)
 {
 	(void)state;
 	bo_backend_shutdown();
+}
+
+/* the named operations the translation runs whole (or fuses), and the external nodes of ONNX models: the ONNX writer's claims */
+static bool bo_claims(void *state, const sk_program *p, uint32_t step, char *why, size_t whylen)
+{
+	(void)state;
+	if (bo_host->struct_size < offsetof(sk_host_api, onnx_claims) + sizeof bo_host->onnx_claims || !bo_host->onnx_claims) return false;
+	return bo_host->onnx_claims(p, step, why, whylen);
 }
 
 sk_status bo_register(sk_register_backend_fn reg)
@@ -1291,6 +1388,7 @@ sk_status bo_register(sk_register_backend_fn reg)
 	b.copy = bo_copy;
 	b.shutdown = bo_shutdown;
 	b.memory_in_use = bo_memory_in_use;
+	b.claims = bo_claims;
 	return reg(&b);
 }
 

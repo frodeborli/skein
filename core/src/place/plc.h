@@ -104,6 +104,9 @@ typedef struct {
 	 * (nsteps x SK_MAX_NDIM, -1 unknown): the estimates use them before the extent */
 	const int64_t *dims_max, *dims_typ;
 	int mode;
+	/* optional, nsteps x ndev: a named operation that target d does not claim runs as its decomposition: the operations of that beyond one, the
+	 * bytes their results take (at the typical sizes), the largest of them (at the maximum sizes). NULL: every target runs every step whole */
+	const uint32_t *decomp_ops; const uint64_t *decomp_bytes, *decomp_peak;
 	/* can target d run step i (a program of that one step)? NULL: every target runs everything */
 	bool (*allow)(void *ctx, uint32_t step, uint32_t d);
 	void *allow_ctx;

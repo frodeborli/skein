@@ -1,5 +1,5 @@
 /* ONNX operators as external nodes: an operator the primitives cannot express (opaque), or one that is better kept whole, such as
- * com.microsoft.GroupQueryAttention (a composite: the importer gives it a decomposition into primitives for the other backends). The node's
+ * com.microsoft.GroupQueryAttention (the importer gives it a decomposition into primitives for the other backends, which do not claim it). The node's
  * attributes carry the NodeProto of the original model (onnx_node) and what is needed to emit it again inside one session. */
 #include "onnxw.h"
 #include "../pbr.h"

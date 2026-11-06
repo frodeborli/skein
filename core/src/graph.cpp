@@ -1,4 +1,4 @@
-/* Graphs: program construction from an expression DAG, plan caching, backend selection, substitution (with_inputs, composites),
+/* Graphs: program construction from an expression DAG, plan caching, backend selection, substitution (with_inputs, decompositions),
  * synchronous runs and copies. Ported from ext-buffers-graph (graph.c, backend.c). */
 #include "graph.h"
 #include <cinttypes>
@@ -112,14 +112,12 @@ Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim
 			s.kind = SK_STEP_OP;
 			iv_lists[oi].assign(x->iv.begin(), x->iv.end());
 			s.fv = x->fv;
-			if (x->op == SKOP_EXTERNAL) {
+			if (x->ext) {   /* an external node or a named operation */
 				s.name = x->ext->name.c_str();
 				s.attrs = x->ext->attrs.v.data();
 				s.nattrs = (uint32_t)x->ext->attrs.v.size();
-				s.backends = x->ext->backend_ptrs.data();
-				s.nbackends = (uint32_t)x->ext->backend_ptrs.size();
-				s.decomposable = x->ext->decompose != nullptr;
-				if (x->ext->decompose) { b->has_decomp = true; if (x->ext->backends.empty()) b->has_unnamed = true; }
+				s.decomposable = SKOP_IS_NAMED(x->op) || x->ext->decompose != nullptr;
+				if (s.decomposable) b->has_named = true;
 				prog->exts.push_back(x->ext);
 				extkeys.append(x->ext->key);
 				extkeys.push_back(0);
@@ -139,6 +137,7 @@ Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim
 		for (int i = 0; i < x->t.ndim; i++) prog->dims[oi * MAX_NDIM + i] = x->t.dims[i];
 		expr_slot[oi] = (int32_t)prog->steps.size();
 		prog->steps.push_back(s);
+		prog->step_expr.push_back(x);
 	}
 	/* outputs */
 	{
@@ -228,9 +227,12 @@ static sk_expr *value_node(sk_context *ctx, const sk_value &v)
 /* a rebuilt node: inference again (it may now know more), except for the leaves whose type is their own */
 static sk_expr *rebuild(sk_context *ctx, const sk_expr *x, std::vector<sk_expr *> &ops)
 {
-	if (x->op == SKOP_FULL || x->op == SKOP_ARANGE || x->op == SKOP_EXTERNAL || x->op == SKOP_EXTERNAL_OUTPUT) {
+	if (SKOP_IS_NAMED(x->op)) return named_node(ctx, x->op, ops.data(), (uint32_t)ops.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size());
+	if (x->op == SKOP_FULL || x->op == SKOP_ARANGE || x->op == SKOP_EXTERNAL || x->op == SKOP_RESULT) {
+		Type t = x->t;
+		if (x->op == SKOP_RESULT && SKOP_IS_NAMED(ops[0]->op) && (size_t)x->iv[0] < ops[0]->ext->outputs.size()) t = ops[0]->ext->outputs[(size_t)x->iv[0]];   /* inferred again */
 		for (sk_expr *o : ops) retain(o);
-		sk_expr *r = expr_new(ctx, x->op, x->t, ops.data(), (uint32_t)ops.size(), x->iv.data(), (uint32_t)x->iv.size(), x->fv);
+		sk_expr *r = expr_new(ctx, x->op, t, ops.data(), (uint32_t)ops.size(), x->iv.data(), (uint32_t)x->iv.size(), x->fv);
 		r->ext = x->ext;
 		return r;
 	}
@@ -240,11 +242,11 @@ static sk_expr *rebuild(sk_context *ctx, const sk_expr *x, std::vector<sk_expr *
 }
 
 bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const std::vector<sk_expr *> &roots, std::vector<sk_expr *> &results,
-	const std::vector<std::string> *known_inputs, int expand)
+	const std::vector<std::string> *known_inputs, const std::set<const sk_expr *> *expand, const std::map<const sk_expr *, sk_expr *> *replace)
 {
 	Dfs d;
 	std::unordered_map<const sk_expr *, sk_expr *> memo;                     /* node -> its replacement (owned) */
-	std::unordered_map<const sk_expr *, std::vector<sk_expr *>> xout;        /* composite -> the outputs of its decomposition (owned) */
+	std::unordered_map<const sk_expr *, std::vector<sk_expr *>> xout;        /* a node with several results -> the outputs of its decomposition (owned) */
 	std::vector<bool> used(nb, false);
 	bool ok = true;
 
@@ -252,14 +254,19 @@ bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const st
 	for (uint32_t oi = 0; oi < d.order.size() && ok; oi++) {
 		sk_expr *x = d.order[oi], *nv = nullptr;
 
-		if (expand && x->op == SKOP_EXTERNAL_OUTPUT) {
+		if (replace) {
+			auto rit = replace->find(x);
+			if (rit != replace->end()) { memo[x] = retain(rit->second); continue; }
+		}
+
+		if (expand && x->op == SKOP_RESULT) {
 			auto it = xout.find(x->in[0]);
 
 			if (it != xout.end()) {
 				size_t k = (size_t)x->iv[0];
 
 				if (k >= it->second.size() || !it->second[k]) {
-					fail(SK_E_INTERNAL, "The decomposition of '%s' does not provide output %zu", x->in[0]->ext->name.c_str(), k);
+					fail(SK_E_INTERNAL, "The decomposition of '%s' does not provide result %zu", x->in[0]->ext->name.c_str(), k);
 					ok = false;
 					break;
 				}
@@ -289,7 +296,14 @@ bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const st
 				ops[j] = memo.at(x->in[j]);
 				if (ops[j] != x->in[j]) changed = true;
 			}
-			if (expand && x->op == SKOP_EXTERNAL && x->ext->decompose && (expand == 1 || x->ext->backends.empty())) {
+			if (expand && expand->count(x) && SKOP_IS_NAMED(x->op)) {
+				std::vector<sk_expr *> outs;
+
+				clear_error();
+				if (!decompose_named(ctx, x, ops, outs)) { ok = false; break; }
+				if (named_noutputs(x->op) == 1) nv = outs[0];   /* the value itself */
+				else { xout[x] = outs; nv = nullptr; }
+			} else if (expand && expand->count(x) && x->op == SKOP_EXTERNAL && x->ext->decompose) {
 				std::vector<sk_expr *> outs(x->ext->outputs.size(), nullptr);
 				sk_status st;
 
@@ -396,26 +410,35 @@ static bool supports(BackendRec *r, const sk_program *p, char *why, size_t n)
 	return !r->b.supports || r->b.supports(r->b.state, p, why, n);
 }
 
-/* can the named backend (or, without a name, some backend) run the program as it is? true for an unknown name: selecting it reports */
-static bool backend_runs(const std::string &explicit_name, const sk_program *p)
-{
-	if (!explicit_name.empty()) {
-		BackendRec *r = backend_find(explicit_name.c_str());
-		return !r || supports(r, p, nullptr, 0);
-	}
-	for (size_t i = 0; i < backend_count(); i++) if (supports(backend_at(i), p, nullptr, 0)) return true;
-	return false;
-}
+static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require);
 
-static BackendRec *select_backend(sk_context *ctx, const std::string &explicit_name, const std::vector<const DLManagedTensorVersioned *> &params, const std::vector<const DLManagedTensorVersioned *> &ins, const sk_program *p)
+/* the backend that runs b: the named one, else by the device of the tensors, the default backend and priority, the first that supports
+ * the program it would get (its bound: the named operations it does not claim decomposed). *eb: that bound. */
+static BackendRec *select_backend(sk_graph *g, Bound *b, const std::vector<const DLManagedTensorVersioned *> &params, const std::vector<const DLManagedTensorVersioned *> &ins, Bound **eb)
 {
+	sk_context *ctx = g->ctx;
+	const std::string &explicit_name = g->backend;
+	bool require = kernels_required(g->options);
+	const sk_program *p = &b->prog->p;
+	auto prog_for = [&](BackendRec *r) -> const sk_program * {
+		Bound *x = b->has_named ? for_backend(ctx, b, r, require) : b;
+		if (!x) return nullptr;
+		*eb = x;
+		return &x->prog->p;
+	};
+	auto runs = [&](BackendRec *r) -> bool {
+		const sk_program *q = prog_for(r);
+		if (!q) { clear_error(); return false; }
+		return supports(r, q, nullptr, 0);
+	};
 	const DLDevice *dev = nullptr;
 	std::string devname = "cpu", deflt;
 
+	*eb = b;
 	if (!explicit_name.empty()) {
 		BackendRec *r = backend_find(explicit_name.c_str());
-		if (!r) fail(SK_E_VALUE, "Unknown backend '%s'", explicit_name.c_str());
-		return r;
+		if (!r) { fail(SK_E_VALUE, "Unknown backend '%s'", explicit_name.c_str()); return nullptr; }
+		return prog_for(r) ? r : nullptr;
 	}
 	for (size_t q = 0; q < params.size() + ins.size(); q++) {
 		const DLDevice &d = (q < params.size() ? params[q] : ins[q - params.size()])->dl_tensor.device;
@@ -437,11 +460,14 @@ static BackendRec *select_backend(sk_context *ctx, const std::string &explicit_n
 		BackendRec *r = backend_find(deflt.c_str());
 
 		if (!r) { fail(SK_E_VALUE, "The default backend is an unknown backend '%s'", deflt.c_str()); return nullptr; }
-		if (backend_lists(r, dev) && supports(r, p, nullptr, 0)) return r;
+		if (backend_lists(r, dev) && runs(r)) return r;
 	}
 	for (size_t i = 0; i < backend_count(); i++) {
 		BackendRec *r = backend_at(i);
-		if (backend_lists(r, dev) && supports(r, p, nullptr, 0)) return r;
+		if (backend_lists(r, dev) && runs(r)) return r;
+	}
+	if (require) {   /* the reason: the first candidate's decomposition */
+		for (size_t i = 0; i < backend_count(); i++) if (backend_lists(backend_at(i), dev) && !prog_for(backend_at(i))) return nullptr;
 	}
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		if (p->steps[i].kind == SK_STEP_OP && p->steps[i].op == SKOP_EXTERNAL) {
@@ -506,7 +532,9 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 	if (!supports(be, &prog->p, why, sizeof why)) {
 		for (const sk_step &s : prog->steps) {
 			if (s.kind == SK_STEP_OP && s.op == SKOP_EXTERNAL) {
-				fail(SK_E_VALUE, "Backend '%s' cannot run this graph: it contains '%s', an external node that only the backends it names can run", be->name.c_str(), s.name);
+				char why[200];
+				if (backend_claims(be, &prog->p, (uint32_t)(&s - prog->steps.data()), why, sizeof why)) continue;
+				fail(SK_E_VALUE, "Backend '%s' cannot run this graph: it contains '%s', an external node that only a backend that claims it can run", be->name.c_str(), s.name);
 				return nullptr;
 			}
 		}
@@ -615,34 +643,137 @@ static bool check_dims(sk_graph *g, const sk_binding *bindings, size_t n)
 	return true;
 }
 
-/* the same outputs with composites replaced by their decompositions */
-static Bound *expand_bound(sk_context *ctx, Bound *b, int mode)
+/* the same outputs with these nodes replaced by their decompositions */
+Bound *bound_expand(sk_context *ctx, Bound *b, const std::set<const sk_expr *> &nodes)
 {
 	std::vector<sk_expr *> res;
 	Bound *nb;
 
-	if (!substitute(ctx, nullptr, 0, b->roots, res, nullptr, mode)) return nullptr;
+	if (!substitute(ctx, nullptr, 0, b->roots, res, nullptr, &nodes)) return nullptr;
 	nb = bound_build(res, b->prog->ranges);
 	for (sk_expr *r : res) release(r);
 	return nb;
 }
 
-Bound *bound_decomposed(sk_context *ctx, Bound *b) { return expand_bound(ctx, b, 1); }
-
-/* placed: does every target's backend name every composite of the program? */
-static bool composites_run_whole(sk_graph *g, Bound *b)
+/* every decomposable step, until none is left (a decomposition may hold named operations); owned by b ("*") */
+static Bound *decomposed_chain(sk_context *ctx, Bound *b)
 {
-	std::vector<std::string> bes = placement_backends(g->options, g->backend);
+	Bound *cur = b;
 
-	for (const sk_step &s : b->prog->steps) {
-		if (s.kind != SK_STEP_OP || s.op != SKOP_EXTERNAL || !s.decomposable) continue;
-		for (const std::string &be : bes) {
-			bool named = false;
-			for (uint32_t k = 0; k < s.nbackends; k++) if (be == s.backends[k]) named = true;
-			if (!named) return false;
+	for (int round = 0; round < 16; round++) {
+		std::set<const sk_expr *> nodes;
+		for (uint32_t i = 0; i < cur->prog->steps.size(); i++) if (cur->prog->steps[i].decomposable) nodes.insert(cur->prog->step_expr[i]);
+		if (nodes.empty()) return cur;
+		std::unique_ptr<Bound> &slot = cur->expanded["*"];
+		if (!slot && !(slot.reset(bound_expand(ctx, cur, nodes)), slot)) return nullptr;
+		cur = slot.get();
+	}
+	fail(SK_E_INTERNAL, "The decompositions do not end");
+	return nullptr;
+}
+
+/* a copy that its caller owns: graph_program_primitives() */
+Bound *bound_decomposed(sk_context *ctx, Bound *b)
+{
+	Bound *d = decomposed_chain(ctx, b);
+	if (!d) return nullptr;
+	std::vector<sk_dim_range> r = d->prog->ranges;
+	return bound_build(d->roots, r);
+}
+
+bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t *ops, uint64_t *bytes, uint64_t *peak)
+{
+	sk_context *ctx = x->ctx;
+	std::vector<sk_expr *> ph, outs;
+	bool ok = true;
+
+	*ops = 0; *bytes = 0; *peak = 0;
+	for (size_t j = 0; j < in.size() && ok; j++) {
+		sk_dim d[SK_MAX_NDIM];
+		sk_expr *e = nullptr;
+		for (int a = 0; a < in[j].ndim && a < SK_MAX_NDIM; a++) { d[a].value = in[j].dims[a]; d[a].symbol = nullptr; d[a].name = nullptr; }
+		if (sk_input(ctx, "#", (sk_dtype)in[j].dtype, in[j].ndim, d, &e) != SK_OK) ok = false; else ph.push_back(e);
+	}
+	if (ok && SKOP_IS_NAMED(x->op)) ok = decompose_named(ctx, x, ph, outs);
+	else if (ok && x->ext && x->ext->decompose) {
+		outs.assign(x->ext->outputs.size(), nullptr);
+		ok = x->ext->decompose(x->ext->user_data, ctx, (const sk_expr *const *)ph.data(), ph.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size(), outs.data(), outs.size()) == SK_OK;
+	} else ok = false;
+	for (sk_expr *e : outs) if (!e) ok = false;
+	if (ok) {
+		std::unique_ptr<Bound> b(bound_build(outs, {}));
+		Bound *d = b ? decomposed_chain(ctx, b.get()) : nullptr;
+		if (!d) ok = false;
+		for (uint32_t i = 0; ok && i < d->prog->p.nsteps; i++) {
+			const sk_step &s = d->prog->steps[i];
+			uint64_t n = 1;
+			if (s.kind != SK_STEP_OP || s.op == SKOP_CONSTANT || s.op == SKOP_RESULT) continue;
+			(*ops)++;
+			if (s.dtype < 0 || s.ndim < 0) continue;
+			for (int a = 0; a < s.ndim; a++) n *= s.dims[a] > 0 ? (uint64_t)s.dims[a] : 1;
+			n = (n * desc(s.dtype).bits + 7) / 8;
+			*bytes += n;
+			if (n > *peak) *peak = n;
 		}
 	}
-	return true;
+	for (sk_expr *e : outs) if (e) release(e);
+	for (sk_expr *e : ph) release(e);
+	if (!ok) clear_error();
+	return ok;
+}
+
+bool kernels_required(const std::vector<std::string> &options)
+{
+	for (const std::string &o : options) if (o == "require_kernels=true" || o == "require_kernels=1") return true;
+	return false;
+}
+
+bool backend_claims(BackendRec *be, const sk_program *p, uint32_t i, char *why, size_t whylen)
+{
+	if (why && whylen) why[0] = 0;
+	if (!be->b.claims || be->b.struct_size < offsetof(sk_backend, claims) + sizeof be->b.claims) {
+		if (why && whylen) snprintf(why, whylen, "the backend claims no operations");
+		return false;
+	}
+	return be->b.claims(be->b.state, p, i, why, whylen);
+}
+
+/* the bound backend `be` runs: the steps it does not claim replaced by their decompositions, again on the result until it claims every
+ * named step left. require: the decomposition of a named operation is an error (require_kernels). Cached per backend. */
+static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require)
+{
+	auto it = b->resolved.find(be->name);
+	if (it != b->resolved.end()) return it->second;
+	Bound *cur = b;
+	for (int round = 0; round < 16 && cur->has_named; round++) {
+		std::set<const sk_expr *> nodes;
+		std::vector<std::string> why_all;
+		const sk_program *p = &cur->prog->p;
+
+		for (uint32_t i = 0; i < p->nsteps; i++) {
+			const sk_step &s = p->steps[i];
+			char why[200];
+
+			if (!s.decomposable || backend_claims(be, p, i, why, sizeof why)) continue;
+			if (require && SKOP_IS_NAMED(s.op)) {
+				fail(SK_E_VALUE, "require_kernels: %s (step %u) would be decomposed on %s: %s", s.op_name, i, be->name.c_str(), why[0] ? why : "not claimed");
+				return nullptr;
+			}
+			nodes.insert(cur->prog->step_expr[i]);
+			if (SKOP_IS_NAMED(s.op)) why_all.push_back(std::string(s.op_name) + " on " + be->name + ": " + (why[0] ? why : "not claimed"));
+		}
+		if (nodes.empty()) break;
+		std::unique_ptr<Bound> &slot = cur->expanded[be->name];
+		if (!slot) {
+			slot.reset(bound_expand(ctx, cur, nodes));
+			if (!slot) return nullptr;
+			slot->decomposed = cur->decomposed;
+			slot->decomposed.insert(slot->decomposed.end(), why_all.begin(), why_all.end());
+		}
+		cur = slot.get();
+	}
+	b->resolved[be->name] = cur;
+	return cur;
 }
 
 /* the plan of b's program specialised to the shapes of rp's inputs (and the scalars that shape values were computed from), or b's own plan when
@@ -714,18 +845,6 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 	sk_context *ctx = g->ctx;
 	BackendRec *be;
 
-	if (b->has_unnamed) {   /* composites that no backend runs as one kernel: their decompositions, whichever backend computes */
-		if (!b->expanded_u && !(b->expanded_u.reset(expand_bound(ctx, b, 2)), b->expanded_u)) return last_status();
-		return prepare_bound(g, b->expanded_u.get(), bindings, nb, rp);
-	}
-	if (b->has_decomp && placement_requested(g->options) && !composites_run_whole(g, b)) {   /* placed: a composite runs whole only where every target names it */
-		if (!b->expanded && !(b->expanded.reset(expand_bound(ctx, b, 1)), b->expanded)) return last_status();
-		return prepare_bound(g, b->expanded.get(), bindings, nb, rp);
-	}
-	if (b->has_decomp && !placement_requested(g->options) && !backend_runs(g->backend, &b->prog->p)) {   /* a composite that the backend does not name: its decomposition */
-		if (!b->expanded && !(b->expanded.reset(expand_bound(ctx, b, 1)), b->expanded)) return last_status();
-		return prepare_bound(g, b->expanded.get(), bindings, nb, rp);
-	}
 	rp.ins.assign(b->names.size(), nullptr);
 	for (size_t i = 0; i < b->names.size(); i++) {
 		const sk_binding *z = nullptr;
@@ -742,8 +861,12 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 	if (nb > b->names.size() && !check_unknown(b, bindings, nb, &g->in_names)) return last_status();
 	rp.params.clear();
 	for (sk_expr *p : b->params) rp.params.push_back(p->tensor);
-	if (placement_requested(g->options)) be = &placer_rec;   /* several targets: the placer runs the stages */
-	else if (!(be = select_backend(ctx, g->backend, rp.params, rp.ins, &b->prog->p))) return last_status();
+	if (placement_requested(g->options)) be = &placer_rec;   /* several targets: the placer runs the stages (and decomposes per stage) */
+	else {
+		Bound *eb = b;
+		if (!(be = select_backend(g, b, rp.params, rp.ins, &eb))) return last_status();
+		if (eb != b) return prepare_bound(g, eb, bindings, nb, rp);   /* the named operations it does not claim, decomposed: inputs and params as that bound has them */
+	}
 	if (b->be != be || !b->compiled) {
 		std::vector<std::string> opts = g->options;
 		std::string key = g->opt_key;
@@ -1257,8 +1380,6 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 		if (!slot) { g->cache.erase(req); return last_status(); }
 	}
 	Bound *b = slot.get();
-	if (b->has_unnamed) { if (!b->expanded_u && !(b->expanded_u.reset(expand_bound(g->ctx, b, 2)), b->expanded_u)) return last_status(); b = b->expanded_u.get(); }
-	if (b->has_decomp && !composites_run_whole(g, b)) { if (!b->expanded && !(b->expanded.reset(expand_bound(g->ctx, b, 1)), b->expanded)) return last_status(); b = b->expanded.get(); }
 	std::vector<std::string> opts = g->options;
 	opts.push_back("__backend=\"" + g->backend + "\"");
 	std::shared_ptr<Compiled> c = plan_for(g->ctx, b, &placer_rec, g->opt_key + g->backend, opts);

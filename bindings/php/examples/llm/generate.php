@@ -195,6 +195,10 @@ if ($opts['devices'] !== null) {   // the plan, and what the hand-overs between 
     $pp = $step->placement();
     fwrite(STDERR, $pp['report']);
     fprintf(STDERR, "hand-overs: %.1f per step, %.1f KB, %.3f ms of %.2f ms per step\n", $pp['handover']['transfers_per_run'], $pp['handover']['bytes_per_run'] / 1024, $pp['handover']['ms_per_run'], $pp['handover']['run_ms']);
+    foreach ($pp['ran'] ?? [] as $i => $r) {   // the stages as they ran: time per run (the first, compiling, included), and how the named operations ran there
+        $named = array_count_values($r['named']);
+        fprintf(STDERR, "  ran stage %d on %s: %.2f ms per run over %d runs after the first%s\n", $i, $r['target'], $r['ms_per_run'], $r['runs'], $named ? '; ' . implode(', ', array_map(fn($k, $v) => "$v x $k", array_keys($named), $named)) : '');
+    }
 }
 
 if ($opts['ids']) {

@@ -83,7 +83,7 @@ static uint64_t tensor_bytes(const DLManagedTensorVersioned *t)
 	return elems_bytes(n, dt);
 }
 
-static bool op_in_list(const sk_step *s) { return s->kind == SK_STEP_OP && s->op != SKOP_CONSTANT && s->op != SKOP_EXTERNAL_OUTPUT; }
+static bool op_in_list(const sk_step *s) { return s->kind == SK_STEP_OP && s->op != SKOP_CONSTANT && s->op != SKOP_RESULT; }
 
 static void pctx_init(pctx *c, const pl_place_in *in)
 {
@@ -151,7 +151,7 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 			for (uint32_t j = 0; j < s->noperands; j++) {
 				int32_t o = s->operands[j], po = c->step_pos[o];
 
-				if (po < 0 && p->steps[o].op == SKOP_EXTERNAL_OUTPUT && c->step_pos[p->steps[o].operands[0]] >= 0) po = c->step_pos[p->steps[o].operands[0]];
+				if (po < 0 && p->steps[o].op == SKOP_RESULT && c->step_pos[p->steps[o].operands[0]] >= 0) po = c->step_pos[p->steps[o].operands[0]];
 				if (po >= 0 && !c->folded[o] && last[o] < (int32_t)q) last[o] = (int32_t)q;   /* a folded constant is a weight of the stage that uses it, not an activation */
 			}
 		}
@@ -263,7 +263,8 @@ static void fmt_bytes(char *o, size_t n, uint64_t b)
 static const char *const op_names[] = {
 	"reshape", "permute_dims", "broadcast_to", "slice", "pad", "flip", "update_slice", "neg", "exp", "log", "sqrt", "sin", "reciprocal", "add", "sub", "mul", "div", "pow", "maximum", "less",
 	"equal", "floor_divide", "remainder", "bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift", "bitwise_right_shift", "where", "cast", "sum", "max", "prod", "matmul", "take",
-	"full", "arange", "contiguous", "scatter_add", "shape_of", "concat", "cos", "tanh", "erf", "sigmoid", "external", "external_output", "input", "constant", "dim", "topk_values", "topk_indices"
+	"full", "arange", "contiguous", "scatter_add", "shape_of", "concat", "cos", "tanh", "erf", "sigmoid", "external", "result", "input", "constant", "dim", "topk_values", "topk_indices",
+	"rms_norm", "layer_norm", "softmax", "silu", "gelu", "softplus", "rope", "attention", "attention_kv", "gated_delta_rule", "causal_conv1d", "matmul_nbits"
 };
 _Static_assert(sizeof(op_names) / sizeof(op_names[0]) == SKOP_COUNT, "op_names follows the Op enum");
 
@@ -386,6 +387,7 @@ typedef struct {
 	uint32_t nd, M;                    /* real devices; cut candidates */
 	uint32_t *cand;                    /* positions */
 	uint64_t *mem;                     /* M x M: memory of the block between two candidates, UINT64_MAX: nothing holds it */
+	uint64_t *xmem;                    /* nd x M x M: what the decompositions of the block need beyond that on device d (NULL: nothing) */
 	uint32_t *bad;                     /* (nd+1) x (n+1): positions before q that do not allow the device */
 	double *tp;                        /* (nd+1) x (n+1): prefix sums of the time of the operations on the device */
 	const pl_prof *pr;                 /* nd profiles */
@@ -436,7 +438,7 @@ static bool run_dp(const dpc *x, bool monotone, const uint64_t *usable, blk *out
 				double bc;
 
 				if (!block_allowed(x, d, i, j)) continue;
-				if (d < (int)x->nd && mm > usable[d]) continue;
+				if (d < (int)x->nd && mm + (x->xmem ? x->xmem[((size_t)d * M + i) * M + j] : 0) > usable[d]) continue;
 				bc = block_time(x, d, i, j);
 				if (i == 0) {
 					if (bc < f[(size_t)j * D + d]) { f[(size_t)j * D + d] = bc; pi[(size_t)j * D + d] = -1; pd[(size_t)j * D + d] = -1; }
@@ -493,8 +495,9 @@ static bool search(const dpc *x, bool monotone, const limits *lim, blk *out, uin
 		if (!run_dp(x, monotone, u, out, nout, cost)) break;
 		for (uint32_t k = 0; k < *nout; k++) {
 			if (out[k].dev >= (int)lim->nd) continue;
-			used[out[k].dev] += x->mem[(size_t)out[k].first * x->M + out[k].last];
-			gused[lim->group[out[k].dev]] += x->mem[(size_t)out[k].first * x->M + out[k].last];
+			uint64_t xm = x->xmem ? x->xmem[((size_t)out[k].dev * x->M + out[k].first) * x->M + out[k].last] : 0;
+			used[out[k].dev] += x->mem[(size_t)out[k].first * x->M + out[k].last] + xm;
+			gused[lim->group[out[k].dev]] += x->mem[(size_t)out[k].first * x->M + out[k].last] + xm;
 		}
 		for (uint32_t d = 0; d < lim->nd; d++) {
 			if (used[d] > lim->usable[d]) { bad_dev[d] = true; any = true; }
@@ -723,6 +726,10 @@ bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 						double tc = flops > 0 && pf->tput[cls] > 0 ? flops / pf->tput[cls] : 0, tm = bw > 0 ? (double)touch / bw : 0;
 
 						tp[d * W + q + 1] += weight * ((tc > tm ? tc : tm) + pf->op_lat);
+						if (in->decomp_ops && d < nd) {   /* the target runs the step's decomposition: its operations and what they move */
+							size_t k = (size_t)c.op_step[q] * nd + d;
+							tp[d * W + q + 1] += weight * ((double)in->decomp_ops[k] * pf->op_lat + (bw > 0 ? (double)in->decomp_bytes[k] / bw : 0));
+						}
 						if (wi == 0) bad[d * W + q + 1] = bad[d * W + q] + ((allow[q] >> d) & 1u ? 0u : 1u);
 					}
 				}
@@ -781,6 +788,19 @@ bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 
 			memset(&x, 0, sizeof x);
 			x.c = &c; x.is_output = is_output; x.host_take = host_take; x.nd = nd; x.M = M; x.cand = cand; x.mem = mem; x.bad = bad; x.tp = tp; x.pr = pr;
+			x.xmem = NULL;
+			if (in->decomp_peak) {   /* per device and block: the largest intermediate of a decomposition that device runs in it */
+				x.xmem = ecalloc((size_t)nd * M * M + 1, sizeof(uint64_t));
+				for (uint32_t d = 0; d < nd; d++) for (uint32_t i = 0; i < M; i++) {
+					uint64_t mx = 0;
+					uint32_t j = i + 1;
+					for (uint32_t q = cand[i]; q < c.n && j < M; q++) {
+						uint64_t v = in->decomp_peak[(size_t)c.op_step[q] * nd + d];
+						if (v > mx) mx = v;
+						while (j < M && cand[j] == q + 1) { x.xmem[((size_t)d * M + i) * M + j] = mx; j++; }
+					}
+				}
+			}
 			x.pen = t0 * 0.03 > 20e-6 ? t0 * 0.03 : 20e-6;
 			lim.usable = usable; lim.group = group; lim.group_cap = group_cap; lim.nd = nd; lim.ngroups = ngroups;
 			if (in->mode != PL_PLACE_PIPELINE) {   /* one device: the cheapest of those that hold it (the gathers in place aside) */
@@ -812,7 +832,8 @@ bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 			}
 			efree(u1);
 			ok = true;
-done_dp:;
+done_dp:
+			if (x.xmem) efree(x.xmem);
 		}
 	}
 	if (!ok) goto done;
@@ -855,7 +876,7 @@ done_dp:;
 	out->step_stage = emalloc((p->nsteps + 1) * sizeof(int32_t));
 	for (uint32_t i = 0; i < p->nsteps; i++) out->step_stage[i] = -1;
 	for (uint32_t q = 0; q < c.n; q++) out->step_stage[c.op_step[q]] = stage_of_pos[q];
-	for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_OP && p->steps[i].op == SKOP_EXTERNAL_OUTPUT) out->step_stage[i] = out->step_stage[p->steps[i].operands[0]];
+	for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_OP && p->steps[i].op == SKOP_RESULT) out->step_stage[i] = out->step_stage[p->steps[i].operands[0]];
 	for (uint32_t s = 0; s < nb; s++) {   /* the stage list refers to program steps now */
 		st[s].nsteps = st[s].last - st[s].first;
 		st[s].first = (uint32_t)c.op_step[st[s].first];
@@ -950,7 +971,7 @@ void pl_place_report(const pl_place_in *in, const pl_plan_out *o, smart_str *s)
 		uint32_t k, cnt[SKOP_COUNT] = {0}, total = 0;
 		size_t op = 0;
 
-		for (uint32_t q = 0; q < p->nsteps; q++) if (o->step_stage[q] == (int32_t)i && p->steps[q].kind == SK_STEP_OP && p->steps[q].op != SKOP_EXTERNAL_OUTPUT) { cnt[p->steps[q].op]++; total++; }
+		for (uint32_t q = 0; q < p->nsteps; q++) if (o->step_stage[q] == (int32_t)i && p->steps[q].kind == SK_STEP_OP && p->steps[q].op != SKOP_RESULT) { cnt[p->steps[q].op]++; total++; }
 		for (int rounds = 0; rounds < 4; rounds++) {   /* the most frequent operations */
 			int bo = -1;
 

@@ -90,11 +90,10 @@ abstract class CausalLM
     }
 
     /** x @ W^T for a weight W of shape [out, in] (a dense weight, or a quantised one: see QuantizedLinear) */
-    /** the SwiGLU MLP under $p (gate_proj, up_proj, down_proj): down(silu(gate(x)) * up(x)); 4-bit gate and up weights as one composite */
+    /** the SwiGLU MLP under $p (gate_proj, up_proj, down_proj): down(silu(gate(x)) * up(x)) (a backend may fuse the gate and up products, the onnxruntime plugin for 4-bit weights) */
     protected function mlp(Tensor|Expression $x, string $p): Expression
     {
-        $h = Quantized::swiglu($this->weights, $this->prefix . $p . 'gate_proj', $this->prefix . $p . 'up_proj', $x, $this->dtype)
-            ?? silu($this->linear($x, $p . 'gate_proj')) * $this->linear($x, $p . 'up_proj');
+        $h = silu($this->linear($x, $p . 'gate_proj')) * $this->linear($x, $p . 'up_proj');
         return $this->linear($h, $p . 'down_proj');
     }
 

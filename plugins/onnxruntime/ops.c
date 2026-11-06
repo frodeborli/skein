@@ -1,21 +1,21 @@
-/* Custom operators of the onnxruntime backend, in the operator domain "skein" (added to every session): kernels for named composites that ONNX
+/* Custom operators of the onnxruntime backend, in the operator domain "skein" (added to every session): kernels for named operations (and fusions of them) that ONNX
  * Runtime has none for. On the CUDA execution provider they are CUDA kernels compiled at build time (kernels/, embedded as a fatbin) and
  * launched through the CUDA driver API on ONNX Runtime's stream (so they are captured by its CUDA graphs); on the CPU provider, C loops with
  * the same arithmetic.
  *
- * skein.GatedDeltaRuleStepF16 / F32 (T = Float16 / Float32): the composite gated_delta_rule_step of skein-std, one decode step of the gated
+ * skein.GatedDeltaRuleStepF16 / F32 (T = Float16 / Float32): the named operation gated_delta_rule for one token with the fusion around it (the gates, the gated norm), one decode step of the gated
  * delta rule, optionally with the gated RMSNorm of its output (kernels/gdr.cu says the arithmetic). Inputs: q, k [B, Hk, dk] T, v [B, Hv, dv]
  * T, g, beta [B, Hv] Float32 (with raw = 1: a and b, the gates computed by the kernel, Float32 or both Float16), the state [B, Hv, dk, dv] Float32, the norm weight [dv]
  * Float32, z [B, Hv, dv] T, A_log and dt_bias [Hv] Float32 (used with raw = 1). Outputs: y [B, Hv, dv] T and the new state. Attributes: scale,
  * eps (float), l2, gated, raw (int).
  *
- * skein.CausalConv1dUpdateF16 / F32: the composite causal_conv1d_update: x [B, C], the state [B, C, K-1], the taps [C, K] (all T); outputs y [B, C]
+ * skein.CausalConv1dUpdateF16 / F32: the named operation causal_conv1d for one token: x [B, C], the state [B, C, K-1], the taps [C, K] (all T); outputs y [B, C]
  * and the new state. Attribute act (int: 1 silu).
  *
- * skein.RmsNormF16 / F32 and skein.AddRmsNormF16 / F32: the composites rms_norm and add_rms_norm: x [..., D] T, (AddRmsNorm: the residual r, same
+ * skein.RmsNormF16 / F32 and skein.AddRmsNormF16 / F32: the named operation rms_norm, and the fusion of an add with it: x [..., D] T, (AddRmsNorm: the residual r, same
  * shape) the weight [D] Float32; outputs y (AddRmsNorm: and the sum x + r). Attributes eps (float), offset (int: the weight is 1 + w).
  *
- * skein.MatMulNBitsSwiGLUF16: the composite matmul_nbits_swiglu for one token, silu(x Wg^T) * (x Wu^T) with 4-bit weights: x [.., K] Float16 (one row),
+ * skein.MatMulNBitsSwiGLUF16: the fusion silu(matmul_nbits(x, Wg)) * matmul_nbits(x, Wu) for one token, silu(x Wg^T) * (x Wu^T) with 4-bit weights: x [.., K] Float16 (one row),
  * per projection the operands of com.microsoft MatMulNBits (B UInt8 [N, K/block, block/2], scales Float16 [N, K/block], zero points UInt8
  * [N, K/block/2] or absent), gate first; output [.., N] Float16. Attributes K, N, block_size (32, 64 or 128). The products are MatMulNBits's bit
  * for bit (kernels/gdr.cu). CUDA only: the writer uses it where the session has the CUDA kernels (sk_onnx_job.cuda_kernels).

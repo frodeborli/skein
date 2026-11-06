@@ -57,7 +57,7 @@ foreach ([['reference', null], ['onnxruntime', null]] as [$backend]) {
     });
 }
 
-t('matmul_nbits_swiglu and matmul_nbits of one Float16 row on CUDA (the plugin\'s kernels: one launch for both, one for the two products of the same x) equal MatMulNBits bit for bit; the decomposition on the reference backend', function () {
+t('silu(matmul_nbits(x, Wg)) * matmul_nbits(x, Wu) of one Float16 row on CUDA (the plugin\'s fusions: one launch for both products and the SwiGLU; MatMulNBitsM1F16 for several products of one x) equal MatMulNBits bit for bit; the decomposition on the reference backend', function () {
     if (!isset(Skein\backends()['onnxruntime'])) { echo "     (skipped: no onnxruntime backend)\n"; return; }
     $dir = sys_get_temp_dir() . '/bqs' . getmypid(); @mkdir($dir);
     $host = fn($t) => $t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get());
@@ -70,17 +70,13 @@ t('matmul_nbits_swiglu and matmul_nbits of one Float16 row on CUDA (the plugin\'
         $og = Quantized::operands($G, 'mlp.gate_proj', DType::Float16); $ou = Quantized::operands($U, 'mlp.up_proj', DType::Float16);
         foreach ([[1, 1], [1, 3]] as [$b, $t]) {
             $x = new Input('x', DType::Float16, [$b, $t, $k]);
-            $fused = Skein\matmul_nbits_swiglu($x, array_slice($og, 0, 3), array_slice($ou, 0, 3), 32, $k, $group);
             $plain = Skein\silu(Skein\matmul_nbits($x, ...array_slice($og, 0, 3), ...[32, $k, $group])) * Skein\matmul_nbits($x, ...array_slice($ou, 0, 3), ...[32, $k, $group]);
+            $fused = $plain;   /* the same program: onnxruntime with its plugin's kernels finds the fusion */
             $xv = []; for ($i = 0; $i < $b * $t * $k; $i++) $xv[] = sin($i * 0.37) * 0.8;
             $in = ['x' => cast(F($xv, [$b, $t, $k]), DType::Float16)->compute()];
             $want = flat(cast((new Graph(['y' => $plain]))->withBackend('reference')->compute($in)[0], DType::Float32));
-            $ref = flat(cast((new Graph(['y' => $fused]))->withBackend('reference')->compute($in)[0], DType::Float32));
-            close($ref, $want, 0.0, "reference zp=" . json_encode($zp) . " block $group T=$t");
             foreach ($providers as $p) {
                 $a = flat(cast($host((new Graph(['y' => $fused]))->withBackend('onnxruntime', ['providers' => $p])->compute($in)[0]), DType::Float32));
-                $u = flat(cast($host((new Graph(['y' => $plain]))->withBackend('onnxruntime', ['providers' => $p])->compute($in)[0]), DType::Float32));
-                close($a, $u, 0.0, "{$p[0]} fused vs unfused zp=" . json_encode($zp) . " block $group T=$t");
                 // and both equal ONNX Runtime's own MatMulNBits (the plugin's kernels off)
                 $o = flat(cast($host((new Graph(['y' => $plain]))->withBackend('onnxruntime', ['providers' => $p, 'plugin_kernels' => false])->compute($in)[0]), DType::Float32));
                 close($a, $o, 0.0, "{$p[0]} plugin kernels vs MatMulNBits zp=" . json_encode($zp) . " block $group T=$t");

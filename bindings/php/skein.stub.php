@@ -57,12 +57,24 @@ enum Op: string
     case Erf = 'erf';
     case Sigmoid = 'sigmoid';
     case External = 'external';
-    case ExternalOutput = 'external_output';
+    case Result = 'result';
     case Input = 'input';
     case Constant = 'constant';
     case Dim = 'dim';
     case TopkValues = 'topk_values';
     case TopkIndices = 'topk_indices';
+    case RmsNorm = 'rms_norm';
+    case LayerNorm = 'layer_norm';
+    case Softmax = 'softmax';
+    case Silu = 'silu';
+    case Gelu = 'gelu';
+    case Softplus = 'softplus';
+    case Rope = 'rope';
+    case Attention = 'attention';
+    case AttentionKv = 'attention_kv';
+    case GatedDeltaRule = 'gated_delta_rule';
+    case CausalConv1d = 'causal_conv1d';
+    case MatmulNbits = 'matmul_nbits';
 }
 
 /**
@@ -178,13 +190,6 @@ final class Graph
  * If the waiter throws, the job is cancelled, its native state lives until the work has ended, and the exception propagates. null removes the waiter; it is reset at the end of the request.
  */
 function set_waiter(?callable $waiter): void {}
-/**
- * A named composite: an operation with a decomposition into primitives (which every backend can run) and a name by which a backend may recognise it and run a fused kernel instead
- * (onnxruntime: MatMulNBits and others, see the package buffers-std). $operands: Tensors and Expressions; $attributes: scalars and lists, part of the identity of the operation (programs with equal
- * name and attributes share a plan); $outputs: a list of [DType, shape] (null for an unknown dimension); $decompose: fn(array $operands, array $attributes): list<Expression|Tensor>, called
- * when the backend that computes does not list the name in $backends. Returns the list of output Expressions.
- */
-function composite(string $name, array $operands, array $attributes, array $outputs, callable $decompose, array $backends = []): array {}
 
 /** Registered backends: name => list of the devices it computes on. */
 function backends(): array {}
@@ -260,3 +265,34 @@ function topk(\Buffers\Tensor|Expression|int|float|bool $x, int $k, int $axis = 
 function scatter_add(\Buffers\Tensor|Expression|int|float|bool $x, \Buffers\Tensor|Expression|int|float|bool $indices, \Buffers\Tensor|Expression|int|float|bool $updates, int $axis = 0): Expression {}
 /** The dimensions of $x as a 1-D Int64 Expression (the rank must be known). */
 function shape_of(\Buffers\Tensor|Expression|int|float|bool $x): Expression {}
+
+/*
+ * The named operations: each is defined by its decomposition into the primitives above (which the reference backend runs, and every backend
+ * that does not claim the operation); a backend that claims one runs a kernel of its own within the operation's numerical contract
+ * (Skein\op_schema()). Graph::placement() and the "decomposed" entries of a backend's plan say which ran how; withBackend(..., ['require_kernels' => true])
+ * makes a decomposition an error.
+ */
+/** x * rsqrt(mean(x^2 over the last axis) + eps) * w (offset: 1 + w): statistics in Float32, the result in the dtype of x; castBeforeScale: rounded to that dtype before the weight (Llama) */
+function rms_norm(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression|null $weight = null, float $eps = 1e-6, bool $offset = false, bool $castBeforeScale = false): Expression {}
+/** layer normalisation over the last axis, statistics in Float32 */
+function layer_norm(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression|null $weight = null, \Buffers\Tensor|Expression|null $bias = null, float $eps = 1e-5): Expression {}
+/** softmax along $axis, in Float32 (Float64 for Float64), the result in the dtype of x */
+function softmax(\Buffers\Tensor|Expression $x, int $axis = -1): Expression {}
+/** x * sigmoid(x) */
+function silu(\Buffers\Tensor|Expression $x): Expression {}
+/** 0.5 x (1 + erf(x / sqrt 2)); $approximate: the tanh form */
+function gelu(\Buffers\Tensor|Expression $x, bool $approximate = false): Expression {}
+/** log(1 + exp(x)) */
+function softplus(\Buffers\Tensor|Expression $x): Expression {}
+/** rotary position embedding of the first $rotaryDim features (0: all) of the last axis: x cos + rotate(x) sin, rotate = [-x2, x1] of the halves (or of the pairs, $interleaved); $cos, $sin: $rotaryDim features, broadcastable */
+function rope(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $cos, \Buffers\Tensor|Expression $sin, int $rotaryDim = 0, bool $interleaved = false): Expression {}
+/** softmax(q k^T * scale, masked) v: q [B, Hq, Tq, D], k [B, Hk, S, D], v [B, Hk, S, Dv] (grouped heads), mask Bool [Tq, S] or [B, 1, Tq, S] (true: visible); scale default 1 / sqrt(D) */
+function attention(\Buffers\Tensor|Expression $q, \Buffers\Tensor|Expression $k, \Buffers\Tensor|Expression $v, \Buffers\Tensor|Expression|null $mask = null, ?float $scale = null): Expression {}
+/** causal attention over a key/value cache [B, Hk, MAX, D] with the new keys and values (q, k, v [B, T, H*D]) written at $position (Int64 [1]): [output [B, T, Hq*D], key cache, value cache] */
+function attention_kv(\Buffers\Tensor|Expression $q, \Buffers\Tensor|Expression $k, \Buffers\Tensor|Expression $v, \Buffers\Tensor|Expression $kCache, \Buffers\Tensor|Expression $vCache, \Buffers\Tensor|Expression $position, int $heads, int $kvHeads, ?float $scale = null): array {}
+/** the gated delta rule over T tokens: q, k [B, T, Hk, dk], v [B, T, Hv, dv], g (log decay) and beta [B, T, Hv], the state [B, Hv, dk, dv]: [o [B, T, Hv, dv], the new state], Float32; $l2: q and k l2-normalised; scale default 1 / sqrt(dk) */
+function gated_delta_rule(\Buffers\Tensor|Expression $q, \Buffers\Tensor|Expression $k, \Buffers\Tensor|Expression $v, \Buffers\Tensor|Expression $g, \Buffers\Tensor|Expression $beta, \Buffers\Tensor|Expression $state, ?float $scale = null, bool $l2 = true): array {}
+/** a short causal depthwise convolution over T tokens: x [B, T, C], the state [B, C, K-1], the taps [C, K]: [y [B, T, C] (through silu with $silu), the new state] */
+function causal_conv1d(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $state, \Buffers\Tensor|Expression $weight, bool $silu = false): array {}
+/** x [.., K] times the transpose of a 4-bit block-quantised weight: B UInt4 [N, K], scales [N, K/block], zero points UInt4 [N, K/block] or null (8) */
+function matmul_nbits(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $b, \Buffers\Tensor|Expression $scales, \Buffers\Tensor|Expression|null $zeros, int $n, int $k, int $blockSize = 32): Expression {}

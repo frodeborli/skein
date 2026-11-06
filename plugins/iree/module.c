@@ -214,7 +214,6 @@ SK_API sk_status skein_iree_load(sk_context *ctx, const char *path, sk_graph **o
 	sk_named_expr named[64];
 	sk_attr attrs[2];
 	sk_external_def def;
-	const char *backends[1] = { "iree" };
 	sk_status st = SK_OK;
 	uint32_t made = 0;
 
@@ -267,7 +266,6 @@ SK_API sk_status skein_iree_load(sk_context *ctx, const char *path, sk_graph **o
 		def.name = "iree_module";
 		def.key = m->key;
 		def.attrs = attrs; def.nattrs = 2;
-		def.backends = backends; def.nbackends = 1;
 		def.noutputs = h->nout; def.output_dtypes = dts; def.output_ndims = nds; def.output_dims = dims;
 		st = sk_external(ctx, &def, vals, h->narg, outx, h->nout);
 	}
@@ -362,7 +360,7 @@ SK_API sk_status skein_iree_compile(const sk_graph *g, const char *path, const c
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		const sk_step *s = &p->steps[i];
 
-		if (s->kind == SK_STEP_OP && (s->op == SKOP_EXTERNAL || s->op == SKOP_EXTERNAL_OUTPUT)) {
+		if (s->kind == SK_STEP_OP && (s->op == SKOP_EXTERNAL || s->op == SKOP_RESULT)) {
 			ir_fail(SK_E_VALUE, "compile(): the graph contains the external node '%s' (an operator without a decomposition into primitives): IREE compiles primitives", s->name ? s->name : "?");
 			ir_host->graph_program_release(&gp);
 			return SK_E_VALUE;

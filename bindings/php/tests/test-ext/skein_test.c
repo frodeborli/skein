@@ -94,6 +94,19 @@ static sk_status t_run(void *state, void *plan, const DLManagedTensorVersioned *
 
 static bool t_supports(void *state, const sk_program *p, char *why, size_t n) { return supports_all; }
 
+/* claims: its own external nodes (bgt-model), and the named operations listed with bgt_set_claims() */
+static char claimed[16][32];
+static int nclaimed;
+static bool t_claims(void *state, const sk_program *p, uint32_t step, char *why, size_t n)
+{
+	const sk_step *s = &p->steps[step];
+
+	if (s->op == SKOP_EXTERNAL) return s->name && !strcmp(s->name, "bgt-model");
+	for (int i = 0; i < nclaimed; i++) if (s->op_name && !strcmp(s->op_name, claimed[i])) return true;
+	snprintf(why, n, "the test backend does not list %s", s->op_name ? s->op_name : "it");
+	return false;
+}
+
 static const sk_backend_device devices[] = {
 	{ "cpu", "host", kDLCPU, 0, 0, true },
 	{ "test:0", "test", kDLExtDev, 0, 0, false },
@@ -115,6 +128,7 @@ PHP_SKEIN_API sk_status skein_plugin_init(const sk_host_api *h, sk_register_back
 	b.compile = t_compile;
 	b.free_plan = t_free;
 	b.run = t_run;
+	b.claims = t_claims;
 	if ((st = reg(&b)) != SK_OK) return st;
 	/* the same backend under another name, declaring that its plans hold the captured tensors */
 	b.name = "testc";
@@ -137,6 +151,19 @@ PHP_FUNCTION(bgt_stats)
 	add_assoc_long(return_value, "nsteps", last_nsteps);
 	add_assoc_long(return_value, "params_seen", last_params_seen);
 	if (has_label) add_assoc_string(return_value, "label", last_label);
+}
+
+/* bgt_set_claims(array $names): the named operations the test backend claims */
+PHP_FUNCTION(bgt_set_claims)
+{
+	HashTable *names;
+	zval *z;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_ARRAY_HT(names) ZEND_PARSE_PARAMETERS_END();
+	nclaimed = 0;
+	ZEND_HASH_FOREACH_VAL(names, z) {
+		if (Z_TYPE_P(z) == IS_STRING && nclaimed < 16) snprintf(claimed[nclaimed++], sizeof claimed[0], "%s", Z_STRVAL_P(z));
+	} ZEND_HASH_FOREACH_END();
 }
 
 PHP_FUNCTION(bgt_set_supports)
@@ -189,7 +216,7 @@ PHP_FUNCTION(bgt_op_info)
 	if (sk_op_lookup(php_skein_context(), ZSTR_VAL(name), &id) != SK_OK || sk_op_describe(php_skein_context(), id, &s) != SK_OK) RETURN_NULL();
 	array_init(return_value);
 	add_assoc_string(return_value, "name", s->name);
-	add_assoc_string(return_value, "kind", s->kind == SK_OP_PRIMITIVE ? "primitive" : s->kind == SK_OP_COMPOSITE ? "composite" : "pseudo");
+	add_assoc_string(return_value, "kind", s->kind == SK_OP_PRIMITIVE ? "primitive" : s->kind == SK_OP_NAMED ? "named" : "pseudo");
 	array_init(&ops);
 	for (size_t i = 0; i < s->noperands; i++) add_next_index_string(&ops, s->operands[i].name);
 	add_assoc_zval(return_value, "operands", &ops);
@@ -249,7 +276,6 @@ PHP_FUNCTION(bgt_external)
 	int32_t nds[4] = { 1, 1, 1, 1 };
 	int64_t three[1] = { 3 };
 	const int64_t *dims[4] = { three, three, three, three };
-	const char *backends[1] = { "test" };
 	sk_external_def def;
 	sk_expr *out[4];
 	sk_status st;
@@ -261,8 +287,6 @@ PHP_FUNCTION(bgt_external)
 	def.struct_size = sizeof def;
 	def.name = "bgt-model";
 	def.key = "bgt-model-key";
-	def.backends = backends;
-	def.nbackends = 1;
 	def.noutputs = (size_t)nout;
 	def.output_dtypes = dts;
 	def.output_ndims = nds;
@@ -274,77 +298,6 @@ PHP_FUNCTION(bgt_external)
 	if (st != SK_OK) { free(def.user_data); php_skein_throw(); RETURN_THROWS(); }
 	array_init(return_value);
 	for (zend_long k = 0; k < nout; k++) {
-		zval z;
-		php_skein_expr_to_zval(out[k], &z);
-		sk_expr_release(out[k]);
-		add_next_index_zval(return_value, &z);
-	}
-}
-
-/* the decomposition of bgt-composite, in C: out0 = operand0 * 2 + operand1, out1 = operand1 */
-static sk_status composite_decompose(void *user_data, sk_context *ctx, const sk_expr *const *operands, size_t n, const sk_attr *attrs, size_t nattrs, sk_expr **outputs, size_t noutputs)
-{
-	sk_op_id mul, add;
-	sk_value v[2];
-	sk_expr *twice;
-	sk_status st;
-
-	sk_op_lookup(ctx, "mul", &mul);
-	sk_op_lookup(ctx, "add", &add);
-	v[0].kind = SK_VALUE_EXPR; v[0].u.expr = (sk_expr *)operands[0];
-	v[1].kind = SK_VALUE_INT; v[1].u.i = 2;
-	if ((st = sk_apply(ctx, mul, v, 2, NULL, 0, &twice, 1)) != SK_OK) return st;
-	v[0].u.expr = twice;
-	v[1].kind = SK_VALUE_EXPR; v[1].u.expr = (sk_expr *)operands[1];
-	st = sk_apply(ctx, add, v, 2, NULL, 0, &outputs[0], 1);
-	sk_expr_release(twice);
-	if (st != SK_OK) return st;
-	outputs[1] = (sk_expr *)operands[1];
-	sk_expr_retain(outputs[1]);
-	return SK_OK;
-}
-
-/* bgt_composite(array $operands): an external node of the test backend with a decomposition */
-PHP_FUNCTION(bgt_composite)
-{
-	HashTable *ops;
-	sk_value vals[2];
-	uint32_t n;
-	sk_dtype dts[2] = { SK_FLOAT64, SK_FLOAT64 };
-	int32_t nds[2] = { 1, 1 };
-	int64_t two[1] = { 2 };
-	const int64_t *dims[2] = { two, two };
-	const char *backends[1] = { "test" };
-	sk_attr scale;
-	sk_external_def def;
-	sk_expr *out[2];
-	sk_status st;
-
-	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_ARRAY_HT(ops) ZEND_PARSE_PARAMETERS_END();
-	if (zend_hash_num_elements(ops) != 2) { zend_value_error("two operands"); RETURN_THROWS(); }
-	if (!operands_of(ops, vals, &n, 2, "bgt-composite")) RETURN_THROWS();
-	memset(&scale, 0, sizeof scale);
-	scale.name = "scale"; scale.kind = SK_ATTR_INT; scale.u.i = 2;
-	memset(&def, 0, sizeof def);
-	def.struct_size = sizeof def;
-	def.name = "bgt-composite";
-	def.key = "bgt-composite-key";
-	def.attrs = &scale;
-	def.nattrs = 1;
-	def.backends = backends;
-	def.nbackends = 1;
-	def.noutputs = 2;
-	def.output_dtypes = dts;
-	def.output_ndims = nds;
-	def.output_dims = dims;
-	def.decompose = composite_decompose;
-	def.user_data = malloc(1);
-	def.free_user_data = payload_free;
-	st = sk_external(php_skein_context(), &def, vals, n, out, 2);
-	for (uint32_t i = 0; i < n; i++) sk_expr_release(vals[i].u.expr);
-	if (st != SK_OK) { free(def.user_data); php_skein_throw(); RETURN_THROWS(); }
-	array_init(return_value);
-	for (int k = 0; k < 2; k++) {
 		zval z;
 		php_skein_expr_to_zval(out[k], &z);
 		sk_expr_release(out[k]);
@@ -375,7 +328,7 @@ static const zend_function_entry functions[] = {
 	PHP_FE(bgt_op_info, ai_one)
 	PHP_FE(bgt_promote, ai_two)
 	PHP_FE(bgt_external, ai_one_two)
-	PHP_FE(bgt_composite, ai_one)
+	PHP_FE(bgt_set_claims, ai_one)
 	PHP_FE(bgt_payloads_freed, ai_none)
 	PHP_FE_END
 };

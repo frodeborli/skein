@@ -11,7 +11,7 @@ function available(): bool {}
 function info(): array {}
 
 /**
- * Imports an ONNX model: the result is a Graph of Expressions (primitives; composites such as GroupQueryAttention, which the onnxruntime backend
+ * Imports an ONNX model: the result is a Graph of Expressions (primitives; ONNX nodes with a decomposition such as GroupQueryAttention, which the onnxruntime backend
  * runs as the operator and other backends as their decomposition; opaque nodes for operators without a mapping, onnxruntime only). Its inputs and
  * outputs (names, dtypes, symbolic dimensions) are those of the model; weights are constant Tensors (memory mapped where the file allows it).
  * Needs no ONNX Runtime library to import; running on the onnxruntime backend does. Sessions are cached per process, so PHP-FPM workers pay once.
@@ -23,7 +23,7 @@ function load(string $path, array $providers = ['cpu'], array $options = []): \S
 
 /**
  * Writes the program of a graph as an ONNX model (opset 21): inputs and outputs keep their names (not starting with _, no output named like an input),
- * captured tensors and scalars become initializers, composites and opaque nodes are written as the operators they were. libskein's writer:
+ * captured tensors and scalars become initializers, nodes with a decomposition and opaque nodes are written as the operators they were. libskein's writer:
  * no ONNX Runtime library is needed.
  */
 function save(\Skein\Graph $graph, string $path): void {}

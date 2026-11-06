@@ -4,9 +4,10 @@
  * libskein builds lazy tensor expressions, collects them into graphs, plans them onto (backend, device) targets and
  * runs them. Bindings (PHP, Python, Node, Rust) are written against this header; backends against skein_plugin.h.
  *
- * Foundational rule: every operation has one defined meaning. Primitives establish the numerical foundation;
- * composites define new operations through existing ones. Accelerated implementations may change how computation
- * happens, never what it means.
+ * Foundational rule: every operation has one defined meaning. Primitives establish the numerical foundation; the named
+ * operations (rms_norm, attention, gated_delta_rule ...) are defined by their decompositions into primitives. A backend may run a
+ * named operation as a kernel of its own (it claims it); every other target runs the decomposition. Accelerated implementations
+ * may change how computation happens, never what it means.
  *
  * Conventions
  *  - Every function returns sk_status (SK_OK = 0) unless it cannot fail. On failure, sk_last_error() describes it
@@ -305,9 +306,7 @@ typedef struct sk_expr_info {
 	size_t nattrs;
 	sk_effect effect;
 	uint64_t structural_hash;             /* equal structure ⇒ equal hash (hash-consing, plan caches) */
-	const char *const *backends;          /* external nodes: the backends that run it as one kernel */
-	size_t nbackends;
-	bool decomposable;                    /* external nodes: it has a decomposition (a composite) */
+	bool decomposable;                    /* a named operation, or an external node with a decomposition (an ONNX node of an imported model) */
 	const DLManagedTensorVersioned *tensor;   /* "tensor": the tensor (borrowed) */
 } sk_expr_info;
 
@@ -342,7 +341,7 @@ SK_API sk_status sk_callback(sk_context *ctx, const sk_callback_def *def, const 
  * Operation registry (the schema that bindings are generated from; also queryable at run time)
  * =================================================================================================================== */
 
-typedef enum sk_op_kind { SK_OP_PRIMITIVE, SK_OP_COMPOSITE, SK_OP_PSEUDO } sk_op_kind;
+typedef enum sk_op_kind { SK_OP_PRIMITIVE, SK_OP_NAMED, SK_OP_PSEUDO } sk_op_kind;   /* SK_OP_NAMED: defined by its decomposition into primitives */
 
 typedef struct sk_param_schema {
 	const char *name;
@@ -380,37 +379,20 @@ typedef struct sk_op_schema {
 SK_API sk_status sk_op_count(sk_context *ctx, size_t *out);
 SK_API sk_status sk_op_describe(sk_context *ctx, sk_op_id op, const sk_op_schema **out);   /* valid for the context's life */
 
-/* Composites registered at run time: from a graph file shipped with libskein or a plugin, or defined by a binding
- * (decompose builds the decomposition with this API on the calling thread; it runs at most once per distinct
- * structure and must be deterministic). */
-typedef sk_status (*sk_decompose_fn)(void *user_data, sk_context *ctx, const sk_expr *const *operands, size_t noperands,
-                                     const sk_attr *attrs, size_t nattrs, sk_expr **outputs, size_t noutputs);
-typedef struct sk_composite_def {
-	const sk_op_schema *schema;           /* kind must be SK_OP_COMPOSITE */
-	sk_decompose_fn decompose;            /* the canonical decomposition: the definition */
-	void *user_data;
-	void (*free_user_data)(void *user_data);
-} sk_composite_def;
-SK_API sk_status sk_composite_register(sk_context *ctx, const sk_composite_def *def, sk_op_id *out);   /* not implemented in 0.1 */
-SK_API sk_status sk_composite_load_file(sk_context *ctx, const char *path);              /* graph-file composites; not implemented in 0.1 */
 
-/* An external node: one operation defined by whoever makes it, with declared output types (pseudo-op "external"; its outputs are
- * "external_output" expressions). With `decompose` it is a composite: backends listed in `backends` run it as one kernel (matching the
- * decomposition within the operation's numerical contract), every other target runs the decomposition, which libskein substitutes
- * before compiling (on the thread that runs, once per graph). Without `decompose` it is opaque: only the listed backends can run it
- * (an ONNX operator without a mapping). `key` identifies the behaviour (equal keys and attributes: shared plans; NULL: the name).
- * Everything is copied except user_data, freed with free_user_data when the last node is released. */
+/* An external node: an opaque operation with declared output types (pseudo-op "external"; its outputs are "result" expressions), such as
+ * a compiled module or a whole model of a backend's own format. Only a backend that claims it (sk_backend.claims, from its name and
+ * attributes) can run it. `key` identifies the behaviour (equal keys and attributes: shared plans; NULL: the name). Everything is copied
+ * except user_data, freed with free_user_data when the last node is released. */
 typedef struct sk_external_def {
 	uint32_t struct_size;
 	const char *name;
 	const char *key;
 	const sk_attr *attrs; size_t nattrs;  /* the attributes a backend reads to run it (and introspection shows) */
-	const char *const *backends; size_t nbackends;
 	size_t noutputs;
 	const sk_dtype *output_dtypes;        /* noutputs entries */
 	const int32_t *output_ndims;          /* noutputs entries; -1 unknown rank */
 	const int64_t *const *output_dims;    /* noutputs arrays of output_ndims[k] entries, -1 for an unknown dimension */
-	sk_decompose_fn decompose;            /* operands are the node's operands; attrs are def.attrs; NULL: opaque */
 	void *user_data;
 	void (*free_user_data)(void *user_data);
 } sk_external_def;
@@ -486,8 +468,9 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 SK_API sk_status sk_devices_fingerprint(sk_context *ctx, char **out);
 
 /* ONNX import/export (the importer lives in libskein). */
-/* An ONNX model as a graph of expressions: primitives, composites (the node with a decomposition: LayerNormalization, RotaryEmbedding,
- * GroupQueryAttention ...) and opaque external nodes (onnxruntime only) for operators without a mapping. Constant subgraphs are computed
+/* An ONNX model as a graph of expressions: primitives, external nodes that carry an ONNX node with its decomposition into primitives
+ * (LayerNormalization, RotaryEmbedding, GroupQueryAttention ...: onnxruntime claims them, other backends run the decomposition) and
+ * opaque external nodes (onnxruntime only) for operators without a mapping. Constant subgraphs are computed
  * once at import (fold); initializers of 4 KiB or more stay views of the mapped model or external data files (sk_constant_file).
  * spec: NULL, or options for the importer, "fold=false" and "kv_cache=\"shared\"" (GroupQueryAttention with one key/value buffer
  * for past and present), and when spec->backend is set the graph is returned with that backend and the remaining options. */
