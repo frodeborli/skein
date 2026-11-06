@@ -50,3 +50,66 @@ longer than the target allows (`hlo_opts.sort_chunk`: CUDA 16,384, Vulkan and HI
 original positions, so values, indices, ties (the lower index wins) and NaN (the greatest) are those of one sort. 2 x 248,320, a call
 including the upload: k = 1 4.7 ms cuda, 3.3 ms vulkan, 1.1 ms cpu; k = 8 5.1, 4.4, 7.8 ms (the single reduction before the levels: 8.7 ms of
 kernel time on cuda). tests/iree/topk_vocab.phpt checks the full vocabulary on every target. A topk over a dynamic axis is still one sort.
+
+# Round 8: the runtime for many graphs (measured on the RTX 3090 host)
+
+SmolLM2-135M fp16, `examples/llm/generate.php`, prompt 1, 50 tokens, steady tok/s; tokens identical to transformers on every target (one fp16
+near-tie on prompt 2 with split-K, which greedy_agrees accepts). `--device=<target>`: the KV cache in that device's memory.
+
+| target | start of round 8 | end of round 8 | what moved it |
+|---|---|---|---|
+| iree-cuda, cache on the device | 39.5 | 89 | caching allocator 54; static shapes + no copy of results already in place 71-76; split-K 80; plan signature cache 89 |
+| iree-cuda, checks on, static shapes | failed (false take() check) | 89 (the default) | one flag per check |
+| iree-vulkan, cache on the device | 4.7 | 9.6-13 | static shapes, split-K |
+| iree-cpu | 5.5-8.5 | 20-29.5 | static shapes (the default) |
+| onnxruntime cuda (cache on the device, no CUDA graph / CUDA graph) | 159 / 540 | same | - |
+| onnxruntime cpu | 24-36 | same | - |
+
+Gap iree-cuda vs onnxruntime-cuda without its CUDA graph: 1.8x (159 / 89). With static shapes a decode step is 1,096 dispatches and
+4.1 ms of kernels on the GPU, but 11 ms on the host: IREE's CUDA HAL in stream mode costs 8-10 us of host time per dispatch (the VM, the
+command buffer, cuLaunchKernel), so the step is bound by the dispatch count, not by the GPU. IREE's own remedies do not apply here: graph
+command buffers re-record every call (25-30 tok/s) and stop at "exceeded max concurrent node limit" for these modules; memoization and
+indirect command buffers change nothing (75-79). What remains on our side is fewer dispatches (the 270 reductions of split-K and softmax,
+180 copies for concatenations and cache updates); a concatenation rewritten as selects over padded operands was slower (73).
+
+Per run (one elementwise dispatch, computeInto into a device tensor): cpu 49 us, cuda 54 us, vulkan 600 us (compute() with a new result:
+1.3 ms). On Vulkan the IREE call itself takes 1.2 ms (submit and wait): the limit there is IREE's Vulkan HAL, not the plugin.
+
+Qwen3.5-0.8B (skein-std Generator, plain greedy): iree-cuda 15.6 tok/s with the tokens of onnxruntime (285 tok/s); before this round it
+generated token 0 (wrong argmax, see below); iree-cpu correct; iree-vulkan: the logits are NaN (the first token is 248320, then take() fails):
+open. The gap to onnxruntime is the composites (gated delta rule, conv, norms, attention) running as their decompositions: thousands of
+dispatches per step.
+
+## Correctness fixed this round (all pre-existing, found by tools/hardware-test.php and the new tests)
+
+* IREE writes an imported buffer in place when it is the base of an update (dynamic_update_slice, scatter, a sort): the caller's input
+  (or the device copy of a captured tensor) changed. Such arguments get a copy unless the input is also the destination of the result.
+* The maximum of signed integers is padded with 0 on GPUs (max of negative values = 0; min(), written -max(-x), wrong: every argmax).
+  Reduced as unsigned with the sign bit flipped. 64-bit reductions do not compile for CUDA ("failed to distribute"): a tree of elementwise
+  operations. Integer reductions read a materialised operand; a comparison with a reduction's result passes a barrier (Vulkan).
+* topk: the positions sorted in place were hoisted into a module constant that CUDA did not fill again (a wrong order on the next run).
+* Static shapes: and-ing several check flags in one module was miscompiled (a false "take(): an index is out of bounds").
+* AOT: PTX 7.1+ for sm_86 and later; AMD before CDNA (gfx906) gets the generic Vulkan target (the named one crashed the compiler); HIP
+  takes --iree-rocm-target and needs the ROCm bitcode; this IREE has no HIP target for gfx906 (MI50/MI60 run through Vulkan, RADV).
+
+## KV cache and residency
+
+With static shapes the cache update is `dynamic_update_slice` of the input; IREE updates the imported buffer in place, the result is the
+destination's memory, and the copy into it is skipped (same allocated buffer and offset): no host round trip, no copy of the cache per step.
+The update offsets are host scalars (one read of the position per step: IREE reads the offset of a dynamic_update_slice to the host in any
+case; a scatter with device indices is not accepted by IREE's scatter for a non-leading axis). Results with a static shape whose destination
+is on the device are written there (iree.abi.output); inputs that are destinations are passed with iree.abi.consume.
+
+## Placement across onnxruntime and IREE on one card
+
+A placed plan expands every composite as soon as one target does not name it, so an onnxruntime stage next to an IREE stage runs primitives
+instead of its fused operators: SmolLM2 split onnxruntime-cuda + iree-cuda 27.6 tok/s against 139 for onnxruntime alone (3,650 kernels a
+step instead of 600). The hand-over itself is 2.2 KB, 0.03 ms. Keeping the composites whole for the targets that name them makes the
+planner put every layer on onnxruntime (149 tok/s, no split); a real split needs the decomposition per stage (a composite decomposed only in
+the stage of a backend that does not name it): open.
+
+## The 27B on iree-cuda
+
+Does not run: the AWQ weights are UInt4 tensors and the plugin has no 4-bit element type (IREE itself has i4 storage). Supporting it means
+byte lengths from bits throughout the plugin and ui4 in the StableHLO; the matmul_nbits decomposition would then dequantise inside the
+module each step (the weights stay 4-bit in memory).

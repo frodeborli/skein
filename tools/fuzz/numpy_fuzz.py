@@ -864,6 +864,7 @@ def main():
     for i, (c, e, r) in enumerate(zip(cases, expect, res)):
         if "unsupported" in r:
             unsupported += 1
+            if os.environ.get("FUZZ_SHOW_UNSUPPORTED"): print("UNSUPPORTED %d: %s" % (i, r["unsupported"][:300].replace("\n", " ")))
             continue
         if e is ERR:
             if "error" not in r:
