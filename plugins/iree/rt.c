@@ -2,6 +2,9 @@
  * statically; the GPU driver libraries (libcuda, libvulkan) are opened by IREE with dlopen, so a machine without them only has fewer devices. */
 #include "ir.h"
 #include <iree/hal/drivers/init.h>
+#include <iree/hal/utils/allocators.h>
+#include <iree/modules/hal/types.h>
+#include <iree/hal/drivers/cuda/api.h>
 #include <iree/async/util/proactor_pool.h>
 #include <iree/base/threading/numa.h>
 #include <dlfcn.h>
@@ -234,7 +237,17 @@ uint32_t ir_discover(void)
 		iree_hal_driver_t *drv = NULL;
 		iree_host_size_t n = 0;
 		iree_hal_device_info_t *infos = NULL;
-		iree_status_t st = iree_hal_driver_registry_try_create(iree_runtime_instance_driver_registry(inst), iree_make_cstring_view(names[k]), iree_allocator_system(), &drv);
+		iree_status_t st;
+
+		if (k == IR_CUDA && getenv("SKEIN_IREE_CUDA_MODE")) {   /* experiments: "graph" or "stream" command buffers */
+			iree_hal_cuda_device_params_t cp;
+			iree_hal_cuda_driver_options_t co;
+
+			iree_hal_cuda_device_params_initialize(&cp);
+			iree_hal_cuda_driver_options_initialize(&co);
+			cp.command_buffer_mode = !strcmp(getenv("SKEIN_IREE_CUDA_MODE"), "graph") ? IREE_HAL_CUDA_COMMAND_BUFFER_MODE_GRAPH : IREE_HAL_CUDA_COMMAND_BUFFER_MODE_STREAM;
+			st = iree_hal_cuda_driver_create(iree_make_cstring_view("cuda"), &co, &cp, iree_allocator_system(), &drv);
+		} else st = iree_hal_driver_registry_try_create(iree_runtime_instance_driver_registry(inst), iree_make_cstring_view(names[k]), iree_allocator_system(), &drv);
 
 		if (!iree_status_is_ok(st)) { iree_status_ignore(st); continue; }
 		st = iree_hal_driver_query_available_devices(drv, iree_allocator_system(), &n, &infos);
@@ -326,6 +339,18 @@ bool ir_open(ir_dev *d, char *err, size_t errlen)
 		pthread_mutex_unlock(&d->lock);
 		return false;
 	}
+	if (d->kind == IR_CUDA || d->kind == IR_HIP) {
+		/* host memory that the modules allocate (the read-backs of tensor.extract, staging) comes from the driver's pinned allocations, which cost
+		 * milliseconds each (CUDA: cuMemHostAlloc): kept and reused instead. SKEIN_IREE_ALLOCATOR overrides the spec ("" for none) */
+		const char *spec = getenv("SKEIN_IREE_ALLOCATOR") ? getenv("SKEIN_IREE_ALLOCATOR") : "caching:host_local=*;256mib;64";
+
+		if (*spec) {
+			iree_string_view_t sv = iree_make_cstring_view(spec);
+			iree_status_t cst = iree_hal_configure_allocator_from_specs(1, &sv, d->dev);
+
+			if (!iree_status_is_ok(cst)) { char b[360]; ir_warn(SK_HINT_WARNING, "iree: the allocator spec '%s' was not applied: %s", spec, ir_status_text(cst, b, sizeof b)); }
+		}
+	}
 	d->alloc = iree_hal_device_allocator(d->dev);
 	pthread_mutex_init(&d->stg_lock, NULL);
 	{   /* the Vulkan driver assigns the queues of the device when a session (a VM context) is made: transfers before that fail */
@@ -366,6 +391,28 @@ iree_hal_element_type_t ir_element_of(int dt)
 }
 
 /* ---- buffers ---- */
+
+static iree_hal_buffer_params_t dev_params(const ir_dev *d);
+
+/* a copy of the view's contents in new memory of d (an argument that the module may write in place, given a buffer of its own) */
+iree_hal_buffer_view_t *ir_view_clone(ir_dev *d, iree_hal_buffer_view_t *v, char *err, size_t errlen)
+{
+	iree_hal_dim_t dims[SK_MAX_NDIM];
+	iree_host_size_t nd = iree_hal_buffer_view_shape_rank(v);
+	iree_hal_buffer_t *buf = NULL;
+	iree_hal_buffer_view_t *nvw = NULL;
+	iree_device_size_t len = iree_hal_buffer_view_byte_length(v);
+
+	for (iree_host_size_t i = 0; i < nd && i < SK_MAX_NDIM; i++) dims[i] = iree_hal_buffer_view_shape_dim(v, i);
+	CHECK(iree_hal_allocator_allocate_buffer(d->alloc, dev_params(d), len ? len : 1, &buf), "allocating a copy of an argument");
+	if (len) CHECK(iree_hal_device_transfer_d2d(d->dev, iree_hal_buffer_view_buffer(v), 0, buf, 0, len, IREE_HAL_TRANSFER_BUFFER_FLAG_DEFAULT, iree_infinite_timeout()), "copying an argument");
+	CHECK(iree_hal_buffer_view_create(buf, nd, dims, iree_hal_buffer_view_element_type(v), iree_hal_buffer_view_encoding_type(v), iree_allocator_system(), &nvw), "creating a buffer view");
+	iree_hal_buffer_release(buf);
+	return nvw;
+fail:
+	if (buf) iree_hal_buffer_release(buf);
+	return NULL;
+}
 
 /* device memory; host mapping only where the memory is the host's (a mappable allocation on a discrete GPU comes from its small host visible window: 256 MB on the RTX 3090) */
 static iree_hal_buffer_params_t dev_params(const ir_dev *d)
@@ -559,7 +606,7 @@ void ir_dev_keep(ir_dev *d, void *bytes)
 	pthread_mutex_unlock(&d->lock);
 }
 
-bool ir_call(ir_session *s, iree_hal_buffer_view_t **in, uint32_t nin, iree_hal_buffer_view_t **out, uint32_t nout, char *err, size_t errlen)
+bool ir_call(ir_session *s, iree_hal_buffer_view_t **in, uint32_t nin, iree_hal_buffer_t **sto, uint32_t nsto, iree_hal_buffer_view_t **out, uint32_t nout, char *err, size_t errlen)
 {
 	iree_runtime_call_t call;
 	uint32_t got = 0;
@@ -570,6 +617,11 @@ bool ir_call(ir_session *s, iree_hal_buffer_view_t **in, uint32_t nin, iree_hal_
 	CHECK(iree_runtime_call_initialize_by_name(d->sess, iree_make_cstring_view(s->fn), &call), "looking up @main");
 	inited = true;
 	for (uint32_t i = 0; i < nin; i++) CHECK(iree_runtime_call_inputs_push_back_buffer_view(&call, in[i]), "passing an argument");
+	for (uint32_t i = 0; i < nsto; i++) {
+		iree_vm_ref_t r = iree_hal_buffer_retain_ref(sto[i]);
+
+		CHECK(iree_vm_list_push_ref_move(iree_runtime_call_inputs(&call), &r), "passing the storage of a result");
+	}
 	CHECK(iree_runtime_call_invoke(&call, 0), "running the module");
 	for (; got < nout; got++) CHECK(iree_runtime_call_outputs_pop_front_buffer_view(&call, &out[got]), "taking a result");
 	iree_runtime_call_deinitialize(&call);

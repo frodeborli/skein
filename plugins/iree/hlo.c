@@ -31,6 +31,7 @@ typedef struct {
 	int ifdepth;
 	int nsym;
 	bool libm64;
+	uint8_t *mut;   /* per slot: the base of an update_slice or scatter (through reshapes): IREE may update that buffer in place, an argument's included */
 } T;
 
 const char *hlo_element_type(int dt)
@@ -520,7 +521,7 @@ static V all_true(T *c, V x)
 	t = convert(c, x, SK_INT32);
 	init = konst(c, SK_INT32, 1, 0);
 	r = nv(c, SK_INT32, 0, NULL);
-	E(c, "    %s = stablehlo.reduce(%s init: %s) applies stablehlo.and across dimensions = [", r.n, t.n, init.n);
+	E(c, "    %s = stablehlo.reduce(%s init: %s) applies stablehlo.minimum across dimensions = [", r.n, t.n, init.n);   /* flags 0 or 1: the minimum is their and */
 	for (int i = 0; i < x.nd; i++) E(c, "%s%d", i ? ", " : "", i);
 	E(c, "] : (%s, %s) -> %s\n", TY(&t), TYS(SK_INT32), TYS(SK_INT32));
 	return r;
@@ -932,6 +933,42 @@ static V matmul_step(T *c, const sk_step *s, V a, V b)
 		for (int k = 0; k < na - 1; k++) r.sy[k] = a.sy[k];
 		return round_wide(c, r, out);
 	}
+	if (c->o->split_k && nb == 2 && !dynamic(&a) && !dynamic(&b)) {
+		/* one row times a matrix (a decode step's projections): IREE's GPU code for a vector-matrix product with a small N runs few workgroups over the
+		 * whole K (36.8 us for 576 x 1536 on a 3090). Split K into S chunks of about 192: a batched product [S, 1, K/S] x [S, K/S, N] and a sum over S
+		 * (11.8 + 2.1 us). The sums are in the accumulation type either way */
+		int64_t m = 1, K = a.d[na - 1], N = b.d[1], S = 0, best = 0;
+
+		for (int k = 0; k < na - 1; k++) m *= a.d[k];
+		for (int64_t q = 2; m == 1 && K >= 384 && N <= 8192 && q <= K / 64; q++) {   /* (a large N has workgroups enough: a head over a vocabulary is faster whole) */
+			int64_t ch = K / q;
+
+			if (K % q || ch > 256) continue;
+			if (!S || (ch > best ? ch - 192 : 192 - ch) < (best > 192 ? best - 192 : 192 - best)) { S = q; best = ch; }
+		}
+		if (S) {
+			int64_t d3a[3] = { S, 1, K / S }, d3b[3] = { S, K / S, N }, dr[3] = { S, 1, N }, dn[2] = { 1, N }, od[ND];
+			V a3 = reshape_to(c, a, 3, d3a, NULL), b3 = reshape_to(c, b, 3, d3b, NULL), p3 = nv(c, accdt, 3, dr), sm = nv(c, accdt, 2, dn), init = konst(c, accdt, 0, 0.0), rr;
+
+			E(c, "    %s = stablehlo.dot_general %s, %s, batching_dims = [0] x [0], contracting_dims = [2] x [1] : (%s, %s) -> %s\n", p3.n, a3.n, b3.n, TY(&a3), TY(&b3), TY(&p3));
+			E(c, "    %s = stablehlo.reduce(%s init: %s) applies stablehlo.add across dimensions = [0] : (%s, %s) -> %s\n", sm.n, p3.n, init.n, TY(&p3), TYS(accdt), TY(&sm));
+			for (int k = 0; k < na - 1; k++) od[k] = a.d[k];
+			od[na - 1] = N;
+			rr = reshape_to(c, sm, na, od, NULL);
+			if (b1) {   /* a vector times a vector: the dimension of size 1 that was added */
+				int64_t d1[ND];
+
+				for (int k = 0; k < na - 1; k++) d1[k] = a.d[k];
+				rr = reshape_to(c, rr, na - 1, d1, NULL);
+			}
+			if (a1) {
+				int64_t d1[1] = { N };
+
+				rr = reshape_to(c, rr, 1, d1, NULL);
+			}
+			return round_wide(c, rr, out);
+		}
+	}
 	{
 		int nbat = nb > 2 ? (na > 2 ? (na < nb ? nb : na) - 2 : nb - 2) : 0;
 		int64_t bd[ND];
@@ -1191,7 +1228,18 @@ static V take_step(T *c, const sk_step *s, V x, V idx)
 		if (c->o->checks) {
 			V ge = cmp(c, "GE", i64v, bin(c, "subtract", zb, nb)), lt = cmp(c, "LT", i64v, nb);
 
-			chk_tensor(c, bin(c, "and", ge, lt), "take(): an index is out of bounds");
+			if (getenv("SKEIN_IREE_DEBUG_CHECKS")) {   /* each take its own check, named by its step and shapes */
+				char m[200];
+
+				int mod = atoi(getenv("SKEIN_IREE_DEBUG_CHECKS"));
+
+				static int ntake;
+
+				if (mod < 0) { int q = ntake++; snprintf(m, sizeof m, "take(): an index is out of bounds (pair %d)", q / -mod); if (getenv("SKEIN_IREE_DEBUG")) fprintf(stderr, "take #%d step %d %s %s\n", q, (int)(s - c->p->steps), TY(&x), TY(&idx)); }
+				else if (mod > 1) snprintf(m, sizeof m, "take(): an index is out of bounds (group %d)", (int)(s - c->p->steps) % mod);
+				else snprintf(m, sizeof m, "take(): an index is out of bounds (step %d, axis %d of %s, index %s)", (int)(s - c->p->steps), ax, TY(&x), TY(&idx));
+				chk_tensor(c, bin(c, "and", ge, lt), own(c, m));
+			} else chk_tensor(c, bin(c, "and", ge, lt), "take(): an index is out of bounds");
 		}
 		i64v = sel(c, neg, bin(c, "add", i64v, nb), i64v);
 		i64v = clamp_index(c, i64v, nb, zb);
@@ -1658,6 +1706,18 @@ static V topk_step(T *c, const sk_step *s, int slot, V x)
 	return r;
 }
 
+/* the slot whose buffer IREE may write in place (the base of an update): followed through reshapes, which are views */
+static void mark_mut(T *c, int32_t slot)
+{
+	while (slot >= 0) {
+		const sk_step *s = &c->p->steps[slot];
+
+		c->mut[slot] = 1;
+		if (s->kind != SK_STEP_OP || s->op != SKOP_RESHAPE || !s->noperands) break;
+		slot = s->operands[0];
+	}
+}
+
 static V update_slice_step(T *c, const sk_step *s, V x, V v)
 {
 	int nd = x.nd;
@@ -1666,6 +1726,8 @@ static V update_slice_step(T *c, const sk_step *s, V x, V v)
 	const char *okc = NULL;
 
 	for (int a = 0; a < nd; a++) {
+		/* the starts as host scalars: IREE reads the offsets of a dynamic_update_slice to the host anyway, once per value here (a start computed on
+		 * the device and given to the update as a tensor costs a read-back per update) */
 		const char *start = s->iv[2 * a + 1] ? scalarv(c, getp(c, s->operands[s->iv[2 * a + 1]])) : ic(c, s->iv[2 * a]);
 		const char *fits = arb(c, "andi", arcmp(c, "sge", start, ic(c, 0)), arcmp(c, "sle", ar2(c, "addi", start, dimv(c, &v, a)), dimv(c, &x, a)));
 
@@ -2003,7 +2065,7 @@ static void step_op(T *c, int slot)
 		r = reverse_v(c, x, p);
 		break;
 	}
-	case SKOP_UPDATE_SLICE: r = update_slice_step(c, s, OPV(0), OPV(1)); break;
+	case SKOP_UPDATE_SLICE: mark_mut(c, s->operands[0]); r = update_slice_step(c, s, OPV(0), OPV(1)); break;
 	case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_RECIPROCAL:
 	case SKOP_COS: case SKOP_TANH: case SKOP_ERF: case SKOP_SIGMOID:
 		r = unary_step(c, s, OPV(0)); break;
@@ -2035,7 +2097,7 @@ static void step_op(T *c, int slot)
 	case SKOP_SUM: case SKOP_MAX: case SKOP_PROD: r = reduce_step(c, s, OPV(0)); break;
 	case SKOP_MATMUL: r = matmul_step(c, s, OPV(0), OPV(1)); break;
 	case SKOP_TAKE: r = take_step(c, s, OPV(0), OPV(1)); break;
-	case SKOP_SCATTER_ADD: r = scatter_step(c, s, OPV(0), OPV(1), OPV(2)); break;
+	case SKOP_SCATTER_ADD: mark_mut(c, s->operands[0]); r = scatter_step(c, s, OPV(0), OPV(1), OPV(2)); break;
 	case SKOP_TOPK_VALUES: case SKOP_TOPK_INDICES: r = topk_step(c, s, slot, OPV(0)); break;
 	case SKOP_FULL: r = full_step(c, s); break;
 	case SKOP_ARANGE: r = arange_step(c, s); break;
@@ -2162,13 +2224,14 @@ bool hlo_step_supported(const sk_program *p, uint32_t i, char *why, size_t whyle
 
 /* The conjunction of n 0-d Bool tensors, in a tree of chunks of 8: each chunk is a concatenation and a reduction, one dispatch of at most 9 buffers (CUDA allows 16 buffers per
  * dispatch, and a chain of elementwise `and` of hundreds of checks would be fused into one) */
+#define AND_FAN 8
 static V and_many(T *c, V *f, uint32_t n)
 {
 	while (n > 1) {
 		uint32_t m = 0;
 
-		for (uint32_t i = 0; i < n; i += 8) {
-			uint32_t k = n - i < 8 ? n - i : 8;
+		for (uint32_t i = 0; i < n; i += AND_FAN) {
+			uint32_t k = n - i < AND_FAN ? n - i : AND_FAN;
 
 			if (k == 1) { f[m++] = f[i]; continue; }
 			{
@@ -2189,6 +2252,12 @@ static V and_many(T *c, V *f, uint32_t n)
 				vec = nv(c, SK_INT32, 1, &cnt);
 				E(c, "    %s = stablehlo.concatenate %s, dim = 0 : (%s) -> %s\n", vec.n, ZSTR_VAL(list.s), ZSTR_VAL(tys.s), TY(&vec));
 				smart_str_free(&list); smart_str_free(&tys);
+				{   /* the flags as a value of their own before they are reduced: fused with what computes them, the reduction was miscompiled (round 8) */
+					V b = nvlike(c, &vec, SK_INT32);
+
+					E(c, "    %s = stablehlo.optimization_barrier %s : %s\n", b.n, vec.n, TY(&vec));
+					vec = b;
+				}
 				f[m++] = all_true(c, vec);
 			}
 		}
@@ -2211,6 +2280,7 @@ bool hlo_translate(const sk_program *p, const int32_t *steps, uint32_t n, const 
 	memset(m, 0, sizeof *m);
 	c.p = p; c.o = o; c.err = err; c.errlen = errlen;
 	c.val = ecalloc(p->nsteps, sizeof(V));
+	c.mut = ecalloc(p->nsteps ? p->nsteps : 1, 1);
 	g.defined = ecalloc(p->nsteps, 1);
 	cur_g = &g;
 	for (uint32_t i = 0; i < n; i++) {
@@ -2251,7 +2321,9 @@ bool hlo_translate(const sk_program *p, const int32_t *steps, uint32_t n, const 
 				for (uint32_t k = 0; k < c.nchk; k++) {
 					uint32_t g;
 
-					for (g = 0; g < ng; g++) if (!strcmp(gmsg[g], c.chk_msg[k])) break;
+					/* every check a flag of its own: and-ing the flags of several checks in the module was miscompiled with static shapes (a take
+					 * whose indices are in range read as failing once its flag was combined with others, round 8) */
+					g = ng;
 					if (g == ng) { gmsg[ng] = c.chk_msg[k]; lists[ng] = emalloc(c.nchk * sizeof(V)); cnts[ng] = 0; ng++; }
 					lists[g][cnts[g]++] = c.chk[k];
 				}
@@ -2286,6 +2358,13 @@ bool hlo_translate(const sk_program *p, const int32_t *steps, uint32_t n, const 
 				smart_str_appends(&head, a->n);
 				smart_str_appends(&head, ": ");
 				smart_str_appends(&head, TY(a));
+				if (o->consume && o->consume[g.arg_slot[i]]) smart_str_appends(&head, " {iree.abi.consume}");
+			}
+			for (uint32_t i = 0; i < nout && o->out_storage; i++) if (o->out_storage[i]) {   /* the caller's memory for result i: written there, not into a new buffer */
+				char sa[96];
+
+				snprintf(sa, sizeof sa, "%s%%sto%u: !hal.buffer {iree.abi.output = %u : index}", g.narg || i ? ", " : "", i, i);
+				smart_str_appends(&head, sa);
 			}
 			smart_str_appends(&head, ") -> (");
 			for (uint32_t i = 0; i < nr; i++) { if (i) smart_str_appends(&head, ", "); smart_str_appends(&head, TY(&ret[i])); }
@@ -2311,6 +2390,8 @@ bool hlo_translate(const sk_program *p, const int32_t *steps, uint32_t n, const 
 			m->narg = g.narg;
 			m->arg_slot = g.arg_slot;
 			m->nout = nout;
+			m->arg_mutable = g.narg ? ecalloc(g.narg, 1) : NULL;
+			for (uint32_t i = 0; i < g.narg; i++) m->arg_mutable[i] = c.mut[g.arg_slot[i]];
 			m->out_slot = nout ? emalloc(nout * sizeof(int32_t)) : NULL;
 			m->out_dynamic = ecalloc(nout ? nout : 1, 1);
 			for (uint32_t k = 0; k < nout; k++) { m->out_slot[k] = out_slots[k]; m->out_dynamic[k] = dynamic(&ret[k]); }
@@ -2327,7 +2408,7 @@ bool hlo_translate(const sk_program *p, const int32_t *steps, uint32_t n, const 
 	if (c.arena) efree(c.arena);
 	if (c.chk) efree(c.chk);
 	if (c.chk_msg) efree(c.chk_msg);
-	efree(c.val); efree(g.defined);
+	efree(c.val); efree(g.defined); efree(c.mut);
 	cur_g = NULL;
 	return ok;
 }
@@ -2338,6 +2419,7 @@ void hlo_module_free(hlo_module *m)
 	if (m->arg_slot) efree(m->arg_slot);
 	if (m->out_slot) efree(m->out_slot);
 	if (m->out_dynamic) efree(m->out_dynamic);
+	if (m->arg_mutable) efree(m->arg_mutable);
 	for (uint32_t i = 0; i < m->nchk; i++) efree(m->chk_msg[i]);
 	if (m->chk_msg) efree(m->chk_msg);
 	memset(m, 0, sizeof *m);

@@ -23,6 +23,7 @@ $v[$n + 150000] = NAN; $v[$n + 3] = 90.0; $v[$n + 247000] = 90.0;
 $x = Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, [2, $n]);
 $xt = Buffer::fromString(pack('g*', ...array_merge(...array_map(null, array_slice($v, 0, $n), array_slice($v, $n)))))->view(DType::Float32, [$n, 2]);
 $key = fn($t) => json_encode(vals($t));
+$all = [];
 foreach ($targets as $name => $dev) {
     $bad = [];
     foreach ([DType::Float32, DType::Float16] as $dt) {
@@ -38,10 +39,10 @@ foreach ($targets as $name => $dev) {
             } catch (Throwable $e) { $bad[] = "{$dt->name} k=$k axis=$axis: " . substr($e->getMessage(), 0, 300); }
         }
     }
-    echo "$name: ", $bad ? implode("\n  ", ['DIFFERS', ...$bad]) : 'equal', "\n";
+    if ($bad) echo "$name: ", implode("\n  ", ['DIFFERS', ...$bad]), "\n";
+    else $all[] = $name;
 }
+echo count($all) === count($targets) ? 'equal on every target: ' . implode(', ', $all) : 'not every target', "\n";
 ?>
---EXPECTREGEX--
-iree-cpu: equal
-(\w+: equal
-)*
+--EXPECTF--
+equal on every target: iree-cpu%A

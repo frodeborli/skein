@@ -68,6 +68,7 @@ void propagate(const sk_program *p, const DLManagedTensorVersioned *const *param
 
 /* the program of these roots; NULL after fail() */
 Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges);
+Bound *bound_decomposed(sk_context *ctx, Bound *b);   /* every composite with a decomposition replaced by it (NULL after the error) */
 /* replaces inputs (bindings) and/or composites (expand: 1 every composite, 2 those that no backend names) in the trees of roots;
  * results get new references. known_inputs: the input names that bindings may name (NULL: the inputs of the trees). */
 bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const std::vector<sk_expr *> &roots, std::vector<sk_expr *> &results, const std::vector<std::string> *known_inputs, int expand);

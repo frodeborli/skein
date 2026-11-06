@@ -108,12 +108,13 @@ void hint(int level, const char *message) { host_log(level, message); }
 
 void complete_from_host(sk_completion *c, sk_status status, const char *message);
 sk_status graph_program(const sk_graph *g, sk_graph_program *out);
+sk_status graph_program_primitives(const sk_graph *g, sk_graph_program *out);
 void graph_program_release(sk_graph_program *p);
 
 const sk_host_api host_api = {
 	sizeof(sk_host_api), SKEIN_PLUGIN_ABI_VERSION,
 	complete_from_host, host_fail, host_log, host_cache_dir, graph_program, graph_program_release, host_fail_detail,
-	host_onnx_translate, host_onnx_model_free, host_onnx_step_supported,
+	host_onnx_translate, host_onnx_model_free, host_onnx_step_supported, graph_program_primitives,
 };
 
 void backends_init(const char *const *paths)
@@ -169,7 +170,11 @@ struct GraphProgram {
 	std::vector<const DLManagedTensorVersioned *> params;
 };
 
-sk_status graph_program(const sk_graph *g, sk_graph_program *out)
+static sk_status graph_program_mode(const sk_graph *g, sk_graph_program *out, bool primitives);
+sk_status graph_program(const sk_graph *g, sk_graph_program *out) { return graph_program_mode(g, out, false); }
+sk_status graph_program_primitives(const sk_graph *g, sk_graph_program *out) { return graph_program_mode(g, out, true); }
+
+static sk_status graph_program_mode(const sk_graph *g, sk_graph_program *out, bool primitives)
 {
 	GraphProgram *gp = new GraphProgram;
 	std::vector<sk_dim_range> ranges;
@@ -177,6 +182,18 @@ sk_status graph_program(const sk_graph *g, sk_graph_program *out)
 	for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
 	gp->b.reset(bound_build(g->outs, ranges));
 	if (!gp->b) { delete gp; return last_status(); }
+	{   /* for a plugin's own compiler (an AOT export): the composites as their primitives (operators of a loaded ONNX model without a kernel of
+		 * the plugin, rms_norm, ...); opaque nodes without a decomposition stay */
+		bool any = false;
+
+		for (const sk_step &s : gp->b->prog->steps) if (primitives && s.kind == SK_STEP_OP && s.op == SKOP_EXTERNAL && s.decomposable) any = true;
+		if (any) {
+			Bound *d = bound_decomposed(g->ctx, gp->b.get());
+
+			if (!d) { delete gp; return last_status(); }
+			gp->b.reset(d);
+		}
+	}
 	for (const std::string &n : gp->b->names) gp->in_names.push_back(n.c_str());
 	for (const std::string &n : g->out_names) gp->out_names.push_back(n.c_str());
 	for (sk_expr *p : gp->b->params) gp->params.push_back(p->tensor);

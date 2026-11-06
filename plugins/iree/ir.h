@@ -70,7 +70,11 @@ typedef struct {
 	bool expand_unknown;   /* a dimension of unknown size that may be 1 where the other operand has n is expanded with an index select; else assumed equal (checked at run time) */
 	bool exact_half;       /* round Float16/BFloat16 results after every operation (the reference semantics) instead of carrying the unrounded value into the next operation */
 	bool checks;           /* emit the run-time checks (errors the program cannot raise itself: take out of range, reshape mismatch, ...) as an extra output */
+	bool split_k;          /* one row times a matrix with a large K as a batched product of K chunks and a sum (GPU targets) */
 	int sort_chunk;        /* the longest axis one sort dispatch takes (topk sorts longer ones in chunks; a GPU sorts in shared memory); 0: no limit */
+	const uint8_t *out_storage;   /* per output (NULL: none): 1 = the function takes a !hal.buffer to write that result into (iree.abi.output), after the arguments */
+	const uint8_t *consume;       /* per slot of the program (NULL: none): 1 = an argument the module may update in place (iree.abi.consume): the caller's memory
+	                               * of that input is also the destination of a result (a KV cache) */
 } hlo_opts;
 
 typedef struct {
@@ -82,6 +86,7 @@ typedef struct {
 	uint32_t nchk;         /* the last result is a Bool vector of nchk entries (absent when 0); entry i false = chk_msg[i] */
 	char **chk_msg;
 	bool *out_dynamic;     /* per output: has a dimension that is not known at build time */
+	uint8_t *arg_mutable;  /* per argument: the module may write its buffer (IREE updates an imported buffer in place where it is the base of an update) */
 	bool libm64;           /* uses Float64 math library functions (exp, sin, fmod, ...): an embedded llvm-cpu module has none, link it as a system library */
 } hlo_module;
 
@@ -144,7 +149,9 @@ typedef struct ir_session ir_session;
 ir_session *ir_session_new(ir_dev *d, const uint8_t *vmfb, size_t len, const char *modname, bool *reused, char *err, size_t errlen);
 void ir_session_free(ir_session *s);
 void ir_dev_keep(ir_dev *d, void *bytes);                  /* the device frees the bytes of a module it loaded when it is released */
-bool ir_call(ir_session *s, iree_hal_buffer_view_t **in, uint32_t nin, iree_hal_buffer_view_t **out, uint32_t nout, char *err, size_t errlen);
+iree_hal_buffer_view_t *ir_view_clone(ir_dev *d, iree_hal_buffer_view_t *v, char *err, size_t errlen);
+/* sto: nsto buffers after the arguments, the storage of results the module writes in place (hlo_opts.out_storage) */
+bool ir_call(ir_session *s, iree_hal_buffer_view_t **in, uint32_t nin, iree_hal_buffer_t **sto, uint32_t nsto, iree_hal_buffer_view_t **out, uint32_t nout, char *err, size_t errlen);
 
 int ir_dtype_from_element(iree_hal_element_type_t t);      /* SK_*, -1 */
 iree_hal_element_type_t ir_element_of(int dtype);          /* 0 if none */
@@ -221,7 +228,7 @@ typedef struct {
 	uint8_t *vmfb; size_t vlen;
 	bool from_cache;
 } built;
-bool ir_build(const sk_program *p, const int32_t *steps, uint32_t n, const int32_t *outs, uint32_t nout, ir_dev *d, bool checks, bool half_cpu, const ic_opts *copt, const char *cache_dir, built *b);
+bool ir_build(const sk_program *p, const int32_t *steps, uint32_t n, const int32_t *outs, uint32_t nout, const uint8_t *out_storage, const uint8_t *consume, ir_dev *d, bool checks, bool half_cpu, const ic_opts *copt, const char *cache_dir, built *b);
 void ir_built_free(built *b);
 const char *ir_cache_dir(void);
 void ir_sha256_hex(const void *a, size_t al, const void *b, size_t bl, char out[65]);   /* of a, a NUL byte and b */

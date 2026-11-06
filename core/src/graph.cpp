@@ -627,6 +627,8 @@ static Bound *expand_bound(sk_context *ctx, Bound *b, int mode)
 	return nb;
 }
 
+Bound *bound_decomposed(sk_context *ctx, Bound *b) { return expand_bound(ctx, b, 1); }
+
 /* placed: does every target's backend name every composite of the program? */
 static bool composites_run_whole(sk_graph *g, Bound *b)
 {

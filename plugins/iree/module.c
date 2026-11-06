@@ -5,6 +5,7 @@
  * (attributes iree_module_key, iree_module_path); the backend finds the mapped module by the key. The file format is that of ext-buffers-iree. */
 #include "ir.h"
 #include "skein_iree.h"
+#include <stddef.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -355,7 +356,7 @@ SK_API sk_status skein_iree_compile(const sk_graph *g, const char *path, const c
 	if (fake.kind == IR_VULKAN && !real && fake.arch[0]) copt.vulkan_target = fake.arch;
 	if (fake.kind == IR_HIP && !real && !fake.arch[0]) snprintf(fake.arch, sizeof fake.arch, "gfx906");
 	if (!cache[0]) snprintf(cache, sizeof cache, "%s", ir_cache_dir());
-	if ((st = ir_host->graph_program(g, &gp)) != SK_OK) return st;
+	if ((st = (ir_host->struct_size > offsetof(sk_host_api, graph_program_primitives) && ir_host->graph_program_primitives ? ir_host->graph_program_primitives : ir_host->graph_program)(g, &gp)) != SK_OK) return st;
 	p = gp.program;
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		const sk_step *s = &p->steps[i];
@@ -368,7 +369,7 @@ SK_API sk_status skein_iree_compile(const sk_graph *g, const char *path, const c
 	}
 	steps = malloc((p->nsteps + 1) * sizeof(int32_t));
 	for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_OP && p->steps[i].op != SKOP_CONSTANT) steps[n++] = (int32_t)i;
-	ok = ir_build(p, steps, n, p->outputs, p->noutputs, d, checks, false, &copt, cache, &b);
+	ok = ir_build(p, steps, n, p->outputs, p->noutputs, NULL, NULL, d, checks, false, &copt, cache, &b);
 	free(steps);
 	if (!ok) { st = sk_last_error()->status; ir_host->graph_program_release(&gp); return st; }
 	f = fopen(path, "wb");
@@ -478,7 +479,7 @@ SK_API sk_status skein_iree_stablehlo(const sk_graph *g, bool checks, char **out
 
 	*out = NULL;
 	o.checks = checks;
-	if ((st = ir_host->graph_program(g, &gp)) != SK_OK) return st;
+	if ((st = (ir_host->struct_size > offsetof(sk_host_api, graph_program_primitives) && ir_host->graph_program_primitives ? ir_host->graph_program_primitives : ir_host->graph_program)(g, &gp)) != SK_OK) return st;
 	steps = malloc((gp.program->nsteps + 1) * sizeof(int32_t));
 	for (uint32_t i = 0; i < gp.program->nsteps; i++) if (gp.program->steps[i].kind == SK_STEP_OP && gp.program->steps[i].op != SKOP_CONSTANT) steps[n++] = (int32_t)i;
 	ok = hlo_translate(gp.program, steps, n, gp.program->outputs, gp.program->noutputs, &o, &m, err, sizeof err);

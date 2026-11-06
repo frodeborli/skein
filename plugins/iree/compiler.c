@@ -133,7 +133,7 @@ void ic_flags(const ir_dev *d, const ic_opts *o, smart_str *f)
 		break;
 	}
 	case IR_HIP:
-		smart_str_appends(f, "--iree-hal-target-device=hip\n--iree-hip-target=");
+		smart_str_appends(f, "--iree-hal-target-device=hip\n--iree-rocm-target=");
 		smart_str_appends(f, d->arch[0] ? d->arch : "gfx906");
 		smart_str_appendc(f, '\n');
 		break;
@@ -144,11 +144,14 @@ void ic_flags(const ir_dev *d, const ic_opts *o, smart_str *f)
 	smart_str_appends(f, "--iree-opt-const-eval=false\n");   /* the compile-time evaluation starts a runtime inside the compiler: it exhausts io_uring instances in a process that compiles many modules */
 	smart_str_appends(f, "--iree-input-demote-f64-to-f32=false\n");   /* the default demotes Float64 to Float32 on every target: the arguments would not match */
 	if (o->opt && o->opt[0]) { smart_str_appends(f, "--iree-opt-level="); smart_str_appends(f, o->opt); smart_str_appendc(f, '\n'); }
-	if (o->extra && o->extra[0]) {   /* space separated */
-		for (const char *p = o->extra; *p; ) {
+	for (int src = 0; src < 3; src++) {   /* the option flags, then SKEIN_IREE_FLAGS and SKEIN_IREE_GLOBAL_FLAGS (experiments; flags the compiler takes only globally): space separated */
+		const char *x = src == 2 ? getenv("SKEIN_IREE_GLOBAL_FLAGS") : src ? getenv("SKEIN_IREE_FLAGS") : o->extra;
+
+		if (!x || !x[0]) continue;
+		for (const char *p = x; *p; ) {
 			size_t n = strcspn(p, " ");
 
-			if (n) { smart_str_appendl(f, p, n); smart_str_appendc(f, '\n'); }
+			if (n) { if (src == 2) smart_str_appends(f, "#global "); smart_str_appendl(f, p, n); smart_str_appendc(f, '\n'); }
 			p += n;
 			while (*p == ' ') p++;
 		}
@@ -180,11 +183,17 @@ static bool compile_once(const char *mlir, size_t len, const char *flags, uint8_
 	void *data = NULL;
 	uint64_t size = 0;
 
+	const char *gargv[64];
+	int gargc = 0;
+
+	gargv[gargc++] = "skein";
 	for (char *p = strtok(copy, "\n"); p; p = strtok(NULL, "\n")) {
+		if (!strncmp(p, "#global ", 8) && gargc < 63) { gargv[gargc++] = p + 8; continue; }   /* a flag the compiler only takes globally (not per session) */
 		if (*p == '#') continue;   /* part of the cache key only */
 		if (argc == cap) { cap = cap ? cap * 2 : 16; argv = erealloc(argv, cap * sizeof(char *)); }
 		argv[argc++] = p;
 	}
+	if (gargc > 1) { gargv[gargc] = NULL; p_global_cl(gargc, gargv, "skein", false); }
 	if (strstr(flags, "llvm-cpu") && !strstr(flags, "embedded-linker-path") && lib_dir[0]) {
 		char lld[700];
 

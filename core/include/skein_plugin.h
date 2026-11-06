@@ -217,6 +217,8 @@ typedef struct sk_host_api {
 	bool (*onnx_translate)(const sk_program *p, const sk_onnx_job *job, sk_onnx_model *out, char *err, size_t errlen);
 	void (*onnx_model_free)(sk_onnx_model *m);
 	bool (*onnx_step_supported)(const sk_program *p, uint32_t step, char *why, size_t whylen);
+	/* graph_program() with every composite that has a decomposition replaced by it (a compiler of primitives: the iree AOT export) */
+	sk_status (*graph_program_primitives)(const sk_graph *g, sk_graph_program *out);
 } sk_host_api;
 
 /* ---- a backend ---- */

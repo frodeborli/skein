@@ -79,6 +79,8 @@ typedef struct {
 	bool *sset;
 	hlo_module hm;                     /* MODULE: the translation (owns arg_slot, chk_msg) */
 	bool own_hm;
+	uint64_t smask;                    /* MODULE: the results (bit k: result k) written into storage the caller gives (computeInto destinations) */
+	uint64_t cmask;                    /* MODULE: the inputs of the program (bit i: input i) the module may update in place (their memory is also a destination) */
 } variant;
 
 typedef struct {
@@ -309,7 +311,7 @@ void ir_built_free(built *b)
 }
 
 /* Fills `b`: the module for the steps on the device (translated, then loaded from the disk cache or compiled). false after the error. */
-bool ir_build(const sk_program *p, const int32_t *steps, uint32_t n, const int32_t *outs, uint32_t nout, ir_dev *d, bool checks, bool half_cpu, const ic_opts *copt, const char *cache_dir, built *b)
+bool ir_build(const sk_program *p, const int32_t *steps, uint32_t n, const int32_t *outs, uint32_t nout, const uint8_t *out_storage, const uint8_t *consume, ir_dev *d, bool checks, bool half_cpu, const ic_opts *copt, const char *cache_dir, built *b)
 {
 	bool exact_half = copt->exact_half;
 	hlo_opts ho;
@@ -326,7 +328,10 @@ bool ir_build(const sk_program *p, const int32_t *steps, uint32_t n, const int32
 	/* one sort dispatch sorts its axis in workgroup memory on a GPU (CUDA's limit, about 160 KB on Ampere, is reached by a vocabulary of 49,152 Float32
 	 * keys; Vulkan guarantees 16 KB, NVIDIA and AMD give 48 to 64 KB) and on the stack on the CPU (32 KB): longer axes are sorted in chunks (topk) */
 	ho.sort_chunk = d->kind == IR_CUDA ? 16384 : d->kind == IR_CPU ? 2048 : 4096;
-	ho.expand_unknown = d->kind != IR_CUDA;   /* IREE's CUDA code for an index select fused with a slice is wrong (reproduced with iree-run-module), and it crashes on a stablehlo.if: CUDA assumes equal sizes */
+	ho.split_k = d->kind != IR_CPU && !(getenv("SKEIN_IREE_SPLIT_K") && !strcmp(getenv("SKEIN_IREE_SPLIT_K"), "0"));
+	ho.expand_unknown = d->kind != IR_CUDA;
+	ho.out_storage = out_storage;
+	ho.consume = consume;   /* IREE's CUDA code for an index select fused with a slice is wrong (reproduced with iree-run-module), and it crashes on a stablehlo.if: CUDA assumes equal sizes */
 	if (!hlo_translate(p, steps, n, outs, nout, &ho, &b->hm, err, sizeof err)) return ir_fail(SK_E_VALUE, "The iree backend cannot translate this graph: %s", err);
 	if (getenv("SKEIN_IREE_DUMP_MLIR")) {   /* debugging: every module's StableHLO, numbered in order, for iree-compile */
 		static int seq;
@@ -459,7 +464,7 @@ static bool build_segments(plan *pl)
 
 /* ---- variants ---- */
 
-static variant *get_variant(plan *pl, seg *sg, ir_dev *d)
+static variant *get_variant(plan *pl, seg *sg, ir_dev *d, uint64_t smask, uint64_t cmask)
 {
 	variant *v;
 	char err[1200];
@@ -471,9 +476,11 @@ static variant *get_variant(plan *pl, seg *sg, ir_dev *d)
 		if (f && !strcmp(f, d->name)) { ir_fail(SK_E_BACKEND, "%s", "simulated failure (SKEIN_IREE_FAIL_DEVICE)"); return NULL; }
 	}
 	pthread_mutex_lock(&pl->lock);
-	for (uint32_t i = 0; i < sg->nvars; i++) if (sg->vars[i]->dev == d) { v = sg->vars[i]; pthread_mutex_unlock(&pl->lock); return v; }
+	for (uint32_t i = 0; i < sg->nvars; i++) if (sg->vars[i]->dev == d && sg->vars[i]->smask == smask && sg->vars[i]->cmask == cmask) { v = sg->vars[i]; pthread_mutex_unlock(&pl->lock); return v; }
 	v = ecalloc(1, sizeof *v);
 	v->dev = d;
+	v->smask = smask;
+	v->cmask = cmask;
 	if (sg->kind == SEG_LOADED) {
 		ir_module *m = sg->mod;
 		const sk_step *es = &pl->prog->steps[sg->steps[0]];
@@ -489,8 +496,18 @@ static variant *get_variant(plan *pl, seg *sg, ir_dev *d)
 		v->keep_vmfb = true;
 	} else {
 		built b;
+		uint8_t sto[64];
+		bool any = false;
 
-		if (!ir_build(pl->prog, sg->steps, sg->nsteps, sg->outs, sg->nouts, d, pl->checks, pl->half_cpu, &pl->copt, pl->cache_dir, &b)) goto fail;
+		uint8_t *cons = NULL;
+
+		for (uint32_t k = 0; k < sg->nouts && k < 64; k++) { sto[k] = (uint8_t)(smask >> k & 1); any |= sto[k] != 0; }
+		if (cmask) {
+			cons = ecalloc(pl->prog->nsteps, 1);
+			for (uint32_t s = 0; s < pl->prog->nsteps; s++) if (pl->prog->steps[s].kind == SK_STEP_INPUT && pl->prog->steps[s].index < 64 && (cmask >> pl->prog->steps[s].index & 1)) cons[s] = 1;
+		}
+		if (!ir_build(pl->prog, sg->steps, sg->nsteps, sg->outs, sg->nouts, any ? sto : NULL, cons, d, pl->checks, pl->half_cpu, &pl->copt, pl->cache_dir, &b)) { efree(cons); goto fail; }
+		efree(cons);
 		v->sess = ir_session_new(d, b.vmfb, b.vlen, b.modname, &reused, err, sizeof err);
 		if (!v->sess && b.from_cache) {   /* stale (another IREE version) or damaged: compile again */
 			char path[1200];
@@ -647,6 +664,10 @@ typedef struct {
 	sk_status err_st;
 	const char *check_msg;             /* the first check that failed */
 	regions imported;                  /* host memory of the caller that the CPU device uses in place */
+	DLManagedTensorVersioned **dst;    /* the destinations of the program's results (computeInto), or NULL */
+	iree_hal_buffer_t ***sto;          /* per segment: the storage buffers of its results written in place (variant smask order) */
+	uint32_t *nsto;
+	bool *inplace;                     /* per program output: its destination was written by the module itself */
 	ir_dev *cur_dev;                   /* the device of the segment being prepared or run (the one a failure belongs to) */
 	int64_t t_call_ns;
 	int64_t t_move_ns, moved_bytes; uint32_t nmoves;   /* transfers between devices (a pipeline's hand-overs) */
@@ -700,6 +721,22 @@ static iree_hal_buffer_view_t *move_view(rctx *rc, val_t *v, ir_dev *to)
 	return nv;
 }
 
+/* whether input ii is in the memory of a destination of the run (computeInto into the input itself: a KV cache) */
+static bool input_is_destination(rctx *rc, uint32_t ii)
+{
+	const DLManagedTensorVersioned *in = rc->inputs[ii];
+	const uint8_t *a;
+
+	if (!rc->dst || !in) return false;
+	a = (const uint8_t *)in->dl_tensor.data + in->dl_tensor.byte_offset;
+	for (uint32_t j = 0; j < rc->pl->prog->noutputs; j++) {
+		const DLManagedTensorVersioned *t = rc->dst[j];
+
+		if (t && t->dl_tensor.device.device_type == in->dl_tensor.device.device_type && (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset == a) return true;
+	}
+	return false;
+}
+
 /* What must happen on the calling thread (errors are reported there): the segments' variants and their host arguments. false after the error. */
 static bool prepare(rctx *rc)
 {
@@ -708,17 +745,66 @@ static bool prepare(rctx *rc)
 
 	rc->vars = ecalloc(rc->nseg, sizeof(variant *));
 	rc->pre = ecalloc(rc->nseg, sizeof(void *));
+	rc->sto = ecalloc(rc->nseg, sizeof(void *));
+	rc->nsto = ecalloc(rc->nseg, sizeof(uint32_t));
+	rc->inplace = ecalloc(p->noutputs ? p->noutputs : 1, 1);
 	for (uint32_t si = 0; si < rc->nseg; si++) {
 		seg *sg = &rc->segs[si];
 		ir_dev *d = sg->dev ? sg->dev : rc->dev;
 		variant *v;
 		const sk_step *es = sg->kind == SEG_LOADED ? &p->steps[sg->steps[0]] : NULL;
 
+		uint64_t smask = 0, cmask = 0;
+		int32_t sj[64];
+
 		rc->cur_dev = d;
 		if (!ir_open(d, rc->err, sizeof rc->err)) return ir_fail(SK_E_DEVICE, "%s", rc->err);
-		v = get_variant(pl, sg, d);
+		/* results that go to a destination on this device (computeInto): the module writes them there, no copy afterwards (the KV cache of a decode
+		 * step stays where it is). SKEIN_IREE_NO_INPLACE=1: always copied */
+		if (rc->dst && sg->kind == SEG_MODULE && d->kind != IR_CPU && !getenv("SKEIN_IREE_NO_INPLACE")) {
+			for (uint32_t k = 0; k < sg->nouts && k < 64; k++) {
+				const sk_step *os = &p->steps[sg->outs[k]];
+				bool st = os->ndim <= SK_MAX_NDIM;
+
+				sj[k] = -1;
+				for (int a = 0; a < os->ndim; a++) if (os->dims[a] < 0) st = false;
+				for (uint32_t j = 0; j < p->noutputs && st; j++) {
+					DLManagedTensorVersioned *t = rc->dst[j];
+					int64_t cnt;
+					bool same = t && p->outputs[j] == sg->outs[k] && !rc->inplace[j] && ir_dev_of_tensor(t) == d && ir_dtype_of(t) == os->dtype && t->dl_tensor.ndim == os->ndim && ir_contiguous(t, &cnt);
+
+					for (int a = 0; same && a < os->ndim; a++) same = t->dl_tensor.shape[a] == os->dims[a];
+					if (same) {
+						/* the destination is the memory of an input (a KV cache: past in, present out): that input is given to the module to update in
+						 * place, and the result comes back in it; else the module writes the result into the destination */
+						int alias = -1;
+
+						for (uint32_t ii = 0; ii < p->ninputs && ii < 64 && alias < 0; ii++) {
+							const DLManagedTensorVersioned *in = rc->inputs[ii];
+
+							if (in && ir_dev_of_tensor(in) == d && (const uint8_t *)in->dl_tensor.data + in->dl_tensor.byte_offset == (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset) alias = (int)ii;
+						}
+						if (alias >= 0) cmask |= 1ull << alias;
+						else { smask |= 1ull << k; sj[k] = (int32_t)j; rc->inplace[j] = true; }
+						break;
+					}
+				}
+			}
+		}
+		v = get_variant(pl, sg, d, smask, cmask);
 		if (!v) return false;
 		rc->vars[si] = v;
+		if (smask) {
+			rc->sto[si] = ecalloc(64, sizeof(void *));
+			for (uint32_t k = 0; k < sg->nouts && k < 64; k++) if (smask >> k & 1) {
+				iree_hal_buffer_view_t *bv = ir_view_of_device_tensor(d, rc->dst[sj[k]], rc->err, sizeof rc->err);
+
+				if (!bv) return ir_fail(SK_E_DEVICE, "%s", rc->err);
+				rc->sto[si][rc->nsto[si]] = iree_hal_buffer_view_buffer(bv);
+				iree_hal_buffer_retain(rc->sto[si][rc->nsto[si]++]);
+				iree_hal_buffer_view_release(bv);
+			}
+		}
 		rc->pre[si] = ecalloc(v->narg ? v->narg : 1, sizeof(void *));
 		for (uint32_t i = 0; i < v->narg; i++) {
 			int32_t slot = es ? es->operands[i] : v->arg_slot[i];
@@ -729,6 +815,15 @@ static bool prepare(rctx *rc)
 			else if (s->kind == SK_STEP_OP && s->op == SKOP_CONSTANT) rc->pre[si][i] = scalar_view(d, s, &rc->scalars[s->index], i, v);
 			else continue;   /* a value of an earlier segment */
 			if (!rc->pre[si][i]) return false;
+			if (sg->kind == SEG_MODULE && v->hm.arg_mutable && v->hm.arg_mutable[i] && !(s->kind == SK_STEP_INPUT && input_is_destination(rc, s->index))) {
+				/* IREE writes an argument that is the base of an update in place: the caller's tensor (or the kept copy of a captured one) is not
+				 * to change, so the module gets a copy. An input that is also the destination of a result (a KV cache) is updated where it is. */
+				iree_hal_buffer_view_t *cl = ir_view_clone(d, rc->pre[si][i], rc->err, sizeof rc->err);
+
+				iree_hal_buffer_view_release(rc->pre[si][i]);
+				rc->pre[si][i] = cl;
+				if (!cl) return ir_fail(SK_E_DEVICE, "%s", rc->err);
+			}
 		}
 	}
 	return true;
@@ -766,7 +861,7 @@ static void execute(rctx *rc)
 		if (ok) {
 			double t0 = now_ms();
 
-			if (!ir_call(v->sess, in, v->narg, out, total, rc->err, sizeof rc->err)) {
+			if (!ir_call(v->sess, in, v->narg, rc->sto[si], rc->nsto[si], out, total, rc->err, sizeof rc->err)) {
 				rc->failed = true; rc->err_st = SK_E_BACKEND; ok = false;
 				if (d->kind == IR_CUDA && strstr(rc->err, "CUDA error")) d->failed = true;   /* the context is poisoned */
 			}
@@ -828,7 +923,12 @@ static void rc_release(rctx *rc)
 		efree(rc->pre);
 	}
 	if (rc->vars) efree(rc->vars);
-	rc->env = NULL; rc->pre = NULL; rc->vars = NULL;
+	if (rc->sto) {
+		for (uint32_t si = 0; si < rc->nseg; si++) if (rc->sto[si]) { for (uint32_t i = 0; i < rc->nsto[si]; i++) iree_hal_buffer_release(rc->sto[si][i]); efree(rc->sto[si]); }
+		efree(rc->sto); efree(rc->nsto);
+	}
+	if (rc->inplace) efree(rc->inplace);
+	rc->env = NULL; rc->pre = NULL; rc->vars = NULL; rc->sto = NULL; rc->nsto = NULL; rc->inplace = NULL;
 }
 
 /* the status and message of a failed execution */
@@ -861,6 +961,11 @@ static sk_status copy_view_into(DLManagedTensorVersioned *dst, iree_hal_buffer_v
 	iree_hal_buffer_view_retain(view);
 	t = ir_tensor_from_view(vd, view);
 	if (!t) return last_st();
+	if (getenv("SKEIN_IREE_DEBUG2")) fprintf(stderr, "copy %p+%llu -> %p+%llu dev %p %p\n", t->dl_tensor.data, (unsigned long long)t->dl_tensor.byte_offset, dst->dl_tensor.data, (unsigned long long)dst->dl_tensor.byte_offset, (void *)ir_dev_of_tensor(dst), (void *)vd);
+	if (ir_dev_of_tensor(dst) == vd && (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset == (const uint8_t *)dst->dl_tensor.data + dst->dl_tensor.byte_offset) {
+		t->deleter(t);   /* the result is in the destination already (an input updated in place) */
+		return SK_OK;
+	}
 	if (ir_is_host(t) && ir_is_host(dst)) {   /* both in host memory (the CPU device): element by element */
 		int dt = ir_dtype_of(t);
 		size_t es = ir_dt_size(dt);
@@ -902,7 +1007,12 @@ static sk_status rc_outputs(rctx *rc, DLManagedTensorVersioned **outputs)
 		sk_status st = SK_OK;
 
 		if (!v->view) st = (ir_fail(SK_E_INTERNAL, "iree: output %u of the program was not produced", k), SK_E_INTERNAL);
-		else if (outputs[k]) st = copy_view_into(outputs[k], v->view, v->dev);
+		else if (outputs[k] && rc->inplace[k]) st = SK_OK;   /* the module wrote it there */
+		else if (outputs[k]) {
+			double tc = now_ms();
+			st = copy_view_into(outputs[k], v->view, v->dev);
+			if (getenv("SKEIN_IREE_DEBUG") && now_ms() - tc > 0.3) fprintf(stderr, "iree: output %u copied in %.2f ms (%lld bytes)\n", k, now_ms() - tc, (long long)iree_hal_buffer_view_byte_length(v->view));
+		}
 		else {
 			iree_hal_buffer_view_retain(v->view);
 			outputs[k] = ir_tensor_from_view(v->dev, v->view);
@@ -966,6 +1076,7 @@ static sk_status bi_run(void *state, void *plan_, const DLManagedTensorVersioned
 
 	if (any_empty(params, pl->prog->nparams) || any_empty(inputs, pl->prog->ninputs)) return SK_E_UNSUPPORTED;   /* the reference backend defines empty tensors */
 	if (!rc_init(&rc, pl, params, inputs, scalars)) { rc_release(&rc); return last_st(); }
+	rc.dst = outputs;
 	t0 = now_ms();
 	if (!prepare(&rc)) {
 		st = last_st();
@@ -1037,7 +1148,8 @@ static sk_status bi_run_async(void *state, void *plan_, const DLManagedTensorVer
 	(void)state;
 	if (any_empty(params, pl->prog->nparams) || any_empty(inputs, pl->prog->ninputs)) return SK_E_UNSUPPORTED;
 	a = ecalloc(1, sizeof *a);
-	if (!rc_init(&a->rc, pl, params, inputs, scalars) || !prepare(&a->rc)) {   /* the synchronous run says it */
+	if (rc_init(&a->rc, pl, params, inputs, scalars)) a->rc.dst = outputs;
+	if (!a->rc.pl || !a->rc.env || !prepare(&a->rc)) {   /* the synchronous run says it */
 		rc_release(&a->rc); free(a);
 		return SK_E_UNSUPPORTED;
 	}
@@ -1110,7 +1222,9 @@ sk_status ir_register(sk_register_backend_fn reg)
 	b.priority = 5;
 	/* SKEIN_IREE_STATIC_SHAPES=1: modules specialised to the input shapes (no shape arithmetic at run time). Not the default yet: with the
 	 * run-time checks on, a static SmolLM2 module raises a false "take(): an index is out of bounds" (see plugins/iree/NOTES.md) */
-	b.flags = SK_BACKEND_CONST_PARAMS | (getenv("SKEIN_IREE_STATIC_SHAPES") && !strcmp(getenv("SKEIN_IREE_STATIC_SHAPES"), "1") ? SK_BACKEND_STATIC_SHAPES : 0);
+	/* programs specialised to the shapes of each run (round 8: the default; a module per shape signature, no shape arithmetic on the host at run time).
+	 * SKEIN_IREE_STATIC_SHAPES=0: one module with dynamic shapes */
+	b.flags = SK_BACKEND_CONST_PARAMS | (getenv("SKEIN_IREE_STATIC_SHAPES") && !strcmp(getenv("SKEIN_IREE_STATIC_SHAPES"), "0") ? 0 : SK_BACKEND_STATIC_SHAPES);
 	b.devices = bi_devices;
 	b.supports = bi_supports;
 	b.compile = bi_compile;

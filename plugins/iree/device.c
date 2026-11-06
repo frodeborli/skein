@@ -365,9 +365,17 @@ sk_status ir_copy(DLManagedTensorVersioned *dst, const DLManagedTensorVersioned 
 
 		if (v && dd == sd) {   /* on one device: a device copy */
 			iree_hal_buffer_view_t *dv = ir_view_of_device_tensor(dd, dst, err, sizeof err);
+			if (dv && iree_hal_buffer_allocated_buffer(iree_hal_buffer_view_buffer(v)) == iree_hal_buffer_allocated_buffer(iree_hal_buffer_view_buffer(dv))
+				&& iree_hal_buffer_byte_offset(iree_hal_buffer_view_buffer(v)) == iree_hal_buffer_byte_offset(iree_hal_buffer_view_buffer(dv))) {
+				/* the same memory (a module that updated its input in place): nothing to copy */
+				iree_hal_buffer_view_release(dv); iree_hal_buffer_view_release(v); free(tmp);
+				return SK_OK;
+			}
+			if (dv && getenv("SKEIN_IREE_DEBUG2")) fprintf(stderr, "d2d src alloc %p off %llu dst alloc %p off %llu len %zu\n", (void *)iree_hal_buffer_allocated_buffer(iree_hal_buffer_view_buffer(v)), (unsigned long long)iree_hal_buffer_byte_offset(iree_hal_buffer_view_buffer(v)), (void *)iree_hal_buffer_allocated_buffer(iree_hal_buffer_view_buffer(dv)), (unsigned long long)iree_hal_buffer_byte_offset(iree_hal_buffer_view_buffer(dv)), len);
 			iree_status_t st = dv ? iree_hal_device_transfer_d2d(dd->dev, iree_hal_buffer_view_buffer(v), 0, iree_hal_buffer_view_buffer(dv), 0, len, IREE_HAL_TRANSFER_BUFFER_FLAG_DEFAULT, iree_infinite_timeout()) : iree_ok_status();
 			bool ok = dv && iree_status_is_ok(st);
 
+			if (!ok && getenv("SKEIN_IREE_DEBUG")) { char b[400]; fprintf(stderr, "iree: device copy refused (%s), through host memory\n", dv ? ir_status_text(st, b, sizeof b) : err); st = iree_ok_status(); }   /* (ir_status_text frees it) */
 			if (!ok) iree_status_ignore(st);
 			if (dv) iree_hal_buffer_view_release(dv);
 			if (ok) { iree_hal_buffer_view_release(v); free(tmp); return SK_OK; }   /* else (e.g. both are parts of one pool allocation and the driver refuses): through host memory */
