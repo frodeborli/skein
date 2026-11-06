@@ -16,9 +16,9 @@
  *    the reference backend; an input is not written by the run; the largest tensor the device accepts; the transfer speed both ways;
  *  - the IREE compiler builds modules for the device's architecture (HIP: gfx906 is not a target this IREE knows; an MI50/MI60 runs through
  *    Vulkan, RADV, which gets IREE's generic Vulkan target; a HIP module needs the ROCm device libraries);
- *  - with --smollm2: greedy decoding of SmolLM2 (examples/llm/generate.php, 50 tokens) on every target, tok/s and the tokens against the first
- *    target's; with two or more GPUs (any backends): the model split over them by memory caps, tokens against one stage;
- *  - with --qwen08: Qwen3.5-0.8B through skein-std's Generator on every target that runs it, tok/s and tokens.
+ *  - with --smollm2: greedy decoding of SmolLM2 (examples/llm/generate.php, 50 tokens) on every target, tok/s and the tokens against the
+ *    reference backend's; with two or more GPUs (any backends): the model split over them by memory caps, tokens against the reference;
+ *  - with --qwen08: Qwen3.5-0.8B through skein-std's Generator on every target that runs it, tok/s and tokens against the reference backend.
  */
 use Buffers\{Buffer, CpuDevice, DType, Tensor};
 use Skein\{Graph, Input};
@@ -175,13 +175,13 @@ if (!empty($opt['smollm2'])) {
         $runs['ort-cpu'] = '--backend=onnxruntime';
         foreach ($backends['onnxruntime'] as $dn) if (str_starts_with($dn, 'cuda:')) $runs["ort-$dn"] = '--backend=onnxruntime --providers=cuda,cpu --device=cuda --graph';
     }
-    $first = null;
+    [$first, , $out] = $run('--backend=reference');   // every target is compared with the reference backend
+    if ($first === null) check('SmolLM2 on the reference backend', false, substr(trim(preg_replace('/\s+/', ' ', $out)), -240));
     foreach ($runs as $label => $args) {
         [$ids, $rate, $out] = $run($args);
         $speeds["smollm2 $label"] = $rate;
         if ($ids === null) { check("SmolLM2 on $label", false, substr(trim(preg_replace('/\s+/', ' ', $out)), -240)); continue; }
-        $first ??= $ids;
-        check("SmolLM2 on $label", $ids === $first, sprintf('%.1f tokens/s%s', $rate, $ids === $first ? '' : ', tokens differ from the first target'));
+        check("SmolLM2 on $label", $ids === $first, sprintf('%.1f tokens/s%s', $rate, $ids === $first ? '' : ', tokens differ from the reference backend\'s'));
     }
     $gpus = [];
     foreach ($ireeDevs as $d) if ($d['kind'] !== 'cpu') $gpus["iree:{$d['name']}"] = (int)($d['memory'] / 2 ** 20);
@@ -205,7 +205,7 @@ if (!empty($opt['qwen08'])) {
         $tok = Skein\tokenizers\load($opt['qwen08']);
         $prompt = $tok->encode("<|im_start|>user\nWhy is the sky blue?<|im_end|>\n<|im_start|>assistant\n");
         $first = null;
-        $qt = [];
+        $qt = ['reference' => ['backend' => 'reference']];   // first: every target is compared with the reference backend
         foreach ($ireeDevs as $d) if ($d['kind'] !== 'cpu') $qt[$d['name']] = ['backend' => 'iree', 'target' => $d['name']];
         if (isset($backends['onnxruntime'])) foreach ($backends['onnxruntime'] as $dn) if (str_starts_with($dn, 'cuda:')) $qt["ort-$dn"] = ['backend' => 'onnxruntime', 'providers' => ['cuda', 'cpu'], 'cuda_graph' => true, 'sampleK' => 8];
         foreach ($qt as $label => $o) {
@@ -216,8 +216,8 @@ if (!empty($opt['qwen08'])) {
                 $q = intdiv(count($times), 4);
                 $rate = (count($times) - 1 - $q) / ($times[count($times) - 1] - $times[$q]);
                 $speeds["qwen3.5-0.8b $label"] = round($rate, 1);
-                $first ??= $ids;
-                check("Qwen3.5-0.8B on $label", $ids === $first, sprintf('%.1f tokens/s%s', $rate, $ids === $first ? '' : ', tokens differ from the first target'));
+                if ($label === 'reference') { $first = $ids; unset($gen); continue; }
+                check("Qwen3.5-0.8B on $label", $ids === $first, sprintf('%.1f tokens/s%s', $rate, $ids === $first ? '' : ', tokens differ from the reference backend\'s'));
                 unset($gen);
             } catch (Throwable $e) { check("Qwen3.5-0.8B on $label", false, get_class($e) . ': ' . substr($e->getMessage(), 0, 240)); }
         }
