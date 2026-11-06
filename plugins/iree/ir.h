@@ -70,6 +70,7 @@ typedef struct {
 	bool expand_unknown;   /* a dimension of unknown size that may be 1 where the other operand has n is expanded with an index select; else assumed equal (checked at run time) */
 	bool exact_half;       /* round Float16/BFloat16 results after every operation (the reference semantics) instead of carrying the unrounded value into the next operation */
 	bool checks;           /* emit the run-time checks (errors the program cannot raise itself: take out of range, reshape mismatch, ...) as an extra output */
+	int sort_chunk;        /* the longest axis one sort dispatch takes (topk sorts longer ones in chunks; a GPU sorts in shared memory); 0: no limit */
 } hlo_opts;
 
 typedef struct {

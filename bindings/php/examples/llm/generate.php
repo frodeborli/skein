@@ -53,15 +53,8 @@ $vocab = $model->outputs['logits']->shape[2];
 
 // next token = the first index of the largest logit of the last position, computed on top of the model's output
 $last = reshape(slice($model->outputs['logits'], [[0, 1], [-1, null], [null, null]]), [$vocab]);
-// onnxruntime: topk(.., 1), the first index of the largest logit (the lower index wins ties, as argmax), one TopK kernel instead of reductions over the vocabulary.
-// iree lowers topk to a sort of the whole vocabulary, whose CUDA kernel needs more shared memory than a GPU has (plugins/iree/NOTES.md): the reductions there
-if (str_contains(($opts['backend'] ?? '') . ($opts['devices'] ?? ''), 'iree')) {
-    $ids = arange(0, $vocab, 1, DType::Int32);
-    $score = where(equal($last, max($last, axis: 0)), flip($ids), -1);   // vocab-1-index where the logit is the maximum
-    $outputs = ['next' => sub($vocab - 1, max($score, axis: 0))];
-} else {
-    $outputs = ['next' => cast(reshape(Skein\topk($last, 1, 0)[1], []), DType::Int32)];
-}
+// topk(.., 1): the first index of the largest logit (the lower index wins ties, as argmax), one TopK kernel on onnxruntime, reductions in chunks on iree
+$outputs = ['next' => cast(reshape(Skein\topk($last, 1, 0)[1], []), DType::Int32)];
 for ($l = 0; $l < $layers; $l++) {
     foreach (['key', 'value'] as $kv) {
         $outputs["present.$l.$kv"] = $model->outputs["present.$l.$kv"];

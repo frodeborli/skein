@@ -43,6 +43,10 @@ dynamic types; `--fixed` (implied for iree) keeps the shapes of every decode ste
 
 Other leads not yet tried: `--iree-llvmcpu-enable-ukernels` and data tiling on the CPU; the Vulkan target settings.
 
-topk on the CUDA target: `topk(.., 1)` over a vocabulary of 49,152 lowers to one sort dispatch that needs 196,608 bytes of shared memory (the
-3090 has 166,912), so the compile fails. A chunked lowering (top-k per chunk, then over the chunk winners) is the fix; until then
-examples/llm/generate.php picks the next token with reductions (max, where) on iree.
+topk (round 8): a sort of a whole vocabulary runs in one workgroup on a GPU (shared memory: 49,152 Float32 keys need 196,608 bytes, the 3090
+has 166,912) and serially (a 16,384-long chunk took seconds). hlo.c now lowers topk with k <= 16 on a static axis longer than 256 to k
+variadic reductions (key, position) in levels over chunks of 256, removing each winner before the next; larger k sorts in rounds of chunks no
+longer than the target allows (`hlo_opts.sort_chunk`: CUDA 16,384, Vulkan and HIP 4,096, CPU 2,048: its stack limit is 32 KB) and as short as 4k. The comparison carries the
+original positions, so values, indices, ties (the lower index wins) and NaN (the greatest) are those of one sort. 2 x 248,320, a call
+including the upload: k = 1 4.7 ms cuda, 3.3 ms vulkan, 1.1 ms cpu; k = 8 5.1, 4.4, 7.8 ms (the single reduction before the levels: 8.7 ms of
+kernel time on cuda). tests/iree/topk_vocab.phpt checks the full vocabulary on every target. A topk over a dynamic axis is still one sort.

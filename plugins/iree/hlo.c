@@ -1324,72 +1324,313 @@ static V scatter_step(T *c, const sk_step *s, V x, V idx, V upd)
 	return convert(c, r, s->dtype);
 }
 
-/* topk(): one stable sort of the operand along the axis with its positions (NaN is the greatest, ties keep the lower position first), then the first k */
+/* A sort of key (the order of topk(): largest or smallest first, NaN the greatest) with the positions idx along dim, equal keys by position: the
+ * result is the same whether the sort is stable or not. The sorted key and positions in *ok, *oi. */
+/* The body of "(l, li) goes before (r, ri)" in the order of topk(): the key order (largest or smallest first, NaN the greatest), equal keys by
+ * position. Block arguments %l<u>, %r<u> (keys) and %li<u>, %ri<u> (positions); the result is %fin<u>. */
+static void before_text(char *cmpk, size_t len, unsigned u, int wdt, int idt, bool largest)
+{
+	char before1[700], before2[700];
+	bool fl = is_float(wdt);
+
+	for (int side = 0; side < 2; side++) {
+		const char *x1 = side ? "r" : "l", *y1 = side ? "l" : "r";
+		char *dst = side ? before2 : before1;
+		unsigned v = u * 2 + (unsigned)side;
+
+		if (fl) snprintf(dst, 700,
+			"        %%g%u = stablehlo.compare %s, %%%s%u, %%%s%u, FLOAT : (%s, %s) -> tensor<i1>\n"
+			"        %%nl%u = stablehlo.compare NE, %%%s%u, %%%s%u, FLOAT : (%s, %s) -> tensor<i1>\n"
+			"        %%nr%u = stablehlo.compare NE, %%%s%u, %%%s%u, FLOAT : (%s, %s) -> tensor<i1>\n"
+			"        %%q%u = stablehlo.not %%%s%u : tensor<i1>\n"
+			"        %%a%u = stablehlo.and %%%s%u, %%q%u : tensor<i1>\n"
+			"        %%o%u = stablehlo.or %%g%u, %%a%u : tensor<i1>\n",
+			v, largest ? "GT" : "LT", x1, u, y1, u, TYS(wdt), TYS(wdt),
+			v, x1, u, x1, u, TYS(wdt), TYS(wdt),
+			v, y1, u, y1, u, TYS(wdt), TYS(wdt),
+			v, largest ? "nr" : "nl", v,
+			v, largest ? "nl" : "nr", v, v,
+			v, v, v);
+		else snprintf(dst, 700, "        %%o%u = stablehlo.compare %s, %%%s%u, %%%s%u, SIGNED : (%s, %s) -> tensor<i1>\n", v, largest ? "GT" : "LT", x1, u, y1, u, TYS(wdt), TYS(wdt));
+	}
+	snprintf(cmpk, len, "%s%s"
+		"        %%t1%u = stablehlo.not %%o%u : tensor<i1>\n"
+		"        %%t2%u = stablehlo.not %%o%u : tensor<i1>\n"
+		"        %%tie%u = stablehlo.and %%t1%u, %%t2%u : tensor<i1>\n"
+		"        %%pos%u = stablehlo.compare LT, %%li%u, %%ri%u, SIGNED : (%s, %s) -> tensor<i1>\n"
+		"        %%w%u = stablehlo.and %%tie%u, %%pos%u : tensor<i1>\n"
+		"        %%fin%u = stablehlo.or %%o%u, %%w%u : tensor<i1>\n",
+		before1, before2, u, u * 2, u, u * 2 + 1, u, u, u, u, u, u, TYS(idt), TYS(idt), u, u, u, u, u * 2, u);
+}
+
+/* A sort of key with the positions idx along dim in the order of topk(): the result is the same whether the sort is stable or not. The sorted key
+ * and positions in *ok, *oi. */
+static void sort_kv(T *c, V key, V idx, int dim, bool largest, V *ok, V *oi)
+{
+	int wdt = key.dt, idt = idx.dt;
+	unsigned u = c->uniq++;
+	char cmpk[2600];
+	const char *tn = sn(c);
+	V ik = nvlike(c, &key, wdt), ii = nvlike(c, &idx, idt);
+
+	before_text(cmpk, sizeof cmpk, u, wdt, idt, largest);
+	E(c, "    %s:2 = \"stablehlo.sort\"(%s, %s) <{dimension = %d : i64, is_stable = true}> ({\n"
+		"      ^bb0(%%l%u: %s, %%r%u: %s, %%li%u: %s, %%ri%u: %s):\n%s        stablehlo.return %%fin%u : tensor<i1>\n"
+		"    }) : (%s, %s) -> (%s, %s)\n", tn, key.n, idx.n, dim, u, TYS(wdt), u, TYS(wdt), u, TYS(idt), u, TYS(idt), cmpk, u, TY(&key), TY(&idx), TY(&ik), TY(&ii));
+	snprintf(ik.n, sizeof ik.n, "%s#0", tn);
+	snprintf(ii.n, sizeof ii.n, "%s#1", tn);
+	*ok = ik; *oi = ii;
+}
+
+/* the scalar constant v (bits: the element's bit pattern for floats, the value for integers) of dtype dt */
+static const char *bits_const(T *c, int dt, uint64_t bits)
+{
+	const char *n = sn(c);
+
+	if (is_float(dt)) E(c, "    %s = stablehlo.constant dense<0x%0*" PRIX64 "> : %s\n", n, (int)ir_dt_size(dt) * 2, bits, TYS(dt));
+	else E(c, "    %s = stablehlo.constant dense<%" PRId64 "> : %s\n", n, (int64_t)bits, TYS(dt));
+	return n;
+}
+
+/* the scalar n broadcast to the shape of like (static) */
+static const char *bcast_scalar(T *c, const char *n, int dt, const V *like)
+{
+	V r = nv(c, dt, like->nd, like->d);
+
+	E(c, "    %s = stablehlo.broadcast_in_dim %s, dims = [] : (%s) -> %s\n", r.n, n, TYS(dt), TY(&r));
+	return own(c, r.n);
+}
+
+/* the key that goes after every other in the order of topk() (with a position after every real one): largest: -inf or the lowest integer; smallest:
+ * NaN (the greatest) or the largest integer */
+static uint64_t last_bits(int wdt, bool largest)
+{
+	if (wdt == SK_FLOAT64) return largest ? 0xFFF0000000000000ull : 0x7FF8000000000000ull;
+	if (is_float(wdt)) return largest ? 0xFF800000u : 0x7FC00000u;
+	if (wdt == SK_INT64) return largest ? (uint64_t)INT64_MIN : (uint64_t)INT64_MAX;
+	return largest ? (uint64_t)(int64_t)INT32_MIN : (uint64_t)INT32_MAX;
+}
+
+static void pad_rows(T *c, V *key, V *idx, int64_t q, bool largest, int64_t npos);
+
+/* one variadic reduction of (key, idx) over dimension dim to the first in the order of topk() */
+static void reduce_best(T *c, V key, V idx, int dim, bool largest, const char *lk, const char *lp, V *ok, V *oi)
+{
+	int wdt = key.dt, idt = idx.dt, nr = 0;
+	int64_t rd[ND] = { 0 };
+	unsigned u = c->uniq++;
+	char body[2800], sk[64], si[64], tk[320], ti[320], tbk[320], tbi[320];   /* TY() has a ring of 8 results: the types of this statement first */
+	const char *rn = sn(c);
+	V bk, bi;
+
+	for (int a = 0; a < key.nd; a++) if (a != dim) rd[nr++] = key.d[a];
+	bk = nv(c, wdt, nr, rd); bi = nv(c, idt, nr, rd);
+	before_text(body, sizeof body, u, wdt, idt, largest);
+	snprintf(sk, sizeof sk, "%s", TYS(wdt)); snprintf(si, sizeof si, "%s", TYS(idt));
+	snprintf(tk, sizeof tk, "%s", TY(&key)); snprintf(ti, sizeof ti, "%s", TY(&idx)); snprintf(tbk, sizeof tbk, "%s", TY(&bk)); snprintf(tbi, sizeof tbi, "%s", TY(&bi));
+	E(c, "    %s:2 = \"stablehlo.reduce\"(%s, %s, %s, %s) <{dimensions = array<i64: %d>}> ({\n"
+		"      ^bb0(%%l%u: %s, %%li%u: %s, %%r%u: %s, %%ri%u: %s):\n%s"
+		"        %%sk%u = stablehlo.select %%fin%u, %%l%u, %%r%u : tensor<i1>, %s\n"
+		"        %%si%u = stablehlo.select %%fin%u, %%li%u, %%ri%u : tensor<i1>, %s\n"
+		"        stablehlo.return %%sk%u, %%si%u : %s, %s\n"
+		"    }) : (%s, %s, %s, %s) -> (%s, %s)\n",
+		rn, key.n, idx.n, lk, lp, dim, u, sk, u, si, u, sk, u, si, body,
+		u, u, u, u, sk, u, u, u, u, si, u, u, sk, si,
+		tk, ti, sk, si, tbk, tbi);
+	snprintf(bk.n, sizeof bk.n, "%s#0", rn);
+	snprintf(bi.n, sizeof bi.n, "%s#1", rn);
+	*ok = bk; *oi = bi;
+}
+
+/* topk() for a small k by k reductions instead of a sort, on key [R, n] (the axis last): each finds the first key in the order of topk() with its
+ * position, which is then replaced by the key that goes last at a position after every real one. Each reduction runs in levels over chunks of 256
+ * (IREE gives a variadic reduction one workgroup a row: a whole vocabulary in one is milliseconds). A sort of the axis would run in one workgroup
+ * too, in shared memory (a 248,320-entry vocabulary does not fit) and slowly. Results [R, k] in *ok, *oi. */
+static void topk_reduce(T *c, V key, int64_t k, bool largest, int idt, V *ok, V *oi)
+{
+	const int64_t C = 256;
+	int wdt = key.dt;
+	int64_t R = key.d[0], n = key.d[1], d1[2] = { R, 1 }, dk[2] = { R, k };
+	const char *lk = bits_const(c, wdt, last_bits(wdt, largest)), *lp = bits_const(c, idt, (uint64_t)n);
+	V idx = nv(c, idt, 2, key.d), vals[16], poss[16];
+
+	E(c, "    %s = stablehlo.iota dim = 1 : %s\n", idx.n, TY(&idx));
+	for (int64_t r = 0; r < k; r++) {
+		V t = key, io = idx, bk, bi;
+
+		while (t.d[1] > C) {   /* the best of each chunk */
+			int64_t d3[3], d2[2];
+
+			pad_rows(c, &t, &io, C, largest, n);
+			d3[0] = R; d3[1] = t.d[1] / C; d3[2] = C;
+			t = reshape_to(c, t, 3, d3, NULL); io = reshape_to(c, io, 3, d3, NULL);
+			reduce_best(c, t, io, 2, largest, lk, lp, &t, &io);
+			d2[0] = R; d2[1] = d3[1];
+			(void)d2;
+		}
+		reduce_best(c, t, io, 1, largest, lk, lp, &bk, &bi);
+		vals[r] = reshape_to(c, bk, 2, d1, NULL); poss[r] = reshape_to(c, bi, 2, d1, NULL);
+		if (r + 1 < k) {   /* the winner out of the race */
+			V full = nv(c, idt, 2, key.d), eq = nv(c, SK_BOOL, 2, key.d), nk = nv(c, wdt, 2, key.d), ni = nv(c, idt, 2, key.d);
+			const char *bl = bcast_scalar(c, lk, wdt, &key), *bp = bcast_scalar(c, lp, idt, &idx);
+			char tb[320];
+
+			snprintf(tb, sizeof tb, "%s", TY(&bi));
+			E(c, "    %s = stablehlo.broadcast_in_dim %s, dims = [0] : (%s) -> %s\n", full.n, bi.n, tb, TY(&full));
+			E(c, "    %s = stablehlo.compare EQ, %s, %s, SIGNED : (%s, %s) -> %s\n", eq.n, idx.n, full.n, TY(&idx), TY(&full), TY(&eq));
+			E(c, "    %s = stablehlo.select %s, %s, %s : (%s, %s, %s) -> %s\n", nk.n, eq.n, bl, key.n, TY(&eq), TY(&key), TY(&key), TY(&nk));
+			E(c, "    %s = stablehlo.select %s, %s, %s : (%s, %s, %s) -> %s\n", ni.n, eq.n, bp, idx.n, TY(&eq), TY(&idx), TY(&idx), TY(&ni));
+			key = nk; idx = ni;
+		}
+	}
+	if (k == 1) { *ok = vals[0]; *oi = poss[0]; return; }
+	{
+		smart_str vl = {0}, pl = {0}, vt = {0}, pt = {0};
+		V rk = nv(c, wdt, 2, dk), ri = nv(c, idt, 2, dk);
+
+		for (int64_t r = 0; r < k; r++) {
+			smart_str_append_printf(&vl, "%s%s", r ? ", " : "", vals[r].n); smart_str_append_printf(&vt, "%s%s", r ? ", " : "", TY(&vals[r]));
+			smart_str_append_printf(&pl, "%s%s", r ? ", " : "", poss[r].n); smart_str_append_printf(&pt, "%s%s", r ? ", " : "", TY(&poss[r]));
+		}
+		smart_str_0(&vl); smart_str_0(&pl); smart_str_0(&vt); smart_str_0(&pt);
+		E(c, "    %s = stablehlo.concatenate %s, dim = 1 : (%s) -> %s\n", rk.n, ZSTR_VAL(vl.s), ZSTR_VAL(vt.s), TY(&rk));
+		E(c, "    %s = stablehlo.concatenate %s, dim = 1 : (%s) -> %s\n", ri.n, ZSTR_VAL(pl.s), ZSTR_VAL(pt.s), TY(&ri));
+		smart_str_free(&vl); smart_str_free(&pl); smart_str_free(&vt); smart_str_free(&pt);
+		*ok = rk; *oi = ri;
+	}
+}
+
+/* [R, L] -> [R, L padded to a multiple of q]: key with the value that sorts after every real one (largest: -inf or the lowest integer, which loses
+ * ties to a real one by position; smallest: NaN, the greatest, or the largest integer), positions with npos (after every real position) */
+static void pad_rows(T *c, V *key, V *idx, int64_t q, bool largest, int64_t npos)
+{
+	int64_t L = key->d[1], P = (L + q - 1) / q * q, d[2] = { key->d[0], P };
+	int wdt = key->dt;
+	uint64_t pk;
+	V nk, ni;
+
+	if (P == L) return;
+	pk = last_bits(wdt, largest);
+	{
+		const char *pv = bits_const(c, wdt, pk), *pi = bits_const(c, idx->dt, (uint64_t)npos);
+
+		nk = nv(c, wdt, 2, d); ni = nv(c, idx->dt, 2, d);
+		E(c, "    %s = stablehlo.pad %s, %s, low = [0, 0], high = [0, %" PRId64 "], interior = [0, 0] : (%s, %s) -> %s\n", nk.n, key->n, pv, P - L, TY(key), TYS(wdt), TY(&nk));
+		E(c, "    %s = stablehlo.pad %s, %s, low = [0, 0], high = [0, %" PRId64 "], interior = [0, 0] : (%s, %s) -> %s\n", ni.n, idx->n, pi, P - L, TY(idx), TYS(idx->dt), TY(&ni));
+	}
+	*key = nk; *idx = ni;
+}
+
+/* topk(): a stable sort of the operand along the axis with its positions (NaN is the greatest, ties keep the lower position first), then the first k.
+ * Where the axis is longer than the target can sort in one dispatch (hlo_opts.sort_chunk: a GPU sorts in shared memory, so a vocabulary of 248,320
+ * does not fit), in rounds: the axis cut into chunks, the first k of each chunk kept, the survivors (in the order of their positions) sorted again.
+ * The comparison carries the original positions, so the result is that of the one sort: the same values, indices and ties. */
 static V topk_step(T *c, const sk_step *s, int slot, V x)
 {
 	int64_t k = s->iv[0];
 	int ax = (int)s->iv[1], nd = x.nd, wdt = is_low(x.dt) ? SK_FLOAT32 : x.dt;
-	bool largest = s->iv[2] != 0, dyn = false, fl = is_float(x.dt);
+	bool largest = s->iv[2] != 0, dyn = false;
 	V key, idx, r;
 	uint32_t ci;
-	const char *tn = NULL;
 
+	(void)slot;
 	for (int a = 0; a < nd; a++) if (x.d[a] < 0) dyn = true;
 	/* the positions in Int32 when the axis fits (IREE turns the sort and slice into chlo.top_k, which only takes Int32 indices), converted at the end */
 	int idt = !dyn && x.d[ax] <= INT32_MAX ? SK_INT32 : SK_INT64;
+	/* the chunk of a sort round: as short as k allows (a GPU sorts one chunk in one workgroup, in time that grows faster than its length), at most
+	 * what the target sorts in one dispatch */
+	int64_t C = c->o->sort_chunk;
+	if (C > 0) { int64_t q = 256; while (q < 4 * k) q *= 2; if (q < C) C = q; }
 	for (ci = 0; ci < c->ntk; ci++) if (c->tk[ci].slot == s->operands[0] && c->tk[ci].iv[0] == s->iv[0] && c->tk[ci].iv[1] == s->iv[1] && c->tk[ci].iv[2] == s->iv[2]) break;
 	if (ci == c->ntk) {
-		V ik = nv(c, wdt, nd, x.d), ii = nv(c, idt, nd, x.d), ky = convert(c, x, wdt), io = nv(c, idt, nd, x.d);
-		unsigned u = c->uniq++;
-		char cmpk[2600];
+		V ky = convert(c, x, wdt), ik, ii;
 
-		(void)slot;
 		if (c->ntk == 8) { fail(c, "too many topk operations in one module"); return x; }
-		if (!dyn) E(c, "    %s = stablehlo.iota dim = %d : %s\n", io.n, ax, TY(&io));
-		else {
-			const char *dv[ND];
+		bool small = !dyn && k <= 16 && x.d[ax] > 256;   /* k reductions (any target: it is faster than the sort everywhere) */
 
-			for (int a = 0; a < nd; a++) dv[a] = dimv(c, &x, a);
-			E(c, "    %s = \"stablehlo.dynamic_iota\"(%s) <{iota_dimension = %d : i64}> : (tensor<%dxi64>) -> %s\n", io.n, shape_tensor(c, dv, nd), ax, nd, TY(&io));
-		}
-		tn = sn(c);
-		{   /* "x goes before y": the key order (NaN the greatest), and equal keys by position: the sort need not be stable for the result to be */
-			char before1[700], before2[700];
+		if (small || (!dyn && C > 0 && x.d[ax] > C && 2 * k <= C)) {
+			/* the axis last, the other dimensions as rows: [R, n] */
+			int perm[ND], inv[ND], m = 0;
+			int64_t R = 1, n = x.d[ax], td[ND], d2[2], d3[3];
+			V t = ky, io;
 
-			for (int side = 0; side < 2; side++) {
-				const char *x1 = side ? "r" : "l", *y1 = side ? "l" : "r";
-				char *dst = side ? before2 : before1;
-				unsigned v = u * 2 + (unsigned)side;
+			for (int a = 0; a < nd; a++) if (a != ax) { perm[m++] = a; R *= x.d[a]; }
+			perm[m] = ax;
+			for (int a = 0; a < nd; a++) { td[a] = x.d[perm[a]]; inv[perm[a]] = a; }
+			if (ax != nd - 1) {
+				char ps[128] = "";
+				size_t pp = 0;
 
-				if (fl) snprintf(dst, 700,
-					"        %%g%u = stablehlo.compare %s, %%%s%u, %%%s%u, FLOAT : (%s, %s) -> tensor<i1>\n"
-					"        %%nl%u = stablehlo.compare NE, %%%s%u, %%%s%u, FLOAT : (%s, %s) -> tensor<i1>\n"
-					"        %%nr%u = stablehlo.compare NE, %%%s%u, %%%s%u, FLOAT : (%s, %s) -> tensor<i1>\n"
-					"        %%q%u = stablehlo.not %%%s%u : tensor<i1>\n"
-					"        %%a%u = stablehlo.and %%%s%u, %%q%u : tensor<i1>\n"
-					"        %%o%u = stablehlo.or %%g%u, %%a%u : tensor<i1>\n",
-					v, largest ? "GT" : "LT", x1, u, y1, u, TYS(wdt), TYS(wdt),
-					v, x1, u, x1, u, TYS(wdt), TYS(wdt),
-					v, y1, u, y1, u, TYS(wdt), TYS(wdt),
-					v, largest ? "nr" : "nl", v,
-					v, largest ? "nl" : "nr", v, v,
-					v, v, v);
-				else snprintf(dst, 700, "        %%o%u = stablehlo.compare %s, %%%s%u, %%%s%u, SIGNED : (%s, %s) -> tensor<i1>\n", v, largest ? "GT" : "LT", x1, u, y1, u, TYS(wdt), TYS(wdt));
+				for (int a = 0; a < nd; a++) pp += (size_t)snprintf(ps + pp, sizeof ps - pp, "%s%d", a ? ", " : "", perm[a]);
+				t = nv(c, wdt, nd, td);
+				E(c, "    %s = stablehlo.transpose %s, dims = [%s] : (%s) -> %s\n", t.n, ky.n, ps, TY(&ky), TY(&t));
 			}
-			snprintf(cmpk, sizeof cmpk, "%s%s"
-				"        %%t1%u = stablehlo.not %%o%u : tensor<i1>\n"
-				"        %%t2%u = stablehlo.not %%o%u : tensor<i1>\n"
-				"        %%tie%u = stablehlo.and %%t1%u, %%t2%u : tensor<i1>\n"
-				"        %%pos%u = stablehlo.compare LT, %%li%u, %%ri%u, SIGNED : (%s, %s) -> tensor<i1>\n"
-				"        %%w%u = stablehlo.and %%tie%u, %%pos%u : tensor<i1>\n"
-				"        %%fin%u = stablehlo.or %%o%u, %%w%u : tensor<i1>\n",
-				before1, before2, u, u * 2, u, u * 2 + 1, u, u, u, u, u, u, TYS(idt), TYS(idt), u, u, u, u, u * 2, u);
+			d2[0] = R; d2[1] = n;
+			t = reshape_to(c, t, 2, d2, NULL);
+			if (small) topk_reduce(c, t, k, largest, idt, &ik, &ii);
+			else {
+			io = nv(c, idt, 2, d2);
+			E(c, "    %s = stablehlo.iota dim = 1 : %s\n", io.n, TY(&io));
+			while (t.d[1] > C) {
+				int64_t L, mc;
+				V sk, si, a, b;
+
+				pad_rows(c, &t, &io, C, largest, n);
+				L = t.d[1]; mc = L / C;
+				d3[0] = R; d3[1] = mc; d3[2] = C;
+				a = reshape_to(c, t, 3, d3, NULL); b = reshape_to(c, io, 3, d3, NULL);
+				sort_kv(c, a, b, 2, largest, &sk, &si);
+				{   /* the first k of each chunk, in chunk order (so in order of position among equal keys) */
+					int64_t ds[3] = { R, mc, k };
+					V tk = nv(c, wdt, 3, ds), ti = nv(c, idt, 3, ds);
+
+					E(c, "    %s = stablehlo.slice %s [0:%" PRId64 ":1, 0:%" PRId64 ":1, 0:%" PRId64 ":1] : (%s) -> %s\n", tk.n, sk.n, R, mc, k, TY(&sk), TY(&tk));
+					E(c, "    %s = stablehlo.slice %s [0:%" PRId64 ":1, 0:%" PRId64 ":1, 0:%" PRId64 ":1] : (%s) -> %s\n", ti.n, si.n, R, mc, k, TY(&si), TY(&ti));
+					d2[0] = R; d2[1] = mc * k;
+					t = reshape_to(c, tk, 2, d2, NULL); io = reshape_to(c, ti, 2, d2, NULL);
+				}
+				{   /* the survivors as values of their own: IREE's CUDA code generation cannot bufferize a sort fused with the previous sort's slice */
+					const char *ob = sn(c);
+					V bt = nvlike(c, &t, t.dt), bi = nvlike(c, &io, io.dt);
+
+					E(c, "    %s:2 = stablehlo.optimization_barrier %s, %s : %s, %s\n", ob, t.n, io.n, TY(&t), TY(&io));
+					snprintf(bt.n, sizeof bt.n, "%s#0", ob); snprintf(bi.n, sizeof bi.n, "%s#1", ob);
+					t = bt; io = bi;
+				}
+			}
+			sort_kv(c, t, io, 1, largest, &ik, &ii);
+			}
+			/* back to the operand's layout, the axis now k ... t.d[1] long */
+			{
+				int64_t L = ik.d[1], od[ND] = { 0 }, bd[ND] = { 0 };
+				char ps[128] = "";
+				size_t pp = 0;
+
+				for (int a = 0; a < nd; a++) bd[a] = a == nd - 1 ? L : td[a];
+				ik = reshape_to(c, ik, nd, bd, NULL); ii = reshape_to(c, ii, nd, bd, NULL);
+				if (ax != nd - 1) {
+					V tk, ti;
+
+					for (int a = 0; a < nd; a++) { od[a] = bd[inv[a]]; pp += (size_t)snprintf(ps + pp, sizeof ps - pp, "%s%d", a ? ", " : "", inv[a]); }
+					tk = nv(c, wdt, nd, od); ti = nv(c, idt, nd, od);
+					E(c, "    %s = stablehlo.transpose %s, dims = [%s] : (%s) -> %s\n", tk.n, ik.n, ps, TY(&ik), TY(&tk));
+					E(c, "    %s = stablehlo.transpose %s, dims = [%s] : (%s) -> %s\n", ti.n, ii.n, ps, TY(&ii), TY(&ti));
+					ik = tk; ii = ti;
+				}
+			}
+		} else {
+			V io = nv(c, idt, nd, x.d);
+
+			if (!dyn) E(c, "    %s = stablehlo.iota dim = %d : %s\n", io.n, ax, TY(&io));
+			else {
+				const char *dv[ND];
+
+				for (int a = 0; a < nd; a++) dv[a] = dimv(c, &x, a);
+				E(c, "    %s = \"stablehlo.dynamic_iota\"(%s) <{iota_dimension = %d : i64}> : (tensor<%dxi64>) -> %s\n", io.n, shape_tensor(c, dv, nd), ax, nd, TY(&io));
+			}
+			memcpy(io.sy, x.sy, sizeof io.sy);
+			sort_kv(c, ky, io, ax, largest, &ik, &ii);
 		}
-		E(c, "    %s:2 = \"stablehlo.sort\"(%s, %s) <{dimension = %d : i64, is_stable = true}> ({\n"
-			"      ^bb0(%%l%u: %s, %%r%u: %s, %%li%u: %s, %%ri%u: %s):\n%s        stablehlo.return %%fin%u : tensor<i1>\n"
-			"    }) : (%s, %s) -> (%s, %s)\n", tn, ky.n, io.n, ax, u, TYS(wdt), u, TYS(wdt), u, TYS(idt), u, TYS(idt), cmpk, u, TY(&ky), TY(&io), TY(&ik), TY(&ii));
-		snprintf(ik.n, sizeof ik.n, "%s#0", tn);
-		snprintf(ii.n, sizeof ii.n, "%s#1", tn);
 		c->tk[ci].slot = s->operands[0]; memcpy(c->tk[ci].iv, s->iv, sizeof c->tk[ci].iv); c->tk[ci].key = ik; c->tk[ci].idx = ii;
 		c->ntk++;
 		if (c->o->checks && x.d[ax] < 0) add_chk_i1(c, arcmp(c, "sle", ic(c, k), dimv(c, &x, ax)), "topk(): k is larger than the axis");

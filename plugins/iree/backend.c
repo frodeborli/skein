@@ -318,12 +318,24 @@ bool ir_build(const sk_program *p, const int32_t *steps, uint32_t n, const int32
 
 	memset(b, 0, sizeof *b);
 	ir_vulkan_check_fz(d);
+	memset(&ho, 0, sizeof ho);
 	ho.checks = checks;
 	ho.exact_half = exact_half;
 	ho.half_native = d->kind != IR_CPU || half_cpu;
 	ho.soft_bf16 = d->kind == IR_CPU;
+	/* one sort dispatch sorts its axis in workgroup memory on a GPU (CUDA's limit, about 160 KB on Ampere, is reached by a vocabulary of 49,152 Float32
+	 * keys; Vulkan guarantees 16 KB, NVIDIA and AMD give 48 to 64 KB) and on the stack on the CPU (32 KB): longer axes are sorted in chunks (topk) */
+	ho.sort_chunk = d->kind == IR_CUDA ? 16384 : d->kind == IR_CPU ? 2048 : 4096;
 	ho.expand_unknown = d->kind != IR_CUDA;   /* IREE's CUDA code for an index select fused with a slice is wrong (reproduced with iree-run-module), and it crashes on a stablehlo.if: CUDA assumes equal sizes */
 	if (!hlo_translate(p, steps, n, outs, nout, &ho, &b->hm, err, sizeof err)) return ir_fail(SK_E_VALUE, "The iree backend cannot translate this graph: %s", err);
+	if (getenv("SKEIN_IREE_DUMP_MLIR")) {   /* debugging: every module's StableHLO, numbered in order, for iree-compile */
+		static int seq;
+		char dp[1100];
+		FILE *df;
+
+		snprintf(dp, sizeof dp, "%s/m%03d-%s.mlir", getenv("SKEIN_IREE_DUMP_MLIR"), seq++, d->kind == IR_CPU ? "cpu" : d->kind == IR_CUDA ? "cuda" : d->kind == IR_VULKAN ? "vulkan" : "gpu");
+		if ((df = fopen(dp, "w"))) { fwrite(b->hm.text.s ? ZSTR_VAL(b->hm.text.s) : "", 1, b->hm.text.s ? ZSTR_LEN(b->hm.text.s) : 0, df); fclose(df); }
+	}
 	ic_flags(d, copt, &flags);
 	if (d->kind == IR_CPU && b->hm.libm64) smart_str_appends(&flags, "--iree-llvmcpu-link-embedded=false\n");   /* Float64 math: needs the system's libm and linker */
 	if (d->kind == IR_CPU && (!copt->cpu || !strcmp(copt->cpu, "host"))) { smart_str_appends(&flags, "#cpu="); smart_str_appends(&flags, host_cpu_id()); }
