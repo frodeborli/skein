@@ -41,6 +41,7 @@ const char *hlo_element_type(int dt)
 	case SK_INT8: return "i8"; case SK_INT16: return "i16"; case SK_INT32: return "i32"; case SK_INT64: return "i64";
 	case SK_UINT8: return "ui8"; case SK_UINT16: return "ui16"; case SK_UINT32: return "ui32"; case SK_UINT64: return "ui64";
 	case SK_FLOAT16: return "f16"; case SK_FLOAT32: return "f32"; case SK_FLOAT64: return "f64"; case SK_BFLOAT16: return "bf16";
+	case SK_UINT4: return "ui4"; case SK_INT4: return "i4";   /* packed two to a byte (4-bit weights) */
 	}
 	return NULL;
 }
@@ -1920,7 +1921,7 @@ static V update_slice_step(T *c, const sk_step *s, V x, V v)
 
 /* ---- the step switch ---- */
 
-typedef struct { T *c; int32_t *arg_slot; uint32_t narg, cap; bool *defined; } G;
+typedef struct { T *c; int32_t *arg_slot; uint32_t narg, cap; bool *defined; char (*arg_ty)[200]; } G;
 static _Thread_local G *cur_g;
 
 static V *getp(T *c, int32_t slot)
@@ -1936,8 +1937,36 @@ static V *getp(T *c, int32_t slot)
 		v->dt = s->dtype; v->nd = s->ndim;
 		for (int i = 0; i < s->ndim; i++) { v->d[i] = s->dims[i] >= 0 ? s->dims[i] : -1; if (v->d[i] < 0) v->sy[i] = ++c->nsym; }
 		snprintf(v->n, sizeof v->n, "%%arg%u", g->narg);
-		if (g->narg == g->cap) { g->cap = g->cap ? g->cap * 2 : 16; g->arg_slot = erealloc(g->arg_slot, g->cap * sizeof(int32_t)); }
-		g->arg_slot[g->narg++] = slot;
+		if (g->narg == g->cap) { g->cap = g->cap ? g->cap * 2 : 16; g->arg_slot = erealloc(g->arg_slot, g->cap * sizeof(int32_t)); g->arg_ty = erealloc(g->arg_ty, g->cap * sizeof *g->arg_ty); }
+		g->arg_slot[g->narg] = slot;
+		if (c->o->unpack4 && (v->dt == SK_UINT4 || v->dt == SK_INT4) && v->nd > 0 && v->d[v->nd - 1] > 0 && v->d[v->nd - 1] % 2 == 0) {
+			/* 4-bit values come as their bytes ([..., n/2] UInt8, the first in the low nibble) and are unpacked here: the Vulkan target has no
+			 * 4-bit types (vector.bitcast to i4 does not legalize) */
+			bool sgn = v->dt == SK_INT4;
+			V by = *v, lo, hi, l2, h2, pr, out;
+			int64_t n = v->d[v->nd - 1], d2[ND + 1], d1[ND];
+
+			by.dt = SK_UINT8; by.d[by.nd - 1] = n / 2;
+			snprintf(g->arg_ty[g->narg], sizeof g->arg_ty[0], "%s", TY(&by));
+			lo = nvlike(c, &by, SK_UINT8); hi = nvlike(c, &by, SK_UINT8);
+			E(c, "    %s = stablehlo.and %s, %s : %s\n", lo.n, by.n, fillt(c, konst(c, SK_UINT8, 15, 0), &by).n, TY(&by));
+			E(c, "    %s = stablehlo.shift_right_logical %s, %s : %s\n", hi.n, by.n, fillt(c, konst(c, SK_UINT8, 4, 0), &by).n, TY(&by));
+			for (int i = 0; i < by.nd; i++) d2[i] = by.d[i];
+			d2[by.nd] = 1;
+			l2 = reshape_to(c, lo, by.nd + 1, d2, NULL); h2 = reshape_to(c, hi, by.nd + 1, d2, NULL);
+			d2[by.nd] = 2;
+			pr = nv(c, SK_UINT8, by.nd + 1, d2);
+			E(c, "    %s = stablehlo.concatenate %s, %s, dim = %d : (%s, %s) -> %s\n", pr.n, l2.n, h2.n, by.nd, TY(&l2), TY(&h2), TY(&pr));
+			for (int i = 0; i < v->nd; i++) d1[i] = v->d[i];
+			out = reshape_to(c, pr, v->nd, d1, NULL);
+			if (sgn) {   /* two's complement nibbles: v - 16 where v >= 8 */
+				V w = convert(c, out, SK_INT8), big = cmp(c, "GE", w, fillt(c, konst(c, SK_INT8, 8, 0), &w));
+				out = sel(c, big, bin(c, "subtract", w, fillt(c, konst(c, SK_INT8, 16, 0), &w)), w);
+			}
+			memcpy(out.sy, v->sy, sizeof out.sy);
+			*v = out;
+		} else snprintf(g->arg_ty[g->narg], sizeof g->arg_ty[0], "%s", TY(v));
+		g->narg++;
 	}
 	return v;
 }
@@ -2486,12 +2515,13 @@ bool hlo_translate(const sk_program *p, const int32_t *steps, uint32_t n, const 
 		if (ok) {
 			smart_str_appends(&head, "module @m {\n  func.func @main(");
 			for (uint32_t i = 0; i < g.narg; i++) {
-				V *a = &c.val[g.arg_slot[i]];
+				char an[24];
 
+				snprintf(an, sizeof an, "%%arg%u", i);
 				smart_str_appends(&head, i ? ", " : "");
-				smart_str_appends(&head, a->n);
+				smart_str_appends(&head, an);
 				smart_str_appends(&head, ": ");
-				smart_str_appends(&head, TY(a));
+				smart_str_appends(&head, g.arg_ty[i]);
 				if (o->consume && o->consume[g.arg_slot[i]]) smart_str_appends(&head, " {iree.abi.consume}");
 			}
 			for (uint32_t i = 0; i < nout && o->out_storage; i++) if (o->out_storage[i]) {   /* the caller's memory for result i: written there, not into a new buffer */
@@ -2538,6 +2568,7 @@ bool hlo_translate(const sk_program *p, const int32_t *steps, uint32_t n, const 
 	}
 	smart_str_free(&c.b);
 	if (!ok) { smart_str_free(&head); if (g.arg_slot) efree(g.arg_slot); }
+	if (g.arg_ty) efree(g.arg_ty);
 	for (uint32_t i = 0; i < c.narena; i++) efree(c.arena[i]);
 	if (c.arena) efree(c.arena);
 	if (c.chk) efree(c.chk);

@@ -310,6 +310,15 @@ void ir_built_free(built *b)
 	memset(b, 0, sizeof *b);
 }
 
+/* 4-bit tensors as their bytes, unpacked in the module (hlo_opts.unpack4): Vulkan (no 4-bit types); SKEIN_IREE_UNPACK4=1/0 decides for every device */
+static bool unpack4_on(const ir_dev *d)
+{
+	const char *e = getenv("SKEIN_IREE_UNPACK4");
+
+	if (e && *e) return *e == '1';
+	return d->kind == IR_VULKAN;
+}
+
 /* Fills `b`: the module for the steps on the device (translated, then loaded from the disk cache or compiled). false after the error. */
 bool ir_build(const sk_program *p, const int32_t *steps, uint32_t n, const int32_t *outs, uint32_t nout, const uint8_t *out_storage, const uint8_t *consume, ir_dev *d, bool checks, bool half_cpu, const ic_opts *copt, const char *cache_dir, built *b)
 {
@@ -330,6 +339,7 @@ bool ir_build(const sk_program *p, const int32_t *steps, uint32_t n, const int32
 	ho.sort_chunk = d->kind == IR_CUDA ? 16384 : d->kind == IR_CPU ? 2048 : 4096;
 	ho.reduce_barrier = d->kind != IR_CPU;   /* Vulkan: the argmax fused into one dispatch does not compile (workgroup memory of indices) */
 	ho.int_reduce_float = d->kind != IR_CPU;
+	ho.unpack4 = unpack4_on(d);
 	ho.split_k = d->kind != IR_CPU && !(getenv("SKEIN_IREE_SPLIT_K") && !strcmp(getenv("SKEIN_IREE_SPLIT_K"), "0"));
 	ho.expand_unknown = d->kind != IR_CUDA;
 	ho.out_storage = out_storage;
@@ -568,8 +578,8 @@ static void host_region(const DLManagedTensorVersioned *t, uint8_t **data, size_
 	uint8_t *p = (uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset;
 
 	*tmp = NULL;
-	*len = (size_t)count * ir_dt_size(ir_dtype_of(t));
-	if (contiguous && ((uintptr_t)p & 63) == 0) { *data = p; return; }
+	*len = ir_bytes(ir_dtype_of(t), count);
+	if ((contiguous || ir_packed(ir_dtype_of(t))) && ((uintptr_t)p & 63) == 0) { *data = p; return; }   /* (packed tensors are always contiguous) */
 	*tmp = *data = aligned_alloc(64, ((*len ? *len : 1) + 63) & ~(size_t)63);
 	ir_gather(t, *data);
 }
@@ -590,6 +600,18 @@ static iree_hal_buffer_view_t *arg_view(ir_dev *d, const DLManagedTensorVersione
 
 	if (keep && *keep) { iree_hal_buffer_view_retain(*keep); return *keep; }
 	if (dt < 0 || !hlo_element_type(dt)) { ir_fail(SK_E_TYPE, "The iree backend has no kernels for dtype %s", ir_dt_name(dt)); return NULL; }
+	if (ir_packed(dt) && unpack4_on(d) && t->dl_tensor.ndim > 0) {   /* the bytes, [..., n/2] UInt8: the module unpacks them */
+		DLManagedTensorVersioned bt = *t;
+		int64_t shape[SK_MAX_NDIM];
+
+		for (int i = 0; i < t->dl_tensor.ndim; i++) shape[i] = t->dl_tensor.shape[i];
+		shape[t->dl_tensor.ndim - 1] = (shape[t->dl_tensor.ndim - 1] + 1) / 2;
+		bt.dl_tensor.shape = shape;
+		bt.dl_tensor.strides = NULL;
+		bt.dl_tensor.dtype = (DLDataType){ kDLUInt, 8, 1 };
+		bt.deleter = NULL;
+		return arg_view(d, &bt, keep, argno, imported);
+	}
 	sd = ir_dev_of_tensor(t);
 	if (sd == d) {
 		v = ir_view_of_device_tensor(d, t, err, sizeof err);
@@ -972,12 +994,11 @@ static sk_status copy_view_into(DLManagedTensorVersioned *dst, iree_hal_buffer_v
 	}
 	if (ir_is_host(t) && ir_is_host(dst)) {   /* both in host memory (the CPU device): element by element */
 		int dt = ir_dtype_of(t);
-		size_t es = ir_dt_size(dt);
 		int64_t count;
 		uint8_t *tmp;
 
 		ir_contiguous(t, &count);
-		tmp = malloc((size_t)count * es + 1);
+		tmp = malloc(ir_bytes(dt, count) + 1);
 		ir_gather(t, tmp);
 		ir_scatter(dst, tmp);
 		free(tmp);
@@ -995,7 +1016,7 @@ static bool overlaps(const regions *im, const DLManagedTensorVersioned *t)
 	size_t n;
 
 	ir_contiguous(t, &count);
-	n = (size_t)count * ir_dt_size(ir_dtype_of(t));
+	n = ir_bytes(ir_dtype_of(t), count);
 	for (uint32_t i = 0; i < im->n; i++) if (p < im->r[i].p + im->r[i].n && im->r[i].p < p + n) return true;
 	return false;
 }

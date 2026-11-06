@@ -58,6 +58,9 @@ void ir_warn(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3
 
 static inline uint32_t ir_dt_size(int dt) { sk_dtype_info i; return sk_dtype_describe((sk_dtype)dt, &i) == SK_OK ? i.size : 0; }
 static inline uint32_t ir_dt_bits(int dt) { sk_dtype_info i; return sk_dtype_describe((sk_dtype)dt, &i) == SK_OK ? i.bits : 0; }
+/* the bytes of count elements (4-bit and 2-bit types are packed, two or four to a byte) */
+static inline size_t ir_bytes(int dt, int64_t count) { uint32_t b = ir_dt_bits(dt); return b >= 8 ? (size_t)count * (b / 8) : (size_t)((count * (int64_t)b + 7) / 8); }
+static inline bool ir_packed(int dt) { uint32_t b = ir_dt_bits(dt); return b > 0 && b < 8; }
 static inline const char *ir_dt_name(int dt) { sk_dtype_info i; return dt >= 0 && sk_dtype_describe((sk_dtype)dt, &i) == SK_OK ? i.name : "unknown"; }
 static inline int ir_promote(int a, int b) { sk_dtype r; return sk_dtype_promote((sk_dtype)a, (sk_dtype)b, &r) == SK_OK ? (int)r : -1; }
 static inline void ir_convert(int sdt, const void *s, int64_t ss, int ddt, void *d, int64_t ds, int64_t n) { sk_convert((sk_dtype)sdt, s, ss, (sk_dtype)ddt, d, ds, n); }
@@ -72,7 +75,8 @@ typedef struct {
 	bool checks;           /* emit the run-time checks (errors the program cannot raise itself: take out of range, reshape mismatch, ...) as an extra output */
 	bool reduce_barrier;
 	bool int_reduce_float; /* integer sums and maximums of 32 bits or less in Float64 (CUDA, HIP: see hlo.c) */   /* a reduction's result compared with something passes an optimization barrier first (CUDA: see hlo.c) */
-	bool split_k;          /* one row times a matrix with a large K as a batched product of K chunks and a sum (GPU targets) */
+	bool split_k;
+	bool unpack4;          /* 4-bit arguments passed as their bytes (UInt8 [..., n/2]) and unpacked in the module (Vulkan: no 4-bit types) */          /* one row times a matrix with a large K as a batched product of K chunks and a sum (GPU targets) */
 	int sort_chunk;        /* the longest axis one sort dispatch takes (topk sorts longer ones in chunks; a GPU sorts in shared memory); 0: no limit */
 	const uint8_t *out_storage;   /* per output (NULL: none): 1 = the function takes a !hal.buffer to write that result into (iree.abi.output), after the arguments */
 	const uint8_t *consume;       /* per slot of the program (NULL: none): 1 = an argument the module may update in place (iree.abi.consume): the caller's memory

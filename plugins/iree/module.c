@@ -237,9 +237,10 @@ SK_API sk_status skein_iree_load(sk_context *ctx, const char *path, sk_graph **o
 		} else {
 			weight *w = calloc(1, sizeof *w);
 			DLDataType dl;
-			uint64_t need = ir_dt_size(a->dtype);
+			uint64_t need, cnt = 1;
 
-			for (int k = 0; k < a->nd; k++) { int64_t v; memcpy(&v, &a->dims[k], 8); need *= (uint64_t)v; w->shape[k] = v; }
+			for (int k = 0; k < a->nd; k++) { int64_t v; memcpy(&v, &a->dims[k], 8); cnt *= (uint64_t)v; w->shape[k] = v; }
+			need = ir_bytes(a->dtype, (int64_t)cnt);
 			if (a->off + need > m->flen) { free(w); st = SK_E_IO; ir_fail(st, "%s is damaged", path); break; }
 			sk_dtype_to_dlpack((sk_dtype)a->dtype, &dl);
 			w->m.version.major = DLPACK_MAJOR_VERSION; w->m.version.minor = DLPACK_MINOR_VERSION;
@@ -414,7 +415,7 @@ SK_API sk_status skein_iree_compile(const sk_graph *g, const char *path, const c
 					if (!ir_is_host(t)) { ok = false; ir_fail(SK_E_DEVICE, "compile(): a captured tensor is not in host memory"); break; }
 					for (int k = 0; k < t->dl_tensor.ndim; k++) { cnt *= t->dl_tensor.shape[k]; a->dims[k] = t->dl_tensor.shape[k]; }
 					a->nd = (uint8_t)t->dl_tensor.ndim; a->dtype = (uint8_t)ir_dtype_of(t);
-					len = (size_t)cnt * ir_dt_size(a->dtype);
+					len = ir_bytes(a->dtype, cnt);
 				} else len = ir_dt_size(s->dtype);   /* a scalar of the program: its value now */
 				a->off = off; a->len = len;
 				off = (off + len + 63) & ~(size_t)63;

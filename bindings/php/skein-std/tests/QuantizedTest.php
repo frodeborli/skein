@@ -91,3 +91,22 @@ t('matmul_nbits_swiglu and matmul_nbits of one Float16 row on CUDA (the plugin\'
     }
     array_map('unlink', glob("$dir/*")); rmdir($dir);
 });
+
+t('matmul_nbits of one Float16 row (UInt4 weights and zero points, block 32) on every iree target equals the reference: the decomposition multiplies and reduces so IREE fuses the dequantization into one dispatch; Vulkan cannot load i4, the plugin passes bytes and unpacks them', function () {
+    if (!isset(Skein\backends()['iree'])) { echo "     (skipped: no iree backend)\n"; return; }
+    $targets = ['iree-cpu' => []];
+    foreach (Skein\iree\devices() as $d) if ($d['kind'] !== 'cpu' && !str_contains($d['label'], 'llvmpipe')) $targets[$d['name']] ??= ['target' => $d['name']];
+    [$n, $k, $bs] = [64, 256, 32];
+    $bytes = fn($c) => implode('', array_map(fn($i) => chr(($i * 37 + 11) % 256), range(1, $c)));
+    $b = Buffer::fromString($bytes($n * $k / 2), false)->view(DType::UInt4, [$n, $k]);
+    $z = Buffer::fromString($bytes($n * $k / $bs / 2), false)->view(DType::UInt4, [$n, $k / $bs]);
+    $sc = cast(F(array_map(fn($i) => (($i * 13) % 100 + 1) / 5000, range(1, $n * $k / $bs)), [$n, $k / $bs]), DType::Float16)->compute();
+    $x = new Input('x', DType::Float16, [1, 1, $k]);
+    $g = new Graph(['y' => cast(Skein\matmul_nbits($x, $b, $sc, $z, $n, $k, $bs), DType::Float32)]);
+    $in = ['x' => cast(F(array_map(fn($i) => sin($i) / 2, range(1, $k)), [1, 1, $k]), DType::Float16)->compute()];
+    $want = flat($g->withBackend('reference')->compute($in)[0]);
+    foreach ($targets as $name => $o) {
+        $t = $g->withBackend('iree', $o)->compute($in)[0];
+        close(flat($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get())), $want, 1e-3 * max(array_map('abs', $want)), $name);
+    }
+});

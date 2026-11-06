@@ -36,7 +36,24 @@ function matmul_nbits(Tensor|Expression $x, Tensor|Expression $b, Tensor|Express
 function matmul_nbits_decomposed(array $ops, array $attrs): array
 {
     [$x, $b, $scales] = $ops;
-    $w = dequantize_nbits($b, $scales, $ops[3] ?? null, $attrs['N'], $attrs['K'], $attrs['block_size'], $x->dtype ?? DType::Float32);
+    [$n, $k, $bs] = [$attrs['N'], $attrs['K'], $attrs['block_size']];
+    $lead = $x->shape->toArray();
+    array_pop($lead);
+    $rows = 1;
+    foreach ($lead as $d) $rows = is_int($d) && $rows !== null ? $rows * $d : null;
+    if ($rows === 1) {
+        /* one row (a decode step): sum over K of the dequantised weight times x, in Float32. As elementwise operations and a reduction a compiler
+         * fuses it into one kernel that reads the 4-bit weight once (IREE: one matvec_like dispatch); the dequantised matrix and a product with
+         * its transpose are a second pass over a Float16 copy of the weight */
+        $nb = intdiv($k, $bs);
+        $f = DType::Float32;
+        $q = reshape(cast($b, $f), [$n, $nb, $bs]);
+        $z = ($ops[3] ?? null) === null ? 8.0 : reshape(cast($ops[3], $f), [$n, $nb, 1]);
+        $w = ($q - $z) * reshape(cast($scales, $f), [$n, $nb, 1]);
+        $y = sum($w * reshape(cast($x, $f), [1, $nb, $bs]), [1, 2]);
+        return [cast(reshape($y, [...$lead, $n]), $x->dtype ?? $f)];
+    }
+    $w = dequantize_nbits($b, $scales, $ops[3] ?? null, $n, $k, $bs, $x->dtype ?? DType::Float32);
     return [matmul($x, permute_dims($w, [1, 0]))];
 }
 

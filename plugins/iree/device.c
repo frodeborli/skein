@@ -109,11 +109,13 @@ static void strided_copy(const DLTensor *t, uint8_t *mem, uint8_t *flat, size_t 
 
 void ir_gather(const DLManagedTensorVersioned *t, uint8_t *dst)
 {
+	if (ir_packed(ir_dtype_of(t))) { int64_t n; ir_contiguous(t, &n); memcpy(dst, (uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset, ir_bytes(ir_dtype_of(t), n)); return; }   /* packed: contiguous */
 	strided_copy(&t->dl_tensor, (uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset, dst, ir_dt_size(ir_dtype_of(t)), true);
 }
 
 void ir_scatter(DLManagedTensorVersioned *t, const uint8_t *src)
 {
+	if (ir_packed(ir_dtype_of(t))) { int64_t n; ir_contiguous(t, &n); memcpy((uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset, src, ir_bytes(ir_dtype_of(t), n)); return; }
 	strided_copy(&t->dl_tensor, (uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset, (uint8_t *)src, ir_dt_size(ir_dtype_of(t)), false);
 }
 
@@ -224,7 +226,8 @@ iree_hal_buffer_view_t *ir_view_of_device_tensor(ir_dev *d, const DLManagedTenso
 	if (!reg_find(addr, &e)) { snprintf(err, errlen, "the tensor is not in the memory of an IREE device"); return NULL; }
 	if (!ir_contiguous(t, &count)) { iree_hal_buffer_release(e.buf); snprintf(err, errlen, "a tensor on an IREE device must be contiguous (it is a strided view): copy it with Tensor::to() first"); return NULL; }
 	for (int i = 0; i < t->dl_tensor.ndim; i++) dims[i] = (iree_hal_dim_t)t->dl_tensor.shape[i];
-	st = iree_hal_buffer_subspan(e.buf, (iree_device_size_t)(addr - e.base), (iree_device_size_t)((size_t)count * es), iree_allocator_system(), &sub);
+	(void)es;
+	st = iree_hal_buffer_subspan(e.buf, (iree_device_size_t)(addr - e.base), (iree_device_size_t)ir_bytes(dt, count), iree_allocator_system(), &sub);
 	iree_hal_buffer_release(e.buf);
 	if (!iree_status_is_ok(st)) { char b[300]; snprintf(err, errlen, "%s", ir_status_text(st, b, sizeof b)); return NULL; }
 	st = iree_hal_buffer_view_create(sub, (iree_host_size_t)t->dl_tensor.ndim, dims, ir_element_of(dt), IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR, iree_allocator_system(), &view);
@@ -244,10 +247,8 @@ DLManagedTensorVersioned *ir_host_copy(const DLManagedTensorVersioned *t)
 {
 	host_tensor *h = calloc(1, sizeof *h);
 	int64_t count, acc = 1;
-	size_t es = ir_dt_size(ir_dtype_of(t));
-
 	ir_contiguous(t, &count);
-	size_t bytes = (size_t)count * es;
+	size_t bytes = ir_bytes(ir_dtype_of(t), count);
 
 	h->mem = aligned_alloc(64, ((bytes ? bytes : 1) + 63) & ~(size_t)63);
 	ir_gather(t, h->mem);
@@ -278,8 +279,9 @@ sk_status ir_transfer(const DLManagedTensorVersioned *src, const char *dst_devic
 	if (strcmp(dst_device, "cpu") && (!dst || dst->kind == IR_CPU)) return SK_E_UNSUPPORTED;
 	if (!sd && !ir_is_host(src)) return SK_E_UNSUPPORTED;
 	if (!dst && !sd) return SK_E_UNSUPPORTED;   /* host to host: not ours */
-	if (!es) return ir_fail(SK_E_TYPE, "The iree backend has no kernels for dtype %s", ir_dt_name(dt)), SK_E_TYPE;
-	span_of(t, es, &lo, &hi);
+	if (!es && !ir_packed(dt)) return ir_fail(SK_E_TYPE, "The iree backend has no kernels for dtype %s", ir_dt_name(dt)), SK_E_TYPE;
+	if (ir_packed(dt)) { int64_t n; ir_contiguous(src, &n); lo = 0; hi = (int64_t)ir_bytes(dt, n); }   /* packed: contiguous */
+	else span_of(t, es, &lo, &hi);
 	len = (size_t)(hi - lo);
 	strides_of(t, strides);
 	if (sd) {   /* from device memory: read the span */
@@ -355,9 +357,9 @@ sk_status ir_copy(DLManagedTensorVersioned *dst, const DLManagedTensorVersioned 
 	if ((!dd && !ir_is_host(dst)) || (!sd && !ir_is_host(src))) return SK_E_UNSUPPORTED;
 	if (ir_dtype_of(dst) != dt || dst->dl_tensor.ndim != src->dl_tensor.ndim) return ir_fail(SK_E_VALUE, "The copy needs tensors of the same dtype and shape"), SK_E_VALUE;
 	for (int i = 0; i < src->dl_tensor.ndim; i++) if (dst->dl_tensor.shape[i] != src->dl_tensor.shape[i]) return ir_fail(SK_E_VALUE, "The copy needs tensors of the same shape"), SK_E_VALUE;
-	if (!es) return ir_fail(SK_E_TYPE, "The iree backend cannot copy dtype %s", ir_dt_name(dt)), SK_E_TYPE;
+	if (!es && !ir_packed(dt)) return ir_fail(SK_E_TYPE, "The iree backend cannot copy dtype %s", ir_dt_name(dt)), SK_E_TYPE;
 	ir_contiguous(src, &count);
-	len = (size_t)count * es;
+	len = ir_bytes(dt, count);
 	if (dd && !ir_contiguous(dst, &count)) return ir_fail(SK_E_VALUE, "A destination on an IREE device must be contiguous"), SK_E_VALUE;
 	tmp = malloc(len ? len : 1);
 	if (sd) {   /* the source's elements, contiguous, on the host */

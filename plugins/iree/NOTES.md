@@ -108,8 +108,29 @@ step instead of 600). The hand-over itself is 2.2 KB, 0.03 ms. Keeping the compo
 planner put every layer on onnxruntime (149 tok/s, no split); a real split needs the decomposition per stage (a composite decomposed only in
 the stage of a backend that does not name it): open.
 
+## 4-bit weights (round 9)
+
+UInt4 and Int4 are element types of the plugin (byte lengths from bits; ui4/i4 in the StableHLO). Vulkan cannot load i4 ("failed to
+legalize vector.bitcast to i4"): there the plugin passes the bytes as ui8 [.., n/2] and unpacks them in the module (and, shift, concatenate;
+SKEIN_IREE_UNPACK4=1/0 overrides, default on for Vulkan only: on CUDA the unpacked form is 6x slower).
+
+matmul_nbits of one row: IREE does not fuse a dequantisation into dot_general (nor into transpose + vecmat); the f16 weight is materialised
+every step. Written as elementwise dequant * broadcast(x) and a reduce over the blocks (skein-std's decomposition for one row) it is one
+`matvec_like` dispatch with no intermediate buffer. Measured at the 27B shapes (group 32, zero points), weight GB/s:
+
+| form                                   | iree-cuda      | iree-vulkan |
+|----------------------------------------|----------------|-------------|
+| dequant + dot (before)                 | 27-45          | ~1          |
+| fused multiply + reduce                | 72-111 (k/v 43)| ~1          |
+| fp16 W[N,K]·x, no quantisation         | ~770 (kernel)  | ~146 (kernel), 20-146 by shape |
+| our CUDA int4 kernel / ORT MatMulNBits | 860 / 740-810  |             |
+
+So IREE's int4 GEMV is ~12 % of the 3090's bandwidth on CUDA and ~0.1 % on Vulkan; fp16 GEMV is fine on CUDA, poor on Vulkan.
+
+Dispatches per decode step, Qwen3.5-0.8B on iree-cuda (nsys, 6 steps): split-K on 1,081 dispatches, 11.8 ms kernels, 14.6 ms GPU span,
+11.1 tok/s (90 ms a token: the per-dispatch host cost, not the kernels); split-K off 840 dispatches, 29.6 ms kernels, 7.9 tok/s.
+
 ## The 27B on iree-cuda
 
-Does not run: the AWQ weights are UInt4 tensors and the plugin has no 4-bit element type (IREE itself has i4 storage). Supporting it means
-byte lengths from bits throughout the plugin and ui4 in the StableHLO; the matmul_nbits decomposition would then dequantise inside the
-module each step (the weights stay 4-bit in memory).
+The UInt4 weights load (section above), but at ~100 GB/s for the int4 products a step reads 14 GB at about 11 % of the card's bandwidth:
+not a backend for the 27B's matrix products.
