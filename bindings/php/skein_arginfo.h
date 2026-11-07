@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: d5d2c4c72e4e3d7c28362ddc4d1da88d11ee2258 */
+ * Stub hash: f27846e230a9f119d9c2d8e02baad00fe68ada95 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
@@ -224,6 +224,7 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_attention_kv, 0, 8, IS_ARR
 	ZEND_ARG_TYPE_INFO(0, heads, IS_LONG, 0)
 	ZEND_ARG_TYPE_INFO(0, kvHeads, IS_LONG, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, scale, IS_DOUBLE, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, window, IS_LONG, 0, "0")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_gated_delta_rule, 0, 6, IS_ARRAY, 0)

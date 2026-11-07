@@ -37,8 +37,8 @@ const NOp &nop(int op)
 		{ "gelu", 1, 1, 1, { { "approximate", SK_ATTR_BOOL, 0, false } } },
 		{ "softplus", 1, 1, 1, {} },
 		{ "rope", 3, 3, 1, { { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false } } },
-		{ "attention", 3, 4, 1, { { "scale", SK_ATTR_FLOAT, AUTO, false } } },
-		{ "attention_kv", 6, 6, 3, { { "heads", SK_ATTR_INT, 0, true }, { "kv_heads", SK_ATTR_INT, 0, true }, { "scale", SK_ATTR_FLOAT, AUTO, false } } },
+		{ "attention", 3, 4, 1, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "window", SK_ATTR_INT, 0, false } } },
+		{ "attention_kv", 6, 6, 3, { { "heads", SK_ATTR_INT, 0, true }, { "kv_heads", SK_ATTR_INT, 0, true }, { "scale", SK_ATTR_FLOAT, AUTO, false }, { "window", SK_ATTR_INT, 0, false } } },
 		{ "gated_delta_rule", 6, 6, 2, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "l2", SK_ATTR_BOOL, 1, false } } },
 		{ "causal_conv1d", 3, 3, 2, { { "silu", SK_ATTR_BOOL, 0, false } } },
 		{ "matmul_nbits", 3, 4, 1, { { "N", SK_ATTR_INT, 0, true }, { "K", SK_ATTR_INT, 0, true }, { "bits", SK_ATTR_INT, 4, false }, { "block_size", SK_ATTR_INT, 32, false } } },
@@ -158,6 +158,7 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		if (!rank(d, in[0], 3, "q") || !rank(d, in[3], 4, "the key cache") || !rank(d, in[4], 4, "the value cache")) return false;
 		if (h < 1 || hk < 1 || h % hk) { fail(SK_E_VALUE, "attention_kv(): heads %" PRId64 " must be a positive multiple of kv_heads %" PRId64, h, hk); return false; }
 		if (hd >= 0 && hd % h) { fail(SK_E_VALUE, "attention_kv(): the last dimension of q (%" PRId64 ") is not a multiple of %" PRId64 " heads", hd, h); return false; }
+		if (attr_i(at, "window") < 0) { fail(SK_E_VALUE, "attention_kv(): window %" PRId64 " is negative (0: no window)", attr_i(at, "window")); return false; }
 		if (std::isnan(attr_f(at, "scale")) && hd > 0) set_f(at, "scale", 1.0 / std::sqrt((double)(hd / h)));
 		outs.push_back(x->t);
 		outs.push_back(in[3]->t);
@@ -360,7 +361,9 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		Ref p = b.reshape(pos, {});
 		Ref kc2 = b.update_slice(kc, k4, { 0, 0, Item(p), 0 });
 		Ref vc2 = b.update_slice(vc, v4, { 0, 0, Item(p), 0 });
-		Ref mask = b.less(b.iota(2, 1, mx), b.add(b.add(b.reshape(pos, { 1, 1 }), b.iota(2, 0, t)), 1));   /* [T, MAX]: key m is visible to the token at p + i when m <= p + i */
+		Ref qp = b.add(b.reshape(pos, { 1, 1 }), b.iota(2, 0, t)), km = b.iota(2, 1, mx);
+		Ref mask = b.less(km, b.add(qp, 1));   /* [T, MAX]: key m is visible to the token at p + i when m <= p + i */
+		if (int64_t w = attr_i(at, "window")) mask = b.bin("bitwise_and", mask, b.less(b.sub(qp, w), km));   /* and p + i - m < window */
 		std::vector<sk_attr> sa{ Builder::a_float("scale", attr_f(at, "scale")) };
 		Ref a = b.apply("attention", { q4, kc2, vc2, mask }, sa);
 		return { b.reshape(b.permute_dims(a, { 0, 2, 1, 3 }), { bb, t, Item(h * d) }), kc2, vc2 };

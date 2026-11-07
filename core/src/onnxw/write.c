@@ -914,7 +914,8 @@ static bool tr_named(T *c, int slot, const sk_step *s)
 		at[1] = AI("kv_num_heads", cattr_int(attrs, "kv_heads", 1));
 		at[2] = AF("scale", (float)cattr_dbl(attrs, "scale", 1.0));
 		at[3] = AI("do_rotary", 0);
-		at[4] = AI("local_window_size", -1);
+		int64_t w = cattr_int(attrs, "window", 0);
+		at[4] = AI("local_window_size", w > 0 ? w : -1);   /* local_window_size: the keys a token sees, itself included (ONNX Runtime 1.31, CPU and CUDA: measured, named_ops cases) */
 		node_domain_n(c, "GroupQueryAttention", "com.microsoft", 7, in, at, 5, 3, outs);
 		add_domain(c, "com.microsoft", 1);
 		set_results(c, slot, outs, 3);

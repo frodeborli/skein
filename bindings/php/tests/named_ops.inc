@@ -45,6 +45,10 @@ function nop_cases(): array
             $c["attention_kv $n T=$T"] = [['q' => nop_rand([1, $T, 4 * 16], 1, $dt), 'k' => nop_rand([1, $T, 2 * 16], 1, $dt), 'v' => nop_rand([1, $T, 2 * 16], 1, $dt),
                 'kc' => nop_rand([1, 2, 12, 16], 1, $dt), 'vc' => nop_rand([1, 2, 12, 16], 1, $dt), 'pos' => Buffer::fromString(pack('q', 4))->view(DType::Int64, [1])],
                 fn($i) => Skein\attention_kv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], $i['pos'], 4, 2), $dt === $f16 ? 8e-3 : 1e-3];
+        foreach ([[1, 3], [3, 3], [3, 1]] as [$T, $w])   /* the token at 4 + i sees the keys 4 + i - w + 1 .. 4 + i (w = 1: itself only) */
+            $c["attention_kv $n T=$T window=$w"] = [['q' => nop_rand([1, $T, 4 * 16], 1, $dt), 'k' => nop_rand([1, $T, 2 * 16], 1, $dt), 'v' => nop_rand([1, $T, 2 * 16], 1, $dt),
+                'kc' => nop_rand([1, 2, 12, 16], 1, $dt), 'vc' => nop_rand([1, 2, 12, 16], 1, $dt), 'pos' => Buffer::fromString(pack('q', 4))->view(DType::Int64, [1])],
+                fn($i) => Skein\attention_kv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], $i['pos'], 4, 2, null, $w), $dt === $f16 ? 8e-3 : 1e-3];
         foreach ([[1, 8], [5, 8], [1, 16], [5, 16]] as [$T, $dv])
             $c["gated_delta_rule $n T=$T dv=$dv"] = [['q' => nop_rand([1, $T, 2, 16], 1, $dt), 'k' => nop_rand([1, $T, 2, 16], 1, $dt), 'v' => nop_rand([1, $T, 4, $dv], 1, $dt),
                 'g' => nop_rand([1, $T, 4], 0.5), 'b' => nop_rand([1, $T, 4], 0.5), 's' => nop_rand([1, 4, 16, $dv], 0.3)],

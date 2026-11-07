@@ -254,7 +254,7 @@ struct OutSpec { int32_t step; ggml_tensor *t = nullptr; int dt = -1; int alias_
 struct InSpec { int32_t step; int index; ggml_tensor *leaf = nullptr; int dt = -1; bool alias_target = false; int layout = 0; };
 
 /* host-made inputs (positions, masks) computed from a program input before each run */
-struct Aux { int kind; int32_t pos_step; ggml_tensor *t = nullptr; int64_t T = 0, MAX = 0, pad = 0; };
+struct Aux { int kind; int32_t pos_step; ggml_tensor *t = nullptr; int64_t T = 0, MAX = 0, pad = 0, window = 0; };
 enum { AUX_ROWS, AUX_MASK };
 
 struct Weight { ggml_tensor *t; };
@@ -939,11 +939,13 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		int dt = qs.dtype;
 		/* the new keys and values written at rows pos .. pos + T - 1 of the caches (the cache leaves are bound to the output memory) */
 		/* (one rows tensor and one mask per position and shape: every layer of the plan shares them, one upload each per run) */
+		int64_t window = attr_i(s, "window", 0);
 		auto aux_of = [&](int kind, int64_t pad) -> ggml_tensor * {
-			for (Aux &x : pl->aux) if (x.kind == kind && x.pos_step == s.operands[5] && x.T == T && x.MAX == MAX && x.pad == pad) return x.t;
+			int64_t w = kind == AUX_MASK ? window : 0;
+			for (Aux &x : pl->aux) if (x.kind == kind && x.pos_step == s.operands[5] && x.T == T && x.MAX == MAX && x.pad == pad && x.window == w) return x.t;
 			ggml_tensor *t = kind == AUX_ROWS ? ggml_new_tensor_1d(in, GGML_TYPE_I64, T) : ggml_new_tensor_2d(in, GGML_TYPE_F16, MAX, pad);
 			ggml_set_input(t);
-			Aux a; a.kind = kind; a.pos_step = s.operands[5]; a.t = t; a.T = T; a.MAX = MAX; a.pad = pad;
+			Aux a; a.kind = kind; a.pos_step = s.operands[5]; a.t = t; a.T = T; a.MAX = MAX; a.pad = pad; a.window = w;
 			pl->aux.push_back(a);
 			return t;
 		};
@@ -955,7 +957,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		ggml_tensor *kc = runs(ggml_set_rows(g, O(3).t, rows_src(k4, O(3).t), rows)), *vc = runs(ggml_set_rows(g, O(4).t, rows_src(v4, O(4).t), rows));
 		if (!kc) kc = ggml_set_rows(g, O(3).t, f32(k4), rows);
 		if (!vc) vc = ggml_set_rows(g, O(4).t, f32(v4), rows);
-		/* the mask: key m visible to the query at p + i when m <= p + i (Float16, rows padded as the kernels want) */
+		/* the mask: key m visible to the query at p + i when m <= p + i (and p + i - m < window with one; Float16, rows padded as the kernels want) */
 		int64_t pad = T;   /* no padding of the rows in this ggml */
 		ggml_tensor *mask = aux_of(AUX_MASK, pad);
 		ggml_tensor *q = ggml_cont(g, ggml_permute(g, ggml_reshape_4d(g, cont(O(0).t), D, H, T, B), 0, 2, 1, 3));   /* [D, T, H, B] */
@@ -1294,7 +1296,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		} else {
 			std::vector<ggml_fp16_t> m((size_t)(a.MAX * a.pad));
 			ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
-			for (int64_t r = 0; r < a.pad; r++) for (int64_t c = 0; c < a.MAX; c++) m[(size_t)(r * a.MAX + c)] = r < a.T && c <= pos + r ? zero : ninf;
+			for (int64_t r = 0; r < a.pad; r++) for (int64_t c = 0; c < a.MAX; c++) m[(size_t)(r * a.MAX + c)] = r < a.T && c <= pos + r && (!a.window || pos + r - c < a.window) ? zero : ninf;
 			ggml_backend_tensor_set(a.t, m.data(), 0, m.size() * 2);
 		}
 	}

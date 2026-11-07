@@ -903,15 +903,15 @@ ZEND_FUNCTION(Skein_attention)
 ZEND_FUNCTION(Skein_attention_kv)
 {
 	zval *q, *k, *v, *kc, *vc, *pos;
-	zend_long h, hk;
+	zend_long h, hk, window = 0;
 	double scale = 0;
 	bool scale_null = true;
 
-	ZEND_PARSE_PARAMETERS_START(8, 9) Z_PARAM_ZVAL(q) Z_PARAM_ZVAL(k) Z_PARAM_ZVAL(v) Z_PARAM_ZVAL(kc) Z_PARAM_ZVAL(vc) Z_PARAM_ZVAL(pos) Z_PARAM_LONG(h) Z_PARAM_LONG(hk)
-		Z_PARAM_OPTIONAL Z_PARAM_DOUBLE_OR_NULL(scale, scale_null) ZEND_PARSE_PARAMETERS_END();
+	ZEND_PARSE_PARAMETERS_START(8, 10) Z_PARAM_ZVAL(q) Z_PARAM_ZVAL(k) Z_PARAM_ZVAL(v) Z_PARAM_ZVAL(kc) Z_PARAM_ZVAL(vc) Z_PARAM_ZVAL(pos) Z_PARAM_LONG(h) Z_PARAM_LONG(hk)
+		Z_PARAM_OPTIONAL Z_PARAM_DOUBLE_OR_NULL(scale, scale_null) Z_PARAM_LONG(window) ZEND_PARSE_PARAMETERS_END();
 	zval *zs[6] = { q, k, v, kc, vc, pos };
-	sk_attr at[3] = { a_int("heads", h), a_int("kv_heads", hk), a_float("scale", scale) };
-	named(return_value, PS_OP_AttentionKv, zs, 6, at, scale_null ? 2 : 3, 3);
+	sk_attr at[4] = { a_int("heads", h), a_int("kv_heads", hk), a_int("window", window), a_float("scale", scale) };
+	named(return_value, PS_OP_AttentionKv, zs, 6, at, scale_null ? 3 : 4, 3);
 }
 
 ZEND_FUNCTION(Skein_gated_delta_rule)
