@@ -73,7 +73,9 @@ final class Generator
             // placement: every state lives on the device of the stage that reads it and is updated in place there (no state crosses between host and device per step);
             // CUDA graphs only for a plan of one stage on a GPU (stages of a split take activations that move every step)
             $step = $model->step($maxLen, $this->embedInGraph, $this->sampleK);
-            $this->graph = $step->withBackend($options['backend'] ?? 'auto', array_diff_key($opts, ['cuda_graph' => 1]));
+            // cuda_graph: the onnxruntime stages replay CUDA graphs (the placement keeps their inputs and outputs at fixed device addresses)
+            $placed = array_diff_key($opts, ['cuda_graph' => 1]) + ($this->graphMode ? ['stage_options' => ['onnxruntime' => ['cuda_graph' => true]]] : []);
+            $this->graph = $step->withBackend($options['backend'] ?? 'auto', $placed);
             $this->state = $model->newState($maxLen);   // the plan for the tensors the runs will take
             $planInputs = ['position' => self::scalar(0)] + $this->state + ($this->embedInGraph ? ['token' => self::scalar(0)] : []);
             $plan = $this->graph->placement($planInputs);
@@ -85,9 +87,7 @@ final class Generator
             $this->device = $one;   // the small inputs and outputs: on the device of a one-stage plan, else in host memory
             if ($this->graphMode && $one !== null) {
                 $this->graph = $step->withBackend($options['backend'] ?? 'auto', $opts);
-            } else {
-                $this->graphMode = false;
-            }
+            }   // several stages: the onnxruntime stages replay graphs (stage_options above); the states alternate between two sets below all the same
         } else {
             $this->graph = $model->step($maxLen, $this->embedInGraph, $this->sampleK)->withBackend($backend, $backend === 'reference' ? [] : $opts);
         }
@@ -99,7 +99,6 @@ final class Generator
             }
             $stateDev[$k] = $d;
         }
-        $this->settle = isset($opts['devices']) && $this->spare === null ? 3 : 0;
         $dev = fn(Tensor $t) => $this->device ? $t->to($this->device) : $t;
         $this->tokenT = $dev(self::scalar(0));
         $this->positionT = $dev(self::scalar(0));
@@ -121,6 +120,7 @@ final class Generator
                 $this->embedsC = $dev((new Buffer($chunk * $model->hiddenSize() * $model->dtype->byteSize()))->view($model->dtype, [1, $chunk, $model->hiddenSize()]));
             }
         }
+        $this->settle = isset($opts['devices']) ? 3 : 0;
         if ($this->graphMode) {
             $this->spare = $model->newState($maxLen);
             foreach ($this->spare as $k => $t) {
@@ -330,7 +330,11 @@ final class Generator
             foreach ($this->state as $k => $t) {
                 $want = isset($plan['inputs'][$k]) ? self::deviceOf($plan['inputs'][$k]['backend'], $plan['inputs'][$k]['device']) : null;
                 if (($want?->name ?? 'cpu') !== ($t->buffer->device->hostAccessible ? 'cpu' : $t->buffer->device->name)) {
+                    $inPlace = $this->spare !== null && $this->spare[$k] === $t;
                     $this->state[$k] = $t->to($want ?? \Buffers\CpuDevice::get());
+                    if ($this->spare !== null) {
+                        $this->spare[$k] = $inPlace ? $this->state[$k] : $this->spare[$k]->to($want ?? \Buffers\CpuDevice::get());
+                    }
                     $moved = true;
                 }
             }

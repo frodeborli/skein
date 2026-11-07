@@ -23,7 +23,7 @@ namespace sk {
 
 namespace {
 
-const char *const PLACE_KEYS[] = { "devices", "placement", "pins", "profile", "workload", "simulate", "dimensions" };
+const char *const PLACE_KEYS[] = { "devices", "placement", "pins", "profile", "workload", "simulate", "dimensions", "stage_options" };
 
 bool is_place_key(const std::string &k) { for (const char *p : PLACE_KEYS) if (k == p) return true; return false; }
 
@@ -146,8 +146,13 @@ struct Stage {
 	void *plan = nullptr;
 	void *ref_plan = nullptr;
 	bool host_take = false;
+	/* a GPU stage's inputs that come through host memory and its outputs of known shape that the next stages (or a destination) take: kept in its
+	 * device memory from run to run, so that every run has the same addresses (a backend can then replay it, CUDA graphs) and allocates nothing */
+	std::vector<DLManagedTensorVersioned *> keep_in, keep_out;
 	~Stage()
 	{
+		for (DLManagedTensorVersioned *t : keep_in) if (t && t->deleter) t->deleter(t);
+		for (DLManagedTensorVersioned *t : keep_out) if (t && t->deleter) t->deleter(t);
 		if (plan && be) be->b.free_plan(be->b.state, plan);
 		if (ref_plan) reference_backend.free_plan(nullptr, ref_plan);
 	}
@@ -162,6 +167,7 @@ struct PPlan {
 	std::vector<uint64_t> param_offsets;
 	std::string deflt;                         /* the backend that targets without one belong to */
 	std::vector<std::string> rest;             /* the options that are not the placement's: for stages of the default backend */
+	std::map<std::string, std::vector<std::string>> stage_opts;   /* stage_options {"<backend>": {key: value}}: options for that backend's stages */
 	skj *devices = nullptr, *pins = nullptr, *profile_opt = nullptr, *workload = nullptr, *simulate = nullptr, *dims_doc = nullptr;
 	skj *profile_doc = nullptr;                /* the profile in use (the option, else the file); owned */
 	std::vector<sk_dim_range> dims;
@@ -760,6 +766,7 @@ sk_status build_stages(PPlan *pl)
 		/* compile: the default backend's options for its stages, and the device */
 		std::vector<std::string> opts;
 		if (st->be->name == pl->deflt) opts = pl->rest;
+		if (pl->stage_opts.count(st->be->name)) for (const std::string &o : pl->stage_opts[st->be->name]) opts.push_back(o);
 		opts.push_back(std::string("device=\"") + st->t->device + "\"");
 		std::vector<const char *> ov;
 		for (const std::string &o : opts) ov.push_back(o.c_str());
@@ -1066,6 +1073,24 @@ int32_t direct_output(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si
 	return found;
 }
 
+/* same dtype and shape (both contiguous) */
+bool same_layout(const DLManagedTensorVersioned *a, const DLManagedTensorVersioned *b)
+{
+	const DLTensor &x = a->dl_tensor, &y = b->dl_tensor;
+	if (x.ndim != y.ndim || x.dtype.code != y.dtype.code || x.dtype.bits != y.dtype.bits || x.dtype.lanes != y.dtype.lanes) return false;
+	for (int i = 0; i < x.ndim; i++) if (x.shape[i] != y.shape[i]) return false;
+	return true;
+}
+
+/* a reference to t that does not own it (its deleter frees only the reference): a kept output in the values of a run */
+DLManagedTensorVersioned *borrowed(DLManagedTensorVersioned *t)
+{
+	DLManagedTensorVersioned *r = new DLManagedTensorVersioned(*t);
+	r->manager_ctx = r;
+	r->deleter = [](DLManagedTensorVersioned *m) { delete m; };
+	return r;
+}
+
 sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars,
 	DLManagedTensorVersioned **outputs, std::vector<bool> &done_out, Env &env)
 {
@@ -1110,7 +1135,29 @@ sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, 
 			moved.push_back(h);
 			t = h;
 		}
+		if (st->t->kind != PL_CPU && device_is_host(t->dl_tensor.device)) {   /* into the stage's own copy in its device memory (the same address every run) */
+			{
+				if (st->keep_in.size() < ins.size()) st->keep_in.resize(ins.size(), nullptr);
+				DLManagedTensorVersioned *&kb = st->keep_in[k];
+				if (kb && !same_layout(kb, t)) { kb->deleter(kb); kb = nullptr; }
+				if (kb) { if ((rs = copy_any(nullptr, kb, t, "a stage input")) != SK_OK) break; }
+				else if (sk_transfer(nullptr, t, st->t->device, &kb) != SK_OK) { clear_error(); kb = nullptr; }
+				if (kb) t = kb;
+			}
+		}
 		ins[k] = t;
+	}
+	if (st->t->kind != PL_CPU && st->keep_out.size() < outs.size()) st->keep_out.resize(outs.size(), nullptr);
+	std::vector<bool> keep(outs.size(), false);   /* outputs kept in the stage's memory: known shapes, read by later stages or copied into a destination */
+	for (size_t k = 0; k < outs.size() && st->t->kind != PL_CPU; k++) {
+		if (direct[k] >= 0) continue;
+		const sk_step &os = sp.p.steps[sp.p.outputs[k]];
+		bool known = os.ndim >= 0;
+		for (int a = 0; a < os.ndim; a++) if (os.dims[a] < 0) known = false;
+		for (uint32_t j = 0; j < p->noutputs && known; j++) if (p->outputs[j] == sp.out_slot[k] && !outputs[j]) known = false;   /* handed to the caller: its own */
+		keep[k] = known;
+		if (known && st->keep_out[k]) outs[k] = st->keep_out[k];
+		if (getenv("SKEIN_PLACE_DEBUG") && pl->runs == 1 && !known) fprintf(stderr, "placement: stage %u output %zu (%s, %d dims) is not kept\n", si, k, os.op_name ? os.op_name : "?", os.ndim);
 	}
 	if (rs == SK_OK) {
 		if (st->t->kind != PL_CPU) {   /* host memory a GPU stage takes (its backend uploads it) and results it hands to host memory */
@@ -1139,12 +1186,13 @@ sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, 
 	}
 done:
 	for (DLManagedTensorVersioned *h : moved) h->deleter(h);
-	if (rs != SK_OK) { for (size_t k = 0; k < outs.size(); k++) if (direct[k] < 0 && outs[k] && outs[k]->deleter) outs[k]->deleter(outs[k]); return rs; }
+	if (rs != SK_OK) { for (size_t k = 0; k < outs.size(); k++) if (direct[k] < 0 && outs[k] && outs[k]->deleter && !(k < st->keep_out.size() && outs[k] == st->keep_out[k])) outs[k]->deleter(outs[k]); return rs; }
 	for (size_t k = 0; k < outs.size(); k++) {
 		int32_t slot = sp.out_slot[k];
 		if (direct[k] >= 0) { done_out[direct[k]] = true; continue; }
 		if (env.v[slot] && env.v[slot]->deleter) env.v[slot]->deleter(env.v[slot]);
-		env.v[slot] = outs[k];
+		if (keep[k] && outs[k] && !st->keep_out[k] && on_device(outs[k], st->t)) st->keep_out[k] = outs[k];
+		env.v[slot] = keep[k] && outs[k] == st->keep_out[k] ? borrowed(outs[k]) : outs[k];
 	}
 	/* values that nothing later needs */
 	for (uint32_t i = 0; i < p->nsteps; i++) if (env.v[i] && pl->last_use[i] == (int32_t)si) { env.v[i]->deleter(env.v[i]); env.v[i] = nullptr; }
@@ -1317,6 +1365,16 @@ sk_status p_compile(void *, const sk_program *p, const char *const *options, siz
 		skj *x = skj_parse(v.c_str());
 		if (k == "devices") pl->devices = x;
 		else if (k == "pins") pl->pins = x;
+		else if (k == "stage_options") {
+			for (skj *b = x->kind == SKJ_OBJ ? x->child : nullptr; b; b = b->next)
+				for (skj *e = b->kind == SKJ_OBJ ? b->child : nullptr; e; e = e->next) {
+					char num[64];
+					snprintf(num, sizeof num, "%.17g", e->num);
+					std::string v = e->kind == SKJ_BOOL ? (e->b ? "true" : "false") : e->kind == SKJ_NUM ? num : e->kind == SKJ_STR ? "\"" + std::string(e->str) + "\"" : "null";
+					pl->stage_opts[b->key].push_back(std::string(e->key) + "=" + v);
+				}
+			skj_free(x);
+		}
 		else if (k == "profile") pl->profile_opt = x;
 		else if (k == "workload") pl->workload = x;
 		else if (k == "simulate") pl->simulate = x;

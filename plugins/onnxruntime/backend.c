@@ -597,11 +597,12 @@ static OrtValue *direct_value(oplan *pl, const DLManagedTensorVersioned *const *
 	OrtValue *v = NULL;
 	OrtMemoryInfo *mi;
 
-	if ((dst->flags & DLPACK_FLAG_BITMASK_READ_ONLY) || dtype_of(dst) != st->dtype || !ot) return NULL;
-	if (!contiguous(&dst->dl_tensor, &count) || count == 0) return NULL;
+#define DV_NO(why) do { if (getenv("SKEIN_ONNXRUNTIME_DEBUG")) fprintf(stderr, "direct output (step %d): %s\n", slot, why); return NULL; } while (0)
+	if ((dst->flags & DLPACK_FLAG_BITMASK_READ_ONLY) || dtype_of(dst) != st->dtype || !ot) DV_NO("read-only or another dtype");
+	if (!contiguous(&dst->dl_tensor, &count) || count == 0) DV_NO("not contiguous");
 	if (st->ndim >= 0) {
-		if (st->ndim != dst->dl_tensor.ndim) return NULL;
-		for (int i = 0; i < st->ndim; i++) if (st->dims[i] >= 0 && st->dims[i] != dst->dl_tensor.shape[i]) return NULL;
+		if (st->ndim != dst->dl_tensor.ndim) DV_NO("another rank");
+		for (int i = 0; i < st->ndim; i++) if (st->dims[i] >= 0 && st->dims[i] != dst->dl_tensor.shape[i]) DV_NO("another shape");
 	}
 	if (host_tensor(dst)) dev = -1;
 	else if (dst->dl_tensor.device.device_type == kDLCUDA) dev = dst->dl_tensor.device.device_id;
@@ -615,9 +616,9 @@ static OrtValue *direct_value(oplan *pl, const DLManagedTensorVersioned *const *
 		extent ex;
 
 		if (!t) continue;
-		if (same_tensor(t, dst)) { if (!gqa_in_place(p, params, inputs, slot, dst)) return NULL; continue; }
+		if (same_tensor(t, dst)) { if (!gqa_in_place(p, params, inputs, slot, dst)) DV_NO("an input is the destination"); continue; }
 		tensor_extent(t, &ex);
-		if (ex.lo < dx.hi && dx.lo < ex.hi && !gqa_in_place(p, params, inputs, slot, dst)) return NULL;
+		if (ex.lo < dx.hi && dx.lo < ex.hi && !gqa_in_place(p, params, inputs, slot, dst)) DV_NO("overlaps an input");
 	}
 	if (!bo_check(bo_api->CreateTensorWithDataAsOrtValue(mi, data_of(dst), (size_t)count * bo_dt_size(st->dtype), dst->dl_tensor.shape, (size_t)dst->dl_tensor.ndim, (ONNXTensorElementDataType)ot, &v))) return NULL;
 	return v;
@@ -648,6 +649,7 @@ static uint64_t graph_sig(oplan *pl, seg *s, const DLManagedTensorVersioned *con
 	const sk_program *p = pl->prog;
 	uint64_t h = 1469598103934665603ULL;
 
+	if (!s->graph && getenv("SKEIN_ONNXRUNTIME_DEBUG")) fprintf(stderr, "cuda graph: the session was made without it\n");
 	if (!s->graph || !dst || s->m.nchk) { if (s->graph && getenv("SKEIN_ONNXRUNTIME_DEBUG")) fprintf(stderr, "cuda graph: not eligible (%s%s)\n", dst ? "" : "no destinations", s->m.nchk ? "extra check outputs" : ""); return 0; }
 	for (uint32_t j = 0; j < s->m.nin; j++) {
 		const sk_step *st = &p->steps[s->m.in_slot[j]];
@@ -662,13 +664,13 @@ static uint64_t graph_sig(oplan *pl, seg *s, const DLManagedTensorVersioned *con
 			h ^= w[0]; h *= 1099511628211ULL; h ^= w[1]; h *= 1099511628211ULL; h ^= (uint64_t)st->dtype; h *= 1099511628211ULL;
 			continue;
 		}
-		if (st->kind != SK_STEP_INPUT || !hash_tensor(inputs[st->index], &h)) return 0;
+		if (st->kind != SK_STEP_INPUT || !hash_tensor(inputs[st->index], &h)) { if (getenv("SKEIN_ONNXRUNTIME_DEBUG")) fprintf(stderr, "cuda graph: not eligible (input %u is %s)\n", j, st->kind != SK_STEP_INPUT ? "not an input" : "in host memory"); return 0; }
 	}
 	for (uint32_t k = 0; k < s->m.nout; k++) {
 		const DLManagedTensorVersioned *t = NULL;
 
 		for (uint32_t j = 0; j < p->noutputs; j++) if (p->outputs[j] == s->m.out_slot[k] && dst[j]) { t = dst[j]; break; }
-		if (!hash_tensor(t, &h)) return 0;
+		if (!hash_tensor(t, &h)) { if (getenv("SKEIN_ONNXRUNTIME_DEBUG")) fprintf(stderr, "cuda graph: not eligible (output %u has %s)\n", k, t ? "a destination in host memory" : "no destination"); return 0; }
 	}
 	return h | 1;
 }
@@ -721,7 +723,7 @@ static bool run_bound(oplan *pl, seg *s, const char **in_names, const OrtValue *
 	if (s->graph) {
 		bool all_direct = sig && direct && nall == s->m.nout;
 
-		for (uint32_t k = 0; all_direct && k < s->m.nout; k++) if (!direct[k]) all_direct = false;
+		for (uint32_t k = 0; all_direct && k < s->m.nout; k++) if (!direct[k]) { all_direct = false; if (getenv("SKEIN_ONNXRUNTIME_DEBUG")) fprintf(stderr, "cuda graph: not captured (output %u is not bound to its destination)\n", k); }
 		if (all_direct && s->ngc < 8) {
 			if (!(ro = run_options_graph((int)s->ngc + 1))) goto done;
 			newro = true;
