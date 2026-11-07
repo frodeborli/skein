@@ -340,7 +340,8 @@ struct Tr {
 	}
 
 	std::map<ggml_tensor *, ggml_tensor *> as_f32;   /* one Float32 copy of a value, whatever reads it */
-	std::map<ggml_tensor *, ggml_tensor *> signed_sin;   /* rope: [-sin first half, sin second half] of a table, once for every layer that reads it */
+	std::map<std::pair<ggml_tensor *, bool>, ggml_tensor *> signed_sin;   /* rope: the sin table with the signs of rot(x) ([-sin1, sin2], or -sin on the first of
+	                                                                         * each pair), once for every layer that reads it */
 	std::map<ggml_tensor *, int32_t> param_of;
 	std::set<ggml_tensor *> heads_t;   /* results in LAYOUT_HEADS_T */   /* the weights (Float16, BFloat16): their step */
 	ggml_tensor *f32(ggml_tensor *t)
@@ -465,7 +466,8 @@ ggml_tensor *permute(Tr &tr, ggml_tensor *x, int nd, const int64_t *axes)
 	int ax[4] = { 0, 1, 2, 3 };
 	/* result (ours) axis i = source axis axes[i]; in ggml: result dim (nd-1-i) = source dim (nd-1-axes[i]); ggml_permute(a, p0..p3): source dim j goes to result dim p_j */
 	for (int i = 0; i < nd; i++) ax[nd - 1 - axes[i]] = nd - 1 - i;
-	return ggml_cont(tr.g, ggml_permute(tr.g, x, ax[0], ax[1], ax[2], ax[3]));
+	ggml_tensor *r = ggml_permute(tr.g, x, ax[0], ax[1], ax[2], ax[3]);
+	return ggml_is_contiguous(r) ? r : ggml_cont(tr.g, r);   /* (the inverse of a permuted view: that memory as it is) */
 }
 
 /* argmax as skein_std writes it (the first index of the largest): cast(-max(-where(equal(x, max(x, a)), iota, n), a)) over the last axis. ggml_argmax
@@ -925,6 +927,45 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		return true;
 	}
 	case SKOP_ROPE: {   /* x * cos + rot(x) * sin over the first rotary_dim features, in the dtype of the tables (Float32) */
+		{   /* the whole feature axis: x cos + roll(x) s, s the sin table with rot's signs (the same products, a sign moved; one roll instead of copies and a
+		     * concat). rope(permute_dims(X, [0, 2, 1, 3])) whose result only the inverse permutation reads (the heads of a model): computed in X's layout,
+		     * the tables broadcast over the heads, so neither permutation copies */
+			int64_t rd0 = attr_i(s, "rotary_dim", 0);
+			bool il = attr_i(s, "interleaved", 0) != 0;
+			const sk_step &ps = p->steps[s.operands[0]];
+			auto swap12 = [](const sk_step &t) { return t.kind == SK_STEP_OP && t.op == SKOP_PERMUTE_DIMS && t.ndim == 4 && t.iv[0] == 0 && t.iv[1] == 2 && t.iv[2] == 1 && t.iv[3] == 3; };
+			bool perm = swap12(ps) && uses[s.operands[0]] == 1 && uses[i] == 1;
+			if (perm) {
+				bool back = false;
+				for (uint32_t j = i + 1; j < p->nsteps && !back; j++) for (uint32_t k = 0; k < p->steps[j].noperands; k++) if (p->steps[j].operands[k] == (int32_t)i) back = swap12(p->steps[j]);
+				perm = back;
+			}
+			ggml_tensor *X = f32(cont(perm ? v[ps.operands[0]].t : O(0).t)), *cs = f32(cont(O(1).t)), *sn = f32(cont(O(2).t));
+			int64_t D = X->ne[0];
+			bool tables = cs->ne[0] == D && sn->ne[0] == D && ggml_are_same_shape(cs, sn) && (!perm || (X->ne[3] == 1 && cs->ne[1] == X->ne[2] && cs->ne[2] == 1 && cs->ne[3] == 1));
+			if ((rd0 == 0 || rd0 == D) && D % 2 == 0 && tables) {
+				ggml_tensor *&ss = signed_sin[{ sn, il }];
+				if (!ss) {
+					if (il) {
+						ggml_tensor *sp = ggml_reshape_4d(g, sn, 2, D / 2, sn->ne[1], sn->ne[2] * sn->ne[3]);
+						auto col = [&](int c) { return ggml_cont(g, ggml_view_4d(g, sp, 1, sp->ne[1], sp->ne[2], sp->ne[3], sp->nb[1], sp->nb[2], sp->nb[3], (size_t)c * sp->nb[0])); };
+						ss = ggml_reshape_4d(g, ggml_concat(g, ggml_neg(g, col(0)), col(1), 0), D, sn->ne[1], sn->ne[2], sn->ne[3]);
+					} else {
+						auto half = [&](int64_t from) { return ggml_cont(g, ggml_view_4d(g, sn, D / 2, sn->ne[1], sn->ne[2], sn->ne[3], sn->nb[1], sn->nb[2], sn->nb[3], (size_t)from * sn->nb[0])); };
+						ss = ggml_concat(g, ggml_neg(g, half(0)), half(D / 2), 0);
+					}
+				}
+				ggml_tensor *rolled = il ? ggml_roll(g, ggml_reshape_4d(g, X, 2, D / 2, X->ne[1], X->ne[2] * X->ne[3]), 1, 0, 0, 0) : ggml_roll(g, X, (int)(D / 2), 0, 0, 0);
+				if (runs(rolled)) {
+					if (il) rolled = ggml_reshape_4d(g, rolled, D, X->ne[1], X->ne[2], X->ne[3]);
+					ggml_tensor *c2 = perm ? ggml_reshape_4d(g, cs, D, 1, cs->ne[1], 1) : cs, *s2 = perm ? ggml_reshape_4d(g, ss, D, 1, ss->ne[1], 1) : ss;
+					int dt = st(0).dtype;
+					ggml_tensor *r = as_dt(ggml_add(g, ggml_mul(g, X, c2), ggml_mul(g, rolled, s2)), dt);
+					v[i] = { perm ? ggml_permute(g, r, 0, 2, 1, 3) : r, dt };
+					return true;
+				}
+			}
+		}
 		ggml_tensor *x = f32(cont(O(0).t)), *cs = f32(cont(O(1).t)), *sn = f32(cont(O(2).t));
 		int64_t D = x->ne[0], rd = attr_i(s, "rotary_dim", 0);
 		if (!rd) rd = D;
@@ -935,12 +976,6 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		if (attr_i(s, "interleaved", 0)) {   /* pairs (x0, x1) ...: [-x1, x0 ...] */
 			ggml_tensor *xp = ggml_reshape_4d(g, xr, 2, rd / 2, xr->ne[1], xr->ne[2] * xr->ne[3]);
 			rot = ggml_reshape_4d(g, ggml_concat(g, ggml_neg(g, cols(xp, 1, 1)), cols(xp, 0, 1), 0), rd, xr->ne[1], xr->ne[2], xr->ne[3]);
-		} else if (rd == D && D % 2 == 0 && sn->ne[0] == D) {   /* rot(x) sin = roll(x, D/2) [-sin1, sin2]: the same products (a sign moved), one kernel instead of a concat of copies */
-			ggml_tensor *&ss = signed_sin[sn];
-			if (!ss) ss = ggml_concat(g, ggml_neg(g, cols(sn, 0, D / 2)), cols(sn, D / 2, D / 2), 0);
-			ggml_tensor *rolled = runs(ggml_roll(g, xr, (int)(D / 2), 0, 0, 0));
-			if (rolled) { v[i] = { as_dt(ggml_add(g, ggml_mul(g, xr, cs), ggml_mul(g, rolled, ss)), st(0).dtype), st(0).dtype }; return true; }
-			rot = ggml_concat(g, ggml_neg(g, cols(xr, rd / 2, rd - rd / 2)), cols(xr, 0, rd / 2), 0);
 		} else rot = ggml_concat(g, ggml_neg(g, cols(xr, rd / 2, rd - rd / 2)), cols(xr, 0, rd / 2), 0);
 		ggml_tensor *r = ggml_add(g, ggml_mul(g, xr, cs), ggml_mul(g, rot, sn));
 		int dt = st(0).dtype;
@@ -984,9 +1019,16 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			return t;
 		};
 		ggml_tensor *rows = aux_of(AUX_ROWS, 0);
-		ggml_tensor *k4 = ggml_reshape_4d(g, cont(O(1).t), D, Hk, T, B), *v4 = ggml_reshape_4d(g, cont(O(2).t), D, Hk, T, B);
-		k4 = ggml_cont(g, ggml_permute(g, k4, 0, 2, 1, 3));   /* [D, T, Hk, B] */
-		v4 = ggml_cont(g, ggml_permute(g, v4, 0, 2, 1, 3));
+		/* a Float32 key or value cast to a Float16 cache, read by nothing else: set_rows converts it (the same rounding, to nearest even), no copy */
+		auto kv = [&](int j) -> ggml_tensor * {
+			const sk_step &c = p->steps[s.operands[j]];
+			if (c.kind == SK_STEP_OP && c.op == SKOP_CAST && c.dtype == SK_FLOAT16 && uses[s.operands[j]] == 1 && p->steps[c.operands[0]].dtype == SK_FLOAT32
+				&& st(j + 2).dtype == SK_FLOAT16 && v[c.operands[0]].t && v[c.operands[0]].t->type == GGML_TYPE_F32) return v[c.operands[0]].t;
+			return O(j).t;
+		};
+		ggml_tensor *k4 = ggml_reshape_4d(g, cont(kv(1)), D, Hk, T, B), *v4 = ggml_reshape_4d(g, cont(kv(2)), D, Hk, T, B);
+		k4 = ggml_permute(g, k4, 0, 2, 1, 3);   /* [D, T, Hk, B]: set_rows reads it through its strides */
+		v4 = ggml_permute(g, v4, 0, 2, 1, 3);
 		auto rows_src = [&](ggml_tensor *x, ggml_tensor *cache) { return x->type == cache->type || x->type == GGML_TYPE_F32 ? x : f32(x); };   /* (Float16 into a Float16 cache as it is: the same values) */
 		ggml_tensor *kc = runs(ggml_set_rows(g, O(3).t, rows_src(k4, O(3).t), rows)), *vc = runs(ggml_set_rows(g, O(4).t, rows_src(v4, O(4).t), rows));
 		if (!kc) kc = ggml_set_rows(g, O(3).t, f32(k4), rows);
@@ -994,7 +1036,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		/* the mask: key m visible to the query at p + i when m <= p + i (and p + i - m < window with one; Float16, rows padded as the kernels want) */
 		int64_t pad = T;   /* no padding of the rows in this ggml */
 		ggml_tensor *mask = aux_of(AUX_MASK, pad);
-		ggml_tensor *q = ggml_cont(g, ggml_permute(g, ggml_reshape_4d(g, cont(O(0).t), D, H, T, B), 0, 2, 1, 3));   /* [D, T, H, B] */
+		ggml_tensor *q = ggml_permute(g, ggml_reshape_4d(g, cont(O(0).t), D, H, T, B), 0, 2, 1, 3);   /* [D, T, H, B]: flash attention reads q through its strides */
 		ggml_tensor *o = ggml_flash_attn_ext(g, as_dt(q, SK_FLOAT32), kc, vc, mask, (float)attr_f(s, "scale", 1.0 / std::sqrt((double)D)), 0.0f, 0.0f);
 		ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
 		/* o: [D, H, T, B], the layout of [B, T, H * D] */
@@ -1136,7 +1178,7 @@ bool translate(Plan *pl, const sk_program *p, bool check, char *why, size_t whyl
 	static bool tm = getenv("SKEIN_GGML_TRACE") != nullptr;   /* stderr: the nodes per operation of each large plan, the time of each run */
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		bool ok = tr.step(i);
-		if (tm && !check && p->nsteps > 1000) {
+		if (tm && !check && p->nsteps > 300) {
 			ggml_tensor *t = last_seen ? ggml_get_next_tensor(tr.g, last_seen) : ggml_get_first_tensor(tr.g);
 			for (; t; t = ggml_get_next_tensor(tr.g, t)) { made_by[t] = i; last_seen = t; }
 		}
