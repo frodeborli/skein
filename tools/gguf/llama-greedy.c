@@ -8,16 +8,18 @@ int main(int argc, char **argv)
 {
 	llama_backend_init();
 	struct llama_model_params mp = llama_model_default_params();
-	mp.n_gpu_layers = 0;
+	mp.n_gpu_layers = getenv("NGL") ? atoi(getenv("NGL")) : 0;   /* NGL=99: on the GPU (a control: llama.cpp against itself) */
 	struct llama_model *m = llama_model_load_from_file(argv[1], mp);
 	if (!m) return 1;
 	const struct llama_vocab *v = llama_model_get_vocab(m);
-	int n = atoi(argv[2]);
+	int n = atoi(argv[2]), cap = (int)strlen(argv[3]) + 16;
+	llama_token *toks = malloc(sizeof *toks * cap);
+	int nt = llama_tokenize(v, argv[3], (int)strlen(argv[3]), toks, cap, false, true);
+	if (nt < 1) return 1;
 	struct llama_context_params cp = llama_context_default_params();
-	cp.n_ctx = 512; cp.n_batch = 512; cp.no_perf = true;
+	cp.n_ctx = nt + n < 512 ? 512 : nt + n; cp.n_batch = cp.n_ubatch = nt < 512 ? 512 : nt; cp.no_perf = true;   /* the context the prompt and the tokens need, the prompt one batch */
 	struct llama_context *c = llama_init_from_model(m, cp);
-	llama_token toks[512];
-	int nt = llama_tokenize(v, argv[3], (int)strlen(argv[3]), toks, 512, false, true);
+	if (!c) return 1;
 	printf("{\"prompt\":[");
 	for (int i = 0; i < nt; i++) printf("%s%d", i ? "," : "", toks[i]);
 	printf("],\"ids\":[");

@@ -12,9 +12,7 @@ use function Skein\{rope, argmax, attention_kv, cast, gelu, iota, permute_dims, 
  * Face names (model.layers.N.{input_layernorm, self_attn.{q,k,v,o}_proj, self_attn.{q,k}_norm, post_attention_layernorm,
  * pre_feedforward_layernorm, mlp.{gate,up,down}_proj, post_feedforward_layernorm}). Gemma's norms scale by (1 + w); a GGUF file holds w + 1
  * already (config norm_offset false).
- *
- * The sliding window is not applied: up to `sliding_window` positions (512 for Gemma 3) a local layer sees what a global one sees, and the
- * contexts beyond that need the window in attention_kv (feature ledger).
+ * A local layer's token at p sees the keys p - `sliding_window` + 1 .. p (attention_kv's window; 512 for Gemma 3), a global one all.
  */
 class Gemma3 extends CausalLM
 {
@@ -50,9 +48,6 @@ class Gemma3 extends CausalLM
     private function build(int $maxLen, int $t, bool $embedInGraph, bool $head, int $sampleK = 0): Graph
     {
         $window = (int)$this->cfg('sliding_window', 0);
-        if ($window > 0 && $maxLen > $window) {
-            throw new \LengthException("Gemma 3's local layers see the last $window positions only, and this builder does not apply that window yet: a context of at most $window, not $maxLen");
-        }
         $eps = (float)$this->cfg('rms_norm_eps', 1e-6);
         $off = (bool)$this->cfg('norm_offset', true);
         $h = (int)$this->cfg('num_attention_heads');
@@ -79,7 +74,8 @@ class Gemma3 extends CausalLM
         $out = [];
         for ($l = 0; $l < (int)$this->cfg('num_hidden_layers'); $l++) {
             $p = "layers.$l.";
-            [$cos, $sin] = $tables[($l + 1) % $pattern === 0 ? 'global' : 'local'];
+            $global = ($l + 1) % $pattern === 0;
+            [$cos, $sin] = $tables[$global ? 'global' : 'local'];
             $n = $norm($x, $p . 'input_layernorm.weight');
             $q = rms_norm(reshape($this->linear($n, $p . 'self_attn.q_proj'), [1, $t, $h, $d]), $this->w($p . 'self_attn.q_norm.weight'), $eps, $off);
             $k = rms_norm(reshape($this->linear($n, $p . 'self_attn.k_proj'), [1, $t, $hk, $d]), $this->w($p . 'self_attn.k_norm.weight'), $eps, $off);
@@ -87,7 +83,7 @@ class Gemma3 extends CausalLM
             $q = reshape(permute_dims(rope(permute_dims($q, [0, 2, 1, 3]), $cos, $sin), [0, 2, 1, 3]), [1, $t, $h * $d]);
             $k = reshape(permute_dims(rope(permute_dims($k, [0, 2, 1, 3]), $cos, $sin), [0, 2, 1, 3]), [1, $t, $hk * $d]);
             [$a, $out["out.k.$l"], $out["out.v.$l"]] = attention_kv($q, $k, $v, $state["k.$l"], $state["v.$l"], $position, $h, $hk,
-                (float)$this->cfg('query_pre_attn_scalar', $d) ** -0.5);
+                (float)$this->cfg('query_pre_attn_scalar', $d) ** -0.5, $global ? 0 : $window);
             $x = $x + $norm($this->linear($a, $p . 'self_attn.o_proj'), $p . 'post_attention_layernorm.weight');
             $n = $norm($x, $p . 'pre_feedforward_layernorm.weight');
             $m = $this->linear(gelu($this->linear($n, $p . 'mlp.gate_proj'), true) * $this->linear($n, $p . 'mlp.up_proj'), $p . 'mlp.down_proj');
