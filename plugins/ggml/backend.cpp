@@ -259,6 +259,8 @@ struct Weight { ggml_tensor *t; };
 
 struct Plan {
 	int dev = -1;
+	bool allocated = false;                 /* the graph's memory as the last run allocated it */
+	std::vector<ggml_tensor *> last_bound;  /* the tensors that run bound to memory of their own */
 	ggml_backend_t be = nullptr;
 	const sk_program *p = nullptr;
 	ggml_context *wctx = nullptr, *ictx = nullptr, *gctx = nullptr;
@@ -859,20 +861,23 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		int64_t B = qs.dims[0], T = qs.dims[1], H = attr_i(s, "heads", 1), Hk = attr_i(s, "kv_heads", 1), D = qs.dims[2] / H, MAX = cs.dims[2];
 		int dt = qs.dtype;
 		/* the new keys and values written at rows pos .. pos + T - 1 of the caches (the cache leaves are bound to the output memory) */
-		ggml_tensor *rows = ggml_new_tensor_1d(in, GGML_TYPE_I64, T);
-		ggml_set_input(rows);
-		Aux a; a.kind = AUX_ROWS; a.pos_step = s.operands[5]; a.t = rows; a.T = T; a.MAX = MAX;
-		pl->aux.push_back(a);
+		/* (one rows tensor and one mask per position and shape: every layer of the plan shares them, one upload each per run) */
+		auto aux_of = [&](int kind, int64_t pad) -> ggml_tensor * {
+			for (Aux &x : pl->aux) if (x.kind == kind && x.pos_step == s.operands[5] && x.T == T && x.MAX == MAX && x.pad == pad) return x.t;
+			ggml_tensor *t = kind == AUX_ROWS ? ggml_new_tensor_1d(in, GGML_TYPE_I64, T) : ggml_new_tensor_2d(in, GGML_TYPE_F16, MAX, pad);
+			ggml_set_input(t);
+			Aux a; a.kind = kind; a.pos_step = s.operands[5]; a.t = t; a.T = T; a.MAX = MAX; a.pad = pad;
+			pl->aux.push_back(a);
+			return t;
+		};
+		ggml_tensor *rows = aux_of(AUX_ROWS, 0);
 		ggml_tensor *k4 = ggml_reshape_4d(g, cont(O(1).t), D, Hk, T, B), *v4 = ggml_reshape_4d(g, cont(O(2).t), D, Hk, T, B);
 		k4 = ggml_cont(g, ggml_permute(g, k4, 0, 2, 1, 3));   /* [D, T, Hk, B] */
 		v4 = ggml_cont(g, ggml_permute(g, v4, 0, 2, 1, 3));
 		ggml_tensor *kc = ggml_set_rows(g, O(3).t, f32(k4), rows), *vc = ggml_set_rows(g, O(4).t, f32(v4), rows);
 		/* the mask: key m visible to the query at p + i when m <= p + i (Float16, rows padded as the kernels want) */
 		int64_t pad = T;   /* no padding of the rows in this ggml */
-		ggml_tensor *mask = ggml_new_tensor_2d(in, GGML_TYPE_F16, MAX, pad);
-		ggml_set_input(mask);
-		Aux m; m.kind = AUX_MASK; m.pos_step = s.operands[5]; m.t = mask; m.T = T; m.MAX = MAX; m.pad = pad;
-		pl->aux.push_back(m);
+		ggml_tensor *mask = aux_of(AUX_MASK, pad);
 		ggml_tensor *q = ggml_cont(g, ggml_permute(g, ggml_reshape_4d(g, cont(O(0).t), D, H, T, B), 0, 2, 1, 3));   /* [D, T, H, B] */
 		ggml_tensor *o = ggml_flash_attn_ext(g, as_dt(q, SK_FLOAT32), kc, vc, mask, (float)attr_f(s, "scale", 1.0 / std::sqrt((double)D)), 0.0f, 0.0f);
 		ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
@@ -1136,6 +1141,7 @@ void export_graph(ggml_cgraph *gf, const char *path)
 sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
 {
 	auto tr0 = std::chrono::steady_clock::now();
+	timespec cpu0; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu0);
 	std::lock_guard<std::mutex> g(pl->run_mu);
 	const sk_program *p = pl->p;
 	std::vector<DLManagedTensorVersioned *> made(p->noutputs, nullptr);
@@ -1195,9 +1201,10 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		scalar_into(pl->scalars[k].second, scalars[pl->scalars[k].first], step >= 0 ? p->steps[step].dtype : -1);
 	}
 	/* positions and masks of attention_kv */
+	std::map<int32_t, int64_t> posv;   /* each position read once (from the device it may be on) */
 	for (Aux &a : pl->aux) {
-		int64_t pos = 0;
-		for (InSpec &is : pl->ins) if (is.step == a.pos_step) pos = read_i64(inputs[is.index]);
+		if (!posv.count(a.pos_step)) for (InSpec &is : pl->ins) if (is.step == a.pos_step) posv[a.pos_step] = read_i64(inputs[is.index]);
+		int64_t pos = posv[a.pos_step];
 		if (a.kind == AUX_ROWS) {
 			std::vector<int64_t> r((size_t)a.T);
 			for (int64_t k = 0; k < a.T; k++) r[k] = pos + k;
@@ -1230,11 +1237,19 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		}
 	}
 	auto tr1 = std::chrono::steady_clock::now();
-	if (!ggml_gallocr_alloc_graph(pl->galloc, pl->gf)) {
+	/* the allocation of the graph's own memory stays from run to run while the same tensors are bound to memory of their own (an allocation walks
+	 * every node: about 0.1 ms a run for a few thousand) */
+	std::vector<ggml_tensor *> bound;
+	for (auto &r : restore) bound.push_back(r.first);
+	bool same = pl->allocated && bound == pl->last_bound;
+	pl->last_bound = bound;
+	pl->allocated = false;
+	if (!same && !ggml_gallocr_alloc_graph(pl->galloc, pl->gf)) {
 		for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 		for (auto *m : made) if (m) m->deleter(m);
 		return fail(SK_E_DEVICE, "ggml: the graph's memory");
 	}
+	pl->allocated = true;
 	static bool tm = getenv("SKEIN_GGML_TRACE") != nullptr;   /* stderr: the nodes per operation of each large plan, the time of each run */
 	if (tm) for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {
 		ggml_tensor *t = ggml_graph_node(pl->gf, k);
@@ -1294,7 +1309,11 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	}
 	for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 	for (auto *m : made) if (m) m->deleter(m);
-	if (tm) fprintf(stderr, "ggml run: results %.3f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr2).count());
+	if (tm) {
+		timespec cpu1; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu1);
+		fprintf(stderr, "ggml run: results %.3f ms; the run %.3f ms, of it CPU %.3f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr2).count(),
+			std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count(), (cpu1.tv_sec - cpu0.tv_sec) * 1e3 + (cpu1.tv_nsec - cpu0.tv_nsec) * 1e-6);
+	}
 	return st;
 }
 
