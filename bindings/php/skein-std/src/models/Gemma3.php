@@ -49,6 +49,10 @@ class Gemma3 extends CausalLM
 
     private function build(int $maxLen, int $t, bool $embedInGraph, bool $head, int $sampleK = 0): Graph
     {
+        $window = (int)$this->cfg('sliding_window', 0);
+        if ($window > 0 && $maxLen > $window) {
+            throw new \LengthException("Gemma 3's local layers see the last $window positions only, and this builder does not apply that window yet: a context of at most $window, not $maxLen");
+        }
         $eps = (float)$this->cfg('rms_norm_eps', 1e-6);
         $off = (bool)$this->cfg('norm_offset', true);
         $h = (int)$this->cfg('num_attention_heads');
