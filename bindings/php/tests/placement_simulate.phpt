@@ -49,6 +49,9 @@ $wb = Buffer::fromString(str_repeat("\0", 1024 * 1024 * 2))->view(DType::BFloat1
 $xb = new Input('xb', DType::Float16, [1, 1024]);
 $pb = (new Graph(['y' => matmul($xb, Skein\cast($wb, DType::Float16))]))->withBackend('auto', ['devices' => ['cuda24'], 'simulate' => $sim])->placement();
 echo 'cast weights: ', $pb['stages'][0]['weights'] / 2**20, ' MB, activations under 1 MB: ', var_export($pb['stages'][0]['activations'] < 2**20, true), "\n";
+// the faster device gets as many layers as it holds, the other the rest (the chain of the cheapest blocks put more there than it holds:
+// the search moves only what does not fit)
+foreach (['36M', '44M'] as $cap) echo "fast card capped at $cap: ", plan($g, ['cuda24' => $cap, 'vk8' => '40M'], $sim), "\n";
 ?>
 --EXPECT--
 onnxruntime:cuda24(12)
@@ -62,3 +65,5 @@ cuda24: ops, weights 16 MB, needs 16 MB, has 20 MB, fits
 vk8: ops, weights 32 MB, needs 32 MB, has 16 MB, does not fit
 int4 weights: 1024 KB
 cast weights: 2 MB, activations under 1 MB: true
+fast card capped at 36M: onnxruntime:cuda24(8) > iree:vk8(4)
+fast card capped at 44M: onnxruntime:cuda24(10) > iree:vk8(2)

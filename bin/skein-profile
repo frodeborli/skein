@@ -81,6 +81,27 @@ function timeit(callable $f, int $warm, int $reps): ?float
     return $ts[intdiv(count($ts), 2)];
 }
 
+/** n decoder-shaped blocks on an input 'h' [1, 256] Float16 (weights 2^-8: the values stay near 1), and the number of skein operations in them */
+function decoder_blocks(int $n): array
+{
+    $h = new Input('h', DType::Float16, [1, 256]);
+    $w = fn(int $a, int $b) => Skein\permute_dims(Buffer::fromString(str_repeat("\x00\x1c", $a * $b), false)->view(DType::Float16, [$a, $b]), [1, 0]);
+    $wn = Buffer::fromString(str_repeat(pack('g', 1.0), 256), false)->view(DType::Float32, [256]);
+    for ($i = 0; $i < $n; $i++) {
+        $x = Skein\rms_norm($h, $wn, 1e-6);
+        $h = $h + matmul(Skein\silu(matmul($x, $w(512, 256))) * matmul($x, $w(512, 256)), $w(256, 512));
+    }
+    $seen = new SplObjectStorage(); $ops = 0; $stack = [$h];
+    while ($stack) {
+        $e = array_pop($stack);
+        if (!$e instanceof Skein\Expression || $seen->contains($e)) continue;
+        $seen->attach($e);
+        $ops++;
+        foreach ($e->inputs as $i) $stack[] = $i;
+    }
+    return [$h, $ops];
+}
+
 function measure(array $t, bool $thorough): array
 {
     $dev = $t['device'];
@@ -107,14 +128,15 @@ function measure(array $t, bool $thorough): array
     $xs = $put(filled(DType::Float32, [1]));
     $t1 = timeit(fn() => $one->compute(['x' => $xs]), 3, $reps * 3);
     $r['run_overhead_us'] = $t1 === null ? null : round($t1 * 1e6, 1);
-    $q = new Input('q', DType::Float32, [16, 16]);
-    $w = filled(DType::Float32, [16, 16]);
-    $h1 = matmul($q, $w) * 0.5; $h32 = $q; for ($i = 0; $i < 32; $i++) $h32 = matmul($h32, $w) * 0.5;
-    $c1 = $backend(new Graph(['y' => $h1])); $c32 = $backend(new Graph(['y' => $h32]));
-    $qs = $put(filled(DType::Float32, [16, 16]));
-    $tc1 = timeit(fn() => $c1->compute(['q' => $qs]), 3, $reps * 3);
-    $tc32 = timeit(fn() => $c32->compute(['q' => $qs]), 3, $reps * 3);
-    $r['op_latency_us'] = $tc1 === null || $tc32 === null ? null : round(max(0.05, ($tc32 - $tc1) / 31 * 1e6 / 2), 2);   // a matmul and a multiply
+    // per operation: blocks shaped like a decoder layer's (Float16, a norm, three products, silu * x, a residual add), 1 and 8 of them: the
+    // difference per skein operation, which counts what a backend makes of one (its kernels, the casts it adds) and what that costs it
+    [$blocks1, $ops1] = decoder_blocks(1);
+    [$blocks8, $ops8] = decoder_blocks(8);
+    $c1 = $backend(new Graph(['y' => $blocks1])); $c8 = $backend(new Graph(['y' => $blocks8]));
+    $qs = $put(Skein\cast(filled(DType::Float32, [1, 256]), DType::Float16)->compute());
+    $tc1 = timeit(fn() => $c1->compute(['h' => $qs]), 3, $reps * 3);
+    $tc8 = timeit(fn() => $c8->compute(['h' => $qs]), 3, $reps * 3);
+    $r['op_latency_us'] = $tc1 === null || $tc8 === null ? null : round(max(0.05, ($tc8 - $tc1) / ($ops8 - $ops1) * 1e6), 2);
 
     // onnxruntime on CUDA replays captured graphs when asked (cuda_graph: a placement's stage_options): the same two measurements that way,
     // with the inputs and results in device memory (what a replay needs)
@@ -123,12 +145,12 @@ function measure(array $t, bool $thorough): array
         $y1 = $put(filled(DType::Float32, [1]));
         $g1 = $gb(new Graph(['y' => $x + 1.0]));
         $tg1 = timeit(fn() => $g1->computeInto(['y' => $y1], ['x' => $xs]), 3, $reps * 3);
-        $yc = $put(filled(DType::Float32, [16, 16]));
-        $gc1 = $gb(new Graph(['y' => $h1])); $gc32 = $gb(new Graph(['y' => $h32]));
-        $tgc1 = timeit(fn() => $gc1->computeInto(['y' => $yc], ['q' => $qs]), 3, $reps * 3);
-        $tgc32 = timeit(fn() => $gc32->computeInto(['y' => $yc], ['q' => $qs]), 3, $reps * 3);
+        $yc = $put(Skein\cast(filled(DType::Float32, [1, 256]), DType::Float16)->compute());
+        $gc1 = $gb(new Graph(['y' => $blocks1])); $gc8 = $gb(new Graph(['y' => $blocks8]));
+        $tgc1 = timeit(fn() => $gc1->computeInto(['y' => $yc], ['h' => $qs]), 3, $reps * 3);
+        $tgc8 = timeit(fn() => $gc8->computeInto(['y' => $yc], ['h' => $qs]), 3, $reps * 3);
         if ($tg1 !== null) $r['run_overhead_graph_us'] = round($tg1 * 1e6, 1);
-        if ($tgc1 !== null && $tgc32 !== null) $r['op_latency_graph_us'] = round(max(0.05, ($tgc32 - $tgc1) / 31 * 1e6 / 2), 2);
+        if ($tgc1 !== null && $tgc8 !== null) $r['op_latency_graph_us'] = round(max(0.05, ($tgc8 - $tgc1) / ($ops8 - $ops1) * 1e6), 2);
     }
 
     // memory bandwidth: y = x + 1 over a large vector (reads and writes it); the difference of two sizes removes the cost of a run

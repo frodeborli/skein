@@ -417,7 +417,7 @@ static bool block_allowed(const dpc *x, int d, uint32_t i, uint32_t j)
 }
 
 /* the cheapest chain of blocks; usable: the memory each device may use in this attempt. monotone: a device appears at most once, in the order listed */
-static bool run_dp(const dpc *x, bool monotone, const uint64_t *usable, blk *out, uint32_t *nout, double *cost_out)
+static bool run_dp(const dpc *x, bool monotone, const uint64_t *usable, const double *weight, blk *out, uint32_t *nout, double *cost_out)
 {
 	size_t M = x->M, D = (size_t)x->nd + 1;
 	double *f = emalloc(M * D * sizeof(double));
@@ -437,7 +437,7 @@ static bool run_dp(const dpc *x, bool monotone, const uint64_t *usable, blk *out
 
 				if (!block_allowed(x, d, i, j)) continue;
 				if (d < (int)x->nd && mm + (x->xmem ? x->xmem[((size_t)d * M + i) * M + j] : 0) > usable[d]) continue;
-				bc = block_time(x, d, i, j);
+				bc = block_time(x, d, i, j) * (weight && d < (int)x->nd ? weight[d] : 1.0);
 				if (i == 0) {
 					if (bc < f[(size_t)j * D + d]) { f[(size_t)j * D + d] = bc; pi[(size_t)j * D + d] = -1; pd[(size_t)j * D + d] = -1; }
 					continue;
@@ -480,31 +480,129 @@ static bool run_dp(const dpc *x, bool monotone, const uint64_t *usable, blk *out
 /* the plan under the memory limits of the devices that share a physical device and of a device that holds several blocks: the chain is searched with the limits made smaller until it fits */
 typedef struct { uint64_t *usable; int *group; uint64_t *group_cap; uint32_t nd; int ngroups; } limits;
 
+/* does the chain fit the devices and the physical devices they share? bad[d]: device d holds more than it may */
+static bool chain_fits(const dpc *x, const limits *lim, const blk *out, uint32_t nout, bool *bad, bool debug, const char *what, int attempt)
+{
+	uint64_t used[32] = {0}, gused[32] = {0};
+	bool fits = true;
+
+	for (uint32_t k = 0; k < nout; k++) {
+		if (out[k].dev >= (int)lim->nd) continue;
+		uint64_t xm = x->xmem ? x->xmem[((size_t)out[k].dev * x->M + out[k].first) * x->M + out[k].last] : 0;
+		used[out[k].dev] += x->mem[(size_t)out[k].first * x->M + out[k].last] + xm;
+		gused[lim->group[out[k].dev]] += x->mem[(size_t)out[k].first * x->M + out[k].last] + xm;
+	}
+	for (uint32_t d = 0; d < lim->nd; d++) {
+		bad[d] = used[d] > lim->usable[d] || gused[lim->group[d]] > lim->group_cap[lim->group[d]];
+		if (bad[d]) fits = false;
+	}
+	if (debug) {
+		fprintf(stderr, "placement search %s %d: %u blocks;", what, attempt, nout);
+		for (uint32_t d = 0; d < lim->nd; d++) fprintf(stderr, " dev %u %.2f / %.2f GB", d, used[d] / 1e9, lim->usable[d] / 1e9);
+		fprintf(stderr, "%s\n", fits ? " fits" : "");
+	}
+	return fits;
+}
+
+static double chain_cost(const dpc *x, const blk *out, uint32_t nout);
+
+/* a chain that fits, made faster by moving the boundaries between its blocks (the weighted search moves whole regions of equal layers
+ * at once: this gives back to the faster device what still fits on it) */
+static void refine(const dpc *x, const limits *lim, blk *out, uint32_t nout)
+{
+	bool bad[33];
+	double cur = chain_cost(x, out, nout);
+	for (int round = 0; round < 64; round++) {
+		bool better = false;
+		for (uint32_t k = 0; k + 1 < nout; k++) {
+			uint32_t keep = out[k].last, best = keep;
+			for (uint32_t m = out[k].first + 1; m < out[k + 1].last; m++) {
+				if (m == keep) continue;
+				if (x->mem[(size_t)out[k].first * x->M + m] == UINT64_MAX || x->mem[(size_t)m * x->M + out[k + 1].last] == UINT64_MAX) continue;
+				if (!block_allowed(x, out[k].dev, out[k].first, m) || !block_allowed(x, out[k + 1].dev, m, out[k + 1].last)) continue;
+				out[k].last = m; out[k + 1].first = m;
+				double c = chain_cost(x, out, nout);
+				if (c < cur - 1e-12 && chain_fits(x, lim, out, nout, bad, false, "", 0)) { cur = c; best = m; better = true; }
+				out[k].last = keep; out[k + 1].first = keep;
+			}
+			out[k].last = best; out[k + 1].first = best;
+		}
+		if (!better) break;
+	}
+}
+
+/* the time of a chain (unweighted) */
+static double chain_cost(const dpc *x, const blk *out, uint32_t nout)
+{
+	double c = 0;
+	for (uint32_t k = 0; k < nout; k++) {
+		c += block_time(x, out[k].dev, out[k].first, out[k].last);
+		if (k) c += x->pen + hop_time(x, out[k - 1].dev, out[k].dev, x->c->cross_typ[x->cand[out[k].first]]);
+	}
+	return c;
+}
+
+/* the plan under the memory limits of the devices that share a physical device and of a device that holds several blocks. The chain of the
+ * cheapest blocks can put more on a fast device than it holds (each block fits, their sum does not): the time of the blocks on the devices
+ * that were over is weighted up, by the smallest factor (bisected) with which the chain fits, so the least work moves off them. If no factor
+ * does, the per-block limits of those devices are made smaller, as before */
 static bool search(const dpc *x, bool monotone, const limits *lim, blk *out, uint32_t *nout, double *cost)
 {
 	uint64_t *u = emalloc((lim->nd + 1) * sizeof(uint64_t));
-	bool ok = false;
+	double *w = emalloc((lim->nd + 1) * sizeof(double));
+	bool *bad = ecalloc(lim->nd + 1, sizeof(bool)), *over = ecalloc(lim->nd + 1, sizeof(bool));
+	blk *best = emalloc(256 * sizeof(blk));
+	uint32_t nbest = 0;
+	bool ok = false, dbg = getenv("SKEIN_PLACE_DEBUG") != NULL;
+	const char *what = monotone ? "monotone" : "free";
 
 	memcpy(u, lim->usable, lim->nd * sizeof(uint64_t));
-	for (int attempt = 0; attempt < 12; attempt++) {
-		uint64_t used[32] = {0}, gused[32] = {0};
-		bool bad_dev[32] = {0}, bad_grp[32] = {0}, any = false;
-
-		if (!run_dp(x, monotone, u, out, nout, cost)) break;
-		for (uint32_t k = 0; k < *nout; k++) {
-			if (out[k].dev >= (int)lim->nd) continue;
-			uint64_t xm = x->xmem ? x->xmem[((size_t)out[k].dev * x->M + out[k].first) * x->M + out[k].last] : 0;
-			used[out[k].dev] += x->mem[(size_t)out[k].first * x->M + out[k].last] + xm;
-			gused[lim->group[out[k].dev]] += x->mem[(size_t)out[k].first * x->M + out[k].last] + xm;
+	for (uint32_t d = 0; d < lim->nd; d++) w[d] = 1.0;
+	if (!run_dp(x, monotone, u, w, out, nout, cost)) goto done;
+	if (chain_fits(x, lim, out, *nout, over, dbg, what, 0)) { ok = true; goto done; }
+	{   /* f: the weight of the devices that were over. Below the factor they stay over, above it the work lands elsewhere (which may then be
+		 * over itself): bisected to where both sides fit */
+		double lo = 1.0, hi = 0;
+		bool found = false;
+		for (double f = 2.0; f <= 1e6 && hi == 0; f *= 2) {
+			for (uint32_t d = 0; d < lim->nd; d++) w[d] = over[d] ? f : 1.0;
+			if (!run_dp(x, monotone, u, w, out, nout, cost)) { lo = f; continue; }
+			bool fits = chain_fits(x, lim, out, *nout, bad, dbg, what, (int)f), still = false;
+			for (uint32_t d = 0; d < lim->nd; d++) if (over[d] && bad[d]) still = true;
+			if (fits) { found = true; memcpy(best, out, *nout * sizeof(blk)); nbest = *nout; }
+			if (still) lo = f; else hi = f;
 		}
-		for (uint32_t d = 0; d < lim->nd; d++) {
-			if (used[d] > lim->usable[d]) { bad_dev[d] = true; any = true; }
-			if (gused[lim->group[d]] > lim->group_cap[lim->group[d]]) { bad_grp[lim->group[d]] = true; any = true; }
+		for (int it = 0; it < 16 && hi > 0 && !found; it++) {
+			double mid = (lo + hi) / 2;
+			for (uint32_t d = 0; d < lim->nd; d++) w[d] = over[d] ? mid : 1.0;
+			if (!run_dp(x, monotone, u, w, out, nout, cost)) { lo = mid; continue; }
+			bool fits = chain_fits(x, lim, out, *nout, bad, dbg, what, (int)(mid * 1000)), still = false;
+			for (uint32_t d = 0; d < lim->nd; d++) if (over[d] && bad[d]) still = true;
+			if (fits) { found = true; memcpy(best, out, *nout * sizeof(blk)); nbest = *nout; break; }
+			if (still) lo = mid; else hi = mid;
 		}
-		if (!any) { ok = true; break; }
-		for (uint32_t d = 0; d < lim->nd; d++) if (bad_dev[d] || bad_grp[lim->group[d]]) u[d] = u[d] / 10 * 7;
+		if (found) refine(x, lim, best, nbest);
 	}
-	efree(u);
+	/* and the per-block limits of the devices that are over made smaller (that keeps several devices of one card in use where the weights move
+	 * all at once): the faster of the two plans */
+	{
+		bool shrunk = false;
+		for (uint32_t d = 0; d < lim->nd; d++) w[d] = 1.0;
+		memcpy(u, lim->usable, lim->nd * sizeof(uint64_t));
+		bool *ov = ecalloc(lim->nd + 1, sizeof(bool));
+		memcpy(ov, over, lim->nd * sizeof(bool));
+		for (int attempt = 1; attempt < 12; attempt++) {
+			for (uint32_t d = 0; d < lim->nd; d++) if (ov[d]) u[d] = u[d] / 10 * 7;
+			if (!run_dp(x, monotone, u, w, out, nout, cost)) break;
+			if (chain_fits(x, lim, out, *nout, ov, dbg, what, attempt)) { shrunk = true; break; }
+		}
+		efree(ov);
+		if (shrunk && (nbest == 0 || chain_cost(x, out, *nout) <= chain_cost(x, best, nbest))) ok = true;
+		else if (nbest) { memcpy(out, best, nbest * sizeof(blk)); *nout = nbest; ok = true; }
+	}
+done:
+	if (ok) *cost = chain_cost(x, out, *nout);
+	efree(u); efree(w); efree(bad); efree(over); efree(best);
 	return ok;
 }
 
@@ -808,7 +906,7 @@ bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 					double cs;
 
 					for (uint32_t k = 0; k < nd; k++) u1[k] = k == d ? usable[k] : 0;
-					if (!run_dp(&x, true, u1, tb, &nt, &cs)) continue;
+					if (!run_dp(&x, true, u1, NULL, tb, &nt, &cs)) continue;
 					if (cs < best_single) { best_single = cs; memcpy(bs, tb, nt * sizeof(blk)); nbs = nt; single = true; }
 				}
 			}
