@@ -44,10 +44,13 @@ llama.cpp's ggml with CUDA (arch 86) and Vulkan). Devices `ggml-vulkan:N`, `ggml
 * AWQ on Vulkan: the first form, Q4_0(q, s) x + C b(x), cost two more nodes and a Float32 product over K/32 per projection (2.4 ms of a 27B
   stage of 15.7 ms). Q5_0 holds the exact weights in one block type: q - z + 16 is in [1, 31], d = s, so (q5 - 16) d = (q - z) s. 22 bytes per
   32 weights; its matrix-vector product runs at about 775 GB/s on the 27B's gate/up shapes inside the step graph.
-* ggml-vulkan defect, open: the products of Qwen3.5's k and v projections (K 1024, N 512) with **Float16** activations go wrong inside the step graph
-  (every logit wrong, token 0), with and without `GGML_VK_DISABLE_FUSION` / `GGML_VK_DISABLE_GRAPH_OPTIMIZE`, although the same product alone is exact
-  and ggml-cuda runs the same graph right. On Vulkan the plugin casts Float16 activations to Float32 before a product (2 x 187 casts a step).
-  Whether it is the defect behind IREE-vulkan's Qwen NaN is not established.
+* The "ggml-vulkan Float16 defect" of round 10 was ours (round 11): every ggml-vulkan buffer's device addresses start at the same fake base
+  (0x1000), and the plugin took a result for its destination when their addresses were equal, without comparing the buffers. With Float16
+  activations the argmax landed at offset 0 of the compute buffer, the address of the token tensor's own buffer: the copy was skipped and the
+  token stayed 0. Fixed (`same_memory`), test `tests/ggml/into.phpt`; Float16 activations now go into the products on Vulkan as on CUDA. It has
+  nothing to do with IREE-vulkan's Qwen NaN (IREE has no part of this plugin). Found with `repro/replay.c`: `SKEIN_GGML_EXPORT=file` writes the
+  graph of a run (every tensor, the leaves' bytes, the buffers and offsets), replay runs it with plain ggml on a device and on the CPU; the
+  graph replayed right, which put the fault outside ggml.
 * The process exits through ggml's registry unloading its backend libraries under the threads of the NVIDIA driver; the plugin pins them
   (RTLD_NODELETE) at initialisation.
 * `SKEIN_GGML_TRACE=1`: the dispatched nodes of each large plan per skein operation, and the time of each run.
@@ -79,3 +82,18 @@ process memory on the card from NVML for ggml, the learned overhead of a card di
 on one card), copies and transfers between two backends' devices through host memory, and the Generator moving its states to the stages of the
 plan that actually runs (the plan for fresh states and the plan for states in device memory can differ by a layer at each boundary, and a state
 on the wrong device crosses the host at every step: 7 MB and 1.4 ms a step on the 27B before).
+
+## Fewer nodes on Vulkan (round 11)
+
+The 27B's ggml-vulkan stage (20 layers, 4.6 GB of AWQ weights as 5.4 GB of Q5_0), per decode step:
+
+| | dispatched nodes | GPU time | of which the Q5_0 products | stage |
+|---|---|---|---|---|
+| round 10 | 2,841 | 14.5 ms | 7.9 ms | 14.8 ms |
+| round 11 | 2,153 | 12.8 ms | 7.9 ms | 14.7 ms |
+
+What went: Float16 activations into the products (no cast before each; the defect above), slices and reshapes as strided views where the
+strides allow (numpy's no-copy reshape), concat without casts, the l2 norms of the delta rule as ggml_l2_norm, causal_conv1d claimed
+(ggml_ssm_conv; ggml-cuda's kernel takes other shapes: there the taps as products), silu(a) * b as ggml's GLU, weights that are converted to
+Float32 converted once when the plan is made. What remains: the casts around Float16 values that ggml computes in Float32 (each product's
+result, each norm's input and output), and the delta rule's state transposes. `SKEIN_GGML_TRACE=1` prints the nodes per skein operation.

@@ -11,7 +11,7 @@
  *
  * Claims: rms_norm, silu, gelu, softmax (last axis), softplus (its decomposition in ggml's operations), rope, attention without a mask (ggml's
  * flash attention), attention_kv (the same with the cache written in place), gated_delta_rule with dk == dv (ggml_gated_delta_net),
- * matmul_nbits. Everything else arrives as primitives; a step it cannot translate fails the plan only if a result needs it. Device tensors are
+ * causal_conv1d (ggml_ssm_conv), matmul_nbits. Fused: silu(a) * b (ggml's GLU, in the product's dtype). Everything else arrives as primitives; a step it cannot translate fails the plan only if a result needs it. Device tensors are
  * kDLExtDev, id 100 + the ggml device index, with the plugin's tensor as their data pointer: libskein hands them back to this plugin
  * (transfer, copy, or as inputs, which are used where they are). PHP: Skein\ggml\Device.
  * (transfer, copy, or as inputs, which are used where they are). */
@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -128,6 +129,13 @@ void gt_deleter(DLManagedTensorVersioned *m)
 }
 
 bool contiguous(const DLTensor &t);
+/* the same memory: the same buffer and address (a device buffer's addresses are offsets from a base that every buffer of ggml-vulkan shares,
+ * 0x1000: two tensors of two buffers can have the same address) */
+bool same_memory(const ggml_tensor *a, const ggml_tensor *b)
+{
+	const ggml_tensor *ra = a && a->view_src ? a->view_src : a, *rb = b && b->view_src ? b->view_src : b;
+	return a && b && a->data == b->data && ra->buffer == rb->buffer;
+}
 /* the device tensor of m: its own, or one that m views whole (any shape of the same bytes) */
 GT *gt_of(const DLManagedTensorVersioned *m)
 {
@@ -229,6 +237,8 @@ struct Plan {
 
 /* ---- the translation ---- */
 
+const uint8_t *param_bytes(const sk_program *p, int32_t slot);
+
 struct Tr {
 	Plan *pl;
 	const sk_program *p;
@@ -238,7 +248,7 @@ struct Tr {
 	ggml_context *in;              /* inputs and scalars */
 	std::vector<Val> v;
 	std::vector<std::vector<Val>> res;   /* steps with several results */
-	std::vector<uint32_t> uses;
+	std::vector<uint32_t> uses;   /* per step: its readers (steps and outputs of the program) */
 	char why[300] = "";
 	std::vector<std::string> lazy;   /* per step not made: why (it fails the program only where a value of it is needed) */
 	bool vulkan;
@@ -259,11 +269,26 @@ struct Tr {
 	}
 
 	std::map<ggml_tensor *, ggml_tensor *> as_f32;   /* one Float32 copy of a value, whatever reads it */
+	std::map<ggml_tensor *, int32_t> param_of;   /* the weights (Float16, BFloat16): their step */
 	ggml_tensor *f32(ggml_tensor *t)
 	{
 		if (t->type == GGML_TYPE_F32) return t;
 		ggml_tensor *&c = as_f32[t];
-		return c ? c : (c = ggml_cast(g, t, GGML_TYPE_F32));
+		if (c) return c;
+		if (t->view_src && param_of.count(t->view_src) && ggml_is_contiguous(t) && ggml_nbytes(t) == ggml_nbytes(t->view_src) && !t->view_offs)   /* a reshape of a weight */
+			return c = ggml_reshape_4d(g, f32(t->view_src), t->ne[0], t->ne[1], t->ne[2], t->ne[3]);
+		auto pw = param_of.find(t);
+		const uint8_t *b = pw == param_of.end() ? nullptr : param_bytes(p, pw->second);
+		if (pw != param_of.end() && (b || check)) {   /* a weight in host memory: converted once, when the plan is made */
+			int64_t n = ggml_nelements(t), ne[4] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
+			std::vector<uint8_t> f(check ? 0 : (size_t)n * 4);
+			for (int64_t q = 0; q < n && !check; q++) {
+				float x = t->type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(((const ggml_fp16_t *)b)[q]) : ggml_bf16_to_fp32(((const ggml_bf16_t *)b)[q]);
+				memcpy(f.data() + 4 * q, &x, 4);
+			}
+			return c = host_weight(GGML_TYPE_F32, ne, std::move(f));
+		}
+		return c = ggml_cast(g, t, GGML_TYPE_F32);
 	}
 	ggml_tensor *as_dt(ggml_tensor *t, int dt)
 	{
@@ -272,7 +297,33 @@ struct Tr {
 		return ggml_cast(g, t, gt_);
 	}
 	ggml_tensor *cont(ggml_tensor *t) { return ggml_is_contiguous(t) ? t : ggml_cont(g, t); }
-	ggml_tensor *shaped(ggml_tensor *t, const int64_t ne[4]) { return ggml_reshape_4d(g, cont(t), ne[0], ne[1], ne[2], ne[3]); }
+	/* t in the shape ne: a reshape, or for a strided view a view of the same memory when the strides allow it (numpy's reshape without a copy),
+	 * else a copy */
+	ggml_tensor *shaped(ggml_tensor *t, const int64_t ne[4])
+	{
+		if (ggml_is_contiguous(t)) return ggml_reshape_4d(g, t, ne[0], ne[1], ne[2], ne[3]);
+		int64_t od[4], os[4], nd_[4] = { ne[3], ne[2], ne[1], ne[0] }, ns[4];   /* slowest first */
+		int on = 0;
+		for (int a = 3; a >= 0; a--) if (t->ne[a] != 1) { od[on] = t->ne[a]; os[on] = (int64_t)t->nb[a]; on++; }
+		int oi = 0, oj = 1, ni = 0, nj = 1;
+		bool ok = true;
+		while (ok && ni < 4 && oi < on) {
+			int64_t np = nd_[ni], op = od[oi];
+			while (np != op) { if (np < op) { if (nj >= 4) { ok = false; break; } np *= nd_[nj++]; } else { if (oj >= on) { ok = false; break; } op *= od[oj++]; } }
+			if (!ok) break;
+			for (int k = oi; k < oj - 1; k++) if (os[k] != od[k + 1] * os[k + 1]) ok = false;
+			ns[nj - 1] = os[oj - 1];
+			for (int k = nj - 1; k > ni; k--) ns[k - 1] = ns[k] * nd_[k];
+			ni = nj++; oi = oj++;
+		}
+		if (ok) {
+			int last = ni - 1;   /* new dimensions of 1 after the matched ones: strides of the last */
+			for (int k = ni; k < 4; k++) ns[k] = last >= 0 ? ns[last] : (int64_t)ggml_element_size(t);
+			if (ns[3] == (int64_t)ggml_element_size(t))
+				return ggml_view_4d(g, t, ne[0], ne[1], ne[2], ne[3], (size_t)ns[2], (size_t)ns[1], (size_t)ns[0], 0);
+		}
+		return ggml_reshape_4d(g, ggml_cont(g, t), ne[0], ne[1], ne[2], ne[3]);
+	}
 	ggml_tensor *shape_tmpl(const int64_t ne[4], ggml_type t = GGML_TYPE_F32) { return ggml_new_tensor_4d(g, t, ne[0], ne[1], ne[2], ne[3]); }
 
 	/* a host-made weight of the plan (Float32, or a GGUF block type), shape ne, bytes */
@@ -403,6 +454,7 @@ bool Tr::step(uint32_t i)
 		if (s.dtype == SK_INT64) return no("an Int64 weight");
 		ggml_tensor *wt = ggml_new_tensor_4d(w, t, ne[0], ne[1], ne[2], ne[3]);
 		pl->wparams.emplace_back(s.index, wt);
+		if (t == GGML_TYPE_F16 || t == GGML_TYPE_BF16) param_of[wt] = (int32_t)i;
 		v[i] = { wt, s.dtype };
 		return true;
 	}
@@ -460,6 +512,13 @@ bool Tr::step(uint32_t i)
 	}
 	case SKOP_CONCAT: {
 		int k = nd - 1 - (int)s.iv[0];
+		bool same = true;   /* operands of the result's type: concatenated as they are (no casts) */
+		for (uint32_t j = 0; j < s.noperands; j++) same = same && O(j).t->type == gtype(dt) && (dt == SK_FLOAT16 || dt == SK_FLOAT32);
+		if (same) {
+			r = O(0).t;
+			for (uint32_t j = 1; j < s.noperands && r; j++) r = runs(ggml_concat(g, r, O(j).t, k));
+			if (r) break;
+		}
 		r = f32(O(0).t);
 		for (uint32_t j = 1; j < s.noperands; j++) r = ggml_concat(g, r, f32(O(j).t), k);
 		r = as_dt(r, dt);
@@ -475,7 +534,20 @@ bool Tr::step(uint32_t i)
 		}
 		r = as_dt(O(0).t, dt);
 		break;
-	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV:
+	case SKOP_MUL:   /* silu(a) * b, the silu read by nothing else: one kernel (ggml's GLU), in the dtype of the product (the decomposition
+	                 * rounds silu(a) to it first: the fusion that the onnxruntime translation also makes, within silu's contract) */
+		for (int j = 0; j < 2; j++) {
+			const sk_step &sl = p->steps[s.operands[j]];
+			if (sl.kind != SK_STEP_OP || sl.op != SKOP_SILU || uses[s.operands[j]] != 1) continue;
+			ggml_tensor *a = v[sl.operands[0]].t, *b = O(1 - j).t;
+			if (!a || !b || !ggml_are_same_shape(a, b) || (dt != SK_FLOAT16 && dt != SK_FLOAT32)) break;
+			if (a->type == gtype(dt) && b->type == gtype(dt)) r = runs(ggml_swiglu_split(g, cont(a), cont(b)));
+			if (!r) r = as_dt(ggml_swiglu_split(g, f32(cont(a)), f32(cont(b))), dt);
+			break;
+		}
+		if (r) break;
+		/* fall through */
+	case SKOP_ADD: case SKOP_SUB: case SKOP_DIV:
 		/* integers (positions, token ids) in Float32: exact below 2^24 in magnitude; ggml has no integer arithmetic on the GPUs */
 		if (!is_floatish(dt) && s.op == SKOP_DIV) return no("integer division");
 		r = as_dt(binop(s.op, O(0).t, O(1).t, ne, dt), dt);
@@ -539,10 +611,8 @@ bool Tr::step(uint32_t i)
 			ggml_tensor *b = f32(v[s.operands[1]].t);
 			wt = ggml_cont(g, ggml_transpose(g, b));
 		}
-		ggml_tensor *xa = cont(O(0).t);   /* a Float16 activation as it is: the product accumulates in Float32 either way. Not on ggml-vulkan: there
-		                                    * Qwen3.5's k/v projections (K 1024, N 512) with Float16 activations go wrong inside the step graph although
-		                                    * the same product alone is exact (NOTES.md) */
-		if (!(xa->type == GGML_TYPE_F16 && wt->type == GGML_TYPE_F16) || vulkan) xa = f32(xa);
+		ggml_tensor *xa = cont(O(0).t);   /* a Float16 activation as it is: the product accumulates in Float32 either way */
+		if (!(xa->type == GGML_TYPE_F16 && wt->type == GGML_TYPE_F16)) xa = f32(xa);
 		r = ggml_mul_mat(g, wt, xa);
 		ggml_mul_mat_set_prec(r, GGML_PREC_F32);
 		if (xa->type != GGML_TYPE_F32 && !runs(r)) { r = ggml_mul_mat(g, wt, f32(xa)); ggml_mul_mat_set_prec(r, GGML_PREC_F32); }
@@ -581,6 +651,10 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 	switch (s.op) {
 	case SKOP_RMS_NORM:
 		if (!is_floatish(p->steps[s.operands[0]].dtype)) NOC("rms_norm of an integer");
+		return true;
+	case SKOP_CAUSAL_CONV1D:   /* ggml_ssm_conv: the taps summed in Float32 (the decomposition rounds after each in the dtype of x) */
+		for (int j = 0; j < 3; j++) for (int a = 0; a < p->steps[s.operands[j]].ndim; a++) if (dim(s.operands[j], a) < 0) NOC("causal_conv1d: unknown dimensions");
+		if (!is_floatish(p->steps[s.operands[0]].dtype)) NOC("causal_conv1d of an integer");
 		return true;
 	case SKOP_SILU: case SKOP_GELU: case SKOP_ROPE:
 		if (!is_floatish(s.dtype)) NOC("%s of an integer", s.op_name);
@@ -660,6 +734,27 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			h = ggml_mul(g, h, wv);
 		}
 		v[i] = { as_dt(h, dt), dt };
+		return true;
+	}
+	case SKOP_CAUSAL_CONV1D: {   /* x [B, T, C], state [B, C, K-1], w [C, K] -> y [B, T, C], the new state [B, C, K-1] */
+		const sk_step &xs = st(0), &ss = st(1);
+		int64_t T = xs.dims[1], C = xs.dims[2], B = xs.dims[0], K1 = ss.dims[2];
+		ggml_tensor *xt = ggml_cont(g, ggml_transpose(g, ggml_reshape_3d(g, f32(cont(O(0).t)), C, T, B)));   /* [T, C, B] in ggml's order: ours [B, C, T] */
+		ggml_tensor *win = ggml_concat(g, f32(cont(O(1).t)), xt, 0);   /* [K-1+T, C, B] */
+		ggml_tensor *wf = f32(cont(O(2).t)), *y = runs(ggml_ssm_conv(g, win, wf));   /* [C, T, B] */
+		if (!y) {   /* (ggml-cuda's kernel takes other shapes): the taps as products and sums, in Float32 */
+			int64_t K = wf->ne[0];
+			for (int64_t j = 0; j < K; j++) {
+				ggml_tensor *xj = ggml_view_3d(g, win, T, C, B, win->nb[1], win->nb[2], (size_t)j * win->nb[0]);   /* [T, C, B] */
+				ggml_tensor *wj = ggml_view_2d(g, wf, 1, C, wf->nb[1], (size_t)j * wf->nb[0]);   /* [1, C] */
+				ggml_tensor *term = ggml_mul(g, ggml_cont(g, xj), ggml_reshape_3d(g, ggml_cont(g, wj), 1, C, 1));
+				y = y ? ggml_add(g, y, term) : term;
+			}
+			y = ggml_cont(g, ggml_permute(g, y, 1, 0, 2, 3));   /* [T, C, B] -> [C, T, B] */
+		}
+		if (attr_i(s, "silu", 0)) y = ggml_silu(g, y);
+		ggml_tensor *ns = ggml_cont(g, ggml_view_3d(g, win, K1, C, B, win->nb[1], win->nb[2], (size_t)T * win->nb[0]));
+		res[i] = { { as_dt(y, xs.dtype), xs.dtype }, { as_dt(ns, ss.dtype), ss.dtype } };
 		return true;
 	}
 	case SKOP_SILU:
@@ -742,10 +837,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		int64_t B = qs.dims[0], T = qs.dims[1], Hk = qs.dims[2], dk = qs.dims[3], Hv = vs.dims[2], dv = vs.dims[3];
 		bool l2 = attr_i(s, "l2", 1) != 0;
 		double scale = attr_f(s, "scale", 1.0 / std::sqrt((double)dk));
-		auto norm = [&](ggml_tensor *x) {   /* x * rsqrt(sum(x^2) + 1e-6) over the features */
-			ggml_tensor *ss = ggml_sum_rows(g, ggml_sqr(g, x));
-			ggml_tensor *r = ggml_sqrt(g, ggml_scale_bias(g, ss, 1.0f, 1e-6f));
-			return ggml_div(g, x, ggml_repeat(g, r, x));
+		auto norm = [&](ggml_tensor *x) {   /* the decomposition's x * rsqrt(sum(x^2) + 1e-6) as ggml's x / max(|x|, 1e-3): one kernel, the same to
+		                                      * 5e-7 / sum(x^2) relative (within the operation's contract) */
+			return ggml_l2_norm(g, x, 1e-3f);
 		};
 		ggml_tensor *q = f32(cont(O(0).t)), *k = f32(cont(O(1).t));   /* [dk, Hk, T, B] */
 		if (l2) { q = norm(q); k = norm(k); }
@@ -815,9 +909,11 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		}
 		int64_t wne[4] = { K, N, 1, 1 };
 		ggml_tensor *wq = host_weight(q5 ? GGML_TYPE_Q5_0 : GGML_TYPE_Q4_0, wne, std::move(wbytes));
-		ggml_tensor *xa = f32(cont(O(0).t));
+		ggml_tensor *xa = cont(O(0).t);   /* a Float16 activation as it is (the product dequantises to Float32 and accumulates in Float32) */
+		if (xa->type != GGML_TYPE_F16 && xa->type != GGML_TYPE_F32) xa = f32(xa);
 		ggml_tensor *y = ggml_mul_mat(g, wq, ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K));
 		ggml_mul_mat_set_prec(y, GGML_PREC_F32);
+		if (xa->type != GGML_TYPE_F32 && !runs(y)) { y = ggml_mul_mat(g, wq, ggml_reshape_2d(g, f32(xa), K, ggml_nelements(xa) / K)); ggml_mul_mat_set_prec(y, GGML_PREC_F32); }
 		int64_t ne[4];
 		if (!ne_of(s, ne)) return false;
 		v[i] = { as_dt(shaped(y, ne), x.dtype), x.dtype };
@@ -843,6 +939,9 @@ bool translate(Plan *pl, const sk_program *p, bool check, char *why, size_t whyl
 	tr.g = pl->gctx; tr.w = pl->wctx; tr.in = pl->ictx;
 	tr.v.resize(p->nsteps);
 	tr.lazy.resize(p->nsteps);
+	tr.uses.assign(p->nsteps, 0);
+	for (uint32_t i = 0; i < p->nsteps; i++) for (uint32_t j = 0; j < p->steps[i].noperands; j++) if (p->steps[i].operands[j] >= 0) tr.uses[p->steps[i].operands[j]]++;
+	for (uint32_t k = 0; k < p->noutputs; k++) tr.uses[p->outputs[k]]++;
 	tr.res.resize(p->nsteps);
 	std::map<std::string, size_t> per_op;
 	std::map<ggml_tensor *, uint32_t> made_by;
@@ -916,8 +1015,63 @@ int64_t read_i64(const DLManagedTensorVersioned *t)
 	return v;
 }
 
+/* debugging (SKEIN_GGML_EXPORT=file): the graph of a run before it computes, for plugins/ggml/repro/replay.c to run with plain ggml: every tensor
+ * (nodes, and the leaves and views they read) with its op, type, shape, strides, op_params, flags, sources and view; the bytes of the leaves.
+ * Format: "SKGG" u32 version, u32 count, records { i32 op, i32 type, i64 ne[4], u64 nb[4], i32 op_params[16], i32 flags, i32 src[10], i32 view_src,
+ * u64 view_offs, char name[64], u8 is_node, i32 buffer group (-1: a view), u64 offset in it, u64 its size, u64 nbytes of data that follows (leaves) }, then u32 n_nodes, i32 node index per node. */
+void export_graph(ggml_cgraph *gf, const char *path)
+{
+	std::map<ggml_tensor *, int32_t> id;
+	std::vector<ggml_tensor *> all;
+	std::set<ggml_tensor *> opened;
+	auto add = [&](ggml_tensor *root) {   /* sources before their readers, without recursion (the graphs are thousands deep) */
+		std::vector<std::pair<ggml_tensor *, bool>> st{ { root, false } };
+		while (!st.empty()) {
+			auto [t, expanded] = st.back();
+			st.pop_back();
+			if (!t || id.count(t)) continue;
+			if (expanded) { id[t] = (int32_t)all.size(); all.push_back(t); continue; }
+			if (!opened.insert(t).second) continue;   /* its sources are on the stack already */
+			st.push_back({ t, true });
+			for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j] && !id.count(t->src[j])) st.push_back({ t->src[j], false });
+			if (t->view_src && !id.count(t->view_src)) st.push_back({ t->view_src, false });
+		}
+	};
+	for (int k = 0; k < ggml_graph_n_nodes(gf); k++) add(ggml_graph_node(gf, k));
+	std::set<ggml_tensor *> nodes;
+	for (int k = 0; k < ggml_graph_n_nodes(gf); k++) nodes.insert(ggml_graph_node(gf, k));
+	FILE *f = fopen(path, "wb");
+	if (!f) return;
+	uint32_t ver = 3, n = (uint32_t)all.size();
+	std::map<ggml_backend_buffer_t, int32_t> groups;   /* the buffers the leaves live in (weights, inputs, caches bound per run) */
+	fwrite("SKGG", 1, 4, f); fwrite(&ver, 4, 1, f); fwrite(&n, 4, 1, f);
+	for (ggml_tensor *t : all) {
+		int32_t op = t->op, type = t->type, src[10], vs = t->view_src ? id[t->view_src] : -1, flags = t->flags;
+		for (int j = 0; j < 10; j++) src[j] = j < GGML_MAX_SRC && t->src[j] ? id[t->src[j]] : -1;
+		uint64_t nb[4] = { t->nb[0], t->nb[1], t->nb[2], t->nb[3] }, vo = t->view_offs;
+		char name[64] = {0};
+		snprintf(name, sizeof name, "%s", t->name);
+		uint8_t is_node = nodes.count(t) ? 1 : 0;
+		bool leaf = !is_node && !t->view_src && t->op == GGML_OP_NONE;
+		uint64_t bytes = leaf && t->buffer ? ggml_nbytes(t) : 0;
+		fwrite(&op, 4, 1, f); fwrite(&type, 4, 1, f); fwrite(t->ne, 8, 4, f); fwrite(nb, 8, 4, f); fwrite(t->op_params, 4, 16, f); fwrite(&flags, 4, 1, f);
+		bool placed = t->buffer && !t->view_src;   /* leaves and the nodes the allocator placed: the buffer and the offset in it */
+		int32_t group = placed ? (groups.count(t->buffer) ? groups[t->buffer] : (groups[t->buffer] = (int32_t)groups.size())) : -1;
+		uint64_t offs = placed ? (uint64_t)((uint8_t *)t->data - (uint8_t *)ggml_backend_buffer_get_base(t->buffer)) : 0, bsize = placed ? ggml_backend_buffer_get_size(t->buffer) : 0;
+		fwrite(src, 4, 10, f); fwrite(&vs, 4, 1, f); fwrite(&vo, 8, 1, f); fwrite(name, 1, 64, f); fwrite(&is_node, 1, 1, f); fwrite(&group, 4, 1, f);
+		fwrite(&offs, 8, 1, f); fwrite(&bsize, 8, 1, f); fwrite(&bytes, 8, 1, f);
+		if (bytes) { std::vector<uint8_t> b(bytes); ggml_backend_tensor_get(t, b.data(), 0, bytes); fwrite(b.data(), 1, bytes, f); }
+	}
+	uint32_t nn = (uint32_t)ggml_graph_n_nodes(gf);
+	fwrite(&nn, 4, 1, f);
+	for (uint32_t k = 0; k < nn; k++) { int32_t i = id[ggml_graph_node(gf, (int)k)]; fwrite(&i, 4, 1, f); }
+	fclose(f);
+	fprintf(stderr, "ggml plugin: the graph (%u tensors, %u nodes) written to %s\n", n, nn, path);
+}
+
 sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
 {
+	auto tr0 = std::chrono::steady_clock::now();
 	std::lock_guard<std::mutex> g(pl->run_mu);
 	const sk_program *p = pl->p;
 	std::vector<DLManagedTensorVersioned *> made(p->noutputs, nullptr);
@@ -942,7 +1096,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 					made[k] = &n->m;
 					dg = n;
 				}
-				if (dg->t->data != (gt ? gt->t->data : nullptr)) {   /* the input's contents into it */
+				if (!same_memory(dg->t, gt ? gt->t : nullptr)) {   /* the input's contents into it */
 					if (gt && gt->dev == pl->dev) ggml_backend_tensor_copy(gt->t, dg->t);
 					else if (t->dl_tensor.device.device_type == kDLCPU && contiguous(t->dl_tensor)) ggml_backend_tensor_set(dg->t, (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset, 0, ggml_nbytes(dg->t));
 					else return fail(SK_E_UNSUPPORTED, "ggml: a cache from another device");
@@ -995,6 +1149,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			if (t->view_src && bound.count(t->view_src)) { t->data = (char *)t->view_src->data + t->view_offs; t->buffer = t->view_src->buffer; }
 		}
 	}
+	auto tr1 = std::chrono::steady_clock::now();
 	if (!ggml_gallocr_alloc_graph(pl->galloc, pl->gf)) {
 		for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 		for (auto *m : made) if (m) m->deleter(m);
@@ -1009,6 +1164,9 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		}
 	}
 	auto t0 = std::chrono::steady_clock::now();
+	if (tm) fprintf(stderr, "ggml run: inputs %.3f ms, allocation %.3f ms\n", std::chrono::duration<double, std::milli>(tr1 - tr0).count(), std::chrono::duration<double, std::milli>(t0 - tr1).count());
+	static int exported = 0;
+	if (getenv("SKEIN_GGML_EXPORT") && ggml_graph_n_nodes(pl->gf) > 1000 && ++exported == 3) export_graph(pl->gf, getenv("SKEIN_GGML_EXPORT"));
 	ggml_status gs = ggml_backend_graph_compute(pl->be, pl->gf);
 	static bool once = false;
 	if (tm && !once && ggml_graph_n_nodes(pl->gf) > 1000) {
@@ -1017,6 +1175,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) { ggml_tensor *t = ggml_graph_node(pl->gf, k); h[std::string(ggml_op_desc(t)) + " " + ggml_type_name(t->type)]++; }
 		for (auto &e : h) fprintf(stderr, "node %5d %s\n", e.second, e.first.c_str());
 	}
+	if (tm) for (OutSpec &o : pl->outs) if (o.t->type == GGML_TYPE_I32 && ggml_nelements(o.t) == 1) { int32_t v = 0; ggml_backend_tensor_get(o.t, &v, 0, 4); fprintf(stderr, "ggml output (step %d): %d\n", o.step, v); }
 	if (tm) fprintf(stderr, "ggml compute %.3f ms (%d nodes)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), ggml_graph_n_nodes(pl->gf));
 	sk_status st = gs == GGML_STATUS_SUCCESS ? SK_OK : fail(SK_E_BACKEND, "ggml: the graph failed (%d)", (int)gs);
 	/* results */
@@ -1030,7 +1189,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		DLManagedTensorVersioned *dst = outputs[k];
 		GT *dg = gt_of(dst);
 		if (dg && dg->dev == pl->dev && ggml_nbytes(dg->t) == ggml_nbytes(o.t)) {
-			if (dg->t->data != o.t->data) ggml_backend_tensor_copy(o.t, dg->t);
+			if (!same_memory(dg->t, o.t)) ggml_backend_tensor_copy(o.t, dg->t);
 			continue;
 		}
 		if (dst && dst->dl_tensor.device.device_type == kDLCPU && contiguous(dst->dl_tensor)) {
