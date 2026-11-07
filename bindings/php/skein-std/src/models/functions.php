@@ -43,7 +43,11 @@ function load(string $dir, DType $dtype = DType::Float32): CausalLM
 {
     if (is_file($dir) && str_ends_with(strtolower($dir), '.gguf')) {   /* a GGUF file: its tensors under the Hugging Face names, its metadata as the configuration */
         $weights = new \Skein\gguf\Weights($dir);
-        return new Llama($weights, $weights->config(), $dtype);
+        return match ($weights->arch) {
+            'gemma3' => new Gemma3($weights, $weights->config(), $dtype),
+            'qwen3moe' => new Qwen3Moe($weights, $weights->config(), $dtype),
+            default => new Llama($weights, $weights->config(), $dtype),
+        };
     }
     $config = config($dir);
     $weights = new Weights($dir);

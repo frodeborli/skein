@@ -93,6 +93,12 @@ abstract class CausalLM
     /** the SwiGLU MLP under $p (gate_proj, up_proj, down_proj): down(silu(gate(x)) * up(x)) (a backend may fuse the gate and up products, the onnxruntime plugin for 4-bit weights) */
     protected function mlp(Tensor|Expression $x, string $p): Expression
     {
+        if ($this->weights->has($this->prefix . $p . 'gate_up_proj.weight')) {   // the gate and up products fused (Phi-3): the first half the gate
+            $gu = $this->linear($x, $p . 'gate_up_proj');
+            $f = intdiv((int)$gu->shape[$gu->ndim - 1], 2);
+            $h = silu(\Skein\slice($gu, [[null, null], [null, null], [0, $f]])) * \Skein\slice($gu, [[null, null], [null, null], [$f, 2 * $f]]);
+            return $this->linear($h, $p . 'down_proj');
+        }
         $h = silu($this->linear($x, $p . 'gate_proj')) * $this->linear($x, $p . 'up_proj');
         return $this->linear($h, $p . 'down_proj');
     }

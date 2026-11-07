@@ -81,21 +81,37 @@ class Llama extends CausalLM
         if ($this->weights->has($this->prefix . 'rope_freqs.weight')) {   // Llama 3's scaled rotary frequencies (GGUF rope_freqs: a divisor per frequency, as llama.cpp applies it)
             $invFreq = $invFreq / $this->weights->converted($this->prefix . 'rope_freqs.weight', DType::Float32);
         }
+        $long = $maxLen > (int)($c['original_max_position_embeddings'] ?? PHP_INT_MAX);   // Phi-3's LongRoPE: the short factors up to the original context, the long ones beyond
+        if ($this->weights->has($this->prefix . ($long ? 'rope_factors_long.weight' : 'rope_factors_short.weight'))) {
+            $invFreq = $invFreq / $this->weights->converted($this->prefix . ($long ? 'rope_factors_long.weight' : 'rope_factors_short.weight'), DType::Float32);
+        }
         [$cos, $sin] = rope_cos_sin(reshape($positions, [1, 1, $t]), $invFreq, $pairs);   // [1,1,T,d]
+        if (($af = (float)($c['rope_attn_factor'] ?? 1.0)) != 1.0) {   // (and its magnitude scale of the rotated values)
+            $cos = $cos * $af;
+            $sin = $sin * $af;
+        }
         $out = [];
         for ($l = 0; $l < $this->layers(); $l++) {
             $p = "layers.$l.";
             $r = $x;
             $n = rms_norm($x, $this->w($p . 'input_layernorm.weight'), $eps, castBeforeScale: true);
-            $q = reshape($this->linear($n, $p . 'self_attn.q_proj'), [1, $t, $h, $d]);
-            $k = reshape($this->linear($n, $p . 'self_attn.k_proj'), [1, $t, $hk, $d]);
+            if ($this->weights->has($this->prefix . $p . 'self_attn.qkv_proj.weight') || $this->weights->has($this->prefix . $p . 'self_attn.qkv_proj.qweight')) {   // one product for q, k and v (Phi-3)
+                $qkv = $this->linear($n, $p . 'self_attn.qkv_proj');
+                $q = reshape(\Skein\slice($qkv, [[null, null], [null, null], [0, $h * $d]]), [1, $t, $h, $d]);
+                $k = reshape(\Skein\slice($qkv, [[null, null], [null, null], [$h * $d, ($h + $hk) * $d]]), [1, $t, $hk, $d]);
+                $vf = \Skein\slice($qkv, [[null, null], [null, null], [($h + $hk) * $d, ($h + 2 * $hk) * $d]]);
+            } else {
+                $q = reshape($this->linear($n, $p . 'self_attn.q_proj'), [1, $t, $h, $d]);
+                $k = reshape($this->linear($n, $p . 'self_attn.k_proj'), [1, $t, $hk, $d]);
+                $vf = null;
+            }
             if ($this->weights->has($this->prefix . $p . 'self_attn.q_norm.weight')) {   // Qwen3: RMSNorm of every head's query and key
                 $q = rms_norm($q, $this->w($p . 'self_attn.q_norm.weight'), $eps, castBeforeScale: true);
                 $k = rms_norm($k, $this->w($p . 'self_attn.k_norm.weight'), $eps, castBeforeScale: true);
             }
             $q = permute_dims($q, [0, 2, 1, 3]);
             $k = permute_dims($k, [0, 2, 1, 3]);
-            $v = $this->linear($n, $p . 'self_attn.v_proj');
+            $v = $vf ?? $this->linear($n, $p . 'self_attn.v_proj');
             $q = reshape(permute_dims(rope($q, $cos, $sin, 0, $pairs), [0, 2, 1, 3]), [1, $t, $h * $d]);
             $k = reshape(permute_dims(rope($k, $cos, $sin, 0, $pairs), [0, 2, 1, 3]), [1, $t, $hk * $d]);
             [$a, $out["out.k.$l"], $out["out.v.$l"]] = attention_kv($q, $k, $v, $state["k.$l"], $state["v.$l"], $position, $h, $hk);   // [1,T,h*d]; the caches are written in place where the backend can

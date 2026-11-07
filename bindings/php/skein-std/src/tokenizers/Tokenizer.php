@@ -18,7 +18,8 @@ final class Tokenizer
     private array $ranks = [];
     /** @var array<string,int> special token text => id */
     public private(set) array $special = [];
-    private ?string $specialRegex = null;
+    /** @var array<string, list<string>> the special texts by their first byte, the longest first (vocabularies with thousands of them: Gemma) */
+    private array $specialByFirst = [];
     /** @var array<int,string> byte => the unicode character that stands for it */
     private array $byteToChar = [];
     /** @var array<string,int> */
@@ -46,11 +47,7 @@ final class Tokenizer
             $this->spacePrefix = (bool)$json['model']['add_space_prefix'];
             foreach ($this->vocab as $token => $id) $this->tokens[$id] = $token;
             foreach ($json['added_tokens'] as $t) { $this->special[$t['content']] = $t['id']; $this->tokens[$t['id']] = $t['content']; }
-            if ($this->special) {
-                $texts = array_keys($this->special);
-                usort($texts, fn($a, $b) => strlen($b) <=> strlen($a));
-                $this->specialRegex = '/(' . implode('|', array_map(fn($t) => preg_quote($t, '/'), $texts)) . ')/u';
-            }
+            $this->indexSpecial();
             $this->template = $json['bos'] !== null ? [$json['bos'], 'A'] : ['A'];
             return;
         }
@@ -72,11 +69,7 @@ final class Tokenizer
             $this->special[$t['content']] = $t['id'];
             $this->tokens[$t['id']] = $t['content'];
         }
-        if ($this->special) {
-            $texts = array_keys($this->special);
-            usort($texts, fn($a, $b) => strlen($b) <=> strlen($a));
-            $this->specialRegex = '/(' . implode('|', array_map(fn($t) => preg_quote($t, '/'), $texts)) . ')/u';
-        }
+        $this->indexSpecial();
         $this->readNormalizer($json['normalizer'] ?? null);
         $this->readPre($json['pre_tokenizer'] ?? null);
         $this->readPost($json['post_processor'] ?? null);
@@ -131,7 +124,7 @@ final class Tokenizer
             'model' => ['type' => 'BPE', 'vocab' => array_flip($tokens), 'merges' => $meta['tokenizer.ggml.merges'] ?? []],
             'added_tokens' => $added,
             'pre_tokenizer' => self::GGUF_PRE[$pre] ?? throw new \RuntimeException("The GGUF pre-tokenizer '$pre' is not known here"),
-            'post_processor' => ($meta['tokenizer.ggml.add_bos_token'] ?? false) && isset($meta['tokenizer.ggml.bos_token_id'])   /* a BOS before the text, as the file says (Llama 3) */
+            'post_processor' => ($meta['tokenizer.ggml.add_bos_token'] ?? true) && isset($meta['tokenizer.ggml.bos_token_id'])   /* a BOS before the text, as the file says (llama.cpp adds one where the file does not say: Llama 3) */
                 ? ['type' => 'TemplateProcessing', 'single' => [['SpecialToken' => ['id' => 'BOS']], ['Sequence' => ['id' => 'A']]], 'special_tokens' => ['BOS' => ['ids' => [$meta['tokenizer.ggml.bos_token_id']]]]]
                 : null,
         ]);
@@ -261,7 +254,7 @@ final class Tokenizer
     public function encode(string $text, bool $addSpecial = false): array
     {
         $ids = [];
-        $parts = $this->specialRegex ? preg_split($this->specialRegex, $text, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY) : [$text];
+        $parts = $this->splitSpecial($text);
         $afterSpecial = true;   /* (SentencePiece: the space prefix goes before the text at the start and after each special token, as llama.cpp puts it) */
         foreach ($parts as $part) {
             if (isset($this->special[$part])) {
@@ -324,6 +317,34 @@ final class Tokenizer
     public function id(string $token): int
     {
         return $this->special[$token] ?? $this->vocab[$token] ?? throw new \OutOfBoundsException("No token '$token'");
+    }
+
+    private function indexSpecial(): void
+    {
+        $this->specialByFirst = [];
+        foreach (array_keys($this->special) as $t) if ($t !== '') $this->specialByFirst[$t[0]][] = (string)$t;
+        foreach ($this->specialByFirst as &$l) usort($l, fn($a, $b) => strlen($b) <=> strlen($a));
+    }
+
+    /** @return list<string> the text cut at the special tokens (each one a part of its own), the longest match first, left to right */
+    private function splitSpecial(string $text): array
+    {
+        if (!$this->specialByFirst) return $text === '' ? [] : [$text];
+        $parts = [];
+        $start = 0;
+        $n = strlen($text);
+        for ($i = 0; $i < $n; $i++) {
+            foreach ($this->specialByFirst[$text[$i]] ?? [] as $t) {
+                if (substr_compare($text, $t, $i, strlen($t)) !== 0) continue;
+                if ($i > $start) $parts[] = substr($text, $start, $i - $start);
+                $parts[] = $t;
+                $i += strlen($t) - 1;
+                $start = $i + 1;
+                break;
+            }
+        }
+        if ($start < $n) $parts[] = substr($text, $start);
+        return $parts;
     }
 
     /**

@@ -23,3 +23,19 @@ t('tokenizer: SmolLM2 (Digits + ByteLevel) agrees with Hugging Face on the corpu
     if (!is_file("$d/tokenizer.json")) { echo "     (skipped: set SMOL_DIR)\n"; return; }
     tokenizer_corpus($d, 'corpus-smollm2');
 });
+
+t('tokenizer: GGUF vocabularies (byte-level BPE: Llama 3, Qwen3; SentencePiece: Gemma 3, Mistral, Phi-3.5) agree with llama.cpp on the corpus', function () {
+    $dir = getenv('SKEIN_GGUF_MODELS') ?: '';
+    $want = json_decode(file_get_contents(__DIR__ . '/data/gguf-tokens.json'), true);   // llama-tokenize --ids, the special tokens parsed, BOS as the file says
+    $n = 0;
+    foreach ($want as $file => $cases) {
+        if (!is_file("$dir/$file")) continue;
+        $tk = (new Skein\gguf\Weights("$dir/$file"))->tokenizer();
+        foreach ($cases as $text => $ids) {
+            $got = $tk->encode((string)$text, true);
+            check($got === $ids, "$file " . json_encode($text) . ': got ' . json_encode($got) . ' want ' . json_encode($ids));
+            $n++;
+        }
+    }
+    if (!$n) echo "     (skipped: set SKEIN_GGUF_MODELS to a directory with the files of tests/data/gguf-tokens.json)\n";
+});

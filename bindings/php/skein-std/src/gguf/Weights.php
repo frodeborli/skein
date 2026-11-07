@@ -23,18 +23,18 @@ final class Weights extends \Skein\safetensors\Weights
         'attn_q_norm' => 'self_attn.q_norm', 'attn_k_norm' => 'self_attn.k_norm',
         'ffn_gate' => 'mlp.gate_proj', 'ffn_up' => 'mlp.up_proj', 'ffn_down' => 'mlp.down_proj',
     ];
-    private const GLOBAL = ['token_embd' => 'model.embed_tokens', 'output_norm' => 'model.norm', 'output' => 'lm_head', 'rope_freqs' => 'model.rope_freqs'];
+    private const GLOBAL = ['token_embd' => 'model.embed_tokens', 'output_norm' => 'model.norm', 'output' => 'lm_head', 'rope_freqs' => 'model.rope_freqs', 'rope_factors_short' => 'model.rope_factors_short', 'rope_factors_long' => 'model.rope_factors_long'];
 
     public function __construct(string $path)
     {
         $this->file = new GgufFile($path);
         $this->arch = (string)($this->file->metadata['general.architecture'] ?? '');
-        if (!in_array($this->arch, ['llama', 'qwen2', 'qwen3'], true)) {
-            throw new \RuntimeException("$path: the GGUF architecture '{$this->arch}' has no mapping to a model builder here (llama, qwen2, qwen3)");
+        if (!in_array($this->arch, self::ARCHS, true)) {
+            throw new \RuntimeException("$path: the GGUF architecture '{$this->arch}' has no mapping to a model builder here (" . implode(', ', self::ARCHS) . ")");
         }
         $entries = [];
         foreach ($this->file->tensors as $name => $t) {
-            $hf = self::hfName($name) ?? throw new \RuntimeException("$path: no mapping for the tensor '$name'");
+            $hf = self::hfName($name, $this->arch) ?? throw new \RuntimeException("$path: no mapping for the tensor '$name'");
             $e = ['file' => $path, 'shape' => $t['shape'], 'offset' => $t['offset'], 'length' => $t['length'], 'dtypeName' => $t['typeName'], 'dtype' => self::DENSE[$t['typeName']] ?? null];
             if (isset(self::QUANT[$t['typeName']])) {
                 $e['quant'] = self::QUANT[$t['typeName']];
@@ -46,10 +46,17 @@ final class Weights extends \Skein\safetensors\Weights
         parent::__construct($path, $entries);
     }
 
-    private static function hfName(string $g): ?string
+    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma3', 'phi3', 'qwen3moe'];
+    /** per architecture, where its names differ (Gemma: a norm before and after the attention and the MLP) */
+    private const LAYER_ARCH = ['gemma3' => ['ffn_norm' => 'pre_feedforward_layernorm', 'post_attention_norm' => 'post_attention_layernorm', 'post_ffw_norm' => 'post_feedforward_layernorm'],
+        'phi3' => ['attn_qkv' => 'self_attn.qkv_proj', 'ffn_up' => 'mlp.gate_up_proj'],
+        'qwen3moe' => ['ffn_gate_inp' => 'mlp.gate', 'ffn_gate_exps' => 'mlp.experts.gate_proj', 'ffn_up_exps' => 'mlp.experts.up_proj', 'ffn_down_exps' => 'mlp.experts.down_proj']];   // (Phi-3: the products fused, as in its checkpoints)
+
+    private static function hfName(string $g, string $arch = 'llama'): ?string
     {
         if (preg_match('/^blk\.(\d+)\.([a-z_]+)\.(weight|bias)$/', $g, $m)) {
-            return isset(self::LAYER[$m[2]]) ? "model.layers.{$m[1]}." . self::LAYER[$m[2]] . ".{$m[3]}" : null;
+            $map = (self::LAYER_ARCH[$arch] ?? []) + self::LAYER;
+            return isset($map[$m[2]]) ? "model.layers.{$m[1]}." . $map[$m[2]] . ".{$m[3]}" : null;
         }
         if (preg_match('/^([a-z_]+)\.(weight|bias)$/', $g, $m)) {
             return isset(self::GLOBAL[$m[1]]) ? self::GLOBAL[$m[1]] . ".{$m[2]}" : null;
@@ -82,6 +89,15 @@ final class Weights extends \Skein\safetensors\Weights
             'vocab_size' => (int)($m["$a.vocab_size"] ?? count($m['tokenizer.ggml.tokens'] ?? [])),
             'tie_word_embeddings' => !$this->has('lm_head.weight'),
             'rope_interleaved' => $a === 'llama',
+            'rope_attn_factor' => (float)($m["$a.rope.scaling.attn_factor"] ?? 1.0),
+            'original_max_position_embeddings' => (int)($m["$a.rope.scaling.original_context_length"] ?? ($m["$a.context_length"] ?? 4096)),
+        ] + ($a === 'gemma3' ? [   /* llama.cpp's Gemma 3: local layers at base 10,000, every sixth layer global; the norms hold w + 1 */
+            'rope_local_base_freq' => 10000.0, 'sliding_window' => (int)($m["$a.attention.sliding_window"] ?? 512), 'sliding_window_pattern' => 6, 'norm_offset' => false,
+            'query_pre_attn_scalar' => (int)($m["$a.attention.key_length"] ?? intdiv($hidden, $heads)),
+        ] : []) + ($a === 'qwen3moe' ? [
+            'num_experts' => (int)$m["$a.expert_count"], 'num_experts_per_tok' => (int)$m["$a.expert_used_count"],
+            'moe_intermediate_size' => (int)($m["$a.expert_feed_forward_length"] ?? 0), 'norm_topk_prob' => true,
+        ] : []) + [
             'bos_token_id' => $m['tokenizer.ggml.bos_token_id'] ?? null,
             'eos_token_id' => $m['tokenizer.ggml.eos_token_id'] ?? null,
         ];
