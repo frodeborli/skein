@@ -1,4 +1,4 @@
-/* llama-greedy <model.gguf> <n> <prompt>: llama.cpp's greedy decoding on the CPU, for comparisons (skein-std tests/GgufTest.php): {"prompt": [ids], "ids": [[best, second, top logit, gap] per step]}.
+/* llama-greedy <model.gguf> <n> <prompt | ids:1,2,..>: llama.cpp's greedy decoding on the CPU, for comparisons (skein-std tests/GgufTest.php): {"prompt": [ids], "ids": [[best, second, top logit, gap] per step]}.
  * cc -O2 -I $LLAMA/include -I $LLAMA/ggml/include llama-greedy.c $LLAMA_BUILD/bin/libllama.so -Wl,-rpath,$LLAMA_BUILD/bin -o llama-greedy */
 #include "llama.h"
 #include <stdio.h>
@@ -14,7 +14,9 @@ int main(int argc, char **argv)
 	const struct llama_vocab *v = llama_model_get_vocab(m);
 	int n = atoi(argv[2]), cap = (int)strlen(argv[3]) + 16;
 	llama_token *toks = malloc(sizeof *toks * cap);
-	int nt = llama_tokenize(v, argv[3], (int)strlen(argv[3]), toks, cap, false, true);
+	int nt = 0;
+	if (!strncmp(argv[3], "ids:", 4)) for (char *q = argv[3] + 4; *q && nt < cap; q += strspn(q, ",")) toks[nt++] = (llama_token)strtol(q, &q, 10);   /* ids:1,2,3: the prompt's tokens */
+	else nt = llama_tokenize(v, argv[3], (int)strlen(argv[3]), toks, cap, false, true);
 	if (nt < 1) return 1;
 	struct llama_context_params cp = llama_context_default_params();
 	cp.n_ctx = nt + n < 512 ? 512 : nt + n; cp.n_batch = cp.n_ubatch = nt < 512 ? 512 : nt; cp.no_perf = true;   /* the context the prompt and the tokens need, the prompt one batch */

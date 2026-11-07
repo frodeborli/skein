@@ -20,9 +20,19 @@ abstract class CausalLM
     /** @var array<string, mixed> the text configuration of config.json */
     public readonly array $config;
 
-    public function __construct(public readonly Weights $weights, array $config, public readonly DType $dtype = DType::Float32, protected string $prefix = 'model.')
+    /** the dtype of the key/value caches: the compute dtype unless the model's definition has another (GGUF files: Float16, as llama.cpp keeps them) */
+    public readonly DType $cacheDtype;
+
+    public function __construct(public readonly Weights $weights, array $config, public readonly DType $dtype = DType::Float32, protected string $prefix = 'model.', ?DType $cacheDtype = null)
     {
         $this->config = $config;
+        $this->cacheDtype = $cacheDtype ?? $dtype;
+    }
+
+    /** new keys or values in the dtype of the caches (as they are when it is the compute dtype) */
+    protected function toCache(Expression $x): Expression
+    {
+        return $this->cacheDtype === $this->dtype ? $x : cast($x, $this->cacheDtype);
     }
 
     public function vocabSize(): int

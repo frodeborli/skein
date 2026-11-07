@@ -40,8 +40,8 @@ class Llama extends CausalLM
     {
         $spec = [];
         for ($l = 0; $l < $this->layers(); $l++) {
-            $spec["k.$l"] = [$this->dtype, [1, $this->kvHeads(), $maxLen, $this->headDim()]];
-            $spec["v.$l"] = [$this->dtype, [1, $this->kvHeads(), $maxLen, $this->headDim()]];
+            $spec["k.$l"] = [$this->cacheDtype, [1, $this->kvHeads(), $maxLen, $this->headDim()]];
+            $spec["v.$l"] = [$this->cacheDtype, [1, $this->kvHeads(), $maxLen, $this->headDim()]];
         }
         return $spec;
     }
@@ -114,7 +114,7 @@ class Llama extends CausalLM
             $v = $vf ?? $this->linear($n, $p . 'self_attn.v_proj');
             $q = reshape(permute_dims(rope($q, $cos, $sin, 0, $pairs), [0, 2, 1, 3]), [1, $t, $h * $d]);
             $k = reshape(permute_dims(rope($k, $cos, $sin, 0, $pairs), [0, 2, 1, 3]), [1, $t, $hk * $d]);
-            [$a, $out["out.k.$l"], $out["out.v.$l"]] = attention_kv($q, $k, $v, $state["k.$l"], $state["v.$l"], $position, $h, $hk);   // [1,T,h*d]; the caches are written in place where the backend can
+            [$a, $out["out.k.$l"], $out["out.v.$l"]] = attention_kv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk);   // [1,T,h*d]; the caches are written in place where the backend can
             $x = $r + $this->linear($a, $p . 'self_attn.o_proj');
             $r = $x;
             $n = rms_norm($x, $this->w($p . 'post_attention_layernorm.weight'), $eps, castBeforeScale: true);

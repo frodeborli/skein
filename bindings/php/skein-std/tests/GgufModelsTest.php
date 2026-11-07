@@ -30,7 +30,7 @@ t("gguf: Gemma 3's local layers attend over their sliding window: beyond 512 pos
     $mean = array_sum(array_map('abs', array_column($with, 0))) / $n;
     check($mean < 0.02 * $top, sprintf('the logits differ from llama.cpp\'s by %.3f on average (top logits %.1f)', $mean, $top));
     foreach ($with as $k => [, $best]) check($best === $o['ids'][$k][0] || $o['ids'][$k][3] < 0.02 * abs($o['ids'][$k][2]), "step $k: $best, llama.cpp {$o['ids'][$k][0]} by {$o['ids'][$k][3]}");
-    $without = $run(new Skein\models\Gemma3($model->weights, ['sliding_window' => 0] + $model->config, Buffers\DType::Float32));
+    $without = $run(new Skein\models\Gemma3($model->weights, ['sliding_window' => 0] + $model->config, Buffers\DType::Float32, cacheDtype: $model->cacheDtype));
     $mean0 = array_sum(array_map('abs', array_column($without, 0))) / $n;
     check($mean0 > 5 * $mean, sprintf('without the window the logits differ by %.3f on average, with it by %.3f', $mean0, $mean));
 });

@@ -29,8 +29,8 @@ class Gemma3 extends CausalLM
         $hk = (int)$this->cfg('num_key_value_heads');
         $d = (int)$this->cfg('head_dim');
         for ($l = 0; $l < (int)$this->cfg('num_hidden_layers'); $l++) {
-            $spec["k.$l"] = [$this->dtype, [1, $hk, $maxLen, $d]];
-            $spec["v.$l"] = [$this->dtype, [1, $hk, $maxLen, $d]];
+            $spec["k.$l"] = [$this->cacheDtype, [1, $hk, $maxLen, $d]];
+            $spec["v.$l"] = [$this->cacheDtype, [1, $hk, $maxLen, $d]];
         }
         return $spec;
     }
@@ -82,7 +82,7 @@ class Gemma3 extends CausalLM
             $v = $this->linear($n, $p . 'self_attn.v_proj');
             $q = reshape(permute_dims(rope(permute_dims($q, [0, 2, 1, 3]), $cos, $sin), [0, 2, 1, 3]), [1, $t, $h * $d]);
             $k = reshape(permute_dims(rope(permute_dims($k, [0, 2, 1, 3]), $cos, $sin), [0, 2, 1, 3]), [1, $t, $hk * $d]);
-            [$a, $out["out.k.$l"], $out["out.v.$l"]] = attention_kv($q, $k, $v, $state["k.$l"], $state["v.$l"], $position, $h, $hk,
+            [$a, $out["out.k.$l"], $out["out.v.$l"]] = attention_kv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk,
                 (float)$this->cfg('query_pre_attn_scalar', $d) ** -0.5, $global ? 0 : $window);
             $x = $x + $norm($this->linear($a, $p . 'self_attn.o_proj'), $p . 'post_attention_layernorm.weight');
             $n = $norm($x, $p . 'pre_feedforward_layernorm.weight');

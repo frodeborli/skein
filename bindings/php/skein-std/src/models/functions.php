@@ -37,16 +37,17 @@ function copy_into(\Buffers\Tensor $dst, \Buffers\Tensor $src): void
  * The model of a model directory (config.json and safetensors), or of a GGUF file (llama, qwen2, qwen3: Skein\gguf\Weights): dispatches on "model_type". Text only:
  * the vision tower of a multimodal checkpoint is ignored.
  *
- * @param DType $dtype the compute dtype: weights of other dtypes are cast (and the cast folded away by the backend where it can)
+ * @param DType $dtype the compute dtype: weights of other dtypes are cast (and the cast folded away by the backend where it can). A GGUF model keeps its key/value caches in
+ *        Float16 whatever the compute dtype (llama.cpp's definition: Float32 activations, the default, and Float16 caches)
  */
 function load(string $dir, DType $dtype = DType::Float32): CausalLM
 {
     if (is_file($dir) && str_ends_with(strtolower($dir), '.gguf')) {   /* a GGUF file: its tensors under the Hugging Face names, its metadata as the configuration */
         $weights = new \Skein\gguf\Weights($dir);
         return match ($weights->arch) {
-            'gemma3' => new Gemma3($weights, $weights->config(), $dtype),
-            'qwen3moe' => new Qwen3Moe($weights, $weights->config(), $dtype),
-            default => new Llama($weights, $weights->config(), $dtype),
+            'gemma3' => new Gemma3($weights, $weights->config(), $dtype, cacheDtype: DType::Float16),
+            'qwen3moe' => new Qwen3Moe($weights, $weights->config(), $dtype, cacheDtype: DType::Float16),
+            default => new Llama($weights, $weights->config(), $dtype, cacheDtype: DType::Float16),
         };
     }
     $config = config($dir);
