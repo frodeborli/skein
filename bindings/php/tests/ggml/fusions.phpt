@@ -1,5 +1,5 @@
 --TEST--
-ggml: silu(a) * b, which the plugin fuses into one kernel (ggml's GLU), equals the reference backend within silu's contract
+ggml: silu(a) * b and gelu(a) * b (tanh and erf), which the plugin fuses into one kernel (ggml's SWIGLU, GEGLU; not the tanh GEGLU on the CPU), equal the reference backend within silu's and gelu's contracts
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
@@ -11,17 +11,17 @@ foreach (Skein\backends()['ggml'] as $name) {
     foreach ([DType::Float32, DType::Float16] as $dt) {
         $in = ['a' => nop_rand([3, 64], 4, $dt), 'b' => nop_rand([3, 64], 2, $dt)];
         $I = ['a' => new Input('a', $dt, [3, 64]), 'b' => new Input('b', $dt, [3, 64])];
-        $g = new Graph(['y' => Skein\silu($I['a']) * $I['b'], 'z' => $I['b'] * Skein\silu($I['a'] + $I['b'])]);
+        $g = new Graph(['y' => Skein\silu($I['a']) * $I['b'], 'z' => $I['b'] * Skein\silu($I['a'] + $I['b']), 'g' => Skein\gelu($I['a'], true) * $I['b'], 'h' => Skein\gelu($I['a']) * $I['b']]);
         $want = array_map('nop_flat', $g->withBackend('reference')->compute($in));
         $got = array_map('nop_flat', $g->withBackend('ggml', ['device' => $name])->compute($in));
         $tol = $dt === DType::Float16 ? 4e-3 : 2e-6;
         foreach ($want as $k => $w) {
             $d = 0; $m = 1e-30;
             foreach ($w as $j => $v) { $d = max($d, abs($v - $got[$k][$j])); $m = max($m, abs($v)); }
-            printf("%s %s silu-product %d: %s\n", $name, $dt->name, $k, $d <= $tol * $m ? 'within' : "differs by $d of $m");
+            printf("%s %s glu-product %d: %s\n", $name, $dt->name, $k, $d <= $tol * $m ? 'within' : "differs by $d of $m");
         }
     }
 }
 ?>
 --EXPECTREGEX--
-((ggml-[a-z]+:\d+ Float(32|16) silu-product [01]: within\n?){4})+
+((ggml-[a-z]+:\d+ Float(32|16) glu-product [0-3]: within\n?){8})+

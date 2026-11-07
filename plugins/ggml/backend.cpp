@@ -263,6 +263,8 @@ struct OutSpec { int32_t step; ggml_tensor *t = nullptr; int dt = -1; int alias_
 struct InSpec { int32_t step; int index; ggml_tensor *leaf = nullptr; int dt = -1; bool alias_target = false; int layout = 0; };
 
 /* host-made inputs (positions, masks) computed from a program input before each run */
+int64_t attr_i(const sk_step &s, const char *n, int64_t d);
+
 struct Aux { int kind; int32_t pos_step; ggml_tensor *t = nullptr; int64_t T = 0, MAX = 0, pad = 0, window = 0; };
 enum { AUX_ROWS, AUX_MASK };
 
@@ -624,13 +626,17 @@ bool Tr::step(uint32_t i)
 		break;
 	case SKOP_MUL:   /* silu(a) * b, the silu read by nothing else: one kernel (ggml's GLU), in the dtype of the product (the decomposition
 	                 * rounds silu(a) to it first: the fusion that the onnxruntime translation also makes, within silu's contract) */
-		for (int j = 0; j < 2; j++) {
+		for (int j = 0; j < 2; j++) {   /* (and gelu(a) * b: ggml's GEGLU, with gelu's own kernel arithmetic; not on the CPU, whose tanh gelu reads a Float16 table) */
 			const sk_step &sl = p->steps[s.operands[j]];
-			if (sl.kind != SK_STEP_OP || sl.op != SKOP_SILU || uses[s.operands[j]] != 1) continue;
+			bool gl = sl.kind == SK_STEP_OP && sl.op == SKOP_GELU && (!cpu || !attr_i(sl, "approximate", 0));
+			if (sl.kind != SK_STEP_OP || (sl.op != SKOP_SILU && !gl) || uses[s.operands[j]] != 1) continue;
 			ggml_tensor *a = v[sl.operands[0]].t, *b = O(1 - j).t;
 			if (!a || !b || !ggml_are_same_shape(a, b) || (dt != SK_FLOAT16 && dt != SK_FLOAT32)) break;
-			if (a->type == gtype(dt) && b->type == gtype(dt)) r = runs(ggml_swiglu_split(g, cont(a), cont(b)));
-			if (!r) r = as_dt(ggml_swiglu_split(g, f32(cont(a)), f32(cont(b))), dt);
+			auto glu = [&](ggml_tensor *x, ggml_tensor *y) {
+				return sl.op == SKOP_SILU ? ggml_swiglu_split(g, x, y) : attr_i(sl, "approximate", 0) ? ggml_geglu_split(g, x, y) : ggml_geglu_erf_split(g, x, y);
+			};
+			if (a->type == gtype(dt) && b->type == gtype(dt)) r = runs(glu(cont(a), cont(b)));
+			if (!r) r = as_dt(glu(f32(cont(a)), f32(cont(b))), dt);
 			break;
 		}
 		if (r) break;
