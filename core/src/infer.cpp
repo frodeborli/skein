@@ -464,7 +464,11 @@ bool infer(int op, const int64_t *iv, uint32_t niv, int adt, const Type *in, uin
 		return true;
 	}
 	case SKOP_CAST:
-		if (adt >= 0 && is_quant(adt) && x->dtype != adt) { ETYPE(e, "cast() cannot make a %s tensor (the block-quantised formats are read only)", dtname(adt)); return false; }
+		if (adt >= 0 && is_quant(adt) && x->dtype != adt && adt != SK_Q8_1) { ETYPE(e, "cast() cannot make a %s tensor (the block-quantised formats are read only, but Q8_1)", dtname(adt)); return false; }
+		if (adt == SK_Q8_1 && x->dtype >= 0 && x->dtype != SK_Q8_1) {   /* (quantize_row_q8_1: a float x whose last dimension is whole blocks of 32) */
+			if (!is_float(x->dtype)) { ETYPE(e, "cast() to Q8_1 quantises a floating point tensor, not %s", dtname(x->dtype)); return false; }
+			if (x->ndim == 0 || (x->ndim > 0 && x->dims[x->ndim - 1] >= 0 && x->dims[x->ndim - 1] % 32)) { ETYPE(e, "cast() to Q8_1 needs a last dimension of whole blocks of 32"); return false; }
+		}
 		if (x->dtype >= 0 && is_quant(x->dtype) && adt >= 0 && !is_float(adt)) { ETYPE(e, "a %s tensor dequantises to a floating point dtype, not %s", dtname(x->dtype), dtname(adt)); return false; }
 		*out = *x;
 		out->weak = 0;

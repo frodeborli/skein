@@ -949,6 +949,23 @@ ZEND_FUNCTION(Skein_matmul_nbits)
 	named(return_value, PS_OP_MatmulNbits, zs, 4, at, 3, 1);
 }
 
+ZEND_FUNCTION(Skein_quantize)
+{
+	zval *x;
+	zend_string *fmt = NULL;
+	ps_operand o;
+	sk_attr at;
+	sk_expr *r;
+
+	ZEND_PARSE_PARAMETERS_START(1, 2) Z_PARAM_ZVAL(x) Z_PARAM_OPTIONAL Z_PARAM_STR(fmt) ZEND_PARSE_PARAMETERS_END();
+	if (fmt && !zend_string_equals_literal(fmt, "q8_1")) { zend_argument_value_error(2, "must be \"q8_1\" (the one format skein quantises into)"); RETURN_THROWS(); }
+	if (!ps_operand_from_zval(x, 1, &o)) RETURN_THROWS();
+	at = a_dtype("dtype", SK_Q8_1);
+	r = ps_apply1(PS_OP_Cast, &o, 1, &at, 1);
+	ps_operand_release(&o);
+	RETURN_EXPR(r);
+}
+
 ZEND_FUNCTION(Skein_quantized)
 {
 	zend_object *t;

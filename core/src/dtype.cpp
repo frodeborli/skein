@@ -3,6 +3,8 @@
  * A loop with a switch per element: simple and exact, not fast. */
 #include "dtype.h"
 #include "codec.h"
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 
@@ -48,6 +50,7 @@ const DTypeDesc dtypes[SK_DTYPE_COUNT] = {
 	{ "Q4_K", "q4_k", K_FLOAT, 4, 0, SK_DLPACK_QUANT + 4, 256, 144 },
 	{ "Q5_K", "q5_k", K_FLOAT, 5, 0, SK_DLPACK_QUANT + 5, 256, 176 },
 	{ "Q6_K", "q6_k", K_FLOAT, 6, 0, SK_DLPACK_QUANT + 6, 256, 210 },
+	{ "Q8_1", "q8_1", K_FLOAT, 8, 0, SK_DLPACK_QUANT + 7, 32, 36 },
 };
 
 /* the value of element i of a block-quantised row (base: the row's first block) as llama.cpp's to_float() gives it (dequantize_row_*):
@@ -75,6 +78,7 @@ static double quant_get(int dt, const uint8_t *base, int64_t i)
 		return (float)((q - 16) * h(0));
 	}
 	case SK_Q8_0: return (float)((int8_t)b[2 + j] * h(0));   /* d, 32 int8: q * d */
+	case SK_Q8_1: return (float)((int8_t)b[4 + j] * h(0));   /* d, s, 32 int8: q * d */
 	case SK_Q4_K: {   /* d, dmin, 12 bytes of 6-bit scales and mins for 8 sub-blocks of 32, 128 bytes: chunks of 64 elements, the low nibbles the first 32 */
 		const uint8_t *sc = b + 4, *qs = b + 16;
 		int chunk = (int)(j / 64), within = (int)(j % 64), sub = chunk * 2 + (within >= 32), qbyte = chunk * 32 + within % 32;
@@ -194,7 +198,7 @@ void load(int dt, const uint8_t *p, int64_t i, wide *w)
 	case SK_BCOMPLEX32: w->cls = K_COMPLEX; w->re = buf_dec_BFLOAT16(ld<uint16_t>(p + i * 4)); w->im = buf_dec_BFLOAT16(ld<uint16_t>(p + i * 4 + 2)); return;
 	case SK_COMPLEX64: w->cls = K_COMPLEX; w->re = ld<float>(p + i * 8); w->im = ld<float>(p + i * 8 + 4); return;
 	case SK_COMPLEX128: w->cls = K_COMPLEX; w->re = ld<double>(p + i * 16); w->im = ld<double>(p + i * 16 + 8); return;
-	case SK_Q4_0: case SK_Q4_1: case SK_Q5_0: case SK_Q8_0: case SK_Q4_K: case SK_Q5_K: case SK_Q6_K: w->cls = K_FLOAT; w->re = quant_get(dt, p, i); return;
+	case SK_Q4_0: case SK_Q4_1: case SK_Q5_0: case SK_Q8_0: case SK_Q4_K: case SK_Q5_K: case SK_Q6_K: case SK_Q8_1: w->cls = K_FLOAT; w->re = quant_get(dt, p, i); return;
 	}
 }
 
@@ -263,7 +267,7 @@ void store(int dt, uint8_t *p, int64_t i, const wide *w)
 	case SK_BCOMPLEX32: st<uint16_t>(p + i * 4, buf_enc_BFLOAT16(w->cls == K_COMPLEX ? w->re : d)); st<uint16_t>(p + i * 4 + 2, buf_enc_BFLOAT16(w->im)); return;
 	case SK_COMPLEX64: st<float>(p + i * 8, (float)(w->cls == K_COMPLEX ? w->re : d)); st<float>(p + i * 8 + 4, (float)w->im); return;
 	case SK_COMPLEX128: st<double>(p + i * 16, w->cls == K_COMPLEX ? w->re : d); st<double>(p + i * 16 + 8, w->im); return;
-	default: return;   /* the block-quantised formats are read only (cast() into them is a type error) */
+	default: return;   /* the block-quantised formats are read only (cast() into them is a type error), but Q8_1: by blocks, in convert() */
 	}
 }
 
@@ -274,6 +278,28 @@ void convert(int src_dtype, const uint8_t *src, int64_t src_stride, int dst_dtyp
 	bool sp = dtypes[src_dtype].size == 0, dp = dtypes[dst_dtype].size == 0;
 
 	std::call_once(tab_once, tab_init);
+	if (dst_dtype == SK_Q8_1) {   /* whole blocks of 32 (n a multiple of 32, dst the first block): quantize_row_q8_1_ref of the values as Float32, bit for bit */
+		for (int64_t k0 = 0; k0 + 32 <= n; k0 += 32) {
+			float v[32], amax = 0.0f;
+			for (int j = 0; j < 32; j++) {
+				wide w;
+				load(src_dtype, src, sp ? k0 + j : (k0 + j) * src_stride, &w);
+				v[j] = (float)w.re;
+				amax = std::max(amax, std::fabs(v[j]));
+			}
+			const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+			uint8_t *b = dst + (k0 / 32) * 36;
+			int sum = 0;
+			for (int j = 0; j < 32; j++) {
+				int q = (int)roundf(v[j] * id);
+				b[4 + j] = (uint8_t)(int8_t)q;
+				sum += q;
+			}
+			uint16_t dh = buf_enc_FLOAT16(d), sh = buf_enc_FLOAT16((float)sum * d);
+			b[0] = (uint8_t)dh; b[1] = (uint8_t)(dh >> 8); b[2] = (uint8_t)sh; b[3] = (uint8_t)(sh >> 8);
+		}
+		return;
+	}
 	for (int64_t k = 0; k < n; k++) {
 		wide w;
 
