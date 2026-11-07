@@ -262,3 +262,42 @@ bring us measurably closer. Llama 1B Q8_0 vs llama.cpp CUDA 0.068 (exact 0.061),
 float differences (fusions, attention reading q in Float16, summation order), so tokens agree up to near-ties either way. What the definition
 buys is speed and memory: ggml-cuda 1.7-3x (Mistral 7B now fits), ggml-cpu on Q8_0 models at llama.cpp's speed. Vulkan pays 5-12 % for the
 explicit quantise/dequantise pair (one per activation, shared by q/k/v and gate/up).
+
+### After the node work (round 15, final)
+
+Nodes of one decode step (ours from SKEIN_GGML_TRACE; llama.cpp's by walking its graph with cb_eval, the same step; "compute" leaves out
+reshape/view/permute/transpose):
+
+| model | ours total / compute | llama.cpp total / compute | the difference |
+|---|---|---|---|
+| Llama 3.2 1B | 817 / 432 (was 1,049) | 502 / 310 | rope: 4 kernels (2 mul, roll, add) against ggml's one ROPE (96); the Q8_1 pairs in llama.cpp numerics |
+| Gemma 3 1B | 1,411 / 901 | 1,047 / 735 | rope (156); the embedding scale and Gemma's extra norms are the same in both |
+| Qwen3 1.7B | 1,389 / 844 | 986 / 650 | rope (168); q/k norms the same |
+
+ggml's ROPE computes its own angles (powf of the base per pair), not the model's cos/sin tables, so it is not the same operation and is not used.
+Closed this round: the copies around rope (it now runs in the heads' layout; interleaved pairs roll within the pair), the copies of attention_kv's
+inputs, the Float16 cast of new keys and values (set_rows converts), gelu(a) * b as GEGLU.
+
+Final tok/s (CPU 8 threads); tokens against llama.cpp on the same device:
+
+| model | definition | ggml-cuda | ggml-vulkan | ggml-cpu | tokens CUDA / Vulkan / CPU |
+|---|---|---|---|---|---|
+| Llama 3.2 1B Q8_0 | exact | 156 | 271 | 5.7 | = / = / = |
+| | llama.cpp | 338 | 251 | 20.2 | = / = / = |
+| Llama 3.2 1B Q4_K_M | exact | 155 | 283 | 5.7 | = / = / = |
+| | llama.cpp | 421 | 282 | 5.8 (dense K-quants) | = / = / = |
+| Gemma 3 1B Q8_0 | exact | 158 | 184 | 6.4 | token 0 (gap 0.23) / = / = |
+| | llama.cpp | 239 | 157 | 20.2 | token 0 (gap 0.23) / = / = |
+| Qwen3 1.7B Q8_0 | exact | 108 | 184 | 4.0 | = / = / = |
+| | llama.cpp | 223 | 151 | 17.0 | = / 4 (0.19) / 4 (0.02) |
+| Phi-3.5 Q4_K_M | exact | 55 | 164 | - | = / = / - |
+| | llama.cpp | 178 | 141 | - | = / = / - |
+| Mistral 7B Q4_K_M | exact | does not fit | 105 | - | - / 25 (0.03) / - |
+| | llama.cpp | 125 | 98 | - | 25 (0.07) / = / - |
+| Qwen3-30B-A3B Q4_K_M | exact | - | 97 | - | - / = / - |
+| | llama.cpp | 120 | 86 | - | 5 (0.09) / = / - |
+
+llama.cpp itself: CUDA 461 / 595 / 348 / 304 / 234 / 155 / 207, Vulkan 391 / 477 / 284 / 273 / 194 / 123 / 152, CPU 17.0 / 34.0 / 20.8 / 13.7 /
+12.4 / 5.9 / 7.5 (same order). ggml-vulkan with the exact definition is now 55-80 % of llama.cpp Vulkan, ggml-cuda with llama.cpp's numerics
+55-81 % of llama.cpp CUDA, ggml-cpu on Q8_0 models with llama.cpp's numerics at or above llama.cpp's CPU speed (it quantises activations to Q8_0
+blocks itself; we quantise once per activation and share it).
