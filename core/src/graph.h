@@ -124,6 +124,7 @@ namespace sk {
 /* sk_run's preparation: everything a run needs, resolved on the calling thread */
 struct RunPrep {
 	Bound *b = nullptr;                        /* the bound that runs (possibly an expansion) */
+	sk_context *ctx = nullptr;
 	std::shared_ptr<Compiled> c;
 	std::vector<const DLManagedTensorVersioned *> ins;
 	std::vector<const DLManagedTensorVersioned *> params;

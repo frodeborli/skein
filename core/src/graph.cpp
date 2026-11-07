@@ -878,6 +878,7 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 		b->be = be;
 	}
 	rp.b = b;
+	rp.ctx = ctx;
 	rp.c = b->compiled;
 	if ((be->b.flags & SK_BACKEND_STATIC_SHAPES) || getenv("SKEIN_SPECIALIZE_ALL")) {   /* the program specialised to these input shapes, compiled once per shape signature (the variable: to test the specialisation on any backend) */
 		std::shared_ptr<Compiled> c = specialised(g, b, be, rp);
@@ -911,14 +912,23 @@ sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const s
 
 /* ---- running ---- */
 
+/* a run the backend handed back (SK_E_UNSUPPORTED), on the reference backend: with every named operation decomposed (it runs none of them), its
+ * inputs found by name and its params and scalars as the decomposed bound has them */
 static sk_status run_reference(RunPrep &rp, DLManagedTensorVersioned **outs)
 {
 	Compiled *c = rp.c.get();
+	Bound *rb = rp.b;
 	{
 		std::lock_guard<std::mutex> g(c->ref_mu);
-		if (!c->ref_plan && reference_backend.compile(nullptr, &c->prog->p, nullptr, 0, &c->ref_plan) != SK_OK) return last_status();
+		if (rb->has_named && !(rb = decomposed_chain(rp.ctx, rp.b))) return last_status();   /* owned by rp.b */
+		if (!c->ref_plan && reference_backend.compile(nullptr, &rb->prog->p, nullptr, 0, &c->ref_plan) != SK_OK) return last_status();
 	}
-	return reference_backend.run(nullptr, c->ref_plan, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), outs);
+	if (rb == rp.b) return reference_backend.run(nullptr, c->ref_plan, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), outs);
+	std::vector<const DLManagedTensorVersioned *> ins(rb->names.size(), nullptr), params;
+	for (size_t i = 0; i < rb->names.size(); i++)
+		for (size_t k = 0; k < rp.b->names.size(); k++) if (rp.b->names[k] == rb->names[i]) ins[i] = rp.ins[k];
+	for (sk_expr *x : rb->params) params.push_back(x->tensor);
+	return reference_backend.run(nullptr, c->ref_plan, params.data(), ins.data(), rb->scalars.data(), outs);
 }
 
 sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorVersioned **outs, bool *wrote)

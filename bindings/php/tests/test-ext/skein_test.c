@@ -16,6 +16,7 @@
 static zend_long compiles, runs, frees, last_ninputs, last_nparams, last_nsteps, last_params_seen, payloads_freed;
 static zend_long ini_priority = -1;
 static bool supports_all = true;
+static bool run_unsupported;   /* bgt_set_run_unsupported(): every run is handed back (SK_E_UNSUPPORTED), as a backend does for what it finds it cannot run */
 static char last_label[128];
 static bool has_label;
 static const sk_host_api *host;
@@ -64,6 +65,7 @@ static sk_status t_run(void *state, void *plan, const DLManagedTensorVersioned *
 	double sum = 0;
 
 	runs++;
+	if (run_unsupported) return host->fail(SK_E_UNSUPPORTED, "the test backend hands this run back");
 	last_ninputs = p->ninputs;
 	last_nparams = p->nparams;
 	for (uint32_t i = 0; i < p->ninputs; i++) sum += first_element(inputs[i]);
@@ -164,6 +166,13 @@ PHP_FUNCTION(bgt_set_claims)
 	ZEND_HASH_FOREACH_VAL(names, z) {
 		if (Z_TYPE_P(z) == IS_STRING && nclaimed < 16) snprintf(claimed[nclaimed++], sizeof claimed[0], "%s", Z_STRVAL_P(z));
 	} ZEND_HASH_FOREACH_END();
+}
+
+PHP_FUNCTION(bgt_set_run_unsupported)
+{
+	bool v;
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_BOOL(v) ZEND_PARSE_PARAMETERS_END();
+	run_unsupported = v;
 }
 
 PHP_FUNCTION(bgt_set_supports)
@@ -324,6 +333,7 @@ ZEND_END_ARG_INFO()
 static const zend_function_entry functions[] = {
 	PHP_FE(bgt_stats, ai_none)
 	PHP_FE(bgt_set_supports, ai_one)
+	PHP_FE(bgt_set_run_unsupported, ai_one)
 	PHP_FE(bgt_device_tensor, ai_one)
 	PHP_FE(bgt_op_info, ai_one)
 	PHP_FE(bgt_promote, ai_two)

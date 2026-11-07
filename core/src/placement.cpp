@@ -1119,7 +1119,9 @@ sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, 
 		}
 		clear_error();
 		rs = st->be->b.run(st->be->b.state, st->plan, ps.data(), ins.data(), sc.data(), outs.data());
-		if (rs == SK_E_UNSUPPORTED && st->be->b.run != reference_backend.run) {   /* the reference backend defines this run (empty tensors ...): on the host */
+		bool named = false;   /* the reference backend runs no named operation: a stage with one keeps its backend's error */
+		for (uint32_t i = 0; i < sp.p.nsteps && !named; i++) named = sp.p.steps[i].kind == SK_STEP_OP && SKOP_IS_NAMED(sp.p.steps[i].op);
+		if (rs == SK_E_UNSUPPORTED && st->be->b.run != reference_backend.run && !named) {   /* the reference backend defines this run (empty tensors ...): on the host */
 			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s: %s; on the host instead\n", si, st->t->name, last_error()->message);
 			for (size_t k = 0; k < outs.size(); k++) outs[k] = direct[k] >= 0 ? outputs[direct[k]] : nullptr;
 			clear_error();

@@ -1,0 +1,27 @@
+--TEST--
+A run the backend hands back (SK_E_UNSUPPORTED) runs on the reference backend with every named operation decomposed, also those the backend claimed: the reference backend never receives an operation it cannot run
+--SKIPIF--
+<?php if (!extension_loaded('skein_test')) die('skip needs the skein_test extension'); ?>
+--FILE--
+<?php
+require __DIR__ . '/../../helpers.inc';
+use Buffers\DType;
+use Skein\{Input, Graph};
+
+$x = new Input('x', DType::Float64, [2, 4]);
+$w = T(DType::Float64, [4], [1, 2, 3, 4]);
+$g = new Graph(['y' => Skein\silu(Skein\rms_norm($x, $w, 1e-6) + Skein\softplus($x))]);
+$in = ['x' => T(DType::Float64, [2, 4], [1, -2, 3, -4, 0.5, 0.25, -1, 2])];
+$want = json_encode($g->withBackend('reference')->compute($in)[0]->jsonSerialize());
+bgt_set_claims(['rms_norm', 'silu']);
+bgt_set_run_unsupported(true);
+$got = json_encode($g->withBackend('test')->compute($in)[0]->jsonSerialize());
+echo $got === $want ? "as the reference\n" : "$got\n$want\n";
+// through a placement: a stage with a named operation is not run on the host stage-wise; the run as a whole is handed back and runs as above
+$got = json_encode($g->withBackend('test', ['devices' => ['test:test:0' => '1G']])->compute($in)[0]->jsonSerialize());
+echo $got === $want ? "placed: as the reference\n" : "$got\n$want\n";
+bgt_set_run_unsupported(false);
+?>
+--EXPECT--
+as the reference
+placed: as the reference
