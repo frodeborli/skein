@@ -29,5 +29,7 @@ cp "$dst/php/php_skein_api.h" "$dst/inc/ext/skein/"
 # 4. the test extension (a backend plugin and PHP helpers in one shared object)
 rm -rf "$dst/test-ext" && copydir "$here/bindings/php/tests/test-ext" "$dst/test-ext"
 (cd "$dst/test-ext" && $bin/phpize >/dev/null 2>&1 && ./configure --enable-skein-test --with-php-config=$bin/php-config CFLAGS="$cflags -I$dst/inc -I$here/core/include" LDFLAGS="-L$dst/cmake/core -Wl,-rpath,$dst/cmake/core" >/dev/null && make -j"$jobs" >>"$log" 2>&1) || { cat "$log"; exit 1; }
-if grep -E "warning:|error:" "$log" | grep -v "^ld: warning" ; then exit 1; fi
+# warnings fail the build on Linux (GCC); on macOS clang warns about the SDK's and PHP's headers too: only errors fail it there
+if [ "$(uname)" = Darwin ]; then pat="error:"; else pat="warning:|error:"; fi
+if grep -E "$pat" "$log" | grep -v "^ld: warning" ; then exit 1; fi
 echo "built $dst: cmake/core/libskein.so, buffers/modules/buffers.so, php/modules/skein.so, test-ext/modules/skein_test.so"

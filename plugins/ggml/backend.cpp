@@ -1,10 +1,11 @@
 /* The ggml backend of libskein: a program becomes one ggml graph per input shape signature (SK_BACKEND_STATIC_SHAPES), run on one ggml device
- * (ggml-vulkan, ggml-cuda, ggml-hip, whatever the ggml build has; the CPU is left to the other backends).
+ * (ggml-vulkan, ggml-cuda, ggml-hip, ggml-metal, ggml-cpu: whatever the ggml build has).
  *
  * Numerics. Operations of Float16 and BFloat16 values are computed in Float32 and rounded back (as the onnxruntime translation does); integer
  * values (Int64 positions and token ids) are held as Int32 and their arithmetic (add, sub, mul, arange, the cast to a float) runs in Float32, exact
  * below 2^24 in magnitude. A product with a block-quantised weight multiplies in floating point: ggml's integer dot products, which quantise the
- * activation to 8 bits, are turned off on Vulkan (GGML_VK_DISABLE_MMVQ); on CUDA, where they cannot be, such products are not supported. The
+ * activation to 8 bits, are turned off on Vulkan (GGML_VK_DISABLE_MMVQ), and Metal has none; on CUDA and the CPU, where they cannot be turned off, the
+ * weight is dequantised once into a dense matrix (NOTES.md). The
  * 4-bit AWQ product (matmul_nbits, group 32) multiplies the exact weights (q - z) s: with zero points they are Q5_0 blocks (d = s, the 5-bit
  * value q - z + 16), without them Q4_0 (q - 8); on CUDA (and for Float32 scales) a dense Float32 matrix (NOTES.md).
  * argmax as skein_std writes it (the first index of the largest) is found exactly with ggml_argmax (Tr::argmax).
@@ -25,7 +26,9 @@
 #include <algorithm>
 #include <cmath>
 #include <dlfcn.h>
+#ifdef __linux__
 #include <link.h>
+#endif
 #include <unistd.h>
 #include <cstdarg>
 #include <cstdio>
@@ -68,6 +71,7 @@ struct Dev {
 	                                       * ggml-vulkan with MMVQ off, ggml-metal (mul_mv reads float activations; mul_mm, for batches over 8,
 	                                       * stages them as half, as llama.cpp's Metal does). ggml-cuda and ggml-cpu quantise the activation. */
 	bool cpu = false;                     /* ggml-cpu: also its Float16 x Float32 products round the activation to Float16 */
+	bool unified = false;                 /* its memory is the host's (ggml-cpu, Metal on Apple silicon): physical id "host", reported host-accessible */
 	uint64_t total = 0;
 	sk_backend_device info{};
 };
@@ -1691,22 +1695,28 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		x.dev = d;
 		x.float_qmm = kind == "vulkan" || kind == "metal";
 		x.cpu = kind == "cpu";
+		x.unified = x.cpu || kind == "metal";
 		x.name = "ggml-" + kind + ":" + std::to_string(idx);
 		size_t fr = 0, tot = 0;
 		ggml_backend_dev_memory(d, &fr, &tot);
 		x.total = tot;
 		ggml_backend_dev_props props;
 		ggml_backend_dev_get_props(d, &props);
-		x.phys = x.cpu ? "host" : props.device_id ? phys_of(props.device_id) : x.name;
+		x.phys = x.unified ? "host" : props.device_id ? phys_of(props.device_id) : x.name;   /* (one memory: the planner counts it once) */
 		devs.push_back(x);
 	}
 	/* ggml's registry unloads its backend libraries at exit, under the threads that the GPU drivers keep running: the process then crashes on the
 	 * way out. Pin them (and the drivers) for the life of the process. */
+#ifdef __linux__
 	dl_iterate_phdr([](dl_phdr_info *info, size_t, void *) -> int {
 		const char *n = info->dlpi_name;
 		if (n && *n && (strstr(n, "libggml") || strstr(n, "libvulkan") || strstr(n, "nvidia") || strstr(n, "libcuda"))) dlopen(n, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
 		return 0;
 	}, nullptr);
+#else   /* (elsewhere libggml itself, which holds the registry; Metal keeps no driver threads of its own) */
+	Dl_info li;
+	if (dladdr((void *)ggml_backend_dev_count, &li) && li.dli_fname) dlopen(li.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
+#endif
 	for (size_t i = 0; i < devs.size(); i++) {
 		sk_backend_device bd{};
 		bd.name = devs[i].name.c_str();
@@ -1714,7 +1724,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		bd.dlpack_device_type = kDLExtDev;
 		bd.dlpack_device_id = DEV_BASE + (int)i;
 		bd.memory_bytes = devs[i].total;
-		bd.host_accessible = false;
+		bd.host_accessible = devs[i].unified;   /* (for the planner: no link cost to the host; the tensors are still the plugin's, kDLExtDev) */
 		dev_list.push_back(bd);
 	}
 	sk_backend b;

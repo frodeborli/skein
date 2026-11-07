@@ -50,10 +50,11 @@ function close(mixed $a, mixed $b, float $tol): bool
     if (is_infinite((float)$a) || is_infinite((float)$b)) return $a == $b;
     return abs($a - $b) <= $tol * \max(1.0, abs($a), abs($b));
 }
-/** the command line this script runs under, up to the script (the same php and -d options), for the subprocesses (Linux: /proc/self/cmdline) */
+/** the command line this script runs under, up to the script (the same php and -d options), for the subprocesses (Linux: /proc/self/cmdline; elsewhere ps) */
 function php_cmd(): string
 {
     $argv = explode("\0", rtrim((string)@file_get_contents('/proc/self/cmdline'), "\0"));
+    if ($argv === ['']) $argv = preg_split('/\s+/', trim((string)@shell_exec('ps -o args= -p ' . getmypid())));   // (no /proc: macOS; paths without spaces)
     $out = [];
     foreach ($argv as $a) { if (str_ends_with($a, 'hardware-test.php')) break; $out[] = escapeshellarg($a); }
     return $out ? implode(' ', $out) : escapeshellarg(PHP_BINARY);

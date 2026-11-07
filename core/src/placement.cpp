@@ -14,6 +14,9 @@
 #include <algorithm>
 #include <chrono>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #include <cstddef>
 #include <functional>
 #include <unistd.h>
@@ -379,8 +382,13 @@ sk_status make_target(PPlan *pl, const std::string &spec, std::unique_ptr<pl_tar
 		t->mem_total = found->memory_bytes;
 		snprintf(t->phys, sizeof t->phys, "%s", found->physical_id && *found->physical_id ? found->physical_id : found->name);
 	} else {
+#ifdef __APPLE__
+		uint64_t ram = 0; size_t len = sizeof ram;
+		if (sysctlbyname("hw.memsize", &ram, &len, nullptr, 0) == 0) t->mem_total = ram;
+#else
 		long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGE_SIZE);
 		if (pages > 0 && psz > 0) t->mem_total = (uint64_t)pages * (uint64_t)psz;
+#endif
 		snprintf(t->phys, sizeof t->phys, "host");
 	}
 	snprintf(t->label, sizeof t->label, "%s", t->name);

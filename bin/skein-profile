@@ -27,6 +27,7 @@ $o = getopt('', ['thorough', 'json', 'out::', 'no-save', 'backends::', 'help', '
 // the PHP options of this process (-n, -d extension=...): the child that measures a backend's own memory is started with them
 $child_args = [];
 $cmdline = explode("\0", rtrim((string)@file_get_contents('/proc/self/cmdline'), "\0"));
+if ($cmdline === ['']) $cmdline = preg_split('/\s+/', trim((string)@shell_exec('ps -o args= -p ' . getmypid())));   // (no /proc: macOS; paths without spaces)
 for ($i = 1; $i < count($cmdline) && @realpath($cmdline[$i]) !== realpath(__FILE__); $i++) $child_args[] = $cmdline[$i];
 if (isset($o['help'])) { echo "usage: skein-profile [--thorough] [--json] [--out=FILE] [--no-save] [--backends=iree,onnxruntime,ggml,reference]\n"; exit(0); }
 $thorough = isset($o['thorough']);
@@ -254,7 +255,9 @@ function host_info(): array
             'link_speed' => trim(@file_get_contents("$p/current_link_speed") ?: ''), 'link_width' => trim(@file_get_contents("$p/current_link_width") ?: ''),
             'max_link_speed' => trim(@file_get_contents("$p/max_link_speed") ?: ''), 'max_link_width' => trim(@file_get_contents("$p/max_link_width") ?: '')];
     }
-    return ['cpu' => $cpu, 'threads' => (int)trim((string)@shell_exec('nproc')), 'numa_nodes' => count($nodes), 'pci_display' => $pci, 'php' => PHP_VERSION];
+    if (PHP_OS_FAMILY === 'Darwin') $cpu = trim((string)@shell_exec('sysctl -n machdep.cpu.brand_string 2>/dev/null'));
+    $threads = (int)trim((string)@shell_exec(PHP_OS_FAMILY === 'Darwin' ? 'sysctl -n hw.ncpu' : 'nproc'));
+    return ['cpu' => $cpu, 'threads' => $threads, 'numa_nodes' => count($nodes), 'pci_display' => $pci, 'php' => PHP_VERSION];
 }
 
 // ---- the backend's own memory on a GPU: context, arenas, workspaces (what the planner reserves per target) ----

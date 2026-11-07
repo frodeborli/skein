@@ -173,3 +173,58 @@ onnxruntime runs none of these files (it has no kernels for GGUF's block types: 
 on 72 texts. ggml-vulkan reaches 35-65 % of llama.cpp's CUDA build (52-80 % of its Vulkan one): the per-node cost of the graphs as translated
 (more nodes than llama.cpp's hand-written graphs: casts for each operation's rounding). ggml-cuda dequantises block-quantised weights to
 Float16 once (its own products quantise the activation) and is CPU-bound at about 12 us a node, cause not found (ledger row 50).
+
+## Round 14: Float32 activations, the sliding window, ggml-cuda, ggml-cpu
+
+GGUF models are built as llama.cpp defines them: Float32 activations, Float16 key/value caches (`CausalLM::$cacheDtype`). Gemma 3's local
+layers attend over their window (`attention_kv(..., window: 512)`). Steady decode tok/s; tokens against llama.cpp's CPU build (32 or 24 steps);
+llama.cpp from round 13 (CUDA, Vulkan: `llama-bench -ngl 99`), CPU `llama-bench -ngl 0 -t 8` on the 2 x 14-core Xeon E5-2697 v3:
+
+| model (file) | nodes/step | tokens vs llama.cpp | ggml-vulkan | ggml-cuda | ggml-cpu (8 thr.) | llama.cpp CUDA | Vulkan | CPU |
+|---|---|---|---|---|---|---|---|---|
+| Llama-3.2-1B-Instruct Q8_0 | 1,049 | identical | 227-243 | 136 | 7.1 | 461 | 391 | 17.0 |
+| Llama-3.2-1B-Instruct Q4_K_M | 1,049 | identical | 248 | 135 | 5.7 | 595 | 477 | 34.0 |
+| gemma-3-1b-it Q8_0 | 1,567 | identical | 154 | 148 | 8.2 | 348 | 284 | 20.8 |
+| Qwen3-1.7B Q8_0 | 1,529 | identical | 165 | 105 | 4.0 | 304 | 273 | 13.7 |
+| Phi-3.5-mini-instruct Q4_K_M | 1,680 | identical | 143 | 54 | 1.9 | 234 | 194 | 12.4 |
+| Mistral-7B-Instruct-v0.3 Q4_K_M | 2,056 | identical | 97 | - (dense: 29 GB) | not run (29 GB) | 155 | 123 | 5.9 |
+| Qwen3-30B-A3B Q4_K_M | 4,509 | swap at 5 (llama.cpp CPU gap 0.049); identical to llama.cpp's CUDA and Vulkan builds | 87 | - | - | 207 | 152 | 7.5 |
+
+Float32 activations are faster than round 13's Float16 on Vulkan (181 -> 227-243 for Llama 1B): fewer casts, and the product kernels take
+Float32 activations natively. The MoE's token-5 swap is llama.cpp's CPU against its own GPUs: on CUDA and Vulkan llama.cpp picks the token we pick.
+
+Gemma 3 beyond the window (1,253 prompt + 600 tokens, teacher-forced along llama.cpp's tokens): our logit of its best token is 0.059 from its top
+logit on average against llama.cpp Vulkan (0.12 against its CPU, which disagrees with its own CUDA build at token 1), 3 argmax swaps, all where
+llama.cpp's two best were within 0.072. Without the window 547 of 600 steps differ (mean 20).
+
+ggml-cuda (nsys, Llama 1B): its CUDA graphs engage (46 graph launches for 47 steps, 1.7 ms of CPU each); the round-13 hypothesis (graphs not
+used) does not hold for Float32. The step is GPU-bound on the dense Float32 weights: mul_mat_vec_f reads 4 bytes a weight (5 GB a step for 1B,
+~900 GB/s), where llama.cpp's MMVQ reads ~1 byte and quantises the activation to q8_1. ggml-cuda has no kernel that multiplies a block-quantised
+weight by a float activation: MMVQ/MMQ quantise the activation, cuBLAS rounds the dequantised weight to Float16. Experiment (not committed):
+ggml-cuda with its own quantised products gives Llama 1B 268 tok/s (tokens identical over 32), Mistral 7B 111 (first difference at 25, gap
+0.41). Matching llama.cpp CUDA needs that numerics decision (an opt-in "ggml's quantised products" option would be one form), not plugin work.
+The ggml-cuda concat kernels of rope (about 20 launches a rope, 0.84 ms of 7.4 ms a step) are gone: rope is roll(x) times a signed sin table.
+
+ggml-cpu (device ggml-cpu:0, option threads=N, default half the hardware threads): it quantises the activation of block-quantised products
+(vec_dot_type Q8_0/Q8_K) and rounds the activation to Float16 for Float16 weights, so both kinds of weight become dense Float32 (exact); its
+tanh gelu reads a Float16 table, so that one is built from ggml's tanh. Flash attention with a Float16 cache reads q in Float16 (llama.cpp's CPU
+does the same; within attention's 1e-3 contract). Bound by memory on the dense weights: 0.25-0.4 of llama.cpp's CPU speed; 7B and larger need
+the dense size in RAM. Thread scaling on this two-socket box is flat to negative past 8 (NUMA): llama.cpp's is too (17.7 at 28, 11.8 at 56).
+
+## macOS / Metal (prepared round 14, no Mac work yet)
+
+The audit of 2026-11-07 (B1-B5, R1-R4, W1-W8, S1-S4) is fixed in the repo where it was code: link.h/dl_iterate_phdr only on Linux (elsewhere the
+plugin pins libggml through dladdr), libggml by CMAKE_SHARED_LIBRARY_SUFFIX, the onnxruntime plugin off by default on Apple, tools/build.sh fails
+on warnings only on Linux, MTL devices are ggml-metal:N (kind metal, placement's PL_METAL), unified devices (Metal, ggml-cpu) report
+host_accessible and physical id "host" so the planner counts that memory once, the host's RAM through hw.memsize, skein-profile and
+hardware-test without /proc or nproc, phpt expectations without device names. `tools/macos-bringup.sh` builds and checks it all on the Mac.
+
+Metal and quantised products (from the audit, not measured): ggml-metal has no activation quantisation. Its matrix-vector kernels (decode,
+batches up to 8) read float activations and accumulate in float: the plugin treats Metal as Vulkan (float_qmm: block-quantised weights are used
+as they are, mul_mat_id for experts). Its matrix-matrix kernel (batches over 8: prefill chunks) stages activation and weight tiles as half, as
+llama.cpp's Metal build does: prefill logits then carry Float16 rounding of the activation. Compare with llama.cpp Metal (NGL=99) as the control.
+
+Left for Monday and later: weights without a copy on unified memory (S2: ggml_backend_dev_buffer_from_host_ptr over the mapped GGUF, tensors
+placed with ggml_backend_tensor_alloc; halves peak memory at load, no effect on tok/s); host reads of Metal results without a copy (S3);
+kDLMetal export (S4); the onnxruntime plugin on macOS (malloc_trim, posix_fadvise, .dylib names); ASan with clang's runtime (tools/asan.sh).
+NVML memory reporting has its fallback already (process_mem fails without NVML: used = total - free from ggml).
