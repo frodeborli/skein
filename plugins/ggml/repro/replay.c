@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 typedef struct {
 	int32_t op, type; int64_t ne[4]; uint64_t nb[4]; int32_t op_params[16], flags, src[10], view_src; uint64_t view_offs; char name[64];
@@ -91,7 +92,11 @@ static float *run(ggml_backend_t be, FILE *f, const char *mode, int64_t *counts,
 		free(b);
 	}
 	int reps = getenv("REPS") ? atoi(getenv("REPS")) : 1;
+	struct timespec t0, t1;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
 	for (int q = 0; q < reps; q++) if (ggml_backend_graph_compute(be, gf) != GGML_STATUS_SUCCESS) { fprintf(stderr, "compute failed\n"); exit(1); }
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	if (getenv("REPS")) fprintf(stderr, "%s: %.3f ms a compute\n", ggml_backend_name(be), ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) * 1e-6) / reps);
 	size_t total = 0; *nout = 0;
 	for (uint32_t i = 0; i < nrec; i++) if (recs[i].flags & GGML_TENSOR_FLAG_OUTPUT) { counts[(*nout)++] = ggml_nelements(t[i]); total += (size_t)ggml_nelements(t[i]); }
 	float *out = malloc(total * 4), *o = out;

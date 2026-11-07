@@ -275,17 +275,25 @@ struct Plan {
 	std::vector<Aux> aux;
 	std::vector<std::pair<int32_t, std::vector<uint8_t>>> wdata;   /* weights made on the host at translation, uploaded after allocation */
 	std::vector<std::pair<int32_t, ggml_tensor *>> wparams;        /* params uploaded as they are */
+	std::map<ggml_tensor *, std::string> wkey;   /* weights that other plans may have made already: what they are made of (a captured tensor, how) */
+	std::vector<std::shared_ptr<struct WBuf>> held;   /* the weight memory of the plans whose weights this one uses, and its own */
 	std::mutex run_mu;
 	~Plan()
 	{
 		if (galloc) ggml_gallocr_free(galloc);
-		if (wbuf) ggml_backend_buffer_free(wbuf);
 		if (ibuf) ggml_backend_buffer_free(ibuf);
 		if (gctx) ggml_free(gctx);
 		if (ictx) ggml_free(ictx);
 		if (wctx) ggml_free(wctx);
 	}
 };
+
+/* the weight memory of a plan, shared with the plans that use its weights (a model's step with and without logits, its prefill, ...: the
+ * weights once on the device): freed with the last of them */
+struct WBuf { ggml_backend_buffer_t b = nullptr; ~WBuf() { if (b) ggml_backend_buffer_free(b); } };
+std::mutex wcache_mu;
+struct WEntry { std::weak_ptr<WBuf> owner; ggml_backend_buffer_t buffer; void *data; };   /* buffer: the weight's own (ggml splits a large allocation into several) */
+std::map<std::string, WEntry> wcache;   /* key (device, source, transform) -> where the weight is */
 
 /* ---- the translation ---- */
 
@@ -339,7 +347,8 @@ struct Tr {
 				float x = t->type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(((const ggml_fp16_t *)b)[q]) : ggml_bf16_to_fp32(((const ggml_bf16_t *)b)[q]);
 				memcpy(f.data() + 4 * q, &x, 4);
 			}
-			return c = host_weight(GGML_TYPE_F32, ne, std::move(f));
+			char key[48]; snprintf(key, sizeof key, "f32:%p", (const void *)b);
+			return c = host_weight(GGML_TYPE_F32, ne, std::move(f), key);
 		}
 		return c = ggml_cast(g, t, GGML_TYPE_F32);
 	}
@@ -380,9 +389,10 @@ struct Tr {
 	ggml_tensor *shape_tmpl(const int64_t ne[4], ggml_type t = GGML_TYPE_F32) { return ggml_new_tensor_4d(g, t, ne[0], ne[1], ne[2], ne[3]); }
 
 	/* a host-made weight of the plan (Float32, or a GGUF block type), shape ne, bytes */
-	ggml_tensor *host_weight(ggml_type type, const int64_t ne[4], std::vector<uint8_t> &&bytes)
+	ggml_tensor *host_weight(ggml_type type, const int64_t ne[4], std::vector<uint8_t> &&bytes, const std::string &key = "")
 	{
 		ggml_tensor *t = ggml_new_tensor_4d(w, type, ne[0], ne[1], ne[2], ne[3]);
+		if (!key.empty() && !check) pl->wkey[t] = std::to_string(pl->dev) + "|" + key + "|" + std::to_string((int)type) + "|" + std::to_string(ggml_nelements(t));
 		pl->wdata.emplace_back((int32_t)pl->wdata.size(), std::move(bytes));
 		ggml_set_name(t, ("w" + std::to_string(pl->wdata.size() - 1)).c_str());
 		return t;
@@ -507,6 +517,11 @@ bool Tr::step(uint32_t i)
 		if (s.dtype == SK_INT64) return no("an Int64 weight");
 		ggml_tensor *wt = ggml_new_tensor_4d(w, t, ne[0], ne[1], ne[2], ne[3]);
 		pl->wparams.emplace_back(s.index, wt);
+		if (!check && p->params && p->params[s.index]) {   /* (keyed by its memory: the same captured tensor in another plan) */
+			const DLManagedTensorVersioned *pt = p->params[s.index];
+			char key[96]; snprintf(key, sizeof key, "p:%p:%llu", (const void *)((const uint8_t *)pt->dl_tensor.data + pt->dl_tensor.byte_offset), (unsigned long long)ggml_nbytes(wt));
+			pl->wkey[wt] = std::to_string(pl->dev) + "|" + key + "|" + std::to_string((int)wt->type);
+		}
 		if (t == GGML_TYPE_F16 || t == GGML_TYPE_BF16) param_of[wt] = (int32_t)i;
 		v[i] = { wt, s.dtype };
 		return true;
@@ -538,7 +553,7 @@ bool Tr::step(uint32_t i)
 	auto O = [&](uint32_t j) -> Val & { return v[s.operands[j]]; };
 	int nd = s.ndim, dt = s.dtype;
 	ggml_tensor *r = nullptr;
-	if (dt >= 0 && !is_floatish(dt) && dt != SK_INT32 && dt != SK_INT64) return no("%s of dtype %d", s.op_name, dt);
+	if (dt >= 0 && !is_floatish(dt) && dt != SK_INT32 && dt != SK_INT64 && !(s.op == SKOP_TAKE && SK_DTYPE_IS_QUANT(dt))) return no("%s of dtype %d", s.op_name, dt);
 	switch (s.op) {
 	case SKOP_RESHAPE: case SKOP_CONTIGUOUS: r = shaped(O(0).t, ne); dt = O(0).dt; break;
 	case SKOP_PERMUTE_DIMS: r = permute(*this, O(0).t, nd, s.iv); dt = O(0).dt; break;
@@ -670,7 +685,8 @@ bool Tr::step(uint32_t i)
 						if (half) ggml_fp32_to_fp16_row(f.data(), (ggml_fp16_t *)dense.data(), n);
 						else memcpy(dense.data(), f.data(), (size_t)n * 4);
 					}
-					wt = host_weight(half ? GGML_TYPE_F16 : GGML_TYPE_F32, wne, std::move(dense));
+					char key[48]; snprintf(key, sizeof key, "dq:%p", (const void *)qb);
+					wt = host_weight(half ? GGML_TYPE_F16 : GGML_TYPE_F32, wne, std::move(dense), key);
 				}
 			} else if (wt->type != GGML_TYPE_F16 && wt->type != GGML_TYPE_F32 && wt->type != GGML_TYPE_BF16) return no("a weight of type %s", ggml_type_name(wt->type));
 		} else {
@@ -679,18 +695,38 @@ bool Tr::step(uint32_t i)
 		}
 		ggml_tensor *xa = cont(O(0).t);   /* a Float16 activation as it is: the product accumulates in Float32 either way */
 		if (!(xa->type == GGML_TYPE_F16 && wt->type == GGML_TYPE_F16)) xa = f32(xa);
+		if (wt->ne[0] != xa->ne[0]) return no("a product of mismatched shapes");
+		if (xa->ne[2] % wt->ne[2] || xa->ne[3] % wt->ne[3]) {   /* (ggml broadcasts the weight's batch only: one activation for a batch of weights, the experts of a mixture) */
+			if (wt->ne[2] % xa->ne[2] || wt->ne[3] % xa->ne[3]) return no("a product whose batch dimensions do not broadcast");
+			xa = ggml_repeat(g, f32(xa), ggml_new_tensor_4d(g, GGML_TYPE_F32, xa->ne[0], xa->ne[1], wt->ne[2], wt->ne[3]));
+		}
 		r = ggml_mul_mat(g, wt, xa);
 		ggml_mul_mat_set_prec(r, GGML_PREC_F32);
 		if (xa->type != GGML_TYPE_F32 && !runs(r)) { r = ggml_mul_mat(g, wt, f32(xa)); ggml_mul_mat_set_prec(r, GGML_PREC_F32); }
 		r = as_dt(r, dt);
 		break;
 	}
+	case SKOP_TOPK_VALUES: case SKOP_TOPK_INDICES: {   /* ggml's argsort (descending) of a row: the order of equal values (and of NaN) is ggml's, not the lower index first */
+		const sk_step &x = p->steps[s.operands[0]];
+		int64_t k = s.iv[0], ax = s.iv[1];
+		if (ax != x.ndim - 1 || !s.iv[2]) return no("topk() other than the largest along the last axis");
+		ggml_tensor *xf = f32(cont(O(0).t));
+		int64_t len = xf->ne[0], rows = ggml_nelements(xf) / len;
+		ggml_tensor *idx = ggml_cont(g, ggml_argsort_top_k(g, ggml_reshape_2d(g, xf, len, rows), (int)k));   /* I32 [k, rows] */
+		if (s.op == SKOP_TOPK_INDICES) { r = idx; dt = SK_INT32; break; }
+		if (rows != 1) return no("topk() values of more than one row");
+		r = as_dt(ggml_get_rows(g, ggml_reshape_2d(g, xf, 1, len), ggml_reshape_1d(g, idx, k)), dt);
+		break;
+	}
 	case SKOP_TAKE: {
 		const sk_step &x = p->steps[s.operands[0]], &ix = p->steps[s.operands[1]];
-		if (s.iv[0] != 0 || x.ndim != 2 || ix.ndim > 2) return no("take() other than rows of a matrix");
-		ggml_tensor *idx = O(1).t;
+		if (s.iv[0] != 0 || x.ndim < 2 || ix.ndim > 2) return no("take() other than along the first axis");
+		ggml_tensor *idx = O(1).t, *src = cont(O(0).t);
 		if (idx->type != GGML_TYPE_I32) return no("take() with indices of type %s", ggml_type_name(idx->type));
-		r = ggml_get_rows(g, O(0).t, cont(ggml_reshape_1d(g, cont(idx), ggml_nelements(idx))));
+		int64_t rowlen = ggml_nelements(src) / x.dims[0];
+		ggml_tensor *src2 = src->ne[1] == x.dims[0] && x.ndim == 2 ? src : ggml_reshape_2d(g, src, rowlen, x.dims[0]);   /* whole rows (of blocks, for a block-quantised one: a mixture's experts) */
+		r = ggml_get_rows(g, src2, cont(ggml_reshape_1d(g, cont(idx), ggml_nelements(idx))));
+		if (SK_DTYPE_IS_QUANT(dt)) { v[i] = { shaped(r, ne), SK_FLOAT32 }; return true; }   /* ggml dequantises the rows (to_float): the cast that reads them is then an ordinary one */
 		r = as_dt(shaped(r, ne), dt);
 		break;
 	}
@@ -794,7 +830,8 @@ bool Tr::named(uint32_t i, const sk_step &s)
 					int64_t n = st(1).dims[st(1).ndim - 1], ne[4] = { n, 1, 1, 1 };
 					std::vector<uint8_t> b((size_t)n * 4);
 					for (int64_t k = 0; k < n; k++) { float f; memcpy(&f, wb + 4 * k, 4); f = f + 1.0f; memcpy(b.data() + 4 * k, &f, 4); }
-					wv = host_weight(GGML_TYPE_F32, ne, std::move(b));
+					char key[48]; snprintf(key, sizeof key, "w+1:%p", (const void *)wb);
+					wv = host_weight(GGML_TYPE_F32, ne, std::move(b), key);
 				} else wv = f32(as_dt(ggml_scale_bias(g, wv, 1.0f, 1.0f), hd));
 			}
 			h = ggml_mul(g, h, wv);
@@ -976,7 +1013,8 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			}
 			int64_t wne[4] = { K, N, 1, 1 }, ne[4];
 			ggml_tensor *xa = f32(cont(O(0).t));
-			ggml_tensor *y = ggml_mul_mat(g, host_weight(GGML_TYPE_F32, wne, std::move(wf)), ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K));
+			char key[96]; snprintf(key, sizeof key, "nbd:%p:%p:%p", (const void *)qb, (const void *)sb, (const void *)zb);
+			ggml_tensor *y = ggml_mul_mat(g, host_weight(GGML_TYPE_F32, wne, std::move(wf), key), ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K));
 			ggml_mul_mat_set_prec(y, GGML_PREC_F32);
 			if (!ne_of(s, ne)) return false;
 			v[i] = { as_dt(shaped(y, ne), x.dtype), x.dtype };
@@ -1003,7 +1041,8 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			} else for (int j = 0; j < 16; j++) blk[2 + j] = (uint8_t)(e[j] | e[j + 16] << 4);
 		}
 		int64_t wne[4] = { K, N, 1, 1 };
-		ggml_tensor *wq = host_weight(q5 ? GGML_TYPE_Q5_0 : GGML_TYPE_Q4_0, wne, std::move(wbytes));
+		char wkey_[96]; snprintf(wkey_, sizeof wkey_, "nb:%p:%p:%p", (const void *)qb, (const void *)sb, (const void *)zb);
+		ggml_tensor *wq = host_weight(q5 ? GGML_TYPE_Q5_0 : GGML_TYPE_Q4_0, wne, std::move(wbytes), wkey_);
 		ggml_tensor *xa = cont(O(0).t);   /* a Float16 activation as it is (the product dequantises to Float32 and accumulates in Float32) */
 		if (xa->type != GGML_TYPE_F16 && xa->type != GGML_TYPE_F32) xa = f32(xa);
 		ggml_tensor *y = ggml_mul_mat(g, wq, ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K));
@@ -1387,9 +1426,33 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	pl->p = p;
 	if (!translate(pl.get(), p, false, why, sizeof why)) return fail(SK_E_UNSUPPORTED, "ggml: %s", why);
 	/* weights: the captured tensors and the ones made here, uploaded once */
-	pl->wbuf = ggml_backend_alloc_ctx_tensors(pl->wctx, pl->be);
-	if (!pl->wbuf && ggml_get_first_tensor(pl->wctx)) return fail(SK_E_DEVICE, "ggml: no memory for the weights");
+	std::set<ggml_tensor *> shared;   /* the weights another plan has on the device already: used where they are */
+	{
+		std::lock_guard<std::mutex> lk(wcache_mu);
+		for (auto &kv : pl->wkey) {
+			auto it = wcache.find(kv.second);
+			if (it == wcache.end()) continue;
+			std::shared_ptr<WBuf> h = it->second.owner.lock();
+			if (!h) { wcache.erase(it); continue; }
+			kv.first->data = it->second.data;
+			kv.first->buffer = it->second.buffer;
+			pl->held.push_back(h);
+			shared.insert(kv.first);
+		}
+	}
+	bool any_own = false;
+	for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t && !any_own; t = ggml_get_next_tensor(pl->wctx, t)) any_own = !t->data;
+	pl->wbuf = any_own ? ggml_backend_alloc_ctx_tensors(pl->wctx, pl->be) : nullptr;
+	if (!pl->wbuf && any_own) return fail(SK_E_DEVICE, "ggml: no memory for the weights");
+	if (pl->wbuf) {
+		auto own = std::make_shared<WBuf>();
+		own->b = pl->wbuf;
+		pl->held.push_back(own);
+		std::lock_guard<std::mutex> lk(wcache_mu);
+		for (auto &kv : pl->wkey) if (!shared.count(kv.first)) { wcache[kv.second] = { own, kv.first->buffer, kv.first->data }; }
+	}
 	for (auto &wp : pl->wparams) {
+		if (shared.count(wp.second)) continue;
 		const DLManagedTensorVersioned *t = p->params ? p->params[wp.first] : nullptr;
 		if (!t) return fail(SK_E_INVALID_ARGUMENT, "ggml: the plan needs the captured tensors (SK_BACKEND_CONST_PARAMS)");
 		GT *gt = gt_of(t);
@@ -1401,7 +1464,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		const char *nm = ggml_get_name(t);
 		if (nm[0] != 'w') continue;
 		size_t k = (size_t)atoi(nm + 1);
-		if (k < pl->wdata.size()) { ggml_backend_tensor_set(t, pl->wdata[k].second.data(), 0, ggml_nbytes(t)); std::vector<uint8_t>().swap(pl->wdata[k].second); }
+		if (k < pl->wdata.size()) { if (!shared.count(t)) ggml_backend_tensor_set(t, pl->wdata[k].second.data(), 0, ggml_nbytes(t)); std::vector<uint8_t>().swap(pl->wdata[k].second); }
 	}
 	pl->ibuf = ggml_backend_alloc_ctx_tensors(pl->ictx, pl->be);
 	pl->galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(pl->be));

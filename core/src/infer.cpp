@@ -294,8 +294,10 @@ bool infer(int op, const int64_t *iv, uint32_t niv, int adt, const Type *in, uin
 	*out = Type();
 	out->dtype = -1;
 	out->ndim = -1;
-	for (uint32_t k = 0; k < n; k++) {   /* a block-quantised tensor is read by cast() only: the dequantisation */
-		if (in[k].dtype >= 0 && is_quant(in[k].dtype) && op != SKOP_CAST) {
+	for (uint32_t k = 0; k < n; k++) {   /* a block-quantised tensor is read by cast() only (the dequantisation), and taken along an axis before its
+	                                      * last (whole rows of blocks: the experts of a mixture, the rows of an embedding) */
+		bool rows = op == SKOP_TAKE && k == 0 && niv > 0 && in[0].ndim > 1 && (iv[0] < 0 ? iv[0] + in[0].ndim : iv[0]) < in[0].ndim - 1;
+		if (in[k].dtype >= 0 && is_quant(in[k].dtype) && op != SKOP_CAST && !rows) {
 			ETYPE(e, "%s() cannot read a %s tensor: cast() it to a floating point dtype (the dequantisation) first", op_names[op], dtname(in[k].dtype));
 			return false;
 		}
