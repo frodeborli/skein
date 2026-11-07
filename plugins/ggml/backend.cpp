@@ -329,6 +329,7 @@ struct Tr {
 	}
 
 	std::map<ggml_tensor *, ggml_tensor *> as_f32;   /* one Float32 copy of a value, whatever reads it */
+	std::map<ggml_tensor *, ggml_tensor *> signed_sin;   /* rope: [-sin first half, sin second half] of a table, once for every layer that reads it */
 	std::map<ggml_tensor *, int32_t> param_of;
 	std::set<ggml_tensor *> heads_t;   /* results in LAYOUT_HEADS_T */   /* the weights (Float16, BFloat16): their step */
 	ggml_tensor *f32(ggml_tensor *t)
@@ -907,6 +908,12 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		if (attr_i(s, "interleaved", 0)) {   /* pairs (x0, x1) ...: [-x1, x0 ...] */
 			ggml_tensor *xp = ggml_reshape_4d(g, xr, 2, rd / 2, xr->ne[1], xr->ne[2] * xr->ne[3]);
 			rot = ggml_reshape_4d(g, ggml_concat(g, ggml_neg(g, cols(xp, 1, 1)), cols(xp, 0, 1), 0), rd, xr->ne[1], xr->ne[2], xr->ne[3]);
+		} else if (rd == D && D % 2 == 0 && sn->ne[0] == D) {   /* rot(x) sin = roll(x, D/2) [-sin1, sin2]: the same products (a sign moved), one kernel instead of a concat of copies */
+			ggml_tensor *&ss = signed_sin[sn];
+			if (!ss) ss = ggml_concat(g, ggml_neg(g, cols(sn, 0, D / 2)), cols(sn, D / 2, D / 2), 0);
+			ggml_tensor *rolled = runs(ggml_roll(g, xr, (int)(D / 2), 0, 0, 0));
+			if (rolled) { v[i] = { as_dt(ggml_add(g, ggml_mul(g, xr, cs), ggml_mul(g, rolled, ss)), st(0).dtype), st(0).dtype }; return true; }
+			rot = ggml_concat(g, ggml_neg(g, cols(xr, rd / 2, rd - rd / 2)), cols(xr, 0, rd / 2), 0);
 		} else rot = ggml_concat(g, ggml_neg(g, cols(xr, rd / 2, rd - rd / 2)), cols(xr, 0, rd / 2), 0);
 		ggml_tensor *r = ggml_add(g, ggml_mul(g, xr, cs), ggml_mul(g, rot, sn));
 		int dt = st(0).dtype;
@@ -1320,6 +1327,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			if (t->view_src && bound.count(t->view_src)) { t->data = (char *)t->view_src->data + t->view_offs; t->buffer = t->view_src->buffer; }
 		}
 	}
+	if (getenv("SKEIN_GGML_BINDTRACE") && ggml_graph_n_nodes(pl->gf) > 500) { fprintf(stderr, "bind:"); for (auto &r : restore) fprintf(stderr, " %s=%p", r.first->name, r.first->data); fprintf(stderr, "\n"); }   /* TEMP */
 	auto tr1 = std::chrono::steady_clock::now();
 	/* the allocation of the graph's own memory stays from run to run while the same tensors are bound to memory of their own (an allocation walks
 	 * every node: about 0.1 ms a run for a few thousand) */
