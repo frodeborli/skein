@@ -1,0 +1,39 @@
+--TEST--
+ggml: a delta-rule state kept on the device from step to step (held in ggml's order, transposed per head) computes as the reference backend, and reads back in its own order
+--SKIPIF--
+<?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
+--FILE--
+<?php
+require __DIR__ . '/../named_ops.inc';
+use Buffers\{Buffer, DType};
+use Skein\{Graph, Input};
+foreach (Skein\backends()['ggml'] as $name) {
+    $d = new Skein\ggml\Device($name);
+    foreach ([[16, 2, 4], [64, 2, 2]] as [$dk, $hk, $hv]) {
+        mt_srand(5);
+        $I = ['q' => new Input('q', DType::Float32, [1, 1, $hk, $dk]), 'k' => new Input('k', DType::Float32, [1, 1, $hk, $dk]), 'v' => new Input('v', DType::Float32, [1, 1, $hv, $dk]),
+            'g' => new Input('g', DType::Float32, [1, 1, $hv]), 'b' => new Input('b', DType::Float32, [1, 1, $hv]), 's' => new Input('s', DType::Float32, [1, $hv, $dk, $dk])];
+        [$o, $sn] = Skein\gated_delta_rule($I['q'], $I['k'], $I['v'], Skein\neg(Skein\exp($I['g'])), Skein\sigmoid($I['b']), $I['s']);
+        $g = new Graph(['o' => $o, 's' => $sn]);
+        $gg = $g->withBackend('ggml', ['device' => $name]);
+        $sref = nop_rand([1, $hv, $dk, $dk], 0.3);
+        $sdev = $sref->to($d);
+        $out = Buffer::fromString(str_repeat("\0", 4 * $hv * $dk))->view(DType::Float32, [1, 1, $hv, $dk])->to($d);
+        $worst = 0.0;
+        for ($step = 0; $step < 4; $step++) {
+            $in = ['q' => nop_rand([1, 1, $hk, $dk]), 'k' => nop_rand([1, 1, $hk, $dk]), 'v' => nop_rand([1, 1, $hv, $dk]), 'g' => nop_rand([1, 1, $hv], 0.5), 'b' => nop_rand([1, 1, $hv], 0.5)];
+            $w = $g->withBackend('reference')->compute($in + ['s' => $sref]);
+            $sref = $w[1];
+            $gg->computeInto(['o' => $out, 's' => $sdev], $in + ['s' => $sdev]);   /* the state stays on the device, in place */
+            $a = nop_flat($w[0]); $b = nop_flat($out);
+            foreach ($a as $j => $x) $worst = max($worst, abs($x - $b[$j]));
+        }
+        $a = nop_flat($sref); $b = nop_flat($sdev);
+        $ws = 0.0; foreach ($a as $j => $x) $ws = max($ws, abs($x - $b[$j]));
+        printf("%s dk=%d: outputs %s, state %s\n", $name, $dk, $worst < 1e-4 ? 'as the reference' : "differ by $worst", $ws < 1e-4 ? 'as the reference' : "differs by $ws");
+    }
+}
+?>
+--EXPECTF--
+%Aggml-vulkan:0 dk=16: outputs as the reference, state as the reference
+ggml-vulkan:0 dk=64: outputs as the reference, state as the reference

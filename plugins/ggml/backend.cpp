@@ -77,6 +77,32 @@ ggml_backend_t backend_of(int d)
 	return devs[d].be;
 }
 
+/* the same on the host: m matrices of d x d Float32 */
+void heads_transpose_host(float *x, int64_t d, int64_t m)
+{
+	for (int64_t h = 0; h < m; h++) {
+		float *a = x + h * d * d;
+		for (int64_t i = 0; i < d; i++) for (int64_t j = i + 1; j < d; j++) std::swap(a[i * d + j], a[j * d + i]);
+	}
+}
+
+/* every trailing d x d matrix of t (Float32, [d, d, ...] in ggml's order, in device memory) transposed in place: the layout of a delta-rule
+ * state changed where it crosses the boundary of the plans that keep it in ggml's order (once, not per step) */
+void heads_transpose(ggml_tensor *t, int dev)
+{
+	ggml_init_params ip = { 8 * ggml_tensor_overhead() + ggml_graph_overhead_custom(8, false), nullptr, true };
+	ggml_context *c = ggml_init(ip);
+	ggml_tensor *o = ggml_cont(c, ggml_transpose(c, t));
+	ggml_cgraph *gf = ggml_new_graph_custom(c, 8, false);
+	ggml_build_forward_expand(gf, o);
+	ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_of(dev)));
+	bool ok = ggml_gallocr_alloc_graph(ga, gf) && ggml_backend_graph_compute(backend_of(dev), gf) == GGML_STATUS_SUCCESS;
+	if (ok) ggml_backend_tensor_copy(o, t);
+	else fprintf(stderr, "ggml plugin: a state could not be turned around (%s)\n", devs[dev].name.c_str());
+	ggml_gallocr_free(ga);
+	ggml_free(c);
+}
+
 int dev_by_name(const char *name)
 {
 	for (size_t i = 0; i < devs.size(); i++) if (devs[i].name == name) return (int)i;
@@ -114,7 +140,9 @@ struct GT {
 	ggml_backend_buffer_t buf = nullptr;
 	int dev = -1;
 	bool i64 = false;
+	int layout = 0;   /* LAYOUT_HEADS_T: a [.., d, d] state held with each d x d matrix transposed (ggml_gated_delta_net's order); 0: as its shape says */
 };
+enum { LAYOUT_PLAIN = 0, LAYOUT_HEADS_T = 1 };
 
 /* the live device tensors: a DLPack tensor of ggml memory has the GT as its data pointer (ggml's device addresses are not unique across buffers), so a
  * view of it that another library made (Buffers wraps it in its own DLPack tensor) still finds it */
@@ -218,10 +246,10 @@ struct Val { ggml_tensor *t = nullptr; int dt = -1; };
 struct Plan;
 
 /* how a result is written: a value of the graph (copied into the destination), or the memory of a bound input that the graph updated in place */
-struct OutSpec { int32_t step; ggml_tensor *t = nullptr; int dt = -1; int alias_input = -1; };
+struct OutSpec { int32_t step; ggml_tensor *t = nullptr; int dt = -1; int alias_input = -1; int layout = 0; };
 
 /* an input leaf bound per run: the program input index, its leaf, how it arrives */
-struct InSpec { int32_t step; int index; ggml_tensor *leaf = nullptr; int dt = -1; bool alias_target = false; };
+struct InSpec { int32_t step; int index; ggml_tensor *leaf = nullptr; int dt = -1; bool alias_target = false; int layout = 0; };
 
 /* host-made inputs (positions, masks) computed from a program input before each run */
 struct Aux { int kind; int32_t pos_step; ggml_tensor *t = nullptr; int64_t T = 0, MAX = 0, pad = 0; };
@@ -289,7 +317,8 @@ struct Tr {
 	}
 
 	std::map<ggml_tensor *, ggml_tensor *> as_f32;   /* one Float32 copy of a value, whatever reads it */
-	std::map<ggml_tensor *, int32_t> param_of;   /* the weights (Float16, BFloat16): their step */
+	std::map<ggml_tensor *, int32_t> param_of;
+	std::set<ggml_tensor *> heads_t;   /* results in LAYOUT_HEADS_T */   /* the weights (Float16, BFloat16): their step */
 	ggml_tensor *f32(ggml_tensor *t)
 	{
 		if (t->type == GGML_TYPE_F32) return t;
@@ -873,13 +902,27 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		}
 		ggml_tensor *vv = f32(cont(O(2).t));
 		ggml_tensor *gg = ggml_reshape_4d(g, f32(cont(O(3).t)), 1, Hv, T, B), *bb = ggml_reshape_4d(g, f32(cont(O(4).t)), 1, Hv, T, B);
-		/* the state: ours [B, Hv, dk, dv] (dv fastest), ggml's per head transposed (dk fastest) */
-		ggml_tensor *s0 = ggml_cont(g, ggml_transpose(g, ggml_reshape_4d(g, f32(cont(O(5).t)), dv, dk, Hv, B)));
+		/* the state: ours [B, Hv, dk, dv] (dv fastest), ggml's per head transposed (dk fastest). A state that is an input of the program, read
+		 * by nothing else, Float32: its memory holds ggml's order (LAYOUT_HEADS_T, the tensors keep the tag; their meaning is unchanged: the
+		 * plugin turns them around where they leave its plans), else transposed in and out here */
+		const sk_step &ss = st(5);
+		InSpec *sin = nullptr;
+		bool out_direct = false;   /* the new state is a result of the program as it is (its RESULT step read by nothing else) */
+		for (uint32_t j = i + 1; j < p->nsteps && !out_direct; j++) {
+			const sk_step &rs = p->steps[j];
+			if (rs.kind != SK_STEP_OP || rs.op != SKOP_RESULT || rs.operands[0] != (int32_t)i || rs.iv[0] != 1 || uses[j] != 1) continue;
+			for (uint32_t k = 0; k < p->noutputs; k++) if (p->outputs[k] == (int32_t)j) out_direct = true;
+		}
+		if (out_direct && ss.kind == SK_STEP_INPUT && uses[s.operands[5]] == 1 && ss.dtype == SK_FLOAT32 && dk == dv)
+			for (InSpec &is : pl->ins) if (is.step == s.operands[5] && !is.alias_target) sin = &is;
+		if (sin) sin->layout = LAYOUT_HEADS_T;
+		ggml_tensor *s0 = sin ? O(5).t : ggml_cont(g, ggml_transpose(g, ggml_reshape_4d(g, f32(cont(O(5).t)), dv, dk, Hv, B)));
 		ggml_tensor *r = ggml_gated_delta_net(g, q, k, vv, gg, bb, s0, 1);
 		ggml_tensor *o = ggml_view_4d(g, r, dv, Hv, T, B, dv * 4, dv * Hv * 4, dv * Hv * T * 4, 0);
 		ggml_tensor *sn = ggml_view_4d(g, r, dk, dv, Hv, B, dk * 4, dk * dv * 4, dk * dv * Hv * 4, (size_t)dv * Hv * T * B * 4);
-		ggml_tensor *sout = ggml_cont(g, ggml_transpose(g, sn));   /* back to dv fastest */
-		res[i] = { { ggml_cont(g, o), SK_FLOAT32 }, { sout, SK_FLOAT32 } };
+		ggml_tensor *sout = sin ? ggml_cont(g, sn) : ggml_cont(g, ggml_transpose(g, sn));   /* (back to dv fastest) */
+		if (sin) heads_t.insert(sout);
+		res[i] = { { ggml_is_contiguous(o) ? o : ggml_cont(g, o), SK_FLOAT32 }, { sout, SK_FLOAT32 } };   /* (the output: a view of the first part) */
 		return true;
 	}
 	case SKOP_MATMUL_NBITS: {
@@ -990,6 +1033,7 @@ bool translate(Plan *pl, const sk_program *p, bool check, char *why, size_t whyl
 		int want = p->steps[sl].dtype == SK_INT64 ? SK_INT32 : p->steps[sl].dtype;
 		o.t = v.t->type == gtype(want) ? (ggml_is_contiguous(v.t) ? v.t : ggml_cont(pl->gctx, v.t)) : ggml_cast(pl->gctx, v.t, gtype(want));
 		o.dt = p->steps[sl].dtype;
+		o.layout = tr.heads_t.count(v.t) ? LAYOUT_HEADS_T : LAYOUT_PLAIN;
 		ggml_set_output(o.t);
 		ggml_build_forward_expand(pl->gf, o.t);
 		/* a cache updated in place: its result is a view of the bound input */
@@ -1102,6 +1146,8 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		const DLManagedTensorVersioned *t = inputs[is.index];
 		GT *gt = gt_of(t);
 		ggml_tensor *leaf = is.leaf;
+		if (gt && gt->layout != is.layout && gt->dev == pl->dev) { heads_transpose(gt->t, gt->dev); gt->layout = is.layout; }   /* (a state crossing into or out of ggml's order: once) */
+		else if (gt && gt->dev != pl->dev && gt->layout != LAYOUT_PLAIN) { heads_transpose(gt->t, gt->dev); gt->layout = LAYOUT_PLAIN; }   /* (another device's: read as it means) */
 		/* a cache updated in place: the output's memory, which holds the input's contents first */
 		if (is.alias_target) {
 			int k = -1;
@@ -1138,7 +1184,10 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			std::vector<int32_t> b((size_t)n);
 			for (int64_t k = 0; k < n; k++) { int64_t x; memcpy(&x, src + 8 * k, 8); b[k] = (int32_t)x; }
 			ggml_backend_tensor_set(leaf, b.data(), 0, (size_t)n * 4);
-		} else ggml_backend_tensor_set(leaf, src, 0, ggml_nbytes(leaf));
+		} else {
+			ggml_backend_tensor_set(leaf, src, 0, ggml_nbytes(leaf));
+			if (is.layout == LAYOUT_HEADS_T) heads_transpose(leaf, pl->dev);   /* from the host: into ggml's order */
+		}
 	}
 	for (size_t k = 0; k < pl->scalars.size(); k++) {
 		int32_t step = -1;
@@ -1222,6 +1271,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		GT *dg = gt_of(dst);
 		if (dg && dg->dev == pl->dev && ggml_nbytes(dg->t) == ggml_nbytes(o.t)) {
 			if (!same_memory(dg->t, o.t)) ggml_backend_tensor_copy(o.t, dg->t);
+			dg->layout = o.layout;
 			continue;
 		}
 		if (dst && dst->dl_tensor.device.device_type == kDLCPU && contiguous(dst->dl_tensor)) {
@@ -1232,12 +1282,14 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 				ggml_backend_tensor_get(o.t, b.data(), 0, (size_t)n * 4);
 				for (int64_t q = 0; q < n; q++) { int64_t x = b[q]; memcpy(d + 8 * q, &x, 8); }
 			} else ggml_backend_tensor_get(o.t, d, 0, ggml_nbytes(o.t));
+			if (o.layout == LAYOUT_HEADS_T) heads_transpose_host((float *)d, o.t->ne[0], ggml_nelements(o.t) / (o.t->ne[0] * o.t->ne[0]));
 			continue;
 		}
 		if (dst) { st = fail(SK_E_UNSUPPORTED, "ggml: a destination in memory it cannot write"); break; }
 		GT *n = gt_new(pl->dev, s.dtype, s.ndim, s.dims);
 		if (!n) { st = fail(SK_E_DEVICE, "ggml: no memory for a result"); break; }
 		ggml_backend_tensor_copy(o.t, n->t);
+		n->layout = o.layout;
 		outputs[k] = &n->m;
 	}
 	for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
@@ -1332,7 +1384,7 @@ sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *ds
 		if (src->dl_tensor.ndim > 4 || !contiguous(src->dl_tensor)) return fail(SK_E_UNSUPPORTED, "ggml: a tensor of more than 4 dimensions or with gaps");
 		GT *n = gt_new(d, dt, src->dl_tensor.ndim, src->dl_tensor.shape);
 		if (!n) return fail(SK_E_DEVICE, "ggml: no memory on %s", dst_device);
-		if (sg) ggml_backend_tensor_copy(sg->t, n->t);
+		if (sg) { ggml_backend_tensor_copy(sg->t, n->t); n->layout = sg->layout; }
 		else if (src->dl_tensor.device.device_type == kDLCPU) {
 			const uint8_t *p = (const uint8_t *)src->dl_tensor.data + src->dl_tensor.byte_offset;
 			if (dt == SK_INT64) {
@@ -1349,6 +1401,7 @@ sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *ds
 	/* to the host: a malloc'd copy */
 	struct HostT { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM]; void *mem; };
 	HostT *h = new HostT();
+	if (sg->layout != LAYOUT_PLAIN) { heads_transpose(sg->t, sg->dev); sg->layout = LAYOUT_PLAIN; }   /* its meaning, in its own order */
 	size_t bytes = ggml_nbytes(sg->t);
 	h->mem = malloc(sg->i64 ? bytes * 2 + 1 : bytes ? bytes : 1);
 	ggml_backend_tensor_get(sg->t, h->mem, 0, bytes);
@@ -1372,7 +1425,9 @@ sk_status g_copy(void *, DLManagedTensorVersioned *dst, const DLManagedTensorVer
 {
 	GT *dg = gt_of(dst), *sg = gt_of(src);
 	if (!dg && !sg) return SK_E_UNSUPPORTED;
-	if (dg && sg) { if (ggml_nbytes(dg->t) != ggml_nbytes(sg->t)) return SK_E_UNSUPPORTED; ggml_backend_tensor_copy(sg->t, dg->t); return SK_OK; }
+	if (dg && sg) { if (ggml_nbytes(dg->t) != ggml_nbytes(sg->t)) return SK_E_UNSUPPORTED; ggml_backend_tensor_copy(sg->t, dg->t); dg->layout = sg->layout; return SK_OK; }
+	if (sg && sg->layout != LAYOUT_PLAIN) { heads_transpose(sg->t, sg->dev); sg->layout = LAYOUT_PLAIN; }
+	if (dg) dg->layout = LAYOUT_PLAIN;
 	GT *gt = dg ? dg : sg;
 	const DLManagedTensorVersioned *h = dg ? src : dst;
 	if (h->dl_tensor.device.device_type != kDLCPU || !contiguous(h->dl_tensor)) return SK_E_UNSUPPORTED;
