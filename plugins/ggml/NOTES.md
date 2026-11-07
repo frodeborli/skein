@@ -113,3 +113,15 @@ measured 29.9 ms: **76 %** (round 10: 61 %). Per target: the onnxruntime stages 
 ggml-vulkan stage 432 GB/s of its Q5_0 bytes (365 before). The planner's own profile places the 27B exactly as the hand-written one did. For the
 0.8B it does worse (144 against 160 tok/s at caps 1200M / 2600M): its operations are latency, and a skein operation is about 1.5 ggml nodes on
 Vulkan where onnxruntime replays one graph; the profile's per-operation latency (a chain of small products) does not see that.
+
+## Round 12: the casts that stay
+
+Without changing a result (Frode's rule: each operation keeps its defined rounding), these went: a Float16 key or value written into a Float16
+cache as it is (set_rows takes Float16), and the causal convolution's window built in Float16 (the new state is part of it, the same values;
+one cast of the window to Float32 for the kernel instead of two). What stays, per decode step of the 27B's ggml stage, and why:
+
+* the result of every product (128) and of every norm (66) rounded to Float16: ggml's kernels compute in Float32 and write Float32, the model's
+  value is the Float16 rounding of it, and no ggml kernel writes Float16 from a Float32 accumulation;
+* Float16 values widened to Float32 for kernels that only take Float32 (rms_norm's input where it computes in Float32, the delta rule's q, k, v,
+  rope, the convolution window): exact, but a node each, as ggml has no such kernel with Float16 input and Float32 arithmetic;
+* the model's own casts (64).

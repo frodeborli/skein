@@ -790,8 +790,16 @@ bool Tr::named(uint32_t i, const sk_step &s)
 	case SKOP_CAUSAL_CONV1D: {   /* x [B, T, C], state [B, C, K-1], w [C, K] -> y [B, T, C], the new state [B, C, K-1] */
 		const sk_step &xs = st(0), &ss = st(1);
 		int64_t T = xs.dims[1], C = xs.dims[2], B = xs.dims[0], K1 = ss.dims[2];
-		ggml_tensor *xt = ggml_cont(g, ggml_transpose(g, ggml_reshape_3d(g, f32(cont(O(0).t)), C, T, B)));   /* [T, C, B] in ggml's order: ours [B, C, T] */
-		ggml_tensor *win = ggml_concat(g, f32(cont(O(1).t)), xt, 0);   /* [K-1+T, C, B] */
+		ggml_tensor *x0 = cont(O(0).t), *s0 = cont(O(1).t), *win = nullptr, *win_own = nullptr;
+		if (x0->type == s0->type && x0->type == GGML_TYPE_F16) {   /* the window in the dtype of x and the state: the new state is a part of it, exactly */
+			ggml_tensor *xt16 = ggml_cont(g, ggml_transpose(g, ggml_reshape_3d(g, x0, C, T, B)));
+			win_own = runs(ggml_concat(g, s0, xt16, 0));
+			if (win_own) win = f32(win_own);
+		}
+		if (!win) {
+			ggml_tensor *xt = ggml_cont(g, ggml_transpose(g, ggml_reshape_3d(g, f32(x0), C, T, B)));   /* [T, C, B] in ggml's order: ours [B, C, T] */
+			win = ggml_concat(g, f32(s0), xt, 0);   /* [K-1+T, C, B] */
+		}
 		ggml_tensor *wf = f32(cont(O(2).t)), *y = runs(ggml_ssm_conv(g, win, wf));   /* [C, T, B] */
 		if (!y) {   /* (ggml-cuda's kernel takes other shapes): the taps as products and sums, in Float32 */
 			int64_t K = wf->ne[0];
@@ -804,7 +812,8 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			y = ggml_cont(g, ggml_permute(g, y, 1, 0, 2, 3));   /* [T, C, B] -> [C, T, B] */
 		}
 		if (attr_i(s, "silu", 0)) y = ggml_silu(g, y);
-		ggml_tensor *ns = ggml_cont(g, ggml_view_3d(g, win, K1, C, B, win->nb[1], win->nb[2], (size_t)T * win->nb[0]));
+		ggml_tensor *wv = win_own ? win_own : win;
+		ggml_tensor *ns = ggml_cont(g, ggml_view_3d(g, wv, K1, C, B, wv->nb[1], wv->nb[2], (size_t)T * wv->nb[0]));
 		res[i] = { { as_dt(y, xs.dtype), xs.dtype }, { as_dt(ns, ss.dtype), ss.dtype } };
 		return true;
 	}
@@ -874,7 +883,10 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		ggml_tensor *k4 = ggml_reshape_4d(g, cont(O(1).t), D, Hk, T, B), *v4 = ggml_reshape_4d(g, cont(O(2).t), D, Hk, T, B);
 		k4 = ggml_cont(g, ggml_permute(g, k4, 0, 2, 1, 3));   /* [D, T, Hk, B] */
 		v4 = ggml_cont(g, ggml_permute(g, v4, 0, 2, 1, 3));
-		ggml_tensor *kc = ggml_set_rows(g, O(3).t, f32(k4), rows), *vc = ggml_set_rows(g, O(4).t, f32(v4), rows);
+		auto rows_src = [&](ggml_tensor *x, ggml_tensor *cache) { return x->type == cache->type || x->type == GGML_TYPE_F32 ? x : f32(x); };   /* (Float16 into a Float16 cache as it is: the same values) */
+		ggml_tensor *kc = runs(ggml_set_rows(g, O(3).t, rows_src(k4, O(3).t), rows)), *vc = runs(ggml_set_rows(g, O(4).t, rows_src(v4, O(4).t), rows));
+		if (!kc) kc = ggml_set_rows(g, O(3).t, f32(k4), rows);
+		if (!vc) vc = ggml_set_rows(g, O(4).t, f32(v4), rows);
 		/* the mask: key m visible to the query at p + i when m <= p + i (Float16, rows padded as the kernels want) */
 		int64_t pad = T;   /* no padding of the rows in this ggml */
 		ggml_tensor *mask = aux_of(AUX_MASK, pad);
