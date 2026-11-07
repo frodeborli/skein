@@ -23,6 +23,8 @@ abstract class CausalLM
     /** the dtype of the key/value caches: the compute dtype unless the model's definition has another (GGUF files: Float16, as llama.cpp keeps them) */
     public readonly DType $cacheDtype;
 
+    private ?\WeakMap $quantised = null;
+
     /**
      * @param string $numerics "exact": a product with a block-quantised weight multiplies the dequantised weight by the activation as it is; "llama.cpp":
      *        the activation is quantised to Q8_1 first (Skein\quantize()) where llama.cpp's integer products do that and their arithmetic is the product of
@@ -42,8 +44,9 @@ abstract class CausalLM
     /** the activation x of a product with the weight $name as the model's numerics have it (see the constructor) */
     protected function act(Tensor|Expression $x, string $name): Tensor|Expression
     {
-        if ($this->numerics !== 'llama.cpp' || !in_array($this->weights->quantFormat($name), ['q8_0', 'q4_k', 'q5_k', 'q6_k'], true)) return $x;
-        return cast(\Skein\quantize($this->dtype === DType::Float32 ? $x : cast($x, DType::Float32)), $this->dtype);
+        if ($this->numerics !== 'llama.cpp' || !in_array($this->weights->quantFormat($name), ['q8_0', 'q4_k', 'q5_k', 'q6_k'], true) || !is_object($x)) return $x;
+        $this->quantised ??= new \WeakMap();   // (one quantisation of an activation that several products read: q, k and v; gate and up)
+        return $this->quantised[$x] ??= cast(\Skein\quantize($this->dtype === DType::Float32 ? $x : cast($x, DType::Float32)), $this->dtype);
     }
 
     /** new keys or values in the dtype of the caches (as they are when it is the compute dtype) */
