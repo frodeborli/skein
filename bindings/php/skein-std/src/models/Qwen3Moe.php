@@ -36,8 +36,9 @@ class Qwen3Moe extends Llama
             return cast(take($this->weights->quantFormat($name) !== null ? $this->weights->quantized($name) : $this->weights->get($name), $idx, 0), $this->dtype);
         };
         $xb = reshape($x, [1, 1, $hid]);
-        $h = silu(matmul($xb, permute_dims($e('gate_proj'), [0, 2, 1]))) * matmul($xb, permute_dims($e('up_proj'), [0, 2, 1]));   // [k, 1, ff]
-        $y = matmul($h, permute_dims($e('down_proj'), [0, 2, 1]));   // [k, 1, hid]
+        $a = fn($v, string $n) => $this->act($v, $this->prefix . $p . "experts.$n.weight");
+        $h = silu(matmul($a($xb, 'gate_proj'), permute_dims($e('gate_proj'), [0, 2, 1]))) * matmul($a($xb, 'up_proj'), permute_dims($e('up_proj'), [0, 2, 1]));   // [k, 1, ff]
+        $y = matmul($a($h, 'down_proj'), permute_dims($e('down_proj'), [0, 2, 1]));   // [k, 1, hid]
         return reshape(sum($y * reshape(cast($w, $this->dtype), [$k, 1, 1]), 0), [1, 1, $hid]);
     }
 }

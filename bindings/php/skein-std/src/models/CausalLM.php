@@ -23,10 +23,27 @@ abstract class CausalLM
     /** the dtype of the key/value caches: the compute dtype unless the model's definition has another (GGUF files: Float16, as llama.cpp keeps them) */
     public readonly DType $cacheDtype;
 
-    public function __construct(public readonly Weights $weights, array $config, public readonly DType $dtype = DType::Float32, protected string $prefix = 'model.', ?DType $cacheDtype = null)
+    /**
+     * @param string $numerics "exact": a product with a block-quantised weight multiplies the dequantised weight by the activation as it is; "llama.cpp":
+     *        the activation is quantised to Q8_1 first (Skein\quantize()) where llama.cpp's integer products do that and their arithmetic is the product of
+     *        the two dequantised operands: weights in Q8_0, Q4_K, Q5_K and Q6_K (ggml-cuda's MMVQ for every batch; its MMQ, for more than 8 rows, sums
+     *        the activation's unquantised values for the minimums of Q4_K and Q5_K: a backend runs those as the definition says, not as MMQ). Q4_0, Q4_1,
+     *        Q5_0 and Q5_1 keep the float activation: llama.cpp folds their offsets with the float sum of the activation, which is no product of
+     *        dequantised operands. Dense weights (F32, F16, BF16) keep it too, as in llama.cpp.
+     */
+    public function __construct(public readonly Weights $weights, array $config, public readonly DType $dtype = DType::Float32, protected string $prefix = 'model.', ?DType $cacheDtype = null,
+        public readonly string $numerics = 'exact')
     {
         $this->config = $config;
         $this->cacheDtype = $cacheDtype ?? $dtype;
+        if ($numerics !== 'exact' && $numerics !== 'llama.cpp') throw new \ValueError("numerics must be 'exact' or 'llama.cpp', not '$numerics'");
+    }
+
+    /** the activation x of a product with the weight $name as the model's numerics have it (see the constructor) */
+    protected function act(Tensor|Expression $x, string $name): Tensor|Expression
+    {
+        if ($this->numerics !== 'llama.cpp' || !in_array($this->weights->quantFormat($name), ['q8_0', 'q4_k', 'q5_k', 'q6_k'], true)) return $x;
+        return cast(\Skein\quantize($this->dtype === DType::Float32 ? $x : cast($x, DType::Float32)), $this->dtype);
     }
 
     /** new keys or values in the dtype of the caches (as they are when it is the compute dtype) */
@@ -116,7 +133,7 @@ abstract class CausalLM
     protected function linear(Tensor|Expression $x, string $name): Expression
     {
         if ($this->weights->has($this->prefix . $name . '.weight')) {
-            $y = matmul($x, permute_dims($this->w($name . '.weight'), [1, 0]));
+            $y = matmul($this->act($x, $this->prefix . $name . '.weight'), permute_dims($this->w($name . '.weight'), [1, 0]));
             return $this->weights->has($this->prefix . $name . '.bias') ? $y + $this->w($name . '.bias') : $y;   // (Qwen2's q, k, v biases)
         }
         return Quantized::linear($this->weights, $this->prefix . $name, $x, $this->dtype);

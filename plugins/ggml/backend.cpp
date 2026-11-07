@@ -565,7 +565,7 @@ bool Tr::step(uint32_t i)
 	auto O = [&](uint32_t j) -> Val & { return v[s.operands[j]]; };
 	int nd = s.ndim, dt = s.dtype;
 	ggml_tensor *r = nullptr;
-	if (dt >= 0 && !is_floatish(dt) && dt != SK_INT32 && dt != SK_INT64 && !(s.op == SKOP_TAKE && SK_DTYPE_IS_QUANT(dt))) return no("%s of dtype %d", s.op_name, dt);
+	if (dt >= 0 && !is_floatish(dt) && dt != SK_INT32 && dt != SK_INT64 && !(s.op == SKOP_TAKE && SK_DTYPE_IS_QUANT(dt)) && !(s.op == SKOP_CAST && dt == SK_Q8_1)) return no("%s of dtype %d", s.op_name, dt);
 	switch (s.op) {
 	case SKOP_RESHAPE: case SKOP_CONTIGUOUS: r = shaped(O(0).t, ne); dt = O(0).dt; break;
 	case SKOP_PERMUTE_DIMS: r = permute(*this, O(0).t, nd, s.iv); dt = O(0).dt; break;
@@ -605,6 +605,12 @@ bool Tr::step(uint32_t i)
 		break;
 	}
 	case SKOP_CAST:
+		if (dt == SK_Q8_1) {   /* quantize_row_q8_1 held as ggml's Q8_0 (the same d and q; s is d * sum(q), which a product of its dequantisation needs
+		                        * no more): a product reads it dequantised (below), or ggml's integer products requantise it to exactly these q and d */
+			if (!is_floatish(O(0).dt) || O(0).t->ne[0] % 32) return no("cast to Q8_1 of dtype %d", O(0).dt);
+			v[i] = { ggml_cast(g, f32(cont(O(0).t)), GGML_TYPE_Q8_0), SK_Q8_1 };
+			return true;
+		}
 		if (!is_floatish(dt) || !(is_floatish(O(0).dt) || O(0).t->type == GGML_TYPE_I32 || (O(0).t->type >= GGML_TYPE_Q4_0 && O(0).t->type < GGML_TYPE_COUNT)))
 			return no("cast from %d to %d", O(0).dt, dt);
 		if (ggml_is_quantized(O(0).t->type)) {   /* a dequantisation: only as the weight of a product (below), whose operand it is */
@@ -681,7 +687,12 @@ bool Tr::step(uint32_t i)
 		ggml_tensor *wt;
 		/* the products of a mixture's chosen experts: matmul(x, permute_dims(cast(take(W, ids, 0)), [0, 2, 1])), W [experts, out, in] (block-quantised
 		 * on Vulkan, as the product with a dequantised weight below), x [1 or k, 1, in]: ggml_mul_mat_id reads the chosen experts where they are */
-		if (float_qmm && bs.kind == SK_STEP_OP && bs.op == SKOP_PERMUTE_DIMS && bs.ndim == 3 && bs.iv[0] == 0 && bs.iv[1] == 2 && bs.iv[2] == 1) {
+		/* a: the dequantisation of a Q8_1 activation (a model with llama.cpp's numerics). ggml's integer products quantise their activation to Q8_1
+		 * (CUDA, and the CPU's for Q4_0/Q5_0/Q8_0 and Q4_1/Q5_1 weights): of these values that gives back exactly the same q and d, so the weight is
+		 * used as it is; the CPU's K-quant products quantise to 256-blocks (Q8_K), which these values are not: a dense weight there */
+		bool aq = a.kind == SK_STEP_OP && a.op == SKOP_CAST && p->steps[a.operands[0]].kind == SK_STEP_OP && p->steps[a.operands[0]].op == SKOP_CAST
+			&& p->steps[a.operands[0]].dtype == SK_Q8_1;
+		if ((float_qmm || (aq && !cpu)) && bs.kind == SK_STEP_OP && bs.op == SKOP_PERMUTE_DIMS && bs.ndim == 3 && bs.iv[0] == 0 && bs.iv[1] == 2 && bs.iv[2] == 1) {
 			const sk_step &cs = p->steps[bs.operands[0]];
 			const sk_step *tk = cs.kind == SK_STEP_OP && cs.op == SKOP_CAST ? &p->steps[cs.operands[0]] : &cs;
 			if (tk->kind == SK_STEP_OP && tk->op == SKOP_TAKE && tk->iv[0] == 0 && p->steps[tk->operands[0]].ndim == 3 && p->steps[tk->operands[1]].ndim == 1
@@ -701,7 +712,9 @@ bool Tr::step(uint32_t i)
 			const sk_step &src = p->steps[bs.operands[0]];
 			if (src.kind == SK_STEP_OP && src.op == SKOP_CAST && ggml_is_quantized(v[src.operands[0]].t->type)) {
 				wt = v[src.operands[0]].t;
-				if (!float_qmm) {   /* ggml-cuda and ggml-cpu would quantise the activation: the weight dequantised once, when the plan is made (ggml's to_float, then the cast's dtype: the cast exactly) */
+				ggml_type wq = wt->type;
+				bool q8_dot = aq && (!cpu || wq == GGML_TYPE_Q4_0 || wq == GGML_TYPE_Q5_0 || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q4_1 || wq == GGML_TYPE_Q5_1);
+				if (!float_qmm && !q8_dot) {   /* ggml-cuda and ggml-cpu would quantise the activation: the weight dequantised once, when the plan is made (ggml's to_float, then the cast's dtype: the cast exactly) */
 					const uint8_t *qb = param_bytes(p, src.operands[0]);
 					if (!qb && !check) return no("a block-quantised weight that is not in host memory");
 					int64_t wne[4] = { wt->ne[0], wt->ne[1], wt->ne[2], wt->ne[3] }, n = ggml_nelements(wt);

@@ -91,8 +91,9 @@ class Gemma3 extends CausalLM
         }
         if (!$head) return new Graph($out);
         $x = $norm($x, 'norm.weight');
-        $headW = $this->weights->converted($this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName(), $this->dtype);
-        $logits = cast(reshape(\Skein\matmul($x, permute_dims($headW, [1, 0])), [1, $this->vocabSize()]), DType::Float32);
+        $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
+        $headW = $this->weights->converted($headName, $this->dtype);
+        $logits = cast(reshape(\Skein\matmul($this->act($x, $headName), permute_dims($headW, [1, 0])), [1, $this->vocabSize()]), DType::Float32);
         $extra = [];
         if ($sampleK > 0) [$extra['top.values'], $extra['top.indices']] = topk($logits, $sampleK, -1);
         return new Graph(['logits' => $logits, 'next' => argmax($logits, -1)] + $extra + $out);

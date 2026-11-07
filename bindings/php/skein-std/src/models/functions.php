@@ -39,17 +39,20 @@ function copy_into(\Buffers\Tensor $dst, \Buffers\Tensor $src): void
  *
  * @param DType $dtype the compute dtype: weights of other dtypes are cast (and the cast folded away by the backend where it can). A GGUF model keeps its key/value caches in
  *        Float16 whatever the compute dtype (llama.cpp's definition: Float32 activations, the default, and Float16 caches)
+ * @param string $numerics a GGUF model's products: "exact" (the activation as it is) or "llama.cpp" (quantised to Q8_1 as llama.cpp's integer products
+ *        do: CausalLM::__construct). Safetensors models: "exact" only
  */
-function load(string $dir, DType $dtype = DType::Float32): CausalLM
+function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'exact'): CausalLM
 {
     if (is_file($dir) && str_ends_with(strtolower($dir), '.gguf')) {   /* a GGUF file: its tensors under the Hugging Face names, its metadata as the configuration */
         $weights = new \Skein\gguf\Weights($dir);
         return match ($weights->arch) {
-            'gemma3' => new Gemma3($weights, $weights->config(), $dtype, cacheDtype: DType::Float16),
-            'qwen3moe' => new Qwen3Moe($weights, $weights->config(), $dtype, cacheDtype: DType::Float16),
-            default => new Llama($weights, $weights->config(), $dtype, cacheDtype: DType::Float16),
+            'gemma3' => new Gemma3($weights, $weights->config(), $dtype, cacheDtype: DType::Float16, numerics: $numerics),
+            'qwen3moe' => new Qwen3Moe($weights, $weights->config(), $dtype, cacheDtype: DType::Float16, numerics: $numerics),
+            default => new Llama($weights, $weights->config(), $dtype, cacheDtype: DType::Float16, numerics: $numerics),
         };
     }
+    if ($numerics !== 'exact') throw new \ValueError("numerics '$numerics' is for GGUF files; a model directory is 'exact'");
     $config = config($dir);
     $weights = new Weights($dir);
     $type = $config['model_type'] ?? '';
