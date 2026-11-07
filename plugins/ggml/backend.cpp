@@ -21,6 +21,8 @@
 #include "ggml-backend.h"
 
 #include <chrono>
+#include <thread>
+#include <algorithm>
 #include <cmath>
 #include <dlfcn.h>
 #include <link.h>
@@ -62,7 +64,10 @@ struct Dev {
 	ggml_backend_t be = nullptr;          /* made on first use */
 	std::string name;                     /* "ggml-vulkan:0" */
 	std::string phys;
-	bool vulkan = false;
+	bool float_qmm = false;               /* its products with block-quantised weights multiply in floating point (the activation is not quantised):
+	                                       * ggml-vulkan with MMVQ off, ggml-metal (mul_mv reads float activations; mul_mm, for batches over 8,
+	                                       * stages them as half, as llama.cpp's Metal does). ggml-cuda and ggml-cpu quantise the activation. */
+	bool cpu = false;                     /* ggml-cpu: also its Float16 x Float32 products round the activation to Float16 */
 	uint64_t total = 0;
 	sk_backend_device info{};
 };
@@ -261,6 +266,7 @@ struct Weight { ggml_tensor *t; };
 
 struct Plan {
 	int dev = -1;
+	int threads = 0;                        /* ggml-cpu: the threads of a run (option threads=N; default: half the hardware threads) */
 	bool allocated = false;                 /* the graph's memory as the last run allocated it */
 	std::vector<ggml_tensor *> last_bound;  /* the tensors that run bound to memory of their own */
 	ggml_backend_t be = nullptr;
@@ -311,7 +317,8 @@ struct Tr {
 	std::vector<uint32_t> uses;   /* per step: its readers (steps and outputs of the program) */
 	char why[300] = "";
 	std::vector<std::string> lazy;   /* per step not made: why (it fails the program only where a value of it is needed) */
-	bool vulkan;
+	bool float_qmm;   /* (Dev) */
+	bool cpu;
 
 	bool no(const char *fmt, ...) __attribute__((format(printf, 2, 3)))
 	{
@@ -670,7 +677,7 @@ bool Tr::step(uint32_t i)
 		ggml_tensor *wt;
 		/* the products of a mixture's chosen experts: matmul(x, permute_dims(cast(take(W, ids, 0)), [0, 2, 1])), W [experts, out, in] (block-quantised
 		 * on Vulkan, as the product with a dequantised weight below), x [1 or k, 1, in]: ggml_mul_mat_id reads the chosen experts where they are */
-		if (vulkan && bs.kind == SK_STEP_OP && bs.op == SKOP_PERMUTE_DIMS && bs.ndim == 3 && bs.iv[0] == 0 && bs.iv[1] == 2 && bs.iv[2] == 1) {
+		if (float_qmm && bs.kind == SK_STEP_OP && bs.op == SKOP_PERMUTE_DIMS && bs.ndim == 3 && bs.iv[0] == 0 && bs.iv[1] == 2 && bs.iv[2] == 1) {
 			const sk_step &cs = p->steps[bs.operands[0]];
 			const sk_step *tk = cs.kind == SK_STEP_OP && cs.op == SKOP_CAST ? &p->steps[cs.operands[0]] : &cs;
 			if (tk->kind == SK_STEP_OP && tk->op == SKOP_TAKE && tk->iv[0] == 0 && p->steps[tk->operands[0]].ndim == 3 && p->steps[tk->operands[1]].ndim == 1
@@ -690,7 +697,7 @@ bool Tr::step(uint32_t i)
 			const sk_step &src = p->steps[bs.operands[0]];
 			if (src.kind == SK_STEP_OP && src.op == SKOP_CAST && ggml_is_quantized(v[src.operands[0]].t->type)) {
 				wt = v[src.operands[0]].t;
-				if (!vulkan) {   /* ggml-cuda would quantise the activation: the weight dequantised once, when the plan is made (ggml's to_float, then the cast's dtype: the cast exactly) */
+				if (!float_qmm) {   /* ggml-cuda and ggml-cpu would quantise the activation: the weight dequantised once, when the plan is made (ggml's to_float, then the cast's dtype: the cast exactly) */
 					const uint8_t *qb = param_bytes(p, src.operands[0]);
 					if (!qb && !check) return no("a block-quantised weight that is not in host memory");
 					int64_t wne[4] = { wt->ne[0], wt->ne[1], wt->ne[2], wt->ne[3] }, n = ggml_nelements(wt);
@@ -706,6 +713,7 @@ bool Tr::step(uint32_t i)
 					wt = host_weight(half ? GGML_TYPE_F16 : GGML_TYPE_F32, wne, std::move(dense), key);
 				}
 			} else if (wt->type != GGML_TYPE_F16 && wt->type != GGML_TYPE_F32 && wt->type != GGML_TYPE_BF16) return no("a weight of type %s", ggml_type_name(wt->type));
+			else if (cpu && wt->type != GGML_TYPE_F32 && a.dtype == SK_FLOAT32) wt = f32(wt);   /* ggml-cpu would round the activation to the weight's type: the weight in Float32 (exact) */
 		} else {
 			ggml_tensor *b = f32(v[s.operands[1]].t);
 			wt = ggml_cont(g, ggml_transpose(g, b));
@@ -893,6 +901,8 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		ggml_tensor *x = f32(cont(O(0).t)), *r;
 		if (s.op == SKOP_SILU) r = ggml_silu(g, x);
 		else if (s.op == SKOP_SOFTMAX) r = ggml_soft_max(g, x);
+		else if (attr_i(s, "approximate", 0) && cpu)   /* (ggml-cpu's tanh form reads a Float16 table: the decomposition's operations instead) */
+			r = ggml_mul(g, ggml_scale(g, x, 0.5f), ggml_scale_bias(g, ggml_tanh(g, ggml_scale(g, ggml_add(g, x, ggml_mul(g, ggml_mul(g, ggml_scale(g, x, 0.044715f), x), x)), 0.7978845608028654f)), 1.0f, 1.0f));
 		else r = attr_i(s, "approximate", 0) ? ggml_gelu(g, x) : ggml_gelu_erf(g, x);
 		v[i] = { as_dt(r, s.dtype), s.dtype };
 		return true;
@@ -1025,7 +1035,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		const uint8_t *qb = param_bytes(p, s.operands[1]), *sb = param_bytes(p, s.operands[2]), *zb = s.noperands > 3 ? param_bytes(p, s.operands[3]) : nullptr;
 		if (!check && (!qb || !sb || (s.noperands > 3 && !zb))) return no("matmul_nbits: the weights are not in host memory");
 		if (st(2).dtype != SK_FLOAT16 && st(2).dtype != SK_FLOAT32) return no("matmul_nbits: scales of dtype %d", st(2).dtype);
-		if (!vulkan || st(2).dtype != SK_FLOAT16) {   /* (q - z) s in Float32 (the decomposition's weight, exactly) as a dense Float32 weight: ggml-cuda quantises the activation of a Q4_0 product, and Q4_0's scale is Float16 */
+		if (!float_qmm || st(2).dtype != SK_FLOAT16) {   /* (q - z) s in Float32 (the decomposition's weight, exactly) as a dense Float32 weight: ggml-cuda and ggml-cpu quantise the activation of a Q4_0 product, and Q4_0's scale is Float16 */
 			std::vector<uint8_t> wf(check ? 0 : (size_t)N * K * 4);
 			for (int64_t n = 0; n < N && !check; n++) for (int64_t kk = 0; kk < K; kk++) {
 				int64_t e = n * K + kk, idx = n * nb + kk / 32;
@@ -1090,7 +1100,8 @@ bool translate(Plan *pl, const sk_program *p, bool check, char *why, size_t whyl
 	ggml_init_params gp = { nt * ggml_tensor_overhead() + ggml_graph_overhead_custom(nt, false), nullptr, true };
 	ggml_init_params wp = { ((size_t)p->nsteps * 2 + 16) * ggml_tensor_overhead(), nullptr, true };
 	tr.pl = pl; tr.p = p; tr.check = check;   /* check: tensors without the bytes of the weights made here */
-	tr.vulkan = pl->dev >= 0 && devs[pl->dev].vulkan;
+	tr.float_qmm = pl->dev >= 0 && devs[pl->dev].float_qmm;
+	tr.cpu = pl->dev >= 0 && devs[pl->dev].cpu;
 	tr.be = backend_of(pl->dev);
 	pl->gctx = ggml_init(gp);
 	pl->wctx = ggml_init(wp);
@@ -1354,6 +1365,11 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	if (tm) fprintf(stderr, "ggml run: inputs %.3f ms, allocation %.3f ms\n", std::chrono::duration<double, std::milli>(tr1 - tr0).count(), std::chrono::duration<double, std::milli>(t0 - tr1).count());
 	static int exported = 0;
 	if (getenv("SKEIN_GGML_EXPORT") && ggml_graph_n_nodes(pl->gf) > 1000 && ++exported == 3) export_graph(pl->gf, getenv("SKEIN_GGML_EXPORT"));
+	if (devs[pl->dev].cpu) {   /* (through the registry: the plugin does not link ggml-cpu) */
+		typedef void (*set_threads_fn)(ggml_backend_t, int);
+		static set_threads_fn set_threads = (set_threads_fn)ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(devs[pl->dev].dev), "ggml_backend_set_n_threads");
+		if (set_threads) set_threads(pl->be, pl->threads);
+	}
 	ggml_status gs = ggml_backend_graph_compute(pl->be, pl->gf);
 	static bool once = false;
 	if (tm && !once && ggml_graph_n_nodes(pl->gf) > 1000) {
@@ -1427,14 +1443,14 @@ int option_device(const char *const *options, size_t n)
 		int d = dev_by_name(v.c_str());
 		if (d >= 0) return d;
 	}
-	for (size_t i = 0; i < devs.size(); i++) if (devs[i].vulkan) return (int)i;   /* default: the first Vulkan device */
+	for (size_t i = 0; i < devs.size(); i++) if (devs[i].float_qmm) return (int)i;   /* default: the first GPU with floating-point quantised products (Vulkan, Metal) */
 	return devs.empty() ? -1 : 0;
 }
 
 bool g_supports(void *, const sk_program *p, char *why, size_t whylen)
 {
 	int d = -1;
-	for (size_t i = 0; i < devs.size(); i++) if (devs[i].vulkan) { d = (int)i; break; }
+	for (size_t i = 0; i < devs.size(); i++) if (devs[i].float_qmm) { d = (int)i; break; }
 	if (d < 0 && !devs.empty()) d = 0;
 	if (d < 0) { snprintf(why, whylen, "no ggml device"); return false; }
 	Plan pl;
@@ -1448,6 +1464,8 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	char why[400] = "";
 	pl->dev = option_device(options, n);
 	if (pl->dev < 0) return fail(SK_E_DEVICE, "ggml: no device");
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "threads=", 8)) pl->threads = atoi(options[i] + 8);
+	if (pl->threads <= 0) pl->threads = (int)std::max(1u, std::thread::hardware_concurrency() / 2);   /* (the cores, where each runs two hardware threads: products of a step are bound by memory, not by threads) */
 	pl->be = backend_of(pl->dev);
 	pl->p = p;
 	if (!translate(pl.get(), p, false, why, sizeof why)) return fail(SK_E_UNSUPPORTED, "ggml: %s", why);
@@ -1663,20 +1681,23 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	ggml_log_set([](ggml_log_level level, const char *text, void *) { if (level >= GGML_LOG_LEVEL_WARN) fputs(text, stderr); }, nullptr);   /* ggml's chatter off */   /* products with quantised weights in floating point: the activation is not quantised */
 	for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
 		ggml_backend_dev_t d = ggml_backend_dev_get(i);
-		if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU) continue;
+		enum ggml_backend_dev_type ty = ggml_backend_dev_type(d);
+		if (ty != GGML_BACKEND_DEVICE_TYPE_GPU && ty != GGML_BACKEND_DEVICE_TYPE_CPU) continue;
 		Dev x;
-		std::string n = ggml_backend_dev_name(d), kind = n.rfind("Vulkan", 0) == 0 ? "vulkan" : n.rfind("CUDA", 0) == 0 ? "cuda" : n.rfind("ROCm", 0) == 0 || n.rfind("HIP", 0) == 0 ? "hip" : "gpu";
+		std::string n = ggml_backend_dev_name(d), kind = ty == GGML_BACKEND_DEVICE_TYPE_CPU ? "cpu" : n.rfind("Vulkan", 0) == 0 ? "vulkan" : n.rfind("CUDA", 0) == 0 ? "cuda"
+			: n.rfind("ROCm", 0) == 0 || n.rfind("HIP", 0) == 0 ? "hip" : n.rfind("MTL", 0) == 0 || n.rfind("Metal", 0) == 0 ? "metal" : "gpu";
 		int idx = 0;
 		for (char c : n) if (c >= '0' && c <= '9') idx = idx * 10 + (c - '0');
 		x.dev = d;
-		x.vulkan = kind == "vulkan";
+		x.float_qmm = kind == "vulkan" || kind == "metal";
+		x.cpu = kind == "cpu";
 		x.name = "ggml-" + kind + ":" + std::to_string(idx);
 		size_t fr = 0, tot = 0;
 		ggml_backend_dev_memory(d, &fr, &tot);
 		x.total = tot;
 		ggml_backend_dev_props props;
 		ggml_backend_dev_get_props(d, &props);
-		x.phys = props.device_id ? phys_of(props.device_id) : x.name;
+		x.phys = x.cpu ? "host" : props.device_id ? phys_of(props.device_id) : x.name;
 		devs.push_back(x);
 	}
 	/* ggml's registry unloads its backend libraries at exit, under the threads that the GPU drivers keep running: the process then crashes on the

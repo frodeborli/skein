@@ -23,8 +23,5 @@ foreach (Skein\backends()['ggml'] as $name) {
     }
 }
 ?>
---EXPECTF--
-%Aggml-vulkan:0 Float32 silu-product 0: within
-ggml-vulkan:0 Float32 silu-product 1: within
-ggml-vulkan:0 Float16 silu-product 0: within
-ggml-vulkan:0 Float16 silu-product 1: within
+--EXPECTREGEX--
+((ggml-[a-z]+:\d+ Float(32|16) silu-product [01]: within\n?){4})+

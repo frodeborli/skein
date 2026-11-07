@@ -15,5 +15,5 @@ foreach (Skein\backends()['ggml'] as $name) {
     echo $name, ': ', json_encode(array_values(unpack('g*', $dst->to(CpuDevice::get())->buffer->toString()))), "\n";
 }
 ?>
---EXPECTF--
-%Aggml-vulkan:0: [2,4,6,8]
+--EXPECTREGEX--
+(ggml-[a-z]+:\d+: \[2,4,6,8\]\n?)+

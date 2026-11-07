@@ -34,6 +34,5 @@ foreach (Skein\backends()['ggml'] as $name) {
     }
 }
 ?>
---EXPECTF--
-%Aggml-vulkan:0 dk=16: outputs as the reference, state as the reference
-ggml-vulkan:0 dk=64: outputs as the reference, state as the reference
+--EXPECTREGEX--
+(ggml-[a-z]+:\d+ dk=16: outputs as the reference, state as the reference\nggml-[a-z]+:\d+ dk=64: outputs as the reference, state as the reference\n?)+

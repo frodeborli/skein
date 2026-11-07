@@ -27,6 +27,5 @@ foreach (['one activation' => [$x1, [1, 1, $K]], 'one per expert' => [$xk, [$k, 
     }
 }
 ?>
---EXPECTF--
-%Aggml-vulkan:0 one activation: as the reference
-%Aggml-vulkan:0 one per expert: as the reference
+--EXPECTREGEX--
+(ggml-[a-z]+:\d+ one activation: as the reference\n)+(ggml-[a-z]+:\d+ one per expert: as the reference\n?)+

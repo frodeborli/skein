@@ -27,5 +27,5 @@ foreach (Skein\backends()['ggml'] as $name) {
     echo $name, ': ', $d < 1e-4 ? 'both plans as the reference' : "differ by $d", "\n";
 }
 ?>
---EXPECTF--
-%Aggml-vulkan:0: both plans as the reference
+--EXPECTREGEX--
+(ggml-[a-z]+:\d+: both plans as the reference\n?)+

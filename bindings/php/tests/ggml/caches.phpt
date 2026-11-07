@@ -34,5 +34,5 @@ foreach (Skein\backends()['ggml'] as $name) {
     echo "$name: ", $bad ? "$bad steps wrong" : "every step as the reference", "\n";
 }
 ?>
---EXPECTF--
-%Aggml-vulkan:0: every step as the reference
+--EXPECTREGEX--
+(ggml-[a-z]+:\d+: every step as the reference\n?)+
