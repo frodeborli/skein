@@ -97,3 +97,19 @@ strides allow (numpy's no-copy reshape), concat without casts, the l2 norms of t
 (ggml_ssm_conv; ggml-cuda's kernel takes other shapes: there the taps as products), silu(a) * b as ggml's GLU, weights that are converted to
 Float32 converted once when the plan is made. What remains: the casts around Float16 values that ggml computes in Float32 (each product's
 result, each norm's input and output), and the delta rule's state transposes. `SKEIN_GGML_TRACE=1` prints the nodes per skein operation.
+
+## The split after round 11
+
+The same split (onnxruntime-cuda + ggml-vulkan on the RTX 3090, greedy), the planner's own profile from `bin/skein-profile` (which now measures
+ggml targets, the 4-bit product's bandwidth per target as op_gbps.matmul_nbits, and onnxruntime's times with CUDA graphs):
+
+| model | caps | stages (weights) | ms per stage | hand-over | tok/s | tokens |
+|---|---|---|---|---|---|---|
+| Qwen3.5-27B AWQ | ort 13G, vk 10G | ort 6.07 GB, vk 4.57 GB (5.4 GB as Q5_0), ort 6.07 GB + head | 10.0, 12.6, 8.9 | 20 KB, 0.09 ms | 33.1 (round 10: 27.0) | as the baseline up to the near-tie at 134 (greedy_agrees, 256 tokens) |
+| Qwen3.5-0.8B Float16 | ort 1200M, vk 1500M (hand profile) | ort 498 MB, vk 1,007 MB, ort argmax | 1.7, 3.9, 0.5 | 973 KB, 0.23 ms | 175 (round 10: 95) | as onnxruntime alone |
+
+27B: the bandwidth model (onnxruntime's MatMulNBits 771 GB/s and ggml-vulkan's 4-bit product as measured, 12.1 GB + 5.4 GB) predicts 22.7 ms;
+measured 29.9 ms: **76 %** (round 10: 61 %). Per target: the onnxruntime stages 607 and 686 GB/s (with CUDA graphs; 566 without), the
+ggml-vulkan stage 432 GB/s of its Q5_0 bytes (365 before). The planner's own profile places the 27B exactly as the hand-written one did. For the
+0.8B it does worse (144 against 160 tok/s at caps 1200M / 2600M): its operations are latency, and a skein operation is about 1.5 ggml nodes on
+Vulkan where onnxruntime replays one graph; the profile's per-operation latency (a chain of small products) does not see that.

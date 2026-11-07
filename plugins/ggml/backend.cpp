@@ -92,6 +92,8 @@ ggml_type gtype(int dt)
 	case SK_FLOAT16: return GGML_TYPE_F16;
 	case SK_BFLOAT16: return GGML_TYPE_BF16;
 	case SK_INT32: case SK_INT64: return GGML_TYPE_I32;
+	case SK_INT8: return GGML_TYPE_I8;   /* held and moved (no arithmetic on it here) */
+	case SK_INT16: return GGML_TYPE_I16;
 	case SK_Q4_0: return GGML_TYPE_Q4_0;
 	case SK_Q4_1: return GGML_TYPE_Q4_1;
 	case SK_Q5_0: return GGML_TYPE_Q5_0;
@@ -119,10 +121,21 @@ struct GT {
 std::mutex gt_mu;
 std::set<const void *> gt_live;
 
+/* the buffers of freed device tensors, for the next tensor of the same size on the same device (results of every run: an allocation on Vulkan
+ * costs far more than the run of a small graph); at most POOL_MAX bytes */
+constexpr size_t POOL_MAX = (size_t)256 << 20;
+std::multimap<std::pair<int, size_t>, ggml_backend_buffer_t> pool;
+size_t pooled = 0;
+
 void gt_deleter(DLManagedTensorVersioned *m)
 {
 	GT *g = (GT *)m->manager_ctx;
-	{ std::lock_guard<std::mutex> lk(gt_mu); gt_live.erase(g); }
+	{
+		std::lock_guard<std::mutex> lk(gt_mu);
+		gt_live.erase(g);
+		size_t sz = g->buf ? ggml_backend_buffer_get_size(g->buf) : 0;
+		if (g->buf && pooled + sz <= POOL_MAX) { pool.insert({ { g->dev, sz }, g->buf }); pooled += sz; g->buf = nullptr; }
+	}
 	if (g->buf) ggml_backend_buffer_free(g->buf);
 	if (g->ctx) ggml_free(g->ctx);
 	delete g;
@@ -160,8 +173,15 @@ GT *gt_new(int d, int dt, int nd, const int64_t *shape)
 	for (int i = 0; i < nd; i++) ne[nd - 1 - i] = shape[i];
 	g->ctx = ggml_init(ip);
 	g->t = ggml_new_tensor(g->ctx, gtype(dt), 4, ne);
-	g->buf = ggml_backend_alloc_ctx_tensors(g->ctx, backend_of(d));
-	if (!g->buf) { ggml_free(g->ctx); delete g; return nullptr; }
+	ggml_backend_buffer_type_t bt = ggml_backend_get_default_buffer_type(backend_of(d));
+	size_t sz = ggml_backend_buft_get_alloc_size(bt, g->t);
+	{
+		std::lock_guard<std::mutex> lk(gt_mu);
+		auto it = pool.find({ d, sz });
+		if (it != pool.end()) { g->buf = it->second; pooled -= sz; pool.erase(it); }
+	}
+	if (!g->buf) g->buf = ggml_backend_buft_alloc_buffer(bt, sz);
+	if (!g->buf || ggml_backend_tensor_alloc(g->buf, g->t, ggml_backend_buffer_get_base(g->buf)) != GGML_STATUS_SUCCESS) { if (g->buf) ggml_backend_buffer_free(g->buf); ggml_free(g->ctx); delete g; return nullptr; }
 	g->dev = d;
 	memset(&g->m, 0, sizeof g->m);
 	g->m.version.major = DLPACK_MAJOR_VERSION;
@@ -1140,6 +1160,17 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			ggml_backend_tensor_set(a.t, m.data(), 0, m.size() * 2);
 		}
 	}
+	/* results into their destinations in our memory: the node computes there (no copy after the run) */
+	for (size_t k = 0; k < pl->outs.size(); k++) {
+		OutSpec &o = pl->outs[k];
+		GT *dg = o.alias_input < 0 ? gt_of(outputs[k]) : nullptr;
+		if (!dg || dg->dev != pl->dev || ggml_nbytes(dg->t) != ggml_nbytes(o.t) || o.t->view_src || o.t->op == GGML_OP_NONE || !ggml_is_contiguous(o.t)) continue;
+		bool twice = false;   /* a node that is two results, or a destination given twice: copied as before */
+		for (size_t j = 0; j < pl->outs.size(); j++) if (j != k && (pl->outs[j].t == o.t || outputs[j] == outputs[k])) twice = true;
+		if (twice) continue;
+		restore.push_back({ o.t, { o.t->data, o.t->buffer } });
+		o.t->data = dg->t->data; o.t->buffer = dg->buf;
+	}
 	/* views of a leaf bound to other memory this run (a cache written in place): ggml set their address at the first allocation and keeps it */
 	if (!restore.empty()) {
 		std::set<ggml_tensor *> bound;
@@ -1178,6 +1209,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	if (tm) for (OutSpec &o : pl->outs) if (o.t->type == GGML_TYPE_I32 && ggml_nelements(o.t) == 1) { int32_t v = 0; ggml_backend_tensor_get(o.t, &v, 0, 4); fprintf(stderr, "ggml output (step %d): %d\n", o.step, v); }
 	if (tm) fprintf(stderr, "ggml compute %.3f ms (%d nodes)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), ggml_graph_n_nodes(pl->gf));
 	sk_status st = gs == GGML_STATUS_SUCCESS ? SK_OK : fail(SK_E_BACKEND, "ggml: the graph failed (%d)", (int)gs);
+	auto tr2 = std::chrono::steady_clock::now();
 	/* results */
 	for (size_t k = 0; k < pl->outs.size() && st == SK_OK; k++) {
 		OutSpec &o = pl->outs[k];
@@ -1210,6 +1242,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	}
 	for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 	for (auto *m : made) if (m) m->deleter(m);
+	if (tm) fprintf(stderr, "ggml run: results %.3f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr2).count());
 	return st;
 }
 
@@ -1293,9 +1326,10 @@ sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *ds
 	if (d >= 0) {   /* into ggml memory: from the host or from a ggml device */
 		int dt;
 		sk_dtype sd;
-		if (sk_dtype_from_dlpack(src->dl_tensor.dtype, &sd) != SK_OK) return SK_E_UNSUPPORTED;
+		if (sk_dtype_from_dlpack(src->dl_tensor.dtype, &sd) != SK_OK) return fail(SK_E_UNSUPPORTED, "ggml: a tensor of a DLPack dtype it does not know");
 		dt = sd;
-		if (gtype(dt) == GGML_TYPE_COUNT || src->dl_tensor.ndim > 4 || !contiguous(src->dl_tensor)) return SK_E_UNSUPPORTED;
+		if (gtype(dt) == GGML_TYPE_COUNT) return fail(SK_E_UNSUPPORTED, "ggml: no ggml type for dtype %d", dt);
+		if (src->dl_tensor.ndim > 4 || !contiguous(src->dl_tensor)) return fail(SK_E_UNSUPPORTED, "ggml: a tensor of more than 4 dimensions or with gaps");
 		GT *n = gt_new(d, dt, src->dl_tensor.ndim, src->dl_tensor.shape);
 		if (!n) return fail(SK_E_DEVICE, "ggml: no memory on %s", dst_device);
 		if (sg) ggml_backend_tensor_copy(sg->t, n->t);
@@ -1373,6 +1407,11 @@ sk_status g_memory(void *, const char *device, uint64_t *used, uint64_t *total)
 
 void g_shutdown(void *)
 {
+	{
+		std::lock_guard<std::mutex> lk(gt_mu);
+		for (auto &e : pool) ggml_backend_buffer_free(e.second);
+		pool.clear(); pooled = 0;
+	}
 	for (Dev &d : devs) if (d.be) { ggml_backend_free(d.be); d.be = nullptr; }
 }
 

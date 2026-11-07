@@ -373,6 +373,8 @@ sk_status make_target(PPlan *pl, const std::string &spec, std::unique_ptr<pl_tar
 	t->host = dev == "cpu";
 	t->unified = t->host || (found && found->host_accessible);
 	t->kind = kind_of(dev, t->host);
+	if (pl->stage_opts.count(be->name))
+		for (const std::string &o : pl->stage_opts[be->name]) if (o == "cuda_graph=true") t->graphs = true;
 	if (found) {
 		t->mem_total = found->memory_bytes;
 		snprintf(t->phys, sizeof t->phys, "%s", found->physical_id && *found->physical_id ? found->physical_id : found->name);

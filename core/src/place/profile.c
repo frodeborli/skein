@@ -42,7 +42,7 @@ static void defaults(const pl_target *d, pl_prof *p)
 	if (d->simulated || d->host) p->workspace = 0;
 }
 
-static void apply(const skj *e, pl_prof *p)
+static void apply(const skj *e, pl_prof *p, bool graphs)
 {
 	const skj *m;
 
@@ -51,6 +51,10 @@ static void apply(const skj *e, pl_prof *p)
 	p->op_lat = num(e, "op_latency_us", p->op_lat * 1e6) * 1e-6;
 	p->run_ovh = num(e, "run_overhead_us", p->run_ovh * 1e6) * 1e-6;
 	p->hop_lat = num(e, "hop_latency_us", p->hop_lat * 1e6) * 1e-6;
+	if (graphs) {   /* runs that replay a captured graph: what skein-profile measured that way, where it did */
+		p->op_lat = num(e, "op_latency_graph_us", p->op_lat * 1e6) * 1e-6;
+		p->run_ovh = num(e, "run_overhead_graph_us", p->run_ovh * 1e6) * 1e-6;
+	}
 	if ((m = skj_get(e, "matmul_gflops")) && m->kind == SKJ_OBJ) {
 		p->tput[0] = num(m, "f32", p->tput[0] / 1e9) * 1e9;
 		p->tput[1] = num(m, "f16", p->tput[1] / 1e9) * 1e9;
@@ -79,7 +83,7 @@ void pl_profile_for(pl_target *d, const skj *doc, pl_prof *p, void (*probe)(void
 			for (int k = 0; k < 2 && !e; k++) if (d->legacy[k][0]) e = skj_get(devs, d->legacy[k]);
 		}
 	}
-	if (e && e->kind == SKJ_OBJ) { apply(e, p); return; }
+	if (e && e->kind == SKJ_OBJ) { apply(e, p, d->graphs); return; }
 	/* the first time a GPU without a profile entry is planned for: its link is measured, the rest stays at the defaults */
 	if (probe && !d->simulated && !d->unified && !d->host && d->kind != PL_CPU && d->link_gbps <= 0 && !d->failed) probe(probe_ctx, d);
 	defaults(d, p);

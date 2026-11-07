@@ -4,12 +4,12 @@
  * skein-profile: measures every device of every loaded libskein backend and writes the device profile that placement reads
  * (Graph::withBackend('auto', ['devices' => ...]), Graph::placement()).
  *
- *   php -d extension=buffers.so -d extension=skein.so bin/skein-profile [--thorough] [--json] [--out=FILE] [--no-save] [--backends=iree,onnxruntime,reference]
+ *   php -d extension=buffers.so -d extension=skein.so bin/skein-profile [--thorough] [--json] [--out=FILE] [--no-save] [--backends=iree,onnxruntime,ggml,reference]
  *
  * quick (the default): run overhead, per-operation latency, memory bandwidth, matmul throughput for f32 / f16 / i8, the host link.
  * --thorough: larger sizes, more repetitions, and per-operation bandwidths (exp, sum, take, permute_dims, cast).
  * Plugins are found as libskein finds them (SKEIN_PLUGIN_PATH). Every (backend, device) pair is a target, keyed "backend:device" as
- * placement names them: "iree:iree-cuda:0", "iree:cpu", "onnxruntime:cuda:0", "reference:cpu".
+ * placement names them: "iree:iree-cuda:0", "iree:cpu", "onnxruntime:cuda:0", "ggml:ggml-vulkan:0", "reference:cpu".
  *
  * The file is the one libskein reads: $SKEIN_PROFILE, else $BUFFERS_PROFILE, else <cache dir>/profile.json (cache dir: $SKEIN_CACHE_DIR,
  * else $XDG_CACHE_HOME/skein, else ~/.cache/skein). The format is the one bin/buffers-profile wrote (version 1) with new keys; libskein
@@ -28,7 +28,7 @@ $o = getopt('', ['thorough', 'json', 'out::', 'no-save', 'backends::', 'help', '
 $child_args = [];
 $cmdline = explode("\0", rtrim((string)@file_get_contents('/proc/self/cmdline'), "\0"));
 for ($i = 1; $i < count($cmdline) && @realpath($cmdline[$i]) !== realpath(__FILE__); $i++) $child_args[] = $cmdline[$i];
-if (isset($o['help'])) { echo "usage: skein-profile [--thorough] [--json] [--out=FILE] [--no-save] [--backends=iree,onnxruntime,reference]\n"; exit(0); }
+if (isset($o['help'])) { echo "usage: skein-profile [--thorough] [--json] [--out=FILE] [--no-save] [--backends=iree,onnxruntime,ggml,reference]\n"; exit(0); }
 $thorough = isset($o['thorough']);
 $only = isset($o['backends']) ? explode(',', $o['backends']) : null;
 $log = fn(string $m) => isset($o['json']) ? null : fwrite(STDERR, $m);
@@ -38,7 +38,7 @@ $log = fn(string $m) => isset($o['json']) ? null : fwrite(STDERR, $m);
 function targets(?array $only): array
 {
     $info = [];   // iree knows more (kind, label, its CPU target)
-    if (function_exists('Skein\iree\devices')) foreach (Skein\iree\devices() as $d) $info[$d['name']] = $d;
+    if (function_exists('Skein\iree\devices') && isset(Skein\backends()['iree'])) foreach (Skein\iree\devices() as $d) $info[$d['name']] = $d;   // (the function is there without the plugin)
     $list = Skein\devices();
     if ($info && !array_filter($list, fn($d) => $d['backend'] === 'iree' && $d['name'] === 'cpu'))
         $list[] = ['backend' => 'iree', 'name' => 'cpu', 'memory_bytes' => 0, 'host_accessible' => true];
@@ -53,6 +53,7 @@ function targets(?array $only): array
         if ($n !== 'cpu') {
             if ($b === 'iree') $device = new Skein\iree\Device($n);
             elseif ($b === 'onnxruntime' && str_starts_with($n, 'cuda:')) $device = new Skein\onnx\CudaDevice((int)substr($n, 5));
+            elseif ($b === 'ggml') $device = new Skein\ggml\Device($n);
         }
         $kind = $i['kind'] ?? ($n === 'cpu' ? 'cpu' : explode(':', $n)[0]);
         $t[] = ['key' => "$b:$n", 'phys' => (string)($d['physical_id'] ?? ''), 'backend' => $b, 'opts' => ['device' => $n], 'device' => $device, 'kind' => $kind,
@@ -115,6 +116,21 @@ function measure(array $t, bool $thorough): array
     $tc32 = timeit(fn() => $c32->compute(['q' => $qs]), 3, $reps * 3);
     $r['op_latency_us'] = $tc1 === null || $tc32 === null ? null : round(max(0.05, ($tc32 - $tc1) / 31 * 1e6 / 2), 2);   // a matmul and a multiply
 
+    // onnxruntime on CUDA replays captured graphs when asked (cuda_graph: a placement's stage_options): the same two measurements that way,
+    // with the inputs and results in device memory (what a replay needs)
+    if ($t['backend'] === 'onnxruntime' && $dev) {
+        $gb = fn(Graph $g) => $g->withBackend($t['backend'], $t['opts'] + ['cuda_graph' => true]);
+        $y1 = $put(filled(DType::Float32, [1]));
+        $g1 = $gb(new Graph(['y' => $x + 1.0]));
+        $tg1 = timeit(fn() => $g1->computeInto(['y' => $y1], ['x' => $xs]), 3, $reps * 3);
+        $yc = $put(filled(DType::Float32, [16, 16]));
+        $gc1 = $gb(new Graph(['y' => $h1])); $gc32 = $gb(new Graph(['y' => $h32]));
+        $tgc1 = timeit(fn() => $gc1->computeInto(['y' => $yc], ['q' => $qs]), 3, $reps * 3);
+        $tgc32 = timeit(fn() => $gc32->computeInto(['y' => $yc], ['q' => $qs]), 3, $reps * 3);
+        if ($tg1 !== null) $r['run_overhead_graph_us'] = round($tg1 * 1e6, 1);
+        if ($tgc1 !== null && $tgc32 !== null) $r['op_latency_graph_us'] = round(max(0.05, ($tgc32 - $tgc1) / 31 * 1e6 / 2), 2);
+    }
+
     // memory bandwidth: y = x + 1 over a large vector (reads and writes it); the difference of two sizes removes the cost of a run
     $n = $cpuish ? ($thorough ? 1 << 24 : 1 << 22) : ($thorough ? 1 << 26 : 1 << 24);
     if ($t['memory'] && $n * 4 * 3 * 4 > $t['memory'] / 2) $n = 1 << 22;
@@ -123,8 +139,9 @@ function measure(array $t, bool $thorough): array
         $xv = new Input('x', DType::Float32, [$nn]);
         $bw = $backend(new Graph(['y' => $xv + 1.0]));
         $xb = $put(filled(DType::Float32, [$nn]));
-        $bwt[$nn] = timeit(fn() => $bw->compute(['x' => $xb]), 2, $reps);
-        unset($xb, $bw);
+        $yb = $put(filled(DType::Float32, [$nn]));   // the result into memory of its own (no allocation in what is timed)
+        $bwt[$nn] = timeit(fn() => $bw->computeInto(['y' => $yb], ['x' => $xb]), 2, $reps);
+        unset($xb, $yb, $bw);
     }
     $r['bw_gbps'] = in_array(null, $bwt, true) || $bwt[4 * $n] <= $bwt[$n] ? null : round(2 * 3 * $n * 4 / ($bwt[4 * $n] - $bwt[$n]) / 1e9, 1);
 
@@ -141,6 +158,28 @@ function measure(array $t, bool $thorough): array
         } catch (Throwable $e) { $mm[$name] = null; }
     }
     $r['matmul_gflops'] = $mm;
+
+    // the 4-bit product of a decode step (AWQ: UInt4 weights, Float16 scales and zero points, blocks of 32), in GB/s of those bytes: backends store
+    // and multiply it differently (onnxruntime's MatMulNBits, ggml's Q5_0), and it is most of a quantised model's time. One row of x, a chain of
+    // 1 and of 8 products of 8192 x 8192 (the difference removes the run's own cost)
+    if (!$cpuish) {
+        try {
+            $kq = 8192;
+            $wq = Buffer::fromString(random_bytes($kq * $kq / 2), false)->view(DType::UInt4, [$kq, $kq]);   // read-only: weights, as a checkpoint's are (onnxruntime bakes them in)
+            $zq = Buffer::fromString(random_bytes($kq * $kq / 64), false)->view(DType::UInt4, [$kq, $kq / 32]);
+            $sq = Buffer::fromString(str_repeat("\x00\x14", $kq * $kq / 32), false)->view(DType::Float16, [$kq, $kq / 32]);   // 2^-10: the values stay finite through the chain
+            $xq = new Input('x', DType::Float16, [1, $kq]);
+            $tq = [];
+            foreach ([1, 8] as $c) {
+                $h = $xq;
+                for ($i = 0; $i < $c; $i++) $h = Skein\matmul_nbits($h, $wq, $sq, $zq, $kq, $kq, 32);
+                $gq = $backend(new Graph(['y' => $h]));
+                $in = $put(filled(DType::Float16, [1, $kq]));
+                $tq[$c] = timeit(fn() => $gq->compute(['x' => $in]), 2, $reps);
+            }
+            if ($tq[1] !== null && $tq[8] !== null && $tq[8] > $tq[1]) $r['op_gbps']['matmul_nbits'] = round(7 * ($kq * $kq / 2 + $kq * $kq / 32 * 2.5) / ($tq[8] - $tq[1]) / 1e9, 1);
+        } catch (Throwable $e) { if (getenv('SKEIN_PROFILE_DEBUG')) fwrite(STDERR, "  matmul_nbits: " . $e->getMessage() . "\n"); }
+    }
 
     // the link to the host
     if ($dev && !$t['unified']) {
@@ -174,7 +213,7 @@ function measure(array $t, bool $thorough): array
         foreach ($cases as $name => [$g, $ins, $bytes]) {
             try { $gb = $backend($g); $ins = array_map($put, $ins); $tt = timeit(fn() => $gb->compute($ins), 2, 9); if ($tt) $ob[$name] = round($bytes / $tt / 1e9, 1); } catch (Throwable $e) {}
         }
-        $r['op_gbps'] = $ob;
+        $r['op_gbps'] = $ob + ($r['op_gbps'] ?? []);
     }
     return $r;
 }

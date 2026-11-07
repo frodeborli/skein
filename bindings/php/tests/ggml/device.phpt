@@ -10,6 +10,8 @@ foreach (Skein\backends()['ggml'] as $name) {
     $d = new Skein\ggml\Device($name);
     $i = Buffer::fromString(pack('q*', 5, -7, 248319))->view(DType::Int64, [3]);
     $back = $i->to($d)->to(CpuDevice::get());
+    $i8 = Buffer::fromString(pack('c*', -128, 5, 127))->view(DType::Int8, [3]);
+    echo "$name Int8: ", json_encode(array_values(unpack('c*', $i8->to($d)->to(CpuDevice::get())->buffer->toString()))), "\n";
     $f = Buffer::fromString(pack('g*', 1.5, -2.25))->view(DType::Float32, [1, 2]);
     printf("%s: %s %s %s\n", $name, $i->to($d)->buffer->device->name === $name ? 'on the device' : 'elsewhere', json_encode(array_values(unpack('q*', $back->buffer->toString()))),
         json_encode(array_values(unpack('g*', $f->to($d)->to(CpuDevice::get())->buffer->toString()))));
@@ -30,6 +32,7 @@ foreach (Skein\backends()['ggml'] as $name) {
 }
 ?>
 --EXPECTF--
+%AInt8: [-128,5,127]
 %A: on the device [5,-7,248319] [1.5,-2.25]
   argmax [1,5,2,5,0,0,0,0,0,0]: 1 as the reference
   argmax [0,0,0,0,0,0,0,0,0,0]: 0 as the reference
