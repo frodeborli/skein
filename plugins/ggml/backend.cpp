@@ -125,6 +125,8 @@ ggml_type gtype(int dt)
 	case SK_Q5_0: return GGML_TYPE_Q5_0;
 	case SK_Q8_0: return GGML_TYPE_Q8_0;
 	case SK_Q4_K: return GGML_TYPE_Q4_K;
+	case SK_Q5_K: return GGML_TYPE_Q5_K;
+	case SK_Q6_K: return GGML_TYPE_Q6_K;
 	}
 	return GGML_TYPE_COUNT;
 }
@@ -656,7 +658,20 @@ bool Tr::step(uint32_t i)
 			const sk_step &src = p->steps[bs.operands[0]];
 			if (src.kind == SK_STEP_OP && src.op == SKOP_CAST && ggml_is_quantized(v[src.operands[0]].t->type)) {
 				wt = v[src.operands[0]].t;
-				if (!vulkan) return no("a product with a block-quantised weight multiplies quantised activations on this ggml device");
+				if (!vulkan) {   /* ggml-cuda would quantise the activation: the weight dequantised once, when the plan is made (ggml's to_float, then the cast's dtype: the cast exactly) */
+					const uint8_t *qb = param_bytes(p, src.operands[0]);
+					if (!qb && !check) return no("a block-quantised weight that is not in host memory");
+					int64_t wne[4] = { wt->ne[0], wt->ne[1], wt->ne[2], wt->ne[3] }, n = ggml_nelements(wt);
+					bool half = src.dtype == SK_FLOAT16;
+					std::vector<uint8_t> dense(check ? 0 : (size_t)n * (half ? 2 : 4));
+					if (!check) {
+						std::vector<float> f((size_t)n);
+						ggml_get_type_traits(wt->type)->to_float(qb, f.data(), n);
+						if (half) ggml_fp32_to_fp16_row(f.data(), (ggml_fp16_t *)dense.data(), n);
+						else memcpy(dense.data(), f.data(), (size_t)n * 4);
+					}
+					wt = host_weight(half ? GGML_TYPE_F16 : GGML_TYPE_F32, wne, std::move(dense));
+				}
 			} else if (wt->type != GGML_TYPE_F16 && wt->type != GGML_TYPE_F32 && wt->type != GGML_TYPE_BF16) return no("a weight of type %s", ggml_type_name(wt->type));
 		} else {
 			ggml_tensor *b = f32(v[s.operands[1]].t);

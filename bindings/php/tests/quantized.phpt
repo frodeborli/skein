@@ -8,13 +8,13 @@ use Buffers\{Buffer, DType};
 use Skein\Graph;
 use function Skein\{quantized, cast, contiguous, matmul, permute_dims, add};
 
-$fmts = ['q4_0' => [32, 18, 1], 'q4_1' => [32, 20, 2], 'q5_0' => [32, 22, 1], 'q8_0' => [32, 34, 1], 'q4_k' => [256, 144, 2]];
-foreach ($fmts as $f => [$bs, $bb, $nscale]) {
+$fmts = ['q4_0' => [32, 18, [0]], 'q4_1' => [32, 20, [0, 2]], 'q5_0' => [32, 22, [0]], 'q8_0' => [32, 34, [0]], 'q4_k' => [256, 144, [0, 2]], 'q5_k' => [256, 176, [0, 2]], 'q6_k' => [256, 210, [208]]];
+foreach ($fmts as $f => [$bs, $bb, $scales]) {
     mt_srand(11);
     $rows = 2; $nb = 3; $k = $nb * $bs;
     $bytes = '';
     for ($i = 0; $i < $rows * $nb * $bb; $i++) $bytes .= chr(mt_rand(0, 255));
-    for ($b = 0; $b < $rows * $nb; $b++) for ($o = 0; $o < $nscale; $o++) $bytes[$b * $bb + 2 * $o + 1] = chr(mt_rand(0, 255) & 0x7B);   // finite Float16 scales
+    for ($b = 0; $b < $rows * $nb; $b++) foreach ($scales as $o) $bytes[$b * $bb + $o + 1] = chr(mt_rand(0, 255) & 0x7B);   // finite Float16 scales (their offsets in a block)
     $q = quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), $f, [$rows, $k]);
     $y = (new Graph(['y' => cast($q, DType::Float32)]))->withBackend('reference')->compute([])[0];
     echo $f, ' ', var_export($q->dtype, true), ' ', $q->op->value, ' ', sha1(contiguous($y)->compute()->buffer->toString()), "\n";
@@ -34,8 +34,10 @@ q4_1 NULL tensor 1ae44e668fb9fb6bc1b7327314990f960cf68a3c
 q5_0 NULL tensor 6a5cd35e975fb03fd5b95a41d55cabfc61d04c06
 q8_0 NULL tensor 12160f0641bc6a1558d2c55150bfd165286d38fe
 q4_k NULL tensor c36b8548a448322a84f4cde0f631d4df87bbc232
+q5_k NULL tensor c2b040bd05930d3872c5991e5469a7eac6be37e3
+q6_k NULL tensor 40a164279411660a3c4c61364476832dcd69d797
 [[8,8]]
 TypeError: add() cannot read a Q4_0 tensor: cast() it to a floating point dtype (the dequantisation) first
 TypeError: a Q4_0 tensor dequantises to a floating point dtype, not Int32
 ValueError: Skein\quantized(): Argument #3 ($shape) must end in a whole number of blocks of 32
-ValueError: Skein\quantized(): Argument #2 ($format) must be one of q4_0, q4_1, q5_0, q8_0, q4_k
+ValueError: Skein\quantized(): Argument #2 ($format) must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k

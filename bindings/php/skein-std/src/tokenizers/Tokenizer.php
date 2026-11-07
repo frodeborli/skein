@@ -32,11 +32,28 @@ final class Tokenizer
     /** @var list<int|string> the template of a single sequence: ids of special tokens and the string 'A' for the text */
     private array $template = ['A'];
     private bool $ignoreMerges = false;
+    /** SentencePiece BPE (llama.cpp's "llama" vocabularies: Gemma, Mistral, Phi-3): the scores of the tokens, merged highest first, with byte fallback */
+    private ?array $scores = null;
+    private bool $spacePrefix = true;
 
     /** @param string|array $source a tokenizer.json file, or its contents decoded (fromGguf() makes them from a GGUF file's metadata) */
     public function __construct(string|array $source)
     {
         $json = is_array($source) ? $source : json_decode(file_get_contents($source), true, 512, JSON_THROW_ON_ERROR);
+        if (($json['model']['type'] ?? '') === 'SPM') {
+            $this->vocab = $json['model']['vocab'];
+            $this->scores = $json['model']['scores'];
+            $this->spacePrefix = (bool)$json['model']['add_space_prefix'];
+            foreach ($this->vocab as $token => $id) $this->tokens[$id] = $token;
+            foreach ($json['added_tokens'] as $t) { $this->special[$t['content']] = $t['id']; $this->tokens[$t['id']] = $t['content']; }
+            if ($this->special) {
+                $texts = array_keys($this->special);
+                usort($texts, fn($a, $b) => strlen($b) <=> strlen($a));
+                $this->specialRegex = '/(' . implode('|', array_map(fn($t) => preg_quote($t, '/'), $texts)) . ')/u';
+            }
+            $this->template = $json['bos'] !== null ? [$json['bos'], 'A'] : ['A'];
+            return;
+        }
         if (($json['model']['type'] ?? '') !== 'BPE') {
             throw new \RuntimeException('Only BPE tokenizers are supported');
         }
@@ -91,6 +108,17 @@ final class Tokenizer
      */
     public static function fromGguf(array $meta): self
     {
+        if (($meta['tokenizer.ggml.model'] ?? '') === 'llama') {   /* SentencePiece BPE: scores, byte fallback, the space prefix */
+            $tokens = $meta['tokenizer.ggml.tokens'];
+            $types = $meta['tokenizer.ggml.token_type'] ?? [];
+            $added = [];
+            foreach ($types as $id => $t) if ($t === 3 || $t === 4) $added[] = ['id' => $id, 'content' => $tokens[$id]];
+            $vocab = [];
+            foreach ($tokens as $id => $t) $vocab[$t] ??= $id;
+            return new self(['model' => ['type' => 'SPM', 'vocab' => $vocab, 'scores' => $meta['tokenizer.ggml.scores'] ?? array_fill(0, count($tokens), 0.0),
+                'add_space_prefix' => $meta['tokenizer.ggml.add_space_prefix'] ?? true], 'added_tokens' => $added,
+                'bos' => ($meta['tokenizer.ggml.add_bos_token'] ?? true) ? ($meta['tokenizer.ggml.bos_token_id'] ?? null) : null]);
+        }
         if (($meta['tokenizer.ggml.model'] ?? '') !== 'gpt2') {
             throw new \RuntimeException("Only byte-level BPE GGUF tokenizers (tokenizer.ggml.model gpt2) are supported, not '" . ($meta['tokenizer.ggml.model'] ?? '') . "'");
         }
@@ -103,6 +131,9 @@ final class Tokenizer
             'model' => ['type' => 'BPE', 'vocab' => array_flip($tokens), 'merges' => $meta['tokenizer.ggml.merges'] ?? []],
             'added_tokens' => $added,
             'pre_tokenizer' => self::GGUF_PRE[$pre] ?? throw new \RuntimeException("The GGUF pre-tokenizer '$pre' is not known here"),
+            'post_processor' => ($meta['tokenizer.ggml.add_bos_token'] ?? false) && isset($meta['tokenizer.ggml.bos_token_id'])   /* a BOS before the text, as the file says (Llama 3) */
+                ? ['type' => 'TemplateProcessing', 'single' => [['SpecialToken' => ['id' => 'BOS']], ['Sequence' => ['id' => 'A']]], 'special_tokens' => ['BOS' => ['ids' => [$meta['tokenizer.ggml.bos_token_id']]]]]
+                : null,
         ]);
     }
 
@@ -231,9 +262,16 @@ final class Tokenizer
     {
         $ids = [];
         $parts = $this->specialRegex ? preg_split($this->specialRegex, $text, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY) : [$text];
+        $afterSpecial = true;   /* (SentencePiece: the space prefix goes before the text at the start and after each special token, as llama.cpp puts it) */
         foreach ($parts as $part) {
             if (isset($this->special[$part])) {
                 $ids[] = $this->special[$part];
+                $afterSpecial = true;
+                continue;
+            }
+            if ($this->scores !== null) {
+                array_push($ids, ...$this->spm(str_replace(' ', "\u{2581}", ($this->spacePrefix && $afterSpecial ? ' ' : '') . $part)));
+                $afterSpecial = false;
                 continue;
             }
             foreach ($this->pieces($this->normalize($part)) as $word) {
@@ -260,6 +298,14 @@ final class Tokenizer
     public function decode(array $ids, bool $skipSpecial = false): string
     {
         $bytes = '';
+        if ($this->scores !== null) {   /* SentencePiece: U+2581 is a space, <0xXX> a byte */
+            foreach ($ids as $id) {
+                $t = $this->tokens[$id] ?? throw new \InvalidArgumentException("Unknown token id $id");
+                if (in_array($id, $this->special, true)) { if (!$skipSpecial) $bytes .= $t; continue; }
+                $bytes .= preg_match('/^<0x([0-9A-Fa-f]{2})>$/', $t, $m) ? chr(hexdec($m[1])) : str_replace("\u{2581}", ' ', $t);
+            }
+            return $bytes;
+        }
         foreach ($ids as $id) {
             $t = $this->tokens[$id] ?? throw new \InvalidArgumentException("Unknown token id $id");
             if (in_array($id, $this->special, true)) {
@@ -278,6 +324,49 @@ final class Tokenizer
     public function id(string $token): int
     {
         return $this->special[$token] ?? $this->vocab[$token] ?? throw new \OutOfBoundsException("No token '$token'");
+    }
+
+    /**
+     * SentencePiece BPE as llama.cpp's llm_tokenizer_spm does it: the characters merged pairwise, the pair whose token has the highest score first
+     * (the leftmost of equal ones); a piece that is no token is split back along the merge that made it, and down to bytes (<0xXX>).
+     *
+     * @return list<int>
+     */
+    private function spm(string $text): array
+    {
+        $sym = preg_split('//u', $text, -1, PREG_SPLIT_NO_EMPTY);
+        $n = count($sym);
+        if ($n === 0) return [];
+        $prev = range(-1, $n - 2); $next = range(1, $n); $next[$n - 1] = -1;
+        $heap = new \SplPriorityQueue();
+        $heap->setExtractFlags(\SplPriorityQueue::EXTR_DATA);
+        $rev = [];
+        $add = function (int $l, int $r) use (&$sym, &$heap, &$rev) {
+            if ($l < 0 || $r < 0) return;
+            $t = $sym[$l] . $sym[$r];
+            if (!isset($this->vocab[$t])) return;
+            $heap->insert([$l, $r, strlen($sym[$l]), strlen($sym[$r])], [$this->scores[$this->vocab[$t]], -$l]);
+            $rev[$t] = [$sym[$l], $sym[$r]];
+        };
+        for ($i = 1; $i < $n; $i++) $add($i - 1, $i);
+        while (!$heap->isEmpty()) {
+            [$l, $r, $ll, $lr] = $heap->extract();
+            if ($sym[$l] === '' || $sym[$r] === '' || strlen($sym[$l]) !== $ll || strlen($sym[$r]) !== $lr || $next[$l] !== $r) continue;
+            $sym[$l] .= $sym[$r];
+            $sym[$r] = '';
+            $next[$l] = $next[$r];
+            if ($next[$r] >= 0) $prev[$next[$r]] = $l;
+            $add($prev[$l], $l);
+            $add($l, $next[$l]);
+        }
+        $out = [];
+        $emit = function (string $s) use (&$emit, &$out, $rev) {
+            if (isset($this->vocab[$s])) { $out[] = $this->vocab[$s]; return; }
+            if (isset($rev[$s])) { $emit($rev[$s][0]); $emit($rev[$s][1]); return; }
+            foreach (str_split($s) as $b) $out[] = $this->vocab[sprintf('<0x%02X>', ord($b))] ?? throw new \RuntimeException('No byte token for ' . bin2hex($b));
+        };
+        for ($i = 0; $i >= 0; $i = $next[$i]) $emit($sym[$i]);
+        return $out;
     }
 
     /** @return list<int> */

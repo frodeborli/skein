@@ -297,7 +297,7 @@ function gated_delta_rule(\Buffers\Tensor|Expression $q, \Buffers\Tensor|Express
 /** a short causal depthwise convolution over T tokens: x [B, T, C], the state [B, C, K-1], the taps [C, K]: [y [B, T, C] (through silu with $silu), the new state] */
 function causal_conv1d(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $state, \Buffers\Tensor|Expression $weight, bool $silu = false): array {}
 /**
- * A block-quantised tensor (GGUF's formats, bit for bit: "q4_0", "q4_1", "q5_0", "q8_0", "q4_k") over $bytes, a contiguous UInt8 Tensor of its blocks (a view of a
+ * A block-quantised tensor (GGUF's formats, bit for bit: "q4_0", "q4_1", "q5_0", "q8_0", "q4_k", "q5_k", "q6_k") over $bytes, a contiguous UInt8 Tensor of its blocks (a view of a
  * mapped GGUF file stays one: nothing is copied). $shape: the logical shape, the last dimension a whole number of blocks (32; 256 for q4_k). Only cast()
  * reads it: the dequantisation, whose values are llama.cpp's (Float32, then rounded to the target). Its dtype is not one of Buffers\DType: $dtype is null.
  */

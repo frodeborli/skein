@@ -15,7 +15,7 @@ final class Weights extends \Skein\safetensors\Weights
 
     private const DENSE = ['F32' => DType::Float32, 'F16' => DType::Float16, 'BF16' => DType::BFloat16, 'F64' => DType::Float64,
         'I8' => DType::Int8, 'I16' => DType::Int16, 'I32' => DType::Int32, 'I64' => DType::Int64];
-    private const QUANT = ['Q4_0' => 'q4_0', 'Q4_1' => 'q4_1', 'Q5_0' => 'q5_0', 'Q8_0' => 'q8_0', 'Q4_K' => 'q4_k'];
+    private const QUANT = ['Q4_0' => 'q4_0', 'Q4_1' => 'q4_1', 'Q5_0' => 'q5_0', 'Q8_0' => 'q8_0', 'Q4_K' => 'q4_k', 'Q5_K' => 'q5_k', 'Q6_K' => 'q6_k'];
     /** GGUF tensor names (after blk.N.) => Hugging Face names (after model.layers.N.), for the Llama and Qwen2/Qwen3 architectures */
     private const LAYER = [
         'attn_norm' => 'input_layernorm', 'ffn_norm' => 'post_attention_layernorm',
@@ -23,7 +23,7 @@ final class Weights extends \Skein\safetensors\Weights
         'attn_q_norm' => 'self_attn.q_norm', 'attn_k_norm' => 'self_attn.k_norm',
         'ffn_gate' => 'mlp.gate_proj', 'ffn_up' => 'mlp.up_proj', 'ffn_down' => 'mlp.down_proj',
     ];
-    private const GLOBAL = ['token_embd' => 'model.embed_tokens', 'output_norm' => 'model.norm', 'output' => 'lm_head'];
+    private const GLOBAL = ['token_embd' => 'model.embed_tokens', 'output_norm' => 'model.norm', 'output' => 'lm_head', 'rope_freqs' => 'model.rope_freqs'];
 
     public function __construct(string $path)
     {

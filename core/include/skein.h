@@ -104,11 +104,11 @@ typedef enum sk_dtype {
 	/* block-quantised formats (GGUF's, bit for bit; not in ext-buffers' DType): a tensor of logical elements whose last dimension is a whole
 	 * number of blocks, stored block after block. Only cast() reads them: the dequantisation to a floating point dtype, whose values are
 	 * llama.cpp's to_float() (Float32) converted to the target. DLPack: code SK_DLPACK_QUANT + (dtype - SK_Q4_0), bits as below, lanes 1 */
-	SK_Q4_0, SK_Q4_1, SK_Q5_0, SK_Q8_0, SK_Q4_K,
+	SK_Q4_0, SK_Q4_1, SK_Q5_0, SK_Q8_0, SK_Q4_K, SK_Q5_K, SK_Q6_K,
 	SK_DTYPE_COUNT
 } sk_dtype;
 #define SK_DLPACK_QUANT 0xC0
-#define SK_DTYPE_IS_QUANT(t) ((t) >= SK_Q4_0 && (t) <= SK_Q4_K)
+#define SK_DTYPE_IS_QUANT(t) ((t) >= SK_Q4_0 && (t) <= SK_Q6_K)
 
 SK_API const char *sk_dtype_name(sk_dtype t);                       /* "float8_e4m3fn" */
 SK_API sk_status sk_dtype_from_dlpack(DLDataType d, sk_dtype *out);

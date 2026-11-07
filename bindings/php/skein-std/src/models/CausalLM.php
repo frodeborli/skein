@@ -100,7 +100,8 @@ abstract class CausalLM
     protected function linear(Tensor|Expression $x, string $name): Expression
     {
         if ($this->weights->has($this->prefix . $name . '.weight')) {
-            return matmul($x, permute_dims($this->w($name . '.weight'), [1, 0]));
+            $y = matmul($x, permute_dims($this->w($name . '.weight'), [1, 0]));
+            return $this->weights->has($this->prefix . $name . '.bias') ? $y + $this->w($name . '.bias') : $y;   // (Qwen2's q, k, v biases)
         }
         return Quantized::linear($this->weights, $this->prefix . $name, $x, $this->dtype);
     }

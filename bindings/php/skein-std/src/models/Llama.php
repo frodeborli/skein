@@ -77,14 +77,24 @@ class Llama extends CausalLM
         }
         $positions = reshape($position, [1]) + iota(1, 0, $t);                                // [T]
         $pairs = (bool)($c['rope_interleaved'] ?? false);   // GGUF's llama weights: llama.cpp rotates adjacent pairs
-        [$cos, $sin] = rope_cos_sin(reshape($positions, [1, 1, $t]), rope_inv_freq($d, $theta), $pairs);   // [1,1,T,d]
+        $invFreq = rope_inv_freq($d, $theta);
+        if ($this->weights->has($this->prefix . 'rope_freqs.weight')) {   // Llama 3's scaled rotary frequencies (GGUF rope_freqs: a divisor per frequency, as llama.cpp applies it)
+            $invFreq = $invFreq / $this->weights->converted($this->prefix . 'rope_freqs.weight', DType::Float32);
+        }
+        [$cos, $sin] = rope_cos_sin(reshape($positions, [1, 1, $t]), $invFreq, $pairs);   // [1,1,T,d]
         $out = [];
         for ($l = 0; $l < $this->layers(); $l++) {
             $p = "layers.$l.";
             $r = $x;
             $n = rms_norm($x, $this->w($p . 'input_layernorm.weight'), $eps, castBeforeScale: true);
-            $q = permute_dims(reshape($this->linear($n, $p . 'self_attn.q_proj'), [1, $t, $h, $d]), [0, 2, 1, 3]);
-            $k = permute_dims(reshape($this->linear($n, $p . 'self_attn.k_proj'), [1, $t, $hk, $d]), [0, 2, 1, 3]);
+            $q = reshape($this->linear($n, $p . 'self_attn.q_proj'), [1, $t, $h, $d]);
+            $k = reshape($this->linear($n, $p . 'self_attn.k_proj'), [1, $t, $hk, $d]);
+            if ($this->weights->has($this->prefix . $p . 'self_attn.q_norm.weight')) {   // Qwen3: RMSNorm of every head's query and key
+                $q = rms_norm($q, $this->w($p . 'self_attn.q_norm.weight'), $eps, castBeforeScale: true);
+                $k = rms_norm($k, $this->w($p . 'self_attn.k_norm.weight'), $eps, castBeforeScale: true);
+            }
+            $q = permute_dims($q, [0, 2, 1, 3]);
+            $k = permute_dims($k, [0, 2, 1, 3]);
             $v = $this->linear($n, $p . 'self_attn.v_proj');
             $q = reshape(permute_dims(rope($q, $cos, $sin, 0, $pairs), [0, 2, 1, 3]), [1, $t, $h * $d]);
             $k = reshape(permute_dims(rope($k, $cos, $sin, 0, $pairs), [0, 2, 1, 3]), [1, $t, $hk * $d]);

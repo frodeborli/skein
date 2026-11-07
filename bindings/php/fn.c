@@ -964,7 +964,9 @@ ZEND_FUNCTION(Skein_quantized)
 	else if (zend_string_equals_literal(fmt, "q5_0")) dt = SK_Q5_0;
 	else if (zend_string_equals_literal(fmt, "q8_0")) dt = SK_Q8_0;
 	else if (zend_string_equals_literal(fmt, "q4_k")) dt = SK_Q4_K;
-	else { zend_argument_value_error(2, "must be one of q4_0, q4_1, q5_0, q8_0, q4_k"); RETURN_THROWS(); }
+	else if (zend_string_equals_literal(fmt, "q5_k")) dt = SK_Q5_K;
+	else if (zend_string_equals_literal(fmt, "q6_k")) dt = SK_Q6_K;
+	else { zend_argument_value_error(2, "must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k"); RETURN_THROWS(); }
 	ZEND_HASH_FOREACH_VAL(shape, z) {
 		if (nd == BUFFERS_MAX_NDIM || Z_TYPE_P(z) != IS_LONG || Z_LVAL_P(z) < 0) { zend_argument_value_error(3, "must be a list of at most %d sizes", BUFFERS_MAX_NDIM); RETURN_THROWS(); }
 		dims[nd++] = Z_LVAL_P(z);
