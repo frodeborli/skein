@@ -125,3 +125,31 @@ one cast of the window to Float32 for the kernel instead of two). What stays, pe
 * Float16 values widened to Float32 for kernels that only take Float32 (rms_norm's input where it computes in Float32, the delta rule's q, k, v,
   rope, the convolution window): exact, but a node each, as ggml has no such kernel with Float16 input and Float32 arithmetic;
 * the model's own casts (64).
+
+## Round 12 and where the one-card work stops
+
+The split on the RTX 3090, each operation keeping its defined rounding (no Float16-throughout path), greedy, CUDA graphs in the onnxruntime
+stages, placed by the planner from `bin/skein-profile`'s own measurements (no hand-written profile):
+
+| model | caps | stages (weights) | ms per stage | hand-over | tok/s | tokens |
+|---|---|---|---|---|---|---|
+| Qwen3.5-27B AWQ | ort 13G, vk 10G | ort 10.0 GB, vk 4.1 GB (4.9 GB as Q5_0), ort lm_head 2.5 GB | 16.4, 11.0, 3.1 | 20 KB, 0.13 ms | 34.2 | identical to the baseline (256 tokens) |
+| Qwen3.5-0.8B Float16 | ort 1200M, vk 2600M | vk 985 MB (embedding included), ort 1,029 MB | 2.9, 2.6 | 2.5 KB, 0.14 ms | 193 | identical to onnxruntime alone (100 tokens) |
+
+27B: the bandwidth model (each target's own kernels: onnxruntime's 4-bit product 771 GB/s and its Float16 product about 810, ggml-vulkan's
+Q5_0 775) predicts 22.4 ms a step; measured 29.2: **77 %**. Per target: onnxruntime 613 GB/s on its layers (alone, the whole model: 725),
+815 on the lm_head; ggml-vulkan 447 GB/s of Q5_0 bytes. Round 10 began at 61 % (27.0 tok/s).
+
+What the split costs now, against onnxruntime alone on the card (41 tok/s): the ggml-vulkan stage, at 58 % of its kernels' bandwidth. Of its
+11 ms, the Q5_0 products are about 6.3 ms of GPU time and about 5 ms the rest: ~2,250 nodes at 2-4 us each, half of them casts and copies
+that each operation's rounding needs (ggml computes in Float32 and writes Float32; a Float16 model rounds after each operation). Its CPU work
+(about 7 ms a run, ggml-vulkan recording command buffers) overlaps the GPU and is not on the critical path. The onnxruntime stages run at
+85 % of onnxruntime alone; the hand-over (20 KB through the host) costs nothing that shows.
+
+On real two-GPU hardware (e.g. the 3090 and an MI50 through ggml's HIP backend, or ggml-vulkan on the MI50), measure first:
+1. each target's own 4-bit product bandwidth and per-node cost (`bin/skein-profile`: op_gbps.matmul_nbits, op_latency_us), since the split
+   follows them; on HIP, whether ggml quantises the activation of its products (as ggml-cuda does: then not claimable as defined numerics);
+2. the hand-over across PCIe between two cards (here both stages share one card's memory system; with two cards the host round-trip per
+   step is real: hop_latency_us and link_gbps), and whether a peer copy is available;
+3. whether the two cards then run concurrently (with one card the stages queue behind each other; pipelining two sequences, or speculative
+   decoding's verify on one and draft on the other, is where two cards gain over one).
