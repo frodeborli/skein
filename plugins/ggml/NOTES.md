@@ -228,3 +228,37 @@ Left for Monday and later: weights without a copy on unified memory (S2: ggml_ba
 placed with ggml_backend_tensor_alloc; halves peak memory at load, no effect on tok/s); host reads of Metal results without a copy (S3);
 kDLMetal export (S4); the onnxruntime plugin on macOS (malloc_trim, posix_fadvise, .dylib names); ASan with clang's runtime (tools/asan.sh).
 NVML memory reporting has its fallback already (process_mem fails without NVML: used = total - free from ggml).
+
+## Round 15: llama.cpp's numerics as a model definition
+
+`Skein\models\load($gguf, numerics: 'llama.cpp')` quantises the activation of each product with a Q8_0, Q4_K, Q5_K or Q6_K weight to Q8_1
+(`Skein\quantize()`, quantize_row_q8_1_ref bit for bit); the default stays exact. Why those four types: ggml-cuda's MMVQ for them is the
+product of the two dequantised operands (integer dot products, the K-quants' minimums times the integer sum of q); for Q4_0, Q4_1, Q5_0 and
+Q5_1 it uses the float sum of the unquantised activation for the offsets, and its MMQ (more than 8 rows) does that for Q4_K/Q5_K too:
+not a product of dequantised operands, so not part of the definition. The plugin holds a Q8_1 value as ggml's Q8_0 (same q and d) and feeds
+its dequantisation to the product: ggml's integer products requantise those values to exactly the same q and d (d' = 127 d / 127, q' = q in any
+rounding mode), so ggml-cuda multiplies the block-quantised weight as it is, for every batch (MMQ's block sums become d * sum(q)). ggml-cpu
+does the same for weights whose dot type is Q8_0 or Q8_1; its K-quants quantise to 256-element Q8_K blocks, which cannot hold these values:
+a dense Float32 weight there. Vulkan and Metal multiply the dequantised activation by the weight in floating point. Vulkan's MMVQ is not used:
+GGML_VK_DISABLE_MMVQ / FORCE_MMVQ are read once per device for the whole process (no per-product choice), and on the 3090 it is not faster
+(llama-bench Llama 1B: Q8_0 386 forced / 395 off, Q4_K_M 473 / 482).
+
+Steady decode tok/s; tokens against llama.cpp on the same device (CUDA vs CUDA, Vulkan vs Vulkan, CPU vs CPU: `llama-greedy`, NGL=99);
+exact-definition numbers from round 14 in brackets; CPU 8 threads:
+
+| model | ggml-cuda | ggml-vulkan | ggml-cpu | llama.cpp CUDA / Vulkan / CPU | tokens (CUDA / Vulkan / CPU) |
+|---|---|---|---|---|---|
+| Llama 3.2 1B Q8_0 | 242 (136) | 215 (243) | 22.3 (7.1) | 461 / 391 / 17.0 | identical / identical / identical |
+| Llama 3.2 1B Q4_K_M | 286 (135) | 232 (248) | 5.4 (5.7, dense) | 595 / 477 / 34.0 | identical / identical / identical |
+| Gemma 3 1B Q8_0 | 215 (148) | 143 (154) | 18.1 (8.2) | 348 / 284 / 20.8 | first token (llama gap 0.23) / identical / identical |
+| Qwen3 1.7B Q8_0 | 201 (105) | 146 (165) | 10.8 (4.0) | 304 / 273 / 13.7 | identical / at 4 (gap 0.19) / at 4 (gap 0.02) |
+| Phi-3.5 Q4_K_M | 167 (54) | 130 (143) | - | 234 / 194 / 12.4 | identical / identical / - |
+| Mistral 7B Q4_K_M | 100 (did not fit) | 90 (97) | - | 155 / 123 / 5.9 | at 25 (gap 0.07) / identical / - |
+| Qwen3-30B-A3B Q4_K_M | 115 (-) | 78 (87) | - | 207 / 152 / 7.5 | at 5 (gap 0.09) / identical / - |
+
+Closeness to llama.cpp, teacher-forced along its tokens (mean |our logit of its best token - its top logit|): the Q8_1 activation does not
+bring us measurably closer. Llama 1B Q8_0 vs llama.cpp CUDA 0.068 (exact 0.061), Q4_K_M 0.078 (0.073); vs llama.cpp CPU 0.075 (0.072); Qwen3
+1.7B vs CPU 0.090 (0.107); Gemma 3 vs CUDA 0.30 (0.21). The activation's quantisation moves the logits about as much as llama.cpp's other
+float differences (fusions, attention reading q in Float16, summation order), so tokens agree up to near-ties either way. What the definition
+buys is speed and memory: ggml-cuda 1.7-3x (Mistral 7B now fits), ggml-cpu on Q8_0 models at llama.cpp's speed. Vulkan pays 5-12 % for the
+explicit quantise/dequantise pair (one per activation, shared by q/k/v and gate/up).
