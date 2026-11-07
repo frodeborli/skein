@@ -667,6 +667,22 @@ bool Tr::step(uint32_t i)
 		const sk_step &a = p->steps[s.operands[0]], &bs = p->steps[s.operands[1]];
 		if (a.ndim < 2 || bs.ndim < 2) return no("a matmul of vectors");
 		ggml_tensor *wt;
+		/* the products of a mixture's chosen experts: matmul(x, permute_dims(cast(take(W, ids, 0)), [0, 2, 1])), W [experts, out, in] (block-quantised
+		 * on Vulkan, as the product with a dequantised weight below), x [1 or k, 1, in]: ggml_mul_mat_id reads the chosen experts where they are */
+		if (vulkan && bs.kind == SK_STEP_OP && bs.op == SKOP_PERMUTE_DIMS && bs.ndim == 3 && bs.iv[0] == 0 && bs.iv[1] == 2 && bs.iv[2] == 1) {
+			const sk_step &cs = p->steps[bs.operands[0]];
+			const sk_step *tk = cs.kind == SK_STEP_OP && cs.op == SKOP_CAST ? &p->steps[cs.operands[0]] : &cs;
+			if (tk->kind == SK_STEP_OP && tk->op == SKOP_TAKE && tk->iv[0] == 0 && p->steps[tk->operands[0]].ndim == 3 && p->steps[tk->operands[1]].ndim == 1
+				&& a.ndim == 3 && a.dims[1] == 1 && v[tk->operands[0]].t && v[tk->operands[1]].t && v[tk->operands[1]].t->type == GGML_TYPE_I32) {
+				ggml_tensor *W = v[tk->operands[0]].t, *ids = v[tk->operands[1]].t;
+				int64_t k = p->steps[tk->operands[1]].dims[0], K = a.dims[2];
+				if (k > 0 && (a.dims[0] == 1 || a.dims[0] == k) && W->ne[0] == K) {
+					ggml_tensor *b2 = ggml_reshape_3d(g, f32(cont(O(0).t)), K, a.dims[0], 1);
+					ggml_tensor *rid = runs(ggml_mul_mat_id(g, W, b2, ggml_reshape_2d(g, cont(ids), k, 1)));   /* [out, k, 1] */
+					if (rid) { r = as_dt(shaped(rid, ne), dt); break; }
+				}
+			}
+		}
 		/* b = permute_dims(W, [.., 1, 0]) of a weight (or of its dequantisation): ggml_mul_mat(W, a) reads W as it is */
 		if (bs.kind == SK_STEP_OP && bs.op == SKOP_PERMUTE_DIMS && bs.ndim == 2 && bs.iv[0] == 1 && bs.iv[1] == 0) {
 			wt = v[bs.operands[0]].t;
