@@ -153,3 +153,23 @@ On real two-GPU hardware (e.g. the 3090 and an MI50 through ggml's HIP backend, 
    step is real: hop_latency_us and link_gbps), and whether a peer copy is available;
 3. whether the two cards then run concurrently (with one card the stages queue behind each other; pipelining two sequences, or speculative
    decoding's verify on one and draft on the other, is where two cards gain over one).
+
+## Round 13: GGUF models from the public mirrors
+
+Greedy decoding against llama.cpp's on the same file (its CPU build as the oracle: `tools/gguf/llama-greedy.c`), the chat turns written by
+hand, tok/s of a steady decode step, and llama.cpp's own speed on the same file (`llama-bench -ngl 99 -n 128`):
+
+| model (file) | tokens vs llama.cpp | ggml-vulkan | ggml-cuda | llama.cpp CUDA | llama.cpp Vulkan |
+|---|---|---|---|---|---|
+| Llama-3.2-1B-Instruct Q8_0 | identical (32) | 181 | 58 | 461 | 391 |
+| Llama-3.2-1B-Instruct Q4_K_M | identical (32) | 200 | 57 | 595 | 477 |
+| gemma-3-1b-it Q8_0 | identical (32) | 114 | 64 | 348 | 284 |
+| Mistral-7B-Instruct-v0.3 Q4_K_M | identical (32) | 80 | 11 | 155 | 123 |
+| Phi-3.5-mini-instruct Q4_K_M | identical (32) | 110 | 21 | 234 | 194 |
+| Qwen3-1.7B Q8_0 | identical (32) | 110 | 41 | 304 | 273 |
+| Qwen3-30B-A3B Q4_K_M (MoE) | first difference at 5 (of 24): the same two candidates, llama.cpp 0.049 apart one way, ours 0.125 the other | 57 | - (dense: 60 GB) | 207 | 152 |
+
+onnxruntime runs none of these files (it has no kernels for GGUF's block types: feature ledger row 48). The tokenizers give llama.cpp's ids
+on 72 texts. ggml-vulkan reaches 35-65 % of llama.cpp's CUDA build (52-80 % of its Vulkan one): the per-node cost of the graphs as translated
+(more nodes than llama.cpp's hand-written graphs: casts for each operation's rounding). ggml-cuda dequantises block-quantised weights to
+Float16 once (its own products quantise the activation) and is CPU-bound at about 12 us a node, cause not found (ledger row 50).
