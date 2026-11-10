@@ -436,19 +436,24 @@ struct Tr {
 				if (runs(r)) return r;
 			}
 		}
-		a = f32(a); b = f32(b);
 		bool a_full = a->ne[0] == ne[0] && a->ne[1] == ne[1] && a->ne[2] == ne[2] && a->ne[3] == ne[3];
 		bool b_full = b->ne[0] == ne[0] && b->ne[1] == ne[1] && b->ne[2] == ne[2] && b->ne[3] == ne[3];
 		if (!a_full && b_full && (op == SKOP_ADD || op == SKOP_MUL)) std::swap(a, b), std::swap(a_full, b_full);
+		a = f32(a);   /* (the result's type is a's: Float32) */
 		if (!a_full) a = ggml_repeat(g, a, shape_tmpl(ne));
+		auto mk = [&](ggml_tensor *x, ggml_tensor *y) {
+			switch (op) {
+			case SKOP_ADD: return ggml_add(g, x, y);
+			case SKOP_SUB: return ggml_sub(g, x, y);
+			case SKOP_MUL: return ggml_mul(g, x, y);
+			default: return ggml_div(g, x, y);
+			}
+		};
+		/* a Float16 b read as it is: the kernel widens it on load (exact), no copy into Float32 first */
+		if (b->type == GGML_TYPE_F16 && ggml_can_repeat(b, a)) if (ggml_tensor *r = runs(mk(a, b))) return r;
+		b = f32(b);
 		if (!ggml_can_repeat(b, a)) b = ggml_repeat(g, b, shape_tmpl(ne));
-		switch (op) {
-		case SKOP_ADD: return ggml_add(g, a, b);
-		case SKOP_SUB: return ggml_sub(g, a, b);
-		case SKOP_MUL: return ggml_mul(g, a, b);
-		case SKOP_DIV: return ggml_div(g, a, b);
-		}
-		return nullptr;
+		return mk(a, b);
 	}
 
 	bool is_const_zero(int32_t slot)
@@ -499,14 +504,27 @@ bool Tr::argmax(uint32_t i)
 	int64_t rows = ggml_nelements(t) / n;
 	if (rows != 1) return false;   /* (one row: the next token of a step) */
 	t = ggml_reshape_2d(g, t, n, 1);
-	ggml_tensor *a = ggml_argmax(g, t);   /* [1] I32 */
+	/* an index of a largest value of a long row in two passes (ggml's argmax runs a row in one workgroup: 250 us for a vocabulary of 128k on
+	 * the 3090): the rows of C values (C a power of two dividing n), then the best of their bests (a unique largest stays itself) */
+	auto amax = [&](ggml_tensor *r) -> ggml_tensor * {
+		int64_t C = 0;
+		for (int64_t c = 1024; c >= 64 && !C; c /= 2) if (n % c == 0 && n / c >= 2) C = c;
+		if (!C) return ggml_argmax(g, r);
+		int64_t Rn = n / C;
+		ggml_tensor *a1 = ggml_argmax(g, ggml_reshape_2d(g, r, C, Rn));   /* [Rn] I32: within each row */
+		ggml_tensor *at_ = ggml_add(g, ggml_scale(g, ggml_arange(g, 0.0f, (float)Rn, 1.0f), (float)C), ggml_cast(g, a1, GGML_TYPE_F32));   /* their positions, exact in Float32 */
+		ggml_tensor *best = ggml_get_rows(g, ggml_reshape_2d(g, r, 1, n), ggml_cast(g, at_, GGML_TYPE_I32));   /* [1, Rn] */
+		ggml_tensor *a2 = ggml_argmax(g, ggml_reshape_2d(g, best, Rn, 1));   /* [1] */
+		return ggml_cast(g, ggml_reshape_1d(g, ggml_get_rows(g, ggml_reshape_2d(g, at_, 1, Rn), a2), 1), GGML_TYPE_I32);
+	};
+	ggml_tensor *a = amax(t);   /* [1] I32 */
 	ggml_tensor *m = ggml_get_rows(g, ggml_reshape_2d(g, t, 1, n), a);   /* [1, 1]: x at it */
 	ggml_tensor *hit = ggml_sgn(g, ggml_abs(g, ggml_sub(g, t, ggml_repeat(g, m, t))));   /* 0 where x == m, else 1 */
 	ggml_tensor *rank = ggml_scale_bias(g, ggml_arange(g, 0.0f, (float)n, 1.0f), -1.0f, (float)n);   /* n - iota */
 	ggml_tensor *score = ggml_sub(g, rank, ggml_mul(g, hit, rank));   /* (x == m) * (n - iota) */
 	int64_t ne[4];
 	if (!ne_of(c, ne)) return false;
-	v[i] = { shaped(ggml_argmax(g, score), ne), SK_INT32 };
+	v[i] = { shaped(amax(ggml_reshape_2d(g, score, n, 1)), ne), SK_INT32 };
 	return true;
 }
 
@@ -620,6 +638,11 @@ bool Tr::step(uint32_t i)
 		if (ggml_is_quantized(O(0).t->type)) {   /* a dequantisation: only as the weight of a product (below), whose operand it is */
 			v[i] = O(0);
 			v[i].dt = dt;
+			return true;
+		}
+		if (dt == SK_FLOAT32 && O(0).t->type == GGML_TYPE_F16) {   /* a widening: the Float16 value as it is (exact in Float32); a reader that needs Float32
+		                                                            * converts on load or makes the one copy f32() keeps for every reader */
+			v[i] = { O(0).t, dt };
 			return true;
 		}
 		r = as_dt(O(0).t, dt);
@@ -1469,6 +1492,9 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		std::map<std::string, int> h;
 		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) { ggml_tensor *t = ggml_graph_node(pl->gf, k); h[std::string(ggml_op_desc(t)) + " " + ggml_type_name(t->type)]++; }
 		for (auto &e : h) fprintf(stderr, "node %5d %s\n", e.second, e.first.c_str());
+		std::map<std::string, int> cp;   /* the copies: from what, of what type to what */
+		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) { ggml_tensor *t = ggml_graph_node(pl->gf, k); if (t->op != GGML_OP_CPY && t->op != GGML_OP_CONT) continue; ggml_tensor *s0 = t->src[0]; while (s0 && (s0->op == GGML_OP_RESHAPE || s0->op == GGML_OP_VIEW || s0->op == GGML_OP_PERMUTE)) s0 = s0->src[0]; cp[std::string(ggml_op_desc(t)) + " " + ggml_type_name(t->src[0]->type) + "->" + ggml_type_name(t->type) + " of " + (s0 ? ggml_op_desc(s0) : "?")]++; }
+		for (auto &e : cp) fprintf(stderr, "copy %5d %s\n", e.second, e.first.c_str());
 	}
 	if (tm) for (OutSpec &o : pl->outs) if (o.t->type == GGML_TYPE_I32 && ggml_nelements(o.t) == 1) { int32_t v = 0; ggml_backend_tensor_get(o.t, &v, 0, 4); fprintf(stderr, "ggml output (step %d): %d\n", o.step, v); }
 	if (tm) fprintf(stderr, "ggml compute %.3f ms (%d nodes)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), ggml_graph_n_nodes(pl->gf));
