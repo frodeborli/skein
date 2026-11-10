@@ -310,5 +310,11 @@ function quantized(\Buffers\Tensor $bytes, string $format, array $shape): Expres
  * reciprocal rounds differently), and sum in their own order: relative 1e-3 of the largest result.
  */
 function quantize(\Buffers\Tensor|Expression $x, string $format = 'q8_1'): Expression {}
+/**
+ * An operation's schema: ["name", "doc", "operands" => [["name", "dtype", "optional"]...], "attributes" => [["name", "kind", "doc", "required"]...], "outputs",
+ * "contract" (the numerical contract: "exact", or the tolerance a backend's kernel must keep against the decomposition), "named" (true: defined by its
+ * decomposition), "onnx", "stablehlo" (what it maps to)]. ValueError for a name that is not an operation.
+ */
+function op_schema(string $name): array {}
 /** x [.., K] times the transpose of a 4-bit block-quantised weight: B UInt4 [N, K], scales [N, K/block], zero points UInt4 [N, K/block] or null (8) */
 function matmul_nbits(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $b, \Buffers\Tensor|Expression $scales, \Buffers\Tensor|Expression|null $zeros, int $n, int $k, int $blockSize = 32): Expression {}

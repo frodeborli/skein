@@ -949,6 +949,50 @@ ZEND_FUNCTION(Skein_matmul_nbits)
 	named(return_value, PS_OP_MatmulNbits, zs, 4, at, 3, 1);
 }
 
+ZEND_FUNCTION(Skein_op_schema)
+{
+	zend_string *name;
+	sk_op_id id;
+	const sk_op_schema *sc;
+	static const char *const kinds[] = { "int", "float", "bool", "string", "dtype", "ints", "dims", "bytes" };
+
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_STR(name) ZEND_PARSE_PARAMETERS_END();
+	if (sk_op_lookup(ps_ctx(), ZSTR_VAL(name), &id) != SK_OK || sk_op_describe(ps_ctx(), id, &sc) != SK_OK) {
+		zend_argument_value_error(1, "is not an operation of libskein (\"%s\")", ZSTR_VAL(name));
+		RETURN_THROWS();
+	}
+	array_init(return_value);
+	add_assoc_string(return_value, "name", (char *)sc->name);
+	add_assoc_string(return_value, "doc", sc->doc ? (char *)sc->doc : "");
+	zval ops, ats, outs;
+	array_init(&ops);
+	for (size_t k = 0; k < sc->noperands; k++) {
+		zval o; array_init(&o);
+		add_assoc_string(&o, "name", (char *)sc->operands[k].name);
+		add_assoc_string(&o, "dtype", sc->operands[k].dtype_constraint ? (char *)sc->operands[k].dtype_constraint : "any");
+		add_assoc_bool(&o, "optional", sc->operands[k].optional);
+		add_next_index_zval(&ops, &o);
+	}
+	add_assoc_zval(return_value, "operands", &ops);
+	array_init(&ats);
+	for (size_t k = 0; k < sc->nattrs; k++) {
+		zval a; array_init(&a);
+		add_assoc_string(&a, "name", (char *)sc->attrs[k].name);
+		add_assoc_string(&a, "kind", (unsigned)sc->attrs[k].kind < sizeof kinds / sizeof *kinds ? (char *)kinds[sc->attrs[k].kind] : "?");
+		add_assoc_string(&a, "doc", sc->attrs[k].doc ? (char *)sc->attrs[k].doc : "");
+		add_assoc_bool(&a, "required", !sc->attrs[k].has_default);
+		add_next_index_zval(&ats, &a);
+	}
+	add_assoc_zval(return_value, "attributes", &ats);
+	array_init(&outs);
+	for (size_t k = 0; k < sc->noutputs; k++) add_next_index_string(&outs, (char *)sc->output_names[k]);
+	add_assoc_zval(return_value, "outputs", &outs);
+	add_assoc_string(return_value, "contract", sc->numerical_contract ? (char *)sc->numerical_contract : "");
+	add_assoc_bool(return_value, "named", sc->kind == SK_OP_NAMED);
+	add_assoc_string(return_value, "onnx", sc->onnx ? (char *)sc->onnx : "");
+	add_assoc_string(return_value, "stablehlo", sc->stablehlo ? (char *)sc->stablehlo : "");
+}
+
 ZEND_FUNCTION(Skein_quantize)
 {
 	zval *x;

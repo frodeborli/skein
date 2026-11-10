@@ -1,0 +1,200 @@
+# Skein for PHP
+
+Skein is a tensor compute library: a C++ core with a C ABI (libskein), backend plugins loaded at run time, and bindings. This document covers the PHP
+binding (`ext-skein`, namespace `Skein\`) and the PHP model library on top of it (`skein-std`). Status: pre-release, Linux; macOS (Metal) is being brought up.
+
+The design in four sentences:
+- You build a lazy **expression graph** from a small set of **primitives**, plus a few **named operations** (attention, rms_norm, rope, ...).
+- Every named operation is *defined* by a decomposition into primitives. A backend may run its own kernel for it, but only within the operation's stated
+  numerical contract, so every operation means one thing on every backend.
+- A graph can run on one backend, or be **placed** across several (backend, device) targets, for example ONNX Runtime CUDA plus ggml Vulkan on one machine.
+- Models, from safetensors, GGUF or ONNX, are built as ordinary expression graphs. Nothing is a black box that only one runtime can execute.
+
+## Setup
+
+```sh
+php -d extension=buffers.so -d extension=skein.so app.php     # ext-buffers provides Buffers\Tensor, Buffers\DType, devices
+export SKEIN_PLUGIN_PATH=/path/libskein-backend-ggml.so:/path/libskein-backend-onnxruntime.so   # plugins to load (or ini skein.plugins)
+```
+
+| Backend | Devices | Notes |
+|---|---|---|
+| `reference` | `cpu` | always present; the definition of every op; slow |
+| `onnxruntime` | `cpu`, `cuda:N` | ini `skein.onnxruntime_library`; CUDA graphs; fast 4-bit kernels (MatMulNBits) |
+| `ggml` | `ggml-cuda:N`, `ggml-vulkan:N`, `ggml-cpu:0`, `ggml-metal:N` (soon) | llama.cpp's kernels; runs GGUF block formats directly |
+| `iree` | `iree-cpu`, `iree-cuda`, `iree-vulkan` | compiler backend; ini `skein.iree_compiler`; good on fp16, weak on int4 |
+
+`Skein\backends()` lists backend => devices, and `Skein\devices()` lists the devices with their memory, physical id and host accessibility.
+
+## Expressions and graphs
+
+`Buffers\Tensor` (ext-buffers) is a concrete strided tensor on a device. `Skein\Expression` is a lazy, immutable computation. `Skein\Input` is a named
+placeholder, whose dimensions may be symbolic (`null`, or a name).
+
+```php
+use Buffers\{Tensor, DType};
+use function Skein\{matmul, softmax};
+
+$x = new Skein\Input('x', DType::Float32, ['batch', 3]);
+$w = Tensor::fromArray([[1, 0], [0, 1], [1, 1]], DType::Float32);
+$y = softmax(matmul($x, $w) * 2.0);                       // operators + - * / % ** and unary - build expressions too
+$r = $y->compute(['x' => Tensor::fromArray([[1, 2, 3], [4, 5, 6]], DType::Float32)]);
+
+$g = new Skein\Graph(['y' => $y, 'logits' => matmul($x, $w)]);   // named outputs; shared nodes run once
+[$y1, $l1] = $g->compute(['x' => $input]);
+$g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing tensors; a destination may alias an input (in-place state updates)
+```
+
+**Execution**
+- Plans are cached by the structure of the graph (ops, attributes, dtypes, shapes), never by values. A step graph with fixed shapes compiles once and can be replayed.
+- `withInputs()` substitutes inputs. `withDimensions(['batch' => [1, 8, 32]])` gives symbolic dimensions bounds (min, opt, max).
+
+**Async**
+- `Skein\set_waiter(fn($stream) => ...)` makes `compute()` inside a Fiber non-blocking on backends that can run asynchronously.
+- The waiter suspends the Fiber until the job's stream is readable.
+
+### Primitives
+
+| Group | Primitives |
+|---|---|
+| Shape | `reshape`, `permute_dims`, `broadcast_to`, `slice`, `pad`, `flip`, `update_slice`, `concat`, `contiguous`, `shape_of` |
+| Elementwise | `neg`, `exp`, `log`, `sqrt`, `sin`, `cos`, `tanh`, `erf`, `sigmoid`, `reciprocal`, `add`, `sub`, `mul`, `div`, `pow`, `maximum`, `less`, `equal`, `floor_divide`, `remainder`, `bitwise_and`/`or`/`xor`/`left_shift`/`right_shift`, `where`, `cast` |
+| Reductions | `sum`, `max`, `prod` |
+| Other | `matmul`, `take`, `scatter_add`, `topk`, `full`, `arange` |
+
+Semantics follow the Array API / NumPy conventions; the reference backend is fuzzed against NumPy. Scalars broadcast.
+
+### Named operations
+
+Each named operation has a decomposition, which the reference backend runs and which every backend uses when it does not claim the operation. The
+docblocks in `bindings/php/skein.stub.php` give the exact definitions.
+
+| Operation | Meaning |
+|---|---|
+| `rms_norm($x, $w, $eps, $offset, $castBeforeScale)` | x · rsqrt(mean(x²) + eps) · w; statistics in Float32 |
+| `layer_norm($x, $w, $b, $eps)` | layer normalisation over the last axis |
+| `softmax($x, $axis)` | in Float32, the result in x's dtype |
+| `silu`, `gelu($x, $approximate)`, `softplus` | activations |
+| `rope($x, $cos, $sin, $rotaryDim, $interleaved)` | rotary embedding from cos/sin tables (halves or interleaved pairs; partial rotary) |
+| `attention($q, $k, $v, $mask, $scale)` | softmax(q kᵀ · scale) v with grouped heads |
+| `attention_kv($q, $k, $v, $kCache, $vCache, $position, $heads, $kvHeads, $scale, $window)` | causal attention over a KV cache, the cache write included; returns [out, kCache, vCache]; `$window` = sliding window |
+| `gated_delta_rule(...)` | linear-attention recurrence (Qwen3.5/3.6); returns [out, state] |
+| `causal_conv1d($x, $state, $w, $silu)` | short causal depthwise convolution with state |
+| `matmul_nbits($x, $b, $scales, $zeros, $n, $k, $block)` | 4-bit weight product (AWQ / ONNX MatMulNBits) |
+| `quantized($bytes, $format, $shape)` | a GGUF block-quantised tensor (q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k) over its raw bytes, zero-copy; `cast()` dequantises it bit-exactly as llama.cpp does |
+| `quantize($x, 'q8_1')` | llama.cpp's activation quantisation, bit-exact |
+
+**Exactness and tolerances**
+- Exact operations are bit-identical across backends.
+- Operations whose fast kernels legitimately reorder floating-point sums carry a stated tolerance. For example, attention allows 1e-3 relative, and products of Q8_1 activations allow relative 1e-3 of the largest result.
+- `Skein\op_schema('attention')` returns an operation's schema: operands, attributes, outputs, and its numerical contract (`"exact"` or the tolerance a kernel must keep).
+
+**Verifying which kernels ran**
+- Pass `withBackend(..., ['require_kernels' => true])` to make it an error when a named operation would fall back to its decomposition instead of a kernel.
+- `Graph::placement()` reports which operations ran as kernels and which were decomposed.
+
+## Backends and placement
+
+```php
+$g1 = $graph->withBackend('ggml', ['device' => 'ggml-vulkan:0']);
+$g2 = $graph->withBackend('onnxruntime', ['providers' => ['cuda', 'cpu']]);
+$g3 = $graph->withBackend('auto', ['devices' => ['onnxruntime:cuda:0' => '13G', 'ggml:ggml-vulkan:0' => '10G']]);   // split across targets, memory caps
+print_r($g3->placement());   // stages, memory per stage, bytes handed over, estimated time, readable report
+```
+
+**How the planner splits a graph**
+- It cuts the graph into stages and runs each stage on one target. Data is handed over between stages through host memory.
+- It uses device speeds measured by `bin/skein-profile` (stored in `~/.cache/skein/profile.json`) plus the overhead it has learned per program.
+- A plan that does not fit throws `Skein\DoesNotFitException`, whose `$breakdown` shows memory per device and per stage.
+
+**Placement options**
+
+| Option | Values |
+|---|---|
+| `placement` | `auto`, `pipeline`, `single` or `replicate` |
+| `pins` | operation => target |
+| `stage_options` | backend => options |
+| `simulate` | plan for devices you don't have |
+
+## Models (skein-std)
+
+```php
+require 'vendor/autoload.php';                                       // skein-std (composer)
+
+$gguf  = '/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf';                // or a Hugging Face model directory (config.json + safetensors)
+$model = Skein\models\load($gguf);                                   // dtype Float32 by default; numerics: 'exact' (default) | 'llama.cpp'
+$tok   = Skein\tokenizers\load($gguf);
+$gen   = new Skein\models\Generator($model, maxLen: 512, options: ['backend' => 'ggml', 'device' => 'ggml-vulkan:0']);
+foreach ($gen->generate($tok->encode('The capital of Norway is', addSpecial: true), 16) as $id) {
+    echo $tok->decode([$id]);                                        // " Oslo. Oslo is a city located in ..."
+}
+```
+
+**A model is a recipe.** `$model->step($maxLen)` returns the Graph of one token:
+- the KV caches and recurrent states as inputs;
+- their new values as outputs (`out.<name>`);
+- `logits` and the greedy `next`.
+
+Shapes never change, so a backend compiles the step once and can replay it with CUDA graphs. Every layer is plain PHP over the functions above (`src/models/`).
+
+**Generator options**
+
+| Option | What it does |
+|---|---|
+| `backend`, `device`, `providers` | where the model runs |
+| `cuda_graph` | replay the step from a captured CUDA graph |
+| `embedInGraph` | `false` looks up the embedding row on the host, keeping the table out of GPU memory |
+| `sampleK` | top-K on the device |
+| `prefillChunk` | batched prompt processing |
+| `threads` | CPU threads |
+| `devices` | placement, as in `withBackend()` |
+
+Any other `withBackend()` option is passed through.
+
+**Sampling.** `generate($prompt, $max, ['temperature' => .7, 'top_p' => .9, 'top_k' => 40, 'seed' => 1, 'stop' => [...]])`. Temperature 0, the default, is greedy and stays on the device.
+
+**Numerics of a GGUF model.** The default is `exact`: Float32 activations and Float16 KV caches, as llama.cpp defines them. `numerics: 'llama.cpp'` adds
+llama.cpp's Q8_1 activation quantisation before quantised products (Q8_0 and K-quants). That is part of the model's definition, not a backend shortcut. It
+enables ggml-cuda's and ggml-cpu's integer kernels: about 2–3× faster there, and larger models fit.
+
+**Other entry points**
+- `Skein\onnx\load($path)` / `save($graph, $path)`: ONNX import and export as Graphs.
+- `Skein\iree\compile()`: ahead-of-time IREE modules.
+- `Skein\safetensors\open()` / `save()`.
+- `Skein\gguf\GgufFile` for metadata.
+
+### Supported and verified
+
+Tokenizers: byte-level BPE (tokenizer.json) and SentencePiece/BPE from GGUF metadata. Both are checked against Hugging Face / llama.cpp token ids. Chat
+templates (Jinja) are not supported, so the caller formats turns.
+
+| Architecture | Source | Verified against |
+|---|---|---|
+| Llama 3.2, Mistral 7B, Qwen3 | GGUF | llama.cpp (greedy tokens identical) |
+| Llama-family safetensors (SmolLM2, Llama, Mistral, Qwen2/3) | safetensors | SmolLM2 against transformers |
+| Gemma 3 (sliding window) | GGUF | llama.cpp, up to 1,850 tokens of context |
+| Phi-3.5 (fused qkv, LongRoPE) | GGUF | llama.cpp |
+| Qwen3-MoE (e.g. 30B-A3B) | GGUF | llama.cpp CUDA/Vulkan |
+| Qwen3.5/3.6 hybrid (gated delta rule), incl. 27B AWQ int4 and MTP speculative decoding | safetensors | transformers, vLLM (identical greedy tokens) |
+
+Measured on one RTX 3090, decode tok/s:
+- **Qwen3.6-27B AWQ int4, ONNX Runtime CUDA:** 41 tok/s, and 55 with MTP speculative decoding. That is about 88% of the bandwidth limit.
+- **The same model split across ONNX Runtime CUDA and ggml Vulkan:** 34 tok/s.
+- **Llama 3.2 1B Q4_K_M:** 283 tok/s on ggml-vulkan with exact numerics, and 421 on ggml-cuda with llama.cpp numerics. llama.cpp itself does 477 on Vulkan and 595 on CUDA.
+
+## Known gaps
+
+**Coming next**
+- Full macOS/Metal support.
+- A multi-machine node (skein-node).
+- Generated API documentation per binding.
+
+**Not supported yet**
+- Chat templates.
+- Vision towers.
+- WordPiece/Unigram tokenizers.
+- GGUF block formats on the ONNX Runtime backend.
+
+**Slow paths and limits**
+- ggml-cpu with K-quant models in exact numerics.
+- The planner assumes stages run one after another. With a single sequence there is no pipelining across devices yet.
