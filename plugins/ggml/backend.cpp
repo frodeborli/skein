@@ -831,6 +831,13 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		for (int j = 0; j < 3; j++) for (int a = 0; a < p->steps[s.operands[j]].ndim; a++) if (dim(s.operands[j], a) < 0) NOC("causal_conv1d: unknown dimensions");
 		if (!is_floatish(p->steps[s.operands[0]].dtype)) NOC("causal_conv1d of an integer");
 		return true;
+	case SKOP_CAST: {   /* (placement's report: the casts absorbed into their readers) */
+		const sk_step &x = p->steps[s.operands[0]];
+		if (s.dtype == SK_FLOAT32 && x.dtype == SK_FLOAT16) { if (why && n) snprintf(why, n, "a Float16 value its readers widen on load"); return true; }
+		if (x.dtype == SK_Q8_1) { if (why && n) snprintf(why, n, "the dequantisation of a Q8_1 value: what its product reads"); return true; }
+		if (s.dtype == SK_Q8_1) { if (why && n) snprintf(why, n, "held as Q8_0: ggml's integer products requantise it exactly, the others dequantise it on load"); return true; }
+		NOC("a cast of its own");
+	}
 	case SKOP_ROPE: {   /* ggml's ROPE (NEOX for halves, NORM for pairs; freq_factors; attn_factor as its mscale): x [B, H, T, D] (B 1), positions [T] */
 		const sk_step &x = p->steps[s.operands[0]], &ps = p->steps[s.operands[1]];
 		if (x.ndim != 4 || x.dims[0] != 1) NOC("rope: x [1, H, T, D]");
@@ -1253,6 +1260,7 @@ bool translate(Plan *pl, const sk_program *p, bool check, char *why, size_t whyl
 		OutSpec o; o.step = sl;
 		if (!v.t) { snprintf(why, whylen, "%s", tr.lazy[sl].empty() ? "an output is not made" : tr.lazy[sl].c_str()); return false; }
 		int want = p->steps[sl].dtype == SK_INT64 ? SK_INT32 : p->steps[sl].dtype;
+		if (gtype(want) == GGML_TYPE_COUNT) { snprintf(why, whylen, "an output of dtype %s", sk_dtype_name((sk_dtype)want)); return false; }
 		o.t = v.t->type == gtype(want) ? (ggml_is_contiguous(v.t) ? v.t : ggml_cont(pl->gctx, v.t)) : ggml_cast(pl->gctx, v.t, gtype(want));
 		o.dt = p->steps[sl].dtype;
 		o.layout = tr.heads_t.count(v.t) ? LAYOUT_HEADS_T : LAYOUT_PLAIN;

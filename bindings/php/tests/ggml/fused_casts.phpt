@@ -1,0 +1,22 @@
+--TEST--
+ggml: placement() reports the casts the plugin absorbs into their readers (a Float16 value widened on load, a Q8_1 quantisation and its dequantisation), and the result is the reference backend's
+--SKIPIF--
+<?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin'); ?>
+--FILE--
+<?php
+use Buffers\{Buffer, DType};
+use Skein\{Graph, Input};
+$x = new Input('x', DType::Float16, [1, 64]); $w = new Input('w', DType::Float32, [64, 32]);
+$graph = new Graph(['y' => Skein\matmul(Skein\cast(Skein\quantize(Skein\cast($x, DType::Float32)), DType::Float32), $w)]);
+$in = ['x' => Skein\cast(Buffer::fromString(pack('g*', ...array_map(fn($k) => sin($k), range(1, 64))))->view(DType::Float32, [1, 64]), DType::Float16)->compute(),
+    'w' => Buffer::fromString(pack('g*', ...array_map(fn($k) => cos($k), range(1, 64 * 32))))->view(DType::Float32, [64, 32])];
+$want = $graph->withBackend('reference')->compute($in)[0]->jsonSerialize()[0];
+foreach (Skein\backends()['ggml'] as $d) {
+    $g = $graph->withBackend('auto', ['devices' => ["ggml:$d"]]);
+    $got = $g->compute($in)[0]->to(Buffers\CpuDevice::get())->jsonSerialize()[0];
+    $err = 0; foreach ($want as $k => $v) $err = max($err, abs($v - $got[$k]));
+    echo $d, ': ', implode('; ', $g->placement()['ran'][0]['named']), $err < 1e-3 ? '' : " (differs by $err)", "\n";
+}
+?>
+--EXPECTREGEX--
+(ggml-[a-z]+:\d+: cast to float32: fused \(a Float16 value its readers widen on load\); cast to q8_1: fused \(held as Q8_0: ggml's integer products requantise it exactly, the others dequantise it on load\); cast to float32: fused \(the dequantisation of a Q8_1 value: what its product reads\)\n?)+

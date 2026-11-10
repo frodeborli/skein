@@ -485,8 +485,17 @@ bool allow_step(void *ctx, uint32_t step, uint32_t d)
 	else if (!be->b.supports) ok = true;
 	else {
 		SubProg sp;
-		std::vector<int32_t> outs{ (int32_t)step };
-		build_sub(a->pl->prog, { (int32_t)step }, outs, sp);
+		std::vector<int32_t> steps{ (int32_t)step }, outs{ (int32_t)step };
+		if (s.kind == SK_STEP_OP && s.op == SKOP_CAST && SK_DTYPE_IS_QUANT(s.dtype))   /* a quantisation (Q8_1): with the cast that reads it, as a backend holds it */
+			for (uint32_t j = step + 1; j < a->pl->prog->nsteps; j++) {
+				const sk_step &r = a->pl->prog->steps[j];
+				if (r.kind == SK_STEP_OP && r.op == SKOP_CAST && r.noperands == 1 && r.operands[0] == (int32_t)step) { steps.push_back((int32_t)j); outs = { (int32_t)j }; break; }
+			}
+		if (s.kind == SK_STEP_OP && s.op == SKOP_CAST && s.noperands == 1) {   /* the dequantisation of such a value: with it */
+			const sk_step &q = a->pl->prog->steps[s.operands[0]];
+			if (q.kind == SK_STEP_OP && q.op == SKOP_CAST && SK_DTYPE_IS_QUANT(q.dtype)) steps.insert(steps.begin(), s.operands[0]);
+		}
+		build_sub(a->pl->prog, steps, outs, sp);
 		char why[200] = "";
 		ok = be->b.supports(be->b.state, &sp.p, why, sizeof why);
 	}
@@ -636,6 +645,12 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 			if (pl->require_kernels && SKOP_IS_NAMED(s.op)) return pfail(SK_E_VALUE, "require_kernels: %s in stage %u would be decomposed on %s: %s", s.op_name, si, st->t->name, why);
 			unclaimed.push_back(i);
 		}
+	}
+	for (uint32_t i = 0; i < sp->nsteps; i++) {   /* casts the backend absorbs into the operation that reads or makes the value (formats converted on load or store) */
+		const sk_step &s = sp->steps[i];
+		char why[200] = "";
+		if (s.kind == SK_STEP_OP && s.op == SKOP_CAST && backend_claims(st->be, sp, i, why, sizeof why))
+			st->named.push_back(std::string("cast to ") + sk_dtype_name((sk_dtype)s.dtype) + ": fused" + (why[0] ? std::string(" (") + why + ")" : std::string()));
 	}
 	if (unclaimed.empty()) return SK_OK;
 	const Prog *g = prog_of(p);
