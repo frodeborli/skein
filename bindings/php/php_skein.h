@@ -30,7 +30,7 @@ ZEND_TSRMLS_CACHE_EXTERN()
 	X(ScatterAdd, "scatter_add") X(ShapeOf, "shape_of") X(Concat, "concat") X(Cos, "cos") X(Tanh, "tanh") X(Erf, "erf") X(Sigmoid, "sigmoid") \
 	X(External, "external") X(Result, "result") X(Input, "input") X(Constant, "constant") X(Dim, "dim") \
 	X(TopkValues, "topk_values") X(TopkIndices, "topk_indices") \
-	X(RmsNorm, "rms_norm") X(LayerNorm, "layer_norm") X(Softmax, "softmax") X(Silu, "silu") X(Gelu, "gelu") X(Softplus, "softplus") X(Rope, "rope") \
+	X(RmsNorm, "rms_norm") X(LayerNorm, "layer_norm") X(Softmax, "softmax") X(Silu, "silu") X(Gelu, "gelu") X(Softplus, "softplus") X(Rope, "rope") X(RopeTables, "rope_tables") \
 	X(Attention, "attention") X(AttentionKv, "attention_kv") X(GatedDeltaRule, "gated_delta_rule") X(CausalConv1d, "causal_conv1d") X(MatmulNbits, "matmul_nbits") \
 	X(Tensor, "tensor")
 

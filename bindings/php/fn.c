@@ -878,6 +878,26 @@ ZEND_FUNCTION(Skein_softplus)
 
 ZEND_FUNCTION(Skein_rope)
 {
+	zval *x, *pos, *ff = NULL, *z;
+	double theta, af = 1.0;
+	zend_long rd = 0;
+	bool inter = false;
+	HashTable *scaling = NULL;
+	zend_string *k;
+
+	ZEND_PARSE_PARAMETERS_START(3, 6) Z_PARAM_ZVAL(x) Z_PARAM_ZVAL(pos) Z_PARAM_DOUBLE(theta) Z_PARAM_OPTIONAL Z_PARAM_LONG(rd) Z_PARAM_BOOL(inter) Z_PARAM_ARRAY_HT(scaling) ZEND_PARSE_PARAMETERS_END();
+	if (scaling) ZEND_HASH_FOREACH_STR_KEY_VAL(scaling, k, z) {
+		if (k && zend_string_equals_literal(k, "freq_factors")) ff = z;
+		else if (k && zend_string_equals_literal(k, "attn_factor") && (Z_TYPE_P(z) == IS_DOUBLE || Z_TYPE_P(z) == IS_LONG)) af = zval_get_double(z);
+		else { zend_argument_value_error(6, "takes the keys \"freq_factors\" (Float32 [rotaryDim / 2]) and \"attn_factor\" (a number)"); RETURN_THROWS(); }
+	} ZEND_HASH_FOREACH_END();
+	zval *zs[3] = { x, pos, ff };
+	sk_attr at[4] = { a_float("theta", theta), a_int("rotary_dim", rd), a_bool("interleaved", inter), a_float("attn_factor", af) };
+	named(return_value, PS_OP_Rope, zs, 3, at, 4, 1);
+}
+
+ZEND_FUNCTION(Skein_rope_tables)
+{
 	zval *x, *c, *s;
 	zend_long rd = 0;
 	bool inter = false;
@@ -885,7 +905,7 @@ ZEND_FUNCTION(Skein_rope)
 	ZEND_PARSE_PARAMETERS_START(3, 5) Z_PARAM_ZVAL(x) Z_PARAM_ZVAL(c) Z_PARAM_ZVAL(s) Z_PARAM_OPTIONAL Z_PARAM_LONG(rd) Z_PARAM_BOOL(inter) ZEND_PARSE_PARAMETERS_END();
 	zval *zs[3] = { x, c, s };
 	sk_attr at[2] = { a_int("rotary_dim", rd), a_bool("interleaved", inter) };
-	named(return_value, PS_OP_Rope, zs, 3, at, 2, 1);
+	named(return_value, PS_OP_RopeTables, zs, 3, at, 2, 1);
 }
 
 ZEND_FUNCTION(Skein_attention)

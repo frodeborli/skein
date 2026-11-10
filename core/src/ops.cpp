@@ -36,7 +36,8 @@ const NOp &nop(int op)
 		{ "silu", 1, 1, 1, {} },
 		{ "gelu", 1, 1, 1, { { "approximate", SK_ATTR_BOOL, 0, false } } },
 		{ "softplus", 1, 1, 1, {} },
-		{ "rope", 3, 3, 1, { { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false } } },
+		{ "rope", 2, 3, 1, { { "theta", SK_ATTR_FLOAT, 0, true }, { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false }, { "attn_factor", SK_ATTR_FLOAT, 1.0, false } } },
+		{ "rope_tables", 3, 3, 1, { { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false } } },
 		{ "attention", 3, 4, 1, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "window", SK_ATTR_INT, 0, false } } },
 		{ "attention_kv", 6, 6, 3, { { "heads", SK_ATTR_INT, 0, true }, { "kv_heads", SK_ATTR_INT, 0, true }, { "scale", SK_ATTR_FLOAT, AUTO, false }, { "window", SK_ATTR_INT, 0, false } } },
 		{ "gated_delta_rule", 6, 6, 2, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "l2", SK_ATTR_BOOL, 1, false } } },
@@ -135,7 +136,12 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		}
 		outs.push_back(x->t);
 		return true;
-	case SKOP_ROPE: {
+	case SKOP_ROPE:
+		if (n > 1 && in[1]->t.dtype >= 0 && !is_int(in[1]->t.dtype)) { fail(SK_E_TYPE, "rope(): the positions must be integers"); return false; }
+		if (n > 2 && in[2]->t.dtype >= 0 && in[2]->t.dtype != SK_FLOAT32) { fail(SK_E_TYPE, "rope(): the frequency factors must be Float32"); return false; }
+		if (!(attr_f(at, "theta") > 0)) { fail(SK_E_VALUE, "rope(): theta must be positive"); return false; }
+		/* fall through */
+	case SKOP_ROPE_TABLES: {
 		int64_t rd = attr_i(at, "rotary_dim"), last = dim(x, x->t.ndim - 1);
 		if (!is_floatish(x->t.dtype)) { fail(SK_E_TYPE, "rope(): x must be of a floating point dtype"); return false; }
 		if (x->t.ndim == 0) { fail(SK_E_VALUE, "rope(): x needs a feature axis"); return false; }
@@ -247,6 +253,28 @@ struct Dec : Builder {
 	int64_t known(const Item &i, const char *what) { if (!i.is_int) raise(SK_E_VALUE, "%s must be known when the graph is built", what); return i.v; }
 };
 
+/* a Float32 vector constant of the decomposition (its own bytes) */
+struct F32Vec { DLManagedTensorVersioned m; int64_t shape[1]; std::vector<float> v; };
+Ref f32_vector(Dec &b, const std::vector<float> &v)
+{
+	F32Vec *c = new F32Vec;
+	memset(&c->m, 0, sizeof c->m);
+	c->v = v.empty() ? std::vector<float>(1) : v;
+	c->shape[0] = (int64_t)v.size();
+	c->m.version.major = DLPACK_MAJOR_VERSION; c->m.version.minor = DLPACK_MINOR_VERSION;
+	c->m.flags = DLPACK_FLAG_BITMASK_READ_ONLY;
+	c->m.manager_ctx = c;
+	c->m.deleter = [](DLManagedTensorVersioned *t) { delete (F32Vec *)t->manager_ctx; };
+	c->m.dl_tensor.device = { kDLCPU, 0 };
+	c->m.dl_tensor.ndim = 1;
+	c->m.dl_tensor.dtype = { kDLFloat, 32, 1 };
+	c->m.dl_tensor.shape = c->shape;
+	c->m.dl_tensor.data = c->v.data();
+	sk_expr *e = nullptr;
+	if (sk_constant(b.ctx, &c->m, &e) != SK_OK) { c->m.deleter(&c->m); raise_last(); }
+	return Ref(e);
+}
+
 Ref rms_norm(Dec &b, const Ref &x, const Ref *w, double eps, bool offset, bool before)
 {
 	int in = dtype(x);
@@ -322,7 +350,33 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		const Ref &x = o[0];
 		return { b.add(b.maximum(x, 0.0), b.un("log", Ref(b.add(1.0, b.ex(b.neg(b.maximum(x, b.neg(x)))))))) };
 	}
-	case SKOP_ROPE: {
+	case SKOP_ROPE: {   /* the tables of positions p and theta: inv_i = 1 / theta^(2i / rd) (double, rounded to Float32) / factor_i, angles p inv (Float32), the
+	                     * frequencies twice (halves) or each twice (pairs), cos and sin times attn_factor; then rope_tables */
+		const Ref &x = o[0], &pos = o[1];
+		int nd = ndim(x);
+		int64_t d = b.known(b.dim(x, nd - 1), "the feature dimension of rope()"), rd = attr_i(at, "rotary_dim");
+		if (!rd) rd = d;
+		bool il = attr_i(at, "interleaved") != 0;
+		double theta = attr_f(at, "theta"), af = attr_f(at, "attn_factor");
+		std::vector<float> inv;
+		for (int64_t i = 0; i < rd; i += 2) inv.push_back((float)(1.0 / std::pow(theta, (double)i / (double)rd)));
+		if (il) { std::vector<float> two; for (float f : inv) { two.push_back(f); two.push_back(f); } inv = two; }
+		Ref fr = f32_vector(b, inv);
+		if (o.size() > 2) {
+			Ref ff = o[2];
+			if (il) { Items fd = b.dims(ff); ff = b.reshape(b.broadcast_to(b.reshape(ff, { fd[0], 1 }), { fd[0], 2 }), { Item(rd) }); }
+			fr = b.div(fr, ff);
+		}
+		Items pd = b.dims(pos);
+		pd.push_back(Item(1));
+		Ref p = b.reshape(b.cast(pos, SK_FLOAT32), pd), emb = b.mul(p, fr);
+		if (!il) emb = b.concat({ emb, emb }, -1);
+		Ref cs = b.un("cos", emb), sn = b.un("sin", emb);
+		if (af != 1.0) { cs = b.mul(cs, af); sn = b.mul(sn, af); }
+		std::vector<sk_attr> ra{ Builder::a_int("rotary_dim", attr_i(at, "rotary_dim")), Builder::a_bool("interleaved", il) };
+		return { b.apply("rope_tables", { x, cs, sn }, ra) };
+	}
+	case SKOP_ROPE_TABLES: {
 		const Ref &x = o[0], &cs = o[1], &sn = o[2];
 		int nd = ndim(x), in = dtype(x);
 		int64_t d = b.known(b.dim(x, nd - 1), "the feature dimension of rope()"), rd = attr_i(at, "rotary_dim");

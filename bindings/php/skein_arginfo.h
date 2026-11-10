@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: dec8186c02cb886be49d82e10706cd9dab08559a */
+ * Stub hash: c2c83045dceef06d4c474dd22433791a5741ca57 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
@@ -200,6 +200,15 @@ ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_rope, 0, 3, Skein\\Expression, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, 0, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, positions, Buffers\\Tensor|Skein\\Expression, 0, NULL)
+	ZEND_ARG_TYPE_INFO(0, theta, IS_DOUBLE, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, rotaryDim, IS_LONG, 0, "0")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, interleaved, _IS_BOOL, 0, "false")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, scaling, IS_ARRAY, 0, "[]")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_rope_tables, 0, 3, Skein\\Expression, 0)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, 0, NULL)
 	ZEND_ARG_OBJ_TYPE_MASK(0, cos, Buffers\\Tensor|Skein\\Expression, 0, NULL)
 	ZEND_ARG_OBJ_TYPE_MASK(0, sin, Buffers\\Tensor|Skein\\Expression, 0, NULL)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, rotaryDim, IS_LONG, 0, "0")
@@ -395,6 +404,7 @@ ZEND_FUNCTION(Skein_silu);
 ZEND_FUNCTION(Skein_gelu);
 ZEND_FUNCTION(Skein_softplus);
 ZEND_FUNCTION(Skein_rope);
+ZEND_FUNCTION(Skein_rope_tables);
 ZEND_FUNCTION(Skein_attention);
 ZEND_FUNCTION(Skein_attention_kv);
 ZEND_FUNCTION(Skein_gated_delta_rule);
@@ -477,6 +487,7 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "gelu"), zif_Skein_gelu, arginfo_Skein_gelu, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "softplus"), zif_Skein_softplus, arginfo_Skein_softplus, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "rope"), zif_Skein_rope, arginfo_Skein_rope, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "rope_tables"), zif_Skein_rope_tables, arginfo_Skein_rope_tables, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "attention"), zif_Skein_attention, arginfo_Skein_attention, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "attention_kv"), zif_Skein_attention_kv, arginfo_Skein_attention_kv, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "gated_delta_rule"), zif_Skein_gated_delta_rule, arginfo_Skein_gated_delta_rule, 0, NULL, NULL)

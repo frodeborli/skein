@@ -74,15 +74,15 @@ t('rope: cos/sin tables, full and partial rotary, the interleaved (pairs) form',
     close(flat($c), [1, 1, 1, 1, cos($a[0]), cos($a[1]), cos($a[0]), cos($a[1])]);
     $x = F([1, 2, 3, 4, 5, 6], [1, 6]);
     [$c, $s] = Skein\rope_cos_sin(I([3]), $inv);
-    $full = flat(Skein\rope(F([1, 2, 3, 4], [1, 4]), $c, $s));
+    $full = flat(Skein\rope_tables(F([1, 2, 3, 4], [1, 4]), $c, $s));
     $cc = [cos($a[0]), cos($a[1]), cos($a[0]), cos($a[1])]; $ss = [sin($a[0]), sin($a[1]), sin($a[0]), sin($a[1])];
     close($full, [1 * $cc[0] + -3 * $ss[0], 2 * $cc[1] + -4 * $ss[1], 3 * $cc[2] + 1 * $ss[2], 4 * $cc[3] + 2 * $ss[3]], 1e-5);
-    $part = flat(Skein\rope($x, $c, $s, 4));
+    $part = flat(Skein\rope_tables($x, $c, $s, 4));
     close(array_slice($part, 4), [5, 6]);
     close(array_slice($part, 0, 4), $full, 1e-6);
     // interleaved: the pairs (x0, x1), (x2, x3) rotate by the angles of their frequency (the tables repeat each frequency twice in a row)
     $ci = F([cos($a[0]), cos($a[0]), cos($a[1]), cos($a[1])], [1, 4]); $si = F([sin($a[0]), sin($a[0]), sin($a[1]), sin($a[1])], [1, 4]);
-    close(flat(Skein\rope(F([1, 2, 3, 4], [1, 4]), $ci, $si, 0, true)), [1 * cos($a[0]) - 2 * sin($a[0]), 2 * cos($a[0]) + 1 * sin($a[0]), 3 * cos($a[1]) - 4 * sin($a[1]), 4 * cos($a[1]) + 3 * sin($a[1])], 1e-5);
+    close(flat(Skein\rope_tables(F([1, 2, 3, 4], [1, 4]), $ci, $si, 0, true)), [1 * cos($a[0]) - 2 * sin($a[0]), 2 * cos($a[0]) + 1 * sin($a[0]), 3 * cos($a[1]) - 4 * sin($a[1]), 4 * cos($a[1]) + 3 * sin($a[1])], 1e-5);
 });
 
 t('attention: GQA agrees with a direct computation; causal mask; cache_set', function () {

@@ -808,9 +808,17 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		for (int j = 0; j < 3; j++) for (int a = 0; a < p->steps[s.operands[j]].ndim; a++) if (dim(s.operands[j], a) < 0) NOC("causal_conv1d: unknown dimensions");
 		if (!is_floatish(p->steps[s.operands[0]].dtype)) NOC("causal_conv1d of an integer");
 		return true;
-	case SKOP_SILU: case SKOP_GELU: case SKOP_ROPE:
+	case SKOP_ROPE: {   /* ggml's ROPE (NEOX for halves, NORM for pairs; freq_factors; attn_factor as its mscale): x [B, H, T, D] (B 1), positions [T] */
+		const sk_step &x = p->steps[s.operands[0]], &ps = p->steps[s.operands[1]];
+		if (x.ndim != 4 || x.dims[0] != 1) NOC("rope: x [1, H, T, D]");
+		for (int a = 1; a < 4; a++) if (x.dims[a] < 0) NOC("rope: unknown dimensions");
+		if (ps.ndim != 1 || ps.dims[0] != x.dims[2]) NOC("rope: positions [T]");
+		if (!is_floatish(s.dtype)) NOC("rope of an integer");
+		return true;
+	}
+	case SKOP_SILU: case SKOP_GELU: case SKOP_ROPE_TABLES:
 		if (!is_floatish(s.dtype)) NOC("%s of an integer", s.op_name);
-		if (s.op == SKOP_ROPE && dim(s.operands[0], p->steps[s.operands[0]].ndim - 1) < 0) NOC("rope: unknown feature dimension");
+		if (s.op == SKOP_ROPE_TABLES && dim(s.operands[0], p->steps[s.operands[0]].ndim - 1) < 0) NOC("rope: unknown feature dimension");
 		return true;
 	case SKOP_SOFTMAX: {
 		int64_t ax = attr_i(s, "axis", -1), nd = p->steps[s.operands[0]].ndim;
@@ -932,7 +940,26 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		v[i] = { as_dt(r, s.dtype), s.dtype };
 		return true;
 	}
-	case SKOP_ROPE: {   /* x * cos + rot(x) * sin over the first rotary_dim features, in the dtype of the tables (Float32) */
+	case SKOP_ROPE: {   /* ggml's ROPE kernel, which computes the angles itself (theta_scale^i, sin and cos in Float32): within rope's contract.
+	                     * rope(permute_dims(X, [0, 2, 1, 3])) whose result only the inverse permutation reads: ROPE of X itself ([D, H, T] in ggml, as it wants) */
+		const sk_step &ps = p->steps[s.operands[0]];
+		auto swap12 = [](const sk_step &t) { return t.kind == SK_STEP_OP && t.op == SKOP_PERMUTE_DIMS && t.ndim == 4 && t.iv[0] == 0 && t.iv[1] == 2 && t.iv[2] == 1 && t.iv[3] == 3; };
+		bool perm = swap12(ps) && uses[s.operands[0]] == 1;
+		ggml_tensor *X = perm ? v[ps.operands[0]].t : ggml_permute(g, O(0).t, 0, 2, 1, 3);   /* [D, H, T, 1] */
+		X = f32(cont(X));
+		int64_t D = X->ne[0], rd = attr_i(s, "rotary_dim", 0);
+		ggml_tensor *pos = cont(O(1).t), *ff = s.noperands > 2 ? f32(cont(O(2).t)) : nullptr;
+		if (pos->type != GGML_TYPE_I32) return no("rope: positions of type %s", ggml_type_name(pos->type));
+		bool il = attr_i(s, "interleaved", 0) != 0;
+		ggml_tensor *r = ggml_rope_ext(g, X, ggml_reshape_1d(g, pos, ggml_nelements(pos)), ff, (int)(rd ? rd : D), il ? 0 : GGML_ROPE_TYPE_NEOX, 0,
+			(float)attr_f(s, "theta", 10000.0), 1.0f, 0.0f, (float)attr_f(s, "attn_factor", 1.0), 0.0f, 0.0f);
+		if (!runs(r)) return no("rope: ggml's ROPE does not run these shapes here");
+		int dt = st(0).dtype;
+		r = as_dt(r, dt);
+		v[i] = { ggml_permute(g, r, 0, 2, 1, 3), dt };   /* (back to [D, T, H, 1]: a view; the inverse permutation that reads it is this memory) */
+		return true;
+	}
+	case SKOP_ROPE_TABLES: {   /* x * cos + rot(x) * sin over the first rotary_dim features, in the dtype of the tables (Float32) */
 		{   /* the whole feature axis: x cos + roll(x) s, s the sin table with rot's signs (the same products, a sign moved; one roll instead of copies and a
 		     * concat). rope(permute_dims(X, [0, 2, 1, 3])) whose result only the inverse permutation reads (the heads of a model): computed in X's layout,
 		     * the tables broadcast over the heads, so neither permutation copies */

@@ -3,7 +3,7 @@ namespace Skein\models;
 
 use Buffers\{DType, Tensor};
 use Skein\{Expression, Graph, Input};
-use function Skein\{add_rms_norm, rope, argmax, attention_kv, cast, causal_conv1d, concat, equal, exp, gated_delta_rule, iota, less, matmul, maximum, neg, permute_dims, reshape, rms_norm, rope_cos_sin, rope_inv_freq, sigmoid, silu, slice, softplus, sum, take, topk, where};
+use function Skein\{add_rms_norm, rope_tables, argmax, attention_kv, cast, causal_conv1d, concat, equal, exp, gated_delta_rule, iota, less, matmul, maximum, neg, permute_dims, reshape, rms_norm, rope_cos_sin, rope_inv_freq, sigmoid, silu, slice, softplus, sum, take, topk, where};
 
 /**
  * Qwen3.5 (text): a hybrid of gated delta-rule linear attention layers (a short causal convolution and a recurrent matrix state per layer) and full attention layers (grouped query
@@ -135,8 +135,8 @@ final class Qwen3_5 extends CausalLM
         $q = permute_dims($this->norm($q, $p . 'q_norm.weight'), [0, 2, 1, 3]);
         $k = permute_dims($this->norm(reshape($this->linear($x, $p . 'k_proj'), [1, $t, $hk, $d]), $p . 'k_norm.weight'), [0, 2, 1, 3]);
         $v = $this->linear($x, $p . 'v_proj');
-        $q = reshape(permute_dims(rope($q, $cos, $sin, $rd), [0, 2, 1, 3]), [1, $t, $h * $d]);
-        $k = reshape(permute_dims(rope($k, $cos, $sin, $rd), [0, 2, 1, 3]), [1, $t, $hk * $d]);
+        $q = reshape(permute_dims(rope_tables($q, $cos, $sin, $rd), [0, 2, 1, 3]), [1, $t, $h * $d]);
+        $k = reshape(permute_dims(rope_tables($k, $cos, $sin, $rd), [0, 2, 1, 3]), [1, $t, $hk * $d]);
         [$a, $kc, $vc] = attention_kv($q, $k, $v, $state["k.$ck"], $state["v.$ck"], $position, $h, $hk);
         $a = $a * sigmoid($gate);
         return [$this->linear($a, $p . 'o_proj'), ["k.$ck" => $kc, "v.$ck" => $vc]];

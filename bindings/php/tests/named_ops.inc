@@ -3,6 +3,7 @@
  * against the reference backend (the decomposition, the definition), within the operation's numerical contract. Used by onnx/named_ops.phpt
  * and iree/named_ops.phpt. named_ops_check($targets) prints one line per case that is out of tolerance, then a summary. */
 use Buffers\{Buffer, DType, Tensor};
+const ROPE_TOL = 1e-6 * (1 + 4096) * 1.19;   /* rope(): a kernel computing its own angles: 1e-6 (1 + position) attn_factor max|x| (op_schema("rope")), positions up to 4096 here */
 use Skein\{Graph, Input};
 
 function nop_rand(array $shape, float $scale = 1.0, ?DType $dt = null): Tensor
@@ -38,7 +39,11 @@ function nop_cases(): array
         $c["gelu $n"] = [['x' => nop_rand([5, 40], 4, $dt)], fn($i) => [Skein\gelu($i['x']), Skein\gelu($i['x'], true)], $t];
         $c["softplus $n"] = [['x' => nop_rand([5, 40], 25, $dt)], fn($i) => [Skein\softplus($i['x'])], $t];
         $c["rope $n"] = [['x' => nop_rand([1, 2, 3, 16], 1, $dt), 'c' => nop_rand([3, 8]), 's' => nop_rand([3, 8])],
-            fn($i) => [Skein\rope($i['x'], $i['c'], $i['s'], 8), Skein\rope($i['x'], $i['c'], $i['s'], 8, true)], $t];
+            fn($i) => [Skein\rope_tables($i['x'], $i['c'], $i['s'], 8), Skein\rope_tables($i['x'], $i['c'], $i['s'], 8, true)], $t];
+        foreach ([[0, false], [0, true], [32, false]] as [$rd, $il])   /* positions up to 4096, with and without factors */
+            $c["rope $n rd=$rd il=" . (int)$il] = [['x' => nop_rand([1, 4, 5, 64], 1, $dt), 'p' => Buffer::fromString(pack('q*', 0, 7, 513, 1000, 4096))->view(DType::Int64, [5]),
+                'f' => Buffer::fromString(pack('g*', ...array_map(fn($k) => 1.0 + $k / 7, range(0, ($rd ?: 64) / 2 - 1))))->view(DType::Float32, [($rd ?: 64) / 2])],
+                fn($i) => [Skein\rope($i['x'], $i['p'], 500000.0, $rd, $il), Skein\rope($i['x'], $i['p'], 10000.0, $rd, $il, ['freq_factors' => $i['f'], 'attn_factor' => 1.19])], $dt === $f16 ? 8e-3 : ROPE_TOL];
         $c["attention $n"] = [['q' => nop_rand([1, 4, 3, 16], 1, $dt), 'k' => nop_rand([1, 2, 5, 16], 1, $dt), 'v' => nop_rand([1, 2, 5, 8], 1, $dt)],
             fn($i) => [Skein\attention($i['q'], $i['k'], $i['v']), Skein\attention($i['q'], $i['k'], $i['v'], Skein\less(Skein\reshape(Skein\arange(0, 5), [1, 5]), Skein\reshape(Skein\arange(0, 3), [3, 1]) + 3))], $dt === $f16 ? 8e-3 : 1e-3];
         foreach ([1, 3] as $T)

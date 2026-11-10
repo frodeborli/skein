@@ -3,7 +3,7 @@ namespace Skein\models;
 
 use Buffers\DType;
 use Skein\{Graph, Input};
-use function Skein\{rope, argmax, attention_kv, cast, iota, less, permute_dims, reshape, rms_norm, rope_cos_sin, rope_inv_freq, take, topk};
+use function Skein\{rope, argmax, attention_kv, cast, iota, less, permute_dims, reshape, rms_norm, take, topk};
 
 /**
  * The Llama family: RMSNorm, rotary embeddings, grouped-query attention, a gated SiLU MLP (Llama 2/3, SmolLM2, Mistral, Qwen2/3 without the biases and the QK norm...). Weights as in
@@ -77,19 +77,16 @@ class Llama extends CausalLM
         }
         $positions = reshape($position, [1]) + iota(1, 0, $t);                                // [T]
         $pairs = (bool)($c['rope_interleaved'] ?? false);   // GGUF's llama weights: llama.cpp rotates adjacent pairs
-        $invFreq = rope_inv_freq($d, $theta);
+        $scaling = [];
         if ($this->weights->has($this->prefix . 'rope_freqs.weight')) {   // Llama 3's scaled rotary frequencies (GGUF rope_freqs: a divisor per frequency, as llama.cpp applies it)
-            $invFreq = $invFreq / $this->weights->converted($this->prefix . 'rope_freqs.weight', DType::Float32);
+            $scaling['freq_factors'] = $this->weights->converted($this->prefix . 'rope_freqs.weight', DType::Float32);
         }
         $long = $maxLen > (int)($c['original_max_position_embeddings'] ?? PHP_INT_MAX);   // Phi-3's LongRoPE: the short factors up to the original context, the long ones beyond
         if ($this->weights->has($this->prefix . ($long ? 'rope_factors_long.weight' : 'rope_factors_short.weight'))) {
-            $invFreq = $invFreq / $this->weights->converted($this->prefix . ($long ? 'rope_factors_long.weight' : 'rope_factors_short.weight'), DType::Float32);
+            if (isset($scaling['freq_factors'])) throw new \RuntimeException('rope_freqs and LongRoPE factors together');
+            $scaling['freq_factors'] = $this->weights->converted($this->prefix . ($long ? 'rope_factors_long.weight' : 'rope_factors_short.weight'), DType::Float32);
         }
-        [$cos, $sin] = rope_cos_sin(reshape($positions, [1, 1, $t]), $invFreq, $pairs);   // [1,1,T,d]
-        if (($af = (float)($c['rope_attn_factor'] ?? 1.0)) != 1.0) {   // (and its magnitude scale of the rotated values)
-            $cos = $cos * $af;
-            $sin = $sin * $af;
-        }
+        if (($af = (float)($c['rope_attn_factor'] ?? 1.0)) != 1.0) $scaling['attn_factor'] = $af;   // (LongRoPE's magnitude scale of the rotated values)
         $out = [];
         for ($l = 0; $l < $this->layers(); $l++) {
             $p = "layers.$l.";
@@ -112,8 +109,8 @@ class Llama extends CausalLM
             $q = permute_dims($q, [0, 2, 1, 3]);
             $k = permute_dims($k, [0, 2, 1, 3]);
             $v = $vf ?? $this->linear($n, $p . 'self_attn.v_proj');
-            $q = reshape(permute_dims(rope($q, $cos, $sin, 0, $pairs), [0, 2, 1, 3]), [1, $t, $h * $d]);
-            $k = reshape(permute_dims(rope($k, $cos, $sin, 0, $pairs), [0, 2, 1, 3]), [1, $t, $hk * $d]);
+            $q = reshape(permute_dims(rope($q, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [1, $t, $h * $d]);
+            $k = reshape(permute_dims(rope($k, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [1, $t, $hk * $d]);
             [$a, $out["out.k.$l"], $out["out.v.$l"]] = attention_kv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk);   // [1,T,h*d]; the caches are written in place where the backend can
             $x = $r + $this->linear($a, $p . 'self_attn.o_proj');
             $r = $x;

@@ -75,7 +75,8 @@ docblocks in `bindings/php/skein.stub.php` give the exact definitions.
 | `layer_norm($x, $w, $b, $eps)` | layer normalisation over the last axis |
 | `softmax($x, $axis)` | in Float32, the result in x's dtype |
 | `silu`, `gelu($x, $approximate)`, `softplus` | activations |
-| `rope($x, $cos, $sin, $rotaryDim, $interleaved)` | rotary embedding from cos/sin tables (halves or interleaved pairs; partial rotary) |
+| `rope($x, $positions, $theta, $rotaryDim, $interleaved, $scaling)` | rotary embedding at integer positions; `$scaling`: `freq_factors` (Llama 3 rope_freqs, LongRoPE factors), `attn_factor`. Kernels may compute the angles themselves: within 1e-6·(1+position)·max\|x\| |
+| `rope_tables($x, $cos, $sin, $rotaryDim, $interleaved)` | rotary embedding from your own cos/sin tables (custom position schemes) |
 | `attention($q, $k, $v, $mask, $scale)` | softmax(q kᵀ · scale) v with grouped heads |
 | `attention_kv($q, $k, $v, $kCache, $vCache, $position, $heads, $kvHeads, $scale, $window)` | causal attention over a KV cache, the cache write included; returns [out, kCache, vCache]; `$window` = sliding window |
 | `gated_delta_rule(...)` | linear-attention recurrence (Qwen3.5/3.6); returns [out, state] |

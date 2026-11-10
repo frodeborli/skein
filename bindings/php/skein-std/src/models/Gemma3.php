@@ -3,7 +3,7 @@ namespace Skein\models;
 
 use Buffers\DType;
 use Skein\{Graph, Input};
-use function Skein\{rope, argmax, attention_kv, cast, gelu, iota, permute_dims, reshape, rms_norm, rope_cos_sin, rope_inv_freq, take, topk};
+use function Skein\{rope, argmax, attention_kv, cast, gelu, iota, permute_dims, reshape, rms_norm, take, topk};
 
 /**
  * Gemma 3 (text): the embeddings scaled by sqrt(hidden), RMSNorm before and after both the attention and the MLP (four norms a layer), a
@@ -66,22 +66,19 @@ class Gemma3 extends CausalLM
         $x = $x * cast(\Buffers\Buffer::fromString(pack('g', sqrt($hid)), false)->view(DType::Float32, []), $this->dtype);   // the embedding scale, in the model's dtype (as transformers)
         $state = [];
         foreach ($this->stateSpec($maxLen) as $name => [$dt, $shape]) $state[$name] = new Input($name, $dt, $shape);
-        $positions = reshape(reshape($position, [1]) + iota(1, 0, $t), [1, 1, $t]);
-        $tables = [];
-        foreach (['global' => (float)$this->cfg('rope_theta', 1e6), 'local' => (float)$this->cfg('rope_local_base_freq', 10000.0)] as $kind => $theta) {
-            $tables[$kind] = rope_cos_sin($positions, rope_inv_freq($d, $theta));
-        }
+        $positions = reshape($position, [1]) + iota(1, 0, $t);   // [T]
+        $thetas = ['global' => (float)$this->cfg('rope_theta', 1e6), 'local' => (float)$this->cfg('rope_local_base_freq', 10000.0)];
         $out = [];
         for ($l = 0; $l < (int)$this->cfg('num_hidden_layers'); $l++) {
             $p = "layers.$l.";
             $global = ($l + 1) % $pattern === 0;
-            [$cos, $sin] = $tables[$global ? 'global' : 'local'];
+            $theta = $thetas[$global ? 'global' : 'local'];
             $n = $norm($x, $p . 'input_layernorm.weight');
             $q = rms_norm(reshape($this->linear($n, $p . 'self_attn.q_proj'), [1, $t, $h, $d]), $this->w($p . 'self_attn.q_norm.weight'), $eps, $off);
             $k = rms_norm(reshape($this->linear($n, $p . 'self_attn.k_proj'), [1, $t, $hk, $d]), $this->w($p . 'self_attn.k_norm.weight'), $eps, $off);
             $v = $this->linear($n, $p . 'self_attn.v_proj');
-            $q = reshape(permute_dims(rope(permute_dims($q, [0, 2, 1, 3]), $cos, $sin), [0, 2, 1, 3]), [1, $t, $h * $d]);
-            $k = reshape(permute_dims(rope(permute_dims($k, [0, 2, 1, 3]), $cos, $sin), [0, 2, 1, 3]), [1, $t, $hk * $d]);
+            $q = reshape(permute_dims(rope(permute_dims($q, [0, 2, 1, 3]), $positions, $theta), [0, 2, 1, 3]), [1, $t, $h * $d]);
+            $k = reshape(permute_dims(rope(permute_dims($k, [0, 2, 1, 3]), $positions, $theta), [0, 2, 1, 3]), [1, $t, $hk * $d]);
             [$a, $out["out.k.$l"], $out["out.v.$l"]] = attention_kv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk,
                 (float)$this->cfg('query_pre_attn_scalar', $d) ** -0.5, $global ? 0 : $window);
             $x = $x + $norm($this->linear($a, $p . 'self_attn.o_proj'), $p . 'post_attention_layernorm.weight');

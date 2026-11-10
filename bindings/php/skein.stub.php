@@ -70,6 +70,7 @@ enum Op: string
     case Gelu = 'gelu';
     case Softplus = 'softplus';
     case Rope = 'rope';
+    case RopeTables = 'rope_tables';
     case Attention = 'attention';
     case AttentionKv = 'attention_kv';
     case GatedDeltaRule = 'gated_delta_rule';
@@ -286,8 +287,15 @@ function silu(\Buffers\Tensor|Expression $x): Expression {}
 function gelu(\Buffers\Tensor|Expression $x, bool $approximate = false): Expression {}
 /** log(1 + exp(x)) */
 function softplus(\Buffers\Tensor|Expression $x): Expression {}
-/** rotary position embedding of the first $rotaryDim features (0: all) of the last axis: x cos + rotate(x) sin, rotate = [-x2, x1] of the halves (or of the pairs, $interleaved); $cos, $sin: $rotaryDim features, broadcastable */
-function rope(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $cos, \Buffers\Tensor|Expression $sin, int $rotaryDim = 0, bool $interleaved = false): Expression {}
+/**
+ * rotary position embedding of the first $rotaryDim features (0: all) of x [.., T, D] at integer $positions (broadcastable against x without its last axis, e.g. [T]):
+ * frequencies 1 / $theta^(2i / rotaryDim) (Float32), divided by $scaling['freq_factors'] (Float32 [rotaryDim / 2]: Llama 3's rope_freqs, LongRoPE's short or long
+ * factors), angles position * frequency, cos and sin times $scaling['attn_factor'] (LongRoPE's magnitude scale, default 1), then rope_tables(): the halves rotated, or
+ * the pairs ($interleaved). Kernels may compute the angles themselves within the contract (Skein\op_schema('rope'))
+ */
+function rope(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $positions, float $theta, int $rotaryDim = 0, bool $interleaved = false, array $scaling = []): Expression {}
+/** rotary position embedding with given tables (custom position schemes): x cos + rotate(x) sin over the first $rotaryDim features (0: all), rotate = [-x2, x1] of the halves (or of the pairs, $interleaved); $cos, $sin: $rotaryDim features, broadcastable */
+function rope_tables(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $cos, \Buffers\Tensor|Expression $sin, int $rotaryDim = 0, bool $interleaved = false): Expression {}
 /** softmax(q k^T * scale, masked) v: q [B, Hq, Tq, D], k [B, Hk, S, D], v [B, Hk, S, Dv] (grouped heads), mask Bool [Tq, S] or [B, 1, Tq, S] (true: visible); scale default 1 / sqrt(D) */
 function attention(\Buffers\Tensor|Expression $q, \Buffers\Tensor|Expression $k, \Buffers\Tensor|Expression $v, \Buffers\Tensor|Expression|null $mask = null, ?float $scale = null): Expression {}
 /** causal attention over a key/value cache [B, Hk, MAX, D] with the new keys and values (q, k, v [B, T, H*D]) written at $position (Int64 [1]): [output [B, T, Hq*D], key cache, value cache]; $window > 0: the token at p sees the keys p - $window + 1 .. p only */
