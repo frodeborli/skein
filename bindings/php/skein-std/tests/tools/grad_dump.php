@@ -133,7 +133,7 @@ foreach (['llama-tiny', 'qwen3_5-tiny'] as $model) {
         $m = Skein\models\load($dir, weights: $P);
         $logits = $m->forward($T)->outputs['logits'];
         $loss = Skein\cross_entropy(Skein\slice($logits, [[0, $T - 1]]), new Input('targets', DType::Int64, [$T - 1]));
-        $data = ['tokens' => i64($tokens), 'targets' => i64(array_slice($tokens, 1)), 'position' => i64([0])] + $m->newState($T);
+        $data = ['tokens' => i64($tokens), 'targets' => i64(array_slice($tokens, 1))];
         $gs = Skein\grad($loss, $P->inputs);
         $g = graph_on(new Graph(['loss' => $loss] + $gs), $backend);
         $t0 = microtime(true);

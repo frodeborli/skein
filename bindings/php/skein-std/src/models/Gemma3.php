@@ -40,11 +40,6 @@ class Gemma3 extends CausalLM
         return $this->build($maxLen, 1, $embedInGraph, true, $sampleK);
     }
 
-    public function forward(int $t): Graph
-    {
-        return $this->build($t, $t, true, true);
-    }
-
     public function prefill(int $maxLen, int $chunk, bool $embedInGraph = true): ?Graph
     {
         return $this->build($maxLen, $chunk, $embedInGraph, false);

@@ -14,7 +14,7 @@ use Skein\train\{AdamW, Lora};
 [$_, $dir, $out] = $argv + [null, null, null];
 $backend = $argv[3] ?? 'pjrt-cuda:0';
 $cfg = json_decode(file_get_contents("$out/torch.json"), true);
-$steps = $cfg['steps']; $T = $cfg['seq'];
+$steps = (int)(getenv('SKEIN_LORA_STEPS') ?: $cfg['steps']); $T = $cfg['seq'];   // (SKEIN_LORA_STEPS: fewer steps, a profile)
 $ids = array_values(unpack('l*', file_get_contents("$out/tokens.bin", false, null, 0, 4 * ($steps * $T + 1))));
 
 $m = Skein\models\load($dir);   // Float32 (the bf16 checkpoint converted once)
@@ -29,7 +29,6 @@ elseif (str_starts_with($backend, 'pjrt-')) { [$d, $prec] = explode('@', $backen
 else $g = $g->withBackend('ggml', ['device' => $backend]);
 
 $i64 = fn(array $v) => Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, [count($v)]);
-$state0 = $m->newState($T);
 $vals = $lora->values; $st = $opt->state($vals);
 $losses = []; $t0 = $tc = null;
 $start = microtime(true);
@@ -37,7 +36,7 @@ for ($s = 0; $s < $steps; $s++) {
     if ($s === 1) $tc = microtime(true) - $start;   // (the first step: compile and upload)
     if ($s === 10) $t0 = microtime(true);
     $x = array_slice($ids, $s * $T, $T + 1);
-    $losses[] = $opt->step($g, $vals, $st, $s + 1, ['tokens' => $i64(array_slice($x, 0, $T)), 'targets' => $i64(array_slice($x, 1)), 'position' => $i64([0])] + $state0);
+    $losses[] = $opt->step($g, $vals, $st, $s + 1, ['tokens' => $i64(array_slice($x, 0, $T)), 'targets' => $i64(array_slice($x, 1))]);
     if ($s % 50 === 0) fprintf(STDERR, "step %d loss %.4f\n", $s, $losses[$s]);
 }
 $tps = ($steps - 10) * $T / (microtime(true) - $t0);

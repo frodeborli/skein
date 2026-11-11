@@ -127,7 +127,7 @@ std::vector<OpDef> &defs()
 				{ P("x", "float"), P("cos", "float"), P("sin", "float") }, { A("rotary_dim", SK_ATTR_INT, "", true, 0), A("interleaved", SK_ATTR_BOOL, "", true, 0) }, { "y" },
 				"float: as its decomposition", "RotaryEmbedding", "(decomposition)" },
 			{ "attention", SK_OP_NAMED, "softmax(q k^T * scale, masked) v for q [B, Hq, Tq, D], k [B, Hk, S, D], v [B, Hk, S, Dv] (Hq a multiple of Hk: grouped heads); mask Bool [Tq, S] or [B, 1, Tq, S], true where visible; scores in Float32 (Float64 for Float64)",
-				{ P("q", "float"), P("k", "float"), P("v", "float"), P("mask", "bool", true) }, { AF("scale", "default 1 / sqrt(D)", 0) }, { "y" },
+				{ P("q", "float"), P("k", "float"), P("v", "float"), P("mask", "bool", true) }, { AF("scale", "default 1 / sqrt(D)", 0), A("causal", SK_ATTR_BOOL, "query i (of Tq) sees the keys j <= i + S - Tq (also with a mask: both)", true, 0) }, { "y" },
 				"float: relative 1e-3 (summation order and the online softmax of a kernel are free)", "Attention / GroupQueryAttention", "(decomposition)" },
 			{ "attention_kv", SK_OP_NAMED, "one layer's causal attention over a key/value cache [B, Hk, MAX, D] with the new keys and values of q, k, v [B, T, H*D] written at position .. position + T - 1; with a window, the token at p sees the keys p - window + 1 .. p only (sliding-window attention); results: the output and the two caches",
 				{ P("q", "float"), P("k", "float"), P("v", "float"), P("k_cache", "float"), P("v_cache", "float"), P("position", "integer") },

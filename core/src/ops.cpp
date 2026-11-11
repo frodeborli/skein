@@ -38,7 +38,7 @@ const NOp &nop(int op)
 		{ "softplus", 1, 1, 1, {} },
 		{ "rope", 2, 3, 1, { { "theta", SK_ATTR_FLOAT, 0, true }, { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false }, { "attn_factor", SK_ATTR_FLOAT, 1.0, false } } },
 		{ "rope_tables", 3, 3, 1, { { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false } } },
-		{ "attention", 3, 4, 1, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "window", SK_ATTR_INT, 0, false } } },
+		{ "attention", 3, 4, 1, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "causal", SK_ATTR_BOOL, 0, false } } },
 		{ "attention_kv", 6, 6, 3, { { "heads", SK_ATTR_INT, 0, true }, { "kv_heads", SK_ATTR_INT, 0, true }, { "scale", SK_ATTR_FLOAT, AUTO, false }, { "window", SK_ATTR_INT, 0, false }, { "cache_layout", SK_ATTR_INT, 0, false } } },
 		{ "gated_delta_rule", 6, 6, 2, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "l2", SK_ATTR_BOOL, 1, false } } },
 		{ "causal_conv1d", 3, 3, 2, { { "silu", SK_ATTR_BOOL, 0, false } } },
@@ -407,7 +407,15 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		if (in >= 0 && in != dtype(r)) r = b.cast(r, in);
 		return { rd == d ? r : b.concat({ r, b.slice(x, last(rd, bld::Bound())) }, -1) };
 	}
-	case SKOP_ATTENTION: return { attention(b, o[0], o[1], o[2], o.size() > 3 ? &o[3] : nullptr, attr_f(at, "scale")) };
+	case SKOP_ATTENTION: {
+		if (!attr_i(at, "causal")) return { attention(b, o[0], o[1], o[2], o.size() > 3 ? &o[3] : nullptr, attr_f(at, "scale")) };
+		/* causal: query i (of Tq, the last Tq of the S keys' positions) sees the keys j <= i + S - Tq; and the mask, when there is one */
+		Items qd = b.dims(o[0]), kd = b.dims(o[1]);
+		Ref qi = b.add(b.iota(2, 0, qd[2]), b.sub(kd[2].opd(), qd[2].opd())), kj = b.iota(2, 1, kd[2]);
+		Ref m = b.less(kj, b.add(qi, 1));
+		if (o.size() > 3) m = b.bin("bitwise_and", o[3], m);
+		return { attention(b, o[0], o[1], o[2], &m, attr_f(at, "scale")) };
+	}
 	case SKOP_ATTENTION_KV: {
 		const Ref &q = o[0], &k = o[1], &v = o[2], &kc = o[3], &vc = o[4], &pos = o[5];
 		Items qd = b.dims(q), cd = b.dims(kc);

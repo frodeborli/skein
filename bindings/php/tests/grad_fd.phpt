@@ -53,6 +53,7 @@ $cases += [
     'rope_tables' => [['a' => $x([1, 2, 3, 8]), 'c' => $x([3, 4]), 's' => $x([3, 4])], fn($i) => [rope_tables($i['a'], $i['c'], $i['s'], 4), rope_tables($i['a'], $i['c'], $i['s'], 4, true)]],
     'attention' => [['q' => $x([1, 4, 3, 8]), 'k' => $x([1, 2, 5, 8]), 'v' => $x([1, 2, 5, 6])],
         fn($i) => [attention($i['q'], $i['k'], $i['v']), attention($i['q'], $i['k'], $i['v'], less(reshape(Skein\arange(0, 5), [1, 5]), reshape(Skein\arange(0, 3), [3, 1]) + 3))]],
+    'attention causal' => [['q' => $x([1, 4, 3, 8]), 'k' => $x([1, 2, 5, 8]), 'v' => $x([1, 2, 5, 6])], fn($i) => [attention($i['q'], $i['k'], $i['v'], null, null, true), attention($i['q'], $i['q'], $i['q'], null, 0.5, true)]],
     'attention_kv heads' => [['q' => $x([1, 3, 4 * 8]), 'k' => $x([1, 3, 2 * 8]), 'v' => $x([1, 3, 2 * 8]), 'kc' => $x([1, 2, 9, 8]), 'vc' => $x([1, 2, 9, 8])],
         fn($i) => attention_kv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], $pos, 4, 2)],
     'attention_kv positions window' => [['q' => $x([1, 3, 4 * 8]), 'k' => $x([1, 3, 2 * 8]), 'v' => $x([1, 3, 2 * 8]), 'kc' => $x([1, 9, 2, 8]), 'vc' => $x([1, 9, 2, 8])],
@@ -107,6 +108,7 @@ silu gelu softplus: ok
 rope: ok
 rope_tables: ok
 attention: ok
+attention causal: ok
 attention_kv heads: ok
 attention_kv positions window: ok
 gated_delta_rule: ok

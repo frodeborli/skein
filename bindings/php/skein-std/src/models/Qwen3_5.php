@@ -3,7 +3,7 @@ namespace Skein\models;
 
 use Buffers\{DType, Tensor};
 use Skein\{Expression, Graph, Input};
-use function Skein\{add_rms_norm, rope, argmax, attention_kv, cast, causal_conv1d, concat, equal, exp, gated_delta_rule, iota, less, matmul, maximum, neg, permute_dims, reshape, rms_norm, sigmoid, silu, slice, softplus, sum, take, topk, where};
+use function Skein\{add_rms_norm, rope, argmax, attention, attention_kv, cast, causal_conv1d, concat, equal, exp, gated_delta_rule, iota, less, matmul, maximum, neg, permute_dims, reshape, rms_norm, sigmoid, silu, slice, softplus, sum, take, topk, where};
 
 /**
  * Qwen3.5 (text): a hybrid of gated delta-rule linear attention layers (a short causal convolution and a recurrent matrix state per layer) and full attention layers (grouped query
@@ -135,9 +135,15 @@ final class Qwen3_5 extends CausalLM
         $q = permute_dims($this->norm($q, $p . 'q_norm.weight'), [0, 2, 1, 3]);
         $k = permute_dims($this->norm(reshape($this->linear($x, $p . 'k_proj'), [1, $t, $hk, $d]), $p . 'k_norm.weight'), [0, 2, 1, 3]);
         $v = $this->linear($x, $p . 'v_proj');
-        $q = reshape(permute_dims(rope($q, $positions, $theta, $rd), [0, 2, 1, 3]), [1, $t, $h * $d]);
-        $k = reshape(permute_dims(rope($k, $positions, $theta, $rd), [0, 2, 1, 3]), [1, $t, $hk * $d]);
-        [$a, $kc, $vc] = attention_kv($q, $k, $v, $state["k.$ck"], $state["v.$ck"], $position, $h, $hk);
+        if ($position === null) {   // (forward(): the T tokens attend to each other only)
+            $vh = permute_dims(reshape($v, [1, $t, $hk, $d]), [0, 2, 1, 3]);
+            $a = reshape(permute_dims(attention(rope($q, $positions, $theta, $rd), rope($k, $positions, $theta, $rd), $vh, null, null, true), [0, 2, 1, 3]), [1, $t, $h * $d]);
+            $kc = $vc = null;
+        } else {
+            $q = reshape(permute_dims(rope($q, $positions, $theta, $rd), [0, 2, 1, 3]), [1, $t, $h * $d]);
+            $k = reshape(permute_dims(rope($k, $positions, $theta, $rd), [0, 2, 1, 3]), [1, $t, $hk * $d]);
+            [$a, $kc, $vc] = attention_kv($q, $k, $v, $state["k.$ck"], $state["v.$ck"], $position, $h, $hk);
+        }
         $a = $a * sigmoid($gate);
         return [$this->linear($a, $p . 'o_proj'), ["k.$ck" => $kc, "v.$ck" => $vc]];
     }
@@ -277,10 +283,9 @@ final class Qwen3_5 extends CausalLM
         return $this->build($maxLen, 1, $embedInGraph, true, $sampleK);
     }
 
-    /** the graph of $chunk tokens at once: inputs `tokens` (Int64 [chunk]) or `embeds`, `position` (the first position) and the states; outputs only the new states */
     public function forward(int $t): Graph
     {
-        return $this->build($t, $t, true, true);
+        return $this->build($t, $t, true, true, 0, true);
     }
 
     public function prefill(int $maxLen, int $chunk, bool $embedInGraph = true): Graph
@@ -288,9 +293,10 @@ final class Qwen3_5 extends CausalLM
         return $this->build($maxLen, $chunk, $embedInGraph, false);
     }
 
-    private function build(int $maxLen, int $t, bool $embedInGraph, bool $head, int $sampleK = 0): Graph
+    /** $train: forward(): T tokens from position 0, the recurrent states zero (constants), no key/value caches (attention() with the causal mask), the logits of every token */
+    private function build(int $maxLen, int $t, bool $embedInGraph, bool $head, int $sampleK = 0, bool $train = false): Graph
     {
-        $position = new Input('position', DType::Int64, [1]);
+        $position = $train ? null : new Input('position', DType::Int64, [1]);
         if ($embedInGraph) {
             $token = new Input($t === 1 ? 'token' : 'tokens', DType::Int64, [$t]);
             $x = reshape(take($this->weights->converted($this->embeddingName(), $this->dtype), $token, 0), [1, $t, $this->hiddenSize()]);
@@ -299,10 +305,11 @@ final class Qwen3_5 extends CausalLM
         }
         $state = [];
         foreach ($this->stateSpec($maxLen) as $name => [$dt, $shape]) {
-            $state[$name] = new Input($name, $dt, $shape);
+            if ($train && (str_starts_with($name, 'k.') || str_starts_with($name, 'v.'))) continue;
+            $state[$name] = $train ? \Skein\full($shape, 0.0, $dt) : new Input($name, $dt, $shape);
         }
         [$d, $rd, $theta] = $this->rope();
-        $positions = reshape($position, [1]) + iota(1, 0, $t);                              // [T]
+        $positions = $train ? iota(1, 0, $t) : reshape($position, [1]) + iota(1, 0, $t);     // [T]
         $out = [];
         $pending = null;   // the MLP output of the last layer, added to the residual stream by the next norm (add_rms_norm: one kernel)
         foreach ($this->layerTypes() as $l => $type) {
@@ -312,7 +319,7 @@ final class Qwen3_5 extends CausalLM
                 [$n, $x] = $this->addNorm($x, $pending, "layers.$l.input_layernorm.weight");
             }
             [$mix, $new] = $type === 'linear_attention' ? $this->linearAttention($l, $n, $state, $t) : $this->fullAttention($l, $n, $state, $positions, $position, $t);
-            foreach ($new as $name => $e) {
+            foreach ($train ? [] : $new as $name => $e) {
                 $out["out.$name"] = $e;
             }
             [$n, $x] = $this->addNorm($x, $mix, "layers.$l.post_attention_layernorm.weight");

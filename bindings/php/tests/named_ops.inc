@@ -46,6 +46,9 @@ function nop_cases(): array
                 fn($i) => [Skein\rope($i['x'], $i['p'], 500000.0, $rd, $il), Skein\rope($i['x'], $i['p'], 10000.0, $rd, $il, ['freq_factors' => $i['f'], 'attn_factor' => 1.19])], $dt === $f16 ? 8e-3 : ROPE_TOL];
         $c["attention $n"] = [['q' => nop_rand([1, 4, 3, 16], 1, $dt), 'k' => nop_rand([1, 2, 5, 16], 1, $dt), 'v' => nop_rand([1, 2, 5, 8], 1, $dt)],
             fn($i) => [Skein\attention($i['q'], $i['k'], $i['v']), Skein\attention($i['q'], $i['k'], $i['v'], Skein\less(Skein\reshape(Skein\arange(0, 5), [1, 5]), Skein\reshape(Skein\arange(0, 3), [3, 1]) + 3))], $dt === $f16 ? 8e-3 : 1e-3];
+        $c["attention $n causal"] = [['q' => nop_rand([1, 4, 3, 16], 1, $dt), 'k' => nop_rand([1, 2, 5, 16], 1, $dt), 'v' => nop_rand([1, 2, 5, 8], 1, $dt)],
+            fn($i) => [Skein\attention($i['q'], $i['k'], $i['v'], null, null, true), Skein\attention($i['q'], $i['k'], $i['v'], Skein\less(Skein\reshape(Skein\arange(0, 5), [1, 5]), 3), null, true),
+                Skein\attention($i['q'], $i['q'], $i['q'], null, 0.3, true)], $dt === $f16 ? 8e-3 : 1e-3];
         foreach ([1, 3] as $T)
             $c["attention_kv $n T=$T"] = [['q' => nop_rand([1, $T, 4 * 16], 1, $dt), 'k' => nop_rand([1, $T, 2 * 16], 1, $dt), 'v' => nop_rand([1, $T, 2 * 16], 1, $dt),
                 'kc' => nop_rand([1, 2, 12, 16], 1, $dt), 'vc' => nop_rand([1, 2, 12, 16], 1, $dt), 'pos' => Buffer::fromString(pack('q', 4))->view(DType::Int64, [1])],

@@ -17,15 +17,19 @@ t('cross_entropy: -log_softmax at the targets, mean / sum / none; its gradient i
     close($g, [$sm[0] / 2, $sm[1] / 2, ($sm[2] - 1) / 2, ($sm[3] - 1) / 2, $sm[4] / 2, $sm[5] / 2], 1e-6);
 });
 
-t('models: forward() gives the logits of every token; its last row is the step graph\'s (llama-tiny, transformers\' logits)', function () {
-    $dir = __DIR__ . '/data/llama-tiny';
-    $exp = json_decode(file_get_contents("$dir/expected.json"), true);
-    $m = load($dir);
-    $n = count($exp['tokens']);
-    $l = $m->forward($n)->compute(['tokens' => I($exp['tokens']), 'position' => I([0])] + $m->newState($n), 'logits')[0];
-    check($l->shape->toArray() === [$n, 128], 'shape ' . json_encode($l->shape->toArray()));
-    close(array_slice(flat($l), ($n - 1) * 128), $exp['last_logits'], 2e-4, 'last logits');
-    close(array_slice(flat($l), 0, 128), $exp['first_logits'], 2e-4, 'first logits');
+t('models: forward() gives the logits of every token without caches (causal attention); its rows are transformers\' logits (llama-tiny, qwen3_5-tiny)', function () {
+    foreach (['llama-tiny', 'qwen3_5-tiny'] as $name) {
+        $dir = __DIR__ . "/data/$name";
+        $exp = json_decode(file_get_contents("$dir/expected.json"), true);
+        $m = load($dir);
+        $n = count($exp['tokens']);
+        $g = $m->forward($n);
+        check(array_keys($g->inputs) === ['tokens'], "$name: inputs " . json_encode(array_keys($g->inputs)));
+        $l = $g->compute(['tokens' => I($exp['tokens'])], 'logits')[0];
+        check($l->shape->toArray() === [$n, 128], 'shape ' . json_encode($l->shape->toArray()));
+        close(array_slice(flat($l), ($n - 1) * 128), $exp['last_logits'], 2e-4, "$name last logits");
+        close(array_slice(flat($l), 0, 128), $exp['first_logits'], 2e-4, "$name first logits");
+    }
 });
 
 t('train: Parameters + AdamW on llama-tiny, 10 steps: the loss falls; the moments and parameters are bound back', function () {
@@ -38,7 +42,7 @@ t('train: Parameters + AdamW on llama-tiny, 10 steps: the loss falls; the moment
     $g = $opt->graph($loss, $P->inputs);
     check(count($P->inputs) === 20, count($P->inputs) . ' parameters');
     $vals = $P->values; $st = $opt->state($vals);
-    $data = ['tokens' => I($tok), 'targets' => I(array_slice($tok, 1)), 'position' => I([0])] + $m->newState(8);
+    $data = ['tokens' => I($tok), 'targets' => I(array_slice($tok, 1))];
     $l = [];
     for ($s = 1; $s <= 10; $s++) $l[] = $opt->step($g, $vals, $st, $s, $data);
     check($l[9] < 0.5 * $l[0], 'loss ' . json_encode($l));
@@ -54,7 +58,7 @@ t('train: Lora on llama-tiny: B = 0 leaves the model as it is; trained adapters 
     $r = fn(array $s, float $sc) => F(array_map(fn() => (mt_rand() / mt_getrandmax() - 0.5) * $sc, range(1, array_product($s))), $s);
     foreach ($lora->inputs as $name => $in) $lora->values[$name] = str_ends_with($name, '.A') ? $r($in->shape->toArray(), 0.5) : F(array_fill(0, array_product($in->shape->toArray()), 0.0), $in->shape->toArray());
     $tok = [5, 17, 3, 42];
-    $data = ['tokens' => I($tok), 'position' => I([0])] + $m->newState(4);
+    $data = ['tokens' => I($tok)];
     $plain = flat($m->forward(4)->compute($data, 'logits')[0]);
     $m->adapter = $lora;
     close(flat($m->forward(4)->compute($lora->values + $data, 'logits')[0]), $plain, 1e-6, 'B = 0');

@@ -34,6 +34,7 @@ static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static sk_backend_device bdevs[MAXDEV];
 static char dnames[MAXDEV][48], dphys[MAXDEV][48];
 static bool trace;
+static uint64_t uploaded;   /* bytes copied from the host (SKEIN_PJRT_TRACE: per run) */
 
 static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 
@@ -237,6 +238,7 @@ static sk_status upload(const DLTensor *t, int dt, int dev, PJRT_Buffer **out)
 		.byte_strides = t->ndim ? bs : NULL, .num_byte_strides = (size_t)t->ndim,
 		.host_buffer_semantics = PJRT_HostBufferSemantics_kImmutableUntilTransferCompletes, .device = pdev[dev] };
 	if (ptype(dt) == PJRT_Buffer_Type_INVALID) return failf(SK_E_TYPE, "pjrt: no PJRT type for %s", hlo_dt_name(dt));
+	uploaded += (uint64_t)numel(t) * es;
 	PJ(api->PJRT_Client_BufferFromHostBuffer(&a), "upload");
 	PJ(await_ev(a.done_with_host_buffer), "upload");
 	*out = a.buffer;
@@ -295,6 +297,8 @@ typedef struct {
 	hlo_module hm;
 	exe_entry *ee;
 	struct wbuf **pbuf;        /* per argument: a read-only captured tensor uploaded once (NULL: per run), shared by the plans that read it */
+	PJRT_Buffer **sbuf;        /* per argument: the scalar of the last run on the device, and its value (most scalars never change: no upload) */
+	uint8_t (*sval)[8];
 	double compile_ms;
 } plan;
 
@@ -394,7 +398,8 @@ static void pj_free_plan(void *state, void *p_)
 	(void)state;
 	if (!pl) return;
 	if (pl->pbuf) for (uint32_t i = 0; i < pl->hm.narg; i++) wbuf_release(pl->pbuf[i]);
-	free(pl->pbuf);
+	if (pl->sbuf) for (uint32_t i = 0; i < pl->hm.narg; i++) buf_free(pl->sbuf[i]);
+	free(pl->pbuf); free(pl->sbuf); free(pl->sval);
 	if (pl->ee) {
 		pthread_mutex_lock(&mu);
 		if (--pl->ee->refs == 0) {
@@ -447,6 +452,8 @@ static sk_status pj_compile(void *state, const sk_program *p, const char *const 
 	sk_status st = get_executable(pl);
 	if (st != SK_OK) { pj_free_plan(NULL, pl); return st; }
 	pl->pbuf = calloc(pl->hm.narg + 1, sizeof *pl->pbuf);
+	pl->sbuf = calloc(pl->hm.narg + 1, sizeof *pl->sbuf);
+	pl->sval = calloc(pl->hm.narg + 1, sizeof *pl->sval);
 	*plan_out = pl;
 	return SK_OK;
 }
@@ -461,9 +468,14 @@ static sk_status arg_buffer(plan *pl, uint32_t k, const DLManagedTensorVersioned
 		uint8_t b[8] = {0};
 		if (dt == SK_FLOAT32 || dt == SK_FLOAT64 || dt == SK_FLOAT16 || dt == SK_BFLOAT16) { double d = scalars[s->index].d; hlo_convert(SK_FLOAT64, &d, 8, dt, b, 8, 1); }
 		else { int64_t i = scalars[s->index].i; hlo_convert(SK_INT64, &i, 8, dt, b, 8, 1); }
+		if (pl->sbuf[k] && !memcmp(pl->sval[k], b, 8)) { *out = pl->sbuf[k]; return SK_OK; }
 		DLTensor t = { .data = b, .device = { kDLCPU, 0 }, .ndim = 0 };
-		*own = true;
-		return upload(&t, dt, pl->dev, out);
+		sk_status st = upload(&t, dt, pl->dev, out);
+		if (st != SK_OK) return st;
+		buf_free(pl->sbuf[k]);
+		pl->sbuf[k] = *out;
+		memcpy(pl->sval[k], b, 8);
+		return SK_OK;
 	}
 	const DLManagedTensorVersioned *m = s->kind == SK_STEP_PARAM ? params[s->index] : inputs[s->index];
 	PT *pt = pt_of(m);
@@ -526,7 +538,9 @@ static sk_status pj_run(void *state, void *plan_, const DLManagedTensorVersioned
 	bool *own = calloc(na + 1, sizeof *own);
 	int64_t *keep = malloc((na + 1) * sizeof *keep);
 	sk_status st = SK_OK;
+	double ta = now_ms(), tb = 0, tc = 0;
 	for (uint32_t k = 0; k < na && st == SK_OK; k++) { st = arg_buffer(pl, k, params, inputs, scalars, &args[k], &own[k]); keep[k] = k; }
+	tb = now_ms();
 	if (st == SK_OK) {
 		PJRT_ExecuteOptions eo = { .struct_size = PJRT_ExecuteOptions_STRUCT_SIZE, .non_donatable_input_indices = keep, .num_non_donatable_input_indices = na };
 		PJRT_Buffer *const *al[1] = { args };
@@ -536,6 +550,7 @@ static sk_status pj_run(void *state, void *plan_, const DLManagedTensorVersioned
 			.argument_lists = al, .num_devices = 1, .num_args = na, .output_lists = ol, .device_complete_events = ev };
 		char eb[1024];
 		const char *em = perr(api->PJRT_LoadedExecutable_Execute(&ex), eb, sizeof eb);
+		tc = now_ms();
 		if (!em) em = perr(await_ev(ev[0]), eb, sizeof eb);
 		if (em) st = failf(SK_E_BACKEND, "pjrt: the run failed: %s", em);
 	}
@@ -548,6 +563,12 @@ static sk_status pj_run(void *state, void *plan_, const DLManagedTensorVersioned
 	}
 	if (st != SK_OK) for (uint32_t i = 0; i < no; i++) buf_free(outs[i]);
 	free(args); free(outs); free(own); free(keep);
+	if (trace) {
+		static int nrun;
+		double td = now_ms();
+		if (nrun++ < 4 || getenv("SKEIN_PJRT_TRACE")[0] == '2') fprintf(stderr, "pjrt: run %d: %.1f MiB uploaded; arguments %.1f ms, launch %.1f ms, until done %.1f ms\n", nrun, uploaded / 1048576.0, tb - ta, tc - tb, td - tc);
+		uploaded = 0;
+	}
 	if (trace && api->PJRT_Device_MemoryStats) {   /* the device's peak memory, when it grows */
 		static int64_t peak;
 		PJRT_Device_MemoryStats_Args m = { .struct_size = PJRT_Device_MemoryStats_Args_STRUCT_SIZE, .device = pdev[pl->dev] };

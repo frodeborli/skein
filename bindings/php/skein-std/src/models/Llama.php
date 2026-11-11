@@ -3,7 +3,7 @@ namespace Skein\models;
 
 use Buffers\DType;
 use Skein\{Graph, Input};
-use function Skein\{rope, argmax, attention_kv, cast, iota, less, permute_dims, reshape, rms_norm, take, topk};
+use function Skein\{rope, argmax, attention, attention_kv, cast, iota, less, permute_dims, reshape, rms_norm, take, topk};
 
 /**
  * The Llama family: RMSNorm, rotary embeddings, grouped-query attention, a gated SiLU MLP (Llama 2/3, SmolLM2, Mistral, Qwen2/3 without the biases and the QK norm...). Weights as in
@@ -53,7 +53,7 @@ class Llama extends CausalLM
 
     public function forward(int $t): Graph
     {
-        return $this->build($t, $t, true, true);
+        return $this->build($t, $t, true, true, 0, true);
     }
 
     public function prefill(int $maxLen, int $chunk, bool $embedInGraph = true): ?Graph
@@ -61,7 +61,8 @@ class Llama extends CausalLM
         return $this->build($maxLen, $chunk, $embedInGraph, false);
     }
 
-    private function build(int $maxLen, int $t, bool $embedInGraph, bool $head, int $sampleK = 0): Graph
+    /** $train: forward(): T tokens from position 0, no caches (attention() with the causal mask: the same attention), the logits of every token */
+    private function build(int $maxLen, int $t, bool $embedInGraph, bool $head, int $sampleK = 0, bool $train = false): Graph
     {
         $c = $this->config;
         $eps = (float)($c['rms_norm_eps'] ?? 1e-5);
@@ -69,7 +70,7 @@ class Llama extends CausalLM
         $h = $this->heads();
         $hk = $this->kvHeads();
         $d = $this->headDim();
-        $position = new Input('position', DType::Int64, [1]);
+        $position = $train ? null : new Input('position', DType::Int64, [1]);
         if ($embedInGraph) {
             $token = new Input($t === 1 ? 'token' : 'tokens', DType::Int64, [$t]);
             $x = reshape(take($this->weights->converted($this->embeddingName(), $this->dtype), $token, 0), [1, $t, $this->hiddenSize()]);
@@ -77,10 +78,10 @@ class Llama extends CausalLM
             $x = new Input('embeds', $this->dtype, [1, $t, $this->hiddenSize()]);
         }
         $state = [];
-        foreach ($this->stateSpec($maxLen) as $name => [$dt, $shape]) {
+        foreach ($train ? [] : $this->stateSpec($maxLen) as $name => [$dt, $shape]) {
             $state[$name] = new Input($name, $dt, $shape);
         }
-        $positions = reshape($position, [1]) + iota(1, 0, $t);                                // [T]
+        $positions = $train ? iota(1, 0, $t) : reshape($position, [1]) + iota(1, 0, $t);       // [T]
         $pairs = (bool)($c['rope_interleaved'] ?? false);   // GGUF's llama weights: llama.cpp rotates adjacent pairs
         $scaling = [];
         if ($this->weights->has($this->prefix . 'rope_freqs.weight')) {   // Llama 3's scaled rotary frequencies (GGUF rope_freqs: a divisor per frequency, as llama.cpp applies it)
@@ -116,9 +117,15 @@ class Llama extends CausalLM
             $q = permute_dims($q, [0, 2, 1, 3]);
             $k = permute_dims($k, [0, 2, 1, 3]);
             $v = $vf ?? $this->linear($n, $p . 'self_attn.v_proj');
-            $q = reshape(permute_dims(rope($q, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [1, $t, $h * $d]);
-            $k = reshape(permute_dims(rope($k, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [1, $t, $hk * $d]);
-            [$a, $out["out.k.$l"], $out["out.v.$l"]] = attention_kv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk, null, 0, $this->cacheLayout);   // [1,T,h*d]; the caches are written in place where the backend can
+            if ($train) {   // the T tokens attend to each other only: no cache to write or read
+                $vh = permute_dims(reshape($v, [1, $t, $hk, $d]), [0, 2, 1, 3]);
+                $a = attention(rope($q, $positions, $theta, 0, $pairs, $scaling), rope($k, $positions, $theta, 0, $pairs, $scaling), $vh, null, null, true);
+                $a = reshape(permute_dims($a, [0, 2, 1, 3]), [1, $t, $h * $d]);
+            } else {
+                $q = reshape(permute_dims(rope($q, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [1, $t, $h * $d]);
+                $k = reshape(permute_dims(rope($k, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [1, $t, $hk * $d]);
+                [$a, $out["out.k.$l"], $out["out.v.$l"]] = attention_kv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk, null, 0, $this->cacheLayout);   // [1,T,h*d]; the caches are written in place where the backend can
+            }
             $x = $r + $this->linear($a, $p . 'self_attn.o_proj');
             $r = $x;
             $n = rms_norm($x, $this->w($p . 'post_attention_layernorm.weight'), $eps, castBeforeScale: true);

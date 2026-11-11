@@ -1190,6 +1190,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 	}
 	case SKOP_ATTENTION:
 		if (s.noperands > 3) NOC("attention with a mask: ggml takes an additive Float16 mask, not the boolean one");
+		if (attr_i(s, "causal", 0)) NOC("causal attention: ggml takes an additive Float16 mask (the decomposition runs)");
 		for (int j = 0; j < 3; j++) for (int a = 0; a < 4; a++) if (dim(s.operands[j], a) < 0) NOC("attention: unknown dimensions");
 		if (!fa_head(dim(s.operands[1], 3))) NOC("attention: a head dimension of %lld (ggml-cuda's flash attention has 40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512, 576)", (long long)dim(s.operands[1], 3));
 		return true;

@@ -914,10 +914,12 @@ ZEND_FUNCTION(Skein_attention)
 	double scale = 0;
 	bool scale_null = true;
 
-	ZEND_PARSE_PARAMETERS_START(3, 5) Z_PARAM_ZVAL(q) Z_PARAM_ZVAL(k) Z_PARAM_ZVAL(v) Z_PARAM_OPTIONAL Z_PARAM_ZVAL_OR_NULL(m) Z_PARAM_DOUBLE_OR_NULL(scale, scale_null) ZEND_PARSE_PARAMETERS_END();
+	bool causal = false;
+
+	ZEND_PARSE_PARAMETERS_START(3, 6) Z_PARAM_ZVAL(q) Z_PARAM_ZVAL(k) Z_PARAM_ZVAL(v) Z_PARAM_OPTIONAL Z_PARAM_ZVAL_OR_NULL(m) Z_PARAM_DOUBLE_OR_NULL(scale, scale_null) Z_PARAM_BOOL(causal) ZEND_PARSE_PARAMETERS_END();
 	zval *zs[4] = { q, k, v, m };
-	sk_attr at[1] = { a_float("scale", scale) };
-	named(return_value, PS_OP_Attention, zs, 4, at, scale_null ? 0 : 1, 1);
+	sk_attr at[2] = { a_bool("causal", causal), a_float("scale", scale) };
+	named(return_value, PS_OP_Attention, zs, 4, at, scale_null ? 1 : 2, 1);
 }
 
 ZEND_FUNCTION(Skein_attention_kv)
