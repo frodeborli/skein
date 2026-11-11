@@ -1824,9 +1824,22 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 	tr.metal = pl->dev >= 0 && devs[pl->dev].metal;
 	tr.be = backend_of(pl->dev);
 	if (pl->dev >= 0) {   /* the device's products: a Float32 x Float32 matmul at a precision above the device's is not this device's */
+		/* an operand that is a narrower value widened (a Float16, BFloat16 or block-quantised tensor cast to Float32, through shape operations) makes a
+		 * product of that narrower operand: its own contract (a quantised weight's, a Float16 product's), not the Float32 precision's */
+		auto widened = [&](int32_t k) {
+			for (int hop = 0; hop < 8 && k >= 0; hop++) {
+				const sk_step &x = p0->steps[k];
+				if (x.kind != SK_STEP_OP) return false;
+				if (x.op == SKOP_CAST) { int src = p0->steps[x.operands[0]].dtype; return src == SK_FLOAT16 || src == SK_BFLOAT16 || SK_DTYPE_IS_QUANT(src); }
+				if (x.op != SKOP_RESHAPE && x.op != SKOP_PERMUTE_DIMS && x.op != SKOP_BROADCAST_TO && x.op != SKOP_CONTIGUOUS) return false;
+				k = x.operands[0];
+			}
+			return false;
+		};
 		for (uint32_t i = 0; i < p0->nsteps; i++) {
 			const sk_step &q = p0->steps[i];
 			if (q.kind != SK_STEP_OP || q.op != SKOP_MATMUL || p0->steps[q.operands[0]].dtype != SK_FLOAT32 || p0->steps[q.operands[1]].dtype != SK_FLOAT32) continue;
+			if (widened(q.operands[0]) || widened(q.operands[1])) continue;
 			int want = sk_step_precision(p0, &q);
 			int have = devs[pl->dev].precision;
 			if (devs[pl->dev].metal) {   /* (matrix-vector products: Float32; batched ones: Float16-staged, no level) */

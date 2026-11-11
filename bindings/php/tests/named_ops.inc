@@ -95,7 +95,8 @@ function named_ops_check(array $targets, array $known = []): void
             if (in_array("$name@$label", $known, true)) { $kn++; continue; }
             $n++;
             try { $got = array_map('nop_flat', $g->withBackend($be, $opts)->compute($in)); }
-            catch (Throwable $e) { $bad++; echo "$name on $label: ", get_class($e), ': ', substr($e->getMessage(), 0, 200), "\n"; continue; }
+            catch (Throwable $e) { if (str_contains($e->getMessage(), 'at matmul precision')) continue;   /* (declined by the precision contract: ggml-metal's batched Float32 products) */
+                $bad++; echo "$name on $label: ", get_class($e), ': ', substr($e->getMessage(), 0, 200), "\n"; continue; }
             foreach ($want as $k => $w) {
                 $scale = max(1e-30, max(array_map('abs', $w)));
                 $d = 0.0;

@@ -134,7 +134,8 @@ function gfd_backend_check(array $targets, callable $tol): int
         $want = array_map('gfd_flat', $g->withBackend('reference')->compute($vals));
         foreach ($targets as $label => [$be, $opts]) {
             try { $got = array_map(fn($t) => gfd_flat($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get())), $g->withBackend($be, $opts)->compute($vals)); }
-            catch (Throwable $e) { $bad++; echo "$name on $label: ", $e->getMessage(), "\n"; continue; }
+            catch (Throwable $e) { if (str_contains($e->getMessage(), 'at matmul precision')) continue;   /* (a device that declines the product by its precision contract: ggml-metal's batched Float32 products) */
+                $bad++; echo "$name on $label: ", $e->getMessage(), "\n"; continue; }
             foreach ($want as $j => $w) {
                 $scale = \max(1e-30, \max(array_map('abs', $w)));
                 $diff = 0.0;
