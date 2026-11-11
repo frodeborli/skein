@@ -301,3 +301,29 @@ llama.cpp itself: CUDA 461 / 595 / 348 / 304 / 234 / 155 / 207, Vulkan 391 / 477
 12.4 / 5.9 / 7.5 (same order). ggml-vulkan with the exact definition is now 55-80 % of llama.cpp Vulkan, ggml-cuda with llama.cpp's numerics
 55-81 % of llama.cpp CUDA, ggml-cpu on Q8_0 models with llama.cpp's numerics at or above llama.cpp's CPU speed (it quantises activations to Q8_0
 blocks itself; we quantise once per activation and share it).
+
+## Round 17: every GGUF model, both definitions (after parametric rope, two-pass argmax)
+
+tok/s, CPU 8 threads; tokens against llama.cpp on the same device ("=" identical, else the first difference and llama.cpp's gap there); nodes per step
+on ggml-vulkan (exact):
+
+| model | nodes | definition | ggml-cuda | ggml-vulkan | ggml-cpu | tokens CUDA / Vulkan / CPU |
+|---|---|---|---|---|---|---|
+| Llama 3.2 1B Q8_0 | 636 | exact | 162 | 338 | 5.6 | = / = / = |
+| | | llama.cpp | 372 | 310 | 23.8 | = / = / = |
+| Llama 3.2 1B Q4_K_M | 636 | exact | 162 | 404 | 5.7 | = / = / = |
+| | | llama.cpp | 435 | 336 | 4.1 (dense K-quants) | = / = / = |
+| Gemma 3 1B Q8_0 | 1,205 | exact | 167 | 233 | 5.9 | 0 (0.23) / = / = |
+| | | llama.cpp | 267 | 210 | 15.5 | 0 (0.23) / = / = |
+| Qwen3 1.7B Q8_0 | 1,180 | exact | 112 | 237 | 4.2 | = / = / = |
+| | | llama.cpp | 235 | 193 | 12.9 | = / 4 (0.19) / 4 (0.02) |
+| Phi-3.5 Q4_K_M | 1,276 | exact | 56 | 181 | - | = / = / - |
+| | | llama.cpp | 190 | 160 | - | = / = / - |
+| Mistral 7B Q4_K_M | 1,212 | exact | does not fit | 114 | - | - / 25 (0.03) / - |
+| | | llama.cpp | 130 | 106 | - | = / 25 (0.03) / - |
+| Qwen3-30B-A3B Q4_K_M | 3,852 | exact | - | 115 | - | - / = / - |
+| | | llama.cpp | 128 | 98 | - | = / = / - |
+
+llama.cpp itself (same order): CUDA 461 / 595 / 348 / 304 / 234 / 155 / 207, Vulkan 391 / 477 / 284 / 273 / 194 / 123 / 152, CPU 17.0 / 34.0 / 20.8 /
+13.7 / 12.4 / 5.9 / 7.5. ggml-vulkan (exact) is now 75-93 % of llama.cpp Vulkan (Mistral 93 %, Llama Q4_K_M 85 %); ggml-cuda with llama.cpp's numerics
+63-84 % of llama.cpp CUDA. (The CPU columns vary with the box's load: two runs of Llama Q8_0 gave 20.2 and 23.8.)
