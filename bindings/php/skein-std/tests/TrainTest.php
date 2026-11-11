@@ -31,7 +31,21 @@ t('models: forward() gives the logits of every token without caches (causal atte
     }
 });
 
-t('train: Parameters + AdamW on llama-tiny, 10 steps: the loss falls; the moments and parameters are bound back', function () {
+t('models: forward($t, $batch) (Llama): the batch\'s rows are each sequence\'s own forward(); cross_entropy of [B, T, V] against [B, T] is the mean over every token', function () {
+    $dir = __DIR__ . '/data/llama-tiny';
+    $m = load($dir);
+    $seqs = [[5, 17, 3, 42, 8], [99, 1, 23, 7, 64]];
+    $l = $m->forward(5, 2)->compute(['tokens' => I(array_merge(...$seqs), [2, 5])], 'logits')[0];
+    check($l->shape->toArray() === [2, 5, 128], 'shape ' . json_encode($l->shape->toArray()));
+    $all = flat($l);
+    foreach ($seqs as $b => $s) close(array_slice($all, $b * 5 * 128, 5 * 128), flat($m->forward(5)->compute(['tokens' => I($s)], 'logits')[0]), 1e-5, "row $b");
+    $tg = [[17, 3, 42, 8, 1], [1, 23, 7, 64, 2]];
+    $ce = flat(cross_entropy($l, I(array_merge(...$tg), [2, 5])))[0];
+    $each = array_map(fn($b) => flat(cross_entropy(Skein\reshape(Skein\slice($l, [[$b, $b + 1]]), [5, 128]), I($tg[$b])))[0], [0, 1]);
+    close([$ce], [($each[0] + $each[1]) / 2], 1e-5, 'the mean over the batch');
+});
+
+t('train: Parameters + AdamW on llama-tiny, 10 steps: the loss falls; the parameters and moments updated in place', function () {
     $dir = __DIR__ . '/data/llama-tiny';
     $P = new Parameters($dir);
     $m = load($dir, weights: $P);

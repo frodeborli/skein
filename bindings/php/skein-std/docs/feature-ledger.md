@@ -136,6 +136,7 @@ Candidates for the same treatment, **deferred** (measured or estimated, performa
 
 | 49 | Backward kernels | Named operations (round 21): grad() writes `attention_grad`, `rms_norm_grad`, `softmax_grad`, `silu_grad`, `rope_grad`, `cross_entropy_grad`, each defined as the gradient of the operation's decomposition, so a backend claims its backward kernel (pjrt: cuDNN's fused attention backward; ggml: its _BACK kernels) |
 | 50 | Mixed precision with Float32 master weights | Compose: `CausalLM::$productDtype` (round 21): the linear layers' products in BFloat16 as torch.autocast has them, everything else in the model's dtype; `Parameters` keeps the Float32 values |
+| 51 | Data and tensor parallelism | Named operation `shard` (round 22): `Skein\shard($x, $axes)`, per dimension the mesh axis it is split along (or null); identity everywhere but on a backend with a mesh (pjrt: option `mesh` `'4'`, `'2x2'`), where it is a Shardy sharding (an argument's or result's `sdy.sharding`, else `sdy.sharding_constraint`) and XLA's SPMD partitioner inserts the collectives. Data parallel: the batch split (`CausalLM::forward($t, $batch)`, Llama), the parameters whole; tensor parallel: weights split by columns or rows (Megatron's MLP). One mesh per graph; results come back whole to the host |
 
 ## Out of scope or deferred (decision 4)
 

@@ -113,7 +113,13 @@ static bool ensure_client(void)
 	PJRT_NamedValue nv[2];
 	memset(nv, 0, sizeof nv);
 	nv[0].struct_size = PJRT_NamedValue_STRUCT_SIZE; nv[0].name = "preallocate"; nv[0].name_size = 11; nv[0].type = PJRT_NamedValue_kBool; nv[0].bool_value = getenv("SKEIN_PJRT_PREALLOCATE") != NULL; nv[0].value_size = 1;
-	PJRT_Client_Create_Args cc = { .struct_size = PJRT_Client_Create_Args_STRUCT_SIZE, .create_options = nv, .num_options = 1 };
+	size_t nopt = 1;
+	const char *cd = getenv("SKEIN_PJRT_CPU_DEVICES");   /* XLA's CPU plugin: that many host devices (xla_force_host_platform_device_count: SPMD on one machine) */
+	if (cd && atoi(cd) > 0) {
+		nv[1].struct_size = PJRT_NamedValue_STRUCT_SIZE; nv[1].name = "cpu_device_count"; nv[1].name_size = 16; nv[1].type = PJRT_NamedValue_kInt64; nv[1].int64_value = atoi(cd); nv[1].value_size = 1;
+		nopt = 2;
+	}
+	PJRT_Client_Create_Args cc = { .struct_size = PJRT_Client_Create_Args_STRUCT_SIZE, .create_options = nv, .num_options = nopt };
 	if (perr(api->PJRT_Client_Create(&cc), eb, sizeof eb)) { snprintf(load_err, sizeof load_err, "PJRT_Client_Create: %s", eb); api = NULL; goto out; }
 	client = cc.client;
 	PJRT_Client_PlatformName_Args pn = { .struct_size = PJRT_Client_PlatformName_Args_STRUCT_SIZE, .client = client };
@@ -254,8 +260,8 @@ static sk_status download(PJRT_Buffer *b, void *dst, size_t n)
 	return SK_OK;
 }
 
-/* contiguous bytes into a (strided) host tensor */
-static void scatter_host(DLTensor *t, const uint8_t *src, size_t es)
+/* contiguous bytes into a (strided) host tensor; back: the tensor's values into the contiguous bytes */
+static void scatter_host(DLTensor *t, const uint8_t *src, size_t es, bool back)
 {
 	int nd = t->ndim;
 	int64_t idx[SK_MAX_NDIM] = {0}, n = numel(t);
@@ -265,7 +271,8 @@ static void scatter_host(DLTensor *t, const uint8_t *src, size_t es)
 	for (int64_t k = 0; k < n; k++) {
 		int64_t off = 0;
 		for (int i = 0; i < nd; i++) off += idx[i] * st[i];
-		memcpy(base + off * (int64_t)es, src + k * (int64_t)es, es);
+		if (back) memcpy((uint8_t *)src + k * (int64_t)es, base + off * (int64_t)es, es);
+		else memcpy(base + off * (int64_t)es, src + k * (int64_t)es, es);
 		for (int i = nd - 1; i >= 0; i--) { if (++idx[i] < t->shape[i]) break; idx[i] = 0; }
 	}
 }
@@ -304,6 +311,9 @@ typedef struct {
 	/* donation: executables where results reuse the buffers of arguments (computeInto with a destination that is also an input), by the pattern */
 	struct { int32_t *alias; hlo_module hm; exe_entry *ee; } var[4];
 	uint32_t nvar;
+	int nmesh;                 /* SPMD: the option mesh ("4", "2x2"): its axes, and the devices it runs on (0 .. nparts - 1); nmesh 0: one device */
+	int64_t mesh[4], nparts;
+	int dump_id;               /* SKEIN_PJRT_DUMP_DIR: the number of the module's file (the first partitioned run writes its arguments next to it); -1 none */
 } plan;
 
 static void fnv2(const void *p, size_t n, uint64_t *a, uint64_t *b)
@@ -329,13 +339,13 @@ static const char *cache_dir(void)
  * definition says (XLA's default lets fused elementwise chains keep Float32); SKEIN_PJRT_EXCESS_PRECISION=1 gives XLA's default back (measurement). */
 static bool excess_precision(void) { const char *e = getenv("SKEIN_PJRT_EXCESS_PRECISION"); return e && *e == '1'; }
 static size_t pb_varint(uint8_t *o, uint64_t v) { size_t n = 0; do { o[n++] = (uint8_t)((v & 0x7f) | (v > 0x7f ? 0x80 : 0)); v >>= 7; } while (v); return n; }
-static size_t compile_options(uint8_t *o, int64_t replicas, int64_t partitions)
+static size_t compile_options(uint8_t *o, int64_t replicas, int64_t partitions, bool spmd)
 {
 	uint8_t eb[32];
 	size_t n = 0, e = 0;
 	eb[e++] = 0x20; e += pb_varint(eb + e, (uint64_t)replicas);
 	eb[e++] = 0x28; e += pb_varint(eb + e, (uint64_t)partitions);
-	if (partitions > 1) { eb[e++] = 0x30; eb[e++] = 1; }   /* use_spmd_partitioning (6) */
+	if (spmd) { eb[e++] = 0x30; eb[e++] = 1; eb[e++] = 0x98; eb[e++] = 0x01; eb[e++] = 1; }   /* use_spmd_partitioning (6), use_shardy_partitioner (19) */
 	o[n++] = 0x1a; n += pb_varint(o + n, e); memcpy(o + n, eb, e); n += e;
 	if (!excess_precision()) {
 		static const char key[] = "xla_allow_excess_precision";
@@ -357,7 +367,7 @@ static sk_status get_executable(plan *pl, const hlo_module *hm, exe_entry **out)
 	fnv2(plugin_path, strlen(plugin_path), &a, &b);
 	fnv2(dnames[pl->dev], strlen(dnames[pl->dev]), &a, &b);
 	uint8_t copt[256];
-	size_t coptn = compile_options(copt, 1, 1);
+	size_t coptn = compile_options(copt, 1, pl->nmesh ? pl->nparts : 1, pl->nmesh > 0);
 	fnv2(copt, coptn, &a, &b);
 	if (getenv("XLA_FLAGS")) fnv2(getenv("XLA_FLAGS"), strlen(getenv("XLA_FLAGS")), &a, &b);   /* (XLA's flags change the executable) */
 	char key[40];
@@ -452,6 +462,8 @@ static bool translate(plan *pl, const int32_t *alias, hlo_module *hm, char *err,
 	ho.dot_precision = pl->precv;
 	ho.cudnn_attention = !strcmp(platform, "cuda");
 	ho.alias_output = alias;
+	ho.nmesh = pl->nmesh;
+	ho.mesh = pl->mesh;
 	bool ok = hlo_translate(p, steps, n, p->outputs, p->noutputs, &ho, hm, err, errlen);
 	free(steps);
 	return ok;
@@ -478,6 +490,7 @@ static sk_status pj_compile(void *state, const sk_program *p, const char *const 
 	plan *pl = calloc(1, sizeof *pl);
 	pl->p = p;
 	pl->disk_cache = true;
+	pl->dump_id = -1;
 	snprintf(pl->prec, sizeof pl->prec, "%s", getenv("SKEIN_PJRT_PRECISION") ? getenv("SKEIN_PJRT_PRECISION") : "highest");
 	char dev[64] = "";
 	for (size_t q = 0; q < noptions; q++) {
@@ -487,14 +500,36 @@ static sk_status pj_compile(void *state, const sk_program *p, const char *const 
 		if (!strcmp(key, "device") || !strcmp(key, "target")) snprintf(dev, sizeof dev, "%s", t);
 		else if (!strcmp(key, "precision")) snprintf(pl->prec, sizeof pl->prec, "%s", t);
 		else if (!strcmp(key, "cache")) pl->disk_cache = !(v->kind == SKJ_BOOL && !v->b);
+		else if (!strcmp(key, "mesh")) {   /* "4", "2x2": the sizes of the mesh's axes */
+			const char *q2 = t;
+			pl->nmesh = 0; pl->nparts = 1;
+			while (*q2 && pl->nmesh < 4) { char *e2; long m = strtol(q2, &e2, 10); if (e2 == q2 || m < 1) { pl->nmesh = -1; break; } pl->mesh[pl->nmesh++] = m; pl->nparts *= m; if ((*e2 && *e2 != 'x') || (*e2 == 'x' && !e2[1])) { pl->nmesh = -1; break; } q2 = *e2 == 'x' ? e2 + 1 : e2; }
+			if (pl->nmesh <= 0) { skj_free(v); free(pl); return failf(SK_E_VALUE, "pjrt: the mesh is its axes' sizes, '4' or '2x2', not '%s'", t); }
+		}
 		skj_free(v);
 	}
 	if ((pl->dev = dev_by_name(dev)) < 0) { free(pl); return failf(SK_E_VALUE, "pjrt: no device '%s' (the plugin's: %s)", dev, ndev ? dnames[0] : "none"); }
 	const char *prec = !strcmp(pl->prec, "highest") ? "HIGHEST" : !strcmp(pl->prec, "high") ? "HIGH" : !strcmp(pl->prec, "default") ? NULL : (const char *)"?";
 	if (prec && *prec == '?') { sk_status st = failf(SK_E_VALUE, "pjrt: the precision is 'highest', 'high' or 'default', not '%s'", pl->prec); free(pl); return st; }
 	pl->precv = prec;
+	for (uint32_t i = 0; pl->nmesh && i < p->nsteps; i++) {   /* every split dimension divides evenly */
+		const int64_t *ax = hlo_shard_axes(&p->steps[i]);
+		for (int d = 0; ax && d < p->steps[i].ndim; d++) {
+			if (ax[d] >= pl->nmesh) { sk_status st = failf(SK_E_VALUE, "pjrt: shard() along mesh axis %lld of a mesh of %d axes", (long long)ax[d], pl->nmesh); free(pl); return st; }
+			if (ax[d] >= 0 && (p->steps[i].dims[d] < 0 || p->steps[i].dims[d] % pl->mesh[ax[d]])) { sk_status st = failf(SK_E_VALUE, "pjrt: shard(): dimension %d (%lld) does not split evenly over %lld devices", d, (long long)p->steps[i].dims[d], (long long)pl->mesh[ax[d]]); free(pl); return st; }
+		}
+	}
 	char err[1200];
 	if (!translate(pl, NULL, &pl->hm, err, sizeof err)) { free(pl); return failf(SK_E_VALUE, "pjrt: cannot translate this graph: %s", err); }
+	if (getenv("SKEIN_PJRT_DUMP_DIR")) {   /* every module's text (a partitioned one too: what XLA is given) */
+		char path[1200];
+		static int nd;
+		pl->dump_id = nd;
+		snprintf(path, sizeof path, "%s/module-%d-%d.mlir", getenv("SKEIN_PJRT_DUMP_DIR"), (int)getpid(), nd++);
+		FILE *f = fopen(path, "w");
+		if (f) { fwrite(ZSTR_VAL(pl->hm.text.s), 1, ZSTR_LEN(pl->hm.text.s), f); fclose(f); }
+	}
+	if (pl->nmesh && (size_t)pl->nparts > ndev) { sk_status st = failf(SK_E_VALUE, "pjrt: a mesh of %lld devices, the plugin has %zu (XLA's CPU plugin: SKEIN_PJRT_CPU_DEVICES)", (long long)pl->nparts, ndev); pj_free_plan(NULL, pl); return st; }
 	sk_status st = get_executable(pl, &pl->hm, &pl->ee);
 	if (st != SK_OK) { pj_free_plan(NULL, pl); return st; }
 	pl->pbuf = calloc(pl->hm.narg + 1, sizeof *pl->pbuf);
@@ -570,8 +605,121 @@ static sk_status write_into(DLManagedTensorVersioned *dst, PJRT_Buffer *b, int d
 	uint8_t *tmp = malloc(n ? n : 1);
 	sk_status st = download(b, tmp, n);
 	buf_free(b);
-	if (st == SK_OK) scatter_host(&dst->dl_tensor, tmp, es);
+	if (st == SK_OK) scatter_host(&dst->dl_tensor, tmp, es, false);
 	free(tmp);
+	return st;
+}
+
+/* the view of device d's shard of a tensor (split along the mesh axes ax per dimension, NULL whole): the block at d's coordinates in the mesh */
+static DLTensor shard_view(const plan *pl, const DLTensor *t, const int64_t *ax, int d, int64_t *shape, int64_t *strides, size_t es)
+{
+	DLTensor v = *t;
+	int64_t acc = 1, off = 0;
+	for (int i = t->ndim - 1; i >= 0; i--) { strides[i] = t->strides ? t->strides[i] : acc; acc *= t->shape[i]; shape[i] = t->shape[i]; }
+	for (int i = 0; ax && i < t->ndim; i++) {
+		if (ax[i] < 0) continue;
+		int64_t after = 1;
+		for (int a = (int)ax[i] + 1; a < pl->nmesh; a++) after *= pl->mesh[a];
+		int64_t coord = (d / after) % pl->mesh[ax[i]];
+		shape[i] = t->shape[i] / pl->mesh[ax[i]];
+		off += coord * shape[i] * strides[i];
+	}
+	v.shape = shape; v.strides = strides;
+	v.byte_offset = t->byte_offset + (uint64_t)(off * (int64_t)es);
+	return v;
+}
+
+/* a run of a partitioned program (the option mesh): every argument's shard uploaded to its device, the results gathered to the host from theirs */
+static sk_status pj_run_spmd(plan *pl, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
+{
+	uint32_t na = pl->hm.narg, no = pl->hm.nout;
+	int nd = (int)pl->nparts;
+	PJRT_Buffer **args = calloc((size_t)nd * (na + 1), sizeof *args), **outs = calloc((size_t)nd * (no + 1), sizeof *outs);
+	sk_status st = SK_OK;
+	for (uint32_t k = 0; k < na && st == SK_OK; k++) {
+		const sk_step *s = &pl->p->steps[pl->hm.arg_slot[k]];
+		DLTensor h;
+		void *tmp = NULL;
+		uint8_t b[8] = {0};
+		int dt = s->dtype;
+		if (s->kind == SK_STEP_OP && s->op == SKOP_CONSTANT) {   /* a scalar of the run */
+			if (dt == SK_FLOAT32 || dt == SK_FLOAT64 || dt == SK_FLOAT16 || dt == SK_BFLOAT16) { double x = scalars[s->index].d; hlo_convert(SK_FLOAT64, &x, 8, dt, b, 8, 1); }
+			else { int64_t x = scalars[s->index].i; hlo_convert(SK_INT64, &x, 8, dt, b, 8, 1); }
+			h = (DLTensor){ .data = b, .device = { kDLCPU, 0 }, .ndim = 0 };
+		} else {
+			const DLManagedTensorVersioned *m = s->kind == SK_STEP_PARAM ? params[s->index] : inputs[s->index];
+			PT *pt = pt_of(m);
+			h = m->dl_tensor;
+			dt = dtype_of(&h);
+			if (pt) {   /* a tensor on one device: through the host */
+				size_t n = sk_dtype_bytes((sk_dtype)dt, numel(&h));
+				tmp = malloc(n ? n : 1);
+				st = download(pt->buf, tmp, n);
+				h.data = tmp; h.byte_offset = 0; h.strides = NULL; h.device = (DLDevice){ kDLCPU, 0 };
+			} else if (h.device.device_type != kDLCPU) st = failf(SK_E_UNSUPPORTED, "pjrt: a tensor on another backend's device");
+		}
+		if (pl->dump_id >= 0 && st == SK_OK) {   /* the arguments of the first run, contiguous: module-<pid>-<n>.arg<k>.bin (tools/spmd_check.py reads them) */
+			char path[1200];
+			size_t es = sk_dtype_bytes((sk_dtype)dt, 1), n = (size_t)numel(&h) * es;
+			uint8_t *flat = malloc(n ? n : 1);
+			scatter_host(&h, flat, es, true);
+			snprintf(path, sizeof path, "%s/module-%d-%d.arg%u.bin", getenv("SKEIN_PJRT_DUMP_DIR"), (int)getpid(), pl->dump_id, k);
+			FILE *f = fopen(path, "wb");
+			if (f) { fwrite(flat, 1, n, f); fclose(f); }
+			free(flat);
+		}
+		const int64_t *ax = hlo_arg_axes(pl->p, pl->hm.arg_slot[k]);
+		for (int d = 0; d < nd && st == SK_OK; d++) {
+			int64_t sh[SK_MAX_NDIM], str[SK_MAX_NDIM];
+			DLTensor v = shard_view(pl, &h, ax, d, sh, str, sk_dtype_bytes((sk_dtype)dt, 1));
+			st = upload(&v, dt, d, &args[(size_t)d * (na + 1) + k]);
+		}
+		free(tmp);
+	}
+	if (st == SK_OK) {
+		PJRT_Buffer *const **al = calloc((size_t)nd, sizeof *al);
+		PJRT_Buffer ***ol = calloc((size_t)nd, sizeof *ol);
+		PJRT_Event **ev = calloc((size_t)nd, sizeof *ev);
+		for (int d = 0; d < nd; d++) { al[d] = &args[(size_t)d * (na + 1)]; ol[d] = &outs[(size_t)d * (no + 1)]; }
+		PJRT_ExecuteOptions eo = { .struct_size = PJRT_ExecuteOptions_STRUCT_SIZE };
+		PJRT_LoadedExecutable_Execute_Args ex = { .struct_size = PJRT_LoadedExecutable_Execute_Args_STRUCT_SIZE, .executable = pl->ee->exe, .options = &eo,
+			.argument_lists = al, .num_devices = (size_t)nd, .num_args = na, .output_lists = ol, .device_complete_events = ev };
+		char eb[1024];
+		const char *em = perr(api->PJRT_LoadedExecutable_Execute(&ex), eb, sizeof eb);
+		for (int d = 0; d < nd; d++) { const char *e2 = em ? NULL : perr(await_ev(ev[d]), eb, sizeof eb); if (e2) em = e2; }
+		if (em) st = failf(SK_E_BACKEND, "pjrt: the partitioned run failed: %s", em);
+		free(al); free(ol); free(ev);
+	}
+	pl->dump_id = -1;
+	for (size_t q = 0; q < (size_t)nd * (na + 1); q++) buf_free(args[q]);
+	for (uint32_t i = 0; i < no && st == SK_OK; i++) {   /* the result on the host: each device's block in its place (a whole result: device 0's) */
+		const sk_step *s = &pl->p->steps[pl->hm.out_slot[i]];
+		const int64_t *ax = hlo_shard_axes(s);
+		size_t es = sk_dtype_bytes((sk_dtype)s->dtype, 1), n = es;
+		for (int a = 0; a < s->ndim; a++) n *= (size_t)s->dims[a];
+		void *full = malloc(n ? n : 1);
+		DLManagedTensorVersioned *h = ht_new(s->dtype, s->ndim, s->dims, full);
+		for (int d = 0; d < (ax ? nd : 1) && st == SK_OK; d++) {
+			int64_t sh[SK_MAX_NDIM], str[SK_MAX_NDIM];
+			DLTensor v = shard_view(pl, &h->dl_tensor, ax, d, sh, str, es);
+			size_t m = es;
+			for (int a = 0; a < v.ndim; a++) m *= (size_t)sh[a];
+			uint8_t *blk = malloc(m ? m : 1);
+			st = download(outs[(size_t)d * (no + 1) + i], blk, m);
+			if (st == SK_OK) scatter_host(&v, blk, es, false);
+			free(blk);
+		}
+		if (st == SK_OK && outputs[i]) {   /* computeInto: into the destination */
+			PT *pt = pt_of(outputs[i]);
+			if (pt) { PJRT_Buffer *nb = NULL; st = upload(&h->dl_tensor, s->dtype, pt->dev, &nb); if (st == SK_OK) { buf_free(pt->buf); pt->buf = nb; } }
+			else if (outputs[i]->dl_tensor.device.device_type == kDLCPU) scatter_host(&outputs[i]->dl_tensor, full, es, false);
+			else st = failf(SK_E_UNSUPPORTED, "pjrt: a destination on another backend's device");
+			h->deleter(h);
+		} else if (st == SK_OK) outputs[i] = h;
+		else h->deleter(h);
+	}
+	for (size_t q = 0; q < (size_t)nd * (no + 1); q++) buf_free(outs[q]);
+	free(args); free(outs);
 	return st;
 }
 
@@ -579,6 +727,7 @@ static sk_status pj_run(void *state, void *plan_, const DLManagedTensorVersioned
 {
 	plan *pl = plan_;
 	(void)state;
+	if (pl->nmesh) return pj_run_spmd(pl, params, inputs, scalars, outputs);
 	uint32_t na = pl->hm.narg, no = pl->hm.nout;
 	PJRT_Buffer **args = calloc(na + 1, sizeof *args), **outs = calloc(no + 1, sizeof *outs);
 	bool *own = calloc(na + 1, sizeof *own);
@@ -668,6 +817,7 @@ static void pj_plan_info(void *state, void *plan_, char *buf, size_t n)
 	if (!pl || !pl->ee) return;
 	int o = snprintf(buf, n, "{\"device\":\"%s\",\"precision\":\"%s\",\"executable\":\"%s\",\"xla_ms\":%.17g,\"key\":\"%s\",\"donation_variants\":%u",
 		dnames[pl->dev], pl->prec, pl->ee->from_disk ? "disk cache" : "compiled", pl->ee->ms, pl->ee->key, pl->nvar);
+	if (o > 0 && (size_t)o < n && pl->nmesh) o += snprintf(buf + o, n - (size_t)o, ",\"partitions\":%lld", (long long)pl->nparts);
 	if (o > 0 && (size_t)o < n) snprintf(buf + o, n - (size_t)o, "}");
 }
 
@@ -718,6 +868,7 @@ static bool pj_claims(void *state, const sk_program *p, uint32_t step, char *why
 	(void)state;
 	const sk_step *s = &p->steps[step];
 	if ((s->op == SKOP_ATTENTION || s->op == SKOP_ATTENTION_GRAD) && client) return fmha_ok(p, s, why, whylen);
+	if (s->op == SKOP_SHARD) return true;   /* (the layout of the SPMD partitioning; without a mesh, x) */
 	if (why && whylen) snprintf(why, whylen, "XLA compiles the decomposition (and fuses it)");
 	return false;
 }
@@ -776,7 +927,7 @@ static sk_status pj_copy(void *state, DLManagedTensorVersioned *dst, const DLMan
 		size_t es = sk_dtype_bytes((sk_dtype)dt, 1), n = (size_t)numel(&src->dl_tensor) * es;
 		uint8_t *tmp = malloc(n ? n : 1);
 		sk_status st = download(ps->buf, tmp, n);
-		if (st == SK_OK) scatter_host(&dst->dl_tensor, tmp, es);
+		if (st == SK_OK) scatter_host(&dst->dl_tensor, tmp, es, false);
 		free(tmp);
 		return st;
 	}

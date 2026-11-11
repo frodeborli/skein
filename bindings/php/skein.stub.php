@@ -84,6 +84,7 @@ enum Op: string
     case CrossEntropy = 'cross_entropy';
     case CrossEntropyGrad = 'cross_entropy_grad';
     case Adamw = 'adamw';
+    case Shard = 'shard';
     /** a captured tensor that is not a Buffers\Tensor: a block-quantised one (quantized()) */
     case Tensor = 'tensor';
 }
@@ -323,6 +324,12 @@ function attention_kv(\Buffers\Tensor|Expression $q, \Buffers\Tensor|Expression 
 /** the gated delta rule over T tokens: q, k [B, T, Hk, dk], v [B, T, Hv, dv], g (log decay) and beta [B, T, Hv], the state [B, Hv, dk, dv]: [o [B, T, Hv, dv], the new state], Float32 (Float64 when q is); $l2: q and k l2-normalised; scale default 1 / sqrt(dk) */
 function gated_delta_rule(\Buffers\Tensor|Expression $q, \Buffers\Tensor|Expression $k, \Buffers\Tensor|Expression $v, \Buffers\Tensor|Expression $g, \Buffers\Tensor|Expression $beta, \Buffers\Tensor|Expression $state, ?float $scale = null, bool $l2 = true): array {}
 /** one AdamW update (torch.optim.AdamW's, no amsgrad) of the parameter $p with the gradient $g and the moments $m, $v at step $t (1, 2, ...): [p, m, v]; a named operation (ggml: its optimizer step kernel) */
+/**
+ * $x itself, laid out over a device mesh for SPMD partitioning: $axes lists, per dimension, the mesh axis it is split along (0, 1, ...) or null (whole on every
+ * device). On an input: how the input is split over the devices; inside a graph: a sharding constraint; on an output: how it comes back. The mesh is the
+ * backend's (pjrt: the option 'mesh', e.g. '4' or '2x2'); other backends compute $x
+ */
+function shard(\Buffers\Tensor|Expression $x, array $axes): Expression {}
 function adamw(\Buffers\Tensor|Expression $p, \Buffers\Tensor|Expression $g, \Buffers\Tensor|Expression $m, \Buffers\Tensor|Expression $v, \Buffers\Tensor|Expression $t, float $lr = 1e-3, float $beta1 = 0.9, float $beta2 = 0.999, float $eps = 1e-8, float $weightDecay = 1e-2): array {}
 /** a short causal depthwise convolution over T tokens: x [B, T, C], the state [B, C, K-1], the taps [C, K]: [y [B, T, C] (through silu with $silu), the new state] */
 function causal_conv1d(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $state, \Buffers\Tensor|Expression $weight, bool $silu = false): array {}

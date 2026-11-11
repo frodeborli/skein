@@ -71,6 +71,9 @@ typedef struct {
 	const char *dot_precision;   /* the precision_config of every dot_general: "DEFAULT", "HIGH", "HIGHEST" (XLA: TF32 or Float16-staged inputs below HIGHEST on GPUs); NULL: none */
 	int sort_chunk;        /* the longest axis one sort dispatch takes (topk sorts longer ones in chunks; a GPU sorts in shared memory); 0: no limit */
 	const uint8_t *out_storage;   /* per output (NULL: none): 1 = the function takes a !hal.buffer to write that result into (iree.abi.output), after the arguments */
+	int nmesh;                    /* SPMD partitioning over a device mesh of nmesh axes (sizes mesh[]): shard steps become Shardy shardings (sdy.sharding of the
+	                               * arguments and results, else sdy.sharding_constraint); 0: none (shard is x) */
+	const int64_t *mesh;
 	const uint8_t *consume;       /* per slot of the program (NULL: none): 1 = an argument the module may update in place (iree.abi.consume): the caller's memory
 	                               * of that input is also the destination of a result (a KV cache) */
 } hlo_opts;
@@ -89,6 +92,10 @@ typedef struct {
 } hlo_module;
 
 bool hlo_translate(const sk_program *p, const int32_t *steps, uint32_t n, const int32_t *out_slots, uint32_t nout, const hlo_opts *o, hlo_module *m, char *err, size_t errlen);
+/* the mesh axes (one per dimension, -1 whole) an argument slot is split along: the axes of the first shard step of it; NULL: whole on every device */
+const int64_t *hlo_arg_axes(const sk_program *p, int32_t slot);
+/* the axes of a shard step (NULL: not one) */
+const int64_t *hlo_shard_axes(const sk_step *s);
 bool hlo_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen);
 void hlo_module_free(hlo_module *m);
 const char *hlo_element_type(int dtype);      /* "f32", "ui8", "i1"; NULL if the dtype has no StableHLO type here */

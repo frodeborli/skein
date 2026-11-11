@@ -283,8 +283,9 @@ final class Qwen3_5 extends CausalLM
         return $this->build($maxLen, 1, $embedInGraph, true, $sampleK);
     }
 
-    public function forward(int $t): Graph
+    public function forward(int $t, int $batch = 0): Graph
     {
+        if ($batch) throw new \LogicException('Qwen3_5::forward(): one sequence (no batch yet)');
         return $this->build($t, $t, true, true, 0, true);
     }
 

@@ -100,8 +100,9 @@ abstract class CausalLM
     /**
      * The graph of $t tokens from the start with the logits of every one (training, scoring): input `tokens` (Int64 [t]); outputs `logits` (Float32 [t, vocab]) and `next`.
      * No caches: the tokens attend to each other with attention()'s causal mask (the same attention as the step graph's attention_kv), recurrent states start at zero.
+     * $batch > 0: that many sequences, `tokens` [batch, t], `logits` [batch, t, vocab] (Llama's; data-parallel training shards the batch).
      */
-    public function forward(int $t): Graph
+    public function forward(int $t, int $batch = 0): Graph
     {
         throw new \LogicException(static::class . ' has no forward()');
     }

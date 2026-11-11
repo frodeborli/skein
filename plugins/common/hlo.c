@@ -2245,6 +2245,31 @@ static V fmha_step(T *c, const sk_step *s, int slot)
 	return g;   /* (the group: RESULT steps read #0, #1, #2) */
 }
 
+const int64_t *hlo_shard_axes(const sk_step *s)
+{
+	if (s->kind != SK_STEP_OP || s->op != SKOP_SHARD) return NULL;
+	for (uint32_t a = 0; a < s->nattrs; a++) if (!strcmp(s->attrs[a].name, "axes")) return s->attrs[a].u.ints.data;
+	return NULL;
+}
+
+const int64_t *hlo_arg_axes(const sk_program *p, int32_t slot)
+{
+	for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_OP && p->steps[i].op == SKOP_SHARD && (int32_t)p->steps[i].operands[0] == slot) return hlo_shard_axes(&p->steps[i]);
+	return NULL;
+}
+
+/* #sdy.sharding<@mesh, [{"a0"}, {}]>: per dimension the mesh axis it is split along (axes NULL: whole) */
+static void sdy_sharding(smart_str *s, const int64_t *axes, int nd)
+{
+	smart_str_appends(s, "#sdy.sharding<@mesh, [");
+	for (int d = 0; d < nd; d++) {
+		if (d) smart_str_appends(s, ", ");
+		if (axes && axes[d] >= 0) smart_str_append_printf(s, "{\"a%" PRId64 "\"}", axes[d]);
+		else smart_str_appends(s, "{}");
+	}
+	smart_str_appends(s, "]>");
+}
+
 static void step_op(T *c, int slot)
 {
 	const sk_step *s = &c->p->steps[slot];
@@ -2268,6 +2293,21 @@ static void step_op(T *c, int slot)
 	case SKOP_EXTERNAL:
 		fail(c, "'%s' is an opaque external node (an operator without a decomposition into primitives): only the backend that names it can run it", s->name ? s->name : "?");
 		return;
+	case SKOP_SHARD: {   /* an argument's or a result's layout (the module's signature), else a constraint the partitioner keeps */
+		const int64_t *ax = hlo_shard_axes(s);
+		V x = OPV(0);
+		bool arg = !cur_g->defined[s->operands[0]];
+
+		if (!c->o->nmesh || arg) { c->val[slot] = x; return; }
+		for (int d = 0; d < s->ndim; d++) if (ax[d] >= c->o->nmesh) { fail(c, "shard(): mesh axis %" PRId64 " of a mesh of %d axes", ax[d], c->o->nmesh); return; }
+		smart_str t = {0};
+		sdy_sharding(&t, ax, s->ndim);
+		smart_str_0(&t);
+		r = nvlike(c, &x, x.dt);
+		E(c, "    %s = sdy.sharding_constraint %s %s : %s\n", r.n, x.n, ZSTR_VAL(t.s) + strlen("#sdy.sharding"), TY(&x));
+		smart_str_free(&t);
+		break;
+	}
 	case SKOP_RESHAPE: r = reshape_step(c, s, OPV(0)); break;
 	case SKOP_PERMUTE_DIMS: {
 		V x = OPV(0);
@@ -2605,7 +2645,13 @@ bool hlo_translate(const sk_program *p, const int32_t *steps, uint32_t n, const 
 			efree(grp); efree(gmsg);
 		}
 		if (ok) {
-			smart_str_appends(&head, "module @m {\n  func.func @main(");
+			if (o->nmesh) {   /* the mesh (axes a0, a1, ...) and the number of partitions */
+				int64_t parts = 1;
+				for (int a = 0; a < o->nmesh; a++) parts *= o->mesh[a];
+				smart_str_append_printf(&head, "module @m attributes {mhlo.num_partitions = %" PRId64 " : i32, mhlo.num_replicas = 1 : i32} {\n  sdy.mesh @mesh = <[", parts);
+				for (int a = 0; a < o->nmesh; a++) smart_str_append_printf(&head, "%s\"a%d\"=%" PRId64, a ? ", " : "", a, o->mesh[a]);
+				smart_str_appends(&head, "]>\n  func.func @main(");
+			} else smart_str_appends(&head, "module @m {\n  func.func @main(");
 			for (uint32_t i = 0; i < g.narg; i++) {
 				char an[24];
 
@@ -2616,6 +2662,11 @@ bool hlo_translate(const sk_program *p, const int32_t *steps, uint32_t n, const 
 				smart_str_appends(&head, g.arg_ty[i]);
 				if (o->consume && o->consume[g.arg_slot[i]]) smart_str_appends(&head, " {iree.abi.consume}");
 				else if (o->alias_output && o->alias_output[g.arg_slot[i]]) smart_str_append_printf(&head, " {tf.aliasing_output = %d : i32}", o->alias_output[g.arg_slot[i]] - 1);
+				else if (o->nmesh) {
+					smart_str_appends(&head, " {sdy.sharding = ");
+					sdy_sharding(&head, hlo_arg_axes(p, g.arg_slot[i]), p->steps[g.arg_slot[i]].ndim);
+					smart_str_appends(&head, "}");
+				}
 			}
 			for (uint32_t i = 0; i < nout && o->out_storage; i++) if (o->out_storage[i]) {   /* the caller's memory for result i: written there, not into a new buffer */
 				char sa[96];
@@ -2624,7 +2675,15 @@ bool hlo_translate(const sk_program *p, const int32_t *steps, uint32_t n, const 
 				smart_str_appends(&head, sa);
 			}
 			smart_str_appends(&head, ") -> (");
-			for (uint32_t i = 0; i < nr; i++) { if (i) smart_str_appends(&head, ", "); smart_str_appends(&head, TY(&ret[i])); }
+			for (uint32_t i = 0; i < nr; i++) {
+				if (i) smart_str_appends(&head, ", ");
+				smart_str_appends(&head, TY(&ret[i]));
+				if (o->nmesh) {   /* a result laid out as its shard step says, else whole on every device */
+					smart_str_appends(&head, " {sdy.sharding = ");
+					sdy_sharding(&head, i < nout ? hlo_shard_axes(&p->steps[out_slots[i]]) : NULL, ret[i].nd);
+					smart_str_appends(&head, "}");
+				}
+			}
 			smart_str_appends(&head, ") {\n");
 			smart_str_append_smart_str(&head, &c.b);
 			smart_str_appends(&head, "    return ");

@@ -51,6 +51,7 @@ const NOp &nop(int op)
 		{ "cross_entropy", 2, 2, 1, { { "reduction", SK_ATTR_INT, 0, false }, { "ignore_index", SK_ATTR_INT, (double)SK_NO_IGNORE_INDEX, false } } },   /* reduction: 0 mean, 1 sum, 2 none */
 		{ "cross_entropy_grad", 3, 3, 1, { { "reduction", SK_ATTR_INT, 0, false }, { "ignore_index", SK_ATTR_INT, (double)SK_NO_IGNORE_INDEX, false } } },
 		{ "adamw", 5, 5, 3, { { "lr", SK_ATTR_FLOAT, 1e-3, false }, { "beta1", SK_ATTR_FLOAT, 0.9, false }, { "beta2", SK_ATTR_FLOAT, 0.999, false }, { "eps", SK_ATTR_FLOAT, 1e-8, false }, { "weight_decay", SK_ATTR_FLOAT, 1e-2, false } } },
+		{ "shard", 1, 1, 1, { { "axes", SK_ATTR_INTS, 0, true } } },
 	};
 	return t[op - SKOP_FIRST_NAMED];
 }
@@ -80,6 +81,9 @@ bool normalise(int op, const sk_attr *in, size_t n, AttrList &out)
 		if (!g) {
 			if (a.required) { fail(SK_E_INVALID_ARGUMENT, "%s(): the attribute '%s' is required", d.name, a.name); return false; }
 			if (a.kind == SK_ATTR_FLOAT) r.u.f = a.def; else if (a.kind == SK_ATTR_BOOL) r.u.b = a.def != 0; else r.u.i = (int64_t)a.def;
+		} else if (a.kind == SK_ATTR_INTS) {
+			if (g->kind != SK_ATTR_INTS) { fail(SK_E_INVALID_ARGUMENT, "%s(): the attribute '%s' must be a list of ints", d.name, a.name); return false; }
+			r.u.ints = g->u.ints;
 		} else if (a.kind == SK_ATTR_FLOAT) {
 			if (g->kind == SK_ATTR_FLOAT) r.u.f = g->u.f;
 			else if (g->kind == SK_ATTR_INT) r.u.f = (double)g->u.i;
@@ -215,13 +219,23 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		if (in[1]->t.dtype >= 0 && !is_int(in[1]->t.dtype)) { fail(SK_E_TYPE, "cross_entropy(): the targets must be integers"); return false; }
 		Type t = x->t;
 		t.ndim = 0;
+		if (red == 2) t = in[1]->t;
 		t.dtype = x->t.dtype == SK_FLOAT64 ? SK_FLOAT64 : SK_FLOAT32;
 		outs.push_back(t);
 		return true;
 	}
-		if (red == 2) t = in[1]->t;
 	case SKOP_CROSS_ENTROPY_GRAD: outs.push_back(in[1]->t); return true;   /* dy, logits, targets: dlogits */
 	case SKOP_ADAMW: outs.push_back(in[0]->t); outs.push_back(in[2]->t); outs.push_back(in[3]->t); return true;   /* p, g, m, v, t: p, m, v */
+	case SKOP_SHARD: {   /* x; axes: per dimension a mesh axis (0, 1, ...) or -1 */
+		const sk_attr *ax = at.find("axes");
+		if (x->t.ndim >= 0 && (int64_t)ax->u.ints.count != x->t.ndim) { fail(SK_E_VALUE, "shard(): %zu axes for a tensor of rank %d (one per dimension: a mesh axis, or -1)", ax->u.ints.count, x->t.ndim); return false; }
+		for (size_t k = 0; k < ax->u.ints.count; k++) {
+			if (ax->u.ints.data[k] < -1) { fail(SK_E_VALUE, "shard(): a mesh axis is 0, 1, ... (or -1: the dimension whole), not %" PRId64, ax->u.ints.data[k]); return false; }
+			for (size_t j = 0; j < k; j++) if (ax->u.ints.data[k] >= 0 && ax->u.ints.data[j] == ax->u.ints.data[k]) { fail(SK_E_VALUE, "shard(): mesh axis %" PRId64 " splits two dimensions", ax->u.ints.data[k]); return false; }
+		}
+		outs.push_back(x->t);
+		return true;
+	}
 	case SKOP_ATTENTION_GRAD: {   /* q, k, v, dy (the gradient of attention's result), mask: dq, dk, dv */
 		if (!rank(d, in[0], 4, "q") || !rank(d, in[1], 4, "k") || !rank(d, in[2], 4, "v") || !rank(d, in[3], 4, "dy")) return false;
 		if (std::isnan(attr_f(at, "scale")) && dim(in[0], 3) > 0) set_f(at, "scale", 1.0 / std::sqrt((double)dim(in[0], 3)));
@@ -647,6 +661,7 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		Ref p2 = b.sub(b.mul(p, 1 - lr * wd), b.mul(b.div(b.div(m2, c1), b.add(b.un("sqrt", Ref(b.div(v2, c2))), eps)), lr));
 		return { p2, m2, v2 };
 	}
+	case SKOP_SHARD: return { b.reshape(o[0], b.dims(o[0])) };   /* (a layout only: the value is x) */
 	case SKOP_ATTENTION_GRAD: {   /* the gradients of attention's decomposition (grad()) for the gradient dy of its result */
 		std::vector<Ref> ao{ o[0], o[1], o[2] };
 		if (o.size() > 4) ao.push_back(o[4]);

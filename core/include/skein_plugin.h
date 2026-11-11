@@ -77,6 +77,7 @@ typedef enum sk_program_op {
 	SKOP_RMS_NORM_GRAD, SKOP_SOFTMAX_GRAD, SKOP_SILU_GRAD, SKOP_ROPE_GRAD,   /* likewise: the gradients of these named operations, dy first */
 	SKOP_CROSS_ENTROPY, SKOP_CROSS_ENTROPY_GRAD,   /* the cross-entropy of logits [..., V] against class indices [...] (attributes reduction, ignore_index), and its gradient */
 	SKOP_ADAMW,                           /* one AdamW update of a parameter: (p, g, m, v, t) -> (p, m, v) */
+	SKOP_SHARD,                           /* x itself, laid out over a device mesh: attribute axes, per dimension the mesh axis it is split along (-1: whole) */
 	SKOP_COUNT
 } sk_program_op;
 #define SKOP_FIRST_NAMED SKOP_RMS_NORM

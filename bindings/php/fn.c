@@ -989,6 +989,25 @@ ZEND_FUNCTION(Skein_adamw)
 	named(return_value, PS_OP_Adamw, zs, 5, at, 5, 3);
 }
 
+ZEND_FUNCTION(Skein_shard)
+{
+	zval *x;
+	HashTable *axes;
+	zval *z;
+	int64_t iv[8];
+	size_t n = 0;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2) Z_PARAM_ZVAL(x) Z_PARAM_ARRAY_HT(axes) ZEND_PARSE_PARAMETERS_END();
+	ZEND_HASH_FOREACH_VAL(axes, z) {
+		if (n == 8) { zend_argument_value_error(2, "has more entries than a tensor has dimensions"); RETURN_THROWS(); }
+		if (Z_TYPE_P(z) == IS_NULL) iv[n++] = -1;
+		else if (Z_TYPE_P(z) == IS_LONG && Z_LVAL_P(z) >= 0) iv[n++] = Z_LVAL_P(z);
+		else { zend_argument_value_error(2, "must list, per dimension, a mesh axis (an int from 0) or null"); RETURN_THROWS(); }
+	} ZEND_HASH_FOREACH_END();
+	sk_attr at[1] = { a_ints("axes", iv, n) };
+	named(return_value, PS_OP_Shard, &x, 1, at, 1, 1);
+}
+
 ZEND_FUNCTION(Skein_matmul_nbits)
 {
 	zval *x, *b, *s, *z;

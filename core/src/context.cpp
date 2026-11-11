@@ -165,6 +165,8 @@ std::vector<OpDef> &defs()
 				{ P("p", "float"), P("g", "float"), P("m", "float"), P("v", "float"), P("t", "float") },
 				{ AF("lr", "", 1e-3), AF("beta1", "", 0.9), AF("beta2", "", 0.999), AF("eps", "", 1e-8), AF("weight_decay", "", 1e-2) }, { "p", "m", "v" },
 				"float: relative 1e-6 of the largest (the order of the operations of a kernel)", "", "(decomposition)" },
+			{ "shard", SK_OP_NAMED, "x itself, laid out over a device mesh (SPMD partitioning): axes, per dimension of x the mesh axis it is split along (-1: the dimension whole on every device). The mesh is the backend's (pjrt: the option mesh); elsewhere nothing",
+				{ P("x") }, { A("axes", SK_ATTR_INTS, "per dimension: a mesh axis (0, 1, ...) or -1") }, { "y" }, exact, "", "sdy.sharding (an argument's, a result's) or sdy.sharding_constraint" },
 			{ "tensor", SK_OP_PSEUDO, "a captured tensor (sk_constant)", {}, {}, { "y" }, "", "", "" },
 			{ "topk", SK_OP_PRIMITIVE, "the k largest (or smallest) along an axis, best first; ties by the lower index; NaN greater than every number", { P("x", "integer|float") },
 				{ A("k", SK_ATTR_INT, ""), A("axis", SK_ATTR_INT, "", true, -1), A("largest", SK_ATTR_BOOL, "", true, 1) }, { "values", "indices" }, exact, "TopK", "chlo.top_k" },

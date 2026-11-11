@@ -118,12 +118,101 @@ held twice: peak 3398 -> 2336 MiB (-31 %), below PyTorch's. No new API: the dona
 **Graph::stats()**: compile_ms, plan cache hits, runs and ms per run of each compiled plan, and the backend's own: pjrt says whether the
 executable came from its disk cache, XLA's own time, the number of donating variants.
 
+## Round 22: determinism, casts, sharding
+
+**Donation is not a numerics difference; XLA's GPU kernels are.** The full fine-tune (above) run twice with the same executable diverges
+from step 8 (max 5.3e-3 over 200 steps); the computeInto run (the donating executable) likewise from step 9. Without cuDNN's attention
+(SKEIN_PJRT_NO_FMHA=1) it diverges from step 2. With autotuning off (`--xla_gpu_autotune_level=0`) runs still diverge (from step 1-4):
+not autotuning but operations that accumulate in a run-dependent order (atomics: the embedding's gradient is a scatter-add, and reductions
+XLA splits across blocks). Autotuning explains the other part: the plain and the donating executable are two compiles, and they differed at
+step 0 already (3.3750 against 3.3790) because each picked its own GEMM algorithms; with autotuning off both start at 3.3790.
+
+With `XLA_FLAGS=--xla_gpu_deterministic_ops=true` (or `--xla_gpu_exclude_nondeterministic_ops=true`) all four runs (plain and donating,
+twice each) are bit-identical over the 200 steps: donation changes nothing. The cost (SmolLM2 full fine-tune, tokens/s):
+
+| | plain | computeInto (donating) |
+|---|---|---|
+| default (cuDNN attention, nondeterministic) | 8415, 8761 | 9299, 9256 |
+| deterministic_ops (the decomposed attention) | 7662, 7679 (-10 %) | 8042, 7976 (-14 %) |
+| exclude_nondeterministic_ops | 7265, 7685 | 7948, 7973 |
+| no cuDNN attention, nondeterministic | 8889, 8973 | 9820, 9775 |
+
+XLA 0.12's cuDNN attention backward fails at run time under the deterministic flags ("No serialized cuDNN graph with fingerprint"), so the
+backend does not claim attention when XLA_FLAGS asks for deterministic ops. XLA_FLAGS is part of the executable cache key now. Determinism
+stays XLA's flag (a numerics decision, not a default).
+
+**Casts are honoured by default.** XLA's `xla_allow_excess_precision` (on by default) lets a fusion carry Float32 through a cast to BFloat16
+or Float16; the backend now compiles with it off (the compile options' `env_option_overrides`), and the StableHLO emitter rounds every
+half-precision result (`exact_half`). A chain of BFloat16 multiplies, adds and exps over 4096 values: 0 differences from the reference
+definition, 4096 with XLA's default. SKEIN_PJRT_EXCESS_PRECISION=1 gives XLA's default back (for measurements). The cost and the curves
+(200 steps; PyTorch: the runs above):
+
+| | tokens/s, casts honoured | tokens/s, excess precision | max \|loss - PyTorch\| (mean), honoured | the same, excess |
+|---|---|---|---|---|
+| BF16 LoRA, Llama 3.2 1B | 8161 | 8137 | 9.8e-3 (2.3e-3) | 2.1e-2 (2.5e-3) |
+| full fine-tune BF16 mixed, SmolLM2 | 8280 | 8505 | 6.0e-3 (1.8e-3) | 6.4e-3 (1.6e-3) |
+
+No measurable cost on the LoRA, -2.6 % on the full fine-tune (inside its run-to-run range, 8415-8761 above). The reference backend is too slow
+for these steps (three steps of the 135M model did not finish in 40 minutes), so "the reference definition" is checked on the elementwise
+chain above.
+
+**AdamW::step() updates in place** (computeInto into the parameters' and moments' own tensors): every training loop donates when its tensors are
+on the device. The tools now move them there.
+
+| | tokens/s | peak device memory | in use |
+|---|---|---|---|
+| BF16 LoRA, step() returning new tensors (host adapters) | 8220 | 3238 MiB | 2449 MiB |
+| BF16 LoRA, in place, adapters on the device | 8996 (+9 %) | 3478 MiB | 2410 MiB |
+| full fine-tune, step() returning new tensors | 8546 | 3396 MiB | 3127 MiB |
+| full fine-tune, in place | 9194 (+8 %) | 2228 MiB (-34 %) | 1563 MiB |
+
+The LoRA's peak grows by 240 MiB although less is in use: the plan compiles the plain executable when it is made and the donating one at the
+first in-place run, and the second compile's autotuning has the peak (the adapters themselves are 23 MB). Compiling the plain executable only
+when a run needs it would remove that.
+
+**Sharding** (SPMD, Shardy). `Skein\shard($x, $axes)` is a named operation: x itself, laid out over a device mesh, `$axes` per dimension the
+mesh axis it is split along (or null). It is the identity on every backend but this one, with the option `mesh` (`'4'`, `'2x2'`: the axes'
+sizes). The module gets `sdy.mesh @mesh = <["a0"=2, "a1"=2]>` and `mhlo.num_partitions`; a shard of an argument (an input or a captured
+tensor) is that argument's `sdy.sharding`, a shard that is a result is that result's, any other is an `sdy.sharding_constraint`; arguments
+and results without one are whole on every device (`[{}, {}]`, closed). The compile options get num_partitions, `use_spmd_partitioning` and
+`use_shardy_partitioner`; XLA's partitioner propagates the layouts and inserts the collectives. A run uploads each argument's block to its
+device (a strided view of the host tensor, no copy), executes over the mesh's devices (`num_devices` argument lists), and gathers each result
+on the host from its devices' blocks (a whole result: device 0's). The plan checks that every split dimension divides evenly and that the
+plugin has the devices. Graph::stats() says `partitions`.
+
+Checked: the graphs of `tests/pjrt-cpu/sharding.phpt` (data parallel loss and gradient, a column split, a row split with its all-reduce,
+Megatron's SwiGLU MLP (gate and up by columns, down by rows), a 2x2 mesh with a constraint inside) and one data-parallel training step of the
+tiny Llama (forward, backward, AdamW; `CausalLM::forward($t, $batch)`, the batch of 8 split over 4 devices by `withInputs()` of shard()s of
+the tokens and targets). Each module, as the backend writes it (SKEIN_PJRT_DUMP_DIR, with the arguments of its first run), compiled by XLA's
+CPU client with 4 host devices (JAX's `xla_force_host_platform_device_count`) and with one, on the same arguments (`tools/spmd_check.py`):
+
+| module | collectives XLA inserted | largest relative difference, 4 devices against 1 |
+|---|---|---|
+| data parallel: loss and dL/dw | 1 all-reduce | 1.3e-7 |
+| column split (result split) | none | 0 |
+| row split | 1 all-reduce | 1.2e-7 |
+| Megatron MLP | 1 all-reduce | 6.6e-8 |
+| 2x2 mesh | 2 all-reduce, 2 collective-permute | 0 |
+| tiny Llama training step, batch over 4 devices (61 results: loss, 20 parameters, their moments) | 1 all-reduce (the gradients, combined) | 1.3e-5 |
+
+The backend's own run path (upload of the blocks, execution over the devices, the gather, computeInto) runs with a mesh of one device on the
+CUDA plugin: the phpt's graphs and 20 steps of the data-parallel training (`tests/tools/dp_train.php`) give the values of the plain plan
+(losses within 9.5e-7). Running the 4-device path itself needs a PJRT C API plugin with several devices: XLA's CPU plugin
+(`libpjrt_c_api_cpu_plugin.so`, `SKEIN_PJRT_CPU_DEVICES=4`, create option `cpu_device_count`) is not in any wheel here (jaxlib links its CPU
+client in without the C API); a prebuilt one (ZML's pjrt-artifacts) is downloaded at /home-lvm/frode/pjrt-cpu but running it was not allowed
+here, and building it is XLA's Bazel build. `tests/pjrt-cpu/sharding.phpt` (run by tools/run-phpt-pjrt.sh when SKEIN_PJRT_CPU_PLUGIN is set)
+waits for one.
+
+For real multi-GPU: a second GPU here or the Blackwell box (one 96 GB GPU: the same one-device limit; several devices need several cards,
+or a multi-GPU host). Then measure: data-parallel step time and scaling against one GPU (the all-reduce of the gradients over PCIe or NVLink;
+NCCL comes with the CUDA plugin's wheel), tensor-parallel layers (Megatron MLP and attention by heads) for a model that does not fit one card,
+the device memory per GPU, and whether results should stay on the devices sharded (now every result comes back to the host: a training loop
+would want its parameters and moments to stay split on the devices, which needs a tensor of several device buffers).
+
 ## What PJRT gives that is not used yet
 
-- Sharding and several devices: compile options with `num_partitions` / `num_replicas` > 1, `use_spmd_partitioning`, and `mhlo.sharding` attributes on the
-  module's arguments and results (GSPMD / Shardy); `PJRT_LoadedExecutable_Execute` over several devices' argument lists. Data parallel training (replicas and
-  an all-reduce of the gradients) and tensor parallel layers are the natural first uses.
+- Results that stay on several devices (a sharded tensor of device buffers), replicas (`num_replicas`) besides partitions, meshes over several hosts.
 - Other plugins through the same C API: ROCm (`jax-rocm-pjrt`), TPU (`libtpu`), Intel/Apple (Metal) plugins: no code here is CUDA-specific; the device kind
   comes from the plugin's platform name.
-- Asynchronous execution (events, `run_async`), donation of input buffers (in-place parameter updates: the optimizer's outputs could reuse its inputs),
+- Asynchronous execution (events, `run_async`),
   memory spaces (host offloading), layouts, cross-host transfers.
