@@ -347,7 +347,7 @@ Ref attention(Dec &b, const Ref &q, const Ref &k, const Ref &v, const Ref *mask,
 
 	if (mask) {
 		Ref m = ndim(*mask) == 2 ? b.reshape(*mask, { 1, 1, 1, tq, s }) : b.reshape(*mask, { bb, 1, 1, tq, s });
-		sc = b.where(m, sc, -INFINITY);
+		sc = b.add(sc, b.where(m, b.full(Items{}, 0.0, c), -INFINITY));   /* (an additive mask: the select on [Tq, S] only; sc + 0 is sc, sc - inf is -inf) */
 	}
 	Ref e = b.ex(b.sub(sc, b.max1(sc, 4, true)));
 	Ref p = b.div(e, b.sum1(e, 4, true));
@@ -607,7 +607,7 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		Ref s = b.sub(l, b.max1(l, 1, true));
 		Ref ls = b.sub(s, b.un("log", Ref(b.sum1(b.ex(s), 1, true))));
 		Ref hot = b.equal(b.iota(2, 1, d[1]), b.reshape(b.cast(o[1], SK_INT64), { d[0], Item(1) }));
-		Ref picked = b.where(hot, ls, 0.0);
+		Ref picked = b.mul(ls, b.cast(hot, c));   /* (log_softmax is finite: ls * 1 is ls, ls * 0 is 0) */
 		return { b.div(b.un("neg", b.sum(picked, { 0, 1 }, false)), b.cast(d[0].opd(), c)) };
 	}
 	case SKOP_ADAMW: {   /* torch.optim.AdamW: p (1 - lr wd) - lr (m' / (1 - b1^t)) / (sqrt(v' / (1 - b2^t)) + eps), m' = b1 m + (1 - b1) g, v' = b2 v + (1 - b2) g^2 */

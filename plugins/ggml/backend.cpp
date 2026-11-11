@@ -784,7 +784,8 @@ bool Tr::step(uint32_t i)
 		}
 		if (dt == SK_BOOL) { r = ggml_step(g, ggml_abs(g, f32(O(0).t))); break; }   /* x != 0 */
 		if ((dt == SK_INT32 || dt == SK_INT64) && (O(0).dt == SK_INT32 || O(0).dt == SK_INT64)) { v[i] = { O(0).t, dt }; return true; }   /* (both held as I32) */
-		if (O(0).dt == SK_BOOL || ((dt == SK_INT32 || dt == SK_INT64) && is_floatish(O(0).dt))) { r = as_dt(f32(O(0).t), dt); break; }   /* (ggml's conversion to I32 truncates, as the cast does) */
+		if (O(0).dt == SK_BOOL || ((dt == SK_INT32 || dt == SK_INT64) && is_floatish(O(0).dt))) { r = as_dt(f32(O(0).t), dt); break; }
+		if ((O(0).dt == SK_INT32 || O(0).dt == SK_INT64) && O(0).t->type == GGML_TYPE_F32 && is_floatish(dt)) { r = as_dt(O(0).t, dt); break; }   /* (an integer scalar, held in Float32) */   /* (ggml's conversion to I32 truncates, as the cast does) */
 		if (!is_floatish(dt) || !(is_floatish(O(0).dt) || O(0).t->type == GGML_TYPE_I32 || (O(0).t->type >= GGML_TYPE_Q4_0 && O(0).t->type < GGML_TYPE_COUNT)))
 			return no("cast from %d to %d", O(0).dt, dt);
 		if (ggml_is_quantized(O(0).t->type)) {   /* a dequantisation: only as the weight of a product (below), whose operand it is */
@@ -1212,6 +1213,28 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		for (int a = 0; a < 4; a++) if (dim(s.operands[0], a) < 0 || dim(s.operands[2], a) < 0) NOC("gated_delta_rule: unknown dimensions");
 		return true;
 	}
+	case SKOP_RMS_NORM_GRAD: case SKOP_SOFTMAX_GRAD: case SKOP_SILU_GRAD: {   /* ggml's RMS_NORM_BACK, SOFT_MAX_BACK, SILU_BACK: Float32 */
+		for (uint32_t j = 0; j < s.noperands; j++) if (p->steps[s.operands[j]].dtype != SK_FLOAT32) NOC("%s: Float32 only (ggml's backward kernels)", s.op_name);
+		if (s.op == SKOP_SOFTMAX_GRAD) { int64_t ax = attr_i(s, "axis", -1), nd = p->steps[s.operands[1]].ndim; if (ax != -1 && ax != nd - 1) NOC("softmax_grad: the last axis only"); }
+		return true;
+	}
+	case SKOP_ROPE_GRAD: {   /* ggml's ROPE_BACK: as rope's claim */
+		const sk_step &x = p->steps[s.operands[1]], &ps = p->steps[s.operands[2]];
+		if (x.ndim != 4 || x.dims[0] != 1) NOC("rope_grad: x [1, H, T, D]");
+		for (int a = 1; a < 4; a++) if (x.dims[a] < 0) NOC("rope_grad: unknown dimensions");
+		if (ps.ndim != 1 || ps.dims[0] != x.dims[2]) NOC("rope_grad: positions [T]");
+		if (x.dtype != SK_FLOAT32 || p->steps[s.operands[0]].dtype != SK_FLOAT32) NOC("rope_grad: Float32 only");
+		return true;
+	}
+	case SKOP_CROSS_ENTROPY: case SKOP_CROSS_ENTROPY_GRAD: {   /* ggml's CROSS_ENTROPY_LOSS(_BACK) (CUDA, CPU; elsewhere the same with ggml's softmax) */
+		const sk_step &l = p->steps[s.operands[s.op == SKOP_CROSS_ENTROPY ? 0 : 1]];
+		if (l.dtype != SK_FLOAT32 || l.ndim != 2 || l.dims[0] < 1 || l.dims[1] < 1) NOC("%s: Float32 logits [N, V]", s.op_name);
+		if (l.dims[1] >= (1 << 24)) NOC("%s: a vocabulary over 2^24 (the labels are made with Float32 indices)", s.op_name);
+		return true;
+	}
+	case SKOP_ADAMW:   /* ggml's OPT_STEP_ADAMW on copies of p, m, v */
+		for (uint32_t j = 0; j < 4; j++) if (p->steps[s.operands[j]].dtype != SK_FLOAT32) NOC("adamw: Float32 parameters and moments");
+		return true;
 	case SKOP_MATMUL_NBITS:
 		if (attr_i(s, "block_size", 32) != 32) NOC("matmul_nbits: ggml's Q4_0 has blocks of 32");
 		for (uint32_t j = 1; j < s.noperands; j++) if (p->steps[s.operands[j]].kind != SK_STEP_PARAM) NOC("matmul_nbits: the weights must be captured tensors (they are repacked once)");
@@ -1304,6 +1327,79 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			r = ggml_mul(g, ggml_scale(g, x, 0.5f), ggml_scale_bias(g, ggml_tanh(g, ggml_scale(g, ggml_add(g, x, ggml_mul(g, ggml_mul(g, ggml_scale(g, x, 0.044715f), x), x)), 0.7978845608028654f)), 1.0f, 1.0f));
 		else r = attr_i(s, "approximate", 0) ? ggml_gelu(g, x) : ggml_gelu_erf(g, x);
 		v[i] = { as_dt(r, s.dtype), s.dtype };
+		return true;
+	}
+	case SKOP_RMS_NORM_GRAD: {   /* dy, x, w: dx = RMS_NORM_BACK(dy w', x), dw = the sum over the rows of dy rms_norm(x) (w' = w, or 1 + w) */
+		ggml_tensor *dy = f32(cont(O(0).t)), *x = f32(cont(O(1).t)), *w_ = f32(cont(O(2).t));
+		float eps = (float)attr_f(s, "eps", 1e-6);
+		if (attr_i(s, "offset", 0)) w_ = ggml_scale_bias(g, w_, 1.0f, 1.0f);
+		int64_t D = x->ne[0], R = ggml_nelements(x) / D;
+		ggml_tensor *dx = ggml_rms_norm_back(g, ggml_mul(g, dy, ggml_reshape_1d(g, w_, D)), x, eps);
+		ggml_tensor *pr = ggml_reshape_2d(g, ggml_mul(g, dy, ggml_rms_norm(g, x, eps)), D, R);
+		ggml_tensor *dw = ggml_reshape_1d(g, ggml_sum_rows(g, ggml_cont(g, ggml_transpose(g, pr))), D);
+		int64_t nw[4];
+		if (!ne_of(st(2), nw)) return false;
+		res[i] = { { dx, SK_FLOAT32 }, { ggml_reshape_4d(g, dw, nw[0], nw[1], nw[2], nw[3]), SK_FLOAT32 } };
+		return true;
+	}
+	case SKOP_SOFTMAX_GRAD: {   /* dy, x: SOFT_MAX_BACK(dy, softmax(x)) */
+		ggml_tensor *dy = f32(cont(O(0).t)), *x = f32(cont(O(1).t));
+		v[i] = { ggml_soft_max_ext_back(g, dy, ggml_soft_max(g, x), 1.0f, 0.0f), SK_FLOAT32 };
+		return true;
+	}
+	case SKOP_SILU_GRAD:   /* dy, x: SILU_BACK */
+		v[i] = { ggml_silu_back(g, f32(cont(O(0).t)), f32(cont(O(1).t))), SK_FLOAT32 };
+		return true;
+	case SKOP_ROPE_GRAD: {   /* dy, x, positions, freq_factors: ROPE_BACK of dy ([D, H, T] in ggml, as the forward ROPE), the same parameters */
+		ggml_tensor *dy = ggml_cont(g, ggml_permute(g, f32(O(0).t), 0, 2, 1, 3));   /* [D, H, T, 1] */
+		int64_t D = dy->ne[0], rd = attr_i(s, "rotary_dim", 0);
+		ggml_tensor *pos = cont(O(2).t), *ff = s.noperands > 3 ? f32(cont(O(3).t)) : nullptr;
+		if (pos->type != GGML_TYPE_I32) return no("rope_grad: positions of type %s", ggml_type_name(pos->type));
+		bool il = attr_i(s, "interleaved", 0) != 0;
+		ggml_tensor *r = ggml_rope_ext_back(g, dy, ggml_n_dims(pos) == 1 ? pos : ggml_reshape_1d(g, pos, ggml_nelements(pos)), ff, (int)(rd ? rd : D), il ? 0 : GGML_ROPE_TYPE_NEOX, 0,
+			(float)attr_f(s, "theta", 10000.0), 1.0f, 0.0f, (float)attr_f(s, "attn_factor", 1.0), 0.0f, 0.0f);
+		if (!runs(r)) return no("rope_grad: ggml's ROPE_BACK does not run these shapes here");
+		v[i] = { ggml_cont(g, ggml_permute(g, r, 0, 2, 1, 3)), SK_FLOAT32 };
+		return true;
+	}
+	case SKOP_CROSS_ENTROPY: case SKOP_CROSS_ENTROPY_GRAD: {   /* the labels one-hot [V, N] (Float32: indices below 2^24, the claim checks it) */
+		bool fwd = s.op == SKOP_CROSS_ENTROPY;
+		ggml_tensor *l = f32(cont(O(fwd ? 0 : 1).t)), *t = f32(cont(O(fwd ? 1 : 2).t));
+		int64_t V = l->ne[0], N = l->ne[1];
+		ggml_tensor *iota = ggml_repeat(g, ggml_arange(g, 0.0f, (float)V, 1.0f), l);
+		ggml_tensor *tt = ggml_repeat(g, ggml_reshape_2d(g, t, 1, N), l);
+		ggml_tensor *lab = ggml_scale_bias(g, ggml_step(g, ggml_abs(g, ggml_sub(g, iota, tt))), -1.0f, 1.0f);
+		if (fwd) {
+			ggml_tensor *r = runs(ggml_cross_entropy_loss(g, l, lab));
+			if (!r) {   /* mean(logsumexp(l) - l[target]) with ggml's operations: the row maximum by argmax */
+				ggml_tensor *am = ggml_argmax(g, l);
+				ggml_tensor *mx = ggml_reshape_2d(g, ggml_get_rows(g, ggml_reshape_3d(g, l, 1, V, N), ggml_reshape_2d(g, am, 1, N)), 1, N);
+				ggml_tensor *lse = ggml_add(g, ggml_log(g, ggml_sum_rows(g, ggml_exp(g, ggml_sub(g, l, ggml_repeat(g, mx, l))))), mx);
+				ggml_tensor *pick = ggml_sum_rows(g, ggml_mul(g, l, lab));
+				r = ggml_scale(g, ggml_sum(g, ggml_sub(g, lse, pick)), 1.0f / (float)N);
+			}
+			v[i] = { ggml_reshape_1d(g, r, 1), SK_FLOAT32 };
+		} else {
+			ggml_tensor *dy = f32(cont(O(0).t));
+			ggml_tensor *r = runs(ggml_cross_entropy_loss_back(g, ggml_reshape_1d(g, dy, 1), l, lab)   /* (ggml.c: a the gradient, b the logits, c the labels; ggml.h names them otherwise) */);
+			if (!r) r = ggml_scale(g, ggml_mul(g, ggml_sub(g, ggml_soft_max(g, l), lab), ggml_repeat(g, ggml_reshape_1d(g, dy, 1), l)), 1.0f / (float)N);   /* (softmax - one-hot) dy / N */
+			v[i] = { r, SK_FLOAT32 };
+		}
+		return true;
+	}
+	case SKOP_ADAMW: {   /* OPT_STEP_ADAMW on copies of p, m, v; its parameters [lr, b1, b2, eps, wd, 1 / (1 - b1^t), 1 / (1 - b2^t)] made here from the step t */
+		double lr = attr_f(s, "lr", 1e-3), b1 = attr_f(s, "beta1", 0.9), b2 = attr_f(s, "beta2", 0.999), eps = attr_f(s, "eps", 1e-8), wd = attr_f(s, "weight_decay", 1e-2);
+		ggml_tensor *pc = ggml_cont(g, f32(O(0).t)), *gr = f32(cont(O(1).t)), *mc = ggml_cont(g, f32(O(2).t)), *vc = ggml_cont(g, f32(O(3).t));
+		ggml_tensor *t = ggml_reshape_1d(g, f32(cont(O(4).t)), 1);
+		int64_t one[4] = { 1, 1, 1, 1 };
+		auto c1 = [&](double x) { return ggml_reshape_1d(g, filled(one, (float)x), 1); };
+		auto hat = [&](double b) { return ggml_div(g, c1(1.0), ggml_scale_bias(g, ggml_exp(g, ggml_scale(g, t, (float)std::log(b))), -1.0f, 1.0f)); };
+		ggml_tensor *prm = c1(lr);
+		for (ggml_tensor *x : { c1(b1), c1(b2), c1(eps), c1(wd), hat(b1), hat(b2) }) prm = ggml_concat(g, prm, x, 0);
+		pc->flags |= GGML_TENSOR_FLAG_PARAM;   /* (ggml_opt_step_adamw asks for it; ggml_set_param only takes leaves: pc is our copy) */
+		ggml_tensor *r = ggml_opt_step_adamw(g, pc, gr, mc, vc, prm);
+		if (gf) ggml_build_forward_expand(gf, r);   /* (the step updates pc, mc, vc where they are: it must run, whichever of them is read) */
+		res[i] = { { r, SK_FLOAT32 }, { mc, SK_FLOAT32 }, { vc, SK_FLOAT32 } };
 		return true;
 	}
 	case SKOP_ROPE: {   /* ggml's ROPE kernel, which computes the angles itself (theta_scale^i, sin and cos in Float32): within rope's contract.
