@@ -2175,6 +2175,76 @@ static bool host_binary(T *c, const sk_step *s, int slot)
 	return true;
 }
 
+/* ---- XLA's cuDNN fused attention (hlo_opts.cudnn_attention: a backend that claims attention and attention_grad for it) ----
+ * The custom calls and backend config of JAX's dot_product_attention(implementation='cudnn'), layout BNTH (ours: q [B, N, T, D]): forward
+ * __cudnn$fmhaSoftmax (inference: [O, workspace]; training: [O, softmax statistics Float32 [B, N, T], workspace]), backward
+ * __cudnn$fmhaSoftmaxBackward (q, k, v, statistics, dO, O -> dq, dk, dv, workspace). */
+static void fmha_config(T *c, smart_str *b, const V *q, const V *k, double scale, bool causal, bool bwd)
+{
+	const char *et = q->dt == SK_BFLOAT16 ? "BF16" : "F16";
+	const char *dn = bwd
+		? "\\22bmm1_grad_gemm1_dot_dimension_numbers\\22: {\\22lhs_contracting_dimensions\\22: [\\222\\22], \\22rhs_contracting_dimensions\\22: [\\222\\22], \\22lhs_batch_dimensions\\22: [\\220\\22, \\221\\22], \\22rhs_batch_dimensions\\22: [\\220\\22, \\221\\22]}, "
+		  "\\22bmm1_grad_gemm2_dot_dimension_numbers\\22: {\\22lhs_contracting_dimensions\\22: [\\223\\22], \\22rhs_contracting_dimensions\\22: [\\222\\22], \\22lhs_batch_dimensions\\22: [\\220\\22, \\221\\22], \\22rhs_batch_dimensions\\22: [\\220\\22, \\221\\22]}, "
+		  "\\22bmm2_grad_gemm1_dot_dimension_numbers\\22: {\\22lhs_contracting_dimensions\\22: [\\222\\22], \\22rhs_contracting_dimensions\\22: [\\222\\22], \\22lhs_batch_dimensions\\22: [\\220\\22, \\221\\22], \\22rhs_batch_dimensions\\22: [\\220\\22, \\221\\22]}, "
+		  "\\22bmm2_grad_gemm2_dot_dimension_numbers\\22: {\\22lhs_contracting_dimensions\\22: [\\223\\22], \\22rhs_contracting_dimensions\\22: [\\223\\22], \\22lhs_batch_dimensions\\22: [\\220\\22, \\221\\22], \\22rhs_batch_dimensions\\22: [\\220\\22, \\221\\22]}, "
+		: "\\22bmm1_dot_dimension_numbers\\22: {\\22lhs_contracting_dimensions\\22: [\\223\\22], \\22rhs_contracting_dimensions\\22: [\\223\\22], \\22lhs_batch_dimensions\\22: [\\220\\22, \\221\\22], \\22rhs_batch_dimensions\\22: [\\220\\22, \\221\\22]}, "
+		  "\\22bmm2_dot_dimension_numbers\\22: {\\22lhs_contracting_dimensions\\22: [\\223\\22], \\22rhs_contracting_dimensions\\22: [\\222\\22], \\22lhs_batch_dimensions\\22: [\\220\\22, \\221\\22], \\22rhs_batch_dimensions\\22: [\\220\\22, \\221\\22]}, ";
+	(void)c;
+	smart_str_append_printf(b, "{\\22operation_queue_id\\22: \\220\\22, \\22cudnn_fmha_backend_config\\22: {\\22algorithm\\22: {\\22algo_id\\22: \\220\\22, \\22math_type\\22: \\22TENSOR_OP_MATH\\22, "
+		"\\22tuning_knobs\\22: {\\2217\\22: \\221\\22, \\2224\\22: \\220\\22}, \\22is_cudnn_frontend\\22: true, \\22workspace_size\\22: \\220\\22}, \\22fmha_scale\\22: %.17g, "
+		"\\22intermediate_tensor_shape\\22: {\\22element_type\\22: \\22%s\\22, \\22dimensions\\22: [\\22%" PRId64 "\\22, \\22%" PRId64 "\\22, \\22%" PRId64 "\\22, \\22%" PRId64 "\\22], \\22tuple_shapes\\22: [], "
+		"\\22layout\\22: {\\22dim_level_types\\22: [], \\22dim_unique\\22: [], \\22dim_ordered\\22: [], \\22minor_to_major\\22: [\\223\\22, \\222\\22, \\221\\22, \\220\\22], \\22tiles\\22: [], "
+		"\\22element_size_in_bits\\22: \\220\\22, \\22memory_space\\22: \\220\\22, \\22index_primitive_type\\22: \\22PRIMITIVE_TYPE_INVALID\\22, \\22pointer_primitive_type\\22: \\22PRIMITIVE_TYPE_INVALID\\22, "
+		"\\22dynamic_shape_metadata_prefix_bytes\\22: \\220\\22}, \\22is_dynamic_dimension\\22: [false, false, false, false]}, \\22is_flash_attention\\22: true, \\22mask_type\\22: \\22%s\\22, "
+		"%s\\22dropout_rate\\22: 0.0, \\22seed\\22: 42, \\22sliding_window_length\\22: 0, \\22max_seg_per_batch\\22: 1, \\22is_paged_attention\\22: false}}",
+		scale, et, q->d[0], q->d[1], q->d[2], k->d[2], causal ? "CAUSAL" : "NO_MASK", dn);
+}
+
+#define L4 "dense<[3, 2, 1, 0]> : tensor<4xindex>"
+static V fmha_step(T *c, const sk_step *s, int slot)
+{
+	V q = OPV(0), k = OPV(1), v = OPV(2), r;
+	double scale = 0;
+	bool causal = false;
+	smart_str cfg = {0};
+
+	for (uint32_t a = 0; a < s->nattrs; a++) {
+		if (!strcmp(s->attrs[a].name, "scale")) scale = s->attrs[a].kind == SK_ATTR_FLOAT ? s->attrs[a].u.f : (double)s->attrs[a].u.i;
+		if (!strcmp(s->attrs[a].name, "causal")) causal = s->attrs[a].kind == SK_ATTR_BOOL ? s->attrs[a].u.b : s->attrs[a].u.i != 0;
+	}
+	if (s->op == SKOP_ATTENTION) {   /* [O, workspace] */
+		int64_t od[4] = { q.d[0], q.d[1], q.d[2], v.d[3] };
+		r = nv(c, q.dt, 4, od);
+		fmha_config(c, &cfg, &q, &k, scale, causal, false);
+		E(c, "    %s:2 = stablehlo.custom_call @__cudnn$fmhaSoftmax(%s, %s, %s) {api_version = 2 : i32, backend_config = \"%s\", operand_layouts = [" L4 ", " L4 ", " L4 "], "
+			"result_layouts = [" L4 ", dense<0> : tensor<1xindex>]} : (%s, %s, %s) -> (%s, tensor<0xui8>)\n", r.n, q.n, k.n, v.n, ZSTR_VAL(cfg.s), TY(&q), TY(&k), TY(&v), TY(&r));
+		smart_str_free(&cfg);
+		strcat(r.n, "#0");
+		return r;
+	}
+	/* attention_grad: the forward for training (O and the statistics), then the backward */
+	V dy = OPV(3);
+	int64_t od[4] = { q.d[0], q.d[1], q.d[2], v.d[3] }, sd[3] = { q.d[0], q.d[1], q.d[2] };
+	V o = nv(c, q.dt, 4, od), st = nv(c, SK_FLOAT32, 3, sd), g = nv(c, q.dt, 4, q.d);
+	dy = convert(c, dy, q.dt);
+	fmha_config(c, &cfg, &q, &k, scale, causal, false);
+	E(c, "    %s:3 = stablehlo.custom_call @__cudnn$fmhaSoftmax(%s, %s, %s) {api_version = 2 : i32, backend_config = \"%s\", operand_layouts = [" L4 ", " L4 ", " L4 "], "
+		"result_layouts = [" L4 ", dense<[2, 1, 0]> : tensor<3xindex>, dense<0> : tensor<1xindex>]} : (%s, %s, %s) -> (%s, %s, tensor<0xui8>)\n", o.n, q.n, k.n, v.n, ZSTR_VAL(cfg.s),
+		TY(&q), TY(&k), TY(&v), TY(&o), TY(&st));
+	smart_str_free(&cfg);
+	char on[32], sn[32];
+	snprintf(on, sizeof on, "%s#0", o.n); snprintf(sn, sizeof sn, "%s#1", o.n);
+	fmha_config(c, &cfg, &q, &k, scale, causal, true);
+	char tq[96], tk[96], tv[96], ts[96], to[96];   /* (TY() has a few buffers only) */
+	snprintf(tq, sizeof tq, "%s", TY(&q)); snprintf(tk, sizeof tk, "%s", TY(&k)); snprintf(tv, sizeof tv, "%s", TY(&v)); snprintf(ts, sizeof ts, "%s", TY(&st)); snprintf(to, sizeof to, "%s", TY(&o));
+	E(c, "    %s:4 = stablehlo.custom_call @__cudnn$fmhaSoftmaxBackward(%s, %s, %s, %s, %s, %s) {api_version = 2 : i32, backend_config = \"%s\", operand_layouts = [" L4 ", " L4 ", " L4 ", "
+		"dense<[2, 1, 0]> : tensor<3xindex>, " L4 ", " L4 "], result_layouts = [" L4 ", " L4 ", " L4 ", dense<0> : tensor<1xindex>]} : (%s, %s, %s, %s, %s, %s) -> (%s, %s, %s, tensor<0xui8>)\n",
+		g.n, q.n, k.n, v.n, sn, dy.n, on, ZSTR_VAL(cfg.s), tq, tk, tv, ts, to, to, tq, tk, tv);
+	smart_str_free(&cfg);
+	(void)slot;
+	return g;   /* (the group: RESULT steps read #0, #1, #2) */
+}
+
 static void step_op(T *c, int slot)
 {
 	const sk_step *s = &c->p->steps[slot];
@@ -2182,7 +2252,20 @@ static void step_op(T *c, int slot)
 
 	switch (s->op) {
 	case SKOP_CONSTANT: fail(c, "internal: a CONSTANT in the translated steps"); return;
-	case SKOP_EXTERNAL: case SKOP_RESULT:
+	case SKOP_ATTENTION: case SKOP_ATTENTION_GRAD:
+		if (!c->o->cudnn_attention) { fail(c, "%s: a named operation (the backend gets its decomposition unless it claims it)", s->op == SKOP_ATTENTION ? "attention" : "attention_grad"); return; }
+		c->val[slot] = fmha_step(c, s, slot);
+		return;
+	case SKOP_RESULT:
+		if (c->p->steps[s->operands[0]].op == SKOP_ATTENTION_GRAD && c->o->cudnn_attention) {   /* a result of the backward custom call */
+			V g = OPV(0);
+			r = nv(c, s->dtype, s->ndim, s->dims);
+			snprintf(r.n, sizeof r.n, "%.20s#%d", g.n, (int)s->iv[0]);
+			c->val[slot] = r;
+			return;
+		}
+		/* fall through */
+	case SKOP_EXTERNAL:
 		fail(c, "'%s' is an opaque external node (an operator without a decomposition into primitives): only the backend that names it can run it", s->name ? s->name : "?");
 		return;
 	case SKOP_RESHAPE: r = reshape_step(c, s, OPV(0)); break;

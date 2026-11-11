@@ -43,6 +43,7 @@ const NOp &nop(int op)
 		{ "gated_delta_rule", 6, 6, 2, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "l2", SK_ATTR_BOOL, 1, false } } },
 		{ "causal_conv1d", 3, 3, 2, { { "silu", SK_ATTR_BOOL, 0, false } } },
 		{ "matmul_nbits", 3, 4, 1, { { "N", SK_ATTR_INT, 0, true }, { "K", SK_ATTR_INT, 0, true }, { "bits", SK_ATTR_INT, 4, false }, { "block_size", SK_ATTR_INT, 32, false } } },
+		{ "attention_grad", 4, 5, 3, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "causal", SK_ATTR_BOOL, 0, false } } },
 	};
 	return t[op - SKOP_FIRST_NAMED];
 }
@@ -191,6 +192,12 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		Type st = in[1]->t;
 		st.dtype = x->t.dtype;
 		outs.push_back(st);
+		return true;
+	}
+	case SKOP_ATTENTION_GRAD: {   /* q, k, v, dy (the gradient of attention's result), mask: dq, dk, dv */
+		if (!rank(d, in[0], 4, "q") || !rank(d, in[1], 4, "k") || !rank(d, in[2], 4, "v") || !rank(d, in[3], 4, "dy")) return false;
+		if (std::isnan(attr_f(at, "scale")) && dim(in[0], 3) > 0) set_f(at, "scale", 1.0 / std::sqrt((double)dim(in[0], 3)));
+		outs.push_back(in[0]->t); outs.push_back(in[1]->t); outs.push_back(in[2]->t);
 		return true;
 	}
 	case SKOP_MATMUL_NBITS: {
@@ -558,6 +565,14 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		}
 		Ref wd = b.cast(b.reshape(wq, { n, k }), xdt);
 		return { b.matmul(x, b.permute_dims(wd, { 1, 0 })) };
+	}
+	case SKOP_ATTENTION_GRAD: {   /* the gradients of attention's decomposition (grad()) for the gradient dy of its result */
+		std::vector<Ref> ao{ o[0], o[1], o[2] };
+		if (o.size() > 4) ao.push_back(o[4]);
+		Ref y = decompose_op(b, SKOP_ATTENTION, ao, at)[0];   /* (the same attributes: scale, causal) */
+		sk_expr *wrt[3] = { o[0].p, o[1].p, o[2].p }, *g[3] = { nullptr, nullptr, nullptr };
+		if (sk_grad(b.ctx, y.p, o[3].p, wrt, 3, g) != SK_OK) raise_last();
+		return { Ref(g[0]), Ref(g[1]), Ref(g[2]) };
 	}
 	}
 	raise(SK_E_INTERNAL, "no decomposition for operation %d", op);

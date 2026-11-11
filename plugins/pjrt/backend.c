@@ -445,6 +445,7 @@ static sk_status pj_compile(void *state, const sk_program *p, const char *const 
 	ho.half_native = true;
 	ho.unpack4 = true;   /* (XLA's host layout of 4-bit buffers is a byte per value: the packed bytes are passed instead) */
 	ho.dot_precision = prec;
+	ho.cudnn_attention = !strcmp(platform, "cuda");
 	char err[1200];
 	bool ok = hlo_translate(p, steps, n, p->outputs, p->noutputs, &ho, &pl->hm, err, sizeof err);
 	free(steps);
@@ -581,11 +582,15 @@ static sk_status pj_run(void *state, void *plan_, const DLManagedTensorVersioned
 	return st;
 }
 
+static bool fmha_ok(const sk_program *p, const sk_step *s, char *why, size_t whylen);
+
 static bool pj_supports(void *state, const sk_program *p, char *why, size_t whylen)
 {
 	(void)state;
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		const sk_step *s = &p->steps[i];
+		if (s->kind == SK_STEP_OP && (s->op == SKOP_ATTENTION || s->op == SKOP_ATTENTION_GRAD)) { if (!fmha_ok(p, s, why, whylen)) return false; continue; }
+		if (s->kind == SK_STEP_OP && s->op == SKOP_RESULT && p->steps[s->operands[0]].op == SKOP_ATTENTION_GRAD) continue;
 		if (s->kind == SK_STEP_OP && (s->op == SKOP_EXTERNAL || s->op == SKOP_RESULT)) { snprintf(why, whylen, "an external node"); return false; }
 		if (!hlo_step_supported(p, i, why, whylen)) return false;
 		if (s->dtype >= 0 && ptype(s->dtype) == PJRT_Buffer_Type_INVALID && (s->kind != SK_STEP_OP || s->op == SKOP_CONSTANT)) { snprintf(why, whylen, "an argument of dtype %s", hlo_dt_name(s->dtype)); return false; }
@@ -593,9 +598,33 @@ static bool pj_supports(void *state, const sk_program *p, char *why, size_t whyl
 	return true;
 }
 
+/* attention and its gradients as XLA's cuDNN fused attention (CUDA): Float16 or BFloat16 (cuDNN's fused attention has no Float32), no mask but the causal one
+ * with as many queries as keys, head sizes up to 128 in steps of 8, the same for the values (Ampere). The rest: the decomposition, which XLA fuses itself */
+static bool fmha_ok(const sk_program *p, const sk_step *s, char *why, size_t whylen)
+{
+#define NOF(...) do { if (why && whylen) snprintf(why, whylen, __VA_ARGS__); return false; } while (0)
+	const sk_step *q = &p->steps[s->operands[0]], *k = &p->steps[s->operands[1]], *v = &p->steps[s->operands[2]];
+	bool causal = false;
+	if (strcmp(platform, "cuda")) NOF("XLA compiles the decomposition (and fuses it)");
+	if (getenv("SKEIN_PJRT_NO_FMHA")) NOF("SKEIN_PJRT_NO_FMHA: the decomposition");
+	if (q->dtype != SK_FLOAT16 && q->dtype != SK_BFLOAT16) NOF("XLA compiles the decomposition (cuDNN's fused attention takes Float16 and BFloat16 only)");
+	if (k->dtype != q->dtype || v->dtype != q->dtype) NOF("attention of mixed dtypes: the decomposition");
+	if (s->noperands != (s->op == SKOP_ATTENTION ? 3u : 4u)) NOF("attention with a mask operand: the decomposition (cuDNN takes the causal mask only)");
+	for (uint32_t a = 0; a < s->nattrs; a++) if (!strcmp(s->attrs[a].name, "causal")) causal = s->attrs[a].u.b;
+	if (q->ndim != 4 || k->ndim != 4 || v->ndim != 4) NOF("attention not of [B, N, T, D]");
+	int64_t d = q->dims[3];
+	if (d < 8 || d > 128 || d % 8 || v->dims[3] != d || k->dims[3] != d) NOF("attention with head size %lld: cuDNN's fused attention takes up to 128 in steps of 8 (Ampere)", (long long)d);
+	if (causal && q->dims[2] != k->dims[2]) NOF("causal attention with fewer queries than keys: the decomposition (cuDNN's causal mask is top-left aligned)");
+	if (q->dims[1] % k->dims[1]) NOF("attention with heads not a multiple of the key heads");
+	return true;
+#undef NOF
+}
+
 static bool pj_claims(void *state, const sk_program *p, uint32_t step, char *why, size_t whylen)
 {
-	(void)state; (void)p; (void)step;
+	(void)state;
+	const sk_step *s = &p->steps[step];
+	if ((s->op == SKOP_ATTENTION || s->op == SKOP_ATTENTION_GRAD) && client) return fmha_ok(p, s, why, whylen);
 	if (why && whylen) snprintf(why, whylen, "XLA compiles the decomposition (and fuses it)");
 	return false;
 }

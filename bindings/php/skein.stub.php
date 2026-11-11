@@ -76,6 +76,7 @@ enum Op: string
     case GatedDeltaRule = 'gated_delta_rule';
     case CausalConv1d = 'causal_conv1d';
     case MatmulNbits = 'matmul_nbits';
+    case AttentionGrad = 'attention_grad';
     /** a captured tensor that is not a Buffers\Tensor: a block-quantised one (quantized()) */
     case Tensor = 'tensor';
 }

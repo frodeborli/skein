@@ -73,6 +73,7 @@ typedef enum sk_program_op {
 	/* the named operations (SKOP_FIRST_NAMED ..): attributes in step.attrs, each with a decomposition into the primitives above */
 	SKOP_RMS_NORM, SKOP_LAYER_NORM, SKOP_SOFTMAX, SKOP_SILU, SKOP_GELU, SKOP_SOFTPLUS, SKOP_ROPE, SKOP_ROPE_TABLES,
 	SKOP_ATTENTION, SKOP_ATTENTION_KV, SKOP_GATED_DELTA_RULE, SKOP_CAUSAL_CONV1D, SKOP_MATMUL_NBITS,
+	SKOP_ATTENTION_GRAD,                  /* the gradients of attention (what grad() writes for it): a backend's backward kernel, else its decomposition */
 	SKOP_COUNT
 } sk_program_op;
 #define SKOP_FIRST_NAMED SKOP_RMS_NORM

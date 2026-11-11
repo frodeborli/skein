@@ -90,6 +90,7 @@ const char *grad_contract(int op)
 		return "none (not differentiable)";
 	case SKOP_EXTERNAL: return "none (opaque)";
 	default:
+		if (op == SKOP_ATTENTION) return "attention_grad (a backward kernel, or the gradient of the decomposition: its definition); the mask: none";
 		if (SKOP_IS_NAMED(op)) return op == SKOP_MATMUL_NBITS ? "x: through its decomposition; the 4-bit weight: none (frozen)" : "the gradient of its decomposition";
 		return "";
 	}
@@ -350,6 +351,20 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 			if (named_noutputs(x->op) == 1) { auto it = grads.find(x); if (it != grads.end()) gk.push_back(it->second); }
 			else { auto it = parts.find(x); if (it != parts.end()) gk = it->second; }
 			if (gk.empty()) continue;
+			if (x->op == SKOP_ATTENTION && gk[0].p && x->in[0] != x->in[1] && x->in[0] != x->in[2] && x->in[1] != x->in[2]) {   /* (one value as two of q, k, v: its gradients
+			                                                                                                                   * cannot be told apart in attention_grad's decomposition) */   /* attention_grad: a backend's backward kernel where it has one, else the gradient of the decomposition (its definition) */
+				std::vector<sk_value> v(x->n + 1);
+				for (uint32_t k = 0; k < 3; k++) { v[k].kind = SK_VALUE_EXPR; v[k].u.expr = x->in[k]; }
+				v[3].kind = SK_VALUE_EXPR; v[3].u.expr = gk[0].p;
+				if (x->n > 3) { v[4].kind = SK_VALUE_EXPR; v[4].u.expr = x->in[3]; }
+				sk_expr *r[3] = { nullptr, nullptr, nullptr };
+				if (sk_apply(b.ctx, b.id("attention_grad"), v.data(), v.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size(), r, 3) != SK_OK) raise_last();
+				share.assign(x->n, Ref());
+				for (int k = 0; k < 3; k++) share[k] = Ref(r[k]);
+				for (uint32_t k = 0; k < x->n && k < share.size(); k++) if (share[k].p) acc(x->in[k], share[k]);
+				if (!asked.count(x)) grads.erase(x);
+				continue;
+			}
 			std::vector<sk_expr *> ops(x->in, x->in + x->n), outs;
 			clear_error();
 			if (!decompose_named(b.ctx, x, ops, outs)) raise_last();

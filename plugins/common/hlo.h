@@ -65,6 +65,7 @@ typedef struct {
 	bool int_reduce_float; /* integer sums and maximums of 32 bits or less in Float64 (CUDA, HIP: see hlo.c) */   /* a reduction's result compared with something passes an optimization barrier first (CUDA: see hlo.c) */
 	bool split_k;
 	bool unpack4;          /* 4-bit arguments passed as their bytes (UInt8 [..., n/2]) and unpacked in the module (Vulkan: no 4-bit types) */          /* one row times a matrix with a large K as a batched product of K chunks and a sum (GPU targets) */
+	bool cudnn_attention;  /* attention and attention_grad steps (claimed by the backend) become XLA's cuDNN fused attention custom calls */
 	const char *dot_precision;   /* the precision_config of every dot_general: "DEFAULT", "HIGH", "HIGHEST" (XLA: TF32 or Float16-staged inputs below HIGHEST on GPUs); NULL: none */
 	int sort_chunk;        /* the longest axis one sort dispatch takes (topk sorts longer ones in chunks; a GPU sorts in shared memory); 0: no limit */
 	const uint8_t *out_storage;   /* per output (NULL: none): 1 = the function takes a !hal.buffer to write that result into (iree.abi.output), after the arguments */
