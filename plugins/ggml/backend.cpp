@@ -1188,7 +1188,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		const sk_step &x = p->steps[s.operands[0]];
 		if (s.dtype == SK_FLOAT32 && x.dtype == SK_FLOAT16) { if (why && n) snprintf(why, n, "a Float16 value its readers widen on load"); return true; }
 		if (x.dtype == SK_Q8_1) { if (why && n) snprintf(why, n, "the dequantisation of a Q8_1 value: what its product reads"); return true; }
-		if (s.dtype == SK_Q8_1) { if (why && n) snprintf(why, n, "held as Q8_0 (ggml's quantiser): ggml's integer products requantise it exactly, the others dequantise it on load"); return true; }
+		if (s.dtype == SK_Q8_1) { if (why && n) snprintf(why, n, "held as Q8_0 by ggml's quantiser: ggml's integer products requantise it exactly, the others dequantise it on load"); return true; }
 		NOC("a cast of its own");
 	}
 	case SKOP_ROPE: {   /* ggml's ROPE (NEOX for halves, NORM for pairs; freq_factors; attn_factor as its mscale): x [B, H, T, D] (B 1), positions [T] */

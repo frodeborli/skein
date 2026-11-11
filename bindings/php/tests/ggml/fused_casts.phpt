@@ -19,4 +19,4 @@ foreach (Skein\backends()['ggml'] as $d) {
 }
 ?>
 --EXPECTREGEX--
-(ggml-[a-z]+:\d+: cast to float32: fused \(a Float16 value its readers widen on load\); cast to q8_1: fused \(held as Q8_0: ggml's integer products requantise it exactly, the others dequantise it on load\); cast to float32: fused \(the dequantisation of a Q8_1 value: what its product reads\)\n?)+
+(ggml-[a-z]+:\d+: cast to float32: fused \(a Float16 value its readers widen on load\); cast to q8_1: fused \(held as Q8_0 by ggml's quantiser: ggml's integer products requantise it exactly, the others dequantise it on load\); cast to float32: fused \(the dequantisation of a Q8_1 value: what its product reads\)\n?)+
