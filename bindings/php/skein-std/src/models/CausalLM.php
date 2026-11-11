@@ -43,6 +43,9 @@ abstract class CausalLM
      */
     public bool $scanLayers = false;
 
+    /** activation checkpointing in forward(): the layers as a scan that keeps only each layer's input for the backward pass and computes the rest again (less memory, about a third more work); it implies the scan */
+    public bool $checkpointLayers = false;
+
     /** inside the scan's body: the row of a stacked tensor (Skein\scan's $row); null outside */
     protected ?\Closure $row = null;
 

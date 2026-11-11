@@ -1,0 +1,185 @@
+<?php
+namespace Skein\train;
+
+use Buffers\{Buffer, DType, Tensor};
+use Skein\{Expression, Graph, Input};
+use function Skein\{cast, grad, sum, sqrt, minimum};
+
+/**
+ * An optimizer as part of a training-step graph: the update of every parameter written with Skein's operations (or a named operation: adamw), the
+ * step number and every hyperparameter Inputs of the graph ("<prefix>.step", "<prefix>.lr", ...: Float32 and Float64 0-d), set from this object's
+ * properties at each run, so a schedule changes them without a new plan. Optional: gradient clipping by the global norm ($clipNorm:
+ * torch.nn.utils.clip_grad_norm_'s, the coefficient max_norm / (norm + 1e-6) clamped to 1), and gradient accumulation over micro-batches
+ * (gradients(), apply(), stepAccumulated()).
+ *
+ * The state of a parameter <name>: "<slot>.<name>" for each of slots() (zeros at first: state()).
+ */
+abstract class Optimizer
+{
+    /** global-norm gradient clipping (null: none); the value is an input too ("<prefix>.max_norm") */
+    public ?float $clipNorm = null;
+
+    /** @var array<string, Input> */
+    private array $hyperInputs = [];
+
+    /** the name the inputs have: "<prefix>.lr" */
+    abstract protected function prefix(): string;
+
+    /** @return list<string> the state of a parameter */
+    abstract protected function slots(): array;
+
+    /** the shape of a slot of the state of a parameter of $shape (null: that parameter has none) */
+    protected function slotShape(string $slot, array $shape): ?array
+    {
+        return $shape;
+    }
+
+    /** @return array<string, float> the hyperparameters now */
+    abstract protected function hyperparameters(): array;
+
+    /**
+     * one parameter's update: ['p' => p', slot => slot' ...] from p, its gradient g, its state (slot => value) and the step t (Float32 0-d, from 1)
+     *
+     * @param array<string, Tensor|Expression> $s
+     */
+    abstract protected function update(Tensor|Expression $p, Tensor|Expression $g, array $s, Tensor|Expression $t): array;
+
+    /** the hyperparameters and the clipping norm now (a checkpoint's metadata) */
+    public function config(): array
+    {
+        return $this->hyperparameters() + ['clip_norm' => $this->clipNorm];
+    }
+
+    /** the Input of hyperparameter $name (Float64 0-d: the scalar arithmetic as PyTorch's Python floats) */
+    protected function h(string $name): Input
+    {
+        return $this->hyperInputs[$name] ??= new Input($this->prefix() . ".$name", DType::Float64, []);
+    }
+
+    /** a hyperparameter in the dtype of $like (its arithmetic done in Float64 before: pass an Expression of h()) */
+    protected static function as(Tensor|Expression $x, Tensor|Expression $like): Expression
+    {
+        return cast($x, $like->dtype);
+    }
+
+    /** the values of the step's inputs now: the step $t, the hyperparameters, the clipping norm */
+    public function inputs(int $t, int $accumulated = 1): array
+    {
+        $f = fn(float $x) => Buffer::fromString(pack('e', $x))->view(DType::Float64, []);
+        $in = [$this->prefix() . '.step' => Buffer::fromString(pack('g', (float)$t))->view(DType::Float32, []), $this->prefix() . '.accumulated' => $f((float)$accumulated)];
+        foreach ($this->hyperparameters() as $k => $v) $in[$this->prefix() . ".$k"] = $f($v);
+        $in[$this->prefix() . '.max_norm'] = $f($this->clipNorm ?? INF);
+        return $in;
+    }
+
+    /**
+     * the updates of $params from their gradients $grads: outputs per parameter "<name>" and "<slot>.<name>"
+     *
+     * @param array<string, Input> $params
+     * @param array<string, Expression> $grads
+     */
+    protected function updates(array $params, array $grads): array
+    {
+        $t = new Input($this->prefix() . '.step', DType::Float32, []);
+        if ($this->clipNorm !== null) {   /* clip_grad_norm_: each gradient's 2-norm (Float32 for narrower dtypes), the 2-norm of those, coef = min(1, max_norm / (norm + 1e-6)) */
+            $acc = DType::Float32;
+            foreach ($grads as $g) if ($g->dtype === DType::Float64) $acc = DType::Float64;
+            $sq = null;
+            foreach ($grads as $g) { $w = cast($g, $g->dtype === DType::Float64 ? DType::Float64 : DType::Float32); $s = cast(sqrt(sum($w * $w)), $acc); $sq = $sq === null ? $s * $s : $sq + $s * $s; }
+            $coef = minimum(cast($this->h('max_norm'), $acc) / (sqrt($sq) + 1e-6), 1.0);
+            foreach ($grads as $n => $g) $grads[$n] = $g * cast($coef, $g->dtype);
+        }
+        $out = [];
+        foreach ($params as $name => $p) {
+            $s = [];
+            foreach ($this->slots() as $k) if (($sh = $this->slotShape($k, $p->shape->toArray())) !== null) $s[$k] = new Input("$k.$name", $p->dtype, $sh);
+            $r = $this->update($p, $grads[$name], $s, $t);
+            $out[$name] = $r['p'];
+            foreach ($s as $k => $_) $out["$k.$name"] = $r[$k];
+        }
+        return $out;
+    }
+
+    /**
+     * The graph of one training step: "loss", then per parameter its new value "<name>" and state "<slot>.<name>" (bind them back: step()).
+     *
+     * @param array<string, Input> $params
+     */
+    public function graph(Expression $loss, array $params): Graph
+    {
+        return new Graph(['loss' => $loss] + $this->updates($params, grad($loss, $params)));
+    }
+
+    /**
+     * Gradient accumulation, the first graph: "loss" and "grad.<name>" = its input "grad.<name>" + this micro-batch's gradient (run it into the
+     * accumulators: stepAccumulated()).
+     */
+    public function gradients(Expression $loss, array $params): Graph
+    {
+        $out = ['loss' => $loss];
+        foreach (grad($loss, $params) as $name => $g) $out["grad.$name"] = new Input("grad.$name", $g->dtype, $g->shape->toArray()) + $g;
+        return new Graph($out);
+    }
+
+    /** Gradient accumulation, the second graph: the update from the accumulated gradients divided by their count ("<prefix>.accumulated") */
+    public function apply(array $params): Graph
+    {
+        $n = $this->h('accumulated');
+        $grads = [];
+        foreach ($params as $name => $p) $grads[$name] = new Input("grad.$name", $p->dtype, $p->shape->toArray()) / cast($n, $p->dtype);
+        return new Graph($this->updates($params, $grads));
+    }
+
+    /** zeros for the state of the parameters' values */
+    public function state(array $values): array
+    {
+        $s = [];
+        foreach ($values as $name => $v) foreach ($this->slots() as $k) if (($sh = $this->slotShape($k, $v->shape->toArray())) !== null) $s["$k.$name"] = self::zeros($v, $sh);
+        return $s;
+    }
+
+    protected static function zeros(Tensor $like, ?array $shape = null): Tensor
+    {
+        $shape ??= $like->shape->toArray();
+        return (new Buffer(max(1, (int)array_product($shape)) * $like->dtype->byteSize()))->view($like->dtype, $shape);
+    }
+
+    /**
+     * Runs step $t (1, 2, ...) of $graph (graph()): writes the new parameters into the tensors of $values and the new state into those of $state
+     * (computeInto: in place, so a backend may update them in their own memory), returns the loss (before the update).
+     */
+    public function step(Graph $graph, array $values, array $state, int $t, array $data): float
+    {
+        $loss = (new Buffer($graph->outputs['loss']->dtype->byteSize()))->view($graph->outputs['loss']->dtype, []);
+        $into = ['loss' => $loss];
+        foreach ($values as $name => $v) {
+            $into[$name] = $v;
+            foreach ($this->slots() as $k) if (isset($state["$k.$name"])) $into["$k.$name"] = $state["$k.$name"];
+        }
+        $graph->computeInto($into, $values + $state + $data + array_intersect_key($this->inputs($t), $graph->inputs));
+        return (float)$loss->value;
+    }
+
+    /**
+     * Step $t with gradient accumulation: the gradients of every micro-batch ($batches: a list of data arrays) added up (gradients()), then the update
+     * of their mean (apply()). Returns the mean of the micro-batches' losses.
+     */
+    public function stepAccumulated(Graph $gradients, Graph $apply, array $values, array $state, int $t, array $batches): float
+    {
+        $acc = [];
+        foreach ($values as $name => $v) $acc["grad.$name"] = self::zeros($v);
+        $l = 0.0;
+        foreach ($batches as $data) {
+            $loss = (new Buffer(8))->view($gradients->outputs['loss']->dtype, []);
+            $gradients->computeInto(['loss' => $loss] + $acc, $values + $acc + $data);
+            $l += (float)$loss->value;
+        }
+        $into = [];
+        foreach ($values as $name => $v) {
+            $into[$name] = $v;
+            foreach ($this->slots() as $k) if (isset($state["$k.$name"])) $into["$k.$name"] = $state["$k.$name"];
+        }
+        $apply->computeInto($into, $values + $state + $acc + array_intersect_key($this->inputs($t, count($batches)), $apply->inputs));
+        return $l / count($batches);
+    }
+}

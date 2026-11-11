@@ -13,7 +13,7 @@
     ],
     "authors": [
         {
-            "name": "Frode B\u00f8rli",
+            "name": "Frode Børli",
             "email": "frode@ennerd.com"
         }
     ],
@@ -34,7 +34,9 @@
             "src/quantized.php",
             "src/safetensors/functions.php",
             "src/tokenizers/functions.php",
-            "src/models/functions.php"
+            "src/models/functions.php",
+            "src/nn/functions.php",
+            "src/nn/init.php"
         ]
     }
 }

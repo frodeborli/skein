@@ -27,6 +27,8 @@ foreach ($gen->generate($tok->encode($prompt), 100, ['temperature' => 0.7, 'top_
 | `Skein\safetensors\` | `open()` (a `Weights` object: mapped read-only tensors, sharded index, metadata, single rows, converted copies), `load()` (a Graph with outputs and no inputs), `save()` |
 | `Skein\tokenizers\` | `load()`: byte-level BPE from `tokenizer.json` (regex Split, Digits, ByteLevel, NFC/NFD/NFKC/NFKD/Lowercase, added tokens, template post-processing); checked against Hugging Face `tokenizers` on 2 corpora |
 | `Skein\models\` | `llama()` (Llama, SmolLM2, Mistral, Qwen2/3 ...), `qwen3_5()` (hybrid gated delta-rule + gated GQA), `load($dir)` (dispatch on `model_type`), `Quantized` (compressed-tensors int4), `Generator` (state, `computeInto`, CUDA graphs, ping-pong state), `Sampler` |
+| `Skein\nn\` | layers as plain functions (PyTorch's layouts): `linear`, `embedding`, `dropout`, `conv1d`, `conv2d`, `mlp`, `transformer_block`; `Skein\nn\init\`: PyTorch's initialisation formulas (xavier, kaiming, nn.Linear's) from Philox numbers |
+| `Skein\train\` | `Parameters`, `Lora`, the optimizers `SGD`, `Adam`, `AdamW`, `Lion`, `Adafactor` (hyperparameters are run inputs; global-norm clipping; gradient accumulation), `Schedule`, `Rng` (Philox seed and offset as graph inputs), `Checkpoint` (save and resume as safetensors). Checked against PyTorch: tests/ToolkitTest.php |
 
 A model is a recipe: `$model->step($maxLen)` returns the Graph of **one token** with the key/value caches and recurrent states as inputs and their new values as outputs
 (`out.<state>`), plus `logits` and the greedy `next`. The shapes never change, so a backend compiles it once and can replay it (CUDA graphs).

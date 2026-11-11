@@ -66,15 +66,16 @@ t('train: Parameters + AdamW on llama-tiny, 10 steps: the loss falls; the parame
     check(count($pl) === 1 && $pl[0]['runs'] >= 11, 'one plan for every step (runs: a plan is shared by graphs of its structure): ' . json_encode(array_map(fn($p) => [$p['outputs'] === null, $p['runs']], $pl)));
 });
 
-t('train: the layers as a scan (CausalLM::$scanLayers): the same losses step by step as the layers unrolled, the parameters stacked either way', function () {
+t('train: the layers as a scan (CausalLM::$scanLayers), and with activation checkpointing ($checkpointLayers): the same losses step by step as the layers unrolled', function () {
     $dir = __DIR__ . '/data/llama-tiny';
     $tok = [5, 17, 3, 42, 8, 99, 1, 23];
     $data = ['tokens' => I($tok), 'targets' => I(array_slice($tok, 1))];
     $runs = [];
-    foreach ([false, true] as $scan) {
+    foreach ([false, true, 'checkpoint'] as $scan) {
         $P = new Parameters($dir);
         $m = load($dir, weights: $P);
-        $m->scanLayers = $scan;
+        $m->scanLayers = $scan === true;
+        $m->checkpointLayers = $scan === 'checkpoint';
         $loss = cross_entropy(Skein\slice($m->forward(8)->outputs['logits'], [[0, 7]]), new Input('targets', DType::Int64, [7]));
         $opt = new AdamW(1e-2);
         $g = $opt->graph($loss, $P->inputs)->withBackend('reference');
@@ -84,6 +85,7 @@ t('train: the layers as a scan (CausalLM::$scanLayers): the same losses step by 
         $runs[] = $l;
     }
     close($runs[1], $runs[0], 1e-6, 'losses');
+    close($runs[2], $runs[0], 1e-6, 'losses with activation checkpointing');
 });
 
 t('train: Lora on llama-tiny: B = 0 leaves the model as it is; trained adapters change it, and merged() into the weights gives the adapted logits', function () {

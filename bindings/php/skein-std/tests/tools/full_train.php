@@ -20,6 +20,7 @@ $ids = array_values(unpack('l*', file_get_contents("$out/tokens.bin", false, nul
 $P = new Parameters($dir);
 $m = Skein\models\load($dir, DType::Float32, weights: $P);
 $m->scanLayers = getenv('SKEIN_SCAN') === '1';   /* (SKEIN_SCAN=1: the layers as one loop: the development mode, with XLA's autotune cache) */
+$m->checkpointLayers = getenv('SKEIN_CHECKPOINT') === '1';   /* (SKEIN_CHECKPOINT=1: activation checkpointing) */
 $m->productDtype = DType::BFloat16;
 $loss = Skein\cross_entropy(Skein\slice($m->forward($T)->outputs['logits'], [[0, $T]]), new Input('targets', DType::Int64, [$T]), getenv('SKEIN_LOSS_REDUCTION') ?: 'mean');   /* (SKEIN_LOSS_REDUCTION=sum: a changed program, for the compile measurements) */
 $opt = new AdamW($cfg['lr'], 0.9, 0.999, 1e-8, 0.0);

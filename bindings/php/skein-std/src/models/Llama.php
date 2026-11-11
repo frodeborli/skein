@@ -146,11 +146,11 @@ class Llama extends CausalLM
             return $this->label($r + $this->label($this->mlp($n, $p . 'mlp.'), $l, 'mlp'), $l, 'out');
         };
         $stack = $train && $this->layers() > 1 && $this->denseLayers();
-        if ($stack && $this->scanLayers) {   // one loop over the stacked layers (the body: layer "*")
+        if ($stack && ($this->scanLayers || $this->checkpointLayers)) {   // one loop over the stacked layers (the body: layer "*")
             [$c] = scan(function (array $c, callable $row) use ($layer) {
                 $this->row = \Closure::fromCallable($row);
                 try { return [['x' => $layer($c['x'], 'layers.*.', -1)], []]; } finally { $this->row = null; }
-            }, ['x' => $x], $this->layers());
+            }, ['x' => $x], $this->layers(), false, $this->checkpointLayers);
             $x = $c['x'];
         } elseif ($stack && $this->weights instanceof \Skein\train\Parameters) {   // trained weights stacked (one AdamW update per kind of weight), each layer its row
             for ($l = 0; $l < $this->layers(); $l++) {

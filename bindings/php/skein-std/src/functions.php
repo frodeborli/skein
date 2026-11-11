@@ -173,9 +173,10 @@ function cache_set_chunk(Tensor|Expression $cache, Tensor|Expression $new, Tenso
  * A loop over the leading axis of stacked tensors, as one operation (JAX's lax.scan): $body(array $carry, callable $row) returns
  * [array $nextCarry, array $values]; $row($stacked) gives the iteration's row of a [$length, ...] tensor (the stacked weights of a layer).
  * Returns [array $finalCarry, array $stackedValues] (each value [$length, ...], row i from iteration i). The meaning is the unrolled loop;
- * the pjrt backend runs one stablehlo.while, so the body compiles once. grad() of it is a reverse scan.
+ * the pjrt backend runs one stablehlo.while, so the body compiles once. grad() of it is a reverse scan; $checkpoint: activation checkpointing
+ * (grad() keeps only the carries of each iteration and computes the rest again).
  */
-function scan(callable $body, array $init, int $length, bool $reverse = false): array
+function scan(callable $body, array $init, int $length, bool $reverse = false, bool $checkpoint = false): array
 {
     static $serial = 0;
     $id = $serial++;
@@ -194,7 +195,35 @@ function scan(callable $body, array $init, int $length, bool $reverse = false): 
     };
     [$next, $values] = $body($carry, $row);
     if (array_keys($next) !== array_keys($carry)) throw new \ValueError('scan(): the body must return the carries under the keys of $init');
-    $r = scan_loop([...array_values($next), ...array_values($values)], array_values($carry), array_values($rows), array_values($init), array_values($xs), $length, $reverse);
+    $r = scan_loop([...array_values($next), ...array_values($values)], array_values($carry), array_values($rows), array_values($init), array_values($xs), $length, $reverse, $checkpoint);
     return [array_combine(array_keys($carry), array_slice($r, 0, count($carry))), $values ? array_combine(array_keys($values), array_slice($r, count($carry))) : []];
 }
 
+
+/**
+ * Uniform random numbers in [$lo, $hi) of $shape from Philox bits (Skein\philox: $seed, the counter $offset in blocks of 4 words): the top 24 bits of
+ * each word over 2^24 (Float32's resolution), then scaled. Uses random_blocks($shape) counter blocks from $offset.
+ */
+function random_uniform(Tensor|Expression|int $seed, Tensor|Expression|int $offset, array $shape, float $lo = 0.0, float $hi = 1.0, DType $dtype = DType::Float32): Expression
+{
+    $u = cast(bitwise_right_shift(philox($seed, $offset, $shape), cast(8, DType::UInt32)), DType::Float32) * (1.0 / 16777216.0);
+    $u = $lo == 0.0 && $hi == 1.0 ? $u : $u * ($hi - $lo) + $lo;
+    return cast($u, $dtype);
+}
+
+/** normal random numbers (Box-Muller over two uniforms per value: sqrt(-2 ln(1 - u1)) cos(2 pi u2)); uses random_blocks($shape, 2) blocks */
+function random_normal(Tensor|Expression|int $seed, Tensor|Expression|int $offset, array $shape, float $mean = 0.0, float $std = 1.0, DType $dtype = DType::Float32): Expression
+{
+    $n = (int)array_product($shape);
+    $u = random_uniform($seed, $offset, [2, $n]);
+    $u1 = reshape(slice($u, [[0, 1]]), $shape);
+    $u2 = reshape(slice($u, [[1, 2]]), $shape);
+    $z = sqrt(-2.0 * log(1.0 - $u1)) * cos($u2 * (2.0 * M_PI));
+    return cast($std == 1.0 && $mean == 0.0 ? $z : $z * $std + $mean, $dtype);
+}
+
+/** the counter blocks (4 words each) that $values values per element of $shape take from the offset */
+function random_blocks(array $shape, int $values = 1): int
+{
+    return intdiv((int)array_product($shape) * $values + 3, 4);
+}

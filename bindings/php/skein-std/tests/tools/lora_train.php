@@ -21,7 +21,8 @@ $ids = array_values(unpack('l*', file_get_contents("$out/tokens.bin", false, nul
 $dt = ($cfg['dtype'] ?? 'float32') === 'bfloat16' ? DType::BFloat16 : DType::Float32;   // the dtype of torch.json's run: Float32, or a BFloat16 base (the adapters Float32)
 $m = Skein\models\load($dir, $dt);
 $m->scanLayers = getenv('SKEIN_SCAN') === '1';   /* (SKEIN_SCAN=1: the layers as one loop: the development mode, with XLA's autotune cache) */
-$lora = new Lora($m->weights, explode(',', $cfg['targets']), $cfg['rank'], (float)$cfg['alpha'], stack: $m->scanLayers);   /* (a scan: the layers' adapters stacked) */
+$m->checkpointLayers = getenv('SKEIN_CHECKPOINT') === '1';   /* (SKEIN_CHECKPOINT=1: activation checkpointing) */
+$lora = new Lora($m->weights, explode(',', $cfg['targets']), $cfg['rank'], (float)$cfg['alpha'], stack: $m->scanLayers || $m->checkpointLayers);   /* (a scan: the layers' adapters stacked) */
 $lora->fromPeft("$out/init/adapter_model.safetensors");
 $m->adapter = $lora;
 $loss = Skein\cross_entropy(Skein\slice($m->forward($T)->outputs['logits'], [[0, $T]]), new Input('targets', DType::Int64, [$T]), getenv('SKEIN_LOSS_REDUCTION') ?: 'mean');   /* (SKEIN_LOSS_REDUCTION=sum: a changed program, for the compile measurements) */
