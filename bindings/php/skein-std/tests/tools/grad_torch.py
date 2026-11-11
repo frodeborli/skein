@@ -188,6 +188,16 @@ for name in ['llama-tiny', 'qwen3_5-tiny']:
             tc = []
             for s in range(50):
                 opt.zero_grad(); l = ce(m, tokens); l.backward(); opt.step(); tc.append(l.item())
+            m2 = model(name, torch.float32)   # (PyTorch's own mixed precision: the same steps under bfloat16 autocast, the deviation the matmul precisions are measured against)
+            opt2 = torch.optim.AdamW(m2.parameters(), lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01)
+            ta = []
+            for s in range(50):
+                opt2.zero_grad()
+                with torch.autocast('cpu', dtype=torch.bfloat16):
+                    l = ce(m2, tokens)
+                l.backward(); opt2.step(); ta.append(l.item())
+            da = [abs(x - y) for x, y in zip(ta, tc)]
+            print(f'  PyTorch bfloat16 autocast vs Float32: max |difference| {max(da):.2e}, max relative {max(x / y for x, y in zip(da, tc)):.2e}')
             d = [abs(x - y) for x, y in zip(curve, tc)]
             print(f'  {b:16s} 50 AdamW steps: loss {curve[0]:.5f} -> {curve[-1]:.5f}, PyTorch {tc[0]:.5f} -> {tc[-1]:.5f}; max |difference| {max(d):.2e} (step {d.index(max(d)) + 1}), '
                   f'max relative {max(x / y for x, y in zip(d, tc)):.2e}')

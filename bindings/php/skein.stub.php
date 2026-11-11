@@ -291,10 +291,10 @@ function prod(\Buffers\Tensor|Expression|int|float|bool $x, int|array|null $axis
 /**
  * The matrix product (NumPy's matmul: batch axes broadcast, vectors as one row or column). $precision: of a Float32 x Float32 product, PyTorch's
  * levels: 'highest' (Float32), 'high' (TF32 or BFloat16x3: at least TF32's accuracy), 'medium' (BFloat16 inputs, Float32 accumulation); null: the
- * graph's (withBackend option matmul_precision), the context's (set_matmul_precision()), else the default ('high'). The tolerances: op_schema('matmul').
+ * graph's (withBackend option matmul_precision), the context's (set_matmul_precision()), else the default ('medium'). The tolerances: op_schema('matmul').
  */
 function matmul(\Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b, ?string $precision = null): Expression {}
-/** The precision of Float32 products for this request's graphs ('medium', 'high', 'highest'; null: the default, 'high'); see matmul() */
+/** The precision of Float32 products for this request's graphs ('medium', 'high', 'highest'; null: the default, 'medium'); see matmul() */
 function set_matmul_precision(?string $precision): void {}
 function take(\Buffers\Tensor|Expression|int|float|bool $x, \Buffers\Tensor|Expression|int|float|bool $indices, int $axis = 0): Expression {}
 function full(array $shape, int|float|bool $value, ?\Buffers\DType $dtype = null): Expression {}

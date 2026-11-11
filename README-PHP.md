@@ -55,11 +55,12 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
 - pjrt, onnxruntime and iree run asynchronously; `Skein\data\Prefetch` uses this to make the next batch during a training step.
 
 **Matmul precision**
-Float32 products are fast by default: precision `'high'` (TF32-class on GPUs, as `torch.set_float32_matmul_precision('high')`). Opt in to
-`'highest'` (true Float32) for one product (`matmul($a, $b, 'highest')`), a graph (`withBackend('pjrt', ['matmul_precision' => 'highest'])`)
-or everything (`Skein\set_matmul_precision('highest')`); `'medium'` (BFloat16 inputs, Float32 accumulation) is the fastest. Each level has its
-tolerance in `op_schema('matmul')`, and a backend runs a product only at a level it meets: ggml's GPUs decline `'highest'`, ggml-cpu and the
-reference are always Float32. Other dtypes are not affected.
+Float32 products are fast by default: precision `'medium'` (BFloat16 inputs, Float32 accumulation, as `torch.set_float32_matmul_precision('medium')`;
+on the measured training runs within PyTorch's own bfloat16-autocast deviation). Opt in to `'high'` (TF32-class) or `'highest'` (true Float32) for
+one product (`matmul($a, $b, 'highest')`), a graph (`withBackend('pjrt', ['matmul_precision' => 'highest'])`) or everything
+(`Skein\set_matmul_precision('highest')`). Each level has its tolerance in `op_schema('matmul')`, and a backend runs a product only at a level it
+meets (an implementation of a higher level serves a lower one): ggml's GPUs decline `'highest'`, ggml-cpu and the reference are always Float32.
+Other dtypes are not affected.
 
 ### Primitives
 

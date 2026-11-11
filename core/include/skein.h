@@ -282,7 +282,7 @@ typedef enum sk_attr_kind {
  * contract (op_schema) is stated at HIGHEST; at a lower level the tolerance of its Float32 products adds to it (gated_delta_rule's or matmul_nbits'
  * Float32 results at HIGH: 1e-4 .. 1e-3 of the largest on XLA). */
 typedef enum sk_precision { SK_PRECISION_DEFAULT = 0, SK_PRECISION_MEDIUM = 1, SK_PRECISION_HIGH = 2, SK_PRECISION_HIGHEST = 3 } sk_precision;
-#define SK_MATMUL_PRECISION_DEFAULT SK_PRECISION_HIGH   /* the one place the default is chosen */
+#define SK_MATMUL_PRECISION_DEFAULT SK_PRECISION_MEDIUM   /* the one place the default is chosen (round 27: measured within PyTorch's bfloat16-autocast deviation) */
 SK_API const char *sk_precision_name(sk_precision p);           /* "medium", "high", "highest"; "default" for 0 */
 SK_API sk_status sk_precision_parse(const char *name, sk_precision *out);   /* the inverse (also "default") */
 

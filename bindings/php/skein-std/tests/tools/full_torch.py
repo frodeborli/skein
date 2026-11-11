@@ -10,6 +10,7 @@ ap.add_argument('model'); ap.add_argument('text'); ap.add_argument('out')
 ap.add_argument('--steps', type=int, default=200); ap.add_argument('--seq', type=int, default=512); ap.add_argument('--lr', type=float, default=1e-4)
 ap.add_argument('--tag', default='')
 ap.add_argument('--compile', default='', help="torch.compile the model: 'default', 'max-autotune' (TORCHINDUCTOR_CACHE_DIR: its caches)")
+ap.add_argument('--fp32', action='store_true', help='no autocast: Float32 throughout (the baseline of the mixed-precision deviation)')
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 torch.backends.cuda.matmul.allow_tf32 = False
@@ -30,7 +31,7 @@ for s in range(a.steps):
     if s == 10:
         torch.cuda.synchronize(); t0 = time.perf_counter()
     x = data[s * a.seq: s * a.seq + a.seq + 1]
-    with torch.autocast('cuda', dtype=torch.bfloat16):
+    with torch.autocast('cuda', dtype=torch.bfloat16, enabled=not a.fp32):
         logits = fwd(input_ids=x[None, :-1], use_cache=False).logits[0]
     loss = F.cross_entropy(logits.float(), x[1:])
     opt.zero_grad(set_to_none=True)
