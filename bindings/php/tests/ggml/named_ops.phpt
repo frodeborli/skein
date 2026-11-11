@@ -12,7 +12,7 @@ foreach (Skein\backends()['ggml'] as $d) $targets[$d] = ['ggml', ['device' => $d
 $known = [];
 foreach ($targets as $label => $_) foreach (['Float32', 'Float16'] as $n) array_push($known, "attention $n@$label", "gated_delta_rule $n T=1 dv=8@$label", "gated_delta_rule $n T=5 dv=8@$label");
 /* ggml-cuda's flash attention has no kernel for heads of 16 features (the models' 64 .. 256 it has) */
-foreach ($targets as $label => $_) if (str_starts_with($label, 'ggml-cuda')) foreach (['Float32', 'Float16'] as $n) foreach (['T=1', 'T=3', 'T=1 window=3', 'T=3 window=3', 'T=3 window=1'] as $c) $known[] = "attention_kv $n $c@$label";
+foreach ($targets as $label => $_) if (str_starts_with($label, 'ggml-cuda')) foreach (['Float32', 'Float16'] as $n) foreach (['T=1', 'T=3', 'T=1 window=3', 'T=3 window=3', 'T=3 window=1', 'T=1 positions', 'T=3 positions'] as $c) $known[] = "attention_kv $n $c@$label";
 named_ops_check($targets, $known);
 ?>
 --EXPECTF--

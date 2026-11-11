@@ -753,6 +753,7 @@ bool ow_claims(const sk_program *p, uint32_t i, bool cuda_kernels, char *why, si
 	case SKOP_ATTENTION_KV: {
 		const sk_step *qs = &p->steps[s->operands[0]], *cs = &p->steps[s->operands[3]];
 		if (qs->ndim != 3 || qs->dims[0] < 1 || qs->dims[1] < 1 || cs->ndim != 4 || cs->dims[2] < 1) NOC("attention_kv: GroupQueryAttention needs static shapes");
+		if (ow_attr_int(s, "cache_layout", 0) != 0) NOC("attention_kv: GroupQueryAttention keeps its caches by heads (BNSH), not by positions");
 		if (qs->dtype != SK_FLOAT16 && qs->dtype != SK_FLOAT32 && qs->dtype != SK_BFLOAT16) NOC("attention_kv in %s (GroupQueryAttention takes Float16, BFloat16 or Float32)", ow_dt_name(qs->dtype));
 		if (p->steps[s->operands[1]].dtype != qs->dtype || cs->dtype != qs->dtype || p->steps[s->operands[4]].dtype != qs->dtype) NOC("attention_kv: q, k, v and the caches of one dtype");
 		return true;

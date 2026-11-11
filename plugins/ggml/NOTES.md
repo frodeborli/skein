@@ -401,3 +401,27 @@ Gemma 3 on CUDA at token 0 and Qwen3 with llama.cpp numerics on Vulkan at token 
 
 ORT (round 17, A3): RotaryEmbedding is not claimed. In an nsys profile of Qwen3.5 0.8B on onnxruntime CUDA the rope's decomposition (sin/cos,
 concat, elementwise) is 1-3 % of the kernel time, and the operator wants cos/sin caches by position_ids (a maximum position to size them).
+
+## Round 18 (A2): attention_kv's cache by positions; graph_optimize kept; the "duplicate rope" explained
+
+- **cache_layout** (attention_kv): 0 "heads" [B, Hk, MAX, D] (the default) or 1 "positions" [B, MAX, Hk, D], a position's keys of all heads together as
+  llama.cpp keeps them; a layout of the state, the same meaning (the decomposition writes the slice along axis 1 and attends over a permutation).
+  GGUF models use positions. The ggml plugin makes such a cache a leaf of rows [D * Hk, MAX] (set_rows' destination as a leaf, as llama.cpp's: with
+  a reshape in between ggml-vulkan sees the cache as a source of the fused nodes overlapping their result and does not fuse), the new keys as a flat
+  view of the rope that made them, and expands the set_rows at once. ONNX Runtime refuses it (GroupQueryAttention is BNSH): the decomposition.
+- **graph_optimize** (ggml-backend-impl.h of the pinned tree; a static_assert makes its absence a compile error; ggml/fusion_order.phpt checks the
+  fusions it must keep on Vulkan): it does more than keep fusions together: it groups independent nodes so ggml-vulkan needs fewer barriers.
+  Without it Llama 3.2 1B ran 321 tok/s, with it 354, although it then separates Llama's (normless) key rope from its view and set_rows (16
+  dispatches more; pulling them back together after it cost more than it saved: 337). Models with a key norm keep the 5-node fusion.
+- **The Gemma "duplicate rope"** (round 17): not a duplicate. The plugin's graph had 52 ROPE nodes and no node twice after graph_optimize.
+  ggml-vulkan disables a fusion it has matched when the fused result overlaps a source outside the group (here: set_rows' destination given as a
+  reshape node, and ggml-alloc's reuse once same-shape reshapes were dropped) and then runs the nodes one by one, but its perf logger keeps the
+  fused name for the first of them: the log showed the fusion and the separate MUL and ROPE both. Candidate upstream fix (draft): clear
+  fusion_string when need_disable is set.
+
+| model | Vulkan dispatches (llama.cpp) | CUDA kernels (llama.cpp) | ggml-vulkan exact (llama.cpp Vulkan) | ggml-cuda llama.cpp numerics (llama.cpp CUDA) |
+|---|---|---|---|---|
+| Llama 3.2 1B Q8_0 | 272 (229) | 353 -> 337 (310) | 341-357 (391) | 406-415 -> 438 (461) |
+| Qwen3 1.7B Q8_0 | 452 -> 424 (397) | 649 -> 621 (594) | 244-251 (273) | 276-281 (304) |
+| Gemma 3 1B Q8_0 | 527 -> 501 (499) | 658 -> 632 (657) | 238-268 (284) | 327-329 (348) |
+| Qwen3-30B-A3B Q4_K_M | 898 -> 848 (821) | 1,329 -> 1,281 (1,254) | 144 -> 152 (152) | 184-185 (207) |

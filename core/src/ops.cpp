@@ -39,7 +39,7 @@ const NOp &nop(int op)
 		{ "rope", 2, 3, 1, { { "theta", SK_ATTR_FLOAT, 0, true }, { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false }, { "attn_factor", SK_ATTR_FLOAT, 1.0, false } } },
 		{ "rope_tables", 3, 3, 1, { { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false } } },
 		{ "attention", 3, 4, 1, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "window", SK_ATTR_INT, 0, false } } },
-		{ "attention_kv", 6, 6, 3, { { "heads", SK_ATTR_INT, 0, true }, { "kv_heads", SK_ATTR_INT, 0, true }, { "scale", SK_ATTR_FLOAT, AUTO, false }, { "window", SK_ATTR_INT, 0, false } } },
+		{ "attention_kv", 6, 6, 3, { { "heads", SK_ATTR_INT, 0, true }, { "kv_heads", SK_ATTR_INT, 0, true }, { "scale", SK_ATTR_FLOAT, AUTO, false }, { "window", SK_ATTR_INT, 0, false }, { "cache_layout", SK_ATTR_INT, 0, false } } },
 		{ "gated_delta_rule", 6, 6, 2, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "l2", SK_ATTR_BOOL, 1, false } } },
 		{ "causal_conv1d", 3, 3, 2, { { "silu", SK_ATTR_BOOL, 0, false } } },
 		{ "matmul_nbits", 3, 4, 1, { { "N", SK_ATTR_INT, 0, true }, { "K", SK_ATTR_INT, 0, true }, { "bits", SK_ATTR_INT, 4, false }, { "block_size", SK_ATTR_INT, 32, false } } },
@@ -165,6 +165,7 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		if (h < 1 || hk < 1 || h % hk) { fail(SK_E_VALUE, "attention_kv(): heads %" PRId64 " must be a positive multiple of kv_heads %" PRId64, h, hk); return false; }
 		if (hd >= 0 && hd % h) { fail(SK_E_VALUE, "attention_kv(): the last dimension of q (%" PRId64 ") is not a multiple of %" PRId64 " heads", hd, h); return false; }
 		if (attr_i(at, "window") < 0) { fail(SK_E_VALUE, "attention_kv(): window %" PRId64 " is negative (0: no window)", attr_i(at, "window")); return false; }
+		if (attr_i(at, "cache_layout") != 0 && attr_i(at, "cache_layout") != 1) { fail(SK_E_VALUE, "attention_kv(): cache_layout 0 (heads: [B, Hk, MAX, D]) or 1 (positions: [B, MAX, Hk, D])"); return false; }
 		if (std::isnan(attr_f(at, "scale")) && hd > 0) set_f(at, "scale", 1.0 / std::sqrt((double)(hd / h)));
 		outs.push_back(x->t);
 		outs.push_back(in[3]->t);
@@ -408,18 +409,27 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		const Ref &q = o[0], &k = o[1], &v = o[2], &kc = o[3], &vc = o[4], &pos = o[5];
 		Items qd = b.dims(q), cd = b.dims(kc);
 		int64_t h = attr_i(at, "heads"), hk = attr_i(at, "kv_heads"), d = b.known(qd[2], "the feature dimension of q") / h;
-		Item bb = qd[0], t = qd[1], mx = cd[2];
+		bool bypos = attr_i(at, "cache_layout") == 1;   /* positions: the caches [B, MAX, Hk, D], a position's keys of all heads together (llama.cpp's) */
+		Item bb = qd[0], t = qd[1], mx = bypos ? cd[1] : cd[2];
 		Ref q4 = b.permute_dims(b.reshape(q, { bb, t, h, d }), { 0, 2, 1, 3 });
-		Ref k4 = b.permute_dims(b.reshape(k, { bb, t, hk, d }), { 0, 2, 1, 3 });
-		Ref v4 = b.permute_dims(b.reshape(v, { bb, t, hk, d }), { 0, 2, 1, 3 });
 		Ref p = b.reshape(pos, {});
-		Ref kc2 = b.update_slice(kc, k4, { 0, 0, Item(p), 0 });
-		Ref vc2 = b.update_slice(vc, v4, { 0, 0, Item(p), 0 });
+		Ref kc2, vc2, kh, vh;
+		if (bypos) {
+			kc2 = b.update_slice(kc, b.reshape(k, { bb, t, hk, d }), { 0, Item(p), 0, 0 });
+			vc2 = b.update_slice(vc, b.reshape(v, { bb, t, hk, d }), { 0, Item(p), 0, 0 });
+			kh = b.permute_dims(kc2, { 0, 2, 1, 3 });
+			vh = b.permute_dims(vc2, { 0, 2, 1, 3 });
+		} else {
+			Ref k4 = b.permute_dims(b.reshape(k, { bb, t, hk, d }), { 0, 2, 1, 3 });
+			Ref v4 = b.permute_dims(b.reshape(v, { bb, t, hk, d }), { 0, 2, 1, 3 });
+			kh = kc2 = b.update_slice(kc, k4, { 0, 0, Item(p), 0 });
+			vh = vc2 = b.update_slice(vc, v4, { 0, 0, Item(p), 0 });
+		}
 		Ref qp = b.add(b.reshape(pos, { 1, 1 }), b.iota(2, 0, t)), km = b.iota(2, 1, mx);
 		Ref mask = b.less(km, b.add(qp, 1));   /* [T, MAX]: key m is visible to the token at p + i when m <= p + i */
 		if (int64_t w = attr_i(at, "window")) mask = b.bin("bitwise_and", mask, b.less(b.sub(qp, w), km));   /* and p + i - m < window */
 		std::vector<sk_attr> sa{ Builder::a_float("scale", attr_f(at, "scale")) };
-		Ref a = b.apply("attention", { q4, kc2, vc2, mask }, sa);
+		Ref a = b.apply("attention", { q4, kh, vh, mask }, sa);
 		return { b.reshape(b.permute_dims(a, { 0, 2, 1, 3 }), { bb, t, Item(h * d) }), kc2, vc2 };
 	}
 	case SKOP_GATED_DELTA_RULE: {

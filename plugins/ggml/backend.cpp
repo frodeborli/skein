@@ -20,7 +20,7 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
-#include "ggml-backend-impl.h"   /* (graph_optimize: GGML_SRC_DIR) */
+#include "ggml-backend-impl.h"   /* (graph_optimize: ggml/src of the pinned tree) */
 
 #include <chrono>
 #include <thread>
@@ -467,6 +467,7 @@ struct Tr {
 	bool moe_router(uint32_t i);
 	ggml_cgraph *gf = nullptr;            /* the plan's graph: some patterns expand their nodes early, in the order ggml's fusions want */
 	std::map<int32_t, Val> pre;           /* steps a pattern has made already */
+	std::set<ggml_tensor *> early;        /* nodes expanded into the graph during the translation (their readers may follow them at once) */
 	std::map<std::pair<ggml_tensor *, int64_t>, ggml_tensor *> expert_act;   /* the experts' products' activation, per source */
 	bool step(uint32_t i);
 	bool named(uint32_t i, const sk_step &s);
@@ -590,11 +591,18 @@ bool Tr::step(uint32_t i)
 		if (!ne_of(s, ne)) return false;
 		ggml_type t = gtype(s.dtype);
 		if (t == GGML_TYPE_COUNT || (!is_floatish(s.dtype) && s.dtype != SK_INT64 && s.dtype != SK_INT32)) return no("an input of dtype %d", s.dtype);
-		ggml_tensor *leaf = ggml_new_tensor_4d(in, t, ne[0], ne[1], ne[2], ne[3]);
+		/* a cache that attention_kv keeps by positions ([1, MAX, Hk, D]): a leaf of rows [D * Hk, MAX], the shape set_rows writes into, as llama.cpp's cache
+		 * is (with a reshape in between, ggml-vulkan's fused rope + set_rows sees the cache as a source of its own and does not fuse); the same bytes */
+		bool rows2d = false;
+		for (uint32_t j = i + 1; j < p->nsteps && !rows2d; j++) {
+			const sk_step &q = p->steps[j];
+			if (q.kind == SK_STEP_OP && q.op == SKOP_ATTENTION_KV && (q.operands[3] == (int32_t)i || q.operands[4] == (int32_t)i) && attr_i(q, "cache_layout", 0) == 1 && s.ndim == 4 && s.dims[0] == 1) rows2d = true;
+		}
+		ggml_tensor *leaf = rows2d ? ggml_new_tensor_2d(in, t, ne[0] * ne[1], ne[2]) : ggml_new_tensor_4d(in, t, ne[0], ne[1], ne[2], ne[3]);
 		ggml_set_input(leaf);
 		InSpec is; is.step = (int32_t)i; is.index = s.index; is.leaf = leaf; is.dt = s.dtype;
 		pl->ins.push_back(is);
-		v[i] = { leaf, s.dtype == SK_INT64 ? SK_INT32 : s.dtype };
+		v[i] = { rows2d ? ggml_reshape_4d(g, leaf, ne[0], ne[1], ne[2], ne[3]) : leaf, s.dtype == SK_INT64 ? SK_INT32 : s.dtype };
 		return true;
 	}
 	if (s.kind == SK_STEP_PARAM) {
@@ -715,9 +723,14 @@ bool Tr::step(uint32_t i)
 			if (!e || !w_ || e->op != GGML_OP_RESHAPE || e->src[0]->op != GGML_OP_MUL_MAT_ID || e->src[0]->type != GGML_TYPE_F32 || w_->type != GGML_TYPE_F32) continue;
 			ggml_tensor *mm = e->src[0];
 			if (ggml_nelements(w_) != mm->ne[1] || mm->ne[2] != 1 || dt != SK_FLOAT32) continue;
-			ggml_tensor *w3 = w_->op == GGML_OP_RESHAPE && ggml_nelements(w_->src[0]) == ggml_nelements(w_) && ggml_is_contiguous(w_->src[0]) ? w_->src[0] : w_;
-			w3 = ggml_reshape_3d(g, cont(w3), 1, mm->ne[1], 1);
+			/* the weights as a [1, k] tensor already in the graph where the chain of reshapes has one (the router's), else a reshape (a node between the
+			 * product and the mul: no fusion) */
+			ggml_tensor *w3 = nullptr;
+			for (ggml_tensor *c = w_; c; c = c->op == GGML_OP_RESHAPE ? c->src[0] : nullptr)
+				if (c->ne[0] == 1 && c->ne[1] == mm->ne[1] && c->ne[2] == 1 && c->ne[3] == 1 && ggml_is_contiguous(c)) w3 = c;
+			if (!w3) w3 = ggml_reshape_3d(g, cont(w_), 1, mm->ne[1], 1);
 			ggml_tensor *m = ggml_mul(g, mm, w3);
+			if (gf) ggml_build_forward_expand(gf, m);   /* (right after the product: ggml fuses them, MUL_MAT_ID_MUL) */
 			r = shaped(m, ne);
 			break;
 		}
@@ -748,6 +761,10 @@ bool Tr::step(uint32_t i)
 		/* integers (positions, token ids) in Float32: exact below 2^24 in magnitude; ggml has no integer arithmetic on the GPUs */
 		if (!is_floatish(dt) && s.op == SKOP_DIV) return no("integer division");
 		r = as_dt(binop(s.op, O(0).t, O(1).t, ne, dt), dt);
+		if (gf && s.op == SKOP_ADD && r->op == GGML_OP_ADD && (early.count(O(0).t) || early.count(O(1).t))) {   /* (an add of an early sum: right after it, ggml adds them in one kernel) */
+			ggml_build_forward_expand(gf, r);
+			early.insert(r);
+		}
 		break;
 	case SKOP_ARANGE: {   /* start + i * step, integers only (in Float32, exact below 2^24) */
 		if (s.iv[3]) return no("a floating-point arange");
@@ -787,6 +804,7 @@ bool Tr::step(uint32_t i)
 				for (int64_t k = 0; k < m->ne[1]; k++) { rows.push_back(ggml_view_2d(g, m, m->ne[0], 1, m->nb[2], (size_t)k * m->nb[1])); ggml_build_forward_expand(gf, rows.back()); }
 				ggml_tensor *acc = rows[0];
 				for (size_t k = 1; k < rows.size(); k++) { acc = ggml_add(g, acc, rows[k]); ggml_build_forward_expand(gf, acc); }
+				early.insert(acc);
 				bool same = acc->ne[0] == ne[0] && acc->ne[1] == ne[1] && acc->ne[2] == ne[2] && acc->ne[3] == ne[3];
 				r = as_dt(same ? acc : shaped(acc, ne), dt);   /* (no reshape node when none is needed: the residual add that follows joins the adds) */
 				break;
@@ -1199,8 +1217,10 @@ bool Tr::named(uint32_t i, const sk_step &s)
 	}
 	case SKOP_ATTENTION_KV: {
 		const sk_step &qs = st(0), &cs = st(3);
-		int64_t B = qs.dims[0], T = qs.dims[1], H = attr_i(s, "heads", 1), Hk = attr_i(s, "kv_heads", 1), D = qs.dims[2] / H, MAX = cs.dims[2];
+		bool bypos = attr_i(s, "cache_layout", 0) == 1;   /* positions: the caches [B, MAX, Hk, D] (ggml [D, Hk, MAX, B]), a position's row of all heads */
+		int64_t B = qs.dims[0], T = qs.dims[1], H = attr_i(s, "heads", 1), Hk = attr_i(s, "kv_heads", 1), D = qs.dims[2] / H, MAX = bypos ? cs.dims[1] : cs.dims[2];
 		int dt = qs.dtype;
+		if (bypos && B != 1) return no("attention_kv: the positions cache layout for one sequence");
 		/* the new keys and values written at rows pos .. pos + T - 1 of the caches (the cache leaves are bound to the output memory) */
 		/* (one rows tensor and one mask per position and shape: every layer of the plan shares them, one upload each per run) */
 		int64_t window = attr_i(s, "window", 0);
@@ -1221,18 +1241,42 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				&& st(j + 2).dtype == SK_FLOAT16 && v[c.operands[0]].t && v[c.operands[0]].t->type == GGML_TYPE_F32) return v[c.operands[0]].t;
 			return O(j).t;
 		};
-		ggml_tensor *k4 = ggml_reshape_4d(g, cont(kv(1)), D, Hk, T, B), *v4 = ggml_reshape_4d(g, cont(kv(2)), D, Hk, T, B);
-		k4 = ggml_permute(g, k4, 0, 2, 1, 3);   /* [D, T, Hk, B]: set_rows reads it through its strides */
-		v4 = ggml_permute(g, v4, 0, 2, 1, 3);
 		auto rows_src = [&](ggml_tensor *x, ggml_tensor *cache) { return x->type == cache->type || x->type == GGML_TYPE_F32 ? x : f32(x); };   /* (Float16 into a Float16 cache as it is: the same values) */
-		ggml_tensor *kc = runs(ggml_set_rows(g, O(3).t, rows_src(k4, O(3).t), rows)), *vc = runs(ggml_set_rows(g, O(4).t, rows_src(v4, O(4).t), rows));
-		if (!kc) kc = ggml_set_rows(g, O(3).t, f32(k4), rows);
-		if (!vc) vc = ggml_set_rows(g, O(4).t, f32(v4), rows);
+		ggml_tensor *kc, *vc, *kf = nullptr, *vf = nullptr;   /* (kf, vf: the caches as flash attention reads them, [D, MAX, Hk, B]) */
+		if (bypos) {   /* rows of D * Hk: the new keys as a flat view of the rope that made them (ggml fuses rope, view and set_rows: ROPE_VIEW_SET_ROWS) */
+			auto flat = [&](ggml_tensor *x) -> ggml_tensor * {
+				ggml_tensor *r = x;
+				while (r->op == GGML_OP_RESHAPE || r->op == GGML_OP_VIEW || r->op == GGML_OP_PERMUTE) r = r->src[0];
+				if (ggml_is_contiguous(x) && r->op == GGML_OP_ROPE && ggml_is_contiguous(r) && r->ne[0] == D && r->ne[1] == Hk && r->ne[2] == T && ggml_nbytes(r) == ggml_nbytes(x) && !x->view_offs)
+					return ggml_view_2d(g, r, D * Hk, T, r->nb[2], 0);
+				return ggml_reshape_2d(g, cont(x), D * Hk, T);
+			};
+			ggml_tensor *k2 = flat(kv(1)), *v2 = flat(kv(2));
+			auto rows_of = [&](ggml_tensor *c) { return c->op == GGML_OP_RESHAPE && c->src[0]->op == GGML_OP_NONE && ggml_n_dims(c->src[0]) == 2 ? c->src[0] : ggml_reshape_2d(g, c, D * Hk, MAX); };
+			ggml_tensor *kd = rows_of(O(3).t), *vd = rows_of(O(4).t);
+			kc = runs(ggml_set_rows(g, kd, rows_src(k2, kd), rows));
+			if (!kc) kc = ggml_set_rows(g, kd, f32(k2), rows);
+			if (gf) ggml_build_forward_expand(gf, kc);   /* (now: the rope, its view and this set_rows next to each other, as ggml fuses them) */
+			vc = runs(ggml_set_rows(g, vd, rows_src(v2, vd), rows));
+			if (!vc) vc = ggml_set_rows(g, vd, f32(v2), rows);
+			kc = ggml_reshape_4d(g, kc, D, Hk, MAX, B);
+			vc = ggml_reshape_4d(g, vc, D, Hk, MAX, B);
+			kf = ggml_permute(g, kc, 0, 2, 1, 3);
+			vf = ggml_permute(g, vc, 0, 2, 1, 3);
+		} else {
+			ggml_tensor *k4 = ggml_reshape_4d(g, cont(kv(1)), D, Hk, T, B), *v4 = ggml_reshape_4d(g, cont(kv(2)), D, Hk, T, B);
+			k4 = ggml_permute(g, k4, 0, 2, 1, 3);   /* [D, T, Hk, B]: set_rows reads it through its strides */
+			v4 = ggml_permute(g, v4, 0, 2, 1, 3);
+			kc = runs(ggml_set_rows(g, O(3).t, rows_src(k4, O(3).t), rows)), vc = runs(ggml_set_rows(g, O(4).t, rows_src(v4, O(4).t), rows));
+			if (!kc) kc = ggml_set_rows(g, O(3).t, f32(k4), rows);
+			if (!vc) vc = ggml_set_rows(g, O(4).t, f32(v4), rows);
+			kf = kc; vf = vc;
+		}
 		/* the mask: key m visible to the query at p + i when m <= p + i (and p + i - m < window with one; Float16, rows padded as the kernels want) */
 		int64_t pad = T;   /* no padding of the rows in this ggml */
 		ggml_tensor *mask = aux_of(AUX_MASK, pad);
 		ggml_tensor *q = ggml_permute(g, ggml_reshape_4d(g, cont(O(0).t), D, H, T, B), 0, 2, 1, 3);   /* [D, T, H, B]: flash attention reads q through its strides */
-		ggml_tensor *o = ggml_flash_attn_ext(g, as_dt(q, SK_FLOAT32), kc, vc, mask, (float)attr_f(s, "scale", 1.0 / std::sqrt((double)D)), 0.0f, 0.0f);
+		ggml_tensor *o = ggml_flash_attn_ext(g, as_dt(q, SK_FLOAT32), kf, vf, mask, (float)attr_f(s, "scale", 1.0 / std::sqrt((double)D)), 0.0f, 0.0f);
 		ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
 		/* o: [D, H, T, B], the layout of [B, T, H * D] */
 		res[i] = { { as_dt(ggml_reshape_4d(g, o, D * H, T, B, 1), dt), dt }, { kc, st(3).dtype }, { vc, st(4).dtype } };
@@ -1732,11 +1776,13 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	pl->be = backend_of(pl->dev);
 	pl->p = p;
 	if (!translate(pl.get(), p, false, why, sizeof why)) return fail(SK_E_UNSUPPORTED, "ggml: %s", why);
-	/* the backend's own reordering (what ggml_backend_sched does before a compute): it puts the nodes its fusions need next to each other
-	 * (rms_norm, mul, rope; rope, view, set_rows ...). Not public API: ggml-backend-impl.h of the same ggml tree */
-	/* (a compile error here, not a silent loss of fusions, if a ggml tree drops the member: the plugin pins the tree it builds against; NOTES) */
+	/* the backend's own reordering (what ggml_backend_sched does before every compute): it puts independent nodes together, so ggml-vulkan needs
+	 * fewer barriers (Llama 3.2 1B: 321 -> 354 tok/s), and keeps the fusions it knows next to each other. Not public API: ggml-backend-impl.h of the
+	 * pinned ggml tree; a tree without the member is a compile error here, not a silent loss. The translation also expands some nodes in the order
+	 * the fusions want (a rope with its view and set_rows, the experts' weighting after their product, the residual add after their sum) */
 	static_assert(sizeof(((ggml_backend_i *)nullptr)->graph_optimize) == sizeof(void (*)(ggml_backend_t, ggml_cgraph *)), "ggml_backend_i.graph_optimize");
 	if (pl->be->iface.graph_optimize) pl->be->iface.graph_optimize(pl->be, pl->gf);
+
 
 	/* weights: the captured tensors and the ones made here, uploaded once */
 	std::set<ggml_tensor *> shared;   /* the weights another plan has on the device already: used where they are */

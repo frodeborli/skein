@@ -23,6 +23,15 @@ abstract class CausalLM
     /** the dtype of the key/value caches: the compute dtype unless the model's definition has another (GGUF files: Float16, as llama.cpp keeps them) */
     public readonly DType $cacheDtype;
 
+    /** the key/value caches by "heads" ([1, Hk, MAX, D]) or by "positions" ([1, MAX, Hk, D], llama.cpp's: GGUF models): a layout of the state, attention_kv's cacheLayout */
+    public string $cacheLayout = 'heads';
+
+    /** the shape of one layer's key or value cache in the model's layout */
+    protected function cacheShape(int $hk, int $maxLen, int $d): array
+    {
+        return $this->cacheLayout === 'positions' ? [1, $maxLen, $hk, $d] : [1, $hk, $maxLen, $d];
+    }
+
     private ?\WeakMap $quantised = null;
 
     /**

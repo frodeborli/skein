@@ -46,11 +46,13 @@ function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'ex
 {
     if (is_file($dir) && str_ends_with(strtolower($dir), '.gguf')) {   /* a GGUF file: its tensors under the Hugging Face names, its metadata as the configuration */
         $weights = new \Skein\gguf\Weights($dir);
-        return match ($weights->arch) {
+        $m = match ($weights->arch) {
             'gemma3' => new Gemma3($weights, $weights->config(), $dtype, cacheDtype: DType::Float16, numerics: $numerics),
             'qwen3moe' => new Qwen3Moe($weights, $weights->config(), $dtype, cacheDtype: DType::Float16, numerics: $numerics),
             default => new Llama($weights, $weights->config(), $dtype, cacheDtype: DType::Float16, numerics: $numerics),
         };
+        $m->cacheLayout = 'positions';   // llama.cpp's layout of the caches (ggml fuses the rope with the cache write)
+        return $m;
     }
     if ($numerics !== 'exact') throw new \ValueError("numerics '$numerics' is for GGUF files; a model directory is 'exact'");
     $config = config($dir);
