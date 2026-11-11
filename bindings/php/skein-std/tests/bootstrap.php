@@ -16,6 +16,9 @@ use Buffers\{Buffer, DType, Tensor};
 })();
 require __DIR__ . '/../vendor/autoload.php';
 
+/* the tests compare exact meanings (the reference, PyTorch in Float32/Float64, finite differences): Float32 products at 'highest', not the default */
+Skein\set_matmul_precision('highest');
+
 $GLOBALS['__t'] = ['pass' => 0, 'fail' => 0];
 
 function t(string $name, callable $fn): void

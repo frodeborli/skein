@@ -354,10 +354,23 @@ sk_status apply(Args &A, int op, sk_expr **out, size_t nout)
 		break;
 	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_LESS: case SKOP_EQUAL:
 	case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: case SKOP_BITWISE_AND: case SKOP_BITWISE_OR: case SKOP_BITWISE_XOR:
-	case SKOP_BITWISE_LEFT_SHIFT: case SKOP_BITWISE_RIGHT_SHIFT: case SKOP_MATMUL:
+	case SKOP_BITWISE_LEFT_SHIFT: case SKOP_BITWISE_RIGHT_SHIFT:
 		if (!need(2, 2)) return last_status();
 		r = build(A.ctx, op, ops.data(), 2, nullptr, 0, 0, -1);
 		break;
+	case SKOP_MATMUL: {   /* the attribute precision: an sk_precision (int) or its name; absent or "default": the program's */
+		const sk_attr *a = A.get("precision");
+		sk_precision pr = SK_PRECISION_DEFAULT;
+		int64_t iv[1];
+
+		if (!need(2, 2)) return last_status();
+		if (a && a->kind == SK_ATTR_STRING) { if (sk_precision_parse(a->u.s, &pr) != SK_OK) return last_status(); }
+		else if (a && a->kind == SK_ATTR_INT && a->u.i >= 0 && a->u.i <= 3) pr = (sk_precision)a->u.i;
+		else if (a) return fail(SK_E_VALUE, "matmul(): precision is 'medium', 'high', 'highest' or 'default'");
+		iv[0] = pr;
+		r = build(A.ctx, op, ops.data(), 2, pr ? iv : nullptr, pr ? 1 : 0, 0, -1);
+		break;
+	}
 	case SKOP_WHERE:
 		if (!need(3, 3)) return last_status();
 		r = build(A.ctx, op, ops.data(), 3, nullptr, 0, 0, -1);

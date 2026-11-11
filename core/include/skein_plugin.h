@@ -11,6 +11,7 @@
 #define SKEIN_PLUGIN_H
 
 #include "skein.h"
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -60,6 +61,7 @@ extern "C" {
  *   DIM            iv[0] = axis; the result is a 0-d Int64 tensor holding that dimension of the operand
  *   TOPK_VALUES, TOPK_INDICES   iv = k, axis (not negative), largest (0 or 1): the k largest (smallest) along the axis, best first,
  *                  ties by the lower index, NaN greater than every number; the two results of topk() are two steps over one operand
+ *   MATMUL         niv 0, or iv[0] = an sk_precision (1 .. 3): this product's precision; absent or 0: the program's matmul_precision
  *   All other operations have no attributes. dtype, ndim and dims entries of -1 are unknown at build time.
  */
 typedef enum sk_program_op {
@@ -129,7 +131,19 @@ typedef struct sk_program {
 	uint32_t noutputs; const int32_t *outputs;       /* steps whose values the run returns (operations only) */
 	uint32_t ndim_ranges; const sk_dim_range *dim_ranges;   /* sk_graph_with_dimensions() */
 	const struct sk_scalar *scalar_values;           /* the body of a SCAN step: the values of its CONSTANT steps (fixed); else NULL */
+	/* compile(): the precision (sk_precision, 1 .. 3, resolved) of the Float32 products that do not say their own (MATMUL iv[0], a named operation's
+	 * attribute `precision`); a scan's body has the enclosing program's. A backend that cannot meet it for a product does not support (or claim) it. */
+	int32_t matmul_precision;
 } sk_program;
+
+/* the precision of a product step (MATMUL, or a named operation with the attribute `precision`) in program p (the enclosing program for a scan's body) */
+static inline int32_t sk_step_precision(const sk_program *p, const sk_step *s)
+{
+	int32_t v = 0;
+	if (s->op == SKOP_MATMUL && s->niv > 0) v = (int32_t)s->iv[0];
+	for (uint32_t i = 0; i < s->nattrs; i++) if (s->attrs[i].kind == SK_ATTR_INT && s->attrs[i].name && s->attrs[i].name[0] == 'p' && !strcmp(s->attrs[i].name, "precision")) v = (int32_t)s->attrs[i].u.i;
+	return v > 0 ? v : (p && p->matmul_precision > 0 ? p->matmul_precision : SK_MATMUL_PRECISION_DEFAULT);
+}
 
 /* The value of a CONSTANT step for one run: i for Bool and integer dtypes (and kinds), d for floating and complex dtypes. */
 typedef struct sk_scalar { int64_t i; double d; } sk_scalar;

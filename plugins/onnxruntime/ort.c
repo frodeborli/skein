@@ -195,7 +195,7 @@ bool bo_opts_parse(bo_session_opts *o, const char *const *options, size_t nopt)
 
 void bo_opts_key(const bo_session_opts *o, char *buf, size_t n)
 {
-	snprintf(buf, n, "t%d;o%d;c%d:%d;g%d;a%d;k%d;m%s;%s", o->threads, o->opt_level, o->cuda, o->cuda_device, o->cuda_graph, o->no_cpu_arena, o->no_plugin_kernels, o->optimized_model, o->config);
+	snprintf(buf, n, "t%d;o%d;c%d:%d;g%d;a%d;k%d;f%d;m%s;%s", o->threads, o->opt_level, o->cuda, o->cuda_device, o->cuda_graph, o->no_cpu_arena, o->no_plugin_kernels, o->no_tf32, o->optimized_model, o->config);
 }
 
 /* The physical cores of the NUMA node that the process runs on (and may use): ONNX Runtime's default is one thread per core of the machine, which on a two socket box spreads a
@@ -693,14 +693,14 @@ OrtSession *bo_session_create_ext(const bo_session_opts *o, const void *model_da
 		OrtCUDAProviderOptionsV2 *co = NULL;
 		char dev[16];
 		/* the arena grows by what is asked (not to the next power of two) and the weights are allocated outside it: about 200 MB less on a 27B split */
-		const char *keys[3] = { "device_id", "arena_extend_strategy", "enable_cuda_graph" }, *vals[3] = { dev, "kSameAsRequested", "1" };
+		const char *keys[4] = { "device_id", "arena_extend_strategy", "use_tf32", "enable_cuda_graph" }, *vals[4] = { dev, "kSameAsRequested", o->no_tf32 ? "0" : "1", "1" };
 
 		snprintf(dev, sizeof dev, "%d", o->cuda_device);
 		if (!bo_check(bo_api->AddSessionConfigEntry(so, "session.use_device_allocator_for_initializers", "1"))) goto fail;
 		OrtStatus *pst = bo_api->CreateCUDAProviderOptions(&co);
 
 		if (pst) { cuda_failed(pst); goto fail; }
-		OrtStatus *cst = bo_api->UpdateCUDAProviderOptions(co, keys, vals, o->cuda_graph ? 3 : 2);
+		OrtStatus *cst = bo_api->UpdateCUDAProviderOptions(co, keys, vals, o->cuda_graph ? 4 : 3);
 
 		if (!cst) cst = bo_api->SessionOptionsAppendExecutionProvider_CUDA_V2(so, co);
 		if (cst) {

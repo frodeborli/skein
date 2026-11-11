@@ -128,7 +128,15 @@ ZEND_END_ARG_INFO()
 
 #define arginfo_Skein_prod arginfo_Skein_sum
 
-#define arginfo_Skein_matmul arginfo_Skein_add
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_matmul, 0, 2, Skein\\Expression, 0)
+	ZEND_ARG_OBJ_TYPE_MASK(0, a, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, b, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL, NULL)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, precision, IS_STRING, 1, "null")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_matmul_precision, 0, 1, IS_VOID, 0)
+	ZEND_ARG_TYPE_INFO(0, precision, IS_STRING, 1)
+ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_take, 0, 2, Skein\\Expression, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL, NULL)
@@ -482,6 +490,7 @@ ZEND_FUNCTION(Skein_sum);
 ZEND_FUNCTION(Skein_max);
 ZEND_FUNCTION(Skein_prod);
 ZEND_FUNCTION(Skein_matmul);
+ZEND_FUNCTION(Skein_set_matmul_precision);
 ZEND_FUNCTION(Skein_take);
 ZEND_FUNCTION(Skein_full);
 ZEND_FUNCTION(Skein_arange);
@@ -581,6 +590,7 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "max"), zif_Skein_max, arginfo_Skein_max, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "prod"), zif_Skein_prod, arginfo_Skein_prod, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "matmul"), zif_Skein_matmul, arginfo_Skein_matmul, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "set_matmul_precision"), zif_Skein_set_matmul_precision, arginfo_Skein_set_matmul_precision, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "take"), zif_Skein_take, arginfo_Skein_take, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "full"), zif_Skein_full, arginfo_Skein_full, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "arange"), zif_Skein_arange, arginfo_Skein_arange, 0, NULL, NULL)

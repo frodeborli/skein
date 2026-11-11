@@ -88,7 +88,7 @@ std::vector<OpDef> &defs()
 			{ "sum", SK_OP_PRIMITIVE, "", { P("x") }, { A("axes", SK_ATTR_INTS, "absent: all", true), A("keepdims", SK_ATTR_BOOL, "", true, 0) }, { "y" }, "float: summation order is free", "ReduceSum", "stablehlo.reduce add" },
 			{ "max", SK_OP_PRIMITIVE, "", { P("x") }, { A("axes", SK_ATTR_INTS, "absent: all", true), A("keepdims", SK_ATTR_BOOL, "", true, 0) }, { "y" }, exact, "ReduceMax", "stablehlo.reduce max" },
 			{ "prod", SK_OP_PRIMITIVE, "", { P("x") }, { A("axes", SK_ATTR_INTS, "absent: all", true), A("keepdims", SK_ATTR_BOOL, "", true, 0) }, { "y" }, "float: order is free", "ReduceProd", "stablehlo.reduce multiply" },
-			{ "matmul", SK_OP_PRIMITIVE, "", { P("a", "number"), P("b", "number") }, {}, { "y" }, "float: summation order is free", "MatMul", "stablehlo.dot_general" },
+			{ "matmul", SK_OP_PRIMITIVE, "", { P("a", "number"), P("b", "number") }, { A("precision", SK_ATTR_STRING, "Float32 products: 'medium' | 'high' | 'highest' (PyTorch's levels; absent: the graph's, the context's, then the default 'high')", true) }, { "y" }, "float: summation order is free; Float32 x Float32 at a precision, relative to S = sum |a b|: highest K 2^-24 S, high (2^-10 + K 2^-24) S, medium (2^-8 + 2^-17 + K 2^-24) S", "MatMul", "stablehlo.dot_general" },
 			{ "take", SK_OP_PRIMITIVE, "", { P("x"), P("indices", "integer") }, { A("axis", SK_ATTR_INT, "", true, 0) }, { "y" }, exact, "Gather", "stablehlo.gather" },
 			{ "full", SK_OP_PRIMITIVE, "", {}, { A("shape", SK_ATTR_DIMS, ""), A("value", SK_ATTR_FLOAT, "bool, int or float"), A("dtype", SK_ATTR_DTYPE, "default: from the value", true) }, { "y" }, exact, "ConstantOfShape", "stablehlo.broadcast_in_dim" },
 			{ "arange", SK_OP_PRIMITIVE, "", { P("start", "integer", true), P("stop", "integer"), P("step", "integer", true) }, { A("dtype", SK_ATTR_DTYPE, "", true) }, { "y" }, exact, "Range", "stablehlo.iota" },
@@ -248,6 +248,22 @@ SK_API void sk_context_release(sk_context *ctx)
 	delete ctx->plans;
 	delete ctx->jobs;
 	delete ctx;
+}
+
+SK_API const char *sk_precision_name(sk_precision p)
+{
+	switch (p) { case SK_PRECISION_MEDIUM: return "medium"; case SK_PRECISION_HIGH: return "high"; case SK_PRECISION_HIGHEST: return "highest"; default: return "default"; }
+}
+
+SK_API sk_status sk_precision_parse(const char *n, sk_precision *out)
+{
+	if (!n || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_precision_parse(): NULL argument");
+	if (!strcmp(n, "medium")) *out = SK_PRECISION_MEDIUM;
+	else if (!strcmp(n, "high")) *out = SK_PRECISION_HIGH;
+	else if (!strcmp(n, "highest")) *out = SK_PRECISION_HIGHEST;
+	else if (!strcmp(n, "default") || !*n) *out = SK_PRECISION_DEFAULT;
+	else return fail(SK_E_VALUE, "The matmul precision is 'medium', 'high', 'highest' or 'default', not '%s'", n);
+	return SK_OK;
 }
 
 SK_API sk_status sk_context_set_option(sk_context *ctx, const char *kv)

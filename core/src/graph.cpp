@@ -416,7 +416,8 @@ static bool supports(BackendRec *r, const sk_program *p, char *why, size_t n)
 	return !r->b.supports || r->b.supports(r->b.state, p, why, n);
 }
 
-static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require);
+static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, int32_t prec);
+static int32_t resolve_precision(sk_context *ctx, std::vector<std::string> &opts);
 
 /* the backend that runs b: the named one, else by the device of the tensors, the default backend and priority, the first that supports
  * the program it would get (its bound: the named operations it does not claim decomposed). *eb: that bound. */
@@ -425,9 +426,13 @@ static BackendRec *select_backend(sk_graph *g, Bound *b, const std::vector<const
 	sk_context *ctx = g->ctx;
 	const std::string &explicit_name = g->backend;
 	bool require = kernels_required(g->options);
+	std::vector<std::string> gopts = g->options;
+	int32_t prec = resolve_precision(ctx, gopts);
+	if (prec < 0) return nullptr;
+	b->prog->p.matmul_precision = prec;   /* (what supports() and claims() see) */
 	const sk_program *p = &b->prog->p;
 	auto prog_for = [&](BackendRec *r) -> const sk_program * {
-		Bound *x = b->has_named ? for_backend(ctx, b, r, require) : b;
+		Bound *x = b->has_named ? for_backend(ctx, b, r, require, prec) : b;
 		if (!x) return nullptr;
 		*eb = x;
 		return &x->prog->p;
@@ -514,9 +519,34 @@ static void tensor_identity(std::string &k, const DLManagedTensorVersioned *m)
 	k.push_back((m->flags & DLPACK_FLAG_BITMASK_READ_ONLY) ? 1 : 0);
 }
 
-static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec *be, const std::string &opt_key, const std::vector<std::string> &options,
+/* the precision of the program's Float32 products: the graph's option matmul_precision (taken out of the backend's options), the context's, the
+ * default (SK_MATMUL_PRECISION_DEFAULT); a product's own (matmul's attribute) wins over all of them. -1 after fail() */
+static int32_t resolve_precision(sk_context *ctx, std::vector<std::string> &opts)
+{
+	sk_precision p = SK_PRECISION_DEFAULT;
+
+	for (size_t i = 0; i < opts.size(); i++) {
+		if (opts[i].compare(0, 17, "matmul_precision=")) continue;
+		std::string v = opts[i].substr(17);
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		if (sk_precision_parse(v.c_str(), &p) != SK_OK) return -1;
+		opts.erase(opts.begin() + (long)i);
+		break;
+	}
+	if (p == SK_PRECISION_DEFAULT) {
+		std::lock_guard<std::mutex> g(ctx->mu);
+		auto it = ctx->options.find("matmul_precision");
+		if (it != ctx->options.end() && sk_precision_parse(it->second.c_str(), &p) != SK_OK) return -1;
+	}
+	return p == SK_PRECISION_DEFAULT ? SK_MATMUL_PRECISION_DEFAULT : p;
+}
+
+static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec *be, const std::string &opt_key, const std::vector<std::string> &options_in,
 	std::shared_ptr<Prog> sprog = nullptr, const std::string &spec_key = "")
 {
+	std::vector<std::string> options = options_in;
+	int32_t prec = resolve_precision(ctx, options);
+	if (prec < 0) return nullptr;
 	std::string key = b->key + spec_key;
 	std::shared_ptr<Prog> prog = sprog ? sprog : b->prog;  
 	std::shared_ptr<Compiled> c;
@@ -526,6 +556,9 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 	key.append(be->name);
 	key.push_back(0);
 	key.append(opt_key);
+	key.push_back(0);
+	key.push_back((char)('0' + prec));   /* (the resolved precision: a context's setting makes its own plans) */
+	prog->p.matmul_precision = prec;
 	if (be->b.flags & SK_BACKEND_CONST_PARAMS) {   /* the plan holds the values of these very tensors */
 		key.push_back(0);
 		for (const DLManagedTensorVersioned *t : prog->params) tensor_identity(key, t);
@@ -747,14 +780,16 @@ bool backend_claims(BackendRec *be, const sk_program *p, uint32_t i, char *why, 
 
 /* the bound backend `be` runs: the steps it does not claim replaced by their decompositions, again on the result until it claims every
  * named step left. require: the decomposition of a named operation is an error (require_kernels). Cached per backend. */
-static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require)
+static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, int32_t prec)
 {
-	auto it = b->resolved.find(be->name);
-	if (it != b->resolved.end()) return it->second;
+	std::string rkey = be->name + '\0' + (char)('0' + prec);   /* (claims may depend on the precision of the products) */
+	auto it = b->resolved.find(rkey);
+	if (it != b->resolved.end()) { it->second->prog->p.matmul_precision = prec; return it->second; }
 	Bound *cur = b;
 	for (int round = 0; round < 16 && cur->has_named; round++) {
 		std::set<const sk_expr *> nodes;
 		std::vector<std::string> why_all;
+		cur->prog->p.matmul_precision = prec;
 		const sk_program *p = &cur->prog->p;
 
 		for (uint32_t i = 0; i < p->nsteps; i++) {
@@ -784,12 +819,13 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 		sk_step &s = cur->prog->steps[i];
 		if (s.kind != SK_STEP_OP || s.op != SKOP_SCAN || i >= cur->prog->step_expr.size()) continue;
 		const sk_expr *x = cur->prog->step_expr[i];
-		Bound *body = scan_body(ctx, x), *eb = body ? for_backend(ctx, body, be, require) : nullptr;
+		Bound *body = scan_body(ctx, x), *eb = body ? for_backend(ctx, body, be, require, prec) : nullptr;
 		if (!eb) return nullptr;
 		scan_patch(eb, x);
 		s.body = &eb->prog->p;
 	}
-	b->resolved[be->name] = cur;
+	cur->prog->p.matmul_precision = prec;
+	b->resolved[rkey] = cur;
 	return cur;
 }
 

@@ -6,8 +6,8 @@
  * Programs are compiled with static shapes (one executable per input shape signature), cached in memory by the module text and the options, and
  * on disk as serialized executables (the host's cache directory, pjrt/<key>). Captured tensors that are read-only are uploaded once per plan.
  * Results are tensors in the device's memory (DLPack kDLExtDev, device id 200 + device); host tensors and our own device tensors are accepted as
- * inputs; transfer() and copy() move them. Options of withBackend('pjrt', [...]): device ("pjrt-cuda:0"), precision of the products ("highest"
- * (default: Float32 products in Float32), "high", "default": XLA's choice, TF32 on Ampere), cache (false: no disk cache). */
+ * inputs; transfer() and copy() move them. Options of withBackend('pjrt', [...]): device ("pjrt-cuda:0"), precision (legacy: the plan's matmul
+ * precision, as the option matmul_precision: "highest", "high", "medium"), cache (false: no disk cache). */
 #include "../common/hlo.h"
 #include "../common/json.h"
 #include "third_party/pjrt_c_api.h"
@@ -322,7 +322,8 @@ typedef struct {
 	PJRT_Buffer **sbuf;        /* per argument: the scalar of the last run on the device, and its value (most scalars never change: no upload) */
 	uint8_t (*sval)[8];
 	double compile_ms;
-	const char *precv;         /* the dot_general precision ("HIGHEST", ...; NULL: XLA's default) */
+	const char *precv;         /* the legacy option precision: every dot_general's precision config ("HIGHEST", ...); NULL: per product (mprec) */
+	int32_t mprec;             /* the program's resolved matmul precision (sk_program.matmul_precision) */
 	/* donation: executables where results reuse the buffers of arguments (computeInto with a destination that is also an input), by the pattern */
 	struct { int32_t *alias; hlo_module hm; exe_entry *ee; } var[4];
 	uint32_t nvar;
@@ -495,6 +496,8 @@ static bool translate(plan *pl, const int32_t *alias, hlo_module *hm, char *err,
 	ho.exact_half = !excess_precision();   /* (the translation's own excess precision off too: every BFloat16/Float16 result rounded) */
 	ho.unpack4 = true;   /* (XLA's host layout of 4-bit buffers is a byte per value: the packed bytes are passed instead) */
 	ho.dot_precision = pl->precv;
+	ho.dot_algorithms = true;
+	ho.matmul_precision = pl->mprec;
 	ho.cudnn_attention = !strcmp(platform, "cuda");
 	ho.alias_output = alias;
 	ho.nmesh = pl->nmesh;
@@ -526,7 +529,7 @@ static sk_status pj_compile(void *state, const sk_program *p, const char *const 
 	pl->p = p;
 	pl->disk_cache = true;
 	pl->dump_id = -1;
-	snprintf(pl->prec, sizeof pl->prec, "%s", getenv("SKEIN_PJRT_PRECISION") ? getenv("SKEIN_PJRT_PRECISION") : "highest");
+	snprintf(pl->prec, sizeof pl->prec, "%s", getenv("SKEIN_PJRT_PRECISION") ? getenv("SKEIN_PJRT_PRECISION") : "");
 	char dev[64] = "";
 	for (size_t q = 0; q < noptions; q++) {
 		char key[64], tb[64];
@@ -544,9 +547,12 @@ static sk_status pj_compile(void *state, const sk_program *p, const char *const 
 		skj_free(v);
 	}
 	if ((pl->dev = dev_by_name(dev)) < 0) { free(pl); return failf(SK_E_VALUE, "pjrt: no device '%s' (the plugin's: %s)", dev, ndev ? dnames[0] : "none"); }
-	const char *prec = !strcmp(pl->prec, "highest") ? "HIGHEST" : !strcmp(pl->prec, "high") ? "HIGH" : !strcmp(pl->prec, "default") ? NULL : (const char *)"?";
-	if (prec && *prec == '?') { sk_status st = failf(SK_E_VALUE, "pjrt: the precision is 'highest', 'high' or 'default', not '%s'", pl->prec); free(pl); return st; }
-	pl->precv = prec;
+	/* the legacy option precision ('highest', 'high', 'medium'; 'default' or absent: the graph's matmul_precision): this plan's level of the
+	 * products that do not say their own, as the option matmul_precision */
+	sk_precision lp = SK_PRECISION_DEFAULT;
+	if (*pl->prec && sk_precision_parse(pl->prec, &lp) != SK_OK) { sk_status st = failf(SK_E_VALUE, "pjrt: the precision is 'highest', 'high', 'medium' or 'default', not '%s'", pl->prec); free(pl); return st; }
+	pl->precv = NULL;
+	pl->mprec = lp ? (int32_t)lp : p->matmul_precision > 0 ? p->matmul_precision : SK_MATMUL_PRECISION_DEFAULT;
 	for (uint32_t i = 0; pl->nmesh && i < p->nsteps; i++) {   /* every split dimension divides evenly */
 		const int64_t *ax = hlo_shard_axes(&p->steps[i]);
 		for (int d = 0; ax && d < p->steps[i].ndim; d++) {
@@ -874,7 +880,7 @@ static void pj_plan_info(void *state, void *plan_, char *buf, size_t n)
 	const exe_entry *e = pl ? (pl->ee ? pl->ee : pl->nvar ? pl->var[0].ee : NULL) : NULL;   /* (the plain executable, else the first donating one) */
 	if (!e) return;
 	int o = snprintf(buf, n, "{\"device\":\"%s\",\"precision\":\"%s\",\"executable\":\"%s\",\"xla_ms\":%.17g,\"key\":\"%s\",\"plain_compiled\":%s,\"donation_variants\":%u",
-		dnames[pl->dev], pl->prec, e->from_disk ? "disk cache" : "compiled", e->ms, e->key, pl->ee ? "true" : "false", pl->nvar);
+		dnames[pl->dev], sk_precision_name((sk_precision)pl->mprec), e->from_disk ? "disk cache" : "compiled", e->ms, e->key, pl->ee ? "true" : "false", pl->nvar);
 	if (o > 0 && (size_t)o < n && pl->nmesh) o += snprintf(buf + o, n - (size_t)o, ",\"partitions\":%lld", (long long)pl->nparts);
 	if (o > 0 && (size_t)o < n) snprintf(buf + o, n - (size_t)o, "}");
 }

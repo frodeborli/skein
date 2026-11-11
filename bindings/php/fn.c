@@ -219,10 +219,41 @@ FN_UNARY(cos, PS_OP_Cos) FN_UNARY(tanh, PS_OP_Tanh) FN_UNARY(erf, PS_OP_Erf) FN_
 FN_UNARY(sin, PS_OP_Sin) FN_UNARY(reciprocal, PS_OP_Reciprocal) FN_UNARY(contiguous, PS_OP_Contiguous) FN_UNARY(shape_of, PS_OP_ShapeOf)
 FN_BINARY(add, PS_OP_Add) FN_BINARY(sub, PS_OP_Sub) FN_BINARY(mul, PS_OP_Mul) FN_BINARY(div, PS_OP_Div)
 FN_BINARY(pow, PS_OP_Pow) FN_BINARY(maximum, PS_OP_Maximum) FN_BINARY(less, PS_OP_Less) FN_BINARY(equal, PS_OP_Equal)
+ZEND_FUNCTION(Skein_matmul)
+{
+	zval *a, *b;
+	zend_string *prec = NULL;
+	ps_operand o[2];
+	sk_expr *r;
+	sk_attr at;
+	sk_precision pr;
+
+	ZEND_PARSE_PARAMETERS_START(2, 3) Z_PARAM_ZVAL(a) Z_PARAM_ZVAL(b) Z_PARAM_OPTIONAL Z_PARAM_STR_OR_NULL(prec) ZEND_PARSE_PARAMETERS_END();
+	if (prec && sk_precision_parse(ZSTR_VAL(prec), &pr) != SK_OK) { zend_argument_value_error(3, "must be 'medium', 'high', 'highest', 'default' or null"); RETURN_THROWS(); }
+	if (!ps_operand_from_zval(a, 1, &o[0])) RETURN_THROWS();
+	if (!ps_operand_from_zval(b, 2, &o[1])) { ps_operand_release(&o[0]); RETURN_THROWS(); }
+	memset(&at, 0, sizeof at);
+	at.name = "precision"; at.kind = SK_ATTR_INT; at.u.i = prec ? pr : 0;
+	r = ps_apply1(PS_OP_Matmul, o, 2, prec ? &at : NULL, prec ? 1 : 0);
+	release_ops(o, 2);
+	RETURN_EXPR(r);
+}
+
+ZEND_FUNCTION(Skein_set_matmul_precision)
+{
+	zend_string *prec = NULL;
+	sk_precision pr = SK_PRECISION_DEFAULT;
+	char kv[64];
+
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_STR_OR_NULL(prec) ZEND_PARSE_PARAMETERS_END();
+	if (prec && sk_precision_parse(ZSTR_VAL(prec), &pr) != SK_OK) { zend_argument_value_error(1, "must be 'medium', 'high', 'highest', 'default' or null"); RETURN_THROWS(); }
+	snprintf(kv, sizeof kv, "matmul_precision=%s", pr ? sk_precision_name(pr) : "");
+	sk_context_set_option(ps_ctx(), kv);
+}
+
 FN_BINARY(floor_divide, PS_OP_FloorDivide) FN_BINARY(remainder, PS_OP_Remainder)
 FN_BINARY(bitwise_and, PS_OP_BitwiseAnd) FN_BINARY(bitwise_or, PS_OP_BitwiseOr) FN_BINARY(bitwise_xor, PS_OP_BitwiseXor)
 FN_BINARY(bitwise_left_shift, PS_OP_BitwiseLeftShift) FN_BINARY(bitwise_right_shift, PS_OP_BitwiseRightShift)
-FN_BINARY(matmul, PS_OP_Matmul)
 
 ZEND_FUNCTION(Skein_where)
 {

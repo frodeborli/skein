@@ -51,6 +51,7 @@ typedef struct {
 	int opt_level;
 	bool cuda;
 	bool cuda_graph;
+	bool no_tf32;                     /* the CUDA provider without TF32 (use_tf32 0): a Float32 product at matmul precision 'highest' in the program */
 	int cuda_device;
 	bool device_given;                /* the option device (placement): it decides the providers */
 	bool cpu_only_listed;

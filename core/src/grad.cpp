@@ -250,6 +250,8 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 	}
 	case SKOP_MATMUL: {
 		Ref a = in(0), c = in(1);
+		struct Prec { G &b; int64_t old; ~Prec() { b.prec = old; } } keep{ b, b.prec };   /* (the gradients' products at this product's precision) */
+		b.prec = x->iv.empty() ? 0 : x->iv[0];
 		int na = ndim(a), nc = ndim(c);
 		if (na < 2 || nc < 2) {   /* vectors: as matrices of one row / column */
 			Items ad = b.dims(a), cd = b.dims(c), gd = b.dims(g);

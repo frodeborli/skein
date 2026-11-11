@@ -78,6 +78,10 @@ struct Dev {
 	bool metal = false;                   /* ggml-metal: claims MUL_MAT of every block-quantised weight with a Float16 activation, but has only the
 	                                       * Float32 activation's matrix-vector kernels (kernel_mul_mv_q5_0_f16 does not exist: a failed pipeline at run time) */
 	bool unified = false;                 /* its memory is the host's (ggml-cpu, Metal on Apple silicon): physical id "host", reported host-accessible */
+	/* the precision of its Float32 x Float32 products (sk_precision), measured against sum |a b| (plugins/ggml/NOTES.md, round 27): ggml-cpu Float32;
+	 * ggml-cuda and ggml-vulkan (RTX 3090) TF32-class in their batched kernels (2^-14 .. 2^-16 of the summands' magnitudes, Float32 range), Float32
+	 * in matrix-vector products: 'high'; ggml-metal: not measured yet, 'medium' */
+	int precision = SK_PRECISION_HIGHEST;
 	uint64_t total = 0;
 	sk_backend_device info{};
 };
@@ -1176,6 +1180,9 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 	const sk_step &s = p->steps[i];
 #define NOC(...) do { if (why && n) snprintf(why, n, __VA_ARGS__); return false; } while (0)
 	auto dim = [&](int32_t slot, int a) { const sk_step &x = p->steps[slot]; return a < x.ndim ? x.dims[a] : -1; };
+	if ((s.op == SKOP_ATTENTION || s.op == SKOP_ATTENTION_KV || s.op == SKOP_ATTENTION_GRAD) && p->steps[s.operands[0]].dtype == SK_FLOAT32
+		&& sk_step_precision(p, &s) == SK_PRECISION_HIGHEST)   /* (ggml's flash attention stages K and V as Float16: 'high' at most; the decomposition's products are Float32 on ggml-cpu) */
+		NOC("%s of Float32 values at matmul precision 'highest': ggml's flash attention has Float16 keys and values", s.op_name);
 	switch (s.op) {
 	case SKOP_RMS_NORM:
 		if (!is_floatish(p->steps[s.operands[0]].dtype)) NOC("rms_norm of an integer");
@@ -1813,6 +1820,17 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 	tr.cuda = pl->dev >= 0 && devs[pl->dev].cuda;
 	tr.metal = pl->dev >= 0 && devs[pl->dev].metal;
 	tr.be = backend_of(pl->dev);
+	if (pl->dev >= 0) {   /* the device's products: a Float32 x Float32 matmul at a precision above the device's is not this device's */
+		for (uint32_t i = 0; i < p0->nsteps; i++) {
+			const sk_step &q = p0->steps[i];
+			if (q.kind != SK_STEP_OP || q.op != SKOP_MATMUL || p0->steps[q.operands[0]].dtype != SK_FLOAT32 || p0->steps[q.operands[1]].dtype != SK_FLOAT32) continue;
+			int want = sk_step_precision(p0, &q);
+			if (want > devs[pl->dev].precision) {
+				if (why && whylen) snprintf(why, whylen, "%s: a Float32 product at matmul precision '%s' (its products are '%s')", devs[pl->dev].name.c_str(), sk_precision_name((sk_precision)want), sk_precision_name((sk_precision)devs[pl->dev].precision));
+				return false;
+			}
+		}
+	}
 	pl->gctx = ggml_init(gp);
 	pl->wctx = ggml_init(wp);
 	pl->ictx = ggml_init(wp);
@@ -2495,6 +2513,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		x.cuda = kind == "cuda";
 		x.metal = kind == "metal";
 		x.unified = x.cpu || kind == "metal";
+		x.precision = x.cpu ? SK_PRECISION_HIGHEST : kind == "metal" ? SK_PRECISION_MEDIUM : SK_PRECISION_HIGH;
 		x.name = "ggml-" + kind + ":" + std::to_string(idx);
 		size_t fr = 0, tot = 0;
 		ggml_backend_dev_memory(d, &fr, &tot);

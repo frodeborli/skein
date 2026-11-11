@@ -69,6 +69,8 @@ typedef struct {
 	const int32_t *alias_output;  /* per slot of the program (NULL: none): result k + 1 of the module may reuse that argument's buffer (XLA: tf.aliasing_output; the
 	                               * caller donates the argument), 0 = none */
 	const char *dot_precision;   /* the precision_config of every dot_general: "DEFAULT", "HIGH", "HIGHEST" (XLA: TF32 or Float16-staged inputs below HIGHEST on GPUs); NULL: none */
+	bool dot_algorithms;   /* each Float32 x Float32 dot_general at its precision (sk_step_precision: a precision config or a dot algorithm; XLA); else none (IREE: Float32) */
+	int32_t matmul_precision;   /* the program's resolved precision (sk_program.matmul_precision, kept by the plan: a scan's body and later translations use it) */
 	int sort_chunk;        /* the longest axis one sort dispatch takes (topk sorts longer ones in chunks; a GPU sorts in shared memory); 0: no limit */
 	const uint8_t *out_storage;   /* per output (NULL: none): 1 = the function takes a !hal.buffer to write that result into (iree.abi.output), after the arguments */
 	int nmesh;                    /* SPMD partitioning over a device mesh of nmesh axes (sizes mesh[]): shard steps become Shardy shardings (sdy.sharding of the

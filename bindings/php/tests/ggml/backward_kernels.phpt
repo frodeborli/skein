@@ -28,7 +28,7 @@ foreach (Skein\backends()['ggml'] as $d) {
     foreach ($want as $k => $w) {
         $sc = \max(1e-30, \max(array_map('abs', $w))); $diff = 0.0;
         foreach ($w as $e => $x) $diff = \max($diff, \abs($x - $got[$k][$e]));
-        if ($diff > (str_starts_with($d, 'ggml-cpu') ? 1e-5 : 5e-3) * $sc) $bad[] = sprintf('%s %.2g', $k, $diff / $sc);
+        if ($diff > (str_starts_with($d, 'ggml-cpu') ? 1e-5 : 5e-3) * $sc)   /* (the GPUs' products: matmul precision 'high') */ $bad[] = sprintf('%s %.2g', $k, $diff / $sc);
     }
     if ($bad) echo preg_replace('/:\d+$/', '', $d), ': ', implode(', ', $bad), "\n"; else $ok++;
 }

@@ -7,7 +7,7 @@ ggml: gradients (Skein\grad(): the backward graphs of the primitives and of the 
 require __DIR__ . '/../grad.inc';
 $targets = [];
 foreach (Skein\backends()['ggml'] as $d) $targets[$d] = ['ggml', ['device' => $d]];
-$bad = gfd_backend_check($targets, fn($d) => str_starts_with($d, 'ggml-cpu') ? 1e-5 : 5e-3);
+$bad = gfd_backend_check($targets, fn($d) => str_starts_with($d, 'ggml-cpu') ? 1e-5 : 5e-3);   /* (ggml-cpu: Float32 products; the GPUs' are 'high', the default matmul precision: TF32-class, 5e-3 of the largest) */
 echo $bad ? "$bad out of tolerance\n" : "every gradient within tolerance\n";
 ?>
 --EXPECT--

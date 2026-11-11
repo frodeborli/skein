@@ -47,14 +47,20 @@ const char *hlo_element_type(int dt)
 	return NULL;
 }
 
-/* the precision of products (hlo_opts.dot_precision): ", precision = [HIGHEST, HIGHEST]", or nothing */
-static const char *prec_text(const hlo_opts *o, char *buf, size_t n)
+/* the precision of a product (step s, operands of dtypes da and db): the legacy hlo_opts.dot_precision for every dot_general; else with dot_algorithms
+ * a Float32 x Float32 product at its level (sk_step_precision: the step's own, else hlo_opts.matmul_precision): highest ", precision = [HIGHEST,
+ * HIGHEST]", high the TF32 dot algorithm, medium BFloat16 inputs with Float32 accumulation (XLA's ALG_DOT_TF32_TF32_F32, ALG_DOT_BF16_BF16_F32) */
+static const char *prec_text(const hlo_opts *o, const sk_step *s, int da, int db, char *buf, size_t n)
 {
-	if (!o->dot_precision || !*o->dot_precision) return "";
-	snprintf(buf, n, ", precision = [%s, %s]", o->dot_precision, o->dot_precision);
+	if (o->dot_precision && *o->dot_precision) { snprintf(buf, n, ", precision = [%s, %s]", o->dot_precision, o->dot_precision); return buf; }
+	if (!o->dot_algorithms || da != SK_FLOAT32 || db != SK_FLOAT32) return "";
+	int32_t lv = s && s->op == SKOP_MATMUL && s->niv > 0 && s->iv[0] > 0 ? (int32_t)s->iv[0] : o->matmul_precision > 0 ? o->matmul_precision : SK_MATMUL_PRECISION_DEFAULT;
+	const char *t = lv == SK_PRECISION_MEDIUM ? "bf16" : lv == SK_PRECISION_HIGH ? "tf32" : NULL;
+	if (!t) snprintf(buf, n, ", precision = [HIGHEST, HIGHEST]");
+	else snprintf(buf, n, ", algorithm = <lhs_precision_type = %s, rhs_precision_type = %s, accumulation_type = f32, lhs_component_count = 1, rhs_component_count = 1, num_primitive_operations = 1, allow_imprecise_accumulation = false>", t, t);
 	return buf;
 }
-#define PREC(c) prec_text((c)->o, (char[48]){0}, 48)
+#define PREC(c, s, x, y) prec_text((c)->o, (s), (x).dt, (y).dt, (char[320]){0}, 320)
 
 static bool is_float(int dt) { return dt == SK_FLOAT16 || dt == SK_FLOAT32 || dt == SK_FLOAT64 || dt == SK_BFLOAT16; }
 static bool is_low(int dt) { return dt == SK_FLOAT16 || dt == SK_BFLOAT16; }
@@ -1022,7 +1028,7 @@ static V matmul_step(T *c, const sk_step *s, V a, V b)
 		fa = reshape_to(c, a, 2, fd, dv2);
 		rd2[0] = fd[0]; rd2[1] = b.d[1];
 		fr = nv(c, accdt, 2, rd2);
-		E(c, "    %s = stablehlo.dot_general %s, %s, contracting_dims = [1] x [0]%s : (%s, %s) -> %s\n", fr.n, fa.n, b.n, PREC(c), TY(&fa), TY(&b), TY(&fr));
+		E(c, "    %s = stablehlo.dot_general %s, %s, contracting_dims = [1] x [0]%s : (%s, %s) -> %s\n", fr.n, fa.n, b.n, PREC(c, s, fa, b), TY(&fa), TY(&b), TY(&fr));
 		for (int k = 0; k < na - 1; k++) { od[k] = a.d[k]; dvo[k] = a.d[k] < 0 ? dimv(c, &a, k) : NULL; }
 		od[na - 1] = b.d[1]; dvo[na - 1] = NULL;
 		r = reshape_to(c, fr, na, od, dvo);
@@ -1046,7 +1052,7 @@ static V matmul_step(T *c, const sk_step *s, V a, V b)
 			int64_t d3a[3] = { S, 1, K / S }, d3b[3] = { S, K / S, N }, dr[3] = { S, 1, N }, dn[2] = { 1, N }, od[ND];
 			V a3 = reshape_to(c, a, 3, d3a, NULL), b3 = reshape_to(c, b, 3, d3b, NULL), p3 = nv(c, accdt, 3, dr), sm = nv(c, accdt, 2, dn), init = konst(c, accdt, 0, 0.0), rr;
 
-			E(c, "    %s = stablehlo.dot_general %s, %s, batching_dims = [0] x [0], contracting_dims = [2] x [1]%s : (%s, %s) -> %s\n", p3.n, a3.n, b3.n, PREC(c), TY(&a3), TY(&b3), TY(&p3));
+			E(c, "    %s = stablehlo.dot_general %s, %s, batching_dims = [0] x [0], contracting_dims = [2] x [1]%s : (%s, %s) -> %s\n", p3.n, a3.n, b3.n, PREC(c, s, a3, b3), TY(&a3), TY(&b3), TY(&p3));
 			E(c, "    %s = stablehlo.reduce(%s init: %s) applies stablehlo.add across dimensions = [0] : (%s, %s) -> %s\n", sm.n, p3.n, init.n, TY(&p3), TYS(accdt), TY(&sm));
 			for (int k = 0; k < na - 1; k++) od[k] = a.d[k];
 			od[na - 1] = N;
@@ -1126,7 +1132,7 @@ static V matmul_step(T *c, const sk_step *s, V a, V b)
 			snprintf(con, sizeof con, "contracting_dims = [%d] x [%d]", na - 1, nb > 2 ? nbat : 0);
 			r = nv(c, accdt, rn, rd);
 			{ int q = 0; if (nb > 2) for (int k = 0; k < nbat; k++) r.sy[q++] = a.sy[k]; for (int k = 0; k < na - 1 - (nb > 2 ? nbat : 0); k++) r.sy[q++] = a.sy[(nb > 2 ? nbat : 0) + k]; r.sy[q] = b.sy[nb - 1]; }
-			E(c, "    %s = stablehlo.dot_general %s, %s, %s%s%s : (%s, %s) -> %s\n", r.n, a.n, b.n, bs, con, PREC(c), TY(&a), TY(&b), TY(&r));
+			E(c, "    %s = stablehlo.dot_general %s, %s, %s%s%s : (%s, %s) -> %s\n", r.n, a.n, b.n, bs, con, PREC(c, s, a, b), TY(&a), TY(&b), TY(&r));
 		}
 	}
 	if (a1 || b1) {   /* remove the added dimensions */

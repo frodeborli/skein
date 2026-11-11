@@ -193,7 +193,9 @@ struct Builder {
 	Ref less(const Opd &x, const Opd &y) { return bin("less", x, y); }
 	Ref equal(const Opd &x, const Opd &y) { return bin("equal", x, y); }
 	Ref maximum(const Opd &x, const Opd &y) { return bin("maximum", x, y); }
-	Ref matmul(const Opd &x, const Opd &y) { return bin("matmul", x, y); }
+	/* the precision of the products this builder makes (0: the program's): a matmul's gradients use the matmul's */
+	int64_t prec = 0;
+	Ref matmul(const Opd &x, const Opd &y) { return prec ? apply("matmul", { x, y }, { a_int("precision", prec) }) : bin("matmul", x, y); }
 	Ref cast(const Opd &x, int dt) { return apply("cast", { x }, { a_dtype("dtype", dt) }); }
 
 	Ref concat(const std::vector<Ref> &xs, int64_t axis)

@@ -271,6 +271,21 @@ typedef enum sk_attr_kind {
 	SK_ATTR_INTS, SK_ATTR_DIMS,               /* DIMS: shapes that may contain symbolic dimensions */
 	SK_ATTR_BYTES                             /* opaque bytes (e.g. the NodeProto of an ONNX operator) */
 } sk_attr_kind;
+/* The precision of Float32 products (PyTorch's torch.set_float32_matmul_precision levels): matmul's attribute `precision`, the attribute
+ * `precision` of the named operations that contain products (attention, attention_kv, gated_delta_rule, matmul_nbits, attention_grad), a graph's
+ * option matmul_precision (withBackend), the context's option matmul_precision; otherwise SK_MATMUL_PRECISION_DEFAULT. Only products of two
+ * Float32 operands are concerned (other dtypes have one meaning). The tolerances (relative to S = sum_k |a_ik b_kj|, the summands' magnitudes):
+ *   HIGHEST  Float32 products and accumulation: |error| <= K 2^-24 S
+ *   HIGH     at least TF32 (inputs rounded to 10 mantissa bits, or BFloat16x3), Float32 accumulation: |error| <= (2^-10 + K 2^-24) S
+ *   MEDIUM   inputs rounded to BFloat16, Float32 accumulation: |error| <= (2^-8 + 2^-17 + K 2^-24) S
+ * A backend runs a product only at a level whose tolerance it meets: an implementation of HIGHEST satisfies all three. A named operation's
+ * contract (op_schema) is stated at HIGHEST; at a lower level the tolerance of its Float32 products adds to it (gated_delta_rule's or matmul_nbits'
+ * Float32 results at HIGH: 1e-4 .. 1e-3 of the largest on XLA). */
+typedef enum sk_precision { SK_PRECISION_DEFAULT = 0, SK_PRECISION_MEDIUM = 1, SK_PRECISION_HIGH = 2, SK_PRECISION_HIGHEST = 3 } sk_precision;
+#define SK_MATMUL_PRECISION_DEFAULT SK_PRECISION_HIGH   /* the one place the default is chosen */
+SK_API const char *sk_precision_name(sk_precision p);           /* "medium", "high", "highest"; "default" for 0 */
+SK_API sk_status sk_precision_parse(const char *name, sk_precision *out);   /* the inverse (also "default") */
+
 typedef struct sk_attr {
 	const char *name;
 	sk_attr_kind kind;

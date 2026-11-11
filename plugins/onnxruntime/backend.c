@@ -349,6 +349,11 @@ static sk_status bo_compile(void *state, const sk_program *p, const char *const 
 	(void)state;
 	if (!bo_require()) return SK_E_BACKEND;
 	if (!bo_opts_parse(&opts, options, noptions)) return bo_host->fail(SK_E_VALUE, sk_last_error()->message);
+	for (uint32_t i = 0; i < p->nsteps; i++) {   /* a Float32 product at 'highest': ONNX Runtime's CUDA provider without TF32 (its default is TF32: 'high') */
+		const sk_step *q = &p->steps[i];
+		if (q->kind == SK_STEP_OP && q->op == SKOP_MATMUL && p->steps[q->operands[0]].dtype == SK_FLOAT32 && p->steps[q->operands[1]].dtype == SK_FLOAT32
+			&& sk_step_precision(p, q) == SK_PRECISION_HIGHEST) opts.no_tf32 = true;
+	}
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		if (!bo_step_supported(p, i, why, sizeof why)) { bo_fail(SK_E_VALUE, "The onnxruntime backend cannot run this graph: %s", why); return SK_E_VALUE; }
 	}
