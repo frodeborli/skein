@@ -425,3 +425,44 @@ concat, elementwise) is 1-3 % of the kernel time, and the operator wants cos/sin
 | Qwen3 1.7B Q8_0 | 452 -> 424 (397) | 649 -> 621 (594) | 244-251 (273) | 276-281 (304) |
 | Gemma 3 1B Q8_0 | 527 -> 501 (499) | 658 -> 632 (657) | 238-268 (284) | 327-329 (348) |
 | Qwen3-30B-A3B Q4_K_M | 898 -> 848 (821) | 1,329 -> 1,281 (1,254) | 144 -> 152 (152) | 184-185 (207) |
+
+## Round 18 (B): backward graphs on ggml
+
+`Skein\grad()` writes gradients in primitives (a named operation's through its decomposition; its forward value stays the named node). The plugin
+now translates what those graphs use (all exact, checked against the reference backend on every device in tests/ggml/primitives.phpt):
+
+| primitive | ggml |
+|---|---|
+| `where` | `get_rows` on the pairs (a, b) of each element, row `1 - c`: exact for infinities and NaN, which `c*a + (1-c)*b` is not (attention's `-inf` mask) |
+| `less`, `equal` | `step(b - a)`, `1 - step(abs(a - b))` (Bool held as Float32 0/1; NaN == x comes out true: left out of the tests) |
+| Bool `and`, `or`, `xor` | `mul`, `a + b - ab`, `abs(a - b)` |
+| `maximum` (general) | the select above on `step(b - a)` |
+| `max` along axes | reduced axes innermost, `argmax`, `get_rows` of the value at it (batched over the rows: no index arithmetic) |
+| `full` | `ggml_fill` (or `scale_bias` of an `arange`) |
+| `pad` with a value | `pad_ext` plus value times the padding |
+| `update_slice` | `ggml_set` on a copy; a run-time start: `set_rows` along that axis (the axis made the outer one of a matrix) |
+| `slice` | a run-time start: `get_rows`; a step on the innermost axis: the span viewed, then `get_rows` (a view cannot stride its innermost axis: before, such slices were wrong) |
+| `take` | any axis, vectors: `get_rows` on the matrix [rest, axis] |
+| `scatter_add` | `get_rows_back` on the same matrices, plus x |
+| `pow` | `exp(b log|a|)`, the sign for odd integer b, NaN for negative a and fractional b, 1 for b = 0 (within 1 ulp) |
+| `erf` | Abramowitz and Stegun 7.1.26 (`|error| <= 1.5e-7`; ggml has no erf) |
+| casts | to Bool, from Bool, float to integer (truncation), Int32 <-> Int64 |
+| Int64 captured tensors | converted to I32 once, when the plan is made |
+| values of 5 dimensions | the leading ones of 1 dropped before translation (attention's decomposition, `[B, Hk, G, T, D]` with B = 1) |
+
+Claims changed: `attention` and `attention_kv` only for head sizes ggml-cuda's flash attention has (40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512, 576),
+`gated_delta_rule` only for ggml-vulkan's (16, 32, 64, 128); others run as the decomposition, which now translates (claims are per program, not per device).
+The known defects of tests/ggml/named_ops.phpt went from 34 to 4 (Vulkan's precision, below).
+
+What runs where in a training step (tiny Llama, ggml-cuda; SKEIN_GGML_TRACE): forward kernels `RMS_NORM`, `ROPE`, `SILU` (Qwen3.5 also `GATED_DELTA_NET`,
+`SSM_CONV`, `L2_NORM`); everything of the backward as primitives: `MUL` 96, `CONT` 89 (permutes), `ADD` 60, `MUL_MAT` 59, `SUM_ROWS` 49, `DIV` 29, then `SET`,
+`SET_ROWS`, `GET_ROWS`, `GET_ROWS_BACK`, `ARGMAX`, `FILL`, `STEP`, `CONCAT`. ggml's backward kernels (`RMS_NORM_BACK`, `SOFT_MAX_BACK`, `ROPE_BACK`, `SILU_BACK`,
+`CROSS_ENTROPY_LOSS_BACK` (CUDA only), `OUT_PROD`, `OPT_STEP_ADAMW`) are not used: that needs backward operations in the IR (next step).
+
+Precision. ggml's Float32 x Float32 `mul_mat` is not Float32 on the GPUs of this box (plain ggml, plugins/ggml repro-style test, 16x64x128): ggml-cpu 8.9e-8,
+ggml-cuda 5.9e-4 (its MMF kernels use TF32 mma; cuBLAS is set to TF32 too; `NVIDIA_TF32_OVERRIDE=0` and `GGML_CUDA_FORCE_CUBLAS` change nothing), ggml-vulkan 2.6e-4
+(the shaders stage Float32 operands as Float16, coopmat or not). So gradients on the GPUs are within ~1e-2 relative (tiny Llama: CUDA worst 3.3e-3, Vulkan 1.2e-3;
+Qwen3.5: 9.1e-3 / 1.2e-2), on ggml-cpu like the reference. A 3xTF32 split (hi/lo operands) would buy Float32 accuracy for 3 products: not done.
+
+Upstream: ggml-cuda's and ggml-cpu's `supports_op` claim `ADD`/`MUL`/... with a Float32 src0 and a Float16 src1 into Float32, but binbcast.cu reads src1 as float
+(asserts) and binary-ops.cpp aborts. The plugin gives that combination to ggml-vulkan only.

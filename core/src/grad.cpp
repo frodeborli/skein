@@ -166,19 +166,24 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 		out[0] = b.slice(g, r);
 		break;
 	}
-	case SKOP_UPDATE_SLICE: {
+	case SKOP_UPDATE_SLICE: {   /* values: the slice of the gradient (a dynamic start: take() of start + 0 .. n - 1 along that axis, a static shape) */
 		Items vd = b.dims(in(1)), start;
 		std::vector<Range> r(vd.size());
+		std::vector<std::pair<size_t, Ref>> dyn;
 		for (size_t a = 0; a < vd.size(); a++) {
 			int64_t s = x->iv[2 * a], oi = x->iv[2 * a + 1];
 			Item st = oi ? Item(b.ref(x->in[oi])) : Item(s);
 			start.push_back(st);
+			if (oi) { dyn.push_back({ a, b.ref(x->in[oi]) }); continue; }   /* (whole here) */
 			r[a].start = bld::Bound(st);
-			if (st.is_int && vd[a].is_int) r[a].stop = bld::Bound(st.v + vd[a].v);
-			else r[a].stop = bld::Bound(Item(b.add(st.opd(), vd[a].opd())));
+			r[a].stop = vd[a].is_int ? bld::Bound(st.v + vd[a].v) : bld::Bound(Item(b.add(vd[a].opd(), st.v)));
 		}
 		if (diff(0)) out[0] = b.update_slice(g, b.zeros(in(1)), start);
-		if (diff(1)) out[1] = b.cast(b.slice(g, r), grad_dtype(x->in[1]->t.dtype));
+		if (diff(1)) {
+			Ref gv = b.slice(g, r);
+			for (auto &[a, st] : dyn) gv = b.take(gv, b.add(b.reshape(b.cast(st, SK_INT64), {}), b.arange(0, vd[a].opd(), 1, SK_INT64)), (int64_t)a);
+			out[1] = b.cast(gv, grad_dtype(x->in[1]->t.dtype));
+		}
 		break;
 	}
 	case SKOP_NEG: if (diff(0)) out[0] = b.un("neg", g); break;
