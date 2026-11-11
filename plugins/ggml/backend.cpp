@@ -464,6 +464,9 @@ struct Tr {
 	}
 
 	bool argmax(uint32_t i);
+	bool moe_router(uint32_t i);
+	ggml_cgraph *gf = nullptr;            /* the plan's graph: some patterns expand their nodes early, in the order ggml's fusions want */
+	std::map<int32_t, Val> pre;           /* steps a pattern has made already */
 	bool step(uint32_t i);
 	bool named(uint32_t i, const sk_step &s);
 };
@@ -529,6 +532,54 @@ bool Tr::argmax(uint32_t i)
 	return true;
 }
 
+/* a mixture's router, softmax(logits) -> topk (values and indices) -> values / sum(values): llama.cpp's sequence of nodes (soft_max, reshape, argsort,
+ * view, get_rows, reshape, sum_rows, clamp, div, reshape), expanded into the graph at once, which ggml-vulkan runs as one kernel (TOPK_MOE).
+ * The clamp of the sum to 2^-14 is llama.cpp's; here it changes nothing: the k largest of E probabilities sum to at least k / E (>= 2^-14 is checked) */
+bool Tr::moe_router(uint32_t i)
+{
+	const sk_step &t = p->steps[i];
+	int32_t sm = t.operands[0];
+	const sk_step &S = p->steps[sm];
+	if (!gf || S.kind != SK_STEP_OP || S.op != SKOP_SOFTMAX || !v[sm].t || v[sm].t->op != GGML_OP_SOFT_MAX || v[sm].t->type != GGML_TYPE_F32) return false;
+	ggml_tensor *probs = v[sm].t;
+	int64_t E = probs->ne[0], T = ggml_nrows(probs), k = t.iv[0];
+	if (T != 1 || !t.iv[2] || t.iv[1] != S.ndim - 1 || (double)k / (double)E < 6.103515625e-5) return false;
+	int32_t vs = -1, is = -1, sum = -1, dv = -1;
+	for (uint32_t j = 0; j < p->nsteps; j++) {
+		const sk_step &q = p->steps[j];
+		if (q.kind != SK_STEP_OP || q.noperands < 1 || q.operands[0] != sm || q.niv < 3 || q.iv[0] != k) continue;
+		if (q.op == SKOP_TOPK_VALUES) vs = (int32_t)j;
+		if (q.op == SKOP_TOPK_INDICES) is = (int32_t)j;
+	}
+	if (vs < 0 || is < 0) return false;
+	for (uint32_t j = 0; j < p->nsteps; j++) {
+		const sk_step &q = p->steps[j];
+		if (q.kind != SK_STEP_OP) continue;
+		if (q.op == SKOP_SUM && q.operands[0] == vs && !q.iv[1] && q.niv == 3 && (q.iv[2] == p->steps[vs].ndim - 1 || q.iv[2] == -1) && q.iv[0]) sum = (int32_t)j;
+	}
+	if (sum < 0) return false;
+	for (uint32_t j = 0; j < p->nsteps; j++) {
+		const sk_step &q = p->steps[j];
+		if (q.kind == SK_STEP_OP && q.op == SKOP_DIV && q.operands[0] == vs && q.operands[1] == sum) dv = (int32_t)j;
+	}
+	if (dv < 0 || p->steps[vs].dtype != SK_FLOAT32 || p->steps[dv].dtype != SK_FLOAT32) return false;
+	int64_t nev[4], nes[4], ned[4], nei[4];
+	if (!ne_of(p->steps[vs], nev) || !ne_of(p->steps[sum], nes) || !ne_of(p->steps[dv], ned) || !ne_of(p->steps[is], nei)) return false;
+	ggml_tensor *probs3 = ggml_reshape_3d(g, probs, 1, E, T);
+	ggml_tensor *sel = ggml_argsort_top_k(g, probs, (int)k);                    /* [k, T] I32 */
+	ggml_tensor *w = ggml_reshape_2d(g, ggml_get_rows(g, probs3, sel), k, T);   /* [k, T] */
+	ggml_tensor *ws = ggml_sum_rows(g, w);
+	ggml_tensor *wd = ggml_div(g, w, ggml_clamp(g, ws, 6.103515625e-5f, INFINITY));
+	ggml_tensor *w3 = ggml_reshape_3d(g, wd, 1, k, T);
+	ggml_build_forward_expand(gf, w3);
+	pre[vs] = { ggml_reshape_4d(g, w, nev[0], nev[1], nev[2], nev[3]), SK_FLOAT32 };
+	pre[is] = { ggml_reshape_4d(g, sel, nei[0], nei[1], nei[2], nei[3]), SK_INT32 };
+	pre[sum] = { ggml_reshape_4d(g, ws, nes[0], nes[1], nes[2], nes[3]), SK_FLOAT32 };
+	pre[dv] = { ggml_reshape_4d(g, w3, ned[0], ned[1], ned[2], ned[3]), SK_FLOAT32 };
+	v[i] = pre[(int32_t)i];
+	return true;
+}
+
 bool Tr::step(uint32_t i)
 {
 	const sk_step &s = p->steps[i];
@@ -569,6 +620,7 @@ bool Tr::step(uint32_t i)
 		if (s.dtype >= 0 && !is_floatish(s.dtype) && s.dtype != SK_INT32 && s.dtype != SK_INT64) return no("a scalar of dtype %d", s.dtype);
 		return true;
 	}
+	{ auto pit = pre.find((int32_t)i); if (pit != pre.end()) { v[i] = pit->second; return true; } }
 	if (s.op == SKOP_CAST && !is_floatish(s.dtype) && argmax(i)) return true;
 	if (s.op != SKOP_MATMUL_NBITS && s.op != SKOP_RESULT)
 		for (uint32_t j = 0; j < s.noperands; j++) {
@@ -590,7 +642,14 @@ bool Tr::step(uint32_t i)
 	ggml_tensor *r = nullptr;
 	if (dt >= 0 && !is_floatish(dt) && dt != SK_INT32 && dt != SK_INT64 && !(s.op == SKOP_TAKE && SK_DTYPE_IS_QUANT(dt)) && !(s.op == SKOP_CAST && dt == SK_Q8_1)) return no("%s of dtype %d", s.op_name, dt);
 	switch (s.op) {
-	case SKOP_RESHAPE: case SKOP_CONTIGUOUS: r = shaped(O(0).t, ne); dt = O(0).dt; break;
+	case SKOP_RESHAPE: case SKOP_CONTIGUOUS: {
+		ggml_tensor *x0 = O(0).t;
+		bool same = x0->ne[0] == ne[0] && x0->ne[1] == ne[1] && x0->ne[2] == ne[2] && x0->ne[3] == ne[3];
+		r = same && uses[s.operands[0]] == 1 && x0->op == GGML_OP_ADD ? x0 : shaped(x0, ne);   /* (a sum of adds reshaped to its own shape, read only here: no
+		                                                                                          * node, so the residual add that follows joins ggml's MULTI_ADD) */
+		dt = O(0).dt;
+		break;
+	}
 	case SKOP_PERMUTE_DIMS: r = permute(*this, O(0).t, nd, s.iv); dt = O(0).dt; break;
 	case SKOP_BROADCAST_TO: r = ggml_repeat(g, f32(O(0).t), shape_tmpl(ne)); dt = O(0).dt; r = as_dt(r, dt); break;
 	case SKOP_SLICE: {
@@ -648,7 +707,21 @@ bool Tr::step(uint32_t i)
 		}
 		r = as_dt(O(0).t, dt);
 		break;
-	case SKOP_MUL:   /* silu(a) * b, the silu read by nothing else: one kernel (ggml's GLU), in the dtype of the product (the decomposition
+	case SKOP_MUL:   /* the chosen experts' outputs [k, 1, hid] (a reshape of ggml_mul_mat_id's [hid, k, 1]) times their weights [k, 1, 1]: the product on
+	                 * mul_mat_id's own result, which ggml-vulkan fuses into it (MUL_MAT_ID_MUL); the result read as ours through a reshape */
+		for (int j = 0; j < 2; j++) {
+			ggml_tensor *e = O(j).t, *w_ = O(1 - j).t;
+			if (!e || !w_ || e->op != GGML_OP_RESHAPE || e->src[0]->op != GGML_OP_MUL_MAT_ID || e->src[0]->type != GGML_TYPE_F32 || w_->type != GGML_TYPE_F32) continue;
+			ggml_tensor *mm = e->src[0];
+			if (ggml_nelements(w_) != mm->ne[1] || mm->ne[2] != 1 || dt != SK_FLOAT32) continue;
+			ggml_tensor *w3 = w_->op == GGML_OP_RESHAPE && ggml_nelements(w_->src[0]) == ggml_nelements(w_) && ggml_is_contiguous(w_->src[0]) ? w_->src[0] : w_;
+			w3 = ggml_reshape_3d(g, cont(w3), 1, mm->ne[1], 1);
+			ggml_tensor *m = ggml_mul(g, mm, w3);
+			r = shaped(m, ne);
+			break;
+		}
+		if (r) break;
+		/* silu(a) * b, the silu read by nothing else: one kernel (ggml's GLU), in the dtype of the product (the decomposition
 	                 * rounds silu(a) to it first: the fusion that the onnxruntime translation also makes, within silu's contract) */
 		for (int j = 0; j < 2; j++) {   /* (and gelu(a) * b: ggml's GEGLU, with gelu's own kernel arithmetic; not on the CPU, whose tanh gelu reads a Float16 table) */
 			const sk_step &sl = p->steps[s.operands[j]];
@@ -698,6 +771,21 @@ bool Tr::step(uint32_t i)
 	case SKOP_SUM: {
 		const sk_step &x = p->steps[s.operands[0]];
 		bool all = s.iv[1] != 0;
+		{   /* the sum over the chosen experts of their weighted outputs [k, 1, hid] (a reshape of [hid, k, 1]): views of the k rows added one after the
+			 * other, as llama.cpp writes it (ggml-vulkan adds them in one kernel, MULTI_ADD); the summation order is free */
+			ggml_tensor *e = O(0).t;
+			if (!all && s.niv == 3 && s.iv[2] == 0 && x.ndim == 3 && x.dims[1] == 1 && e && e->op == GGML_OP_RESHAPE && e->src[0]->type == GGML_TYPE_F32 && e->src[0]->ne[2] == 1
+				&& e->src[0]->ne[1] == x.dims[0] && e->src[0]->ne[1] > 1 && e->src[0]->ne[1] <= 16 && ggml_is_contiguous(e->src[0]) && gf) {
+				ggml_tensor *m = e->src[0];
+				std::vector<ggml_tensor *> rows;
+				for (int64_t k = 0; k < m->ne[1]; k++) { rows.push_back(ggml_view_2d(g, m, m->ne[0], 1, m->nb[2], (size_t)k * m->nb[1])); ggml_build_forward_expand(gf, rows.back()); }
+				ggml_tensor *acc = rows[0];
+				for (size_t k = 1; k < rows.size(); k++) { acc = ggml_add(g, acc, rows[k]); ggml_build_forward_expand(gf, acc); }
+				bool same = acc->ne[0] == ne[0] && acc->ne[1] == ne[1] && acc->ne[2] == ne[2] && acc->ne[3] == ne[3];
+				r = as_dt(same ? acc : shaped(acc, ne), dt);   /* (no reshape node when none is needed: the residual add that follows joins the adds) */
+				break;
+			}
+		}
 		bool red[4] = { false, false, false, false };
 		int xn = x.ndim;
 		if (all) for (int a = 0; a < xn; a++) red[a] = true;
@@ -787,6 +875,7 @@ bool Tr::step(uint32_t i)
 		break;
 	}
 	case SKOP_TOPK_VALUES: case SKOP_TOPK_INDICES: {   /* ggml's argsort (descending) of a row: the order of equal values (and of NaN) is ggml's, not the lower index first */
+		if (moe_router(i)) return true;
 		const sk_step &x = p->steps[s.operands[0]];
 		int64_t k = s.iv[0], ax = s.iv[1];
 		if (ax != x.ndim - 1 || !s.iv[2]) return no("topk() other than the largest along the last axis");
@@ -1271,6 +1360,8 @@ bool translate(Plan *pl, const sk_program *p, bool check, char *why, size_t whyl
 	std::map<ggml_tensor *, uint32_t> made_by;
 	ggml_tensor *last_seen = nullptr;
 	static bool tm = getenv("SKEIN_GGML_TRACE") != nullptr;   /* stderr: the nodes per operation of each large plan, the time of each run */
+	pl->gf = ggml_new_graph_custom(pl->gctx, nt, false);
+	tr.gf = pl->gf;
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		bool ok = tr.step(i);
 		if (tm && !check && p->nsteps > 300) {
@@ -1285,7 +1376,6 @@ bool translate(Plan *pl, const sk_program *p, bool check, char *why, size_t whyl
 			tr.why[0] = 0;
 		}
 	}
-	pl->gf = ggml_new_graph_custom(pl->gctx, nt, false);
 	for (uint32_t k = 0; k < p->noutputs; k++) {
 		int32_t sl = p->outputs[k];
 		Val &v = tr.v[sl];
