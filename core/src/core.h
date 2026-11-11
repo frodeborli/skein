@@ -218,6 +218,7 @@ struct sk_context {
 };
 
 namespace sk {
+	std::shared_ptr<void> rope_memo;       /* ops.cpp: rope's tables of the last positions decomposed (released with the context) */
 void plans_clear(sk_context *ctx);
 /* the context whose hint function receives plugins' log messages on this thread (set for the duration of sk_run()) */
 extern thread_local sk_context *tl_hint_ctx;
