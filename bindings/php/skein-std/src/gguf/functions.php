@@ -81,41 +81,43 @@ function save(string $path, array $metadata, array $tensors): void
 }
 
 /**
- * A Llama-architecture model (Llama 2 and 3, SmolLM2, Mistral without sliding windows ...) as a GGUF file that llama.cpp loads: the metadata and
- * tokenizer convert_hf_to_gguf.py writes (llama.* hyperparameters, the byte-level BPE vocabulary with token types and merges, the special token ids),
- * the query and key weights permuted to llama.cpp's rotary layout, Llama 3's rope_freqs, and the weights in $type: 'f32', 'f16', 'bf16' (as
- * convert_hf_to_gguf.py), 'q8_0' or 'q4_k' (every matrix, as llama-quantize --pure from the Float32 values, bit for bit: Skein\quantize_blocks()).
- * Vectors (norms) stay F32. $weights: Hugging Face names (a model directory, or a trained or merged model: Weights::withTensors()); $dir: its
- * config.json and tokenizer files.
+ * A model as a GGUF file that llama.cpp loads, as convert_hf_to_gguf.py writes it: the architecture's metadata, the tokenizer (byte-level BPE), the
+ * tensors under llama.cpp's names and the weights in $type: 'f32', 'f16', 'bf16' (as the converter), 'q8_0' or 'q4_k' (every matrix, as
+ * llama-quantize --pure from the Float32 values, bit for bit: Skein\quantize_blocks(); with its fallback: Q4_K's rows that are not whole
+ * 256-blocks Q5_0). Vectors (norms, biases) stay F32. $weights: Hugging Face
+ * names (a model directory, or a trained or merged model: Weights::withTensors()); $dir: its config.json and tokenizer files.
  *
- * Other architectures need their tensor names and metadata keys (and Qwen2/3, Gemma: no query/key permutation; Gemma: norms stored as w + 1 ...): not written.
+ * Architectures (config.json's model_type): llama (Llama 2 and 3, SmolLM2, Mistral without sliding windows: the query and key weights permuted to
+ * llama.cpp's rotary layout, Llama 3's rope_freqs), qwen2 (Qwen2, Qwen2.5: q/k/v biases), qwen3 (q_norm, k_norm). Others need their names and keys
+ * (Gemma 3: norms stored as w + 1, sliding-window keys; Phi-3: the fused products): not written.
  */
-function export_llama(string $path, SafetensorsWeights $weights, string $dir, string $type = 'bf16', ?string $name = null): void
+function export(string $path, SafetensorsWeights $weights, string $dir, string $type = 'bf16', ?string $name = null): void
 {
     $c = \Skein\models\config($dir);
-    if (($c['model_type'] ?? '') !== 'llama') throw new \InvalidArgumentException("gguf\\export_llama(): $dir is a '{$c['model_type']}' model");
+    $a = (string)($c['model_type'] ?? '');
+    if (!in_array($a, ['llama', 'qwen2', 'qwen3'], true)) throw new \InvalidArgumentException("gguf\\export(): $dir is a '$a' model (written: llama, qwen2, qwen3)");
     $type = strtolower($type);
-    $fileType = ['f32' => 0, 'f16' => 1, 'q8_0' => 7, 'q4_k' => 14, 'bf16' => 32][$type] ?? throw new \InvalidArgumentException("gguf\\export_llama(): no type '$type'");
+    $fileType = ['f32' => 0, 'f16' => 1, 'q8_0' => 7, 'q4_k' => 14, 'bf16' => 32][$type] ?? throw new \InvalidArgumentException("gguf\\export(): no type '$type'");
     $heads = (int)$c['num_attention_heads'];
     $kvHeads = (int)($c['num_key_value_heads'] ?? $heads);
     $hidden = (int)$c['hidden_size'];
     $hd = (int)($c['head_dim'] ?? intdiv($hidden, $heads));
-    $a = 'llama';
     $meta = [
         'general.architecture' => $a, 'general.type' => 'model', 'general.name' => $name ?? basename(rtrim($dir, '/')),
         "$a.block_count" => (int)$c['num_hidden_layers'], "$a.context_length" => (int)($c['max_position_embeddings'] ?? 4096),
         "$a.embedding_length" => $hidden, "$a.feed_forward_length" => (int)$c['intermediate_size'],
         "$a.attention.head_count" => $heads, "$a.attention.head_count_kv" => $kvHeads,
         "$a.rope.freq_base" => (float)($c['rope_theta'] ?? $c['rope_parameters']['rope_theta'] ?? 10000.0), "$a.attention.layer_norm_rms_epsilon" => (float)($c['rms_norm_eps'] ?? 1e-6),
-        "$a.attention.key_length" => $hd, "$a.attention.value_length" => $hd,
-        'general.file_type' => $fileType, "$a.vocab_size" => (int)$c['vocab_size'], "$a.rope.dimension_count" => $hd,
+    ] + (isset($c['head_dim']) ? ["$a.attention.key_length" => $hd, "$a.attention.value_length" => $hd] : []) + [
+        'general.file_type' => $fileType,
+    ] + ($a === 'llama' ? ["$a.vocab_size" => (int)$c['vocab_size'], "$a.rope.dimension_count" => $hd] : []) + [
         'general.quantization_version' => 2,
     ] + (is_file("$dir/tokenizer.json") ? tokenizer_metadata($dir, (int)$c['vocab_size']) : []);   /* (no tokenizer.json: none; llama.cpp needs one, Skein does not) */
     $rs = $c['rope_scaling'] ?? null;
     if ($rs && ($rs['rope_type'] ?? $rs['type'] ?? '') === 'linear') $meta += ["$a.rope.scaling.type" => 'linear', "$a.rope.scaling.factor" => (float)$rs['factor']];
 
     $tensors = [];
-    if ($rs && ($rs['rope_type'] ?? '') === 'llama3') $tensors['rope_freqs.weight'] = llama3_rope_freqs($hd, (float)$c['rope_theta'], $rs);
+    if ($a === 'llama' && $rs && ($rs['rope_type'] ?? '') === 'llama3') $tensors['rope_freqs.weight'] = llama3_rope_freqs($hd, (float)$c['rope_theta'], $rs);
     $names = array_flip(HF_NAMES);
     foreach ($weights->names() as $hf) {
         if (preg_match('/^model\.layers\.(\d+)\.(.+)\.(weight|bias)$/', $hf, $m)) {
@@ -123,10 +125,9 @@ function export_llama(string $path, SafetensorsWeights $weights, string $dir, st
         } else {
             $g = ['model.embed_tokens.weight' => 'token_embd.weight', 'model.norm.weight' => 'output_norm.weight', 'lm_head.weight' => 'output.weight'][$hf] ?? null;
         }
-        if ($g === null) throw new \RuntimeException("gguf\\export_llama(): no GGUF name for '$hf'");
-        if ($g === 'output.weight' && !empty($c['tie_word_embeddings'])) continue;
+        if ($g === null) throw new \RuntimeException("gguf\\export(): no GGUF name for '$hf'");
         $t = $weights->get($hf);
-        if (str_ends_with($g, 'attn_q.weight') || str_ends_with($g, 'attn_k.weight')) {   /* convert_hf_to_gguf.py's permute: rotate-half pairs to adjacent pairs */
+        if ($a === 'llama' && (str_ends_with($g, 'attn_q.weight') || str_ends_with($g, 'attn_k.weight'))) {   /* convert_hf_to_gguf.py's permute: rotate-half pairs to adjacent pairs */
             $n = str_ends_with($g, 'attn_q.weight') ? $heads : $kvHeads;
             [$rows, $cols] = $t->shape->toArray();
             $t = \Skein\reshape(\Skein\permute_dims(\Skein\reshape($t, [$n, 2, intdiv($rows, 2 * $n), $cols]), [0, 2, 1, 3]), [$rows, $cols]);
@@ -137,15 +138,29 @@ function export_llama(string $path, SafetensorsWeights $weights, string $dir, st
             'f32' => \Skein\cast($t, DType::Float32)->compute(),
             'f16' => \Skein\cast($t, DType::Float16)->compute(),
             'bf16' => \Skein\cast($t, DType::BFloat16)->compute(),
-            default => ['type' => strtoupper($type), 'shape' => $shape, 'bytes' => fn() => \Skein\quantize_blocks(\Skein\contiguous(\Skein\cast($t, DType::Float32))->compute(), $type)->buffer->toString()],
+            default => (function () use ($t, $type, $shape, $hf) {
+                /* llama-quantize's fallback: Q4_K needs rows of whole 256-blocks, else Q5_0, else (rows not of 32) F16; Q8_0 has none */
+                $q = $type === 'q4_k' && end($shape) % 256 ? 'q5_0' : $type;
+                if (end($shape) % 32) {
+                    if ($type === 'q8_0') throw new \RuntimeException("gguf\\export(): '$hf' has rows of " . end($shape) . ' values, not whole Q8_0 blocks of 32');
+                    return \Skein\cast($t, DType::Float16)->compute();
+                }
+                return ['type' => strtoupper($q), 'shape' => $shape, 'bytes' => fn() => \Skein\quantize_blocks(\Skein\contiguous(\Skein\cast($t, DType::Float32))->compute(), $q)->buffer->toString()];
+            })(),
         };
     }
     save($path, $meta, $tensors);
 }
 
-/** GGUF tensor names (after blk.N.) => Hugging Face names (after model.layers.N.), Llama */
+/** @deprecated the name of round 25: export() */
+function export_llama(string $path, SafetensorsWeights $weights, string $dir, string $type = 'bf16', ?string $name = null): void
+{
+    export($path, $weights, $dir, $type, $name);
+}
+
+/** GGUF tensor names (after blk.N.) => Hugging Face names (after model.layers.N.): Llama, Qwen2, Qwen3 */
 const HF_NAMES = [
-    'attn_norm' => 'input_layernorm', 'ffn_norm' => 'post_attention_layernorm',
+    'attn_norm' => 'input_layernorm', 'ffn_norm' => 'post_attention_layernorm', 'attn_q_norm' => 'self_attn.q_norm', 'attn_k_norm' => 'self_attn.k_norm',
     'attn_q' => 'self_attn.q_proj', 'attn_k' => 'self_attn.k_proj', 'attn_v' => 'self_attn.v_proj', 'attn_output' => 'self_attn.o_proj',
     'ffn_gate' => 'mlp.gate_proj', 'ffn_up' => 'mlp.up_proj', 'ffn_down' => 'mlp.down_proj',
 ];
@@ -174,7 +189,7 @@ function llama3_rope_freqs(int $dim, float $theta, array $rs): Tensor
 
 /**
  * The tokenizer metadata of a byte-level BPE tokenizer.json, as convert_hf_to_gguf.py writes it (model gpt2): the tokens by id (gaps: "[PAD<id>]"),
- * their types (1 normal, 3 control: special added tokens, 4 user-defined: other added tokens and the gaps), the merges ("a b"), the special token
+ * their types (1 normal, 3 control: special added tokens and added tokens that look special, 4 user-defined: other added tokens, 5 unused: the gaps), the merges ("a b"), the special token
  * ids and add_bos_token. The pre-tokenizer: "llama-bpe" for Llama 3's split pattern (others: not recognised here).
  */
 function tokenizer_metadata(string $dir, int $vocabSize): array
@@ -188,14 +203,20 @@ function tokenizer_metadata(string $dir, int $vocabSize): array
     foreach ($j['added_tokens'] ?? [] as $t) { $byId[$t['id']] = $t['content']; $added[$t['id']] = $t['special'] ?? false; }
     $tokens = $types = [];
     for ($i = 0; $i < $vocabSize; $i++) {
-        if (!isset($byId[$i])) { $tokens[] = "[PAD$i]"; $types[] = 4; continue; }
-        $tokens[] = (string)$byId[$i];
-        $types[] = isset($added[$i]) ? ($added[$i] ? 3 : 4) : 1;
+        if (!isset($byId[$i])) { $tokens[] = "[PAD$i]"; $types[] = 5; continue; }   /* (UNUSED) */
+        $t = (string)$byId[$i];
+        $tokens[] = $t;
+        $looksSpecial = in_array($t, ['<pad>', '<mask>', '<2mass>', '[@BOS@]'], true) || (str_starts_with($t, '<|') && str_ends_with($t, '|>'))
+            || (str_starts_with($t, '<｜') && str_ends_with($t, '｜>')) || str_starts_with($t, '<start_of_') || str_starts_with($t, '<end_of_');   /* (the converter's does_token_look_special) */
+        $types[] = isset($added[$i]) ? ($added[$i] || $looksSpecial ? 3 : 4) : 1;   /* CONTROL, USER_DEFINED, NORMAL */
     }
     $merges = array_map(fn($m) => is_array($m) ? implode(' ', $m) : $m, $j['model']['merges'] ?? []);
     $split = json_encode($j['pre_tokenizer'] ?? null);
-    $pre = str_contains($split, '(?i:\'s|\'t|\'re|\'ve|\'m|\'ll|\'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|\\\\p{N}{1,3}') ? 'llama-bpe'
-        : throw new \RuntimeException("$dir: a pre-tokenizer this exporter does not know (llama.cpp names it by the hash of its output)");
+    $pre = match (true) {   /* (llama.cpp names a pre-tokenizer by the hash of its output; these are the split patterns of the two it calls so) */
+        str_contains($split, '(?i:\'s|\'t|\'re|\'ve|\'m|\'ll|\'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|\\\\p{N}{1,3}') => 'llama-bpe',
+        str_contains($split, '(?i:\'s|\'t|\'re|\'ve|\'m|\'ll|\'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|\\\\p{N}| ?') => 'qwen2',
+        default => throw new \RuntimeException("$dir: a pre-tokenizer this exporter does not know (llama.cpp names it by the hash of its output)"),
+    };
     $id = function (string $key) use ($tc, $byId, $cfg): ?int {
         $tok = $tc[$key] ?? null;
         if (is_array($tok)) $tok = $tok['content'] ?? null;

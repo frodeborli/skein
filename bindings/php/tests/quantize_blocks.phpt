@@ -45,4 +45,4 @@ q8_0: back within half a step: yes
 q4_k: the zero block is zero bytes: yes
 q4_k: back within a step of 3 / 15: yes
 ValueError: Skein\quantize_blocks(): Argument #1 ($x) must have a last dimension of whole blocks of 32
-ValueError: Skein\quantize_blocks(): Argument #2 ($format) must be "q8_0" or "q4_k"
+ValueError: Skein\quantize_blocks(): Argument #2 ($format) must be "q8_0", "q5_0" or "q4_k"

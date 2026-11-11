@@ -384,8 +384,8 @@ function causal_conv1d(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression
  */
 function quantized(\Buffers\Tensor $bytes, string $format, array $shape): Expression {}
 /**
- * The blocks of $x (a host Float32 Tensor, contiguous, its last dimension whole blocks: 32 for "q8_0", 256 for "q4_k") in a GGUF format: the bytes
- * llama.cpp's quantize_row_q8_0_ref and quantize_row_q4_K_ref write (llama-quantize without an importance matrix), bit for bit. A UInt8 Tensor
+ * The blocks of $x (a host Float32 Tensor, contiguous, its last dimension whole blocks: 32 for "q8_0" and "q5_0", 256 for "q4_k") in a GGUF format: the bytes
+ * llama.cpp's quantize_row_q8_0_ref, quantize_row_q5_0_ref and quantize_row_q4_K_ref write (llama-quantize without an importance matrix), bit for bit. A UInt8 Tensor
  * [..., the bytes of a row]; quantized($blocks, $format, $x->shape) reads it back.
  */
 function quantize_blocks(\Buffers\Tensor $x, string $format): \Buffers\Tensor {}

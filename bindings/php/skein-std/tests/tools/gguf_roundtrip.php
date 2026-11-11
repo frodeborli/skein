@@ -30,7 +30,7 @@ foreach (['bf16', 'q8_0', 'q4_k'] as $type) {
     $files[$type] = $f;
     if (getenv('SKEIN_GGUF_REUSE') && is_file($f)) continue;
     $t0 = microtime(true);
-    Skein\gguf\export_llama($f, $merged, $dir, $type, 'Llama 3.2 1B + LoRA (Skein)');
+    Skein\gguf\export($f, $merged, $dir, $type, 'Llama 3.2 1B + LoRA (Skein)');
     printf("export %s: %.0f MB in %.1f s\n", $type, filesize($f) / 1e6, microtime(true) - $t0);
 }
 

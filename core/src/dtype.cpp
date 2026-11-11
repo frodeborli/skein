@@ -267,7 +267,7 @@ void store(int dt, uint8_t *p, int64_t i, const wide *w)
 	case SK_BCOMPLEX32: st<uint16_t>(p + i * 4, buf_enc_BFLOAT16(w->cls == K_COMPLEX ? w->re : d)); st<uint16_t>(p + i * 4 + 2, buf_enc_BFLOAT16(w->im)); return;
 	case SK_COMPLEX64: st<float>(p + i * 8, (float)(w->cls == K_COMPLEX ? w->re : d)); st<float>(p + i * 8 + 4, (float)w->im); return;
 	case SK_COMPLEX128: st<double>(p + i * 16, w->cls == K_COMPLEX ? w->re : d); st<double>(p + i * 16 + 8, w->im); return;
-	default: return;   /* the block-quantised formats are read only (cast() into them is a type error), but Q8_0, Q4_K and Q8_1: by blocks, in convert() */
+	default: return;   /* the block-quantised formats are read only (cast() into them is a type error), but Q8_0, Q5_0, Q4_K and Q8_1: by blocks, in convert() */
 	}
 }
 
@@ -302,6 +302,28 @@ SK_NO_CONTRACT static void quant_q8_0(const float *x, uint8_t *b)
 	const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
 	put16(b, buf_enc_FLOAT16(d));
 	for (int j = 0; j < 32; j++) b[2 + j] = (uint8_t)(int8_t)roundf(x[j] * id);
+}
+
+/* quantize_row_q5_0_ref, one block of 32: d = max / -16 (max: the value of the largest magnitude), q = min(31, (int8_t)(x / d + 16.5)), the fifth
+ * bits in qh (little-endian uint32) */
+SK_NO_CONTRACT static void quant_q5_0(const float *x, uint8_t *b)
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+	float amax = 0.0f, max = 0.0f;
+	for (int j = 0; j < 32; j++) if (amax < std::fabs(x[j])) { amax = std::fabs(x[j]); max = x[j]; }
+	const float d = max / -16, id = d ? 1.0f / d : 0.0f;
+	put16(b, buf_enc_FLOAT16(d));
+	uint32_t qh = 0;
+	for (int j = 0; j < 16; ++j) {
+		const float x0 = x[j] * id, x1 = x[16 + j] * id;
+		const uint8_t xi0 = (uint8_t)std::min(31, (int)(int8_t)(x0 + 16.5f)), xi1 = (uint8_t)std::min(31, (int)(int8_t)(x1 + 16.5f));
+		b[6 + j] = (uint8_t)((xi0 & 0x0F) | ((xi1 & 0x0F) << 4));
+		qh |= ((xi0 & 0x10u) >> 4) << (j + 0);
+		qh |= ((xi1 & 0x10u) >> 4) << (j + 16);
+	}
+	b[2] = (uint8_t)qh; b[3] = (uint8_t)(qh >> 8); b[4] = (uint8_t)(qh >> 16); b[5] = (uint8_t)(qh >> 24);
 }
 
 /* make_qkx2_quants: the scale and (negated) min of 4-bit levels L for n values with weights, by a search over nstep + 1 inverse scales */
@@ -432,7 +454,7 @@ void convert(int src_dtype, const uint8_t *src, int64_t src_stride, int dst_dtyp
 	bool sp = dtypes[src_dtype].size == 0, dp = dtypes[dst_dtype].size == 0;
 
 	std::call_once(tab_once, tab_init);
-	if (dst_dtype == SK_Q8_0 || dst_dtype == SK_Q4_K) {   /* whole blocks (n a multiple of 32 or 256, dst the first block): llama.cpp's reference quantisers of the values as Float32 */
+	if (dst_dtype == SK_Q8_0 || dst_dtype == SK_Q4_K || dst_dtype == SK_Q5_0) {   /* whole blocks (n a multiple of 32 or 256, dst the first block): llama.cpp's reference quantisers of the values as Float32 */
 		const int be = dtypes[dst_dtype].block, bb = dtypes[dst_dtype].block_bytes;
 		float v[256];
 		for (int64_t k0 = 0; k0 + be <= n; k0 += be) {
@@ -442,6 +464,7 @@ void convert(int src_dtype, const uint8_t *src, int64_t src_stride, int dst_dtyp
 				v[j] = (float)w.re;
 			}
 			if (dst_dtype == SK_Q8_0) quant_q8_0(v, dst + (k0 / be) * bb);
+			else if (dst_dtype == SK_Q5_0) quant_q5_0(v, dst + (k0 / be) * bb);
 			else quant_q4_k(v, dst + (k0 / be) * bb);
 		}
 		return;

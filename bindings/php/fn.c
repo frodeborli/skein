@@ -1291,7 +1291,8 @@ ZEND_FUNCTION(Skein_quantize_blocks)
 	ZEND_PARSE_PARAMETERS_START(2, 2) Z_PARAM_OBJ_OF_CLASS(t, buffers_get_class(BUFFERS_CE_TENSOR)) Z_PARAM_STR(fmt) ZEND_PARSE_PARAMETERS_END();
 	if (zend_string_equals_literal(fmt, "q8_0")) dt = SK_Q8_0;
 	else if (zend_string_equals_literal(fmt, "q4_k")) dt = SK_Q4_K;
-	else { zend_argument_value_error(2, "must be \"q8_0\" or \"q4_k\""); RETURN_THROWS(); }
+	else if (zend_string_equals_literal(fmt, "q5_0")) dt = SK_Q5_0;
+	else { zend_argument_value_error(2, "must be \"q8_0\", \"q5_0\" or \"q4_k\""); RETURN_THROWS(); }
 	if (buffers_tensor_get_info(t, &ti) == FAILURE || buffers_buffer_get_info(ti.buffer, &bi) == FAILURE) RETURN_THROWS();
 	if (ti.dtype != BUFFERS_DT_FLOAT32 || !bi.host_accessible || ti.ndim < 1) { zend_argument_type_error(1, "must be a host Float32 Tensor of at least one dimension"); RETURN_THROWS(); }
 	for (int i = ti.ndim - 1; i >= 0; i--) { if (ti.shape[i] > 1 && ti.strides[i] != acc) { zend_argument_value_error(1, "must be contiguous"); RETURN_THROWS(); } acc *= ti.shape[i]; }

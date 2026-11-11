@@ -6,7 +6,7 @@ from gguf import GGUFReader
 
 a, b = GGUFReader(sys.argv[1]), GGUFReader(sys.argv[2])
 only_tensors = '--tensors-only' in sys.argv
-COSMETIC = {'general.name', 'general.basename', 'general.size_label', 'general.sampling.top_p', 'general.sampling.temp', 'general.finetune', 'general.quantized_by'}
+COSMETIC = {'general.name', 'general.basename', 'general.size_label', 'general.sampling.top_p', 'general.sampling.temp', 'general.sampling.top_k', 'general.finetune', 'general.quantized_by'}
 bad = 0
 if not only_tensors:
     ka, kb = set(a.fields), set(b.fields)

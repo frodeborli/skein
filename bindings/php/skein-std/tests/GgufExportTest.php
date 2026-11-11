@@ -5,7 +5,7 @@
 t('gguf: the tiny Llama exported (F32, query and key permuted to llama.cpp\'s rotary layout) and loaded back matches transformers (logits within 2e-4, every greedy token); the metadata typed as llama.cpp reads it', function () {
     $dir = __DIR__ . '/data/llama-tiny';
     $f = sys_get_temp_dir() . '/skein-tiny-' . getmypid() . '.gguf';
-    Skein\gguf\export_llama($f, new Skein\safetensors\Weights($dir), $dir, 'f32');
+    Skein\gguf\export($f, new Skein\safetensors\Weights($dir), $dir, 'f32');
     try {
         $g = new Skein\gguf\GgufFile($f);
         check($g->metadata['general.architecture'] === 'llama' && $g->metadata['llama.block_count'] === 2 && $g->metadata['llama.attention.head_count_kv'] === 2
