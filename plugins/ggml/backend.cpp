@@ -78,9 +78,10 @@ struct Dev {
 	bool metal = false;                   /* ggml-metal: claims MUL_MAT of every block-quantised weight with a Float16 activation, but has only the
 	                                       * Float32 activation's matrix-vector kernels (kernel_mul_mv_q5_0_f16 does not exist: a failed pipeline at run time) */
 	bool unified = false;                 /* its memory is the host's (ggml-cpu, Metal on Apple silicon): physical id "host", reported host-accessible */
-	/* the precision of its Float32 x Float32 products (sk_precision), measured against sum |a b| (plugins/ggml/NOTES.md, round 27): ggml-cpu Float32;
-	 * ggml-cuda and ggml-vulkan (RTX 3090) TF32-class in their batched kernels (2^-14 .. 2^-16 of the summands' magnitudes, Float32 range), Float32
-	 * in matrix-vector products: 'high'; ggml-metal: not measured yet, 'medium' */
+	/* the precision of its Float32 x Float32 products (sk_precision), measured against sum |a b| (plugins/ggml/NOTES.md, rounds 27, 28): ggml-cpu
+	 * Float32; ggml-cuda and ggml-vulkan (RTX 3090) TF32-class in their batched kernels (2^-14 .. 2^-16 of the summands' magnitudes, Float32 range),
+	 * Float32 in matrix-vector products: 'high'; ggml-metal (Apple M-series): Float32 in matrix-vector products (8 rows or fewer), but its batched
+	 * kernel stages the inputs as Float16 (INF for inputs over 65504, Float16's subnormals below 6e-5): no level for more than 8 rows (precision 0) */
 	int precision = SK_PRECISION_HIGHEST;
 	uint64_t total = 0;
 	sk_backend_device info{};
@@ -1827,8 +1828,15 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 			const sk_step &q = p0->steps[i];
 			if (q.kind != SK_STEP_OP || q.op != SKOP_MATMUL || p0->steps[q.operands[0]].dtype != SK_FLOAT32 || p0->steps[q.operands[1]].dtype != SK_FLOAT32) continue;
 			int want = sk_step_precision(p0, &q);
-			if (want > devs[pl->dev].precision) {
-				if (why && whylen) snprintf(why, whylen, "%s: a Float32 product at matmul precision '%s' (its products are '%s')", devs[pl->dev].name.c_str(), sk_precision_name((sk_precision)want), sk_precision_name((sk_precision)devs[pl->dev].precision));
+			int have = devs[pl->dev].precision;
+			if (devs[pl->dev].metal) {   /* (matrix-vector products: Float32; batched ones: Float16-staged, no level) */
+				const sk_step &a = p0->steps[q.operands[0]];
+				int64_t rows = 1;
+				for (int d = 0; d + 1 < a.ndim; d++) rows = a.dims[d] < 0 ? INT64_MAX / 2 : rows * a.dims[d];
+				have = rows <= 8 ? SK_PRECISION_HIGHEST : 0;
+			}
+			if (want > have) {
+				if (why && whylen) snprintf(why, whylen, "%s: a Float32 product at matmul precision '%s' (its products %s)", devs[pl->dev].name.c_str(), sk_precision_name((sk_precision)want), have ? (std::string("are '") + sk_precision_name((sk_precision)have) + "'").c_str() : "of more than 8 rows stage the inputs as Float16: below 'medium'");
 				return false;
 			}
 		}
@@ -2515,7 +2523,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		x.cuda = kind == "cuda";
 		x.metal = kind == "metal";
 		x.unified = x.cpu || kind == "metal";
-		x.precision = x.cpu ? SK_PRECISION_HIGHEST : kind == "metal" ? SK_PRECISION_MEDIUM : SK_PRECISION_HIGH;
+		x.precision = x.cpu ? SK_PRECISION_HIGHEST : kind == "metal" ? 0 : SK_PRECISION_HIGH;
 		x.name = "ggml-" + kind + ":" + std::to_string(idx);
 		size_t fr = 0, tot = 0;
 		ggml_backend_dev_memory(d, &fr, &tot);

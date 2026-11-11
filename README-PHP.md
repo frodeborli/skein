@@ -78,7 +78,8 @@ Float32 products default to `'medium'` (BFloat16 inputs, Float32 accumulation, a
 training runs within PyTorch's own bfloat16-autocast deviation). `'high'` is TF32-class, `'highest'` true Float32; set it per product
 (`matmul($a, $b, 'highest')`), per graph or run (a context's `matmulPrecision`, or the option `matmul_precision`), or as the default
 (`Skein\set_matmul_precision('highest')` changes the default context). Each level has its tolerance in `op_schema('matmul')`, and a backend runs a
-product only at a level it meets: ggml's GPUs decline `'highest'`, ggml-cpu and the reference are always Float32. Other dtypes are not affected.
+product only at a level it meets: ggml-cuda and ggml-vulkan decline `'highest'`, ggml-metal declines Float32 products of more than 8 rows (its batched
+kernel stages them as Float16), ggml-cpu and the reference are always Float32. Other dtypes are not affected.
 A model whose inputs carry a large offset (features of 100 + N(0, 1): BFloat16 keeps 8 bits of the 100) trains as badly at `'medium'` as under
 bfloat16 autocast; such a model wants `'highest'`, or the priority `'accurate'`.
 

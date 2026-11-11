@@ -240,6 +240,10 @@ Round 26 (the Mac bring-up, integrated): Metal widens the activation of block-qu
 SOFT_MAX_BACK and front padding from operations it has, claims gated_delta_rule only for dv % 32 == 0; a program is supported when any ggml device
 runs it. On Apple the plugin's ggml is built with GGML_ACCELERATE=OFF and GGML_BLAS=OFF (tools/macos-bringup.sh): Accelerate's vDSP sums
 vec_sum in Float32 where ggml sums in double on Linux, which moved ggml-cpu's gradients past 1e-5; without it ggml-cpu has one meaning.
+Matmul precision on ggml-metal (round 28, measured on the Mac against sum |a b|): matrix-vector products (8 rows or fewer) are Float32
+(2^-25 .. 2^-27); the batched kernel (mul_mm) stages Float32 inputs as Float16: 2^-14 .. 2^-16 within Float16's range, INF for inputs of 1e5,
+a relative error of 1.6e-3 for inputs of 1e-6 (Float16 subnormals). That meets no level of the contract ('medium' and 'high' keep Float32's range),
+so ggml-metal declines a Float32 x Float32 product of more than 8 rows at every level; products with quantised or Float16 weights are not concerned.
 **Open (not built):** (1) ggml-metal has no GET_ROWS_BACK, so scatter_add (the gradient of take: an embedding's gradient) does not run on Metal;
 (2) Gemma 3 on ggml-cpu (NEON) with numerics "llama.cpp" differs from llama.cpp at step 0; lead: NEON's Float16 dot products accumulate in half.
 
