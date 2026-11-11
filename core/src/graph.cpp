@@ -249,6 +249,7 @@ bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const st
 	const std::vector<std::string> *known_inputs, const std::set<const sk_expr *> *expand, const std::map<const sk_expr *, sk_expr *> *replace)
 {
 	Dfs d;
+	RopeMemoScope rope_tables;   /* (the expansion's ropes share their tables) */
 	std::unordered_map<const sk_expr *, sk_expr *> memo;                     /* node -> its replacement (owned) */
 	std::unordered_map<const sk_expr *, std::vector<sk_expr *>> xout;        /* a node with several results -> the outputs of its decomposition (owned) */
 	std::vector<bool> used(nb, false);

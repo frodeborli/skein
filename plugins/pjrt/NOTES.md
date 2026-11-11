@@ -327,6 +327,48 @@ TRITON_CACHE_DIR, emptied for "cold"; PyTorch's peak is torch.cuda.max_memory_al
 (torch.compile compiles the model's forward and, through AOTAutograd, its backward; the optimizer step stays eager. max-autotune adds
 CUDA graphs, which is most of its gain on the full fine-tune's many small kernels.)
 
+## Round 24: two leftovers, and debugging
+
+**The named_ops flake** (rope Float16 rd=32 off by 2.3, once in round 23). Not reproduced in 160 runs of named_ops alone (40 serial, 88 four
+at a time beside a LoRA training on the same GPU, 32 compiling every time) nor in 30 runs of the whole pjrt suite three at a time; the pjrt
+tests under ASan (libasan preloaded, cuDNN off: XLA cannot load cuDNN under ASan) ten times: no report naming skein code. What it can have been:
+the backend found a read-only captured tensor's upload by its host address. A tensor freed and another one made at the same address (malloc
+reuses blocks of the same size) found the old upload: rope's decomposition makes its frequency table as such a tensor (64 bytes), and the
+named_ops cases build ropes of other thetas with tables of the same size one after another, their plans kept in the plan cache. Shown with a
+read-only view whose memory is rewritten (tests/pjrt/shared_uploads.phpt: the old values came back). Now the upload is found by its address
+and its contents: all bytes up to 64 KiB, 513 samples of larger ones (a model's weights; a freed weight of the same size with the same
+samples and other bytes in between would still be found: not seen in practice, not excluded). The other places checked: the executable
+cache key (the StableHLO text: dtypes, shapes, attributes, the precision config; the compile options: excess precision, the autotune cache,
+partitions; XLA_FLAGS; the plugin's path; now also the plugin file's size and modification time and the device's kind), the scalar cache
+(by value, per plan argument), donation (inputs only, never scalars or captured tensors), lazy compilation (one thread). core's plan cache
+for backends that bake captured tensors (ggml, ONNX Runtime) keys them by address too, but those plans hold the tensors, so their memory
+cannot be reused while the plan lives.
+
+**The 27B gate** (rounds 21-23 40.93-40.98 tok/s, rounds 17-20 41.0-41.2). Five runs each, back to back: HEAD 40.95-41.04, round 16
+(2db1c4c) 41.17-41.26. Bisected to 202be74 (round 17, "Qwen3.5: parametric rope"): every rope of the step computes its own cos/sin
+tables (q and k of 16 attention layers; ONNX Runtime does not merge the equal subgraphs, their tables being different initializers).
+rope's decomposition now makes the tables once per positions and parameters (a memo on the context): 41.18, 41.22, 41.23 tok/s, tokens
+identical, MTP k=3 55.05.
+
+**Development mode.** The option compile ('fast': autotune level 0, 2.6-9x slower steps) is gone. The development mode is the scan
+(`CausalLM::$scanLayers`) with the autotune cache (on by default): a changed model compiles in 2-6 s (round 23's table), steps 11-20 %
+slower on this driver. Optimisation level 1 cost 7 % of the BF16 LoRA's speed (8479 against 9083 tokens/s), so it is not part of it.
+
+**Debugging** (README-PHP.md, Debugging). Eager execution (`sk_graph_eager`, `Skein\eager()`, `Graph::eager()`): every value computed in turn,
+each operation a graph of its own on the backend named, operands bound to the values before it; an operation the backend cannot run on its
+own (a Bool result on ggml) gets the reference backend's value. The tiny Llama's training step: compiled on the reference 47 ms, eagerly 89 ms;
+on ggml-cpu 56 ms and 118 ms; the losses identical to the compiled ones on each backend. Labels (`Skein\tap()`), `Graph::withTaps()`,
+`Graph::findNonFinite()` (the first operation that makes a non-finite value from finite operands, with the nearest label downstream).
+
+Taps on XLA: a graph with taps is another program for XLA, which may fuse it otherwise. On the reference and on ggml (cpu, cuda, vulkan) the
+outputs with 60 taps are bit-identical to those without. On pjrt the forward of SmolLM2 in BFloat16 is not even the same twice (the default:
+not deterministic, round 22); with `--xla_gpu_deterministic_ops=true` it is, and one tap leaves the logits identical, while 60 taps (every
+layer's attention and MLP output) change them by up to 0.625 (about two BFloat16 steps at their size): other fusions, other GEMM algorithms.
+
+Two ggml bugs found on the way (tests/ggml/bound_inputs.phpt): a plan run with a ggml tensor as an input and then with a host tensor read
+the old memory through the input's views (on every device; the compiled path too); training on ggml failed since round 23 because AdamW's
+Float64 hyperparameter inputs had no ggml type (now held as Float32).
+
 ## What PJRT gives that is not used yet
 
 - Results that stay on several devices (a sharded tensor of device buffers), replicas (`num_replicas`) besides partitions, meshes over several hosts.

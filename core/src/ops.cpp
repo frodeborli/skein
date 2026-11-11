@@ -308,6 +308,11 @@ struct Dec : Builder {
 	int64_t known(const Item &i, const char *what) { if (!i.is_int) raise(SK_E_VALUE, "%s must be known when the graph is built", what); return i.v; }
 };
 
+/* rope's tables within one expansion (RopeMemoScope) */
+struct RopeMemo { Ref pos, ff; double theta, af; int64_t rd; bool il, f64; Ref cs, sn; };
+struct Memos { std::vector<RopeMemo> v; };
+thread_local Memos *tl_rope_memo = nullptr;
+
 /* a Float32 vector constant of the decomposition (its own bytes) */
 struct F32Vec { DLManagedTensorVersioned m; int64_t shape[1]; std::vector<float> v; };
 Ref f32_vector(Dec &b, const std::vector<float> &v)
@@ -416,21 +421,13 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		double theta = attr_f(at, "theta"), af = attr_f(at, "attn_factor");
 		/* the tables of the same positions and parameters are made once: every rope of a model's step reads the same ones (q and k of every layer: a
 		 * backend that does not merge equal subgraphs computed them 2 x layers times, round 24) */
-		struct Memo { Ref pos, ff; double theta, af; int64_t rd; bool il, f64; Ref cs, sn; };
-		struct Memos { std::mutex mu; std::vector<Memo> v; };
-		std::shared_ptr<Memos> memo;
-		{
-			std::lock_guard<std::mutex> lk(b.ctx->mu);
-			if (!b.ctx->rope_memo) b.ctx->rope_memo = std::make_shared<Memos>();
-			memo = std::static_pointer_cast<Memos>(b.ctx->rope_memo);
-		}
+		Memos *memo = tl_rope_memo;   /* (NULL outside an expansion: no sharing) */
 		bool f64 = dtype(x) == SK_FLOAT64;
 		const sk_expr *ffp = o.size() > 2 ? o[2].p : nullptr;
 		{
 			Ref cs0, sn0;
-			{
-				std::lock_guard<std::mutex> lk(memo->mu);
-				for (const Memo &m : memo->v)
+			if (memo) {
+				for (const RopeMemo &m : memo->v)
 					if (m.pos.p == pos.p && m.ff.p == ffp && m.theta == theta && m.af == af && m.rd == rd && m.il == il && m.f64 == f64) { cs0 = m.cs; sn0 = m.sn; break; }
 			}
 			if (cs0.p) {
@@ -454,9 +451,8 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		Ref cs = b.un("cos", emb), sn = b.un("sin", emb);
 		if (af != 1.0) { cs = b.mul(cs, af); sn = b.mul(sn, af); }
 		if (dtype(x) == SK_FLOAT64) { cs = b.cast(cs, SK_FLOAT64); sn = b.cast(sn, SK_FLOAT64); }   /* (the angles in Float32 still; x not rounded) */
-		{
-			std::lock_guard<std::mutex> lk(memo->mu);
-			if (memo->v.size() >= 16) memo->v.erase(memo->v.begin());   /* (a few entries: the positions of the graph being expanded; they hold their nodes) */
+		if (memo) {
+			if (memo->v.size() >= 16) memo->v.erase(memo->v.begin());   /* (a few entries: the positions of the graph being expanded; they hold their nodes until the expansion ends) */
 			memo->v.push_back({ pos, o.size() > 2 ? o[2] : Ref(), theta, af, rd, il, f64, cs, sn });
 		}
 		std::vector<sk_attr> ra{ Builder::a_int("rotary_dim", attr_i(at, "rotary_dim")), Builder::a_bool("interleaved", il) };
@@ -790,3 +786,8 @@ bool decompose_named(sk_context *ctx, const sk_expr *x, const std::vector<sk_exp
 }
 
 } // namespace sk
+
+namespace sk {
+RopeMemoScope::RopeMemoScope() : outer(tl_rope_memo == nullptr) { if (outer) tl_rope_memo = new Memos; }
+RopeMemoScope::~RopeMemoScope() { if (outer) { delete tl_rope_memo; tl_rope_memo = nullptr; } }
+}

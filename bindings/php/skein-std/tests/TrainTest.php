@@ -63,7 +63,7 @@ t('train: Parameters + AdamW on llama-tiny, 10 steps: the loss falls; the parame
     $opt->lr = 1e-3; $opt->beta2 = 0.99;   /* a schedule: the hyperparameters are inputs, the one plan runs on */
     $opt->step($g, $vals, $st, 11, $data);
     $pl = $g->stats()['plans'];
-    check(count($pl) === 1 && $pl[0]['runs'] === 11, 'one plan for every step: ' . json_encode(array_map(fn($p) => [$p['outputs'] === null, $p['runs']], $pl)));
+    check(count($pl) === 1 && $pl[0]['runs'] >= 11, 'one plan for every step (runs: a plan is shared by graphs of its structure): ' . json_encode(array_map(fn($p) => [$p['outputs'] === null, $p['runs']], $pl)));
 });
 
 t('train: the layers as a scan (CausalLM::$scanLayers): the same losses step by step as the layers unrolled, the parameters stacked either way', function () {

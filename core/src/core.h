@@ -174,6 +174,8 @@ bool scan_vjp(sk_context *ctx, sk_expr *x, const std::vector<sk_expr *> &gk, con
 bool grad_seeds(sk_context *ctx, const std::vector<std::pair<sk_expr *, sk_expr *>> &seeds, const std::vector<sk_expr *> &wrt, std::vector<sk_expr *> &out);
 sk_status apply_named(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, const sk_attr *attrs, size_t nattrs, sk_expr **out, size_t nout);
 bool decompose_named(sk_context *ctx, const sk_expr *x, const std::vector<sk_expr *> &ops, std::vector<sk_expr *> &outs);   /* new references */
+/* while one lives (one expansion of a graph's named operations: substitute()), rope's decompositions share their tables (ops.cpp) */
+struct RopeMemoScope { RopeMemoScope(); ~RopeMemoScope(); bool outer; };
 /* an external node made by the ONNX importer: with a decomposition (no backend list: a backend claims it) */
 sk_status external_decomposable(sk_context *ctx, const sk_external_def *def, sk_decompose_fn decompose, const sk_value *operands, size_t n, sk_expr **out, size_t nout);
 
@@ -218,7 +220,6 @@ struct sk_context {
 	std::vector<std::string> devstrings;
 	std::vector<const char *> backend_names;
 	std::vector<sk_op_schema> schemas;     /* sk_op_describe() */
-	std::shared_ptr<void> rope_memo;       /* ops.cpp: rope's tables of the last positions decomposed (released with the context) */
 };
 
 namespace sk {
