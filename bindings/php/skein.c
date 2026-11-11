@@ -26,6 +26,7 @@ PHP_INI_BEGIN()
 	PHP_INI_ENTRY("skein.backend", "", PHP_INI_ALL, OnUpdateBackend)
 	PHP_INI_ENTRY("skein.plugins", "", PHP_INI_SYSTEM, NULL)
 	PHP_INI_ENTRY("skein.onnxruntime_library", "", PHP_INI_SYSTEM, NULL)
+	PHP_INI_ENTRY("skein.pjrt_plugin", "", PHP_INI_SYSTEM, NULL)   /* the PJRT plugin of the pjrt backend (SKEIN_PJRT_PLUGIN): XLA's xla_cuda_plugin.so */
 	PHP_INI_ENTRY("skein.onnxruntime_threads", "-1", PHP_INI_SYSTEM, NULL)
 	PHP_INI_ENTRY("skein.iree_compiler", "", PHP_INI_SYSTEM, NULL)
 	PHP_INI_ENTRY("skein.iree_cache_dir", "", PHP_INI_SYSTEM, NULL)

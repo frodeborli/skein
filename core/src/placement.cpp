@@ -150,6 +150,7 @@ struct Stage {
 	std::atomic<uint64_t> ns{0}, runs{0};      /* wall time of its runs after the first (inputs brought over included) */
 	void *plan = nullptr;
 	void *ref_plan = nullptr;
+	double compile_ms = -1;                    /* how long its backend took to compile it (-1: not compiled yet) */
 	bool host_take = false;
 	/* a GPU stage's inputs that come through host memory and its outputs of known shape that the next stages (or a destination) take: kept in its
 	 * device memory from run to run, so that every run has the same addresses (a backend can then replay it, CUDA graphs) and allocates nothing */
@@ -840,7 +841,9 @@ sk_status build_stages(PPlan *pl)
 			st->sub.p.param_offsets = st->sub.param_offsets.data();
 		}
 		clear_error();
+		auto tc = std::chrono::steady_clock::now();
 		sk_status cst = st->be->b.compile(st->be->b.state, &st->sub.p, ov.data(), ov.size(), &st->plan);
+		st->compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
 		st->sub.p.params = nullptr; st->sub.p.param_paths = nullptr; st->sub.p.param_offsets = nullptr;
 		if (cst != SK_OK || !st->plan) {
 			st->plan = nullptr;
@@ -1533,9 +1536,12 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 		std::vector<uint32_t> cnt(SKOP_COUNT, 0);
 		bool first = true;
 		const pl_target *t = out.st[i].host_take ? pl->host.get() : out.st[i].dev;
-		smart_str_append_printf(&s, "%s{\"backend\":\"%s\",\"device\":\"%s\",\"target\":\"%s\",\"first_step\":%u,\"operations\":%u,\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"activations\":%" PRIu64 ",\"passed_on\":%" PRIu64 ",\"workspace\":%" PRIu64 ",\"available\":%" PRIu64 ",\"seconds\":%.17g,\"host_in_place\":%s,\"op_counts\":{",
+		smart_str_append_printf(&s, "%s{\"backend\":\"%s\",\"device\":\"%s\",\"target\":\"%s\",\"first_step\":%u,\"operations\":%u,\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"activations\":%" PRIu64 ",\"passed_on\":%" PRIu64 ",\"workspace\":%" PRIu64 ",\"available\":%" PRIu64 ",\"seconds\":%.17g,\"host_in_place\":%s",
 			i ? "," : "", t->backend, t->simulated ? t->name : t->device, t->name, out.st[i].first, out.st[i].nsteps, out.st[i].weights, out.st[i].state, out.st[i].acts, out.st[i].cross_out, out.st[i].workspace,
 			out.st[i].usable == UINT64_MAX ? (uint64_t)0 : out.st[i].usable, out.st[i].time, out.st[i].host_take ? "true" : "false");
+		/* (the compile time of the stage as the graph runs it: when the plan it runs is this one, after its first run) */
+		if (i < pl->stages.size() && pl->stages.size() == out.n && pl->stages[i]->compile_ms >= 0) smart_str_append_printf(&s, ",\"compile_ms\":%.17g", pl->stages[i]->compile_ms);
+		smart_str_appends(&s, ",\"op_counts\":{");
 		for (uint32_t q = 0; q < p->nsteps; q++) if (out.step_stage[q] == (int32_t)i && p->steps[q].kind == SK_STEP_OP && p->steps[q].op != SKOP_RESULT) cnt[p->steps[q].op]++;
 		for (int o = 0; o < SKOP_COUNT; o++) if (cnt[o]) { smart_str_append_printf(&s, "%s\"%s\":%u", first ? "" : ",", pl_op_name(o), cnt[o]); first = false; }
 		smart_str_appends(&s, "}}");

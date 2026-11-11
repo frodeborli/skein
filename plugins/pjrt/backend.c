@@ -95,7 +95,7 @@ static bool ensure_client(void)
 	tried = true;
 	const char *path = default_plugin();
 	char eb[1024];
-	if (!path) { snprintf(load_err, sizeof load_err, "no PJRT plugin: set SKEIN_PJRT_PLUGIN to its file (XLA's CUDA plugin: jax_plugins/xla_cuda12/xla_cuda_plugin.so of the jax-cuda12-pjrt wheel)"); goto out; }
+	if (!path) { snprintf(load_err, sizeof load_err, "no PJRT plugin: set SKEIN_PJRT_PLUGIN (php-skein: the INI setting skein.pjrt_plugin) to its file (XLA's CUDA plugin: jax_plugins/xla_cuda12/xla_cuda_plugin.so of the jax-cuda12-pjrt wheel)"); goto out; }
 	snprintf(plugin_path, sizeof plugin_path, "%s", path);
 	void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
 	if (!h) { snprintf(load_err, sizeof load_err, "cannot load %s: %s", path, dlerror()); goto out; }

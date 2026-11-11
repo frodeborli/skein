@@ -360,6 +360,8 @@ void ps_onnx_minit(void)
 		zend_long threads = INI_INT("skein.onnxruntime_threads");
 
 		if (lib && *lib) setenv("SKEIN_ONNXRUNTIME_LIBRARY", lib, 1);
+		const char *pj = INI_STR("skein.pjrt_plugin");
+		if (pj && *pj) setenv("SKEIN_PJRT_PLUGIN", pj, 1);   /* (the pjrt backend reads it when it first loads its plugin) */
 		if (cudart && *cudart) setenv("SKEIN_CUDART", cudart, 1);
 		if (threads >= 0) {
 			char b[24];
