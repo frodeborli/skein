@@ -4,6 +4,8 @@
  * times a fixed random tensor. Every float input is differentiated; up to 12 of its elements are perturbed by h. */
 use Buffers\{Buffer, DType, Tensor};
 use Skein\Input;
+use function Skein\{reshape, permute_dims, slice, pad, update_slice, exp, sin, erf, mul, pow, maximum, where, less, sum, max, matmul, take, concat, softmax, rms_norm, layer_norm, silu, gelu, rope, attention, attention_kv, causal_conv1d, gated_delta_rule};
+
 
 function gfd_rand(array $shape, float $scale = 1.0, float $off = 0.0): Tensor
 {
@@ -63,7 +65,7 @@ function gfd_check(string $name, array $vals, callable $f, float $tol = 1e-6, fl
         $g = gfd_flat(gfd_compute($gs[$k], $vals));
         $x = gfd_flat($vals[$k]);
         $n = count($x);
-        $scale = max(1.0, max(array_map('abs', $g)));
+        $scale = \max(1.0, \max(array_map('abs', $g)));
         $pick = $n <= 12 ? range(0, $n - 1) : array_map(fn($j) => (int)($j * ($n - 1) / 11), range(0, 11));
         foreach ($pick as $e) {
             $v = $vals;
@@ -78,4 +80,64 @@ function gfd_check(string $name, array $vals, callable $f, float $tol = 1e-6, fl
         }
     }
     return $worst <= $tol ? "$name: ok" : sprintf("%s: %.3g > %.3g at %s", $name, $worst, $tol, $at);
+}
+
+/** cases for comparing a backend's gradients with the reference backend's (Float32): name => [inputs, fn(Inputs)] */
+function gfd_backend_cases(): array
+{
+    mt_srand(9);
+    $x = fn($s, $sc = 1.0, $o = 0.0) => Skein\cast(gfd_rand($s, $sc, $o), DType::Float32)->compute();
+    $pos = gfd_ints([1], [4]);
+    $cases = [
+        'slices, pads, concat' => [['a' => $x([5, 6])], fn($i) => [slice($i['a'], [[1, 4], [null, null, 2]]), pad($i['a'], [[1, 0], [0, 2]], 0.5), concat([$i['a'], exp($i['a'])], 1)]],
+        'update_slice' => [['a' => $x([4, 5]), 'v' => $x([2, 3])], fn($i) => update_slice($i['a'], mul($i['v'], $i['v']), [1, 2])],
+        'pow, erf, maximum, where' => [['a' => $x([3, 4], 1, 2), 'b' => $x([3, 4])], fn($i) => [pow($i['a'], $i['b']), erf($i['b']), maximum($i['a'], $i['b'] + 2.0), where(less($i['b'], 0.0), sin($i['a']), $i['b'])]],
+        'max, sum' => [['a' => $x([3, 5])], fn($i) => [max($i['a'], 1), sum($i['a'], 0)]],
+        'matmul, take' => [['a' => $x([3, 4]), 'b' => $x([4, 5])], fn($i) => [matmul($i['a'], $i['b']), take($i['b'], gfd_ints([3], [0, 3, 3]), 0), take($i['b'], gfd_ints([2], [4, 1]), 1)]],
+        'cross-entropy (as skein-std writes it)' => [['a' => $x([5, 11], 3)], function ($i) {
+            $s = $i['a'] - max($i['a'], 1, true);
+            return Skein\neg(take(reshape($s - Skein\log(sum(exp($s), 1, true)), [-1]), gfd_ints([5], [0, 21, 25, 36, 51])));
+        }],
+        'norms, activations' => [['a' => $x([3, 8]), 'w' => $x([8])], fn($i) => [rms_norm($i['a'], $i['w']), layer_norm($i['a'], $i['w'], $i['w']), softmax($i['a']), silu($i['a']), gelu($i['a'])]],
+        'rope' => [['a' => $x([1, 2, 3, 64])], fn($i) => rope($i['a'], gfd_ints([3], [0, 5, 40]), 10000.0)],
+        'attention' => [['q' => $x([1, 4, 3, 16]), 'k' => $x([1, 2, 5, 16]), 'v' => $x([1, 2, 5, 16])], fn($i) => attention($i['q'], $i['k'], $i['v'], less(reshape(Skein\arange(0, 5), [1, 5]), reshape(Skein\arange(0, 3), [3, 1]) + 3))],
+        'attention_kv (a dynamic position)' => [['q' => $x([1, 3, 64]), 'k' => $x([1, 3, 32]), 'v' => $x([1, 3, 32]), 'kc' => $x([1, 2, 9, 16]), 'vc' => $x([1, 2, 9, 16]), 'p' => $pos],
+            fn($i) => attention_kv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], $i['p'], 4, 2)],
+        'causal_conv1d' => [['a' => $x([1, 3, 6]), 's' => $x([1, 6, 3]), 'w' => $x([6, 4])], fn($i) => causal_conv1d($i['a'], $i['s'], $i['w'], true)],
+        'gated_delta_rule' => [['q' => $x([1, 3, 2, 8]), 'k' => $x([1, 3, 2, 8]), 'v' => $x([1, 3, 4, 8]), 'g' => $x([1, 3, 4], 0.5), 'b' => $x([1, 3, 4], 0.5), 's' => $x([1, 4, 8, 8], 0.3)],
+            fn($i) => gated_delta_rule($i['q'], $i['k'], $i['v'], Skein\neg(exp($i['g'])), Skein\sigmoid($i['b']), $i['s'])],
+    ];
+    return $cases;
+}
+
+/** grad() of each case on the targets (label => [backend, options]) against the reference: the gradients and the loss within $tol($label) of the largest; prints what is not */
+function gfd_backend_check(array $targets, callable $tol): int
+{
+    $bad = 0;
+    foreach (gfd_backend_cases() as $name => [$vals, $f]) {
+        $ins = [];
+        foreach ($vals as $k => $t) $ins[$k] = new Skein\Input($k, $t->dtype, $t->shape->toArray());
+        $loss = null;
+        $outs = $f($ins);
+        foreach (is_array($outs) ? $outs : [$outs] as $o) {
+            if (!gfd_isfloat($o->dtype)) continue;
+            $r = Skein\cast(gfd_rand(gfd_compute($o, $vals)->shape->toArray()), DType::Float32)->compute();
+            $term = Skein\sum(Skein\mul($o, $r));
+            $loss = $loss === null ? $term : $loss + $term;
+        }
+        $wrt = array_filter($ins, fn($in) => gfd_isfloat($in->dtype));
+        $g = new Skein\Graph(array_values(Skein\grad($loss, $wrt)) + ['loss' => $loss]);
+        $want = array_map('gfd_flat', $g->withBackend('reference')->compute($vals));
+        foreach ($targets as $label => [$be, $opts]) {
+            try { $got = array_map(fn($t) => gfd_flat($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get())), $g->withBackend($be, $opts)->compute($vals)); }
+            catch (Throwable $e) { $bad++; echo "$name on $label: ", $e->getMessage(), "\n"; continue; }
+            foreach ($want as $j => $w) {
+                $scale = \max(1e-30, \max(array_map('abs', $w)));
+                $diff = 0.0;
+                foreach ($w as $e => $v) $diff = \max($diff, \abs($v - $got[$j][$e]));
+                if (!($diff <= $tol($label) * $scale)) { $bad++; printf("%s on %s: output %s differs by %.3g of the largest\n", $name, $label, $j, $diff / $scale); }
+            }
+        }
+    }
+    return $bad;
 }

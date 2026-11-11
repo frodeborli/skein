@@ -18,7 +18,12 @@ $train = in_array('--train', $argv, true);
 
 function graph_on(Graph $g, string $backend): Graph
 {
-    return $backend === 'reference' ? $g->withBackend('reference') : $g->withBackend('ggml', ['device' => $backend]);
+    if ($backend === 'reference') return $g->withBackend('reference');
+    if (str_starts_with($backend, 'pjrt-')) {   /* pjrt-cuda:0, or pjrt-cuda:0@high: the precision of the products */
+        [$d, $prec] = explode('@', $backend . '@highest');
+        return $g->withBackend('pjrt', ['device' => $d, 'precision' => $prec]);
+    }
+    return $g->withBackend('ggml', ['device' => $backend]);
 }
 
 /** safetensors from name => Tensor (contiguous host copies) and string metadata */
