@@ -57,22 +57,24 @@ final class AdamW
     }
 
     /**
-     * Runs step $t (1, 2, ...) of $graph (graph()): updates $values (the parameters) and $state (the moments) with its outputs, returns the loss (before the update).
+     * Runs step $t (1, 2, ...) of $graph (graph()): writes the new parameters into the tensors of $values and the new moments into those of $state
+     * (computeInto(): in place, so a backend may update them in their own memory: the pjrt backend donates the buffers when they are on its device; move
+     * them there first, Tensor::to()), returns the loss (before the update). The tensors must be writable (Parameters::$values and state() are).
      *
      * @param array<string, Tensor> $values
      * @param array<string, Tensor> $state
      * @param array<string, Tensor> $data the other inputs of the loss
      */
-    public function step(Graph $graph, array &$values, array &$state, int $t, array $data): float
+    public function step(Graph $graph, array $values, array $state, int $t, array $data): float
     {
-        $r = $graph->compute($values + $state + $data + ['adamw.step' => Buffer::fromString(pack('g', (float)$t))->view(DType::Float32, [])]);
-        $r = array_combine(array_keys($graph->outputs), $r);
-        foreach ($values as $name => $_) {
-            $values[$name] = $r[$name];
-            $state["m.$name"] = $r["m.$name"];
-            $state["v.$name"] = $r["v.$name"];
+        $loss = (new Buffer($graph->outputs['loss']->dtype->byteSize()))->view($graph->outputs['loss']->dtype, []);
+        $into = ['loss' => $loss];
+        foreach ($values as $name => $v) {
+            $into[$name] = $v;
+            $into["m.$name"] = $state["m.$name"];
+            $into["v.$name"] = $state["v.$name"];
         }
-        $loss = $r['loss'];
-        return (float)($loss->buffer->device->hostAccessible ? $loss : $loss->to(\Buffers\CpuDevice::get()))->value;
+        $graph->computeInto($into, $values + $state + $data + ['adamw.step' => Buffer::fromString(pack('g', (float)$t))->view(DType::Float32, [])]);
+        return (float)$loss->value;
     }
 }

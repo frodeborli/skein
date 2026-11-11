@@ -31,6 +31,11 @@ else $g = $g->withBackend('ggml', ['device' => $backend]);
 
 $i64 = fn(array $v) => Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, [count($v)]);
 $vals = $lora->values; $st = $opt->state($vals);
+if (str_starts_with($backend, 'pjrt-')) {   /* the adapters and moments on the device: AdamW::step() updates them in place there (donated buffers) */
+    $dev = new Skein\pjrt\Device(explode('@', $backend)[0]);
+    foreach ($vals as $k => $t) $vals[$k] = $t->to($dev);
+    foreach ($st as $k => $t) $st[$k] = $t->to($dev);
+}
 $losses = []; $t0 = $tc = null;
 $start = microtime(true);
 for ($s = 0; $s < $steps; $s++) {

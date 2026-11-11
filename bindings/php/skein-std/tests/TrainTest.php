@@ -42,10 +42,10 @@ t('train: Parameters + AdamW on llama-tiny, 10 steps: the loss falls; the moment
     check(count($P->inputs) === 20, count($P->inputs) . ' parameters');
     $vals = $P->values; $st = $opt->state($vals);
     $data = ['tokens' => I($tok), 'targets' => I(array_slice($tok, 1))];
-    $l = [];
+    $l = []; $before = flat($vals['model.norm.weight']);
     for ($s = 1; $s <= 10; $s++) $l[] = $opt->step($g, $vals, $st, $s, $data);
     check($l[9] < 0.5 * $l[0], 'loss ' . json_encode($l));
-    check($vals['model.norm.weight'] !== $P->values['model.norm.weight'], 'parameters bound back');
+    check(flat($vals['model.norm.weight']) !== $before && $vals['model.norm.weight'] === $P->values['model.norm.weight'], 'the parameters updated in place');
 });
 
 t('train: Lora on llama-tiny: B = 0 leaves the model as it is; trained adapters change it, and merged() into the weights gives the adapted logits', function () {
