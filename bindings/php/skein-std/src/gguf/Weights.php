@@ -46,16 +46,23 @@ final class Weights extends \Skein\safetensors\Weights
         parent::__construct($path, $entries);
     }
 
-    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma3', 'phi3', 'qwen3moe'];
+    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma3', 'phi3', 'qwen3moe', 'qwen35'];
     /** per architecture, where its names differ (Gemma: a norm before and after the attention and the MLP) */
     private const LAYER_ARCH = ['gemma3' => ['ffn_norm' => 'pre_feedforward_layernorm', 'post_attention_norm' => 'post_attention_layernorm', 'post_ffw_norm' => 'post_feedforward_layernorm'],
         'phi3' => ['attn_qkv' => 'self_attn.qkv_proj', 'ffn_up' => 'mlp.gate_up_proj'],
-        'qwen3moe' => ['ffn_gate_inp' => 'mlp.gate', 'ffn_gate_exps' => 'mlp.experts.gate_proj', 'ffn_up_exps' => 'mlp.experts.up_proj', 'ffn_down_exps' => 'mlp.experts.down_proj']];   // (Phi-3: the products fused, as in its checkpoints)
+        'qwen3moe' => ['ffn_gate_inp' => 'mlp.gate', 'ffn_gate_exps' => 'mlp.experts.gate_proj', 'ffn_up_exps' => 'mlp.experts.up_proj', 'ffn_down_exps' => 'mlp.experts.down_proj'],
+        /* Qwen3.5/3.6 (llama.cpp's converter: A as -exp(A_log) in ssm_a, the norms but the gated one as 1 + w, the value heads in tiled order: Qwen3_5's config) */
+        'qwen35' => ['post_attention_norm' => 'post_attention_layernorm', 'attn_qkv' => 'linear_attn.in_proj_qkv', 'attn_gate' => 'linear_attn.in_proj_z',
+            'ssm_alpha' => 'linear_attn.in_proj_a', 'ssm_beta' => 'linear_attn.in_proj_b', 'ssm_conv1d' => 'linear_attn.conv1d', 'ssm_norm' => 'linear_attn.norm',
+            'ssm_out' => 'linear_attn.out_proj', 'ssm_dt.bias' => 'linear_attn.dt_bias', 'ssm_a' => 'linear_attn.A']];   // (Phi-3: the products fused, as in its checkpoints)
 
     private static function hfName(string $g, string $arch = 'llama'): ?string
     {
-        if (preg_match('/^blk\.(\d+)\.([a-z_]+)\.(weight|bias)$/', $g, $m)) {
-            $map = (self::LAYER_ARCH[$arch] ?? []) + self::LAYER;
+        $map = (self::LAYER_ARCH[$arch] ?? []) + self::LAYER;
+        if (preg_match('/^blk\.(\d+)\.(.+)$/', $g, $m) && isset($map[$m[2]])) {   // (a whole name: ssm_a, ssm_dt.bias)
+            return "model.layers.{$m[1]}." . $map[$m[2]];
+        }
+        if (preg_match('/^blk\.(\d+)\.([a-z0-9_]+)\.(weight|bias)$/', $g, $m)) {
             return isset($map[$m[2]]) ? "model.layers.{$m[1]}." . $map[$m[2]] . ".{$m[3]}" : null;
         }
         if (preg_match('/^([a-z_]+)\.(weight|bias)$/', $g, $m)) {
@@ -97,6 +104,13 @@ final class Weights extends \Skein\safetensors\Weights
         ] : []) + ($a === 'qwen3moe' ? [
             'num_experts' => (int)$m["$a.expert_count"], 'num_experts_per_tok' => (int)$m["$a.expert_used_count"],
             'moe_intermediate_size' => (int)($m["$a.expert_feed_forward_length"] ?? 0), 'norm_topk_prob' => true,
+        ] : []) + ($a === 'qwen35' ? [
+            'attn_output_gate' => true, 'norm_offset' => false, 'linear_value_order' => 'tiled',
+            'layer_types' => array_map(fn($r) => $r ? 'linear_attention' : 'full_attention', $m["$a.attention.recurrent_layers"]),
+            'linear_num_key_heads' => (int)$m["$a.ssm.group_count"], 'linear_num_value_heads' => (int)$m["$a.ssm.time_step_rank"],
+            'linear_key_head_dim' => (int)$m["$a.ssm.state_size"], 'linear_value_head_dim' => intdiv((int)$m["$a.ssm.inner_size"], (int)$m["$a.ssm.time_step_rank"]),
+            'linear_conv_kernel_dim' => (int)$m["$a.ssm.conv_kernel"],
+            'partial_rotary_factor' => (int)$m["$a.rope.dimension_count"] / (int)($m["$a.attention.key_length"] ?? intdiv($hidden, $heads)),
         ] : []) + [
             'bos_token_id' => $m['tokenizer.ggml.bos_token_id'] ?? null,
             'eos_token_id' => $m['tokenizer.ggml.eos_token_id'] ?? null,

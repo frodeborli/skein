@@ -91,13 +91,15 @@ final class Tokenizer
         'default' => ['type' => 'ByteLevel', 'add_prefix_space' => false, 'use_regex' => true],
         'qwen2' => ['type' => 'Sequence', 'pretokenizers' => [['type' => 'Split', 'pattern' => ['Regex' => "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"], 'behavior' => 'Isolated', 'invert' => false],
             ['type' => 'ByteLevel', 'add_prefix_space' => false, 'use_regex' => false]]],
+        'qwen35' => ['type' => 'Sequence', 'pretokenizers' => [['type' => 'Split', 'pattern' => ['Regex' => "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"], 'behavior' => 'Isolated', 'invert' => false],
+            ['type' => 'ByteLevel', 'add_prefix_space' => false, 'use_regex' => false]]],
         'llama-bpe' => ['type' => 'Sequence', 'pretokenizers' => [['type' => 'Split', 'pattern' => ['Regex' => "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"], 'behavior' => 'Isolated', 'invert' => false],
             ['type' => 'ByteLevel', 'add_prefix_space' => false, 'use_regex' => false]]],
     ];
 
     /**
      * The tokenizer of a GGUF file's metadata (tokenizer.ggml.*): byte-level BPE ("gpt2") with the pre-tokenizer llama.cpp names (tokenizer.ggml.pre: smollm, gpt2,
-     * qwen2, llama-bpe); control and user-defined tokens are special (matched literally).
+     * qwen2, qwen35, llama-bpe); control and user-defined tokens are special (matched literally).
      */
     public static function fromGguf(array $meta): self
     {

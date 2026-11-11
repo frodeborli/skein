@@ -18,9 +18,14 @@ use function Skein\{add_rms_norm, rope, argmax, attention, attention_kv, cast, c
  */
 final class Qwen3_5 extends CausalLM
 {
-    public function __construct(\Skein\safetensors\Weights $weights, array $config, DType $dtype = DType::Float32, string $prefix = 'model.language_model.')
+    /**
+     * The configuration may also say how llama.cpp's GGUF files hold the weights (Skein\gguf\Weights::config()): norm_offset false (the norms hold 1 + w),
+     * linear_value_order "tiled" (value head j reads key head j mod Hk, instead of j / (Hv / Hk)), and the decay A itself (linear_attn.A) instead of A_log.
+     */
+    public function __construct(\Skein\safetensors\Weights $weights, array $config, DType $dtype = DType::Float32, string $prefix = 'model.language_model.',
+        ?DType $cacheDtype = null, string $numerics = 'exact')
     {
-        parent::__construct($weights, $config, $dtype, $prefix);
+        parent::__construct($weights, $config, $dtype, $prefix, $cacheDtype, $numerics);
         if (!($config['attn_output_gate'] ?? true)) {
             throw new \RuntimeException('Qwen3.5 without the attention output gate (attn_output_gate: false) is not implemented');
         }
@@ -67,8 +72,7 @@ final class Qwen3_5 extends CausalLM
                 $spec["conv.$l"] = [$this->dtype, [1, 2 * $hk * $dk + $hv * $dv, $ck - 1]];
                 $spec["ssm.$l"] = [DType::Float32, [1, $hv, $dk, $dv]];
             } else {
-                $spec["k.$l"] = [$this->dtype, [1, (int)$c['num_key_value_heads'], $maxLen, $d]];
-                $spec["v.$l"] = [$this->dtype, [1, (int)$c['num_key_value_heads'], $maxLen, $d]];
+                $spec["k.$l"] = $spec["v.$l"] = [$this->cacheDtype, $this->cacheShape((int)$c['num_key_value_heads'], $maxLen, $d)];
             }
         }
         return $spec;
@@ -77,13 +81,13 @@ final class Qwen3_5 extends CausalLM
     /** RMSNorm of Qwen3.5: statistics and the product with (1 + weight) in Float32, rounded once */
     private function norm(Expression|Tensor $x, string $name): Expression
     {
-        return rms_norm($x, $this->weights->converted($this->prefix . $name, DType::Float32), (float)($this->config['rms_norm_eps'] ?? 1e-6), offset: true);
+        return rms_norm($x, $this->weights->converted($this->prefix . $name, DType::Float32), (float)($this->config['rms_norm_eps'] ?? 1e-6), offset: $this->config['norm_offset'] ?? true);
     }
 
     /** rms_norm($x + $residual) with the model's norm $name, and the sum: one kernel where the backend has it */
     private function addNorm(Expression|Tensor $x, Expression|Tensor $residual, string $name): array
     {
-        return add_rms_norm($x, $residual, $this->weights->converted($this->prefix . $name, DType::Float32), (float)($this->config['rms_norm_eps'] ?? 1e-6), offset: true);
+        return add_rms_norm($x, $residual, $this->weights->converted($this->prefix . $name, DType::Float32), (float)($this->config['rms_norm_eps'] ?? 1e-6), offset: $this->config['norm_offset'] ?? true);
     }
 
     /** the gated delta rule layer for $t tokens ($x [1, T, hidden]). @return array{Expression, array<string, Expression>} the output and the new states */
@@ -106,9 +110,13 @@ final class Qwen3_5 extends CausalLM
         $k = reshape(slice($conv, [[null, null], [null, null], [$keyDim, 2 * $keyDim]]), [1, $t, $hk, $dk]);
         $v = reshape(slice($conv, [[null, null], [null, null], [2 * $keyDim, $convDim]]), [1, $t, $hv, $dv]);
         $beta = cast(sigmoid($b), $f);                                                     // [1,T,hv]
-        $aLog = $this->weights->converted($this->prefix . $p . 'A_log', $f);
+        $decay = $this->weights->has($this->prefix . $p . 'A') ? $this->weights->converted($this->prefix . $p . 'A', $f) : neg(exp($this->weights->converted($this->prefix . $p . 'A_log', $f)));
         $dtBias = $this->weights->converted($this->prefix . $p . 'dt_bias', $f);
-        $g = neg(exp($aLog)) * softplus(cast($a, $f) + $dtBias);                           // [1,T,hv]
+        $g = $decay * softplus(cast($a, $f) + $dtBias);                                    // [1,T,hv]
+        if (($this->config['linear_value_order'] ?? 'grouped') === 'tiled' && $hv !== $hk) {   // value head j reads key head j mod hk: the key heads repeated, one per value head
+            $q = concat(array_fill(0, intdiv($hv, $hk), $q), 2);
+            $k = concat(array_fill(0, intdiv($hv, $hk), $k), 2);
+        }
         if ($defer !== null) {   // speculative: the state after the accepted tokens is made once their number is known (see speculative())
             $window = concat([$state["conv.$l"], permute_dims($mixed, [0, 2, 1])], 2);    // [1,convDim,K-1+T]
             $defer = ['q' => $q, 'k' => $k, 'v' => $v, 'g' => $g, 'beta' => $beta, 'window' => $window];
@@ -142,7 +150,7 @@ final class Qwen3_5 extends CausalLM
         } else {
             $q = reshape(permute_dims(rope($q, $positions, $theta, $rd), [0, 2, 1, 3]), [1, $t, $h * $d]);
             $k = reshape(permute_dims(rope($k, $positions, $theta, $rd), [0, 2, 1, 3]), [1, $t, $hk * $d]);
-            [$a, $kc, $vc] = attention_kv($q, $k, $v, $state["k.$ck"], $state["v.$ck"], $position, $h, $hk);
+            [$a, $kc, $vc] = attention_kv($q, $this->toCache($k), $this->toCache($v), $state["k.$ck"], $state["v.$ck"], $position, $h, $hk, null, 0, $this->cacheLayout);
         }
         $a = $a * sigmoid($gate);
         return [$this->linear($a, $p . 'o_proj'), ["k.$ck" => $kc, "v.$ck" => $vc]];
@@ -159,7 +167,7 @@ final class Qwen3_5 extends CausalLM
     {
         $c = $this->config;
         [$d] = $this->rope();
-        $kv = [$this->dtype, [1, (int)$c['num_key_value_heads'], $maxLen, $d]];
+        $kv = [$this->cacheDtype, $this->cacheShape((int)$c['num_key_value_heads'], $maxLen, $d)];
         return $this->stateSpec($maxLen) + ['k.mtp' => $kv, 'v.mtp' => $kv];
     }
 
