@@ -1,0 +1,644 @@
+/* The "pjrt" backend: a program translated to StableHLO (plugins/common/hlo.c, the iree backend's translation) and compiled and run by a PJRT
+ * plugin, loaded with dlopen through the PJRT C API (third_party/pjrt_c_api.h, the header of the plugin's API version). The first target is
+ * XLA's CUDA plugin (jax-cuda12-pjrt: xla_cuda_plugin.so); SKEIN_PJRT_PLUGIN names the plugin's file. XLA compiles whole programs: named
+ * operations reach it as their decompositions, which it fuses itself, so the backend claims none.
+ *
+ * Programs are compiled with static shapes (one executable per input shape signature), cached in memory by the module text and the options, and
+ * on disk as serialized executables (the host's cache directory, pjrt/<key>). Captured tensors that are read-only are uploaded once per plan.
+ * Results are tensors in the device's memory (DLPack kDLExtDev, device id 200 + device); host tensors and our own device tensors are accepted as
+ * inputs; transfer() and copy() move them. Options of withBackend('pjrt', [...]): device ("pjrt-cuda:0"), precision of the products ("highest"
+ * (default: Float32 products in Float32), "high", "default": XLA's choice, TF32 on Ampere), cache (false: no disk cache). */
+#include "../common/hlo.h"
+#include "../common/json.h"
+#include "third_party/pjrt_c_api.h"
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define DEV_BASE 200
+#define MAXDEV 16
+
+static const sk_host_api *host;
+static const PJRT_Api *api;
+static PJRT_Client *client;
+static PJRT_Device *pdev[MAXDEV];
+static size_t ndev;
+static char platform[32] = "pjrt";
+static char plugin_path[1024];
+static char load_err[1400];
+static bool tried;
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static sk_backend_device bdevs[MAXDEV];
+static char dnames[MAXDEV][48], dphys[MAXDEV][48];
+static bool trace;
+
+static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+
+static sk_status failf(sk_status st, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static sk_status failf(sk_status st, const char *fmt, ...)
+{
+	char buf[1500];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof buf, fmt, ap);
+	va_end(ap);
+	if (trace) fprintf(stderr, "pjrt: %s\n", buf);
+	return host->fail(st, buf);
+}
+
+/* the message of a PJRT error (destroyed); NULL: none */
+static const char *perr(PJRT_Error *e, char *buf, size_t n)
+{
+	if (!e) return NULL;
+	PJRT_Error_Message_Args m = { .struct_size = PJRT_Error_Message_Args_STRUCT_SIZE, .error = e };
+	api->PJRT_Error_Message(&m);
+	snprintf(buf, n, "%.*s", (int)m.message_size, m.message);
+	PJRT_Error_Destroy_Args d = { .struct_size = PJRT_Error_Destroy_Args_STRUCT_SIZE, .error = e };
+	api->PJRT_Error_Destroy(&d);
+	return buf;
+}
+#define PJ(call, what) do { char eb_[1024]; const char *em_ = perr((call), eb_, sizeof eb_); if (em_) return failf(SK_E_BACKEND, "pjrt: %s: %s", what, em_); } while (0)
+
+static PJRT_Error *await_ev(PJRT_Event *ev)
+{
+	PJRT_Event_Await_Args a = { .struct_size = PJRT_Event_Await_Args_STRUCT_SIZE, .event = ev };
+	PJRT_Error *e = api->PJRT_Event_Await(&a);
+	PJRT_Event_Destroy_Args d = { .struct_size = PJRT_Event_Destroy_Args_STRUCT_SIZE, .event = ev };
+	api->PJRT_Event_Destroy(&d);
+	return e;
+}
+
+static void buf_free(PJRT_Buffer *b)
+{
+	if (!b) return;
+	PJRT_Buffer_Destroy_Args d = { .struct_size = PJRT_Buffer_Destroy_Args_STRUCT_SIZE, .buffer = b };
+	api->PJRT_Buffer_Destroy(&d);
+}
+
+/* ---- the plugin and its client, loaded on first use ---- */
+
+static const char *default_plugin(void)
+{
+	const char *e = getenv("SKEIN_PJRT_PLUGIN");
+	return e && *e ? e : NULL;
+}
+
+/* loads the plugin and makes the client (once); false: load_err says why */
+static bool ensure_client(void)
+{
+	pthread_mutex_lock(&mu);
+	if (tried) { pthread_mutex_unlock(&mu); return client != NULL; }
+	tried = true;
+	const char *path = default_plugin();
+	char eb[1024];
+	if (!path) { snprintf(load_err, sizeof load_err, "no PJRT plugin: set SKEIN_PJRT_PLUGIN to its file (XLA's CUDA plugin: jax_plugins/xla_cuda12/xla_cuda_plugin.so of the jax-cuda12-pjrt wheel)"); goto out; }
+	snprintf(plugin_path, sizeof plugin_path, "%s", path);
+	void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+	if (!h) { snprintf(load_err, sizeof load_err, "cannot load %s: %s", path, dlerror()); goto out; }
+	const PJRT_Api *(*get)(void) = (const PJRT_Api *(*)(void))dlsym(h, "GetPjrtApi");
+	if (!get || !(api = get())) { snprintf(load_err, sizeof load_err, "%s has no GetPjrtApi", path); goto out; }
+	if (api->pjrt_api_version.major_version != PJRT_API_MAJOR || api->pjrt_api_version.minor_version < PJRT_API_MINOR) {
+		snprintf(load_err, sizeof load_err, "%s has PJRT C API %d.%d, this backend is built for %d.%d (third_party/pjrt_c_api.h)", path, api->pjrt_api_version.major_version,
+			api->pjrt_api_version.minor_version, PJRT_API_MAJOR, PJRT_API_MINOR);
+		api = NULL;
+		goto out;
+	}
+	PJRT_Plugin_Initialize_Args pi = { .struct_size = PJRT_Plugin_Initialize_Args_STRUCT_SIZE };
+	if (perr(api->PJRT_Plugin_Initialize(&pi), eb, sizeof eb)) { snprintf(load_err, sizeof load_err, "PJRT_Plugin_Initialize: %s", eb); api = NULL; goto out; }
+	/* the GPU's memory as it is needed (XLA takes 75% of it up front otherwise: other processes share the card) */
+	PJRT_NamedValue nv[2];
+	memset(nv, 0, sizeof nv);
+	nv[0].struct_size = PJRT_NamedValue_STRUCT_SIZE; nv[0].name = "preallocate"; nv[0].name_size = 11; nv[0].type = PJRT_NamedValue_kBool; nv[0].bool_value = getenv("SKEIN_PJRT_PREALLOCATE") != NULL; nv[0].value_size = 1;
+	PJRT_Client_Create_Args cc = { .struct_size = PJRT_Client_Create_Args_STRUCT_SIZE, .create_options = nv, .num_options = 1 };
+	if (perr(api->PJRT_Client_Create(&cc), eb, sizeof eb)) { snprintf(load_err, sizeof load_err, "PJRT_Client_Create: %s", eb); api = NULL; goto out; }
+	client = cc.client;
+	PJRT_Client_PlatformName_Args pn = { .struct_size = PJRT_Client_PlatformName_Args_STRUCT_SIZE, .client = client };
+	if (!api->PJRT_Client_PlatformName(&pn)) snprintf(platform, sizeof platform, "%.*s", (int)pn.platform_name_size, pn.platform_name);
+	PJRT_Client_AddressableDevices_Args ad = { .struct_size = PJRT_Client_AddressableDevices_Args_STRUCT_SIZE, .client = client };
+	if (!perr(api->PJRT_Client_AddressableDevices(&ad), eb, sizeof eb))
+		for (size_t i = 0; i < ad.num_addressable_devices && ndev < MAXDEV; i++) {
+			pdev[ndev] = ad.addressable_devices[i];
+			snprintf(dnames[ndev], sizeof dnames[0], "pjrt-%s:%zu", platform, ndev);
+			snprintf(dphys[ndev], sizeof dphys[0], "%s:%zu", platform, ndev);   /* (no UUID from the C API: not the same physical id as the other backends' view of the card) */
+			bdevs[ndev] = (sk_backend_device){ .name = dnames[ndev], .physical_id = dphys[ndev], .dlpack_device_type = kDLExtDev, .dlpack_device_id = DEV_BASE + (int32_t)ndev, .host_accessible = false };
+			ndev++;
+		}
+out:
+	pthread_mutex_unlock(&mu);
+	if (trace && !client) fprintf(stderr, "pjrt: %s\n", load_err);
+	return client != NULL;
+}
+
+static int dev_by_name(const char *s)
+{
+	if (!s || !*s || !strcmp(s, "auto")) return ndev ? 0 : -1;
+	for (size_t i = 0; i < ndev; i++) if (!strcmp(dnames[i], s) || !strcmp(dphys[i], s)) return (int)i;
+	return -1;
+}
+
+/* ---- dtypes ---- */
+
+static PJRT_Buffer_Type ptype(int dt)
+{
+	switch (dt) {
+	case SK_BOOL: return PJRT_Buffer_Type_PRED;
+	case SK_INT8: return PJRT_Buffer_Type_S8; case SK_INT16: return PJRT_Buffer_Type_S16; case SK_INT32: return PJRT_Buffer_Type_S32; case SK_INT64: return PJRT_Buffer_Type_S64;
+	case SK_UINT8: return PJRT_Buffer_Type_U8; case SK_UINT16: return PJRT_Buffer_Type_U16; case SK_UINT32: return PJRT_Buffer_Type_U32; case SK_UINT64: return PJRT_Buffer_Type_U64;
+	case SK_FLOAT16: return PJRT_Buffer_Type_F16; case SK_FLOAT32: return PJRT_Buffer_Type_F32; case SK_FLOAT64: return PJRT_Buffer_Type_F64; case SK_BFLOAT16: return PJRT_Buffer_Type_BF16;
+	case SK_INT4: return PJRT_Buffer_Type_S4; case SK_UINT4: return PJRT_Buffer_Type_U4;
+	}
+	return PJRT_Buffer_Type_INVALID;
+}
+
+static int dtype_of(const DLTensor *t) { sk_dtype d; return sk_dtype_from_dlpack(t->dtype, &d) == SK_OK ? (int)d : -1; }
+static int64_t numel(const DLTensor *t) { int64_t n = 1; for (int i = 0; i < t->ndim; i++) n *= t->shape[i]; return n; }
+
+/* ---- device tensors: a PJRT buffer as a DLPack tensor of ours ---- */
+
+typedef struct {
+	DLManagedTensorVersioned m;
+	int64_t shape[SK_MAX_NDIM], strides[SK_MAX_NDIM];
+	PJRT_Buffer *buf;
+	int dev;
+	uint32_t magic;
+} PT;
+#define PT_MAGIC 0x504a5254u
+
+static void pt_deleter(DLManagedTensorVersioned *m)
+{
+	PT *t = (PT *)m->manager_ctx;
+	buf_free(t->buf);
+	t->magic = 0;
+	free(t);
+}
+
+static PT *pt_of(const DLManagedTensorVersioned *m)
+{
+	if (!m || m->dl_tensor.device.device_type != kDLExtDev || m->dl_tensor.device.device_id < DEV_BASE || m->dl_tensor.device.device_id >= DEV_BASE + (int32_t)ndev) return NULL;
+	PT *t = (PT *)m->dl_tensor.data;   /* (the data of our tensors is the PT; a binding may hand it back under a DLPack wrapper of its own) */
+	return t && t->magic == PT_MAGIC ? t : NULL;
+}
+
+static DLManagedTensorVersioned *pt_new(PJRT_Buffer *b, int dev, int dt, int nd, const int64_t *shape)
+{
+	PT *t = calloc(1, sizeof *t);
+	t->buf = b; t->dev = dev; t->magic = PT_MAGIC;
+	t->m.version.major = DLPACK_MAJOR_VERSION; t->m.version.minor = DLPACK_MINOR_VERSION;
+	t->m.manager_ctx = t;
+	t->m.deleter = pt_deleter;
+	t->m.dl_tensor.data = t;   /* (not addressable memory: only this backend reads the buffer) */
+	t->m.dl_tensor.device = (DLDevice){ kDLExtDev, DEV_BASE + dev };
+	t->m.dl_tensor.ndim = nd;
+	sk_dtype_to_dlpack((sk_dtype)dt, &t->m.dl_tensor.dtype);
+	int64_t acc = 1;
+	for (int i = nd - 1; i >= 0; i--) { t->shape[i] = shape[i]; t->strides[i] = acc; acc *= shape[i]; }
+	t->m.dl_tensor.shape = t->shape;
+	t->m.dl_tensor.strides = t->strides;
+	return &t->m;
+}
+
+/* host tensors (results moved to the host) */
+typedef struct { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM], strides[SK_MAX_NDIM]; } HT;
+static void ht_deleter(DLManagedTensorVersioned *m) { free(m->dl_tensor.data); free(m->manager_ctx); }
+static DLManagedTensorVersioned *ht_new(int dt, int nd, const int64_t *shape, void *data)
+{
+	HT *t = calloc(1, sizeof *t);
+	t->m.version.major = DLPACK_MAJOR_VERSION; t->m.version.minor = DLPACK_MINOR_VERSION;
+	t->m.manager_ctx = t; t->m.deleter = ht_deleter;
+	t->m.dl_tensor.data = data;
+	t->m.dl_tensor.device = (DLDevice){ kDLCPU, 0 };
+	t->m.dl_tensor.ndim = nd;
+	sk_dtype_to_dlpack((sk_dtype)dt, &t->m.dl_tensor.dtype);
+	int64_t acc = 1;
+	for (int i = nd - 1; i >= 0; i--) { t->shape[i] = shape[i]; t->strides[i] = acc; acc *= shape[i]; }
+	t->m.dl_tensor.shape = t->shape; t->m.dl_tensor.strides = t->strides;
+	return &t->m;
+}
+
+/* a host tensor (any strides) uploaded to device dev: a new buffer */
+static sk_status upload(const DLTensor *t, int dt, int dev, PJRT_Buffer **out)
+{
+	int64_t bs[SK_MAX_NDIM], d4[SK_MAX_NDIM];
+	if ((dt == SK_UINT4 || dt == SK_INT4) && t->ndim > 0) {   /* 4-bit values as their bytes ([..., n/2] UInt8, unpacked in the module: hlo_opts.unpack4) */
+		DLTensor b = *t;
+		for (int i = 0; i < t->ndim; i++) d4[i] = t->shape[i];
+		d4[t->ndim - 1] /= 2;
+		b.shape = d4; b.strides = NULL;
+		return upload(&b, SK_UINT8, dev, out);
+	}
+	size_t es = sk_dtype_bytes((sk_dtype)dt, 1);
+	int64_t acc = 1;
+	for (int i = t->ndim - 1; i >= 0; i--) { bs[i] = (t->strides ? t->strides[i] : acc) * (int64_t)es; acc *= t->shape[i]; }
+	PJRT_Client_BufferFromHostBuffer_Args a = { .struct_size = PJRT_Client_BufferFromHostBuffer_Args_STRUCT_SIZE, .client = client,
+		.data = (const uint8_t *)t->data + t->byte_offset, .type = ptype(dt), .dims = t->shape, .num_dims = (size_t)t->ndim,
+		.byte_strides = t->ndim ? bs : NULL, .num_byte_strides = (size_t)t->ndim,
+		.host_buffer_semantics = PJRT_HostBufferSemantics_kImmutableUntilTransferCompletes, .device = pdev[dev] };
+	if (ptype(dt) == PJRT_Buffer_Type_INVALID) return failf(SK_E_TYPE, "pjrt: no PJRT type for %s", hlo_dt_name(dt));
+	PJ(api->PJRT_Client_BufferFromHostBuffer(&a), "upload");
+	PJ(await_ev(a.done_with_host_buffer), "upload");
+	*out = a.buffer;
+	return SK_OK;
+}
+
+/* a device buffer into host memory (dst: contiguous, n bytes) */
+static sk_status download(PJRT_Buffer *b, void *dst, size_t n)
+{
+	PJRT_Buffer_ToHostBuffer_Args a = { .struct_size = PJRT_Buffer_ToHostBuffer_Args_STRUCT_SIZE, .src = b, .dst = dst, .dst_size = n };
+	PJ(api->PJRT_Buffer_ToHostBuffer(&a), "download");
+	PJ(await_ev(a.event), "download");
+	return SK_OK;
+}
+
+/* contiguous bytes into a (strided) host tensor */
+static void scatter_host(DLTensor *t, const uint8_t *src, size_t es)
+{
+	int nd = t->ndim;
+	int64_t idx[SK_MAX_NDIM] = {0}, n = numel(t);
+	uint8_t *base = (uint8_t *)t->data + t->byte_offset;
+	int64_t st[SK_MAX_NDIM], acc = 1;
+	for (int i = nd - 1; i >= 0; i--) { st[i] = t->strides ? t->strides[i] : acc; acc *= t->shape[i]; }
+	for (int64_t k = 0; k < n; k++) {
+		int64_t off = 0;
+		for (int i = 0; i < nd; i++) off += idx[i] * st[i];
+		memcpy(base + off * (int64_t)es, src + k * (int64_t)es, es);
+		for (int i = nd - 1; i >= 0; i--) { if (++idx[i] < t->shape[i]) break; idx[i] = 0; }
+	}
+}
+
+/* ---- plans ---- */
+
+typedef struct exe_entry { char key[40]; PJRT_LoadedExecutable *exe; uint32_t refs; struct exe_entry *next; } exe_entry;
+static exe_entry *exes;   /* the executables of every plan, by key (programs of the same structure share one) */
+
+typedef struct {
+	const sk_program *p;
+	int dev;
+	char prec[64];
+	bool disk_cache;
+	hlo_module hm;
+	exe_entry *ee;
+	PJRT_Buffer **pbuf;        /* per argument: a read-only captured tensor uploaded once (NULL: per run) */
+	const void **pbuf_src;     /* the memory it was uploaded from */
+	double compile_ms;
+} plan;
+
+static void fnv2(const void *p, size_t n, uint64_t *a, uint64_t *b)
+{
+	const uint8_t *s = p;
+	for (size_t i = 0; i < n; i++) { *a = (*a ^ s[i]) * 1099511628211ull; *b = (*b ^ s[i]) * 0x100000001b3ull + 0x9e3779b97f4a7c15ull; }
+}
+
+static const char *cache_dir(void)
+{
+	static char d[1100];
+	if (!d[0]) {
+		const char *c = host->cache_dir ? host->cache_dir() : NULL;
+		snprintf(d, sizeof d, "%s/pjrt", c && *c ? c : "/tmp");
+		mkdir(d, 0755);
+	}
+	return d;
+}
+
+/* CompileOptionsProto { executable_build_options (3) { num_replicas (4): 1, num_partitions (5): 1 } } */
+static const char compile_options[] = { 0x1a, 4, 0x20, 1, 0x28, 1 };
+
+static sk_status get_executable(plan *pl)
+{
+	const char *text = ZSTR_VAL(pl->hm.text.s);
+	size_t len = ZSTR_LEN(pl->hm.text.s);
+	uint64_t a = 1469598103934665603ull, b = 7;
+	fnv2(text, len, &a, &b);
+	fnv2(plugin_path, strlen(plugin_path), &a, &b);
+	fnv2(dnames[pl->dev], strlen(dnames[pl->dev]), &a, &b);
+	char key[40];
+	snprintf(key, sizeof key, "%016llx%016llx", (unsigned long long)a, (unsigned long long)b);
+	pthread_mutex_lock(&mu);
+	for (exe_entry *e = exes; e; e = e->next) if (!strcmp(e->key, key)) { e->refs++; pl->ee = e; pthread_mutex_unlock(&mu); return SK_OK; }
+	pthread_mutex_unlock(&mu);
+	double t0 = now_ms();
+	PJRT_LoadedExecutable *exe = NULL;
+	char path[1300], eb[1024];
+	snprintf(path, sizeof path, "%s/%s.xla", cache_dir(), key);
+	if (pl->disk_cache) {   /* a serialized executable of an earlier process */
+		FILE *f = fopen(path, "rb");
+		if (f) {
+			fseek(f, 0, SEEK_END);
+			long n = ftell(f);
+			fseek(f, 0, SEEK_SET);
+			char *buf = malloc((size_t)n);
+			if (fread(buf, 1, (size_t)n, f) == (size_t)n) {
+				PJRT_Executable_DeserializeAndLoad_Args d = { .struct_size = PJRT_Executable_DeserializeAndLoad_Args_STRUCT_SIZE, .client = client, .serialized_executable = buf, .serialized_executable_size = (size_t)n };
+				if (!perr(api->PJRT_Executable_DeserializeAndLoad(&d), eb, sizeof eb)) exe = d.loaded_executable;
+				else if (trace) fprintf(stderr, "pjrt: the cached executable %s does not load: %s\n", path, eb);
+			}
+			free(buf);
+			fclose(f);
+		}
+	}
+	bool from_disk = exe != NULL;
+	if (!exe) {
+		PJRT_Program pr = { .struct_size = PJRT_Program_STRUCT_SIZE, .code = (char *)text, .code_size = len, .format = "mlir", .format_size = 4 };
+		PJRT_Client_Compile_Args co = { .struct_size = PJRT_Client_Compile_Args_STRUCT_SIZE, .client = client, .program = &pr, .compile_options = compile_options, .compile_options_size = sizeof compile_options };
+		if (perr(api->PJRT_Client_Compile(&co), eb, sizeof eb)) {
+			if (getenv("SKEIN_PJRT_DUMP")) { FILE *f = fopen(getenv("SKEIN_PJRT_DUMP"), "w"); if (f) { fwrite(text, 1, len, f); fclose(f); } }
+			return failf(SK_E_BACKEND, "pjrt: XLA does not compile the program: %s", eb);
+		}
+		exe = co.executable;
+		if (pl->disk_cache) {
+			PJRT_LoadedExecutable_GetExecutable_Args ge = { .struct_size = PJRT_LoadedExecutable_GetExecutable_Args_STRUCT_SIZE, .loaded_executable = exe };
+			if (!perr(api->PJRT_LoadedExecutable_GetExecutable(&ge), eb, sizeof eb)) {
+				PJRT_Executable_Serialize_Args se = { .struct_size = PJRT_Executable_Serialize_Args_STRUCT_SIZE, .executable = ge.executable };
+				if (!perr(api->PJRT_Executable_Serialize(&se), eb, sizeof eb)) {
+					char tmp[1400];
+					snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, (int)getpid());
+					FILE *f = fopen(tmp, "wb");
+					if (f) { bool ok = fwrite(se.serialized_bytes, 1, se.serialized_bytes_size, f) == se.serialized_bytes_size; fclose(f); if (ok) rename(tmp, path); else unlink(tmp); }
+					if (se.serialized_executable_deleter) se.serialized_executable_deleter(se.serialized_executable);
+				}
+				PJRT_Executable_Destroy_Args xd = { .struct_size = PJRT_Executable_Destroy_Args_STRUCT_SIZE, .executable = ge.executable };
+				api->PJRT_Executable_Destroy(&xd);
+			}
+		}
+	}
+	pl->compile_ms = now_ms() - t0;
+	if (trace) fprintf(stderr, "pjrt: %s %s in %.0f ms (%zu bytes of StableHLO)\n", from_disk ? "loaded" : "compiled", key, pl->compile_ms, len);
+	exe_entry *e = calloc(1, sizeof *e);
+	snprintf(e->key, sizeof e->key, "%s", key);
+	e->exe = exe; e->refs = 1;
+	pthread_mutex_lock(&mu);
+	e->next = exes; exes = e;
+	pthread_mutex_unlock(&mu);
+	pl->ee = e;
+	return SK_OK;
+}
+
+static void pj_free_plan(void *state, void *p_)
+{
+	plan *pl = p_;
+	(void)state;
+	if (!pl) return;
+	if (pl->pbuf) for (uint32_t i = 0; i < pl->hm.narg; i++) buf_free(pl->pbuf[i]);
+	free(pl->pbuf); free(pl->pbuf_src);
+	if (pl->ee) {
+		pthread_mutex_lock(&mu);
+		if (--pl->ee->refs == 0) {
+			exe_entry **pp = &exes;
+			while (*pp && *pp != pl->ee) pp = &(*pp)->next;
+			if (*pp) *pp = pl->ee->next;
+			PJRT_LoadedExecutable_Destroy_Args d = { .struct_size = PJRT_LoadedExecutable_Destroy_Args_STRUCT_SIZE, .executable = pl->ee->exe };
+			api->PJRT_LoadedExecutable_Destroy(&d);
+			free(pl->ee);
+		}
+		pthread_mutex_unlock(&mu);
+	}
+	hlo_module_free(&pl->hm);
+	free(pl);
+}
+
+static sk_status pj_compile(void *state, const sk_program *p, const char *const *options, size_t noptions, void **plan_out)
+{
+	(void)state;
+	if (!ensure_client()) return failf(SK_E_UNSUPPORTED, "pjrt: %s", load_err);
+	plan *pl = calloc(1, sizeof *pl);
+	pl->p = p;
+	pl->disk_cache = true;
+	snprintf(pl->prec, sizeof pl->prec, "%s", getenv("SKEIN_PJRT_PRECISION") ? getenv("SKEIN_PJRT_PRECISION") : "highest");
+	char dev[64] = "";
+	for (size_t q = 0; q < noptions; q++) {
+		char key[64], tb[64];
+		skj *v = skj_parse(skj_option(options[q], key, sizeof key));
+		const char *t = skj_text(v, tb, sizeof tb);
+		if (!strcmp(key, "device") || !strcmp(key, "target")) snprintf(dev, sizeof dev, "%s", t);
+		else if (!strcmp(key, "precision")) snprintf(pl->prec, sizeof pl->prec, "%s", t);
+		else if (!strcmp(key, "cache")) pl->disk_cache = !(v->kind == SKJ_BOOL && !v->b);
+		skj_free(v);
+	}
+	if ((pl->dev = dev_by_name(dev)) < 0) { free(pl); return failf(SK_E_VALUE, "pjrt: no device '%s' (the plugin's: %s)", dev, ndev ? dnames[0] : "none"); }
+	const char *prec = !strcmp(pl->prec, "highest") ? "HIGHEST" : !strcmp(pl->prec, "high") ? "HIGH" : !strcmp(pl->prec, "default") ? NULL : (const char *)"?";
+	if (prec && *prec == '?') { sk_status st = failf(SK_E_VALUE, "pjrt: the precision is 'highest', 'high' or 'default', not '%s'", pl->prec); free(pl); return st; }
+	int32_t *steps = malloc((p->nsteps + 1) * sizeof *steps);
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_OP && p->steps[i].op != SKOP_CONSTANT) steps[n++] = (int32_t)i;
+	hlo_opts ho;
+	memset(&ho, 0, sizeof ho);
+	ho.half_native = true;
+	ho.unpack4 = true;   /* (XLA's host layout of 4-bit buffers is a byte per value: the packed bytes are passed instead) */
+	ho.dot_precision = prec;
+	char err[1200];
+	bool ok = hlo_translate(p, steps, n, p->outputs, p->noutputs, &ho, &pl->hm, err, sizeof err);
+	free(steps);
+	if (!ok) { free(pl); return failf(SK_E_VALUE, "pjrt: cannot translate this graph: %s", err); }
+	sk_status st = get_executable(pl);
+	if (st != SK_OK) { pj_free_plan(NULL, pl); return st; }
+	pl->pbuf = calloc(pl->hm.narg + 1, sizeof *pl->pbuf);
+	pl->pbuf_src = calloc(pl->hm.narg + 1, sizeof *pl->pbuf_src);
+	*plan_out = pl;
+	return SK_OK;
+}
+
+/* the buffer of argument k for a run: own = a new buffer the run destroys */
+static sk_status arg_buffer(plan *pl, uint32_t k, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, PJRT_Buffer **out, bool *own)
+{
+	const sk_step *s = &pl->p->steps[pl->hm.arg_slot[k]];
+	*own = false;
+	if (s->kind == SK_STEP_OP && s->op == SKOP_CONSTANT) {   /* a scalar of the run, in the step's dtype */
+		int dt = s->dtype;
+		uint8_t b[8] = {0};
+		if (dt == SK_FLOAT32 || dt == SK_FLOAT64 || dt == SK_FLOAT16 || dt == SK_BFLOAT16) { double d = scalars[s->index].d; hlo_convert(SK_FLOAT64, &d, 8, dt, b, 8, 1); }
+		else { int64_t i = scalars[s->index].i; hlo_convert(SK_INT64, &i, 8, dt, b, 8, 1); }
+		DLTensor t = { .data = b, .device = { kDLCPU, 0 }, .ndim = 0 };
+		*own = true;
+		return upload(&t, dt, pl->dev, out);
+	}
+	const DLManagedTensorVersioned *m = s->kind == SK_STEP_PARAM ? params[s->index] : inputs[s->index];
+	PT *pt = pt_of(m);
+	if (pt) {
+		if (pt->dev == pl->dev) { *out = pt->buf; return SK_OK; }
+		PJRT_Buffer_CopyToDevice_Args c = { .struct_size = PJRT_Buffer_CopyToDevice_Args_STRUCT_SIZE, .buffer = pt->buf, .dst_device = pdev[pl->dev] };
+		PJ(api->PJRT_Buffer_CopyToDevice(&c), "copy between devices");
+		*out = c.dst_buffer; *own = true;
+		return SK_OK;
+	}
+	if (m->dl_tensor.device.device_type != kDLCPU) return failf(SK_E_UNSUPPORTED, "pjrt: a tensor on another backend's device");
+	bool ro = s->kind == SK_STEP_PARAM && (m->flags & DLPACK_FLAG_BITMASK_READ_ONLY);
+	const void *src = (const uint8_t *)m->dl_tensor.data + m->dl_tensor.byte_offset;
+	if (ro && pl->pbuf[k] && pl->pbuf_src[k] == src) { *out = pl->pbuf[k]; return SK_OK; }   /* (a read-only captured tensor: uploaded once) */
+	sk_status st = upload(&m->dl_tensor, dtype_of(&m->dl_tensor), pl->dev, out);
+	if (st != SK_OK) return st;
+	if (ro) { buf_free(pl->pbuf[k]); pl->pbuf[k] = *out; pl->pbuf_src[k] = src; }
+	else *own = true;
+	return SK_OK;
+}
+
+/* writes a result buffer into an existing tensor (ours: its buffer replaced; host: copied in) */
+static sk_status write_into(DLManagedTensorVersioned *dst, PJRT_Buffer *b, int dt)
+{
+	PT *pt = pt_of(dst);
+	if (pt) { buf_free(pt->buf); pt->buf = b; return SK_OK; }
+	if (dst->dl_tensor.device.device_type != kDLCPU) { buf_free(b); return failf(SK_E_UNSUPPORTED, "pjrt: a destination on another backend's device"); }
+	size_t es = sk_dtype_bytes((sk_dtype)dt, 1), n = (size_t)numel(&dst->dl_tensor) * es;
+	uint8_t *tmp = malloc(n ? n : 1);
+	sk_status st = download(b, tmp, n);
+	buf_free(b);
+	if (st == SK_OK) scatter_host(&dst->dl_tensor, tmp, es);
+	free(tmp);
+	return st;
+}
+
+static sk_status pj_run(void *state, void *plan_, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
+{
+	plan *pl = plan_;
+	(void)state;
+	uint32_t na = pl->hm.narg, no = pl->hm.nout;
+	PJRT_Buffer **args = calloc(na + 1, sizeof *args), **outs = calloc(no + 1, sizeof *outs);
+	bool *own = calloc(na + 1, sizeof *own);
+	int64_t *keep = malloc((na + 1) * sizeof *keep);
+	sk_status st = SK_OK;
+	for (uint32_t k = 0; k < na && st == SK_OK; k++) { st = arg_buffer(pl, k, params, inputs, scalars, &args[k], &own[k]); keep[k] = k; }
+	if (st == SK_OK) {
+		PJRT_ExecuteOptions eo = { .struct_size = PJRT_ExecuteOptions_STRUCT_SIZE, .non_donatable_input_indices = keep, .num_non_donatable_input_indices = na };
+		PJRT_Buffer *const *al[1] = { args };
+		PJRT_Buffer **ol[1] = { outs };
+		PJRT_Event *ev[1] = { NULL };
+		PJRT_LoadedExecutable_Execute_Args ex = { .struct_size = PJRT_LoadedExecutable_Execute_Args_STRUCT_SIZE, .executable = pl->ee->exe, .options = &eo,
+			.argument_lists = al, .num_devices = 1, .num_args = na, .output_lists = ol, .device_complete_events = ev };
+		char eb[1024];
+		const char *em = perr(api->PJRT_LoadedExecutable_Execute(&ex), eb, sizeof eb);
+		if (!em) em = perr(await_ev(ev[0]), eb, sizeof eb);
+		if (em) st = failf(SK_E_BACKEND, "pjrt: the run failed: %s", em);
+	}
+	for (uint32_t k = 0; k < na; k++) if (own[k]) buf_free(args[k]);
+	for (uint32_t i = 0; i < no; i++) {
+		if (st != SK_OK) { buf_free(outs[i]); continue; }
+		const sk_step *s = &pl->p->steps[pl->hm.out_slot[i]];
+		if (outputs[i]) { st = write_into(outputs[i], outs[i], s->dtype); outs[i] = NULL; }
+		else outputs[i] = pt_new(outs[i], pl->dev, s->dtype, s->ndim, s->dims);
+	}
+	if (st != SK_OK) for (uint32_t i = 0; i < no; i++) buf_free(outs[i]);
+	free(args); free(outs); free(own); free(keep);
+	return st;
+}
+
+static bool pj_supports(void *state, const sk_program *p, char *why, size_t whylen)
+{
+	(void)state;
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step *s = &p->steps[i];
+		if (s->kind == SK_STEP_OP && (s->op == SKOP_EXTERNAL || s->op == SKOP_RESULT)) { snprintf(why, whylen, "an external node"); return false; }
+		if (!hlo_step_supported(p, i, why, whylen)) return false;
+		if (s->dtype >= 0 && ptype(s->dtype) == PJRT_Buffer_Type_INVALID && (s->kind != SK_STEP_OP || s->op == SKOP_CONSTANT)) { snprintf(why, whylen, "an argument of dtype %s", hlo_dt_name(s->dtype)); return false; }
+	}
+	return true;
+}
+
+static bool pj_claims(void *state, const sk_program *p, uint32_t step, char *why, size_t whylen)
+{
+	(void)state; (void)p; (void)step;
+	if (why && whylen) snprintf(why, whylen, "XLA compiles the decomposition (and fuses it)");
+	return false;
+}
+
+static sk_status pj_devices(void *state, const sk_backend_device **out, size_t *count)
+{
+	(void)state;
+	if (default_plugin()) ensure_client();   /* (SKEIN_PJRT_PLUGIN set: the user asked for it; the client starts the GPU) */
+	*out = bdevs;
+	*count = ndev;
+	return SK_OK;
+}
+
+static sk_status pj_transfer(void *state, const DLManagedTensorVersioned *src, const char *dst_device, DLManagedTensorVersioned **out)
+{
+	(void)state;
+	PT *pt = pt_of(src);
+	int dt = dtype_of(&src->dl_tensor);
+	if (pt && (!strcmp(dst_device, "cpu") || !*dst_device)) {
+		size_t n = (size_t)numel(&src->dl_tensor) * sk_dtype_bytes((sk_dtype)dt, 1);
+		void *mem = malloc(n ? n : 1);
+		sk_status st = download(pt->buf, mem, n);
+		if (st != SK_OK) { free(mem); return st; }
+		*out = ht_new(dt, src->dl_tensor.ndim, src->dl_tensor.shape, mem);
+		return SK_OK;
+	}
+	int d = dev_by_name(dst_device);
+	if (d < 0 || !client) return SK_E_UNSUPPORTED;
+	PJRT_Buffer *b;
+	if (pt) {
+		PJRT_Buffer_CopyToDevice_Args c = { .struct_size = PJRT_Buffer_CopyToDevice_Args_STRUCT_SIZE, .buffer = pt->buf, .dst_device = pdev[d] };
+		PJ(api->PJRT_Buffer_CopyToDevice(&c), "copy between devices");
+		b = c.dst_buffer;
+	} else {
+		if (src->dl_tensor.device.device_type != kDLCPU) return SK_E_UNSUPPORTED;
+		sk_status st = upload(&src->dl_tensor, dt, d, &b);
+		if (st != SK_OK) return st;
+	}
+	*out = pt_new(b, d, dt, src->dl_tensor.ndim, src->dl_tensor.shape);
+	return SK_OK;
+}
+
+static sk_status pj_copy(void *state, DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src)
+{
+	(void)state;
+	PT *ps = pt_of(src), *pd = pt_of(dst);
+	int dt = dtype_of(&src->dl_tensor);
+	if (!ps && !pd) return SK_E_UNSUPPORTED;
+	if (ps) {   /* into a host tensor, or into one of ours (a copy of the buffer) */
+		if (pd) {
+			PJRT_Buffer_CopyToDevice_Args c = { .struct_size = PJRT_Buffer_CopyToDevice_Args_STRUCT_SIZE, .buffer = ps->buf, .dst_device = pdev[pd->dev] };
+			PJ(api->PJRT_Buffer_CopyToDevice(&c), "copy");
+			buf_free(pd->buf); pd->buf = c.dst_buffer;
+			return SK_OK;
+		}
+		size_t es = sk_dtype_bytes((sk_dtype)dt, 1), n = (size_t)numel(&src->dl_tensor) * es;
+		uint8_t *tmp = malloc(n ? n : 1);
+		sk_status st = download(ps->buf, tmp, n);
+		if (st == SK_OK) scatter_host(&dst->dl_tensor, tmp, es);
+		free(tmp);
+		return st;
+	}
+	if (src->dl_tensor.device.device_type != kDLCPU) return SK_E_UNSUPPORTED;
+	PJRT_Buffer *b;
+	sk_status st = upload(&src->dl_tensor, dt, pd->dev, &b);
+	if (st != SK_OK) return st;
+	buf_free(pd->buf); pd->buf = b;
+	return SK_OK;
+}
+
+static sk_status pj_memory(void *state, const char *device, uint64_t *used, uint64_t *total)
+{
+	(void)state;
+	int d = dev_by_name(device);
+	if (d < 0 || !api->PJRT_Device_MemoryStats) return SK_E_UNSUPPORTED;
+	PJRT_Device_MemoryStats_Args m = { .struct_size = PJRT_Device_MemoryStats_Args_STRUCT_SIZE, .device = pdev[d] };
+	char eb[512];
+	if (perr(api->PJRT_Device_MemoryStats(&m), eb, sizeof eb)) return SK_E_UNSUPPORTED;
+	*used = (uint64_t)m.bytes_in_use;
+	*total = m.bytes_limit_is_set ? (uint64_t)m.bytes_limit : 0;
+	return SK_OK;
+}
+
+SK_API sk_status skein_plugin_init(const sk_host_api *h, sk_register_backend_fn reg)
+{
+	if (h->abi_version != SKEIN_PLUGIN_ABI_VERSION) return SK_E_UNSUPPORTED;
+	host = h;
+	trace = getenv("SKEIN_PJRT_TRACE") != NULL;
+	sk_backend b;
+	memset(&b, 0, sizeof b);
+	b.struct_size = sizeof b;
+	b.name = "pjrt";
+	b.priority = 2;   /* (below the other backends: XLA is chosen by name, withBackend("pjrt")) */
+	b.flags = SK_BACKEND_STATIC_SHAPES;
+	b.devices = pj_devices;
+	b.supports = pj_supports;
+	b.compile = pj_compile;
+	b.free_plan = pj_free_plan;
+	b.run = pj_run;
+	b.transfer = pj_transfer;
+	b.copy = pj_copy;
+	b.claims = pj_claims;
+	b.memory_in_use = pj_memory;
+	return reg(&b);
+}

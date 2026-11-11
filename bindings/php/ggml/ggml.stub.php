@@ -9,3 +9,11 @@ final class Device
 {
     public function __construct(string $name) {}
 }
+
+namespace Skein\pjrt;
+
+/** A device of the pjrt backend (pjrt-cuda:N: XLA through its PJRT plugin), as a Buffers\Device: tensors on it are PJRT buffers ($t->to(new Device('pjrt-cuda:0')) uploads, ->to(CpuDevice::get()) downloads). */
+final class Device
+{
+    public function __construct(string $name) {}
+}
