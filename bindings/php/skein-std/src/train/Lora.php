@@ -9,7 +9,7 @@ use function Skein\{cast, matmul, permute_dims};
 /**
  * LoRA adapters (Hu et al.; PEFT's definition, dropout 0): the product y = x W^T of a targeted linear layer becomes y + (x A^T) B^T * alpha / r, with A [r, in]
  * and B [out, r] trainable (Float32) and W frozen. Set it as the model's adapter (CausalLM::$adapter); the adapters are Inputs ($inputs) with their values in
- * $values: PEFT's initialisation (A Kaiming-uniform, B zero) or the tensors of a PEFT adapter file (`fromPeft()`, its names `base_model.model.<module>.lora_A.weight`).
+ * $values: PEFT's initialisation (`init()`: A Kaiming-uniform, B zero) or the tensors of a PEFT adapter file (`fromPeft()`, its names `base_model.model.<module>.lora_A.weight`).
  * merged() gives the base weights with the adapters added (W + B A * alpha / r), for inference without them.
  */
 final class Lora
@@ -68,6 +68,20 @@ final class Lora
             $this->inputs["lora.$tpl.B"] = new Input("lora.$tpl.B", DType::Float32, [$L, $out, $rank]);
             foreach ($mods as $l => $m) $this->where[$m] = [$tpl, $l];
         }
+    }
+
+    /**
+     * PEFT's initialisation: A Kaiming-uniform with a = sqrt(5) (nn.Linear's default: U(-1/sqrt(in), 1/sqrt(in))), B zero, so the adapted model starts as
+     * the base model; the numbers from $rng (Philox: the same on every machine for the same seed), module by module in the weights' order
+     */
+    public function init(Rng $rng): void
+    {
+        $per = [];
+        foreach ($this->dims as $module => [$in, $out]) {
+            $per[$module]['A'] = \Skein\nn\init\kaiming_uniform([$this->rank, $in], $rng, sqrt(5.0));
+            $per[$module]['B'] = (new \Buffers\Buffer(4 * $out * $this->rank))->view(DType::Float32, [$out, $this->rank]);
+        }
+        $this->values = $this->pack($per);
     }
 
     /** the adapters' values from a PEFT adapter file (adapter_model.safetensors): its lora_A / lora_B weights */
