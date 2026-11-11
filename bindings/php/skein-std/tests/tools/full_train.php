@@ -21,7 +21,7 @@ $P = new Parameters($dir);
 $m = Skein\models\load($dir, DType::Float32, weights: $P);
 $m->scanLayers = getenv('SKEIN_SCAN') === '1';   /* (SKEIN_SCAN=1: the layers as one loop) */
 $m->productDtype = DType::BFloat16;
-$loss = Skein\cross_entropy(Skein\slice($m->forward($T)->outputs['logits'], [[0, $T]]), new Input('targets', DType::Int64, [$T]));
+$loss = Skein\cross_entropy(Skein\slice($m->forward($T)->outputs['logits'], [[0, $T]]), new Input('targets', DType::Int64, [$T]), getenv('SKEIN_LOSS_REDUCTION') ?: 'mean');   /* (SKEIN_LOSS_REDUCTION=sum: a changed program, for the compile measurements) */
 $opt = new AdamW($cfg['lr'], 0.9, 0.999, 1e-8, 0.0);
 $g = $opt->graph($loss, $P->inputs);
 if ($backend === 'reference') $g = $g->withBackend('reference');

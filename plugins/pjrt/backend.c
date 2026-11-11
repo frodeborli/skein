@@ -313,6 +313,7 @@ typedef struct {
 	uint32_t nvar;
 	int nmesh;                 /* SPMD: the option mesh ("4", "2x2"): its axes, and the devices it runs on (0 .. nparts - 1); nmesh 0: one device */
 	int64_t mesh[4], nparts;
+	bool fast;                 /* the option compile: 'fast' (a development mode: compiles sooner, runs slower) */
 	int dump_id;               /* SKEIN_PJRT_DUMP_DIR: the number of the module's file (the first partitioned run writes its arguments next to it); -1 none */
 } plan;
 
@@ -339,7 +340,31 @@ static const char *cache_dir(void)
  * definition says (XLA's default lets fused elementwise chains keep Float32); SKEIN_PJRT_EXCESS_PRECISION=1 gives XLA's default back (measurement). */
 static bool excess_precision(void) { const char *e = getenv("SKEIN_PJRT_EXCESS_PRECISION"); return e && *e == '1'; }
 static size_t pb_varint(uint8_t *o, uint64_t v) { size_t n = 0; do { o[n++] = (uint8_t)((v & 0x7f) | (v > 0x7f ? 0x80 : 0)); v >>= 7; } while (v); return n; }
-static size_t compile_options(uint8_t *o, int64_t replicas, int64_t partitions, bool spmd)
+/* an entry of env_option_overrides: key => OptionOverrideProto { string_field (1) | bool_field (2) | int_field (3) } */
+static size_t option_override(uint8_t *o, const char *key, int kind, const char *sv, int64_t iv)
+{
+	uint8_t val[600], ent[700];
+	size_t v = 0, k = 0, n = 0, kl = strlen(key);
+	if (kind == 1) { size_t sl = strlen(sv); val[v++] = 0x0a; v += pb_varint(val + v, sl); memcpy(val + v, sv, sl); v += sl; }
+	else if (kind == 2) { val[v++] = 0x10; val[v++] = iv ? 1 : 0; }
+	else { val[v++] = 0x18; v += pb_varint(val + v, (uint64_t)iv); }
+	ent[k++] = 0x0a; k += pb_varint(ent + k, kl); memcpy(ent + k, key, kl); k += kl;
+	ent[k++] = 0x12; k += pb_varint(ent + k, v); memcpy(ent + k, val, v); k += v;
+	o[n++] = 0x3a; n += pb_varint(o + n, k); memcpy(o + n, ent, k); n += k;
+	return n;
+}
+
+/* XLA's per-fusion autotune results kept next to the executables (SKEIN_PJRT_AUTOTUNE_CACHE=0: none): a changed program autotunes only its new fusions */
+static const char *autotune_dir(void)
+{
+	static char d[1200];
+	const char *e = getenv("SKEIN_PJRT_AUTOTUNE_CACHE");
+	if (e && *e == '0') return NULL;
+	if (!d[0]) { snprintf(d, sizeof d, "%s/autotune", cache_dir()); mkdir(d, 0755); }
+	return d;
+}
+
+static size_t compile_options(uint8_t *o, int64_t replicas, int64_t partitions, bool spmd, bool fast)
 {
 	uint8_t eb[32];
 	size_t n = 0, e = 0;
@@ -347,13 +372,11 @@ static size_t compile_options(uint8_t *o, int64_t replicas, int64_t partitions, 
 	eb[e++] = 0x28; e += pb_varint(eb + e, (uint64_t)partitions);
 	if (spmd) { eb[e++] = 0x30; eb[e++] = 1; eb[e++] = 0x98; eb[e++] = 0x01; eb[e++] = 1; }   /* use_spmd_partitioning (6), use_shardy_partitioner (19) */
 	o[n++] = 0x1a; n += pb_varint(o + n, e); memcpy(o + n, eb, e); n += e;
-	if (!excess_precision()) {
-		static const char key[] = "xla_allow_excess_precision";
-		uint8_t ent[64];
-		size_t k = 0;
-		ent[k++] = 0x0a; ent[k++] = (uint8_t)(sizeof key - 1); memcpy(ent + k, key, sizeof key - 1); k += sizeof key - 1;
-		ent[k++] = 0x12; ent[k++] = 2; ent[k++] = 0x10; ent[k++] = 0;   /* value: OptionOverrideProto { bool_field: false } */
-		o[n++] = 0x3a; n += pb_varint(o + n, k); memcpy(o + n, ent, k); n += k;
+	if (!excess_precision()) n += option_override(o + n, "xla_allow_excess_precision", 2, NULL, 0);
+	if (strcmp(platform, "cuda") == 0 && autotune_dir()) n += option_override(o + n, "xla_gpu_per_fusion_autotune_cache_dir", 1, autotune_dir(), 0);
+	if (fast) {   /* the development mode (option compile: 'fast'): no autotuning (XLA's heuristic picks), the cheaper optimisation level */
+		n += option_override(o + n, "xla_gpu_autotune_level", 3, NULL, 0);
+		n += option_override(o + n, "xla_backend_optimization_level", 3, NULL, 1);
 	}
 	return n;
 }
@@ -366,8 +389,8 @@ static sk_status get_executable(plan *pl, const hlo_module *hm, exe_entry **out)
 	fnv2(text, len, &a, &b);
 	fnv2(plugin_path, strlen(plugin_path), &a, &b);
 	fnv2(dnames[pl->dev], strlen(dnames[pl->dev]), &a, &b);
-	uint8_t copt[256];
-	size_t coptn = compile_options(copt, 1, pl->nmesh ? pl->nparts : 1, pl->nmesh > 0);
+	uint8_t copt[2048];
+	size_t coptn = compile_options(copt, 1, pl->nmesh ? pl->nparts : 1, pl->nmesh > 0, pl->fast);
 	fnv2(copt, coptn, &a, &b);
 	if (getenv("XLA_FLAGS")) fnv2(getenv("XLA_FLAGS"), strlen(getenv("XLA_FLAGS")), &a, &b);   /* (XLA's flags change the executable) */
 	char key[40];
@@ -500,6 +523,10 @@ static sk_status pj_compile(void *state, const sk_program *p, const char *const 
 		if (!strcmp(key, "device") || !strcmp(key, "target")) snprintf(dev, sizeof dev, "%s", t);
 		else if (!strcmp(key, "precision")) snprintf(pl->prec, sizeof pl->prec, "%s", t);
 		else if (!strcmp(key, "cache")) pl->disk_cache = !(v->kind == SKJ_BOOL && !v->b);
+		else if (!strcmp(key, "compile")) {
+			if (strcmp(t, "fast") && strcmp(t, "full")) { skj_free(v); free(pl); return failf(SK_E_VALUE, "pjrt: the option compile is 'full' (the default) or 'fast', not '%s'", t); }
+			pl->fast = !strcmp(t, "fast");
+		}
 		else if (!strcmp(key, "mesh")) {   /* "4", "2x2": the sizes of the mesh's axes */
 			const char *q2 = t;
 			pl->nmesh = 0; pl->nparts = 1;
