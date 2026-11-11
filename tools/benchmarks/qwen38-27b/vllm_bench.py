@@ -30,6 +30,7 @@ def main():
       gen([p], 1); tp, _ = gen([p], 1); r[f'prefill_{n}_tok_s'] = round(n / tp, 1)
   if not a.mtp:
       for b in [4, 8]:
+          gen([gate] * b, 8)   # (warm-up at this batch size: its CUDA graph and kernels)
           tb, out = gen([gate] * b, 128); r[f'batch_{b}_tok_s'] = round(b * 128 / tb, 1)
   _, out = gen([gate], 64, logprobs=2)
   o = out[0].outputs[0]

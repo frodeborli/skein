@@ -1,7 +1,8 @@
 <?php
 /**
- * Skein on the GGUF (ggml backend), one measurement per process:
- *   php skein_gguf.php <file.gguf> <device> decode <tokens> [maxlen]       greedy decoding of the baseline prompt: tok/s (the last three quarters), first token, ids
+ * Skein on the 27B, one measurement per process: the GGUF on a ggml device (ggml-cuda:0), or the AWQ checkpoint on onnxruntime (device "ort": CUDA EP, CUDA graph,
+ * sampleK 8, as tools/bench-qwen27b.php; MTP=k in the environment: speculative decoding with k drafts):
+ *   php skein_gguf.php <file.gguf | model dir> <device> decode <tokens> [maxlen]       greedy decoding of the baseline prompt: tok/s (the last three quarters), first token, ids
  *   php skein_gguf.php <file.gguf> <device> prefill <length> [chunk]       a prompt of <length> tokens fed twice (reset between), then one token: the second run's prompt tok/s and time to first token
  * The embedding row is looked up on the host (embedInGraph false: llama.cpp keeps token_embd off the GPU too; ggml-cuda has no GET_ROWS for Q4_K).
  */
@@ -11,10 +12,13 @@ use Buffers\DType;
 $n = (int)$n;
 $base = json_decode(file_get_contents(__DIR__ . '/../../../docs/baselines/qwen27b-3090.tokens.json'), true, 16, JSON_THROW_ON_ERROR);
 $t0 = microtime(true);
-$model = Skein\models\load($file, DType::Float32);
-$tok = $model->weights->tokenizer();
+$ort = $device === 'ort';
+$model = Skein\models\load($file, $ort ? DType::Float16 : DType::Float32);
+$tok = $ort ? Skein\tokenizers\load($file) : $model->weights->tokenizer();
 $prompt = $tok->encode($base['prompt']);
-$opts = ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false];
+$mtp = (int)(getenv('MTP') ?: 0);
+$opts = $ort ? ['backend' => 'onnxruntime', 'providers' => ['cuda', 'cpu'], 'cuda_graph' => true] + ($mtp > 0 ? ['mtp' => $mtp] : ['sampleK' => 8])
+    : ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false];
 if ($mode === 'decode') {
     $gen = new Skein\models\Generator($model, (int)($argv[5] ?? ($n + 64)), $opts);
     $tLoad = microtime(true) - $t0;
@@ -23,7 +27,7 @@ if ($mode === 'decode') {
     $q = intdiv(count($times), 4);
     $first = null;
     foreach ($out as $i => $v) if ($v !== ($base['tokens'][$i] ?? null)) { $first = $i; break; }
-    echo json_encode(['mode' => 'decode', 'device' => $device, 'numerics' => $model->resolvedNumerics($device), 'load_s' => round($tLoad, 2), 'first_token_s' => round($times[0] - $t0, 2),
+    echo json_encode(['mode' => 'decode', 'device' => $device, 'numerics' => $ort ? 'exact' : $model->resolvedNumerics($device), 'mtp' => $mtp, 'acceptance' => $mtp > 0 && $gen->rounds ? round($gen->accepted / ($gen->rounds * $mtp), 3) : null, 'load_s' => round($tLoad, 2), 'first_token_s' => round($times[0] - $t0, 2),
         'tokens' => count($out), 'tok_s' => round((count($times) - 1 - $q) / ($times[count($times) - 1] - $times[$q]), 2), 'first_difference_vs_awq_baseline' => $first, 'ids' => $out]), "\n";
 } else {
     $chunk = (int)($argv[5] ?? 0);
