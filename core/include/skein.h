@@ -334,6 +334,10 @@ typedef struct sk_binding { const char *name; sk_value value; } sk_binding;
 SK_API sk_status sk_expr_with_inputs(const sk_expr *e, const sk_binding *bindings, size_t n, sk_expr **out);
 /* Dimension `axis` of e as a 0-d Int64 expression (pseudo-op "dim"): a new expression. */
 SK_API sk_status sk_expr_dim(const sk_expr *e, int32_t axis, sk_expr **out);
+/* A label: a name of the value for debugging (Skein\tap(): taps, sk_graph_eager's callback, the NaN finder's module names). It is metadata: not part of
+ * the structure (plans do not differ by it), kept where a substitution rebuilds the node. NULL clears it. */
+SK_API sk_status sk_expr_set_label(sk_expr *e, const char *label);
+SK_API const char *sk_expr_label(const sk_expr *e);   /* NULL: none */
 
 /* ---- host callbacks: run binding code on real data inside a graph ----
  * fn runs on the binding's thread only, when the binding pumps the job (sk_job_poll). Inputs are read-only tensors
@@ -497,6 +501,31 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
  * {"plans": [{"backend", "outputs", "operations", "compile_ms" (the backend's compile()), "plan_cache_hits" (later builds that found the plan),
  * "runs", "ms_per_run" (synchronous runs), "backend_info" (the backend's own: sk_backend.plan_info)}]}. Handed over; sk_free_string. */
 SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out);
+/* The labels of a graph's values (sk_expr_set_label), each once, in topological order: a JSON array of names. find_label: the value labelled so
+ * (borrowed; NULL if none). */
+SK_API sk_status sk_graph_labels(const sk_graph *g, char **json_out);
+SK_API sk_status sk_graph_find_label(const sk_graph *g, const char *label, sk_expr **out);
+
+/* Eager execution (debugging): every value of the graph computed in turn, one operation at a time, on a backend (each operation a graph of its own,
+ * operands bound to the values before it): the same meaning as the compiled graph, every intermediate available. on_value, if set, sees each
+ * operation's value as it is computed (node, its label or NULL, the tensor: borrowed for the call); a nonzero return stops the run
+ * (SK_E_CANCELLED). The results are the graph's outputs (outputs/noutputs as in sk_run_options; none: all). */
+typedef int (*sk_value_fn)(void *user, const sk_expr *node, const char *label, const DLManagedTensorVersioned *value);
+typedef struct sk_eager_options {
+	uint32_t struct_size;
+	const sk_backend_spec *backend;                 /* NULL: the reference backend */
+	const char *const *outputs; size_t noutputs;
+	sk_value_fn on_value; void *user;
+} sk_eager_options;
+SK_API sk_status sk_graph_eager(sk_graph *g, const sk_binding *inputs, size_t ninputs, const sk_eager_options *opts, DLManagedTensorVersioned **results, size_t nresults);
+/* The NaN/Inf finder: computes the graph eagerly (opts->backend; NULL: the reference) and stops at the first operation whose value is not finite
+ * while its operands are: a JSON report {"found": bool, "op", "label", "module" (the nearest label downstream: the model's name of the place),
+ * "operands": [{"op", "label", "dtype", "shape", "min", "max", "nonfinite"}], "value": {...}, "operations": computed}. */
+/* Eager values of expressions (Skein\eager()): e's value computed now from its operands' (computed in turn, kept on each node for `generation`: a
+ * new generation, new input values, computes them again), inputs bound by name. *value is borrowed: valid while e lives and the generation is
+ * current. An input without a binding: SK_E_VALUE. */
+SK_API sk_status sk_expr_eager(sk_expr *e, const sk_binding *inputs, size_t ninputs, const sk_backend_spec *backend, uint64_t generation, const DLManagedTensorVersioned **value);
+SK_API sk_status sk_graph_find_nonfinite(sk_graph *g, const sk_binding *inputs, size_t ninputs, const sk_eager_options *opts, char **json_out);
 /* The identity of the devices of all loaded backends: a device profile carries it, and is stale when it differs. sk_free_string. */
 SK_API sk_status sk_devices_fingerprint(sk_context *ctx, char **out);
 

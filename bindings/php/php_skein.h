@@ -54,6 +54,7 @@ typedef struct {
 static inline ps_expr *ps_expr_from(zend_object *o) { return (ps_expr *)((char *)o - XtOffsetOf(ps_expr, std)); }
 static inline bool ps_is_expr(const zend_object *o) { return o && instanceof_function(o->ce, ps_ce_expression); }
 
+typedef void *ps_dl_ptr;   /* (ps_dl *: defined below) */
 ZEND_BEGIN_MODULE_GLOBALS(skein)
 	sk_context *ctx;
 	sk_op_id ops[PS_OP_ALL];
@@ -62,6 +63,13 @@ ZEND_BEGIN_MODULE_GLOBALS(skein)
 	zval waiter;
 	bool in_waiter;
 	bool ready;
+	/* Skein\eager(): the backend (NULL: off) and its options; the inputs' values (an array of Tensors) and their bindings; the generation */
+	zend_string *eager_backend;
+	char **eager_opts; size_t neager_opts;
+	zval eager_inputs;
+	sk_binding *eager_b; ps_dl_ptr eager_dl; uint32_t eager_n;
+	uint64_t eager_gen;
+	bool eager_busy;
 ZEND_END_MODULE_GLOBALS(skein)
 ZEND_EXTERN_MODULE_GLOBALS(skein)
 #ifdef ZTS
@@ -94,6 +102,12 @@ sk_expr *ps_quantized_leaf(zend_object *tensor, int dt, const int64_t *shape, in
 /* a borrowed DLPack view of a Tensor, for the duration of a call (filled into *m, shape/strides into the arrays) */
 typedef struct { DLManagedTensorVersioned m; int64_t shape[BUFFERS_MAX_NDIM], strides[BUFFERS_MAX_NDIM]; } ps_dl;
 bool ps_tensor_dlpack(zend_object *tensor, ps_dl *out);           /* false after throwing */
+/* graph.c: Skein\eager(): the backend spec of eager mode (false: off); an expression's eager value now (NULL: not computable: an input without a
+ * value; NULL after throwing when it failed otherwise) */
+bool ps_eager_spec(sk_backend_spec *spec);
+void ps_eager_rshutdown(void);
+const DLManagedTensorVersioned *ps_eager_value(sk_expr *e, bool quiet);
+DLManagedTensorVersioned *ps_host_copy(const DLManagedTensorVersioned *v);   /* a new host tensor with v's values; NULL after throwing */
 zend_object *ps_tensor_from_dlpack(DLManagedTensorVersioned *m, const char *backend);   /* takes m; NULL after throwing */
 zend_object *ps_leaf_tensor(sk_expr *leaf);                       /* the Tensor of a "tensor" expression, new reference */
 bool ps_type_of(zval *operand, int *dtype, int *ndim, int64_t *dims);   /* Tensor or Expression */

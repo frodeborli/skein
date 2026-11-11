@@ -120,6 +120,10 @@ class Expression implements \Buffers\TensorInterface, \ArrayAccess
      * captured: the result is the same as if it did not alias them (an in-place update).
      */
     public function computeInto(\Buffers\Tensor $out, array $inputs = []): void {}
+    /** its value now (Skein\eager()'s backend, else the reference backend), a host Tensor; null while an input has no value (Skein\eager() binds them) */
+    public function value(): ?\Buffers\Tensor {}
+    /** the values, when they can be computed (json), else what the expression is */
+    public function __toString(): string {}
     /**
      * A new Expression with inputs substituted by Expressions, Tensors or scalars, keyed by input name.
      */
@@ -193,6 +197,21 @@ final class Graph
      * the executable came from its disk cache)], ...]]`: one plan per set of outputs, and per input shape signature for backends that compile static shapes.
      */
     public function stats(): array {}
+    /**
+     * Debugging: every value computed in turn, one operation at a time, on $backend (default the reference: the definition), the outputs returned by
+     * name; $each(?string $label, string $op, Tensor $value) sees each operation's value (true: stop). The same meaning as compute().
+     */
+    public function eager(array $inputs, ?callable $each = null, ?string $backend = null, array $options = []): array {}
+    /** the labels of the graph's values (Skein\tap()), in topological order */
+    public function labels(): array {}
+    /** the graph with the values labelled so (Skein\tap()) as further outputs, named by their labels: the same results, and those */
+    public function withTaps(array $labels): Graph {}
+    /**
+     * The NaN/Inf finder: computes the graph eagerly on $backend (default the reference) and stops at the first operation whose value is not finite
+     * while its operands are: ['found' => bool, 'op', 'name' (a named operation's), 'label', 'module' (the nearest label downstream: the model's
+     * name of the place), 'operands' => [['op', 'label', 'dtype', 'shape', 'min', 'max', 'nonfinite', ...]], 'value' => [...], 'operations' => n]
+     */
+    public function findNonFinite(array $inputs, ?string $backend = null, array $options = []): array {}
     /**
      * A new Graph with bounds on its symbolic dimensions: `['batch' => 8, 'seq' => [1, 256, 4096]]`. The keys are the names given to unknown dimensions of Inputs
      * (`new Input('x', DType::Float32, ['batch', 64])`; imported models keep their dim_param names); an unknown name is a ValueError. A value is the largest size, or [min, opt, max] (the
@@ -338,6 +357,14 @@ function shard(\Buffers\Tensor|Expression $x, array $axes): Expression {}
  * of it is a reverse scan. skein-std's Skein\scan() builds the Inputs from a callable.
  */
 function scan_loop(array $outputs, array $carryParams, array $rowParams, array $init, array $xs, int $length, bool $reverse = false): array {}
+/** $x labelled $label (a name for debugging: Graph::withTaps(), Graph::eager()'s callback, findNonFinite()'s module names); returns $x, the same value */
+function tap(\Buffers\Tensor|Expression $x, string $label): Expression {}
+/**
+ * Eager mode (debugging): Graph::compute() and computeInto() run one operation at a time on $backend (default 'reference'; false: off) with the same
+ * meaning, and an expression whose inputs have values ($inputs: name => Tensor; without inputs, any) is computed as it is made: echo it, or take
+ * ->value(). Returns the previous mode (a backend name, or false). The same code runs compiled when it is off.
+ */
+function eager(string|bool|null $backend = 'reference', array $inputs = [], array $options = []): string|false {}
 /** one AdamW update (torch.optim.AdamW's, no amsgrad) of the parameter $p with the gradient $g and the moments $m, $v at step $t (1, 2, ...): [p, m, v]; a named operation (ggml: its optimizer step kernel). The hyperparameters: floats (attributes: part of the compiled plan) or, all five, 0-d Tensors/Expressions (values of the run: a schedule changes them without a new plan) */
 function adamw(\Buffers\Tensor|Expression $p, \Buffers\Tensor|Expression $g, \Buffers\Tensor|Expression $m, \Buffers\Tensor|Expression $v, \Buffers\Tensor|Expression $t, float|\Buffers\Tensor|Expression $lr = 1e-3, float|\Buffers\Tensor|Expression $beta1 = 0.9, float|\Buffers\Tensor|Expression $beta2 = 0.999, float|\Buffers\Tensor|Expression $eps = 1e-8, float|\Buffers\Tensor|Expression $weightDecay = 1e-2): array {}
 /** a short causal depthwise convolution over T tokens: x [B, T, C], the state [B, C, K-1], the taps [C, K]: [y [B, T, C] (through silu with $silu), the new state] */

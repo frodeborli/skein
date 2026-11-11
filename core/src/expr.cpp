@@ -86,6 +86,8 @@ static void destroy(sk_expr *x)
 	}
 	if (x->tensor && x->tensor->deleter) x->tensor->deleter(x->tensor);
 	free(x->origin_path);
+	free(x->label);
+	if (x->eager_value && x->eager_value->deleter) x->eager_value->deleter(x->eager_value);
 	delete x->info_attrs.load();
 	delete[] x->info_dims.load();
 	delete x;

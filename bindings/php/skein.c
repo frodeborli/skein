@@ -237,6 +237,7 @@ PHP_RINIT_FUNCTION(skein)
 PHP_RSHUTDOWN_FUNCTION(skein)
 {
 	ps_job_rshutdown();
+	ps_eager_rshutdown();
 	if (PSG(ctx)) sk_context_quiesce(PSG(ctx));   /* in-flight work is cancelled and waited for; cached plans (and the tensors they hold) go */
 	return SUCCESS;
 }

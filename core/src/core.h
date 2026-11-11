@@ -139,6 +139,9 @@ struct sk_expr {
 	char *origin_path = nullptr; uint64_t origin_off = 0;
 	sk_context *ctx = nullptr;
 	void *binding = nullptr;         /* sk_expr_set_binding_data() */
+	char *label = nullptr;           /* sk_expr_set_label(): a name for debugging (taps, the NaN finder); not part of the structure */
+	DLManagedTensorVersioned *eager_value = nullptr;   /* sk_expr_eager(): the value computed for generation eager_gen (owned) */
+	uint64_t eager_gen = 0;
 	/* introspection, built on first use */
 	std::atomic<sk::AttrList *> info_attrs{nullptr};
 	std::atomic<sk_dim *> info_dims{nullptr};
@@ -215,10 +218,10 @@ struct sk_context {
 	std::vector<std::string> devstrings;
 	std::vector<const char *> backend_names;
 	std::vector<sk_op_schema> schemas;     /* sk_op_describe() */
+	std::shared_ptr<void> rope_memo;       /* ops.cpp: rope's tables of the last positions decomposed (released with the context) */
 };
 
 namespace sk {
-	std::shared_ptr<void> rope_memo;       /* ops.cpp: rope's tables of the last positions decomposed (released with the context) */
 void plans_clear(sk_context *ctx);
 /* the context whose hint function receives plugins' log messages on this thread (set for the duration of sk_run()) */
 extern thread_local sk_context *tl_hint_ctx;

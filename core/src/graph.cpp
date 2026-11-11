@@ -347,6 +347,7 @@ bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const st
 			}
 		}
 		if (!ok) break;
+		if (nv && nv != x && x->label && !nv->label) nv->label = strdup(x->label);   /* (a label survives a rebuild) */
 		memo[x] = nv;
 	}
 	if (ok) {

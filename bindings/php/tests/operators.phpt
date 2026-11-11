@@ -73,7 +73,7 @@ Float32[11.0,22.0,33.0]Float32[9.0,18.0,27.0]Float32[7.0,-14.0,27.0]Float32[1.0,
 Int32[5,-2,5]
 TypeError: Unsupported operand types: Buffers\Tensor + string
 TypeError: Unsupported operand types: Buffers\Tensor + array
-Error: Object of class Skein\Input could not be converted to string
+"Skein\\Expression(input) (an input without a value: Skein\\eager() binds them)a"
 TypeError: Unsupported operand types: Skein\Input << int
 TypeError: Unsupported operand types: Skein\Input & int
 TypeError: Cannot perform bitwise not on Skein\Input
@@ -96,7 +96,7 @@ filter: Error: an Expression has no truth value; use Skein\where()
 compare <: Error: an Expression has no truth value; use Skein\where()
 match: Error: an Expression has no truth value; use Skein\where()
 in_array: Error: An Expression cannot be compared with int; comparisons of Expressions are object identity, use Skein\less() or Skein\equal() to compare values
-string: Error: Object of class Skein\Input could not be converted to string
+string: "Skein\\Expression(input) (an input without a value: Skein\\eager() binds them)"
 array: 0
 truefalsetruetruetruefalse
 [true,false] falsetrue

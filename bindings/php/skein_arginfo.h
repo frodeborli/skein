@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 14e82ea8dd7c61091760284d11f9efbb41c7c9a6 */
+ * Stub hash: 2d1b954ab38fe1e3302cd7f657acc8074c932034 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
@@ -271,6 +271,17 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_scan_loop, 0, 6, IS_ARRAY,
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, reverse, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_tap, 0, 2, Skein\\Expression, 0)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, 0, NULL)
+	ZEND_ARG_TYPE_INFO(0, label, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_MASK_EX(arginfo_Skein_eager, 0, 0, MAY_BE_STRING|MAY_BE_FALSE)
+	ZEND_ARG_TYPE_MASK(0, backend, MAY_BE_STRING|MAY_BE_BOOL|MAY_BE_NULL, "\'reference\'")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, inputs, IS_ARRAY, 0, "[]")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_adamw, 0, 5, IS_ARRAY, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, p, Buffers\\Tensor|Skein\\Expression, 0, NULL)
 	ZEND_ARG_OBJ_TYPE_MASK(0, g, Buffers\\Tensor|Skein\\Expression, 0, NULL)
@@ -331,6 +342,11 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Expression_computeIn
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, inputs, IS_ARRAY, 0, "[]")
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Expression_value, 0, 0, Buffers\\Tensor, 1)
+ZEND_END_ARG_INFO()
+
+#define arginfo_class_Skein_Expression___toString arginfo_Skein_devices_fingerprint
+
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Expression_withInputs, 0, 1, Skein\\Expression, 0)
 	ZEND_ARG_TYPE_INFO(0, bindings, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
@@ -387,6 +403,25 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Graph_placement, 0, 
 ZEND_END_ARG_INFO()
 
 #define arginfo_class_Skein_Graph_stats arginfo_Skein_backends
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Graph_eager, 0, 1, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, inputs, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, each, IS_CALLABLE, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, backend, IS_STRING, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
+ZEND_END_ARG_INFO()
+
+#define arginfo_class_Skein_Graph_labels arginfo_Skein_backends
+
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Graph_withTaps, 0, 1, Skein\\Graph, 0)
+	ZEND_ARG_TYPE_INFO(0, labels, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Graph_findNonFinite, 0, 1, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, inputs, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, backend, IS_STRING, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
+ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Graph_withDimensions, 0, 1, Skein\\Graph, 0)
 	ZEND_ARG_TYPE_INFO(0, bounds, IS_ARRAY, 0)
@@ -456,6 +491,8 @@ ZEND_FUNCTION(Skein_attention_kv);
 ZEND_FUNCTION(Skein_gated_delta_rule);
 ZEND_FUNCTION(Skein_shard);
 ZEND_FUNCTION(Skein_scan_loop);
+ZEND_FUNCTION(Skein_tap);
+ZEND_FUNCTION(Skein_eager);
 ZEND_FUNCTION(Skein_adamw);
 ZEND_FUNCTION(Skein_causal_conv1d);
 ZEND_FUNCTION(Skein_quantized);
@@ -465,6 +502,8 @@ ZEND_FUNCTION(Skein_grad);
 ZEND_FUNCTION(Skein_matmul_nbits);
 ZEND_METHOD(Skein_Expression, compute);
 ZEND_METHOD(Skein_Expression, computeInto);
+ZEND_METHOD(Skein_Expression, value);
+ZEND_METHOD(Skein_Expression, __toString);
 ZEND_METHOD(Skein_Expression, withInputs);
 ZEND_METHOD(Skein_Expression, offsetExists);
 ZEND_METHOD(Skein_Expression, offsetGet);
@@ -478,6 +517,10 @@ ZEND_METHOD(Skein_Graph, withInputs);
 ZEND_METHOD(Skein_Graph, withBackend);
 ZEND_METHOD(Skein_Graph, placement);
 ZEND_METHOD(Skein_Graph, stats);
+ZEND_METHOD(Skein_Graph, eager);
+ZEND_METHOD(Skein_Graph, labels);
+ZEND_METHOD(Skein_Graph, withTaps);
+ZEND_METHOD(Skein_Graph, findNonFinite);
 ZEND_METHOD(Skein_Graph, withDimensions);
 
 static const zend_function_entry ext_functions[] = {
@@ -545,6 +588,8 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "gated_delta_rule"), zif_Skein_gated_delta_rule, arginfo_Skein_gated_delta_rule, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "shard"), zif_Skein_shard, arginfo_Skein_shard, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "scan_loop"), zif_Skein_scan_loop, arginfo_Skein_scan_loop, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "tap"), zif_Skein_tap, arginfo_Skein_tap, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "eager"), zif_Skein_eager, arginfo_Skein_eager, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "adamw"), zif_Skein_adamw, arginfo_Skein_adamw, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "causal_conv1d"), zif_Skein_causal_conv1d, arginfo_Skein_causal_conv1d, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "quantized"), zif_Skein_quantized, arginfo_Skein_quantized, 0, NULL, NULL)
@@ -558,6 +603,8 @@ static const zend_function_entry ext_functions[] = {
 static const zend_function_entry class_Skein_Expression_methods[] = {
 	ZEND_ME(Skein_Expression, compute, arginfo_class_Skein_Expression_compute, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Expression, computeInto, arginfo_class_Skein_Expression_computeInto, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Expression, value, arginfo_class_Skein_Expression_value, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Expression, __toString, arginfo_class_Skein_Expression___toString, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Expression, withInputs, arginfo_class_Skein_Expression_withInputs, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Expression, offsetExists, arginfo_class_Skein_Expression_offsetExists, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Expression, offsetGet, arginfo_class_Skein_Expression_offsetGet, ZEND_ACC_PUBLIC)
@@ -579,6 +626,10 @@ static const zend_function_entry class_Skein_Graph_methods[] = {
 	ZEND_ME(Skein_Graph, withBackend, arginfo_class_Skein_Graph_withBackend, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Graph, placement, arginfo_class_Skein_Graph_placement, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Graph, stats, arginfo_class_Skein_Graph_stats, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Graph, eager, arginfo_class_Skein_Graph_eager, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Graph, labels, arginfo_class_Skein_Graph_labels, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Graph, withTaps, arginfo_class_Skein_Graph_withTaps, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Graph, findNonFinite, arginfo_class_Skein_Graph_findNonFinite, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Graph, withDimensions, arginfo_class_Skein_Graph_withDimensions, ZEND_ACC_PUBLIC)
 	ZEND_FE_END
 };

@@ -1,6 +1,8 @@
 /* Skein\Expression, Skein\Input and Skein\Op: PHP objects over libskein expressions. One PHP object per node while it lives (a map
  * from node to object), so identity (===) means the same node. */
 #include "php_skein.h"
+#include "zend_smart_str.h"
+#include "ext/json/php_json.h"
 #include "zend_enum.h"
 #include "zend_exceptions.h"
 #include "zend_interfaces.h"
@@ -58,11 +60,21 @@ zend_object *ps_expr_object_as(sk_expr *e, int op)
 		GC_ADDREF(o);
 		return o;
 	}
-	o = expr_create((op >= 0 ? op : op_index(e)) == PS_OP_Input ? ps_ce_input : ps_ce_expression);
+	int k = op >= 0 ? op : op_index(e);
+	o = expr_create(k == PS_OP_Input ? ps_ce_input : ps_ce_expression);
 	x = ps_expr_from(o);
 	x->e = e;
 	sk_expr_retain(e);
 	sk_expr_set_binding_data(e, o);
+	if (PSG(eager_backend) && !PSG(eager_busy) && k != PS_OP_Input && k != PS_OP_Constant) {   /* eager mode: the operation runs now (if its inputs have values) */
+		sk_expr_info info;
+		sk_expr_get_info(e, &info);
+		if (strcmp(info.op_name, "tensor") && info.ndim >= 0 && info.dtype != SK_DTYPE_UNKNOWN) {
+			PSG(eager_busy) = true;
+			ps_eager_value(e, true);
+			PSG(eager_busy) = false;
+		}
+	}
 	return o;
 }
 
@@ -458,6 +470,53 @@ PHP_METHOD(Skein_Expression, compute)
 	ZEND_PARSE_PARAMETERS_END();
 	if (!self_expr(ZEND_THIS)) RETURN_THROWS();
 	ps_compute_expr(Z_OBJ_P(ZEND_THIS), ht, NULL, return_value);
+}
+
+/* the value now (eager mode's backend, else the reference): a host Tensor, null while an input has no value (Skein\eager()'s inputs) */
+PHP_METHOD(Skein_Expression, value)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	sk_expr *e = self_expr(ZEND_THIS);
+	if (!e) RETURN_THROWS();
+	const DLManagedTensorVersioned *v = ps_eager_value(e, true);
+	if (!v) { if (EG(exception)) RETURN_THROWS(); RETURN_NULL(); }
+	DLManagedTensorVersioned *h = ps_host_copy(v);
+	zend_object *t = h ? ps_tensor_from_dlpack(h, "cpu") : NULL;
+	if (!t) RETURN_THROWS();
+	RETURN_OBJ(t);
+}
+
+/* printing: the values (as the Tensor prints them) where they can be computed, else what the expression is */
+PHP_METHOD(Skein_Expression, __toString)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	sk_expr *e = self_expr(ZEND_THIS);
+	if (!e) RETURN_THROWS();
+	sk_expr_info info;
+	sk_expr_get_info(e, &info);
+	const char *label = sk_expr_label(e);
+	const DLManagedTensorVersioned *v = info.ndim >= 0 && info.dtype != SK_DTYPE_UNKNOWN ? ps_eager_value(e, true) : NULL;
+	if (EG(exception)) RETURN_THROWS();
+	smart_str s = {0};
+	smart_str_appends(&s, "Skein\\Expression(");
+	smart_str_appends(&s, info.op_name);
+	if (label) { smart_str_appends(&s, " '"); smart_str_appends(&s, label); smart_str_appends(&s, "'"); }
+	smart_str_appends(&s, ")");
+	if (v) {
+		DLManagedTensorVersioned *h = ps_host_copy(v);
+		zend_object *t = h ? ps_tensor_from_dlpack(h, "cpu") : NULL;
+		if (!t) { smart_str_free(&s); RETURN_THROWS(); }
+		zval tz, js;
+		ZVAL_OBJ(&tz, t);
+		ZVAL_UNDEF(&js);
+		zend_call_method_with_0_params(t, t->ce, NULL, "toarray", &js);
+		smart_str_appends(&s, " ");
+		php_json_encode(&s, &js, PHP_JSON_PRESERVE_ZERO_FRACTION);
+		zval_ptr_dtor(&js);
+		zval_ptr_dtor(&tz);
+	} else smart_str_appends(&s, " (an input without a value: Skein\\eager() binds them)");
+	smart_str_0(&s);
+	RETURN_STR(s.s);
 }
 
 PHP_METHOD(Skein_Expression, computeInto)

@@ -2,6 +2,7 @@
 #include "php_skein.h"
 #include "zend_exceptions.h"
 #include "zend_smart_str.h"
+#include "zend_interfaces.h"
 #include "ext/json/php_json.h"
 #include "skein_arginfo.h"
 
@@ -181,6 +182,62 @@ static int64_t async_min_ns(HashTable *options)
 	return -1;
 }
 
+/* ---- eager mode (Skein\eager()) ---- */
+
+bool ps_eager_spec(sk_backend_spec *spec)
+{
+	if (!PSG(eager_backend)) return false;
+	memset(spec, 0, sizeof *spec);
+	spec->struct_size = sizeof *spec;
+	spec->backend = ZSTR_VAL(PSG(eager_backend));
+	spec->options = (const char *const *)PSG(eager_opts);
+	spec->noptions = PSG(neager_opts);
+	return true;
+}
+
+const DLManagedTensorVersioned *ps_eager_value(sk_expr *e, bool quiet)
+{
+	sk_backend_spec spec;
+	const DLManagedTensorVersioned *v = NULL;
+	if (!ps_eager_spec(&spec)) {   /* (not in eager mode: the reference backend, for a value asked for) */
+		memset(&spec, 0, sizeof spec);
+		spec.struct_size = sizeof spec;
+		spec.backend = "reference";
+	}
+	sk_status st = sk_expr_eager(e, PSG(eager_b), PSG(eager_n), &spec, PSG(eager_gen) + 1, &v);
+	if (st == SK_OK) return v;
+	if (quiet && st == SK_E_VALUE && strstr(sk_last_error()->message ? sk_last_error()->message : "", "no value for the input")) return NULL;   /* (not computable yet) */
+	ps_throw();
+	return NULL;
+}
+
+typedef struct { DLManagedTensorVersioned m; int64_t shape[BUFFERS_MAX_NDIM]; } host_copy_t;
+static void host_copy_free(DLManagedTensorVersioned *m) { efree(m->dl_tensor.data); efree(m->manager_ctx); }
+
+DLManagedTensorVersioned *ps_host_copy(const DLManagedTensorVersioned *v)
+{
+	const DLTensor *t = &v->dl_tensor;
+	if (t->device.device_type != kDLCPU) {
+		DLManagedTensorVersioned *h = NULL;
+		if (sk_transfer(ps_ctx(), v, "cpu", &h) != SK_OK) { ps_throw(); return NULL; }
+		return h;
+	}
+	host_copy_t *c = ecalloc(1, sizeof *c);
+	int64_t n = 1;
+	for (int i = 0; i < t->ndim; i++) { c->shape[i] = t->shape[i]; n *= t->shape[i]; }
+	c->m = *v;
+	c->m.manager_ctx = c;
+	c->m.deleter = host_copy_free;
+	c->m.flags = 0;
+	c->m.dl_tensor.shape = c->shape;
+	c->m.dl_tensor.strides = NULL;
+	c->m.dl_tensor.byte_offset = 0;
+	size_t bytes = (size_t)((n * t->dtype.bits + 7) / 8);
+	c->m.dl_tensor.data = ecalloc(1, bytes ? bytes : 1);
+	if (sk_copy(ps_ctx(), &c->m, v) != SK_OK) { host_copy_free(&c->m); ps_throw(); return NULL; }
+	return &c->m;
+}
+
 /* Runs graph g for the requested outputs (names[nreq]); values[i] is what the caller sees as output i (an Expression or a Tensor, for
  * aliasing: an output that is a Tensor, or an Input, is returned as that very object). into: destinations (computeInto) or NULL.
  * single: return the one result instead of a list. */
@@ -211,6 +268,26 @@ static void run_graph(sk_graph *g, HashTable *options, HashTable *bindings, cons
 		o.into = dstp;
 		o.ninto = nreq;
 	}
+	sk_backend_spec es;
+	const char *bname = NULL;
+	if (ps_eager_spec(&es)) {   /* eager mode: one operation at a time on its backend (sk_graph_eager) */
+		sk_eager_options eo;
+		memset(&eo, 0, sizeof eo);
+		eo.struct_size = sizeof eo; eo.backend = &es; eo.outputs = names; eo.noutputs = nreq;
+		res = ecalloc(nreq ? nreq : 1, sizeof(DLManagedTensorVersioned *));
+		if (sk_graph_eager(g, ri.b, ri.n, &eo, res, nreq) != SK_OK) { ps_throw(); efree(res); res = NULL; goto out; }
+		if (into) {
+			sk_status cs = SK_OK;
+			for (uint32_t i = 0; i < nreq; i++) {
+				if (cs == SK_OK && res[i]) cs = sk_copy(ps_ctx(), dstp[i], res[i]);
+				if (res[i] && res[i]->deleter) res[i]->deleter(res[i]);
+			}
+			efree(res); res = NULL;
+			if (cs != SK_OK) ps_throw();
+			goto out;
+		}
+		bname = es.backend;
+	} else {
 	if (sk_run(g, ri.b, ri.n, &o, &job) != SK_OK) { ps_throw(); goto out; }
 	if (sk_job_poll(job, &state) != SK_OK && state != SK_JOB_RUNNING) { ps_throw(); goto out; }
 	if (state == SK_JOB_RUNNING) {
@@ -221,6 +298,8 @@ static void run_graph(sk_graph *g, HashTable *options, HashTable *bindings, cons
 	if (into) goto out;
 	res = ecalloc(nreq ? nreq : 1, sizeof(DLManagedTensorVersioned *));
 	if (sk_job_results(job, res, nreq) != SK_OK) { ps_throw(); efree(res); res = NULL; goto out; }
+	bname = sk_job_backend(job);
+	}
 	if (!single) array_init_size(return_value, nreq);
 	{
 		zval *made = ecalloc(nreq ? nreq : 1, sizeof(zval));
@@ -248,7 +327,7 @@ static void run_graph(sk_graph *g, HashTable *options, HashTable *bindings, cons
 					}
 				}
 				if (Z_ISUNDEF(z) && ok) {
-					zend_object *t = ps_tensor_from_dlpack(res[i], sk_job_backend(job));
+					zend_object *t = ps_tensor_from_dlpack(res[i], bname);
 					res[i] = NULL;
 					if (!t) ok = false;
 					else { ZVAL_OBJ(&z, t); ZVAL_COPY(&made[i], &z); }
@@ -601,6 +680,157 @@ PHP_METHOD(Skein_Graph, placement)
 	if (inputs && !ps_bindings(inputs, &b, &n, &names, &ops)) RETURN_THROWS();
 	st = sk_graph_placement(g->g, b, n, &json);
 	if (inputs) ps_bindings_free(b, n, names, ops);
+	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	php_json_decode_ex(return_value, json, strlen(json), PHP_JSON_OBJECT_AS_ARRAY, 64);
+	sk_free_string(json);
+}
+
+/* ---- debugging: eager runs, taps, labels, the NaN finder ---- */
+
+typedef struct { zend_fcall_info fci; zend_fcall_info_cache fcc; bool have; bool failed; } eager_cb;
+
+static int eager_value_cb(void *user, const sk_expr *node, const char *label, const DLManagedTensorVersioned *value)
+{
+	eager_cb *c = user;
+	sk_expr_info info;
+	zval args[3], rv;
+	if (!c->have || c->failed) return c->failed;
+	sk_expr_get_info(node, &info);
+	DLManagedTensorVersioned *h = ps_host_copy(value);
+	if (!h) { c->failed = true; return 1; }
+	zend_object *t = ps_tensor_from_dlpack(h, "cpu");
+	if (!t) { c->failed = true; return 1; }
+	if (label) ZVAL_STRING(&args[0], label); else ZVAL_NULL(&args[0]);
+	ZVAL_STRING(&args[1], info.op_name);
+	ZVAL_OBJ(&args[2], t);
+	c->fci.params = args; c->fci.param_count = 3; c->fci.retval = &rv;
+	ZVAL_UNDEF(&rv);
+	int stop = 0;
+	if (zend_call_function(&c->fci, &c->fcc) != SUCCESS || EG(exception)) { c->failed = true; stop = 1; }
+	else if (zend_is_true(&rv)) stop = 1;
+	zval_ptr_dtor(&rv);
+	for (int i = 0; i < 3; i++) zval_ptr_dtor(&args[i]);
+	return stop;
+}
+
+static bool spec_of(zend_string *backend, HashTable *options, sk_backend_spec *spec, char ***opts, size_t *nopts)
+{
+	*opts = NULL; *nopts = 0;
+	if (!ps_encode_options(options, opts, nopts)) return false;
+	memset(spec, 0, sizeof *spec);
+	spec->struct_size = sizeof *spec;
+	spec->backend = backend ? ZSTR_VAL(backend) : "reference";
+	spec->options = (const char *const *)*opts;
+	spec->noptions = *nopts;
+	return true;
+}
+
+PHP_METHOD(Skein_Graph, eager)
+{
+	ps_graph *g = graph_from(Z_OBJ_P(ZEND_THIS));
+	HashTable *bindings, *options = NULL;
+	zend_string *backend = NULL;
+	eager_cb cb;
+	memset(&cb, 0, sizeof cb);
+	ZEND_PARSE_PARAMETERS_START(1, 4) Z_PARAM_ARRAY_HT(bindings) Z_PARAM_OPTIONAL Z_PARAM_FUNC_OR_NULL(cb.fci, cb.fcc) Z_PARAM_STR_OR_NULL(backend) Z_PARAM_ARRAY_HT(options) ZEND_PARSE_PARAMETERS_END();
+	cb.have = ZEND_FCI_INITIALIZED(cb.fci);
+	if (!graph_of(ZEND_THIS)) RETURN_THROWS();
+	sk_backend_spec spec;
+	char **opts; size_t nopts;
+	if (!spec_of(backend, options, &spec, &opts, &nopts)) { ps_free_options(opts, nopts); RETURN_THROWS(); }
+	run_inputs ri;
+	if (!run_inputs_make(bindings, g->g, &ri)) { run_inputs_free(&ri); ps_free_options(opts, nopts); RETURN_THROWS(); }
+	const sk_named_expr *outs; size_t n;
+	sk_graph_outputs(g->g, &outs, &n);
+	DLManagedTensorVersioned **res = ecalloc(n ? n : 1, sizeof *res);
+	sk_eager_options eo;
+	memset(&eo, 0, sizeof eo);
+	eo.struct_size = sizeof eo; eo.backend = &spec; eo.on_value = eager_value_cb; eo.user = &cb;
+	sk_status st = sk_graph_eager(g->g, ri.b, ri.n, &eo, res, n);
+	if (st != SK_OK && !(cb.failed && EG(exception))) ps_throw();
+	if (st == SK_OK) {
+		array_init_size(return_value, (uint32_t)n);
+		for (size_t i = 0; i < n; i++) {
+			DLManagedTensorVersioned *h = ps_host_copy(res[i]);
+			if (res[i]->deleter) res[i]->deleter(res[i]);
+			zend_object *t = h ? ps_tensor_from_dlpack(h, "cpu") : NULL;
+			if (!t) { zval_ptr_dtor(return_value); ZVAL_UNDEF(return_value); for (size_t j = i + 1; j < n; j++) if (res[j]->deleter) res[j]->deleter(res[j]); break; }
+			zval tz;
+			ZVAL_OBJ(&tz, t);
+			add_assoc_zval(return_value, outs[i].name, &tz);
+		}
+	}
+	efree(res);
+	run_inputs_free(&ri);
+	ps_free_options(opts, nopts);
+	if (EG(exception)) RETURN_THROWS();
+}
+
+PHP_METHOD(Skein_Graph, labels)
+{
+	char *json = NULL;
+	ZEND_PARSE_PARAMETERS_NONE();
+	sk_graph *g = graph_of(ZEND_THIS);
+	if (!g) RETURN_THROWS();
+	if (sk_graph_labels(g, &json) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	php_json_decode_ex(return_value, json, strlen(json), PHP_JSON_OBJECT_AS_ARRAY, 64);
+	sk_free_string(json);
+}
+
+PHP_METHOD(Skein_Graph, withTaps)
+{
+	ps_graph *g = graph_from(Z_OBJ_P(ZEND_THIS));
+	HashTable *labels;
+	zval *z, outs, obj;
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_ARRAY_HT(labels) ZEND_PARSE_PARAMETERS_END();
+	if (!graph_of(ZEND_THIS)) RETURN_THROWS();
+	array_init(&outs);
+	zend_hash_copy(Z_ARRVAL(outs), &g->outs, zval_add_ref);
+	ZEND_HASH_FOREACH_VAL(labels, z) {
+		sk_expr *e = NULL;
+		if (Z_TYPE_P(z) != IS_STRING) { zval_ptr_dtor(&outs); zend_argument_type_error(1, "must list labels (strings)"); RETURN_THROWS(); }
+		if (sk_graph_find_label(g->g, Z_STRVAL_P(z), &e) != SK_OK) { zval_ptr_dtor(&outs); ps_throw(); RETURN_THROWS(); }
+		if (!e) { zval_ptr_dtor(&outs); zend_value_error("No value of the graph is labelled '%s' (Skein\\tap(); Graph::labels() lists them)", Z_STRVAL_P(z)); RETURN_THROWS(); }
+		if (zend_symtable_exists(Z_ARRVAL(outs), Z_STR_P(z))) { zval_ptr_dtor(&outs); zend_value_error("The tap '%s' has the name of an output", Z_STRVAL_P(z)); RETURN_THROWS(); }
+		zval v;
+		ZVAL_OBJ(&v, ps_expr_object(e));
+		zend_symtable_update(Z_ARRVAL(outs), Z_STR_P(z), &v);
+	} ZEND_HASH_FOREACH_END();
+	object_init_ex(&obj, ps_ce_graph);
+	zend_call_known_instance_method_with_1_params(ps_ce_graph->constructor, Z_OBJ(obj), NULL, &outs);
+	zval_ptr_dtor(&outs);
+	if (EG(exception)) { zval_ptr_dtor(&obj); RETURN_THROWS(); }
+	if (g->backend) {   /* the same backend and options */
+		zval name, opt, r;
+		ZVAL_STR_COPY(&name, g->backend);
+		if (g->options) ZVAL_ARR(&opt, zend_array_dup(g->options)); else array_init(&opt);
+		zend_call_method_with_2_params(Z_OBJ(obj), ps_ce_graph, NULL, "withbackend", &r, &name, &opt);
+		zval_ptr_dtor(&name); zval_ptr_dtor(&opt); zval_ptr_dtor(&obj);
+		if (EG(exception)) RETURN_THROWS();
+		RETURN_COPY_VALUE(&r);
+	}
+	RETURN_COPY_VALUE(&obj);
+}
+
+PHP_METHOD(Skein_Graph, findNonFinite)
+{
+	ps_graph *g = graph_from(Z_OBJ_P(ZEND_THIS));
+	HashTable *bindings, *options = NULL;
+	zend_string *backend = NULL;
+	ZEND_PARSE_PARAMETERS_START(1, 3) Z_PARAM_ARRAY_HT(bindings) Z_PARAM_OPTIONAL Z_PARAM_STR_OR_NULL(backend) Z_PARAM_ARRAY_HT(options) ZEND_PARSE_PARAMETERS_END();
+	if (!graph_of(ZEND_THIS)) RETURN_THROWS();
+	sk_backend_spec spec;
+	char **opts; size_t nopts;
+	if (!spec_of(backend, options, &spec, &opts, &nopts)) { ps_free_options(opts, nopts); RETURN_THROWS(); }
+	run_inputs ri;
+	if (!run_inputs_make(bindings, g->g, &ri)) { run_inputs_free(&ri); ps_free_options(opts, nopts); RETURN_THROWS(); }
+	sk_eager_options eo;
+	memset(&eo, 0, sizeof eo);
+	eo.struct_size = sizeof eo; eo.backend = &spec;
+	char *json = NULL;
+	sk_status st = sk_graph_find_nonfinite(g->g, ri.b, ri.n, &eo, &json);
+	run_inputs_free(&ri);
+	ps_free_options(opts, nopts);
 	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
 	php_json_decode_ex(return_value, json, strlen(json), PHP_JSON_OBJECT_AS_ARRAY, 64);
 	sk_free_string(json);

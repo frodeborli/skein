@@ -1112,6 +1112,74 @@ ZEND_FUNCTION(Skein_scan_loop)
 	if (!ok) RETURN_THROWS();
 }
 
+ZEND_FUNCTION(Skein_tap)
+{
+	zval *x;
+	zend_string *label;
+	ps_operand o;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2) Z_PARAM_ZVAL(x) Z_PARAM_STR(label) ZEND_PARSE_PARAMETERS_END();
+	if (!ps_operand_from_zval(x, 1, &o)) RETURN_THROWS();
+	if (!o.e) { zend_argument_type_error(1, "must be a Skein\\Expression or a Buffers\\Tensor"); RETURN_THROWS(); }
+	sk_expr_set_label(o.e, ZSTR_VAL(label));
+	RETVAL_OBJ(ps_expr_object(o.e));
+	ps_operand_release(&o);
+}
+
+/* Skein\eager(): the eager mode's state */
+static void eager_clear(void)
+{
+	if (PSG(eager_backend)) { zend_string_release(PSG(eager_backend)); PSG(eager_backend) = NULL; }
+	ps_free_options(PSG(eager_opts), PSG(neager_opts)); PSG(eager_opts) = NULL; PSG(neager_opts) = 0;
+	if (PSG(eager_b)) { efree(PSG(eager_b)); PSG(eager_b) = NULL; }
+	if (PSG(eager_dl)) { efree(PSG(eager_dl)); PSG(eager_dl) = NULL; }
+	PSG(eager_n) = 0;
+	zval_ptr_dtor(&PSG(eager_inputs)); ZVAL_UNDEF(&PSG(eager_inputs));
+}
+
+void ps_eager_rshutdown(void) { eager_clear(); }
+
+ZEND_FUNCTION(Skein_eager)
+{
+	zend_string *backend = NULL;
+	HashTable *inputs = NULL, *options = NULL;
+	bool off = false;
+	zval *zb;
+
+	ZEND_PARSE_PARAMETERS_START(0, 3) Z_PARAM_OPTIONAL Z_PARAM_ZVAL(zb) Z_PARAM_ARRAY_HT(inputs) Z_PARAM_ARRAY_HT(options) ZEND_PARSE_PARAMETERS_END();
+	if (ZEND_NUM_ARGS() == 0) backend = NULL;
+	else if (Z_TYPE_P(zb) == IS_FALSE || Z_TYPE_P(zb) == IS_NULL) off = true;
+	else if (Z_TYPE_P(zb) == IS_TRUE) backend = NULL;
+	else if (Z_TYPE_P(zb) == IS_STRING) backend = Z_STR_P(zb);
+	else { zend_argument_type_error(1, "must be a backend name, true or false"); RETURN_THROWS(); }
+	if (PSG(eager_backend)) RETVAL_STR_COPY(PSG(eager_backend)); else RETVAL_FALSE;   /* (the previous mode) */
+	eager_clear();
+	PSG(eager_gen) += 2;   /* (values kept on expressions are of the generation before: computed again) */
+	if (off) return;
+	char **opts = NULL; size_t nopts = 0;
+	if (!ps_encode_options(options, &opts, &nopts)) { ps_free_options(opts, nopts); RETURN_THROWS(); }
+	PSG(eager_backend) = backend ? zend_string_copy(backend) : zend_string_init("reference", sizeof("reference") - 1, 0);
+	PSG(eager_opts) = opts; PSG(neager_opts) = nopts;
+	if (inputs && zend_hash_num_elements(inputs)) {   /* the inputs' values: expressions of them compute as they are made */
+		uint32_t n = zend_hash_num_elements(inputs), i = 0;
+		zend_string *k; zval *v;
+		ZVAL_ARR(&PSG(eager_inputs), zend_array_dup(inputs));
+		PSG(eager_b) = ecalloc(n, sizeof(sk_binding));
+		ps_dl *dl = ecalloc(n, sizeof(ps_dl));
+		PSG(eager_dl) = dl;
+		ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL(PSG(eager_inputs)), k, v) {
+			ZVAL_DEREF(v);
+			if (!k || Z_TYPE_P(v) != IS_OBJECT || !buffers_is_tensor(Z_OBJ_P(v))) { zend_argument_type_error(2, "must map input names to Buffers\\Tensor values"); eager_clear(); RETURN_THROWS(); }
+			if (!ps_tensor_dlpack(Z_OBJ_P(v), &dl[i])) { eager_clear(); RETURN_THROWS(); }
+			PSG(eager_b)[i].name = ZSTR_VAL(k);
+			PSG(eager_b)[i].value.kind = SK_VALUE_TENSOR;
+			PSG(eager_b)[i].value.u.tensor = &dl[i].m;
+			i++;
+		} ZEND_HASH_FOREACH_END();
+		PSG(eager_n) = i;
+	}
+}
+
 ZEND_FUNCTION(Skein_op_schema)
 {
 	zend_string *name;
