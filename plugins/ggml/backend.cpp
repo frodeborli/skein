@@ -2164,19 +2164,42 @@ int option_device(const char *const *options, size_t n)
 		int d = dev_by_name(v.c_str());
 		if (d >= 0) return d;
 	}
-	for (size_t i = 0; i < devs.size(); i++) if (devs[i].float_qmm) return (int)i;   /* default: the first GPU with floating-point quantised products (Vulkan, Metal) */
-	return devs.empty() ? -1 : 0;
+	return -1;
 }
 
+/* the devices in the order a program without a device option tries them: the GPUs with floating-point quantised products (Vulkan, Metal)
+ * first, then the others in ggml's order */
+std::vector<int> preferred_devs()
+{
+	std::vector<int> o;
+	for (size_t i = 0; i < devs.size(); i++) if (devs[i].float_qmm) o.push_back((int)i);
+	for (size_t i = 0; i < devs.size(); i++) if (!devs[i].float_qmm) o.push_back((int)i);
+	return o;
+}
+
+/* the first device that runs the program; when none does, the preferred one, its reason in why and *ok false. -1 without devices */
+int device_for(const sk_program *p, char *why, size_t whylen, bool *ok = nullptr)
+{
+	int first = -1;
+	if (ok) *ok = false;
+	for (int d : preferred_devs()) {
+		Plan pl;
+		pl.dev = d;
+		char w[400] = "";
+		if (translate(&pl, p, true, w, sizeof w)) { if (ok) *ok = true; return d; }
+		if (first < 0) { first = d; snprintf(why, whylen, "%s", w); }
+	}
+	return first;
+}
+
+/* (no device options here: a program is supported when one of the devices runs it. ggml-metal lacks kernels that ggml-cpu has, SOFT_MAX_BACK,
+ * GET_ROWS_BACK, front padding: asking only the default device refused them on ggml-cpu too) */
 bool g_supports(void *, const sk_program *p, char *why, size_t whylen)
 {
-	int d = -1;
-	for (size_t i = 0; i < devs.size(); i++) if (devs[i].float_qmm) { d = (int)i; break; }
-	if (d < 0 && !devs.empty()) d = 0;
-	if (d < 0) { snprintf(why, whylen, "no ggml device"); return false; }
-	Plan pl;
-	pl.dev = d;
-	return translate(&pl, p, true, why, whylen);
+	if (devs.empty()) { snprintf(why, whylen, "no ggml device"); return false; }
+	bool ok;
+	device_for(p, why, whylen, &ok);
+	return ok;
 }
 
 sk_status g_compile(void *, const sk_program *p, const char *const *options, size_t n, void **plan_out)
@@ -2184,6 +2207,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	std::unique_ptr<Plan> pl(new Plan());
 	char why[400] = "";
 	pl->dev = option_device(options, n);
+	if (pl->dev < 0) pl->dev = device_for(p, why, sizeof why);   /* no device option: the first preferred device that runs it */
 	if (pl->dev < 0) return fail(SK_E_DEVICE, "ggml: no device");
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "threads=", 8)) pl->threads = atoi(options[i] + 8);
 	if (pl->threads <= 0) pl->threads = (int)std::max(1u, std::thread::hardware_concurrency() / 2);   /* (the cores, where each runs two hardware threads: products of a step are bound by memory, not by threads) */
