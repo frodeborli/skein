@@ -1725,6 +1725,34 @@ sk_status g_copy(void *, DLManagedTensorVersioned *dst, const DLManagedTensorVer
 
 bool g_claims(void *, const sk_program *p, uint32_t step, char *why, size_t whylen) { return claims_step(p, step, why, whylen); }
 
+/* the patterns the plugin runs as one (placement keeps each in one stage and asks about it whole): the argmax as skein_std writes it,
+ * cast(-max(-where(equal(x, max(x)), iota, n))) — the steps from the first max to the cast, the iota's chain included (Tr::argmax) */
+void g_units(void *, const sk_program *p, int32_t *unit_of)
+{
+	auto is = [&](int32_t k, int op) { return k >= 0 && p->steps[k].kind == SK_STEP_OP && p->steps[k].op == op; };
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		if (!is((int32_t)i, SKOP_CAST)) continue;
+		const sk_step &c = p->steps[i];
+		int32_t n1 = c.operands[0];
+		if (!is(n1, SKOP_NEG)) continue;
+		int32_t mx = p->steps[n1].operands[0];
+		if (!is(mx, SKOP_MAX)) continue;
+		int32_t n2 = p->steps[mx].operands[0];
+		if (!is(n2, SKOP_NEG)) continue;
+		int32_t wh = p->steps[n2].operands[0];
+		if (!is(wh, SKOP_WHERE) || !is(p->steps[wh].operands[0], SKOP_EQUAL)) continue;
+		int32_t eq = p->steps[wh].operands[0], m1 = p->steps[eq].operands[1];
+		if (!is(m1, SKOP_MAX) || p->steps[m1].operands[0] != p->steps[eq].operands[0]) continue;
+		std::vector<int32_t> g{ (int32_t)i, n1, mx, n2, wh, eq, m1 };
+		int32_t ix = p->steps[wh].operands[1];
+		while (is(ix, SKOP_RESHAPE)) { g.push_back(ix); ix = p->steps[ix].operands[0]; }
+		if (!is(ix, SKOP_ARANGE)) continue;
+		g.push_back(ix);
+		if (p->steps[wh].noperands > 2 && p->steps[p->steps[wh].operands[2]].kind == SK_STEP_OP && p->steps[p->steps[wh].operands[2]].op == SKOP_CONSTANT) g.push_back(p->steps[wh].operands[2]);
+		for (int32_t k : g) unit_of[k] = (int32_t)i;
+	}
+}
+
 bool process_mem(const std::string &phys, uint64_t *used);
 
 /* the memory this process holds on the card (NVML: what a placement learns per card, as the onnxruntime plugin reports it), else all in use on it */
@@ -1865,5 +1893,6 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.shutdown = g_shutdown;
 	b.memory_in_use = g_memory;
 	b.claims = g_claims;
+	b.units = g_units;
 	return reg(&b);
 }

@@ -111,6 +111,8 @@ typedef struct {
 	/* can target d run step i (a program of that one step)? NULL: every target runs everything */
 	bool (*allow)(void *ctx, uint32_t step, uint32_t d);
 	void *allow_ctx;
+	/* optional, nsteps: steps with the same id >= 0 stay in one stage (a pattern a backend runs as one, a quantisation and its reader); NULL: none */
+	const int32_t *unit;
 	pl_target *(*find)(void *ctx, const char *name);   /* a target by name (pins) */
 	void (*probe)(void *ctx, pl_target *t);
 	void *ctx;

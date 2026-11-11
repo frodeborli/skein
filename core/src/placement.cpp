@@ -19,6 +19,8 @@
 #endif
 #include <cstddef>
 #include <functional>
+#include <map>
+#include <set>
 #include <unistd.h>
 #include <condition_variable>
 
@@ -187,6 +189,7 @@ struct PPlan {
 	std::vector<std::vector<std::unique_ptr<Stage>>> retired;   /* stages of earlier placements: a run may still use them */
 	std::vector<int32_t> last_use;             /* per step: the last stage that reads it (program outputs: past the end) */
 	std::map<std::pair<BackendRec *, uint32_t>, bool> allow_cache;
+	std::vector<int32_t> unit_of;              /* per step: the group it stays with (units of the targets' backends, Q8_1 pairs), -1 none */
 	bool require_kernels = false;              /* the decomposition of a named operation is an error */
 	std::vector<uint32_t> dc_ops;              /* the planner's costs of decompositions (decomp_costs) */
 	std::vector<uint64_t> dc_bytes, dc_peak;
@@ -486,18 +489,22 @@ bool allow_step(void *ctx, uint32_t step, uint32_t d)
 	else {
 		SubProg sp;
 		std::vector<int32_t> steps{ (int32_t)step }, outs{ (int32_t)step };
-		if (s.kind == SK_STEP_OP && s.op == SKOP_CAST && SK_DTYPE_IS_QUANT(s.dtype))   /* a quantisation (Q8_1): with the cast that reads it, as a backend holds it */
-			for (uint32_t j = step + 1; j < a->pl->prog->nsteps; j++) {
-				const sk_step &r = a->pl->prog->steps[j];
-				if (r.kind == SK_STEP_OP && r.op == SKOP_CAST && r.noperands == 1 && r.operands[0] == (int32_t)step) { steps.push_back((int32_t)j); outs = { (int32_t)j }; break; }
+		const std::vector<int32_t> &u = a->pl->unit_of;
+		if (step < u.size() && u[step] >= 0) {   /* a group that stays together: the whole of it, its results those read outside it */
+			const sk_program *p = a->pl->prog;
+			steps.clear(); outs.clear();
+			for (uint32_t i = 0; i < p->nsteps; i++) if (u[i] == u[step]) steps.push_back((int32_t)i);
+			for (int32_t i : steps) {
+				bool out = false;
+				for (uint32_t k = 0; k < p->noutputs && !out; k++) out = p->outputs[k] == i;
+				for (uint32_t j = 0; j < p->nsteps && !out; j++) if (u[j] != u[step]) for (uint32_t o = 0; o < p->steps[j].noperands; o++) if (p->steps[j].operands[o] == i) out = true;
+				if (out) outs.push_back(i);
 			}
-		if (s.kind == SK_STEP_OP && s.op == SKOP_CAST && s.noperands == 1) {   /* the dequantisation of such a value: with it */
-			const sk_step &q = a->pl->prog->steps[s.operands[0]];
-			if (q.kind == SK_STEP_OP && q.op == SKOP_CAST && SK_DTYPE_IS_QUANT(q.dtype)) steps.insert(steps.begin(), s.operands[0]);
 		}
 		build_sub(a->pl->prog, steps, outs, sp);
 		char why[200] = "";
 		ok = be->b.supports(be->b.state, &sp.p, why, sizeof why);
+		if (step < u.size() && u[step] >= 0) { for (int32_t i : steps) a->pl->allow_cache[std::make_pair(be, (uint32_t)i)] = ok; return ok; }
 	}
 	a->pl->allow_cache[key] = ok;
 	return ok;
@@ -594,6 +601,35 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	in.mode = mode;
 	in.allow = allow_step;
 	in.allow_ctx = &ac;
+	if (pl->unit_of.size() != pl->prog->nsteps) {   /* the groups that stay together: a Q8_1 quantisation with the casts that read it, and every target backend's units, merged */
+		const sk_program *p = pl->prog;
+		std::vector<int32_t> parent(p->nsteps);
+		for (uint32_t i = 0; i < p->nsteps; i++) parent[i] = (int32_t)i;
+		std::function<int32_t(int32_t)> root = [&](int32_t x) { while (parent[x] != x) x = parent[x] = parent[parent[x]]; return x; };
+		std::vector<bool> grouped(p->nsteps, false);
+		auto join = [&](int32_t x, int32_t y) { grouped[x] = grouped[y] = true; parent[root(x)] = root(y); };
+		for (uint32_t j = 0; j < p->nsteps; j++) {
+			const sk_step &r = p->steps[j];
+			if (r.kind == SK_STEP_OP && r.op == SKOP_CAST && r.noperands == 1) {
+				const sk_step &q = p->steps[r.operands[0]];
+				if (q.kind == SK_STEP_OP && q.op == SKOP_CAST && SK_DTYPE_IS_QUANT(q.dtype)) join(r.operands[0], (int32_t)j);
+			}
+		}
+		std::set<BackendRec *> seen;
+		for (pl_target *t : ac.devs) {
+			BackendRec *be = (BackendRec *)t->user;
+			if (!be || !seen.insert(be).second || be->b.struct_size < offsetof(sk_backend, units) + sizeof be->b.units || !be->b.units) continue;
+			std::vector<int32_t> uo(p->nsteps, -1);
+			be->b.units(be->b.state, p, uo.data());
+			std::map<int32_t, int32_t> first;
+			for (uint32_t i = 0; i < p->nsteps; i++) if (uo[i] >= 0) { auto f = first.emplace(uo[i], (int32_t)i); if (!f.second) join((int32_t)i, f.first->second); else grouped[i] = true; }
+		}
+		pl->unit_of.assign(p->nsteps, -1);
+		std::map<int32_t, uint32_t> members;
+		for (uint32_t i = 0; i < p->nsteps; i++) if (grouped[i]) members[root((int32_t)i)]++;
+		for (uint32_t i = 0; i < p->nsteps; i++) if (grouped[i] && members[root((int32_t)i)] > 1) pl->unit_of[i] = root((int32_t)i);   /* (not a group of one) */
+	}
+	in.unit = pl->unit_of.data();
 	in.find = find_target;
 	in.probe = probe_link;
 	in.ctx = &ac;

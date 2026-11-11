@@ -298,6 +298,10 @@ typedef struct sk_backend {
 	 * without a decomposition that no backend claims cannot run. false: why says the reason (no kernel, attributes or dtypes out of
 	 * range, a fusion partner missing). NULL: the backend claims nothing. */
 	bool (*claims)(void *state, const sk_program *program, uint32_t step, char *why, size_t whylen);
+	/* Optional: the groups of steps the backend runs as one pattern (an argmax written in primitives, a fusion): unit_of[i] = an id shared by the
+	 * steps of a group, -1 for the others (the array arrives filled with -1). A placement keeps a group in one stage and asks supports() about the
+	 * group as a whole, never about one of its steps alone. NULL: no groups. */
+	void (*units)(void *state, const sk_program *program, int32_t *unit_of);
 } sk_backend;
 
 /* The plugin entry point. Return SK_OK after registering zero or more backends via `register_backend` (the structure and the strings

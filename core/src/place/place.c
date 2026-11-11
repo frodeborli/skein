@@ -856,6 +856,23 @@ bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 			M = 0;
 			for (uint32_t q = 0; q <= c.n; q++) if (isc[q]) M++;
 		}
+		if (in->unit) {   /* no block ends inside a group that stays together: between its first and its last position */
+			for (uint32_t q = 0; q < c.n; q++) {
+				int32_t u = in->unit[c.op_step[q]];
+				if (u < 0) continue;
+				for (uint32_t r = q + 1; r < c.n; r++) if (in->unit[c.op_step[r]] == u) for (uint32_t k = q + 1; k <= r; k++) isc[k] = false;
+			}
+			for (uint32_t q = 0; q < c.n; q++) {   /* the places either side of a group are candidates instead (the cut inside may have been the only one near) */
+				int32_t u = in->unit[c.op_step[q]];
+				if (u < 0) continue;
+				if (q == 0 || in->unit[c.op_step[q - 1]] != u) { bool first = true; for (uint32_t k = 0; k < q && first; k++) if (in->unit[c.op_step[k]] == u) first = false; if (first) isc[q] = true; }
+				bool last = true;
+				for (uint32_t k = q + 1; k < c.n && last; k++) if (in->unit[c.op_step[k]] == u) last = false;
+				if (last) isc[q + 1] = true;
+			}
+			M = 0;
+			for (uint32_t q = 0; q <= c.n; q++) if (isc[q]) M++;
+		}
 		cand = emalloc((M + 1) * sizeof(uint32_t));
 		{ uint32_t m = 0; for (uint32_t q = 0; q <= c.n; q++) if (isc[q]) cand[m++] = q; }
 		efree(isc);
