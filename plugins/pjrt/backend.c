@@ -32,7 +32,8 @@ static char load_err[1400];
 static bool tried;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static sk_backend_device bdevs[MAXDEV];
-static char dnames[MAXDEV][48], dphys[MAXDEV][48];
+static char dnames[MAXDEV][48], dphys[MAXDEV][48], dkind[MAXDEV][128];   /* dkind: the device's kind ("NVIDIA GeForce RTX 3090"), part of the executable's key */
+static char plugin_id[96];   /* the plugin file's size and modification time: an upgraded plugin does not load the old executables */
 static bool trace;
 static uint64_t uploaded;   /* bytes copied from the host (SKEIN_PJRT_TRACE: per run) */
 
@@ -97,6 +98,10 @@ static bool ensure_client(void)
 	char eb[1024];
 	if (!path) { snprintf(load_err, sizeof load_err, "no PJRT plugin: set SKEIN_PJRT_PLUGIN (php-skein: the INI setting skein.pjrt_plugin) to its file (XLA's CUDA plugin: jax_plugins/xla_cuda12/xla_cuda_plugin.so of the jax-cuda12-pjrt wheel)"); goto out; }
 	snprintf(plugin_path, sizeof plugin_path, "%s", path);
+	{
+		struct stat sb;
+		if (!stat(path, &sb)) snprintf(plugin_id, sizeof plugin_id, "%lld:%lld", (long long)sb.st_size, (long long)sb.st_mtime);
+	}
 	void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
 	if (!h) { snprintf(load_err, sizeof load_err, "cannot load %s: %s", path, dlerror()); goto out; }
 	const PJRT_Api *(*get)(void) = (const PJRT_Api *(*)(void))dlsym(h, "GetPjrtApi");
@@ -130,6 +135,13 @@ static bool ensure_client(void)
 			pdev[ndev] = ad.addressable_devices[i];
 			snprintf(dnames[ndev], sizeof dnames[0], "pjrt-%s:%zu", platform, ndev);
 			snprintf(dphys[ndev], sizeof dphys[0], "%s:%zu", platform, ndev);   /* (no UUID from the C API: not the same physical id as the other backends' view of the card) */
+			{
+				PJRT_Device_GetDescription_Args gd = { .struct_size = PJRT_Device_GetDescription_Args_STRUCT_SIZE, .device = pdev[ndev] };
+				if (!perr(api->PJRT_Device_GetDescription(&gd), eb, sizeof eb)) {
+					PJRT_DeviceDescription_Kind_Args dk = { .struct_size = PJRT_DeviceDescription_Kind_Args_STRUCT_SIZE, .device_description = gd.device_description };
+					if (!perr(api->PJRT_DeviceDescription_Kind(&dk), eb, sizeof eb)) snprintf(dkind[ndev], sizeof dkind[0], "%.*s", (int)dk.device_kind_size, dk.device_kind);
+				}
+			}
 			bdevs[ndev] = (sk_backend_device){ .name = dnames[ndev], .physical_id = dphys[ndev], .dlpack_device_type = kDLExtDev, .dlpack_device_id = DEV_BASE + (int32_t)ndev, .host_accessible = false };
 			ndev++;
 		}
@@ -280,7 +292,23 @@ static void scatter_host(DLTensor *t, const uint8_t *src, size_t es, bool back)
 /* ---- plans ---- */
 
 /* read-only captured tensors on a device, by their memory: one upload for every plan that reads them (a model's step and logits graphs) */
-typedef struct wbuf { const void *src; size_t bytes; int dev, dt; PJRT_Buffer *buf; uint32_t refs; struct wbuf *next; } wbuf;
+typedef struct wbuf { const void *src; size_t bytes; uint64_t sum; int dev, dt; PJRT_Buffer *buf; uint32_t refs; struct wbuf *next; } wbuf;
+
+/* what identifies a read-only captured tensor's contents besides its address (memory is reused: a tensor freed and another of the same size made at
+ * the same address, a decomposition's table of another theta, must not find the old upload): every byte up to 64 KiB, else 512 samples of 8
+ * bytes spread over it and its last 8 (a model's weights: gigabytes, read every run) */
+static uint64_t content_sum(const uint8_t *p, size_t n)
+{
+	uint64_t h = 1469598103934665603ull;
+	if (n <= 65536) { for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull; return h; }
+	for (size_t k = 0; k <= 512; k++) {
+		size_t off = k == 512 ? n - 8 : (n - 8) / 512 * k;
+		uint64_t v;
+		memcpy(&v, p + off, 8);
+		h = (h ^ v) * 1099511628211ull;
+	}
+	return h;
+}
 static wbuf *wbufs;
 
 static void wbuf_release(wbuf *w)
@@ -388,6 +416,8 @@ static sk_status get_executable(plan *pl, const hlo_module *hm, exe_entry **out)
 	uint64_t a = 1469598103934665603ull, b = 7;
 	fnv2(text, len, &a, &b);
 	fnv2(plugin_path, strlen(plugin_path), &a, &b);
+	fnv2(plugin_id, strlen(plugin_id), &a, &b);
+	fnv2(dkind[pl->dev], strlen(dkind[pl->dev]), &a, &b);
 	fnv2(dnames[pl->dev], strlen(dnames[pl->dev]), &a, &b);
 	uint8_t copt[2048];
 	size_t coptn = compile_options(copt, 1, pl->nmesh ? pl->nparts : 1, pl->nmesh > 0, pl->fast);
@@ -598,11 +628,12 @@ static sk_status arg_buffer(plan *pl, uint32_t k, const DLManagedTensorVersioned
 	const void *src = (const uint8_t *)m->dl_tensor.data + m->dl_tensor.byte_offset;
 	int dt = dtype_of(&m->dl_tensor);
 	size_t bytes = sk_dtype_bytes((sk_dtype)dt, numel(&m->dl_tensor));
-	if (ro && pl->pbuf[k] && pl->pbuf[k]->src == src && pl->pbuf[k]->bytes == bytes) { *out = pl->pbuf[k]->buf; return SK_OK; }   /* (a read-only captured tensor: uploaded once) */
+	uint64_t sum = ro ? content_sum(src, bytes) : 0;
+	if (ro && pl->pbuf[k] && pl->pbuf[k]->src == src && pl->pbuf[k]->bytes == bytes && pl->pbuf[k]->sum == sum) { *out = pl->pbuf[k]->buf; return SK_OK; }   /* (a read-only captured tensor: uploaded once) */
 	if (ro) {
 		wbuf *w = NULL;
 		pthread_mutex_lock(&mu);
-		for (w = wbufs; w; w = w->next) if (w->src == src && w->bytes == bytes && w->dev == pl->dev && w->dt == dt) { w->refs++; break; }
+		for (w = wbufs; w; w = w->next) if (w->src == src && w->bytes == bytes && w->sum == sum && w->dev == pl->dev && w->dt == dt) { w->refs++; break; }
 		pthread_mutex_unlock(&mu);
 		if (w) { wbuf_release(pl->pbuf[k]); pl->pbuf[k] = w; *out = w->buf; return SK_OK; }
 	}
@@ -610,7 +641,7 @@ static sk_status arg_buffer(plan *pl, uint32_t k, const DLManagedTensorVersioned
 	if (st != SK_OK) return st;
 	if (ro) {
 		wbuf *w = calloc(1, sizeof *w);
-		*w = (wbuf){ .src = src, .bytes = bytes, .dev = pl->dev, .dt = dt, .buf = *out, .refs = 1 };
+		*w = (wbuf){ .src = src, .bytes = bytes, .sum = sum, .dev = pl->dev, .dt = dt, .buf = *out, .refs = 1 };
 		pthread_mutex_lock(&mu);
 		w->next = wbufs; wbufs = w;
 		pthread_mutex_unlock(&mu);
