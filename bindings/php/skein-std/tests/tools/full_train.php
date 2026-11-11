@@ -25,7 +25,7 @@ $loss = Skein\cross_entropy(Skein\slice($m->forward($T)->outputs['logits'], [[0,
 $opt = new AdamW($cfg['lr'], 0.9, 0.999, 1e-8, 0.0);
 $g = $opt->graph($loss, $P->inputs);
 if ($backend === 'reference') $g = $g->withBackend('reference');
-elseif (str_starts_with($backend, 'pjrt-')) { [$d, $prec] = explode('@', $backend . '@highest'); $g = $g->withBackend('pjrt', ['device' => $d, 'precision' => $prec, 'cache' => getenv('SKEIN_PJRT_CACHE') !== '0']); }   /* (SKEIN_PJRT_CACHE=0: compile, not the disk cache) */
+elseif (str_starts_with($backend, 'pjrt-')) { [$d, $prec] = explode('@', $backend . '@highest'); $g = $g->withBackend('pjrt', ['device' => $d, 'precision' => $prec, 'cache' => getenv('SKEIN_PJRT_CACHE') !== '0', 'compile' => getenv('SKEIN_PJRT_COMPILE') ?: 'full']); }   /* (SKEIN_PJRT_CACHE=0: compile, not the disk cache) */
 else $g = $g->withBackend('ggml', ['device' => $backend]);
 $buildS = microtime(true) - $tBuild;   /* (loading the model and building the training graph: PHP and libskein) */
 $i64 = fn(array $v) => Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, [count($v)]);
