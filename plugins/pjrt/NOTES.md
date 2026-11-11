@@ -7,7 +7,7 @@
   The 3090's driver is 570.211 (CUDA 12.8): XLA reports "Driver 12.8, Runtime 12.9" and runs (the runtime's minor-version compatibility).
 - Its PJRT C API is 0.116; `third_party/pjrt_c_api.h` is openxla/xla's header at that version (commit 0bfeeb47). The backend refuses a plugin of another major
   version or an older minor (the structs grow at the end: a newer minor is fine).
-- `SKEIN_PJRT_PLUGIN=<file>` turns the backend on (the client is made on first use; it starts the GPU). XLA does not preallocate memory here
+- `SKEIN_PJRT_PLUGIN=<file>` (php-skein: the INI setting `skein.pjrt_plugin`) turns the backend on (the client is made on first use; it starts the GPU). XLA does not preallocate memory here
   (client option `preallocate` false; `SKEIN_PJRT_PREALLOCATE=1` for XLA's 75 %). `SKEIN_PJRT_TRACE=1`: compile and load times, peak device memory.
   `TF_CPP_MIN_LOG_LEVEL=3` quiets XLA's own log.
 - Compile options: the serialized `CompileOptionsProto` is written by hand (6 bytes: `executable_build_options { num_replicas: 1, num_partitions: 1 }`); an
@@ -44,6 +44,47 @@ needs no cache).
 
 Inference of the trained model (base + the adapter trained on XLA, merged into the bf16 weights; tests/tools/lora_infer.php): 48 greedy tokens from
 "ROMEO:\n" are the same on XLA (`highest`), ggml-vulkan, ggml-cuda and ggml-cpu, and in transformers with the same adapter merged.
+
+## Round 20: training speed
+
+Profile of the round-19 LoRA step (nsys; XLA's command buffers off, `XLA_FLAGS=--xla_gpu_enable_command_buffer=`, so that every kernel is traced; 40 steps):
+the GPU did 160 ms of work per step, PyTorch's 166 ms (its kernels: the same cuBLAS / CUTLASS SIMT sgemm, 75 % of the time on both sides: F32 products
+at 'highest' are SIMT kernels, not tensor cores). The step took 245 ms: 62 ms were the arguments, uploaded and waited for one by one: the 32 key/value
+caches of forward() (1 MiB each, zero) and ~400 scalars (every scalar of the program is an argument, and each upload waited for its copy), and 10-20 ms
+the launch.
+
+| kernels per LoRA step (Float32, 'highest') | round 19 | round 20 | PyTorch |
+|---|---|---|---|
+| GPU time | 160 ms | 161 ms | 166 ms |
+| cutlass simt sgemm 256x128 nn | 40 ms (25 %) | 41 ms | 50 ms (30 %) |
+| ampere sgemm 128x64 tn | 31 ms (19 %) | 44 ms | 37 ms (22 %) |
+| ampere sgemm 128x128 tn | 27 ms (17 %) | 14 ms | 30 ms (18 %) |
+| gemm_fusion_dot (XLA's Triton GEMM: the logits' product, 128256 wide) | 16 ms (10 %) | 15 ms | (in the sgemms) |
+| arguments (host) | 62 ms | 0.5 ms | |
+| launch (host) | 10-20 ms | 7-10 ms | |
+
+What changed:
+- forward() of a model for training has no key/value caches: the tokens attend to each other with attention()'s `causal` attribute (the same attention;
+  a new attribute of the named operation, decomposed elsewhere), recurrent states start as constant zeros (Qwen3.5); its only input is `tokens`.
+- A scalar argument stays on the device while its value is the same (`plan.sbuf`); the read-only weights were shared already.
+- attention and attention_grad (the new named operation grad() writes for attention: dq, dk, dv) are claimed for Float16 / BFloat16 and become XLA's cuDNN
+  fused attention, `__cudnn$fmhaSoftmax` (training: with the softmax statistics) and `__cudnn$fmhaSoftmaxBackward`, the backend config of JAX's
+  `dot_product_attention(implementation='cudnn')` (XLA 0.12 / jax 0.12.0, layout BNTH). cuDNN's fused attention has no Float32: the Float32 LoRA runs
+  the decomposition still (its attention is ~5 % of the step). Within attention's tolerance (tests/pjrt/fmha.phpt).
+- Not done: buffer donation of the parameters and moments (the step's outputs replace its inputs; donation would save their second copy, 3 x 6.8 MB
+  here: nothing at this size, and a donated input tensor becomes invalid for its holder: a change of meaning for the caller).
+
+| LoRA, Llama 3.2 1B, 300 steps of 512 tokens | tokens/s | of PyTorch's | max \|loss - PyTorch (same precision)\| | peak memory |
+|---|---|---|---|---|
+| PyTorch + PEFT, Float32, TF32 off | 3009 | | | 7404 MiB |
+| Skein on XLA, 'highest' (round 19) | 2006 | 67 % | 2.8e-4 | 7036 MiB |
+| Skein on XLA, 'highest' (round 20) | 2970 | 99 % | 2.8e-4 (mean 4.9e-5) | 6903 MiB |
+| PyTorch + PEFT, TF32 on | 4239 | | | 7404 MiB |
+| Skein on XLA, 'default' (round 19) | 2568 | 61 % | | 6972 MiB |
+| Skein on XLA, 'default' (round 20) | 4331 | 102 % | 1.4e-3 (PyTorch's own TF32 curve is 1.1e-3 from its Float32 one) | 6903 MiB |
+
+The compile time of a stage is in the placement report (`compile_ms`) and in SKEIN_PJRT_TRACE; the LoRA step compiles in 55 s ('highest') and 23 s ('default'),
+and loads from the disk cache in 0.4-0.6 s.
 
 ## What PJRT gives that is not used yet
 
