@@ -37,3 +37,10 @@ t('debugging: findNonFinite() names the first operation that makes a non-finite 
     check($r['found'] && ($r['name'] ?? '') === 'attention' && $r['module'] === 'layer.1.attention', json_encode([$r['found'], $r['name'] ?? null, $r['module'] ?? null]));
     check($r['operands'][0]['nonfinite'] === 0 && $r['operands'][0]['max'] > 1e18 && $r['value']['nonfinite'] > 0, 'operands ' . json_encode($r['operands'][0]));
 });
+
+t('debugging: Qwen3.5 labels its places too (attn or linear_attn by the layer\'s kind)', function () {
+    $m = load(__DIR__ . '/data/qwen3_5-tiny');
+    $labels = $m->forward(4)->labels();
+    check(in_array('layer.0.attn_norm', $labels, true) && in_array('layer.0.mlp', $labels, true) && in_array('logits', $labels, true)
+        && (in_array('layer.0.linear_attn', $labels, true) || in_array('layer.0.attn', $labels, true)), json_encode($labels));
+});

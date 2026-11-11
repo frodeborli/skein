@@ -73,7 +73,7 @@ class Gemma3 extends CausalLM
             $p = "layers.$l.";
             $global = ($l + 1) % $pattern === 0;
             $theta = $thetas[$global ? 'global' : 'local'];
-            $n = $norm($x, $p . 'input_layernorm.weight');
+            $n = $this->label($norm($x, $p . 'input_layernorm.weight'), $l, 'attn_norm');
             $q = rms_norm(reshape($this->linear($n, $p . 'self_attn.q_proj'), [1, $t, $h, $d]), $this->w($p . 'self_attn.q_norm.weight'), $eps, $off);
             $k = rms_norm(reshape($this->linear($n, $p . 'self_attn.k_proj'), [1, $t, $hk, $d]), $this->w($p . 'self_attn.k_norm.weight'), $eps, $off);
             $v = $this->linear($n, $p . 'self_attn.v_proj');
@@ -81,16 +81,16 @@ class Gemma3 extends CausalLM
             $k = reshape(permute_dims(rope(permute_dims($k, [0, 2, 1, 3]), $positions, $theta), [0, 2, 1, 3]), [1, $t, $hk * $d]);
             [$a, $out["out.k.$l"], $out["out.v.$l"]] = attention_kv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk,
                 (float)$this->cfg('query_pre_attn_scalar', $d) ** -0.5, $global ? 0 : $window, $this->cacheLayout);
-            $x = $x + $norm($this->linear($a, $p . 'self_attn.o_proj'), $p . 'post_attention_layernorm.weight');
-            $n = $norm($x, $p . 'pre_feedforward_layernorm.weight');
+            $x = $x + $this->label($norm($this->linear($this->label($a, $l, 'attention'), $p . 'self_attn.o_proj'), $p . 'post_attention_layernorm.weight'), $l, 'attn');
+            $n = $this->label($norm($x, $p . 'pre_feedforward_layernorm.weight'), $l, 'mlp_norm');
             $m = $this->linear(gelu($this->linear($n, $p . 'mlp.gate_proj'), true) * $this->linear($n, $p . 'mlp.up_proj'), $p . 'mlp.down_proj');
-            $x = $x + $norm($m, $p . 'post_feedforward_layernorm.weight');
+            $x = $this->label($x + $this->label($norm($m, $p . 'post_feedforward_layernorm.weight'), $l, 'mlp'), $l, 'out');
         }
         if (!$head) return new Graph($out);
-        $x = $norm($x, 'norm.weight');
+        $x = \Skein\tap($norm($x, 'norm.weight'), 'norm');
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
         $headW = $this->weights->converted($headName, $this->dtype);
-        $logits = cast(reshape(\Skein\matmul($this->act($x, $headName), permute_dims($headW, [1, 0])), [$t, $this->vocabSize()]), DType::Float32);
+        $logits = \Skein\tap(cast(reshape(\Skein\matmul($this->act($x, $headName), permute_dims($headW, [1, 0])), [$t, $this->vocabSize()]), DType::Float32), 'logits');
         $extra = [];
         if ($sampleK > 0) [$extra['top.values'], $extra['top.indices']] = topk($logits, $sampleK, -1);
         return new Graph(['logits' => $logits, 'next' => argmax($logits, -1)] + $extra + $out);

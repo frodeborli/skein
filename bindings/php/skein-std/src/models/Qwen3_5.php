@@ -319,19 +319,22 @@ final class Qwen3_5 extends CausalLM
             } else {
                 [$n, $x] = $this->addNorm($x, $pending, "layers.$l.input_layernorm.weight");
             }
+            $n = $this->label($n, $l, 'attn_norm');
             [$mix, $new] = $type === 'linear_attention' ? $this->linearAttention($l, $n, $state, $t) : $this->fullAttention($l, $n, $state, $positions, $position, $t);
+            $mix = $this->label($mix, $l, $type === 'linear_attention' ? 'linear_attn' : 'attn');
             foreach ($train ? [] : $new as $name => $e) {
                 $out["out.$name"] = $e;
             }
             [$n, $x] = $this->addNorm($x, $mix, "layers.$l.post_attention_layernorm.weight");
-            $pending = $this->mlp($n, "layers.$l.mlp.");
+            $pending = $this->label($this->mlp($this->label($n, $l, 'mlp_norm'), "layers.$l.mlp."), $l, 'mlp');
         }
         if (!$head) {
             return new Graph($out);
         }
         [$x] = $this->addNorm($x, $pending, 'norm.weight');
+        $x = \Skein\tap($x, 'norm');
         $headW = $this->weights->converted($this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName(), $this->dtype);
-        $logits = cast(reshape(matmul($x, permute_dims($headW, [1, 0])), [$t, $this->vocabSize()]), DType::Float32);
+        $logits = \Skein\tap(cast(reshape(matmul($x, permute_dims($headW, [1, 0])), [$t, $this->vocabSize()]), DType::Float32), 'logits');
         $extra = [];
         if ($sampleK > 0) {
             [$extra['top.values'], $extra['top.indices']] = topk($logits, $sampleK, -1);
