@@ -250,6 +250,22 @@ SK_API void sk_context_release(sk_context *ctx)
 	delete ctx;
 }
 
+SK_API const char *sk_priority_name(sk_priority p)
+{
+	switch (p) { case SK_PRIORITY_FASTEST: return "fastest"; case SK_PRIORITY_BALANCED: return "balanced"; case SK_PRIORITY_ACCURATE: return "accurate"; default: return "default"; }
+}
+
+SK_API sk_status sk_priority_parse(const char *n, sk_priority *out)
+{
+	if (!n || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_priority_parse(): NULL argument");
+	if (!strcmp(n, "fastest")) *out = SK_PRIORITY_FASTEST;
+	else if (!strcmp(n, "balanced")) *out = SK_PRIORITY_BALANCED;
+	else if (!strcmp(n, "accurate")) *out = SK_PRIORITY_ACCURATE;
+	else if (!strcmp(n, "default") || !*n) *out = SK_PRIORITY_UNSET;
+	else return fail(SK_E_VALUE, "The priority is 'fastest', 'balanced', 'accurate' or 'default', not '%s'", n);
+	return SK_OK;
+}
+
 SK_API const char *sk_precision_name(sk_precision p)
 {
 	switch (p) { case SK_PRECISION_MEDIUM: return "medium"; case SK_PRECISION_HIGH: return "high"; case SK_PRECISION_HIGHEST: return "highest"; default: return "default"; }

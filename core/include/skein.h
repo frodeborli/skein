@@ -282,9 +282,20 @@ typedef enum sk_attr_kind {
  * contract (op_schema) is stated at HIGHEST; at a lower level the tolerance of its Float32 products adds to it (gated_delta_rule's or matmul_nbits'
  * Float32 results at HIGH: 1e-4 .. 1e-3 of the largest on XLA). */
 typedef enum sk_precision { SK_PRECISION_DEFAULT = 0, SK_PRECISION_MEDIUM = 1, SK_PRECISION_HIGH = 2, SK_PRECISION_HIGHEST = 3 } sk_precision;
-#define SK_MATMUL_PRECISION_DEFAULT SK_PRECISION_MEDIUM   /* the one place the default is chosen (round 27: measured within PyTorch's bfloat16-autocast deviation) */
+#define SK_MATMUL_PRECISION_DEFAULT SK_PRECISION_MEDIUM   /* the level of the default priority, FASTEST (round 27: measured within PyTorch's bfloat16-autocast deviation) */
 SK_API const char *sk_precision_name(sk_precision p);           /* "medium", "high", "highest"; "default" for 0 */
 SK_API sk_status sk_precision_parse(const char *name, sk_precision *out);   /* the inverse (also "default") */
+
+/* The priority of a graph's settings (a context's, a graph's, a run's: the policy key `priority`): a soft choice among defined meanings, resolved
+ * per backend and device; its resolution may change in later versions as faster methods with stated contracts appear, so the RESOLVED settings are
+ * recorded (sk_graph_stats: "policy") and can be pinned (policy keys matmul_precision, deterministic, fused_kernels).
+ *   FASTEST   matmul precision 'medium', fused kernels with a tolerance contract allowed (cuDNN's fused attention), not deterministic
+ *   BALANCED  'high', fused kernels allowed, not deterministic
+ *   ACCURATE  'highest', no fused kernels, deterministic (run to run identical results where a backend can promise it) */
+typedef enum sk_priority { SK_PRIORITY_UNSET = 0, SK_PRIORITY_FASTEST = 1, SK_PRIORITY_BALANCED = 2, SK_PRIORITY_ACCURATE = 3 } sk_priority;
+#define SK_PRIORITY_DEFAULT SK_PRIORITY_FASTEST   /* the one place the default priority is chosen */
+SK_API const char *sk_priority_name(sk_priority p);             /* "fastest", "balanced", "accurate"; "default" for 0 */
+SK_API sk_status sk_priority_parse(const char *name, sk_priority *out);
 
 typedef struct sk_attr {
 	const char *name;
@@ -490,6 +501,10 @@ typedef struct sk_backend_spec {
 	const char *const *options; size_t noptions;
 } sk_backend_spec;
 SK_API sk_status sk_graph_with_backend(const sk_graph *g, const sk_backend_spec *spec, sk_graph **out);
+/* A copy of the graph with policy keys ("key=value", as a context's options: priority, matmul_precision, deterministic, fused_kernels,
+ * require_kernels) that replace its own; the backend and its options stay. A key not set here or in the graph comes from the context's options,
+ * then from the priority. The resolved policy of each plan: sk_graph_stats(), "policy". */
+SK_API sk_status sk_graph_with_policy(const sk_graph *g, const char *const *kv, size_t n, sk_graph **out);
 
 /* The plan before running, as JSON: a diagnostic and introspection document, not something to manipulate.
  * Top level: {"schema_version": N, "devices": [...], "chunks": [...], "transfers": [...], "estimates": {...},

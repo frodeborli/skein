@@ -1180,6 +1180,8 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 	const sk_step &s = p->steps[i];
 #define NOC(...) do { if (why && n) snprintf(why, n, __VA_ARGS__); return false; } while (0)
 	auto dim = [&](int32_t slot, int a) { const sk_step &x = p->steps[slot]; return a < x.ndim ? x.dims[a] : -1; };
+	if ((s.op == SKOP_ATTENTION || s.op == SKOP_ATTENTION_KV || s.op == SKOP_ATTENTION_GRAD) && !p->fused_kernels)
+		NOC("%s: fused kernels off (priority 'accurate'): ggml's flash attention is not used", s.op_name);
 	if ((s.op == SKOP_ATTENTION || s.op == SKOP_ATTENTION_KV || s.op == SKOP_ATTENTION_GRAD) && p->steps[s.operands[0]].dtype == SK_FLOAT32
 		&& sk_step_precision(p, &s) == SK_PRECISION_HIGHEST)   /* (ggml's flash attention stages K and V as Float16: 'high' at most; the decomposition's products are Float32 on ggml-cpu) */
 		NOC("%s of Float32 values at matmul precision 'highest': ggml's flash attention has Float16 keys and values", s.op_name);

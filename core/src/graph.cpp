@@ -416,8 +416,62 @@ static bool supports(BackendRec *r, const sk_program *p, char *why, size_t n)
 	return !r->b.supports || r->b.supports(r->b.state, p, why, n);
 }
 
-static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, int32_t prec);
-static int32_t resolve_precision(sk_context *ctx, std::vector<std::string> &opts);
+/* The policy of a plan: the policy keys of the graph's options (priority, matmul_precision, deterministic, fused_kernels: taken out of what the backend
+ * gets), else the context's options, else what the priority implies (sk_priority). The resolved values are part of the plan key. */
+struct Policy {
+	int32_t prio = 0, prec = 0, det = -1, fused = -1;
+	std::string key() const { return std::string(1, (char)('0' + prio)) + (char)('0' + prec) + (char)('0' + det) + (char)('0' + fused); }
+	void apply(sk_program &p) const { p.priority = prio; p.matmul_precision = prec; p.deterministic = det; p.fused_kernels = fused; }
+	std::string json() const
+	{
+		return std::string("{\"priority\":\"") + sk_priority_name((sk_priority)prio) + "\",\"matmul_precision\":\"" + sk_precision_name((sk_precision)prec)
+			+ "\",\"deterministic\":" + (det ? "true" : "false") + ",\"fused_kernels\":" + (fused ? "true" : "false") + "}";
+	}
+};
+
+static bool policy_value(const std::string &k, std::string v, Policy &pol)
+{
+	if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+	auto flag = [&](int32_t &f) {
+		if (v == "true" || v == "1") f = 1;
+		else if (v == "false" || v == "0") f = 0;
+		else if (v == "default" || v.empty()) f = -1;
+		else { fail(SK_E_VALUE, "The policy key %s is true or false, not '%s'", k.c_str(), v.c_str()); return false; }
+		return true;
+	};
+	if (k == "priority") { sk_priority p; if (sk_priority_parse(v.c_str(), &p) != SK_OK) return false; pol.prio = p; return true; }
+	if (k == "matmul_precision") { sk_precision p; if (sk_precision_parse(v.c_str(), &p) != SK_OK) return false; pol.prec = p; return true; }
+	if (k == "deterministic") return flag(pol.det);
+	if (k == "fused_kernels") return flag(pol.fused);
+	return true;
+}
+
+static bool is_policy_key(const std::string &k) { return k == "priority" || k == "matmul_precision" || k == "deterministic" || k == "fused_kernels"; }
+
+/* false after fail() */
+static bool resolve_policy(sk_context *ctx, std::vector<std::string> &opts, Policy &pol)
+{
+	pol = Policy();
+	for (size_t i = 0; i < opts.size();) {
+		size_t eq = opts[i].find('=');
+		std::string k = eq == std::string::npos ? opts[i] : opts[i].substr(0, eq);
+		if (!is_policy_key(k)) { i++; continue; }
+		if (!policy_value(k, opts[i].substr(eq + 1), pol)) return false;
+		opts.erase(opts.begin() + (long)i);
+	}
+	Policy c;
+	{
+		std::lock_guard<std::mutex> g(ctx->mu);
+		for (const auto &kv : ctx->options) if (is_policy_key(kv.first) && !policy_value(kv.first, kv.second, c)) return false;
+	}
+	if (!pol.prio) pol.prio = c.prio ? c.prio : SK_PRIORITY_DEFAULT;
+	if (!pol.prec) pol.prec = c.prec ? c.prec : pol.prio == SK_PRIORITY_ACCURATE ? SK_PRECISION_HIGHEST : pol.prio == SK_PRIORITY_BALANCED ? SK_PRECISION_HIGH : SK_MATMUL_PRECISION_DEFAULT;
+	if (pol.det < 0) pol.det = c.det >= 0 ? c.det : pol.prio == SK_PRIORITY_ACCURATE;
+	if (pol.fused < 0) pol.fused = c.fused >= 0 ? c.fused : pol.prio != SK_PRIORITY_ACCURATE;
+	return true;
+}
+
+static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol);
 
 /* the backend that runs b: the named one, else by the device of the tensors, the default backend and priority, the first that supports
  * the program it would get (its bound: the named operations it does not claim decomposed). *eb: that bound. */
@@ -427,12 +481,12 @@ static BackendRec *select_backend(sk_graph *g, Bound *b, const std::vector<const
 	const std::string &explicit_name = g->backend;
 	bool require = kernels_required(g->options);
 	std::vector<std::string> gopts = g->options;
-	int32_t prec = resolve_precision(ctx, gopts);
-	if (prec < 0) return nullptr;
-	b->prog->p.matmul_precision = prec;   /* (what supports() and claims() see) */
+	Policy pol;
+	if (!resolve_policy(ctx, gopts, pol)) return nullptr;
+	pol.apply(b->prog->p);   /* (what supports() and claims() see) */
 	const sk_program *p = &b->prog->p;
 	auto prog_for = [&](BackendRec *r) -> const sk_program * {
-		Bound *x = b->has_named ? for_backend(ctx, b, r, require, prec) : b;
+		Bound *x = b->has_named ? for_backend(ctx, b, r, require, pol) : b;
 		if (!x) return nullptr;
 		*eb = x;
 		return &x->prog->p;
@@ -519,34 +573,12 @@ static void tensor_identity(std::string &k, const DLManagedTensorVersioned *m)
 	k.push_back((m->flags & DLPACK_FLAG_BITMASK_READ_ONLY) ? 1 : 0);
 }
 
-/* the precision of the program's Float32 products: the graph's option matmul_precision (taken out of the backend's options), the context's, the
- * default (SK_MATMUL_PRECISION_DEFAULT); a product's own (matmul's attribute) wins over all of them. -1 after fail() */
-static int32_t resolve_precision(sk_context *ctx, std::vector<std::string> &opts)
-{
-	sk_precision p = SK_PRECISION_DEFAULT;
-
-	for (size_t i = 0; i < opts.size(); i++) {
-		if (opts[i].compare(0, 17, "matmul_precision=")) continue;
-		std::string v = opts[i].substr(17);
-		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
-		if (sk_precision_parse(v.c_str(), &p) != SK_OK) return -1;
-		opts.erase(opts.begin() + (long)i);
-		break;
-	}
-	if (p == SK_PRECISION_DEFAULT) {
-		std::lock_guard<std::mutex> g(ctx->mu);
-		auto it = ctx->options.find("matmul_precision");
-		if (it != ctx->options.end() && sk_precision_parse(it->second.c_str(), &p) != SK_OK) return -1;
-	}
-	return p == SK_PRECISION_DEFAULT ? SK_MATMUL_PRECISION_DEFAULT : p;
-}
-
 static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec *be, const std::string &opt_key, const std::vector<std::string> &options_in,
 	std::shared_ptr<Prog> sprog = nullptr, const std::string &spec_key = "")
 {
 	std::vector<std::string> options = options_in;
-	int32_t prec = resolve_precision(ctx, options);
-	if (prec < 0) return nullptr;
+	Policy pol;
+	if (!resolve_policy(ctx, options, pol)) return nullptr;
 	std::string key = b->key + spec_key;
 	std::shared_ptr<Prog> prog = sprog ? sprog : b->prog;  
 	std::shared_ptr<Compiled> c;
@@ -557,8 +589,8 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 	key.push_back(0);
 	key.append(opt_key);
 	key.push_back(0);
-	key.push_back((char)('0' + prec));   /* (the resolved precision: a context's setting makes its own plans) */
-	prog->p.matmul_precision = prec;
+	key.append(pol.key());   /* (the resolved policy: a context's settings make their own plans) */
+	pol.apply(prog->p);
 	if (be->b.flags & SK_BACKEND_CONST_PARAMS) {   /* the plan holds the values of these very tensors */
 		key.push_back(0);
 		for (const DLManagedTensorVersioned *t : prog->params) tensor_identity(key, t);
@@ -605,6 +637,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		}
 		c = std::make_shared<Compiled>();
 		c->compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
+		c->policy = pol.json();
 		c->be = be;
 		c->plan = plan;
 		c->prog = prog;
@@ -780,16 +813,16 @@ bool backend_claims(BackendRec *be, const sk_program *p, uint32_t i, char *why, 
 
 /* the bound backend `be` runs: the steps it does not claim replaced by their decompositions, again on the result until it claims every
  * named step left. require: the decomposition of a named operation is an error (require_kernels). Cached per backend. */
-static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, int32_t prec)
+static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol)
 {
-	std::string rkey = be->name + '\0' + (char)('0' + prec);   /* (claims may depend on the precision of the products) */
+	std::string rkey = be->name + '\0' + pol.key();   /* (claims may depend on the policy: the precision of products, fused kernels) */
 	auto it = b->resolved.find(rkey);
-	if (it != b->resolved.end()) { it->second->prog->p.matmul_precision = prec; return it->second; }
+	if (it != b->resolved.end()) { pol.apply(it->second->prog->p); return it->second; }
 	Bound *cur = b;
 	for (int round = 0; round < 16 && cur->has_named; round++) {
 		std::set<const sk_expr *> nodes;
 		std::vector<std::string> why_all;
-		cur->prog->p.matmul_precision = prec;
+		pol.apply(cur->prog->p);
 		const sk_program *p = &cur->prog->p;
 
 		for (uint32_t i = 0; i < p->nsteps; i++) {
@@ -819,12 +852,12 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 		sk_step &s = cur->prog->steps[i];
 		if (s.kind != SK_STEP_OP || s.op != SKOP_SCAN || i >= cur->prog->step_expr.size()) continue;
 		const sk_expr *x = cur->prog->step_expr[i];
-		Bound *body = scan_body(ctx, x), *eb = body ? for_backend(ctx, body, be, require, prec) : nullptr;
+		Bound *body = scan_body(ctx, x), *eb = body ? for_backend(ctx, body, be, require, pol) : nullptr;
 		if (!eb) return nullptr;
 		scan_patch(eb, x);
 		s.body = &eb->prog->p;
 	}
-	cur->prog->p.matmul_precision = prec;
+	pol.apply(cur->prog->p);
 	b->resolved[rkey] = cur;
 	return cur;
 }
@@ -920,7 +953,14 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 		if (!(be = select_backend(g, b, rp.params, rp.ins, &eb))) return last_status();
 		if (eb != b) return prepare_bound(g, eb, bindings, nb, rp);   /* the named operations it does not claim, decomposed: inputs and params as that bound has them */
 	}
-	if (b->be != be || !b->compiled) {
+	std::string pkey;
+	{
+		std::vector<std::string> po = g->options;
+		Policy pol;
+		if (!resolve_policy(ctx, po, pol)) return last_status();
+		pkey = pol.key();
+	}
+	if (b->be != be || !b->compiled || b->policy_key != pkey) {
 		std::vector<std::string> opts = g->options;
 		std::string key = g->opt_key;
 		if (be == &placer_rec) { opts.push_back("__backend=\"" + g->backend + "\""); key += g->backend; }
@@ -929,6 +969,8 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 		if (!c) return last_status();
 		b->compiled = c;
 		b->be = be;
+		if (b->policy_key != pkey) b->spec.clear();
+		b->policy_key = pkey;
 	}
 	rp.b = b;
 	rp.ctx = ctx;
@@ -1409,6 +1451,32 @@ SK_API sk_status sk_graph_with_dimensions(const sk_graph *g, const sk_dim_bound 
 	return SK_OK;
 }
 
+SK_API sk_status sk_graph_with_policy(const sk_graph *g, const char *const *kv, size_t n, sk_graph **out)
+{
+	sk_graph *ng;
+
+	if (!g || !out || (n && !kv)) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_with_policy(): NULL argument");
+	for (size_t i = 0; i < n; i++) {   /* validated here, not at the first run */
+		const char *eq = strchr(kv[i], '=');
+		Policy t;
+		if (!eq) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_with_policy(): '%s' is not key=value", kv[i]);
+		std::string k(kv[i], eq - kv[i]);
+		if (k != "require_kernels" && !is_policy_key(k)) return fail(SK_E_VALUE, "sk_graph_with_policy(): no policy key '%s' (priority, matmul_precision, deterministic, fused_kernels, require_kernels)", k.c_str());
+		if (is_policy_key(k) && !policy_value(k, eq + 1, t)) return last_status();
+	}
+	ng = graph_copy(g, true);
+	for (size_t i = 0; i < n; i++) {   /* a key replaces the graph's own setting of it */
+		std::string k(kv[i], strchr(kv[i], '=') - kv[i]);
+		for (size_t j = 0; j < ng->options.size();) { if (!ng->options[j].compare(0, k.size() + 1, k + "=")) ng->options.erase(ng->options.begin() + (long)j); else j++; }
+		ng->options.push_back(kv[i]);
+	}
+	ng->opt_key.clear();
+	for (const std::string &o : ng->options) { ng->opt_key.append(o); ng->opt_key.push_back(0); }
+	ng->views();
+	*out = ng;
+	return SK_OK;
+}
+
 SK_API sk_status sk_graph_with_backend(const sk_graph *g, const sk_backend_spec *spec, sk_graph **out)
 {
 	sk_graph *ng;
@@ -1418,9 +1486,18 @@ SK_API sk_status sk_graph_with_backend(const sk_graph *g, const sk_backend_spec 
 	if (!automatic && !backend_find(spec->backend)) return fail(SK_E_VALUE, "Unknown backend '%s'", spec->backend);
 	ng = graph_copy(g, true);
 	ng->backend = automatic ? "" : spec->backend;
+	std::vector<std::string> kept;   /* the graph's policy keys stay unless the spec sets them (withContext() then withBackend()) */
+	for (const std::string &o : ng->options) {
+		std::string k = o.substr(0, o.find('='));
+		if (!is_policy_key(k) && k != "require_kernels") continue;
+		bool given = false;
+		for (size_t i = 0; i < spec->noptions; i++) if (!strncmp(spec->options[i], (k + "=").c_str(), k.size() + 1)) given = true;
+		if (!given) kept.push_back(o);
+	}
 	ng->options.clear();
 	ng->opt_key.clear();
 	for (size_t i = 0; i < spec->noptions; i++) ng->options.push_back(spec->options[i]);
+	for (const std::string &o : kept) ng->options.push_back(o);
 	if (spec->ndevices) {   /* the spec's devices and placement: the placement options */
 		std::string d = "devices=[";
 		for (size_t i = 0; i < spec->ndevices; i++) {
@@ -1464,6 +1541,7 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 			c->prog ? c->prog->p.nsteps : 0u, c->compile_ms, (unsigned long long)c->hits.load(), (unsigned long long)runs,
 			runs ? (double)c->run_ns.load() / (double)runs / 1e6 : 0.0);
 		s += buf;
+		if (!c->policy.empty()) { s += ",\"policy\":"; s += c->policy; }
 		if (c->be->b.struct_size >= offsetof(sk_backend, plan_info) + sizeof(c->be->b.plan_info) && c->be->b.plan_info) {
 			char info[1024] = "";
 			c->be->b.plan_info(c->be->b.state, c->plan, info, sizeof info);

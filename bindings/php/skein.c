@@ -205,6 +205,7 @@ PHP_MINIT_FUNCTION(skein)
 	REGISTER_INI_ENTRIES();
 	ps_expr_minit();
 	ps_graph_minit();
+	ps_context_minit();
 	ps_onnx_minit();
 	ps_iree_minit();
 	ps_ggml_minit();
@@ -237,6 +238,8 @@ PHP_RINIT_FUNCTION(skein)
 PHP_RSHUTDOWN_FUNCTION(skein)
 {
 	ps_job_rshutdown();
+	ps_context_set_default(NULL);
+	ps_context_rshutdown();
 	ps_eager_rshutdown();
 	if (PSG(ctx)) sk_context_quiesce(PSG(ctx));   /* in-flight work is cancelled and waited for; cached plans (and the tensors they hold) go */
 	return SUCCESS;

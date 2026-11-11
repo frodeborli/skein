@@ -37,6 +37,7 @@ struct Compiled {
 	std::mutex ref_mu;
 	void *ref_plan = nullptr;                  /* the reference backend's plan, for runs the backend hands back (SK_E_UNSUPPORTED) */
 	double compile_ms = 0;                     /* the backend's compile() (sk_graph_stats) */
+	std::string policy;                        /* the resolved policy, JSON (sk_graph_stats: "policy") */
 	std::atomic<uint64_t> hits{0}, runs{0}, run_ns{0};   /* plan cache hits after the first; synchronous runs and their time */
 	~Compiled();
 };
@@ -57,6 +58,7 @@ struct Bound {
 	std::vector<sk_expr *> roots;              /* held */
 	BackendRec *be = nullptr;
 	std::shared_ptr<Compiled> compiled;
+	std::string policy_key;                   /* the resolved policy `compiled` (and spec) were made for: another (a changed default context) makes new ones */
 	bool has_named = false;                    /* named operations or decomposable external nodes */
 	std::atomic<uint64_t> avg_ns{0};
 	std::atomic<uint32_t> nruns{0};

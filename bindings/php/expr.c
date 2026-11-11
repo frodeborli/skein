@@ -463,13 +463,15 @@ static ZEND_NAMED_FUNCTION(hook_name)
 PHP_METHOD(Skein_Expression, compute)
 {
 	HashTable *ht = NULL;
+	zend_object *cobj = NULL;
 
-	ZEND_PARSE_PARAMETERS_START(0, 1)
+	ZEND_PARSE_PARAMETERS_START(0, 2)
 		Z_PARAM_OPTIONAL
 		Z_PARAM_ARRAY_HT(ht)
+		Z_PARAM_OBJ_OF_CLASS_OR_NULL(cobj, ps_ce_context)
 	ZEND_PARSE_PARAMETERS_END();
 	if (!self_expr(ZEND_THIS)) RETURN_THROWS();
-	ps_compute_expr(Z_OBJ_P(ZEND_THIS), ht, NULL, return_value);
+	ps_compute_expr_ctx(Z_OBJ_P(ZEND_THIS), ht, NULL, return_value, cobj);
 }
 
 /* the value now (eager mode's backend, else the reference): a host Tensor, null while an input has no value (Skein\eager()'s inputs) */
@@ -524,14 +526,16 @@ PHP_METHOD(Skein_Expression, computeInto)
 	zend_object *dst;
 	HashTable *ht = NULL;
 
-	ZEND_PARSE_PARAMETERS_START(1, 2)
+	zend_object *cobj = NULL;
+	ZEND_PARSE_PARAMETERS_START(1, 3)
 		Z_PARAM_OBJ(dst)
 		Z_PARAM_OPTIONAL
 		Z_PARAM_ARRAY_HT(ht)
+		Z_PARAM_OBJ_OF_CLASS_OR_NULL(cobj, ps_ce_context)
 	ZEND_PARSE_PARAMETERS_END();
 	if (!self_expr(ZEND_THIS)) RETURN_THROWS();
 	if (!buffers_is_tensor(dst)) { zend_argument_type_error(1, "must be a Buffers\\Tensor"); RETURN_THROWS(); }
-	ps_compute_expr(Z_OBJ_P(ZEND_THIS), ht, dst, NULL);
+	ps_compute_expr_ctx(Z_OBJ_P(ZEND_THIS), ht, dst, NULL, cobj);
 }
 
 PHP_METHOD(Skein_Expression, withInputs)

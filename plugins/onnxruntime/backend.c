@@ -349,6 +349,7 @@ static sk_status bo_compile(void *state, const sk_program *p, const char *const 
 	(void)state;
 	if (!bo_require()) return SK_E_BACKEND;
 	if (!bo_opts_parse(&opts, options, noptions)) return bo_host->fail(SK_E_VALUE, sk_last_error()->message);
+	opts.deterministic = p->deterministic > 0;
 	for (uint32_t i = 0; i < p->nsteps; i++) {   /* a Float32 product at 'highest': ONNX Runtime's CUDA provider without TF32 (its default is TF32: 'high') */
 		const sk_step *q = &p->steps[i];
 		if (q->kind == SK_STEP_OP && q->op == SKOP_MATMUL && p->steps[q->operands[0]].dtype == SK_FLOAT32 && p->steps[q->operands[1]].dtype == SK_FLOAT32
@@ -1338,6 +1339,7 @@ static bool bo_claims(void *state, const sk_program *p, uint32_t step, char *why
 {
 	(void)state;
 	if (bo_host->struct_size < offsetof(sk_host_api, onnx_claims) + sizeof bo_host->onnx_claims || !bo_host->onnx_claims) return false;
+	if (!p->fused_kernels && p->steps[step].op == SKOP_ATTENTION_KV) { if (why && whylen) snprintf(why, whylen, "fused kernels off (priority 'accurate'): GroupQueryAttention's kernel is not used"); return false; }
 	return bo_host->onnx_claims(p, step, why, whylen);
 }
 

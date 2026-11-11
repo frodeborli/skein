@@ -355,11 +355,13 @@ ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Expression_compute, 0, 0, Buffers\\Tensor, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, inputs, IS_ARRAY, 0, "[]")
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, context, Skein\\Context, 1, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Expression_computeInto, 0, 1, IS_VOID, 0)
 	ZEND_ARG_OBJ_INFO(0, out, Buffers\\Tensor, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, inputs, IS_ARRAY, 0, "[]")
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, context, Skein\\Context, 1, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Expression_value, 0, 0, Buffers\\Tensor, 1)
@@ -407,6 +409,15 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Graph_computeInto, 0, 2, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, outputs, IS_ARRAY, 0)
 	ZEND_ARG_TYPE_INFO(0, inputs, IS_ARRAY, 0)
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, context, Skein\\Context, 1, "null")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Graph_withContext, 0, 1, Skein\\Graph, 0)
+	ZEND_ARG_OBJ_INFO(0, context, Skein\\Context, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Graph_stats_ctx, 0, 0, IS_ARRAY, 0)
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, context, Skein\\Context, 1, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Graph_withInputs, 0, 1, Skein\\Graph, 0)
@@ -545,6 +556,20 @@ ZEND_METHOD(Skein_Graph, labels);
 ZEND_METHOD(Skein_Graph, withTaps);
 ZEND_METHOD(Skein_Graph, findNonFinite);
 ZEND_METHOD(Skein_Graph, withDimensions);
+ZEND_METHOD(Skein_Graph, withContext);
+ZEND_METHOD(Skein_Context, __construct);
+ZEND_METHOD(Skein_Context, withPriority);
+ZEND_METHOD(Skein_Context, withMatmulPrecision);
+ZEND_METHOD(Skein_Context, withDeterministic);
+ZEND_METHOD(Skein_Context, withFusedKernels);
+ZEND_METHOD(Skein_Context, withRequireKernels);
+ZEND_METHOD(Skein_Context, withBackend);
+ZEND_METHOD(Skein_Context, withDevices);
+ZEND_METHOD(Skein_Context, withWaiter);
+ZEND_METHOD(Skein_Context, toArray);
+ZEND_METHOD(Skein_Context, default);
+ZEND_METHOD(Skein_Context, setDefault);
+ZEND_METHOD(Skein_Context, fromResolved);
 
 static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "set_waiter"), zif_Skein_set_waiter, arginfo_Skein_set_waiter, 0, NULL, NULL)
@@ -651,11 +676,82 @@ static const zend_function_entry class_Skein_Graph_methods[] = {
 	ZEND_ME(Skein_Graph, withInputs, arginfo_class_Skein_Graph_withInputs, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Graph, withBackend, arginfo_class_Skein_Graph_withBackend, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Graph, placement, arginfo_class_Skein_Graph_placement, ZEND_ACC_PUBLIC)
-	ZEND_ME(Skein_Graph, stats, arginfo_class_Skein_Graph_stats, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Graph, stats, arginfo_class_Skein_Graph_stats_ctx, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Graph, withContext, arginfo_class_Skein_Graph_withContext, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Graph, eager, arginfo_class_Skein_Graph_eager, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Graph, labels, arginfo_class_Skein_Graph_labels, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Graph, withTaps, arginfo_class_Skein_Graph_withTaps, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Graph, findNonFinite, arginfo_class_Skein_Graph_findNonFinite, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Graph, withDimensions, arginfo_class_Skein_Graph_withDimensions, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Context___construct, 0, 0, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, priority, IS_STRING, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, matmulPrecision, IS_STRING, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, deterministic, _IS_BOOL, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, fusedKernels, _IS_BOOL, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, requireKernels, _IS_BOOL, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, backend, IS_STRING, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, devices, IS_ARRAY, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, placement, IS_STRING, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, waiter, IS_CALLABLE, 1, "null")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Context_withPriority, 0, 1, Skein\\Context, 0)
+	ZEND_ARG_TYPE_INFO(0, priority, IS_STRING, 1)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Context_withMatmulPrecision, 0, 1, Skein\\Context, 0)
+	ZEND_ARG_TYPE_INFO(0, precision, IS_STRING, 1)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Context_withFlag, 0, 1, Skein\\Context, 0)
+	ZEND_ARG_TYPE_INFO(0, value, _IS_BOOL, 1)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Context_withBackend, 0, 1, Skein\\Context, 0)
+	ZEND_ARG_TYPE_INFO(0, name, IS_STRING, 1)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Context_withDevices, 0, 1, Skein\\Context, 0)
+	ZEND_ARG_TYPE_INFO(0, devices, IS_ARRAY, 1)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, placement, IS_STRING, 1, "null")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Context_withWaiter, 0, 1, Skein\\Context, 0)
+	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Context_toArray, 0, 0, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Context_default, 0, 0, Skein\\Context, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Context_setDefault, 0, 1, IS_VOID, 0)
+	ZEND_ARG_OBJ_INFO(0, context, Skein\\Context, 1)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Context_fromResolved, 0, 1, Skein\\Context, 0)
+	ZEND_ARG_TYPE_INFO(0, resolved, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
+static const zend_function_entry class_Skein_Context_methods[] = {
+	ZEND_ME(Skein_Context, __construct, arginfo_class_Skein_Context___construct, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Context, withPriority, arginfo_class_Skein_Context_withPriority, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Context, withMatmulPrecision, arginfo_class_Skein_Context_withMatmulPrecision, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Context, withDeterministic, arginfo_class_Skein_Context_withFlag, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Context, withFusedKernels, arginfo_class_Skein_Context_withFlag, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Context, withRequireKernels, arginfo_class_Skein_Context_withFlag, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Context, withBackend, arginfo_class_Skein_Context_withBackend, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Context, withDevices, arginfo_class_Skein_Context_withDevices, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Context, withWaiter, arginfo_class_Skein_Context_withWaiter, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Context, toArray, arginfo_class_Skein_Context_toArray, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Context, default, arginfo_class_Skein_Context_default, ZEND_ACC_PUBLIC|ZEND_ACC_STATIC)
+	ZEND_ME(Skein_Context, setDefault, arginfo_class_Skein_Context_setDefault, ZEND_ACC_PUBLIC|ZEND_ACC_STATIC)
+	ZEND_ME(Skein_Context, fromResolved, arginfo_class_Skein_Context_fromResolved, ZEND_ACC_PUBLIC|ZEND_ACC_STATIC)
 	ZEND_FE_END
 };

@@ -195,7 +195,7 @@ bool bo_opts_parse(bo_session_opts *o, const char *const *options, size_t nopt)
 
 void bo_opts_key(const bo_session_opts *o, char *buf, size_t n)
 {
-	snprintf(buf, n, "t%d;o%d;c%d:%d;g%d;a%d;k%d;f%d;m%s;%s", o->threads, o->opt_level, o->cuda, o->cuda_device, o->cuda_graph, o->no_cpu_arena, o->no_plugin_kernels, o->no_tf32, o->optimized_model, o->config);
+	snprintf(buf, n, "t%d;o%d;c%d:%d;g%d;a%d;k%d;f%d;d%d;m%s;%s", o->threads, o->opt_level, o->cuda, o->cuda_device, o->cuda_graph, o->no_cpu_arena, o->no_plugin_kernels, o->no_tf32, o->deterministic, o->optimized_model, o->config);
 }
 
 /* The physical cores of the NUMA node that the process runs on (and may use): ONNX Runtime's default is one thread per core of the machine, which on a two socket box spreads a
@@ -664,6 +664,7 @@ OrtSession *bo_session_create_ext(const bo_session_opts *o, const void *model_da
 		if (!bo_check(bo_api->SetIntraOpNumThreads(so, threads)) || !bo_check(bo_api->SetInterOpNumThreads(so, 1))) goto fail;
 	}
 	if (!bo_check(bo_api->SetSessionGraphOptimizationLevel(so, (GraphOptimizationLevel)o->opt_level))) goto fail;
+	if (o->deterministic && bo_api_version >= 17 && !bo_check(bo_api->SetDeterministicCompute(so, true))) goto fail;
 	if (!bo_check(bo_api->SetSessionLogSeverityLevel(so, getenv("SKEIN_ONNXRUNTIME_LOG") ? atoi(getenv("SKEIN_ONNXRUNTIME_LOG")) : 4))) goto fail;   /* SKEIN_ONNXRUNTIME_LOG=0: verbose */
 	if (o->no_cpu_arena && !bo_check(bo_api->DisableCpuMemArena(so))) goto fail;
 	if (o->optimized_model[0] && !bo_check(bo_api->SetOptimizedModelFilePath(so, o->optimized_model))) goto fail;

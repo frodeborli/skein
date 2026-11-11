@@ -115,12 +115,12 @@ class Expression implements \Buffers\TensorInterface, \ArrayAccess
      * dtypes, shapes), never by the values of captured Tensors. If the expression is itself an Input or a Tensor operand
      * it returns that Tensor, otherwise a fresh Tensor (see the aliasing rule in the README).
      */
-    public function compute(array $inputs = []): \Buffers\Tensor {}
+    public function compute(array $inputs = [], ?Context $context = null): \Buffers\Tensor {}
     /**
      * Writes the result into $out, an existing Tensor of the same dtype and shape (writable; a strided view is fine). $out may be one of the inputs or a tensor the expression
      * captured: the result is the same as if it did not alias them (an in-place update).
      */
-    public function computeInto(\Buffers\Tensor $out, array $inputs = []): void {}
+    public function computeInto(\Buffers\Tensor $out, array $inputs = [], ?Context $context = null): void {}
     /** its value now (Skein\eager()'s backend, else the reference backend), a host Tensor; null while an input has no value (Skein\eager() binds them) */
     public function value(): ?\Buffers\Tensor {}
     /** the values, when they can be computed (json), else what the expression is */
@@ -167,12 +167,13 @@ final class Graph
     /**
      * Computes the named outputs (all of them, in declared order, if none are named) in one plan: shared nodes run once.
      */
+    /** ...$names: the outputs to compute (default: all); the named argument context: a Context for this run (compute($in, context: $c)) */
     public function compute(array $inputs, string ...$names): array {}
     /**
      * Writes the named outputs ($outputs: name => existing Tensor of the dtype and shape of the output, writable, strided views allowed) instead of returning new tensors; the other outputs
      * are not computed. A destination may alias an input (the update of a parameter or a KV cache in place): the results are those of a computation that finished before anything was written.
      */
-    public function computeInto(array $outputs, array $inputs): void {}
+    public function computeInto(array $outputs, array $inputs, ?Context $context = null): void {}
     /**
      * A new Graph with inputs substituted by Expressions, Tensors or scalars; its inputs are found again by walking.
      */
@@ -197,7 +198,9 @@ final class Graph
      * 'plan_cache_hits' (later builds that found the compiled plan), 'runs', 'ms_per_run' (synchronous runs), 'backend_info' (the backend's own: pjrt says whether
      * the executable came from its disk cache)], ...]]`: one plan per set of outputs, and per input shape signature for backends that compile static shapes.
      */
-    public function stats(): array {}
+    public function stats(?Context $context = null): array {}
+    /** this graph under a context: its backend, options, devices and placement (where it sets them), its policy, its waiter */
+    public function withContext(Context $context): Graph {}
     /**
      * Debugging: every value computed in turn, one operation at a time, on $backend (default the reference: the definition), the outputs returned by
      * name; $each(?string $label, string $op, Tensor $value) sees each operation's value (true: stop). The same meaning as compute().
@@ -419,3 +422,34 @@ function op_schema(string $name): array {}
 function grad(\Buffers\Tensor|Expression $y, array $wrt, \Buffers\Tensor|Expression|null $seed = null): array {}
 /** x [.., K] times the transpose of a 4-bit block-quantised weight: B UInt4 [N, K], scales [N, K/block], zero points UInt4 [N, K/block] or null (8) */
 function matmul_nbits(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $b, \Buffers\Tensor|Expression $scales, \Buffers\Tensor|Expression|null $zeros, int $n, int $k, int $blockSize = 32): Expression {}
+
+/**
+ * The settings of graphs and runs as one immutable value: with*() return a copy; nothing is ambient or scoped. A graph carries one
+ * (Graph::withContext()), a run may pass one (compute($in, context: $c), computeInto(..., $c)), and setDefault() sets what the others fall back to.
+ * Resolution: a product's own precision > the run's context > the graph's > the default > what the priority implies.
+ *
+ * priority: 'fastest' (the default), 'balanced', 'accurate': a soft choice among defined meanings, resolved per backend and device, which may change
+ * in later versions as faster methods with stated contracts appear. Today: matmul precision 'medium' / 'high' / 'highest'; fused kernels with a
+ * tolerance contract (cuDNN's, ggml's and ONNX Runtime's fused attention) allowed under fastest and balanced; deterministic only under accurate.
+ * The RESOLVED settings are in Graph::stats() ("policy" of each plan); Context::fromResolved() pins them exactly.
+ */
+final class Context
+{
+    public function __construct(?string $priority = null, ?string $matmulPrecision = null, ?bool $deterministic = null, ?bool $fusedKernels = null,
+        ?bool $requireKernels = null, ?string $backend = null, array $options = [], ?array $devices = null, ?string $placement = null, ?callable $waiter = null) {}
+    public function withPriority(?string $priority): Context {}
+    public function withMatmulPrecision(?string $precision): Context {}
+    public function withDeterministic(?bool $value): Context {}
+    public function withFusedKernels(?bool $value): Context {}
+    public function withRequireKernels(?bool $value): Context {}
+    public function withBackend(?string $name, array $options = []): Context {}
+    public function withDevices(?array $devices, ?string $placement = null): Context {}
+    public function withWaiter(?callable $waiter): Context {}
+    /** the settings that are set (keys priority, matmul_precision, deterministic, fused_kernels, require_kernels, backend, options, devices, placement) */
+    public function toArray(): array {}
+    public static function default(): Context {}
+    /** the default (null: none); the policy keys become the libskein context's options, the waiter the default waiter, the backend the default backend */
+    public static function setDefault(?Context $context): void {}
+    /** a context that pins resolved settings exactly: a plan's "policy" from Graph::stats(), or what a Checkpoint recorded */
+    public static function fromResolved(array $resolved): Context {}
+}

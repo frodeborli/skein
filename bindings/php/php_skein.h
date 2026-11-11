@@ -43,7 +43,7 @@ enum {
 };
 
 extern const char *const ps_op_names[PS_OP_ALL];
-extern zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_graph, *ps_ce_op;
+extern zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_graph, *ps_ce_op, *ps_ce_context;
 
 typedef struct {
 	sk_expr *e;                       /* owned */
@@ -61,6 +61,7 @@ ZEND_BEGIN_MODULE_GLOBALS(skein)
 	HashTable leaves;                 /* Tensor object -> the sk_expr that captures it (not counted) */
 	zend_string *ini_backend;
 	zval waiter;
+	zval *call_waiter;                /* the waiter of the running compute() (its context's, or its graph's); NULL: the default */
 	bool in_waiter;
 	bool ready;
 	/* Skein\eager(): the backend (NULL: off) and its options; the inputs' values (an array of Tensors) and their bindings; the generation */
@@ -133,6 +134,17 @@ void ps_bindings_free(sk_binding *b, uint32_t n, zend_string **names, ps_operand
 /* job.c */
 void ps_job_rshutdown(void);
 zval *ps_waiter(void);
+/* context.c */
+void ps_context_minit(void);
+void ps_compute_expr_ctx(zend_object *self, HashTable *bindings, zend_object *into, zval *return_value, zend_object *cobj);
+void ps_context_rshutdown(void);
+HashTable *ps_context_settings(zend_object *o);
+void ps_context_policy(HashTable *s, char ***out, size_t *n);
+sk_graph *ps_context_apply(sk_graph *g, HashTable *s);
+zend_string *ps_context_key(HashTable *s);
+zend_object *ps_context_default(void);
+void ps_context_set_default(zend_object *c);
+bool ps_context_default_set(const char *key, zval *v);
 /* waits for a job with the waiter ($waiter($stream)); false with an exception pending */
 bool ps_job_wait_with(sk_job *job, zval *waiter);
 

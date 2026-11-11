@@ -134,6 +134,11 @@ typedef struct sk_program {
 	/* compile(): the precision (sk_precision, 1 .. 3, resolved) of the Float32 products that do not say their own (MATMUL iv[0], a named operation's
 	 * attribute `precision`); a scan's body has the enclosing program's. A backend that cannot meet it for a product does not support (or claim) it. */
 	int32_t matmul_precision;
+	/* compile(): the rest of the resolved policy (sk_priority; deterministic: run to run identical results asked for; fused_kernels: kernels with a
+	 * tolerance contract instead of the decomposition's exact steps are allowed, e.g. cuDNN's fused attention). A scan's body: the enclosing program's. */
+	int32_t priority;
+	int32_t deterministic;
+	int32_t fused_kernels;
 } sk_program;
 
 /* the precision of a product step (MATMUL, or a named operation with the attribute `precision`) in program p (the enclosing program for a scan's body) */

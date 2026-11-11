@@ -815,7 +815,7 @@ sk_status build_stages(PPlan *pl)
 		}
 		for (uint32_t i = 0; i < p->nsteps; i++) if (pl->out.step_stage[i] == (int32_t)si && p->steps[i].op != SKOP_EXTERNAL && (last[i] > (int32_t)si || is_out[i])) outs.push_back((int32_t)i);
 		build_sub(p, set, outs, st->sub);
-		st->sub.p.matmul_precision = p->matmul_precision;
+		st->sub.p.matmul_precision = p->matmul_precision; st->sub.p.priority = p->priority; st->sub.p.deterministic = p->deterministic; st->sub.p.fused_kernels = p->fused_kernels;
 		for (int32_t ps_i : st->sub.param_src) {
 			st->sub.params.push_back(pl->params.empty() ? nullptr : pl->params[ps_i]);
 			st->sub.param_paths.push_back(pl->param_paths.empty() ? nullptr : pl->param_paths[ps_i]);
@@ -834,7 +834,7 @@ sk_status build_stages(PPlan *pl)
 		std::vector<const char *> ov;
 		for (const std::string &o : opts) ov.push_back(o.c_str());
 		char why[300] = "";
-		st->sub.p.matmul_precision = p->matmul_precision;   /* (the whole program's resolved precision) */
+		st->sub.p.matmul_precision = p->matmul_precision; st->sub.p.priority = p->priority; st->sub.p.deterministic = p->deterministic; st->sub.p.fused_kernels = p->fused_kernels;   /* (the whole program's resolved policy) */
 		if (st->be->b.supports && !st->be->b.supports(st->be->b.state, &st->sub.p, why, sizeof why))
 			return pfail(SK_E_VALUE, "Stage %u of the placement (on %s) cannot run there: %s", si, st->t->name, why[0] ? why : "the backend does not support it");
 		if (st->be->b.flags & SK_BACKEND_CONST_PARAMS) {

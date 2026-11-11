@@ -324,6 +324,7 @@ typedef struct {
 	double compile_ms;
 	const char *precv;         /* the legacy option precision: every dot_general's precision config ("HIGHEST", ...); NULL: per product (mprec) */
 	int32_t mprec;             /* the program's resolved matmul precision (sk_program.matmul_precision) */
+	bool det;                  /* the program's deterministic (sk_program.deterministic): XLA's deterministic ops */
 	/* donation: executables where results reuse the buffers of arguments (computeInto with a destination that is also an input), by the pattern */
 	struct { int32_t *alias; hlo_module hm; exe_entry *ee; } var[4];
 	uint32_t nvar;
@@ -379,7 +380,7 @@ static const char *autotune_dir(void)
 	return d;
 }
 
-static size_t compile_options(uint8_t *o, int64_t replicas, int64_t partitions, bool spmd)
+static size_t compile_options(uint8_t *o, int64_t replicas, int64_t partitions, bool spmd, bool det)
 {
 	uint8_t eb[32];
 	size_t n = 0, e = 0;
@@ -389,6 +390,7 @@ static size_t compile_options(uint8_t *o, int64_t replicas, int64_t partitions, 
 	o[n++] = 0x1a; n += pb_varint(o + n, e); memcpy(o + n, eb, e); n += e;
 	if (!excess_precision()) n += option_override(o + n, "xla_allow_excess_precision", 2, NULL, 0);
 	if (strcmp(platform, "cuda") == 0 && autotune_dir()) n += option_override(o + n, "xla_gpu_per_fusion_autotune_cache_dir", 1, autotune_dir(), 0);
+	if (det) n += option_override(o + n, "xla_gpu_exclude_nondeterministic_ops", 2, NULL, 1);   /* (the policy's deterministic: XLA's deterministic algorithms, scatters without atomics) */
 	return n;
 }
 
@@ -403,7 +405,7 @@ static sk_status get_executable(plan *pl, const hlo_module *hm, exe_entry **out)
 	fnv2(dkind[pl->dev], strlen(dkind[pl->dev]), &a, &b);
 	fnv2(dnames[pl->dev], strlen(dnames[pl->dev]), &a, &b);
 	uint8_t copt[2048];
-	size_t coptn = compile_options(copt, 1, pl->nmesh ? pl->nparts : 1, pl->nmesh > 0);
+	size_t coptn = compile_options(copt, 1, pl->nmesh ? pl->nparts : 1, pl->nmesh > 0, pl->det);
 	fnv2(copt, coptn, &a, &b);
 	if (getenv("XLA_FLAGS")) fnv2(getenv("XLA_FLAGS"), strlen(getenv("XLA_FLAGS")), &a, &b);   /* (XLA's flags change the executable) */
 	char key[40];
@@ -553,6 +555,7 @@ static sk_status pj_compile(void *state, const sk_program *p, const char *const 
 	if (*pl->prec && sk_precision_parse(pl->prec, &lp) != SK_OK) { sk_status st = failf(SK_E_VALUE, "pjrt: the precision is 'highest', 'high', 'medium' or 'default', not '%s'", pl->prec); free(pl); return st; }
 	pl->precv = NULL;
 	pl->mprec = lp ? (int32_t)lp : p->matmul_precision > 0 ? p->matmul_precision : SK_MATMUL_PRECISION_DEFAULT;
+	pl->det = p->deterministic > 0;
 	for (uint32_t i = 0; pl->nmesh && i < p->nsteps; i++) {   /* every split dimension divides evenly */
 		const int64_t *ax = hlo_shard_axes(&p->steps[i]);
 		for (int d = 0; ax && d < p->steps[i].ndim; d++) {
@@ -916,6 +919,8 @@ static bool fmha_ok(const sk_program *p, const sk_step *s, char *why, size_t why
 		if (xf && (strstr(xf, "deterministic_ops=true") || strstr(xf, "nondeterministic_ops=true")))
 			NOF("XLA_FLAGS asks for deterministic ops: the decomposition");
 	}
+	if (p->deterministic > 0) NOF("deterministic (the policy): the decomposition (XLA 0.12's cuDNN attention backward fails under its deterministic flags)");
+	if (!p->fused_kernels) NOF("fused kernels off (priority 'accurate'): the decomposition");
 	if (q->dtype != SK_FLOAT16 && q->dtype != SK_BFLOAT16) NOF("XLA compiles the decomposition (cuDNN's fused attention takes Float16 and BFloat16 only)");
 	if (k->dtype != q->dtype || v->dtype != q->dtype) NOF("attention of mixed dtypes: the decomposition");
 	if (s->noperands != (s->op == SKOP_ATTENTION ? 3u : 4u)) NOF("attention with a mask operand: the decomposition (cuDNN takes the causal mask only)");

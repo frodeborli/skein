@@ -243,12 +243,14 @@ ZEND_FUNCTION(Skein_set_matmul_precision)
 {
 	zend_string *prec = NULL;
 	sk_precision pr = SK_PRECISION_DEFAULT;
-	char kv[64];
+	zval v;
 
 	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_STR_OR_NULL(prec) ZEND_PARSE_PARAMETERS_END();
 	if (prec && sk_precision_parse(ZSTR_VAL(prec), &pr) != SK_OK) { zend_argument_value_error(1, "must be 'medium', 'high', 'highest', 'default' or null"); RETURN_THROWS(); }
-	snprintf(kv, sizeof kv, "matmul_precision=%s", pr ? sk_precision_name(pr) : "");
-	sk_context_set_option(ps_ctx(), kv);
+	if (pr) ZVAL_STRING(&v, sk_precision_name(pr)); else ZVAL_NULL(&v);   /* (the default Context with this matmul precision) */
+	bool ok = ps_context_default_set("matmul_precision", &v);
+	zval_ptr_dtor(&v);
+	if (!ok) RETURN_THROWS();
 }
 
 FN_BINARY(floor_divide, PS_OP_FloorDivide) FN_BINARY(remainder, PS_OP_Remainder)

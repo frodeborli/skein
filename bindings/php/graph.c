@@ -16,6 +16,8 @@ typedef struct {
 	zend_string *backend;
 	HashTable *options;                  /* withBackend() */
 	sk_graph *g;                         /* with the backend and dimensions applied */
+	zval waiter;                         /* withContext(): its context's waiter (UNDEF: none) */
+	HashTable *derived;                  /* compute(..., context: $c): the graph under that context, by the context's settings (sk_graph pointers) */
 	zend_object std;
 } ps_graph;
 
@@ -30,6 +32,7 @@ static zend_object *graph_create(zend_class_entry *ce)
 	zend_hash_init(&g->outs, 4, NULL, ZVAL_PTR_DTOR, 0);
 	zend_hash_init(&g->ins, 4, NULL, ZVAL_PTR_DTOR, 0);
 	zend_hash_init(&g->dims, 2, NULL, ZVAL_PTR_DTOR, 0);
+	ZVAL_UNDEF(&g->waiter);
 	return &g->std;
 }
 
@@ -43,6 +46,8 @@ static void graph_free(zend_object *o)
 	if (g->backend) zend_string_release(g->backend);
 	if (g->options) zend_array_release(g->options);
 	if (g->g) sk_graph_release(g->g);
+	zval_ptr_dtor(&g->waiter);
+	if (g->derived) { zend_hash_destroy(g->derived); FREE_HASHTABLE(g->derived); }
 	zend_object_std_dtor(o);
 }
 
@@ -352,20 +357,32 @@ out:
 	if (dstp) efree(dstp);
 }
 
-void ps_compute_expr(zend_object *self, HashTable *bindings, zend_object *into, zval *return_value)
+void ps_compute_expr_ctx(zend_object *self, HashTable *bindings, zend_object *into, zval *return_value, zend_object *cobj)
 {
 	ps_expr *x = ps_expr_from(self);
 	const char *names[1] = { "result" };
 	zval val, unused;
+	sk_graph *sg;
 
 	if (!x->g) {
 		sk_named_expr out = { "result", x->e };
 		if (sk_graph_create(ps_ctx(), &out, 1, NULL, 0, &x->g) != SK_OK) { ps_throw(); return; }
 	}
+	if (cobj) { if (!(sg = ps_context_apply(x->g, ps_context_settings(cobj)))) return; }
+	else { sg = x->g; sk_graph_retain(sg); }
+	zval *w = cobj ? zend_hash_str_find(ps_context_settings(cobj), "waiter", 6) : NULL, *prev = PSG(call_waiter);
+	PSG(call_waiter) = w;
 	ZVAL_OBJ(&val, self);
 	ZVAL_UNDEF(&unused);
-	run_graph(x->g, NULL, bindings, names, &val, 1, into ? &into : NULL, true, return_value ? return_value : &unused);
+	run_graph(sg, NULL, bindings, names, &val, 1, into ? &into : NULL, true, return_value ? return_value : &unused);
+	PSG(call_waiter) = prev;
+	sk_graph_release(sg);
 	if (!return_value) zval_ptr_dtor(&unused);
+}
+
+void ps_compute_expr(zend_object *self, HashTable *bindings, zend_object *into, zval *return_value)
+{
+	ps_compute_expr_ctx(self, bindings, into, return_value, NULL);
 }
 
 sk_expr *ps_expr_with_inputs(sk_expr *e, HashTable *bindings)
@@ -489,6 +506,29 @@ static zval *find_output(ps_graph *g, zend_string *name)
 	return zend_symtable_find(&g->outs, name);
 }
 
+static void derived_dtor(zval *z) { sk_graph_release((sk_graph *)Z_PTR_P(z)); }
+
+/* the libskein graph that runs under context `c` (NULL: the graph's own), retained; the waiter of the run in *waiter; NULL after a thrown error */
+static sk_graph *graph_under(ps_graph *g, zend_object *c, zval **waiter)
+{
+	*waiter = Z_TYPE(g->waiter) != IS_UNDEF ? &g->waiter : NULL;
+	if (!c) { sk_graph_retain(g->g); return g->g; }
+	HashTable *s = ps_context_settings(c);
+	zval *w = zend_hash_str_find(s, "waiter", 6);
+	if (w) *waiter = w;
+	zend_string *k = ps_context_key(s);
+	if (!g->derived) { ALLOC_HASHTABLE(g->derived); zend_hash_init(g->derived, 2, NULL, derived_dtor, 0); }
+	zval *hit = zend_hash_find(g->derived, k);
+	if (hit) { zend_string_release(k); sk_graph_retain(Z_PTR_P(hit)); return Z_PTR_P(hit); }
+	sk_graph *d = ps_context_apply(g->g, s);
+	if (!d) { zend_string_release(k); return NULL; }
+	if (zend_hash_num_elements(g->derived) >= 16) zend_hash_clean(g->derived);
+	sk_graph_retain(d);
+	zend_hash_add_ptr(g->derived, k, d);
+	zend_string_release(k);
+	return d;
+}
+
 PHP_METHOD(Skein_Graph, compute)
 {
 	ps_graph *g = graph_from(Z_OBJ_P(ZEND_THIS));
@@ -501,11 +541,23 @@ PHP_METHOD(Skein_Graph, compute)
 	zend_string *k;
 	zend_ulong h;
 
+	HashTable *named = NULL;
+	zend_object *cobj = NULL;
 	ZEND_PARSE_PARAMETERS_START(1, -1)
 		Z_PARAM_ARRAY_HT(bindings)
-		Z_PARAM_VARIADIC('*', names, nnames)
+		Z_PARAM_VARIADIC_WITH_NAMED(names, nnames, named)
 	ZEND_PARSE_PARAMETERS_END();
 	if (!graph_of(ZEND_THIS)) RETURN_THROWS();
+	if (named) {   /* compute($inputs, ...$names, context: $c) */
+		zend_string *nk;
+		zval *nv;
+		ZEND_HASH_FOREACH_STR_KEY_VAL(named, nk, nv) {
+			if (!nk || !zend_string_equals_literal(nk, "context")) { zend_argument_error(NULL, 2, "the only named argument is context"); RETURN_THROWS(); }
+			if (Z_TYPE_P(nv) == IS_NULL) continue;
+			if (Z_TYPE_P(nv) != IS_OBJECT || Z_OBJCE_P(nv) != ps_ce_context) { zend_type_error("compute(): context must be a Skein\\Context"); RETURN_THROWS(); }
+			cobj = Z_OBJ_P(nv);
+		} ZEND_HASH_FOREACH_END();
+	}
 	nreq = nnames ? (uint32_t)nnames : zend_hash_num_elements(&g->outs);
 	req = ecalloc(nreq ? nreq : 1, sizeof(char *));
 	reqs = ecalloc(nreq ? nreq : 1, sizeof(zend_string *));
@@ -527,7 +579,16 @@ PHP_METHOD(Skein_Graph, compute)
 			i++;
 		} ZEND_HASH_FOREACH_END();
 	}
-	run_graph(g->g, g->options, bindings, req, values, nreq, NULL, false, return_value);
+	{
+		zval *w;
+		sk_graph *sg = graph_under(g, cobj, &w);
+		if (!sg) goto out;
+		zval *prev = PSG(call_waiter);
+		PSG(call_waiter) = w;
+		run_graph(sg, g->options, bindings, req, values, nreq, NULL, false, return_value);
+		PSG(call_waiter) = prev;
+		sk_graph_release(sg);
+	}
 out:
 	for (uint32_t q = 0; q < i; q++) zend_string_release(reqs[q]);
 	efree(req); efree(reqs); efree(values);
@@ -545,9 +606,12 @@ PHP_METHOD(Skein_Graph, computeInto)
 	zend_string *key;
 	zend_ulong h;
 
-	ZEND_PARSE_PARAMETERS_START(2, 2)
+	zend_object *cobj = NULL;
+	ZEND_PARSE_PARAMETERS_START(2, 3)
 		Z_PARAM_ARRAY_HT(outputs)
 		Z_PARAM_ARRAY_HT(bindings)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_OBJ_OF_CLASS_OR_NULL(cobj, ps_ce_context)
 	ZEND_PARSE_PARAMETERS_END();
 	if (!graph_of(ZEND_THIS)) RETURN_THROWS();
 	nreq = zend_hash_num_elements(outputs);
@@ -570,7 +634,16 @@ PHP_METHOD(Skein_Graph, computeInto)
 		i++;
 	} ZEND_HASH_FOREACH_END();
 	ZVAL_UNDEF(&unused);
-	run_graph(g->g, g->options, bindings, req, values, nreq, into, false, &unused);
+	{
+		zval *w;
+		sk_graph *sg = graph_under(g, cobj, &w);
+		if (!sg) goto out;
+		zval *prev = PSG(call_waiter);
+		PSG(call_waiter) = w;
+		run_graph(sg, g->options, bindings, req, values, nreq, into, false, &unused);
+		PSG(call_waiter) = prev;
+		sk_graph_release(sg);
+	}
 	zval_ptr_dtor(&unused);
 out:
 	for (uint32_t q = 0; q < i; q++) zend_string_release(reqs[q]);
@@ -589,6 +662,7 @@ static zend_object *graph_derive(ps_graph *src, sk_graph *sg, bool same_outputs)
 	zend_hash_copy(&n->dims, &src->dims, zval_add_ref);
 	if (src->backend) n->backend = zend_string_copy(src->backend);
 	if (src->options) n->options = zend_array_dup(src->options);
+	if (Z_TYPE(src->waiter) != IS_UNDEF) ZVAL_COPY(&n->waiter, &src->waiter);
 	n->g = sg;
 	graph_fill_inputs(n);
 	return Z_OBJ(obj);
@@ -841,9 +915,15 @@ PHP_METHOD(Skein_Graph, stats)
 	ps_graph *g = graph_from(Z_OBJ_P(ZEND_THIS));
 	char *json = NULL;
 
-	ZEND_PARSE_PARAMETERS_NONE();
+	zend_object *cobj = NULL;
+	zval *w;
+	ZEND_PARSE_PARAMETERS_START(0, 1) Z_PARAM_OPTIONAL Z_PARAM_OBJ_OF_CLASS_OR_NULL(cobj, ps_ce_context) ZEND_PARSE_PARAMETERS_END();
 	if (!graph_of(ZEND_THIS)) RETURN_THROWS();
-	if (sk_graph_stats(g->g, &json) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	sk_graph *sg = graph_under(g, cobj, &w);
+	if (!sg) RETURN_THROWS();
+	sk_status st = sk_graph_stats(sg, &json);
+	sk_graph_release(sg);
+	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
 	php_json_decode_ex(return_value, json, strlen(json), PHP_JSON_OBJECT_AS_ARRAY, 64);
 	sk_free_string(json);
 }
@@ -874,6 +954,25 @@ PHP_METHOD(Skein_Graph, withBackend)
 	graph_from(r)->backend = zend_string_copy(name);
 	if (graph_from(r)->options) zend_array_release(graph_from(r)->options);
 	graph_from(r)->options = options && zend_hash_num_elements(options) ? zend_array_dup(options) : NULL;
+	RETURN_OBJ(r);
+}
+
+/* the graph under a context (its backend, options, devices, placement and policy; its waiter for this graph's runs) */
+PHP_METHOD(Skein_Graph, withContext)
+{
+	ps_graph *g = graph_from(Z_OBJ_P(ZEND_THIS));
+	zend_object *c;
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_OBJ_OF_CLASS(c, ps_ce_context) ZEND_PARSE_PARAMETERS_END();
+	if (!graph_of(ZEND_THIS)) RETURN_THROWS();
+	HashTable *s = ps_context_settings(c);
+	sk_graph *ng = ps_context_apply(g->g, s);
+	if (!ng) RETURN_THROWS();
+	zend_object *r = graph_derive(g, ng, true);
+	zval *be = zend_hash_str_find(s, "backend", 7), *opts = zend_hash_str_find(s, "options", 7), *w = zend_hash_str_find(s, "waiter", 6);
+	if (be) { if (graph_from(r)->backend) zend_string_release(graph_from(r)->backend); graph_from(r)->backend = zend_string_copy(Z_STR_P(be)); }
+	if (opts) { if (graph_from(r)->options) zend_array_release(graph_from(r)->options); graph_from(r)->options = zend_array_dup(Z_ARRVAL_P(opts)); }
+	zval_ptr_dtor(&graph_from(r)->waiter);
+	if (w) ZVAL_COPY(&graph_from(r)->waiter, w); else if (Z_TYPE(g->waiter) != IS_UNDEF) ZVAL_COPY(&graph_from(r)->waiter, &g->waiter);
 	RETURN_OBJ(r);
 }
 

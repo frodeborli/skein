@@ -23,7 +23,9 @@ PHP_FUNCTION(Skein_set_waiter)
 /* the waiter, or NULL when there is none or one is running already (a compute() inside a waiter stays synchronous) */
 zval *ps_waiter(void)
 {
-	if (Z_TYPE(PSG(waiter)) == IS_UNDEF || PSG(in_waiter)) return NULL;
+	if (PSG(in_waiter)) return NULL;
+	if (PSG(call_waiter)) return PSG(call_waiter);
+	if (Z_TYPE(PSG(waiter)) == IS_UNDEF) return NULL;
 	return &PSG(waiter);
 }
 
