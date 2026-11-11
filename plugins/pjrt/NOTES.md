@@ -209,6 +209,124 @@ NCCL comes with the CUDA plugin's wheel), tensor-parallel layers (Megatron MLP a
 the device memory per GPU, and whether results should stay on the devices sharded (now every result comes back to the host: a training loop
 would want its parameters and moments to stay split on the devices, which needs a tensor of several device buffers).
 
+## Round 23: compile time
+
+Measured on the RTX 3090 (driver 570, CUDA 12.8), jax-cuda12-pjrt 0.12.0.1. "Cold": no executable in the disk cache (the option `cache`
+off) and an empty autotune cache; "warm": the executable from the disk cache. tokens/s from step 10 on; peak: the device's peak memory (PJRT).
+
+**The plain executable compiled at its first use.** A plan whose runs all donate (AdamW::step(): computeInto) compiled the plain executable
+for nothing; it is now compiled when a run needs it. The BF16 LoRA's peak: 3478 -> 3205 MiB (round 21: 3580).
+
+**Repeated layers as one loop: scan.** A named operation (`sk_scan`, `Skein\scan_loop()`, skein-std `Skein\scan()`): the body is one
+iteration's expressions over its own Inputs (carries, a row of each stacked tensor, the values read from outside, hoisted out as operands). Its
+meaning is its unrolling (the decomposition: every other backend runs that); this backend claims it and emits one `stablehlo.while` (counter,
+carries, the stacked operands, the invariants, the stacked results; rows by `dynamic_slice`, results by `dynamic_update_slice`). grad() of it is a
+reverse scan: when the scan is made, the gradient of its body with respect to every input is built once; the values of the iteration that
+gradient reads and that depend on the carries are kept per iteration (extra stacked results, JAX's residuals), what depends only on the rows
+(a weight cast to BFloat16, a transposed weight) is computed again in the backward body. The body's program comes to the backend in
+`sk_step.body` (its named operations decomposed where the backend does not claim them, its scalars fixed values, small tensors of its
+decompositions as `dense<"0x...">` constants). `CausalLM::$scanLayers` makes Llama's forward() a scan over the layers' weights stacked
+([layers, ...]): `Weights::stacked()` copies them once into the cache directory and maps them (the device holds the stacked copy instead of the
+layers': no extra device memory; the first build of a stack takes 40 s for the 1B in BFloat16, 56 s in Float32, later builds map it),
+`Parameters::stacked()` makes one trainable parameter per kind of weight, `Lora(stack: true)` one adapter per kind.
+
+The trained weights stacked are a win of their own: `Parameters` now stacks the layers' weights for unrolled layers too (each layer reads its
+row): AdamW updates 11 tensors instead of 273 (SmolLM2), which is most of the full fine-tune's gain below. LoRA's adapters stay one Input per
+layer when the layers are unrolled (the gradients of the rows of a stacked tensor add up as tensors of its whole shape: the 1B's compile took
+twice as long), stacked when they are a scan.
+
+| XLA compile, cold | round 22 | layers unrolled (now) | layers as a scan |
+|---|---|---|---|
+| LoRA 1B Float32 | 59.5 s | 56.3 s | 33.9 s |
+| LoRA 1B BFloat16 | 11.8 s | 11.7 s | 8.3 s |
+| SmolLM2 full fine-tune | 25.4 s | 15.5 s | 6.5 s |
+
+| tokens/s | round 22 | layers unrolled (now) | layers as a scan |
+|---|---|---|---|
+| LoRA 1B Float32 | 3096 | 3077 | 2750 (-11 %) |
+| LoRA 1B BFloat16 | 8975 | 8909 | 7329 (-18 %) |
+| SmolLM2 full fine-tune | 9324 | 21508 (+131 %) | 16631 |
+
+The StableHLO is 7-12 times smaller with the scan (the 1B LoRA's 0.97 MB -> 0.13 MB, SmolLM2's 2.0 MB -> 0.17 MB). The scan is slower to run here: XLA 0.12 puts a
+while loop into a CUDA graph only if its body has no loop-dependent dynamic-slice fusion, or with CUDA 12.9 drivers (child command nodes):
+"WhileThunk is not convertible to command buffers because its body contains loop-dependent DynamicSliceFusionV2Thunk", "child command nodes
+require CUDA 12.9+". So every kernel of every iteration is launched by the host (the run's launch takes 20-23 ms against 2-3 ms unrolled, and
+the GPU waits for it). `--xla_gpu_enable_command_buffer=...,WHILE,DYNAMIC_SLICE_FUSION`, dynamic-slice fusion off, double buffering and
+XLA's loop unrolling did not change it. The scan is therefore off by default (`$scanLayers = false`): faster compiles, slower steps. With a
+driver of CUDA 12.9 or later it should be measured again (the Blackwell box).
+
+The losses agree with the unrolled ones (TrainTest: the tiny Llama, 4 steps, 1e-6; SmolLM2 200 steps: 3.8810 against 3.8860 at the end, the
+run-to-run range of round 22; against PyTorch, max |loss difference| unrolled / scan: LoRA Float32 2.8e-4 / 2.8e-4, BFloat16 1.2e-2 / 1.2e-2,
+the full fine-tune 7.5e-3 / 5.7e-3, as before); the reference backend runs the unrolled decomposition exactly as the layers written out (scan.phpt). The scan's
+residual stacks cost SmolLM2's full fine-tune 127 MiB of peak memory.
+
+**No recompiles for hyperparameters.** adamw takes lr, beta1, beta2, eps and weight_decay as 0-d operands too (values of the run, not
+part of the plan; its scalar arithmetic in their dtype, Float64 as PyTorch's Python floats); `Skein\train\AdamW` feeds `adamw.lr`, ...
+with `adamw.step` from its (now writable) properties, so a schedule changes them between steps on the one compiled plan
+(TrainTest; pjrt/hyperparameters.phpt: three sets of values, one plan, one executable, the reference's values). There is no loss scale in
+Skein's training yet (BFloat16 needs none); when there is, it is an input the same way.
+
+**XLA's persistent autotune cache.** The compile options set `xla_gpu_per_fusion_autotune_cache_dir` to `<cache>/pjrt/autotune` (next to
+the executables; SKEIN_PJRT_AUTOTUNE_CACHE=0: none). A changed program (here: the loss's reduction 'mean' -> 'sum') compiled after another
+one autotuned:
+
+| XLA compile of the changed program | autotune cache empty | warm (from the first program) | warm, layers as a scan |
+|---|---|---|---|
+| LoRA 1B Float32 | 57.0 s | 10.8 s | 5.9 s |
+| LoRA 1B BFloat16 | 12.4 s | 7.4 s | 3.0 s |
+| SmolLM2 full fine-tune | 16.0 s | 9.7 s | 1.8 s |
+
+**A development compile mode:** the option `compile` => `'fast'` (default `'full'`): `xla_gpu_autotune_level` 0 and
+`xla_backend_optimization_level` 1. It compiles sooner and runs much slower (without autotuning XLA's GEMMs are poor: level 1 instead of 0
+keeps the speed but saves little):
+
+| cold, compile / tokens/s | full | fast | full, scan | fast, scan |
+|---|---|---|---|---|
+| LoRA 1B Float32 | 53.7 s / 3097 | 14.8 s / 438 | 42.4 s / 2768 | 9.8 s / 428 |
+| LoRA 1B BFloat16 | 12.1 s / 9083 | 8.0 s / 1051 | 8.0 s / 7393 | 3.7 s / 1019 |
+| SmolLM2 full fine-tune | 15.7 s / 20855 | 11.6 s / 7998 | 7.3 s / 16481 | 3.5 s / 7235 |
+
+For iterating on a model the better trade is the scan with a warm autotune cache (the table above: 2-6 s, the step 11-20 % slower); `'fast'`
+is for checking that a graph compiles and runs at all.
+
+**Against torch.compile** (the same runs: 60 steps of 512 tokens; PyTorch 2.11, TorchInductor; caches TORCHINDUCTOR_CACHE_DIR and
+TRITON_CACHE_DIR, emptied for "cold"; PyTorch's peak is torch.cuda.max_memory_allocated (reserved in parentheses), Skein's is the device's):
+
+| LoRA 1B Float32 | tokens/s | first step, cold | first step, warm | peak |
+|---|---|---|---|---|
+| PyTorch eager | 3025 | 0.6 s | | 7403 MiB (7450) |
+| torch.compile | 3175 | 74.9 s | 7.9 s | 6705 MiB (6730) |
+| torch.compile max-autotune | 3153 | 163.0 s | 14.2 s | 6689 MiB (7022) |
+| Skein on XLA | 3122 | 56.5 s | 3.9 s | 6616 MiB |
+| Skein on XLA, layers as a scan | 2772 | 34.8 s | 3.2 s | 6439 MiB |
+
+| LoRA 1B TF32 ('default' precision) | tokens/s | first step, cold | first step, warm | peak |
+|---|---|---|---|---|
+| PyTorch eager | 4276 | 0.7 s | | 7403 MiB (7450) |
+| torch.compile | 4533 | 45.7 s | 8.0 s | 6705 MiB (6730) |
+| torch.compile max-autotune | 4667 | 135.2 s | 28.6 s | 6689 MiB (7198) |
+| Skein on XLA | 4581 | 21.0 s | 3.7 s | 6616 MiB |
+| Skein on XLA, layers as a scan | 3872 | 16.0 s | 3.1 s | 6439 MiB |
+
+| LoRA 1B BFloat16 | tokens/s | first step, cold | first step, warm | peak |
+|---|---|---|---|---|
+| PyTorch eager | 5453 | 1.0 s | | 3984 MiB (4268) |
+| torch.compile | 9061 | 51.9 s | 7.8 s | 3776 MiB (4050) |
+| torch.compile max-autotune | 9135 | 131.7 s | 26.1 s | 3760 MiB (4024) |
+| Skein on XLA | 9020 | 13.4 s | 2.5 s | 3478 MiB |
+| Skein on XLA, layers as a scan | 7395 | 8.6 s | 1.8 s | 3495 MiB |
+
+| SmolLM2 full fine-tune, BF16 mixed | tokens/s | first step, cold | first step, warm | peak |
+|---|---|---|---|---|
+| PyTorch eager | 2966 | 0.8 s | | 3089 MiB (3284) |
+| torch.compile | 6462 | 87.6 s | 8.9 s | 2941 MiB (3178) |
+| torch.compile max-autotune | 15622 | 174.4 s | 28.1 s | 2666 MiB (3246) |
+| Skein on XLA | 20653 | 16.8 s | 1.6 s | 2340 MiB |
+| Skein on XLA, layers as a scan | 16729 | 7.3 s | 0.2 s | 2467 MiB |
+
+(torch.compile compiles the model's forward and, through AOTAutograd, its backward; the optimizer step stays eager. max-autotune adds
+CUDA graphs, which is most of its gain on the full fine-tune's many small kernels.)
+
 ## What PJRT gives that is not used yet
 
 - Results that stay on several devices (a sharded tensor of device buffers), replicas (`num_replicas`) besides partitions, meshes over several hosts.
