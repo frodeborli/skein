@@ -120,6 +120,8 @@ struct sk_graph {
 	std::string backend;
 	std::vector<std::string> options;
 	std::string opt_key;
+	std::vector<std::string> metadata;         /* sk_graph_with_metadata(): "key=value" (not part of plans: a description) */
+	std::vector<const char *> metadata_view;
 	std::vector<sk::DimBound> dims;
 	std::recursive_mutex mu;
 	std::map<std::vector<uint32_t>, std::unique_ptr<sk::Bound>> cache;

@@ -1309,6 +1309,7 @@ static sk_graph *graph_copy(const sk_graph *g, bool with_outputs)
 	n->options = g->options;
 	n->opt_key = g->opt_key;
 	n->dims = g->dims;
+	n->metadata = g->metadata;
 	return n;
 }
 
@@ -1390,10 +1391,40 @@ SK_API sk_status sk_graph_outputs(const sk_graph *g, const sk_named_expr **out, 
 
 SK_API sk_status sk_graph_metadata(const sk_graph *g, const char *const **kv, size_t *count)
 {
-	(void)g;
-	*kv = nullptr;
-	*count = 0;
+	sk_graph *m = const_cast<sk_graph *>(g);
+	m->metadata_view.clear();
+	for (const std::string &x : g->metadata) m->metadata_view.push_back(x.c_str());
+	*kv = m->metadata_view.data();
+	*count = m->metadata_view.size();
 	return SK_OK;
+}
+
+SK_API sk_status sk_graph_with_metadata(const sk_graph *g, const char *const *kv, size_t n, sk_graph **out)
+{
+	if (!g || !out || (n && !kv)) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_with_metadata(): NULL argument");
+	for (size_t i = 0; i < n; i++) if (!strchr(kv[i], '=')) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_with_metadata(): '%s' is not key=value", kv[i]);
+	sk_graph *ng = graph_copy(g, true);
+	for (size_t i = 0; i < n; i++) {   /* a key replaces the graph's own */
+		std::string k(kv[i], strchr(kv[i], '=') - kv[i] + 1);
+		for (size_t j = 0; j < ng->metadata.size();) { if (!ng->metadata[j].compare(0, k.size(), k)) ng->metadata.erase(ng->metadata.begin() + (long)j); else j++; }
+		ng->metadata.push_back(kv[i]);
+	}
+	ng->views();
+	*out = ng;
+	return SK_OK;
+}
+
+/* the graph's metadata as a JSON object of strings */
+static std::string metadata_json(const sk_graph *g)
+{
+	std::string s = "{";
+	for (size_t i = 0; i < g->metadata.size(); i++) {
+		const std::string &m = g->metadata[i];
+		size_t eq = m.find('=');
+		auto q = [](const std::string &t) { std::string r = "\""; for (char c : t) { if (c == '"' || c == '\\') r += '\\'; r += c; } return r + "\""; };
+		s += (i ? "," : "") + q(m.substr(0, eq)) + ":" + q(m.substr(eq + 1));
+	}
+	return s + "}";
 }
 
 SK_API sk_status sk_graph_with_inputs(const sk_graph *g, const sk_binding *bindings, size_t n, sk_graph **out)
@@ -1531,7 +1562,7 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 		for (size_t i = 0; i < e.first.size(); i++) outs += (i ? "," : "") + std::string("\"") + g->out_names[e.first[i]] + "\"";
 		walk(e.second.get(), outs + "]");
 	}
-	std::string s = "{\"plans\":[";
+	std::string s = "{\"metadata\":" + metadata_json(g) + ",\"plans\":[";
 	for (size_t i = 0; i < seen.size(); i++) {
 		Compiled *c = seen[i].second;
 		uint64_t runs = c->runs.load();
@@ -1582,6 +1613,7 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 	}
 	std::string json;
 	sk_status st = placement_json(c->plan, n ? ins.data() : nullptr, b->names, json);
+	if (st == SK_OK && !json.empty() && json[0] == '{') json = "{\"metadata\":" + metadata_json(g) + ",\"policy\":" + (c->policy.empty() ? "null" : c->policy) + "," + json.substr(1);   /* (what describes the plan: the model's numerics, the resolved policy) */
 	if (st != SK_OK) return st;
 	*json_out = strdup(json.c_str());
 	return SK_OK;

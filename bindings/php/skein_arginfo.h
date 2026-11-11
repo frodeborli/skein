@@ -412,6 +412,10 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Graph_computeInto, 0
 	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, context, Skein\\Context, 1, "null")
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Graph_withMetadata, 0, 1, Skein\\Graph, 0)
+	ZEND_ARG_TYPE_INFO(0, metadata, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Graph_withContext, 0, 1, Skein\\Graph, 0)
 	ZEND_ARG_OBJ_INFO(0, context, Skein\\Context, 0)
 ZEND_END_ARG_INFO()
@@ -557,6 +561,7 @@ ZEND_METHOD(Skein_Graph, withTaps);
 ZEND_METHOD(Skein_Graph, findNonFinite);
 ZEND_METHOD(Skein_Graph, withDimensions);
 ZEND_METHOD(Skein_Graph, withContext);
+ZEND_METHOD(Skein_Graph, withMetadata);
 ZEND_METHOD(Skein_Context, __construct);
 ZEND_METHOD(Skein_Context, withPriority);
 ZEND_METHOD(Skein_Context, withMatmulPrecision);
@@ -678,6 +683,7 @@ static const zend_function_entry class_Skein_Graph_methods[] = {
 	ZEND_ME(Skein_Graph, placement, arginfo_class_Skein_Graph_placement, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Graph, stats, arginfo_class_Skein_Graph_stats_ctx, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Graph, withContext, arginfo_class_Skein_Graph_withContext, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Graph, withMetadata, arginfo_class_Skein_Graph_withMetadata, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Graph, eager, arginfo_class_Skein_Graph_eager, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Graph, labels, arginfo_class_Skein_Graph_labels, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Graph, withTaps, arginfo_class_Skein_Graph_withTaps, ZEND_ACC_PUBLIC)

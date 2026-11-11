@@ -201,6 +201,8 @@ final class Graph
     public function stats(?Context $context = null): array {}
     /** this graph under a context: its backend, options, devices and placement (where it sets them), its policy, its waiter */
     public function withContext(Context $context): Graph {}
+    /** a copy with metadata (name => value strings): what describes it, e.g. a model's numerics; shown by stats() and placement(), not part of plans */
+    public function withMetadata(array $metadata): Graph {}
     /**
      * Debugging: every value computed in turn, one operation at a time, on $backend (default the reference: the definition), the outputs returned by
      * name; $each(?string $label, string $op, Tensor $value) sees each operation's value (true: stop). The same meaning as compute().

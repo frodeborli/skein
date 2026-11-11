@@ -86,13 +86,13 @@ class Gemma3 extends CausalLM
             $m = $this->linear(gelu($this->linear($n, $p . 'mlp.gate_proj'), true) * $this->linear($n, $p . 'mlp.up_proj'), $p . 'mlp.down_proj');
             $x = $this->label($x + $this->label($norm($m, $p . 'post_feedforward_layernorm.weight'), $l, 'mlp'), $l, 'out');
         }
-        if (!$head) return new Graph($out);
+        if (!$head) return $this->describe(new Graph($out));
         $x = \Skein\tap($norm($x, 'norm.weight'), 'norm');
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
         $headW = $this->weights->converted($headName, $this->dtype);
         $logits = \Skein\tap(cast(reshape(\Skein\matmul($this->act($x, $headName), permute_dims($headW, [1, 0])), [$t, $this->vocabSize()]), DType::Float32), 'logits');
         $extra = [];
         if ($sampleK > 0) [$extra['top.values'], $extra['top.indices']] = topk($logits, $sampleK, -1);
-        return new Graph(['logits' => $logits, 'next' => argmax($logits, -1)] + $extra + $out);
+        return $this->describe(new Graph(['logits' => $logits, 'next' => argmax($logits, -1)] + $extra + $out));
     }
 }

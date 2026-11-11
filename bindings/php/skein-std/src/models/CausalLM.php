@@ -114,6 +114,13 @@ abstract class CausalLM
         return str_starts_with($device, 'ggml-cuda') || str_starts_with($device, 'ggml-cpu') ? 'llama.cpp' : 'exact';
     }
 
+    /** a graph of this model with what describes it as metadata (Graph::stats(), placement()): the model type, the dtype, the resolved numerics */
+    protected function describe(Graph $g): Graph
+    {
+        return $g->withMetadata(['model_type' => (string)($this->config['model_type'] ?? static::class), 'dtype' => $this->dtype->name,
+            'numerics' => $this->numerics === 'auto' ? $this->resolvedNumerics() : $this->numerics]);
+    }
+
     /** this model with its numerics set (a copy: the weights are shared) */
     public function withNumerics(string $numerics): static
     {

@@ -143,6 +143,8 @@ void ps_context_policy(HashTable *s, char ***out, size_t *n);
 sk_graph *ps_context_apply(sk_graph *g, HashTable *s);
 zend_string *ps_context_key(HashTable *s);
 zend_object *ps_context_default(void);
+bool ps_context_has_spec(HashTable *s);
+HashTable *ps_context_default_spec(void);
 void ps_context_set_default(zend_object *c);
 bool ps_context_default_set(const char *key, zval *v);
 /* waits for a job with the waiter ($waiter($stream)); false with an exception pending */

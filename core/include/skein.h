@@ -479,6 +479,9 @@ SK_API void sk_graph_release(sk_graph *g);
 SK_API sk_status sk_graph_inputs(const sk_graph *g, const sk_named_expr **out, size_t *count);    /* borrowed */
 SK_API sk_status sk_graph_outputs(const sk_graph *g, const sk_named_expr **out, size_t *count);   /* borrowed */
 SK_API sk_status sk_graph_metadata(const sk_graph *g, const char *const **kv, size_t *count);      /* "key=value" */
+/* A copy with metadata ("key=value", replacing keys it has): a description of the graph (a model's numerics ...), not part of its plans; shown by
+ * sk_graph_stats() and sk_graph_placement() ("metadata") */
+SK_API sk_status sk_graph_with_metadata(const sk_graph *g, const char *const *kv, size_t n, sk_graph **out);
 
 /* A model used as a function inside another graph: like with_inputs, but keeps a call boundary (the unit of
  * residency, result caching and explanations). */

@@ -58,7 +58,8 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
 Settings live in one immutable `Skein\Context` (`with*()` returns a copy): `priority`, `matmulPrecision`, `deterministic`, `fusedKernels`,
 `requireKernels`, `backend` and its `options`, `devices`, `placement`, and the async `waiter`. Nothing is ambient: a graph carries its context
 (`$graph->withContext($ctx)`; `Generator(..., context: $ctx)`, `Optimizer::$context`), a run may pass one (`$graph->compute($in, context: $ctx)`),
-and `Context::setDefault($ctx)` sets the fallback. A product's own setting wins over the run's context, then the graph's, then the default.
+and `Context::setDefault($ctx)` sets the fallback: all of its settings, including backend, devices, placement and options for graphs without a
+backend of their own. A product's own setting wins over the run's context, then the graph's, then the default.
 ```php
 $fast = new Skein\Context(priority: 'fastest');          // the default
 $exact = new Skein\Context(priority: 'accurate');        // 'highest' products, no fused kernels, deterministic
@@ -68,7 +69,8 @@ $g->stats($exact)['plans'][0]['policy'];                 // the resolved setting
 `priority` is `'fastest'` (default), `'balanced'` or `'accurate'`: a soft choice among defined meanings, resolved per backend and device, which may
 change in later versions as faster methods appear. Today it means: Float32 matmul precision `'medium'` / `'high'` / `'highest'`; fused kernels
 with a tolerance contract (cuDNN's, ggml's and ONNX Runtime's fused attention) under fastest and balanced; determinism only under accurate; a GGUF
-model's numerics, when not given, llama.cpp's on ggml-cuda/cpu under fastest and exact otherwise. Because 'fastest' may change, the resolved settings
+model's numerics, when not given, llama.cpp's on ggml-cuda/cpu under fastest and exact otherwise (the resolved numerics are in `stats()` and
+`placement()`, `"metadata"`). Because 'fastest' may change, the resolved settings
 are recorded (`stats()`, a `Checkpoint` given the training graph) and `Context::fromResolved($policy)` pins them exactly (`$checkpoint->context()`).
 
 **Matmul precision**
@@ -77,6 +79,8 @@ training runs within PyTorch's own bfloat16-autocast deviation). `'high'` is TF3
 (`matmul($a, $b, 'highest')`), per graph or run (a context's `matmulPrecision`, or the option `matmul_precision`), or as the default
 (`Skein\set_matmul_precision('highest')` changes the default context). Each level has its tolerance in `op_schema('matmul')`, and a backend runs a
 product only at a level it meets: ggml's GPUs decline `'highest'`, ggml-cpu and the reference are always Float32. Other dtypes are not affected.
+A model whose inputs carry a large offset (features of 100 + N(0, 1): BFloat16 keeps 8 bits of the 100) trains as badly at `'medium'` as under
+bfloat16 autocast; such a model wants `'highest'`, or the priority `'accurate'`.
 
 ### Primitives
 

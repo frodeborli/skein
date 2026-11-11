@@ -156,6 +156,22 @@ zend_string *ps_context_key(HashTable *s)
 
 static zval default_ctx;   /* (per process; reset at the end of a request) */
 
+/* where a graph runs (backend, options, devices, placement) is set in s */
+bool ps_context_has_spec(HashTable *s)
+{
+	return s && (zend_hash_str_exists(s, "backend", 7) || zend_hash_str_exists(s, "options", 7) || zend_hash_str_exists(s, "devices", 7) || zend_hash_str_exists(s, "placement", 9));
+}
+
+/* the default context's backend, options, devices and placement (a new array; NULL: none set): what a graph without a backend of its own runs on */
+HashTable *ps_context_default_spec(void)
+{
+	if (Z_TYPE(default_ctx) != IS_OBJECT || !ps_context_has_spec(&ctx_from(Z_OBJ(default_ctx))->s)) return NULL;
+	HashTable *r = zend_new_array(4);
+	static const char *const k[] = { "backend", "options", "devices", "placement" };
+	for (int i = 0; i < 4; i++) { zval *v = zend_hash_str_find(&ctx_from(Z_OBJ(default_ctx))->s, k[i], strlen(k[i])); if (v) { Z_TRY_ADDREF_P(v); zend_hash_str_update(r, k[i], strlen(k[i]), v); } }
+	return r;
+}
+
 zend_object *ps_context_default(void) { return Z_TYPE(default_ctx) == IS_OBJECT ? Z_OBJ(default_ctx) : NULL; }
 
 static void apply_default(HashTable *s)

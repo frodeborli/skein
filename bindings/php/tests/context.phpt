@@ -39,6 +39,15 @@ echo 'fromResolved: ', json_encode($pinned->toArray()), "\n";
 $g->compute($in, context: $pinned);
 echo 'pinned run: ', $pol($g, $pinned), "\n";
 echo json_encode($g->compute($in, context: $a)[0]->toArray()), "\n";
+/* the default context's backend and options apply to a graph without a backend of its own; a graph's own wins */
+$plain = new Graph(['y' => Skein\matmul($x, $x)]);
+Context::setDefault(new Context(backend: 'reference'));
+$plain->compute($in);
+echo 'default backend: ', json_encode(array_column($plain->stats()['plans'], 'backend')), "\n";
+Context::setDefault(null);
+$m = $g->withMetadata(['numerics' => 'exact', 'model' => 'tiny']);
+$m->compute($in);
+echo 'metadata: ', json_encode($m->stats()['metadata']), "\n";
 ?>
 --EXPECT--
 {"priority":"accurate"} {"priority":"accurate","matmul_precision":"medium"}
@@ -53,3 +62,5 @@ graph over the default: [{"priority":"accurate","matmul_precision":"highest","de
 fromResolved: {"priority":"accurate","matmul_precision":"highest","deterministic":true,"fused_kernels":false}
 pinned run: [{"priority":"accurate","matmul_precision":"highest","deterministic":true,"fused_kernels":false}]
 [[7,10],[15,22]]
+default backend: ["reference"]
+metadata: {"numerics":"exact","model":"tiny"}

@@ -275,7 +275,7 @@ final class Qwen3_5 extends CausalLM
                 $h = $mtp($dj, $h, $position + $m + $j, 1);
             }
         }
-        return new Graph(['p' => $p, 'm' => $m, 'pm' => concat([$p, $m], 0), 'next.tokens' => concat([take($p, $m, 0), ...$drafts], 0), 'next.position' => $position + $m + 1] + $out);
+        return $this->describe(new Graph(['p' => $p, 'm' => $m, 'pm' => concat([$p, $m], 0), 'next.tokens' => concat([take($p, $m, 0), ...$drafts], 0), 'next.position' => $position + $m + 1] + $out));
     }
 
     public function step(int $maxLen, bool $embedInGraph = true, int $sampleK = 0): Graph
@@ -330,7 +330,7 @@ final class Qwen3_5 extends CausalLM
             $pending = $this->label($this->mlp($this->label($n, $l, 'mlp_norm'), "layers.$l.mlp."), $l, 'mlp');
         }
         if (!$head) {
-            return new Graph($out);
+            return $this->describe(new Graph($out));
         }
         [$x] = $this->addNorm($x, $pending, 'norm.weight');
         $x = \Skein\tap($x, 'norm');
@@ -340,6 +340,6 @@ final class Qwen3_5 extends CausalLM
         if ($sampleK > 0) {
             [$extra['top.values'], $extra['top.indices']] = topk($logits, $sampleK, -1);
         }
-        return new Graph(['logits' => $logits, 'next' => argmax($logits, -1)] + $extra + $out);
+        return $this->describe(new Graph(['logits' => $logits, 'next' => argmax($logits, -1)] + $extra + $out));
     }
 }

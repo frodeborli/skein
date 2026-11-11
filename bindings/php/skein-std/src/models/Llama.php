@@ -168,7 +168,7 @@ class Llama extends CausalLM
             for ($l = 0; $l < $this->layers(); $l++) $x = $layer($x, "layers.$l.", $l);
         }
         if (!$head) {
-            return new Graph($out);
+            return $this->describe(new Graph($out));
         }
         $x = \Skein\tap(rms_norm($x, $this->w('norm.weight'), $eps, castBeforeScale: true), 'norm');
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
@@ -182,6 +182,6 @@ class Llama extends CausalLM
             [$extra['top.values'], $extra['top.indices']] = topk($logits, $sampleK, -1);
         }
         $logits = \Skein\tap($logits, 'logits');
-        return new Graph(['logits' => $logits, 'next' => argmax($logits, -1)] + $extra + $out);
+        return $this->describe(new Graph(['logits' => $logits, 'next' => argmax($logits, -1)] + $extra + $out));
     }
 }
