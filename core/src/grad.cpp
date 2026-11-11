@@ -336,6 +336,12 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 	for (auto &sd : seeds) acc(sd.first, sd.second);
 	std::unordered_map<const sk_expr *, std::vector<Ref>> parts;   /* a named operation of several results: the gradient of each */
 	std::set<const sk_expr *> asked(wrt.begin(), wrt.end());
+	std::unordered_set<const sk_expr *> reach;   /* the values that depend on one of wrt (a scan computes the gradients of those operands only) */
+	for (sk_expr *e : order) {
+		if (asked.count(e)) { reach.insert(e); continue; }
+		if (stop.count(e)) continue;
+		for (uint32_t k = 0; k < e->n; k++) if (reach.count(e->in[k])) { reach.insert(e); break; }
+	}
 	std::vector<Ref> share;
 	for (size_t i = order.size(); i-- > 0;) {
 		sk_expr *x = order[i];
@@ -344,7 +350,7 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 			auto it = grads.find(x);
 			if (it == grads.end()) continue;
 			auto &pv = parts[x->in[0]];
-			pv.resize(named_noutputs(x->in[0]->op));
+			pv.resize(x->in[0]->ext->outputs.size());
 			size_t k = (size_t)x->iv[0];
 			pv[k] = pv[k].p ? b.add(pv[k], it->second) : it->second;
 			if (!asked.count(x)) grads.erase(x);
@@ -387,6 +393,16 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 					continue;
 				}
 			}
+			if (x->op == SKOP_SCAN) {   /* a reverse scan (scan.cpp) */
+				std::vector<sk_expr *> g(x->ext->outputs.size(), nullptr), sh;
+				std::vector<bool> nd(x->n, false);
+				for (size_t k = 0; k < gk.size() && k < g.size(); k++) g[k] = gk[k].p;
+				for (uint32_t k = 0; k < x->n; k++) nd[k] = reach.count(x->in[k]) && is_diff(x->in[k]->t.dtype);
+				clear_error();
+				if (!scan_vjp(b.ctx, x, g, nd, sh)) raise_last();
+				share.assign(x->n, Ref());
+				for (uint32_t k = 0; k < x->n && k < sh.size(); k++) if (sh[k]) share[k] = Ref(sh[k]);
+			} else {
 			std::vector<sk_expr *> ops(x->in, x->in + x->n), outs;
 			clear_error();
 			if (!decompose_named(b.ctx, x, ops, outs)) raise_last();
@@ -396,6 +412,7 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 			for (size_t k = 0; k < gk.size() && k < owned.size(); k++) if (gk[k].p && is_diff(owned[k].p->t.dtype)) sd.push_back({ owned[k].p, gk[k] });
 			std::set<const sk_expr *> st2(ops.begin(), ops.end());
 			share = backprop(b, sd, ops, st2, depth + 1);
+			}
 		} else {
 			auto it = grads.find(x);
 			if (it == grads.end()) continue;
@@ -404,7 +421,7 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 		for (uint32_t k = 0; k < x->n && k < share.size(); k++) {
 			if (!share[k].p) continue;
 			bool dup = false;   /* (an operand given twice to a named operation: its gradient once, from the inner pass) */
-			if (SKOP_IS_NAMED(x->op)) for (uint32_t j = 0; j < k; j++) if (x->in[j] == x->in[k]) dup = true;
+			if (SKOP_IS_NAMED(x->op) && x->op != SKOP_SCAN) for (uint32_t j = 0; j < k; j++) if (x->in[j] == x->in[k]) dup = true;
 			if (!dup) acc(x->in[k], share[k]);
 		}
 		if (!asked.count(x)) grads.erase(x);
@@ -415,6 +432,23 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 }
 
 }   // namespace
+
+bool grad_seeds(sk_context *ctx, const std::vector<std::pair<sk_expr *, sk_expr *>> &seeds, const std::vector<sk_expr *> &wrt, std::vector<sk_expr *> &out)
+{
+	out.assign(wrt.size(), nullptr);
+	try {
+		G b(ctx);
+		std::vector<std::pair<sk_expr *, Ref>> sd;
+		for (auto &s : seeds) sd.push_back({ s.first, Ref::borrow(s.second) });
+		std::vector<Ref> r = backprop(b, sd, wrt, {});
+		for (size_t i = 0; i < wrt.size(); i++) { out[i] = r[i].p; r[i].p = nullptr; }
+		return true;
+	} catch (const Fail &f) {
+		for (sk_expr *&e : out) if (e) { release(e); e = nullptr; }
+		fail(f.st, "%s", f.msg.c_str());
+		return false;
+	}
+}
 
 }   // namespace sk
 

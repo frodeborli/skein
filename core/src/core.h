@@ -79,7 +79,9 @@ struct AttrList {
 typedef sk_status (*sk_decompose_fn)(void *user_data, sk_context *ctx, const sk_expr *const *operands, size_t noperands,
                                      const sk_attr *attrs, size_t nattrs, sk_expr **outputs, size_t noutputs);
 
+struct ScanDef;   /* scan.cpp */
 struct Ext {
+	std::shared_ptr<ScanDef> scan;   /* a scan node: its body */
 	std::string name, key;
 	AttrList attrs;
 	std::vector<Type> outputs;
@@ -158,7 +160,15 @@ int scalar_info(const Operand &o, int64_t *i, double *d);   /* 0 if a tensor */
 /* ---- the named operations (ops.cpp) ---- */
 const char *named_name(int op);
 uint32_t named_noutputs(int op);
-sk_expr *named_node(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, const sk_attr *attrs, size_t nattrs);   /* ops borrowed; NULL after fail() */
+sk_expr *named_node(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, const sk_attr *attrs, size_t nattrs, const sk_expr *like = nullptr);   /* ops borrowed; NULL after fail();
+	like: the node rebuilt (a scan takes its body from it) */
+/* ---- scan (scan.cpp) ---- */
+bool scan_unroll(sk_context *ctx, const sk_expr *x, const std::vector<sk_expr *> &ops, std::vector<sk_expr *> &outs);   /* its decomposition */
+bool scan_retype(const sk_expr *like, sk_expr *const *ops, uint32_t n, std::vector<Type> &outs);   /* the operands fit like's body: its result types */
+/* the gradients of a scan's operands (share, per operand; need: which ones are wanted) given those of its results (gk) */
+bool scan_vjp(sk_context *ctx, sk_expr *x, const std::vector<sk_expr *> &gk, const std::vector<bool> &need, std::vector<sk_expr *> &share);
+/* grad.cpp: the gradients of several values with respect to wrt (new references; NULL where none reaches) */
+bool grad_seeds(sk_context *ctx, const std::vector<std::pair<sk_expr *, sk_expr *>> &seeds, const std::vector<sk_expr *> &wrt, std::vector<sk_expr *> &out);
 sk_status apply_named(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, const sk_attr *attrs, size_t nattrs, sk_expr **out, size_t nout);
 bool decompose_named(sk_context *ctx, const sk_expr *x, const std::vector<sk_expr *> &ops, std::vector<sk_expr *> &outs);   /* new references */
 /* an external node made by the ONNX importer: with a decomposition (no backend list: a backend claims it) */

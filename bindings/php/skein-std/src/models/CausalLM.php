@@ -35,6 +35,32 @@ abstract class CausalLM
     private ?\WeakMap $quantised = null;
 
     /**
+     * forward() with the repeated layers as one loop (Skein\scan over the layers' weights stacked [layers, ...]): the same meaning; a backend that claims
+     * the scan (pjrt) compiles one layer instead of every one, forward and backward (the 1B LoRA compiles in a third of the time). Off by default: each
+     * iteration's kernels are launched one by one (XLA 0.12 puts a loop with dynamic slices into a CUDA graph only with CUDA 12.9 drivers), so a step
+     * runs 20-25 % slower here (plugins/pjrt/NOTES.md, round 23). Without it, Parameters are still stacked (one AdamW update per kind of weight).
+     */
+    public bool $scanLayers = false;
+
+    /** inside the scan's body: the row of a stacked tensor (Skein\scan's $row); null outside */
+    protected ?\Closure $row = null;
+
+    /** @var array<string, Tensor|Expression> the stacked weights, by "name|dtype" */
+    private array $stacks = [];
+
+    /** a weight name of the layer the scan's body stands for ("layers.*.") as one layer's (layer 0: what every layer has) */
+    protected function real(string $name): string
+    {
+        return str_replace('layers.*.', 'layers.0.', $name);
+    }
+
+    /** the weights of every layer as one [layers, ...] tensor (Weights::stacked: copied once), by the name of a layer's with "layers.*." */
+    protected function stackedWeight(string $name, DType $dtype, int $layers): Tensor|Expression
+    {
+        return $this->stacks["$name|{$dtype->name}"] ??= $this->weights->stacked(array_map(fn($l) => str_replace('layers.*.', "layers.$l.", $name), range(0, $layers - 1)), $dtype);
+    }
+
+    /**
      * @param string $numerics "exact": a product with a block-quantised weight multiplies the dequantised weight by the activation as it is; "llama.cpp":
      *        the activation is quantised to Q8_1 first (Skein\quantize()) where llama.cpp's integer products do that and their arithmetic is the product of
      *        the two dequantised operands: weights in Q8_0, Q4_K, Q5_K and Q6_K (ggml-cuda's MMVQ for every batch; its MMQ, for more than 8 rows, sums
@@ -53,7 +79,7 @@ abstract class CausalLM
     /** the activation x of a product with the weight $name as the model's numerics have it (see the constructor) */
     protected function act(Tensor|Expression $x, string $name): Tensor|Expression
     {
-        if ($this->numerics !== 'llama.cpp' || !in_array($this->weights->quantFormat($name), ['q8_0', 'q4_k', 'q5_k', 'q6_k'], true) || !is_object($x)) return $x;
+        if ($this->numerics !== 'llama.cpp' || !in_array($this->weights->quantFormat($this->real($name)), ['q8_0', 'q4_k', 'q5_k', 'q6_k'], true) || !is_object($x)) return $x;
         $this->quantised ??= new \WeakMap();   // (one quantisation of an activation that several products read: q, k and v; gate and up)
         return $this->quantised[$x] ??= cast(\Skein\quantize($this->dtype === DType::Float32 ? $x : cast($x, DType::Float32)), $this->dtype);
     }
@@ -135,6 +161,7 @@ abstract class CausalLM
     /** a weight in the compute dtype (a cast of the mapped tensor when the file has another dtype: folded by the backend, or computed on the fly) */
     protected function w(string $name): Tensor|Expression
     {
+        if (str_contains($name, 'layers.*.')) return ($this->row)($this->stackedWeight($this->prefix . $name, $this->dtype, (int)$this->config['num_hidden_layers']));   // (in the scan's body: this iteration's row)
         return $this->weights->converted($this->prefix . $name, $this->dtype);
     }
 
@@ -142,7 +169,7 @@ abstract class CausalLM
     /** the SwiGLU MLP under $p (gate_proj, up_proj, down_proj): down(silu(gate(x)) * up(x)) (a backend may fuse the gate and up products, the onnxruntime plugin for 4-bit weights) */
     protected function mlp(Tensor|Expression $x, string $p): Expression
     {
-        if ($this->weights->has($this->prefix . $p . 'gate_up_proj.weight')) {   // the gate and up products fused (Phi-3): the first half the gate
+        if ($this->weights->has($this->real($this->prefix . $p . 'gate_up_proj.weight'))) {   // the gate and up products fused (Phi-3): the first half the gate
             $gu = $this->linear($x, $p . 'gate_up_proj');
             $f = intdiv((int)$gu->shape[$gu->ndim - 1], 2);
             $h = silu(\Skein\slice($gu, [[null, null], [null, null], [0, $f]])) * \Skein\slice($gu, [[null, null], [null, null], [$f, 2 * $f]]);
@@ -154,16 +181,16 @@ abstract class CausalLM
 
     protected function linear(Tensor|Expression $x, string $name): Expression
     {
-        if ($this->weights->has($this->prefix . $name . '.weight') && $this->productDtype) {   // (autocast: the operands rounded to it, the result in it)
+        if ($this->weights->has($this->real($this->prefix . $name . '.weight')) && $this->productDtype) {   // (autocast: the operands rounded to it, the result in it)
             $y = matmul(cast($x, $this->productDtype), permute_dims(cast($this->w($name . '.weight'), $this->productDtype), [1, 0]));
-            $y = $this->weights->has($this->prefix . $name . '.bias') ? $y + cast($this->w($name . '.bias'), $this->productDtype) : $y;
-        } elseif ($this->weights->has($this->prefix . $name . '.weight')) {
+            $y = $this->weights->has($this->real($this->prefix . $name . '.bias')) ? $y + cast($this->w($name . '.bias'), $this->productDtype) : $y;
+        } elseif ($this->weights->has($this->real($this->prefix . $name . '.weight'))) {
             $y = matmul($this->act($x, $this->prefix . $name . '.weight'), permute_dims($this->w($name . '.weight'), [1, 0]));
-            $y = $this->weights->has($this->prefix . $name . '.bias') ? $y + $this->w($name . '.bias') : $y;   // (Qwen2's q, k, v biases)
+            $y = $this->weights->has($this->real($this->prefix . $name . '.bias')) ? $y + $this->w($name . '.bias') : $y;   // (Qwen2's q, k, v biases)
         } else {
             $y = Quantized::linear($this->weights, $this->prefix . $name, $x, $this->dtype);
         }
-        return $this->adapter ? ($this->adapter)($x, $this->prefix . $name, $y) : $y;
+        return $this->adapter ? ($this->adapter)($x, $this->prefix . $name, $y, $this->row) : $y;
     }
 
     /**

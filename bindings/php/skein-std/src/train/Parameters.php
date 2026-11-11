@@ -19,6 +19,19 @@ class Parameters extends Weights
     /** @var array<string, Tensor> the current values, by name (bind them as the inputs: compute($params->values + ...)) */
     public array $values = [];
 
+    /**
+     * The parameters $names as one stacked parameter [count, ...] (a scan over the layers: CausalLM::$scanLayers): an Input named as the first with "layers.*."
+     * for its layer, its value the stacked copy; the layers' own parameters are not made.
+     */
+    public function stacked(array $names, DType $dtype): Tensor|Expression
+    {
+        $name = preg_replace('/\.layers\.\d+\./', '.layers.*.', $names[0], 1);
+        if (isset($this->inputs[$name])) return $this->inputs[$name];
+        foreach ($names as $n) if (isset($this->inputs[$n])) throw new \LogicException("The parameter '$n' is used alone and stacked");
+        $this->values[$name] = \Skein\contiguous(parent::stacked($names, $dtype))->compute();
+        return $this->inputs[$name] = new Input($name, $dtype, $this->values[$name]->shape->toArray());
+    }
+
     public function converted(string $name, DType $dtype): Tensor|Expression
     {
         if ($this->quantFormat($name) !== null) {

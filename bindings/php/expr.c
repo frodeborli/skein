@@ -373,7 +373,7 @@ static ZEND_NAMED_FUNCTION(hook_attributes)
 	}
 	case PS_OP_Constant: add_attr(return_value, "value", e, "value"); break;
 	default:   /* the named operations: their attributes by name */
-		if (op >= PS_OP_RmsNorm && op <= PS_OP_Shard) {
+		if (op >= PS_OP_RmsNorm && op <= PS_OP_Scan) {
 			for (size_t i = 0; i < info.nattrs; i++) {
 				sk_attr a;
 				sk_expr_attr(e, i, &a);

@@ -78,6 +78,7 @@ typedef enum sk_program_op {
 	SKOP_CROSS_ENTROPY, SKOP_CROSS_ENTROPY_GRAD,   /* the cross-entropy of logits [..., V] against class indices [...] (attributes reduction, ignore_index), and its gradient */
 	SKOP_ADAMW,                           /* one AdamW update of a parameter: (p, g, m, v, t) -> (p, m, v) */
 	SKOP_SHARD,                           /* x itself, laid out over a device mesh: attribute axes, per dimension the mesh axis it is split along (-1: whole) */
+	SKOP_SCAN,                            /* a loop over the leading axis of stacked tensors (sk_scan): step.body is the program of one iteration (below) */
 	SKOP_COUNT
 } sk_program_op;
 #define SKOP_FIRST_NAMED SKOP_RMS_NORM
@@ -104,6 +105,14 @@ typedef struct sk_step {
 	const sk_attr *attrs; uint32_t nattrs;           /* EXTERNAL and the named operations: the attributes */
 	bool decomposable;                    /* a named operation, or an EXTERNAL node with a decomposition (an ONNX node of an imported model): libskein
 	                                         substitutes the decomposition wherever the backend does not claim the step (sk_backend.claims) */
+	/* SCAN (a backend that claims it): the program of one iteration. Its INPUT steps are the iteration's values: index k < ncarry the carries, then
+	 * nxs slices of the stacked operands (row i of each), then the loop-invariant operands; outputs[0 .. noutputs) are the new carries, then the
+	 * values stacked into results (outputs may be INPUT steps here: a value passed through). Its CONSTANT steps are fixed values:
+	 * body->scalar_values[step.index]; its PARAM steps are tensors the decompositions made (small constants): body->params[step.index]. The named operations in it are those the backend claims (libskein decomposes the others).
+	 * Attributes: length, reverse (iterations length-1 .. 0; row i of a stacked result is iteration i's either way), ncarry, nxs. Operands:
+	 * the initial carries, the stacked tensors ([length, ...]), the loop-invariant values. Results (RESULT steps): the final carries, then
+	 * the stacked values ([length, ...]). */
+	const struct sk_program *body;
 } sk_step;
 
 typedef struct sk_dim_range { const char *name; int64_t min, typical, max; } sk_dim_range;
@@ -118,6 +127,7 @@ typedef struct sk_program {
 	uint32_t ninputs, nscalars;
 	uint32_t noutputs; const int32_t *outputs;       /* steps whose values the run returns (operations only) */
 	uint32_t ndim_ranges; const sk_dim_range *dim_ranges;   /* sk_graph_with_dimensions() */
+	const struct sk_scalar *scalar_values;           /* the body of a SCAN step: the values of its CONSTANT steps (fixed); else NULL */
 } sk_program;
 
 /* The value of a CONSTANT step for one run: i for Bool and integer dtypes (and kinds), d for floating and complex dtypes. */

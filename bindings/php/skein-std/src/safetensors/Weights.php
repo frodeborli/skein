@@ -140,6 +140,7 @@ class Weights
     public function withTensors(array $tensors): static
     {
         $c = clone $this;
+        $c->stackedCache = [];
         foreach ($tensors as $name => $t) {
             if (!isset($this->entries[$name])) throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
             if ($t->shape->toArray() !== $this->entries[$name]['shape']) throw new \ValueError("withTensors(): '$name' has the shape " . json_encode($this->entries[$name]['shape']));
@@ -190,6 +191,33 @@ class Weights
         }
         if (isset($this->replaced[$name])) return $this->converted[$name . '|' . $dtype->name] ??= $t->convert($dtype);
         return $this->converted[$name . '|' . $dtype->name] ??= $this->convertCached($name, $t, $dtype);
+    }
+
+    /** @var array<string, Tensor> */
+    private array $stackedCache = [];
+
+    /**
+     * The tensors $names (the same shape) as one [count, ...] tensor in $dtype: the weights of every layer of a model, which a scan over the layers reads a row of
+     * (CausalLM::$scanLayers). Copied once, kept in the cache directory and mapped from there like converted() (a device holds this copy instead of the
+     * layers' own tensors).
+     */
+    public function stacked(array $names, DType $dtype): Tensor|Expression
+    {
+        $key = implode(',', $names) . '|' . $dtype->name;
+        if (isset($this->stackedCache[$key])) return $this->stackedCache[$key];
+        $shape = $this->shape($names[0]);
+        foreach ($names as $n) if ($this->shape($n) !== $shape) throw new \ValueError("stacked(): '$n' has another shape than '{$names[0]}'");
+        $full = [count($names), ...$shape];
+        $bytes = array_product($full) * $dtype->byteSize();
+        $make = function () use ($names, $dtype, $shape) {
+            $parts = array_map(fn($n) => \Skein\reshape(\Skein\cast($this->get($n), $dtype), [1, ...$shape]), $names);   // (the file's tensors: not converted(), which a subclass makes parameters of)
+            return (new \Skein\Graph(['s' => \Skein\concat($parts, 0)]))->withBackend('reference')->compute([])[0]->buffer;
+        };
+        $replaced = false;
+        foreach ($names as $n) $replaced = $replaced || isset($this->replaced[$n]);
+        $buf = $replaced ? $make()->readOnly()   /* (withTensors(): not the file's: not kept in the cache directory) */
+            : $this->derived($names[0], 'stacked-' . count($names) . '-' . md5($key) . '-' . $dtype->name, $bytes, $make);
+        return $this->stackedCache[$key] = $buf->view($dtype, $full);
     }
 
     private function convertCached(string $name, Tensor $t, DType $dtype): Tensor

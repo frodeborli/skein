@@ -2,8 +2,8 @@
 namespace Skein\models;
 
 use Buffers\DType;
-use Skein\{Graph, Input};
-use function Skein\{rope, argmax, attention, attention_kv, cast, iota, less, permute_dims, reshape, rms_norm, take, topk};
+use Skein\{Expression, Graph, Input};
+use function Skein\{scan, rope, argmax, attention, attention_kv, cast, iota, less, permute_dims, reshape, rms_norm, take, topk};
 
 /**
  * The Llama family: RMSNorm, rotary embeddings, grouped-query attention, a gated SiLU MLP (Llama 2/3, SmolLM2, Mistral, Qwen2/3 without the biases and the QK norm...). Weights as in
@@ -14,6 +14,20 @@ class Llama extends CausalLM
     protected function embeddingName(): string
     {
         return $this->prefix . 'embed_tokens.weight';
+    }
+
+    /** every layer's weights dense and of the same names (a scan over them) */
+    private function denseLayers(): bool
+    {
+        foreach ($this->weights->names() as $n) {
+            if (!str_starts_with($n, $this->prefix . 'layers.0.')) continue;
+            if ($this->weights->quantFormat($n) !== null || !str_ends_with($n, '.weight') && !str_ends_with($n, '.bias')) return false;
+            for ($l = 1; $l < $this->layers(); $l++) {
+                $m = str_replace('layers.0.', "layers.$l.", $n);
+                if (!$this->weights->has($m) || $this->weights->shape($m) !== $this->weights->shape($n)) return false;
+            }
+        }
+        return method_exists($this->weights, 'stacked');
     }
 
     private function layers(): int
@@ -97,11 +111,10 @@ class Llama extends CausalLM
         }
         if (($af = (float)($c['rope_attn_factor'] ?? 1.0)) != 1.0) $scaling['attn_factor'] = $af;   // (LongRoPE's magnitude scale of the rotated values)
         $out = [];
-        for ($l = 0; $l < $this->layers(); $l++) {
-            $p = "layers.$l.";
+        $layer = function (Expression $x, string $p, int $l) use ($b, $t, $h, $hk, $d, $eps, $theta, $pairs, $scaling, $positions, $position, $train, &$state, &$out): Expression {
             $r = $x;
             $n = rms_norm($x, $this->w($p . 'input_layernorm.weight'), $eps, castBeforeScale: true);
-            if ($this->weights->has($this->prefix . $p . 'self_attn.qkv_proj.weight') || $this->weights->has($this->prefix . $p . 'self_attn.qkv_proj.qweight')) {   // one product for q, k and v (Phi-3)
+            if ($this->weights->has($this->real($this->prefix . $p . 'self_attn.qkv_proj.weight')) || $this->weights->has($this->real($this->prefix . $p . 'self_attn.qkv_proj.qweight'))) {   // one product for q, k and v (Phi-3)
                 $qkv = $this->linear($n, $p . 'self_attn.qkv_proj');
                 $q = reshape(\Skein\slice($qkv, [[null, null], [null, null], [0, $h * $d]]), [$b, $t, $h, $d]);
                 $k = reshape(\Skein\slice($qkv, [[null, null], [null, null], [$h * $d, ($h + $hk) * $d]]), [$b, $t, $hk, $d]);
@@ -111,7 +124,7 @@ class Llama extends CausalLM
                 $k = reshape($this->linear($n, $p . 'self_attn.k_proj'), [$b, $t, $hk, $d]);
                 $vf = null;
             }
-            if ($this->weights->has($this->prefix . $p . 'self_attn.q_norm.weight')) {   // Qwen3: RMSNorm of every head's query and key
+            if ($this->weights->has($this->real($this->prefix . $p . 'self_attn.q_norm.weight'))) {   // Qwen3: RMSNorm of every head's query and key
                 $q = rms_norm($q, $this->w($p . 'self_attn.q_norm.weight'), $eps, castBeforeScale: true);
                 $k = rms_norm($k, $this->w($p . 'self_attn.k_norm.weight'), $eps, castBeforeScale: true);
             }
@@ -130,7 +143,22 @@ class Llama extends CausalLM
             $x = $r + $this->linear($a, $p . 'self_attn.o_proj');
             $r = $x;
             $n = rms_norm($x, $this->w($p . 'post_attention_layernorm.weight'), $eps, castBeforeScale: true);
-            $x = $r + $this->mlp($n, $p . 'mlp.');
+            return $r + $this->mlp($n, $p . 'mlp.');
+        };
+        $stack = $train && $this->layers() > 1 && $this->denseLayers();
+        if ($stack && $this->scanLayers) {   // one loop over the stacked layers (the body: layer "*")
+            [$c] = scan(function (array $c, callable $row) use ($layer) {
+                $this->row = \Closure::fromCallable($row);
+                try { return [['x' => $layer($c['x'], 'layers.*.', -1)], []]; } finally { $this->row = null; }
+            }, ['x' => $x], $this->layers());
+            $x = $c['x'];
+        } elseif ($stack && $this->weights instanceof \Skein\train\Parameters) {   // trained weights stacked (one AdamW update per kind of weight), each layer its row
+            for ($l = 0; $l < $this->layers(); $l++) {
+                $this->row = \Closure::fromCallable(fn($s) => reshape(\Skein\slice($s, [[$l, $l + 1]]), array_slice($s->shape->toArray(), 1)));
+                try { $x = $layer($x, 'layers.*.', $l); } finally { $this->row = null; }
+            }
+        } else {
+            for ($l = 0; $l < $this->layers(); $l++) $x = $layer($x, "layers.$l.", $l);
         }
         if (!$head) {
             return new Graph($out);

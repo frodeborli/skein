@@ -2270,6 +2270,187 @@ static void sdy_sharding(smart_str *s, const int64_t *axes, int nd)
 	smart_str_appends(s, "]>");
 }
 
+static void step_op(T *c, int slot);
+static int64_t sattr(const sk_step *s, const char *n, int64_t def)
+{
+	for (uint32_t a = 0; a < s->nattrs; a++) if (!strcmp(s->attrs[a].name, n)) return s->attrs[a].kind == SK_ATTR_BOOL ? s->attrs[a].u.b : s->attrs[a].u.i;
+	return def;
+}
+
+/* a scan: one stablehlo.while over (the counter, the carries, the stacked operands, the loop-invariant values, the stacked results); its body is the
+ * step's program translated into the loop's region (its own names, constants and caches; no arguments of its own) */
+static void scan_step(T *c, const sk_step *s, int slot)
+{
+	const sk_program *bp = s->body;
+	int64_t n = sattr(s, "length", 0);
+	bool rev = sattr(s, "reverse", 0) != 0;
+	uint32_t nc = (uint32_t)sattr(s, "ncarry", 0), nx = (uint32_t)sattr(s, "nxs", 0), nf = s->noperands - nc - nx, ny, ns;
+	unsigned u = c->uniq++;
+	V *st, r;
+	smart_str ty = {0};
+
+	if (!bp) { fail(c, "scan: no body"); return; }
+	ny = bp->noutputs - nc;
+	ns = 1 + nc + nx + nf + ny;
+	st = emalloc(ns * sizeof(V));
+	/* the initial state */
+	{
+		V i0 = konst(c, SK_INT64, 0, 0);
+		st[0] = i0;
+	}
+	for (uint32_t k = 0; k < nc + nx + nf; k++) st[1 + k] = getv(c, s->operands[k]);
+	for (uint32_t k = 0; k < ny; k++) {
+		const sk_step *y = &bp->steps[bp->outputs[nc + k]];
+		int64_t d[ND + 1];
+		d[0] = n;
+		for (int a = 0; a < y->ndim; a++) d[a + 1] = y->dims[a];
+		V z = nv(c, y->dtype, y->ndim + 1, d);
+		st[1 + nc + nx + nf + k] = fillv(c, &z, 0, 0.0);
+	}
+	if (c->failed) { efree(st); return; }
+	for (uint32_t k = 0; k < ns; k++) { if (k) smart_str_appends(&ty, ", "); smart_str_appends(&ty, TY(&st[k])); }
+	smart_str_0(&ty);
+	{
+		smart_str h = {0};
+		smart_str_append_printf(&h, "    %%w%u:%u = stablehlo.while(", u, ns);
+		for (uint32_t k = 0; k < ns; k++) smart_str_append_printf(&h, "%s%%w%u_%u = %s", k ? ", " : "", u, k, st[k].n);
+		smart_str_append_printf(&h, ") : %s\n     cond {\n", ZSTR_VAL(ty.s));
+		smart_str_append_printf(&h, "      %%w%u_n = stablehlo.constant dense<%" PRId64 "> : tensor<i64>\n", u, n);
+		smart_str_append_printf(&h, "      %%w%u_lt = stablehlo.compare LT, %%w%u_0, %%w%u_n, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>\n", u, u, u);
+		smart_str_append_printf(&h, "      stablehlo.return %%w%u_lt : tensor<i1>\n    } do {\n", u);
+		smart_str_0(&h);
+		smart_str_appendl(&c->b, ZSTR_VAL(h.s), ZSTR_LEN(h.s));
+		smart_str_free(&h);
+	}
+	/* the body, translated with a context of its own */
+	{
+		T b;
+		G gb, *outer = cur_g;
+		hlo_opts o2 = *c->o;
+		V idx, zero, one, *res;
+
+		memset(&b, 0, sizeof b);
+		memset(&gb, 0, sizeof gb);
+		o2.checks = false; o2.alias_output = NULL; o2.consume = NULL; o2.out_storage = NULL; o2.nmesh = 0;
+		b.p = bp; b.o = &o2; b.err = c->err; b.errlen = c->errlen; b.uniq = c->uniq; b.nsym = c->nsym; b.libm64 = c->libm64;
+		b.val = ecalloc(bp->nsteps ? bp->nsteps : 1, sizeof(V));
+		b.mut = ecalloc(bp->nsteps ? bp->nsteps : 1, 1);
+		gb.c = &b;
+		gb.defined = ecalloc(bp->nsteps ? bp->nsteps : 1, 1);
+		for (uint32_t i = 0; i < bp->nsteps; i++) if (bp->steps[i].kind == SK_STEP_OP && bp->steps[i].op != SKOP_CONSTANT) gb.defined[i] = true;
+		cur_g = &gb;
+		{   /* the loop's values: the counter, the row index */
+			V i = st[0];
+			snprintf(i.n, sizeof i.n, "%%w%u_0", u);
+			zero = konst(&b, SK_INT64, 0, 0);
+			one = konst(&b, SK_INT64, 1, 0);
+			if (rev) {
+				V last = konst(&b, SK_INT64, n - 1, 0);
+				idx = nv(&b, SK_INT64, 0, NULL);
+				E(&b, "    %s = stablehlo.subtract %s, %s : tensor<i64>\n", idx.n, last.n, i.n);
+			} else idx = i;
+			for (uint32_t i2 = 0; i2 < bp->nsteps && !b.failed; i2++) {
+				const sk_step *q = &bp->steps[i2];
+				if (q->kind == SK_STEP_OP && q->op == SKOP_CONSTANT) {   /* a fixed value of the body */
+					const sk_scalar *sv = bp->scalar_values ? &bp->scalar_values[q->index] : NULL;
+					if (q->dtype < 0 || !sv) { fail(&b, "scan: a constant of the body without a dtype or a value"); break; }
+					b.val[i2] = konst(&b, q->dtype, sv->i, sv->d);
+					continue;
+				}
+				if (q->kind == SK_STEP_PARAM) {   /* a tensor a decomposition made: a constant of the body */
+					const DLManagedTensorVersioned *m = bp->params ? bp->params[q->index] : NULL;
+					size_t es = hlo_dt_size(q->dtype), nb = es;
+					for (int a = 0; a < q->ndim; a++) nb *= (size_t)q->dims[a];
+					if (!m || m->dl_tensor.device.device_type != kDLCPU || nb > (1u << 20) || (q->dtype == SK_UINT4 || q->dtype == SK_INT4)) { fail(&b, "scan: a tensor in the body that is not a small host constant"); break; }
+					const DLTensor *t = &m->dl_tensor;
+					bool contig = true;
+					int64_t acc = 1;
+					for (int a = t->ndim - 1; a >= 0; a--) { if (t->strides && t->shape[a] > 1 && t->strides[a] != acc) contig = false; acc *= t->shape[a]; }
+					if (!contig) { fail(&b, "scan: a strided tensor in the body"); break; }
+					const uint8_t *src = (const uint8_t *)t->data + t->byte_offset;
+					char *hex = emalloc(nb * 2 + 1);
+					for (size_t k = 0; k < nb; k++) snprintf(hex + 2 * k, 3, "%02X", src[k]);
+					V v = nv(&b, q->dtype, q->ndim, q->dims);
+					E(&b, "    %s = stablehlo.constant dense<\"0x%s\"> : %s\n", v.n, hex, TY(&v));
+					efree(hex);
+					b.val[i2] = v;
+					continue;
+				}
+				if (q->kind != SK_STEP_INPUT) continue;
+				uint32_t k = (uint32_t)q->index;
+				V v = st[1 + k];
+				snprintf(v.n, sizeof v.n, "%%w%u_%u", u, 1 + k);
+				if (k >= nc && k < nc + nx) {   /* row idx of a stacked operand */
+					V xs = v, sl;
+					int64_t d1[ND + 1], d0[ND];
+					d1[0] = 1;
+					for (int a = 1; a < xs.nd; a++) d1[a] = xs.d[a];
+					sl = nv(&b, xs.dt, xs.nd, d1);
+					smart_str ix = {0}, it = {0}, sz = {0};
+					for (int a = 0; a < xs.nd; a++) {
+						smart_str_append_printf(&ix, ", %s", a ? zero.n : idx.n);
+						smart_str_appends(&it, ", tensor<i64>");
+						smart_str_append_printf(&sz, "%s%" PRId64, a ? ", " : "", d1[a]);
+					}
+					smart_str_0(&ix); smart_str_0(&it); smart_str_0(&sz);
+					E(&b, "    %s = stablehlo.dynamic_slice %s%s, sizes = [%s] : (%s%s) -> %s\n", sl.n, xs.n, ZSTR_VAL(ix.s), ZSTR_VAL(sz.s), TY(&xs), ZSTR_VAL(it.s), TY(&sl));
+					smart_str_free(&ix); smart_str_free(&it); smart_str_free(&sz);
+					for (int a = 1; a < xs.nd; a++) d0[a - 1] = xs.d[a];
+					v = reshape_to(&b, sl, xs.nd - 1, d0, NULL);
+				}
+				b.val[i2] = v;
+			}
+		}
+		for (uint32_t i2 = 0; i2 < bp->nsteps && !b.failed; i2++) if (gb.defined[i2]) step_op(&b, (int)i2);
+		if (gb.narg && !b.failed) fail(&b, "scan: the body reads a value it was not given");
+		res = emalloc(ns * sizeof(V));
+		if (!b.failed) {
+			V i2 = nv(&b, SK_INT64, 0, NULL);
+			E(&b, "    %s = stablehlo.add %%w%u_0, %s : tensor<i64>\n", i2.n, u, one.n);
+			res[0] = i2;
+			for (uint32_t k = 0; k < nc; k++) res[1 + k] = getv(&b, bp->outputs[k]);
+			for (uint32_t k = 0; k < nx + nf; k++) { res[1 + nc + k] = st[1 + nc + k]; snprintf(res[1 + nc + k].n, sizeof res[0].n, "%%w%u_%u", u, 1 + nc + k); }
+			for (uint32_t k = 0; k < ny && !b.failed; k++) {
+				V y = getv(&b, bp->outputs[nc + k]), acc = st[1 + nc + nx + nf + k], up, nw;
+				int64_t d1[ND + 1];
+				snprintf(acc.n, sizeof acc.n, "%%w%u_%u", u, 1 + nc + nx + nf + k);
+				d1[0] = 1;
+				for (int a = 0; a < y.nd; a++) d1[a + 1] = y.d[a];
+				up = reshape_to(&b, y, y.nd + 1, d1, NULL);
+				nw = nvlike(&b, &acc, acc.dt);
+				smart_str ix = {0}, it = {0};
+				for (int a = 0; a < acc.nd; a++) { smart_str_append_printf(&ix, ", %s", a ? zero.n : idx.n); smart_str_appends(&it, ", tensor<i64>"); }
+				smart_str_0(&ix); smart_str_0(&it);
+				E(&b, "    %s = stablehlo.dynamic_update_slice %s, %s%s : (%s, %s%s) -> %s\n", nw.n, acc.n, up.n, ZSTR_VAL(ix.s), TY(&acc), TY(&up), ZSTR_VAL(it.s), TY(&nw));
+				smart_str_free(&ix); smart_str_free(&it);
+				res[1 + nc + nx + nf + k] = nw;
+			}
+			E(&b, "    stablehlo.return ");
+			for (uint32_t k = 0; k < ns; k++) E(&b, "%s%s", k ? ", " : "", res[k].n);
+			E(&b, " : %s\n", ZSTR_VAL(ty.s));
+		}
+		cur_g = outer;
+		c->uniq = b.uniq; c->nsym = b.nsym; c->libm64 = c->libm64 || b.libm64;
+		if (b.failed) { c->failed = true; }
+		else if (b.b.s) smart_str_appendl(&c->b, ZSTR_VAL(b.b.s), ZSTR_LEN(b.b.s));
+		smart_str_free(&b.b);
+		for (uint32_t i2 = 0; i2 < b.narena; i2++) efree(b.arena[i2]);
+		if (b.arena) efree(b.arena);
+		if (b.chk) efree(b.chk);
+		if (b.chk_msg) efree(b.chk_msg);
+		if (gb.arg_slot) efree(gb.arg_slot);
+		if (gb.arg_ty) efree(gb.arg_ty);
+		efree(b.val); efree(b.mut); efree(gb.defined); efree(res);
+	}
+	smart_str_appends(&c->b, "    }\n");
+	memset(&r, 0, sizeof r);
+	r.dt = -1;
+	snprintf(r.n, sizeof r.n, "%%w%u", u);
+	c->val[slot] = r;
+	smart_str_free(&ty);
+	efree(st);
+}
+
 static void step_op(T *c, int slot)
 {
 	const sk_step *s = &c->p->steps[slot];
@@ -2281,7 +2462,17 @@ static void step_op(T *c, int slot)
 		if (!c->o->cudnn_attention) { fail(c, "%s: a named operation (the backend gets its decomposition unless it claims it)", s->op == SKOP_ATTENTION ? "attention" : "attention_grad"); return; }
 		c->val[slot] = fmha_step(c, s, slot);
 		return;
+	case SKOP_SCAN: scan_step(c, s, slot); return;
 	case SKOP_RESULT:
+		if (c->p->steps[s->operands[0]].op == SKOP_SCAN) {   /* a result of a scan: the loop's carries, then its stacked results (after the stacked operands and the invariants) */
+			const sk_step *sc = &c->p->steps[s->operands[0]];
+			uint32_t nc = (uint32_t)sattr(sc, "ncarry", 0), k = (uint32_t)s->iv[0];
+			V g = OPV(0);
+			r = nv(c, s->dtype, s->ndim, s->dims);
+			snprintf(r.n, sizeof r.n, "%.12s#%u", g.n, k < nc ? 1 + k : 1 + sc->noperands + (k - nc));
+			c->val[slot] = r;
+			return;
+		}
 		if (c->p->steps[s->operands[0]].op == SKOP_ATTENTION_GRAD && c->o->cudnn_attention) {   /* a result of the backward custom call */
 			V g = OPV(0);
 			r = nv(c, s->dtype, s->ndim, s->dims);

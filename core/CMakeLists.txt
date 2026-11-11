@@ -1,6 +1,6 @@
 add_library(skein SHARED
   src/backend.cpp src/common.cpp src/context.cpp src/dtype.cpp src/expr.cpp src/graph.cpp src/infer.cpp
-  src/onnx.cpp src/ops.cpp src/grad.cpp src/onnxw/node.c src/onnxw/write.c src/place/place.c src/place/profile.c src/placement.cpp src/specialize.cpp src/reference.cpp src/run.cpp)
+  src/onnx.cpp src/ops.cpp src/grad.cpp src/onnxw/node.c src/onnxw/write.c src/place/place.c src/place/profile.c src/placement.cpp src/specialize.cpp src/reference.cpp src/run.cpp src/scan.cpp)
 target_include_directories(skein PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include/skein>)
 target_compile_definitions(skein PRIVATE SKEIN_BUILDING SKEIN_PLUGIN_DIR="${SKEIN_PLUGIN_DIR}")
 set_target_properties(skein PROPERTIES CXX_VISIBILITY_PRESET hidden C_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON VERSION ${PROJECT_VERSION} SOVERSION 0)

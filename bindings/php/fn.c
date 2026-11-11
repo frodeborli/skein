@@ -1058,6 +1058,48 @@ ZEND_FUNCTION(Skein_grad)
 	if (!ok) RETURN_THROWS();
 }
 
+/* the values of an array of operands (new references, *n of them); false after an exception */
+static bool scan_list(HashTable *h, uint32_t arg, sk_expr ***out, uint32_t *n)
+{
+	zval *z;
+	uint32_t k = 0;
+	*n = zend_hash_num_elements(h);
+	*out = ecalloc(*n ? *n : 1, sizeof **out);
+	ZEND_HASH_FOREACH_VAL(h, z) {
+		ps_operand o;
+		if (!ps_operand_from_zval(z, arg, &o) || !o.e) { if (!EG(exception)) zend_argument_type_error(arg, "must hold Skein\\Expression or Buffers\\Tensor values"); return false; }
+		(*out)[k++] = o.e;
+	} ZEND_HASH_FOREACH_END();
+	return true;
+}
+
+ZEND_FUNCTION(Skein_scan_loop)
+{
+	HashTable *ho, *hc, *hx, *hi, *hs;
+	zend_long length;
+	bool reverse = false;
+	sk_expr **o = NULL, **c = NULL, **x = NULL, **in = NULL, **xs = NULL, **out = NULL;
+	uint32_t no = 0, nc = 0, nx = 0, ni = 0, ns = 0;
+
+	ZEND_PARSE_PARAMETERS_START(6, 7) Z_PARAM_ARRAY_HT(ho) Z_PARAM_ARRAY_HT(hc) Z_PARAM_ARRAY_HT(hx) Z_PARAM_ARRAY_HT(hi) Z_PARAM_ARRAY_HT(hs) Z_PARAM_LONG(length)
+		Z_PARAM_OPTIONAL Z_PARAM_BOOL(reverse) ZEND_PARSE_PARAMETERS_END();
+	bool ok = scan_list(ho, 1, &o, &no) && scan_list(hc, 2, &c, &nc) && scan_list(hx, 3, &x, &nx) && scan_list(hi, 4, &in, &ni) && scan_list(hs, 5, &xs, &ns);
+	if (ok && (ni != nc || ns != nx)) { zend_value_error("Skein\\scan_loop(): %u carries and %u initial values, %u row parameters and %u stacked tensors", nc, ni, nx, ns); ok = false; }
+	if (ok) {
+		out = ecalloc(no ? no : 1, sizeof *out);
+		if (sk_scan(ps_ctx(), o, no, c, nc, x, nx, in, xs, length, reverse, out) != SK_OK) { ps_throw(); ok = false; }
+	}
+	if (ok) {
+		array_init_size(return_value, no);
+		for (uint32_t k = 0; k < no; k++) { zval e; ZVAL_OBJ(&e, ps_expr_object(out[k])); sk_expr_release(out[k]); zend_hash_next_index_insert(Z_ARRVAL_P(return_value), &e); }
+	}
+	sk_expr **lists[5] = { o, c, x, in, xs };
+	uint32_t ns_[5] = { no, nc, nx, ni, ns };
+	for (int l = 0; l < 5; l++) { if (!lists[l]) continue; for (uint32_t k = 0; k < ns_[l]; k++) if (lists[l][k]) sk_expr_release(lists[l][k]); efree(lists[l]); }
+	if (out) efree(out);
+	if (!ok) RETURN_THROWS();
+}
+
 ZEND_FUNCTION(Skein_op_schema)
 {
 	zend_string *name;

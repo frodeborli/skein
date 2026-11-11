@@ -85,6 +85,7 @@ enum Op: string
     case CrossEntropyGrad = 'cross_entropy_grad';
     case Adamw = 'adamw';
     case Shard = 'shard';
+    case Scan = 'scan';
     /** a captured tensor that is not a Buffers\Tensor: a block-quantised one (quantized()) */
     case Tensor = 'tensor';
 }
@@ -330,6 +331,14 @@ function gated_delta_rule(\Buffers\Tensor|Expression $q, \Buffers\Tensor|Express
  * backend's (pjrt: the option 'mesh', e.g. '4' or '2x2'); other backends compute $x
  */
 function shard(\Buffers\Tensor|Expression $x, array $axes): Expression {}
+/**
+ * A loop (JAX's lax.scan) as one operation: $outputs is one iteration as expressions of the Inputs $carryParams and $rowParams; its first
+ * count($carryParams) values are the next carries, the rest are stacked over the iterations. $init: the first carries; $xs: tensors of
+ * [$length, ...] whose row i is the value of the matching row parameter at iteration i. Returns the final carries, then the stacked values
+ * ([$length, ...]). The meaning is the unrolled loop; a backend that claims it (pjrt: stablehlo.while) compiles the iteration once. grad()
+ * of it is a reverse scan. skein-std's Skein\scan() builds the Inputs from a callable.
+ */
+function scan_loop(array $outputs, array $carryParams, array $rowParams, array $init, array $xs, int $length, bool $reverse = false): array {}
 function adamw(\Buffers\Tensor|Expression $p, \Buffers\Tensor|Expression $g, \Buffers\Tensor|Expression $m, \Buffers\Tensor|Expression $v, \Buffers\Tensor|Expression $t, float $lr = 1e-3, float $beta1 = 0.9, float $beta2 = 0.999, float $eps = 1e-8, float $weightDecay = 1e-2): array {}
 /** a short causal depthwise convolution over T tokens: x [B, T, C], the state [B, C, K-1], the taps [C, K]: [y [B, T, C] (through silu with $silu), the new state] */
 function causal_conv1d(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $state, \Buffers\Tensor|Expression $weight, bool $silu = false): array {}

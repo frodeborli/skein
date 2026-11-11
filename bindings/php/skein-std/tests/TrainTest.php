@@ -53,7 +53,7 @@ t('train: Parameters + AdamW on llama-tiny, 10 steps: the loss falls; the parame
     $loss = cross_entropy(Skein\slice($m->forward(8)->outputs['logits'], [[0, 7]]), new Input('targets', DType::Int64, [7]));
     $opt = new AdamW(1e-2);
     $g = $opt->graph($loss, $P->inputs);
-    check(count($P->inputs) === 20, count($P->inputs) . ' parameters');
+    check(count($P->inputs) === 11, count($P->inputs) . ' parameters (the layers\' stacked: 9 + 2)');
     $vals = $P->values; $st = $opt->state($vals);
     $data = ['tokens' => I($tok), 'targets' => I(array_slice($tok, 1))];
     $l = []; $before = flat($vals['model.norm.weight']);
@@ -62,11 +62,33 @@ t('train: Parameters + AdamW on llama-tiny, 10 steps: the loss falls; the parame
     check(flat($vals['model.norm.weight']) !== $before && $vals['model.norm.weight'] === $P->values['model.norm.weight'], 'the parameters updated in place');
 });
 
+t('train: the layers as a scan (CausalLM::$scanLayers): the same losses step by step as the layers unrolled, the parameters stacked either way', function () {
+    $dir = __DIR__ . '/data/llama-tiny';
+    $tok = [5, 17, 3, 42, 8, 99, 1, 23];
+    $data = ['tokens' => I($tok), 'targets' => I(array_slice($tok, 1))];
+    $runs = [];
+    foreach ([false, true] as $scan) {
+        $P = new Parameters($dir);
+        $m = load($dir, weights: $P);
+        $m->scanLayers = $scan;
+        $loss = cross_entropy(Skein\slice($m->forward(8)->outputs['logits'], [[0, 7]]), new Input('targets', DType::Int64, [7]));
+        $opt = new AdamW(1e-2);
+        $g = $opt->graph($loss, $P->inputs)->withBackend('reference');
+        $vals = $P->values; $st = $opt->state($vals);
+        $l = [];
+        for ($s = 1; $s <= 4; $s++) $l[] = $opt->step($g, $vals, $st, $s, $data);
+        $runs[] = $l;
+    }
+    close($runs[1], $runs[0], 1e-6, 'losses');
+});
+
 t('train: Lora on llama-tiny: B = 0 leaves the model as it is; trained adapters change it, and merged() into the weights gives the adapted logits', function () {
     $dir = __DIR__ . '/data/llama-tiny';
     $m = load($dir);
-    $lora = new Skein\train\Lora($m->weights, ['q_proj', 'v_proj'], 4, 8.0);
-    check(count($lora->inputs) === 8, count($lora->inputs) . ' adapter inputs');
+    foreach ([false, true] as $stack) {
+    $m->adapter = null;
+    $lora = new Skein\train\Lora($m->weights, ['q_proj', 'v_proj'], 4, 8.0, $stack);
+    check(count($lora->inputs) === ($stack ? 4 : 8), count($lora->inputs) . ' adapter inputs' . ($stack ? ' (the layers\' stacked)' : ''));
     mt_srand(3);
     $r = fn(array $s, float $sc) => F(array_map(fn() => (mt_rand() / mt_getrandmax() - 0.5) * $sc, range(1, array_product($s))), $s);
     foreach ($lora->inputs as $name => $in) $lora->values[$name] = str_ends_with($name, '.A') ? $r($in->shape->toArray(), 0.5) : F(array_fill(0, array_product($in->shape->toArray()), 0.0), $in->shape->toArray());
@@ -80,6 +102,10 @@ t('train: Lora on llama-tiny: B = 0 leaves the model as it is; trained adapters 
     check(\abs($adapted[0] - $plain[0]) > 1e-4, 'the adapter changes the logits');
     $merged = new Skein\models\Llama($m->weights->withTensors($lora->merged($lora->values)), Skein\models\config($dir));
     close(flat($merged->forward(4)->compute($data, 'logits')[0]), $adapted, 1e-4, 'merged');
+    $m->scanLayers = true;   /* the layers as a scan: the same logits */
+    close(flat($m->forward(4)->compute($lora->values + $data, 'logits')[0]), $adapted, 1e-6, 'scan');
+    $m->scanLayers = false;
+    }
 });
 
 t('models: Llama 3 rotary scaling from config.json (rope_scaling llama3): the divisors of transformers\' _compute_llama3_parameters', function () {

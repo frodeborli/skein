@@ -396,7 +396,16 @@ SK_API sk_status sk_op_count(sk_context *ctx, size_t *out);
  * named operations through their decompositions). seed: the gradient of y itself (NULL: ones). A value y does not depend on gets zeros;
  * integer and Bool values, indices and frozen block-quantised weights pass no gradient (sk_op_gradient() says each operation's rule). */
 SK_API sk_status sk_grad(sk_context *ctx, sk_expr *y, sk_expr *seed, sk_expr *const *wrt, size_t n, sk_expr **out);
-SK_API const char *sk_op_gradient(sk_context *ctx, sk_op_id op);   /* the gradient contract of an operation, static text */
+SK_API const char *sk_op_gradient(sk_context *ctx, sk_op_id op);
+/* A loop (a scan, JAX's lax.scan): body_outputs is one iteration as expressions of its own inputs carry_params (ncarry) and x_params (nxs, one row
+ * of each stacked tensor); its first ncarry outputs are the next carries, the rest are stacked over the iterations. init: the first carries
+ * (the types of carry_params), xs: tensors of [length, ...] (row i the value of x_params at iteration i). Other inputs, tensors and values the
+ * body reads that do not change from one iteration to the next become operands of the loop. out: the final carries, then the stacked results
+ * ([length, ...]). reverse: iterations length-1 .. 0. Its meaning is its unrolling (the decomposition); a backend that claims it runs one
+ * loop (XLA: stablehlo.while), so the iteration compiles once. grad() of it is a reverse scan over the values the forward loop keeps per
+ * iteration (those that depend on the carries; the rest are computed again from the rows). */
+SK_API sk_status sk_scan(sk_context *ctx, sk_expr *const *body_outputs, size_t nbody_outputs, sk_expr *const *carry_params, size_t ncarry,
+	sk_expr *const *x_params, size_t nxs, sk_expr *const *init, sk_expr *const *xs, int64_t length, bool reverse, sk_expr **out);   /* the gradient contract of an operation, static text */
 SK_API sk_status sk_op_describe(sk_context *ctx, sk_op_id op, const sk_op_schema **out);   /* valid for the context's life */
 
 

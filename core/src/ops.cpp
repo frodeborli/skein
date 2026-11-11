@@ -52,6 +52,7 @@ const NOp &nop(int op)
 		{ "cross_entropy_grad", 3, 3, 1, { { "reduction", SK_ATTR_INT, 0, false }, { "ignore_index", SK_ATTR_INT, (double)SK_NO_IGNORE_INDEX, false } } },
 		{ "adamw", 5, 5, 3, { { "lr", SK_ATTR_FLOAT, 1e-3, false }, { "beta1", SK_ATTR_FLOAT, 0.9, false }, { "beta2", SK_ATTR_FLOAT, 0.999, false }, { "eps", SK_ATTR_FLOAT, 1e-8, false }, { "weight_decay", SK_ATTR_FLOAT, 1e-2, false } } },
 		{ "shard", 1, 1, 1, { { "axes", SK_ATTR_INTS, 0, true } } },
+		{ "scan", 0, 1u << 20, 0, { { "length", SK_ATTR_INT, 0, true }, { "reverse", SK_ATTR_BOOL, 0, false }, { "ncarry", SK_ATTR_INT, 0, true }, { "nxs", SK_ATTR_INT, 0, true } } },   /* (made by sk_scan: results ext->outputs) */
 	};
 	return t[op - SKOP_FIRST_NAMED];
 }
@@ -682,7 +683,7 @@ const char *named_name(int op) { return nop(op).name; }
 uint32_t named_noutputs(int op) { return nop(op).nout; }
 
 /* the node of a named operation (its value, or with several results the node the RESULT nodes read); ops borrowed */
-sk_expr *named_node(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, const sk_attr *attrs, size_t nattrs)
+sk_expr *named_node(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, const sk_attr *attrs, size_t nattrs, const sk_expr *like)
 {
 	auto ext = std::make_shared<Ext>();
 	std::vector<Type> outs;
@@ -690,9 +691,14 @@ sk_expr *named_node(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, co
 
 	if (!normalise(op, attrs, nattrs, ext->attrs)) return nullptr;
 	for (uint32_t i = 0; i < n; i++) if (!ops[i]) { fail(SK_E_INVALID_ARGUMENT, "%s(): operand %u is missing", nop(op).name, i); return nullptr; }
-	if (!infer_named(op, ops, n, ext->attrs, outs)) return nullptr;
 	ext->name = nop(op).name;
 	ext->key = ext->name;
+	if (op == SKOP_SCAN) {   /* a scan is made by sk_scan(); rebuilt (new operands of the same types) it keeps its body */
+		if (!like || like->op != SKOP_SCAN || !like->ext->scan) { fail(SK_E_INVALID_ARGUMENT, "scan(): made by sk_scan() (a body), not sk_apply()"); return nullptr; }
+		if (!scan_retype(like, ops, n, outs)) return nullptr;
+		ext->scan = like->ext->scan;
+		ext->key = like->ext->key;
+	} else if (!infer_named(op, ops, n, ext->attrs, outs)) return nullptr;
 	ext->outputs = outs;
 	ext->ctx = ctx;
 	if (outs.size() == 1) t = outs[0];
@@ -724,6 +730,7 @@ sk_status apply_named(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, 
 /* the decomposition of the named node x applied to ops (x's operands, or replacements of them): new references in outs */
 bool decompose_named(sk_context *ctx, const sk_expr *x, const std::vector<sk_expr *> &ops, std::vector<sk_expr *> &outs)
 {
+	if (x->op == SKOP_SCAN) return scan_unroll(ctx, x, ops, outs);
 	try {
 		Dec b(ctx);
 		std::vector<Ref> o;

@@ -122,6 +122,7 @@ Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim
 				s.decomposable = SKOP_IS_NAMED(x->op) || x->ext->decompose != nullptr;
 				if (s.decomposable) b->has_named = true;
 				prog->exts.push_back(x->ext);
+				if (x->op == SKOP_SCAN) { Bound *bb = scan_body(x->ctx, x); s.body = bb ? &bb->prog->p : nullptr; }
 				extkeys.append(x->ext->key);
 				extkeys.push_back(0);
 				x->ext->attrs.key(extkeys);
@@ -230,7 +231,7 @@ static sk_expr *value_node(sk_context *ctx, const sk_value &v)
 /* a rebuilt node: inference again (it may now know more), except for the leaves whose type is their own */
 static sk_expr *rebuild(sk_context *ctx, const sk_expr *x, std::vector<sk_expr *> &ops)
 {
-	if (SKOP_IS_NAMED(x->op)) return named_node(ctx, x->op, ops.data(), (uint32_t)ops.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size());
+	if (SKOP_IS_NAMED(x->op)) return named_node(ctx, x->op, ops.data(), (uint32_t)ops.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size(), x);
 	if (x->op == SKOP_FULL || x->op == SKOP_ARANGE || x->op == SKOP_EXTERNAL || x->op == SKOP_RESULT) {
 		Type t = x->t;
 		if (x->op == SKOP_RESULT && SKOP_IS_NAMED(ops[0]->op) && (size_t)x->iv[0] < ops[0]->ext->outputs.size()) t = ops[0]->ext->outputs[(size_t)x->iv[0]];   /* inferred again */
@@ -775,6 +776,16 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 			slot->decomposed.insert(slot->decomposed.end(), why_all.begin(), why_all.end());
 		}
 		cur = slot.get();
+	}
+	/* a claimed scan: its body as this backend runs it (its named operations decomposed where the backend does not claim them) */
+	for (uint32_t i = 0; i < cur->prog->steps.size(); i++) {
+		sk_step &s = cur->prog->steps[i];
+		if (s.kind != SK_STEP_OP || s.op != SKOP_SCAN || i >= cur->prog->step_expr.size()) continue;
+		const sk_expr *x = cur->prog->step_expr[i];
+		Bound *body = scan_body(ctx, x), *eb = body ? for_backend(ctx, body, be, require) : nullptr;
+		if (!eb) return nullptr;
+		scan_patch(eb, x);
+		s.body = &eb->prog->p;
 	}
 	b->resolved[be->name] = cur;
 	return cur;
@@ -1410,8 +1421,9 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 		Compiled *c = seen[i].second;
 		uint64_t runs = c->runs.load();
 		char buf[512];
-		snprintf(buf, sizeof buf, "%s{\"backend\":\"%s\",\"outputs\":%s,\"operations\":%u,\"compile_ms\":%.17g,\"plan_cache_hits\":%llu,\"runs\":%llu,\"ms_per_run\":%.17g",
-			i ? "," : "", c->be->name.c_str(), seen[i].first.c_str(), c->prog ? c->prog->p.nsteps : 0u, c->compile_ms, (unsigned long long)c->hits.load(), (unsigned long long)runs,
+		s += std::string(i ? "," : "") + "{\"backend\":\"" + c->be->name + "\",\"outputs\":" + seen[i].first;   /* (the outputs: any length) */
+		snprintf(buf, sizeof buf, ",\"operations\":%u,\"compile_ms\":%.17g,\"plan_cache_hits\":%llu,\"runs\":%llu,\"ms_per_run\":%.17g",
+			c->prog ? c->prog->p.nsteps : 0u, c->compile_ms, (unsigned long long)c->hits.load(), (unsigned long long)runs,
 			runs ? (double)c->run_ns.load() / (double)runs / 1e6 : 0.0);
 		s += buf;
 		if (c->be->b.struct_size >= offsetof(sk_backend, plan_info) + sizeof(c->be->b.plan_info) && c->be->b.plan_info) {

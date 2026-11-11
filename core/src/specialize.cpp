@@ -45,7 +45,7 @@ static bool result_types(const sk_program *p, uint32_t i, const std::vector<Type
 		if (sk_input(ctx, "#", (sk_dtype)in[j].dtype, in[j].ndim, d, &e) != SK_OK) ok = false; else ph.push_back(e);
 	}
 	if (ok && SKOP_IS_NAMED(x->op)) {
-		sk_expr *n = named_node(ctx, x->op, ph.data(), (uint32_t)ph.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size());
+		sk_expr *n = named_node(ctx, x->op, ph.data(), (uint32_t)ph.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size(), x);
 		if (n) { outs = n->ext->outputs; release(n); } else ok = false;
 	} else if (ok) {
 		std::vector<sk_expr *> o(x->ext->outputs.size(), nullptr);

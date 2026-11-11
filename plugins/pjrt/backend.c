@@ -813,6 +813,25 @@ static sk_status pj_run(void *state, void *plan_, const DLManagedTensorVersioned
 
 static bool fmha_ok(const sk_program *p, const sk_step *s, char *why, size_t whylen);
 
+/* a scan as one stablehlo.while: every step of its body translatable, every shape known */
+static bool scan_ok(const sk_step *s, char *why, size_t whylen)
+{
+	const sk_program *bp = s->body;
+	if (getenv("SKEIN_PJRT_NO_SCAN")) { if (why && whylen) snprintf(why, whylen, "SKEIN_PJRT_NO_SCAN: the unrolled loop"); return false; }
+	if (!bp) { if (why && whylen) snprintf(why, whylen, "a scan without its body"); return false; }
+	for (uint32_t i = 0; i < bp->nsteps; i++) {
+		const sk_step *q = &bp->steps[i];
+		if (q->kind == SK_STEP_OP && q->op == SKOP_SCAN) { if (why && whylen) snprintf(why, whylen, "a scan inside a scan"); return false; }
+		if (q->kind == SK_STEP_OP && (q->op == SKOP_EXTERNAL)) { if (why && whylen) snprintf(why, whylen, "an external node in a scan"); return false; }
+		if (q->kind == SK_STEP_OP && SKOP_IS_NAMED(q->op) && q->dtype < 0) continue;   /* (several results: decomposed or claimed later) */
+		if (q->kind == SK_STEP_OP && q->op == SKOP_RESULT) continue;
+		char w[200] = "";
+		if (!hlo_step_supported(bp, i, w, sizeof w)) { if (why && whylen) snprintf(why, whylen, "the scan's body: %s", w); return false; }
+		for (int a = 0; a < q->ndim; a++) if (q->dims[a] < 0) { if (why && whylen) snprintf(why, whylen, "a scan whose body has a dimension of unknown size"); return false; }
+	}
+	return true;
+}
+
 static void pj_plan_info(void *state, void *plan_, char *buf, size_t n)
 {
 	plan *pl = plan_;
@@ -831,6 +850,8 @@ static bool pj_supports(void *state, const sk_program *p, char *why, size_t whyl
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		const sk_step *s = &p->steps[i];
 		if (s->kind == SK_STEP_OP && (s->op == SKOP_ATTENTION || s->op == SKOP_ATTENTION_GRAD)) { if (!fmha_ok(p, s, why, whylen)) return false; continue; }
+		if (s->kind == SK_STEP_OP && s->op == SKOP_SCAN) { if (!scan_ok(s, why, whylen)) return false; continue; }
+		if (s->kind == SK_STEP_OP && s->op == SKOP_RESULT && p->steps[s->operands[0]].op == SKOP_SCAN) continue;
 		if (s->kind == SK_STEP_OP && s->op == SKOP_RESULT && p->steps[s->operands[0]].op == SKOP_ATTENTION_GRAD) continue;
 		if (s->kind == SK_STEP_OP && (s->op == SKOP_EXTERNAL || s->op == SKOP_RESULT)) { snprintf(why, whylen, "an external node"); return false; }
 		if (!hlo_step_supported(p, i, why, whylen)) return false;
@@ -873,6 +894,7 @@ static bool pj_claims(void *state, const sk_program *p, uint32_t step, char *why
 	const sk_step *s = &p->steps[step];
 	if ((s->op == SKOP_ATTENTION || s->op == SKOP_ATTENTION_GRAD) && client) return fmha_ok(p, s, why, whylen);
 	if (s->op == SKOP_SHARD) return true;   /* (the layout of the SPMD partitioning; without a mesh, x) */
+	if (s->op == SKOP_SCAN) return scan_ok(s, why, whylen);
 	if (why && whylen) snprintf(why, whylen, "XLA compiles the decomposition (and fuses it)");
 	return false;
 }

@@ -168,3 +168,33 @@ function cache_set_chunk(Tensor|Expression $cache, Tensor|Expression $new, Tenso
     $covered = reshape(sum($onehot, 0), [1, 1, $max, 1]);
     return $cache * (1.0 - $covered) + matmul(reshape(permute_dims($onehot, [1, 0]), [1, 1, $max, $t]), $new);
 }
+
+/**
+ * A loop over the leading axis of stacked tensors, as one operation (JAX's lax.scan): $body(array $carry, callable $row) returns
+ * [array $nextCarry, array $values]; $row($stacked) gives the iteration's row of a [$length, ...] tensor (the stacked weights of a layer).
+ * Returns [array $finalCarry, array $stackedValues] (each value [$length, ...], row i from iteration i). The meaning is the unrolled loop;
+ * the pjrt backend runs one stablehlo.while, so the body compiles once. grad() of it is a reverse scan.
+ */
+function scan(callable $body, array $init, int $length, bool $reverse = false): array
+{
+    static $serial = 0;
+    $id = $serial++;
+    $carry = [];
+    foreach ($init as $k => $v) $carry[$k] = new Input("scan$id.c" . count($carry), $v->dtype, $v->shape->toArray());
+    $rows = []; $xs = [];
+    $row = function (Tensor|Expression $stacked) use (&$rows, &$xs, $id, $length): Input {
+        $key = spl_object_id($stacked);
+        if (!isset($rows[$key])) {
+            $shape = $stacked->shape->toArray();
+            if (($shape[0] ?? null) !== $length) throw new \ValueError("scan(): a stacked tensor of [$length, ...] expected, [" . implode(', ', $shape) . '] given');
+            $rows[$key] = new Input("scan$id.x" . count($rows), $stacked->dtype, array_slice($shape, 1));
+            $xs[$key] = $stacked;
+        }
+        return $rows[$key];
+    };
+    [$next, $values] = $body($carry, $row);
+    if (array_keys($next) !== array_keys($carry)) throw new \ValueError('scan(): the body must return the carries under the keys of $init');
+    $r = scan_loop([...array_values($next), ...array_values($values)], array_values($carry), array_values($rows), array_values($init), array_values($xs), $length, $reverse);
+    return [array_combine(array_keys($carry), array_slice($r, 0, count($carry))), $values ? array_combine(array_keys($values), array_slice($r, count($carry))) : []];
+}
+

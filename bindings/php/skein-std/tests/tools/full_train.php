@@ -1,4 +1,5 @@
 <?php
+$tBuild = microtime(true);
 /**
  * Full fine-tuning with Skein in BF16 mixed precision: the run of full_torch.py (the same model, tokens and AdamW): Float32 master weights (Parameters),
  * the products in BFloat16 as torch.autocast has them (CausalLM::$productDtype), everything else Float32; one compiled training-step graph. On pjrt
@@ -18,13 +19,15 @@ $steps = (int)(getenv('SKEIN_FULL_STEPS') ?: $cfg['steps']); $T = $cfg['seq'];
 $ids = array_values(unpack('l*', file_get_contents("$out/tokens.bin", false, null, 0, 4 * ($steps * $T + 1))));
 $P = new Parameters($dir);
 $m = Skein\models\load($dir, DType::Float32, weights: $P);
+$m->scanLayers = getenv('SKEIN_SCAN') === '1';   /* (SKEIN_SCAN=1: the layers as one loop) */
 $m->productDtype = DType::BFloat16;
 $loss = Skein\cross_entropy(Skein\slice($m->forward($T)->outputs['logits'], [[0, $T]]), new Input('targets', DType::Int64, [$T]));
 $opt = new AdamW($cfg['lr'], 0.9, 0.999, 1e-8, 0.0);
 $g = $opt->graph($loss, $P->inputs);
 if ($backend === 'reference') $g = $g->withBackend('reference');
-elseif (str_starts_with($backend, 'pjrt-')) { [$d, $prec] = explode('@', $backend . '@highest'); $g = $g->withBackend('pjrt', ['device' => $d, 'precision' => $prec]); }
+elseif (str_starts_with($backend, 'pjrt-')) { [$d, $prec] = explode('@', $backend . '@highest'); $g = $g->withBackend('pjrt', ['device' => $d, 'precision' => $prec, 'cache' => getenv('SKEIN_PJRT_CACHE') !== '0']); }   /* (SKEIN_PJRT_CACHE=0: compile, not the disk cache) */
 else $g = $g->withBackend('ggml', ['device' => $backend]);
+$buildS = microtime(true) - $tBuild;   /* (loading the model and building the training graph: PHP and libskein) */
 $i64 = fn(array $v) => Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, [count($v)]);
 $vals = $P->values; $st = $opt->state($vals);
 if (str_starts_with($backend, 'pjrt-')) {   /* the parameters and moments on the device: AdamW::step() updates them in place there (donated buffers) */
@@ -43,4 +46,5 @@ for ($s = 0; $s < $steps; $s++) {
 $tps = ($steps - 10) * $T / (microtime(true) - $t0);
 $label = str_replace([':', '@'], ['', '-'], $backend);
 file_put_contents("$out/skein.$label.json", json_encode(['loss' => $losses, 'tokens_per_s' => $tps, 'first_step_s' => $tc, 'backend' => $backend]));
-printf("skein %s: loss %.4f -> %.4f, %.0f tokens/s, first step %.1f s\n", $backend, $losses[0], end($losses), $tps, $tc);
+$xla = 0.0; foreach ($g->stats()['plans'] as $pl) $xla += ($pl['backend_info']['xla_ms'] ?? 0) / 1000;
+printf("skein %s: loss %.4f -> %.4f, %.0f tokens/s, first step %.1f s (XLA's compile %.1f s), building the graph %.1f s%s\n", $backend, $losses[0], end($losses), $tps, $tc, $xla, $buildS, $m->scanLayers ? ', layers as a scan' : '');
