@@ -69,11 +69,13 @@ stage_llama() {
   say "llama: ggml/llama.cpp with Metal (what the plugin links and what we benchmark against) and a CPU-only build (the oracle)"
   # Metal: GGML_METAL_EMBED_LIBRARY=ON compiles the .metal source at first use, so the Command Line Tools suffice. GGML_BACKEND_DL must stay OFF: the plugin never calls
   # ggml_backend_load_all(). CMAKE_BUILD_RPATH=@loader_path lets libggml.dylib find libggml-metal/-cpu/-blas next to it   [R1]
-  cmake -S "$LLAMA" -B "$LLAMA/build-metal" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_BLAS=ON \
-        -DGGML_BACKEND_DL=OFF -DLLAMA_CURL=OFF -DCMAKE_BUILD_RPATH=@loader_path
+  # GGML_ACCELERATE=OFF, GGML_BLAS=OFF: ggml-cpu's sums as on Linux (Accelerate's vDSP sums vec_sum in Float32 where ggml sums in double, which moved
+  # ggml-cpu's gradients past 1e-5; Accelerate's BLAS would multiply the larger CPU products in its own order): one meaning of ggml-cpu on every platform
+  cmake -S "$LLAMA" -B "$LLAMA/build-metal" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_BLAS=OFF \
+        -DGGML_ACCELERATE=OFF -DGGML_BACKEND_DL=OFF -DLLAMA_CURL=OFF -DCMAKE_BUILD_RPATH=@loader_path
   cmake --build "$LLAMA/build-metal" -j "$JOBS" --target llama llama-bench llama-cli
   # CPU oracle: no Metal, no Accelerate, so it is the same integer-dot-product CPU path the Linux comparisons used
-  cmake -S "$LLAMA" -B "$LLAMA/build-cpu" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_BACKEND_DL=OFF -DLLAMA_CURL=OFF \
+  cmake -S "$LLAMA" -B "$LLAMA/build-cpu" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_ACCELERATE=OFF -DGGML_BACKEND_DL=OFF -DLLAMA_CURL=OFF \
         -DCMAKE_BUILD_RPATH=@loader_path
   cmake --build "$LLAMA/build-cpu" -j "$JOBS" --target llama
   ls "$METAL_BIN"/libggml*.dylib "$METAL_BIN"/libllama.dylib

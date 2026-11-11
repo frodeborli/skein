@@ -14,7 +14,7 @@ log=$dst/build.log
 : >"$log"
 # 1. libskein and the plugins
 cmake -S "$here" -B "$dst/cmake" $CMAKE_ARGS >>"$log" 2>&1 || { cat "$log"; exit 1; }
-make -C "$dst/cmake" -j"$jobs" >>"$log" 2>&1 || { cat "$log"; exit 1; }
+cmake --build "$dst/cmake" -j "$jobs" >>"$log" 2>&1 || { cat "$log"; exit 1; }   # (any generator: Make, Ninja)
 # 2. ext-buffers
 # copies through tar (plain reads and writes; cp has hung on a ZFS source while the pool was slow to commit)
 copydir() { mkdir -p "$2" && tar -C "$1" --exclude=.git -cf - . | tar -C "$2" -xf -; }
