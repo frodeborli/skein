@@ -1,6 +1,6 @@
 <?php
 /**
- * GGUF export, the proof: a LoRA-trained Llama (lora_train.php's adapter) merged into the base weights and written as GGUF (Skein\gguf\export_llama)
+ * GGUF export, the proof: a LoRA-trained Llama (lora_train.php's adapter) merged into the base weights and written as GGUF (Skein\gguf\export())
  * in BF16, Q8_0 and Q4_K; then
  *   (a) llama.cpp loads each file and decodes greedily (tools/gguf/llama-greedy.c, built against the llama.cpp of the ggml plugin; per device: the
  *       CPU, or NGL=99 with only that GPU visible) and Skein decodes the same file on ggml on the same device (numerics "llama.cpp" for the quantised

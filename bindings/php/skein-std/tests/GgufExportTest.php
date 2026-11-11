@@ -1,5 +1,5 @@
 <?php
-/* GGUF export (Skein\gguf\export_llama, save()): the tiny Llama written as GGUF and loaded back. The proof against llama.cpp (its converter's
+/* GGUF export (Skein\gguf\export(), save()): the tiny Llama written as GGUF and loaded back. The proof against llama.cpp (its converter's
  * metadata and bytes, llama-quantize's blocks, llama.cpp's greedy tokens) is tests/tools/gguf_roundtrip.php and gguf_compare.py: they need the real model. */
 
 t('gguf: the tiny Llama exported (F32, query and key permuted to llama.cpp\'s rotary layout) and loaded back matches transformers (logits within 2e-4, every greedy token); the metadata typed as llama.cpp reads it', function () {
