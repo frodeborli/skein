@@ -1,5 +1,5 @@
 --TEST--
-pjrt: computeInto() with a destination that is also an input (the in-place update) donates that buffer to the result: the same values as without (results as if computed before anything was written), and the plan says so
+pjrt: computeInto() with a destination that is also an input (the in-place update) donates that buffer to the result: the same values as without (results as if computed before anything was written), and the plan says so (the plain executable, never run, is never compiled)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || empty(Skein\backends()['pjrt'])) die('skip no PJRT plugin (SKEIN_PJRT_PLUGIN)'); ?>
 --FILE--
@@ -14,8 +14,8 @@ $mt = Buffer::fromString(pack('g*', 1, 1, 1, 1))->view(DType::Float32, [4])->to(
 $n = (new Buffer(4))->view(DType::Float32, []);
 for ($i = 0; $i < 3; $i++) $g->computeInto(['p' => $pt, 'm' => $mt, 'n' => $n], ['p' => $pt, 'm' => $mt]);
 echo json_encode($pt->to(Buffers\CpuDevice::get())->jsonSerialize()), ' ', json_encode($mt->to(Buffers\CpuDevice::get())->jsonSerialize()), ' ', $n->value, "\n";
-foreach ($g->stats()['plans'] as $pl) echo json_encode($pl['outputs']), ': ', $pl['backend_info']['donation_variants'], " donating executable(s)\n";
+foreach ($g->stats()['plans'] as $pl) echo json_encode($pl['outputs']), ': ', $pl['backend_info']['donation_variants'], " donating executable(s), the plain one ", $pl['backend_info']['plain_compiled'] ? 'compiled' : 'never compiled', "\n";
 ?>
 --EXPECT--
 [-1.5550000667572021,-2.005000114440918,-2.455000162124634,-2.9049999713897705] [1.5390000343322754,3.749000072479248,5.9589996337890625,8.168999671936035] 1.6099996566772
-["p","m","n"]: 1 donating executable(s)
+["p","m","n"]: 1 donating executable(s), the plain one never compiled

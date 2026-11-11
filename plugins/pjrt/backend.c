@@ -530,8 +530,7 @@ static sk_status pj_compile(void *state, const sk_program *p, const char *const 
 		if (f) { fwrite(ZSTR_VAL(pl->hm.text.s), 1, ZSTR_LEN(pl->hm.text.s), f); fclose(f); }
 	}
 	if (pl->nmesh && (size_t)pl->nparts > ndev) { sk_status st = failf(SK_E_VALUE, "pjrt: a mesh of %lld devices, the plugin has %zu (XLA's CPU plugin: SKEIN_PJRT_CPU_DEVICES)", (long long)pl->nparts, ndev); pj_free_plan(NULL, pl); return st; }
-	sk_status st = get_executable(pl, &pl->hm, &pl->ee);
-	if (st != SK_OK) { pj_free_plan(NULL, pl); return st; }
+	/* (the executable is compiled at the first run that needs it: a plan whose runs all donate never compiles the plain one) */
 	pl->pbuf = calloc(pl->hm.narg + 1, sizeof *pl->pbuf);
 	pl->sbuf = calloc(pl->hm.narg + 1, sizeof *pl->sbuf);
 	pl->sval = calloc(pl->hm.narg + 1, sizeof *pl->sval);
@@ -635,7 +634,7 @@ static sk_status pj_run_spmd(plan *pl, const DLManagedTensorVersioned *const *pa
 	uint32_t na = pl->hm.narg, no = pl->hm.nout;
 	int nd = (int)pl->nparts;
 	PJRT_Buffer **args = calloc((size_t)nd * (na + 1), sizeof *args), **outs = calloc((size_t)nd * (no + 1), sizeof *outs);
-	sk_status st = SK_OK;
+	sk_status st = pl->ee ? SK_OK : get_executable(pl, &pl->hm, &pl->ee);
 	for (uint32_t k = 0; k < na && st == SK_OK; k++) {
 		const sk_step *s = &pl->p->steps[pl->hm.arg_slot[k]];
 		DLTensor h;
@@ -737,7 +736,7 @@ static sk_status pj_run(void *state, void *plan_, const DLManagedTensorVersioned
 	for (uint32_t k = 0; k < na && st == SK_OK; k++) { st = arg_buffer(pl, k, params, inputs, scalars, &args[k], &own[k]); keep[k] = k; }
 	/* donation: a destination that is also an input (computeInto's in-place update, results as if computed before anything was written): that
 	 * argument's buffer is given to the result (an executable whose result aliases the argument: compiled once per pattern) */
-	exe_entry *exe = pl->ee;
+	exe_entry *exe = NULL;
 	uint32_t nkeep = na;
 	int32_t *alias = NULL;
 	for (uint32_t i = 0; i < no && st == SK_OK; i++) {
@@ -767,6 +766,10 @@ static sk_status pj_run(void *state, void *plan_, const DLManagedTensorVersioned
 		}
 	}
 	free(alias);
+	if (!exe && st == SK_OK) {   /* the plain executable, compiled at its first use */
+		if (!pl->ee) st = get_executable(pl, &pl->hm, &pl->ee);
+		exe = pl->ee;
+	}
 	tb = now_ms();
 	if (st == SK_OK) {
 		PJRT_ExecuteOptions eo = { .struct_size = PJRT_ExecuteOptions_STRUCT_SIZE, .non_donatable_input_indices = keep, .num_non_donatable_input_indices = nkeep };
@@ -814,9 +817,10 @@ static void pj_plan_info(void *state, void *plan_, char *buf, size_t n)
 {
 	plan *pl = plan_;
 	(void)state;
-	if (!pl || !pl->ee) return;
-	int o = snprintf(buf, n, "{\"device\":\"%s\",\"precision\":\"%s\",\"executable\":\"%s\",\"xla_ms\":%.17g,\"key\":\"%s\",\"donation_variants\":%u",
-		dnames[pl->dev], pl->prec, pl->ee->from_disk ? "disk cache" : "compiled", pl->ee->ms, pl->ee->key, pl->nvar);
+	const exe_entry *e = pl ? (pl->ee ? pl->ee : pl->nvar ? pl->var[0].ee : NULL) : NULL;   /* (the plain executable, else the first donating one) */
+	if (!e) return;
+	int o = snprintf(buf, n, "{\"device\":\"%s\",\"precision\":\"%s\",\"executable\":\"%s\",\"xla_ms\":%.17g,\"key\":\"%s\",\"plain_compiled\":%s,\"donation_variants\":%u",
+		dnames[pl->dev], pl->prec, e->from_disk ? "disk cache" : "compiled", e->ms, e->key, pl->ee ? "true" : "false", pl->nvar);
 	if (o > 0 && (size_t)o < n && pl->nmesh) o += snprintf(buf + o, n - (size_t)o, ",\"partitions\":%lld", (long long)pl->nparts);
 	if (o > 0 && (size_t)o < n) snprintf(buf + o, n - (size_t)o, "}");
 }
