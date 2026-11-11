@@ -315,6 +315,11 @@ ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_quantized, 0, 3, Skein\\Exp
 	ZEND_ARG_TYPE_INFO(0, shape, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_quantize_blocks, 0, 2, Buffers\\Tensor, 0)
+	ZEND_ARG_OBJ_INFO(0, x, Buffers\\Tensor, 0)
+	ZEND_ARG_TYPE_INFO(0, format, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_quantize, 0, 1, Skein\\Expression, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, 0, NULL)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, format, IS_STRING, 0, "\'q8_1\'")
@@ -504,6 +509,7 @@ ZEND_FUNCTION(Skein_eager);
 ZEND_FUNCTION(Skein_adamw);
 ZEND_FUNCTION(Skein_causal_conv1d);
 ZEND_FUNCTION(Skein_quantized);
+ZEND_FUNCTION(Skein_quantize_blocks);
 ZEND_FUNCTION(Skein_quantize);
 ZEND_FUNCTION(Skein_op_schema);
 ZEND_FUNCTION(Skein_grad);
@@ -602,6 +608,7 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "adamw"), zif_Skein_adamw, arginfo_Skein_adamw, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "causal_conv1d"), zif_Skein_causal_conv1d, arginfo_Skein_causal_conv1d, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "quantized"), zif_Skein_quantized, arginfo_Skein_quantized, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "quantize_blocks"), zif_Skein_quantize_blocks, arginfo_Skein_quantize_blocks, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "quantize"), zif_Skein_quantize, arginfo_Skein_quantize, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "op_schema"), zif_Skein_op_schema, arginfo_Skein_op_schema, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "grad"), zif_Skein_grad, arginfo_Skein_grad, 0, NULL, NULL)

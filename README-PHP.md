@@ -84,6 +84,7 @@ docblocks in `bindings/php/skein.stub.php` give the exact definitions.
 | `matmul_nbits($x, $b, $scales, $zeros, $n, $k, $block)` | 4-bit weight product (AWQ / ONNX MatMulNBits) |
 | `quantized($bytes, $format, $shape)` | a GGUF block-quantised tensor (q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k) over its raw bytes, zero-copy; `cast()` dequantises it bit-exactly as llama.cpp does |
 | `quantize($x, 'q8_1')` | llama.cpp's activation quantisation, bit-exact |
+| `quantize_blocks($x, 'q8_0' \| 'q4_k')` | a host Float32 tensor's GGUF blocks as bytes (a UInt8 tensor), bit-exact with llama-quantize (no importance matrix); `quantized()` reads them back |
 
 **Exactness and tolerances**
 - Exact operations are bit-identical across backends.

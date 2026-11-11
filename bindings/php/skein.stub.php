@@ -384,6 +384,12 @@ function causal_conv1d(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression
  */
 function quantized(\Buffers\Tensor $bytes, string $format, array $shape): Expression {}
 /**
+ * The blocks of $x (a host Float32 Tensor, contiguous, its last dimension whole blocks: 32 for "q8_0", 256 for "q4_k") in a GGUF format: the bytes
+ * llama.cpp's quantize_row_q8_0_ref and quantize_row_q4_K_ref write (llama-quantize without an importance matrix), bit for bit. A UInt8 Tensor
+ * [..., the bytes of a row]; quantized($blocks, $format, $x->shape) reads it back.
+ */
+function quantize_blocks(\Buffers\Tensor $x, string $format): \Buffers\Tensor {}
+/**
  * x quantised as llama.cpp quantises the activation of its integer products: "q8_1", blocks of 32 along the last axis (whole blocks), d = max|x| / 127
  * (Float16), q = round(x * (1 / d)) half away from zero (quantize_row_q8_1_ref, bit for bit, of x as Float32). Like a quantized() tensor, the result is
  * read by cast() only: cast(quantize($x), DType::Float32) is q * d. Kernels that multiply it by a block-quantised weight with integer dot products

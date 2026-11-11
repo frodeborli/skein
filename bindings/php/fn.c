@@ -1273,6 +1273,48 @@ ZEND_FUNCTION(Skein_quantize)
 	RETURN_EXPR(r);
 }
 
+static void ps_free_blocks(void *p) { free(p); }
+
+/* the blocks of a host Float32 tensor in a GGUF format (llama.cpp's reference quantisers, bit for bit): a UInt8 tensor [..., bytes of a row] */
+ZEND_FUNCTION(Skein_quantize_blocks)
+{
+	zend_object *t, *buf;
+	zend_string *fmt;
+	buffers_tensor_info ti;
+	buffers_buffer_info bi;
+	sk_dtype_info di;
+	int dt;
+	int64_t last, rows = 1, acc = 1, shape[BUFFERS_MAX_NDIM];
+	uint64_t rb;
+	uint8_t *out;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2) Z_PARAM_OBJ_OF_CLASS(t, buffers_get_class(BUFFERS_CE_TENSOR)) Z_PARAM_STR(fmt) ZEND_PARSE_PARAMETERS_END();
+	if (zend_string_equals_literal(fmt, "q8_0")) dt = SK_Q8_0;
+	else if (zend_string_equals_literal(fmt, "q4_k")) dt = SK_Q4_K;
+	else { zend_argument_value_error(2, "must be \"q8_0\" or \"q4_k\""); RETURN_THROWS(); }
+	if (buffers_tensor_get_info(t, &ti) == FAILURE || buffers_buffer_get_info(ti.buffer, &bi) == FAILURE) RETURN_THROWS();
+	if (ti.dtype != BUFFERS_DT_FLOAT32 || !bi.host_accessible || ti.ndim < 1) { zend_argument_type_error(1, "must be a host Float32 Tensor of at least one dimension"); RETURN_THROWS(); }
+	for (int i = ti.ndim - 1; i >= 0; i--) { if (ti.shape[i] > 1 && ti.strides[i] != acc) { zend_argument_value_error(1, "must be contiguous"); RETURN_THROWS(); } acc *= ti.shape[i]; }
+	if (buffers_buffer_ensure_ready(ti.buffer) == FAILURE) RETURN_THROWS();
+	sk_dtype_describe((sk_dtype)dt, &di);
+	last = ti.shape[ti.ndim - 1];
+	if (last % di.block_elems) { zend_argument_value_error(1, "must have a last dimension of whole blocks of %u", di.block_elems); RETURN_THROWS(); }
+	for (int i = 0; i < ti.ndim - 1; i++) rows *= ti.shape[i];
+	rb = sk_dtype_bytes((sk_dtype)dt, last);
+	out = malloc(rows * rb > 0 ? rows * rb : 1);
+	if (!out) { zend_throw_error(NULL, "quantize_blocks(): out of memory"); RETURN_THROWS(); }
+	for (int64_t r = 0; r < rows; r++) sk_convert(SK_FLOAT32, ti.data + r * last * 4, 1, (sk_dtype)dt, out + r * rb, 1, last);
+	buf = buffers_buffer_create_foreign(out, rows * rb, true, NULL, ps_free_blocks, out);
+	memcpy(shape, ti.shape, sizeof(int64_t) * ti.ndim);
+	shape[ti.ndim - 1] = (int64_t)rb;
+	{
+		zend_object *v = buffers_tensor_create(buf, BUFFERS_DT_UINT8, ti.ndim, shape, NULL, 0);
+		OBJ_RELEASE(buf);
+		if (!v) RETURN_THROWS();
+		RETURN_OBJ(v);
+	}
+}
+
 ZEND_FUNCTION(Skein_quantized)
 {
 	zend_object *t;

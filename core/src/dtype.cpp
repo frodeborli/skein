@@ -267,8 +267,162 @@ void store(int dt, uint8_t *p, int64_t i, const wide *w)
 	case SK_BCOMPLEX32: st<uint16_t>(p + i * 4, buf_enc_BFLOAT16(w->cls == K_COMPLEX ? w->re : d)); st<uint16_t>(p + i * 4 + 2, buf_enc_BFLOAT16(w->im)); return;
 	case SK_COMPLEX64: st<float>(p + i * 8, (float)(w->cls == K_COMPLEX ? w->re : d)); st<float>(p + i * 8 + 4, (float)w->im); return;
 	case SK_COMPLEX128: st<double>(p + i * 16, w->cls == K_COMPLEX ? w->re : d); st<double>(p + i * 16 + 8, w->im); return;
-	default: return;   /* the block-quantised formats are read only (cast() into them is a type error), but Q8_1: by blocks, in convert() */
+	default: return;   /* the block-quantised formats are read only (cast() into them is a type error), but Q8_0, Q4_K and Q8_1: by blocks, in convert() */
 	}
+}
+
+/* llama.cpp's reference quantisers (ggml-quants.c), operation for operation in Float32 so the bytes are its bytes (no contraction into FMAs:
+ * ggml-base is built without them) */
+#if defined(__clang__)
+#define SK_NO_CONTRACT
+#elif defined(__GNUC__)
+#define SK_NO_CONTRACT __attribute__((optimize("fp-contract=off")))
+#else
+#define SK_NO_CONTRACT
+#endif
+
+static inline int nearest_int(float fval)   /* round half to even, |fval| <= 4194303 */
+{
+	float val = fval + 12582912.f;
+	int i;
+	memcpy(&i, &val, sizeof(int));
+	return (i & 0x007fffff) - 0x00400000;
+}
+
+static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+
+/* quantize_row_q8_0_ref, one block of 32: d = max|x| / 127, q = roundf(x * (1 / d)) */
+SK_NO_CONTRACT static void quant_q8_0(const float *x, uint8_t *b)
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+	float amax = 0.0f;
+	for (int j = 0; j < 32; j++) amax = std::max(amax, std::fabs(x[j]));
+	const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+	put16(b, buf_enc_FLOAT16(d));
+	for (int j = 0; j < 32; j++) b[2 + j] = (uint8_t)(int8_t)roundf(x[j] * id);
+}
+
+/* make_qkx2_quants: the scale and (negated) min of 4-bit levels L for n values with weights, by a search over nstep + 1 inverse scales */
+SK_NO_CONTRACT static float make_qkx2_quants(int n, int nmax, const float *x, const float *weights, uint8_t *L, float *the_min, uint8_t *Laux,
+	float rmin, float rdelta, int nstep)
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+	float min = x[0], max = x[0], sum_w = weights[0], sum_x = sum_w * x[0];
+	for (int i = 1; i < n; ++i) {
+		if (x[i] < min) min = x[i];
+		if (x[i] > max) max = x[i];
+		float w = weights[i];
+		sum_w += w;
+		sum_x += w * x[i];
+	}
+	if (min > 0) min = 0;
+	if (max == min) {
+		for (int i = 0; i < n; ++i) L[i] = 0;
+		*the_min = -min;
+		return 0.f;
+	}
+	float iscale = nmax / (max - min), scale = 1 / iscale, best_error = 0;
+	for (int i = 0; i < n; ++i) {
+		int l = nearest_int(iscale * (x[i] - min));
+		L[i] = (uint8_t)std::max(0, std::min(nmax, l));
+		float diff = scale * L[i] + min - x[i];
+		diff = diff * diff;
+		best_error += weights[i] * diff;
+	}
+	if (nstep < 1) {
+		*the_min = -min;
+		return scale;
+	}
+	for (int is = 0; is <= nstep; ++is) {
+		iscale = (rmin + rdelta * is + nmax) / (max - min);
+		float sum_l = 0, sum_l2 = 0, sum_xl = 0;
+		for (int i = 0; i < n; ++i) {
+			int l = nearest_int(iscale * (x[i] - min));
+			l = std::max(0, std::min(nmax, l));
+			Laux[i] = (uint8_t)l;
+			float w = weights[i];
+			sum_l += w * l;
+			sum_l2 += w * l * l;
+			sum_xl += w * l * x[i];
+		}
+		float D = sum_w * sum_l2 - sum_l * sum_l;
+		if (D > 0) {
+			float this_scale = (sum_w * sum_xl - sum_x * sum_l) / D;
+			float this_min = (sum_l2 * sum_x - sum_l * sum_xl) / D;
+			if (this_min > 0) {
+				this_min = 0;
+				this_scale = sum_xl / sum_l2;
+			}
+			float cur_error = 0;
+			for (int i = 0; i < n; ++i) {
+				float diff = this_scale * Laux[i] + this_min - x[i];
+				diff = diff * diff;
+				cur_error += weights[i] * diff;
+			}
+			if (cur_error < best_error) {
+				for (int i = 0; i < n; ++i) L[i] = Laux[i];
+				best_error = cur_error;
+				scale = this_scale;
+				min = this_min;
+			}
+		}
+	}
+	*the_min = -min;
+	return scale;
+}
+
+/* quantize_row_q4_K_ref, one block of 256: d, dmin (Float16), 12 bytes of 6-bit scales and mins of 8 sub-blocks, 128 bytes of nibbles */
+SK_NO_CONTRACT static void quant_q4_k(const float *x, uint8_t *b)
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+	uint8_t L[256], Laux[32], *sc = b + 4, *q = b + 16;
+	float weights[32], mins[8], scales[8], max_scale = 0, max_min = 0;
+
+	for (int j = 0; j < 8; ++j) {
+		float sum_x2 = 0;
+		for (int l = 0; l < 32; ++l) sum_x2 += x[32 * j + l] * x[32 * j + l];
+		float av_x = sqrtf(sum_x2 / 32);
+		for (int l = 0; l < 32; ++l) weights[l] = av_x + std::fabs(x[32 * j + l]);
+		scales[j] = make_qkx2_quants(32, 15, x + 32 * j, weights, L + 32 * j, &mins[j], Laux, -1.f, 0.1f, 20);
+		if (scales[j] > max_scale) max_scale = scales[j];
+		if (mins[j] > max_min) max_min = mins[j];
+	}
+	float inv_scale = max_scale > 0 ? 63.f / max_scale : 0.f, inv_min = max_min > 0 ? 63.f / max_min : 0.f;
+	memset(sc, 0, 12);
+	for (int j = 0; j < 8; ++j) {
+		uint8_t ls = (uint8_t)nearest_int(inv_scale * scales[j]), lm = (uint8_t)nearest_int(inv_min * mins[j]);
+		ls = std::min<uint8_t>(63, ls);
+		lm = std::min<uint8_t>(63, lm);
+		if (j < 4) {
+			sc[j] = ls;
+			sc[j + 4] = lm;
+		} else {
+			sc[j + 4] = (uint8_t)((ls & 0xF) | ((lm & 0xF) << 4));
+			sc[j - 4] |= (uint8_t)((ls >> 4) << 6);
+			sc[j - 0] |= (uint8_t)((lm >> 4) << 6);
+		}
+	}
+	uint16_t dh = buf_enc_FLOAT16(max_scale / 63.f), mh = buf_enc_FLOAT16(max_min / 63.f);
+	put16(b, dh);
+	put16(b + 2, mh);
+	const float dd = (float)buf_dec_FLOAT16(dh), dm0 = (float)buf_dec_FLOAT16(mh);
+	for (int j = 0; j < 8; ++j) {
+		uint8_t s, m;
+		if (j < 4) { s = sc[j] & 63; m = sc[j + 4] & 63; }
+		else { s = (uint8_t)((sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4)); m = (uint8_t)((sc[j + 4] >> 4) | ((sc[j] >> 6) << 4)); }
+		const float d = dd * s;
+		if (!d) continue;
+		const float dm = dm0 * m;
+		for (int ii = 0; ii < 32; ++ii) L[32 * j + ii] = (uint8_t)std::max(0, std::min(15, nearest_int((x[32 * j + ii] + dm) / d)));
+	}
+	for (int j = 0; j < 256; j += 64, q += 32)
+		for (int l = 0; l < 32; ++l) q[l] = (uint8_t)(L[j + l] | (L[j + l + 32] << 4));
 }
 
 } // namespace
@@ -278,6 +432,20 @@ void convert(int src_dtype, const uint8_t *src, int64_t src_stride, int dst_dtyp
 	bool sp = dtypes[src_dtype].size == 0, dp = dtypes[dst_dtype].size == 0;
 
 	std::call_once(tab_once, tab_init);
+	if (dst_dtype == SK_Q8_0 || dst_dtype == SK_Q4_K) {   /* whole blocks (n a multiple of 32 or 256, dst the first block): llama.cpp's reference quantisers of the values as Float32 */
+		const int be = dtypes[dst_dtype].block, bb = dtypes[dst_dtype].block_bytes;
+		float v[256];
+		for (int64_t k0 = 0; k0 + be <= n; k0 += be) {
+			for (int j = 0; j < be; j++) {
+				wide w;
+				load(src_dtype, src, sp ? k0 + j : (k0 + j) * src_stride, &w);
+				v[j] = (float)w.re;
+			}
+			if (dst_dtype == SK_Q8_0) quant_q8_0(v, dst + (k0 / be) * bb);
+			else quant_q4_k(v, dst + (k0 / be) * bb);
+		}
+		return;
+	}
 	if (dst_dtype == SK_Q8_1) {   /* whole blocks of 32 (n a multiple of 32, dst the first block): quantize_row_q8_1_ref of the values as Float32, bit for bit */
 		for (int64_t k0 = 0; k0 + 32 <= n; k0 += 32) {
 			float v[32], amax = 0.0f;

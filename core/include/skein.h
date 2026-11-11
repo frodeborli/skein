@@ -106,7 +106,8 @@ typedef enum sk_dtype {
 	 * llama.cpp's to_float() (Float32) converted to the target. DLPack: code SK_DLPACK_QUANT + (dtype - SK_Q4_0), bits as below, lanes 1.
 	 * Q8_1 (ggml's: blocks of 32 int8 q, the scale d and s = d * sum(q), both Float16) is also made: cast(x, Q8_1) quantises a Float32 x as
 	 * llama.cpp's quantize_row_q8_1_ref (d = max|x| / 127, q = round(x * (1 / d)), half away from zero); its value is q * d. The activation of
-	 * llama.cpp's integer products (skein-std: a GGUF model with numerics "llama.cpp") */
+	 * llama.cpp's integer products (skein-std: a GGUF model with numerics "llama.cpp"). sk_convert() also writes Q8_0 and Q4_K by whole blocks, as
+ * llama.cpp's quantize_row_q8_0_ref and quantize_row_q4_K_ref (llama-quantize without an importance matrix), bit for bit: GGUF export */
 	SK_Q4_0, SK_Q4_1, SK_Q5_0, SK_Q8_0, SK_Q4_K, SK_Q5_K, SK_Q6_K, SK_Q8_1,
 	SK_DTYPE_COUNT
 } sk_dtype;

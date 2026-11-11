@@ -36,7 +36,8 @@
             "src/tokenizers/functions.php",
             "src/models/functions.php",
             "src/nn/functions.php",
-            "src/nn/init.php"
+            "src/nn/init.php",
+            "src/gguf/functions.php"
         ]
     }
 }
