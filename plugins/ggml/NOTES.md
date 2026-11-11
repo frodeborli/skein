@@ -327,3 +327,77 @@ on ggml-vulkan (exact):
 llama.cpp itself (same order): CUDA 461 / 595 / 348 / 304 / 234 / 155 / 207, Vulkan 391 / 477 / 284 / 273 / 194 / 123 / 152, CPU 17.0 / 34.0 / 20.8 /
 13.7 / 12.4 / 5.9 / 7.5. ggml-vulkan (exact) is now 75-93 % of llama.cpp Vulkan (Mistral 93 %, Llama Q4_K_M 85 %); ggml-cuda with llama.cpp's numerics
 63-84 % of llama.cpp CUDA. (The CPU columns vary with the box's load: two runs of Llama Q8_0 gave 20.2 and 23.8.)
+
+## Round 17: the shapes ggml fuses
+
+### What ggml fuses (~/llama.cpp, the tree the plugin builds against)
+
+ggml-vulkan (ggml_backend_vk_graph_compute, in this order; every pattern needs consecutive nodes, each intermediate read by the next only, and the
+same shapes along the chain — ggml_can_fuse / ggml_can_fuse_subgraph with explicit edges):
+- MULTI_ADD: a run of ADDs, all Float32, the same shape, aligned (one kernel for up to 9).
+- MUL_MAT_ADD, MUL_MAT_ADD_ADD: a matrix-vector product (one row) then adds of a same-shape, same-stride Float32 operand (bias, residual).
+- MUL_MAT_ID_ADD_ID(_MUL), MUL_MAT_ID_MUL: experts' product, bias by expert id, scale [1, k] per expert (mat-vec only, contiguous scale).
+- RMS_NORM_MUL_ROPE_VIEW_SET_ROWS, RMS_NORM_MUL_ROPE, RMS_NORM_MUL: Float32 contiguous; the rope NORM or NEOX, rows of at most 1024; the view
+  must flatten two dims of the rope's result into one (the cache row of all heads of a position), set_rows with I64 rows.
+- ROPE_VIEW_SET_ROWS (the same view condition), SSM_CONV(+ADD)+SILU, SNAKE (mul, sin, sqr, mul, add).
+- TOPK_MOE in five shapes (early softmax with and without the normalisation, late softmax, sigmoid and sqrt(softplus) with bias): the exact node
+  sequences of llama.cpp's build_moe_ffn, e.g. soft_max, reshape, argsort, view, get_rows, reshape, sum_rows, clamp, div, reshape.
+- ggml_vk_graph_optimize reorders a graph so these become consecutive: it pulls a ROPE to its RMS_NORM+MUL only when the rope's positions (and
+  factors) are leaves, and a VIEW+SET_ROWS to its ROPE; it keeps TOPK_MOE and SNAKE sequences that are already in order.
+
+ggml-cuda (ggml_cuda_graph_evaluate_and_capture): topk_moe (the same sequences), ROPE+VIEW+SET_ROWS, SNAKE, runs of ADD or MUL, MUL_MAT(+bias)+
+MUL_MAT(+bias)+GLU (gate, up and the GLU in one product kernel, also for MUL_MAT_ID), MUL_MAT+ADD bias, RMS_NORM+MUL(+ADD), SSM_CONV(+ADD)+SILU,
+UNARY+MUL (silu, sigmoid, softplus), RELU+SQR, SCALE+TANH+SCALE. ggml-cuda's graph_optimize exists too.
+
+Neither backend caches recorded work between identical steps on Vulkan: ggml-vulkan records every node's dispatch on every compute (batched
+submits overlap the recording with the GPU). Our usage does not defeat anything there (no cache to hit; the plan's graph, allocation and bound
+addresses stay the same from step to step). The host side: about 1.9 ms of CPU for 595 nodes (about 7 us a dispatch) against 2.5 ms of GPU for
+Llama 3.2 1B, overlapped. ggml-cuda's CUDA graphs do engage (round 14).
+
+### What changed (commits 981640d, c183f51 and the one after)
+
+- The plugin calls the backend's graph_optimize (ggml_backend_sched does it before every compute; we compute the graph directly).
+- rope's positions written position + iota(T) become an I32 leaf (as llama.cpp's inp_pos) without a reshape node: Vulkan's RMS_NORM_MUL_ROPE
+  now fires for every q/k norm (Qwen3, Gemma 3, Qwen3-30B-A3B).
+- llama.cpp numerics on CUDA and the CPU: the integer products get the unquantised activation and quantise it themselves (no quantise and
+  dequantise pair: 130 kernels a step for Llama 1B, 192 for the MoE).
+- The MoE: the router as llama.cpp's sequence (TOPK_MOE_EARLY_SOFTMAX_NORM), the expert weighting on mul_mat_id's result (MUL_MAT_ID_MUL), the
+  sum over experts as views and adds (MULTI_ADD, the residual add joining), the gate/up GLU on mul_mat_id's results with shared activation and
+  ids tensors (CUDA's fused gate+up+GLU product).
+
+| model | Vulkan dispatches (ours / llama.cpp) | CUDA kernels (ours / llama.cpp) | ggml-vulkan exact (llama.cpp Vulkan) | ggml-cuda llama.cpp numerics (llama.cpp CUDA) |
+|---|---|---|---|---|
+| Llama 3.2 1B Q8_0 | 279 -> 272 / 229 | 483 -> 353 / 310 | 338 -> 342-349 (391) | 372 -> 406-415 (461) |
+| Qwen3 1.7B Q8_0 | 515 -> 452 / 397 | 649 / 594 | 237 -> 247-252 (273) | 235 -> 279-283 (304) |
+| Gemma 3 1B Q8_0 | 527 / 499 | 658 / 657 | 233 -> 250-274 (284) | 267 -> 302-329 (348) |
+| Qwen3-30B-A3B Q4_K_M | 1,376 -> 898 / 821 | 1,665 -> 1,329 / 1,254 | 115 -> 144 (152) | 128 -> 183-185 (207) |
+
+(Ranges: two runs; the 3090's clocks vary by a few percent between runs.) Tokens: unchanged against llama.cpp on each device (identical, but
+Gemma 3 on CUDA at token 0 and Qwen3 with llama.cpp numerics on Vulkan at token 4, both near-ties as in round 15).
+
+### The gap left, and why
+
+- **KV cache writes (16-28 dispatches a step):** llama.cpp's cache is row-major per position ([MAX, Hk*D]); a rope's result is viewed flat and
+  written with set_rows, which ggml fuses into the rope (ROPE_VIEW_SET_ROWS, and with the norm on Vulkan). attention_kv's cache is [B, Hk, MAX, D]
+  (ONNX Runtime's GroupQueryAttention layout); set_rows writes per head, and no ggml fusion covers that. Changing the cache layout would change
+  attention_kv's definition; not done.
+- **Argmax on the GPU (about 25 dispatches, ~100 us a step):** llama.cpp samples on the host from the logits; skein's step computes the first
+  index of the largest on the device (two-pass now, round 16). Small, but it is most of the remaining CUDA/Vulkan kernel difference for 1B models.
+- **Host time outside the plan (~0.25 ms a step):** skein-std's Generator in PHP (feeding the token, reading the result).
+- Gemma 3 on Vulkan matches llama.cpp's dispatch count closely; its remaining difference is the cache writes.
+
+### Candidate upstream contributions (drafts; nothing goes upstream without Frode)
+
+1. **ROPE + PERMUTE/VIEW + SET_ROWS into a head-major cache** (ggml-vulkan and ggml-cuda). Pattern: rope (NORM/NEOX) of [D, H, T], a permute or
+   view to [D, T, H], set_rows into a [D, MAX, H] cache with I64 rows (per head). The fused shader already writes rows; it would index the
+   destination per head instead of one flattened row. Expected gain: one dispatch per layer per K cache (16-48 a step on our models), about
+   3 us each on the 3090 (2-4 % of a 1B step on Vulkan), for every frontend that keeps ONNX/BNSH-layout caches.
+2. **A multi-workgroup argmax** (Vulkan, CUDA): ggml_argmax runs a row in one workgroup (245 us for 128k values on the 3090). A two-pass
+   argmax (rows of 1024, then the best of the bests) takes 2 dispatches and ~9 us; with "the first index of the largest" as the tie rule it
+   would also make an exact greedy argmax one op. Expected gain for any graph that argmaxes a vocabulary on the device: ~240 us a step.
+3. **Recorded command buffers for repeated identical graphs** (Vulkan): replaying a recorded step when the graph, its allocation and the bound
+   addresses are unchanged (what CUDA graphs give ggml-cuda). Expected gain: ~1.9 ms of host CPU a step recorded once instead of each step;
+   the GPU time does not change, but small models are close to host-bound on Vulkan.
+
+ORT (round 17, A3): RotaryEmbedding is not claimed. In an nsys profile of Qwen3.5 0.8B on onnxruntime CUDA the rope's decomposition (sin/cos,
+concat, elementwise) is 1-3 % of the kernel time, and the operator wants cos/sin caches by position_ids (a maximum position to size them).
