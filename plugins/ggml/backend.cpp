@@ -20,6 +20,7 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-backend-impl.h"   /* (graph_optimize: GGML_SRC_DIR) */
 
 #include <chrono>
 #include <thread>
@@ -266,7 +267,7 @@ struct InSpec { int32_t step; int index; ggml_tensor *leaf = nullptr; int dt = -
 int64_t attr_i(const sk_step &s, const char *n, int64_t d);
 
 struct Aux { int kind; int32_t pos_step; ggml_tensor *t = nullptr; int64_t T = 0, MAX = 0, pad = 0, window = 0; };
-enum { AUX_ROWS, AUX_MASK };
+enum { AUX_ROWS, AUX_MASK, AUX_POS32 };   /* (AUX_POS32: positions p .. p + T - 1 as an I32 leaf, what ggml's ROPE and its fusions want) */
 
 struct Weight { ggml_tensor *t; };
 
@@ -716,6 +717,7 @@ bool Tr::step(uint32_t i)
 		const sk_step &a = p->steps[s.operands[0]], &bs = p->steps[s.operands[1]];
 		if (a.ndim < 2 || bs.ndim < 2) return no("a matmul of vectors");
 		ggml_tensor *wt;
+		bool direct = false;   /* the Q8_1 activation's source handed to ggml's integer product, which quantises it itself */
 		/* the products of a mixture's chosen experts: matmul(x, permute_dims(cast(take(W, ids, 0)), [0, 2, 1])), W [experts, out, in] (block-quantised
 		 * on Vulkan, as the product with a dequantised weight below), x [1 or k, 1, in]: ggml_mul_mat_id reads the chosen experts where they are */
 		/* a: the dequantisation of a Q8_1 activation (a model with llama.cpp's numerics). ggml's integer products quantise their activation to Q8_1
@@ -745,6 +747,11 @@ bool Tr::step(uint32_t i)
 				wt = v[src.operands[0]].t;
 				ggml_type wq = wt->type;
 				bool q8_dot = aq && (!cpu || wq == GGML_TYPE_Q4_0 || wq == GGML_TYPE_Q5_0 || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q4_1 || wq == GGML_TYPE_Q5_1);
+				/* ggml quantises the activation itself (to the same q and d, but where x / d is within an ulp of a half-integer: its division or rounding mode;
+				 * within the contract of Q8_1's products): give it the unquantised source, no quantise/dequantise pair. Not for MMQ's Q4_K/Q5_K (more than 8
+				 * rows on CUDA: their minimums take the float sum of what they are given, which must then be the dequantised values) */
+				int64_t rows = ggml_nelements(v[s.operands[0]].t) / v[s.operands[0]].t->ne[0];
+				if (q8_dot && !float_qmm && (cpu || rows <= 8 || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q6_K)) direct = true;
 				if (!float_qmm && !q8_dot) {   /* ggml-cuda and ggml-cpu would quantise the activation: the weight dequantised once, when the plan is made (ggml's to_float, then the cast's dtype: the cast exactly) */
 					const uint8_t *qb = param_bytes(p, src.operands[0]);
 					if (!qb && !check) return no("a block-quantised weight that is not in host memory");
@@ -766,7 +773,7 @@ bool Tr::step(uint32_t i)
 			ggml_tensor *b = f32(v[s.operands[1]].t);
 			wt = ggml_cont(g, ggml_transpose(g, b));
 		}
-		ggml_tensor *xa = cont(O(0).t);   /* a Float16 activation as it is: the product accumulates in Float32 either way */
+		ggml_tensor *xa = cont(direct ? v[p->steps[a.operands[0]].operands[0]].t : O(0).t);   /* a Float16 activation as it is: the product accumulates in Float32 either way */
 		if (!(xa->type == GGML_TYPE_F16 && wt->type == GGML_TYPE_F16)) xa = f32(xa);
 		if (wt->ne[0] != xa->ne[0]) return no("a product of mismatched shapes");
 		if (xa->ne[2] % wt->ne[2] || xa->ne[3] % wt->ne[3]) {   /* (ggml broadcasts the weight's batch only: one activation for a batch of weights, the experts of a mixture) */
@@ -979,9 +986,34 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		X = f32(cont(X));
 		int64_t D = X->ne[0], rd = attr_i(s, "rotary_dim", 0);
 		ggml_tensor *pos = cont(O(1).t), *ff = s.noperands > 2 ? f32(cont(O(2).t)) : nullptr;
+		{   /* positions written position + iota(T) (a position input of one element): a leaf filled when the plan runs, as llama.cpp's inp_pos (ggml's
+		     * reordering pulls a rope forward to its norm only when its positions are a leaf) */
+			auto thru = [&](int32_t k) { while (k >= 0 && p->steps[k].kind == SK_STEP_OP && p->steps[k].op == SKOP_RESHAPE) k = p->steps[k].operands[0]; return k; };
+			int32_t a = thru(s.operands[1]);
+			const sk_step &as = p->steps[a];
+			if (as.kind == SK_STEP_OP && as.op == SKOP_ADD) {
+				int32_t x0 = thru(as.operands[0]), x1 = thru(as.operands[1]);
+				for (int sw = 0; sw < 2; sw++, std::swap(x0, x1)) {
+					const sk_step &in_ = p->steps[x0], &ar = p->steps[x1];
+					if (in_.kind != SK_STEP_INPUT || in_.ndim > 1 || (in_.ndim == 1 && in_.dims[0] != 1)) continue;
+					if (ar.kind != SK_STEP_OP || ar.op != SKOP_ARANGE || ar.iv[0] != 0 || ar.iv[2] != 1 || ar.iv[3] || ar.iv[5]) continue;
+					int64_t T = ggml_nelements(pos);
+					ggml_tensor *leaf = nullptr;
+					for (Aux &x : pl->aux) if (x.kind == AUX_POS32 && x.pos_step == x0 && x.T == T) leaf = x.t;
+					if (!leaf) {
+						leaf = ggml_new_tensor_1d(in, GGML_TYPE_I32, T);
+						ggml_set_input(leaf);
+						Aux ax; ax.kind = AUX_POS32; ax.pos_step = x0; ax.t = leaf; ax.T = T;
+						pl->aux.push_back(ax);
+					}
+					pos = leaf;
+					break;
+				}
+			}
+		}
 		if (pos->type != GGML_TYPE_I32) return no("rope: positions of type %s", ggml_type_name(pos->type));
 		bool il = attr_i(s, "interleaved", 0) != 0;
-		ggml_tensor *r = ggml_rope_ext(g, X, ggml_reshape_1d(g, pos, ggml_nelements(pos)), ff, (int)(rd ? rd : D), il ? 0 : GGML_ROPE_TYPE_NEOX, 0,
+		ggml_tensor *r = ggml_rope_ext(g, X, ggml_n_dims(pos) == 1 ? pos : ggml_reshape_1d(g, pos, ggml_nelements(pos)), ff, (int)(rd ? rd : D), il ? 0 : GGML_ROPE_TYPE_NEOX, 0,
 			(float)attr_f(s, "theta", 10000.0), 1.0f, 0.0f, (float)attr_f(s, "attn_factor", 1.0), 0.0f, 0.0f);
 		if (!runs(r)) return no("rope: ggml's ROPE does not run these shapes here");
 		int dt = st(0).dtype;
@@ -1434,6 +1466,10 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			std::vector<int64_t> r((size_t)a.T);
 			for (int64_t k = 0; k < a.T; k++) r[k] = pos + k;
 			ggml_backend_tensor_set(a.t, r.data(), 0, r.size() * 8);
+		} else if (a.kind == AUX_POS32) {
+			std::vector<int32_t> r((size_t)a.T);
+			for (int64_t k = 0; k < a.T; k++) r[k] = (int32_t)(pos + k);
+			ggml_backend_tensor_set(a.t, r.data(), 0, r.size() * 4);
 		} else {
 			std::vector<ggml_fp16_t> m((size_t)(a.MAX * a.pad));
 			ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
@@ -1495,7 +1531,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	}
 	ggml_status gs = ggml_backend_graph_compute(pl->be, pl->gf);
 	static bool once = false;
-	if (tm && !once && ggml_graph_n_nodes(pl->gf) > 1000) {
+	if (tm && !once && ggml_graph_n_nodes(pl->gf) > 300) {
 		once = true;
 		std::map<std::string, int> h;
 		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) { ggml_tensor *t = ggml_graph_node(pl->gf, k); h[std::string(ggml_op_desc(t)) + " " + ggml_type_name(t->type)]++; }
@@ -1595,6 +1631,10 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	pl->be = backend_of(pl->dev);
 	pl->p = p;
 	if (!translate(pl.get(), p, false, why, sizeof why)) return fail(SK_E_UNSUPPORTED, "ggml: %s", why);
+	/* the backend's own reordering (what ggml_backend_sched does before a compute): it puts the nodes its fusions need next to each other
+	 * (rms_norm, mul, rope; rope, view, set_rows ...). Not public API: ggml-backend-impl.h of the same ggml tree */
+	if (pl->be->iface.graph_optimize) pl->be->iface.graph_optimize(pl->be, pl->gf);
+
 	/* weights: the captured tensors and the ones made here, uploaded once */
 	std::set<ggml_tensor *> shared;   /* the weights another plan has on the device already: used where they are */
 	{
