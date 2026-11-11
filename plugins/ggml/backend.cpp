@@ -1395,8 +1395,17 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		int64_t one[4] = { 1, 1, 1, 1 };
 		auto c1 = [&](double x) { return ggml_reshape_1d(g, filled(one, (float)x), 1); };
 		auto hat = [&](double b) { return ggml_div(g, c1(1.0), ggml_scale_bias(g, ggml_exp(g, ggml_scale(g, t, (float)std::log(b))), -1.0f, 1.0f)); };
-		ggml_tensor *prm = c1(lr);
-		for (ggml_tensor *x : { c1(b1), c1(b2), c1(eps), c1(wd), hat(b1), hat(b2) }) prm = ggml_concat(g, prm, x, 0);
+		ggml_tensor *prm;
+		if (s.noperands > 5) {   /* the hyperparameters as values of the run */
+			auto op = [&](uint32_t k) { return ggml_reshape_1d(g, f32(cont(O(k).t)), 1); };
+			auto hatv = [&](ggml_tensor *b) { return ggml_div(g, c1(1.0), ggml_scale_bias(g, ggml_exp(g, ggml_mul(g, t, ggml_log(g, b))), -1.0f, 1.0f)); };
+			ggml_tensor *B1 = op(6), *B2 = op(7);
+			prm = op(5);
+			for (ggml_tensor *x : { B1, B2, op(8), op(9), hatv(B1), hatv(B2) }) prm = ggml_concat(g, prm, x, 0);
+		} else {
+			prm = c1(lr);
+			for (ggml_tensor *x : { c1(b1), c1(b2), c1(eps), c1(wd), hat(b1), hat(b2) }) prm = ggml_concat(g, prm, x, 0);
+		}
 		pc->flags |= GGML_TENSOR_FLAG_PARAM;   /* (ggml_opt_step_adamw asks for it; ggml_set_param only takes leaves: pc is our copy) */
 		ggml_tensor *r = ggml_opt_step_adamw(g, pc, gr, mc, vc, prm);
 		if (gf) ggml_build_forward_expand(gf, r);   /* (the step updates pc, mc, vc where they are: it must run, whichever of them is read) */

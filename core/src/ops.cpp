@@ -50,7 +50,7 @@ const NOp &nop(int op)
 		{ "rope_grad", 3, 4, 1, { { "theta", SK_ATTR_FLOAT, 0, true }, { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false }, { "attn_factor", SK_ATTR_FLOAT, 1.0, false } } },
 		{ "cross_entropy", 2, 2, 1, { { "reduction", SK_ATTR_INT, 0, false }, { "ignore_index", SK_ATTR_INT, (double)SK_NO_IGNORE_INDEX, false } } },   /* reduction: 0 mean, 1 sum, 2 none */
 		{ "cross_entropy_grad", 3, 3, 1, { { "reduction", SK_ATTR_INT, 0, false }, { "ignore_index", SK_ATTR_INT, (double)SK_NO_IGNORE_INDEX, false } } },
-		{ "adamw", 5, 5, 3, { { "lr", SK_ATTR_FLOAT, 1e-3, false }, { "beta1", SK_ATTR_FLOAT, 0.9, false }, { "beta2", SK_ATTR_FLOAT, 0.999, false }, { "eps", SK_ATTR_FLOAT, 1e-8, false }, { "weight_decay", SK_ATTR_FLOAT, 1e-2, false } } },
+		{ "adamw", 5, 10, 3, { { "lr", SK_ATTR_FLOAT, 1e-3, false }, { "beta1", SK_ATTR_FLOAT, 0.9, false }, { "beta2", SK_ATTR_FLOAT, 0.999, false }, { "eps", SK_ATTR_FLOAT, 1e-8, false }, { "weight_decay", SK_ATTR_FLOAT, 1e-2, false } } },
 		{ "shard", 1, 1, 1, { { "axes", SK_ATTR_INTS, 0, true } } },
 		{ "scan", 0, 1u << 20, 0, { { "length", SK_ATTR_INT, 0, true }, { "reverse", SK_ATTR_BOOL, 0, false }, { "ncarry", SK_ATTR_INT, 0, true }, { "nxs", SK_ATTR_INT, 0, true } } },   /* (made by sk_scan: results ext->outputs) */
 	};
@@ -226,7 +226,10 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		return true;
 	}
 	case SKOP_CROSS_ENTROPY_GRAD: outs.push_back(in[1]->t); return true;   /* dy, logits, targets: dlogits */
-	case SKOP_ADAMW: outs.push_back(in[0]->t); outs.push_back(in[2]->t); outs.push_back(in[3]->t); return true;   /* p, g, m, v, t: p, m, v */
+	case SKOP_ADAMW:   /* p, g, m, v, t[, lr, beta1, beta2, eps, weight_decay]: p, m, v */
+		if (n != 5 && n != 10) { fail(SK_E_VALUE, "adamw(): p, g, m, v, t and, as values of the run, all five of lr, beta1, beta2, eps, weight_decay or none (%u operands given)", n); return false; }
+		for (uint32_t k = 4; k < n; k++) if (in[k]->t.ndim > 0) { fail(SK_E_SHAPE, "adamw(): operand %u (the step or a hyperparameter) must be 0-d", k); return false; }
+		outs.push_back(in[0]->t); outs.push_back(in[2]->t); outs.push_back(in[3]->t); return true;
 	case SKOP_SHARD: {   /* x; axes: per dimension a mesh axis (0, 1, ...) or -1 */
 		const sk_attr *ax = at.find("axes");
 		if (x->t.ndim >= 0 && (int64_t)ax->u.ints.count != x->t.ndim) { fail(SK_E_VALUE, "shard(): %zu axes for a tensor of rank %d (one per dimension: a mesh axis, or -1)", ax->u.ints.count, x->t.ndim); return false; }
@@ -659,6 +662,18 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		Ref t = b.cast(o[4], dt);
 		Ref m2 = b.add(b.mul(m, b1), b.mul(g, 1 - b1)), v2 = b.add(b.mul(v, b2), b.mul(b.mul(g, g), 1 - b2));
 		Ref c1 = b.sub(1.0, b.bin("pow", b1, t)), c2 = b.sub(1.0, b.bin("pow", b2, t));
+		if (o.size() > 5) {   /* the hyperparameters as operands (lr, beta1, beta2, eps, weight_decay: 0-d values of the run, not part of the plan) */
+			/* the scalar arithmetic (1 - beta, the bias corrections, 1 - lr wd) in the hyperparameters' own dtype (Float64: as PyTorch's Python floats), then
+			 * the values in the parameter's */
+			const Ref &L = o[5], &B1 = o[6], &B2 = o[7], &E = o[8], &W = o[9];
+			Ref th = b.cast(o[4], dtype(B1));
+			auto d = [&](const Ref &x) { return b.cast(x, dt); };
+			m2 = b.add(b.mul(m, d(B1)), b.mul(g, d(b.sub(1.0, B1))));
+			v2 = b.add(b.mul(v, d(B2)), b.mul(b.mul(g, g), d(b.sub(1.0, B2))));
+			c1 = d(b.sub(1.0, b.bin("pow", B1, th))); c2 = d(b.sub(1.0, b.bin("pow", B2, th)));
+			Ref p3 = b.sub(b.mul(p, d(b.sub(1.0, b.mul(L, W)))), b.mul(b.div(b.div(m2, c1), b.add(b.un("sqrt", Ref(b.div(v2, c2))), d(E))), d(L)));
+			return { p3, m2, v2 };
+		}
 		Ref p2 = b.sub(b.mul(p, 1 - lr * wd), b.mul(b.div(b.div(m2, c1), b.add(b.un("sqrt", Ref(b.div(v2, c2))), eps)), lr));
 		return { p2, m2, v2 };
 	}

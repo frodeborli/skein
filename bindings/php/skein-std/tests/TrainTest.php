@@ -52,7 +52,7 @@ t('train: Parameters + AdamW on llama-tiny, 10 steps: the loss falls; the parame
     $tok = [5, 17, 3, 42, 8, 99, 1, 23];
     $loss = cross_entropy(Skein\slice($m->forward(8)->outputs['logits'], [[0, 7]]), new Input('targets', DType::Int64, [7]));
     $opt = new AdamW(1e-2);
-    $g = $opt->graph($loss, $P->inputs);
+    $g = $opt->graph($loss, $P->inputs)->withBackend('reference');
     check(count($P->inputs) === 11, count($P->inputs) . ' parameters (the layers\' stacked: 9 + 2)');
     $vals = $P->values; $st = $opt->state($vals);
     $data = ['tokens' => I($tok), 'targets' => I(array_slice($tok, 1))];
@@ -60,6 +60,10 @@ t('train: Parameters + AdamW on llama-tiny, 10 steps: the loss falls; the parame
     for ($s = 1; $s <= 10; $s++) $l[] = $opt->step($g, $vals, $st, $s, $data);
     check($l[9] < 0.5 * $l[0], 'loss ' . json_encode($l));
     check(flat($vals['model.norm.weight']) !== $before && $vals['model.norm.weight'] === $P->values['model.norm.weight'], 'the parameters updated in place');
+    $opt->lr = 1e-3; $opt->beta2 = 0.99;   /* a schedule: the hyperparameters are inputs, the one plan runs on */
+    $opt->step($g, $vals, $st, 11, $data);
+    $pl = $g->stats()['plans'];
+    check(count($pl) === 1 && $pl[0]['runs'] === 11, 'one plan for every step: ' . json_encode(array_map(fn($p) => [$p['outputs'] === null, $p['runs']], $pl)));
 });
 
 t('train: the layers as a scan (CausalLM::$scanLayers): the same losses step by step as the layers unrolled, the parameters stacked either way', function () {

@@ -12,19 +12,38 @@ use function Skein\grad;
  *   p <- p - lr * weight_decay * p;  m <- beta1 m + (1 - beta1) g;  v <- beta2 v + (1 - beta2) g^2;
  *   p <- p - lr * (m / (1 - beta1^t)) / (sqrt(v / (1 - beta2^t)) + eps)
  *
- * The moments are kept in the dtype of each parameter. The step number t is an input ("adamw.step", Float32 0-d), so the graph is the same at every step.
+ * The moments are kept in the dtype of each parameter. The step number t and the hyperparameters are inputs ("adamw.step", "adamw.lr", "adamw.beta1",
+ * "adamw.beta2", "adamw.eps", "adamw.weight_decay": Float32 and Float64 0-d) given by step() from this object's properties, so the graph and its compiled plan are
+ * the same at every step: a learning-rate schedule sets $lr between steps.
  */
 final class AdamW
 {
-    public function __construct(public readonly float $lr = 1e-3, public readonly float $beta1 = 0.9, public readonly float $beta2 = 0.999,
-        public readonly float $eps = 1e-8, public readonly float $weightDecay = 1e-2)
+    public function __construct(public float $lr = 1e-3, public float $beta1 = 0.9, public float $beta2 = 0.999,
+        public float $eps = 1e-8, public float $weightDecay = 1e-2)
     {
     }
 
-    /** one update: [p', m', v'] for the parameter $p with the gradient $g and the moments $m, $v at step $t (1, 2, ...: a 0-d Float32) */
+    /** @var array<string, Input> the hyperparameters' Inputs */
+    private array $hyper = [];
+
+    /** the Input of a hyperparameter: lr, beta1, beta2, eps, weight_decay */
+    private function hyper(string $name): Input
+    {
+        return $this->hyper[$name] ??= new Input("adamw.$name", DType::Float64, []);   // (Float64: the scalar arithmetic as PyTorch's)
+    }
+
+    /** one update: [p', m', v'] for the parameter $p with the gradient $g and the moments $m, $v at step $t (1, 2, ...: a 0-d Float32); the hyperparameters are the Inputs "adamw.lr", ... */
     public function update(Tensor|Expression $p, Tensor|Expression $g, Tensor|Expression $m, Tensor|Expression $v, Tensor|Expression $t): array
     {
-        return \Skein\adamw($p, $g, $m, $v, $t, $this->lr, $this->beta1, $this->beta2, $this->eps, $this->weightDecay);   // (the named operation: a backend's optimizer kernel)
+        return \Skein\adamw($p, $g, $m, $v, $t, $this->hyper('lr'), $this->hyper('beta1'), $this->hyper('beta2'), $this->hyper('eps'), $this->hyper('weight_decay'));   // (the named operation: a backend's optimizer kernel)
+    }
+
+    /** the values of the step's inputs: adamw.step and the hyperparameters, now */
+    public function inputs(int $t): array
+    {
+        $f = fn(float $x) => Buffer::fromString(pack('e', $x))->view(DType::Float64, []);
+        return ['adamw.step' => Buffer::fromString(pack('g', (float)$t))->view(DType::Float32, []), 'adamw.lr' => $f($this->lr), 'adamw.beta1' => $f($this->beta1), 'adamw.beta2' => $f($this->beta2),
+            'adamw.eps' => $f($this->eps), 'adamw.weight_decay' => $f($this->weightDecay)];
     }
 
     /**
@@ -74,7 +93,7 @@ final class AdamW
             $into["m.$name"] = $state["m.$name"];
             $into["v.$name"] = $state["v.$name"];
         }
-        $graph->computeInto($into, $values + $state + $data + ['adamw.step' => Buffer::fromString(pack('g', (float)$t))->view(DType::Float32, [])]);
+        $graph->computeInto($into, $values + $state + $data + $this->inputs($t));
         return (float)$loss->value;
     }
 }

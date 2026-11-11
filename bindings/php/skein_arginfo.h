@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: f66849f3def58799da0c7a6632f97b393fa8b9ea */
+ * Stub hash: 14e82ea8dd7c61091760284d11f9efbb41c7c9a6 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
@@ -277,11 +277,11 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_adamw, 0, 5, IS_ARRAY, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, m, Buffers\\Tensor|Skein\\Expression, 0, NULL)
 	ZEND_ARG_OBJ_TYPE_MASK(0, v, Buffers\\Tensor|Skein\\Expression, 0, NULL)
 	ZEND_ARG_OBJ_TYPE_MASK(0, t, Buffers\\Tensor|Skein\\Expression, 0, NULL)
-	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, lr, IS_DOUBLE, 0, "0.001")
-	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, beta1, IS_DOUBLE, 0, "0.9")
-	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, beta2, IS_DOUBLE, 0, "0.999")
-	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, eps, IS_DOUBLE, 0, "1.0E-8")
-	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, weightDecay, IS_DOUBLE, 0, "0.01")
+	ZEND_ARG_OBJ_TYPE_MASK(0, lr, Buffers\\Tensor|Skein\\Expression, MAY_BE_DOUBLE, "0.001")
+	ZEND_ARG_OBJ_TYPE_MASK(0, beta1, Buffers\\Tensor|Skein\\Expression, MAY_BE_DOUBLE, "0.9")
+	ZEND_ARG_OBJ_TYPE_MASK(0, beta2, Buffers\\Tensor|Skein\\Expression, MAY_BE_DOUBLE, "0.999")
+	ZEND_ARG_OBJ_TYPE_MASK(0, eps, Buffers\\Tensor|Skein\\Expression, MAY_BE_DOUBLE, "1.0E-8")
+	ZEND_ARG_OBJ_TYPE_MASK(0, weightDecay, Buffers\\Tensor|Skein\\Expression, MAY_BE_DOUBLE, "0.01")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_causal_conv1d, 0, 3, IS_ARRAY, 0)

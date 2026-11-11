@@ -797,8 +797,8 @@ static sk_attr a_float(const char *name, double v) { sk_attr a; memset(&a, 0, si
  * Expression, several as a list */
 static void named(zval *return_value, int op, zval **zs, uint32_t nz, const sk_attr *at, size_t nat, uint32_t nout)
 {
-	ps_operand o[8];
-	sk_value v[8];
+	ps_operand o[12];
+	sk_value v[12];
 	sk_expr *out[4] = { NULL };
 	uint32_t n = 0;
 	sk_context *ctx = ps_ctx();
@@ -980,12 +980,24 @@ ZEND_FUNCTION(Skein_causal_conv1d)
 
 ZEND_FUNCTION(Skein_adamw)
 {
-	zval *zs[5];
-	double lr = 1e-3, b1 = 0.9, b2 = 0.999, eps = 1e-8, wd = 1e-2;
+	zval *zs[10] = { NULL }, dz[5];
+	double hv[5] = { 1e-3, 0.9, 0.999, 1e-8, 1e-2 };
+	uint32_t nobj = 0, ngiven;
 
 	ZEND_PARSE_PARAMETERS_START(5, 10) Z_PARAM_ZVAL(zs[0]) Z_PARAM_ZVAL(zs[1]) Z_PARAM_ZVAL(zs[2]) Z_PARAM_ZVAL(zs[3]) Z_PARAM_ZVAL(zs[4]) Z_PARAM_OPTIONAL
-		Z_PARAM_DOUBLE(lr) Z_PARAM_DOUBLE(b1) Z_PARAM_DOUBLE(b2) Z_PARAM_DOUBLE(eps) Z_PARAM_DOUBLE(wd) ZEND_PARSE_PARAMETERS_END();
-	sk_attr at[5] = { a_float("lr", lr), a_float("beta1", b1), a_float("beta2", b2), a_float("eps", eps), a_float("weight_decay", wd) };
+		Z_PARAM_ZVAL(zs[5]) Z_PARAM_ZVAL(zs[6]) Z_PARAM_ZVAL(zs[7]) Z_PARAM_ZVAL(zs[8]) Z_PARAM_ZVAL(zs[9]) ZEND_PARSE_PARAMETERS_END();
+	ngiven = (uint32_t)ZEND_NUM_ARGS() - 5;
+	for (uint32_t k = 0; k < ngiven; k++) {   /* a float: an attribute (part of the plan); a Tensor or Expression: a value of the run */
+		zval *z = zs[5 + k];
+		if (Z_TYPE_P(z) == IS_DOUBLE) hv[k] = Z_DVAL_P(z);
+		else if (Z_TYPE_P(z) == IS_LONG) hv[k] = (double)Z_LVAL_P(z);
+		else if (Z_TYPE_P(z) == IS_OBJECT) nobj++;
+		else { zend_argument_type_error(6 + k, "must be a float, a Buffers\\Tensor or a Skein\\Expression"); RETURN_THROWS(); }
+	}
+	if (nobj && nobj != 5) { zend_argument_value_error(6, "give all five of lr, beta1, beta2, eps and weightDecay as Tensors or Expressions (values of the run), or none"); RETURN_THROWS(); }
+	if (nobj) { named(return_value, PS_OP_Adamw, zs, 10, NULL, 0, 3); return; }
+	(void)dz;
+	sk_attr at[5] = { a_float("lr", hv[0]), a_float("beta1", hv[1]), a_float("beta2", hv[2]), a_float("eps", hv[3]), a_float("weight_decay", hv[4]) };
 	named(return_value, PS_OP_Adamw, zs, 5, at, 5, 3);
 }
 

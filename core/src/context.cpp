@@ -162,7 +162,7 @@ std::vector<OpDef> &defs()
 			{ "cross_entropy_grad", SK_OP_NAMED, "the gradient of cross_entropy() with respect to the logits: dy, logits, targets; result dlogits ((softmax - one_hot) dy / N for the mean). Defined by its decomposition",
 				{ P("dy", "float"), P("logits", "float"), P("targets", "integer") }, { A("reduction", SK_ATTR_INT, "as cross_entropy's", true, 0), A("ignore_index", SK_ATTR_INT, "as cross_entropy's", true, SK_NO_IGNORE_INDEX) }, { "dlogits" }, "float: relative 1e-5", "", "(decomposition)" },
 			{ "adamw", SK_OP_NAMED, "one AdamW update (torch.optim.AdamW, no amsgrad): p, g, m, v, t (the step, from 1) -> p (1 - lr wd) - lr m' / (1 - b1^t) / (sqrt(v' / (1 - b2^t)) + eps), m' = b1 m + (1 - b1) g, v' = b2 v + (1 - b2) g^2",
-				{ P("p", "float"), P("g", "float"), P("m", "float"), P("v", "float"), P("t", "float") },
+				{ P("p", "float"), P("g", "float"), P("m", "float"), P("v", "float"), P("t", "float"), P("lr", "float", true), P("beta1", "float", true), P("beta2", "float", true), P("eps", "float", true), P("weight_decay", "float", true) },
 				{ AF("lr", "", 1e-3), AF("beta1", "", 0.9), AF("beta2", "", 0.999), AF("eps", "", 1e-8), AF("weight_decay", "", 1e-2) }, { "p", "m", "v" },
 				"float: relative 1e-6 of the largest (the order of the operations of a kernel)", "", "(decomposition)" },
 			{ "shard", SK_OP_NAMED, "x itself, laid out over a device mesh (SPMD partitioning): axes, per dimension of x the mesh axis it is split along (-1: the dimension whole on every device). The mesh is the backend's (pjrt: the option mesh); elsewhere nothing",
