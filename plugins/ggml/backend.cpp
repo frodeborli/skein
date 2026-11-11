@@ -75,6 +75,8 @@ struct Dev {
 	bool cpu = false;                     /* ggml-cpu: also its Float16 x Float32 products round the activation to Float16 */
 	bool cuda = false;                    /* ggml-cuda. Its binary operations, and ggml-cpu's, claim Float32 x Float16 -> Float32 but cannot do it (binbcast.cu reads
 	                                       * the Float16 operand as Float32 and asserts; binary-ops.cpp aborts): only ggml-vulkan's are given that */
+	bool metal = false;                   /* ggml-metal: claims MUL_MAT of every block-quantised weight with a Float16 activation, but has only the
+	                                       * Float32 activation's matrix-vector kernels (kernel_mul_mv_q5_0_f16 does not exist: a failed pipeline at run time) */
 	bool unified = false;                 /* its memory is the host's (ggml-cpu, Metal on Apple silicon): physical id "host", reported host-accessible */
 	uint64_t total = 0;
 	sk_backend_device info{};
@@ -339,6 +341,7 @@ struct Tr {
 	bool float_qmm;   /* (Dev) */
 	bool cpu;
 	bool cuda;
+	bool metal;
 
 	bool no(const char *fmt, ...) __attribute__((format(printf, 2, 3)))
 	{
@@ -1703,7 +1706,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		char wkey_[96]; snprintf(wkey_, sizeof wkey_, "nb:%p:%p:%p", (const void *)qb, (const void *)sb, (const void *)zb);
 		ggml_tensor *wq = host_weight(q5 ? GGML_TYPE_Q5_0 : GGML_TYPE_Q4_0, wne, std::move(wbytes), wkey_);
 		ggml_tensor *xa = cont(O(0).t);   /* a Float16 activation as it is (the product dequantises to Float32 and accumulates in Float32) */
-		if (xa->type != GGML_TYPE_F16 && xa->type != GGML_TYPE_F32) xa = f32(xa);
+		if ((xa->type != GGML_TYPE_F16 && xa->type != GGML_TYPE_F32) || metal) xa = f32(xa);
 		ggml_tensor *y = ggml_mul_mat(g, wq, ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K));
 		ggml_mul_mat_set_prec(y, GGML_PREC_F32);
 		if (xa->type != GGML_TYPE_F32 && !runs(y)) { y = ggml_mul_mat(g, wq, ggml_reshape_2d(g, f32(xa), K, ggml_nelements(xa) / K)); ggml_mul_mat_set_prec(y, GGML_PREC_F32); }
@@ -1792,6 +1795,7 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 	tr.float_qmm = pl->dev >= 0 && devs[pl->dev].float_qmm;
 	tr.cpu = pl->dev >= 0 && devs[pl->dev].cpu;
 	tr.cuda = pl->dev >= 0 && devs[pl->dev].cuda;
+	tr.metal = pl->dev >= 0 && devs[pl->dev].metal;
 	tr.be = backend_of(pl->dev);
 	pl->gctx = ggml_init(gp);
 	pl->wctx = ggml_init(wp);
@@ -2473,6 +2477,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		x.float_qmm = kind == "vulkan" || kind == "metal";
 		x.cpu = kind == "cpu";
 		x.cuda = kind == "cuda";
+		x.metal = kind == "metal";
 		x.unified = x.cpu || kind == "metal";
 		x.name = "ggml-" + kind + ":" + std::to_string(idx);
 		size_t fr = 0, tot = 0;
