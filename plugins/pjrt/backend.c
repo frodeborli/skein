@@ -1013,6 +1013,77 @@ static sk_status pj_memory(void *state, const char *device, uint64_t *used, uint
 	return SK_OK;
 }
 
+/* ---- asynchronous runs (round 27) ----
+ * run_async runs pj_run on a thread of its own and completes the job there: with Skein\set_waiter() a compute() inside a Fiber returns to the
+ * caller's other work (the next batch of a data loader) while XLA computes. Every entry point that touches the plugin's state (plans, executables,
+ * the upload cache, the scalar buffers) holds one recursive lock, so a run on that thread and a call on the binding's thread take turns; the
+ * results' deleters only destroy PJRT buffers (thread safe). A run that fails there completes with SK_E_UNSUPPORTED: libskein makes it again
+ * synchronously, where the failure is reported with its message. */
+static pthread_mutex_t call_mu;
+static pthread_once_t call_once = PTHREAD_ONCE_INIT;
+static void call_mu_init(void)
+{
+	pthread_mutexattr_t a;
+	pthread_mutexattr_init(&a);
+	pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+	pthread_mutex_init(&call_mu, &a);
+	pthread_mutexattr_destroy(&a);
+}
+static void lock_calls(void) { pthread_once(&call_once, call_mu_init); pthread_mutex_lock(&call_mu); }
+static void unlock_calls(void) { pthread_mutex_unlock(&call_mu); }
+
+static sk_status L_compile(void *s, const sk_program *p, const char *const *o, size_t n, void **out) { lock_calls(); sk_status st = pj_compile(s, p, o, n, out); unlock_calls(); return st; }
+static void L_free_plan(void *s, void *p) { lock_calls(); pj_free_plan(s, p); unlock_calls(); }
+static sk_status L_run(void *s, void *p, const DLManagedTensorVersioned *const *pa, const DLManagedTensorVersioned *const *in, const sk_scalar *sc, DLManagedTensorVersioned **out)
+{ lock_calls(); sk_status st = pj_run(s, p, pa, in, sc, out); unlock_calls(); return st; }
+static sk_status L_transfer(void *s, const DLManagedTensorVersioned *src, const char *d, DLManagedTensorVersioned **out) { lock_calls(); sk_status st = pj_transfer(s, src, d, out); unlock_calls(); return st; }
+static sk_status L_copy(void *s, DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src) { lock_calls(); sk_status st = pj_copy(s, dst, src); unlock_calls(); return st; }
+static void L_plan_info(void *s, void *p, char *buf, size_t n) { lock_calls(); pj_plan_info(s, p, buf, n); unlock_calls(); }
+
+typedef struct {
+	void *plan;
+	const DLManagedTensorVersioned *const *params, *const *inputs;
+	const sk_scalar *scalars;
+	DLManagedTensorVersioned **outputs;
+	sk_completion *done;
+	uint32_t nout;
+	bool *was_null;
+} arun;
+
+static void *arun_main(void *a_)
+{
+	arun *a = a_;
+	lock_calls();
+	sk_status st = pj_run(NULL, a->plan, a->params, a->inputs, a->scalars, a->outputs);
+	unlock_calls();
+	if (st != SK_OK)   /* (what this run allocated is released; the destinations are libskein's) */
+		for (uint32_t i = 0; i < a->nout; i++) if (a->was_null[i] && a->outputs[i]) { a->outputs[i]->deleter(a->outputs[i]); a->outputs[i] = NULL; }
+	sk_completion *done = a->done;
+	free(a->was_null);
+	free(a);
+	host->complete(done, st == SK_OK ? SK_OK : SK_E_UNSUPPORTED, NULL);
+	return NULL;
+}
+
+static sk_status pj_run_async(void *state, void *plan_, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs,
+	const sk_scalar *scalars, DLManagedTensorVersioned **outputs, sk_completion *done)
+{
+	(void)state;
+	plan *pl = plan_;
+	if (pl->nmesh || getenv("SKEIN_PJRT_NO_ASYNC")) return SK_E_UNSUPPORTED;
+	arun *a = calloc(1, sizeof *a);
+	*a = (arun){ plan_, params, inputs, scalars, outputs, done, pl->hm.nout, calloc(pl->hm.nout + 1, sizeof(bool)) };
+	for (uint32_t i = 0; i < a->nout; i++) a->was_null[i] = outputs[i] == NULL;
+	pthread_attr_t at;
+	pthread_t th;
+	pthread_attr_init(&at);
+	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+	int rc = pthread_create(&th, &at, arun_main, a);
+	pthread_attr_destroy(&at);
+	if (rc != 0) { free(a->was_null); free(a); return SK_E_UNSUPPORTED; }
+	return SK_OK;
+}
+
 SK_API sk_status skein_plugin_init(const sk_host_api *h, sk_register_backend_fn reg)
 {
 	if (h->abi_version != SKEIN_PLUGIN_ABI_VERSION) return SK_E_UNSUPPORTED;
@@ -1026,13 +1097,14 @@ SK_API sk_status skein_plugin_init(const sk_host_api *h, sk_register_backend_fn 
 	b.flags = SK_BACKEND_STATIC_SHAPES | SK_BACKEND_CONST_PARAMS;   /* (CONST_PARAMS: the plan holds its captured tensors, which the upload cache relies on) */
 	b.devices = pj_devices;
 	b.supports = pj_supports;
-	b.compile = pj_compile;
-	b.free_plan = pj_free_plan;
-	b.run = pj_run;
-	b.transfer = pj_transfer;
-	b.copy = pj_copy;
+	b.compile = L_compile;
+	b.free_plan = L_free_plan;
+	b.run = L_run;
+	b.run_async = pj_run_async;
+	b.transfer = L_transfer;
+	b.copy = L_copy;
 	b.claims = pj_claims;
 	b.memory_in_use = pj_memory;
-	b.plan_info = pj_plan_info;
+	b.plan_info = L_plan_info;
 	return reg(&b);
 }
