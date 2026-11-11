@@ -118,6 +118,50 @@ LoRA: `Skein\train\Lora` adapts the linear layers of a model (`$model->adapter =
 
 On ggml the backward graph uses ggml's backward kernels where it has them (RMS_NORM_BACK, SOFT_MAX_BACK, SILU_BACK, ROPE_BACK, CROSS_ENTROPY_LOSS_BACK, OPT_STEP_ADAMW); attention's backward is the decomposition (ggml has no GPU flash-attention backward). ggml's Float32 products on the GPUs are not Float32: ggml-cuda's use TF32 and ggml-vulkan's stage their operands as Float16. Expect gradients within about 1e-2 relative there, against 1e-6 on the reference backend and on ggml-cpu.
 
+## Debugging
+
+A graph is compiled and run as a whole, so what happens inside it is out of sight. Four things bring it back, all without changing the
+model's code:
+
+- **Eager mode.** `Skein\eager('reference', $inputs)` makes `Graph::compute()` and `computeInto()` run one operation at a time (each
+  operation a graph of its own, on the backend named: `'reference'`, the definition, or `'ggml'` with `['device' => 'ggml-cpu']`), with
+  the same results; and an expression whose inputs have values (`$inputs`: name => Tensor) is computed as it is made, so `echo $x` prints
+  its values and `$x->value()` returns them. `Skein\eager(false)` turns it off: the same training loop runs compiled again. On the tiny
+  Llama a training step takes 89 ms eagerly on the reference backend against 47 ms compiled (118 against 56 ms on ggml-cpu).
+- **Taps.** `Skein\tap($x, 'name')` labels a value (it stays the same value); `$graph->withTaps(['name', ...])` is the graph with those values as
+  further outputs, `$graph->labels()` lists them. skein-std's models label their places: `embed`, `layer.<l>.attn_norm`, `.q`, `.k`, `.v`,
+  `.attention`, `.attn`, `.mlp_norm`, `.mlp`, `.out`, `norm`, `logits`.
+- **Every value.** `$graph->eager($inputs, fn(?string $label, string $op, Tensor $v) => ...)` calls the function with each operation's value
+  as it is computed (return true to stop).
+- **The NaN/Inf finder.** `$graph->findNonFinite($inputs)` computes the graph eagerly (on the reference backend unless told otherwise) and stops at
+  the first operation whose value is not finite while its operands are: the operation, the model's name of the place (the nearest label
+  downstream), and the ranges of its operands.
+
+A layer whose norm weight has grown too large (here: made so on purpose):
+
+```php
+$w = new Skein\safetensors\Weights($dir);
+$name = 'model.layers.1.input_layernorm.weight';
+$bad = (new Skein\Graph([Skein\cast($w->get($name), DType::Float32) * 1e20]))->withBackend('reference')->compute([])[0];
+$m = new Skein\models\Llama($w->withTensors([$name => $bad]), Skein\models\config($dir));
+$g = $m->forward(8);
+$r = $g->findNonFinite(['tokens' => $tokens]);
+printf("first non-finite value: %s in %s, after %d operations\n", $r['name'] ?? $r['op'], $r['module'], $r['operations']);
+foreach ($r['operands'] as $k => $o) printf("  operand %d: %s %s, range [%.3g, %.3g]\n", $k, $o['op'], json_encode($o['shape']), $o['min'], $o['max']);
+printf("  its value: %d of %d not finite\n", $r['value']['nonfinite'], $r['value']['elements']);
+```
+
+```
+first non-finite value: attention in layer.1.attention, after 51 operations
+  operand 0: rope [1,4,8,16], range [-4.62e+19, 5.37e+19]
+  operand 1: rope [1,2,8,16], range [-4.52e+19, 4.4e+19]
+  operand 2: permute_dims [1,2,8,16], range [-4.9e+19, 4.49e+19]
+  its value: 432 of 512 not finite
+```
+
+The logits are all NaN; the finder says where it starts: the queries and keys of layer 1 are about 1e19, their products overflow the attention
+scores. `$g->withTaps(['layer.1.q', 'layer.1.attn_norm'])->compute(...)` then shows the values on the way there.
+
 ## Backends and placement
 
 ```php

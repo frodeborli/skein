@@ -49,6 +49,15 @@ abstract class CausalLM
     /** @var array<string, Tensor|Expression> the stacked weights, by "name|dtype" */
     private array $stacks = [];
 
+    /**
+     * Module-level names for debugging (Graph::withTaps(), Graph::findNonFinite()'s "module"): $x labelled "layer.<l>.<what>" (attn_norm, q, k, v,
+     * attention, attn, mlp_norm, mlp, out), "embed", "norm", "logits". The body of a scan over the layers (layer -1) has no labels.
+     */
+    protected function label(Tensor|Expression $x, int $l, string $what): Tensor|Expression
+    {
+        return $l >= 0 ? \Skein\tap($x, "layer.$l.$what") : $x;
+    }
+
     /** a weight name of the layer the scan's body stands for ("layers.*.") as one layer's (layer 0: what every layer has) */
     protected function real(string $name): string
     {

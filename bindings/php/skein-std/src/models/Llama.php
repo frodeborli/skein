@@ -88,7 +88,7 @@ class Llama extends CausalLM
         $position = $train ? null : new Input('position', DType::Int64, [1]);
         if ($embedInGraph) {
             $token = new Input($t === 1 ? 'token' : 'tokens', DType::Int64, $batch ? [$batch, $t] : [$t]);
-            $x = reshape(take($this->weights->converted($this->embeddingName(), $this->dtype), $batch ? reshape($token, [$b * $t]) : $token, 0), [$b, $t, $this->hiddenSize()]);
+            $x = \Skein\tap(reshape(take($this->weights->converted($this->embeddingName(), $this->dtype), $batch ? reshape($token, [$b * $t]) : $token, 0), [$b, $t, $this->hiddenSize()]), 'embed');
         } else {
             $x = new Input('embeds', $this->dtype, [1, $t, $this->hiddenSize()]);
         }
@@ -113,7 +113,7 @@ class Llama extends CausalLM
         $out = [];
         $layer = function (Expression $x, string $p, int $l) use ($b, $t, $h, $hk, $d, $eps, $theta, $pairs, $scaling, $positions, $position, $train, &$state, &$out): Expression {
             $r = $x;
-            $n = rms_norm($x, $this->w($p . 'input_layernorm.weight'), $eps, castBeforeScale: true);
+            $n = $this->label(rms_norm($x, $this->w($p . 'input_layernorm.weight'), $eps, castBeforeScale: true), $l, 'attn_norm');
             if ($this->weights->has($this->real($this->prefix . $p . 'self_attn.qkv_proj.weight')) || $this->weights->has($this->real($this->prefix . $p . 'self_attn.qkv_proj.qweight'))) {   // one product for q, k and v (Phi-3)
                 $qkv = $this->linear($n, $p . 'self_attn.qkv_proj');
                 $q = reshape(\Skein\slice($qkv, [[null, null], [null, null], [0, $h * $d]]), [$b, $t, $h, $d]);
@@ -128,9 +128,9 @@ class Llama extends CausalLM
                 $q = rms_norm($q, $this->w($p . 'self_attn.q_norm.weight'), $eps, castBeforeScale: true);
                 $k = rms_norm($k, $this->w($p . 'self_attn.k_norm.weight'), $eps, castBeforeScale: true);
             }
-            $q = permute_dims($q, [0, 2, 1, 3]);
-            $k = permute_dims($k, [0, 2, 1, 3]);
-            $v = $vf ?? $this->linear($n, $p . 'self_attn.v_proj');
+            $q = permute_dims($this->label($q, $l, 'q'), [0, 2, 1, 3]);
+            $k = permute_dims($this->label($k, $l, 'k'), [0, 2, 1, 3]);
+            $v = $this->label($vf ?? $this->linear($n, $p . 'self_attn.v_proj'), $l, 'v');
             if ($train) {   // the T tokens attend to each other only: no cache to write or read
                 $vh = permute_dims(reshape($v, [$b, $t, $hk, $d]), [0, 2, 1, 3]);
                 $a = attention(rope($q, $positions, $theta, 0, $pairs, $scaling), rope($k, $positions, $theta, 0, $pairs, $scaling), $vh, null, null, true);
@@ -140,10 +140,10 @@ class Llama extends CausalLM
                 $k = reshape(permute_dims(rope($k, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [1, $t, $hk * $d]);
                 [$a, $out["out.k.$l"], $out["out.v.$l"]] = attention_kv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk, null, 0, $this->cacheLayout);   // [1,T,h*d]; the caches are written in place where the backend can
             }
-            $x = $r + $this->linear($a, $p . 'self_attn.o_proj');
+            $x = $r + $this->label($this->linear($this->label($a, $l, 'attention'), $p . 'self_attn.o_proj'), $l, 'attn');
             $r = $x;
-            $n = rms_norm($x, $this->w($p . 'post_attention_layernorm.weight'), $eps, castBeforeScale: true);
-            return $r + $this->mlp($n, $p . 'mlp.');
+            $n = $this->label(rms_norm($x, $this->w($p . 'post_attention_layernorm.weight'), $eps, castBeforeScale: true), $l, 'mlp_norm');
+            return $this->label($r + $this->label($this->mlp($n, $p . 'mlp.'), $l, 'mlp'), $l, 'out');
         };
         $stack = $train && $this->layers() > 1 && $this->denseLayers();
         if ($stack && $this->scanLayers) {   // one loop over the stacked layers (the body: layer "*")
@@ -163,7 +163,7 @@ class Llama extends CausalLM
         if (!$head) {
             return new Graph($out);
         }
-        $x = rms_norm($x, $this->w('norm.weight'), $eps, castBeforeScale: true);
+        $x = \Skein\tap(rms_norm($x, $this->w('norm.weight'), $eps, castBeforeScale: true), 'norm');
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
         $headW = $this->weights->converted($headName, $this->dtype);
         $lshape = $batch ? [$batch, $t, $this->vocabSize()] : [$t, $this->vocabSize()];
@@ -174,6 +174,7 @@ class Llama extends CausalLM
         if ($sampleK > 0) {
             [$extra['top.values'], $extra['top.indices']] = topk($logits, $sampleK, -1);
         }
+        $logits = \Skein\tap($logits, 'logits');
         return new Graph(['logits' => $logits, 'next' => argmax($logits, -1)] + $extra + $out);
     }
 }
