@@ -32,7 +32,7 @@ int main(void)
 {
 	sk_context *ctx;
 	sk_expr *x, *w, *y, *s;
-	sk_op_id add, matmul, sum;
+	sk_op_id add = -1, matmul = -1, sum = -1;   /* (set: clang warns that they are read uninitialised when a lookup fails) */
 	sk_dim dims[2] = { { -1, NULL, "batch" }, { 3, NULL, NULL } };
 	sk_graph *g;
 	sk_named_expr outs[2];
