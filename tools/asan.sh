@@ -5,7 +5,7 @@
 # RUNNER=run-phpt-iree.sh or run-phpt-onnx.sh runs that plugin's suite instead of the core one (CMAKE_ARGS selects the plugins to build).
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd)
-b=${1:-/home-lvm/frode/skein-asan}
+b=${1:-/home-lvm/frode/skein/build/asan}
 t=${2:-$here/bindings/php/tests}
 CMAKE_ARGS="-DSKEIN_ASAN=ON -DCMAKE_BUILD_TYPE=Debug $CMAKE_ARGS" EXTRA_CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" "$here/tools/build.sh" "$b" >/dev/null
 rm -rf "$b/asan" && mkdir -p "$b/asan"

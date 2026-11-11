@@ -1,7 +1,8 @@
-# buffers-std
+# skein-std
 
-Building blocks for designing neural networks **by hand** in PHP, on top of [ext-buffers](../ext-buffers) and [ext-buffers-graph](../ext-buffers-graph), with
-[ext-buffers-onnx](../ext-buffers-onnx) (ONNX Runtime, CPU and CUDA) or the reference backend underneath. Provisional name `frodeborli/buffers-std`; namespace `Buffers\` for now.
+Building blocks for designing neural networks **by hand** in PHP, on top of libskein's PHP extension (`../`, namespace `Skein\`) and
+[ext-buffers](../../../../ext-buffers) (beside libskein) (`Buffers\`: tensors and dtypes), with any of libskein's backends underneath (reference,
+onnxruntime, ggml, pjrt, iree). Package `frodeborli/skein-std`.
 
 The goal is not "run this model". It is that the library has what it takes for you to write the model yourself: every layer in `src/models/` is ordinary PHP over the
 primitives (`matmul`, `where`, `sum`, `take`, ...), and loading a checkpoint is only a consumer that proves the building blocks are complete. What had to exist, and why it is

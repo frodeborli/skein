@@ -5,7 +5,7 @@
 #   env: SKEIN=~/skein  LLAMA=~/llama.cpp  BUFFERS_SRC=~/ext-buffers  MODELS=~/models  BUILD=~/skein-build  DTYPE=float32|float16  PHP_BIN=<dir with php, phpize, php-config>
 #
 # Assumes the source trees were copied to the Mac: ~/skein (the repo), ~/llama.cpp (the tree the Linux box builds the plugin against, ggml 0.18.0), ~/ext-buffers
-# (from ~/dev/phasync/ext-buffers), and the GGUF files in ~/models. Nothing here touches the Linux box.
+# (from ~/dev/skein/ext-buffers), and the GGUF files in ~/models. Nothing here touches the Linux box.
 #
 # The blocker labels ([B1] etc.) refer to the macOS audit of 2026-11-07; the repo has the fixes (the `patch` stage is a no-op, kept so old command lines work).
 # ONNX Runtime's plugin is off on macOS by default; tools/build.sh fails only on errors there (clang warns about SDK and PHP headers).

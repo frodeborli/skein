@@ -37,7 +37,7 @@ dynamic types; `--fixed` (implied for iree) keeps the shapes of every decode ste
    `tensor.extract`) is wrong for some step of the static program; not found yet;
 2. the 120 `tensor.extract` remain (scalar arguments, index arithmetic through compare/select that the value tracking does not evaluate,
    the checks), and the call time did not drop: 24 ms. The next things to look at: where `iree_runtime_call_invoke` spends its time (a CPU
-   profile: perf needs perf_event_paranoid <= 2 here; an LD_PRELOAD sampler was started in /home-lvm/frode/skein-r5/sampler), checks
+   profile: perf needs perf_event_paranoid <= 2 here; an LD_PRELOAD sampler was started in /home-lvm/frode/skein/runs/r5/sampler), checks
    computed on the device (one Bool vector read once), command buffer reuse (`--iree-hal-memoization`, `--iree-hal-indirect-command-buffers`),
    results written in place (`iree.abi.output` storage) instead of copied.
 

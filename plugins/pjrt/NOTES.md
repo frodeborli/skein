@@ -3,7 +3,7 @@
 ## Setup (round 19)
 
 - The plugin: XLA's CUDA PJRT plugin from the `jax-cuda12-pjrt` wheel (0.12.0.1, `jax_plugins/xla_cuda12/xla_cuda_plugin.so`), with the CUDA 12.9 / cuDNN 9.28
-  libraries of the `jax-cuda12-plugin[with-cuda]` wheels (nvidia-*-cu12), in a venv on /home-lvm (`/home-lvm/frode/pjrt-venv`; nothing system-wide, XLA not built).
+  libraries of the `jax-cuda12-plugin[with-cuda]` wheels (nvidia-*-cu12), in a venv on /home-lvm (`/home-lvm/frode/skein/venvs/pjrt`; nothing system-wide, XLA not built).
   The 3090's driver is 570.211 (CUDA 12.8): XLA reports "Driver 12.8, Runtime 12.9" and runs (the runtime's minor-version compatibility).
 - Its PJRT C API is 0.116; `third_party/pjrt_c_api.h` is openxla/xla's header at that version (commit 0bfeeb47). The backend refuses a plugin of another major
   version or an older minor (the structs grow at the end: a newer minor is fine).
