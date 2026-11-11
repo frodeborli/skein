@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 159f398ac3128d711e3c3f583a5ed8615d58b2f8 */
+ * Stub hash: 0897c308e2cdae78ac1a3d18c53458ba5f858a03 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
@@ -351,6 +351,8 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Graph_placement, 0, 
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, inputs, IS_ARRAY, 0, "[]")
 ZEND_END_ARG_INFO()
 
+#define arginfo_class_Skein_Graph_stats arginfo_Skein_backends
+
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Graph_withDimensions, 0, 1, Skein\\Graph, 0)
 	ZEND_ARG_TYPE_INFO(0, bounds, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
@@ -436,6 +438,7 @@ ZEND_METHOD(Skein_Graph, computeInto);
 ZEND_METHOD(Skein_Graph, withInputs);
 ZEND_METHOD(Skein_Graph, withBackend);
 ZEND_METHOD(Skein_Graph, placement);
+ZEND_METHOD(Skein_Graph, stats);
 ZEND_METHOD(Skein_Graph, withDimensions);
 
 static const zend_function_entry ext_functions[] = {
@@ -532,6 +535,7 @@ static const zend_function_entry class_Skein_Graph_methods[] = {
 	ZEND_ME(Skein_Graph, withInputs, arginfo_class_Skein_Graph_withInputs, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Graph, withBackend, arginfo_class_Skein_Graph_withBackend, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Graph, placement, arginfo_class_Skein_Graph_placement, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Graph, stats, arginfo_class_Skein_Graph_stats, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Graph, withDimensions, arginfo_class_Skein_Graph_withDimensions, ZEND_ACC_PUBLIC)
 	ZEND_FE_END
 };

@@ -2551,7 +2551,7 @@ bool hlo_translate(const sk_program *p, const int32_t *steps, uint32_t n, const 
 	ok = !c.failed;
 	if (ok) flush_chk_i1(&c);
 	if (ok) {
-		V ret[256];
+		V *ret = emalloc((nout + 2) * sizeof(V));   /* (a training step: every parameter and its moments are results) */
 		uint32_t nr = 0;
 		V chk = {0};
 
@@ -2560,7 +2560,6 @@ bool hlo_translate(const sk_program *p, const int32_t *steps, uint32_t n, const 
 
 			if (!v->n[0] || c.failed) { ok = false; break; }
 			ret[nr++] = *v;
-			if (nr >= 255) { fail(&c, "too many outputs"); ok = false; break; }
 		}
 		if (ok && c.nchk) {
 			/* the checks: 0-d Bool tensors; those with the same message are and-ed, and the vector of them is the last result */
@@ -2616,6 +2615,7 @@ bool hlo_translate(const sk_program *p, const int32_t *steps, uint32_t n, const 
 				smart_str_appends(&head, ": ");
 				smart_str_appends(&head, g.arg_ty[i]);
 				if (o->consume && o->consume[g.arg_slot[i]]) smart_str_appends(&head, " {iree.abi.consume}");
+				else if (o->alias_output && o->alias_output[g.arg_slot[i]]) smart_str_append_printf(&head, " {tf.aliasing_output = %d : i32}", o->alias_output[g.arg_slot[i]] - 1);
 			}
 			for (uint32_t i = 0; i < nout && o->out_storage; i++) if (o->out_storage[i]) {   /* the caller's memory for result i: written there, not into a new buffer */
 				char sa[96];
@@ -2658,6 +2658,7 @@ bool hlo_translate(const sk_program *p, const int32_t *steps, uint32_t n, const 
 			for (uint32_t k = 0; k < c.nchk; k++) m->chk_msg[k] = estrdup(c.chk_msg[k]);
 			g.arg_slot = NULL;
 		}
+		efree(ret);
 	}
 	smart_str_free(&c.b);
 	if (!ok) { smart_str_free(&head); if (g.arg_slot) efree(g.arg_slot); }

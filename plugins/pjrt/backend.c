@@ -286,7 +286,7 @@ static void wbuf_release(wbuf *w)
 	if (last) { buf_free(w->buf); free(w); }
 }
 
-typedef struct exe_entry { char key[40]; PJRT_LoadedExecutable *exe; uint32_t refs; struct exe_entry *next; } exe_entry;
+typedef struct exe_entry { char key[40]; PJRT_LoadedExecutable *exe; uint32_t refs; bool from_disk; double ms; struct exe_entry *next; } exe_entry;
 static exe_entry *exes;   /* the executables of every plan, by key (programs of the same structure share one) */
 
 typedef struct {
@@ -300,6 +300,10 @@ typedef struct {
 	PJRT_Buffer **sbuf;        /* per argument: the scalar of the last run on the device, and its value (most scalars never change: no upload) */
 	uint8_t (*sval)[8];
 	double compile_ms;
+	const char *precv;         /* the dot_general precision ("HIGHEST", ...; NULL: XLA's default) */
+	/* donation: executables where results reuse the buffers of arguments (computeInto with a destination that is also an input), by the pattern */
+	struct { int32_t *alias; hlo_module hm; exe_entry *ee; } var[4];
+	uint32_t nvar;
 } plan;
 
 static void fnv2(const void *p, size_t n, uint64_t *a, uint64_t *b)
@@ -322,10 +326,10 @@ static const char *cache_dir(void)
 /* CompileOptionsProto { executable_build_options (3) { num_replicas (4): 1, num_partitions (5): 1 } } */
 static const char compile_options[] = { 0x1a, 4, 0x20, 1, 0x28, 1 };
 
-static sk_status get_executable(plan *pl)
+static sk_status get_executable(plan *pl, const hlo_module *hm, exe_entry **out)
 {
-	const char *text = ZSTR_VAL(pl->hm.text.s);
-	size_t len = ZSTR_LEN(pl->hm.text.s);
+	const char *text = ZSTR_VAL(hm->text.s);
+	size_t len = ZSTR_LEN(hm->text.s);
 	uint64_t a = 1469598103934665603ull, b = 7;
 	fnv2(text, len, &a, &b);
 	fnv2(plugin_path, strlen(plugin_path), &a, &b);
@@ -333,7 +337,7 @@ static sk_status get_executable(plan *pl)
 	char key[40];
 	snprintf(key, sizeof key, "%016llx%016llx", (unsigned long long)a, (unsigned long long)b);
 	pthread_mutex_lock(&mu);
-	for (exe_entry *e = exes; e; e = e->next) if (!strcmp(e->key, key)) { e->refs++; pl->ee = e; pthread_mutex_unlock(&mu); return SK_OK; }
+	for (exe_entry *e = exes; e; e = e->next) if (!strcmp(e->key, key)) { e->refs++; *out = e; pl->compile_ms = 0; pthread_mutex_unlock(&mu); return SK_OK; }
 	pthread_mutex_unlock(&mu);
 	double t0 = now_ms();
 	PJRT_LoadedExecutable *exe = NULL;
@@ -384,12 +388,46 @@ static sk_status get_executable(plan *pl)
 	if (trace) fprintf(stderr, "pjrt: %s %s in %.0f ms (%zu bytes of StableHLO)\n", from_disk ? "loaded" : "compiled", key, pl->compile_ms, len);
 	exe_entry *e = calloc(1, sizeof *e);
 	snprintf(e->key, sizeof e->key, "%s", key);
-	e->exe = exe; e->refs = 1;
+	e->exe = exe; e->refs = 1; e->from_disk = from_disk; e->ms = pl->compile_ms;
 	pthread_mutex_lock(&mu);
 	e->next = exes; exes = e;
 	pthread_mutex_unlock(&mu);
-	pl->ee = e;
+	*out = e;
 	return SK_OK;
+}
+
+static void ee_release(exe_entry *e)
+{
+	if (!e) return;
+	pthread_mutex_lock(&mu);
+	if (--e->refs == 0) {
+		exe_entry **pp = &exes;
+		while (*pp && *pp != e) pp = &(*pp)->next;
+		if (*pp) *pp = e->next;
+		PJRT_LoadedExecutable_Destroy_Args d = { .struct_size = PJRT_LoadedExecutable_Destroy_Args_STRUCT_SIZE, .executable = e->exe };
+		api->PJRT_LoadedExecutable_Destroy(&d);
+		free(e);
+	}
+	pthread_mutex_unlock(&mu);
+}
+
+/* the program as StableHLO (alias: per slot, the result + 1 that may reuse that argument's buffer; NULL none) */
+static bool translate(plan *pl, const int32_t *alias, hlo_module *hm, char *err, size_t errlen)
+{
+	const sk_program *p = pl->p;
+	int32_t *steps = malloc((p->nsteps + 1) * sizeof *steps);
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_OP && p->steps[i].op != SKOP_CONSTANT) steps[n++] = (int32_t)i;
+	hlo_opts ho;
+	memset(&ho, 0, sizeof ho);
+	ho.half_native = true;
+	ho.unpack4 = true;   /* (XLA's host layout of 4-bit buffers is a byte per value: the packed bytes are passed instead) */
+	ho.dot_precision = pl->precv;
+	ho.cudnn_attention = !strcmp(platform, "cuda");
+	ho.alias_output = alias;
+	bool ok = hlo_translate(p, steps, n, p->outputs, p->noutputs, &ho, hm, err, errlen);
+	free(steps);
+	return ok;
 }
 
 static void pj_free_plan(void *state, void *p_)
@@ -400,18 +438,8 @@ static void pj_free_plan(void *state, void *p_)
 	if (pl->pbuf) for (uint32_t i = 0; i < pl->hm.narg; i++) wbuf_release(pl->pbuf[i]);
 	if (pl->sbuf) for (uint32_t i = 0; i < pl->hm.narg; i++) buf_free(pl->sbuf[i]);
 	free(pl->pbuf); free(pl->sbuf); free(pl->sval);
-	if (pl->ee) {
-		pthread_mutex_lock(&mu);
-		if (--pl->ee->refs == 0) {
-			exe_entry **pp = &exes;
-			while (*pp && *pp != pl->ee) pp = &(*pp)->next;
-			if (*pp) *pp = pl->ee->next;
-			PJRT_LoadedExecutable_Destroy_Args d = { .struct_size = PJRT_LoadedExecutable_Destroy_Args_STRUCT_SIZE, .executable = pl->ee->exe };
-			api->PJRT_LoadedExecutable_Destroy(&d);
-			free(pl->ee);
-		}
-		pthread_mutex_unlock(&mu);
-	}
+	ee_release(pl->ee);
+	for (uint32_t i = 0; i < pl->nvar; i++) { ee_release(pl->var[i].ee); hlo_module_free(&pl->var[i].hm); free(pl->var[i].alias); }
 	hlo_module_free(&pl->hm);
 	free(pl);
 }
@@ -437,20 +465,10 @@ static sk_status pj_compile(void *state, const sk_program *p, const char *const 
 	if ((pl->dev = dev_by_name(dev)) < 0) { free(pl); return failf(SK_E_VALUE, "pjrt: no device '%s' (the plugin's: %s)", dev, ndev ? dnames[0] : "none"); }
 	const char *prec = !strcmp(pl->prec, "highest") ? "HIGHEST" : !strcmp(pl->prec, "high") ? "HIGH" : !strcmp(pl->prec, "default") ? NULL : (const char *)"?";
 	if (prec && *prec == '?') { sk_status st = failf(SK_E_VALUE, "pjrt: the precision is 'highest', 'high' or 'default', not '%s'", pl->prec); free(pl); return st; }
-	int32_t *steps = malloc((p->nsteps + 1) * sizeof *steps);
-	uint32_t n = 0;
-	for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_OP && p->steps[i].op != SKOP_CONSTANT) steps[n++] = (int32_t)i;
-	hlo_opts ho;
-	memset(&ho, 0, sizeof ho);
-	ho.half_native = true;
-	ho.unpack4 = true;   /* (XLA's host layout of 4-bit buffers is a byte per value: the packed bytes are passed instead) */
-	ho.dot_precision = prec;
-	ho.cudnn_attention = !strcmp(platform, "cuda");
+	pl->precv = prec;
 	char err[1200];
-	bool ok = hlo_translate(p, steps, n, p->outputs, p->noutputs, &ho, &pl->hm, err, sizeof err);
-	free(steps);
-	if (!ok) { free(pl); return failf(SK_E_VALUE, "pjrt: cannot translate this graph: %s", err); }
-	sk_status st = get_executable(pl);
+	if (!translate(pl, NULL, &pl->hm, err, sizeof err)) { free(pl); return failf(SK_E_VALUE, "pjrt: cannot translate this graph: %s", err); }
+	sk_status st = get_executable(pl, &pl->hm, &pl->ee);
 	if (st != SK_OK) { pj_free_plan(NULL, pl); return st; }
 	pl->pbuf = calloc(pl->hm.narg + 1, sizeof *pl->pbuf);
 	pl->sbuf = calloc(pl->hm.narg + 1, sizeof *pl->sbuf);
@@ -541,13 +559,45 @@ static sk_status pj_run(void *state, void *plan_, const DLManagedTensorVersioned
 	sk_status st = SK_OK;
 	double ta = now_ms(), tb = 0, tc = 0;
 	for (uint32_t k = 0; k < na && st == SK_OK; k++) { st = arg_buffer(pl, k, params, inputs, scalars, &args[k], &own[k]); keep[k] = k; }
+	/* donation: a destination that is also an input (computeInto's in-place update, results as if computed before anything was written): that
+	 * argument's buffer is given to the result (an executable whose result aliases the argument: compiled once per pattern) */
+	exe_entry *exe = pl->ee;
+	uint32_t nkeep = na;
+	int32_t *alias = NULL;
+	for (uint32_t i = 0; i < no && st == SK_OK; i++) {
+		PT *d = pt_of(outputs[i]);
+		if (!d || getenv("SKEIN_PJRT_NO_DONATION")) continue;
+		for (uint32_t k = 0; k < na; k++) {
+			const sk_step *a = &pl->p->steps[pl->hm.arg_slot[k]];
+			if (a->kind != SK_STEP_INPUT || pt_of(inputs[a->index]) != d || own[k] || d->dev != pl->dev) continue;
+			if (!alias) alias = calloc(pl->p->nsteps, sizeof *alias);
+			if (!alias[pl->hm.arg_slot[k]]) alias[pl->hm.arg_slot[k]] = (int32_t)i + 1;
+			break;
+		}
+	}
+	if (alias && st == SK_OK) {
+		uint32_t v = 0;
+		while (v < pl->nvar && memcmp(pl->var[v].alias, alias, pl->p->nsteps * sizeof *alias)) v++;
+		if (v == pl->nvar && pl->nvar < 4) {
+			char err[1200];
+			pl->var[v].alias = alias; alias = NULL;
+			if (translate(pl, pl->var[v].alias, &pl->var[v].hm, err, sizeof err) && get_executable(pl, &pl->var[v].hm, &pl->var[v].ee) == SK_OK) pl->nvar++;
+			else { hlo_module_free(&pl->var[v].hm); free(pl->var[v].alias); pl->var[v].alias = NULL; }
+		}
+		if (v < pl->nvar) {
+			exe = pl->var[v].ee;
+			nkeep = 0;
+			for (uint32_t k = 0; k < na; k++) if (!pl->var[v].alias[pl->hm.arg_slot[k]]) keep[nkeep++] = k;
+		}
+	}
+	free(alias);
 	tb = now_ms();
 	if (st == SK_OK) {
-		PJRT_ExecuteOptions eo = { .struct_size = PJRT_ExecuteOptions_STRUCT_SIZE, .non_donatable_input_indices = keep, .num_non_donatable_input_indices = na };
+		PJRT_ExecuteOptions eo = { .struct_size = PJRT_ExecuteOptions_STRUCT_SIZE, .non_donatable_input_indices = keep, .num_non_donatable_input_indices = nkeep };
 		PJRT_Buffer *const *al[1] = { args };
 		PJRT_Buffer **ol[1] = { outs };
 		PJRT_Event *ev[1] = { NULL };
-		PJRT_LoadedExecutable_Execute_Args ex = { .struct_size = PJRT_LoadedExecutable_Execute_Args_STRUCT_SIZE, .executable = pl->ee->exe, .options = &eo,
+		PJRT_LoadedExecutable_Execute_Args ex = { .struct_size = PJRT_LoadedExecutable_Execute_Args_STRUCT_SIZE, .executable = exe->exe, .options = &eo,
 			.argument_lists = al, .num_devices = 1, .num_args = na, .output_lists = ol, .device_complete_events = ev };
 		char eb[1024];
 		const char *em = perr(api->PJRT_LoadedExecutable_Execute(&ex), eb, sizeof eb);
@@ -583,6 +633,16 @@ static sk_status pj_run(void *state, void *plan_, const DLManagedTensorVersioned
 }
 
 static bool fmha_ok(const sk_program *p, const sk_step *s, char *why, size_t whylen);
+
+static void pj_plan_info(void *state, void *plan_, char *buf, size_t n)
+{
+	plan *pl = plan_;
+	(void)state;
+	if (!pl || !pl->ee) return;
+	int o = snprintf(buf, n, "{\"device\":\"%s\",\"precision\":\"%s\",\"executable\":\"%s\",\"xla_ms\":%.17g,\"key\":\"%s\",\"donation_variants\":%u",
+		dnames[pl->dev], pl->prec, pl->ee->from_disk ? "disk cache" : "compiled", pl->ee->ms, pl->ee->key, pl->nvar);
+	if (o > 0 && (size_t)o < n) snprintf(buf + o, n - (size_t)o, "}");
+}
 
 static bool pj_supports(void *state, const sk_program *p, char *why, size_t whylen)
 {
@@ -728,5 +788,6 @@ SK_API sk_status skein_plugin_init(const sk_host_api *h, sk_register_backend_fn 
 	b.copy = pj_copy;
 	b.claims = pj_claims;
 	b.memory_in_use = pj_memory;
+	b.plan_info = pj_plan_info;
 	return reg(&b);
 }

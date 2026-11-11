@@ -1,6 +1,9 @@
 /* Graphs: program construction from an expression DAG, plan caching, backend selection, substitution (with_inputs, decompositions),
  * synchronous runs and copies. Ported from ext-buffers-graph (graph.c, backend.c). */
 #include "graph.h"
+#include <set>
+#include <functional>
+#include <cstddef>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -527,7 +530,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 	{
 		std::lock_guard<std::mutex> g(ctx->plans->mu);
 		auto it = ctx->plans->m.find(key);
-		if (it != ctx->plans->m.end()) return it->second;
+		if (it != ctx->plans->m.end()) { it->second->hits++; return it->second; }
 	}
 	if (!supports(be, &prog->p, why, sizeof why)) {
 		for (const sk_step &s : prog->steps) {
@@ -565,6 +568,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 			return nullptr;
 		}
 		c = std::make_shared<Compiled>();
+		c->compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
 		c->be = be;
 		c->plan = plan;
 		c->prog = prog;
@@ -944,7 +948,9 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 	for (uint32_t i = 0; i < nc; i++) outs[i] = *wrote ? dst[i] : nullptr;
 	if (!nc) return SK_OK;
 	clear_error();
+	auto tr = std::chrono::steady_clock::now();
 	st = c->be->b.run(c->be->b.state, c->plan, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), outs);
+	if (st == SK_OK) { c->runs++; c->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tr).count(); }
 	if (st == SK_E_UNSUPPORTED && !builtin) {
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "run: backend '%s' does not run this (%s); the reference backend instead\n", c->be->name.c_str(), last_error()->message);
 		for (uint32_t i = 0; i < nc; i++) outs[i] = nullptr;
@@ -1379,6 +1385,44 @@ SK_API sk_status sk_graph_with_backend(const sk_graph *g, const sk_backend_spec 
 	for (const std::string &o : ng->options) { ng->opt_key.append(o); ng->opt_key.push_back(0); }
 	ng->views();
 	*out = ng;
+	return SK_OK;
+}
+
+SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
+{
+	if (!g || !json_out) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_stats(): NULL argument");
+	std::lock_guard<std::recursive_mutex> lock(g->mu);
+	std::vector<std::pair<std::string, Compiled *>> seen;   /* (outputs, plan) */
+	std::set<Compiled *> done;
+	std::function<void(Bound *, const std::string &)> walk = [&](Bound *b, const std::string &outs) {
+		if (!b) return;
+		if (b->compiled && done.insert(b->compiled.get()).second) seen.push_back({ outs, b->compiled.get() });
+		for (auto &e : b->spec) if (e.second && done.insert(e.second.get()).second) seen.push_back({ outs, e.second.get() });
+		for (auto &e : b->expanded) walk(e.second.get(), outs);
+	};
+	for (auto &e : g->cache) {
+		std::string outs = "[";
+		for (size_t i = 0; i < e.first.size(); i++) outs += (i ? "," : "") + std::string("\"") + g->out_names[e.first[i]] + "\"";
+		walk(e.second.get(), outs + "]");
+	}
+	std::string s = "{\"plans\":[";
+	for (size_t i = 0; i < seen.size(); i++) {
+		Compiled *c = seen[i].second;
+		uint64_t runs = c->runs.load();
+		char buf[512];
+		snprintf(buf, sizeof buf, "%s{\"backend\":\"%s\",\"outputs\":%s,\"operations\":%u,\"compile_ms\":%.17g,\"plan_cache_hits\":%llu,\"runs\":%llu,\"ms_per_run\":%.17g",
+			i ? "," : "", c->be->name.c_str(), seen[i].first.c_str(), c->prog ? c->prog->p.nsteps : 0u, c->compile_ms, (unsigned long long)c->hits.load(), (unsigned long long)runs,
+			runs ? (double)c->run_ns.load() / (double)runs / 1e6 : 0.0);
+		s += buf;
+		if (c->be->b.struct_size >= offsetof(sk_backend, plan_info) + sizeof(c->be->b.plan_info) && c->be->b.plan_info) {
+			char info[1024] = "";
+			c->be->b.plan_info(c->be->b.state, c->plan, info, sizeof info);
+			if (info[0]) { s += ",\"backend_info\":"; s += info; }
+		}
+		s += "}";
+	}
+	s += "]}";
+	*json_out = strdup(s.c_str());
 	return SK_OK;
 }
 

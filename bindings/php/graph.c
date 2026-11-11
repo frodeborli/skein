@@ -606,6 +606,18 @@ PHP_METHOD(Skein_Graph, placement)
 	sk_free_string(json);
 }
 
+PHP_METHOD(Skein_Graph, stats)
+{
+	ps_graph *g = graph_from(Z_OBJ_P(ZEND_THIS));
+	char *json = NULL;
+
+	ZEND_PARSE_PARAMETERS_NONE();
+	if (!graph_of(ZEND_THIS)) RETURN_THROWS();
+	if (sk_graph_stats(g->g, &json) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	php_json_decode_ex(return_value, json, strlen(json), PHP_JSON_OBJECT_AS_ARRAY, 64);
+	sk_free_string(json);
+}
+
 PHP_METHOD(Skein_Graph, withBackend)
 {
 	ps_graph *g = graph_from(Z_OBJ_P(ZEND_THIS));

@@ -137,7 +137,9 @@ class Llama extends CausalLM
         $x = rms_norm($x, $this->w('norm.weight'), $eps, castBeforeScale: true);
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
         $headW = $this->weights->converted($headName, $this->dtype);
-        $logits = cast(reshape(\Skein\matmul($this->act($x, $headName), permute_dims($headW, [1, 0])), [$t, $this->vocabSize()]), DType::Float32);
+        $logits = $this->productDtype
+            ? cast(reshape(\Skein\matmul(cast($x, $this->productDtype), permute_dims(cast($headW, $this->productDtype), [1, 0])), [$t, $this->vocabSize()]), DType::Float32)
+            : cast(reshape(\Skein\matmul($this->act($x, $headName), permute_dims($headW, [1, 0])), [$t, $this->vocabSize()]), DType::Float32);
         $extra = [];
         if ($sampleK > 0) {
             [$extra['top.values'], $extra['top.indices']] = topk($logits, $sampleK, -1);

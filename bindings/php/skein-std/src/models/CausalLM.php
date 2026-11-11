@@ -153,7 +153,10 @@ abstract class CausalLM
 
     protected function linear(Tensor|Expression $x, string $name): Expression
     {
-        if ($this->weights->has($this->prefix . $name . '.weight')) {
+        if ($this->weights->has($this->prefix . $name . '.weight') && $this->productDtype) {   // (autocast: the operands rounded to it, the result in it)
+            $y = matmul(cast($x, $this->productDtype), permute_dims(cast($this->w($name . '.weight'), $this->productDtype), [1, 0]));
+            $y = $this->weights->has($this->prefix . $name . '.bias') ? $y + cast($this->w($name . '.bias'), $this->productDtype) : $y;
+        } elseif ($this->weights->has($this->prefix . $name . '.weight')) {
             $y = matmul($this->act($x, $this->prefix . $name . '.weight'), permute_dims($this->w($name . '.weight'), [1, 0]));
             $y = $this->weights->has($this->prefix . $name . '.bias') ? $y + $this->w($name . '.bias') : $y;   // (Qwen2's q, k, v biases)
         } else {
@@ -161,6 +164,13 @@ abstract class CausalLM
         }
         return $this->adapter ? ($this->adapter)($x, $this->prefix . $name, $y) : $y;
     }
+
+    /**
+     * Mixed precision as torch.autocast does it (training with Float32 master weights): the products of the linear layers (the head too) take their operands
+     * rounded to this dtype (BFloat16) and give their result in it (accumulated in Float32); everything else stays in the model's dtype (Float32: the
+     * residual stream, the norms). null: the products in the model's dtype.
+     */
+    public ?DType $productDtype = null;
 
     /** @var ?callable(Tensor|Expression $x, string $name, Expression $y): Expression what the products of the linear layers become (a LoRA adapter: Skein\train\Lora) */
     public $adapter = null;

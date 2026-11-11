@@ -481,6 +481,10 @@ SK_API void sk_free_string(char *s);
  * "report"}. Weights include constants converted when loading (a cast of weights counts in its new dtype, not as an activation).
  * A placement that does not fit fails with SK_E_DOES_NOT_FIT, the breakdown in sk_error.detail. Handed over; sk_free_string. */
 SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_t ninputs, char **json_out);
+/* The plans the graph has compiled (a plan per set of outputs computed, per input shape signature for backends with static shapes), as JSON
+ * {"plans": [{"backend", "outputs", "operations", "compile_ms" (the backend's compile()), "plan_cache_hits" (later builds that found the plan),
+ * "runs", "ms_per_run" (synchronous runs), "backend_info" (the backend's own: sk_backend.plan_info)}]}. Handed over; sk_free_string. */
+SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out);
 /* The identity of the devices of all loaded backends: a device profile carries it, and is stale when it differs. sk_free_string. */
 SK_API sk_status sk_devices_fingerprint(sk_context *ctx, char **out);
 

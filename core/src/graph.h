@@ -36,6 +36,8 @@ struct Compiled {
 	std::vector<sk_expr *> held;               /* the captured tensors a CONST_PARAMS plan was built from */
 	std::mutex ref_mu;
 	void *ref_plan = nullptr;                  /* the reference backend's plan, for runs the backend hands back (SK_E_UNSUPPORTED) */
+	double compile_ms = 0;                     /* the backend's compile() (sk_graph_stats) */
+	std::atomic<uint64_t> hits{0}, runs{0}, run_ns{0};   /* plan cache hits after the first; synchronous runs and their time */
 	~Compiled();
 };
 

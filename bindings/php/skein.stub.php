@@ -179,6 +179,12 @@ final class Graph
      */
     public function placement(array $inputs = []): array {}
     /**
+     * The plans this graph has compiled and run: `['plans' => [['backend', 'outputs' (the names computed), 'operations', 'compile_ms' (the backend's compile),
+     * 'plan_cache_hits' (later builds that found the compiled plan), 'runs', 'ms_per_run' (synchronous runs), 'backend_info' (the backend's own: pjrt says whether
+     * the executable came from its disk cache)], ...]]`: one plan per set of outputs, and per input shape signature for backends that compile static shapes.
+     */
+    public function stats(): array {}
+    /**
      * A new Graph with bounds on its symbolic dimensions: `['batch' => 8, 'seq' => [1, 256, 4096]]`. The keys are the names given to unknown dimensions of Inputs
      * (`new Input('x', DType::Float32, ['batch', 64])`; imported models keep their dim_param names); an unknown name is a ValueError. A value is the largest size, or [min, opt, max] (the
      * typical size is `opt`; compilers can compile for the range, placement plans memory for `max`). compute() throws when an input is outside its bounds. The bounds reach the
