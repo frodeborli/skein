@@ -38,7 +38,8 @@ abstract class CausalLM
      * forward() with the repeated layers as one loop (Skein\scan over the layers' weights stacked [layers, ...]): the same meaning; a backend that claims
      * the scan (pjrt) compiles one layer instead of every one, forward and backward (the 1B LoRA compiles in a third of the time). Off by default: each
      * iteration's kernels are launched one by one (XLA 0.12 puts a loop with dynamic slices into a CUDA graph only with CUDA 12.9 drivers), so a step
-     * runs 20-25 % slower here (plugins/pjrt/NOTES.md, round 23). Without it, Parameters are still stacked (one AdamW update per kind of weight).
+     * runs 11-20 % slower here (plugins/pjrt/NOTES.md, round 23). It is the development mode: with XLA's autotune cache (on by default) a changed
+     * model compiles in seconds. Without it, Parameters are still stacked (one AdamW update per kind of weight).
      */
     public bool $scanLayers = false;
 

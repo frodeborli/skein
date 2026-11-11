@@ -341,7 +341,6 @@ typedef struct {
 	uint32_t nvar;
 	int nmesh;                 /* SPMD: the option mesh ("4", "2x2"): its axes, and the devices it runs on (0 .. nparts - 1); nmesh 0: one device */
 	int64_t mesh[4], nparts;
-	bool fast;                 /* the option compile: 'fast' (a development mode: compiles sooner, runs slower) */
 	int dump_id;               /* SKEIN_PJRT_DUMP_DIR: the number of the module's file (the first partitioned run writes its arguments next to it); -1 none */
 } plan;
 
@@ -392,7 +391,7 @@ static const char *autotune_dir(void)
 	return d;
 }
 
-static size_t compile_options(uint8_t *o, int64_t replicas, int64_t partitions, bool spmd, bool fast)
+static size_t compile_options(uint8_t *o, int64_t replicas, int64_t partitions, bool spmd)
 {
 	uint8_t eb[32];
 	size_t n = 0, e = 0;
@@ -402,10 +401,6 @@ static size_t compile_options(uint8_t *o, int64_t replicas, int64_t partitions, 
 	o[n++] = 0x1a; n += pb_varint(o + n, e); memcpy(o + n, eb, e); n += e;
 	if (!excess_precision()) n += option_override(o + n, "xla_allow_excess_precision", 2, NULL, 0);
 	if (strcmp(platform, "cuda") == 0 && autotune_dir()) n += option_override(o + n, "xla_gpu_per_fusion_autotune_cache_dir", 1, autotune_dir(), 0);
-	if (fast) {   /* the development mode (option compile: 'fast'): no autotuning (XLA's heuristic picks), the cheaper optimisation level */
-		n += option_override(o + n, "xla_gpu_autotune_level", 3, NULL, 0);
-		n += option_override(o + n, "xla_backend_optimization_level", 3, NULL, 1);
-	}
 	return n;
 }
 
@@ -420,7 +415,7 @@ static sk_status get_executable(plan *pl, const hlo_module *hm, exe_entry **out)
 	fnv2(dkind[pl->dev], strlen(dkind[pl->dev]), &a, &b);
 	fnv2(dnames[pl->dev], strlen(dnames[pl->dev]), &a, &b);
 	uint8_t copt[2048];
-	size_t coptn = compile_options(copt, 1, pl->nmesh ? pl->nparts : 1, pl->nmesh > 0, pl->fast);
+	size_t coptn = compile_options(copt, 1, pl->nmesh ? pl->nparts : 1, pl->nmesh > 0);
 	fnv2(copt, coptn, &a, &b);
 	if (getenv("XLA_FLAGS")) fnv2(getenv("XLA_FLAGS"), strlen(getenv("XLA_FLAGS")), &a, &b);   /* (XLA's flags change the executable) */
 	char key[40];
@@ -553,10 +548,6 @@ static sk_status pj_compile(void *state, const sk_program *p, const char *const 
 		if (!strcmp(key, "device") || !strcmp(key, "target")) snprintf(dev, sizeof dev, "%s", t);
 		else if (!strcmp(key, "precision")) snprintf(pl->prec, sizeof pl->prec, "%s", t);
 		else if (!strcmp(key, "cache")) pl->disk_cache = !(v->kind == SKJ_BOOL && !v->b);
-		else if (!strcmp(key, "compile")) {
-			if (strcmp(t, "fast") && strcmp(t, "full")) { skj_free(v); free(pl); return failf(SK_E_VALUE, "pjrt: the option compile is 'full' (the default) or 'fast', not '%s'", t); }
-			pl->fast = !strcmp(t, "fast");
-		}
 		else if (!strcmp(key, "mesh")) {   /* "4", "2x2": the sizes of the mesh's axes */
 			const char *q2 = t;
 			pl->nmesh = 0; pl->nparts = 1;

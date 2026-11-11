@@ -276,8 +276,8 @@ one autotuned:
 | LoRA 1B BFloat16 | 12.4 s | 7.4 s | 3.0 s |
 | SmolLM2 full fine-tune | 16.0 s | 9.7 s | 1.8 s |
 
-**A development compile mode:** the option `compile` => `'fast'` (default `'full'`): `xla_gpu_autotune_level` 0 and
-`xla_backend_optimization_level` 1. It compiles sooner and runs much slower (without autotuning XLA's GEMMs are poor: level 1 instead of 0
+**A development compile mode** (measured here; the option was removed in round 24: the development mode is the scan with the autotune cache):
+the option `compile` => `'fast'`: `xla_gpu_autotune_level` 0 and `xla_backend_optimization_level` 1. It compiles sooner and runs much slower (without autotuning XLA's GEMMs are poor: level 1 instead of 0
 keeps the speed but saves little):
 
 | cold, compile / tokens/s | full | fast | full, scan | fast, scan |
