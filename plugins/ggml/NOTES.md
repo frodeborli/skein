@@ -33,6 +33,18 @@ values differ, by up to 0.7 % of a scale step. Exact instead: (q - z) s = (q - 8
 `libskein-backend-ggml.so`, dlopen'd like the other plugins (`-DSKEIN_PLUGIN_GGML=ON -DGGML_LIB_DIR=... -DGGML_INCLUDE_DIR=...`; built here against
 llama.cpp's ggml with CUDA (arch 86) and Vulkan). Devices `ggml-vulkan:N`, `ggml-cuda:N` (`ggml-hip:N` when ggml has HIP); PHP `Skein\ggml\Device`.
 
+**The ggml it is built and tested against (round 25): upstream llama.cpp `1269cb1ff1598751f846241be90083ae9ad036fb` (tag b10259, 2026-08-04;
+ggml 0.18.0)**, a clean clone in `/home-lvm/frode/skein/third_party/llama.cpp`, built in `third_party/ggml-build`:
+
+    cmake -S third_party/llama.cpp -B third_party/ggml-build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=ON -DGGML_VULKAN=ON \
+      -DCMAKE_CUDA_ARCHITECTURES=86 -DLLAMA_CURL=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_MTMD=OFF \
+      (and the Vulkan SDK's glslc, include dir, SPIRV-Headers_DIR)
+    libskein: -DSKEIN_PLUGIN_GGML=ON -DGGML_LIB_DIR=third_party/ggml-build/bin -DGGML_INCLUDE_DIR=third_party/llama.cpp/ggml/include
+
+The llama.cpp oracles (`tools/gguf/llama-greedy.c`, llama-quantize) link the same build (`third_party/llama-build-cpu`: the CPU-only build of the same
+tree, for llama-quantize). Before round 25 the plugin built against ~/llama.cpp, which is not a git checkout: its ggml/ is byte-identical to this
+commit, its src/, common/ and tools/server/ carry local changes that are not Skein's.
+
 * Named operations it claims, and their numerics: see the header of `backend.cpp`. `tests/ggml/named_ops.phpt` runs every named operation on every
   ggml device against the reference backend within the contract of `tests/named_ops.inc`. Not run (listed as known): attention with a boolean mask
   (ggml's mask is additive Float16) and gated_delta_rule with dk != dv (ggml_gated_delta_net has square states) are not claimed and their
@@ -330,7 +342,7 @@ llama.cpp itself (same order): CUDA 461 / 595 / 348 / 304 / 234 / 155 / 207, Vul
 
 ## Round 17: the shapes ggml fuses
 
-### What ggml fuses (~/llama.cpp, the tree the plugin builds against)
+### What ggml fuses (llama.cpp 1269cb1ff, the tree the plugin builds against)
 
 ggml-vulkan (ggml_backend_vk_graph_compute, in this order; every pattern needs consecutive nodes, each intermediate read by the next only, and the
 same shapes along the chain — ggml_can_fuse / ggml_can_fuse_subgraph with explicit edges):
