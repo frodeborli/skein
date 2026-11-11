@@ -1,5 +1,5 @@
 --TEST--
-ggml: gradients (Skein\grad(): the backward graphs of the primitives and of the named operations, which ggml runs as primitives: where, less, equal, max, scatter_add, update_slice with static and dynamic starts, take along any axis, pad, full, pow, erf) on every ggml device equal the reference backend's: within 1e-5 of the largest on ggml-cpu, within 5e-3 on the GPUs, whose Float32 products are not Float32 (ggml-cuda's in TF32, ggml-vulkan's operands staged as Float16)
+ggml: gradients (Skein\grad(): the backward graphs of the primitives and of the named operations, which ggml runs as primitives: where, less, equal, max, scatter_add, update_slice with static and dynamic starts, take along any axis, pad, full, pow, erf) on every ggml device equal the reference backend's: within 1e-5 of the largest on ggml-cpu, within 5e-3 on the GPUs at matmul precision 'high' (ggml-cuda's and ggml-vulkan's batched Float32 products are TF32-class; ggml-metal declines its batched Float32 products: Float16-staged)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
