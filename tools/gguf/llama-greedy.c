@@ -38,5 +38,10 @@ int main(int argc, char **argv)
 		b = llama_batch_get_one(toks, 1);
 	}
 	printf("]}\n");
+	/* freed before exit: ggml-metal asserts at exit that its residency sets are empty (an abort after the output otherwise) */
+	llama_free(c);
+	llama_model_free(m);
+	llama_backend_free();
+	free(toks);
 	return 0;
 }
