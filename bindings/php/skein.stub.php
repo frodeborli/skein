@@ -393,7 +393,7 @@ function quantize_blocks(\Buffers\Tensor $x, string $format): \Buffers\Tensor {}
  * x quantised as llama.cpp quantises the activation of its integer products: "q8_1", blocks of 32 along the last axis (whole blocks), d = max|x| / 127
  * (Float16), q = round(x * (1 / d)) half away from zero (quantize_row_q8_1_ref, bit for bit, of x as Float32). Like a quantized() tensor, the result is
  * read by cast() only: cast(quantize($x), DType::Float32) is q * d. Kernels that multiply it by a block-quantised weight with integer dot products
- * (ggml-cuda's MMVQ, ggml-cpu's vec_dot) may round a q the other way where x / d is within a few ulps of a half-integer (their division or
+ * (ggml-cuda's MMVQ, ggml-cpu's vec_dot; on ggml the quantisation itself is the device's quantiser) may round a q the other way where x / d is within a few ulps of a half-integer (their division or
  * reciprocal rounds differently), and sum in their own order: relative 1e-3 of the largest result.
  */
 function quantize(\Buffers\Tensor|Expression $x, string $format = 'q8_1'): Expression {}

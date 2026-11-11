@@ -788,8 +788,10 @@ bool Tr::step(uint32_t i)
 		break;
 	}
 	case SKOP_CAST:
-		if (dt == SK_Q8_1) {   /* quantize_row_q8_1 held as ggml's Q8_0 (the same d and q; s is d * sum(q), which a product of its dequantisation needs
-		                        * no more): a product reads it dequantised (below), or ggml's integer products requantise it to exactly these q and d */
+		if (dt == SK_Q8_1) {   /* quantize_row_q8_1 held as ggml's Q8_0, by the device's quantiser (the same d; a q may differ by one where x / d is
+		                        * within a Float32 ulp of a half-integer: ggml rounds x * (127 / amax) half to even, see NOTES; s is d * sum(q), which a
+		                        * product of its dequantisation needs no more): a product reads it dequantised (below), or ggml's integer products
+		                        * requantise it to exactly these q and d */
 			if (!is_floatish(O(0).dt) || O(0).t->ne[0] % 32) return no("cast to Q8_1 of dtype %d", O(0).dt);
 			v[i] = { ggml_cast(g, f32(cont(O(0).t)), GGML_TYPE_Q8_0), SK_Q8_1 };
 			return true;
@@ -1186,7 +1188,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		const sk_step &x = p->steps[s.operands[0]];
 		if (s.dtype == SK_FLOAT32 && x.dtype == SK_FLOAT16) { if (why && n) snprintf(why, n, "a Float16 value its readers widen on load"); return true; }
 		if (x.dtype == SK_Q8_1) { if (why && n) snprintf(why, n, "the dequantisation of a Q8_1 value: what its product reads"); return true; }
-		if (s.dtype == SK_Q8_1) { if (why && n) snprintf(why, n, "held as Q8_0: ggml's integer products requantise it exactly, the others dequantise it on load"); return true; }
+		if (s.dtype == SK_Q8_1) { if (why && n) snprintf(why, n, "held as Q8_0 (ggml's quantiser): ggml's integer products requantise it exactly, the others dequantise it on load"); return true; }
 		NOC("a cast of its own");
 	}
 	case SKOP_ROPE: {   /* ggml's ROPE (NEOX for halves, NORM for pairs; freq_factors; attn_factor as its mscale): x [B, H, T, D] (B 1), positions [T] */

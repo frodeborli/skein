@@ -236,6 +236,13 @@ batches up to 8) read float activations and accumulate in float: the plugin trea
 as they are, mul_mat_id for experts). Its matrix-matrix kernel (batches over 8: prefill chunks) stages activation and weight tiles as half, as
 llama.cpp's Metal build does: prefill logits then carry Float16 rounding of the activation. Compare with llama.cpp Metal (NGL=99) as the control.
 
+Round 26 (the Mac bring-up, integrated): Metal widens the activation of block-quantised products to Float32, builds RMS_NORM_BACK,
+SOFT_MAX_BACK and front padding from operations it has, claims gated_delta_rule only for dv % 32 == 0; a program is supported when any ggml device
+runs it. On Apple the plugin's ggml is built with GGML_ACCELERATE=OFF and GGML_BLAS=OFF (tools/macos-bringup.sh): Accelerate's vDSP sums
+vec_sum in Float32 where ggml sums in double on Linux, which moved ggml-cpu's gradients past 1e-5; without it ggml-cpu has one meaning.
+**Open (not built):** (1) ggml-metal has no GET_ROWS_BACK, so scatter_add (the gradient of take: an embedding's gradient) does not run on Metal;
+(2) Gemma 3 on ggml-cpu (NEON) with numerics "llama.cpp" differs from llama.cpp at step 0; lead: NEON's Float16 dot products accumulate in half.
+
 Left for Monday and later: weights without a copy on unified memory (S2: ggml_backend_dev_buffer_from_host_ptr over the mapped GGUF, tensors
 placed with ggml_backend_tensor_alloc; halves peak memory at load, no effect on tok/s); host reads of Metal results without a copy (S3);
 kDLMetal export (S4); the onnxruntime plugin on macOS (malloc_trim, posix_fadvise, .dylib names); ASan with clang's runtime (tools/asan.sh).
@@ -247,9 +254,18 @@ NVML memory reporting has its fallback already (process_mem fails without NVML: 
 (`Skein\quantize()`, quantize_row_q8_1_ref bit for bit); the default stays exact. Why those four types: ggml-cuda's MMVQ for them is the
 product of the two dequantised operands (integer dot products, the K-quants' minimums times the integer sum of q); for Q4_0, Q4_1, Q5_0 and
 Q5_1 it uses the float sum of the unquantised activation for the offsets, and its MMQ (more than 8 rows) does that for Q4_K/Q5_K too:
-not a product of dequantised operands, so not part of the definition. The plugin holds a Q8_1 value as ggml's Q8_0 (same q and d) and feeds
-its dequantisation to the product: ggml's integer products requantise those values to exactly the same q and d (d' = 127 d / 127, q' = q in any
-rounding mode), so ggml-cuda multiplies the block-quantised weight as it is, for every batch (MMQ's block sums become d * sum(q)). ggml-cpu
+not a product of dequantised operands, so not part of the definition. The plugin holds a Q8_1 value as ggml's Q8_0, made by ggml's own
+quantiser of the device (ggml_cast to Q8_0), and feeds its dequantisation to the product: ggml's integer products requantise those values to
+exactly the same q and d (d' = 127 d / 127, q' = q in any rounding mode), so ggml-cuda multiplies the block-quantised weight as it is, for every
+batch (MMQ's block sums become d * sum(q)). **Correction (round 26): the first quantisation is not quantize_row_q8_1_ref's.** d is the same
+(amax / 127 in Float32, then Float16), but ggml-cpu (AVX2 quantize_row_q8_0 and the repacked quantize_mat) and ggml-vulkan compute
+x * (127 / amax) and round half to even, where the reference computes x * (1 / d) and rounds half away from zero; ggml-cuda divides x / d. Where
+the scaled value is within a Float32 ulp of a half-integer a q differs by one, and that element of the activation by d. The Mac bring-up's case
+(K 6912, N 256, T 16, scale 2000, Q8_0 weight): x = -1617.33203 in a block of amax 1965.5614, x * (127 / amax) = -104.5 in Float32 (-104.500000776
+exactly): ggml-cpu and ggml-vulkan q = -104, the reference -105, the product 1.7e-4 of the largest off (deterministic, Linux and macOS alike;
+ggml-vulkan has 3 such q in that activation, ggml-cuda none). This is the "rounds a q the other way" of `Skein\quantize()`'s contract (relative
+1e-3 of the largest result), not a requantisation error. Kept rather than replaced by exact ops in the graph: the reference's q needs each block's
+maximum in front of every product, and llama.cpp's own activations are these device quantisers' (numerics "llama.cpp" stays what llama.cpp does). ggml-cpu
 does the same for weights whose dot type is Q8_0 or Q8_1; its K-quants quantise to 256-element Q8_K blocks, which cannot hold these values:
 a dense Float32 weight there. Vulkan and Metal multiply the dequantised activation by the weight in floating point. Vulkan's MMVQ is not used:
 GGML_VK_DISABLE_MMVQ / FORCE_MMVQ are read once per device for the whole process (no per-product choice), and on the 3090 it is not faster
