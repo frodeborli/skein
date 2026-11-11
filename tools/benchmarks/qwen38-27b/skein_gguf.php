@@ -1,22 +1,44 @@
 <?php
 /**
- * Skein on the GGUF (ggml backend): php skein_gguf.php <file.gguf> <device> [tokens=64] [maxlen=1280] [prefill lengths, comma separated]
- * Prints JSON lines: load time, greedy tokens of the baseline prompt and decode tok/s; then per prefill length the time of one prefill() chunk.
+ * Skein on the GGUF (ggml backend), one measurement per process:
+ *   php skein_gguf.php <file.gguf> <device> decode <tokens> [maxlen]       greedy decoding of the baseline prompt: tok/s (the last three quarters), first token, ids
+ *   php skein_gguf.php <file.gguf> <device> prefill <length> [chunk]       a prompt of <length> tokens fed twice (reset between): the second run's prompt tok/s and time to first token
+ * The embedding row is looked up on the host (embedInGraph false: llama.cpp keeps token_embd off the GPU too; ggml-cuda has no GET_ROWS for Q4_K).
  */
 require (getenv('SKEIN_STD') ?: __DIR__ . '/../../../bindings/php/skein-std') . '/vendor/autoload.php';
 use Buffers\DType;
-[, $file, $device] = $argv + [1 => null, 2 => 'ggml-cuda:0'];
-$n = (int)($argv[3] ?? 64);
-$maxLen = (int)($argv[4] ?? 1280);
+[, $file, $device, $mode, $n] = $argv + [2 => 'ggml-cuda:0', 3 => 'decode', 4 => '64'];
+$n = (int)$n;
 $base = json_decode(file_get_contents(__DIR__ . '/../../../docs/baselines/qwen27b-3090.tokens.json'), true, 16, JSON_THROW_ON_ERROR);
 $t0 = microtime(true);
 $model = Skein\models\load($file, DType::Float32);
 $tok = $model->weights->tokenizer();
-$gen = new Skein\models\Generator($model, $maxLen, ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => (bool)(getenv('EMBED_IN_GRAPH') ?: false)]);
-$out = []; $times = [];
-foreach ($gen->generate($tok->encode($base['prompt']), $n) as $id) { $out[] = $id; $times[] = microtime(true); }
-$q = intdiv(count($times), 4);
-$first = null;
-foreach ($out as $i => $v) if ($v !== ($base['tokens'][$i] ?? null)) { $first = $i; break; }
-echo json_encode(['device' => $device, 'numerics' => $model->resolvedNumerics(), 'first_token_s' => round($times[0] - $t0, 2), 'tokens' => count($out),
-    'tok_s' => round((count($times) - 1 - $q) / ($times[count($times) - 1] - $times[$q]), 2), 'first_difference_vs_awq_baseline' => $first, 'ids' => $out]), "\n";
+$prompt = $tok->encode($base['prompt']);
+$opts = ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false];
+if ($mode === 'decode') {
+    $gen = new Skein\models\Generator($model, (int)($argv[5] ?? ($n + 64)), $opts);
+    $tLoad = microtime(true) - $t0;
+    $out = []; $times = [];
+    foreach ($gen->generate($prompt, $n) as $id) { $out[] = $id; $times[] = microtime(true); }
+    $q = intdiv(count($times), 4);
+    $first = null;
+    foreach ($out as $i => $v) if ($v !== ($base['tokens'][$i] ?? null)) { $first = $i; break; }
+    echo json_encode(['mode' => 'decode', 'device' => $device, 'numerics' => $model->resolvedNumerics($device), 'load_s' => round($tLoad, 2), 'first_token_s' => round($times[0] - $t0, 2),
+        'tokens' => count($out), 'tok_s' => round((count($times) - 1 - $q) / ($times[count($times) - 1] - $times[$q]), 2), 'first_difference_vs_awq_baseline' => $first, 'ids' => $out]), "\n";
+} else {
+    $chunk = (int)($argv[5] ?? 0);
+    $gen = new Skein\models\Generator($model, $n + 16, $opts + ($chunk > 1 ? ['prefillChunk' => $chunk] : []));
+    $tLoad = microtime(true) - $t0;
+    $long = [];
+    while (count($long) < $n) array_push($long, ...$prompt, ...$base['tokens']);
+    $long = array_slice($long, 0, $n);
+    $runs = [];
+    for ($r = 0; $r < 2; $r++) {
+        $gen->reset();
+        $s = microtime(true);
+        foreach ($gen->generate($long, 1) as $id) break;
+        $runs[] = microtime(true) - $s;
+    }
+    echo json_encode(['mode' => 'prefill', 'device' => $device, 'length' => $n, 'chunk' => $chunk, 'load_s' => round($tLoad, 2), 'first_run_s' => round($runs[0], 3), 'ttft_s' => round($runs[1], 3),
+        'prompt_tok_s' => round($n / $runs[1], 1)]), "\n";
+}

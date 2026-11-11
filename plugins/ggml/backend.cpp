@@ -10,7 +10,7 @@
  * value q - z + 16), without them Q4_0 (q - 8); on CUDA (and for Float32 scales) a dense Float32 matrix (NOTES.md).
  * argmax as skein_std writes it (the first index of the largest) is found exactly with ggml_argmax (Tr::argmax).
  *
- * Claims: rms_norm, silu, gelu, softmax (last axis), softplus (its decomposition in ggml's operations), rope, attention without a mask (ggml's
+ * Claims: rms_norm, silu, gelu, softmax (last axis), softplus (ggml's, else its decomposition in ggml's operations), rope, attention without a mask (ggml's
  * flash attention), attention_kv (the same with the cache written in place), gated_delta_rule with dk == dv (ggml_gated_delta_net),
  * causal_conv1d (ggml_ssm_conv), matmul_nbits. Fused: silu(a) * b (ggml's GLU, in the product's dtype). Everything else arrives as primitives; a step it cannot translate fails the plan only if a result needs it. Device tensors are
  * kDLExtDev, id 100 + the ggml device index, with the plugin's tensor as their data pointer: libskein hands them back to this plugin
@@ -1564,6 +1564,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 	}
 	case SKOP_SOFTPLUS: {
 		ggml_tensor *x = f32(O(0).t);
+		if (ggml_tensor *r = runs(ggml_softplus(g, cont(x)))) { v[i] = { as_dt(r, s.dtype), s.dtype }; return true; }   /* one kernel where the device has it (ggml-cuda: log(1 + exp(x)), x above 20; the decomposition's rounding) */
 		ggml_tensor *e = ggml_exp(g, ggml_neg(g, ggml_abs(g, x)));
 		ggml_tensor *r = ggml_add(g, ggml_relu(g, x), ggml_log(g, ggml_scale_bias(g, e, 1.0f, 1.0f)));
 		v[i] = { as_dt(r, s.dtype), s.dtype };
@@ -2297,6 +2298,11 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 			pl->held.push_back(h);
 			shared.insert(kv.first);
 		}
+	}
+	if (getenv("SKEIN_GGML_TRACE")) {   /* stderr: the weights' bytes by type (those another plan holds already counted apart) */
+		std::map<std::string, std::pair<size_t, size_t>> by;
+		for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) (shared.count(t) ? by[ggml_type_name(t->type)].second : by[ggml_type_name(t->type)].first) += ggml_nbytes(t);
+		for (auto &kv : by) fprintf(stderr, "weights %-6s %9.1f MiB own %9.1f MiB shared\n", kv.first.c_str(), kv.second.first / 1048576.0, kv.second.second / 1048576.0);
 	}
 	bool any_own = false;
 	for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t && !any_own; t = ggml_get_next_tensor(pl->wctx, t)) any_own = !t->data;

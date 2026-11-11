@@ -342,8 +342,9 @@ final class Qwen3_5 extends CausalLM
         }
         [$x] = $this->addNorm($x, $pending, 'norm.weight');
         $x = \Skein\tap($x, 'norm');
-        $headW = $this->weights->converted($this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName(), $this->dtype);
-        $logits = \Skein\tap(cast(reshape(matmul($x, permute_dims($headW, [1, 0])), [$t, $this->vocabSize()]), DType::Float32), 'logits');
+        $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
+        $headW = $this->weights->converted($headName, $this->dtype);
+        $logits = \Skein\tap(cast(reshape(matmul($this->act($x, $headName), permute_dims($headW, [1, 0])), [$t, $this->vocabSize()]), DType::Float32), 'logits');   // (a GGUF's quantised head: the model's numerics)
         $extra = [];
         if ($sampleK > 0) {
             [$extra['top.values'], $extra['top.indices']] = topk($logits, $sampleK, -1);
