@@ -52,6 +52,7 @@ const NOp &nop(int op)
 		{ "cross_entropy_grad", 3, 3, 1, { { "reduction", SK_ATTR_INT, 0, false }, { "ignore_index", SK_ATTR_INT, (double)SK_NO_IGNORE_INDEX, false } } },
 		{ "adamw", 5, 10, 3, { { "lr", SK_ATTR_FLOAT, 1e-3, false }, { "beta1", SK_ATTR_FLOAT, 0.9, false }, { "beta2", SK_ATTR_FLOAT, 0.999, false }, { "eps", SK_ATTR_FLOAT, 1e-8, false }, { "weight_decay", SK_ATTR_FLOAT, 1e-2, false } } },
 		{ "shard", 1, 1, 1, { { "axes", SK_ATTR_INTS, 0, true } } },
+		{ "philox", 2, 2, 1, { { "shape", SK_ATTR_INTS, 0, true } } },
 		{ "scan", 0, 1u << 20, 0, { { "length", SK_ATTR_INT, 0, true }, { "reverse", SK_ATTR_BOOL, 0, false }, { "ncarry", SK_ATTR_INT, 0, true }, { "nxs", SK_ATTR_INT, 0, true } } },   /* (made by sk_scan: results ext->outputs) */
 	};
 	return t[op - SKOP_FIRST_NAMED];
@@ -230,6 +231,20 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		if (n != 5 && n != 10) { fail(SK_E_VALUE, "adamw(): p, g, m, v, t and, as values of the run, all five of lr, beta1, beta2, eps, weight_decay or none (%u operands given)", n); return false; }
 		for (uint32_t k = 4; k < n; k++) if (in[k]->t.ndim > 0) { fail(SK_E_SHAPE, "adamw(): operand %u (the step or a hyperparameter) must be 0-d", k); return false; }
 		outs.push_back(in[0]->t); outs.push_back(in[2]->t); outs.push_back(in[3]->t); return true;
+	case SKOP_PHILOX: {   /* seed, offset (integers, 0-d): UInt32 [shape] */
+		const sk_attr *sh = at.find("shape");
+		for (uint32_t k = 0; k < 2; k++) {
+			if (in[k]->t.dtype >= 0 && !is_int(in[k]->t.dtype)) { fail(SK_E_TYPE, "philox(): the seed and the offset are integers"); return false; }
+			if (in[k]->t.ndim > 0) { fail(SK_E_SHAPE, "philox(): the seed and the offset are 0-d"); return false; }
+		}
+		if (sh->u.ints.count > MAX_NDIM) { fail(SK_E_VALUE, "philox(): more than %d dimensions", MAX_NDIM); return false; }
+		Type t;
+		t.dtype = SK_UINT32;
+		t.ndim = (int)sh->u.ints.count;
+		for (int a = 0; a < t.ndim; a++) { if (sh->u.ints.data[a] < 0) { fail(SK_E_VALUE, "philox(): a dimension of %" PRId64, sh->u.ints.data[a]); return false; } t.dims[a] = sh->u.ints.data[a]; }
+		outs.push_back(t);
+		return true;
+	}
 	case SKOP_SHARD: {   /* x; axes: per dimension a mesh axis (0, 1, ...) or -1 */
 		const sk_attr *ax = at.find("axes");
 		if (x->t.ndim >= 0 && (int64_t)ax->u.ints.count != x->t.ndim) { fail(SK_E_VALUE, "shard(): %zu axes for a tensor of rank %d (one per dimension: a mesh axis, or -1)", ax->u.ints.count, x->t.ndim); return false; }
@@ -702,7 +717,35 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		Ref p2 = b.sub(b.mul(p, 1 - lr * wd), b.mul(b.div(b.div(m2, c1), b.add(b.un("sqrt", Ref(b.div(v2, c2))), eps)), lr));
 		return { p2, m2, v2 };
 	}
-	case SKOP_SHARD: return { b.reshape(o[0], b.dims(o[0])) };   /* (a layout only: the value is x) */
+	case SKOP_SHARD: return { b.reshape(o[0], b.dims(o[0])) };
+	case SKOP_PHILOX: {   /* Philox4x32-10 (Salmon et al. 2011, Random123): block j (from offset) counter (j lo, j hi, 0, 0), key (seed lo, seed hi); its 4 words are
+	                     * elements 4j .. 4j+3 of the flat result. In UInt64 tensors, every value below 2^32 */
+		const sk_attr *sh = at.find("shape");
+		int64_t n = 1;
+		Items shape;
+		for (size_t a = 0; a < sh->u.ints.count; a++) { n *= sh->u.ints.data[a]; shape.push_back(Item(sh->u.ints.data[a])); }
+		int64_t m = (n + 3) / 4;
+		const int U = SK_UINT64;
+		const int64_t mask = 0xffffffffLL;
+		auto lo = [&](const Ref &x) { return b.bin("bitwise_and", x, mask); };
+		auto hi = [&](const Ref &x) { return b.bin("bitwise_right_shift", x, (int64_t)32); };
+		Ref seed = b.cast(o[0], U), off = b.cast(o[1], U);
+		Ref ctr = b.add(b.arange((int64_t)0, m, (int64_t)1, U), off);
+		Ref c0 = lo(ctr), c1 = hi(ctr), c2 = b.mul(c0, (int64_t)0), c3 = c2;
+		Ref k0 = lo(seed), k1 = hi(seed);
+		for (int r = 0; r < 10; r++) {
+			if (r) { k0 = lo(b.add(k0, (int64_t)0x9E3779B9LL)); k1 = lo(b.add(k1, (int64_t)0xBB67AE85LL)); }
+			Ref p0 = b.mul(c0, (int64_t)0xD2511F53LL), p1 = b.mul(c2, (int64_t)0xCD9E8D57LL);
+			Ref n0 = b.bin("bitwise_xor", b.bin("bitwise_xor", hi(p1), c1), k0);
+			Ref n2 = b.bin("bitwise_xor", b.bin("bitwise_xor", hi(p0), c3), k1);
+			c1 = lo(p1); c3 = lo(p0); c0 = n0; c2 = n2;
+		}
+		Ref words = b.reshape(b.concat({ b.reshape(c0, { m, 1 }), b.reshape(c1, { m, 1 }), b.reshape(c2, { m, 1 }), b.reshape(c3, { m, 1 }) }, 1), { 4 * m });
+		std::vector<Range> r(1);
+		r[0].start = bld::Bound((int64_t)0); r[0].stop = bld::Bound(n);
+		Ref flat = 4 * m == n ? words : b.slice(words, r);
+		return { b.cast(b.reshape(flat, shape), SK_UINT32) };
+	}   /* (a layout only: the value is x) */
 	case SKOP_ATTENTION_GRAD: {   /* the gradients of attention's decomposition (grad()) for the gradient dy of its result */
 		std::vector<Ref> ao{ o[0], o[1], o[2] };
 		if (o.size() > 4) ao.push_back(o[4]);

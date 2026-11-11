@@ -78,6 +78,7 @@ typedef enum sk_program_op {
 	SKOP_CROSS_ENTROPY, SKOP_CROSS_ENTROPY_GRAD,   /* the cross-entropy of logits [..., V] against class indices [...] (attributes reduction, ignore_index), and its gradient */
 	SKOP_ADAMW,                           /* one AdamW update of a parameter: (p, g, m, v, t) -> (p, m, v) */
 	SKOP_SHARD,                           /* x itself, laid out over a device mesh: attribute axes, per dimension the mesh axis it is split along (-1: whole) */
+	SKOP_PHILOX,                          /* random bits: Philox4x32-10 of a seed and a counter offset (UInt32 [shape]); one meaning on every backend */
 	SKOP_SCAN,                            /* a loop over the leading axis of stacked tensors (sk_scan): step.body is the program of one iteration (below) */
 	SKOP_COUNT
 } sk_program_op;

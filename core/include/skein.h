@@ -405,11 +405,14 @@ SK_API const char *sk_op_gradient(sk_context *ctx, sk_op_id op);
  * of each stacked tensor); its first ncarry outputs are the next carries, the rest are stacked over the iterations. init: the first carries
  * (the types of carry_params), xs: tensors of [length, ...] (row i the value of x_params at iteration i). Other inputs, tensors and values the
  * body reads that do not change from one iteration to the next become operands of the loop. out: the final carries, then the stacked results
- * ([length, ...]). reverse: iterations length-1 .. 0. Its meaning is its unrolling (the decomposition); a backend that claims it runs one
+ * ([length, ...]). flags: SK_SCAN_REVERSE (iterations length-1 .. 0), SK_SCAN_CHECKPOINT (activation checkpointing: grad() keeps only the carries
+ * of each iteration and computes the rest of it again in the backward loop). Its meaning is its unrolling (the decomposition); a backend that claims it runs one
  * loop (XLA: stablehlo.while), so the iteration compiles once. grad() of it is a reverse scan over the values the forward loop keeps per
  * iteration (those that depend on the carries; the rest are computed again from the rows). */
 SK_API sk_status sk_scan(sk_context *ctx, sk_expr *const *body_outputs, size_t nbody_outputs, sk_expr *const *carry_params, size_t ncarry,
-	sk_expr *const *x_params, size_t nxs, sk_expr *const *init, sk_expr *const *xs, int64_t length, bool reverse, sk_expr **out);   /* the gradient contract of an operation, static text */
+	sk_expr *const *x_params, size_t nxs, sk_expr *const *init, sk_expr *const *xs, int64_t length, uint32_t flags, sk_expr **out);
+#define SK_SCAN_REVERSE 1u
+#define SK_SCAN_CHECKPOINT 2u   /* the gradient contract of an operation, static text */
 SK_API sk_status sk_op_describe(sk_context *ctx, sk_op_id op, const sk_op_schema **out);   /* valid for the context's life */
 
 

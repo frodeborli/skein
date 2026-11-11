@@ -1089,17 +1089,17 @@ ZEND_FUNCTION(Skein_scan_loop)
 {
 	HashTable *ho, *hc, *hx, *hi, *hs;
 	zend_long length;
-	bool reverse = false;
+	bool reverse = false, checkpoint = false;
 	sk_expr **o = NULL, **c = NULL, **x = NULL, **in = NULL, **xs = NULL, **out = NULL;
 	uint32_t no = 0, nc = 0, nx = 0, ni = 0, ns = 0;
 
-	ZEND_PARSE_PARAMETERS_START(6, 7) Z_PARAM_ARRAY_HT(ho) Z_PARAM_ARRAY_HT(hc) Z_PARAM_ARRAY_HT(hx) Z_PARAM_ARRAY_HT(hi) Z_PARAM_ARRAY_HT(hs) Z_PARAM_LONG(length)
-		Z_PARAM_OPTIONAL Z_PARAM_BOOL(reverse) ZEND_PARSE_PARAMETERS_END();
+	ZEND_PARSE_PARAMETERS_START(6, 8) Z_PARAM_ARRAY_HT(ho) Z_PARAM_ARRAY_HT(hc) Z_PARAM_ARRAY_HT(hx) Z_PARAM_ARRAY_HT(hi) Z_PARAM_ARRAY_HT(hs) Z_PARAM_LONG(length)
+		Z_PARAM_OPTIONAL Z_PARAM_BOOL(reverse) Z_PARAM_BOOL(checkpoint) ZEND_PARSE_PARAMETERS_END();
 	bool ok = scan_list(ho, 1, &o, &no) && scan_list(hc, 2, &c, &nc) && scan_list(hx, 3, &x, &nx) && scan_list(hi, 4, &in, &ni) && scan_list(hs, 5, &xs, &ns);
 	if (ok && (ni != nc || ns != nx)) { zend_value_error("Skein\\scan_loop(): %u carries and %u initial values, %u row parameters and %u stacked tensors", nc, ni, nx, ns); ok = false; }
 	if (ok) {
 		out = ecalloc(no ? no : 1, sizeof *out);
-		if (sk_scan(ps_ctx(), o, no, c, nc, x, nx, in, xs, length, reverse, out) != SK_OK) { ps_throw(); ok = false; }
+		if (sk_scan(ps_ctx(), o, no, c, nc, x, nx, in, xs, length, (reverse ? SK_SCAN_REVERSE : 0) | (checkpoint ? SK_SCAN_CHECKPOINT : 0), out) != SK_OK) { ps_throw(); ok = false; }
 	}
 	if (ok) {
 		array_init_size(return_value, no);
@@ -1110,6 +1110,37 @@ ZEND_FUNCTION(Skein_scan_loop)
 	for (int l = 0; l < 5; l++) { if (!lists[l]) continue; for (uint32_t k = 0; k < ns_[l]; k++) if (lists[l][k]) sk_expr_release(lists[l][k]); efree(lists[l]); }
 	if (out) efree(out);
 	if (!ok) RETURN_THROWS();
+}
+
+ZEND_FUNCTION(Skein_philox)
+{
+	zval *zs[2];
+	HashTable *shape;
+	zval *z;
+	int64_t iv[8];
+	size_t n = 0;
+
+	ZEND_PARSE_PARAMETERS_START(3, 3) Z_PARAM_ZVAL(zs[0]) Z_PARAM_ZVAL(zs[1]) Z_PARAM_ARRAY_HT(shape) ZEND_PARSE_PARAMETERS_END();
+	ZEND_HASH_FOREACH_VAL(shape, z) {
+		if (n == 8 || Z_TYPE_P(z) != IS_LONG || Z_LVAL_P(z) < 0) { zend_argument_value_error(3, "must list at most 8 dimensions (ints >= 0)"); RETURN_THROWS(); }
+		iv[n++] = Z_LVAL_P(z);
+	} ZEND_HASH_FOREACH_END();
+	zval sv[2];
+	for (int k = 0; k < 2; k++) {   /* (an int: a 0-d Int64 tensor) */
+		if (Z_TYPE_P(zs[k]) == IS_LONG) {
+			ps_operand o;
+			if (!ps_operand_from_zval(zs[k], k + 1, &o)) RETURN_THROWS();
+			sk_attr ca = a_dtype("dtype", SK_INT64);
+			sk_expr *e = ps_apply1(PS_OP_Cast, &o, 1, &ca, 1);
+			ps_operand_release(&o);
+			if (!e) RETURN_THROWS();
+			ZVAL_OBJ(&sv[k], ps_expr_object(e)); sk_expr_release(e);
+		} else ZVAL_COPY(&sv[k], zs[k]);
+	}
+	zval *ps[2] = { &sv[0], &sv[1] };
+	sk_attr at[1] = { a_ints("shape", iv, n) };
+	named(return_value, PS_OP_Philox, ps, 2, at, 1, 1);
+	zval_ptr_dtor(&sv[0]); zval_ptr_dtor(&sv[1]);
 }
 
 ZEND_FUNCTION(Skein_tap)

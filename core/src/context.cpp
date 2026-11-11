@@ -167,6 +167,8 @@ std::vector<OpDef> &defs()
 				"float: relative 1e-6 of the largest (the order of the operations of a kernel)", "", "(decomposition)" },
 			{ "shard", SK_OP_NAMED, "x itself, laid out over a device mesh (SPMD partitioning): axes, per dimension of x the mesh axis it is split along (-1: the dimension whole on every device). The mesh is the backend's (pjrt: the option mesh); elsewhere nothing",
 				{ P("x") }, { A("axes", SK_ATTR_INTS, "per dimension: a mesh axis (0, 1, ...) or -1") }, { "y" }, exact, "", "sdy.sharding (an argument's, a result's) or sdy.sharding_constraint" },
+			{ "philox", SK_OP_NAMED, "random bits: Philox4x32-10 (Random123) of a seed and a counter offset, UInt32 [shape]; element 4j+i is word i of block offset+j (counter (j lo, j hi, 0, 0), key (seed lo, seed hi)); the same bits on every backend",
+				{ P("seed", "integer"), P("offset", "integer") }, { A("shape", SK_ATTR_INTS, "the shape of the result") }, { "bits" }, exact, "", "(decomposition)" },
 			{ "scan", SK_OP_NAMED, "a loop over the leading axis of stacked tensors (JAX's lax.scan), made by sk_scan() from a body of expressions: the carries, then the values stacked over the iterations ([length, ...]); its meaning is its unrolling; a backend that claims it compiles the body once (pjrt: stablehlo.while)",
 				{ P("init", "any", false, true), P("xs", "any", true, true) }, { A("length", SK_ATTR_INT, "iterations"), A("reverse", SK_ATTR_BOOL, "iterations length-1 .. 0", true, 0), A("ncarry", SK_ATTR_INT, "carries"), A("nxs", SK_ATTR_INT, "stacked operands") },
 				{ "carries", "stacked" }, "as its body's operations", "Scan", "stablehlo.while" },

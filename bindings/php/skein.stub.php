@@ -85,6 +85,7 @@ enum Op: string
     case CrossEntropyGrad = 'cross_entropy_grad';
     case Adamw = 'adamw';
     case Shard = 'shard';
+    case Philox = 'philox';
     case Scan = 'scan';
     /** a captured tensor that is not a Buffers\Tensor: a block-quantised one (quantized()) */
     case Tensor = 'tensor';
@@ -354,9 +355,16 @@ function shard(\Buffers\Tensor|Expression $x, array $axes): Expression {}
  * count($carryParams) values are the next carries, the rest are stacked over the iterations. $init: the first carries; $xs: tensors of
  * [$length, ...] whose row i is the value of the matching row parameter at iteration i. Returns the final carries, then the stacked values
  * ([$length, ...]). The meaning is the unrolled loop; a backend that claims it (pjrt: stablehlo.while) compiles the iteration once. grad()
- * of it is a reverse scan. skein-std's Skein\scan() builds the Inputs from a callable.
+ * of it is a reverse scan; $checkpoint: activation checkpointing (only the carries kept per iteration, the rest computed again in the backward
+ * loop). skein-std's Skein\scan() builds the Inputs from a callable.
  */
-function scan_loop(array $outputs, array $carryParams, array $rowParams, array $init, array $xs, int $length, bool $reverse = false): array {}
+function scan_loop(array $outputs, array $carryParams, array $rowParams, array $init, array $xs, int $length, bool $reverse = false, bool $checkpoint = false): array {}
+/**
+ * Random bits: Philox4x32-10 (Random123) of $seed and the counter $offset (ints or 0-d integer Tensors/Expressions: graph inputs, so a
+ * training loop moves them without a new plan), UInt32 of $shape; element 4j+i is word i of block $offset+j. The same bits on every
+ * backend that runs integer arithmetic (reference, pjrt; not ggml). skein-std's Skein\random_uniform/random_normal and Skein\train\Rng build on it
+ */
+function philox(\Buffers\Tensor|Expression|int $seed, \Buffers\Tensor|Expression|int $offset, array $shape): Expression {}
 /** $x labelled $label (a name for debugging: Graph::withTaps(), Graph::eager()'s callback, findNonFinite()'s module names); returns $x, the same value */
 function tap(\Buffers\Tensor|Expression $x, string $label): Expression {}
 /**

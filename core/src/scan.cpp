@@ -109,7 +109,7 @@ void patch_body(sk::Bound *b, const ScanDef &sd)
  * body reads from outside are hoisted out as further loop-invariant operands. residuals: build the gradient of the body and keep what it reads. */
 sk_expr *make_scan(sk_context *ctx, std::vector<sk_expr *> roots, uint32_t nc, std::vector<sk_expr *> cparams, std::vector<sk_expr *> xparams,
 	std::vector<sk_expr *> fparams, const std::vector<sk_expr *> &init, const std::vector<sk_expr *> &xs, std::vector<sk_expr *> fops, int64_t length,
-	bool reverse, bool residuals)
+	bool reverse, bool residuals, bool checkpoint = false)
 {
 	auto sd = std::make_shared<ScanDef>();
 	std::unordered_set<const sk_expr *> pset;
@@ -183,6 +183,10 @@ sk_expr *make_scan(sk_context *ctx, std::vector<sk_expr *> roots, uint32_t nc, s
 			if (cdep.count(e)) { found.push_back(e); continue; }
 			if (pset.count(e)) continue;
 			for (uint32_t k = 0; k < e->n; k++) if (seen.insert(e->in[k]).second) st.push_back(e->in[k]);
+		}
+		if (checkpoint) {   /* activation checkpointing: only the carries kept per iteration; the backward body computes the rest again from them */
+			found.clear();
+			for (sk_expr *p : cparams) if (diffable(p)) found.push_back(p);
 		}
 		for (sk_expr *e : found) {
 			if (e->t.dtype < 0 || e->t.ndim < 0 || e->t.ndim >= MAX_NDIM) { fail(SK_E_UNSUPPORTED, "scan(): grad() needs a value of the iteration of unknown type or of %d dimensions", MAX_NDIM); return nullptr; }
@@ -403,8 +407,9 @@ bool scan_vjp(sk_context *ctx, sk_expr *x, const std::vector<sk_expr *> &gk, con
 using namespace sk;
 
 extern "C" SK_API sk_status sk_scan(sk_context *ctx, sk_expr *const *body_outputs, size_t nbody_outputs, sk_expr *const *carry_params, size_t ncarry,
-	sk_expr *const *x_params, size_t nxs, sk_expr *const *init, sk_expr *const *xs, int64_t length, bool reverse, sk_expr **out)
+	sk_expr *const *x_params, size_t nxs, sk_expr *const *init, sk_expr *const *xs, int64_t length, uint32_t flags, sk_expr **out)
 {
+	bool reverse = (flags & SK_SCAN_REVERSE) != 0;
 	if (!ctx || !out || (nbody_outputs && !body_outputs) || (ncarry && (!carry_params || !init)) || (nxs && (!x_params || !xs))) return fail(SK_E_INVALID_ARGUMENT, "sk_scan(): NULL argument");
 	if (ncarry > nbody_outputs) return fail(SK_E_INVALID_ARGUMENT, "scan(): %zu carries, the body gives %zu values", ncarry, nbody_outputs);
 	if (length < 1) return fail(SK_E_VALUE, "scan(): the length must be at least 1, not %" PRId64, length);
@@ -435,7 +440,7 @@ extern "C" SK_API sk_status sk_scan(sk_context *ctx, sk_expr *const *body_output
 	clear_error();
 	std::vector<sk_expr *> roots(body_outputs, body_outputs + nbody_outputs), cp(carry_params, carry_params + ncarry), xp(x_params, x_params + nxs);
 	std::vector<sk_expr *> in(init, init + ncarry), xv(xs, xs + nxs);
-	sk_expr *x = make_scan(ctx, roots, (uint32_t)ncarry, cp, xp, {}, in, xv, {}, length, reverse, true);
+	sk_expr *x = make_scan(ctx, roots, (uint32_t)ncarry, cp, xp, {}, in, xv, {}, length, reverse, true, (flags & SK_SCAN_CHECKPOINT) != 0);
 	if (!x) return last_status() != SK_OK ? last_status() : fail(SK_E_INTERNAL, "scan(): failed");
 	for (size_t k = 0; k < nbody_outputs; k++) out[k] = result_of(ctx, x, (uint32_t)k);
 	release(x);
