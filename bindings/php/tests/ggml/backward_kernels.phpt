@@ -20,6 +20,7 @@ $gr = Skein\grad($loss, ['x' => $i['x'], 'w' => $i['w'], 'l' => $i['l']]);
 [$p2, $m2, $v2] = Skein\adamw($i['p'], $i['g'], $i['m'], $i['v2'], Skein\cast(gfd_ints([], [4]), DType::Float32)->compute(), 0.01, 0.9, 0.99, 1e-8, 0.1);
 $g = new Graph(['loss' => $loss] + $gr + ['p' => $p2, 'm' => $m2, 'v' => $v2]);
 $want = array_map('gfd_flat', $g->withBackend('reference')->compute($v));
+$ok = 0;   /* (one line for any number of devices) */
 foreach (Skein\backends()['ggml'] as $d) {
     try { $got = array_map(fn($t) => gfd_flat($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get())), $g->withBackend('ggml', ['device' => $d, 'require_kernels' => true])->compute($v)); }
     catch (Throwable $e) { echo "$d: ", $e->getMessage(), "\n"; continue; }
@@ -29,10 +30,9 @@ foreach (Skein\backends()['ggml'] as $d) {
         foreach ($w as $e => $x) $diff = \max($diff, \abs($x - $got[$k][$e]));
         if ($diff > (str_starts_with($d, 'ggml-cpu') ? 1e-5 : 5e-3) * $sc) $bad[] = sprintf('%s %.2g', $k, $diff / $sc);
     }
-    echo preg_replace('/:\d+$/', '', $d), ': ', $bad ? implode(', ', $bad) : 'kernels, within tolerance', "\n";
+    if ($bad) echo preg_replace('/:\d+$/', '', $d), ': ', implode(', ', $bad), "\n"; else $ok++;
 }
+echo $ok === count(Skein\backends()['ggml']) ? "every device: kernels, within tolerance\n" : '';
 ?>
---EXPECTF--
-%Akernels, within tolerance
-%Akernels, within tolerance
-%Akernels, within tolerance
+--EXPECT--
+every device: kernels, within tolerance

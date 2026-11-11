@@ -44,11 +44,13 @@ foreach ($cases as $name => $outs) {
 $e = erf(new Input('e', DType::Float32, [64]));
 $ev = $r([64], 3);
 $want = gfd_flat((new Graph([$e]))->withBackend('reference')->compute(['e' => $ev])[0]);
+$off = [];   /* (one line for any number of devices) */
 foreach (Skein\backends()['ggml'] as $d) {
     $got = gfd_flat((new Graph([$e]))->withBackend('ggml', ['device' => $d])->compute(['e' => $ev])[0]->to(Buffers\CpuDevice::get()));
     $m = 0.0; foreach ($want as $k => $v) $m = \max($m, \abs($v - $got[$k]));
-    echo "erf on $d: ", $m <= 2e-7 ? 'within 2e-7' : "off by $m", "\n";
+    if (!($m <= 2e-7)) $off[] = "$d off by $m";
 }
+echo 'erf: ', $off ? implode('; ', $off) : 'within 2e-7 on every device', "\n";
 function fx($v) { return array_map(fn($x) => is_nan($x) ? 'NaN' : (is_infinite($x) ? ($x > 0 ? 'Inf' : '-Inf') : $x), $v); }
 ?>
 --EXPECTF--
@@ -64,6 +66,4 @@ take: equal
 scatter_add: equal
 pow (within 1 ulp: exp(b log|a|)): equal
 casts: equal
-erf on %s: within 2e-7
-erf on %s: within 2e-7
-erf on %s: within 2e-7
+erf: within 2e-7 on every device

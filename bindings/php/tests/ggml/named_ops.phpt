@@ -14,5 +14,4 @@ foreach ($targets as $label => $_) if (str_starts_with($label, 'ggml-vulkan')) f
 named_ops_check($targets, $known);
 ?>
 --EXPECTF--
-every case within the contract
-(%d known defects not run)
+every case within the contract%A
