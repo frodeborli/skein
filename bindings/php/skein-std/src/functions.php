@@ -81,27 +81,6 @@ function log_softmax(Tensor|Expression $x, int $axis = -1): Expression
     return $s - log(sum(exp($s), $axis, true));
 }
 
-/**
- * The cross-entropy of $logits [.., V] against the class indices $targets (integers, the shape of $logits without its last axis): -log_softmax(logits)[target]
- * per position, numerically stable (log_softmax subtracts the maximum), in Float32 at least (Float64 stays Float64); $reduction "mean" (a 0-d
- * Expression), "sum" or "none" (one value per position). A composition: grad() differentiates it with respect to the logits (softmax - one-hot), the
- * targets have no gradient. torch.nn.functional.cross_entropy's definition for these arguments.
- */
-function cross_entropy(Tensor|Expression $logits, Tensor|Expression $targets, string $reduction = 'mean'): Expression
-{
-    $v = $logits->shape[$logits->ndim - 1];
-    $x = in_array($logits->dtype, [DType::Float32, DType::Float64], true) ? $logits : cast($logits, DType::Float32);
-    $t = reshape(cast($targets, DType::Int64), [-1]);
-    $n = $t->shape[0];
-    $nll = neg(take(reshape(log_softmax($x, -1), [-1]), arange(0, $n, 1, DType::Int64) * $v + $t));   // the flat positions i * V + t_i
-    return match ($reduction) {
-        'mean' => sum($nll) / $n,
-        'sum' => sum($nll),
-        'none' => reshape($nll, $targets->shape->toArray()),
-        default => throw new \ValueError("cross_entropy(): the reduction is 'mean', 'sum' or 'none', '$reduction' given"),
-    };
-}
-
 /** index of the first maximum along $axis, as Int64 (what torch.argmax returns): vocab - 1 - (the last index of the maximum in the flipped axis) */
 function argmax(Tensor|Expression $x, int $axis = -1): Expression
 {

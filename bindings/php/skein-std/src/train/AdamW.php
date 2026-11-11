@@ -3,7 +3,7 @@ namespace Skein\train;
 
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Graph, Input};
-use function Skein\{cast, grad, pow, sqrt};
+use function Skein\grad;
 
 /**
  * AdamW (Loshchilov and Hutter; torch.optim.AdamW's definition, without amsgrad): the update as an ordinary graph of expressions, so it runs on any backend,
@@ -24,14 +24,7 @@ final class AdamW
     /** one update: [p', m', v'] for the parameter $p with the gradient $g and the moments $m, $v at step $t (1, 2, ...: a 0-d Float32) */
     public function update(Tensor|Expression $p, Tensor|Expression $g, Tensor|Expression $m, Tensor|Expression $v, Tensor|Expression $t): array
     {
-        $dt = $p->dtype;
-        $t = cast($t, $dt);
-        $m2 = $m * $this->beta1 + $g * (1 - $this->beta1);
-        $v2 = $v * $this->beta2 + $g * $g * (1 - $this->beta2);
-        $c1 = 1.0 - pow($this->beta1, $t);
-        $c2 = 1.0 - pow($this->beta2, $t);
-        $p2 = $p * (1 - $this->lr * $this->weightDecay) - ($m2 / $c1) / (sqrt($v2 / $c2) + $this->eps) * $this->lr;
-        return [$p2, $m2, $v2];
+        return \Skein\adamw($p, $g, $m, $v, $t, $this->lr, $this->beta1, $this->beta2, $this->eps, $this->weightDecay);   // (the named operation: a backend's optimizer kernel)
     }
 
     /**

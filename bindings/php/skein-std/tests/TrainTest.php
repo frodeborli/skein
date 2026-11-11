@@ -5,12 +5,11 @@ use Skein\train\{AdamW, Parameters};
 use function Skein\{cross_entropy, grad, softmax};
 use function Skein\models\load;
 
-t('cross_entropy: -log_softmax at the targets, mean / sum / none; its gradient is (softmax - one-hot) / N; stable for large logits', function () {
+t('cross_entropy (the named operation): -log_softmax at the targets, the mean; its gradient is (softmax - one-hot) / N; stable for large logits', function () {
     $x = F([1, 2, 3, 0, 0, 1000], [2, 3]);
     $t = I([2, 0]);
     $ls = [log(exp(3) / (exp(1) + exp(2) + exp(3))), -1000 - log(2 + exp(-1000))];
-    close(flat(cross_entropy($x, $t, 'none')), [-$ls[0], 1000.0], 1e-5);
-    close(flat(cross_entropy($x, $t, 'sum')), [-$ls[0] + 1000.0], 1e-5);
+    close(flat(cross_entropy($x, $t)), [(-$ls[0] + 1000.0) / 2], 1e-5);
     $in = new Input('x', DType::Float32, [2, 3]);
     $g = flat(grad(cross_entropy($in, $t), [$in])[0]->compute(['x' => $x]));
     $sm = flat(softmax($x));

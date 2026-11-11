@@ -44,6 +44,13 @@ const NOp &nop(int op)
 		{ "causal_conv1d", 3, 3, 2, { { "silu", SK_ATTR_BOOL, 0, false } } },
 		{ "matmul_nbits", 3, 4, 1, { { "N", SK_ATTR_INT, 0, true }, { "K", SK_ATTR_INT, 0, true }, { "bits", SK_ATTR_INT, 4, false }, { "block_size", SK_ATTR_INT, 32, false } } },
 		{ "attention_grad", 4, 5, 3, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "causal", SK_ATTR_BOOL, 0, false } } },
+		{ "rms_norm_grad", 3, 3, 2, { { "eps", SK_ATTR_FLOAT, 1e-6, false }, { "offset", SK_ATTR_BOOL, 0, false }, { "cast_before_scale", SK_ATTR_BOOL, 0, false } } },
+		{ "softmax_grad", 2, 2, 1, { { "axis", SK_ATTR_INT, -1, false } } },
+		{ "silu_grad", 2, 2, 1, {} },
+		{ "rope_grad", 3, 4, 1, { { "theta", SK_ATTR_FLOAT, 0, true }, { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false }, { "attn_factor", SK_ATTR_FLOAT, 1.0, false } } },
+		{ "cross_entropy", 2, 2, 1, {} },
+		{ "cross_entropy_grad", 3, 3, 1, {} },
+		{ "adamw", 5, 5, 3, { { "lr", SK_ATTR_FLOAT, 1e-3, false }, { "beta1", SK_ATTR_FLOAT, 0.9, false }, { "beta2", SK_ATTR_FLOAT, 0.999, false }, { "eps", SK_ATTR_FLOAT, 1e-8, false }, { "weight_decay", SK_ATTR_FLOAT, 1e-2, false } } },
 	};
 	return t[op - SKOP_FIRST_NAMED];
 }
@@ -194,6 +201,19 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		outs.push_back(st);
 		return true;
 	}
+	case SKOP_RMS_NORM_GRAD: outs.push_back(in[1]->t); outs.push_back(in[2]->t); return true;   /* dy, x, w: dx, dw */
+	case SKOP_SOFTMAX_GRAD: case SKOP_SILU_GRAD: case SKOP_ROPE_GRAD: outs.push_back(in[1]->t); return true;   /* dy, x, ...: dx */
+	case SKOP_CROSS_ENTROPY: {   /* logits [N, V], targets [N]: the mean of -log_softmax(logits)[target] (Float32, Float64 for Float64) */
+		if (!rank(d, in[0], 2, "logits") || !rank(d, in[1], 1, "targets")) return false;
+		if (in[1]->t.dtype >= 0 && !is_int(in[1]->t.dtype)) { fail(SK_E_TYPE, "cross_entropy(): the targets must be integers"); return false; }
+		Type t = x->t;
+		t.ndim = 0;
+		t.dtype = x->t.dtype == SK_FLOAT64 ? SK_FLOAT64 : SK_FLOAT32;
+		outs.push_back(t);
+		return true;
+	}
+	case SKOP_CROSS_ENTROPY_GRAD: outs.push_back(in[1]->t); return true;   /* dy, logits, targets: dlogits */
+	case SKOP_ADAMW: outs.push_back(in[0]->t); outs.push_back(in[2]->t); outs.push_back(in[3]->t); return true;   /* p, g, m, v, t: p, m, v */
 	case SKOP_ATTENTION_GRAD: {   /* q, k, v, dy (the gradient of attention's result), mask: dq, dk, dv */
 		if (!rank(d, in[0], 4, "q") || !rank(d, in[1], 4, "k") || !rank(d, in[2], 4, "v") || !rank(d, in[3], 4, "dy")) return false;
 		if (std::isnan(attr_f(at, "scale")) && dim(in[0], 3) > 0) set_f(at, "scale", 1.0 / std::sqrt((double)dim(in[0], 3)));
@@ -565,6 +585,40 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		}
 		Ref wd = b.cast(b.reshape(wq, { n, k }), xdt);
 		return { b.matmul(x, b.permute_dims(wd, { 1, 0 })) };
+	}
+	case SKOP_RMS_NORM_GRAD: case SKOP_SOFTMAX_GRAD: case SKOP_SILU_GRAD: case SKOP_ROPE_GRAD: case SKOP_CROSS_ENTROPY_GRAD: {
+		/* the gradients of the decomposition of the operation (its operands: o[1..]) for the gradient o[0] of its result; rope: of x only (its frequency
+		 * factors, a constant of the model, get none); cross_entropy: of the logits */
+		int base = op == SKOP_RMS_NORM_GRAD ? SKOP_RMS_NORM : op == SKOP_SOFTMAX_GRAD ? SKOP_SOFTMAX : op == SKOP_SILU_GRAD ? SKOP_SILU : op == SKOP_ROPE_GRAD ? SKOP_ROPE : SKOP_CROSS_ENTROPY;
+		std::vector<Ref> ao(o.begin() + 1, o.end());
+		Ref y = decompose_op(b, base, ao, at)[0];
+		uint32_t nw = op == SKOP_RMS_NORM_GRAD ? 2 : 1;
+		sk_expr *wrt[2] = { o[1].p, nw > 1 ? o[2].p : nullptr }, *g[2] = { nullptr, nullptr };
+		if (sk_grad(b.ctx, y.p, o[0].p, wrt, nw, g) != SK_OK) raise_last();
+		std::vector<Ref> r;
+		for (uint32_t k = 0; k < nw; k++) r.push_back(Ref(g[k]));
+		return r;
+	}
+	case SKOP_CROSS_ENTROPY: {   /* -sum(where(one_hot(targets), log_softmax(logits), 0)) / N: no index arithmetic (N * V can exceed what Float32 indices hold) */
+		Ref l = o[0];
+		int in = dtype(l), c = in == SK_FLOAT64 ? SK_FLOAT64 : SK_FLOAT32;
+		if (in != c) l = b.cast(l, c);
+		Items d = b.dims(l);
+		Ref s = b.sub(l, b.max1(l, 1, true));
+		Ref ls = b.sub(s, b.un("log", Ref(b.sum1(b.ex(s), 1, true))));
+		Ref hot = b.equal(b.iota(2, 1, d[1]), b.reshape(b.cast(o[1], SK_INT64), { d[0], Item(1) }));
+		Ref picked = b.where(hot, ls, 0.0);
+		return { b.div(b.un("neg", b.sum(picked, { 0, 1 }, false)), b.cast(d[0].opd(), c)) };
+	}
+	case SKOP_ADAMW: {   /* torch.optim.AdamW: p (1 - lr wd) - lr (m' / (1 - b1^t)) / (sqrt(v' / (1 - b2^t)) + eps), m' = b1 m + (1 - b1) g, v' = b2 v + (1 - b2) g^2 */
+		const Ref &p = o[0], &g = o[1], &m = o[2], &v = o[3];
+		int dt = dtype(p);
+		double lr = attr_f(at, "lr"), b1 = attr_f(at, "beta1"), b2 = attr_f(at, "beta2"), eps = attr_f(at, "eps"), wd = attr_f(at, "weight_decay");
+		Ref t = b.cast(o[4], dt);
+		Ref m2 = b.add(b.mul(m, b1), b.mul(g, 1 - b1)), v2 = b.add(b.mul(v, b2), b.mul(b.mul(g, g), 1 - b2));
+		Ref c1 = b.sub(1.0, b.bin("pow", b1, t)), c2 = b.sub(1.0, b.bin("pow", b2, t));
+		Ref p2 = b.sub(b.mul(p, 1 - lr * wd), b.mul(b.div(b.div(m2, c1), b.add(b.un("sqrt", Ref(b.div(v2, c2))), eps)), lr));
+		return { p2, m2, v2 };
 	}
 	case SKOP_ATTENTION_GRAD: {   /* the gradients of attention's decomposition (grad()) for the gradient dy of its result */
 		std::vector<Ref> ao{ o[0], o[1], o[2] };

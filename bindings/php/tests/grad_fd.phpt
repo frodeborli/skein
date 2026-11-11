@@ -64,6 +64,8 @@ $cases += [
         fn($i) => gated_delta_rule($i['q'], $i['k'], $i['v'], neg(exp($i['g'])), sigmoid($i['b']), $i['s'], 0.3, false)],
     'attention_kv T=1' => [['q' => $x([1, 1, 2 * 8]), 'k' => $x([1, 1, 8]), 'v' => $x([1, 1, 8]), 'kc' => $x([1, 1, 6, 8]), 'vc' => $x([1, 1, 6, 8])],
         fn($i) => attention_kv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], $pos, 2, 1)],
+    'cross_entropy' => [['a' => $x([5, 11], 3)], fn($i) => Skein\cross_entropy($i['a'], gfd_ints([5], [0, 10, 3, 3, 7]))],
+    'adamw (p, g, m, v)' => [['p' => $x([6]), 'g' => $x([6]), 'm' => $x([6], 0.1), 'v' => $x([6], 0.1, 0.2)], fn($i) => Skein\adamw($i['p'], $i['g'], $i['m'], $i['v'], Buffers\Buffer::fromString(pack('e', 3.0))->view(DType::Float64, []), 0.1, 0.9, 0.99, 1e-3, 0.05)],
     'causal_conv1d' => [['a' => $x([1, 3, 6]), 's' => $x([1, 6, 3]), 'w' => $x([6, 4])], fn($i) => [...causal_conv1d($i['a'], $i['s'], $i['w']), causal_conv1d($i['a'], $i['s'], $i['w'], true)[0]]],
 ];
 $nb = ''; for ($j = 0; $j < 8 * 64 / 2; $j++) $nb .= chr(mt_rand(0, 255));
@@ -114,5 +116,7 @@ attention_kv positions window: ok
 gated_delta_rule: ok
 gated_delta_rule T=1, no l2: ok
 attention_kv T=1: ok
+cross_entropy: ok
+adamw (p, g, m, v): ok
 causal_conv1d: ok
 matmul_nbits (x; the weight frozen; Float32 inside): ok

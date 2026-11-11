@@ -850,6 +850,14 @@ ZEND_FUNCTION(Skein_softmax)
 	named(return_value, PS_OP_Softmax, &x, 1, at, 1, 1);
 }
 
+ZEND_FUNCTION(Skein_cross_entropy)
+{
+	zval *zs[2];
+
+	ZEND_PARSE_PARAMETERS_START(2, 2) Z_PARAM_ZVAL(zs[0]) Z_PARAM_ZVAL(zs[1]) ZEND_PARSE_PARAMETERS_END();
+	named(return_value, PS_OP_CrossEntropy, zs, 2, NULL, 0, 1);
+}
+
 ZEND_FUNCTION(Skein_silu)
 {
 	zval *x;
@@ -962,6 +970,17 @@ ZEND_FUNCTION(Skein_causal_conv1d)
 	zval *zs[3] = { x, st, w };
 	sk_attr at[1] = { a_bool("silu", silu) };
 	named(return_value, PS_OP_CausalConv1d, zs, 3, at, 1, 2);
+}
+
+ZEND_FUNCTION(Skein_adamw)
+{
+	zval *zs[5];
+	double lr = 1e-3, b1 = 0.9, b2 = 0.999, eps = 1e-8, wd = 1e-2;
+
+	ZEND_PARSE_PARAMETERS_START(5, 10) Z_PARAM_ZVAL(zs[0]) Z_PARAM_ZVAL(zs[1]) Z_PARAM_ZVAL(zs[2]) Z_PARAM_ZVAL(zs[3]) Z_PARAM_ZVAL(zs[4]) Z_PARAM_OPTIONAL
+		Z_PARAM_DOUBLE(lr) Z_PARAM_DOUBLE(b1) Z_PARAM_DOUBLE(b2) Z_PARAM_DOUBLE(eps) Z_PARAM_DOUBLE(wd) ZEND_PARSE_PARAMETERS_END();
+	sk_attr at[5] = { a_float("lr", lr), a_float("beta1", b1), a_float("beta2", b2), a_float("eps", eps), a_float("weight_decay", wd) };
+	named(return_value, PS_OP_Adamw, zs, 5, at, 5, 3);
 }
 
 ZEND_FUNCTION(Skein_matmul_nbits)

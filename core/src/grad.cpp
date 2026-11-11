@@ -91,6 +91,10 @@ const char *grad_contract(int op)
 	case SKOP_EXTERNAL: return "none (opaque)";
 	default:
 		if (op == SKOP_ATTENTION) return "attention_grad (a backward kernel, or the gradient of the decomposition: its definition); the mask: none";
+		if (op == SKOP_RMS_NORM) return "rms_norm_grad with a weight (a backward kernel, or the gradient of the decomposition); without: the gradient of its decomposition";
+		if (op == SKOP_SOFTMAX || op == SKOP_SILU) return "its _grad operation (a backward kernel, or the gradient of the decomposition)";
+		if (op == SKOP_ROPE) return "x: rope_grad (a backward kernel, or the gradient of the decomposition); the positions and the frequency factors: none";
+		if (op == SKOP_CROSS_ENTROPY) return "logits: cross_entropy_grad (a backward kernel, or the gradient of the decomposition); the targets: none";
 		if (SKOP_IS_NAMED(op)) return op == SKOP_MATMUL_NBITS ? "x: through its decomposition; the 4-bit weight: none (frozen)" : "the gradient of its decomposition";
 		return "";
 	}
@@ -364,6 +368,24 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 				for (uint32_t k = 0; k < x->n && k < share.size(); k++) if (share[k].p) acc(x->in[k], share[k]);
 				if (!asked.count(x)) grads.erase(x);
 				continue;
+			}
+			{   /* rms_norm (with a weight), softmax, silu, rope, cross_entropy: their gradient operation (a backend's backward kernel, else the gradient of
+			     * the decomposition): dy first, then the operation's operands; results the gradients of x (and the weight), the rest none */
+				int gop = x->op == SKOP_RMS_NORM && x->n == 2 && x->in[0] != x->in[1] ? SKOP_RMS_NORM_GRAD : x->op == SKOP_SOFTMAX ? SKOP_SOFTMAX_GRAD : x->op == SKOP_SILU ? SKOP_SILU_GRAD
+					: x->op == SKOP_ROPE ? SKOP_ROPE_GRAD : x->op == SKOP_CROSS_ENTROPY ? SKOP_CROSS_ENTROPY_GRAD : -1;
+				if (gop >= 0 && gk[0].p && named_noutputs(x->op) == 1) {
+					std::vector<sk_value> v(x->n + 1);
+					v[0].kind = SK_VALUE_EXPR; v[0].u.expr = gk[0].p;
+					for (uint32_t k = 0; k < x->n; k++) { v[k + 1].kind = SK_VALUE_EXPR; v[k + 1].u.expr = x->in[k]; }
+					uint32_t ng = named_noutputs(gop);
+					sk_expr *r[2] = { nullptr, nullptr };
+					if (sk_apply(b.ctx, b.id(named_name(gop)), v.data(), v.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size(), r, ng) != SK_OK) raise_last();
+					share.assign(x->n, Ref());
+					for (uint32_t k = 0; k < ng; k++) share[k] = Ref(r[k]);
+					for (uint32_t k = 0; k < x->n && k < share.size(); k++) if (share[k].p && is_diff(x->in[k]->t.dtype)) acc(x->in[k], share[k]);
+					if (!asked.count(x)) grads.erase(x);
+					continue;
+				}
 			}
 			std::vector<sk_expr *> ops(x->in, x->in + x->n), outs;
 			clear_error();

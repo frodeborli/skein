@@ -72,6 +72,6 @@ take: x: scatter_add into zeros (the indices: none)
 max: split evenly over the positions of the maximum
 less: none (not differentiable)
 topk: scattered to the positions of the k values
-rms_norm: the gradient of its decomposition
+rms_norm: rms_norm_grad with a weight (a backward kernel, or the gradient of the decomposition); without: the gradient of its decomposition
 attention_kv: the gradient of its decomposition
 matmul_nbits: x: through its decomposition; the 4-bit weight: none (frozen)

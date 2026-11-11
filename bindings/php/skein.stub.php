@@ -77,6 +77,13 @@ enum Op: string
     case CausalConv1d = 'causal_conv1d';
     case MatmulNbits = 'matmul_nbits';
     case AttentionGrad = 'attention_grad';
+    case RmsNormGrad = 'rms_norm_grad';
+    case SoftmaxGrad = 'softmax_grad';
+    case SiluGrad = 'silu_grad';
+    case RopeGrad = 'rope_grad';
+    case CrossEntropy = 'cross_entropy';
+    case CrossEntropyGrad = 'cross_entropy_grad';
+    case Adamw = 'adamw';
     /** a captured tensor that is not a Buffers\Tensor: a block-quantised one (quantized()) */
     case Tensor = 'tensor';
 }
@@ -288,6 +295,8 @@ function rms_norm(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression|null
 function layer_norm(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression|null $weight = null, \Buffers\Tensor|Expression|null $bias = null, float $eps = 1e-5): Expression {}
 /** softmax along $axis, in Float32 (Float64 for Float64), the result in the dtype of x */
 function softmax(\Buffers\Tensor|Expression $x, int $axis = -1): Expression {}
+/** the mean cross-entropy of $logits [N, V] against the class indices $targets [N]: -mean(log_softmax(logits)[target]), stable, in Float32 (Float64 for Float64); a named operation (a backend's kernel: ggml's) whose gradient is cross_entropy_grad */
+function cross_entropy(\Buffers\Tensor|Expression $logits, \Buffers\Tensor|Expression $targets): Expression {}
 /** x * sigmoid(x) */
 function silu(\Buffers\Tensor|Expression $x): Expression {}
 /** 0.5 x (1 + erf(x / sqrt 2)); $approximate: the tanh form */
@@ -309,6 +318,8 @@ function attention(\Buffers\Tensor|Expression $q, \Buffers\Tensor|Expression $k,
 function attention_kv(\Buffers\Tensor|Expression $q, \Buffers\Tensor|Expression $k, \Buffers\Tensor|Expression $v, \Buffers\Tensor|Expression $kCache, \Buffers\Tensor|Expression $vCache, \Buffers\Tensor|Expression $position, int $heads, int $kvHeads, ?float $scale = null, int $window = 0, string $cacheLayout = 'heads'): array {}
 /** the gated delta rule over T tokens: q, k [B, T, Hk, dk], v [B, T, Hv, dv], g (log decay) and beta [B, T, Hv], the state [B, Hv, dk, dv]: [o [B, T, Hv, dv], the new state], Float32 (Float64 when q is); $l2: q and k l2-normalised; scale default 1 / sqrt(dk) */
 function gated_delta_rule(\Buffers\Tensor|Expression $q, \Buffers\Tensor|Expression $k, \Buffers\Tensor|Expression $v, \Buffers\Tensor|Expression $g, \Buffers\Tensor|Expression $beta, \Buffers\Tensor|Expression $state, ?float $scale = null, bool $l2 = true): array {}
+/** one AdamW update (torch.optim.AdamW's, no amsgrad) of the parameter $p with the gradient $g and the moments $m, $v at step $t (1, 2, ...): [p, m, v]; a named operation (ggml: its optimizer step kernel) */
+function adamw(\Buffers\Tensor|Expression $p, \Buffers\Tensor|Expression $g, \Buffers\Tensor|Expression $m, \Buffers\Tensor|Expression $v, \Buffers\Tensor|Expression $t, float $lr = 1e-3, float $beta1 = 0.9, float $beta2 = 0.999, float $eps = 1e-8, float $weightDecay = 1e-2): array {}
 /** a short causal depthwise convolution over T tokens: x [B, T, C], the state [B, C, K-1], the taps [C, K]: [y [B, T, C] (through silu with $silu), the new state] */
 function causal_conv1d(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $state, \Buffers\Tensor|Expression $weight, bool $silu = false): array {}
 /**

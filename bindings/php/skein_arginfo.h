@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 0897c308e2cdae78ac1a3d18c53458ba5f858a03 */
+ * Stub hash: 6cda266ec7d336a0c3142f63b2c7fecb5ca3db2e */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
@@ -187,6 +187,11 @@ ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_softmax, 0, 1, Skein\\Expre
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, axis, IS_LONG, 0, "-1")
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_cross_entropy, 0, 2, Skein\\Expression, 0)
+	ZEND_ARG_OBJ_TYPE_MASK(0, logits, Buffers\\Tensor|Skein\\Expression, 0, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, targets, Buffers\\Tensor|Skein\\Expression, 0, NULL)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_silu, 0, 1, Skein\\Expression, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, 0, NULL)
 ZEND_END_ARG_INFO()
@@ -247,6 +252,19 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_gated_delta_rule, 0, 6, IS
 	ZEND_ARG_OBJ_TYPE_MASK(0, state, Buffers\\Tensor|Skein\\Expression, 0, NULL)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, scale, IS_DOUBLE, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, l2, _IS_BOOL, 0, "true")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_adamw, 0, 5, IS_ARRAY, 0)
+	ZEND_ARG_OBJ_TYPE_MASK(0, p, Buffers\\Tensor|Skein\\Expression, 0, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, g, Buffers\\Tensor|Skein\\Expression, 0, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, m, Buffers\\Tensor|Skein\\Expression, 0, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, v, Buffers\\Tensor|Skein\\Expression, 0, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, t, Buffers\\Tensor|Skein\\Expression, 0, NULL)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, lr, IS_DOUBLE, 0, "0.001")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, beta1, IS_DOUBLE, 0, "0.9")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, beta2, IS_DOUBLE, 0, "0.999")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, eps, IS_DOUBLE, 0, "1.0E-8")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, weightDecay, IS_DOUBLE, 0, "0.01")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_causal_conv1d, 0, 3, IS_ARRAY, 0)
@@ -410,6 +428,7 @@ ZEND_FUNCTION(Skein_shape_of);
 ZEND_FUNCTION(Skein_rms_norm);
 ZEND_FUNCTION(Skein_layer_norm);
 ZEND_FUNCTION(Skein_softmax);
+ZEND_FUNCTION(Skein_cross_entropy);
 ZEND_FUNCTION(Skein_silu);
 ZEND_FUNCTION(Skein_gelu);
 ZEND_FUNCTION(Skein_softplus);
@@ -418,6 +437,7 @@ ZEND_FUNCTION(Skein_rope_tables);
 ZEND_FUNCTION(Skein_attention);
 ZEND_FUNCTION(Skein_attention_kv);
 ZEND_FUNCTION(Skein_gated_delta_rule);
+ZEND_FUNCTION(Skein_adamw);
 ZEND_FUNCTION(Skein_causal_conv1d);
 ZEND_FUNCTION(Skein_quantized);
 ZEND_FUNCTION(Skein_quantize);
@@ -495,6 +515,7 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "rms_norm"), zif_Skein_rms_norm, arginfo_Skein_rms_norm, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "layer_norm"), zif_Skein_layer_norm, arginfo_Skein_layer_norm, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "softmax"), zif_Skein_softmax, arginfo_Skein_softmax, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "cross_entropy"), zif_Skein_cross_entropy, arginfo_Skein_cross_entropy, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "silu"), zif_Skein_silu, arginfo_Skein_silu, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "gelu"), zif_Skein_gelu, arginfo_Skein_gelu, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "softplus"), zif_Skein_softplus, arginfo_Skein_softplus, 0, NULL, NULL)
@@ -503,6 +524,7 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "attention"), zif_Skein_attention, arginfo_Skein_attention, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "attention_kv"), zif_Skein_attention_kv, arginfo_Skein_attention_kv, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "gated_delta_rule"), zif_Skein_gated_delta_rule, arginfo_Skein_gated_delta_rule, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "adamw"), zif_Skein_adamw, arginfo_Skein_adamw, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "causal_conv1d"), zif_Skein_causal_conv1d, arginfo_Skein_causal_conv1d, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "quantized"), zif_Skein_quantized, arginfo_Skein_quantized, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "quantize"), zif_Skein_quantize, arginfo_Skein_quantize, 0, NULL, NULL)

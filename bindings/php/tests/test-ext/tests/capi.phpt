@@ -22,7 +22,7 @@ echo bgt_promote(DType::Int32, DType::Float32)->name, ' ', bgt_promote(DType::UI
 echo bgt_promote(DType::UInt64, DType::Int8), "\n";
 echo bgt_promote(DType::Float16, DType::BFloat16), "\n";
 --EXPECT--
-67 NULL
+74 NULL
 reshape primitive (x) [shape] 1 Reshape / stablehlo.reshape
 slice primitive (x) [start, stop, step, omit] 1 Slice / stablehlo.slice
 add primitive (a, b) [] 1 Add / stablehlo.add
