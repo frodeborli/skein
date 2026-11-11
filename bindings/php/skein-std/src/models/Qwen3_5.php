@@ -3,7 +3,7 @@ namespace Skein\models;
 
 use Buffers\{DType, Tensor};
 use Skein\{Expression, Graph, Input};
-use function Skein\{add_rms_norm, rope_tables, argmax, attention_kv, cast, causal_conv1d, concat, equal, exp, gated_delta_rule, iota, less, matmul, maximum, neg, permute_dims, reshape, rms_norm, rope_cos_sin, rope_inv_freq, sigmoid, silu, slice, softplus, sum, take, topk, where};
+use function Skein\{add_rms_norm, rope, argmax, attention_kv, cast, causal_conv1d, concat, equal, exp, gated_delta_rule, iota, less, matmul, maximum, neg, permute_dims, reshape, rms_norm, sigmoid, silu, slice, softplus, sum, take, topk, where};
 
 /**
  * Qwen3.5 (text): a hybrid of gated delta-rule linear attention layers (a short causal convolution and a recurrent matrix state per layer) and full attention layers (grouped query
@@ -121,22 +121,22 @@ final class Qwen3_5 extends CausalLM
     }
 
     /** the full attention layer for $t tokens. @return array{Expression, array<string, Expression>} */
-    private function fullAttention(int $l, Expression|Tensor $x, array $state, $cos, $sin, $position, int $t, ?string $p = null, ?string $cacheKey = null): array
+    private function fullAttention(int $l, Expression|Tensor $x, array $state, $positions, $position, int $t, ?string $p = null, ?string $cacheKey = null): array
     {
         $c = $this->config;
         $p ??= "layers.$l.self_attn.";
         $ck = $cacheKey ?? (string)$l;
         $h = (int)$c['num_attention_heads'];
         $hk = (int)$c['num_key_value_heads'];
-        [$d, $rd] = $this->rope();
+        [$d, $rd, $theta] = $this->rope();
         $qg = reshape($this->linear($x, $p . 'q_proj'), [1, $t, $h, 2 * $d]);
         $q = slice($qg, [[null, null], [null, null], [null, null], [0, $d]]);
         $gate = reshape(slice($qg, [[null, null], [null, null], [null, null], [$d, null]]), [1, $t, $h * $d]);
         $q = permute_dims($this->norm($q, $p . 'q_norm.weight'), [0, 2, 1, 3]);
         $k = permute_dims($this->norm(reshape($this->linear($x, $p . 'k_proj'), [1, $t, $hk, $d]), $p . 'k_norm.weight'), [0, 2, 1, 3]);
         $v = $this->linear($x, $p . 'v_proj');
-        $q = reshape(permute_dims(rope_tables($q, $cos, $sin, $rd), [0, 2, 1, 3]), [1, $t, $h * $d]);
-        $k = reshape(permute_dims(rope_tables($k, $cos, $sin, $rd), [0, 2, 1, 3]), [1, $t, $hk * $d]);
+        $q = reshape(permute_dims(rope($q, $positions, $theta, $rd), [0, 2, 1, 3]), [1, $t, $h * $d]);
+        $k = reshape(permute_dims(rope($k, $positions, $theta, $rd), [0, 2, 1, 3]), [1, $t, $hk * $d]);
         [$a, $kc, $vc] = attention_kv($q, $k, $v, $state["k.$ck"], $state["v.$ck"], $position, $h, $hk);
         $a = $a * sigmoid($gate);
         return [$this->linear($a, $p . 'o_proj'), ["k.$ck" => $kc, "v.$ck" => $vc]];
@@ -188,14 +188,11 @@ final class Qwen3_5 extends CausalLM
         $embT = $this->weights->converted($this->embeddingName(), $this->dtype);
         $headW = permute_dims($this->weights->converted($this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName(), $this->dtype), [1, 0]);
         [$d, $rd, $theta] = $this->rope();
-        $invFreq = rope_inv_freq($rd, $theta);
-        $rope = function ($pos, int $n) use ($invFreq) {   // cos, sin for n positions from $pos
-            return rope_cos_sin(reshape(reshape($pos, [1]) + iota(1, 0, $n), [1, 1, $n]), $invFreq);
-        };
+        $rope = fn($pos, int $n) => reshape($pos, [1]) + iota(1, 0, $n);   // n positions from $pos
 
         // the target model over the k + 1 tokens
         $x = reshape(take($embT, $tokens, 0), [1, $t, $hid]);
-        [$cos, $sin] = $rope($position, $t);
+        $positions = $rope($position, $t);
         $out = [];
         $defer = [];
         foreach ($this->layerTypes() as $l => $type) {
@@ -206,7 +203,7 @@ final class Qwen3_5 extends CausalLM
                 [$mix, $new] = $this->linearAttention($l, $n, $state, $t, $dl);
                 $defer[$l] = $dl;
             } else {
-                [$mix, $new] = $this->fullAttention($l, $n, $state, $cos, $sin, $position, $t);
+                [$mix, $new] = $this->fullAttention($l, $n, $state, $positions, $position, $t);
                 foreach ($new as $name => $e) {
                     $out["out.$name"] = $e;
                 }
@@ -250,10 +247,9 @@ final class Qwen3_5 extends CausalLM
             $e = $this->norm(reshape(take($embT, $tok, 0), [1, $n, $hid]), 'mtp.pre_fc_norm_embedding.weight');
             $h = $this->norm($hiddenIn, 'mtp.pre_fc_norm_hidden.weight');
             $x = $this->linear(concat([$e, $h], 2), 'mtp.fc');
-            [$cos, $sin] = $rope($pos, $n);
             $st = ['k.mtp' => $out['out.k.mtp'] ?? $state['k.mtp'], 'v.mtp' => $out['out.v.mtp'] ?? $state['v.mtp']];
             $r = $x;
-            [$mix, $new] = $this->fullAttention(0, $this->norm($x, 'mtp.layers.0.input_layernorm.weight'), $st, $cos, $sin, $pos, $n, 'mtp.layers.0.self_attn.', 'mtp');
+            [$mix, $new] = $this->fullAttention(0, $this->norm($x, 'mtp.layers.0.input_layernorm.weight'), $st, $rope($pos, $n), $pos, $n, 'mtp.layers.0.self_attn.', 'mtp');
             $out['out.k.mtp'] = $new['k.mtp'];
             $out['out.v.mtp'] = $new['v.mtp'];
             $x = $r + $mix;
@@ -302,7 +298,6 @@ final class Qwen3_5 extends CausalLM
         }
         [$d, $rd, $theta] = $this->rope();
         $positions = reshape($position, [1]) + iota(1, 0, $t);                              // [T]
-        [$cos, $sin] = rope_cos_sin(reshape($positions, [1, 1, $t]), rope_inv_freq($rd, $theta));   // [1,1,T,rd]
         $out = [];
         $pending = null;   // the MLP output of the last layer, added to the residual stream by the next norm (add_rms_norm: one kernel)
         foreach ($this->layerTypes() as $l => $type) {
@@ -311,7 +306,7 @@ final class Qwen3_5 extends CausalLM
             } else {
                 [$n, $x] = $this->addNorm($x, $pending, "layers.$l.input_layernorm.weight");
             }
-            [$mix, $new] = $type === 'linear_attention' ? $this->linearAttention($l, $n, $state, $t) : $this->fullAttention($l, $n, $state, $cos, $sin, $position, $t);
+            [$mix, $new] = $type === 'linear_attention' ? $this->linearAttention($l, $n, $state, $t) : $this->fullAttention($l, $n, $state, $positions, $position, $t);
             foreach ($new as $name => $e) {
                 $out["out.$name"] = $e;
             }
