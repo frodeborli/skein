@@ -973,6 +973,45 @@ ZEND_FUNCTION(Skein_matmul_nbits)
 	named(return_value, PS_OP_MatmulNbits, zs, 4, at, 3, 1);
 }
 
+ZEND_FUNCTION(Skein_grad)
+{
+	zval *y, *seed = NULL, *z;
+	HashTable *wrt;
+	ps_operand oy, os;
+	zend_string *key;
+	zend_ulong idx;
+
+	ZEND_PARSE_PARAMETERS_START(2, 3) Z_PARAM_ZVAL(y) Z_PARAM_ARRAY_HT(wrt) Z_PARAM_OPTIONAL Z_PARAM_ZVAL_OR_NULL(seed) ZEND_PARSE_PARAMETERS_END();
+	if (!ps_operand_from_zval(y, 1, &oy)) RETURN_THROWS();
+	if (!oy.e) { zend_argument_type_error(1, "must be a Skein\\Expression or a Buffers\\Tensor"); RETURN_THROWS(); }
+	memset(&os, 0, sizeof os);
+	if (seed && !ps_operand_from_zval(seed, 3, &os)) { ps_operand_release(&oy); RETURN_THROWS(); }
+	uint32_t n = zend_hash_num_elements(wrt), k = 0;
+	sk_expr **w = ecalloc(n ? n : 1, sizeof *w), **out = ecalloc(n ? n : 1, sizeof *out);
+	bool ok = true;
+	ZEND_HASH_FOREACH_VAL(wrt, z) {
+		ps_operand o;
+		if (!ps_operand_from_zval(z, 2, &o) || !o.e) { if (!EG(exception)) zend_argument_type_error(2, "must hold Skein\\Expression or Buffers\\Tensor values"); ok = false; break; }
+		w[k++] = o.e;
+	} ZEND_HASH_FOREACH_END();
+	if (ok && sk_grad(ps_ctx(), oy.e, os.e, w, k, out) != SK_OK) { ps_throw(); ok = false; }
+	if (ok) {
+		array_init_size(return_value, k);
+		k = 0;
+		ZEND_HASH_FOREACH_KEY(wrt, idx, key) {
+			zval e;
+			ZVAL_OBJ(&e, ps_expr_object(out[k]));
+			sk_expr_release(out[k]);
+			if (key) zend_hash_update(Z_ARRVAL_P(return_value), key, &e); else zend_hash_index_update(Z_ARRVAL_P(return_value), idx, &e);
+			k++;
+		} ZEND_HASH_FOREACH_END();
+	}
+	for (uint32_t i = 0; i < n; i++) if (w[i]) sk_expr_release(w[i]);
+	efree(w); efree(out);
+	ps_operand_release(&oy); ps_operand_release(&os);
+	if (!ok) RETURN_THROWS();
+}
+
 ZEND_FUNCTION(Skein_op_schema)
 {
 	zend_string *name;
@@ -1015,6 +1054,7 @@ ZEND_FUNCTION(Skein_op_schema)
 	add_assoc_bool(return_value, "named", sc->kind == SK_OP_NAMED);
 	add_assoc_string(return_value, "onnx", sc->onnx ? (char *)sc->onnx : "");
 	add_assoc_string(return_value, "stablehlo", sc->stablehlo ? (char *)sc->stablehlo : "");
+	add_assoc_string(return_value, "gradient", (char *)sk_op_gradient(ps_ctx(), id));
 }
 
 ZEND_FUNCTION(Skein_quantize)

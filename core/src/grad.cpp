@@ -1,0 +1,415 @@
+/* Reverse-mode automatic differentiation over expressions (sk_grad).
+ *
+ * One pass in reverse topological order: each node gives its operands their share of its gradient (the rules below), the shares of a value add up.
+ * A named operation is differentiated through its decomposition, applied to its operands where it is reached (backprop() again, stopping at those
+ * operands): its gradient is, by definition, the gradient of its decomposition, and the forward value stays the named node (a backend's kernel).
+ * What the rules read of its inside (attention's probabilities) is recomputed from the decomposition. The gradient graph is an ordinary graph of
+ * expressions over the same inputs and tensors.
+ *
+ * What has no gradient: integer and Bool values (comparisons, integer arithmetic, indices: argmax, topk's indices), the positions of take(),
+ * scatter_add() and update_slice(), the dequantisation of a block-quantised weight (frozen). Quantising to Q8_1 passes the gradient through
+ * as it is (straight-through). A value that the result does not depend on (or only through those) gets a zero gradient. */
+#include "core.h"
+#include "graph.h"
+#include "build.h"
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <set>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace sk {
+
+namespace {
+
+using namespace bld;
+
+struct G : Builder {
+	using Builder::Builder;
+
+	Ref ref(sk_expr *e) { return Ref::borrow(e); }
+	Ref zeros(const Ref &like) { return full(dims(like), 0.0, dtype(like)); }
+	Ref transpose2(const Ref &x)   /* the last two axes swapped */
+	{
+		int nd = ndim(x);
+		std::vector<int64_t> p;
+		for (int a = 0; a < nd; a++) p.push_back(a);
+		std::swap(p[(size_t)nd - 1], p[(size_t)nd - 2]);
+		return permute_dims(x, p);
+	}
+	/* g summed down to the shape of target (the inverse of broadcasting: leading axes away, axes of 1 kept) */
+	Ref unbroadcast(Ref g, const Ref &target)
+	{
+		Items gd = dims(g), td = dims(target);
+		int extra = (int)gd.size() - (int)td.size();
+		if (extra > 0) {
+			std::vector<int64_t> ax;
+			for (int a = 0; a < extra; a++) ax.push_back(a);
+			g = sum(g, ax, false);
+			gd = dims(g);
+		}
+		std::vector<int64_t> ax;
+		for (size_t a = 0; a < td.size(); a++) if (td[a].is_int && td[a].v == 1 && !(gd[a].is_int && gd[a].v == 1)) ax.push_back((int64_t)a);
+		if (!ax.empty()) g = sum(g, ax, true);
+		return g;
+	}
+};
+
+bool is_diff(int dt) { return dt >= 0 && (dt == SK_Q8_1 || (is_float(dt) && !is_quant(dt))); }   /* (the block formats are of the float kind) */
+int grad_dtype(int dt) { return dt == SK_Q8_1 ? SK_FLOAT32 : dt; }   /* (the gradient of a Q8_1 value is a Float32 one: straight-through) */
+
+}   // namespace
+
+/* the gradient contract of an operation, for op_schema() and the ledger */
+const char *grad_contract(int op)
+{
+	switch (op) {
+	case SKOP_RESHAPE: case SKOP_PERMUTE_DIMS: case SKOP_FLIP: case SKOP_CONTIGUOUS: return "the gradient rearranged back";
+	case SKOP_BROADCAST_TO: return "summed over the broadcast axes";
+	case SKOP_SLICE: return "placed back into zeros (other steps: scattered; their bounds static)";
+	case SKOP_PAD: return "the unpadded part";
+	case SKOP_UPDATE_SLICE: return "x: the gradient with the slice zeroed; values: the slice (the positions: none)";
+	case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_COS: case SKOP_RECIPROCAL: case SKOP_TANH: case SKOP_ERF: case SKOP_SIGMOID:
+		return "the derivative (float)";
+	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: return "the partial derivatives, summed over broadcast axes (float)";
+	case SKOP_MAXIMUM: return "to the larger operand, to x on ties";
+	case SKOP_REMAINDER: return "x: the gradient; y: -gradient * floor(x / y) (float)";
+	case SKOP_WHERE: return "a where cond is true, b where false; cond: none";
+	case SKOP_CAST: return "float to float: cast back; to Q8_1: straight-through; from a block-quantised weight: none (frozen); integers, Bool: none";
+	case SKOP_SUM: return "broadcast back";
+	case SKOP_MAX: return "split evenly over the positions of the maximum";
+	case SKOP_PROD: return "the product over the others (y / x)";
+	case SKOP_MATMUL: return "g b^T and a^T g, summed over broadcast batch axes";
+	case SKOP_TAKE: return "x: scatter_add into zeros (the indices: none)";
+	case SKOP_SCATTER_ADD: return "x: the gradient; updates: take() of it (the indices: none)";
+	case SKOP_CONCAT: return "the slices of the gradient";
+	case SKOP_TOPK_VALUES: return "scattered to the positions of the k values";
+	case SKOP_LESS: case SKOP_EQUAL: case SKOP_FLOOR_DIVIDE: case SKOP_BITWISE_AND: case SKOP_BITWISE_OR: case SKOP_BITWISE_XOR: case SKOP_BITWISE_LEFT_SHIFT:
+	case SKOP_BITWISE_RIGHT_SHIFT: case SKOP_TOPK_INDICES: case SKOP_FULL: case SKOP_ARANGE: case SKOP_SHAPE_OF: case SKOP_DIM:
+		return "none (not differentiable)";
+	case SKOP_EXTERNAL: return "none (opaque)";
+	default:
+		if (SKOP_IS_NAMED(op)) return op == SKOP_MATMUL_NBITS ? "x: through its decomposition; the 4-bit weight: none (frozen)" : "the gradient of its decomposition";
+		return "";
+	}
+}
+
+namespace {
+
+/* the operands' gradients of node x with gradient g (null: none); throws Fail */
+void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
+{
+	out.assign(x->n, Ref());
+	if (!is_diff(x->t.dtype)) return;
+	auto in = [&](uint32_t k) { return b.ref(x->in[k]); };
+	auto diff = [&](uint32_t k) { return k < x->n && is_diff(x->in[k]->t.dtype); };
+	Ref y = b.ref(x);
+	switch (x->op) {
+	case SKOP_RESHAPE: if (diff(0)) out[0] = b.reshape(g, b.dims(in(0))); break;
+	case SKOP_CONTIGUOUS: if (diff(0)) out[0] = g; break;
+	case SKOP_PERMUTE_DIMS: {
+		std::vector<int64_t> inv(x->iv.size());
+		for (size_t a = 0; a < x->iv.size(); a++) inv[(size_t)x->iv[a]] = (int64_t)a;
+		if (diff(0)) out[0] = b.permute_dims(g, inv);
+		break;
+	}
+	case SKOP_FLIP: {
+		std::vector<int64_t> ax(x->iv.begin(), x->iv.end());
+		if (diff(0)) out[0] = b.apply("flip", { g }, { Builder::a_ints("axes", ax) });
+		break;
+	}
+	case SKOP_BROADCAST_TO: if (diff(0)) out[0] = b.unbroadcast(g, in(0)); break;
+	case SKOP_SLICE: {   /* unit steps: placed into zeros; other steps: first scattered along their axes (the indices of the slice, static bounds) */
+		if (!diff(0)) break;
+		Items xd = b.dims(in(0)), start(xd.size(), Item(0));
+		Ref cur = g;
+		for (size_t a = 0; a * 4 < x->iv.size(); a++) {
+			int64_t s = x->iv[4 * a], e = x->iv[4 * a + 1], step = x->iv[4 * a + 2], fl = x->iv[4 * a + 3];
+			if (step != 1) {
+				if (fl >> 8) raise(SK_E_UNSUPPORTED, "grad(): slice() with a step of %" PRId64 " and dynamic bounds", step);
+				if (!xd[a].is_int) raise(SK_E_UNSUPPORTED, "grad(): slice() with a step of %" PRId64 " along a dynamic axis", step);
+				int64_t n = xd[a].v;   /* Python's slice.indices() */
+				auto norm = [&](int64_t v, bool none, bool is_start) {
+					if (none) return step > 0 ? (is_start ? 0 : n) : (is_start ? n - 1 : -1);
+					if (v < 0) v += n;
+					return step > 0 ? std::min(std::max(v, (int64_t)0), n) : std::min(std::max(v, (int64_t)-1), n - 1);
+				};
+				int64_t s0 = norm(s, fl & 1, true), e0 = norm(e, fl & 2, false);
+				int64_t cnt = step > 0 ? (e0 > s0 ? (e0 - s0 + step - 1) / step : 0) : (s0 > e0 ? (s0 - e0 - step - 1) / -step : 0);
+				Items d = b.dims(cur);
+				d[a] = xd[a];
+				Ref idx = b.arange(s0, s0 + step * cnt, step, SK_INT64);
+				cur = b.apply("scatter_add", { b.full(d, 0.0, dtype(cur)), idx, cur }, { Builder::a_int("axis", (int64_t)a) });
+				continue;
+			}
+			if (fl >> 8 & 0xff) { start[a] = Item(b.ref(x->in[(fl >> 8 & 0xff)])); continue; }
+			if (fl & 1) s = 0;
+			if (s < 0) { if (!xd[a].is_int) raise(SK_E_UNSUPPORTED, "grad(): slice() from the end of a dynamic axis"); s += xd[a].v; }
+			if (s < 0) s = 0;
+			if (xd[a].is_int && s > xd[a].v) s = xd[a].v;
+			start[a] = Item(s);
+		}
+		out[0] = b.update_slice(b.zeros(in(0)), cur, start);
+		break;
+	}
+	case SKOP_PAD: {
+		if (!diff(0)) break;
+		Items xd = b.dims(in(0));
+		std::vector<Range> r(xd.size());
+		for (size_t a = 0; a < xd.size(); a++) {
+			int64_t lo = x->iv[2 * a];
+			if (lo < 0 || x->iv[2 * a + 1] < 0) raise(SK_E_UNSUPPORTED, "grad(): pad() with negative widths");
+			r[a].start = bld::Bound(lo);
+			r[a].stop = xd[a].is_int ? bld::Bound(lo + xd[a].v) : bld::Bound(Item(b.add(xd[a].e, lo)));
+		}
+		out[0] = b.slice(g, r);
+		break;
+	}
+	case SKOP_UPDATE_SLICE: {
+		Items vd = b.dims(in(1)), start;
+		std::vector<Range> r(vd.size());
+		for (size_t a = 0; a < vd.size(); a++) {
+			int64_t s = x->iv[2 * a], oi = x->iv[2 * a + 1];
+			Item st = oi ? Item(b.ref(x->in[oi])) : Item(s);
+			start.push_back(st);
+			r[a].start = bld::Bound(st);
+			if (st.is_int && vd[a].is_int) r[a].stop = bld::Bound(st.v + vd[a].v);
+			else r[a].stop = bld::Bound(Item(b.add(st.opd(), vd[a].opd())));
+		}
+		if (diff(0)) out[0] = b.update_slice(g, b.zeros(in(1)), start);
+		if (diff(1)) out[1] = b.cast(b.slice(g, r), grad_dtype(x->in[1]->t.dtype));
+		break;
+	}
+	case SKOP_NEG: if (diff(0)) out[0] = b.un("neg", g); break;
+	case SKOP_EXP: if (diff(0)) out[0] = b.mul(g, y); break;
+	case SKOP_LOG: if (diff(0)) out[0] = b.div(g, in(0)); break;
+	case SKOP_SQRT: if (diff(0)) out[0] = b.div(g, b.mul(y, 2.0)); break;
+	case SKOP_SIN: if (diff(0)) out[0] = b.mul(g, b.un("cos", in(0))); break;
+	case SKOP_COS: if (diff(0)) out[0] = b.un("neg", b.mul(g, b.un("sin", in(0)))); break;
+	case SKOP_RECIPROCAL: if (diff(0)) out[0] = b.un("neg", b.mul(g, b.mul(y, y))); break;
+	case SKOP_TANH: if (diff(0)) out[0] = b.mul(g, b.sub(1.0, b.mul(y, y))); break;
+	case SKOP_SIGMOID: if (diff(0)) out[0] = b.mul(g, b.mul(y, b.sub(1.0, y))); break;
+	case SKOP_ERF: if (diff(0)) out[0] = b.mul(g, b.mul(b.un("exp", b.un("neg", b.mul(in(0), in(0)))), 1.1283791670955126 /* 2 / sqrt(pi) */)); break;
+	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_REMAINDER: {
+		Ref a = in(0), c = in(1), ga, gc;
+		switch (x->op) {
+		case SKOP_ADD: ga = g; gc = g; break;
+		case SKOP_SUB: ga = g; gc = b.un("neg", g); break;
+		case SKOP_MUL: ga = b.mul(g, c); gc = b.mul(g, a); break;
+		case SKOP_DIV: ga = b.div(g, c); gc = b.un("neg", b.div(b.mul(g, y), c)); break;
+		case SKOP_POW: ga = b.mul(g, b.mul(c, b.bin("pow", a, b.sub(c, 1.0)))); gc = b.mul(g, b.mul(y, b.un("log", a))); break;
+		case SKOP_MAXIMUM: { Ref lt = b.less(a, c); ga = b.where(lt, 0.0, g); gc = b.where(lt, g, 0.0); break; }
+		case SKOP_REMAINDER: ga = g; gc = b.un("neg", b.mul(g, b.bin("floor_divide", a, c))); break;
+		}
+		if (diff(0)) out[0] = b.cast(b.unbroadcast(ga, a), grad_dtype(x->in[0]->t.dtype));
+		if (diff(1)) out[1] = b.cast(b.unbroadcast(gc, c), grad_dtype(x->in[1]->t.dtype));
+		break;
+	}
+	case SKOP_WHERE: {
+		if (diff(1)) out[1] = b.unbroadcast(b.where(in(0), g, 0.0), in(1));
+		if (diff(2)) out[2] = b.unbroadcast(b.where(in(0), 0.0, g), in(2));
+		break;
+	}
+	case SKOP_CAST: {
+		int src = x->in[0]->t.dtype;
+		if (is_diff(src)) out[0] = src == SK_Q8_1 ? b.cast(g, SK_FLOAT32) : b.cast(g, src);
+		break;   /* (a block-quantised weight other than Q8_1: frozen) */
+	}
+	case SKOP_SUM: case SKOP_MAX: case SKOP_PROD: {
+		if (!diff(0)) break;
+		Items xd = b.dims(in(0)), kd = xd;
+		bool keep = x->iv[0] != 0, all = x->iv[1] != 0;
+		for (size_t a = 0; a < xd.size(); a++) {
+			bool red = all;
+			for (size_t k = 2; k < x->iv.size(); k++) if (x->iv[k] == (int64_t)a) red = true;
+			if (red) kd[a] = Item(1);
+		}
+		Ref gk = keep ? g : b.reshape(g, kd), yk = keep ? y : b.reshape(y, kd);
+		Ref gb = b.broadcast_to(gk, xd);
+		if (x->op == SKOP_SUM) out[0] = gb;
+		else if (x->op == SKOP_PROD) out[0] = b.div(b.mul(gb, b.broadcast_to(yk, xd)), in(0));
+		else {
+			Ref hit = b.cast(b.equal(in(0), yk), x->t.dtype);
+			std::vector<int64_t> ax;
+			for (size_t a = 0; a < xd.size(); a++) if (kd[a].is_int && kd[a].v == 1 && !(xd[a].is_int && xd[a].v == 1)) ax.push_back((int64_t)a);
+			Ref cnt = ax.empty() ? hit : b.sum(hit, ax, true);
+			out[0] = b.mul(b.div(hit, cnt), gb);
+		}
+		break;
+	}
+	case SKOP_MATMUL: {
+		Ref a = in(0), c = in(1);
+		int na = ndim(a), nc = ndim(c);
+		if (na < 2 || nc < 2) {   /* vectors: as matrices of one row / column */
+			Items ad = b.dims(a), cd = b.dims(c), gd = b.dims(g);
+			Ref a2 = na == 1 ? b.reshape(a, { Item(1), ad[0] }) : a, c2 = nc == 1 ? b.reshape(c, { cd[0], Item(1) }) : c;
+			Items g2 = gd;
+			if (na == 1) g2.insert(g2.end() - (nc == 1 ? 0 : 1), Item(1));
+			if (nc == 1) g2.push_back(Item(1));
+			Ref gg = b.reshape(g, g2);
+			if (diff(0)) out[0] = b.reshape(b.unbroadcast(b.matmul(gg, b.transpose2(c2)), a2), ad);
+			if (diff(1)) out[1] = b.reshape(b.unbroadcast(b.matmul(b.transpose2(a2), gg), c2), cd);
+			break;
+		}
+		if (diff(0)) out[0] = b.cast(b.unbroadcast(b.matmul(g, b.transpose2(c)), a), grad_dtype(x->in[0]->t.dtype));
+		if (diff(1)) out[1] = b.cast(b.unbroadcast(b.matmul(b.transpose2(a), g), c), grad_dtype(x->in[1]->t.dtype));
+		break;
+	}
+	case SKOP_TAKE: if (diff(0)) out[0] = b.apply("scatter_add", { b.zeros(in(0)), in(1), g }, { Builder::a_int("axis", x->iv[0]) }); break;
+	case SKOP_SCATTER_ADD:
+		if (diff(0)) out[0] = g;
+		if (diff(2)) out[2] = b.take(g, in(1), x->iv[0]);
+		break;
+	case SKOP_CONCAT: {
+		int64_t ax = x->iv[0], off = 0;
+		for (uint32_t k = 0; k < x->n; k++) {
+			Items d = b.dims(in(k));
+			if (!d[(size_t)ax].is_int) raise(SK_E_UNSUPPORTED, "grad(): concat() along a dynamic axis");
+			std::vector<Range> r(d.size());
+			r[(size_t)ax].start = bld::Bound(off);
+			r[(size_t)ax].stop = bld::Bound(off + d[(size_t)ax].v);
+			off += d[(size_t)ax].v;
+			if (diff(k)) out[k] = b.cast(b.slice(g, r), grad_dtype(x->in[k]->t.dtype));
+		}
+		break;
+	}
+	case SKOP_TOPK_VALUES: {
+		if (!diff(0)) break;
+		sk_value v; v.kind = SK_VALUE_EXPR; v.u.expr = x->in[0];
+		sk_attr at[3] = { Builder::a_int("k", x->iv[0]), Builder::a_int("axis", x->iv[1]), Builder::a_bool("largest", x->iv[2] != 0) };
+		sk_expr *r[2] = { nullptr, nullptr };
+		if (sk_apply(b.ctx, b.id("topk"), &v, 1, at, 3, r, 2) != SK_OK) raise_last();
+		Ref vals(r[0]), idx(r[1]);
+		int64_t ax = x->iv[1];
+		if (ax != ndim(in(0)) - 1 || ndim(in(0)) > 2) raise(SK_E_UNSUPPORTED, "grad(): topk() other than along the last axis of at most 2 dimensions");
+		if (ndim(in(0)) == 1) { out[0] = b.apply("scatter_add", { b.zeros(in(0)), idx, g }, { Builder::a_int("axis", 0) }); break; }
+		/* rows: the k positions of row r are r * n + idx in the flat x */
+		Items xd = b.dims(in(0));
+		Ref flat = b.reshape(b.zeros(in(0)), { Item(-1) });
+		Ref rowoff = b.mul(b.reshape(b.arange(0, xd[0].opd(), 1, SK_INT64), { xd[0], Item(1) }), xd[1].opd());
+		Ref pos = b.reshape(b.add(b.cast(idx, SK_INT64), rowoff), { Item(-1) });
+		out[0] = b.reshape(b.apply("scatter_add", { flat, pos, b.reshape(g, { Item(-1) }) }, { Builder::a_int("axis", 0) }), xd);
+		break;
+	}
+	default:
+		break;   /* no gradient (comparisons, integers, full, arange, shape_of, dim, externals, the indices of topk) */
+	}
+}
+
+/* The gradients of the values wrt (null: none reaches it) given the gradients (seeds) of some values. A named operation is differentiated through its
+ * decomposition, applied to its operands where the gradient reaches it: the forward value stays the named node (a backend's kernel), what the rules
+ * read of the inside (softmax's probabilities in attention) is recomputed from the decomposition. stop: values not to go past (the operands of the
+ * named operation being differentiated; empty at the top). */
+std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &seeds, const std::vector<sk_expr *> &wrt, const std::set<const sk_expr *> &stop, int depth = 0)
+{
+	if (depth > 16) raise(SK_E_INTERNAL, "grad(): named operations nested too deep");
+	std::vector<sk_expr *> order;   /* topological (operands first) */
+	{
+		std::unordered_set<const sk_expr *> seen;
+		std::vector<std::pair<sk_expr *, uint32_t>> st;
+		for (auto &sd : seeds) if (seen.insert(sd.first).second) st.push_back({ sd.first, 0 });
+		while (!st.empty()) {
+			auto &f = st.back();
+			if (!stop.count(f.first) && f.second < f.first->n) {
+				sk_expr *c = f.first->in[f.second++];
+				if (seen.insert(c).second) st.push_back({ c, 0 });
+			} else { order.push_back(f.first); st.pop_back(); }
+		}
+	}
+	std::unordered_map<const sk_expr *, Ref> grads;
+	auto acc = [&](sk_expr *e, Ref g) {
+		auto it = grads.find(e);
+		if (it == grads.end()) grads[e] = std::move(g);
+		else it->second = b.add(it->second, g);
+	};
+	for (auto &sd : seeds) acc(sd.first, sd.second);
+	std::unordered_map<const sk_expr *, std::vector<Ref>> parts;   /* a named operation of several results: the gradient of each */
+	std::set<const sk_expr *> asked(wrt.begin(), wrt.end());
+	std::vector<Ref> share;
+	for (size_t i = order.size(); i-- > 0;) {
+		sk_expr *x = order[i];
+		if (stop.count(x) || x->n == 0) continue;
+		if (x->op == SKOP_RESULT && SKOP_IS_NAMED(x->in[0]->op)) {
+			auto it = grads.find(x);
+			if (it == grads.end()) continue;
+			auto &pv = parts[x->in[0]];
+			pv.resize(named_noutputs(x->in[0]->op));
+			size_t k = (size_t)x->iv[0];
+			pv[k] = pv[k].p ? b.add(pv[k], it->second) : it->second;
+			if (!asked.count(x)) grads.erase(x);
+			continue;
+		}
+		if (SKOP_IS_NAMED(x->op)) {
+			std::vector<Ref> gk;
+			if (named_noutputs(x->op) == 1) { auto it = grads.find(x); if (it != grads.end()) gk.push_back(it->second); }
+			else { auto it = parts.find(x); if (it != parts.end()) gk = it->second; }
+			if (gk.empty()) continue;
+			std::vector<sk_expr *> ops(x->in, x->in + x->n), outs;
+			clear_error();
+			if (!decompose_named(b.ctx, x, ops, outs)) raise_last();
+			std::vector<Ref> owned;
+			for (sk_expr *o : outs) owned.push_back(Ref(o));
+			std::vector<std::pair<sk_expr *, Ref>> sd;
+			for (size_t k = 0; k < gk.size() && k < owned.size(); k++) if (gk[k].p && is_diff(owned[k].p->t.dtype)) sd.push_back({ owned[k].p, gk[k] });
+			std::set<const sk_expr *> st2(ops.begin(), ops.end());
+			share = backprop(b, sd, ops, st2, depth + 1);
+		} else {
+			auto it = grads.find(x);
+			if (it == grads.end()) continue;
+			rule(b, x, it->second, share);
+		}
+		for (uint32_t k = 0; k < x->n && k < share.size(); k++) {
+			if (!share[k].p) continue;
+			bool dup = false;   /* (an operand given twice to a named operation: its gradient once, from the inner pass) */
+			if (SKOP_IS_NAMED(x->op)) for (uint32_t j = 0; j < k; j++) if (x->in[j] == x->in[k]) dup = true;
+			if (!dup) acc(x->in[k], share[k]);
+		}
+		if (!asked.count(x)) grads.erase(x);
+	}
+	std::vector<Ref> r;
+	for (sk_expr *w : wrt) { auto it = grads.find(w); r.push_back(it != grads.end() ? it->second : Ref()); }
+	return r;
+}
+
+}   // namespace
+
+}   // namespace sk
+
+using namespace sk;
+using namespace sk::bld;
+
+extern "C" SK_API const char *sk_op_gradient(sk_context *ctx, sk_op_id op)
+{
+	(void)ctx;
+	if (op < 0 || op >= OP_REGISTRY_COUNT) return "";
+	if (op >= SKOP_COUNT) return !strcmp(op_names[op], "topk") ? grad_contract(SKOP_TOPK_VALUES) : "none (a constant)";
+	return grad_contract(op);
+}
+
+extern "C" SK_API sk_status sk_grad(sk_context *ctx, sk_expr *y, sk_expr *seed, sk_expr *const *wrt, size_t n, sk_expr **out)
+{
+	if (!ctx || !y || (n && (!wrt || !out))) return fail(SK_E_INVALID_ARGUMENT, "sk_grad(): NULL argument");
+	for (size_t i = 0; i < n; i++) out[i] = nullptr;
+	if (!is_diff(y->t.dtype)) return fail(SK_E_TYPE, "grad(): the value differentiated must be of a floating point dtype");
+	for (size_t i = 0; i < n; i++) {
+		if (!wrt[i]) return fail(SK_E_INVALID_ARGUMENT, "sk_grad(): NULL argument");
+		int dt = wrt[i]->t.dtype;
+		if (dt >= 0 && !is_diff(dt)) return fail(SK_E_TYPE, "grad(): no gradient with respect to a value of dtype %s (integer, Bool and block-quantised values have none)", dtname(dt));
+	}
+	try {
+		G b(ctx);
+		Ref root = Ref::borrow(y);
+		Ref g0 = seed ? Ref::borrow(seed) : b.full(b.dims(root), 1.0, grad_dtype(y->t.dtype));
+		std::vector<sk_expr *> w(wrt, wrt + n);
+		std::vector<Ref> r = backprop(b, { { y, g0 } }, w, {});
+		for (size_t i = 0; i < n; i++) {
+			Ref ri = r[i].p ? r[i] : b.full(b.dims(Ref::borrow(wrt[i])), 0.0, grad_dtype(wrt[i]->t.dtype < 0 ? SK_FLOAT32 : wrt[i]->t.dtype));
+			out[i] = ri.p; ri.p = nullptr;
+		}
+		return SK_OK;
+	} catch (const Fail &f) {
+		for (size_t i = 0; i < n; i++) if (out[i]) { sk_expr_release(out[i]); out[i] = nullptr; }
+		return fail(f.st, "%s", f.msg.c_str());
+	}
+}

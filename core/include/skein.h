@@ -389,6 +389,11 @@ typedef struct sk_op_schema {
 } sk_op_schema;
 
 SK_API sk_status sk_op_count(sk_context *ctx, size_t *out);
+/* the gradient of y (floating point) with respect to each of wrt[0 .. n): new expressions over the same inputs and tensors (reverse mode; the
+ * named operations through their decompositions). seed: the gradient of y itself (NULL: ones). A value y does not depend on gets zeros;
+ * integer and Bool values, indices and frozen block-quantised weights pass no gradient (sk_op_gradient() says each operation's rule). */
+SK_API sk_status sk_grad(sk_context *ctx, sk_expr *y, sk_expr *seed, sk_expr *const *wrt, size_t n, sk_expr **out);
+SK_API const char *sk_op_gradient(sk_context *ctx, sk_op_id op);   /* the gradient contract of an operation, static text */
 SK_API sk_status sk_op_describe(sk_context *ctx, sk_op_id op, const sk_op_schema **out);   /* valid for the context's life */
 
 

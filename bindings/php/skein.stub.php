@@ -300,7 +300,7 @@ function rope_tables(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $
 function attention(\Buffers\Tensor|Expression $q, \Buffers\Tensor|Expression $k, \Buffers\Tensor|Expression $v, \Buffers\Tensor|Expression|null $mask = null, ?float $scale = null): Expression {}
 /** causal attention over a key/value cache [B, Hk, MAX, D] with the new keys and values (q, k, v [B, T, H*D]) written at $position (Int64 [1]): [output [B, T, Hq*D], key cache, value cache]; $window > 0: the token at p sees the keys p - $window + 1 .. p only; $cacheLayout "heads" ([B, Hk, MAX, D]) or "positions" ([B, MAX, Hk, D]: a position's keys of all heads together, llama.cpp's): a layout of the state, the same meaning */
 function attention_kv(\Buffers\Tensor|Expression $q, \Buffers\Tensor|Expression $k, \Buffers\Tensor|Expression $v, \Buffers\Tensor|Expression $kCache, \Buffers\Tensor|Expression $vCache, \Buffers\Tensor|Expression $position, int $heads, int $kvHeads, ?float $scale = null, int $window = 0, string $cacheLayout = 'heads'): array {}
-/** the gated delta rule over T tokens: q, k [B, T, Hk, dk], v [B, T, Hv, dv], g (log decay) and beta [B, T, Hv], the state [B, Hv, dk, dv]: [o [B, T, Hv, dv], the new state], Float32; $l2: q and k l2-normalised; scale default 1 / sqrt(dk) */
+/** the gated delta rule over T tokens: q, k [B, T, Hk, dk], v [B, T, Hv, dv], g (log decay) and beta [B, T, Hv], the state [B, Hv, dk, dv]: [o [B, T, Hv, dv], the new state], Float32 (Float64 when q is); $l2: q and k l2-normalised; scale default 1 / sqrt(dk) */
 function gated_delta_rule(\Buffers\Tensor|Expression $q, \Buffers\Tensor|Expression $k, \Buffers\Tensor|Expression $v, \Buffers\Tensor|Expression $g, \Buffers\Tensor|Expression $beta, \Buffers\Tensor|Expression $state, ?float $scale = null, bool $l2 = true): array {}
 /** a short causal depthwise convolution over T tokens: x [B, T, C], the state [B, C, K-1], the taps [C, K]: [y [B, T, C] (through silu with $silu), the new state] */
 function causal_conv1d(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $state, \Buffers\Tensor|Expression $weight, bool $silu = false): array {}
@@ -320,9 +320,16 @@ function quantized(\Buffers\Tensor $bytes, string $format, array $shape): Expres
 function quantize(\Buffers\Tensor|Expression $x, string $format = 'q8_1'): Expression {}
 /**
  * An operation's schema: ["name", "doc", "operands" => [["name", "dtype", "optional"]...], "attributes" => [["name", "kind", "doc", "required"]...], "outputs",
- * "contract" (the numerical contract: "exact", or the tolerance a backend's kernel must keep against the decomposition), "named" (true: defined by its
+ * "contract" (the numerical contract: "exact", or the tolerance a backend's kernel must keep against the decomposition), "gradient" (its rule for grad()), "named" (true: defined by its
  * decomposition), "onnx", "stablehlo" (what it maps to)]. ValueError for a name that is not an operation.
  */
 function op_schema(string $name): array {}
+/**
+ * Reverse-mode gradients: for each value of $wrt (inputs, tensors or expressions), the gradient of $y (floating point) with respect to it, an Expression
+ * over the same inputs and tensors (keys kept). $seed: the gradient of $y itself (default: ones; for a scalar loss, d loss / d x). The named operations
+ * differentiate through their decompositions; integer and Bool values, indices and frozen block-quantised weights pass none, and a value $y does
+ * not depend on gets zeros. Each operation's rule: op_schema($name)['gradient'].
+ */
+function grad(\Buffers\Tensor|Expression $y, array $wrt, \Buffers\Tensor|Expression|null $seed = null): array {}
 /** x [.., K] times the transpose of a 4-bit block-quantised weight: B UInt4 [N, K], scales [N, K/block], zero points UInt4 [N, K/block] or null (8) */
 function matmul_nbits(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $b, \Buffers\Tensor|Expression $scales, \Buffers\Tensor|Expression|null $zeros, int $n, int $k, int $blockSize = 32): Expression {}

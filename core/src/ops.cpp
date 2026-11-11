@@ -177,8 +177,9 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		int64_t hk = dim(in[0], 2), hv = dim(in[2], 2), dk = dim(in[0], 3);
 		if (hk > 0 && hv > 0 && hv % hk) { fail(SK_E_VALUE, "gated_delta_rule(): %" PRId64 " value heads are not a multiple of %" PRId64 " key heads", hv, hk); return false; }
 		if (std::isnan(attr_f(at, "scale")) && dk > 0) set_f(at, "scale", 1.0 / std::sqrt((double)dk));
-		outs.push_back(like(x->t, SK_FLOAT32, { dim(in[2], 0), dim(in[2], 1), hv, dim(in[2], 3) }));
-		Type s = in[5]->t; s.dtype = SK_FLOAT32;
+		int f = in[0]->t.dtype == SK_FLOAT64 ? SK_FLOAT64 : SK_FLOAT32;   /* (Float64 stays Float64) */
+		outs.push_back(like(x->t, f, { dim(in[2], 0), dim(in[2], 1), hv, dim(in[2], 3) }));
+		Type s = in[5]->t; s.dtype = f;
 		outs.push_back(s);
 		return true;
 	}
@@ -276,22 +277,22 @@ Ref f32_vector(Dec &b, const std::vector<float> &v)
 	return Ref(e);
 }
 
+int compute_of(int in) { return in == SK_FLOAT64 ? SK_FLOAT64 : SK_FLOAT32; }   /* the named operations compute in Float32, Float64 in Float64 */
+
 Ref rms_norm(Dec &b, const Ref &x, const Ref *w, double eps, bool offset, bool before)
 {
-	int in = dtype(x);
-	Ref h = in == SK_FLOAT32 ? x : b.cast(x, SK_FLOAT32);
+	int in = dtype(x), c = compute_of(in);
+	Ref h = in == c ? x : b.cast(x, c);
 
 	h = b.mul(h, b.rsqrt(b.add(b.mean_last(b.mul(h, h)), eps)));
-	if (before && in >= 0 && in != SK_FLOAT32) h = b.cast(h, in);
+	if (before && in >= 0 && in != c) h = b.cast(h, in);
 	if (w) {
 		int hd = dtype(h);
-		Ref wv = dtype(*w) == hd ? *w : b.cast(*w, hd >= 0 ? hd : SK_FLOAT32);
+		Ref wv = dtype(*w) == hd ? *w : b.cast(*w, hd >= 0 ? hd : c);
 		h = b.mul(h, offset ? b.add(wv, 1.0) : wv);
 	}
 	return in >= 0 && dtype(h) != in ? b.cast(h, in) : h;
 }
-
-int compute_of(int in) { return in == SK_FLOAT64 ? SK_FLOAT64 : SK_FLOAT32; }
 
 Ref softmax(Dec &b, const Ref &x, int64_t axis)
 {
@@ -314,7 +315,8 @@ Ref attention(Dec &b, const Ref &q, const Ref &k, const Ref &v, const Ref *mask,
 	int in = dtype(q);
 	Ref q5 = b.reshape(q, { bb, hk, g, tq, d });
 	Ref k5 = b.permute_dims(b.reshape(k, { bb, hk, 1, s, d }), { 0, 1, 2, 4, 3 });
-	Ref sc = b.mul(b.cast(b.matmul(q5, k5), SK_FLOAT32), scale);
+	int c = compute_of(in);
+	Ref sc = b.mul(b.cast(b.matmul(q5, k5), c), scale);
 
 	if (mask) {
 		Ref m = ndim(*mask) == 2 ? b.reshape(*mask, { 1, 1, 1, tq, s }) : b.reshape(*mask, { bb, 1, 1, tq, s });
@@ -322,7 +324,7 @@ Ref attention(Dec &b, const Ref &q, const Ref &k, const Ref &v, const Ref *mask,
 	}
 	Ref e = b.ex(b.sub(sc, b.max1(sc, 4, true)));
 	Ref p = b.div(e, b.sum1(e, 4, true));
-	if (in >= 0 && in != SK_FLOAT32) p = b.cast(p, in);
+	if (in >= 0 && in != c) p = b.cast(p, in);
 	return b.reshape(b.matmul(p, b.reshape(v, { bb, hk, 1, s, dv })), { bb, hq, tq, dv });
 }
 
@@ -331,13 +333,13 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 	switch (op) {
 	case SKOP_RMS_NORM: return { rms_norm(b, o[0], o.size() > 1 ? &o[1] : nullptr, attr_f(at, "eps"), attr_i(at, "offset"), attr_i(at, "cast_before_scale")) };
 	case SKOP_LAYER_NORM: {
-		int in = dtype(o[0]);
-		Ref h = in == SK_FLOAT32 ? o[0] : b.cast(o[0], SK_FLOAT32);
+		int in = dtype(o[0]), f = compute_of(in);
+		Ref h = in == f ? o[0] : b.cast(o[0], f);
 		Ref c = b.sub(h, b.mean_last(h));
 		h = b.mul(c, b.rsqrt(b.add(b.mean_last(b.mul(c, c)), attr_f(at, "eps"))));
-		if (o.size() > 1) h = b.mul(h, dtype(o[1]) == SK_FLOAT32 ? o[1] : b.cast(o[1], SK_FLOAT32));
-		if (o.size() > 2) h = b.add(h, dtype(o[2]) == SK_FLOAT32 ? o[2] : b.cast(o[2], SK_FLOAT32));
-		return { in >= 0 && in != SK_FLOAT32 ? b.cast(h, in) : h };
+		if (o.size() > 1) h = b.mul(h, dtype(o[1]) == f ? o[1] : b.cast(o[1], f));
+		if (o.size() > 2) h = b.add(h, dtype(o[2]) == f ? o[2] : b.cast(o[2], f));
+		return { in >= 0 && in != f ? b.cast(h, in) : h };
 	}
 	case SKOP_SOFTMAX: return { softmax(b, o[0], attr_i(at, "axis")) };
 	case SKOP_SILU: return { b.mul(o[0], b.sigmoid(o[0])) };
@@ -374,6 +376,7 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		if (!il) emb = b.concat({ emb, emb }, -1);
 		Ref cs = b.un("cos", emb), sn = b.un("sin", emb);
 		if (af != 1.0) { cs = b.mul(cs, af); sn = b.mul(sn, af); }
+		if (dtype(x) == SK_FLOAT64) { cs = b.cast(cs, SK_FLOAT64); sn = b.cast(sn, SK_FLOAT64); }   /* (the angles in Float32 still; x not rounded) */
 		std::vector<sk_attr> ra{ Builder::a_int("rotary_dim", attr_i(at, "rotary_dim")), Builder::a_bool("interleaved", il) };
 		return { b.apply("rope_tables", { x, cs, sn }, ra) };
 	}
@@ -440,7 +443,7 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		Item bb = qd[0];
 		double scale = attr_f(at, "scale");
 		bool l2 = attr_i(at, "l2");
-		int f = SK_FLOAT32;
+		int f = compute_of(dtype(q));
 		if (hv != hk) { q = b.repeat_interleave(q, hv / hk, 2); k = b.repeat_interleave(k, hv / hk, 2); }
 		if (t == 1) {   /* the recurrent form: S' = S * exp(g); d = (v - sum_k(S' * k)) * beta; S'' = S' + k (x) d; o = sum_k(S'' * q) */
 			int64_t h = hv;
