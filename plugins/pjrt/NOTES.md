@@ -335,9 +335,10 @@ tests under ASan (libasan preloaded, cuDNN off: XLA cannot load cuDNN under ASan
 the backend found a read-only captured tensor's upload by its host address. A tensor freed and another one made at the same address (malloc
 reuses blocks of the same size) found the old upload: rope's decomposition makes its frequency table as such a tensor (64 bytes), and the
 named_ops cases build ropes of other thetas with tables of the same size one after another, their plans kept in the plan cache. Shown with a
-read-only view whose memory is rewritten (tests/pjrt/shared_uploads.phpt: the old values came back). Now the upload is found by its address
-and its contents: all bytes up to 64 KiB, 513 samples of larger ones (a model's weights; a freed weight of the same size with the same
-samples and other bytes in between would still be found: not seen in practice, not excluded). The other places checked: the executable
+read-only view whose memory is rewritten (tests/pjrt/shared_uploads.phpt: the old values came back). Round 25: the backend now declares SK_BACKEND_CONST_PARAMS, so libskein keeps a plan's captured tensors alive while the plan lives;
+the uploads, which only those plans read, are keyed by the address again, with no samples and no hole (tests/pjrt/shared_uploads.phpt:
+300 tensors made and dropped in turn under live plans, all right; 299 wrong without the hold). Plans are shared only by graphs that capture the
+same tensors (the executable still is, by its text). The other places checked: the executable
 cache key (the StableHLO text: dtypes, shapes, attributes, the precision config; the compile options: excess precision, the autotune cache,
 partitions; XLA_FLAGS; the plugin's path; now also the plugin file's size and modification time and the device's kind), the scalar cache
 (by value, per plan argument), donation (inputs only, never scalars or captured tensors), lazy compilation (one thread). core's plan cache

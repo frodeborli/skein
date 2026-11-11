@@ -130,7 +130,9 @@ model's code:
   Llama a training step takes 89 ms eagerly on the reference backend against 47 ms compiled (118 against 56 ms on ggml-cpu).
 - **Taps.** `Skein\tap($x, 'name')` labels a value (it stays the same value); `$graph->withTaps(['name', ...])` is the graph with those values as
   further outputs, `$graph->labels()` lists them. skein-std's models label their places: `embed`, `layer.<l>.attn_norm`, `.q`, `.k`, `.v`,
-  `.attention`, `.attn`, `.mlp_norm`, `.mlp`, `.out`, `norm`, `logits`.
+  `.attention`, `.attn`, `.mlp_norm`, `.mlp`, `.out`, `norm`, `logits`. On XLA (pjrt) a graph with taps is another program, which XLA may fuse
+  otherwise: its outputs stay within the operations' tolerances but are not always bit-identical; bit-exact debugging is eager mode on the
+  reference backend.
 - **Every value.** `$graph->eager($inputs, fn(?string $label, string $op, Tensor $v) => ...)` calls the function with each operation's value
   as it is computed (return true to stop).
 - **The NaN/Inf finder.** `$graph->findNonFinite($inputs)` computes the graph eagerly (on the reference backend unless told otherwise) and stops at

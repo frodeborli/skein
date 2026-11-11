@@ -292,23 +292,10 @@ static void scatter_host(DLTensor *t, const uint8_t *src, size_t es, bool back)
 /* ---- plans ---- */
 
 /* read-only captured tensors on a device, by their memory: one upload for every plan that reads them (a model's step and logits graphs) */
-typedef struct wbuf { const void *src; size_t bytes; uint64_t sum; int dev, dt; PJRT_Buffer *buf; uint32_t refs; struct wbuf *next; } wbuf;
+/* (keyed by the address: the plans that read an upload hold its tensor (SK_BACKEND_CONST_PARAMS: libskein keeps a plan's captured tensors alive), so
+ * no other tensor can be made at that address while the upload is cached) */
+typedef struct wbuf { const void *src; size_t bytes; int dev, dt; PJRT_Buffer *buf; uint32_t refs; struct wbuf *next; } wbuf;
 
-/* what identifies a read-only captured tensor's contents besides its address (memory is reused: a tensor freed and another of the same size made at
- * the same address, a decomposition's table of another theta, must not find the old upload): every byte up to 64 KiB, else 512 samples of 8
- * bytes spread over it and its last 8 (a model's weights: gigabytes, read every run) */
-static uint64_t content_sum(const uint8_t *p, size_t n)
-{
-	uint64_t h = 1469598103934665603ull;
-	if (n <= 65536) { for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull; return h; }
-	for (size_t k = 0; k <= 512; k++) {
-		size_t off = k == 512 ? n - 8 : (n - 8) / 512 * k;
-		uint64_t v;
-		memcpy(&v, p + off, 8);
-		h = (h ^ v) * 1099511628211ull;
-	}
-	return h;
-}
 static wbuf *wbufs;
 
 static void wbuf_release(wbuf *w)
@@ -619,12 +606,11 @@ static sk_status arg_buffer(plan *pl, uint32_t k, const DLManagedTensorVersioned
 	const void *src = (const uint8_t *)m->dl_tensor.data + m->dl_tensor.byte_offset;
 	int dt = dtype_of(&m->dl_tensor);
 	size_t bytes = sk_dtype_bytes((sk_dtype)dt, numel(&m->dl_tensor));
-	uint64_t sum = ro ? content_sum(src, bytes) : 0;
-	if (ro && pl->pbuf[k] && pl->pbuf[k]->src == src && pl->pbuf[k]->bytes == bytes && pl->pbuf[k]->sum == sum) { *out = pl->pbuf[k]->buf; return SK_OK; }   /* (a read-only captured tensor: uploaded once) */
+	if (ro && pl->pbuf[k] && pl->pbuf[k]->src == src && pl->pbuf[k]->bytes == bytes) { *out = pl->pbuf[k]->buf; return SK_OK; }   /* (a read-only captured tensor: uploaded once) */
 	if (ro) {
 		wbuf *w = NULL;
 		pthread_mutex_lock(&mu);
-		for (w = wbufs; w; w = w->next) if (w->src == src && w->bytes == bytes && w->sum == sum && w->dev == pl->dev && w->dt == dt) { w->refs++; break; }
+		for (w = wbufs; w; w = w->next) if (w->src == src && w->bytes == bytes && w->dev == pl->dev && w->dt == dt) { w->refs++; break; }
 		pthread_mutex_unlock(&mu);
 		if (w) { wbuf_release(pl->pbuf[k]); pl->pbuf[k] = w; *out = w->buf; return SK_OK; }
 	}
@@ -632,7 +618,7 @@ static sk_status arg_buffer(plan *pl, uint32_t k, const DLManagedTensorVersioned
 	if (st != SK_OK) return st;
 	if (ro) {
 		wbuf *w = calloc(1, sizeof *w);
-		*w = (wbuf){ .src = src, .bytes = bytes, .sum = sum, .dev = pl->dev, .dt = dt, .buf = *out, .refs = 1 };
+		*w = (wbuf){ .src = src, .bytes = bytes, .dev = pl->dev, .dt = dt, .buf = *out, .refs = 1 };
 		pthread_mutex_lock(&mu);
 		w->next = wbufs; wbufs = w;
 		pthread_mutex_unlock(&mu);
@@ -1037,7 +1023,7 @@ SK_API sk_status skein_plugin_init(const sk_host_api *h, sk_register_backend_fn 
 	b.struct_size = sizeof b;
 	b.name = "pjrt";
 	b.priority = 2;   /* (below the other backends: XLA is chosen by name, withBackend("pjrt")) */
-	b.flags = SK_BACKEND_STATIC_SHAPES;
+	b.flags = SK_BACKEND_STATIC_SHAPES | SK_BACKEND_CONST_PARAMS;   /* (CONST_PARAMS: the plan holds its captured tensors, which the upload cache relies on) */
 	b.devices = pj_devices;
 	b.supports = pj_supports;
 	b.compile = pj_compile;
