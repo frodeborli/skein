@@ -12,7 +12,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument('model'); ap.add_argument('text'); ap.add_argument('out')
 ap.add_argument('--steps', type=int, default=300); ap.add_argument('--seq', type=int, default=512); ap.add_argument('--lr', type=float, default=2e-4)
 ap.add_argument('--rank', type=int, default=8); ap.add_argument('--alpha', type=float, default=16); ap.add_argument('--targets', default='q_proj,v_proj')
-ap.add_argument('--seed', type=int, default=0); ap.add_argument('--tf32', action='store_true'); ap.add_argument('--tag', default='')
+ap.add_argument('--seed', type=int, default=0); ap.add_argument('--tf32', action='store_true'); ap.add_argument('--dtype', default='float32'); ap.add_argument('--tag', default='')
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 torch.backends.cuda.matmul.allow_tf32 = a.tf32   # off: Float32 products in Float32 (Skein's 'highest'); --tf32: TF32 (XLA's 'default')
@@ -25,7 +25,7 @@ need = a.steps * a.seq + 1
 assert len(ids) >= need, f'{len(ids)} tokens, {need} needed'
 
 torch.manual_seed(a.seed)
-model = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.float32).cuda()
+model = AutoModelForCausalLM.from_pretrained(a.model, dtype=getattr(torch, a.dtype)).cuda()   # bfloat16: PEFT's standard path, a bf16 base with Float32 adapters (autocast_adapter_dtype)
 cfg = LoraConfig(r=a.rank, lora_alpha=a.alpha, target_modules=a.targets.split(','), lora_dropout=0.0, bias='none', task_type='CAUSAL_LM')
 model = get_peft_model(model, cfg)
 model.save_pretrained(os.path.join(a.out, 'init'))
@@ -47,7 +47,7 @@ torch.cuda.synchronize()
 dt = time.perf_counter() - t0
 res = {'loss': losses, 'tokens_per_s': (a.steps - 10) * a.seq / dt, 'peak_allocated_mib': torch.cuda.max_memory_allocated() / 2**20,
        'peak_reserved_mib': torch.cuda.max_memory_reserved() / 2**20, 'steps': a.steps, 'seq': a.seq, 'lr': a.lr, 'rank': a.rank, 'alpha': a.alpha, 'targets': a.targets}
-res['tf32'] = a.tf32
+res['tf32'] = a.tf32; res['dtype'] = a.dtype
 json.dump(res, open(os.path.join(a.out, f'torch{a.tag}.json'), 'w'))
 model.save_pretrained(os.path.join(a.out, 'final' + a.tag))
 print(f"torch: loss {losses[0]:.4f} -> {losses[-1]:.4f}, {res['tokens_per_s']:.0f} tokens/s, peak {res['peak_allocated_mib']:.0f} MiB allocated ({res['peak_reserved_mib']:.0f} reserved)")

@@ -17,7 +17,8 @@ $cfg = json_decode(file_get_contents("$out/torch.json"), true);
 $steps = (int)(getenv('SKEIN_LORA_STEPS') ?: $cfg['steps']); $T = $cfg['seq'];   // (SKEIN_LORA_STEPS: fewer steps, a profile)
 $ids = array_values(unpack('l*', file_get_contents("$out/tokens.bin", false, null, 0, 4 * ($steps * $T + 1))));
 
-$m = Skein\models\load($dir);   // Float32 (the bf16 checkpoint converted once)
+$dt = ($cfg['dtype'] ?? 'float32') === 'bfloat16' ? DType::BFloat16 : DType::Float32;   // the dtype of torch.json's run: Float32, or a BFloat16 base (the adapters Float32)
+$m = Skein\models\load($dir, $dt);
 $lora = new Lora($m->weights, explode(',', $cfg['targets']), $cfg['rank'], (float)$cfg['alpha']);
 $lora->fromPeft("$out/init/adapter_model.safetensors");
 $m->adapter = $lora;
