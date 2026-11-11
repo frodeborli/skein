@@ -323,8 +323,30 @@ static const char *cache_dir(void)
 	return d;
 }
 
-/* CompileOptionsProto { executable_build_options (3) { num_replicas (4): 1, num_partitions (5): 1 } } */
-static const char compile_options[] = { 0x1a, 4, 0x20, 1, 0x28, 1 };
+/* the serialized CompileOptionsProto (xla/pjrt/proto/compile_options.proto): executable_build_options (3) { num_replicas (4), num_partitions (5) },
+ * and env_option_overrides (7): map<string, OptionOverrideProto { bool_field (2) }>, XLA's debug options by name (these replace the flags' values,
+ * not the rest of DebugOptions). xla_allow_excess_precision false: a cast to BFloat16 or Float16 rounds inside a fusion too, as the reference's
+ * definition says (XLA's default lets fused elementwise chains keep Float32); SKEIN_PJRT_EXCESS_PRECISION=1 gives XLA's default back (measurement). */
+static bool excess_precision(void) { const char *e = getenv("SKEIN_PJRT_EXCESS_PRECISION"); return e && *e == '1'; }
+static size_t pb_varint(uint8_t *o, uint64_t v) { size_t n = 0; do { o[n++] = (uint8_t)((v & 0x7f) | (v > 0x7f ? 0x80 : 0)); v >>= 7; } while (v); return n; }
+static size_t compile_options(uint8_t *o, int64_t replicas, int64_t partitions)
+{
+	uint8_t eb[32];
+	size_t n = 0, e = 0;
+	eb[e++] = 0x20; e += pb_varint(eb + e, (uint64_t)replicas);
+	eb[e++] = 0x28; e += pb_varint(eb + e, (uint64_t)partitions);
+	if (partitions > 1) { eb[e++] = 0x30; eb[e++] = 1; }   /* use_spmd_partitioning (6) */
+	o[n++] = 0x1a; n += pb_varint(o + n, e); memcpy(o + n, eb, e); n += e;
+	if (!excess_precision()) {
+		static const char key[] = "xla_allow_excess_precision";
+		uint8_t ent[64];
+		size_t k = 0;
+		ent[k++] = 0x0a; ent[k++] = (uint8_t)(sizeof key - 1); memcpy(ent + k, key, sizeof key - 1); k += sizeof key - 1;
+		ent[k++] = 0x12; ent[k++] = 2; ent[k++] = 0x10; ent[k++] = 0;   /* value: OptionOverrideProto { bool_field: false } */
+		o[n++] = 0x3a; n += pb_varint(o + n, k); memcpy(o + n, ent, k); n += k;
+	}
+	return n;
+}
 
 static sk_status get_executable(plan *pl, const hlo_module *hm, exe_entry **out)
 {
@@ -334,6 +356,10 @@ static sk_status get_executable(plan *pl, const hlo_module *hm, exe_entry **out)
 	fnv2(text, len, &a, &b);
 	fnv2(plugin_path, strlen(plugin_path), &a, &b);
 	fnv2(dnames[pl->dev], strlen(dnames[pl->dev]), &a, &b);
+	uint8_t copt[256];
+	size_t coptn = compile_options(copt, 1, 1);
+	fnv2(copt, coptn, &a, &b);
+	if (getenv("XLA_FLAGS")) fnv2(getenv("XLA_FLAGS"), strlen(getenv("XLA_FLAGS")), &a, &b);   /* (XLA's flags change the executable) */
 	char key[40];
 	snprintf(key, sizeof key, "%016llx%016llx", (unsigned long long)a, (unsigned long long)b);
 	pthread_mutex_lock(&mu);
@@ -362,7 +388,7 @@ static sk_status get_executable(plan *pl, const hlo_module *hm, exe_entry **out)
 	bool from_disk = exe != NULL;
 	if (!exe) {
 		PJRT_Program pr = { .struct_size = PJRT_Program_STRUCT_SIZE, .code = (char *)text, .code_size = len, .format = "mlir", .format_size = 4 };
-		PJRT_Client_Compile_Args co = { .struct_size = PJRT_Client_Compile_Args_STRUCT_SIZE, .client = client, .program = &pr, .compile_options = compile_options, .compile_options_size = sizeof compile_options };
+		PJRT_Client_Compile_Args co = { .struct_size = PJRT_Client_Compile_Args_STRUCT_SIZE, .client = client, .program = &pr, .compile_options = (const char *)copt, .compile_options_size = coptn };
 		if (perr(api->PJRT_Client_Compile(&co), eb, sizeof eb)) {
 			if (getenv("SKEIN_PJRT_DUMP")) { FILE *f = fopen(getenv("SKEIN_PJRT_DUMP"), "w"); if (f) { fwrite(text, 1, len, f); fclose(f); } }
 			return failf(SK_E_BACKEND, "pjrt: XLA does not compile the program: %s", eb);
@@ -421,6 +447,7 @@ static bool translate(plan *pl, const int32_t *alias, hlo_module *hm, char *err,
 	hlo_opts ho;
 	memset(&ho, 0, sizeof ho);
 	ho.half_native = true;
+	ho.exact_half = !excess_precision();   /* (the translation's own excess precision off too: every BFloat16/Float16 result rounded) */
 	ho.unpack4 = true;   /* (XLA's host layout of 4-bit buffers is a byte per value: the packed bytes are passed instead) */
 	ho.dot_precision = pl->precv;
 	ho.cudnn_attention = !strcmp(platform, "cuda");
@@ -607,12 +634,12 @@ static sk_status pj_run(void *state, void *plan_, const DLManagedTensorVersioned
 	}
 	for (uint32_t k = 0; k < na; k++) if (own[k]) buf_free(args[k]);
 	for (uint32_t i = 0; i < no; i++) {
-		if (st != SK_OK) { buf_free(outs[i]); continue; }
+		if (st != SK_OK) { buf_free(outs[i]); outs[i] = NULL; continue; }
 		const sk_step *s = &pl->p->steps[pl->hm.out_slot[i]];
 		if (outputs[i]) { st = write_into(outputs[i], outs[i], s->dtype); outs[i] = NULL; }
 		else outputs[i] = pt_new(outs[i], pl->dev, s->dtype, s->ndim, s->dims);
 	}
-	if (st != SK_OK) for (uint32_t i = 0; i < no; i++) buf_free(outs[i]);
+	if (st != SK_OK) for (uint32_t i = 0; i < no; i++) { buf_free(outs[i]); outs[i] = NULL; }
 	free(args); free(outs); free(own); free(keep);
 	if (trace) {
 		static int nrun;
@@ -667,6 +694,12 @@ static bool fmha_ok(const sk_program *p, const sk_step *s, char *why, size_t why
 	bool causal = false;
 	if (strcmp(platform, "cuda")) NOF("XLA compiles the decomposition (and fuses it)");
 	if (getenv("SKEIN_PJRT_NO_FMHA")) NOF("SKEIN_PJRT_NO_FMHA: the decomposition");
+	{	/* XLA 0.12 fails at run time on the cuDNN attention backward under its deterministic flags
+		   ("No serialized cuDNN graph with fingerprint"), so those flags get the decomposition. */
+		const char *xf = getenv("XLA_FLAGS");
+		if (xf && (strstr(xf, "deterministic_ops=true") || strstr(xf, "nondeterministic_ops=true")))
+			NOF("XLA_FLAGS asks for deterministic ops: the decomposition");
+	}
 	if (q->dtype != SK_FLOAT16 && q->dtype != SK_BFLOAT16) NOF("XLA compiles the decomposition (cuDNN's fused attention takes Float16 and BFloat16 only)");
 	if (k->dtype != q->dtype || v->dtype != q->dtype) NOF("attention of mixed dtypes: the decomposition");
 	if (s->noperands != (s->op == SKOP_ATTENTION ? 3u : 4u)) NOF("attention with a mask operand: the decomposition (cuDNN takes the causal mask only)");
