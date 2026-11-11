@@ -466,3 +466,57 @@ Qwen3.5: 9.1e-3 / 1.2e-2), on ggml-cpu like the reference. A 3xTF32 split (hi/lo
 
 Upstream: ggml-cuda's and ggml-cpu's `supports_op` claim `ADD`/`MUL`/... with a Float32 src0 and a Float16 src1 into Float32, but binbcast.cu reads src1 as float
 (asserts) and binary-ops.cpp aborts. The plugin gives that combination to ggml-vulkan only.
+
+## Round 21: training on ggml (step 5 of the training track)
+
+grad() now writes named backward operations, each defined as the gradient of its operation's decomposition (a backend runs its kernel, every
+other backend the decomposition): attention_grad, rms_norm_grad (with a weight), softmax_grad, silu_grad, rope_grad (x; the frequency factors get
+none), cross_entropy_grad; and cross_entropy and adamw are named operations. The plugin claims, in Float32:
+
+| operation | ggml | tolerance (op_schema) |
+|---|---|---|
+| rms_norm_grad | RMS_NORM_BACK(dy w', x); dw: the sum over rows of dy rms_norm(x) (a transpose and SUM_ROWS) | relative 1e-5 |
+| softmax_grad | SOFT_MAX_BACK(dy, SOFT_MAX(x)) (the last axis) | relative 1e-5 |
+| silu_grad | SILU_BACK | relative 1e-5 |
+| rope_grad | ROPE_BACK with the forward's parameters | as rope's |
+| cross_entropy, cross_entropy_grad | CROSS_ENTROPY_LOSS(_BACK) on one-hot labels [V, N] (CUDA, CPU); Vulkan, which has neither: the same formulas with ggml's SOFT_MAX | relative 1e-5 |
+| adamw | OPT_STEP_ADAMW on copies of p, m, v; its parameters (with 1 / (1 - b^t)) made in the graph from the step | relative 1e-6 |
+
+tests/ggml/backward_kernels.phpt runs them with require_kernels on every device; ggml/grad.phpt and the tiny models' gradients pass as before.
+Two decompositions changed meaning-preservingly for ggml's sake: attention's mask is added (a select on [Tq, S] only, not on the scores) and the
+cross-entropy's pick is a product with the one-hot mask (ggml's exact select, get_rows on value pairs, is slow on 65M elements; and the flat
+index i * V + t of the earlier take exceeded 2^24, which ggml's Float32 index arithmetic cannot hold: the 1B LoRA's loss on ggml was wrong).
+
+Training measured (Float32 models; ggml-cuda's products are TF32, ggml-vulkan's Float16-staged: compare with PyTorch TF32):
+
+| | tiny Llama, 50 AdamW steps: max \|loss - PyTorch\| | tiny Qwen3.5 | Llama 3.2 1B LoRA tokens/s | 1B LoRA max \|loss - PyTorch TF32\| (300 steps) |
+|---|---|---|---|---|
+| reference | 1.2e-5 | 1.3e-5 | | |
+| ggml-cuda | 1.5e-3 | 1.8e-3 | 614 -> 1889 (decomposition fixes) -> 2450 (backward kernels) | 1.2e-3 |
+| ggml-vulkan | 2.6e-4 | 4.3e-4 | 660 -> 1137 -> 2149 | 4.7e-2 |
+| XLA (pjrt) 'default' | | | 4331 | 1.4e-3 |
+| PyTorch + PEFT TF32 | | | 4239 | |
+
+ggml-cuda's LoRA step (nsys, 200 ms of GPU work per step, GPU-bound): TF32 GEMMs 85 ms; what attention's decomposition costs (it is not claimed:
+see below): the row maxima as ARGMAX + GET_ROWS 15 ms, transposes and copies (CPY) 25 ms (the attention's permutes and the transposed weights of the
+backward products), elementwise 40 ms.
+
+### What ggml lacks for training (drafts for upstream; nothing sent)
+
+1. **Flash attention backward on the GPUs.** ggml has FLASH_ATTN_BACK on the CPU only. Attention with a causal mask (training) is decomposed
+   on ggml now, forward recompute and backward: about 55 ms of the 200 ms step (the scores [H, T, T] through ~15 elementwise passes, the row
+   maxima, the copies). A fused backward (and a forward that keeps the log-sum-exp) would save most of it: an estimated 1.3x on the 1B LoRA.
+   The forward alone could be claimed today (FLASH_ATTN_EXT with a causal mask tensor made in the plan: no upstream change); the gain is small
+   without the backward, which recomputes the forward.
+2. **Products with transposed operands.** mul_mat contracts the first dimension of both; the backward's dX = dY W and dW = X^T dY need a
+   transposed copy of one operand (CPY transpose: 13 ms per step, mostly the 2048 x 8192 weights). A mul_mat flag for transposed src0, or
+   OUT_PROD on the GPUs for all shapes, would remove them: an estimated 5-8 %.
+3. **Float32 GEMM in Float32 (CUDA) and without Float16 staging (Vulkan).** ggml-cuda's F32 x F32 products are TF32 and ggml-vulkan stages them
+   as Float16: training curves drift (Vulkan: 4.7e-2 from PyTorch over 300 steps of the 1B LoRA, CUDA 1.2e-3). A precision op param honoured by
+   both (GGML_PREC_F32 means TF32 off / Float32 shared memory) would make the Float32 run comparable with XLA's 'highest'.
+4. **A cross-entropy that takes class indices.** CROSS_ENTROPY_LOSS(_BACK) take labels [V, N] (the one-hot made in the graph: 250 MB for N = 512,
+   V = 128,256); CUDA only for the backward (Vulkan has neither). Indices would save the one-hot and its comparisons (~5 ms per step).
+5. **A row maximum and an exact select.** No MAX reduction (we use ARGMAX + GET_ROWS) and no select (GET_ROWS on value pairs): both are slow
+   on large tensors; they appear in every decomposition with a softmax or a mask.
+6. **AdamW in place on the caller's tensors.** OPT_STEP_ADAMW updates its operands in place; with Skein's functional semantics the plugin copies
+   p, m and v first (3 copies of the trainable parameters per step; negligible for LoRA, a full fine-tune's parameter memory times 3).

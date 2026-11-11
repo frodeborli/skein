@@ -86,6 +86,38 @@ What changed:
 The compile time of a stage is in the placement report (`compile_ms`) and in SKEIN_PJRT_TRACE; the LoRA step compiles in 55 s ('highest') and 23 s ('default'),
 and loads from the disk cache in 0.4-0.6 s.
 
+## Round 21: BF16, full fine-tuning, donation
+
+**BF16 LoRA** (Llama 3.2 1B, the same run; PEFT's standard path: the base loaded in bfloat16, the adapters Float32 (`autocast_adapter_dtype`), the
+cross-entropy of the logits cast to Float32; Skein: `load($dir, DType::BFloat16)` with `Lora`, the adapters' products in Float32 cast to the
+base's dtype as PEFT does). cuDNN's fused attention is claimed (forward and backward).
+
+| | tokens/s | max \|loss - PyTorch bf16\| (mean) | max \|loss - PyTorch Float32\| | peak memory |
+|---|---|---|---|---|
+| PyTorch 2.11 + PEFT, bf16 | 5564 | | 2.6e-2 | 3985 MiB allocated |
+| Skein on XLA, bf16 | 8041 (145 %) | 2.6e-2 (2.6e-3) | 4.7e-3 | 3580 MiB |
+
+The bf16 curves differ by what bf16 itself does: PyTorch's bf16 curve is 2.6e-2 from its Float32 one. XLA keeps the unrounded value inside a
+fusion (excess precision), PyTorch rounds after every operation: Skein's bf16 curve is closer to the Float32 one (4.7e-3).
+
+**Full fine-tuning in BF16 mixed precision** (SmolLM2-135M, 200 steps of 512 tokens of tiny Shakespeare, AdamW lr 1e-4; PyTorch: Float32 master
+weights and torch.autocast(bfloat16); Skein: `Parameters` (Float32) and `CausalLM::$productDtype = BFloat16`, the linear layers' products in
+BFloat16 as autocast has them, the rest Float32):
+
+| | tokens/s | max \|loss - PyTorch\| (mean) | peak memory |
+|---|---|---|---|
+| PyTorch, autocast bf16 | 2865 | | 3100 MiB allocated |
+| Skein on XLA | 8581 | 5.3e-3 (1.5e-3) | 3398 MiB |
+| Skein on XLA, computeInto (donation) | 9020 | 5.3e-3 | 2336 MiB |
+
+**Donation**: computeInto() with a destination that is also an input is an in-place update (its results are those of a computation that
+finished before anything was written); there the backend gives that argument's buffer to the result (`tf.aliasing_output` on the argument, an
+executable per aliasing pattern, `non_donatable_input_indices` without it). The full fine-tune's parameters and moments (1.6 GB) are then not
+held twice: peak 3398 -> 2336 MiB (-31 %), below PyTorch's. No new API: the donation is invisible but in memory.
+
+**Graph::stats()**: compile_ms, plan cache hits, runs and ms per run of each compiled plan, and the backend's own: pjrt says whether the
+executable came from its disk cache, XLA's own time, the number of donating variants.
+
 ## What PJRT gives that is not used yet
 
 - Sharding and several devices: compile options with `num_partitions` / `num_replicas` > 1, `use_spmd_partitioning`, and `mhlo.sharding` attributes on the
