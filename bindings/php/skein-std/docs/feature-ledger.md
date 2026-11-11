@@ -131,6 +131,9 @@ Candidates for the same treatment, **deferred** (measured or estimated, performa
 | 45 | An optimizer | Compose: `Skein\train\AdamW`, torch.optim.AdamW's update as expressions (the step number is an input), fused with the gradients into one graph. 50 steps on the tiny Llama and Qwen3.5 follow PyTorch's loss curve within 1.5e-5 (reference backend) |
 | 46 | The backward graph on ggml | The ggml plugin translates the primitives that backward graphs use: `where` (exact select by `get_rows` on value pairs), `less`, `equal`, Bool `and`/`or`/`xor`, general `maximum`, `max` along axes (`argmax` + `get_rows`), `full`, `pad` with a value, `update_slice` (`ggml_set`; run-time starts by `set_rows`), slices with run-time starts and inner steps, `take` along any axis, `scatter_add` (`get_rows_back`), `pow`, `erf` (A&S 7.1.26), integer and Bool casts, Int64 captured tensors, values of more than 4 dimensions whose leading ones are 1 (attention's decomposition). Backward kernels (`rms_norm_back`, `soft_max_back`, `rope_back`, `silu_back`, `cross_entropy_loss_back`) would need backward operations in the IR: deferred |
 
+| 47 | LoRA fine-tuning | Compose: `Skein\train\Lora` (round 19), the adapters as Inputs added to the products of the targeted layers through `CausalLM::$adapter`; PEFT's adapter files in and out, `merged()` for inference; `Weights::withTensors()` for the merged model. Llama 3.2 1B on XLA follows PyTorch + PEFT's loss within 2.8e-4 over 300 steps (plugins/pjrt/NOTES.md); the merged model gives the same greedy tokens on XLA, ggml-vulkan, ggml-cuda, ggml-cpu and transformers |
+| 48 | Llama 3's rotary scaling from config.json | Compose: `llama3_freq_factors()`, the divisors rope() takes (GGUF files carry them as rope_freqs) |
+
 ## Out of scope or deferred (decision 4)
 
 | # | Need | Decision and workaround |

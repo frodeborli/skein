@@ -44,3 +44,31 @@ t('train: Parameters + AdamW on llama-tiny, 10 steps: the loss falls; the moment
     check($l[9] < 0.5 * $l[0], 'loss ' . json_encode($l));
     check($vals['model.norm.weight'] !== $P->values['model.norm.weight'], 'parameters bound back');
 });
+
+t('train: Lora on llama-tiny: B = 0 leaves the model as it is; trained adapters change it, and merged() into the weights gives the adapted logits', function () {
+    $dir = __DIR__ . '/data/llama-tiny';
+    $m = load($dir);
+    $lora = new Skein\train\Lora($m->weights, ['q_proj', 'v_proj'], 4, 8.0);
+    check(count($lora->inputs) === 8, count($lora->inputs) . ' adapter inputs');
+    mt_srand(3);
+    $r = fn(array $s, float $sc) => F(array_map(fn() => (mt_rand() / mt_getrandmax() - 0.5) * $sc, range(1, array_product($s))), $s);
+    foreach ($lora->inputs as $name => $in) $lora->values[$name] = str_ends_with($name, '.A') ? $r($in->shape->toArray(), 0.5) : F(array_fill(0, array_product($in->shape->toArray()), 0.0), $in->shape->toArray());
+    $tok = [5, 17, 3, 42];
+    $data = ['tokens' => I($tok), 'position' => I([0])] + $m->newState(4);
+    $plain = flat($m->forward(4)->compute($data, 'logits')[0]);
+    $m->adapter = $lora;
+    close(flat($m->forward(4)->compute($lora->values + $data, 'logits')[0]), $plain, 1e-6, 'B = 0');
+    foreach ($lora->inputs as $name => $in) if (str_ends_with($name, '.B')) $lora->values[$name] = $r($in->shape->toArray(), 0.5);
+    $adapted = flat($m->forward(4)->compute($lora->values + $data, 'logits')[0]);
+    check(\abs($adapted[0] - $plain[0]) > 1e-4, 'the adapter changes the logits');
+    $merged = new Skein\models\Llama($m->weights->withTensors($lora->merged($lora->values)), Skein\models\config($dir));
+    close(flat($merged->forward(4)->compute($data, 'logits')[0]), $adapted, 1e-4, 'merged');
+});
+
+t('models: Llama 3 rotary scaling from config.json (rope_scaling llama3): the divisors of transformers\' _compute_llama3_parameters', function () {
+    $f = flat(Skein\models\llama3_freq_factors(64, 500000.0, ['factor' => 32.0, 'low_freq_factor' => 1.0, 'high_freq_factor' => 4.0, 'original_max_position_embeddings' => 8192]));
+    check(count($f) === 32, count($f) . ' factors');
+    close([$f[0], $f[31]], [1.0, 32.0], 1e-6, 'short wavelengths kept, long ones divided by 32');
+    $inv = 1 / 500000 ** (32 / 64); $wl = 2 * M_PI / $inv; $sm = (8192 / $wl - 1) / 3;   /* (a wavelength between 2048 and 8192) */
+    close([$f[16]], [$inv / ((1 - $sm) * $inv / 32 + $sm * $inv)], 1e-5, 'blended');
+});

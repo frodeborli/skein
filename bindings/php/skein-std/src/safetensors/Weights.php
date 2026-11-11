@@ -130,6 +130,26 @@ class Weights
         return $this->quantized[$name] ??= \Skein\quantized(Buffer::fromFile($e['file'], $e['offset'], $e['length'])->view(DType::UInt8, [$e['length']]), $e['quant'], $e['shape']);
     }
 
+    /** @var array<string, true> tensors given by withTensors() (not the file's: never in the conversion cache) */
+    private array $replaced = [];
+
+    /**
+     * These weights with some tensors replaced (name => Tensor of the same shape: a fine-tuned layer, LoRA adapters merged): a new object; the file and
+     * the other tensors are shared.
+     */
+    public function withTensors(array $tensors): static
+    {
+        $c = clone $this;
+        foreach ($tensors as $name => $t) {
+            if (!isset($this->entries[$name])) throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
+            if ($t->shape->toArray() !== $this->entries[$name]['shape']) throw new \ValueError("withTensors(): '$name' has the shape " . json_encode($this->entries[$name]['shape']));
+            $c->cache[$name] = $t;
+            $c->replaced[$name] = true;
+            foreach (array_keys($c->converted) as $k) if (str_starts_with($k, "$name|")) unset($c->converted[$k]);
+        }
+        return $c;
+    }
+
     /** the tensor: read-only, mapped, contiguous. The same object for every call. */
     public function get(string $name): Tensor
     {
@@ -168,6 +188,7 @@ class Weights
         if ($t->dtype === $dtype) {
             return $t;
         }
+        if (isset($this->replaced[$name])) return $this->converted[$name . '|' . $dtype->name] ??= $t->convert($dtype);
         return $this->converted[$name . '|' . $dtype->name] ??= $this->convertCached($name, $t, $dtype);
     }
 

@@ -155,10 +155,15 @@ abstract class CausalLM
     {
         if ($this->weights->has($this->prefix . $name . '.weight')) {
             $y = matmul($this->act($x, $this->prefix . $name . '.weight'), permute_dims($this->w($name . '.weight'), [1, 0]));
-            return $this->weights->has($this->prefix . $name . '.bias') ? $y + $this->w($name . '.bias') : $y;   // (Qwen2's q, k, v biases)
+            $y = $this->weights->has($this->prefix . $name . '.bias') ? $y + $this->w($name . '.bias') : $y;   // (Qwen2's q, k, v biases)
+        } else {
+            $y = Quantized::linear($this->weights, $this->prefix . $name, $x, $this->dtype);
         }
-        return Quantized::linear($this->weights, $this->prefix . $name, $x, $this->dtype);
+        return $this->adapter ? ($this->adapter)($x, $this->prefix . $name, $y) : $y;
     }
+
+    /** @var ?callable(Tensor|Expression $x, string $name, Expression $y): Expression what the products of the linear layers become (a LoRA adapter: Skein\train\Lora) */
+    public $adapter = null;
 }
 
 /** an Int64 tensor of one element */

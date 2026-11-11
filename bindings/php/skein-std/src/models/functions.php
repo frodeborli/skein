@@ -83,3 +83,24 @@ function greedy_agrees(array $got, array $want, array $gaps, array $tops, \Buffe
     }
     return null;
 }
+
+/**
+ * Llama 3's rotary frequency scaling (transformers' _compute_llama3_parameters) as divisors of the frequencies (a Float32 [dim / 2] Tensor, rope()'s
+ * freq_factors, what GGUF files carry as rope_freqs): long wavelengths divided by factor, short ones kept, a smooth blend between.
+ */
+function llama3_freq_factors(int $dim, float $theta, array $rs): \Buffers\Tensor
+{
+    $factor = (float)$rs['factor']; $lo = (float)($rs['low_freq_factor'] ?? 1.0); $hi = (float)($rs['high_freq_factor'] ?? 4.0);
+    $old = (float)($rs['original_max_position_embeddings'] ?? 8192);
+    $out = [];
+    for ($i = 0; $i < $dim; $i += 2) {
+        $inv = 1.0 / $theta ** ($i / $dim);
+        $wl = 2 * M_PI / $inv;
+        if ($wl < $old / $hi) $s = $inv;
+        elseif ($wl > $old / $lo) $s = $inv / $factor;
+        else { $sm = ($old / $wl - $lo) / ($hi - $lo); $s = (1 - $sm) * $inv / $factor + $sm * $inv; }
+        $out[] = $inv / $s;
+    }
+    return \Buffers\Buffer::fromString(pack('g*', ...$out))->view(\Buffers\DType::Float32, [count($out)]);
+}
+

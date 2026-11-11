@@ -270,6 +270,20 @@ static void scatter_host(DLTensor *t, const uint8_t *src, size_t es)
 
 /* ---- plans ---- */
 
+/* read-only captured tensors on a device, by their memory: one upload for every plan that reads them (a model's step and logits graphs) */
+typedef struct wbuf { const void *src; size_t bytes; int dev, dt; PJRT_Buffer *buf; uint32_t refs; struct wbuf *next; } wbuf;
+static wbuf *wbufs;
+
+static void wbuf_release(wbuf *w)
+{
+	if (!w) return;
+	pthread_mutex_lock(&mu);
+	bool last = --w->refs == 0;
+	if (last) { wbuf **pp = &wbufs; while (*pp && *pp != w) pp = &(*pp)->next; if (*pp) *pp = w->next; }
+	pthread_mutex_unlock(&mu);
+	if (last) { buf_free(w->buf); free(w); }
+}
+
 typedef struct exe_entry { char key[40]; PJRT_LoadedExecutable *exe; uint32_t refs; struct exe_entry *next; } exe_entry;
 static exe_entry *exes;   /* the executables of every plan, by key (programs of the same structure share one) */
 
@@ -280,8 +294,7 @@ typedef struct {
 	bool disk_cache;
 	hlo_module hm;
 	exe_entry *ee;
-	PJRT_Buffer **pbuf;        /* per argument: a read-only captured tensor uploaded once (NULL: per run) */
-	const void **pbuf_src;     /* the memory it was uploaded from */
+	struct wbuf **pbuf;        /* per argument: a read-only captured tensor uploaded once (NULL: per run), shared by the plans that read it */
 	double compile_ms;
 } plan;
 
@@ -380,8 +393,8 @@ static void pj_free_plan(void *state, void *p_)
 	plan *pl = p_;
 	(void)state;
 	if (!pl) return;
-	if (pl->pbuf) for (uint32_t i = 0; i < pl->hm.narg; i++) buf_free(pl->pbuf[i]);
-	free(pl->pbuf); free(pl->pbuf_src);
+	if (pl->pbuf) for (uint32_t i = 0; i < pl->hm.narg; i++) wbuf_release(pl->pbuf[i]);
+	free(pl->pbuf);
 	if (pl->ee) {
 		pthread_mutex_lock(&mu);
 		if (--pl->ee->refs == 0) {
@@ -434,7 +447,6 @@ static sk_status pj_compile(void *state, const sk_program *p, const char *const 
 	sk_status st = get_executable(pl);
 	if (st != SK_OK) { pj_free_plan(NULL, pl); return st; }
 	pl->pbuf = calloc(pl->hm.narg + 1, sizeof *pl->pbuf);
-	pl->pbuf_src = calloc(pl->hm.narg + 1, sizeof *pl->pbuf_src);
 	*plan_out = pl;
 	return SK_OK;
 }
@@ -465,10 +477,27 @@ static sk_status arg_buffer(plan *pl, uint32_t k, const DLManagedTensorVersioned
 	if (m->dl_tensor.device.device_type != kDLCPU) return failf(SK_E_UNSUPPORTED, "pjrt: a tensor on another backend's device");
 	bool ro = s->kind == SK_STEP_PARAM && (m->flags & DLPACK_FLAG_BITMASK_READ_ONLY);
 	const void *src = (const uint8_t *)m->dl_tensor.data + m->dl_tensor.byte_offset;
-	if (ro && pl->pbuf[k] && pl->pbuf_src[k] == src) { *out = pl->pbuf[k]; return SK_OK; }   /* (a read-only captured tensor: uploaded once) */
-	sk_status st = upload(&m->dl_tensor, dtype_of(&m->dl_tensor), pl->dev, out);
+	int dt = dtype_of(&m->dl_tensor);
+	size_t bytes = sk_dtype_bytes((sk_dtype)dt, numel(&m->dl_tensor));
+	if (ro && pl->pbuf[k] && pl->pbuf[k]->src == src && pl->pbuf[k]->bytes == bytes) { *out = pl->pbuf[k]->buf; return SK_OK; }   /* (a read-only captured tensor: uploaded once) */
+	if (ro) {
+		wbuf *w = NULL;
+		pthread_mutex_lock(&mu);
+		for (w = wbufs; w; w = w->next) if (w->src == src && w->bytes == bytes && w->dev == pl->dev && w->dt == dt) { w->refs++; break; }
+		pthread_mutex_unlock(&mu);
+		if (w) { wbuf_release(pl->pbuf[k]); pl->pbuf[k] = w; *out = w->buf; return SK_OK; }
+	}
+	sk_status st = upload(&m->dl_tensor, dt, pl->dev, out);
 	if (st != SK_OK) return st;
-	if (ro) { buf_free(pl->pbuf[k]); pl->pbuf[k] = *out; pl->pbuf_src[k] = src; }
+	if (ro) {
+		wbuf *w = calloc(1, sizeof *w);
+		*w = (wbuf){ .src = src, .bytes = bytes, .dev = pl->dev, .dt = dt, .buf = *out, .refs = 1 };
+		pthread_mutex_lock(&mu);
+		w->next = wbufs; wbufs = w;
+		pthread_mutex_unlock(&mu);
+		wbuf_release(pl->pbuf[k]);
+		pl->pbuf[k] = w;
+	}
 	else *own = true;
 	return SK_OK;
 }
@@ -519,6 +548,15 @@ static sk_status pj_run(void *state, void *plan_, const DLManagedTensorVersioned
 	}
 	if (st != SK_OK) for (uint32_t i = 0; i < no; i++) buf_free(outs[i]);
 	free(args); free(outs); free(own); free(keep);
+	if (trace && api->PJRT_Device_MemoryStats) {   /* the device's peak memory, when it grows */
+		static int64_t peak;
+		PJRT_Device_MemoryStats_Args m = { .struct_size = PJRT_Device_MemoryStats_Args_STRUCT_SIZE, .device = pdev[pl->dev] };
+		char eb[256];
+		if (!perr(api->PJRT_Device_MemoryStats(&m), eb, sizeof eb) && m.peak_bytes_in_use_is_set && m.peak_bytes_in_use > peak) {
+			peak = m.peak_bytes_in_use;
+			fprintf(stderr, "pjrt: peak device memory %.1f MiB (in use %.1f MiB)\n", peak / 1048576.0, m.bytes_in_use / 1048576.0);
+		}
+	}
 	return st;
 }
 

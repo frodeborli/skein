@@ -112,6 +112,10 @@ $loss = Skein\sum(Skein\rms_norm($x, $w) * 2.0);
 
 skein-std adds `Skein\cross_entropy()` (stable, a composition), `CausalLM::forward($t)` (the logits of every token), `Skein\train\Parameters` (a checkpoint's tensors as trainable Inputs: `load($dir, weights: new Parameters($dir))`) and `Skein\train\AdamW` (`torch.optim.AdamW`'s update as a graph, fused with the gradients into one training-step graph).
 
+LoRA: `Skein\train\Lora` adapts the linear layers of a model (`$model->adapter = $lora`), starts from a PEFT adapter file and merges into the weights for inference (`Weights::withTensors($lora->merged($values))`).
+
+**The pjrt backend** (`withBackend('pjrt', ['device' => 'pjrt-cuda:0', 'precision' => 'highest'])`) compiles whole graphs with XLA through a PJRT plugin loaded at run time (`SKEIN_PJRT_PLUGIN`: XLA's CUDA plugin, `xla_cuda_plugin.so` of the `jax-cuda12-pjrt` wheel). Training graphs, forward and backward, go there best: XLA fuses the decompositions itself. Products are Float32 at the default precision `'highest'`; `'default'` lets XLA use TF32. Executables are cached on disk. See plugins/pjrt/NOTES.md.
+
 On ggml the backward graph runs as ggml operations: the forward named operations as their kernels, the gradients as primitives (no backward kernels are used yet). ggml's Float32 products on the GPUs are not Float32: ggml-cuda's use TF32 and ggml-vulkan's stage their operands as Float16. Expect gradients within about 1e-2 relative there, against 1e-6 on the reference backend and on ggml-cpu.
 
 ## Backends and placement

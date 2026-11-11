@@ -1,0 +1,52 @@
+"""LoRA fine-tuning with PyTorch + PEFT, the reference for lora_train.php (Skein on XLA): the same model, data, initialisation and optimizer.
+Writes into <out>: tokens.bin (the text tokenized, Int32), init/ (the adapter before training, PEFT's format: lora_train.php starts from it),
+torch.json (the loss of every step, tokens/s, peak memory), final/ (the trained adapter).
+Run with a Python that has torch, transformers and peft:
+  python lora_torch.py <model dir> <text file> <out dir> [--steps 300] [--seq 512] [--lr 2e-4] [--rank 8] [--alpha 16] [--targets q_proj,v_proj]"""
+import argparse, json, os, time
+import numpy as np, torch, torch.nn.functional as F
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from peft import LoraConfig, get_peft_model
+
+ap = argparse.ArgumentParser()
+ap.add_argument('model'); ap.add_argument('text'); ap.add_argument('out')
+ap.add_argument('--steps', type=int, default=300); ap.add_argument('--seq', type=int, default=512); ap.add_argument('--lr', type=float, default=2e-4)
+ap.add_argument('--rank', type=int, default=8); ap.add_argument('--alpha', type=float, default=16); ap.add_argument('--targets', default='q_proj,v_proj')
+ap.add_argument('--seed', type=int, default=0)
+a = ap.parse_args()
+os.makedirs(a.out, exist_ok=True)
+torch.backends.cuda.matmul.allow_tf32 = False   # Float32 products in Float32 (Skein's 'highest')
+torch.backends.cudnn.allow_tf32 = False
+
+tok = AutoTokenizer.from_pretrained(a.model)
+ids = tok(open(a.text).read())['input_ids']
+np.asarray(ids, dtype=np.int32).tofile(os.path.join(a.out, 'tokens.bin'))
+need = a.steps * a.seq + 1
+assert len(ids) >= need, f'{len(ids)} tokens, {need} needed'
+
+torch.manual_seed(a.seed)
+model = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.float32).cuda()
+cfg = LoraConfig(r=a.rank, lora_alpha=a.alpha, target_modules=a.targets.split(','), lora_dropout=0.0, bias='none', task_type='CAUSAL_LM')
+model = get_peft_model(model, cfg)
+model.save_pretrained(os.path.join(a.out, 'init'))
+opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=a.lr, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0)
+data = torch.tensor(ids[:need], dtype=torch.long, device='cuda')
+losses, t0 = [], None
+torch.cuda.reset_peak_memory_stats()
+for s in range(a.steps):
+    if s == 10:
+        torch.cuda.synchronize(); t0 = time.perf_counter()
+    x = data[s * a.seq: s * a.seq + a.seq + 1]
+    logits = model(input_ids=x[None, :-1], use_cache=False).logits[0]
+    loss = F.cross_entropy(logits.float(), x[1:])
+    opt.zero_grad(set_to_none=True)
+    loss.backward()
+    opt.step()
+    losses.append(loss.item())
+torch.cuda.synchronize()
+dt = time.perf_counter() - t0
+res = {'loss': losses, 'tokens_per_s': (a.steps - 10) * a.seq / dt, 'peak_allocated_mib': torch.cuda.max_memory_allocated() / 2**20,
+       'peak_reserved_mib': torch.cuda.max_memory_reserved() / 2**20, 'steps': a.steps, 'seq': a.seq, 'lr': a.lr, 'rank': a.rank, 'alpha': a.alpha, 'targets': a.targets}
+json.dump(res, open(os.path.join(a.out, 'torch.json'), 'w'))
+model.save_pretrained(os.path.join(a.out, 'final'))
+print(f"torch: loss {losses[0]:.4f} -> {losses[-1]:.4f}, {res['tokens_per_s']:.0f} tokens/s, peak {res['peak_allocated_mib']:.0f} MiB allocated ({res['peak_reserved_mib']:.0f} reserved)")
