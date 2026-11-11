@@ -5,12 +5,13 @@ use Buffers\{Buffer, CpuDevice, Tensor};
 
 /**
  * A training checkpoint as one safetensors file: the parameters ("param/<name>"), the optimizer's state ("state/<slot>.<name>") and in the
- * metadata the step, the Rng's seed and offset, the optimizer's class and hyperparameters (and anything the caller adds). Resuming from it continues
+ * metadata the step, the Rng's seed and offset, the optimizer's class and hyperparameters, the data loader's position (Skein\data\Loader::state(),
+ * Prefetch::state()) and anything the caller adds. Resuming from it continues
  * the same run: the same parameters, moments, step number (bias correction, schedule) and random numbers (Philox counters) as an uninterrupted run,
  * bit for bit on the reference backend.
  *
  *   Checkpoint::save($path, $step, $values, $state, $rng, $optimizer);
- *   $c = Checkpoint::load($path);   // $c->step, $c->values, $c->state (writable host tensors), $c->rng(), $c->metadata
+ *   $c = Checkpoint::load($path);   // $c->step, $c->values, $c->state (writable host tensors), $c->rng(), $c->loader(), $c->metadata
  */
 final class Checkpoint
 {
@@ -27,8 +28,9 @@ final class Checkpoint
      * @param array<string, Tensor> $values the parameters (on any device)
      * @param array<string, Tensor> $state the optimizer's state ("<slot>.<name>")
      * @param array<string, string> $metadata more, stored as given
+     * @param array|null $loader the data loader's position (Loader::state(), Prefetch::state())
      */
-    public static function save(string $path, int $step, array $values, array $state = [], ?Rng $rng = null, ?Optimizer $optimizer = null, array $metadata = []): void
+    public static function save(string $path, int $step, array $values, array $state = [], ?Rng $rng = null, ?Optimizer $optimizer = null, array $metadata = [], ?array $loader = null): void
     {
         $host = fn(Tensor $t) => $t->to(CpuDevice::get());
         $tensors = [];
@@ -36,6 +38,7 @@ final class Checkpoint
         foreach ($state as $n => $t) $tensors["state/$n"] = $host($t);
         $meta = ['format' => 'skein.checkpoint', 'step' => (string)$step] + $metadata;
         if ($rng) $meta += ['rng.seed' => (string)$rng->seed, 'rng.offset' => (string)$rng->offset];
+        if ($loader !== null) $meta['loader'] = json_encode($loader, JSON_THROW_ON_ERROR);
         if ($optimizer) $meta += ['optimizer' => $optimizer::class, 'optimizer.config' => json_encode($optimizer->config(), JSON_THROW_ON_ERROR)];
         $tmp = "$path.tmp";
         \Skein\safetensors\save($tmp, $tensors, $meta);
@@ -55,6 +58,12 @@ final class Checkpoint
             elseif (str_starts_with($n, 'state/')) $state[substr($n, 6)] = $copy;
         }
         return new self((int)$meta['step'], $values, $state, $meta);
+    }
+
+    /** the data loader's position (null: none was saved): Loader::restore(), Prefetch::restore() */
+    public function loader(): ?array
+    {
+        return isset($this->metadata['loader']) ? json_decode($this->metadata['loader'], true, 512, JSON_THROW_ON_ERROR) : null;
     }
 
     /** the Rng at the saved seed and offset (null: none was saved) */

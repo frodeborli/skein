@@ -3,7 +3,7 @@ namespace Skein\models;
 
 use Buffers\DType;
 use Skein\{Expression, Graph, Input};
-use function Skein\{scan, rope, argmax, attention, attention_kv, cast, iota, less, permute_dims, reshape, rms_norm, take, topk};
+use function Skein\{scan, rope, argmax, attention, attention_kv, cast, equal, iota, less, permute_dims, reshape, rms_norm, take, topk};
 
 /**
  * The Llama family: RMSNorm, rotary embeddings, grouped-query attention, a gated SiLU MLP (Llama 2/3, SmolLM2, Mistral, Qwen2/3 without the biases and the QK norm...). Weights as in
@@ -97,6 +97,13 @@ class Llama extends CausalLM
             $state[$name] = new Input($name, $dt, $shape);
         }
         $positions = $train ? iota(1, 0, $t) : reshape($position, [1]) + iota(1, 0, $t);       // [T]
+        $docMask = null;
+        if ($train && $this->documentMask) {   // packed documents: positions restart per document, attention stays inside a document
+            $pos = new Input('positions', DType::Int64, $batch ? [$batch, $t] : [$t]);
+            $seg = new Input('segments', DType::Int64, $batch ? [$batch, $t] : [$t]);
+            $positions = $batch ? reshape($pos, [$b, 1, $t]) : $pos;
+            $docMask = $batch ? equal(reshape($seg, [$b, 1, $t, 1]), reshape($seg, [$b, 1, 1, $t])) : equal(reshape($seg, [$t, 1]), reshape($seg, [1, $t]));
+        }
         $pairs = (bool)($c['rope_interleaved'] ?? false);   // GGUF's llama weights: llama.cpp rotates adjacent pairs
         $scaling = [];
         if ($this->weights->has($this->prefix . 'rope_freqs.weight')) {   // Llama 3's scaled rotary frequencies (GGUF rope_freqs: a divisor per frequency, as llama.cpp applies it)
@@ -111,7 +118,7 @@ class Llama extends CausalLM
         }
         if (($af = (float)($c['rope_attn_factor'] ?? 1.0)) != 1.0) $scaling['attn_factor'] = $af;   // (LongRoPE's magnitude scale of the rotated values)
         $out = [];
-        $layer = function (Expression $x, string $p, int $l) use ($b, $t, $h, $hk, $d, $eps, $theta, $pairs, $scaling, $positions, $position, $train, &$state, &$out): Expression {
+        $layer = function (Expression $x, string $p, int $l) use ($b, $t, $h, $hk, $d, $eps, $theta, $pairs, $scaling, $positions, $position, $docMask, $train, &$state, &$out): Expression {
             $r = $x;
             $n = $this->label(rms_norm($x, $this->w($p . 'input_layernorm.weight'), $eps, castBeforeScale: true), $l, 'attn_norm');
             if ($this->weights->has($this->real($this->prefix . $p . 'self_attn.qkv_proj.weight')) || $this->weights->has($this->real($this->prefix . $p . 'self_attn.qkv_proj.qweight'))) {   // one product for q, k and v (Phi-3)
@@ -133,7 +140,7 @@ class Llama extends CausalLM
             $v = $this->label($vf ?? $this->linear($n, $p . 'self_attn.v_proj'), $l, 'v');
             if ($train) {   // the T tokens attend to each other only: no cache to write or read
                 $vh = permute_dims(reshape($v, [$b, $t, $hk, $d]), [0, 2, 1, 3]);
-                $a = attention(rope($q, $positions, $theta, 0, $pairs, $scaling), rope($k, $positions, $theta, 0, $pairs, $scaling), $vh, null, null, true);
+                $a = attention(rope($q, $positions, $theta, 0, $pairs, $scaling), rope($k, $positions, $theta, 0, $pairs, $scaling), $vh, $docMask, null, true);
                 $a = reshape(permute_dims($a, [0, 2, 1, 3]), [$b, $t, $h * $d]);
             } else {
                 $q = reshape(permute_dims(rope($q, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [1, $t, $h * $d]);

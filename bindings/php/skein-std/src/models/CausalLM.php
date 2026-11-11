@@ -46,6 +46,13 @@ abstract class CausalLM
     /** activation checkpointing in forward(): the layers as a scan that keeps only each layer's input for the backward pass and computes the rest again (less memory, about a third more work); it implies the scan */
     public bool $checkpointLayers = false;
 
+    /**
+     * packed training sequences with document boundaries (Skein\data\Loader with documents: true): forward() takes the inputs `segments` (the document of
+     * each token) and `positions` (its position in that document, Int64, the shape of `tokens`); a token attends only to the earlier tokens of its own
+     * document and its rotary position restarts with each document. Llama's forward() has it; other models refuse it.
+     */
+    public bool $documentMask = false;
+
     /** inside the scan's body: the row of a stacked tensor (Skein\scan's $row); null outside */
     protected ?\Closure $row = null;
 

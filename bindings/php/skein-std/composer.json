@@ -37,7 +37,9 @@
             "src/models/functions.php",
             "src/nn/functions.php",
             "src/nn/init.php",
-            "src/gguf/functions.php"
+            "src/gguf/functions.php",
+            "src/data/functions.php",
+            "src/train/functions.php"
         ]
     }
 }
