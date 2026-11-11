@@ -41,8 +41,9 @@ function copy_into(\Buffers\Tensor $dst, \Buffers\Tensor $src): void
  *        Float16 whatever the compute dtype (llama.cpp's definition: Float32 activations, the default, and Float16 caches)
  * @param string $numerics a GGUF model's products: "exact" (the activation as it is) or "llama.cpp" (quantised to Q8_1 as llama.cpp's integer products
  *        do: CausalLM::__construct). Safetensors models: "exact" only
+ * @param ?Weights $weights a model directory's weights read through another Weights (Skein\train\Parameters: the parameters as inputs, for training)
  */
-function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'exact'): CausalLM
+function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'exact', ?Weights $weights = null): CausalLM
 {
     if (is_file($dir) && str_ends_with(strtolower($dir), '.gguf')) {   /* a GGUF file: its tensors under the Hugging Face names, its metadata as the configuration */
         $weights = new \Skein\gguf\Weights($dir);
@@ -56,7 +57,7 @@ function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'ex
     }
     if ($numerics !== 'exact') throw new \ValueError("numerics '$numerics' is for GGUF files; a model directory is 'exact'");
     $config = config($dir);
-    $weights = new Weights($dir);
+    $weights ??= new Weights($dir);
     $type = $config['model_type'] ?? '';
     return match (true) {
         in_array($type, ['qwen3_5', 'qwen3_5_text'], true) => new Qwen3_5($weights, $config, $dtype, $weights->has('model.language_model.embed_tokens.weight') ? 'model.language_model.' : 'model.'),

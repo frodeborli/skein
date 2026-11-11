@@ -18,7 +18,7 @@ Every need gets one of four decisions, in this order of preference:
    the gates and the gated norm around the gated delta rule).
 4. **Out of scope / too fringe**: documented here with the workaround.
 
-Counts: **40 needs (rows 32 and 33 from round 6, 34 to 37 from round 7, 38 to 40 from round 10): 19 compose, 1 new primitive (`topk`, round 7), 12 named operations (`rms_norm`,
+Counts: **46 needs (rows 32 and 33 from round 6, 34 to 37 from round 7, 38 to 40 from round 10, 41 to 46 from round 18: training): 19 compose (and 3 for training), 1 new primitive (`topk`, round 7), 12 named operations (`rms_norm`,
 `layer_norm`, `softmax`, `silu`, `gelu`, `softplus`, `rope`, `attention`, `attention_kv`, `gated_delta_rule`, `causal_conv1d`, `matmul_nbits`; onnxruntime claims `rms_norm`,
 `silu`, `attention_kv`, `gated_delta_rule` and `causal_conv1d` for one token, `matmul_nbits`, and `softplus` inside the fused gates), 3 fusions of the onnxruntime translation
 (rows 36, 37 and the gates and norm of row 34), 5 block-quantised dtypes (row 39: Q4_0, Q4_1, Q5_0, Q8_0, Q4_K), 6 out of scope or deferred.** No primitive had to be added to *run* Llama-family models, the Qwen3.5 hybrid (gated delta-rule
@@ -120,13 +120,24 @@ Candidates for the same treatment, **deferred** (measured or estimated, performa
 * Rotary -> `RotaryEmbedding`, or rotary inside `GroupQueryAttention` (`do_rotary`): 16 of the 64 layers of the 27B have full attention; a few dozen small kernels per step.
 * The chunked delta rule (prefill and the verification of speculative decoding) as a kernel: still the decomposition.
 
+## Training (round 18)
+
+| # | Need | Decision |
+|---|---|---|
+| 41 | Gradients of any expression | **Core**, not a composition: `sk_grad()` / `Skein\grad()`, reverse mode over the expression graph. A rule per primitive (`op_schema()['gradient']`): `take`'s is `scatter_add`, `slice`'s an `update_slice` into zeros (other steps: a `scatter_add` along the axis), `update_slice` with a run-time start gives the values `take()` of `start + 0 .. n - 1` (a static shape), `max` splits the gradient evenly over ties, `topk` scatters it to the k positions. A named operation's gradient is the gradient of its decomposition, applied where the gradient reaches it; its forward value stays the named node. No gradients: integers, Bool, indices, comparisons, block-quantised weights (frozen; asking for one is an error). Casts: float casts cast back, Q8_1 is straight-through. Checked by finite differences in Float64 (every rule, three draws) and against PyTorch per named operation and for the tiny Llama and Qwen3.5 |
+| 42 | Cross-entropy | Compose: `cross_entropy()` = `-take(log_softmax(logits), i * V + t)`, in Float32 at least, mean / sum / none |
+| 43 | The logits of every token (training, scoring) | `CausalLM::forward($t)`: the prefill graph with the head on every row |
+| 44 | Parameters as inputs, one compiled graph per training step | Compose: `Skein\train\Parameters` (a `Weights` whose `converted()` gives an Input per tensor, its value in `$values`) |
+| 45 | An optimizer | Compose: `Skein\train\AdamW`, torch.optim.AdamW's update as expressions (the step number is an input), fused with the gradients into one graph. 50 steps on the tiny Llama and Qwen3.5 follow PyTorch's loss curve within 1.5e-5 (reference backend) |
+| 46 | The backward graph on ggml | The ggml plugin translates the primitives that backward graphs use: `where` (exact select by `get_rows` on value pairs), `less`, `equal`, Bool `and`/`or`/`xor`, general `maximum`, `max` along axes (`argmax` + `get_rows`), `full`, `pad` with a value, `update_slice` (`ggml_set`; run-time starts by `set_rows`), slices with run-time starts and inner steps, `take` along any axis, `scatter_add` (`get_rows_back`), `pow`, `erf` (A&S 7.1.26), integer and Bool casts, Int64 captured tensors, values of more than 4 dimensions whose leading ones are 1 (attention's decomposition). Backward kernels (`rms_norm_back`, `soft_max_back`, `rope_back`, `silu_back`, `cross_entropy_loss_back`) would need backward operations in the IR: deferred |
+
 ## Out of scope or deferred (decision 4)
 
 | # | Need | Decision and workaround |
 |---|---|---|
 | 23 | Sampling: temperature, top-k, top-p | With the `Generator` option `sampleK` the graph picks the K highest logits with `topk` (row 30) and only K values and K token ids leave the device (the full logits are not read: 250000 floats at about 100 ms per token before); `Sampler::sampleCandidates()` applies temperature, top-k and top-p to the K candidates in PHP, greedy is `indices[0]`. Sampling is then limited to the K most likely tokens. Without the option, `Sampler` works on the full logits as before |
 | 24 | MoE routing (Qwen3.5-MoE, Mixtral) | needs `topk` (now a primitive) and a gather of expert weights: the gather part is deferred |
-| 25 | Random numbers in the graph (dropout, Gumbel sampling) | Inference only. Noise is an input |
+| 25 | Random numbers in the graph (dropout, Gumbel sampling) | Noise is an input (training too, round 18: no dropout yet) |
 | 26 | The vision tower | Ignored by the loader (text only); never read from the files. The multi-token-prediction head (`mtp.*`) is used since round 6: row 33 |
 | 27 | AutoAWQ GEMM and GPTQ checkpoint layouts, 8-bit, FP8 and other quantisation formats | Only compressed-tensors `pack-quantized` 4-bit is implemented (the format of the checkpoint available here). The AutoAWQ layout (`qweight [K, N/8]`, nibble order 0 2 4 6 1 3 5 7) needs a repack into the MatMulNBits layout, like the zero points; no checkpoint to verify it against |
 | 28 | Tokenizers other than byte-level BPE (WordPiece, Unigram, byte fallback), chat templates (Jinja) | `Tokenizer` refuses what it does not know. Chat prompts are written by hand (`<|im_start|>user ...`); a Jinja engine is not part of a tensor library |

@@ -94,6 +94,26 @@ docblocks in `bindings/php/skein.stub.php` give the exact definitions.
 - Pass `withBackend(..., ['require_kernels' => true])` to make it an error when a named operation would fall back to its decomposition instead of a kernel.
 - `Graph::placement()` reports which operations ran as kernels and which were decomposed.
 
+## Gradients and training
+
+`Skein\grad($y, $wrt, $seed = null)` is reverse-mode automatic differentiation in the core (`sk_grad()` in the C API). It returns, for each value of `$wrt` (Inputs, Tensors or intermediate Expressions; the keys are kept), the gradient of `$y` as an ordinary Expression over the same inputs. The result runs on any backend like any other graph.
+
+```php
+$x = new Skein\Input('x', DType::Float32, [4, 8]);
+$w = new Skein\Input('w', DType::Float32, [8]);
+$loss = Skein\sum(Skein\rms_norm($x, $w) * 2.0);
+['x' => $gx, 'w' => $gw] = Skein\grad($loss, ['x' => $x, 'w' => $w]);
+```
+
+- Every primitive has a rule (`Skein\op_schema($op)['gradient']` says which). A named operation is differentiated through its decomposition, which is its definition. Its forward value stays the named node, so a backend's kernel still computes it.
+- Float casts pass the gradient back. Quantising to Q8_1 is straight-through. Block-quantised weights are frozen: asking for their gradient is an error, and the activation's gradient flows through their dequantisation.
+- Integers, Bool values, indices (`take`'s, `topk`'s, argmax) and comparisons pass no gradient. A value that `$y` does not depend on gets zeros.
+- Named operations compute in Float64 when given Float64. The gradients are checked against finite differences in Float64 for every primitive and named operation (`tests/grad_fd.phpt`), and against PyTorch (`skein-std/tests/tools/grad_torch.py`).
+
+skein-std adds `Skein\cross_entropy()` (stable, a composition), `CausalLM::forward($t)` (the logits of every token), `Skein\train\Parameters` (a checkpoint's tensors as trainable Inputs: `load($dir, weights: new Parameters($dir))`) and `Skein\train\AdamW` (`torch.optim.AdamW`'s update as a graph, fused with the gradients into one training-step graph).
+
+On ggml the backward graph runs as ggml operations: the forward named operations as their kernels, the gradients as primitives (no backward kernels are used yet). ggml's Float32 products on the GPUs are not Float32: ggml-cuda's use TF32 and ggml-vulkan's stage their operands as Float16. Expect gradients within about 1e-2 relative there, against 1e-6 on the reference backend and on ggml-cpu.
+
 ## Backends and placement
 
 ```php

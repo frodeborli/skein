@@ -40,6 +40,11 @@ class Gemma3 extends CausalLM
         return $this->build($maxLen, 1, $embedInGraph, true, $sampleK);
     }
 
+    public function forward(int $t): Graph
+    {
+        return $this->build($t, $t, true, true);
+    }
+
     public function prefill(int $maxLen, int $chunk, bool $embedInGraph = true): ?Graph
     {
         return $this->build($maxLen, $chunk, $embedInGraph, false);
@@ -90,7 +95,7 @@ class Gemma3 extends CausalLM
         $x = $norm($x, 'norm.weight');
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
         $headW = $this->weights->converted($headName, $this->dtype);
-        $logits = cast(reshape(\Skein\matmul($this->act($x, $headName), permute_dims($headW, [1, 0])), [1, $this->vocabSize()]), DType::Float32);
+        $logits = cast(reshape(\Skein\matmul($this->act($x, $headName), permute_dims($headW, [1, 0])), [$t, $this->vocabSize()]), DType::Float32);
         $extra = [];
         if ($sampleK > 0) [$extra['top.values'], $extra['top.indices']] = topk($logits, $sampleK, -1);
         return new Graph(['logits' => $logits, 'next' => argmax($logits, -1)] + $extra + $out);

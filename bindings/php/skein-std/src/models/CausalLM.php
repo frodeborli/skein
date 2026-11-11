@@ -97,6 +97,15 @@ abstract class CausalLM
         return null;
     }
 
+    /**
+     * The graph of $t tokens from the start with the logits of every one (training, scoring): inputs `tokens` (Int64 [t]), `position` (0) and the states (zeroed: newState($t));
+     * outputs `logits` (Float32 [t, vocab]), `next` and the new states. The caches hold exactly the $t tokens.
+     */
+    public function forward(int $t): Graph
+    {
+        throw new \LogicException(static::class . ' has no forward()');
+    }
+
     /** zeroed state tensors for a context of $maxLen tokens (host memory; move them with ->to($device)) */
     public function newState(int $maxLen, ?array $spec = null): array
     {
