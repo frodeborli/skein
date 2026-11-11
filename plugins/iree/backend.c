@@ -38,26 +38,6 @@ void ir_warn(int level, const char *fmt, ...)
 	ir_host->log(level, buf);
 }
 
-void smart_str_append_printf(smart_str *s, const char *fmt, ...)
-{
-	char buf[1024];
-	va_list ap;
-	int n;
-
-	va_start(ap, fmt);
-	n = vsnprintf(buf, sizeof buf, fmt, ap);
-	va_end(ap);
-	if (n < (int)sizeof buf) { smart_str_appendl(s, buf, (size_t)n); return; }
-	{
-		char *big = malloc((size_t)n + 1);
-
-		va_start(ap, fmt);
-		vsnprintf(big, (size_t)n + 1, fmt, ap);
-		va_end(ap);
-		smart_str_appendl(s, big, (size_t)n);
-		free(big);
-	}
-}
 
 /* the error status of the calling thread's last failure */
 static sk_status last_st(void) { const sk_error *e = sk_last_error(); return e->status != SK_OK ? e->status : SK_E_BACKEND; }

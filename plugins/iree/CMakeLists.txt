@@ -5,7 +5,7 @@ set(IREE_RUNTIME_DIR "$ENV{HOME}/.cache/buffers-iree/runtime" CACHE PATH "IREE r
 if(NOT EXISTS "${IREE_RUNTIME_DIR}/lib/libiree_runtime_all.a")
   message(FATAL_ERROR "SKEIN_PLUGIN_IREE: ${IREE_RUNTIME_DIR}/lib/libiree_runtime_all.a not found (set IREE_RUNTIME_DIR)")
 endif()
-add_library(skein-backend-iree MODULE backend.c compiler.c device.c hlo.c module.c rt.c)
+add_library(skein-backend-iree MODULE backend.c compiler.c device.c ../common/hlo.c module.c rt.c)
 target_include_directories(skein-backend-iree SYSTEM PRIVATE ${IREE_RUNTIME_DIR}/include)
 target_compile_definitions(skein-backend-iree PRIVATE IREE_ALLOCATOR_SYSTEM_CTL=iree_allocator_libc_ctl IREE_THREADING_ENABLE=1)
 target_link_libraries(skein-backend-iree PRIVATE skein -Wl,--exclude-libs,ALL ${IREE_RUNTIME_DIR}/lib/libiree_runtime_all.a dl pthread m stdc++)

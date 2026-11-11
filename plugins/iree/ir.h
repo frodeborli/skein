@@ -14,40 +14,7 @@
 #include <pthread.h>
 #include "skein_plugin.h"
 #include "../common/json.h"
-
-/* the allocator of the code this was ported from: plain malloc here */
-#define emalloc(n) malloc(n)
-#define ecalloc(n, s) calloc((n), (s))
-#define erealloc(p, n) realloc((p), (n))
-#define safe_emalloc(n, s, o) malloc((size_t)(n) * (s) + (o))
-#define efree(p) free(p)
-#define estrdup(s) strdup(s)
-#define estrndup(s, n) strndup((s), (n))
-
-/* ---- a growing string (the subset of PHP's smart_str the ported code uses) ---- */
-typedef struct { size_t len; char val[]; } ir_zstr;
-typedef struct { ir_zstr *s; size_t a; } smart_str;
-#define ZSTR_VAL(z) ((z)->val)
-#define ZSTR_LEN(z) ((z)->len)
-static inline void smart_str_grow_(smart_str *s, size_t add)
-{
-	size_t need = (s->s ? s->s->len : 0) + add + 1;
-
-	if (!s->s || need > s->a) {
-		size_t a = s->a ? s->a : 256;
-		while (a < need) a *= 2;
-		ir_zstr *n = (ir_zstr *)realloc(s->s, sizeof(ir_zstr) + a);
-		if (!s->s) n->len = 0;
-		s->s = n; s->a = a;
-	}
-}
-static inline void smart_str_appendl(smart_str *s, const char *p, size_t n) { smart_str_grow_(s, n); memcpy(s->s->val + s->s->len, p, n); s->s->len += n; s->s->val[s->s->len] = 0; }
-static inline void smart_str_appends(smart_str *s, const char *p) { smart_str_appendl(s, p, strlen(p)); }
-static inline void smart_str_appendc(smart_str *s, char c) { smart_str_appendl(s, &c, 1); }
-static inline void smart_str_0(smart_str *s) { smart_str_grow_(s, 0); s->s->val[s->s->len] = 0; }
-static inline void smart_str_free(smart_str *s) { free(s->s); s->s = NULL; s->a = 0; }
-static inline void smart_str_append_smart_str(smart_str *d, const smart_str *s) { if (s->s) smart_str_appendl(d, s->s->val, s->s->len); }
-void smart_str_append_printf(smart_str *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+#include "../common/hlo.h"
 
 /* ---- the host, errors, dtypes ---- */
 extern const sk_host_api *ir_host;
@@ -64,42 +31,6 @@ static inline bool ir_packed(int dt) { uint32_t b = ir_dt_bits(dt); return b > 0
 static inline const char *ir_dt_name(int dt) { sk_dtype_info i; return dt >= 0 && sk_dtype_describe((sk_dtype)dt, &i) == SK_OK ? i.name : "unknown"; }
 static inline int ir_promote(int a, int b) { sk_dtype r; return sk_dtype_promote((sk_dtype)a, (sk_dtype)b, &r) == SK_OK ? (int)r : -1; }
 static inline void ir_convert(int sdt, const void *s, int64_t ss, int ddt, void *d, int64_t ds, int64_t n) { sk_convert((sk_dtype)sdt, s, ss, (sk_dtype)ddt, d, ds, n); }
-
-/* ---- hlo.c: the translation of a program to StableHLO (MLIR text). Backend neutral: nothing here knows IREE. ---- */
-
-typedef struct {
-	bool half_native;      /* Float16/BFloat16 arithmetic in the type itself (a GPU has the instructions) instead of Float32 (transcendentals are always Float32) */
-	bool soft_bf16;        /* conversions to and from BFloat16 with integer bit operations (llvm-cpu without avx512bf16 has no library routine for them) */
-	bool expand_unknown;   /* a dimension of unknown size that may be 1 where the other operand has n is expanded with an index select; else assumed equal (checked at run time) */
-	bool exact_half;       /* round Float16/BFloat16 results after every operation (the reference semantics) instead of carrying the unrounded value into the next operation */
-	bool checks;           /* emit the run-time checks (errors the program cannot raise itself: take out of range, reshape mismatch, ...) as an extra output */
-	bool reduce_barrier;
-	bool int_reduce_float; /* integer sums and maximums of 32 bits or less in Float64 (CUDA, HIP: see hlo.c) */   /* a reduction's result compared with something passes an optimization barrier first (CUDA: see hlo.c) */
-	bool split_k;
-	bool unpack4;          /* 4-bit arguments passed as their bytes (UInt8 [..., n/2]) and unpacked in the module (Vulkan: no 4-bit types) */          /* one row times a matrix with a large K as a batched product of K chunks and a sum (GPU targets) */
-	int sort_chunk;        /* the longest axis one sort dispatch takes (topk sorts longer ones in chunks; a GPU sorts in shared memory); 0: no limit */
-	const uint8_t *out_storage;   /* per output (NULL: none): 1 = the function takes a !hal.buffer to write that result into (iree.abi.output), after the arguments */
-	const uint8_t *consume;       /* per slot of the program (NULL: none): 1 = an argument the module may update in place (iree.abi.consume): the caller's memory
-	                               * of that input is also the destination of a result (a KV cache) */
-} hlo_opts;
-
-typedef struct {
-	smart_str text;        /* the module: `module @m { func.func @main(args) -> (outputs, [checks]) }` */
-	uint32_t narg;
-	int32_t *arg_slot;     /* the slot of each argument: a captured tensor, input, scalar (CONSTANT step) or a value produced outside the translated steps */
-	uint32_t nout;
-	int32_t *out_slot;
-	uint32_t nchk;         /* the last result is a Bool vector of nchk entries (absent when 0); entry i false = chk_msg[i] */
-	char **chk_msg;
-	bool *out_dynamic;     /* per output: has a dimension that is not known at build time */
-	uint8_t *arg_mutable;  /* per argument: the module may write its buffer (IREE updates an imported buffer in place where it is the base of an update) */
-	bool libm64;           /* uses Float64 math library functions (exp, sin, fmod, ...): an embedded llvm-cpu module has none, link it as a system library */
-} hlo_module;
-
-bool hlo_translate(const sk_program *p, const int32_t *steps, uint32_t n, const int32_t *out_slots, uint32_t nout, const hlo_opts *o, hlo_module *m, char *err, size_t errlen);
-bool hlo_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen);
-void hlo_module_free(hlo_module *m);
-const char *hlo_element_type(int dtype);      /* "f32", "ui8", "i1"; NULL if the dtype has no StableHLO type here */
 
 /* ---- rt.c: the IREE runtime (linked in): devices, sessions, buffers ---- */
 

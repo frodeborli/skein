@@ -7,7 +7,8 @@
  * reshape_to() (tensor.reshape for dynamic results), take (torch_index_select for dynamic shapes: gather's lowering in IREE fails), update_slice
  * (index_select and a mask for dynamic shapes: dynamic_update_slice needs static shapes), broadcasts of dimensions of unknown size (an index select that is the
  * identity for equal sizes: dynamic_broadcast_in_dim needs to be told which dimensions expand, and a stablehlo.if with tensors cannot run on IREE's host devices). Nothing here knows IREE. */
-#include "ir.h"
+#include "hlo.h"
+#include <stdarg.h>
 #include <math.h>
 #include <stdarg.h>
 
@@ -46,12 +47,21 @@ const char *hlo_element_type(int dt)
 	return NULL;
 }
 
+/* the precision of products (hlo_opts.dot_precision): ", precision = [HIGHEST, HIGHEST]", or nothing */
+static const char *prec_text(const hlo_opts *o, char *buf, size_t n)
+{
+	if (!o->dot_precision || !*o->dot_precision) return "";
+	snprintf(buf, n, ", precision = [%s, %s]", o->dot_precision, o->dot_precision);
+	return buf;
+}
+#define PREC(c) prec_text((c)->o, (char[48]){0}, 48)
+
 static bool is_float(int dt) { return dt == SK_FLOAT16 || dt == SK_FLOAT32 || dt == SK_FLOAT64 || dt == SK_BFLOAT16; }
 static bool is_low(int dt) { return dt == SK_FLOAT16 || dt == SK_BFLOAT16; }
 static bool is_uint(int dt) { return dt >= SK_UINT8 && dt <= SK_UINT64 && hlo_element_type(dt); }
 static bool is_sint(int dt) { return dt >= SK_INT8 && dt <= SK_INT64; }
 static bool is_int(int dt) { return is_sint(dt) || is_uint(dt); }
-static int bits(int dt) { return ir_dt_bits(dt); }
+static int bits(int dt) { return hlo_dt_bits(dt); }
 
 static void fail(T *c, const char *fmt, ...)
 {
@@ -262,7 +272,7 @@ static void lit(char *o, size_t n, int dt, int64_t i, double f)
 		uint64_t bitsv = 0;
 		int w = dt == SK_FLOAT64 ? 8 : dt == SK_FLOAT32 ? 4 : 2;
 
-		ir_convert(SK_FLOAT64, (const uint8_t *)&f, 1, dt, buf, 1, 1);
+		hlo_convert(SK_FLOAT64, (const uint8_t *)&f, 1, dt, buf, 1, 1);
 		memcpy(&bitsv, buf, (size_t)w);
 		snprintf(o, n, "0x%0*" PRIX64, w * 2, bitsv);
 	} else if (dt == SK_BOOL) {
@@ -786,7 +796,7 @@ static V binary_step(T *c, const sk_step *s, V a, V b)
 	int cdt = s->dtype;
 	V ops[2];
 
-	if (s->op == SKOP_LESS || s->op == SKOP_EQUAL) cdt = ir_promote(a.dt, b.dt);
+	if (s->op == SKOP_LESS || s->op == SKOP_EQUAL) cdt = hlo_promote(a.dt, b.dt);
 	if (cdt < 0 || !hlo_element_type(cdt)) { fail(c, "no common dtype"); return a; }
 	{
 		int wdt = cdt;
@@ -1012,7 +1022,7 @@ static V matmul_step(T *c, const sk_step *s, V a, V b)
 		fa = reshape_to(c, a, 2, fd, dv2);
 		rd2[0] = fd[0]; rd2[1] = b.d[1];
 		fr = nv(c, accdt, 2, rd2);
-		E(c, "    %s = stablehlo.dot_general %s, %s, contracting_dims = [1] x [0] : (%s, %s) -> %s\n", fr.n, fa.n, b.n, TY(&fa), TY(&b), TY(&fr));
+		E(c, "    %s = stablehlo.dot_general %s, %s, contracting_dims = [1] x [0]%s : (%s, %s) -> %s\n", fr.n, fa.n, b.n, PREC(c), TY(&fa), TY(&b), TY(&fr));
 		for (int k = 0; k < na - 1; k++) { od[k] = a.d[k]; dvo[k] = a.d[k] < 0 ? dimv(c, &a, k) : NULL; }
 		od[na - 1] = b.d[1]; dvo[na - 1] = NULL;
 		r = reshape_to(c, fr, na, od, dvo);
@@ -1036,7 +1046,7 @@ static V matmul_step(T *c, const sk_step *s, V a, V b)
 			int64_t d3a[3] = { S, 1, K / S }, d3b[3] = { S, K / S, N }, dr[3] = { S, 1, N }, dn[2] = { 1, N }, od[ND];
 			V a3 = reshape_to(c, a, 3, d3a, NULL), b3 = reshape_to(c, b, 3, d3b, NULL), p3 = nv(c, accdt, 3, dr), sm = nv(c, accdt, 2, dn), init = konst(c, accdt, 0, 0.0), rr;
 
-			E(c, "    %s = stablehlo.dot_general %s, %s, batching_dims = [0] x [0], contracting_dims = [2] x [1] : (%s, %s) -> %s\n", p3.n, a3.n, b3.n, TY(&a3), TY(&b3), TY(&p3));
+			E(c, "    %s = stablehlo.dot_general %s, %s, batching_dims = [0] x [0], contracting_dims = [2] x [1]%s : (%s, %s) -> %s\n", p3.n, a3.n, b3.n, PREC(c), TY(&a3), TY(&b3), TY(&p3));
 			E(c, "    %s = stablehlo.reduce(%s init: %s) applies stablehlo.add across dimensions = [0] : (%s, %s) -> %s\n", sm.n, p3.n, init.n, TY(&p3), TYS(accdt), TY(&sm));
 			for (int k = 0; k < na - 1; k++) od[k] = a.d[k];
 			od[na - 1] = N;
@@ -1116,7 +1126,7 @@ static V matmul_step(T *c, const sk_step *s, V a, V b)
 			snprintf(con, sizeof con, "contracting_dims = [%d] x [%d]", na - 1, nb > 2 ? nbat : 0);
 			r = nv(c, accdt, rn, rd);
 			{ int q = 0; if (nb > 2) for (int k = 0; k < nbat; k++) r.sy[q++] = a.sy[k]; for (int k = 0; k < na - 1 - (nb > 2 ? nbat : 0); k++) r.sy[q++] = a.sy[(nb > 2 ? nbat : 0) + k]; r.sy[q] = b.sy[nb - 1]; }
-			E(c, "    %s = stablehlo.dot_general %s, %s, %s%s : (%s, %s) -> %s\n", r.n, a.n, b.n, bs, con, TY(&a), TY(&b), TY(&r));
+			E(c, "    %s = stablehlo.dot_general %s, %s, %s%s%s : (%s, %s) -> %s\n", r.n, a.n, b.n, bs, con, PREC(c), TY(&a), TY(&b), TY(&r));
 		}
 	}
 	if (a1 || b1) {   /* remove the added dimensions */
@@ -1521,7 +1531,7 @@ static const char *bits_const(T *c, int dt, uint64_t bits)
 {
 	const char *n = sn(c);
 
-	if (is_float(dt)) E(c, "    %s = stablehlo.constant dense<0x%0*" PRIX64 "> : %s\n", n, (int)ir_dt_size(dt) * 2, bits, TYS(dt));
+	if (is_float(dt)) E(c, "    %s = stablehlo.constant dense<0x%0*" PRIX64 "> : %s\n", n, (int)hlo_dt_size(dt) * 2, bits, TYS(dt));
 	else E(c, "    %s = stablehlo.constant dense<%" PRId64 "> : %s\n", n, (int64_t)bits, TYS(dt));
 	return n;
 }
@@ -1933,7 +1943,7 @@ static V *getp(T *c, int32_t slot)
 		const sk_step *s = &c->p->steps[slot];
 
 		if (s->ndim < 0) { fail(c, "a value of unknown rank"); v->dt = SK_FLOAT32; snprintf(v->n, sizeof v->n, "%%bad"); return v; }
-		if (s->dtype < 0 || !hlo_element_type(s->dtype)) { fail(c, "a value of dtype %s", s->dtype < 0 ? "unknown" : ir_dt_name(s->dtype)); v->dt = SK_FLOAT32; snprintf(v->n, sizeof v->n, "%%bad"); return v; }
+		if (s->dtype < 0 || !hlo_element_type(s->dtype)) { fail(c, "a value of dtype %s", s->dtype < 0 ? "unknown" : hlo_dt_name(s->dtype)); v->dt = SK_FLOAT32; snprintf(v->n, sizeof v->n, "%%bad"); return v; }
 		v->dt = s->dtype; v->nd = s->ndim;
 		for (int i = 0; i < s->ndim; i++) { v->d[i] = s->dims[i] >= 0 ? s->dims[i] : -1; if (v->d[i] < 0) v->sy[i] = ++c->nsym; }
 		snprintf(v->n, sizeof v->n, "%%arg%u", g->narg);
@@ -2324,13 +2334,13 @@ bool hlo_step_supported(const sk_program *p, uint32_t i, char *why, size_t whyle
 #define NO(...) do { snprintf(why, whylen, __VA_ARGS__); return false; } while (0)
 	if (s->kind != SK_STEP_OP || s->op == SKOP_CONSTANT) {
 		if (s->dtype < 0) NO("a value whose dtype is not known yet");
-		if (!hlo_element_type(s->dtype)) NO("dtype %s has no StableHLO type here", ir_dt_name(s->dtype));
+		if (!hlo_element_type(s->dtype)) NO("dtype %s has no StableHLO type here", hlo_dt_name(s->dtype));
 		if (s->ndim < 0) NO("a value of unknown rank");
 		for (int a = 0; a < s->ndim; a++) if (s->dims[a] == 0) NO("a tensor with a zero-length dimension (the reference backend defines those)");
 		return true;
 	}
 	if (s->op == SKOP_EXTERNAL || s->op == SKOP_RESULT) NO("'%s' is an opaque external node: only the backend that names it can run it", s->name ? s->name : "external");
-	if (s->dtype >= 0 && !hlo_element_type(s->dtype)) NO("an operation of dtype %s has no StableHLO type here", ir_dt_name(s->dtype));
+	if (s->dtype >= 0 && !hlo_element_type(s->dtype)) NO("an operation of dtype %s has no StableHLO type here", hlo_dt_name(s->dtype));
 	if (s->dtype < 0 || s->ndim < 0) NO("an operation whose dtype or rank is not known at build time");
 	for (int a = 0; a < s->ndim; a++) if (s->dims[a] == 0) NO("a tensor with a zero-length dimension (the reference backend defines those)");
 	if (is_uint(s->dtype)) for (int a = 0; a < s->ndim; a++) if (s->dims[a] < 0) NO("an unsigned tensor with a dimension of unknown size (IREE cannot legalize the dimension queries of unsigned types)");
@@ -2339,7 +2349,7 @@ bool hlo_step_supported(const sk_program *p, uint32_t i, char *why, size_t whyle
 
 		if (o->op == SKOP_EXTERNAL) continue;
 		if (o->dtype >= 0 && is_uint(o->dtype)) for (int a = 0; a < o->ndim; a++) if (o->dims[a] < 0) NO("an unsigned tensor with a dimension of unknown size (IREE cannot legalize the dimension queries of unsigned types)");
-		if (o->dtype < 0 || !hlo_element_type(o->dtype)) NO("an operand of dtype %s", o->dtype < 0 ? "unknown (a weak scalar)" : ir_dt_name(o->dtype));
+		if (o->dtype < 0 || !hlo_element_type(o->dtype)) NO("an operand of dtype %s", o->dtype < 0 ? "unknown (a weak scalar)" : hlo_dt_name(o->dtype));
 		if (o->ndim < 0) NO("an operand of unknown rank");
 	}
 	if (s->op == SKOP_SLICE) for (uint32_t k = 0; k < s->niv / 4; k++) if (s->iv[4 * k + 2] < -1) NO("a slice with a negative step other than -1 (IREE miscompiles a strided slice that is reversed)");
@@ -2588,4 +2598,25 @@ void hlo_module_free(hlo_module *m)
 	for (uint32_t i = 0; i < m->nchk; i++) efree(m->chk_msg[i]);
 	if (m->chk_msg) efree(m->chk_msg);
 	memset(m, 0, sizeof *m);
+}
+
+void smart_str_append_printf(smart_str *s, const char *fmt, ...)
+{
+	char buf[1024];
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(buf, sizeof buf, fmt, ap);
+	va_end(ap);
+	if (n < (int)sizeof buf) { smart_str_appendl(s, buf, (size_t)n); return; }
+	{
+		char *big = malloc((size_t)n + 1);
+
+		va_start(ap, fmt);
+		vsnprintf(big, (size_t)n + 1, fmt, ap);
+		va_end(ap);
+		smart_str_appendl(s, big, (size_t)n);
+		free(big);
+	}
 }
