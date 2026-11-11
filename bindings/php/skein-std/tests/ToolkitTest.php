@@ -147,6 +147,7 @@ function toolkit_resumable(string $backend, int $from, int $steps, ?string $resu
     $d = Skein\nn\linear($h, $p['w2'], $p['b2']) - $y;
     $opt = new AdamW(1e-2, weightDecay: 1e-2);
     $opt->clipNorm = 0.5;
+    if ($resume) $opt->context = $c->context();   /* (the policy the checkpoint recorded, pinned) */
     $st ??= $opt->state($vals);
     $s = Schedule::warmupCosine(1e-2, 3, 12, 0.1);
     $g = $opt->graph(Skein\mean($d * $d), $p)->withBackend($backend);
@@ -157,18 +158,20 @@ function toolkit_resumable(string $backend, int $from, int $steps, ?string $resu
         $l[] = $opt->step($g, $vals, $st, $k + 1, $data + $rng->inputs());
         $rng->advance();
     }
-    if ($save) Skein\train\Checkpoint::save($save, $from + $steps, $vals, $st, $rng, $opt);
-    return [$l, array_map(fn($t) => flat($t), $vals + $st)];
+    if ($save) Skein\train\Checkpoint::save($save, $from + $steps, $vals, $st, $rng, $opt, graph: $g);
+    return [$l, array_map(fn($t) => flat($t), $vals + $st), end($g->stats()['plans'])['policy']];
 }
 
-t('toolkit: checkpoint save and resume (parameters, AdamW moments, step, Rng offset: safetensors with metadata): 12 steps == 6 + save + load + 6, bit for bit on the reference; on pjrt when loaded, within 1e-9 of the reference', function () {
+t('toolkit: checkpoint save and resume (parameters, AdamW moments, step, Rng offset, the training graph\'s resolved policy, pinned on resume: safetensors with metadata): 12 steps == 6 + save + load + 6, bit for bit on the reference; on pjrt when loaded, within 1e-9 of the reference', function () {
     $f = sys_get_temp_dir() . '/skein-ckpt-' . getmypid() . '.safetensors';
     foreach (array_unique(['reference', ...(empty(Skein\backends()['pjrt']) ? [] : ['pjrt'])]) as $b) {
         [$l, $all] = toolkit_resumable($b, 0, 12);
         [$l1] = toolkit_resumable($b, 0, 6, null, $f);
         $c = Skein\train\Checkpoint::load($f);
         check($c->step === 6 && $c->metadata['optimizer'] === AdamW::class && json_decode($c->metadata['optimizer.config'], true)['clip_norm'] === 0.5 && $c->rng()->seed === 1234 && $c->rng()->offset === 7 + 6 * Skein\random_blocks([16, 8]), "$b metadata");
-        [$l2, $all2] = toolkit_resumable($b, 0, 6, $f);
+        $recorded = json_decode(Skein\train\Checkpoint::load($f)->metadata['policy'], true);
+        [$l2, $all2, $resumedPolicy] = toolkit_resumable($b, 0, 6, $f);
+        check($resumedPolicy === $recorded, "$b: resumed under the recorded policy " . json_encode($recorded));
         @unlink($f);
         if ($b === 'reference') {
             check([...$l1, ...$l2] === $l && $all2 === $all, 'reference: identical');

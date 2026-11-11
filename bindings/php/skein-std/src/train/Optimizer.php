@@ -16,6 +16,14 @@ use function Skein\{cast, grad, sum, sqrt, minimum};
  */
 abstract class Optimizer
 {
+    /** the context of the graphs graph(), gradients() and apply() make (Graph::withContext(): priority, matmul precision, ...); null: the default */
+    public ?\Skein\Context $context = null;
+
+    private function underContext(Graph $g): Graph
+    {
+        return $this->context ? $g->withContext($this->context) : $g;
+    }
+
     /** global-norm gradient clipping (null: none); the value is an input too ("<prefix>.max_norm") */
     public ?float $clipNorm = null;
 
@@ -107,7 +115,7 @@ abstract class Optimizer
      */
     public function graph(Expression $loss, array $params): Graph
     {
-        return new Graph(['loss' => $loss] + $this->updates($params, grad($loss, $params)));
+        return $this->underContext(new Graph(['loss' => $loss] + $this->updates($params, grad($loss, $params))));
     }
 
     /**
@@ -118,7 +126,7 @@ abstract class Optimizer
     {
         $out = ['loss' => $loss];
         foreach (grad($loss, $params) as $name => $g) $out["grad.$name"] = new Input("grad.$name", $g->dtype, $g->shape->toArray()) + $g;
-        return new Graph($out);
+        return $this->underContext(new Graph($out));
     }
 
     /** Gradient accumulation, the second graph: the update from the accumulated gradients divided by their count ("<prefix>.accumulated") */
@@ -127,7 +135,7 @@ abstract class Optimizer
         $n = $this->h('accumulated');
         $grads = [];
         foreach ($params as $name => $p) $grads[$name] = new Input("grad.$name", $p->dtype, $p->shape->toArray()) / cast($n, $p->dtype);
-        return new Graph($this->updates($params, $grads));
+        return $this->underContext(new Graph($this->updates($params, $grads)));
     }
 
     /** zeros for the state of the parameters' values */

@@ -16,8 +16,9 @@ use Buffers\{Buffer, DType, Tensor};
 })();
 require __DIR__ . '/../vendor/autoload.php';
 
-/* the tests compare exact meanings (the reference, PyTorch in Float32/Float64, finite differences): Float32 products at 'highest', not the default */
-Skein\set_matmul_precision('highest');
+/* the tests compare exact meanings (the reference, PyTorch in Float32/Float64, finite differences): the priority 'accurate' (Float32 products at
+ * 'highest', no fused kernels, deterministic), not the default; a test that measures another setting says so */
+Skein\Context::setDefault(new Skein\Context(priority: 'accurate'));
 
 $GLOBALS['__t'] = ['pass' => 0, 'fail' => 0];
 

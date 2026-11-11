@@ -39,11 +39,12 @@ function copy_into(\Buffers\Tensor $dst, \Buffers\Tensor $src): void
  *
  * @param DType $dtype the compute dtype: weights of other dtypes are cast (and the cast folded away by the backend where it can). A GGUF model keeps its key/value caches in
  *        Float16 whatever the compute dtype (llama.cpp's definition: Float32 activations, the default, and Float16 caches)
- * @param string $numerics a GGUF model's products: "exact" (the activation as it is) or "llama.cpp" (quantised to Q8_1 as llama.cpp's integer products
- *        do: CausalLM::__construct). Safetensors models: "exact" only
+ * @param string $numerics a GGUF model's products: "auto" (the default: by the context's priority and the device, CausalLM::resolvedNumerics()),
+ *        "exact" (the activation as it is) or "llama.cpp" (quantised to Q8_1 as llama.cpp's integer products do: CausalLM::__construct). Safetensors
+ *        models: "exact" ("auto" is exact there)
  * @param ?Weights $weights a model directory's weights read through another Weights (Skein\train\Parameters: the parameters as inputs, for training)
  */
-function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'exact', ?Weights $weights = null): CausalLM
+function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'auto', ?Weights $weights = null): CausalLM
 {
     if (is_file($dir) && str_ends_with(strtolower($dir), '.gguf')) {   /* a GGUF file: its tensors under the Hugging Face names, its metadata as the configuration */
         $weights = new \Skein\gguf\Weights($dir);
@@ -55,7 +56,8 @@ function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'ex
         $m->cacheLayout = 'positions';   // llama.cpp's layout of the caches (ggml fuses the rope with the cache write)
         return $m;
     }
-    if ($numerics !== 'exact') throw new \ValueError("numerics '$numerics' is for GGUF files; a model directory is 'exact'");
+    if ($numerics !== 'exact' && $numerics !== 'auto') throw new \ValueError("numerics '$numerics' is for GGUF files; a model directory is 'exact'");
+    $numerics = 'exact';
     $config = config($dir);
     $weights ??= new Weights($dir);
     $type = $config['model_type'] ?? '';

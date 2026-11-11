@@ -47,6 +47,9 @@ if (is_file("$out/checkpoint.safetensors")) {
     $c = Checkpoint::load("$out/checkpoint.safetensors");
     [$values, $state, $start] = [$c->values, $c->state, $c->step];
     $prefetch->restore($c->loader());
+    if ($pin = $c->context()) {   /* the settings the run had (priority, matmul precision ...), pinned */
+        [$trainGraph, $valGraph] = [$trainGraph->withContext($pin), $valGraph->withContext($pin)];
+    }
     echo "resumed at step $start\n";
 }
 $dev = new Skein\pjrt\Device('pjrt-cuda:0');
@@ -67,10 +70,10 @@ for ($s = $start; $s < min($steps, $stop); $s++) {
         $v = Skein\train\evaluate($valGraph, $valLoader, $values);
         $log->log($s + 1, ['val_loss' => $v['loss'], 'val_perplexity' => $v['perplexity']]);
         printf("step %d: loss %.4f, validation loss %.4f, perplexity %.2f\n", $s + 1, $loss, $v['loss'], $v['perplexity']);
-        Checkpoint::save("$out/checkpoint.safetensors", $s + 1, $values, $state, null, $opt, loader: $prefetch->state());
+        Checkpoint::save("$out/checkpoint.safetensors", $s + 1, $values, $state, null, $opt, loader: $prefetch->state(), graph: $trainGraph);
     }
 }
-if ($s < $steps) { Checkpoint::save("$out/checkpoint.safetensors", $s, $values, $state, null, $opt, loader: $prefetch->state()); exit("stopped at step $s: run again to resume\n"); }
+if ($s < $steps) { Checkpoint::save("$out/checkpoint.safetensors", $s, $values, $state, null, $opt, loader: $prefetch->state(), graph: $trainGraph); exit("stopped at step $s: run again to resume\n"); }
 
 /* the adapters merged into the base weights, as GGUF (Q8_0) for llama.cpp; PEFT's adapter file too */
 $host = array_map(fn($t) => $t->to(Buffers\CpuDevice::get()), $values);

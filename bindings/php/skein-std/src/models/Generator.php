@@ -40,9 +40,25 @@ final class Generator
     private ?Tensor $tokensC = null;
     private ?Tensor $embedsC = null;
 
-    public function __construct(public readonly CausalLM $model, public readonly int $maxLen = 2048, array $options = [])
+    public readonly CausalLM $model;
+
+    private function underContext(Graph $g): Graph
+    {
+        return $this->context ? $g->withContext($this->context) : $g;
+    }
+
+    /**
+     * @param ?\Skein\Context $context the context of its graphs (Graph::withContext(): priority, matmul precision, ...); a GGUF model's numerics
+     *        "auto" resolve with its priority for this generator's device (CausalLM::resolvedNumerics())
+     */
+    public function __construct(CausalLM $model, public readonly int $maxLen = 2048, array $options = [], public readonly ?\Skein\Context $context = null)
     {
         $backend = $options['backend'] ?? (isset(\Skein\backends()['onnxruntime']) ? 'onnxruntime' : 'reference');
+        if ($model->numerics === 'auto') {
+            $dev = $backend === 'ggml' ? ($options['device'] ?? (\Skein\backends()['ggml'][0] ?? null)) : $backend;
+            $model = $model->withNumerics($model->resolvedNumerics($dev, $context?->toArray()['priority'] ?? null));
+        }
+        $this->model = $model;
         $this->embedInGraph = $options['embedInGraph'] ?? true;
         $this->graphMode = (bool)($options['cuda_graph'] ?? false);
         $providers = $options['providers'] ?? ['cpu'];
@@ -75,7 +91,7 @@ final class Generator
             $step = $model->step($maxLen, $this->embedInGraph, $this->sampleK);
             // cuda_graph: the onnxruntime stages replay CUDA graphs (the placement keeps their inputs and outputs at fixed device addresses)
             $placed = array_diff_key($opts, ['cuda_graph' => 1]) + ($this->graphMode ? ['stage_options' => ['onnxruntime' => ['cuda_graph' => true]]] : []);
-            $this->graph = $step->withBackend($options['backend'] ?? 'auto', $placed);
+            $this->graph = $this->underContext($step->withBackend($options['backend'] ?? 'auto', $placed));
             $this->state = $model->newState($maxLen);   // the plan for the tensors the runs will take
             $planInputs = ['position' => self::scalar(0)] + $this->state + ($this->embedInGraph ? ['token' => self::scalar(0)] : []);
             $plan = $this->graph->placement($planInputs);
@@ -86,10 +102,10 @@ final class Generator
             $one = count($plan['stages']) === 1 ? $at($plan['stages'][0]) : null;
             $this->device = $one;   // the small inputs and outputs: on the device of a one-stage plan, else in host memory
             if ($this->graphMode && $one !== null) {
-                $this->graph = $step->withBackend($options['backend'] ?? 'auto', $opts);
+                $this->graph = $this->underContext($step->withBackend($options['backend'] ?? 'auto', $opts));
             }   // several stages: the onnxruntime stages replay graphs (stage_options above); the states alternate between two sets below all the same
         } else {
-            $this->graph = $model->step($maxLen, $this->embedInGraph, $this->sampleK)->withBackend($backend, $backend === 'reference' ? [] : $opts);
+            $this->graph = $this->underContext($model->step($maxLen, $this->embedInGraph, $this->sampleK)->withBackend($backend, $backend === 'reference' ? [] : $opts));
         }
         $this->state ??= $model->newState($maxLen);
         foreach ($this->state as $k => $t) {
@@ -114,7 +130,7 @@ final class Generator
         $chunk = (int)($options['prefillChunk'] ?? 0);
         if ($chunk > 1 && ($pg = $model->prefill($maxLen, $chunk, $this->embedInGraph)) !== null) {
             $this->chunk = $chunk;
-            $this->prefillGraph = $pg->withBackend($backend, $backend === 'reference' ? [] : $opts);
+            $this->prefillGraph = $this->underContext($pg->withBackend($backend, $backend === 'reference' ? [] : $opts));
             $this->tokensC = $dev(self::scalar(0, $chunk));
             if (!$this->embedInGraph) {
                 $this->embedsC = $dev((new Buffer($chunk * $model->hiddenSize() * $model->dtype->byteSize()))->view($model->dtype, [1, $chunk, $model->hiddenSize()]));
@@ -167,7 +183,7 @@ final class Generator
         }
         $this->mtpK = $k;
         $this->embedInGraph = true;
-        $this->graph = $this->model->speculative($this->maxLen, $k)->withBackend($backend, $backend === 'reference' ? [] : $opts);
+        $this->graph = $this->underContext($this->model->speculative($this->maxLen, $k)->withBackend($backend, $backend === 'reference' ? [] : $opts));
         $spec = $this->model->speculativeStateSpec($this->maxLen);
         $dev = fn(Tensor $t) => $this->device ? $t->to($this->device) : $t;
         $this->state = array_map($dev, $this->model->newState($this->maxLen, $spec));
