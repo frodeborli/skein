@@ -187,6 +187,15 @@ void gt_deleter(DLManagedTensorVersioned *m)
 bool contiguous(const DLTensor &t);
 /* the same memory: the same buffer and address (a device buffer's addresses are offsets from a base that every buffer of ggml-vulkan shares,
  * 0x1000: two tensors of two buffers can have the same address) */
+/* a result into a tensor of its own: a device copy when the two have one layout, else (the same bytes in another shape: a reshaped result) through the host */
+void copy_any_layout(ggml_tensor *src, ggml_tensor *dst)
+{
+	if (src->type == dst->type && ggml_are_same_shape(src, dst) && ggml_are_same_stride(src, dst)) { ggml_backend_tensor_copy(src, dst); return; }
+	std::vector<uint8_t> b(ggml_nbytes(src));
+	ggml_backend_tensor_get(src, b.data(), 0, b.size());
+	ggml_backend_tensor_set(dst, b.data(), 0, std::min(b.size(), ggml_nbytes(dst)));
+}
+
 bool same_memory(const ggml_tensor *a, const ggml_tensor *b)
 {
 	const ggml_tensor *ra = a && a->view_src ? a->view_src : a, *rb = b && b->view_src ? b->view_src : b;
@@ -639,8 +648,8 @@ bool Tr::step(uint32_t i)
 
 	if (s.kind == SK_STEP_INPUT) {
 		if (!ne_of(s, ne)) return false;
-		ggml_type t = gtype(s.dtype);
-		if (t == GGML_TYPE_COUNT || (!is_floatish(s.dtype) && s.dtype != SK_INT64 && s.dtype != SK_INT32)) return no("an input of dtype %d", s.dtype);
+		ggml_type t = s.dtype == SK_FLOAT64 && s.ndim == 0 ? GGML_TYPE_F32 : gtype(s.dtype);   /* (a Float64 scalar input, AdamW's hyperparameters: held as Float32) */
+		if (t == GGML_TYPE_COUNT || (!is_floatish(s.dtype) && s.dtype != SK_INT64 && s.dtype != SK_INT32 && !(s.dtype == SK_FLOAT64 && s.ndim == 0))) return no("an input of dtype %d", s.dtype);
 		/* a cache that attention_kv keeps by positions ([1, MAX, Hk, D]): a leaf of rows [D * Hk, MAX], the shape set_rows writes into, as llama.cpp's cache
 		 * is (with a reshape in between, ggml-vulkan's fused rope + set_rows sees the cache as a source of its own and does not fuse); the same bytes */
 		bool rows2d = false;
@@ -652,7 +661,7 @@ bool Tr::step(uint32_t i)
 		ggml_set_input(leaf);
 		InSpec is; is.step = (int32_t)i; is.index = s.index; is.leaf = leaf; is.dt = s.dtype;
 		pl->ins.push_back(is);
-		v[i] = { rows2d ? ggml_reshape_4d(g, leaf, ne[0], ne[1], ne[2], ne[3]) : leaf, s.dtype == SK_INT64 ? SK_INT32 : s.dtype };
+		v[i] = { rows2d ? ggml_reshape_4d(g, leaf, ne[0], ne[1], ne[2], ne[3]) : leaf, s.dtype == SK_INT64 ? SK_INT32 : s.dtype == SK_FLOAT64 ? SK_FLOAT32 : s.dtype };
 		return true;
 	}
 	if (s.kind == SK_STEP_PARAM) {
@@ -1985,7 +1994,11 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		}
 		if (t->dl_tensor.device.device_type != kDLCPU || !contiguous(t->dl_tensor)) return fail(SK_E_UNSUPPORTED, "ggml: an input in memory it cannot read (a contiguous host or ggml tensor)");
 		const uint8_t *src = (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset;
-		if (is.dt == SK_INT64) {   /* Int64 as Int32 (positions, token ids) */
+		if (is.dt == SK_FLOAT64) {   /* a Float64 scalar as Float32 */
+			double d; float f;
+			memcpy(&d, src, 8); f = (float)d;
+			ggml_backend_tensor_set(leaf, &f, 0, 4);
+		} else if (is.dt == SK_INT64) {   /* Int64 as Int32 (positions, token ids) */
 			int64_t n = numel(t->dl_tensor);
 			std::vector<int32_t> b((size_t)n);
 			for (int64_t k = 0; k < n; k++) { int64_t x; memcpy(&x, src + 8 * k, 8); b[k] = (int32_t)x; }
@@ -2031,10 +2044,13 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		restore.push_back({ o.t, { o.t->data, o.t->buffer } });
 		o.t->data = dg->t->data; o.t->buffer = dg->buf;
 	}
-	/* views of a leaf bound to other memory this run (a cache written in place): ggml set their address at the first allocation and keeps it */
-	if (!restore.empty()) {
+	/* views of a leaf bound to other memory this run (a cache written in place): ggml set their address at the first allocation and keeps it; and
+	 * views of a leaf bound last run but not this one (round 24: a ggml tensor as the input once, a host tensor the next time: the views still read
+	 * the old memory) */
+	if (!restore.empty() || !pl->last_bound.empty()) {
 		std::set<ggml_tensor *> bound;
 		for (auto &r : restore) bound.insert(r.first);
+		for (ggml_tensor *t : pl->last_bound) bound.insert(t);
 		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {
 			ggml_tensor *t = ggml_graph_node(pl->gf, k);
 			if (t->view_src && bound.count(t->view_src)) { t->data = (char *)t->view_src->data + t->view_offs; t->buffer = t->view_src->buffer; }
@@ -2098,7 +2114,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		DLManagedTensorVersioned *dst = outputs[k];
 		GT *dg = gt_of(dst);
 		if (dg && dg->dev == pl->dev && ggml_nbytes(dg->t) == ggml_nbytes(o.t)) {
-			if (!same_memory(dg->t, o.t)) ggml_backend_tensor_copy(o.t, dg->t);
+			if (!same_memory(dg->t, o.t)) copy_any_layout(o.t, dg->t);
 			dg->layout = o.layout;
 			continue;
 		}
@@ -2116,7 +2132,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		if (dst) { st = fail(SK_E_UNSUPPORTED, "ggml: a destination in memory it cannot write"); break; }
 		GT *n = gt_new(pl->dev, s.dtype, s.ndim, s.dims);
 		if (!n) { st = fail(SK_E_DEVICE, "ggml: no memory for a result"); break; }
-		ggml_backend_tensor_copy(o.t, n->t);
+		copy_any_layout(o.t, n->t);
 		n->layout = o.layout;
 		outputs[k] = &n->m;
 	}
