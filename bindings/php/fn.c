@@ -853,9 +853,15 @@ ZEND_FUNCTION(Skein_softmax)
 ZEND_FUNCTION(Skein_cross_entropy)
 {
 	zval *zs[2];
+	zend_string *red = NULL;
+	zend_long ig = 0;
+	bool ig_null = true;
 
-	ZEND_PARSE_PARAMETERS_START(2, 2) Z_PARAM_ZVAL(zs[0]) Z_PARAM_ZVAL(zs[1]) ZEND_PARSE_PARAMETERS_END();
-	named(return_value, PS_OP_CrossEntropy, zs, 2, NULL, 0, 1);
+	ZEND_PARSE_PARAMETERS_START(2, 4) Z_PARAM_ZVAL(zs[0]) Z_PARAM_ZVAL(zs[1]) Z_PARAM_OPTIONAL Z_PARAM_STR(red) Z_PARAM_LONG_OR_NULL(ig, ig_null) ZEND_PARSE_PARAMETERS_END();
+	int64_t r = !red || zend_string_equals_literal(red, "mean") ? 0 : zend_string_equals_literal(red, "sum") ? 1 : zend_string_equals_literal(red, "none") ? 2 : -1;
+	if (r < 0) { zend_argument_value_error(3, "must be 'mean', 'sum' or 'none'"); RETURN_THROWS(); }
+	sk_attr at[2] = { a_int("reduction", r), a_int("ignore_index", ig_null ? SK_NO_IGNORE_INDEX : ig) };
+	named(return_value, PS_OP_CrossEntropy, zs, 2, at, 2, 1);
 }
 
 ZEND_FUNCTION(Skein_silu)

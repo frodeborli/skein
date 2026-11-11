@@ -75,7 +75,7 @@ typedef enum sk_program_op {
 	SKOP_ATTENTION, SKOP_ATTENTION_KV, SKOP_GATED_DELTA_RULE, SKOP_CAUSAL_CONV1D, SKOP_MATMUL_NBITS,
 	SKOP_ATTENTION_GRAD,                  /* the gradients of attention (what grad() writes for it): a backend's backward kernel, else its decomposition */
 	SKOP_RMS_NORM_GRAD, SKOP_SOFTMAX_GRAD, SKOP_SILU_GRAD, SKOP_ROPE_GRAD,   /* likewise: the gradients of these named operations, dy first */
-	SKOP_CROSS_ENTROPY, SKOP_CROSS_ENTROPY_GRAD,   /* the mean cross-entropy of logits [N, V] against class indices [N], and its gradient */
+	SKOP_CROSS_ENTROPY, SKOP_CROSS_ENTROPY_GRAD,   /* the cross-entropy of logits [..., V] against class indices [...] (attributes reduction, ignore_index), and its gradient */
 	SKOP_ADAMW,                           /* one AdamW update of a parameter: (p, g, m, v, t) -> (p, m, v) */
 	SKOP_COUNT
 } sk_program_op;

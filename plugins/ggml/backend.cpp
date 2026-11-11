@@ -1230,6 +1230,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		const sk_step &l = p->steps[s.operands[s.op == SKOP_CROSS_ENTROPY ? 0 : 1]];
 		if (l.dtype != SK_FLOAT32 || l.ndim != 2 || l.dims[0] < 1 || l.dims[1] < 1) NOC("%s: Float32 logits [N, V]", s.op_name);
 		if (l.dims[1] >= (1 << 24)) NOC("%s: a vocabulary over 2^24 (the labels are made with Float32 indices)", s.op_name);
+		if (attr_i(s, "reduction", 0) != 0 || attr_i(s, "ignore_index", SK_NO_IGNORE_INDEX) != SK_NO_IGNORE_INDEX) NOC("%s: ggml's kernel takes the mean without ignore_index", s.op_name);
 		return true;
 	}
 	case SKOP_ADAMW:   /* ggml's OPT_STEP_ADAMW on copies of p, m, v */

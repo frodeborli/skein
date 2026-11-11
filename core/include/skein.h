@@ -261,6 +261,9 @@ typedef struct sk_value {
 	} u;
 } sk_value;
 
+/* cross_entropy()'s ignore_index when no target is ignored (its default) */
+#define SK_NO_IGNORE_INDEX INT64_MIN
+
 /* An attribute: the non-tensor arguments of an operation, typed. */
 typedef enum sk_attr_kind {
 	SK_ATTR_INT, SK_ATTR_FLOAT, SK_ATTR_BOOL, SK_ATTR_STRING, SK_ATTR_DTYPE,

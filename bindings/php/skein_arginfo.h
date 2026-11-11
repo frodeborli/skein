@@ -190,6 +190,8 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_cross_entropy, 0, 2, Skein\\Expression, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, logits, Buffers\\Tensor|Skein\\Expression, 0, NULL)
 	ZEND_ARG_OBJ_TYPE_MASK(0, targets, Buffers\\Tensor|Skein\\Expression, 0, NULL)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, reduction, IS_STRING, 0, "\'mean\'")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, ignoreIndex, IS_LONG, 1, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_silu, 0, 1, Skein\\Expression, 0)

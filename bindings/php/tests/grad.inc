@@ -101,6 +101,8 @@ function gfd_backend_cases(): array
         'norms, activations' => [['a' => $x([3, 8]), 'w' => $x([8])], fn($i) => [rms_norm($i['a'], $i['w']), layer_norm($i['a'], $i['w'], $i['w']), softmax($i['a']), silu($i['a']), gelu($i['a'])]],
         'rope' => [['a' => $x([1, 2, 3, 64])], fn($i) => rope($i['a'], gfd_ints([3], [0, 5, 40]), 10000.0)],
         'cross_entropy (the named operation)' => [['a' => $x([5, 11], 3)], fn($i) => Skein\cross_entropy($i['a'], gfd_ints([5], [0, 10, 3, 3, 7]))],
+        'cross_entropy [B, T, V], ignore_index, none' => [['a' => $x([2, 3, 11], 3)], fn($i) => [Skein\cross_entropy($i['a'], gfd_ints([2, 3], [0, -100, 10, 3, 3, -100]), 'mean', -100),
+            Skein\cross_entropy($i['a'], gfd_ints([2, 3], [0, 1, 10, 3, 3, 2]), 'none')]],
         'adamw' => [['p' => $x([6]), 'g' => $x([6]), 'm' => $x([6], 0.1), 'v' => $x([6], 0.1, 0.2)], fn($i) => Skein\adamw($i['p'], $i['g'], $i['m'], $i['v'], Skein\cast(gfd_ints([], [3]), DType::Float32)->compute(), 0.1, 0.9, 0.99, 1e-3, 0.05)],
         'attention' => [['q' => $x([1, 4, 3, 16]), 'k' => $x([1, 2, 5, 16]), 'v' => $x([1, 2, 5, 16])], fn($i) => attention($i['q'], $i['k'], $i['v'], less(reshape(Skein\arange(0, 5), [1, 5]), reshape(Skein\arange(0, 3), [3, 1]) + 3))],
         'attention_kv (a dynamic position)' => [['q' => $x([1, 3, 64]), 'k' => $x([1, 3, 32]), 'v' => $x([1, 3, 32]), 'kc' => $x([1, 2, 9, 16]), 'vc' => $x([1, 2, 9, 16]), 'p' => $pos],

@@ -48,8 +48,8 @@ const NOp &nop(int op)
 		{ "softmax_grad", 2, 2, 1, { { "axis", SK_ATTR_INT, -1, false } } },
 		{ "silu_grad", 2, 2, 1, {} },
 		{ "rope_grad", 3, 4, 1, { { "theta", SK_ATTR_FLOAT, 0, true }, { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false }, { "attn_factor", SK_ATTR_FLOAT, 1.0, false } } },
-		{ "cross_entropy", 2, 2, 1, {} },
-		{ "cross_entropy_grad", 3, 3, 1, {} },
+		{ "cross_entropy", 2, 2, 1, { { "reduction", SK_ATTR_INT, 0, false }, { "ignore_index", SK_ATTR_INT, (double)SK_NO_IGNORE_INDEX, false } } },   /* reduction: 0 mean, 1 sum, 2 none */
+		{ "cross_entropy_grad", 3, 3, 1, { { "reduction", SK_ATTR_INT, 0, false }, { "ignore_index", SK_ATTR_INT, (double)SK_NO_IGNORE_INDEX, false } } },
 		{ "adamw", 5, 5, 3, { { "lr", SK_ATTR_FLOAT, 1e-3, false }, { "beta1", SK_ATTR_FLOAT, 0.9, false }, { "beta2", SK_ATTR_FLOAT, 0.999, false }, { "eps", SK_ATTR_FLOAT, 1e-8, false }, { "weight_decay", SK_ATTR_FLOAT, 1e-2, false } } },
 	};
 	return t[op - SKOP_FIRST_NAMED];
@@ -203,8 +203,15 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 	}
 	case SKOP_RMS_NORM_GRAD: outs.push_back(in[1]->t); outs.push_back(in[2]->t); return true;   /* dy, x, w: dx, dw */
 	case SKOP_SOFTMAX_GRAD: case SKOP_SILU_GRAD: case SKOP_ROPE_GRAD: outs.push_back(in[1]->t); return true;   /* dy, x, ...: dx */
-	case SKOP_CROSS_ENTROPY: {   /* logits [N, V], targets [N]: the mean of -log_softmax(logits)[target] (Float32, Float64 for Float64) */
-		if (!rank(d, in[0], 2, "logits") || !rank(d, in[1], 1, "targets")) return false;
+	case SKOP_CROSS_ENTROPY: {   /* logits [..., V], targets [...]: -log_softmax(logits)[target], its mean, sum or every one (Float32, Float64 for Float64) */
+		int64_t red = attr_i(at, "reduction");
+		if (red < 0 || red > 2) { fail(SK_E_VALUE, "cross_entropy(): the reduction is 0 (mean), 1 (sum) or 2 (none), not %" PRId64, red); return false; }
+		if (x->t.ndim == 0) { fail(SK_E_SHAPE, "cross_entropy(): the logits need an axis of classes"); return false; }
+		if (x->t.ndim > 0 && in[1]->t.ndim >= 0) {
+			bool ok = in[1]->t.ndim == x->t.ndim - 1;
+			for (int a = 0; ok && a < in[1]->t.ndim; a++) ok = x->t.dims[a] < 0 || in[1]->t.dims[a] < 0 || x->t.dims[a] == in[1]->t.dims[a];
+			if (!ok) { fail(SK_E_SHAPE, "cross_entropy(): the targets have the shape of the logits without their last axis (the classes)"); return false; }
+		}
 		if (in[1]->t.dtype >= 0 && !is_int(in[1]->t.dtype)) { fail(SK_E_TYPE, "cross_entropy(): the targets must be integers"); return false; }
 		Type t = x->t;
 		t.ndim = 0;
@@ -212,6 +219,7 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		outs.push_back(t);
 		return true;
 	}
+		if (red == 2) t = in[1]->t;
 	case SKOP_CROSS_ENTROPY_GRAD: outs.push_back(in[1]->t); return true;   /* dy, logits, targets: dlogits */
 	case SKOP_ADAMW: outs.push_back(in[0]->t); outs.push_back(in[2]->t); outs.push_back(in[3]->t); return true;   /* p, g, m, v, t: p, m, v */
 	case SKOP_ATTENTION_GRAD: {   /* q, k, v, dy (the gradient of attention's result), mask: dq, dk, dv */
@@ -599,16 +607,35 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		for (uint32_t k = 0; k < nw; k++) r.push_back(Ref(g[k]));
 		return r;
 	}
-	case SKOP_CROSS_ENTROPY: {   /* -sum(where(one_hot(targets), log_softmax(logits), 0)) / N: no index arithmetic (N * V can exceed what Float32 indices hold) */
+	case SKOP_CROSS_ENTROPY: {   /* -sum(log_softmax(logits) * one_hot(targets), classes): no index arithmetic (N * V can exceed what Float32 indices hold) */
 		Ref l = o[0];
-		int in = dtype(l), c = in == SK_FLOAT64 ? SK_FLOAT64 : SK_FLOAT32;
+		int in = dtype(l), c = in == SK_FLOAT64 ? SK_FLOAT64 : SK_FLOAT32, r = ndim(l);
+		int64_t red = attr_i(at, "reduction"), ig = attr_i(at, "ignore_index");
 		if (in != c) l = b.cast(l, c);
-		Items d = b.dims(l);
-		Ref s = b.sub(l, b.max1(l, 1, true));
-		Ref ls = b.sub(s, b.un("log", Ref(b.sum1(b.ex(s), 1, true))));
-		Ref hot = b.equal(b.iota(2, 1, d[1]), b.reshape(b.cast(o[1], SK_INT64), { d[0], Item(1) }));
-		Ref picked = b.mul(ls, b.cast(hot, c));   /* (log_softmax is finite: ls * 1 is ls, ls * 0 is 0) */
-		return { b.div(b.un("neg", b.sum(picked, { 0, 1 }, false)), b.cast(d[0].opd(), c)) };
+		Items d = b.dims(l), lead(d.begin(), d.end() - 1), col = lead;
+		col.push_back(Item(1));
+		Ref t = b.cast(o[1], SK_INT64);
+		Ref s = b.sub(l, b.max1(l, r - 1, true));
+		Ref ls = b.sub(s, b.un("log", Ref(b.sum1(b.ex(s), r - 1, true))));
+		Ref hot = b.equal(b.iota(r, r - 1, d[r - 1]), b.reshape(t, col));
+		Ref loss = b.neg(b.sum1(b.mul(ls, b.cast(hot, c)), r - 1, false));   /* (log_softmax is finite: ls * 1 is ls, ls * 0 is 0) */
+		Ref keep;   /* the targets that count (ignore_index: as PyTorch's, a loss of 0 and out of the mean's count) */
+		if (ig != SK_NO_IGNORE_INDEX) {
+			keep = b.sub(1.0, b.cast(b.equal(t, ig), c));
+			loss = b.mul(loss, keep);
+		}
+		if (red == 2 || r == 1) {
+			if (red != 0 || !keep.p) return { loss };
+			return { b.div(loss, keep) };   /* (one target: its loss, or NaN when ignored, as PyTorch's 0 / 0) */
+		}
+		std::vector<int64_t> ax;
+		for (int a = 0; a < r - 1; a++) ax.push_back(a);
+		Ref total = b.sum(loss, ax, false);
+		if (red == 1) return { total };
+		if (keep.p) return { b.div(total, b.sum(keep, ax, false)) };
+		Ref n = b.cast(lead[0].opd(), c);
+		for (size_t a = 1; a < lead.size(); a++) n = b.mul(n, b.cast(lead[a].opd(), c));
+		return { b.div(total, n) };
 	}
 	case SKOP_ADAMW: {   /* torch.optim.AdamW: p (1 - lr wd) - lr (m' / (1 - b1^t)) / (sqrt(v' / (1 - b2^t)) + eps), m' = b1 m + (1 - b1) g, v' = b2 v + (1 - b2) g^2 */
 		const Ref &p = o[0], &g = o[1], &m = o[2], &v = o[3];
