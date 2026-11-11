@@ -1048,11 +1048,17 @@ bool Tr::step(uint32_t i)
 			pw[2 * (nd - 1 - a)] = (int)s.iv[2 * a]; pw[2 * (nd - 1 - a) + 1] = (int)s.iv[2 * a + 1];
 		}
 		ggml_tensor *x = f32(cont(O(0).t));
-		r = ggml_pad_ext(g, x, pw[0], pw[1], pw[2], pw[3], pw[4], pw[5], pw[6], pw[7]);
+		/* (ggml-metal pads only at the end: there, all of it at the end, then rolled forward by the leading widths) */
+		auto pad = [&](ggml_tensor *t) {
+			if (ggml_tensor *q = runs(ggml_pad_ext(g, t, pw[0], pw[1], pw[2], pw[3], pw[4], pw[5], pw[6], pw[7]))) return q;
+			ggml_tensor *q = ggml_pad_ext(g, t, 0, pw[0] + pw[1], 0, pw[2] + pw[3], 0, pw[4] + pw[5], 0, pw[6] + pw[7]);
+			return pw[0] || pw[2] || pw[4] || pw[6] ? ggml_roll(g, q, pw[0], pw[2], pw[4], pw[6]) : q;
+		};
+		r = pad(x);
 		double c = is_floatish(dt) ? s.fv : (double)s.iv[2 * nd];
 		if (c != 0) {
 			int64_t xne[4] = { x->ne[0], x->ne[1], x->ne[2], x->ne[3] };
-			ggml_tensor *in_ = ggml_pad_ext(g, filled(xne, 1.0f), pw[0], pw[1], pw[2], pw[3], pw[4], pw[5], pw[6], pw[7]);
+			ggml_tensor *in_ = pad(filled(xne, 1.0f));
 			r = ggml_add(g, r, ggml_scale_bias(g, in_, -(float)c, (float)c));
 		}
 		r = as_dt(r, dt);
@@ -1221,7 +1227,8 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 	}
 	case SKOP_GATED_DELTA_RULE: {
 		if (dim(s.operands[0], 3) != dim(s.operands[2], 3) || dim(s.operands[0], 3) < 1) NOC("gated_delta_rule: ggml's needs dk == dv");
-		{ int64_t d = dim(s.operands[2], 3); if (d != 16 && d != 32 && d != 64 && d != 128) NOC("gated_delta_rule: a head dimension of %lld (ggml-vulkan's kernel has 16, 32, 64, 128)", (long long)d); }
+		{ int64_t d = dim(s.operands[2], 3); if (d != 16 && d != 32 && d != 64 && d != 128) NOC("gated_delta_rule: a head dimension of %lld (ggml-vulkan's kernel has 16, 32, 64, 128)", (long long)d);
+		  if (d % 32) for (const Dev &x : devs) if (x.metal) NOC("gated_delta_rule: a head dimension of %lld (ggml-metal's kernel needs a multiple of 32; claims hold for every device)", (long long)d); }
 		for (int a = 0; a < 4; a++) if (dim(s.operands[0], a) < 0 || dim(s.operands[2], a) < 0) NOC("gated_delta_rule: unknown dimensions");
 		return true;
 	}
@@ -1347,7 +1354,11 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		float eps = (float)attr_f(s, "eps", 1e-6);
 		if (attr_i(s, "offset", 0)) w_ = ggml_scale_bias(g, w_, 1.0f, 1.0f);
 		int64_t D = x->ne[0], R = ggml_nelements(x) / D;
-		ggml_tensor *dx = ggml_rms_norm_back(g, ggml_mul(g, dy, ggml_reshape_1d(g, w_, D)), x, eps);
+		ggml_tensor *dz = ggml_mul(g, dy, ggml_reshape_1d(g, w_, D)), *dx = runs(ggml_rms_norm_back(g, dz, x, eps));
+		if (!dx) {   /* (ggml-metal has no RMS_NORM_BACK) its formula: (dz - n mean(n dz)) / rms, n = rms_norm(x), rms = sqrt(mean(x^2) + eps) per row */
+			ggml_tensor *n = ggml_rms_norm(g, x, eps), *rms = ggml_sqrt(g, ggml_scale_bias(g, ggml_mean(g, ggml_sqr(g, x)), 1.0f, eps));
+			dx = ggml_div(g, ggml_sub(g, dz, ggml_mul(g, n, ggml_mean(g, ggml_mul(g, n, dz)))), rms);
+		}
 		ggml_tensor *pr = ggml_reshape_2d(g, ggml_mul(g, dy, ggml_rms_norm(g, x, eps)), D, R);
 		ggml_tensor *dw = ggml_reshape_1d(g, ggml_sum_rows(g, ggml_cont(g, ggml_transpose(g, pr))), D);
 		int64_t nw[4];
@@ -1357,7 +1368,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 	}
 	case SKOP_SOFTMAX_GRAD: {   /* dy, x: SOFT_MAX_BACK(dy, softmax(x)) */
 		ggml_tensor *dy = f32(cont(O(0).t)), *x = f32(cont(O(1).t));
-		v[i] = { ggml_soft_max_ext_back(g, dy, ggml_soft_max(g, x), 1.0f, 0.0f), SK_FLOAT32 };
+		ggml_tensor *y = ggml_soft_max(g, x), *r = runs(ggml_soft_max_ext_back(g, dy, y, 1.0f, 0.0f));
+		if (!r) r = ggml_mul(g, y, ggml_sub(g, dy, ggml_sum_rows(g, ggml_mul(g, y, dy))));   /* (ggml-metal has no SOFT_MAX_BACK) y (dy - sum(y dy)) per row */
+		v[i] = { r, SK_FLOAT32 };
 		return true;
 	}
 	case SKOP_SILU_GRAD:   /* dy, x: SILU_BACK */
@@ -1648,7 +1661,8 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			for (InSpec &is : pl->ins) if (is.step == s.operands[5] && !is.alias_target) sin = &is;
 		if (sin) sin->layout = LAYOUT_HEADS_T;
 		ggml_tensor *s0 = sin ? O(5).t : ggml_cont(g, ggml_transpose(g, ggml_reshape_4d(g, f32(cont(O(5).t)), dv, dk, Hv, B)));
-		ggml_tensor *r = ggml_gated_delta_net(g, q, k, vv, gg, bb, s0, 1);
+		ggml_tensor *r = runs(ggml_gated_delta_net(g, q, k, vv, gg, bb, s0, 1));
+		if (!r) return no("gated_delta_rule: ggml's GATED_DELTA_NET does not run these shapes here");
 		ggml_tensor *o = ggml_view_4d(g, r, dv, Hv, T, B, dv * 4, dv * Hv * 4, dv * Hv * T * 4, 0);
 		ggml_tensor *sn = ggml_view_4d(g, r, dk, dv, Hv, B, dk * 4, dk * dv * 4, dk * dv * Hv * 4, (size_t)dv * Hv * T * B * 4);
 		ggml_tensor *sout = sin ? ggml_cont(g, sn) : ggml_cont(g, ggml_transpose(g, sn));   /* (back to dv fastest) */
