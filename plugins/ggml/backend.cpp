@@ -1734,6 +1734,8 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	if (!translate(pl.get(), p, false, why, sizeof why)) return fail(SK_E_UNSUPPORTED, "ggml: %s", why);
 	/* the backend's own reordering (what ggml_backend_sched does before a compute): it puts the nodes its fusions need next to each other
 	 * (rms_norm, mul, rope; rope, view, set_rows ...). Not public API: ggml-backend-impl.h of the same ggml tree */
+	/* (a compile error here, not a silent loss of fusions, if a ggml tree drops the member: the plugin pins the tree it builds against; NOTES) */
+	static_assert(sizeof(((ggml_backend_i *)nullptr)->graph_optimize) == sizeof(void (*)(ggml_backend_t, ggml_cgraph *)), "ggml_backend_i.graph_optimize");
 	if (pl->be->iface.graph_optimize) pl->be->iface.graph_optimize(pl->be, pl->gf);
 
 	/* weights: the captured tensors and the ones made here, uploaded once */
