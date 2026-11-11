@@ -2,7 +2,7 @@
 /**
  * Skein on the GGUF (ggml backend), one measurement per process:
  *   php skein_gguf.php <file.gguf> <device> decode <tokens> [maxlen]       greedy decoding of the baseline prompt: tok/s (the last three quarters), first token, ids
- *   php skein_gguf.php <file.gguf> <device> prefill <length> [chunk]       a prompt of <length> tokens fed twice (reset between): the second run's prompt tok/s and time to first token
+ *   php skein_gguf.php <file.gguf> <device> prefill <length> [chunk]       a prompt of <length> tokens fed twice (reset between), then one token: the second run's prompt tok/s and time to first token
  * The embedding row is looked up on the host (embedInGraph false: llama.cpp keeps token_embd off the GPU too; ggml-cuda has no GET_ROWS for Q4_K).
  */
 require (getenv('SKEIN_STD') ?: __DIR__ . '/../../../bindings/php/skein-std') . '/vendor/autoload.php';
@@ -33,12 +33,14 @@ if ($mode === 'decode') {
     while (count($long) < $n) array_push($long, ...$prompt, ...$base['tokens']);
     $long = array_slice($long, 0, $n);
     $runs = [];
-    for ($r = 0; $r < 2; $r++) {
+    for ($r = 0; $r < 2; $r++) {   // the prompt through feed() (whole chunks), then the first token: the time to first token of a prompt of length + 1
         $gen->reset();
         $s = microtime(true);
-        foreach ($gen->generate($long, 1) as $id) break;
-        $runs[] = microtime(true) - $s;
+        $gen->feed($long);
+        $f = microtime(true);
+        $gen->step($prompt[0]);
+        $runs[] = [$f - $s, microtime(true) - $s];
     }
-    echo json_encode(['mode' => 'prefill', 'device' => $device, 'length' => $n, 'chunk' => $chunk, 'load_s' => round($tLoad, 2), 'first_run_s' => round($runs[0], 3), 'ttft_s' => round($runs[1], 3),
-        'prompt_tok_s' => round($n / $runs[1], 1)]), "\n";
+    echo json_encode(['mode' => 'prefill', 'device' => $device, 'length' => $n, 'chunk' => $chunk, 'load_s' => round($tLoad, 2), 'first_run_s' => round($runs[0][1], 3), 'ttft_s' => round($runs[1][1], 3),
+        'prompt_tok_s' => round($n / $runs[1][0], 1)]), "\n";
 }

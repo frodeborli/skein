@@ -410,11 +410,8 @@ final class Generator
             $this->put($this->tokensC, Buffer::fromString(pack('q*', ...$tokens))->view(DType::Int64, [$this->chunk]));
             $inputs['tokens'] = $this->tokensC;
         } else {
-            $rows = [];
-            foreach ($tokens as $t) {
-                $rows[] = $this->embedRow($t);
-            }
-            $this->put($this->embedsC, \Skein\reshape(\Skein\concat($rows, 1), [1, $this->chunk, $this->model->hiddenSize()])->compute());
+            $rows = $this->model->weights->rows($this->model->embeddingTable(), $tokens, [1, $this->chunk, $this->model->hiddenSize()]);   // (the chunk's rows read and dequantised in one go)
+            $this->put($this->embedsC, $rows->dtype === $this->model->dtype ? $rows : (new Graph(['e' => \Skein\cast($rows, $this->model->dtype)]))->withBackend('reference')->compute([])[0]);
             $inputs['embeds'] = $this->embedsC;
         }
         $into = [];

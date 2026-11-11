@@ -387,6 +387,13 @@ struct Tr {
 			char key[48]; snprintf(key, sizeof key, "f32:%p", (const void *)b);
 			return c = host_weight(GGML_TYPE_F32, ne, std::move(f), key);
 		}
+		if (ggml_is_quantized(t->type) && ggml_is_contiguous(t)) {   /* a quantised activation (Q8_1 as Q8_0) dequantised by get_rows of every row: ggml-cuda's
+		                                                               * copy from a block type is a slow generic kernel (3.7 ms for 512 x 17408), its get_rows a fast one */
+			int64_t rows = ggml_nelements(t) / t->ne[0];
+			ggml_tensor *ix = runs(ggml_cast(g, ggml_arange(g, 0.0f, (float)rows, 1.0f), GGML_TYPE_I32));
+			if (ggml_tensor *r = ix ? runs(ggml_get_rows(g, ggml_reshape_2d(g, t, t->ne[0], rows), ix)) : nullptr)
+				return c = ggml_reshape_4d(g, r, t->ne[0], t->ne[1], t->ne[2], t->ne[3]);
+		}
 		return c = ggml_cast(g, t, GGML_TYPE_F32);
 	}
 	ggml_tensor *as_dt(ggml_tensor *t, int dt)

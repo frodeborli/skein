@@ -266,21 +266,31 @@ class Weights
      */
     public function row(string $name, int $row): Tensor
     {
+        return $this->rows($name, [$row], array_slice($this->entries[$name]['shape'] ?? [0, 0], 1));
+    }
+
+    /** rows($name, [i, j, ...]): those rows as one host tensor [n, cols...] (or of $shape: as many elements), a block-quantised table's rows dequantised to Float32 in one go */
+    public function rows(string $name, array $rows, ?array $shape = null): Tensor
+    {
         $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
-        $shape = $e['shape'];
-        if (count($shape) < 2 || $row < 0 || $row >= $shape[0]) {
-            throw new \OutOfRangeException("Row $row of '$name' (shape " . json_encode($shape) . ')');
-        }
-        $bytes = intdiv($e['length'], $shape[0]);
+        $bytes = intdiv($e['length'], $e['shape'][0]);
         $fh = fopen($e['file'], 'rb');
-        fseek($fh, $e['offset'] + $row * $bytes);
-        $data = (string)fread($fh, $bytes);
+        $data = '';
+        foreach ($rows as $row) {
+            if (count($e['shape']) < 2 || $row < 0 || $row >= $e['shape'][0]) {
+                fclose($fh);
+                throw new \OutOfRangeException("Row $row of '$name' (shape " . json_encode($e['shape']) . ')');
+            }
+            fseek($fh, $e['offset'] + $row * $bytes);
+            $data .= (string)fread($fh, $bytes);
+        }
         fclose($fh);
-        if (isset($e['quant'])) {   /* the row's blocks, dequantised to Float32 on the reference backend */
-            $q = \Skein\quantized(Buffer::fromString($data)->view(DType::UInt8, [$bytes]), $e['quant'], array_slice($shape, 1));
+        $out = $shape ?? [count($rows), ...array_slice($e['shape'], 1)];
+        if (isset($e['quant'])) {   /* the rows' blocks, dequantised to Float32 on the reference backend */
+            $q = \Skein\quantized(Buffer::fromString($data)->view(DType::UInt8, [strlen($data)]), $e['quant'], $out);
             return (new \Skein\Graph(['r' => \Skein\cast($q, DType::Float32)]))->withBackend('reference')->compute([])[0];
         }
-        return Buffer::fromString($data)->view($e['dtype'], array_slice($shape, 1));
+        return Buffer::fromString($data)->view($e['dtype'], $out);
     }
 
     /** the names that start with $prefix, with the prefix removed */
