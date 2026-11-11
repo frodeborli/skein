@@ -467,6 +467,7 @@ struct Tr {
 	bool moe_router(uint32_t i);
 	ggml_cgraph *gf = nullptr;            /* the plan's graph: some patterns expand their nodes early, in the order ggml's fusions want */
 	std::map<int32_t, Val> pre;           /* steps a pattern has made already */
+	std::map<std::pair<ggml_tensor *, int64_t>, ggml_tensor *> expert_act;   /* the experts' products' activation, per source */
 	bool step(uint32_t i);
 	bool named(uint32_t i, const sk_step &s);
 };
@@ -732,6 +733,11 @@ bool Tr::step(uint32_t i)
 			auto glu = [&](ggml_tensor *x, ggml_tensor *y) {
 				return sl.op == SKOP_SILU ? ggml_swiglu_split(g, x, y) : attr_i(sl, "approximate", 0) ? ggml_geglu_split(g, x, y) : ggml_geglu_erf_split(g, x, y);
 			};
+			if (a->op == GGML_OP_RESHAPE && b->op == GGML_OP_RESHAPE && a->src[0]->op == GGML_OP_MUL_MAT_ID && b->src[0]->op == GGML_OP_MUL_MAT_ID
+				&& ggml_are_same_shape(a->src[0], b->src[0]) && a->type == gtype(dt) && b->type == gtype(dt)) {   /* the experts' gate and up products: the GLU on
+				                                                                                                * their own results, which ggml-cuda fuses into them */
+				if ((r = runs(glu(a->src[0], b->src[0])))) { r = shaped(r, ne); break; }
+			}
 			if (a->type == gtype(dt) && b->type == gtype(dt)) r = runs(glu(cont(a), cont(b)));
 			if (!r) r = as_dt(glu(f32(cont(a)), f32(cont(b))), dt);
 			break;
@@ -821,8 +827,13 @@ bool Tr::step(uint32_t i)
 				ggml_tensor *W = v[tk->operands[0]].t, *ids = v[tk->operands[1]].t;
 				int64_t k = p->steps[tk->operands[1]].dims[0], K = a.dims[2];
 				if (k > 0 && (a.dims[0] == 1 || a.dims[0] == k) && W->ne[0] == K) {
-					ggml_tensor *b2 = ggml_reshape_3d(g, f32(cont(O(0).t)), K, a.dims[0], 1);
-					ggml_tensor *rid = runs(ggml_mul_mat_id(g, W, b2, ggml_reshape_2d(g, cont(ids), k, 1)));   /* [out, k, 1] */
+					/* (ggml-cuda's integer product for one token, MMVQ, quantises the activation's source itself: no quantise/dequantise pair; see below) */
+					ggml_tensor *src_ = aq && !float_qmm ? v[p->steps[a.operands[0]].operands[0]].t : O(0).t;
+					ggml_tensor *&ids2 = expert_act[{ ids, -1 }];   /* (the ids, too, one tensor for every product of the experts) */
+					if (!ids2) ids2 = ggml_reshape_2d(g, cont(ids), k, 1);
+					ggml_tensor *&b2 = expert_act[{ src_, a.dims[0] }];   /* (one tensor for the gate and the up products: ggml-cuda fuses them with their GLU when they read the same) */
+					if (!b2) b2 = ggml_reshape_3d(g, f32(cont(src_)), K, a.dims[0], 1);
+					ggml_tensor *rid = runs(ggml_mul_mat_id(g, W, b2, ids2));   /* [out, k, 1] */
 					if (rid) { r = as_dt(shaped(rid, ne), dt); break; }
 				}
 			}
