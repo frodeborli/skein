@@ -2,6 +2,18 @@
 /** A tiny test harness: t('name', fn() => ...) runs a case, check()/close() assert. Run: php -d extension=... tests/run.php [filter] */
 use Buffers\{Buffer, DType, Tensor};
 
+/* the autoloader must load every file composer.json lists (vendor/ is not in git: a checkout or a copy keeps an old one, and tests of the
+ * functions it misses fail as undefined): regenerated here when it does not */
+(function () {
+    $root = dirname(__DIR__);
+    $want = json_decode(file_get_contents("$root/composer.json"), true)['autoload']['files'] ?? [];
+    $have = @file_get_contents("$root/vendor/composer/autoload_files.php") ?: '';
+    $missing = array_filter($want, fn($f) => !str_contains($have, "'/$f'"));
+    if ($missing === [] && is_file("$root/vendor/autoload.php")) return;
+    fwrite(STDERR, 'tests: the autoloader lacks ' . (implode(', ', $missing) ?: 'vendor/autoload.php') . ": composer dump-autoload\n");
+    passthru('composer dump-autoload -q --working-dir=' . escapeshellarg($root), $rc);
+    if ($rc !== 0) { fwrite(STDERR, "tests: composer dump-autoload failed; run it in $root\n"); exit(1); }
+})();
 require __DIR__ . '/../vendor/autoload.php';
 
 $GLOBALS['__t'] = ['pass' => 0, 'fail' => 0];
