@@ -326,15 +326,23 @@ void jobs_after_fork(sk_context *ctx)
  * while it runs wait in a queue (first come, first served) and, when the device is free, the waiter that polls first runs the waiting calls that
  * fit (max_batch rows) as one: a graph per composition (the calls' rows) with an input per call and batched input, concatenated along the batch
  * axis, and an output per call and requested output, sliced back. The calls' results are their own tensors (or written into their destinations).
- * Off for batching 'off' and deterministic runs (priority 'accurate'): a row's numerics would depend on the rows it ran with. */
+ * Off for batching 'off' and deterministic runs (priority 'accurate'): a row's numerics would depend on the rows it ran with.
+ * Slot pools (batch.cpp): an output the rows write their slots of is written into a destination, the same for every call (with the same pool as
+ * input): the composed graph computes it once, into that destination. */
 
-static bool batching_on(sk_graph *g, const std::vector<uint32_t> &req, int64_t *max_rows)
+static bool batching_on(sk_graph *g, const std::vector<uint32_t> &req, bool into, int64_t *max_rows)
 {
 	if (g->batch_member) return false;
 	const BatchInfo &bi = batch_info(g);
 	if (!bi.ok) return false;
-	for (uint32_t k : req) if (bi.out_axis[k] < 0) return false;   /* (an output the rows share: not split per call) */
-	return batch_policy(g, max_rows);
+	bool pool = false;
+	for (uint32_t k : req) {
+		if (bi.out_axis[k] == BATCH_POOL && into) pool = true;
+		else if (bi.out_axis[k] < 0) return false;   /* (an output the rows share: not split per call) */
+	}
+	if (batch_policy(g, max_rows)) return true;
+	if (pool) *max_rows = 1;   /* batching off: the runs that write slot pools still take turns, one call at a time (a run writes a pool as a whole) */
+	return pool;
 }
 
 static const sk_binding *binding_of(const std::vector<sk_binding> &b, const std::string &name)
@@ -372,6 +380,11 @@ static bool compatible(sk_graph *g, const sk_job *h, const sk_job *c)
 {
 	const BatchInfo &bi = batch_info(g);
 	if (c->req != h->req || c->into.empty() != h->into.empty()) return false;
+	for (size_t k = 0; k < c->req.size(); k++) {   /* a slot pool: written into the same tensor */
+		if (bi.out_axis[c->req[k]] != BATCH_POOL) continue;
+		const DLTensor &a = h->into[k]->dl_tensor, &b = c->into[k]->dl_tensor;
+		if ((char *)a.data + a.byte_offset != (char *)b.data + b.byte_offset || !same_tensor(a, b, -1)) return false;
+	}
 	for (size_t i = 0; i < g->ins.size(); i++) {
 		const sk_binding *x = binding_of(h->binds, g->in_names[i]), *y = binding_of(c->binds, g->in_names[i]);
 		if (!x || !y || x->value.kind != y->value.kind) return false;
@@ -407,6 +420,10 @@ static sk_graph *composed(sk_graph *g, Batcher *b, const std::vector<uint32_t> &
 		for (size_t k = 0; k < req.size(); k++) {
 			sk_expr *o = g->outs[req[k]], *r = nullptr;
 			int a = bi.out_axis[req[k]];
+			if (a == BATCH_POOL) {   /* a slot pool: once, whole */
+				if (m == 0) { outs.push_back(retain(o)); names.push_back("o0." + g->out_names[req[k]]); }
+				continue;
+			}
 			std::vector<sk_dim> start(a + 1, sk_dim{ 0, nullptr, nullptr }), stop(a + 1, sk_dim{ 0, nullptr, nullptr });
 			std::vector<int64_t> step(a + 1, 1), omit(a + 1, 3);
 			start[a].value = (int64_t)off; stop[a].value = (int64_t)off + rows[m]; omit[a] = 0;
@@ -479,7 +496,7 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 		ms.push_back(c); rows.push_back(c->rows); total += c->rows;
 	}
 	b->q.erase(b->q.begin(), b->q.begin() + (long)ms.size());
-	sk_graph *g2 = composed(g, b, ms[0]->req, rows);
+	sk_graph *g2 = ms.size() == 1 ? g : composed(g, b, ms[0]->req, rows);   /* (one call: the graph itself) */
 	if (!g2) {
 		std::string msg = std::string("dynamic batching: ") + last_error()->message;
 		for (sk_job *m : ms) member_fail(m, msg.c_str());
@@ -490,7 +507,8 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	std::vector<std::string> nm;
 	std::vector<sk_binding> binds;
 	nm.reserve(g->ins.size() * ms.size());
-	for (size_t i = 0; i < g->ins.size(); i++) {
+	if (ms.size() == 1) binds = ms[0]->binds;
+	else for (size_t i = 0; i < g->ins.size(); i++) {
 		if (bi.in_axis[i] < 0) {
 			const sk_binding *x = binding_of(ms[0]->binds, g->in_names[i]);
 			if (x) binds.push_back(*x);
@@ -505,8 +523,12 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 		}
 	}
 	std::vector<DLManagedTensorVersioned *> into;
-	if (!ms[0]->into.empty()) for (sk_job *m : ms) into.insert(into.end(), m->into.begin(), m->into.end());
-	sk_run_options o{ sizeof(sk_run_options), nullptr, 0, into.empty() ? nullptr : into.data(), into.size(), 0 };
+	if (!ms[0]->into.empty())
+		for (size_t m = 0; m < ms.size(); m++)
+			for (size_t k = 0; k < ms[m]->req.size(); k++) if (m == 0 || bi.out_axis[ms[m]->req[k]] != BATCH_POOL) into.push_back(ms[m]->into[k]);
+	std::vector<const char *> onames;   /* (one call: its outputs of the graph itself) */
+	if (ms.size() == 1) for (uint32_t k : ms[0]->req) onames.push_back(g->out_names[k].c_str());
+	sk_run_options o{ sizeof(sk_run_options), onames.empty() ? nullptr : onames.data(), onames.size(), into.empty() ? nullptr : into.data(), into.size(), 0 };
 	sk_job *p = nullptr;
 	std::shared_ptr<Batcher> hold = bp;
 	b->busy = true;
@@ -624,7 +646,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	std::shared_ptr<Batcher> hold;   /* dynamic batching: this run holds the device while it runs asynchronously */
 	{
 		int64_t max_rows = 0;
-		if (!j->bat && batching_on(g, req, &max_rows)) {
+		if (!j->bat && batching_on(g, req, opts && opts->ninto, &max_rows)) {
 			{
 				std::lock_guard<std::recursive_mutex> gl(g->mu);
 				if (!g->batcher) g->batcher = std::make_shared<Batcher>();

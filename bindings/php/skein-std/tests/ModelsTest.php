@@ -133,3 +133,61 @@ t('generator: speculative decoding with the model\'s MTP head (mtp => k) gives t
     $gapsTie = $gaps; $gapsTie[3] = 0.0;
     check(Skein\models\greedy_agrees($far, $want, $gapsTie, $tops, DType::Float32) === null, 'a near-tie is not');
 });
+
+/** fibers with the waiter set to suspend on the stream; runs until all end. @return array{array, list<int|string>} the results and the order the fibers ended */
+function run_fibers(array $fns): array
+{
+    $prev = Skein\waiter();
+    Skein\set_waiter(fn($stream) => Fiber::suspend($stream));
+    try {
+        $fibers = $streams = $results = $order = [];
+        foreach ($fns as $k => $fn) {
+            $fibers[$k] = new Fiber($fn);
+            $s = $fibers[$k]->start();
+            if ($fibers[$k]->isTerminated()) { $results[$k] = $fibers[$k]->getReturn(); $order[] = $k; unset($fibers[$k]); } else $streams[$k] = $s;
+        }
+        while ($fibers) {
+            $r = $streams; $w = $e = null;
+            if (!stream_select($r, $w, $e, 30)) throw new RuntimeException('timeout');
+            ksort($r);
+            foreach ($r as $k => $_) {
+                $s = $fibers[$k]->resume();
+                if ($fibers[$k]->isTerminated()) { $results[$k] = $fibers[$k]->getReturn(); $order[] = $k; unset($fibers[$k], $streams[$k]); } else $streams[$k] = $s;
+            }
+        }
+        ksort($results);
+        return [$results, $order];
+    } finally {
+        Skein\set_waiter($prev);
+    }
+}
+
+t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent sequences over 3 slots all complete, take their slots first come first served, and equal their runs alone; a pool of no slot fails at once', function () {
+    $m = load(__DIR__ . '/data/qwen3_5-tiny');
+    $backend = isset(Skein\backends()['onnxruntime']) ? 'onnxruntime' : 'reference';
+    $prompts = array_map(fn($k) => [1 + $k, 5 + 2 * $k, 9, 3 + $k], range(0, 6));
+    $solo = new Skein\models\Generator($m, 32, ['backend' => $backend]);
+    $want = [];
+    foreach ($prompts as $k => $p) {
+        $solo->reset();
+        $want[$k] = iterator_to_array($solo->generate($p, 6), false);
+    }
+    // (e) one slot, sequences one after another: each starts from a clean slot (the recurrent states zero again at position 0)
+    $one = new Skein\models\Generator($m, 32, ['backend' => $backend, 'slots' => 1]);
+    foreach ([0, 1, 0] as $k) check(iterator_to_array($one->generate($prompts[$k], 6), false) === $want[$k], "slot reused by sequence $k");
+    // 7 fibers over 3 slots, the priority 'fastest' (dynamic batching): the first three start, the others wait for a slot, in the order they came
+    $g = new Skein\models\Generator($m, 32, ['backend' => $backend, 'slots' => 3] + ($backend === 'onnxruntime' ? ['async_min_ns' => 0] : []), new Skein\Context(priority: 'fastest'));
+    $first = new ArrayObject();
+    [$res] = run_fibers(array_map(fn($k) => function () use ($g, $prompts, $k, $first) {
+        $out = [];
+        foreach ($g->generate($prompts[$k], 6) as $t) { if (!$out) $first[] = $k; $out[] = $t; }
+        return $out;
+    }, range(0, 6)));
+    $first = $first->getArrayCopy();
+    check($res === $want, 'equal to the runs alone: ' . json_encode($res) . ' want ' . json_encode($want));
+    check(array_values(array_filter($first, fn($k) => $k >= 3)) === [3, 4, 5, 6], 'the waiting sequences start in the order they came: ' . json_encode($first));
+    check($g->admitted === 7, 'every sequence took a slot');
+    $st = $g->stats()['batching'];
+    if ($backend === 'onnxruntime') check($st['enabled'] && $st['coalesced_calls'] > $st['coalesced_runs'], 'coalesced: ' . json_encode($st));
+    try { new Skein\models\Generator($m, 32, ['backend' => $backend, 'slots' => 0]); check(false, 'no DoesNotFitException'); } catch (Skein\DoesNotFitException $e) { check(str_contains($e->getMessage(), 'slot'), $e->getMessage()); }
+});

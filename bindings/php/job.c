@@ -21,6 +21,15 @@ PHP_FUNCTION(Skein_set_waiter)
 	if (Z_TYPE_P(w) == IS_NULL) ZVAL_UNDEF(&PSG(waiter)); else ZVAL_COPY(&PSG(waiter), w);
 }
 
+/* Skein\waiter(): the waiter a compute() would call here (null: none, or inside a waiter), for code that waits for its own events the same way */
+PHP_FUNCTION(Skein_waiter)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	zval *w = ps_waiter();
+	if (w) RETURN_COPY(w);
+	RETURN_NULL();
+}
+
 /* the waiter, or NULL when there is none or one is running already (a compute() inside a waiter stays synchronous) */
 zval *ps_waiter(void)
 {

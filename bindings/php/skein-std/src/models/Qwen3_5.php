@@ -90,9 +90,29 @@ final class Qwen3_5 extends CausalLM
         return add_rms_norm($x, $residual, $this->weights->converted($this->prefix . $name, DType::Float32), (float)($this->config['rms_norm_eps'] ?? 1e-6), offset: $this->config['norm_offset'] ?? true);
     }
 
-    /** the gated delta rule layer for $t tokens ($x [1, T, hidden]). @return array{Expression, array<string, Expression>} the output and the new states */
+    /** the batch form of decoder() while it is built (slot pools): the number of rows (dim(tokens, 0)) and the slots input; 1 and null otherwise */
+    private int|Expression $rows = 1;
+    private ?Input $slotsIn = null;
+    private ?Input $positionsIn = null;
+
+    /** a recurrent state of a layer: the slots' rows of its pool in the batch form, zero for a row at position 0 (a new sequence starts from nothing) */
+    private function stateOf(array $state, string $name): Expression|Tensor
+    {
+        if ($this->slotsIn === null) return $state[$name];
+        $fresh = reshape(equal($this->positionsIn, 0), [$this->rows, ...array_fill(0, $state[$name]->ndim - 1, 1)]);
+        return where($fresh, 0.0, take($state[$name], $this->slotsIn, 0));
+    }
+
+    /** a new recurrent state: written into the slots of its pool in the batch form */
+    private function writeState(array $state, string $name, Expression $value): Expression
+    {
+        return $this->slotsIn !== null ? \Skein\set_rows($state[$name], $this->slotsIn, $value) : $value;
+    }
+
+    /** the gated delta rule layer for $t tokens ($x [B, T, hidden]). @return array{Expression, array<string, Expression>} the output and the new states */
     private function linearAttention(int $l, Expression|Tensor $x, array $state, int|Expression $t, ?array &$defer = null): array
     {
+        $nb = $this->rows;
         ['hv' => $hv, 'hk' => $hk, 'dk' => $dk, 'dv' => $dv, 'ck' => $ck] = $this->dims();
         $p = "layers.$l.linear_attn.";
         $keyDim = $hk * $dk;
@@ -101,14 +121,14 @@ final class Qwen3_5 extends CausalLM
         $f = DType::Float32;
         $eps = (float)($this->config['rms_norm_eps'] ?? 1e-6);
         $mixed = $this->linear($x, $p . 'in_proj_qkv');                                   // [1,T,convDim]
-        $z = reshape($this->linear($x, $p . 'in_proj_z'), [1, $t, $hv, $dv]);
-        $b = reshape($this->linear($x, $p . 'in_proj_b'), [1, $t, $hv]);
-        $a = reshape($this->linear($x, $p . 'in_proj_a'), [1, $t, $hv]);
+        $z = reshape($this->linear($x, $p . 'in_proj_z'), [$nb, $t, $hv, $dv]);
+        $b = reshape($this->linear($x, $p . 'in_proj_b'), [$nb, $t, $hv]);
+        $a = reshape($this->linear($x, $p . 'in_proj_a'), [$nb, $t, $hv]);
         // the short causal convolution over the last K tokens (the state holds K-1 of them), through silu
-        [$conv, $newConv] = causal_conv1d($mixed, $state["conv.$l"], reshape($this->w($p . 'conv1d.weight'), [$convDim, $ck]), true);   // [1,T,convDim]
-        $q = reshape(slice($conv, [[null, null], [null, null], [0, $keyDim]]), [1, $t, $hk, $dk]);
-        $k = reshape(slice($conv, [[null, null], [null, null], [$keyDim, 2 * $keyDim]]), [1, $t, $hk, $dk]);
-        $v = reshape(slice($conv, [[null, null], [null, null], [2 * $keyDim, $convDim]]), [1, $t, $hv, $dv]);
+        [$conv, $newConv] = causal_conv1d($mixed, $this->stateOf($state, "conv.$l"), reshape($this->w($p . 'conv1d.weight'), [$convDim, $ck]), true);   // [1,T,convDim]
+        $q = reshape(slice($conv, [[null, null], [null, null], [0, $keyDim]]), [$nb, $t, $hk, $dk]);
+        $k = reshape(slice($conv, [[null, null], [null, null], [$keyDim, 2 * $keyDim]]), [$nb, $t, $hk, $dk]);
+        $v = reshape(slice($conv, [[null, null], [null, null], [2 * $keyDim, $convDim]]), [$nb, $t, $hv, $dv]);
         $beta = cast(sigmoid($b), $f);                                                     // [1,T,hv]
         $decay = $this->weights->has($this->prefix . $p . 'A') ? $this->weights->converted($this->prefix . $p . 'A', $f) : neg(exp($this->weights->converted($this->prefix . $p . 'A_log', $f)));
         $dtBias = $this->weights->converted($this->prefix . $p . 'dt_bias', $f);
@@ -121,11 +141,11 @@ final class Qwen3_5 extends CausalLM
             $window = concat([$state["conv.$l"], permute_dims($mixed, [0, 2, 1])], 2);    // [1,convDim,K-1+T]
             $defer = ['q' => $q, 'k' => $k, 'v' => $v, 'g' => $g, 'beta' => $beta, 'window' => $window];
         }
-        [$core, $s] = gated_delta_rule($q, $k, $v, $g, $beta, $state["ssm.$l"]);          // the key heads grouped over the value heads
+        [$core, $s] = gated_delta_rule($q, $k, $v, $g, $beta, $this->stateOf($state, "ssm.$l"));          // the key heads grouped over the value heads
         // gated RMSNorm: normalise over dv, scale by the weight (plain, not 1 + w), gate with silu(z), rounded once to the model's dtype
         $core = cast(rms_norm($core, $this->weights->converted($this->prefix . $p . 'norm.weight', $f), $eps) * silu(cast($z, $f)), $this->dtype);
-        $core = reshape($core, [1, $t, $valueDim]);
-        return [$this->linear($core, $p . 'out_proj'), ["conv.$l" => $newConv, "ssm.$l" => $s]];
+        $core = reshape($core, [$nb, $t, $valueDim]);
+        return [$this->linear($core, $p . 'out_proj'), ["conv.$l" => $this->writeState($state, "conv.$l", $newConv), "ssm.$l" => $this->writeState($state, "ssm.$l", $s)]];
     }
 
     /** the full attention layer for $t tokens. @return array{Expression, array<string, Expression>} */
@@ -137,20 +157,21 @@ final class Qwen3_5 extends CausalLM
         $h = (int)$c['num_attention_heads'];
         $hk = (int)$c['num_key_value_heads'];
         [$d, $rd, $theta] = $this->rope();
-        $qg = reshape($this->linear($x, $p . 'q_proj'), [1, $t, $h, 2 * $d]);
+        $nb = $this->rows;
+        $qg = reshape($this->linear($x, $p . 'q_proj'), [$nb, $t, $h, 2 * $d]);
         $q = slice($qg, [[null, null], [null, null], [null, null], [0, $d]]);
-        $gate = reshape(slice($qg, [[null, null], [null, null], [null, null], [$d, null]]), [1, $t, $h * $d]);
+        $gate = reshape(slice($qg, [[null, null], [null, null], [null, null], [$d, null]]), [$nb, $t, $h * $d]);
         $q = permute_dims($this->norm($q, $p . 'q_norm.weight'), [0, 2, 1, 3]);
-        $k = permute_dims($this->norm(reshape($this->linear($x, $p . 'k_proj'), [1, $t, $hk, $d]), $p . 'k_norm.weight'), [0, 2, 1, 3]);
+        $k = permute_dims($this->norm(reshape($this->linear($x, $p . 'k_proj'), [$nb, $t, $hk, $d]), $p . 'k_norm.weight'), [0, 2, 1, 3]);
         $v = $this->linear($x, $p . 'v_proj');
         if ($position === null) {   // (forward(): the T tokens attend to each other only)
-            $vh = permute_dims(reshape($v, [1, $t, $hk, $d]), [0, 2, 1, 3]);
-            $a = reshape(permute_dims(attention(rope($q, $positions, $theta, $rd), rope($k, $positions, $theta, $rd), $vh, null, null, true), [0, 2, 1, 3]), [1, $t, $h * $d]);
+            $vh = permute_dims(reshape($v, [$nb, $t, $hk, $d]), [0, 2, 1, 3]);
+            $a = reshape(permute_dims(attention(rope($q, $positions, $theta, $rd), rope($k, $positions, $theta, $rd), $vh, null, null, true), [0, 2, 1, 3]), [$nb, $t, $h * $d]);
             $kc = $vc = null;
         } else {
-            $q = reshape(permute_dims(rope($q, $positions, $theta, $rd), [0, 2, 1, 3]), [1, $t, $h * $d]);
-            $k = reshape(permute_dims(rope($k, $positions, $theta, $rd), [0, 2, 1, 3]), [1, $t, $hk * $d]);
-            [$a, $kc, $vc] = attention_kv($q, $this->toCache($k), $this->toCache($v), $state["k.$ck"], $state["v.$ck"], $position, $h, $hk, null, 0, $this->cacheLayout);
+            $q = reshape(permute_dims(rope($q, $positions, $theta, $rd), [0, 2, 1, 3]), [$nb, $t, $h * $d]);
+            $k = reshape(permute_dims(rope($k, $positions, $theta, $rd), [0, 2, 1, 3]), [$nb, $t, $hk * $d]);
+            [$a, $kc, $vc] = attention_kv($q, $this->toCache($k), $this->toCache($v), $state["k.$ck"], $state["v.$ck"], $position, $h, $hk, null, 0, $this->cacheLayout, $this->slotsIn);
         }
         $a = $a * sigmoid($gate);
         return [$this->linear($a, $p . 'o_proj'), ["k.$ck" => $kc, "v.$ck" => $vc]];
@@ -286,9 +307,15 @@ final class Qwen3_5 extends CausalLM
         return $this->describe(new Graph(['p' => $p, 'm' => $m, 'pm' => concat([$p, $m], 0), 'next.tokens' => concat([take($p, $m, 0), ...$drafts], 0), 'next.position' => $position + $m + 1] + $out));
     }
 
-    public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0): Graph
+    public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0, int $slots = 0): Graph
     {
-        return $this->build($maxLen, null, $embedInGraph, true, $sampleK);
+        if ($slots <= 0) return $this->build($maxLen, null, $embedInGraph, true, $sampleK);
+        try {
+            return $this->build($maxLen, null, $embedInGraph, true, $sampleK, false, $slots);
+        } finally {
+            $this->rows = 1;
+            $this->slotsIn = $this->positionsIn = null;
+        }
     }
 
     public function forward(int $t, int $batch = 0): Graph
@@ -299,25 +326,42 @@ final class Qwen3_5 extends CausalLM
     }
 
     /** $train: forward(): T tokens from position 0, the recurrent states zero (constants), no key/value caches (attention() with the causal mask), the logits of every token */
-    private function build(int $maxLen, ?int $t, bool $embedInGraph, bool $head, int $sampleK = 0, bool $train = false): Graph
+    /** $slots > 0: the batch form of decoder() over slot pools of that many sequences (CausalLM::decoder()) */
+    private function build(int $maxLen, ?int $t, bool $embedInGraph, bool $head, int $sampleK = 0, bool $train = false, int $slots = 0): Graph
     {
         $sym = $t === null;   // decoder(): T symbolic, the logits of the last token
-        $position = $train ? null : new Input('position', DType::Int64, [1]);
+        $position = $train ? null : ($slots ? new Input('positions', DType::Int64, ['batch']) : new Input('position', DType::Int64, [1]));
+        if ($slots) {
+            $this->slotsIn = new Input('slots', DType::Int64, ['batch']);
+            $this->positionsIn = $position;
+        }
         if ($embedInGraph) {
-            $token = new Input('tokens', DType::Int64, [$t ?? 'seq']);
-            if ($sym) $t = $token->shape[0];
-            $x = reshape(take($this->weights->converted($this->embeddingName(), $this->dtype), $token, 0), [1, $t, $this->hiddenSize()]);
+            $token = new Input('tokens', DType::Int64, $slots ? ['batch', 'seq'] : [$t ?? 'seq']);
+            if ($slots) {
+                $this->rows = $token->shape[0];
+                $t = $token->shape[1];
+                $x = take($this->weights->converted($this->embeddingName(), $this->dtype), $token, 0);    // [B, T, hidden]
+            } else {
+                if ($sym) $t = $token->shape[0];
+                $x = reshape(take($this->weights->converted($this->embeddingName(), $this->dtype), $token, 0), [1, $t, $this->hiddenSize()]);
+            }
         } else {
-            $x = new Input('embeds', $this->dtype, [1, $t ?? 'seq', $this->hiddenSize()]);
+            $x = new Input('embeds', $this->dtype, [$slots ? 'batch' : 1, $t ?? 'seq', $this->hiddenSize()]);
+            if ($slots) $this->rows = $x->shape[0];
             if ($sym) $t = $x->shape[1];
         }
         $state = [];
         foreach ($this->stateSpec($maxLen) as $name => [$dt, $shape]) {
             if ($train && (str_starts_with($name, 'k.') || str_starts_with($name, 'v.'))) continue;
+            if ($slots) $shape[0] = $slots;   // a pool: one row per slot
             $state[$name] = $train ? \Skein\full($shape, 0.0, $dt) : new Input($name, $dt, $shape);
         }
         [$d, $rd, $theta] = $this->rope();
-        $positions = $train ? iota(1, 0, $t) : reshape($position, [1]) + ($sym ? \Skein\arange(0, $t) : iota(1, 0, $t));     // [T]
+        if ($slots) {   // per row: its position + 0 .. T-1, [B, 1, T] (against q, k [B, H, T, D])
+            $positions = reshape(reshape($position, [$this->rows, 1]) + \Skein\arange(0, $t), [$this->rows, 1, $t]);
+        } else {
+            $positions = $train ? iota(1, 0, $t) : reshape($position, [1]) + ($sym ? \Skein\arange(0, $t) : iota(1, 0, $t));     // [T]
+        }
         $out = [];
         $pending = null;   // the MLP output of the last layer, added to the residual stream by the next norm (add_rms_norm: one kernel)
         foreach ($this->layerTypes() as $l => $type) {
@@ -341,7 +385,7 @@ final class Qwen3_5 extends CausalLM
         if ($sym) {   // the last token only
             $x = take($x, reshape($t - 1, [1]), 1);
             $pending = take($pending, reshape($t - 1, [1]), 1);
-            $t = 1;
+            $t = $slots ? $this->rows : 1;   // (the batch form: one row of logits per sequence)
         }
         [$x] = $this->addNorm($x, $pending, 'norm.weight');
         $x = \Skein\tap($x, 'norm');

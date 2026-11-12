@@ -1,6 +1,9 @@
 /* This is a generated file, edit the .stub.php file instead.
  * Stub hash: 5b8c79e89ecdfd240fe7934d9240879458289f9b */
 
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_waiter, 0, 0, IS_CALLABLE, 1)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
 ZEND_END_ARG_INFO()
@@ -251,6 +254,13 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_attention_kv, 0, 8, IS_ARR
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, scale, IS_DOUBLE, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, window, IS_LONG, 0, "0")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, cacheLayout, IS_STRING, 0, "\'heads\'")
+	ZEND_ARG_OBJ_TYPE_MASK(0, slots, Buffers\\Tensor|Skein\\Expression, MAY_BE_NULL, "null")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_set_rows, 0, 3, Skein\\Expression, 0)
+	ZEND_ARG_OBJ_TYPE_MASK(0, pool, Buffers\\Tensor|Skein\\Expression, 0, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, indices, Buffers\\Tensor|Skein\\Expression, 0, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, rows, Buffers\\Tensor|Skein\\Expression, 0, NULL)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_gated_delta_rule, 0, 6, IS_ARRAY, 0)
@@ -463,6 +473,7 @@ ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Graph_withDimensions,
 ZEND_END_ARG_INFO()
 
 ZEND_FUNCTION(Skein_set_waiter);
+ZEND_FUNCTION(Skein_waiter);
 ZEND_FUNCTION(Skein_backends);
 ZEND_FUNCTION(Skein_devices);
 ZEND_FUNCTION(Skein_devices_fingerprint);
@@ -524,6 +535,7 @@ ZEND_FUNCTION(Skein_rope);
 ZEND_FUNCTION(Skein_rope_tables);
 ZEND_FUNCTION(Skein_attention);
 ZEND_FUNCTION(Skein_attention_kv);
+ZEND_FUNCTION(Skein_set_rows);
 ZEND_FUNCTION(Skein_gated_delta_rule);
 ZEND_FUNCTION(Skein_shard);
 ZEND_FUNCTION(Skein_scan_loop);
@@ -578,6 +590,7 @@ ZEND_METHOD(Skein_Context, fromResolved);
 
 static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "set_waiter"), zif_Skein_set_waiter, arginfo_Skein_set_waiter, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "waiter"), zif_Skein_waiter, arginfo_Skein_waiter, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "backends"), zif_Skein_backends, arginfo_Skein_backends, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "devices"), zif_Skein_devices, arginfo_Skein_devices, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "devices_fingerprint"), zif_Skein_devices_fingerprint, arginfo_Skein_devices_fingerprint, 0, NULL, NULL)
@@ -639,6 +652,7 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "rope_tables"), zif_Skein_rope_tables, arginfo_Skein_rope_tables, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "attention"), zif_Skein_attention, arginfo_Skein_attention, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "attention_kv"), zif_Skein_attention_kv, arginfo_Skein_attention_kv, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "set_rows"), zif_Skein_set_rows, arginfo_Skein_set_rows, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "gated_delta_rule"), zif_Skein_gated_delta_rule, arginfo_Skein_gated_delta_rule, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "shard"), zif_Skein_shard, arginfo_Skein_shard, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "scan_loop"), zif_Skein_scan_loop, arginfo_Skein_scan_loop, 0, NULL, NULL)

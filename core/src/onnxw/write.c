@@ -780,8 +780,11 @@ bool ow_claims(const sk_program *p, uint32_t i, bool cuda_kernels, char *why, si
 		if (!found) NOC("softplus has no kernel of its own (only as the gate of the gated delta rule kernel)");
 		return true;
 	}
+	case SKOP_SET_ROWS:   /* (ONNX Runtime 1.2x's ScatterND on CUDA: 14 ms for rows of a 4 MB pool, its decomposition 0.2 ms) */
+		NOC("set_rows: ONNX Runtime's ScatterND is slower than the decomposition (a where over the pool)");
 	case SKOP_ATTENTION_KV: {
 		const sk_step *qs = &p->steps[s->operands[0]], *cs = &p->steps[s->operands[3]];
+		if (s->noperands > 6) NOC("attention_kv with slots: its decomposition (a gather of the rows' caches, GroupQueryAttention, ScatterND)");
 		if (qs->ndim != 3 || qs->dims[0] < 1 || qs->dims[1] < 1 || cs->ndim != 4 || cs->dims[2] < 1) NOC("attention_kv: GroupQueryAttention needs static shapes");
 		if (ow_attr_int(s, "cache_layout", 0) != 0) NOC("attention_kv: GroupQueryAttention keeps its caches by heads (BNSH), not by positions");
 		if (qs->dtype != SK_FLOAT16 && qs->dtype != SK_FLOAT32 && qs->dtype != SK_BFLOAT16) NOC("attention_kv in %s (GroupQueryAttention takes Float16, BFloat16 or Float32)", ow_dt_name(qs->dtype));

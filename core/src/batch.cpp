@@ -3,7 +3,12 @@
  * A graph declares a batch axis by naming a dimension of its inputs "batch" (Input('x', dtype, ['batch', 16])). The axis is then followed through
  * the graph: every operation must keep the rows of the batch apart (an elementwise operation, a product whose rows are the batch, a reduction over
  * other axes, a named operation per sequence ...). A graph whose rows are independent can run several calls as one: concurrent compute() calls on
- * it are coalesced (run.cpp). Otherwise stats() says why not ("batching": {"enabled": false, "reason": ...}). */
+ * it are coalesced (run.cpp). Otherwise stats() says why not ("batching": {"enabled": false, "reason": ...}).
+ *
+ * Slot pools: a value the rows share but each row writes its own rows of (set_rows(pool, slots, rows), attention_kv with slots: a pool of per-sequence
+ * state, [S, ...]) is of the class BATCH_POOL. Its rows are independent as long as the rows of a batch write distinct slots (the caller's part: a
+ * sequence holds its slot). A pool value may only be written further (set_rows, attention_kv) or be a result: coalesced calls then bind the same pool
+ * and the composed graph writes it once. */
 #include "graph.h"
 #include <cinttypes>
 #include <cstdio>
@@ -33,9 +38,33 @@ struct Walk {
 	{
 		const int R = x->t.ndim;
 		int oa[64];
-		bool any = false;
+		bool any = false, pool = false, bsize = false;
 
-		for (uint32_t j = 0; j < x->n; j++) { oa[j < 64 ? j : 63] = axis.at(x->in[j]); if (axis.at(x->in[j]) >= 0) any = true; }
+		for (uint32_t j = 0; j < x->n; j++) {
+			int a = axis.at(x->in[j]);
+			oa[j < 64 ? j : 63] = a;
+			if (a >= 0) any = true;
+			if (a == BATCH_POOL) pool = true;
+			if (a == BATCH_SIZE && !(x->op == SKOP_RESHAPE && j == (uint32_t)(-x->iv[0] - SK_DYN))) bsize = true;
+		}
+		if (x->op == SKOP_DIM && any) { axis[x] = x->iv[0] == oa[0] ? BATCH_SIZE : -1; return true; }   /* the batch size (a reshape's leading dimension), or another dimension (the same for every row) */
+		if (bsize) return refuse(x, "reads the size of a batched value (the batch size) other than as the leading dimension of a reshape");
+		if (x->op == SKOP_RESHAPE && !x->iv.empty() && x->iv[0] <= -SK_DYN && oa[-x->iv[0] - SK_DYN] == BATCH_SIZE && oa[0] != 0) return refuse(x, "a reshape of a value that is not batched to the batch size");
+		if (x->op == SKOP_SET_ROWS) {   /* rows of a pool (shared, or already written per row) at batched slots: the pool written per row */
+			if (oa[0] >= 0) return refuse(x, "set_rows into a batched value");
+			if (oa[1] == -1 && oa[2] == -1) { axis[x] = oa[0]; return true; }
+			if (oa[1] != 0 || oa[2] != 0) return refuse(x, "set_rows: the slots and the rows must both carry the batch, as their leading axis");
+			axis[x] = BATCH_POOL;
+			return true;
+		}
+		if (x->op == SKOP_ATTENTION_KV && x->n == 7) {   /* per sequence, its cache a slot of the pools */
+			for (int j : { 0, 1, 2, 5, 6 }) if (oa[j] != 0) return refuse(x, "attention_kv with slots: q, k, v, the positions and the slots carry the batch as their leading axis");
+			for (int j : { 3, 4 }) if (oa[j] >= 0) return refuse(x, "attention_kv with slots: the caches are pools (shared by the rows)");
+			axis[x] = 0;
+			return true;
+		}
+		if (x->op == SKOP_RESULT && x->in[0]->op == SKOP_ATTENTION_KV && x->in[0]->n == 7) { axis[x] = x->iv.empty() || x->iv[0] == 0 ? 0 : BATCH_POOL; return true; }
+		if (pool) return refuse(x, "reads a slot pool that the rows write (only set_rows and attention_kv write it further)");
 		if (x->op == SKOP_INPUT) {
 			int a = -1;
 			for (int d = 0; x->dim_names && d < x->t.ndim; d++) if (x->dim_names[d] && !strcmp(x->dim_names[d], "batch")) {
@@ -48,7 +77,7 @@ struct Walk {
 		}
 		if (!any) { axis[x] = -1; return true; }   /* nothing of the batch reaches it: one value for every row */
 		if (x->n > 64) return refuse(x, "more than 64 operands");
-		if (R < 0) return refuse(x, "a value of unknown rank depends on the batch");
+		if (R < 0 && !(SKOP_IS_NAMED(x->op) && named_noutputs(x->op) > 1)) return refuse(x, "a value of unknown rank depends on the batch");   /* (a node of several results has none) */
 		auto agree = [&](int out_rank) -> int {   /* the operands' axes, aligned from the right (broadcasting): one axis, or -2 */
 			int a = -1;
 			for (uint32_t j = 0; j < x->n; j++) {
@@ -75,6 +104,7 @@ struct Walk {
 		case SKOP_RESHAPE: {
 			/* rows stay apart when the batch is the leading axis before and after, its size the batch dimension itself (dim(x, axis) of a batched value) */
 			if (oa[0] != 0 || x->iv.empty() || x->iv[0] > -SK_DYN) return refuse(x, "a reshape that does not keep the batch as its leading dimension (dim(x, 0) of the batched value)");
+			for (uint32_t j = 1; j < x->n; j++) if (oa[j] >= 0) return refuse(x, "a reshape to a batched size");
 			const sk_expr *d = x->in[-x->iv[0] - SK_DYN];
 			if (d->op != SKOP_DIM || d->n != 1 || axis.at(d->in[0]) != d->iv[0]) return refuse(x, "a reshape whose leading dimension is not the batch dimension");
 			axis[x] = 0;
@@ -159,10 +189,10 @@ struct Walk {
 		case SKOP_RESULT:
 			axis[x] = oa[0];
 			return true;
-		case SKOP_DIM: case SKOP_SHAPE_OF:
+		case SKOP_SHAPE_OF:
 			return refuse(x, "reads the size of a batched value (the batch size)");
 		case SKOP_ATTENTION_KV:
-			return refuse(x, "attention_kv over a batch needs a cache per row (a slot pool)");
+			return refuse(x, "attention_kv over a batch needs a cache per row (slot pools: its form with slots)");
 		default:
 			return refuse(x, "not known to keep the rows of a batch apart");
 		}

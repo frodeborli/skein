@@ -114,8 +114,10 @@ struct Batcher;   /* run.cpp: the calls of a graph waiting to run as one */
 struct BatchInfo {   /* batch.cpp */
 	bool ok = false, declared = false;   /* declared: an input has a dimension named batch */
 	std::string reason;             /* why the rows are not independent */
-	std::vector<int> in_axis, out_axis;   /* per input and output: the batch axis (-1: shared by the rows) */
+	std::vector<int> in_axis, out_axis;   /* per input and output: the batch axis (-1: shared by the rows; BATCH_POOL: a slot pool the rows write) */
 };
+constexpr int BATCH_POOL = -4;   /* (and BATCH_SIZE -5: the batch dimension of a batched value, inside batch.cpp only) */
+constexpr int BATCH_SIZE = -5;
 }
 
 struct sk_graph {

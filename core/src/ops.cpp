@@ -39,7 +39,7 @@ const NOp &nop(int op)
 		{ "rope", 2, 3, 1, { { "theta", SK_ATTR_FLOAT, 0, true }, { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false }, { "attn_factor", SK_ATTR_FLOAT, 1.0, false } } },
 		{ "rope_tables", 3, 3, 1, { { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false } } },
 		{ "attention", 3, 4, 1, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "causal", SK_ATTR_BOOL, 0, false } } },
-		{ "attention_kv", 6, 6, 3, { { "heads", SK_ATTR_INT, 0, true }, { "kv_heads", SK_ATTR_INT, 0, true }, { "scale", SK_ATTR_FLOAT, AUTO, false }, { "window", SK_ATTR_INT, 0, false }, { "cache_layout", SK_ATTR_INT, 0, false } } },
+		{ "attention_kv", 6, 7, 3, { { "heads", SK_ATTR_INT, 0, true }, { "kv_heads", SK_ATTR_INT, 0, true }, { "scale", SK_ATTR_FLOAT, AUTO, false }, { "window", SK_ATTR_INT, 0, false }, { "cache_layout", SK_ATTR_INT, 0, false } } },
 		{ "gated_delta_rule", 6, 6, 2, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "l2", SK_ATTR_BOOL, 1, false } } },
 		{ "causal_conv1d", 3, 3, 2, { { "silu", SK_ATTR_BOOL, 0, false } } },
 		{ "matmul_nbits", 3, 4, 1, { { "N", SK_ATTR_INT, 0, true }, { "K", SK_ATTR_INT, 0, true }, { "bits", SK_ATTR_INT, 4, false }, { "block_size", SK_ATTR_INT, 32, false } } },
@@ -53,6 +53,7 @@ const NOp &nop(int op)
 		{ "adamw", 5, 10, 3, { { "lr", SK_ATTR_FLOAT, 1e-3, false }, { "beta1", SK_ATTR_FLOAT, 0.9, false }, { "beta2", SK_ATTR_FLOAT, 0.999, false }, { "eps", SK_ATTR_FLOAT, 1e-8, false }, { "weight_decay", SK_ATTR_FLOAT, 1e-2, false } } },
 		{ "shard", 1, 1, 1, { { "axes", SK_ATTR_INTS, 0, true } } },
 		{ "philox", 2, 2, 1, { { "shape", SK_ATTR_INTS, 0, true } } },
+		{ "set_rows", 3, 3, 1, {} },
 		{ "scan", 0, 1u << 20, 0, { { "length", SK_ATTR_INT, 0, true }, { "reverse", SK_ATTR_BOOL, 0, false }, { "ncarry", SK_ATTR_INT, 0, true }, { "nxs", SK_ATTR_INT, 0, true } } },   /* (made by sk_scan: results ext->outputs) */
 	};
 	return t[op - SKOP_FIRST_NAMED];
@@ -180,6 +181,11 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		if (hd >= 0 && hd % h) { fail(SK_E_VALUE, "attention_kv(): the last dimension of q (%" PRId64 ") is not a multiple of %" PRId64 " heads", hd, h); return false; }
 		if (attr_i(at, "window") < 0) { fail(SK_E_VALUE, "attention_kv(): window %" PRId64 " is negative (0: no window)", attr_i(at, "window")); return false; }
 		if (attr_i(at, "cache_layout") != 0 && attr_i(at, "cache_layout") != 1) { fail(SK_E_VALUE, "attention_kv(): cache_layout 0 (heads: [B, Hk, MAX, D]) or 1 (positions: [B, MAX, Hk, D])"); return false; }
+		if (n == 7) {   /* slot pools: the caches [S, ...], per row b a position and a slot */
+			if (!rank(d, in[5], 1, "the positions (one per row, with slots)") || !rank(d, in[6], 1, "the slots")) return false;
+			for (int j = 5; j < 7; j++) if (in[j]->t.dtype >= 0 && !is_int(in[j]->t.dtype)) { fail(SK_E_TYPE, "attention_kv(): the positions and the slots must be integers"); return false; }
+			for (int j = 5; j < 7; j++) if (dim(in[j], 0) >= 0 && dim(in[0], 0) >= 0 && dim(in[j], 0) != dim(in[0], 0)) { fail(SK_E_SHAPE, "attention_kv(): %" PRId64 " rows, %" PRId64 " %s", dim(in[0], 0), dim(in[j], 0), j == 5 ? "positions" : "slots"); return false; }
+		}
 		if (std::isnan(attr_f(at, "scale")) && hd > 0) set_f(at, "scale", 1.0 / std::sqrt((double)(hd / h)));
 		outs.push_back(x->t);
 		outs.push_back(in[3]->t);
@@ -231,6 +237,19 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		if (n != 5 && n != 10) { fail(SK_E_VALUE, "adamw(): p, g, m, v, t and, as values of the run, all five of lr, beta1, beta2, eps, weight_decay or none (%u operands given)", n); return false; }
 		for (uint32_t k = 4; k < n; k++) if (in[k]->t.ndim > 0) { fail(SK_E_SHAPE, "adamw(): operand %u (the step or a hyperparameter) must be 0-d", k); return false; }
 		outs.push_back(in[0]->t); outs.push_back(in[2]->t); outs.push_back(in[3]->t); return true;
+	case SKOP_SET_ROWS: {   /* pool [S, ...], indices [B] (integers), rows [B, ...]: the pool */
+		const sk_expr *ix = in[1], *rw = in[2];
+		if (ix->t.dtype >= 0 && !is_int(ix->t.dtype)) { fail(SK_E_TYPE, "set_rows(): the indices must be integers"); return false; }
+		if (!rank(d, ix, 1, "the indices")) return false;
+		if (x->t.ndim == 0) { fail(SK_E_SHAPE, "set_rows(): the pool needs a leading axis of rows"); return false; }
+		if (x->t.ndim >= 0 && !rank(d, rw, x->t.ndim, "the rows")) return false;
+		if (x->t.dtype >= 0 && rw->t.dtype >= 0 && x->t.dtype != rw->t.dtype) { fail(SK_E_TYPE, "set_rows(): rows of %s for a pool of %s", dtname(rw->t.dtype), dtname(x->t.dtype)); return false; }
+		for (int a = 1; a < x->t.ndim && a < rw->t.ndim; a++)
+			if (x->t.dims[a] >= 0 && rw->t.dims[a] >= 0 && x->t.dims[a] != rw->t.dims[a]) { fail(SK_E_SHAPE, "set_rows(): a row of the pool has dimension %d of %" PRId64 ", a row given %" PRId64, a, x->t.dims[a], rw->t.dims[a]); return false; }
+		if (dim(ix, 0) >= 0 && dim(rw, 0) >= 0 && dim(ix, 0) != dim(rw, 0)) { fail(SK_E_SHAPE, "set_rows(): %" PRId64 " indices for %" PRId64 " rows", dim(ix, 0), dim(rw, 0)); return false; }
+		outs.push_back(x->t);
+		return true;
+	}
 	case SKOP_PHILOX: {   /* seed, offset (integers, 0-d): UInt32 [shape] */
 		const sk_attr *sh = at.find("shape");
 		for (uint32_t k = 0; k < 2; k++) {
@@ -401,6 +420,39 @@ Ref attention(Dec &b, const Ref &q, const Ref &k, const Ref &v, const Ref *mask,
 	return b.reshape(b.matmul(p, b.reshape(v, { bb, hk, 1, s, dv })), { bb, hq, tq, dv });
 }
 
+/* attention_kv with slot pools: q, k, v [B, T, ..], the caches [S, Hk, MAX, D] (or [S, MAX, Hk, D]), positions [B], slots [B]. Row b reads its slot's
+ * cache, writes its T keys and values at positions[b] .. positions[b] + T - 1 (entry m takes token m - positions[b], a gather from the B * T rows),
+ * attends causally over it, and the caches go back with set_rows */
+std::vector<Ref> attention_kv_slots(Dec &b, const std::vector<Ref> &o, const AttrList &at)
+{
+	const Ref &q = o[0], &k = o[1], &v = o[2], &kp = o[3], &vp = o[4], &pos = o[5], &slots = o[6];
+	Items qd = b.dims(q), cd = b.dims(kp);
+	int64_t h = attr_i(at, "heads"), hk = attr_i(at, "kv_heads"), d = b.known(qd[2], "the feature dimension of q") / h;
+	bool bypos = attr_i(at, "cache_layout") == 1;
+	Item bb = qd[0], t = qd[1], mx = bypos ? cd[1] : cd[2];
+	Item bt = bb.is_int && t.is_int ? Item(bb.v * t.v) : Item(b.mul(bb.opd(), t.opd()));
+	Ref p = b.reshape(b.cast(pos, SK_INT64), { bb, 1 });
+	Ref rel = b.sub(b.iota(2, 1, mx), p);                                                   /* [B, MAX]: the token entry m takes */
+	Ref inw = b.bin("bitwise_and", b.less((int64_t)-1, rel), b.less(rel, t.opd()));
+	Ref src = b.add(b.mul(b.iota(2, 0, bb), t.opd()), b.where(inw, rel, (int64_t)0));       /* [B, MAX]: its row of the B * T */
+	auto write = [&](const Ref &x, const Ref &pool) {
+		Ref c = b.take(pool, slots, 0);                                                       /* [B, ..]: the rows' caches */
+		Ref g = b.take(b.reshape(x, { bt, hk, d }), src, 0);                                  /* [B, MAX, Hk, D] */
+		if (!bypos) g = b.permute_dims(g, { 0, 2, 1, 3 });
+		Ref m = bypos ? b.reshape(inw, { bb, mx, 1, 1 }) : b.reshape(inw, { bb, 1, mx, 1 });
+		return b.where(m, g, c);
+	};
+	Ref kc = write(k, kp), vc = write(v, vp);
+	Ref kh = bypos ? b.permute_dims(kc, { 0, 2, 1, 3 }) : kc, vh = bypos ? b.permute_dims(vc, { 0, 2, 1, 3 }) : vc;
+	Ref qp = b.add(b.reshape(p, { bb, 1, 1, 1 }), b.iota(4, 2, t)), km = b.iota(4, 3, mx);
+	Ref mask = b.less(km, b.add(qp, 1));                                                     /* [B, 1, T, MAX] */
+	if (int64_t w = attr_i(at, "window")) mask = b.bin("bitwise_and", mask, b.less(b.sub(qp, w), km));
+	Ref q4 = b.permute_dims(b.reshape(q, { bb, t, h, d }), { 0, 2, 1, 3 });
+	std::vector<sk_attr> sa{ Builder::a_float("scale", attr_f(at, "scale")) };
+	Ref a = b.apply("attention", { q4, kh, vh, mask }, sa);
+	return { b.reshape(b.permute_dims(a, { 0, 2, 1, 3 }), { bb, t, Item(h * d) }), b.apply("set_rows", { kp, slots, kc }), b.apply("set_rows", { vp, slots, vc }) };
+}
+
 std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const AttrList &at)
 {
 	switch (op) {
@@ -509,7 +561,19 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		if (o.size() > 3) m = b.bin("bitwise_and", o[3], m);
 		return { attention(b, o[0], o[1], o[2], &m, attr_f(at, "scale")) };
 	}
+	case SKOP_SET_ROWS: {   /* slot s takes the row j(s) = the last b with idx[b] == s, where there is one: where(any_b, take(rows, j), pool) (exact for every dtype) */
+		const Ref &pool = o[0], &idx = o[1], &rows = o[2];
+		int nd = ndim(pool);
+		Item S = b.dim(pool, 0), B = b.dim(idx, 0);
+		Ref hit = b.equal(b.reshape(b.cast(idx, SK_INT64), { 1, B }), b.iota(2, 0, S));   /* [S, B] */
+		Ref j = b.max1(b.where(hit, b.cast(b.iota(2, 1, B), SK_INT32), b.cast(b.full(Items{}, (int64_t)-1, SK_INT64), SK_INT32)), 1, false);   /* [S]: the row written to slot s, or -1 (Int32: ONNX Runtime's Int64 max is wrong) */
+		Ref any = b.less((int64_t)-1, j);
+		Items cs((size_t)nd, Item(1));
+		cs[0] = S;
+		return { b.where(b.reshape(any, cs), b.take(rows, b.maximum(j, (int64_t)0), 0), pool) };   /* (rows past S: none taken) */
+	}
 	case SKOP_ATTENTION_KV: {
+		if (o.size() > 6) return attention_kv_slots(b, o, at);
 		const Ref &q = o[0], &k = o[1], &v = o[2], &kc = o[3], &vc = o[4], &pos = o[5];
 		Items qd = b.dims(q), cd = b.dims(kc);
 		int64_t h = attr_i(at, "heads"), hk = attr_i(at, "kv_heads"), d = b.known(qd[2], "the feature dimension of q") / h;

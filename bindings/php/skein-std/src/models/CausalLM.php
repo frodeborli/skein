@@ -176,8 +176,13 @@ abstract class CausalLM
      * stateSpec($maxLen). Outputs: `logits` Float32 [1, vocab] and `next` Int64 [1] of the last token, `top.values` and `top.indices` [1, $sampleK] with
      * $sampleK > 0, and `out.<state>`, the states after the T tokens. Backends with static shapes compile it per T (Generator asks for few: the chunk,
      * its powers of two, 1); the others once.
+     *
+     * $slots > 0: the batch form over slot pools (Generator's option slots): `tokens` Int64 [batch, T] (or `embeds` [batch, T, hidden]), `positions`
+     * Int64 [batch] (each row's position), `slots` Int64 [batch] (each row's slot, distinct), and every state a pool of $slots rows (stateSpec() with
+     * $slots as its leading dimension); row b reads and writes the states in slot slots[b]. `logits` [batch, vocab], `next` [batch], `top.*` [batch, K].
+     * Concurrent runs coalesce into one batch (dynamic batching) when they bind the same pools.
      */
-    abstract public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0): Graph;
+    abstract public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0, int $slots = 0): Graph;
 
     /**
      * The graph of $t tokens from the start with the logits of every one (training, scoring): input `tokens` (Int64 [t]); outputs `logits` (Float32 [t, vocab]) and `next`.

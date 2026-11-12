@@ -68,8 +68,9 @@ class Llama extends CausalLM
 
 
     /** $train: forward(): T tokens from position 0, no caches (attention() with the causal mask: the same attention), the logits of every token */
-    public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0): Graph
+    public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0, int $slots = 0): Graph
     {
+        if ($slots > 0) throw new \LogicException(static::class . '::decoder(): no batch form over slot pools yet (Qwen3_5 has it)');
         return $this->build($maxLen, null, $embedInGraph, true, $sampleK);
     }
 

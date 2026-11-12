@@ -81,6 +81,7 @@ typedef enum sk_program_op {
 	SKOP_ADAMW,                           /* one AdamW update of a parameter: (p, g, m, v, t) -> (p, m, v) */
 	SKOP_SHARD,                           /* x itself, laid out over a device mesh: attribute axes, per dimension the mesh axis it is split along (-1: whole) */
 	SKOP_PHILOX,                          /* random bits: Philox4x32-10 of a seed and a counter offset (UInt32 [shape]); one meaning on every backend */
+	SKOP_SET_ROWS,                        /* pool [S, ...] with rows idx[b] replaced by rows[b] (slot pools: per-sequence state, written per row) */
 	SKOP_SCAN,                            /* a loop over the leading axis of stacked tensors (sk_scan): step.body is the program of one iteration (below) */
 	SKOP_COUNT
 } sk_program_op;

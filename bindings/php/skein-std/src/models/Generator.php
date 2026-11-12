@@ -16,6 +16,12 @@ use Skein\Graph;
  * when a chunk does not fit in the device's memory; 1 feeds the prompt token by token, which is never the default), threads, and any other option of withBackend().
  * Chunks and steps run the same graph, so its weights are on the device once. A backend that compiles per shape (pjrt, iree) or replays CUDA graphs sees few sizes:
  * the chunk, then the rest of the prompt in powers of two, then 1.
+ *
+ * Slot pools (option slots => N, or 'auto': as many as fit in the device's memory next to the weights): the generator serves N sequences at once. The states
+ * are pools of N slots (CausalLM::decoder()'s batch form); each generate() takes a free slot before its first run and holds it until its last token, first
+ * come first served: when every slot is taken, the generate() waits (inside a Fiber, through the waiter, Skein\waiter()) until one is free. The runs of
+ * concurrent generate() calls in fibers coalesce into batches (dynamic batching, up to the context's max_batch rows a run). A generator without fibers
+ * runs its sequences one after another. step(), feed() and reset() are for the one sequence of a generator without slots.
  */
 final class Generator
 {
@@ -76,6 +82,7 @@ final class Generator
         }
         $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1]);
         $this->sampleK = (int)($options['sampleK'] ?? 0);
+        $this->chunk = max(1, min($maxLen, (int)($options['prefillChunk'] ?? 512)));
         if ($backend === 'onnxruntime' && !isset($opts['session_dir'])) {
             // weights that are mapped files are given to onnxruntime as files (it maps them and copies to the device straight from the mapping) instead of as memory it copies first
             $dir = \Skein\safetensors\Weights::cacheDir() . '/sessions';
@@ -88,6 +95,10 @@ final class Generator
         }
         if (($k = (int)($options['mtp'] ?? 0)) > 0) {
             $this->initSpeculative($k, $backend, $opts);
+            return;
+        }
+        if (isset($options['slots'])) {
+            $this->initSlots($options['slots'], $backend, array_diff_key($opts, ['slots' => 1]));
             return;
         }
         $stateDev = [];   // per state: the device it lives on (null: host memory)
@@ -261,6 +272,189 @@ final class Generator
             $this->accepted += $m;
             $new = array_slice($p, 0, $m + 1);
         }
+    }
+
+    /** slot pools: the number of slots (0: none), the free ones (lowest first), the generate() calls waiting for one (first come first served) */
+    public private(set) int $slots = 0;
+    private array $freeSlots = [];
+    /** @var list<array{resource, resource}> */
+    private array $slotWaiters = [];
+    /** slot pools: the sequences that took a slot, in the order they took it (Generator::$admitted: tests and statistics) */
+    public private(set) int $admitted = 0;
+
+    /** the statistics of the graph it runs (Graph::stats(): its plans, dynamic batching) */
+    public function stats(): array
+    {
+        return $this->graph->stats();
+    }
+
+    /** the bytes of one slot's states (every pool's row) */
+    private function slotBytes(): int
+    {
+        $n = 0;
+        foreach ($this->model->stateSpec($this->maxLen) as [$dt, $shape]) $n += (int)array_product($shape) * $dt->byteSize();
+        return $n;
+    }
+
+    private function initSlots(int|string|bool $slots, string $backend, array $opts): void
+    {
+        if ($this->graphMode || isset($opts['devices'])) {
+            throw new \LogicException('The option slots does not go with cuda_graph or devices (yet)');
+        }
+        if ($slots === 'auto' || $slots === true) {   // as many as fit: the device's memory less the weights and a tenth, at most 64
+            $mem = 0;
+            foreach (\Skein\devices() as $d) {
+                if ($this->device && ($d['backend'] . ':' . $d['name'] === $backend . ':' . $this->device->name || $d['name'] === $this->device->name)) $mem = max($mem, (int)$d['memory_bytes']);
+            }
+            $w = 0;
+            foreach ($this->model->weights->names() as $n) $w += $this->model->weights->byteLength($n);
+            $slots = $mem > 0 ? (int)min(64, max(0, intdiv((int)($mem * 0.9) - $w, max(1, $this->slotBytes())))) : 1;
+        }
+        $slots = (int)$slots;
+        if ($slots < 1) {
+            throw new \Skein\DoesNotFitException(sprintf('Not one slot of %d tokens (%.1f MB of states) fits next to the weights', $this->maxLen, $this->slotBytes() / 1e6));
+        }
+        $this->slots = $slots;
+        $this->freeSlots = range(0, $slots - 1);
+        $this->graph = $this->underContext($this->model->decoder($this->maxLen, $this->embedInGraph, $this->sampleK, $slots)->withBackend($backend, $backend === 'reference' ? [] : $opts));
+        $spec = [];
+        foreach ($this->model->stateSpec($this->maxLen) as $name => [$dt, $shape]) {
+            $shape[0] = $slots;
+            $spec[$name] = [$dt, $shape];
+        }
+        $this->state = array_map(fn(Tensor $t) => $this->device ? $t->to($this->device) : $t, $this->model->newState($this->maxLen, $spec));
+        $this->bucketed = in_array($backend, ['pjrt', 'iree'], true);
+    }
+
+    /**
+     * Takes $n free slots, first come first served: waits through the waiter (in a fiber) while the slots are taken. A request for more slots than the
+     * pools have fails at once (Skein\DoesNotFitException). @return list<int> the slots
+     */
+    private function acquireSlots(int $n = 1): array
+    {
+        if ($n > $this->slots) {
+            throw new \Skein\DoesNotFitException("$n slots asked of a pool of {$this->slots}");
+        }
+        if (count($this->freeSlots) < $n || $this->slotWaiters) {
+            $waiter = \Skein\waiter();
+            if ($waiter === null || \Fiber::getCurrent() === null) {
+                throw new \LogicException("Every slot is taken: a generate() waits for one only inside a Fiber with a waiter (Skein\\set_waiter())");
+            }
+            $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($pair[0], false);
+            $this->slotWaiters[] = [$pair, $n];
+            try {
+                do {
+                    $waiter($pair[0]);
+                    while (($r = fread($pair[0], 64)) !== false && $r !== '') {}   // (drained)
+                } while ($this->slotWaiters[0][0] !== $pair || count($this->freeSlots) < $n);
+            } finally {
+                foreach ($this->slotWaiters as $i => [$pr]) if ($pr === $pair) array_splice($this->slotWaiters, $i, 1);
+                fclose($pair[0]);
+                fclose($pair[1]);
+            }
+        }
+        $this->admitted++;
+        $got = array_splice($this->freeSlots, 0, $n);
+        $this->wakeSlotWaiter();
+        return $got;
+    }
+
+    private function releaseSlots(array $slots): void
+    {
+        $this->freeSlots = array_merge($this->freeSlots, $slots);
+        sort($this->freeSlots);
+        $this->wakeSlotWaiter();
+    }
+
+    /** the first waiting generate() goes on when its slots are free */
+    private function wakeSlotWaiter(): void
+    {
+        if ($this->slotWaiters && count($this->freeSlots) >= $this->slotWaiters[0][1]) fwrite($this->slotWaiters[0][0][1], 'x');
+    }
+
+    /** generate() over a slot of the pools */
+    private function generateInSlot(array $prompt, int $maxNew, ?Sampler $sampler, array $stop): \Generator
+    {
+        $n = count($prompt);
+        if ($n > $this->maxLen) {
+            throw new \OverflowException("A prompt of $n tokens in a context of {$this->maxLen}");
+        }
+        [$slot] = $this->acquireSlots(1);
+        try {
+            // a sequence's own inputs and outputs are small and stay in host memory: reading a device tensor would wait for the run in flight (another
+            // sequence's), and the sequences would take turns instead of coalescing
+            $seq = (object)['position' => 0, 'slotT' => self::scalar($slot), 'posT' => self::scalar(0), 'nextT' => self::scalar(0), 'topV' => null, 'topI' => null, 'logitsT' => null];
+            if ($this->sampleK > 0) {
+                $seq->topV = (new Buffer(4 * $this->sampleK))->view(DType::Float32, [1, $this->sampleK]);
+                $seq->topI = (new Buffer(8 * $this->sampleK))->view(DType::Int64, [1, $this->sampleK]);
+            }
+            $last = array_pop($prompt);
+            for ($i = 0; $i < count($prompt);) {   // the prompt a chunk at a time (no answer wanted)
+                $t = min($this->chunk, count($prompt) - $i);
+                if ($this->bucketed) $t = 1 << (int)floor(log($t, 2));
+                $this->runInSlot($seq, array_slice($prompt, $i, $t), 'none');
+                $i += $t;
+            }
+            $next = $this->nextInSlot($seq, $last, $sampler);
+            for ($i = 0; $i < $maxNew; $i++) {
+                yield $next;
+                if (in_array($next, $stop, true) || $i + 1 === $maxNew) {
+                    return;
+                }
+                $next = $this->nextInSlot($seq, $next, $sampler);
+            }
+        } finally {
+            $this->releaseSlots([$slot]);
+        }
+    }
+
+    private function nextInSlot(object $seq, int $token, ?Sampler $sampler): int
+    {
+        if ($sampler === null && $this->sampleK === 0) {
+            return $this->runInSlot($seq, [$token], 'next');
+        }
+        if ($this->sampleK > 0) {
+            $this->runInSlot($seq, [$token], 'top');
+            [$v, $ix] = [$seq->topV->jsonSerialize()[0], $seq->topI->jsonSerialize()[0]];
+            return $sampler === null ? (int)$ix[0] : $sampler->sampleCandidates($v, $ix);
+        }
+        $this->runInSlot($seq, [$token], 'logits');
+        return $sampler->sample($seq->logitsT);
+    }
+
+    /** $tokens through the batch form for the sequence $seq (one row): its slot's states advance; $want: 'next' (returned), 'top', 'logits' or 'none' */
+    private function runInSlot(object $seq, array $tokens, string $want): int
+    {
+        $n = count($tokens);
+        if ($seq->position + $n > $this->maxLen) {
+            throw new \OverflowException("The context of {$this->maxLen} tokens is full");
+        }
+        $seq->posT = self::scalar($seq->position);
+        $inputs = ['positions' => $seq->posT, 'slots' => $seq->slotT] + $this->state;
+        if ($this->embedInGraph) {
+            $inputs['tokens'] = Buffer::fromString(pack('q*', ...$tokens))->view(DType::Int64, [1, $n]);
+        } else {
+            $rows = $this->model->weights->rows($this->model->embeddingTable(), $tokens, [1, $n, $this->model->hiddenSize()]);
+            if ($rows->dtype !== $this->model->dtype) $rows = (new Graph(['e' => \Skein\cast($rows, $this->model->dtype)]))->withBackend('reference')->compute([])[0];
+            $inputs['embeds'] = $rows;
+        }
+        $into = [];
+        foreach ($this->state as $k => $t) {
+            $into["out.$k"] = $t;   // (the pools are written in place: every sequence's runs write into the same tensors)
+        }
+        if ($want === 'top') {
+            $into['top.values'] = $seq->topV;
+            $into['top.indices'] = $seq->topI;
+        } elseif ($want === 'logits') {
+            $seq->logitsT ??= (new Buffer(4 * $this->model->vocabSize()))->view(DType::Float32, [1, $this->model->vocabSize()]);
+            $into['logits'] = $seq->logitsT;
+        } else {
+            $into['next'] = $seq->nextT;
+        }
+        $this->graph->computeInto($into, $inputs);
+        $seq->position += $n;
+        return $want === 'next' ? (int)$seq->nextT[0] : 0;
     }
 
     private static function scalar(int $v, int $n = 1): Tensor
@@ -444,6 +638,10 @@ final class Generator
         $sampler = $temp > 0 ? new Sampler($temp, (float)($sampling['top_p'] ?? 1.0), (int)($sampling['top_k'] ?? 0), $sampling['seed'] ?? null) : null;
         if (!$prompt) {
             throw new \InvalidArgumentException('The prompt is empty');
+        }
+        if ($this->slots > 0) {
+            yield from $this->generateInSlot($prompt, $maxNew, $sampler, $stop);
+            return;
         }
         if ($this->mtpK > 0) {
             if ($sampler !== null) {

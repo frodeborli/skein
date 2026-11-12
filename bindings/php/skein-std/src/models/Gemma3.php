@@ -35,8 +35,9 @@ class Gemma3 extends CausalLM
         return $spec;
     }
 
-    public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0): Graph
+    public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0, int $slots = 0): Graph
     {
+        if ($slots > 0) throw new \LogicException(static::class . '::decoder(): no batch form over slot pools yet (Qwen3_5 has it)');
         return $this->build($maxLen, $embedInGraph, $sampleK);
     }
 

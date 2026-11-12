@@ -67,7 +67,21 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
   numerics could then depend on the rows it ran with (a GEMM over 4 rows may sum in another order than over 1). Batched results equal the solo run within
   the operations' contracts; they are bit-identical only with `'accurate'`.
 - Version 1: calls with the same per-row shapes coalesce (no ragged packing); a call larger than `max_batch` runs alone; backends that run asynchronously
-  (onnxruntime, pjrt, iree, ggml: a worker thread of the plugin runs its runs in order) coalesce; onnxruntime plans that replay CUDA graphs run synchronously, so their calls run one after another. Slot pools for per-sequence state (KV caches) are the next step.
+  (onnxruntime, pjrt, iree, ggml: a worker thread of the plugin runs its runs in order) coalesce; onnxruntime plans that replay CUDA graphs run synchronously, so their calls run one after another.
+
+**Slot pools** (per-sequence state: KV caches, recurrent states)
+- `Skein\set_rows($pool, $slots, $rows)`: `$pool` [S, ...] with row `$slots[b]` replaced by `$rows[b]`. `attention_kv(..., slots: $slots)`: the caches
+  are pools [S, Hk, MAX, D], the position is per row (Int64 [B]), and row b reads and writes the cache of slot `$slots[b]`. Both are named operations
+  with decompositions (a `where` over the pool; a gather of the rows' caches, a per-row causal mask); ggml claims both (`ggml_set_rows` in place, flash
+  attention per row over a view of its slot).
+- The batch analysis knows a pool that the rows write per row: it may only be written further or be a result. Concurrent calls that bind the same pool and
+  write it into the same destination coalesce; the composed run writes the pool once. The slots of one batch must be distinct (the caller's part).
+  Runs that write a pool take turns even with batching off (a run writes the pool as a whole).
+- `CausalLM::decoder($maxLen, $embedInGraph, $sampleK, slots: S)` is the batch form: `tokens` [batch, T], `positions` [batch], `slots` [batch], every
+  state a pool of S rows (Qwen3_5 has it; a row at position 0 starts with zero recurrent states). `new Generator($model, $maxLen, ['slots' => S])`
+  (or `'auto'`: as many as fit next to the weights) serves S sequences: each `generate()` takes a free slot first come first served and holds it until
+  its last token; while every slot is taken it waits through the waiter (`Skein\waiter()`, inside a Fiber). Concurrent `generate()` calls in fibers
+  coalesce into batches of up to `max_batch` rows. A pool of no slot is `Skein\DoesNotFitException` at once.
 
 **Context and priority**
 Settings live in one immutable `Skein\Context` (`with*()` returns a copy): `priority`, `matmulPrecision`, `deterministic`, `fusedKernels`,

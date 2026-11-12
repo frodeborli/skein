@@ -552,3 +552,17 @@ backward products), elementwise 40 ms.
    on large tensors; they appear in every decomposition with a softmax or a mask.
 6. **AdamW in place on the caller's tensors.** OPT_STEP_ADAMW updates its operands in place; with Skein's functional semantics the plugin copies
    p, m and v first (3 copies of the trainable parameters per step; negligible for LoRA, a full fine-tune's parameter memory times 3).
+
+## Round 28: slot pools
+
+- `set_rows(pool, slots, rows)` is `ggml_set_rows` on the pool leaf seen as rows [R, S], in place (the pool is an alias target: its result is a view
+  of the bound memory). Claimed only for a pool that is an input of the program and that nothing reads after the write (the take of the rows'
+  states before it is an ancestor).
+- `attention_kv` with slots: the positions and the slots are read on the host before a run (inputs, or inputs concatenated: the calls of a coalesced
+  run). The new keys and values go in with one `ggml_set_rows` per cache at rows computed on the host (positions layout: slot * MAX + p + t of rows
+  [D * Hk]; heads layout: (slot * Hk + h) * MAX + p + t of rows [D]). Attention is one flash attention per row over a view of its slot: the view is
+  made once with offset 0 and its offset (slot * MAX * Hk * D) is set before each run, after the allocation (ggml-cuda's graph capture sees the
+  changed address and updates). Each row has its own Float16 mask tensor (a view per row of one mask broke ggml-vulkan's offset alignment).
+- rope with positions per row [B, 1, T]: the B * T tokens as one sequence ([D, H, T * B]).
+- Reading a ggml device tensor from the host takes the plugin's lock that the worker holds while a run executes: a Generator with slots keeps each
+  sequence's small inputs and outputs in host memory, else a sequence's read waits for the other's run and the two never coalesce.
