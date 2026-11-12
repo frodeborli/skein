@@ -62,7 +62,10 @@ ZEND_BEGIN_MODULE_GLOBALS(skein)
 	zend_string *ini_backend;
 	zval waiter;
 	zval *call_waiter;                /* the waiter of the running compute() (its context's, or its graph's); NULL: the default */
-	void *in_waiter;                     /* the fiber (or 1: no fiber) whose waiter is running: compute() there blocks; other fibers go async */
+	void **in_waiter;                    /* the fibers (or 1: no fiber) whose waiter is running: compute() there blocks; other fibers go async. A set, not a
+	                                      * stack: fibers enter and leave their waiters in any order (a saved-and-restored pointer left a fiber marked that had
+	                                      * left; a later fiber at its address then ran every compute() synchronously: the chat server's calls stopped coalescing) */
+	uint32_t n_in_waiter, cap_in_waiter;
 	bool ready;
 	/* Skein\eager(): the backend (NULL: off) and its options; the inputs' values (an array of Tensors) and their bindings; the generation */
 	zend_string *eager_backend;

@@ -33,7 +33,8 @@ PHP_FUNCTION(Skein_waiter)
 /* the waiter, or NULL when there is none or one is running already (a compute() inside a waiter stays synchronous) */
 zval *ps_waiter(void)
 {
-	if (PSG(in_waiter) && PSG(in_waiter) == (EG(active_fiber) ? (void *)EG(active_fiber) : (void *)1)) return NULL;
+	void *me = EG(active_fiber) ? (void *)EG(active_fiber) : (void *)1;
+	for (uint32_t i = 0; i < PSG(n_in_waiter); i++) if (PSG(in_waiter)[i] == me) return NULL;
 	if (PSG(call_waiter)) return PSG(call_waiter);
 	if (Z_TYPE(PSG(waiter)) == IS_UNDEF) return NULL;
 	return &PSG(waiter);
@@ -43,7 +44,9 @@ void ps_job_rshutdown(void)
 {
 	zval_ptr_dtor(&PSG(waiter));
 	ZVAL_UNDEF(&PSG(waiter));
+	if (PSG(in_waiter)) efree(PSG(in_waiter));
 	PSG(in_waiter) = NULL;
+	PSG(n_in_waiter) = PSG(cap_in_waiter) = 0;
 }
 
 static php_stream *job_stream(sk_job *job)
@@ -76,11 +79,12 @@ bool ps_job_wait_with(sk_job *job, zval *waiter)
 	if (!(s = job_stream(job))) { zend_throw_exception(zend_ce_exception, "Cannot make the stream of a job", 0); return false; }
 	php_stream_to_zval(s, &stream);
 	while (state == SK_JOB_RUNNING) {
-		void *prev = PSG(in_waiter);
-		PSG(in_waiter) = EG(active_fiber) ? (void *)EG(active_fiber) : (void *)1;
+		void *me = EG(active_fiber) ? (void *)EG(active_fiber) : (void *)1;
+		if (PSG(n_in_waiter) == PSG(cap_in_waiter)) { PSG(cap_in_waiter) = PSG(cap_in_waiter) ? 2 * PSG(cap_in_waiter) : 8; PSG(in_waiter) = erealloc(PSG(in_waiter), PSG(cap_in_waiter) * sizeof(void *)); }
+		PSG(in_waiter)[PSG(n_in_waiter)++] = me;
 		ZVAL_UNDEF(&ret);
 		call_user_function(NULL, NULL, waiter, &ret, 1, &stream);
-		PSG(in_waiter) = prev;
+		for (uint32_t i = 0; i < PSG(n_in_waiter); i++) if (PSG(in_waiter)[i] == me) { PSG(in_waiter)[i] = PSG(in_waiter)[--PSG(n_in_waiter)]; break; }
 		zval_ptr_dtor(&ret);
 		if (EG(exception)) { ok = false; break; }
 		/* readable: the job wants attention. That is its end, or (a call waiting for a coalesced run) its turn to start the next run: the waiter
