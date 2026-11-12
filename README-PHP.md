@@ -84,6 +84,8 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
   (or `'auto'`: as many as fit next to the weights) serves S sequences: each `generate()` takes a free slot first come first served and holds it until
   its last token; while every slot is taken it waits through the waiter (`Skein\waiter()`, inside a Fiber). Concurrent `generate()` calls in fibers
   coalesce into batches of up to `max_batch` rows. A pool of no slot is `Skein\DoesNotFitException` at once.
+- `bindings/php/examples/chat/server.php`: an OpenAI-style `/v1/completions` server on fibers over one such Generator (`load.php` is its load test).
+  The 27B at 8 concurrent sequences: docs/benchmarks/qwen38-27b-3090.md.
 
 **Context and priority**
 Settings live in one immutable `Skein\Context` (`with*()` returns a copy): `priority`, `matmulPrecision`, `deterministic`, `fusedKernels`,

@@ -1,0 +1,52 @@
+<?php
+/**
+ * Skein on the 27B, batched decode through slot pools (the protocol of llama.cpp's batched-bench and vllm_bench.py: B sequences of a 128-token prompt,
+ * 128 new tokens each): php skein_batch.php <file.gguf | model dir> <device: ggml-cuda:0 | ort> <B list, e.g. 1,2,4,8> [new tokens, 128] [prompt tokens, 128]
+ * One Generator with slots = the largest B; per B a warm-up round (each composition of calls compiles once), then B fibers, each a generate() of its own
+ * prompt. Prints per B: the aggregate tokens/s of the decode phase (from the moment every sequence has its first token: llama.cpp's TG phase), end to
+ * end (prompts included), and per sequence.
+ */
+require (getenv('SKEIN_STD') ?: __DIR__ . '/../../../bindings/php/skein-std') . '/vendor/autoload.php';
+use Buffers\DType;
+[, $file, $device, $bs] = $argv + [2 => 'ggml-cuda:0', 3 => '1,2,4,8'];
+$new = (int)($argv[4] ?? 128); $plen = (int)($argv[5] ?? 128);
+$bs = array_map('intval', explode(',', $bs));
+$base = json_decode(file_get_contents(__DIR__ . '/../../../docs/baselines/qwen27b-3090.tokens.json'), true, 16, JSON_THROW_ON_ERROR);
+$ort = $device === 'ort';
+$model = Skein\models\load($file, $ort ? DType::Float16 : DType::Float32);
+$tok = $ort ? Skein\tokenizers\load($file) : $model->weights->tokenizer();
+$ids = [...$tok->encode($base['prompt']), ...$base['tokens']];
+$prompts = [];
+for ($k = 0; $k < max($bs); $k++) {   // distinct prompts of $plen tokens: the baseline's ids rotated
+    $r = array_merge(array_slice($ids, $k * 7 % count($ids)), $ids);
+    $prompts[] = array_slice($r, 0, $plen);
+}
+$opts = ($ort ? ['backend' => 'onnxruntime', 'providers' => ['cuda', 'cpu']] : ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false]) + ['slots' => max($bs), 'max_batch' => max(8, max($bs))];
+$gen = new Skein\models\Generator($model, $plen + $new + 8, $opts);
+Skein\set_waiter(fn($s) => Fiber::suspend($s));
+$round = function (int $b, int $n) use ($gen, $prompts) {
+    $fib = $streams = $times = [];
+    $t0 = microtime(true);
+    for ($k = 0; $k < $b; $k++) {
+        $p = $prompts[$k];
+        $fib[$k] = new Fiber(function () use ($gen, $p, $n, $k, &$times) { foreach ($gen->generate($p, $n) as $_) $times[$k][] = microtime(true); });
+        $streams[$k] = $fib[$k]->start();
+    }
+    while ($fib) {
+        $r = $streams; $w = $e = null;
+        if (!stream_select($r, $w, $e, 600)) throw new RuntimeException('timeout');
+        foreach ($r as $k => $_) { $s = $fib[$k]->resume(); if ($fib[$k]->isTerminated()) unset($fib[$k], $streams[$k]); else $streams[$k] = $s; }
+    }
+    return [$t0, $times];
+};
+foreach ($bs as $b) {
+    $round($b, 4);   // warm-up: the prefill and the decode compositions of $b calls compile
+    [$t0, $times] = $round($b, $new);
+    $start = max(array_map(fn($t) => $t[0], $times));
+    $end = max(array_map(fn($t) => end($t), $times));
+    $dec = 0;
+    foreach ($times as $t) foreach ($t as $x) if ($x > $start) $dec++;
+    $st = $gen->stats()['batching'];
+    echo json_encode(['B' => $b, 'device' => $device, 'decode_tok_s' => round($dec / ($end - $start), 1), 'end_to_end_tok_s' => round($b * $new / ($end - $t0), 1),
+        'per_sequence_tok_s' => round($dec / $b / ($end - $start), 1), 'coalesced_runs' => $st['coalesced_runs'], 'coalesced_calls' => $st['coalesced_calls']]), "\n";
+}

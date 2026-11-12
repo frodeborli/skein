@@ -8,7 +8,7 @@ memory_limit=-1
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
-use function Skein\{add, matmul, tanh, take, where, equal};
+use function Skein\{add, mul, matmul, tanh, take, where, equal};
 
 function F(array $v, array $shape): Buffers\Tensor { return Buffer::fromString(pack('f*', ...$v))->view(DType::Float32, $shape); }
 function I(array $v, array $shape): Buffers\Tensor { return Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, $shape); }
@@ -18,10 +18,9 @@ function far(array $a, array $b, float $tol): bool { foreach ($a as $i => $v) if
 $x = new Input('x', DType::Float32, [4, 64]);
 $m = F(array_map(fn($i) => sin($i * 0.3) / 8, range(0, 64 * 64 - 1)), [64, 64]);
 $small = new Graph(['y' => tanh(matmul($x, $m))]);
-$X = new Input('X', DType::Float32, [512, 512]);
-$M = F(array_map(fn($i) => cos($i * 0.7) / 32, range(0, 512 * 512 - 1)), [512, 512]);
+$X = new Input('X', DType::Float32, [512, 512]);   // (elementwise: ggml-metal declines Float32 products of more than 8 rows at 'medium')
 $h = $X;
-for ($i = 0; $i < 4; $i++) $h = tanh(add(matmul($h, $M), 0.5));
+for ($i = 0; $i < 4; $i++) $h = tanh(add(mul($h, $h), 0.5));
 $big = new Graph(['y' => $h]);
 $xv = F(array_map(fn($i) => cos($i * 0.11), range(0, 4 * 64 - 1)), [4, 64]);
 $Xv = F(array_map(fn($i) => sin($i * 0.013), range(0, 512 * 512 - 1)), [512, 512]);
