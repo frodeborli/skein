@@ -26,6 +26,40 @@ using namespace sk;
 
 struct sk_completion { sk_job *job; };
 
+namespace sk {
+
+/* rows of a tensor that pieces of a pipeline call share (a hand-over between stages, a result): the tensor, kept while a piece refers to it */
+struct RcT {
+	DLManagedTensorVersioned *t;
+	std::atomic<int> rc{1};
+	explicit RcT(DLManagedTensorVersioned *x) : t(x) {}
+};
+static void rct_release(void *p)
+{
+	RcT *r = (RcT *)p;
+	if (r->rc.fetch_sub(1) == 1) { if (r->t && r->t->deleter) r->t->deleter(r->t); delete r; }
+}
+struct Rows {
+	RcT *b = nullptr;
+	int axis = 0;
+	int64_t off = 0, n = 0;
+};
+
+/* a pipeline call's rows [start, start + rows) on their way through the stages: the values they hand to the next stage and their results */
+struct Piece {
+	int64_t start = 0, rows = 0;
+	size_t stage = 0;
+	std::map<std::string, Rows> vals;       /* by name: a hand-over ("#<step>") or a requested output */
+	sk_job *sub = nullptr;                  /* its run in the stage (a call of the stage's graph) */
+	std::vector<DLManagedTensorVersioned *> views;   /* the bindings and destinations of that run (deleted after it) */
+	std::vector<std::string> names;         /* the run's outputs */
+	~Piece() { for (auto &e : vals) rct_release(e.second.b); }
+};
+
+struct Pipeline;
+
+}
+
 struct sk_job {
 	sk_context *ctx = nullptr;
 	sk_graph *graph = nullptr;         /* held: it owns the bound program the job runs */
@@ -61,10 +95,16 @@ struct sk_job {
 	size_t member = 0;                 /* its place in it */
 	std::vector<sk_job *> members;     /* a coalesced run: its calls */
 	size_t live = 0;                   /* a coalesced run: the calls that have not taken their results yet */
-	/* a call of more rows than max_batch: run in parts (start, rows) one after another, then its results concatenated */
-	std::vector<std::pair<int64_t, int64_t>> parts;
-	size_t part_next = 0;
-	std::vector<DLManagedTensorVersioned *> part_results;   /* per part, per requested output */
+	bool borrowed_chan = false;        /* the channel is its pipeline call's (the run of a piece): not closed here */
+	/* a pipeline call (dynamic batching): its rows go through the stages of the graph in pieces, joined at the exit */
+	std::shared_ptr<sk::Pipeline> pipe;
+	std::vector<std::unique_ptr<sk::Piece>> pieces;    /* on their way, or held by a stage */
+	std::vector<std::vector<sk::Piece *>> held;         /* per stage: pieces that wait there for the rest of the call */
+	std::vector<int64_t> arrived;                       /* per stage: the call's rows that reached it */
+	std::vector<std::unique_ptr<sk::Piece>> out;       /* pieces through the last stage */
+	std::vector<std::string> onames;                    /* the requested outputs */
+	std::unordered_map<std::string_view, const sk_binding *> bind_at;   /* its bindings by name (made at the first piece that needs them) */
+	int64_t min_ns = 0;
 };
 
 namespace sk {
@@ -77,6 +117,7 @@ struct Batcher {
 	int64_t max_rows = 8;              /* rows per run (policy max_batch) */
 	int64_t max_tokens = 0;            /* tokens per run (policy max_batch_tokens; 0: no cap) */
 	uint64_t runs = 0, calls = 0;      /* coalesced runs and the calls they ran (stats) */
+	uint64_t passes = 0, rows_run = 0; /* every run of the graph's batched calls (coalesced or alone) and their rows (stats: a pipeline stage's passes) */
 	int64_t owed = 0;                  /* calls of runs whose callers have not taken their results: no run starts until they have (a caller that takes
 	                                    * its results goes on to its next call, which then runs with the waiting ones; else they leapfrog one at a time) */
 	~Batcher() { for (auto &e : graphs) sk_graph_release(e.second); }
@@ -87,11 +128,30 @@ struct Batcher {
 /* sk_run's job of a coalesced run: its batcher and calls (set before the backend can finish it) */
 static thread_local std::shared_ptr<Batcher> *tl_bat = nullptr;
 static thread_local std::vector<sk_job *> *tl_members = nullptr;
+/* sk_run's job of a piece of a pipeline call (pipe_submit()): the call whose channel it shares, its stage, and whether it must queue (a group of
+ * pieces that are to run as one) */
+static thread_local sk_job *tl_call = nullptr;
+static thread_local int tl_stage = 0;
+static thread_local const char *tl_device = nullptr;
+static thread_local bool tl_queue = false;
 
 
 /* ---- channels ---- */
 
+static bool chan_open_own(sk_job *j);
+/* the job's channel: its own, or (the run of a piece) its pipeline call's, which wakes the caller that waits for the call */
 static bool chan_open(sk_job *j)
+{
+	if (tl_call) {
+		if (tl_call->rfd < 0 && !chan_open_own(tl_call)) return false;
+		j->rfd = tl_call->rfd; j->wfd = tl_call->wfd; j->one_fd = tl_call->one_fd;
+		j->borrowed_chan = true;
+		return true;
+	}
+	return chan_open_own(j);
+}
+
+static bool chan_open_own(sk_job *j)
 {
 #ifdef __linux__
 	int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -119,6 +179,7 @@ static void chan_signal(sk_job *j)
 static void chan_drain(sk_job *j)
 {
 	uint8_t buf[64];
+	if (j->borrowed_chan) return;   /* (its pipeline call drains it, before it looks at its pieces)*/
 	while (read(j->rfd, buf, j->one_fd ? 8 : sizeof buf) > 0) {}
 }
 
@@ -159,7 +220,6 @@ static void job_complete(sk_completion *c, sk_status status, const char *message
 
 	j->status = status;
 	if (status != SK_OK) j->message = message ? message : "";
-	chan_signal(j);
 	if (j->bat) {   /* the device is free: the waiting calls go (their waiters run the next batch), a coalesced run's calls take their results */
 		/* done before the signals: a call woken earlier drains its channel, sees the run not done and waits again, and no signal would come (a hang
 		 * under load). Under the lock, so its calls (member_pump(), which holds it) neither take the results nor release this job before the signals;
@@ -168,11 +228,14 @@ static void job_complete(sk_completion *c, sk_status status, const char *message
 		std::vector<sk_job *> ms = j->members;
 		std::lock_guard<std::recursive_mutex> g(b->mu);
 		b->busy = false;
-		j->done.store(1, std::memory_order_release);   /* the job may be released from here on */
+		j->done.store(1, std::memory_order_release);   /* the job may be released from here on (its own signal after it, as its calls': its caller,
+		                                                * woken before, would see it running and wait for a signal that does not come) */
+		chan_signal(j);
 		for (sk_job *m : ms) if (m) chan_signal(m);
 		for (sk_job *q : b->q) chan_signal(q);
 		return;
 	}
+	chan_signal(j);
 	j->done.store(1, std::memory_order_release);   /* the job may be released from here on */
 }
 
@@ -187,28 +250,30 @@ void complete_from_host(sk_completion *c, sk_status status, const char *message)
 static void noop_release(void *) {}
 static void leaf_release(void *p) { release((sk_expr *)p); }
 
-/* on the polling thread, after the backend's work: copies into destinations, the results per requested output */
+/* on the polling thread, after the backend's work: copies into destinations, the results per requested output (those without a destination; the
+ * others' places in `results` are NULL) */
 static sk_status job_finish(sk_job *j)
 {
 	Bound *b = j->rp.b;
 	uint32_t nc = j->rp.c->prog->p.noutputs;
 	char what[200];
+	auto to_dst = [&](size_t i) { return !j->into.empty() && j->into[i]; };
+	bool fresh = false;
 
-	if (!j->into.empty()) {
-		for (size_t i = 0; i < b->amap.size(); i++) {
-			const Alias &al = b->amap[i];
-			const DLManagedTensorVersioned *src;
+	for (size_t i = 0; i < b->amap.size(); i++) {
+		const Alias &al = b->amap[i];
+		const DLManagedTensorVersioned *src;
 
-			snprintf(what, sizeof what, "output '%s'", i < j->rp.names.size() ? j->rp.names[i] : "result");
-			if (al.kind == ALIAS_COMPUTED) {
-				if (j->into[i] == j->dst[al.idx]) continue;
-				src = j->dst[al.idx] ? j->dst[al.idx] : j->outs[al.idx];
-			} else src = al.kind == ALIAS_INPUT ? j->rp.ins[al.idx] : j->rp.params[al.idx];
-			if (src != j->into[i] && copy_any(j->ctx, j->into[i], src, what) != SK_OK) return last_status();
-		}
-		return SK_OK;
+		if (!to_dst(i)) { fresh = true; continue; }
+		snprintf(what, sizeof what, "output '%s'", i < j->rp.names.size() ? j->rp.names[i] : "result");
+		if (al.kind == ALIAS_COMPUTED) {
+			if (j->into[i] == j->dst[al.idx]) continue;
+			src = j->dst[al.idx] ? j->dst[al.idx] : j->outs[al.idx];
+		} else src = al.kind == ALIAS_INPUT ? j->rp.ins[al.idx] : j->rp.params[al.idx];
+		if (src != j->into[i] && copy_any(j->ctx, j->into[i], src, what) != SK_OK) return last_status();
 	}
-	{
+	if (!fresh) return SK_OK;
+	if (j->into.empty()) {
 		bool simple = b->amap.size() == nc;   /* the common case: every requested output computed, once */
 		for (size_t i = 0; simple && i < b->amap.size(); i++) if (b->amap[i].kind != ALIAS_COMPUTED || b->amap[i].idx != (int32_t)i) simple = false;
 		if (simple) {
@@ -220,15 +285,18 @@ static sk_status job_finish(sk_job *j)
 		std::vector<int> uses(nc, 0);
 		std::vector<std::vector<DLManagedTensorVersioned *>> views(nc);
 
-		for (const Alias &al : b->amap) if (al.kind == ALIAS_COMPUTED) uses[al.idx]++;
+		for (size_t i = 0; i < b->amap.size(); i++) if (!to_dst(i) && b->amap[i].kind == ALIAS_COMPUTED) uses[b->amap[i].idx]++;
 		for (uint32_t k = 0; k < nc; k++) {
-			if (uses[k]) shared_view(j->outs[k], uses[k], views[k]);
+			if (uses[k] && j->outs[k]) shared_view(j->outs[k], uses[k], views[k]);
 			else if (j->outs[k] && j->outs[k]->deleter) j->outs[k]->deleter(j->outs[k]);
+			else if (uses[k] && j->dst[k]) for (int u = 0; u < uses[k]; u++) views[k].push_back(view_of(j->dst[k], noop_release, nullptr));   /* (written into another output's destination) */
 			j->outs[k] = nullptr;
 		}
 		std::vector<size_t> next(nc, 0);
-		for (const Alias &al : b->amap) {
-			if (al.kind == ALIAS_COMPUTED) j->results.push_back(views[al.idx][next[al.idx]++]);
+		for (size_t i = 0; i < b->amap.size(); i++) {
+			const Alias &al = b->amap[i];
+			if (to_dst(i)) j->results.push_back(nullptr);
+			else if (al.kind == ALIAS_COMPUTED) j->results.push_back(next[al.idx] < views[al.idx].size() ? views[al.idx][next[al.idx]++] : nullptr);
 			else if (al.kind == ALIAS_INPUT) j->results.push_back(view_of(j->rp.ins[al.idx], noop_release, nullptr));
 			else j->results.push_back(view_of(j->rp.params[al.idx], leaf_release, retain(b->params[al.idx])));
 		}
@@ -295,8 +363,8 @@ static void job_free(sk_job *j)
 {
 	for (DLManagedTensorVersioned *o : j->outs) if (o && o->deleter) o->deleter(o);
 	if (!j->results_taken) for (DLManagedTensorVersioned *r : j->results) if (r && r->deleter) r->deleter(r);
-	if (j->rfd >= 0) close(j->rfd);
-	if (!j->one_fd && j->wfd >= 0) close(j->wfd);
+	if (j->rfd >= 0 && !j->borrowed_chan) close(j->rfd);
+	if (!j->one_fd && j->wfd >= 0 && !j->borrowed_chan) close(j->wfd);
 	if (j->async && j->ctx && j->ctx->jobs) {
 		std::lock_guard<std::mutex> g(j->ctx->jobs->mu);
 		j->ctx->jobs->jobs.erase(j);
@@ -309,11 +377,13 @@ static void job_free(sk_job *j)
 }
 
 static void member_pump(sk_job *j);
+namespace sk { static void pipe_pump(sk_job *j); }
 
 static void job_wait_done(sk_job *j)
 {
 	while (!job_done(j)) {
 		if (j->queued) { member_pump(j); if (job_done(j)) break; }
+		if (j->pipe) { pipe_pump(j); if (job_done(j)) break; }
 		chan_wait(j, -1);
 		if (!job_done(j)) sched_yield();   /* readable: the flag follows the write by a few instructions */
 	}
@@ -321,7 +391,7 @@ static void job_wait_done(sk_job *j)
 
 static void job_cancel(sk_job *j)
 {
-	if (j->async && !job_done(j) && !j->cancelled && j->rp.c->be->b.cancel && j->pid == my_pid()) {
+	if (j->async && !job_done(j) && !j->cancelled && j->rp.c && j->rp.c->be->b.cancel && j->pid == my_pid()) {
 		j->cancelled = true;
 		j->rp.c->be->b.cancel(j->rp.c->be->b.state, j->rp.c->plan, &j->done_c);
 	}
@@ -359,27 +429,26 @@ void jobs_after_fork(sk_context *ctx)
  * Slot pools (batch.cpp): an output the rows write their slots of is written into a destination, the same for every call (with the same pool as
  * input): the composed graph computes it once, into that destination. */
 
-static bool batching_on(sk_graph *g, const std::vector<uint32_t> &req, bool into, int64_t *max_rows, int64_t *max_tokens)
+/* dynamic batching of g's calls for these outputs and destinations: the rows and tokens of a run (of stage `stage` of a pipeline, on `device`);
+ * *off: batching 'off' or deterministic, and runs that write a slot pool still take turns (one call a run: a run writes a pool as a whole) */
+static bool batching_on(sk_graph *g, const std::vector<uint32_t> &req, const std::vector<DLManagedTensorVersioned *> &into, int64_t *max_rows, int64_t *max_tokens,
+	bool *off, int stage, const char *device)
 {
 	if (g->batch_member) return false;
 	const BatchInfo &bi = batch_info(g);
 	if (!bi.ok) return false;
 	bool pool = false;
-	for (uint32_t k : req) {
-		if (bi.out_axis[k] == BATCH_POOL && into) pool = true;
-		else if (bi.out_axis[k] < 0) return false;   /* (an output the rows share: not split per call) */
+	for (size_t i = 0; i < req.size(); i++) {
+		int a = bi.out_axis[req[i]];
+		if (a == BATCH_POOL && !into.empty() && into[i]) pool = true;
+		else if (a < 0) return false;   /* (an output the rows share, or a pool returned: not split per call) */
 	}
-	if (batch_policy(g, max_rows, max_tokens)) return true;
-	if (pool) *max_rows = 1;   /* batching off: the runs that write slot pools still take turns, one call at a time (a run writes a pool as a whole) */
+	*off = false;
+	if (batch_policy(g, max_rows, max_tokens, stage, device)) return true;
+	*off = true;
+	*max_rows = 1;
+	if (max_tokens) *max_tokens = 0;
 	return pool;
-}
-
-/* a requested output is a slot pool (written whole by every run) */
-static bool has_pool(sk_graph *g, const std::vector<uint32_t> &req)
-{
-	const BatchInfo &bi = batch_info(g);
-	for (uint32_t k : req) if (bi.out_axis[k] == BATCH_POOL) return true;
-	return false;
 }
 
 static const sk_binding *binding_of(const std::vector<sk_binding> &b, const std::string &name)
@@ -436,9 +505,10 @@ static bool same_tensor(const DLTensor &a, const DLTensor &b, int skip_axis)
 static bool compatible(sk_graph *g, const sk_job *h, const sk_job *c)
 {
 	const BatchInfo &bi = batch_info(g);
-	if (c->req != h->req || c->into.empty() != h->into.empty()) return false;
-	for (size_t k = 0; k < c->req.size(); k++) {   /* a slot pool: written into the same tensor */
-		if (bi.out_axis[c->req[k]] != BATCH_POOL) continue;
+	if (c->req != h->req || c->into.size() != h->into.size()) return false;
+	for (size_t k = 0; k < c->into.size(); k++) {
+		if (!c->into[k] != !h->into[k]) return false;
+		if (!c->into[k] || bi.out_axis[c->req[k]] != BATCH_POOL) continue;   /* a slot pool: written into the same tensor */
 		const DLTensor &a = h->into[k]->dl_tensor, &b = c->into[k]->dl_tensor;
 		if ((char *)a.data + a.byte_offset != (char *)b.data + b.byte_offset || !same_tensor(a, b, -1)) return false;
 	}
@@ -533,119 +603,6 @@ static sk_graph *composed(sk_graph *g, Batcher *b, const std::vector<uint32_t> &
 	return g2;
 }
 
-/* one sk_apply of slice along axis a: rows [start, start + n) */
-static sk_expr *slice_rows(sk_context *ctx, sk_op_id slice_op, sk_expr *x, int a, int64_t start, int64_t n)
-{
-	std::vector<sk_dim> st(a + 1, sk_dim{ 0, nullptr, nullptr }), sp(a + 1, sk_dim{ 0, nullptr, nullptr });
-	std::vector<int64_t> step(a + 1, 1), omit(a + 1, 3);
-	st[a].value = start; sp[a].value = start + n; omit[a] = 0;
-	sk_attr at[4];
-	at[0].name = "start"; at[0].kind = SK_ATTR_DIMS; at[0].u.dims.data = st.data(); at[0].u.dims.count = st.size();
-	at[1].name = "stop"; at[1].kind = SK_ATTR_DIMS; at[1].u.dims.data = sp.data(); at[1].u.dims.count = sp.size();
-	at[2].name = "step"; at[2].kind = SK_ATTR_INTS; at[2].u.ints.data = step.data(); at[2].u.ints.count = step.size();
-	at[3].name = "omit"; at[3].kind = SK_ATTR_INTS; at[3].u.ints.data = omit.data(); at[3].u.ints.count = omit.size();
-	sk_value v; v.kind = SK_VALUE_EXPR; v.u.expr = x;
-	sk_expr *r = nullptr;
-	return sk_apply(ctx, slice_op, &v, 1, at, 4, &r, 1) == SK_OK ? r : nullptr;
-}
-
-/* the graph that runs rows [start, start + n) of a call: its batched inputs (named "<name>#all") sliced (made once per part); NULL after fail() */
-static sk_graph *part_graph(sk_graph *g, Batcher *b, const std::vector<uint32_t> &req, int64_t start, int64_t n)
-{
-	std::string key = "part:";
-	for (uint32_t k : req) key += std::to_string(k) + ",";
-	key += ";" + std::to_string(start) + "," + std::to_string(n);
-	auto it = b->graphs.find(key);
-	if (it != b->graphs.end()) return it->second;
-	const BatchInfo &bi = batch_info(g);
-	sk_context *ctx = g->ctx;
-	sk_op_id slice_op;
-	if (sk_op_lookup(ctx, "slice", &slice_op) != SK_OK) return nullptr;
-	std::vector<std::string> names;
-	std::vector<sk_expr *> outs;
-	for (uint32_t k : req) { outs.push_back(retain(g->outs[k])); names.push_back(g->out_names[k]); }
-	sk_graph *g1 = graph_with_outputs(g, names, outs);
-	if (!g1) return nullptr;
-	std::vector<sk_binding> binds;
-	std::vector<sk_expr *> made;
-	bool ok = true;
-	for (size_t i = 0; i < g->ins.size() && ok; i++) {
-		int a = bi.in_axis[i];
-		if (a < 0) continue;
-		const sk_expr *x = g->ins[i];
-		std::vector<sk_dim> dims(x->t.ndim);
-		for (int d = 0; d < x->t.ndim; d++) dims[d] = sk_dim{ x->t.dims[d], nullptr, x->dim_names ? x->dim_names[d] : nullptr };
-		sk_expr *in = nullptr, *sl = nullptr;
-		std::string nm = g->in_names[i] + "#all";
-		ok = sk_input(ctx, nm.c_str(), (sk_dtype)x->t.dtype, x->t.ndim, dims.data(), &in) == SK_OK;
-		if (ok) { made.push_back(in); ok = (sl = slice_rows(ctx, slice_op, in, a, start, n)) != nullptr; }
-		if (ok) { made.push_back(sl); sk_binding bd; bd.name = g->in_names[i].c_str(); bd.value.kind = SK_VALUE_EXPR; bd.value.u.expr = sl; binds.push_back(bd); }
-	}
-	sk_graph *g2 = nullptr;
-	if (ok) ok = sk_graph_with_inputs(g1, binds.data(), binds.size(), &g2) == SK_OK;
-	for (sk_expr *e : made) release(e);
-	sk_graph_release(g1);
-	if (!ok) return nullptr;
-	g2->batch_member = true;
-	g2->config = g->config;   /* (the graph's settings: its precision) */
-	b->graphs[key] = g2;
-	return g2;
-}
-
-/* the results of a call run in parts: per requested output the parts concatenated along its batch axis (a graph of its own on the graph's backend,
- * run here), into the call's destinations or as its results; false after fail() */
-static bool join_parts(sk_graph *g, sk_job *j)
-{
-	const BatchInfo &bi = batch_info(g);
-	sk_context *ctx = g->ctx;
-	size_t nr = j->req.size(), np = j->parts.size();
-	sk_op_id concat_op;
-	if (sk_op_lookup(ctx, "concat", &concat_op) != SK_OK) return false;
-	std::vector<std::string> names, inames;
-	std::vector<sk_expr *> outs, made;
-	std::vector<sk_binding> binds;
-	inames.reserve(nr * np);
-	bool ok = true;
-	for (size_t k = 0; k < nr && ok; k++) {
-		std::vector<sk_value> vs;
-		for (size_t q = 0; q < np && ok; q++) {
-			const DLTensor &t = j->part_results[q * nr + k]->dl_tensor;
-			sk_dtype dt;
-			std::vector<sk_dim> dims(t.ndim);
-			for (int d = 0; d < t.ndim; d++) dims[d] = sk_dim{ t.shape[d], nullptr, nullptr };
-			inames.push_back("p" + std::to_string(q) + "." + std::to_string(k));
-			sk_expr *in = nullptr;
-			ok = sk_dtype_from_dlpack(t.dtype, &dt) == SK_OK && sk_input(ctx, inames.back().c_str(), dt, t.ndim, dims.data(), &in) == SK_OK;
-			if (!ok) break;
-			made.push_back(in);
-			sk_value v; v.kind = SK_VALUE_EXPR; v.u.expr = in; vs.push_back(v);
-			sk_binding bd; bd.name = inames.back().c_str(); bd.value.kind = SK_VALUE_TENSOR; bd.value.u.tensor = j->part_results[q * nr + k]; binds.push_back(bd);
-		}
-		sk_expr *cat = nullptr;
-		sk_attr at; at.name = "axis"; at.kind = SK_ATTR_INT; at.u.i = bi.out_axis[j->req[k]];
-		if (ok) ok = sk_apply(ctx, concat_op, vs.data(), vs.size(), &at, 1, &cat, 1) == SK_OK;
-		if (ok) { outs.push_back(cat); names.push_back(g->out_names[j->req[k]]); }
-	}
-	sk_graph *gc = ok ? graph_with_outputs(g, names, outs) : nullptr;
-	if (!gc) for (sk_expr *e : outs) release(e);
-	for (sk_expr *e : made) release(e);
-	if (!gc) return false;
-	gc->batch_member = true;
-	gc->config = g->config;
-	sk_run_options o{ sizeof(sk_run_options), nullptr, 0, j->into.empty() ? nullptr : j->into.data(), j->into.size(), INT64_MAX };
-	sk_job *cj = nullptr;
-	sk_job_state cs;
-	ok = sk_run(gc, binds.data(), binds.size(), &o, &cj) == SK_OK && sk_job_wait(cj, -1, &cs) == SK_OK && cs == SK_JOB_DONE;
-	if (ok && j->into.empty()) {
-		std::vector<DLManagedTensorVersioned *> rs(nr, nullptr);
-		ok = sk_job_results(cj, rs.data(), nr) == SK_OK;
-		if (ok) j->results = rs;
-	}
-	if (cj) sk_job_release(cj);
-	sk_graph_release(gc);
-	return ok;
-}
-
 static void member_fail(sk_job *m, const char *msg)
 {
 	set_failed(m, last_status() != SK_OK ? last_status() : SK_E_BACKEND, msg);
@@ -662,14 +619,12 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	std::vector<sk_job *> ms;
 	std::vector<int64_t> rows;
 	int64_t total = 0, tokens = 0;
-	for (sk_job *c : b->q) {   /* first come, first served: the batch ends at the first call that does not fit (a call in parts runs alone) */
-		if (!ms.empty() && (total + c->rows > b->max_rows || (b->max_tokens > 0 && tokens + c->tokens > b->max_tokens) || !compatible(g, ms[0], c) || !c->parts.empty() || !ms[0]->parts.empty())) break;
+	for (sk_job *c : b->q) {   /* first come, first served: the batch ends at the first call that does not fit */
+		if (!ms.empty() && (total + c->rows > b->max_rows || (b->max_tokens > 0 && tokens + c->tokens > b->max_tokens) || !compatible(g, ms[0], c))) break;
 		ms.push_back(c); rows.push_back(c->rows); total += c->rows; tokens += c->tokens;
 	}
 	b->q.erase(b->q.begin(), b->q.begin() + (long)ms.size());
-	bool part = !ms[0]->parts.empty();
-	sk_graph *g2 = part ? part_graph(g, b, ms[0]->req, ms[0]->parts[ms[0]->part_next].first, ms[0]->parts[ms[0]->part_next].second)
-	                    : ms.size() == 1 ? g : composed(g, b, ms[0]->req, rows);   /* (one call: the graph itself) */
+	sk_graph *g2 = ms.size() == 1 ? g : composed(g, b, ms[0]->req, rows);   /* (one call: the graph itself) */
 	if (!g2) {
 		std::string msg = std::string("dynamic batching: ") + last_error()->message;
 		for (sk_job *m : ms) member_fail(m, msg.c_str());
@@ -680,15 +635,7 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	std::vector<std::string> nm;
 	std::vector<sk_binding> binds;
 	nm.reserve(g->ins.size() * ms.size());
-	if (part) {   /* a part: the batched inputs whole, under the part graph's names */
-		for (size_t i = 0; i < g->ins.size(); i++) {
-			const sk_binding *x = job_binding(ms[0], i);
-			if (!x) continue;
-			sk_binding bd = *x;
-			if (bi.in_axis[i] >= 0) { nm.push_back(g->in_names[i] + "#all"); bd.name = nm.back().c_str(); }
-			binds.push_back(bd);
-		}
-	} else if (ms.size() == 1) binds = ms[0]->binds;
+	if (ms.size() == 1) binds = ms[0]->binds;
 	else for (size_t i = 0; i < g->ins.size(); i++) {
 		if (bi.in_axis[i] < 0) {
 			const sk_binding *x = job_binding(ms[0], i);
@@ -703,12 +650,12 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 			binds.push_back(bd);
 		}
 	}
-	std::vector<DLManagedTensorVersioned *> into;
-	if (!ms[0]->into.empty() && !part)
+	std::vector<DLManagedTensorVersioned *> into;   /* per call and output (a slot pool once): its destination, or NULL (a result) */
+	if (!ms[0]->into.empty())
 		for (size_t m = 0; m < ms.size(); m++)
 			for (size_t k = 0; k < ms[m]->req.size(); k++) if (m == 0 || bi.out_axis[ms[m]->req[k]] != BATCH_POOL) into.push_back(ms[m]->into[k]);
 	std::vector<const char *> onames;   /* (one call: its outputs of the graph itself) */
-	if (ms.size() == 1 && !part) for (uint32_t k : ms[0]->req) onames.push_back(g->out_names[k].c_str());
+	if (ms.size() == 1) for (uint32_t k : ms[0]->req) onames.push_back(g->out_names[k].c_str());
 	sk_run_options o{ sizeof(sk_run_options), onames.empty() ? nullptr : onames.data(), onames.size(), into.empty() ? nullptr : into.data(), into.size(), 0 };
 	sk_job *p = nullptr;
 	std::shared_ptr<Batcher> hold = bp;
@@ -723,7 +670,7 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 		for (sk_job *q : b->q) chan_signal(q);
 		return;
 	}
-	b->runs++; b->calls += ms.size();
+	b->runs++; b->calls += ms.size(); b->passes++; b->rows_run += (uint64_t)total;
 	for (size_t m = 0; m < ms.size(); m++) { ms[m]->parent = p; ms[m]->member = m; ms[m]->owes = true; }
 	b->owed += (int64_t)ms.size();
 	if (!p->async) {   /* it ran here: the device is free again, the calls take their results */
@@ -745,30 +692,21 @@ static void member_pump(sk_job *j)
 	sk_job *p = j->parent;
 	if (!p || !job_done(p)) return;
 	if (!p->finished) { sk_job_state ps; sk_job_poll(p, &ps); clear_error(); }
-	if (p->state == SK_JOB_DONE && !j->parts.empty()) {   /* a part of a call run in parts: its results kept; the next part goes first in the queue */
-		for (size_t k = 0; k < j->req.size(); k++) { j->part_results.push_back(p->results[k]); p->results[k] = nullptr; }
-		p->members[0] = nullptr;
-		j->parent = nullptr;
-		owe_paid(j);
-		bool last = --p->live == 0;
-		if (++j->part_next < j->parts.size()) {
-			bp->q.push_front(j);
-			if (last) sk_job_release(p);
-			launch(j->graph, bp);
-			return;
-		}
-		bool ok = join_parts(j->graph, j);
-		for (DLManagedTensorVersioned *&r : j->part_results) if (r) { if (r->deleter) r->deleter(r); r = nullptr; }
-		if (ok) j->state = SK_JOB_DONE; else set_failed(j, last_status() != SK_OK ? last_status() : SK_E_BACKEND, last_error()->message);
-		j->finished = true;
-		j->done.store(1, std::memory_order_release);
-		lk.unlock();
-		if (last) sk_job_release(p);
-		return;
-	}
 	if (p->state == SK_JOB_DONE) {
-		size_t nr = j->req.size();
-		if (j->into.empty()) for (size_t k = 0; k < nr; k++) { j->results.push_back(p->results[j->member * nr + k]); p->results[j->member * nr + k] = nullptr; }
+		/* its results among the run's: one call, the graph's own outputs; several, per call its outputs (a slot pool once, among the first's) */
+		const BatchInfo &bi = batch_info(j->graph);
+		size_t nr = j->req.size(), np = 0, base = 0;
+		for (uint32_t k : j->req) if (bi.out_axis[k] == BATCH_POOL && !j->into.empty()) np++;
+		if (j->member > 0) base = nr + (j->member - 1) * (nr - np);
+		for (size_t k = 0, q = 0; k < nr; k++) {
+			bool pool = bi.out_axis[j->req[k]] == BATCH_POOL && !j->into.empty();
+			if (j->member > 0 && pool) { j->results.push_back(nullptr); continue; }
+			size_t at = base + (j->member > 0 ? q++ : k);
+			DLManagedTensorVersioned *r = at < p->results.size() ? p->results[at] : nullptr;
+			if (r) p->results[at] = nullptr;
+			j->results.push_back(r);
+		}
+		if (!j->into.empty() && std::find(j->into.begin(), j->into.end(), nullptr) == j->into.end()) j->results.clear();
 		j->state = SK_JOB_DONE;
 	} else set_failed(j, p->err.status, p->err.message, p->err.detail);
 	j->finished = true;
@@ -784,14 +722,407 @@ static void member_pump(sk_job *j)
 namespace sk {
 
 /* the coalesced runs of g and the calls they ran (stats) */
-void batch_counts(sk_graph *g, uint64_t *runs, uint64_t *calls)
+void batch_counts(sk_graph *g, uint64_t *runs, uint64_t *calls, uint64_t *passes, uint64_t *rows)
 {
 	std::shared_ptr<Batcher> b;
 	{ std::lock_guard<std::recursive_mutex> gl(g->mu); b = g->batcher; }
 	*runs = *calls = 0;
+	if (passes) *passes = 0;
+	if (rows) *rows = 0;
 	if (!b) return;
 	std::lock_guard<std::recursive_mutex> bl(b->mu);
 	*runs = b->runs; *calls = b->calls;
+	if (passes) *passes = b->passes;
+	if (rows) *rows = b->rows_run;
+}
+
+}
+
+/* ---- pipelines ----
+ * Dynamic batching runs at the level of pipeline stages. A graph whose calls are batched (batch.cpp) runs them through its pipeline: its stages in
+ * order, each a graph of its own (a share of the model on one device) with its own coalescing queue (the Batcher of that graph) and its own limits
+ * (max_batch, max_batch_tokens: the graph's settings, and the stage's own, config "stage.<index or device>.<key>"). A model on one device is a
+ * pipeline of one stage, the graph itself.
+ *
+ * A call is a pipeline call: its rows travel in pieces, each piece carrying the call, its first row and its number of rows. At each stage:
+ *   - a call that fits the stage's limits whole is held there until all its rows have arrived, then its pieces run as one pass (decode is
+ *     memory-bound: one pass of 16 rows costs about what a pass of 2 does);
+ *   - a larger call runs in passes of at most the limit, a piece handed on to the next stage as soon as its pass is done;
+ *   - the stage's queue merges whatever is waiting, pieces of any calls, first come first served, within its limits;
+ *   - holding never idles the stage: the pieces of other calls run meanwhile.
+ * The rows come together only at the exit: per requested output, by their place in the call, in the caller's order. A sequence has at most one
+ * step in flight (token n + 1 needs token n), so per-stage FIFO queues suffice; one sequence's decode never overlaps across stages, only prefill
+ * chunks and other sequences fill the gaps. Slot pools are per stage (each stage's graph reads and writes the pools of its own layers). */
+
+namespace sk {
+
+Pipeline::~Pipeline() { for (PStage &s : st) if (s.own) sk_graph_release(s.g); }
+
+/* the value of a backend option (quotes removed), or "" */
+static std::string option_value(const sk_graph *g, const char *key)
+{
+	size_t n = strlen(key);
+	for (const std::string &o : g->options) if (!o.compare(0, n, key) && o.size() > n && o[n] == '=') {
+		std::string v = o.substr(n + 1);
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		return v;
+	}
+	return "";
+}
+
+/* g's pipeline, made at its first batched call (the inputs decide a placement's unknown sizes): the stages of its placement, or g itself */
+static std::shared_ptr<Pipeline> pipeline_of(sk_graph *g, const sk_binding *inputs, size_t n)
+{
+	std::lock_guard<std::recursive_mutex> lk(g->mu);
+	if (g->pipeline) return g->pipeline;
+	auto pl = std::make_shared<Pipeline>();
+	if (placement_requested(g->options) && !pipeline_split(g, inputs, n, *pl)) return nullptr;
+	if (pl->st.empty()) pl->st.push_back(PStage{ g, false, option_value(g, "device") });
+	g->pipeline = pl;
+	return pl;
+}
+
+/* a view of rows [start, start + n) of t along `axis` (axis < 0: all of t); keep: the shared tensor the view holds a reference to */
+static DLManagedTensorVersioned *row_view(const DLManagedTensorVersioned *t, int axis, int64_t start, int64_t n, RcT *keep)
+{
+	if (keep) keep->rc++;
+	DLManagedTensorVersioned *v = view_of(t, keep ? rct_release : noop_release, keep);
+	if (axis >= 0 && axis < v->dl_tensor.ndim) {
+		DLTensor &d = v->dl_tensor;
+		d.byte_offset += (uint64_t)(start * d.strides[axis]) * ((d.dtype.bits * d.dtype.lanes + 7) / 8);
+		d.shape[axis] = n;
+	}
+	return v;
+}
+
+/* a piece's rows [k, rows) as a new piece; p keeps [0, k) */
+static Piece *piece_split(sk_job *j, Piece *p, int64_t k)
+{
+	j->pieces.emplace_back(new Piece());
+	Piece *q = j->pieces.back().get();
+	q->start = p->start + k; q->rows = p->rows - k; q->stage = p->stage;
+	for (auto &e : p->vals) {
+		Rows r = e.second;
+		r.b->rc++;
+		r.off += k; r.n -= k;
+		q->vals[e.first] = r;
+		e.second.n = k;
+	}
+	p->rows = k;
+	return q;
+}
+
+/* the outputs of each stage's graph that a call of these requested outputs computes (made once per set) */
+static const std::vector<std::vector<std::pair<uint32_t, int>>> &stage_outputs(sk_graph *g, Pipeline &pl, const std::vector<uint32_t> &req)
+{
+	std::lock_guard<std::mutex> lk(pl.mu);
+	auto it = pl.outs.find(req);
+	if (it != pl.outs.end()) return it->second;
+	std::vector<std::vector<std::pair<uint32_t, int>>> v(pl.st.size());
+	for (size_t s = 0; s < pl.st.size(); s++) {
+		sk_graph *sg = pl.st[s].g;
+		if (sg == g) { for (size_t k = 0; k < req.size(); k++) v[s].push_back({ req[k], (int)k }); continue; }
+		for (uint32_t o = 0; o < sg->out_names.size(); o++) {
+			const std::string &nm = sg->out_names[o];
+			if (nm[0] == '#') { auto lr = pl.last_reader.find(nm); if (lr != pl.last_reader.end() && lr->second > s) v[s].push_back({ o, -1 }); continue; }
+			for (size_t k = 0; k < req.size(); k++) if (g->out_names[req[k]] == nm) { v[s].push_back({ o, (int)k }); break; }
+		}
+	}
+	return pl.outs.emplace(req, std::move(v)).first->second;
+}
+
+/* the run of piece p in its stage (a call of the stage's graph); `queue`: it waits in the stage's queue even when the device is free (a group of
+ * pieces that are to run as one) */
+static sk_status piece_submit(sk_job *j, Piece *p, bool queue)
+{
+	Pipeline &pl = *j->pipe;
+	const PStage &ps = pl.st[p->stage];
+	sk_graph *sg = ps.g;
+	const BatchInfo &bi = batch_info(sg);
+	bool whole = p->start == 0 && p->rows == j->rows;
+	std::vector<sk_binding> binds;
+	if (sg == j->graph && whole) binds = j->binds;   /* (a call through one stage: its own bindings; a model has hundreds) */
+	else if (j->bind_at.empty()) for (const sk_binding &b : j->binds) j->bind_at.emplace(b.name, &b);
+	binds.reserve(sg->ins.size());
+	for (size_t i = 0; i < sg->ins.size() && !(sg == j->graph && whole); i++) {
+		const std::string &nm = sg->in_names[i];
+		sk_binding bd;
+		bd.name = nm.c_str();
+		if (nm[0] == '#') {   /* a hand-over from an earlier stage */
+			auto it = p->vals.find(nm);
+			if (it == p->vals.end()) return fail(SK_E_INTERNAL, "pipeline: stage %zu reads %s, which no earlier stage handed over", p->stage, nm.c_str());
+			const Rows &r = it->second;
+			bool all = r.off == 0 && r.axis < r.b->t->dl_tensor.ndim && r.n == r.b->t->dl_tensor.shape[r.axis];
+			bd.value.kind = SK_VALUE_TENSOR;
+			if (all) bd.value.u.tensor = r.b->t;
+			else { p->views.push_back(row_view(r.b->t, r.axis, r.off, r.n, r.b)); bd.value.u.tensor = p->views.back(); }
+		} else {
+			auto at = j->bind_at.find(nm);
+			const sk_binding *x = at == j->bind_at.end() ? nullptr : at->second;
+			if (!x) continue;   /* (missing: the stage's run says so) */
+			bd = *x;
+			if (!whole && x->value.kind == SK_VALUE_TENSOR && bi.in_axis[i] >= 0) { p->views.push_back(row_view(x->value.u.tensor, bi.in_axis[i], p->start, p->rows, nullptr)); bd.value.u.tensor = p->views.back(); }
+		}
+		binds.push_back(bd);
+	}
+	const auto &outs = stage_outputs(j->graph, pl, j->req)[p->stage];
+	std::vector<const char *> on;
+	std::vector<DLManagedTensorVersioned *> into;
+	bool any = false;
+	p->names.clear();
+	for (const auto &o : outs) {
+		p->names.push_back(sg->out_names[o.first]);
+		DLManagedTensorVersioned *d = o.second >= 0 && !j->into.empty() ? j->into[(size_t)o.second] : nullptr;
+		int a = bi.out_axis[o.first];
+		if (d && a >= 0 && !whole) { p->views.push_back(row_view(d, a, p->start, p->rows, nullptr)); d = p->views.back(); }
+		into.push_back(d);
+		if (d) any = true;
+	}
+	for (const std::string &s : p->names) on.push_back(s.c_str());
+	sk_run_options o{ sizeof(sk_run_options), on.data(), on.size(), any ? into.data() : nullptr, any ? into.size() : 0, j->min_ns };
+	tl_call = j; tl_stage = (int)p->stage; tl_device = ps.device.empty() ? nullptr : ps.device.c_str(); tl_queue = queue;
+	sk_status st = sk_run(sg, binds.data(), binds.size(), &o, &p->sub);
+	tl_call = nullptr; tl_stage = 0; tl_device = nullptr; tl_queue = false;
+	if (st == SK_OK && j->backend.empty()) j->backend = sk_job_backend(p->sub);
+	return st;
+}
+
+/* the rows a stage takes in one pass (its limits), and whether its runs coalesce at all */
+static int64_t stage_cap(sk_job *j, size_t s)
+{
+	const PStage &ps = j->pipe->st[s];
+	int64_t rows = 0, tokens = 0;
+	if (!batch_policy(ps.g, &rows, &tokens, (int)s, ps.device.empty() ? nullptr : ps.device.c_str())) return INT64_MAX;   /* (off: a call runs whole) */
+	int64_t per = j->rows > 0 ? std::max<int64_t>(1, j->tokens / j->rows) : 1;
+	if (tokens > 0) rows = std::min(rows, std::max<int64_t>(1, tokens / per));
+	return std::max<int64_t>(1, rows);
+}
+
+/* piece p reached its stage: held until the rest of its call has (a call that fits the stage whole: one pass), else run in passes of the stage's
+ * limit as soon as there are that many rows; false after fail() */
+static bool piece_arrive(sk_job *j, Piece *p)
+{
+	size_t s = p->stage;
+	int64_t cap = stage_cap(j, s);
+	std::vector<Piece *> &h = j->held[s];
+	j->arrived[s] += p->rows;
+	h.push_back(p);
+	std::vector<std::vector<Piece *>> groups;
+	bool last = j->arrived[s] == j->rows;
+	if (j->rows <= cap) {
+		if (last) { groups.push_back(h); h.clear(); }
+	} else {
+		int64_t n = 0;
+		for (Piece *x : h) n += x->rows;
+		while (n >= cap) {   /* a pass of exactly `cap` rows: the held pieces in order, the last one split */
+			std::vector<Piece *> g;
+			int64_t got = 0;
+			while (got < cap) {
+				Piece *x = h.front();
+				if (got + x->rows > cap) h.front() = piece_split(j, x, cap - got);
+				else h.erase(h.begin());
+				got += x->rows;
+				g.push_back(x);
+			}
+			groups.push_back(g);
+			n -= cap;
+		}
+		if (last && !h.empty()) { groups.push_back(h); h.clear(); }
+	}
+	for (auto &g : groups) {
+		for (Piece *x : g) if (piece_submit(j, x, g.size() > 1) != SK_OK) return false;
+		if (g.size() > 1 && g[0]->sub && g[0]->sub->queued) member_pump(g[0]->sub);   /* (the group runs as one when the device is free) */
+	}
+	return true;
+}
+
+static void piece_done(Piece *p)
+{
+	if (p->sub) { sk_job_release(p->sub); p->sub = nullptr; }
+	for (DLManagedTensorVersioned *v : p->views) v->deleter(v);
+	p->views.clear();
+}
+
+/* the results of the call: per requested output without a destination, its pieces' rows in order (one piece of all rows: its tensor) */
+static bool pipe_assemble(sk_job *j)
+{
+	std::vector<Piece *> ps;
+	for (auto &p : j->pieces) ps.push_back(p.get());
+	std::sort(ps.begin(), ps.end(), [](Piece *a, Piece *b) { return a->start < b->start; });
+	for (size_t k = 0; k < j->req.size(); k++) {
+		if (!j->into.empty() && j->into[k]) { j->results.push_back(nullptr); continue; }
+		const std::string &nm = j->onames[k];
+		std::vector<Rows> rs;
+		for (Piece *p : ps) { auto it = p->vals.find(nm); if (it == p->vals.end()) return fail(SK_E_INTERNAL, "pipeline: no rows of output '%s'", nm.c_str()), false; rs.push_back(it->second); }
+		if (rs.size() == 1 || rs[0].axis < 0) {
+			const Rows &r = rs[0];
+			bool all = r.axis < 0 || (r.off == 0 && r.n == r.b->t->dl_tensor.shape[r.axis]);
+			if (all && r.b->rc.load() == 1) { j->results.push_back(r.b->t); r.b->t = nullptr; }   /* (its own: handed over) */
+			else j->results.push_back(row_view(r.b->t, all ? -1 : r.axis, r.off, r.n, r.b));
+			continue;
+		}
+		/* the rows of several pieces: concatenated along the output's batch axis (a graph of its own, on the backend of the stage that made them) */
+		sk_graph *last = j->pipe->st.back().g;
+		sk_context *ctx = last->ctx;
+		sk_op_id concat_op;
+		if (sk_op_lookup(ctx, "concat", &concat_op) != SK_OK) return false;
+		std::vector<sk_value> vs;
+		std::vector<sk_expr *> made;
+		std::vector<std::string> inames;
+		std::vector<sk_binding> binds;
+		std::vector<DLManagedTensorVersioned *> views;
+		inames.reserve(rs.size());
+		bool ok = true;
+		for (size_t q = 0; q < rs.size() && ok; q++) {
+			DLManagedTensorVersioned *t = row_view(rs[q].b->t, rs[q].axis, rs[q].off, rs[q].n, rs[q].b);
+			views.push_back(t);
+			const DLTensor &d = t->dl_tensor;
+			sk_dtype dt;
+			std::vector<sk_dim> dims(d.ndim);
+			for (int a = 0; a < d.ndim; a++) dims[a] = sk_dim{ d.shape[a], nullptr, nullptr };
+			inames.push_back("p" + std::to_string(q));
+			sk_expr *in = nullptr;
+			ok = sk_dtype_from_dlpack(d.dtype, &dt) == SK_OK && sk_input(ctx, inames.back().c_str(), dt, d.ndim, dims.data(), &in) == SK_OK;
+			if (!ok) break;
+			made.push_back(in);
+			sk_value v; v.kind = SK_VALUE_EXPR; v.u.expr = in; vs.push_back(v);
+			sk_binding bd; bd.name = inames.back().c_str(); bd.value.kind = SK_VALUE_TENSOR; bd.value.u.tensor = t; binds.push_back(bd);
+		}
+		sk_expr *cat = nullptr;
+		sk_attr at; at.name = "axis"; at.kind = SK_ATTR_INT; at.u.i = rs[0].axis;
+		if (ok) ok = sk_apply(ctx, concat_op, vs.data(), vs.size(), &at, 1, &cat, 1) == SK_OK;
+		sk_graph *gc = ok ? graph_with_outputs(last, { nm }, { cat }) : nullptr;
+		for (sk_expr *e : made) release(e);
+		DLManagedTensorVersioned *r = nullptr;
+		if (gc) {
+			gc->batch_member = true;
+			gc->config = last->config;
+			sk_run_options o{ sizeof(sk_run_options), nullptr, 0, nullptr, 0, INT64_MAX };
+			ok = sk_run_sync(gc, binds.data(), binds.size(), &o, &r, 1) == SK_OK;
+			sk_graph_release(gc);
+		} else ok = false;
+		for (DLManagedTensorVersioned *v : views) v->deleter(v);
+		if (!ok) return false;
+		j->results.push_back(r);
+	}
+	return true;
+}
+
+static void pipe_fail(sk_job *j, sk_status st, const char *msg, const char *detail)
+{
+	std::string m = msg ? msg : "", d = detail ? detail : "";
+	for (auto &p : j->pieces) piece_done(p.get());
+	set_failed(j, st != SK_OK ? st : SK_E_BACKEND, m.c_str(), detail ? d.c_str() : nullptr);
+	j->finished = true;
+	j->done.store(1, std::memory_order_release);
+	if (j->rfd >= 0) chan_signal(j);
+}
+
+/* a pipeline call: its pieces whose runs are done go on to the next stage (or out); the results when every row is out. On the polling thread */
+static void pipe_pump(sk_job *j)
+{
+	if (j->finished) return;
+	if (j->rfd >= 0) {   /* drained before the pieces are looked at: a signal after this leaves it readable */
+		uint8_t buf[64];
+		while (read(j->rfd, buf, j->one_fd ? 8 : sizeof buf) > 0) {}
+	}
+	size_t S = j->pipe->st.size();
+	for (bool progress = true; progress;) {
+		progress = false;
+		std::vector<Piece *> on;
+		for (auto &p : j->pieces) if (p->sub) on.push_back(p.get());
+		for (Piece *p : on) {
+			sk_job_state st;
+			sk_job_poll(p->sub, &st);
+			clear_error();
+			if (st == SK_JOB_RUNNING || st == SK_JOB_NEEDS_HOST) continue;
+			progress = true;
+			if (st != SK_JOB_DONE) { pipe_fail(j, p->sub->err.status, p->sub->err.message, p->sub->err.detail); return; }
+			/* its results: hand-overs and outputs without a destination, kept as rows of the call */
+			bool fresh = false;
+			for (DLManagedTensorVersioned *d : p->sub->into) if (!d) fresh = true;
+			if (p->sub->into.empty() || fresh) {
+				std::vector<DLManagedTensorVersioned *> rs(p->names.size(), nullptr);
+				if (sk_job_results(p->sub, rs.data(), rs.size()) != SK_OK) { pipe_fail(j, last_status(), last_error()->message, nullptr); return; }
+				const BatchInfo &bi = batch_info(j->pipe->st[p->stage].g);
+				const auto &outs = stage_outputs(j->graph, *j->pipe, j->req)[p->stage];
+				for (size_t k = 0; k < rs.size(); k++) {
+					if (!rs[k]) continue;
+					if (p->names[k][0] == '#' && !device_is_host(rs[k]->dl_tensor.device)) {   /* a hand-over in device memory (a backend without host results): through the host */
+						DLManagedTensorVersioned *h = nullptr;
+						if (sk_transfer(nullptr, rs[k], "cpu", &h) != SK_OK) { for (size_t q = k; q < rs.size(); q++) if (rs[q] && rs[q]->deleter) rs[q]->deleter(rs[q]); pipe_fail(j, last_status(), last_error()->message, nullptr); return; }
+						if (rs[k]->deleter) rs[k]->deleter(rs[k]);
+						rs[k] = h;
+					}
+					Rows r;
+					r.b = new RcT(rs[k]);
+					r.axis = bi.out_axis[outs[k].first];
+					r.n = p->rows;
+					auto old = p->vals.find(p->names[k]);
+					if (old != p->vals.end()) rct_release(old->second.b);
+					p->vals[p->names[k]] = r;
+				}
+			}
+			piece_done(p);
+			p->stage++;
+			for (auto it = p->vals.begin(); it != p->vals.end();) {   /* hand-overs that no later stage reads */
+				auto lr = it->first[0] == '#' ? j->pipe->last_reader.find(it->first) : j->pipe->last_reader.end();
+				if (it->first[0] == '#' && (lr == j->pipe->last_reader.end() || lr->second < p->stage)) { rct_release(it->second.b); it = p->vals.erase(it); }
+				else ++it;
+			}
+			if (p->stage < S && !piece_arrive(j, p)) { pipe_fail(j, last_status(), last_error()->message, last_error()->detail); return; }
+		}
+	}
+	for (auto &p : j->pieces) if (p->stage < S) return;
+	if (!pipe_assemble(j)) { pipe_fail(j, last_status() != SK_OK ? last_status() : SK_E_BACKEND, last_error()->message, last_error()->detail); return; }
+	j->state = SK_JOB_DONE;
+	j->finished = true;
+	j->done.store(1, std::memory_order_release);
+	if (j->rfd >= 0) chan_signal(j);
+}
+
+/* a call of g whose rows are batched: through g's pipeline */
+static sk_status pipe_start(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, const std::vector<DLManagedTensorVersioned *> &into,
+	int64_t min_ns, sk_job **out)
+{
+	std::shared_ptr<Pipeline> pl = pipeline_of(g, inputs, ninputs);
+	if (!pl) return last_status();
+	sk_job *j = new sk_job;
+	j->ctx = g->ctx;
+	sk_context_retain(g->ctx);
+	j->pid = my_pid();
+	j->graph = g;
+	sk_graph_retain(g);
+	j->async = true;
+	j->pipe = pl;
+	j->req = req;
+	j->into = into;
+	j->min_ns = min_ns;
+	for (uint32_t k : req) j->onames.push_back(g->out_names[k]);
+	j->bnames.reserve(ninputs);
+	for (size_t i = 0; i < ninputs; i++) { j->bnames.push_back(inputs[i].name ? inputs[i].name : ""); j->binds.push_back(inputs[i]); j->binds.back().name = j->bnames.back().c_str(); }
+	j->rows = call_rows(g, j->binds);
+	if (j->rows < 0) {   /* (the batched inputs disagree, or one is missing: the run of the graph says how) */
+		j->rows = 1;
+		j->tokens = 1;
+	} else j->tokens = call_tokens(g, j->binds, j->rows);
+	j->held.resize(pl->st.size());
+	j->arrived.assign(pl->st.size(), 0);
+	j->pieces.emplace_back(new Piece());
+	Piece *p = j->pieces.back().get();
+	p->rows = j->rows;
+	register_job(g->ctx, j);
+	if (!piece_arrive(j, p)) {   /* (the first stage's run did not start: the error of sk_run) */
+		sk_status st = last_status();
+		std::string m = last_error()->message, d = last_error()->detail ? last_error()->detail : "";
+		bool hd = last_error()->detail != nullptr;
+		for (auto &q : j->pieces) piece_done(q.get());
+		job_free(j);
+		return fail_detail(st != SK_OK ? st : SK_E_BACKEND, m.c_str(), hd ? d.c_str() : nullptr);
+	}
+	pipe_pump(j);
+	*out = j;
+	return SK_OK;
 }
 
 }
@@ -821,6 +1152,13 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	}
 	if (opts && opts->ninto && opts->ninto != req.size()) return fail(SK_E_INVALID_ARGUMENT, "sk_run(): %zu destinations for %zu outputs", opts->ninto, req.size());
 	if (opts && opts->async_min_ns >= 0) min_ns = opts->async_min_ns;
+	std::vector<DLManagedTensorVersioned *> into;
+	if (opts && opts->ninto) into.assign(opts->into, opts->into + opts->ninto);
+	if (!tl_bat && !tl_call) {   /* a call of the caller's: through the graph's pipeline when its rows are batched */
+		int64_t mr = 0, mt = 0;
+		bool off = false;
+		if (batching_on(g, req, into, &mr, &mt, &off, 0, nullptr)) return pipe_start(g, inputs, ninputs, req, into, min_ns, out);
+	}
 	j = new sk_job;
 	if (tl_bat) {   /* a coalesced run (launch()): it holds the device, its calls take their results from it */
 		j->bat = *tl_bat;
@@ -839,8 +1177,8 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 		uint32_t nc = j->rp.c->prog->p.noutputs;
 		j->dst.assign(nc, nullptr);
 		j->outs.assign(nc, nullptr);
-		if (opts && opts->ninto) {
-			j->into.assign(opts->into, opts->into + opts->ninto);
+		if (!into.empty()) {
+			j->into = into;
 			for (size_t i = 0; i < j->rp.b->amap.size(); i++) {
 				const Alias &al = j->rp.b->amap[i];
 				if (al.kind == ALIAS_COMPUTED && !j->dst[al.idx]) j->dst[al.idx] = j->into[i];
@@ -850,7 +1188,8 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	std::shared_ptr<Batcher> hold;   /* dynamic batching: this run holds the device while it runs asynchronously */
 	{
 		int64_t max_rows = 0, max_tokens = 0;
-		if (!j->bat && batching_on(g, req, opts && opts->ninto, &max_rows, &max_tokens)) {
+		bool off = false;
+		if (!j->bat && tl_call && batching_on(g, req, into, &max_rows, &max_tokens, &off, tl_stage, tl_device)) {   /* a piece of a pipeline call, in its stage */
 			{
 				std::lock_guard<std::recursive_mutex> gl(g->mu);
 				if (!g->batcher) g->batcher = std::make_shared<Batcher>();
@@ -861,10 +1200,8 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			hold->max_tokens = max_tokens;
 			std::vector<sk_binding> bs(inputs, inputs + ninputs);
 			int64_t rows = call_rows(g, bs);
-			bool split = rows > max_rows && max_rows > 0 && !has_pool(g, req);   /* more rows than a run takes: in parts (also for a caller that blocks: its wait runs them) */
-			if (hold->busy || !hold->q.empty() || hold->owed > 0 || split) {   /* the device is taken: this call waits for the next batch */
-				if (rows > 0 && (min_ns != INT64_MAX || split)) {
-					for (int64_t s = 0; split && s < rows; s += max_rows) j->parts.push_back({ s, std::min(max_rows, rows - s) });
+			if (hold->busy || !hold->q.empty() || hold->owed > 0 || tl_queue) {   /* the device is taken (or a group of pieces): this call waits for the next batch */
+				if (rows >= 0 && (min_ns != INT64_MAX || tl_queue)) {
 					if (!chan_open(j)) { job_free(j); return fail(SK_E_IO, "Cannot create the completion channel of a job"); }
 					j->queued = true;
 					j->async = true;
@@ -888,6 +1225,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			}
 		}
 	}
+	if (hold) { std::lock_guard<std::recursive_mutex> bl(hold->mu); hold->passes++; hold->rows_run += (uint64_t)std::max<int64_t>(0, call_rows(g, std::vector<sk_binding>(inputs, inputs + ninputs))); }
 	{
 		const sk_backend &b = j->rp.c->be->b;
 		bool go_async = b.run_async && j->rp.c->prog->p.noutputs && j->rp.b->nruns.load() > 0 && (uint64_t)j->rp.b->avg_ns.load() >= (uint64_t)min_ns && min_ns != INT64_MAX;
@@ -946,7 +1284,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 SK_API sk_status sk_job_waitable(sk_job *job, sk_waitable *out)
 {
 	if (job->rfd < 0) {   /* a job that finished synchronously has no channel yet: one that is readable at once */
-		if (!chan_open(job)) return fail(SK_E_IO, "Cannot create the completion channel of a job");
+		if (!chan_open_own(job)) return fail(SK_E_IO, "Cannot create the completion channel of a job");
 		chan_signal(job);
 	}
 	out->handle = job->rfd;
@@ -963,8 +1301,8 @@ static sk_status check_pid(sk_job *j)
 SK_API sk_status sk_job_poll(sk_job *job, sk_job_state *state)
 {
 	if (check_pid(job) != SK_OK) return last_status();
-	if (job->queued) {   /* a call waiting for (or in) a coalesced run */
-		member_pump(job);
+	if (job->queued || job->pipe) {   /* a call waiting for (or in) a coalesced run; a pipeline call */
+		if (job->pipe) pipe_pump(job); else member_pump(job);
 		if (!job_done(job)) { *state = SK_JOB_RUNNING; return SK_OK; }
 		*state = job->state;
 		report(job);
@@ -992,6 +1330,7 @@ SK_API sk_status sk_job_wait(sk_job *job, int64_t timeout_ns, sk_job_state *stat
 	while (job->async && !job_done(job)) {
 		int64_t left = -1;
 		if (job->queued) { member_pump(job); if (job_done(job)) break; }
+		if (job->pipe) { pipe_pump(job); if (job_done(job)) break; }
 		if (timeout_ns >= 0) {
 			left = std::chrono::duration_cast<std::chrono::nanoseconds>(end - std::chrono::steady_clock::now()).count();
 			if (left <= 0) break;
@@ -1005,7 +1344,7 @@ SK_API sk_status sk_job_results(sk_job *job, DLManagedTensorVersioned **out, siz
 {
 	if (job->state != SK_JOB_DONE) return fail(SK_E_STATE, "The job has not finished");
 	if (job->results_taken) return fail(SK_E_STATE, "The results of the job were taken already");
-	if (!job->into.empty()) return fail(SK_E_STATE, "The job wrote its results into the destinations it was given");
+	if (!job->into.empty() && std::find(job->into.begin(), job->into.end(), nullptr) == job->into.end()) return fail(SK_E_STATE, "The job wrote its results into the destinations it was given");
 	if (n != job->results.size()) return fail(SK_E_INVALID_ARGUMENT, "The job has %zu results, %zu requested", job->results.size(), n);
 	for (size_t i = 0; i < n; i++) out[i] = job->results[i];
 	job->results_taken = true;
@@ -1026,6 +1365,12 @@ SK_API void sk_job_release(sk_job *job)
 {
 	if (!job) return;
 	if (job->pid != my_pid()) return;   /* a job of the parent process: nothing is released that would wait for threads that do not exist here */
+	if (job->pipe) {   /* its pieces' runs (each released as a run is: an unfinished one cancelled or waited for) */
+		for (auto &p : job->pieces) piece_done(p.get());
+		job->pieces.clear();
+		job_free(job);
+		return;
+	}
 	if (job->queued && !job_done(job)) {
 		std::unique_lock<std::recursive_mutex> lk(job->bat->mu);
 		if (!job->parent) {   /* not started: it leaves the queue */

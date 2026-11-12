@@ -471,7 +471,13 @@ sk_status resolve(PPlan *pl)
 
 /* ---- planning ---- */
 
-struct AllowCtx { PPlan *pl; std::vector<pl_target *> devs; };
+struct AllowCtx {
+	PPlan *pl; std::vector<pl_target *> devs;
+	/* the typical sizes of every step and its shape values (what a backend that compiles per shape is asked about: it cannot say whether it runs an
+	 * operation of unknown sizes) */
+	std::vector<int64_t> typ;
+	std::vector<std::vector<int64_t>> typ_iv;
+};
 
 bool allow_step(void *ctx, uint32_t step, uint32_t d)
 {
@@ -503,8 +509,16 @@ bool allow_step(void *ctx, uint32_t step, uint32_t d)
 			}
 		}
 		build_sub(a->pl->prog, steps, outs, sp);
+		if ((be->b.flags & SK_BACKEND_STATIC_SHAPES) && !a->typ.empty())   /* (the sizes the plan assumes) */
+			for (size_t k = 0; k < sp.steps.size(); k++) {
+				sk_step &x = sp.steps[k];
+				size_t src = (size_t)sp.step_src[k];
+				for (int d = 0; d < x.ndim && d < SK_MAX_NDIM; d++) if (sp.dims[k][d] < 0 && a->typ[src * SK_MAX_NDIM + d] >= 0) sp.dims[k][d] = a->typ[src * SK_MAX_NDIM + d];
+				if (src < a->typ_iv.size() && !a->typ_iv[src].empty()) { x.iv = a->typ_iv[src].data(); x.niv = (uint32_t)a->typ_iv[src].size(); }
+			}
 		char why[200] = "";
 		ok = be->b.supports(be->b.state, &sp.p, why, sizeof why);
+		if (!ok && getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s does not run step %u (%s): %s\n", t->name, step, s.op_name, why);
 		if (step < u.size() && u[step] >= 0) { for (int32_t i : steps) a->pl->allow_cache[std::make_pair(be, (uint32_t)i)] = ok; return ok; }
 	}
 	a->pl->allow_cache[key] = ok;
@@ -646,7 +660,8 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 			return -1;
 		};
 		propagate(pl->prog, pl->params.empty() ? nullptr : pl->params.data(), scalars, [&](const sk_step &s, int a) { return bound(s, a, true); }, dmax);
-		propagate(pl->prog, pl->params.empty() ? nullptr : pl->params.data(), scalars, [&](const sk_step &s, int a) { return bound(s, a, false); }, dtyp);
+		propagate(pl->prog, pl->params.empty() ? nullptr : pl->params.data(), scalars, [&](const sk_step &s, int a) { return bound(s, a, false); }, dtyp, &ac.typ_iv);
+		ac.typ = dtyp;
 		in.dims_max = dmax.data();
 		in.dims_typ = dtyp.data();
 	}
@@ -1598,5 +1613,42 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 }
 
 std::string profile_fingerprint() { return fingerprint_all(); }
+
+/* the stages of a placement for these inputs (by program input), for a pipeline (graph.cpp, pipeline_split): per step its stage (a gather in place on the
+ * host goes with the stage after it), per stage its target's backend, device and compile options */
+sk_status placement_split(void *plan, const DLManagedTensorVersioned *const *inputs, std::vector<int32_t> &step_stage, std::vector<SplitStage> &out_stages)
+{
+	PPlan *pl = (PPlan *)plan;
+	std::lock_guard<std::recursive_mutex> g(pl->mu);
+	sk_status st;
+	if ((st = resolve(pl)) != SK_OK) return st;
+	if (pl->mode == PL_PLACE_REPLICATE) return pfail(SK_E_UNSUPPORTED, "replicate: a replica per device, no stages");
+	AllowCtx ac;
+	pl_place_in in;
+	std::vector<uint64_t> caps;
+	std::vector<int64_t> dmax, dtyp;
+	pl_plan_out out;
+	if ((st = plan_placement(pl, inputs, nullptr, out, ac, in, caps, pl->mode, dmax, dtyp)) != SK_OK) return st;
+	std::vector<int32_t> to(out.n, -1);   /* plan stage -> pipeline stage */
+	for (uint32_t i = 0; i < out.n; i++) {
+		if (out.st[i].host_take) continue;
+		const pl_target *t = out.st[i].dev;
+		BackendRec *be = (BackendRec *)t->user;
+		if (!be) { pl_place_free(&out); return pfail(SK_E_VALUE, "The simulated device '%s' cannot run a graph (it is for placement() only)", t->name); }
+		SplitStage ss;
+		ss.backend = be->name;
+		ss.device = t->device;
+		if (be->name == pl->deflt) ss.options = pl->rest;
+		if (pl->stage_opts.count(be->name)) for (const std::string &o : pl->stage_opts[be->name]) ss.options.push_back(o);
+		ss.options.push_back(std::string("device=\"") + t->device + "\"");
+		to[i] = (int32_t)out_stages.size();
+		out_stages.push_back(ss);
+	}
+	for (int32_t i = (int32_t)out.n - 1, next = (int32_t)out_stages.size() - 1; i >= 0; i--) { if (to[i] < 0) to[i] = next; else next = to[i]; }   /* (a gather on the host: with the stage after it) */
+	step_stage.assign(pl->prog->nsteps, -1);
+	for (uint32_t q = 0; q < pl->prog->nsteps; q++) if (out.step_stage[q] >= 0) step_stage[q] = to[out.step_stage[q]] >= 0 ? to[out.step_stage[q]] : 0;
+	pl_place_free(&out);
+	return SK_OK;
+}
 
 } // namespace sk

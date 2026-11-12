@@ -706,7 +706,13 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		c->be = be;
 		c->plan = plan;
 		c->prog = prog;
-		if (be->b.flags & SK_BACKEND_CONST_PARAMS) for (sk_expr *e : b->params) c->held.push_back(retain(e));
+		/* a CONST_PARAMS plan is shared by the graphs of the same structure and the same captured tensors (the plan cache): it holds those tensors, and
+		 * the expressions its program borrows (Prog::step_expr, read when the placer decomposes and infers sizes: another graph's call of placement()
+		 * after the graph that made the plan is gone read freed expressions) */
+		if (be->b.flags & SK_BACKEND_CONST_PARAMS) {
+			for (sk_expr *e : b->params) c->held.push_back(retain(e));
+			for (sk_expr *e : b->roots) c->held.push_back(retain(e));
+		}
 	}
 	{
 		std::map<std::string, std::shared_ptr<Compiled>> drop;
@@ -1545,6 +1551,131 @@ sk_graph *graph_with_outputs(const sk_graph *g, std::vector<std::string> names, 
 	return n;
 }
 
+/* A placed graph whose rows are batched as a pipeline: its placement's stages, each a graph of its own over the graph's expressions (run.cpp runs
+ * them, each with its own queue). A stage's graph computes the requested outputs made in that stage and the values later stages read; a value of an
+ * earlier stage whose rows are the batch comes in as an input "#<step>" (its batch axis named batch), a value the rows share is computed again where
+ * it is read (it depends on no row). A slot pool written in one stage and read in another, or a stage's graph whose rows are not independent:
+ * no pipeline (pl.why), the placement runs as it did, its stages one after another. */
+bool pipeline_split(sk_graph *g, const sk_binding *inputs, size_t n, Pipeline &pl)
+{
+	const BatchInfo &bi = batch_info(g);
+	std::vector<uint32_t> req;
+	for (uint32_t i = 0; i < g->outs.size(); i++) req.push_back(i);
+	std::unique_ptr<Bound> &slot = g->cache[req];
+	if (!slot) {
+		std::vector<sk_dim_range> ranges;
+		for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
+		slot.reset(bound_build(g->outs, ranges));
+		if (!slot) { g->cache.erase(req); return false; }
+	}
+	Bound *b = slot.get();
+	std::vector<std::string> opts = graph_options(g);
+	opts.push_back("__backend=\"" + g->backend + "\"");
+	std::shared_ptr<Compiled> c = plan_for(g->ctx, b, &placer_rec, g->opt_key + g->backend, opts);
+	if (!c) return false;
+	/* planned for one row of one token (the decode step a pipeline is for: the same plan whatever the first call is, and placement() for such inputs
+	 * says where the states go), unless the graph has bounds: the symbolic dimensions of the inputs as 1 (shapes only: never read) */
+	std::vector<const DLManagedTensorVersioned *> ins(b->names.size(), nullptr);
+	std::vector<DLManagedTensorVersioned *> shapes;
+	for (size_t k = 0; k < n; k++)
+		for (size_t i = 0; i < b->names.size(); i++) {
+			if (!inputs[k].name || b->names[i] != inputs[k].name || inputs[k].value.kind != SK_VALUE_TENSOR) continue;
+			const sk_step &is = b->prog->steps[b->in_step[i]];
+			ins[i] = inputs[k].value.u.tensor;
+			if (!g->dims.empty()) continue;
+			DLManagedTensorVersioned *v = nullptr;
+			for (int a = 0; a < is.ndim && a < ins[i]->dl_tensor.ndim; a++) if (is.dims[a] < 0) { if (!v) v = view_of(ins[i], nullptr, nullptr); v->dl_tensor.shape[a] = 1; }
+			if (v) { shapes.push_back(v); ins[i] = v; }
+		}
+	std::vector<int32_t> step_stage;
+	std::vector<SplitStage> ss;
+	sk_status pst = placement_split(c->plan, ins.data(), step_stage, ss);
+	for (DLManagedTensorVersioned *v : shapes) v->deleter(v);
+	if (pst != SK_OK) {
+		pl.why = std::string("the placement: ") + last_error()->message;
+		clear_error();
+		return true;
+	}
+	if (ss.empty()) { pl.why = "no stage"; return true; }
+	const Prog *P = b->prog.get();
+	std::unordered_map<const sk_expr *, int> stage_of;
+	for (uint32_t i = 0; i < P->p.nsteps; i++) if (P->steps[i].kind == SK_STEP_OP && step_stage[i] >= 0) stage_of[P->step_expr[i]] = step_stage[i];
+	for (uint32_t i = 0; i < P->p.nsteps; i++)   /* (the results of a node of several: its stage) */
+		if (P->steps[i].kind == SK_STEP_OP && P->steps[i].op == SKOP_RESULT && stage_of.count(P->step_expr[P->steps[i].operands[0]])) stage_of[P->step_expr[i]] = stage_of[P->step_expr[P->steps[i].operands[0]]];
+	std::unordered_map<const sk_expr *, int32_t> step_of;
+	for (uint32_t i = 0; i < P->p.nsteps; i++) step_of[P->step_expr[i]] = (int32_t)i;
+	auto stage = [&](const sk_expr *x) { auto it = stage_of.find(x); return it == stage_of.end() ? -1 : it->second; };
+	auto axis = [&](const sk_expr *x) { auto it = bi.axis.find(x); return it == bi.axis.end() ? -1 : it->second; };
+	const int S = (int)ss.size();
+	std::vector<std::set<const sk_expr *>> needed(S);   /* per stage: its values that later stages read */
+	std::vector<sk_graph *> made(S, nullptr);
+	auto give_up = [&](const std::string &why) { for (sk_graph *m : made) if (m) sk_graph_release(m); pl.why = why; return true; };
+	sk_context *ctx = g->ctx;
+	for (int s = S - 1; s >= 0; s--) {
+		std::vector<sk_expr *> roots;
+		std::vector<std::string> names;
+		for (size_t k = 0; k < g->outs.size(); k++) {
+			int t = stage(g->outs[k]);
+			if (t == s || (t < 0 && s == S - 1)) { roots.push_back(g->outs[k]); names.push_back(g->out_names[k]); }
+		}
+		for (const sk_expr *x : needed[s]) { roots.push_back(const_cast<sk_expr *>(x)); names.push_back("#" + std::to_string(step_of.at(x))); }
+		if (roots.empty()) return give_up("stage " + std::to_string(s) + " computes nothing");
+		/* what the stage reads of earlier stages: values whose rows are the batch (placeholders), the rest computed again */
+		std::map<const sk_expr *, sk_expr *> repl;
+		std::vector<sk_expr *> holders;
+		std::set<const sk_expr *> seen;
+		std::vector<const sk_expr *> st(roots.begin(), roots.end());
+		std::string bad;
+		while (!st.empty() && bad.empty()) {
+			const sk_expr *x = st.back();
+			st.pop_back();
+			if (!seen.insert(x).second) continue;
+			for (uint32_t j = 0; j < x->n; j++) {
+				const sk_expr *o = x->in[j];
+				int t = stage(o), a = axis(o);
+				if (t > s) { bad = "a value of a later stage is read"; break; }
+				if (t >= 0 && t < s && a == BATCH_POOL) { bad = "a slot pool is written in one stage and read in another"; break; }
+				if (t >= 0 && t < s && a >= 0) {
+					if (!repl.count(o)) {
+						needed[t].insert(o);
+						sk_dim dims[SK_MAX_NDIM];
+						for (int d = 0; d < o->t.ndim && d < SK_MAX_NDIM; d++) dims[d] = sk_dim{ o->t.dims[d] < 0 || d == a ? -1 : o->t.dims[d], nullptr, d == a ? "batch" : nullptr };
+						std::string nm = "#" + std::to_string(step_of.at(o));
+						sk_expr *h = nullptr;
+						if (o->t.ndim < 0 || sk_input(ctx, nm.c_str(), (sk_dtype)o->t.dtype, o->t.ndim, dims, &h) != SK_OK) { clear_error(); bad = "a hand-over of unknown type"; break; }
+						holders.push_back(h);
+						repl[o] = h;
+						auto lr = pl.last_reader.find(nm);
+						if (lr == pl.last_reader.end() || (int)lr->second < s) pl.last_reader[nm] = (size_t)s;
+					}
+					continue;
+				}
+				st.push_back(o);
+			}
+		}
+		if (!bad.empty()) { for (sk_expr *h : holders) release(h); return give_up(bad); }
+		std::vector<sk_expr *> res;
+		bool ok = substitute(ctx, nullptr, 0, roots, res, nullptr, nullptr, &repl);
+		for (sk_expr *h : holders) release(h);
+		if (!ok) { std::string w = last_error()->message; clear_error(); return give_up("the stage's expressions: " + w); }
+		sk_graph *sg = graph_with_outputs(g, names, res);
+		if (!sg) { std::string w = last_error()->message; clear_error(); return give_up("the stage's graph: " + w); }
+		sg->backend = ss[s].backend;
+		sg->options = ss[s].options;
+		for (const std::string &o : g->options) { std::string k = o.substr(0, o.find('=')); if (is_policy_key(k) || k == "require_kernels") sg->options.push_back(o); }
+		if (ss[s].backend == "ggml") sg->options.push_back("host_results=true");   /* (its results are handed on through host memory, read by the device's own worker) */
+		sg->opt_key.clear();
+		for (const std::string &o : sg->options) { sg->opt_key.append(o); sg->opt_key.push_back(0); }
+		sg->config = g->config;
+		sg->views();
+		const BatchInfo &sbi = batch_info(sg);
+		made[s] = sg;
+		if (!sbi.ok) return give_up("stage " + std::to_string(s) + ": " + sbi.reason);
+	}
+	for (int s = 0; s < S; s++) pl.st.push_back(PStage{ made[s], true, ss[s].device });
+	return true;
+}
+
 }
 
 extern "C" {
@@ -1860,10 +1991,25 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 	std::string s = "{\"metadata\":" + metadata_json(g) + ",";
 	{
 		const BatchInfo &bi = batch_info(g);
-		uint64_t runs, calls;
-		batch_counts(g, &runs, &calls);
+		uint64_t runs, calls, passes, rows;
+		batch_counts(g, &runs, &calls, &passes, &rows);
 		if (bi.declared) s += std::string("\"batching\":{\"enabled\":") + (bi.ok ? "true" : "false") + (bi.ok ? "" : ",\"reason\":" + json_str(bi.reason))
-			+ ",\"coalesced_runs\":" + std::to_string(runs) + ",\"coalesced_calls\":" + std::to_string(calls) + "},";
+			+ ",\"coalesced_runs\":" + std::to_string(runs) + ",\"coalesced_calls\":" + std::to_string(calls) + ",\"passes\":" + std::to_string(passes) + ",\"rows\":" + std::to_string(rows) + "},";
+	}
+	{   /* the pipeline: its stages (graphs of their own, each with its queue), or why a placed graph runs as one stage */
+		std::shared_ptr<Pipeline> pl;
+		{ std::lock_guard<std::recursive_mutex> l(g->mu); pl = g->pipeline; }
+		if (pl && (pl->st.size() > 1 || pl->st[0].own || !pl->why.empty())) {
+			s += "\"pipeline\":{\"stages\":[";
+			for (size_t i = 0; i < pl->st.size(); i++) {
+				uint64_t runs, calls, passes, rows;
+				batch_counts(pl->st[i].g, &runs, &calls, &passes, &rows);
+				const sk_graph *sg = pl->st[i].g;
+				s += std::string(i ? "," : "") + "{\"backend\":" + json_str(sg->backend) + ",\"device\":" + json_str(pl->st[i].device) + ",\"passes\":" + std::to_string(passes) + ",\"rows\":" + std::to_string(rows) + ",\"coalesced_runs\":" + std::to_string(runs) + ",\"coalesced_calls\":" + std::to_string(calls)
+					+ ",\"inputs\":" + std::to_string(sg->ins.size()) + ",\"outputs\":" + std::to_string(sg->outs.size()) + "}";
+			}
+			s += "]" + (pl->why.empty() ? std::string() : ",\"why\":" + json_str(pl->why)) + "},";
+		}
 	}
 	s += "\"plans\":[";
 	for (size_t i = 0; i < seen.size(); i++) {
@@ -1912,7 +2058,11 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 	if (!c) return last_status();
 	std::vector<const DLManagedTensorVersioned *> ins(b->names.size(), nullptr);
 	for (size_t k = 0; k < n; k++) {
-		for (size_t i = 0; i < b->names.size(); i++) if (inputs[k].name && b->names[i] == inputs[k].name && inputs[k].value.kind == SK_VALUE_TENSOR) ins[i] = inputs[k].value.u.tensor;
+		for (size_t i = 0; i < b->names.size(); i++) {
+			if (!inputs[k].name || b->names[i] != inputs[k].name) continue;
+			if (inputs[k].value.kind == SK_VALUE_TENSOR) ins[i] = inputs[k].value.u.tensor;
+			else if (inputs[k].value.kind == SK_VALUE_EXPR && inputs[k].value.u.expr && inputs[k].value.u.expr->op == OP_TENSOR) ins[i] = inputs[k].value.u.expr->tensor;   /* (a binding's tensor as an expression: its sizes) */
+		}
 	}
 	std::string json;
 	sk_status st = placement_json(c->plan, n ? ins.data() : nullptr, b->names, json);

@@ -97,5 +97,5 @@ order of the waiting calls: [1,2,3,4,5,6]; runs 3 for 6 calls
 after config(max_batch 4): runs 2 for 6 calls
 six tokens a run: runs 3 for 6 calls
 six tokens a run: runs 3 for 6 calls
-{"enabled":false,"reason":"a reduction over the batch axis","coalesced_runs":0,"coalesced_calls":0}
+{"enabled":false,"reason":"a reduction over the batch axis","coalesced_runs":0,"coalesced_calls":0,"passes":0,"rows":0}
 accurate: identical yes, coalesced runs 0

@@ -68,8 +68,8 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
   numerics could then depend on the rows it ran with (a GEMM over 4 rows may sum in another order than over 1). Batched results equal the solo run within
   the operations' contracts; they are bit-identical only with `'accurate'`.
 - Version 1: calls with the same per-row shapes coalesce (no ragged packing). A call larger than `max_batch` runs in parts of at most `max_batch` rows
-  (7 rows at `max_batch` 4: 4, then 3) whose results are joined, so the caller sees one result; a call that writes a slot pool is not split (it runs
-  alone). A run does not start while the calls of the run before have not taken their results: their callers' next calls join it. Backends that run asynchronously
+  (7 rows at `max_batch` 4: 4, then 3) whose results are joined, so the caller sees one result (a call that writes a slot pool too: each pass writes
+  its rows' slots in place). This is the one-stage case of a pipeline (below). A run does not start while the calls of the run before have not taken their results: their callers' next calls join it. Backends that run asynchronously
   (onnxruntime, pjrt, iree, ggml: a worker thread of the plugin runs its runs in order) coalesce; onnxruntime plans that replay CUDA graphs run synchronously, so their calls run one after another.
 
 **Slot pools** (per-sequence state: KV caches, recurrent states)
@@ -112,6 +112,22 @@ $model->config(['slots' => 8, 'max_batch' => 8, 'numerics' => 'llama.cpp']);   /
   it at its next run; a model's new numerics make its Generators' step graph again; a new number of slots takes effect when no sequence holds one.
 - A graph derived from a configured one (`withBackend()`, `withInputs()`, ...) starts with a copy of its settings and is configured on its own from
   then on. Two models (or graphs) in one script each have their own settings.
+
+**Pipelines** (a batched graph placed over several devices)
+A graph with a batch axis and `devices` (placement) runs its batched calls as a pipeline: each stage of the placement is a graph of its own on its
+device, with its own coalescing queue and its own limits. A graph on one device is a pipeline of one stage: the same code path.
+- A call travels as rows that keep their identity (the call, its row count, each row's place). A stage runs what it has in passes of at most its
+  `max_batch` rows (and `max_batch_tokens`): 16 rows through a stage of `max_batch` 2 are 8 passes, each handed on to the next stage as soon as it is done.
+  A call that fits a stage's limits whole is held there until all its rows have arrived and runs as one pass (16 rows after a stage of 2, into a stage
+  of 32: one pass of 16); held rows are not in the stage's queue, so the stage runs other calls meanwhile. A stage's queue merges the rows of any calls,
+  first come first served; the results come together only at the exit, in each caller's order.
+- Per-stage limits: `config(['stages' => [index or device => ['max_batch' => n, 'max_batch_tokens' => t]]])`; a plain `max_batch` applies to every
+  stage. Results equal the unpipelined run whatever the limits (`stats()['pipeline']['stages']`: per stage its backend, device, passes and rows).
+- A sequence has at most one step in flight (token n + 1 needs token n), so one sequence never overlaps itself across stages: the overlap comes from
+  other sequences (and prompt chunks) filling the stages. A Generator over `devices` with slots holds each pool on the device of the stage that
+  reads it; a sequence takes the same slot in every stage, so the slots are as many as the stage with the least room holds.
+- The stages are planned for one row of one token (the decode step a pipeline is for) unless the graph has dimension bounds; hand-overs go through
+  host memory. Calls that do not batch (batching off, priority `'accurate'`) run the stages one after another as before.
 
 **Context and priority**
 `Skein\Context` is an immutable bundle (`with*()` returns a copy): `priority`, `matmulPrecision`, `deterministic`, `fusedKernels`,

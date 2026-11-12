@@ -641,3 +641,14 @@ over 8 slots, aggregate tok/s at B = 1/2/4/8), both forms give the same within 0
 42.7 / 73.3 / 84.1 / 87.7), Llama-3.2-1B Q4_K_M 88.9 / 126.6 / 137.5 / 141.9 (88.5 / 126.3 / 137.1 / 141.6), Mistral-7B Q4_K_M 18.6 / 26.1 / 26.6 /
 26.5 (the same). ggml-metal's mul_mv kernels read a broadcast weight once for the whole batch, so the form makes no difference there; the batch
 form is kept (no reshape around the product). Metal's scaling stops at B = 4 for another reason (not the products; not investigated).
+
+## Round 30: pipeline stages
+
+- One worker per device (was one for the plugin): a pipeline's stages on two ggml devices run at the same time. Each device has its own recursive
+  lock (taken before the plugin's `g_mu`, which `run_plan` releases around `ggml_backend_graph_compute`), so a compile or a run on one device does
+  not wait for a compute on another.
+- Plan option `host_results=true`: results without a destination are host tensors (malloc'd). A pipeline's stage graphs use it for their hand-overs,
+  which the next stage reads through host memory; the worker of the device that made them copies them out.
+- A weight that a plan makes on the host when it is compiled (a block-quantised weight dequantised for an exact product, a Float16 weight widened, an
+  AWQ weight repacked as Q4_0/Q5_0) is looked up in the weight cache before its bytes are made: the other plans of the model (each prompt length, each
+  batch size) use the device's copy. A 1B model with exact numerics took 10 s per new plan before (ggml/dequantised_once.phpt).

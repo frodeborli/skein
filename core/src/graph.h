@@ -6,6 +6,7 @@
 #include <set>
 #include <map>
 #include <functional>
+#include <unordered_map>
 
 namespace sk {
 
@@ -119,11 +120,27 @@ struct BatchInfo {   /* batch.cpp */
 	bool ok = false, declared = false;   /* declared: an input has a dimension named batch */
 	std::string reason;             /* why the rows are not independent */
 	std::vector<int> in_axis, out_axis;   /* per input and output: the batch axis (-1: shared by the rows; BATCH_POOL: a slot pool the rows write) */
+	std::unordered_map<const sk_expr *, int> axis;   /* of every value of the graph (a pipeline's hand-overs between stages) */
 };
 constexpr int BATCH_POOL = -4;   /* (and BATCH_SIZE -5: the batch dimension of a batched value, inside batch.cpp only) */
 constexpr int BATCH_SIZE = -5;
 /* sk_graph_config(): the graph's shared settings, changed in place (the holder of the graph configures it; every call sees the change from its next
  * batch). kv: policy keys "key=value" (they win over the graph's options); stage: per stage selector (its index or its device), "max_batch=..." */
+/* a graph's pipeline (run.cpp): its stages, each a graph of its own with its own coalescing queue (one stage: the graph itself) */
+struct PStage {
+	sk_graph *g = nullptr;
+	bool own = false;                          /* held (a stage of a split; not the graph itself) */
+	std::string device;                        /* the stage's device: config "stage.<device>.<key>" */
+};
+struct Pipeline {
+	std::vector<PStage> st;
+	std::map<std::string, size_t> last_reader;   /* a hand-over between stages ("#<step>"): the last stage that reads it */
+	std::string why;                           /* a placed graph run as one stage: why it is not split into a pipeline */
+	std::mutex mu;
+	/* per set of requested outputs of the graph: per stage, the outputs of its graph to compute: (index, the requested output it is, -1: a hand-over) */
+	std::map<std::vector<uint32_t>, std::vector<std::vector<std::pair<uint32_t, int>>>> outs;
+	~Pipeline();
+};
 struct GraphConfig {
 	std::mutex mu;
 	std::vector<std::string> kv;
@@ -150,6 +167,7 @@ struct sk_graph {
 	std::vector<uint32_t> last_req;            /* the outputs the last run computed (placement() reports that run's plan) */
 	std::shared_ptr<sk::BatchInfo> batch;      /* batch_info(): computed on first use */
 	std::shared_ptr<sk::Batcher> batcher;      /* run.cpp: dynamic batching of concurrent runs */
+	std::shared_ptr<sk::Pipeline> pipeline;    /* run.cpp: the stages its batched calls go through (made at the first) */
 	bool batch_member = false;                 /* a graph that runs coalesced calls (it is not batched again) */
 	std::shared_ptr<sk::GraphConfig> config = std::make_shared<sk::GraphConfig>();   /* sk_graph_config(): shared with the graphs it runs internally */
 	void views();
@@ -169,7 +187,7 @@ struct RunPrep {
 const BatchInfo &batch_info(sk_graph *g);
 bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens = nullptr, int stage = 0, const char *device = nullptr);
 std::vector<std::string> graph_options(const sk_graph *g);   /* its options, then its configured policy keys (which win) */
-void batch_counts(sk_graph *g, uint64_t *runs, uint64_t *calls);
+void batch_counts(sk_graph *g, uint64_t *runs, uint64_t *calls, uint64_t *passes = nullptr, uint64_t *rows = nullptr);
 sk_graph *graph_with_outputs(const sk_graph *g, std::vector<std::string> names, std::vector<sk_expr *> outs);
 sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, RunPrep &rp);
 sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorVersioned **outs, bool *wrote);   /* dst/outs per program output; *wrote: the backend wrote into dst */
@@ -177,6 +195,11 @@ sk_status copy_any(sk_context *ctx, DLManagedTensorVersioned *dst, const DLManag
 DLManagedTensorVersioned *shared_view(DLManagedTensorVersioned *t, int uses, std::vector<DLManagedTensorVersioned *> &views);
 
 /* placement (placement.cpp) */
+/* the stages of a placed graph as graphs of their own (its pipeline, made from the placement for these inputs); none: it runs as one stage
+ * (pl.why says why); false after fail() */
+bool pipeline_split(sk_graph *g, const sk_binding *inputs, size_t n, Pipeline &pl);
+struct SplitStage { std::string backend, device; std::vector<std::string> options; };
+sk_status placement_split(void *plan, const DLManagedTensorVersioned *const *inputs, std::vector<int32_t> &step_stage, std::vector<SplitStage> &stages);
 extern BackendRec placer_rec;
 bool placement_requested(const std::vector<std::string> &options);
 sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, const std::vector<std::string> &names, std::string &json);

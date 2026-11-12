@@ -66,7 +66,7 @@ $y = $g4->compute(['x' => $seven])[0]->jsonSerialize();
 $same = count($y) === 7 && $res[0] == $y;
 foreach (range(0, 6) as $k) foreach ($y[$k] as $j => $v) if (abs($v - $solo[$k][0][$j]) > 1e-6) $same = false;
 $st = $g4->stats()['batching'];
-echo 'seven rows at max_batch 4: equal to the rows alone ', $same ? 'yes' : 'no', ', runs ', $st['coalesced_runs'], "\n";
+echo 'seven rows at max_batch 4: equal to the rows alone ', $same ? 'yes' : 'no', ', ', $st['passes'], ' passes of ', $st['rows'], " rows\n";
 
 // (d) rows that are not independent: refused, with the reason
 $h = (new Graph(['s' => sum(matmul($x, $m), axis: 0)]))->withBackend('onnxruntime', $opts);
@@ -84,6 +84,6 @@ echo 'accurate: identical ', $same ? 'yes' : 'no', ', coalesced runs ', $st['coa
 --EXPECT--
 equal to the runs alone: yes; coalesced: yes
 order of the waiting calls: [1,2,3,4,5,6]; runs 3 for 6 calls
-seven rows at max_batch 4: equal to the rows alone yes, runs 4
-{"enabled":false,"reason":"a reduction over the batch axis","coalesced_runs":0,"coalesced_calls":0}
+seven rows at max_batch 4: equal to the rows alone yes, 4 passes of 14 rows
+{"enabled":false,"reason":"a reduction over the batch axis","coalesced_runs":0,"coalesced_calls":0,"passes":0,"rows":0}
 accurate: identical yes, coalesced runs 0

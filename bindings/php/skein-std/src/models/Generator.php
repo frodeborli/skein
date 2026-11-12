@@ -114,6 +114,11 @@ final class Generator
         $this->source = $model;
         $backend = $options['backend'] ?? (isset(\Skein\backends()['onnxruntime']) ? 'onnxruntime' : 'reference');
         $this->numericsDevice = $backend === 'ggml' ? ($options['device'] ?? (\Skein\backends()['ggml'][0] ?? null)) : $backend;
+        if (isset($options['devices'])) {   // a pipeline: llama.cpp's numerics when every stage's device has them (ggml-cuda, ggml-cpu)
+            $ds = array_map(fn($k, $v) => preg_replace('/^ggml:/', '', is_string($k) ? $k : $v), array_keys($options['devices']), $options['devices']);
+            $mixed = array_filter($ds, fn($d) => $model->resolvedNumerics($d, 'fastest') !== 'llama.cpp');
+            $this->numericsDevice = $mixed ? reset($mixed) : reset($ds);
+        }
         if ($model->numerics === 'auto') {
             $model = $model->withNumerics($model->resolvedNumerics($this->numericsDevice, $model->setting('priority')));
         }
@@ -366,17 +371,40 @@ final class Generator
 
     private function initSlots(int|string $setting, string $backend, array $opts): void
     {
-        if ($this->graphMode || isset($opts['devices'])) {
-            throw new \LogicException('Slots do not go with cuda_graph or devices (yet)');
+        if ($this->graphMode) {
+            throw new \LogicException('Slots do not go with cuda_graph (yet)');
         }
-        $slots = $setting;
-        if ($slots === 'auto') {   // as many as fit: the device's memory less the weights and a tenth, at most 64
-            $mem = $this->deviceMemory($backend);
-            $w = 0;
-            foreach ($this->model->weights->names() as $n) $w += $this->model->weights->byteLength($n);
-            $slots = $mem > 0 ? (int)min(64, max(0, intdiv((int)($mem * 0.9) - $w, max(1, $this->slotBytes())))) : 1;
+        $c = $this->model->config;
+        $perToken = 4 * (8 * $this->model->hiddenSize() + 4 * (int)($c['intermediate_size'] ?? 4 * $this->model->hiddenSize()));   // (Float32 activations of a layer, a few alive at once)
+        $stateDev = [];
+        $tokensFor = null;   // per stage (a pipeline): the tokens of a run its memory holds
+        if (isset($opts['devices'])) {
+            // a pipeline (placement over several devices): each stage holds the pools of its own layers on its device; a sequence takes a slot in every
+            // stage, so the slots are as many as the stage with the least room has (the per-stage count's minimum). The stages are planned for one row of
+            // one token (libskein plans a pipeline so), and so are they here: the plan says where each pool lives
+            $plan = $this->model->decoder($this->maxLen, $this->embedInGraph, $this->sampleK, 1)->withBackend($backend, $opts)->placement($this->slotPlanInputs(1));
+            $avail = [];
+            foreach ($plan['stages'] as $i => $st) {
+                $room = (int)($st['available'] * 0.9) - (int)$st['weights'];
+                $avail[$i] = [$room, max(1, (int)$st['state'])];
+            }
+            if ($setting === 'auto') {
+                $setting = 64;
+                foreach ($avail as [$room, $per]) $setting = min($setting, intdiv(max(0, $room), $per));
+            }
+            $slots = (int)$setting;
+            $tokensFor = [];
+            foreach ($avail as $i => [$room, $per]) $tokensFor[$i] = (int)max(64, min(8192, intdiv(max(0, $room - $slots * $per), $perToken)));
+        } else {
+            $slots = $setting;
+            if ($slots === 'auto') {   // as many as fit: the device's memory less the weights and a tenth, at most 64
+                $mem = $this->deviceMemory($backend);
+                $w = 0;
+                foreach ($this->model->weights->names() as $n) $w += $this->model->weights->byteLength($n);
+                $slots = $mem > 0 ? (int)min(64, max(0, intdiv((int)($mem * 0.9) - $w, max(1, $this->slotBytes())))) : 1;
+            }
+            $slots = (int)$slots;
         }
-        $slots = (int)$slots;
         if ($slots < 1) {
             throw new \Skein\DoesNotFitException(sprintf('Not one slot of %d tokens (%.1f MB of states) fits next to the weights', $this->maxLen, $this->slotBytes() / 1e6));
         }
@@ -385,18 +413,22 @@ final class Generator
         $this->slots = $slots;
         $this->freeSlots = range(0, $slots - 1);
         // the tokens of a coalesced run (max_batch_tokens): the model's setting, or what the device's memory holds of activations next to the weights and the
-        // pools (the generator's default); a prompt goes in chunks of at most that many tokens, so a run of several prompts is bounded too
-        unset($this->defaults['max_batch_tokens']);
+        // pools (the generator's default; a pipeline: per stage, what that stage's device holds); a prompt goes in chunks of at most that many tokens, so a
+        // run of several prompts is bounded too
+        unset($this->defaults['max_batch_tokens'], $this->defaults['stages']);
         if ($this->source->setting('max_batch_tokens') === null && !isset($opts['max_batch_tokens'])) {
-            $tokens = 4096;
-            if (($mem = $this->deviceMemory($backend)) > 0) {
-                $w = 0;
-                foreach ($this->model->weights->names() as $n) $w += $this->model->weights->byteLength($n);
-                $c = $this->model->config;
-                $perToken = 4 * (8 * $this->model->hiddenSize() + 4 * (int)($c['intermediate_size'] ?? 4 * $this->model->hiddenSize()));   // (Float32 activations of a layer, a few alive at once)
-                $tokens = (int)max(64, min(8192, intdiv(max(0, (int)($mem * 0.9) - $w - $slots * $this->slotBytes()), $perToken)));
+            if ($tokensFor !== null) {
+                foreach ($tokensFor as $i => $t) $this->defaults['stages'][$i]['max_batch_tokens'] = $t;
+                $this->defaults['max_batch_tokens'] = min($tokensFor);
+            } else {
+                $tokens = 4096;
+                if (($mem = $this->deviceMemory($backend)) > 0) {
+                    $w = 0;
+                    foreach ($this->model->weights->names() as $n) $w += $this->model->weights->byteLength($n);
+                    $tokens = (int)max(64, min(8192, intdiv(max(0, (int)($mem * 0.9) - $w - $slots * $this->slotBytes()), $perToken)));
+                }
+                $this->defaults['max_batch_tokens'] = $tokens;
             }
-            $this->defaults['max_batch_tokens'] = $tokens;
         }
         $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($this->maxLen, $this->embedInGraph, $this->sampleK, $this->slots)->withBackend($backend, $backend === 'reference' ? [] : $opts));
         $spec = [];
@@ -405,8 +437,33 @@ final class Generator
             $spec[$name] = [$dt, $shape];
         }
         $this->state = null;
-        $this->state = array_map(fn(Tensor $t) => $this->device ? $t->to($this->device) : $t, $this->model->newState($this->maxLen, $spec));
+        if (isset($opts['devices'])) {   // every pool on the device of the stage that reads it (written in place there)
+            $plan = $this->graph->placement($this->slotPlanInputs($slots));
+            foreach (array_keys($spec) as $k) $stateDev[$k] = isset($plan['inputs'][$k]) ? self::deviceOf($plan['inputs'][$k]['backend'], $plan['inputs'][$k]['device']) : null;
+        }
+        $this->state = [];
+        foreach ($this->model->newState($this->maxLen, $spec) as $k => $t) {
+            $d = array_key_exists($k, $stateDev) ? $stateDev[$k] : $this->device;
+            $this->state[$k] = $d ? $t->to($d) : $t;
+        }
         $this->bucketed = in_array($backend, ['pjrt', 'iree'], true);
+    }
+
+    /** the inputs a pipeline of the batch form is planned for: one row of one token, pools of $slots slots (zero-filled host tensors: only their sizes count) */
+    private function slotPlanInputs(int $slots): array
+    {
+        $in = ['positions' => self::scalar(0), 'slots' => self::scalar(0)];
+        if ($this->embedInGraph) $in['tokens'] = self::scalar(0)->buffer->view(DType::Int64, [1, 1]);
+        else $in['embeds'] = (new Buffer($this->model->hiddenSize() * $this->model->dtype->byteSize()))->view($this->model->dtype, [1, 1, $this->model->hiddenSize()]);
+        $spec = $this->model->stateSpec($this->maxLen);
+        $big = 1;
+        foreach ($spec as [$dt, $shape]) { $shape[0] = $slots; $big = max($big, (int)array_product($shape) * $dt->byteSize()); }
+        $buf = new Buffer($big);   // (one buffer, viewed: only the sizes count)
+        foreach ($spec as $name => [$dt, $shape]) {
+            $shape[0] = $slots;
+            $in[$name] = $buf->view($dt, $shape);
+        }
+        return $in;
     }
 
     /** slot pools: the tokens of a run (max_batch_tokens as the graph has it) bound the prompt's chunks */

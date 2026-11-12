@@ -52,6 +52,20 @@ const sk_host_api *host;
 constexpr int DEV_BASE = 100;
 /* the plugin's state (devices, weight caches, plans) is touched by the runs of the async worker and by the caller's thread: one lock */
 std::recursive_mutex g_mu;
+/* per device: what uses it one thing at a time (a run, a compile, an upload, a copy); always taken before g_mu. A run lets g_mu go while its graph
+ * computes, so the graphs of different devices compute at the same time (a pipeline's stages) while everything else stays serialised as before */
+constexpr int MAX_DEVS = 32;
+std::recursive_mutex dev_mu[MAX_DEVS];
+struct DevLock {
+	int a = -1, b = -1;
+	DevLock(int x, int y = -1)
+	{
+		if (x > y) std::swap(x, y);   /* (in index order) */
+		if (x >= 0 && x < MAX_DEVS) { a = x; dev_mu[a].lock(); }
+		if (y >= 0 && y < MAX_DEVS && y != x) { b = y; dev_mu[b].lock(); }
+	}
+	~DevLock() { if (b >= 0) dev_mu[b].unlock(); if (a >= 0) dev_mu[a].unlock(); }
+};
 
 sk_status fail(sk_status st, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 sk_status fail(sk_status st, const char *fmt, ...)
@@ -317,6 +331,7 @@ struct Weight { ggml_tensor *t; };
 struct Plan {
 	int dev = -1;
 	int threads = 0;                        /* ggml-cpu: the threads of a run (option threads=N; default: half the hardware threads) */
+	bool host_results = false;              /* option host_results: results without a destination in host memory (a pipeline stage's hand-overs) */
 	bool allocated = false;                 /* the graph's memory as the last run allocated it */
 	std::vector<ggml_tensor *> last_bound;  /* the tensors that run bound to memory of their own */
 	ggml_backend_t be = nullptr;
@@ -420,12 +435,13 @@ struct Tr {
 		const uint8_t *b = pw == param_of.end() ? nullptr : param_bytes(p, pw->second);
 		if (pw != param_of.end() && (b || check)) {   /* a weight in host memory: converted once, when the plan is made */
 			int64_t n = ggml_nelements(t), ne[4] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
-			std::vector<uint8_t> f(check ? 0 : (size_t)n * 4);
-			for (int64_t q = 0; q < n && !check; q++) {
+			char key[48]; snprintf(key, sizeof key, "f32:%p", (const void *)b);
+			bool made = have_weight(GGML_TYPE_F32, ne, key);
+			std::vector<uint8_t> f(check || made ? 0 : (size_t)n * 4);
+			for (int64_t q = 0; q < n && !check && !made; q++) {
 				float x = t->type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(((const ggml_fp16_t *)b)[q]) : ggml_bf16_to_fp32(((const ggml_bf16_t *)b)[q]);
 				memcpy(f.data() + 4 * q, &x, 4);
 			}
-			char key[48]; snprintf(key, sizeof key, "f32:%p", (const void *)b);
 			return c = host_weight(GGML_TYPE_F32, ne, std::move(f), key);
 		}
 		if (ggml_is_quantized(t->type) && ggml_is_contiguous(t)) {   /* a quantised activation (Q8_1 as Q8_0) dequantised by get_rows of every row: ggml-cuda's
@@ -525,6 +541,20 @@ struct Tr {
 	ggml_tensor *shape_tmpl(const int64_t ne[4], ggml_type t = GGML_TYPE_F32) { return ggml_new_tensor_4d(g, t, ne[0], ne[1], ne[2], ne[3]); }
 
 	/* a host-made weight of the plan (Float32, or a GGUF block type), shape ne, bytes */
+	/* whether the device holds this host-made weight already (another plan of the same weights made it): its bytes need not be made again (a
+	 * dequantised 1B model: 10 s a plan). The entry is held, so the plan finds it when it is compiled */
+	bool have_weight(ggml_type type, const int64_t ne[4], const std::string &key)
+	{
+		if (check || key.empty()) return false;
+		std::string k = std::to_string(pl->dev) + "|" + key + "|" + std::to_string((int)type) + "|" + std::to_string(ne[0] * ne[1] * ne[2] * ne[3]);
+		std::lock_guard<std::mutex> lk(wcache_mu);
+		auto it = wcache.find(k);
+		if (it == wcache.end()) return false;
+		std::shared_ptr<WBuf> h = it->second.owner.lock();
+		if (h) pl->held.push_back(h);
+		return h != nullptr;
+	}
+
 	ggml_tensor *host_weight(ggml_type type, const int64_t ne[4], std::vector<uint8_t> &&bytes, const std::string &key = "")
 	{
 		ggml_tensor *t = ggml_new_tensor_4d(w, type, ne[0], ne[1], ne[2], ne[3]);
@@ -1097,14 +1127,15 @@ bool Tr::step(uint32_t i)
 					if (!qb && !check) return no("a block-quantised weight that is not in host memory");
 					int64_t wne[4] = { wt->ne[0], wt->ne[1], wt->ne[2], wt->ne[3] }, n = ggml_nelements(wt);
 					bool half = src.dtype == SK_FLOAT16;
-					std::vector<uint8_t> dense(check ? 0 : (size_t)n * (half ? 2 : 4));
-					if (!check) {
+					char key[48]; snprintf(key, sizeof key, "dq:%p", (const void *)qb);
+					bool made = have_weight(half ? GGML_TYPE_F16 : GGML_TYPE_F32, wne, key);
+					std::vector<uint8_t> dense(check || made ? 0 : (size_t)n * (half ? 2 : 4));
+					if (!check && !made) {
 						std::vector<float> f((size_t)n);
 						ggml_get_type_traits(wt->type)->to_float(qb, f.data(), n);
 						if (half) ggml_fp32_to_fp16_row(f.data(), (ggml_fp16_t *)dense.data(), n);
 						else memcpy(dense.data(), f.data(), (size_t)n * 4);
 					}
-					char key[48]; snprintf(key, sizeof key, "dq:%p", (const void *)qb);
 					wt = host_weight(half ? GGML_TYPE_F16 : GGML_TYPE_F32, wne, std::move(dense), key);
 				}
 			} else if (wt->type != GGML_TYPE_F16 && wt->type != GGML_TYPE_F32 && wt->type != GGML_TYPE_BF16) return no("a weight of type %s", ggml_type_name(wt->type));
@@ -1973,8 +2004,11 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		 * them q - 8 is Q4_0; 22 or 18 bytes per 32 weights, one product */
 		bool q5 = zb != nullptr;
 		size_t bb = q5 ? 22 : 18;
-		std::vector<uint8_t> wbytes(check ? 0 : (size_t)N * nb * bb);
-		for (int64_t n = 0; n < N && !check; n++) for (int64_t b = 0; b < nb; b++) {
+		int64_t wne[4] = { K, N, 1, 1 };
+		char wkey_[96]; snprintf(wkey_, sizeof wkey_, "nb:%p:%p:%p", (const void *)qb, (const void *)sb, (const void *)zb);
+		bool made = have_weight(q5 ? GGML_TYPE_Q5_0 : GGML_TYPE_Q4_0, wne, wkey_);
+		std::vector<uint8_t> wbytes(check || made ? 0 : (size_t)N * nb * bb);
+		for (int64_t n = 0; n < N && !check && !made; n++) for (int64_t b = 0; b < nb; b++) {
 			int64_t idx = n * nb + b;
 			uint8_t *blk = wbytes.data() + (size_t)idx * bb;
 			memcpy(blk, sb + idx * 2, 2);   /* d = s (Float16) */
@@ -1989,8 +2023,6 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				for (int j = 0; j < 16; j++) blk[6 + j] = (uint8_t)((e[j] & 15) | (e[j + 16] & 15) << 4);   /* element j low, j + 16 high */
 			} else for (int j = 0; j < 16; j++) blk[2 + j] = (uint8_t)(e[j] | e[j + 16] << 4);
 		}
-		int64_t wne[4] = { K, N, 1, 1 };
-		char wkey_[96]; snprintf(wkey_, sizeof wkey_, "nb:%p:%p:%p", (const void *)qb, (const void *)sb, (const void *)zb);
 		ggml_tensor *wq = host_weight(q5 ? GGML_TYPE_Q5_0 : GGML_TYPE_Q4_0, wne, std::move(wbytes), wkey_);
 		ggml_tensor *xa = cont(O(0).t);   /* a Float16 activation as it is (the product dequantises to Float32 and accumulates in Float32) */
 		if ((xa->type != GGML_TYPE_F16 && xa->type != GGML_TYPE_F32) || metal) xa = f32(xa);
@@ -2560,7 +2592,9 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		static set_threads_fn set_threads = (set_threads_fn)ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(devs[pl->dev].dev), "ggml_backend_set_n_threads");
 		if (set_threads) set_threads(pl->be, pl->threads);
 	}
+	g_mu.unlock();   /* (the device's lock is held: other devices' runs compute meanwhile) */
 	ggml_status gs = ggml_backend_graph_compute(pl->be, pl->gf);
+	g_mu.lock();
 	static bool once = false;
 	if (tm && !once && ggml_graph_n_nodes(pl->gf) > 300) {
 		once = true;
@@ -2602,6 +2636,31 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			continue;
 		}
 		if (dst) { st = fail(SK_E_UNSUPPORTED, "ggml: a destination in memory it cannot write"); break; }
+		if (pl->host_results) {   /* (option host_results: a stage of a pipeline hands its results on through host memory, read here on the device's worker) */
+			struct HostR { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM]; void *mem; };
+			HostR *h = new HostR();
+			int64_t n = 1;
+			for (int a = 0; a < s.ndim; a++) { h->shape[a] = s.dims[a]; n *= s.dims[a]; }
+			size_t es = s.dtype == SK_INT64 ? 8 : ggml_type_size(o.t->type) / ggml_blck_size(o.t->type);
+			h->mem = malloc((size_t)n * es + 1);
+			if (s.dtype == SK_INT64) {
+				std::vector<int32_t> b((size_t)n);
+				ggml_backend_tensor_get(o.t, b.data(), 0, (size_t)n * 4);
+				for (int64_t q = 0; q < n; q++) { int64_t x = b[q]; memcpy((uint8_t *)h->mem + 8 * q, &x, 8); }
+			} else ggml_backend_tensor_get(o.t, h->mem, 0, ggml_nbytes(o.t));
+			if (o.layout == LAYOUT_HEADS_T) heads_transpose_host((float *)h->mem, o.t->ne[0], ggml_nelements(o.t) / (o.t->ne[0] * o.t->ne[0]));
+			sk_dtype_to_dlpack((sk_dtype)s.dtype, &h->m.dl_tensor.dtype);
+			h->m.version.major = DLPACK_MAJOR_VERSION;
+			h->m.version.minor = DLPACK_MINOR_VERSION;
+			h->m.dl_tensor.data = h->mem;
+			h->m.dl_tensor.device = { kDLCPU, 0 };
+			h->m.dl_tensor.ndim = s.ndim;
+			h->m.dl_tensor.shape = h->shape;
+			h->m.manager_ctx = h;
+			h->m.deleter = [](DLManagedTensorVersioned *m) { HostR *x = (HostR *)m->manager_ctx; free(x->mem); delete x; };
+			outputs[k] = &h->m;
+			continue;
+		}
 		GT *n = gt_new(pl->dev, s.dtype, s.ndim, s.dims);
 		if (!n) { st = fail(SK_E_DEVICE, "ggml: no memory for a result"); break; }
 		copy_any_layout(o.t, n->t);
@@ -2677,13 +2736,16 @@ bool g_supports(void *, const sk_program *p, char *why, size_t whylen)
 
 sk_status g_compile(void *, const sk_program *p, const char *const *options, size_t n, void **plan_out)
 {
+	char why[400] = "";
+	int dev = option_device(options, n);
+	if (dev < 0) { std::lock_guard<std::recursive_mutex> lk(g_mu); dev = device_for(p, why, sizeof why); }   /* no device option: the first preferred device that runs it */
+	if (dev < 0) return fail(SK_E_DEVICE, "ggml: no device");
+	DevLock dl(dev);
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	std::unique_ptr<Plan> pl(new Plan());
-	char why[400] = "";
-	pl->dev = option_device(options, n);
-	if (pl->dev < 0) pl->dev = device_for(p, why, sizeof why);   /* no device option: the first preferred device that runs it */
-	if (pl->dev < 0) return fail(SK_E_DEVICE, "ggml: no device");
+	pl->dev = dev;
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "threads=", 8)) pl->threads = atoi(options[i] + 8);
+	for (size_t i = 0; i < n; i++) if (!strcmp(options[i], "host_results=true") || !strcmp(options[i], "host_results=1")) pl->host_results = true;
 	if (pl->threads <= 0) pl->threads = (int)std::max(1u, std::thread::hardware_concurrency() / 2);   /* (the cores, where each runs two hardware threads: products of a step are bound by memory, not by threads) */
 	pl->be = backend_of(pl->dev);
 	pl->p = p;
@@ -2757,26 +2819,28 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	return SK_OK;
 }
 
-void g_free(void *, void *plan) { std::lock_guard<std::recursive_mutex> lk(g_mu); delete (Plan *)plan; }
+void g_free(void *, void *plan) { DevLock dl(((Plan *)plan)->dev); std::lock_guard<std::recursive_mutex> lk(g_mu); delete (Plan *)plan; }
 
 sk_status g_run(void *, void *plan, const DLManagedTensorVersioned *const *, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
 {
+	DevLock dl(((Plan *)plan)->dev);
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	return run_plan((Plan *)plan, inputs, scalars, outputs);
 }
 
-/* asynchronous runs: one worker thread runs them in order (a device runs one graph at a time) and completes them; a run that fails is handed
- * back (SK_E_UNSUPPORTED), and libskein makes it again synchronously, where the error is worded on the caller's thread */
+/* asynchronous runs: a worker thread per device runs that device's runs in order (a device runs one graph at a time; the devices compute at the same
+ * time) and completes them; a run that fails is handed back (SK_E_UNSUPPORTED), and libskein makes it again synchronously, where the error is worded
+ * on the caller's thread */
 struct ARun { Plan *p; const DLManagedTensorVersioned *const *inputs; const sk_scalar *scalars; DLManagedTensorVersioned **outputs; uint32_t nout; sk_completion *done; };
 struct AQ { std::mutex mu; std::condition_variable cv; std::deque<ARun> q; bool started = false; };
-AQ &aq_get() { static AQ *a = new AQ; return *a; }   /* (never destroyed: the detached worker waits on it until the process ends) */
+AQ &aq_get(int dev) { static AQ *a = new AQ[MAX_DEVS]; return a[dev >= 0 && dev < MAX_DEVS ? dev : 0]; }   /* (never destroyed: the detached workers wait on them until the process ends) */
 
-void aq_worker()
+void aq_worker(int dev)
 {
 	for (;;) {
 		ARun r;
 		{
-			AQ &a = aq_get();
+			AQ &a = aq_get(dev);
 			std::unique_lock<std::mutex> lk(a.mu);
 			a.cv.wait(lk, [&a] { return !a.q.empty(); });
 			r = a.q.front();
@@ -2786,6 +2850,7 @@ void aq_worker()
 		for (uint32_t k = 0; k < r.nout; k++) given[k] = r.outputs[k] != nullptr;
 		sk_status st;
 		{
+			DevLock dl(r.p->dev);
 			std::lock_guard<std::recursive_mutex> lk(g_mu);
 			st = run_plan(r.p, r.inputs, r.scalars, r.outputs);
 			if (st != SK_OK) for (uint32_t k = 0; k < r.nout; k++) if (!given[k] && r.outputs[k]) { if (r.outputs[k]->deleter) r.outputs[k]->deleter(r.outputs[k]); r.outputs[k] = nullptr; }
@@ -2797,10 +2862,10 @@ void aq_worker()
 sk_status g_run_async(void *, void *plan, const DLManagedTensorVersioned *const *, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs, sk_completion *done)
 {
 	Plan *p = (Plan *)plan;
-	AQ &a = aq_get();
+	AQ &a = aq_get(p->dev);
 	std::lock_guard<std::mutex> lk(a.mu);
 	if (!a.started) {
-		try { std::thread(aq_worker).detach(); } catch (...) { return SK_E_UNSUPPORTED; }
+		try { std::thread(aq_worker, p->dev).detach(); } catch (...) { return SK_E_UNSUPPORTED; }
 		a.started = true;
 	}
 	a.q.push_back(ARun{ p, inputs, scalars, outputs, p->p ? p->p->noutputs : 0, done });
@@ -2810,9 +2875,10 @@ sk_status g_run_async(void *, void *plan, const DLManagedTensorVersioned *const 
 
 sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *dst_device, DLManagedTensorVersioned **out)
 {
-	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	GT *sg = gt_of(src);
 	int d = dev_by_name(dst_device);
+	DevLock dl(sg ? sg->dev : -1, d);
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	if (d >= 0) {   /* into ggml memory: from the host or from a ggml device */
 		int dt;
 		sk_dtype sd;
@@ -2861,8 +2927,9 @@ sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *ds
 
 sk_status g_copy(void *, DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src)
 {
-	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	GT *dg = gt_of(dst), *sg = gt_of(src);
+	DevLock dl(dg ? dg->dev : -1, sg ? sg->dev : -1);
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	if (!dg && !sg) return SK_E_UNSUPPORTED;
 	if (dg && sg) { if (ggml_nbytes(dg->t) != ggml_nbytes(sg->t)) return SK_E_UNSUPPORTED; ggml_backend_tensor_copy(sg->t, dg->t); dg->layout = sg->layout; return SK_OK; }
 	if (sg && sg->layout != LAYOUT_PLAIN) { heads_transpose(sg->t, sg->dev); sg->layout = LAYOUT_PLAIN; }

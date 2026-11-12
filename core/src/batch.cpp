@@ -243,6 +243,7 @@ const BatchInfo &batch_info(sk_graph *g)
 	}
 	if (ok && !declared) { ok = false; w.reason = "no input has a dimension named batch"; }
 	if (ok) for (const sk_expr *r : g->outs) bi->out_axis.push_back(w.axis.at(r));
+	if (ok) bi->axis = std::move(w.axis);
 	bi->ok = ok;
 	bi->declared = declared;
 	bi->reason = ok ? "" : w.reason;
