@@ -26,7 +26,7 @@ $m->compute($in);
 echo count($m->stats()['plans'][0]['outputs']), " outputs listed\n";
 ?>
 --EXPECT--
-{"plans":[]}
+{"metadata":[],"plans":[]}
 reference ["c","d"]: 4 operations, compiled yes, 0 cache hits, 2 runs, ms per run
 reference ["d"]: 3 operations, compiled yes, 0 cache hits, 1 runs, ms per run
 reference ["c","d"]: 4 operations, compiled yes, 1 cache hits, 3 runs, ms per run

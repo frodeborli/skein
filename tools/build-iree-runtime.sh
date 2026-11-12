@@ -12,7 +12,7 @@ src=$1 work=$2 inst=$3
 	third_party/hsa-runtime-headers third_party/benchmark third_party/googletest third_party/musl third_party/spirv_cross \
 	third_party/webgpu-headers third_party/tracy)
 # patches (tools/iree-patches/*.patch, applied once): CUDA skips a dispatch over an empty tensor (cuLaunchKernel rejects a grid of zero blocks and the stream is lost);
-# Vulkan does not prefer the host visible window of a GPU for buffers that are not mapped (a 256 MB window without resizable BAR)
+# Vulkan does not prefer the host visible window of a GPU for buffers that are not mapped (a 256 MB window without resizable BAR); Vulkan keeps a pool for that window as well (an allocation that asks for device local memory the host maps has no pool otherwise: driver 580)
 for pf in "$(dirname "$0")"/iree-patches/*.patch; do
 	(cd "$src" && if patch -p1 --dry-run --silent < "$pf" >/dev/null 2>&1; then patch -p1 < "$pf"; fi)
 done
