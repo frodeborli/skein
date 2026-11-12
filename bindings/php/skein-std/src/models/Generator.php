@@ -296,16 +296,26 @@ final class Generator
         return $n;
     }
 
+    /** slot pools: the tokens of a coalesced run at most (the context's max_batch_tokens; 0: no cap), and the most of a prompt per run */
+    public private(set) int $maxBatchTokens = 0;
+
+    /** the memory of the generator's device (0: unknown) */
+    private function deviceMemory(string $backend): int
+    {
+        $mem = 0;
+        foreach (\Skein\devices() as $d) {
+            if ($this->device && ($d['backend'] . ':' . $d['name'] === $backend . ':' . $this->device->name || $d['name'] === $this->device->name)) $mem = max($mem, (int)$d['memory_bytes']);
+        }
+        return $mem;
+    }
+
     private function initSlots(int|string|bool $slots, string $backend, array $opts): void
     {
         if ($this->graphMode || isset($opts['devices'])) {
             throw new \LogicException('The option slots does not go with cuda_graph or devices (yet)');
         }
         if ($slots === 'auto' || $slots === true) {   // as many as fit: the device's memory less the weights and a tenth, at most 64
-            $mem = 0;
-            foreach (\Skein\devices() as $d) {
-                if ($this->device && ($d['backend'] . ':' . $d['name'] === $backend . ':' . $this->device->name || $d['name'] === $this->device->name)) $mem = max($mem, (int)$d['memory_bytes']);
-            }
+            $mem = $this->deviceMemory($backend);
             $w = 0;
             foreach ($this->model->weights->names() as $n) $w += $this->model->weights->byteLength($n);
             $slots = $mem > 0 ? (int)min(64, max(0, intdiv((int)($mem * 0.9) - $w, max(1, $this->slotBytes())))) : 1;
@@ -316,6 +326,22 @@ final class Generator
         }
         $this->slots = $slots;
         $this->freeSlots = range(0, $slots - 1);
+        // the tokens of a coalesced run (max_batch_tokens): given, or what the device's memory holds of activations next to the weights and the pools; a
+        // prompt goes in chunks of at most that many tokens, so a run of several prompts is bounded too
+        $tokens = $opts['max_batch_tokens'] ?? $this->context?->toArray()['max_batch_tokens'] ?? null;
+        if ($tokens === null) {
+            $tokens = 4096;
+            if (($mem = $this->deviceMemory($backend)) > 0) {
+                $w = 0;
+                foreach ($this->model->weights->names() as $n) $w += $this->model->weights->byteLength($n);
+                $c = $this->model->config;
+                $perToken = 4 * (8 * $this->model->hiddenSize() + 4 * (int)($c['intermediate_size'] ?? 4 * $this->model->hiddenSize()));   // (Float32 activations of a layer, a few alive at once)
+                $tokens = (int)max(64, min(8192, intdiv(max(0, (int)($mem * 0.9) - $w - $slots * $this->slotBytes()), $perToken)));
+            }
+            $opts['max_batch_tokens'] = $tokens;
+        }
+        $this->maxBatchTokens = (int)$tokens;
+        if ($tokens > 0) $this->chunk = max(1, min($this->chunk, (int)$tokens));
         $this->graph = $this->underContext($this->model->decoder($this->maxLen, $this->embedInGraph, $this->sampleK, $slots)->withBackend($backend, $backend === 'reference' ? [] : $opts));
         $spec = [];
         foreach ($this->model->stateSpec($this->maxLen) as $name => [$dt, $shape]) {

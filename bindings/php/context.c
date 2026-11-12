@@ -41,14 +41,15 @@ static HashTable *context_gc(zend_object *o, zval **table, int *n)
 
 HashTable *ps_context_settings(zend_object *o) { return &ctx_from(o)->s; }
 
-static const char *const KEYS[] = { "priority", "matmul_precision", "deterministic", "fused_kernels", "require_kernels", "backend", "options", "devices", "placement", "waiter" };
+static const char *const KEYS[] = { "priority", "matmul_precision", "deterministic", "fused_kernels", "require_kernels", "backend", "options", "devices", "placement", "waiter",
+	"batching", "max_batch", "max_batch_tokens" };   /* (the constructor's arguments: the first ten) */
 
 /* validates and stores one setting (null: unset); false after a thrown error */
 static bool set_one(HashTable *s, const char *key, zval *v)
 {
 	bool known = false;
 	for (size_t i = 0; i < sizeof KEYS / sizeof *KEYS; i++) if (!strcmp(KEYS[i], key)) known = true;
-	if (!known) { zend_value_error("Skein\\Context has no setting '%s' (priority, matmul_precision, deterministic, fused_kernels, require_kernels, backend, options, devices, placement, waiter)", key); return false; }
+	if (!known) { zend_value_error("Skein\\Context has no setting '%s' (priority, matmul_precision, deterministic, fused_kernels, require_kernels, backend, options, devices, placement, waiter, batching, max_batch, max_batch_tokens)", key); return false; }
 	if (!v || Z_TYPE_P(v) == IS_NULL) { zend_hash_str_del(s, key, strlen(key)); return true; }
 	if (!strcmp(key, "priority")) {
 		sk_priority p;
@@ -64,6 +65,10 @@ static bool set_one(HashTable *s, const char *key, zval *v)
 		if (Z_TYPE_P(v) != IS_ARRAY) { zend_type_error("%s is an array", key); return false; }
 	} else if (!strcmp(key, "waiter")) {
 		if (!zend_is_callable(v, 0, NULL)) { zend_type_error("waiter is a callable"); return false; }
+	} else if (!strcmp(key, "batching")) {
+		if (Z_TYPE_P(v) != IS_STRING || (strcmp(Z_STRVAL_P(v), "dynamic") && strcmp(Z_STRVAL_P(v), "off"))) { zend_value_error("batching is 'dynamic' or 'off'"); return false; }
+	} else if (!strcmp(key, "max_batch") || !strcmp(key, "max_batch_tokens")) {
+		if (Z_TYPE_P(v) != IS_LONG || Z_LVAL_P(v) < 0) { zend_value_error("%s is a number of %s, 0 or more (0: %s)", key, key[9] ? "tokens" : "rows", key[9] ? "no cap" : "the default"); return false; }
 	}
 	Z_TRY_ADDREF_P(v);
 	zend_hash_str_update(s, key, strlen(key), v);
@@ -80,13 +85,14 @@ static zend_object *context_copy(zend_object *src)
 /* the policy keys of a context as "key=<json>" strings (ps_free_options) */
 void ps_context_policy(HashTable *s, char ***out, size_t *n)
 {
-	static const char *const pk[] = { "priority", "matmul_precision", "deterministic", "fused_kernels", "require_kernels" };
+	static const char *const pk[] = { "priority", "matmul_precision", "deterministic", "fused_kernels", "require_kernels", "batching", "max_batch", "max_batch_tokens" };
 	*out = NULL; *n = 0;
-	for (size_t i = 0; i < 5; i++) {
+	for (size_t i = 0; i < sizeof pk / sizeof *pk; i++) {
 		zval *v = zend_hash_str_find(s, pk[i], strlen(pk[i]));
 		char buf[160];
 		if (!v) continue;
-		if (Z_TYPE_P(v) == IS_STRING) snprintf(buf, sizeof buf, "%s=\"%s\"", pk[i], Z_STRVAL_P(v));
+		if (Z_TYPE_P(v) == IS_LONG) snprintf(buf, sizeof buf, "%s=" ZEND_LONG_FMT, pk[i], Z_LVAL_P(v));
+		else if (Z_TYPE_P(v) == IS_STRING) snprintf(buf, sizeof buf, "%s=\"%s\"", pk[i], Z_STRVAL_P(v));
 		else snprintf(buf, sizeof buf, "%s=%s", pk[i], Z_TYPE_P(v) == IS_TRUE ? "true" : "false");
 		*out = erealloc(*out, sizeof(char *) * (*n + 1));
 		(*out)[(*n)++] = estrdup(buf);
@@ -176,11 +182,12 @@ zend_object *ps_context_default(void) { return Z_TYPE(default_ctx) == IS_OBJECT 
 
 static void apply_default(HashTable *s)
 {
-	static const char *const pk[] = { "priority", "matmul_precision", "deterministic", "fused_kernels", "require_kernels" };
+	static const char *const pk[] = { "priority", "matmul_precision", "deterministic", "fused_kernels", "require_kernels", "batching", "max_batch", "max_batch_tokens" };
 	char buf[200];
-	for (size_t i = 0; i < 5; i++) {
+	for (size_t i = 0; i < sizeof pk / sizeof *pk; i++) {
 		zval *v = s ? zend_hash_str_find(s, pk[i], strlen(pk[i])) : NULL;
 		if (!v) snprintf(buf, sizeof buf, "%s=", pk[i]);
+		else if (Z_TYPE_P(v) == IS_LONG) snprintf(buf, sizeof buf, "%s=" ZEND_LONG_FMT, pk[i], Z_LVAL_P(v));
 		else if (Z_TYPE_P(v) == IS_STRING) snprintf(buf, sizeof buf, "%s=%s", pk[i], Z_STRVAL_P(v));
 		else snprintf(buf, sizeof buf, "%s=%s", pk[i], Z_TYPE_P(v) == IS_TRUE ? "true" : "false");
 		sk_context_set_option(ps_ctx(), buf);
@@ -229,6 +236,16 @@ PHP_METHOD(Skein_Context, withDeterministic) { with1(INTERNAL_FUNCTION_PARAM_PAS
 PHP_METHOD(Skein_Context, withFusedKernels) { with1(INTERNAL_FUNCTION_PARAM_PASSTHRU, "fused_kernels"); }
 PHP_METHOD(Skein_Context, withRequireKernels) { with1(INTERNAL_FUNCTION_PARAM_PASSTHRU, "require_kernels"); }
 PHP_METHOD(Skein_Context, withWaiter) { with1(INTERNAL_FUNCTION_PARAM_PASSTHRU, "waiter"); }
+
+/* dynamic batching: 'dynamic' or 'off', rows per coalesced run, tokens per coalesced run (null: unset) */
+PHP_METHOD(Skein_Context, withBatching)
+{
+	zval *mode = NULL, *rows = NULL, *tokens = NULL;
+	ZEND_PARSE_PARAMETERS_START(0, 3) Z_PARAM_OPTIONAL Z_PARAM_ZVAL(mode) Z_PARAM_ZVAL(rows) Z_PARAM_ZVAL(tokens) ZEND_PARSE_PARAMETERS_END();
+	zend_object *o = context_copy(Z_OBJ_P(ZEND_THIS));
+	if (!set_one(&ctx_from(o)->s, "batching", mode) || !set_one(&ctx_from(o)->s, "max_batch", rows) || !set_one(&ctx_from(o)->s, "max_batch_tokens", tokens)) { OBJ_RELEASE(o); RETURN_THROWS(); }
+	RETURN_OBJ(o);
+}
 
 PHP_METHOD(Skein_Context, withBackend)
 {

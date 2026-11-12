@@ -290,6 +290,7 @@ SK_API sk_status sk_context_set_option(sk_context *ctx, const char *kv)
 
 	if (!ctx || !eq) return fail(SK_E_INVALID_ARGUMENT, "sk_context_set_option(): expected key=value");
 	std::lock_guard<std::mutex> g(ctx->mu);
+	sk::selection_gen++;
 	if (!eq[1]) ctx->options.erase(std::string(kv, eq - kv));
 	else ctx->options[std::string(kv, eq - kv)] = eq + 1;
 	return SK_OK;

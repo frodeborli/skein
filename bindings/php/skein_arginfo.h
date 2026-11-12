@@ -338,6 +338,12 @@ ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_quantize_blocks, 0, 2, Buff
 	ZEND_ARG_TYPE_INFO(0, format, IS_STRING, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_dequantize_blocks, 0, 3, Buffers\\Tensor, 0)
+	ZEND_ARG_OBJ_INFO(0, blocks, Buffers\\Tensor, 0)
+	ZEND_ARG_TYPE_INFO(0, format, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO(0, shape, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_quantize, 0, 1, Skein\\Expression, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, 0, NULL)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, format, IS_STRING, 0, "\'q8_1\'")
@@ -546,6 +552,7 @@ ZEND_FUNCTION(Skein_adamw);
 ZEND_FUNCTION(Skein_causal_conv1d);
 ZEND_FUNCTION(Skein_quantized);
 ZEND_FUNCTION(Skein_quantize_blocks);
+ZEND_FUNCTION(Skein_dequantize_blocks);
 ZEND_FUNCTION(Skein_quantize);
 ZEND_FUNCTION(Skein_op_schema);
 ZEND_FUNCTION(Skein_grad);
@@ -583,6 +590,7 @@ ZEND_METHOD(Skein_Context, withRequireKernels);
 ZEND_METHOD(Skein_Context, withBackend);
 ZEND_METHOD(Skein_Context, withDevices);
 ZEND_METHOD(Skein_Context, withWaiter);
+ZEND_METHOD(Skein_Context, withBatching);
 ZEND_METHOD(Skein_Context, toArray);
 ZEND_METHOD(Skein_Context, default);
 ZEND_METHOD(Skein_Context, setDefault);
@@ -663,6 +671,7 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "causal_conv1d"), zif_Skein_causal_conv1d, arginfo_Skein_causal_conv1d, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "quantized"), zif_Skein_quantized, arginfo_Skein_quantized, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "quantize_blocks"), zif_Skein_quantize_blocks, arginfo_Skein_quantize_blocks, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "dequantize_blocks"), zif_Skein_dequantize_blocks, arginfo_Skein_dequantize_blocks, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "quantize"), zif_Skein_quantize, arginfo_Skein_quantize, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "op_schema"), zif_Skein_op_schema, arginfo_Skein_op_schema, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "grad"), zif_Skein_grad, arginfo_Skein_grad, 0, NULL, NULL)
@@ -745,6 +754,12 @@ ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Context_withWaiter, 0
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Context_withBatching, 0, 0, Skein\\Context, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, batching, IS_STRING, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, maxBatch, IS_LONG, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, maxBatchTokens, IS_LONG, 1, "null")
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Context_toArray, 0, 0, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
 
@@ -769,6 +784,7 @@ static const zend_function_entry class_Skein_Context_methods[] = {
 	ZEND_ME(Skein_Context, withBackend, arginfo_class_Skein_Context_withBackend, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Context, withDevices, arginfo_class_Skein_Context_withDevices, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Context, withWaiter, arginfo_class_Skein_Context_withWaiter, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Context, withBatching, arginfo_class_Skein_Context_withBatching, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Context, toArray, arginfo_class_Skein_Context_toArray, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Context, default, arginfo_class_Skein_Context_default, ZEND_ACC_PUBLIC|ZEND_ACC_STATIC)
 	ZEND_ME(Skein_Context, setDefault, arginfo_class_Skein_Context_setDefault, ZEND_ACC_PUBLIC|ZEND_ACC_STATIC)

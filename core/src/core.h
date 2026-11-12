@@ -226,6 +226,8 @@ namespace sk {
 void plans_clear(sk_context *ctx);
 /* the context whose hint function receives plugins' log messages on this thread (set for the duration of sk_run()) */
 extern thread_local sk_context *tl_hint_ctx;
+/* bumped by whatever can change which backend and plan a run gets (a context option, a backend registered): a remembered preparation (Bound::Memo) is checked against it */
+extern std::atomic<uint64_t> selection_gen;
 void hint(int level, const char *message);   /* a warning or notice (sk_hint_level) for the context of the running sk_run() */
 struct HintScope {
 	sk_context *prev;

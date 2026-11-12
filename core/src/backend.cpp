@@ -11,6 +11,8 @@
 
 namespace sk {
 
+std::atomic<uint64_t> selection_gen{0};
+
 namespace {
 
 std::mutex reg_mu;
@@ -20,8 +22,10 @@ std::vector<void *> handles;
 void *loading_dl = nullptr;                          /* the plugin whose init runs */
 bool builtin_done = false;
 
+
 sk_status register_backend(const sk_backend *b)
 {
+	sk::selection_gen++;
 	if (!b || !b->name || !b->compile || !b->run || !b->free_plan || b->struct_size > sizeof(sk_backend)) return fail(SK_E_INVALID_ARGUMENT, "register_backend(): incomplete backend");
 	for (auto &r : registry) if (r->name == b->name) return fail(SK_E_STATE, "A backend named '%s' is registered already", b->name);
 	std::unique_ptr<BackendRec> r(new BackendRec);

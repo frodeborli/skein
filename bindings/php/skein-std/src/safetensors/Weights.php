@@ -286,9 +286,8 @@ class Weights
         }
         fclose($fh);
         $out = $shape ?? [count($rows), ...array_slice($e['shape'], 1)];
-        if (isset($e['quant'])) {   /* the rows' blocks, dequantised to Float32 on the reference backend */
-            $q = \Skein\quantized(Buffer::fromString($data)->view(DType::UInt8, [strlen($data)]), $e['quant'], $out);
-            return (new \Skein\Graph(['r' => \Skein\cast($q, DType::Float32)]))->withBackend('reference')->compute([])[0];
+        if (isset($e['quant'])) {   /* the rows' blocks, dequantised to Float32 on the host (no graph: a decode step looks up a row) */
+            return \Skein\dequantize_blocks(Buffer::fromString($data)->view(DType::UInt8, [strlen($data)]), $e['quant'], $out);
         }
         return Buffer::fromString($data)->view($e['dtype'], $out);
     }

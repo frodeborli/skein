@@ -412,6 +412,11 @@ function quantized(\Buffers\Tensor $bytes, string $format, array $shape): Expres
  */
 function quantize_blocks(\Buffers\Tensor $x, string $format): \Buffers\Tensor {}
 /**
+ * The blocks of a GGUF format ($blocks: a host UInt8 Tensor, contiguous, the bytes of $shape's elements) as a host Float32 Tensor of $shape: the values
+ * cast(quantized($blocks, $format, $shape), DType::Float32) has, without a graph (an embedding table's rows looked up on the host, one token a step).
+ */
+function dequantize_blocks(\Buffers\Tensor $blocks, string $format, array $shape): \Buffers\Tensor {}
+/**
  * x quantised as llama.cpp quantises the activation of its integer products: "q8_1", blocks of 32 along the last axis (whole blocks), d = max|x| / 127
  * (Float16), q = round(x * (1 / d)) half away from zero (quantize_row_q8_1_ref, bit for bit, of x as Float32). Like a quantized() tensor, the result is
  * read by cast() only: cast(quantize($x), DType::Float32) is q * d. Kernels that multiply it by a block-quantised weight with integer dot products
@@ -457,6 +462,9 @@ final class Context
     public function withBackend(?string $name, array $options = []): Context {}
     public function withDevices(?array $devices, ?string $placement = null): Context {}
     public function withWaiter(?callable $waiter): Context {}
+    /** dynamic batching: 'dynamic' (the default) or 'off'; rows per coalesced run (max_batch, default 8); tokens per coalesced run (max_batch_tokens: the rows times
+     *  their sequence length, 0 no cap; a Generator with slots sets it from the device's free memory) */
+    public function withBatching(?string $batching = null, ?int $maxBatch = null, ?int $maxBatchTokens = null): Context {}
     /** the settings that are set (keys priority, matmul_precision, deterministic, fused_kernels, require_kernels, backend, options, devices, placement) */
     public function toArray(): array {}
     public static function default(): Context {}

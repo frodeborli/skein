@@ -33,6 +33,15 @@ struct Walk {
 		return false;
 	}
 
+	/* operand j of a broadcast_to is the batch size at the axis the broadcast value already carries the batch on (that axis is not broadcast) */
+	bool bcast_size(const sk_expr *x, uint32_t j)
+	{
+		if (x->op != SKOP_BROADCAST_TO || j == 0 || x->n < 1) return false;
+		int a = axis.at(x->in[0]), r = x->in[0]->t.ndim, R = (int)x->iv.size();
+		if (a < 0 || r < 0 || r > R) return false;
+		return x->iv[a + (R - r)] == -(int64_t)SK_DYN - (int64_t)j;
+	}
+
 	/* x's batch axis from its operands' (all known) */
 	bool node(const sk_expr *x)
 	{
@@ -45,7 +54,7 @@ struct Walk {
 			oa[j < 64 ? j : 63] = a;
 			if (a >= 0) any = true;
 			if (a == BATCH_POOL) pool = true;
-			if (a == BATCH_SIZE && !(x->op == SKOP_RESHAPE && j == (uint32_t)(-x->iv[0] - SK_DYN))) bsize = true;
+			if (a == BATCH_SIZE && !(x->op == SKOP_RESHAPE && j == (uint32_t)(-x->iv[0] - SK_DYN)) && !bcast_size(x, j)) bsize = true;
 		}
 		if (x->op == SKOP_DIM && any) { axis[x] = x->iv[0] == oa[0] ? BATCH_SIZE : -1; return true; }   /* the batch size (a reshape's leading dimension), or another dimension (the same for every row) */
 		if (bsize) return refuse(x, "reads the size of a batched value (the batch size) other than as the leading dimension of a reshape");

@@ -1357,6 +1357,50 @@ ZEND_FUNCTION(Skein_quantize_blocks)
 	}
 }
 
+/* the blocks of a GGUF format back to a host Float32 tensor of $shape (the inverse of quantize_blocks(); what cast(quantized(...), Float32) computes) */
+ZEND_FUNCTION(Skein_dequantize_blocks)
+{
+	zend_object *t, *buf;
+	zend_string *fmt;
+	HashTable *shape;
+	buffers_tensor_info ti;
+	buffers_buffer_info bi;
+	int64_t dims[BUFFERS_MAX_NDIM], n = 1, acc = 1;
+	int nd = 0, dt;
+	zval *z;
+	float *out;
+
+	ZEND_PARSE_PARAMETERS_START(3, 3) Z_PARAM_OBJ_OF_CLASS(t, buffers_get_class(BUFFERS_CE_TENSOR)) Z_PARAM_STR(fmt) Z_PARAM_ARRAY_HT(shape) ZEND_PARSE_PARAMETERS_END();
+	if (zend_string_equals_literal(fmt, "q4_0")) dt = SK_Q4_0;
+	else if (zend_string_equals_literal(fmt, "q4_1")) dt = SK_Q4_1;
+	else if (zend_string_equals_literal(fmt, "q5_0")) dt = SK_Q5_0;
+	else if (zend_string_equals_literal(fmt, "q8_0")) dt = SK_Q8_0;
+	else if (zend_string_equals_literal(fmt, "q4_k")) dt = SK_Q4_K;
+	else if (zend_string_equals_literal(fmt, "q5_k")) dt = SK_Q5_K;
+	else if (zend_string_equals_literal(fmt, "q6_k")) dt = SK_Q6_K;
+	else { zend_argument_value_error(2, "must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k"); RETURN_THROWS(); }
+	ZEND_HASH_FOREACH_VAL(shape, z) {
+		if (nd == BUFFERS_MAX_NDIM || Z_TYPE_P(z) != IS_LONG || Z_LVAL_P(z) < 0) { zend_argument_value_error(3, "must be a list of at most %d sizes", BUFFERS_MAX_NDIM); RETURN_THROWS(); }
+		dims[nd++] = Z_LVAL_P(z);
+		n *= Z_LVAL_P(z);
+	} ZEND_HASH_FOREACH_END();
+	if (buffers_tensor_get_info(t, &ti) == FAILURE || buffers_buffer_get_info(ti.buffer, &bi) == FAILURE) RETURN_THROWS();
+	if (ti.dtype != BUFFERS_DT_UINT8 || !bi.host_accessible) { zend_argument_type_error(1, "must be a host UInt8 Tensor"); RETURN_THROWS(); }
+	for (int i = ti.ndim - 1; i >= 0; i--) { if (ti.shape[i] > 1 && ti.strides[i] != acc) { zend_argument_value_error(1, "must be contiguous"); RETURN_THROWS(); } acc *= ti.shape[i]; }
+	if ((uint64_t)acc != sk_dtype_bytes((sk_dtype)dt, n)) { zend_argument_value_error(1, "must hold the %" PRIu64 " bytes of %" PRId64 " elements of %s", sk_dtype_bytes((sk_dtype)dt, n), n, ZSTR_VAL(fmt)); RETURN_THROWS(); }
+	if (buffers_buffer_ensure_ready(ti.buffer) == FAILURE) RETURN_THROWS();
+	out = malloc(n > 0 ? (size_t)n * 4 : 4);
+	if (!out) { zend_throw_error(NULL, "dequantize_blocks(): out of memory"); RETURN_THROWS(); }
+	sk_convert((sk_dtype)dt, ti.data, 1, SK_FLOAT32, out, 1, n);
+	buf = buffers_buffer_create_foreign(out, (size_t)n * 4, true, NULL, ps_free_blocks, out);
+	{
+		zend_object *v = buffers_tensor_create(buf, BUFFERS_DT_FLOAT32, nd, dims, NULL, 0);
+		OBJ_RELEASE(buf);
+		if (!v) RETURN_THROWS();
+		RETURN_OBJ(v);
+	}
+}
+
 ZEND_FUNCTION(Skein_quantized)
 {
 	zend_object *t;

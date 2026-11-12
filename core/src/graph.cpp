@@ -438,6 +438,7 @@ static bool supports(BackendRec *r, const sk_program *p, char *why, size_t n)
 struct Policy {
 	int32_t prio = 0, prec = 0, det = -1, fused = -1;
 	int32_t batching = -1; int64_t max_batch = 0;   /* dynamic batching (run.cpp): 0 dynamic, 1 off (-1: unset); rows per run (0: unset). Not part of the plans */
+	int64_t max_batch_tokens = -1;                  /* tokens per coalesced run (rows times the sizes of the batched inputs' other symbolic dimensions); 0 no cap, -1 unset */
 	std::string key() const { return std::string(1, (char)('0' + prio)) + (char)('0' + prec) + (char)('0' + det) + (char)('0' + fused); }
 	void apply(sk_program &p) const { p.priority = prio; p.matmul_precision = prec; p.deterministic = det; p.fused_kernels = fused; }
 	std::string json() const
@@ -468,17 +469,17 @@ static bool policy_value(const std::string &k, std::string v, Policy &pol)
 		else { fail(SK_E_VALUE, "batching is 'dynamic' or 'off', not '%s'", v.c_str()); return false; }
 		return true;
 	}
-	if (k == "max_batch") {
+	if (k == "max_batch" || k == "max_batch_tokens") {
 		char *end = nullptr;
 		long long n = strtoll(v.c_str(), &end, 10);
-		if (v.empty() || *end || n < 0) { fail(SK_E_VALUE, "max_batch is a number of rows (0: the default), not '%s'", v.c_str()); return false; }
-		pol.max_batch = n;
+		if (v.empty() || *end || n < 0) { fail(SK_E_VALUE, "%s is a number of %s (0: %s), not '%s'", k.c_str(), k == "max_batch" ? "rows" : "tokens", k == "max_batch" ? "the default" : "no cap", v.c_str()); return false; }
+		(k == "max_batch" ? pol.max_batch : pol.max_batch_tokens) = n;
 		return true;
 	}
 	return true;
 }
 
-static bool is_policy_key(const std::string &k) { return k == "priority" || k == "matmul_precision" || k == "deterministic" || k == "fused_kernels" || k == "batching" || k == "max_batch"; }
+static bool is_policy_key(const std::string &k) { return k == "priority" || k == "matmul_precision" || k == "deterministic" || k == "fused_kernels" || k == "batching" || k == "max_batch" || k == "max_batch_tokens"; }
 
 /* false after fail() */
 static bool resolve_policy(sk_context *ctx, std::vector<std::string> &opts, Policy &pol)
@@ -502,16 +503,18 @@ static bool resolve_policy(sk_context *ctx, std::vector<std::string> &opts, Poli
 	if (pol.fused < 0) pol.fused = c.fused >= 0 ? c.fused : pol.prio != SK_PRIORITY_ACCURATE;
 	if (pol.batching < 0) pol.batching = c.batching >= 0 ? c.batching : 0;
 	if (!pol.max_batch) pol.max_batch = c.max_batch ? c.max_batch : 8;
+	if (pol.max_batch_tokens < 0) pol.max_batch_tokens = c.max_batch_tokens > 0 ? c.max_batch_tokens : 0;
 	return true;
 }
 
 /* how sk_run batches g's runs: coalescing on (batching 'dynamic' and not deterministic: a run's numerics would depend on its company), rows per run */
-bool batch_policy(sk_graph *g, int64_t *max_rows)
+bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens)
 {
 	std::vector<std::string> po = g->options;
 	Policy pol;
 	if (!resolve_policy(g->ctx, po, pol)) { clear_error(); return false; }
 	*max_rows = pol.max_batch;
+	if (max_tokens) *max_tokens = pol.max_batch_tokens;
 	return pol.batching == 0 && !pol.det;
 }
 
@@ -1023,7 +1026,80 @@ static std::shared_ptr<Compiled> specialised(sk_graph *g, Bound *b, BackendRec *
 	return c;
 }
 
+/* an input's dtype, device and shape as integers (Bound::Memo) */
+static void memo_key(const std::vector<const DLManagedTensorVersioned *> &ins, std::vector<int64_t> &key)
+{
+	key.clear();
+	for (const DLManagedTensorVersioned *t : ins) {
+		const DLTensor &d = t->dl_tensor;
+		key.push_back(((int64_t)d.dtype.code << 32) | ((int64_t)d.dtype.bits << 16) | d.dtype.lanes);
+		key.push_back(((int64_t)d.device.device_type << 32) | (uint32_t)d.device.device_id);
+		key.push_back(d.ndim);
+		for (int a = 0; a < d.ndim; a++) key.push_back(d.shape[a]);
+	}
+}
+
+static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bindings, size_t nb, RunPrep &rp);
+
+static std::string policy_key_of(sk_graph *g, bool *ok)
+{
+	std::vector<std::string> po = g->options;
+	Policy pol;
+	*ok = resolve_policy(g->ctx, po, pol);
+	return *ok ? pol.key() : std::string();
+}
+
 static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings, size_t nb, RunPrep &rp)
+{
+	Bound::Memo &m = b->memo;
+	if (m.valid && m.nb == nb && m.gen == sk::selection_gen.load()) {   /* as the last run: the same names in the same places, the same dtypes, devices and shapes, the same policy */
+		bool same = true;
+		rp.ins.assign(m.map.size(), nullptr);
+		for (size_t i = 0; i < m.map.size() && same; i++) {
+			const sk_binding &z = bindings[m.map[i]];
+			if (!z.name || (z.name != m.name_ptrs[i] && strcmp(z.name, m.eb->names[i].c_str())) || z.value.kind != SK_VALUE_TENSOR || !z.value.u.tensor) same = false;
+			else rp.ins[i] = z.value.u.tensor;
+		}
+		if (same) {
+			std::vector<int64_t> key;
+			key.reserve(m.key.size());
+			memo_key(rp.ins, key);
+			bool ok;
+			same = key == m.key && policy_key_of(g, &ok) == m.pkey && ok;
+		}
+		if (same) {
+			rp.params.clear();
+			for (sk_expr *p : m.eb->params) rp.params.push_back(p->tensor);
+			rp.b = m.eb;
+			rp.ctx = g->ctx;
+			rp.c = m.c;
+			return SK_OK;
+		}
+		rp.ins.clear();
+	}
+	m.valid = false;
+	uint64_t gen = sk::selection_gen.load();
+	sk_status st = prepare_bound_full(g, b, bindings, nb, rp);
+	if (st != SK_OK || !rp.c || placement_requested(g->options) || rp.b->names.size() != nb) return st;   /* (every binding an input: an unknown name is an error each time) */
+	/* remembered: where each input of the bound that runs is among the bindings */
+	m.map.assign(rp.b->names.size(), -1);
+	m.name_ptrs.assign(rp.b->names.size(), nullptr);
+	for (size_t i = 0; i < rp.b->names.size(); i++)
+		for (size_t k = 0; k < nb && m.map[i] < 0; k++) if (bindings[k].name && rp.b->names[i] == bindings[k].name) { m.map[i] = (int)k; m.name_ptrs[i] = bindings[k].name; }
+	for (int k : m.map) if (k < 0) return st;
+	bool ok;
+	m.pkey = policy_key_of(g, &ok);
+	if (!ok) { clear_error(); return st; }
+	memo_key(rp.ins, m.key);
+	m.nb = nb;
+	m.eb = rp.b;
+	m.c = rp.c;
+	m.gen = gen;
+	m.valid = true;
+	return st;
+}
+
+static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bindings, size_t nb, RunPrep &rp)
 {
 	sk_context *ctx = g->ctx;
 	BackendRec *be;
@@ -1060,7 +1136,7 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 			};
 		}
 		if (!(be = select_backend(g, b, rp.params, rp.ins, &eb, sc.sig.empty() ? nullptr : &sc))) return last_status();
-		if (eb != b) return prepare_bound(g, eb, bindings, nb, rp);   /* the named operations it does not claim, decomposed: inputs and params as that bound has them */
+		if (eb != b) return prepare_bound_full(g, eb, bindings, nb, rp);   /* the named operations it does not claim, decomposed: inputs and params as that bound has them */
 	}
 	std::string pkey;
 	{

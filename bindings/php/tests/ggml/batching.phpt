@@ -58,6 +58,18 @@ $g2->compute(['x' => $row(0)]);
 $st = $g2->stats()['batching'];
 echo 'order of the waiting calls: ', json_encode(array_values(array_filter($order, fn($k) => $k > 0))), '; runs ', $st['coalesced_runs'], ' for ', $st['coalesced_calls'], " calls\n";
 
+// (c) at most six tokens a run (max_batch_tokens: the rows times their sequence length): calls of three tokens run two at a time; also through a Context
+$xs = new Input('xs', DType::Float32, ['batch', 'seq', $n]);
+$bs = $xs;
+for ($i = 0; $i < 24; $i++) $bs = tanh(add(matmul($bs, $m), 0.01));
+$seq = fn(int $k) => F(array_map(fn($i) => cos($i * 0.1 + $k), range(0, 3 * $n - 1)), [1, 3, $n]);
+foreach ([(new Graph(['y' => $bs]))->withBackend('ggml', $opts + ['max_batch_tokens' => 6]), (new Graph(['y' => $bs]))->withBackend('ggml', $opts)->withContext(new Skein\Context()->withBatching(maxBatchTokens: 6))] as $g3) {
+    $g3->compute(['xs' => $seq(0)]);
+    run_fibers(array_map(fn($k) => fn() => $g3->compute(['xs' => $seq($k)]), range(0, 6)));
+    $st = $g3->stats()['batching'];
+    echo 'six tokens a run: runs ', $st['coalesced_runs'], ' for ', $st['coalesced_calls'], " calls\n";
+}
+
 // (d) rows that are not independent: refused, with the reason
 $h = (new Graph(['s' => sum(matmul($x, $m), axis: 0)]))->withBackend('ggml', $opts);
 echo json_encode($h->stats()['batching']), "\n";
@@ -74,5 +86,7 @@ echo 'accurate: identical ', $same ? 'yes' : 'no', ', coalesced runs ', $st['coa
 --EXPECT--
 equal to the runs alone: yes; coalesced: yes
 order of the waiting calls: [1,2,3,4,5,6]; runs 3 for 6 calls
+six tokens a run: runs 3 for 6 calls
+six tokens a run: runs 3 for 6 calls
 {"enabled":false,"reason":"a reduction over the batch axis","coalesced_runs":0,"coalesced_calls":0}
 accurate: identical yes, coalesced runs 0

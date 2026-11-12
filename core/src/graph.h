@@ -67,6 +67,10 @@ struct Bound {
 	std::vector<std::string> decomposed;      /* this bound as an expansion: "op on backend: reason" for every named step it decomposed */
 	std::map<std::string, std::shared_ptr<Compiled>> spec;   /* SK_BACKEND_STATIC_SHAPES: per input shape signature */
 	std::vector<bool> spec_sread; bool spec_sread_known = false;   /* the scalars that shape values are computed from (structural: found once) */
+	/* the last run's preparation (prepare_bound()): bindings of the same names in the same places, tensors of the same dtypes, shapes and devices,
+	 * the same policy: the same bound, backend and plan, found without going through the names, the backend's choice and the shapes again (a decode
+	 * step of a model with a hundred states: 0.5 ms a call) */
+	struct Memo { bool valid = false; size_t nb = 0; uint64_t gen = 0; std::vector<const char *> name_ptrs; std::vector<int> map; std::vector<int64_t> key; Bound *eb = nullptr; std::shared_ptr<Compiled> c; std::string pkey; } memo;
 	~Bound();
 };
 
@@ -155,7 +159,7 @@ struct RunPrep {
 	std::vector<const char *> names;           /* requested output names, for messages (the graph's strings) */
 };
 const BatchInfo &batch_info(sk_graph *g);
-bool batch_policy(sk_graph *g, int64_t *max_rows);
+bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens = nullptr);
 void batch_counts(sk_graph *g, uint64_t *runs, uint64_t *calls);
 sk_graph *graph_with_outputs(const sk_graph *g, std::vector<std::string> names, std::vector<sk_expr *> outs);
 sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, RunPrep &rp);
