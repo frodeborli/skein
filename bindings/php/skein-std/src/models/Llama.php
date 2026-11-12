@@ -60,24 +60,23 @@ class Llama extends CausalLM
         return $spec;
     }
 
-    public function step(int $maxLen, bool $embedInGraph = true, int $sampleK = 0): Graph
-    {
-        return $this->build($maxLen, 1, $embedInGraph, true, $sampleK);
-    }
 
     public function forward(int $t, int $batch = 0): Graph
     {
         return $this->build($t, $t, true, true, 0, true, $batch);
     }
 
-    public function prefill(int $maxLen, int $chunk, bool $embedInGraph = true): ?Graph
-    {
-        return $this->build($maxLen, $chunk, $embedInGraph, false);
-    }
 
     /** $train: forward(): T tokens from position 0, no caches (attention() with the causal mask: the same attention), the logits of every token */
-    private function build(int $maxLen, int $t, bool $embedInGraph, bool $head, int $sampleK = 0, bool $train = false, int $batch = 0): Graph
+    public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0): Graph
     {
+        return $this->build($maxLen, null, $embedInGraph, true, $sampleK);
+    }
+
+    /** $t null: T symbolic (decoder()), the logits of the last token only */
+    private function build(int $maxLen, ?int $t, bool $embedInGraph, bool $head, int $sampleK = 0, bool $train = false, int $batch = 0): Graph
+    {
+        $sym = $t === null;
         $b = max(1, $batch);   // (forward(): $batch sequences of T tokens)
         $c = $this->config;
         $eps = (float)($c['rms_norm_eps'] ?? 1e-5);
@@ -87,16 +86,18 @@ class Llama extends CausalLM
         $d = $this->headDim();
         $position = $train ? null : new Input('position', DType::Int64, [1]);
         if ($embedInGraph) {
-            $token = new Input($t === 1 ? 'token' : 'tokens', DType::Int64, $batch ? [$batch, $t] : [$t]);
+            $token = new Input('tokens', DType::Int64, $batch ? [$batch, $t ?? 'seq'] : [$t ?? 'seq']);
+            if ($sym) $t = $token->shape[0];
             $x = \Skein\tap(reshape(take($this->weights->converted($this->embeddingName(), $this->dtype), $batch ? reshape($token, [$b * $t]) : $token, 0), [$b, $t, $this->hiddenSize()]), 'embed');
         } else {
-            $x = new Input('embeds', $this->dtype, [1, $t, $this->hiddenSize()]);
+            $x = new Input('embeds', $this->dtype, [1, $t ?? 'seq', $this->hiddenSize()]);
+            if ($sym) $t = $x->shape[1];
         }
         $state = [];
         foreach ($train ? [] : $this->stateSpec($maxLen) as $name => [$dt, $shape]) {
             $state[$name] = new Input($name, $dt, $shape);
         }
-        $positions = $train ? iota(1, 0, $t) : reshape($position, [1]) + iota(1, 0, $t);       // [T]
+        $positions = $train ? iota(1, 0, $t) : reshape($position, [1]) + ($sym ? \Skein\arange(0, $t) : iota(1, 0, $t));       // [T]
         $docMask = null;
         if ($train && $this->documentMask) {   // packed documents: positions restart per document, attention stays inside a document
             $pos = new Input('positions', DType::Int64, $batch ? [$batch, $t] : [$t]);
@@ -169,6 +170,10 @@ class Llama extends CausalLM
         }
         if (!$head) {
             return $this->describe(new Graph($out));
+        }
+        if ($sym) {   // the last token's logits only
+            $x = take($x, reshape($t - 1, [1]), 1);
+            $t = 1;
         }
         $x = \Skein\tap(rms_norm($x, $this->w('norm.weight'), $eps, castBeforeScale: true), 'norm');
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();

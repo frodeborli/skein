@@ -7,13 +7,14 @@ use Skein\safetensors\Weights;
 use function Skein\{cast, matmul, permute_dims, take, reshape, silu};
 
 /**
- * A decoder-only language model built by hand from its weights: the base of the architectures in this package. A model is a recipe: `step()` returns a Graph that runs ONE token through
- * the network, with the key/value caches and recurrent states as graph inputs and their new values as graph outputs (named "out.<state>"), so that the same graph serves every position:
- * the shapes never change (the caches have their final length), which is what lets a backend compile it once, and replay it (CUDA graphs).
+ * A decoder-only language model built by hand from its weights: the base of the architectures in this package. A model is a recipe: `decoder()` returns the Graph that runs T new
+ * tokens through the network (T symbolic: a chunk of the prompt, or one token when decoding), with the key/value caches and recurrent states as graph inputs and their new values as
+ * graph outputs (named "out.<state>"), so that the same graph serves every position: the states have their final size (the caches their full length).
  *
- * Graph inputs: `token` (Int64 [1]) or, with `embedInGraph: false`, `embeds` ([1, 1, hidden], what embed() returns); `position` (Int64 [1]); one input per entry of stateSpec().
- * Graph outputs: `logits` (Float32 [1, vocab]), `next` (Int64 [1]: the greedy token), with $sampleK > 0 also `top.values` (Float32 [1, K]) and `top.indices` (Int64 [1, K]): the K highest
- * logits and their tokens, chosen on the device so that sampling needs only those few numbers, and "out.<state>" for every state.
+ * Graph inputs: `tokens` (Int64 [T]) or, with `embedInGraph: false`, `embeds` ([1, T, hidden], rows as embed() returns them); `position` (Int64 [1]: the position of the first);
+ * one input per entry of stateSpec(). Graph outputs, of the last token: `logits` (Float32 [1, vocab]), `next` (Int64 [1]: the greedy token), with $sampleK > 0 also `top.values`
+ * (Float32 [1, K]) and `top.indices` (Int64 [1, K]): the K highest logits and their tokens, chosen on the device so that sampling needs only those few numbers; and "out.<state>"
+ * for every state. The outputs have the same shapes for every T, so a chunk and a decoding step write into the same tensors.
  */
 abstract class CausalLM
 {
@@ -169,14 +170,14 @@ abstract class CausalLM
         return array_values(array_filter(array_keys($this->stateSpec(1)), fn($n) => $n[0] === 'k' && $n[1] === '.' || $n[0] === 'v' && $n[1] === '.'));
     }
 
-    /** the graph of one step (see the class comment) */
-    abstract public function step(int $maxLen, bool $embedInGraph = true, int $sampleK = 0): Graph;
-
-    /** the graph of $chunk tokens at once (inputs `tokens` or `embeds`, `position`, the states; outputs the new states only), or null when the model has no chunked form */
-    public function prefill(int $maxLen, int $chunk, bool $embedInGraph = true): ?Graph
-    {
-        return null;
-    }
+    /**
+     * The model over T new tokens at `position` (T symbolic: 1 .. maxLen): one graph for the prompt, taken in chunks, and for decoding one token at a time.
+     * Inputs: `tokens` Int64 [T] (or, $embedInGraph false, `embeds` [1, T, hidden]: the rows looked up on the host), `position` Int64 [1], the states of
+     * stateSpec($maxLen). Outputs: `logits` Float32 [1, vocab] and `next` Int64 [1] of the last token, `top.values` and `top.indices` [1, $sampleK] with
+     * $sampleK > 0, and `out.<state>`, the states after the T tokens. Backends with static shapes compile it per T (Generator asks for few: the chunk,
+     * its powers of two, 1); the others once.
+     */
+    abstract public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0): Graph;
 
     /**
      * The graph of $t tokens from the start with the logits of every one (training, scoring): input `tokens` (Int64 [t]); outputs `logits` (Float32 [t, vocab]) and `next`.

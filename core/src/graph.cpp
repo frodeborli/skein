@@ -11,6 +11,21 @@
 #include <unordered_map>
 
 namespace sk {
+namespace bld { extern thread_local std::map<const sk_expr *, std::vector<int64_t>> *tl_dim_hint; }
+/* a node that substitute() made anew in place of x has x's known sizes (the hint of a decomposition per shape) */
+static void hint_follow(const sk_expr *x, const sk_expr *nv)
+{
+	if (!bld::tl_dim_hint || !nv || nv == x) return;
+	auto it = bld::tl_dim_hint->find(x);
+	if (it != bld::tl_dim_hint->end()) { std::vector<int64_t> d = it->second; (*bld::tl_dim_hint)[nv] = d; }
+}
+
+/* the shapes of one run, for a backend that specialises a program with symbolic dimensions: its claims and the decompositions of what it does not
+ * claim are decided with the sizes known (sig: the shape signature, part of the cache keys) */
+struct ShapeCtx {
+	std::string sig;
+	std::function<const DLManagedTensorVersioned *(const std::string &)> input;   /* an input tensor by name */
+};
 
 /* ---- depth first walk (iterative: a long chain of expressions must not exhaust the stack) ---- */
 
@@ -276,6 +291,7 @@ bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const st
 					break;
 				}
 				memo[x] = retain(it->second[k]);
+				hint_follow(x, memo[x]);
 				continue;
 			}
 		}
@@ -349,6 +365,7 @@ bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const st
 		}
 		if (!ok) break;
 		if (nv && nv != x && x->label && !nv->label) nv->label = strdup(x->label);   /* (a label survives a rebuild) */
+		hint_follow(x, nv);
 		memo[x] = nv;
 	}
 	if (ok) {
@@ -471,11 +488,14 @@ static bool resolve_policy(sk_context *ctx, std::vector<std::string> &opts, Poli
 	return true;
 }
 
-static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol);
+static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol, const ShapeCtx *sc = nullptr);
+static bool specialises(const BackendRec *be);
+static bool has_symbolic(const sk_program &p);
 
 /* the backend that runs b: the named one, else by the device of the tensors, the default backend and priority, the first that supports
  * the program it would get (its bound: the named operations it does not claim decomposed). *eb: that bound. */
-static BackendRec *select_backend(sk_graph *g, Bound *b, const std::vector<const DLManagedTensorVersioned *> &params, const std::vector<const DLManagedTensorVersioned *> &ins, Bound **eb)
+static BackendRec *select_backend(sk_graph *g, Bound *b, const std::vector<const DLManagedTensorVersioned *> &params, const std::vector<const DLManagedTensorVersioned *> &ins, Bound **eb,
+	const ShapeCtx *sc = nullptr)
 {
 	sk_context *ctx = g->ctx;
 	const std::string &explicit_name = g->backend;
@@ -486,7 +506,7 @@ static BackendRec *select_backend(sk_graph *g, Bound *b, const std::vector<const
 	pol.apply(b->prog->p);   /* (what supports() and claims() see) */
 	const sk_program *p = &b->prog->p;
 	auto prog_for = [&](BackendRec *r) -> const sk_program * {
-		Bound *x = b->has_named ? for_backend(ctx, b, r, require, pol) : b;
+		Bound *x = b->has_named ? for_backend(ctx, b, r, require, pol, sc && specialises(r) && has_symbolic(b->prog->p) ? sc : nullptr) : b;
 		if (!x) return nullptr;
 		*eb = x;
 		return &x->prog->p;
@@ -813,9 +833,9 @@ bool backend_claims(BackendRec *be, const sk_program *p, uint32_t i, char *why, 
 
 /* the bound backend `be` runs: the steps it does not claim replaced by their decompositions, again on the result until it claims every
  * named step left. require: the decomposition of a named operation is an error (require_kernels). Cached per backend. */
-static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol)
+static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol, const ShapeCtx *sc)
 {
-	std::string rkey = be->name + '\0' + pol.key();   /* (claims may depend on the policy: the precision of products, fused kernels) */
+	std::string rkey = be->name + '\0' + pol.key() + (sc ? sc->sig : std::string());   /* (claims may depend on the policy: the precision of products, fused kernels; and with sc on the sizes) */
 	auto it = b->resolved.find(rkey);
 	if (it != b->resolved.end()) { pol.apply(it->second->prog->p); return it->second; }
 	Bound *cur = b;
@@ -824,6 +844,33 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 		std::vector<std::string> why_all;
 		pol.apply(cur->prog->p);
 		const sk_program *p = &cur->prog->p;
+		/* sc: the claims see the program specialised to the run's shapes, and the decompositions those sizes */
+		sk_program sp;
+		std::vector<sk_step> ssteps;
+		std::vector<int64_t> sdims;
+		std::vector<std::vector<int64_t>> sivs;
+		std::map<const sk_expr *, std::vector<int64_t>> hint;
+		if (sc) {
+			std::vector<const DLManagedTensorVersioned *> prm;
+			for (sk_expr *e : cur->params) prm.push_back(e->tensor);
+			propagate(p, prm.empty() ? nullptr : prm.data(), cur->scalars.empty() ? nullptr : cur->scalars.data(),
+				[&](const sk_step &s, int a) -> int64_t {
+					const DLManagedTensorVersioned *t = (size_t)s.index < cur->names.size() ? sc->input(cur->names[(size_t)s.index]) : nullptr;
+					return t && a < t->dl_tensor.ndim ? t->dl_tensor.shape[a] : -1;
+				}, sdims, &sivs);
+			ssteps.assign(p->steps, p->steps + p->nsteps);
+			for (uint32_t i = 0; i < p->nsteps; i++) {
+				sk_step &s = ssteps[i];
+				int64_t *d = &sdims[(size_t)i * SK_MAX_NDIM];
+				for (int a = 0; a < s.ndim && a < SK_MAX_NDIM; a++) if (d[a] < 0) d[a] = s.dims[a];
+				if (s.ndim > 0) s.dims = d;
+				if (!sivs[i].empty()) { s.iv = sivs[i].data(); s.niv = (uint32_t)sivs[i].size(); }
+				if (i < cur->prog->step_expr.size() && cur->prog->step_expr[i]) hint[cur->prog->step_expr[i]] = std::vector<int64_t>(d, d + (s.ndim > 0 ? s.ndim : 0));
+			}
+			sp = *p;
+			sp.steps = ssteps.data();
+			p = &sp;
+		}
 
 		for (uint32_t i = 0; i < p->nsteps; i++) {
 			const sk_step &s = p->steps[i];
@@ -838,9 +885,11 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 			if (SKOP_IS_NAMED(s.op)) why_all.push_back(std::string(s.op_name) + " on " + be->name + ": " + (why[0] ? why : "not claimed"));
 		}
 		if (nodes.empty()) break;
-		std::unique_ptr<Bound> &slot = cur->expanded[be->name];
+		std::unique_ptr<Bound> &slot = cur->expanded[be->name + (sc ? sc->sig : std::string())];
 		if (!slot) {
+			bld::tl_dim_hint = sc ? &hint : nullptr;
 			slot.reset(bound_expand(ctx, cur, nodes));
+			bld::tl_dim_hint = nullptr;
 			if (!slot) return nullptr;
 			slot->decomposed = cur->decomposed;
 			slot->decomposed.insert(slot->decomposed.end(), why_all.begin(), why_all.end());
@@ -860,6 +909,20 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 	pol.apply(cur->prog->p);
 	b->resolved[rkey] = cur;
 	return cur;
+}
+
+/* whether a backend compiles programs specialised to the shapes of each run (a program with symbolic dimensions, at least) */
+static bool specialises(const BackendRec *be)
+{
+	return (be->b.flags & (SK_BACKEND_STATIC_SHAPES | SK_BACKEND_SPECIALIZE_SYMBOLIC)) || getenv("SKEIN_SPECIALIZE_ALL");
+}
+
+/* whether a program has a dimension that is not known before it runs */
+static bool has_symbolic(const sk_program &p)
+{
+	for (uint32_t i = 0; i < p.nsteps; i++)
+		for (int a = 0; a < p.steps[i].ndim; a++) if (p.steps[i].dims[a] < 0) return true;
+	return false;
 }
 
 /* the plan of b's program specialised to the shapes of rp's inputs (and the scalars that shape values were computed from), or b's own plan when
@@ -897,7 +960,14 @@ static std::shared_ptr<Compiled> specialised(sk_graph *g, Bound *b, BackendRec *
 		if (!ivs[i].empty()) changed = true;
 		for (int a = 0; a < s.ndim && a < SK_MAX_NDIM && !changed; a++) if (s.dims[a] < 0 && dims[(size_t)i * SK_MAX_NDIM + a] >= 0) changed = true;
 	}
-	if (!changed) { b->spec[sig] = b->compiled; return b->compiled; }
+	if (!changed) {
+		if (!b->compiled) {   /* (lazy: nothing symbolic was left to resolve after all) */
+			std::vector<std::string> opts = g->options;
+			if (!(b->compiled = plan_for(g->ctx, b, be, g->opt_key, opts))) return nullptr;
+		}
+		b->spec[sig] = b->compiled;
+		return b->compiled;
+	}
 	auto it = b->spec.find(sig);
 	if (it != b->spec.end()) return it->second;
 	/* a program whose steps say the known dimensions and shape values; everything else is still the base's storage */
@@ -950,7 +1020,19 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 	if (placement_requested(g->options)) be = &placer_rec;   /* several targets: the placer runs the stages (and decomposes per stage) */
 	else {
 		Bound *eb = b;
-		if (!(be = select_backend(g, b, rp.params, rp.ins, &eb))) return last_status();
+		ShapeCtx sc;
+		if (has_symbolic(b->prog->p)) {
+			char buf[32];
+			for (size_t i = 0; i < b->names.size(); i++) {
+				sc.sig += ";" + b->names[i] + ":";
+				for (int a = 0; a < rp.ins[i]->dl_tensor.ndim; a++) { snprintf(buf, sizeof buf, "%" PRId64 ",", rp.ins[i]->dl_tensor.shape[a]); sc.sig += buf; }
+			}
+			sc.input = [&](const std::string &name) -> const DLManagedTensorVersioned * {
+				for (size_t k = 0; k < nb; k++) if (bindings[k].name && name == bindings[k].name && bindings[k].value.kind == SK_VALUE_TENSOR) return bindings[k].value.u.tensor;
+				return nullptr;
+			};
+		}
+		if (!(be = select_backend(g, b, rp.params, rp.ins, &eb, sc.sig.empty() ? nullptr : &sc))) return last_status();
 		if (eb != b) return prepare_bound(g, eb, bindings, nb, rp);   /* the named operations it does not claim, decomposed: inputs and params as that bound has them */
 	}
 	std::string pkey;
@@ -960,13 +1042,19 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 		if (!resolve_policy(ctx, po, pol)) return last_status();
 		pkey = pol.key();
 	}
-	if (b->be != be || !b->compiled || b->policy_key != pkey) {
-		std::vector<std::string> opts = g->options;
-		std::string key = g->opt_key;
-		if (be == &placer_rec) { opts.push_back("__backend=\"" + g->backend + "\""); key += g->backend; }
-		std::shared_ptr<Compiled> c = plan_for(ctx, b, be, key, opts);
-
-		if (!c) return last_status();
+	/* a backend with static shapes compiles a program with symbolic dimensions only specialised to the shapes of each run (its support of the
+	 * operations is decided there too: an unknown dimension is not something it runs) */
+	bool spec = be != &placer_rec && ((be->b.flags & SK_BACKEND_STATIC_SHAPES) || ((be->b.flags & SK_BACKEND_SPECIALIZE_SYMBOLIC) && has_symbolic(b->prog->p)) || getenv("SKEIN_SPECIALIZE_ALL"));
+	bool lazy = spec && be != &placer_rec && has_symbolic(b->prog->p);
+	if (b->be != be || (!b->compiled && !lazy) || b->policy_key != pkey) {
+		std::shared_ptr<Compiled> c;
+		if (!lazy) {
+			std::vector<std::string> opts = g->options;
+			std::string key = g->opt_key;
+			if (be == &placer_rec) { opts.push_back("__backend=\"" + g->backend + "\""); key += g->backend; }
+			c = plan_for(ctx, b, be, key, opts);
+			if (!c) return last_status();
+		}
 		b->compiled = c;
 		b->be = be;
 		if (b->policy_key != pkey) b->spec.clear();
@@ -975,10 +1063,17 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 	rp.b = b;
 	rp.ctx = ctx;
 	rp.c = b->compiled;
-	if ((be->b.flags & SK_BACKEND_STATIC_SHAPES) || getenv("SKEIN_SPECIALIZE_ALL")) {   /* the program specialised to these input shapes, compiled once per shape signature (the variable: to test the specialisation on any backend) */
+	bool empty = false;   /* an input with a zero-length dimension: a backend that only specialises for speed runs its general plan (which passes such a run on) */
+	if (spec && !(be->b.flags & SK_BACKEND_STATIC_SHAPES) && !getenv("SKEIN_SPECIALIZE_ALL"))
+		for (const DLManagedTensorVersioned *t : rp.ins) for (int a = 0; t && a < t->dl_tensor.ndim; a++) if (t->dl_tensor.shape[a] == 0) empty = true;
+	if (spec && !empty) {   /* the program specialised to these input shapes, compiled once per shape signature (SKEIN_SPECIALIZE_ALL: to test the specialisation on any backend) */
 		std::shared_ptr<Compiled> c = specialised(g, b, be, rp);
 		if (!c) return last_status();
 		rp.c = c;
+	} else if (!rp.c) {
+		std::shared_ptr<Compiled> c = plan_for(ctx, b, be, g->opt_key, g->options);
+		if (!c) return last_status();
+		b->compiled = rp.c = c;
 	}
 	return SK_OK;
 }

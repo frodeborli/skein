@@ -22,7 +22,7 @@ static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void loaded_destroy(bo_loaded *m)
 {
-	if (m->session) bo_api->ReleaseSession(m->session);
+	if (m->session) bo_session_release(m->session);
 	for (uint32_t i = 0; i < m->nin; i++) free(m->in_name[i]);
 	for (uint32_t i = 0; i < m->nout; i++) free(m->out_name[i]);
 	free(m->in_name); free(m->out_name); free(m->in_dtype); free(m->out_dtype); free(m->in_ndim); free(m->out_ndim);

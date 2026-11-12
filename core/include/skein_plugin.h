@@ -280,6 +280,9 @@ typedef struct sk_backend_device {
                                               them is known, and the shape operands of reshape, broadcast_to, full, arange and slice that were values
                                               computed from shapes are constants. One plan per input shape signature (a backend that compiles static
                                               code, IREE: no shape arithmetic and no values read back at run time) */
+#define SK_BACKEND_SPECIALIZE_SYMBOLIC 4u  /* as SK_BACKEND_STATIC_SHAPES, for programs with symbolic dimensions only (a fixed-shape program is compiled
+                                              as it is): the backend runs dynamic shapes, but chooses its kernels by the shapes (onnxruntime: the
+                                              one-token fusions), so a model over T tokens gets a plan per T; the plans share the weights */
 #define SK_BACKEND_CONST_PARAMS 1u         /* compile() may bake the values of read-only captured tensors into the plan: plans are then shared
                                               only by programs that capture the same memory, and the plan holds those tensors */
 

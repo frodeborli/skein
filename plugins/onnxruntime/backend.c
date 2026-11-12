@@ -209,7 +209,7 @@ static void plan_free(void *state, void *p)
 			free(s->gc[g].mem);
 		}
 		if (s->ro_off) bo_api->ReleaseRunOptions(s->ro_off);
-		if (s->session) { if (s->own_session) bo_api->ReleaseSession(s->session); else bo_session_unref(s->session); }
+		if (s->session) { if (s->own_session) bo_session_release(s->session); else bo_session_unref(s->session); }
 		bo_model_free(&s->m);
 		free(s->out_slots);
 		if (s->loaded) bo_loaded_release(s->loaded);
@@ -296,7 +296,7 @@ static bool seg_flush(oplan *pl, const sk_program *p, int32_t *steps, uint32_t *
 	{
 		param_consts pc = { p };
 		bo_consts consts = { param_const_get, &pc, param_const_origin };
-		bo_job job = { steps, *n, oslots, (const char *const *)onames, nout, NULL, p->params ? &consts : NULL, opts->cuda, opts->session_dir[0] != 0 };
+		bo_job job = { steps, *n, oslots, (const char *const *)onames, nout, NULL, p->params ? &consts : NULL, opts->cuda, opts->session_dir[0] != 0 && !(opts->cuda && opts->shared_weights) };   /* (shared device weights: given as memory) */
 		job.cuda_kernels = opts->cuda && bo_have_cuda_ops() && !opts->no_plugin_kernels;
 
 		double t0 = bo_now();
@@ -1385,7 +1385,7 @@ sk_status bo_register(sk_register_backend_fn reg)
 	b.struct_size = sizeof b;
 	b.name = "onnxruntime";
 	b.priority = 10;
-	b.flags = SK_BACKEND_CONST_PARAMS;
+	b.flags = SK_BACKEND_CONST_PARAMS | SK_BACKEND_SPECIALIZE_SYMBOLIC;
 	b.devices = bo_devices;
 	b.supports = bo_supports;
 	b.compile = bo_compile;

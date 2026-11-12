@@ -104,7 +104,7 @@ bool bo_check(OrtStatus *st)
 OrtEnv *bo_env(void)
 {
 	pthread_mutex_lock(&env_lock);
-	if (!env && !bo_check(bo_api->CreateEnv(ORT_LOGGING_LEVEL_FATAL, "skein", &env))) env = NULL;
+	if (!env && !bo_check(bo_api->CreateEnv(getenv("SKEIN_ONNXRUNTIME_LOG") ? (OrtLoggingLevel)atoi(getenv("SKEIN_ONNXRUNTIME_LOG")) : ORT_LOGGING_LEVEL_FATAL, "skein", &env))) env = NULL;
 	pthread_mutex_unlock(&env_lock);
 	return env;
 }
@@ -116,6 +116,7 @@ void bo_opts_default(bo_session_opts *o)
 	memset(o, 0, sizeof *o);
 	o->threads = t && *t ? atoi(t) : -1;
 	o->opt_level = ORT_ENABLE_ALL;
+	o->shared_weights = true;
 	{
 		const char *m = getenv("SKEIN_SESSION_CACHE_MAX");
 		o->session_cache_max = m && *m ? bo_parse_size(m) : (uint64_t)100 << 30;
@@ -169,6 +170,7 @@ bool bo_opts_parse(bo_session_opts *o, const char *const *options, size_t nopt)
 		else if (!strcmp(key, "plugin_kernels")) o->no_plugin_kernels = !skj_true(v);
 		else if (!strcmp(key, "optimized_cache")) o->optimized_cache = skj_true(v);
 		else if (!strcmp(key, "session_dir")) copy_text(o->session_dir, sizeof o->session_dir, v);
+		else if (!strcmp(key, "shared_weights")) o->shared_weights = skj_true(v);
 		else if (!strcmp(key, "session_cache_max")) { char buf[64]; o->session_cache_max = bo_parse_size(skj_text(v, buf, sizeof buf)); }
 		else if (!strcmp(key, "optimized_model")) copy_text(o->optimized_model, sizeof o->optimized_model, v);
 		else if (!strcmp(key, "config") && v->kind == SKJ_OBJ) {
@@ -618,8 +620,98 @@ static bool session_dir_fill(const char *root, const char *dir, const void *mode
 	return fclose(f) == 0;
 }
 
+/* ---- weights in device memory, shared by the CUDA sessions of the process ----
+ * A program translated per shape (a model over T tokens: SK_BACKEND_SPECIALIZE_SYMBOLIC) is several sessions with the same large constants. Each is
+ * uploaded once (keyed by its host memory and the device) and given to every session as a pre-allocated initializer on the device, which ONNX Runtime
+ * uses where it is (AddInitializer): one copy of the weights for all of them. An upload is freed with the last session that uses it. */
+typedef struct { const void *ptr; size_t len; int dev; unsigned long long dptr; OrtValue *val; uint32_t rc; } dweight;
+typedef struct { OrtSession *s; dweight **w; uint32_t n; } dsession;
+static dweight **dws; static uint32_t ndw, capdw;
+static dsession *dss; static uint32_t nds, capds;
+static pthread_mutex_t dw_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *cu;
+static int (*cu_init)(unsigned), (*cu_dev_get)(int *, int), (*cu_retain)(void **, int), (*cu_push)(void *), (*cu_pop)(void **);
+static int (*cu_alloc)(unsigned long long *, size_t), (*cu_free)(unsigned long long), (*cu_htod)(unsigned long long, const void *, size_t);
+static uint64_t dw_bytes;
+
+static bool cu_load(void)
+{
+	if (cu) return true;
+	if (!(cu = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL))) return false;
+	*(void **)&cu_init = dlsym(cu, "cuInit"); *(void **)&cu_dev_get = dlsym(cu, "cuDeviceGet"); *(void **)&cu_retain = dlsym(cu, "cuDevicePrimaryCtxRetain");
+	*(void **)&cu_push = dlsym(cu, "cuCtxPushCurrent_v2"); *(void **)&cu_pop = dlsym(cu, "cuCtxPopCurrent_v2");
+	*(void **)&cu_alloc = dlsym(cu, "cuMemAlloc_v2"); *(void **)&cu_free = dlsym(cu, "cuMemFree_v2"); *(void **)&cu_htod = dlsym(cu, "cuMemcpyHtoD_v2");
+	if (!cu_init || !cu_dev_get || !cu_retain || !cu_push || !cu_pop || !cu_alloc || !cu_free || !cu_htod || cu_init(0)) { dlclose(cu); cu = NULL; return false; }
+	return true;
+}
+
+/* the device copy of an initializer (a new reference), or NULL (no driver, no memory: the caller gives it as host memory) */
+static dweight *dw_get(const bo_ext *x, int dev)
+{
+	dweight *w = NULL;
+	void *ctx = NULL, *old = NULL;
+	int d;
+	OrtMemoryInfo *mi = NULL;
+
+	pthread_mutex_lock(&dw_lock);
+	for (uint32_t i = 0; i < ndw; i++) if (dws[i]->ptr == x->ptr && dws[i]->len == x->len && dws[i]->dev == dev) { w = dws[i]; w->rc++; break; }
+	if (w || !cu_load() || cu_dev_get(&d, dev) || cu_retain(&ctx, d) || cu_push(ctx)) { pthread_mutex_unlock(&dw_lock); return w; }
+	w = calloc(1, sizeof *w);
+	w->ptr = x->ptr; w->len = x->len; w->dev = dev; w->rc = 1;
+	if (cu_alloc(&w->dptr, x->len ? x->len : 1) || (x->len && cu_htod(w->dptr, x->ptr, x->len))) { if (w->dptr) cu_free(w->dptr); free(w); w = NULL; }
+	cu_pop(&old);
+	if (w && (!bo_check(bo_api->CreateMemoryInfo("Cuda", OrtDeviceAllocator, dev, OrtMemTypeDefault, &mi))
+		|| !bo_check(bo_api->CreateTensorWithDataAsOrtValue(mi, (void *)(uintptr_t)w->dptr, x->len, x->dims, (size_t)x->nd, (ONNXTensorElementDataType)bo_onnx_type(x->dtype), &w->val)))) {
+		cu_push(ctx); cu_free(w->dptr); cu_pop(&old);
+		free(w); w = NULL;
+	}
+	if (mi) bo_api->ReleaseMemoryInfo(mi);
+	if (w) {
+		if (ndw == capdw) { capdw = capdw ? 2 * capdw : 64; dws = realloc(dws, capdw * sizeof *dws); }
+		dws[ndw++] = w;
+		dw_bytes += x->len;
+		if (getenv("SKEIN_ONNXRUNTIME_DEBUG")) fprintf(stderr, "[onnxruntime] device weight %s: %zu bytes uploaded (%" PRIu64 " in all)\n", x->name, x->len, dw_bytes);
+	}
+	pthread_mutex_unlock(&dw_lock);
+	return w;
+}
+
+static void dw_unref(dweight *w)
+{
+	void *ctx = NULL, *old = NULL;
+	int d;
+
+	pthread_mutex_lock(&dw_lock);
+	if (--w->rc == 0) {
+		for (uint32_t i = 0; i < ndw; i++) if (dws[i] == w) { dws[i] = dws[--ndw]; break; }
+		bo_api->ReleaseValue(w->val);
+		if (!cu_dev_get(&d, w->dev) && !cu_retain(&ctx, d) && !cu_push(ctx)) { cu_free(w->dptr); cu_pop(&old); }
+		dw_bytes -= w->len;
+		free(w);
+	}
+	pthread_mutex_unlock(&dw_lock);
+}
+
+/* releases a session, and its references to device weights */
+void bo_session_release(OrtSession *s)
+{
+	dsession ds = { 0 };
+
+	pthread_mutex_lock(&dw_lock);
+	for (uint32_t i = 0; i < nds; i++) if (dss[i].s == s) { ds = dss[i]; dss[i] = dss[--nds]; break; }
+	pthread_mutex_unlock(&dw_lock);
+	bo_api->ReleaseSession(s);
+	for (uint32_t i = 0; i < ds.n; i++) dw_unref(ds.w[i]);
+	free(ds.w);
+}
+
+/* the bytes of the shared device weights (stats) */
+uint64_t bo_device_weight_bytes(void) { return dw_bytes; }
+
 OrtSession *bo_session_create_ext(const bo_session_opts *o, const void *model_data, size_t model_len, const char *model_path, const void *model)
 {
+	dweight **held = NULL;
+	uint32_t nheld = 0;
 	const bo_model *m = model;
 	const bo_ext *ext = m ? m->ext : NULL;
 	uint32_t next = m ? m->next : 0;
@@ -711,6 +803,15 @@ OrtSession *bo_session_create_ext(const bo_session_opts *o, const void *model_da
 		}
 		bo_api->ReleaseCUDAProviderOptions(co);
 	}
+	if (next && o->cuda && o->shared_weights) {   /* the large constants: uploaded once, shared by the sessions (above) */
+		/* every one is given as its device copy (AddInitializer), which the session uses where it is; the host memory is given as well (below), for what
+		 * the optimizer computes from a constant (a folded constant is the session's own) */
+		held = calloc(next, sizeof *held);
+		for (uint32_t i = 0; i < next; i++) {
+			if (!(held[nheld] = dw_get(&ext[i], o->cuda_device))) { bo_fail(SK_E_DEVICE, "onnxruntime: no device memory for the weight '%s' (%zu bytes)", ext[i].name, ext[i].len); goto fail; }
+			if (!bo_check(bo_api->AddInitializer(so, ext[i].name, held[nheld++]->val))) goto fail;
+		}
+	}
 	if (next) {   /* the large constants are the caller's memory, not part of the model's bytes */
 		const char **names = emalloc(next * sizeof(char *));
 		const OrtValue **vals = ecalloc(next, sizeof(OrtValue *));
@@ -738,6 +839,13 @@ OrtSession *bo_session_create_ext(const bo_session_opts *o, const void *model_da
 		if (!bo_check(sst)) goto fail;
 	}
 	bo_api->ReleaseSessionOptions(so);
+	if (nheld) {   /* the session holds its device weights */
+		pthread_mutex_lock(&dw_lock);
+		if (nds == capds) { capds = capds ? 2 * capds : 16; dss = realloc(dss, capds * sizeof *dss); }
+		dss[nds++] = (dsession){ session, held, nheld };
+		pthread_mutex_unlock(&dw_lock);
+		held = NULL;
+	}
 	if (save_opt && rename(otmp, odir) == 0) {
 		char store[1200], ob[1300];
 
@@ -760,6 +868,8 @@ OrtSession *bo_session_create_ext(const bo_session_opts *o, const void *model_da
 	return session;
 fail:
 	bo_api->ReleaseSessionOptions(so);
+	for (uint32_t i = 0; i < nheld; i++) dw_unref(held[i]);
+	free(held);
 	return NULL;
 }
 
@@ -796,7 +906,7 @@ OrtSession *bo_session_shared(const bo_session_opts *o, const uint8_t *model, si
 
 				for (uint32_t i = 0; i < nsessions; i++) if (!sessions[i].rc && (victim == 32 || sessions[i].used < sessions[victim].used)) victim = i;
 				if (victim < 32) {
-					bo_api->ReleaseSession(sessions[victim].s);
+					bo_session_release(sessions[victim].s);
 					free(sessions[victim].bytes); free(sessions[victim].optkey);
 					sessions[victim] = sessions[--nsessions];
 				}
@@ -827,7 +937,7 @@ void bo_session_unref(OrtSession *s)
 		if (sessions[i].s == s) { if (sessions[i].rc) sessions[i].rc--; cached = true; break; }
 	}
 	pthread_mutex_unlock(&session_lock);
-	if (!cached) bo_api->ReleaseSession(s);
+	if (!cached) bo_session_release(s);
 }
 
 uint32_t bo_sessions_count(void)
@@ -850,7 +960,7 @@ void bo_sessions_free(void)
 
 			if (!bo_api->GetAllocatorWithDefaultOptions(&al)) { OrtStatus *st = bo_api->SessionEndProfiling(sessions[i].s, al, &name); if (st) bo_api->ReleaseStatus(st); }
 		}
-		if (bo_api) bo_api->ReleaseSession(sessions[i].s);
+		if (bo_api) bo_session_release(sessions[i].s);
 		free(sessions[i].bytes); free(sessions[i].optkey);
 	}
 	nsessions = 0;

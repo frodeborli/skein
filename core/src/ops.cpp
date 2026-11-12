@@ -601,10 +601,12 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		const Ref &x = o[0], &st = o[1], &w = o[2];
 		Items xd = b.dims(x);
 		Item bb = xd[0], c = xd[2];
-		int64_t t = b.known(xd[1], "the number of tokens of causal_conv1d()"), kk = b.known(b.dim(w, 1), "the number of taps");
+		Item t = xd[1];   /* the number of tokens: known, or symbolic (the slices below then have run-time bounds) */
+		int64_t kk = b.known(b.dim(w, 1), "the number of taps");
+		auto plus = [&](int64_t j) -> Item { return t.is_int ? Item(t.v + j) : Item(b.add(t.e, j)); };
 		bool act = attr_i(at, "silu");
 		std::vector<Range> two = b.all(2);
-		if (t == 1) {   /* one step: sum_j window_j * w_j */
+		if (t.is_int && t.v == 1) {   /* one step: sum_j window_j * w_j */
 			Ref win = b.concat({ st, b.reshape(x, { bb, c, 1 }) }, 2);
 			Ref acc;
 			for (int64_t j = 0; j < kk; j++) {
@@ -623,13 +625,13 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		Ref acc;
 		for (int64_t j = 0; j < kk; j++) {
 			std::vector<Range> rw = two, ru = two;
-			rw.push_back(b.rng(j, j + t));
+			rw.push_back(b.rng(j, plus(j)));
 			ru.push_back(b.rng(j, j + 1));
 			Ref term = b.mul(b.slice(win, rw), b.reshape(b.slice(w3, ru), { 1, c, 1 }));
 			acc = acc ? b.add(acc, term) : term;
 		}
 		std::vector<Range> rs = two;
-		rs.push_back(b.rng(t, t + kk - 1));
+		rs.push_back(b.rng(t, plus(kk - 1)));
 		return { b.permute_dims(act ? b.silu(acc) : acc, { 0, 2, 1 }), b.slice(win, rs) };
 	}
 	case SKOP_MATMUL_NBITS: {
@@ -834,3 +836,5 @@ namespace sk {
 RopeMemoScope::RopeMemoScope() : outer(tl_rope_memo == nullptr) { if (outer) tl_rope_memo = new Memos; }
 RopeMemoScope::~RopeMemoScope() { if (outer) { delete tl_rope_memo; tl_rope_memo = nullptr; } }
 }
+
+namespace sk { namespace bld { thread_local std::map<const sk_expr *, std::vector<int64_t>> *tl_dim_hint = nullptr; } }

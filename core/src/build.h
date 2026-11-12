@@ -114,6 +114,11 @@ struct Bound {
 };
 struct Range { Bound start, stop; int64_t step = 1; };
 
+/* sizes of values that a program specialised to a run's shapes knows (expression -> its dimensions, -1 unknown): set while a backend that
+ * specialises (SK_BACKEND_STATIC_SHAPES, SK_BACKEND_SPECIALIZE_SYMBOLIC) has its named operations decomposed for one shape signature, so that
+ * a decomposition that depends on a size (the number of tokens of gated_delta_rule) sees it (graph.cpp, for_backend) */
+extern thread_local std::map<const sk_expr *, std::vector<int64_t>> *tl_dim_hint;
+
 struct Builder {
 	sk_context *ctx;
 	std::map<std::string, sk_op_id> ids;
@@ -173,6 +178,7 @@ struct Builder {
 		if (inf.i.ndim < 0) raise(SK_E_VALUE, "The rank of a value of the model is not known");
 		for (int a = 0; a < inf.i.ndim; a++) {
 			if (inf.i.dims[a].value >= 0) out.push_back(Item(inf.i.dims[a].value));
+			else if (tl_dim_hint && tl_dim_hint->count(x.p) && tl_dim_hint->at(x.p).size() > (size_t)a && tl_dim_hint->at(x.p)[(size_t)a] >= 0) out.push_back(Item(tl_dim_hint->at(x.p)[(size_t)a]));
 			else {
 				sk_expr *d = nullptr;
 				if (sk_expr_dim(x.p, a, &d) != SK_OK) raise_last();

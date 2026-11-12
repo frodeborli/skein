@@ -10,8 +10,8 @@ use function Skein\{add_rms_norm, rope, argmax, attention, attention_kv, cast, c
  * attention with an output gate, QK norm and partial rotary embeddings), a SwiGLU MLP, and RMSNorm with the (1 + weight) convention. The vision tower and the multi-token-prediction head are ignored.
  *
  * Every layer type is plain operations with its state in and out of the graph: the key/value caches [1, Hk, MAX, D], the convolution state [1, conv_dim, K-1] and the delta-rule state
- * [1, Hv, Dk, Dv] (Float32). step() takes one token (the recurrent form); prefill() takes a chunk of tokens at once (the chunked form of the delta rule, a causal convolution as shifted
- * products, attention of the chunk against the cache).
+ * [1, Hv, Dk, Dv] (Float32). decoder() takes T tokens: gated_delta_rule and causal_conv1d choose their form for T (the recurrent one for a token, the chunked one for a
+ * chunk) inside the operation, attention_kv attends the T tokens against the cache.
  *
  * The multimodal rotary embedding has three position components (time, height, width); for text all three are the position of the token, which is the ordinary rotary embedding, so the
  * interleaved layout of mrope_section does not matter here.
@@ -91,7 +91,7 @@ final class Qwen3_5 extends CausalLM
     }
 
     /** the gated delta rule layer for $t tokens ($x [1, T, hidden]). @return array{Expression, array<string, Expression>} the output and the new states */
-    private function linearAttention(int $l, Expression|Tensor $x, array $state, int $t, ?array &$defer = null): array
+    private function linearAttention(int $l, Expression|Tensor $x, array $state, int|Expression $t, ?array &$defer = null): array
     {
         ['hv' => $hv, 'hk' => $hk, 'dk' => $dk, 'dv' => $dv, 'ck' => $ck] = $this->dims();
         $p = "layers.$l.linear_attn.";
@@ -129,7 +129,7 @@ final class Qwen3_5 extends CausalLM
     }
 
     /** the full attention layer for $t tokens. @return array{Expression, array<string, Expression>} */
-    private function fullAttention(int $l, Expression|Tensor $x, array $state, $positions, $position, int $t, ?string $p = null, ?string $cacheKey = null): array
+    private function fullAttention(int $l, Expression|Tensor $x, array $state, $positions, $position, int|Expression $t, ?string $p = null, ?string $cacheKey = null): array
     {
         $c = $this->config;
         $p ??= "layers.$l.self_attn.";
@@ -162,7 +162,7 @@ final class Qwen3_5 extends CausalLM
         return $this->weights->has('mtp.fc.weight') && ($this->config['mtp_num_hidden_layers'] ?? 0) >= 1;
     }
 
-    /** the states of speculative(): those of step() and the key/value caches of the MTP layer (k.mtp, v.mtp) */
+    /** the states of speculative(): those of decoder() and the key/value caches of the MTP layer (k.mtp, v.mtp) */
     public function speculativeStateSpec(int $maxLen): array
     {
         $c = $this->config;
@@ -286,9 +286,9 @@ final class Qwen3_5 extends CausalLM
         return $this->describe(new Graph(['p' => $p, 'm' => $m, 'pm' => concat([$p, $m], 0), 'next.tokens' => concat([take($p, $m, 0), ...$drafts], 0), 'next.position' => $position + $m + 1] + $out));
     }
 
-    public function step(int $maxLen, bool $embedInGraph = true, int $sampleK = 0): Graph
+    public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0): Graph
     {
-        return $this->build($maxLen, 1, $embedInGraph, true, $sampleK);
+        return $this->build($maxLen, null, $embedInGraph, true, $sampleK);
     }
 
     public function forward(int $t, int $batch = 0): Graph
@@ -298,20 +298,18 @@ final class Qwen3_5 extends CausalLM
         return $this->build($t, $t, true, true, 0, true);
     }
 
-    public function prefill(int $maxLen, int $chunk, bool $embedInGraph = true): Graph
-    {
-        return $this->build($maxLen, $chunk, $embedInGraph, false);
-    }
-
     /** $train: forward(): T tokens from position 0, the recurrent states zero (constants), no key/value caches (attention() with the causal mask), the logits of every token */
-    private function build(int $maxLen, int $t, bool $embedInGraph, bool $head, int $sampleK = 0, bool $train = false): Graph
+    private function build(int $maxLen, ?int $t, bool $embedInGraph, bool $head, int $sampleK = 0, bool $train = false): Graph
     {
+        $sym = $t === null;   // decoder(): T symbolic, the logits of the last token
         $position = $train ? null : new Input('position', DType::Int64, [1]);
         if ($embedInGraph) {
-            $token = new Input($t === 1 ? 'token' : 'tokens', DType::Int64, [$t]);
+            $token = new Input('tokens', DType::Int64, [$t ?? 'seq']);
+            if ($sym) $t = $token->shape[0];
             $x = reshape(take($this->weights->converted($this->embeddingName(), $this->dtype), $token, 0), [1, $t, $this->hiddenSize()]);
         } else {
-            $x = new Input('embeds', $this->dtype, [1, $t, $this->hiddenSize()]);
+            $x = new Input('embeds', $this->dtype, [1, $t ?? 'seq', $this->hiddenSize()]);
+            if ($sym) $t = $x->shape[1];
         }
         $state = [];
         foreach ($this->stateSpec($maxLen) as $name => [$dt, $shape]) {
@@ -319,7 +317,7 @@ final class Qwen3_5 extends CausalLM
             $state[$name] = $train ? \Skein\full($shape, 0.0, $dt) : new Input($name, $dt, $shape);
         }
         [$d, $rd, $theta] = $this->rope();
-        $positions = $train ? iota(1, 0, $t) : reshape($position, [1]) + iota(1, 0, $t);     // [T]
+        $positions = $train ? iota(1, 0, $t) : reshape($position, [1]) + ($sym ? \Skein\arange(0, $t) : iota(1, 0, $t));     // [T]
         $out = [];
         $pending = null;   // the MLP output of the last layer, added to the residual stream by the next norm (add_rms_norm: one kernel)
         foreach ($this->layerTypes() as $l => $type) {
@@ -339,6 +337,11 @@ final class Qwen3_5 extends CausalLM
         }
         if (!$head) {
             return $this->describe(new Graph($out));
+        }
+        if ($sym) {   // the last token only
+            $x = take($x, reshape($t - 1, [1]), 1);
+            $pending = take($pending, reshape($t - 1, [1]), 1);
+            $t = 1;
         }
         [$x] = $this->addNorm($x, $pending, 'norm.weight');
         $x = \Skein\tap($x, 'norm');

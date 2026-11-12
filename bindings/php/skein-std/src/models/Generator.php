@@ -5,14 +5,17 @@ use Buffers\{Buffer, DType, Tensor};
 use Skein\Graph;
 
 /**
- * Runs a model one token at a time: owns the state tensors (key/value caches, recurrent states) and the fixed input tensors of the step graph, and writes every step's new state over the
- * old one with computeInto() (no allocation per token). With the CUDA graph option the whole step is replayed from a captured graph: the state, the inputs and the outputs then live in GPU
- * memory at fixed addresses, and only the next token id (or the logits, when sampling) comes back.
+ * Runs a model over one graph, CausalLM::decoder(): the prompt goes through it a chunk at a time, then one token at a time. It owns the state tensors (key/value caches,
+ * recurrent states) and the fixed input tensors, and writes every run's new state over the old one with computeInto() (no allocation per token). With the CUDA graph option
+ * a run is replayed from a captured graph: the state, the inputs and the outputs then live in GPU memory at fixed addresses, and only the next token id (or the logits, when
+ * sampling) comes back.
  *
- * Options: backend ('onnxruntime' by default when it is there; 'ggml' with device 'ggml-vulkan:0' / 'ggml-cuda:0', the first ggml device by default), providers (['cuda', 'cpu']), cuda_graph (bool), embedInGraph (false: the embedding row is looked up on the host and given to the
+ * Options: backend ('onnxruntime' by default when it is there; 'ggml' with device 'ggml-vulkan:0' / 'ggml-cuda:0', the first ggml device by default), providers (['cuda', 'cpu']), cuda_graph (bool), embedInGraph (false: the embedding rows are looked up on the host and given to the
  * graph, which keeps the embedding table out of GPU memory), session_dir (default: sessions/ in the cache directory, '' to turn it off: weights that are mapped files are handed to onnxruntime as files, not as memory it copies), sampleK (K > 0: the graph also picks the K highest logits on the device, and greedy and sampled decoding both use them: only K numbers
- * and K token ids come back per token; sampling is then limited to the K most likely tokens), prefillChunk (N > 1: the prompt goes through the model N tokens at a time in a second graph, where the model has one: much faster
- * than token by token, but it is a second session, so on a GPU the weights are uploaded twice), threads, and any other option of withBackend().
+ * and K token ids come back per token; sampling is then limited to the K most likely tokens), prefillChunk (the tokens of the prompt per run, default 512, at most maxLen: halved
+ * when a chunk does not fit in the device's memory; 1 feeds the prompt token by token, which is never the default), threads, and any other option of withBackend().
+ * Chunks and steps run the same graph, so its weights are on the device once. A backend that compiles per shape (pjrt, iree) or replays CUDA graphs sees few sizes:
+ * the chunk, then the rest of the prompt in powers of two, then 1.
  */
 final class Generator
 {
@@ -35,10 +38,13 @@ final class Generator
     private bool $embedInGraph;
     private bool $graphMode;
     private ?Graph $embedGraph = null;
-    private ?Graph $prefillGraph = null;
-    private int $chunk = 0;
-    private ?Tensor $tokensC = null;
-    private ?Tensor $embedsC = null;
+    /** the prompt goes through decoder() this many tokens at a time (the remainder in one run, or, $bucketed, in runs of powers of two) */
+    public private(set) int $chunk = 512;
+    /** the backend compiles per shape (pjrt, iree) or replays CUDA graphs: T only from a few sizes (the chunk, powers of two, 1) */
+    private bool $bucketed = false;
+    /** per T > 1: the tokens (or embeds) tensor of that size at a fixed address */
+    private array $tokensBy = [];
+    private array $embedsBy = [];
 
     public readonly CausalLM $model;
 
@@ -88,12 +94,12 @@ final class Generator
         if (isset($opts['devices'])) {
             // placement: every state lives on the device of the stage that reads it and is updated in place there (no state crosses between host and device per step);
             // CUDA graphs only for a plan of one stage on a GPU (stages of a split take activations that move every step)
-            $step = $model->step($maxLen, $this->embedInGraph, $this->sampleK);
+            $step = $model->decoder($maxLen, $this->embedInGraph, $this->sampleK);
             // cuda_graph: the onnxruntime stages replay CUDA graphs (the placement keeps their inputs and outputs at fixed device addresses)
             $placed = array_diff_key($opts, ['cuda_graph' => 1]) + ($this->graphMode ? ['stage_options' => ['onnxruntime' => ['cuda_graph' => true]]] : []);
             $this->graph = $this->underContext($step->withBackend($options['backend'] ?? 'auto', $placed));
             $this->state = $model->newState($maxLen);   // the plan for the tensors the runs will take
-            $planInputs = ['position' => self::scalar(0)] + $this->state + ($this->embedInGraph ? ['token' => self::scalar(0)] : []);
+            $planInputs = ['position' => self::scalar(0)] + $this->state + ($this->embedInGraph ? ['tokens' => self::scalar(0)] : []);
             $plan = $this->graph->placement($planInputs);
             $at = fn(array $i) => self::deviceOf($i['backend'], $i['device']);
             foreach (array_keys($model->newState(1)) as $k) {
@@ -105,7 +111,7 @@ final class Generator
                 $this->graph = $this->underContext($step->withBackend($options['backend'] ?? 'auto', $opts));
             }   // several stages: the onnxruntime stages replay graphs (stage_options above); the states alternate between two sets below all the same
         } else {
-            $this->graph = $this->underContext($model->step($maxLen, $this->embedInGraph, $this->sampleK)->withBackend($backend, $backend === 'reference' ? [] : $opts));
+            $this->graph = $this->underContext($model->decoder($maxLen, $this->embedInGraph, $this->sampleK)->withBackend($backend, $backend === 'reference' ? [] : $opts));
         }
         $this->state ??= $model->newState($maxLen);
         foreach ($this->state as $k => $t) {
@@ -127,15 +133,8 @@ final class Generator
             $h = $model->hiddenSize();
             $this->embedsT = $dev((new Buffer($h * $model->dtype->byteSize()))->view($model->dtype, [1, 1, $h]));
         }
-        $chunk = (int)($options['prefillChunk'] ?? 0);
-        if ($chunk > 1 && ($pg = $model->prefill($maxLen, $chunk, $this->embedInGraph)) !== null) {
-            $this->chunk = $chunk;
-            $this->prefillGraph = $this->underContext($pg->withBackend($backend, $backend === 'reference' ? [] : $opts));
-            $this->tokensC = $dev(self::scalar(0, $chunk));
-            if (!$this->embedInGraph) {
-                $this->embedsC = $dev((new Buffer($chunk * $model->hiddenSize() * $model->dtype->byteSize()))->view($model->dtype, [1, $chunk, $model->hiddenSize()]));
-            }
-        }
+        $this->chunk = max(1, min($maxLen, (int)($options['prefillChunk'] ?? 512)));
+        $this->bucketed = in_array($backend, ['pjrt', 'iree'], true) || $this->graphMode;
         $this->settle = isset($opts['devices']) ? 3 : 0;
         if ($this->graphMode) {
             $this->spare = $model->newState($maxLen);
@@ -305,17 +304,42 @@ final class Generator
      */
     public function step(int $token, bool $logits = false): ?int
     {
-        if ($this->position >= $this->maxLen) {
+        return $this->run([$token], $logits);
+    }
+
+    /** a device (or host) tensor of $n elements at a fixed address for runs of $n tokens */
+    private function tokensOf(int $n): Tensor
+    {
+        if ($n === 1) return $this->tokenT;
+        return $this->tokensBy[$n] ??= ($this->device ? self::scalar(0, $n)->to($this->device) : self::scalar(0, $n));
+    }
+
+    private function embedsOf(int $n): Tensor
+    {
+        if ($n === 1) return $this->embedsT;
+        $h = $this->model->hiddenSize();
+        $t = (new Buffer($n * $h * $this->model->dtype->byteSize()))->view($this->model->dtype, [1, $n, $h]);
+        return $this->embedsBy[$n] ??= ($this->device ? $t->to($this->device) : $t);
+    }
+
+    /** $tokens through decoder() at the next position: the states advance by count($tokens); the outputs of the last token (see step()) */
+    private function run(array $tokens, bool $logits = false): ?int
+    {
+        $n = count($tokens);
+        if ($this->position + $n > $this->maxLen) {
             throw new \OverflowException("The context of {$this->maxLen} tokens is full");
         }
         $this->put($this->positionT, self::scalar($this->position));
         $inputs = ['position' => $this->positionT] + $this->state;
         if ($this->embedInGraph) {
-            $this->put($this->tokenT, self::scalar($token));
-            $inputs['token'] = $this->tokenT;
+            $this->put($this->tokensOf($n), Buffer::fromString(pack('q*', ...$tokens))->view(DType::Int64, [$n]));
+            $inputs['tokens'] = $this->tokensOf($n);
         } else {
-            $this->put($this->embedsT, $this->embedRow($token));
-            $inputs['embeds'] = $this->embedsT;
+            $rows = $n === 1 ? $this->embedRow($tokens[0])
+                : $this->model->weights->rows($this->model->embeddingTable(), $tokens, [1, $n, $this->model->hiddenSize()]);   // (read and dequantised in one go)
+            if ($n > 1 && $rows->dtype !== $this->model->dtype) $rows = (new Graph(['e' => \Skein\cast($rows, $this->model->dtype)]))->withBackend('reference')->compute([])[0];
+            $this->put($this->embedsOf($n), $rows);
+            $inputs['embeds'] = $this->embedsOf($n);
         }
         $into = [];
         foreach (($this->spare ?? $this->state) as $k => $t) {
@@ -361,7 +385,7 @@ final class Generator
         if ($this->spare !== null) {
             [$this->state, $this->spare] = [$this->spare, $this->state];
         }
-        $this->position++;
+        $this->position += $n;
         if ($this->sampleK > 0) {
             return (int)$this->candidates()[1][0];
         }
@@ -385,44 +409,26 @@ final class Generator
         return $this->device && $this->graphMode ? $l->to(\Buffers\CpuDevice::get()) : $l;
     }
 
-    /** feeds tokens without wanting an answer: whole chunks through the prefill graph when there is one, the rest one at a time */
+    /**
+     * Feeds tokens without wanting an answer: through decoder() a chunk at a time, the rest in one run (or, with a backend that compiles per shape, in
+     * runs of powers of two). A chunk that does not fit in the device's memory is halved, and the smaller chunk kept.
+     */
     public function feed(array $tokens): void
     {
         $i = 0;
         $n = count($tokens);
-        while ($this->prefillGraph !== null && $n - $i >= $this->chunk) {
-            $this->chunkStep(array_slice($tokens, $i, $this->chunk));
-            $i += $this->chunk;
+        while ($i < $n) {
+            $t = min($this->chunk, $n - $i);
+            if ($this->bucketed) $t = 1 << (int)floor(log($t, 2));
+            try {
+                $this->run(array_slice($tokens, $i, $t));
+            } catch (\RuntimeException $e) {
+                if ($t < 2 || !preg_match('/memory|does not fit|allocat/i', $e->getMessage())) throw $e;
+                $this->chunk = intdiv($t, 2);   // (the run failed before it wrote anything)
+                continue;
+            }
+            $i += $t;
         }
-        for (; $i < $n; $i++) {
-            $this->step($tokens[$i]);
-        }
-    }
-
-    private function chunkStep(array $tokens): void
-    {
-        if ($this->position + $this->chunk > $this->maxLen) {
-            throw new \OverflowException("The context of {$this->maxLen} tokens is full");
-        }
-        $this->put($this->positionT, self::scalar($this->position));
-        $inputs = ['position' => $this->positionT] + $this->state;
-        if ($this->embedInGraph) {
-            $this->put($this->tokensC, Buffer::fromString(pack('q*', ...$tokens))->view(DType::Int64, [$this->chunk]));
-            $inputs['tokens'] = $this->tokensC;
-        } else {
-            $rows = $this->model->weights->rows($this->model->embeddingTable(), $tokens, [1, $this->chunk, $this->model->hiddenSize()]);   // (the chunk's rows read and dequantised in one go)
-            $this->put($this->embedsC, $rows->dtype === $this->model->dtype ? $rows : (new Graph(['e' => \Skein\cast($rows, $this->model->dtype)]))->withBackend('reference')->compute([])[0]);
-            $inputs['embeds'] = $this->embedsC;
-        }
-        $into = [];
-        foreach (($this->spare ?? $this->state) as $k => $t) {
-            $into["out.$k"] = $t;
-        }
-        $this->prefillGraph->computeInto($into, $inputs);
-        if ($this->spare !== null) {
-            [$this->state, $this->spare] = [$this->spare, $this->state];
-        }
-        $this->position += $this->chunk;
     }
 
     /**

@@ -35,17 +35,13 @@ class Gemma3 extends CausalLM
         return $spec;
     }
 
-    public function step(int $maxLen, bool $embedInGraph = true, int $sampleK = 0): Graph
+    public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0): Graph
     {
-        return $this->build($maxLen, 1, $embedInGraph, true, $sampleK);
+        return $this->build($maxLen, $embedInGraph, $sampleK);
     }
 
-    public function prefill(int $maxLen, int $chunk, bool $embedInGraph = true): ?Graph
-    {
-        return $this->build($maxLen, $chunk, $embedInGraph, false);
-    }
-
-    private function build(int $maxLen, int $t, bool $embedInGraph, bool $head, int $sampleK = 0): Graph
+    /** T symbolic: the logits of the last token */
+    private function build(int $maxLen, bool $embedInGraph, int $sampleK = 0): Graph
     {
         $window = (int)$this->cfg('sliding_window', 0);
         $eps = (float)$this->cfg('rms_norm_eps', 1e-6);
@@ -58,15 +54,17 @@ class Gemma3 extends CausalLM
         $norm = fn($x, string $w) => rms_norm($x, $this->w($w), $eps, $off);   // in Float32, scaled, then the model's dtype
         $position = new Input('position', DType::Int64, [1]);
         if ($embedInGraph) {
-            $token = new Input($t === 1 ? 'token' : 'tokens', DType::Int64, [$t]);
+            $token = new Input('tokens', DType::Int64, ['seq']);
+            $t = $token->shape[0];
             $x = reshape(take($this->weights->converted($this->embeddingName(), $this->dtype), $token, 0), [1, $t, $hid]);
         } else {
-            $x = new Input('embeds', $this->dtype, [1, $t, $hid]);
+            $x = new Input('embeds', $this->dtype, [1, 'seq', $hid]);
+            $t = $x->shape[1];
         }
         $x = $x * cast(\Buffers\Buffer::fromString(pack('g', sqrt($hid)), false)->view(DType::Float32, []), $this->dtype);   // the embedding scale, in the model's dtype (as transformers)
         $state = [];
         foreach ($this->stateSpec($maxLen) as $name => [$dt, $shape]) $state[$name] = new Input($name, $dt, $shape);
-        $positions = reshape($position, [1]) + iota(1, 0, $t);   // [T]
+        $positions = reshape($position, [1]) + \Skein\arange(0, $t);   // [T]
         $thetas = ['global' => (float)$this->cfg('rope_theta', 1e6), 'local' => (float)$this->cfg('rope_local_base_freq', 10000.0)];
         $out = [];
         for ($l = 0; $l < (int)$this->cfg('num_hidden_layers'); $l++) {
@@ -86,7 +84,8 @@ class Gemma3 extends CausalLM
             $m = $this->linear(gelu($this->linear($n, $p . 'mlp.gate_proj'), true) * $this->linear($n, $p . 'mlp.up_proj'), $p . 'mlp.down_proj');
             $x = $this->label($x + $this->label($norm($m, $p . 'post_feedforward_layernorm.weight'), $l, 'mlp'), $l, 'out');
         }
-        if (!$head) return $this->describe(new Graph($out));
+        $x = take($x, reshape($t - 1, [1]), 1);   // the last token
+        $t = 1;
         $x = \Skein\tap($norm($x, 'norm.weight'), 'norm');
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
         $headW = $this->weights->converted($headName, $this->dtype);

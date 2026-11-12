@@ -232,12 +232,13 @@ foreach ($gen->generate($tok->encode('The capital of Norway is', addSpecial: tru
 }
 ```
 
-**A model is a recipe.** `$model->step($maxLen)` returns the Graph of one token:
+**A model is a recipe.** `$model->decoder($maxLen)` returns one Graph over `T` tokens (`T` symbolic, at most `$maxLen`):
 - the KV caches and recurrent states as inputs;
 - their new values as outputs (`out.<name>`);
-- `logits` and the greedy `next`.
+- the `logits` of the last token and the greedy `next`.
 
-Shapes never change, so a backend compiles the step once and can replay it with CUDA graphs. Every layer is plain PHP over the functions above (`src/models/`).
+The prompt and the decoding go through the same graph. A backend that compiles per shape keeps one plan per `T` (sharing one copy of the weights), and a plan with fixed
+shapes can be replayed with CUDA graphs. Prompts are always fed in chunks (`prefillChunk`, 512 by default); token-by-token prompt processing is never the default. Every layer is plain PHP over the functions above (`src/models/`).
 
 **Generator options**
 
@@ -247,7 +248,7 @@ Shapes never change, so a backend compiles the step once and can replay it with 
 | `cuda_graph` | replay the step from a captured CUDA graph |
 | `embedInGraph` | `false` looks up the embedding row on the host, keeping the table out of GPU memory |
 | `sampleK` | top-K on the device |
-| `prefillChunk` | batched prompt processing |
+| `prefillChunk` | the largest number of prompt tokens per run (512; halved when it does not fit) |
 | `threads` | CPU threads |
 | `devices` | placement, as in `withBackend()` |
 

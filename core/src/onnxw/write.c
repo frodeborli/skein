@@ -80,6 +80,7 @@ typedef struct {
 	const int32_t *grp;                   /* per slot: its fusion (-1: none) */
 	bool *done;                           /* per slot: translated */
 	struct { int32_t src; int64_t k, axis, largest; const char *values, *indices; } topk[16]; uint32_t ntopk;   /* TopK nodes made: topk_values and topk_indices share one */
+	int64_t (*bdecl)[3];                  /* per slot: the 4-bit weights of matmul_nbits declared as MatMulNBits's [N, K/block, block/2] ({0}: as they are) */
 } T;
 
 static void fail(T *c, const char *fmt, ...)
@@ -508,11 +509,19 @@ static void add_domain(T *c, const char *domain, int64_t version)
 }
 
 /* com.microsoft MatMulNBits of A and the 4-bit weight b (UInt4 [N, K], given to it as bytes [N, K/block, block/2]) with its scales and zero points (NULL: none) */
-static const char *mnb(T *c, const sk_step *attrs, const char *a, V b, const char *scales, const char *zeros)
+/* the 4-bit weights of a matmul_nbits as MatMulNBits takes them, [N, K/block, block/2]: the initializer itself when it is declared so (a Reshape of a
+ * constant is a constant that ONNX Runtime makes again, a copy of the weight per session that the weights shared between sessions do not cover) */
+static const char *mnb_b(T *c, int32_t bslot, const int64_t bdims[3])
+{
+	if (c->bdecl && c->bdecl[bslot][0] == bdims[0] && c->bdecl[bslot][1] == bdims[1] && c->bdecl[bslot][2] == bdims[2]) return c->val[bslot].name;
+	return n2(c, "Reshape", c->val[bslot].name, k_i64s(c, bdims, 3));
+}
+
+static const char *mnb(T *c, const sk_step *attrs, const char *a, int32_t bslot, const char *scales, const char *zeros)
 {
 	int64_t kk = cattr_int(attrs, "K", 0), nn = cattr_int(attrs, "N", 0), bsz = cattr_int(attrs, "block_size", 32);
 	int64_t bdims[3] = { nn, bsz ? kk / bsz : 0, bsz / 2 };
-	const char *in[4] = { a, n2(c, "Reshape", b.name, k_i64s(c, bdims, 3)), scales, zeros };
+	const char *in[4] = { a, mnb_b(c, bslot, bdims), scales, zeros };
 	A at[4] = { AI("K", kk), AI("N", nn), AI("bits", cattr_int(attrs, "bits", 4)), AI("block_size", bsz) };
 	const char *out = node_domain(c, "MatMulNBits", "com.microsoft", zeros ? 4 : 3, in, at, 4);
 
@@ -536,12 +545,12 @@ static bool mnb_m1_ok(T *c, const sk_step *s)
  * The program says what to compute with named operations and primitives; a fusion is this backend's choice (not an operation): a pattern of
  * steps whose intermediate values nothing else reads, emitted as one node. The same matchers decide claims (ow_claims) and the translation. */
 
-enum { FU_NONE, FU_SWIGLU, FU_ADDNORM, FU_GDR };
+enum { FU_NONE, FU_SWIGLU, FU_ADDNORM, FU_GDR, FU_LINEAR };
 #define FU_MAX 24
 typedef struct {
 	int kind;
 	uint32_t n; int32_t m[FU_MAX];          /* the member steps (m[0]: the anchor: the mul, the add, the gated delta rule) */
-	int32_t out;                             /* SWIGLU: the mul; ADDNORM: the norm; GDR: the step whose value is y (-1: no gated norm) */
+	int32_t out;                             /* SWIGLU: the mul; ADDNORM: the norm; GDR: the step whose value is y (-1: no gated norm); LINEAR: the matmul */
 	int32_t g_mul, a, b, alog, dtb;          /* GDR: the raw gates (a, b, A_log, dt_bias; -1: g and beta as they are) */
 	int32_t r0, norm, z;                     /* GDR: the result o, the norm (its weight and eps), z */
 } ow_fusion;
@@ -600,6 +609,26 @@ static bool match_addnorm(const sk_program *p, int32_t a, int32_t r, ow_fusion *
 	f->kind = FU_ADDNORM;
 	fu_add(f, a); fu_add(f, r);
 	f->out = r;
+	return true;
+}
+
+/* matmul(x, permute_dims(W, [1, 0])) with W read by the translation (a weight): Gemm with transB, so that W is read as it is. ONNX Runtime would
+ * fold a Transpose of a constant into a constant of the session's own (a copy of the weight per session, and none of the weights shared) */
+static bool match_linear(const sk_program *p, const bool *defined, const uint32_t *uses, int32_t m, ow_fusion *f)
+{
+	const sk_step *ms = &p->steps[m], *ts, *ws, *xs;
+	int32_t t;
+
+	if (!op_is(p, m, SKOP_MATMUL) || ms->noperands != 2) return false;
+	t = ms->operands[1];
+	if (!op_is(p, t, SKOP_PERMUTE_DIMS) || uses[t] != 1) return false;
+	ts = &p->steps[t]; ws = &p->steps[ts->operands[0]]; xs = &p->steps[ms->operands[0]];
+	if (defined[ts->operands[0]] || ws->ndim != 2 || ts->niv != 2 || ts->iv[0] != 1 || ts->iv[1] != 0 || ws->dims[0] < 1 || ws->dims[1] < 1) return false;
+	if (xs->ndim < 2 || xs->dims[xs->ndim - 1] != ws->dims[1] || xs->dtype != ws->dtype || ms->dtype != ws->dtype || (ws->dtype != SK_FLOAT16 && ws->dtype != SK_FLOAT32)) return false;
+	memset(f, 0, sizeof *f);
+	f->kind = FU_LINEAR;
+	fu_add(f, m); fu_add(f, t);
+	f->out = m;
 	return true;
 }
 
@@ -695,6 +724,7 @@ static int32_t *plan_fusions(const sk_program *p, const bool *defined, const int
 
 		if (!defined[i] || grp[i] >= 0) continue;
 		if (op_is(p, (int32_t)i, SKOP_MUL) && cuda) ok = match_swiglu(p, uses, (int32_t)i, &f);
+		else if (op_is(p, (int32_t)i, SKOP_MATMUL) && cuda) ok = match_linear(p, defined, uses, (int32_t)i, &f);
 		else if (op_is(p, (int32_t)i, SKOP_ADD)) {
 			for (uint32_t r = i + 1; r < p->nsteps && !ok; r++) if (defined[r] && grp[r] < 0 && op_is(p, (int32_t)r, SKOP_RMS_NORM) && p->steps[r].operands[0] == (int32_t)i) ok = match_addnorm(p, (int32_t)i, (int32_t)r, &f);
 		} else if (op_is(p, (int32_t)i, SKOP_GATED_DELTA_RULE) && gdr_ok(p, (int32_t)i, NULL, 0)) { match_gdr(p, uses, (int32_t)i, &f); ok = true; }
@@ -876,7 +906,7 @@ static bool tr_named(T *c, int slot, const sk_step *s)
 				int64_t bsz = cattr_int(t, "block_size", 32);
 
 				bdims[0] = ns[q]; bdims[1] = cattr_int(t, "K", 0) / bsz; bdims[2] = bsz / 2;
-				in[ni++] = n2(c, "Reshape", c->val[t->operands[1]].name, k_i64s(c, bdims, 3));
+				in[ni++] = mnb_b(c, t->operands[1], bdims);
 				in[ni++] = c->val[t->operands[2]].name;
 				in[ni++] = t->noperands == 4 ? c->val[t->operands[3]].name : "";
 			}
@@ -889,7 +919,7 @@ static bool tr_named(T *c, int slot, const sk_step *s)
 			return true;
 		}
 	plain:
-		c->val[slot] = mk(mnb(c, attrs, OPV(0).name, OPV(1), OPV(2).name, s->noperands == 4 ? OPV(3).name : NULL), s->dtype);
+		c->val[slot] = mk(mnb(c, attrs, OPV(0).name, s->operands[1], OPV(2).name, s->noperands == 4 ? OPV(3).name : NULL), s->dtype);
 		return true;
 	}
 	case SKOP_SILU: {   /* x * sigmoid(x), as the decomposition's primitives translate */
@@ -988,13 +1018,13 @@ static bool tr_fusion(T *c, const ow_fusion *f)
 		bool zp = g->noperands == 4;
 		int64_t kk = cattr_int(g, "K", 0), nn = cattr_int(g, "N", 0), bsz = cattr_int(g, "block_size", 32);
 		int64_t bdims[3] = { nn, kk / bsz, bsz / 2 };
-		const char *bshape = k_i64s(c, bdims, 3), *in[7], *out[1];
+		const char *in[7], *out[1];
 		A at[3] = { AI("K", kk), AI("N", nn), AI("block_size", bsz) };
 		V *v = c->val;
 
 		in[0] = v[g->operands[0]].name;
-		in[1] = n2(c, "Reshape", v[g->operands[1]].name, bshape); in[2] = v[g->operands[2]].name; in[3] = zp ? v[g->operands[3]].name : "";
-		in[4] = n2(c, "Reshape", v[u->operands[1]].name, bshape); in[5] = v[u->operands[2]].name; in[6] = zp ? v[u->operands[3]].name : "";
+		in[1] = mnb_b(c, g->operands[1], bdims); in[2] = v[g->operands[2]].name; in[3] = zp ? v[g->operands[3]].name : "";
+		in[4] = mnb_b(c, u->operands[1], bdims); in[5] = v[u->operands[2]].name; in[6] = zp ? v[u->operands[3]].name : "";
 		node_domain_n(c, "MatMulNBitsSwiGLUF16", "skein", 7, in, at, 3, 1, out);
 		add_domain(c, "skein", 1);
 		c->val[f->m[0]] = mk(out[0], m->dtype);
@@ -1013,6 +1043,19 @@ static bool tr_fusion(T *c, const ow_fusion *f)
 		return true;
 	}
 	case FU_GDR: return tr_gdr(c, f->m[0], f);
+	case FU_LINEAR: {   /* [.., K] -> [rows, K], Gemm(x, W, transB), -> [.., N] */
+		const sk_step *m = &p->steps[f->m[0]], *t = &p->steps[f->m[1]], *xs = &p->steps[m->operands[0]], *ws = &p->steps[t->operands[0]];
+		int64_t two[2] = { -1, ws->dims[1] };
+		const char *x = c->val[m->operands[0]].name, *y;
+
+		y = n2a(c, "Gemm", xs->ndim == 2 ? x : n2(c, "Reshape", x, k_i64s(c, two, 2)), c->val[t->operands[0]].name, AI("transB", 1));
+		if (xs->ndim != 2) {
+			const char *parts[2] = { node(c, "Slice", 3, (const char *[]){ shape_of(c, x), k_i64(c, 0), k_i64(c, xs->ndim - 1) }, NULL, 0), k_i64(c, ws->dims[0]) };
+			y = n2(c, "Reshape", y, node(c, "Concat", 2, parts, &AI("axis", 0), 1));
+		}
+		c->val[f->m[0]] = mk(y, m->dtype);
+		return true;
+	}
 	}
 	return false;
 }
@@ -1519,6 +1562,25 @@ static bool ow_translate_inner(const sk_program *p, const ow_job *job, ow_model 
 	pb_init(&c.nodes); pb_init(&c.inits);
 	memset(out, 0, sizeof *out);
 	for (k = 0; k < n; k++) defined[steps[k]] = true;
+	{   /* a weight that only matmul_nbits steps read, all with one block shape: declared in that shape */
+		uint32_t *uses = uses_of(p, job->out_slots, job->nout), *mnbu = ecalloc(p->nsteps ? p->nsteps : 1, sizeof(uint32_t));
+
+		c.bdecl = ecalloc(p->nsteps ? p->nsteps : 1, sizeof *c.bdecl);
+		for (k = 0; k < p->nsteps; k++) {
+			const sk_step *t = &p->steps[k];
+			int64_t bsz, d[3];
+			int32_t b;
+
+			if (!op_is(p, (int32_t)k, SKOP_MATMUL_NBITS) || t->noperands < 3) continue;
+			b = t->operands[1];
+			bsz = cattr_int(t, "block_size", 32);
+			d[0] = cattr_int(t, "N", 0); d[1] = bsz ? cattr_int(t, "K", 0) / bsz : 0; d[2] = bsz / 2;
+			if (mnbu[b]++ == 0) memcpy(c.bdecl[b], d, sizeof d);
+			else if (memcmp(c.bdecl[b], d, sizeof d)) c.bdecl[b][0] = -1;
+		}
+		for (k = 0; k < p->nsteps; k++) if (!mnbu[k] || mnbu[k] != uses[k] || defined[k] || c.bdecl[k][0] < 1 || c.bdecl[k][1] < 1 || c.bdecl[k][2] < 1) memset(c.bdecl[k], 0, sizeof c.bdecl[k]);
+		efree(uses); efree(mnbu);
+	}
 	out->in_slot = safe_emalloc(p->nsteps ? p->nsteps : 1, sizeof(int32_t), 0);
 	out->in_name = safe_emalloc(p->nsteps ? p->nsteps : 1, sizeof(char *), 0);
 	/* the slots that the steps and the outputs use but the steps do not define: inputs (or initializers), in order of first use */
@@ -1542,10 +1604,18 @@ static bool ow_translate_inner(const sk_program *p, const ow_job *job, ow_model 
 			if (defined[sl] || is_in[sl]) continue;
 			is_in[sl] = true;
 			if (job->slot_names && job->slot_names[sl]) snprintf(buf, sizeof buf, "%s", job->slot_names[sl]); else snprintf(buf, sizeof buf, "_i%d", sl);
+			int64_t bd[3];
+
+			memcpy(bd, c.bdecl[sl], sizeof bd);
+			memset(c.bdecl[sl], 0, sizeof bd);   /* (a graph input stays as it is declared) */
 			if (job->consts && job->consts->get(job->consts->ctx, sl, &cdt, &cdims, &cnd, &craw, &clen)) {
 				pb t;
 
 				pb_init(&t);
+				if (bd[0] && cdt == SK_UINT8 && (size_t)(bd[0] * bd[1] * bd[2]) == clen) {   /* in MatMulNBits's shape (bdecl) */
+					memcpy(c.bdecl[sl], bd, sizeof bd);
+					cdims = c.bdecl[sl]; cnd = 3;
+				}
 				for (int d = 0; d < cnd; d++) pb_int(&t, 1, cdims[d]);
 				pb_int(&t, 2, ow_onnx_type(cdt));
 				pb_str(&t, 8, buf);
@@ -1736,7 +1806,7 @@ static bool ow_translate_inner(const sk_program *p, const ow_job *job, ow_model 
 	if (c.check_msg) efree(c.check_msg);
 	for (uint32_t i = 0; i < p->nsteps; i++) if (c.extout[i]) efree(c.extout[i]);
 	efree(c.extout); efree(c.extn);
-	efree(c.val); efree(defined); efree(is_in);
+	efree(c.val); efree(c.bdecl); efree(defined); efree(is_in);
 	if (!ok) ow_model_free(out);
 	return ok;
 }

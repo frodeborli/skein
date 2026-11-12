@@ -878,7 +878,7 @@ bool Tr::step(uint32_t i)
 		break;
 	case SKOP_ARANGE: {   /* start + i * step, integers only (in Float32, exact below 2^24) */
 		if (s.iv[3]) return no("a floating-point arange");
-		if (s.iv[5] || s.iv[4] < 1) return no("an arange with dynamic bounds");
+		if (s.iv[4] < 1) return no("an arange with dynamic bounds");   /* (specialised: bounds that were operands are known, iv[0..2] hold them) */
 		r = ggml_scale_bias(g, ggml_arange(g, 0.0f, (float)s.iv[4], 1.0f), (float)s.iv[2], (float)s.iv[0]);
 		r = as_dt(r, dt);
 		break;
@@ -1047,6 +1047,13 @@ bool Tr::step(uint32_t i)
 		ggml_tensor *frac = ggml_mul(g, neg, ggml_step(g, ggml_abs(g, ggml_sub(g, b, ggml_floor(g, b)))));
 		m = select(frac, filled(ne, NAN), m, ne);
 		r = as_dt(select(ggml_scale_bias(g, ggml_step(g, ggml_abs(g, b)), -1.0f, 1.0f), filled(ne, 1.0f), m, ne), dt);
+		break;
+	}
+	case SKOP_DIM: {   /* a dimension's size: known in the program specialised to the run's shapes (SK_BACKEND_STATIC_SHAPES) */
+		const sk_step &x = p->steps[s.operands[0]];
+		int64_t ax = s.niv ? s.iv[0] : 0, d = ax >= 0 && ax < x.ndim ? x.dims[ax] : -1;
+		if (d < 0) return no("the size of an unknown dimension");
+		r = as_dt(filled(ne, (float)d), dt);
 		break;
 	}
 	case SKOP_FULL: {

@@ -33,8 +33,11 @@ foreach ($gen->generate($tok->encode($prompt), 100, ['temperature' => 0.7, 'top_
 | `Skein\nn\` | layers as plain functions (PyTorch's layouts): `linear`, `embedding`, `dropout`, `conv1d`, `conv2d`, `mlp`, `transformer_block`; `Skein\nn\init\`: PyTorch's initialisation formulas (xavier, kaiming, nn.Linear's) from Philox numbers |
 | `Skein\train\` | `Parameters`, `Lora`, the optimizers `SGD`, `Adam`, `AdamW`, `Lion`, `Adafactor` (hyperparameters are run inputs; global-norm clipping; gradient accumulation), `Schedule`, `Rng` (Philox seed and offset as graph inputs), `Checkpoint` (save and resume as safetensors). Checked against PyTorch: tests/ToolkitTest.php |
 
-A model is a recipe: `$model->step($maxLen)` returns the Graph of **one token** with the key/value caches and recurrent states as inputs and their new values as outputs
-(`out.<state>`), plus `logits` and the greedy `next`. The shapes never change, so a backend compiles it once and can replay it (CUDA graphs).
+A model is a recipe: `$model->decoder($maxLen)` returns **one** Graph over `T` tokens (`tokens` of shape `[seq]`, `T` symbolic and bounded by `$maxLen`) with the
+key/value caches and recurrent states as inputs and their new values as outputs (`out.<state>`), plus the `logits` of the last token and the greedy `next`. Prompt
+processing and decoding run the same graph: a backend that compiles per shape (pjrt, onnxruntime, ggml) keeps one plan per `T` it sees, and the plans share one copy of
+the weights. `Generator` feeds a prompt in chunks (option `prefillChunk`, 512 by default, halved when a chunk does not fit; on pjrt, IREE and CUDA graphs the remainder
+goes as powers of two, so the number of plans stays small) and decodes with `T = 1`.
 
 ### Memory, start-up and the cache directory
 

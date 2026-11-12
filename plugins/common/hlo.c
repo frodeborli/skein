@@ -2609,8 +2609,9 @@ static void step_op(T *c, int slot)
 	}
 	case SKOP_DIM: {
 		V x = OPV(0);
-		const char *d = dimv(c, &x, (int)s->iv[0]);
 
+		if (s->iv[0] >= 0 && s->iv[0] < x.nd && x.d[s->iv[0]] >= 0) { r = konst(c, SK_INT64, x.d[s->iv[0]], 0); break; }   /* a known size: a constant (XLA has no arith) */
+		const char *d = dimv(c, &x, (int)s->iv[0]);
 		r = tensor_from_scalar(c, d, SK_INT64);
 		snprintf(r.hv, sizeof r.hv, "%s", d);
 		break;

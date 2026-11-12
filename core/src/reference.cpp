@@ -1349,7 +1349,7 @@ bool ref_supports(void *, const sk_program *p, char *why, size_t n)
 } // namespace
 
 const sk_backend reference_backend = {
-	sizeof(sk_backend), "reference", 0, 0, nullptr,
+	sizeof(sk_backend), "reference", 0, SK_BACKEND_SPECIALIZE_SYMBOLIC, nullptr,   /* (a decomposition chooses its form by the sizes: gated_delta_rule over T tokens) */
 	ref_devices_fn, ref_supports, ref_compile, ref_free, nullptr, ref_run, nullptr, nullptr, nullptr, nullptr, nullptr,
 };
 

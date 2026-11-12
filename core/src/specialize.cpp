@@ -135,6 +135,7 @@ void propagate(const sk_program *p, const DLManagedTensorVersioned *const *param
 					if (ok && b[2] != 0) {
 						int64_t len = b[2] > 0 ? (b[1] - b[0] + b[2] - 1) / b[2] : (b[0] - b[1] - b[2] - 1) / -b[2];
 						iv[4] = len > 0 ? len : 0;
+						iv[0] = b[0]; iv[1] = b[1]; iv[2] = b[2];   /* (the bounds as known: iv[5] still says they were operands) */
 					}
 				}
 				break;
@@ -145,8 +146,8 @@ void propagate(const sk_program *p, const DLManagedTensorVersioned *const *param
 			Err e;
 			if (infer(s.op, iv.data(), (uint32_t)iv.size(), s.dtype, in.data(), (uint32_t)in.size(), &t, &e) && t.ndim == s.ndim) {
 				for (int a = 0; a < s.ndim; a++) if (r.t.dims[a] < 0 && t.dims[a] >= 0) r.t.dims[a] = t.dims[a];
-				if (s.op == SKOP_ARANGE && s.ndim == 1 && r.t.dims[0] < 0 && iv.size() > 4 && iv[4] >= 0) r.t.dims[0] = iv[4];
 			}
+			if (s.op == SKOP_ARANGE && s.ndim == 1 && r.t.dims[0] < 0 && iv.size() > 4 && iv[4] >= 0) r.t.dims[0] = iv[4];
 			/* the values shapes are computed from */
 			if (int_dtype(s.dtype) || s.op == SKOP_SHAPE_OF || s.op == SKOP_DIM) {
 				auto vals = [&](uint32_t j) -> const Shp & { return v[s.operands[j]]; };
