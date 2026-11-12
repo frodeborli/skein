@@ -110,9 +110,44 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 	c->E_max = mx;
 	c->step_pos = emalloc((p->nsteps + 1) * sizeof(int32_t));
 	c->op_step = emalloc((p->nsteps + 1) * sizeof(int32_t));
-	for (uint32_t i = 0; i < p->nsteps; i++) {
-		c->step_pos[i] = -1;
-		if (op_in_list(&p->steps[i])) { c->step_pos[i] = (int32_t)c->n; c->op_step[c->n++] = (int32_t)i; }
+	/* the operations in program order, except for a slot pool's write (set_rows, a result nothing reads) and what only it reads (the rows it
+	 * writes): that comes right after the last operation it reads, with the layer that made it. In program order the results come after
+	 * everything, and every pool's write would be planned into the last stage, away from the pool and the layer. */
+	{
+		int32_t *readers = ecalloc(p->nsteps + 1, sizeof(int32_t)), *pulled_by = ecalloc(p->nsteps + 1, sizeof(int32_t)), *anchor = emalloc((p->nsteps + 1) * sizeof(int32_t));
+		bool *pulled = ecalloc(p->nsteps + 1, 1);
+
+		for (uint32_t i = 0; i < p->nsteps; i++) for (uint32_t j = 0; j < p->steps[i].noperands; j++) readers[p->steps[i].operands[j]]++;
+		for (uint32_t i = p->nsteps; i-- > 0;) {   /* pulled: a set_rows that nothing reads, and an operation that only pulled ones read; one that reads an operation */
+			bool op_operand = false;
+			if (!op_in_list(&p->steps[i]) || pulled_by[i] != readers[i] || (!readers[i] && p->steps[i].op != SKOP_SET_ROWS)) continue;
+			for (uint32_t j = 0; j < p->steps[i].noperands; j++) if (p->steps[p->steps[i].operands[j]].kind == SK_STEP_OP && p->steps[p->steps[i].operands[j]].op != SKOP_CONSTANT) op_operand = true;
+			if (!op_operand) continue;
+			pulled[i] = true;
+			for (uint32_t j = 0; j < p->steps[i].noperands; j++) pulled_by[p->steps[i].operands[j]]++;
+		}
+		for (uint32_t i = 0; i < p->nsteps; i++) {   /* its place: after the latest operation it reads that stays where it is */
+			anchor[i] = -1;
+			if (!pulled[i]) continue;
+			for (uint32_t j = 0; j < p->steps[i].noperands; j++) {
+				int32_t o = p->steps[i].operands[j], a;
+				if (p->steps[o].kind == SK_STEP_OP && p->steps[o].op == SKOP_RESULT) o = p->steps[o].operands[0];   /* (a result of a node of several: that node) */
+				a = pulled[o] ? anchor[o] : (p->steps[o].kind == SK_STEP_OP && p->steps[o].op != SKOP_CONSTANT ? o : -1);
+				if (a > anchor[i]) anchor[i] = a;
+			}
+		}
+		{
+			int32_t *head = emalloc((p->nsteps + 1) * sizeof(int32_t)), *tail = emalloc((p->nsteps + 1) * sizeof(int32_t)), *next = emalloc((p->nsteps + 1) * sizeof(int32_t));
+			for (uint32_t i = 0; i < p->nsteps; i++) { head[i] = tail[i] = next[i] = -1; c->step_pos[i] = -1; }
+			for (uint32_t i = 0; i < p->nsteps; i++) if (pulled[i]) { int32_t a = anchor[i]; if (tail[a] < 0) head[a] = (int32_t)i; else next[tail[a]] = (int32_t)i; tail[a] = (int32_t)i; }
+			for (uint32_t i = 0; i < p->nsteps; i++) {
+				if (pulled[i]) continue;
+				if (op_in_list(&p->steps[i])) { c->step_pos[i] = (int32_t)c->n; c->op_step[c->n++] = (int32_t)i; }
+				for (int32_t x = head[i]; x >= 0; x = next[x]) { c->step_pos[x] = (int32_t)c->n; c->op_step[c->n++] = x; }
+			}
+			efree(head); efree(tail); efree(next);
+		}
+		efree(readers); efree(pulled_by); efree(anchor); efree(pulled);
 	}
 	c->bytes_max = ecalloc(c->n + 1, sizeof(uint64_t));
 	c->bytes_typ = ecalloc(c->n + 1, sizeof(uint64_t));
@@ -198,6 +233,24 @@ static void sacc_reset(sacc *a, const sk_program *p)
 	a->weights = a->state = a->maxstep = a->acts = 0;
 }
 
+/* the bytes of a converted constant (folded) on the device: a block-quantised weight's dequantisation (a cast to a float type, reshaped or
+ * permuted) stays in its blocks where the products read it so: under the numerics llama.cpp, and auto with the priority 'fastest' (each
+ * device then multiplies it as it is: integer products of quantised activations, or a float product that dequantises on load) */
+static uint64_t folded_bytes(const pctx *c, int32_t i)
+{
+	const sk_program *p = c->in->p;
+	int32_t k = i;
+	bool dq = false;
+	while (k >= 0 && p->steps[k].kind == SK_STEP_OP && p->steps[k].noperands >= 1) {
+		const sk_step *o = &p->steps[p->steps[k].operands[0]];
+		if (p->steps[k].op == SKOP_CAST && SK_DTYPE_IS_QUANT(o->dtype)) dq = true;
+		k = p->steps[k].operands[0];
+	}
+	if (dq && k >= 0 && p->steps[k].kind == SK_STEP_PARAM && (p->numerics == SK_NUMERICS_LLAMACPP || (p->numerics == SK_NUMERICS_AUTO && p->priority == 1)))
+		return c->param_bytes[p->steps[k].index];
+	return step_bytes(c, &p->steps[i], true);
+}
+
 /* adds the op at position q to the stage: its weights, inputs and (if the program returns it) its result */
 static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, const bool *host_take)
 {
@@ -210,7 +263,7 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 		const sk_step *o = &p->steps[s->operands[j]];
 
 		if (c->folded[s->operands[j]]) {   /* a converted constant: its converted size, once per stage (the original counts only where it is used as it is) */
-			if (!a->param_in[p->nparams + s->operands[j]]) { a->param_in[p->nparams + s->operands[j]] = true; a->weights += step_bytes(c, o, true); }
+			if (!a->param_in[p->nparams + s->operands[j]]) { a->param_in[p->nparams + s->operands[j]] = true; a->weights += folded_bytes(c, s->operands[j]); }
 			continue;
 		}
 		if (host_take && host_take[slot] && o->kind == SK_STEP_PARAM) continue;   /* mapped, used in place */
@@ -294,7 +347,7 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 		for (uint32_t j = 0; j < s->noperands; j++) {
 			const sk_step *o = &p->steps[s->operands[j]];
 
-			if (c->folded[s->operands[j]]) { if (!fseen[s->operands[j]]) { fseen[s->operands[j]] = true; w += step_bytes(c, o, true); } continue; }
+			if (c->folded[s->operands[j]]) { if (!fseen[s->operands[j]]) { fseen[s->operands[j]] = true; w += folded_bytes(c, s->operands[j]); } continue; }
 			if (host_take[c->op_step[q]] && o->kind == SK_STEP_PARAM) continue;
 			if (o->kind == SK_STEP_PARAM && !seen[o->index]) { seen[o->index] = true; w += c->param_bytes[o->index]; }
 			else if (o->kind == SK_STEP_INPUT && !iseen[o->index]) { iseen[o->index] = true; st += step_bytes(c, o, true); }
@@ -873,6 +926,18 @@ bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 			M = 0;
 			for (uint32_t q = 0; q <= c.n; q++) if (isc[q]) M++;
 		}
+		/* a slot pool (an input that set_rows writes) is read and written in one stage: no block ends between its first reader and its write (the
+		 * pool lives on that stage's device and is written in place there) */
+		for (uint32_t q = 0; q < c.n; q++) {
+			const sk_step *w = &p->steps[c.op_step[q]];
+			uint32_t r0 = q;
+			if (w->op != SKOP_SET_ROWS || w->noperands < 1 || p->steps[w->operands[0]].kind != SK_STEP_INPUT) continue;
+			for (uint32_t r = 0; r < q && r0 == q; r++) for (uint32_t j = 0; j < p->steps[c.op_step[r]].noperands; j++) if (p->steps[c.op_step[r]].operands[j] == w->operands[0]) { r0 = r; break; }
+			for (uint32_t k = r0 + 1; k <= q; k++) isc[k] = false;
+			isc[r0] = true; isc[q + 1] = true;
+		}
+		M = 0;
+		for (uint32_t q = 0; q <= c.n; q++) if (isc[q]) M++;
 		cand = emalloc((M + 1) * sizeof(uint32_t));
 		{ uint32_t m = 0; for (uint32_t q = 0; q <= c.n; q++) if (isc[q]) cand[m++] = q; }
 		efree(isc);

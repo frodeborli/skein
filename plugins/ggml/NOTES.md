@@ -652,3 +652,34 @@ form is kept (no reshape around the product). Metal's scaling stops at B = 4 for
 - A weight that a plan makes on the host when it is compiled (a block-quantised weight dequantised for an exact product, a Float16 weight widened, an
   AWQ weight repacked as Q4_0/Q5_0) is looked up in the weight cache before its bytes are made: the other plans of the model (each prompt length, each
   batch size) use the device's copy. A 1B model with exact numerics took 10 s per new plan before (ggml/dequantised_once.phpt).
+
+## Round 31: numerics per stage, cut points
+
+- Devices report `SK_DEVICE_Q8_1_PRODUCTS` (ggml-cuda, ggml-cpu: MMVQ/MMQ and vec_dot take a quantised activation; not ggml-vulkan, whose MMVQ is
+  off, nor ggml-metal). The graph setting `numerics` 'auto' keeps the activation quantisations on such a device under 'fastest' and removes them
+  elsewhere, per pipeline stage (libskein removes them before compile(): the plugin never sees a Q8_1 it would only dequantise).
+- Llama-3.2-1B Q8_0, slots 4, B=1 decode on the 3090: ggml-cuda alone 383.7 tok/s, ggml-vulkan alone 380.8; split cuda + vulkan (caps 3.7 GB
+  each) 213.7 before (the whole pipeline exact: the CUDA stage multiplied dequantised Float32 weights), 334.7 after (CUDA stage llama.cpp's
+  numerics, Vulkan stage exact). The 0.37 ms a token over the single-device runs is the hand-over through host memory and the second stage's launch.
+- Never handed over: Bool values (ggml computes comparisons as Float32 inside a plan and cannot output a Bool: Qwen3.5's `equal(position, 0)`
+  failed placement with "No target of the placement can run 'equal'") and Q8_1 activations (held as Q8_0: no CPY out). A stage computes them
+  again. Qwen3.5's state pools were written (set_rows, at the end of program order) in the last stage but read in the first: the placer now keeps
+  a pool's reads and its write in one stage and orders a set_rows chain right after the layer that made its rows. Qwen3.5-0.8B over cuda +
+  vulkan with slots: 170.2 tok/s at B=1, tokens identical (vulkan alone 175.4).
+- Host dequantisation and repacking of weights run on up to 16 threads (rows split, serial below 1M elements), into vectors without a zero
+  fill. Llama-3.2-1B Q8_0 'exact' on CUDA, first compile 9.36 s -> 0.89 s translation + 1.9 s upload; first token 9.7 -> 3.1 s.
+- ggml-rpc: `SKEIN_GGML_RPC=host:port[,...]` registers a device per server (`ggml-rpc:N`, through the "RPC" reg's `ggml_backend_rpc_add_server`;
+  needs the plugin built against a ggml with GGML_RPC). An RPC device is treated as Metal-class (float products, precision 0: ggml-rpc does not
+  forward supports_op). Mistral-7B Q4_K_M, the Mac M4 (Metal, `ggml-rpc-server -d MTL0` through an ssh tunnel) as stage 0 with a 560 MB cap
+  (about 1/8 of the layers) and the 3090 for the rest: B=1/2/4/8 decode 47.0 / 50.3 / 59.9 / 62.7 tok/s (64 new tokens, skein_batch.php);
+  the 3090 alone 135.6 at B=1; llama.cpp's own RPC split (1/8 on the Mac) 51.7. Greedy tokens identical to the 3090 alone at B=1 and B=2 (48
+  tokens, default numerics: the CUDA stage llama.cpp's, the Mac stage exact).
+- Stage coalescing across a pipeline: a stage waits for the calls on their way to it (the rows of a coalesced pass of the stage before, until
+  they arrive; the calls through the first stage, until their callers take the results), unless it has a full pass. Before, the first caller
+  back ran alone in the first stage and the rest followed one pass behind; the groups chased each other through the stages and never joined
+  (passes about equal to rows). With the rule a decode round is one pass per stage, and stages overlap only when there is more than one full pass
+  of work (decode is memory-bound: one pass of B rows costs about one of 1 row, so groups that alternate gain nothing over one group). Mistral
+  over 3090 + Mac (1/4 on the Mac): B=8 11.3 -> 55.1 tok/s, B=4 51.6 -> 51.9, B=2 55.2 -> 44.5 (two one-row groups alternating had hidden the
+  Mac stage behind the CUDA one at B=2: that is all the overlap decode had). 1B Q8_0 forced over cuda + vulkan (1.4 GB caps): B=1/2/4/8
+  263.2/296.2/368.6/445.5 -> 272.1/350.6/453.1/511.1. Test: ggml/pipeline_rounds.phpt (4 callers, 12 rounds: 40 and 25 passes per stage before,
+  at most 13 after).

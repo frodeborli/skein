@@ -140,7 +140,16 @@ typedef struct sk_program {
 	int32_t priority;
 	int32_t deterministic;
 	int32_t fused_kernels;
+	/* the numerics of the program's activation quantisations (a cast to Q8_1 that casts read back: llama.cpp's numerics): SK_NUMERICS_*, resolved
+	 * for the device the program runs on. libskein applies them before compile(): with SK_NUMERICS_EXACT the backend gets the program without those
+	 * casts (each read-back is the quantised value's source); otherwise the casts are there. */
+	int32_t numerics;
 } sk_program;
+
+#define SK_NUMERICS_AS_WRITTEN 0   /* the casts as the graph has them (the default) */
+#define SK_NUMERICS_EXACT 1        /* removed */
+#define SK_NUMERICS_LLAMACPP 2     /* kept */
+#define SK_NUMERICS_AUTO 3         /* kept on a device with SK_DEVICE_Q8_1_PRODUCTS under the priority 'fastest', removed elsewhere (resolved per device) */
 
 /* the precision of a product step (MATMUL, or a named operation with the attribute `precision`) in program p (the enclosing program for a scan's body) */
 static inline int32_t sk_step_precision(const sk_program *p, const sk_step *s)
@@ -275,7 +284,12 @@ typedef struct sk_backend_device {
 	int32_t dlpack_device_type, dlpack_device_id;
 	uint64_t memory_bytes;
 	bool host_accessible;
+	uint32_t flags;                       /* SK_DEVICE_* */
 } sk_backend_device;
+
+#define SK_DEVICE_Q8_1_PRODUCTS 1u         /* the device multiplies block-quantised weights by Q8_1-quantised activations with integer kernels, faster
+                                              than its exact products: under the priority 'fastest', the numerics 'auto' keep a program's activation
+                                              quantisations (sk_program.numerics) on it */
 
 #define SK_BACKEND_STATIC_SHAPES 2u        /* compile() gets the program specialised to the input shapes of the runs: every dimension that follows from
                                               them is known, and the shape operands of reshape, broadcast_to, full, arange and slice that were values

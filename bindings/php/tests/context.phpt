@@ -56,14 +56,14 @@ echo 'metadata: ', json_encode($m->stats()['metadata']), "\n";
 {"priority":"accurate"} {"priority":"accurate","matmul_precision":"medium"}
 priority is 'fastest', 'balanced' or 'accurate'
 TypeError
-default:  [{"priority":"fastest","matmul_precision":"medium","deterministic":false,"fused_kernels":true}]
-graph:    [{"priority":"accurate","matmul_precision":"highest","deterministic":true,"fused_kernels":false}]
-config:   [{"priority":"accurate","matmul_precision":"medium","deterministic":true,"fused_kernels":false}]
+default:  [{"priority":"fastest","matmul_precision":"medium","deterministic":false,"fused_kernels":true,"numerics":null}]
+graph:    [{"priority":"accurate","matmul_precision":"highest","deterministic":true,"fused_kernels":false,"numerics":null}]
+config:   [{"priority":"accurate","matmul_precision":"medium","deterministic":true,"fused_kernels":false,"numerics":null}]
 reused:   yes
-setDefault: [{"priority":"balanced","matmul_precision":"high","deterministic":true,"fused_kernels":true}]
-graph over the default: [{"priority":"accurate","matmul_precision":"highest","deterministic":true,"fused_kernels":false}]
+setDefault: [{"priority":"balanced","matmul_precision":"high","deterministic":true,"fused_kernels":true,"numerics":null}]
+graph over the default: [{"priority":"accurate","matmul_precision":"highest","deterministic":true,"fused_kernels":false,"numerics":null}]
 fromResolved: {"priority":"accurate","matmul_precision":"highest","deterministic":true,"fused_kernels":false}
-pinned run: [{"priority":"accurate","matmul_precision":"highest","deterministic":true,"fused_kernels":false}]
+pinned run: [{"priority":"accurate","matmul_precision":"highest","deterministic":true,"fused_kernels":false,"numerics":null}]
 [[7,10],[15,22]]
 default backend: ["reference"]
 metadata: {"numerics":"exact","model":"tiny"}

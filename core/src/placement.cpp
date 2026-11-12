@@ -471,6 +471,15 @@ sk_status resolve(PPlan *pl)
 
 /* ---- planning ---- */
 
+/* a value no stage hands over to another: a Bool (ggml has no Bool tensors to hand over: its comparisons are Float32 inside a plan) or a Q8_1
+ * activation (ggml holds it as Q8_0 and cannot copy it out: "does not run CPY"). A stage that reads one of an earlier stage computes it again
+ * from its operands (build_stages, pipeline_split), which are handed over instead (or computed again in turn, when they are such values too). */
+bool recomputed(const sk_program *p, uint32_t i)
+{
+	const sk_step &s = p->steps[i];
+	return s.kind == SK_STEP_OP && s.op != SKOP_RESULT && (s.dtype == SK_BOOL || s.dtype == SK_Q8_1);
+}
+
 struct AllowCtx {
 	PPlan *pl; std::vector<pl_target *> devs;
 	/* the typical sizes of every step and its shape values (what a backend that compiles per shape is asked about: it cannot say whether it runs an
@@ -497,6 +506,22 @@ bool allow_step(void *ctx, uint32_t step, uint32_t d)
 		SubProg sp;
 		std::vector<int32_t> steps{ (int32_t)step }, outs{ (int32_t)step };
 		const std::vector<int32_t> &u = a->pl->unit_of;
+		const sk_program *pp = a->pl->prog;
+		if (recomputed(pp, step) && !(step < u.size() && u[step] >= 0)) {   /* a Bool value is never handed over (the stages that read it compute it again): asked with its readers */
+			outs.clear();
+			std::vector<bool> in(pp->nsteps, false);
+			in[step] = true;
+			for (uint32_t j = step + 1; j < pp->nsteps; j++) {   /* its readers, and theirs where those are such values too */
+				const sk_step &r = pp->steps[j];
+				bool reads = false;
+				for (uint32_t o = 0; o < r.noperands && !reads; o++) reads = in[r.operands[o]] && recomputed(pp, (uint32_t)r.operands[o]);
+				if (!reads || r.kind != SK_STEP_OP) continue;
+				in[j] = true;
+				steps.push_back((int32_t)j);
+				if (!recomputed(pp, j)) outs.push_back((int32_t)j);
+			}
+			if (outs.empty()) outs.push_back((int32_t)step);
+		}
 		if (step < u.size() && u[step] >= 0) {   /* a group that stays together: the whole of it, its results those read outside it */
 			const sk_program *p = a->pl->prog;
 			steps.clear(); outs.clear();
@@ -507,6 +532,18 @@ bool allow_step(void *ctx, uint32_t step, uint32_t d)
 				for (uint32_t j = 0; j < p->nsteps && !out; j++) if (u[j] != u[step]) for (uint32_t o = 0; o < p->steps[j].noperands; o++) if (p->steps[j].operands[o] == i) out = true;
 				if (out) outs.push_back(i);
 			}
+		}
+		const std::vector<int32_t> members = steps;
+		{   /* the Bool values (and Q8_1 activations) the steps read: computed with them, as a stage computes them again */
+			std::vector<bool> in(pp->nsteps, false);
+			for (int32_t i : steps) in[i] = true;
+			uint32_t hi = 0;
+			for (int32_t i : steps) hi = std::max(hi, (uint32_t)i);
+			for (uint32_t j = hi + 1; j-- > 0;) {
+				if (!in[j]) continue;
+				for (uint32_t o = 0; o < pp->steps[j].noperands; o++) { int32_t q = pp->steps[j].operands[o]; if (!in[q] && recomputed(pp, (uint32_t)q)) { in[q] = true; steps.push_back(q); } }
+			}
+			std::sort(steps.begin(), steps.end());
 		}
 		build_sub(a->pl->prog, steps, outs, sp);
 		if ((be->b.flags & SK_BACKEND_STATIC_SHAPES) && !a->typ.empty())   /* (the sizes the plan assumes) */
@@ -519,7 +556,7 @@ bool allow_step(void *ctx, uint32_t step, uint32_t d)
 		char why[200] = "";
 		ok = be->b.supports(be->b.state, &sp.p, why, sizeof why);
 		if (!ok && getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s does not run step %u (%s): %s\n", t->name, step, s.op_name, why);
-		if (step < u.size() && u[step] >= 0) { for (int32_t i : steps) a->pl->allow_cache[std::make_pair(be, (uint32_t)i)] = ok; return ok; }
+		if (step < u.size() && u[step] >= 0) { for (int32_t i : members) a->pl->allow_cache[std::make_pair(be, (uint32_t)i)] = ok; return ok; }
 	}
 	a->pl->allow_cache[key] = ok;
 	return ok;
@@ -698,6 +735,16 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 			unclaimed.push_back(i);
 		}
 	}
+	const Prog *g = prog_of(p);
+	SubProg &sb = st->sub;
+	if (g && !keeps_q8_1(p->numerics, p->priority, st->be, st->t->device)) {   /* the numerics resolved for the stage's device: exact, its activation quantisations removed */
+		std::set<const sk_expr *> ins;
+		for (int32_t src : sb.in_src) ins.insert(g->step_expr[src]);
+		for (uint32_t i = 0; i < sp->nsteps; i++) {
+			const sk_expr *x = sp->steps[i].kind == SK_STEP_OP ? g->step_expr[sb.step_src[i]] : nullptr;
+			if (x && x->op == SKOP_CAST && x->n == 1 && x->in[0]->op == SKOP_CAST && x->in[0]->t.dtype == SK_Q8_1 && !ins.count(x->in[0])) unclaimed.push_back(i);
+		}
+	}
 	for (uint32_t i = 0; i < sp->nsteps; i++) {   /* casts the backend absorbs into the operation that reads or makes the value (formats converted on load or store) */
 		const sk_step &s = sp->steps[i];
 		char why[200] = "";
@@ -705,9 +752,7 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 			st->named.push_back(std::string("cast to ") + sk_dtype_name((sk_dtype)s.dtype) + ": fused" + (why[0] ? std::string(" (") + why + ")" : std::string()));
 	}
 	if (unclaimed.empty()) return SK_OK;
-	const Prog *g = prog_of(p);
 	if (!g) return pfail(SK_E_INTERNAL, "placement: stage %u on %s needs decompositions, but its program has no expressions", si, st->t->name);
-	SubProg &sb = st->sub;
 	sk_context *ctx = nullptr;
 	for (sk_expr *e : g->step_expr) if (e) { ctx = e->ctx; break; }
 	/* the stage's expressions: its outputs, with the values it takes from outside as named placeholders */
@@ -807,12 +852,29 @@ sk_status build_stages(PPlan *pl)
 	std::vector<bool> is_out(p->nsteps, false);
 
 	for (uint32_t k = 0; k < p->noutputs; k++) is_out[p->outputs[k]] = true;
+	/* per stage: the values of earlier stages it computes again (recomputed()), with what they are made of that is such a value too */
+	std::vector<std::set<int32_t>> again(pl->out.n);
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		int32_t si = pl->out.step_stage[i];
+		if (si < 0 || p->steps[i].kind != SK_STEP_OP) continue;
+		std::vector<int32_t> todo(p->steps[i].operands, p->steps[i].operands + p->steps[i].noperands);
+		while (!todo.empty()) {
+			int32_t o = todo.back();
+			todo.pop_back();
+			int32_t so = pl->out.step_stage[o];
+			if (so < 0 || so >= si || !recomputed(p, (uint32_t)o) || !again[si].insert(o).second) continue;
+			todo.insert(todo.end(), p->steps[o].operands, p->steps[o].operands + p->steps[o].noperands);
+		}
+	}
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		const sk_step &s = p->steps[i];
 		int32_t si = pl->out.step_stage[i];
 		if (si < 0 || s.kind != SK_STEP_OP) continue;
-		for (uint32_t j = 0; j < s.noperands; j++) if (last[s.operands[j]] < si) last[s.operands[j]] = si;
+		for (uint32_t j = 0; j < s.noperands; j++) if (last[s.operands[j]] < si && !again[si].count(s.operands[j])) last[s.operands[j]] = si;
 	}
+	for (uint32_t si = 0; si < pl->out.n; si++)   /* (what the values computed again read: handed over) */
+		for (int32_t i : again[si])
+			for (uint32_t j = 0; j < p->steps[i].noperands; j++) { int32_t o = p->steps[i].operands[j]; if (!again[si].count(o) && last[o] < (int32_t)si) last[o] = (int32_t)si; }
 	for (uint32_t k = 0; k < p->noutputs; k++) last[p->outputs[k]] = (int32_t)pl->out.n;
 	for (uint32_t si = 0; si < pl->out.n; si++) {
 		std::unique_ptr<Stage> st(new Stage());
@@ -825,7 +887,7 @@ sk_status build_stages(PPlan *pl)
 		if (!st->be) return pfail(SK_E_VALUE, "The simulated device '%s' cannot run a graph (it is for placement() only)", st->t->name);
 		for (uint32_t i = 0; i < p->nsteps; i++) {
 			const sk_step &s = p->steps[i];
-			if (pl->out.step_stage[i] != (int32_t)si || s.kind != SK_STEP_OP || s.op == SKOP_CONSTANT || s.op == SKOP_RESULT) continue;
+			if ((pl->out.step_stage[i] != (int32_t)si && !again[si].count((int32_t)i)) || s.kind != SK_STEP_OP || s.op == SKOP_CONSTANT || s.op == SKOP_RESULT) continue;
 			set.push_back((int32_t)i);
 		}
 		for (uint32_t i = 0; i < p->nsteps; i++) if (pl->out.step_stage[i] == (int32_t)si && p->steps[i].op != SKOP_EXTERNAL && (last[i] > (int32_t)si || is_out[i])) outs.push_back((int32_t)i);
@@ -850,6 +912,7 @@ sk_status build_stages(PPlan *pl)
 		for (const std::string &o : opts) ov.push_back(o.c_str());
 		char why[300] = "";
 		st->sub.p.matmul_precision = p->matmul_precision; st->sub.p.priority = p->priority; st->sub.p.deterministic = p->deterministic; st->sub.p.fused_kernels = p->fused_kernels;   /* (the whole program's resolved policy) */
+		st->sub.p.numerics = keeps_q8_1(p->numerics, p->priority, st->be, st->t->device) ? (p->numerics == SK_NUMERICS_AS_WRITTEN ? SK_NUMERICS_AS_WRITTEN : SK_NUMERICS_LLAMACPP) : SK_NUMERICS_EXACT;
 		if (st->be->b.supports && !st->be->b.supports(st->be->b.state, &st->sub.p, why, sizeof why))
 			return pfail(SK_E_VALUE, "Stage %u of the placement (on %s) cannot run there: %s", si, st->t->name, why[0] ? why : "the backend does not support it");
 		if (st->be->b.flags & SK_BACKEND_CONST_PARAMS) {

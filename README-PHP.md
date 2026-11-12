@@ -106,8 +106,13 @@ $g->config(new Skein\Context(priority: 'accurate'));      // a Context as a reus
 $pinned = $g->config();                                   // the resolved settings: record them; $other->config($pinned) pins them exactly
 $model->config(['slots' => 8, 'max_batch' => 8, 'numerics' => 'llama.cpp']);   // a model's: its Generators' (plus slots and numerics)
 ```
-- Keys: `batching`, `max_batch`, `max_batch_tokens`, `priority`, `matmul_precision`, `deterministic`, `fused_kernels`, `stages`; a model adds
-  `slots` and `numerics`. A null value unsets a key.
+- Keys: `batching`, `max_batch`, `max_batch_tokens`, `priority`, `matmul_precision`, `deterministic`, `fused_kernels`, `numerics`, `stages`; a model adds
+  `slots`. A null value unsets a key.
+- `numerics` says what a graph's activation quantisations (a cast to Q8_1 that casts read back: llama.cpp's numerics) are: `'exact'` removes them,
+  `'llama.cpp'` keeps them, `'auto'` keeps them on a device with integer products of quantised activations (ggml-cuda, ggml-cpu) under the priority
+  `'fastest'` and removes them elsewhere; unset, they are as written. It resolves per device: each pipeline stage for its own.
+- Once a graph's pipeline is made (its first batched call), `config()['stages']` gives each stage's resolved `max_batch`, `max_batch_tokens` and
+  `numerics` by index; `config(['stages' => [0 => ['numerics' => 'exact']]])` pins a stage's.
 - A change applies from the next batch: calls in flight finish under the old settings. One that needs another plan (a matmul precision) compiles
   it at its next run; a model's new numerics make its Generators' step graph again; a new number of slots takes effect when no sequence holds one.
 - A graph derived from a configured one (`withBackend()`, `withInputs()`, ...) starts with a copy of its settings and is configured on its own from
@@ -128,6 +133,14 @@ device, with its own coalescing queue and its own limits. A graph on one device 
   reads it; a sequence takes the same slot in every stage, so the slots are as many as the stage with the least room holds.
 - The stages are planned for one row of one token (the decode step a pipeline is for) unless the graph has dimension bounds; hand-overs go through
   host memory. Calls that do not batch (batching off, priority `'accurate'`) run the stages one after another as before.
+- What a stage never hands over: a Bool value or a Q8_1 activation (a stage that reads one of an earlier stage computes it again from its
+  operands). A slot pool is read and written in one stage: no stage ends between its first read and its write (set_rows), and the write is
+  planned with the layer that made its rows. A stage that would compute nothing a later stage reads (a lone weight cast) is dropped.
+- Concurrent calls coalesce in every stage: a stage waits for the calls on their way to it (a pass's rows from the stage before; calls through the
+  first stage until their callers have taken the results and come back), unless it has a full pass. A decode round is one pass per stage; stages
+  overlap when there is more than one full pass of work.
+- Another machine's device: `SKEIN_GGML_RPC=host:port[,...]` (a ggml built with GGML_RPC, `ggml-rpc-server` on the other end) adds ggml devices
+  `ggml-rpc:0`, ... that a placement or pipeline takes like local ones, e.g. `'devices' => ['ggml:ggml-rpc:0' => '600M', 'ggml:ggml-cuda:0' => '20G']`.
 
 **Context and priority**
 `Skein\Context` is an immutable bundle (`with*()` returns a copy): `priority`, `matmulPrecision`, `deterministic`, `fusedKernels`,
@@ -331,9 +344,11 @@ Any other `withBackend()` option is passed through.
 
 **Sampling.** `generate($prompt, $max, ['temperature' => .7, 'top_p' => .9, 'top_k' => 40, 'seed' => 1, 'stop' => [...]])`. Temperature 0, the default, is greedy and stays on the device.
 
-**Numerics of a GGUF model.** The default is `exact`: Float32 activations and Float16 KV caches, as llama.cpp defines them. `numerics: 'llama.cpp'` adds
-llama.cpp's Q8_1 activation quantisation before quantised products (Q8_0 and K-quants). That is part of the model's definition, not a backend shortcut. It
-enables ggml-cuda's and ggml-cpu's integer kernels: about 2–3× faster there, and larger models fit.
+**Numerics of a GGUF model.** `exact`: Float32 activations and Float16 KV caches, as llama.cpp defines them. `llama.cpp` adds llama.cpp's Q8_1
+activation quantisation before quantised products (Q8_0 and K-quants). That enables ggml-cuda's and ggml-cpu's integer kernels: about 2–3× faster there,
+and larger models fit. `load()` gives `auto`, the default: the model's graphs carry the quantisations and the graph setting `numerics` (above) resolves
+them per device, so a pipeline over ggml-cuda and ggml-vulkan runs llama.cpp's numerics on the CUDA stage and exact ones on the Vulkan stage.
+`$generator->config()` shows what each stage resolved to.
 
 **Other entry points**
 - `Skein\onnx\load($path)` / `save($graph, $path)`: ONNX import and export as Graphs.

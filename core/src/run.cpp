@@ -51,6 +51,7 @@ struct Piece {
 	size_t stage = 0;
 	std::map<std::string, Rows> vals;       /* by name: a hand-over ("#<step>") or a requested output */
 	sk_job *sub = nullptr;                  /* its run in the stage (a call of the stage's graph) */
+	std::shared_ptr<struct Batcher> owed_to;   /* its run was part of a coalesced run that is done: owed to the next stage until it gets there */
 	std::vector<DLManagedTensorVersioned *> views;   /* the bindings and destinations of that run (deleted after it) */
 	std::vector<std::string> names;         /* the run's outputs */
 	~Piece() { for (auto &e : vals) rct_release(e.second.b); }
@@ -96,6 +97,9 @@ struct sk_job {
 	std::vector<sk_job *> members;     /* a coalesced run: its calls */
 	size_t live = 0;                   /* a coalesced run: the calls that have not taken their results yet */
 	bool borrowed_chan = false;        /* the channel is its pipeline call's (the run of a piece): not closed here */
+	sk_job *call = nullptr;            /* the run of a piece: its pipeline call, and the piece */
+	sk::Piece *piece = nullptr;
+	bool passed_on = false;            /* a coalesced run that is done: its pieces are owed to their next stage (member_pump()) */
 	/* a pipeline call (dynamic batching): its rows go through the stages of the graph in pieces, joined at the exit */
 	std::shared_ptr<sk::Pipeline> pipe;
 	std::vector<std::unique_ptr<sk::Piece>> pieces;    /* on their way, or held by a stage */
@@ -615,14 +619,16 @@ static void member_fail(sk_job *m, const char *msg)
 static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 {
 	Batcher *b = bp.get();
-	if (b->busy || b->q.empty() || b->owed > 0) return;
+	if (b->busy || b->q.empty()) return;
 	std::vector<sk_job *> ms;
 	std::vector<int64_t> rows;
 	int64_t total = 0, tokens = 0;
+	bool full = false;
 	for (sk_job *c : b->q) {   /* first come, first served: the batch ends at the first call that does not fit */
-		if (!ms.empty() && (total + c->rows > b->max_rows || (b->max_tokens > 0 && tokens + c->tokens > b->max_tokens) || !compatible(g, ms[0], c))) break;
+		if (!ms.empty() && (total + c->rows > b->max_rows || (b->max_tokens > 0 && tokens + c->tokens > b->max_tokens) || !compatible(g, ms[0], c))) { full = true; break; }
 		ms.push_back(c); rows.push_back(c->rows); total += c->rows; tokens += c->tokens;
 	}
+	if (b->owed > 0 && !full && total < b->max_rows && !(b->max_tokens > 0 && tokens >= b->max_tokens)) return;   /* (owed calls are coming: a full pass need not wait for them) */
 	b->q.erase(b->q.begin(), b->q.begin() + (long)ms.size());
 	sk_graph *g2 = ms.size() == 1 ? g : composed(g, b, ms[0]->req, rows);   /* (one call: the graph itself) */
 	if (!g2) {
@@ -691,6 +697,19 @@ static void member_pump(sk_job *j)
 	if (job_done(j)) return;   /* (failed in launch) */
 	sk_job *p = j->parent;
 	if (!p || !job_done(p)) return;
+	if (!p->passed_on) {   /* its pieces go on to the next stage as one: owed to it until each gets there (else the first one there runs alone) */
+		p->passed_on = true;
+		for (sk_job *m : p->members) {
+			sk_job *c = m ? m->call : nullptr;
+			if (!c || !c->pipe || !m->piece || m->piece->stage + 1 >= c->pipe->st.size()) continue;
+			sk_graph *gn = c->pipe->st[m->piece->stage + 1].g;
+			std::shared_ptr<Batcher> bn;
+			{ std::lock_guard<std::recursive_mutex> gl(gn->mu); bn = gn->batcher; }
+			if (!bn) continue;
+			std::lock_guard<std::recursive_mutex> bl(bn->mu);
+			m->piece->owed_to = bn; bn->owed++;
+		}
+	}
 	if (!p->finished) { sk_job_state ps; sk_job_poll(p, &ps); clear_error(); }
 	if (p->state == SK_JOB_DONE) {
 		/* its results among the run's: one call, the graph's own outputs; several, per call its outputs (a slot pool once, among the first's) */
@@ -883,6 +902,7 @@ static sk_status piece_submit(sk_job *j, Piece *p, bool queue)
 	tl_call = j; tl_stage = (int)p->stage; tl_device = ps.device.empty() ? nullptr : ps.device.c_str(); tl_queue = queue;
 	sk_status st = sk_run(sg, binds.data(), binds.size(), &o, &p->sub);
 	tl_call = nullptr; tl_stage = 0; tl_device = nullptr; tl_queue = false;
+	if (st == SK_OK) p->sub->piece = p;
 	if (st == SK_OK && j->backend.empty()) j->backend = sk_job_backend(p->sub);
 	return st;
 }
@@ -938,6 +958,11 @@ static bool piece_arrive(sk_job *j, Piece *p)
 
 static void piece_done(Piece *p)
 {
+	if (p->owed_to) {
+		std::shared_ptr<Batcher> b = std::move(p->owed_to);
+		std::lock_guard<std::recursive_mutex> bl(b->mu);
+		if (--b->owed == 0) for (sk_job *q : b->q) chan_signal(q);
+	}
 	if (p->sub) { sk_job_release(p->sub); p->sub = nullptr; }
 	for (DLManagedTensorVersioned *v : p->views) v->deleter(v);
 	p->views.clear();
@@ -1014,6 +1039,7 @@ static void pipe_fail(sk_job *j, sk_status st, const char *msg, const char *deta
 	for (auto &p : j->pieces) piece_done(p.get());
 	set_failed(j, st != SK_OK ? st : SK_E_BACKEND, m.c_str(), detail ? d.c_str() : nullptr);
 	j->finished = true;
+	if (j->owes) owe_paid(j);
 	j->done.store(1, std::memory_order_release);
 	if (j->rfd >= 0) chan_signal(j);
 }
@@ -1065,6 +1091,15 @@ static void pipe_pump(sk_job *j)
 			}
 			piece_done(p);
 			p->stage++;
+			if (p->stage == 1 && S > 1 && !j->owes && j->arrived[0] == j->rows && std::all_of(j->pieces.begin(), j->pieces.end(), [](const std::unique_ptr<Piece> &q) { return q->stage > 0; })) {
+				/* the call is through the first stage: owed to it until its caller takes the results. The caller comes back with its next call, and
+				 * the first stage waits for the calls on their way (unless it has a full pass): they run as one, rather than in groups that chase each
+				 * other through the stages and never join again (Batcher::owed, across the pipeline) */
+				sk_graph *g0 = j->pipe->st[0].g;
+				std::shared_ptr<Batcher> b0;
+				{ std::lock_guard<std::recursive_mutex> gl(g0->mu); b0 = g0->batcher; }
+				if (b0) { std::lock_guard<std::recursive_mutex> bl(b0->mu); j->bat = b0; j->owes = true; b0->owed++; }
+			}
 			for (auto it = p->vals.begin(); it != p->vals.end();) {   /* hand-overs that no later stage reads */
 				auto lr = it->first[0] == '#' ? j->pipe->last_reader.find(it->first) : j->pipe->last_reader.end();
 				if (it->first[0] == '#' && (lr == j->pipe->last_reader.end() || lr->second < p->stage)) { rct_release(it->second.b); it = p->vals.erase(it); }
@@ -1077,6 +1112,7 @@ static void pipe_pump(sk_job *j)
 	if (!pipe_assemble(j)) { pipe_fail(j, last_status() != SK_OK ? last_status() : SK_E_BACKEND, last_error()->message, last_error()->detail); return; }
 	j->state = SK_JOB_DONE;
 	j->finished = true;
+	if (j->owes) owe_paid(j);   /* (its caller polls: it has the results) */
 	j->done.store(1, std::memory_order_release);
 	if (j->rfd >= 0) chan_signal(j);
 }
@@ -1160,6 +1196,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 		if (batching_on(g, req, into, &mr, &mt, &off, 0, nullptr)) return pipe_start(g, inputs, ninputs, req, into, min_ns, out);
 	}
 	j = new sk_job;
+	j->call = tl_call;
 	if (tl_bat) {   /* a coalesced run (launch()): it holds the device, its calls take their results from it */
 		j->bat = *tl_bat;
 		j->members = *tl_members;
@@ -1219,6 +1256,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 					}
 					register_job(g->ctx, j);
 					hold->q.push_back(j);
+					if (!hold->busy) chan_signal(j);   /* (the device is free: its caller's poll runs the batch, when it is full or nothing is owed) */
 					*out = j;
 					return SK_OK;
 				}
@@ -1368,6 +1406,7 @@ SK_API void sk_job_release(sk_job *job)
 	if (job->pipe) {   /* its pieces' runs (each released as a run is: an unfinished one cancelled or waited for) */
 		for (auto &p : job->pieces) piece_done(p.get());
 		job->pieces.clear();
+		if (job->owes) owe_paid(job);
 		job_free(job);
 		return;
 	}

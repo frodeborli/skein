@@ -38,18 +38,18 @@ try { $g->compute($in, context: new Context()); } catch (Error $e) { echo get_cl
 try { $g->computeInto(['y' => $in['x']], $in, new Context()); } catch (Error $e) { echo get_class($e), "\n"; }
 ?>
 --EXPECT--
-{"priority":"fastest","matmul_precision":"medium","deterministic":false,"fused_kernels":true,"batching":"dynamic","max_batch":8,"max_batch_tokens":0,"stages":[]}
-{"priority":"fastest","matmul_precision":"medium","deterministic":false,"fused_kernels":true,"batching":"dynamic","max_batch":4,"max_batch_tokens":512,"stages":{"1":{"max_batch":2},"ggml-cuda:0":{"max_batch_tokens":64}}}
-{"priority":"fastest","matmul_precision":"medium","deterministic":false,"fused_kernels":true,"batching":"dynamic","max_batch":4,"max_batch_tokens":0,"stages":{"ggml-cuda:0":{"max_batch_tokens":64}}}
+{"priority":"fastest","matmul_precision":"medium","deterministic":false,"fused_kernels":true,"numerics":null,"batching":"dynamic","max_batch":8,"max_batch_tokens":0,"stages":[]}
+{"priority":"fastest","matmul_precision":"medium","deterministic":false,"fused_kernels":true,"numerics":null,"batching":"dynamic","max_batch":4,"max_batch_tokens":512,"stages":{"1":{"max_batch":2},"ggml-cuda:0":{"max_batch_tokens":64}}}
+{"priority":"fastest","matmul_precision":"medium","deterministic":false,"fused_kernels":true,"numerics":null,"batching":"dynamic","max_batch":4,"max_batch_tokens":0,"stages":{"ggml-cuda:0":{"max_batch_tokens":64}}}
 ValueError: max_batch is a number of rows (0: the default), not '-1'
-ValueError: sk_graph_config(): no setting 'quick' (batching, max_batch, max_batch_tokens, priority, matmul_precision, deterministic, fused_kernels, stage.<stage>.<key>)
+ValueError: sk_graph_config(): no setting 'quick' (batching, max_batch, max_batch_tokens, priority, matmul_precision, deterministic, fused_kernels, numerics, stage.<stage>.<key>)
 ValueError: batching is 'dynamic' or 'off', not 'sometimes'
-ValueError: sk_graph_config(): a stage has max_batch and max_batch_tokens of its own, not 'priority'
+ValueError: sk_graph_config(): a stage has max_batch, max_batch_tokens and numerics of its own, not 'priority'
 ValueError: config(): require_kernels is a setting of a graph's backend (withBackend(), withContext()), not a shared one
 TypeError: config(): 'max_batch' is array, not a setting's value (int, bool, string or null)
-{"priority":"fastest","matmul_precision":"medium","deterministic":false,"fused_kernels":true,"batching":"dynamic","max_batch":4,"max_batch_tokens":0,"stages":{"ggml-cuda:0":{"max_batch_tokens":64}}}
+{"priority":"fastest","matmul_precision":"medium","deterministic":false,"fused_kernels":true,"numerics":null,"batching":"dynamic","max_batch":4,"max_batch_tokens":0,"stages":{"ggml-cuda:0":{"max_batch_tokens":64}}}
 [["highest",1]]
-{"priority":"accurate","matmul_precision":"highest","deterministic":true,"fused_kernels":false,"batching":"off","max_batch":3,"max_batch_tokens":0,"stages":{"ggml-cuda:0":{"max_batch_tokens":64}}}
+{"priority":"accurate","matmul_precision":"highest","deterministic":true,"fused_kernels":false,"numerics":null,"batching":"off","max_batch":3,"max_batch_tokens":0,"stages":{"ggml-cuda:0":{"max_batch_tokens":64}}}
 config(): a Context's backend, options, devices, placement and waiter say where and how a graph runs, not its shared settings (Graph::withContext())
 3 6
 pinned

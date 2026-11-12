@@ -61,6 +61,7 @@ struct Bound {
 	std::shared_ptr<Compiled> compiled;
 	std::string policy_key;                   /* the resolved policy `compiled` (and spec) were made for: another (a changed default context) makes new ones */
 	bool has_named = false;                    /* named operations or decomposable external nodes */
+	bool has_q8_1 = false;                     /* activation quantisations: a cast to Q8_1 read back by casts (the policy's numerics may remove them) */
 	std::atomic<uint64_t> avg_ns{0};
 	std::atomic<uint32_t> nruns{0};
 	std::map<std::string, std::unique_ptr<Bound>> expanded;   /* per backend: the steps it does not claim decomposed ("*": all of them) */
@@ -92,6 +93,12 @@ Bound *bound_expand(sk_context *ctx, Bound *b, const std::set<const sk_expr *> &
  * in the trees of roots; results get new references. known_inputs: the input names that bindings may name (NULL: the inputs of the trees). */
 bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const std::vector<sk_expr *> &roots, std::vector<sk_expr *> &results, const std::vector<std::string> *known_inputs,
 	const std::set<const sk_expr *> *expand, const std::map<const sk_expr *, sk_expr *> *replace = nullptr);   /* replace: nodes by other ones (borrowed) */
+/* the nodes of b that read an activation quantisation back (a cast of a cast to Q8_1): what substitute() with them in `expand` removes (each one
+ * becomes the quantised value's source, cast to its dtype) */
+std::set<const sk_expr *> q8_1_readbacks(const Bound *b);
+/* whether a program under numerics `num` (SK_NUMERICS_*) and priority `prio` keeps its activation quantisations on backend be's device (empty: the
+ * backend's first) */
+bool keeps_q8_1(int32_t num, int32_t prio, BackendRec *be, const std::string &device);
 /* does the backend claim step i of p (a named operation or an external node)? why: the reason when not */
 bool backend_claims(BackendRec *be, const sk_program *p, uint32_t i, char *why, size_t whylen);
 /* what the decomposition of the node x (a named operation or a decomposable external node) costs for operands of the types `in`, down to primitives:
@@ -170,6 +177,7 @@ struct sk_graph {
 	std::shared_ptr<sk::Pipeline> pipeline;    /* run.cpp: the stages its batched calls go through (made at the first) */
 	bool batch_member = false;                 /* a graph that runs coalesced calls (it is not batched again) */
 	std::shared_ptr<sk::GraphConfig> config = std::make_shared<sk::GraphConfig>();   /* sk_graph_config(): shared with the graphs it runs internally */
+	int stage = -1;                            /* a pipeline stage's graph: its index (its configured stage settings are its policy's: graph_options()) */
 	void views();
 };
 

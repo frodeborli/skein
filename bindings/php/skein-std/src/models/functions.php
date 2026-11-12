@@ -39,7 +39,7 @@ function copy_into(\Buffers\Tensor $dst, \Buffers\Tensor $src): void
  *
  * @param DType $dtype the compute dtype: weights of other dtypes are cast (and the cast folded away by the backend where it can). A GGUF model keeps its key/value caches in
  *        Float16 whatever the compute dtype (llama.cpp's definition: Float32 activations, the default, and Float16 caches)
- * @param string $numerics a GGUF model's products: "auto" (the default: by the context's priority and the device, CausalLM::resolvedNumerics()),
+ * @param string $numerics a GGUF model's products: "auto" (the default: per device: llama.cpp's under the priority 'fastest' where the device has integer products of quantised activations, else exact),
  *        "exact" (the activation as it is) or "llama.cpp" (quantised to Q8_1 as llama.cpp's integer products do: CausalLM::__construct). Safetensors
  *        models: "exact" ("auto" is exact there)
  * @param ?Weights $weights a model directory's weights read through another Weights (Skein\train\Parameters: the parameters as inputs, for training)

@@ -82,7 +82,9 @@ abstract class CausalLM
     }
 
     /**
-     * @param string $numerics "auto": chosen by the context's priority (resolvedNumerics()); "exact": a product with a block-quantised weight multiplies the dequantised weight by the activation as it is; "llama.cpp":
+     * @param string $numerics "auto": per device, under the priority 'fastest' llama.cpp's where the device has integer products of quantised
+     *        activations (ggml-cuda, ggml-cpu), exact elsewhere and under the other priorities (resolved per device by libskein: the graph's setting
+     *        'numerics', each pipeline stage its own); "exact": a product with a block-quantised weight multiplies the dequantised weight by the activation as it is; "llama.cpp":
      *        the activation is quantised to Q8_1 first (Skein\quantize()) where llama.cpp's integer products do that and their arithmetic is the product of
      *        the two dequantised operands: weights in Q8_0, Q4_K, Q5_K and Q6_K (ggml-cuda's MMVQ for every batch; its MMQ, for more than 8 rows, sums
      *        the activation's unquantised values for the minimums of Q4_K and Q5_K: a backend runs those as the definition says, not as MMQ). Q4_0, Q4_1,
@@ -99,7 +101,7 @@ abstract class CausalLM
         $this->settings = new Settings();
     }
 
-    /** "exact", "llama.cpp", or "auto": chosen by the context's priority for the device (resolvedNumerics(); a Generator resolves it for its device) */
+    /** "exact", "llama.cpp", or "auto" (the model's graphs carry the activation quantisations and the setting 'numerics' resolves them per device) */
     public protected(set) string $numerics;
 
     /** the shared settings (config()); copies of the model share them */
@@ -180,24 +182,14 @@ abstract class CausalLM
     }
 
     /**
-     * The numerics "auto" means on a device: under the priority 'fastest' what is faster there, llama.cpp's numerics on ggml-cuda and ggml-cpu (their
-     * integer products take the quantised activation) and exact elsewhere (ggml-vulkan and ggml-metal multiply float activations; onnxruntime, XLA and
-     * the reference would only quantise as extra work; an unknown device: exact); under 'balanced' and 'accurate' the exact definition. $priority
-     * null: the default Context's (default 'fastest').
+     * a graph of this model with what describes it as metadata (Graph::stats(), placement()): the model type, the dtype, the numerics; and its setting
+     * 'numerics' (libskein resolves "auto" per device: Graph::config()['stages'] once it has run)
      */
-    public function resolvedNumerics(?string $device = null, ?string $priority = null): string
-    {
-        if ($this->numerics !== 'auto') return $this->numerics;
-        $priority ??= \Skein\Context::default()->toArray()['priority'] ?? 'fastest';
-        if ($priority !== 'fastest' || !$this->weights instanceof \Skein\gguf\Weights || $device === null) return 'exact';
-        return str_starts_with($device, 'ggml-cuda') || str_starts_with($device, 'ggml-cpu') ? 'llama.cpp' : 'exact';
-    }
-
-    /** a graph of this model with what describes it as metadata (Graph::stats(), placement()): the model type, the dtype, the resolved numerics */
     protected function describe(Graph $g): Graph
     {
-        return $g->withMetadata(['model_type' => (string)($this->config['model_type'] ?? static::class), 'dtype' => $this->dtype->name,
-            'numerics' => $this->numerics === 'auto' ? $this->resolvedNumerics() : $this->numerics]);
+        $d = $g->withMetadata(['model_type' => (string)($this->config['model_type'] ?? static::class), 'dtype' => $this->dtype->name, 'numerics' => $this->numerics]);
+        $d->config(['numerics' => $this->numerics]);
+        return $d;
     }
 
     /** this model with its numerics set (a copy: the weights are shared) */
@@ -213,7 +205,7 @@ abstract class CausalLM
     /** the activation x of a product with the weight $name as the model's numerics have it (see the constructor) */
     protected function act(Tensor|Expression $x, string $name): Tensor|Expression
     {
-        if (($this->numerics === 'auto' ? $this->resolvedNumerics() : $this->numerics) !== 'llama.cpp' || !in_array($this->weights->quantFormat($this->real($name)), ['q8_0', 'q4_k', 'q5_k', 'q6_k'], true) || !is_object($x)) return $x;
+        if ($this->numerics === 'exact' || !in_array($this->weights->quantFormat($this->real($name)), ['q8_0', 'q4_k', 'q5_k', 'q6_k'], true) || !is_object($x)) return $x;
         $this->quantised ??= new \WeakMap();   // (one quantisation of an activation that several products read: q, k and v; gate and up)
         return $this->quantised[$x] ??= cast(\Skein\quantize($this->dtype === DType::Float32 ? $x : cast($x, DType::Float32)), $this->dtype);
     }

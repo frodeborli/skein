@@ -60,8 +60,7 @@ final class Generator
     private int $seen = -1;
     private array $applied = [];
     private array $defaults = [];
-    /** the device the model's numerics "auto" resolve for, and the numerics the step graph was made with */
-    private ?string $numericsDevice = null;
+    /** the numerics the step graph was made with (exact: without activation quantisations; otherwise with them, the graph's setting resolving them per device) */
     private string $builtNumerics = '';
     /** makes the step graph of a model (for numerics changed by config()) */
     private ?\Closure $build = null;
@@ -81,13 +80,13 @@ final class Generator
     {
         if ($this->source->settingsVersion() === $this->seen) return;
         $this->seen = $this->source->settingsVersion();
-        $num = $this->source->numerics === 'auto' ? $this->source->resolvedNumerics($this->numericsDevice, $this->source->setting('priority')) : $this->source->numerics;
-        if ($num !== $this->builtNumerics && $this->build !== null) {   // other numerics: another step graph (the states stay)
+        $num = $this->source->numerics;
+        if (($num === 'exact') !== ($this->builtNumerics === 'exact') && $this->build !== null) {   // to or from exact: another step graph (the states stay)
             $this->model = $this->source->withNumerics($num);
             $this->graph = $this->made($this->build);
             $this->seen = $this->source->settingsVersion();
         }
-        $want = array_replace_recursive($this->defaults, $this->source->graphSettings());
+        $want = array_replace_recursive($this->defaults, $this->source->graphSettings(), ['numerics' => $num]);
         $set = $want;
         foreach ($this->applied as $k => $v) {   // what is no longer set is unset
             if ($k === 'stages') {
@@ -103,8 +102,8 @@ final class Generator
 
     /**
      * The model's settings (CausalLM::config(): batching, max_batch, priority, matmul precision, slots, numerics ...) are the generator's: whoever holds
-     * the model configures it, and a change applies from the next batch. A GGUF model's numerics "auto" resolve with its priority for this generator's
-     * device (CausalLM::resolvedNumerics()).
+     * the model configures it, and a change applies from the next batch. A GGUF model's numerics "auto" resolve per device, each pipeline stage for
+     * its own (config()['stages']).
      */
     public function __construct(CausalLM $model, public readonly int $maxLen = 2048, array $options = [])
     {
@@ -113,15 +112,6 @@ final class Generator
         }
         $this->source = $model;
         $backend = $options['backend'] ?? (isset(\Skein\backends()['onnxruntime']) ? 'onnxruntime' : 'reference');
-        $this->numericsDevice = $backend === 'ggml' ? ($options['device'] ?? (\Skein\backends()['ggml'][0] ?? null)) : $backend;
-        if (isset($options['devices'])) {   // a pipeline: llama.cpp's numerics when every stage's device has them (ggml-cuda, ggml-cpu)
-            $ds = array_map(fn($k, $v) => preg_replace('/^ggml:/', '', is_string($k) ? $k : $v), array_keys($options['devices']), $options['devices']);
-            $mixed = array_filter($ds, fn($d) => $model->resolvedNumerics($d, 'fastest') !== 'llama.cpp');
-            $this->numericsDevice = $mixed ? reset($mixed) : reset($ds);
-        }
-        if ($model->numerics === 'auto') {
-            $model = $model->withNumerics($model->resolvedNumerics($this->numericsDevice, $model->setting('priority')));
-        }
         $this->model = $model;
         $this->embedInGraph = $options['embedInGraph'] ?? true;
         $this->graphMode = (bool)($options['cuda_graph'] ?? false);
@@ -342,6 +332,17 @@ final class Generator
         return $this->graph->stats();
     }
 
+    /**
+     * The settings this generator runs under, resolved: the model's (CausalLM::config()) as its step graph has them, with each pipeline stage's own
+     * under 'stages' once the first batch has run (its max_batch, max_batch_tokens and numerics resolved for its device). $model->config() takes
+     * them back to pin them.
+     */
+    public function config(): array
+    {
+        $this->sync();
+        return $this->graph->config() + ['slots' => $this->source->setting('slots'), 'numerics' => $this->source->numerics];
+    }
+
     /** the bytes of one slot's states (every pool's row) */
     private function slotBytes(): int
     {
@@ -384,9 +385,10 @@ final class Generator
             // one token (libskein plans a pipeline so), and so are they here: the plan says where each pool lives
             $plan = $this->model->decoder($this->maxLen, $this->embedInGraph, $this->sampleK, 1)->withBackend($backend, $opts)->placement($this->slotPlanInputs(1));
             $avail = [];
-            foreach ($plan['stages'] as $i => $st) {
+            foreach ($plan['stages'] as $st) {
+                if (!empty($st['host_in_place'])) continue;   // (a gather on the host: part of the pipeline stage after it)
                 $room = (int)($st['available'] * 0.9) - (int)$st['weights'];
-                $avail[$i] = [$room, max(1, (int)$st['state'])];
+                $avail[] = [$room, max(1, (int)$st['state'])];
             }
             if ($setting === 'auto') {
                 $setting = 64;

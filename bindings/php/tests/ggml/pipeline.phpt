@@ -1,5 +1,5 @@
 --TEST--
-ggml: pipelines (a placement over several devices, each stage a graph with its own coalescing queue and limits): results equal the graph on one device at B=1, B=2 and for many rows, whatever the per-stage limits (config stages: by index or by device); a call larger than a stage's limit runs there in passes, handed on pass by pass; a call that fits a stage's limit is held there until its rows have arrived and runs as one pass (ggml/pipeline3.phpt: three stages); concurrent calls interleave in a stage and each gets its own rows in its order; first come, first served; placement() of a graph with a symbolic batch reads the sizes of the inputs given (tensors)
+ggml: pipelines (a placement over several devices, each stage a graph with its own coalescing queue and limits): results equal the graph on one device at B=1, B=2 and for many rows, whatever the per-stage limits (config stages: by index or by device; config() gives each stage's resolved limits by index); a call larger than a stage's limit runs there in passes, handed on pass by pass; a call that fits a stage's limit is held there until its rows have arrived and runs as one pass (ggml/pipeline3.phpt: three stages); concurrent calls interleave in a stage and each gets its own rows in its order; first come, first served; placement() of a graph with a symbolic batch reads the sizes of the inputs given (tensors)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || count(Skein\backends()['ggml'] ?? []) < 2) die('skip needs the ggml plugin with two devices'); ?>
 --FILE--
@@ -126,7 +126,7 @@ B=16 same
 == 16 rows through limits 2 then 32: 8 passes, handed on pass by pass, one pass of 16 at the second stage
 same (passes/rows per stage: 8/16 1/16)
 == unequal limits 2 and 4 (by device): B=1, B=2, and six concurrent calls
-{"D0":{"max_batch":2},"D1":{"max_batch":4}}
+{"0":{"max_batch":2,"max_batch_tokens":0},"1":{"max_batch":4,"max_batch_tokens":0},"D0":{"max_batch":2},"D1":{"max_batch":4}}
 B=1 same
 B=2 same
 six calls: 6 of 6 the same

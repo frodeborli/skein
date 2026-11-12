@@ -115,6 +115,27 @@ ggml_backend_t backend_of(int d)
 	return devs[d].be;
 }
 
+/* the bytes of a weight made on the host: not zeroed first (gigabytes; every byte is written) */
+template <class T> struct NoInit : std::allocator<T> {
+	template <class U> struct rebind { using other = NoInit<U>; };
+	template <class U, class... A> void construct(U *p, A &&...a) { if constexpr (sizeof...(A) == 0) ::new ((void *)p) U; else ::new ((void *)p) U(std::forward<A>(a)...); }
+};
+using HostBytes = std::vector<uint8_t, NoInit<uint8_t>>;
+
+/* f(lo, hi) over [0, n) in parts of whole multiples of `grain`, on up to 16 threads: the weights a plan makes on the host when it is compiled
+ * (dequantised, widened, repacked). One thread converted a stage of the 27B for 11 s */
+template <class F> void par_for(int64_t n, int64_t grain, F f)
+{
+	int64_t units = grain > 0 ? n / grain : 0, T = std::min<int64_t>({ 16, (int64_t)std::max(1u, std::thread::hardware_concurrency()), units });
+	if (T <= 1 || n < (1 << 20)) { f(0, n); return; }
+	std::vector<std::thread> ts;
+	for (int64_t k = 0; k < T; k++) {
+		int64_t lo = units * k / T * grain, hi = k == T - 1 ? n : units * (k + 1) / T * grain;
+		try { ts.emplace_back([=] { f(lo, hi); }); } catch (...) { f(lo, hi); }
+	}
+	for (std::thread &t : ts) t.join();
+}
+
 /* the same on the host: m matrices of d x d Float32 */
 void heads_transpose_host(float *x, int64_t d, int64_t m)
 {
@@ -356,7 +377,7 @@ struct Plan {
 	std::vector<SlotDep> slot_deps;
 	std::vector<std::pair<int32_t, int64_t>> slot_checks;   /* take(pool, slots) as one get_rows: the slots step, the pool's rows (checked before each run) */
 	std::vector<SlotReset> slot_resets;
-	std::vector<std::pair<int32_t, std::vector<uint8_t>>> wdata;   /* weights made on the host at translation, uploaded after allocation */
+	std::vector<std::pair<int32_t, HostBytes>> wdata;   /* weights made on the host at translation, uploaded after allocation */
 	std::vector<std::pair<int32_t, ggml_tensor *>> wparams;        /* params uploaded as they are */
 	std::map<ggml_tensor *, std::string> wkey;   /* weights that other plans may have made already: what they are made of (a captured tensor, how) */
 	std::vector<std::shared_ptr<struct WBuf>> held;   /* the weight memory of the plans whose weights this one uses, and its own */
@@ -437,11 +458,13 @@ struct Tr {
 			int64_t n = ggml_nelements(t), ne[4] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
 			char key[48]; snprintf(key, sizeof key, "f32:%p", (const void *)b);
 			bool made = have_weight(GGML_TYPE_F32, ne, key);
-			std::vector<uint8_t> f(check || made ? 0 : (size_t)n * 4);
-			for (int64_t q = 0; q < n && !check && !made; q++) {
-				float x = t->type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(((const ggml_fp16_t *)b)[q]) : ggml_bf16_to_fp32(((const ggml_bf16_t *)b)[q]);
-				memcpy(f.data() + 4 * q, &x, 4);
-			}
+			HostBytes f(check || made ? 0 : (size_t)n * 4);
+			if (!check && !made) par_for(n, 1, [&](int64_t lo, int64_t hi) {
+				for (int64_t q = lo; q < hi; q++) {
+					float x = t->type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(((const ggml_fp16_t *)b)[q]) : ggml_bf16_to_fp32(((const ggml_bf16_t *)b)[q]);
+					memcpy(f.data() + 4 * q, &x, 4);
+				}
+			});
 			return c = host_weight(GGML_TYPE_F32, ne, std::move(f), key);
 		}
 		if (ggml_is_quantized(t->type) && ggml_is_contiguous(t)) {   /* a quantised activation (Q8_1 as Q8_0) dequantised by get_rows of every row: ggml-cuda's
@@ -555,7 +578,7 @@ struct Tr {
 		return h != nullptr;
 	}
 
-	ggml_tensor *host_weight(ggml_type type, const int64_t ne[4], std::vector<uint8_t> &&bytes, const std::string &key = "")
+	ggml_tensor *host_weight(ggml_type type, const int64_t ne[4], HostBytes &&bytes, const std::string &key = "")
 	{
 		ggml_tensor *t = ggml_new_tensor_4d(w, type, ne[0], ne[1], ne[2], ne[3]);
 		if (!key.empty() && !check) pl->wkey[t] = std::to_string(pl->dev) + "|" + key + "|" + std::to_string((int)type) + "|" + std::to_string(ggml_nelements(t));
@@ -812,7 +835,7 @@ bool Tr::step(uint32_t i)
 			const uint8_t *b = param_bytes(p, (int32_t)i);
 			if (!b && !check) return no("an Int64 weight that is not in host memory");
 			int64_t n = ne[0] * ne[1] * ne[2] * ne[3];
-			std::vector<uint8_t> c(check ? 0 : (size_t)n * 4);
+			HostBytes c(check ? 0 : (size_t)n * 4);
 			for (int64_t q = 0; q < n && !check; q++) { int64_t x; memcpy(&x, b + 8 * q, 8); int32_t y = (int32_t)x; memcpy(c.data() + 4 * q, &y, 4); }
 			char key[48]; snprintf(key, sizeof key, "i32:%p", (const void *)b);
 			v[i] = { host_weight(GGML_TYPE_I32, ne, std::move(c), key), SK_INT32 };
@@ -1129,13 +1152,14 @@ bool Tr::step(uint32_t i)
 					bool half = src.dtype == SK_FLOAT16;
 					char key[48]; snprintf(key, sizeof key, "dq:%p", (const void *)qb);
 					bool made = have_weight(half ? GGML_TYPE_F16 : GGML_TYPE_F32, wne, key);
-					std::vector<uint8_t> dense(check || made ? 0 : (size_t)n * (half ? 2 : 4));
-					if (!check && !made) {
-						std::vector<float> f((size_t)n);
-						ggml_get_type_traits(wt->type)->to_float(qb, f.data(), n);
-						if (half) ggml_fp32_to_fp16_row(f.data(), (ggml_fp16_t *)dense.data(), n);
-						else memcpy(dense.data(), f.data(), (size_t)n * 4);
-					}
+					HostBytes dense(check || made ? 0 : (size_t)n * (half ? 2 : 4));
+					if (!check && !made) par_for(n, wt->ne[0], [&](int64_t lo, int64_t hi) {   /* (by rows: whole blocks) */
+						const uint8_t *src = qb + (size_t)(lo / ggml_blck_size(wt->type)) * ggml_type_size(wt->type);
+						if (!half) { ggml_get_type_traits(wt->type)->to_float(src, (float *)dense.data() + lo, hi - lo); return; }
+						std::vector<float> f((size_t)(hi - lo));
+						ggml_get_type_traits(wt->type)->to_float(src, f.data(), hi - lo);
+						ggml_fp32_to_fp16_row(f.data(), (ggml_fp16_t *)dense.data() + lo, hi - lo);
+					});
 					wt = host_weight(half ? GGML_TYPE_F16 : GGML_TYPE_F32, wne, std::move(dense), key);
 				}
 			} else if (wt->type != GGML_TYPE_F16 && wt->type != GGML_TYPE_F32 && wt->type != GGML_TYPE_BF16) return no("a weight of type %s", ggml_type_name(wt->type));
@@ -1510,7 +1534,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				const uint8_t *wb = param_bytes(p, s.operands[1]);
 				if (wb && st(1).dtype == SK_FLOAT32 && hd == SK_FLOAT32) {
 					int64_t n = st(1).dims[st(1).ndim - 1], ne[4] = { n, 1, 1, 1 };
-					std::vector<uint8_t> b((size_t)n * 4);
+					HostBytes b((size_t)n * 4);
 					for (int64_t k = 0; k < n; k++) { float f; memcpy(&f, wb + 4 * k, 4); f = f + 1.0f; memcpy(b.data() + 4 * k, &f, 4); }
 					char key[48]; snprintf(key, sizeof key, "w+1:%p", (const void *)wb);
 					wv = host_weight(GGML_TYPE_F32, ne, std::move(b), key);
@@ -1981,8 +2005,8 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		if (!check && (!qb || !sb || (s.noperands > 3 && !zb))) return no("matmul_nbits: the weights are not in host memory");
 		if (st(2).dtype != SK_FLOAT16 && st(2).dtype != SK_FLOAT32) return no("matmul_nbits: scales of dtype %d", st(2).dtype);
 		if (!float_qmm || st(2).dtype != SK_FLOAT16) {   /* (q - z) s in Float32 (the decomposition's weight, exactly) as a dense Float32 weight: ggml-cuda and ggml-cpu quantise the activation of a Q4_0 product, and Q4_0's scale is Float16 */
-			std::vector<uint8_t> wf(check ? 0 : (size_t)N * K * 4);
-			for (int64_t n = 0; n < N && !check; n++) for (int64_t kk = 0; kk < K; kk++) {
+			HostBytes wf(check ? 0 : (size_t)N * K * 4);
+			if (!check) par_for(N * K, K, [&](int64_t lo, int64_t hi) { for (int64_t n = lo / K; n < hi / K; n++) for (int64_t kk = 0; kk < K; kk++) {
 				int64_t e = n * K + kk, idx = n * nb + kk / 32;
 				int q = (qb[e / 2] >> (4 * (e & 1))) & 15, z = zb ? (zb[idx / 2] >> (4 * (idx & 1))) & 15 : 8;
 				float sc;
@@ -1990,7 +2014,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				else { uint16_t h; memcpy(&h, sb + idx * 2, 2); uint32_t sign = (h >> 15) & 1, ex = (h >> 10) & 31, m = h & 1023; double v2 = ex == 0 ? std::ldexp((double)m, -24) : ex == 31 ? (m ? NAN : INFINITY) : std::ldexp((double)(m | 1024), (int)ex - 25); sc = (float)(sign ? -v2 : v2); }
 				float w = (float)(q - z) * sc;
 				memcpy(wf.data() + e * 4, &w, 4);
-			}
+			} });
 			int64_t wne[4] = { K, N, 1, 1 }, ne[4];
 			ggml_tensor *xa = f32(cont(O(0).t));
 			char key[96]; snprintf(key, sizeof key, "nbd:%p:%p:%p", (const void *)qb, (const void *)sb, (const void *)zb);
@@ -2007,8 +2031,8 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		int64_t wne[4] = { K, N, 1, 1 };
 		char wkey_[96]; snprintf(wkey_, sizeof wkey_, "nb:%p:%p:%p", (const void *)qb, (const void *)sb, (const void *)zb);
 		bool made = have_weight(q5 ? GGML_TYPE_Q5_0 : GGML_TYPE_Q4_0, wne, wkey_);
-		std::vector<uint8_t> wbytes(check || made ? 0 : (size_t)N * nb * bb);
-		for (int64_t n = 0; n < N && !check && !made; n++) for (int64_t b = 0; b < nb; b++) {
+		HostBytes wbytes(check || made ? 0 : (size_t)N * nb * bb);
+		if (!check && !made) par_for(N * nb * 32, nb * 32, [&](int64_t lo, int64_t hi) { for (int64_t n = lo / (nb * 32); n < hi / (nb * 32); n++) for (int64_t b = 0; b < nb; b++) {
 			int64_t idx = n * nb + b;
 			uint8_t *blk = wbytes.data() + (size_t)idx * bb;
 			memcpy(blk, sb + idx * 2, 2);   /* d = s (Float16) */
@@ -2022,7 +2046,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				memcpy(blk + 2, &qh, 4);
 				for (int j = 0; j < 16; j++) blk[6 + j] = (uint8_t)((e[j] & 15) | (e[j + 16] & 15) << 4);   /* element j low, j + 16 high */
 			} else for (int j = 0; j < 16; j++) blk[2 + j] = (uint8_t)(e[j] | e[j + 16] << 4);
-		}
+		} });
 		ggml_tensor *wq = host_weight(q5 ? GGML_TYPE_Q5_0 : GGML_TYPE_Q4_0, wne, std::move(wbytes), wkey_);
 		ggml_tensor *xa = cont(O(0).t);   /* a Float16 activation as it is (the product dequantises to Float32 and accumulates in Float32) */
 		if ((xa->type != GGML_TYPE_F16 && xa->type != GGML_TYPE_F32) || metal) xa = f32(xa);
@@ -2375,7 +2399,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 				if (!same_memory(dg->t, gt ? gt->t : nullptr)) {   /* the input's contents into it */
 					if (gt && gt->dev == pl->dev) ggml_backend_tensor_copy(gt->t, dg->t);
 					else if (t->dl_tensor.device.device_type == kDLCPU && contiguous(t->dl_tensor)) ggml_backend_tensor_set(dg->t, (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset, 0, ggml_nbytes(dg->t));
-					else return fail(SK_E_UNSUPPORTED, "ggml: a cache from another device");
+					else return fail(SK_E_UNSUPPORTED, "ggml: a cache from another device (input %d, device %d, here %d)", (int)is.index, gt ? gt->dev : -1, pl->dev);
 				}
 				restore.push_back({ leaf, { leaf->data, leaf->buffer } });
 				leaf->data = dg->t->data; leaf->buffer = dg->buf;
@@ -2749,7 +2773,9 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	if (pl->threads <= 0) pl->threads = (int)std::max(1u, std::thread::hardware_concurrency() / 2);   /* (the cores, where each runs two hardware threads: products of a step are bound by memory, not by threads) */
 	pl->be = backend_of(pl->dev);
 	pl->p = p;
+	auto t0 = std::chrono::steady_clock::now();
 	if (!translate(pl.get(), p, false, why, sizeof why)) return fail(SK_E_UNSUPPORTED, "ggml: %s", why);
+	auto t1 = std::chrono::steady_clock::now();
 	/* the backend's own reordering (what ggml_backend_sched does before every compute): it puts independent nodes together, so ggml-vulkan needs
 	 * fewer barriers (Llama 3.2 1B: 321 -> 354 tok/s), and keeps the fusions it knows next to each other. Not public API: ggml-backend-impl.h of the
 	 * pinned ggml tree; a tree without the member is a compile error here, not a silent loss. The translation also expands some nodes in the order
@@ -2802,8 +2828,9 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		const char *nm = ggml_get_name(t);
 		if (nm[0] != 'w') continue;
 		size_t k = (size_t)atoi(nm + 1);
-		if (k < pl->wdata.size()) { if (!shared.count(t)) ggml_backend_tensor_set(t, pl->wdata[k].second.data(), 0, ggml_nbytes(t)); std::vector<uint8_t>().swap(pl->wdata[k].second); }
+		if (k < pl->wdata.size()) { if (!shared.count(t)) ggml_backend_tensor_set(t, pl->wdata[k].second.data(), 0, ggml_nbytes(t)); HostBytes().swap(pl->wdata[k].second); }
 	}
+	if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] ggml: translation (the host-made weights included) %.2f s, weights to the device %.2f s\n", std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count());
 	pl->ibuf = ggml_backend_alloc_ctx_tensors(pl->ictx, pl->be);
 	for (ggml_tensor *t = ggml_get_first_tensor(pl->lctx); t; t = ggml_get_next_tensor(pl->lctx, t)) t->data = lazy_mark;   /* (the graph's memory does not hold them) */
 	std::weak_ptr<SharedAlloc> &wa = shared_allocs[pl->dev];
@@ -3061,22 +3088,39 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	if (h->abi_version != SKEIN_PLUGIN_ABI_VERSION) return SK_E_UNSUPPORTED;
 	setenv("GGML_VK_DISABLE_MMVQ", "1", 0);
 	ggml_log_set([](ggml_log_level level, const char *text, void *) { if (level >= GGML_LOG_LEVEL_WARN) fputs(text, stderr); }, nullptr);   /* ggml's chatter off */   /* products with quantised weights in floating point: the activation is not quantised */
+	/* SKEIN_GGML_RPC=host:port[,host:port...]: the devices of those ggml-rpc servers (ggml-rpc-server) as devices "ggml-rpc:N", when ggml was
+	 * built with GGML_RPC. A remote device is taken to multiply in floating point (its activation not quantised) with Metal's limits, the
+	 * conservative choice: ggml-rpc does not say what the server runs, nor ask it whether it supports an operation */
+	if (const char *eps = getenv("SKEIN_GGML_RPC")) {
+		ggml_backend_reg_t rr = ggml_backend_reg_by_name("RPC");
+		typedef ggml_backend_reg_t (*add_fn)(const char *);
+		add_fn add = rr ? (add_fn)ggml_backend_reg_get_proc_address(rr, "ggml_backend_rpc_add_server") : nullptr;
+		if (!add) fprintf(stderr, "ggml plugin: SKEIN_GGML_RPC is set, but this ggml has no RPC backend (GGML_RPC=ON)\n");
+		for (std::string rest = eps; add && !rest.empty();) {
+			size_t c = rest.find(',');
+			std::string ep = rest.substr(0, c);
+			rest = c == std::string::npos ? "" : rest.substr(c + 1);
+			ggml_backend_reg_t r = ep.empty() ? nullptr : add(ep.c_str());
+			if (!r) { if (!ep.empty()) fprintf(stderr, "ggml plugin: no ggml-rpc server at %s\n", ep.c_str()); continue; }
+			for (size_t k = 0; k < ggml_backend_reg_dev_count(r); k++) ggml_backend_device_register(ggml_backend_reg_dev_get(r, k));
+		}
+	}
 	for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
 		ggml_backend_dev_t d = ggml_backend_dev_get(i);
 		enum ggml_backend_dev_type ty = ggml_backend_dev_type(d);
 		if (ty != GGML_BACKEND_DEVICE_TYPE_GPU && ty != GGML_BACKEND_DEVICE_TYPE_CPU) continue;
 		Dev x;
 		std::string n = ggml_backend_dev_name(d), kind = ty == GGML_BACKEND_DEVICE_TYPE_CPU ? "cpu" : n.rfind("Vulkan", 0) == 0 ? "vulkan" : n.rfind("CUDA", 0) == 0 ? "cuda"
-			: n.rfind("ROCm", 0) == 0 || n.rfind("HIP", 0) == 0 ? "hip" : n.rfind("MTL", 0) == 0 || n.rfind("Metal", 0) == 0 ? "metal" : "gpu";
+			: n.rfind("ROCm", 0) == 0 || n.rfind("HIP", 0) == 0 ? "hip" : n.rfind("MTL", 0) == 0 || n.rfind("Metal", 0) == 0 ? "metal" : n.rfind("RPC", 0) == 0 ? "rpc" : "gpu";
 		int idx = 0;
 		for (char c : n) if (c >= '0' && c <= '9') idx = idx * 10 + (c - '0');
 		x.dev = d;
-		x.float_qmm = kind == "vulkan" || kind == "metal";
+		x.float_qmm = kind == "vulkan" || kind == "metal" || kind == "rpc";
 		x.cpu = kind == "cpu";
 		x.cuda = kind == "cuda";
-		x.metal = kind == "metal";
+		x.metal = kind == "metal" || kind == "rpc";
 		x.unified = x.cpu || kind == "metal";
-		x.precision = x.cpu ? SK_PRECISION_HIGHEST : kind == "metal" ? 0 : SK_PRECISION_HIGH;
+		x.precision = x.cpu ? SK_PRECISION_HIGHEST : x.metal ? 0 : SK_PRECISION_HIGH;
 		x.name = "ggml-" + kind + ":" + std::to_string(idx);
 		size_t fr = 0, tot = 0;
 		ggml_backend_dev_memory(d, &fr, &tot);
@@ -3106,6 +3150,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		bd.dlpack_device_id = DEV_BASE + (int)i;
 		bd.memory_bytes = devs[i].total;
 		bd.host_accessible = devs[i].unified;   /* (for the planner: no link cost to the host; the tensors are still the plugin's, kDLExtDev) */
+		bd.flags = devs[i].float_qmm ? 0 : SK_DEVICE_Q8_1_PRODUCTS;   /* (ggml-cuda, ggml-cpu: MMVQ/MMQ, vec_dot) */
 		dev_list.push_back(bd);
 	}
 	sk_backend b;

@@ -15,13 +15,14 @@ $base = json_decode(file_get_contents(__DIR__ . '/../../../docs/baselines/qwen27
 $ort = $device === 'ort';
 $model = Skein\models\load($file, $ort ? DType::Float16 : DType::Float32);
 $tok = $ort ? Skein\tokenizers\load($file) : $model->weights->tokenizer();
-$ids = [...$tok->encode($base['prompt']), ...$base['tokens']];
+$ids = array_map(fn($t) => $t % $model->vocabSize(), [...$tok->encode($base['prompt']), ...$base['tokens']]);   // (another model's vocabulary: ids within it)
 $prompts = [];
 for ($k = 0; $k < max($bs); $k++) {   // distinct prompts of $plen tokens: the baseline's ids rotated
     $r = array_merge(array_slice($ids, $k * 7 % count($ids)), $ids);
     $prompts[] = array_slice($r, 0, $plen);
 }
 $opts = $ort ? ['backend' => 'onnxruntime', 'providers' => ['cuda', 'cpu']] : ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false];
+if ($devs = getenv('DEVICES')) $opts = ['backend' => 'auto', 'devices' => json_decode($devs, true, 4, JSON_THROW_ON_ERROR), 'placement' => 'pipeline', 'embedInGraph' => false];   // a pipeline: DEVICES='{"ggml:ggml-cuda:0":"20G",...}'
 $model->config(['slots' => max($bs), 'max_batch' => max(8, max($bs))]);
 $gen = new Skein\models\Generator($model, $plen + $new + 8, $opts);
 Skein\set_waiter(fn($s) => Fiber::suspend($s));
@@ -49,5 +50,6 @@ foreach ($bs as $b) {
     foreach ($times as $t) foreach ($t as $x) if ($x > $start) $dec++;
     $st = $gen->stats()['batching'];
     echo json_encode(['B' => $b, 'device' => $device, 'decode_tok_s' => round($dec / ($end - $start), 1), 'end_to_end_tok_s' => round($b * $new / ($end - $t0), 1),
-        'per_sequence_tok_s' => round($dec / $b / ($end - $start), 1), 'coalesced_runs' => $st['coalesced_runs'], 'coalesced_calls' => $st['coalesced_calls']]), "\n";
+        'per_sequence_tok_s' => round($dec / $b / ($end - $start), 1), 'coalesced_runs' => $st['coalesced_runs'], 'coalesced_calls' => $st['coalesced_calls']]
+        + (isset($gen->stats()['pipeline']) ? ['stages' => array_map(fn($s) => $s['device'] . ' ' . $s['passes'] . '/' . $s['rows'], $gen->stats()['pipeline']['stages'])] : [])), "\n";
 }

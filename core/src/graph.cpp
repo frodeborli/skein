@@ -128,6 +128,7 @@ Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim
 		} else {
 			for (uint32_t j = 0; j < x->n; j++) slot_lists[oi].push_back(expr_slot[d.index(x->in[j])]);
 			s.kind = SK_STEP_OP;
+			if (x->op == SKOP_CAST && x->n == 1 && x->in[0]->op == SKOP_CAST && x->in[0]->t.dtype == SK_Q8_1) b->has_q8_1 = true;
 			iv_lists[oi].assign(x->iv.begin(), x->iv.end());
 			s.fv = x->fv;
 			if (x->ext) {   /* an external node or a named operation */
@@ -317,7 +318,18 @@ bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const st
 				ops[j] = memo.at(x->in[j]);
 				if (ops[j] != x->in[j]) changed = true;
 			}
-			if (expand && expand->count(x) && SKOP_IS_NAMED(x->op)) {
+			if (expand && expand->count(x) && x->op == SKOP_CAST && x->in[0]->op == SKOP_CAST && x->in[0]->t.dtype == SK_Q8_1 && memo.count(x->in[0]->in[0])) {
+				/* an activation quantisation read back, removed (numerics 'exact'): the quantised value's source, in this cast's dtype */
+				sk_expr *y = memo.at(x->in[0]->in[0]);
+				int f = y->op == SKOP_CAST && y->n == 1 ? y->in[0]->t.dtype : -1;   /* (y an exact widening of a value of this cast's dtype: that value) */
+				if (f == x->t.dtype && y->t.dtype == SK_FLOAT32 && (f == SK_FLOAT16 || f == SK_BFLOAT16)) nv = retain(y->in[0]);
+				else if (y->t.dtype == x->t.dtype) nv = retain(y);
+				else {
+					Operand o[1];
+					o[0].e = y;
+					if (!(nv = build(ctx, SKOP_CAST, o, 1, x->iv.data(), (uint32_t)x->iv.size(), x->fv, x->t.dtype))) { ok = false; break; }
+				}
+			} else if (expand && expand->count(x) && SKOP_IS_NAMED(x->op)) {
 				std::vector<sk_expr *> outs;
 
 				clear_error();
@@ -435,18 +447,40 @@ static bool supports(BackendRec *r, const sk_program *p, char *why, size_t n)
 
 /* The policy of a plan: the policy keys of the graph's options (priority, matmul_precision, deterministic, fused_kernels: taken out of what the backend
  * gets), else the context's options, else what the priority implies (sk_priority). The resolved values are part of the plan key. */
+const char *numerics_name(int32_t n);
+
 struct Policy {
 	int32_t prio = 0, prec = 0, det = -1, fused = -1;
+	int32_t num = -1;                               /* the numerics of activation quantisations (SK_NUMERICS_*; -1 unset: as written) */
+	std::string device;                             /* the option "device" (what the numerics 'auto' resolve for; empty: the backend's first) */
 	int32_t batching = -1; int64_t max_batch = 0;   /* dynamic batching (run.cpp): 0 dynamic, 1 off (-1: unset); rows per run (0: unset). Not part of the plans */
 	int64_t max_batch_tokens = -1;                  /* tokens per coalesced run (rows times the sizes of the batched inputs' other symbolic dimensions); 0 no cap, -1 unset */
-	std::string key() const { return std::string(1, (char)('0' + prio)) + (char)('0' + prec) + (char)('0' + det) + (char)('0' + fused); }
-	void apply(sk_program &p) const { p.priority = prio; p.matmul_precision = prec; p.deterministic = det; p.fused_kernels = fused; }
+	std::string key() const { return std::string(1, (char)('0' + prio)) + (char)('0' + prec) + (char)('0' + det) + (char)('0' + fused) + (char)('0' + num); }
+	void apply(sk_program &p) const { p.priority = prio; p.matmul_precision = prec; p.deterministic = det; p.fused_kernels = fused; p.numerics = num; }
 	std::string json() const
 	{
 		return std::string("{\"priority\":\"") + sk_priority_name((sk_priority)prio) + "\",\"matmul_precision\":\"" + sk_precision_name((sk_precision)prec)
-			+ "\",\"deterministic\":" + (det ? "true" : "false") + ",\"fused_kernels\":" + (fused ? "true" : "false") + "}";
+			+ "\",\"deterministic\":" + (det ? "true" : "false") + ",\"fused_kernels\":" + (fused ? "true" : "false") + ",\"numerics\":" + (num > 0 ? std::string("\"") + numerics_name(num) + "\"" : std::string("null")) + "}";
 	}
 };
+
+const char *numerics_name(int32_t n)
+{
+	return n == SK_NUMERICS_EXACT ? "exact" : n == SK_NUMERICS_LLAMACPP ? "llama.cpp" : n == SK_NUMERICS_AUTO ? "auto" : "as written";
+}
+
+/* whether a program under numerics `num` and priority `prio` keeps its activation quantisations on backend be's device `device` (empty: the backend's
+ * first): 'auto' keeps them where the device has integer products of Q8_1 activations (SK_DEVICE_Q8_1_PRODUCTS) and the priority is 'fastest' */
+bool keeps_q8_1(int32_t num, int32_t prio, BackendRec *be, const std::string &device)
+{
+	if (num != SK_NUMERICS_AUTO) return num != SK_NUMERICS_EXACT;
+	if (prio != SK_PRIORITY_FASTEST || !be || !be->b.devices) return false;
+	const sk_backend_device *ds = nullptr;
+	size_t n = 0;
+	if (be->b.devices(be->b.state, &ds, &n) != SK_OK) { clear_error(); return false; }
+	for (size_t i = 0; i < n; i++) if (device.empty() || (ds[i].name && device == ds[i].name)) return (ds[i].flags & SK_DEVICE_Q8_1_PRODUCTS) != 0;
+	return false;
+}
 
 static bool policy_value(const std::string &k, std::string v, Policy &pol)
 {
@@ -462,6 +496,14 @@ static bool policy_value(const std::string &k, std::string v, Policy &pol)
 	if (k == "matmul_precision") { sk_precision p; if (sk_precision_parse(v.c_str(), &p) != SK_OK) return false; pol.prec = p; return true; }
 	if (k == "deterministic") return flag(pol.det);
 	if (k == "fused_kernels") return flag(pol.fused);
+	if (k == "numerics") {
+		if (v == "exact") pol.num = SK_NUMERICS_EXACT;
+		else if (v == "llama.cpp") pol.num = SK_NUMERICS_LLAMACPP;
+		else if (v == "auto") pol.num = SK_NUMERICS_AUTO;
+		else if (v == "default" || v.empty()) pol.num = -1;
+		else { fail(SK_E_VALUE, "numerics is 'exact', 'llama.cpp' or 'auto', not '%s'", v.c_str()); return false; }
+		return true;
+	}
 	if (k == "batching") {
 		if (v == "dynamic") pol.batching = 0;
 		else if (v == "off") pol.batching = 1;
@@ -479,7 +521,7 @@ static bool policy_value(const std::string &k, std::string v, Policy &pol)
 	return true;
 }
 
-static bool is_policy_key(const std::string &k) { return k == "priority" || k == "matmul_precision" || k == "deterministic" || k == "fused_kernels" || k == "batching" || k == "max_batch" || k == "max_batch_tokens"; }
+static bool is_policy_key(const std::string &k) { return k == "priority" || k == "matmul_precision" || k == "deterministic" || k == "fused_kernels" || k == "numerics" || k == "batching" || k == "max_batch" || k == "max_batch_tokens"; }
 
 /* false after fail() */
 static bool resolve_policy(sk_context *ctx, std::vector<std::string> &opts, Policy &pol)
@@ -488,6 +530,7 @@ static bool resolve_policy(sk_context *ctx, std::vector<std::string> &opts, Poli
 	for (size_t i = 0; i < opts.size();) {
 		size_t eq = opts[i].find('=');
 		std::string k = eq == std::string::npos ? opts[i] : opts[i].substr(0, eq);
+		if (k == "device" && eq != std::string::npos) { pol.device = opts[i].substr(eq + 1); if (pol.device.size() >= 2 && pol.device.front() == '"') pol.device = pol.device.substr(1, pol.device.size() - 2); }
 		if (!is_policy_key(k)) { i++; continue; }
 		if (!policy_value(k, opts[i].substr(eq + 1), pol)) return false;
 		opts.erase(opts.begin() + (long)i);
@@ -501,17 +544,36 @@ static bool resolve_policy(sk_context *ctx, std::vector<std::string> &opts, Poli
 	if (!pol.prec) pol.prec = c.prec ? c.prec : pol.prio == SK_PRIORITY_ACCURATE ? SK_PRECISION_HIGHEST : pol.prio == SK_PRIORITY_BALANCED ? SK_PRECISION_HIGH : SK_MATMUL_PRECISION_DEFAULT;
 	if (pol.det < 0) pol.det = c.det >= 0 ? c.det : pol.prio == SK_PRIORITY_ACCURATE;
 	if (pol.fused < 0) pol.fused = c.fused >= 0 ? c.fused : pol.prio != SK_PRIORITY_ACCURATE;
+	if (pol.num < 0) pol.num = c.num >= 0 ? c.num : SK_NUMERICS_AS_WRITTEN;
 	if (pol.batching < 0) pol.batching = c.batching >= 0 ? c.batching : 0;
 	if (!pol.max_batch) pol.max_batch = c.max_batch ? c.max_batch : 8;
 	if (pol.max_batch_tokens < 0) pol.max_batch_tokens = c.max_batch_tokens > 0 ? c.max_batch_tokens : 0;
 	return true;
 }
 
+static std::string option_of(const std::vector<std::string> &opts, const char *key)
+{
+	size_t n = strlen(key);
+	for (const std::string &o : opts) if (!o.compare(0, n, key) && o.size() > n && o[n] == '=') {
+		std::string v = o.substr(n + 1);
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		return v;
+	}
+	return "";
+}
+
+/* g's options, then its configured settings; a pipeline stage's graph (and a graph on one device: the one stage of its pipeline) adds what is
+ * configured for its stage, by index then by device */
 std::vector<std::string> graph_options(const sk_graph *g)
 {
 	std::vector<std::string> o = g->options;
+	int st = g->stage >= 0 ? g->stage : placement_requested(g->options) ? -1 : 0;
+	std::string dev = st >= 0 ? option_of(g->options, "device") : std::string();
 	std::lock_guard<std::mutex> l(g->config->mu);
 	o.insert(o.end(), g->config->kv.begin(), g->config->kv.end());
+	auto add = [&](const std::string &sel) { auto it = g->config->stage.find(sel); if (it != g->config->stage.end()) o.insert(o.end(), it->second.begin(), it->second.end()); };
+	if (st >= 0) add(std::to_string(st));
+	if (!dev.empty()) add(dev);
 	return o;
 }
 
@@ -519,13 +581,7 @@ std::vector<std::string> graph_options(const sk_graph *g)
  * per run: the graph's settings, then what is configured for its stage `stage` (its index, or its device) */
 bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens, int stage, const char *device)
 {
-	std::vector<std::string> po = graph_options(g);
-	{
-		std::lock_guard<std::mutex> l(g->config->mu);
-		auto add = [&](const std::string &sel) { auto it = g->config->stage.find(sel); if (it != g->config->stage.end()) po.insert(po.end(), it->second.begin(), it->second.end()); };
-		add(std::to_string(stage));
-		if (device) add(device);
-	}
+	std::vector<std::string> po = graph_options(g);   /* (with its stage's settings) */
 	Policy pol;
 	if (!resolve_policy(g->ctx, po, pol)) { clear_error(); return false; }
 	*max_rows = pol.max_batch;
@@ -551,7 +607,7 @@ static BackendRec *select_backend(sk_graph *g, Bound *b, const std::vector<const
 	pol.apply(b->prog->p);   /* (what supports() and claims() see) */
 	const sk_program *p = &b->prog->p;
 	auto prog_for = [&](BackendRec *r) -> const sk_program * {
-		Bound *x = b->has_named ? for_backend(ctx, b, r, require, pol, sc && specialises(r) && has_symbolic(b->prog->p) ? sc : nullptr) : b;
+		Bound *x = b->has_named || b->has_q8_1 ? for_backend(ctx, b, r, require, pol, sc && specialises(r) && has_symbolic(b->prog->p) ? sc : nullptr) : b;
 		if (!x) return nullptr;
 		*eb = x;
 		return &x->prog->p;
@@ -644,6 +700,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 	std::vector<std::string> options = options_in;
 	Policy pol;
 	if (!resolve_policy(ctx, options, pol)) return nullptr;
+	if (pol.num == SK_NUMERICS_AUTO && be != &placer_rec) pol.num = keeps_q8_1(pol.num, pol.prio, be, pol.device) ? SK_NUMERICS_LLAMACPP : SK_NUMERICS_EXACT;   /* (resolved for the device; a placement resolves it per stage) */
 	std::string key = b->key + spec_key;
 	std::shared_ptr<Prog> prog = sprog ? sprog : b->prog;  
 	std::shared_ptr<Compiled> c;
@@ -882,18 +939,37 @@ bool backend_claims(BackendRec *be, const sk_program *p, uint32_t i, char *why, 
 	return be->b.claims(be->b.state, p, i, why, whylen);
 }
 
+std::set<const sk_expr *> q8_1_readbacks(const Bound *b)
+{
+	std::set<const sk_expr *> nodes;
+	for (uint32_t i = 0; i < b->prog->steps.size(); i++) {
+		const sk_expr *x = i < b->prog->step_expr.size() ? b->prog->step_expr[i] : nullptr;
+		if (x && x->op == SKOP_CAST && x->n == 1 && x->in[0]->op == SKOP_CAST && x->in[0]->t.dtype == SK_Q8_1) nodes.insert(x);
+	}
+	return nodes;
+}
+
 /* the bound backend `be` runs: the steps it does not claim replaced by their decompositions, again on the result until it claims every
  * named step left. require: the decomposition of a named operation is an error (require_kernels). Cached per backend. */
 static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol, const ShapeCtx *sc)
 {
-	std::string rkey = be->name + '\0' + pol.key() + (sc ? sc->sig : std::string());   /* (claims may depend on the policy: the precision of products, fused kernels; and with sc on the sizes) */
+	/* the numerics resolved for this backend's device: activation quantisations removed (exact) or kept */
+	bool strip = b->has_q8_1 && !keeps_q8_1(pol.num, pol.prio, be, pol.device);
+	Policy rp = pol;
+	if (rp.num == SK_NUMERICS_AUTO) rp.num = strip ? SK_NUMERICS_EXACT : SK_NUMERICS_LLAMACPP;
+	std::string rkey = be->name + '\0' + rp.key() + (strip ? "x" : "") + (sc ? sc->sig : std::string());   /* (claims may depend on the policy: the precision of products, fused kernels; and with sc on the sizes) */
 	auto it = b->resolved.find(rkey);
-	if (it != b->resolved.end()) { pol.apply(it->second->prog->p); return it->second; }
+	if (it != b->resolved.end()) { rp.apply(it->second->prog->p); return it->second; }
 	Bound *cur = b;
+	if (strip) {
+		std::unique_ptr<Bound> &slot = cur->expanded["\x01exact"];
+		if (!slot && !(slot.reset(bound_expand(ctx, cur, q8_1_readbacks(cur))), slot)) return nullptr;
+		cur = slot.get();
+	}
 	for (int round = 0; round < 16 && cur->has_named; round++) {
 		std::set<const sk_expr *> nodes;
 		std::vector<std::string> why_all;
-		pol.apply(cur->prog->p);
+		rp.apply(cur->prog->p);
 		const sk_program *p = &cur->prog->p;
 		/* sc: the claims see the program specialised to the run's shapes, and the decompositions those sizes */
 		sk_program sp;
@@ -957,7 +1033,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 		scan_patch(eb, x);
 		s.body = &eb->prog->p;
 	}
-	pol.apply(cur->prog->p);
+	rp.apply(cur->prog->p);
 	b->resolved[rkey] = cur;
 	return cur;
 }
@@ -1619,7 +1695,7 @@ bool pipeline_split(sk_graph *g, const sk_binding *inputs, size_t n, Pipeline &p
 			if (t == s || (t < 0 && s == S - 1)) { roots.push_back(g->outs[k]); names.push_back(g->out_names[k]); }
 		}
 		for (const sk_expr *x : needed[s]) { roots.push_back(const_cast<sk_expr *>(x)); names.push_back("#" + std::to_string(step_of.at(x))); }
-		if (roots.empty()) return give_up("stage " + std::to_string(s) + " computes nothing");
+		if (roots.empty()) continue;   /* (a stage of nothing a later one reads, e.g. a weight's cast: whoever reads it computes it) */
 		/* what the stage reads of earlier stages: values whose rows are the batch (placeholders), the rest computed again */
 		std::map<const sk_expr *, sk_expr *> repl;
 		std::vector<sk_expr *> holders;
@@ -1635,7 +1711,7 @@ bool pipeline_split(sk_graph *g, const sk_binding *inputs, size_t n, Pipeline &p
 				int t = stage(o), a = axis(o);
 				if (t > s) { bad = "a value of a later stage is read"; break; }
 				if (t >= 0 && t < s && a == BATCH_POOL) { bad = "a slot pool is written in one stage and read in another"; break; }
-				if (t >= 0 && t < s && a >= 0) {
+				if (t >= 0 && t < s && a >= 0 && o->t.dtype != SK_BOOL && o->t.dtype != SK_Q8_1) {   /* (a Bool or a Q8_1 activation is computed again: placement.cpp, recomputed()) */
 					if (!repl.count(o)) {
 						needed[t].insert(o);
 						sk_dim dims[SK_MAX_NDIM];
@@ -1672,7 +1748,10 @@ bool pipeline_split(sk_graph *g, const sk_binding *inputs, size_t n, Pipeline &p
 		made[s] = sg;
 		if (!sbi.ok) return give_up("stage " + std::to_string(s) + ": " + sbi.reason);
 	}
-	for (int s = 0; s < S; s++) pl.st.push_back(PStage{ made[s], true, ss[s].device });
+	std::vector<size_t> at(S, 0);   /* the stages that compute something, numbered again */
+	for (int s = 0; s < S; s++) if (made[s]) { at[s] = pl.st.size(); made[s]->stage = (int)pl.st.size(); pl.st.push_back(PStage{ made[s], true, ss[s].device }); }
+	for (auto &lr : pl.last_reader) lr.second = at[lr.second];
+	if (pl.st.empty()) { pl.why = "no stage computes anything"; return true; }
 	return true;
 }
 
@@ -1891,8 +1970,8 @@ SK_API sk_status sk_graph_config(sk_graph *g, const char *const *kv, size_t n)
 			if (dot <= 6) return fail(SK_E_VALUE, "sk_graph_config(): '%s' is not stage.<stage>.<key>", it.key.c_str());
 			it.stage = it.key.substr(6, dot - 6);
 			it.key = it.key.substr(dot + 1);
-			if (it.key != "max_batch" && it.key != "max_batch_tokens") return fail(SK_E_VALUE, "sk_graph_config(): a stage has max_batch and max_batch_tokens of its own, not '%s'", it.key.c_str());
-		} else if (!is_policy_key(it.key)) return fail(SK_E_VALUE, "sk_graph_config(): no setting '%s' (batching, max_batch, max_batch_tokens, priority, matmul_precision, deterministic, fused_kernels, stage.<stage>.<key>)", it.key.c_str());
+			if (it.key != "max_batch" && it.key != "max_batch_tokens" && it.key != "numerics") return fail(SK_E_VALUE, "sk_graph_config(): a stage has max_batch, max_batch_tokens and numerics of its own, not '%s'", it.key.c_str());
+		} else if (!is_policy_key(it.key)) return fail(SK_E_VALUE, "sk_graph_config(): no setting '%s' (batching, max_batch, max_batch_tokens, priority, matmul_precision, deterministic, fused_kernels, numerics, stage.<stage>.<key>)", it.key.c_str());
 		Policy t;
 		if (!it.val.empty() && it.val != "default" && !policy_value(it.key, it.val, t)) return last_status();
 		items.push_back(it);
@@ -1918,16 +1997,39 @@ SK_API sk_status sk_graph_config_json(sk_graph *g, char **json_out)
 	snprintf(b, sizeof b, ",\"batching\":\"%s\",\"max_batch\":%" PRId64 ",\"max_batch_tokens\":%" PRId64, pol.batching == 1 ? "off" : "dynamic", pol.max_batch, pol.max_batch_tokens);
 	s.pop_back();
 	s += b;
-	s += ",\"stages\":{";
+	/* per stage: the configured settings, and once the graph's pipeline is made, each stage's resolved ones (by index; its numerics resolved for
+	 * its device): config() takes them back to pin them */
+	std::map<std::string, std::map<std::string, std::string>> stages;
+	std::shared_ptr<Pipeline> pl;
+	{
+		std::lock_guard<std::recursive_mutex> lk(g->mu);
+		pl = g->pipeline;
+	}
+	for (size_t k = 0; pl && k < pl->st.size(); k++) {
+		sk_graph *sg = pl->st[k].g;
+		std::vector<std::string> so = graph_options(sg);
+		Policy sp;
+		if (!resolve_policy(sg->ctx, so, sp)) return last_status();
+		std::map<std::string, std::string> &e = stages[std::to_string(k)];
+		e["max_batch"] = std::to_string(sp.max_batch);
+		e["max_batch_tokens"] = std::to_string(sp.max_batch_tokens);
+		BackendRec *be = sg->backend.empty() ? nullptr : backend_find(sg->backend.c_str());
+		if (sp.num == SK_NUMERICS_AUTO && be) sp.num = keeps_q8_1(sp.num, sp.prio, be, sp.device) ? SK_NUMERICS_LLAMACPP : SK_NUMERICS_EXACT;
+		if (sp.num > 0) e["numerics"] = std::string("\"") + numerics_name(sp.num) + "\"";
+	}
 	{
 		std::lock_guard<std::mutex> l(g->config->mu);
-		bool first = true;
-		for (const auto &e : g->config->stage) {
-			s += (first ? "\"" : ",\"") + e.first + "\":{";
-			first = false;
-			for (size_t i = 0; i < e.second.size(); i++) { size_t q = e.second[i].find('='); s += (i ? ",\"" : "\"") + e.second[i].substr(0, q) + "\":" + e.second[i].substr(q + 1); }
-			s += "}";
-		}
+		for (const auto &e : g->config->stage)
+			for (const std::string &kv : e.second) { size_t q = kv.find('='); std::string v = kv.substr(q + 1); stages[e.first][kv.substr(0, q)] = !v.empty() && (isdigit((unsigned char)v[0]) || v[0] == '"') ? v : "\"" + v + "\""; }
+	}
+	s += ",\"stages\":{";
+	bool first = true;
+	for (const auto &e : stages) {
+		s += (first ? "\"" : ",\"") + e.first + "\":{";
+		first = false;
+		bool f2 = true;
+		for (const auto &kv : e.second) { s += (f2 ? "\"" : ",\"") + kv.first + "\":" + kv.second; f2 = false; }
+		s += "}";
 	}
 	s += "}}";
 	*json_out = strdup(s.c_str());
