@@ -7,6 +7,9 @@
 #include <chrono>
 #include <cstdio>
 #include <set>
+#include <deque>
+#include <map>
+#include <mutex>
 #include <fcntl.h>
 #include <poll.h>
 #include <sched.h>
@@ -41,7 +44,36 @@ struct sk_job {
 	std::vector<DLManagedTensorVersioned *> results;   /* per requested output, handed over by sk_job_results */
 	bool results_taken = false;
 	std::string backend;
+	/* dynamic batching */
+	std::shared_ptr<sk::Batcher> bat;  /* a run that holds the graph's device (its end lets the waiting calls go), or a call that waits */
+	bool queued = false;               /* a call that waits to run with others (its results come from `parent`) */
+	std::vector<uint32_t> req;
+	std::vector<std::string> bnames;   /* its bindings (the tensors are the caller's, borrowed until the job ends) */
+	std::vector<sk_binding> binds;
+	int64_t rows = 0;
+	sk_job *parent = nullptr;          /* the coalesced run this call is part of */
+	size_t member = 0;                 /* its place in it */
+	std::vector<sk_job *> members;     /* a coalesced run: its calls */
+	size_t live = 0;                   /* a coalesced run: the calls that have not taken their results yet */
 };
+
+namespace sk {
+
+struct Batcher {
+	std::recursive_mutex mu;
+	bool busy = false;                 /* a run of the graph is on the device */
+	std::deque<sk_job *> q;            /* the calls waiting, first come first */
+	std::map<std::string, sk_graph *> graphs;   /* per composition (outputs, rows per call): the graph that runs the calls as one (held) */
+	int64_t max_rows = 8;              /* rows per run (policy max_batch) */
+	uint64_t runs = 0, calls = 0;      /* coalesced runs and the calls they ran (stats) */
+	~Batcher() { for (auto &e : graphs) sk_graph_release(e.second); }
+};
+
+}
+
+/* sk_run's job of a coalesced run: its batcher and calls (set before the backend can finish it) */
+static thread_local std::shared_ptr<Batcher> *tl_bat = nullptr;
+static thread_local std::vector<sk_job *> *tl_members = nullptr;
 
 
 /* ---- channels ---- */
@@ -106,6 +138,12 @@ static void job_complete(sk_completion *c, sk_status status, const char *message
 	j->status = status;
 	if (status != SK_OK) j->message = message ? message : "";
 	chan_signal(j);
+	if (j->bat) {   /* the device is free: the waiting calls go (their waiters run the next batch), a coalesced run's calls take their results */
+		std::lock_guard<std::recursive_mutex> g(j->bat->mu);
+		j->bat->busy = false;
+		for (sk_job *m : j->members) if (m) chan_signal(m);
+		for (sk_job *q : j->bat->q) chan_signal(q);
+	}
 	j->done.store(1, std::memory_order_release);   /* the job may be released from here on */
 }
 
@@ -241,9 +279,12 @@ static void job_free(sk_job *j)
 	sk_context_release(ctx);
 }
 
+static void member_pump(sk_job *j);
+
 static void job_wait_done(sk_job *j)
 {
 	while (!job_done(j)) {
+		if (j->queued) { member_pump(j); if (job_done(j)) break; }
 		chan_wait(j, -1);
 		if (!job_done(j)) sched_yield();   /* readable: the flag follows the write by a few instructions */
 	}
@@ -280,6 +321,255 @@ void jobs_after_fork(sk_context *ctx)
 
 } // namespace sk
 
+/* ---- dynamic batching ----
+ * Concurrent runs of a graph whose rows are independent (batch.cpp) are coalesced: the first starts at once and holds the device; calls that come
+ * while it runs wait in a queue (first come, first served) and, when the device is free, the waiter that polls first runs the waiting calls that
+ * fit (max_batch rows) as one: a graph per composition (the calls' rows) with an input per call and batched input, concatenated along the batch
+ * axis, and an output per call and requested output, sliced back. The calls' results are their own tensors (or written into their destinations).
+ * Off for batching 'off' and deterministic runs (priority 'accurate'): a row's numerics would depend on the rows it ran with. */
+
+static bool batching_on(sk_graph *g, const std::vector<uint32_t> &req, int64_t *max_rows)
+{
+	if (g->batch_member) return false;
+	const BatchInfo &bi = batch_info(g);
+	if (!bi.ok) return false;
+	for (uint32_t k : req) if (bi.out_axis[k] < 0) return false;   /* (an output the rows share: not split per call) */
+	return batch_policy(g, max_rows);
+}
+
+static const sk_binding *binding_of(const std::vector<sk_binding> &b, const std::string &name)
+{
+	for (const sk_binding &x : b) if (name == x.name) return &x;
+	return nullptr;
+}
+
+/* the rows of a call: the batch dimension of its batched inputs (all the same), or -1 */
+static int64_t call_rows(sk_graph *g, const std::vector<sk_binding> &b)
+{
+	const BatchInfo &bi = batch_info(g);
+	int64_t rows = -1;
+	for (size_t i = 0; i < g->ins.size(); i++) {
+		if (bi.in_axis[i] < 0) continue;
+		const sk_binding *x = binding_of(b, g->in_names[i]);
+		if (!x || x->value.kind != SK_VALUE_TENSOR || bi.in_axis[i] >= x->value.u.tensor->dl_tensor.ndim) return -1;
+		int64_t r = x->value.u.tensor->dl_tensor.shape[bi.in_axis[i]];
+		if (rows >= 0 && r != rows) return -1;
+		rows = r;
+	}
+	return rows;
+}
+
+static bool same_tensor(const DLTensor &a, const DLTensor &b, int skip_axis)
+{
+	if (a.ndim != b.ndim || a.dtype.code != b.dtype.code || a.dtype.bits != b.dtype.bits || a.dtype.lanes != b.dtype.lanes) return false;
+	if (a.device.device_type != b.device.device_type || a.device.device_id != b.device.device_id) return false;
+	for (int d = 0; d < a.ndim; d++) if (d != skip_axis && a.shape[d] != b.shape[d]) return false;
+	return true;
+}
+
+/* can c run with h: the same outputs and destinations, batched inputs alike but for the rows, the inputs the rows share the same */
+static bool compatible(sk_graph *g, const sk_job *h, const sk_job *c)
+{
+	const BatchInfo &bi = batch_info(g);
+	if (c->req != h->req || c->into.empty() != h->into.empty()) return false;
+	for (size_t i = 0; i < g->ins.size(); i++) {
+		const sk_binding *x = binding_of(h->binds, g->in_names[i]), *y = binding_of(c->binds, g->in_names[i]);
+		if (!x || !y || x->value.kind != y->value.kind) return false;
+		if (x->value.kind != SK_VALUE_TENSOR) {
+			if (x->value.u.i != y->value.u.i) return false;   /* (the union's bytes: a scalar the rows share) */
+			continue;
+		}
+		const DLTensor &a = x->value.u.tensor->dl_tensor, &b = y->value.u.tensor->dl_tensor;
+		if (!same_tensor(a, b, bi.in_axis[i])) return false;
+		if (bi.in_axis[i] < 0 && ((char *)a.data + a.byte_offset != (char *)b.data + b.byte_offset)) return false;
+	}
+	return true;
+}
+
+/* the graph that runs calls of these rows as one (made once per composition); NULL after fail() */
+static sk_graph *composed(sk_graph *g, Batcher *b, const std::vector<uint32_t> &req, const std::vector<int64_t> &rows)
+{
+	std::string key;
+	for (uint32_t k : req) key += std::to_string(k) + ",";
+	key += ";";
+	for (int64_t r : rows) key += std::to_string(r) + ",";
+	auto it = b->graphs.find(key);
+	if (it != b->graphs.end()) return it->second;
+
+	const BatchInfo &bi = batch_info(g);
+	sk_context *ctx = g->ctx;
+	sk_op_id slice_op, concat_op;
+	std::vector<std::string> names;
+	std::vector<sk_expr *> outs;
+	if (sk_op_lookup(ctx, "slice", &slice_op) != SK_OK || sk_op_lookup(ctx, "concat", &concat_op) != SK_OK) return nullptr;
+	/* the outputs: per call, per requested output, the call's rows */
+	for (size_t m = 0, off = 0; m < rows.size(); off += (size_t)rows[m], m++) {
+		for (size_t k = 0; k < req.size(); k++) {
+			sk_expr *o = g->outs[req[k]], *r = nullptr;
+			int a = bi.out_axis[req[k]];
+			std::vector<sk_dim> start(a + 1, sk_dim{ 0, nullptr, nullptr }), stop(a + 1, sk_dim{ 0, nullptr, nullptr });
+			std::vector<int64_t> step(a + 1, 1), omit(a + 1, 3);
+			start[a].value = (int64_t)off; stop[a].value = (int64_t)off + rows[m]; omit[a] = 0;
+			sk_attr at[4];
+			at[0].name = "start"; at[0].kind = SK_ATTR_DIMS; at[0].u.dims.data = start.data(); at[0].u.dims.count = start.size();
+			at[1].name = "stop"; at[1].kind = SK_ATTR_DIMS; at[1].u.dims.data = stop.data(); at[1].u.dims.count = stop.size();
+			at[2].name = "step"; at[2].kind = SK_ATTR_INTS; at[2].u.ints.data = step.data(); at[2].u.ints.count = step.size();
+			at[3].name = "omit"; at[3].kind = SK_ATTR_INTS; at[3].u.ints.data = omit.data(); at[3].u.ints.count = omit.size();
+			sk_value v; v.kind = SK_VALUE_EXPR; v.u.expr = o;
+			if (sk_apply(ctx, slice_op, &v, 1, at, 4, &r, 1) != SK_OK) { for (sk_expr *x : outs) release(x); return nullptr; }
+			outs.push_back(r);
+			names.push_back("o" + std::to_string(m) + "." + g->out_names[req[k]]);
+		}
+	}
+	sk_graph *g1 = graph_with_outputs(g, names, outs);
+	if (!g1) return nullptr;
+	/* the batched inputs: one per call, concatenated */
+	std::vector<sk_binding> binds;
+	std::vector<sk_expr *> made;
+	bool ok = true;
+	for (size_t i = 0; i < g->ins.size() && ok; i++) {
+		int a = bi.in_axis[i];
+		if (a < 0) continue;
+		const sk_expr *x = g->ins[i];
+		std::vector<sk_value> parts;
+		for (size_t m = 0; m < rows.size() && ok; m++) {
+			std::vector<sk_dim> dims(x->t.ndim);
+			for (int d = 0; d < x->t.ndim; d++) dims[d] = sk_dim{ x->t.dims[d], nullptr, x->dim_names ? x->dim_names[d] : nullptr };
+			sk_expr *in = nullptr;
+			std::string nm = g->in_names[i] + "#" + std::to_string(m);
+			ok = sk_input(ctx, nm.c_str(), (sk_dtype)x->t.dtype, x->t.ndim, dims.data(), &in) == SK_OK;
+			if (ok) { made.push_back(in); sk_value v; v.kind = SK_VALUE_EXPR; v.u.expr = in; parts.push_back(v); }
+		}
+		sk_expr *cat = nullptr;
+		if (ok && parts.size() == 1) cat = retain(parts[0].u.expr);
+		else if (ok) {
+			sk_attr at; at.name = "axis"; at.kind = SK_ATTR_INT; at.u.i = a;
+			ok = sk_apply(ctx, concat_op, parts.data(), parts.size(), &at, 1, &cat, 1) == SK_OK;
+		}
+		if (ok) { made.push_back(cat); sk_binding bd; bd.name = g->in_names[i].c_str(); bd.value.kind = SK_VALUE_EXPR; bd.value.u.expr = cat; binds.push_back(bd); }
+	}
+	sk_graph *g2 = nullptr;
+	if (ok) ok = sk_graph_with_inputs(g1, binds.data(), binds.size(), &g2) == SK_OK;
+	for (sk_expr *e : made) release(e);
+	sk_graph_release(g1);
+	if (!ok) return nullptr;
+	g2->batch_member = true;
+	b->graphs[key] = g2;
+	return g2;
+}
+
+static void member_fail(sk_job *m, const char *msg)
+{
+	set_failed(m, last_status() != SK_OK ? last_status() : SK_E_BACKEND, msg);
+	m->finished = true;
+	chan_signal(m);
+	m->done.store(1, std::memory_order_release);
+}
+
+/* runs the waiting calls that fit as one, when the device is free (b->mu held, on the polling thread) */
+static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
+{
+	Batcher *b = bp.get();
+	if (b->busy || b->q.empty()) return;
+	std::vector<sk_job *> ms;
+	std::vector<int64_t> rows;
+	int64_t total = 0;
+	for (sk_job *c : b->q) {   /* first come, first served: the batch ends at the first call that does not fit */
+		if (!ms.empty() && (total + c->rows > b->max_rows || !compatible(g, ms[0], c))) break;
+		ms.push_back(c); rows.push_back(c->rows); total += c->rows;
+	}
+	b->q.erase(b->q.begin(), b->q.begin() + (long)ms.size());
+	sk_graph *g2 = composed(g, b, ms[0]->req, rows);
+	if (!g2) {
+		std::string msg = std::string("dynamic batching: ") + last_error()->message;
+		for (sk_job *m : ms) member_fail(m, msg.c_str());
+		return;
+	}
+	/* the bindings: per call its batched inputs (renamed), the shared ones of the first call */
+	const BatchInfo &bi = batch_info(g);
+	std::vector<std::string> nm;
+	std::vector<sk_binding> binds;
+	nm.reserve(g->ins.size() * ms.size());
+	for (size_t i = 0; i < g->ins.size(); i++) {
+		if (bi.in_axis[i] < 0) {
+			const sk_binding *x = binding_of(ms[0]->binds, g->in_names[i]);
+			if (x) binds.push_back(*x);
+			continue;
+		}
+		for (size_t m = 0; m < ms.size(); m++) {
+			const sk_binding *x = binding_of(ms[m]->binds, g->in_names[i]);
+			nm.push_back(g->in_names[i] + "#" + std::to_string(m));
+			sk_binding bd = *x;
+			bd.name = nm.back().c_str();
+			binds.push_back(bd);
+		}
+	}
+	std::vector<DLManagedTensorVersioned *> into;
+	if (!ms[0]->into.empty()) for (sk_job *m : ms) into.insert(into.end(), m->into.begin(), m->into.end());
+	sk_run_options o{ sizeof(sk_run_options), nullptr, 0, into.empty() ? nullptr : into.data(), into.size(), 0 };
+	sk_job *p = nullptr;
+	std::shared_ptr<Batcher> hold = bp;
+	b->busy = true;
+	tl_bat = &hold; tl_members = &ms;
+	sk_status st = sk_run(g2, binds.data(), binds.size(), &o, &p);
+	tl_bat = nullptr; tl_members = nullptr;
+	if (st != SK_OK) {
+		b->busy = false;
+		std::string msg = last_error()->message;
+		for (sk_job *m : ms) member_fail(m, msg.c_str());
+		for (sk_job *q : b->q) chan_signal(q);
+		return;
+	}
+	b->runs++; b->calls += ms.size();
+	for (size_t m = 0; m < ms.size(); m++) { ms[m]->parent = p; ms[m]->member = m; }
+	if (!p->async) {   /* it ran here: the device is free again, the calls take their results */
+		b->busy = false;
+		for (sk_job *q : b->q) chan_signal(q);
+		for (sk_job *m : ms) chan_signal(m);
+	}
+}
+
+/* a waiting call: run the next batch when the device is free; take this call's results when its batch has run */
+static void member_pump(sk_job *j)
+{
+	if (!j->queued || job_done(j)) return;
+	std::shared_ptr<Batcher> bp = j->bat;
+	std::unique_lock<std::recursive_mutex> lk(bp->mu);
+	chan_drain(j);   /* (readable again when there is something new: the device free, its run done) */
+	if (!j->parent) launch(j->graph, bp);
+	if (job_done(j)) return;   /* (failed in launch) */
+	sk_job *p = j->parent;
+	if (!p || !job_done(p)) return;
+	if (!p->finished) { sk_job_state ps; sk_job_poll(p, &ps); clear_error(); }
+	if (p->state == SK_JOB_DONE) {
+		size_t nr = j->req.size();
+		if (j->into.empty()) for (size_t k = 0; k < nr; k++) { j->results.push_back(p->results[j->member * nr + k]); p->results[j->member * nr + k] = nullptr; }
+		j->state = SK_JOB_DONE;
+	} else set_failed(j, p->err.status, p->err.message, p->err.detail);
+	j->finished = true;
+	p->members[j->member] = nullptr;
+	j->parent = nullptr;
+	bool last = --p->live == 0;
+	j->done.store(1, std::memory_order_release);
+	lk.unlock();
+	if (last) sk_job_release(p);
+}
+
+namespace sk {
+
+/* the coalesced runs of g and the calls they ran (stats) */
+void batch_counts(sk_graph *g, uint64_t *runs, uint64_t *calls)
+{
+	std::shared_ptr<Batcher> b;
+	{ std::lock_guard<std::recursive_mutex> gl(g->mu); b = g->batcher; }
+	*runs = *calls = 0;
+	if (!b) return;
+	std::lock_guard<std::recursive_mutex> bl(b->mu);
+	*runs = b->runs; *calls = b->calls;
+}
+
+}
+
 /* ---- the C API ---- */
 
 extern "C" {
@@ -306,6 +596,12 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	if (opts && opts->ninto && opts->ninto != req.size()) return fail(SK_E_INVALID_ARGUMENT, "sk_run(): %zu destinations for %zu outputs", opts->ninto, req.size());
 	if (opts && opts->async_min_ns >= 0) min_ns = opts->async_min_ns;
 	j = new sk_job;
+	if (tl_bat) {   /* a coalesced run (launch()): it holds the device, its calls take their results from it */
+		j->bat = *tl_bat;
+		j->members = *tl_members;
+		j->live = j->members.size();
+		tl_bat = nullptr; tl_members = nullptr;
+	}
 	j->ctx = g->ctx;
 	sk_context_retain(g->ctx);
 	j->pid = my_pid();
@@ -325,6 +621,37 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			}
 		}
 	}
+	std::shared_ptr<Batcher> hold;   /* dynamic batching: this run holds the device while it runs asynchronously */
+	{
+		int64_t max_rows = 0;
+		if (!j->bat && batching_on(g, req, &max_rows)) {
+			{
+				std::lock_guard<std::recursive_mutex> gl(g->mu);
+				if (!g->batcher) g->batcher = std::make_shared<Batcher>();
+				hold = g->batcher;
+			}
+			std::lock_guard<std::recursive_mutex> bl(hold->mu);
+			hold->max_rows = max_rows;
+			if (hold->busy || !hold->q.empty()) {   /* the device is taken: this call waits for the next batch */
+				std::vector<sk_binding> bs(inputs, inputs + ninputs);
+				int64_t rows = call_rows(g, bs);
+				if (rows > 0 && min_ns != INT64_MAX) {
+					if (!chan_open(j)) { job_free(j); return fail(SK_E_IO, "Cannot create the completion channel of a job"); }
+					j->queued = true;
+					j->async = true;
+					j->bat = hold;
+					j->req = req;
+					j->rows = rows;
+					j->bnames.reserve(ninputs);
+					for (size_t i = 0; i < ninputs; i++) { j->bnames.push_back(inputs[i].name); j->binds.push_back(inputs[i]); j->binds.back().name = j->bnames.back().c_str(); }
+					register_job(g->ctx, j);
+					hold->q.push_back(j);
+					*out = j;
+					return SK_OK;
+				}
+			}
+		}
+	}
 	{
 		const sk_backend &b = j->rp.c->be->b;
 		bool go_async = b.run_async && j->rp.c->prog->p.noutputs && j->rp.b->nruns.load() > 0 && (uint64_t)j->rp.b->avg_ns.load() >= (uint64_t)min_ns && min_ns != INT64_MAX;
@@ -335,12 +662,19 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			j->async = true;
 			clear_error();
 			for (size_t k = 0; k < j->outs.size(); k++) j->outs[k] = j->dst[k];   /* the slots the backend fills (or the destinations it writes) */
+			if (hold) { std::lock_guard<std::recursive_mutex> bl(hold->mu); hold->busy = true; j->bat = hold; }
 			st = b.run_async(b.state, j->rp.c->plan, j->rp.params.data(), j->rp.ins.data(), j->rp.b->scalars.data(), j->outs.data(), &j->done_c);
 			if (st == SK_OK) {
 				*out = j;
 				return SK_OK;
 			}
 			for (auto &o : j->outs) o = nullptr;
+			if (j->bat) {   /* it did not start: the device is free */
+				std::lock_guard<std::recursive_mutex> bl(j->bat->mu);
+				j->bat->busy = false;
+				for (sk_job *q : j->bat->q) chan_signal(q);
+				if (!j->members.empty()) j->bat = nullptr;   /* (a coalesced run: launch() fails its calls) */
+			}
 			{
 				std::lock_guard<std::mutex> g2(j->ctx->jobs->mu);
 				j->ctx->jobs->jobs.erase(j);
@@ -392,6 +726,13 @@ static sk_status check_pid(sk_job *j)
 SK_API sk_status sk_job_poll(sk_job *job, sk_job_state *state)
 {
 	if (check_pid(job) != SK_OK) return last_status();
+	if (job->queued) {   /* a call waiting for (or in) a coalesced run */
+		member_pump(job);
+		if (!job_done(job)) { *state = SK_JOB_RUNNING; return SK_OK; }
+		*state = job->state;
+		report(job);
+		return job->state == SK_JOB_FAILED || job->state == SK_JOB_CANCELLED ? job->err.status : SK_OK;
+	}
 	if (job->async && !job->finished && job_done(job)) {
 		chan_drain(job);
 		if (job->async) {
@@ -412,6 +753,7 @@ SK_API sk_status sk_job_wait(sk_job *job, int64_t timeout_ns, sk_job_state *stat
 	if (check_pid(job) != SK_OK) return last_status();
 	while (job->async && !job_done(job)) {
 		int64_t left = -1;
+		if (job->queued) { member_pump(job); if (job_done(job)) break; }
 		if (timeout_ns >= 0) {
 			left = std::chrono::duration_cast<std::chrono::nanoseconds>(end - std::chrono::steady_clock::now()).count();
 			if (left <= 0) break;
@@ -446,6 +788,14 @@ SK_API void sk_job_release(sk_job *job)
 {
 	if (!job) return;
 	if (job->pid != my_pid()) return;   /* a job of the parent process: nothing is released that would wait for threads that do not exist here */
+	if (job->queued && !job_done(job)) {
+		std::unique_lock<std::recursive_mutex> lk(job->bat->mu);
+		if (!job->parent) {   /* not started: it leaves the queue */
+			for (auto it = job->bat->q.begin(); it != job->bat->q.end(); ++it) if (*it == job) { job->bat->q.erase(it); break; }
+			job->finished = true;
+			job->done.store(1, std::memory_order_release);
+		}
+	}
 	if (job->async && !job_done(job)) {
 		if (job->into.empty()) job_cancel(job);   /* its results cannot be observed */
 		job_wait_done(job);

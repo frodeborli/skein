@@ -109,6 +109,15 @@ struct JobList {
 	std::set<sk_job *> jobs;
 };
 
+namespace sk {
+struct Batcher;   /* run.cpp: the calls of a graph waiting to run as one */
+struct BatchInfo {   /* batch.cpp */
+	bool ok = false, declared = false;   /* declared: an input has a dimension named batch */
+	std::string reason;             /* why the rows are not independent */
+	std::vector<int> in_axis, out_axis;   /* per input and output: the batch axis (-1: shared by the rows) */
+};
+}
+
 struct sk_graph {
 	std::atomic<uint32_t> rc{1};
 	sk_context *ctx = nullptr;
@@ -126,6 +135,9 @@ struct sk_graph {
 	std::recursive_mutex mu;
 	std::map<std::vector<uint32_t>, std::unique_ptr<sk::Bound>> cache;
 	std::vector<uint32_t> last_req;            /* the outputs the last run computed (placement() reports that run's plan) */
+	std::shared_ptr<sk::BatchInfo> batch;      /* batch_info(): computed on first use */
+	std::shared_ptr<sk::Batcher> batcher;      /* run.cpp: dynamic batching of concurrent runs */
+	bool batch_member = false;                 /* a graph that runs coalesced calls (it is not batched again) */
 	void views();
 };
 
@@ -140,6 +152,10 @@ struct RunPrep {
 	std::vector<const DLManagedTensorVersioned *> params;
 	std::vector<const char *> names;           /* requested output names, for messages (the graph's strings) */
 };
+const BatchInfo &batch_info(sk_graph *g);
+bool batch_policy(sk_graph *g, int64_t *max_rows);
+void batch_counts(sk_graph *g, uint64_t *runs, uint64_t *calls);
+sk_graph *graph_with_outputs(const sk_graph *g, std::vector<std::string> names, std::vector<sk_expr *> outs);
 sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, RunPrep &rp);
 sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorVersioned **outs, bool *wrote);   /* dst/outs per program output; *wrote: the backend wrote into dst */
 sk_status copy_any(sk_context *ctx, DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src, const char *what);

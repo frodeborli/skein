@@ -437,6 +437,7 @@ static bool supports(BackendRec *r, const sk_program *p, char *why, size_t n)
  * gets), else the context's options, else what the priority implies (sk_priority). The resolved values are part of the plan key. */
 struct Policy {
 	int32_t prio = 0, prec = 0, det = -1, fused = -1;
+	int32_t batching = -1; int64_t max_batch = 0;   /* dynamic batching (run.cpp): 0 dynamic, 1 off (-1: unset); rows per run (0: unset). Not part of the plans */
 	std::string key() const { return std::string(1, (char)('0' + prio)) + (char)('0' + prec) + (char)('0' + det) + (char)('0' + fused); }
 	void apply(sk_program &p) const { p.priority = prio; p.matmul_precision = prec; p.deterministic = det; p.fused_kernels = fused; }
 	std::string json() const
@@ -460,10 +461,24 @@ static bool policy_value(const std::string &k, std::string v, Policy &pol)
 	if (k == "matmul_precision") { sk_precision p; if (sk_precision_parse(v.c_str(), &p) != SK_OK) return false; pol.prec = p; return true; }
 	if (k == "deterministic") return flag(pol.det);
 	if (k == "fused_kernels") return flag(pol.fused);
+	if (k == "batching") {
+		if (v == "dynamic") pol.batching = 0;
+		else if (v == "off") pol.batching = 1;
+		else if (v == "default" || v.empty()) pol.batching = -1;
+		else { fail(SK_E_VALUE, "batching is 'dynamic' or 'off', not '%s'", v.c_str()); return false; }
+		return true;
+	}
+	if (k == "max_batch") {
+		char *end = nullptr;
+		long long n = strtoll(v.c_str(), &end, 10);
+		if (v.empty() || *end || n < 0) { fail(SK_E_VALUE, "max_batch is a number of rows (0: the default), not '%s'", v.c_str()); return false; }
+		pol.max_batch = n;
+		return true;
+	}
 	return true;
 }
 
-static bool is_policy_key(const std::string &k) { return k == "priority" || k == "matmul_precision" || k == "deterministic" || k == "fused_kernels"; }
+static bool is_policy_key(const std::string &k) { return k == "priority" || k == "matmul_precision" || k == "deterministic" || k == "fused_kernels" || k == "batching" || k == "max_batch"; }
 
 /* false after fail() */
 static bool resolve_policy(sk_context *ctx, std::vector<std::string> &opts, Policy &pol)
@@ -485,7 +500,19 @@ static bool resolve_policy(sk_context *ctx, std::vector<std::string> &opts, Poli
 	if (!pol.prec) pol.prec = c.prec ? c.prec : pol.prio == SK_PRIORITY_ACCURATE ? SK_PRECISION_HIGHEST : pol.prio == SK_PRIORITY_BALANCED ? SK_PRECISION_HIGH : SK_MATMUL_PRECISION_DEFAULT;
 	if (pol.det < 0) pol.det = c.det >= 0 ? c.det : pol.prio == SK_PRIORITY_ACCURATE;
 	if (pol.fused < 0) pol.fused = c.fused >= 0 ? c.fused : pol.prio != SK_PRIORITY_ACCURATE;
+	if (pol.batching < 0) pol.batching = c.batching >= 0 ? c.batching : 0;
+	if (!pol.max_batch) pol.max_batch = c.max_batch ? c.max_batch : 8;
 	return true;
+}
+
+/* how sk_run batches g's runs: coalescing on (batching 'dynamic' and not deterministic: a run's numerics would depend on its company), rows per run */
+bool batch_policy(sk_graph *g, int64_t *max_rows)
+{
+	std::vector<std::string> po = g->options;
+	Policy pol;
+	if (!resolve_policy(g->ctx, po, pol)) { clear_error(); return false; }
+	*max_rows = pol.max_batch;
+	return pol.batching == 0 && !pol.det;
 }
 
 static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol, const ShapeCtx *sc = nullptr);
@@ -1408,6 +1435,22 @@ static sk_graph *graph_copy(const sk_graph *g, bool with_outputs)
 	return n;
 }
 
+namespace sk {
+
+/* a copy of g (backend, options, dimensions) with other outputs (their references are taken); NULL after fail() */
+sk_graph *graph_with_outputs(const sk_graph *g, std::vector<std::string> names, std::vector<sk_expr *> outs)
+{
+	sk_graph *n = graph_copy(g, false);
+
+	n->out_names = std::move(names);
+	n->outs = std::move(outs);
+	if (!discover(n)) { sk_graph_release(n); return nullptr; }
+	n->views();
+	return n;
+}
+
+}
+
 extern "C" {
 
 SK_API sk_status sk_graph_create(sk_context *ctx, const sk_named_expr *outputs, size_t noutputs, sk_expr *const *inputs, size_t ninputs, sk_graph **out)
@@ -1510,6 +1553,8 @@ SK_API sk_status sk_graph_with_metadata(const sk_graph *g, const char *const *kv
 }
 
 /* the graph's metadata as a JSON object of strings */
+static std::string json_str(const std::string &t) { std::string r = "\""; for (char c : t) { if (c == '"' || c == '\\') r += '\\'; r += c; } return r + "\""; }
+
 static std::string metadata_json(const sk_graph *g)
 {
 	std::string s = "{";
@@ -1657,7 +1702,15 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 		for (size_t i = 0; i < e.first.size(); i++) outs += (i ? "," : "") + std::string("\"") + g->out_names[e.first[i]] + "\"";
 		walk(e.second.get(), outs + "]");
 	}
-	std::string s = "{\"metadata\":" + metadata_json(g) + ",\"plans\":[";
+	std::string s = "{\"metadata\":" + metadata_json(g) + ",";
+	{
+		const BatchInfo &bi = batch_info(g);
+		uint64_t runs, calls;
+		batch_counts(g, &runs, &calls);
+		if (bi.declared) s += std::string("\"batching\":{\"enabled\":") + (bi.ok ? "true" : "false") + (bi.ok ? "" : ",\"reason\":" + json_str(bi.reason))
+			+ ",\"coalesced_runs\":" + std::to_string(runs) + ",\"coalesced_calls\":" + std::to_string(calls) + "},";
+	}
+	s += "\"plans\":[";
 	for (size_t i = 0; i < seen.size(); i++) {
 		Compiled *c = seen[i].second;
 		uint64_t runs = c->runs.load();

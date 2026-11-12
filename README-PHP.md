@@ -53,6 +53,21 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
 - `Skein\set_waiter(fn($stream) => ...)` makes `compute()` inside a Fiber non-blocking on backends that can run asynchronously.
 - The waiter suspends the Fiber until the job's stream is readable.
 - pjrt, onnxruntime and iree run asynchronously; `Skein\data\Prefetch` uses this to make the next batch during a training step.
+- Fibers may call `compute()` on one graph, on different graphs on one device, or drive one `Generator` each, at the same time. Each call is its own job:
+  plans are shared and are safe to run concurrently (the backend serialises what must be serialised), and a call's results are its own. Without a waiter
+  (or outside a Fiber) `compute()` blocks as before; a `compute()` inside the waiter itself always blocks.
+
+**Dynamic batching** (on by default)
+- A graph declares a batch axis by naming an input dimension `batch`: `new Input('x', DType::Float32, ['batch', 512])`. libskein follows that axis through
+  the graph and checks that its rows never mix (a reduction, a reshape or a slice across the batch, an operation not known to keep rows apart are refused).
+  `$g->stats()['batching']` says whether it is enabled, and if not, why.
+- Concurrent `compute()` calls of fibers on such a graph are coalesced. The first starts at once; calls that arrive while it runs wait and then run as
+  one batch (up to `max_batch` rows, default 8), first come first served; each call gets its own rows back (or has them written into its destinations).
+- Context settings: `batching` (`'dynamic'` by default, or `'off'`), `max_batch`. Priority `'accurate'` (deterministic) does not coalesce, because a row's
+  numerics could then depend on the rows it ran with (a GEMM over 4 rows may sum in another order than over 1). Batched results equal the solo run within
+  the operations' contracts; they are bit-identical only with `'accurate'`.
+- Version 1: calls with the same per-row shapes coalesce (no ragged packing); a call larger than `max_batch` runs alone; backends that run asynchronously
+  (onnxruntime, pjrt, iree) coalesce; ggml and onnxruntime plans that replay CUDA graphs run synchronously, so their calls run one after another. Slot pools for per-sequence state (KV caches) are the next step.
 
 **Context and priority**
 Settings live in one immutable `Skein\Context` (`with*()` returns a copy): `priority`, `matmulPrecision`, `deterministic`, `fusedKernels`,

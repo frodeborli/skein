@@ -7,6 +7,7 @@
 #include "skein_arginfo.h"
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
 
 PHP_FUNCTION(Skein_set_waiter)
 {
@@ -23,7 +24,7 @@ PHP_FUNCTION(Skein_set_waiter)
 /* the waiter, or NULL when there is none or one is running already (a compute() inside a waiter stays synchronous) */
 zval *ps_waiter(void)
 {
-	if (PSG(in_waiter)) return NULL;
+	if (PSG(in_waiter) && PSG(in_waiter) == (EG(active_fiber) ? (void *)EG(active_fiber) : (void *)1)) return NULL;
 	if (PSG(call_waiter)) return PSG(call_waiter);
 	if (Z_TYPE(PSG(waiter)) == IS_UNDEF) return NULL;
 	return &PSG(waiter);
@@ -33,7 +34,7 @@ void ps_job_rshutdown(void)
 {
 	zval_ptr_dtor(&PSG(waiter));
 	ZVAL_UNDEF(&PSG(waiter));
-	PSG(in_waiter) = false;
+	PSG(in_waiter) = NULL;
 }
 
 static php_stream *job_stream(sk_job *job)
@@ -66,14 +67,20 @@ bool ps_job_wait_with(sk_job *job, zval *waiter)
 	if (!(s = job_stream(job))) { zend_throw_exception(zend_ce_exception, "Cannot make the stream of a job", 0); return false; }
 	php_stream_to_zval(s, &stream);
 	while (state == SK_JOB_RUNNING) {
-		PSG(in_waiter) = true;
+		void *prev = PSG(in_waiter);
+		PSG(in_waiter) = EG(active_fiber) ? (void *)EG(active_fiber) : (void *)1;
 		ZVAL_UNDEF(&ret);
 		call_user_function(NULL, NULL, waiter, &ret, 1, &stream);
-		PSG(in_waiter) = false;
+		PSG(in_waiter) = prev;
 		zval_ptr_dtor(&ret);
 		if (EG(exception)) { ok = false; break; }
+		/* readable: the job wants attention. That is its end, or (a call waiting for a coalesced run) its turn to start the next run: the waiter
+		 * is called again. A waiter that returned while nothing was readable returned early: the work is waited for here */
+		sk_waitable w;
+		struct pollfd pf = { -1, POLLIN, 0 };
+		bool readable = sk_job_waitable(job, &w) == SK_OK && (pf.fd = (int)w.handle, poll(&pf, 1, 0) > 0);
 		if (sk_job_poll(job, &state) != SK_OK && state == SK_JOB_RUNNING) { zval_ptr_dtor(&stream); ps_throw(); return false; }
-		if (state == SK_JOB_RUNNING) sk_job_wait(job, -1, &state);   /* a waiter that returned early: the work is waited for here */
+		if (state == SK_JOB_RUNNING && !readable) sk_job_wait(job, -1, &state);
 	}
 	zval_ptr_dtor(&stream);
 	if (!ok) {

@@ -62,7 +62,7 @@ ZEND_BEGIN_MODULE_GLOBALS(skein)
 	zend_string *ini_backend;
 	zval waiter;
 	zval *call_waiter;                /* the waiter of the running compute() (its context's, or its graph's); NULL: the default */
-	bool in_waiter;
+	void *in_waiter;                     /* the fiber (or 1: no fiber) whose waiter is running: compute() there blocks; other fibers go async */
 	bool ready;
 	/* Skein\eager(): the backend (NULL: off) and its options; the inputs' values (an array of Tensors) and their bindings; the generation */
 	zend_string *eager_backend;
