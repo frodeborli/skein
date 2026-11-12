@@ -13,7 +13,7 @@ use function Skein\{broadcast_to, cast, matmul, permute_dims, reshape, silu, sof
  * (mlp.experts.{gate,up,down}_proj: GGUF's ffn_*_exps); the chosen ones are taken from them (whole rows of a block-quantised tensor) and
  * dequantised, then multiplied as one batch.
  *
- * T tokens at once: each token's k experts are rows of the [T * k] chosen, each multiplied by its token's activation (ggml: one MUL_MAT_ID).
+ * B rows of T tokens at once: each token's k experts are rows of the [B, T * k] chosen, each multiplied by its token's activation (ggml: one MUL_MAT_ID).
  */
 class Qwen3Moe extends Llama
 {
@@ -22,20 +22,19 @@ class Qwen3Moe extends Llama
         $c = $this->config;
         $k = (int)$c['num_experts_per_tok'];
         $hid = $this->hiddenSize();
-        $t = $x->shape[1];   // [1, T, hid]: T an int or symbolic
-        $probs = softmax(cast(reshape($this->linear($x, $p . 'gate'), [$t, (int)$c['num_experts']]), DType::Float32), -1);
-        [$w, $idx] = topk($probs, $k, -1);   // [T, k]
+        [$b, $t] = [$x->shape[0], $x->shape[1]];   // [B, T, hid]: B and T ints or symbolic (the batch form: B rows of a slot pool)
+        $probs = softmax(cast(reshape($this->linear($x, $p . 'gate'), [$b, $t, (int)$c['num_experts']]), DType::Float32), -1);   // [B, T, experts]
+        [$w, $idx] = topk($probs, $k, -1);   // [B, T, k]
         if ($c['norm_topk_prob'] ?? true) $w = $w / sum($w, -1, true);
-        $n = $t * $k;
-        $idx = reshape($idx, [$n]);
-        $e = function (string $n) use ($p, $idx) {   // [T * k, out, in]: the chosen experts' rows of the stored tensor (block-quantised or not), then the compute dtype
+        $idx = reshape($idx, [$b, -1]);
+        $e = function (string $n) use ($p, $idx) {   // [B, T * k, out, in]: the chosen experts' rows of the stored tensor (block-quantised or not), then the compute dtype
             $name = $this->prefix . $p . "experts.$n.weight";
             return cast(take($this->weights->quantFormat($name) !== null ? $this->weights->quantized($name) : $this->weights->get($name), $idx, 0), $this->dtype);
         };
-        $xb = reshape(broadcast_to(reshape($x, [$t, 1, $hid]), [$t, $k, $hid]), [$n, 1, $hid]);   // each token's activation, once per chosen expert
+        $xb = reshape(broadcast_to(reshape($x, [$b, $t, 1, $hid]), [$b, $t, $k, $hid]), [$b, -1, 1, $hid]);   // each token's activation, once per chosen expert
         $a = fn($v, string $n) => $this->act($v, $this->prefix . $p . "experts.$n.weight");
-        $h = silu(matmul($a($xb, 'gate_proj'), permute_dims($e('gate_proj'), [0, 2, 1]))) * matmul($a($xb, 'up_proj'), permute_dims($e('up_proj'), [0, 2, 1]));   // [T * k, 1, ff]
-        $y = matmul($a($h, 'down_proj'), permute_dims($e('down_proj'), [0, 2, 1]));   // [T * k, 1, hid]
-        return reshape(sum(reshape($y, [$t, $k, $hid]) * reshape(cast($w, $this->dtype), [$t, $k, 1]), 1), [1, $t, $hid]);
+        $h = silu(matmul($a($xb, 'gate_proj'), permute_dims($e('gate_proj'), [0, 1, 3, 2]))) * matmul($a($xb, 'up_proj'), permute_dims($e('up_proj'), [0, 1, 3, 2]));   // [B, T * k, 1, ff]
+        $y = matmul($a($h, 'down_proj'), permute_dims($e('down_proj'), [0, 1, 3, 2]));   // [B, T * k, 1, hid]
+        return sum(reshape($y, [$b, $t, $k, $hid]) * reshape(cast($w, $this->dtype), [$b, $t, $k, 1]), 2);   // [B, T, hid]
     }
 }

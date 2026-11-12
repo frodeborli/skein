@@ -63,7 +63,9 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
   `$g->stats()['batching']` says whether it is enabled, and if not, why.
 - Concurrent `compute()` calls of fibers on such a graph are coalesced. The first starts at once; calls that arrive while it runs wait and then run as
   one batch (up to `max_batch` rows, default 8), first come first served; each call gets its own rows back (or has them written into its destinations).
-- Context settings: `batching` (`'dynamic'` by default, or `'off'`), `max_batch`. Priority `'accurate'` (deterministic) does not coalesce, because a row's
+- Context settings: `batching` (`'dynamic'` by default, or `'off'`), `max_batch`, `max_batch_tokens` (`Context::withBatching($mode, $maxBatch, $maxBatchTokens)`,
+  or the same keys among a backend's options). `max_batch_tokens` caps the tokens of a coalesced run: a call's tokens are its rows times the sizes of
+  its batched inputs' other symbolic dimensions (a sequence's T); 0 is no cap, the default outside a Generator. Priority `'accurate'` (deterministic) does not coalesce, because a row's
   numerics could then depend on the rows it ran with (a GEMM over 4 rows may sum in another order than over 1). Batched results equal the solo run within
   the operations' contracts; they are bit-identical only with `'accurate'`.
 - Version 1: calls with the same per-row shapes coalesce (no ragged packing). A call larger than `max_batch` runs in parts of at most `max_batch` rows
@@ -83,7 +85,14 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
   state a pool of S rows (Qwen3_5 has it; a row at position 0 starts with zero recurrent states). `new Generator($model, $maxLen, ['slots' => S])`
   (or `'auto'`: as many as fit next to the weights) serves S sequences: each `generate()` takes a free slot first come first served and holds it until
   its last token; while every slot is taken it waits through the waiter (`Skein\waiter()`, inside a Fiber). Concurrent `generate()` calls in fibers
-  coalesce into batches of up to `max_batch` rows. A pool of no slot is `Skein\DoesNotFitException` at once.
+  coalesce into batches of up to `max_batch` rows. A pool of no slot is `Skein\DoesNotFitException` at once. With slots the generator sets
+  `max_batch_tokens` (unless given) from the device's memory left after the weights and the pools (`Generator::$maxBatchTokens`, at most 8,192), and
+  feeds a prompt in chunks of at most that many tokens: a prefill of several prompts is several bounded runs, and the decode steps of the other
+  sequences run between its chunks (calls of other per-row shapes do not coalesce: a chunk runs, then the steps that waited).
+- Every model has the batch form: Qwen3_5, Llama (Llama 2/3, Qwen2/3, Mistral, Phi-3), Gemma3, Qwen3Moe (the chosen experts per row: [B, T * k]).
+- The waiter with fibers: each fiber is marked while its own waiter runs (a compute() there blocks); the marks are a set, so fibers may leave their
+  waiters in any order (round 29: they were saved and restored like a stack, and a fiber that had left could stay marked: its calls then ran
+  synchronously and a server's calls stopped coalescing; ggml/waiter_fibers.phpt).
 - `bindings/php/examples/chat/server.php`: an OpenAI-style `/v1/completions` server on fibers over one such Generator (`load.php` is its load test).
   The 27B at 8 concurrent sequences: docs/benchmarks/qwen38-27b-3090.md.
 
@@ -148,6 +157,7 @@ docblocks in `bindings/php/skein.stub.php` give the exact definitions.
 | `quantized($bytes, $format, $shape)` | a GGUF block-quantised tensor (q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k) over its raw bytes, zero-copy; `cast()` dequantises it bit-exactly as llama.cpp does |
 | `quantize($x, 'q8_1')` | llama.cpp's activation quantisation, bit-exact |
 | `quantize_blocks($x, 'q8_0' \| 'q4_k')` | a host Float32 tensor's GGUF blocks as bytes (a UInt8 tensor), bit-exact with llama-quantize (no importance matrix); `quantized()` reads them back |
+| `dequantize_blocks($blocks, $format, $shape)` | GGUF blocks (any format `quantized()` reads) back to a host Float32 tensor without a graph: the values of `cast(quantized(...), Float32)` (`Weights::rows()` of a quantised embedding table, one token a step) |
 
 **Exactness and tolerances**
 - Exact operations are bit-identical across backends.

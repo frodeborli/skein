@@ -592,3 +592,44 @@ Qwen3.8-27B Q4_K_M, slots 8, ggml-cuda; aggregate decode tok/s at B = 1/2/4/8, f
   their callers (core, `Batcher::owed`).
 - Not yet: about 12 ms a step per row beyond the first on the 27B (B = 8: 117 ms against 31 ms), not the products (llama.cpp's B = 8 step with the same
   kernels takes 77 ms). Prefill of B coalesced prompts is one plan of B * T tokens (B = 8 x 128: 1,024 tokens of Float32 activations).
+
+## Round 29: batched decode made fast
+
+The 27B (Q4_K_M, ggml-cuda, 3090, driver 580), aggregate decode tok/s at B = 1/2/4/8 (`skein_batch.php`): round 28 31.9 / 49.1 / 62.5 / 68.3, now
+see docs/benchmarks/qwen38-27b-3090.md. One sequence through a slot (B = 1) runs as fast as the plain step without slots (36.3 against 35.7).
+Found with nsys (`--cuda-graph-trace=node`: the kernels inside ggml-cuda's CUDA graphs; `QdstrmImporter`, then `nsys export -t sqlite`), in the order found:
+
+- **The reset of a recurrent state at position 0** (`where(equal(positions, 0), 0, take(pool, slots))`) was a select: both sides concatenated as pairs of
+  rows, then a get_rows, every step, for every linear-attention layer (48 on the 27B: 3 MB states), plus ~6 scalar kernels per `equal`. 2.6 ms a step at
+  B = 1. Now a pattern (`Tr::slot_reset`): c = equal(x, k) per row with x and the slots read on the host, a scalar fill, the pool an input read only by
+  this take and written back by set_rows at the same slots. The rows that start a sequence are filled in place before the run (`SlotReset`: a memset for
+  0); the where is the take (a view at B = 1). The pool's rows are written by the set_rows anyway, so filling them first changes nothing else.
+- **take(pool, slots) of B rows** was a view per row and a chain of B - 1 concats: B^2 / 2 rows copied (the 27B at B = 8: 26 ms a step). Now one
+  `ggml_get_rows` of whole rows (ggml-cuda's vectorised kernel copies 3 MB rows at memory speed: the note of round 28 about slow get_rows was the
+  scalar kernel, for rows of one element); the slots are bounds-checked on the host before the run (`slot_checks`).
+- **Views made of a slot view** (a reshape of the take's view, which `sum` or a cast made) kept the offset the slot view had when they were made: a row
+  in any slot but 0 read slot 0's state. Every view derived from a slot view is now found after translation (`Plan::slot_deps`) and moved with it each
+  run. Regression: tests/slots.inc (the reset of a pool state, B = 1 and 3, fills 0 and 1.5, an infinity and a NaN in the reset rows).
+- The gated delta rule's new state went through a copy (`ggml_cont` of a contiguous view) before set_rows: read where ggml made it.
+- **argmax of B rows** (a batched step's `next`): the two-pass pattern took one row only, and B rows ran as the decomposition, a select over
+  [B, vocabulary] (2.4 ms at B = 8). Now every row at once (positions held in Float32: below 2^24 elements). Test: ggml/argmax_rows.phpt.
+- **take along an axis of size 1** (the last token of a decode step, `take(x, t - 1, 1)` with T = 1) is x itself: no permute, get_rows and permute back.
+
+After these the GPU time of a B = 8 step was 68 ms, the step 83 ms: **the host**. Per call of a sequence 1.6 ms (the 8th, which launches the coalesced
+run, 3.4 ms), measured by timing the fibers' resumes against the plugin's runs (`SKEIN_GGML_TRACE` now prints the time since the last run):
+- the host embedding lookup (`Weights::rows()` of a quantised table) built and compiled a graph per call (0.76 ms): `Skein\dequantize_blocks()` (0.16 ms);
+- `prepare()` went through 131 bindings by name, chose the backend and built the shape signature as strings every call (0.5 ms): the last call's
+  preparation is remembered (`Bound::Memo`: the same names in the same places, the same dtypes, devices and shapes, the same policy, the same backend
+  registry and context options);
+- a launch looked up every input of every call by name (131 x 8 x 131 string compares in `compatible()` and the bindings): an index per queued call.
+Per call now about 0.8 ms (0.3 ms in libskein, the rest PHP), the launch 1 ms.
+
+Remaining at B = 8 (GPU, per step): the products 42 ms (mmvq with 8 columns: twice its B = 1 time), flash attention per row 3 ms (one kernel per row per
+layer), the states' gather and set_rows 5.6 ms (both copy B x 3 MB per layer; llama.cpp copies them as well).
+
+The batch form of the other models (Llama, Gemma3, Qwen3Moe; skein-std): the same slot pools and leading batch axis as Qwen3_5. For the mixture of
+experts two patterns took rows of a higher rank: the router (`Tr::moe_router`, softmax -> topk -> normalised, now over the rows of [E, T, B]; the
+top-k indices are a view of the sort, made contiguous before their reshape), and the expert products (`ggml_mul_mat_id` with the leading dims of the
+4-D batch form as rows). The batch analysis lets `broadcast_to` read the batch size at the axis the broadcast value already carries the batch on
+(each token's activation, once per chosen expert). Test: ggml/experts_batch.phpt. Slot gates (B = 1, B = 2, 40 tokens) identical on ggml-cuda and
+ggml-vulkan for Llama-3.2-1B, gemma-3-1b, Qwen3-1.7B and Qwen3-30B-A3B (the MoE without the Float32 near-tie check: its second copy does not fit).
