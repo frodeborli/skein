@@ -63,7 +63,8 @@ t('autoTune: a device more than 15% off at its spot-check is measured anew (stal
 t('autoTune: two processes tuning two models into one file at once: both models and every measurement are in it (a lock, the file read again under it, a rename)', function () {
     $f = tune_file();
     $args = [];
-    $cmd = explode("\0", rtrim((string)file_get_contents('/proc/self/cmdline'), "\0"));
+    $cmd = is_readable('/proc/self/cmdline') ? explode("\0", rtrim((string)file_get_contents('/proc/self/cmdline'), "\0"))
+        : preg_split('/\s+/', trim((string)shell_exec('ps -o args= -p ' . getmypid())));   // (no /proc: macOS; paths without spaces)
     for ($i = 1; $i < count($cmd) && !str_ends_with($cmd[$i], '.php'); $i++) $args[] = $cmd[$i];
     $code = 'require ' . var_export(dirname(__DIR__) . '/vendor/autoload.php', true) . '; Skein\models\load($argv[1])->autoTune($argv[2], ["reference:cpu"], [1, 2, 4]); echo "done\n";';
     $ps = [];

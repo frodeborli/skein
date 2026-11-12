@@ -45,7 +45,7 @@ foreach (['batch', 'fixed'] as $kind) {
             $in['pool'] = $in['pool']->to(new Skein\ggml\Device($d0));
         }
         $run = function (Graph $g, array $in) use ($kind, $rows, $n, $F) {   // (a pool is written into its destination: the batched form)
-            if ($kind !== 'batch') return $g->compute($in);
+            if ($kind !== 'batch') return @$g->compute($in);   // (the stages-one-after-another path warns where a pinned stage is the CPU)
             $into = ['a' => $F(array_fill(0, $rows * $n, 0.0), [$rows, $n]), 'b' => $F(array_fill(0, $rows * $n, 0.0), [$rows, $n]), 'out.pool' => $in['pool']];
             $g->computeInto($into, $in);
             return $into;
