@@ -37,6 +37,8 @@
 #include <cstring>
 #include <functional>
 #include <deque>
+#include <mutex>
+#include <condition_variable>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -48,6 +50,8 @@ namespace {
 
 const sk_host_api *host;
 constexpr int DEV_BASE = 100;
+/* the plugin's state (devices, weight caches, plans) is touched by the runs of the async worker and by the caller's thread: one lock */
+std::recursive_mutex g_mu;
 
 sk_status fail(sk_status st, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 sk_status fail(sk_status st, const char *fmt, ...)
@@ -179,6 +183,7 @@ size_t pooled = 0;
 
 void gt_deleter(DLManagedTensorVersioned *m)
 {
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	GT *g = (GT *)m->manager_ctx;
 	{
 		std::lock_guard<std::mutex> lk(gt_mu);
@@ -2280,6 +2285,7 @@ bool g_supports(void *, const sk_program *p, char *why, size_t whylen)
 
 sk_status g_compile(void *, const sk_program *p, const char *const *options, size_t n, void **plan_out)
 {
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	std::unique_ptr<Plan> pl(new Plan());
 	char why[400] = "";
 	pl->dev = option_device(options, n);
@@ -2351,15 +2357,60 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	return SK_OK;
 }
 
-void g_free(void *, void *plan) { delete (Plan *)plan; }
+void g_free(void *, void *plan) { std::lock_guard<std::recursive_mutex> lk(g_mu); delete (Plan *)plan; }
 
 sk_status g_run(void *, void *plan, const DLManagedTensorVersioned *const *, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
 {
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	return run_plan((Plan *)plan, inputs, scalars, outputs);
+}
+
+/* asynchronous runs: one worker thread runs them in order (a device runs one graph at a time) and completes them; a run that fails is handed
+ * back (SK_E_UNSUPPORTED), and libskein makes it again synchronously, where the error is worded on the caller's thread */
+struct ARun { Plan *p; const DLManagedTensorVersioned *const *inputs; const sk_scalar *scalars; DLManagedTensorVersioned **outputs; uint32_t nout; sk_completion *done; };
+struct AQ { std::mutex mu; std::condition_variable cv; std::deque<ARun> q; bool started = false; };
+AQ &aq_get() { static AQ *a = new AQ; return *a; }   /* (never destroyed: the detached worker waits on it until the process ends) */
+
+void aq_worker()
+{
+	for (;;) {
+		ARun r;
+		{
+			AQ &a = aq_get();
+			std::unique_lock<std::mutex> lk(a.mu);
+			a.cv.wait(lk, [&a] { return !a.q.empty(); });
+			r = a.q.front();
+			a.q.pop_front();
+		}
+		std::vector<bool> given(r.nout);
+		for (uint32_t k = 0; k < r.nout; k++) given[k] = r.outputs[k] != nullptr;
+		sk_status st;
+		{
+			std::lock_guard<std::recursive_mutex> lk(g_mu);
+			st = run_plan(r.p, r.inputs, r.scalars, r.outputs);
+			if (st != SK_OK) for (uint32_t k = 0; k < r.nout; k++) if (!given[k] && r.outputs[k]) { if (r.outputs[k]->deleter) r.outputs[k]->deleter(r.outputs[k]); r.outputs[k] = nullptr; }
+		}
+		host->complete(r.done, st == SK_OK ? SK_OK : SK_E_UNSUPPORTED, nullptr);
+	}
+}
+
+sk_status g_run_async(void *, void *plan, const DLManagedTensorVersioned *const *, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs, sk_completion *done)
+{
+	Plan *p = (Plan *)plan;
+	AQ &a = aq_get();
+	std::lock_guard<std::mutex> lk(a.mu);
+	if (!a.started) {
+		try { std::thread(aq_worker).detach(); } catch (...) { return SK_E_UNSUPPORTED; }
+		a.started = true;
+	}
+	a.q.push_back(ARun{ p, inputs, scalars, outputs, p->p ? p->p->noutputs : 0, done });
+	a.cv.notify_one();
+	return SK_OK;
 }
 
 sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *dst_device, DLManagedTensorVersioned **out)
 {
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	GT *sg = gt_of(src);
 	int d = dev_by_name(dst_device);
 	if (d >= 0) {   /* into ggml memory: from the host or from a ggml device */
@@ -2410,6 +2461,7 @@ sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *ds
 
 sk_status g_copy(void *, DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src)
 {
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	GT *dg = gt_of(dst), *sg = gt_of(src);
 	if (!dg && !sg) return SK_E_UNSUPPORTED;
 	if (dg && sg) { if (ggml_nbytes(dg->t) != ggml_nbytes(sg->t)) return SK_E_UNSUPPORTED; ggml_backend_tensor_copy(sg->t, dg->t); dg->layout = sg->layout; return SK_OK; }
@@ -2466,6 +2518,7 @@ bool process_mem(const std::string &phys, uint64_t *used);
 /* the memory this process holds on the card (NVML: what a placement learns per card, as the onnxruntime plugin reports it), else all in use on it */
 sk_status g_memory(void *, const char *device, uint64_t *used, uint64_t *total)
 {
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	int d = dev_by_name(device);
 	if (d < 0) return SK_E_UNSUPPORTED;
 	size_t fr = 0, tot = 0;
@@ -2599,6 +2652,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.compile = g_compile;
 	b.free_plan = g_free;
 	b.run = g_run;
+	b.run_async = g_run_async;
 	b.transfer = g_transfer;
 	b.copy = g_copy;
 	b.shutdown = g_shutdown;

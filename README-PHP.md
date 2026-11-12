@@ -67,7 +67,7 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
   numerics could then depend on the rows it ran with (a GEMM over 4 rows may sum in another order than over 1). Batched results equal the solo run within
   the operations' contracts; they are bit-identical only with `'accurate'`.
 - Version 1: calls with the same per-row shapes coalesce (no ragged packing); a call larger than `max_batch` runs alone; backends that run asynchronously
-  (onnxruntime, pjrt, iree) coalesce; ggml and onnxruntime plans that replay CUDA graphs run synchronously, so their calls run one after another. Slot pools for per-sequence state (KV caches) are the next step.
+  (onnxruntime, pjrt, iree, ggml: a worker thread of the plugin runs its runs in order) coalesce; onnxruntime plans that replay CUDA graphs run synchronously, so their calls run one after another. Slot pools for per-sequence state (KV caches) are the next step.
 
 **Context and priority**
 Settings live in one immutable `Skein\Context` (`with*()` returns a copy): `priority`, `matmulPrecision`, `deterministic`, `fusedKernels`,
