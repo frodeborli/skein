@@ -633,3 +633,11 @@ top-k indices are a view of the sort, made contiguous before their reshape), and
 4-D batch form as rows). The batch analysis lets `broadcast_to` read the batch size at the axis the broadcast value already carries the batch on
 (each token's activation, once per chosen expert). Test: ggml/experts_batch.phpt. Slot gates (B = 1, B = 2, 40 tokens) identical on ggml-cuda and
 ggml-vulkan for Llama-3.2-1B, gemma-3-1b, Qwen3-1.7B and Qwen3-30B-A3B (the MoE without the Float32 near-tie check: its second copy does not fit).
+
+**The form of a batched product per backend** (one 2-D weight times activations [K, T, B]): ggml-cuda flattens the batch into the columns of one
+product ([K, T * B]: its block-quantised products as a batch read the weight once per entry); ggml-vulkan keeps the batch form (2 rows of the
+0.8B: 136 tok/s as a batch, 48 flattened); ggml-metal keeps the batch form: measured on the Mac (`runs/r29/bbench.php`, B fibers
+over 8 slots, aggregate tok/s at B = 1/2/4/8), both forms give the same within 0.5 %: Qwen3-1.7B Q8_0 42.9 / 73.4 / 84.2 / 87.8 (flattened
+42.7 / 73.3 / 84.1 / 87.7), Llama-3.2-1B Q4_K_M 88.9 / 126.6 / 137.5 / 141.9 (88.5 / 126.3 / 137.1 / 141.6), Mistral-7B Q4_K_M 18.6 / 26.1 / 26.6 /
+26.5 (the same). ggml-metal's mul_mv kernels read a broadcast weight once for the whole batch, so the form makes no difference there; the batch
+form is kept (no reshape around the product). Metal's scaling stops at B = 4 for another reason (not the products; not investigated).
