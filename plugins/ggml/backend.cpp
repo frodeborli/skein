@@ -285,6 +285,19 @@ struct Plan;
 struct OutSpec { int32_t step; ggml_tensor *t = nullptr; int dt = -1; int alias_input = -1; int layout = 0; };
 
 /* an input leaf bound per run: the program input index, its leaf, how it arrives */
+/* the graphs' own memory (activations), one per device for every plan: the plans run one at a time (g_mu), so they share it, as large as the largest
+ * (a plan per composition of a batch, per prefill chunk: their memory added up did not fit next to a 27B model). A plan allocates again when another
+ * ran since its last run */
+struct SharedAlloc {
+	ggml_gallocr_t ga = nullptr;
+	const void *last = nullptr;   /* the plan whose tensors the memory holds */
+	~SharedAlloc() { if (ga) ggml_gallocr_free(ga); }
+};
+std::map<int, std::weak_ptr<SharedAlloc>> shared_allocs;   /* device -> its memory (g_mu) */
+
+/* the address of a large input before it is bound or uploaded (never read: every run binds or uploads it first) */
+alignas(256) char lazy_mark[256];
+
 struct InSpec { int32_t step; int index; ggml_tensor *leaf = nullptr; int dt = -1; bool alias_target = false; int layout = 0; };
 
 /* host-made inputs (positions, masks) computed from a program input before each run */
@@ -306,11 +319,17 @@ struct Plan {
 	ggml_backend_t be = nullptr;
 	const sk_program *p = nullptr;
 	ggml_context *wctx = nullptr, *ictx = nullptr, *gctx = nullptr;
+	ggml_context *lctx = nullptr;               /* large inputs (16 MB and more: slot pools, caches): no memory of their own until a run uploads one */
+	std::vector<ggml_backend_buffer_t> lbufs;   /* the memory of those that a run uploaded */
 	ggml_backend_buffer_t wbuf = nullptr, ibuf = nullptr;
 	ggml_cgraph *gf = nullptr;
-	ggml_gallocr_t galloc = nullptr;
+	std::shared_ptr<SharedAlloc> alloc;   /* the device's graph memory */
+	std::vector<ggml_tensor *> placed;    /* the tensors it places there (no memory before the first run): cleared before it places them again */
+	bool placed_known = false;
 	std::vector<InSpec> ins;
 	std::vector<std::pair<int, ggml_tensor *>> scalars;   /* scalar index, leaf (Float32 [1]) */
+	std::vector<std::pair<int, uint32_t>> scalar_held;     /* per scalar: its step's dtype (-2: not looked up yet), the bits of the value its leaf holds
+	                                                        * (uploaded when it changes: a slot pool's step has hundreds of constants, each upload a sync) */
 	std::vector<OutSpec> outs;
 	std::vector<Aux> aux;
 	std::vector<SlotView> slot_views;
@@ -321,10 +340,12 @@ struct Plan {
 	std::mutex run_mu;
 	~Plan()
 	{
-		if (galloc) ggml_gallocr_free(galloc);
+		if (alloc && alloc->last == this) alloc->last = nullptr;   /* (a later plan at this address is not this one) */
 		if (ibuf) ggml_backend_buffer_free(ibuf);
 		if (gctx) ggml_free(gctx);
 		if (ictx) ggml_free(ictx);
+		for (ggml_backend_buffer_t b : lbufs) ggml_backend_buffer_free(b);
+		if (lctx) ggml_free(lctx);
 		if (wctx) ggml_free(wctx);
 	}
 };
@@ -339,6 +360,7 @@ std::map<std::string, WEntry> wcache;   /* key (device, source, transform) -> wh
 /* ---- the translation ---- */
 
 const uint8_t *param_bytes(const sk_program *p, int32_t slot);
+bool host_readable(const sk_program *p, int32_t k);
 
 struct Tr {
 	Plan *pl;
@@ -347,6 +369,7 @@ struct Tr {
 	ggml_context *g;               /* graph tensors */
 	ggml_context *w;               /* weights */
 	ggml_context *in;              /* inputs and scalars */
+	ggml_context *lin;             /* large inputs (Plan::lctx) */
 	std::vector<Val> v;
 	std::vector<std::vector<Val>> res;   /* steps with several results */
 	std::vector<uint32_t> uses;   /* per step: its readers (steps and outputs of the program) */
@@ -376,7 +399,8 @@ struct Tr {
 	std::map<std::pair<ggml_tensor *, bool>, ggml_tensor *> signed_sin;   /* rope: the sin table with the signs of rot(x) ([-sin1, sin2], or -sin on the first of
 	                                                                         * each pair), once for every layer that reads it */
 	std::map<ggml_tensor *, int32_t> param_of;
-	std::set<ggml_tensor *> heads_t;   /* results in LAYOUT_HEADS_T */   /* the weights (Float16, BFloat16): their step */
+	std::set<ggml_tensor *> heads_t;   /* results in LAYOUT_HEADS_T */
+	std::set<int32_t> pool_heads_t;    /* set_rows steps that write a slot pool held in LAYOUT_HEADS_T (gated_delta_rule's states) */   /* the weights (Float16, BFloat16): their step */
 	ggml_tensor *f32(ggml_tensor *t)
 	{
 		if (t->type == GGML_TYPE_F32) return t;
@@ -438,12 +462,17 @@ struct Tr {
 		return cont(t);
 	}
 	/* c ? a : b, elementwise, exact for every value (infinities and NaN too, which a product with c is not): the pair (a, b) of each element as two
-	 * rows, of which get_rows picks row 1 - c */
+	 * rows, of which get_rows picks row 1 - c. A c that is the same along the inner dimensions (a choice per row: a slot's states reset at position 0)
+	 * picks whole rows of those dimensions (get_rows of one-element rows is slow: 190 us for a million elements on ggml-cuda) */
 	ggml_tensor *select(ggml_tensor *c, ggml_tensor *a, ggml_tensor *b, const int64_t ne[4])
 	{
-		int64_t n = ne[0] * ne[1] * ne[2] * ne[3];
-		ggml_tensor *pairs = ggml_concat(g, ggml_reshape_3d(g, full_f32(a, ne), 1, 1, n), ggml_reshape_3d(g, full_f32(b, ne), 1, 1, n), 1);   /* [1, 2, n] */
-		ggml_tensor *idx = ggml_cast(g, ggml_reshape_2d(g, ggml_scale_bias(g, full_f32(c, ne), -1.0f, 1.0f), 1, n), GGML_TYPE_I32);   /* [1, n] */
+		int64_t n = ne[0] * ne[1] * ne[2] * ne[3], len = 1;
+		int j = 0;
+		while (j < 4 && c->ne[j] == 1) len *= ne[j++];
+		int64_t rows = n / len, cne[4] = { 1, 1, 1, 1 };
+		for (int q = j; q < 4; q++) cne[q] = ne[q];
+		ggml_tensor *pairs = ggml_concat(g, ggml_reshape_3d(g, full_f32(a, ne), len, 1, rows), ggml_reshape_3d(g, full_f32(b, ne), len, 1, rows), 1);   /* [len, 2, rows] */
+		ggml_tensor *idx = ggml_cast(g, ggml_reshape_2d(g, ggml_scale_bias(g, full_f32(c, cne), -1.0f, 1.0f), 1, rows), GGML_TYPE_I32);   /* [1, rows] */
 		return ggml_reshape_4d(g, ggml_get_rows(g, pairs, idx), ne[0], ne[1], ne[2], ne[3]);
 	}
 	/* a constant of the shape ne */
@@ -681,7 +710,8 @@ bool Tr::step(uint32_t i)
 			const sk_step &q = p->steps[j];
 			if (q.kind == SK_STEP_OP && q.op == SKOP_ATTENTION_KV && (q.operands[3] == (int32_t)i || q.operands[4] == (int32_t)i) && attr_i(q, "cache_layout", 0) == 1 && s.ndim == 4 && s.dims[0] == 1) rows2d = true;
 		}
-		ggml_tensor *leaf = rows2d ? ggml_new_tensor_2d(in, t, ne[0] * ne[1], ne[2]) : ggml_new_tensor_4d(in, t, ne[0], ne[1], ne[2], ne[3]);
+		ggml_context *ic = ggml_row_size(t, ne[0]) * (size_t)(ne[1] * ne[2] * ne[3]) >= ((size_t)16 << 20) ? lin : in;   /* (a slot pool: memory per plan for nothing, it is bound) */
+		ggml_tensor *leaf = rows2d ? ggml_new_tensor_2d(ic, t, ne[0] * ne[1], ne[2]) : ggml_new_tensor_4d(ic, t, ne[0], ne[1], ne[2], ne[3]);
 		ggml_set_input(leaf);
 		InSpec is; is.step = (int32_t)i; is.index = s.index; is.leaf = leaf; is.dt = s.dtype;
 		pl->ins.push_back(is);
@@ -1029,9 +1059,16 @@ bool Tr::step(uint32_t i)
 			if (wt->ne[2] % xa->ne[2] || wt->ne[3] % xa->ne[3]) return no("a product whose batch dimensions do not broadcast");
 			xa = ggml_repeat(g, f32(xa), ggml_new_tensor_4d(g, GGML_TYPE_F32, xa->ne[0], xa->ne[1], wt->ne[2], wt->ne[3]));
 		}
+		/* one weight for a batch of activations ([K, T, B]): the rows of the batch as the columns of one product ([K, T * B]); as a batch, ggml-cuda's
+		 * products of a block-quantised weight read the weight once per batch entry (a batched decode step of a 27B model took B times as long).
+		 * Not on Vulkan: there the batch form is the faster (a 2-row slot decode of Qwen3.5-0.8B: 136 tok/s as a batch, 48 flattened) */
+		int64_t xne[4] = { xa->ne[0], xa->ne[1], xa->ne[2], xa->ne[3] };
+		bool flat = cuda && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->ne[2] * xa->ne[3] > 1;
+		if (flat) xa = ggml_reshape_2d(g, xa, xne[0], xne[1] * xne[2] * xne[3]);
 		r = ggml_mul_mat(g, wt, xa);
 		ggml_mul_mat_set_prec(r, GGML_PREC_F32);
 		if (xa->type != GGML_TYPE_F32 && !runs(r)) { r = ggml_mul_mat(g, wt, f32(xa)); ggml_mul_mat_set_prec(r, GGML_PREC_F32); }
+		if (flat) r = ggml_reshape_4d(g, r, r->ne[0], xne[1], xne[2], xne[3]);
 		r = as_dt(r, dt);
 		break;
 	}
@@ -1172,6 +1209,19 @@ bool Tr::step(uint32_t i)
 			break;
 		}
 		if (s.iv[0] != 0 || x.ndim < 2 || ix.ndim > 2) return no("take() other than along the first axis");
+		if (x.kind == SK_STEP_INPUT && ix.ndim == 1 && host_readable(p, s.operands[1]) && !SK_DTYPE_IS_QUANT(dt) && ggml_is_contiguous(O(0).t) && O(0).t->view_offs == 0) {
+			/* rows of an input (a slot pool's states) at indices read on the host: a view of each row, its offset set before each run (SlotView); no copy
+			 * for one row (ggml-cuda's get_rows of rows this long runs at a few GB/s). Each view in its final shape: a reshape of a view keeps the offset
+			 * the view had when the reshape was made */
+			ggml_tensor *src = O(0).t;
+			int64_t rowlen = ggml_nelements(src) / x.dims[0], B = ix.dims[0];
+			size_t es = ggml_element_size(src), rb = (size_t)rowlen * es;
+			auto row = [&](int64_t b, ggml_tensor *vw) { SlotView sv; sv.view = vw; sv.slot_step = s.operands[1]; sv.b = b; sv.stride = rb; pl->slot_views.push_back(sv); return vw; };
+			if (B == 1) r = row(0, ggml_view_4d(g, src, ne[0], ne[1], ne[2], ne[3], (size_t)ne[0] * es, (size_t)(ne[0] * ne[1]) * es, (size_t)(ne[0] * ne[1] * ne[2]) * es, 0));
+			else for (int64_t b = 0; b < B; b++) { ggml_tensor *vw = row(b, ggml_view_2d(g, src, rowlen, 1, rb, 0)); r = r ? ggml_concat(g, r, vw, 1) : vw; }
+			r = as_dt(B == 1 ? r : shaped(r, ne), dt);
+			break;
+		}
 		ggml_tensor *idx = O(1).t, *src = cont(O(0).t);
 		if (idx->type != GGML_TYPE_I32) return no("take() with indices of type %s", ggml_type_name(idx->type));
 		int64_t rowlen = ggml_nelements(src) / x.dims[0];
@@ -1748,6 +1798,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		if (!r) r = runs(ggml_set_rows(g, a, f32(rows), ix));
 		if (!r) return no("set_rows: ggml's SET_ROWS does not run these types here");
 		v[i] = { ggml_reshape_4d(g, r, pool->ne[0], pool->ne[1], pool->ne[2], pool->ne[3]), ps.dtype };
+		if (pool_heads_t.count((int32_t)i)) heads_t.insert(v[i].t);   /* (the states in ggml's order: so is the pool it writes) */
 		for (InSpec &is : pl->ins) if (is.step == s.operands[0]) is.alias_target = true;
 		return true;
 	}
@@ -1785,8 +1836,31 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		}
 		if (out_direct && ss.kind == SK_STEP_INPUT && uses[s.operands[5]] == 1 && ss.dtype == SK_FLOAT32 && dk == dv)
 			for (InSpec &is : pl->ins) if (is.step == s.operands[5] && !is.alias_target) sin = &is;
+		/* a slot pool of states: the state take(pool, slots) (or where(c, x, it), c per row, x a scalar), the new state written back only by
+		 * set_rows(pool, slots, it), a result of the program; the pool's memory then holds ggml's order (no transposes in and out at every step) */
+		if (!sin && dk == dv && !check) {
+			int32_t k5 = s.operands[5], tk = k5;
+			const sk_step &w5 = p->steps[k5];
+			auto ones = [&](const sk_step &x, int from) { for (int d = from; d < x.ndim; d++) if (x.dims[d] != 1) return false; return true; };
+			if (w5.kind == SK_STEP_OP && w5.op == SKOP_WHERE && uses[k5] == 1 && ones(p->steps[w5.operands[0]], 1) && ones(p->steps[w5.operands[1]], 0)) tk = w5.operands[2];
+			const sk_step &t = p->steps[tk];
+			int32_t pool = t.kind == SK_STEP_OP && t.op == SKOP_TAKE && t.iv[0] == 0 && uses[tk] == 1 ? t.operands[0] : -1;
+			if (pool >= 0 && p->steps[pool].kind == SK_STEP_INPUT && p->steps[pool].dtype == SK_FLOAT32 && uses[pool] == 2) {
+				int32_t sr = -1;
+				for (uint32_t j = i + 1; j < p->nsteps && sr < 0; j++) {
+					const sk_step &rs = p->steps[j];
+					if (rs.kind != SK_STEP_OP || rs.op != SKOP_RESULT || rs.operands[0] != (int32_t)i || rs.iv[0] != 1 || uses[j] != 1) continue;
+					for (uint32_t q = j + 1; q < p->nsteps && sr < 0; q++) {
+						const sk_step &w = p->steps[q];
+						if (w.kind != SK_STEP_OP || w.op != SKOP_SET_ROWS || w.operands[0] != pool || w.operands[1] != t.operands[1] || w.operands[2] != (int32_t)j || uses[q] != 1) continue;
+						for (uint32_t o = 0; o < p->noutputs; o++) if (p->outputs[o] == (int32_t)q) sr = (int32_t)q;
+					}
+				}
+				if (sr >= 0) for (InSpec &is : pl->ins) if (is.step == pool) { is.layout = LAYOUT_HEADS_T; pool_heads_t.insert(sr); sin = &is; }
+			}
+		}
 		if (sin) sin->layout = LAYOUT_HEADS_T;
-		ggml_tensor *s0 = sin ? O(5).t : ggml_cont(g, ggml_transpose(g, ggml_reshape_4d(g, f32(cont(O(5).t)), dv, dk, Hv, B)));
+		ggml_tensor *s0 = sin ? f32(cont(O(5).t)) : ggml_cont(g, ggml_transpose(g, ggml_reshape_4d(g, f32(cont(O(5).t)), dv, dk, Hv, B)));
 		ggml_tensor *r = runs(ggml_gated_delta_net(g, q, k, vv, gg, bb, s0, 1));
 		if (!r) return no("gated_delta_rule: ggml's GATED_DELTA_NET does not run these shapes here");
 		ggml_tensor *o = ggml_view_4d(g, r, dv, Hv, T, B, dv * 4, dv * Hv * 4, dv * Hv * T * 4, 0);
@@ -1971,7 +2045,8 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 	pl->gctx = ggml_init(gp);
 	pl->wctx = ggml_init(wp);
 	pl->ictx = ggml_init(wp);
-	tr.g = pl->gctx; tr.w = pl->wctx; tr.in = pl->ictx;
+	pl->lctx = ggml_init(wp);
+	tr.g = pl->gctx; tr.w = pl->wctx; tr.in = pl->ictx; tr.lin = pl->lctx;
 	tr.v.resize(p->nsteps);
 	tr.lazy.resize(p->nsteps);
 	tr.uses.assign(p->nsteps, 0);
@@ -2047,10 +2122,14 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 
 /* ---- run ---- */
 
-void scalar_into(ggml_tensor *t, const sk_scalar &sc, int dt)
+void scalar_into(ggml_tensor *t, const sk_scalar &sc, int dt, std::pair<int, uint32_t> &held, bool fresh)
 {
 	float f = dt >= 0 && dt != SK_FLOAT32 && dt != SK_FLOAT16 && dt != SK_BFLOAT16 && dt != SK_FLOAT64 ? (float)sc.i : (float)sc.d;
+	uint32_t bits;
+	memcpy(&bits, &f, 4);
+	if (!fresh && bits == held.second) return;
 	ggml_backend_tensor_set(t, &f, 0, 4);
+	held.second = bits;
 }
 
 /* every element of a small integer input (host Int64 or Int32, or a ggml tensor holding Int32) */
@@ -2186,6 +2265,17 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			continue;
 		}
 		if (t->dl_tensor.device.device_type != kDLCPU || !contiguous(t->dl_tensor)) return fail(SK_E_UNSUPPORTED, "ggml: an input in memory it cannot read (a contiguous host or ggml tensor)");
+		if (leaf->data == lazy_mark) {   /* a large input uploaded: memory of its own from now on (its views follow) */
+			ggml_backend_buffer_t lb = ggml_backend_alloc_buffer(pl->be, ggml_nbytes(leaf));
+			if (!lb) { for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; } for (auto *m : made) if (m) m->deleter(m); return fail(SK_E_DEVICE, "ggml: no memory for an input"); }
+			pl->lbufs.push_back(lb);
+			leaf->data = nullptr;
+			ggml_backend_tensor_alloc(lb, leaf, ggml_backend_buffer_get_base(lb));
+			for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {
+				ggml_tensor *n = ggml_graph_node(pl->gf, k);
+				if (n->view_src == leaf) { n->data = (char *)leaf->data + n->view_offs; n->buffer = lb; }
+			}
+		}
 		const uint8_t *src = (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset;
 		if (is.dt == SK_FLOAT64) {   /* a Float64 scalar as Float32 */
 			double d; float f;
@@ -2201,10 +2291,16 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			if (is.layout == LAYOUT_HEADS_T) heads_transpose(leaf, pl->dev);   /* from the host: into ggml's order */
 		}
 	}
+	if (pl->scalar_held.size() != pl->scalars.size()) pl->scalar_held.assign(pl->scalars.size(), { -2, 0 });
 	for (size_t k = 0; k < pl->scalars.size(); k++) {
-		int32_t step = -1;
-		for (uint32_t i = 0; i < p->nsteps && step < 0; i++) if (p->steps[i].kind == SK_STEP_OP && p->steps[i].op == SKOP_CONSTANT && p->steps[i].index == pl->scalars[k].first) step = (int32_t)i;
-		scalar_into(pl->scalars[k].second, scalars[pl->scalars[k].first], step >= 0 ? p->steps[step].dtype : -1);
+		std::pair<int, uint32_t> &h = pl->scalar_held[k];
+		bool fresh = h.first == -2;
+		if (fresh) {
+			int32_t step = -1;
+			for (uint32_t i = 0; i < p->nsteps && step < 0; i++) if (p->steps[i].kind == SK_STEP_OP && p->steps[i].op == SKOP_CONSTANT && p->steps[i].index == pl->scalars[k].first) step = (int32_t)i;
+			h.first = step >= 0 ? p->steps[step].dtype : -1;
+		}
+		scalar_into(pl->scalars[k].second, scalars[pl->scalars[k].first], h.first, h, fresh);
 	}
 	/* positions and masks of attention_kv */
 	std::map<int32_t, int64_t> posv;   /* each position read once (from the device it may be on) */
@@ -2284,17 +2380,35 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	 * every node: about 0.1 ms a run for a few thousand) */
 	std::vector<ggml_tensor *> bound;
 	for (auto &r : restore) bound.push_back(r.first);
-	bool same = pl->allocated && bound == pl->last_bound;
+	bool same = pl->allocated && bound == pl->last_bound && pl->alloc->last == pl;
 	pl->last_bound = bound;
 	pl->allocated = false;
-	if (!same && !ggml_gallocr_alloc_graph(pl->galloc, pl->gf)) {
+	pl->alloc->last = pl;
+	if (!same && !pl->placed_known) {   /* (ggml_gallocr_alloc_graph() places only tensors without memory: after another plan's layout, these again) */
+		std::set<ggml_tensor *> seen;
+		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {
+			ggml_tensor *t = ggml_graph_node(pl->gf, k);
+			for (int j = -1; j < GGML_MAX_SRC; j++) {
+				ggml_tensor *x = j < 0 ? t : t->src[j];
+				if (x && !x->data && seen.insert(x).second) pl->placed.push_back(x);
+			}
+		}
+		pl->placed_known = true;
+	} else if (!same) for (ggml_tensor *t : pl->placed) { t->data = nullptr; t->buffer = nullptr; }
+	if (!same && !ggml_gallocr_alloc_graph(pl->alloc->ga, pl->gf)) {
+		pl->alloc->last = nullptr;
 		for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 		for (auto *m : made) if (m) m->deleter(m);
 		return fail(SK_E_DEVICE, "ggml: the graph's memory");
 	}
 	pl->allocated = true;
-	for (SlotView &sv : pl->slot_views) {   /* attention_kv with slots: each row's view at its slot this run */
+	for (SlotView &sv : pl->slot_views) {   /* slot pools (attention_kv, take): each row's view at its slot this run */
 		const std::vector<int64_t> &ss = row_values(sv.slot_step);
+		if ((int64_t)ss.size() <= sv.b || ss[sv.b] < 0 || (size_t)(ss[sv.b] + 1) * sv.stride > ggml_nbytes(sv.view->view_src)) {
+			for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
+			for (auto *m : made) if (m) m->deleter(m);
+			return fail(SK_E_VALUE, "ggml: slot %lld of row %lld is not a slot of the pool", ss.size() > (size_t)sv.b ? (long long)ss[sv.b] : -1LL, (long long)sv.b);
+		}
 		sv.view->view_offs = (size_t)ss[sv.b] * sv.stride;
 		sv.view->data = (char *)sv.view->view_src->data + sv.view->view_offs;
 		sv.view->buffer = sv.view->view_src->buffer;
@@ -2498,8 +2612,16 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		if (k < pl->wdata.size()) { if (!shared.count(t)) ggml_backend_tensor_set(t, pl->wdata[k].second.data(), 0, ggml_nbytes(t)); std::vector<uint8_t>().swap(pl->wdata[k].second); }
 	}
 	pl->ibuf = ggml_backend_alloc_ctx_tensors(pl->ictx, pl->be);
-	pl->galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(pl->be));
-	if (!ggml_gallocr_reserve(pl->galloc, pl->gf)) return fail(SK_E_DEVICE, "ggml: the graph's memory");
+	for (ggml_tensor *t = ggml_get_first_tensor(pl->lctx); t; t = ggml_get_next_tensor(pl->lctx, t)) t->data = lazy_mark;   /* (the graph's memory does not hold them) */
+	std::weak_ptr<SharedAlloc> &wa = shared_allocs[pl->dev];
+	pl->alloc = wa.lock();
+	if (!pl->alloc) {
+		pl->alloc = std::make_shared<SharedAlloc>();
+		pl->alloc->ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(pl->be));
+		wa = pl->alloc;
+	}
+	pl->alloc->last = nullptr;   /* (reserve() lays out this graph: the plan that held the memory allocates again) */
+	if (!ggml_gallocr_reserve(pl->alloc->ga, pl->gf)) return fail(SK_E_DEVICE, "ggml: the graph's memory");
 	*plan_out = pl.release();
 	return SK_OK;
 }

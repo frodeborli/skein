@@ -566,3 +566,29 @@ backward products), elementwise 40 ms.
 - rope with positions per row [B, 1, T]: the B * T tokens as one sequence ([D, H, T * B]).
 - Reading a ggml device tensor from the host takes the plugin's lock that the worker holds while a run executes: a Generator with slots keeps each
   sequence's small inputs and outputs in host memory, else a sequence's read waits for the other's run and the two never coalesce.
+
+### Round 28: batched decode of the 27B (what it took, in the order found)
+
+Qwen3.8-27B Q4_K_M, slots 8, ggml-cuda; aggregate decode tok/s at B = 1/2/4/8, first 11.6 / 12 / out of memory, now 31.9 / 49.1 / 62.5 / 68.3.
+
+- `where(c, a, b)` is a get_rows over pairs (exact for every value). With rows of one element it ran at a few GB/s (190 us for a million
+  elements): a recurrent state's reset at position 0 (`where(equal(positions, 0), 0, take(pool, slots))`) cost 9 ms a step on the 0.8B. A c that is
+  the same along the inner dimensions now picks whole rows of them.
+- `take(pool, slots, 0)` of an input at indices read on the host: a view per row (SlotView: offset set each run, bounds checked against the pool);
+  one row is no copy. A view must be made in its final shape: a reshape of a view keeps the offset the view had when the reshape was made.
+- gated_delta_rule's state from a slot pool (`take`, or `where(c per row, scalar, take)`), its new state written back only by `set_rows` of the same
+  pool and slots, a program result: the pool's memory holds ggml's order (LAYOUT_HEADS_T), no transposes in and out per step.
+- Graph memory: one `ggml_gallocr` per device for every plan (they run one at a time). Each composition of a coalesced batch and each prefill
+  chunk is a plan; their memories added up did not fit next to a 27B. A plan allocates again when another ran since; the tensors the allocator
+  placed are cleared first (`ggml_gallocr_alloc_graph` places only tensors without memory: the old addresses were kept, CUDA error invalid argument).
+- Inputs of 16 MB and more (slot pools, caches) have no memory of their own until a run uploads one (bound to the caller's tensor otherwise):
+  each plan held 1.2 GB of pool leaves it never used.
+- Scalars (the program's constants) are uploaded when their value changes: a slot step has about 200 of them, each upload a synchronous copy (5 ms a
+  step on the 27B), and the dtype of each was looked up over every step every run.
+- A product of a 2-D weight with a batch of activations [K, T, B] is one product of [K, T * B] on CUDA: as a batch, the quantised products read the
+  weight per batch entry (B = 2 cost twice B = 1). Not on Vulkan: there the batch form is faster (0.8B, 2 rows: 136 tok/s as a batch, 48 flattened).
+- Dynamic batching leapfrogged: a call queued while a run was in flight launched alone the moment the run finished, before the finished call's
+  caller had issued its next call; two sequences alternated single-row runs. A batcher now starts no run while a finished run's calls are owed to
+  their callers (core, `Batcher::owed`).
+- Not yet: about 12 ms a step per row beyond the first on the 27B (B = 8: 117 ms against 31 ms), not the products (llama.cpp's B = 8 step with the same
+  kernels takes 77 ms). Prefill of B coalesced prompts is one plan of B * T tokens (B = 8 x 128: 1,024 tokens of Float32 activations).

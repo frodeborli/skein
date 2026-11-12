@@ -68,7 +68,7 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
   the operations' contracts; they are bit-identical only with `'accurate'`.
 - Version 1: calls with the same per-row shapes coalesce (no ragged packing). A call larger than `max_batch` runs in parts of at most `max_batch` rows
   (7 rows at `max_batch` 4: 4, then 3) whose results are joined, so the caller sees one result; a call that writes a slot pool is not split (it runs
-  alone). Backends that run asynchronously
+  alone). A run does not start while the calls of the run before have not taken their results: their callers' next calls join it. Backends that run asynchronously
   (onnxruntime, pjrt, iree, ggml: a worker thread of the plugin runs its runs in order) coalesce; onnxruntime plans that replay CUDA graphs run synchronously, so their calls run one after another.
 
 **Slot pools** (per-sequence state: KV caches, recurrent states)
