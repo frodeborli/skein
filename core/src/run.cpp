@@ -55,6 +55,10 @@ struct sk_job {
 	size_t member = 0;                 /* its place in it */
 	std::vector<sk_job *> members;     /* a coalesced run: its calls */
 	size_t live = 0;                   /* a coalesced run: the calls that have not taken their results yet */
+	/* a call of more rows than max_batch: run in parts (start, rows) one after another, then its results concatenated */
+	std::vector<std::pair<int64_t, int64_t>> parts;
+	size_t part_next = 0;
+	std::vector<DLManagedTensorVersioned *> part_results;   /* per part, per requested output */
 };
 
 namespace sk {
@@ -352,6 +356,14 @@ static bool batching_on(sk_graph *g, const std::vector<uint32_t> &req, bool into
 	return pool;
 }
 
+/* a requested output is a slot pool (written whole by every run) */
+static bool has_pool(sk_graph *g, const std::vector<uint32_t> &req)
+{
+	const BatchInfo &bi = batch_info(g);
+	for (uint32_t k : req) if (bi.out_axis[k] == BATCH_POOL) return true;
+	return false;
+}
+
 static const sk_binding *binding_of(const std::vector<sk_binding> &b, const std::string &name)
 {
 	for (const sk_binding &x : b) if (name == x.name) return &x;
@@ -482,6 +494,117 @@ static sk_graph *composed(sk_graph *g, Batcher *b, const std::vector<uint32_t> &
 	return g2;
 }
 
+/* one sk_apply of slice along axis a: rows [start, start + n) */
+static sk_expr *slice_rows(sk_context *ctx, sk_op_id slice_op, sk_expr *x, int a, int64_t start, int64_t n)
+{
+	std::vector<sk_dim> st(a + 1, sk_dim{ 0, nullptr, nullptr }), sp(a + 1, sk_dim{ 0, nullptr, nullptr });
+	std::vector<int64_t> step(a + 1, 1), omit(a + 1, 3);
+	st[a].value = start; sp[a].value = start + n; omit[a] = 0;
+	sk_attr at[4];
+	at[0].name = "start"; at[0].kind = SK_ATTR_DIMS; at[0].u.dims.data = st.data(); at[0].u.dims.count = st.size();
+	at[1].name = "stop"; at[1].kind = SK_ATTR_DIMS; at[1].u.dims.data = sp.data(); at[1].u.dims.count = sp.size();
+	at[2].name = "step"; at[2].kind = SK_ATTR_INTS; at[2].u.ints.data = step.data(); at[2].u.ints.count = step.size();
+	at[3].name = "omit"; at[3].kind = SK_ATTR_INTS; at[3].u.ints.data = omit.data(); at[3].u.ints.count = omit.size();
+	sk_value v; v.kind = SK_VALUE_EXPR; v.u.expr = x;
+	sk_expr *r = nullptr;
+	return sk_apply(ctx, slice_op, &v, 1, at, 4, &r, 1) == SK_OK ? r : nullptr;
+}
+
+/* the graph that runs rows [start, start + n) of a call: its batched inputs (named "<name>#all") sliced (made once per part); NULL after fail() */
+static sk_graph *part_graph(sk_graph *g, Batcher *b, const std::vector<uint32_t> &req, int64_t start, int64_t n)
+{
+	std::string key = "part:";
+	for (uint32_t k : req) key += std::to_string(k) + ",";
+	key += ";" + std::to_string(start) + "," + std::to_string(n);
+	auto it = b->graphs.find(key);
+	if (it != b->graphs.end()) return it->second;
+	const BatchInfo &bi = batch_info(g);
+	sk_context *ctx = g->ctx;
+	sk_op_id slice_op;
+	if (sk_op_lookup(ctx, "slice", &slice_op) != SK_OK) return nullptr;
+	std::vector<std::string> names;
+	std::vector<sk_expr *> outs;
+	for (uint32_t k : req) { outs.push_back(retain(g->outs[k])); names.push_back(g->out_names[k]); }
+	sk_graph *g1 = graph_with_outputs(g, names, outs);
+	if (!g1) return nullptr;
+	std::vector<sk_binding> binds;
+	std::vector<sk_expr *> made;
+	bool ok = true;
+	for (size_t i = 0; i < g->ins.size() && ok; i++) {
+		int a = bi.in_axis[i];
+		if (a < 0) continue;
+		const sk_expr *x = g->ins[i];
+		std::vector<sk_dim> dims(x->t.ndim);
+		for (int d = 0; d < x->t.ndim; d++) dims[d] = sk_dim{ x->t.dims[d], nullptr, x->dim_names ? x->dim_names[d] : nullptr };
+		sk_expr *in = nullptr, *sl = nullptr;
+		std::string nm = g->in_names[i] + "#all";
+		ok = sk_input(ctx, nm.c_str(), (sk_dtype)x->t.dtype, x->t.ndim, dims.data(), &in) == SK_OK;
+		if (ok) { made.push_back(in); ok = (sl = slice_rows(ctx, slice_op, in, a, start, n)) != nullptr; }
+		if (ok) { made.push_back(sl); sk_binding bd; bd.name = g->in_names[i].c_str(); bd.value.kind = SK_VALUE_EXPR; bd.value.u.expr = sl; binds.push_back(bd); }
+	}
+	sk_graph *g2 = nullptr;
+	if (ok) ok = sk_graph_with_inputs(g1, binds.data(), binds.size(), &g2) == SK_OK;
+	for (sk_expr *e : made) release(e);
+	sk_graph_release(g1);
+	if (!ok) return nullptr;
+	g2->batch_member = true;
+	b->graphs[key] = g2;
+	return g2;
+}
+
+/* the results of a call run in parts: per requested output the parts concatenated along its batch axis (a graph of its own on the graph's backend,
+ * run here), into the call's destinations or as its results; false after fail() */
+static bool join_parts(sk_graph *g, sk_job *j)
+{
+	const BatchInfo &bi = batch_info(g);
+	sk_context *ctx = g->ctx;
+	size_t nr = j->req.size(), np = j->parts.size();
+	sk_op_id concat_op;
+	if (sk_op_lookup(ctx, "concat", &concat_op) != SK_OK) return false;
+	std::vector<std::string> names, inames;
+	std::vector<sk_expr *> outs, made;
+	std::vector<sk_binding> binds;
+	inames.reserve(nr * np);
+	bool ok = true;
+	for (size_t k = 0; k < nr && ok; k++) {
+		std::vector<sk_value> vs;
+		for (size_t q = 0; q < np && ok; q++) {
+			const DLTensor &t = j->part_results[q * nr + k]->dl_tensor;
+			sk_dtype dt;
+			std::vector<sk_dim> dims(t.ndim);
+			for (int d = 0; d < t.ndim; d++) dims[d] = sk_dim{ t.shape[d], nullptr, nullptr };
+			inames.push_back("p" + std::to_string(q) + "." + std::to_string(k));
+			sk_expr *in = nullptr;
+			ok = sk_dtype_from_dlpack(t.dtype, &dt) == SK_OK && sk_input(ctx, inames.back().c_str(), dt, t.ndim, dims.data(), &in) == SK_OK;
+			if (!ok) break;
+			made.push_back(in);
+			sk_value v; v.kind = SK_VALUE_EXPR; v.u.expr = in; vs.push_back(v);
+			sk_binding bd; bd.name = inames.back().c_str(); bd.value.kind = SK_VALUE_TENSOR; bd.value.u.tensor = j->part_results[q * nr + k]; binds.push_back(bd);
+		}
+		sk_expr *cat = nullptr;
+		sk_attr at; at.name = "axis"; at.kind = SK_ATTR_INT; at.u.i = bi.out_axis[j->req[k]];
+		if (ok) ok = sk_apply(ctx, concat_op, vs.data(), vs.size(), &at, 1, &cat, 1) == SK_OK;
+		if (ok) { outs.push_back(cat); names.push_back(g->out_names[j->req[k]]); }
+	}
+	sk_graph *gc = ok ? graph_with_outputs(g, names, outs) : nullptr;
+	if (!gc) for (sk_expr *e : outs) release(e);
+	for (sk_expr *e : made) release(e);
+	if (!gc) return false;
+	gc->batch_member = true;
+	sk_run_options o{ sizeof(sk_run_options), nullptr, 0, j->into.empty() ? nullptr : j->into.data(), j->into.size(), INT64_MAX };
+	sk_job *cj = nullptr;
+	sk_job_state cs;
+	ok = sk_run(gc, binds.data(), binds.size(), &o, &cj) == SK_OK && sk_job_wait(cj, -1, &cs) == SK_OK && cs == SK_JOB_DONE;
+	if (ok && j->into.empty()) {
+		std::vector<DLManagedTensorVersioned *> rs(nr, nullptr);
+		ok = sk_job_results(cj, rs.data(), nr) == SK_OK;
+		if (ok) j->results = rs;
+	}
+	if (cj) sk_job_release(cj);
+	sk_graph_release(gc);
+	return ok;
+}
+
 static void member_fail(sk_job *m, const char *msg)
 {
 	set_failed(m, last_status() != SK_OK ? last_status() : SK_E_BACKEND, msg);
@@ -498,12 +621,14 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	std::vector<sk_job *> ms;
 	std::vector<int64_t> rows;
 	int64_t total = 0;
-	for (sk_job *c : b->q) {   /* first come, first served: the batch ends at the first call that does not fit */
-		if (!ms.empty() && (total + c->rows > b->max_rows || !compatible(g, ms[0], c))) break;
+	for (sk_job *c : b->q) {   /* first come, first served: the batch ends at the first call that does not fit (a call in parts runs alone) */
+		if (!ms.empty() && (total + c->rows > b->max_rows || !compatible(g, ms[0], c) || !c->parts.empty() || !ms[0]->parts.empty())) break;
 		ms.push_back(c); rows.push_back(c->rows); total += c->rows;
 	}
 	b->q.erase(b->q.begin(), b->q.begin() + (long)ms.size());
-	sk_graph *g2 = ms.size() == 1 ? g : composed(g, b, ms[0]->req, rows);   /* (one call: the graph itself) */
+	bool part = !ms[0]->parts.empty();
+	sk_graph *g2 = part ? part_graph(g, b, ms[0]->req, ms[0]->parts[ms[0]->part_next].first, ms[0]->parts[ms[0]->part_next].second)
+	                    : ms.size() == 1 ? g : composed(g, b, ms[0]->req, rows);   /* (one call: the graph itself) */
 	if (!g2) {
 		std::string msg = std::string("dynamic batching: ") + last_error()->message;
 		for (sk_job *m : ms) member_fail(m, msg.c_str());
@@ -514,7 +639,15 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	std::vector<std::string> nm;
 	std::vector<sk_binding> binds;
 	nm.reserve(g->ins.size() * ms.size());
-	if (ms.size() == 1) binds = ms[0]->binds;
+	if (part) {   /* a part: the batched inputs whole, under the part graph's names */
+		for (size_t i = 0; i < g->ins.size(); i++) {
+			const sk_binding *x = binding_of(ms[0]->binds, g->in_names[i]);
+			if (!x) continue;
+			sk_binding bd = *x;
+			if (bi.in_axis[i] >= 0) { nm.push_back(g->in_names[i] + "#all"); bd.name = nm.back().c_str(); }
+			binds.push_back(bd);
+		}
+	} else if (ms.size() == 1) binds = ms[0]->binds;
 	else for (size_t i = 0; i < g->ins.size(); i++) {
 		if (bi.in_axis[i] < 0) {
 			const sk_binding *x = binding_of(ms[0]->binds, g->in_names[i]);
@@ -530,11 +663,11 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 		}
 	}
 	std::vector<DLManagedTensorVersioned *> into;
-	if (!ms[0]->into.empty())
+	if (!ms[0]->into.empty() && !part)
 		for (size_t m = 0; m < ms.size(); m++)
 			for (size_t k = 0; k < ms[m]->req.size(); k++) if (m == 0 || bi.out_axis[ms[m]->req[k]] != BATCH_POOL) into.push_back(ms[m]->into[k]);
 	std::vector<const char *> onames;   /* (one call: its outputs of the graph itself) */
-	if (ms.size() == 1) for (uint32_t k : ms[0]->req) onames.push_back(g->out_names[k].c_str());
+	if (ms.size() == 1 && !part) for (uint32_t k : ms[0]->req) onames.push_back(g->out_names[k].c_str());
 	sk_run_options o{ sizeof(sk_run_options), onames.empty() ? nullptr : onames.data(), onames.size(), into.empty() ? nullptr : into.data(), into.size(), 0 };
 	sk_job *p = nullptr;
 	std::shared_ptr<Batcher> hold = bp;
@@ -570,6 +703,26 @@ static void member_pump(sk_job *j)
 	sk_job *p = j->parent;
 	if (!p || !job_done(p)) return;
 	if (!p->finished) { sk_job_state ps; sk_job_poll(p, &ps); clear_error(); }
+	if (p->state == SK_JOB_DONE && !j->parts.empty()) {   /* a part of a call run in parts: its results kept; the next part goes first in the queue */
+		for (size_t k = 0; k < j->req.size(); k++) { j->part_results.push_back(p->results[k]); p->results[k] = nullptr; }
+		p->members[0] = nullptr;
+		j->parent = nullptr;
+		bool last = --p->live == 0;
+		if (++j->part_next < j->parts.size()) {
+			bp->q.push_front(j);
+			if (last) sk_job_release(p);
+			launch(j->graph, bp);
+			return;
+		}
+		bool ok = join_parts(j->graph, j);
+		for (DLManagedTensorVersioned *&r : j->part_results) if (r) { if (r->deleter) r->deleter(r); r = nullptr; }
+		if (ok) j->state = SK_JOB_DONE; else set_failed(j, last_status() != SK_OK ? last_status() : SK_E_BACKEND, last_error()->message);
+		j->finished = true;
+		j->done.store(1, std::memory_order_release);
+		lk.unlock();
+		if (last) sk_job_release(p);
+		return;
+	}
 	if (p->state == SK_JOB_DONE) {
 		size_t nr = j->req.size();
 		if (j->into.empty()) for (size_t k = 0; k < nr; k++) { j->results.push_back(p->results[j->member * nr + k]); p->results[j->member * nr + k] = nullptr; }
@@ -661,10 +814,12 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			}
 			std::lock_guard<std::recursive_mutex> bl(hold->mu);
 			hold->max_rows = max_rows;
-			if (hold->busy || !hold->q.empty()) {   /* the device is taken: this call waits for the next batch */
-				std::vector<sk_binding> bs(inputs, inputs + ninputs);
-				int64_t rows = call_rows(g, bs);
-				if (rows > 0 && min_ns != INT64_MAX) {
+			std::vector<sk_binding> bs(inputs, inputs + ninputs);
+			int64_t rows = call_rows(g, bs);
+			bool split = rows > max_rows && max_rows > 0 && !has_pool(g, req);   /* more rows than a run takes: in parts (also for a caller that blocks: its wait runs them) */
+			if (hold->busy || !hold->q.empty() || split) {   /* the device is taken: this call waits for the next batch */
+				if (rows > 0 && (min_ns != INT64_MAX || split)) {
+					for (int64_t s = 0; split && s < rows; s += max_rows) j->parts.push_back({ s, std::min(max_rows, rows - s) });
 					if (!chan_open(j)) { job_free(j); return fail(SK_E_IO, "Cannot create the completion channel of a job"); }
 					j->queued = true;
 					j->async = true;

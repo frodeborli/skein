@@ -66,7 +66,9 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
 - Context settings: `batching` (`'dynamic'` by default, or `'off'`), `max_batch`. Priority `'accurate'` (deterministic) does not coalesce, because a row's
   numerics could then depend on the rows it ran with (a GEMM over 4 rows may sum in another order than over 1). Batched results equal the solo run within
   the operations' contracts; they are bit-identical only with `'accurate'`.
-- Version 1: calls with the same per-row shapes coalesce (no ragged packing); a call larger than `max_batch` runs alone; backends that run asynchronously
+- Version 1: calls with the same per-row shapes coalesce (no ragged packing). A call larger than `max_batch` runs in parts of at most `max_batch` rows
+  (7 rows at `max_batch` 4: 4, then 3) whose results are joined, so the caller sees one result; a call that writes a slot pool is not split (it runs
+  alone). Backends that run asynchronously
   (onnxruntime, pjrt, iree, ggml: a worker thread of the plugin runs its runs in order) coalesce; onnxruntime plans that replay CUDA graphs run synchronously, so their calls run one after another.
 
 **Slot pools** (per-sequence state: KV caches, recurrent states)

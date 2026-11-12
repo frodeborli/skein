@@ -1,5 +1,5 @@
 --TEST--
-Dynamic batching: concurrent compute() calls of fibers on a graph with a batch axis run as one (each call's result equals its run alone); first come, first served in batches of max_batch rows; a graph whose rows are not independent is refused with the reason; priority 'accurate' does not coalesce
+Dynamic batching: concurrent compute() calls of fibers on a graph with a batch axis run as one (each call's result equals its run alone); first come, first served in batches of max_batch rows; a call of more rows runs in parts (4 then 3) and gets one result; a graph whose rows are not independent is refused with the reason; priority 'accurate' does not coalesce
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !\Skein\onnx\available()) die('skip ONNX Runtime not available (set SKEIN_ONNXRUNTIME_LIBRARY)'); ?>
 --FILE--
@@ -58,6 +58,16 @@ $g2->compute(['x' => $row(0)]);
 $st = $g2->stats()['batching'];
 echo 'order of the waiting calls: ', json_encode(array_values(array_filter($order, fn($k) => $k > 0))), '; runs ', $st['coalesced_runs'], ' for ', $st['coalesced_calls'], " calls\n";
 
+// (c) a call of more rows than max_batch: run in parts of max_batch rows, one after another, the caller sees one result (blocking, and in a fiber)
+$g4 = (new Graph(['y' => $big]))->withBackend('onnxruntime', $opts + ['max_batch' => 4]);
+$seven = F(array_merge(...array_map(fn($k) => $row($k)->jsonSerialize()[0], range(0, 6))), [7, $n]);
+$y = $g4->compute(['x' => $seven])[0]->jsonSerialize();
+[$res] = run_fibers([fn() => $g4->compute(['x' => $seven])[0]->jsonSerialize()]);
+$same = count($y) === 7 && $res[0] == $y;
+foreach (range(0, 6) as $k) foreach ($y[$k] as $j => $v) if (abs($v - $solo[$k][0][$j]) > 1e-6) $same = false;
+$st = $g4->stats()['batching'];
+echo 'seven rows at max_batch 4: equal to the rows alone ', $same ? 'yes' : 'no', ', runs ', $st['coalesced_runs'], "\n";
+
 // (d) rows that are not independent: refused, with the reason
 $h = (new Graph(['s' => sum(matmul($x, $m), axis: 0)]))->withBackend('onnxruntime', $opts);
 echo json_encode($h->stats()['batching']), "\n";
@@ -74,5 +84,6 @@ echo 'accurate: identical ', $same ? 'yes' : 'no', ', coalesced runs ', $st['coa
 --EXPECT--
 equal to the runs alone: yes; coalesced: yes
 order of the waiting calls: [1,2,3,4,5,6]; runs 3 for 6 calls
+seven rows at max_batch 4: equal to the rows alone yes, runs 4
 {"enabled":false,"reason":"a reduction over the batch axis","coalesced_runs":0,"coalesced_calls":0}
 accurate: identical yes, coalesced runs 0
