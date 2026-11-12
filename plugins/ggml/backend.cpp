@@ -353,6 +353,9 @@ struct Plan {
 	int dev = -1;
 	int threads = 0;                        /* ggml-cpu: the threads of a run (option threads=N; default: half the hardware threads) */
 	bool host_results = false;              /* option host_results: results without a destination in host memory (a pipeline stage's hand-overs) */
+	std::map<int, int64_t> mmq_from;        /* option mmq_from=<type>:<rows>,...: ggml-cuda, a product of that weight type with that many activation rows
+	                                         * or more (up to ggml's own MMVQ limit, 8) runs as MMQ (the activation padded to 9 rows); CausalLM::autoTune()
+	                                         * measures where MMQ wins (a 3090, Q4_K: from 4 rows) */
 	bool allocated = false;                 /* the graph's memory as the last run allocated it */
 	std::vector<ggml_tensor *> last_bound;  /* the tensors that run bound to memory of their own */
 	ggml_backend_t be = nullptr;
@@ -420,6 +423,7 @@ struct Tr {
 	char why[300] = "";
 	std::vector<std::string> lazy;   /* per step not made: why (it fails the program only where a value of it is needed) */
 	bool float_qmm;   /* (Dev) */
+	std::map<std::string, ggml_tensor *> dq_made;   /* the weights dequantised for this plan's products, by their key */
 	bool cpu;
 	bool cuda;
 	bool metal;
@@ -1101,6 +1105,7 @@ bool Tr::step(uint32_t i)
 		if (a.ndim < 2 || bs.ndim < 2) return no("a matmul of vectors");
 		ggml_tensor *wt;
 		bool direct = false;   /* the Q8_1 activation's source handed to ggml's integer product, which quantises it itself */
+		int64_t mmq_pad = 0;   /* rows of padding that make a product ggml-cuda's MMQ (Plan::mmq_from) */
 		/* the products of a mixture's chosen experts: matmul(x, permute_dims(cast(take(W, ids, 0)), [0, 2, 1])), W [experts, out, in] (block-quantised
 		 * on Vulkan, as the product with a dequantised weight below), x [1 or k, 1, in]: ggml_mul_mat_id reads the chosen experts where they are */
 		/* a: the dequantisation of a Q8_1 activation (a model with llama.cpp's numerics). ggml's integer products quantise their activation to Q8_1
@@ -1144,13 +1149,18 @@ bool Tr::step(uint32_t i)
 				 * within the contract of Q8_1's products): give it the unquantised source, no quantise/dequantise pair. Not for MMQ's Q4_K/Q5_K (more than 8
 				 * rows on CUDA: their minimums take the float sum of what they are given, which must then be the dequantised values) */
 				int64_t rows = ggml_nelements(v[s.operands[0]].t) / v[s.operands[0]].t->ne[0];
-				if (q8_dot && !float_qmm && (cpu || rows <= 8 || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q6_K)) direct = true;
+				auto mf = pl->mmq_from.find((int)wq);
+				if (cuda && q8_dot && !float_qmm && mf != pl->mmq_from.end() && mf->second > 0 && rows >= mf->second && rows <= 8 && wt->ne[2] == 1 && wt->ne[3] == 1) mmq_pad = 9 - rows;
+				if (q8_dot && !float_qmm && (cpu || (rows <= 8 && !mmq_pad) || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q6_K)) direct = true;
 				if (!float_qmm && !q8_dot) {   /* ggml-cuda and ggml-cpu would quantise the activation: the weight dequantised once, when the plan is made (ggml's to_float, then the cast's dtype: the cast exactly) */
 					const uint8_t *qb = param_bytes(p, src.operands[0]);
 					if (!qb && !check) return no("a block-quantised weight that is not in host memory");
 					int64_t wne[4] = { wt->ne[0], wt->ne[1], wt->ne[2], wt->ne[3] }, n = ggml_nelements(wt);
 					bool half = src.dtype == SK_FLOAT16;
-					char key[48]; snprintf(key, sizeof key, "dq:%p", (const void *)qb);
+					char key[48]; snprintf(key, sizeof key, "dq:%p%s", (const void *)qb, half ? "h" : "");
+					auto memo = dq_made.find(key);
+					if (memo != dq_made.end()) { wt = memo->second; goto dq_done; }   /* (a weight read by several products of the plan: dequantised once) */
+					{
 					bool made = have_weight(half ? GGML_TYPE_F16 : GGML_TYPE_F32, wne, key);
 					HostBytes dense(check || made ? 0 : (size_t)n * (half ? 2 : 4));
 					if (!check && !made) par_for(n, wt->ne[0], [&](int64_t lo, int64_t hi) {   /* (by rows: whole blocks) */
@@ -1161,6 +1171,9 @@ bool Tr::step(uint32_t i)
 						ggml_fp32_to_fp16_row(f.data(), (ggml_fp16_t *)dense.data() + lo, hi - lo);
 					});
 					wt = host_weight(half ? GGML_TYPE_F16 : GGML_TYPE_F32, wne, std::move(dense), key);
+					dq_made[key] = wt;
+					}
+					dq_done:;
 				}
 			} else if (wt->type != GGML_TYPE_F16 && wt->type != GGML_TYPE_F32 && wt->type != GGML_TYPE_BF16) return no("a weight of type %s", ggml_type_name(wt->type));
 			else if (cpu && wt->type != GGML_TYPE_F32 && a.dtype == SK_FLOAT32) wt = f32(wt);   /* ggml-cpu would round the activation to the weight's type: the weight in Float32 (exact) */
@@ -1180,11 +1193,13 @@ bool Tr::step(uint32_t i)
 		 * Not on Vulkan: there the batch form is the faster (a 2-row slot decode of Qwen3.5-0.8B: 136 tok/s as a batch, 48 flattened) */
 		int64_t xne[4] = { xa->ne[0], xa->ne[1], xa->ne[2], xa->ne[3] };
 		bool flat = cuda && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->ne[2] * xa->ne[3] > 1;
-		if (flat) xa = ggml_reshape_2d(g, xa, xne[0], xne[1] * xne[2] * xne[3]);
+		if (flat || (mmq_pad && xa->ne[2] * xa->ne[3] > 1)) xa = ggml_reshape_2d(g, xa, xne[0], xne[1] * xne[2] * xne[3]);
+		if (mmq_pad) xa = ggml_pad(g, xa, 0, (int)mmq_pad, 0, 0);   /* (more than ggml's MMVQ limit: its MMQ; the padding's rows are dropped) */
 		r = ggml_mul_mat(g, wt, xa);
 		ggml_mul_mat_set_prec(r, GGML_PREC_F32);
 		if (xa->type != GGML_TYPE_F32 && !runs(r)) { r = ggml_mul_mat(g, wt, f32(xa)); ggml_mul_mat_set_prec(r, GGML_PREC_F32); }
-		if (flat) r = ggml_reshape_4d(g, r, r->ne[0], xne[1], xne[2], xne[3]);
+		if (mmq_pad) r = ggml_cont(g, ggml_view_2d(g, r, r->ne[0], r->ne[1] - mmq_pad, r->nb[1], 0));
+		if (flat || mmq_pad) r = ggml_reshape_4d(g, r, r->ne[0], xne[1], xne[2], xne[3]);
 		r = as_dt(r, dt);
 		break;
 	}
@@ -2770,6 +2785,16 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	pl->dev = dev;
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "threads=", 8)) pl->threads = atoi(options[i] + 8);
 	for (size_t i = 0; i < n; i++) if (!strcmp(options[i], "host_results=true") || !strcmp(options[i], "host_results=1")) pl->host_results = true;
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "mmq_from=", 9)) {
+		std::string v = options[i] + 9;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		for (size_t at = 0; at < v.size();) {
+			size_t end = v.find(',', at), c = v.find(':', at);
+			if (end == std::string::npos) end = v.size();
+			if (c < end) for (int t = 0; t < GGML_TYPE_COUNT; t++) if (ggml_type_name((ggml_type)t) && v.compare(at, c - at, ggml_type_name((ggml_type)t)) == 0 && c - at == strlen(ggml_type_name((ggml_type)t))) pl->mmq_from[t] = atoll(v.c_str() + c + 1);
+			at = end + 1;
+		}
+	}
 	if (pl->threads <= 0) pl->threads = (int)std::max(1u, std::thread::hardware_concurrency() / 2);   /* (the cores, where each runs two hardware threads: products of a step are bound by memory, not by threads) */
 	pl->be = backend_of(pl->dev);
 	pl->p = p;

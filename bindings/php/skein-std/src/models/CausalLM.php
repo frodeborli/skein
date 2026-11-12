@@ -192,6 +192,96 @@ abstract class CausalLM
         return $d;
     }
 
+    /**
+     * Measures what is fastest for this model on each device and keeps it in a cache file shared by every model and process ($cacheFile, e.g. the
+     * default Tune::defaultFile()): per device its quantised products at batch sizes 1 to 32 with each kernel (the numerics 'llama.cpp' and 'exact'),
+     * then per model and device the faster kernel and B* (the batch size from which more rows a pass give less than 15% more tokens a second). Entries
+     * already in the file are spot-checked (one product measured again; a device more than 15% (plus 10 us) off three times is measured anew) and the rest reused; devices and
+     * models in the file that are not these are kept. The conclusions apply to this model's Generators from their next batch: the numerics of a device
+     * (when the model's are 'auto' and not configured) and its default max_batch (B*); what config() sets explicitly wins. A Generator of a model never
+     * tuned reads the default cache, if there is one, without measuring. $devices: targets ("ggml:ggml-cuda:0"); default the GPUs of the loaded
+     * backends (else the first CPU device). On ggml-cuda the products are also measured as MMQ up to 8 rows (where ggml takes MMVQ): the batch from
+     * which MMQ wins per weight type becomes the Generators' backend option mmq_from. Returns the conclusions: target => ['kernel', 'max_batch',
+     * 'b_star', 'mmq_from' => [type => B], 'step_us' => [B => us]].
+     */
+    public function autoTune(string $cacheFile, ?array $devices = null, array $batches = Tune::BATCHES): array
+    {
+        $devices ??= (function () {
+            $gpu = array_values(array_filter(\Skein\devices(), fn($d) => !$d['host_accessible'] && $d['backend'] === 'ggml'));
+            $all = $gpu ?: array_values(array_filter(\Skein\devices(), fn($d) => $d['backend'] === 'ggml' || $d['backend'] === 'reference'));
+            return array_map(fn($d) => $d['backend'] . ':' . $d['name'], array_slice($all, 0, $gpu ? count($gpu) : 1));
+        })();
+        $products = Tune::products($this);
+        $kernels = ['llama.cpp', 'exact'];
+        $model = $this->tuneKey();
+        $found = [];
+        Tune::update($cacheFile, function (array $data) use ($devices, $products, $kernels, $batches, $model, &$found) {
+            foreach ($devices as $target) {
+                [$id, $info] = Tune::device($target);
+                $data['devices'][$id] = $info;
+                $mine = fn() => array_filter($data['measurements'], fn($k) => str_starts_with($k, "$id|"), ARRAY_FILTER_USE_KEY);
+                if ($have = $mine()) {   // spot-check: one entry measured again (the product of B=1 with the most weights of its shape)
+                    $top = $products;
+                    uasort($top, fn($a, $b) => $b[0] <=> $a[0]);
+                    foreach ($top as $key => [, $name]) {
+                        [$type, $k, $n] = explode('|', $key);
+                        $mk = Tune::key($id, $type, (int)$k, (int)$n, 1, Tune::kernelOf($type, 'llama.cpp'));
+                        if (!isset($have[$mk])) continue;
+                        $off = fn() => abs(Tune::measure($this, $name, $target, 1, Tune::kernelOf($type, 'llama.cpp')) - $have[$mk]) > 0.15 * $have[$mk] + 10;   // (+10 us: the noise of a small product on a busy machine)
+                        if ($off() && $off() && $off()) {   // stale (three times: not a hiccup of the machine): the device is measured anew
+                            $data['measurements'] = array_diff_key($data['measurements'], $have);
+                            foreach ($data['models'] as &$md) unset($md[$id]);
+                            unset($md);
+                        }
+                        break;
+                    }
+                }
+                foreach ($products as $key => [, $name]) {
+                    [$type, $k, $n] = explode('|', $key);
+                    $mine = array_unique(array_map(fn($kn) => Tune::kernelOf($type, $kn), $kernels));
+                    if (str_contains($target, 'cuda') && Tune::kernelOf($type, 'llama.cpp') !== 'exact') $mine[] = 'mmq';   // (ggml-cuda: its MMQ against its MMVQ up to 8 rows)
+                    $bs = in_array('mmq', $mine, true) ? array_unique([...$batches, 2, 3, 4, 5, 6, 7, 8]) : $batches;   // (the crossover: every B up to 8)
+                    foreach ($bs as $b) foreach ($mine as $kn) {
+                        if ($kn === 'mmq' && ($b < 2 || $b > 8) || $kn === 'exact' && !in_array($b, $batches, true)) continue;
+                        $mk = Tune::key($id, $type, (int)$k, (int)$n, $b, $kn);
+                        if (!isset($data['measurements'][$mk])) $data['measurements'][$mk] = round(Tune::measure($this, $name, $target, $b, $kn), 2);
+                    }
+                }
+                $c = Tune::conclude($products, $data['measurements'], $id, $batches, $kernels);
+                if ($c) { $data['models'][$model][$id] = $c; $found[$target] = $c; }
+            }
+            return $data;
+        });
+        $this->settings->tuned = $found + ($this->settings->tuned ?? []);
+        $this->settings->version++;
+        return $found;
+    }
+
+    /** the conclusions of a tuning for this model per target: autoTune()'s, else (once) the default cache's for the devices there are */
+    public function tuned(): array
+    {
+        if ($this->settings->tuned === null) {
+            $this->settings->tuned = [];
+            $f = Tune::defaultFile();
+            $data = $f && is_file($f) ? Tune::read($f) : null;
+            if ($data && ($data['format'] ?? 0) <= Tune::FORMAT && isset($data['models'][$this->tuneKey()])) {
+                foreach (\Skein\devices() as $d) {
+                    $t = $d['backend'] . ':' . $d['name'];
+                    try { [$id] = Tune::device($t); } catch (\Throwable) { continue; }
+                    if (isset($data['models'][$this->tuneKey()][$id])) $this->settings->tuned[$t] = $data['models'][$this->tuneKey()][$id];
+                }
+            }
+        }
+        return $this->settings->tuned;
+    }
+
+    /** the model in the tuning cache: its class, file (name and size) and numerics */
+    private function tuneKey(): string
+    {
+        $p = $this->weights->path;
+        return static::class . '|' . basename($p) . '|' . (is_file($p) ? filesize($p) : 0) . '|' . $this->dtype->name;
+    }
+
     /** this model with its numerics set (a copy: the weights are shared) */
     public function withNumerics(string $numerics): static
     {

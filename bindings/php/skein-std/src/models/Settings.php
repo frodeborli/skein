@@ -8,4 +8,7 @@ final class Settings
     public array $values = [];
     /** incremented by every change: a Generator applies the settings again when it sees a new version */
     public int $version = 0;
+    /** @var ?array<string, array> conclusions of a tuning per target ("backend:name" => ['kernel', 'max_batch', ...]): CausalLM::autoTune(); null: none
+     *  read yet (a Generator reads the default cache) */
+    public ?array $tuned = null;
 }

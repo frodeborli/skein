@@ -22,6 +22,7 @@ for ($k = 0; $k < max($bs); $k++) {   // distinct prompts of $plen tokens: the b
     $prompts[] = array_slice($r, 0, $plen);
 }
 $opts = $ort ? ['backend' => 'onnxruntime', 'providers' => ['cuda', 'cpu']] : ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false];
+if ($mf = getenv('MMQ_FROM')) $opts['mmq_from'] = $mf;   // ggml-cuda: products of these weight types with this many rows or more as MMQ, e.g. MMQ_FROM=q4_K:4
 if ($devs = getenv('DEVICES')) $opts = ['backend' => 'auto', 'devices' => json_decode($devs, true, 4, JSON_THROW_ON_ERROR), 'placement' => 'pipeline', 'embedInGraph' => false];   // a pipeline: DEVICES='{"ggml:ggml-cuda:0":"20G",...}'
 $model->config(['slots' => max($bs), 'max_batch' => max(8, max($bs))]);
 $gen = new Skein\models\Generator($model, $plen + $new + 8, $opts);

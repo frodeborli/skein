@@ -1256,7 +1256,11 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 					}
 					register_job(g->ctx, j);
 					hold->q.push_back(j);
-					if (!hold->busy) chan_signal(j);   /* (the device is free: its caller's poll runs the batch, when it is full or nothing is owed) */
+					if (!hold->busy && hold->owed > 0) {   /* (owed calls hold the device back: a full pass goes all the same, from its first caller's poll) */
+						int64_t n = 0;
+						for (sk_job *q : hold->q) n += q->rows;
+						if (n >= hold->max_rows) chan_signal(hold->q.front());
+					}
 					*out = j;
 					return SK_OK;
 				}

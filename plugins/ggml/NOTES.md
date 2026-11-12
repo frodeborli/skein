@@ -683,3 +683,14 @@ form is kept (no reshape around the product). Metal's scaling stops at B = 4 for
   Mac stage behind the CUDA one at B=2: that is all the overlap decode had). 1B Q8_0 forced over cuda + vulkan (1.4 GB caps): B=1/2/4/8
   263.2/296.2/368.6/445.5 -> 272.1/350.6/453.1/511.1. Test: ggml/pipeline_rounds.phpt (4 callers, 12 rounds: 40 and 25 passes per stage before,
   at most 13 after).
+- Plan option `mmq_from=<type>:<rows>[,...]` (ggml-cuda): a product of that weight type with that many activation rows or more, up to ggml's
+  MMVQ limit of 8, runs as MMQ (the activation padded to 9 rows, the padding's rows dropped). On the 3090 for Q4_K, ggml alone crosses at 4
+  rows (MMQ 101 us against MMVQ 117 at 4 rows and 198 at 8; `tools/kbench/ggml_mm.cpp`, `runs/r31/xover.out`). Through Skein's path (padding,
+  the activation's round trip) it crosses at 6. llama.cpp #26079 tables only Ada, Blackwell and DGX Spark, so the pin was not bumped.
+  CausalLM::autoTune() measures the crossover per type and the Generators pass it on: 27B decode at B=8 101.3 -> 123.8 tok/s, chat load at 8
+  users 88.8 -> 106.6.
+- A weight dequantised for Float32 products is made once per plan, not once per product that reads it (a plan of 9 products of the 27B's
+  248320-row head asked for 45 GB).
+- Design notes, not built: docs/design/marlin-q4k.md (the headroom: the best Q4_K product is 1.6-1.9x the memory floor from B=4 to 16) and
+  docs/design/vulkan-coopmat-probe.md (ggml-vulkan's Q8_0 matrix path is 5x slower at B=16 than at B=4; Q4_K at B=1 runs at 28 GB/s).
+

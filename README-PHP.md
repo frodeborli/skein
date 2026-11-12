@@ -350,6 +350,15 @@ and larger models fit. `load()` gives `auto`, the default: the model's graphs ca
 them per device, so a pipeline over ggml-cuda and ggml-vulkan runs llama.cpp's numerics on the CUDA stage and exact ones on the Vulkan stage.
 `$generator->config()` shows what each stage resolved to.
 
+**Tuning.** `$model->autoTune($cacheFile)` measures the model's products on each GPU (ggml devices; or `autoTune($file, ['ggml:ggml-cuda:0'])`) at
+batch sizes 1 to 32 with each kernel (numerics `llama.cpp` and `exact`) and keeps the measurements and conclusions in one JSON file that every model
+and process shares (`devices` by backend, physical id, memory, driver series and plugin build; `measurements` by device, op, type, shape, B and
+kernel; `models`: per model and device the faster kernel and B*, the batch from which more rows a pass give less than 15% more tokens a second).
+Writes lock the file, read it again under the lock and replace it by a rename; a newer format is never rewritten. Entries already there are
+spot-checked and reused. The conclusions become the model's Generators' defaults per device (the numerics, when the model's are `auto`, and
+`max_batch` = B*); what `config()` sets wins. A model that is never tuned reads the default cache (`$SKEIN_TUNE`, else `<cache dir>/tune.json`;
+`SKEIN_TUNE=none`: none) without measuring.
+
 **Other entry points**
 - `Skein\onnx\load($path)` / `save($graph, $path)`: ONNX import and export as Graphs.
 - `Skein\iree\compile()`: ahead-of-time IREE modules.

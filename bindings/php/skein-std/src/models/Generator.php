@@ -60,6 +60,8 @@ final class Generator
     private int $seen = -1;
     private array $applied = [];
     private array $defaults = [];
+    /** its devices for the tuning of the model (CausalLM::tuned()): target ("backend:name") => the stage selector of config() */
+    private array $tuneAt = [];
     /** the numerics the step graph was made with (exact: without activation quantisations; otherwise with them, the graph's setting resolving them per device) */
     private string $builtNumerics = '';
     /** makes the step graph of a model (for numerics changed by config()) */
@@ -86,7 +88,15 @@ final class Generator
             $this->graph = $this->made($this->build);
             $this->seen = $this->source->settingsVersion();
         }
-        $want = array_replace_recursive($this->defaults, $this->source->graphSettings(), ['numerics' => $num]);
+        $user = $this->source->graphSettings();
+        $tuned = [];   // the tuning's conclusions per device, under what config() sets: a device's numerics when the model's are 'auto', its max_batch
+        foreach ($this->tuneAt as $t => $sel) {
+            $c = $this->source->tuned()[$t] ?? null;
+            if (!$c) continue;
+            if ($num === 'auto' && $this->source->setting('numerics') === null && !isset($user['stages'][$sel]['numerics'])) $tuned['stages'][$sel]['numerics'] = $c['kernel'];
+            if (!isset($user['max_batch']) && !isset($user['stages'][$sel]['max_batch'])) $tuned['stages'][$sel]['max_batch'] = $c['max_batch'];
+        }
+        $want = array_replace_recursive($this->defaults, $tuned, $user, ['numerics' => $num]);
         $set = $want;
         foreach ($this->applied as $k => $v) {   // what is no longer set is unset
             if ($k === 'stages') {
@@ -112,6 +122,8 @@ final class Generator
         }
         $this->source = $model;
         $backend = $options['backend'] ?? (isset(\Skein\backends()['onnxruntime']) ? 'onnxruntime' : 'reference');
+        if (isset($options['devices'])) foreach (array_keys($options['devices']) as $t) $this->tuneAt[$t] = explode(':', $t, 2)[1] ?? $t;
+        else $this->tuneAt[$backend . ':' . ($options['device'] ?? (\Skein\backends()[$backend][0] ?? 'cpu'))] = $options['device'] ?? '0';
         $this->model = $model;
         $this->embedInGraph = $options['embedInGraph'] ?? true;
         $this->graphMode = (bool)($options['cuda_graph'] ?? false);
@@ -123,6 +135,9 @@ final class Generator
             $this->device = self::deviceOf('ggml', $options['device'] ?? (\Skein\backends()['ggml'][0] ?? throw new \RuntimeException('The ggml plugin has no device')));
         }
         $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1]);
+        if ($backend === 'ggml' && !isset($opts['mmq_from']) && ($mf = $model->tuned()[array_key_first($this->tuneAt)]['mmq_from'] ?? [])) {   // (the tuning's kernel choice: a plan option)
+            $opts['mmq_from'] = implode(',', array_map(fn($t, $b) => Tune::ggmlType($t) . ":$b", array_keys($mf), $mf));
+        }
         $this->sampleK = (int)($options['sampleK'] ?? 0);
         $this->chunkAsked = (int)($options['prefillChunk'] ?? 512);
         $this->chunk = max(1, min($maxLen, $this->chunkAsked));
