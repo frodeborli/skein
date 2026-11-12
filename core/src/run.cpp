@@ -139,10 +139,17 @@ static void job_complete(sk_completion *c, sk_status status, const char *message
 	if (status != SK_OK) j->message = message ? message : "";
 	chan_signal(j);
 	if (j->bat) {   /* the device is free: the waiting calls go (their waiters run the next batch), a coalesced run's calls take their results */
-		std::lock_guard<std::recursive_mutex> g(j->bat->mu);
-		j->bat->busy = false;
-		for (sk_job *m : j->members) if (m) chan_signal(m);
-		for (sk_job *q : j->bat->q) chan_signal(q);
+		/* done before the signals: a call woken earlier drains its channel, sees the run not done and waits again, and no signal would come (a hang
+		 * under load). Under the lock, so its calls (member_pump(), which holds it) neither take the results nor release this job before the signals;
+		 * the Batcher held here, for the unlock after this job may be gone */
+		std::shared_ptr<Batcher> b = j->bat;
+		std::vector<sk_job *> ms = j->members;
+		std::lock_guard<std::recursive_mutex> g(b->mu);
+		b->busy = false;
+		j->done.store(1, std::memory_order_release);   /* the job may be released from here on */
+		for (sk_job *m : ms) if (m) chan_signal(m);
+		for (sk_job *q : b->q) chan_signal(q);
+		return;
 	}
 	j->done.store(1, std::memory_order_release);   /* the job may be released from here on */
 }
