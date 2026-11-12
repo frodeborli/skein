@@ -96,10 +96,88 @@ abstract class CausalLM
         $this->cacheDtype = $cacheDtype ?? $dtype;
         if ($numerics !== 'exact' && $numerics !== 'llama.cpp' && $numerics !== 'auto') throw new \ValueError("numerics must be 'exact', 'llama.cpp' or 'auto', not '$numerics'");
         $this->numerics = $numerics;
+        $this->settings = new Settings();
     }
 
     /** "exact", "llama.cpp", or "auto": chosen by the context's priority for the device (resolvedNumerics(); a Generator resolves it for its device) */
     public protected(set) string $numerics;
+
+    /** the shared settings (config()); copies of the model share them */
+    private Settings $settings;
+
+    /** the keys of config() that are a graph's (Graph::config()) */
+    private const GRAPH_KEYS = ['batching', 'max_batch', 'max_batch_tokens', 'priority', 'matmul_precision', 'deterministic', 'fused_kernels', 'stages'];
+
+    /**
+     * The model's shared settings: whoever holds the model configures it, and every Generator of it (with every fiber that generates through them)
+     * runs under them. $settings: an array or a Context (a bundle of settings): the keys of Graph::config() (batching, max_batch, max_batch_tokens,
+     * priority, matmul_precision, deterministic, fused_kernels, stages: a pipeline stage's own limits), and 'slots' (the sequences a Generator serves
+     * at once: an int, or 'auto': as many as fit next to the weights; null: one sequence, no pools) and 'numerics' ('exact', 'llama.cpp', 'auto';
+     * see the constructor). A null value unsets a key. A change applies from the next batch of the model's Generators: calls in flight finish under
+     * the old settings; a new precision compiles its plan at the next run, new numerics make the step graph again, and a new number of slots takes
+     * effect when no sequence holds one (the pools are then made again). Returns the resolved settings (with no argument: only that), which config()
+     * takes back.
+     */
+    public function config(array|\Skein\Context|null $settings = null): array
+    {
+        if ($settings instanceof \Skein\Context) {
+            (new Graph(['y' => \Skein\neg(new Input('x', DType::Float32, [1]))]))->config($settings);   // (what a Context may bring: validated there)
+            $settings = $settings->toArray();
+        }
+        if ($settings) {
+            $graph = [];
+            foreach ($settings as $k => $v) {
+                if ($k === 'numerics') {
+                    if ($v !== null && $v !== 'exact' && $v !== 'llama.cpp' && $v !== 'auto') throw new \ValueError("numerics must be 'exact', 'llama.cpp' or 'auto', not " . json_encode($v));
+                } elseif ($k === 'slots') {
+                    if ($v !== null && $v !== 'auto' && !(is_int($v) && $v >= 0)) throw new \ValueError("slots is a number of sequences, or 'auto', not " . json_encode($v));
+                } elseif (in_array($k, self::GRAPH_KEYS, true)) {
+                    $graph[$k] = $v;
+                } else {
+                    throw new \ValueError("config(): no setting '$k' (" . implode(', ', self::GRAPH_KEYS) . ', slots, numerics)');
+                }
+            }
+            $this->resolveGraphSettings($graph);   // (validated before anything changes)
+            foreach ($settings as $k => $v) {
+                if ($k === 'stages' && is_array($v)) {
+                    foreach ($v as $sel => $st) foreach ((array)$st as $sk => $sv) {
+                        if ($sv === null) unset($this->settings->values['stages'][$sel][$sk]); else $this->settings->values['stages'][$sel][$sk] = $sv;
+                        if (empty($this->settings->values['stages'][$sel])) unset($this->settings->values['stages'][$sel]);
+                    }
+                } elseif ($v === null) {
+                    unset($this->settings->values[$k]);
+                } else {
+                    $this->settings->values[$k] = $v;
+                }
+                if ($k === 'numerics') $this->numerics = $v ?? 'exact';
+            }
+            $this->settings->version++;
+        }
+        return $this->resolveGraphSettings($this->graphSettings()) + ['slots' => $this->settings->values['slots'] ?? null, 'numerics' => $this->numerics];
+    }
+
+    /** the settings of config() that are a graph's, as they are set (Graph::config() takes them) */
+    public function graphSettings(): array
+    {
+        return array_intersect_key($this->settings->values, array_flip(self::GRAPH_KEYS));
+    }
+
+    /** a setting of config() as it is set (null: not set) */
+    public function setting(string $key): mixed
+    {
+        return $this->settings->values[$key] ?? null;
+    }
+
+    /** the version of the settings (a Generator applies them again when it changes) */
+    public function settingsVersion(): int
+    {
+        return $this->settings->version;
+    }
+
+    private function resolveGraphSettings(array $graph): array
+    {
+        return (new Graph(['y' => \Skein\neg(new Input('x', DType::Float32, [1]))]))->config($graph);
+    }
 
     /**
      * The numerics "auto" means on a device: under the priority 'fastest' what is faster there, llama.cpp's numerics on ggml-cuda and ggml-cpu (their

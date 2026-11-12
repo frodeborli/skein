@@ -63,8 +63,7 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
   `$g->stats()['batching']` says whether it is enabled, and if not, why.
 - Concurrent `compute()` calls of fibers on such a graph are coalesced. The first starts at once; calls that arrive while it runs wait and then run as
   one batch (up to `max_batch` rows, default 8), first come first served; each call gets its own rows back (or has them written into its destinations).
-- Context settings: `batching` (`'dynamic'` by default, or `'off'`), `max_batch`, `max_batch_tokens` (`Context::withBatching($mode, $maxBatch, $maxBatchTokens)`,
-  or the same keys among a backend's options). `max_batch_tokens` caps the tokens of a coalesced run: a call's tokens are its rows times the sizes of
+- Settings (`$graph->config([...])`, below): `batching` (`'dynamic'` by default, or `'off'`), `max_batch`, `max_batch_tokens`. `max_batch_tokens` caps the tokens of a coalesced run: a call's tokens are its rows times the sizes of
   its batched inputs' other symbolic dimensions (a sequence's T); 0 is no cap, the default outside a Generator. Priority `'accurate'` (deterministic) does not coalesce, because a row's
   numerics could then depend on the rows it ran with (a GEMM over 4 rows may sum in another order than over 1). Batched results equal the solo run within
   the operations' contracts; they are bit-identical only with `'accurate'`.
@@ -82,8 +81,8 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
   write it into the same destination coalesce; the composed run writes the pool once. The slots of one batch must be distinct (the caller's part).
   Runs that write a pool take turns even with batching off (a run writes the pool as a whole).
 - `CausalLM::decoder($maxLen, $embedInGraph, $sampleK, slots: S)` is the batch form: `tokens` [batch, T], `positions` [batch], `slots` [batch], every
-  state a pool of S rows (Qwen3_5 has it; a row at position 0 starts with zero recurrent states). `new Generator($model, $maxLen, ['slots' => S])`
-  (or `'auto'`: as many as fit next to the weights) serves S sequences: each `generate()` takes a free slot first come first served and holds it until
+  state a pool of S rows (Qwen3_5 has it; a row at position 0 starts with zero recurrent states). `$model->config(['slots' => S])` (or `'auto'`: as
+  many as fit next to the weights) makes the model's Generators serve S sequences: each `generate()` takes a free slot first come first served and holds it until
   its last token; while every slot is taken it waits through the waiter (`Skein\waiter()`, inside a Fiber). Concurrent `generate()` calls in fibers
   coalesce into batches of up to `max_batch` rows. A pool of no slot is `Skein\DoesNotFitException` at once. With slots the generator sets
   `max_batch_tokens` (unless given) from the device's memory left after the weights and the pools (`Generator::$maxBatchTokens`, at most 8,192), and
@@ -96,17 +95,34 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
 - `bindings/php/examples/chat/server.php`: an OpenAI-style `/v1/completions` server on fibers over one such Generator (`load.php` is its load test).
   The 27B at 8 concurrent sequences: docs/benchmarks/qwen38-27b-3090.md.
 
-**Context and priority**
-Settings live in one immutable `Skein\Context` (`with*()` returns a copy): `priority`, `matmulPrecision`, `deterministic`, `fusedKernels`,
-`requireKernels`, `backend` and its `options`, `devices`, `placement`, and the async `waiter`. Nothing is ambient: a graph carries its context
-(`$graph->withContext($ctx)`; `Generator(..., context: $ctx)`, `Optimizer::$context`), a run may pass one (`$graph->compute($in, context: $ctx)`),
-and `Context::setDefault($ctx)` sets the fallback: all of its settings, including backend, devices, placement and options for graphs without a
-backend of their own. A product's own setting wins over the run's context, then the graph's, then the default.
+**Settings: config()**
+The engine's settings are shared, not per call: one fiber cannot ask for `max_batch` 4 while another asks for 2 on the same graph. Whoever holds a
+graph (or a model) configures it, and every call on it, from any fiber, runs under the same settings. `compute()` carries only what belongs to the
+request: its inputs (later candidates: a deadline, cancellation, a sampling seed).
 ```php
-$fast = new Skein\Context(priority: 'fastest');          // the default
-$exact = new Skein\Context(priority: 'accurate');        // 'highest' products, no fused kernels, deterministic
-$g->compute($in, context: $exact);                       // one plan per resolved setting, each reused
-$g->stats($exact)['plans'][0]['policy'];                 // the resolved settings, e.g. {"priority":"accurate","matmul_precision":"highest",...}
+$g->config(['max_batch' => 4, 'max_batch_tokens' => 2048, 'matmul_precision' => 'high']);   // changed in place; returns the resolved settings
+$g->config(['stages' => [1 => ['max_batch' => 2], 'ggml-cpu:0' => ['max_batch' => 16]]]);   // a pipeline stage's own limits (by index or device)
+$g->config(new Skein\Context(priority: 'accurate'));      // a Context as a reusable bundle of settings
+$pinned = $g->config();                                   // the resolved settings: record them; $other->config($pinned) pins them exactly
+$model->config(['slots' => 8, 'max_batch' => 8, 'numerics' => 'llama.cpp']);   // a model's: its Generators' (plus slots and numerics)
+```
+- Keys: `batching`, `max_batch`, `max_batch_tokens`, `priority`, `matmul_precision`, `deterministic`, `fused_kernels`, `stages`; a model adds
+  `slots` and `numerics`. A null value unsets a key.
+- A change applies from the next batch: calls in flight finish under the old settings. One that needs another plan (a matmul precision) compiles
+  it at its next run; a model's new numerics make its Generators' step graph again; a new number of slots takes effect when no sequence holds one.
+- A graph derived from a configured one (`withBackend()`, `withInputs()`, ...) starts with a copy of its settings and is configured on its own from
+  then on. Two models (or graphs) in one script each have their own settings.
+
+**Context and priority**
+`Skein\Context` is an immutable bundle (`with*()` returns a copy): `priority`, `matmulPrecision`, `deterministic`, `fusedKernels`,
+`requireKernels`, `backend` and its `options`, `devices`, `placement`, the async `waiter`, and the batching keys. A graph derived under one
+(`$graph->withContext($ctx)`, `Optimizer::$context`) runs where and how it says; `config($ctx)` takes its settings; `Context::setDefault($ctx)`
+sets the fallback: all of its settings, including backend, devices, placement and options for graphs without a backend of their own. A product's
+own setting wins over the graph's configured settings, then its context, then the default.
+```php
+$exact = $g->withContext(new Skein\Context(priority: 'accurate'));   // 'highest' products, no fused kernels, deterministic
+$exact->compute($in);                                    // one plan per resolved setting, each reused
+$exact->stats()['plans'][0]['policy'];                   // the resolved settings, e.g. {"priority":"accurate","matmul_precision":"highest",...}
 ```
 `priority` is `'fastest'` (default), `'balanced'` or `'accurate'`: a soft choice among defined meanings, resolved per backend and device, which may
 change in later versions as faster methods appear. Today it means: Float32 matmul precision `'medium'` / `'high'` / `'highest'`; fused kernels
@@ -118,7 +134,7 @@ are recorded (`stats()`, a `Checkpoint` given the training graph) and `Context::
 **Matmul precision**
 Float32 products default to `'medium'` (BFloat16 inputs, Float32 accumulation, as `torch.set_float32_matmul_precision('medium')`; on the measured
 training runs within PyTorch's own bfloat16-autocast deviation). `'high'` is TF32-class, `'highest'` true Float32; set it per product
-(`matmul($a, $b, 'highest')`), per graph or run (a context's `matmulPrecision`, or the option `matmul_precision`), or as the default
+(`matmul($a, $b, 'highest')`), per graph (`config(['matmul_precision' => ...])`, a context's `matmulPrecision`, or the option `matmul_precision`), or as the default
 (`Skein\set_matmul_precision('highest')` changes the default context). Each level has its tolerance in `op_schema('matmul')`, and a backend runs a
 product only at a level it meets: ggml-cuda and ggml-vulkan decline `'highest'`, ggml-metal declines Float32 products of more than 8 rows (its batched
 kernel stages them as Float16), ggml-cpu and the reference are always Float32. Other dtypes are not affected.

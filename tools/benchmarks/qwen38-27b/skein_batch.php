@@ -21,7 +21,8 @@ for ($k = 0; $k < max($bs); $k++) {   // distinct prompts of $plen tokens: the b
     $r = array_merge(array_slice($ids, $k * 7 % count($ids)), $ids);
     $prompts[] = array_slice($r, 0, $plen);
 }
-$opts = ($ort ? ['backend' => 'onnxruntime', 'providers' => ['cuda', 'cpu']] : ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false]) + ['slots' => max($bs), 'max_batch' => max(8, max($bs))];
+$opts = $ort ? ['backend' => 'onnxruntime', 'providers' => ['cuda', 'cpu']] : ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false];
+$model->config(['slots' => max($bs), 'max_batch' => max(8, max($bs))]);
 $gen = new Skein\models\Generator($model, $plen + $new + 8, $opts);
 Skein\set_waiter(fn($s) => Fiber::suspend($s));
 $round = function (int $b, int $n) use ($gen, $prompts) {

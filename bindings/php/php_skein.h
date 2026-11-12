@@ -139,7 +139,6 @@ void ps_job_rshutdown(void);
 zval *ps_waiter(void);
 /* context.c */
 void ps_context_minit(void);
-void ps_compute_expr_ctx(zend_object *self, HashTable *bindings, zend_object *into, zval *return_value, zend_object *cobj);
 void ps_context_rshutdown(void);
 HashTable *ps_context_settings(zend_object *o);
 void ps_context_policy(HashTable *s, char ***out, size_t *n);

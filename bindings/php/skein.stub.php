@@ -116,12 +116,12 @@ class Expression implements \Buffers\TensorInterface, \ArrayAccess
      * dtypes, shapes), never by the values of captured Tensors. If the expression is itself an Input or a Tensor operand
      * it returns that Tensor, otherwise a fresh Tensor (see the aliasing rule in the README).
      */
-    public function compute(array $inputs = [], ?Context $context = null): \Buffers\Tensor {}
+    public function compute(array $inputs = []): \Buffers\Tensor {}
     /**
      * Writes the result into $out, an existing Tensor of the same dtype and shape (writable; a strided view is fine). $out may be one of the inputs or a tensor the expression
      * captured: the result is the same as if it did not alias them (an in-place update).
      */
-    public function computeInto(\Buffers\Tensor $out, array $inputs = [], ?Context $context = null): void {}
+    public function computeInto(\Buffers\Tensor $out, array $inputs = []): void {}
     /** its value now (Skein\eager()'s backend, else the reference backend), a host Tensor; null while an input has no value (Skein\eager() binds them) */
     public function value(): ?\Buffers\Tensor {}
     /** the values, when they can be computed (json), else what the expression is */
@@ -166,15 +166,15 @@ final class Graph
      */
     public function __construct(array $outputs, ?array $inputs = null) {}
     /**
-     * Computes the named outputs (all of them, in declared order, if none are named) in one plan: shared nodes run once.
+     * Computes the named outputs (all of them, in declared order, if none are named) in one plan: shared nodes run once. A call carries only
+     * what belongs to the request (its inputs); the engine's settings are the graph's (config()).
      */
-    /** ...$names: the outputs to compute (default: all); the named argument context: a Context for this run (compute($in, context: $c)) */
     public function compute(array $inputs, string ...$names): array {}
     /**
      * Writes the named outputs ($outputs: name => existing Tensor of the dtype and shape of the output, writable, strided views allowed) instead of returning new tensors; the other outputs
      * are not computed. A destination may alias an input (the update of a parameter or a KV cache in place): the results are those of a computation that finished before anything was written.
      */
-    public function computeInto(array $outputs, array $inputs, ?Context $context = null): void {}
+    public function computeInto(array $outputs, array $inputs): void {}
     /**
      * A new Graph with inputs substituted by Expressions, Tensors or scalars; its inputs are found again by walking.
      */
@@ -199,7 +199,18 @@ final class Graph
      * 'plan_cache_hits' (later builds that found the compiled plan), 'runs', 'ms_per_run' (synchronous runs), 'backend_info' (the backend's own: pjrt says whether
      * the executable came from its disk cache)], ...]]`: one plan per set of outputs, and per input shape signature for backends that compile static shapes.
      */
-    public function stats(?Context $context = null): array {}
+    public function stats(): array {}
+    /**
+     * The graph's shared settings, changed in place (the one method that changes a Graph): whoever holds the graph configures it, and every call on it,
+     * from any fiber, runs under them. $settings: an array, or a Context (its settings of these keys; a reusable bundle): 'batching' ('dynamic' |
+     * 'off'), 'max_batch' (rows per coalesced run), 'max_batch_tokens' (tokens per run; 0: no cap), 'priority', 'matmul_precision', 'deterministic',
+     * 'fused_kernels', and 'stages' => [stage index or device => ['max_batch' => n, 'max_batch_tokens' => n]] (a pipeline stage's own limits; the
+     * plain keys apply to every stage). A null value unsets a key. A change applies from the next batch: calls in flight finish under the old
+     * settings; one that needs another plan (a matmul precision) compiles it at its next run. Graphs derived from this one (withBackend(),
+     * withInputs() ...) start with a copy of its settings. Returns the resolved settings (with no argument: only that), which config() takes back
+     * (record them, pin them later).
+     */
+    public function config(array|Context|null $settings = null): array {}
     /** this graph under a context: its backend, options, devices and placement (where it sets them), its policy, its waiter */
     public function withContext(Context $context): Graph {}
     /** a copy with metadata (name => value strings): what describes it, e.g. a model's numerics; shown by stats() and placement(), not part of plans */
@@ -442,8 +453,9 @@ function matmul_nbits(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression 
 
 /**
  * The settings of graphs and runs as one immutable value: with*() return a copy; nothing is ambient or scoped. A graph carries one
- * (Graph::withContext()), a run may pass one (compute($in, context: $c), computeInto(..., $c)), and setDefault() sets what the others fall back to.
- * Resolution: a product's own precision > the run's context > the graph's > the default > what the priority implies.
+ * (Graph::withContext()), Graph::config() takes one as a bundle of settings, and setDefault() sets what the others fall back to. A call
+ * (compute()) carries no settings: they are the graph's, shared by every caller.
+ * Resolution: a product's own precision > the graph's configured settings > its own (withContext(), withBackend() options) > the default > what the priority implies.
  *
  * priority: 'fastest' (the default), 'balanced', 'accurate': a soft choice among defined meanings, resolved per backend and device, which may change
  * in later versions as faster methods with stated contracts appear. Today: matmul precision 'medium' / 'high' / 'highest'; fused kernels with a

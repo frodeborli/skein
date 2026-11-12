@@ -122,6 +122,13 @@ struct BatchInfo {   /* batch.cpp */
 };
 constexpr int BATCH_POOL = -4;   /* (and BATCH_SIZE -5: the batch dimension of a batched value, inside batch.cpp only) */
 constexpr int BATCH_SIZE = -5;
+/* sk_graph_config(): the graph's shared settings, changed in place (the holder of the graph configures it; every call sees the change from its next
+ * batch). kv: policy keys "key=value" (they win over the graph's options); stage: per stage selector (its index or its device), "max_batch=..." */
+struct GraphConfig {
+	std::mutex mu;
+	std::vector<std::string> kv;
+	std::map<std::string, std::vector<std::string>> stage;
+};
 }
 
 struct sk_graph {
@@ -144,6 +151,7 @@ struct sk_graph {
 	std::shared_ptr<sk::BatchInfo> batch;      /* batch_info(): computed on first use */
 	std::shared_ptr<sk::Batcher> batcher;      /* run.cpp: dynamic batching of concurrent runs */
 	bool batch_member = false;                 /* a graph that runs coalesced calls (it is not batched again) */
+	std::shared_ptr<sk::GraphConfig> config = std::make_shared<sk::GraphConfig>();   /* sk_graph_config(): shared with the graphs it runs internally */
 	void views();
 };
 
@@ -159,7 +167,8 @@ struct RunPrep {
 	std::vector<const char *> names;           /* requested output names, for messages (the graph's strings) */
 };
 const BatchInfo &batch_info(sk_graph *g);
-bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens = nullptr);
+bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens = nullptr, int stage = 0, const char *device = nullptr);
+std::vector<std::string> graph_options(const sk_graph *g);   /* its options, then its configured policy keys (which win) */
 void batch_counts(sk_graph *g, uint64_t *runs, uint64_t *calls);
 sk_graph *graph_with_outputs(const sk_graph *g, std::vector<std::string> names, std::vector<sk_expr *> outs);
 sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, RunPrep &rp);

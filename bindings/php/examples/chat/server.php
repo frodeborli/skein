@@ -16,8 +16,8 @@ use Buffers\DType;
 $ort = $device === 'ort';
 $model = Skein\models\load($path, $ort ? DType::Float16 : DType::Float32);
 $tok = $model->weights instanceof Skein\gguf\Weights ? $model->weights->tokenizer() : Skein\tokenizers\load($path);
-$opts = ($ort ? ['backend' => 'onnxruntime', 'providers' => ['cuda', 'cpu']] : ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false])
-    + ['slots' => (int)$slots, 'max_batch' => max(8, (int)$slots)];
+$opts = $ort ? ['backend' => 'onnxruntime', 'providers' => ['cuda', 'cpu']] : ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false];
+$model->config(['slots' => (int)$slots, 'max_batch' => max(8, (int)$slots)]);   // the model's settings: every request's generate() shares them
 $gen = new Skein\models\Generator($model, (int)$ctx, $opts);
 Skein\set_waiter(fn($stream) => Fiber::suspend($stream));
 

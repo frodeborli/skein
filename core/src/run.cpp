@@ -528,6 +528,7 @@ static sk_graph *composed(sk_graph *g, Batcher *b, const std::vector<uint32_t> &
 	sk_graph_release(g1);
 	if (!ok) return nullptr;
 	g2->batch_member = true;
+	g2->config = g->config;   /* (the graph's settings: its precision) */
 	b->graphs[key] = g2;
 	return g2;
 }
@@ -586,6 +587,7 @@ static sk_graph *part_graph(sk_graph *g, Batcher *b, const std::vector<uint32_t>
 	sk_graph_release(g1);
 	if (!ok) return nullptr;
 	g2->batch_member = true;
+	g2->config = g->config;   /* (the graph's settings: its precision) */
 	b->graphs[key] = g2;
 	return g2;
 }
@@ -629,6 +631,7 @@ static bool join_parts(sk_graph *g, sk_job *j)
 	for (sk_expr *e : made) release(e);
 	if (!gc) return false;
 	gc->batch_member = true;
+	gc->config = g->config;
 	sk_run_options o{ sizeof(sk_run_options), nullptr, 0, j->into.empty() ? nullptr : j->into.data(), j->into.size(), INT64_MAX };
 	sk_job *cj = nullptr;
 	sk_job_state cs;

@@ -1,5 +1,5 @@
 --TEST--
-ggml: dynamic batching (asynchronous runs on the plugin's worker): concurrent compute() calls of fibers on a graph with a batch axis run as one (each call's result equals its run alone); first come, first served in batches of max_batch rows; a graph whose rows are not independent is refused with the reason; deterministic runs do not coalesce
+ggml: dynamic batching (asynchronous runs on the plugin's worker): concurrent compute() calls of fibers on a graph with a batch axis run as one (each call's result equals its run alone); first come, first served in batches of max_batch rows; a graph whose rows are not independent is refused with the reason; deterministic runs do not coalesce; config() changes the limits from the next batch
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin'); ?>
 --FILE--
@@ -58,6 +58,14 @@ $g2->compute(['x' => $row(0)]);
 $st = $g2->stats()['batching'];
 echo 'order of the waiting calls: ', json_encode(array_values(array_filter($order, fn($k) => $k > 0))), '; runs ', $st['coalesced_runs'], ' for ', $st['coalesced_calls'], " calls\n";
 
+// (b2) config(): the graph's settings, shared by every fiber; a change applies from the next batch (four rows a run now)
+$before = $g2->stats()['batching'];
+$g2->config(['max_batch' => 4]);
+$g2->compute(['x' => $row(0)]);
+run_fibers(array_map(fn($k) => fn() => $g2->compute(['x' => $row($k)]), range(0, 6)));
+$st = $g2->stats()['batching'];
+echo 'after config(max_batch 4): runs ', $st['coalesced_runs'] - $before['coalesced_runs'], ' for ', $st['coalesced_calls'] - $before['coalesced_calls'], " calls\n";
+
 // (c) at most six tokens a run (max_batch_tokens: the rows times their sequence length): calls of three tokens run two at a time; also through a Context
 $xs = new Input('xs', DType::Float32, ['batch', 'seq', $n]);
 $bs = $xs;
@@ -86,6 +94,7 @@ echo 'accurate: identical ', $same ? 'yes' : 'no', ', coalesced runs ', $st['coa
 --EXPECT--
 equal to the runs alone: yes; coalesced: yes
 order of the waiting calls: [1,2,3,4,5,6]; runs 3 for 6 calls
+after config(max_batch 4): runs 2 for 6 calls
 six tokens a run: runs 3 for 6 calls
 six tokens a run: runs 3 for 6 calls
 {"enabled":false,"reason":"a reduction over the batch axis","coalesced_runs":0,"coalesced_calls":0}

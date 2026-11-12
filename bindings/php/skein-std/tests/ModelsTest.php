@@ -162,7 +162,7 @@ function run_fibers(array $fns): array
     }
 }
 
-t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent sequences over 3 slots all complete, take their slots first come first served, and equal their runs alone; a pool of no slot fails at once', function () {
+t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent sequences over 3 slots all complete, take their slots first come first served, and equal their runs alone; a pool of no slot fails at once; the model\'s settings (config()) are the generator\'s from its next batch', function () {
     $m = load(__DIR__ . '/data/qwen3_5-tiny');
     $backend = isset(Skein\backends()['onnxruntime']) ? 'onnxruntime' : 'reference';
     $prompts = array_map(fn($k) => [1 + $k, 5 + 2 * $k, 9, 3 + $k], range(0, 6));
@@ -173,10 +173,12 @@ t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent se
         $want[$k] = iterator_to_array($solo->generate($p, 6), false);
     }
     // (e) one slot, sequences one after another: each starts from a clean slot (the recurrent states zero again at position 0)
-    $one = new Skein\models\Generator($m, 32, ['backend' => $backend, 'slots' => 1]);
+    $m->config(['slots' => 1]);
+    $one = new Skein\models\Generator($m, 32, ['backend' => $backend]);
     foreach ([0, 1, 0] as $k) check(iterator_to_array($one->generate($prompts[$k], 6), false) === $want[$k], "slot reused by sequence $k");
     // 7 fibers over 3 slots, the priority 'fastest' (dynamic batching): the first three start, the others wait for a slot, in the order they came
-    $g = new Skein\models\Generator($m, 32, ['backend' => $backend, 'slots' => 3] + ($backend === 'onnxruntime' ? ['async_min_ns' => 0] : []), new Skein\Context(priority: 'fastest'));
+    $m->config(['slots' => 3, 'priority' => 'fastest']);
+    $g = new Skein\models\Generator($m, 32, ['backend' => $backend] + ($backend === 'onnxruntime' ? ['async_min_ns' => 0] : []));
     $first = new ArrayObject();
     [$res] = run_fibers(array_map(fn($k) => function () use ($g, $prompts, $k, $first) {
         $out = [];
@@ -189,5 +191,12 @@ t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent se
     check($g->admitted === 7, 'every sequence took a slot');
     $st = $g->stats()['batching'];
     if ($backend === 'onnxruntime') check($st['enabled'] && $st['coalesced_calls'] > $st['coalesced_runs'], 'coalesced: ' . json_encode($st));
-    try { new Skein\models\Generator($m, 32, ['backend' => $backend, 'slots' => 0]); check(false, 'no DoesNotFitException'); } catch (Skein\DoesNotFitException $e) { check(str_contains($e->getMessage(), 'slot'), $e->getMessage()); }
+    // the model's settings are the generator's, from its next batch: two slots now (the pools made again: none is held), and the same tokens
+    $m->config(['slots' => 2]);
+    [$res] = run_fibers(array_map(fn($k) => fn() => iterator_to_array($g->generate($prompts[$k], 6), false), range(0, 3)));
+    check($res === array_slice($want, 0, 4) && $g->slots === 2, 'after config(slots 2): ' . $g->slots . ' slots, ' . json_encode($res));
+    check($g->stats()['plans'][0]['policy']['priority'] === 'fastest', 'the model\'s priority');
+    try { new Skein\models\Generator($m, 32, ['backend' => $backend, 'slots' => 2]); check(false, 'option slots accepted'); } catch (InvalidArgumentException $e) { check(str_contains($e->getMessage(), 'config'), $e->getMessage()); }
+    $m->config(['slots' => 0]);
+    try { new Skein\models\Generator($m, 32, ['backend' => $backend]); check(false, 'no DoesNotFitException'); } catch (Skein\DoesNotFitException $e) { check(str_contains($e->getMessage(), 'slot'), $e->getMessage()); }
 });

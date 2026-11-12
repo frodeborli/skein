@@ -507,10 +507,25 @@ static bool resolve_policy(sk_context *ctx, std::vector<std::string> &opts, Poli
 	return true;
 }
 
-/* how sk_run batches g's runs: coalescing on (batching 'dynamic' and not deterministic: a run's numerics would depend on its company), rows per run */
-bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens)
+std::vector<std::string> graph_options(const sk_graph *g)
 {
-	std::vector<std::string> po = g->options;
+	std::vector<std::string> o = g->options;
+	std::lock_guard<std::mutex> l(g->config->mu);
+	o.insert(o.end(), g->config->kv.begin(), g->config->kv.end());
+	return o;
+}
+
+/* how sk_run batches g's runs: coalescing on (batching 'dynamic' and not deterministic: a run's numerics would depend on its company), rows and tokens
+ * per run: the graph's settings, then what is configured for its stage `stage` (its index, or its device) */
+bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens, int stage, const char *device)
+{
+	std::vector<std::string> po = graph_options(g);
+	{
+		std::lock_guard<std::mutex> l(g->config->mu);
+		auto add = [&](const std::string &sel) { auto it = g->config->stage.find(sel); if (it != g->config->stage.end()) po.insert(po.end(), it->second.begin(), it->second.end()); };
+		add(std::to_string(stage));
+		if (device) add(device);
+	}
 	Policy pol;
 	if (!resolve_policy(g->ctx, po, pol)) { clear_error(); return false; }
 	*max_rows = pol.max_batch;
@@ -530,7 +545,7 @@ static BackendRec *select_backend(sk_graph *g, Bound *b, const std::vector<const
 	sk_context *ctx = g->ctx;
 	const std::string &explicit_name = g->backend;
 	bool require = kernels_required(g->options);
-	std::vector<std::string> gopts = g->options;
+	std::vector<std::string> gopts = graph_options(g);
 	Policy pol;
 	if (!resolve_policy(ctx, gopts, pol)) return nullptr;
 	pol.apply(b->prog->p);   /* (what supports() and claims() see) */
@@ -992,7 +1007,7 @@ static std::shared_ptr<Compiled> specialised(sk_graph *g, Bound *b, BackendRec *
 	}
 	if (!changed) {
 		if (!b->compiled) {   /* (lazy: nothing symbolic was left to resolve after all) */
-			std::vector<std::string> opts = g->options;
+			std::vector<std::string> opts = graph_options(g);
 			if (!(b->compiled = plan_for(g->ctx, b, be, g->opt_key, opts))) return nullptr;
 		}
 		b->spec[sig] = b->compiled;
@@ -1020,7 +1035,7 @@ static std::shared_ptr<Compiled> specialised(sk_graph *g, Bound *b, BackendRec *
 		if (!sp->spec_ivs[i].empty()) { s.iv = sp->spec_ivs[i].data(); s.niv = (uint32_t)sp->spec_ivs[i].size(); }
 	}
 	sp->p.steps = sp->steps.data();
-	std::vector<std::string> opts = g->options;
+	std::vector<std::string> opts = graph_options(g);
 	std::shared_ptr<Compiled> c = plan_for(g->ctx, b, be, g->opt_key, opts, sp, sig);
 	if (c) b->spec[sig] = c;
 	return c;
@@ -1043,7 +1058,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 
 static std::string policy_key_of(sk_graph *g, bool *ok)
 {
-	std::vector<std::string> po = g->options;
+	std::vector<std::string> po = graph_options(g);
 	Policy pol;
 	*ok = resolve_policy(g->ctx, po, pol);
 	return *ok ? pol.key() : std::string();
@@ -1140,7 +1155,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 	}
 	std::string pkey;
 	{
-		std::vector<std::string> po = g->options;
+		std::vector<std::string> po = graph_options(g);
 		Policy pol;
 		if (!resolve_policy(ctx, po, pol)) return last_status();
 		pkey = pol.key();
@@ -1152,7 +1167,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 	if (b->be != be || (!b->compiled && !lazy) || b->policy_key != pkey) {
 		std::shared_ptr<Compiled> c;
 		if (!lazy) {
-			std::vector<std::string> opts = g->options;
+			std::vector<std::string> opts = graph_options(g);
 			std::string key = g->opt_key;
 			if (be == &placer_rec) { opts.push_back("__backend=\"" + g->backend + "\""); key += g->backend; }
 			c = plan_for(ctx, b, be, key, opts);
@@ -1174,7 +1189,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 		if (!c) return last_status();
 		rp.c = c;
 	} else if (!rp.c) {
-		std::shared_ptr<Compiled> c = plan_for(ctx, b, be, g->opt_key, g->options);
+		std::shared_ptr<Compiled> c = plan_for(ctx, b, be, g->opt_key, graph_options(g));
 		if (!c) return last_status();
 		b->compiled = rp.c = c;
 	}
@@ -1508,6 +1523,11 @@ static sk_graph *graph_copy(const sk_graph *g, bool with_outputs)
 	n->opt_key = g->opt_key;
 	n->dims = g->dims;
 	n->metadata = g->metadata;
+	{   /* the settings as they are now: the copy is configured on its own from here on */
+		std::lock_guard<std::mutex> l(g->config->mu);
+		n->config->kv = g->config->kv;
+		n->config->stage = g->config->stage;
+	}
 	return n;
 }
 
@@ -1724,6 +1744,65 @@ SK_API sk_status sk_graph_with_policy(const sk_graph *g, const char *const *kv, 
 	return SK_OK;
 }
 
+SK_API sk_status sk_graph_config(sk_graph *g, const char *const *kv, size_t n)
+{
+	if (!g || (n && !kv)) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_config(): NULL argument");
+	struct Item { std::string stage, key, val; };
+	std::vector<Item> items;
+	for (size_t i = 0; i < n; i++) {   /* validated first: a bad key changes nothing */
+		const char *eq = kv[i] ? strchr(kv[i], '=') : nullptr;
+		if (!eq) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_config(): '%s' is not key=value", kv[i] ? kv[i] : "(null)");
+		Item it;
+		it.key.assign(kv[i], eq - kv[i]);
+		it.val = eq + 1;
+		if (!it.key.compare(0, 6, "stage.")) {   /* stage.<index or device>.<key> */
+			size_t dot = it.key.rfind('.');
+			if (dot <= 6) return fail(SK_E_VALUE, "sk_graph_config(): '%s' is not stage.<stage>.<key>", it.key.c_str());
+			it.stage = it.key.substr(6, dot - 6);
+			it.key = it.key.substr(dot + 1);
+			if (it.key != "max_batch" && it.key != "max_batch_tokens") return fail(SK_E_VALUE, "sk_graph_config(): a stage has max_batch and max_batch_tokens of its own, not '%s'", it.key.c_str());
+		} else if (!is_policy_key(it.key)) return fail(SK_E_VALUE, "sk_graph_config(): no setting '%s' (batching, max_batch, max_batch_tokens, priority, matmul_precision, deterministic, fused_kernels, stage.<stage>.<key>)", it.key.c_str());
+		Policy t;
+		if (!it.val.empty() && it.val != "default" && !policy_value(it.key, it.val, t)) return last_status();
+		items.push_back(it);
+	}
+	std::lock_guard<std::mutex> l(g->config->mu);
+	for (const Item &it : items) {   /* a key replaces its earlier setting; an empty value (or "default") unsets it */
+		std::vector<std::string> &v = it.stage.empty() ? g->config->kv : g->config->stage[it.stage];
+		for (size_t j = 0; j < v.size();) { if (!v[j].compare(0, it.key.size() + 1, it.key + "=")) v.erase(v.begin() + (long)j); else j++; }
+		if (!it.val.empty() && it.val != "default") v.push_back(it.key + "=" + it.val);
+		if (!it.stage.empty() && v.empty()) g->config->stage.erase(it.stage);
+	}
+	return SK_OK;
+}
+
+SK_API sk_status sk_graph_config_json(sk_graph *g, char **json_out)
+{
+	if (!g || !json_out) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_config_json(): NULL argument");
+	std::vector<std::string> po = graph_options(g);
+	Policy pol;
+	if (!resolve_policy(g->ctx, po, pol)) return last_status();
+	char b[200];
+	std::string s = pol.json();
+	snprintf(b, sizeof b, ",\"batching\":\"%s\",\"max_batch\":%" PRId64 ",\"max_batch_tokens\":%" PRId64, pol.batching == 1 ? "off" : "dynamic", pol.max_batch, pol.max_batch_tokens);
+	s.pop_back();
+	s += b;
+	s += ",\"stages\":{";
+	{
+		std::lock_guard<std::mutex> l(g->config->mu);
+		bool first = true;
+		for (const auto &e : g->config->stage) {
+			s += (first ? "\"" : ",\"") + e.first + "\":{";
+			first = false;
+			for (size_t i = 0; i < e.second.size(); i++) { size_t q = e.second[i].find('='); s += (i ? ",\"" : "\"") + e.second[i].substr(0, q) + "\":" + e.second[i].substr(q + 1); }
+			s += "}";
+		}
+	}
+	s += "}}";
+	*json_out = strdup(s.c_str());
+	return SK_OK;
+}
+
 SK_API sk_status sk_graph_with_backend(const sk_graph *g, const sk_backend_spec *spec, sk_graph **out)
 {
 	sk_graph *ng;
@@ -1827,7 +1906,7 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 		if (!slot) { g->cache.erase(req); return last_status(); }
 	}
 	Bound *b = slot.get();
-	std::vector<std::string> opts = g->options;
+	std::vector<std::string> opts = graph_options(g);
 	opts.push_back("__backend=\"" + g->backend + "\"");
 	std::shared_ptr<Compiled> c = plan_for(g->ctx, b, &placer_rec, g->opt_key + g->backend, opts);
 	if (!c) return last_status();

@@ -12,11 +12,11 @@ use Skein\data\Loader;
  * @param array<string, \Buffers\Tensor> $values
  * @return array{loss: float, perplexity: float, targets: int, batches: int}
  */
-function evaluate(Graph $graph, Loader $loader, array $values = [], ?\Skein\Context $context = null): array
+function evaluate(Graph $graph, Loader $loader, array $values = []): array
 {
     $sum = 0.0; $n = 0; $k = 0;
     foreach ($loader->epochBatches() as $b) {
-        $out = $graph->compute(array_intersect_key($values + $b->inputs, $graph->inputs), context: $context);
+        $out = $graph->compute(array_intersect_key($values + $b->inputs, $graph->inputs));
         $l = $out[array_search('loss', array_keys($graph->outputs), true)];
         $sum += (float)($l->buffer->device->hostAccessible ? $l : $l->to(\Buffers\CpuDevice::get()))->value;
         $n += $b->targets;

@@ -508,6 +508,16 @@ SK_API sk_status sk_graph_with_backend(const sk_graph *g, const sk_backend_spec 
  * require_kernels) that replace its own; the backend and its options stay. A key not set here or in the graph comes from the context's options,
  * then from the priority. The resolved policy of each plan: sk_graph_stats(), "policy". */
 SK_API sk_status sk_graph_with_policy(const sk_graph *g, const char *const *kv, size_t n, sk_graph **out);
+/* The graph's shared settings, changed in place: whoever holds the graph configures it, and every call on it (concurrent calls of several threads
+ * or fibers included) runs under the same settings. A change applies from the next batch: runs in flight finish under the old settings; one that
+ * needs another plan (a matmul precision) compiles it at its next run. Keys "key=value": batching ('dynamic' | 'off'), max_batch (rows per
+ * coalesced run), max_batch_tokens (tokens per run, 0 no cap), priority, matmul_precision, deterministic, fused_kernels; and per pipeline stage
+ * "stage.<index or device>.max_batch" / ".max_batch_tokens" (a stage's own limits; the plain keys apply to every stage). An empty value (or
+ * "default") unsets a key. They win over the graph's options (sk_graph_with_backend) and the context's. A graph derived from this one starts with
+ * a copy of its settings. sk_graph_config_json: the resolved settings as JSON {"priority", "matmul_precision", "deterministic", "fused_kernels",
+ * "batching", "max_batch", "max_batch_tokens", "stages": {selector: {key: value}}}; handed over, sk_free_string. */
+SK_API sk_status sk_graph_config(sk_graph *g, const char *const *kv, size_t n);
+SK_API sk_status sk_graph_config_json(sk_graph *g, char **json_out);
 
 /* The plan before running, as JSON: a diagnostic and introspection document, not something to manipulate.
  * Top level: {"schema_version": N, "devices": [...], "chunks": [...], "transfers": [...], "estimates": {...},
