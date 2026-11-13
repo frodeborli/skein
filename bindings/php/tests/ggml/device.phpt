@@ -26,7 +26,7 @@ foreach (Skein\backends()['ggml'] as $name) {
         printf("  argmax %s: %d %s\n", json_encode($v), unpack('q', $got->buffer->toString())[1], $got->buffer->toString() === $want->buffer->toString() ? 'as the reference' : 'DIFFERS');
     }
     try {
-        (new Graph(['o' => Skein\prod($x, 1)]))->withBackend('ggml', ['device' => $name])->compute(['x' => Buffer::fromString(str_repeat("\0", 40))->view(DType::Float32, [1, 10])]);
+        (new Graph(['o' => Skein\cast(Skein\bitwise_left_shift(Skein\cast($x, DType::Int32), 1), DType::Float32)]))->withBackend('ggml', ['device' => $name])->compute(['x' => Buffer::fromString(str_repeat("\0", 40))->view(DType::Float32, [1, 10])]);
         echo "  no error\n";
     } catch (Throwable $e) { echo '  ', get_class($e), ': ', preg_replace('/^.*step/', 'step', $e->getMessage()), "\n"; }
 }
@@ -38,5 +38,5 @@ foreach (Skein\backends()['ggml'] as $name) {
   argmax [0,0,0,0,0,0,0,0,0,0]: 0 as the reference
   argmax [-1,-3,-1,-9,-2,-1,-5,-6,-7,-8]: 0 as the reference
   argmax [0,0,0,0,0,0,0,0,0,7]: 9 as the reference
-  ValueError: step %d (prod): prod is not translated
+  ValueError: step %d (bitwise_left_shift): bitwise_left_shift is not translated
 %A

@@ -2,8 +2,9 @@
  * (ggml-vulkan, ggml-cuda, ggml-hip, ggml-metal, ggml-cpu: whatever the ggml build has).
  *
  * Numerics. Operations of Float16 and BFloat16 values are computed in Float32 and rounded back (as the onnxruntime translation does); integer
- * values (Int64 positions and token ids) are held as Int32 and their arithmetic (add, sub, mul, arange, the cast to a float) runs in Float32, exact
- * below 2^24 in magnitude. A product with a block-quantised weight multiplies in floating point: ggml's integer dot products, which quantise the
+ * values (Int64 positions and token ids, Int8/UInt8/Int16/UInt16) are held as Int32 and their arithmetic (add, sub, mul, floor_divide, remainder,
+ * arange, the casts) runs in Float32, exact below 2^24 in magnitude; Bool values are Float32 0 and 1 (held()); Float64 only where it is only cast
+ * to Float32. A product's weight made of captured tensors alone (an FP8 weight times its scales) is made on the host once per plan (folded()). A product with a block-quantised weight multiplies in floating point: ggml's integer dot products, which quantise the
  * activation to 8 bits, are turned off on Vulkan (GGML_VK_DISABLE_MMVQ), and Metal has none; on CUDA and the CPU, where they cannot be turned off, the
  * weight is dequantised once into a dense matrix (NOTES.md), except a Q4_K weight on CUDA at matmul precision 'medium': it keeps its blocks and the
  * product is the plugin's own (marlin.cu: fp16 values, fp32 sums; option q4k_mma=off: the dense matrix). The
@@ -176,15 +177,34 @@ int dev_by_name(const char *name)
 
 /* ---- dtypes ---- */
 
-ggml_type gtype(int dt)
+/* the dtype a value is held as: integers (Int64 positions and token ids, the narrow ones, the packed ones) as Int32, Bool as Float32 0 and 1, Float64
+ * (only where that is exact: Tr::f64_ok) as Float32. Converted where values cross into and out of ggml memory (inputs, results, transfers, weights) */
+int held(int dt)
 {
 	switch (dt) {
+	case SK_INT64: case SK_INT8: case SK_UINT8: case SK_INT16: case SK_UINT16: case SK_INT4: case SK_UINT4: case SK_INT2: case SK_UINT2: return SK_INT32;
+	case SK_BOOL: case SK_FLOAT64: return SK_FLOAT32;
+	}
+	return dt;
+}
+
+/* n elements of dtype dt from src into dst in the held dtype (to_held), or back; rows of `row` elements (the packed dtypes start every row on a byte) */
+void convert_rows(int from, const uint8_t *src, int to, uint8_t *dst, int64_t n, int64_t row)
+{
+	if (row <= 0 || n % row) row = n ? n : 1;
+	uint64_t sb = sk_dtype_bytes((sk_dtype)from, row), db = sk_dtype_bytes((sk_dtype)to, row);
+	for (int64_t r = 0; r < n / row; r++) sk_convert((sk_dtype)from, src + r * sb, 1, (sk_dtype)to, dst + r * db, 1, row);
+}
+void to_held(int dt, const void *src, void *dst, int64_t n, int64_t row) { convert_rows(dt, (const uint8_t *)src, held(dt), (uint8_t *)dst, n, row); }
+void from_held(int dt, const void *src, void *dst, int64_t n, int64_t row) { convert_rows(held(dt), (const uint8_t *)src, dt, (uint8_t *)dst, n, row); }
+
+ggml_type gtype(int dt)
+{
+	switch (held(dt)) {
 	case SK_FLOAT32: return GGML_TYPE_F32;
 	case SK_FLOAT16: return GGML_TYPE_F16;
 	case SK_BFLOAT16: return GGML_TYPE_BF16;
-	case SK_INT32: case SK_INT64: return GGML_TYPE_I32;
-	case SK_INT8: return GGML_TYPE_I8;   /* held and moved (no arithmetic on it here) */
-	case SK_INT16: return GGML_TYPE_I16;
+	case SK_INT32: return GGML_TYPE_I32;
 	case SK_Q4_0: return GGML_TYPE_Q4_0;
 	case SK_Q4_1: return GGML_TYPE_Q4_1;
 	case SK_Q5_0: return GGML_TYPE_Q5_0;
@@ -208,7 +228,7 @@ struct GT {
 	ggml_tensor *t = nullptr;
 	ggml_backend_buffer_t buf = nullptr;
 	int dev = -1;
-	bool i64 = false;
+	int dt = -1;      /* its dtype; the ggml tensor holds held(dt) */
 	int layout = 0;   /* LAYOUT_HEADS_T: a [.., d, d] state held with each d x d matrix transposed (ggml_gated_delta_net's order); 0: as its shape says */
 };
 enum { LAYOUT_PLAIN = 0, LAYOUT_HEADS_T = 1 };
@@ -299,14 +319,31 @@ GT *gt_new(int d, int dt, int nd, const int64_t *shape)
 	{ std::lock_guard<std::mutex> lk(gt_mu); gt_live.insert(g); }
 	g->m.dl_tensor.device = { kDLExtDev, DEV_BASE + d };
 	g->m.dl_tensor.ndim = nd;
-	sk_dtype_to_dlpack((sk_dtype)dt, &g->m.dl_tensor.dtype);   /* Int64 is held as Int32 (ggml's integers): the transfers convert */
-	g->i64 = dt == SK_INT64;
+	sk_dtype_to_dlpack((sk_dtype)dt, &g->m.dl_tensor.dtype);   /* (held(dt): the transfers convert) */
+	g->dt = dt;
 	int64_t acc = 1;
 	for (int i = nd - 1; i >= 0; i--) { g->shape[i] = shape[i]; g->strides[i] = acc; acc *= shape[i]; }
 	g->m.dl_tensor.shape = g->shape;
 	g->m.dl_tensor.strides = g->strides;
 	return g;
 }
+
+/* a host array of dtype dt into the ggml tensor t that holds it (held(dt)), and back; rows of `row` elements */
+void set_held(ggml_tensor *t, int dt, const void *src, int64_t row)
+{
+	if (held(dt) == dt) { ggml_backend_tensor_set(t, src, 0, ggml_nbytes(t)); return; }
+	std::vector<uint8_t> b(ggml_nbytes(t));
+	to_held(dt, src, b.data(), ggml_nelements(t), row);
+	ggml_backend_tensor_set(t, b.data(), 0, b.size());
+}
+void get_held(ggml_tensor *t, int dt, void *dst, int64_t row)
+{
+	if (held(dt) == dt) { ggml_backend_tensor_get(t, dst, 0, ggml_nbytes(t)); return; }
+	std::vector<uint8_t> b(ggml_nbytes(t));
+	ggml_backend_tensor_get(t, b.data(), 0, b.size());
+	from_held(dt, b.data(), dst, ggml_nelements(t), row);
+}
+int64_t last_dim(const DLTensor &t) { return t.ndim ? t.shape[t.ndim - 1] : 1; }
 
 bool contiguous(const DLTensor &t)
 {
@@ -461,9 +498,34 @@ struct Tr {
 	bool ne_of(const sk_step &s, int64_t ne[4])
 	{
 		for (int k = 0; k < 4; k++) ne[k] = 1;
-		if (s.ndim < 0 || s.ndim > 4) return no("a value of %d dimensions (ggml has at most 4)", s.ndim);
-		for (int i = 0; i < s.ndim; i++) { if (s.dims[i] < 0) return no("an unknown dimension"); ne[s.ndim - 1 - i] = s.dims[i]; }
+		if (s.ndim < 0 || s.ndim > 5) return no("a value of %d dimensions (ggml has at most 4)", s.ndim);
+		for (int i = 0; i < s.ndim; i++) { if (s.dims[i] < 0) return no("an unknown dimension"); if (s.ndim - 1 - i < 4) ne[s.ndim - 1 - i] = s.dims[i]; }
+		if (s.ndim == 5) ne[3] = s.dims[0] * s.dims[1];   /* (5 dimensions: the two outermost as one, five_ok()) */
 		return true;
+	}
+	/* a value of 5 dimensions is held as 4, its two outermost merged (the same memory): only steps that do not tell those two apart read or make one
+	 * (reshapes, concat along an inner axis, casts, elementwise operations and broadcasts that keep both or broadcast both, or only the outermost:
+	 * ggml_repeat tiles the merged dimension) */
+	bool five_ok(const sk_step &s)
+	{
+		auto merged_ok = [&](const sk_step &x) {   /* x broadcast to s's shape is a tiling of the merged dimension */
+			if (x.ndim < 4) return true;   /* (both outermost 1) */
+			int64_t a = x.ndim == 5 ? x.dims[0] : 1, b = x.dims[x.ndim - 4];
+			return b == s.dims[1] || (a == 1 && b == 1);
+		};
+		bool any = s.ndim == 5;
+		for (uint32_t j = 0; j < s.noperands; j++) any = any || p->steps[s.operands[j]].ndim == 5;
+		if (!any || s.kind != SK_STEP_OP) return true;
+		switch (s.op) {
+		case SKOP_RESHAPE: case SKOP_CONTIGUOUS: case SKOP_CAST: return true;
+		case SKOP_CONCAT: return s.ndim == 5 && s.iv[0] >= 2;
+		case SKOP_BROADCAST_TO: case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_MAXIMUM: case SKOP_NEG: case SKOP_EXP: case SKOP_TANH:
+		case SKOP_SIGMOID: case SKOP_WHERE:
+			if (s.ndim != 5) return false;
+			for (uint32_t j = 0; j < s.noperands; j++) if (!merged_ok(p->steps[s.operands[j]])) return false;
+			return true;
+		default: return false;
+		}
 	}
 
 	std::map<ggml_tensor *, ggml_tensor *> as_f32;   /* one Float32 copy of a value, whatever reads it */
@@ -511,6 +573,12 @@ struct Tr {
 		return ggml_cast(g, t, gt_);
 	}
 	ggml_tensor *cont(ggml_tensor *t) { return ggml_is_contiguous(t) ? t : ggml_cont(g, t); }
+	/* x == 0 as Float32 1 and 0 (NaN: 0): 1 - step(|x|) where x is ordered (|x| + 1 > 0: not NaN) */
+	ggml_tensor *eq0(ggml_tensor *x)
+	{
+		ggml_tensor *ax = ggml_abs(g, x);
+		return ggml_mul(g, ggml_scale_bias(g, ggml_step(g, ax), -1.0f, 1.0f), ggml_step(g, ggml_scale_bias(g, ax, 1.0f, 1.0f)));
+	}
 	/* x as the matrix [rest, M] of its ggml dimension k (M elements) against all the others: what get_rows, get_rows_back and set_rows index (a copy,
 	 * contiguous); outer_back() turns such a matrix (of another M) back. 4-D shapes nek: x's with k outermost */
 	ggml_tensor *outer(ggml_tensor *x, int k, int64_t nek[4])
@@ -555,6 +623,119 @@ struct Tr {
 		if (ggml_tensor *r = runs(ggml_fill(g, shape_tmpl(ne), c))) return r;
 		int64_t n = ne[0] * ne[1] * ne[2] * ne[3];
 		return ggml_reshape_4d(g, ggml_scale_bias(g, ggml_arange(g, 0.0f, (float)n, 1.0f), 0.0f, c), ne[0], ne[1], ne[2], ne[3]);
+	}
+	/* take()'s indices (step k, held as t) of an axis of dim rows, flattened, as get_rows reads them: a negative index counts from the end (the
+	 * reference's take; get_rows would read out of bounds), except where they cannot be negative (topk's, an arange from 0 up) */
+	ggml_tensor *rows_index(int32_t k, ggml_tensor *t, int64_t dim)
+	{
+		t = cont(ggml_reshape_1d(g, cont(t), ggml_nelements(t)));
+		const sk_step &x = p->steps[k];
+		if (x.kind == SK_STEP_OP && (x.op == SKOP_TOPK_INDICES || (x.op == SKOP_ARANGE && x.niv > 2 && x.iv[0] >= 0 && x.iv[2] >= 0 && !x.iv[3]))) return t;
+		ggml_tensor *f = f32(t);
+		return ggml_cast(g, ggml_add(g, f, ggml_scale(g, ggml_step(g, ggml_neg(g, f)), (float)dim)), GGML_TYPE_I32);
+	}
+	/* a weight computed from captured tensors only (an FP8 weight times its scales, block scales taken per row and column): its Float32 value made
+	 * on the host once, when the plan is made (then shared by the plans of the model, as a dequantised weight is), not computed again at every run.
+	 * Steps: captured tensors in host memory (their values in Float32), casts to Float32, reshapes, take() of captured indices, and +, -, *, / of
+	 * Float32 values with broadcasting, each rounded as the reference rounds it. fold_key(): what it is made of ("" if a step is not of these) */
+	std::string fold_key(int32_t k, int depth = 0)
+	{
+		const sk_step &s = p->steps[k];
+		if (depth > 16 || s.ndim < 0 || s.ndim > SK_MAX_NDIM) return "";
+		for (int a = 0; a < s.ndim; a++) if (s.dims[a] < 0) return "";
+		if (s.kind == SK_STEP_PARAM) {
+			const uint8_t *b = param_bytes(p, k);
+			if (!b && !check) return "";
+			char key[48]; snprintf(key, sizeof key, "P%d:%p", s.dtype, (const void *)b);
+			return key;
+		}
+		if (s.kind != SK_STEP_OP) return "";
+		std::string sub[2];
+		for (uint32_t j = 0; j < s.noperands && j < 2; j++) if ((sub[j] = fold_key(s.operands[j], depth + 1)).empty()) return "";
+		switch (s.op) {
+		case SKOP_CAST: return s.dtype == SK_FLOAT32 ? "C(" + sub[0] + ")" : "";
+		case SKOP_RESHAPE: case SKOP_CONTIGUOUS: {
+			std::string d = "R";
+			for (int a = 0; a < s.ndim; a++) d += std::to_string(s.dims[a]) + ",";
+			return d + "(" + sub[0] + ")";
+		}
+		case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV:
+			if (s.dtype != SK_FLOAT32 || p->steps[s.operands[0]].dtype != SK_FLOAT32 || p->steps[s.operands[1]].dtype != SK_FLOAT32) return "";
+			return std::string("B") + std::to_string(s.op) + "(" + sub[0] + "," + sub[1] + ")";
+		case SKOP_TAKE:
+			if (s.dtype != SK_FLOAT32 || p->steps[s.operands[1]].kind != SK_STEP_PARAM) return "";
+			return "T" + std::to_string(s.iv[0]) + "(" + sub[0] + "," + sub[1] + ")";
+		default: return "";
+		}
+	}
+	struct HV { std::vector<float> v; std::vector<int64_t> shape; };
+	HV fold_eval(int32_t k)
+	{
+		const sk_step &s = p->steps[k];
+		HV o;
+		o.shape.assign(s.dims, s.dims + s.ndim);
+		int64_t n = 1;
+		for (int64_t d : o.shape) n *= d;
+		if (s.kind == SK_STEP_PARAM) {
+			o.v.resize((size_t)n);
+			convert_rows(s.dtype, param_bytes(p, k), SK_FLOAT32, (uint8_t *)o.v.data(), n, s.ndim ? s.dims[s.ndim - 1] : 1);
+			return o;
+		}
+		if (s.op == SKOP_CAST || s.op == SKOP_RESHAPE || s.op == SKOP_CONTIGUOUS) { HV x = fold_eval(s.operands[0]); x.shape = o.shape; return x; }
+		HV a = fold_eval(s.operands[0]), b = fold_eval(s.operands[1]);
+		o.v.resize((size_t)n);
+		if (s.op == SKOP_TAKE) {   /* x.shape[:ax] + idx.shape + x.shape[ax+1:] */
+			int64_t ax = s.iv[0] < 0 ? s.iv[0] + (int64_t)a.shape.size() : s.iv[0], outer = 1, inner = 1, dim = a.shape[(size_t)ax], ni = (int64_t)b.v.size();
+			for (int64_t q = 0; q < ax; q++) outer *= a.shape[(size_t)q];
+			for (size_t q = (size_t)ax + 1; q < a.shape.size(); q++) inner *= a.shape[q];
+			for (int64_t u = 0; u < outer; u++) for (int64_t j = 0; j < ni; j++) {
+				int64_t ix = (int64_t)b.v[(size_t)j];
+				if (ix < 0) ix += dim;
+				if (ix < 0 || ix >= dim) ix = 0;   /* (out of bounds: the reference fails; not reached by the layouts that make these) */
+				memcpy(&o.v[(size_t)((u * ni + j) * inner)], &a.v[(size_t)((u * dim + ix) * inner)], (size_t)inner * 4);
+			}
+			return o;
+		}
+		/* numpy's broadcast: per operand the stride of each result axis (0 where it is broadcast) */
+		int nd = s.ndim;
+		std::vector<int64_t> sa((size_t)nd, 0), sb((size_t)nd, 0);
+		auto strides = [&](const HV &x, std::vector<int64_t> &st) {
+			int xn = (int)x.shape.size();
+			int64_t acc = 1;
+			for (int q = xn - 1; q >= 0; q--) { int r = nd - xn + q; st[(size_t)r] = x.shape[(size_t)q] == 1 ? 0 : acc; acc *= x.shape[(size_t)q]; }
+		};
+		strides(a, sa); strides(b, sb);
+		std::vector<int64_t> idx((size_t)nd, 0);
+		int64_t ia = 0, ib = 0;
+		for (int64_t e = 0; e < n; e++) {
+			float x = a.v[(size_t)ia], y = b.v[(size_t)ib];
+			o.v[(size_t)e] = s.op == SKOP_ADD ? x + y : s.op == SKOP_SUB ? x - y : s.op == SKOP_MUL ? x * y : x / y;
+			for (int q = nd - 1; q >= 0; q--) {   /* (the next index: odometer) */
+				ia += sa[(size_t)q]; ib += sb[(size_t)q];
+				if (++idx[(size_t)q] < o.shape[(size_t)q]) break;
+				ia -= sa[(size_t)q] * o.shape[(size_t)q]; ib -= sb[(size_t)q] * o.shape[(size_t)q]; idx[(size_t)q] = 0;
+			}
+		}
+		return o;
+	}
+	/* step k's value as a Float32 weight of the plan made on the host (fold_key, fold_eval), nullptr if it is not made of captured tensors alone */
+	ggml_tensor *folded(int32_t k)
+	{
+		std::string key = fold_key(k);
+		if (key.empty()) return nullptr;
+		key = "fold:" + key;
+		auto memo = dq_made.find(key);
+		if (memo != dq_made.end()) return memo->second;
+		int64_t ne[4];
+		if (!ne_of(p->steps[k], ne)) return nullptr;
+		bool made = have_weight(GGML_TYPE_F32, ne, key);
+		HostBytes h;
+		if (!check && !made) {
+			HV x = fold_eval(k);
+			h.resize(x.v.size() * 4);
+			memcpy(h.data(), x.v.data(), h.size());
+		}
+		return dq_made[key] = host_weight(GGML_TYPE_F32, ne, std::move(h), key);
 	}
 	/* the I32 indices start + 0 .. n - 1 of a 0-d or [1] integer start */
 	ggml_tensor *run_of(ggml_tensor *start, int64_t n)
@@ -673,6 +854,36 @@ struct Tr {
 		return s.kind == SK_STEP_OP && s.op == SKOP_CONSTANT && false;   /* values are run-time: a scalar is never known here */
 	}
 
+	/* whether a Float64 value of step k is read only by casts to Float32: held as Float32, the cast's rounding is the one made where it is held */
+	bool f64_ok(int32_t k)
+	{
+		for (uint32_t j = k + 1; j < p->nsteps; j++)
+			for (uint32_t q = 0; q < p->steps[j].noperands; q++)
+				if (p->steps[j].operands[q] == k && !(p->steps[j].kind == SK_STEP_OP && p->steps[j].op == SKOP_CAST && p->steps[j].dtype == SK_FLOAT32)) return false;
+		for (uint32_t q = 0; q < p->noutputs; q++) if (p->outputs[q] == k) return false;
+		return true;
+	}
+	std::map<std::pair<int32_t, int>, Val> conv;   /* converted(): per weight and dtype */
+	/* a captured tensor of a dtype ggml does not hold as it is, converted on the host once, when the plan is made (sk_convert: the conversion of every
+	 * backend), into the dtype `to` held as held(to): its own dtype, or the target of the cast that reads it */
+	Val converted(int32_t k, int to)
+	{
+		Val &c = conv[{ k, to }];
+		if (c.t) return c;
+		const sk_step &s = p->steps[k];
+		int64_t ne[4];
+		if (!ne_of(s, ne)) return {};
+		const uint8_t *b = param_bytes(p, k);
+		if (!b && !check) { no("a weight of dtype %d that is not in host memory", s.dtype); return {}; }
+		ggml_type gt_ = gtype(to);
+		int64_t n = ne[0] * ne[1] * ne[2] * ne[3];
+		char key[64]; snprintf(key, sizeof key, "cv%d:%p", to, (const void *)b);
+		bool made = have_weight(gt_, ne, key);
+		HostBytes h(check || made ? 0 : ggml_row_size(gt_, n));
+		uint64_t sb = sk_dtype_bytes((sk_dtype)s.dtype, ne[0]), db = sk_dtype_bytes((sk_dtype)held(to), ne[0]);
+		if (!check && !made) par_for(n, ne[0], [&](int64_t lo, int64_t hi) { convert_rows(s.dtype, b + lo / ne[0] * sb, held(to), h.data() + lo / ne[0] * db, hi - lo, ne[0]); });
+		return c = { host_weight(gt_, ne, std::move(h), key), to == SK_BOOL ? SK_BOOL : held(to) };
+	}
 	bool argmax(uint32_t i);
 	bool slot_reset(uint32_t i);
 	bool moe_router(uint32_t i);
@@ -847,8 +1058,9 @@ bool Tr::step(uint32_t i)
 
 	if (s.kind == SK_STEP_INPUT) {
 		if (!ne_of(s, ne)) return false;
-		ggml_type t = s.dtype == SK_FLOAT64 && s.ndim == 0 ? GGML_TYPE_F32 : gtype(s.dtype);   /* (a Float64 scalar input, AdamW's hyperparameters: held as Float32) */
-		if (t == GGML_TYPE_COUNT || (!is_floatish(s.dtype) && s.dtype != SK_INT64 && s.dtype != SK_INT32 && !(s.dtype == SK_FLOAT64 && s.ndim == 0))) return no("an input of dtype %d", s.dtype);
+		ggml_type t = gtype(s.dtype);   /* (a Float64 scalar input, AdamW's hyperparameters: held as Float32) */
+		if (t == GGML_TYPE_COUNT || (held(s.dtype) == SK_INT32 && sk_dtype_bytes((sk_dtype)s.dtype, 8) < 8)) return no("an input of dtype %d", s.dtype);   /* (not the packed ones) */
+		if (s.dtype == SK_FLOAT64 && s.ndim != 0 && !f64_ok((int32_t)i)) return no("a Float64 input that is not only cast to Float32 (Float64 values are held as Float32)");
 		/* a cache that attention_kv keeps by positions ([1, MAX, Hk, D]): a leaf of rows [D * Hk, MAX], the shape set_rows writes into, as llama.cpp's cache
 		 * is (with a reshape in between, ggml-vulkan's fused rope + set_rows sees the cache as a source of its own and does not fuse); the same bytes */
 		bool rows2d = false;
@@ -861,23 +1073,15 @@ bool Tr::step(uint32_t i)
 		ggml_set_input(leaf);
 		InSpec is; is.step = (int32_t)i; is.index = s.index; is.leaf = leaf; is.dt = s.dtype;
 		pl->ins.push_back(is);
-		v[i] = { rows2d ? ggml_reshape_4d(g, leaf, ne[0], ne[1], ne[2], ne[3]) : leaf, s.dtype == SK_INT64 ? SK_INT32 : s.dtype == SK_FLOAT64 ? SK_FLOAT32 : s.dtype };
+		v[i] = { rows2d ? ggml_reshape_4d(g, leaf, ne[0], ne[1], ne[2], ne[3]) : leaf, s.dtype == SK_BOOL ? SK_BOOL : held(s.dtype) };
 		return true;
 	}
 	if (s.kind == SK_STEP_PARAM) {
 		if (!ne_of(s, ne)) return false;
 		ggml_type t = gtype(s.dtype);
-		if (t == GGML_TYPE_COUNT) { v[i] = { nullptr, s.dtype }; return true; }   /* only an operation reading its host bytes (matmul_nbits) takes it */
-		if (s.dtype == SK_INT64) {   /* (Int64 is held as Int32: a captured one converted once, when the plan is made) */
-			const uint8_t *b = param_bytes(p, (int32_t)i);
-			if (!b && !check) return no("an Int64 weight that is not in host memory");
-			int64_t n = ne[0] * ne[1] * ne[2] * ne[3];
-			HostBytes c(check ? 0 : (size_t)n * 4);
-			for (int64_t q = 0; q < n && !check; q++) { int64_t x; memcpy(&x, b + 8 * q, 8); int32_t y = (int32_t)x; memcpy(c.data() + 4 * q, &y, 4); }
-			char key[48]; snprintf(key, sizeof key, "i32:%p", (const void *)b);
-			v[i] = { host_weight(GGML_TYPE_I32, ne, std::move(c), key), SK_INT32 };
-			return true;
-		}
+		/* a dtype ggml does not hold as it is (Int64, Bool, the narrow and packed integers, Float64, Float8): converted when a step reads it (converted());
+		 * an operation that reads its host bytes (matmul_nbits) takes it as it is */
+		if (t == GGML_TYPE_COUNT || held(s.dtype) != s.dtype) { v[i] = { nullptr, s.dtype }; return true; }
 		ggml_tensor *wt = ggml_new_tensor_4d(w, t, ne[0], ne[1], ne[2], ne[3]);
 		pl->wparams.emplace_back(s.index, wt);
 		if (!check && p->params && p->params[s.index]) {   /* (keyed by its memory: the same captured tensor in another plan) */
@@ -893,8 +1097,8 @@ bool Tr::step(uint32_t i)
 		ggml_tensor *leaf = ggml_new_tensor_1d(in, GGML_TYPE_F32, 1);
 		ggml_set_input(leaf);
 		pl->scalars.emplace_back(s.index, leaf);
-		v[i] = { leaf, s.dtype < 0 ? SK_FLOAT32 : s.dtype };
-		if (s.dtype >= 0 && !is_floatish(s.dtype) && s.dtype != SK_INT32 && s.dtype != SK_INT64) return no("a scalar of dtype %d", s.dtype);
+		v[i] = { leaf, s.dtype < 0 ? SK_FLOAT32 : s.dtype };   /* (Bool and integers: their value in Float32, exact below 2^24) */
+		if (s.dtype >= 0 && !is_floatish(s.dtype) && s.dtype != SK_BOOL && held(s.dtype) != SK_INT32 && !(s.dtype == SK_FLOAT64 && f64_ok((int32_t)i))) return no("a scalar of dtype %d", s.dtype);
 		return true;
 	}
 	{ auto pit = pre.find((int32_t)i); if (pit != pre.end()) { v[i] = pit->second; return true; } }
@@ -904,6 +1108,12 @@ bool Tr::step(uint32_t i)
 			int32_t o = s.operands[j];
 			if (v[o].t) continue;
 			if (!lazy[o].empty()) return no("%s", lazy[o].c_str());
+			if (p->steps[o].kind == SK_STEP_PARAM && !SK_DTYPE_IS_QUANT(p->steps[o].dtype)) {   /* a weight converted on the host: by a cast, to its dtype (the cast exactly) */
+				if (s.op == SKOP_CAST && (is_floatish(s.dtype) || held(s.dtype) == SK_INT32 || s.dtype == SK_BOOL)) { v[i] = converted(o, s.dtype); return v[i].t != nullptr; }
+				if (p->steps[o].dtype == SK_FLOAT64) return no("Float64 arithmetic (Float64 values are held as Float32)");
+				if (!(v[o] = converted(o, p->steps[o].dtype)).t) return false;
+				continue;
+			}
 			return no("%s of a weight of dtype %d", s.op_name, p->steps[o].dtype);
 		}
 	if (SKOP_IS_NAMED(s.op)) return named(i, s);
@@ -914,10 +1124,12 @@ bool Tr::step(uint32_t i)
 		return true;
 	}
 	if (!ne_of(s, ne)) return false;
+	if (!five_ok(s)) return no("%s of a value of 5 dimensions (ggml has at most 4; held as 4 only where the two outermost are not told apart)", s.op_name);
 	auto O = [&](uint32_t j) -> Val & { return v[s.operands[j]]; };
 	int nd = s.ndim, dt = s.dtype;
 	ggml_tensor *r = nullptr;
-	if (dt >= 0 && !is_floatish(dt) && dt != SK_INT32 && dt != SK_INT64 && dt != SK_BOOL && !(s.op == SKOP_TAKE && SK_DTYPE_IS_QUANT(dt)) && !(s.op == SKOP_CAST && dt == SK_Q8_1)) return no("%s of dtype %d", s.op_name, dt);
+	if (dt >= 0 && !is_floatish(dt) && dt != SK_BOOL && !(held(dt) == SK_INT32 && sk_dtype_bytes((sk_dtype)dt, 8) >= 8) && !(s.op == SKOP_TAKE && SK_DTYPE_IS_QUANT(dt)) && !(s.op == SKOP_CAST && dt == SK_Q8_1)
+		&& !(dt == SK_FLOAT64 && ((s.op == SKOP_CAST && is_floatish(O(0).dt)) || f64_ok((int32_t)i)))) return no("%s of dtype %d", s.op_name, dt);
 	switch (s.op) {
 	case SKOP_RESHAPE: case SKOP_CONTIGUOUS: {
 		ggml_tensor *x0 = O(0).t;
@@ -945,9 +1157,26 @@ bool Tr::step(uint32_t i)
 			break;
 		}
 		ggml_tensor *src = cont(O(0).t);
+		std::vector<bool> taken(s.niv / 4, false);
+		for (uint32_t a = 0; a < s.niv / 4; a++) {   /* a negative step: the rows start, start + step, ... of that axis by get_rows (then whole there) */
+			int64_t start = s.iv[4 * a], step = s.iv[4 * a + 2], flags = s.iv[4 * a + 3], dim = x.dims[a];
+			if (step >= 0 || (flags & 0xffff00)) continue;
+			if (nd > 4) return no("a slice with a negative step of 5 dimensions");
+			if (flags & 1) start = dim - 1;
+			if (start < 0) start += dim;
+			if (start > dim - 1) start = dim - 1;
+			if (s.dims[a] == 0 || start < 0) return no("an empty slice with a negative step");
+			int k = nd - 1 - (int)a;
+			int64_t nek[4];
+			ggml_tensor *idx = ggml_cast(g, ggml_scale_bias(g, ggml_arange(g, 0.0f, (float)s.dims[a], 1.0f), (float)step, (float)start), GGML_TYPE_I32);
+			src = outer_back(ggml_get_rows(g, outer(f32(src), k, nek), idx), k, nek);
+			if (O(0).dt != SK_FLOAT32) src = as_dt(src, O(0).dt);
+			taken[a] = true;
+		}
 		size_t off = 0, nb[4] = { src->nb[0], src->nb[1], src->nb[2], src->nb[3] };
 		for (uint32_t a = 0; a < s.niv / 4; a++) {
 			int64_t start = s.iv[4 * a], step = s.iv[4 * a + 2], flags = s.iv[4 * a + 3], dim = x.dims[a];
+			if (taken[a]) continue;
 			if (flags & 0xffff00) return no("a slice with a dynamic bound");
 			if (step <= 0) return no("a slice with a step of %lld", (long long)step);
 			if (flags & 1) start = 0;
@@ -993,10 +1222,23 @@ bool Tr::step(uint32_t i)
 			v[i] = { ggml_cast(g, f32(cont(O(0).t)), GGML_TYPE_Q8_0), SK_Q8_1 };
 			return true;
 		}
-		if (dt == SK_BOOL) { r = ggml_step(g, ggml_abs(g, f32(O(0).t))); break; }   /* x != 0 */
-		if ((dt == SK_INT32 || dt == SK_INT64) && (O(0).dt == SK_INT32 || O(0).dt == SK_INT64)) { v[i] = { O(0).t, dt }; return true; }   /* (both held as I32) */
-		if (O(0).dt == SK_BOOL || ((dt == SK_INT32 || dt == SK_INT64) && is_floatish(O(0).dt))) { r = as_dt(f32(O(0).t), dt); break; }
-		if ((O(0).dt == SK_INT32 || O(0).dt == SK_INT64) && O(0).t->type == GGML_TYPE_F32 && is_floatish(dt)) { r = as_dt(O(0).t, dt); break; }   /* (an integer scalar, held in Float32) */   /* (ggml's conversion to I32 truncates, as the cast does) */
+		if (dt == SK_BOOL) { r = ggml_scale_bias(g, eq0(f32(O(0).t)), -1.0f, 1.0f); break; }   /* x != 0 (NaN too) */
+		if (held(dt) == SK_INT32) {   /* (held as I32; ggml's conversion to I32 truncates, as the cast does) */
+			int bits = (int)sk_dtype_bytes((sk_dtype)dt, 1) * 8;
+			bool from_int = held(O(0).dt) == SK_INT32;
+			if (bits >= 32 && from_int) { v[i] = { O(0).t, SK_INT32 }; return true; }
+			if (bits >= 32) { r = as_dt(f32(O(0).t), dt); break; }
+			/* 8 and 16 bits: wrapped into the dtype's range, x - M floor((x - lo) / M), in Float32 (exact below 2^24); a float truncated first (out of
+			 * range: unspecified) */
+			ggml_tensor *x = f32(cont(O(0).t));
+			if (!from_int && O(0).dt != SK_BOOL) x = ggml_trunc(g, x);
+			float M = (float)(1 << bits), lo = dt == SK_INT8 || dt == SK_INT16 ? -M / 2 : 0.0f;
+			r = as_dt(ggml_sub(g, x, ggml_scale(g, ggml_floor(g, ggml_scale_bias(g, x, 1.0f / M, -lo / M)), M)), dt);
+			break;
+		}
+		if (O(0).dt == SK_BOOL) { r = as_dt(f32(O(0).t), dt); break; }
+		if (dt == SK_FLOAT64 || O(0).dt == SK_FLOAT64) { r = as_dt(f32(O(0).t), held(dt)); break; }   /* (Float64 held as Float32 where that is exact: f64_ok) */
+		if (held(O(0).dt) == SK_INT32 && O(0).t->type == GGML_TYPE_F32 && is_floatish(dt)) { r = as_dt(O(0).t, dt); break; }   /* (an integer scalar, held in Float32) */   /* (ggml's conversion to I32 truncates, as the cast does) */
 		if (!is_floatish(dt) || !(is_floatish(O(0).dt) || O(0).t->type == GGML_TYPE_I32 || (O(0).t->type >= GGML_TYPE_Q4_0 && O(0).t->type < GGML_TYPE_COUNT)))
 			return no("cast from %d to %d", O(0).dt, dt);
 		if (ggml_is_quantized(O(0).t->type)) {   /* a dequantisation: only as the weight of a product (below), whose operand it is */
@@ -1061,6 +1303,63 @@ bool Tr::step(uint32_t i)
 			early.insert(r);
 		}
 		break;
+	case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: {   /* q = floor(a / b), corrected so that a - q b has b's sign (and for integers |a - q b| < |b|: the
+	                                                   * quotient rounded in Float32); the remainder a - q b. Integers in Float32 (exact below 2^24), x / 0 and
+	                                                   * x % 0 of integers 0 (the reference's); of floats as NumPy's (inf, NaN) */
+		ggml_tensor *a = full_f32(O(0).t, ne), *b = full_f32(O(1).t, ne);
+		ggml_tensor *q = ggml_floor(g, ggml_div(g, a, b));
+		ggml_tensor *rb = ggml_mul(g, ggml_sub(g, a, ggml_mul(g, q, b)), b);
+		q = ggml_sub(g, q, ggml_step(g, ggml_neg(g, rb)));
+		bool ints = !is_floatish(dt);
+		if (ints) {
+			q = ggml_add(g, q, ggml_step(g, ggml_scale_bias(g, ggml_sub(g, rb, ggml_sqr(g, b)), 1.0f, 0.5f)));
+			q = select(eq0(b), filled(ne, 0.0f), q, ne);
+		}
+		r = s.op == SKOP_FLOOR_DIVIDE ? q : ggml_sub(g, a, ggml_mul(g, q, b));
+		if (ints && s.op == SKOP_REMAINDER) r = select(eq0(b), filled(ne, 0.0f), r, ne);
+		r = as_dt(r, dt);
+		break;
+	}
+	case SKOP_PROD: {   /* the reduced axes innermost, then the rows halved by products of their two halves (log2 n products; the order of a tree) */
+		const sk_step &x = p->steps[s.operands[0]];
+		bool red[4] = { false, false, false, false };
+		int xn = x.ndim;
+		if (xn > 4) return no("prod() of 5 dimensions");
+		if (s.iv[1]) for (int a = 0; a < xn; a++) red[a] = true;
+		else for (uint32_t k = 2; k < s.niv; k++) red[s.iv[k]] = true;
+		int64_t axes[4] = { 0, 1, 2, 3 }; int na = 0;
+		int64_t kept = 1, n = 1;
+		for (int a = 0; a < xn; a++) if (!red[a]) axes[na++] = a;
+		for (int a = 0; a < xn; a++) if (red[a]) axes[na++] = a;
+		for (int a = 0; a < xn; a++) { if (red[a]) n *= x.dims[a]; else kept *= x.dims[a]; }
+		ggml_tensor *t = ggml_reshape_2d(g, cont(permute(*this, f32(O(0).t), xn, axes)), n, kept);
+		if (n == 0) { int64_t one[4] = { 1, kept, 1, 1 }; t = ggml_reshape_2d(g, filled(one, 1.0f), 1, kept); }
+		ggml_tensor *odd = nullptr;
+		while (t->ne[0] > 1) {
+			int64_t m = t->ne[0], h = m / 2;
+			size_t es = ggml_element_size(t);
+			if (m % 2) { ggml_tensor *l = ggml_cont(g, ggml_view_2d(g, t, 1, kept, t->nb[1], (size_t)(m - 1) * es)); odd = odd ? ggml_mul(g, odd, l) : l; }
+			t = ggml_mul(g, ggml_cont(g, ggml_view_2d(g, t, h, kept, t->nb[1], 0)), ggml_cont(g, ggml_view_2d(g, t, h, kept, t->nb[1], (size_t)h * es)));
+		}
+		if (odd) t = ggml_mul(g, t, odd);
+		r = as_dt(shaped(cont(t), ne), dt);
+		break;
+	}
+	case SKOP_FLIP: {   /* per axis, its rows in reverse order (get_rows of the matrix [rest, M] of that axis) */
+		if (nd > 4) return no("flip() of 5 dimensions");
+		r = f32(O(0).t);
+		for (uint32_t k = 0; k < s.niv; k++) {
+			int64_t a = s.iv[k] < 0 ? s.iv[k] + nd : s.iv[k];
+			if (a < 0 || a >= nd) return no("flip() of an axis out of range");
+			if (s.dims[a] <= 1) continue;
+			int kk = nd - 1 - (int)a;
+			int64_t nek[4];
+			ggml_tensor *idx = ggml_cast(g, ggml_scale_bias(g, ggml_arange(g, 0.0f, (float)s.dims[a], 1.0f), -1.0f, (float)(s.dims[a] - 1)), GGML_TYPE_I32);
+			r = outer_back(ggml_get_rows(g, outer(r, kk, nek), idx), kk, nek);
+		}
+		r = as_dt(shaped(cont(r), ne), dt);
+		break;
+	}
 	case SKOP_ARANGE: {   /* start + i * step, integers only (in Float32, exact below 2^24) */
 		if (s.iv[3]) return no("a floating-point arange");
 		if (s.iv[4] < 1) return no("an arange with dynamic bounds");   /* (specialised: bounds that were operands are known, iv[0..2] hold them) */
@@ -1171,10 +1470,26 @@ bool Tr::step(uint32_t i)
 			}
 		}
 		/* b = permute_dims(W, [.., 1, 0]) of a weight (or of its dequantisation): ggml_mul_mat(W, a) reads W as it is */
+		ggml_tensor *post = nullptr;   /* a weight q * g or q / g of a block-quantised q and a scalar g (NVFP4 with its global scale): the product with
+		                                * q, then times or by g (the weight stays in its blocks) */
+		bool post_div = false;
 		if (bs.kind == SK_STEP_OP && bs.op == SKOP_PERMUTE_DIMS && bs.ndim == 2 && bs.iv[0] == 1 && bs.iv[1] == 0) {
-			wt = v[bs.operands[0]].t;
-			const sk_step &src = p->steps[bs.operands[0]];
-			if (src.kind == SK_STEP_OP && src.op == SKOP_CAST && ggml_is_quantized(v[src.operands[0]].t->type)) {
+			int32_t wk = bs.operands[0];
+			{
+				const sk_step &m = p->steps[wk];
+				auto qcast = [&](int32_t k) { const sk_step &c = p->steps[k]; return c.kind == SK_STEP_OP && c.op == SKOP_CAST && v[c.operands[0]].t && ggml_is_quantized(v[c.operands[0]].t->type); };
+				if (m.kind == SK_STEP_OP && (m.op == SKOP_MUL || m.op == SKOP_DIV) && qcast(m.operands[0]) && p->steps[m.operands[1]].ndim == 0 && v[m.operands[1]].t
+					&& is_floatish(p->steps[m.operands[1]].dtype)) {
+					post = f32(v[m.operands[1]].t); post_div = m.op == SKOP_DIV; wk = m.operands[0];
+				}
+			}
+			wt = v[wk].t;
+			const sk_step &src = p->steps[wk];
+			bool qc = src.kind == SK_STEP_OP && src.op == SKOP_CAST && v[src.operands[0]].t && ggml_is_quantized(v[src.operands[0]].t->type);
+			if (!qc && src.kind == SK_STEP_OP)   /* a weight made of captured tensors (FP8 times its scales): once, when the plan is made */
+				if (ggml_tensor *fw = folded(wk)) wt = fw;
+			if (!wt) return no("a product whose weight is not made");
+			if (qc) {
 				wt = v[src.operands[0]].t;
 				ggml_type wq = wt->type;
 				bool q8_dot = aq && (!cpu || wq == GGML_TYPE_Q4_0 || wq == GGML_TYPE_Q5_0 || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q4_1 || wq == GGML_TYPE_Q5_1);
@@ -1248,8 +1563,12 @@ bool Tr::step(uint32_t i)
 		if (!(xa->type == GGML_TYPE_F16 && wt->type == GGML_TYPE_F16)) xa = f32(xa);
 		if (wt->ne[0] != xa->ne[0]) return no("a product of mismatched shapes");
 		if (xa->ne[2] % wt->ne[2] || xa->ne[3] % wt->ne[3]) {   /* (ggml broadcasts the weight's batch only: one activation for a batch of weights, the experts of a mixture) */
-			if (wt->ne[2] % xa->ne[2] || wt->ne[3] % xa->ne[3]) return no("a product whose batch dimensions do not broadcast");
-			xa = ggml_repeat(g, f32(xa), ggml_new_tensor_4d(g, GGML_TYPE_F32, xa->ne[0], xa->ne[1], wt->ne[2], wt->ne[3]));
+			int64_t b2 = std::max(xa->ne[2], wt->ne[2]), b3 = std::max(xa->ne[3], wt->ne[3]);   /* (numpy's broadcast: each batch dimension 1 or the result's) */
+			if ((xa->ne[2] != b2 && xa->ne[2] != 1) || (wt->ne[2] != b2 && wt->ne[2] != 1) || (xa->ne[3] != b3 && xa->ne[3] != 1) || (wt->ne[3] != b3 && wt->ne[3] != 1))
+				return no("a product whose batch dimensions do not broadcast");
+			if (ggml_is_quantized(wt->type) && (wt->ne[2] != b2 || wt->ne[3] != b3)) return no("a product of a block-quantised weight broadcast over a batch");
+			xa = ggml_repeat(g, f32(xa), ggml_new_tensor_4d(g, GGML_TYPE_F32, xa->ne[0], xa->ne[1], b2, b3));
+			if (wt->ne[2] != b2 || wt->ne[3] != b3) wt = ggml_repeat(g, f32(wt), ggml_new_tensor_4d(g, GGML_TYPE_F32, wt->ne[0], wt->ne[1], b2, b3));
 		}
 		/* one weight for a batch of activations ([K, T, B]): the rows of the batch as the columns of one product ([K, T * B]); as a batch, ggml-cuda's
 		 * products of a block-quantised weight read the weight once per batch entry (a batched decode step of a 27B model took B times as long).
@@ -1263,6 +1582,7 @@ bool Tr::step(uint32_t i)
 		if (xa->type != GGML_TYPE_F32 && !runs(r)) { r = ggml_mul_mat(g, wt, f32(xa)); ggml_mul_mat_set_prec(r, GGML_PREC_F32); }
 		if (mmq_pad) r = ggml_cont(g, ggml_view_2d(g, r, r->ne[0], r->ne[1] - mmq_pad, r->nb[1], 0));
 		if (flat || mmq_pad) r = ggml_reshape_4d(g, r, r->ne[0], xne[1], xne[2], xne[3]);
+		if (post) r = post_div ? ggml_div(g, r, post) : ggml_mul(g, r, post);   /* (post: one element, broadcast) */
 		r = as_dt(r, dt);
 		break;
 	}
@@ -1382,13 +1702,25 @@ bool Tr::step(uint32_t i)
 		if (moe_router(i)) return true;
 		const sk_step &x = p->steps[s.operands[0]];
 		int64_t k = s.iv[0], ax = s.iv[1];
-		if (ax != x.ndim - 1 || !s.iv[2]) return no("topk() other than the largest along the last axis");
+		if (ax < 0) ax += x.ndim;
+		if (x.ndim > 4 || ax < 0 || ax >= x.ndim) return no("topk() of 5 dimensions or of an axis out of range");
+		/* another axis than the last: moved last, and the result back; the smallest: the largest of -x */
+		int64_t perm[4], inv[4];
+		for (int a = 0, j = 0; a < x.ndim; a++) if (a != ax) perm[j++] = a;
+		perm[x.ndim - 1] = ax;
+		for (int a = 0; a < x.ndim; a++) inv[perm[a]] = a;
 		ggml_tensor *xf = f32(cont(O(0).t));
+		if (ax != x.ndim - 1) xf = cont(permute(*this, xf, x.ndim, perm));
 		int64_t len = xf->ne[0], rows = ggml_nelements(xf) / len;
-		ggml_tensor *idx = ggml_cont(g, ggml_argsort_top_k(g, ggml_reshape_2d(g, xf, len, rows), (int)k));   /* I32 [k, rows] */
-		if (s.op == SKOP_TOPK_INDICES) { r = idx; dt = SK_INT32; break; }
-		if (rows != 1) return no("topk() values of more than one row");
-		r = as_dt(ggml_get_rows(g, ggml_reshape_2d(g, xf, 1, len), ggml_reshape_1d(g, idx, k)), dt);
+		ggml_tensor *key = ggml_reshape_2d(g, xf, len, rows);
+		ggml_tensor *idx = ggml_cont(g, ggml_argsort_top_k(g, s.iv[2] ? key : ggml_neg(g, key), (int)k));   /* I32 [k, rows] */
+		r = s.op == SKOP_TOPK_INDICES ? idx : as_dt(ggml_get_rows(g, ggml_reshape_3d(g, xf, 1, len, rows), idx), dt);   /* (per row its own indices: [1, k, rows]) */
+		if (s.op == SKOP_TOPK_INDICES) dt = SK_INT32;
+		if (ax != x.ndim - 1) {
+			int64_t pne[4] = { k, 1, 1, 1 };
+			for (int a = 0; a < x.ndim - 1; a++) pne[x.ndim - 1 - a] = x.dims[perm[a]];
+			r = permute(*this, ggml_reshape_4d(g, cont(r), pne[0], pne[1], pne[2], pne[3]), x.ndim, inv);
+		}
 		break;
 	}
 	case SKOP_TAKE: {
@@ -1399,12 +1731,13 @@ bool Tr::step(uint32_t i)
 			r = as_dt(shaped(cont(O(0).t), ne), dt);
 			break;
 		}
-		if ((s.iv[0] != 0 || x.ndim < 2) && ix.ndim == 1 && !SK_DTYPE_IS_QUANT(dt) && O(1).t->type == GGML_TYPE_I32) {   /* along another axis, or of a vector: rows of the matrix
-			                                                                                                             * [rest, M] of that axis */
+		if ((s.iv[0] != 0 || x.ndim < 2) && x.ndim <= 4 && !SK_DTYPE_IS_QUANT(dt) && O(1).t->type == GGML_TYPE_I32) {   /* along another axis, or of a vector: rows of the
+			                                                                                                         * matrix [rest, M] of that axis, at the indices
+			                                                                                                         * flattened; their shape in place of the axis */
 			int k = x.ndim - 1 - (int)s.iv[0];
 			int64_t nek[4];
 			ggml_tensor *m = outer(f32(O(0).t), k, nek);
-			r = as_dt(outer_back(ggml_get_rows(g, m, cont(ggml_reshape_1d(g, cont(O(1).t), ix.dims[0]))), k, nek), dt);
+			r = as_dt(shaped(outer_back(ggml_get_rows(g, m, rows_index(s.operands[1], O(1).t, x.dims[s.iv[0]])), k, nek), ne), dt);
 			break;
 		}
 		if (s.iv[0] != 0 || x.ndim < 2 || ix.ndim > 2) return no("take() other than along the first axis");
@@ -1431,7 +1764,7 @@ bool Tr::step(uint32_t i)
 		if (idx->type != GGML_TYPE_I32) return no("take() with indices of type %s", ggml_type_name(idx->type));
 		int64_t rowlen = ggml_nelements(src) / x.dims[0];
 		ggml_tensor *src2 = src->ne[1] == x.dims[0] && x.ndim == 2 ? src : ggml_reshape_2d(g, src, rowlen, x.dims[0]);   /* whole rows (of blocks, for a block-quantised one: a mixture's experts) */
-		r = ggml_get_rows(g, src2, cont(ggml_reshape_1d(g, cont(idx), ggml_nelements(idx))));
+		r = ggml_get_rows(g, src2, rows_index(s.operands[1], idx, x.dims[0]));
 		if (SK_DTYPE_IS_QUANT(dt)) { v[i] = { shaped(r, ne), SK_FLOAT32 }; return true; }   /* ggml dequantises the rows (to_float): the cast that reads them is then an ordinary one */
 		r = as_dt(shaped(r, ne), dt);
 		break;
@@ -2293,7 +2626,7 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 			}
 			return false;
 		}
-		int want = p->steps[sl].dtype == SK_INT64 ? SK_INT32 : p->steps[sl].dtype;
+		int want = p->steps[sl].dtype;
 		if (gtype(want) == GGML_TYPE_COUNT) { snprintf(why, whylen, "an output of dtype %s", sk_dtype_name((sk_dtype)want)); return false; }
 		o.t = v.t->type == gtype(want) ? (ggml_is_contiguous(v.t) ? v.t : ggml_cont(pl->gctx, v.t)) : ggml_cast(pl->gctx, v.t, gtype(want));
 		o.dt = p->steps[sl].dtype;
@@ -2529,16 +2862,8 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			}
 		}
 		const uint8_t *src = (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset;
-		if (is.dt == SK_FLOAT64) {   /* a Float64 scalar as Float32 */
-			double d; float f;
-			memcpy(&d, src, 8); f = (float)d;
-			ggml_backend_tensor_set(leaf, &f, 0, 4);
-		} else if (is.dt == SK_INT64) {   /* Int64 as Int32 (positions, token ids) */
-			int64_t n = numel(t->dl_tensor);
-			std::vector<int32_t> b((size_t)n);
-			for (int64_t k = 0; k < n; k++) { int64_t x; memcpy(&x, src + 8 * k, 8); b[k] = (int32_t)x; }
-			ggml_backend_tensor_set(leaf, b.data(), 0, (size_t)n * 4);
-		} else {
+		if (held(is.dt) != is.dt) set_held(leaf, is.dt, src, last_dim(t->dl_tensor));   /* (Int64 positions and token ids as Int32, ...) */
+		else {
 			ggml_backend_tensor_set(leaf, src, 0, ggml_nbytes(leaf));
 			if (is.layout == LAYOUT_HEADS_T) heads_transpose(leaf, pl->dev);   /* from the host: into ggml's order */
 		}
@@ -2755,12 +3080,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		}
 		if (dst && dst->dl_tensor.device.device_type == kDLCPU && contiguous(dst->dl_tensor)) {
 			uint8_t *d = (uint8_t *)dst->dl_tensor.data + dst->dl_tensor.byte_offset;
-			if (s.dtype == SK_INT64) {
-				int64_t n = ggml_nelements(o.t);
-				std::vector<int32_t> b((size_t)n);
-				ggml_backend_tensor_get(o.t, b.data(), 0, (size_t)n * 4);
-				for (int64_t q = 0; q < n; q++) { int64_t x = b[q]; memcpy(d + 8 * q, &x, 8); }
-			} else ggml_backend_tensor_get(o.t, d, 0, ggml_nbytes(o.t));
+			get_held(o.t, s.dtype, d, s.ndim ? s.dims[s.ndim - 1] : 1);
 			if (o.layout == LAYOUT_HEADS_T) heads_transpose_host((float *)d, o.t->ne[0], ggml_nelements(o.t) / (o.t->ne[0] * o.t->ne[0]));
 			continue;
 		}
@@ -2770,13 +3090,8 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			HostR *h = new HostR();
 			int64_t n = 1;
 			for (int a = 0; a < s.ndim; a++) { h->shape[a] = s.dims[a]; n *= s.dims[a]; }
-			size_t es = s.dtype == SK_INT64 ? 8 : ggml_type_size(o.t->type) / ggml_blck_size(o.t->type);
-			h->mem = malloc((size_t)n * es + 1);
-			if (s.dtype == SK_INT64) {
-				std::vector<int32_t> b((size_t)n);
-				ggml_backend_tensor_get(o.t, b.data(), 0, (size_t)n * 4);
-				for (int64_t q = 0; q < n; q++) { int64_t x = b[q]; memcpy((uint8_t *)h->mem + 8 * q, &x, 8); }
-			} else ggml_backend_tensor_get(o.t, h->mem, 0, ggml_nbytes(o.t));
+			h->mem = malloc(std::max(ggml_nbytes(o.t), (size_t)sk_dtype_bytes((sk_dtype)s.dtype, n)) + 1);
+			get_held(o.t, s.dtype, h->mem, s.ndim ? s.dims[s.ndim - 1] : 1);
 			if (o.layout == LAYOUT_HEADS_T) heads_transpose_host((float *)h->mem, o.t->ne[0], ggml_nelements(o.t) / (o.t->ne[0] * o.t->ne[0]));
 			sk_dtype_to_dlpack((sk_dtype)s.dtype, &h->m.dl_tensor.dtype);
 			h->m.version.major = DLPACK_MAJOR_VERSION;
@@ -2987,6 +3302,23 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	return SK_OK;
 }
 
+/* stats()' "backend_info" of a plan: its graph's nodes, the nodes the plugin runs itself (own_op) and the parts ggml computes between them */
+void g_plan_info(void *, void *plan, char *buf, size_t n)
+{
+	Plan *pl = (Plan *)plan;
+	DevLock dl(pl->dev);
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
+	int nodes = pl->gf ? ggml_graph_n_nodes(pl->gf) : 0, own = 0, parts = 0;
+	bool in = false;
+	for (int k = 0; k < nodes; k++) {
+		bool o = own_op(ggml_graph_node(pl->gf, k));
+		own += o;
+		if (!o && !in) parts++;
+		in = !o;
+	}
+	snprintf(buf, n, "{\"nodes\":%d,\"own_nodes\":%d,\"parts\":%d}", nodes, own, parts);
+}
+
 void g_free(void *, void *plan) { DevLock dl(((Plan *)plan)->dev); std::lock_guard<std::recursive_mutex> lk(g_mu); delete (Plan *)plan; }
 
 sk_status g_run(void *, void *plan, const DLManagedTensorVersioned *const *, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
@@ -3058,13 +3390,7 @@ sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *ds
 		if (!n) return fail(SK_E_DEVICE, "ggml: no memory on %s", dst_device);
 		if (sg) { ggml_backend_tensor_copy(sg->t, n->t); n->layout = sg->layout; }
 		else if (src->dl_tensor.device.device_type == kDLCPU) {
-			const uint8_t *p = (const uint8_t *)src->dl_tensor.data + src->dl_tensor.byte_offset;
-			if (dt == SK_INT64) {
-				int64_t cnt = numel(src->dl_tensor);
-				std::vector<int32_t> b((size_t)cnt);
-				for (int64_t k = 0; k < cnt; k++) { int64_t x; memcpy(&x, p + 8 * k, 8); b[k] = (int32_t)x; }
-				ggml_backend_tensor_set(n->t, b.data(), 0, (size_t)cnt * 4);
-			} else ggml_backend_tensor_set(n->t, p, 0, ggml_nbytes(n->t));
+			set_held(n->t, dt, (const uint8_t *)src->dl_tensor.data + src->dl_tensor.byte_offset, last_dim(src->dl_tensor));
 		} else { n->m.deleter(&n->m); return SK_E_UNSUPPORTED; }
 		*out = &n->m;
 		return SK_OK;
@@ -3074,10 +3400,9 @@ sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *ds
 	struct HostT { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM]; void *mem; };
 	HostT *h = new HostT();
 	if (sg->layout != LAYOUT_PLAIN) { heads_transpose(sg->t, sg->dev); sg->layout = LAYOUT_PLAIN; }   /* its meaning, in its own order */
-	size_t bytes = ggml_nbytes(sg->t);
-	h->mem = malloc(sg->i64 ? bytes * 2 + 1 : bytes ? bytes : 1);
-	ggml_backend_tensor_get(sg->t, h->mem, 0, bytes);
-	for (int64_t q = sg->i64 ? ggml_nelements(sg->t) - 1 : -1; q >= 0; q--) { int32_t x; memcpy(&x, (uint8_t *)h->mem + 4 * q, 4); int64_t y = x; memcpy((uint8_t *)h->mem + 8 * q, &y, 8); }   /* widened in place, from the end */
+	size_t bytes = held(sg->dt) == sg->dt ? ggml_nbytes(sg->t) : (size_t)sk_dtype_bytes((sk_dtype)sg->dt, numel(src->dl_tensor));
+	h->mem = malloc(bytes ? bytes : 1);
+	get_held(sg->t, sg->dt, h->mem, last_dim(src->dl_tensor));
 	h->m = sg->m;
 	h->m.dl_tensor.ndim = src->dl_tensor.ndim;
 	h->m.dl_tensor.dtype = src->dl_tensor.dtype;
@@ -3106,15 +3431,8 @@ sk_status g_copy(void *, DLManagedTensorVersioned *dst, const DLManagedTensorVer
 	const DLManagedTensorVersioned *h = dg ? src : dst;
 	if (h->dl_tensor.device.device_type != kDLCPU || !contiguous(h->dl_tensor)) return SK_E_UNSUPPORTED;
 	uint8_t *hp = (uint8_t *)h->dl_tensor.data + h->dl_tensor.byte_offset;
-	int64_t n = ggml_nelements(gt->t);
-	std::vector<int32_t> b(gt->i64 ? (size_t)n : 0);   /* Int64 on the host, Int32 here */
-	if (dg) {
-		if (gt->i64) for (int64_t q = 0; q < n; q++) { int64_t x; memcpy(&x, hp + 8 * q, 8); b[q] = (int32_t)x; }
-		ggml_backend_tensor_set(dg->t, gt->i64 ? (const void *)b.data() : hp, 0, ggml_nbytes(dg->t));
-		return SK_OK;
-	}
-	ggml_backend_tensor_get(sg->t, gt->i64 ? (void *)b.data() : hp, 0, ggml_nbytes(sg->t));
-	if (gt->i64) for (int64_t q = 0; q < n; q++) { int64_t x = b[q]; memcpy(hp + 8 * q, &x, 8); }
+	if (dg) set_held(dg->t, gt->dt, hp, last_dim(h->dl_tensor));
+	else get_held(sg->t, gt->dt, hp, last_dim(h->dl_tensor));
 	return SK_OK;
 }
 
@@ -3312,5 +3630,6 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.memory_in_use = g_memory;
 	b.claims = g_claims;
 	b.units = g_units;
+	b.plan_info = g_plan_info;
 	return reg(&b);
 }
