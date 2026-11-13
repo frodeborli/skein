@@ -15,6 +15,11 @@ static bool fill_dlpack(zend_object *tensor, DLManagedTensorVersioned *m, int64_
 	if (buffers_tensor_get_info(tensor, &ti) == FAILURE || buffers_buffer_get_info(ti.buffer, &bi) == FAILURE) return false;
 	if (bi.host_accessible && buffers_buffer_ensure_ready(ti.buffer) == FAILURE) return false;
 	d = buffers_dtype_describe(ti.dtype);
+	if (d->size > 1 && (uintptr_t)ti.data % d->size) {
+		/* backends read elements through typed pointers; a view at an odd byte offset is copied by the caller first */
+		zend_value_error("Skein needs tensors aligned to their element size (%d bytes); this view starts at a misaligned address: pass $tensor->convert($tensor->dtype), an aligned copy", (int)d->size);
+		return false;
+	}
 	memset(m, 0, sizeof *m);
 	m->version.major = DLPACK_MAJOR_VERSION;
 	m->version.minor = DLPACK_MINOR_VERSION;

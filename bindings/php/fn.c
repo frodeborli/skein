@@ -1429,6 +1429,7 @@ ZEND_FUNCTION(Skein_quantize_blocks)
 	else { zend_argument_value_error(2, "must be \"q8_0\", \"q5_0\" or \"q4_k\""); RETURN_THROWS(); }
 	if (buffers_tensor_get_info(t, &ti) == FAILURE || buffers_buffer_get_info(ti.buffer, &bi) == FAILURE) RETURN_THROWS();
 	if (ti.dtype != BUFFERS_DT_FLOAT32 || !bi.host_accessible || ti.ndim < 1) { zend_argument_type_error(1, "must be a host Float32 Tensor of at least one dimension"); RETURN_THROWS(); }
+	if ((uintptr_t)ti.data % 4) { zend_argument_value_error(1, "must be aligned to 4 bytes (a view at an odd byte offset: pass $t->convert($t->dtype), an aligned copy)"); RETURN_THROWS(); }
 	for (int i = ti.ndim - 1; i >= 0; i--) { if (ti.shape[i] > 1 && ti.strides[i] != acc) { zend_argument_value_error(1, "must be contiguous"); RETURN_THROWS(); } acc *= ti.shape[i]; }
 	if (buffers_buffer_ensure_ready(ti.buffer) == FAILURE) RETURN_THROWS();
 	sk_dtype_describe((sk_dtype)dt, &di);
