@@ -3,6 +3,7 @@ import of a real model: SmolLM2-135M-Instruct's ONNX export (Float16; its com.mi
 --SKIPIF--
 <?php
 if (!extension_loaded('skein') || !\Skein\onnx\available()) die('skip ONNX Runtime not available (set SKEIN_ONNXRUNTIME_LIBRARY)');
+if (str_contains((string)getenv('LD_PRELOAD'), 'libasan')) die('skip a 135M-parameter model is too slow under AddressSanitizer');
 if (!is_file(getenv('SKEIN_TEST_SMOLLM2_ONNX') ?: '/home-lvm/frode/skein/models-smol/fp16/model.onnx')) die('skip no SmolLM2 ONNX model (set SKEIN_TEST_SMOLLM2_ONNX)');
 ?>
 --FILE--
