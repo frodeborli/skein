@@ -1,12 +1,12 @@
 #!/bin/sh
 # usage: tools/build.sh [build dir]   - builds libskein and the plugins (CMake), ext-buffers (copied from BUFFERS_SRC, default
-# ~/dev/skein/ext-buffers), php-skein and its test extension, out of tree. PHP_BIN=/path/to/bin selects another PHP installation;
+# ~/dev/frodeborli/ext-buffers), php-skein and its test extension, out of tree. PHP_BIN=/path/to/bin selects another PHP installation;
 # CMAKE_ARGS are passed to CMake (e.g. -DSKEIN_ASAN=ON). Prints compiler warnings and errors; exit status 1 if any.
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd)
 dst=${1:-${BUILD:-/tmp/skein-build}}
 bin=${PHP_BIN:-/usr/bin}
-bsrc=${BUFFERS_SRC:-$HOME/dev/skein/ext-buffers}
+bsrc=${BUFFERS_SRC:-$HOME/dev/frodeborli/ext-buffers}
 jobs=$(nproc 2>/dev/null || echo 4)
 cflags="-O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers ${EXTRA_CFLAGS:-}"
 mkdir -p "$dst"
