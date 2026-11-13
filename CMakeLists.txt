@@ -19,9 +19,9 @@ option(SKEIN_PLUGIN_IREE "Build the iree backend plugin (needs the IREE runtime:
 option(SKEIN_PLUGIN_PJRT "Build the pjrt backend plugin (no build dependencies: a PJRT plugin, e.g. XLA's CUDA plugin, is loaded at run time: SKEIN_PJRT_PLUGIN)" ON)
 option(SKEIN_PLUGIN_GGML "Build the ggml backend plugin (needs a ggml build: -DGGML_LIB_DIR=<dir of libggml> -DGGML_INCLUDE_DIR=<ggml/include>)" OFF)
 
-add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-Wall;-Wextra;-Wno-unused-parameter;-Wno-missing-field-initializers>")   # (not for CUDA: the ggml plugin's kernels)
 if(SKEIN_ASAN)
-  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=address,undefined;-fno-omit-frame-pointer>")
   add_link_options(-fsanitize=address,undefined)
 endif()
 

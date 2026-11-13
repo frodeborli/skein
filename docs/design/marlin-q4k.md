@@ -1,7 +1,9 @@
-# A Marlin-style Q4_K product for ggml-cuda (design, round 31)
+# A Marlin-style Q4_K product for ggml-cuda (design round 31, built round 32)
 
-Status: **not built**. This round measured the headroom and wrote the design. Building the prototype is the next step. Integration waits for the
-prototype's go/no-go: no slower at B=1, and clearly faster from B=2 to 32 on the 27B's shapes. Nothing goes upstream without Frode's OK.
+Status: **built** (round 32): `plugins/ggml/marlin_q4k.cuh` (repack and kernel), `plugins/ggml/marlin.cu` (the plugin's launcher on ggml-cuda's
+stream), the prototype and its timing `tools/kbench/marlin_q4k.cu`. The plugin runs it for a Q4_K product under numerics 'exact' at matmul
+precision 'medium' (priority 'fastest'). Under llama.cpp's numerics nothing changed. Whether the 27B (a llama.cpp-numerics model) may use it is
+Frode's decision: see "Round 32" below. Nothing goes upstream without Frode's OK.
 
 ## Why: the headroom on the 27B (RTX 3090, Qwen3.8-27B Q4_K_M)
 
@@ -65,3 +67,98 @@ Q4_K crossover at B=4 (MMQ 101 µs against MMVQ 117 at B=4 and 198 at B=8). For 
 Skein now offers the crossover itself through the ggml plan option `mmq_from=<type>:<rows>`: the activation is padded to 9 rows, so ggml takes
 MMQ. autoTune measures it per type. On the 3090 it chose q4_K from 6 rows through Skein's path (the padding and the activation round trip cost
 about 15 µs). 27B decode at B=8: 101.3 -> 124.4 tok/s with `mmq_from=q4_K:4`.
+
+## Round 32: the prototype, the gate, the integration
+
+### What was built (and how it differs from the design above)
+
+- Layout as designed, with one change: the k order is permuted within each 64-column chunk so that lane t of a warp holds columns 16t..16t+15
+  of its two rows. A lane then touches one 32-column sub-block per chunk (one scale/min decode per row, not two), its four mma steps are one
+  uint4 load of the weight, and its B fragments are 8-byte shared loads (the activation is read with the same permutation). Scales stay packed
+  (16 bytes a row and superblock): 4.5 bits a weight, the same bytes as Q4_K.
+- The activation is not cp.async'd in fp32: a small kernel (`q4k_mma_stage_x`, also zeroing y) scales each row's 256-value slice by a power of
+  two so its largest magnitude is in [1, 2), and writes fp16 values and the exponents. That makes the fp16 staging range-safe (rows of 1e5 and
+  1e30, and 1e-30, are within the contract: `tests/ggml/q4k_products.phpt`); without it, fp16 staging would not meet 'medium' (ggml-metal's and
+  ggml-vulkan's Float16 staging is why Metal has no precision level). In-kernel per-slice scaling cost 3–8 µs (the blocks are short: their
+  prologue is not hidden); the separate kernel costs about 2.5 µs.
+- Geometry (the sweep, `runs/r32/sweep3.out`): a block per superblock of K (68 or 20 K slices, summed with fp32 atomicAdd: not deterministic),
+  two row groups a block. B <= 8: 4 warps, one m16 tile each, fp32 accumulation. B <= 16 and <= 32: 8 warps, and the 64 products of a chunk
+  summed in fp16 before they are added to the fp32 sums (the 3090's fp16 mma with fp32 accumulation is half rate: 145 µs at B=32 without it,
+  106 with it). Larger slices (2–8 superblocks), 2 m-tiles a warp, 8 warps for B <= 8, more row groups a block, two accumulator chains:
+  all slower. More than 32 rows: 32 at a time.
+- Numerics contract: the weight's values d*sc*q - dmin*m rounded to fp16, the activation scaled by a power of two per row and superblock and
+  rounded to fp16, tensor-core products, fp32 sums (fp16 sums of 64 products first for more than 8 rows), K slices added in any order. Measured
+  |error| / sum|w x| 3e-5 .. 9e-5 against a Float64 product of ggml's dequantisation (the 'medium' tolerance is 2^-8 + 2^-17 + K 2^-24, 4e-3).
+  A weight whose scales allow |w| > 256 is not repacked (the dense path). It is neither llama.cpp's Q8_1 integer products nor bitwise anything.
+
+### Kernel times (µs a product, RTX 3090, `runs/r32/final-kernel.out`)
+
+The kernel's time includes the staging kernel and the zeroing of y. MMVQ and MMQ: ggml alone (`ggml_mm`, the crossover patch), the same session.
+Floor: 50.1 MB at 936 GB/s = 53.6 µs. Skein's path (the r31 tuning) adds about 15 µs to MMQ.
+
+5120 -> 17408 (gate, up):
+
+| B | Marlin | MMVQ | MMQ | best of ggml | speed-up | Skein's path, best (r31) | speed-up |
+|---|---|---|---|---|---|---|---|
+| 1 | 64.0 | 66.5 | 66.6 | 66.5 | 1.04 | 64.0 | 1.00 |
+| 2 | 64.4 | 69.9 | 96.4 | 69.9 | 1.09 | 66.5 | 1.03 |
+| 3 | 65.2 | 86.4 | 96.7 | 86.4 | 1.33 | 81.8 | 1.25 |
+| 4 | 65.2 | 107.1 | 96.9 | 96.9 | 1.49 | 101.3 | 1.55 |
+| 6 | 66.3 | 146.8 | 98.1 | 98.1 | 1.48 | 117.7 | 1.78 |
+| 8 | 66.9 | 194.8 | 98.2 | 98.2 | 1.47 | 115.5 | 1.73 |
+| 16 | 74.2 | | 110.8 | 110.8 | 1.49 | 114.5 | 1.54 |
+| 32 | 106.5 | | 118.7 | 118.7 | 1.11 | 128.7 | 1.21 |
+
+17408 -> 5120 (down):
+
+| B | Marlin | MMVQ | MMQ | best of ggml | speed-up | Skein's path, best (r31) | speed-up |
+|---|---|---|---|---|---|---|---|
+| 1 | 63.4 | 67.4 | 68.1 | 67.4 | 1.06 | 63.3 | 1.00 |
+| 2 | 63.9 | 69.7 | 101.1 | 69.7 | 1.09 | 67.1 | 1.05 |
+| 3 | 64.7 | 86.6 | 101.7 | 86.6 | 1.34 | 81.0 | 1.25 |
+| 4 | 64.8 | 127.6 | 102.0 | 102.0 | 1.57 | 106.1 | 1.64 |
+| 6 | 65.7 | 150.4 | 103.2 | 103.2 | 1.57 | 120.9 | 1.84 |
+| 8 | 66.2 | 194.1 | 101.9 | 101.9 | 1.54 | 121.8 | 1.84 |
+| 16 | 74.6 | | 109.1 | 109.1 | 1.46 | 126.4 | 1.69 |
+| 32 | 104.6 | | 113.6 | 113.6 | 1.09 | 146.4 | 1.40 |
+
+### The gate
+
+- B=1, no slower than MMVQ (±3%): passed (4–6% faster than ggml's MMVQ, equal to Skein's measured MMVQ).
+- 1.3x the best current kernel from B=2 to 32: passed from B=3 (against ggml) or B=4 (against Skein's path) to B=16 (1.33–1.84x). Failed at
+  B=2 (1.03–1.09x): MMVQ is already at 1.3x the floor there, so 1.3x would need 99% of the 3090's peak bandwidth; the gate cannot be met at
+  B=2 by any kernel. Failed at B=32 (1.09–1.40x): the kernel turns compute-bound (fp16 mma; 54 TFLOPS effective), MMQ's int8 mma has twice the
+  rate. Taken as a **go** with these two exceptions recorded; the decision whether that reading of the gate stands is Frode's.
+
+### Integration (plugins/ggml)
+
+- A custom op placeholder (`ggml_custom_4d`, ggml-cuda has no custom ops): the plan's graph is computed in parts between such nodes
+  (`ggml_backend_graph_compute_async` of `ggml_graph_view`s; ggml-cuda keeps a CUDA graph per part, keyed by its first node), each own node
+  launched on the backend's stream (`ggml_backend_cuda_context::stream()`), one synchronize at the end.
+- Offered for a Q4_K weight cast to a float type, Float32 or Float16 activation, numerics 'exact' (no Q8_1 activation), matmul precision
+  'medium', not deterministic, on a CUDA device with compute capability 7.5 or later whose code this build has (a capability check), N a
+  multiple of 128. The plan option `q4k_mma=off` turns it off (the dense dequantised weight as before). It is a device-independent rule: the
+  dense path reads and holds 7.1x the bytes (405–490 µs a product on the 3090 against 64–106), so autoTune's 'exact' kernel measures it.
+- Weights the graph does not read are no longer uploaded (fixes a bug of all dequantised paths: the block-quantised original stayed on the
+  device next to its dequantisation; with the repacking the 27B did not fit). Test: `tests/ggml/q4k_products.phpt`.
+- Builds when GGML_LIB_DIR has ggml-cuda and a CUDA compiler is found (`SKEIN_GGML_CUDA_KERNELS`), for CMAKE_CUDA_ARCHITECTURES (default
+  native). The repack follows NVIDIA's mma fragment layout (mma.cuh's get_i/get_j of the NVIDIA tiles); HIP would need its own repack order
+  from the AMD tiles' get_i/get_j and is not built.
+- Greedy agreement where it runs (numerics 'exact' on ggml-cuda, against the dense path): Llama-3.2-1B Q4_K_M and Qwen3-1.7B Q4_K_M, two
+  prompts, 64 of 64 tokens identical (`runs/r32/exactgate.out`). The Q4_K weights take 445 MB instead of 4.7 GB on Llama-3.2-1B.
+
+### The 27B (Qwen3.8-27B Q4_K_M, llama.cpp's numerics): measured with a scratch build, not committed
+
+The 27B runs llama.cpp's numerics (its Q8_0 products need them: 'exact' would dequantise them densely and does not fit), so the committed code
+does not change it: tokens identical, decode as before. To show what the kernel would give it, a scratch build ran the kernel for its Q4_K
+products on the dequantised Q8_1 activation (a mixed contract: Q8_0 products llama.cpp's, Q4_K products this kernel's fp16 ones):
+
+| | B=1 | B=2 | B=4 | B=8 | chat 1 user | 2 | 4 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| now (tuned, mmq_from q4_K:6), tok/s | 35.3 | 59.8 | 82.9 | 124.3 | 33.5 | 52.4 | 72.7 | 106.1 |
+| Q4_K products by this kernel | 33.7 | 59.1 | 99.0 | 143.1 | 32.2 | 55.0 | 87.5 | 121.7 |
+| change | -4.5% | -1.2% | +19.4% | +15.1% | -3.9% | +5.0% | +20.4% | +14.7% |
+
+B=1 loses: the graph in 193 parts (a CUDA graph launch each, host-side property checks) and ggml-cuda's fused gate+up+GLU MMVQ no longer
+happening. Decisions for Frode: (1) whether a numerics mode with Q4_K products under this kernel's contract (and Q8_0 under llama.cpp's)
+should exist; (2) if so, the kernel chosen per B (autoTune, as mmq_from): MMVQ at B=1-2, this kernel from 3 or 4.

@@ -691,6 +691,20 @@ form is kept (no reshape around the product). Metal's scaling stops at B = 4 for
   users 88.8 -> 106.6.
 - A weight dequantised for Float32 products is made once per plan, not once per product that reads it (a plan of 9 products of the 27B's
   248320-row head asked for 45 GB).
-- Design notes, not built: docs/design/marlin-q4k.md (the headroom: the best Q4_K product is 1.6-1.9x the memory floor from B=4 to 16) and
-  docs/design/vulkan-coopmat-probe.md (ggml-vulkan's Q8_0 matrix path is 5x slower at B=16 than at B=4; Q4_K at B=1 runs at 28 GB/s).
+- Design notes: docs/design/marlin-q4k.md (built in round 32, below) and docs/design/vulkan-coopmat-probe.md (not built: ggml-vulkan's Q8_0 matrix path is 5x slower at B=16 than at B=4; Q4_K at B=1 runs at 28 GB/s).
 
+
+## Round 32: the plugin's own Q4_K product on ggml-cuda (marlin.cu)
+
+- `marlin_q4k.cuh` / `marlin.cu`: a Q4_K weight repacked once into mma.cuh's tile<16,8,half2> A-fragment order (4.5 bits a weight, scales kept
+  packed), unpacked in registers, the activation scaled per row and superblock by a power of two and staged as fp16, fp32 sums (fp16 sums of a
+  chunk's 64 products first above 8 rows), K split a superblock a block with fp32 atomicAdd. Used for Q4_K products under numerics 'exact' at
+  matmul precision 'medium', not deterministic, compute capability 7.5+, N a multiple of 128; plan option `q4k_mma=off` gives the dense path.
+  |error| about 1e-4 of sum |w x|. On the 27B's shapes 63-67 µs from B=1 to 8, 74 at 16, 105 at 32 (the dense path: 405-490 µs; ggml's best
+  Q4_K kernel through llama.cpp's numerics: 66-102 µs from 1 to 8, 109-119 at 16-32). Numbers, gate and the 27B: docs/design/marlin-q4k.md.
+- ggml-cuda runs no custom ops: a plan with own nodes is computed in parts between them (graph views, each part its own CUDA graph) and the
+  own nodes launched on the backend's stream between the parts.
+- Weights the graph does not read are not uploaded: a dequantised (or repacked) weight's block-quantised original used to stay on the device too.
+- Found, not fixed: ggml-vulkan's batched products (more than 8 rows) of a block-quantised weight stage the activation as Float16: rows beyond its
+  range (1e5) or below its normals (1e-30) come out wrong (|error| / sum |w x| 0.2-0.26). As Metal's; tests/ggml/q4k_products.phpt leaves those
+  rows out for vulkan and metal.

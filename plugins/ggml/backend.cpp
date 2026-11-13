@@ -5,7 +5,8 @@
  * values (Int64 positions and token ids) are held as Int32 and their arithmetic (add, sub, mul, arange, the cast to a float) runs in Float32, exact
  * below 2^24 in magnitude. A product with a block-quantised weight multiplies in floating point: ggml's integer dot products, which quantise the
  * activation to 8 bits, are turned off on Vulkan (GGML_VK_DISABLE_MMVQ), and Metal has none; on CUDA and the CPU, where they cannot be turned off, the
- * weight is dequantised once into a dense matrix (NOTES.md). The
+ * weight is dequantised once into a dense matrix (NOTES.md), except a Q4_K weight on CUDA at matmul precision 'medium': it keeps its blocks and the
+ * product is the plugin's own (marlin.cu: fp16 values, fp32 sums; option q4k_mma=off: the dense matrix). The
  * 4-bit AWQ product (matmul_nbits, group 32) multiplies the exact weights (q - z) s: with zero points they are Q5_0 blocks (d = s, the 5-bit
  * value q - z + 16), without them Q4_0 (q - 8); on CUDA (and for Float32 scales) a dense Float32 matrix (NOTES.md).
  * argmax as skein_std writes it (the first index of the largest) is found exactly with ggml_argmax (Tr::argmax).
@@ -21,6 +22,10 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"   /* (graph_optimize: ggml/src of the pinned tree) */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "ggml-impl.h"           /* (ggml_graph_view, ggml_custom_op_params) */
+#pragma GCC diagnostic pop
 
 #include <chrono>
 #include <thread>
@@ -37,6 +42,7 @@
 #include <cstring>
 #include <functional>
 #include <deque>
+#include <atomic>
 #include <mutex>
 #include <condition_variable>
 #include <map>
@@ -356,6 +362,8 @@ struct Plan {
 	std::map<int, int64_t> mmq_from;        /* option mmq_from=<type>:<rows>,...: ggml-cuda, a product of that weight type with that many activation rows
 	                                         * or more (up to ggml's own MMVQ limit, 8) runs as MMQ (the activation padded to 9 rows); CausalLM::autoTune()
 	                                         * measures where MMQ wins (a 3090, Q4_K: from 4 rows) */
+	bool q4k_mma = true;                    /* option q4k_mma=off: no Q4_K product of the plugin's own (marlin.cu) */
+	bool own_ops = false;                   /* the graph has nodes the plugin runs itself (own_op) */
 	bool allocated = false;                 /* the graph's memory as the last run allocated it */
 	std::vector<ggml_tensor *> last_bound;  /* the tensors that run bound to memory of their own */
 	ggml_backend_t be = nullptr;
@@ -407,6 +415,19 @@ std::map<std::string, WEntry> wcache;   /* key (device, source, transform) -> wh
 /* ---- the translation ---- */
 
 const uint8_t *param_bytes(const sk_program *p, int32_t slot);
+
+#ifdef SKEIN_GGML_CUDA_KERNELS   /* the plugin's own kernels on ggml-cuda's stream (marlin.cu) */
+extern "C" {
+size_t skein_q4k_mma_bytes(int64_t K, int64_t N);
+bool skein_q4k_mma_repack(const void *w, int64_t K, int64_t N, void *dst, int64_t T0, int64_t T1);
+bool skein_q4k_mma_available(ggml_backend_t be);
+int skein_q4k_mma_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B);
+}
+#endif
+/* a node of the graph that the plugin runs itself (a ggml_custom_4d placeholder: ggml-cuda has no custom operations): run() computes the graph up to
+ * it, launches it on the backend's stream, and goes on */
+void own_op_cpu(ggml_tensor *, int, int, void *) { fprintf(stderr, "ggml plugin: an own operation reached ggml\n"); abort(); }
+bool own_op(const ggml_tensor *t) { return t->op == GGML_OP_CUSTOM && ((const ggml_custom_op_params *)t->op_params)->fun == own_op_cpu; }
 bool host_readable(const sk_program *p, int32_t k);
 
 struct Tr {
@@ -595,6 +616,16 @@ struct Tr {
 	/* n if this device's ggml runs it, else nullptr */
 	ggml_backend_t be = nullptr;
 	ggml_tensor *runs(ggml_tensor *n) { return n && ggml_backend_supports_op(be, n) ? n : nullptr; }
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	/* whether the device runs the plugin's Q4_K product (marlin.cu: tensor cores' fp16 mma, compute capability 7.5 and later, code in this build) */
+	bool q4k_mma_dev()
+	{
+		static std::map<int, bool> ok;   /* (g_mu) */
+		auto it = ok.find(pl->dev);
+		if (it == ok.end()) it = ok.emplace(pl->dev, skein_q4k_mma_available(be)).first;
+		return it->second;
+	}
+#endif
 	/* fn(x) in the dtype dt: on x as it is when it has that type (ggml computes in Float32 and rounds once, as the cast of the Float32 result does) */
 	template <typename F> ggml_tensor *un(int dt, ggml_tensor *x, F fn)
 	{
@@ -1152,6 +1183,36 @@ bool Tr::step(uint32_t i)
 				auto mf = pl->mmq_from.find((int)wq);
 				if (cuda && q8_dot && !float_qmm && mf != pl->mmq_from.end() && mf->second > 0 && rows >= mf->second && rows <= 8 && wt->ne[2] == 1 && wt->ne[3] == 1) mmq_pad = 9 - rows;
 				if (q8_dot && !float_qmm && (cpu || (rows <= 8 && !mmq_pad) || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q6_K)) direct = true;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+				/* numerics 'exact' at matmul precision 'medium' (priority 'fastest'), not deterministic, ggml-cuda: a Q4_K weight stays Q4_K (repacked, 4.5 bits a
+				 * weight) and the product is the plugin's own (marlin.cu, marlin_q4k.cuh: the activation scaled per row and superblock by a power of two and
+				 * rounded to fp16, the weight's values in fp16, fp32 sums; |error| about 1e-4 of sum |w x| against 'medium's 2^-8): no dense weight */
+				if (cuda && !q8_dot && !float_qmm && wq == GGML_TYPE_Q4_K && pl->q4k_mma && q4k_mma_dev() && wt->ne[2] == 1 && wt->ne[3] == 1 && wt->ne[0] % 256 == 0
+					&& wt->ne[1] % 128 == 0 && sk_step_precision(p, &s) == SK_PRECISION_MEDIUM && p->deterministic <= 0) {
+					const uint8_t *qb = param_bytes(p, src.operands[0]);
+					const int64_t K = wt->ne[0], N = wt->ne[1];
+					char key[48]; snprintf(key, sizeof key, "mma:%p", (const void *)qb);
+					ggml_tensor *wm = nullptr;
+					auto memo = dq_made.find(key);
+					if (memo != dq_made.end()) wm = memo->second;
+					else if (qb || check) {
+						int64_t mne[4] = { (int64_t)skein_q4k_mma_bytes(K, N), 1, 1, 1 };
+						bool made = have_weight(GGML_TYPE_I8, mne, key);
+						HostBytes b(check || made ? 0 : (size_t)mne[0]);
+						std::atomic<bool> fine{true};   /* (a scale beyond the kernel's range: the dense weight below) */
+						if (!check && !made) par_for(N / 16, 1, [&](int64_t lo, int64_t hi) { if (!skein_q4k_mma_repack(qb, K, N, b.data(), lo, hi)) fine = false; });
+						if (fine) wm = dq_made[key] = host_weight(GGML_TYPE_I8, mne, std::move(b), key);
+					}
+					if (wm) {
+						ggml_tensor *xa = cont(f32(O(0).t));
+						xa = ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K);
+						ggml_tensor *args[2] = { xa, wm };
+						pl->own_ops = true;
+						r = as_dt(shaped(ggml_custom_4d(g, GGML_TYPE_F32, N, xa->ne[1], 1, 1, args, 2, own_op_cpu, 1, nullptr), ne), dt);
+						break;
+					}
+				}
+#endif
 				if (!float_qmm && !q8_dot) {   /* ggml-cuda and ggml-cpu would quantise the activation: the weight dequantised once, when the plan is made (ggml's to_float, then the cast's dtype: the cast exactly) */
 					const uint8_t *qb = param_bytes(p, src.operands[0]);
 					if (!qb && !check) return no("a block-quantised weight that is not in host memory");
@@ -2277,7 +2338,7 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 	}
 	for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {   /* what this device's ggml runs */
 		ggml_tensor *t = ggml_graph_node(pl->gf, k);
-		if (!ggml_backend_supports_op(backend_of(pl->dev), t)) { snprintf(why, whylen, "ggml on %s does not run %s of these shapes and types", devs[pl->dev].name.c_str(), ggml_op_desc(t)); return false; }
+		if (!own_op(t) && !ggml_backend_supports_op(backend_of(pl->dev), t)) { snprintf(why, whylen, "ggml on %s does not run %s of these shapes and types", devs[pl->dev].name.c_str(), ggml_op_desc(t)); return false; }
 	}
 	return true;
 }
@@ -2379,6 +2440,33 @@ void export_graph(ggml_cgraph *gf, const char *path)
 	for (uint32_t k = 0; k < nn; k++) { int32_t i = id[ggml_graph_node(gf, (int)k)]; fwrite(&i, 4, 1, f); }
 	fclose(f);
 	fprintf(stderr, "ggml plugin: the graph (%u tensors, %u nodes) written to %s\n", n, nn, path);
+}
+
+/* the graph of a plan with nodes of the plugin's own (own_op): the parts between them computed by ggml, each own node launched on the backend's
+ * stream in its place, nothing waited for until the end (ggml-cuda keeps a CUDA graph per part: they are keyed by their first node) */
+ggml_status compute_own_ops(Plan *pl)
+{
+	ggml_cgraph *gf = pl->gf;
+	const int n = ggml_graph_n_nodes(gf);
+	for (int k = 0, i0 = 0; k <= n; k++) {
+		if (k < n && !own_op(ggml_graph_node(gf, k))) continue;
+		if (k > i0) {
+			ggml_cgraph part = ggml_graph_view(gf, i0, k);
+			ggml_status st = ggml_backend_graph_compute_async(pl->be, &part);
+			if (st != GGML_STATUS_SUCCESS) return st;
+		}
+		i0 = k + 1;
+		if (k == n) break;
+		ggml_tensor *t = ggml_graph_node(gf, k), *x = t->src[0], *w = t->src[1];
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (skein_q4k_mma_mul(pl->be, w->data, (const float *)x->data, (float *)t->data, x->ne[0], t->ne[0], t->ne[1]) != 0) return GGML_STATUS_FAILED;
+#else
+		(void)x; (void)w;
+		return GGML_STATUS_FAILED;
+#endif
+	}
+	ggml_backend_synchronize(pl->be);
+	return GGML_STATUS_SUCCESS;
 }
 
 sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
@@ -2632,7 +2720,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		if (set_threads) set_threads(pl->be, pl->threads);
 	}
 	g_mu.unlock();   /* (the device's lock is held: other devices' runs compute meanwhile) */
-	ggml_status gs = ggml_backend_graph_compute(pl->be, pl->gf);
+	ggml_status gs = pl->own_ops ? compute_own_ops(pl) : ggml_backend_graph_compute(pl->be, pl->gf);
 	g_mu.lock();
 	static bool once = false;
 	if (tm && !once && ggml_graph_n_nodes(pl->gf) > 300) {
@@ -2785,6 +2873,11 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	pl->dev = dev;
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "threads=", 8)) pl->threads = atoi(options[i] + 8);
 	for (size_t i = 0; i < n; i++) if (!strcmp(options[i], "host_results=true") || !strcmp(options[i], "host_results=1")) pl->host_results = true;
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "q4k_mma=", 8)) {
+		std::string v = options[i] + 8;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		pl->q4k_mma = !(v == "off" || v == "false" || v == "0");
+	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "mmq_from=", 9)) {
 		std::string v = options[i] + 9;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
@@ -2809,6 +2902,27 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	if (pl->be->iface.graph_optimize) pl->be->iface.graph_optimize(pl->be, pl->gf);
 
 
+	/* weights the graph does not read are not uploaded: a block-quantised weight replaced by its dequantisation or by its repacking (marlin.cu)
+	 * stayed on the device next to it (the 27B with the plugin's Q4_K product: no memory for the weights) */
+	{
+		std::set<const ggml_tensor *> read;
+		std::vector<const ggml_tensor *> todo;
+		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) todo.push_back(ggml_graph_node(pl->gf, k));
+		for (int k = 0; k < pl->gf->n_leafs; k++) todo.push_back(pl->gf->leafs[k]);
+		for (OutSpec &o : pl->outs) todo.push_back(o.t);
+		while (!todo.empty()) {
+			const ggml_tensor *t = todo.back();
+			todo.pop_back();
+			if (!t || !read.insert(t).second) continue;
+			for (int j = 0; j < GGML_MAX_SRC; j++) todo.push_back(t->src[j]);
+			todo.push_back(t->view_src);
+		}
+		for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) if (!t->data && !read.count(t)) {
+			t->data = lazy_mark;   /* (never read: no memory, nothing uploaded) */
+			pl->wkey.erase(t);
+		}
+		pl->wparams.erase(std::remove_if(pl->wparams.begin(), pl->wparams.end(), [](const std::pair<int32_t, ggml_tensor *> &w) { return w.second->data == lazy_mark; }), pl->wparams.end());
+	}
 	/* weights: the captured tensors and the ones made here, uploaded once */
 	std::set<ggml_tensor *> shared;   /* the weights another plan has on the device already: used where they are */
 	{
@@ -2826,7 +2940,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	}
 	if (getenv("SKEIN_GGML_TRACE")) {   /* stderr: the weights' bytes by type (those another plan holds already counted apart) */
 		std::map<std::string, std::pair<size_t, size_t>> by;
-		for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) (shared.count(t) ? by[ggml_type_name(t->type)].second : by[ggml_type_name(t->type)].first) += ggml_nbytes(t);
+		for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) if (t->data != lazy_mark) (shared.count(t) ? by[ggml_type_name(t->type)].second : by[ggml_type_name(t->type)].first) += ggml_nbytes(t);
 		for (auto &kv : by) fprintf(stderr, "weights %-6s %9.1f MiB own %9.1f MiB shared\n", kv.first.c_str(), kv.second.first / 1048576.0, kv.second.second / 1048576.0);
 	}
 	bool any_own = false;
@@ -2853,7 +2967,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		const char *nm = ggml_get_name(t);
 		if (nm[0] != 'w') continue;
 		size_t k = (size_t)atoi(nm + 1);
-		if (k < pl->wdata.size()) { if (!shared.count(t)) ggml_backend_tensor_set(t, pl->wdata[k].second.data(), 0, ggml_nbytes(t)); HostBytes().swap(pl->wdata[k].second); }
+		if (k < pl->wdata.size()) { if (!shared.count(t) && t->data != lazy_mark) ggml_backend_tensor_set(t, pl->wdata[k].second.data(), 0, ggml_nbytes(t)); HostBytes().swap(pl->wdata[k].second); }
 	}
 	if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] ggml: translation (the host-made weights included) %.2f s, weights to the device %.2f s\n", std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count());
 	pl->ibuf = ggml_backend_alloc_ctx_tensors(pl->ictx, pl->be);

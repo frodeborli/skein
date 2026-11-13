@@ -15,7 +15,7 @@ use function Skein\{cast, matmul, permute_dims};
  *
  * A device id is its target ("ggml:ggml-cuda:0"), physical id, memory, driver series and a hash of the plugin that has its kernels: another card,
  * driver or Skein build is another device. A kernel is the numerics of a quantised product ('llama.cpp': integer products of a Q8_1 activation;
- * 'exact': the dequantised weight). Writes take an exclusive lock (<file>.lock), read the file again under it, merge, and replace the file by a
+ * 'exact': the dequantised weight; on ggml-cuda a Q4_K weight's is the plugin's own product, marlin.cu, at the priority 'fastest' it measures). Writes take an exclusive lock (<file>.lock), read the file again under it, merge, and replace the file by a
  * rename; a file of a newer format is never written.
  */
 final class Tune
