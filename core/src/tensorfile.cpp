@@ -566,7 +566,9 @@ struct Ld : Builder {
 		if (need > (r.method ? r.usize - r.hdr : r.len)) raise(SK_E_IO, "The tensor '%s' has fewer bytes than its shape needs", r.name.c_str());
 		ConstTensor *c = const_new(dt, shape);
 		FileMap *m = file(r.file);
-		if (r.method == 0 && !r.swap && !r.fortran) {
+		size_t esz = desc(dt).size;
+		/* a view only where the elements are aligned (an uncompressed .npz member can start at any byte); else a copy */
+		if (r.method == 0 && !r.swap && !r.fortran && (esz <= 1 || (uintptr_t)(m->base + r.off) % esz == 0)) {
 			m->rc.fetch_add(1);
 			c->map = m;
 			c->m.dl_tensor.data = m->base;
@@ -982,7 +984,7 @@ bool load(sk_context *ctx, const Source &src, const std::vector<std::string> *na
 static std::string stored_json(const Rec &r)
 {
 	return ",\"dtype\":" + jstr(r.dtype >= 0 ? sk_dtype_name((sk_dtype)r.dtype) : r.fdtype) + ",\"file\":" + jstr(r.file) + ",\"offset\":" + std::to_string(r.off) +
-		",\"length\":" + std::to_string(r.len) + ",\"compressed\":" + (r.method ? "true" : "false") + ",\"mapped\":" + (!r.method && !r.swap && !r.fortran ? "true" : "false");
+		",\"length\":" + std::to_string(r.len) + ",\"compressed\":" + (r.method ? "true" : "false") + ",\"mapped\":" + (!r.method && !r.swap && !r.fortran && (r.dtype < 0 || desc(r.dtype).size <= 1 || r.off % desc(r.dtype).size == 0) ? "true" : "false");
 }
 
 /* the JSON of tensors_info(): a logical tensor's dtype is what load() gives (the block format it converts to, or float32 for a dequantisation) */
