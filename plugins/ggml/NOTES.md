@@ -739,3 +739,20 @@ form is kept (no reshape around the product). Metal's scaling stops at B = 4 for
   device at every run (the FP8 bytes converted once to Float32, the scale product each step). Now made on the host once per plan (folded():
   casts to Float32, reshapes, take() of captured indices, + - * / with broadcasting, rounded as the reference rounds) and shared like a
   dequantised weight. An NVFP4 weight divided by its global scale stays NVFP4: the product, then the division. Test: ggml/folded_weights.phpt.
+
+## Round 37: the 4-bit AWQ 27B on ggml-cuda (parity with the removed onnxruntime plugin)
+
+- **Host weights streamed.** The weights a plan makes on the host (dequantised, widened, repacked) are written when they are uploaded, one at a
+  time (`HostFill`), instead of all during translation: the host holds one at most. The AWQ 27B under exact numerics made its 399 products dense
+  Float32 (about 100 GB) and the OOM killer took the process at 59 GB; now the plan fails at the device allocation ("no memory for the weights")
+  having made nothing. tests/ggml/host_weights_streamed.phpt.
+- **AWQ under 'mixed'.** skein-std's models put llama.cpp's Q8_1 activation before matmul_nbits under 'mixed' and 'auto'. The plugin then
+  repacks the weight to Q4_1 exactly as libskein's loader converts AWQ (d = s, m = -z s rounded to Float16) and runs ggml's MMVQ (up to 8 rows,
+  of the activation's source) or MMQ. Bit for bit the product with `Skein\load()`'s tensor (tests/ggml/awq_products.phpt). Q5_0 (exact
+  weights, 5.5 bits) measured 33.2 / 53.3 tok/s (k = 0 / 3); Q4_1 (5 bits) 35.9 / 61.5.
+- **Float16 weights on ggml-cuda.** ggml-cuda gives every product of a Float16 activation to cuBLAS, which at Float32 precision copies the whole
+  weight to Float32 first (5 GB for the 27B's head): the activation is Float32 on CUDA (few rows then run on mmvf), and more than 16 rows of a
+  large Float16 weight are computed in parts of 256 MB of the weight (joined with concat).
+- Per decode step of the 27B (k = 0, nsys): MMVQ 19.5 ms of 29.5 (Q5_0), the head (mmvf, Float16) 3.2 ms, the Float16 rounding copies
+  (cpy_scalar_contiguous, about 1,600 a step) 2 ms. The rest of the gap to onnxruntime's 40.8 tok/s is the weight bytes (Q4_1: 5 bits against
+  MatMulNBits' 4.625) and those copies.

@@ -299,6 +299,12 @@ abstract class CausalLM
     protected function act(Tensor|Expression $x, string $name): Tensor|Expression
     {
         if ($this->numerics === 'exact' || !in_array($this->weights->quantFormat($this->real($name)), ['q8_0', 'q4_k', 'q5_k', 'q6_k'], true) || !is_object($x)) return $x;
+        return $this->q8($x);
+    }
+
+    /** x quantised to Q8_1 and read back (llama.cpp's activation quantisation; libskein drops it where the numerics resolve to 'exact') */
+    private function q8(Tensor|Expression $x): Tensor|Expression
+    {
         $this->quantised ??= new \WeakMap();   // (one quantisation of an activation that several products read: q, k and v; gate and up)
         return $this->quantised[$x] ??= cast(\Skein\quantize($this->dtype === DType::Float32 ? $x : cast($x, DType::Float32)), $this->dtype);
     }
@@ -406,7 +412,9 @@ abstract class CausalLM
     protected function linear(Tensor|Expression $x, string $name): Expression
     {
         if (Quantized::isQuantized($this->weights, $this->prefix . $name)) {   // compressed-tensors 4-bit: matmul_nbits (a fused kernel where a backend has one); the other layouts are weights libskein converts
-            $y = Quantized::linear($this->weights, $this->prefix . $name, $x, $this->dtype);
+            // under 'mixed' (and 'auto', which resolves to it under the priority 'fastest' on ggml-cuda and ggml-cpu) with llama.cpp's Q8_1 activation:
+            // ggml's integer product of the weight's blocks (exact numerics there make the weight dense: a 4-bit 27B does not fit on a 24 GB card)
+            $y = Quantized::linear($this->weights, $this->prefix . $name, in_array($this->numerics, ['mixed', 'auto'], true) && is_object($x) ? $this->q8($x) : $x, $this->dtype);
         } elseif ($this->weights->has($this->real($this->prefix . $name . '.weight')) && $this->productDtype) {   // (autocast: the operands rounded to it, the result in it)
             $y = matmul(cast($x, $this->productDtype), permute_dims(cast($this->w($name . '.weight'), $this->productDtype), [1, 0]));
             $y = $this->weights->has($this->real($this->prefix . $name . '.bias')) ? $y + cast($this->w($name . '.bias'), $this->productDtype) : $y;

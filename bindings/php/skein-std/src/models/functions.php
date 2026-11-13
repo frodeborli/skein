@@ -41,7 +41,9 @@ function copy_into(\Buffers\Tensor $dst, \Buffers\Tensor $src): void
  *        Float16 whatever the compute dtype (llama.cpp's definition: Float32 activations, the default, and Float16 caches)
  * @param string $numerics a GGUF model's products: "auto" (the default: per device: llama.cpp's under the priority 'fastest' where the device has integer products of quantised activations, else exact),
  *        "exact" (the activation as it is) or "llama.cpp" (quantised to Q8_1 as llama.cpp's integer products do: CausalLM::__construct). Safetensors
- *        models: "exact" ("auto" is exact there)
+ *        models: "exact", "mixed" or "auto": their 4-bit (compressed-tensors) products take a Q8_1 activation under 'mixed', which ggml-cuda and
+ *        ggml-cpu run as llama.cpp's integer products of the weight's blocks; 'auto' resolves to that under the priority 'fastest' on those devices, and to
+ *        exact elsewhere; every other product is exact under all three
  * @param ?Weights $weights a model directory's weights read through another Weights (Skein\train\Parameters: the parameters as inputs, for training)
  */
 function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'auto', ?Weights $weights = null): CausalLM
@@ -57,14 +59,13 @@ function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'au
         $m->cacheLayout = 'positions';   // llama.cpp's layout of the caches (ggml fuses the rope with the cache write)
         return $m;
     }
-    if ($numerics !== 'exact' && $numerics !== 'auto') throw new \ValueError("numerics '$numerics' is for GGUF files; a model directory is 'exact'");
-    $numerics = 'exact';
+    if ($numerics === 'llama.cpp') throw new \ValueError("numerics 'llama.cpp' is for GGUF files; a model directory is 'exact', 'mixed' or 'auto' (its 4-bit products: Q8_1 activations under 'mixed')");
     $config = config($dir);
     $weights ??= new Weights($dir);
     $type = $config['model_type'] ?? '';
     return match (true) {
-        in_array($type, ['qwen3_5', 'qwen3_5_text'], true) => new Qwen3_5($weights, $config, $dtype, $weights->has('model.language_model.embed_tokens.weight') ? 'model.language_model.' : 'model.'),
-        in_array($type, ['llama', 'mistral', 'qwen2', 'qwen3', 'smollm3'], true) => new Llama($weights, $config, $dtype),
+        in_array($type, ['qwen3_5', 'qwen3_5_text'], true) => new Qwen3_5($weights, $config, $dtype, $weights->has('model.language_model.embed_tokens.weight') ? 'model.language_model.' : 'model.', numerics: $numerics),
+        in_array($type, ['llama', 'mistral', 'qwen2', 'qwen3', 'smollm3'], true) => new Llama($weights, $config, $dtype, numerics: $numerics),
         default => throw new \RuntimeException("No model builder for the model_type '$type'"),
     };
 }

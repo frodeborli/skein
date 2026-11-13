@@ -11,7 +11,8 @@
  * what 'auto' is under 'fastest' on CUDA and the CPU): llama.cpp's integer products, except a Q4_K product of q4k_mma_rows rows on CUDA: the
  * plugin's own of the activation's source. The
  * 4-bit AWQ product (matmul_nbits, group 32) multiplies the exact weights (q - z) s: with zero points they are Q5_0 blocks (d = s, the 5-bit
- * value q - z + 16), without them Q4_0 (q - 8); on CUDA (and for Float32 scales) a dense Float32 matrix (NOTES.md).
+ * value q - z + 16), without them Q4_0 (q - 8); on CUDA (and for Float32 scales) a dense Float32 matrix (NOTES.md), except under numerics 'mixed'
+ * with a Q8_1 activation: ggml's integer product of the weight as libskein's loader converts it (Q4_1, d = s, m = -z s in Float16).
  * argmax as skein_std writes it (the first index of the largest) is found exactly with ggml_argmax (Tr::argmax).
  *
  * Claims: rms_norm, silu, gelu, softmax (last axis), softplus (ggml's, else its decomposition in ggml's operations), rope, attention without a mask (ggml's
@@ -130,6 +131,11 @@ template <class T> struct NoInit : std::allocator<T> {
 	template <class U, class... A> void construct(U *p, A &&...a) { if constexpr (sizeof...(A) == 0) ::new ((void *)p) U; else ::new ((void *)p) U(std::forward<A>(a)...); }
 };
 using HostBytes = std::vector<uint8_t, NoInit<uint8_t>>;
+/* a product's Float16 weight that cuBLAS copies to Float32 (ggml-cuda, more than 16 rows): at most this much at a time (Tr::matmul) */
+constexpr size_t split_bytes = (size_t)256 << 20;
+/* how a weight made on the host is written: run when it is uploaded, one weight at a time, so that the host holds one such weight at most (a 4-bit
+ * 27B made dense held 59 GB of them at once, round 37). Empty: nothing to write (another plan made it, or the plan is only checked) */
+using HostFill = std::function<void(uint8_t *)>;
 
 /* f(lo, hi) over [0, n) in parts of whole multiples of `grain`, on up to 16 threads: the weights a plan makes on the host when it is compiled
  * (dequantised, widened, repacked). One thread converted a stage of the 27B for 11 s */
@@ -433,7 +439,7 @@ struct Plan {
 	std::vector<SlotDep> slot_deps;
 	std::vector<std::pair<int32_t, int64_t>> slot_checks;   /* take(pool, slots) as one get_rows: the slots step, the pool's rows (checked before each run) */
 	std::vector<SlotReset> slot_resets;
-	std::vector<std::pair<int32_t, HostBytes>> wdata;   /* weights made on the host at translation, uploaded after allocation */
+	std::vector<std::pair<int32_t, HostFill>> wdata;   /* weights made on the host: written and uploaded one at a time after allocation */
 	std::vector<std::pair<int32_t, ggml_tensor *>> wparams;        /* params uploaded as they are */
 	std::map<ggml_tensor *, std::string> wkey;   /* weights that other plans may have made already: what they are made of (a captured tensor, how) */
 	std::vector<std::shared_ptr<struct WBuf>> held;   /* the weight memory of the plans whose weights this one uses, and its own */
@@ -552,13 +558,13 @@ struct Tr {
 			int64_t n = ggml_nelements(t), ne[4] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
 			char key[48]; snprintf(key, sizeof key, "f32:%p", (const void *)b);
 			bool made = have_weight(GGML_TYPE_F32, ne, key);
-			HostBytes f(check || made ? 0 : (size_t)n * 4);
-			if (!check && !made) par_for(n, 1, [&](int64_t lo, int64_t hi) {
+			HostFill f;
+			if (!made) f = [n, b, half = t->type == GGML_TYPE_F16](uint8_t *d) { par_for(n, 1, [&](int64_t lo, int64_t hi) {
 				for (int64_t q = lo; q < hi; q++) {
-					float x = t->type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(((const ggml_fp16_t *)b)[q]) : ggml_bf16_to_fp32(((const ggml_bf16_t *)b)[q]);
-					memcpy(f.data() + 4 * q, &x, 4);
+					float x = half ? ggml_fp16_to_fp32(((const ggml_fp16_t *)b)[q]) : ggml_bf16_to_fp32(((const ggml_bf16_t *)b)[q]);
+					memcpy(d + 4 * q, &x, 4);
 				}
-			});
+			}); };
 			return c = host_weight(GGML_TYPE_F32, ne, std::move(f), key);
 		}
 		if (ggml_is_quantized(t->type) && ggml_is_contiguous(t)) {   /* a quantised activation (Q8_1 as Q8_0) dequantised by get_rows of every row: ggml-cuda's
@@ -793,9 +799,16 @@ struct Tr {
 
 	ggml_tensor *host_weight(ggml_type type, const int64_t ne[4], HostBytes &&bytes, const std::string &key = "")
 	{
+		HostFill f;
+		if (!bytes.empty()) { auto h = std::make_shared<HostBytes>(std::move(bytes)); f = [h](uint8_t *d) { memcpy(d, h->data(), h->size()); HostBytes().swap(*h); }; }
+		return host_weight(type, ne, std::move(f), key);
+	}
+	/* a weight written by fill when it is uploaded (large ones: dequantised, widened, repacked); fill captures what it reads by value */
+	ggml_tensor *host_weight(ggml_type type, const int64_t ne[4], HostFill &&fill, const std::string &key = "")
+	{
 		ggml_tensor *t = ggml_new_tensor_4d(w, type, ne[0], ne[1], ne[2], ne[3]);
 		if (!key.empty() && !check) pl->wkey[t] = std::to_string(pl->dev) + "|" + key + "|" + std::to_string((int)type) + "|" + std::to_string(ggml_nelements(t));
-		pl->wdata.emplace_back((int32_t)pl->wdata.size(), std::move(bytes));
+		pl->wdata.emplace_back((int32_t)pl->wdata.size(), check ? HostFill() : std::move(fill));
 		ggml_set_name(t, ("w" + std::to_string(pl->wdata.size() - 1)).c_str());
 		return t;
 	}
@@ -884,9 +897,10 @@ struct Tr {
 		int64_t n = ne[0] * ne[1] * ne[2] * ne[3];
 		char key[64]; snprintf(key, sizeof key, "cv%d:%p", to, (const void *)b);
 		bool made = have_weight(gt_, ne, key);
-		HostBytes h(check || made ? 0 : ggml_row_size(gt_, n));
 		uint64_t sb = sk_dtype_bytes((sk_dtype)s.dtype, ne[0]), db = sk_dtype_bytes((sk_dtype)held(to), ne[0]);
-		if (!check && !made) par_for(n, ne[0], [&](int64_t lo, int64_t hi) { convert_rows(s.dtype, b + lo / ne[0] * sb, held(to), h.data() + lo / ne[0] * db, hi - lo, ne[0]); });
+		HostFill h;
+		if (!made) h = [n, row = ne[0], from = s.dtype, b, sb, db, hto = held(to)](uint8_t *d) {
+			par_for(n, row, [&](int64_t lo, int64_t hi) { convert_rows(from, b + lo / row * sb, hto, d + lo / row * db, hi - lo, row); }); };
 		return c = { host_weight(gt_, ne, std::move(h), key), to == SK_BOOL ? SK_BOOL : held(to) };
 	}
 	bool argmax(uint32_t i);
@@ -1549,14 +1563,14 @@ bool Tr::step(uint32_t i)
 					if (memo != dq_made.end()) { wt = memo->second; goto dq_done; }   /* (a weight read by several products of the plan: dequantised once) */
 					{
 					bool made = have_weight(half ? GGML_TYPE_F16 : GGML_TYPE_F32, wne, key);
-					HostBytes dense(check || made ? 0 : (size_t)n * (half ? 2 : 4));
-					if (!check && !made) par_for(n, wt->ne[0], [&](int64_t lo, int64_t hi) {   /* (by rows: whole blocks) */
-						const uint8_t *src = qb + (size_t)(lo / ggml_blck_size(wt->type)) * ggml_type_size(wt->type);
-						if (!half) { ggml_get_type_traits(wt->type)->to_float(src, (float *)dense.data() + lo, hi - lo); return; }
+					HostFill dense;
+					if (!made) dense = [n, row = wt->ne[0], wtype = wt->type, qb, half](uint8_t *d) { par_for(n, row, [&](int64_t lo, int64_t hi) {   /* (by rows: whole blocks) */
+						const uint8_t *src = qb + (size_t)(lo / ggml_blck_size(wtype)) * ggml_type_size(wtype);
+						if (!half) { ggml_get_type_traits(wtype)->to_float(src, (float *)d + lo, hi - lo); return; }
 						std::vector<float> f((size_t)(hi - lo));
-						ggml_get_type_traits(wt->type)->to_float(src, f.data(), hi - lo);
-						ggml_fp32_to_fp16_row(f.data(), (ggml_fp16_t *)dense.data() + lo, hi - lo);
-					});
+						ggml_get_type_traits(wtype)->to_float(src, f.data(), hi - lo);
+						ggml_fp32_to_fp16_row(f.data(), (ggml_fp16_t *)d + lo, hi - lo);
+					}); };
 					wt = host_weight(half ? GGML_TYPE_F16 : GGML_TYPE_F32, wne, std::move(dense), key);
 					dq_made[key] = wt;
 					}
@@ -1569,7 +1583,9 @@ bool Tr::step(uint32_t i)
 			wt = ggml_cont(g, ggml_transpose(g, b));
 		}
 		ggml_tensor *xa = cont(direct ? v[p->steps[a.operands[0]].operands[0]].t : O(0).t);   /* a Float16 activation as it is: the product accumulates in Float32 either way */
-		if (!(xa->type == GGML_TYPE_F16 && wt->type == GGML_TYPE_F16)) xa = f32(xa);
+		/* (ggml-cuda gives every product of a Float16 activation to cuBLAS, which at Float32 precision first copies the whole weight to Float32: a
+		 * Float32 activation keeps few rows on its own kernels) */
+		if (!(xa->type == GGML_TYPE_F16 && wt->type == GGML_TYPE_F16) || cuda) xa = f32(xa);
 		if (wt->ne[0] != xa->ne[0]) return no("a product of mismatched shapes");
 		if (xa->ne[2] % wt->ne[2] || xa->ne[3] % wt->ne[3]) {   /* (ggml broadcasts the weight's batch only: one activation for a batch of weights, the experts of a mixture) */
 			int64_t b2 = std::max(xa->ne[2], wt->ne[2]), b3 = std::max(xa->ne[3], wt->ne[3]);   /* (numpy's broadcast: each batch dimension 1 or the result's) */
@@ -1589,6 +1605,24 @@ bool Tr::step(uint32_t i)
 		r = ggml_mul_mat(g, wt, xa);
 		ggml_mul_mat_set_prec(r, GGML_PREC_F32);
 		if (xa->type != GGML_TYPE_F32 && !runs(r)) { r = ggml_mul_mat(g, wt, f32(xa)); ggml_mul_mat_set_prec(r, GGML_PREC_F32); }
+		if (cuda && (wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16) && wt->ne[2] == 1 && wt->ne[3] == 1 && ggml_nrows(xa) > 16
+			&& (size_t)ggml_nelements(wt) * 4 > split_bytes) {
+			/* more rows than ggml-cuda's own Float16 kernels take: cuBLAS, which copies the weight to Float32 first (a 248k-row head: 5 GB next to the
+			 * weights). The product in parts of the weight's rows (split_bytes as Float32 each), joined along the result's first axis */
+			std::vector<ggml_tensor *> parts;
+			const int64_t piece = std::max<int64_t>(1, (int64_t)(split_bytes / ((size_t)wt->ne[0] * 4)));
+			for (int64_t r0 = 0; r0 < wt->ne[1]; r0 += piece) {
+				ggml_tensor *pr = ggml_mul_mat(g, ggml_view_2d(g, wt, wt->ne[0], std::min(piece, wt->ne[1] - r0), wt->nb[1], (size_t)r0 * wt->nb[1]), xa);
+				ggml_mul_mat_set_prec(pr, GGML_PREC_F32);
+				parts.push_back(pr);
+			}
+			while (parts.size() > 1) {   /* (pairwise: each value copied log2(parts) times) */
+				std::vector<ggml_tensor *> next;
+				for (size_t q = 0; q < parts.size(); q += 2) next.push_back(q + 1 < parts.size() ? ggml_concat(g, parts[q], parts[q + 1], 0) : parts[q]);
+				parts.swap(next);
+			}
+			r = parts[0];
+		}
 		if (mmq_pad) r = ggml_cont(g, ggml_view_2d(g, r, r->ne[0], r->ne[1] - mmq_pad, r->nb[1], 0));
 		if (flat || mmq_pad) r = ggml_reshape_4d(g, r, r->ne[0], xne[1], xne[2], xne[3]);
 		if (post) r = post_div ? ggml_div(g, r, post) : ggml_mul(g, r, post);   /* (post: one element, broadcast) */
@@ -2423,18 +2457,25 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		int64_t N = attr_i(s, "N", 0), K = attr_i(s, "K", 0), nb = K / 32;
 		const uint8_t *qb = param_bytes(p, s.operands[1]), *sb = param_bytes(p, s.operands[2]), *zb = s.noperands > 3 ? param_bytes(p, s.operands[3]) : nullptr;
 		if (!check && (!qb || !sb || (s.noperands > 3 && !zb))) return no("matmul_nbits: the weights are not in host memory");
-		if (st(2).dtype != SK_FLOAT16 && st(2).dtype != SK_FLOAT32) return no("matmul_nbits: scales of dtype %d", st(2).dtype);
-		if (!float_qmm || st(2).dtype != SK_FLOAT16) {   /* (q - z) s in Float32 (the decomposition's weight, exactly) as a dense Float32 weight: ggml-cuda and ggml-cpu quantise the activation of a Q4_0 product, and Q4_0's scale is Float16 */
-			HostBytes wf(check ? 0 : (size_t)N * K * 4);
-			if (!check) par_for(N * K, K, [&](int64_t lo, int64_t hi) { for (int64_t n = lo / K; n < hi / K; n++) for (int64_t kk = 0; kk < K; kk++) {
+		const int sdt = st(2).dtype;
+		if (sdt != SK_FLOAT16 && sdt != SK_FLOAT32) return no("matmul_nbits: scales of dtype %d", sdt);
+		/* numerics 'mixed' with the activation quantised to Q8_1 (cast(cast(x, Q8_1), dtype): what skein-std's models write under 'mixed' and
+		 * 'auto'): ggml's integer product of the activation's source and the weight's blocks below, under the contract of 'mixed' (llama.cpp's
+		 * products: the Q5_0/Q4_0 offset is taken with the float sum of the activation) */
+		const sk_step &xs = p->steps[s.operands[0]];
+		const bool aq = !float_qmm && sdt == SK_FLOAT16 && p->numerics == SK_NUMERICS_MIXED && xs.kind == SK_STEP_OP && xs.op == SKOP_CAST
+			&& p->steps[xs.operands[0]].kind == SK_STEP_OP && p->steps[xs.operands[0]].op == SKOP_CAST && p->steps[xs.operands[0]].dtype == SK_Q8_1;
+		if ((!float_qmm && !aq) || sdt != SK_FLOAT16) {   /* (q - z) s in Float32 (the decomposition's weight, exactly) as a dense Float32 weight: ggml-cuda and ggml-cpu quantise the activation of a Q4_0 product, and Q4_0's scale is Float16 */
+			HostFill wf;
+			if (!check) wf = [N, K, nb, qb, sb, zb, sdt](uint8_t *d) { par_for(N * K, K, [&](int64_t lo, int64_t hi) { for (int64_t n = lo / K; n < hi / K; n++) for (int64_t kk = 0; kk < K; kk++) {
 				int64_t e = n * K + kk, idx = n * nb + kk / 32;
 				int q = (qb[e / 2] >> (4 * (e & 1))) & 15, z = zb ? (zb[idx / 2] >> (4 * (idx & 1))) & 15 : 8;
 				float sc;
-				if (st(2).dtype == SK_FLOAT32) memcpy(&sc, sb + idx * 4, 4);
+				if (sdt == SK_FLOAT32) memcpy(&sc, sb + idx * 4, 4);
 				else { uint16_t h; memcpy(&h, sb + idx * 2, 2); uint32_t sign = (h >> 15) & 1, ex = (h >> 10) & 31, m = h & 1023; double v2 = ex == 0 ? std::ldexp((double)m, -24) : ex == 31 ? (m ? NAN : INFINITY) : std::ldexp((double)(m | 1024), (int)ex - 25); sc = (float)(sign ? -v2 : v2); }
 				float w = (float)(q - z) * sc;
-				memcpy(wf.data() + e * 4, &w, 4);
-			} });
+				memcpy(d + e * 4, &w, 4);
+			} }); };
 			int64_t wne[4] = { K, N, 1, 1 }, ne[4];
 			ggml_tensor *xa = f32(cont(O(0).t));
 			char key[96]; snprintf(key, sizeof key, "nbd:%p:%p:%p", (const void *)qb, (const void *)sb, (const void *)zb);
@@ -2445,31 +2486,38 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			return true;
 		}
 		/* the exact weights (q - z) s as a ggml block type: with zero points q - z + 16 in [1, 31] is Q5_0 (d = s, 5-bit values minus 16), without
-		 * them q - 8 is Q4_0; 22 or 18 bytes per 32 weights, one product */
-		bool q5 = zb != nullptr;
-		size_t bb = q5 ? 22 : 18;
+		 * them q - 8 is Q4_0; 22 or 18 bytes per 32 weights, one product. aq with zero points: Q4_1 as libskein's loader converts these weights
+		 * (d = s, m = -z s rounded to Float16: the weight within that rounding; 20 bytes), the type ggml's integer products read fastest */
+		const ggml_type wtype = !zb ? GGML_TYPE_Q4_0 : aq ? GGML_TYPE_Q4_1 : GGML_TYPE_Q5_0;
+		const size_t bb = ggml_type_size(wtype);
 		int64_t wne[4] = { K, N, 1, 1 };
 		char wkey_[96]; snprintf(wkey_, sizeof wkey_, "nb:%p:%p:%p", (const void *)qb, (const void *)sb, (const void *)zb);
-		bool made = have_weight(q5 ? GGML_TYPE_Q5_0 : GGML_TYPE_Q4_0, wne, wkey_);
-		HostBytes wbytes(check || made ? 0 : (size_t)N * nb * bb);
-		if (!check && !made) par_for(N * nb * 32, nb * 32, [&](int64_t lo, int64_t hi) { for (int64_t n = lo / (nb * 32); n < hi / (nb * 32); n++) for (int64_t b = 0; b < nb; b++) {
+		HostFill wbytes;
+		if (!check && !have_weight(wtype, wne, wkey_)) wbytes = [N, K, nb, bb, wtype, qb, sb, zb](uint8_t *d) { par_for(N * nb * 32, nb * 32, [&](int64_t lo, int64_t hi) { for (int64_t n = lo / (nb * 32); n < hi / (nb * 32); n++) for (int64_t b = 0; b < nb; b++) {
 			int64_t idx = n * nb + b;
-			uint8_t *blk = wbytes.data() + (size_t)idx * bb;
+			uint8_t *blk = d + (size_t)idx * bb;
 			memcpy(blk, sb + idx * 2, 2);   /* d = s (Float16) */
 			const uint8_t *src = qb + (size_t)n * (K / 2) + (size_t)b * 16;   /* AWQ UInt4: element 2j in the low nibble of byte j */
-			int z = q5 ? (zb[idx / 2] >> (4 * (idx & 1))) & 15 : 8;
+			int z = zb ? (zb[idx / 2] >> (4 * (idx & 1))) & 15 : 8;
 			uint8_t e[32];
 			for (int j = 0; j < 16; j++) { e[2 * j] = src[j] & 15; e[2 * j + 1] = src[j] >> 4; }
-			if (q5) {
+			if (wtype == GGML_TYPE_Q5_0) {
 				uint32_t qh = 0;
 				for (int j = 0; j < 32; j++) { e[j] = (uint8_t)(e[j] - z + 16); qh |= (uint32_t)(e[j] >> 4 & 1) << j; }
 				memcpy(blk + 2, &qh, 4);
 				for (int j = 0; j < 16; j++) blk[6 + j] = (uint8_t)((e[j] & 15) | (e[j + 16] & 15) << 4);   /* element j low, j + 16 high */
+			} else if (wtype == GGML_TYPE_Q4_1) {
+				uint16_t h; memcpy(&h, sb + idx * 2, 2);
+				ggml_fp16_t m = ggml_fp32_to_fp16(-(float)z * ggml_fp16_to_fp32(h));   /* (-z s is exact in Float32; rounded once, to nearest even) */
+				memcpy(blk + 2, &m, 2);
+				for (int j = 0; j < 16; j++) blk[4 + j] = (uint8_t)(e[j] | e[j + 16] << 4);
 			} else for (int j = 0; j < 16; j++) blk[2 + j] = (uint8_t)(e[j] | e[j + 16] << 4);
-		} });
-		ggml_tensor *wq = host_weight(q5 ? GGML_TYPE_Q5_0 : GGML_TYPE_Q4_0, wne, std::move(wbytes), wkey_);
-		ggml_tensor *xa = cont(O(0).t);   /* a Float16 activation as it is (the product dequantises to Float32 and accumulates in Float32) */
-		if ((xa->type != GGML_TYPE_F16 && xa->type != GGML_TYPE_F32) || metal) xa = f32(xa);
+		} }); };
+		ggml_tensor *wq = host_weight(wtype, wne, std::move(wbytes), wkey_);
+		/* aq: up to 8 rows ggml's MMVQ quantises the source itself (no quantise/dequantise pair); more rows: the dequantised Q8_1 values, which MMQ
+		 * quantises to the same q and d. Otherwise a Float16 activation as it is (the product dequantises to Float32 and accumulates in Float32) */
+		ggml_tensor *xa = cont(aq && ggml_nelements(O(0).t) / K <= 8 ? v[p->steps[xs.operands[0]].operands[0]].t : O(0).t);
+		if ((xa->type != GGML_TYPE_F16 && xa->type != GGML_TYPE_F32) || metal || aq) xa = f32(xa);
 		ggml_tensor *y = ggml_mul_mat(g, wq, ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K));
 		ggml_mul_mat_set_prec(y, GGML_PREC_F32);
 		if (xa->type != GGML_TYPE_F32 && !runs(y)) { y = ggml_mul_mat(g, wq, ggml_reshape_2d(g, f32(xa), K, ggml_nelements(xa) / K)); ggml_mul_mat_set_prec(y, GGML_PREC_F32); }
@@ -3347,7 +3395,13 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		const char *nm = ggml_get_name(t);
 		if (nm[0] != 'w') continue;
 		size_t k = (size_t)atoi(nm + 1);
-		if (k < pl->wdata.size()) { if (!shared.count(t) && t->data != lazy_mark) ggml_backend_tensor_set(t, pl->wdata[k].second.data(), 0, ggml_nbytes(t)); HostBytes().swap(pl->wdata[k].second); }
+		if (k >= pl->wdata.size()) continue;
+		if (pl->wdata[k].second && !shared.count(t) && t->data != lazy_mark) {   /* (written now, one weight at a time: the host holds one at most) */
+			HostBytes hb(ggml_nbytes(t));
+			pl->wdata[k].second(hb.data());
+			ggml_backend_tensor_set(t, hb.data(), 0, ggml_nbytes(t));
+		}
+		pl->wdata[k].second = nullptr;
 	}
 	if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] ggml: translation (the host-made weights included) %.2f s, weights to the device %.2f s\n", std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count());
 	pl->ibuf = ggml_backend_alloc_ctx_tensors(pl->ictx, pl->be);

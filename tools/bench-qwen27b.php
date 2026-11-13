@@ -2,10 +2,11 @@
 /**
  * One measurement of the Qwen3.5-27B baseline (docs/baselines/qwen27b-3090.md), in its own process:
  *   php tools/bench-qwen27b.php <model dir> <k> [tokens=256] [maxlen=512] [options json]
- * k = 0: plain greedy decoding (sampleK 8, CUDA graph); k > 0: speculative decoding with the MTP head, k drafts a round.
+ * k = 0: plain greedy decoding (sampleK 8); k > 0: speculative decoding with the MTP head, k drafts a round. On ggml (SKEIN_DEVICE, default
+ * ggml-cuda:0), numerics 'auto' (the AWQ products: Q4_1 under 'mixed').
  * Prints one JSON line: tok/s (steady: the last three quarters), first token (s, from the Generator's construction), the tokens' agreement with
  * the baseline (identical, or greedy_agrees(): a difference only where the two best logits of the baseline are within two Float16 steps).
- * Needs SKEIN_STD (the skein-std package with its vendor/) and the onnxruntime backend on CUDA.
+ * Needs SKEIN_STD (the skein-std package with its vendor/) and the ggml plugin.
  */
 require (getenv('SKEIN_STD') ?: __DIR__ . '/../bindings/php/skein-std') . '/vendor/autoload.php';
 
@@ -19,7 +20,7 @@ $k = (int)$k;
 $t0 = microtime(true);
 $model = Skein\models\load($dir, Buffers\DType::Float16);
 $tok = Skein\tokenizers\load($dir);
-$opts = ['backend' => 'onnxruntime', 'providers' => ['cuda', 'cpu'], 'cuda_graph' => true] + ($k > 0 ? ['mtp' => $k] : ['sampleK' => 8]);
+$opts = ['backend' => 'ggml', 'device' => getenv('SKEIN_DEVICE') ?: 'ggml-cuda:0'] + ($k > 0 ? ['mtp' => $k] : ['sampleK' => 8]);
 $gen = new Skein\models\Generator($model, $maxLen, $extra + $opts);
 $out = []; $times = [];
 foreach ($gen->generate($tok->encode($base['prompt']), $n) as $id) { $out[] = $id; $times[] = microtime(true); }
