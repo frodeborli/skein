@@ -76,6 +76,10 @@ struct Bound {
 	~Bound();
 };
 
+/* control.cpp: the body of a while_loop, cond or custom_vjp node (NULL: none), and a program of it expanded for a backend, renumbered as the body */
+Bound *ctl_body(const sk_expr *x);
+void ctl_patch(Bound *b, const sk_expr *x);
+struct CtlPlan;
 /* scan.cpp */
 Bound *scan_body(sk_context *ctx, const sk_expr *x);   /* the program of one iteration (NULL after fail()) */
 void scan_patch(Bound *b, const sk_expr *x);   /* a program of x's body (expanded for a backend): its inputs numbered as the body's, its outputs every value */
@@ -178,6 +182,9 @@ struct sk_graph {
 	bool batch_member = false;                 /* a graph that runs coalesced calls (it is not batched again) */
 	std::shared_ptr<sk::GraphConfig> config = std::make_shared<sk::GraphConfig>();   /* sk_graph_config(): shared with the graphs it runs internally */
 	int stage = -1;                            /* a pipeline stage's graph: its index (its configured stage settings are its policy's: graph_options()) */
+	int ctl = -1;                              /* control.cpp: whether it holds a while_loop or cond (-1: not known yet) */
+	std::atomic<int> ctl_host{0};              /* 0: not known yet; 1: its backend does not claim them, it runs in parts (ctl_run); 2: claimed */
+	std::map<std::vector<uint32_t>, std::shared_ptr<sk::CtlPlan>> ctl_plans;   /* per set of outputs: its parts */
 	void views();
 };
 
@@ -199,6 +206,11 @@ void batch_counts(sk_graph *g, uint64_t *runs, uint64_t *calls, uint64_t *passes
 sk_graph *graph_with_outputs(const sk_graph *g, std::vector<std::string> names, std::vector<sk_expr *> outs);
 sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, RunPrep &rp);
 sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorVersioned **outs, bool *wrote);   /* dst/outs per program output; *wrote: the backend wrote into dst */
+/* control.cpp: a graph with a while_loop or cond that its backend does not claim, run in parts (synchronously) */
+bool graph_has_ctl(sk_graph *g);
+sk_status ctl_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, const sk_run_options *opts, sk_job **out);
+/* run.cpp: a finished job's results that are views of an input: f(input) gives an owning tensor instead (NULL: keep the view) */
+void ctl_own_results(sk_job *j, const std::function<DLManagedTensorVersioned *(const DLManagedTensorVersioned *)> &f);
 sk_status copy_any(sk_context *ctx, DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src, const char *what);
 DLManagedTensorVersioned *shared_view(DLManagedTensorVersioned *t, int uses, std::vector<DLManagedTensorVersioned *> &views);
 

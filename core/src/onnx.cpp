@@ -70,6 +70,7 @@ struct Attr {
 	std::vector<double> floats;
 	std::vector<int64_t> ints;
 	std::vector<std::string> strings;
+	std::string g;   /* A_GRAPH: the GraphProto (If's branches, Loop's body), parsed when the node is imported */
 };
 using Attrs = std::map<std::string, Attr>;
 
@@ -236,7 +237,7 @@ struct Parser {
 			case 3: if (!pbr_varint(&a, &v)) bad("an AttributeProto"); at.i = (int64_t)v; break;
 			case 4: if (!pbr_len(&a, &s)) bad("an AttributeProto"); break;
 			case 5: if (!pbr_len(&a, &tensor_b)) bad("an AttributeProto"); have_t = true; break;
-			case 6: if (!pbr_len(&a, &sub)) bad("an AttributeProto"); break;
+			case 6: if (!pbr_len(&a, &sub)) bad("an AttributeProto"); at.g = str(sub); break;
 			case 7: if (!floats(&a, wire, at.floats)) bad("an AttributeProto"); break;
 			case 8: if (!ints(&a, wire, at.ints)) bad("an AttributeProto"); break;
 			case 9: if (!pbr_len(&a, &sub)) bad("an AttributeProto"); at.strings.push_back(str(sub)); break;
@@ -738,7 +739,8 @@ struct Importer {
 	std::map<std::string, Val> vals;
 	std::map<std::string, FileMap *> maps;   /* the files constants are views of (one reference each, released at the end) */
 	bool fold = true, shared_kv = false;
-	int folded = 0;
+	int folded = 0, serial = 0;
+	std::string path, dir;   /* the model's file and directory (a subgraph's external tensors) */
 
 	explicit Importer(sk_context *ctx) : b(ctx) {}
 	~Importer() { for (auto &m : maps) map_release(m.second); }
@@ -872,20 +874,20 @@ struct Importer {
 
 	/* ---- the graph ---- */
 
-	std::vector<const NodeD *> sorted()
+	std::vector<const NodeD *> sorted(const std::vector<NodeD> &nodes)
 	{
 		std::unordered_map<std::string, size_t> producer;
-		std::vector<char> state(model.nodes.size(), 0);
+		std::vector<char> state(nodes.size(), 0);
 		std::vector<const NodeD *> out;
 
-		for (size_t i = 0; i < model.nodes.size(); i++) for (const std::string &o : model.nodes[i].outputs) if (!o.empty()) producer[o] = i;
-		for (size_t root = 0; root < model.nodes.size(); root++) {
+		for (size_t i = 0; i < nodes.size(); i++) for (const std::string &o : nodes[i].outputs) if (!o.empty()) producer[o] = i;
+		for (size_t root = 0; root < nodes.size(); root++) {
 			if (state[root]) continue;
 			std::vector<std::pair<size_t, size_t>> stack{ { root, 0 } };
 			state[root] = 1;
 			while (!stack.empty()) {
 				auto &top = stack.back();
-				const NodeD &n = model.nodes[top.first];
+				const NodeD &n = nodes[top.first];
 				if (top.second < n.inputs.size()) {
 					const std::string &in = n.inputs[top.second++];
 					if (in.empty()) continue;
@@ -918,7 +920,7 @@ struct Importer {
 			if (sk_input(b.ctx, i.name.c_str(), (sk_dtype)i.dtype, i.has_shape ? (int32_t)d.size() : -1, d.data(), &e) != SK_OK) raise_last();
 			vals[i.name] = Val(Ref(e));
 		}
-		for (const NodeD *n : sorted()) node(*n);
+		for (const NodeD *n : sorted(model.nodes)) node(*n);
 		std::vector<Ref> keep;
 		std::vector<sk_named_expr> outs;
 		for (const ValueInfoD &o : model.outputs) {
@@ -936,12 +938,90 @@ struct Importer {
 		for (const std::string &name : n.inputs) in.push_back(name.empty() ? Val() : value(name));
 		std::vector<Val> out;
 		bool mapped = false;
-		if (n.domain.empty() || n.domain == "ai.onnx") mapped = standard(n, in, out);
+		if ((n.domain.empty() || n.domain == "ai.onnx") && (n.op == "If" || n.op == "Loop")) {   /* cond and while_loop; what they cannot express stays an opaque node */
+			auto saved = vals;
+			try { mapped = control(n, in, out); }
+			catch (const Fail &) { vals = saved; mapped = false; clear_error(); }
+		} else if (n.domain.empty() || n.domain == "ai.onnx") mapped = standard(n, in, out);
 		else if (n.domain == "com.microsoft") mapped = microsoft(n, in, out);
 		if (!mapped) out = opaque(n, in);
 		for (size_t k = 0; k < n.outputs.size(); k++) {
 			if (!n.outputs[k].empty() && k < out.size() && !out[k].none()) vals[n.outputs[k]] = maybe_fold(out[k], in);
 		}
+	}
+
+	/* a subgraph (If's branch, Loop's body): its nodes over the enclosing scope's values and its inputs (formal); its outputs */
+	std::vector<Ref> subgraph(const Attr *g, const std::vector<Val> &formal, const char *what)
+	{
+		if (!g || g->type != A_GRAPH) raise(SK_E_BACKEND, "%s without its graph", what);
+		ModelD sub;
+		Parser p;
+		p.path = path; p.dir = dir;
+		pbr r = { (const uint8_t *)g->g.data(), (const uint8_t *)g->g.data() + g->g.size(), false };
+		p.graph(r, sub);
+		if (sub.inputs.size() != formal.size()) raise(SK_E_BACKEND, "%s has %zu inputs, %zu expected", what, sub.inputs.size(), formal.size());
+		for (auto &e : sub.inits) vals[e.first] = constant(e.second);
+		for (size_t k = 0; k < formal.size(); k++) vals[sub.inputs[k].name] = formal[k];
+		for (auto &kv : sub.vinfo) model.vinfo.insert(kv);
+		for (const ValueInfoD &o : sub.outputs) model.vinfo.insert({ o.name, o });
+		for (const NodeD *n : sorted(sub.nodes)) node(*n);
+		std::vector<Ref> outs;
+		for (const ValueInfoD &o : sub.outputs) outs.push_back(tensor(value(o.name)));
+		return outs;
+	}
+
+	/* If as cond, Loop (without scan outputs) as while_loop; false: not one of them */
+	bool control(const NodeD &n, const std::vector<Val> &in, std::vector<Val> &out)
+	{
+		auto pred_of = [&](const Ref &c) { return b.reshape(dtype(c) == SK_BOOL ? c : b.cast(c, SK_BOOL), {}); };
+		std::vector<sk_expr *> res;
+		if (n.op == "If") {
+			auto saved = vals;
+			std::vector<Ref> t = subgraph(attr(n.attrs, "then_branch"), {}, "If's then_branch");
+			vals = saved;
+			std::vector<Ref> f = subgraph(attr(n.attrs, "else_branch"), {}, "If's else_branch");
+			vals = saved;
+			if (t.size() != f.size() || t.empty()) raise(SK_E_BACKEND, "If: the branches give %zu and %zu values", t.size(), f.size());
+			std::vector<sk_expr *> tp, fp;
+			for (size_t k = 0; k < t.size(); k++) { tp.push_back(t[k].p); fp.push_back(f[k].p); }
+			Ref pr = pred_of(T(in, 0));
+			res.assign(t.size(), nullptr);
+			if (sk_cond(b.ctx, pr.p, tp.data(), fp.data(), t.size(), nullptr, 0, nullptr, res.data()) != SK_OK) raise_last();
+		} else {
+			size_t nv = in.size() >= 2 ? in.size() - 2 : 0;
+			Ref m = in.size() > 0 && !in[0].none() ? T(in, 0) : Ref(), c0 = in.size() > 1 && !in[1].none() ? pred_of(T(in, 1)) : b.full({}, true, SK_BOOL);
+			int64_t mt = -1;
+			if (m && is_tensor(m)) { Opd v = tensor_scalar(m); mt = v.kind == 2 ? v.i : -1; if (mt < 0) mt = -1; }
+			std::vector<Ref> init{ b.full({}, 0, SK_INT64), c0 }, params;
+			for (size_t k = 0; k < nv; k++) init.push_back(T(in, 2 + k));
+			std::vector<Val> formal;
+			for (size_t k = 0; k < init.size(); k++) {
+				Info inf(init[k]);
+				std::vector<sk_dim> d((size_t)std::max(inf.i.ndim, 0));
+				for (size_t a = 0; a < d.size(); a++) { memset(&d[a], 0, sizeof d[a]); d[a].value = inf.i.dims[a].value; }
+				std::string name = "loop." + std::to_string(serial++) + "." + std::to_string(k);
+				sk_expr *e = nullptr;
+				if (sk_input(b.ctx, name.c_str(), (sk_dtype)inf.i.dtype, inf.i.ndim, d.data(), &e) != SK_OK) raise_last();
+				params.push_back(Ref(e));
+				formal.push_back(Val(params.back()));
+			}
+			auto saved = vals;
+			std::vector<Ref> o = subgraph(attr(n.attrs, "body"), formal, "Loop's body");
+			vals = saved;
+			if (o.size() != 1 + nv) raise(SK_E_BACKEND, "Loop with scan outputs (its results grow with the iterations)");
+			std::vector<Ref> next{ b.add(params[0], 1), pred_of(o[0]) };
+			for (size_t k = 0; k < nv; k++) next.push_back(o[1 + k]);
+			Ref pr = m && mt < 0 ? b.where(params[1], b.less(params[0], b.cast(b.reshape(m, {}), SK_INT64)), params[1]) : params[1];
+			std::vector<sk_expr *> np, pp, ip;
+			for (size_t k = 0; k < next.size(); k++) { np.push_back(next[k].p); pp.push_back(params[k].p); ip.push_back(init[k].p); }
+			res.assign(next.size(), nullptr);
+			if (sk_while_loop(b.ctx, pr.p, np.data(), pp.data(), np.size(), ip.data(), mt, res.data()) != SK_OK) raise_last();
+			sk_expr_release(res[0]); sk_expr_release(res[1]);   /* (the counter and the condition) */
+			res.erase(res.begin(), res.begin() + 2);
+		}
+		out.clear();
+		for (sk_expr *e : res) out.push_back(Val(Ref(e)));
+		return true;
 	}
 
 	/* a node whose operands are all constants is computed now, once (weights that are transposed or reshaped in the model are not redone at every run) */
@@ -2137,6 +2217,7 @@ SK_API sk_status sk_onnx_load(sk_context *ctx, const char *path, const sk_backen
 		p.dir = real.find('/') == std::string::npos ? "." : real.substr(0, real.rfind('/'));
 		if (p.dir.empty()) p.dir = "/";
 		if (!p.model(imp.model)) raise(SK_E_IO, "'%s' is not an ONNX model (no graph found)", path);
+		imp.path = p.path; imp.dir = p.dir;
 		sk_graph *g = imp.run(nullptr);
 		if (spec && spec->backend) {
 			std::vector<const char *> ov;

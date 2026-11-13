@@ -1161,6 +1161,19 @@ static sk_status pipe_start(sk_graph *g, const sk_binding *inputs, size_t ninput
 	return SK_OK;
 }
 
+void ctl_own_results(sk_job *j, const std::function<DLManagedTensorVersioned *(const DLManagedTensorVersioned *)> &f)
+{
+	if (!j->finished || !j->rp.b) return;
+	for (size_t i = 0; i < j->results.size() && i < j->rp.b->amap.size(); i++) {
+		const Alias &al = j->rp.b->amap[i];
+		if (al.kind != ALIAS_INPUT || !j->results[i]) continue;
+		DLManagedTensorVersioned *v = f(j->rp.ins[(size_t)al.idx]);
+		if (!v) continue;
+		if (j->results[i]->deleter) j->results[i]->deleter(j->results[i]);
+		j->results[i] = v;
+	}
+}
+
 }
 
 /* ---- the C API ---- */
@@ -1190,6 +1203,21 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	if (opts && opts->async_min_ns >= 0) min_ns = opts->async_min_ns;
 	std::vector<DLManagedTensorVersioned *> into;
 	if (opts && opts->ninto) into.assign(opts->into, opts->into + opts->ninto);
+	if (graph_has_ctl(g)) {   /* a while_loop or cond: compiled where the backend claims it, else the graph runs in parts (control.cpp) */
+		if (g->ctl_host.load() == 0) {
+			RunPrep rp;
+			tl_ctl_unclaimed = false;
+			st = prepare(g, inputs, ninputs, req, rp);
+			if (st == SK_OK) g->ctl_host = 2;
+			else if (tl_ctl_unclaimed) g->ctl_host = 1;
+			else return st;
+		}
+		if (g->ctl_host.load() == 1) {
+			sk_run_options o = opts ? *opts : sk_run_options{ sizeof(sk_run_options), nullptr, 0, nullptr, 0, -1 };
+			o.outputs = nullptr; o.noutputs = 0;
+			return ctl_run(g, inputs, ninputs, req, &o, out);
+		}
+	}
 	if (!tl_bat && !tl_call) {   /* a call of the caller's: through the graph's pipeline when its rows are batched */
 		int64_t mr = 0, mt = 0;
 		bool off = false;

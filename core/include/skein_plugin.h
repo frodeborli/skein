@@ -83,6 +83,9 @@ typedef enum sk_program_op {
 	SKOP_PHILOX,                          /* random bits: Philox4x32-10 of a seed and a counter offset (UInt32 [shape]); one meaning on every backend */
 	SKOP_SET_ROWS,                        /* pool [S, ...] with rows idx[b] replaced by rows[b] (slot pools: per-sequence state, written per row) */
 	SKOP_SCAN,                            /* a loop over the leading axis of stacked tensors (sk_scan): step.body is the program of one iteration (below) */
+	SKOP_WHILE_LOOP,                      /* a loop while a predicate holds (sk_while_loop): step.body computes the predicate and the next carries (below) */
+	SKOP_COND,                            /* one of two branches (sk_cond): step.body computes both branches' results (below); only the chosen one runs */
+	SKOP_CUSTOM_VJP,                      /* a function with a gradient of its own (sk_custom_vjp): its decomposition is the function itself */
 	SKOP_COUNT
 } sk_program_op;
 #define SKOP_FIRST_NAMED SKOP_RMS_NORM
@@ -115,7 +118,19 @@ typedef struct sk_step {
 	 * body->scalar_values[step.index]; its PARAM steps are tensors the decompositions made (small constants): body->params[step.index]. The named operations in it are those the backend claims (libskein decomposes the others).
 	 * Attributes: length, reverse (iterations length-1 .. 0; row i of a stacked result is iteration i's either way), ncarry, nxs. Operands:
 	 * the initial carries, the stacked tensors ([length, ...]), the loop-invariant values. Results (RESULT steps): the final carries, then
-	 * the stacked values ([length, ...]). */
+	 * the stacked values ([length, ...]).
+	 * WHILE_LOOP: the body's INPUT steps are the carries (index < ncarry), then the loop-invariant operands; outputs[0] is the predicate (a 0-d
+	 * Bool) of the carries as they come in, outputs[1 .. ncarry] the next carries. The loop: while the predicate holds (and, with max_trips > 0,
+	 * fewer than max_trips iterations have run), carries = the next carries. Attributes: ncarry, max_trips (-1: unbounded), counter: the carry
+	 * that counts the iterations (Int64, from 0; -1: none, else the bound is that carry < max_trips). The carries after the counter are stacks
+	 * that a gradient reads (set_rows of the carries at the counter): a backend may leave out of the loop every carry that no RESULT step reads
+	 * but the caller's (those before the counter) and the counter. A backend translates the predicate and the next carries as two regions of one
+	 * program (stablehlo.while's cond and body). Operands: the initial carries, the loop-invariant values. Results: the final carries.
+	 * COND: operands: the predicate (a 0-d Bool), then the branches' operands; the body's INPUT steps are those operands (index 0 the first
+	 * after the predicate); outputs[0 .. nout) are the true branch's results, outputs[nout .. 2 nout) the false branch's (attribute nout).
+	 * Only the chosen branch may run (stablehlo.if). Results: the chosen branch's.
+	 * A backend that does not claim WHILE_LOOP or COND never gets them: libskein runs the program in parts and drives the loop (or picks the
+	 * branch) itself between the parts. */
 	const struct sk_program *body;
 } sk_step;
 

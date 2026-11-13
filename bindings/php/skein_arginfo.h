@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 75b404a905f8b391ade28a978886b5566bed24b5 */
+ * Stub hash: 86d9913f1208faa7a6b39a9ba4875115d75b03fc */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
@@ -288,6 +288,30 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_scan_loop, 0, 6, IS_ARRAY,
 	ZEND_ARG_TYPE_INFO(0, length, IS_LONG, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, reverse, _IS_BOOL, 0, "false")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, checkpoint, _IS_BOOL, 0, "false")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_while_loop_op, 0, 4, IS_ARRAY, 0)
+	ZEND_ARG_OBJ_INFO(0, cond, Skein\\Expression, 0)
+	ZEND_ARG_TYPE_INFO(0, next, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, carryParams, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, init, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, maxTrips, IS_LONG, 0, "-1")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_cond_op, 0, 3, IS_ARRAY, 0)
+	ZEND_ARG_OBJ_INFO(0, pred, Skein\\Expression, 0)
+	ZEND_ARG_TYPE_INFO(0, trueOutputs, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, falseOutputs, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, params, IS_ARRAY, 0, "[]")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, operands, IS_ARRAY, 0, "[]")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_custom_vjp_op, 0, 5, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, outputs, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, params, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, cotangents, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, grads, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, operands, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_philox, 0, 3, Skein\\Expression, 0)
@@ -619,6 +643,9 @@ ZEND_FUNCTION(Skein_set_rows);
 ZEND_FUNCTION(Skein_gated_delta_rule);
 ZEND_FUNCTION(Skein_shard);
 ZEND_FUNCTION(Skein_scan_loop);
+ZEND_FUNCTION(Skein_while_loop_op);
+ZEND_FUNCTION(Skein_cond_op);
+ZEND_FUNCTION(Skein_custom_vjp_op);
 ZEND_FUNCTION(Skein_philox);
 ZEND_FUNCTION(Skein_tap);
 ZEND_FUNCTION(Skein_eager);
@@ -742,6 +769,9 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "gated_delta_rule"), zif_Skein_gated_delta_rule, arginfo_Skein_gated_delta_rule, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "shard"), zif_Skein_shard, arginfo_Skein_shard, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "scan_loop"), zif_Skein_scan_loop, arginfo_Skein_scan_loop, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "while_loop_op"), zif_Skein_while_loop_op, arginfo_Skein_while_loop_op, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "cond_op"), zif_Skein_cond_op, arginfo_Skein_cond_op, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "custom_vjp_op"), zif_Skein_custom_vjp_op, arginfo_Skein_custom_vjp_op, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "philox"), zif_Skein_philox, arginfo_Skein_philox, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "tap"), zif_Skein_tap, arginfo_Skein_tap, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "eager"), zif_Skein_eager, arginfo_Skein_eager, 0, NULL, NULL)

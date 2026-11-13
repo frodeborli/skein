@@ -139,6 +139,7 @@ Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim
 				if (s.decomposable) b->has_named = true;
 				prog->exts.push_back(x->ext);
 				if (x->op == SKOP_SCAN) { Bound *bb = scan_body(x->ctx, x); s.body = bb ? &bb->prog->p : nullptr; }
+				if (x->op == SKOP_WHILE_LOOP || x->op == SKOP_COND) { Bound *bb = ctl_body(x); s.body = bb ? &bb->prog->p : nullptr; }
 				extkeys.append(x->ext->key);
 				extkeys.push_back(0);
 				x->ext->attrs.key(extkeys);
@@ -865,7 +866,10 @@ static Bound *decomposed_chain(sk_context *ctx, Bound *b)
 
 	for (int round = 0; round < 16; round++) {
 		std::set<const sk_expr *> nodes;
-		for (uint32_t i = 0; i < cur->prog->steps.size(); i++) if (cur->prog->steps[i].decomposable) nodes.insert(cur->prog->step_expr[i]);
+		for (uint32_t i = 0; i < cur->prog->steps.size(); i++) {
+			const sk_step &s = cur->prog->steps[i];
+			if (s.decomposable && s.op != SKOP_WHILE_LOOP && s.op != SKOP_COND) nodes.insert(cur->prog->step_expr[i]);   /* (loops and branches stay: ctl_bodies_decomposed()) */
+		}
 		if (nodes.empty()) return cur;
 		std::unique_ptr<Bound> &slot = cur->expanded["*"];
 		if (!slot && !(slot.reset(bound_expand(ctx, cur, nodes)), slot)) return nullptr;
@@ -875,13 +879,31 @@ static Bound *decomposed_chain(sk_context *ctx, Bound *b)
 	return nullptr;
 }
 
+/* the bodies of b's while_loop and cond steps (and of those inside them) with their named operations decomposed as well (owned by the bodies) */
+static bool ctl_bodies_decomposed(sk_context *ctx, Bound *b)
+{
+	for (uint32_t i = 0; i < b->prog->steps.size(); i++) {
+		sk_step &s = b->prog->steps[i];
+		if (s.kind != SK_STEP_OP || (s.op != SKOP_WHILE_LOOP && s.op != SKOP_COND) || i >= b->prog->step_expr.size()) continue;
+		const sk_expr *x = b->prog->step_expr[i];
+		Bound *eb = ctl_body(x) ? decomposed_chain(ctx, ctl_body(x)) : nullptr;
+		if (!eb) return false;
+		ctl_patch(eb, x);
+		if (!ctl_bodies_decomposed(ctx, eb)) return false;
+		s.body = &eb->prog->p;
+	}
+	return true;
+}
+
 /* a copy that its caller owns: graph_program_primitives() */
 Bound *bound_decomposed(sk_context *ctx, Bound *b)
 {
 	Bound *d = decomposed_chain(ctx, b);
 	if (!d) return nullptr;
 	std::vector<sk_dim_range> r = d->prog->ranges;
-	return bound_build(d->roots, r);
+	Bound *nb = bound_build(d->roots, r);
+	if (nb && !ctl_bodies_decomposed(ctx, nb)) { delete nb; return nullptr; }
+	return nb;
 }
 
 bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t *ops, uint64_t *bytes, uint64_t *peak)
@@ -1028,11 +1050,11 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 	/* a claimed scan: its body as this backend runs it (its named operations decomposed where the backend does not claim them) */
 	for (uint32_t i = 0; i < cur->prog->steps.size(); i++) {
 		sk_step &s = cur->prog->steps[i];
-		if (s.kind != SK_STEP_OP || s.op != SKOP_SCAN || i >= cur->prog->step_expr.size()) continue;
+		if (s.kind != SK_STEP_OP || (s.op != SKOP_SCAN && s.op != SKOP_WHILE_LOOP && s.op != SKOP_COND) || i >= cur->prog->step_expr.size()) continue;
 		const sk_expr *x = cur->prog->step_expr[i];
-		Bound *body = scan_body(ctx, x), *eb = body ? for_backend(ctx, body, be, require, pol) : nullptr;
+		Bound *body = s.op == SKOP_SCAN ? scan_body(ctx, x) : ctl_body(x), *eb = body ? for_backend(ctx, body, be, require, pol) : nullptr;
 		if (!eb) return nullptr;
-		scan_patch(eb, x);
+		if (s.op == SKOP_SCAN) scan_patch(eb, x); else ctl_patch(eb, x);
 		s.body = &eb->prog->p;
 	}
 	rp.apply(cur->prog->p);

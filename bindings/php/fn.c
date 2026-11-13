@@ -1154,6 +1154,98 @@ ZEND_FUNCTION(Skein_scan_loop)
 	if (!ok) RETURN_THROWS();
 }
 
+/* a list of expressions as an array of Skein\Expression objects (taking the references) */
+static void expr_list_return(zval *return_value, sk_expr **out, uint32_t n)
+{
+	array_init_size(return_value, n);
+	for (uint32_t k = 0; k < n; k++) { zval e; ZVAL_OBJ(&e, ps_expr_object(out[k])); sk_expr_release(out[k]); zend_hash_next_index_insert(Z_ARRVAL_P(return_value), &e); }
+}
+
+static void expr_list_free(sk_expr **l, uint32_t n)
+{
+	if (!l) return;
+	for (uint32_t k = 0; k < n; k++) if (l[k]) sk_expr_release(l[k]);
+	efree(l);
+}
+
+ZEND_FUNCTION(Skein_while_loop_op)
+{
+	zval *zc;
+	HashTable *hn, *hp, *hi;
+	zend_long max_trips = -1;
+	sk_expr **n = NULL, **p = NULL, **in = NULL, **out = NULL;
+	uint32_t nn = 0, np = 0, ni = 0;
+	ps_operand oc = { 0 };
+
+	ZEND_PARSE_PARAMETERS_START(4, 5) Z_PARAM_ZVAL(zc) Z_PARAM_ARRAY_HT(hn) Z_PARAM_ARRAY_HT(hp) Z_PARAM_ARRAY_HT(hi) Z_PARAM_OPTIONAL Z_PARAM_LONG(max_trips) ZEND_PARSE_PARAMETERS_END();
+	bool ok = ps_operand_from_zval(zc, 1, &oc) && scan_list(hn, 2, &n, &nn) && scan_list(hp, 3, &p, &np) && scan_list(hi, 4, &in, &ni);
+	if (ok && (nn != np || ni != np)) { zend_value_error("Skein\\while_loop_op(): %u carries, %u next values and %u initial values", np, nn, ni); ok = false; }
+	if (ok) {
+		out = ecalloc(np ? np : 1, sizeof *out);
+		if (sk_while_loop(ps_ctx(), oc.e, n, p, np, in, max_trips, out) != SK_OK) { ps_throw(); ok = false; }
+	}
+	if (ok) expr_list_return(return_value, out, np);
+	expr_list_free(n, nn); expr_list_free(p, np); expr_list_free(in, ni);
+	if (out) efree(out);
+	ps_operand_release(&oc);
+	if (!ok) RETURN_THROWS();
+}
+
+ZEND_FUNCTION(Skein_cond_op)
+{
+	zval *zp;
+	HashTable *ht, *hf, *hp = NULL, *ho = NULL;
+	sk_expr **t = NULL, **f = NULL, **p = NULL, **o = NULL, **out = NULL;
+	uint32_t nt = 0, nf = 0, np = 0, no = 0;
+	ps_operand op = { 0 };
+
+	ZEND_PARSE_PARAMETERS_START(3, 5) Z_PARAM_ZVAL(zp) Z_PARAM_ARRAY_HT(ht) Z_PARAM_ARRAY_HT(hf) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(hp) Z_PARAM_ARRAY_HT(ho) ZEND_PARSE_PARAMETERS_END();
+	bool ok = ps_operand_from_zval(zp, 1, &op) && scan_list(ht, 2, &t, &nt) && scan_list(hf, 3, &f, &nf);
+	if (ok && hp) ok = scan_list(hp, 4, &p, &np);
+	if (ok && ho) ok = scan_list(ho, 5, &o, &no);
+	if (ok && (nt != nf || np != no)) { zend_value_error("Skein\\cond_op(): %u and %u results, %u parameters and %u operands", nt, nf, np, no); ok = false; }
+	if (ok) {
+		out = ecalloc(nt ? nt : 1, sizeof *out);
+		if (sk_cond(ps_ctx(), op.e, t, f, nt, p, np, o, out) != SK_OK) { ps_throw(); ok = false; }
+	}
+	if (ok) expr_list_return(return_value, out, nt);
+	expr_list_free(t, nt); expr_list_free(f, nf); expr_list_free(p, np); expr_list_free(o, no);
+	if (out) efree(out);
+	ps_operand_release(&op);
+	if (!ok) RETURN_THROWS();
+}
+
+ZEND_FUNCTION(Skein_custom_vjp_op)
+{
+	HashTable *ho, *hp, *hc, *hg, *hv;
+	sk_expr **o = NULL, **p = NULL, **c = NULL, **g = NULL, **v = NULL, **out = NULL;
+	uint32_t no = 0, np = 0, nc = 0, ng = 0, nv = 0;
+
+	ZEND_PARSE_PARAMETERS_START(5, 5) Z_PARAM_ARRAY_HT(ho) Z_PARAM_ARRAY_HT(hp) Z_PARAM_ARRAY_HT(hc) Z_PARAM_ARRAY_HT(hg) Z_PARAM_ARRAY_HT(hv) ZEND_PARSE_PARAMETERS_END();
+	bool ok = scan_list(ho, 1, &o, &no) && scan_list(hp, 2, &p, &np) && scan_list(hc, 3, &c, &nc) && scan_list(hv, 5, &v, &nv);
+	if (ok) {   /* the gradients: expressions or null */
+		zval *z;
+		uint32_t k = 0;
+		ng = zend_hash_num_elements(hg);
+		g = ecalloc(ng ? ng : 1, sizeof *g);
+		ZEND_HASH_FOREACH_VAL(hg, z) {
+			ps_operand q;
+			if (Z_TYPE_P(z) == IS_NULL) { k++; continue; }
+			if (!ps_operand_from_zval(z, 4, &q) || !q.e) { if (!EG(exception)) zend_argument_type_error(4, "must hold Skein\\Expression values or null"); ok = false; break; }
+			g[k++] = q.e;
+		} ZEND_HASH_FOREACH_END();
+	}
+	if (ok && (nc != no || ng != np || nv != np)) { zend_value_error("Skein\\custom_vjp_op(): %u outputs and %u cotangents, %u parameters, %u gradients and %u operands", no, nc, np, ng, nv); ok = false; }
+	if (ok) {
+		out = ecalloc(no ? no : 1, sizeof *out);
+		if (sk_custom_vjp(ps_ctx(), o, no, p, np, c, g, v, out) != SK_OK) { ps_throw(); ok = false; }
+	}
+	if (ok) expr_list_return(return_value, out, no);
+	expr_list_free(o, no); expr_list_free(p, np); expr_list_free(c, nc); expr_list_free(g, ng); expr_list_free(v, nv);
+	if (out) efree(out);
+	if (!ok) RETURN_THROWS();
+}
+
 ZEND_FUNCTION(Skein_philox)
 {
 	zval *zs[2];

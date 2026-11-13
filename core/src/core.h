@@ -80,8 +80,10 @@ typedef sk_status (*sk_decompose_fn)(void *user_data, sk_context *ctx, const sk_
                                      const sk_attr *attrs, size_t nattrs, sk_expr **outputs, size_t noutputs);
 
 struct ScanDef;   /* scan.cpp */
+struct CtlDef;    /* control.cpp */
 struct Ext {
 	std::shared_ptr<ScanDef> scan;   /* a scan node: its body */
+	std::shared_ptr<CtlDef> ctl;     /* while_loop, cond, custom_vjp: the body */
 	std::string name, key;
 	AttrList attrs;
 	std::vector<Type> outputs;
@@ -172,6 +174,16 @@ struct ScanView { std::vector<sk_expr *> params, roots; uint32_t nc, nx, nf, ny,
 bool scan_view(const sk_expr *x, ScanView &v);
 /* the gradients of a scan's operands (share, per operand; need: which ones are wanted) given those of its results (gk) */
 bool scan_vjp(sk_context *ctx, sk_expr *x, const std::vector<sk_expr *> &gk, const std::vector<bool> &need, std::vector<sk_expr *> &share);
+/* ---- while_loop, cond, custom_vjp (control.cpp) ---- */
+inline bool is_ctl(int op) { return op == SKOP_WHILE_LOOP || op == SKOP_COND || op == SKOP_CUSTOM_VJP; }
+bool ctl_retype(const sk_expr *like, sk_expr *const *ops, uint32_t n, std::vector<Type> &outs);
+/* the body of a control flow node (serial.cpp, the ONNX writer): params (n0 explicit: a while_loop's carries, the counter and the stacks included;
+ * then nf hoisted values = the operands after the explicit ones), roots (as CtlDef has them) */
+struct CtlView { int kind = 0; std::vector<sk_expr *> params, roots; uint32_t n0 = 0, nf = 0, nout = 0; int64_t max_trips = -1; int32_t counter = -1; };
+bool ctl_view(const sk_expr *x, CtlView &v);
+bool ctl_decompose(sk_context *ctx, const sk_expr *x, const std::vector<sk_expr *> &ops, std::vector<sk_expr *> &outs);   /* custom_vjp's; the others fail (tl_ctl_unclaimed) */
+bool ctl_vjp(sk_context *ctx, sk_expr *x, const std::vector<sk_expr *> &gk, const std::vector<bool> &need, std::vector<sk_expr *> &share);
+extern thread_local bool tl_ctl_unclaimed;   /* set when a while_loop or cond was to be decomposed (its backend does not claim it) */
 /* grad.cpp: the gradients of several values with respect to wrt (new references; NULL where none reaches) */
 bool grad_seeds(sk_context *ctx, const std::vector<std::pair<sk_expr *, sk_expr *>> &seeds, const std::vector<sk_expr *> &wrt, std::vector<sk_expr *> &out);
 sk_status apply_named(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, const sk_attr *attrs, size_t nattrs, sk_expr **out, size_t nout);

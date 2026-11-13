@@ -60,5 +60,5 @@ foreach ($devices as $dev) {
 }
 echo "done\n";
 --EXPECT--
-ggml-cpu:0: 138 models, all agree
+ggml-cpu:0: 142 models, all agree
 done

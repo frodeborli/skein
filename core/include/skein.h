@@ -441,6 +441,26 @@ SK_API const char *sk_op_gradient(sk_context *ctx, sk_op_id op);
  * iteration (those that depend on the carries; the rest are computed again from the rows). */
 SK_API sk_status sk_scan(sk_context *ctx, sk_expr *const *body_outputs, size_t nbody_outputs, sk_expr *const *carry_params, size_t ncarry,
 	sk_expr *const *x_params, size_t nxs, sk_expr *const *init, sk_expr *const *xs, int64_t length, uint32_t flags, sk_expr **out);
+/* A loop while a predicate holds (JAX's lax.while_loop): cond_output is a 0-d Bool of the carries, body_outputs the next carries (the types of
+ * carry_params), both expressions of the Inputs carry_params (ncarry) and of values from outside (inputs, tensors, what is computed from them:
+ * they become operands of the loop). init: the first carries. out: the final carries. max_trips > 0: the loop also stops after that many
+ * iterations, and grad() of it is a while_loop that runs the iterations backwards: the loop keeps its carries per iteration (max_trips x their size;
+ * only when the gradient is computed) and the backward loop computes the body again from them. 0: no iteration (out = init). -1: unbounded; grad()
+ * of it is an error. A backend that claims it compiles it (pjrt: stablehlo.while); elsewhere libskein runs the graph in parts and drives the loop,
+ * reading the predicate between the parts (one small read per iteration). */
+SK_API sk_status sk_while_loop(sk_context *ctx, sk_expr *cond_output, sk_expr *const *body_outputs, sk_expr *const *carry_params, size_t ncarry,
+	sk_expr *const *init, int64_t max_trips, sk_expr **out);
+/* One of two branches (JAX's lax.cond): pred a 0-d Bool; true_outputs and false_outputs (nout each, the same types) expressions of the Inputs
+ * params (nparams) and of values from outside; operands the values of params. Only the chosen branch runs. out: nout results. grad() of it is a
+ * cond of the branches' gradients. */
+SK_API sk_status sk_cond(sk_context *ctx, sk_expr *pred, sk_expr *const *true_outputs, sk_expr *const *false_outputs, size_t nout,
+	sk_expr *const *params, size_t nparams, sk_expr *const *operands, sk_expr **out);
+/* A function with a gradient of its own (JAX's custom_vjp): outputs (nout) are expressions of the Inputs params (nparams) and of values from
+ * outside; its value at operands is theirs. cotangents: nout Inputs standing for the gradients of the outputs (the outputs' types; Float32 for a
+ * result that is not floating point); grads: per parameter its gradient (NULL: none) as an expression of params, outputs and cotangents. grad()
+ * uses grads instead of differentiating outputs; values read from outside get no gradient through it. out: nout results. */
+SK_API sk_status sk_custom_vjp(sk_context *ctx, sk_expr *const *outputs, size_t nout, sk_expr *const *params, size_t nparams,
+	sk_expr *const *cotangents, sk_expr *const *grads, sk_expr *const *operands, sk_expr **out);
 #define SK_SCAN_REVERSE 1u
 #define SK_SCAN_CHECKPOINT 2u   /* the gradient contract of an operation, static text */
 SK_API sk_status sk_op_describe(sk_context *ctx, sk_op_id op, const sk_op_schema **out);   /* valid for the context's life */

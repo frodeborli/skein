@@ -1,0 +1,1 @@
+{"inputs": {"n": {"dtype": "int64", "shape": [], "data": [5]}, "s0": {"dtype": "float32", "shape": [2], "data": [-1.4417858123779297, 0.5989912152290344]}}, "outputs": {"r": {"dtype": "float32", "shape": [2], "data": [5.426438808441162, 20.923587799072266]}}, "opaque": false}

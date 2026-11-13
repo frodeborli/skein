@@ -55,6 +55,9 @@ const NOp &nop(int op)
 		{ "philox", 2, 2, 1, { { "shape", SK_ATTR_INTS, 0, true } } },
 		{ "set_rows", 3, 3, 1, {} },
 		{ "scan", 0, 1u << 20, 0, { { "length", SK_ATTR_INT, 0, true }, { "reverse", SK_ATTR_BOOL, 0, false }, { "ncarry", SK_ATTR_INT, 0, true }, { "nxs", SK_ATTR_INT, 0, true } } },   /* (made by sk_scan: results ext->outputs) */
+		{ "while_loop", 0, 1u << 20, 0, { { "ncarry", SK_ATTR_INT, 0, true }, { "max_trips", SK_ATTR_INT, -1, false }, { "counter", SK_ATTR_INT, -1, false } } },   /* (made by sk_while_loop) */
+		{ "cond", 1, 1u << 20, 0, { { "nout", SK_ATTR_INT, 0, true } } },   /* (made by sk_cond) */
+		{ "custom_vjp", 0, 1u << 20, 0, { { "nout", SK_ATTR_INT, 0, true } } },   /* (made by sk_custom_vjp) */
 	};
 	return t[op - SKOP_FIRST_NAMED];
 }
@@ -847,6 +850,13 @@ sk_expr *named_node(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, co
 		if (!scan_retype(like, ops, n, outs)) return nullptr;
 		ext->scan = like->ext->scan;
 		ext->key = like->ext->key;
+	} else if (is_ctl(op)) {   /* likewise: made by sk_while_loop(), sk_cond(), sk_custom_vjp() */
+		if (!like || like->op != op || !like->ext->ctl) { fail(SK_E_INVALID_ARGUMENT, "%s(): made from a body, not sk_apply()", nop(op).name); return nullptr; }
+		if (!ctl_retype(like, ops, n, outs)) return nullptr;
+		ext->ctl = like->ext->ctl;
+		ext->key = like->ext->key;
+		ext->attrs.v.clear();
+		for (const sk_attr &a : like->ext->attrs.v) ext->attrs.add(a);
 	} else if (!infer_named(op, ops, n, ext->attrs, outs)) return nullptr;
 	ext->outputs = outs;
 	ext->ctx = ctx;
@@ -880,6 +890,7 @@ sk_status apply_named(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, 
 bool decompose_named(sk_context *ctx, const sk_expr *x, const std::vector<sk_expr *> &ops, std::vector<sk_expr *> &outs)
 {
 	if (x->op == SKOP_SCAN) return scan_unroll(ctx, x, ops, outs);
+	if (is_ctl(x->op)) return ctl_decompose(ctx, x, ops, outs);
 	try {
 		Dec b(ctx);
 		std::vector<Ref> o;

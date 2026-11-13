@@ -32,7 +32,7 @@ ZEND_TSRMLS_CACHE_EXTERN()
 	X(TopkValues, "topk_values") X(TopkIndices, "topk_indices") \
 	X(RmsNorm, "rms_norm") X(LayerNorm, "layer_norm") X(Softmax, "softmax") X(Silu, "silu") X(Gelu, "gelu") X(Softplus, "softplus") X(Rope, "rope") X(RopeTables, "rope_tables") \
 	X(Attention, "attention") X(AttentionKv, "attention_kv") X(GatedDeltaRule, "gated_delta_rule") X(CausalConv1d, "causal_conv1d") X(MatmulNbits, "matmul_nbits") X(AttentionGrad, "attention_grad") X(RmsNormGrad, "rms_norm_grad") X(SoftmaxGrad, "softmax_grad") X(SiluGrad, "silu_grad") X(RopeGrad, "rope_grad") \
-	X(CrossEntropy, "cross_entropy") X(CrossEntropyGrad, "cross_entropy_grad") X(Adamw, "adamw") X(Shard, "shard") X(Philox, "philox") X(SetRows, "set_rows") X(Scan, "scan") \
+	X(CrossEntropy, "cross_entropy") X(CrossEntropyGrad, "cross_entropy_grad") X(Adamw, "adamw") X(Shard, "shard") X(Philox, "philox") X(SetRows, "set_rows") X(Scan, "scan") X(WhileLoop, "while_loop") X(Cond, "cond") X(CustomVjp, "custom_vjp") \
 	X(Tensor, "tensor")
 
 enum {

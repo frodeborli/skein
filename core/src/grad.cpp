@@ -95,6 +95,9 @@ const char *grad_contract(int op)
 		if (op == SKOP_SOFTMAX || op == SKOP_SILU) return "its _grad operation (a backward kernel, or the gradient of the decomposition)";
 		if (op == SKOP_ROPE) return "x: rope_grad (a backward kernel, or the gradient of the decomposition); the positions and the frequency factors: none";
 		if (op == SKOP_CROSS_ENTROPY) return "logits: cross_entropy_grad (a backward kernel, or the gradient of the decomposition); the targets: none";
+		if (op == SKOP_COND) return "a cond of the branches' gradients (the chosen branch computed again); the predicate: none";
+		if (op == SKOP_WHILE_LOOP) return "with max_trips: the reverse scan of the loop as a scan of max_trips iterations (the states kept per iteration); unbounded: an error";
+		if (op == SKOP_CUSTOM_VJP) return "the gradients given with it (sk_custom_vjp); values read from outside: none";
 		if (SKOP_IS_NAMED(op)) return op == SKOP_MATMUL_NBITS ? "x: through its decomposition; the 4-bit weight: none (frozen)" : "the gradient of its decomposition";
 		return "";
 	}
@@ -395,7 +398,16 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 					continue;
 				}
 			}
-			if (x->op == SKOP_SCAN) {   /* a reverse scan (scan.cpp) */
+			if (is_ctl(x->op)) {   /* cond, while_loop, custom_vjp (control.cpp) */
+				std::vector<sk_expr *> g(x->ext->outputs.size(), nullptr), sh;
+				std::vector<bool> nd(x->n, false);
+				for (size_t k = 0; k < gk.size() && k < g.size(); k++) g[k] = gk[k].p;
+				for (uint32_t k = 0; k < x->n; k++) nd[k] = reach.count(x->in[k]) && is_diff(x->in[k]->t.dtype);
+				clear_error();
+				if (!ctl_vjp(b.ctx, x, g, nd, sh)) raise_last();
+				share.assign(x->n, Ref());
+				for (uint32_t k = 0; k < x->n && k < sh.size(); k++) if (sh[k]) share[k] = Ref(sh[k]);
+			} else if (x->op == SKOP_SCAN) {   /* a reverse scan (scan.cpp) */
 				std::vector<sk_expr *> g(x->ext->outputs.size(), nullptr), sh;
 				std::vector<bool> nd(x->n, false);
 				for (size_t k = 0; k < gk.size() && k < g.size(); k++) g[k] = gk[k].p;
@@ -423,7 +435,7 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 		for (uint32_t k = 0; k < x->n && k < share.size(); k++) {
 			if (!share[k].p) continue;
 			bool dup = false;   /* (an operand given twice to a named operation: its gradient once, from the inner pass) */
-			if (SKOP_IS_NAMED(x->op) && x->op != SKOP_SCAN) for (uint32_t j = 0; j < k; j++) if (x->in[j] == x->in[k]) dup = true;
+			if (SKOP_IS_NAMED(x->op) && x->op != SKOP_SCAN && !is_ctl(x->op)) for (uint32_t j = 0; j < k; j++) if (x->in[j] == x->in[k]) dup = true;
 			if (!dup) acc(x->in[k], share[k]);
 		}
 		if (!asked.count(x)) grads.erase(x);

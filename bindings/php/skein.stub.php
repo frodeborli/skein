@@ -88,6 +88,9 @@ enum Op: string
     case Philox = 'philox';
     case SetRows = 'set_rows';
     case Scan = 'scan';
+    case WhileLoop = 'while_loop';
+    case Cond = 'cond';
+    case CustomVjp = 'custom_vjp';
     /** a captured tensor that is not a Buffers\Tensor: a block-quantised one (quantized()) */
     case Tensor = 'tensor';
 }
@@ -392,6 +395,27 @@ function shard(\Buffers\Tensor|Expression $x, array $axes): Expression {}
  * loop). skein-std's Skein\scan() builds the Inputs from a callable.
  */
 function scan_loop(array $outputs, array $carryParams, array $rowParams, array $init, array $xs, int $length, bool $reverse = false, bool $checkpoint = false): array {}
+/**
+ * A loop while a predicate holds (JAX's lax.while_loop) as one operation: $cond (a 0-d Bool) and $next (the next carries) are expressions of the
+ * Inputs $carryParams and of values from outside; $init: the first carries. Returns the final carries. $maxTrips > 0: it also stops after that many
+ * iterations, and grad() of it runs the iterations backwards (the loop keeps its carries per iteration, $maxTrips x their size, only for the
+ * gradient); -1: unbounded, no gradient. The pjrt backend compiles it (stablehlo.while); elsewhere libskein drives the loop, reading the predicate
+ * after each iteration. skein-std's Skein\while_loop() builds the Inputs from callables.
+ */
+function while_loop_op(Expression $cond, array $next, array $carryParams, array $init, int $maxTrips = -1): array {}
+/**
+ * One of two branches (JAX's lax.cond): $pred a 0-d Bool; $trueOutputs and $falseOutputs (as many, of the same types) expressions of the Inputs
+ * $params and of values from outside; $operands the values of $params. Only the chosen branch runs. Returns the chosen branch's values. grad() of
+ * it is a cond of the branches' gradients. skein-std's Skein\cond() builds the Inputs from callables.
+ */
+function cond_op(Expression $pred, array $trueOutputs, array $falseOutputs, array $params = [], array $operands = []): array {}
+/**
+ * A function with a gradient of its own (JAX's custom_vjp, torch.autograd.Function): $outputs are expressions of the Inputs $params (and of values
+ * from outside, which get no gradient through it); its value at $operands is theirs. $cotangents: one Input per output standing for its gradient;
+ * $grads: per parameter its gradient (null: none) as an expression of $params, $outputs and $cotangents. Returns the outputs at $operands; grad()
+ * uses $grads instead of differentiating $outputs. skein-std's Skein\custom_vjp() builds the Inputs from callables.
+ */
+function custom_vjp_op(array $outputs, array $params, array $cotangents, array $grads, array $operands): array {}
 /**
  * Random bits: Philox4x32-10 (Random123) of $seed and the counter $offset (ints or 0-d integer Tensors/Expressions: graph inputs, so a
  * training loop moves them without a new plan), UInt32 of $shape; element 4j+i is word i of block $offset+j. The same bits on every

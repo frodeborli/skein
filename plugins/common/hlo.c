@@ -2457,6 +2457,231 @@ static void scan_step(T *c, const sk_step *s, int slot)
 	efree(st);
 }
 
+/* the steps of a control flow body bp that the wanted outputs need (want: NULL all), translated into c's text as the inside of a region: INPUT
+ * step k takes in[k] (values of the enclosing scope, or the region's arguments); out[k]: output k's value. The body's constants and small
+ * tensors become constants of the region. */
+static void region(T *c, const sk_program *bp, const V *in, uint32_t nin, const bool *want, V *out)
+{
+	T b;
+	G gb, *outer = cur_g;
+	hlo_opts o2 = *c->o;
+	uint32_t ns = bp->nsteps ? bp->nsteps : 1;
+	int32_t *st = emalloc(ns * sizeof(int32_t));
+	uint32_t sp = 0;
+	uint8_t *need = ecalloc(ns, 1);
+
+	memset(&b, 0, sizeof b);
+	memset(&gb, 0, sizeof gb);
+	o2.checks = false; o2.alias_output = NULL; o2.consume = NULL; o2.out_storage = NULL; o2.nmesh = 0;
+	b.p = bp; b.o = &o2; b.err = c->err; b.errlen = c->errlen; b.uniq = c->uniq; b.nsym = c->nsym; b.libm64 = c->libm64;
+	b.val = ecalloc(ns, sizeof(V));
+	b.mut = ecalloc(ns, 1);
+	gb.c = &b;
+	gb.defined = ecalloc(ns, 1);
+	for (uint32_t k = 0; k < bp->noutputs; k++) if (!want || want[k]) { if (sp < ns) st[sp++] = bp->outputs[k]; }
+	while (sp) {   /* (the steps the wanted outputs read) */
+		int32_t i = st[--sp];
+		if (need[i]) continue;
+		need[i] = 1;
+		const sk_step *q = &bp->steps[i];
+		if (q->kind == SK_STEP_OP) for (uint32_t j = 0; j < q->noperands; j++) {
+			if (sp == ns) { ns *= 2; st = erealloc(st, ns * sizeof(int32_t)); }
+			st[sp++] = q->operands[j];
+		}
+	}
+	for (uint32_t i = 0; i < bp->nsteps; i++) if (need[i] && bp->steps[i].kind == SK_STEP_OP && bp->steps[i].op != SKOP_CONSTANT) gb.defined[i] = true;
+	cur_g = &gb;
+	for (uint32_t i = 0; i < bp->nsteps && !b.failed; i++) {
+		const sk_step *q = &bp->steps[i];
+		if (!need[i]) continue;
+		if (q->kind == SK_STEP_OP && q->op == SKOP_CONSTANT) {   /* a fixed value of the body */
+			const sk_scalar *sv = bp->scalar_values ? &bp->scalar_values[q->index] : NULL;
+			if (q->dtype < 0 || !sv) { fail(&b, "control flow: a constant of the body without a dtype or a value"); break; }
+			b.val[i] = konst(&b, q->dtype, sv->i, sv->d);
+		} else if (q->kind == SK_STEP_PARAM) {   /* a tensor a decomposition made: a constant of the body */
+			const DLManagedTensorVersioned *m = bp->params ? bp->params[q->index] : NULL;
+			size_t nb = hlo_dt_size(q->dtype);
+			for (int a = 0; a < q->ndim; a++) nb *= (size_t)q->dims[a];
+			if (!m || m->dl_tensor.device.device_type != kDLCPU || nb > (1u << 20) || q->dtype == SK_UINT4 || q->dtype == SK_INT4) { fail(&b, "control flow: a tensor in the body that is not a small host constant"); break; }
+			const DLTensor *t = &m->dl_tensor;
+			int64_t acc = 1;
+			bool contig = true;
+			for (int a = t->ndim - 1; a >= 0; a--) { if (t->strides && t->shape[a] > 1 && t->strides[a] != acc) contig = false; acc *= t->shape[a]; }
+			if (!contig) { fail(&b, "control flow: a strided tensor in the body"); break; }
+			const uint8_t *src = (const uint8_t *)t->data + t->byte_offset;
+			char *hex = emalloc(nb * 2 + 1);
+			for (size_t k = 0; k < nb; k++) snprintf(hex + 2 * k, 3, "%02X", src[k]);
+			V v = nv(&b, q->dtype, q->ndim, q->dims);
+			E(&b, "    %s = stablehlo.constant dense<\"0x%s\"> : %s\n", v.n, hex, TY(&v));
+			efree(hex);
+			b.val[i] = v;
+		} else if (q->kind == SK_STEP_INPUT) {
+			if (q->index < 0 || (uint32_t)q->index >= nin || !in[q->index].n[0]) { fail(&b, "control flow: the body reads a value it was not given"); break; }
+			b.val[i] = in[q->index];
+		}
+	}
+	for (uint32_t i = 0; i < bp->nsteps && !b.failed; i++) if (gb.defined[i]) step_op(&b, (int)i);
+	if (gb.narg && !b.failed) fail(&b, "control flow: the body reads a value it was not given");
+	for (uint32_t k = 0; k < bp->noutputs && !b.failed; k++) if (!want || want[k]) out[k] = getv(&b, bp->outputs[k]);
+	cur_g = outer;
+	c->uniq = b.uniq; c->nsym = b.nsym; c->libm64 = c->libm64 || b.libm64;
+	if (b.failed) c->failed = true;
+	else if (b.b.s) smart_str_appendl(&c->b, ZSTR_VAL(b.b.s), ZSTR_LEN(b.b.s));
+	smart_str_free(&b.b);
+	for (uint32_t i = 0; i < b.narena; i++) efree(b.arena[i]);
+	if (b.arena) efree(b.arena);
+	if (b.chk) efree(b.chk);
+	if (b.chk_msg) efree(b.chk_msg);
+	if (gb.arg_slot) efree(gb.arg_slot);
+	if (gb.arg_ty) efree(gb.arg_ty);
+	efree(b.val); efree(b.mut); efree(gb.defined); efree(need); efree(st);
+}
+
+/* a value of a region as its name and type alone (its other names belong to the scope it was made in) */
+static V plain(V v, const char *name)
+{
+	V r;
+	memset(&r, 0, sizeof r);
+	r.dt = v.dt; r.nd = v.nd;
+	memcpy(r.d, v.d, sizeof r.d);
+	snprintf(r.n, sizeof r.n, "%s", name ? name : v.n);
+	return r;
+}
+
+/* the carries of a while_loop step that its loop carries (live[k]): the caller's, the counter, and the stacks some RESULT step of p reads;
+ * returns how many */
+static uint32_t while_live(const sk_program *p, int slot, bool *live, uint32_t n0)
+{
+	int32_t ctr = (int32_t)sattr(&p->steps[slot], "counter", -1);
+	uint32_t n = 0;
+	for (uint32_t j = 0; j < n0; j++) live[j] = ctr < 0 || (int32_t)j <= ctr;
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step *q = &p->steps[i];
+		if (q->kind == SK_STEP_OP && q->op == SKOP_RESULT && q->operands[0] == slot && q->iv[0] >= 0 && (uint64_t)q->iv[0] < n0) live[q->iv[0]] = true;
+	}
+	for (uint32_t j = 0; j < n0; j++) n += live[j];
+	return n;
+}
+
+/* a while_loop: one stablehlo.while over (the live carries, the loop-invariant values); its cond region computes the body's predicate (and the
+ * counter's bound), its body region the next carries */
+static void while_step(T *c, const sk_step *s, int slot)
+{
+	const sk_program *bp = s->body;
+	uint32_t n0 = (uint32_t)sattr(s, "ncarry", 0), nf = s->noperands - n0, nl, ns;
+	int64_t mt = sattr(s, "max_trips", -1);
+	int32_t ctr = (int32_t)sattr(s, "counter", -1);
+	unsigned u = c->uniq++;
+	bool *live, *want;
+	V *st, *in, *out, r;
+	uint32_t *pos;
+	smart_str ty = {0};
+
+	if (!bp || bp->noutputs != 1 + n0) { fail(c, "while_loop: no body"); return; }
+	live = ecalloc(n0 ? n0 : 1, sizeof(bool));
+	pos = ecalloc(n0 + nf + 1, sizeof(uint32_t));
+	nl = while_live(c->p, slot, live, n0);
+	ns = nl + nf;
+	st = ecalloc(ns + 1, sizeof(V));
+	in = ecalloc(n0 + nf + 1, sizeof(V));
+	out = ecalloc(bp->noutputs, sizeof(V));
+	want = ecalloc(bp->noutputs, sizeof(bool));
+	{
+		uint32_t q = 0;
+		for (uint32_t k = 0; k < n0 + nf; k++) {
+			if (k < n0 && !live[k]) continue;
+			pos[k] = q;
+			st[q++] = getv(c, s->operands[k]);
+		}
+	}
+	if (c->failed) goto done;
+	for (uint32_t k = 0; k < ns; k++) { if (k) smart_str_appends(&ty, ", "); smart_str_appends(&ty, TY(&st[k])); }
+	smart_str_0(&ty);
+	for (uint32_t k = 0; k < n0 + nf; k++) {
+		char nm[24];
+		if (k < n0 && !live[k]) continue;
+		snprintf(nm, sizeof nm, "%%w%u_%u", u, pos[k]);
+		in[k] = plain(st[pos[k]], nm);
+	}
+	E(c, "    %%w%u:%u = stablehlo.while(", u, ns);
+	for (uint32_t k = 0; k < ns; k++) E(c, "%s%%w%u_%u = %s", k ? ", " : "", u, k, st[k].n);
+	E(c, ") : %s\n     cond {\n", ZSTR_VAL(ty.s));
+	want[0] = true;
+	region(c, bp, in, n0 + nf, want, out);
+	if (c->failed) goto done;
+	{
+		V p = out[0];
+		if (ctr >= 0) {   /* and the counter below max_trips */
+			V m = konst(c, SK_INT64, mt, 0), lt = nv(c, SK_BOOL, 0, NULL), both = nv(c, SK_BOOL, 0, NULL);
+			E(c, "    %s = stablehlo.compare LT, %s, %s, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>\n", lt.n, in[ctr].n, m.n);
+			E(c, "    %s = stablehlo.and %s, %s : tensor<i1>\n", both.n, p.n, lt.n);
+			p = both;
+		}
+		E(c, "      stablehlo.return %s : tensor<i1>\n    } do {\n", p.n);
+	}
+	want[0] = false;
+	for (uint32_t j = 0; j < n0; j++) want[1 + j] = live[j];
+	region(c, bp, in, n0 + nf, want, out);
+	if (c->failed) goto done;
+	E(c, "    stablehlo.return ");
+	{
+		uint32_t q = 0;
+		for (uint32_t j = 0; j < n0; j++) if (live[j]) E(c, "%s%s", q++ ? ", " : "", out[1 + j].n);
+		for (uint32_t k = 0; k < nf; k++) E(c, "%s%s", q++ ? ", " : "", in[n0 + k].n);
+	}
+	E(c, " : %s\n    }\n", ZSTR_VAL(ty.s));
+	memset(&r, 0, sizeof r);
+	r.dt = -1;
+	snprintf(r.n, sizeof r.n, "%%w%u", u);
+	c->val[slot] = r;
+done:
+	smart_str_free(&ty);
+	efree(live); efree(pos); efree(st); efree(in); efree(out); efree(want);
+}
+
+/* a cond: one stablehlo.if; its regions are the branches (they read the operands from the enclosing scope) */
+static void cond_step(T *c, const sk_step *s, int slot)
+{
+	const sk_program *bp = s->body;
+	uint32_t no = (uint32_t)sattr(s, "nout", 0), nin = s->noperands - 1;
+	unsigned u = c->uniq++;
+	V pr, *in, *out, r;
+	bool *want;
+	smart_str ty = {0};
+
+	if (!bp || bp->noutputs != 2 * no) { fail(c, "cond: no body"); return; }
+	pr = getv(c, s->operands[0]);
+	in = ecalloc(nin + 1, sizeof(V));
+	out = ecalloc(2 * no, sizeof(V));
+	want = ecalloc(2 * no, sizeof(bool));
+	for (uint32_t k = 0; k < nin; k++) in[k] = getv(c, s->operands[1 + k]);
+	for (uint32_t k = 0; k < no; k++) {
+		const sk_step *q = &bp->steps[bp->outputs[k]];
+		if (k) smart_str_appends(&ty, ", ");
+		smart_str_appends(&ty, TYD(q->dtype, q->ndim, q->dims));
+	}
+	smart_str_0(&ty);
+	if (c->failed) goto done;
+	E(c, "    %%c%u:%u = \"stablehlo.if\"(%s) ({\n", u, no, pr.n);
+	for (int br = 0; br < 2 && !c->failed; br++) {
+		for (uint32_t k = 0; k < 2 * no; k++) want[k] = (k < no) == (br == 0);
+		region(c, bp, in, nin, want, out);
+		if (c->failed) break;
+		E(c, "    \"stablehlo.return\"(");
+		for (uint32_t k = 0; k < no; k++) E(c, "%s%s", k ? ", " : "", out[br * no + k].n);
+		E(c, ") : (%s) -> ()\n    }%s", ZSTR_VAL(ty.s), br == 0 ? ", {\n" : ") : (tensor<i1>) -> (");
+	}
+	if (c->failed) goto done;
+	E(c, "%s)\n", ZSTR_VAL(ty.s));
+	memset(&r, 0, sizeof r);
+	r.dt = -1;
+	snprintf(r.n, sizeof r.n, "%%c%u", u);
+	c->val[slot] = r;
+done:
+	smart_str_free(&ty);
+	efree(in); efree(out); efree(want);
+}
+
 static void step_op(T *c, int slot)
 {
 	const sk_step *s = &c->p->steps[slot];
@@ -2469,7 +2694,26 @@ static void step_op(T *c, int slot)
 		c->val[slot] = fmha_step(c, s, slot);
 		return;
 	case SKOP_SCAN: scan_step(c, s, slot); return;
+	case SKOP_WHILE_LOOP: while_step(c, s, slot); return;
+	case SKOP_COND: cond_step(c, s, slot); return;
 	case SKOP_RESULT:
+		if (c->p->steps[s->operands[0]].op == SKOP_WHILE_LOOP || c->p->steps[s->operands[0]].op == SKOP_COND) {   /* a loop's carry (its place among the live ones), a branch's result */
+			const sk_step *w = &c->p->steps[s->operands[0]];
+			uint32_t k = (uint32_t)s->iv[0], at = k;
+			V g = OPV(0);
+			if (w->op == SKOP_WHILE_LOOP) {
+				uint32_t n0 = (uint32_t)sattr(w, "ncarry", 0);
+				bool *live = ecalloc(n0 ? n0 : 1, sizeof(bool));
+				while_live(c->p, s->operands[0], live, n0);
+				at = 0;
+				for (uint32_t j = 0; j < k && j < n0; j++) at += live[j];
+				efree(live);
+			}
+			r = nv(c, s->dtype, s->ndim, s->dims);
+			snprintf(r.n, sizeof r.n, "%.12s#%u", g.n, at);
+			c->val[slot] = r;
+			return;
+		}
 		if (c->p->steps[s->operands[0]].op == SKOP_SCAN) {   /* a result of a scan: the loop's carries, then its stacked results (after the stacked operands and the invariants) */
 			const sk_step *sc = &c->p->steps[s->operands[0]];
 			uint32_t nc = (uint32_t)sattr(sc, "ncarry", 0), k = (uint32_t)s->iv[0];

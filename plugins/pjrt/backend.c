@@ -876,6 +876,26 @@ static bool scan_ok(const sk_step *s, char *why, size_t whylen)
 	return true;
 }
 
+/* a while_loop or a cond as stablehlo.while or stablehlo.if: every step of its body translatable (loops and branches inside it too), every shape known */
+static bool ctl_ok(const sk_step *s, char *why, size_t whylen)
+{
+	const sk_program *bp = s->body;
+	const char *what = s->op == SKOP_WHILE_LOOP ? "while_loop" : "cond";
+	if (getenv("SKEIN_PJRT_NO_CONTROL")) { if (why && whylen) snprintf(why, whylen, "SKEIN_PJRT_NO_CONTROL: libskein drives it"); return false; }
+	if (!bp) { if (why && whylen) snprintf(why, whylen, "a %s without its body", what); return false; }
+	for (uint32_t i = 0; i < bp->nsteps; i++) {
+		const sk_step *q = &bp->steps[i];
+		if (q->kind == SK_STEP_OP && (q->op == SKOP_WHILE_LOOP || q->op == SKOP_COND)) { if (!ctl_ok(q, why, whylen)) return false; continue; }
+		if (q->kind == SK_STEP_OP && q->op == SKOP_SCAN) { if (why && whylen) snprintf(why, whylen, "a scan inside a %s", what); return false; }
+		if (q->kind == SK_STEP_OP && q->op == SKOP_EXTERNAL) { if (why && whylen) snprintf(why, whylen, "an external node in a %s", what); return false; }
+		if (q->kind == SK_STEP_OP && (q->op == SKOP_RESULT || (SKOP_IS_NAMED(q->op) && q->dtype < 0))) continue;
+		char w[200] = "";
+		if (!hlo_step_supported(bp, i, w, sizeof w)) { if (why && whylen) snprintf(why, whylen, "the %s's body: %s", what, w); return false; }
+		for (int a = 0; a < q->ndim; a++) if (q->dims[a] < 0) { if (why && whylen) snprintf(why, whylen, "a %s whose body has a dimension of unknown size", what); return false; }
+	}
+	return true;
+}
+
 static void pj_plan_info(void *state, void *plan_, char *buf, size_t n)
 {
 	plan *pl = plan_;
@@ -895,7 +915,8 @@ static bool pj_supports(void *state, const sk_program *p, char *why, size_t whyl
 		const sk_step *s = &p->steps[i];
 		if (s->kind == SK_STEP_OP && (s->op == SKOP_ATTENTION || s->op == SKOP_ATTENTION_GRAD)) { if (!fmha_ok(p, s, why, whylen)) return false; continue; }
 		if (s->kind == SK_STEP_OP && s->op == SKOP_SCAN) { if (!scan_ok(s, why, whylen)) return false; continue; }
-		if (s->kind == SK_STEP_OP && s->op == SKOP_RESULT && p->steps[s->operands[0]].op == SKOP_SCAN) continue;
+		if (s->kind == SK_STEP_OP && (s->op == SKOP_WHILE_LOOP || s->op == SKOP_COND)) { if (!ctl_ok(s, why, whylen)) return false; continue; }
+		if (s->kind == SK_STEP_OP && s->op == SKOP_RESULT && (p->steps[s->operands[0]].op == SKOP_SCAN || p->steps[s->operands[0]].op == SKOP_WHILE_LOOP || p->steps[s->operands[0]].op == SKOP_COND)) continue;
 		if (s->kind == SK_STEP_OP && s->op == SKOP_RESULT && p->steps[s->operands[0]].op == SKOP_ATTENTION_GRAD) continue;
 		if (s->kind == SK_STEP_OP && (s->op == SKOP_EXTERNAL || s->op == SKOP_RESULT)) { snprintf(why, whylen, "an external node"); return false; }
 		if (!hlo_step_supported(p, i, why, whylen)) return false;
@@ -941,6 +962,7 @@ static bool pj_claims(void *state, const sk_program *p, uint32_t step, char *why
 	if ((s->op == SKOP_ATTENTION || s->op == SKOP_ATTENTION_GRAD) && client) return fmha_ok(p, s, why, whylen);
 	if (s->op == SKOP_SHARD) return true;   /* (the layout of the SPMD partitioning; without a mesh, x) */
 	if (s->op == SKOP_SCAN) return scan_ok(s, why, whylen);
+	if (s->op == SKOP_WHILE_LOOP || s->op == SKOP_COND) return ctl_ok(s, why, whylen);
 	if (why && whylen) snprintf(why, whylen, "XLA compiles the decomposition (and fuses it)");
 	return false;
 }

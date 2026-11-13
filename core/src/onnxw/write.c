@@ -129,6 +129,7 @@ static void encode_attr(pb *out, const A *a)
 	case 2: pb_float(&at, 2, a->f); pb_int(&at, 20, 1); break;
 	case 3: pb_str(&at, 4, a->s); pb_int(&at, 20, 3); break;
 	case 4: for (uint32_t i = 0; i < a->n; i++) pb_int(&at, 8, a->ints[i]); pb_int(&at, 20, 7); break;
+	case 6: pb_bytes(&at, 6, a->traw, a->tlen); pb_int(&at, 20, 5); break;   /* a GraphProto (If's branches, Loop's body) */
 	case 5: {
 		pb t;
 
@@ -1067,11 +1068,244 @@ static bool tr_fusion(T *c, const ow_fusion *f)
 	return false;
 }
 
+/* ---- control flow: a while_loop as an ONNX Loop, a cond as an If ---- */
+
+static void value_info(pb *out, int field, const char *name, int dt, const sk_step *shape_of_step);
+
+/* the steps of body bp that the wanted outputs need, translated into nodes and inits (names owned by c): INPUT step k is in[k]; out[k]: the
+ * wanted outputs */
+static bool body_into(T *c, pb *nodes, pb *inits, const sk_program *bp, const V *in, uint32_t nin, const bool *want, V *out)
+{
+	T b;
+	uint32_t ns = bp->nsteps ? bp->nsteps : 1, sp = 0, cap = ns;
+	bool *need = ecalloc(ns, 1), *def = ecalloc(ns, 1);
+	int32_t *grp = emalloc(ns * sizeof(int32_t)), *st = emalloc(cap * sizeof(int32_t));
+
+	memset(&b, 0, sizeof b);
+	b.p = bp; b.err = c->err; b.errlen = c->errlen; b.uniq = c->uniq;
+	b.val = ecalloc(ns, sizeof(V));
+	b.extout = ecalloc(ns, sizeof(char **));
+	b.extn = ecalloc(ns, sizeof(uint32_t));
+	b.done = ecalloc(ns, 1);
+	b.bdecl = ecalloc(ns, sizeof *b.bdecl);
+	b.defined = def;
+	b.grp = grp;
+	pb_init(&b.nodes); pb_init(&b.inits);
+	for (uint32_t i = 0; i < ns; i++) grp[i] = -1;
+	for (uint32_t k = 0; k < bp->noutputs; k++) if (!want || want[k]) st[sp++] = bp->outputs[k];
+	while (sp) {
+		int32_t i = st[--sp];
+		if (need[i]) continue;
+		need[i] = true;
+		const sk_step *q = &bp->steps[i];
+		if (q->kind != SK_STEP_OP) continue;
+		for (uint32_t j = 0; j < q->noperands; j++) {
+			if (sp == cap) { cap *= 2; st = erealloc(st, cap * sizeof(int32_t)); }
+			st[sp++] = q->operands[j];
+		}
+	}
+	for (uint32_t i = 0; i < bp->nsteps && !b.failed; i++) {
+		const sk_step *q = &bp->steps[i];
+		if (!need[i]) continue;
+		if (q->kind == SK_STEP_OP && q->op == SKOP_CONSTANT) {
+			const sk_scalar *sv = bp->scalar_values ? &bp->scalar_values[q->index] : NULL;
+			if (!sv || q->dtype < 0) { fail(&b, "a constant of a loop's or branch's body without a value"); break; }
+			b.val[i] = mk(k_scalar(&b, q->dtype, sv->i, sv->d), q->dtype);
+		} else if (q->kind == SK_STEP_OP) def[i] = true;
+		else if (q->kind == SK_STEP_PARAM) {
+			const DLManagedTensorVersioned *m = bp->params ? bp->params[q->index] : NULL;
+			size_t nb = ow_dt_size(q->dtype);
+			for (int a = 0; a < q->ndim; a++) nb *= (size_t)q->dims[a];
+			if (!m || m->dl_tensor.device.device_type != kDLCPU || m->dl_tensor.strides) { fail(&b, "a tensor in a loop's or branch's body that is not contiguous host memory"); break; }
+			b.val[i] = mk(tensor_init(&b, q->dtype, q->dims, (uint32_t)q->ndim, (const uint8_t *)m->dl_tensor.data + m->dl_tensor.byte_offset, nb), q->dtype);
+		} else if (q->kind == SK_STEP_INPUT) {
+			if (q->index < 0 || (uint32_t)q->index >= nin || !in[q->index].name) { fail(&b, "a loop's or branch's body reads a value it was not given"); break; }
+			b.val[i] = in[q->index];
+		}
+	}
+	for (uint32_t i = 0; i < bp->nsteps && !b.failed; i++) if (def[i]) { tr_step(&b, (int)i, &bp->steps[i]); b.done[i] = true; }
+	if (!b.failed) for (uint32_t k = 0; k < bp->noutputs; k++) if (!want || want[k]) out[k] = mk(own(c, b.val[bp->outputs[k]].name), b.val[bp->outputs[k]].dt);
+	pb_raw(nodes, b.nodes.p, b.nodes.n);
+	pb_raw(inits, b.inits.p, b.inits.n);
+	for (uint32_t i = 0; i < b.ndomains; i++) {
+		bool known = false;
+		for (uint32_t j = 0; j < c->ndomains; j++) if (!strcmp(c->domain[j], b.domain[i])) known = true;
+		if (!known && c->ndomains < 8) { c->domain[c->ndomains] = own(c, b.domain[i]); c->domain_version[c->ndomains++] = b.domain_version[i]; }
+	}
+	c->uniq = b.uniq;
+	if (b.failed) c->failed = true;
+	pb_free(&b.nodes); pb_free(&b.inits);
+	for (uint32_t i = 0; i < b.narena; i++) efree(b.arena[i]);
+	if (b.arena) efree(b.arena);
+	if (b.checks) efree(b.checks);
+	if (b.check_msg) efree(b.check_msg);
+	for (uint32_t i = 0; i < ns; i++) if (b.extout[i]) efree(b.extout[i]);
+	efree(b.extout); efree(b.extn); efree(b.val); efree(b.done); efree(b.bdecl); efree(need); efree(def); efree(grp); efree(st);
+	return !c->failed;
+}
+
+/* a GraphProto of nodes and inits, its inputs (formal: names, the steps of their types) and its outputs (Identity nodes from the values) */
+static void graph_proto(T *c, pb *g, const char *name, pb *nodes, pb *inits, const char *const *in_names, const int *in_dt, const sk_step *const *in_step, uint32_t nin,
+	const V *outs, const sk_step *const *out_step, uint32_t nout)
+{
+	pb_init(g);
+	pb_raw(g, nodes->p, nodes->n);
+	for (uint32_t k = 0; k < nout; k++) {
+		pb nd;
+		char *on = nm(c, "o");
+		pb_init(&nd);
+		pb_str(&nd, 1, outs[k].name);
+		pb_str(&nd, 2, on);
+		pb_str(&nd, 3, on);
+		pb_str(&nd, 4, "Identity");
+		pb_msg(g, 1, &nd);
+		pb_free(&nd);
+		((V *)outs)[k].name = on;
+	}
+	pb_str(g, 2, name);
+	pb_raw(g, inits->p, inits->n);
+	for (uint32_t k = 0; k < nin; k++) value_info(g, 11, in_names[k], in_dt[k], in_step[k]);
+	for (uint32_t k = 0; k < nout; k++) value_info(g, 12, outs[k].name, out_step[k]->dtype, out_step[k]);
+}
+
+/* a node with several results and attributes */
+static void node_multi(T *c, const char *op, uint32_t nin, const char *const *in, uint32_t nout, const char *const *outs, const A *attrs, uint32_t na)
+{
+	pb n;
+	pb_init(&n);
+	for (uint32_t i = 0; i < nin; i++) pb_str(&n, 1, in[i] ? in[i] : "");
+	for (uint32_t i = 0; i < nout; i++) pb_str(&n, 2, outs[i]);
+	pb_str(&n, 3, nm(c, "node"));
+	pb_str(&n, 4, op);
+	for (uint32_t i = 0; i < na; i++) encode_attr(&n, &attrs[i]);
+	pb_msg(&c->nodes, 1, &n);
+	pb_free(&n);
+}
+
+static int64_t sattr_ctl(const sk_step *s, const char *k, int64_t def) { return ow_attr_int(s, k, def); }
+
+/* the carries of a while_loop step the Loop carries: the caller's, and those a RESULT step reads (a stack: the counter too) */
+static uint32_t loop_live(const sk_program *p, int slot, bool *live, uint32_t n0)
+{
+	const sk_step *s = &p->steps[slot];
+	int32_t ctr = (int32_t)sattr_ctl(s, "counter", -1);
+	uint32_t n = 0;
+	for (uint32_t j = 0; j < n0; j++) live[j] = ctr < 0 || (int32_t)j < ctr;
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step *q = &p->steps[i];
+		if (q->kind == SK_STEP_OP && q->op == SKOP_RESULT && q->operands[0] == slot && q->iv[0] >= 0 && (uint64_t)q->iv[0] < n0) {
+			live[q->iv[0]] = true;
+			if (ctr >= 0 && q->iv[0] > ctr) live[ctr] = true;
+		}
+	}
+	for (uint32_t j = 0; j < n0; j++) n += live[j];
+	return n;
+}
+
+static bool tr_ctl(T *c, int slot, const sk_step *s)
+{
+	const sk_program *bp = s->body;
+	uint32_t nin = s->noperands;
+	bool ok = true;
+
+	if (!bp) { fail(c, "%s without its body", s->op_name); return false; }
+	if (s->op == SKOP_COND) {
+		uint32_t no = (uint32_t)sattr_ctl(s, "nout", 0);
+		V *in = ecalloc(nin + 1, sizeof(V)), *out = ecalloc(2 * no + 1, sizeof(V));
+		bool *want = ecalloc(2 * no + 1, 1);
+		const sk_step **ost = ecalloc(no + 1, sizeof(sk_step *));
+		const char **res = ecalloc(no + 1, sizeof(char *));
+		pb g[2];
+		for (uint32_t k = 0; k + 1 < nin; k++) in[k] = OPV(1 + k);
+		for (uint32_t k = 0; k < no; k++) ost[k] = &bp->steps[bp->outputs[k]];
+		for (int br = 0; br < 2 && ok; br++) {
+			pb nodes, inits;
+			pb_init(&nodes); pb_init(&inits);
+			for (uint32_t k = 0; k < 2 * no; k++) want[k] = (k < no) == (br == 0);
+			ok = body_into(c, &nodes, &inits, bp, in, nin - 1, want, out);
+			if (ok) graph_proto(c, &g[br], br ? "else" : "then", &nodes, &inits, NULL, NULL, NULL, 0, out + br * no, ost, no);
+			else pb_init(&g[br]);
+			pb_free(&nodes); pb_free(&inits);
+		}
+		if (ok) {
+			const char *pr = OPV(0).name;
+			A at[2] = { { .name = "then_branch", .kind = 6, .traw = g[0].p, .tlen = g[0].n }, { .name = "else_branch", .kind = 6, .traw = g[1].p, .tlen = g[1].n } };
+			for (uint32_t k = 0; k < no; k++) res[k] = nm(c, "if");
+			node_multi(c, "If", 1, &pr, no, res, at, 2);
+			set_results(c, slot, res, no);   /* (copies the list) */
+		}
+		pb_free(&g[0]); pb_free(&g[1]);
+		efree(in); efree(out); efree(want); efree(ost); efree(res);
+		return ok;
+	}
+	/* a while_loop */
+	uint32_t n0 = (uint32_t)sattr_ctl(s, "ncarry", 0), nf = nin - n0, nl;
+	int64_t mt = sattr_ctl(s, "max_trips", -1);
+	bool *live = ecalloc(n0 + 1, 1), *want = ecalloc(bp->noutputs + 1, 1);
+	V *in = ecalloc(n0 + nf + 1, sizeof(V)), *out = ecalloc(bp->noutputs + 1, sizeof(V)), *bo = ecalloc(n0 + 2, sizeof(V));
+	const char **fn = ecalloc(n0 + 3, sizeof(char *)), **ins = ecalloc(n0 + 3, sizeof(char *)), **res = ecalloc(n0 + 1, sizeof(char *)), **lres = ecalloc(n0 + 1, sizeof(char *));
+	int *fdt = ecalloc(n0 + 3, sizeof(int));
+	const sk_step **fst = ecalloc(n0 + 3, sizeof(sk_step *)), **ost = ecalloc(n0 + 2, sizeof(sk_step *));
+	static const sk_step scalar_i64 = { .kind = SK_STEP_INPUT, .dtype = SK_INT64, .ndim = 0 }, scalar_bool = { .kind = SK_STEP_INPUT, .dtype = SK_BOOL, .ndim = 0 };
+	pb nodes, inits, g;
+
+	pb_init(&nodes); pb_init(&inits); pb_init(&g);
+	nl = loop_live(c->p, slot, live, n0);
+	/* the first predicate, outside */
+	for (uint32_t k = 0; k < n0 + nf; k++) in[k] = OPV(k);
+	want[0] = true;
+	ok = body_into(c, &c->nodes, &c->inits, bp, in, n0 + nf, want, out);
+	ins[0] = mt > 0 ? k_scalar(c, SK_INT64, mt, 0) : "";
+	ins[1] = ok ? out[0].name : "";
+	/* the body: (iteration, condition, the live carries) -> (condition, the next carries) */
+	fn[0] = nm(c, "it"); fdt[0] = SK_INT64; fst[0] = &scalar_i64;
+	fn[1] = nm(c, "cn"); fdt[1] = SK_BOOL; fst[1] = &scalar_bool;
+	{
+		uint32_t q = 2;
+		for (uint32_t j = 0; j < n0; j++) {
+			if (!live[j]) { memset(&in[j], 0, sizeof in[j]); continue; }
+			ins[q] = OPV(j).name;
+			fn[q] = nm(c, "lv"); fdt[q] = c->p->steps[s->operands[j]].dtype; fst[q] = &c->p->steps[s->operands[j]];
+			in[j] = mk(fn[q], fdt[q]);
+			q++;
+		}
+	}
+	memset(want, 0, bp->noutputs);
+	for (uint32_t j = 0; j < n0; j++) want[1 + j] = live[j];
+	if (ok) ok = body_into(c, &nodes, &inits, bp, in, n0 + nf, want, out);
+	if (ok) {   /* the condition of the next carries */
+		V *in2 = ecalloc(n0 + nf + 1, sizeof(V)), *out2 = ecalloc(bp->noutputs + 1, sizeof(V));
+		memcpy(in2, in, (n0 + nf) * sizeof(V));
+		for (uint32_t j = 0; j < n0; j++) if (live[j]) in2[j] = out[1 + j];
+		memset(want, 0, bp->noutputs);   /* (want has an entry per output of the body: only the predicate) */
+		want[0] = true;
+		ok = body_into(c, &nodes, &inits, bp, in2, n0 + nf, want, out2);
+		bo[0] = out2[0];
+		efree(in2); efree(out2);
+	}
+	if (ok) {
+		uint32_t q = 1;
+		ost[0] = &scalar_bool;
+		for (uint32_t j = 0; j < n0; j++) if (live[j]) { bo[q] = out[1 + j]; ost[q] = &bp->steps[bp->outputs[1 + j]]; q++; }
+		graph_proto(c, &g, "body", &nodes, &inits, fn, fdt, fst, 2 + nl, bo, ost, 1 + nl);
+		A at = { .name = "body", .kind = 6, .traw = g.p, .tlen = g.n };
+		for (uint32_t k = 0; k < nl; k++) lres[k] = nm(c, "lp");
+		node_multi(c, "Loop", 2 + nl, ins, nl, lres, &at, 1);
+		q = 0;
+		for (uint32_t j = 0; j < n0; j++) res[j] = live[j] ? lres[q++] : "";
+		set_results(c, slot, res, n0);
+	}
+	pb_free(&nodes); pb_free(&inits); pb_free(&g);
+	efree(live); efree(want); efree(in); efree(out); efree(bo); efree(fn); efree(ins); efree(lres); efree(fdt); efree(fst); efree(ost); efree(res);
+	return ok;
+}
+
 static bool tr_step_inner(T *c, int slot, const sk_step *s)
 {
 	int out = s->dtype;
 	V r = { NULL, out };
 
+	if (s->op == SKOP_WHILE_LOOP || s->op == SKOP_COND) return tr_ctl(c, slot, s);
 	if (SKOP_IS_NAMED(s->op)) return tr_named(c, slot, s);
 	switch (s->op) {
 	case SKOP_RESHAPE: {
@@ -1157,7 +1391,7 @@ static bool tr_step_inner(T *c, int slot, const sk_step *s)
 	case SKOP_UPDATE_SLICE: {
 		V x = OPV(0), v = OPV(1);
 		int nd = s->niv / 2, kd = kw(x.dt);
-		const char *starts[SK_MAX_NDIM], *xs = shape_of(c, x.name), *vs = shape_of(c, v.name), *pads, *endp, *vp, *mask, *vk;
+		const char *starts[SK_MAX_NDIM] = { 0 }, *xs = shape_of(c, x.name), *vs = shape_of(c, v.name), *pads, *endp, *vp, *mask, *vk;
 
 		for (int i = 0; i < nd; i++) starts[i] = s->iv[2 * i + 1] ? dim_vec(c, OPV(s->iv[2 * i + 1])) : k_i64(c, s->iv[2 * i]);
 		{
@@ -1439,6 +1673,12 @@ bool ow_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen
 		for (int a = 0; a < s->ndim; a++) if (s->dims[a] == 0) NO("a tensor with a zero-length dimension (the reference backend defines those)");
 		if (s->kind == SK_STEP_PARAM && (s->dtype == SK_UINT4 || s->dtype == SK_INT4)) return true;   /* a 4-bit weight: only matmul_nbits can use it (checked when translating) */
 		if (!ow_onnx_type(s->dtype)) NO("input of dtype %s has no ONNX Runtime kernels", ow_dt_name(s->dtype));
+		return true;
+	}
+	if (s->op == SKOP_WHILE_LOOP || s->op == SKOP_COND) {   /* an ONNX Loop or If: every step of the body written */
+		const sk_program *bp = s->body;
+		if (!bp) NO("%s without its body", s->op_name);
+		for (uint32_t k = 0; k < bp->nsteps; k++) if (!ow_step_supported(bp, k, why, whylen)) return false;
 		return true;
 	}
 	if (s->op == SKOP_EXTERNAL || SKOP_IS_NAMED(s->op)) {   /* only claimed ones reach the writer (the rest are decomposed) */

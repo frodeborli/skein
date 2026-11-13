@@ -38,7 +38,8 @@ function abs(Tensor|Expression $x): Expression
 
 function minimum(Tensor|Expression|int|float $a, Tensor|Expression|int|float $b): Expression
 {
-    return neg(maximum(neg($a), neg($b)));
+    $n = fn($v) => is_int($v) || is_float($v) ? -$v : neg($v);   /* (a PHP number stays one: neg() of it would be a Float64 value, not a weak one) */
+    return neg(maximum($n($a), $n($b)));
 }
 
 /** the minimum along $axis */
@@ -197,6 +198,80 @@ function scan(callable $body, array $init, int $length, bool $reverse = false, b
     if (array_keys($next) !== array_keys($carry)) throw new \ValueError('scan(): the body must return the carries under the keys of $init');
     $r = scan_loop([...array_values($next), ...array_values($values)], array_values($carry), array_values($rows), array_values($init), array_values($xs), $length, $reverse, $checkpoint);
     return [array_combine(array_keys($carry), array_slice($r, 0, count($carry))), $values ? array_combine(array_keys($values), array_slice($r, count($carry))) : []];
+}
+
+/** Inputs standing for the values of $like (Tensors or Expressions of known shape), under the same keys */
+function stand_ins(string $prefix, array $like): array
+{
+    $r = [];
+    foreach ($like as $k => $v) $r[$k] = new Input($prefix . count($r), $v->dtype, $v->shape->toArray());
+    return $r;
+}
+
+/**
+ * A loop while a predicate holds, as one operation (JAX's lax.while_loop): $cond(array $carry) returns a 0-d Bool, $body(array $carry) the next
+ * carries under the keys of $init (same dtypes and shapes). Returns the final carries. The callables may read any value from outside (inputs,
+ * tensors, expressions of them). $maxIterations: the loop also stops after that many iterations, and grad() of it works (the iterations run
+ * backwards over the carries the loop keeps per iteration: $maxIterations x their size of memory, only when the gradient is computed); null:
+ * unbounded, no gradient. The pjrt backend compiles it (stablehlo.while); elsewhere libskein drives the loop, reading the predicate after each
+ * iteration (one small read per iteration; on ggml each iteration is one run of a compiled plan).
+ */
+function while_loop(callable $cond, callable $body, array $init, ?int $maxIterations = null): array
+{
+    static $serial = 0;
+    $carry = stand_ins('while' . $serial++ . '.c', $init);
+    $next = $body($carry);
+    if (array_keys($next) !== array_keys($carry)) throw new \ValueError('while_loop(): the body must return the carries under the keys of $init');
+    $r = while_loop_op($cond($carry), array_values($next), array_values($carry), array_values($init), $maxIterations ?? -1);
+    return array_combine(array_keys($carry), $r);
+}
+
+/**
+ * One of two branches, as one operation (JAX's lax.cond): $pred a 0-d Bool; $true(array $operands) and $false(array $operands) return values
+ * of the same dtypes and shapes (one Expression, or an array of them under the same keys). Only the chosen branch runs. The branches may also
+ * read values from outside directly; $operands just names them. grad() of it is the gradient of the branch taken.
+ */
+function cond(Tensor|Expression $pred, callable $true, callable $false, array $operands = []): Expression|array
+{
+    static $serial = 0;
+    $params = stand_ins('cond' . $serial++ . '.p', $operands);
+    $t = $true($params);
+    $f = $false($params);
+    $one = !is_array($t);
+    $t = $one ? [$t] : $t;
+    $f = $one ? [$f] : $f;
+    if (array_keys($t) !== array_keys($f)) throw new \ValueError('cond(): both branches must return the same keys');
+    $r = cond_op($pred, array_values($t), array_values($f), array_values($params), array_values($operands));
+    return $one ? $r[0] : array_combine(array_keys($t), $r);
+}
+
+/** $x with no gradient through it (JAX's lax.stop_gradient, torch's detach()): custom_vjp() with an empty backward function */
+function stop_gradient(Tensor|Expression $x): Expression
+{
+    return custom_vjp(fn(array $a) => $a['x'] + 0, fn() => [], ['x' => $x]);
+}
+
+/**
+ * A function with a gradient of its own (JAX's custom_vjp, torch.autograd.Function): $f(array $args) returns an Expression or an array of them;
+ * $bwd(array $args, $outputs, $cotangents) returns the gradients of the arguments under their keys (a key left out, or null: none), where
+ * $outputs and $cotangents have the shape of $f's result. Returns $f($args); grad() uses $bwd instead of differentiating $f. Values $f reads
+ * from outside get no gradient through it (pass them in $args).
+ */
+function custom_vjp(callable $f, callable $bwd, array $args): Expression|array
+{
+    static $serial = 0;
+    $id = $serial++;
+    $params = stand_ins("vjp$id.p", $args);
+    $out = $f($params);
+    $one = !is_array($out);
+    $outs = $one ? [$out] : $out;
+    $cot = [];
+    foreach ($outs as $k => $o) $cot[$k] = new Input("vjp$id.ct" . count($cot), $o->dtype, $o->shape->toArray());
+    $g = $bwd($params, $out, $one ? reset($cot) : $cot);
+    $grads = [];
+    foreach ($params as $k => $p) $grads[] = $g[$k] ?? null;
+    $r = custom_vjp_op(array_values($outs), array_values($params), array_values($cot), $grads, array_values($args));
+    return $one ? $r[0] : array_combine(array_keys($outs), $r);
 }
 
 

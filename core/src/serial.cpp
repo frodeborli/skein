@@ -3,8 +3,10 @@
  * The graph is written as libskein builds it: a list of nodes in topological order, each the operation's name, its operands (indices of earlier
  * nodes), its type and the integer and float arguments of the node ("iv", "fv"), or for a named operation its attributes. Captured tensors are
  * weights: a reference by name into the safetensors files (the name of the tensor in the checkpoint it was mapped from, its label, or a made-up
- * one). Nodes with a decomposition (an imported ONNX operator) are written as their decomposition; opaque ones cannot be written. A scan is
- * written with its body (the body's nodes are in the same list; its parameters are "param" nodes). Loading rebuilds every node and checks its type
+ * one). Nodes with a decomposition (an imported ONNX operator) are written as their decomposition; opaque ones cannot be written. A scan, a
+ * while_loop and a cond are written with their bodies (the body's nodes are in the same list; its parameters are "param" nodes; a while_loop as
+ * its caller made it: its carries, without the iteration counter and the stacks of a bounded loop, which loading makes again; a custom_vjp is
+ * written as its function). Loading rebuilds every node and checks its type
  * against the type inference of this libskein: the same graph, or an error. The version of the section ("version": 1) changes when the encoding of
  * a node does. Also kept: the graph's settings (sk_graph_config), its metadata and dimension bounds; its backend is recorded, not restored. */
 #include "tensorfile.h"
@@ -121,12 +123,48 @@ struct Writer {
 	{
 		auto it = decomposed.find(x);
 		if (it != decomposed.end()) return it->second;
+		if (x->op == SKOP_CUSTOM_VJP) {   /* its function (the gradient it carries is not written) */
+			std::vector<sk_expr *> ops(x->in, x->in + x->n), outs;
+			if (!ctl_decompose(ctx, x, ops, outs)) bld::raise_last();
+			std::vector<bld::Ref> r;
+			for (sk_expr *e : outs) r.push_back(bld::Ref(e));
+			return decomposed[x] = r;
+		}
 		if (!x->ext || !x->ext->decompose) bld::raise(SK_E_UNSUPPORTED, "save(): the graph has the opaque node '%s' (only the backend that claims it runs it): it cannot be written", x->ext ? x->ext->name.c_str() : "?");
 		std::vector<sk_expr *> outs(x->ext->outputs.size() ? x->ext->outputs.size() : 1, nullptr);
 		if (x->ext->decompose(x->ext->user_data, ctx, (const sk_expr *const *)x->in, x->n, x->ext->attrs.v.data(), x->ext->attrs.v.size(), outs.data(), x->ext->outputs.size()) != SK_OK) bld::raise_last();
 		std::vector<bld::Ref> r;
 		for (sk_expr *e : outs) r.push_back(bld::Ref(e));
 		return decomposed[x] = r;
+	}
+
+	/* a node written as its decomposition (an external node; custom_vjp: its function) */
+	static bool is_opaque(const sk_expr *x) { return x->op == SKOP_EXTERNAL || x->op == SKOP_CUSTOM_VJP; }
+
+	/* a node with a body (scan, while_loop, cond): its explicit parameters (written as "param" nodes), the hoisted ones (the node's last nf
+	 * operands stand for them), the body's roots that are written; false: no body */
+	struct Body { std::vector<sk_expr *> params, hoisted, roots; uint32_t nf = 0; };
+	static bool body_of(const sk_expr *x, Body &b)
+	{
+		if (x->op == SKOP_SCAN) {
+			ScanView v;
+			scan_view(x, v);
+			if (v.nf != x->n - v.nc - v.nx) bld::raise(SK_E_INTERNAL, "save(): a scan's operands do not match its body");
+			b.params.assign(v.params.begin(), v.params.begin() + v.nc + v.nx);
+			b.hoisted.assign(v.params.begin() + v.nc + v.nx, v.params.end());
+			b.roots.assign(v.roots.begin(), v.roots.begin() + v.nc + v.ny);
+			b.nf = v.nf;
+			return true;
+		}
+		if (x->op != SKOP_WHILE_LOOP && x->op != SKOP_COND) return false;
+		CtlView v;
+		ctl_view(x, v);
+		uint32_t nu = x->op == SKOP_WHILE_LOOP && v.counter >= 0 ? (uint32_t)v.counter : v.n0;   /* (a while_loop's carries before the counter) */
+		b.params.assign(v.params.begin(), v.params.begin() + nu);
+		b.hoisted.assign(v.params.begin() + v.n0, v.params.end());
+		b.roots.assign(v.roots.begin(), v.roots.begin() + (x->op == SKOP_WHILE_LOOP ? 1 + nu : 2 * v.nout));
+		b.nf = v.nf;
+		return true;
 	}
 
 	size_t visit(const sk_expr *root)
@@ -140,16 +178,12 @@ struct Writer {
 			if (phase == 0) {
 				phase = 1;
 				std::vector<const sk_expr *> deps;
-				if (x->op == SKOP_RESULT && x->in[0]->op == SKOP_EXTERNAL) deps.push_back(decompose(x->in[0])[x->iv[0]].p);
-				else if (x->op == SKOP_EXTERNAL) { /* reached through its results only */ }
+				if (x->op == SKOP_RESULT && is_opaque(x->in[0])) deps.push_back(decompose(x->in[0])[x->iv[0]].p);
+				else if (is_opaque(x)) { /* reached through its results only */ }
 				else {
 					for (uint32_t k = 0; k < x->n; k++) deps.push_back(x->in[k]);
-					if (x->op == SKOP_SCAN) {
-						ScanView v;
-						scan_view(x, v);
-						if (v.nf != x->n - v.nc - v.nx) bld::raise(SK_E_INTERNAL, "save(): a scan's operands do not match its body");
-						for (uint32_t k = 0; k < v.nc + v.ny; k++) deps.push_back(v.roots[k]);
-					}
+					Body bd;
+					if (body_of(x, bd)) deps.insert(deps.end(), bd.roots.begin(), bd.roots.end());
 				}
 				for (auto it = deps.rbegin(); it != deps.rend(); ++it) if (!idx.count(*it)) st.push_back({ *it, 0 });
 				continue;
@@ -172,7 +206,7 @@ struct Writer {
 		auto pf = param_of.find(x);
 		if (pf != param_of.end()) return pf->second;
 		const char *name = op_names[x->op];
-		if (x->op == SKOP_RESULT && x->in[0]->op == SKOP_EXTERNAL) return idx.at(decompose(x->in[0])[x->iv[0]].p);
+		if (x->op == SKOP_RESULT && is_opaque(x->in[0])) return idx.at(decompose(x->in[0])[x->iv[0]].p);
 		if (x->op == SKOP_INPUT) {
 			std::string o = "\"op\":\"input\",\"name\":" + jstr(x->name ? x->name : "") + type_json(x->t);
 			if (x->dim_names) {
@@ -199,6 +233,20 @@ struct Writer {
 			for (uint32_t k = 0; k < v.nc + v.ny; k++) o += (k ? "," : "") + std::to_string(idx.at(v.roots[k]));
 			return emit(o + "]", x);
 		}
+		if (x->op == SKOP_WHILE_LOOP || x->op == SKOP_COND) {
+			CtlView v;
+			ctl_view(x, v);
+			Body bd;
+			body_of(x, bd);
+			std::string o = "\"op\":" + jstr(name), in = ",\"in\":[", ps, rs;   /* in: while_loop's initial carries; cond's predicate and operands */
+			for (size_t k = 0; k < (x->op == SKOP_WHILE_LOOP ? 0 : 1) + bd.params.size(); k++) in += (k ? "," : "") + std::to_string(idx.at(x->in[k]));
+			for (size_t k = 0; k < bd.params.size(); k++) ps += (k ? "," : "") + std::to_string(idx.at(bd.params[k]));
+			for (size_t k = 0; k < bd.roots.size(); k++) rs += (k ? "," : "") + std::to_string(idx.at(bd.roots[k]));
+			o += in + "]";
+			if (x->op == SKOP_WHILE_LOOP) o += ",\"max_trips\":" + std::to_string(v.max_trips);
+			else o += ",\"nout\":" + std::to_string(v.nout);
+			return emit(o + ",\"params\":[" + ps + "],\"roots\":[" + rs + "]", x);
+		}
 		if (SKOP_IS_NAMED(x->op)) {
 			std::string o = "\"op\":" + jstr(name) + ins_json(x, x->n) + ",\"attrs\":{";
 			bool first = true;
@@ -215,43 +263,39 @@ struct Writer {
 			scan_view(x->in[0], v);
 			if (x->iv[0] >= (int64_t)(v.nc + v.ny)) bld::raise(SK_E_UNSUPPORTED, "save(): the graph reads the residuals of a scan (a gradient's): save the forward graph");
 		}
+		if (x->op == SKOP_RESULT && x->in[0]->op == SKOP_WHILE_LOOP) {
+			CtlView v;
+			ctl_view(x->in[0], v);
+			if (v.counter >= 0 && x->iv[0] >= v.counter) bld::raise(SK_E_UNSUPPORTED, "save(): the graph reads the saved states of a while_loop (a gradient's): save the forward graph");
+		}
 		return emit("\"op\":" + jstr(name) + ins_json(x, x->n) + ",\"iv\":\"" + ivs(x->iv.data(), x->iv.size()) + "\",\"fv\":\"" + hexf(x->fv) + "\"" + type_json(x->t), x);
 	}
 
-	/* a scan's body: its parameters become "param" nodes (carries and rows) or the scan's operands (the hoisted values) before the body is visited */
+	/* the bodies (scan, while_loop, cond): their parameters become "param" nodes, the hoisted ones the node's operands, before a body is visited */
 	void prepare_scans(const std::vector<const sk_expr *> &roots)
 	{
 		std::vector<const sk_expr *> st(roots.begin(), roots.end());
 		std::set<const sk_expr *> seen;
+		std::vector<const sk_expr *> owners;
 		while (!st.empty()) {
 			const sk_expr *x = st.back();
 			st.pop_back();
 			if (!seen.insert(x).second) continue;
 			for (uint32_t k = 0; k < x->n; k++) st.push_back(x->in[k]);
-			if (x->op != SKOP_SCAN) continue;
-			ScanView v;
-			scan_view(x, v);
-			for (uint32_t k = 0; k < v.nc + v.ny && k < v.roots.size(); k++) st.push_back(v.roots[k]);
+			Body bd;
+			if (!body_of(x, bd)) continue;
+			owners.push_back(x);
+			st.insert(st.end(), bd.roots.begin(), bd.roots.end());
 		}
-		/* the operands first (they are outside the body), then the parameters */
-		for (const sk_expr *x : seen) {
-			if (x->op != SKOP_SCAN) continue;
-			ScanView v;
-			scan_view(x, v);
-			for (uint32_t k = 0; k < v.nc + v.nx; k++) {
-				const sk_expr *p = v.params[k];
-				if (idx.count(p)) continue;
-				idx[p] = emit("\"op\":\"param\"" + type_json(p->t), nullptr);
-			}
+		for (const sk_expr *x : owners) {
+			Body bd;
+			body_of(x, bd);
+			for (const sk_expr *p : bd.params) if (!idx.count(p)) idx[p] = emit("\"op\":\"param\"" + type_json(p->t), nullptr);
 		}
-		for (const sk_expr *x : seen) {
-			if (x->op != SKOP_SCAN) continue;
-			ScanView v;
-			scan_view(x, v);
-			for (uint32_t k = 0; k < v.nf; k++) {
-				size_t at = visit(x->in[v.nc + v.nx + k]);
-				idx[v.params[v.nc + v.nx + k]] = at;
-			}
+		for (const sk_expr *x : owners) {
+			Body bd;
+			body_of(x, bd);
+			for (uint32_t k = 0; k < bd.nf; k++) idx[bd.hoisted[k]] = visit(x->in[x->n - bd.nf + k]);
 		}
 	}
 };
@@ -459,6 +503,26 @@ struct Reader {
 			uint32_t flags = (skj_true(skj_get(n, "reverse")) ? SK_SCAN_REVERSE : 0) | (skj_true(skj_get(n, "checkpoint")) ? SK_SCAN_CHECKPOINT : 0);
 			std::vector<sk_expr *> res(roots.size(), nullptr);
 			if (sk_scan(ctx, roots.data(), roots.size(), params.data(), (size_t)nc, params.data() + nc, (size_t)nx, init.data(), xs.data(), length, flags, res.data()) != SK_OK) bld::raise_last();
+			outs[i] = res;
+			nodes[i] = nullptr;
+			return;
+		} else if (o == "while_loop" || o == "cond") {
+			skj *pr = skj_get(n, "params"), *ro = skj_get(n, "roots");
+			std::vector<sk_expr *> params, roots, ins;
+			for (skj *e = pr ? pr->child : nullptr; e; e = e->next) params.push_back(at(i, (size_t)e->num));
+			for (skj *e = ro ? ro->child : nullptr; e; e = e->next) roots.push_back(at(i, (size_t)e->num));
+			for (size_t k : opi) ins.push_back(at(i, k));
+			std::vector<sk_expr *> res;
+			if (o == "while_loop") {
+				if (ins.size() != params.size() || roots.size() != 1 + params.size()) bad(i, "a while_loop whose parameters do not match its operands");
+				res.assign(params.size(), nullptr);
+				if (sk_while_loop(ctx, roots[0], roots.data() + 1, params.data(), params.size(), ins.data(), skj_int(skj_get(n, "max_trips"), -1), res.data()) != SK_OK) bld::raise_last();
+			} else {
+				size_t no = (size_t)skj_int(skj_get(n, "nout"), 0);
+				if (ins.size() != 1 + params.size() || roots.size() != 2 * no) bad(i, "a cond whose parameters do not match its operands");
+				res.assign(no, nullptr);
+				if (sk_cond(ctx, ins[0], roots.data(), roots.data() + no, no, params.data(), params.size(), ins.data() + 1, res.data()) != SK_OK) bld::raise_last();
+			}
 			outs[i] = res;
 			nodes[i] = nullptr;
 			return;

@@ -239,5 +239,24 @@ for bits, zp in [(4, True), (4, False), (8, True)]:
 # regression: a dimension unsqueezed by Reshape (as exporters, and libskein's writer, write it) stayed a computed tensor, so the -1 of the shape it was concatenated with became a dimension
 case("dynamic_reshape_by_reshape", [N("Shape", ["a"], ["s"]), N("Gather", ["s", "i0"], ["b"], axis=0), N("Reshape", ["b", "one"], ["b1"]), N("Concat", ["b1", "m1"], ["ns"], axis=0), N("Reshape", ["a", "ns"], ["c"])],
      {"a": f32(3, 2, 4)}, ["c"], dims={"a": ["batch", 2, 4]}, inits={"i0": np.array(0, np.int64), "one": np.array([1], np.int64), "m1": np.array([-1], np.int64)})
+# control flow: If as cond, Loop as while_loop (libskein drives them where the backend does not compile them); a Loop with scan outputs stays opaque
+vi = h.make_tensor_value_info
+then_g = h.make_graph([N("Mul", ["a", "two"], ["t"])], "then", [], [vi("t", T.FLOAT, [3])], initializer=[nh.from_array(np.array(2.0, np.float32), "two")])
+else_g = h.make_graph([N("Sin", ["a"], ["e"])], "else", [], [vi("e", T.FLOAT, [3])])
+for nm_, arr in (("if_then", f32(3, lo=0.1, hi=1.0)), ("if_else", f32(3, lo=-1.0, hi=-0.1))):
+    case(nm_, [N("ReduceSum", ["a"], ["s"], keepdims=0), N("Greater", ["s", "zero"], ["p"]), N("If", ["p"], ["c"], then_branch=then_g, else_branch=else_g)], {"a": arr}, ["c"],
+         inits={"zero": np.array(0.0, np.float32)})
+newton = h.make_graph([N("Div", ["a", "x"], ["q"]), N("Add", ["x", "q"], ["s"]), N("Mul", ["s", "half"], ["x2"]), N("Mul", ["x2", "x2"], ["sq"]), N("Sub", ["sq", "a"], ["d"]),
+                       N("Abs", ["d"], ["ad"]), N("ReduceMax", ["ad"], ["m"], keepdims=0), N("Greater", ["m", "eps"], ["c2"])], "body",
+                      [vi("i", T.INT64, []), vi("c", T.BOOL, []), vi("x", T.FLOAT, [4])], [vi("c2", T.BOOL, []), vi("x2", T.FLOAT, [4])],
+                      initializer=[nh.from_array(np.array(0.5, np.float32), "half"), nh.from_array(np.array(1e-5, np.float32), "eps")])
+case("loop_newton", [N("Loop", ["M", "cond", "a"], ["r"], body=newton)], {"a": f32(4, lo=1.0, hi=9.0)}, ["r"], inits={"M": np.array(50, np.int64), "cond": np.array(True)})
+count = h.make_graph([N("Mul", ["s", "k"], ["s1"]), N("Cast", ["i"], ["fi"], to=T.FLOAT), N("Add", ["s1", "fi"], ["s2"]), N("Identity", ["c"], ["c2"])], "body",
+                     [vi("i", T.INT64, []), vi("c", T.BOOL, []), vi("s", T.FLOAT, [2])], [vi("c2", T.BOOL, []), vi("s2", T.FLOAT, [2])], initializer=[nh.from_array(np.array(1.5, np.float32), "k")])
+case("loop_count", [N("Loop", ["n", "", "s0"], ["r"], body=count)], {"n": np.array(5, np.int64), "s0": f32(2)}, ["r"])
+scan = h.make_graph([N("Add", ["s", "one"], ["s2"]), N("Identity", ["c"], ["c2"]), N("Identity", ["s2"], ["y"])], "body",
+                    [vi("i", T.INT64, []), vi("c", T.BOOL, []), vi("s", T.FLOAT, [2])], [vi("c2", T.BOOL, []), vi("s2", T.FLOAT, [2]), vi("y", T.FLOAT, [2])],
+                    initializer=[nh.from_array(np.array(1.0, np.float32), "one")])
+case("loop_scan_outputs", [N("Loop", ["M", "", "s0"], ["r", "ys"], body=scan)], {"s0": f32(2)}, ["r", "ys"], inits={"M": np.array(3, np.int64)}, opaque=True)
 json.dump(cases, open(os.path.join(out, "index.json"), "w"))
 print(len(cases), "cases")

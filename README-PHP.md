@@ -239,6 +239,38 @@ LoRA: `Skein\train\Lora` adapts the linear layers of a model (`$model->adapter =
 
 On ggml the backward graph uses ggml's backward kernels where it has them (RMS_NORM_BACK, SOFT_MAX_BACK, SILU_BACK, ROPE_BACK, CROSS_ENTROPY_LOSS_BACK, OPT_STEP_ADAMW); attention's backward is the decomposition (ggml has no GPU flash-attention backward). ggml's Float32 products on the GPUs are not Float32: ggml-cuda's use TF32 and ggml-vulkan's stage their operands as Float16. Expect gradients within about 1e-2 relative there, against 1e-6 on the reference backend and on ggml-cpu.
 
+### Control flow
+
+`Skein\while_loop($cond, $body, $init, $maxIterations)` and `Skein\cond($pred, $true, $false, $operands)` (skein-std; the extension's `Skein\while_loop_op()` and `Skein\cond_op()` take the body as expressions of Inputs) put data-dependent control flow into the graph: a loop whose number of iterations depends on the values, and a branch of which only the chosen side runs. `Skein\custom_vjp($f, $bwd, $args)` gives a function a gradient of its own; `Skein\stop_gradient($x)` is one with none. The callables may read any value from outside (inputs, tensors, expressions); libskein hoists those into operands of the node, as it does for `scan`.
+
+```php
+use function Skein\{while_loop, cond, less, sum, grad, cast};
+$x = new Skein\Input('x', DType::Float32, [2]);
+$r = while_loop(fn($c) => less(sum($c['v']), 20.0),                 // while the sum is below 20
+    fn($c) => ['v' => $c['v'] * 2.0, 'n' => $c['n'] + 1],            // double it, count the iterations
+    ['v' => $x, 'n' => cast(0, DType::Int64)], maxIterations: 16);
+$dx = grad(sum($r['v']), ['x' => $x])['x'];                          // reverse mode through the loop
+$y = cond(less(sum($x), 0.0), fn() => $x * -1.0, fn() => Skein\sqrt($x));
+```
+
+Gradients:
+- `cond`: the gradient of the branch taken (a cond of the two branches' gradients, each recomputing its forward values).
+- `while_loop` with `$maxIterations`: the loop also counts its iterations and keeps each iteration's carries in one stack per carry (`[$maxIterations, ...carry]`). The gradient is a second loop that runs the iterations backwards from the count, takes each iteration's carries from the stacks, recomputes the body and applies its gradient. Memory: `$maxIterations` times the carries, allocated only when the gradient is taken (otherwise the counter and stacks are dropped from the graph). Rejected iterations of an adaptive solver are iterations too. Second order works (a gradient of a gradient). The loop stops after `$maxIterations` iterations even if the predicate still holds.
+- `while_loop` without `$maxIterations`: no gradient (an error that says to give one). JAX has the same rule (`lax.while_loop` is forward-only; `fori_loop` and `scan` are reverse-differentiable).
+- `custom_vjp`: `$bwd($args, $outputs, $cotangents)` returns the gradients of the arguments; values `$f` reads from outside get none (pass them in `$args`).
+
+| | reference | ggml (cpu, cuda, vulkan) | pjrt (XLA) | onnxruntime |
+|---|---|---|---|---|
+| while_loop | libskein drives it | libskein drives it: one plan run per iteration, the predicate read after each | `stablehlo.while` (compiled whole) | ONNX `Loop` |
+| cond | libskein drives it | the chosen branch's plan | `stablehlo.if` | ONNX `If` |
+| custom_vjp, stop_gradient | its function | its function | its function | its function |
+
+Where a backend does not compile the loop, libskein splits the graph around it and runs the parts, reading the 0-d predicate between them (one small device-to-host read per iteration). On ggml each part is a cached plan, so a loop of tiny bodies is bound by the per-run overhead (about 2 ms an iteration on ggml-cpu for the neural ODE below); XLA has none of it. `SKEIN_PJRT_NO_CONTROL=1` makes the pjrt backend leave them to libskein too.
+
+ONNX: the importer maps `If` to cond and `Loop` (its trip count, condition and carries) to while_loop; a `Loop` with scan outputs (results that grow per iteration) stays an opaque node that only the onnxruntime backend runs. `Skein\onnx\save()` writes while_loop as `Loop` and cond as `If`, a gradient's loop with its stacks as further carries. `Skein\save()` (a model directory) writes loops and branches with their bodies; a gradient's graph, which reads a loop's saved states, is refused there (save the forward graph).
+
+`examples/neural_ode/` trains a neural ODE through an adaptive Dormand-Prince solver written as one while_loop (`dopri5.php`), against torchdiffeq (`reference.py`): Float64 trajectories within 3e-14, gradients within 1e-15 relative of torchdiffeq's backpropagation through the solver (its `odeint`; this is not the adjoint method, which differs by about 1e-6), 100 AdamW iterations with the same losses.
+
 ## Debugging
 
 A graph is compiled and run as a whole, so what happens inside it is out of sight. Four things bring it back, all without changing the

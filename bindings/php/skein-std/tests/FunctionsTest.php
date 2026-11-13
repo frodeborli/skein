@@ -10,6 +10,7 @@ t('mean, abs, min, minimum, rsqrt, log1p', function () {
     close(flat(abs($x)), [1, 2, 3, 4, 5, 6]);
     close(flat(min($x, 1)), [-2, -6]);
     close(flat(minimum($x, 0.0)), [0, -2, 0, 0, 0, -6]);
+    check(minimum($x, 0.0)->dtype === DType::Float32 && minimum(1, $x)->dtype === DType::Float32, 'minimum() with a PHP number keeps the dtype (was Float64)');
     close(flat(rsqrt(F([4.0, 16.0]))), [0.5, 0.25]);
     close(flat(log1p(F([0.0, 1.0]))), [0, log(2)]);
 });
@@ -278,4 +279,38 @@ t('add_rms_norm: rms_norm(x + r) and x + r; the plugin\'s AddRmsNorm on onnxrunt
             close(flat(cast($host($got[0]), DType::Float32)), flat(cast($want[0], DType::Float32)), $dt === DType::Float16 ? 8e-3 : 4e-6, "{$dt->name} {$p[0]} norm");
         }
     }
+});
+
+t('while_loop, cond, custom_vjp, stop_gradient', function () {
+    /* Collatz-like doubling until the sum passes 20: the number of iterations depends on the value; grad() through it (bounded) */
+    $x = new Input('x', DType::Float32, [2]);
+    $r = Skein\while_loop(fn($c) => Skein\less(Skein\sum($c['v']), 20.0), fn($c) => ['v' => $c['v'] * 2.0, 'n' => $c['n'] + 1],
+        ['v' => $x, 'n' => cast(0, DType::Int64)], 16);
+    $g = new Graph(['v' => $r['v'], 'n' => $r['n'], 'dx' => Skein\grad(Skein\sum($r['v']), ['x' => $x])['x']]);
+    [$v, $n, $dx] = $g->compute(['x' => F([1.0, 2.0])]);
+    close(flat($v), [8, 16]);
+    check(flat($n) === [3], 'three iterations');
+    close(flat($dx), [8, 8]);
+    $u = Skein\while_loop(fn($c) => Skein\less(Skein\sum($c['v']), 20.0), fn($c) => ['v' => $c['v'] * 2.0], ['v' => $x]);   /* unbounded: no gradient */
+    try { Skein\grad(Skein\sum($u['v']), ['x' => $x]); check(false, 'grad() of an unbounded loop'); } catch (Error $e) { check(str_contains($e->getMessage(), 'max_trips'), $e->getMessage()); }
+
+    /* cond: one Expression or keyed arrays; the operands named or read from outside */
+    $p = new Input('p', DType::Float32, []);
+    $one = Skein\cond(Skein\less($p, 0.0), fn($o) => $o['a'] * -1.0, fn($o) => Skein\sqrt($o['a']), ['a' => $p]);
+    $two = Skein\cond(Skein\less($p, 0.0), fn() => ['s' => $p * 2.0, 'k' => cast(1, DType::Int64)], fn() => ['s' => $p * 3.0, 'k' => cast(2, DType::Int64)]);
+    $cg = new Graph(['one' => $one, 's' => $two['s'], 'k' => $two['k'], 'd' => Skein\grad($one, ['p' => $p])['p']]);
+    [$o1, $s, $k, $d] = $cg->compute(['p' => F([4.0], [])]);
+    close(flat($o1), [2]); close(flat($s), [12]); check(flat($k) === [2], 'false branch'); close(flat($d), [0.25]);
+    [$o1, $s, $k, $d] = $cg->compute(['p' => F([-4.0], [])]);
+    close(flat($o1), [4]); close(flat($s), [-8]); check(flat($k) === [1], 'true branch'); close(flat($d), [-1]);
+
+    /* custom_vjp: the given gradient (clipped), not the function's; stop_gradient: none */
+    $y = new Input('y', DType::Float32, [3]);
+    $f = Skein\custom_vjp(fn($a) => $a['y'] * $a['y'], fn($a, $out, $ct) => ['y' => Skein\minimum(Skein\maximum($ct * $a['y'] * 2.0, -1.0), 1.0)], ['y' => $y]);
+    $h = Skein\stop_gradient($y * 5.0) * $y;
+    $vg = new Graph(['f' => $f, 'df' => Skein\grad(Skein\sum($f), ['y' => $y])['y'], 'dh' => Skein\grad(Skein\sum($h), ['y' => $y])['y']]);
+    [$fv, $df, $dh] = $vg->compute(['y' => F([0.25, 3.0, -2.0])]);
+    close(flat($fv), [0.0625, 9, 4]);
+    close(flat($df), [0.5, 1, -1]);
+    close(flat($dh), [1.25, 15, -10]);
 });
