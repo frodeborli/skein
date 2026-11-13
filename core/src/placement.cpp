@@ -912,7 +912,7 @@ sk_status build_stages(PPlan *pl)
 		for (const std::string &o : opts) ov.push_back(o.c_str());
 		char why[300] = "";
 		st->sub.p.matmul_precision = p->matmul_precision; st->sub.p.priority = p->priority; st->sub.p.deterministic = p->deterministic; st->sub.p.fused_kernels = p->fused_kernels;   /* (the whole program's resolved policy) */
-		st->sub.p.numerics = keeps_q8_1(p->numerics, p->priority, st->be, st->t->device) ? (p->numerics == SK_NUMERICS_AS_WRITTEN ? SK_NUMERICS_AS_WRITTEN : SK_NUMERICS_LLAMACPP) : SK_NUMERICS_EXACT;
+		st->sub.p.numerics = keeps_q8_1(p->numerics, p->priority, st->be, st->t->device) ? (p->numerics == SK_NUMERICS_AUTO ? SK_NUMERICS_MIXED : p->numerics) : SK_NUMERICS_EXACT;
 		if (st->be->b.supports && !st->be->b.supports(st->be->b.state, &st->sub.p, why, sizeof why))
 			return pfail(SK_E_VALUE, "Stage %u of the placement (on %s) cannot run there: %s", si, st->t->name, why[0] ? why : "the backend does not support it");
 		if (st->be->b.flags & SK_BACKEND_CONST_PARAMS) {

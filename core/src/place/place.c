@@ -246,7 +246,7 @@ static uint64_t folded_bytes(const pctx *c, int32_t i)
 		if (p->steps[k].op == SKOP_CAST && SK_DTYPE_IS_QUANT(o->dtype)) dq = true;
 		k = p->steps[k].operands[0];
 	}
-	if (dq && k >= 0 && p->steps[k].kind == SK_STEP_PARAM && (p->numerics == SK_NUMERICS_LLAMACPP || (p->numerics == SK_NUMERICS_AUTO && p->priority == 1)))
+	if (dq && k >= 0 && p->steps[k].kind == SK_STEP_PARAM && (p->numerics == SK_NUMERICS_LLAMACPP || p->numerics == SK_NUMERICS_MIXED || (p->numerics == SK_NUMERICS_AUTO && p->priority == 1)))
 		return c->param_bytes[p->steps[k].index];
 	return step_bytes(c, &p->steps[i], true);
 }

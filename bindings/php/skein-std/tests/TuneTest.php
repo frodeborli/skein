@@ -111,3 +111,25 @@ t('autoTune: the conclusions are a Generator\'s defaults per device (max_batch a
         putenv($prev === false ? 'SKEIN_TUNE' : "SKEIN_TUNE=$prev");
     }
 });
+
+t('Tune::conclude on ggml-cuda measurements: the rows where the plugin\'s Q4_K product (the kernel exact of a q4_k weight) is at least 3% faster than ggml\'s best (MMVQ, MMQ) become q4k_mma_rows, the kernel is mixed, choices per product and B; none where it never wins (kernel llama.cpp)', function () {
+    $id = 'dev';
+    $products = ['q4_k|256|512' => [4, 'a'], 'q8_0|256|256' => [2, 'b']];
+    $meas = [];
+    $bs = [1, 2, 3, 4, 5, 6, 7, 8, 16, 32];
+    foreach ($bs as $b) {
+        $meas[Tune::key($id, 'q4_k', 256, 512, $b, 'llama.cpp')] = 10.0 + 5 * $b;   // MMVQ grows with the rows; MMQ (2..8) flat at 40
+        if ($b >= 2 && $b <= 8) $meas[Tune::key($id, 'q4_k', 256, 512, $b, 'mmq')] = 40.0;
+        $meas[Tune::key($id, 'q4_k', 256, 512, $b, 'exact')] = $b <= 16 ? 20.0 : 300.0;   // the plugin's product: flat, then slower at 32
+        $meas[Tune::key($id, 'q8_0', 256, 256, $b, 'llama.cpp')] = 8.0;
+        if ($b >= 2 && $b <= 8) $meas[Tune::key($id, 'q8_0', 256, 256, $b, 'mmq')] = 30.0;
+        $meas[Tune::key($id, 'q8_0', 256, 256, $b, 'exact')] = 50.0;
+    }
+    $c = Tune::conclude($products, $meas, $id, [1, 2, 4, 8, 16, 32], ['llama.cpp', 'exact']);
+    check($c['kernel'] === 'mixed' && $c['q4k_mma_rows'] === '3:16', json_encode($c));   // (B=2: 20 against 20: not 3% faster)
+    check($c['choices']['q4_k|256x512'] === [1 => 'mmvq', 2 => 'mmvq', 4 => 'marlin', 8 => 'marlin', 16 => 'marlin', 32 => 'mmq'] && $c['choices']['q8_0|256x256'][4] === 'mmvq', json_encode($c['choices']));
+    check($c['step_us'][8] === 4 * 20.0 + 2 * 8.0, json_encode($c['step_us']));
+    foreach ($bs as $b) $meas[Tune::key($id, 'q4_k', 256, 512, $b, 'exact')] = 500.0;
+    $c = Tune::conclude($products, $meas, $id, [1, 2, 4, 8, 16, 32], ['llama.cpp', 'exact']);
+    check($c['kernel'] === 'llama.cpp' && $c['q4k_mma_rows'] === 'none' && !isset($c['choices']), json_encode($c));
+});

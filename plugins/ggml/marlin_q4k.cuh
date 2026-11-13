@@ -1,14 +1,15 @@
-// A Marlin-style product of a Q4_K weight by up to 32 activation rows on ggml-cuda (docs/design/marlin-q4k.md): the weight repacked once into the
-// A-fragment order of ggml-cuda/mma.cuh's tile<16,8,half2> (4.5 bits a weight, the 6-bit scales kept packed), unpacked in registers, the
-// activation staged as fp16 in shared memory. Used by the plugin (marlin.cu) and by tools/kbench/marlin_q4k.cu. Needs ggml-cuda's common.cuh and
-// mma.cuh (include ggml/src and ggml/src/ggml-cuda); NVIDIA's mma layouts only (the repack follows get_i/get_j of the NVIDIA tiles).
+// A Marlin-style product of a Q4_K weight by up to 32 activation rows on ggml-cuda (docs/design/marlin-q4k.md): the weight read in ggml's own
+// block_q4_K rows (ORIG, what the plugin uses since round 34) or repacked into the A-fragment order of ggml-cuda/mma.cuh's tile<16,8,half2>
+// (round 32; tools/kbench/marlin_q4k.cu), unpacked in registers, the activation staged as fp16 in shared memory. Needs ggml-cuda's common.cuh
+// and mma.cuh (include ggml/src and ggml/src/ggml-cuda); NVIDIA's mma layouts only (the fragments follow get_i/get_j of the NVIDIA tiles).
 //
 // Numerics (per output y = sum_k w_k x_k, S = sum_k |w_k x_k|):
 //   - the weight: each value d*sc*q - dmin*m in fp16 (one rounding of an fma: relative 2^-11; fp16 subnormals below 6.1e-5);
 //   - the activation: per row and per K slice of one superblock (256 values) scaled by a power of two so that its largest magnitude is in [1, 2)
 //     (no overflow whatever the range), then rounded to fp16 (relative 2^-11 for values within 2^14 of that largest);
 //   - products by the tensor cores, accumulated in fp32; with H (more than 8 rows) the 64 products of a chunk are summed in fp16 first;
-//   - the K slices' partial sums (unscaled exactly) added into y with atomicAdd: not deterministic.
+//   - the K slices' partial sums (unscaled exactly) added into y with atomicAdd: not deterministic. Deterministic instead (part != nullptr): each
+//     slice's sums stored in part[slice][B][N] and added in slice order by q4k_mma_reduce (round 34: its cost in docs/design/marlin-q4k.md).
 //   The weight's scales must leave |w| <= 256 (q4k_mma_repack checks it): no fp16 overflow, also not in H's sums (64 * 2 * 256 < 65504).
 //   Measured against a Float64 product of the dequantised weight: |error| / S about 1e-4; the matmul precision 'medium' allows 2^-8 + 2^-17 + K 2^-24.
 #pragma once
@@ -128,41 +129,64 @@ static __global__ void __launch_bounds__(32) q4k_mma_stage_x(const float *__rest
 // slice of one superblock of K (blockIdx.y). Its slice of x (q4k_mma_stage_x) is staged in shared memory once and serves all its row groups; each
 // warp streams its weight tiles with the next tile's loads in flight. The slices' sums are added into y with atomicAdd (y zeroed by q4k_mma_stage_x).
 // blockDim (32, WARPS) (mma.cuh's tiles index lanes by threadIdx.x). N: a multiple of WARPS*MT*16. Dynamic shared memory: q4k_mma_smem().
-template <int NT> static inline size_t q4k_mma_smem() { return (size_t)NT * 8 * (256 + 8) * 2 + NT * 8 * 4; }
+//
+// ORIG (round 34): the weight as ggml holds it (block_q4_K rows, no repacking: the same memory serves ggml's MMVQ/MMQ, so a model whose products
+// use both needs it once). Lane (g, t) of 64-column chunk c reads, of rows g and g+8, the bytes 4t..4t+3 and 16+4t..16+4t+3 of the chunk's 32
+// quant bytes (4-byte loads; a warp reads whole 32-byte sectors): the low nibbles of word w are the columns L = 64c + 4t + 16w + {0..3} (sub-block
+// 2c), the high nibbles L + 32 (sub-block 2c + 1). mma step s takes word s % 2, low nibbles for s < 2, high for s >= 2: A x[0], x[1] (rows g,
+// g+8) are the columns (L, L+2), x[2], x[3] (L+1, L+3) (nibble pairs 0 and 2, or 1 and 3), and its B fragment the activation's L..L+3 permuted
+// alike. The activation rows in shared memory are 256 + 16 halves apart: the 8-byte B loads of a half-warp (4 rows, 4 lanes t) are conflict free.
+template <int NT, bool ORIG = false> static inline size_t q4k_mma_smem() { return (size_t)NT * 8 * (256 + (ORIG ? 16 : 8)) * 2 + NT * 8 * 4; }
 
-template <int MT, int NT, int WARPS, bool H, int MINB>
+template <int MT, int NT, int WARPS, bool H, int MINB, bool ORIG = false>
 static __global__ void __launch_bounds__(WARPS * 32, MINB) q4k_mma_kernel(const uint4 *__restrict__ qw, const half *__restrict__ xh, const int *__restrict__ xe,
-                                                                         float *__restrict__ y, const int K, const int N, const int B, const int rpt)
+                                                                         float *__restrict__ y, const int K, const int N, const int B, const int rpt,
+                                                                         float *__restrict__ part = nullptr)
 {
 	const int sb_slice = 1;
 	using namespace ggml_cuda_mma;
 	extern __shared__ __align__(16) half xs[];
-	const int stride = sb_slice * 256 + 8;   // halves; bytes = 16 mod 128: the 8-lane phases of the 8-byte B loads are conflict free
+	const int stride = sb_slice * 256 + (ORIG ? 16 : 8);   // halves; repacked: bytes = 16 mod 128, the 8-lane phases of the 8-byte B loads are conflict free
 	int *xexp = (int *)(xs + NT * 8 * stride);   // per activation row: the largest magnitude's bits, then its exponent
 	const uint4 *__restrict__ meta = qw + (size_t)N * K / 32;
 	const int lane = threadIdx.x, warp = threadIdx.y, g = lane / 4, t = lane % 4, tid = warp * 32 + lane;
 	const int nsb = K / 256, nc = K / 64;
-	const int sb0 = blockIdx.y * sb_slice, sbn = min(sb_slice, nsb - sb0);
-	const int rg0 = blockIdx.x * rpt, nr = min(rpt, N / (16 * MT * WARPS) - rg0);
+	const int kslice = ORIG ? blockIdx.x : blockIdx.y, rgroup = ORIG ? blockIdx.y : blockIdx.x;   // (ORIG: the K slices of a row group run together)
+	const int sb0 = kslice * sb_slice, sbn = min(sb_slice, nsb - sb0);
+	const int rg0 = rgroup * rpt, nr = min(rpt, N / (16 * MT * WARPS) - rg0);
 	auto tile_of = [&](int r) { return ((rg0 + r) * WARPS + warp) * MT; };
 
 	uint4 wq[MT][4], mq[MT][2];
 	auto load_sb = [&](int it, uint4 (&w)[MT][4], uint4 (&m)[MT][2]) {
 		const int tile0 = tile_of(it / sbn), sb = it % sbn;
+		if constexpr (ORIG) {
 #pragma unroll
-		for (int mt = 0; mt < MT; mt++) {
-			const uint4 *p = qw + ((size_t)(tile0 + mt) * nc + (size_t)(sb0 + sb) * 4) * 32 + lane;
+			for (int mt = 0; mt < MT; mt++) {
+				const uint8_t *b0 = (const uint8_t *)qw + ((size_t)((tile0 + mt) * 16 + g) * nsb + sb0 + sb) * 144, *b1 = b0 + (size_t)8 * nsb * 144;
+				m[mt][0] = __ldg((const uint4 *)b0);
+				m[mt][1] = __ldg((const uint4 *)b1);
 #pragma unroll
-			for (int c = 0; c < 4; c++) w[mt][c] = __ldg(p + c * 32);
-			const uint4 *pm = meta + ((size_t)(tile0 + mt) * nsb + sb0 + sb) * 16;
-			m[mt][0] = __ldg(pm + g);
-			m[mt][1] = __ldg(pm + g + 8);
+				for (int c = 0; c < 4; c++) {
+					const uint2 u0 = __ldg((const uint2 *)(b0 + 16 + 32 * c + 8 * t)), u1 = __ldg((const uint2 *)(b1 + 16 + 32 * c + 8 * t));
+					w[mt][c] = make_uint4(u0.x, u0.y, u1.x, u1.y);
+				}
+			}
+		} else {
+#pragma unroll
+			for (int mt = 0; mt < MT; mt++) {
+				const uint4 *p = qw + ((size_t)(tile0 + mt) * nc + (size_t)(sb0 + sb) * 4) * 32 + lane;
+#pragma unroll
+				for (int c = 0; c < 4; c++) w[mt][c] = __ldg(p + c * 32);
+				const uint4 *pm = meta + ((size_t)(tile0 + mt) * nsb + sb0 + sb) * 16;
+				m[mt][0] = __ldg(pm + g);
+				m[mt][1] = __ldg(pm + g + 8);
+			}
 		}
 	};
 	load_sb(0, wq, mq);   // (the first weights in flight while the activation is staged)
 
 	// the activation's slice, as q4k_mma_stage_x made it
-	if (tid < NT * 8) xexp[tid] = tid < B ? xe[(size_t)tid * nsb + blockIdx.y] : 0;
+	if (tid < NT * 8) xexp[tid] = tid < B ? xe[(size_t)tid * nsb + kslice] : 0;
 	for (int i = tid; i < NT * 8 * 32; i += WARPS * 32) {   // (32 uint4s a row)
 		const int n = i / 32, k8 = i % 32;
 		const uint4 v = n < B ? *(const uint4 *)(xh + (size_t)n * K + (size_t)sb0 * 256 + k8 * 8) : make_uint4(0, 0, 0, 0);
@@ -180,6 +204,16 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) q4k_mma_kernel(const 
 			tile<8, 8, half2> Bt[NT][4];
 #pragma unroll
 			for (int nt = 0; nt < NT; nt++) {
+				if constexpr (ORIG) {
+#pragma unroll
+					for (int s = 0; s < 4; s++) {
+						const uint2 v = *(const uint2 *)(xs + (nt * 8 + g) * stride + sb * 256 + c * 64 + 8 * t + 4 * (s % 2) + 32 * (s / 2));
+						const uint32_t lo = __byte_perm(v.x, v.y, 0x5410), hi = __byte_perm(v.x, v.y, 0x7632);
+						Bt[nt][s].x[0] = *(const half2 *)&lo;
+						Bt[nt][s].x[1] = *(const half2 *)&hi;
+					}
+					continue;
+				}
 				const half *xb = xs + (nt * 8 + g) * stride + sb * 256 + c * 64 + 16 * t;
 				const uint4 v0 = *(const uint4 *)(xb), v1 = *(const uint4 *)(xb + 8);
 				Bt[nt][0].x[0] = *(const half2 *)&v0.x; Bt[nt][0].x[1] = *(const half2 *)&v0.y;
@@ -189,20 +223,38 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) q4k_mma_kernel(const 
 			}
 #pragma unroll
 			for (int mt = 0; mt < MT; mt++) {
-				half2 s0, m0, s1, m1;
-				if (c == 0) { q4k_mma_row_scales<0>(mq[mt][0], t >> 1, s0, m0); q4k_mma_row_scales<0>(mq[mt][1], t >> 1, s1, m1); }
-				if (c == 1) { q4k_mma_row_scales<1>(mq[mt][0], t >> 1, s0, m0); q4k_mma_row_scales<1>(mq[mt][1], t >> 1, s1, m1); }
-				if (c == 2) { q4k_mma_row_scales<2>(mq[mt][0], t >> 1, s0, m0); q4k_mma_row_scales<2>(mq[mt][1], t >> 1, s1, m1); }
-				if (c == 3) { q4k_mma_row_scales<3>(mq[mt][0], t >> 1, s0, m0); q4k_mma_row_scales<3>(mq[mt][1], t >> 1, s1, m1); }
+				half2 s0, m0, s1, m1, s0h, m0h, s1h, m1h;   // (ORIG: rows g and g+8, sub-blocks 2c (s0, s1) and 2c + 1 (s0h, s1h))
+				const int hsel = ORIG ? 0 : t >> 1;
+				if (c == 0) { q4k_mma_row_scales<0>(mq[mt][0], hsel, s0, m0); q4k_mma_row_scales<0>(mq[mt][1], hsel, s1, m1); }
+				if (c == 1) { q4k_mma_row_scales<1>(mq[mt][0], hsel, s0, m0); q4k_mma_row_scales<1>(mq[mt][1], hsel, s1, m1); }
+				if (c == 2) { q4k_mma_row_scales<2>(mq[mt][0], hsel, s0, m0); q4k_mma_row_scales<2>(mq[mt][1], hsel, s1, m1); }
+				if (c == 3) { q4k_mma_row_scales<3>(mq[mt][0], hsel, s0, m0); q4k_mma_row_scales<3>(mq[mt][1], hsel, s1, m1); }
+				if constexpr (ORIG) {
+					if (c == 0) { q4k_mma_row_scales<0>(mq[mt][0], 1, s0h, m0h); q4k_mma_row_scales<0>(mq[mt][1], 1, s1h, m1h); }
+					if (c == 1) { q4k_mma_row_scales<1>(mq[mt][0], 1, s0h, m0h); q4k_mma_row_scales<1>(mq[mt][1], 1, s1h, m1h); }
+					if (c == 2) { q4k_mma_row_scales<2>(mq[mt][0], 1, s0h, m0h); q4k_mma_row_scales<2>(mq[mt][1], 1, s1h, m1h); }
+					if (c == 3) { q4k_mma_row_scales<3>(mq[mt][0], 1, s0h, m0h); q4k_mma_row_scales<3>(mq[mt][1], 1, s1h, m1h); }
+				}
 				const uint32_t ws[4] = { wq[mt][c].x, wq[mt][c].y, wq[mt][c].z, wq[mt][c].w };
 				tile<16, 8, half2> Dh[NT / 2 > 0 ? NT / 2 : 1];   // H: fp16 sums of one 64-column chunk, 16 activation rows a tile
 #pragma unroll
 				for (int s = 0; s < 4; s++) {
 					tile<16, 8, half2> A;
+					if constexpr (ORIG) {
+						const uint32_t w0 = ws[s % 2], w1 = ws[2 + s % 2];   // rows g and g+8, word s % 2
+						if (s < 2) {
+							A.x[0] = q4k_mma_pair<0>(w0, s0, m0); A.x[1] = q4k_mma_pair<0>(w1, s1, m1);
+							A.x[2] = q4k_mma_pair<2>(w0, s0, m0); A.x[3] = q4k_mma_pair<2>(w1, s1, m1);
+						} else {
+							A.x[0] = q4k_mma_pair<1>(w0, s0h, m0h); A.x[1] = q4k_mma_pair<1>(w1, s1h, m1h);
+							A.x[2] = q4k_mma_pair<3>(w0, s0h, m0h); A.x[3] = q4k_mma_pair<3>(w1, s1h, m1h);
+						}
+					} else {
 					A.x[0] = q4k_mma_pair<0>(ws[s], s0, m0);
 					A.x[1] = q4k_mma_pair<1>(ws[s], s1, m1);
 					A.x[2] = q4k_mma_pair<2>(ws[s], s0, m0);
 					A.x[3] = q4k_mma_pair<3>(ws[s], s1, m1);
+					}
 					if constexpr (H) {
 #pragma unroll
 						for (int np = 0; np < NT / 2; np++) {
@@ -236,7 +288,11 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) q4k_mma_kernel(const 
 #pragma unroll
 					for (int l = 0; l < 4; l++) {
 						const int row = (tile0 + mt) * 16 + D[mt][nt].get_i(l), col = nt * 8 + D[mt][nt].get_j(l);
-						if (col < B) atomicAdd(y + (size_t)col * N + row, D[mt][nt].x[l] * __int_as_float((127 + xexp[col]) << 23));
+						if (col < B) {
+							const float v = D[mt][nt].x[l] * __int_as_float((127 + xexp[col]) << 23);
+							if (part) part[((size_t)kslice * B + col) * N + row] = v;
+							else atomicAdd(y + (size_t)col * N + row, v);
+						}
 						D[mt][nt].x[l] = 0.0f;
 					}
 		}
@@ -249,4 +305,33 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) q4k_mma_kernel(const 
 			}
 		}
 	}
+}
+
+// y[B][N] = the sum of part[S][B][N] over its S slices in slice order (q4k_mma_kernel's deterministic form). One thread an element.
+static __global__ void q4k_mma_reduce(const float *__restrict__ part, float *__restrict__ y, const int S, const int BN)
+{
+	const int e = blockIdx.x * blockDim.x + threadIdx.x;
+	if (e >= BN) return;
+	float acc = 0.0f;
+	for (int s = 0; s < S; s++) acc += part[(size_t)s * BN + e];
+	y[e] = acc;
+}
+
+// whether the Q4_K rows [R0, R1) of w (K columns) are within the kernel's range: no dequantised value beyond 256 in magnitude (fp16)
+static inline bool q4k_mma_in_range(const block_q4_K *w, int64_t K, int64_t R0, int64_t R1)
+{
+	const int64_t nb = K / 256;
+	for (int64_t r = R0; r < R1; r++) for (int64_t sb = 0; sb < nb; sb++) {
+		const block_q4_K &b = w[r * nb + sb];
+		ggml_fp16_t dd[2];
+		memcpy(dd, &b, 4);   // (d, dmin)
+		const float d = fabsf(ggml_fp16_to_fp32(dd[0])), dm = fabsf(ggml_fp16_to_fp32(dd[1]));
+		for (int j = 0; j < 8; j++) {
+			const uint8_t *q = b.scales;
+			const int sc = j < 4 ? q[j] & 63 : (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+			const int mn = j < 4 ? q[j + 4] & 63 : (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+			if (!(d * sc * 15 + dm * mn <= 256.0f)) return false;
+		}
+	}
+	return true;
 }

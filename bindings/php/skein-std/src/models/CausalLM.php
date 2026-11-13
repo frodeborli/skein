@@ -96,7 +96,7 @@ abstract class CausalLM
     {
         $this->config = $config;
         $this->cacheDtype = $cacheDtype ?? $dtype;
-        if ($numerics !== 'exact' && $numerics !== 'llama.cpp' && $numerics !== 'auto') throw new \ValueError("numerics must be 'exact', 'llama.cpp' or 'auto', not '$numerics'");
+        if (!in_array($numerics, ['exact', 'llama.cpp', 'mixed', 'auto'], true)) throw new \ValueError("numerics must be 'exact', 'llama.cpp', 'mixed' or 'auto', not '$numerics'");
         $this->numerics = $numerics;
         $this->settings = new Settings();
     }
@@ -114,7 +114,7 @@ abstract class CausalLM
      * The model's shared settings: whoever holds the model configures it, and every Generator of it (with every fiber that generates through them)
      * runs under them. $settings: an array or a Context (a bundle of settings): the keys of Graph::config() (batching, max_batch, max_batch_tokens,
      * priority, matmul_precision, deterministic, fused_kernels, stages: a pipeline stage's own limits), and 'slots' (the sequences a Generator serves
-     * at once: an int, or 'auto': as many as fit next to the weights; null: one sequence, no pools) and 'numerics' ('exact', 'llama.cpp', 'auto';
+     * at once: an int, or 'auto': as many as fit next to the weights; null: one sequence, no pools) and 'numerics' ('exact', 'llama.cpp', 'mixed', 'auto';
      * see the constructor). A null value unsets a key. A change applies from the next batch of the model's Generators: calls in flight finish under
      * the old settings; a new precision compiles its plan at the next run, new numerics make the step graph again, and a new number of slots takes
      * effect when no sequence holds one (the pools are then made again). Returns the resolved settings (with no argument: only that), which config()
@@ -130,7 +130,7 @@ abstract class CausalLM
             $graph = [];
             foreach ($settings as $k => $v) {
                 if ($k === 'numerics') {
-                    if ($v !== null && $v !== 'exact' && $v !== 'llama.cpp' && $v !== 'auto') throw new \ValueError("numerics must be 'exact', 'llama.cpp' or 'auto', not " . json_encode($v));
+                    if ($v !== null && !in_array($v, ['exact', 'llama.cpp', 'mixed', 'auto'], true)) throw new \ValueError("numerics must be 'exact', 'llama.cpp', 'mixed' or 'auto', not " . json_encode($v));
                 } elseif ($k === 'slots') {
                     if ($v !== null && $v !== 'auto' && !(is_int($v) && $v >= 0)) throw new \ValueError("slots is a number of sequences, or 'auto', not " . json_encode($v));
                 } elseif (in_array($k, self::GRAPH_KEYS, true)) {
@@ -201,8 +201,10 @@ abstract class CausalLM
      * (when the model's are 'auto' and not configured) and its default max_batch (B*); what config() sets explicitly wins. A Generator of a model never
      * tuned reads the default cache, if there is one, without measuring. $devices: targets ("ggml:ggml-cuda:0"); default the GPUs of the loaded
      * backends (else the first CPU device). On ggml-cuda the products are also measured as MMQ up to 8 rows (where ggml takes MMVQ): the batch from
-     * which MMQ wins per weight type becomes the Generators' backend option mmq_from. Returns the conclusions: target => ['kernel', 'max_batch',
-     * 'b_star', 'mmq_from' => [type => B], 'step_us' => [B => us]].
+     * which MMQ wins per weight type becomes the Generators' backend option mmq_from; and the rows for which the plugin's own Q4_K product wins
+     * become q4k_mma_rows (numerics 'mixed', the kernel 'mixed' of the conclusions: each product with the fastest kernel). Returns the conclusions:
+     * target => ['kernel', 'max_batch', 'b_star', 'mmq_from' => [type => B], 'q4k_mma_rows' => 'from:to' | 'none', 'step_us' => [B => us],
+     * 'choices' => [type|KxN => [B => kernel]]].
      */
     public function autoTune(string $cacheFile, ?array $devices = null, array $batches = Tune::BATCHES): array
     {
@@ -241,8 +243,9 @@ abstract class CausalLM
                     $mine = array_unique(array_map(fn($kn) => Tune::kernelOf($type, $kn), $kernels));
                     if (str_contains($target, 'cuda') && Tune::kernelOf($type, 'llama.cpp') !== 'exact') $mine[] = 'mmq';   // (ggml-cuda: its MMQ against its MMVQ up to 8 rows)
                     $bs = in_array('mmq', $mine, true) ? array_unique([...$batches, 2, 3, 4, 5, 6, 7, 8]) : $batches;   // (the crossover: every B up to 8)
+                    $marlin = $type === 'q4_k' && in_array('mmq', $mine, true);   // (ggml-cuda: a q4_k weight's 'exact' is the plugin's product, a candidate at every B)
                     foreach ($bs as $b) foreach ($mine as $kn) {
-                        if ($kn === 'mmq' && ($b < 2 || $b > 8) || $kn === 'exact' && !in_array($b, $batches, true)) continue;
+                        if ($kn === 'mmq' && ($b < 2 || $b > 8) || $kn === 'exact' && !$marlin && !in_array($b, $batches, true)) continue;
                         $mk = Tune::key($id, $type, (int)$k, (int)$n, $b, $kn);
                         if (!isset($data['measurements'][$mk])) $data['measurements'][$mk] = round(Tune::measure($this, $name, $target, $b, $kn), 2);
                     }
@@ -285,7 +288,7 @@ abstract class CausalLM
     /** this model with its numerics set (a copy: the weights are shared) */
     public function withNumerics(string $numerics): static
     {
-        if ($numerics !== 'exact' && $numerics !== 'llama.cpp' && $numerics !== 'auto') throw new \ValueError("numerics must be 'exact', 'llama.cpp' or 'auto', not '$numerics'");
+        if (!in_array($numerics, ['exact', 'llama.cpp', 'mixed', 'auto'], true)) throw new \ValueError("numerics must be 'exact', 'llama.cpp', 'mixed' or 'auto', not '$numerics'");
         $c = clone $this;
         $c->numerics = $numerics;
         $c->quantised = null;

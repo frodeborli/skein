@@ -708,3 +708,34 @@ form is kept (no reshape around the product). Metal's scaling stops at B = 4 for
 - Found, not fixed: ggml-vulkan's batched products (more than 8 rows) of a block-quantised weight stage the activation as Float16: rows beyond its
   range (1e5) or below its normals (1e-30) come out wrong (|error| / sum |w x| 0.2-0.26). As Metal's; tests/ggml/q4k_products.phpt leaves those
   rows out for vulkan and metal.
+
+## Round 34: numerics 'mixed'; the ONNX op models on ggml; weights folded once
+
+- Numerics `mixed` (SK_NUMERICS_MIXED; what `auto` resolves to under the priority 'fastest' on ggml-cuda and ggml-cpu): the graph keeps its Q8_1
+  activation quantisations and the plugin may run a product with another kernel than llama.cpp's. On ggml-cuda a Q4_K product of `q4k_mma_rows`
+  rows (plan option `<from>:<to>`, default 3:32; CausalLM::autoTune() measures it per device) is the plugin's own (marlin.cu) of the Q8_1
+  activation's source; every other product is ggml's MMVQ/MMQ as under `llama.cpp`. A plan for 1 or 2 rows has no own nodes and is one graph
+  (stats()' backend_info: nodes, own_nodes, parts), so ggml-cuda keeps its fused gate+up+GLU MMVQ there. `llama.cpp` stays llama.cpp's bit for bit.
+- The plugin's product reads the Q4_K weight as ggml holds it (marlin_q4k.cuh ORIG): with the round-32 repacking, a 27B whose B=1/2 plans use
+  MMVQ and B>=3 plans the plugin's product held its FFN weights twice and did not fit ("no memory for the weights" at B=4). A lane reads 8
+  bytes of two rows' quants a chunk (both nibbles: two sub-blocks, so two scale decodes a row and chunk), the B fragment permuted to match.
+  As first written it was 15-20% slower than the repacked kernel (79 against 69 us at B=1 on the 27B's gate weight); not the extra scale
+  decodes (removing them changed nothing) but the order of the blocks: with the K slices of a row group launched together (grid x = K slice)
+  the 144-byte blocks of a row are read by neighbouring blocks, and it is within 1-9% of the repacked kernel (69.5/71.4/73.3/81.0/113.4 us at
+  B=1/4/8/16/32 against 68.9/69.3/72.3/78.1/104.2).
+- The own nodes are moved as early as their operands allow (group_own_ops: a layer's q, k, v products and its gate and up products together),
+  and a part of views alone is not given to ggml: Llama-3.2-1B at B=4, 97 -> 57 parts.
+- Deterministic (the policy `deterministic`): the plugin's product stores each K slice's sums and adds them in slice order (q4k_mma_reduce)
+  instead of atomicAdd; also under 'exact' it was not offered before (the dense weight instead). +9-12% a product at 1 row, +70-83% at 32.
+- The 27B Q4_K_M on the 3090 (`runs/r34`), decode tok/s at B=1/2/4/8 35.2/60.4/83.6/124.6 -> 35.3/59.7/100.3/144.3, chat 1/2/4/8 users
+  33.6/52.3/72.8/106.7 -> 33.4/52.2/90.5/127.8 (tables, autoTune entries and greedy agreement: docs/design/marlin-q4k.md, round 34).
+- The 141 ONNX op models (tests/onnx): 138 run on ggml-cpu, ggml-cuda and ggml-vulkan and agree with the reference (3 are opaque). What it took:
+  Int8/UInt8/Int16/UInt16 and Bool values held (held(): integers as Int32, Bool as Float32 0/1, converted where values cross into and out of
+  ggml memory), floor_divide and remainder (corrected quotient), prod (a tree of products), flip and negative slice steps (get_rows of reversed
+  or stepped indices), take() along any axis with negative indices (an out-of-bounds get_rows aborted ggml-cpu), topk of several rows, of the
+  smallest and along any axis, products whose batch dimensions both broadcast, 5-D values whose two outermost dimensions are not told apart
+  (held as 4: reshapes, concat along an inner axis, broadcasts). Test: ggml/onnx_ops.phpt.
+- A weight made of captured tensors only (an FP8 weight times its per-channel or block scales: load()'s expression) was multiplied out on the
+  device at every run (the FP8 bytes converted once to Float32, the scale product each step). Now made on the host once per plan (folded():
+  casts to Float32, reshapes, take() of captured indices, + - * / with broadcasting, rounded as the reference rounds) and shared like a
+  dequantised weight. An NVFP4 weight divided by its global scale stays NVFP4: the product, then the division. Test: ggml/folded_weights.phpt.

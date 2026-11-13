@@ -1,5 +1,5 @@
 --TEST--
-The setting 'numerics' (activation quantisations: a cast to Q8_1 read back): unset, as written; 'exact' removes them (bit for bit the graph without them); 'llama.cpp' keeps them; 'auto' keeps them only on a device with integer products of quantised activations under the priority 'fastest' (the reference backend has none: exact); per stage; refused values
+The setting 'numerics' (activation quantisations: a cast to Q8_1 read back): unset, as written; 'exact' removes them (bit for bit the graph without them); 'llama.cpp' keeps them; 'auto' keeps them only on a device with integer products of quantised activations under the priority 'fastest' (the reference backend has none: exact), and so does 'mixed' under any priority; per stage; refused values
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
@@ -24,7 +24,7 @@ $exact = $v((new Graph(['y' => $plain]))->withBackend('reference'));
 echo "exact product: $exact\n";
 $g = (new Graph(['y' => $y]))->withBackend('reference');
 echo "unset: ", $v($g), "\n";
-foreach (['exact', 'llama.cpp', 'auto'] as $n) {
+foreach (['exact', 'llama.cpp', 'auto', 'mixed'] as $n) {
     $g->config(['numerics' => $n]);
     echo "$n: ", $v($g), " (config: ", $g->config()['numerics'], ")\n";
 }
@@ -49,9 +49,10 @@ unset: 0
 exact: 18.6 (config: exact)
 llama.cpp: 0 (config: llama.cpp)
 auto: 18.6 (config: auto)
+mixed: 18.6 (config: mixed)
 llama.cpp, accurate: 0
 exact is the graph without them, bit for bit: yes
 unset again: 0 (config: null)
 stage 0 exact: 18.6 [{"numerics":"exact"}]
-numerics is 'exact', 'llama.cpp' or 'auto', not 'fast'
-numerics is 'exact', 'llama.cpp' or 'auto', not 'q8'
+numerics is 'exact', 'llama.cpp', 'mixed' or 'auto', not 'fast'
+numerics is 'exact', 'llama.cpp', 'mixed' or 'auto', not 'q8'

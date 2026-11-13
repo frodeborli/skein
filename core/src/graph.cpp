@@ -466,15 +466,16 @@ struct Policy {
 
 const char *numerics_name(int32_t n)
 {
-	return n == SK_NUMERICS_EXACT ? "exact" : n == SK_NUMERICS_LLAMACPP ? "llama.cpp" : n == SK_NUMERICS_AUTO ? "auto" : "as written";
+	return n == SK_NUMERICS_EXACT ? "exact" : n == SK_NUMERICS_LLAMACPP ? "llama.cpp" : n == SK_NUMERICS_AUTO ? "auto" : n == SK_NUMERICS_MIXED ? "mixed" : "as written";
 }
 
 /* whether a program under numerics `num` and priority `prio` keeps its activation quantisations on backend be's device `device` (empty: the backend's
- * first): 'auto' keeps them where the device has integer products of Q8_1 activations (SK_DEVICE_Q8_1_PRODUCTS) and the priority is 'fastest' */
+ * first): 'auto' keeps them where the device has integer products of Q8_1 activations (SK_DEVICE_Q8_1_PRODUCTS) and the priority is 'fastest'
+ * (as 'mixed': resolve_auto()) */
 bool keeps_q8_1(int32_t num, int32_t prio, BackendRec *be, const std::string &device)
 {
-	if (num != SK_NUMERICS_AUTO) return num != SK_NUMERICS_EXACT;
-	if (prio != SK_PRIORITY_FASTEST || !be || !be->b.devices) return false;
+	if (num != SK_NUMERICS_AUTO && num != SK_NUMERICS_MIXED) return num != SK_NUMERICS_EXACT;
+	if ((num == SK_NUMERICS_AUTO && prio != SK_PRIORITY_FASTEST) || !be || !be->b.devices) return false;   /* ('mixed': on such a device under any priority) */
 	const sk_backend_device *ds = nullptr;
 	size_t n = 0;
 	if (be->b.devices(be->b.state, &ds, &n) != SK_OK) { clear_error(); return false; }
@@ -500,8 +501,9 @@ static bool policy_value(const std::string &k, std::string v, Policy &pol)
 		if (v == "exact") pol.num = SK_NUMERICS_EXACT;
 		else if (v == "llama.cpp") pol.num = SK_NUMERICS_LLAMACPP;
 		else if (v == "auto") pol.num = SK_NUMERICS_AUTO;
+		else if (v == "mixed") pol.num = SK_NUMERICS_MIXED;
 		else if (v == "default" || v.empty()) pol.num = -1;
-		else { fail(SK_E_VALUE, "numerics is 'exact', 'llama.cpp' or 'auto', not '%s'", v.c_str()); return false; }
+		else { fail(SK_E_VALUE, "numerics is 'exact', 'llama.cpp', 'mixed' or 'auto', not '%s'", v.c_str()); return false; }
 		return true;
 	}
 	if (k == "batching") {
@@ -700,7 +702,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 	std::vector<std::string> options = options_in;
 	Policy pol;
 	if (!resolve_policy(ctx, options, pol)) return nullptr;
-	if (pol.num == SK_NUMERICS_AUTO && be != &placer_rec) pol.num = keeps_q8_1(pol.num, pol.prio, be, pol.device) ? SK_NUMERICS_LLAMACPP : SK_NUMERICS_EXACT;   /* (resolved for the device; a placement resolves it per stage) */
+	if (pol.num == SK_NUMERICS_AUTO && be != &placer_rec) pol.num = keeps_q8_1(pol.num, pol.prio, be, pol.device) ? SK_NUMERICS_MIXED : SK_NUMERICS_EXACT;   /* (resolved for the device; a placement resolves it per stage) */
 	std::string key = b->key + spec_key;
 	std::shared_ptr<Prog> prog = sprog ? sprog : b->prog;  
 	std::shared_ptr<Compiled> c;
@@ -956,7 +958,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 	/* the numerics resolved for this backend's device: activation quantisations removed (exact) or kept */
 	bool strip = b->has_q8_1 && !keeps_q8_1(pol.num, pol.prio, be, pol.device);
 	Policy rp = pol;
-	if (rp.num == SK_NUMERICS_AUTO) rp.num = strip ? SK_NUMERICS_EXACT : SK_NUMERICS_LLAMACPP;
+	if (rp.num == SK_NUMERICS_AUTO) rp.num = strip ? SK_NUMERICS_EXACT : SK_NUMERICS_MIXED;
 	std::string rkey = be->name + '\0' + rp.key() + (strip ? "x" : "") + (sc ? sc->sig : std::string());   /* (claims may depend on the policy: the precision of products, fused kernels; and with sc on the sizes) */
 	auto it = b->resolved.find(rkey);
 	if (it != b->resolved.end()) { rp.apply(it->second->prog->p); return it->second; }
@@ -2014,7 +2016,7 @@ SK_API sk_status sk_graph_config_json(sk_graph *g, char **json_out)
 		e["max_batch"] = std::to_string(sp.max_batch);
 		e["max_batch_tokens"] = std::to_string(sp.max_batch_tokens);
 		BackendRec *be = sg->backend.empty() ? nullptr : backend_find(sg->backend.c_str());
-		if (sp.num == SK_NUMERICS_AUTO && be) sp.num = keeps_q8_1(sp.num, sp.prio, be, sp.device) ? SK_NUMERICS_LLAMACPP : SK_NUMERICS_EXACT;
+		if (sp.num == SK_NUMERICS_AUTO && be) sp.num = keeps_q8_1(sp.num, sp.prio, be, sp.device) ? SK_NUMERICS_MIXED : SK_NUMERICS_EXACT;
 		if (sp.num > 0) e["numerics"] = std::string("\"") + numerics_name(sp.num) + "\"";
 	}
 	{

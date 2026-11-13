@@ -93,7 +93,7 @@ final class Generator
         foreach ($this->tuneAt as $t => $sel) {
             $c = $this->source->tuned()[$t] ?? null;
             if (!$c) continue;
-            if ($num === 'auto' && $this->source->setting('numerics') === null && !isset($user['stages'][$sel]['numerics'])) $tuned['stages'][$sel]['numerics'] = $c['kernel'];
+            if ($num === 'auto' && $c['kernel'] !== 'mixed' && $this->source->setting('numerics') === null && !isset($user['stages'][$sel]['numerics'])) $tuned['stages'][$sel]['numerics'] = $c['kernel'];   // ('mixed': what 'auto' is at 'fastest')
             if (!isset($user['max_batch']) && !isset($user['stages'][$sel]['max_batch'])) $tuned['stages'][$sel]['max_batch'] = $c['max_batch'];
         }
         $want = array_replace_recursive($this->defaults, $tuned, $user, ['numerics' => $num]);
@@ -135,9 +135,10 @@ final class Generator
             $this->device = self::deviceOf('ggml', $options['device'] ?? (\Skein\backends()['ggml'][0] ?? throw new \RuntimeException('The ggml plugin has no device')));
         }
         $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1]);
-        if ($backend === 'ggml' && !isset($opts['mmq_from']) && ($mf = $model->tuned()[array_key_first($this->tuneAt)]['mmq_from'] ?? [])) {   // (the tuning's kernel choice: a plan option)
+        if ($backend === 'ggml' && !isset($opts['mmq_from']) && ($mf = $model->tuned()[array_key_first($this->tuneAt)]['mmq_from'] ?? [])) {   // (the tuning's kernel choice: plan options)
             $opts['mmq_from'] = implode(',', array_map(fn($t, $b) => Tune::ggmlType($t) . ":$b", array_keys($mf), $mf));
         }
+        if ($backend === 'ggml' && !isset($opts['q4k_mma_rows']) && ($mr = $model->tuned()[array_key_first($this->tuneAt)]['q4k_mma_rows'] ?? null)) $opts['q4k_mma_rows'] = $mr;
         $this->sampleK = (int)($options['sampleK'] ?? 0);
         $this->chunkAsked = (int)($options['prefillChunk'] ?? 512);
         $this->chunk = max(1, min($maxLen, $this->chunkAsked));

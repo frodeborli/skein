@@ -109,8 +109,10 @@ $model->config(['slots' => 8, 'max_batch' => 8, 'numerics' => 'llama.cpp']);   /
 - Keys: `batching`, `max_batch`, `max_batch_tokens`, `priority`, `matmul_precision`, `deterministic`, `fused_kernels`, `numerics`, `stages`; a model adds
   `slots`. A null value unsets a key.
 - `numerics` says what a graph's activation quantisations (a cast to Q8_1 that casts read back: llama.cpp's numerics) are: `'exact'` removes them,
-  `'llama.cpp'` keeps them, `'auto'` keeps them on a device with integer products of quantised activations (ggml-cuda, ggml-cpu) under the priority
-  `'fastest'` and removes them elsewhere; unset, they are as written. It resolves per device: each pipeline stage for its own.
+  `'llama.cpp'` keeps them (bit for bit llama.cpp's products), `'mixed'` keeps them and lets the backend run each such product with whatever kernel
+  is fastest for its weight type, shape and number of rows, whatever that kernel's contract (below), and `'auto'` is `'mixed'` on a device with
+  integer products of quantised activations (ggml-cuda, ggml-cpu) under the priority `'fastest'` and `'exact'` elsewhere; unset, they are as
+  written. It resolves per device: each pipeline stage for its own.
 - Once a graph's pipeline is made (its first batched call), `config()['stages']` gives each stage's resolved `max_batch`, `max_batch_tokens` and
   `numerics` by index; `config(['stages' => [0 => ['numerics' => 'exact']]])` pins a stage's.
 - A change applies from the next batch: calls in flight finish under the old settings. One that needs another plan (a matmul precision) compiles
@@ -155,9 +157,9 @@ $exact->stats()['plans'][0]['policy'];                   // the resolved setting
 ```
 `priority` is `'fastest'` (default), `'balanced'` or `'accurate'`: a soft choice among defined meanings, resolved per backend and device, which may
 change in later versions as faster methods appear. Today it means: Float32 matmul precision `'medium'` / `'high'` / `'highest'`; fused kernels
-with a tolerance contract (cuDNN's, ggml's and ONNX Runtime's fused attention) under fastest and balanced; determinism only under accurate; a GGUF
-model's numerics, when not given, llama.cpp's on ggml-cuda/cpu under fastest and exact otherwise (the resolved numerics are in `stats()` and
-`placement()`, `"metadata"`). Because 'fastest' may change, the resolved settings
+with a tolerance contract (cuDNN's, ggml's and ONNX Runtime's fused attention) under fastest and balanced; determinism only under accurate (or
+`deterministic: true`); a GGUF model's numerics, when not given, `'mixed'` on ggml-cuda/cpu under fastest and exact otherwise (the resolved
+numerics are in `stats()` and `placement()`, `"metadata"`). Because 'fastest' may change, the resolved settings
 are recorded (`stats()`, a `Checkpoint` given the training graph) and `Context::fromResolved($policy)` pins them exactly (`$checkpoint->context()`).
 
 **Matmul precision**
@@ -346,14 +348,25 @@ Any other `withBackend()` option is passed through.
 
 **Numerics of a GGUF model.** `exact`: Float32 activations and Float16 KV caches, as llama.cpp defines them. `llama.cpp` adds llama.cpp's Q8_1
 activation quantisation before quantised products (Q8_0 and K-quants). That enables ggml-cuda's and ggml-cpu's integer kernels: about 2–3× faster there,
-and larger models fit. `load()` gives `auto`, the default: the model's graphs carry the quantisations and the graph setting `numerics` (above) resolves
-them per device, so a pipeline over ggml-cuda and ggml-vulkan runs llama.cpp's numerics on the CUDA stage and exact ones on the Vulkan stage.
-`$generator->config()` shows what each stage resolved to.
+and larger models fit; the tokens are llama.cpp's. `mixed` (what `auto` resolves to under the priority `'fastest'`, the default, on ggml-cuda and
+ggml-cpu): each quantised product runs with the fastest kernel for its weight type, shape and rows. On ggml-cuda a Q4_K product of 3 to 32 rows is
+the plugin's own (marlin.cu: the activation's source staged as fp16, scaled per row and 256 columns by a power of two, fp32 sums; about 1e-4 of
+sum |w x|) and every other product llama.cpp's (MMVQ, MMQ of the Q8_1 activation): a pass of one or two rows (a decode step of one or two
+sequences) or of more than 32 is llama.cpp's bit for bit, other passes (a short prompt, a step of 3 to 32 sequences) are not, and a sequence's
+tokens can depend on what ran with it. On the 27B Q4_K_M (RTX 3090) this gives +20% decode tok/s at 4 sequences and +16% at 8 (round 34,
+docs/design/marlin-q4k.md); of four chat prompts, three give llama.cpp's greedy tokens for 64 tokens and one differs from token 32 on. `deterministic: true` keeps the choice and
+makes the plugin's product add its partial sums in a fixed order (+11 % a product at 1 row to +87 % at 32 on the 3090). `load()` gives `auto`, the
+default: the model's graphs carry the quantisations and the graph setting `numerics` (above) resolves them per device, so a pipeline over ggml-cuda
+and ggml-vulkan runs mixed numerics on the CUDA stage and exact ones on the Vulkan stage. `$generator->config()` shows what each stage resolved to;
+`config(['numerics' => 'llama.cpp'])` keeps llama.cpp's products everywhere.
 
 **Tuning.** `$model->autoTune($cacheFile)` measures the model's products on each GPU (ggml devices; or `autoTune($file, ['ggml:ggml-cuda:0'])`) at
-batch sizes 1 to 32 with each kernel (numerics `llama.cpp` and `exact`) and keeps the measurements and conclusions in one JSON file that every model
-and process shares (`devices` by backend, physical id, memory, driver series and plugin build; `measurements` by device, op, type, shape, B and
-kernel; `models`: per model and device the faster kernel and B*, the batch from which more rows a pass give less than 15% more tokens a second).
+batch sizes 1 to 32 with each kernel (numerics `llama.cpp` and `exact`; on ggml-cuda also MMQ up to 8 rows and the plugin's Q4_K product at every
+B) and keeps the measurements and conclusions in one JSON file that every model and process shares (`devices` by backend, physical id, memory,
+driver series and plugin build; `measurements` by device, op, type, shape, B and kernel; `models`: per model and device the faster kernel, B* (the
+batch from which more rows a pass give less than 15% more tokens a second) and, under `mixed`, the kernel chosen per product and B (`choices`) and
+the plan options that give it: `mmq_from` and `q4k_mma_rows`, the rows for which the plugin's Q4_K product is at least 3% faster than ggml's best).
+Without a tuning, `mixed` takes the plugin's Q4_K product from 3 to 32 rows on any CUDA device that runs it (compute capability 7.5 and later).
 Writes lock the file, read it again under the lock and replace it by a rename; a newer format is never rewritten. Entries already there are
 spot-checked and reused. The conclusions become the model's Generators' defaults per device (the numerics, when the model's are `auto`, and
 `max_batch` = B*); what `config()` sets wins. A model that is never tuned reads the default cache (`$SKEIN_TUNE`, else `<cache dir>/tune.json`;

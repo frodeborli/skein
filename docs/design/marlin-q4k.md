@@ -1,9 +1,10 @@
 # A Marlin-style Q4_K product for ggml-cuda (design round 31, built round 32)
 
-Status: **built** (round 32): `plugins/ggml/marlin_q4k.cuh` (repack and kernel), `plugins/ggml/marlin.cu` (the plugin's launcher on ggml-cuda's
-stream), the prototype and its timing `tools/kbench/marlin_q4k.cu`. The plugin runs it for a Q4_K product under numerics 'exact' at matmul
-precision 'medium' (priority 'fastest'). Under llama.cpp's numerics nothing changed. Whether the 27B (a llama.cpp-numerics model) may use it is
-Frode's decision: see "Round 32" below. Nothing goes upstream without Frode's OK.
+Status: **built** (round 32), **the default for GGUF models at priority 'fastest'** (round 34, Frode's decision: under 'fastest' inaccuracy is
+fine): `plugins/ggml/marlin_q4k.cuh` (kernel), `plugins/ggml/marlin.cu` (the plugin's launcher on ggml-cuda's stream), the prototype and its
+timing `tools/kbench/marlin_q4k.cu`. The plugin runs it for a Q4_K product under numerics 'exact' at matmul precision 'medium', and under
+numerics 'mixed' (what 'auto' resolves to under 'fastest' on ggml-cuda) for the Q4_K products of 3 to 32 rows. Under 'llama.cpp' nothing
+changed. See "Round 34" at the end. Nothing goes upstream without Frode's OK.
 
 ## Why: the headroom on the 27B (RTX 3090, Qwen3.8-27B Q4_K_M)
 
@@ -162,3 +163,91 @@ products on the dequantised Q8_1 activation (a mixed contract: Q8_0 products lla
 B=1 loses: the graph in 193 parts (a CUDA graph launch each, host-side property checks) and ggml-cuda's fused gate+up+GLU MMVQ no longer
 happening. Decisions for Frode: (1) whether a numerics mode with Q4_K products under this kernel's contract (and Q8_0 under llama.cpp's)
 should exist; (2) if so, the kernel chosen per B (autoTune, as mmq_from): MMVQ at B=1-2, this kernel from 3 or 4.
+
+## Round 34: kernels mixed per product and batch size (numerics 'mixed')
+
+Frode's decision: under the priority 'fastest' inaccuracy is fine, and kernels may mix numerics contracts per layer and per batch size.
+
+### What it is
+
+- A third resolution of the numerics of a GGUF model: `mixed` (SK_NUMERICS_MIXED). `auto` resolves to it under 'fastest' on a device with integer
+  products of Q8_1 activations (ggml-cuda, ggml-cpu); it can also be set (`config(['numerics' => 'mixed'])`). The graph keeps its Q8_1
+  activation quantisations, and the backend may run any such product with whatever kernel is fastest for its weight type, shape and row count.
+  `llama.cpp` stays llama.cpp's products bit for bit; `exact` keeps its meaning.
+- The ggml plugin under `mixed`, on ggml-cuda: a Q4_K product of `q4k_mma_rows` rows (plan option `<from>:<to>`, default 3:32) is this kernel,
+  of the Q8_1 activation's source (not quantised); every other product is ggml's MMVQ/MMQ as under `llama.cpp` (Q8_0, Q6_K always; Q4_K at 1-2
+  rows and above 32). A plan is per shape, so the plan of a decode step of 1 or 2 rows has no node of the plugin's own and is one ggml graph:
+  ggml-cuda's fused gate+up+GLU MMVQ and one CUDA graph, exactly the `llama.cpp` plan (stats()' backend_info: nodes, own_nodes, parts).
+- The default rule, without a tuning, is a constant backed by the measurements below (no GPU table): ggml's MMVQ is as fast at 1-2 rows (and keeps
+  the step whole), this kernel wins from 3 rows to 32, MMQ's int8 mma above. `CausalLM::autoTune()` measures it per device: the kernel 'exact'
+  of a q4_k weight on ggml-cuda is this kernel, now measured at every B up to 8 and at 16 and 32, against 'llama.cpp' (MMVQ) and 'mmq'; the rows
+  where it is at least 3% faster than ggml's best become `q4k_mma_rows`, and the conclusions record the kernel per product and B (`choices`).
+  On the 3090 for the 27B: kernel `mixed`, `q4k_mma_rows` 3:32, `mmq_from` q4_K:5 (`runs/r34/tune-27b.json`); choices: q4_k MMVQ at 1-2,
+  this kernel at 4..32; q8_0 MMVQ up to 8, MMQ at 16 and 32.
+
+### The weight as ggml holds it (no repacking)
+
+With the round-32 repacking, the 27B's B=1/2 plans (MMVQ: the Q4_K weights) and its B>=3 plans (the repacked weights) held the FFN weights twice:
+"no memory for the weights" at B=4. The kernel now reads ggml's block_q4_K rows (`ORIG` in marlin_q4k.cuh; the repacked layout stays for the
+prototype): lane (g, t) of a 64-column chunk reads 8 bytes of rows g and g+8 (bytes 8t..8t+7 of the chunk's 32 quant bytes: both nibbles, two
+sub-blocks, two scale decodes a row), the B fragment is the activation's four columns permuted alike, the activation rows 272 halves apart in
+shared memory. First 15-20% slower than the repacked kernel; the cause was not the extra scale decodes (removing them changed nothing) but the
+block order: launched with the K slices of a row group together (grid x = K slice), neighbouring blocks read the 144-byte blocks of the same
+rows. Then within 1-9% of the repacked kernel, and no extra memory.
+
+µs a product through Skein's path on the 3090 (autoTune, `runs/r34/tune-27b.json`; the repacked kernel from `runs/r34/detcost.out`):
+
+| B | 5120 -> 17408: this kernel | repacked (r32) | MMVQ | MMQ | 17408 -> 5120: this kernel | MMVQ | MMQ |
+|---|---|---|---|---|---|---|---|
+| 1 | 68.5 | 68.9 | 63.5 | | 67.8 | 63.2 | |
+| 2 | 70.3 | | 67.0 | 113.6 | 69.3 | 67.0 | 116.0 |
+| 3 | 71.2 | | 82.2 | 113.4 | 70.0 | 80.6 | 117.7 |
+| 4 | 71.7 | 69.3 | 101.5 | 114.7 | 70.4 | 105.7 | 118.3 |
+| 8 | 73.6 | 72.3 | 178.3 | 116.2 | 72.8 | 181.3 | 121.7 |
+| 16 | 81.4 | 78.1 | 114.4 (MMQ) | | 80.9 | 126.9 (MMQ) | |
+| 32 | 113.4 | 104.2 | 128.8 (MMQ) | | 113.6 | 146.8 (MMQ) | |
+
+### Fewer parts where the kernel runs
+
+ggml-cuda has no custom ops, so a plan with nodes of the plugin's own is computed in parts between them (a CUDA graph per part). The own nodes
+are now moved as early as their operands allow, each with the views it reads (`group_own_ops`: a layer's gate and up products, its q, k and v,
+come together), and a part of views alone is not given to ggml. Llama-3.2-1B Q4_K_M at B=4: 97 -> 57 parts; the 27B at B>=3: 192 own nodes in
+129 parts (64 layers: gate+up, down; its attention products are Q8_0).
+
+### Deterministic
+
+The policy key `deterministic` (true under 'accurate', or set) now keeps this kernel and adds its K slices' sums in a fixed order: each slice's
+sums stored ([slices][B][N] Float32) and summed in slice order by a second kernel (`q4k_mma_reduce`) instead of atomicAdd. Before, the kernel
+was not offered then (the dense weight instead, 405-490 µs). The default at 'fastest' stays atomicAdd. Cost on the 27B's shapes
+(`runs/r34/detcost*.out`; identical bits over 5 runs deterministic, 2-5 distinct results with atomicAdd):
+
+| B | 1 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|
+| 5120 -> 17408, atomicAdd / deterministic µs | 69.5 / 75.9 | 71.4 / 84.9 | 73.3 / 99.0 | 81.0 / 132.2 | 113.4 / 194.4 |
+| 17408 -> 5120 | 67.6 / 75.6 | 70.1 / 84.3 | 72.1 / 98.0 | 81.1 / 135.1 | 114.0 / 208.6 |
+
++9-12% at one row to +70-83% at 32: the stored sums are slices x B x N x 4 bytes, written and read again (44.6 MB at B=32). Fewer K slices
+in the deterministic form (a block over several superblocks) would cut that; not done.
+
+### The 27B (Qwen3.8-27B Q4_K_M, RTX 3090): decode and chat
+
+`tools/benchmarks/qwen38-27b/skein_batch.sh` (B sequences of 128 prompt tokens, 128 new) and the chat server load (`runs/r34/chatwarm.sh`,
+pass 2), aggregate tok/s. Baseline: build/main of round 33 with round 32's tuning (mmq_from q4_K:6), measured again this session
+(`runs/r34/batch-base.out`); now: numerics 'auto' = 'mixed' with the 27B's tuning (`runs/r34/batch-mixed.out`).
+
+| | B=1 | B=2 | B=4 | B=8 | chat 1 user | 2 | 4 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| round 32 "now" row | 35.3 | 59.8 | 82.9 | 124.3 | 33.5 | 52.4 | 72.7 | 106.1 |
+| baseline this session | 35.2 | 60.4 | 83.6 | 124.6 | 33.6 | 52.3 | 72.8 | 106.7 |
+| round 32 scratch (all Q4_K by this kernel) | 33.7 | 59.1 | 99.0 | 143.1 | 32.2 | 55.0 | 87.5 | 121.7 |
+| mixed (round 34) | 35.3 | 59.7 | 100.3 | 144.3 | 33.4 | 52.2 | 90.5 | 127.8 |
+| change against this session's baseline | +0.3% | -1.2% | +20.0% | +15.8% | -0.6% | -0.2% | +24.3% | +19.8% |
+
+B=1 and B=2 run the same plans as the baseline (no own nodes; the differences are run-to-run noise). B>=4 matches or beats the scratch build
+without its B=1/2 loss.
+
+Greedy agreement with llama.cpp's numerics (`runs/r34/agree.out`: four chat prompts, the two of the slot gates and two more, 64 tokens,
+slots 4, each configuration its own process; the reference is 'llama.cpp' one sequence at a time): 'llama.cpp' with the four sequences
+concurrent is identical; 'mixed' (one at a time, and four concurrent) is identical on three prompts and first differs on "Why is the sky
+blue?" at token 32 (llama.cpp " phenomenon is Rayleigh scattering", mixed " physics here is Rayleigh"). That difference comes from the prompt:
+its pass of about 20 rows runs this kernel (3..32 rows), so even the one-sequence run is not llama.cpp's there; its decode steps are.

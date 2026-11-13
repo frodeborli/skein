@@ -142,14 +142,18 @@ typedef struct sk_program {
 	int32_t fused_kernels;
 	/* the numerics of the program's activation quantisations (a cast to Q8_1 that casts read back: llama.cpp's numerics): SK_NUMERICS_*, resolved
 	 * for the device the program runs on. libskein applies them before compile(): with SK_NUMERICS_EXACT the backend gets the program without those
-	 * casts (each read-back is the quantised value's source); otherwise the casts are there. */
+	 * casts (each read-back is the quantised value's source); otherwise the casts are there (SK_NUMERICS_LLAMACPP: as they say; SK_NUMERICS_MIXED:
+	 * a product may also read the quantised value's source instead). */
 	int32_t numerics;
 } sk_program;
 
 #define SK_NUMERICS_AS_WRITTEN 0   /* the casts as the graph has them (the default) */
 #define SK_NUMERICS_EXACT 1        /* removed */
 #define SK_NUMERICS_LLAMACPP 2     /* kept */
-#define SK_NUMERICS_AUTO 3         /* kept on a device with SK_DEVICE_Q8_1_PRODUCTS under the priority 'fastest', removed elsewhere (resolved per device) */
+#define SK_NUMERICS_AUTO 3         /* under the priority 'fastest' on a device with SK_DEVICE_Q8_1_PRODUCTS: mixed (below); elsewhere exact (resolved per device) */
+#define SK_NUMERICS_MIXED 4        /* kept, and the backend may run each product of a quantised activation with whatever kernel is fastest for its weight
+                                    * type, shape and rows, under any contract (llama.cpp's integer products, or a float product of the activation's
+                                    * source): results may depend on the rows a run has */
 
 /* the precision of a product step (MATMUL, or a named operation with the attribute `precision`) in program p (the enclosing program for a scan's body) */
 static inline int32_t sk_step_precision(const sk_program *p, const sk_step *s)

@@ -7,7 +7,9 @@
  * to Float32. A product's weight made of captured tensors alone (an FP8 weight times its scales) is made on the host once per plan (folded()). A product with a block-quantised weight multiplies in floating point: ggml's integer dot products, which quantise the
  * activation to 8 bits, are turned off on Vulkan (GGML_VK_DISABLE_MMVQ), and Metal has none; on CUDA and the CPU, where they cannot be turned off, the
  * weight is dequantised once into a dense matrix (NOTES.md), except a Q4_K weight on CUDA at matmul precision 'medium': it keeps its blocks and the
- * product is the plugin's own (marlin.cu: fp16 values, fp32 sums; option q4k_mma=off: the dense matrix). The
+ * product is the plugin's own (marlin.cu: fp16 values, fp32 sums; option q4k_mma=off: the dense matrix). Numerics 'mixed' (a Q8_1 activation,
+ * what 'auto' is under 'fastest' on CUDA and the CPU): llama.cpp's integer products, except a Q4_K product of q4k_mma_rows rows on CUDA: the
+ * plugin's own of the activation's source. The
  * 4-bit AWQ product (matmul_nbits, group 32) multiplies the exact weights (q - z) s: with zero points they are Q5_0 blocks (d = s, the 5-bit
  * value q - z + 16), without them Q4_0 (q - 8); on CUDA (and for Float32 scales) a dense Float32 matrix (NOTES.md).
  * argmax as skein_std writes it (the first index of the largest) is found exactly with ggml_argmax (Tr::argmax).
@@ -402,6 +404,10 @@ struct Plan {
 	                                         * or more (up to ggml's own MMVQ limit, 8) runs as MMQ (the activation padded to 9 rows); CausalLM::autoTune()
 	                                         * measures where MMQ wins (a 3090, Q4_K: from 4 rows) */
 	bool q4k_mma = true;                    /* option q4k_mma=off: no Q4_K product of the plugin's own (marlin.cu) */
+	int64_t mma_from = 3, mma_to = 32;      /* option q4k_mma_rows=<from>:<to>: under numerics 'mixed', the activation rows for which a Q4_K product is
+	                                         * the plugin's own (else ggml's MMVQ/MMQ of the Q8_1 activation). CausalLM::autoTune() measures it per device;
+	                                         * the default from the 3090's (docs/design/marlin-q4k.md, round 34): at 1 and 2 rows ggml's MMVQ is as fast
+	                                         * and the step keeps ggml-cuda's fused gate+up+GLU and one graph; above 32 rows MMQ's int8 mma wins */
 	bool own_ops = false;                   /* the graph has nodes the plugin runs itself (own_op) */
 	bool allocated = false;                 /* the graph's memory as the last run allocated it */
 	std::vector<ggml_tensor *> last_bound;  /* the tensors that run bound to memory of their own */
@@ -457,10 +463,9 @@ const uint8_t *param_bytes(const sk_program *p, int32_t slot);
 
 #ifdef SKEIN_GGML_CUDA_KERNELS   /* the plugin's own kernels on ggml-cuda's stream (marlin.cu) */
 extern "C" {
-size_t skein_q4k_mma_bytes(int64_t K, int64_t N);
-bool skein_q4k_mma_repack(const void *w, int64_t K, int64_t N, void *dst, int64_t T0, int64_t T1);
+bool skein_q4k_mma_in_range(const void *w, int64_t K, int64_t R0, int64_t R1);
 bool skein_q4k_mma_available(ggml_backend_t be);
-int skein_q4k_mma_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B);
+int skein_q4k_mma_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B, bool det);
 }
 #endif
 /* a node of the graph that the plugin runs itself (a ggml_custom_4d placeholder: ggml-cuda has no custom operations): run() computes the graph up to
@@ -1501,31 +1506,35 @@ bool Tr::step(uint32_t i)
 				if (cuda && q8_dot && !float_qmm && mf != pl->mmq_from.end() && mf->second > 0 && rows >= mf->second && rows <= 8 && wt->ne[2] == 1 && wt->ne[3] == 1) mmq_pad = 9 - rows;
 				if (q8_dot && !float_qmm && (cpu || (rows <= 8 && !mmq_pad) || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q6_K)) direct = true;
 #ifdef SKEIN_GGML_CUDA_KERNELS
-				/* numerics 'exact' at matmul precision 'medium' (priority 'fastest'), not deterministic, ggml-cuda: a Q4_K weight stays Q4_K (repacked, 4.5 bits a
-				 * weight) and the product is the plugin's own (marlin.cu, marlin_q4k.cuh: the activation scaled per row and superblock by a power of two and
-				 * rounded to fp16, the weight's values in fp16, fp32 sums; |error| about 1e-4 of sum |w x| against 'medium's 2^-8): no dense weight */
-				if (cuda && !q8_dot && !float_qmm && wq == GGML_TYPE_Q4_K && pl->q4k_mma && q4k_mma_dev() && wt->ne[2] == 1 && wt->ne[3] == 1 && wt->ne[0] % 256 == 0
-					&& wt->ne[1] % 128 == 0 && sk_step_precision(p, &s) == SK_PRECISION_MEDIUM && p->deterministic <= 0) {
+				/* numerics 'exact' at matmul precision 'medium' (priority 'fastest'), ggml-cuda: a Q4_K weight stays Q4_K (as ggml holds it, 4.5 bits a weight) and the
+				 * product is the plugin's own (marlin.cu, marlin_q4k.cuh: the activation scaled per row and superblock by a power of two and rounded to fp16,
+				 * the weight's values in fp16, fp32 sums; |error| about 1e-4 of sum |w x| against 'medium's 2^-8): no dense weight. Numerics 'mixed': the
+				 * same for products of mma_from .. mma_to activation rows, of the Q8_1 activation's source (no quantisation), instead of ggml's MMVQ/MMQ.
+				 * Deterministic: the K slices' sums added in order (else atomicAdd) */
+				bool mixed_mma = q8_dot && p->numerics == SK_NUMERICS_MIXED && rows >= pl->mma_from && rows <= pl->mma_to;
+				if (cuda && (!q8_dot || mixed_mma) && !float_qmm && wq == GGML_TYPE_Q4_K && pl->q4k_mma && q4k_mma_dev() && wt->ne[2] == 1 && wt->ne[3] == 1 && wt->ne[0] % 256 == 0
+					&& wt->ne[1] % 128 == 0 && (mixed_mma || sk_step_precision(p, &s) == SK_PRECISION_MEDIUM)) {
+					/* the weight as ggml holds it (round 34; it was repacked, and a model whose products use both kernels held it twice); its scales
+					 * checked once for the kernel's range (|w| <= 256, else the dense weight below) */
 					const uint8_t *qb = param_bytes(p, src.operands[0]);
 					const int64_t K = wt->ne[0], N = wt->ne[1];
-					char key[48]; snprintf(key, sizeof key, "mma:%p", (const void *)qb);
-					ggml_tensor *wm = nullptr;
-					auto memo = dq_made.find(key);
-					if (memo != dq_made.end()) wm = memo->second;
-					else if (qb || check) {
-						int64_t mne[4] = { (int64_t)skein_q4k_mma_bytes(K, N), 1, 1, 1 };
-						bool made = have_weight(GGML_TYPE_I8, mne, key);
-						HostBytes b(check || made ? 0 : (size_t)mne[0]);
-						std::atomic<bool> fine{true};   /* (a scale beyond the kernel's range: the dense weight below) */
-						if (!check && !made) par_for(N / 16, 1, [&](int64_t lo, int64_t hi) { if (!skein_q4k_mma_repack(qb, K, N, b.data(), lo, hi)) fine = false; });
-						if (fine) wm = dq_made[key] = host_weight(GGML_TYPE_I8, mne, std::move(b), key);
+					static std::map<std::pair<const void *, int64_t>, bool> in_range;   /* (g_mu) */
+					bool fine = check;
+					if (qb && !check) {
+						auto it = in_range.find({ qb, K * N });
+						if (it == in_range.end()) {
+							std::atomic<bool> ok{true};
+							par_for(N, 1, [&](int64_t lo, int64_t hi) { if (!skein_q4k_mma_in_range(qb, K, lo, hi)) ok = false; });
+							it = in_range.emplace(std::make_pair((const void *)qb, K * N), ok.load()).first;
+						}
+						fine = it->second;
 					}
-					if (wm) {
-						ggml_tensor *xa = cont(f32(O(0).t));
+					if (fine) {
+						ggml_tensor *xa = cont(f32(mixed_mma ? v[p->steps[a.operands[0]].operands[0]].t : O(0).t));
 						xa = ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K);
-						ggml_tensor *args[2] = { xa, wm };
+						ggml_tensor *args[2] = { xa, wt };
 						pl->own_ops = true;
-						r = as_dt(shaped(ggml_custom_4d(g, GGML_TYPE_F32, N, xa->ne[1], 1, 1, args, 2, own_op_cpu, 1, nullptr), ne), dt);
+						r = as_dt(shaped(ggml_custom_4d(g, GGML_TYPE_F32, N, xa->ne[1], 1, 1, args, 2, own_op_cpu, 1, (void *)(intptr_t)(p->deterministic > 0)), ne), dt);
 						break;
 					}
 				}
@@ -2777,15 +2786,59 @@ void export_graph(ggml_cgraph *gf, const char *path)
 	fprintf(stderr, "ggml plugin: the graph (%u tensors, %u nodes) written to %s\n", n, nn, path);
 }
 
+/* a node that computes nothing (a view, a reshape, a permute: its memory is its source's) */
+bool no_op(const ggml_tensor *t) { return t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE; }
+
+/* the own nodes of a graph as early as their operands allow, each with the views it reads: own nodes that read the same values (a layer's gate and
+ * up products, its q, k and v) come together, and ggml computes the graph in fewer parts (compute_own_ops). The other nodes keep their order */
+void group_own_ops(ggml_cgraph *gf)
+{
+	const int n = ggml_graph_n_nodes(gf);
+	std::map<const ggml_tensor *, int> at;
+	for (int k = 0; k < n; k++) at[ggml_graph_node(gf, k)] = k;
+	std::vector<char> done((size_t)n, 0);
+	std::vector<ggml_tensor *> order;
+	order.reserve((size_t)n);
+	std::vector<int> own;
+	for (int k = 0; k < n; k++) if (own_op(ggml_graph_node(gf, k))) own.push_back(k);
+	/* whether node k can be emitted now, pulling the not yet emitted views it reads (into pull, sources first) */
+	std::function<bool(int, std::vector<int> &)> ready = [&](int k, std::vector<int> &pull) {
+		ggml_tensor *t = ggml_graph_node(gf, k);
+		for (int j = 0; j < GGML_MAX_SRC; j++) {
+			auto it = t->src[j] ? at.find(t->src[j]) : at.end();
+			if (it == at.end() || done[(size_t)it->second]) continue;
+			if (!no_op(t->src[j]) || !ready(it->second, pull)) return false;
+		}
+		if (std::find(pull.begin(), pull.end(), k) == pull.end()) pull.push_back(k);
+		return true;
+	};
+	auto emit = [&](int k) { done[(size_t)k] = 1; order.push_back(ggml_graph_node(gf, k)); };
+	size_t next_own = 0;
+	for (int k = 0; k < n; k++) {
+		if (done[(size_t)k]) continue;
+		emit(k);
+		for (size_t q = next_own; q < own.size(); q++) {   /* the own nodes this made ready, in their order */
+			if (done[(size_t)own[q]]) continue;
+			std::vector<int> pull;
+			if (ready(own[q], pull)) for (int j : pull) if (!done[(size_t)j]) emit(j);
+		}
+		while (next_own < own.size() && done[(size_t)own[next_own]]) next_own++;
+	}
+	for (int k = 0; k < n; k++) gf->nodes[k] = order[(size_t)k];
+}
+
 /* the graph of a plan with nodes of the plugin's own (own_op): the parts between them computed by ggml, each own node launched on the backend's
- * stream in its place, nothing waited for until the end (ggml-cuda keeps a CUDA graph per part: they are keyed by their first node) */
+ * stream in its place, nothing waited for until the end (ggml-cuda keeps a CUDA graph per part: they are keyed by their first node). A part of
+ * views alone computes nothing: not given to ggml */
 ggml_status compute_own_ops(Plan *pl)
 {
 	ggml_cgraph *gf = pl->gf;
 	const int n = ggml_graph_n_nodes(gf);
 	for (int k = 0, i0 = 0; k <= n; k++) {
 		if (k < n && !own_op(ggml_graph_node(gf, k))) continue;
-		if (k > i0) {
+		bool work = false;
+		for (int j = i0; j < k && !work; j++) work = !no_op(ggml_graph_node(gf, j));
+		if (work) {
 			ggml_cgraph part = ggml_graph_view(gf, i0, k);
 			ggml_status st = ggml_backend_graph_compute_async(pl->be, &part);
 			if (st != GGML_STATUS_SUCCESS) return st;
@@ -2794,7 +2847,8 @@ ggml_status compute_own_ops(Plan *pl)
 		if (k == n) break;
 		ggml_tensor *t = ggml_graph_node(gf, k), *x = t->src[0], *w = t->src[1];
 #ifdef SKEIN_GGML_CUDA_KERNELS
-		if (skein_q4k_mma_mul(pl->be, w->data, (const float *)x->data, (float *)t->data, x->ne[0], t->ne[0], t->ne[1]) != 0) return GGML_STATUS_FAILED;
+		const bool det = ((const ggml_custom_op_params *)t->op_params)->userdata != nullptr;
+		if (skein_q4k_mma_mul(pl->be, w->data, (const float *)x->data, (float *)t->data, x->ne[0], t->ne[0], t->ne[1], det) != 0) return GGML_STATUS_FAILED;
 #else
 		(void)x; (void)w;
 		return GGML_STATUS_FAILED;
@@ -3195,6 +3249,14 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
 		pl->q4k_mma = !(v == "off" || v == "false" || v == "0");
 	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "q4k_mma_rows=", 13)) {
+		std::string v = options[i] + 13;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		long long a = 0, b = 0;
+		if (sscanf(v.c_str(), "%lld:%lld", &a, &b) == 2) { pl->mma_from = a; pl->mma_to = b; }
+		else if (v == "none" || v == "off") { pl->mma_from = 1; pl->mma_to = 0; }
+		else return fail(SK_E_VALUE, "ggml: q4k_mma_rows is <from>:<to> or none, not '%s'", v.c_str());
+	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "mmq_from=", 9)) {
 		std::string v = options[i] + 9;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
@@ -3217,9 +3279,10 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	 * the fusions want (a rope with its view and set_rows, the experts' weighting after their product, the residual add after their sum) */
 	static_assert(sizeof(((ggml_backend_i *)nullptr)->graph_optimize) == sizeof(void (*)(ggml_backend_t, ggml_cgraph *)), "ggml_backend_i.graph_optimize");
 	if (pl->be->iface.graph_optimize) pl->be->iface.graph_optimize(pl->be, pl->gf);
+	if (pl->own_ops) group_own_ops(pl->gf);
 
 
-	/* weights the graph does not read are not uploaded: a block-quantised weight replaced by its dequantisation or by its repacking (marlin.cu)
+	/* weights the graph does not read are not uploaded: a block-quantised weight replaced by its dequantisation
 	 * stayed on the device next to it (the 27B with the plugin's Q4_K product: no memory for the weights) */
 	{
 		std::set<const ggml_tensor *> read;
@@ -3309,12 +3372,13 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	DevLock dl(pl->dev);
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	int nodes = pl->gf ? ggml_graph_n_nodes(pl->gf) : 0, own = 0, parts = 0;
-	bool in = false;
+	bool in = false;   /* (parts as compute_own_ops gives them to ggml: those with a node that computes) */
 	for (int k = 0; k < nodes; k++) {
-		bool o = own_op(ggml_graph_node(pl->gf, k));
+		const ggml_tensor *t = ggml_graph_node(pl->gf, k);
+		bool o = own_op(t);
 		own += o;
-		if (!o && !in) parts++;
-		in = !o;
+		if (!o && !no_op(t) && !in) parts++;
+		if (o) in = false; else if (!no_op(t)) in = true;
 	}
 	snprintf(buf, n, "{\"nodes\":%d,\"own_nodes\":%d,\"parts\":%d}", nodes, own, parts);
 }

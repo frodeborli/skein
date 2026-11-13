@@ -11,12 +11,16 @@ use function Skein\{cast, matmul, permute_dims};
  *   {"format": 1,
  *    "devices":      {"<device id>": {"target", "physical_id", "memory_bytes", "driver", "kernels"}},
  *    "measurements": {"<device id>|<op>|<type>|<K>x<N>|<B>|<kernel>": microseconds},
- *    "models":       {"<model key>": {"<device id>": {"kernel", "max_batch", "b_star", "step_us": {"<B>": us}}}}}
+ *    "models":       {"<model key>": {"<device id>": {"kernel", "max_batch", "b_star", "mmq_from", "q4k_mma_rows", "step_us": {"<B>": us},
+ *                                                     "choices": {"<type>|<K>x<N>": {"<B>": "mmvq" | "mmq" | "marlin" | "dense"}}}}}}
  *
  * A device id is its target ("ggml:ggml-cuda:0"), physical id, memory, driver series and a hash of the plugin that has its kernels: another card,
  * driver or Skein build is another device. A kernel is the numerics of a quantised product ('llama.cpp': integer products of a Q8_1 activation;
- * 'exact': the dequantised weight; on ggml-cuda a Q4_K weight's is the plugin's own product, marlin.cu, at the priority 'fastest' it measures). Writes take an exclusive lock (<file>.lock), read the file again under it, merge, and replace the file by a
- * rename; a file of a newer format is never written.
+ * 'exact': the dequantised weight; on ggml-cuda a Q4_K weight's is the plugin's own product, marlin.cu, at the priority 'fastest' it measures).
+ * On ggml-cuda the conclusions choose per weight type, shape and B among ggml's MMVQ and MMQ and the plugin's Q4_K product (numerics 'mixed':
+ * each product with the fastest kernel whatever its contract): "choices" per product, and the plan options that give them, mmq_from and
+ * q4k_mma_rows. Writes take an exclusive lock (<file>.lock), read the file again under it, merge, and replace the file by a rename; a file of
+ * a newer format is never written.
  */
 final class Tune
 {
@@ -111,7 +115,10 @@ final class Tune
 
     /**
      * the model's conclusions on a device from the measurements: per type the batch from which ggml-cuda's MMQ beats its MMVQ (mmq_from: up to 8
-     * rows, where ggml takes MMVQ; measured as the kernel 'mmq'), per kernel (numerics) the step's products at each B, the faster kernel at B=1, B*
+     * rows, where ggml takes MMVQ; measured as the kernel 'mmq'), the rows for which the plugin's own Q4_K product beats both (q4k_mma_rows: its
+     * time is the kernel 'exact' of a q4_k weight on ggml-cuda; at least 3% faster, as a product of its own splits the step's graph), per kernel
+     * (numerics; 'mixed': each product's fastest) the step's products at each B, the faster kernel at B=1 ('mixed' where it is never slower than
+     * 'llama.cpp' and has a product of its own), B*, and per product and B the kernel chosen
      */
     public static function conclude(array $products, array $meas, string $id, array $batches, array $kernels): ?array
     {
@@ -132,21 +139,59 @@ final class Tune
             usort($v, fn($a, $b) => $b[0] <=> $a[0]);
             if ($v[0][1] === null) unset($mmqFrom[$type]); else $mmqFrom[$type] = $v[0][1];
         }
+        /* q4_k on ggml-cuda (the kernel 'mmq' measured): the plugin's product per B against ggml's best; the window of B where it wins, for the shape
+         * with the most weight bytes */
+        $ggml = function (string $type, int $k, int $n, int $b) use ($meas, $id): ?float {
+            $v = $meas[self::key($id, $type, $k, $n, $b, 'llama.cpp')] ?? null;
+            $q = $b >= 2 && $b <= 8 ? $meas[self::key($id, $type, $k, $n, $b, 'mmq')] ?? null : null;
+            return $v === null ? null : ($q !== null && $q < $v ? $q : $v);
+        };
+        $window = null;
+        $best = 0;
+        foreach ($products as $key => [$count]) {
+            [$type, $k, $n] = explode('|', $key);
+            if ($type !== 'q4_k' || $count * $k * $n <= $best || !isset($meas[self::key($id, $type, (int)$k, (int)$n, 2, 'mmq')])) continue;
+            $best = $count * $k * $n;
+            $bs = [];
+            foreach ($meas as $mk => $_) if (preg_match('/^' . preg_quote("$id|matmul|$type|{$k}x$n|", '/') . '(\d+)\|exact$/', $mk, $m)) $bs[] = (int)$m[1];
+            sort($bs);
+            $from = $to = null;
+            foreach ($bs as $b) {
+                $g = $ggml($type, (int)$k, (int)$n, $b);
+                $wins = $g !== null && $meas[self::key($id, $type, (int)$k, (int)$n, $b, 'exact')] < 0.97 * $g;
+                if ($wins && $from === null) $from = $b;
+                if ($wins) $to = $b;
+                if (!$wins && $from !== null) break;
+            }
+            $window = $from === null ? 'none' : "$from:$to";
+        }
+        if ($window !== null) $kernels = [...$kernels, 'mixed'];
+        $inWindow = fn(int $b) => $window !== null && $window !== 'none' && $b >= (int)explode(':', $window)[0] && $b <= (int)explode(':', $window)[1];
+        $choices = [];
         $step = [];
         foreach ($kernels as $kn) foreach ($batches as $b) {
             $t = 0.0;
             foreach ($products as $key => [$count]) {
                 [$type, $k, $n] = explode('|', $key);
-                $v = $meas[self::key($id, $type, (int)$k, (int)$n, $b, self::kernelOf($type, $kn))] ?? null;
+                $marlin = $kn === 'mixed' && $type === 'q4_k' && $inWindow($b);
+                $v = $meas[self::key($id, $type, (int)$k, (int)$n, $b, $marlin ? 'exact' : self::kernelOf($type, $kn === 'mixed' ? 'llama.cpp' : $kn))] ?? null;
                 if ($v === null) continue 3;
-                if ($kn === 'llama.cpp' && isset($mmqFrom[$type]) && $b >= $mmqFrom[$type] && $b <= 8) $v = $meas[self::key($id, $type, (int)$k, (int)$n, $b, 'mmq')];
+                $mmq = $kn !== 'exact' && !$marlin && isset($mmqFrom[$type]) && $b >= $mmqFrom[$type] && $b <= 8;
+                if ($mmq) $v = $meas[self::key($id, $type, (int)$k, (int)$n, $b, 'mmq')];
+                if ($kn === 'mixed') $choices["$type|{$k}x$n"][$b] = $marlin ? 'marlin' : (self::kernelOf($type, 'llama.cpp') === 'exact' ? 'dense' : ($mmq || $b > 8 ? 'mmq' : 'mmvq'));
                 $t += $count * $v;
             }
             $step[$kn][$b] = $t;
         }
         if (!$step) return null;
+        $mixed = $step['mixed'] ?? null;
+        unset($step['mixed']);
         uasort($step, fn($x, $y) => reset($x) <=> reset($y));
         $kernel = array_key_first($step);
+        if ($mixed && $window !== 'none' && $kernel === 'llama.cpp' && !array_filter($mixed, fn($t, $b) => $t > $step['llama.cpp'][$b], ARRAY_FILTER_USE_BOTH)) {
+            $kernel = 'mixed';
+            $step['mixed'] = $mixed;
+        }
         $s = $step[$kernel];
         $bs = array_keys($s);
         $bStar = end($bs);
@@ -155,7 +200,9 @@ final class Tune
             $nb = $bs[$i + 1];
             if (($nb / $s[$nb]) / ($b / $s[$b]) < 1.15) { $bStar = $b; break; }
         }
-        return ['kernel' => $kernel, 'max_batch' => $bStar, 'b_star' => $bStar, 'mmq_from' => $kernel === 'llama.cpp' ? $mmqFrom : [], 'step_us' => array_map(fn($v) => round($v, 1), $s)];
+        return ['kernel' => $kernel, 'max_batch' => $bStar, 'b_star' => $bStar, 'mmq_from' => $kernel === 'llama.cpp' || $kernel === 'mixed' ? $mmqFrom : []]
+            + ($window !== null ? ['q4k_mma_rows' => $kernel === 'mixed' ? $window : 'none'] : [])
+            + ['step_us' => array_map(fn($v) => round($v, 1), $s)] + ($kernel === 'mixed' ? ['choices' => $choices] : []);
     }
 
     public static function key(string $id, string $type, int $k, int $n, int $b, string $kernel): string

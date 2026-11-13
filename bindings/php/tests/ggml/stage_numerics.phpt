@@ -1,5 +1,5 @@
 --TEST--
-ggml: numerics per pipeline stage. A placement over a device with integer products of quantised activations (ggml-cuda, ggml-cpu) and one without (ggml-vulkan, ggml-metal): under 'auto' each stage resolves its own (llama.cpp's on the first, exact on the second), config()['stages'] says which, a stage's numerics can be pinned, and 'exact' / 'llama.cpp' apply to every stage; B=1 and B=2
+ggml: numerics per pipeline stage. A placement over a device with integer products of quantised activations (ggml-cuda, ggml-cpu) and one without (ggml-vulkan, ggml-metal): under 'auto' each stage resolves its own ('mixed' on the first: the activation quantisations kept, each product with its fastest kernel; exact on the second), config()['stages'] says which, a stage's numerics can be pinned, and 'exact' / 'llama.cpp' apply to every stage; B=1 and B=2
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip');
 $d = Skein\backends()['ggml'] ?? [];
@@ -59,7 +59,7 @@ echo "auto, balanced: ", $what($g, 2), "\n";
 --EXPECT--
 auto B=1: quantised/exact
 auto B=2: quantised/exact
-stages: llama.cpp, exact (on Q, F)
+stages: mixed, exact (on Q, F)
 stage 0 pinned exact B=1: exact/exact
 stage 0 pinned exact B=2: exact/exact
 stages: exact, exact
