@@ -20,9 +20,10 @@ $stop = (int)($argv[5] ?? $steps);
 $T = 512;
 @mkdir($out, 0777, true);
 
-/* data: a prompt template per row, 2 % of the documents for validation */
+/* data: a prompt template per row (plain PHP reads the JSON Lines; charm/jsonl streams larger files), 2 % of the documents for validation */
 $tok = Skein\tokenizers\load($model);
-$docs = Skein\data\jsonl($jsonl, fn($r) => "### Instruction:\n{$r['instruction']}\n" . ($r['context'] !== '' ? "### Context:\n{$r['context']}\n" : '') . "### Response:\n{$r['response']}");
+$rows = array_map(fn($line) => json_decode($line, true, 512, JSON_THROW_ON_ERROR), array_values(array_filter(file($jsonl), 'trim')));   // JSON Lines: one object per line
+$docs = array_map(fn($r) => "### Instruction:\n{$r['instruction']}\n" . ($r['context'] !== '' ? "### Context:\n{$r['context']}\n" : '') . "### Response:\n{$r['response']}", $rows);
 [$train, $val] = Skein\data\split($docs, 0.02, seed: 0);
 $eos = $tok->id('<|end_of_text|>');
 $loader = new Loader(Tokens::encode($train, $tok, true, $eos), $T, seed: 0);

@@ -19,7 +19,8 @@ $modes = ($argv[4] ?? 'both') === 'both' ? ['plain', 'prefetch'] : [$argv[4]];
 $T = 512;
 $tok = Skein\tokenizers\load($dir);
 $t0 = microtime(true);
-$docs = Skein\data\jsonl($jsonl, fn($r) => "### Instruction:\n{$r['instruction']}\n" . ($r['context'] !== '' ? "### Context:\n{$r['context']}\n" : '') . "### Response:\n{$r['response']}");
+$rows = array_map(fn($line) => json_decode($line, true, 512, JSON_THROW_ON_ERROR), array_values(array_filter(file($jsonl), 'trim')));   // JSON Lines: one object per line
+$docs = array_map(fn($r) => "### Instruction:\n{$r['instruction']}\n" . ($r['context'] !== '' ? "### Context:\n{$r['context']}\n" : '') . "### Response:\n{$r['response']}", $rows);
 $tokens = Tokens::encode($docs, $tok, true, $tok->id('<|end_of_text|>'));
 fprintf(STDERR, "%d documents, %d tokens, tokenized in %.1f s\n", count($docs), $tokens->total(), microtime(true) - $t0);
 

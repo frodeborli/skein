@@ -65,15 +65,7 @@ t('data: packing gives the tokens of the documents concatenated in the epoch\'s 
     check($t === $wantT && $g === $wantG, 'unpacked: padded, the padding ignored');
 });
 
-t('data: sources (text files by paragraph, JSONL with a template, Parquet) and a seeded split by documents', function () {
-    $d = sys_get_temp_dir() . '/skein-data-' . getmypid(); @mkdir($d);
-    file_put_contents("$d/a.txt", "one\ntwo\n\n\nthree\n");
-    file_put_contents("$d/b.jsonl", json_encode(['q' => 'x', 'a' => 'y']) . "\n\n" . json_encode(['q' => 'z', 'a' => 'w']) . "\n");
-    check(Skein\data\text_files("$d/*.txt", 'paragraph') === ["one\ntwo", "three\n"], 'paragraphs');
-    check(Skein\data\jsonl("$d/b.jsonl", fn($r) => "Q: {$r['q']} A: {$r['a']}") === ['Q: x A: y', 'Q: z A: w'], 'jsonl');
-    $pq = Skein\data\parquet(__DIR__ . '/data/parquet/snappy-dict-v2.parquet', 'label');
-    check(count($pq) === 3000 && $pq[1] === 'beta', 'parquet');
-    array_map('unlink', glob("$d/*")); rmdir($d);
+t('data: a seeded split by documents', function () {
     $docs = array_map(fn($i) => "doc $i", range(0, 99));
     [$a, $b] = Skein\data\split($docs, 0.1, 4);
     [$a2, $b2] = Skein\data\split($docs, 0.1, 4);
