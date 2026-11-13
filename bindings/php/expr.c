@@ -112,7 +112,9 @@ static HashTable *expr_get_debug_info(zend_object *o, int *is_temp)
 	ZVAL_STRING(&z, info.op_name);
 	zend_hash_str_add_new(ht, "op", 2, &z);
 	if (op_index(x->e) == PS_OP_Input && info.name) { ZVAL_STRING(&z, info.name); zend_hash_str_add_new(ht, "name", 4, &z); }
-	if (info.dtype >= 0) ZVAL_STRING(&z, buffers_dtype_describe(info.dtype)->value); else ZVAL_NULL(&z);
+	if (info.dtype >= 0 && buffers_dtype_describe(info.dtype)) ZVAL_STRING(&z, buffers_dtype_describe(info.dtype)->value);
+	else if (info.dtype >= 0) ZVAL_STRING(&z, sk_dtype_name((sk_dtype)info.dtype));   /* a block format ("q4_1"): no Buffers dtype */
+	else ZVAL_NULL(&z);
 	zend_hash_str_add_new(ht, "dtype", 5, &z);
 	if (info.ndim < 0) {
 		ZVAL_STRING(&z, "unknown rank");
