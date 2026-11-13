@@ -360,10 +360,47 @@ spot-checked and reused. The conclusions become the model's Generators' defaults
 `SKEIN_TUNE=none`: none) without measuring.
 
 **Other entry points**
-- `Skein\onnx\load($path)` / `save($graph, $path)`: ONNX import and export as Graphs.
+- `Skein\onnx\load($path)` / `save($graph, $path)`: ONNX import and export as Graphs (libskein's own reader and writer; ONNX Runtime is only a backend).
 - `Skein\iree\compile()`: ahead-of-time IREE modules.
-- `Skein\safetensors\open()` / `save()`.
+- `Skein\load()` / `save()` / `tensors_info()`: tensor files and model directories (below). `Skein\safetensors\open()` / `save()` wrap them.
 - `Skein\gguf\GgufFile` for metadata.
+
+### Tensor and model files
+
+libskein reads and writes these itself (no zlib, no Python):
+
+```php
+$w = Skein\load('/models/Qwen3-8B-AWQ');            // a directory, a .safetensors file or model.safetensors.index.json; .npy; .npz
+$w->outputs['model.layers.0.mlp.down_proj.weight'];  // a quantised layout as one tensor under the dense name
+Skein\tensors_info($path);                           // names, shapes, dtypes, layouts, files and offsets without reading
+Skein\save(['a' => $t, 'b' => $expr], 'x.npz', ['compress' => true]);
+Skein\save($weights, 'model.safetensors', ['max_shard_size' => '5GB', 'metadata' => ['format' => 'pt']]);
+Skein\save($graph, '/out/model', ['config' => $hfConfig]); // model.safetensors + config.json with the graph in its "skein" section
+$g = Skein\load('/out/model');                       // the same Graph: inputs, outputs, settings, metadata
+```
+
+- **npy / npz:** read and write. Reads C and Fortran order, big-endian, every NumPy dtype that libskein has (complex too), and stored or deflated
+  members (CRC checked). Writes `.npy` byte for byte as NumPy does, and `.npz` stored or deflated (ZIP64 where needed).
+- **safetensors:** read and write, sharded with `model.safetensors.index.json` like transformers. Stored tensors are views of the mapped file.
+  Dtypes safetensors has no name for (4-bit, block formats) are stored as bytes with a `skein` entry in `__metadata__`.
+- **Quantised checkpoints** become one tensor per weight. Where a ggml block format holds the values, they are converted to it, otherwise the
+  result is the dequantisation as an Expression (`'convert' => false`: always the dequantisation). Checked against the reference libraries (vLLM,
+  compressed-tensors, transformers) on synthetic tensors:
+
+  | Layout | Converted to | Exactness |
+  |---|---|---|
+  | AWQ (group 32, 128) | q4_1 | within the Float16 rounding of the minimum (2.5e-4 of the largest value) |
+  | GPTQ symmetric, with g_idx in order / asymmetric / 8 bit | q4_0 / q4_1 / q8_0 | exact / as AWQ / exact |
+  | GPTQ act-order, AWQ group 16, MLX 2 and 8 bit | (dequantisation) | exact |
+  | compressed-tensors pack-quantized sym / asym, int8 channel | q4_0 / q4_1 / q8_0 | exact / as AWQ / exact |
+  | MXFP4 (gpt-oss blocks, compressed-tensors) | mxfp4 | exact |
+  | NVFP4 (compressed-tensors, ModelOpt), FP8 (per tensor, channel, block) | (dequantisation) | within Float32 rounding |
+  | MLX 4 bit (Float16 or BFloat16 scales) | q4_1 | exact |
+
+- **Model directories:** `save()` of a Graph writes `model.safetensors` (weights under the names they had in the checkpoints they came from) and
+  `config.json`. The file holds the Hugging Face fields you give and a versioned `skein` section: the nodes of the graph, its inputs and outputs,
+  the `config()` settings, metadata and dimension bounds. Named operations stay named. ONNX nodes are written as their decompositions, and a
+  graph with an opaque node is refused. The backend is recorded but not restored.
 
 ### Supported and verified
 
