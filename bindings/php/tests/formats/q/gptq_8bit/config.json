@@ -1,0 +1,9 @@
+{
+ "quantization_config": {
+  "quant_method": "gptq",
+  "bits": 8,
+  "group_size": 32,
+  "sym": true,
+  "desc_act": false
+ }
+}

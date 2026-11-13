@@ -411,7 +411,7 @@ function adamw(\Buffers\Tensor|Expression $p, \Buffers\Tensor|Expression $g, \Bu
 /** a short causal depthwise convolution over T tokens: x [B, T, C], the state [B, C, K-1], the taps [C, K]: [y [B, T, C] (through silu with $silu), the new state] */
 function causal_conv1d(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $state, \Buffers\Tensor|Expression $weight, bool $silu = false): array {}
 /**
- * A block-quantised tensor (GGUF's formats, bit for bit: "q4_0", "q4_1", "q5_0", "q8_0", "q4_k", "q5_k", "q6_k") over $bytes, a contiguous UInt8 Tensor of its blocks (a view of a
+ * A block-quantised tensor (GGUF's formats, bit for bit: "q4_0", "q4_1", "q5_0", "q8_0", "q4_k", "q5_k", "q6_k"; and ggml's "mxfp4", "nvfp4") over $bytes, a contiguous UInt8 Tensor of its blocks (a view of a
  * mapped GGUF file stays one: nothing is copied). $shape: the logical shape, the last dimension a whole number of blocks (32; 256 for q4_k). Only cast()
  * reads it: the dequantisation, whose values are llama.cpp's (Float32, then rounded to the target). Its dtype is not one of Buffers\DType: $dtype is null.
  */
@@ -448,6 +448,28 @@ function op_schema(string $name): array {}
  * not depend on gets zeros. Each operation's rule: op_schema($name)['gradient'].
  */
 function grad(\Buffers\Tensor|Expression $y, array $wrt, \Buffers\Tensor|Expression|null $seed = null): array {}
+/**
+ * Tensors and models from files (libskein reads them; no other library): an .npy file, an .npz archive (stored or deflated), a .safetensors file, a
+ * model.safetensors.index.json or a directory of safetensors; the result is a Graph without inputs whose outputs are the tensors (views of the mapped
+ * file where no conversion is needed). The quantised layouts of safetensors checkpoints (AWQ, GPTQ, compressed-tensors, FP8 with scales, MXFP4,
+ * NVFP4, MLX) give one tensor under the dense name ("<layer>.weight"): converted to a block format (q4_0, q4_1, q8_0, mxfp4, nvfp4) where that holds
+ * the values, else the dequantisation as an Expression. A directory that save() wrote a model into gives that model's Graph back (inputs, outputs,
+ * settings). $options: 'names' => [...] (only these tensors), 'convert' => false (dequantisation Expressions only), 'graph' => false (a model
+ * directory's weights only).
+ */
+function load(string $path, array $options = []): Graph {}
+/**
+ * Writes tensors or a model. $path ending .npy (one tensor), .npz ('compress' => true: deflated), .safetensors ('metadata' => [key => string],
+ * 'max_shard_size' => '5GB': shards and an index): the values of $values (a Graph without inputs, or [name => Tensor|Expression]). Any other $path is
+ * a model directory: model.safetensors (the captured tensors, under the names they have in the checkpoints they were loaded from) and config.json,
+ * with the Hugging Face fields of 'config' => [...] and the section "skein" that load() rebuilds the Graph from (its nodes, settings, metadata).
+ */
+function save(Graph|array $values, string $path, array $options = []): void {}
+/**
+ * The tensors of a file or checkpoint without reading them: ['format', 'path', 'metadata' => [file => [key => value]], 'tensors' => [name => ['layout',
+ * 'shape', 'dtype', 'file', 'offset', 'length', 'mapped' ...]]]: what load() gives (a quantised layout: its 'parts', 'bits' and 'group_size').
+ */
+function tensors_info(string $path): array {}
 /** x [.., K] times the transpose of a 4-bit block-quantised weight: B UInt4 [N, K], scales [N, K/block], zero points UInt4 [N, K/block] or null (8) */
 function matmul_nbits(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $b, \Buffers\Tensor|Expression $scales, \Buffers\Tensor|Expression|null $zeros, int $n, int $k, int $blockSize = 32): Expression {}
 

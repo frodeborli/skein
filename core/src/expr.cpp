@@ -1,5 +1,6 @@
 /* Expressions: nodes, the builder (weak scalars, inference), sk_apply() with the attributes of every operation, introspection. */
 #include "core.h"
+#include "mapped.h"
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -745,14 +746,20 @@ SK_API sk_status sk_constant(sk_context *ctx, DLManagedTensorVersioned *tensor, 
 {
 	if (!ctx || !tensor || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_constant(): NULL argument");
 	*out = tensor_new(ctx, tensor);
-	return *out ? SK_OK : last_status();
+	if (!*out) return last_status();
+	{   /* memory of a file libskein mapped (a loaded weight handed back by a binding): that file is its origin */
+		std::string path;
+		uint64_t off;
+		if (tensor->dl_tensor.data && mapped_origin((const uint8_t *)tensor->dl_tensor.data + tensor->dl_tensor.byte_offset, path, off)) { (*out)->origin_path = dupstr(path.c_str()); (*out)->origin_off = off; }
+	}
+	return SK_OK;
 }
 
 SK_API sk_status sk_constant_file(sk_context *ctx, DLManagedTensorVersioned *tensor, const char *path, uint64_t offset, sk_expr **out)
 {
 	sk_status st = sk_constant(ctx, tensor, out);
 
-	if (st == SK_OK && path) { (*out)->origin_path = dupstr(path); (*out)->origin_off = offset; }
+	if (st == SK_OK && path) { free((*out)->origin_path); (*out)->origin_path = dupstr(path); (*out)->origin_off = offset; }
 	return st;
 }
 

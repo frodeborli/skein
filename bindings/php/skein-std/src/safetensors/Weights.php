@@ -6,24 +6,21 @@ use Skein\Expression;
 
 /**
  * The tensors of a safetensors model (one file, or the shards named by model.safetensors.index.json), as read-only Tensors over memory mapped files: nothing is read until it is used,
- * and the page cache is shared with every other process that maps the same weights. A subclass gives other files' tensors the same way (Skein\gguf\Weights), including
- * block-quantised ones, which are Expressions (Skein\quantized()) that converted() dequantises.
+ * and the page cache is shared with every other process that maps the same weights. libskein reads the files (Skein\tensors_info(), Skein\load()): the tensors of a
+ * quantised layout (AWQ, GPTQ, compressed-tensors, FP8 with scales, MXFP4, NVFP4, MLX) are one tensor under the dense name, whose Expression quantized() is (a block format
+ * where it holds the values, else the dequantisation) and converted() casts; their stored parts stay readable by get(). A subclass gives other files' tensors the same way
+ * (Skein\gguf\Weights), including block-quantised ones, which are Expressions (Skein\quantized()) that converted() dequantises.
  */
 class Weights
 {
-    /** @var array<string, array{file: string, dtype: ?DType, shape: list<int>, offset: int, length: int, dtypeName: string, quant?: string}> quant: a block-quantised format */
+    /** @var array<string, array{file?: string, dtype: ?DType, shape: list<int>, offset?: int, length?: int, dtypeName: string, quant?: string, layout?: string}> quant: a GGUF block format; layout: a quantised layout libskein reads */
     protected array $entries = [];
     /** @var array<string, array<string, string>> the __metadata__ of each file */
     public private(set) array $metadata = [];
+    /** @var ?list<string> the names load() gives (the stored parts of the quantised layouts are left out); null: every entry */
+    private ?array $names = null;
     /** @var array<string, Tensor> */
     private array $cache = [];
-
-    private const DTYPES = [
-        'F64' => DType::Float64, 'F32' => DType::Float32, 'F16' => DType::Float16, 'BF16' => DType::BFloat16,
-        'I64' => DType::Int64, 'I32' => DType::Int32, 'I16' => DType::Int16, 'I8' => DType::Int8,
-        'U64' => DType::UInt64, 'U32' => DType::UInt32, 'U16' => DType::UInt16, 'U8' => DType::UInt8,
-        'BOOL' => DType::Bool, 'F8_E4M3' => DType::Float8E4M3FN, 'F8_E5M2' => DType::Float8E5M2,
-    ];
 
     /** @param string $path a .safetensors file, or a directory with model.safetensors or model.safetensors.index.json; $entries: the directory of another file (a subclass) */
     public function __construct(public readonly string $path, ?array $entries = null)
@@ -32,60 +29,32 @@ class Weights
             $this->entries = $entries;
             return;
         }
-        if (is_dir($path)) {
-            $index = "$path/model.safetensors.index.json";
-            if (is_file($index)) {
-                $map = json_decode(file_get_contents($index), true, 512, JSON_THROW_ON_ERROR)['weight_map'] ?? throw new \RuntimeException("$index has no weight_map");
-                foreach (array_unique($map) as $file) {
-                    $this->addFile("$path/$file");
-                }
-                return;
-            }
-            $single = "$path/model.safetensors";
-            if (is_file($single)) {
-                $this->addFile($single);
-                return;
-            }
-            $files = glob("$path/*.safetensors");
-            if (!$files) {
-                throw new \RuntimeException("No safetensors files in $path");
-            }
-            foreach ($files as $f) {
-                $this->addFile($f);
-            }
-            return;
+        $info = \Skein\tensors_info($path);
+        if ($info['format'] !== 'safetensors') {
+            throw new \RuntimeException("$path is not a safetensors checkpoint (it is {$info['format']})");
         }
-        $this->addFile($path);
-    }
-
-    private function addFile(string $file): void
-    {
-        $fh = fopen($file, 'rb') ?: throw new \RuntimeException("Cannot open $file");
-        $len = unpack('P', (string)fread($fh, 8))[1] ?? 0;
-        if ($len <= 0 || $len > 100 * 1024 * 1024) {
-            throw new \RuntimeException("$file is not a safetensors file (header length $len)");
+        $this->metadata = $info['metadata'];
+        foreach ($info['stored'] as $name => $t) {
+            $this->entries[$name] = ['file' => $t['file'], 'dtype' => DType::tryFrom($t['dtype']), 'shape' => $t['shape'], 'offset' => $t['offset'], 'length' => $t['length'], 'dtypeName' => $t['dtype']];
         }
-        $header = json_decode((string)fread($fh, $len), true, 512, JSON_THROW_ON_ERROR);
-        fclose($fh);
-        $base = 8 + $len;
-        foreach ($header as $name => $h) {
-            if ($name === '__metadata__') {
-                $this->metadata[$file] = $h;
-                continue;
+        foreach ($info['tensors'] as $name => $t) {
+            if ($t['layout'] !== 'dense') {
+                $this->entries[$name] = ['dtype' => null, 'shape' => $t['shape'], 'dtypeName' => $t['layout'], 'layout' => $t['layout']];
             }
-            $dt = self::DTYPES[$h['dtype']] ?? null;
-            if ($dt === null) {
-                throw new \RuntimeException("$file: tensor '$name' has the dtype {$h['dtype']}, which Buffers does not have");
-            }
-            [$b, $e] = $h['data_offsets'];
-            $this->entries[$name] = ['file' => $file, 'dtype' => $dt, 'shape' => $h['shape'], 'offset' => $base + $b, 'length' => $e - $b, 'dtypeName' => $h['dtype']];
         }
+        $this->names = array_keys($info['tensors']);
     }
 
     /** @return list<string> */
     public function names(): array
     {
-        return array_keys($this->entries);
+        return $this->names ?? array_keys($this->entries);
+    }
+
+    /** the quantised layout of a tensor ("awq", "gptq", "compressed-tensors", "fp8", "mxfp4", "nvfp4", "mlx" ...), or null for one stored as it is */
+    public function layout(string $name): ?string
+    {
+        return ($this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name'"))['layout'] ?? null;
     }
 
     public function has(string $name): bool
@@ -93,7 +62,7 @@ class Weights
         return isset($this->entries[$name]);
     }
 
-    /** the dtype of the tensor in the file (a block-quantised one: Float32, the dtype it dequantises to; quantFormat() says the format) */
+    /** the dtype of the tensor in the file (a block-quantised one or a quantised layout: Float32, the dtype it dequantises to; quantFormat() and layout() say the format) */
     public function dtype(string $name): DType
     {
         return ($this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name'"))['dtype'] ?? DType::Float32;
@@ -120,10 +89,16 @@ class Weights
     /** @var array<string, Expression> */
     private array $quantized = [];
 
-    /** a block-quantised tensor as an Expression over its mapped bytes (Skein\quantized()): only cast() reads it */
+    /** a block-quantised tensor as an Expression over its mapped bytes (Skein\quantized()): only cast() reads it; a quantised layout: libskein's Expression of it (Skein\load()) */
     public function quantized(string $name): Expression
     {
         $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
+        if (isset($e['layout'])) {
+            return $this->quantized[$name] ??= (function () use ($name) {
+                $v = \Skein\load($this->path, ['names' => [$name]])->outputs[$name];
+                return $v instanceof Expression ? $v : \Skein\contiguous($v);
+            })();
+        }
         if (!isset($e['quant'])) {
             throw new \LogicException("'$name' is not block-quantised");
         }
@@ -158,10 +133,10 @@ class Weights
             return $this->cache[$name];
         }
         $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
-        if (isset($e['quant'])) {
-            throw new \LogicException("'$name' is block-quantised ({$e['quant']}): converted() dequantises it, quantized() is the Expression");
+        if (isset($e['quant']) || isset($e['layout'])) {
+            throw new \LogicException("'$name' is block-quantised (" . ($e['quant'] ?? $e['layout']) . "): converted() dequantises it, quantized() is the Expression");
         }
-        $dt = $e['dtype'];
+        $dt = $e['dtype'] ?? throw new \RuntimeException("{$this->path}: tensor '$name' has the dtype {$e['dtypeName']}, which Buffers does not have");
         $buf = $e['length'] > 0 ? Buffer::fromFile($e['file'], $e['offset'], $e['length']) : Buffer::fromString("\0");
         return $this->cache[$name] = $buf->view($dt, $e['shape']);
     }
@@ -182,7 +157,7 @@ class Weights
      */
     public function converted(string $name, DType $dtype): Tensor|Expression
     {
-        if (isset($this->entries[$name]['quant'])) {
+        if (isset($this->entries[$name]['quant']) || isset($this->entries[$name]['layout'])) {
             return $this->converted[$name . '|' . $dtype->name] ??= \Skein\cast($this->quantized($name), $dtype);
         }
         $t = $this->get($name);
@@ -273,6 +248,11 @@ class Weights
     public function rows(string $name, array $rows, ?array $shape = null): Tensor
     {
         $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
+        if (isset($e['layout'])) {   /* a quantised layout: its rows of the Expression */
+            $idx = Buffer::fromString(pack('q*', ...$rows))->view(DType::Int64, [count($rows)]);
+            $v = (new \Skein\Graph(['r' => \Skein\cast(\Skein\take($this->quantized($name), $idx, 0), DType::Float32)]))->withBackend('reference')->compute([])[0];
+            return $shape === null ? $v : \Skein\contiguous(\Skein\reshape($v, $shape))->compute();
+        }
         $bytes = intdiv($e['length'], $e['shape'][0]);
         $fh = fopen($e['file'], 'rb');
         $data = '';

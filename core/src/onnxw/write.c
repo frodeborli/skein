@@ -37,6 +37,7 @@ static bool is_int(int dt) { return ow_onnx_type(dt) && !is_float(dt) && dt != S
 /* the dtype that arithmetic on `dt` runs in; -1 where it is not translated */
 static _Thread_local bool g_half_native;   /* set by ow_translate for the duration of a translation */
 static _Thread_local bool g_cuda_kernels;  /* the same: the plugin's CUDA-only operators can be used */
+static _Thread_local bool g_portable;      /* the same: no operators of the plugin's skein domain */
 
 static int wk(int dt)
 {
@@ -722,7 +723,7 @@ static int32_t *plan_fusions(const sk_program *p, const bool *defined, const int
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		bool ok = false;
 
-		if (!defined[i] || grp[i] >= 0) continue;
+		if (!defined[i] || grp[i] >= 0 || g_portable) continue;   /* (the fusions are the plugin's kernels) */
 		if (op_is(p, (int32_t)i, SKOP_MUL) && cuda) ok = match_swiglu(p, uses, (int32_t)i, &f);
 		else if (op_is(p, (int32_t)i, SKOP_MATMUL) && cuda) ok = match_linear(p, defined, uses, (int32_t)i, &f);
 		else if (op_is(p, (int32_t)i, SKOP_ADD)) {
@@ -969,7 +970,7 @@ static bool tr_named(T *c, int slot, const sk_step *s)
 		V y;
 
 		if (d < 1) { fail(c, "rms_norm needs a known last dimension"); return false; }
-		if (!before && s->noperands >= 2 && (xdt == SK_FLOAT16 || xdt == SK_FLOAT32)) {   /* the plugin's kernel: x read in its dtype, the statistics in Float32, rounded once */
+		if (!before && !g_portable && s->noperands >= 2 && (xdt == SK_FLOAT16 || xdt == SK_FLOAT32)) {   /* the plugin's kernel: x read in its dtype, the statistics in Float32, rounded once */
 			const char *rin[2] = { OPV(0).name, cv(c, OPV(1), SK_FLOAT32).name };
 			A rat[2] = { AF("eps", (float)cattr_dbl(attrs, "eps", 1e-6)), AI("offset", offset) };
 			const char *ro[1];
@@ -990,8 +991,11 @@ static bool tr_named(T *c, int slot, const sk_step *s)
 		c->val[slot] = cv(c, y, xdt);
 		return true;
 	}
-	case SKOP_GATED_DELTA_RULE: return tr_gdr(c, slot, NULL);
+	case SKOP_GATED_DELTA_RULE:
+		if (g_portable) { fail(c, "gated_delta_rule is an operator of the onnxruntime plugin"); return false; }
+		return tr_gdr(c, slot, NULL);
 	case SKOP_CAUSAL_CONV1D: {
+		if (g_portable) { fail(c, "causal_conv1d is an operator of the onnxruntime plugin"); return false; }
 		/* operands: x [B, 1, C], the state [B, C, K-1], the taps [C, K]: skein.CausalConv1dUpdate of the onnxruntime plugin (all in the dtype of x). Results: y, the new state */
 		int t = c->p->steps[s->operands[0]].dtype;
 		int64_t ch = c->p->steps[s->operands[0]].dims[2];
@@ -1541,8 +1545,9 @@ bool ow_translate(const sk_program *p, const ow_job *job, ow_model *out, char *e
 
 	g_half_native = job->half_native;
 	g_cuda_kernels = job->cuda_kernels;
+	g_portable = job->portable;
 	r = ow_translate_inner(p, job, out, err, errlen);
-	g_half_native = g_cuda_kernels = false;
+	g_half_native = g_cuda_kernels = g_portable = false;
 	return r;
 }
 

@@ -402,7 +402,9 @@ abstract class CausalLM
 
     protected function linear(Tensor|Expression $x, string $name): Expression
     {
-        if ($this->weights->has($this->real($this->prefix . $name . '.weight')) && $this->productDtype) {   // (autocast: the operands rounded to it, the result in it)
+        if (Quantized::isQuantized($this->weights, $this->prefix . $name)) {   // compressed-tensors 4-bit: matmul_nbits (a fused kernel where a backend has one); the other layouts are weights libskein converts
+            $y = Quantized::linear($this->weights, $this->prefix . $name, $x, $this->dtype);
+        } elseif ($this->weights->has($this->real($this->prefix . $name . '.weight')) && $this->productDtype) {   // (autocast: the operands rounded to it, the result in it)
             $y = matmul(cast($x, $this->productDtype), permute_dims(cast($this->w($name . '.weight'), $this->productDtype), [1, 0]));
             $y = $this->weights->has($this->real($this->prefix . $name . '.bias')) ? $y + cast($this->w($name . '.bias'), $this->productDtype) : $y;
         } elseif ($this->weights->has($this->real($this->prefix . $name . '.weight'))) {

@@ -51,7 +51,11 @@ const DTypeDesc dtypes[SK_DTYPE_COUNT] = {
 	{ "Q5_K", "q5_k", K_FLOAT, 5, 0, SK_DLPACK_QUANT + 5, 256, 176 },
 	{ "Q6_K", "q6_k", K_FLOAT, 6, 0, SK_DLPACK_QUANT + 6, 256, 210 },
 	{ "Q8_1", "q8_1", K_FLOAT, 8, 0, SK_DLPACK_QUANT + 7, 32, 36 },
+	{ "MXFP4", "mxfp4", K_FLOAT, 4, 0, SK_DLPACK_QUANT + 8, 32, 17 },
+	{ "NVFP4", "nvfp4", K_FLOAT, 4, 0, SK_DLPACK_QUANT + 9, 64, 36 },
 };
+
+static const double E2M1[16] = { 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
 
 /* the value of element i of a block-quantised row (base: the row's first block) as llama.cpp's to_float() gives it (dequantize_row_*):
  * the products of a nibble or byte with the Float16 scales are exact in Float32, so the one rounding is that of the sum, done here in
@@ -79,6 +83,17 @@ static double quant_get(int dt, const uint8_t *base, int64_t i)
 	}
 	case SK_Q8_0: return (float)((int8_t)b[2 + j] * h(0));   /* d, 32 int8: q * d */
 	case SK_Q8_1: return (float)((int8_t)b[4 + j] * h(0));   /* d, s, 32 int8: q * d */
+	case SK_MXFP4: {   /* e (E8M0), 16 bytes as Q4_0: e2m1(q) * 2^(e - 127) (ggml's dequantize_row_mxfp4) */
+		int q = j < 16 ? (b[1 + j] & 15) : (b[1 + j - 16] >> 4);
+		return (float)ldexp(E2M1[q], (int)b[0] - 127);
+	}
+	case SK_NVFP4: {   /* 4 unsigned E4M3 scales, 4 sub-blocks of 8 bytes (element w < 8 the low nibble of byte w): e2m1(q) * scale (ggml's dequantize_row_nvfp4) */
+		int s = (int)(j / 16), w = (int)(j % 16), x = b[s];
+		int q = w < 8 ? (b[4 + s * 8 + w] & 15) : (b[4 + s * 8 + w - 8] >> 4);
+		int e = (x >> 3) & 15, m = x & 7;
+		double sc = x == 0 || x == 0x7F ? 0 : e == 0 ? ldexp(m, -9) : ldexp(1 + m / 8.0, e - 7);
+		return (float)(E2M1[q] * sc);
+	}
 	case SK_Q4_K: {   /* d, dmin, 12 bytes of 6-bit scales and mins for 8 sub-blocks of 32, 128 bytes: chunks of 64 elements, the low nibbles the first 32 */
 		const uint8_t *sc = b + 4, *qs = b + 16;
 		int chunk = (int)(j / 64), within = (int)(j % 64), sub = chunk * 2 + (within >= 32), qbyte = chunk * 32 + within % 32;
@@ -198,7 +213,7 @@ void load(int dt, const uint8_t *p, int64_t i, wide *w)
 	case SK_BCOMPLEX32: w->cls = K_COMPLEX; w->re = buf_dec_BFLOAT16(ld<uint16_t>(p + i * 4)); w->im = buf_dec_BFLOAT16(ld<uint16_t>(p + i * 4 + 2)); return;
 	case SK_COMPLEX64: w->cls = K_COMPLEX; w->re = ld<float>(p + i * 8); w->im = ld<float>(p + i * 8 + 4); return;
 	case SK_COMPLEX128: w->cls = K_COMPLEX; w->re = ld<double>(p + i * 16); w->im = ld<double>(p + i * 16 + 8); return;
-	case SK_Q4_0: case SK_Q4_1: case SK_Q5_0: case SK_Q8_0: case SK_Q4_K: case SK_Q5_K: case SK_Q6_K: case SK_Q8_1: w->cls = K_FLOAT; w->re = quant_get(dt, p, i); return;
+	case SK_Q4_0: case SK_Q4_1: case SK_Q5_0: case SK_Q8_0: case SK_Q4_K: case SK_Q5_K: case SK_Q6_K: case SK_Q8_1: case SK_MXFP4: case SK_NVFP4: w->cls = K_FLOAT; w->re = quant_get(dt, p, i); return;
 	}
 }
 

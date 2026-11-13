@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 490895b0ecb68977db859c8e71e81724c1cdf389 */
+ * Stub hash: 75b404a905f8b391ade28a978886b5566bed24b5 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
@@ -359,6 +359,21 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_grad, 0, 2, IS_ARRAY, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, seed, Buffers\\Tensor|Skein\\Expression, MAY_BE_NULL, "null")
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_load, 0, 1, Skein\\Graph, 0)
+	ZEND_ARG_TYPE_INFO(0, path, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_save, 0, 2, IS_VOID, 0)
+	ZEND_ARG_OBJ_TYPE_MASK(0, values, Skein\\Graph, MAY_BE_ARRAY, NULL)
+	ZEND_ARG_TYPE_INFO(0, path, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_tensors_info, 0, 1, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, path, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_matmul_nbits, 0, 6, Skein\\Expression, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, 0, NULL)
 	ZEND_ARG_OBJ_TYPE_MASK(0, b, Buffers\\Tensor|Skein\\Expression, 0, NULL)
@@ -615,6 +630,9 @@ ZEND_FUNCTION(Skein_dequantize_blocks);
 ZEND_FUNCTION(Skein_quantize);
 ZEND_FUNCTION(Skein_op_schema);
 ZEND_FUNCTION(Skein_grad);
+ZEND_FUNCTION(Skein_load);
+ZEND_FUNCTION(Skein_save);
+ZEND_FUNCTION(Skein_tensors_info);
 ZEND_FUNCTION(Skein_matmul_nbits);
 ZEND_METHOD(Skein_Expression, compute);
 ZEND_METHOD(Skein_Expression, computeInto);
@@ -735,6 +753,9 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "quantize"), zif_Skein_quantize, arginfo_Skein_quantize, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "op_schema"), zif_Skein_op_schema, arginfo_Skein_op_schema, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "grad"), zif_Skein_grad, arginfo_Skein_grad, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "load"), zif_Skein_load, arginfo_Skein_load, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "save"), zif_Skein_save, arginfo_Skein_save, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "tensors_info"), zif_Skein_tensors_info, arginfo_Skein_tensors_info, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "matmul_nbits"), zif_Skein_matmul_nbits, arginfo_Skein_matmul_nbits, 0, NULL, NULL)
 	ZEND_FE_END
 };

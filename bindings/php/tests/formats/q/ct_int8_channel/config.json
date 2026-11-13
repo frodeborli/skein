@@ -1,0 +1,27 @@
+{
+ "quantization_config": {
+  "quant_method": "compressed-tensors",
+  "format": "int-quantized",
+  "config_groups": {
+   "group_0": {
+    "targets": [
+     "Linear"
+    ],
+    "weights": {
+     "num_bits": 8,
+     "type": "int",
+     "symmetric": true,
+     "group_size": null,
+     "strategy": "channel",
+     "block_structure": null,
+     "dynamic": false,
+     "actorder": null,
+     "scale_dtype": null,
+     "zp_dtype": null,
+     "observer": "memoryless_minmax",
+     "observer_kwargs": {}
+    }
+   }
+  }
+ }
+}

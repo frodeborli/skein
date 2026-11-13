@@ -165,10 +165,10 @@ case("gqa_decode", [N("GroupQueryAttention", ["q", "k", "v", "pk", "pv", "sl", "
 case("gqa_batch2", [N("GroupQueryAttention", ["q", "k", "v", "pk", "pv", "sl", "tl"], ["o", "ok", "ov"], domain="com.microsoft", **{**gq, "softcap": 5.0})],
      {"q": f32(2, 1, 32), "k": f32(2, 1, 16), "v": f32(2, 1, 16), "pk": f32(2, 2, 3, 8), "pv": f32(2, 2, 3, 8), "sl": np.array([3, 3], np.int32), "tl": np.array(4, np.int32)}, ["o", "ok", "ov"],
      dims={"pk": ["b", 2, "past", 8], "pv": ["b", 2, "past", 8], "q": ["b", "s", 32], "k": ["b", "s", 16], "v": ["b", "s", 16]}, extra_opsets={"com.microsoft": 1})
-# opaque: no primitive for these; onnxruntime runs them as they are
-case("opaque_floor", [N("Floor", ["a"], ["c"])], {"a": f32(2, 3, lo=-3, hi=3)}, ["c"], opaque=True)
+# opaque: no primitive for these; onnxruntime runs them as they are (floor and gather_elements were opaque before they were mapped)
+case("floor", [N("Floor", ["a"], ["c"])], {"a": f32(2, 3, lo=-3, hi=3)}, ["c"])
 case("opaque_conv", [N("Conv", ["x", "w"], ["y"], pads=[1, 1, 1, 1])], {"x": f32(1, 2, 5, 5)}, ["y"], inits={"w": f32(3, 2, 3, 3)}, opaque=True)
-case("opaque_gather_elements", [N("GatherElements", ["a", "i"], ["c"], axis=1)], {"a": f32(2, 4), "i": np.array([[0, 3, 1], [2, 2, 0]], np.int64)}, ["c"], opaque=True)
+case("gather_elements", [N("GatherElements", ["a", "i"], ["c"], axis=1)], {"a": f32(2, 4), "i": np.array([[0, 3, 1], [2, 2, 0]], np.int64)}, ["c"])
 # a small network: embedding, attention-ish block, residual, softmax
 case("net", [N("Gather", ["emb", "ids"], ["e"], axis=0), N("MatMul", ["e", "w1"], ["h"]), N("Relu", ["h"], ["r"]), N("MatMul", ["r", "w2"], ["l"]), N("Softmax", ["l"], ["p"], axis=-1),
              N("ReduceSum", ["p", "ax"], ["t"], keepdims=0)],
@@ -186,5 +186,58 @@ typed = {
 }
 case("typed_data", [N("Mul", ["a", "wf"], ["c1"]), N("Cast", ["wd"], ["c2"], to=T.FLOAT), N("Cast", ["wi"], ["c3"], to=T.FLOAT), N("Cast", ["w8"], ["c4"], to=T.INT32),
                     N("Where", ["wb", "a", "wf"], ["c5"]), N("Cast", ["wh"], ["c6"], to=T.FLOAT)], {"a": f32(2, 2)}, ["c1", "c2", "c3", "c4", "c5", "c6"], inits=typed)
+# mapped to primitives or named operations (added after the cases above so that their inputs stay the same)
+case("opaque_atan", [N("Atan", ["a"], ["c"])], {"a": f32(2, 3)}, ["c"], opaque=True)
+case("opaque_einsum", [N("Einsum", ["a", "b"], ["c"], equation="ij,jk->ik")], {"a": f32(2, 3), "b": f32(3, 4)}, ["c"], opaque=True)
+ux = f32(2, 3, lo=-3, hi=3)
+for op, arr, attrs in [("Ceil", ux, {}), ("Round", np.array([-2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 0.4, -0.6], np.float32), {}), ("Softplus", ux, {}), ("Softsign", ux, {}),
+                       ("Elu", ux, {"alpha": 0.7}), ("Selu", ux, {}), ("Celu", ux, {"alpha": 1.3}), ("HardSigmoid", ux, {"alpha": 0.3, "beta": 0.4}), ("HardSwish", ux, {}),
+                       ("Mish", ux, {}), ("ThresholdedRelu", ux, {"alpha": 0.5}), ("Tan", f32(2, 3, lo=-1.2, hi=1.2), {}), ("Sinh", ux, {}), ("Cosh", ux, {}),
+                       ("Asinh", ux, {}), ("Acosh", f32(2, 3, lo=1.0, hi=4.0), {}), ("Atanh", f32(2, 3, lo=-0.9, hi=0.9), {})]:
+    case("un_" + op.lower(), [N(op, ["a"], ["c"], **attrs)], {"a": arr}, ["c"], opset=22 if op == "Mish" else 21)
+case("isinf", [N("Div", ["a", "b"], ["d"]), N("IsInf", ["d"], ["c"]), N("IsInf", ["d"], ["p"], detect_negative=0)], {"a": np.array([1, -1, 0, 2], np.float32), "b": np.array([0, 0, 1, 1], np.float32)}, ["c", "p"])
+case("swish", [N("Swish", ["a"], ["c"], alpha=1.5)], {"a": ux}, ["c"], opset=24)
+case("prelu", [N("PRelu", ["a", "s"], ["c"])], {"a": f32(2, 3, 4)}, ["c"], inits={"s": f32(4)})
+case("trilu", [N("Trilu", ["a", "k"], ["u"], upper=1), N("Trilu", ["a"], ["l"], upper=0)], {"a": f32(2, 4, 5)}, ["u", "l"], inits={"k": np.int64(1)})
+case("cumsum", [N("CumSum", ["a", "ax"], ["c"]), N("CumSum", ["a", "ax"], ["d"], exclusive=1, reverse=1)], {"a": f32(2, 5)}, ["c", "d"], inits={"ax": np.int64(1)})
+case("hardmax", [N("Hardmax", ["a"], ["c"], axis=-1)], {"a": f32(3, 5)}, ["c"])
+case("topk", [N("TopK", ["a", "k"], ["v", "i"], axis=-1, largest=1), N("TopK", ["a", "k"], ["w", "j"], axis=0, largest=0)], {"a": f32(4, 6)}, ["v", "i", "w", "j"], inits={"k": np.array([3], np.int64)})
+case("scatter_nd", [N("ScatterND", ["a", "i", "u"], ["c"])], {"a": f32(5, 3), "i": np.array([[4], [1]], np.int64), "u": f32(2, 3)}, ["c"])
+case("dequantize_linear", [N("DequantizeLinear", ["q", "s", "z"], ["a"]), N("DequantizeLinear", ["q", "sc", "zc"], ["b"], axis=1)], {"q": rng.integers(0, 256, size=(2, 4)).astype(np.uint8)}, ["a", "b"],
+     inits={"s": np.float32(0.05), "z": np.uint8(128), "sc": f32(4, lo=0.01, hi=0.1), "zc": np.array([0, 10, 128, 255], np.uint8)})
+case("dequantize_blocked", [N("DequantizeLinear", ["q", "s"], ["a"], axis=1, block_size=4)], {"q": rng.integers(-128, 128, size=(2, 8)).astype(np.int8)}, ["a"], inits={"s": f32(2, 2, lo=0.01, hi=0.1)})
+case("quantize_linear", [N("QuantizeLinear", ["a", "s", "z"], ["q"])], {"a": f32(3, 4)}, ["q"], inits={"s": np.float32(0.02), "z": np.uint8(100)})
+case("rms_normalization", [N("RMSNormalization", ["x", "g"], ["y"], axis=-1, epsilon=1e-5)], {"x": lx}, ["y"], inits={"g": f32(8)}, opset=23)
+case("fast_gelu", [N("FastGelu", ["a", "b"], ["c"], domain="com.microsoft")], {"a": f32(2, 3, 8)}, ["c"], inits={"b": f32(8)}, extra_opsets={"com.microsoft": 1})
+case("bias_gelu", [N("BiasGelu", ["a", "b"], ["c"], domain="com.microsoft")], {"a": f32(2, 3, 8)}, ["c"], inits={"b": f32(8)}, extra_opsets={"com.microsoft": 1})
+case("ms_gelu", [N("Gelu", ["a"], ["c"], domain="com.microsoft")], {"a": f32(2, 3, 8)}, ["c"], extra_opsets={"com.microsoft": 1})
+# MatMulNBits: K 32, N 6, blocks of 16; packed zero points (the named operation), none (8 implied), and 8 bits (the dequantised weight)
+def nbits(bits, zp):
+    K, Nn, bs = 32, 6, 16
+    nb = K // bs
+    per = 8 // bits
+    codes = rng.integers(0, 2 ** bits, size=(Nn, nb, bs)).astype(np.uint8)
+    packed = np.zeros((Nn, nb, bs // per), np.uint8)
+    for j in range(per):
+        packed |= codes[:, :, j::per] << (bits * j)
+    inits = {"w": packed, "s": f32(Nn * nb, lo=0.01, hi=0.1), "bias": f32(Nn)}
+    ins = ["a", "w", "s"]
+    if zp:
+        z = rng.integers(0, 2 ** bits, size=(Nn, nb)).astype(np.uint8)
+        zpk = np.zeros((Nn, (nb * bits + 7) // 8), np.uint8)
+        for c in range(nb):
+            zpk[:, c * bits // 8] |= z[:, c] << ((c * bits) % 8)
+        inits["z"] = zpk
+        ins.append("z")
+    else:
+        ins.append("")
+    ins += ["", "bias"]
+    return N("MatMulNBits", ins, ["c"], domain="com.microsoft", K=K, N=Nn, bits=bits, block_size=bs), inits
+for bits, zp in [(4, True), (4, False), (8, True)]:
+    node, ini = nbits(bits, zp)
+    case(f"matmul_nbits_{bits}{'_zp' if zp else ''}", [node], {"a": f32(3, 32)}, ["c"], inits=ini, extra_opsets={"com.microsoft": 1})
+# regression: a dimension unsqueezed by Reshape (as exporters, and libskein's writer, write it) stayed a computed tensor, so the -1 of the shape it was concatenated with became a dimension
+case("dynamic_reshape_by_reshape", [N("Shape", ["a"], ["s"]), N("Gather", ["s", "i0"], ["b"], axis=0), N("Reshape", ["b", "one"], ["b1"]), N("Concat", ["b1", "m1"], ["ns"], axis=0), N("Reshape", ["a", "ns"], ["c"])],
+     {"a": f32(3, 2, 4)}, ["c"], dims={"a": ["batch", 2, 4]}, inits={"i0": np.array(0, np.int64), "one": np.array([1], np.int64), "m1": np.array([-1], np.int64)})
 json.dump(cases, open(os.path.join(out, "index.json"), "w"))
 print(len(cases), "cases")

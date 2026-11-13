@@ -168,6 +168,8 @@ sk_expr *named_node(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, co
 /* ---- scan (scan.cpp) ---- */
 bool scan_unroll(sk_context *ctx, const sk_expr *x, const std::vector<sk_expr *> &ops, std::vector<sk_expr *> &outs);   /* its decomposition */
 bool scan_retype(const sk_expr *like, sk_expr *const *ops, uint32_t n, std::vector<Type> &outs);   /* the operands fit like's body: its result types */
+struct ScanView { std::vector<sk_expr *> params, roots; uint32_t nc, nx, nf, ny, nr; int64_t length; bool reverse, checkpoint; };   /* borrowed */
+bool scan_view(const sk_expr *x, ScanView &v);
 /* the gradients of a scan's operands (share, per operand; need: which ones are wanted) given those of its results (gk) */
 bool scan_vjp(sk_context *ctx, sk_expr *x, const std::vector<sk_expr *> &gk, const std::vector<bool> &need, std::vector<sk_expr *> &share);
 /* grad.cpp: the gradients of several values with respect to wrt (new references; NULL where none reaches) */
@@ -196,6 +198,7 @@ std::string device_name_of(const DLDevice &d);   /* "cpu" for host memory */
 bool device_is_host(const DLDevice &d);
 extern const sk_host_api host_api;
 sk_status graph_program(const sk_graph *g, sk_graph_program *out);   /* the whole program of a graph (host API graph_program) */
+sk_status graph_program_primitives(const sk_graph *g, sk_graph_program *out);   /* the same with the named operations as their decompositions */
 void graph_program_release(sk_graph_program *p);
 extern const sk_backend reference_backend;
 

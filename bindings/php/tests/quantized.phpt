@@ -40,4 +40,4 @@ q6_k NULL tensor 40a164279411660a3c4c61364476832dcd69d797
 TypeError: add() cannot read a Q4_0 tensor: cast() it to a floating point dtype (the dequantisation) first
 TypeError: a Q4_0 tensor dequantises to a floating point dtype, not Int32
 ValueError: Skein\quantized(): Argument #3 ($shape) must end in a whole number of blocks of 32
-ValueError: Skein\quantized(): Argument #2 ($format) must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k
+ValueError: Skein\quantized(): Argument #2 ($format) must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k, mxfp4, nvfp4

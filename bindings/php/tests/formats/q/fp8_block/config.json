@@ -1,0 +1,11 @@
+{
+ "quantization_config": {
+  "quant_method": "fp8",
+  "fmt": "e4m3",
+  "activation_scheme": "dynamic",
+  "weight_block_size": [
+   128,
+   128
+  ]
+ }
+}

@@ -21,7 +21,7 @@ class Llama extends CausalLM
     {
         foreach ($this->weights->names() as $n) {
             if (!str_starts_with($n, $this->prefix . 'layers.0.')) continue;
-            if ($this->weights->quantFormat($n) !== null || !str_ends_with($n, '.weight') && !str_ends_with($n, '.bias')) return false;
+            if ($this->weights->quantFormat($n) !== null || $this->weights->layout($n) !== null || !str_ends_with($n, '.weight') && !str_ends_with($n, '.bias')) return false;
             for ($l = 1; $l < $this->layers(); $l++) {
                 $m = str_replace('layers.0.', "layers.$l.", $n);
                 if (!$this->weights->has($m) || $this->weights->shape($m) !== $this->weights->shape($n)) return false;

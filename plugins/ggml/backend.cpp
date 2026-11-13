@@ -192,6 +192,8 @@ ggml_type gtype(int dt)
 	case SK_Q4_K: return GGML_TYPE_Q4_K;
 	case SK_Q5_K: return GGML_TYPE_Q5_K;
 	case SK_Q6_K: return GGML_TYPE_Q6_K;
+	case SK_MXFP4: return GGML_TYPE_MXFP4;
+	case SK_NVFP4: return GGML_TYPE_NVFP4;
 	}
 	return GGML_TYPE_COUNT;
 }

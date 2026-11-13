@@ -29,7 +29,7 @@ class Qwen3Moe extends Llama
         $idx = reshape($idx, [$b, -1]);
         $e = function (string $n) use ($p, $idx) {   // [B, T * k, out, in]: the chosen experts' rows of the stored tensor (block-quantised or not), then the compute dtype
             $name = $this->prefix . $p . "experts.$n.weight";
-            return cast(take($this->weights->quantFormat($name) !== null ? $this->weights->quantized($name) : $this->weights->get($name), $idx, 0), $this->dtype);
+            return cast(take($this->weights->quantFormat($name) !== null || $this->weights->layout($name) !== null ? $this->weights->quantized($name) : $this->weights->get($name), $idx, 0), $this->dtype);
         };
         $xb = reshape(broadcast_to(reshape($x, [$b, $t, 1, $hid]), [$b, $t, $k, $hid]), [$b, -1, 1, $hid]);   // each token's activation, once per chosen expert
         $a = fn($v, string $n) => $this->act($v, $this->prefix . $p . "experts.$n.weight");

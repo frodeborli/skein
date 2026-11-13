@@ -34,7 +34,7 @@ class Parameters extends Weights
 
     public function converted(string $name, DType $dtype): Tensor|Expression
     {
-        if ($this->quantFormat($name) !== null) {
+        if ($this->quantFormat($name) !== null || $this->layout($name) !== null) {   // (frozen: block-quantised and quantised layouts are not trained)
             return parent::converted($name, $dtype);
         }
         if (isset($this->inputs[$name])) {

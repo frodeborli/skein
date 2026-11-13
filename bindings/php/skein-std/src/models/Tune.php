@@ -62,7 +62,7 @@ final class Tune
         foreach ($w->names() as $n) {
             $s = $w->shape($n);
             if (count($s) !== 2 || !str_ends_with($n, '.weight') || min($s) < 16 || str_contains($n, 'embed_tokens') && $w->has('lm_head.weight')) continue;   // (an embedding is a gather, unless it is the tied head too)
-            $type = $w->quantFormat($n) ?? strtolower($w->dtype($n)->name);
+            $type = $w->quantFormat($n) ?? $w->layout($n) ?? strtolower($w->dtype($n)->name);
             $key = "$type|$s[1]|$s[0]";
             $out[$key] = [($out[$key][0] ?? 0) + 1, $out[$key][1] ?? $n];
         }
@@ -74,7 +74,7 @@ final class Tune
     {
         [$be, $dev] = explode(':', $target, 2) + [1 => ''];
         $w = $m->weights;
-        $wq = $w->quantFormat($name) ? cast($w->quantized($name), DType::Float32) : cast($w->get($name), DType::Float32);
+        $wq = $w->quantFormat($name) || $w->layout($name) ? cast($w->quantized($name), DType::Float32) : cast($w->get($name), DType::Float32);
         $k = $w->shape($name)[1];
         $wt = permute_dims($wq, [1, 0]);
         $time = function (int $r) use ($be, $dev, $b, $k, $wt, $kernel, $w, $name): float {

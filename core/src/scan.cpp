@@ -446,3 +446,23 @@ extern "C" SK_API sk_status sk_scan(sk_context *ctx, sk_expr *const *body_output
 	release(x);
 	return SK_OK;
 }
+
+/* the body of a scan node as sk_scan() was given it (serial.cpp): the parameters (carries, rows, the hoisted values), the roots (next carries,
+ * stacked values, then the residuals grad() keeps) */
+bool sk::scan_view(const sk_expr *x, ScanView &v)
+{
+	if (x->op != SKOP_SCAN || !x->ext || !x->ext->scan) return false;
+	const ScanDef &sd = *x->ext->scan;
+	v.params = sd.params;
+	v.roots = sd.roots;
+	v.nc = sd.nc; v.nx = sd.nx; v.nf = sd.nf; v.ny = sd.ny; v.nr = sd.nr;
+	v.length = sd.length;
+	v.reverse = sd.reverse;
+	v.checkpoint = sd.nr > 0;
+	for (sk_expr *e : sd.res_node) {
+		bool carry = false;
+		for (uint32_t j = 0; j < sd.nc; j++) carry = carry || sd.params[j] == e;
+		if (!carry) v.checkpoint = false;
+	}
+	return true;
+}

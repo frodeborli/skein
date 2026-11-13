@@ -222,6 +222,7 @@ typedef struct sk_onnx_job {
 	bool file_mode;                                   /* large constants that are mapped files become external data that names the file */
 	const char *blob_name;                            /* file_mode: the external data file of the other large constants (NULL: "data.bin") */
 	bool cuda_kernels;                                /* the session runs the onnxruntime plugin's CUDA-only operators (skein.MatMulNBitsSwiGLUF16) */
+	bool portable;                                    /* standard and com.microsoft operators only, none of the plugin's skein domain (a model file for any reader) */
 } sk_onnx_job;
 
 typedef struct sk_onnx_ext {                          /* a large constant that is not in the model's bytes */

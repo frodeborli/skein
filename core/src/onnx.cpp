@@ -11,6 +11,7 @@
 #include "build.h"
 #include "pbr.h"
 #include "onnxw/onnxw.h"
+#include "mapped.h"
 #include <array>
 
 #include <cinttypes>
@@ -29,72 +30,6 @@ namespace {
 
 using namespace sk;
 using namespace sk::bld;
-
-/* ---- mapped files: one mapping per file, shared by the tensors that are views of it ---- */
-
-struct FileMap {
-	std::atomic<int> rc{1};
-	uint8_t *base = nullptr;
-	size_t len = 0;
-	std::string path;
-	~FileMap() { if (base && len) munmap(base, len); }
-};
-
-FileMap *map_file(const std::string &path)
-{
-	int fd = open(path.c_str(), O_RDONLY);
-	struct stat st;
-	void *p;
-
-	if (fd < 0) return nullptr;
-	if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return nullptr; }
-	p = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-	close(fd);
-	if (p == MAP_FAILED) return nullptr;
-	FileMap *m = new FileMap;
-	m->base = (uint8_t *)p;
-	m->len = (size_t)st.st_size;
-	m->path = path;
-	return m;
-}
-
-void map_release(FileMap *m) { if (m && m->rc.fetch_sub(1) == 1) delete m; }
-
-/* a read-only tensor: a view of a mapping, or bytes of its own */
-struct ConstTensor {
-	DLManagedTensorVersioned m;
-	int64_t shape[SK_MAX_NDIM];
-	FileMap *map = nullptr;
-	uint8_t *own = nullptr;
-};
-
-void const_deleter(DLManagedTensorVersioned *t)
-{
-	ConstTensor *c = (ConstTensor *)t->manager_ctx;
-	map_release(c->map);
-	free(c->own);
-	delete c;
-}
-
-ConstTensor *const_new(int dtype, const std::vector<int64_t> &dims)
-{
-	ConstTensor *c = new ConstTensor;
-	DLDataType dl;
-
-	memset(&c->m, 0, sizeof c->m);
-	sk_dtype_to_dlpack((sk_dtype)dtype, &dl);
-	for (size_t i = 0; i < dims.size(); i++) c->shape[i] = dims[i];
-	c->m.version.major = DLPACK_MAJOR_VERSION;
-	c->m.version.minor = DLPACK_MINOR_VERSION;
-	c->m.flags = DLPACK_FLAG_BITMASK_READ_ONLY;   /* a constant of the model never changes: a plan may bake it in */
-	c->m.manager_ctx = c;
-	c->m.deleter = const_deleter;
-	c->m.dl_tensor.device = { kDLCPU, 0 };
-	c->m.dl_tensor.ndim = (int32_t)dims.size();
-	c->m.dl_tensor.dtype = dl;
-	c->m.dl_tensor.shape = c->shape;
-	return c;
-}
 
 /* ---- the model: the parts of the protobuf the importer reads ---- */
 
@@ -589,10 +524,27 @@ Ref need(const In &in, size_t i, const char *what)
 }
 Ref opt(const In &in, size_t i) { return i < in.size() ? in[i] : Ref(); }
 
+/* the named rms_norm (statistics in Float32, the result in the dtype of x: what onnxruntime computes) over the last axis */
+Ref rms_last(B &b, const Ref &x, const Ref &w, double eps)
+{
+	Ref ww = w && dtype(w) != dtype(x) ? b.cast(w, dtype(x)) : w;
+	std::vector<Opd> ops{ x };
+	if (ww) ops.push_back(ww);
+	return b.apply("rms_norm", ops, { Builder::a_float("eps", eps) });
+}
+Ref layer_last(B &b, const Ref &x, const Ref &w, const Ref &bias, double eps)
+{
+	std::vector<Opd> ops{ x, dtype(w) != dtype(x) ? b.cast(w, dtype(x)) : w };
+	if (bias) ops.push_back(dtype(bias) != dtype(x) ? b.cast(bias, dtype(x)) : bias);
+	return b.apply("layer_norm", ops, { Builder::a_float("eps", eps) });
+}
+bool last_axis(const Ref &x, int64_t axis) { int r = ndim(x); return r > 0 && (axis == -1 || axis == r - 1); }
+
 Out SimplifiedLayerNormalization(B &b, const In &in, const Attrs &a)
 {
-	Ref x = need(in, 0, "SimplifiedLayerNormalization");
-	Ref y = b.mul(comp_rms(b, x, norm_axes_from(b, x, ai(a, "axis", -1)), af(a, "epsilon", 1e-5)), need(in, 1, "SimplifiedLayerNormalization"));
+	Ref x = need(in, 0, "SimplifiedLayerNormalization"), w = need(in, 1, "SimplifiedLayerNormalization");
+	if (last_axis(x, ai(a, "axis", -1)) && ndim(w) <= 1) return { rms_last(b, x, w, af(a, "epsilon", 1e-5)), Ref() };
+	Ref y = b.mul(comp_rms(b, x, norm_axes_from(b, x, ai(a, "axis", -1)), af(a, "epsilon", 1e-5)), w);
 	return { y, Ref() };
 }
 
@@ -603,8 +555,12 @@ Out LayerNormalization(B &b, const In &in, const Attrs &a)
 	Ref mean = comp_mean(b, x, axes);
 	Ref d = b.sub(x, mean);
 	Ref inv = b.un("reciprocal", b.un("sqrt", b.add(comp_mean(b, b.mul(d, d), axes), af(a, "epsilon", 1e-5))));
-	Ref y = b.mul(b.mul(d, inv), need(in, 1, "LayerNormalization"));
-	if (opt(in, 2)) y = b.add(y, in[2]);
+	Ref y;
+	if (last_axis(x, ai(a, "axis", -1)) && ndim(need(in, 1, "LayerNormalization")) <= 1 && (!opt(in, 2) || ndim(in[2]) <= 1)) y = layer_last(b, x, in[1], opt(in, 2), af(a, "epsilon", 1e-5));
+	else {
+		y = b.mul(b.mul(d, inv), need(in, 1, "LayerNormalization"));
+		if (opt(in, 2)) y = b.add(y, in[2]);
+	}
 	return { y, mean, inv };
 }
 
@@ -612,8 +568,7 @@ Out SkipSimplifiedLayerNormalization(B &b, const In &in, const Attrs &a)
 {
 	Ref s = b.add(need(in, 0, "SkipSimplifiedLayerNormalization"), need(in, 1, "SkipSimplifiedLayerNormalization"));
 	if (opt(in, 3)) s = b.add(s, in[3]);
-	std::vector<int64_t> axes{ ndim(s) - 1 };
-	Ref y = b.mul(comp_rms(b, s, axes, af(a, "epsilon", 1e-5)), need(in, 2, "SkipSimplifiedLayerNormalization"));
+	Ref y = rms_last(b, s, need(in, 2, "SkipSimplifiedLayerNormalization"), af(a, "epsilon", 1e-5));
 	return { y, Ref(), Ref(), s };
 }
 
@@ -625,13 +580,11 @@ Out SkipLayerNormalization(B &b, const In &in, const Attrs &a)
 	Ref mean = comp_mean(b, s, axes);
 	Ref d = b.sub(s, mean);
 	Ref inv = b.un("reciprocal", b.un("sqrt", b.add(comp_mean(b, b.mul(d, d), axes), af(a, "epsilon", 1e-12))));
-	Ref y = b.mul(b.mul(d, inv), need(in, 2, "SkipLayerNormalization"));
-	if (opt(in, 3)) y = b.add(y, in[3]);
+	Ref y = layer_last(b, s, need(in, 2, "SkipLayerNormalization"), opt(in, 3), af(a, "epsilon", 1e-12));
 	return { y, mean, inv, s };
 }
 
 int64_t known(const Item &i, const char *what) { if (!i.is_int) raise(SK_E_VALUE, "%s must be known", what); return i.v; }
-std::vector<Range> full_ranges(size_t n) { return std::vector<Range>(n); }
 
 /* com.microsoft.RotaryEmbedding: input [B,S,hidden] or [B,heads,S,head], position_ids [B,S] (or [1]: the first position), cos/sin caches [positions, rotary_dim/2] */
 Out RotaryEmbedding(B &b, const In &in, const Attrs &a)
@@ -667,33 +620,13 @@ Out RotaryEmbedding(B &b, const In &in, const Attrs &a)
 	}
 	Ref cs = b.reshape(b.take(cosc, pos, 0), { bb, s, 1, half });
 	Ref sn = b.reshape(b.take(sinc, pos, 0), { bb, s, 1, half });
-	std::vector<Range> r4 = full_ranges(4);
-	Ref rotated;
-	if (interleaved) {
-		r4[3].start = Bound(0); r4[3].stop = Bound(rot);
-		Ref part = b.slice(x4, r4);
-		Ref pairs = b.reshape(part, { bb, s, heads, half, 2 });
-		std::vector<Range> r5 = full_ranges(5);
-		r5[4].start = Bound(0); r5[4].stop = Bound(1);
-		Ref e = b.reshape(b.slice(pairs, r5), { bb, s, heads, half });
-		r5[4].start = Bound(1); r5[4].stop = Bound(2);
-		Ref o = b.reshape(b.slice(pairs, r5), { bb, s, heads, half });
-		Ref e2 = b.sub(b.mul(e, cs), b.mul(o, sn));
-		Ref o2 = b.add(b.mul(e, sn), b.mul(o, cs));
-		rotated = b.reshape(b.concat({ b.reshape(e2, { bb, s, heads, half, 1 }), b.reshape(o2, { bb, s, heads, half, 1 }) }, 4), { bb, s, heads, rot });
-	} else {
-		std::vector<Range> ra = full_ranges(4), rb = full_ranges(4);
-		ra[3].start = Bound(0); ra[3].stop = Bound(half);
-		rb[3].start = Bound(half); rb[3].stop = Bound(rot);
-		Ref x1 = b.slice(x4, ra), x2 = b.slice(x4, rb);
-		rotated = b.concat({ b.sub(b.mul(x1, cs), b.mul(x2, sn)), b.add(b.mul(x1, sn), b.mul(x2, cs)) }, 3);
-	}
-	Ref y4 = rotated;
-	if (rot < head) {
-		std::vector<Range> rr = full_ranges(4);
-		rr[3].start = Bound(rot);
-		y4 = b.concat({ rotated, b.slice(x4, rr) }, 3);
-	}
+	/* the named rope_tables: tables of rot features, the halves repeated (pairs: each value twice) */
+	auto full = [&](const Ref &t) {
+		if (!interleaved) return b.concat({ t, t }, 3);
+		Ref t5 = b.reshape(t, { bb, s, 1, half, 1 });
+		return b.reshape(b.concat({ t5, t5 }, 4), { bb, s, 1, rot });
+	};
+	Ref y4 = b.apply("rope_tables", { x4, full(cs), full(sn) }, { Builder::a_int("rotary_dim", rot), Builder::a_bool("interleaved", interleaved) });
 	return { three ? b.reshape(y4, { bb, s, heads * head }) : b.permute_dims(y4, { 0, 2, 1, 3 }) };
 }
 
@@ -735,9 +668,16 @@ Out gqa(B &b, const In &in, const Attrs &a, bool shared)
 		if (group == 1) return t;
 		return b.reshape(b.broadcast_to(b.reshape(t, { bb, kvHeads, 1, total, d }), { bb, kvHeads, group, total, d }), { bb, heads, total, d });
 	};
+	/* query i of batch b is at position seqlens_k[b] + 1 - s + i: it sees the keys at positions up to its own */
+	Ref qpos0 = b.add(b.reshape(b.cast(seqlensK, SK_INT64), { bb, 1, 1, 1 }), b.sub(b.reshape(b.arange(int64_t(0), s.opd(), int64_t(1), SK_INT64), { 1, 1, s, 1 }), b.sub(s.opd(), int64_t(1))));
+	Ref kpos0 = b.reshape(b.arange(int64_t(0), total.opd(), int64_t(1), SK_INT64), { 1, 1, 1, total });
+	double softcap = af(a, "softcap", 0.0);
+	if (softcap <= 0.0) {   /* the named attention (grouped heads, a Bool mask) */
+		Ref out = b.apply("attention", { q4, presentK, presentV, b.less(kpos0, b.add(qpos0, int64_t(1))) }, { Builder::a_float("scale", scale) });
+		return { b.reshape(b.permute_dims(out, { 0, 2, 1, 3 }), { bb, s, hidden }), presentK, presentV };
+	}
 	Ref kk = expand(presentK), vv = expand(presentV);
 	Ref scores = b.mul(b.matmul(q4, b.permute_dims(kk, { 0, 1, 3, 2 })), scale);
-	double softcap = af(a, "softcap", 0.0);
 	if (softcap > 0.0) scores = b.mul(b.un("tanh", b.div(scores, softcap)), softcap);
 	/* query i of batch b is at position seqlens_k[b] + 1 - s + i: it sees the keys at positions up to its own */
 	Ref qpos = b.add(b.reshape(b.cast(seqlensK, SK_INT64), { bb, 1, 1, 1 }), b.sub(b.reshape(b.arange(int64_t(0), s.opd(), int64_t(1), SK_INT64), { 1, 1, s, 1 }), b.sub(s.opd(), int64_t(1))));
@@ -1214,7 +1154,7 @@ struct Importer {
 		}
 		if (op == "Relu") return one(b.maximum(T(in, 0), int64_t(0)));
 		if (op == "LeakyRelu") { Ref x = T(in, 0); return one(b.where(b.less(x, int64_t(0)), b.mul(x, af(a, "alpha", 0.01)), x)); }
-		if (op == "Gelu") return one(gelu(T(in, 0), as(a, "approximate", "none") == "tanh"));
+		if (op == "Gelu") return one(b.apply("gelu", { T(in, 0) }, { Builder::a_bool("approximate", as(a, "approximate", "none") == "tanh") }));
 		if (op == "Clip") return one(clip(in, a, os));
 		if (op == "Not") return one(b.equal(T(in, 0), false));
 		if (op == "And" || op == "BitwiseAnd") return one(b.bin("bitwise_and", T(in, 0), T(in, 1)));
@@ -1273,7 +1213,283 @@ struct Importer {
 			Ref x = T(in, 0), y = T(in, 1);
 			return one(b.bin(as(a, "direction", "LEFT") == "LEFT" ? "bitwise_left_shift" : "bitwise_right_shift", x, y));
 		}
+		return elementwise(op, in, a, out) || more(n, in, out, os);
+	}
+
+	/* ---- the operators that used to be opaque nodes: compositions of primitives and named operations ---- */
+
+	Ref floor_(const Ref &x) { return is_float_dt(x) ? b.bin("floor_divide", x, 1.0) : x; }
+	static bool is_float_dt(const Ref &x) { int d = dtype(x); return d == SK_FLOAT16 || d == SK_FLOAT32 || d == SK_FLOAT64 || d == SK_BFLOAT16; }
+	Ref abs_(const Ref &x) { return b.where(b.less(x, int64_t(0)), b.un("neg", x), x); }
+	Ref min_(const Opd &x, const Opd &y) { return b.where(b.less(y, x), y, x); }
+	/* round half to even */
+	Ref round_(const Ref &x)
+	{
+		if (!is_float_dt(x)) return x;
+		Ref f = floor_(x), d = b.sub(x, f);
+		Ref up = b.add(f, 1.0);
+		Ref even = b.add(f, b.bin("remainder", f, 2.0));   /* f, or f + 1 when f is odd */
+		return b.where(b.less(0.5, d), up, b.where(b.less(d, 0.5), f, even));
+	}
+
+	bool elementwise(const std::string &op, const std::vector<Val> &in, const Attrs &a, std::vector<Val> &out)
+	{
+		auto one = [&](const Ref &r) { out = { Val(r) }; return true; };
+		if (op == "Floor") return one(floor_(T(in, 0)));
+		if (op == "Ceil") { Ref x = T(in, 0); return one(is_float_dt(x) ? b.un("neg", floor_(b.un("neg", x))) : x); }
+		if (op == "Round") return one(round_(T(in, 0)));
+		if (op == "Softplus") return one(b.apply("softplus", { T(in, 0) }));
+		if (op == "Softsign") { Ref x = T(in, 0); return one(b.div(x, b.add(abs_(x), 1.0))); }
+		if (op == "Elu") { Ref x = T(in, 0); return one(b.where(b.less(x, 0.0), b.mul(b.sub(b.un("exp", x), 1.0), af(a, "alpha", 1.0)), x)); }
+		if (op == "Selu") {
+			Ref x = T(in, 0);
+			double al = af(a, "alpha", 1.67326319217681884765625), ga = af(a, "gamma", 1.05070102214813232421875);
+			return one(b.mul(b.where(b.less(0.0, x), x, b.mul(b.sub(b.un("exp", x), 1.0), al)), ga));
+		}
+		if (op == "Celu") { Ref x = T(in, 0); double al = af(a, "alpha", 1.0); return one(b.add(b.maximum(x, 0.0), min_(0.0, b.mul(b.sub(b.un("exp", b.div(x, al)), 1.0), al)))); }
+		if (op == "HardSigmoid" || op == "HardSwish") {
+			Ref x = T(in, 0);
+			double al = op == "HardSwish" ? 1.0 / 6 : af(a, "alpha", 0.2), be = op == "HardSwish" ? 0.5 : af(a, "beta", 0.5);
+			Ref h = min_(1.0, b.maximum(b.add(b.mul(x, al), be), 0.0));
+			return one(op == "HardSwish" ? b.mul(x, h) : h);
+		}
+		if (op == "Mish") { Ref x = T(in, 0); return one(b.mul(x, b.un("tanh", b.apply("softplus", { x })))); }
+		if (op == "ThresholdedRelu") { Ref x = T(in, 0); return one(b.where(b.less(af(a, "alpha", 1.0), x), x, 0.0)); }
+		if (op == "PRelu") { Ref x = T(in, 0), sl = T(in, 1); return one(b.where(b.less(x, 0.0), b.mul(x, sl), x)); }
+		if (op == "Tan") { Ref x = T(in, 0); return one(b.div(b.un("sin", x), b.un("cos", x))); }
+		if (op == "Sinh" || op == "Cosh") { Ref x = T(in, 0), e = b.un("exp", x), f = b.un("exp", b.un("neg", x)); return one(b.mul(op == "Sinh" ? b.sub(e, f) : b.add(e, f), 0.5)); }
+		if (op == "Asinh") { Ref x = T(in, 0); return one(b.un("log", b.add(x, b.un("sqrt", b.add(b.mul(x, x), 1.0))))); }
+		if (op == "Acosh") { Ref x = T(in, 0); return one(b.un("log", b.add(x, b.un("sqrt", b.sub(b.mul(x, x), 1.0))))); }
+		if (op == "Atanh") { Ref x = T(in, 0); return one(b.mul(b.un("log", b.div(b.add(x, 1.0), b.sub(1.0, x))), 0.5)); }
+		if (op == "IsInf") {
+			Ref x = T(in, 0);
+			Ref p = b.equal(x, INFINITY), m = b.equal(x, -INFINITY);
+			bool dp = ai(a, "detect_positive", 1) != 0, dn = ai(a, "detect_negative", 1) != 0;
+			return one(dp && dn ? b.bin("bitwise_or", p, m) : dp ? p : dn ? m : b.less(x, x));
+		}
+		if (op == "Swish") { Ref x = T(in, 0); return one(b.mul(x, b.un("sigmoid", b.mul(x, af(a, "alpha", 1.0))))); }
 		return false;
+	}
+
+	/* the elements along an axis moved last: [.., n] (and back: unlast) */
+	Ref to_last(const Ref &x, int64_t axis)
+	{
+		int r = ndim(x);
+		if (axis == r - 1) return x;
+		std::vector<int64_t> p;
+		for (int i = 0; i < r; i++) if (i != axis) p.push_back(i);
+		p.push_back(axis);
+		return b.permute_dims(x, p);
+	}
+	Ref from_last(const Ref &x, int64_t axis)
+	{
+		int r = ndim(x);
+		if (axis == r - 1) return x;
+		std::vector<int64_t> p(r);
+		for (int i = 0, k = 0; i < r; i++) p[i] = i == axis ? r - 1 : k++;
+		return b.permute_dims(x, p);
+	}
+	int64_t axis_of(int64_t axis, const Ref &x) { int r = ndim(x); if (axis < 0) axis += r; if (axis < 0 || axis >= r) raise(SK_E_VALUE, "An axis is out of range"); return axis; }
+
+	/* constant integers of an input (an axis, k) */
+	int64_t const_int(const std::vector<Val> &in, size_t i, const char *what)
+	{
+		SV v = sv_or_fail(in.at(i), what);
+		if (v.items.empty() || !v.items[0].is_int) raise(SK_E_BACKEND, "%s must be a constant", what);
+		return v.items[0].v;
+	}
+
+	/* a tensor's bytes seen as another dtype and shape: a view of the same mapping (or a copy of the bytes) */
+	Ref reinterpret(const Ref &t, int dt, const std::vector<int64_t> &shape)
+	{
+		Info inf(t);
+		const DLManagedTensorVersioned *m = inf.i.tensor;
+		if (!m || !device_is_host(m->dl_tensor.device)) raise(SK_E_BACKEND, "A packed weight that is not a constant of the model");
+		int64_t n = 1;
+		for (int64_t d : shape) n *= d;
+		uint64_t need = bytes_of(dt, n), have = bytes_of(inf.i.dtype, [&] { int64_t e = 1; for (int k = 0; k < inf.i.ndim; k++) e *= inf.i.dims[k].value; return e; }());
+		if (need > have) raise(SK_E_VALUE, "A packed weight has fewer bytes than its dimensions say");
+		const uint8_t *data = (const uint8_t *)m->dl_tensor.data + m->dl_tensor.byte_offset;
+		ConstTensor *c = const_new(dt, shape);
+		const sk_expr *e = t.p;
+		if (e->origin_path && maps.count(e->origin_path) && maps[e->origin_path]->base == (const uint8_t *)m->dl_tensor.data) {
+			FileMap *fm = maps[e->origin_path];
+			fm->rc.fetch_add(1);
+			c->map = fm;
+			c->m.dl_tensor.data = fm->base;
+			c->m.dl_tensor.byte_offset = m->dl_tensor.byte_offset;
+			return b.constant(c, e->origin_path, e->origin_off);
+		}
+		c->own = (uint8_t *)malloc(need ? need : 1);
+		memcpy(c->own, data, need);
+		c->m.dl_tensor.data = c->own;
+		return b.constant(c);
+	}
+
+	/* the dequantised weight [N, K] of MatMulNBits (any bits, zero points packed or of the scales' dtype, g_idx) */
+	Ref nbits_dense(const std::vector<Val> &in, int64_t N, int64_t K, int64_t bits, int64_t block)
+	{
+		int64_t nb = (K + block - 1) / block, kp = nb * block;
+		int cdt = bits == 4 ? SK_UINT4 : bits == 8 ? SK_UINT8 : bits == 2 ? SK_UINT2 : -1;
+		if (cdt < 0) raise(SK_E_UNSUPPORTED, "MatMulNBits with %" PRId64 " bits", bits);
+		Ref q = b.cast(reinterpret(T(in, 1), cdt, { N, kp }), SK_FLOAT32);
+		Ref sc = b.cast(b.reshape(T(in, 2), { N, nb }), SK_FLOAT32);
+		Ref z;   /* zero points: packed like B (UInt8), or of the scales' dtype; value = (q - zero) * scale */
+		if (has(in, 3)) {
+			Ref zp = T(in, 3);
+			Info zi(zp);
+			if (dtype(zp) == SK_UINT8) z = b.slice(b.cast(reinterpret(zp, cdt, { N, zi.i.dims[zi.i.ndim - 1].value * 8 / bits }), SK_FLOAT32), { Range(), Range{ Bound(0), Bound(nb), 1 } });
+			else z = b.cast(b.reshape(zp, { N, nb }), SK_FLOAT32);
+		}
+		std::vector<int64_t> gi((size_t)kp);
+		for (int64_t k = 0; k < kp; k++) gi[k] = k / block;
+		Ref gidx = has(in, 4) ? b.cast(T(in, 4), SK_INT64) : b.ints(gi, false);
+		Ref w = b.mul(z ? b.sub(q, b.take(z, gidx, 1)) : b.sub(q, (double)(1 << (bits - 1))), b.take(sc, gidx, 1));
+		if (kp != K) w = b.slice(w, { Range(), Range{ Bound(0), Bound(K), 1 } });
+		return w;
+	}
+
+	bool more(const NodeD &n, const std::vector<Val> &in, std::vector<Val> &out, int64_t os)
+	{
+		const std::string &op = n.op;
+		const Attrs &a = n.attrs;
+		auto one = [&](const Ref &r) { out = { Val(r) }; return true; };
+		if (op == "Trilu") {
+			Ref x = T(in, 0);
+			int64_t k = has(in, 1) ? const_int(in, 1, "Trilu's k") : 0;
+			int r = ndim(x);
+			Items d = b.dims(x);
+			Ref row = b.reshape(b.arange(int64_t(0), d[r - 2].opd(), int64_t(1), SK_INT64), { d[r - 2], 1 });
+			Ref col = b.reshape(b.arange(int64_t(0), d[r - 1].opd(), int64_t(1), SK_INT64), { 1, d[r - 1] });
+			Ref diff = b.sub(col, row);   /* j - i */
+			Ref keep = ai(a, "upper", 1) ? b.equal(b.less(diff, k), false) : b.equal(b.less(k, diff), false);
+			return one(b.where(keep, x, int64_t(0)));
+		}
+		if (op == "CumSum") {
+			Ref x = T(in, 0);
+			int64_t axis = axis_of(const_int(in, 1, "CumSum's axis"), x);
+			bool excl = ai(a, "exclusive", 0) != 0, rev = ai(a, "reverse", 0) != 0;
+			Ref xl = to_last(x, axis);
+			Item n_ = b.dim(xl, ndim(xl) - 1);
+			/* a product with a triangle of ones (Float64 for integers: exact below 2^53) */
+			int dt = dtype(x), wdt = is_float_dt(x) ? dt : SK_FLOAT64;
+			Ref i = b.reshape(b.arange(int64_t(0), n_.opd(), int64_t(1), SK_INT64), { n_, 1 }), j = b.reshape(b.arange(int64_t(0), n_.opd(), int64_t(1), SK_INT64), { 1, n_ });
+			/* out[j] = sum over i of x[i] * T[i, j]: T[i, j] = i <= j (i < j exclusive); reversed: i >= j (i > j) */
+			Ref tri = rev ? (excl ? b.less(j, i) : b.equal(b.less(i, j), false)) : (excl ? b.less(i, j) : b.equal(b.less(j, i), false));
+			Ref y = b.matmul(b.cast(xl, wdt), b.cast(tri, wdt));
+			if (wdt != dt) y = b.cast(y, dt);
+			return one(from_last(y, axis));
+		}
+		if (op == "Hardmax") {
+			Ref x = T(in, 0);
+			int64_t axis = axis_of(ai(a, "axis", os >= 13 ? -1 : 1), x);
+			Ref idx = argmax(x, axis, true, false);
+			Item n_ = b.dim(x, (int)axis);
+			Items shape((size_t)ndim(x), Item(1));
+			shape[axis] = n_;
+			Ref pos = b.reshape(b.arange(int64_t(0), n_.opd(), int64_t(1), SK_INT64), shape);
+			return one(b.where(b.equal(pos, b.cast(idx, SK_INT64)), b.cast(b.full({}, 1.0, SK_FLOAT64), dtype(x)), b.cast(b.full({}, 0.0, SK_FLOAT64), dtype(x))));
+		}
+		if (op == "TopK") {
+			Ref x = T(in, 0);
+			int64_t k = os >= 10 ? const_int(in, 1, "TopK's k") : ai(a, "k", 1);
+			sk_attr at[3] = { Builder::a_int("k", k), Builder::a_int("axis", ai(a, "axis", -1)), Builder::a_bool("largest", ai(a, "largest", 1) != 0) };
+			sk_value v;
+			memset(&v, 0, sizeof v);
+			v.kind = SK_VALUE_EXPR; v.u.expr = x.p;
+			sk_expr *r[2] = { nullptr, nullptr };
+			if (sk_apply(b.ctx, b.id("topk"), &v, 1, at, 3, r, 2) != SK_OK) raise_last();
+			out = { Val(Ref(r[0])), Val(b.cast(Ref(r[1]), SK_INT64)) };
+			return true;
+		}
+		if (op == "GatherElements") {
+			Ref x = T(in, 0), idx = b.cast(T(in, 1), SK_INT64);
+			int r = ndim(x);
+			int64_t axis = axis_of(ai(a, "axis", 0), x);
+			Items xd = b.dims(x), id = b.dims(idx);
+			Item axn = xd[axis];
+			idx = b.where(b.less(idx, int64_t(0)), b.add(idx, axn.opd()), idx);
+			/* the flat index into x of each element: its own coordinates, but idx along the axis */
+			Ref lin;
+			Item stride(1);
+			for (int k = r - 1; k >= 0; k--) {
+				Ref c;
+				if (k == axis) c = idx;
+				else { Items sh((size_t)r, Item(1)); sh[k] = id[k]; c = b.reshape(b.arange(int64_t(0), id[k].opd(), int64_t(1), SK_INT64), sh); }
+				Ref term = b.mul(c, stride.opd());
+				lin = lin ? b.add(lin, term) : term;
+				stride = stride.is_int && xd[k].is_int ? Item(wmul(stride.v, xd[k].v)) : Item(b.mul(stride.opd(), xd[k].opd()));
+			}
+			return one(b.reshape(b.take(b.reshape(x, { -1 }), b.reshape(b.broadcast_to(lin, id), { -1 }), 0), id));
+		}
+		if (op == "ScatterND") {   /* reduction none: the rows of the leading k dimensions that the index tuples name take the updates (set_rows) */
+			if (as(a, "reduction", "none") != "none") return false;
+			Ref x = T(in, 0), idx = b.cast(T(in, 1), SK_INT64), up = T(in, 2);
+			int r = ndim(x), ir = ndim(idx);
+			Items xd = b.dims(x), id = b.dims(idx);
+			if (!id[ir - 1].is_int) return false;
+			int64_t k = id[ir - 1].v;
+			Items rows{ Item(-1) }, rest;
+			for (int i = (int)k; i < r; i++) rest.push_back(xd[i]);
+			rows.insert(rows.end(), rest.begin(), rest.end());
+			Ref lin;
+			Item stride(1);
+			for (int64_t i = k - 1; i >= 0; i--) {
+				std::vector<Range> rg(ir);
+				rg[ir - 1] = Range{ Bound(i), Bound(i + 1), 1 };
+				Ref c = b.slice(idx, rg);
+				c = b.where(b.less(c, int64_t(0)), b.add(c, xd[i].opd()), c);
+				Ref term = b.mul(c, stride.opd());
+				lin = lin ? b.add(lin, term) : term;
+				stride = stride.is_int && xd[i].is_int ? Item(wmul(stride.v, xd[i].v)) : Item(b.mul(stride.opd(), xd[i].opd()));
+			}
+			Ref pool = b.reshape(x, rows);
+			Ref upd = b.reshape(up, rows);
+			Ref y = b.apply("set_rows", { pool, b.reshape(lin, { -1 }), upd });
+			return one(b.reshape(y, xd));
+		}
+		if (op == "DequantizeLinear") {
+			Ref x = T(in, 0), sc = T(in, 1);
+			int odt = attr(a, "output_dtype") && ai(a, "output_dtype", 0) ? onnx_dtype(ai(a, "output_dtype", 0)) : dtype(sc);
+			int64_t blk = ai(a, "block_size", 0);
+			Ref y = b.cast(x, SK_FLOAT32);
+			if (has(in, 2)) y = b.sub(y, expand_q(b.cast(T(in, 2), SK_FLOAT32), x, ai(a, "axis", 1), blk));
+			y = b.mul(y, expand_q(b.cast(sc, SK_FLOAT32), x, ai(a, "axis", 1), blk));
+			return one(b.cast(y, odt));
+		}
+		if (op == "QuantizeLinear") {
+			Ref x = T(in, 0), sc = T(in, 1);
+			int odt = has(in, 2) ? dtype(T(in, 2)) : SK_UINT8;
+			int64_t blk = ai(a, "block_size", 0);
+			Ref y = round_(b.div(b.cast(x, SK_FLOAT32), expand_q(b.cast(sc, SK_FLOAT32), x, ai(a, "axis", 1), blk)));
+			if (has(in, 2)) y = b.add(y, expand_q(b.cast(T(in, 2), SK_FLOAT32), x, ai(a, "axis", 1), blk));
+			if (odt == SK_UINT8 || odt == SK_INT8 || odt == SK_UINT16 || odt == SK_INT16 || odt == SK_UINT4 || odt == SK_INT4) {   /* saturate */
+				double lo = odt == SK_UINT8 || odt == SK_UINT16 || odt == SK_UINT4 ? 0 : odt == SK_INT8 ? -128 : odt == SK_INT16 ? -32768 : -8;
+				double hi = odt == SK_UINT8 ? 255 : odt == SK_INT8 ? 127 : odt == SK_UINT16 ? 65535 : odt == SK_INT16 ? 32767 : odt == SK_UINT4 ? 15 : 7;
+				y = min_(hi, b.maximum(y, lo));
+			}
+			return one(b.cast(y, odt));
+		}
+		if (op == "RMSNormalization") {   /* opset 23 */
+			Ref x = T(in, 0), w = T(in, 1);
+			if (!last_axis(x, ai(a, "axis", -1))) return false;
+			return one(rms_last(b, x, w, af(a, "epsilon", 1e-5)));
+		}
+		return false;
+	}
+
+	/* a scale or zero point of (De)QuantizeLinear against x: a scalar, per axis (1-D), or per block along the axis */
+	Ref expand_q(const Ref &s, const Ref &x, int64_t axis, int64_t blk)
+	{
+		int r = ndim(x), sr = ndim(s);
+		if (sr == 0 || (sr == 1 && Info(s).i.dims[0].value == 1)) return b.reshape(s, Items{});
+		if (axis < 0) axis += r;
+		if (sr == 1 && !blk) { Items sh((size_t)r, Item(1)); sh[axis] = b.dim(s, 0); return b.reshape(s, sh); }
+		if (blk > 0) {   /* blocked: s has x's shape but the axis in blocks */
+			Item n_ = b.dim(x, (int)axis);
+			return b.take(s, b.cast(b.bin("floor_divide", b.arange(int64_t(0), n_.opd(), int64_t(1), SK_INT64), blk), SK_INT64), axis);
+		}
+		return s;
 	}
 
 	bool microsoft(const NodeD &n, const std::vector<Val> &in, std::vector<Val> &out)
@@ -1291,6 +1507,28 @@ struct Importer {
 		if (op == "RotaryEmbedding") { out = composite(n, in, RotaryEmbedding, { spec_of(b, tensor(in.at(0))) }, os); return true; }
 		if (op == "GroupQueryAttention") {
 			out = composite(n, in, shared_kv ? GroupQueryAttentionShared : GroupQueryAttention, gqa_outputs(in, n.attrs, n.outputs.size()), os);
+			return true;
+		}
+		if (op == "MatMulNBits") {   /* the named matmul_nbits (4 bits, packed zero points or none, no g_idx), else the dequantised weight */
+			const Attrs &a = n.attrs;
+			int64_t N = ai(a, "N", 0), K = ai(a, "K", 0), bits = ai(a, "bits", 4), block = ai(a, "block_size", 32);
+			if (N <= 0 || K <= 0 || block <= 0) raise(SK_E_VALUE, "MatMulNBits needs N, K and block_size");
+			Ref x = T(in, 0), y;
+			int64_t nb = (K + block - 1) / block;
+			bool packed_zp = !has(in, 3) || dtype(T(in, 3)) == SK_UINT8;
+			if (bits == 4 && K % block == 0 && packed_zp && !has(in, 4) && (!has(in, 3) || nb % 2 == 0)) {
+				std::vector<Opd> ops{ x, reinterpret(T(in, 1), SK_UINT4, { N, K }), b.cast(b.reshape(T(in, 2), { N, nb }), dtype(x)) };
+				if (has(in, 3)) ops.push_back(reinterpret(T(in, 3), SK_UINT4, { N, nb }));
+				y = b.apply("matmul_nbits", ops, { Builder::a_int("N", N), Builder::a_int("K", K), Builder::a_int("bits", 4), Builder::a_int("block_size", block) });
+			} else y = b.matmul(x, b.permute_dims(b.cast(nbits_dense(in, N, K, bits, block), dtype(x)), { 1, 0 }));
+			if (has(in, 5)) y = b.add(y, T(in, 5));
+			out = { Val(y) };
+			return true;
+		}
+		if (op == "Gelu" || op == "FastGelu" || op == "BiasGelu") {
+			Ref x = T(in, 0);
+			if (has(in, 1)) x = b.add(x, T(in, 1));
+			out = { Val(b.apply("gelu", { x }, { Builder::a_bool("approximate", op == "FastGelu") })) };
 			return true;
 		}
 		return false;
@@ -1504,7 +1742,13 @@ struct Importer {
 
 	Val reshape_op(const Val &xv, const Val &shape, int64_t allowzero)
 	{
-		if (xv.vec() && xv.s.known()) return xv;
+		if (xv.vec()) {   /* a shape value as a scalar or a vector (a dimension unsqueezed by Reshape, as exporters write it): it stays a shape value */
+			SV t;
+			if (sv(shape, t) && t.known() && t.items.size() <= 1) {
+				int64_t n = t.items.empty() ? 1 : t.items[0].v;
+				if (n == -1 || n == (int64_t)xv.s.items.size()) { SV r = xv.s; r.scalar = t.items.empty(); return Val(r); }
+			}
+		}
 		Ref x = tensor(xv);
 		Items dims = dim_list(shape);
 		if (!allowzero) {
@@ -1951,7 +2195,7 @@ bool save_const_get(void *ctx, int32_t slot, int *dt, const int64_t **dims, int 
 				if (device_is_host(t->dl_tensor.device)) {
 					std::vector<int64_t> shape(t->dl_tensor.shape, t->dl_tensor.shape + t->dl_tensor.ndim);
 					ConstTensor *c = const_new(s->dtype, shape);
-					size_t n = (size_t)count * dtype_size(s->dtype);
+					size_t n = (size_t)bytes_of(s->dtype, count);
 					c->own = (uint8_t *)malloc(n ? n : 1);
 					c->m.dl_tensor.data = c->own;
 					if (copy_host(&c->m, t, "a captured tensor") != SK_OK) { const_deleter(&c->m); return false; }
@@ -1964,7 +2208,12 @@ bool save_const_get(void *ctx, int32_t slot, int *dt, const int64_t **dims, int 
 		for (int i = 0; i < s->ndim; i++) sc->dims[i] = s->dims[i];
 		*dt = s->dtype; *dims = sc->dims; *ndim = s->ndim;
 		*raw = (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset;
-		*len = (size_t)count * dtype_size(s->dtype);
+		*len = (size_t)bytes_of(s->dtype, count);
+		if (s->dtype == SK_UINT4 || s->dtype == SK_INT4) {   /* two values to a byte, the first in the low nibble: UInt8 as MatMulNBits takes it (as the onnxruntime plugin gives it) */
+			if (s->ndim < 1 || (sc->dims[s->ndim - 1] & 1)) return false;
+			sc->dims[s->ndim - 1] /= 2;
+			*dt = SK_UINT8;
+		}
 		return true;
 	}
 	if (s->kind == SK_STEP_OP && s->op == SKOP_CONSTANT) {
@@ -1980,14 +2229,17 @@ bool save_const_get(void *ctx, int32_t slot, int *dt, const int64_t **dims, int 
 
 } // namespace
 
-SK_API sk_status sk_onnx_save(const sk_graph *g, const char *path)
+/* one attempt of sk_onnx_save: the program of the graph as it is, or (primitives) with its named operations as their decompositions. *retry: it failed
+ * on a named operation (or an ONNX node) that has a decomposition */
+static sk_status onnx_save_program(const sk_graph *g, const char *path, bool primitives, bool *retry)
 {
 	sk_graph_program e;
 	char why[200], err[300];
 	sk_status st = SK_OK;
+	bool decomposable = false;
 
-	if (!g || !path) return fail(SK_E_INVALID_ARGUMENT, "sk_onnx_save(): NULL argument");
-	if ((st = graph_program(g, &e)) != SK_OK) return st;
+	*retry = false;
+	if ((st = primitives ? graph_program_primitives(g, &e) : graph_program(g, &e)) != SK_OK) return st;
 	const sk_program *p = e.program;
 	std::vector<int32_t> steps;
 	std::vector<const char *> slot_names(p->nsteps ? p->nsteps : 1, nullptr);
@@ -1995,12 +2247,13 @@ SK_API sk_status sk_onnx_save(const sk_graph *g, const char *path)
 	sc.e = &e;
 	sc.host.assign(p->nsteps ? p->nsteps : 1, nullptr);
 	sc.sb.resize(p->nsteps ? p->nsteps : 1);
+	for (uint32_t i = 0; i < p->nsteps; i++) decomposable = decomposable || p->steps[i].decomposable;
 	for (uint32_t i = 0; i < p->nsteps && st == SK_OK; i++) {
 		const sk_step *s = &p->steps[i];
 		if (s->kind != SK_STEP_OP || s->op == SKOP_CONSTANT) continue;
 		if ((s->op == SKOP_EXTERNAL && ow_attr(s, "onnx_model")) || (s->op == SKOP_RESULT && ow_attr(&p->steps[s->operands[0]], "onnx_model")))
 			st = fail(SK_E_BACKEND, "save(): graphs that contain a whole loaded ONNX model (load() with import false) are not supported");
-		else if (!ow_step_supported(p, i, why, sizeof why)) st = fail(SK_E_BACKEND, "save(): cannot be written as ONNX: %s", why);
+		else if (!ow_step_supported(p, i, why, sizeof why)) { st = fail(SK_E_BACKEND, "save(): cannot be written as ONNX: %s", why); *retry = s->decomposable; }
 		steps.push_back((int32_t)i);
 	}
 	for (uint32_t i = 0; i < e.ninputs && st == SK_OK; i++) {
@@ -2019,10 +2272,10 @@ SK_API sk_status sk_onnx_save(const sk_graph *g, const char *path)
 		sk_onnx_consts consts = { save_const_get, &sc, nullptr };
 		/* large constants go to <model>.data next to the model (a ModelProto is limited to 2 GB) */
 		std::string blob = std::string(path) + ".data", blob_name = blob.substr(blob.rfind('/') == std::string::npos ? 0 : blob.rfind('/') + 1);
-		sk_onnx_job job = { steps.data(), (uint32_t)steps.size(), e.output_steps, e.output_names, e.noutputs, slot_names.data(), &consts, false, true, blob_name.c_str() };
+		sk_onnx_job job = { steps.data(), (uint32_t)steps.size(), e.output_steps, e.output_names, e.noutputs, slot_names.data(), &consts, false, true, blob_name.c_str(), false, true };
 		sk_onnx_model m;
 		clear_error();
-		if (!ow_translate(p, &job, &m, err, sizeof err)) st = last_status() != SK_OK ? last_status() : fail(SK_E_BACKEND, "save(): cannot be written as ONNX: %s", err);
+		if (!ow_translate(p, &job, &m, err, sizeof err)) { st = last_status() != SK_OK ? last_status() : fail(SK_E_BACKEND, "save(): cannot be written as ONNX: %s", err); *retry = decomposable; }
 		else {
 			FILE *f = fopen(path, "wb");
 			if (!f) st = fail(SK_E_IO, "save(): cannot open '%s' for writing", path);
@@ -2049,5 +2302,15 @@ SK_API sk_status sk_onnx_save(const sk_graph *g, const char *path)
 		}
 	}
 	graph_program_release(&e);
+	return st;
+}
+
+SK_API sk_status sk_onnx_save(const sk_graph *g, const char *path)
+{
+	bool retry;
+
+	if (!g || !path) return fail(SK_E_INVALID_ARGUMENT, "sk_onnx_save(): NULL argument");
+	sk_status st = onnx_save_program(g, path, false, &retry);
+	if (st != SK_OK && retry) st = onnx_save_program(g, path, true, &retry);   /* a named operation without an ONNX operator of its own: the whole program in primitives */
 	return st;
 }

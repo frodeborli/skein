@@ -1,6 +1,7 @@
 /* The functions of the Skein namespace: PHP argument parsing (with PHP's argument errors) and sk_apply(). */
 #include "php_skein.h"
 #include "zend_exceptions.h"
+#include "ext/json/php_json.h"
 #include "skein_arginfo.h"
 
 #define MAX_OPERANDS 64
@@ -1378,7 +1379,9 @@ ZEND_FUNCTION(Skein_dequantize_blocks)
 	else if (zend_string_equals_literal(fmt, "q4_k")) dt = SK_Q4_K;
 	else if (zend_string_equals_literal(fmt, "q5_k")) dt = SK_Q5_K;
 	else if (zend_string_equals_literal(fmt, "q6_k")) dt = SK_Q6_K;
-	else { zend_argument_value_error(2, "must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k"); RETURN_THROWS(); }
+	else if (zend_string_equals_literal(fmt, "mxfp4")) dt = SK_MXFP4;
+	else if (zend_string_equals_literal(fmt, "nvfp4")) dt = SK_NVFP4;
+	else { zend_argument_value_error(2, "must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k, mxfp4, nvfp4"); RETURN_THROWS(); }
 	ZEND_HASH_FOREACH_VAL(shape, z) {
 		if (nd == BUFFERS_MAX_NDIM || Z_TYPE_P(z) != IS_LONG || Z_LVAL_P(z) < 0) { zend_argument_value_error(3, "must be a list of at most %d sizes", BUFFERS_MAX_NDIM); RETURN_THROWS(); }
 		dims[nd++] = Z_LVAL_P(z);
@@ -1418,10 +1421,76 @@ ZEND_FUNCTION(Skein_quantized)
 	else if (zend_string_equals_literal(fmt, "q4_k")) dt = SK_Q4_K;
 	else if (zend_string_equals_literal(fmt, "q5_k")) dt = SK_Q5_K;
 	else if (zend_string_equals_literal(fmt, "q6_k")) dt = SK_Q6_K;
-	else { zend_argument_value_error(2, "must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k"); RETURN_THROWS(); }
+	else if (zend_string_equals_literal(fmt, "mxfp4")) dt = SK_MXFP4;
+	else if (zend_string_equals_literal(fmt, "nvfp4")) dt = SK_NVFP4;
+	else { zend_argument_value_error(2, "must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k, mxfp4, nvfp4"); RETURN_THROWS(); }
 	ZEND_HASH_FOREACH_VAL(shape, z) {
 		if (nd == BUFFERS_MAX_NDIM || Z_TYPE_P(z) != IS_LONG || Z_LVAL_P(z) < 0) { zend_argument_value_error(3, "must be a list of at most %d sizes", BUFFERS_MAX_NDIM); RETURN_THROWS(); }
 		dims[nd++] = Z_LVAL_P(z);
 	} ZEND_HASH_FOREACH_END();
 	RETURN_EXPR(ps_quantized_leaf(t, dt, dims, nd));
+}
+
+/* ---- tensor and model files ---- */
+
+ZEND_FUNCTION(Skein_load)
+{
+	zend_string *path;
+	HashTable *options = NULL;
+	char **opts = NULL;
+	size_t nopts = 0;
+	sk_graph *g = NULL;
+	sk_status st;
+
+	ZEND_PARSE_PARAMETERS_START(1, 2) Z_PARAM_PATH_STR(path) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(options) ZEND_PARSE_PARAMETERS_END();
+	if (!ps_encode_options(options, &opts, &nopts)) { ps_free_options(opts, nopts); RETURN_THROWS(); }
+	st = sk_load(ps_ctx(), ZSTR_VAL(path), (const char *const *)opts, nopts, &g);
+	ps_free_options(opts, nopts);
+	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	RETURN_OBJ(ps_graph_wrap(g));
+}
+
+ZEND_FUNCTION(Skein_save)
+{
+	zend_object *gobj = NULL;
+	HashTable *values = NULL, *options = NULL;
+	zend_string *path;
+	char **opts = NULL;
+	size_t nopts = 0;
+	zval made;
+	sk_graph *g;
+	sk_status st;
+
+	zval *what;
+
+	ZEND_PARSE_PARAMETERS_START(2, 3) Z_PARAM_ZVAL(what) Z_PARAM_PATH_STR(path) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(options) ZEND_PARSE_PARAMETERS_END();
+	if (Z_TYPE_P(what) == IS_ARRAY) values = Z_ARRVAL_P(what);
+	else if (Z_TYPE_P(what) == IS_OBJECT && Z_OBJCE_P(what) == ps_ce_graph) gobj = Z_OBJ_P(what);
+	else { zend_argument_type_error(1, "must be of type Skein\\Graph|array, %s given", zend_zval_type_name(what)); RETURN_THROWS(); }
+	ZVAL_UNDEF(&made);
+	if (values) {   /* [name => Tensor|Expression]: a Graph of them */
+		zval arr;
+		ZVAL_ARR(&arr, values);
+		if (object_init_ex(&made, ps_ce_graph) == FAILURE) RETURN_THROWS();
+		zend_call_known_instance_method_with_1_params(ps_ce_graph->constructor, Z_OBJ(made), NULL, &arr);
+		if (EG(exception)) { zval_ptr_dtor(&made); RETURN_THROWS(); }
+		gobj = Z_OBJ(made);
+	}
+	if (!(g = ps_graph_handle(gobj))) { zval_ptr_dtor(&made); zend_throw_error(NULL, "This Graph was not constructed"); RETURN_THROWS(); }
+	if (!ps_encode_options(options, &opts, &nopts)) { ps_free_options(opts, nopts); zval_ptr_dtor(&made); RETURN_THROWS(); }
+	st = sk_save(g, ZSTR_VAL(path), (const char *const *)opts, nopts);
+	ps_free_options(opts, nopts);
+	zval_ptr_dtor(&made);
+	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
+}
+
+ZEND_FUNCTION(Skein_tensors_info)
+{
+	zend_string *path;
+	char *json = NULL;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_PATH_STR(path) ZEND_PARSE_PARAMETERS_END();
+	if (sk_tensors_info(ps_ctx(), ZSTR_VAL(path), &json) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	php_json_decode_ex(return_value, json, strlen(json), PHP_JSON_OBJECT_AS_ARRAY, 512);
+	sk_free_string(json);
 }

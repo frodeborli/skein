@@ -71,5 +71,5 @@ foreach ($names as $name) {
 echo count($names), " models: reference ran {$ran['reference']}, onnxruntime ran {$ran['onnxruntime']}, opaque nodes refused by the reference backend $onlyOrt\n";
 echo count($fail) ? implode("\n", $fail) : 'all outputs agree with Python onnxruntime', "\n";
 --EXPECT--
-103 models: reference ran 100, onnxruntime ran 103, opaque nodes refused by the reference backend 3
+141 models: reference ran 138, onnxruntime ran 141, opaque nodes refused by the reference backend 3
 all outputs agree with Python onnxruntime

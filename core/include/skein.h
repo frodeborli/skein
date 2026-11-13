@@ -107,12 +107,15 @@ typedef enum sk_dtype {
 	 * Q8_1 (ggml's: blocks of 32 int8 q, the scale d and s = d * sum(q), both Float16) is also made: cast(x, Q8_1) quantises a Float32 x as
 	 * llama.cpp's quantize_row_q8_1_ref (d = max|x| / 127, q = round(x * (1 / d)), half away from zero); its value is q * d. The activation of
 	 * llama.cpp's integer products (skein-std: a GGUF model with numerics "llama.cpp"). sk_convert() also writes Q8_0, Q5_0 and Q4_K by whole blocks, as
- * llama.cpp's quantize_row_q8_0_ref, quantize_row_q5_0_ref and quantize_row_q4_K_ref (llama-quantize without an importance matrix), bit for bit: GGUF export */
-	SK_Q4_0, SK_Q4_1, SK_Q5_0, SK_Q8_0, SK_Q4_K, SK_Q5_K, SK_Q6_K, SK_Q8_1,
+ * llama.cpp's quantize_row_q8_0_ref, quantize_row_q5_0_ref and quantize_row_q4_K_ref (llama-quantize without an importance matrix), bit for bit: GGUF export.
+ * MXFP4 and NVFP4 are ggml's blocks of the OCP microscaling FP4 formats: MXFP4 blocks of 32 Float4E2M1FN with one Float8E8M0FNU scale (1 + 16 bytes);
+ * NVFP4 blocks of 64 in four sub-blocks of 16, each with an unsigned E4M3 scale (4 + 32 bytes). In both a block's (or sub-block's) bytes hold element j
+ * in the low nibble of byte j and element j + half in the high nibble. Their value: the FP4 element times the scale (exact in Float32). */
+	SK_Q4_0, SK_Q4_1, SK_Q5_0, SK_Q8_0, SK_Q4_K, SK_Q5_K, SK_Q6_K, SK_Q8_1, SK_MXFP4, SK_NVFP4,
 	SK_DTYPE_COUNT
 } sk_dtype;
 #define SK_DLPACK_QUANT 0xC0
-#define SK_DTYPE_IS_QUANT(t) ((t) >= SK_Q4_0 && (t) <= SK_Q8_1)
+#define SK_DTYPE_IS_QUANT(t) ((t) >= SK_Q4_0 && (t) <= SK_NVFP4)
 
 SK_API const char *sk_dtype_name(sk_dtype t);                       /* "float8_e4m3fn" */
 SK_API sk_status sk_dtype_from_dlpack(DLDataType d, sk_dtype *out);
@@ -584,8 +587,36 @@ SK_API sk_status sk_devices_fingerprint(sk_context *ctx, char **out);
  * spec: NULL, or options for the importer, "fold=false" and "kv_cache=\"shared\"" (GroupQueryAttention with one key/value buffer
  * for past and present), and when spec->backend is set the graph is returned with that backend and the remaining options. */
 SK_API sk_status sk_onnx_load(sk_context *ctx, const char *path, const sk_backend_spec *spec_or_null, sk_graph **out);
-/* The program of a graph as an ONNX model file: the onnxruntime plugin's translation (SK_E_UNSUPPORTED without the plugin). */
+/* The program of a graph as an ONNX model file (opset 21; libskein's writer, no plugin needed): named operations and nodes with a decomposition are
+ * written as the ONNX operators they are or as their decompositions; large constants go to <path>.data. */
 SK_API sk_status sk_onnx_save(const sk_graph *g, const char *path);
+
+/* Tensor and model files (no other library needed).
+ * sk_load: path is
+ *  - an .npy file (one output, named by the file's name without .npy), an .npz archive (an output per member; stored or deflated members);
+ *  - a .safetensors file, a model.safetensors.index.json (the shards it names), or a directory with model.safetensors, the index, or *.safetensors;
+ *  - a directory that sk_save wrote a graph into (config.json with a section "skein"): that graph, rebuilt node by node (its weights mapped from its
+ *    safetensors), with its metadata, dimension bounds and settings (sk_graph_config). Option graph=false loads only its weights.
+ * Weights are the outputs of a graph without inputs; tensors that need no conversion are views of the mapped file. The quantised layouts of a
+ * safetensors checkpoint become one tensor under the dense name ("<layer>.weight", [out, in]; MXFP4 "<name>_blocks" as "<name>"): AWQ and GPTQ
+ * (qweight, qzeros, scales, g_idx), compressed-tensors (pack-quantized, int-quantized, float-quantized, nvfp4- and mxfp4-pack-quantized), FP8 with
+ * scales per tensor, channel or block (weight_scale_inv), MXFP4 (gpt-oss), NVFP4 (ModelOpt), MLX (scales, biases). Where a block format of libskein
+ * holds the values they are converted to it (4-bit with a zero point of 8: Q4_0, exact; 4-bit with zero points or MLX biases: Q4_1, exact but for
+ * the Float16 rounding of the scale and offset; 8-bit symmetric: Q8_0; MXFP4: SK_MXFP4 and NVFP4: SK_NVFP4, exact (NVFP4's global scale a
+ * multiplication after)); otherwise the tensor is an expression over the packed constants that is the layout's dequantisation (Float32).
+ * Options ("key=value", JSON values): names=[...] (only these), convert=false (always the dequantisation expressions, exact in Float32).
+ * sk_tensors_info: the tensors of a file or checkpoint without reading their data, as JSON {"format", "path", "metadata": {file: {key: value}},
+ * "tensors": {name: {"layout", "shape", "dtype" (dense: the stored dtype), "file", "offset", "length", "compressed", "mapped" (dense), "parts",
+ * "bits", "group_size" (a quantised layout)}}}. Handed over; sk_free_string. */
+SK_API sk_status sk_load(sk_context *ctx, const char *path, const char *const *options, size_t noptions, sk_graph **out);
+SK_API sk_status sk_tensors_info(sk_context *ctx, const char *path, char **json_out);
+/* sk_save: path ending .npy (a graph of one output), .npz (option compress=true: deflated members), .safetensors (options metadata={...},
+ * max_shard_size=N or "5GB": shards <stem>-0000k-of-0000n.safetensors and <stem>.safetensors.index.json), or else a directory: a model, its captured
+ * tensors as model.safetensors (sharded by max_shard_size) and config.json with the Hugging Face fields of the option config={...} (or of the graph's
+ * metadata "config.json=<json>") and the section "skein": the graph (version 1), its settings, metadata and dimension bounds. A tensor file holds the
+ * values of the outputs (a graph without inputs; outputs that are not constants are computed). Block-quantised and other dtypes that safetensors
+ * has no name for are stored as UInt8 bytes with their dtype and shape in the file's metadata ("skein"). */
+SK_API sk_status sk_save(const sk_graph *g, const char *path, const char *const *options, size_t noptions);
 
 /* ===================================================================================================================
  * Running: jobs

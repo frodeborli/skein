@@ -1,0 +1,6 @@
+{
+ "quantization": {
+  "group_size": 64,
+  "bits": 2
+ }
+}

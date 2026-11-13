@@ -1,0 +1,27 @@
+{
+ "quantization_config": {
+  "quant_method": "compressed-tensors",
+  "format": "nvfp4-pack-quantized",
+  "config_groups": {
+   "group_0": {
+    "targets": [
+     "Linear"
+    ],
+    "weights": {
+     "num_bits": 4,
+     "type": "float",
+     "symmetric": true,
+     "group_size": 16,
+     "strategy": "tensor_group",
+     "block_structure": null,
+     "dynamic": false,
+     "actorder": null,
+     "scale_dtype": null,
+     "zp_dtype": null,
+     "observer": "memoryless_minmax",
+     "observer_kwargs": {}
+    }
+   }
+  }
+ }
+}
