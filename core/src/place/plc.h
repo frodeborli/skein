@@ -1,5 +1,5 @@
-/* The placement planner of libskein (moved from the iree plugin, where it was place.c and profile.c): which target runs which part of a
- * program. A target is a (backend, device) pair of any loaded plugin. C, shared unchanged in its logic with what the iree plugin ran. */
+/* The placement planner of libskein: which target runs which part of a program. A target is a (backend, device) pair of any loaded
+ * plugin. Plain C. */
 #ifndef SK_PLC_H
 #define SK_PLC_H
 
@@ -55,7 +55,7 @@ typedef struct pl_target {
 	char name[128];             /* "ggml:ggml-cuda:0", "ggml:ggml-vulkan:0", "reference:cpu" (a simulated one: its own name) */
 	char backend[48];
 	char device[64];            /* the backend's device name */
-	char legacy[2][64];         /* profile keys of earlier versions: "iree-cuda:0", "cpu", "reference" ("": none) */
+	char legacy[1][64];         /* profile key of earlier versions: "reference" for the reference backend ("": none) */
 	char label[128];
 	char phys[64];              /* the physical device: targets on one card share one memory budget */
 	int kind;                   /* PL_* (defaults of the profile) */

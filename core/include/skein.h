@@ -179,7 +179,7 @@ SK_API void sk_context_release(sk_context *ctx);
 /* Process end: calls every backend's shutdown (devices, drivers and runtimes are released while the process can still do it; a GPU driver's
  * own exit handlers may otherwise run first). Call it once, after the last context is released; libskein is not used afterwards. */
 SK_API void sk_shutdown(void);
-/* Changes one "key=value" option of the context after creation (e.g. "default_backend=onnxruntime"; an empty value removes it). */
+/* Changes one "key=value" option of the context after creation (e.g. "default_backend=ggml"; an empty value removes it). */
 SK_API sk_status sk_context_set_option(sk_context *ctx, const char *key_value);
 
 /* The binding's current source location, used in errors, hints and plan explanations (cheap; per thread). */

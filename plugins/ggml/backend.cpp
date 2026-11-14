@@ -1,7 +1,7 @@
 /* The ggml backend of libskein: a program becomes one ggml graph per input shape signature (SK_BACKEND_STATIC_SHAPES), run on one ggml device
  * (ggml-vulkan, ggml-cuda, ggml-hip, ggml-metal, ggml-cpu: whatever the ggml build has).
  *
- * Numerics. Operations of Float16 and BFloat16 values are computed in Float32 and rounded back (as the onnxruntime translation does); integer
+ * Numerics. Operations of Float16 and BFloat16 values are computed in Float32 and rounded back (as the reference backend's decompositions do); integer
  * values (Int64 positions and token ids, Int8/UInt8/Int16/UInt16) are held as Int32 and their arithmetic (add, sub, mul, floor_divide, remainder,
  * arange, the casts) runs in Float32, exact below 2^24 in magnitude; Bool values are Float32 0 and 1 (held()); Float64 only where it is only cast
  * to Float32. A product's weight made of captured tensors alone (an FP8 weight times its scales) is made on the host once per plan (folded()). A product with a block-quantised weight multiplies in floating point: ggml's integer dot products, which quantise the
@@ -1400,7 +1400,7 @@ bool Tr::step(uint32_t i)
 		}
 		if (r) break;
 		/* silu(a) * b, the silu read by nothing else: one kernel (ggml's GLU), in the dtype of the product (the decomposition
-	                 * rounds silu(a) to it first: the fusion that the onnxruntime translation also makes, within silu's contract) */
+	                 * rounds silu(a) to it first: within silu's contract) */
 		for (int j = 0; j < 2; j++) {   /* (and gelu(a) * b: ggml's GEGLU, with gelu's own kernel arithmetic; not on the CPU, whose tanh gelu reads a Float16 table) */
 			const sk_step &sl = p->steps[s.operands[j]];
 			bool gl = sl.kind == SK_STEP_OP && sl.op == SKOP_GELU && (!cpu || !attr_i(sl, "approximate", 0));
@@ -3793,7 +3793,7 @@ void g_units(void *, const sk_program *p, int32_t *unit_of)
 
 bool process_mem(const std::string &phys, uint64_t *used);
 
-/* the memory this process holds on the card (NVML: what a placement learns per card, as the onnxruntime plugin reports it), else all in use on it */
+/* the memory this process holds on the card (NVML: what a placement learns per card), else all in use on it */
 sk_status g_memory(void *, const char *device, uint64_t *used, uint64_t *total)
 {
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
@@ -3816,7 +3816,7 @@ void g_shutdown(void *)
 	for (Dev &d : devs) if (d.be) { ggml_backend_free(d.be); d.be = nullptr; }
 }
 
-/* the physical id the other plugins give the same card (onnxruntime, IREE: the device UUID as 32 hex digits) from ggml's PCI bus id, through NVML;
+/* the physical id of the card (the device UUID as 32 hex digits, so that every plugin names a card alike) from ggml's PCI bus id, through NVML;
  * the bus id where NVML has no such card */
 void *nvml_lib()
 {

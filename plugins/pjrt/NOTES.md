@@ -15,7 +15,7 @@
 
 ## What it does
 
-- Whole programs, static shapes (`SK_BACKEND_STATIC_SHAPES`), translated by `plugins/common/hlo.c` (the iree backend's translation, shared). No named
+- Whole programs, static shapes (`SK_BACKEND_STATIC_SHAPES`), translated by `plugins/common/hlo.c` (the translation of the removed iree backend, now used by pjrt alone). No named
   operation is claimed: XLA gets the decompositions and fuses them itself. 4-bit tensors are passed as their bytes and unpacked in the module (XLA's host
   layout of U4 is a byte per value). Every named operation is within its contract (tests/pjrt/named_ops.phpt); gradients within 1e-5 of the reference
   (tests/pjrt/grad.phpt).
@@ -342,12 +342,12 @@ same tensors (the executable still is, by its text). The other places checked: t
 cache key (the StableHLO text: dtypes, shapes, attributes, the precision config; the compile options: excess precision, the autotune cache,
 partitions; XLA_FLAGS; the plugin's path; now also the plugin file's size and modification time and the device's kind), the scalar cache
 (by value, per plan argument), donation (inputs only, never scalars or captured tensors), lazy compilation (one thread). core's plan cache
-for backends that bake captured tensors (ggml, ONNX Runtime) keys them by address too, but those plans hold the tensors, so their memory
+for backends that bake captured tensors (ggml) keys them by address too, but those plans hold the tensors, so their memory
 cannot be reused while the plan lives.
 
 **The 27B gate** (rounds 21-23 40.93-40.98 tok/s, rounds 17-20 41.0-41.2). Five runs each, back to back: HEAD 40.95-41.04, round 16
 (2db1c4c) 41.17-41.26. Bisected to 202be74 (round 17, "Qwen3.5: parametric rope"): every rope of the step computes its own cos/sin
-tables (q and k of 16 attention layers; ONNX Runtime does not merge the equal subgraphs, their tables being different initializers).
+tables (q and k of 16 attention layers; the onnxruntime plugin did not merge the equal subgraphs, their tables being different initializers).
 rope's decomposition now makes the tables once per positions and parameters (a memo on the context): 41.18, 41.22, 41.23 tok/s, tokens
 identical, MTP k=3 55.05.
 

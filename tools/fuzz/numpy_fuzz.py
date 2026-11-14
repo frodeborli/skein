@@ -263,7 +263,7 @@ def op_where(c, a, b):
     bshape(c.a.shape, *[x.a.shape for x in (a, b) if isinstance(x, V)])
     x = work(a if isinstance(a, V) else conv_scalar(a, dt), dt); y = work(b if isinstance(b, V) else conv_scalar(b, dt), dt)
     if os.environ.get("BG_BACKEND") and kind(dt) == "f" and (np.any((x == 0) & np.signbit(x)) or np.any((y == 0) & np.signbit(y))):
-        raise Skip("ONNX Runtime's Where does not keep a negative zero")
+        raise Skip("a backend's Where may not keep a negative zero (onnxruntime's did not)")
     return finish(np.where(c.a, x, y), dt)
 
 

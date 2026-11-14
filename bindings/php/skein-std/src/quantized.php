@@ -8,7 +8,7 @@
  *   zeros   UInt4  [N, K/block]  optional (absent: 8)
  *   value = (nibble - zero) * scale
  *
- * ONNX Runtime's MatMulNBits takes exactly these bytes (B as [N, K/block, block/2] UInt8, zero points as [N, K/block/2] UInt8), which is why the fused kernel needs no copy.
+ * matmul_nbits() takes exactly these bytes, the layout of ONNX's MatMulNBits (B as [N, K/block, block/2] UInt8, zero points as [N, K/block/2] UInt8), which is why the fused kernel needs no copy.
  */
 
 namespace Skein;

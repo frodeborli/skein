@@ -25,7 +25,7 @@ export SKEIN_PLUGIN_PATH=/path/libskein-backend-ggml.so:/path/libskein-backend-p
 
 The onnxruntime and IREE plugins were removed in round 37 (their last commit is tagged `pre-ort-iree-removal`): ggml runs what they ran (ONNX
 files through libskein's importer, 4-bit AWQ checkpoints, speculative decoding), pjrt the training. `Skein\iree\compile()` (ahead-of-time IREE
-modules), `Skein\onnx\CudaDevice`, `Skein\onnx\copy_into()` (now `Skein\copy_into()`) and ONNX Runtime's opaque nodes went with them.
+modules), `Skein\onnx\CudaDevice`, `Skein\onnx\copy_into()` (now `Skein\copy_into()`) and the opaque nodes that only onnxruntime ran went with them.
 
 `Skein\backends()` lists backend => devices, and `Skein\devices()` lists the devices with their memory, physical id and host accessibility.
 
@@ -363,14 +363,13 @@ foreach ($gen->generate($tok->encode('The capital of Norway is', addSpecial: tru
 - the `logits` of the last token and the greedy `next`.
 
 The prompt and the decoding go through the same graph. A backend that compiles per shape keeps one plan per `T` (sharing one copy of the weights), and a plan with fixed
-shapes can be replayed with CUDA graphs. Prompts are always fed in chunks (`prefillChunk`, 512 by default); token-by-token prompt processing is never the default. Every layer is plain PHP over the functions above (`src/models/`).
+shapes can be replayed (ggml-cuda records its CUDA graphs). Prompts are always fed in chunks (`prefillChunk`, 512 by default); token-by-token prompt processing is never the default. Every layer is plain PHP over the functions above (`src/models/`).
 
 **Generator options**
 
 | Option | What it does |
 |---|---|
-| `backend`, `device`, `providers` | where the model runs |
-| `cuda_graph` | replay the step from a captured CUDA graph |
+| `backend`, `device` | where the model runs |
 | `embedInGraph` | `false` looks up the embedding row on the host, keeping the table out of GPU memory |
 | `sampleK` | top-K on the device |
 | `prefillChunk` | the largest number of prompt tokens per run (512; halved when it does not fit) |
@@ -466,7 +465,7 @@ templates (Jinja) are not supported, so the caller formats turns.
 
 Measured on one RTX 3090, decode tok/s:
 - **Qwen3.8-27B AWQ int4, ggml-cuda:** 35.8 tok/s, and 61.9 with MTP speculative decoding (k = 3); numerics `auto` (the 4-bit products as
-  the loader's Q4_1 under `mixed`). The removed onnxruntime plugin did 40.8 and 56. The GGUF Q4_K_M of the same model: 35.7 tok/s.
+  the loader's Q4_1 under `mixed`). The onnxruntime plugin (removed) did 40.8 and 56. The GGUF Q4_K_M of the same model: 35.7 tok/s.
 - **Llama 3.2 1B Q4_K_M:** 283 tok/s on ggml-vulkan with exact numerics, and 421 on ggml-cuda with llama.cpp numerics. llama.cpp itself does 477 on Vulkan and 595 on CUDA.
 
 ## Known gaps

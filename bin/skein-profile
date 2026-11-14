@@ -13,7 +13,7 @@
  *
  * The file is the one libskein reads: $SKEIN_PROFILE, else $BUFFERS_PROFILE, else <cache dir>/profile.json (cache dir: $SKEIN_CACHE_DIR,
  * else $XDG_CACHE_HOME/skein, else ~/.cache/skein). The format is the one bin/buffers-profile wrote (version 1) with new keys; libskein
- * still reads the old keys ("iree-cuda:0", "cpu", "onnxruntime:cuda:0", "reference") and the old file (~/.cache/buffers/profile.json)
+ * still reads the old key "reference" and the old file (~/.cache/buffers/profile.json)
  * when there is no new one, so nothing has to be migrated: a run of this tool writes the new file, which is then read instead. The
  * fingerprint is Skein\devices_fingerprint(); an old profile has an older fingerprint and is reported as stale once (it is still used).
  */

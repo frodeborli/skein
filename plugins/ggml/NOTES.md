@@ -69,6 +69,9 @@ commit, its src/, common/ and tools/server/ carry local changes that are not Ske
 
 ## The split (round 10, step 4): onnxruntime-cuda + ggml-vulkan on the one RTX 3090
 
+This and the next two sections (rounds 10 to 12) are a record: the onnxruntime plugin they measure was removed in round 37 (tag `pre-ort-iree-removal`), so
+the splits cannot be run again as written. The planner and `devices` placement stayed; ggml-cuda + ggml-vulkan is the split that exists now.
+
 Placement with `devices` {onnxruntime:cuda:0, ggml:ggml-vulkan:0}, the profile below (`SKEIN_PROFILE`; without one the default speeds put the two
 GPUs alike and the plan alternates between them every few layers), greedy decoding, the hidden state (and the logits, for the argmax on
 onnxruntime) handed over through host memory.
@@ -89,7 +92,7 @@ stages 566 GB/s (60 % of 936; alone, with CUDA graphs, onnxruntime does the whol
 ggml-vulkan stage 365 GB/s on its Q5_0 bytes (39 %): its kernels are 14 ms of GPU time of which the products are 7.5, and the rest is about
 1,900 small nodes (casts, conts, elementwise) at 3-4 us each. The hop is not the cost (0.1 ms).
 
-What the split needed in libskein (round 10): physical ids that match across plugins (ggml reports the NVML UUID, as onnxruntime and IREE do), the
+What the split needed in libskein (round 10): physical ids that match across plugins (ggml reports the NVML UUID, as the onnxruntime and IREE plugins did), the
 process memory on the card from NVML for ggml, the learned overhead of a card divided among its targets (it was counted once per target: twice
 on one card), copies and transfers between two backends' devices through host memory, and the Generator moving its states to the stages of the
 plan that actually runs (the plan for fresh states and the plan for states in device memory can differ by a layer at each boundary, and a state
@@ -112,7 +115,7 @@ result, each norm's input and output), and the delta rule's state transposes. `S
 
 ## The split after round 11
 
-The same split (onnxruntime-cuda + ggml-vulkan on the RTX 3090, greedy), the planner's own profile from `bin/skein-profile` (which now measures
+The same split (onnxruntime-cuda + ggml-vulkan on the RTX 3090, greedy), the planner's own profile from `bin/skein-profile` (which then measured
 ggml targets, the 4-bit product's bandwidth per target as op_gbps.matmul_nbits, and onnxruntime's times with CUDA graphs):
 
 | model | caps | stages (weights) | ms per stage | hand-over | tok/s | tokens |
@@ -181,7 +184,7 @@ hand, tok/s of a steady decode step, and llama.cpp's own speed on the same file 
 | Qwen3-1.7B Q8_0 | identical (32) | 110 | 41 | 304 | 273 |
 | Qwen3-30B-A3B Q4_K_M (MoE) | first difference at 5 (of 24): the same two candidates, llama.cpp 0.049 apart one way, ours 0.125 the other | 57 | - (dense: 60 GB) | 207 | 152 |
 
-onnxruntime runs none of these files (it has no kernels for GGUF's block types: feature ledger row 48). The tokenizers give llama.cpp's ids
+The removed onnxruntime plugin ran none of these files (it had no kernels for GGUF's block types: feature ledger row 48). The tokenizers give llama.cpp's ids
 on 72 texts. ggml-vulkan reaches 35-65 % of llama.cpp's CUDA build (52-80 % of its Vulkan one): the per-node cost of the graphs as translated
 (more nodes than llama.cpp's hand-written graphs: casts for each operation's rounding). ggml-cuda dequantises block-quantised weights to
 Float16 once (its own products quantise the activation) and is CPU-bound at about 12 us a node, cause not found (ledger row 50).
@@ -226,7 +229,7 @@ the dense size in RAM. Thread scaling on this two-socket box is flat to negative
 ## macOS / Metal (prepared round 14, no Mac work yet)
 
 The audit of 2026-11-07 (B1-B5, R1-R4, W1-W8, S1-S4) is fixed in the repo where it was code: link.h/dl_iterate_phdr only on Linux (elsewhere the
-plugin pins libggml through dladdr), libggml by CMAKE_SHARED_LIBRARY_SUFFIX, the onnxruntime plugin off by default on Apple, tools/build.sh fails
+plugin pins libggml through dladdr), libggml by CMAKE_SHARED_LIBRARY_SUFFIX, the (since removed) onnxruntime plugin off by default on Apple, tools/build.sh fails
 on warnings only on Linux, MTL devices are ggml-metal:N (kind metal, placement's PL_METAL), unified devices (Metal, ggml-cpu) report
 host_accessible and physical id "host" so the planner counts that memory once, the host's RAM through hw.memsize, skein-profile and
 hardware-test without /proc or nproc, phpt expectations without device names. `tools/macos-bringup.sh` builds and checks it all on the Mac.
@@ -249,7 +252,7 @@ so ggml-metal declines a Float32 x Float32 product of more than 8 rows at every 
 
 Left for Monday and later: weights without a copy on unified memory (S2: ggml_backend_dev_buffer_from_host_ptr over the mapped GGUF, tensors
 placed with ggml_backend_tensor_alloc; halves peak memory at load, no effect on tok/s); host reads of Metal results without a copy (S3);
-kDLMetal export (S4); the onnxruntime plugin on macOS (malloc_trim, posix_fadvise, .dylib names); ASan with clang's runtime (tools/asan.sh).
+kDLMetal export (S4); ASan with clang's runtime (tools/asan.sh).
 NVML memory reporting has its fallback already (process_mem fails without NVML: used = total - free from ggml).
 
 ## Round 15: llama.cpp's numerics as a model definition
@@ -411,7 +414,7 @@ Gemma 3 on CUDA at token 0 and Qwen3 with llama.cpp numerics on Vulkan at token 
 
 - **KV cache writes (16-28 dispatches a step):** llama.cpp's cache is row-major per position ([MAX, Hk*D]); a rope's result is viewed flat and
   written with set_rows, which ggml fuses into the rope (ROPE_VIEW_SET_ROWS, and with the norm on Vulkan). attention_kv's cache is [B, Hk, MAX, D]
-  (ONNX Runtime's GroupQueryAttention layout); set_rows writes per head, and no ggml fusion covers that. Changing the cache layout would change
+  (the layout of ONNX's GroupQueryAttention); set_rows writes per head, and no ggml fusion covers that. Changing the cache layout would change
   attention_kv's definition; not done.
 - **Argmax on the GPU (about 25 dispatches, ~100 us a step):** llama.cpp samples on the host from the logits; skein's step computes the first
   index of the largest on the device (two-pass now, round 16). Small, but it is most of the remaining CUDA/Vulkan kernel difference for 1B models.
@@ -431,7 +434,7 @@ Gemma 3 on CUDA at token 0 and Qwen3 with llama.cpp numerics on Vulkan at token 
    addresses are unchanged (what CUDA graphs give ggml-cuda). Expected gain: ~1.9 ms of host CPU a step recorded once instead of each step;
    the GPU time does not change, but small models are close to host-bound on Vulkan.
 
-ORT (round 17, A3): RotaryEmbedding is not claimed. In an nsys profile of Qwen3.5 0.8B on onnxruntime CUDA the rope's decomposition (sin/cos,
+RotaryEmbedding (round 17, A3) is not claimed. In an nsys profile of Qwen3.5 0.8B on onnxruntime CUDA the rope's decomposition (sin/cos,
 concat, elementwise) is 1-3 % of the kernel time, and the operator wants cos/sin caches by position_ids (a maximum position to size them).
 
 ## Round 18 (A2): attention_kv's cache by positions; graph_optimize kept; the "duplicate rope" explained
@@ -440,7 +443,7 @@ concat, elementwise) is 1-3 % of the kernel time, and the operator wants cos/sin
   llama.cpp keeps them; a layout of the state, the same meaning (the decomposition writes the slice along axis 1 and attends over a permutation).
   GGUF models use positions. The ggml plugin makes such a cache a leaf of rows [D * Hk, MAX] (set_rows' destination as a leaf, as llama.cpp's: with
   a reshape in between ggml-vulkan sees the cache as a source of the fused nodes overlapping their result and does not fuse), the new keys as a flat
-  view of the rope that made them, and expands the set_rows at once. ONNX Runtime refuses it (GroupQueryAttention is BNSH): the decomposition.
+  view of the rope that made them, and expands the set_rows at once. The onnxruntime plugin refused it (GroupQueryAttention is BNSH): the decomposition.
 - **graph_optimize** (ggml-backend-impl.h of the pinned tree; a static_assert makes its absence a compile error; ggml/fusion_order.phpt checks the
   fusions it must keep on Vulkan): it does more than keep fusions together: it groups independent nodes so ggml-vulkan needs fewer barriers.
   Without it Llama 3.2 1B ran 321 tok/s, with it 354, although it then separates Llama's (normless) key rope from its view and set_rows (16

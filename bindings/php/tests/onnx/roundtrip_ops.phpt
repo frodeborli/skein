@@ -1,5 +1,5 @@
 --TEST--
-export -> import: every small model of import_ops, imported, written by libskein's ONNX writer (Skein\onnx\save()) and as a model directory (Skein\save(): safetensors and the graph in config.json) and read again, gives Python ONNX Runtime's results on the reference backend (named operations without an ONNX operator of their own are written as their decompositions; no operator of the onnxruntime plugin's skein domain)
+export -> import: every small model of import_ops, imported, written by libskein's ONNX writer (Skein\onnx\save()) and as a model directory (Skein\save(): safetensors and the graph in config.json) and read again, gives Python ONNX Runtime's results on the reference backend (named operations without an ONNX operator of their own are written as their decompositions; no operator of a custom skein domain)
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--

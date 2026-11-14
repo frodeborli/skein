@@ -27,7 +27,7 @@ if ($mode === 'decode') {
     $q = intdiv(count($times), 4);
     $first = null;
     foreach ($out as $i => $v) if ($v !== ($base['tokens'][$i] ?? null)) { $first = $i; break; }
-    echo json_encode(['mode' => 'decode', 'device' => $device, 'numerics' => $ort ? 'exact' : (array_values($gen->stats()['plans'] ?? [])[0]['policy']['numerics'] ?? null), 'mtp' => $mtp, 'acceptance' => $mtp > 0 && $gen->rounds ? round($gen->accepted / ($gen->rounds * $mtp), 3) : null, 'load_s' => round($tLoad, 2), 'first_token_s' => round($times[0] - $t0, 2),
+    echo json_encode(['mode' => 'decode', 'device' => $device, 'numerics' => (array_values($gen->stats()['plans'] ?? [])[0]['policy']['numerics'] ?? null), 'mtp' => $mtp, 'acceptance' => $mtp > 0 && $gen->rounds ? round($gen->accepted / ($gen->rounds * $mtp), 3) : null, 'load_s' => round($tLoad, 2), 'first_token_s' => round($times[0] - $t0, 2),
         'tokens' => count($out), 'tok_s' => round((count($times) - 1 - $q) / ($times[count($times) - 1] - $times[$q]), 2), 'first_difference_vs_awq_baseline' => $first, 'ids' => $out]), "\n";
 } else {
     $chunk = (int)($argv[5] ?? 0);

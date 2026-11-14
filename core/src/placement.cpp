@@ -1,5 +1,5 @@
 /* Placement in libskein: a graph whose backend options list "devices" runs on several targets, (backend, device) pairs of any loaded
- * plugin. The planner (place/place.c, moved from the iree plugin) cuts the program into stages along its order; each stage is a program
+ * plugin. The planner (place/place.c) cuts the program into stages along its order; each stage is a program
  * of its own, compiled by its target's backend for its device (the compile option "device") and run with run(). Values that cross a
  * stage boundary are DLPack tensors: a stage on another device receives them through host memory (sk_transfer to "cpu"; the backend
  * uploads), one on the same device as it is. A zero-copy hand-over between two backends on one physical device is not done yet.
@@ -365,7 +365,7 @@ sk_status make_target(PPlan *pl, const std::string &spec, std::unique_ptr<pl_tar
 	size_t n = 0;
 	if (be->b.devices) be->b.devices(be->b.state, &ds, &n);
 	const sk_backend_device *found = nullptr;
-	if (name == "cpu" || name == "llvm-cpu" || name == "host") dev = "cpu";
+	if (name == "cpu" || name == "host") dev = "cpu";
 	else {
 		for (size_t k = 0; k < n && !found; k++) if (name == ds[k].name) found = &ds[k];
 		for (size_t k = 0; k < n && !found; k++) {   /* "cuda:0" for "ggml-cuda:0" */
@@ -1550,7 +1550,7 @@ sk_status p_run(void *, void *plan, const DLManagedTensorVersioned *const *param
 
 /* asynchronous: the same run on a thread of its own */
 /* Asynchronous runs: a plan of one stage (a replica, or one target) is the run of that stage's backend, asynchronous as it makes it
- * (the iree plugin uploads on the caller's thread and executes on its own: device memory cannot be allocated from any thread). Plans of
+ * (a backend may upload on the caller's thread and execute on its own: device memory cannot be allocated from any thread). Plans of
  * several stages run synchronously (pipelining is not done). */
 sk_status p_run_async(void *, void *plan, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs, sk_completion *done)
 {

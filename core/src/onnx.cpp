@@ -2531,7 +2531,7 @@ bool save_const_get(void *ctx, int32_t slot, int *dt, const int64_t **dims, int 
 		*dt = s->dtype; *dims = sc->dims; *ndim = s->ndim;
 		*raw = (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset;
 		*len = (size_t)bytes_of(s->dtype, count);
-		if (s->dtype == SK_UINT4 || s->dtype == SK_INT4) {   /* two values to a byte, the first in the low nibble: UInt8 as MatMulNBits takes it (as the onnxruntime plugin gives it) */
+		if (s->dtype == SK_UINT4 || s->dtype == SK_INT4) {   /* two values to a byte, the first in the low nibble: UInt8 as MatMulNBits takes it */
 			if (s->ndim < 1 || (sc->dims[s->ndim - 1] & 1)) return false;
 			sc->dims[s->ndim - 1] /= 2;
 			*dt = SK_UINT8;
@@ -2591,10 +2591,10 @@ static sk_status onnx_save_program(const sk_graph *g, const char *path, bool pri
 		else if (!ow_onnx_type(p->steps[e.output_steps[i]].dtype)) st = fail(SK_E_VALUE, "save(): output '%s' has a dtype ONNX cannot represent", e.output_names[i]);
 	}
 	if (st == SK_OK) {
-		sk_onnx_consts consts = { save_const_get, &sc, nullptr };
+		sk_onnx_consts consts = { save_const_get, &sc };
 		/* large constants go to <model>.data next to the model (a ModelProto is limited to 2 GB) */
 		std::string blob = std::string(path) + ".data", blob_name = blob.substr(blob.rfind('/') == std::string::npos ? 0 : blob.rfind('/') + 1);
-		sk_onnx_job job = { steps.data(), (uint32_t)steps.size(), e.output_steps, e.output_names, e.noutputs, slot_names.data(), &consts, false, true, blob_name.c_str(), true };
+		sk_onnx_job job = { steps.data(), (uint32_t)steps.size(), e.output_steps, e.output_names, e.noutputs, slot_names.data(), &consts, blob_name.c_str() };
 		sk_onnx_model m;
 		clear_error();
 		if (!ow_translate(p, &job, &m, err, sizeof err)) { st = last_status() != SK_OK ? last_status() : fail(SK_E_BACKEND, "save(): cannot be written as ONNX: %s", err); *retry = decomposable; }
@@ -2612,7 +2612,6 @@ static sk_status onnx_save_program(const sk_graph *g, const char *path, bool pri
 				static const char zeros[64] = { 0 };
 
 				for (uint32_t i = 0; ok && i < m.next; i++) {
-					if (!m.ext[i].in_blob) continue;
 					while (ok && at < m.ext[i].blob_off) { size_t k = (size_t)std::min<uint64_t>(sizeof zeros, m.ext[i].blob_off - at); ok = fwrite(zeros, 1, k, b) == k; at += k; }
 					ok = ok && fwrite(m.ext[i].ptr, 1, m.ext[i].len, b) == m.ext[i].len;
 					at += m.ext[i].len;

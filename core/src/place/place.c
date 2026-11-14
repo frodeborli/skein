@@ -12,7 +12,7 @@
  * targets on one physical device (equal `phys`) would make hop_time() return only the synchronisation cost for such a pair.
  *
  * Memory of a stage = the weights it reads (captured tensors, once per stage) + the activations (its largest intermediate plus what crosses out of it) + the state: the inputs it consumes (a KV cache) and the
- * program outputs it produces, all at the maximum size of the symbolic dimensions. Devices that are the same physical GPU (equal `phys`, e.g. iree-cuda:0 and iree-vulkan:0 on one card) share
+ * program outputs it produces, all at the maximum size of the symbolic dimensions. Devices that are the same physical GPU (equal `phys`, e.g. ggml-cuda:0 and ggml-vulkan:0 on one card) share
  * one budget. Where a stage ends is chosen among the cut positions of the last fifth of what fits, by the least activation bytes that have to cross. */
 #include "plc.h"
 #include <stdarg.h>

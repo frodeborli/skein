@@ -53,19 +53,19 @@ All numbers measured on this machine (2 x 14 core Xeon E5-2697v3, RTX 3090). The
 |---|---|---|
 | tiny Llama and tiny Qwen3.5 (random weights, `tests/data`, made by transformers) | logits of an 11 token sequence, every greedy token | match transformers within 2e-4 on the reference backend, 2e-3 on ggml (matmul precision 'high') (run in the test suite) |
 | SmolLM2-135M from its `model.safetensors` | 50 greedy tokens vs transformers | identical |
-| Qwen3.5-0.8B (bf16 checkpoint, computed in Float32) | logits at the last prompt token, 4 prompts | max abs difference 1.4e-5 to 3.5e-5 (logits up to 30); 50 greedy tokens identical for all 4 prompts (onnxruntime); first tokens identical on the reference backend |
+| Qwen3.5-0.8B (bf16 checkpoint, computed in Float32) | logits at the last prompt token, 4 prompts | max abs difference 1.4e-5 to 3.5e-5 (logits up to 30); 50 greedy tokens identical for all 4 prompts (measured with onnxruntime); first tokens identical on the reference backend |
 | Qwen3.8-27B AWQ-INT4 (compressed-tensors, group 32), first 4 layers | logits vs transformers on dequantised weights | 1.8e-5 (CPU, Float32, MatMulNBits), 9.6e-3 (GPU, Float16) |
 | Qwen3.8-27B AWQ-INT4, all 64 layers, RTX 3090 | 40 greedy tokens x 3 prompts vs vLLM 0.26 (same checkpoint, float16) | **identical** |
 
 Speed of the 27B on the 3090 (round 37: ggml-cuda, Float16, numerics `auto`: the 4-bit products as the loader's Q4_1 with Q8_1 activations,
 `sampleK` 8, `tools/bench-qwen27b.sh`): **35.8 tokens/s** plain greedy, 61.9 with `mtp` 3 (acceptance 70%); first token 8.3 s warm, 54 s with a cold page
-cache. The removed onnxruntime plugin did 40.8 and 56 (first token 37.8 s warm). Host memory while the weights are uploaded: one weight at a time is
+cache. The onnxruntime plugin (removed) did 40.8 and 56 (first token 37.8 s warm). Host memory while the weights are uploaded: one weight at a time is
 made on the host (the plugin repacks each 4-bit weight into its blocks as it uploads it).
 
 ### Speculative decoding (`Generator` option `mtp`)
 
 Qwen3.5 checkpoints carry a multi-token-prediction layer (`mtp.*`). `new Generator($model, $maxLen, [..., 'mtp' => $k])` drafts $k tokens with it and verifies them in one pass
-of the model over $k + 1 positions (one graph per round, `Qwen3_5::speculative()`), greedy only. On the 27B (3090, 512 or 4096 tokens of context; onnxruntime, before round 37: on ggml k = 3 gives 61.9):
+of the model over $k + 1 positions (one graph per round, `Qwen3_5::speculative()`), greedy only. On the 27B (3090, 512 or 4096 tokens of context; measured with onnxruntime before round 37; on ggml k = 3 gives 61.9):
 
 | k | tokens/s | drafts accepted | tokens per round |
 |---|---|---|---|

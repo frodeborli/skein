@@ -569,7 +569,7 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		int nd = ndim(pool);
 		Item S = b.dim(pool, 0), B = b.dim(idx, 0);
 		Ref hit = b.equal(b.reshape(b.cast(idx, SK_INT64), { 1, B }), b.iota(2, 0, S));   /* [S, B] */
-		Ref j = b.max1(b.where(hit, b.cast(b.iota(2, 1, B), SK_INT32), b.cast(b.full(Items{}, (int64_t)-1, SK_INT64), SK_INT32)), 1, false);   /* [S]: the row written to slot s, or -1 (Int32: ONNX Runtime's Int64 max is wrong) */
+		Ref j = b.max1(b.where(hit, b.cast(b.iota(2, 1, B), SK_INT32), b.cast(b.full(Items{}, (int64_t)-1, SK_INT64), SK_INT32)), 1, false);   /* [S]: the row written to slot s, or -1 (Int32: not every backend has a 64-bit integer max) */
 		Ref any = b.less((int64_t)-1, j);
 		Items cs((size_t)nd, Item(1));
 		cs[0] = S;

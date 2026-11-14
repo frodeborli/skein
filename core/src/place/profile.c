@@ -1,7 +1,7 @@
 /* The performance profile of the targets: what the placement uses to estimate time. A JSON document written by bin/skein-profile:
  * {"fingerprint": ..., "devices": {"<backend>:<device>": {"bw_gbps", "link_gbps", "op_latency_us", "run_overhead_us", "hop_latency_us",
  * "matmul_gflops": {"f32", "f16", "i8"}, "op_gbps": {...}, "workspace_mb"}}}. Profiles of earlier versions keyed devices by the device
- * name alone ("cpu", "iree-cuda:0", "reference"): those keys are read too. Targets without an entry get defaults by kind, which are rough:
+ * name alone ("reference" for the reference backend): that key is read too. Targets without an entry get defaults by kind, which are rough:
  * they choose sensibly between a GPU and the CPU, not between two similar GPUs. */
 #include "plc.h"
 #include <math.h>
@@ -32,7 +32,7 @@ static void defaults(const pl_target *d, pl_prof *p)
 	if (d->link_gbps > 0) p->link = d->link_gbps * 1e9;
 	if (d->unified || d->host) p->link = 0;
 	/* what the backend keeps on the device for itself (context, arenas, workspaces) when the profile has no measurement (bin/skein-profile measures
-	 * it: onnxruntime CUDA about 540 MB, iree Vulkan about 480 MB on an RTX 3090); none for the host and for simulated devices */
+	 * it: measured earlier: CUDA about 540 MB, Vulkan about 480 MB on an RTX 3090); none for the host and for simulated devices */
 	switch (d->kind) {
 	case PL_CUDA: case PL_HIP: p->workspace = 544.0 * 1048576.0; break;
 	case PL_VULKAN: p->workspace = 480.0 * 1048576.0; break;
@@ -80,7 +80,7 @@ void pl_profile_for(pl_target *d, const skj *doc, pl_prof *p, void (*probe)(void
 		if (!devs) devs = doc;
 		if (devs->kind == SKJ_OBJ) {
 			e = skj_get(devs, d->name);
-			for (int k = 0; k < 2 && !e; k++) if (d->legacy[k][0]) e = skj_get(devs, d->legacy[k]);
+			for (int k = 0; k < 1 && !e; k++) if (d->legacy[k][0]) e = skj_get(devs, d->legacy[k]);
 		}
 	}
 	if (e && e->kind == SKJ_OBJ) { apply(e, p, d->graphs); return; }

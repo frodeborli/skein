@@ -26,7 +26,7 @@ work), not every operation.
 
 ## 2. A "descriptor" plugin tier
 
-Today a backend plugin receives whole programs and compiles them itself (ONNX Runtime, IREE, ggml graphs), and libskein's own fusion is the
+Today a backend plugin receives whole programs and compiles them itself (ggml graphs; formerly also ONNX Runtime and IREE graphs), and libskein's own fusion is the
 plugins' fusion passes (the ggml plugin's patterns). The long-term target is the reverse:
 
 - a minimal device plugin executes only **fused element programs** (a straight-line program of elementwise operations over a few inputs,

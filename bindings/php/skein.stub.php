@@ -183,8 +183,8 @@ final class Graph
      */
     public function withInputs(array $bindings): Graph {}
     /**
-     * A new Graph that computes on the named backend, with backend specific options. With the option 'devices' (a list of targets, or target => memory cap: `['onnxruntime:cuda:0' => '20G',
-     * 'iree:iree-vulkan:0', 'cpu']`; a target is "<backend>:<device>", or a device of the named backend; '' or 'auto' names none) the graph runs as stages on those targets: see placement().
+     * A new Graph that computes on the named backend, with backend specific options. With the option 'devices' (a list of targets, or target => memory cap: `['ggml:ggml-cuda:0' => '20G',
+     * 'ggml:ggml-vulkan:0', 'reference:cpu']`; a target is "<backend>:<device>", or a device of the named backend; '' or 'auto' names none) the graph runs as stages on those targets: see placement().
      * A cap is the device memory the placement may take in total, the backend's own memory included (the profile's workspace_mb, else a default per device kind: 544 MB for CUDA, 480 MB for Vulkan).
      */
     public function withBackend(string $name, array $options = []): Graph {}
@@ -510,7 +510,7 @@ function matmul_nbits(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression 
  *
  * priority: 'fastest' (the default), 'balanced', 'accurate': a soft choice among defined meanings, resolved per backend and device, which may change
  * in later versions as faster methods with stated contracts appear. Today: matmul precision 'medium' / 'high' / 'highest'; fused kernels with a
- * tolerance contract (cuDNN's, ggml's and ONNX Runtime's fused attention) allowed under fastest and balanced; deterministic only under accurate.
+ * tolerance contract (cuDNN's and ggml's fused attention) allowed under fastest and balanced; deterministic only under accurate.
  * The RESOLVED settings are in Graph::stats() ("policy" of each plan); Context::fromResolved() pins them exactly.
  */
 final class Context

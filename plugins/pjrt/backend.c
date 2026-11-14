@@ -1,4 +1,4 @@
-/* The "pjrt" backend: a program translated to StableHLO (plugins/common/hlo.c, the iree backend's translation) and compiled and run by a PJRT
+/* The "pjrt" backend: a program translated to StableHLO (plugins/common/hlo.c) and compiled and run by a PJRT
  * plugin, loaded with dlopen through the PJRT C API (third_party/pjrt_c_api.h, the header of the plugin's API version). The first target is
  * XLA's CUDA plugin (jax-cuda12-pjrt: xla_cuda_plugin.so); SKEIN_PJRT_PLUGIN names the plugin's file. XLA compiles whole programs: named
  * operations reach it as their decompositions, which it fuses itself, so the backend claims none.
