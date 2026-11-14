@@ -53,7 +53,9 @@ def case(name, nodes, feeds, outputs, inits=None, opset=21, dims=None, extra_ops
         g.output.append(h.make_tensor_value_info(o, DT[r.dtype], list(r.shape)))
     if opaque:   # the opaque path needs the type of the results: shape inference puts them into value_info
         m = onnx.shape_inference.infer_shapes(m)
-    if external:   # the weights in a file of their own, next to the model
+    if external:   # the weights in a file of their own, next to the model (onnx appends to an existing one)
+        if os.path.exists(os.path.join(out, name + ".data")):
+            os.remove(os.path.join(out, name + ".data"))
         onnx.save_model(m, os.path.join(out, name + ".onnx"), save_as_external_data=True, all_tensors_to_one_file=True, location=name + ".data", size_threshold=0)
         s = ort.InferenceSession(os.path.join(out, name + ".onnx"))
     else:
@@ -167,7 +169,7 @@ case("gqa_batch2", [N("GroupQueryAttention", ["q", "k", "v", "pk", "pv", "sl", "
      dims={"pk": ["b", 2, "past", 8], "pv": ["b", 2, "past", 8], "q": ["b", "s", 32], "k": ["b", "s", 16], "v": ["b", "s", 16]}, extra_opsets={"com.microsoft": 1})
 # opaque: no primitive for these; onnxruntime runs them as they are (floor and gather_elements were opaque before they were mapped)
 case("floor", [N("Floor", ["a"], ["c"])], {"a": f32(2, 3, lo=-3, hi=3)}, ["c"])
-case("opaque_conv", [N("Conv", ["x", "w"], ["y"], pads=[1, 1, 1, 1])], {"x": f32(1, 2, 5, 5)}, ["y"], inits={"w": f32(3, 2, 3, 3)}, opaque=True)
+case("conv", [N("Conv", ["x", "w"], ["y"], pads=[1, 1, 1, 1])], {"x": f32(1, 2, 5, 5)}, ["y"], inits={"w": f32(3, 2, 3, 3)})
 case("gather_elements", [N("GatherElements", ["a", "i"], ["c"], axis=1)], {"a": f32(2, 4), "i": np.array([[0, 3, 1], [2, 2, 0]], np.int64)}, ["c"])
 # a small network: embedding, attention-ish block, residual, softmax
 case("net", [N("Gather", ["emb", "ids"], ["e"], axis=0), N("MatMul", ["e", "w1"], ["h"]), N("Relu", ["h"], ["r"]), N("MatMul", ["r", "w2"], ["l"]), N("Softmax", ["l"], ["p"], axis=-1),
@@ -187,8 +189,8 @@ typed = {
 case("typed_data", [N("Mul", ["a", "wf"], ["c1"]), N("Cast", ["wd"], ["c2"], to=T.FLOAT), N("Cast", ["wi"], ["c3"], to=T.FLOAT), N("Cast", ["w8"], ["c4"], to=T.INT32),
                     N("Where", ["wb", "a", "wf"], ["c5"]), N("Cast", ["wh"], ["c6"], to=T.FLOAT)], {"a": f32(2, 2)}, ["c1", "c2", "c3", "c4", "c5", "c6"], inits=typed)
 # mapped to primitives or named operations (added after the cases above so that their inputs stay the same)
-case("opaque_atan", [N("Atan", ["a"], ["c"])], {"a": f32(2, 3)}, ["c"], opaque=True)
-case("opaque_einsum", [N("Einsum", ["a", "b"], ["c"], equation="ij,jk->ik")], {"a": f32(2, 3), "b": f32(3, 4)}, ["c"], opaque=True)
+case("atan", [N("Atan", ["a"], ["c"])], {"a": f32(2, 3)}, ["c"])
+case("einsum", [N("Einsum", ["a", "b"], ["c"], equation="ij,jk->ik")], {"a": f32(2, 3), "b": f32(3, 4)}, ["c"])
 ux = f32(2, 3, lo=-3, hi=3)
 for op, arr, attrs in [("Ceil", ux, {}), ("Round", np.array([-2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 0.4, -0.6], np.float32), {}), ("Softplus", ux, {}), ("Softsign", ux, {}),
                        ("Elu", ux, {"alpha": 0.7}), ("Selu", ux, {}), ("Celu", ux, {"alpha": 1.3}), ("HardSigmoid", ux, {"alpha": 0.3, "beta": 0.4}), ("HardSwish", ux, {}),
@@ -239,7 +241,7 @@ for bits, zp in [(4, True), (4, False), (8, True)]:
 # regression: a dimension unsqueezed by Reshape (as exporters, and libskein's writer, write it) stayed a computed tensor, so the -1 of the shape it was concatenated with became a dimension
 case("dynamic_reshape_by_reshape", [N("Shape", ["a"], ["s"]), N("Gather", ["s", "i0"], ["b"], axis=0), N("Reshape", ["b", "one"], ["b1"]), N("Concat", ["b1", "m1"], ["ns"], axis=0), N("Reshape", ["a", "ns"], ["c"])],
      {"a": f32(3, 2, 4)}, ["c"], dims={"a": ["batch", 2, 4]}, inits={"i0": np.array(0, np.int64), "one": np.array([1], np.int64), "m1": np.array([-1], np.int64)})
-# control flow: If as cond, Loop as while_loop (libskein drives them where the backend does not compile them); a Loop with scan outputs stays opaque
+# control flow: If as cond, Loop as while_loop (libskein drives them where the backend does not compile them); a Loop with scan outputs (a constant trip count) as scan
 vi = h.make_tensor_value_info
 then_g = h.make_graph([N("Mul", ["a", "two"], ["t"])], "then", [], [vi("t", T.FLOAT, [3])], initializer=[nh.from_array(np.array(2.0, np.float32), "two")])
 else_g = h.make_graph([N("Sin", ["a"], ["e"])], "else", [], [vi("e", T.FLOAT, [3])])
@@ -257,6 +259,17 @@ case("loop_count", [N("Loop", ["n", "", "s0"], ["r"], body=count)], {"n": np.arr
 scan = h.make_graph([N("Add", ["s", "one"], ["s2"]), N("Identity", ["c"], ["c2"]), N("Identity", ["s2"], ["y"])], "body",
                     [vi("i", T.INT64, []), vi("c", T.BOOL, []), vi("s", T.FLOAT, [2])], [vi("c2", T.BOOL, []), vi("s2", T.FLOAT, [2]), vi("y", T.FLOAT, [2])],
                     initializer=[nh.from_array(np.array(1.0, np.float32), "one")])
-case("loop_scan_outputs", [N("Loop", ["M", "", "s0"], ["r", "ys"], body=scan)], {"s0": f32(2)}, ["r", "ys"], inits={"M": np.array(3, np.int64)}, opaque=True)
+case("loop_scan_outputs", [N("Loop", ["M", "", "s0"], ["r", "ys"], body=scan)], {"s0": f32(2)}, ["r", "ys"], inits={"M": np.array(3, np.int64)})
+# round 38: convolutions and pools (im2col), Einsum (products), Asin/Acos; Det has no mapping: an opaque node
+case("conv_group", [N("Conv", ["x", "w", "b"], ["y"], group=2, strides=[2, 1], auto_pad="SAME_UPPER")], {"x": f32(2, 4, 7, 6)}, ["y"], inits={"w": f32(6, 2, 3, 2), "b": f32(6)})
+case("conv1d", [N("Conv", ["x", "w"], ["y"], strides=[2], dilations=[2], pads=[2, 1])], {"x": f32(1, 3, 9)}, ["y"], inits={"w": f32(4, 3, 3)})
+case("maxpool", [N("MaxPool", ["x"], ["y"], kernel_shape=[3, 2], strides=[2, 2], pads=[1, 0, 1, 1])], {"x": f32(1, 2, 6, 5)}, ["y"])
+case("averagepool", [N("AveragePool", ["x"], ["y"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]), N("AveragePool", ["x"], ["z"], kernel_shape=[2, 3], strides=[2, 1], pads=[0, 1, 0, 1], count_include_pad=1)],
+     {"x": f32(1, 3, 5, 6)}, ["y", "z"])
+case("global_pools", [N("GlobalAveragePool", ["x"], ["y"]), N("GlobalMaxPool", ["x"], ["z"])], {"x": f32(2, 3, 4, 5)}, ["y", "z"])
+case("einsum_more", [N("Einsum", ["a", "b"], ["c"], equation="bij,bjk->bik"), N("Einsum", ["a", "a"], ["d"], equation="bij,bkj"), N("Einsum", ["a"], ["e"], equation="bij->jb"),
+                     N("Einsum", ["a", "b"], ["f"], equation="...ij,...jk->...ik")], {"a": f32(2, 3, 4), "b": f32(2, 4, 5)}, ["c", "d", "e", "f"], opset=21)
+case("asin_acos", [N("Asin", ["a"], ["c"]), N("Acos", ["a"], ["d"])], {"a": f32(2, 5, lo=-0.99, hi=0.99)}, ["c", "d"])
+case("opaque_det", [N("Det", ["a"], ["c"])], {"a": f32(2, 3, 3)}, ["c"], opaque=True)
 json.dump(cases, open(os.path.join(out, "index.json"), "w"))
 print(len(cases), "cases")

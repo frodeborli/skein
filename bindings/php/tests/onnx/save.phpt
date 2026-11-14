@@ -39,7 +39,7 @@ echo S($m2->compute(['s' => T(DType::Float32, [], [1.0])])[0]), ' ', S($g2->with
 
 // an imported model is Expressions: it can be saved again, composites as the operators they were
 $models = __DIR__ . '/models/ops/';
-foreach (['gqa_decode', 'rotary_interleaved', 'simplified_layernorm', 'net', 'opaque_conv'] as $name) {
+foreach (['gqa_decode', 'rotary_interleaved', 'simplified_layernorm', 'net', 'conv', 'opaque_det'] as $name) {
     $imp = Skein\onnx\load($models . $name . '.onnx');
     Skein\onnx\save($imp, $file);
     $again = Skein\onnx\load($file);
@@ -78,7 +78,8 @@ gqa_decode: saved and loaded again, same results
 rotary_interleaved: saved and loaded again, same results
 simplified_layernorm: saved and loaded again, same results
 net: saved and loaded again, same results
-opaque_conv: saved and loaded again, outputs y (an opaque node: no backend runs it)
+conv: saved and loaded again, same results
+opaque_det: saved and loaded again, outputs c (an opaque node: no backend runs it)
 RuntimeException: save(): cannot be written as ONNX: integer prod (an overflow must wrap, ONNX Runtime saturates)
 ValueError: save(): the output name '_r' starts with an underscore, which is reserved
 ValueError: save(): the output 'x' has the name of an input; a model cannot have both

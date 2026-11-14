@@ -1008,7 +1008,24 @@ struct Importer {
 			auto saved = vals;
 			std::vector<Ref> o = subgraph(attr(n.attrs, "body"), formal, "Loop's body");
 			vals = saved;
-			if (o.size() != 1 + nv) raise(SK_E_BACKEND, "Loop with scan outputs (its results grow with the iterations)");
+			if (o.size() < 1 + nv) raise(SK_E_BACKEND, "Loop: its body gives %zu values for %zu carried", o.size(), nv);
+			if (o.size() > 1 + nv) {   /* scan outputs: a scan of the constant trip count, when the condition cannot stop it early (passed through, true) */
+				bool cond_true = in.size() < 2 || in[1].none() || (is_tensor(T(in, 1)) && tensor_scalar(T(in, 1)).i != 0);
+				if (mt < 0 || !cond_true || o[0].p != params[1].p)
+					raise(SK_E_BACKEND, "Loop with scan outputs whose trip count is not a constant or whose condition may stop it early (its results would grow with the iterations)");
+				std::vector<Ref> body{ b.add(params[0], 1), params[1] };
+				for (size_t k = 1; k < o.size(); k++) body.push_back(o[k]);
+				std::vector<sk_expr *> bp, pp, ip;
+				for (const Ref &r : body) bp.push_back(r.p);
+				for (size_t k = 0; k < params.size(); k++) { pp.push_back(params[k].p); ip.push_back(init[k].p); }
+				res.assign(bp.size(), nullptr);
+				if (sk_scan(b.ctx, bp.data(), bp.size(), pp.data(), pp.size(), nullptr, 0, ip.data(), nullptr, mt, 0, res.data()) != SK_OK) raise_last();
+				sk_expr_release(res[0]); sk_expr_release(res[1]);   /* (the counter and the condition) */
+				res.erase(res.begin(), res.begin() + 2);
+				out.clear();
+				for (sk_expr *e : res) out.push_back(Val(Ref(e)));
+				return true;
+			}
 			std::vector<Ref> next{ b.add(params[0], 1), pred_of(o[0]) };
 			for (size_t k = 0; k < nv; k++) next.push_back(o[1 + k]);
 			Ref pr = m && mt < 0 ? b.where(params[1], b.less(params[0], b.cast(b.reshape(m, {}), SK_INT64)), params[1]) : params[1];
@@ -1285,7 +1302,7 @@ struct Importer {
 			Ref x = T(in, 0), y = T(in, 1);
 			return one(b.bin(as(a, "direction", "LEFT") == "LEFT" ? "bitwise_left_shift" : "bitwise_right_shift", x, y));
 		}
-		return elementwise(op, in, a, out) || more(n, in, out, os);
+		return elementwise(op, in, a, out) || more(n, in, out, os) || vision(n, in, out);
 	}
 
 	/* ---- the operators that used to be opaque nodes: compositions of primitives and named operations ---- */
@@ -1302,6 +1319,18 @@ struct Importer {
 		Ref up = b.add(f, 1.0);
 		Ref even = b.add(f, b.bin("remainder", f, 2.0));   /* f, or f + 1 when f is odd */
 		return b.where(b.less(0.5, d), up, b.where(b.less(d, 0.5), f, even));
+	}
+
+	/* atan: three halvings (atan x = 2 atan(x / (1 + sqrt(1 + x^2))): |t| <= tan(pi / 16)), then its series to t^23 (error below 1e-19 there); infinities:
+	 * +-pi/2 (t = 0 after the first halving of an infinity would be NaN: inf / inf, so they are selected) */
+	Ref atan_(const Ref &x)
+	{
+		Ref t = x;
+		for (int k = 0; k < 3; k++) t = b.div(t, b.add(b.un("sqrt", b.add(b.mul(t, t), 1.0)), 1.0));
+		Ref u = b.mul(t, t), p = b.full({}, 1.0 / 23, dtype(x));
+		for (int j = 10; j >= 0; j--) p = b.add(b.mul(p, u), (j % 2 ? -1.0 : 1.0) / (2 * j + 1));
+		Ref r = b.mul(b.mul(t, p), 8.0);
+		return b.where(b.equal(x, INFINITY), 1.5707963267948966, b.where(b.equal(x, -INFINITY), -1.5707963267948966, r));
 	}
 
 	bool elementwise(const std::string &op, const std::vector<Val> &in, const Attrs &a, std::vector<Val> &out)
@@ -1333,6 +1362,11 @@ struct Importer {
 		if (op == "Asinh") { Ref x = T(in, 0); return one(b.un("log", b.add(x, b.un("sqrt", b.add(b.mul(x, x), 1.0))))); }
 		if (op == "Acosh") { Ref x = T(in, 0); return one(b.un("log", b.add(x, b.un("sqrt", b.sub(b.mul(x, x), 1.0))))); }
 		if (op == "Atanh") { Ref x = T(in, 0); return one(b.mul(b.un("log", b.div(b.add(x, 1.0), b.sub(1.0, x))), 0.5)); }
+		if (op == "Atan") return one(atan_(T(in, 0)));
+		if (op == "Asin" || op == "Acos") {   /* asin x = atan(x / sqrt(1 - x^2)) (|x| = 1: +-inf, atan +-pi/2); acos = pi/2 - asin */
+			Ref x = T(in, 0), as = atan_(b.div(x, b.un("sqrt", b.sub(1.0, b.mul(x, x)))));
+			return one(op == "Asin" ? as : b.sub(1.5707963267948966, as));
+		}
 		if (op == "IsInf") {
 			Ref x = T(in, 0);
 			Ref p = b.equal(x, INFINITY), m = b.equal(x, -INFINITY);
@@ -1419,6 +1453,221 @@ struct Importer {
 		Ref w = b.mul(z ? b.sub(q, b.take(z, gidx, 1)) : b.sub(q, (double)(1 << (bits - 1))), b.take(sc, gidx, 1));
 		if (kp != K) w = b.slice(w, { Range(), Range{ Bound(0), Bound(K), 1 } });
 		return w;
+	}
+
+	std::vector<int64_t> static_dims(const Ref &x, const char *what)
+	{
+		std::vector<int64_t> r;
+		for (const Item &i : b.dims(x)) { if (!i.is_int) raise(SK_E_UNSUPPORTED, "%s of a dimension of unknown size", what); r.push_back(i.v); }
+		return r;
+	}
+	/* the windows of x [N, C, D1 .. Dn] (padded with padv): [N, C, K, O1 .. On], K the kernel's offsets (row-major), O (osz) the output's sizes: one
+	 * strided slice per offset (im2col) */
+	Ref windows(Ref x, const std::vector<int64_t> &k, const std::vector<int64_t> &st, const std::vector<int64_t> &dil, const std::vector<int64_t> &pads, double padv,
+		std::vector<int64_t> &osz, const char *what)
+	{
+		std::vector<int64_t> d = static_dims(x, what);
+		const size_t n = k.size();
+		if (d.size() != n + 2) raise(SK_E_VALUE, "%s: an input of %zu dimensions for a kernel of %zu", what, d.size(), n);
+		bool any = false;
+		for (int64_t p : pads) any = any || p;
+		if (any) {
+			std::vector<int64_t> w(2 * (n + 2), 0);
+			for (size_t a = 0; a < n; a++) { w[2 * (a + 2)] = pads[a]; w[2 * (a + 2) + 1] = pads[a + n]; }
+			x = b.pad(x, w, padv);
+		}
+		osz.assign(n, 0);
+		for (size_t a = 0; a < n; a++) {
+			osz[a] = (d[a + 2] + pads[a] + pads[a + n] - dil[a] * (k[a] - 1) - 1) / st[a] + 1;
+			if (osz[a] < 1) raise(SK_E_VALUE, "%s: the kernel is larger than the padded input", what);
+		}
+		int64_t K = 1;
+		for (int64_t v : k) K *= v;
+		Items one{ Item(d[0]), Item(d[1]), Item(1) };
+		for (int64_t o : osz) one.push_back(Item(o));
+		std::vector<Ref> parts;
+		for (int64_t q = 0; q < K; q++) {
+			std::vector<Range> rg(n + 2);
+			for (size_t a = n, r = (size_t)q; a-- > 0; r /= (size_t)k[a]) {
+				int64_t s0 = (int64_t)(r % (size_t)k[a]) * dil[a];
+				rg[a + 2].start = Bound(s0);
+				rg[a + 2].stop = Bound(s0 + st[a] * (osz[a] - 1) + 1);
+				rg[a + 2].step = st[a];
+			}
+			parts.push_back(b.reshape(b.slice(x, rg), one));
+		}
+		return parts.size() == 1 ? parts[0] : b.concat(parts, 2);
+	}
+	/* the pads of a convolution or pool (attribute pads, or auto_pad), its strides and dilations */
+	void conv_geometry(const Attrs &a, const std::vector<int64_t> &d, const std::vector<int64_t> &k, std::vector<int64_t> &st, std::vector<int64_t> &dil, std::vector<int64_t> &pads, const char *what)
+	{
+		const size_t n = k.size();
+		const std::vector<int64_t> *s_ = aints(a, "strides"), *d_ = aints(a, "dilations"), *p_ = aints(a, "pads");
+		st = s_ ? *s_ : std::vector<int64_t>(n, 1);
+		dil = d_ ? *d_ : std::vector<int64_t>(n, 1);
+		pads = p_ ? *p_ : std::vector<int64_t>(2 * n, 0);
+		if (st.size() != n || dil.size() != n || pads.size() != 2 * n) raise(SK_E_VALUE, "%s: strides, dilations or pads of another rank than the kernel's", what);
+		std::string ap = as(a, "auto_pad", "NOTSET");
+		if (ap == "VALID") pads.assign(2 * n, 0);
+		else if (ap == "SAME_UPPER" || ap == "SAME_LOWER") {
+			for (size_t q = 0; q < n; q++) {
+				int64_t D = d[q + 2], o = (D + st[q] - 1) / st[q], tot = std::max<int64_t>(0, (o - 1) * st[q] + (k[q] - 1) * dil[q] + 1 - D);
+				pads[q] = ap == "SAME_UPPER" ? tot / 2 : tot - tot / 2;
+				pads[q + n] = tot - pads[q];
+			}
+		} else if (ap != "NOTSET") raise(SK_E_VALUE, "%s: auto_pad %s", what, ap.c_str());
+		if (ai(a, "ceil_mode", 0)) raise(SK_E_UNSUPPORTED, "%s with ceil_mode", what);
+	}
+
+	/* numpy's einsum of one or two operands (more: pairwise, left to right): letters of both kept in the result are a batch, of both and not kept are
+	 * summed by the product, of one only and not kept are summed first; "..." stands for the leading dimensions (aligned from the right). A letter
+	 * twice in one operand (a diagonal) is refused */
+	Ref einsum(std::vector<Ref> xs, std::string eq)
+	{
+		eq.erase(std::remove(eq.begin(), eq.end(), ' '), eq.end());
+		size_t arrow = eq.find("->");
+		std::string lhs = arrow == std::string::npos ? eq : eq.substr(0, arrow);
+		std::vector<std::string> subs;
+		for (size_t p = 0, q; ; p = q + 1) { q = lhs.find(',', p); subs.push_back(lhs.substr(p, q == std::string::npos ? q : q - p)); if (q == std::string::npos) break; }
+		if (subs.size() != xs.size()) raise(SK_E_VALUE, "Einsum: %zu operands for an equation of %zu", xs.size(), subs.size());
+		/* "...": the leading dimensions as capital letters (from the right: the shorter operand's are the last of them) */
+		int ell = 0;
+		for (size_t i = 0; i < xs.size(); i++) if (subs[i].find("...") != std::string::npos) ell = std::max(ell, ndim(xs[i]) - (int)subs[i].size() + 3);
+		auto expand = [&](const std::string &sub, int nd) {
+			size_t e = sub.find("...");
+			if (e == std::string::npos) return sub;
+			int k = nd - (int)sub.size() + 3;
+			std::string caps;
+			for (int c = ell - k; c < ell; c++) caps += (char)('A' + c);
+			return sub.substr(0, e) + caps + sub.substr(e + 3);
+		};
+		for (size_t i = 0; i < xs.size(); i++) { subs[i] = expand(subs[i], ndim(xs[i])); if ((int)subs[i].size() != ndim(xs[i])) raise(SK_E_VALUE, "Einsum: '%s' for an operand of %d dimensions", subs[i].c_str(), ndim(xs[i])); }
+		std::string out;
+		if (arrow != std::string::npos) out = expand(eq.substr(arrow + 2), ell + (int)eq.substr(arrow + 2).size() - 3);
+		else {   /* implicit: the letters that occur once, in order (the ellipsis first) */
+			std::string all;
+			for (auto &s_ : subs) all += s_;
+			for (int c = 0; c < ell; c++) out += (char)('A' + c);
+			for (char c = 'a'; c <= 'z'; c++) if (std::count(all.begin(), all.end(), c) == 1) out += c;
+		}
+		for (auto &s_ : subs) for (char c : s_) if (std::count(s_.begin(), s_.end(), c) > 1) raise(SK_E_UNSUPPORTED, "Einsum with a letter twice in one operand (a diagonal)");
+		/* one operand: what is not kept summed, then the result's order */
+		auto reduce_to = [&](Ref x, std::string sub, const std::string &keep) {
+			std::vector<int64_t> ax;
+			std::string rest;
+			for (size_t q = 0; q < sub.size(); q++) { if (keep.find(sub[q]) == std::string::npos) ax.push_back((int64_t)q); else rest += sub[q]; }
+			if (!ax.empty()) x = b.sum(x, ax, false);
+			return std::make_pair(x, rest);
+		};
+		while (xs.size() > 1) {
+			std::string later = out;
+			for (size_t i = 2; i < subs.size(); i++) later += subs[i];
+			/* letters of x0 or x1 that only it has and nothing later needs: summed now */
+			auto [x0, s0] = reduce_to(xs[0], subs[0], later + subs[1]);
+			auto [x1, s1] = reduce_to(xs[1], subs[1], later + s0);
+			std::string batch, con, a_only, b_only;
+			for (char c : s0) { if (s1.find(c) != std::string::npos) (later.find(c) != std::string::npos ? batch : con) += c; else a_only += c; }
+			for (char c : s1) if (s0.find(c) == std::string::npos) b_only += c;
+			auto perm = [&](const std::string &from, const std::string &to) { std::vector<int64_t> p; for (char c : to) p.push_back((int64_t)from.find(c)); return p; };
+			std::vector<int64_t> d0 = static_dims(x0, "Einsum"), d1 = static_dims(x1, "Einsum");
+			auto size = [&](const std::string &letters, const std::string &from, const std::vector<int64_t> &d) { int64_t z = 1; for (char c : letters) z *= d[from.find(c)]; return z; };
+			Ref a2 = b.permute_dims(x0, perm(s0, batch + a_only + con)), b2 = b.permute_dims(x1, perm(s1, batch + con + b_only));
+			Items ba, bb;
+			for (char c : batch) { ba.push_back(Item(d0[s0.find(c)])); bb.push_back(Item(d1[s1.find(c)])); }
+			Items sa = ba, sb = bb;
+			sa.push_back(Item(size(a_only, s0, d0))); sa.push_back(Item(size(con, s0, d0)));
+			sb.push_back(Item(size(con, s1, d1))); sb.push_back(Item(size(b_only, s1, d1)));
+			Ref y = b.matmul(b.reshape(a2, sa), b.reshape(b2, sb));   /* [batch (broadcast), M, N] */
+			Items sy;
+			for (char c : batch) sy.push_back(Item(std::max(d0[s0.find(c)], d1[s1.find(c)])));
+			for (char c : a_only) sy.push_back(Item(d0[s0.find(c)]));
+			for (char c : b_only) sy.push_back(Item(d1[s1.find(c)]));
+			xs.erase(xs.begin(), xs.begin() + 2);
+			subs.erase(subs.begin(), subs.begin() + 2);
+			xs.insert(xs.begin(), b.reshape(y, sy));
+			subs.insert(subs.begin(), batch + a_only + b_only);
+		}
+		auto [x, s_] = reduce_to(xs[0], subs[0], out);
+		for (char c : out) if (s_.find(c) == std::string::npos) raise(SK_E_VALUE, "Einsum: the result's letter '%c' is in no operand", c);
+		std::vector<int64_t> p;
+		for (char c : out) p.push_back((int64_t)s_.find(c));
+		bool id = true;
+		for (size_t q = 0; q < p.size(); q++) id = id && p[q] == (int64_t)q;
+		return id ? x : b.permute_dims(x, p);
+	}
+
+	bool vision(const NodeD &n, const std::vector<Val> &in, std::vector<Val> &out)
+	{
+		const std::string &op = n.op;
+		const Attrs &a = n.attrs;
+		auto one = [&](const Ref &r) { out = { Val(r) }; return true; };
+		if (op == "Einsum") {
+			std::vector<Ref> xs;
+			for (size_t i = 0; i < in.size(); i++) xs.push_back(T(in, i));
+			return one(einsum(xs, as(a, "equation", "")));
+		}
+		if (op == "Conv") {   /* x [N, C, D..], w [M, C / group, k..], bias [M]: per group the windows [N, C / group * K, P] times w [M / group, C / group * K] */
+			Ref x = T(in, 0), w = T(in, 1);
+			std::vector<int64_t> dx = static_dims(x, "Conv"), dw = static_dims(w, "Conv"), k(dw.begin() + 2, dw.end()), st, dil, pads, osz;
+			const std::vector<int64_t> *ks = aints(a, "kernel_shape");
+			if (ks && *ks != k) raise(SK_E_VALUE, "Conv: kernel_shape is not the weight's");
+			int64_t g = ai(a, "group", 1), N = dx[0], C = dx[1], M = dw[0], Cg = dw[1], K = 1, P = 1;
+			if (g < 1 || C != Cg * g || M % g) raise(SK_E_VALUE, "Conv: %" PRId64 " channels, %" PRId64 " per group of %" PRId64, C, Cg, g);
+			conv_geometry(a, dx, k, st, dil, pads, "Conv");
+			for (int64_t v : k) K *= v;
+			Ref cols = windows(x, k, st, dil, pads, 0.0, osz, "Conv");
+			for (int64_t o : osz) P *= o;
+			cols = b.reshape(cols, { Item(N), Item(C * K), Item(P) });
+			Ref w2 = b.reshape(w, { Item(M), Item(Cg * K) });
+			std::vector<Ref> ys;
+			for (int64_t q = 0; q < g; q++) {
+				Ref cq = g == 1 ? cols : b.slice(cols, { Range(), Range{ Bound(q * Cg * K), Bound((q + 1) * Cg * K) } });
+				Ref wq = g == 1 ? w2 : b.slice(w2, { Range{ Bound(q * (M / g)), Bound((q + 1) * (M / g)) } });
+				ys.push_back(b.matmul(wq, cq));
+			}
+			Items sy{ Item(N), Item(M) };
+			for (int64_t o : osz) sy.push_back(Item(o));
+			Ref y = b.reshape(ys.size() == 1 ? ys[0] : b.concat(ys, 1), sy);
+			if (has(in, 2)) {
+				Items sb{ Item(1), Item(M) };
+				for (size_t q = 0; q < osz.size(); q++) sb.push_back(Item(1));
+				y = b.add(y, b.reshape(T(in, 2), sb));
+			}
+			return one(y);
+		}
+		if (op == "MaxPool" || op == "AveragePool" || op == "LpPool") {
+			if (op == "LpPool") return false;
+			if (n.outputs.size() > 1 && !n.outputs[1].empty()) raise(SK_E_UNSUPPORTED, "MaxPool's indices");
+			Ref x = T(in, 0);
+			std::vector<int64_t> dx = static_dims(x, op.c_str()), st, dil, pads, osz;
+			const std::vector<int64_t> *ks = aints(a, "kernel_shape");
+			if (!ks) raise(SK_E_VALUE, "%s without kernel_shape", op.c_str());
+			conv_geometry(a, dx, *ks, st, dil, pads, op.c_str());
+			bool mx = op == "MaxPool";
+			Ref win = windows(x, *ks, st, dil, pads, mx ? -INFINITY : 0.0, osz, op.c_str());
+			std::vector<int64_t> kax{ 2 };
+			if (mx) return one(b.reduce("max", win, &kax, false));
+			Ref s_ = b.sum(win, { 2 }, false);
+			bool padded = false;
+			for (int64_t p : pads) padded = padded || p;
+			if (!padded || ai(a, "count_include_pad", 0)) { int64_t K = 1; for (int64_t v : *ks) K *= v; return one(b.div(s_, (double)K)); }
+			/* the elements of each window that are not padding: the same windows of ones */
+			Items ones{ Item(1), Item(1) };
+			for (size_t q = 2; q < dx.size(); q++) ones.push_back(Item(dx[q]));
+			Ref cnt = b.sum(windows(b.full(ones, 1.0, dtype(x)), *ks, st, dil, pads, 0.0, osz, op.c_str()), { 2 }, false);
+			return one(b.div(s_, cnt));
+		}
+		if (op == "GlobalAveragePool" || op == "GlobalMaxPool") {
+			Ref x = T(in, 0);
+			std::vector<int64_t> ax;
+			for (int q = 2; q < ndim(x); q++) ax.push_back(q);
+			if (op == "GlobalMaxPool") return one(b.reduce("max", x, &ax, true));
+			std::vector<int64_t> d = static_dims(x, op.c_str());
+			int64_t cnt = 1;
+			for (size_t q = 2; q < d.size(); q++) cnt *= d[q];
+			return one(b.div(b.sum(x, ax, true), (double)cnt));
+		}
+		return false;
 	}
 
 	bool more(const NodeD &n, const std::vector<Val> &in, std::vector<Val> &out, int64_t os)

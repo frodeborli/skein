@@ -46,7 +46,13 @@ foreach ($devices as $dev) {
             if (!$cpu) $gg->config(['matmul_precision' => 'high']);
             $got = array_map($flat, $gg->compute($in));
         } catch (Throwable $e) { $fail[] = "$name: " . substr($e->getMessage(), 0, 160); continue; }
-        foreach ($got as $k => $o) if (($err = $cmp($ref[$k], $o, $cpu ? 1e-4 : 2e-3, $cpu ? 2e-5 : 1e-3)) !== null) $fail[] = "$name.$k: $err";
+        /* (a GPU's Float32 products at precision 'high': about 2^-10 of the sum of |terms|, which the largest result bounds from below: the absolute
+         * tolerance scales with it; a convolution sums many terms) */
+        foreach ($got as $k => $o) {
+            $m = 1.0;
+            foreach ($ref[$k][1] as $e) if (is_finite((float)$e)) $m = max($m, abs((float)$e));
+            if (($err = $cmp($ref[$k], $o, $cpu ? 1e-4 : 2e-3, $cpu ? 2e-5 : 1e-3 * $m)) !== null) $fail[] = "$name.$k: $err";
+        }
     }
     echo $cpu ? "$dev: " . count($graphs) . " models, " . (count($fail) ? implode("\n", $fail) : 'all agree') . "\n" : (count($fail) ? "$dev: " . implode("\n", $fail) . "\n" : '');
 }
@@ -60,5 +66,5 @@ foreach ($devices as $dev) {
 }
 echo "done\n";
 --EXPECT--
-ggml-cpu:0: 142 models, all agree
+ggml-cpu:0: 153 models, all agree
 done
