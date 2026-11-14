@@ -138,3 +138,58 @@ function transformer_block(Tensor|Expression $x, array $p, int $heads, bool $cau
     if ($rng) $m = dropout($m, $pDrop, $rng);
     return $x + $m;
 }
+
+/* ---- losses (torch.nn.functional's, reduction 'mean', 'sum' or 'none'): compositions, so every backend runs them and grad() differentiates them ---- */
+
+/** the reduction of per-element losses */
+function reduce_loss(Tensor|Expression $l, string $reduction): Tensor|Expression
+{
+    return match ($reduction) {
+        'mean' => \Skein\mean($l),
+        'sum' => \Skein\sum($l),
+        'none' => $l,
+        default => throw new \ValueError("reduction must be 'mean', 'sum' or 'none', not '$reduction'"),
+    };
+}
+
+/** (x - y)^2: F.mse_loss */
+function mse_loss(Tensor|Expression $x, Tensor|Expression $y, string $reduction = 'mean'): Tensor|Expression
+{
+    $d = $x - $y;
+    return reduce_loss($d * $d, $reduction);
+}
+
+/** |x - y|: F.l1_loss */
+function l1_loss(Tensor|Expression $x, Tensor|Expression $y, string $reduction = 'mean'): Tensor|Expression
+{
+    return reduce_loss(\Skein\abs($x - $y), $reduction);
+}
+
+/** 0.5 d^2 where |d| < delta, delta (|d| - 0.5 delta) beyond: F.huber_loss (smooth_l1_loss is huber_loss / delta) */
+function huber_loss(Tensor|Expression $x, Tensor|Expression $y, string $reduction = 'mean', float $delta = 1.0): Tensor|Expression
+{
+    $d = \Skein\abs($x - $y);
+    $q = \Skein\minimum($d, $delta);   /* (the quadratic part; the rest is linear: 0.5 q^2 + delta (d - q)) */
+    return reduce_loss($q * $q * 0.5 + ($d - $q) * $delta, $reduction);
+}
+
+/** -(y log sigmoid(x) + (1 - y) log(1 - sigmoid(x))), as max(x, 0) - x y + log(1 + exp(-|x|)) (stable for large |x|): F.binary_cross_entropy_with_logits */
+function binary_cross_entropy_with_logits(Tensor|Expression $x, Tensor|Expression $y, string $reduction = 'mean'): Tensor|Expression
+{
+    return reduce_loss(\Skein\maximum($x, 0.0) - $x * $y + \Skein\log1p(\Skein\exp(-\Skein\abs($x))), $reduction);
+}
+
+/** -logp[i, target_i] of log-probabilities [N, C] and Int64 targets [N]: F.nll_loss (no weights, no ignore_index) */
+function nll_loss(Tensor|Expression $logp, Tensor|Expression $target, string $reduction = 'mean'): Tensor|Expression
+{
+    $picked = \Skein\take_along_axis($logp, \Skein\reshape($target, [$target->shape->toArray()[0], 1]), 1);
+    return reduce_loss(-\Skein\reshape($picked, [$target->shape->toArray()[0]]), $reduction);
+}
+
+/** sum q (log q - log p) of log-probabilities $logp (the input) and probabilities $q (the target): F.kl_div(logp, q); 'batchmean' divides the
+ * sum by the first dimension (what torch recommends); q = 0 contributes 0 */
+function kl_div(Tensor|Expression $logp, Tensor|Expression $q, string $reduction = 'batchmean'): Tensor|Expression
+{
+    $l = \Skein\where(\Skein\less(0.0, $q), $q * (\Skein\log(\Skein\maximum($q, 1e-38)) - $logp), 0.0);
+    return $reduction === 'batchmean' ? \Skein\sum($l) / (float)$logp->shape->toArray()[0] : reduce_loss($l, $reduction);
+}

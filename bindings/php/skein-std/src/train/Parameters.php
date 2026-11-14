@@ -20,16 +20,26 @@ class Parameters extends Weights
     public array $values = [];
 
     /**
+     * Mixed precision: the dtype the parameters are kept and updated in (the master weights, usually Float32) when the model computes in a
+     * narrower one (models\load($dir, DType::BFloat16, weights: $params)): the Inputs and values are in this dtype and the model reads them cast.
+     * null: the model's dtype.
+     */
+    public ?DType $master = null;
+
+    /**
      * The parameters $names as one stacked parameter [count, ...] (a scan over the layers: CausalLM::$scanLayers): an Input named as the first with "layers.*."
      * for its layer, its value the stacked copy; the layers' own parameters are not made.
      */
     public function stacked(array $names, DType $dtype): Tensor|Expression
     {
         $name = preg_replace('/\.layers\.\d+\./', '.layers.*.', $names[0], 1);
-        if (isset($this->inputs[$name])) return $this->inputs[$name];
-        foreach ($names as $n) if (isset($this->inputs[$n])) throw new \LogicException("The parameter '$n' is used alone and stacked");
-        $this->values[$name] = \Skein\contiguous(parent::stacked($names, $dtype))->compute();
-        return $this->inputs[$name] = new Input($name, $dtype, $this->values[$name]->shape->toArray());
+        $keep = $this->master ?? $dtype;
+        if (!isset($this->inputs[$name])) {
+            foreach ($names as $n) if (isset($this->inputs[$n])) throw new \LogicException("The parameter '$n' is used alone and stacked");
+            $this->values[$name] = \Skein\contiguous(parent::stacked($names, $keep))->compute();
+            $this->inputs[$name] = new Input($name, $keep, $this->values[$name]->shape->toArray());
+        }
+        return $keep === $dtype ? $this->inputs[$name] : \Skein\cast($this->inputs[$name], $dtype);
     }
 
     public function converted(string $name, DType $dtype): Tensor|Expression
@@ -37,11 +47,13 @@ class Parameters extends Weights
         if ($this->quantFormat($name) !== null || $this->layout($name) !== null) {   // (frozen: block-quantised and quantised layouts are not trained)
             return parent::converted($name, $dtype);
         }
+        $keep = $this->master ?? $dtype;
         if (isset($this->inputs[$name])) {
-            if ($this->inputs[$name]->dtype !== $dtype) throw new \LogicException("The parameter '$name' is used as {$this->inputs[$name]->dtype->name} and as {$dtype->name}");
-            return $this->inputs[$name];
+            if ($this->inputs[$name]->dtype !== $keep) throw new \LogicException("The parameter '$name' is used as {$this->inputs[$name]->dtype->name} and as {$keep->name}");
+        } else {
+            $this->values[$name] = \Skein\contiguous(\Skein\cast($this->get($name), $keep))->compute();
+            $this->inputs[$name] = new Input($name, $keep, $this->shape($name));
         }
-        $this->values[$name] = \Skein\contiguous(\Skein\cast($this->get($name), $dtype))->compute();
-        return $this->inputs[$name] = new Input($name, $dtype, $this->shape($name));
+        return $keep === $dtype ? $this->inputs[$name] : \Skein\cast($this->inputs[$name], $dtype);
     }
 }

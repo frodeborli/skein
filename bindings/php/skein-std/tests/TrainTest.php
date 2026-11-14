@@ -1,7 +1,7 @@
 <?php
 use Buffers\DType;
 use Skein\{Graph, Input};
-use Skein\train\{AdamW, Parameters};
+use Skein\train\{AdamW, Parameters, SGD};
 use function Skein\{cross_entropy, grad, softmax};
 use function Skein\models\load;
 
@@ -120,4 +120,60 @@ t('models: Llama 3 rotary scaling from config.json (rope_scaling llama3): the di
     close([$f[0], $f[31]], [1.0, 32.0], 1e-6, 'short wavelengths kept, long ones divided by 32');
     $inv = 1 / 500000 ** (32 / 64); $wl = 2 * M_PI / $inv; $sm = (8192 / $wl - 1) / 3;   /* (a wavelength between 2048 and 8192) */
     close([$f[16]], [$inv / ((1 - $sm) * $inv / 32 + $sm * $inv)], 1e-5, 'blended');
+});
+
+/** llama-tiny's training losses over $steps steps with $opt, the model computing in $dtype (master weights Float32 when narrower) */
+function tiny_train(Skein\train\Optimizer $opt, int $steps, DType $dtype = DType::Float32, string $backend = 'reference', array $options = [], ?array &$values = null): array
+{
+    $dir = __DIR__ . '/data/llama-tiny';
+    $P = new Parameters($dir);
+    if ($dtype !== DType::Float32) $P->master = DType::Float32;
+    $m = load($dir, $dtype, weights: $P);
+    $tok = [5, 17, 3, 42, 8, 99, 1, 23, 5, 17, 3, 42, 8, 99, 1, 23];
+    $loss = cross_entropy(Skein\slice($m->forward(16)->outputs['logits'], [[0, 15]]), new Input('targets', DType::Int64, [15]));
+    $g = $opt->graph($loss, $P->inputs)->withBackend($backend, $options);
+    $values = $P->values; $st = $opt->state($values);
+    $data = ['tokens' => I($tok), 'targets' => I(array_slice($tok, 1))];
+    $l = [];
+    for ($s = 1; $s <= $steps; $s++) $l[] = $opt->step($g, $values, $st, $s, $data);
+    return $l;
+}
+
+t('train: mixed precision: Float32 master weights (Parameters::$master) with the model in BFloat16, and in Float16 with dynamic loss scaling: a step whose gradients overflow changes nothing and halves the scale; both converge as Float32 does', function () {
+    $f32 = tiny_train(new AdamW(1e-2), 30);
+    $bf = tiny_train(new AdamW(1e-2), 30, DType::BFloat16, values: $vb);
+    check($vb['model.norm.weight']->dtype === DType::Float32, 'master weights in Float32');
+    check(end($bf) < 0.3 * $bf[0] && end($f32) < 0.3 * $f32[0], 'BFloat16 ' . round(end($bf), 3) . ', Float32 ' . round(end($f32), 3));
+    $opt = new AdamW(1e-2);
+    $opt->lossScaler = new Skein\train\LossScaler(2.0 ** 30, interval: 1000);   /* (far too large: the first steps overflow Float16) */
+    $l = tiny_train($opt, 3, DType::Float16, values: $v3);
+    tiny_train(new AdamW(1e-2), 0, DType::Float16, values: $v0);   /* (the initial values) */
+    check($opt->lossScaler->skipped === 3 && $opt->lossScaler->scale === 2.0 ** 27, 'skipped ' . $opt->lossScaler->skipped . ', scale ' . $opt->lossScaler->scale);
+    check(flat($v3['model.norm.weight']) === flat($v0['model.norm.weight']), 'skipped steps leave the parameters');
+    $opt = new AdamW(1e-2);
+    $opt->lossScaler = new Skein\train\LossScaler(2.0 ** 20, interval: 5);
+    $f16 = tiny_train($opt, 40, DType::Float16);
+    check(end($f16) < 0.3 * $f16[0] && $opt->lossScaler->skipped < 10, 'Float16 ' . json_encode(array_map(fn($x) => round($x, 3), $f16)) . ', skipped ' . $opt->lossScaler->skipped);
+});
+
+t('train: training_precision() picks by the measured speed and support of a target\'s products, never by its name: BFloat16 when fast, else Float16 with a loss scaler, else Float32 (an older GPU with slow Float16 and no BFloat16, simulated)', function () {
+    $pick = fn(array $s) => Skein\train\training_precision('reference', [], $s);
+    check($pick(['Float32' => 6000.0, 'Float16' => 95.0, 'BFloat16' => null])['dtype'] === DType::Float32, 'slow Float16, no BFloat16: Float32');
+    $p = $pick(['Float32' => 14000.0, 'Float16' => 60000.0, 'BFloat16' => null]);
+    check($p['dtype'] === DType::Float16 && $p['loss_scaler'] instanceof Skein\train\LossScaler, 'fast Float16, no BFloat16: Float16 with loss scaling');
+    $p = $pick(['Float32' => 30000.0, 'Float16' => 120000.0, 'BFloat16' => 118000.0]);
+    check($p['dtype'] === DType::BFloat16 && $p['loss_scaler'] === null, 'fast BFloat16: BFloat16, no loss scaling');
+    $m = Skein\train\product_speeds('reference');
+    check($m['Float32'] > 0 && array_keys($m) === ['Float32', 'Float16', 'BFloat16'], 'measured on the reference backend: ' . json_encode($m));
+});
+
+t('train: SGD (momentum, dampening, Nesterov) and Lion run on the ggml devices as on the reference backend (their scalar arithmetic was Float64, which ggml holds only where it is cast: they were refused)', function () {
+    if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml backend)\n"; return; }
+    foreach ([fn() => new SGD(0.3, momentum: 0.9, dampening: 0.1, weightDecay: 1e-4), fn() => new SGD(0.3, momentum: 0.9, nesterov: true), fn() => new Skein\train\Lion(1e-3, weightDecay: 0.1)] as $k => $make) {
+        $want = tiny_train($make(), 5);
+        foreach (Skein\backends()['ggml'] as $d) {
+            $got = tiny_train($make(), 5, backend: 'ggml', options: ['device' => $d]);
+            close($got, $want, 5e-3, "optimizer $k on $d");
+        }
+    }
 });

@@ -66,6 +66,12 @@ function diffops_build(string $op, array $I, array $a): array
         'one_hot' => [Skein\one_hot($I['i'], $a['n'], constant(DType::class . '::' . $a['dtype']))],
         'einsum' => [Skein\einsum($a['spec'], ...array_values(array_filter($I, fn($k) => $k[0] === 'x', ARRAY_FILTER_USE_KEY)))],
         'max_pool2d', 'avg_pool2d' => [("Skein\\nn\\$op")($I['x'], $a['kernel'], $a['stride'], $a['padding'])],
+        /* losses (round 40) */
+        'mse_loss', 'l1_loss' => [("Skein\\nn\\$op")($I['x'], $I['y'], $a['reduction'])],
+        'huber_loss' => [Skein\nn\huber_loss($I['x'], $I['y'], $a['reduction'], $a['delta'])],
+        'binary_cross_entropy_with_logits' => [Skein\nn\binary_cross_entropy_with_logits($I['x'], $I['y'], $a['reduction'])],
+        'nll_loss' => [Skein\nn\nll_loss(Skein\log_softmax($I['x'], 1), $I['i'], $a['reduction'])],
+        'kl_div' => [Skein\nn\kl_div(Skein\log_softmax($I['x'], 1), $I['y'] / Skein\sum($I['y'], 1, true), $a['reduction'])],
         /* linear algebra (cholesky of x x^T + n I, a triangle with n added to its diagonal: well conditioned) */
         'cholesky' => [Skein\linalg\cholesky(diffops_spd($I['x']), $a['upper'])],
         'triangular_solve' => [Skein\linalg\triangular_solve(diffops_diag_up($I['a']), $I['b'], $a['lower'], $a['left'], $a['transpose'], $a['unit'])],
@@ -292,6 +298,14 @@ function diffops_cases(): array
     }
     foreach (['max_pool2d', 'avg_pool2d'] as $op) foreach ([[[1, 2, 6, 6], 2, null, 0], [[2, 1, 7, 5], 3, 2, 1], [[1, 2, 5, 7], [2, 3], [1, 2], [1, 0]]] as [$s, $k, $st, $p])
         $add($op, ['x' => $in('Float32', $s, 'distinct')], ['kernel' => $k, 'stride' => $st, 'padding' => $p]);
+    /* round 40: the losses of torch.nn.functional */
+    foreach (['mean', 'sum', 'none'] as $r) {
+        foreach (['mse_loss', 'l1_loss'] as $op) $add($op, ['x' => $in('Float32', [4, 5]), 'y' => $in('Float32', [4, 5])], ['reduction' => $r]);
+        $add('huber_loss', ['x' => $in('Float32', [4, 5]), 'y' => $in('Float32', [4, 5])], ['reduction' => $r, 'delta' => 0.5]);
+        $add('binary_cross_entropy_with_logits', ['x' => ['dtype' => 'Float32', 'shape' => [2, 5], 'values' => [-30, -2, -0.5, 0, 0.75, 1.5, 3, 30, -1, 2]], 'y' => $in('Float32', [2, 5], 'bool')], ['reduction' => $r]);
+        $add('nll_loss', ['x' => $in('Float32', [6, 5]), 'i' => $in('Int64', [6], 'idx+:5')], ['reduction' => $r]);
+    }
+    foreach (['batchmean', 'sum', 'none'] as $r) $add('kl_div', ['x' => $in('Float32', [3, 6]), 'y' => $in('Float32', [3, 6], 'pos')], ['reduction' => $r]);
     /* round 39: prod with zeros (its gradient), einsum's diagonals and "..." */
     $add('prod', ['x' => ['dtype' => 'Float32', 'shape' => [4, 3], 'values' => [1.5, 0, 2, -1, 0.5, 3, 0, 0, 2, 1.25, -2, 0.5]]], ['axis' => 1, 'keepdims' => false], 'prod with zeros (none, one, two in a row)');
     $add('prod', ['x' => ['dtype' => 'Float32', 'shape' => [2, 3], 'values' => [0, 2, 3, 1, 0, 0]]], ['axis' => null, 'keepdims' => false], 'prod with zeros, all axes');

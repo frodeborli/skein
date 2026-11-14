@@ -27,8 +27,14 @@ abstract class Optimizer
     /** global-norm gradient clipping (null: none); the value is an input too ("<prefix>.max_norm") */
     public ?float $clipNorm = null;
 
+    /** dynamic loss scaling for Float16 training (null: none): graph() scales the loss and skips a step whose gradients overflow (LossScaler) */
+    public ?LossScaler $lossScaler = null;
+
     /** @var array<string, Input> */
     private array $hyperInputs = [];
+
+    /** @var array<string, Input> the state's Inputs of the last graph made ("<slot>.<name>") */
+    private array $stateInputs = [];
 
     /** the name the inputs have: "<prefix>.lr" */
     abstract protected function prefix(): string;
@@ -44,6 +50,16 @@ abstract class Optimizer
 
     /** @return array<string, float> the hyperparameters now */
     abstract protected function hyperparameters(): array;
+
+    /**
+     * @return array<string, float> values computed from the hyperparameters on the host, in double precision as PyTorch's Python floats are
+     * ("one_minus_beta1" ...): inputs like the hyperparameters. The update reads them with h() and only casts them, so no backend has to do
+     * Float64 arithmetic (ggml holds no Float64 values: it refused SGD's 1 - dampening)
+     */
+    protected function derived(): array
+    {
+        return [];
+    }
 
     /**
      * one parameter's update: ['p' => p', slot => slot' ...] from p, its gradient g, its state (slot => value) and the step t (Float32 0-d, from 1)
@@ -75,8 +91,9 @@ abstract class Optimizer
     {
         $f = fn(float $x) => Buffer::fromString(pack('e', $x))->view(DType::Float64, []);
         $in = [$this->prefix() . '.step' => Buffer::fromString(pack('g', (float)$t))->view(DType::Float32, []), $this->prefix() . '.accumulated' => $f((float)$accumulated)];
-        foreach ($this->hyperparameters() as $k => $v) $in[$this->prefix() . ".$k"] = $f($v);
+        foreach ($this->hyperparameters() + $this->derived() as $k => $v) $in[$this->prefix() . ".$k"] = $f($v);
         $in[$this->prefix() . '.max_norm'] = $f($this->clipNorm ?? INF);
+        if ($this->lossScaler) $in[$this->prefix() . '.loss_scale'] = $f($this->lossScaler->scale);
         return $in;
     }
 
@@ -100,7 +117,7 @@ abstract class Optimizer
         $out = [];
         foreach ($params as $name => $p) {
             $s = [];
-            foreach ($this->slots() as $k) if (($sh = $this->slotShape($k, $p->shape->toArray())) !== null) $s[$k] = new Input("$k.$name", $p->dtype, $sh);
+            foreach ($this->slots() as $k) if (($sh = $this->slotShape($k, $p->shape->toArray())) !== null) $s[$k] = $this->stateInputs["$k.$name"] = new Input("$k.$name", $p->dtype, $sh);
             $r = $this->update($p, $grads[$name], $s, $t);
             $out[$name] = $r['p'];
             foreach ($s as $k => $_) $out["$k.$name"] = $r[$k];
@@ -115,7 +132,23 @@ abstract class Optimizer
      */
     public function graph(Expression $loss, array $params): Graph
     {
-        return $this->underContext(new Graph(['loss' => $loss] + $this->updates($params, grad($loss, $params))));
+        if (!$this->lossScaler) return $this->underContext(new Graph(['loss' => $loss] + $this->updates($params, grad($loss, $params))));
+        /* loss scaling: the gradients of loss * scale (in Float32), divided by the scale; a step with a gradient that is not finite keeps every
+         * parameter and state as it was, and says so in "finite" */
+        $scale = cast($this->h('loss_scale'), DType::Float32);
+        $grads = grad(cast($loss, DType::Float32) * $scale, $params);
+        $finite = null;
+        foreach ($grads as $n => $g) {
+            $grads[$n] = cast(cast($g, DType::Float32) / $scale, $g->dtype);
+            $ok = \Skein\all(\Skein\isfinite($g));
+            $finite = $finite === null ? $ok : \Skein\logical_and($finite, $ok);
+        }
+        $out = [];
+        foreach ($this->updates($params, $grads) as $k => $v) {
+            $old = $params[$k] ?? $this->stateInputs[$k];   /* (a state: the Input updates() read) */
+            $out[$k] = \Skein\where($finite, $v, $old);
+        }
+        return $this->underContext(new Graph(['loss' => $loss, 'finite' => cast($finite, DType::Float32)] + $out));
     }
 
     /**
@@ -164,7 +197,10 @@ abstract class Optimizer
             $into[$name] = $v;
             foreach ($this->slots() as $k) if (isset($state["$k.$name"])) $into["$k.$name"] = $state["$k.$name"];
         }
+        $finite = null;
+        if (isset($graph->outputs['finite'])) $into['finite'] = $finite = (new Buffer(4))->view(DType::Float32, []);
         $graph->computeInto($into, $values + $state + $data + array_intersect_key($this->inputs($t), $graph->inputs));
+        if ($finite && $this->lossScaler) $this->lossScaler->update($finite->value > 0);
         return (float)$loss->value;
     }
 
@@ -174,6 +210,7 @@ abstract class Optimizer
      */
     public function stepAccumulated(Graph $gradients, Graph $apply, array $values, array $state, int $t, array $batches): float
     {
+        if ($this->lossScaler) throw new \LogicException('Gradient accumulation with loss scaling is not supported: train in BFloat16 or Float32, or without accumulation');
         $acc = [];
         foreach ($values as $name => $v) $acc["grad.$name"] = self::zeros($v);
         $l = 0.0;

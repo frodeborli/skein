@@ -20,13 +20,14 @@ final class SGD extends Optimizer
     protected function prefix(): string { return 'sgd'; }
     protected function slots(): array { return $this->momentum != 0.0 ? ['b'] : []; }
     protected function hyperparameters(): array { return ['lr' => $this->lr, 'momentum' => $this->momentum, 'dampening' => $this->dampening, 'weight_decay' => $this->weightDecay]; }
+    protected function derived(): array { return ['one_minus_dampening' => 1.0 - $this->dampening]; }
 
     protected function update(Tensor|Expression $p, Tensor|Expression $g, array $s, Tensor|Expression $t): array
     {
         $g = $g + $p * self::as($this->h('weight_decay'), $p);
         if (!$this->slots()) return ['p' => $p - $g * self::as($this->h('lr'), $p)];
         $mu = self::as($this->h('momentum'), $p);
-        $b = where(less($t, 1.5), $g, $s['b'] * $mu + $g * self::as(1.0 - $this->h('dampening'), $p));   /* (torch: the buffer starts as the first gradient) */
+        $b = where(less($t, 1.5), $g, $s['b'] * $mu + $g * self::as($this->h('one_minus_dampening'), $p));   /* (torch: the buffer starts as the first gradient) */
         $d = $this->nesterov ? $g + $mu * $b : $b;
         return ['p' => $p - $d * self::as($this->h('lr'), $p), 'b' => $b];
     }

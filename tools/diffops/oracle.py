@@ -225,6 +225,11 @@ def build(op, I, a, dts):
     if op in ('sort', 'argsort'):
         v, i = torch.sort(x, dim=a['axis'], descending=a['descending'], stable=True)
         return [v, i] if op == 'sort' else [i]
+    if op in ('mse_loss', 'l1_loss'): return [getattr(F, op)(I['x'], I['y'], reduction=a['reduction'])]
+    if op == 'huber_loss': return [F.huber_loss(I['x'], I['y'], reduction=a['reduction'], delta=a['delta'])]
+    if op == 'binary_cross_entropy_with_logits': return [F.binary_cross_entropy_with_logits(I['x'], I['y'], reduction=a['reduction'])]
+    if op == 'nll_loss': return [F.nll_loss(F.log_softmax(I['x'], 1), I['i'], reduction=a['reduction'])]
+    if op == 'kl_div': return [F.kl_div(F.log_softmax(I['x'], 1), I['y'] / I['y'].sum(1, keepdim=True), reduction=a['reduction'])]
     if op == 'take_along_axis':
         ax = a['axis'] % x.dim(); i = neg_idx(I['i'].to(torch.int64), x.shape[ax])
         shape = list(x.shape); shape[ax] = i.shape[ax]

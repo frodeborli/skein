@@ -25,3 +25,60 @@ function evaluate(Graph $graph, Loader $loader, array $values = []): array
     $mean = $n ? $sum / $n : NAN;
     return ['loss' => $mean, 'perplexity' => exp($mean), 'targets' => $n, 'batches' => $k];
 }
+
+/**
+ * The speed of products in Float32, Float16 and BFloat16 on a target: GFLOP/s of a 512 x 512 x 512 product (the median of 5 runs after one to
+ * warm up), null where the target cannot run it or gives a wrong result (more than 1% from the Float32 product). Measured, so it holds for any
+ * device: an older GPU without BFloat16 or with slow Float16 shows it here, not through its name.
+ *
+ * @param array $options the backend's options (['device' => 'ggml-cuda:0'])
+ * @return array{Float32: ?float, Float16: ?float, BFloat16: ?float}
+ */
+function product_speeds(string $backend, array $options = []): array
+{
+    $n = 512;
+    $v = [];
+    for ($i = 0; $i < $n * $n; $i++) $v[] = sin($i * 0.37) * 0.5;
+    $a32 = \Buffers\Buffer::fromString(pack('g*', ...$v))->view(\Buffers\DType::Float32, [$n, $n]);
+    $want = null;
+    $out = [];
+    foreach (['Float32', 'Float16', 'BFloat16'] as $name) {
+        $dt = constant(\Buffers\DType::class . "::$name");
+        try {
+            $x = new \Skein\Input('a', $dt, [$n, $n]);
+            $g = (new Graph(['p' => \Skein\cast(\Skein\matmul($x, $x), \Buffers\DType::Float32)]))->withBackend($backend, $options);
+            $a = $a32->convert($dt);
+            $r = $g->compute(['a' => $a])[0];
+            $times = [];
+            for ($k = 0; $k < 5; $k++) { $t0 = hrtime(true); $g->compute(['a' => $a]); $times[] = hrtime(true) - $t0; }
+            sort($times);
+            $host = $r->buffer->device->hostAccessible ? $r : $r->to(\Buffers\CpuDevice::get());
+            $vals = array_values(unpack('g*', $host->buffer->toString()));
+            if ($want === null) $want = $vals;
+            $d = 0.0; $m = 0.0;
+            foreach ($want as $i => $w) { $d = max($d, abs($vals[$i] - $w)); $m = max($m, abs($w)); }
+            $out[$name] = $d <= 0.01 * $m ? 2.0 * $n ** 3 / $times[2] : null;   /* (FLOP per ns = GFLOP/s) */
+        } catch (\Throwable) {
+            $out[$name] = null;
+        }
+    }
+    return $out;
+}
+
+/**
+ * The dtype to train in on a target, and the loss scaler it needs: BFloat16 where its products are at least 1.3 times as fast as Float32's
+ * (Float32's range: no loss scaling), else Float16 with dynamic loss scaling (LossScaler) where those are, else Float32. The master weights
+ * stay Float32 (Parameters): load the model in the dtype returned (models\load($dir, $dtype, weights: $params)).
+ *
+ * @param ?array $speeds product_speeds()'s result (null: measured now); pass one to decide for a device that is not present
+ * @return array{dtype: \Buffers\DType, loss_scaler: ?LossScaler, speeds: array}
+ */
+function training_precision(string $backend, array $options = [], ?array $speeds = null): array
+{
+    $s = $speeds ?? product_speeds($backend, $options);
+    $f32 = $s['Float32'] ?? null;
+    $fast = fn(?float $x) => $x !== null && ($f32 === null || $x >= 1.3 * $f32);
+    if ($fast($s['BFloat16'] ?? null)) return ['dtype' => \Buffers\DType::BFloat16, 'loss_scaler' => null, 'speeds' => $s];
+    if ($fast($s['Float16'] ?? null)) return ['dtype' => \Buffers\DType::Float16, 'loss_scaler' => new LossScaler(), 'speeds' => $s];
+    return ['dtype' => \Buffers\DType::Float32, 'loss_scaler' => null, 'speeds' => $s];
+}
