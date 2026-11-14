@@ -411,8 +411,10 @@ value of the run, an integer to a negative power. Each kind is a 0-d Bool, the m
 the run with the message of the first that is false (SK_E_VALUE, as the reference backend). Before, XLA clamped the index or moved the start
 and the result was silently wrong. A check inside a `scan_loop()`, a `while_loop_op()` body or a `cond_op()` branch is a carry of the loop
 (and-ed per iteration) or a result of the `stablehlo.if` (the branch that does not run gives true); a while_loop's predicate that needs one is
-refused (a cond region has no results). With donation (computeInto in place), a failed check still writes the destinations (the donated
-buffer has no other contents) and drops the new results. Cost: one more result of a few bytes per run, read back after the run.
+refused (a cond region has no results). A failed check writes no destination of computeInto (round 40). A donating run (computeInto in
+place) of a program with checks first runs the checks alone (the same module with the checks as its only result, which XLA cuts down to
+what they read; compiled once per plan), without donation: a donated buffer could not be given back. Cost: one more result of a few bytes
+per run, read back after it; a donating run with checks also one small extra launch. Programs without checks run as before.
 
 Three defects found on the way: the emulated `pow` gave wrong values, pow(-0, -3) = +inf and pow(-inf, 0.5) = NaN (C: -inf, +inf); topk of
 Int8 or Int16 on a long axis (k <= 16 over more than 256: the reductions) did not compile (its sentinel was a 32-bit constant); take() and

@@ -1,5 +1,5 @@
 --TEST--
-pjrt: errors that only the values of a run reveal (take() and scatter_add() of an index out of range, update_slice() at a start where the region does not fit, an integer to a negative power) fail the run as on the reference backend, also inside a scan_loop(), a while_loop_op() body and the branch of a cond_op() that runs (regression: XLA clamped the index or the start and returned a wrong result). A while_loop_op() predicate that needs such a check is refused with the reason. Donation (computeInto in place) and asynchronous runs report the error too.
+pjrt: errors that only the values of a run reveal (take() and scatter_add() of an index out of range, update_slice() at a start where the region does not fit, an integer to a negative power) fail the run as on the reference backend, also inside a scan_loop(), a while_loop_op() body and the branch of a cond_op() that runs (regression: XLA clamped the index or the start and returned a wrong result). A while_loop_op() predicate that needs such a check is refused with the reason. Donation (computeInto in place) and asynchronous runs report the error too, and a failed run writes no destination of computeInto (regression, round 40: a donated destination took the failed run's values).
 --SKIPIF--
 <?php if (!extension_loaded('skein') || empty(Skein\backends()['pjrt'])) die('skip no PJRT plugin (SKEIN_PJRT_PLUGIN)'); ?>
 --FILE--
@@ -50,15 +50,25 @@ echo 'cond (the branch that does not run), out of range: ', $got === $want ? 'as
 [$got] = run(new Graph(while_loop_op(less($row($t, $k), 12), [add($k, 1)], [$k], [T(DType::Int64, [], [0])])), 'pjrt', ['t' => $tv]);
 echo 'while (a predicate that takes): ', $got, "\n";
 
-/* computeInto in place (the destination's buffer is donated): the run fails, and the destination is still a valid tensor */
-$s = new Input('s', DType::Float32, [5]);
-$st = $tv->to(new Skein\pjrt\Device(Skein\backends()['pjrt'][0]));
+/* computeInto: a run whose check fails writes no destination (regression, round 40: a donated destination took the failed run's values).
+ * In place (the destination is the input: its buffer is donated), into another device tensor, into a host tensor; the KV cache pattern
+ * (update_slice at a position that is an input, in place) too. The destinations hold a sentinel (-1) before. */
+$dev = new Skein\pjrt\Device(Skein\backends()['pjrt'][0]);
+$s = new Input('s', DType::Float32, [5]); $q = new Input('q', DType::Int64, []);
+$sent = fn() => T(DType::Float32, [5], [-1, -1, -1, -1, -1]);
 $u = (new Graph(['s' => scatter_add($s, $i, T(DType::Float32, [2], [1, 1]))]))->withBackend('pjrt');
-$u->computeInto(['s' => $st], ['s' => $st, 'i' => T(DType::Int64, [2], [0, 0])]);
-try { $u->computeInto(['s' => $st], ['s' => $st, 'i' => T(DType::Int64, [2], [0, 7])]); echo "computeInto in place, out of range: no error\n"; }
-catch (Throwable $e) { echo 'computeInto in place, out of range: ', get_class($e), ': ', $e->getMessage(), "\n"; }
-$u->computeInto(['s' => $st], ['s' => $st, 'i' => T(DType::Int64, [2], [1, 1])]);
-echo 'and then in range: ', json_encode(flat($st)), " (the failed run's values kept: the donated buffer had no other)\n";
+$kv = (new Graph(['s' => update_slice($s, T(DType::Float32, [2], [7, 8]), [$q])]))->withBackend('pjrt');
+foreach (['in place' => [$u, true, 'i', [0, 7], [0, 0]], 'into a device tensor' => [$u, false, 'i', [0, 7], [0, 0]], 'into a host tensor' => [$u, null, 'i', [0, 7], [0, 0]],
+          'update_slice in place' => [$kv, true, 'q', [4], [3]]] as $what => [$g, $mode, $ix, $bad, $good]) {
+    $dst = $mode === null ? $sent() : $sent()->to($dev);
+    $src = $mode ? $dst : $sent()->to($dev);
+    $mk = fn($v) => count($v) > 1 ? T(DType::Int64, [2], $v) : T(DType::Int64, [], $v);
+    try { $g->computeInto(['s' => $dst], ['s' => $src, $ix => $mk($bad)]); $r = 'no error'; } catch (Throwable $e) { $r = get_class($e) . ': ' . $e->getMessage(); }
+    echo "computeInto $what, a failing check: $r; the destination: ", json_encode(flat($dst)), "\n";
+    $g->computeInto(['s' => $dst], ['s' => $src, $ix => $mk($good)]);
+    echo "computeInto $what, then in range: ", json_encode(flat($dst)), "\n";
+}
+foreach (['scatter_add' => $u, 'update_slice' => $kv] as $n => $g) echo "$n in place donated: ", max(array_map(fn($p) => $p['backend_info']['donation_variants'], $g->stats()['plans'])) > 0 ? 'yes' : 'no', "\n";
 
 /* a partitioned plan (the option mesh: pj_run_spmd; one device here) */
 $m = (new Graph([take($t, $i)]))->withBackend('pjrt', ['mesh' => '1']);
@@ -91,8 +101,16 @@ cond (the branch that runs), in range: as the reference
 cond (the branch that runs), out of range: fails: ValueError: take(): an index is out of bounds for axis 0 with size 5
 cond (the branch that does not run), out of range: as the reference
 while (a predicate that takes): ValueError: pjrt: cannot translate this graph: while_loop: its predicate computes something that is checked at run time (take(): an index is out of bounds for axis 0 with size 5): a cond region has no results to report it
-computeInto in place, out of range: ValueError: scatter_add(): an index is out of bounds for axis 0 with size 5
-and then in range: [13,13,12,13,14] (the failed run's values kept: the donated buffer had no other)
+computeInto in place, a failing check: ValueError: scatter_add(): an index is out of bounds for axis 0 with size 5; the destination: [-1,-1,-1,-1,-1]
+computeInto in place, then in range: [1,-1,-1,-1,-1]
+computeInto into a device tensor, a failing check: ValueError: scatter_add(): an index is out of bounds for axis 0 with size 5; the destination: [-1,-1,-1,-1,-1]
+computeInto into a device tensor, then in range: [1,-1,-1,-1,-1]
+computeInto into a host tensor, a failing check: ValueError: scatter_add(): an index is out of bounds for axis 0 with size 5; the destination: [-1,-1,-1,-1,-1]
+computeInto into a host tensor, then in range: [1,-1,-1,-1,-1]
+computeInto update_slice in place, a failing check: ValueError: update_slice(): the region of length 2 does not fit axis 0 (length 5) at its start; the destination: [-1,-1,-1,-1,-1]
+computeInto update_slice in place, then in range: [-1,-1,-1,7,8]
+scatter_add in place donated: yes
+update_slice in place donated: yes
 partitioned, in range: [14,10]
 partitioned, out of range: ValueError: take(): an index is out of bounds for axis 0 with size 5
 asynchronously, out of range: ValueError: take(): an index is out of bounds for axis 0 with size 5; the waiter was called: yes

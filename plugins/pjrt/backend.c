@@ -328,6 +328,10 @@ typedef struct {
 	/* donation: executables where results reuse the buffers of arguments (computeInto with a destination that is also an input), by the pattern */
 	struct { int32_t *alias; hlo_module hm; exe_entry *ee; } var[4];
 	uint32_t nvar;
+	/* a program with run-time checks (hm.nchk) that donates: the checks alone, run before the donating run, so that a failing check writes
+	 * nothing (a donated buffer cannot be given back) */
+	hlo_module chk;
+	exe_entry *chk_ee;
 	int nmesh;                 /* SPMD: the option mesh ("4", "2x2"): its axes, and the devices it runs on (0 .. nparts - 1); nmesh 0: one device */
 	int64_t mesh[4], nparts;
 	int dump_id;               /* SKEIN_PJRT_DUMP_DIR: the number of the module's file (the first partitioned run writes its arguments next to it); -1 none */
@@ -485,8 +489,9 @@ static void ee_release(exe_entry *e)
 	pthread_mutex_unlock(&mu);
 }
 
-/* the program as StableHLO (alias: per slot, the result + 1 that may reuse that argument's buffer; NULL none) */
-static bool translate(plan *pl, const int32_t *alias, hlo_module *hm, char *err, size_t errlen)
+/* the program as StableHLO (alias: per slot, the result + 1 that may reuse that argument's buffer; NULL none; checks_only: the run-time checks
+ * as the only result) */
+static bool translate(plan *pl, const int32_t *alias, bool checks_only, hlo_module *hm, char *err, size_t errlen)
 {
 	const sk_program *p = pl->p;
 	int32_t *steps = malloc((p->nsteps + 1) * sizeof *steps);
@@ -503,7 +508,7 @@ static bool translate(plan *pl, const int32_t *alias, hlo_module *hm, char *err,
 	ho.alias_output = alias;
 	ho.nmesh = pl->nmesh;
 	ho.mesh = pl->mesh;
-	bool ok = hlo_translate(p, steps, n, p->outputs, p->noutputs, &ho, hm, err, errlen);
+	bool ok = hlo_translate(p, steps, n, p->outputs, checks_only ? 0 : p->noutputs, &ho, hm, err, errlen);
 	free(steps);
 	return ok;
 }
@@ -518,6 +523,8 @@ static void pj_free_plan(void *state, void *p_)
 	free(pl->pbuf); free(pl->sbuf); free(pl->sval);
 	ee_release(pl->ee);
 	for (uint32_t i = 0; i < pl->nvar; i++) { ee_release(pl->var[i].ee); hlo_module_free(&pl->var[i].hm); free(pl->var[i].alias); }
+	ee_release(pl->chk_ee);
+	hlo_module_free(&pl->chk);
 	hlo_module_free(&pl->hm);
 	free(pl);
 }
@@ -563,7 +570,7 @@ static sk_status pj_compile(void *state, const sk_program *p, const char *const 
 		}
 	}
 	char err[1200];
-	if (!translate(pl, NULL, &pl->hm, err, sizeof err)) { free(pl); return failf(SK_E_VALUE, "pjrt: cannot translate this graph: %s", err); }
+	if (!translate(pl, NULL, false, &pl->hm, err, sizeof err)) { free(pl); return failf(SK_E_VALUE, "pjrt: cannot translate this graph: %s", err); }
 	if (getenv("SKEIN_PJRT_DUMP_DIR")) {   /* every module's text (a partitioned one too: what XLA is given) */
 		char path[1200];
 		static int nd;
@@ -811,7 +818,7 @@ static sk_status pj_run(void *state, void *plan_, const DLManagedTensorVersioned
 		if (v == pl->nvar && pl->nvar < 4) {
 			char err[1200];
 			pl->var[v].alias = alias; alias = NULL;
-			if (translate(pl, pl->var[v].alias, &pl->var[v].hm, err, sizeof err) && get_executable(pl, &pl->var[v].hm, &pl->var[v].ee) == SK_OK) pl->nvar++;
+			if (translate(pl, pl->var[v].alias, false, &pl->var[v].hm, err, sizeof err) && get_executable(pl, &pl->var[v].hm, &pl->var[v].ee) == SK_OK) pl->nvar++;
 			else { hlo_module_free(&pl->var[v].hm); free(pl->var[v].alias); pl->var[v].alias = NULL; }
 		}
 		if (v < pl->nvar) {
@@ -824,6 +831,31 @@ static sk_status pj_run(void *state, void *plan_, const DLManagedTensorVersioned
 	if (!exe && st == SK_OK) {   /* the plain executable, compiled at its first use */
 		if (!pl->ee) st = get_executable(pl, &pl->hm, &pl->ee);
 		exe = pl->ee;
+	}
+	if (st == SK_OK && exe != pl->ee && pl->hm.nchk) {   /* donating with run-time checks: the checks first, without donation (a failed one writes nothing) */
+		char err[1200];
+		if (!pl->chk_ee && !pl->chk.text.s) {
+			if (!translate(pl, NULL, true, &pl->chk, err, sizeof err)) st = failf(SK_E_BACKEND, "pjrt: the checks of this graph: %s", err);
+			else if (pl->chk.narg > na || memcmp(pl->chk.arg_slot, pl->hm.arg_slot, pl->chk.narg * sizeof *pl->chk.arg_slot)) st = failf(SK_E_BACKEND, "pjrt: internal: the checks' arguments are not the program's");
+		}
+		if (st == SK_OK && !pl->chk_ee) st = get_executable(pl, &pl->chk, &pl->chk_ee);
+		if (st == SK_OK) {
+			PJRT_Buffer *cb[1] = { NULL };
+			int64_t *all = malloc((na + 1) * sizeof *all);   /* (nothing donated) */
+			for (uint32_t k = 0; k < na; k++) all[k] = k;
+			PJRT_ExecuteOptions eo = { .struct_size = PJRT_ExecuteOptions_STRUCT_SIZE, .non_donatable_input_indices = all, .num_non_donatable_input_indices = pl->chk.narg };
+			PJRT_Buffer *const *al[1] = { args };
+			PJRT_Buffer **ol[1] = { cb };
+			PJRT_Event *ev[1] = { NULL };
+			PJRT_LoadedExecutable_Execute_Args ex = { .struct_size = PJRT_LoadedExecutable_Execute_Args_STRUCT_SIZE, .executable = pl->chk_ee->exe, .options = &eo,
+				.argument_lists = al, .num_devices = 1, .num_args = pl->chk.narg, .output_lists = ol, .device_complete_events = ev };
+			char eb[1024];
+			const char *em = perr(api->PJRT_LoadedExecutable_Execute(&ex), eb, sizeof eb);
+			if (!em) em = perr(await_ev(ev[0]), eb, sizeof eb);
+			st = em ? failf(SK_E_BACKEND, "pjrt: the run of the checks failed: %s", em) : run_checks(&pl->chk, cb[0]);
+			buf_free(cb[0]);
+			free(all);
+		}
 	}
 	tb = now_ms();
 	if (st == SK_OK) {
@@ -840,17 +872,16 @@ static sk_status pj_run(void *state, void *plan_, const DLManagedTensorVersioned
 		if (em) st = failf(SK_E_BACKEND, "pjrt: the run failed: %s", em);
 	}
 	for (uint32_t k = 0; k < na; k++) if (own[k]) buf_free(args[k]);
-	/* a failed run-time check fails the run; its destinations still take the results (a donated one has no other buffer), new results are dropped */
-	sk_status cst = st == SK_OK && pl->hm.nchk ? run_checks(&pl->hm, outs[no]) : SK_OK;
+	/* a failed run-time check fails the run and writes nothing (a donating run had its checks run first: see above) */
+	if (st == SK_OK && pl->hm.nchk) st = run_checks(&pl->hm, outs[no]);
 	buf_free(outs[no]);
 	for (uint32_t i = 0; i < no; i++) {
-		if (st != SK_OK || (cst != SK_OK && !outputs[i])) { buf_free(outs[i]); outs[i] = NULL; continue; }
+		if (st != SK_OK) { buf_free(outs[i]); outs[i] = NULL; continue; }
 		const sk_step *s = &pl->p->steps[pl->hm.out_slot[i]];
 		if (outputs[i]) { st = write_into(outputs[i], outs[i], s->dtype); outs[i] = NULL; }
 		else outputs[i] = pt_new(outs[i], pl->dev, s->dtype, s->ndim, s->dims);
 	}
 	if (st != SK_OK) for (uint32_t i = 0; i < no; i++) { buf_free(outs[i]); outs[i] = NULL; }
-	if (st == SK_OK) st = cst;
 	free(args); free(outs); free(own); free(keep);
 	if (trace) {
 		static int nrun;
