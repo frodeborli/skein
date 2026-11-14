@@ -257,4 +257,9 @@ t('while_loop, cond, custom_vjp, stop_gradient', function () {
     close(flat($fv), [0.0625, 9, 4]);
     close(flat($df), [0.5, 1, -1]);
     close(flat($dh), [1.25, 15, -10]);
+
+    /* regression (round 39): a gradient function that calls the function it differentiates recursed until the process was OOM-killed
+     * (12 GB); now an error at a depth no real nesting reaches */
+    $self = function ($v) use (&$self) { return Skein\custom_vjp(fn($a) => $a['v'] * 2.0, fn($a, $out, $ct) => ['v' => $self($ct)], ['v' => $v]); };
+    try { $self($y); check(false, 'a self-recursive custom_vjp'); } catch (LogicException $e) { check(str_contains($e->getMessage(), 'nested 32 deep'), $e->getMessage()); }
 });

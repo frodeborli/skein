@@ -259,15 +259,23 @@ function stop_gradient(Tensor|Expression $x): Expression
  */
 function custom_vjp(callable $f, callable $bwd, array $args): Expression|array
 {
-    static $serial = 0;
+    static $serial = 0, $depth = 0;
+    /* (the gradient is traced here, at once: a $bwd that calls the function it differentiates recursed until memory ran out; a depth no
+     * real nesting reaches turns that into an error) */
+    if ($depth >= 32) throw new \LogicException('custom_vjp(): nested 32 deep; does the gradient function call the function it is the gradient of?');
     $id = $serial++;
     $params = stand_ins("vjp$id.p", $args);
-    $out = $f($params);
-    $one = !is_array($out);
-    $outs = $one ? [$out] : $out;
-    $cot = [];
-    foreach ($outs as $k => $o) $cot[$k] = new Input("vjp$id.ct" . count($cot), $o->dtype, $o->shape->toArray());
-    $g = $bwd($params, $out, $one ? reset($cot) : $cot);
+    $depth++;
+    try {
+        $out = $f($params);
+        $one = !is_array($out);
+        $outs = $one ? [$out] : $out;
+        $cot = [];
+        foreach ($outs as $k => $o) $cot[$k] = new Input("vjp$id.ct" . count($cot), $o->dtype, $o->shape->toArray());
+        $g = $bwd($params, $out, $one ? reset($cot) : $cot);
+    } finally {
+        $depth--;
+    }
     $grads = [];
     foreach ($params as $k => $p) $grads[] = $g[$k] ?? null;
     $r = custom_vjp_op(array_values($outs), array_values($params), array_values($cot), $grads, array_values($args));
