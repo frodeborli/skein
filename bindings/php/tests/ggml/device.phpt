@@ -38,5 +38,5 @@ foreach (Skein\backends()['ggml'] as $name) {
   argmax [0,0,0,0,0,0,0,0,0,0]: 0 as the reference
   argmax [-1,-3,-1,-9,-2,-1,-5,-6,-7,-8]: 0 as the reference
   argmax [0,0,0,0,0,0,0,0,0,7]: 9 as the reference
-  ValueError: step %d (bitwise_left_shift): bitwise_left_shift is not translated
+  ValueError: step %d (bitwise_left_shift): bitwise_left_shift is not translated. To run it anyway%s
 %A
