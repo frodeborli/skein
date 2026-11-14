@@ -324,7 +324,7 @@ function diffops_cases(): array
     foreach ([[[4, 3], 'reduced'], [[3, 5], 'reduced'], [[2, 4, 4], 'complete'], [[5, 2], 'r'], [[1, 1], 'reduced'], [[0, 3, 2], 'reduced']] as [$sh, $mode])
         $add('qr', ['a' => $in('Float32', $sh)], ['mode' => $mode, 'tol' => 64]);
     foreach ([[4, 4], [2, 5, 5], [1, 1], [3, 3]] as $sh) { $add('eigh', ['a' => $in('Float32', $sh, 'distinct')], ['tol' => 256]); $add('eigvalsh', ['a' => $in('Float32', $sh)], ['tol' => 64]); }
-    $add('eigvalsh', ['a' => ['dtype' => 'Float32', 'shape' => [3, 3], 'values' => [2, 0, 0, 0, 2, 0, 0, 0, 5]]], ['tol' => 64], 'eigvalsh of a matrix with a double eigenvalue');
+    $add('eigvalsh', ['a' => ['dtype' => 'Float32', 'shape' => [3, 3], 'values' => [2, 0, 0, 0, 2, 0, 0, 0, 5]]], ['tol' => 64], 'eigvalsh of a matrix with a double eigenvalue', false);
     foreach ([[4, 3], [3, 5], [2, 4, 4], [1, 1], [6, 2]] as $sh) {
         $add('svd', ['a' => $in('Float32', $sh, 'distinct')], ['tol' => 256]);
         $add('svdvals', ['a' => $in('Float32', $sh)], ['tol' => 64]);

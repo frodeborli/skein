@@ -106,11 +106,13 @@ struct Dev {
 	bool metal = false;                   /* ggml-metal: claims MUL_MAT of every block-quantised weight with a Float16 activation, but has only the
 	                                       * Float32 activation's matrix-vector kernels (kernel_mul_mv_q5_0_f16 does not exist: a failed pipeline at run time) */
 	bool unified = false;                 /* its memory is the host's (ggml-cpu, Metal on Apple silicon): physical id "host", reported host-accessible */
-	/* the precision of its Float32 x Float32 products (sk_precision), measured against sum |a b| (plugins/ggml/NOTES.md, rounds 27, 28): ggml-cpu
-	 * Float32; ggml-cuda and ggml-vulkan (RTX 3090) TF32-class in their batched kernels (2^-14 .. 2^-16 of the summands' magnitudes, Float32 range),
-	 * Float32 in matrix-vector products: 'high'; ggml-metal (Apple M-series): Float32 in matrix-vector products (8 rows or fewer), but its batched
-	 * kernel stages the inputs as Float16 (INF for inputs over 65504, Float16's subnormals below 6e-5): no level for more than 8 rows (precision 0) */
+	/* the precision of its batched Float32 x Float32 products (sk_precision): measured on the device when it is first planned for
+	 * (product_class()), not taken from its name. ggml-cpu: Float32. ggml-cuda (RTX 3090): its inputs truncated to 11 bits (TF32), Float32 range:
+	 * 'high'. ggml-vulkan (RTX 3090, round 40; rounds 27-28 measured TF32-class): products of more than 8 rows stage the inputs as Float16 (INF for
+	 * inputs over 65504), those of 8 rows or fewer are Float32, as ggml-metal's (Apple M-series): 0, chunk_rows 8 */
 	int precision = SK_PRECISION_HIGHEST;
+	int chunk_rows = 0;     /* products of at most this many rows are Float32 on a device whose batched ones are below 'high' (product_class()) */
+	bool measured = false;
 	uint64_t total = 0;
 	sk_backend_device info{};
 };
@@ -123,6 +125,58 @@ ggml_backend_t backend_of(int d)
 	std::lock_guard<std::mutex> g(mu);
 	if (!devs[d].be) devs[d].be = ggml_backend_dev_init(devs[d].dev, nullptr);
 	return devs[d].be;
+}
+
+/* Whether the device's Float32 product of `rows` rows (a batch of B) gives the Float32 result for an operand value v at x[0] and 1 + 2^-k at
+ * w[0] (the rest ones, K = 32): within 2^-22 of it. v = 7e4 tests the range (Float16 staging: INF), v = 1 + 2^-20 the inputs' bits (TF32
+ * truncates them to 11), v = 1 + 2^-10 with k = 10 whether 11-bit inputs multiply and add exactly (what mul_mat_exact() needs) */
+bool product_exact(int d, int64_t rows, int64_t B, float v, int k)
+{
+	const int64_t K = 32, N = 4;
+	ggml_init_params ip = { 8 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+	ggml_context *c = ggml_init(ip);
+	ggml_tensor *w = ggml_new_tensor_3d(c, GGML_TYPE_F32, K, N, 1), *x = ggml_new_tensor_3d(c, GGML_TYPE_F32, K, rows, B);
+	ggml_tensor *r = ggml_mul_mat(c, w, x);
+	ggml_mul_mat_set_prec(r, GGML_PREC_F32);
+	ggml_cgraph *gf = ggml_new_graph(c);
+	ggml_build_forward_expand(gf, r);
+	ggml_backend_t be = ggml_backend_dev_init(devs[d].dev, nullptr);   /* (its own instance: no lock of the plugin's is needed, whatever runs) */
+	ggml_backend_buffer_t buf = be ? ggml_backend_alloc_ctx_tensors(c, be) : nullptr;
+	bool ok = false;
+	if (buf) {
+		std::vector<float> wv(K * N, 1.0f), xv(K * rows * B, 1.0f), rv(N * rows * B);
+		wv[0] = 1.0f + std::ldexp(1.0f, -k);
+		xv[0] = v;
+		ggml_backend_tensor_set(w, wv.data(), 0, wv.size() * 4);
+		ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * 4);
+		if (ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS) {
+			ggml_backend_tensor_get(r, rv.data(), 0, rv.size() * 4);
+			double want = (double)v * wv[0] + (K - 1);
+			ok = std::fabs(rv[0] - want) <= std::ldexp(want, -22);
+		}
+		ggml_backend_buffer_free(buf);
+	}
+	if (be) ggml_backend_free(be);
+	ggml_free(c);
+	return ok;
+}
+/* the class of a GPU's batched Float32 products, measured once: Float32 ('highest'), 11-bit inputs in Float32 range ('high'; 'highest' by
+ * mul_mat_exact()), or less (0: Float16-staged), then whether products of at most 8 rows are Float32 (chunk_rows 8: ggml's matrix-vector
+ * kernels; Tr::mul_mat_rows()) */
+void product_class(int d)
+{
+	static std::mutex probe_mu;
+	std::lock_guard<std::mutex> lk(probe_mu);
+	Dev &x = devs[d];
+	if (x.measured || x.cpu) { x.measured = true; return; }
+	const float big = 7e4f, fine = 1.0f + std::ldexp(1.0f, -20), tf = 1.0f + std::ldexp(1.0f, -10);
+	if (product_exact(d, 16, 2, big, 20) && product_exact(d, 16, 2, fine, 20)) x.precision = SK_PRECISION_HIGHEST;
+	else if (product_exact(d, 16, 2, big, 10) && product_exact(d, 16, 2, tf, 10)) x.precision = SK_PRECISION_HIGH;
+	else {
+		x.precision = 0;
+		x.chunk_rows = product_exact(d, 8, 1, big, 20) && product_exact(d, 8, 1, fine, 20) ? 8 : 0;
+	}
+	x.measured = true;
 }
 
 /* the bytes of a weight made on the host: not zeroed first (gigabytes; every byte is written) */
@@ -499,6 +553,8 @@ struct Tr {
 	bool cpu;
 	bool cuda;
 	bool metal;
+	int prod_prec;    /* (Dev::precision, Dev::chunk_rows: product_class()) */
+	int chunk_rows;
 
 	bool no(const char *fmt, ...) __attribute__((format(printf, 2, 3)))
 	{
@@ -670,6 +726,73 @@ struct Tr {
 		ggml_tensor *pairs = ggml_concat(g, ggml_reshape_3d(g, full_f32(a, ne), len, 1, rows), ggml_reshape_3d(g, full_f32(b, ne), len, 1, rows), 1);   /* [len, 2, rows] */
 		ggml_tensor *idx = ggml_cast(g, ggml_reshape_2d(g, ggml_scale_bias(g, full_f32(c, cne), -1.0f, 1.0f), 1, rows), GGML_TYPE_I32);   /* [1, rows] */
 		return ggml_reshape_4d(g, ggml_get_rows(g, pairs, idx), ne[0], ne[1], ne[2], ne[3]);
+	}
+	/* A Float32 product at matmul precision 'highest' on a device whose batched Float32 products are 'high' (ggml-cuda, ggml-vulkan: they round
+	 * their inputs to TF32, 11 significant bits, and add in Float32). Each operand is split into a high part of 11 bits and the rest (Veltkamp:
+	 * c = 8193 x, hi = c - (c - x), lo = x - hi), and the product is hi hi + hi lo + lo hi: the high parts multiply exactly, the low parts lose
+	 * 2^-11 of their 2^-11, and lo lo (2^-22) is left out, so the error is about Float32's own (CUTLASS's 3xTF32). Values above 2^100 are
+	 * split scaled by 2^-40 (8193 x would overflow). Where an operand is not finite the split is NaN: those results are the plain product's,
+	 * so infinities and NaN come out as Float32's products give them. */
+	/* a product's operand at an offset GPU kernels can bind: ggml-vulkan asserts on a view whose offset is not a multiple of the device's storage
+	 * buffer alignment (up to 256 bytes); such a view is copied (a view of a Float32 slice of a row: the gradient of inv()) */
+	ggml_tensor *bindable(ggml_tensor *t)
+	{
+		return !cpu && t->view_src && t->view_offs % 256 ? ggml_cont(g, t) : t;
+	}
+	/* A Float32 product on a device whose batched kernels stage the inputs as Float16 (ggml-vulkan on an RTX 3090, ggml-metal) but whose
+	 * matrix-vector kernels are Float32 up to chunk_rows rows: x's rows in parts of that many, each part's product, joined (pairwise). Exact, and
+	 * slower the more rows: each part reads the weight */
+	ggml_tensor *mul_mat_rows(ggml_tensor *w, ggml_tensor *x)
+	{
+		auto join = [&](std::vector<ggml_tensor *> parts, int dim) {   /* (pairwise: each value copied log2(parts) times) */
+			while (parts.size() > 1) {
+				std::vector<ggml_tensor *> next;
+				for (size_t q = 0; q < parts.size(); q += 2) next.push_back(q + 1 < parts.size() ? ggml_concat(g, parts[q], parts[q + 1], dim) : parts[q]);
+				parts.swap(next);
+			}
+			return parts[0];
+		};
+		auto at = [&](ggml_tensor *t, int64_t r0, int64_t n, int64_t i2, int64_t i3) {   /* rows r0 .. r0 + n of one matrix of the batch */
+			return ggml_cont(g, ggml_view_2d(g, t, t->ne[0], n, t->nb[1], (size_t)r0 * t->nb[1] + (size_t)(t->ne[2] > 1 ? i2 : 0) * t->nb[2] + (size_t)(t->ne[3] > 1 ? i3 : 0) * t->nb[3]));
+		};
+		std::vector<ggml_tensor *> b3;
+		for (int64_t i3 = 0; i3 < x->ne[3]; i3++) {
+			std::vector<ggml_tensor *> b2;
+			for (int64_t i2 = 0; i2 < x->ne[2]; i2++) {
+				ggml_tensor *wm = at(w, 0, w->ne[1], i2, i3);
+				std::vector<ggml_tensor *> rows;
+				for (int64_t r0 = 0; r0 < x->ne[1]; r0 += chunk_rows) {
+					ggml_tensor *m = ggml_mul_mat(g, wm, at(x, r0, std::min<int64_t>(chunk_rows, x->ne[1] - r0), i2, i3));
+					ggml_mul_mat_set_prec(m, GGML_PREC_F32);
+					rows.push_back(m);
+				}
+				b2.push_back(join(rows, 1));
+			}
+			b3.push_back(join(b2, 2));
+		}
+		return join(b3, 3);
+	}
+	ggml_tensor *mul_mat_exact(ggml_tensor *w, ggml_tensor *x)
+	{
+		w = bindable(w); x = bindable(x);
+		if ((w->ne[2] != x->ne[2] || w->ne[3] != x->ne[3]) && !runs(ggml_mul_mat(g, w, x)))   /* (a device without this broadcast: the weight repeated) */
+			w = rep(w, ggml_new_tensor_4d(g, GGML_TYPE_F32, w->ne[0], w->ne[1], x->ne[2], x->ne[3]));
+		if (prod_prec < SK_PRECISION_HIGH) return mul_mat_rows(w, x);
+		auto split = [&](ggml_tensor *t, ggml_tensor **lo) {
+			t = cont(t);
+			ggml_tensor *big = ggml_step(g, ggml_scale_bias(g, ggml_abs(g, t), 1.0f, -0x1p100f));   /* 1 above 2^100 (and for inf), 0 else */
+			ggml_tensor *sc = ggml_scale_bias(g, big, 0x1p-40f - 1.0f, 1.0f);                         /* 2^-40 or 1 */
+			ggml_tensor *z = ggml_mul(g, t, sc), *c = ggml_scale(g, z, 8193.0f);
+			ggml_tensor *hi = ggml_div(g, ggml_sub(g, c, ggml_sub(g, c, z)), sc);
+			*lo = ggml_sub(g, t, hi);
+			return hi;
+		};
+		ggml_tensor *wl, *xl, *wh = split(w, &wl), *xh = split(x, &xl);
+		auto mm = [&](ggml_tensor *a, ggml_tensor *b) { ggml_tensor *m = ggml_mul_mat(g, a, b); ggml_mul_mat_set_prec(m, GGML_PREC_F32); return m; };
+		ggml_tensor *r3 = ggml_add(g, mm(wh, xh), ggml_add(g, mm(wh, xl), mm(wl, xh)));
+		ggml_tensor *fin = ggml_step(g, ggml_scale_bias(g, ggml_abs(g, ggml_sub(g, r3, r3)), 1.0f, 1.0f));   /* 1 where finite (NaN - NaN, inf - inf: NaN) */
+		int64_t rne[4] = { r3->ne[0], r3->ne[1], r3->ne[2], r3->ne[3] };
+		return select(fin, r3, mm(w, x), rne);
 	}
 	/* a constant of the shape ne */
 	ggml_tensor *filled(const int64_t ne[4], float c)
@@ -1592,12 +1715,17 @@ bool Tr::step(uint32_t i)
 	}
 	case SKOP_MATMUL: {
 		const sk_step &a = p->steps[s.operands[0]], &bs = p->steps[s.operands[1]];
+		/* Float32 products at a precision above the device's batched products' (product_class()): 'highest' where those are 'high' by three
+		 * products (mul_mat_exact()); 'high' and 'highest' where they are less, in parts of the rows its Float32 kernels take (mul_mat_rows()) */
+		const int want = a.dtype == SK_FLOAT32 && bs.dtype == SK_FLOAT32 ? sk_step_precision(p, &s) : 0;
+		const bool exact = want > prod_prec && (prod_prec == SK_PRECISION_HIGH || (chunk_rows && want >= SK_PRECISION_HIGH));
 		if (a.ndim < 2 || bs.ndim < 2) {   /* numpy's vectors: a [K] one row; b [K] one column ([.., K] x [K]: the rows of a against it) */
 			if (bs.ndim > 2 || (bs.ndim == 2 && a.ndim != 1)) return no("a product of a vector and a batch of matrices");
 			ggml_tensor *xa = f32(cont(O(0).t)), *bt = f32(cont(O(1).t));
 			int64_t K = a.dims[a.ndim - 1];
 			ggml_tensor *w = bs.ndim == 1 ? ggml_reshape_2d(g, bt, K, 1) : ggml_cont(g, ggml_transpose(g, bt));
-			r = K == 0 ? filled(ne, 0.0f) : ggml_mul_mat(g, w, ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K));
+			ggml_tensor *x2 = K == 0 ? nullptr : ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K);
+			r = K == 0 || ggml_nelements(w) == 0 || ggml_nelements(x2) == 0 ? filled(ne, 0.0f) : exact ? mul_mat_exact(w, x2) : ggml_mul_mat(g, w, x2);
 			r = as_dt(shaped(r, ne), dt);
 			break;
 		}
@@ -1772,10 +1900,19 @@ bool Tr::step(uint32_t i)
 		auto odd = [](const ggml_tensor *t) { return t->nb[0] != ggml_type_size(t->type) || t->nb[1] < t->nb[0] * (size_t)t->ne[0]; };
 		if (odd(xa)) xa = ggml_cont(g, xa);
 		if (!ggml_is_quantized(wt->type) && odd(wt)) wt = ggml_cont(g, wt);
+		xa = bindable(xa);
+		if (!ggml_is_quantized(wt->type)) wt = bindable(wt);
 		if (wt->ne[0] == 0 || ggml_nelements(wt) == 0 || ggml_nelements(xa) == 0) {   /* (no products to sum: zeros; no result: nothing. ggml asserts on
 			                                                                              * the first and divides by the weight's batch) */
 			int64_t zne[4] = { wt->ne[1], xa->ne[1], xa->ne[2], xa->ne[3] };   /* (the activation's batch is the result's: the weight's spans it) */
 			r = filled(zne, 0.0f);
+		} else if (exact && wt->type == GGML_TYPE_F32 && xa->type == GGML_TYPE_F32) {
+			r = mul_mat_exact(wt, xa);
+			if (mmq_pad) r = ggml_cont(g, ggml_view_2d(g, r, r->ne[0], r->ne[1] - mmq_pad, r->nb[1], 0));
+			if (flat || mmq_pad) r = ggml_reshape_4d(g, r, r->ne[0], xne[1], xne[2], xne[3]);
+			if (post) r = post_div ? ggml_div(g, r, post) : ggml_mul(g, r, post);
+			r = as_dt(r, dt);
+			break;
 		} else r = ggml_mul_mat(g, wt, xa);
 		if (r->op == GGML_OP_MUL_MAT) ggml_mul_mat_set_prec(r, GGML_PREC_F32);
 		if (r->op == GGML_OP_MUL_MAT && xa->type != GGML_TYPE_F32 && !runs(r)) { r = ggml_mul_mat(g, wt, f32(xa)); ggml_mul_mat_set_prec(r, GGML_PREC_F32); }
@@ -2798,6 +2935,9 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 	tr.cpu = pl->dev >= 0 && devs[pl->dev].cpu;
 	tr.cuda = pl->dev >= 0 && devs[pl->dev].cuda;
 	tr.metal = pl->dev >= 0 && devs[pl->dev].metal;
+	if (pl->dev >= 0) product_class(pl->dev);
+	tr.prod_prec = pl->dev >= 0 ? devs[pl->dev].precision : SK_PRECISION_HIGHEST;
+	tr.chunk_rows = pl->dev >= 0 ? devs[pl->dev].chunk_rows : 0;
 	tr.be = backend_of(pl->dev);
 	if (pl->dev >= 0) {   /* the device's products: a Float32 x Float32 matmul at a precision above the device's is not this device's */
 		/* an operand that is a narrower value widened (a Float16, BFloat16 or block-quantised tensor cast to Float32, through shape operations) makes a
@@ -2817,15 +2957,13 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 			if (q.kind != SK_STEP_OP || q.op != SKOP_MATMUL || p0->steps[q.operands[0]].dtype != SK_FLOAT32 || p0->steps[q.operands[1]].dtype != SK_FLOAT32) continue;
 			if (widened(q.operands[0]) || widened(q.operands[1])) continue;
 			int want = sk_step_precision(p0, &q);
-			int have = devs[pl->dev].precision;
-			if (devs[pl->dev].metal) {   /* (matrix-vector products: Float32; batched ones: Float16-staged, no level) */
-				const sk_step &a = p0->steps[q.operands[0]];
-				int64_t rows = 1;
-				for (int d = 0; d + 1 < a.ndim; d++) rows = a.dims[d] < 0 ? INT64_MAX / 2 : rows * a.dims[d];
-				have = rows <= 8 ? SK_PRECISION_HIGHEST : 0;
-			}
+			product_class(pl->dev);
+			const Dev &dv = devs[pl->dev];
+			/* 'highest' where the batched products are 'high': three products (mul_mat_exact()); 'high' and 'highest' where they are less but
+			 * products of a few rows are Float32: in parts of that many rows (mul_mat_rows()) */
+			int have = dv.precision == SK_PRECISION_HIGH || dv.chunk_rows ? SK_PRECISION_HIGHEST : dv.precision;
 			if (want > have) {
-				if (why && whylen) snprintf(why, whylen, "%s: a Float32 product at matmul precision '%s' (its products %s)", devs[pl->dev].name.c_str(), sk_precision_name((sk_precision)want), have ? (std::string("are '") + sk_precision_name((sk_precision)have) + "'").c_str() : "of more than 8 rows stage the inputs as Float16: below 'medium'");
+				if (why && whylen) snprintf(why, whylen, "%s: a Float32 product at matmul precision '%s': this device's Float32 products round their inputs to Float16; run it on another device, or ask for matmul precision 'medium' or lower", dv.name.c_str(), sk_precision_name((sk_precision)want));
 				return false;
 			}
 		}
@@ -3910,7 +4048,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		x.cuda = kind == "cuda";
 		x.metal = kind == "metal" || kind == "rpc";
 		x.unified = x.cpu || kind == "metal";
-		x.precision = x.cpu ? SK_PRECISION_HIGHEST : x.metal ? 0 : SK_PRECISION_HIGH;
+		x.precision = x.cpu ? SK_PRECISION_HIGHEST : 0;   /* (a GPU's: product_class(), when it is first planned for) */
 		x.name = "ggml-" + kind + ":" + std::to_string(idx);
 		size_t fr = 0, tot = 0;
 		ggml_backend_dev_memory(d, &fr, &tot);

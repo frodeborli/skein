@@ -36,9 +36,6 @@ KNOWN_ERRORS = [
     ('pad', '', 'widths must be non-negative', 'negative widths (cropping) are refused, as numpy.pad does: slice() crops'),
     ('bitwise_.*', 'ggml', 'bitwise operations on integers|bitwise_.* is not translated', 'ggml has no integer bit operations (it holds integers as Int32 and computes in Float32)'),
     ('div', 'ggml', 'div of dtype 15', 'true division of integers is Float64 (numpy\'s promotion), which ggml does not hold'),
-    ('cholesky|triangular_solve|lu|det|slogdet|solve|inv|qr|eigh|eigvalsh|svd|svdvals|pinv|lstsq|i?r?fftn?', 'ggml-(cuda|vulkan)', "precision 'highest'",
-     'the linear algebra and Fourier transforms of skein-std multiply at full Float32 precision (matmul precision \'highest\'), and the batched '
-     'products of ggml-cuda and ggml-vulkan round their inputs to about 11 bits (\'high\'): refused there; ggml-cpu, the reference backend and pjrt run them'),
 ]
 
 
@@ -548,7 +545,8 @@ def write_doc(path, targets, matrix, cases):
             '  cases with ties check that the indices point at the right values, and their gradients are not compared. A deterministic order would',
             '  need a sort kernel that compares (value, index) pairs.',
             '- eigh and svd: each eigenvector, and each pair of singular vectors, is signed so that its largest |component| is positive; the oracle',
-            '  signs torch\'s alike. Their gradients are those of distinct values; a zero singular value has no derivative (not compared).',
+            '  signs torch\'s alike. Their gradients are those of distinct values; a zero singular value has no derivative, and at a repeated eigenvalue the gradient',
+            '  depends on which eigenvectors are picked within its space (any are right): neither is compared.',
             '- det: the gradient at a singular matrix is the cofactors; the oracle is the determinant as a sum over permutations, because torch\'s',
             '  gradient is zero for some singular matrices.',
             '- Not provided: eig (non-symmetric), matrix functions (expm, sqrtm), complex dtypes (complex values are [re, im] pairs in Skein\\fft).']
