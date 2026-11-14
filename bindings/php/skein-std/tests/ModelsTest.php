@@ -171,6 +171,56 @@ function run_fibers(array $fns): array
     }
 }
 
+t('slot pools in host memory written in place (computeInto() with each pool as its own destination, as the Generator keeps them with unified memory: Apple) advance as with copies, on every ggml device (round 46: the ggml plugin handed back a new device tensor and left the host pool as it was; the gated delta states also went in in the host order; a prefill of 3 tokens wanting only the states wrote a convolution pool before the convolution read it, on Apple devices)', function () {
+    if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml backend)\n"; return; }
+    $m = mload(__DIR__ . '/data/qwen3_5-tiny', 'ggml');
+    $spec = $m->stateSpec(32);
+    $run = function (string $backend, array $opts, bool $inPlace) use ($m, $spec) {
+        $g = $m->decoder(32, true, 0, 1)->withBackend($backend, $opts);
+        $st = [];
+        foreach ($spec as $n => [$dt, $shape]) { $shape[0] = 1; $st[$n] = (new Buffers\Buffer(max(1, array_product($shape)) * $dt->byteSize()))->view($dt, $shape); }
+        $pos = 0; $tok = [3, 11, 11]; $seq = [];
+        for ($s = 0; $s < 5; $s++) {
+            $in = ['positions' => Buffers\Buffer::fromString(pack('q', $pos))->view(DType::Int64, [1]), 'slots' => Buffers\Buffer::fromString(pack('q', 0))->view(DType::Int64, [1]),
+                'tokens' => Buffers\Buffer::fromString(pack('q*', ...$tok))->view(DType::Int64, [1, count($tok)])] + $st;
+            if ($inPlace) {
+                $into = $s ? ['next' => (new Buffers\Buffer(8))->view(DType::Int64, [1])] : [];   // (the prefill: the new states only, as the Generator's)
+                foreach ($st as $k => $t) $into["out.$k"] = $t;
+                $g->computeInto($into, $in);
+                if (!$s) { $pos = 3; $tok = [7]; continue; }
+                $next = flat($into['next'])[0];
+            } else {
+                $outs = $g->compute($in, 'next', ...array_map(fn($k) => "out.$k", array_keys($st)));
+                if (!$s) { $i = 1; foreach ($st as $k => $_) $st[$k] = $outs[$i++]->to(Buffers\CpuDevice::get()); $pos = 3; $tok = [7]; continue; }
+                $next = flat($outs[0])[0];
+                $i = 1; foreach ($st as $k => $_) $st[$k] = $outs[$i++]->to(Buffers\CpuDevice::get());
+            }
+            $seq[] = (int)$next; $pos += count($tok); $tok = [(int)$next];
+        }
+        return $seq;
+    };
+    $want = $run('reference', [], false);
+    check($run('reference', [], true) === $want, 'reference in place');
+    foreach (Skein\devices() as $d) {
+        if ($d['backend'] !== 'ggml') continue;
+        $got = $run('ggml', ['device' => $d['name']], true);
+        check($got === $want, "{$d['name']} in place: " . json_encode($got) . ' want ' . json_encode($want));
+    }
+});
+
+t('generator on every ggml device, its states on the device and each its own destination: a prefill of 3 tokens and steps as on the reference backend, with a context of 32 and of 128 (round 46: a state result computed straight into its destination, the input it was made from, overwrote it before every node had read it; seen on Apple Metal at 128)', function () {
+    if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml backend)\n"; return; }
+    $m = mload(__DIR__ . '/data/qwen3_5-tiny', 'ggml');
+    foreach ([32, 128] as $len) {
+        $run = function (array $opts) use ($m, $len) { $g = new Skein\models\Generator($m, $len, $opts); $g->feed([7, 17, 9]); $t = $g->step(9); $out = [$t]; for ($i = 0; $i < 4; $i++) $out[] = $t = $g->step($t); return $out; };
+        $want = $run(['backend' => 'reference']);
+        foreach (Skein\devices() as $d) if ($d['backend'] === 'ggml') {
+            $got = $run(['backend' => 'ggml', 'device' => $d['name']]);
+            check($got === $want, "{$d['name']}, context $len: " . json_encode($got) . ' want ' . json_encode($want));
+        }
+    }
+});
+
 t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent sequences over 3 slots all complete, take their slots first come first served, and equal their runs alone; a pool of no slot fails at once; the model\'s settings (config()) are the generator\'s from its next batch', function () {
     $backend = isset(Skein\backends()['ggml']) ? 'ggml' : 'reference';   // (ggml: its batch form permutes 5 dimensions, round 38)
     $m = mload(__DIR__ . '/data/qwen3_5-tiny', $backend);
@@ -180,6 +230,7 @@ t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent se
     foreach ($prompts as $k => $p) {
         $solo->reset();
         $want[$k] = iterator_to_array($solo->generate($p, 6), false);
+        $greedy[$k] = greedy_with_gaps($m, $p, 6, ['backend' => $backend]);   // (the gaps between the two best logits: near-ties, below)
     }
     // (e) one slot, sequences one after another: each starts from a clean slot (the recurrent states zero again at position 0)
     $m->config(['slots' => 1]);
@@ -195,7 +246,19 @@ t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent se
         return $out;
     }, range(0, 6)));
     $first = $first->getArrayCopy();
-    check($res === $want, 'equal to the runs alone: ' . json_encode($res) . ' want ' . json_encode($want));
+    // regression (round 46): step() and feed() on a pool's Generator failed with 'Typed property ... $positionT must not be accessed before initialization'
+    try { $g->step(1); check(false, 'step() on a slot pool'); } catch (LogicException $e) { check(str_contains($e->getMessage(), "'slots' => null"), $e->getMessage()); }
+    // equal to the runs alone, but for a near-tie: a batched product may sum in another order than a single row's (ggml-metal's matrix-vector
+    // kernels: every row count above 1 differs from 1 in the last bits; round 46), and greedy decoding may then take the other of two tied tokens
+    // (README-PHP.md: batched results are bit-identical only with priority 'accurate')
+    $alone = function (array $res) use ($want, $greedy) {
+        foreach ($res as $k => $got) {
+            [$gw, $gaps, $tops] = $greedy[$k];
+            $why = Skein\models\greedy_agrees($want[$k], $gw, $gaps, $tops, DType::Float32) ?? Skein\models\greedy_agrees($got, $gw, $gaps, $tops, DType::Float32);
+            check($why === null, "sequence $k equal to its run alone: $why: " . json_encode($got) . ' want ' . json_encode($want[$k]));
+        }
+    };
+    $alone($res);
     check(array_values(array_filter($first, fn($k) => $k >= 3)) === [3, 4, 5, 6], 'the waiting sequences start in the order they came: ' . json_encode($first));
     check($g->admitted === 7, 'every sequence took a slot');
     $st = $g->stats()['batching'];
@@ -203,7 +266,8 @@ t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent se
     // the model's settings are the generator's, from its next batch: two slots now (the pools made again: none is held), and the same tokens
     $m->config(['slots' => 2]);
     [$res] = run_fibers(array_map(fn($k) => fn() => iterator_to_array($g->generate($prompts[$k], 6), false), range(0, 3)));
-    check($res === array_slice($want, 0, 4) && $g->slots === 2, 'after config(slots 2): ' . $g->slots . ' slots, ' . json_encode($res));
+    check($g->slots === 2, 'after config(slots 2): ' . $g->slots . ' slots');
+    $alone($res);
     check($g->stats()['plans'][0]['policy']['priority'] === 'fastest', 'the model\'s priority');
     try { new Skein\models\Generator($m, 32, ['backend' => $backend, 'slots' => 2]); check(false, 'option slots accepted'); } catch (InvalidArgumentException $e) { check(str_contains($e->getMessage(), 'config'), $e->getMessage()); }
     $m->config(['slots' => 0]);

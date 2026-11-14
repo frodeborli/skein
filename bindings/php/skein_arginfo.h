@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 75b5f1160cdceab9b344ea4359cab2ba2d9b6390 */
+ * Stub hash: f35a2458285846f144fe30965fc07d0824ddcd5f */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
@@ -41,7 +41,7 @@ ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_flip, 0, 1, Skein\\Expression, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL, NULL)
-	ZEND_ARG_TYPE_MASK(0, axes, MAY_BE_LONG|MAY_BE_ARRAY|MAY_BE_NULL, "null")
+	ZEND_ARG_TYPE_MASK(0, axis, MAY_BE_LONG|MAY_BE_ARRAY|MAY_BE_NULL, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_update_slice, 0, 3, Skein\\Expression, 0)

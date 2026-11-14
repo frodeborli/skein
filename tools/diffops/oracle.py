@@ -1,4 +1,4 @@
-"""tools/diffops/oracle.py <run dir>... --doc <coverage.md> [--json <results.json>]
+"""tools/diffops/oracle.py <run dir>[=<machine>]... --doc <coverage.md> [--json <results.json>]
 
 Checks what tools/diffops/run.php wrote (one directory per process: the same seeded cases, each run on some targets) against torch in Float64:
 each operation's results rounded once to the result's dtype, and the gradients of the same loss. Status per case and target:
@@ -468,9 +468,11 @@ def main():
     dirs = [x for i, x in enumerate(args) if not x.startswith('--') and (i == 0 or args[i - 1] not in ('--doc', '--json'))]
     cases = {}   # id -> (label, op, {target: result})
     targets = []
-    for root in dirs:
+    for arg in dirs:
+        root, _, machine = arg.partition('=')   # (a run on another machine: its targets are named '<machine>:<target>', its own columns)
+        name = (lambda t: machine + ':' + t) if machine else (lambda t: t)
         idx = json.load(open(os.path.join(root, 'index.json')))
-        targets += [t for t in idx['targets'] if t not in targets]
+        targets += [name(t) for t in idx['targets'] if name(t) not in targets]
         for cid in idx['cases']:
             d = os.path.join(root, cid)
             case = json.load(open(os.path.join(d, 'case.json')))
@@ -478,7 +480,7 @@ def main():
                 if not isinstance(case.get(key), dict): case[key] = {}
             e = cases.setdefault(cid, {'label': case['label'], 'op': case['op'], 'res': {}, 'build': case.get('build_error'), 'gbuild': case.get('grad_build_error')})
             if case.get('build_error'): continue
-            e['res'].update(check_case(d, case))
+            e['res'].update({name(t): r for t, r in check_case(d, case).items()})
     bad = 0
     matrix = {}   # op -> target -> what -> counter
     lines = []

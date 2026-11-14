@@ -318,7 +318,7 @@ $model = Skein\models\load('path/to/model');
 $train = new Trainer($model,
     loss: fn($out, $batch) => Skein\cross_entropy($out['logits'], $batch['targets']),
     optimizer: new AdamW(lr: 1e-2, weightDecay: 1e-2, clipNorm: 1.0),
-    schedule: Schedule::warmupCosine(peak: 1e-2, warmup: 3, steps: 40));
+    schedule: Schedule::warmupCosine(lr: 1e-2, warmup: 3, steps: 40));
 foreach ($texts as $tokens) $loss = $train->step(next_token_batch($tokens));
 $train->save('ckpt/');
 $train = Trainer::resume('ckpt/', loss: fn($out, $batch) => ...);

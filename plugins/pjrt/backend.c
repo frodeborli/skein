@@ -80,6 +80,31 @@ static void buf_free(PJRT_Buffer *b)
 	api->PJRT_Buffer_Destroy(&d);
 }
 
+/* a CUDA device's identity through the CUDA driver (libcuda, loaded if present): the UUID as 32 hex digits, as the ggml plugin names the card
+ * (NVML's UUID, the same 16 bytes), and its memory. PJRT's C API has neither; its local hardware id is the CUDA ordinal. False: not found */
+static bool cuda_identity(int ordinal, char *hex, size_t hexlen, uint64_t *bytes)
+{
+	typedef int (*init_fn)(unsigned);
+	typedef int (*get_fn)(int *, int);
+	typedef int (*uuid_fn)(unsigned char *, int);
+	typedef int (*mem_fn)(size_t *, int);
+	static void *cu;
+	if (!cu) cu = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+	if (!cu) return false;
+	init_fn init = (init_fn)dlsym(cu, "cuInit");
+	get_fn get = (get_fn)dlsym(cu, "cuDeviceGet");
+	uuid_fn uuid = (uuid_fn)dlsym(cu, "cuDeviceGetUuid_v2");
+	if (!uuid) uuid = (uuid_fn)dlsym(cu, "cuDeviceGetUuid");
+	mem_fn mem = (mem_fn)dlsym(cu, "cuDeviceTotalMem_v2");
+	int dev;
+	unsigned char u[16];
+	if (!init || !get || !uuid || init(0) != 0 || get(&dev, ordinal) != 0 || uuid(u, dev) != 0 || hexlen < 33) return false;
+	for (int i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", u[i]);
+	size_t total = 0;
+	*bytes = mem && mem(&total, dev) == 0 ? (uint64_t)total : 0;
+	return true;
+}
+
 /* ---- the plugin and its client, loaded on first use ---- */
 
 static const char *default_plugin(void)
@@ -134,7 +159,17 @@ static bool ensure_client(void)
 		for (size_t i = 0; i < ad.num_addressable_devices && ndev < MAXDEV; i++) {
 			pdev[ndev] = ad.addressable_devices[i];
 			snprintf(dnames[ndev], sizeof dnames[0], "pjrt-%s:%zu", platform, ndev);
-			snprintf(dphys[ndev], sizeof dphys[0], "%s:%zu", platform, ndev);   /* (no UUID from the C API: not the same physical id as the other backends' view of the card) */
+			snprintf(dphys[ndev], sizeof dphys[0], "%s:%zu", platform, ndev);   /* (no UUID from the C API; a CUDA card's from the driver below) */
+			uint64_t dmem = 0;
+			{   /* CUDA: the card's UUID (the physical id every plugin gives it, so the planner sees one card under pjrt and ggml) and memory */
+				PJRT_Device_LocalHardwareId_Args lh = { .struct_size = PJRT_Device_LocalHardwareId_Args_STRUCT_SIZE, .device = pdev[ndev] };
+				char hex[48];
+				uint64_t b = 0;
+				if (!strcmp(platform, "cuda") && !perr(api->PJRT_Device_LocalHardwareId(&lh), eb, sizeof eb) && cuda_identity(lh.local_hardware_id, hex, sizeof hex, &b)) {
+					snprintf(dphys[ndev], sizeof dphys[0], "%s", hex);
+					dmem = b;
+				}
+			}
 			{
 				PJRT_Device_GetDescription_Args gd = { .struct_size = PJRT_Device_GetDescription_Args_STRUCT_SIZE, .device = pdev[ndev] };
 				if (!perr(api->PJRT_Device_GetDescription(&gd), eb, sizeof eb)) {
@@ -142,7 +177,7 @@ static bool ensure_client(void)
 					if (!perr(api->PJRT_DeviceDescription_Kind(&dk), eb, sizeof eb)) snprintf(dkind[ndev], sizeof dkind[0], "%.*s", (int)dk.device_kind_size, dk.device_kind);
 				}
 			}
-			bdevs[ndev] = (sk_backend_device){ .name = dnames[ndev], .physical_id = dphys[ndev], .dlpack_device_type = kDLExtDev, .dlpack_device_id = DEV_BASE + (int32_t)ndev, .host_accessible = false };
+			bdevs[ndev] = (sk_backend_device){ .name = dnames[ndev], .physical_id = dphys[ndev], .memory_bytes = dmem, .dlpack_device_type = kDLExtDev, .dlpack_device_id = DEV_BASE + (int32_t)ndev, .host_accessible = false };
 			ndev++;
 		}
 out:

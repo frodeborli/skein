@@ -35,7 +35,7 @@ class Parameters extends Weights
         $name = preg_replace('/\.layers\.\d+\./', '.layers.*.', $names[0], 1);
         $keep = $this->master ?? $dtype;
         if (!isset($this->inputs[$name])) {
-            foreach ($names as $n) if (isset($this->inputs[$n])) throw new \LogicException("The parameter '$n' is used alone and stacked");
+            foreach ($names as $n) if (isset($this->inputs[$n])) throw new \LogicException("The parameter '$n' is used alone and stacked: read it one way in the model (converted() or stacked()), the training graph has one input for it");
             $this->values[$name] = \Skein\contiguous(parent::stacked($names, $keep))->compute();
             $this->inputs[$name] = new Input($name, $keep, $this->values[$name]->shape->toArray());
         }
@@ -49,7 +49,7 @@ class Parameters extends Weights
         }
         $keep = $this->master ?? $dtype;
         if (isset($this->inputs[$name])) {
-            if ($this->inputs[$name]->dtype !== $keep) throw new \LogicException("The parameter '$name' is used as {$this->inputs[$name]->dtype->name} and as {$keep->name}");
+            if ($this->inputs[$name]->dtype !== $keep) throw new \LogicException("The parameter '$name' is used as {$this->inputs[$name]->dtype->name} and as {$keep->name}: read it in one dtype (cast() its value where another is needed)");
         } else {
             $this->values[$name] = \Skein\contiguous(\Skein\cast($this->get($name), $keep))->compute();
             $this->inputs[$name] = new Input($name, $keep, $this->shape($name));

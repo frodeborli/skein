@@ -272,3 +272,15 @@ t('while_loop, cond, custom_vjp, stop_gradient', function () {
     $self = function ($v) use (&$self) { return Skein\custom_vjp(fn($a) => $a['v'] * 2.0, fn($a, $out, $ct) => ['v' => $self($ct)], ['v' => $v]); };
     try { $self($y); check(false, 'a self-recursive custom_vjp'); } catch (LogicException $e) { check(str_contains($e->getMessage(), 'nested 32 deep'), $e->getMessage()); }
 });
+
+t('round 46 API names: one name per concept (flip axis:, nll_loss targets:, linear/conv weight: bias:, transformer_block dropout:, warmupCosine lr:)', function () {
+    $x = F([1, 2, 3, 4, 5, 6], [2, 3]);
+    close(flat(Skein\flip($x, axis: 1)), [3, 2, 1, 6, 5, 4]);
+    $logp = F([-1, -2, -3, -4], [2, 2]);
+    close(flat(Skein\nn\nll_loss($logp, targets: Skein\cast(F([1, 0]), DType::Int64), reduction: 'none')), [2, 3]);
+    close(flat(Skein\nn\linear($x, weight: F([1, 0, 0, 0, 1, 0], [2, 3]), bias: F([10, 20]))), [11, 22, 14, 25]);
+    close(flat(Skein\nn\conv1d(F([1, 2, 3], [1, 1, 3]), weight: F([1, 1], [1, 1, 2]), bias: F([1]))), [4, 6]);
+    close(flat(Skein\nn\conv2d(F([1, 2, 3, 4], [1, 1, 2, 2]), weight: F([1], [1, 1, 1, 1]), bias: F([0]))), [1, 2, 3, 4]);
+    check((new ReflectionFunction('Skein\nn\transformer_block'))->getParameters()[5]->name === 'dropout', 'transformer_block(dropout:)');
+    close([Skein\train\Schedule::warmupCosine(lr: 2.0, warmup: 2, steps: 4)->lr(2)], [2]);
+});

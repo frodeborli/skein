@@ -490,9 +490,3 @@ abstract class CausalLM
     /** @var ?callable(Tensor|Expression $x, string $name, Expression $y): Expression what the products of the linear layers become (a LoRA adapter: Skein\train\Lora) */
     public $adapter = null;
 }
-
-/** an Int64 tensor of one element */
-function I64(int $v): Tensor
-{
-    return Buffer::fromString(pack('q', $v))->view(DType::Int64, [1]);
-}

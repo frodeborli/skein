@@ -3,7 +3,7 @@ bin/skein-profile measures a GPU's host link as libskein's own probe does (withi
 --SKIPIF--
 <?php
 if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip backend not available');
-if (!array_filter(Skein\backends()['ggml'], fn($d) => !str_contains($d, 'cpu'))) die('skip no GPU');
+if (!array_filter(Skein\devices(), fn($d) => $d['backend'] === 'ggml' && !$d['host_accessible'])) die('skip no GPU with a memory of its own (a link to measure)');
 ?>
 --INI--
 memory_limit=-1
@@ -13,7 +13,8 @@ use Buffers\DType;
 use Skein\{Graph, Input};
 
 // the tool, in a PHP started as this one (its -n and -d extension=... options)
-$args = explode("\0", rtrim((string)file_get_contents('/proc/self/cmdline'), "\0"));
+$args = is_readable('/proc/self/cmdline') ? explode("\0", rtrim((string)file_get_contents('/proc/self/cmdline'), "\0"))
+    : preg_split('/\s+/', trim((string)shell_exec('ps -o args= -p ' . getmypid())));   // (no /proc: macOS; paths without spaces)
 $php = [];
 for ($i = 1; $i < count($args) && !str_ends_with($args[$i], '.php'); $i++) if ($args[$i] !== '-f') $php[] = escapeshellarg($args[$i]);
 $cmd = escapeshellarg(PHP_BINARY) . ' ' . implode(' ', $php) . ' ' . escapeshellarg(__DIR__ . '/../../../../bin/skein-profile') . ' --backends=ggml --no-save --json 2>/dev/null';

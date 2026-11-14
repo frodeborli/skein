@@ -931,7 +931,12 @@ static std::string cache_key(const std::string &path)
 	struct stat st;
 	char buf[128];
 	if (stat(path.c_str(), &st) != 0) return "";
-	snprintf(buf, sizeof buf, "|%lld|%lld|%lld", (long long)st.st_size, (long long)st.st_mtim.tv_sec, (long long)st.st_mtim.tv_nsec);
+#ifdef __APPLE__
+	const struct timespec &mt = st.st_mtimespec;   /* (macOS names it so; POSIX: st_mtim) */
+#else
+	const struct timespec &mt = st.st_mtim;
+#endif
+	snprintf(buf, sizeof buf, "|%lld|%lld|%lld", (long long)st.st_size, (long long)mt.tv_sec, (long long)mt.tv_nsec);
 	return path + buf;
 }
 

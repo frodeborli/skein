@@ -23,12 +23,6 @@ function qwen3_5(Weights $weights, array $config, DType $dtype = DType::Float32)
     return new Qwen3_5($weights, $config, $dtype);
 }
 
-/** copies the elements of $src into the existing tensor $dst (equal shape and dtype; either may be in device memory) */
-function copy_into(\Buffers\Tensor $dst, \Buffers\Tensor $src): void
-{
-    \Skein\copy_into($dst, $src);
-}
-
 /**
  * The model of a model directory (config.json and safetensors), or of a GGUF file (llama, qwen2, qwen3, qwen3moe, gemma3, qwen35: Skein\gguf\Weights): dispatches on "model_type". Text only:
  * the vision tower of a multimodal checkpoint is ignored.

@@ -268,7 +268,7 @@ function permute_dims(\Buffers\Tensor|Expression|int|float|bool $x, array $axes)
 function broadcast_to(\Buffers\Tensor|Expression|int|float|bool $x, array $shape): Expression {}
 function slice(\Buffers\Tensor|Expression|int|float|bool $x, array $ranges): Expression {}
 function pad(\Buffers\Tensor|Expression|int|float|bool $x, array $widths, int|float|bool $value = 0): Expression {}
-function flip(\Buffers\Tensor|Expression|int|float|bool $x, int|array|null $axes = null): Expression {}
+function flip(\Buffers\Tensor|Expression|int|float|bool $x, int|array|null $axis = null): Expression {}
 /** $start: the position of the region, one int or 0-d integer Tensor/Expression per axis */
 function update_slice(\Buffers\Tensor|Expression|int|float|bool $x, \Buffers\Tensor|Expression|int|float|bool $values, array $start): Expression {}
 

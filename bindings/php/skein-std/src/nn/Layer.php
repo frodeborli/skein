@@ -33,7 +33,7 @@ abstract class Layer
     /** $this->conv1($x) for ($this->conv1)($x): a child layer called by its property's name */
     public function __call(string $name, array $args): mixed
     {
-        $layer = public_properties($this)[$name] ?? null;
+        $layer = self::publicProperties($this)[$name] ?? null;
         if (!$layer instanceof Layer) throw new \BadMethodCallException(static::class . " has no method or layer '$name'");
         return $layer(...$args);
     }
@@ -42,7 +42,7 @@ abstract class Layer
     public function children(): array
     {
         $c = [];
-        foreach (public_properties($this) as $k => $v) {
+        foreach (self::publicProperties($this) as $k => $v) {
             if ($v instanceof Layer) $c[$k] = $v;
             elseif (is_array($v)) foreach ($v as $i => $m) if ($m instanceof Layer) $c["$k.$i"] = $m;
         }
@@ -70,7 +70,7 @@ abstract class Layer
     private function values(bool $buffers, string $prefix = ''): array
     {
         $r = [];
-        foreach (public_properties($this) as $k => $v)
+        foreach (self::publicProperties($this) as $k => $v)
             if (($v instanceof Tensor || $v instanceof Expression) && in_array($k, $this->bufferNames(), true) === $buffers) $r[$prefix . $k] = $v;
         foreach ($this->children() as $k => $m) $r += $m->values($buffers, "$prefix$k.");
         return $r;
@@ -138,7 +138,7 @@ abstract class Layer
     public function rng(): ?Rng
     {
         $found = null;
-        foreach (public_properties($this) as $v) if ($v instanceof Rng) $found = $v;
+        foreach (self::publicProperties($this) as $v) if ($v instanceof Rng) $found = $v;
         foreach ($this->children() as $m) {
             $r = $m->rng();
             if ($r && $found && $r !== $found) throw new \LogicException('The layers of one model draw from one Rng: give every Dropout the same one');
@@ -182,15 +182,15 @@ abstract class Layer
         return $r;
     }
 
+    /** an object's public properties: get_object_vars() called from no class (inside Layer it would also give Layer's protected and private ones) */
+    private static function publicProperties(object $o): array
+    {
+        return \Closure::bind(static fn() => get_object_vars($o), null, null)();
+    }
+
     private function restore(array $mode): void
     {
         $this->training = array_shift($mode);
         foreach (array_values($this->children()) as $i => $m) $m->restore($mode[$i]);
     }
-}
-
-/** an object's public properties (outside its class: get_object_vars() inside one also gives the protected and private ones) */
-function public_properties(object $o): array
-{
-    return get_object_vars($o);
 }

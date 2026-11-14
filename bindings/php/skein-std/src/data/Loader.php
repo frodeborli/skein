@@ -34,7 +34,7 @@ final class Loader
     public function __construct(public readonly Tokens $tokens, public readonly int $seq, public readonly int $batch = 0, public readonly int $seed = 0,
         public readonly bool $shuffle = true, public readonly bool $pack = true, public readonly bool $documents = false, public readonly int $pad = 0)
     {
-        if ($seq < 1 || $batch < 0) throw new \ValueError('Loader: $seq >= 1, $batch >= 0');
+        if ($seq < 1 || $batch < 0) throw new \ValueError("Loader: seq is the tokens of a row (1 or more) and batch the rows of a batch (0 or more; 0: one row without a batch axis), not seq $seq, batch $batch");
         if ($tokens->count() === 0) throw new \ValueError('Loader: no documents');
     }
 

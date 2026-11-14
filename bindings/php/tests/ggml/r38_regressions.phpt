@@ -31,6 +31,8 @@ $cases = [
     'the gradient of take with indices of two axes' => [['x' => t([6, 4], seq([6, 4])), 'i' => t([2, 3], [5, 0, 5, 1, 2, 3], DType::Int64)],
         fn($I) => Skein\grad(Skein\sum(Skein\mul(Skein\take($I['x'], $I['i'], 0), Skein\take($I['x'], $I['i'], 0))), [$I['x']]), 1e-6],
     'zero-size input and result' => [['x' => t([0, 3], [])], fn($I) => [Skein\neg($I['x']), Skein\sum($I['x'], 0)], 0],
+    'a zero-size input padded in front (round 46: ggml-metal pads at the end and rolls forward, and ggml_roll aborted on a dimension of 0, for every device of the plugin)' =>
+        [['x' => t([0, 4], [])], fn($I) => [Skein\pad($I['x'], [[0, 0], [2, 1]]), Skein\pad($I['x'], [[1, 0], [0, 0]], 3.0)], 0],
     'a product over K = 0, and its gradients (zero-size)' => [['a' => t([3, 0], []), 'b' => t([0, 2], [])],
         fn($I) => [Skein\matmul($I['a'], $I['b']), ...Skein\grad(Skein\sum(Skein\matmul($I['a'], $I['b'])), [$I['a'], $I['b']])], 0],
     'products of vectors, and their gradients' => [['v' => t([4], seq([4])), 'm' => t([4, 5], seq([4, 5])), 'n' => t([3, 4], seq([3, 4]))],

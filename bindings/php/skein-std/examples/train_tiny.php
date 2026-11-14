@@ -20,7 +20,7 @@ $loss = fn($out, $batch) => Skein\cross_entropy($out['logits'], $batch['targets'
 $train = new Trainer($model,
     loss: $loss,
     optimizer: new AdamW(lr: 1e-2, weightDecay: 1e-2, clipNorm: 1.0),
-    schedule: Schedule::warmupCosine(peak: 1e-2, warmup: 3, steps: $steps));
+    schedule: Schedule::warmupCosine(lr: 1e-2, warmup: 3, steps: $steps));
 
 // One batch: the input tokens and, shifted by one, the tokens the model should predict.
 $batch = next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5, 17, 3, 42, 8, 99, 1, 23]);

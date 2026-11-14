@@ -34,12 +34,12 @@ abstract class Schedule
     }
 
     /**
-     * The rate rises in a straight line from 0 to $peak over the first $warmup steps, then falls along half a cosine to $minFactor x $peak at step
+     * The rate rises in a straight line from 0 to $lr (the peak) over the first $warmup steps, then falls along half a cosine to $minFactor x $lr at step
      * $steps, and stays there (transformers' get_cosine_schedule_with_warmup, with a floor; a LambdaLR)
      */
-    public static function warmupCosine(float $peak, int $warmup, int $steps, float $minFactor = 0.0): self
+    public static function warmupCosine(float $lr, int $warmup, int $steps, float $minFactor = 0.0): self
     {
-        return new class($peak, $warmup, $steps, $minFactor) extends Schedule {
+        return new class($lr, $warmup, $steps, $minFactor) extends Schedule {
             public function __construct(private float $lr, private int $w, private int $t, private float $min) {}
             public function lr(int $k): float
             {

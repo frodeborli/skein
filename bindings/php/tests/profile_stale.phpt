@@ -9,7 +9,7 @@ use Skein\{Graph, Input};
 
 $fp = Skein\devices_fingerprint();
 echo $fp === Skein\devices_fingerprint() ? "the same on every call\n" : "changed between calls\n";
-echo preg_match('/^drivers\|' . preg_quote(php_uname('r'), '/') . '(\|nvidia-[0-9.]+)?;/', $fp) ? "the drivers first\n" : "no drivers: $fp\n";
+echo preg_match('/^drivers\|' . preg_quote(php_uname('r'), '/') . '(\|macos-\w+)?(\|nvidia-[0-9.]+)?;/', $fp) ? "the drivers first\n" : "no drivers: $fp\n";
 echo str_contains($fp, 'reference:cpu|host|') ? "the devices\n" : "no devices: $fp\n";
 
 $file = sys_get_temp_dir() . '/skein-profile-' . getmypid() . '.json';

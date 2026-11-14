@@ -47,6 +47,8 @@
 #include <csetjmp>
 #include <cinttypes>
 #include <unordered_set>
+#include <queue>
+#include <unordered_map>
 #include <functional>
 #include <deque>
 #include <atomic>
@@ -131,11 +133,12 @@ ggml_backend_t backend_of(int d)
 }
 
 /* Whether the device's Float32 product of `rows` rows (a batch of B) gives the Float32 result for an operand value v at x[0] and 1 + 2^-k at
- * w[0] (the rest ones, K = 32): within 2^-22 of it. v = 7e4 tests the range (Float16 staging: INF), v = 1 + 2^-20 the inputs' bits (TF32
+ * w[0] (the rest ones, K = 256: a device may pick its kernel by K, ggml-metal its batched one from K = 64 on, which K = 32 never reached, so that
+ * ggml-metal measured as Float32 and its products of more rows were not exact, round 46): within 2^-22 of it. v = 7e4 tests the range (Float16 staging: INF), v = 1 + 2^-20 the inputs' bits (TF32
  * truncates them to 11), v = 1 + 2^-10 with k = 10 whether 11-bit inputs multiply and add exactly (what mul_mat_exact() needs) */
 bool product_exact(int d, int64_t rows, int64_t B, float v, int k)
 {
-	const int64_t K = 32, N = 4;
+	const int64_t K = 256, N = 4;
 	ggml_init_params ip = { 8 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
 	ggml_context *c = ggml_init(ip);
 	ggml_tensor *w = ggml_new_tensor_3d(c, GGML_TYPE_F32, K, N, 1), *x = ggml_new_tensor_3d(c, GGML_TYPE_F32, K, rows, B);
@@ -541,6 +544,9 @@ void own_op_cpu(ggml_tensor *, int, int, void *) { fprintf(stderr, "ggml plugin:
 bool own_op(const ggml_tensor *t) { return t->op == GGML_OP_CUSTOM && ((const ggml_custom_op_params *)t->op_params)->fun == own_op_cpu; }
 /* the own operation of random numbers (its userdata): float(philox(seed, offset) >> shift), srcs seed, offset, shift (scalars) */
 char philox_own;
+/* the own operation of scatter_add on a device without GET_ROWS_BACK (its userdata): srcs m [R, M] (rows of R values), u [R, N], indices [N] (I32,
+ * not negative): m + the rows of u summed into rows indices[i], each sum from zero in the indices' order (ggml-cpu's and ggml-cuda's GET_ROWS_BACK) */
+char scatter_add_own;
 
 /* Philox4x32-10 (core's decomposition of philox, ops.cpp): the 4 words of counter block j from the offset are elements 4j .. 4j+3 */
 void philox_words(uint64_t seed, uint64_t offset, uint32_t *out, int64_t n)
@@ -1779,6 +1785,7 @@ bool Tr::step(uint32_t i)
 		ggml_tensor *t = permute(*this, f32(O(0).t), xn, axes, x.dims);
 		int64_t kept = 1, n = 1;
 		for (int a = 0; a < xn; a++) { if (red[a]) n *= x.dims[a]; else kept *= x.dims[a]; }
+		if (n == 0) { r = as_dt(filled(ne, 0.0f), dt); break; }   /* (a sum of nothing: ggml-metal's SUM_ROWS writes nothing for rows of length 0, round 46) */
 		t = ggml_sum_rows(g, ggml_reshape_2d(g, t, n, kept));
 		r = as_dt(shaped(t, ne), dt);
 		break;
@@ -1908,7 +1915,10 @@ bool Tr::step(uint32_t i)
 					}
 				}
 #endif
-				if (!float_qmm && !q8_dot) {   /* ggml-cuda and ggml-cpu would quantise the activation: the weight dequantised once, when the plan is made (ggml's to_float, then the cast's dtype: the cast exactly) */
+				/* a block type whose product the device has no kernel for (ggml-metal: NVFP4) is dequantised as well */
+				const bool no_kernel = !runs(ggml_mul_mat(g, wt, f32(cont(O(0).t))));
+				if (no_kernel) direct = false;   /* (the activation as the program has it: its own quantisation kept) */
+				if ((!float_qmm && !q8_dot) || no_kernel) {   /* ggml-cuda and ggml-cpu would quantise the activation: the weight dequantised once, when the plan is made (ggml's to_float, then the cast's dtype: the cast exactly) */
 					const uint8_t *qb = param_bytes(p, src.operands[0]);
 					if (!qb && !check) return no("a block-quantised weight that is not in host memory");
 					int64_t wne[4] = { wt->ne[0], wt->ne[1], wt->ne[2], wt->ne[3] }, n = ggml_nelements(wt);
@@ -2078,7 +2088,12 @@ bool Tr::step(uint32_t i)
 		auto pad = [&](ggml_tensor *t) {
 			if (ggml_tensor *q = runs(ggml_pad_ext(g, t, pw[0], pw[1], pw[2], pw[3], pw[4], pw[5], pw[6], pw[7]))) return q;
 			ggml_tensor *q = ggml_pad_ext(g, t, 0, pw[0] + pw[1], 0, pw[2] + pw[3], 0, pw[4] + pw[5], 0, pw[6] + pw[7]);
-			return pw[0] || pw[2] || pw[4] || pw[6] ? ggml_roll(g, q, pw[0], pw[2], pw[4], pw[6]) : q;
+			/* (ggml_roll asserts each shift below its dimension: a roll by the whole dimension is none, so each modulo it; an empty tensor has
+			 * nothing to roll. A zero-size axis padded only in front rolled by its whole length and aborted, round 46) */
+			if (!ggml_nelements(q)) return q;
+			int sh[4];
+			for (int k = 0; k < 4; k++) sh[k] = (int)(pw[2 * k] % q->ne[k]);
+			return sh[0] || sh[1] || sh[2] || sh[3] ? ggml_roll(g, q, sh[0], sh[1], sh[2], sh[3]) : q;
 		};
 		r = pad(x);
 		double c = is_floatish(dt) ? s.fv : (double)s.iv[2 * nd];
@@ -2145,8 +2160,15 @@ bool Tr::step(uint32_t i)
 		for (int a = 0; a < nd; a++) nu[nd - 1 - a] = a == s.iv[0] ? nidx : xs.dims[a];   /* (the updates with the indices' axes as one) */
 		ggml_tensor *u = ggml_reshape_4d(g, cont(f32(O(2).t)), nu[0], nu[1], nu[2], nu[3]);
 		ggml_tensor *m = outer(f32(O(0).t), k, nek), *um = outer(u, k, neu);
-		ggml_tensor *gb = ggml_get_rows_back(g, um, rows_index(s.operands[1], O(1).t, p->steps[s.operands[0]].dims[s.iv[0]]), m);   /* (negative indices count from the end) */
-		r = as_dt(outer_back(ggml_add(g, m, gb), k, nek), dt);
+		ggml_tensor *ri = rows_index(s.operands[1], O(1).t, p->steps[s.operands[0]].dims[s.iv[0]]);   /* (negative indices count from the end) */
+		ggml_tensor *sum;
+		if (ggml_tensor *gb = runs(ggml_get_rows_back(g, um, ri, m))) sum = ggml_add(g, m, gb);
+		else {   /* a device without GET_ROWS_BACK (ggml-metal): the plugin sums the rows itself, on the host, as ggml-cpu's kernel does (scatter_add_own) */
+			ggml_tensor *args[3] = { m, cont(um), cont(ri) };
+			pl->own_ops = true;
+			sum = ggml_custom_4d(g, GGML_TYPE_F32, m->ne[0], m->ne[1], 1, 1, args, 3, own_op_cpu, 1, &scatter_add_own);
+		}
+		r = as_dt(outer_back(sum, k, nek), dt);
 		break;
 	}
 	case SKOP_TOPK_VALUES: case SKOP_TOPK_INDICES: {   /* ggml's argsort (descending) of a row: the order of equal values (and of NaN) is ggml's, not the lower index first */
@@ -2618,8 +2640,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 						ss = ggml_concat(g, ggml_neg(g, half(0)), half(D / 2), 0);
 					}
 				}
-				ggml_tensor *rolled = il ? ggml_roll(g, ggml_reshape_4d(g, X, 2, D / 2, X->ne[1], X->ne[2] * X->ne[3]), 1, 0, 0, 0) : ggml_roll(g, X, (int)(D / 2), 0, 0, 0);
-				if (runs(rolled)) {
+				ggml_tensor *rolled = !ggml_nelements(X) ? nullptr   /* (no tokens: ggml_roll asserts a shift below each dimension, 0 < 0) */
+					: il ? ggml_roll(g, ggml_reshape_4d(g, X, 2, D / 2, X->ne[1], X->ne[2] * X->ne[3]), 1, 0, 0, 0) : ggml_roll(g, X, (int)(D / 2), 0, 0, 0);
+				if (rolled && runs(rolled)) {
 					if (il) rolled = ggml_reshape_4d(g, rolled, D, X->ne[1], X->ne[2], X->ne[3]);
 					ggml_tensor *c2 = perm ? ggml_reshape_4d(g, cs, D, 1, cs->ne[1], 1) : cs, *s2 = perm ? ggml_reshape_4d(g, ss, D, 1, ss->ne[1], 1) : ss;
 					int dt = st(0).dtype;
@@ -3255,6 +3278,50 @@ void export_graph(ggml_cgraph *gf, const char *path)
 /* a node that computes nothing (a view, a reshape, a permute: its memory is its source's) */
 bool no_op(const ggml_tensor *t) { return t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE; }
 
+/* a write in place after every read of the memory it writes. A node that writes into memory it does not own (set_rows into a slot pool,
+ * attention_kv's caches, an optimizer step's state: its result a view of that memory) and a node that reads the same memory without being
+ * downstream of the write have no edge between them in ggml's graph, and an order made for memory (order_for_memory()) or by expanding the
+ * results one after another may put the write first. Round 46: a Qwen3.5 prefill of 3 or more tokens wanting only the new states wrote a
+ * layer's convolution state (new = the last 3 rows of [old; x]: x alone, so the old state, read by the convolution, is not upstream of the
+ * write) before the convolution read the old one, on the Mac, where the allocator measured another order smallest. The nodes are put in a
+ * stable topological order (the order they had, where the edges allow) with an edge from each such read to the write */
+void writes_after_reads(ggml_cgraph *gf)
+{
+	const int n = ggml_graph_n_nodes(gf);
+	std::unordered_map<const ggml_tensor *, int> at;
+	for (int k = 0; k < n; k++) at[ggml_graph_node(gf, k)] = k;
+	auto mem = [](const ggml_tensor *t) { return t->view_src ? t->view_src : t; };
+	std::unordered_map<const ggml_tensor *, std::vector<int>> writers;   /* memory -> the nodes that write into it */
+	for (int k = 0; k < n; k++) { ggml_tensor *t = ggml_graph_node(gf, k); if (t->view_src && !no_op(t)) writers[t->view_src].push_back(k); }
+	if (writers.empty()) return;
+	std::vector<std::vector<int>> next(n);   /* data edges and the added ones */
+	std::vector<int> need(n, 0);
+	for (int k = 0; k < n; k++) {
+		ggml_tensor *t = ggml_graph_node(gf, k);
+		for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j] && t->src[j] != t) { auto it = at.find(t->src[j]); if (it != at.end()) { next[it->second].push_back(k); need[k]++; } }
+	}
+	bool added = false;
+	for (auto &[m, ws] : writers) for (int w : ws) {
+		std::vector<char> down(n, 0);   /* the nodes downstream of the write: they read what it wrote */
+		std::vector<int> stk{ w };
+		while (!stk.empty()) { int x = stk.back(); stk.pop_back(); for (int y : next[x]) if (!down[y]) { down[y] = 1; stk.push_back(y); } }
+		for (int k = 0; k < n; k++) {
+			ggml_tensor *t = ggml_graph_node(gf, k);
+			if (k == w || down[k] || no_op(t)) continue;
+			bool reads = false;
+			for (int j = 0; j < GGML_MAX_SRC && !reads; j++) reads = t->src[j] && t->src[j] != t && mem(t->src[j]) == m;
+			if (reads) { next[k].push_back(w); need[w]++; added = true; }
+		}
+	}
+	if (!added) return;
+	std::priority_queue<int, std::vector<int>, std::greater<int>> ready;
+	for (int k = 0; k < n; k++) if (!need[k]) ready.push(k);
+	std::vector<ggml_tensor *> order;
+	while (!ready.empty()) { int k = ready.top(); ready.pop(); order.push_back(ggml_graph_node(gf, k)); for (int y : next[k]) if (!--need[y]) ready.push(y); }
+	if ((int)order.size() != n) return;   /* (a cycle: a read downstream of another write of the same memory; left as it is) */
+	for (int k = 0; k < n; k++) gf->nodes[k] = order[k];
+}
+
 /* the own nodes of a graph as early as their operands allow, each with the views it reads: own nodes that read the same values (a layer's gate and
  * up products, its q, k and v) come together, and ggml computes the graph in fewer parts (compute_own_ops). The other nodes keep their order */
 void group_own_ops(ggml_cgraph *gf)
@@ -3326,6 +3393,25 @@ ggml_status compute_own_ops(Plan *pl)
 			ggml_backend_tensor_set(t, f.data(), 0, n * sizeof(float));
 			continue;
 		}
+		if (((const ggml_custom_op_params *)t->op_params)->userdata == &scatter_add_own) {
+			ggml_backend_synchronize(pl->be);
+			const ggml_tensor *u = t->src[1], *ix = t->src[2];
+			int64_t R = x->ne[0], M = x->ne[1], N = ix->ne[0];
+			std::vector<float> mv(R * M), uv(R * N), acc(R * M, 0.0f);
+			std::vector<int32_t> iv(N);
+			ggml_backend_tensor_get(x, mv.data(), 0, mv.size() * sizeof(float));
+			ggml_backend_tensor_get(u, uv.data(), 0, uv.size() * sizeof(float));
+			ggml_backend_tensor_get(ix, iv.data(), 0, iv.size() * sizeof(int32_t));
+			for (int64_t i = 0; i < N; i++) {
+				if (iv[i] < 0 || iv[i] >= M) return GGML_STATUS_FAILED;   /* (out of range: the plan's index checks say so before) */
+				float *d = &acc[(size_t)iv[i] * R];
+				const float *src = &uv[(size_t)i * R];
+				for (int64_t e = 0; e < R; e++) d[e] += src[e];
+			}
+			for (size_t e = 0; e < mv.size(); e++) mv[e] += acc[e];
+			ggml_backend_tensor_set(t, mv.data(), 0, mv.size() * sizeof(float));
+			continue;
+		}
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		const bool det = ((const ggml_custom_op_params *)t->op_params)->userdata != nullptr;
 		if (skein_q4k_mma_mul(pl->be, w->data, (const float *)x->data, (float *)t->data, x->ne[0], t->ne[0], t->ne[1], det) != 0) return GGML_STATUS_FAILED;
@@ -3372,8 +3458,12 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 				}
 				if (!same_memory(dg->t, gt ? gt->t : nullptr)) {   /* the input's contents into it */
 					if (gt && gt->dev == pl->dev) ggml_backend_tensor_copy(gt->t, dg->t);
-					else if (t->dl_tensor.device.device_type == kDLCPU && contiguous(t->dl_tensor)) ggml_backend_tensor_set(dg->t, (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset, 0, ggml_nbytes(dg->t));
+					else if (t->dl_tensor.device.device_type == kDLCPU && contiguous(t->dl_tensor)) {
+						ggml_backend_tensor_set(dg->t, (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset, 0, ggml_nbytes(dg->t));
+						if (is.layout == LAYOUT_HEADS_T) heads_transpose(dg->t, pl->dev);   /* (from the host: into ggml's order, as an input's) */
+					}
 					else return fail(SK_E_UNSUPPORTED, "ggml: a cache from another device (input %d, device %d, here %d)", (int)is.index, gt ? gt->dev : -1, pl->dev);
+					dg->layout = is.layout;
 				}
 				restore.push_back({ leaf, { leaf->data, leaf->buffer } });
 				leaf->data = dg->t->data; leaf->buffer = dg->buf;
@@ -3483,6 +3573,17 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		if (!dg || dg->dev != pl->dev || ggml_nbytes(dg->t) != ggml_nbytes(o.t) || o.t->view_src || o.t->op == GGML_OP_NONE || !ggml_is_contiguous(o.t)) continue;
 		bool twice = false;   /* a node that is two results, or a destination given twice: copied as before */
 		for (size_t j = 0; j < pl->outs.size(); j++) if (j != k && (pl->outs[j].t == o.t || outputs[j] == outputs[k])) twice = true;
+		/* a destination that is an input's memory too (computeInto() with a state as its own destination): copied after the run, as the
+		 * node computing there would overwrite the input while other nodes still read it (round 46: a Qwen3.5 prefill of 3 tokens wrote a
+		 * convolution state, the last 3 rows of [old; x], before the convolution read the old one; which came first was the order ggml's
+		 * allocator found smallest, another on Apple's Metal than on the CUDA, Vulkan and x86 CPU devices) */
+		const uint8_t *d0 = (const uint8_t *)dg->t->data, *d1 = d0 + ggml_nbytes(dg->t);
+		for (const InSpec &is : pl->ins) {
+			GT *ig = gt_of(inputs[is.index]);
+			if (!ig || ig->buf != dg->buf) continue;
+			const uint8_t *i0 = (const uint8_t *)ig->t->data, *i1 = i0 + ggml_nbytes(ig->t);
+			if (i0 < d1 && d0 < i1) twice = true;
+		}
 		if (twice) continue;
 		restore.push_back({ o.t, { o.t->data, o.t->buffer } });
 		o.t->data = dg->t->data; o.t->buffer = dg->buf;
@@ -3618,11 +3719,21 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	for (size_t k = 0; k < pl->outs.size() && st == SK_OK; k++) {
 		OutSpec &o = pl->outs[k];
 		const sk_step &s = p->steps[o.step];
+		DLManagedTensorVersioned *dst = outputs[k];
 		if (o.alias_input >= 0) {   /* written in place into the bound memory */
+			if (made[k] && dst) {   /* a destination in host memory (round 46: it was left as it was, and the new device tensor handed back
+			                         * instead, which computeInto() drops: a slot pool in host memory, as the Generator keeps it with unified
+			                         * memory (Apple), never advanced) */
+				GT *mg = gt_of(made[k]);
+				if (dst->dl_tensor.device.device_type != kDLCPU || !contiguous(dst->dl_tensor)) { st = fail(SK_E_UNSUPPORTED, "ggml: a destination in memory it cannot write"); break; }
+				uint8_t *d = (uint8_t *)dst->dl_tensor.data + dst->dl_tensor.byte_offset;
+				get_held(mg->t, s.dtype, d, s.ndim ? s.dims[s.ndim - 1] : 1);
+				if (mg->layout == LAYOUT_HEADS_T) heads_transpose_host((float *)d, mg->t->ne[0], ggml_nelements(mg->t) / (mg->t->ne[0] * mg->t->ne[0]));
+				continue;   /* (made[k] freed below) */
+			}
 			if (made[k]) { outputs[k] = made[k]; made[k] = nullptr; }
 			continue;
 		}
-		DLManagedTensorVersioned *dst = outputs[k];
 		GT *dg = gt_of(dst);
 		if (dg && dg->dev == pl->dev && ggml_nbytes(dg->t) == ggml_nbytes(o.t)) {
 			if (!same_memory(dg->t, o.t)) copy_any_layout(o.t, dg->t);
@@ -3753,6 +3864,7 @@ bool order_for_memory(Plan *pl)
 		for (ggml_tensor *t : order) ggml_build_forward_expand(gf, t);
 		if (pl->be->iface.graph_optimize) pl->be->iface.graph_optimize(pl->be, gf);   /* (as compile() does to the first order) */
 		if (pl->own_ops) group_own_ops(gf);
+		writes_after_reads(gf);
 	};
 	auto real = [](const ggml_tensor *t, int j) { return t->src[j] && t->src[j] != t; };   /* (ggml_cast() names its result as its own second source) */
 	std::unordered_map<const ggml_tensor *, int> depth;   /* the longest chain of nodes behind each */
@@ -3863,6 +3975,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	static_assert(sizeof(((ggml_backend_i *)nullptr)->graph_optimize) == sizeof(void (*)(ggml_backend_t, ggml_cgraph *)), "ggml_backend_i.graph_optimize");
 	if (pl->be->iface.graph_optimize) pl->be->iface.graph_optimize(pl->be, pl->gf);
 	if (pl->own_ops) group_own_ops(pl->gf);
+	writes_after_reads(pl->gf);
 
 
 	/* weights the graph does not read are not uploaded: a block-quantised weight replaced by its dequantisation

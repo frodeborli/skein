@@ -47,6 +47,7 @@ function targets(?array $only): array
         $device = null;
         if ($n !== 'cpu') {
             if ($b === 'ggml') $device = new Skein\ggml\Device($n);
+            elseif ($b === 'pjrt') $device = new Skein\pjrt\Device($n);   // (without it pjrt's inputs stayed on the host: every timed run uploaded them, 0.7 GB/s, round 46)
         }
         $kind = $n === 'cpu' ? 'cpu' : explode(':', $n)[0];
         $t[] = ['key' => "$b:$n", 'phys' => (string)($d['physical_id'] ?? ''), 'backend' => $b, 'opts' => ['device' => $n], 'device' => $device, 'kind' => $kind,

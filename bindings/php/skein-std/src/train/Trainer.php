@@ -17,7 +17,7 @@ use Skein\nn\Layer;
  *   $train = new Trainer($model,
  *       loss: fn($out, $batch) => Skein\cross_entropy($out['scores'], $batch['labels']),
  *       optimizer: new AdamW(lr: 1e-2, weightDecay: 1e-2, clipNorm: 1.0),
- *       schedule: Schedule::warmupCosine(peak: 1e-2, warmup: 3, steps: 40));
+ *       schedule: Schedule::warmupCosine(lr: 1e-2, warmup: 3, steps: 40));
  *   foreach ($batches as $batch) $loss = $train->step($batch);   // $batch: ['points' => Tensor, 'labels' => Tensor]
  *   $train->save('ckpt/');
  *   $train = Trainer::resume('ckpt/', loss: ..., model: $model);

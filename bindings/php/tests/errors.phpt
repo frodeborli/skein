@@ -61,9 +61,9 @@ ValueError: Skein\pad(): Argument #2 ($widths) widths must be non-negative ints
 TypeError: Skein\pad(): Argument #2 ($widths) must be a list of [before, after] pairs
 TypeError: Skein\pad(): Argument #3 ($value) the float value does not fit a Int32 tensor; use cast()
 TypeError: Skein\pad(): Argument #3 ($value) a bool tensor can only hold bool values
-ValueError: Skein\flip(): Argument #2 ($axes) axis 2 is out of bounds for a tensor of 2 dimensions
-ValueError: Skein\flip(): Argument #2 ($axes) contains axis 0 twice
-TypeError: Skein\flip(): Argument #2 ($axes) must be of type int|array|null, string given
+ValueError: Skein\flip(): Argument #2 ($axis) axis 2 is out of bounds for a tensor of 2 dimensions
+ValueError: Skein\flip(): Argument #2 ($axis) contains axis 0 twice
+TypeError: Skein\flip(): Argument #2 ($axis) must be of type int|array|null, string given
 ValueError: update_slice(): the region does not fit axis 1 (length 3)
 ValueError: update_slice(): the region does not fit axis 0 (length 2)
 TypeError: update_slice(): the values are Int32 but the tensor is Float32; cast() the values to Float32

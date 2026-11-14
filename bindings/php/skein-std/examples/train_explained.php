@@ -46,7 +46,7 @@ $step = $opt->graph($loss, $model->parameterInputs())->withBackend($backend, $op
 $state = $opt->state($weights);   // the running averages, zeros at first
 
 // 8. The learning rate per step: up from 0 over 3 steps, then down along half a cosine.
-$schedule = Schedule::warmupCosine(peak: 1e-2, warmup: 3, steps: $steps);
+$schedule = Schedule::warmupCosine(lr: 1e-2, warmup: 3, steps: $steps);
 
 for ($k = 1; $k <= $steps; $k++) {
     $opt->lr = $schedule->lr($k - 1);

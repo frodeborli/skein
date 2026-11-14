@@ -3,4 +3,6 @@
 # ggml tests skip without its ggml plugin.
 B=${BUILD:-/tmp/skein-build}
 export SKEIN_PLUGIN_PATH=${SKEIN_PLUGIN_PATH:-$B/cmake/plugins/ggml/libskein-backend-ggml.so}
-exec php -n -d extension=intl -d extension=mbstring -d extension=$B/buffers/modules/buffers.so -d extension=$B/php/modules/skein.so "$(dirname "$0")/run.php" "$@"
+exts=
+for e in intl mbstring; do php -n -m | grep -qx "$e" || exts="$exts -d extension=$e"; done   # (shared at home; compiled in elsewhere, Homebrew's PHP: loading them again warns at every start)
+exec php -n $exts -d extension=$B/buffers/modules/buffers.so -d extension=$B/php/modules/skein.so "$(dirname "$0")/run.php" "$@"

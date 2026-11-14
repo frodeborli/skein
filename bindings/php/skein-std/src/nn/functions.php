@@ -13,10 +13,10 @@ use Skein\train\Rng;
 use function Skein\{matmul, permute_dims, take, reshape, slice, pad, concat, cast, attention, layer_norm, gelu, silu, less};
 
 /** x W^T (+ b): torch.nn.functional.linear */
-function linear(Tensor|Expression $x, Tensor|Expression $w, Tensor|Expression|null $b = null): Expression
+function linear(Tensor|Expression $x, Tensor|Expression $weight, Tensor|Expression|null $bias = null): Expression
 {
-    $y = matmul($x, permute_dims($w, [1, 0]));
-    return $b === null ? $y : $y + $b;
+    $y = matmul($x, permute_dims($weight, [1, 0]));
+    return $bias === null ? $y : $y + $bias;
 }
 
 /** the rows of $table at $ids: torch.nn.functional.embedding */
@@ -41,10 +41,10 @@ function dropout(Tensor|Expression $x, float $p, Rng $rng, bool $training = true
  * conv1d (torch.nn.functional.conv1d, groups 1): x [N, C, L], w [O, C, K] (+ b [O]); stride, padding (zeros), dilation. Composed: the K shifted
  * views of x (strided slices) stacked into [N, C K, L'] and one product with w [O, C K].
  */
-function conv1d(Tensor|Expression $x, Tensor|Expression $w, Tensor|Expression|null $b = null, int $stride = 1, int $padding = 0, int $dilation = 1): Expression
+function conv1d(Tensor|Expression $x, Tensor|Expression $weight, Tensor|Expression|null $bias = null, int $stride = 1, int $padding = 0, int $dilation = 1): Expression
 {
     [$n, $c, $l] = $x->shape->toArray();
-    [$o, $cw, $k] = $w->shape->toArray();
+    [$o, $cw, $k] = $weight->shape->toArray();
     if ($cw !== $c) throw new \ValueError("conv1d(): the weight has $cw input channels, x $c (groups other than 1: not here)");
     if ($padding) $x = pad($x, [[0, 0], [0, 0], [$padding, $padding]]);
     $lp = $l + 2 * $padding;
@@ -52,18 +52,18 @@ function conv1d(Tensor|Expression $x, Tensor|Expression $w, Tensor|Expression|nu
     $cols = [];
     for ($i = 0; $i < $k; $i++) $cols[] = reshape(slice($x, [[null, null], [null, null], [$i * $dilation, $i * $dilation + $stride * ($lo - 1) + 1, $stride]]), [$n, $c, 1, $lo]);
     $col = reshape(concat($cols, 2), [$n, $c * $k, $lo]);
-    $y = matmul(reshape($w, [$o, $c * $k]), $col);   /* [N, O, L'] */
-    return $b === null ? $y : $y + reshape($b, [1, $o, 1]);
+    $y = matmul(reshape($weight, [$o, $c * $k]), $col);   /* [N, O, L'] */
+    return $bias === null ? $y : $y + reshape($bias, [1, $o, 1]);
 }
 
 /** conv2d (torch.nn.functional.conv2d, groups 1): x [N, C, H, W], w [O, C, KH, KW] (+ b [O]); the same composition over KH KW shifted views */
-function conv2d(Tensor|Expression $x, Tensor|Expression $w, Tensor|Expression|null $b = null, array|int $stride = 1, array|int $padding = 0, array|int $dilation = 1): Expression
+function conv2d(Tensor|Expression $x, Tensor|Expression $weight, Tensor|Expression|null $bias = null, array|int $stride = 1, array|int $padding = 0, array|int $dilation = 1): Expression
 {
     [$sh, $sw] = is_array($stride) ? $stride : [$stride, $stride];
     [$ph, $pw] = is_array($padding) ? $padding : [$padding, $padding];
     [$dh, $dw] = is_array($dilation) ? $dilation : [$dilation, $dilation];
     [$n, $c, $h, $wd] = $x->shape->toArray();
-    [$o, $cw, $kh, $kw] = $w->shape->toArray();
+    [$o, $cw, $kh, $kw] = $weight->shape->toArray();
     if ($cw !== $c) throw new \ValueError("conv2d(): the weight has $cw input channels, x $c (groups other than 1: not here)");
     if ($ph || $pw) $x = pad($x, [[0, 0], [0, 0], [$ph, $ph], [$pw, $pw]]);
     $ho = intdiv($h + 2 * $ph - $dh * ($kh - 1) - 1, $sh) + 1;
@@ -72,8 +72,8 @@ function conv2d(Tensor|Expression $x, Tensor|Expression $w, Tensor|Expression|nu
     for ($i = 0; $i < $kh; $i++) for ($j = 0; $j < $kw; $j++)
         $cols[] = reshape(slice($x, [[null, null], [null, null], [$i * $dh, $i * $dh + $sh * ($ho - 1) + 1, $sh], [$j * $dw, $j * $dw + $sw * ($wo - 1) + 1, $sw]]), [$n, $c, 1, $ho * $wo]);
     $col = reshape(concat($cols, 2), [$n, $c * $kh * $kw, $ho * $wo]);
-    $y = reshape(matmul(reshape($w, [$o, $c * $kh * $kw]), $col), [$n, $o, $ho, $wo]);
-    return $b === null ? $y : $y + reshape($b, [1, $o, 1, 1]);
+    $y = reshape(matmul(reshape($weight, [$o, $c * $kh * $kw]), $col), [$n, $o, $ho, $wo]);
+    return $bias === null ? $y : $y + reshape($bias, [1, $o, 1, 1]);
 }
 
 /**
@@ -232,10 +232,10 @@ function mlp(Tensor|Expression $x, array $p, string $activation = 'gelu'): Expre
 
 /**
  * A pre-norm transformer block (GPT-2's): x + proj(attention(ln1(x))), then + mlp(ln2(...)); x [B, T, D], $heads heads, causal. $p: ln1.weight, ln1.bias,
- * attn.weight [3D, D], attn.bias, proj.weight, proj.bias, ln2.weight, ln2.bias, fc1.*, fc2.* (mlp()). Dropout ($rng, $p_drop) after the attention
+ * attn.weight [3D, D], attn.bias, proj.weight, proj.bias, ln2.weight, ln2.bias, fc1.*, fc2.* (mlp()). Dropout ($rng, $dropout) after the attention
  * and the MLP when training. $masked: which keys each position may NOT look at (Bool [T, T] or [B, 1, T, T], true: masked, PyTorch's boolean attn_mask; an encoder's padding), as attention()'s.
  */
-function transformer_block(Tensor|Expression $x, array $p, int $heads, bool $causal = true, ?Rng $rng = null, float $pDrop = 0.0, string $activation = 'gelu_tanh',
+function transformer_block(Tensor|Expression $x, array $p, int $heads, bool $causal = true, ?Rng $rng = null, float $dropout = 0.0, string $activation = 'gelu_tanh',
     Tensor|Expression|null $masked = null): Expression
 {
     [$b, $t, $d] = $x->shape->toArray();
@@ -244,10 +244,10 @@ function transformer_block(Tensor|Expression $x, array $p, int $heads, bool $cau
     $part = fn(int $k) => permute_dims(reshape(slice($qkv, [[null, null], [null, null], [$k * $d, ($k + 1) * $d]]), [$b, $t, $heads, $hd]), [0, 2, 1, 3]);
     $a = reshape(permute_dims(attention($part(0), $part(1), $part(2), $masked, null, $causal), [0, 2, 1, 3]), [$b, $t, $d]);
     $a = linear($a, $p['proj.weight'], $p['proj.bias'] ?? null);
-    if ($rng) $a = dropout($a, $pDrop, $rng);
+    if ($rng) $a = dropout($a, $dropout, $rng);
     $x = $x + $a;
     $m = mlp(layer_norm($x, $p['ln2.weight'], $p['ln2.bias'] ?? null), $p, $activation);
-    if ($rng) $m = dropout($m, $pDrop, $rng);
+    if ($rng) $m = dropout($m, $dropout, $rng);
     return $x + $m;
 }
 
@@ -292,10 +292,10 @@ function binary_cross_entropy_with_logits(Tensor|Expression $x, Tensor|Expressio
 }
 
 /** -logp[i, target_i] of log-probabilities [N, C] and Int64 targets [N]: F.nll_loss (no weights, no ignore_index) */
-function nll_loss(Tensor|Expression $logp, Tensor|Expression $target, string $reduction = 'mean'): Tensor|Expression
+function nll_loss(Tensor|Expression $logp, Tensor|Expression $targets, string $reduction = 'mean'): Tensor|Expression
 {
-    $picked = \Skein\take_along_axis($logp, \Skein\reshape($target, [$target->shape->toArray()[0], 1]), 1);
-    return reduce_loss(-\Skein\reshape($picked, [$target->shape->toArray()[0]]), $reduction);
+    $picked = \Skein\take_along_axis($logp, \Skein\reshape($targets, [$targets->shape->toArray()[0], 1]), 1);
+    return reduce_loss(-\Skein\reshape($picked, [$targets->shape->toArray()[0]]), $reduction);
 }
 
 /** sum q (log q - log p) of log-probabilities $logp (the input) and probabilities $q (the target): F.kl_div(logp, q); 'batchmean' divides the

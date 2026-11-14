@@ -232,14 +232,14 @@ final class Generator
         $this->sync();
         $k = $this->mtpK;
         if ($this->position + $k + 1 > $this->maxLen) {
-            throw new \OverflowException("The context of {$this->maxLen} tokens is full");
+            throw new \OverflowException("The context of {$this->maxLen} tokens is full: reset() the Generator, or make it with a larger maxLen (its second argument)");
         }
         if ($tokens !== null) {
             $this->put($this->tokenT, Buffer::fromString(pack('q*', ...$tokens))->view(DType::Int64, [$k + 1]));
             $this->put($this->positionT, self::scalar($this->position));
         } else {   // the tokens and the position of this round are what the last one computed: device to device, no upload
-            copy_into($this->tokenT, $this->nextTokensT);
-            copy_into($this->positionT, $this->nextPositionT);
+            \Skein\copy_into($this->tokenT, $this->nextTokensT);
+            \Skein\copy_into($this->positionT, $this->nextPositionT);
         }
         if ($this->fixedNow !== $fixed) {
             $this->put($this->fixedT, self::scalar($fixed));
@@ -453,7 +453,7 @@ final class Generator
         }
         $this->sync();
         if ($n > $this->slots) {
-            throw new \Skein\DoesNotFitException("$n slots asked of a pool of {$this->slots}");
+            throw new \Skein\DoesNotFitException("$n slots asked of a pool of {$this->slots}: ask for fewer, or set more on the model (\$model->config(['slots' => $n]))");
         }
         if (count($this->freeSlots) < $n || $this->slotWaiters) {
             $waiter = \Skein\waiter();
@@ -498,7 +498,7 @@ final class Generator
     {
         $n = count($prompt);
         if ($n > $this->maxLen) {
-            throw new \OverflowException("A prompt of $n tokens in a context of {$this->maxLen}");
+            throw new \OverflowException("A prompt of $n tokens in a context of {$this->maxLen}: make the Generator with a larger maxLen (its second argument), or shorten the prompt");
         }
         [$slot] = $this->acquireSlots(1);
         try {
@@ -549,7 +549,7 @@ final class Generator
         $this->sync();
         $n = count($tokens);
         if ($seq->position + $n > $this->maxLen) {
-            throw new \OverflowException("The context of {$this->maxLen} tokens is full");
+            throw new \OverflowException("The context of {$this->maxLen} tokens is full: reset() the Generator, or make it with a larger maxLen (its second argument)");
         }
         $seq->posT = self::scalar($seq->position);
         $inputs = ['positions' => $seq->posT, 'slots' => $seq->slotT] + $this->state;
@@ -586,7 +586,7 @@ final class Generator
     /** $dst (host or device memory, fixed address) gets the elements of $src */
     private function put(Tensor $dst, Tensor $src): void
     {
-        copy_into($dst, $src);
+        \Skein\copy_into($dst, $src);
     }
 
     /** the zeroed state again: a new sequence */
@@ -594,7 +594,7 @@ final class Generator
     {
         $this->position = 0;
         foreach ($this->model->newState($this->maxLen) as $k => $fresh) {
-            copy_into($this->state[$k], $fresh);
+            \Skein\copy_into($this->state[$k], $fresh);
         }
     }
 
@@ -640,10 +640,13 @@ final class Generator
     /** $tokens through decoder() at the next position: the states advance by count($tokens); the outputs of the last token (see step()) */
     private function run(array $tokens, bool $logits = false): ?int
     {
+        if ($this->slots > 0) {
+            throw new \LogicException("step() and feed() drive one sequence, and this Generator serves a pool of {$this->slots} slots (the model's setting slots): use generate(), or make the Generator after \$model->config(['slots' => null])");
+        }
         $this->sync();
         $n = count($tokens);
         if ($this->position + $n > $this->maxLen) {
-            throw new \OverflowException("The context of {$this->maxLen} tokens is full");
+            throw new \OverflowException("The context of {$this->maxLen} tokens is full: reset() the Generator, or make it with a larger maxLen (its second argument)");
         }
         $this->put($this->positionT, self::scalar($this->position));
         $inputs = ['position' => $this->positionT] + $this->state;
@@ -759,7 +762,7 @@ final class Generator
         $stop = $sampling['stop'] ?? [];
         $sampler = $temp > 0 ? new Sampler($temp, (float)($sampling['top_p'] ?? 1.0), (int)($sampling['top_k'] ?? 0), $sampling['seed'] ?? null) : null;
         if (!$prompt) {
-            throw new \InvalidArgumentException('The prompt is empty');
+            throw new \InvalidArgumentException('generate(): the prompt is empty: give at least one token (the BOS token, to start from nothing)');
         }
         if ($this->slots > 0) {
             yield from $this->generateInSlot($prompt, $maxNew, $sampler, $stop);
@@ -767,7 +770,7 @@ final class Generator
         }
         if ($this->mtpK > 0) {
             if ($sampler !== null) {
-                throw new \LogicException('Speculative decoding (the option mtp) is greedy: temperature 0');
+                throw new \LogicException('Speculative decoding (the option mtp) is greedy: sample with temperature 0, or make the Generator without the option mtp');
             }
             yield from $this->generateSpeculative($prompt, $maxNew, $stop);
             return;

@@ -52,7 +52,7 @@ t('optimizers: every setting is a named constructor argument (clipNorm too); fro
         check($c::class === $o::class && $c->config() == $o->config(), $o::class . ': ' . json_encode([$o->config(), $c->config()]));
     }
     check((new SGD(momentum: 0.9, nesterov: true))->config()['nesterov'] === true, 'SGD saves nesterov');
-    $s = Schedule::warmupCosine(peak: 1.0, warmup: 2, steps: 10, minFactor: 0.1);
+    $s = Schedule::warmupCosine(lr: 1.0, warmup: 2, steps: 10, minFactor: 0.1);
     close([$s->lr(0), $s->lr(1), $s->lr(2), $s->lr(10)], [0.0, 0.5, 1.0, 0.1], 1e-9, 'warmup from 0, peak, floor');
 });
 
@@ -70,14 +70,14 @@ t('Trainer (reference backend): the loss falls; save() and resume() continue wit
     $dir = __DIR__ . '/data/llama-tiny';
     $batch = next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5]);
     $t = new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2, weightDecay: 1e-2, clipNorm: 1.0),
-        schedule: Schedule::warmupCosine(peak: 1e-2, warmup: 2, steps: 20), backend: 'reference');
+        schedule: Schedule::warmupCosine(lr: 1e-2, warmup: 2, steps: 20), backend: 'reference');
     check($t->precision === DType::Float32 && $t->lossScaler === null && $t->devices() === ['reference'], 'reference: Float32, no loss scaling');
     $l = [];
     for ($k = 0; $k < 10; $k++) $l[] = $t->step($batch);
     check($l[9] < 0.5 * $l[0] && $t->steps === 10, 'loss ' . json_encode($l));
     $tmp = sys_get_temp_dir() . '/trainer-test-' . getmypid();
     $t->save($tmp);
-    $r = Trainer::resume($tmp, loss: trainer_loss(), schedule: Schedule::warmupCosine(peak: 1e-2, warmup: 2, steps: 20), backend: 'reference');
+    $r = Trainer::resume($tmp, loss: trainer_loss(), schedule: Schedule::warmupCosine(lr: 1e-2, warmup: 2, steps: 20), backend: 'reference');
     array_map('unlink', glob("$tmp/*")); rmdir($tmp);
     check($r->steps === 10 && $r->optimizer instanceof AdamW && $r->optimizer->clipNorm === 1.0 && $r->optimizer->weightDecay === 1e-2, 'step and settings');
     $a = $t->step($batch); $b = $r->step($batch);

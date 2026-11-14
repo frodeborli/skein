@@ -240,7 +240,7 @@ void phint(int level, const char *fmt, ...)
 
 /* ---- the profile: the option, else the file (SKEIN_PROFILE; empty or "none": none) ---- */
 
-/* the drivers' identity: the kernel's release (the GPU drivers in the kernel: amdgpu, i915/xe; on macOS the OS, Metal included) and the version of
+/* the drivers' identity: the kernel's release (the GPU drivers in the kernel: amdgpu, i915/xe), on macOS the OS build (Metal's driver), and the version of
  * NVIDIA's own kernel module where it is loaded. A driver upgrade changes measured speeds, so it makes a profile stale; nothing that changes
  * from run to run is in it. (Not seen: a userland Vulkan driver's own version, Mesa's.) */
 static std::string drivers_identity()
@@ -248,6 +248,11 @@ static std::string drivers_identity()
 	std::string s = "drivers|";
 	struct utsname u;
 	if (uname(&u) == 0) s += u.release;
+#ifdef __APPLE__
+	char build[64];
+	size_t bl = sizeof build;
+	if (sysctlbyname("kern.osversion", build, &bl, nullptr, 0) == 0) s += std::string("|macos-") + build;   /* the OS build: Metal's driver comes with it (a point update keeps the kernel release) */
+#endif
 	if (FILE *f = fopen("/proc/driver/nvidia/version", "r")) {
 		char line[512];
 		while (fgets(line, sizeof line, f)) {
