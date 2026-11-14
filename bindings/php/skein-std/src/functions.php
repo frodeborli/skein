@@ -554,31 +554,59 @@ function one_hot(Tensor|Expression $indices, int $n, DType $dtype = DType::Int64
 }
 
 /**
- * Einstein summation (numpy.einsum, torch.einsum) of one or more operands: "ij,jk->ik", "bhqd,bhkd->bhqk", "ii" is not supported (a label twice in
- * one operand: a diagonal), nor "..." (write the labels). Without "->" the output is the labels that occur once, in alphabetical order. Each pair is
- * a batched matmul (permute_dims, reshape, matmul), operands from left to right; a label of one operand that is not in the output is summed first.
+ * Einstein summation (numpy.einsum, torch.einsum) of one or more operands: "ij,jk->ik", "bhqd,bhkd->bhqk", "...ij,...jk->...ik", "ii->i" (a label
+ * twice in one operand: its diagonal), "ii" (the trace). "..." stands for the leading axes an operand's labels do not name (right-aligned across
+ * operands; size-1 axes broadcast, as in numpy). Without "->" the output is "..." and then the labels that occur once, in alphabetical order. Each
+ * pair is a batched matmul (permute_dims, reshape, matmul), operands from left to right; a label of one operand that is not in the output is summed
+ * first, a diagonal is a product with the identity and a sum.
  */
 function einsum(string $spec, Tensor|Expression ...$operands): Expression
 {
     $spec = str_replace(' ', '', $spec);
-    if (str_contains($spec, '.')) throw new \ValueError('einsum(): no "..." (write the labels)');
     [$ins, $out] = str_contains($spec, '->') ? explode('->', $spec, 2) : [$spec, null];
     $ins = explode(',', $ins);
     if (count($ins) !== count($operands)) throw new \ValueError('einsum(): ' . count($ins) . ' operand specs, ' . count($operands) . ' operands');
-    if ($out === null) {
-        $cnt = count_chars(implode('', $ins), 1);
-        $out = implode('', array_map('chr', array_keys(array_filter($cnt, fn($c) => $c === 1))));
+    foreach ([...$ins, $out ?? ''] as $l) if (!preg_match('/^[a-zA-Z]*(\.\.\.)?[a-zA-Z]*$/', $l)) throw new \ValueError("einsum(): '$l' is not labels with at most one '...'");
+    /* "...": the axes no label names, labelled '0', '1' ... (the leading ones of the longest; right-aligned) */
+    $named = fn(string $l) => strlen(str_replace('...', '', $l));
+    $ne = 0;
+    foreach ($ins as $k => $l) if (str_contains($l, '...')) $ne = \max($ne, $operands[$k]->ndim - $named($l));
+    $ell = implode('', array_map(fn($j) => chr(48 + $j), $ne ? range(0, $ne - 1) : []));
+    foreach ($ins as $k => $l) {
+        if (!str_contains($l, '...')) continue;
+        $m = $operands[$k]->ndim - $named($l);
+        if ($m < 0) throw new \ValueError("einsum(): '$l' names more axes than the operand's {$operands[$k]->ndim}");
+        $ins[$k] = str_replace('...', substr($ell, $ne - $m), $l);
     }
+    if ($out === null) {
+        $cnt = count_chars(preg_replace('/[0-9]/', '', implode('', $ins)), 1);
+        $out = $ell . implode('', array_map('chr', array_keys(array_filter($cnt, fn($c) => $c === 1))));
+    } else $out = str_replace('...', $ell, $out);
+    if (count(array_unique(str_split($out))) !== strlen($out)) throw new \ValueError("einsum(): the output '$out' repeats a label");
     $size = [];
     foreach ($ins as $k => $l) {
         if (strlen($l) !== $operands[$k]->ndim) throw new \ValueError("einsum(): '$l' names " . strlen($l) . " axes of an operand of {$operands[$k]->ndim}");
-        if (count(array_unique(str_split($l))) !== strlen($l) && $l !== '') throw new \ValueError("einsum(): '$l' repeats a label (diagonals are not supported)");
         foreach (str_split($l) as $j => $c) {
             if ($l === '') break;
             $d = $operands[$k]->shape[$j];
-            if (isset($size[$c]) && $size[$c] !== $d) throw new \ValueError("einsum(): label $c has sizes {$size[$c]} and $d");
-            $size[$c] = $d;
+            if (!isset($size[$c]) || $size[$c] === 1) $size[$c] = $d;
+            elseif ($d !== 1 && $d !== $size[$c]) throw new \ValueError("einsum(): label $c has sizes {$size[$c]} and $d");
         }
+    }
+    foreach ($ins as $k => $l) {   /* size-1 axes broadcast; a repeated label: the diagonal of its two axes */
+        $ls = $l === '' ? [] : str_split($l);
+        $x = $operands[$k];
+        $target = array_map(fn($c) => $size[$c], $ls);
+        if ($target !== $x->shape->toArray()) $x = broadcast_to($x, $target);
+        while (count(array_unique($ls)) < count($ls)) {
+            $j2 = array_key_first(array_diff_key($ls, array_unique($ls)));
+            $j1 = array_search($ls[$j2], $ls, true);
+            $nd = count($ls);
+            $x = sum($x * cast(equal(iota($nd, $j1, $size[$ls[$j1]]), iota($nd, $j2, $size[$ls[$j1]])), $x->dtype), $j2);
+            array_splice($ls, $j2, 1);
+        }
+        $operands[$k] = $x;
+        $ins[$k] = implode('', $ls);
     }
     $labels = fn(string $s) => $s === '' ? [] : str_split($s);
     /* sums away the labels of $x ($l) that are not in $keep: [Expression, labels left] */

@@ -33,6 +33,24 @@ t('round 38 compositions (each checked against torch on every backend by tools/d
     close(flat(Skein\nn\max_pool2d(F(range(1, 16), [1, 1, 4, 4]), 2)), [6, 8, 14, 16]);
 });
 
+t('round 39: linear algebra and Fourier transforms (each checked against torch on every backend by tools/diffops); einsum diagonals and "..."', function () {
+    $a = F([4, 2, 0.6, 2, 5, 1, 0.6, 1, 3], [3, 3]);
+    close(flat(Skein\linalg\cholesky($a)), [2, 0, 0, 1, 2, 0, 0.3, 0.35, 1.66958], 1e-4);
+    close(flat(Skein\linalg\det($a)), [44.6], 1e-4);
+    close(flat(Skein\linalg\eigvalsh($a)), [2.37247, 2.72251, 6.90502], 1e-4);
+    close(flat(Skein\linalg\svdvals(F([1, 2, 3, 4, 5, 6], [3, 2]))), [9.52552, 0.51430], 1e-4);
+    /* the gradient of det at a singular matrix: the cofactors (through LU it was wrong for a zero pivot before the last; torch gives zeros) */
+    $s = new Skein\Input('s', DType::Float32, [3, 3]);
+    [$g] = Skein\grad(Skein\linalg\det($s), [$s]);
+    close(flat($g->compute(['s' => F([1, 0, 2, 3, 0, 1, 2, 0, 5], [3, 3])])), [0, -13, 0, 0, 1, 0, 0, 5, 0], 1e-4);
+    [$re, $im] = Skein\fft\fft(F([1, 2, 3, 4]));
+    close(flat($re), [10, -2, -2, -2]);
+    close(flat($im), [0, 2, 0, -2]);
+    close(flat(Skein\fft\irfft(...Skein\fft\rfft(F([1, 2, 3, 4, 5])), n: 5)), [1, 2, 3, 4, 5], 1e-5);
+    close(flat(Skein\einsum('ii', F([1, 2, 3, 4], [2, 2]))), [5]);
+    close(flat(Skein\einsum('...ij,...jk->...ik', F([1, 2, 3, 4], [1, 2, 2]), F([1, 0, 0, 1], [2, 2]))), [1, 2, 3, 4]);
+});
+
 t('rms_norm: Llama and Qwen3.5 conventions', function () {
     $x = F([1, 2, 3, 4], [1, 4]);
     $w = F([0.5, 1, 1.5, 2], [4]);
