@@ -363,6 +363,51 @@ abstract class CausalLM
         throw new \LogicException(static::class . ' has no forward()');
     }
 
+    /** the model directory it was loaded from (load()); trainable() reads it again */
+    public ?string $source = null;
+
+    /**
+     * A copy of this model whose weights can be trained: the same checkpoint, its weights as values that training updates (parameters()) instead
+     * of constants. It computes in $compute (default: this model's dtype) and keeps the weights in $master; when $compute is narrower (BFloat16,
+     * Float16) the weights stay Float32 and the model reads them converted. Skein\train\Trainer makes it for you.
+     */
+    public function trainable(?DType $compute = null, DType $master = DType::Float32): static
+    {
+        if ($this->weights instanceof \Skein\train\Parameters) return $this;
+        if ($this->source === null || !is_dir($this->source)) {
+            throw new \LogicException('Only a model loaded from a model directory (config.json and safetensors) can be trained; a GGUF file\'s quantised weights cannot');
+        }
+        $p = new \Skein\train\Parameters($this->source);
+        $c = $compute ?? $this->dtype;
+        if ($c !== $master && $c !== DType::Float64) $p->master = $master;
+        $m = load($this->source, $c, $this->numerics, weights: $p);
+        $m->forward(2);   /* (reads every weight once: parameters() lists them all) */
+        return $m;
+    }
+
+    /**
+     * The trainable weights of a model from trainable(): name => current value (training writes the new values into these tensors). A model
+     * loaded for inference has none: it is an error.
+     *
+     * @return array<string, Tensor>
+     */
+    public function parameters(): array
+    {
+        if (!$this->weights instanceof \Skein\train\Parameters) throw new \LogicException('This model is loaded for inference: its trainable copy is $model->trainable() (Skein\\train\\Trainer makes one)');
+        return $this->weights->values;
+    }
+
+    /**
+     * The graph inputs that stand for the trainable weights (name => Input, the same names as parameters()): what an optimizer differentiates
+     * the loss by (Optimizer::graph($loss, $model->parameterInputs())). Only for a model from trainable().
+     *
+     * @return array<string, \Skein\Input>
+     */
+    public function parameterInputs(): array
+    {
+        return array_intersect_key($this->weights->inputs, $this->parameters());
+    }
+
     /** zeroed state tensors for a context of $maxLen tokens (host memory; move them with ->to($device)) */
     public function newState(int $maxLen, ?array $spec = null): array
     {

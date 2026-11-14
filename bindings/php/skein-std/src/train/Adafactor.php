@@ -17,8 +17,9 @@ use function Skein\{cast, maximum, minimum, sqrt, sum, pow, where, less};
 final class Adafactor extends Optimizer
 {
     public function __construct(public float $lr = 1e-2, public float $beta2Decay = -0.8, public ?float $eps1 = null, public float $eps2 = 1e-3,
-        public float $d = 1.0, public float $weightDecay = 0.0)
+        public float $d = 1.0, public float $weightDecay = 0.0, ?float $clipNorm = null)
     {
+        $this->clipNorm = $clipNorm;
     }
 
     protected function prefix(): string { return 'adafactor'; }

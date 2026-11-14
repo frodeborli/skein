@@ -234,7 +234,32 @@ $loss = Skein\sum(Skein\rms_norm($x, $w) * 2.0);
 - Integers, Bool values, indices (`take`'s, `topk`'s, argmax) and comparisons pass no gradient. A value that `$y` does not depend on gets zeros.
 - Named operations compute in Float64 when given Float64. The gradients are checked against finite differences in Float64 for every primitive and named operation (`tests/grad_fd.phpt`), and against PyTorch (`skein-std/tests/tools/grad_torch.py`).
 
-`Skein\cross_entropy()` (stable; any leading shape, reduction 'mean', 'sum' or 'none', PyTorch's ignore_index) and `Skein\adamw()` (one AdamW update) are named operations, and grad() writes named backward operations (`attention_grad`, `rms_norm_grad`, `softmax_grad`, `silu_grad`, `rope_grad`, `cross_entropy_grad`) that a backend can run as its kernels (XLA: cuDNN's fused attention; ggml: its backward kernels). skein-std adds `CausalLM::forward($t)` (the logits of every token, no caches), `CausalLM::$productDtype` (autocast-style BFloat16 products), `Skein\train\Parameters` (a checkpoint's tensors as trainable Inputs: `load($dir, weights: new Parameters($dir))`) and `Skein\train\AdamW` (`torch.optim.AdamW`'s update, fused with the gradients into one training-step graph; `step()` updates the parameters and moments in place). `Skein\scan_loop()` (skein-std: `Skein\scan()`) is a loop over stacked rows as one operation (JAX's lax.scan; the pjrt backend compiles the body once, grad() of it is a reverse scan); `CausalLM::$scanLayers` makes forward() a scan over the layers. `Skein\shard($x, $axes)` lays a tensor out over a device mesh for SPMD partitioning on the pjrt backend (option `mesh`): data-parallel and tensor-parallel graphs, XLA inserting the collectives. `Graph::stats()` lists a graph's compiled plans with their compile and run times.
+### Training a model (skein-std)
+
+```php
+use Skein\train\{AdamW, Schedule, Trainer};
+use function Skein\train\next_token_batch;
+
+$model = Skein\models\load('path/to/model');
+$train = new Trainer($model,
+    loss: fn($out, $batch) => Skein\cross_entropy($out['logits'], $batch['targets']),
+    optimizer: new AdamW(lr: 1e-2, weightDecay: 1e-2, clipNorm: 1.0),
+    schedule: Schedule::warmupCosine(peak: 1e-2, warmup: 3, steps: 40));
+foreach ($texts as $tokens) $loss = $train->step(next_token_batch($tokens));
+$train->save('ckpt/');
+$train = Trainer::resume('ckpt/', loss: fn($out, $batch) => ...);
+```
+
+The Trainer chooses, and each choice is a named argument of its constructor:
+
+- the devices (`devices:`, or one `backend:`): every device of the ggml plugin, split by the planner;
+- the number format the model computes in (`precision:`): measured on the fastest device with `training_precision()`;
+- Float32 master weights when that format is narrower, and a loss scaler for Float16 (`lossScaling:`);
+- the optimizer's state, the step count, and one training graph per batch shape.
+
+`next_token_batch($tokens)` makes `'tokens'` (all but the last) and `'targets'` (all but the first) from a list of token ids or a list of rows. `$model->trainable()` is the copy whose weights are trained. `$model->parameters()` lists those weights by name, and `$model->parameterInputs()` gives the graph inputs that stand for them. Every optimizer takes its settings as named constructor arguments, `clipNorm:` included. `examples/train_tiny.php` is the short version. `examples/train_explained.php` builds the same step by hand with comments: precision, master weights, loss scaling, the one-graph step, optimizer state and saving.
+
+`Skein\cross_entropy()` (stable; any leading shape, reduction 'mean', 'sum' or 'none', PyTorch's ignore_index) and `Skein\adamw()` (one AdamW update) are named operations, and grad() writes named backward operations (`attention_grad`, `rms_norm_grad`, `softmax_grad`, `silu_grad`, `rope_grad`, `cross_entropy_grad`) that a backend can run as its kernels (XLA: cuDNN's fused attention; ggml: its backward kernels). skein-std adds `CausalLM::forward($t)` (the logits of every token, no caches), `CausalLM::$productDtype` (autocast-style BFloat16 products), `Skein\train\Parameters` (the advanced type underneath `trainable()`: a checkpoint's tensors as trainable Inputs) and `Skein\train\AdamW` (`torch.optim.AdamW`'s update, fused with the gradients into one training-step graph; `step()` updates the parameters and moments in place). `Skein\scan_loop()` (skein-std: `Skein\scan()`) is a loop over stacked rows as one operation (JAX's lax.scan; the pjrt backend compiles the body once, grad() of it is a reverse scan); `CausalLM::$scanLayers` makes forward() a scan over the layers. `Skein\shard($x, $axes)` lays a tensor out over a device mesh for SPMD partitioning on the pjrt backend (option `mesh`): data-parallel and tensor-parallel graphs, XLA inserting the collectives. `Graph::stats()` lists a graph's compiled plans with their compile and run times.
 
 LoRA: `Skein\train\Lora` adapts the linear layers of a model (`$model->adapter = $lora`), starts from a PEFT adapter file and merges into the weights for inference (`Weights::withTensors($lora->merged($values))`).
 

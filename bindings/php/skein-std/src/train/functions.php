@@ -82,3 +82,21 @@ function training_precision(string $backend, array $options = [], ?array $speeds
     if ($fast($s['Float16'] ?? null)) return ['dtype' => \Buffers\DType::Float16, 'loss_scaler' => new LossScaler(), 'speeds' => $s];
     return ['dtype' => \Buffers\DType::Float32, 'loss_scaler' => null, 'speeds' => $s];
 }
+
+/**
+ * A batch for next-token prediction from a sequence of token ids: 'tokens' all but the last, 'targets' all but the first (the token that follows
+ * each input token). $tokens: a list of ints, a list of equally long lists (a batch of rows), or an Int64 Tensor [T] or [B, T].
+ *
+ * @return array{tokens: \Buffers\Tensor, targets: \Buffers\Tensor}
+ */
+function next_token_batch(array|\Buffers\Tensor $tokens): array
+{
+    $rows = $tokens instanceof \Buffers\Tensor ? $tokens->jsonSerialize() : $tokens;
+    $one = !is_array($rows[0] ?? null);
+    if ($one) $rows = [$rows];
+    $in = $out = [];
+    foreach ($rows as $r) { $in = [...$in, ...array_slice($r, 0, -1)]; $out = [...$out, ...array_slice($r, 1)]; }
+    $shape = $one ? [count($rows[0]) - 1] : [count($rows), count($rows[0]) - 1];
+    $t = fn(array $v) => \Buffers\Buffer::fromString(pack('q*', ...$v))->view(\Buffers\DType::Int64, $shape);
+    return ['tokens' => $t($in), 'targets' => $t($out)];
+}

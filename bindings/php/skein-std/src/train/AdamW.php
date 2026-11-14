@@ -16,8 +16,9 @@ use Skein\Expression;
 final class AdamW extends Optimizer
 {
     public function __construct(public float $lr = 1e-3, public float $beta1 = 0.9, public float $beta2 = 0.999,
-        public float $eps = 1e-8, public float $weightDecay = 1e-2)
+        public float $eps = 1e-8, public float $weightDecay = 1e-2, ?float $clipNorm = null)
     {
+        $this->clipNorm = $clipNorm;
     }
 
     protected function prefix(): string { return 'adamw'; }

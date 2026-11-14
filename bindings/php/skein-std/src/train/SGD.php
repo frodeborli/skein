@@ -12,14 +12,17 @@ use function Skein\{cast, maximum, minimum, sqrt, sum, pow, where, less};
  */
 final class SGD extends Optimizer
 {
-    public function __construct(public float $lr = 1e-2, public float $momentum = 0.0, public float $dampening = 0.0, public float $weightDecay = 0.0, public readonly bool $nesterov = false)
+    public function __construct(public float $lr = 1e-2, public float $momentum = 0.0, public float $dampening = 0.0, public float $weightDecay = 0.0, public readonly bool $nesterov = false,
+        ?float $clipNorm = null)
     {
+        $this->clipNorm = $clipNorm;
         if ($nesterov && ($momentum <= 0 || $dampening != 0)) throw new \ValueError('SGD: Nesterov momentum needs a momentum and no dampening');
     }
 
     protected function prefix(): string { return 'sgd'; }
     protected function slots(): array { return $this->momentum != 0.0 ? ['b'] : []; }
     protected function hyperparameters(): array { return ['lr' => $this->lr, 'momentum' => $this->momentum, 'dampening' => $this->dampening, 'weight_decay' => $this->weightDecay]; }
+    public function config(): array { return parent::config() + ['nesterov' => $this->nesterov]; }
     protected function derived(): array { return ['one_minus_dampening' => 1.0 - $this->dampening]; }
 
     protected function update(Tensor|Expression $p, Tensor|Expression $g, array $s, Tensor|Expression $t): array

@@ -11,8 +11,9 @@ use function Skein\{cast, maximum, minimum, sqrt, sum, pow, where, less};
  */
 final class Lion extends Optimizer
 {
-    public function __construct(public float $lr = 1e-4, public float $beta1 = 0.9, public float $beta2 = 0.99, public float $weightDecay = 0.0)
+    public function __construct(public float $lr = 1e-4, public float $beta1 = 0.9, public float $beta2 = 0.99, public float $weightDecay = 0.0, ?float $clipNorm = null)
     {
+        $this->clipNorm = $clipNorm;
     }
 
     protected function prefix(): string { return 'lion'; }

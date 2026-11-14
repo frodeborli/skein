@@ -24,7 +24,7 @@ abstract class Optimizer
         return $this->context ? $g->withContext($this->context) : $g;
     }
 
-    /** global-norm gradient clipping (null: none); the value is an input too ("<prefix>.max_norm") */
+    /** global-norm gradient clipping (null: none; every optimizer's constructor takes it as clipNorm:); the value is an input too ("<prefix>.max_norm") */
     public ?float $clipNorm = null;
 
     /** dynamic loss scaling for Float16 training (null: none): graph() scales the loss and skips a step whose gradients overflow (LossScaler) */
@@ -67,6 +67,18 @@ abstract class Optimizer
      * @param array<string, Tensor|Expression> $s
      */
     abstract protected function update(Tensor|Expression $p, Tensor|Expression $g, array $s, Tensor|Expression $t): array;
+
+    /** an optimizer of class $class with the hyperparameters config() gave (a checkpoint's metadata: Trainer::resume()) */
+    public static function fromConfig(string $class, array $config): self
+    {
+        if (!is_subclass_of($class, self::class)) throw new \ValueError("$class is not an optimizer");
+        $args = [];
+        foreach ((new \ReflectionMethod($class, '__construct'))->getParameters() as $p) {
+            $key = strtolower(preg_replace('/([A-Z])/', '_$1', $p->getName()));   /* (weightDecay: weight_decay, as config() names it) */
+            if (array_key_exists($key, $config)) $args[$p->getName()] = $config[$key];
+        }
+        return new $class(...$args);
+    }
 
     /** the hyperparameters and the clipping norm now (a checkpoint's metadata) */
     public function config(): array

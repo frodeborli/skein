@@ -1,49 +1,39 @@
 <?php
 /**
- * Train a tiny Llama (tests/data/llama-tiny, 2 layers) on a short repeated text on every target this machine has, and on a split over all of
- * them, and print how far each run got. Each target trains in the dtype training_precision() measures for it (BFloat16, Float16 with a loss
- * scaler, or Float32), with Float32 master weights; the runs should end at about the same loss, whatever the devices.
+ * Train a tiny Llama (tests/data/llama-tiny: 2 layers, 64 wide) to repeat a short sequence of tokens.
+ *
+ * The Trainer decides where the training runs (every device it finds), in which number format (measured per device) and with which supporting
+ * machinery (weights kept in Float32, loss scaling for Float16); examples/train_explained.php builds the same training step by hand.
  *
  *   SKEIN_PLUGIN_PATH=.../libskein-backend-ggml.so php -d extension=... examples/train_tiny.php [steps = 40]
  */
 require __DIR__ . '/../vendor/autoload.php';
 
-use Buffers\{Buffer, DType};
-use Skein\Input;
-use Skein\train\{AdamW, Parameters, Schedule};
-use function Skein\models\load;
+use Skein\train\{AdamW, Schedule, Trainer};
+use function Skein\train\next_token_batch;
 
 $steps = (int)($argv[1] ?? 40);
-$dir = __DIR__ . '/../tests/data/llama-tiny';
-$ids = fn(array $v) => Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, [count($v)]);
-$text = [5, 17, 3, 42, 8, 99, 1, 23, 5, 17, 3, 42, 8, 99, 1, 23];
-$data = ['tokens' => $ids($text), 'targets' => $ids(array_slice($text, 1))];
+$model = Skein\models\load(__DIR__ . '/../tests/data/llama-tiny');
 
-$targets = ['reference' => ['reference', []]];
-foreach (Skein\backends()['ggml'] ?? [] as $d) $targets[$d] = ['ggml', ['device' => $d]];
-if (count($targets) > 2) $targets['split over ' . implode(', ', array_keys(array_slice($targets, 1)))] = ['auto', ['devices' => array_map(fn($d) => "ggml:$d", array_keys(array_slice($targets, 1)))]];
+// The loss compares the model's prediction at each position with the token that really comes next.
+$loss = fn($out, $batch) => Skein\cross_entropy($out['logits'], $batch['targets']);
+$train = new Trainer($model,
+    loss: $loss,
+    optimizer: new AdamW(lr: 1e-2, weightDecay: 1e-2, clipNorm: 1.0),
+    schedule: Schedule::warmupCosine(peak: 1e-2, warmup: 3, steps: $steps));
 
-foreach ($targets as $name => [$backend, $options]) {
-    $prec = $backend === 'auto' ? ['dtype' => DType::Float32, 'loss_scaler' => null] : Skein\train\training_precision($backend, $options);
-    $params = new Parameters($dir);
-    if ($prec['dtype'] !== DType::Float32) $params->master = DType::Float32;   // the weights and the optimizer in Float32, the model in the narrower dtype
-    $model = load($dir, $prec['dtype'], weights: $params);
-    $logits = $model->forward(count($text))->outputs['logits'];
-    $loss = Skein\cross_entropy(Skein\slice($logits, [[0, count($text) - 1]]), new Input('targets', DType::Int64, [count($text) - 1]));
-    $opt = new AdamW(1e-2, weightDecay: 1e-2);
-    $opt->clipNorm = 1.0;
-    $opt->lossScaler = $prec['loss_scaler'];
-    $schedule = Schedule::warmupCosine(1e-2, 3, $steps, 0.1);
-    $step = $opt->graph($loss, $params->inputs)->withBackend($backend, $options);
-    $values = $params->values;
-    $state = $opt->state($values);
-    $t0 = microtime(true);
-    $first = $last = 0.0;
-    for ($k = 0; $k < $steps; $k++) {
-        $opt->lr = $schedule->lr($k);
-        $last = $opt->step($step, $values, $state, $k + 1, $data);
-        if ($k === 0) $first = $last;
-    }
-    printf("%-60s %-8s loss %.3f -> %.3f in %.1f s%s\n", $name, $prec['dtype']->name, $first, $last, microtime(true) - $t0,
-        $opt->lossScaler ? sprintf(' (loss scale %g, %d steps skipped)', $opt->lossScaler->scale, $opt->lossScaler->skipped) : '');
+// One batch: the input tokens and, shifted by one, the tokens the model should predict.
+$batch = next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5, 17, 3, 42, 8, 99, 1, 23]);
+for ($k = 1; $k <= $steps; $k++) {
+    $l = $train->step($batch);
+    if ($k === 1 || $k % 10 === 0) printf("step %3d  loss %.4f\n", $k, $l);
 }
+printf("trained in %s on %s\n", $train->precision->name, implode(', ', $train->devices()));
+
+// Save, and later continue from the saved state (the loss is code, so it is given again).
+$dir = sys_get_temp_dir() . '/train_tiny-' . getmypid();
+$train->save($dir);
+$again = Trainer::resume($dir, loss: $loss);
+printf("resumed at step %d: loss %.4f\n", $again->steps, $again->step($batch));
+array_map('unlink', glob("$dir/*"));
+rmdir($dir);

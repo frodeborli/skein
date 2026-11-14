@@ -59,11 +59,13 @@ function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'au
     $config = config($dir);
     $weights ??= new Weights($dir);
     $type = $config['model_type'] ?? '';
-    return match (true) {
+    $m = match (true) {
         in_array($type, ['qwen3_5', 'qwen3_5_text'], true) => new Qwen3_5($weights, $config, $dtype, $weights->has('model.language_model.embed_tokens.weight') ? 'model.language_model.' : 'model.', numerics: $numerics),
         in_array($type, ['llama', 'mistral', 'qwen2', 'qwen3', 'smollm3'], true) => new Llama($weights, $config, $dtype, numerics: $numerics),
         default => throw new \RuntimeException("No model builder for the model_type '$type'"),
     };
+    $m->source = $dir;
+    return $m;
 }
 
 /**
