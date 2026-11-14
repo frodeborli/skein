@@ -36,6 +36,9 @@ KNOWN_ERRORS = [
     ('pad', '', 'widths must be non-negative', 'negative widths (cropping) are refused, as numpy.pad does: slice() crops'),
     ('bitwise_.*', 'ggml', 'bitwise operations on integers|bitwise_.* is not translated', 'ggml has no integer bit operations (it holds integers as Int32 and computes in Float32)'),
     ('div', 'ggml', 'div of dtype 15', 'true division of integers is Float64 (numpy\'s promotion), which ggml does not hold'),
+    ('cholesky|triangular_solve|lu|det|slogdet|solve|inv|qr|eigh|eigvalsh|svd|svdvals|pinv|lstsq|i?r?fftn?', 'ggml-(cuda|vulkan)', "precision 'highest'",
+     'the linear algebra and Fourier transforms of skein-std multiply at full Float32 precision (matmul precision \'highest\'), and the batched '
+     'products of ggml-cuda and ggml-vulkan round their inputs to about 11 bits (\'high\'): refused there; ggml-cpu, the reference backend and pjrt run them'),
 ]
 
 
@@ -236,8 +239,79 @@ def build(op, I, a, dts):
         return [y.double() if a['dtype'] in FLOATS else y.to(TD[a['dtype']])]
     if op == 'einsum': return [torch.einsum(a['spec'], *[I[k] for k in sorted(I, key=lambda k: int(k[1:]))])]
     if op == 'max_pool2d': return [F.max_pool2d(x, a['kernel'], a['stride'], a['padding'])]
+    # linear algebra (skein-std's Skein\linalg)
+    LA = torch.linalg
+    if op == 'cholesky':
+        n = x.shape[-1]
+        y = LA.cholesky(x @ x.mT + n * torch.eye(n, dtype=x.dtype))
+        return [y.mT if a['upper'] else y]
+    if op == 'triangular_solve':
+        n = I['a'].shape[-1]
+        A = I['a'] + n * torch.eye(n, dtype=I['a'].dtype)
+        lower = a['lower']
+        A = A.tril() if lower else A.triu()
+        if a['unit']: A = A - torch.diag_embed(A.diagonal(dim1=-2, dim2=-1)) + torch.eye(n, dtype=A.dtype)
+        if a['transpose']: A, lower = A.mT, not lower
+        return [LA.solve_triangular(A, I['b'], upper=not lower, left=a['left'])]
+    if op == 'lu': return list(LA.lu(I['a']))
+    if op == 'det': return [leibniz_det(I['a'])]
+    if op == 'slogdet': return list(LA.slogdet(I['a']))
+    if op == 'inv': return [LA.inv(I['a'])]
+    if op == 'solve': return [LA.solve(I['a'], I['b'])]
+    if op == 'qr':
+        r = LA.qr(I['a'], mode=a['mode'])
+        return [r.R] if a['mode'] == 'r' else [r.Q, r.R]
+    if op in ('eigh', 'eigvalsh'):
+        A = (I['a'] + I['a'].mT) / 2
+        if op == 'eigvalsh': return [LA.eigvalsh(A)]
+        w, v = LA.eigh(A)
+        return [w, v * colsign(v)]
+    if op in ('svd', 'svdvals'):
+        if op == 'svdvals': return [LA.svdvals(I['a'])]
+        u, sv, vh = LA.svd(I['a'], full_matrices=False)
+        sg = colsign(u)
+        return [u * sg, sv, vh * sg.mT]
+    if op == 'pinv': return [LA.pinv(I['a'])]
+    if op == 'lstsq':
+        b = I['b']
+        vec = b.dim() == I['a'].dim() - 1
+        x_ = LA.pinv(I['a']) @ (b.unsqueeze(-1) if vec else b)
+        return [x_.squeeze(-1) if vec else x_]
+    # Fourier transforms (skein-std's Skein\fft): complex values as [re, im]
+    if op in ('fft', 'ifft', 'rfft', 'irfft', 'fftn', 'ifftn', 'rfftn', 'irfftn'):
+        z = torch.complex(x, I['y']) if 'y' in I else x
+        f = getattr(torch.fft, op)
+        r = f(z, n=a['n'], dim=a['axis'], norm=a['norm']) if 'n' in a else f(z, s=a['s'], dim=a['axes'], norm=a['norm'])
+        return [r] if not r.is_complex() else [r.real, r.imag]
     if op == 'avg_pool2d': return [F.avg_pool2d(x, a['kernel'], a['stride'], a['padding'])]
     raise KeyError(op)
+
+
+def leibniz_det(a):
+    """the determinant as the sum over permutations (n <= 5): its autograd gradient is the cofactors exactly, also of a singular matrix (torch's
+    det backward returns zeros for some singular matrices)"""
+    import itertools
+    n = a.shape[-1]
+    if n > 5: return torch.linalg.det(a)
+    tot = torch.zeros(a.shape[:-2], dtype=a.dtype)
+    for perm in itertools.permutations(range(n)):
+        sgn = 1
+        for i in range(n):
+            for j in range(i + 1, n):
+                if perm[i] > perm[j]: sgn = -sgn
+        term = torch.ones(a.shape[:-2], dtype=a.dtype)
+        for i in range(n): term = term * a[..., i, perm[i]]
+        tot = tot + sgn * term
+    return tot
+
+
+def colsign(v):
+    """the signs (+-1, [..., 1, n], no gradient) that make each column's largest |component| (the first of equal ones) positive: skein-std's
+    convention for eigenvectors and singular vectors"""
+    v = v.detach()
+    if v.numel() == 0: return torch.ones(v.shape[:-2] + (1, v.shape[-1]), dtype=v.dtype)
+    i = torch.argmax(v.abs(), dim=-2, keepdim=True)
+    return torch.where(torch.gather(v, -2, i) < 0, -1.0, 1.0).to(v.dtype)
 
 
 def neg_slice(x, ranges):
@@ -261,6 +335,8 @@ def rounded(t, dt):
 
 def magnitude(op, I, a, k, dts):
     """S: the result of the operation on |inputs| (sum, mean, matmul, conv: the bound of the summation error), else |result|"""
+    if op == 'det' and k == 0:   # (Hadamard's bound: the product of the rows' norms)
+        return I['a'].double().norm(dim=-1).prod(dim=-1).abs()
     if op in ('sum', 'mean', 'matmul', 'conv1d', 'conv2d', 'scatter_add', 'einsum', 'cumsum', 'avg_pool2d', 'logsumexp'):
         J = {n: (v.abs() if v.is_floating_point() else v) for n, v in I.items()}
         with torch.no_grad():
@@ -268,7 +344,7 @@ def magnitude(op, I, a, k, dts):
     return None
 
 
-def compare(op, got, want, dt, S, cls):
+def compare(op, got, want, dt, S, cls, scale=1.0):
     """None if within tolerance, else the description"""
     if tuple(got.shape) != tuple(want.shape):
         return 'shape %s, want %s' % (list(got.shape), list(want.shape))
@@ -299,6 +375,7 @@ def compare(op, got, want, dt, S, cls):
     else:
         s = S[~wn][~wi] if S is not None else None
         tol = (64 * e * s + 8 * e * w.abs()) if s is not None else (64 * e * m + 8 * e * w.abs())
+    tol = tol * scale   # (a case's 'tol': the conditioning of a linear-algebra case)
     bad = d > tol
     if not bad.any(): return None
     j = int(torch.argmax(d - tol))
@@ -358,7 +435,7 @@ def check_case(d, case):
                                 bool((torch.sort(gi, dim=a['axis'])[0].diff(dim=a['axis']) > 0).all())
                         if not ok: why.append('result 1: indices that do not hold the k values once each')
                         continue
-                    m = compare(op, got, w, o['dtype'], S, cls)
+                    m = compare(op, got, w, o['dtype'], S, cls, a.get('tol', 1.0))
                     if m: why.append('result %d: %s' % (k, m))
             else:
                 # (a gradient through a lower precision is rounded there, in torch too: the case's lowest precision sets the tolerance)
@@ -368,7 +445,7 @@ def check_case(d, case):
                 lowdt = {v: k for k, v in EPS.items()}.get(low, 'Float64')
                 for n, o in rr['outputs'].items():
                     gdt = o['dtype'] if EPS.get(o['dtype'], 0) >= low else lowdt
-                    m = compare(op, tens(load(d, o), 'Float64'), rounded(gw[n], o['dtype'] if o['dtype'] in FLOATS else 'Float64'), gdt, None, 'mm' if cls == 'mm' else 'comp')
+                    m = compare(op, tens(load(d, o), 'Float64'), rounded(gw[n], o['dtype'] if o['dtype'] in FLOATS else 'Float64'), gdt, None, 'mm' if cls == 'mm' else 'comp', a.get('tol', 1.0))
                     if m: why.append('d/d%s: %s' % (n, m))
             res[what] = ('mismatch', '; '.join(why)) if why else ('ok', None)
         out[t] = res
@@ -465,11 +542,16 @@ def write_doc(path, targets, matrix, cases):
         out.append('| ' + ' | '.join(row) + ' |')
     out += ['', '## Deliberate refusals', '']
     out += ['- `%s` on %s: %s' % (op, t or 'every target', reason) for op, t, msg, reason in KNOWN_ERRORS] or ['(none)']
-    out += ['', '## Not covered', '',
-            '- The order of equal values in `topk` (and `sort`) indices on the ggml GPUs is unspecified (the reference and pjrt keep the lower index first);',
-            '  the cases with ties check that the indices point at the right values, and their gradients are not compared.',
-            '- Not provided: linear algebra (det, inv, solve, cholesky, qr, svd, eigh) and FFTs; `einsum` without diagonals or `...`',
-            '  (skein-std docs/feature-ledger.md, rows 91 and 92).']
+    out += ['', '## Stated properties', '',
+            '- topk and sort: which of equal values comes first is the backend\'s on the ggml GPUs (ggml sorts with a bitonic sort, which does not keep',
+            '  the order of equal keys); the reference backend, ggml-cpu and pjrt put the lower index first. The values are the same everywhere; the',
+            '  cases with ties check that the indices point at the right values, and their gradients are not compared. A deterministic order would',
+            '  need a sort kernel that compares (value, index) pairs.',
+            '- eigh and svd: each eigenvector, and each pair of singular vectors, is signed so that its largest |component| is positive; the oracle',
+            '  signs torch\'s alike. Their gradients are those of distinct values; a zero singular value has no derivative (not compared).',
+            '- det: the gradient at a singular matrix is the cofactors; the oracle is the determinant as a sum over permutations, because torch\'s',
+            '  gradient is zero for some singular matrices.',
+            '- Not provided: eig (non-symmetric), matrix functions (expm, sqrtm), complex dtypes (complex values are [re, im] pairs in Skein\\fft).']
     open(path, 'w').write('\n'.join(out) + '\n')
 
 

@@ -66,8 +66,39 @@ function diffops_build(string $op, array $I, array $a): array
         'one_hot' => [Skein\one_hot($I['i'], $a['n'], constant(DType::class . '::' . $a['dtype']))],
         'einsum' => [Skein\einsum($a['spec'], ...array_values(array_filter($I, fn($k) => $k[0] === 'x', ARRAY_FILTER_USE_KEY)))],
         'max_pool2d', 'avg_pool2d' => [("Skein\\nn\\$op")($I['x'], $a['kernel'], $a['stride'], $a['padding'])],
+        /* linear algebra (cholesky of x x^T + n I, a triangle with n added to its diagonal: well conditioned) */
+        'cholesky' => [Skein\linalg\cholesky(diffops_spd($I['x']), $a['upper'])],
+        'triangular_solve' => [Skein\linalg\triangular_solve(diffops_diag_up($I['a']), $I['b'], $a['lower'], $a['left'], $a['transpose'], $a['unit'])],
+        'lu' => Skein\linalg\lu($I['a']),
+        'det', 'inv', 'eigvalsh', 'svdvals' => [("Skein\\linalg\\$op")($I['a'])],
+        'slogdet', 'eigh' => ("Skein\\linalg\\$op")($I['a']),
+        'solve', 'lstsq' => [("Skein\\linalg\\$op")($I['a'], $I['b'])],
+        'qr' => (array)Skein\linalg\qr($I['a'], $a['mode']),
+        'svd' => Skein\linalg\svd($I['a'], false),
+        'pinv' => [Skein\linalg\pinv($I['a'])],
+        /* Fourier transforms: complex values as [re, im] (inputs x and y) */
+        'fft', 'ifft' => ("Skein\\fft\\$op")($I['x'], $I['y'] ?? null, $a['n'], $a['axis'], $a['norm']),
+        'rfft' => Skein\fft\rfft($I['x'], $a['n'], $a['axis'], $a['norm']),
+        'irfft' => [Skein\fft\irfft($I['x'], $I['y'], $a['n'], $a['axis'], $a['norm'])],
+        'fftn', 'ifftn' => ("Skein\\fft\\$op")($I['x'], $I['y'] ?? null, $a['s'], $a['axes'], $a['norm']),
+        'rfftn' => Skein\fft\rfftn($I['x'], $a['s'], $a['axes'], $a['norm']),
+        'irfftn' => [Skein\fft\irfftn($I['x'], $I['y'], $a['s'], $a['axes'], $a['norm'])],
         default => throw new LogicException("no case builder for $op"),
     };
+}
+
+/** x x^T + n I (symmetric positive definite, its condition at most about 1 + |x|^2 / n) */
+function diffops_spd($x): Skein\Expression
+{
+    $n = $x->shape[$x->ndim - 1];
+    return Skein\matmul($x, Skein\linalg\mT($x), 'highest') + Skein\linalg\eye($n, $x->dtype) * $n;
+}
+
+/** a with n added to its diagonal */
+function diffops_diag_up($a): Skein\Expression
+{
+    $n = $a->shape[$a->ndim - 1];
+    return $a + Skein\linalg\eye($n, $a->dtype) * $n;
 }
 
 function diffops_cases(): array
@@ -261,5 +292,65 @@ function diffops_cases(): array
     }
     foreach (['max_pool2d', 'avg_pool2d'] as $op) foreach ([[[1, 2, 6, 6], 2, null, 0], [[2, 1, 7, 5], 3, 2, 1], [[1, 2, 5, 7], [2, 3], [1, 2], [1, 0]]] as [$s, $k, $st, $p])
         $add($op, ['x' => $in('Float32', $s, 'distinct')], ['kernel' => $k, 'stride' => $st, 'padding' => $p]);
+    /* round 39: prod with zeros (its gradient), einsum's diagonals and "..." */
+    $add('prod', ['x' => ['dtype' => 'Float32', 'shape' => [4, 3], 'values' => [1.5, 0, 2, -1, 0.5, 3, 0, 0, 2, 1.25, -2, 0.5]]], ['axis' => 1, 'keepdims' => false], 'prod with zeros (none, one, two in a row)');
+    $add('prod', ['x' => ['dtype' => 'Float32', 'shape' => [2, 3], 'values' => [0, 2, 3, 1, 0, 0]]], ['axis' => null, 'keepdims' => false], 'prod with zeros, all axes');
+    foreach ([['ii->i', [[4, 4]]], ['ii', [[3, 3]]], ['bii,bi->b', [[2, 3, 3], [2, 3]]], ['iij->j', [[3, 3, 2]]], ['...ij,...jk->...ik', [[2, 3, 4], [4, 5]]],
+        ['...i,...i', [[2, 1, 3], [4, 3]]], ['ij...->...', [[2, 3, 4]]], ['b...,b...->...', [[2, 3, 1], [2, 1, 4]]]] as [$spec, $ss]) {
+        $ins = []; foreach ($ss as $j => $sh) $ins["x$j"] = $in('Float32', $sh);
+        $add('einsum', $ins, ['spec' => $spec]);
+    }
+
+    /* linear algebra: random matrices (well conditioned for these sizes), batches (of 0 included), 1 x 1, singular and ill-conditioned ones;
+     * 'tol' scales the tolerance by the condition (an error bound of these algorithms is about eps * cond) */
+    $hilbert = fn(int $n) => ['dtype' => 'Float32', 'shape' => [$n, $n], 'values' => array_merge(...array_map(fn($i) => array_map(fn($j) => 1 / ($i + $j + 1), range(0, $n - 1)), range(0, $n - 1)))];
+    $singular = ['dtype' => 'Float32', 'shape' => [3, 3], 'values' => [1, 2, 3, 2, 4, 6, 1, 0, 1]];
+    foreach ([[[3, 3], false], [[2, 4, 4], true], [[1, 1], false], [[0, 3, 3], false], [[5, 5], false]] as [$sh, $up]) $add('cholesky', ['x' => $in('Float32', $sh)], ['upper' => $up, 'tol' => 16]);
+    foreach ([[true, true, false, false], [false, true, false, false], [true, false, false, false], [true, true, true, false], [false, true, false, true]] as [$lo, $le, $tr, $un])
+        $add('triangular_solve', ['a' => $in('Float32', [2, 4, 4]), 'b' => $in('Float32', $le ? [2, 4, 3] : [2, 3, 4])], ['lower' => $lo, 'left' => $le, 'transpose' => $tr, 'unit' => $un, 'tol' => 16]);
+    foreach ([[3, 3], [2, 4, 4], [1, 1], [0, 2, 2]] as $sh) {
+        $add('lu', ['a' => $in('Float32', $sh, 'distinct')], ['tol' => 64]);
+        $add('det', ['a' => $in('Float32', $sh)], ['tol' => 64]);
+        $add('slogdet', ['a' => $in('Float32', $sh)], ['tol' => 64]);
+        $add('inv', ['a' => $in('Float32', $sh)], ['tol' => 256]);
+        $add('solve', ['a' => $in('Float32', $sh), 'b' => $in('Float32', [...array_slice($sh, 0, -1), 2])], ['tol' => 256]);
+    }
+    $add('solve', ['a' => $in('Float32', [2, 3, 3]), 'b' => $in('Float32', [2, 3])], ['tol' => 256], 'solve a:Float32[2,3,3] b:Float32[2,3] (vectors)');
+    $zerocol = ['dtype' => 'Float32', 'shape' => [3, 3], 'values' => [1, 0, 2, 3, 0, 1, 2, 0, 5]];   /* (singular in any arithmetic: a zero column) */
+    $add('det', ['a' => $zerocol], ['tol' => 64], 'det of a singular matrix (a zero column)');
+    $add('slogdet', ['a' => $zerocol], ['tol' => 64], 'slogdet of a singular matrix (a zero column)', false);
+    $add('det', ['a' => $hilbert(4)], ['tol' => 3e4], 'det of the 4 x 4 Hilbert matrix (condition 1.6e4)');
+    $add('solve', ['a' => $hilbert(4), 'b' => $in('Float32', [4, 2])], ['tol' => 3e4], 'solve with the 4 x 4 Hilbert matrix (condition 1.6e4)');
+    foreach ([[[4, 3], 'reduced'], [[3, 5], 'reduced'], [[2, 4, 4], 'complete'], [[5, 2], 'r'], [[1, 1], 'reduced'], [[0, 3, 2], 'reduced']] as [$sh, $mode])
+        $add('qr', ['a' => $in('Float32', $sh)], ['mode' => $mode, 'tol' => 64]);
+    foreach ([[4, 4], [2, 5, 5], [1, 1], [3, 3]] as $sh) { $add('eigh', ['a' => $in('Float32', $sh, 'distinct')], ['tol' => 256]); $add('eigvalsh', ['a' => $in('Float32', $sh)], ['tol' => 64]); }
+    $add('eigvalsh', ['a' => ['dtype' => 'Float32', 'shape' => [3, 3], 'values' => [2, 0, 0, 0, 2, 0, 0, 0, 5]]], ['tol' => 64], 'eigvalsh of a matrix with a double eigenvalue');
+    foreach ([[4, 3], [3, 5], [2, 4, 4], [1, 1], [6, 2]] as $sh) {
+        $add('svd', ['a' => $in('Float32', $sh, 'distinct')], ['tol' => 256]);
+        $add('svdvals', ['a' => $in('Float32', $sh)], ['tol' => 64]);
+        $add('pinv', ['a' => $in('Float32', $sh)], ['tol' => 256]);
+    }
+    $add('svdvals', ['a' => $singular], ['tol' => 64], 'svdvals of a singular matrix', false);   /* (a zero singular value has no derivative) */
+    $add('pinv', ['a' => $singular], ['tol' => 256], 'pinv of a singular matrix (rank 2)');
+    $add('lstsq', ['a' => $in('Float32', [5, 3]), 'b' => $in('Float32', [5, 2])], ['tol' => 256]);
+    $add('lstsq', ['a' => $in('Float32', [2, 4, 3]), 'b' => $in('Float32', [2, 4])], ['tol' => 256]);
+    $add('lstsq', ['a' => $singular, 'b' => $in('Float32', [3, 2])], ['tol' => 256], 'lstsq with a singular matrix (the minimum-norm solution)');
+
+    /* Fourier transforms: prime, composite and power-of-two lengths, padding and cutting, every norm, axes */
+    foreach ([[[16], -1, null, 'backward'], [[7], -1, null, 'ortho'], [[3, 12], -1, null, 'forward'], [[30, 2], 0, null, 'backward'], [[2, 9], -1, 12, 'backward'], [[2, 9], -1, 5, 'ortho'], [[1], -1, null, 'backward']] as [$sh, $ax, $n, $norm]) {
+        $add('fft', ['x' => $in('Float32', $sh), 'y' => $in('Float32', $sh)], ['n' => $n, 'axis' => $ax, 'norm' => $norm, 'tol' => 4]);
+        $add('ifft', ['x' => $in('Float32', $sh), 'y' => $in('Float32', $sh)], ['n' => $n, 'axis' => $ax, 'norm' => $norm, 'tol' => 4]);
+        $add('rfft', ['x' => $in('Float32', $sh)], ['n' => $n, 'axis' => $ax, 'norm' => $norm, 'tol' => 4]);
+    }
+    $add('fft', ['x' => $in('Float32', [4, 10])], ['n' => null, 'axis' => -1, 'norm' => 'backward', 'tol' => 4], 'fft of a real input');
+    foreach ([[[9], null], [[9], 16], [[9], 15], [[3, 5], null], [[2, 1], 1]] as [$sh, $n])
+        $add('irfft', ['x' => $in('Float32', $sh), 'y' => $in('Float32', $sh)], ['n' => $n, 'axis' => -1, 'norm' => 'backward', 'tol' => 4]);
+    foreach ([[[4, 6], null, null], [[2, 3, 8], null, [1, 2]], [[5, 4], [6, 3], [0, 1]]] as [$sh, $sz, $axes]) {
+        $add('fftn', ['x' => $in('Float32', $sh), 'y' => $in('Float32', $sh)], ['s' => $sz, 'axes' => $axes, 'norm' => 'backward', 'tol' => 4]);
+        $add('ifftn', ['x' => $in('Float32', $sh), 'y' => $in('Float32', $sh)], ['s' => $sz, 'axes' => $axes, 'norm' => 'ortho', 'tol' => 4]);
+        $add('rfftn', ['x' => $in('Float32', $sh)], ['s' => $sz, 'axes' => $axes, 'norm' => 'backward', 'tol' => 4]);
+    }
+    foreach ([[[4, 5], [4, 8], null], [[3, 2, 4], null, [1, 2]]] as [$sh, $sz, $axes])
+        $add('irfftn', ['x' => $in('Float32', $sh), 'y' => $in('Float32', $sh)], ['s' => $sz, 'axes' => $axes, 'norm' => 'backward', 'tol' => 4]);
     return $c;
 }
