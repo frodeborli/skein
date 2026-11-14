@@ -564,7 +564,7 @@ struct Tr {
 		std::vector<int64_t> cur((size_t)n);
 		for (int a = 0; a < n; a++) cur[(size_t)a] = a - off >= 0 ? x.dims[a - off] : 1;
 		auto prod = [&](int lo, int hi) { int64_t q = 1; for (int a = lo; a < hi; a++) q *= cur[(size_t)a]; return q; };
-		ggml_tensor *r = cont(t);
+		ggml_tensor *r = cont(t->type == GGML_TYPE_I32 ? f32(t) : t);   /* (ggml-cuda repeats no I32; an elementwise operation reads integers as Float32 anyway) */
 		for (int a = 0; a < n; a++) {
 			if (cur[(size_t)a] == s.dims[a]) continue;
 			int b = a;
@@ -572,7 +572,7 @@ struct Tr {
 			int64_t B = prod(0, a), A = prod(b, n), R = 1;
 			for (int q = a; q < b; q++) { R *= s.dims[q]; cur[(size_t)q] = s.dims[q]; }
 			int64_t tn[4] = { A, R, B, 1 };
-			r = ggml_repeat(g, ggml_reshape_3d(g, r, A, 1, B), shape_tmpl(tn));
+			r = rep(ggml_reshape_3d(g, r, A, 1, B), shape_tmpl(tn));
 			a = b - 1;
 		}
 		return ggml_reshape_4d(g, r, ne[0], ne[1], ne[2], ne[3]);
@@ -647,11 +647,14 @@ struct Tr {
 		for (int j = 0; j < 4; j++) pa[j] = j < k ? j : j == 3 ? k : j + 1;
 		return ggml_cont(g, ggml_permute(g, y, pa[0], pa[1], pa[2], pa[3]));
 	}
+	/* t, or a contiguous copy where its elements are not adjacent (ggml-cpu's REPEAT asserts adjacent source elements) */
+	ggml_tensor *unit_stride(ggml_tensor *t) { return t->nb[0] != ggml_type_size(t->type) ? ggml_cont(g, t) : t; }
+	ggml_tensor *rep(ggml_tensor *t, ggml_tensor *like) { return ggml_repeat(g, unit_stride(t), like); }
 	/* t (broadcastable) as a contiguous Float32 tensor of the shape ne */
 	ggml_tensor *full_f32(ggml_tensor *t, const int64_t ne[4])
 	{
 		t = f32(t);
-		if (!(t->ne[0] == ne[0] && t->ne[1] == ne[1] && t->ne[2] == ne[2] && t->ne[3] == ne[3])) t = ggml_repeat(g, t, shape_tmpl(ne));
+		if (!(t->ne[0] == ne[0] && t->ne[1] == ne[1] && t->ne[2] == ne[2] && t->ne[3] == ne[3])) t = rep(t, shape_tmpl(ne));
 		return cont(t);
 	}
 	/* c ? a : b, elementwise, exact for every value (infinities and NaN too, which a product with c is not): the pair (a, b) of each element as two
@@ -890,7 +893,7 @@ struct Tr {
 		bool b_full = b->ne[0] == ne[0] && b->ne[1] == ne[1] && b->ne[2] == ne[2] && b->ne[3] == ne[3];
 		if (!a_full && b_full && (op == SKOP_ADD || op == SKOP_MUL)) std::swap(a, b), std::swap(a_full, b_full);
 		a = f32(a);   /* (the result's type is a's: Float32) */
-		if (!a_full) a = ggml_repeat(g, a, shape_tmpl(ne));
+		if (!a_full) a = rep(a, shape_tmpl(ne));
 		auto mk = [&](ggml_tensor *x, ggml_tensor *y) {
 			switch (op) {
 			case SKOP_ADD: return ggml_add(g, x, y);
@@ -902,7 +905,7 @@ struct Tr {
 		/* a Float16 b read as it is: the kernel widens it on load (exact), no copy into Float32 first */
 		if (b->type == GGML_TYPE_F16 && ggml_can_repeat(b, a) && !cuda && !cpu) if (ggml_tensor *r = runs(mk(a, b))) return r;
 		b = f32(b);
-		if (!ggml_can_repeat(b, a)) b = ggml_repeat(g, b, shape_tmpl(ne));
+		if (!ggml_can_repeat(b, a)) b = rep(b, shape_tmpl(ne));
 		return mk(a, b);
 	}
 
@@ -1033,9 +1036,9 @@ bool Tr::argmax(uint32_t i)
 	};
 	ggml_tensor *a = amax(t).second;   /* [1, rows] */
 	ggml_tensor *m = ggml_get_rows(g, ggml_reshape_2d(g, t, 1, n * rows), ggml_cast(g, ggml_reshape_1d(g, a, rows), GGML_TYPE_I32));   /* [1, rows]: x at it */
-	ggml_tensor *hit = ggml_sgn(g, ggml_abs(g, ggml_sub(g, t, ggml_repeat(g, m, t))));   /* 0 where x == m, else 1 */
+	ggml_tensor *hit = ggml_sgn(g, ggml_abs(g, ggml_sub(g, t, rep(m, t))));   /* 0 where x == m, else 1 */
 	ggml_tensor *rank = ggml_scale_bias(g, ggml_arange(g, 0.0f, (float)n, 1.0f), -1.0f, (float)n);   /* n - iota */
-	if (rows > 1) rank = ggml_repeat(g, ggml_reshape_2d(g, rank, n, 1), t);
+	if (rows > 1) rank = rep(ggml_reshape_2d(g, rank, n, 1), t);
 	ggml_tensor *score = ggml_sub(g, rank, ggml_mul(g, hit, rank));   /* (x == m) * (n - iota) */
 	int64_t ne[4];
 	if (!ne_of(c, ne)) return false;
@@ -1241,7 +1244,7 @@ bool Tr::step(uint32_t i)
 		break;
 	}
 	case SKOP_PERMUTE_DIMS: r = permute(*this, O(0).t, nd, s.iv, p->steps[s.operands[0]].dims); dt = O(0).dt; break;
-	case SKOP_BROADCAST_TO: r = ggml_repeat(g, f32(O(0).t), shape_tmpl(ne)); dt = O(0).dt; r = as_dt(r, dt); break;
+	case SKOP_BROADCAST_TO: r = rep(f32(O(0).t), shape_tmpl(ne)); dt = O(0).dt; r = as_dt(r, dt); break;
 	case SKOP_SLICE: {
 		const sk_step &x = p->steps[s.operands[0]];
 		if (nd > 4) {   /* (more than 4 dimensions: one axis at a time, the tensor as [before, the axis, after]; a view, or get_rows for a negative step) */
@@ -1543,7 +1546,7 @@ bool Tr::step(uint32_t i)
 	}
 	case SKOP_RECIPROCAL: {
 		ggml_tensor *x = f32(O(0).t);
-		r = as_dt(ggml_div(g, ggml_repeat(g, ggml_arange(g, 1.0f, 2.0f, 1.0f), x), x), dt);
+		r = as_dt(ggml_div(g, rep(ggml_arange(g, 1.0f, 2.0f, 1.0f), x), x), dt);
 		break;
 	}
 	case SKOP_MAXIMUM: {   /* the two forms the decompositions write: max(x, 0) and max(x, -x) */
@@ -1747,13 +1750,15 @@ bool Tr::step(uint32_t i)
 		 * kernels take it, one row and several alike, the batch-identity gate's contract) */
 		if (!(xa->type == GGML_TYPE_F16 && wt->type == GGML_TYPE_F16) || (cuda && p->numerics != SK_NUMERICS_LLAMACPP)) xa = f32(xa);
 		if (wt->ne[0] != xa->ne[0]) return no("a product of mismatched shapes");
-		if (xa->ne[2] % wt->ne[2] || xa->ne[3] % wt->ne[3]) {   /* (ggml broadcasts the weight's batch only: one activation for a batch of weights, the experts of a mixture) */
-			int64_t b2 = std::max(xa->ne[2], wt->ne[2]), b3 = std::max(xa->ne[3], wt->ne[3]);   /* (numpy's broadcast: each batch dimension 1 or the result's) */
+		/* (ggml broadcasts the weight's batch only: one activation for a batch of weights, the experts of a mixture; a batch of none is a batch) */
+		auto spans = [](int64_t x, int64_t w) { return w ? x % w == 0 : x == 0; };
+		if (!spans(xa->ne[2], wt->ne[2]) || !spans(xa->ne[3], wt->ne[3])) {
+			int64_t b2 = xa->ne[2] == 1 ? wt->ne[2] : xa->ne[2], b3 = xa->ne[3] == 1 ? wt->ne[3] : xa->ne[3];   /* (numpy's broadcast: each batch dimension 1 or the result's) */
 			if ((xa->ne[2] != b2 && xa->ne[2] != 1) || (wt->ne[2] != b2 && wt->ne[2] != 1) || (xa->ne[3] != b3 && xa->ne[3] != 1) || (wt->ne[3] != b3 && wt->ne[3] != 1))
 				return no("a product whose batch dimensions do not broadcast");
 			if (ggml_is_quantized(wt->type) && (wt->ne[2] != b2 || wt->ne[3] != b3)) return no("a product of a block-quantised weight broadcast over a batch");
-			xa = ggml_repeat(g, f32(xa), ggml_new_tensor_4d(g, GGML_TYPE_F32, xa->ne[0], xa->ne[1], b2, b3));
-			if (wt->ne[2] != b2 || wt->ne[3] != b3) wt = ggml_repeat(g, f32(wt), ggml_new_tensor_4d(g, GGML_TYPE_F32, wt->ne[0], wt->ne[1], b2, b3));
+			xa = rep(f32(xa), ggml_new_tensor_4d(g, GGML_TYPE_F32, xa->ne[0], xa->ne[1], b2, b3));
+			if (wt->ne[2] != b2 || wt->ne[3] != b3) wt = rep(f32(wt), ggml_new_tensor_4d(g, GGML_TYPE_F32, wt->ne[0], wt->ne[1], b2, b3));
 		}
 		/* one weight for a batch of activations ([K, T, B]): the rows of the batch as the columns of one product ([K, T * B]); as a batch, ggml-cuda's
 		 * products of a block-quantised weight read the weight once per batch entry (a batched decode step of a 27B model took B times as long).
@@ -1767,15 +1772,16 @@ bool Tr::step(uint32_t i)
 		auto odd = [](const ggml_tensor *t) { return t->nb[0] != ggml_type_size(t->type) || t->nb[1] < t->nb[0] * (size_t)t->ne[0]; };
 		if (odd(xa)) xa = ggml_cont(g, xa);
 		if (!ggml_is_quantized(wt->type) && odd(wt)) wt = ggml_cont(g, wt);
-		if (wt->ne[0] == 0) {   /* (no products to sum: zeros; ggml asserts on such a product) */
-			int64_t zne[4] = { wt->ne[1], xa->ne[1], std::max(wt->ne[2], xa->ne[2]), std::max(wt->ne[3], xa->ne[3]) };
+		if (wt->ne[0] == 0 || ggml_nelements(wt) == 0 || ggml_nelements(xa) == 0) {   /* (no products to sum: zeros; no result: nothing. ggml asserts on
+			                                                                              * the first and divides by the weight's batch) */
+			int64_t zne[4] = { wt->ne[1], xa->ne[1], xa->ne[2], xa->ne[3] };   /* (the activation's batch is the result's: the weight's spans it) */
 			r = filled(zne, 0.0f);
 		} else r = ggml_mul_mat(g, wt, xa);
 		if (r->op == GGML_OP_MUL_MAT) ggml_mul_mat_set_prec(r, GGML_PREC_F32);
 		if (r->op == GGML_OP_MUL_MAT && xa->type != GGML_TYPE_F32 && !runs(r)) { r = ggml_mul_mat(g, wt, f32(xa)); ggml_mul_mat_set_prec(r, GGML_PREC_F32); }
 		if (r->op == GGML_OP_MUL_MAT && !runs(r) && !ggml_is_quantized(wt->type) && (wt->ne[2] != xa->ne[2] || wt->ne[3] != xa->ne[3])) {   /* (a device without this
 			                                                                                                                       * broadcast: the weight repeated over the batch) */
-			wt = ggml_repeat(g, f32(wt), ggml_new_tensor_4d(g, GGML_TYPE_F32, wt->ne[0], wt->ne[1], xa->ne[2], xa->ne[3]));
+			wt = rep(f32(wt), ggml_new_tensor_4d(g, GGML_TYPE_F32, wt->ne[0], wt->ne[1], xa->ne[2], xa->ne[3]));
 			r = ggml_mul_mat(g, wt, f32(xa));
 			ggml_mul_mat_set_prec(r, GGML_PREC_F32);
 		}
@@ -2270,15 +2276,15 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		bool fwd = s.op == SKOP_CROSS_ENTROPY;
 		ggml_tensor *l = f32(cont(O(fwd ? 0 : 1).t)), *t = f32(cont(O(fwd ? 1 : 2).t));
 		int64_t V = l->ne[0], N = l->ne[1];
-		ggml_tensor *iota = ggml_repeat(g, ggml_arange(g, 0.0f, (float)V, 1.0f), l);
-		ggml_tensor *tt = ggml_repeat(g, ggml_reshape_2d(g, t, 1, N), l);
+		ggml_tensor *iota = rep(ggml_arange(g, 0.0f, (float)V, 1.0f), l);
+		ggml_tensor *tt = rep(ggml_reshape_2d(g, t, 1, N), l);
 		ggml_tensor *lab = ggml_scale_bias(g, ggml_step(g, ggml_abs(g, ggml_sub(g, iota, tt))), -1.0f, 1.0f);
 		if (fwd) {
 			ggml_tensor *r = runs(ggml_cross_entropy_loss(g, l, lab));
 			if (!r) {   /* mean(logsumexp(l) - l[target]) with ggml's operations: the row maximum by argmax */
 				ggml_tensor *am = ggml_argmax(g, l);
 				ggml_tensor *mx = ggml_reshape_2d(g, ggml_get_rows(g, ggml_reshape_3d(g, l, 1, V, N), ggml_reshape_2d(g, am, 1, N)), 1, N);
-				ggml_tensor *lse = ggml_add(g, ggml_log(g, ggml_sum_rows(g, ggml_exp(g, ggml_sub(g, l, ggml_repeat(g, mx, l))))), mx);
+				ggml_tensor *lse = ggml_add(g, ggml_log(g, ggml_sum_rows(g, ggml_exp(g, ggml_sub(g, l, rep(mx, l))))), mx);
 				ggml_tensor *pick = ggml_sum_rows(g, ggml_mul(g, l, lab));
 				r = ggml_scale(g, ggml_sum(g, ggml_sub(g, lse, pick)), 1.0f / (float)N);
 			}
@@ -2286,7 +2292,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		} else {
 			ggml_tensor *dy = f32(cont(O(0).t));
 			ggml_tensor *r = runs(ggml_cross_entropy_loss_back(g, ggml_reshape_1d(g, dy, 1), l, lab)   /* (ggml.c: a the gradient, b the logits, c the labels; ggml.h names them otherwise) */);
-			if (!r) r = ggml_scale(g, ggml_mul(g, ggml_sub(g, ggml_soft_max(g, l), lab), ggml_repeat(g, ggml_reshape_1d(g, dy, 1), l)), 1.0f / (float)N);   /* (softmax - one-hot) dy / N */
+			if (!r) r = ggml_scale(g, ggml_mul(g, ggml_sub(g, ggml_soft_max(g, l), lab), rep(ggml_reshape_1d(g, dy, 1), l)), 1.0f / (float)N);   /* (softmax - one-hot) dy / N */
 			v[i] = { r, SK_FLOAT32 };
 		}
 		return true;
@@ -2915,7 +2921,7 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 	}
 	for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {   /* what this device's ggml runs */
 		ggml_tensor *t = ggml_graph_node(pl->gf, k);
-		if (!own_op(t) && !ggml_backend_supports_op(backend_of(pl->dev), t)) { snprintf(why, whylen, "ggml on %s does not run %s of these shapes and types", devs[pl->dev].name.c_str(), ggml_op_desc(t)); return false; }
+		if (!own_op(t) && !ggml_backend_supports_op(backend_of(pl->dev), t)) { snprintf(why, whylen, "ggml on %s does not run %s of %s [%lld, %lld, %lld, %lld] (from %s)", devs[pl->dev].name.c_str(), ggml_op_desc(t), ggml_type_name(t->type), (long long)t->ne[0], (long long)t->ne[1], (long long)t->ne[2], (long long)t->ne[3], t->src[0] ? ggml_type_name(t->src[0]->type) : "-"); return false; }
 	}
 	return true;
 }
