@@ -494,7 +494,6 @@ static bool translate(plan *pl, const int32_t *alias, hlo_module *hm, char *err,
 	for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_OP && p->steps[i].op != SKOP_CONSTANT) steps[n++] = (int32_t)i;
 	hlo_opts ho;
 	memset(&ho, 0, sizeof ho);
-	ho.half_native = true;
 	ho.exact_half = !excess_precision();   /* (the translation's own excess precision off too: every BFloat16/Float16 result rounded) */
 	ho.unpack4 = true;   /* (XLA's host layout of 4-bit buffers is a byte per value: the packed bytes are passed instead) */
 	ho.dot_precision = pl->precv;
@@ -638,6 +637,17 @@ static sk_status arg_buffer(plan *pl, uint32_t k, const DLManagedTensorVersioned
 	return SK_OK;
 }
 
+/* the module's run-time checks (an index out of range, ...: hlo_module.nchk, its last result b, a Bool vector): the run fails with the message of the
+ * first that is false */
+static sk_status run_checks(const hlo_module *hm, PJRT_Buffer *b)
+{
+	uint8_t *ok = malloc(hm->nchk);
+	sk_status st = download(b, ok, hm->nchk);
+	for (uint32_t k = 0; k < hm->nchk && st == SK_OK; k++) if (!ok[k]) st = failf(SK_E_VALUE, "%s", hm->chk_msg[k]);
+	free(ok);
+	return st;
+}
+
 /* writes a result buffer into an existing tensor (ours: its buffer replaced; host: copied in) */
 static sk_status write_into(DLManagedTensorVersioned *dst, PJRT_Buffer *b, int dt)
 {
@@ -733,6 +743,7 @@ static sk_status pj_run_spmd(plan *pl, const DLManagedTensorVersioned *const *pa
 		if (em) st = failf(SK_E_BACKEND, "pjrt: the partitioned run failed: %s", em);
 		free(al); free(ol); free(ev);
 	}
+	if (st == SK_OK && pl->hm.nchk) st = run_checks(&pl->hm, outs[no]);   /* (the checks are whole on every device: device 0's) */
 	pl->dump_id = -1;
 	for (size_t q = 0; q < (size_t)nd * (na + 1); q++) buf_free(args[q]);
 	for (uint32_t i = 0; i < no && st == SK_OK; i++) {   /* the result on the host: each device's block in its place (a whole result: device 0's) */
@@ -829,13 +840,17 @@ static sk_status pj_run(void *state, void *plan_, const DLManagedTensorVersioned
 		if (em) st = failf(SK_E_BACKEND, "pjrt: the run failed: %s", em);
 	}
 	for (uint32_t k = 0; k < na; k++) if (own[k]) buf_free(args[k]);
+	/* a failed run-time check fails the run; its destinations still take the results (a donated one has no other buffer), new results are dropped */
+	sk_status cst = st == SK_OK && pl->hm.nchk ? run_checks(&pl->hm, outs[no]) : SK_OK;
+	buf_free(outs[no]);
 	for (uint32_t i = 0; i < no; i++) {
-		if (st != SK_OK) { buf_free(outs[i]); outs[i] = NULL; continue; }
+		if (st != SK_OK || (cst != SK_OK && !outputs[i])) { buf_free(outs[i]); outs[i] = NULL; continue; }
 		const sk_step *s = &pl->p->steps[pl->hm.out_slot[i]];
 		if (outputs[i]) { st = write_into(outputs[i], outs[i], s->dtype); outs[i] = NULL; }
 		else outputs[i] = pt_new(outs[i], pl->dev, s->dtype, s->ndim, s->dims);
 	}
 	if (st != SK_OK) for (uint32_t i = 0; i < no; i++) { buf_free(outs[i]); outs[i] = NULL; }
+	if (st == SK_OK) st = cst;
 	free(args); free(outs); free(own); free(keep);
 	if (trace) {
 		static int nrun;

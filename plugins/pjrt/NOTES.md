@@ -387,3 +387,34 @@ recursive lock, so a run on that thread and a call from the binding's thread tak
 run that fails on that thread completes with SK_E_UNSUPPORTED and libskein makes it again synchronously, where the failure gets its message.
 SPMD plans (a mesh) stay synchronous; `SKEIN_PJRT_NO_ASYNC=1` turns it off. The inputs must not change until the job completes (libskein's
 contract): a loader writes the next batch into another buffer. `tests/pjrt/async.phpt`.
+
+## The translation without the IREE debt (2026-11-14)
+
+`plugins/common/hlo.c` was written for two consumers, IREE and this backend; IREE's plugin is gone (tag `pre-ort-iree-removal`), and the
+translation now serves XLA alone. Removed: the options pjrt never set (soft BFloat16 conversions, broadcasts of unknown sizes, reduction
+barriers, integer reductions through Float64, split-K products, sort chunking, IREE's ABI attributes: `iree.abi.output`, `iree.abi.consume`,
+the mutable-argument tracking), every dynamic-shape path (`tensor.dim`, `dynamic_broadcast_in_dim`, `real_dynamic_slice`, host i64 arithmetic
+in the `arith` dialect, which XLA does not take), and the workarounds of always-on paths: C's `pow` emulated from `power` of the absolute value,
+64-bit reductions as trees of elementwise operations, Bool -> number as a select, Bool scalars through Int64, `torch_index_select`, the
+transpose before a scatter, Int32 positions and optimization barriers in topk, a 32-bit arange, host-scalar starts of `dynamic_update_slice`,
+the barrier between a reduction and a comparison, the signless bitcast around the reverse of unsigned values. XLA takes the plain lowering of
+each (tests/pjrt/lowerings.phpt checks them against the reference backend).
+
+Refusals lifted, each checked against the reference: integer `pow` (XLA's wraps as the reference does), a flip of a strided slice, matmuls of
+unsigned operands or of integer operands of other dtypes than the result, topk of unsigned integers (the comparison is now UNSIGNED for them).
+What is refused now, with the reason (`hlo_step_supported`, so `supports()` says so before XLA's parser does): a dimension whose size depends on
+the values of the run (a slice from a position that is an input, `arange()` to an input), which used to fail in XLA's parser
+("'arith.constant' op can't be translated to XLA HLO").
+
+Run-time checks are on: an index out of range in `take()` and `scatter_add()`, an `update_slice()` region that does not fit at a start that is a
+value of the run, an integer to a negative power. Each kind is a 0-d Bool, the module's last result is the vector of them, and `pj_run` fails
+the run with the message of the first that is false (SK_E_VALUE, as the reference backend). Before, XLA clamped the index or moved the start
+and the result was silently wrong. A check inside a `scan_loop()`, a `while_loop_op()` body or a `cond_op()` branch is a carry of the loop
+(and-ed per iteration) or a result of the `stablehlo.if` (the branch that does not run gives true); a while_loop's predicate that needs one is
+refused (a cond region has no results). With donation (computeInto in place), a failed check still writes the destinations (the donated
+buffer has no other contents) and drops the new results. Cost: one more result of a few bytes per run, read back after the run.
+
+Three defects found on the way: the emulated `pow` gave wrong values, pow(-0, -3) = +inf and pow(-inf, 0.5) = NaN (C: -inf, +inf); topk of
+Int8 or Int16 on a long axis (k <= 16 over more than 256: the reductions) did not compile (its sentinel was a 32-bit constant); take() and
+scatter_add() along an axis of size 0 did not compile (a gather of a slice of 1; the linalg decompositions over an empty batch hit it).
+`tests/pjrt/runtime_checks.phpt`, `tests/pjrt/lowerings.phpt`.

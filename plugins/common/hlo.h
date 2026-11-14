@@ -1,5 +1,5 @@
-/* The translation of a libskein program to StableHLO (MLIR text), shared by the backends that compile StableHLO (iree, pjrt): hlo.c.
- * Backend neutral; what differs per consumer is in hlo_opts. */
+/* The translation of a libskein program with static shapes to StableHLO (MLIR text), for the pjrt backend (XLA): hlo.c. What the backend
+ * chooses (precision, excess precision, attention as cuDNN's fused kernels, donation, SPMD partitioning) is in hlo_opts. */
 #ifndef SKEIN_HLO_H
 #define SKEIN_HLO_H
 
@@ -56,28 +56,17 @@ static inline void hlo_convert(int sdt, const void *s, int64_t ss, int ddt, void
 
 
 typedef struct {
-	bool half_native;      /* Float16/BFloat16 arithmetic in the type itself (a GPU has the instructions) instead of Float32 (transcendentals are always Float32) */
-	bool soft_bf16;        /* conversions to and from BFloat16 with integer bit operations (llvm-cpu without avx512bf16 has no library routine for them) */
-	bool expand_unknown;   /* a dimension of unknown size that may be 1 where the other operand has n is expanded with an index select; else assumed equal (checked at run time) */
 	bool exact_half;       /* round Float16/BFloat16 results after every operation (the reference semantics) instead of carrying the unrounded value into the next operation */
-	bool checks;           /* emit the run-time checks (errors the program cannot raise itself: take out of range, reshape mismatch, ...) as an extra output */
-	bool reduce_barrier;
-	bool int_reduce_float; /* integer sums and maximums of 32 bits or less in Float64 (CUDA, HIP: see hlo.c) */   /* a reduction's result compared with something passes an optimization barrier first (CUDA: see hlo.c) */
-	bool split_k;
-	bool unpack4;          /* 4-bit arguments passed as their bytes (UInt8 [..., n/2]) and unpacked in the module (Vulkan: no 4-bit types) */          /* one row times a matrix with a large K as a batched product of K chunks and a sum (GPU targets) */
+	bool unpack4;          /* 4-bit arguments passed as their bytes (UInt8 [..., n/2]) and unpacked in the module (XLA's host layout of 4-bit buffers is a byte per value) */
 	bool cudnn_attention;  /* attention and attention_grad steps (claimed by the backend) become XLA's cuDNN fused attention custom calls */
-	const int32_t *alias_output;  /* per slot of the program (NULL: none): result k + 1 of the module may reuse that argument's buffer (XLA: tf.aliasing_output; the
+	const int32_t *alias_output;  /* per slot of the program (NULL: none): result k + 1 of the module may reuse that argument's buffer (tf.aliasing_output; the
 	                               * caller donates the argument), 0 = none */
-	const char *dot_precision;   /* the precision_config of every dot_general: "DEFAULT", "HIGH", "HIGHEST" (XLA: TF32 or Float16-staged inputs below HIGHEST on GPUs); NULL: none */
-	bool dot_algorithms;   /* each Float32 x Float32 dot_general at its precision (sk_step_precision: a precision config or a dot algorithm; XLA); else none (IREE: Float32) */
+	const char *dot_precision;   /* the precision_config of every dot_general: "DEFAULT", "HIGH", "HIGHEST" (TF32 or Float16-staged inputs below HIGHEST on GPUs); NULL: none */
+	bool dot_algorithms;   /* each Float32 x Float32 dot_general at its precision (sk_step_precision: a precision config or a dot algorithm); else XLA's default */
 	int32_t matmul_precision;   /* the program's resolved precision (sk_program.matmul_precision, kept by the plan: a scan's body and later translations use it) */
-	int sort_chunk;        /* the longest axis one sort dispatch takes (topk sorts longer ones in chunks; a GPU sorts in shared memory); 0: no limit */
-	const uint8_t *out_storage;   /* per output (NULL: none): 1 = the function takes a !hal.buffer to write that result into (iree.abi.output), after the arguments */
 	int nmesh;                    /* SPMD partitioning over a device mesh of nmesh axes (sizes mesh[]): shard steps become Shardy shardings (sdy.sharding of the
 	                               * arguments and results, else sdy.sharding_constraint); 0: none (shard is x) */
 	const int64_t *mesh;
-	const uint8_t *consume;       /* per slot of the program (NULL: none): 1 = an argument the module may update in place (iree.abi.consume): the caller's memory
-	                               * of that input is also the destination of a result (a KV cache) */
 } hlo_opts;
 
 typedef struct {
@@ -86,18 +75,17 @@ typedef struct {
 	int32_t *arg_slot;     /* the slot of each argument: a captured tensor, input, scalar (CONSTANT step) or a value produced outside the translated steps */
 	uint32_t nout;
 	int32_t *out_slot;
-	uint32_t nchk;         /* the last result is a Bool vector of nchk entries (absent when 0); entry i false = chk_msg[i] */
+	uint32_t nchk;         /* the run-time checks: the last result is a Bool vector of nchk entries (absent when 0); entry i false = the run failed: chk_msg[i] */
 	char **chk_msg;
-	bool *out_dynamic;     /* per output: has a dimension that is not known at build time */
-	uint8_t *arg_mutable;  /* per argument: the module may write its buffer (IREE updates an imported buffer in place where it is the base of an update) */
-	bool libm64;           /* uses Float64 math library functions (exp, sin, fmod, ...): an embedded llvm-cpu module has none, link it as a system library */
 } hlo_module;
 
+/* the module of the steps (in order) with the results out_slots; false: err says why (a step it does not translate, a dimension of unknown size) */
 bool hlo_translate(const sk_program *p, const int32_t *steps, uint32_t n, const int32_t *out_slots, uint32_t nout, const hlo_opts *o, hlo_module *m, char *err, size_t errlen);
 /* the mesh axes (one per dimension, -1 whole) an argument slot is split along: the axes of the first shard step of it; NULL: whole on every device */
 const int64_t *hlo_arg_axes(const sk_program *p, int32_t slot);
 /* the axes of a shard step (NULL: not one) */
 const int64_t *hlo_shard_axes(const sk_step *s);
+/* whether step i of p translates (every dimension known, no bounds that are values of the run); else why */
 bool hlo_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen);
 void hlo_module_free(hlo_module *m);
 const char *hlo_element_type(int dtype);      /* "f32", "ui8", "i1"; NULL if the dtype has no StableHLO type here */
