@@ -177,7 +177,7 @@ trajectories of a toy problem (a tanh MLP 6-8-3, MSE, 16 samples, 15 steps, the 
 
 ## GGUF Qwen3.5/3.6 (round 28)
 
-| # | Feature | Decision |
+| # | Need | Decision |
 |---|---|---|
 | 69 | Qwen3.5/3.6 GGUF files (llama.cpp's `qwen35`) | Compose: `Skein\gguf\Weights` maps the names and the metadata to a Qwen3_5 configuration, which also says how the converter stored the weights (`norm_offset` false, `linear_value_order` tiled, `linear_attn.A` instead of `A_log`); the builder repeats the key heads for the tiled order, no rewrite of the quantised weights. The `qwen35` pre-tokenizer. 27B Q4_K_M on ggml-cuda: 64 greedy tokens identical to llama.cpp's, 36.5 against 38.7 tok/s (docs/benchmarks/qwen38-27b-3090.md) |
 
@@ -255,7 +255,7 @@ trajectories of a toy problem (a tanh MLP 6-8-3, MSE, 16 samples, 15 steps, the 
 
 ## Heterogeneous devices and training (round 40)
 
-| # | Feature | Decision |
+| # | Need | Decision |
 |---|---|---|
 | 99 | Exact Float32 products on every GPU | **Backend lowering** (ggml plugin), not a new operation: the precision attribute of matmul is the policy. Each GPU's batched Float32 products are measured once (a probe product): Float32, TF32-class (11-bit inputs: 'highest' as three products of split operands) or Float16-staged (ggml-vulkan on an RTX 3090, Metal: 'high' and 'highest' 8 rows at a time in the Float32 matrix-vector kernels) |
 | 100 | A model split over several devices (two GPUs and the CPU) | Placement per input shape: the program is specialised to each run's shapes before the planner cuts it (ggml compiles fixed shapes only); forward, gradients, training, KV-cache decode and slot pools across the split are tested against one device (tests/SplitTest.php) |

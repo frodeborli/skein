@@ -1101,8 +1101,9 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 			pl->warned = true;
 			if (pl->out.cpu_weights >= (1ull << 30)) snprintf(b, sizeof b, "%.1f GB", (double)pl->out.cpu_weights / (double)(1ull << 30));
 			else snprintf(b, sizeof b, "%.0f MB", (double)pl->out.cpu_weights / (double)(1ull << 20));
-			phint(SK_HINT_WARNING, "The placement could not put the whole model on the listed GPUs: %u matrix multiplications with %s of weights run on the CPU (it is slower; "
-				"see Graph::placement() for the plan, and give the GPUs more memory, use smaller weights or bound the dimensions with Graph::withDimensions())", pl->out.cpu_ops, b);
+			phint(SK_HINT_WARNING, "The placement runs %u matrix multiplications with %s of weights on the CPU although GPUs are listed: they did not fit the GPUs, "
+				"or the plan estimated the CPU faster for them (small products, where moving the values to a GPU costs more). See Graph::placement() for the plan; "
+				"to put more on the GPUs, give them more memory, use smaller weights or bound the dimensions with Graph::withDimensions()", pl->out.cpu_ops, b);
 		}
 	}
 	if (replan && !pl->dims.size() && !pl->prog->ndim_ranges && in.extent > was)
