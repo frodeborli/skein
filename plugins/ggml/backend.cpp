@@ -810,6 +810,10 @@ struct Tr {
 	ggml_tensor *filled(const int64_t ne[4], float c)
 	{
 		int64_t n = ne[0] * ne[1] * ne[2] * ne[3];
+		if (n == 0) {   /* (no elements: a view of none of one, as ggml_arange() makes nothing of no length) */
+			ggml_tensor *one = ggml_scale_bias_inplace(g, ggml_arange(g, 0.0f, 1.0f, 1.0f), 0.0f, c);
+			return ggml_view_4d(g, one, ne[0], ne[1], ne[2], ne[3], 4 * (size_t)ne[0], 4 * (size_t)(ne[0] * ne[1]), 4 * (size_t)(ne[0] * ne[1] * ne[2]), 0);
+		}
 		return ggml_reshape_4d(g, ggml_scale_bias_inplace(g, ggml_arange(g, 0.0f, (float)n, 1.0f), 0.0f, c), ne[0], ne[1], ne[2], ne[3]);
 	}
 	/* take()'s indices (step k, held as t) of an axis of dim rows, flattened, as get_rows reads them: a negative index counts from the end (the
@@ -1283,8 +1287,9 @@ bool Tr::step(uint32_t i)
 			if (q.kind == SK_STEP_OP && q.op == SKOP_ATTENTION_KV && (q.operands[3] == (int32_t)i || q.operands[4] == (int32_t)i) && attr_i(q, "cache_layout", 0) == 1 && s.ndim == 4 && s.dims[0] == 1) rows2d = true;
 		}
 		/* no memory of its own until a run uploads one (run_plan()): an input that comes as a ggml tensor on the device is used where it is
-		 * (a slot pool, a training step's weights from the step before), and on a device in host memory a host input is read where it is */
-		ggml_context *ic = lin;
+		 * (a slot pool, a training step's weights from the step before), and on a device in host memory a host input is read where it is.
+		 * ggml-vulkan reads the buffer of every tensor of a graph */
+		ggml_context *ic = ne[0] * ne[1] * ne[2] * ne[3] == 0 ? in : lin;   /* (one of no elements: a tensor of the plan's own, which costs nothing; it is never uploaded) */
 		ggml_tensor *leaf = rows2d ? ggml_new_tensor_2d(ic, t, ne[0] * ne[1], ne[2]) : ggml_new_tensor_4d(ic, t, ne[0], ne[1], ne[2], ne[3]);
 		ggml_set_input(leaf);
 		InSpec is; is.step = (int32_t)i; is.index = s.index; is.leaf = leaf; is.dt = s.dtype;
@@ -3836,7 +3841,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	}
 	if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] ggml: translation (the host-made weights included) %.2f s, weights to the device %.2f s\n", std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count());
 	pl->ibuf = ggml_backend_alloc_ctx_tensors(pl->ictx, pl->be);
-	if (!pl->ibuf && ggml_get_first_tensor(pl->ictx)) return oom(pl.get(), "its inputs");
+	if (!pl->ibuf && ggml_backend_alloc_ctx_tensors_from_buft_size(pl->ictx, ggml_backend_get_default_buffer_type(pl->be)) > 0) return oom(pl.get(), "its inputs");   /* (NULL too where every one has no elements) */
 	for (ggml_tensor *t = ggml_get_first_tensor(pl->lctx); t; t = ggml_get_next_tensor(pl->lctx, t)) t->data = lazy_mark;   /* (the graph's memory does not hold them) */
 	pl->alloc->last = nullptr;   /* (reserve() lays out this graph: the plan that held the memory allocates again) */
 	{
