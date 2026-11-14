@@ -2345,7 +2345,7 @@ static sk_status onnx_save_program(const sk_graph *g, const char *path, bool pri
 		sk_onnx_consts consts = { save_const_get, &sc, nullptr };
 		/* large constants go to <model>.data next to the model (a ModelProto is limited to 2 GB) */
 		std::string blob = std::string(path) + ".data", blob_name = blob.substr(blob.rfind('/') == std::string::npos ? 0 : blob.rfind('/') + 1);
-		sk_onnx_job job = { steps.data(), (uint32_t)steps.size(), e.output_steps, e.output_names, e.noutputs, slot_names.data(), &consts, false, true, blob_name.c_str(), false, true };
+		sk_onnx_job job = { steps.data(), (uint32_t)steps.size(), e.output_steps, e.output_names, e.noutputs, slot_names.data(), &consts, false, true, blob_name.c_str(), true };
 		sk_onnx_model m;
 		clear_error();
 		if (!ow_translate(p, &job, &m, err, sizeof err)) { st = last_status() != SK_OK ? last_status() : fail(SK_E_BACKEND, "save(): cannot be written as ONNX: %s", err); *retry = decomposable; }

@@ -36,7 +36,6 @@ static bool is_int(int dt) { return ow_onnx_type(dt) && !is_float(dt) && dt != S
 
 /* the dtype that arithmetic on `dt` runs in; -1 where it is not translated */
 static _Thread_local bool g_half_native;   /* set by ow_translate for the duration of a translation */
-static _Thread_local bool g_cuda_kernels;  /* the same: the plugin's CUDA-only operators can be used */
 static _Thread_local bool g_portable;      /* the same: no operators of the plugin's skein domain */
 
 static int wk(int dt)
@@ -531,23 +530,12 @@ static const char *mnb(T *c, const sk_step *attrs, const char *a, int32_t bslot,
 	return out;
 }
 
-/* can the matmul_nbits step s be skein.MatMulNBitsM1F16: one row of Float16, the plugin's CUDA kernels, a block of 32, 64 or 128, N a multiple of 8 (where
- * MatMulNBits runs its kernel for one row, whose arithmetic the plugin's repeats) */
-static bool mnb_m1_ok(T *c, const sk_step *s)
-{
-	const sk_step *xs = &c->p->steps[s->operands[0]];
-	int64_t kk = cattr_int(s, "K", 0), nn = cattr_int(s, "N", 0), bsz = cattr_int(s, "block_size", 32), rows = 1;
-
-	for (int a = 0; a + 1 < xs->ndim; a++) rows = xs->dims[a] > 0 && rows > 0 ? rows * xs->dims[a] : -1;
-	return g_cuda_kernels && xs->dtype == SK_FLOAT16 && rows == 1 && nn > 0 && nn % 8 == 0 && kk % 8 == 0 && (bsz == 32 || bsz == 64 || bsz == 128) && kk / bsz <= 512;
-}
-
 /* ---- fusions: the canonical decompositions around a named operation that one kernel of the plugin runs -------------------------------
  *
  * The program says what to compute with named operations and primitives; a fusion is this backend's choice (not an operation): a pattern of
  * steps whose intermediate values nothing else reads, emitted as one node. The same matchers decide claims (ow_claims) and the translation. */
 
-enum { FU_NONE, FU_SWIGLU, FU_ADDNORM, FU_GDR, FU_LINEAR };
+enum { FU_NONE, FU_ADDNORM, FU_GDR };
 #define FU_MAX 24
 typedef struct {
 	int kind;
@@ -571,29 +559,6 @@ static uint32_t *uses_of(const sk_program *p, const int32_t *extra, uint32_t nex
 }
 
 static void fu_add(ow_fusion *f, int32_t s) { if (f->n < FU_MAX) f->m[f->n++] = s; }
-static int64_t rows_of(const sk_step *x) { int64_t r = 1; for (int a = 0; a + 1 < x->ndim; a++) r = x->dims[a] > 0 && r > 0 ? r * x->dims[a] : -1; return r; }
-
-/* the plugin's SwiGLU kernel: mul(silu(matmul_nbits(x, Wg)), matmul_nbits(x, Wu)), one row of Float16 */
-static bool match_swiglu(const sk_program *p, const uint32_t *uses, int32_t m, ow_fusion *f)
-{
-	const sk_step *ms = &p->steps[m], *g, *u, *xs;
-	int32_t si = -1, gi, ui = -1;
-
-	if (!op_is(p, m, SKOP_MUL) || ms->noperands != 2) return false;
-	for (int k = 0; k < 2; k++) if (op_is(p, ms->operands[k], SKOP_SILU)) { si = ms->operands[k]; ui = ms->operands[1 - k]; }
-	if (si < 0 || !op_is(p, ui, SKOP_MATMUL_NBITS)) return false;
-	gi = p->steps[si].operands[0];
-	if (!op_is(p, gi, SKOP_MATMUL_NBITS) || gi == ui || uses[si] != 1 || uses[gi] != 1 || uses[ui] != 1) return false;
-	g = &p->steps[gi]; u = &p->steps[ui]; xs = &p->steps[g->operands[0]];
-	int64_t kk = ow_attr_int(g, "K", 0), nn = ow_attr_int(g, "N", 0), bsz = ow_attr_int(g, "block_size", 32);
-	if (g->operands[0] != u->operands[0] || g->noperands != u->noperands || kk != ow_attr_int(u, "K", 0) || nn != ow_attr_int(u, "N", 0) || bsz != ow_attr_int(u, "block_size", 32)) return false;
-	if (xs->dtype != SK_FLOAT16 || ms->dtype != SK_FLOAT16 || rows_of(xs) != 1 || nn % 4 || kk % 8 || (bsz != 32 && bsz != 64 && bsz != 128) || kk / bsz > 512) return false;
-	memset(f, 0, sizeof *f);
-	f->kind = FU_SWIGLU;
-	fu_add(f, m); fu_add(f, si); fu_add(f, gi); fu_add(f, ui);
-	f->out = m;
-	return true;
-}
 
 /* the plugin's AddRmsNorm: rms_norm(x + r, w) and x + r, Float16 or Float32 */
 static bool match_addnorm(const sk_program *p, int32_t a, int32_t r, ow_fusion *f)
@@ -611,26 +576,6 @@ static bool match_addnorm(const sk_program *p, int32_t a, int32_t r, ow_fusion *
 	f->kind = FU_ADDNORM;
 	fu_add(f, a); fu_add(f, r);
 	f->out = r;
-	return true;
-}
-
-/* matmul(x, permute_dims(W, [1, 0])) with W read by the translation (a weight): Gemm with transB, so that W is read as it is. ONNX Runtime would
- * fold a Transpose of a constant into a constant of the session's own (a copy of the weight per session, and none of the weights shared) */
-static bool match_linear(const sk_program *p, const bool *defined, const uint32_t *uses, int32_t m, ow_fusion *f)
-{
-	const sk_step *ms = &p->steps[m], *ts, *ws, *xs;
-	int32_t t;
-
-	if (!op_is(p, m, SKOP_MATMUL) || ms->noperands != 2) return false;
-	t = ms->operands[1];
-	if (!op_is(p, t, SKOP_PERMUTE_DIMS) || uses[t] != 1) return false;
-	ts = &p->steps[t]; ws = &p->steps[ts->operands[0]]; xs = &p->steps[ms->operands[0]];
-	if (defined[ts->operands[0]] || ws->ndim != 2 || ts->niv != 2 || ts->iv[0] != 1 || ts->iv[1] != 0 || ws->dims[0] < 1 || ws->dims[1] < 1) return false;
-	if (xs->ndim < 2 || xs->dims[xs->ndim - 1] != ws->dims[1] || xs->dtype != ws->dtype || ms->dtype != ws->dtype || (ws->dtype != SK_FLOAT16 && ws->dtype != SK_FLOAT32)) return false;
-	memset(f, 0, sizeof *f);
-	f->kind = FU_LINEAR;
-	fu_add(f, m); fu_add(f, t);
-	f->out = m;
 	return true;
 }
 
@@ -713,7 +658,7 @@ static void match_gdr(const sk_program *p, const uint32_t *uses, int32_t gi, ow_
 }
 
 /* the fusions of a translation: per step, its group (-1: none). Members are steps of the job whose intermediate values nothing else reads */
-static int32_t *plan_fusions(const sk_program *p, const bool *defined, const int32_t *extra, uint32_t nextra, bool cuda, ow_fusion **out, uint32_t *nout)
+static int32_t *plan_fusions(const sk_program *p, const bool *defined, const int32_t *extra, uint32_t nextra, ow_fusion **out, uint32_t *nout)
 {
 	uint32_t *uses = uses_of(p, extra, nextra);
 	int32_t *grp = emalloc((p->nsteps ? p->nsteps : 1) * sizeof(int32_t));
@@ -725,9 +670,7 @@ static int32_t *plan_fusions(const sk_program *p, const bool *defined, const int
 		bool ok = false;
 
 		if (!defined[i] || grp[i] >= 0 || g_portable) continue;   /* (the fusions are the plugin's kernels) */
-		if (op_is(p, (int32_t)i, SKOP_MUL) && cuda) ok = match_swiglu(p, uses, (int32_t)i, &f);
-		else if (op_is(p, (int32_t)i, SKOP_MATMUL) && cuda) ok = match_linear(p, defined, uses, (int32_t)i, &f);
-		else if (op_is(p, (int32_t)i, SKOP_ADD)) {
+		if (op_is(p, (int32_t)i, SKOP_ADD)) {
 			for (uint32_t r = i + 1; r < p->nsteps && !ok; r++) if (defined[r] && grp[r] < 0 && op_is(p, (int32_t)r, SKOP_RMS_NORM) && p->steps[r].operands[0] == (int32_t)i) ok = match_addnorm(p, (int32_t)i, (int32_t)r, &f);
 		} else if (op_is(p, (int32_t)i, SKOP_GATED_DELTA_RULE) && gdr_ok(p, (int32_t)i, NULL, 0)) { match_gdr(p, uses, (int32_t)i, &f); ok = true; }
 		for (uint32_t k = 0; ok && k < f.n; k++) if (!defined[f.m[k]] || grp[f.m[k]] >= 0) ok = false;
@@ -744,7 +687,7 @@ static int32_t *plan_fusions(const sk_program *p, const bool *defined, const int
 
 /* ---- claims: the named operations (and external nodes) that this backend runs whole ---- */
 
-bool ow_claims(const sk_program *p, uint32_t i, bool cuda_kernels, char *why, size_t whylen)
+bool ow_claims(const sk_program *p, uint32_t i, char *why, size_t whylen)
 {
 	const sk_step *s = &p->steps[i];
 
@@ -805,7 +748,6 @@ bool ow_claims(const sk_program *p, uint32_t i, bool cuda_kernels, char *why, si
 		NOC("%s has no kernel in this backend", s->op_name ? s->op_name : "the operation");
 	}
 #undef NOC
-	(void)cuda_kernels;
 }
 
 /* x [B, 1, ...] as [B, ...] (one token): a Reshape of known trailing dimensions, the batch copied */
@@ -886,44 +828,6 @@ static bool tr_named(T *c, int slot, const sk_step *s)
 		/* operands: A [.., K], B UInt4 [N, K], scales [N, K/block], zero points UInt4 [N, K/block] (optional): com.microsoft MatMulNBits */
 		if (!is_packed4(c->p->steps[s->operands[1]].dtype) || (s->noperands == 4 && !is_packed4(c->p->steps[s->operands[3]].dtype))) { fail(c, "matmul_nbits: the weights and the zero points must be UInt4 tensors"); return false; }
 		if (c->val[slot].name) return true;   /* made with an earlier matmul_nbits of the same x (below) */
-		if (mnb_m1_ok(c, s)) {
-			/* one row of Float16 where the plugin has its CUDA kernels: skein.MatMulNBitsM1F16, MatMulNBits bit for bit, for this product and the later ones
-			 * of this translation that multiply the same x by another weight (two to four in one launch) */
-			int32_t sl[4] = { slot };
-			uint32_t np = 1, ni = 1;
-			int64_t ns[4] = { cattr_int(attrs, "N", 0) }, bdims[3];
-			const char *in[13], *outs[4];
-			A at[3];
-
-			for (uint32_t j = (uint32_t)slot + 1; j < c->p->nsteps && np < 4; j++) {
-				const sk_step *t = &c->p->steps[j];
-				bool ok = c->defined[j] && op_is(c->p, (int32_t)j, SKOP_MATMUL_NBITS) && !c->val[j].name && (!c->grp || c->grp[j] < 0)
-					&& t->noperands == s->noperands && t->operands[0] == s->operands[0] && cattr_int(t, "K", 0) == cattr_int(attrs, "K", 0)
-					&& cattr_int(t, "block_size", 32) == cattr_int(attrs, "block_size", 32) && mnb_m1_ok(c, t);
-
-				for (uint32_t q = 1; ok && q < t->noperands; q++) ok = !c->defined[t->operands[q]];   /* the weights are inputs or initializers: there already */
-				if (ok) { sl[np] = (int32_t)j; ns[np++] = cattr_int(t, "N", 0); }
-			}
-			if (np == 1) goto plain;   /* alone, MatMulNBits's own launch is as fast (the kernel's gain is the launches it saves) */
-			in[0] = OPV(0).name;
-			for (uint32_t q = 0; q < np; q++) {
-				const sk_step *t = &c->p->steps[sl[q]];
-				int64_t bsz = cattr_int(t, "block_size", 32);
-
-				bdims[0] = ns[q]; bdims[1] = cattr_int(t, "K", 0) / bsz; bdims[2] = bsz / 2;
-				in[ni++] = mnb_b(c, t->operands[1], bdims);
-				in[ni++] = c->val[t->operands[2]].name;
-				in[ni++] = t->noperands == 4 ? c->val[t->operands[3]].name : "";
-			}
-			at[0] = AI("K", cattr_int(attrs, "K", 0));
-			at[1] = AI("block_size", cattr_int(attrs, "block_size", 32));
-			at[2] = AINTS("Ns", ns, np);
-			node_domain_n(c, "MatMulNBitsM1F16", "skein", ni, in, at, 3, np, outs);
-			add_domain(c, "skein", 1);
-			for (uint32_t q = 0; q < np; q++) { c->val[sl[q]] = mk(outs[q], c->p->steps[sl[q]].dtype); if (c->done) c->done[sl[q]] = true; }
-			return true;
-		}
-	plain:
 		c->val[slot] = mk(mnb(c, attrs, OPV(0).name, s->operands[1], OPV(2).name, s->noperands == 4 ? OPV(3).name : NULL), s->dtype);
 		return true;
 	}
@@ -1021,23 +925,6 @@ static bool tr_fusion(T *c, const ow_fusion *f)
 	const sk_program *p = c->p;
 
 	switch (f->kind) {
-	case FU_SWIGLU: {
-		const sk_step *m = &p->steps[f->m[0]], *g = &p->steps[f->m[2]], *u = &p->steps[f->m[3]];
-		bool zp = g->noperands == 4;
-		int64_t kk = cattr_int(g, "K", 0), nn = cattr_int(g, "N", 0), bsz = cattr_int(g, "block_size", 32);
-		int64_t bdims[3] = { nn, kk / bsz, bsz / 2 };
-		const char *in[7], *out[1];
-		A at[3] = { AI("K", kk), AI("N", nn), AI("block_size", bsz) };
-		V *v = c->val;
-
-		in[0] = v[g->operands[0]].name;
-		in[1] = mnb_b(c, g->operands[1], bdims); in[2] = v[g->operands[2]].name; in[3] = zp ? v[g->operands[3]].name : "";
-		in[4] = mnb_b(c, u->operands[1], bdims); in[5] = v[u->operands[2]].name; in[6] = zp ? v[u->operands[3]].name : "";
-		node_domain_n(c, "MatMulNBitsSwiGLUF16", "skein", 7, in, at, 3, 1, out);
-		add_domain(c, "skein", 1);
-		c->val[f->m[0]] = mk(out[0], m->dtype);
-		return true;
-	}
 	case FU_ADDNORM: {
 		const sk_step *a = &p->steps[f->m[0]], *r = &p->steps[f->m[1]];
 		int t = a->dtype;
@@ -1051,19 +938,6 @@ static bool tr_fusion(T *c, const ow_fusion *f)
 		return true;
 	}
 	case FU_GDR: return tr_gdr(c, f->m[0], f);
-	case FU_LINEAR: {   /* [.., K] -> [rows, K], Gemm(x, W, transB), -> [.., N] */
-		const sk_step *m = &p->steps[f->m[0]], *t = &p->steps[f->m[1]], *xs = &p->steps[m->operands[0]], *ws = &p->steps[t->operands[0]];
-		int64_t two[2] = { -1, ws->dims[1] };
-		const char *x = c->val[m->operands[0]].name, *y;
-
-		y = n2a(c, "Gemm", xs->ndim == 2 ? x : n2(c, "Reshape", x, k_i64s(c, two, 2)), c->val[t->operands[0]].name, AI("transB", 1));
-		if (xs->ndim != 2) {
-			const char *parts[2] = { node(c, "Slice", 3, (const char *[]){ shape_of(c, x), k_i64(c, 0), k_i64(c, xs->ndim - 1) }, NULL, 0), k_i64(c, ws->dims[0]) };
-			y = n2(c, "Reshape", y, node(c, "Concat", 2, parts, &AI("axis", 0), 1));
-		}
-		c->val[f->m[0]] = mk(y, m->dtype);
-		return true;
-	}
 	}
 	return false;
 }
@@ -1682,7 +1556,7 @@ bool ow_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen
 		return true;
 	}
 	if (s->op == SKOP_EXTERNAL || SKOP_IS_NAMED(s->op)) {   /* only claimed ones reach the writer (the rest are decomposed) */
-		if (!ow_claims(p, i, true, why, whylen)) return false;
+		if (!ow_claims(p, i, why, whylen)) return false;
 		if (SKOP_IS_NAMED(s->op) && s->op != SKOP_MATMUL_NBITS && s->op != SKOP_GATED_DELTA_RULE && !ow_onnx_type(s->dtype < 0 ? SK_FLOAT32 : s->dtype)) NO("%s of dtype %s", s->op_name, ow_dt_name(s->dtype));
 		return true;
 	}
@@ -1784,10 +1658,9 @@ bool ow_translate(const sk_program *p, const ow_job *job, ow_model *out, char *e
 	bool r;
 
 	g_half_native = job->half_native;
-	g_cuda_kernels = job->cuda_kernels;
 	g_portable = job->portable;
 	r = ow_translate_inner(p, job, out, err, errlen);
-	g_half_native = g_cuda_kernels = g_portable = false;
+	g_half_native = g_portable = false;
 	return r;
 }
 
@@ -1932,7 +1805,7 @@ static bool ow_translate_inner(const sk_program *p, const ow_job *job, ow_model 
 	{   /* the steps in program order, a fusion as soon as everything it reads is there (its members may come before or after that point) */
 		ow_fusion *fs = NULL;
 		uint32_t nfs = 0, left = n;
-		int32_t *grp = plan_fusions(p, defined, job->out_slots, job->nout, job->cuda_kernels, &fs, &nfs);
+		int32_t *grp = plan_fusions(p, defined, job->out_slots, job->nout, &fs, &nfs);
 		bool *done = ecalloc(p->nsteps ? p->nsteps : 1, 1), *fdone = ecalloc(nfs ? nfs : 1, 1);
 
 		c.grp = grp;

@@ -209,7 +209,17 @@ BackendRec *backend_find(const char *name);
 std::string device_name_of(const DLDevice &d);   /* "cpu" for host memory */
 bool device_is_host(const DLDevice &d);
 extern const sk_host_api host_api;
-sk_status graph_program(const sk_graph *g, sk_graph_program *out);   /* the whole program of a graph (host API graph_program) */
+/* The whole program of a graph (every output, in declared order) with its tensors and names (sk_onnx_save). Valid until
+ * graph_program_release(). */
+typedef struct sk_graph_program {
+	const sk_program *program;
+	uint32_t ninputs; const char *const *input_names; const int32_t *input_steps;
+	const DLManagedTensorVersioned *const *params;   /* program->nparams */
+	const sk_scalar *scalars;                        /* program->nscalars */
+	uint32_t noutputs; const char *const *output_names; const int32_t *output_steps;   /* any step: an operation, an input or a param */
+	void *priv;
+} sk_graph_program;
+sk_status graph_program(const sk_graph *g, sk_graph_program *out);
 sk_status graph_program_primitives(const sk_graph *g, sk_graph_program *out);   /* the same with the named operations as their decompositions */
 void graph_program_release(sk_graph_program *p);
 extern const sk_backend reference_backend;
