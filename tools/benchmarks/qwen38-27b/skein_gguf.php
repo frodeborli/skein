@@ -1,7 +1,7 @@
 <?php
 /**
- * Skein on the 27B, one measurement per process: the GGUF on a ggml device (ggml-cuda:0), or the AWQ checkpoint on onnxruntime (device "ort": CUDA EP, CUDA graph,
- * sampleK 8, as tools/bench-qwen27b.php; MTP=k in the environment: speculative decoding with k drafts):
+ * Skein on the 27B, one measurement per process, on a ggml device (ggml-cuda:0): the GGUF, or the AWQ checkpoint (a model directory: Float16,
+ * numerics 'auto', sampleK 8, as tools/bench-qwen27b.php; MTP=k in the environment: speculative decoding with k drafts, the AWQ checkpoint only):
  *   php skein_gguf.php <file.gguf | model dir> <device> decode <tokens> [maxlen]       greedy decoding of the baseline prompt: tok/s (the last three quarters), first token, ids
  *   php skein_gguf.php <file.gguf> <device> prefill <length> [chunk]       a prompt of <length> tokens fed twice (reset between), then one token: the second run's prompt tok/s and time to first token
  * The embedding row is looked up on the host (embedInGraph false: llama.cpp keeps token_embd off the GPU too; ggml-cuda has no GET_ROWS for Q4_K).
@@ -12,12 +12,12 @@ use Buffers\DType;
 $n = (int)$n;
 $base = json_decode(file_get_contents(__DIR__ . '/../../../docs/baselines/qwen27b-3090.tokens.json'), true, 16, JSON_THROW_ON_ERROR);
 $t0 = microtime(true);
-$ort = $device === 'ort';
-$model = Skein\models\load($file, $ort ? DType::Float16 : DType::Float32);
-$tok = $ort ? Skein\tokenizers\load($file) : $model->weights->tokenizer();
+$awq = is_dir($file);
+$model = Skein\models\load($file, $awq ? DType::Float16 : DType::Float32);
+$tok = $awq ? Skein\tokenizers\load($file) : $model->weights->tokenizer();
 $prompt = $tok->encode($base['prompt']);
 $mtp = (int)(getenv('MTP') ?: 0);
-$opts = $ort ? ['backend' => 'onnxruntime', 'providers' => ['cuda', 'cpu'], 'cuda_graph' => true] + ($mtp > 0 ? ['mtp' => $mtp] : ['sampleK' => 8])
+$opts = $awq ? ['backend' => 'ggml', 'device' => $device] + ($mtp > 0 ? ['mtp' => $mtp] : ['sampleK' => 8])
     : ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false];
 if ($mode === 'decode') {
     $gen = new Skein\models\Generator($model, (int)($argv[5] ?? ($n + 64)), $opts);

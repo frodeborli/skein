@@ -1,7 +1,7 @@
 <?php
 /**
  * Skein on the 27B, batched decode through slot pools (the protocol of llama.cpp's batched-bench and vllm_bench.py: B sequences of a 128-token prompt,
- * 128 new tokens each): php skein_batch.php <file.gguf | model dir> <device: ggml-cuda:0 | ort> <B list, e.g. 1,2,4,8> [new tokens, 128] [prompt tokens, 128]
+ * 128 new tokens each): php skein_batch.php <file.gguf | model dir> <ggml device: ggml-cuda:0> <B list, e.g. 1,2,4,8> [new tokens, 128] [prompt tokens, 128]
  * One Generator with slots = the largest B; per B a warm-up round (each composition of calls compiles once), then B fibers, each a generate() of its own
  * prompt. Prints per B: the aggregate tokens/s of the decode phase (from the moment every sequence has its first token: llama.cpp's TG phase), end to
  * end (prompts included), and per sequence.
@@ -12,16 +12,16 @@ use Buffers\DType;
 $new = (int)($argv[4] ?? 128); $plen = (int)($argv[5] ?? 128);
 $bs = array_map('intval', explode(',', $bs));
 $base = json_decode(file_get_contents(__DIR__ . '/../../../docs/baselines/qwen27b-3090.tokens.json'), true, 16, JSON_THROW_ON_ERROR);
-$ort = $device === 'ort';
-$model = Skein\models\load($file, $ort ? DType::Float16 : DType::Float32);
-$tok = $ort ? Skein\tokenizers\load($file) : $model->weights->tokenizer();
+$gguf = str_ends_with(strtolower($file), '.gguf');
+$model = Skein\models\load($file, $gguf ? DType::Float32 : DType::Float16);   // (a model directory: Float16, its dense weights as they are)
+$tok = $gguf ? $model->weights->tokenizer() : Skein\tokenizers\load($file);
 $ids = array_map(fn($t) => $t % $model->vocabSize(), [...$tok->encode($base['prompt']), ...$base['tokens']]);   // (another model's vocabulary: ids within it)
 $prompts = [];
 for ($k = 0; $k < max($bs); $k++) {   // distinct prompts of $plen tokens: the baseline's ids rotated
     $r = array_merge(array_slice($ids, $k * 7 % count($ids)), $ids);
     $prompts[] = array_slice($r, 0, $plen);
 }
-$opts = $ort ? ['backend' => 'onnxruntime', 'providers' => ['cuda', 'cpu']] : ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false];
+$opts = ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false];
 if ($mf = getenv('MMQ_FROM')) $opts['mmq_from'] = $mf;   // ggml-cuda: products of these weight types with this many rows or more as MMQ, e.g. MMQ_FROM=q4_K:4
 if ($devs = getenv('DEVICES')) $opts = ['backend' => 'auto', 'devices' => json_decode($devs, true, 4, JSON_THROW_ON_ERROR), 'placement' => 'pipeline', 'embedInGraph' => false];   // a pipeline: DEVICES='{"ggml:ggml-cuda:0":"20G",...}'
 $model->config(['slots' => max($bs), 'max_batch' => max(8, max($bs))]);

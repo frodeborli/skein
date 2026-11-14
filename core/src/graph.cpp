@@ -660,7 +660,7 @@ static BackendRec *select_backend(sk_graph *g, Bound *b, const std::vector<const
 	}
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		if (p->steps[i].kind == SK_STEP_OP && p->steps[i].op == SKOP_EXTERNAL) {
-			fail(SK_E_UNSUPPORTED, "The graph contains '%s', which only an external backend can run (for an ONNX model: the onnxruntime plugin); the reference backend cannot", p->steps[i].name);
+			fail(SK_E_UNSUPPORTED, "The graph contains '%s', which only an external backend can run (an ONNX operator without a mapping: no backend here runs it); the reference backend cannot", p->steps[i].name);
 			return nullptr;
 		}
 	}

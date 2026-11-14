@@ -15,8 +15,8 @@ $h = new Input('x', DType::Float32, [1, 1024]);
 for ($i = 0; $i < 6; $i++) $h = matmul($h, zeros([1024, 1024])) + 1.0;   // 6 layers of 4 MB
 $h = cast(quantize($h), DType::Float32);                                   // the pair: 1,088 bytes cross after the quantisation, 4,096 before or after it
 for ($i = 0; $i < 6; $i++) $h = matmul($h, zeros([1024, 1024])) + 1.0;
-$sim = ['a' => ['kind' => 'cuda', 'memory' => '24G', 'backend' => 'onnxruntime', 'bw_gbps' => 900, 'link_gbps' => 24],
-    'b' => ['kind' => 'cuda', 'memory' => '24G', 'backend' => 'onnxruntime', 'bw_gbps' => 900, 'link_gbps' => 24]];
+$sim = ['a' => ['kind' => 'cuda', 'memory' => '24G', 'backend' => 'ggml', 'bw_gbps' => 900, 'link_gbps' => 24],
+    'b' => ['kind' => 'cuda', 'memory' => '24G', 'backend' => 'ggml', 'bw_gbps' => 900, 'link_gbps' => 24]];
 $p = (new Graph(['y' => $h]))->withBackend('auto', ['devices' => ['a' => '44M', 'b' => '44M'], 'simulate' => $sim])->placement();
 foreach ($p['stages'] as $s) echo $s['device'], ': matmul ', $s['op_counts']['matmul'] ?? 0, ', cast ', $s['op_counts']['cast'] ?? 0, "\n";
 ?>

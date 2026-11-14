@@ -993,10 +993,10 @@ static bool tr_named(T *c, int slot, const sk_step *s)
 		return true;
 	}
 	case SKOP_GATED_DELTA_RULE:
-		if (g_portable) { fail(c, "gated_delta_rule is an operator of the onnxruntime plugin"); return false; }
+		if (g_portable) { fail(c, "gated_delta_rule is an operator of skein's own ONNX domain (no ONNX runtime has it)"); return false; }
 		return tr_gdr(c, slot, NULL);
 	case SKOP_CAUSAL_CONV1D: {
-		if (g_portable) { fail(c, "causal_conv1d is an operator of the onnxruntime plugin"); return false; }
+		if (g_portable) { fail(c, "causal_conv1d is an operator of skein's own ONNX domain (no ONNX runtime has it)"); return false; }
 		/* operands: x [B, 1, C], the state [B, C, K-1], the taps [C, K]: skein.CausalConv1dUpdate of the onnxruntime plugin (all in the dtype of x). Results: y, the new state */
 		int t = c->p->steps[s->operands[0]].dtype;
 		int64_t ch = c->p->steps[s->operands[0]].dims[2];

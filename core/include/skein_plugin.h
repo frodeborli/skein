@@ -240,7 +240,7 @@ typedef struct sk_onnx_job {
 	bool half_native;                                 /* Float16/BFloat16 arithmetic in the type itself (else Float32) */
 	bool file_mode;                                   /* large constants that are mapped files become external data that names the file */
 	const char *blob_name;                            /* file_mode: the external data file of the other large constants (NULL: "data.bin") */
-	bool cuda_kernels;                                /* the session runs the onnxruntime plugin's CUDA-only operators (skein.MatMulNBitsSwiGLUF16) */
+	bool cuda_kernels;                                /* (unused since the onnxruntime plugin was removed; kept for the ABI) */
 	bool portable;                                    /* standard and com.microsoft operators only, none of the plugin's skein domain (a model file for any reader) */
 } sk_onnx_job;
 
@@ -290,7 +290,7 @@ typedef struct sk_host_api {
 	bool (*onnx_translate)(const sk_program *p, const sk_onnx_job *job, sk_onnx_model *out, char *err, size_t errlen);
 	void (*onnx_model_free)(sk_onnx_model *m);
 	bool (*onnx_step_supported)(const sk_program *p, uint32_t step, char *why, size_t whylen);
-	/* graph_program() with every named operation (and decomposable external node) replaced by its decomposition (a compiler of primitives: the iree AOT export) */
+	/* graph_program() with every named operation (and decomposable external node) replaced by its decomposition (a compiler of primitives) */
 	sk_status (*graph_program_primitives)(const sk_graph *g, sk_graph_program *out);
 	/* the claims of the ONNX writer (for sk_backend.claims of a backend that runs its models): the named operations it runs whole, or as a
 	 * fusion with the steps around them, and the external nodes that carry ONNX nodes or models */
@@ -299,7 +299,7 @@ typedef struct sk_host_api {
 
 /* ---- a backend ---- */
 typedef struct sk_backend_device {
-	const char *name;                     /* "cuda:0", "iree-vulkan:0" (unique among the devices of all backends, "cpu" for the host) */
+	const char *name;                     /* "ggml-cuda:0", "ggml-vulkan:0" (unique among the devices of all backends, "cpu" for the host) */
 	const char *physical_id;
 	int32_t dlpack_device_type, dlpack_device_id;
 	uint64_t memory_bytes;
@@ -314,16 +314,15 @@ typedef struct sk_backend_device {
 #define SK_BACKEND_STATIC_SHAPES 2u        /* compile() gets the program specialised to the input shapes of the runs: every dimension that follows from
                                               them is known, and the shape operands of reshape, broadcast_to, full, arange and slice that were values
                                               computed from shapes are constants. One plan per input shape signature (a backend that compiles static
-                                              code, IREE: no shape arithmetic and no values read back at run time) */
+                                              code: no shape arithmetic and no values read back at run time; ggml) */
 #define SK_BACKEND_SPECIALIZE_SYMBOLIC 4u  /* as SK_BACKEND_STATIC_SHAPES, for programs with symbolic dimensions only (a fixed-shape program is compiled
-                                              as it is): the backend runs dynamic shapes, but chooses its kernels by the shapes (onnxruntime: the
-                                              one-token fusions), so a model over T tokens gets a plan per T; the plans share the weights */
+                                              as it is): the backend runs dynamic shapes, but chooses its kernels by the shapes, so a model over T tokens gets a plan per T; the plans share the weights */
 #define SK_BACKEND_CONST_PARAMS 1u         /* compile() may bake the values of read-only captured tensors into the plan: plans are then shared
                                               only by programs that capture the same memory, and the plan holds those tensors */
 
 typedef struct sk_backend {
 	uint32_t struct_size;
-	const char *name;                     /* "iree", "onnxruntime", "ggml", ... */
+	const char *name;                     /* "ggml", "pjrt", "reference", ... */
 	int32_t priority;                     /* the highest priority that can run a graph wins when nothing else decides */
 	uint32_t flags;                       /* SK_BACKEND_* */
 	void *state;

@@ -31,7 +31,7 @@ $devices = array_values(array_filter(Skein\backends()['ggml'], fn($d) => !str_st
 $graphs = [];
 foreach ($names as $name) {
     $spec = json_decode(file_get_contents("$dir/$name.json"), true);
-    if ($spec['opaque']) continue;   // (no primitives: onnxruntime only)
+    if ($spec['opaque']) continue;   // (no mapping: no backend runs it)
     $g = Skein\onnx\load("$dir/$name.onnx");
     $in = [];
     foreach ($spec['inputs'] as $k => $s) if (isset($g->inputs[$k])) $in[$k] = $tensor($s);

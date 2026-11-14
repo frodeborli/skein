@@ -10,12 +10,6 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(SKEIN_ASAN "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
-if(APPLE)   # (the plugin uses glibc's malloc_trim and posix_fadvise: not ported to macOS yet)
-  option(SKEIN_PLUGIN_ONNXRUNTIME "Build the onnxruntime backend plugin" OFF)
-else()
-  option(SKEIN_PLUGIN_ONNXRUNTIME "Build the onnxruntime backend plugin" ON)
-endif()
-option(SKEIN_PLUGIN_IREE "Build the iree backend plugin (needs the IREE runtime: -DIREE_RUNTIME_DIR=...)" OFF)
 option(SKEIN_PLUGIN_PJRT "Build the pjrt backend plugin (no build dependencies: a PJRT plugin, e.g. XLA's CUDA plugin, is loaded at run time: SKEIN_PJRT_PLUGIN)" ON)
 option(SKEIN_PLUGIN_GGML "Build the ggml backend plugin (needs a ggml build: -DGGML_LIB_DIR=<dir of libggml> -DGGML_INCLUDE_DIR=<ggml/include>)" OFF)
 

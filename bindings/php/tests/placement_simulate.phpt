@@ -15,9 +15,9 @@ $h = new Input('x', DType::Float32, ['n', 1024]);
 for ($i = 0; $i < 12; $i++) $h = matmul($h, zeros([1024, 1024])) + 1.0;   // 12 layers of 4 MB
 $g = (new Graph(['y' => $h]))->withDimensions(['n' => [1, 1, 8]]);
 $sim = [
-    'cuda24' => ['kind' => 'cuda', 'memory' => '24G', 'backend' => 'onnxruntime', 'bw_gbps' => 900, 'link_gbps' => 24, 'matmul_gflops' => ['f32' => 30000, 'f16' => 60000, 'i8' => 60000]],
-    'vk8' => ['kind' => 'vulkan', 'memory' => '8G', 'backend' => 'iree', 'bw_gbps' => 400, 'link_gbps' => 12, 'matmul_gflops' => ['f32' => 8000, 'f16' => 8000, 'i8' => 8000]],
-    'host' => ['kind' => 'cpu', 'memory' => '64G', 'backend' => 'iree', 'bw_gbps' => 4, 'matmul_gflops' => ['f32' => 500, 'f16' => 100, 'i8' => 500]],
+    'cuda24' => ['kind' => 'cuda', 'memory' => '24G', 'backend' => 'ggml', 'bw_gbps' => 900, 'link_gbps' => 24, 'matmul_gflops' => ['f32' => 30000, 'f16' => 60000, 'i8' => 60000]],
+    'vk8' => ['kind' => 'vulkan', 'memory' => '8G', 'backend' => 'ggml', 'bw_gbps' => 400, 'link_gbps' => 12, 'matmul_gflops' => ['f32' => 8000, 'f16' => 8000, 'i8' => 8000]],
+    'host' => ['kind' => 'cpu', 'memory' => '64G', 'backend' => 'ggml', 'bw_gbps' => 4, 'matmul_gflops' => ['f32' => 500, 'f16' => 100, 'i8' => 500]],
 ];
 function plan(Graph $g, array $devices, array $sim, string $mode = 'auto'): string
 {
@@ -54,10 +54,10 @@ echo 'cast weights: ', $pb['stages'][0]['weights'] / 2**20, ' MB, activations un
 foreach (['36M', '44M'] as $cap) echo "fast card capped at $cap: ", plan($g, ['cuda24' => $cap, 'vk8' => '40M'], $sim), "\n";
 ?>
 --EXPECT--
-onnxruntime:cuda24(12)
-iree:vk8(12)
-onnxruntime:cuda24(4) > iree:vk8(3) > iree:host(5)
-iree:vk8(3) > onnxruntime:cuda24(4) > iree:host(5)
+ggml:cuda24(12)
+ggml:vk8(12)
+ggml:cuda24(4) > ggml:vk8(3) > ggml:host(5)
+ggml:vk8(3) > ggml:cuda24(4) > ggml:host(5)
 does not fit
 bool(true)
 2 devices, 2 stages
@@ -65,5 +65,5 @@ cuda24: ops, weights 16 MB, needs 16 MB, has 20 MB, fits
 vk8: ops, weights 32 MB, needs 32 MB, has 16 MB, does not fit
 int4 weights: 1024 KB
 cast weights: 2 MB, activations under 1 MB: true
-fast card capped at 36M: onnxruntime:cuda24(8) > iree:vk8(4)
-fast card capped at 44M: onnxruntime:cuda24(10) > iree:vk8(2)
+fast card capped at 36M: ggml:cuda24(8) > ggml:vk8(4)
+fast card capped at 44M: ggml:cuda24(10) > ggml:vk8(2)

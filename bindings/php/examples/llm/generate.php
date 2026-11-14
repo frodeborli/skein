@@ -40,7 +40,7 @@ if ($opts['chat']) {
 
 $tok = new Tokenizer($tokenizerPath);
 $shared = $opts['cache'] === 'shared';
-$model = Skein\onnx\load($modelPath, ['cpu'], $shared ? ['kv_cache' => 'shared'] : []);
+$model = Skein\onnx\load($modelPath, $shared ? ['kv_cache' => 'shared'] : []);
 $opts['backend'] ??= isset(Skein\backends()['ggml']) ? 'ggml' : 'reference';
 if ($opts['backend'] === 'ggml') $opts['device'] ??= Skein\backends()['ggml'][0];
 

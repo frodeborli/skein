@@ -1,7 +1,7 @@
 --TEST--
-import: small models (one operator each, composites, opaque nodes, every way to store weights) agree with Python ONNX Runtime on both backends
+import: small models (one operator each, composites, opaque nodes, every way to store weights) agree with Python ONNX Runtime's outputs (stored with the models) on the reference backend; models whose operators have no mapping are opaque, which no backend runs (onnx_ops.phpt in tests/ggml: the same models on ggml); the names of those are listed
 --SKIPIF--
-<?php if (!extension_loaded('skein') || !\Skein\onnx\available()) die('skip ONNX Runtime not available (set SKEIN_ONNXRUNTIME_LIBRARY)'); ?>
+<?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
 <?php
 require __DIR__ . '/helpers.inc';
@@ -41,8 +41,8 @@ function compare(array $spec, Buffers\Tensor $got): ?string
 }
 
 $fail = [];
-$ran = ['reference' => 0, 'onnxruntime' => 0];
-$onlyOrt = 0;
+$ran = 0;
+$opaque = [];
 foreach ($names as $name) {
     $spec = json_decode(file_get_contents("$dir/$name.json"), true);
     $g = Skein\onnx\load("$dir/$name.onnx");
@@ -50,26 +50,23 @@ foreach ($names as $name) {
     foreach ($spec['inputs'] as $k => $s) {
         if (isset($g->inputs[$k])) $in[$k] = tensorOf($s, $dtypes, $pack);
     }
-    foreach (['reference', 'onnxruntime'] as $backend) {
-        if ($backend === 'onnxruntime' && !Skein\onnx\available()) continue;
-        try {
-            $got = $g->withBackend($backend)->compute($in);
-        } catch (Throwable $e) {
-            if ($backend === 'reference' && $spec['opaque']) { $onlyOrt++; continue; }   // no primitive: onnxruntime only
-            $fail[] = "$name on $backend: " . get_class($e) . ': ' . substr($e->getMessage(), 0, 200);
-            continue;
-        }
-        if ($backend === 'reference' && $spec['opaque']) { $fail[] = "$name: the reference backend ran an opaque node"; continue; }
-        $ran[$backend]++;
-        $k = 0;
-        foreach ($spec['outputs'] as $oname => $o) {
-            $err = compare($o, $got[$k++]);
-            if ($err !== null) $fail[] = "$name.$oname on $backend: $err";
-        }
+    try {
+        $got = $g->withBackend('reference')->compute($in);
+    } catch (Throwable $e) {
+        if ($spec['opaque']) { $opaque[] = $name; continue; }   // no mapping
+        $fail[] = "$name: " . get_class($e) . ': ' . substr($e->getMessage(), 0, 200);
+        continue;
+    }
+    if ($spec['opaque']) { $fail[] = "$name: the reference backend ran an opaque node"; continue; }
+    $ran++;
+    $k = 0;
+    foreach ($spec['outputs'] as $oname => $o) {
+        $err = compare($o, $got[$k++]);
+        if ($err !== null) $fail[] = "$name.$oname: $err";
     }
 }
-echo count($names), " models: reference ran {$ran['reference']}, onnxruntime ran {$ran['onnxruntime']}, opaque nodes refused by the reference backend $onlyOrt\n";
+echo count($names), " models: the reference backend ran $ran; opaque: ", implode(', ', $opaque), "\n";
 echo count($fail) ? implode("\n", $fail) : 'all outputs agree with Python onnxruntime', "\n";
 --EXPECT--
-146 models: reference ran 142, onnxruntime ran 146, opaque nodes refused by the reference backend 4
+146 models: the reference backend ran 142; opaque: opaque_conv, opaque_atan, opaque_einsum, loop_scan_outputs
 all outputs agree with Python onnxruntime

@@ -1,9 +1,9 @@
 /* The ONNX importer: sk_onnx_load() reads a ModelProto (pbr.h: framing-checked, no libprotobuf) and turns its nodes into expressions:
- * one primitive per operator where the primitives can say it, an external node with a decomposition (the original node, which onnxruntime claims, plus a decomposition into primitives for every other backend) for
+ * one primitive per operator where the primitives can say it, an external node with a decomposition (the original node, which a backend may claim, plus a decomposition into primitives for every other backend) for
  * the operators that are better run whole (LayerNormalization, RotaryEmbedding, GroupQueryAttention ...), and an opaque external node
- * (onnxruntime only) for the rest. Ported from php-skein's importer.php, which it replaces: the same mappings, the same folding of
+ * (no backend runs them) for the rest. Ported from php-skein's importer.php, which it replaces: the same mappings, the same folding of
  * constant subgraphs, the same graphs. Weights are never read into memory: initializers of 4 KiB or more are views of the mapped model
- * file or of their external data file (sk_constant_file), so a backend may hand the files to its runtime (onnxruntime's session_dir).
+ * file or of their external data file (sk_constant_file), so a backend may hand the files to its runtime.
  *
  * Shapes and indices that the model computes stay vectors of integers ("SV": known ints and 0-d Int64 expressions) while they can, as
  * in the PHP importer: a Reshape whose target comes from Shape -> Gather -> Concat ends up with static dimensions where they are known. */
@@ -78,7 +78,7 @@ struct NodeD {
 	std::string op, domain, name;
 	std::vector<std::string> inputs, outputs;
 	Attrs attrs;
-	std::string raw;                      /* the NodeProto: an opaque node or one with a decomposition carries it to onnxruntime */
+	std::string raw;                      /* the NodeProto: an opaque node or one with a decomposition carries it (the writer writes it back) */
 };
 
 struct DimD { bool known = false, named = false; int64_t v = 0; std::string name; };
@@ -525,7 +525,7 @@ Ref need(const In &in, size_t i, const char *what)
 }
 Ref opt(const In &in, size_t i) { return i < in.size() ? in[i] : Ref(); }
 
-/* the named rms_norm (statistics in Float32, the result in the dtype of x: what onnxruntime computes) over the last axis */
+/* the named rms_norm (statistics in Float32, the result in the dtype of x) over the last axis */
 Ref rms_last(B &b, const Ref &x, const Ref &w, double eps)
 {
 	Ref ww = w && dtype(w) != dtype(x) ? b.cast(w, dtype(x)) : w;
@@ -1039,17 +1039,9 @@ struct Importer {
 		if (inf.i.ndim < 0 || count > (1 << 27) || count < 64) return v;   /* small results stay expressions (shape arithmetic); huge ones are not worth keeping */
 		folded++;
 		sk_named_expr ne = { "v", v.e.p };
-		sk_graph *g = nullptr, *gb = nullptr;
+		sk_graph *g = nullptr;
 		DLManagedTensorVersioned *res = nullptr;
 		if (sk_graph_create(b.ctx, &ne, 1, nullptr, 0, &g) != SK_OK) raise_last();
-		if (backend_find("onnxruntime")) {   /* one thread: the session of a fold is made once and not used again */
-			const char *opts[1] = { "threads=1" };
-			sk_backend_spec spec = { sizeof spec, "onnxruntime", nullptr, 0, nullptr, opts, 1 };
-			sk_status st = sk_graph_with_backend(g, &spec, &gb);
-			sk_graph_release(g);
-			if (st != SK_OK) raise_last();
-			g = gb;
-		}
 		sk_status st = sk_run_sync(g, nullptr, 0, nullptr, &res, 1);
 		sk_graph_release(g);
 		if (st != SK_OK) raise_last();

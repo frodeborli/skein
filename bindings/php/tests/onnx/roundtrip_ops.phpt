@@ -64,7 +64,7 @@ foreach ($names as $name) {
         try {
             $got = $g->withBackend($backend)->compute($in);
         } catch (Throwable $e) {
-            if ($backend === 'reference' && $spec['opaque']) { $onlyOrt++; continue; }   // no primitive: onnxruntime only
+            if ($backend === 'reference' && $spec['opaque']) { $onlyOrt++; continue; }   // no mapping: no backend runs it
             $fail[] = "$name on $backend: " . get_class($e) . ': ' . substr($e->getMessage(), 0, 200);
             continue;
         }

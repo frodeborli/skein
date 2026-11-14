@@ -2,7 +2,7 @@
 # usage: tools/asan.sh [build dir] [test dir]   - builds everything with AddressSanitizer/UBSan (libskein, plugins, ext-buffers, php-skein, the
 # test extension) and runs the phpt suite with libasan preloaded into an uninstrumented PHP (USE_ZEND_ALLOC=0: every allocation is a malloc,
 # so LeakSanitizer sees it). Reports go to <build dir>/asan/; any report that names skein code fails. Also runs the C smoke test.
-# RUNNER=run-phpt-iree.sh or run-phpt-onnx.sh runs that plugin's suite instead of the core one (CMAKE_ARGS selects the plugins to build).
+# RUNNER=run-phpt-ggml.sh runs the ggml plugin's suite instead of the core one (CMAKE_ARGS selects the plugins to build).
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd)
 b=${1:-/home-lvm/frode/skein/build/asan}

@@ -7,22 +7,25 @@ The design in four sentences:
 - You build a lazy **expression graph** from a small set of **primitives**, plus a few **named operations** (attention, rms_norm, rope, ...).
 - Every named operation is *defined* by a decomposition into primitives. A backend may run its own kernel for it, but only within the operation's stated
   numerical contract, so every operation means one thing on every backend.
-- A graph can run on one backend, or be **placed** across several (backend, device) targets, for example ONNX Runtime CUDA plus ggml Vulkan on one machine.
+- A graph can run on one backend, or be **placed** across several (backend, device) targets, for example ggml-cuda plus ggml-vulkan on one machine.
 - Models, from safetensors, GGUF or ONNX, are built as ordinary expression graphs. Nothing is a black box that only one runtime can execute.
 
 ## Setup
 
 ```sh
 php -d extension=buffers.so -d extension=skein.so app.php     # ext-buffers provides Buffers\Tensor, Buffers\DType, devices
-export SKEIN_PLUGIN_PATH=/path/libskein-backend-ggml.so:/path/libskein-backend-onnxruntime.so   # plugins to load (or ini skein.plugins)
+export SKEIN_PLUGIN_PATH=/path/libskein-backend-ggml.so:/path/libskein-backend-pjrt.so   # plugins to load (or ini skein.plugins)
 ```
 
 | Backend | Devices | Notes |
 |---|---|---|
 | `reference` | `cpu` | always present; the definition of every op; slow |
-| `onnxruntime` | `cpu`, `cuda:N` | ini `skein.onnxruntime_library`; CUDA graphs; fast 4-bit kernels (MatMulNBits) |
 | `ggml` | `ggml-cuda:N`, `ggml-vulkan:N`, `ggml-cpu:0`, `ggml-metal:N` (soon) | llama.cpp's kernels; runs GGUF block formats directly |
-| `iree` | `iree-cpu`, `iree-cuda`, `iree-vulkan` | compiler backend; ini `skein.iree_compiler`; good on fp16, weak on int4 |
+| `pjrt` | `pjrt-cuda:N`, `pjrt-cpu:0` | XLA through a PJRT plugin (ini `skein.pjrt_plugin`); training; compiles per shape |
+
+The onnxruntime and IREE plugins were removed in round 37 (their last commit is tagged `pre-ort-iree-removal`): ggml runs what they ran (ONNX
+files through libskein's importer, 4-bit AWQ checkpoints, speculative decoding), pjrt the training. `Skein\iree\compile()` (ahead-of-time IREE
+modules), `Skein\onnx\CudaDevice`, `Skein\onnx\copy_into()` (now `Skein\copy_into()`) and ONNX Runtime's opaque nodes went with them.
 
 `Skein\backends()` lists backend => devices, and `Skein\devices()` lists the devices with their memory, physical id and host accessibility.
 
@@ -52,7 +55,7 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
 **Async**
 - `Skein\set_waiter(fn($stream) => ...)` makes `compute()` inside a Fiber non-blocking on backends that can run asynchronously.
 - The waiter suspends the Fiber until the job's stream is readable.
-- pjrt, onnxruntime and iree run asynchronously; `Skein\data\Prefetch` uses this to make the next batch during a training step.
+- pjrt and ggml run asynchronously; `Skein\data\Prefetch` uses this to make the next batch during a training step.
 - Fibers may call `compute()` on one graph, on different graphs on one device, or drive one `Generator` each, at the same time. Each call is its own job:
   plans are shared and are safe to run concurrently (the backend serialises what must be serialised), and a call's results are its own. Without a waiter
   (or outside a Fiber) `compute()` blocks as before; a `compute()` inside the waiter itself always blocks.
@@ -70,7 +73,7 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
 - Version 1: calls with the same per-row shapes coalesce (no ragged packing). A call larger than `max_batch` runs in parts of at most `max_batch` rows
   (7 rows at `max_batch` 4: 4, then 3) whose results are joined, so the caller sees one result (a call that writes a slot pool too: each pass writes
   its rows' slots in place). This is the one-stage case of a pipeline (below). A run does not start while the calls of the run before have not taken their results: their callers' next calls join it. Backends that run asynchronously
-  (onnxruntime, pjrt, iree, ggml: a worker thread of the plugin runs its runs in order) coalesce; onnxruntime plans that replay CUDA graphs run synchronously, so their calls run one after another.
+  (pjrt, ggml: a worker thread of the plugin runs its runs in order) coalesce.
 
 **Slot pools** (per-sequence state: KV caches, recurrent states)
 - `Skein\set_rows($pool, $slots, $rows)`: `$pool` [S, ...] with row `$slots[b]` replaced by `$rows[b]`. `attention_kv(..., slots: $slots)`: the caches
@@ -157,7 +160,7 @@ $exact->stats()['plans'][0]['policy'];                   // the resolved setting
 ```
 `priority` is `'fastest'` (default), `'balanced'` or `'accurate'`: a soft choice among defined meanings, resolved per backend and device, which may
 change in later versions as faster methods appear. Today it means: Float32 matmul precision `'medium'` / `'high'` / `'highest'`; fused kernels
-with a tolerance contract (cuDNN's, ggml's and ONNX Runtime's fused attention) under fastest and balanced; determinism only under accurate (or
+with a tolerance contract (cuDNN's and ggml's fused attention) under fastest and balanced; determinism only under accurate (or
 `deterministic: true`); a GGUF model's numerics, when not given, `'mixed'` on ggml-cuda/cpu under fastest and exact otherwise (the resolved
 numerics are in `stats()` and `placement()`, `"metadata"`). Because 'fastest' may change, the resolved settings
 are recorded (`stats()`, a `Checkpoint` given the training graph) and `Context::fromResolved($policy)` pins them exactly (`$checkpoint->context()`).
@@ -259,15 +262,15 @@ Gradients:
 - `while_loop` without `$maxIterations`: no gradient (an error that says to give one). JAX has the same rule (`lax.while_loop` is forward-only; `fori_loop` and `scan` are reverse-differentiable).
 - `custom_vjp`: `$bwd($args, $outputs, $cotangents)` returns the gradients of the arguments; values `$f` reads from outside get none (pass them in `$args`).
 
-| | reference | ggml (cpu, cuda, vulkan) | pjrt (XLA) | onnxruntime |
-|---|---|---|---|---|
-| while_loop | libskein drives it | libskein drives it: one plan run per iteration, the predicate read after each | `stablehlo.while` (compiled whole) | ONNX `Loop` |
-| cond | libskein drives it | the chosen branch's plan | `stablehlo.if` | ONNX `If` |
-| custom_vjp, stop_gradient | its function | its function | its function | its function |
+| | reference | ggml (cpu, cuda, vulkan) | pjrt (XLA) |
+|---|---|---|---|
+| while_loop | libskein drives it | libskein drives it: one plan run per iteration, the predicate read after each | `stablehlo.while` (compiled whole) |
+| cond | libskein drives it | the chosen branch's plan | `stablehlo.if` |
+| custom_vjp, stop_gradient | its function | its function | its function |
 
 Where a backend does not compile the loop, libskein splits the graph around it and runs the parts, reading the 0-d predicate between them (one small device-to-host read per iteration). On ggml each part is a cached plan, so a loop of tiny bodies is bound by the per-run overhead (about 2 ms an iteration on ggml-cpu for the neural ODE below); XLA has none of it. `SKEIN_PJRT_NO_CONTROL=1` makes the pjrt backend leave them to libskein too.
 
-ONNX: the importer maps `If` to cond and `Loop` (its trip count, condition and carries) to while_loop; a `Loop` with scan outputs (results that grow per iteration) stays an opaque node that only the onnxruntime backend runs. `Skein\onnx\save()` writes while_loop as `Loop` and cond as `If`, a gradient's loop with its stacks as further carries. `Skein\save()` (a model directory) writes loops and branches with their bodies; a gradient's graph, which reads a loop's saved states, is refused there (save the forward graph).
+ONNX: the importer maps `If` to cond and `Loop` (its trip count, condition and carries) to while_loop; a `Loop` with scan outputs (results that grow per iteration) stays an opaque node, which no backend runs. `Skein\onnx\save()` writes while_loop as `Loop` and cond as `If`, a gradient's loop with its stacks as further carries. `Skein\save()` (a model directory) writes loops and branches with their bodies; a gradient's graph, which reads a loop's saved states, is refused there (save the forward graph).
 
 `examples/neural_ode/` trains a neural ODE through an adaptive Dormand-Prince solver written as one while_loop (`dopri5.php`), against torchdiffeq (`reference.py`): Float64 trajectories within 3e-14, gradients within 1e-15 relative of torchdiffeq's backpropagation through the solver (its `odeint`; this is not the adjoint method, which differs by about 1e-6), 100 AdamW iterations with the same losses.
 
@@ -321,8 +324,8 @@ scores. `$g->withTaps(['layer.1.q', 'layer.1.attn_norm'])->compute(...)` then sh
 
 ```php
 $g1 = $graph->withBackend('ggml', ['device' => 'ggml-vulkan:0']);
-$g2 = $graph->withBackend('onnxruntime', ['providers' => ['cuda', 'cpu']]);
-$g3 = $graph->withBackend('auto', ['devices' => ['onnxruntime:cuda:0' => '13G', 'ggml:ggml-vulkan:0' => '10G']]);   // split across targets, memory caps
+$g2 = $graph->withBackend('pjrt', ['device' => 'pjrt-cuda:0']);
+$g3 = $graph->withBackend('auto', ['devices' => ['ggml:ggml-cuda:0' => '13G', 'ggml:ggml-vulkan:0' => '10G']]);   // split across targets, memory caps
 print_r($g3->placement());   // stages, memory per stage, bytes handed over, estimated time, readable report
 ```
 
@@ -405,8 +408,8 @@ spot-checked and reused. The conclusions become the model's Generators' defaults
 `SKEIN_TUNE=none`: none) without measuring.
 
 **Other entry points**
-- `Skein\onnx\load($path)` / `save($graph, $path)`: ONNX import and export as Graphs (libskein's own reader and writer; ONNX Runtime is only a backend).
-- `Skein\iree\compile()`: ahead-of-time IREE modules.
+- `Skein\onnx\load($path)` / `save($graph, $path)`: ONNX import and export as Graphs (libskein's own reader and writer: no ONNX Runtime). Operators without a mapping (Conv, Atan, Einsum and a `Loop` with scan outputs in the test models) stay opaque nodes, which no backend runs.
+- `Skein\copy_into($dst, $src)`: copies into a tensor that exists, host or device memory.
 - `Skein\load()` / `save()` / `tensors_info()`: tensor files and model directories (below). `Skein\safetensors\open()` / `save()` wrap them.
 - `Skein\gguf\GgufFile` for metadata.
 
@@ -462,8 +465,8 @@ templates (Jinja) are not supported, so the caller formats turns.
 | Qwen3.5/3.6 hybrid (gated delta rule), incl. 27B AWQ int4 and MTP speculative decoding | safetensors | transformers, vLLM (identical greedy tokens) |
 
 Measured on one RTX 3090, decode tok/s:
-- **Qwen3.6-27B AWQ int4, ONNX Runtime CUDA:** 41 tok/s, and 55 with MTP speculative decoding. That is about 88% of the bandwidth limit.
-- **The same model split across ONNX Runtime CUDA and ggml Vulkan:** 34 tok/s.
+- **Qwen3.8-27B AWQ int4, ggml-cuda:** 35.8 tok/s, and 61.9 with MTP speculative decoding (k = 3); numerics `auto` (the 4-bit products as
+  the loader's Q4_1 under `mixed`). The removed onnxruntime plugin did 40.8 and 56. The GGUF Q4_K_M of the same model: 35.7 tok/s.
 - **Llama 3.2 1B Q4_K_M:** 283 tok/s on ggml-vulkan with exact numerics, and 421 on ggml-cuda with llama.cpp numerics. llama.cpp itself does 477 on Vulkan and 595 on CUDA.
 
 ## Known gaps
@@ -477,7 +480,6 @@ Measured on one RTX 3090, decode tok/s:
 - Chat templates.
 - Vision towers.
 - WordPiece/Unigram tokenizers.
-- GGUF block formats on the ONNX Runtime backend.
 
 **Slow paths and limits**
 - ggml-cpu with K-quant models in exact numerics.

@@ -6,8 +6,8 @@
  * from the profile) plus what it costs to move the activations between devices, with every block within the memory of its device. A device may appear twice (cpu -> vulkan -> cuda -> vulkan -> cuda -> cpu),
  * but only when that is at least 10% faster than the best plan that uses each device once.
  *
- * A placement target is a (backend, device) pair of any loaded plugin: cost data is kept per pair (profile keys "iree:iree-cuda:0",
- * "onnxruntime:cuda:0", ...), each stage carries its target, and what a target's backend cannot run (supports() of a program of one step,
+ * A placement target is a (backend, device) pair of any loaded plugin: cost data is kept per pair (profile keys "ggml:ggml-cuda:0",
+ * "ggml:ggml-vulkan:0", ...), each stage carries its target, and what a target's backend cannot run (supports() of a program of one step,
  * the allow callback) is never placed on it. Hand-overs between targets go through host memory (hop_time()); a zero-copy hand-over between
  * targets on one physical device (equal `phys`) would make hop_time() return only the synchronisation cost for such a pair.
  *

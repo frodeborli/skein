@@ -1,7 +1,7 @@
 --TEST--
 load(): an ONNX file imported as Expressions; outputs compose with primitives; withInputs binds weights; errors
 --SKIPIF--
-<?php if (!extension_loaded('skein') || !\Skein\onnx\available()) die('skip ONNX Runtime not available (set SKEIN_ONNXRUNTIME_LIBRARY)'); ?>
+<?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
 <?php
 require __DIR__ . '/helpers.inc';
@@ -34,7 +34,6 @@ echo json_encode(array_map(fn($t) => $t->jsonSerialize(), $g->withBackend('refer
 $names = [];
 for ($e = $g->outputs['s']; $e->op !== Skein\Op::Input; $e = $e->inputs[0]) $names[] = $e->op->name . json_encode($e->attributes);
 echo implode(' <- ', $names), ' <- ', $e->op->name, ' ', json_encode($e->attributes), "\n";
-echo EE(fn() => $g->withBackend('onnxruntime', ['threads' => 1, 'optimization' => 'disabled'])->compute(['x' => $x])[1]), "\n";
 
 // weights as inputs: bound with withInputs(), a Python scalar takes the dtype of the input
 $b = Skein\onnx\load(__DIR__ . '/models/B.onnx');
@@ -47,20 +46,19 @@ echo EE(fn() => $bound->compute(['ids' => T(DType::Int64, [1, 1], [1])])), "\n";
 echo EE(fn() => $bound->compute(['ids' => T(DType::Int64, [1], [10])])), "\n";
 echo EE(fn() => Skein\onnx\load(__DIR__ . '/models/missing.onnx')), "\n";
 echo EE(fn() => Skein\onnx\load(__DIR__ . '/models/not_a_model.txt')), "\n";
-echo EE(fn() => Skein\onnx\load(__DIR__ . '/models/A.onnx', ['tpu'])), "\n";
+echo EE(fn() => Skein\onnx\load(__DIR__ . '/models/A.onnx', ['providers' => ['cuda']])), "\n";
 --EXPECT--
 x | y,s
 Float32 [?,4] Float32 [?,3] [?]
-Float32[[7.856131553649902,0.0,0.0],[0.0,2.5855679512023926,2.9641075134277344]]
-Float32[7.856131553649902,5.549675464630127]
+Float32[[7.856132507324219,0.0,0.0],[0.0,2.5855679512023926,2.9641075134277344]]
+Float32[7.856132507324219,5.549675464630127]
 [5,3]
-Float32[[2581.5146484375,1.0,1.0],[1.0,13.270824432373047,19.37740135192871]]
-Float32[15.712263107299805,11.099350929260254]
-0 Float32[7.856131553649902,5.549675464630127]
-Float32[7.856131553649902,5.549675464630127]
+Float32[[2581.51708984375,1.0,1.0],[1.0,13.270824432373047,19.37740135192871]]
+Float32[15.712265014648438,11.099350929260254]
+0 Float32[7.856132507324219,5.549675464630127]
+Float32[7.856132507324219,5.549675464630127]
 [[[7.856132507324219,0,0],[0,2.5855679512023926,2.9641075134277344]],[7.856132507324219,5.549675464630127]]
 Sum{"axis":[1],"keepdims":false} <- Maximum[] <- Add[] <- Matmul[] <- Input {"dims":["batch",4]}
-Float32[7.856131553649902,5.549675464630127]
 emb,ids,scale
 ids Float32[[22.5,23.0,23.5,24.0,24.5],[0.0,0.5,1.0,1.5,2.0],[10.0,10.5,11.0,11.5,12.0]]
 ValueError: Input 'ids' must be Int64, got Int32
@@ -68,4 +66,4 @@ ValueError: Input 'ids' must have shape [?], got [1, 1]
 ValueError: take(): index 10 is out of bounds for axis 0 with size 10
 RuntimeException: Cannot read the ONNX model 'DIR/models/missing.onnx'
 RuntimeException: 'DIR/models/not_a_model.txt' is not an ONNX model (no graph found)
-ValueError: Unknown provider 'tpu' (this version knows 'cpu' and 'cuda')
+ValueError: Skein\onnx\load(): Argument #2 ($options) has an option 'providers': the importer's are 'fold' and 'kv_cache'

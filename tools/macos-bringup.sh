@@ -8,7 +8,7 @@
 # (from ~/dev/frodeborli/ext-buffers), and the GGUF files in ~/models. Nothing here touches the Linux box.
 #
 # The blocker labels ([B1] etc.) refer to the macOS audit of 2026-11-07; the repo has the fixes (the `patch` stage is a no-op, kept so old command lines work).
-# ONNX Runtime's plugin is off on macOS by default; tools/build.sh fails only on errors there (clang warns about SDK and PHP headers).
+# tools/build.sh fails only on errors on macOS (clang warns about SDK and PHP headers).
 set -euo pipefail
 
 SKEIN=${SKEIN:-$HOME/skein}
@@ -103,7 +103,7 @@ stage_patch() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------------------------------------------
-cmake_args() { echo -DSKEIN_PLUGIN_ONNXRUNTIME=OFF -DSKEIN_PLUGIN_GGML=ON "-DGGML_LIB_DIR=$METAL_BIN" "-DGGML_INCLUDE_DIR=$LLAMA/ggml/include"; }   # B3: onnxruntime plugin does not build on macOS
+cmake_args() { echo -DSKEIN_PLUGIN_GGML=ON "-DGGML_LIB_DIR=$METAL_BIN" "-DGGML_INCLUDE_DIR=$LLAMA/ggml/include"; }
 
 stage_core() {
   say "core: libskein + the ggml plugin  [B5-unverified: libc++ include errors may show up here, fix them one #include at a time]"
@@ -138,7 +138,7 @@ stage_tests() {
   say "tests: ggml phpt on Metal (device-agnostic expectations). A FAIL that is only numeric is the interesting kind (W5: half-precision activation in mul_mm)."
   "$SKEIN/tools/run-phpt-ggml.sh" "$PHP" "$BUILD" || echo "!! ggml phpt failures: read the diff above"
 
-  say "tests: skein-std (the plugin path is overridden: the repo's run.sh defaults to the onnxruntime plugin, W8)"
+  say "tests: skein-std (the plugin path: the ggml plugin of this build)"
   local ext=""
   "$PHP" -n -m | grep -qi '^intl$'     || ext="$ext -d extension=intl"        # Homebrew compiles them in; only load if missing
   "$PHP" -n -m | grep -qi '^mbstring$' || ext="$ext -d extension=mbstring"

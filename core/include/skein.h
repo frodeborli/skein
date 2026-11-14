@@ -170,7 +170,7 @@ typedef struct sk_context_options {
 	const char *const *plugin_paths;      /* NULL-terminated; NULL: built-in search path + SKEIN_PLUGIN_PATH */
 	const char *cache_dir;                /* compiled modules, optimised sessions, converted weights; NULL: platform cache dir */
 	const char *profile_path;             /* device profile; NULL: <cache_dir>/profile.json */
-	const char *const *options;           /* NULL-terminated "key=value" pairs (e.g. "default_backend=onnxruntime") */
+	const char *const *options;           /* NULL-terminated "key=value" pairs (e.g. "default_backend=ggml") */
 } sk_context_options;
 
 SK_API sk_status sk_context_create(const sk_context_options *options, sk_context **out);
@@ -198,7 +198,7 @@ SK_API void sk_memory_stats_get(sk_context *ctx, sk_memory_stats *out);
 
 typedef struct sk_device_info {
 	const char *name;                     /* "cuda:0", "vulkan:1", "cpu", "spark1/cuda:0" (remote) */
-	const char *backend;                  /* "iree", "onnxruntime", "reference", ... */
+	const char *backend;                  /* "ggml", "pjrt", "reference", ... */
 	const char *physical_id;              /* PCI bus id or equivalent; equal for two names on one physical device */
 	int32_t dlpack_device_type;           /* DLDeviceType, or -1 if DLPack has none */
 	int32_t dlpack_device_id;
@@ -319,7 +319,7 @@ SK_API sk_status sk_input(sk_context *ctx, const char *name, sk_dtype dtype, int
  * ones are re-read on every run. */
 SK_API sk_status sk_constant(sk_context *ctx, DLManagedTensorVersioned *tensor, sk_expr **out);
 /* The same for a tensor whose bytes are a mapped file: `path` and the offset of the tensor's first byte in it. A backend may then hand
- * the file to its runtime instead of the memory (onnxruntime's session_dir). */
+ * the file to its runtime instead of the memory. */
 SK_API sk_status sk_constant_file(sk_context *ctx, DLManagedTensorVersioned *tensor, const char *path, uint64_t offset, sk_expr **out);
 
 SK_API sk_status sk_op_lookup(sk_context *ctx, const char *name, sk_op_id *out);   /* "matmul", "attention", "topk" */
@@ -601,8 +601,8 @@ SK_API sk_status sk_devices_fingerprint(sk_context *ctx, char **out);
 
 /* ONNX import/export (the importer lives in libskein). */
 /* An ONNX model as a graph of expressions: primitives, external nodes that carry an ONNX node with its decomposition into primitives
- * (LayerNormalization, RotaryEmbedding, GroupQueryAttention ...: onnxruntime claims them, other backends run the decomposition) and
- * opaque external nodes (onnxruntime only) for operators without a mapping. Constant subgraphs are computed
+ * (LayerNormalization, RotaryEmbedding, GroupQueryAttention ...: a backend may claim them, the others run the decomposition) and
+ * opaque external nodes (no backend runs them) for operators without a mapping. Constant subgraphs are computed
  * once at import (fold); initializers of 4 KiB or more stay views of the mapped model or external data files (sk_constant_file).
  * spec: NULL, or options for the importer, "fold=false" and "kv_cache=\"shared\"" (GroupQueryAttention with one key/value buffer
  * for past and present), and when spec->backend is set the graph is returned with that backend and the remaining options. */

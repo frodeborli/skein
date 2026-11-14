@@ -25,13 +25,8 @@ static PHP_INI_MH(OnUpdateBackend)
 PHP_INI_BEGIN()
 	PHP_INI_ENTRY("skein.backend", "", PHP_INI_ALL, OnUpdateBackend)
 	PHP_INI_ENTRY("skein.plugins", "", PHP_INI_SYSTEM, NULL)
-	PHP_INI_ENTRY("skein.onnxruntime_library", "", PHP_INI_SYSTEM, NULL)
 	PHP_INI_ENTRY("skein.pjrt_plugin", "", PHP_INI_SYSTEM, NULL)   /* the PJRT plugin of the pjrt backend (SKEIN_PJRT_PLUGIN): XLA's xla_cuda_plugin.so */
-	PHP_INI_ENTRY("skein.onnxruntime_threads", "-1", PHP_INI_SYSTEM, NULL)
-	PHP_INI_ENTRY("skein.iree_compiler", "", PHP_INI_SYSTEM, NULL)
-	PHP_INI_ENTRY("skein.iree_cache_dir", "", PHP_INI_SYSTEM, NULL)
 	PHP_INI_ENTRY("skein.profile", "", PHP_INI_SYSTEM, NULL)
-	PHP_INI_ENTRY("skein.cudart", "", PHP_INI_SYSTEM, NULL)
 PHP_INI_END()
 
 static void ptr_dtor_none(zval *z) { (void)z; }
@@ -203,11 +198,14 @@ PHP_MINIT_FUNCTION(skein)
 		return FAILURE;
 	}
 	REGISTER_INI_ENTRIES();
+	{
+		const char *pj = INI_STR("skein.pjrt_plugin");
+		if (pj && *pj) setenv("SKEIN_PJRT_PLUGIN", pj, 1);   /* (the pjrt backend reads it when it first loads its plugin) */
+	}
 	ps_expr_minit();
 	ps_graph_minit();
 	ps_context_minit();
 	ps_onnx_minit();
-	ps_iree_minit();
 	ps_ggml_minit();
 	if (buffers_set_operator_handler(ps_operator_handler) == FAILURE) {
 		zend_error(E_CORE_ERROR, "skein: another extension already registered the ext-buffers operator handler");
@@ -222,7 +220,6 @@ PHP_MSHUTDOWN_FUNCTION(skein)
 	if (PSG(ctx)) { sk_context_release(PSG(ctx)); PSG(ctx) = NULL; }
 	sk_shutdown();
 	ps_onnx_mshutdown();
-	ps_iree_mshutdown();
 	UNREGISTER_INI_ENTRIES();
 	return SUCCESS;
 }

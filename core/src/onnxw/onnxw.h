@@ -1,4 +1,4 @@
-/* The ONNX writer of libskein (moved from the onnxruntime plugin, where it was build.c and node.c): internal declarations. C, so that the
+/* The ONNX writer of libskein (moved from the onnxruntime plugin, removed in round 37, where it was build.c and node.c): internal declarations. C, so that the
  * code is shared unchanged with what the plugin ran; the types are the plugin ABI's sk_onnx_* (skein_plugin.h). */
 #ifndef SK_ONNXW_H
 #define SK_ONNXW_H

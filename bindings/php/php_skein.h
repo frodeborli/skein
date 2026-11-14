@@ -152,9 +152,6 @@ bool ps_context_default_set(const char *key, zval *v);
 /* waits for a job with the waiter ($waiter($stream)); false with an exception pending */
 bool ps_job_wait_with(sk_job *job, zval *waiter);
 
-/* iree/iree.c */
-void ps_iree_minit(void);
-void ps_iree_mshutdown(void);
 /* ggml/ggml.c */
 void ps_ggml_minit(void);
 

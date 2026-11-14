@@ -52,7 +52,7 @@ static inline uint32_t pl_dt_bits(int dt) { sk_dtype_info i; return sk_dtype_des
 enum { PL_CPU, PL_CUDA, PL_VULKAN, PL_HIP, PL_METAL, PL_NKINDS };
 
 typedef struct pl_target {
-	char name[128];             /* "iree:iree-cuda:0", "onnxruntime:cuda:0", "reference:cpu" (a simulated one: its own name) */
+	char name[128];             /* "ggml:ggml-cuda:0", "ggml:ggml-vulkan:0", "reference:cpu" (a simulated one: its own name) */
 	char backend[48];
 	char device[64];            /* the backend's device name */
 	char legacy[2][64];         /* profile keys of earlier versions: "iree-cuda:0", "cpu", "reference" ("": none) */

@@ -345,7 +345,7 @@ void probe_link(void *, pl_target *t)
 
 /* ---- targets ---- */
 
-/* a target by name: "backend:device", or a device of the default backend ("cuda:0" may name "iree-cuda:0") */
+/* a target by name: "backend:device", or a device of the default backend ("cuda:0" may name "ggml-cuda:0") */
 sk_status make_target(PPlan *pl, const std::string &spec, std::unique_ptr<pl_target> &out)
 {
 	std::string name = spec, bname = pl->deflt;
@@ -353,7 +353,7 @@ sk_status make_target(PPlan *pl, const std::string &spec, std::unique_ptr<pl_tar
 	if (colon != std::string::npos && backend_find(spec.substr(0, colon).c_str())) { bname = spec.substr(0, colon); name = spec.substr(colon + 1); }
 	BackendRec *be = bname.empty() ? nullptr : backend_find(bname.c_str());
 	if (!be) {
-		if (bname.empty()) return pfail(SK_E_VALUE, "The placement target '%s' names no backend: write it as '<backend>:<device>' (e.g. 'onnxruntime:cuda:0', 'iree:iree-vulkan:0', 'reference:cpu') or choose a backend with withBackend()", spec.c_str());
+		if (bname.empty()) return pfail(SK_E_VALUE, "The placement target '%s' names no backend: write it as '<backend>:<device>' (e.g. 'ggml:ggml-cuda:0', 'ggml:ggml-vulkan:0', 'reference:cpu') or choose a backend with withBackend()", spec.c_str());
 		return pfail(SK_E_VALUE, "Unknown backend '%s' in the placement target '%s'", bname.c_str(), spec.c_str());
 	}
 	std::unique_ptr<pl_target> t(new pl_target());
@@ -368,7 +368,7 @@ sk_status make_target(PPlan *pl, const std::string &spec, std::unique_ptr<pl_tar
 	if (name == "cpu" || name == "llvm-cpu" || name == "host") dev = "cpu";
 	else {
 		for (size_t k = 0; k < n && !found; k++) if (name == ds[k].name) found = &ds[k];
-		for (size_t k = 0; k < n && !found; k++) {   /* "cuda:0" for "iree-cuda:0" */
+		for (size_t k = 0; k < n && !found; k++) {   /* "cuda:0" for "ggml-cuda:0" */
 			std::string dn = ds[k].name;
 			if (dn.size() > name.size() && dn.compare(dn.size() - name.size(), name.size(), name) == 0 && dn[dn.size() - name.size() - 1] == '-') found = &ds[k];
 		}
@@ -397,7 +397,6 @@ sk_status make_target(PPlan *pl, const std::string &spec, std::unique_ptr<pl_tar
 	}
 	snprintf(t->label, sizeof t->label, "%s", t->name);
 	/* the keys of profiles of earlier versions */
-	if (be->name == "iree") snprintf(t->legacy[0], sizeof t->legacy[0], "%s", dev.c_str());
 	if (be->name == "reference") snprintf(t->legacy[0], sizeof t->legacy[0], "reference");
 	out = std::move(t);
 	return SK_OK;

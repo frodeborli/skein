@@ -1,7 +1,7 @@
 --TEST--
 Skein\onnx\save() with no plugin loaded: libskein's own writer; the model loads back and computes the same on the reference backend
 --SKIPIF--
-<?php if (!extension_loaded('skein')) die('skip'); if (isset(Skein\backends()['onnxruntime'])) die('skip the onnxruntime plugin is loaded'); ?>
+<?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
 <?php
 $g = Skein\onnx\load(__DIR__ . '/onnx/models/A.onnx');

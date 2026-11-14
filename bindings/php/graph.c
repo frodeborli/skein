@@ -1153,7 +1153,7 @@ zend_object *ps_graph_wrap(sk_graph *sg)
 	return Z_OBJ(obj);
 }
 
-/* the libskein graph of a Graph object (for the other parts of the binding: onnx save, iree compile) */
+/* the libskein graph of a Graph object (for the other parts of the binding: onnx save) */
 sk_graph *ps_graph_handle(zend_object *o) { return o && o->ce == ps_ce_graph ? graph_from(o)->g : NULL; }
 
 void ps_graph_minit(void)

@@ -23,7 +23,7 @@
         "ext-skein": "*"
     },
     "suggest": {
-        "ext-skein": "with libskein's onnxruntime plugin: ONNX Runtime (CPU and CUDA) and the fused MatMulNBits / GroupQueryAttention kernels"
+        "ext-skein": "with libskein's ggml plugin: llama.cpp's kernels on CUDA, Vulkan, Metal and the CPU"
     },
     "autoload": {
         "psr-4": {
