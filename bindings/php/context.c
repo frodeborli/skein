@@ -33,10 +33,15 @@ static void context_free(zend_object *o)
 	zend_object_std_dtor(o);
 }
 
+/* the settings' values for the cycle collector, as a list: a HashTable returned from get_gc must be a refcounted array of its own (the collector
+ * marks it), and s is part of the object (returning it corrupted memory when a Context was collected in a cycle: a resumed Trainer's optimizer) */
 static HashTable *context_gc(zend_object *o, zval **table, int *n)
 {
-	*table = NULL; *n = 0;
-	return &ctx_from(o)->s;
+	zend_get_gc_buffer *buf = zend_get_gc_buffer_create();
+	zval *v;
+	ZEND_HASH_FOREACH_VAL(&ctx_from(o)->s, v) zend_get_gc_buffer_add_zval(buf, v); ZEND_HASH_FOREACH_END();
+	zend_get_gc_buffer_use(buf, table, n);
+	return zend_std_get_properties(o);
 }
 
 HashTable *ps_context_settings(zend_object *o) { return &ctx_from(o)->s; }

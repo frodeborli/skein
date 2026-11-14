@@ -322,6 +322,26 @@ function random_blocks(array $shape, int $values = 1): int
     return intdiv((int)array_product($shape) * $values + 3, 4);
 }
 
+/* ---- activations not among the named operations (gelu, silu, sigmoid, tanh, softplus, softmax are) ---- */
+
+/** max(x, 0): torch's relu */
+function relu(Tensor|Expression $x): Expression
+{
+    return maximum($x, 0.0);
+}
+
+/** x where x > 0, $slope x elsewhere: torch's leaky_relu */
+function leaky_relu(Tensor|Expression $x, float $slope = 0.01): Expression
+{
+    return where(less(0.0, $x), $x, $x * $slope);
+}
+
+/** x where x > 0, $alpha (exp(x) - 1) elsewhere: torch's elu */
+function elu(Tensor|Expression $x, float $alpha = 1.0): Expression
+{
+    return where(less(0.0, $x), $x, (exp(minimum($x, 0.0)) - 1.0) * $alpha);
+}
+
 /* ---- comparisons, logic, rounding (NumPy / PyTorch names): compositions of less, equal, bitwise operations on Bool and floor_divide ---- */
 
 function greater(Tensor|Expression|int|float $a, Tensor|Expression|int|float $b): Expression

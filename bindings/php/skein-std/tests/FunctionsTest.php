@@ -1,7 +1,7 @@
 <?php
 use Buffers\{DType, Tensor};
 use Skein\{Graph, Input};
-use function Skein\{abs, mean, min, minimum, rsqrt, log1p, rms_norm, layer_norm, silu, gelu, softplus, l2_normalize, softmax, log_softmax, argmax, repeat_interleave, tril_mask, cast};
+use function Skein\{abs, mean, min, minimum, rsqrt, log1p, rms_norm, layer_norm, silu, gelu, softplus, l2_normalize, relu, leaky_relu, elu, softmax, log_softmax, argmax, repeat_interleave, tril_mask, cast};
 
 t('mean, abs, min, minimum, rsqrt, log1p', function () {
     $x = F([1, -2, 3, 4, 5, -6], [2, 3]);
@@ -76,6 +76,15 @@ t('silu, gelu, softplus, l2_normalize', function () {
     close(flat(gelu(F([0.5, -1.0]), true)), [0.5 * 0.5 * (1 + tanh(0.7978845608 * (0.5 + 0.044715 * 0.125))), 0.5 * -1 * (1 + tanh(0.7978845608 * (-1 - 0.044715)))], 1e-5);
     close(flat(softplus(F($v))), array_map(fn($x) => $x > 20 ? $x : log(1 + exp($x)), $v), 1e-5);
     close(flat(l2_normalize(F([3, 4]), -1, 0.0)), [0.6, 0.8]);
+});
+
+t('relu, leaky_relu, elu (PyTorch\'s formulas)', function () {
+    $v = [-3.0, -0.5, 0.0, 0.5, 3.0];
+    close(flat(relu(F($v))), [0, 0, 0, 0.5, 3]);
+    close(flat(leaky_relu(F($v))), [-0.03, -0.005, 0, 0.5, 3], 1e-6);
+    close(flat(leaky_relu(F($v), 0.2)), [-0.6, -0.1, 0, 0.5, 3], 1e-6);
+    close(flat(elu(F($v))), array_map(fn($x) => $x > 0 ? $x : exp($x) - 1, $v), 1e-6);
+    close(flat(elu(F([-2.0, 30.0]), 0.5)), [0.5 * (exp(-2) - 1), 30], 1e-6);   // a large x: exp() of the positive side is never computed into the result
 });
 
 t('softmax, log_softmax, argmax', function () {

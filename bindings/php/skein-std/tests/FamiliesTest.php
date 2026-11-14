@@ -1,5 +1,7 @@
 <?php
 use Buffers\{Buffer, DType, Tensor};
+use Skein\Expression;
+use Skein\nn\{Module, Linear, Conv2d, BatchNorm2d, LayerNorm, GroupNorm, LSTM, GRU, TransformerBlock};
 use Skein\train\{Model, Rng, SGD, Trainer};
 use function Skein\{cross_entropy, concat, reshape, permute_dims, slice, take, layer_norm, log_softmax, take_along_axis, sum, mean, tanh, exp, silu, sqrt, sin, cos, cast, maximum};
 use function Skein\nn\{linear, mlp, conv2d, batch_norm, group_norm, max_pool2d, avg_pool2d, upsample_nearest2d, transformer_block, lstm, gru, mse_loss, dropout};
@@ -111,6 +113,169 @@ function fam_models(): array
     return $m;
 }
 
+/*
+ * The same families as layer objects (Skein\nn\Module): the same functions in the same order, the weights named as above (the LSTM's and GRU's as
+ * PyTorch names them: weight_ih_l0). Each is called with the batch and gives the outputs, the loss among them.
+ */
+final class FamMlp extends Module
+{
+    public Linear $fc1, $fc2;
+    public function __construct(Rng $r) { $this->fc1 = new Linear(8, 16, $r); $this->fc2 = new Linear(16, 4, $r); }
+    public function __invoke(array $b): array
+    {
+        $y = $this->fc2(Skein\relu($this->fc1($b['x'])));
+        return ['y' => $y, 'loss' => mse_loss($y, $b['y'])];
+    }
+}
+
+final class FamCnn extends Module
+{
+    public Conv2d $conv1, $conv2;
+    public BatchNorm2d $bn1;
+    public Linear $fc;
+    public function __construct(Rng $r)
+    {
+        $this->conv1 = new Conv2d(3, 8, 3, $r, padding: 1);
+        $this->bn1 = new BatchNorm2d(8);
+        $this->conv2 = new Conv2d(8, 8, 3, $r, padding: 1);
+        $this->fc = new Linear(8, 5, $r);
+    }
+    public function __invoke(array $b): array
+    {
+        $h = max_pool2d(Skein\relu($this->bn1($this->conv1($b['x']))), 2);
+        $h = avg_pool2d(Skein\relu($this->conv2($h)), 4);
+        $scores = $this->fc(reshape($h, [$h->shape[0], 8]));
+        return ['scores' => $scores, 'loss' => cross_entropy($scores, $b['labels'])];
+    }
+}
+
+final class FamVit extends Module
+{
+    public Tensor|Expression $cls, $pos;
+    public Linear $embed, $head;
+    public LayerNorm $ln;
+    /** @var list<TransformerBlock> */
+    public array $blocks;
+    public function __construct(Rng $r)
+    {
+        $this->embed = new Linear(48, 16, $r);
+        $this->cls = Skein\nn\init\normal([1, 1, 16], $r);
+        $this->pos = Skein\nn\init\normal([1, 5, 16], $r);
+        $this->blocks = [new TransformerBlock(16, 2, $r, hidden: 32), new TransformerBlock(16, 2, $r, hidden: 32)];
+        $this->ln = new LayerNorm(16);
+        $this->head = new Linear(16, 3, $r);
+    }
+    public function __invoke(array $b): array
+    {
+        $n = $b['x']->shape[0];
+        $patches = reshape(permute_dims(reshape($b['x'], [$n, 3, 2, 4, 2, 4]), [0, 2, 4, 1, 3, 5]), [$n, 4, 48]);
+        $h = concat([Skein\broadcast_to($this->cls, [$n, 1, 16]), $this->embed($patches)], 1) + $this->pos;
+        foreach ($this->blocks as $blk) $h = $blk($h);
+        $scores = $this->head($this->ln(reshape(slice($h, [[null, null], [0, 1]]), [$n, 16])));
+        return ['scores' => $scores, 'loss' => cross_entropy($scores, $b['labels'])];
+    }
+}
+
+final class FamBert extends Module
+{
+    public Tensor|Expression $tok_emb, $pos_emb;
+    public LayerNorm $emb_ln, $ln;
+    /** @var list<TransformerBlock> */
+    public array $blocks;
+    public Linear $head;
+    public function __construct(Rng $r)
+    {
+        $this->tok_emb = Skein\nn\init\normal([12, 16], $r);
+        $this->pos_emb = Skein\nn\init\normal([8, 16], $r);
+        $this->emb_ln = new LayerNorm(16);
+        $this->blocks = [new TransformerBlock(16, 2, $r, hidden: 32), new TransformerBlock(16, 2, $r, hidden: 32)];
+        $this->ln = new LayerNorm(16);
+        $this->head = new Linear(16, 12, $r);
+    }
+    public function __invoke(array $b): array
+    {
+        [$n, $t] = $b['tokens']->shape->toArray();
+        $sees = Skein\broadcast_to(reshape(Skein\less(0.5, $b['attend']), [$n, 1, 1, $t]), [$n, 1, $t, $t]);
+        $h = $this->emb_ln(take($this->tok_emb, $b['tokens'], 0) + $this->pos_emb);
+        foreach ($this->blocks as $blk) $h = $blk($h, $sees);
+        $logits = $this->head($this->ln($h));
+        $nll = -reshape(take_along_axis(log_softmax($logits), reshape($b['targets'], [$n, $t, 1]), 2), [$n, $t]);
+        return ['logits' => $logits, 'loss' => sum($nll * $b['predict']) / sum($b['predict'])];
+    }
+}
+
+final class FamRnn extends Module
+{
+    public LSTM $lstm;
+    public GRU $gru;
+    public Linear $fc;
+    public function __construct(Rng $r) { $this->lstm = new LSTM(4, 6, $r); $this->gru = new GRU(6, 6, $r); $this->fc = new Linear(6, 2, $r); }
+    public function __invoke(array $b): array
+    {
+        [$ys] = $this->lstm($b['x']);
+        [, $h] = $this->gru($ys);
+        $y = $this->fc($h);
+        return ['y' => $y, 'loss' => mse_loss($y, $b['y'])];
+    }
+}
+
+final class FamUnet extends Module
+{
+    public Linear $time;
+    public Conv2d $conv1, $conv2, $conv3;
+    public GroupNorm $gn1;
+    public function __construct(Rng $r)
+    {
+        $this->time = new Linear(8, 8, $r);
+        $this->conv1 = new Conv2d(1, 8, 3, $r, padding: 1);
+        $this->gn1 = new GroupNorm(2, 8);
+        $this->conv2 = new Conv2d(8, 8, 3, $r, padding: 1);
+        $this->conv3 = new Conv2d(16, 1, 3, $r, padding: 1);
+    }
+    public function __invoke(array $b): array
+    {
+        $n = $b['t']->shape[0];
+        $ab = reshape(take(Buffer::fromString(pack('g*', ...fam_ref()['alpha_bar']))->view(DType::Float32, [10]), $b['t'], 0), [$n, 1, 1, 1]);
+        $xt = sqrt($ab) * $b['x0'] + sqrt(1.0 - $ab) * $b['noise'];
+        $freqs = Buffer::fromString(pack('g*', ...array_map(fn($i) => \exp(-\log(100.0) * $i / 4), range(0, 3))))->view(DType::Float32, [1, 4]);
+        $ang = reshape(cast($b['t'], DType::Float32), [$n, 1]) * $freqs;
+        $temb = silu($this->time(concat([sin($ang), cos($ang)], 1)));
+        $h1 = silu($this->gn1($this->conv1($xt))) + reshape($temb, [$n, 8, 1, 1]);
+        $mid = silu($this->conv2(avg_pool2d($h1, 2)));
+        $out = $this->conv3(concat([upsample_nearest2d($mid, 2), $h1], 1));
+        return ['noise' => $out, 'loss' => mse_loss($out, $b['noise'])];
+    }
+}
+
+final class FamVae extends Module
+{
+    public Linear $enc, $mu, $logvar, $dec, $out;
+    public function __construct(Rng $r)
+    {
+        $this->enc = new Linear(12, 16, $r); $this->mu = new Linear(16, 4, $r); $this->logvar = new Linear(16, 4, $r);
+        $this->dec = new Linear(4, 16, $r); $this->out = new Linear(16, 12, $r);
+    }
+    public function __invoke(array $b): array
+    {
+        $h = tanh($this->enc($b['x']));
+        $mu = $this->mu($h);
+        $logvar = $this->logvar($h);
+        $z = $this->training ? $mu + exp($logvar * 0.5) * $b['eps'] : $mu;
+        $out = $this->out(tanh($this->dec($z)));
+        $kl = mean(sum(1.0 + $logvar - $mu * $mu - exp($logvar), 1) * -0.5);
+        return ['x' => $out, 'mu' => $mu, 'loss' => mse_loss($out, $b['x']) + $kl * 0.1];
+    }
+}
+
+/** a family's layer-object model with the reference's values (the LSTM's and GRU's named as PyTorch names them) */
+function fam_module(string $fam): Module
+{
+    $net = new (['mlp' => FamMlp::class, 'cnn' => FamCnn::class, 'vit' => FamVit::class, 'bert' => FamBert::class, 'rnn' => FamRnn::class, 'unet' => FamUnet::class, 'vae' => FamVae::class][$fam])(new Rng(seed: 4));
+    $v = [];
+    foreach (fam_ref()[$fam]['params'] + fam_ref()[$fam]['buffers'] as $k => $t) $v[preg_replace('/^(lstm|gru)\.(\w+)$/', '$1.$2_l0', $k)] = fam_tensor($t);
+    return $net->load($v, strict: false);   /* (batch norm's step count is not in the reference) */
+}
+
 /** the entries of $p under $prefix, without it (a block's or a cell's parameters) */
 function block_params(array $p, string $prefix): array
 {
@@ -125,12 +290,18 @@ function fam_host(Tensor $t): array
     return ($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get()))->toArray();
 }
 
-/** the largest difference of $a from $want, relative to the largest magnitude of $want (at least 1) */
-function fam_diff(array $a, array $want): float
+/** an array's numbers in order, as a list */
+function fam_flat(array $a): array
 {
     $flat = [];
     array_walk_recursive($a, function ($v) use (&$flat) { $flat[] = $v; });
-    $a = $flat;
+    return $flat;
+}
+
+/** the largest difference of $a from $want, relative to the largest magnitude of $want (at least 1) */
+function fam_diff(array $a, array $want): float
+{
+    $a = fam_flat($a);
     $d = 0.0;
     $scale = max(1.0, ...array_map('abs', $want));
     foreach ($want as $i => $w) $d = max($d, abs($a[$i] - $w) / $scale);
@@ -138,7 +309,7 @@ function fam_diff(array $a, array $want): float
 }
 
 foreach (array_keys(fam_models()) as $fam) {
-    t("model family '$fam': three SGD steps and a run not training on every target (reference, each kind of ggml device, pjrt), against PyTorch: the losses, the outputs and the running statistics within 1e-3 (Float32)", function () use ($fam) {
+    t("model family '$fam': three SGD steps and a run not training on every target (reference, each kind of ggml device, pjrt), against PyTorch: the losses, the outputs and the running statistics within 1e-3 (Float32); as layer objects the same losses and statistics exactly, the outputs within 1e-5", function () use ($fam) {
         $ref = fam_ref()[$fam];
         foreach (fam_targets() as $label => [$backend, $options]) {
             $values = array_map('fam_tensor', $ref['params']);
@@ -159,6 +330,18 @@ foreach (array_keys(fam_models()) as $fam) {
                 $d = fam_diff(fam_host($model->buffers[$k]), $want['data']);
                 check($d < 1e-3, sprintf('%s on %s: buffer %s differs from torch by %.2g', $fam, $label, $k, $d));
             }
+            /* the layer objects: the same graph, so the same numbers */
+            $net = fam_module($fam);
+            $tl = new Trainer($net, loss: fn($b) => $net($b)['loss'], optimizer: new SGD(lr: fam_ref()['lr']), backend: $backend, backendOptions: $options);
+            $ll = [];
+            for ($s = 0; $s < fam_ref()['steps']; $s++) $ll[] = $tl->step($batch);
+            check($ll === $losses, sprintf('%s on %s, layer objects: losses %s, the functions\' %s', $fam, $label, json_encode($ll), json_encode($losses)));
+            $outs = $net->eval()($batch);
+            foreach ($ref['outputs'] as $k => $want) {
+                $d = fam_diff(fam_host((new Skein\Graph([$outs[$k]]))->withBackend($backend, $options)->compute([])[0]), fam_flat(fam_host($out[$k])));
+                check($d < 1e-5, sprintf('%s on %s, layer objects: output %s differs from the functions\' by %.2g', $fam, $label, $k, $d));
+            }
+            foreach ($ref['final_buffers'] as $k => $want) check(fam_host($net->buffers()[$k]) === fam_host($model->buffers[$k]), "$fam on $label, layer objects: buffer $k");
         }
     });
 }

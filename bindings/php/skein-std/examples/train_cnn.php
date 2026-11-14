@@ -1,18 +1,18 @@
 <?php
 /**
- * A small convolutional network that tells images of horizontal stripes from images of vertical stripes. It shows the parts of a model that
- * behave differently in training: batch normalisation (the batch's statistics while training, its running statistics afterwards) and dropout
- * (on while training, off afterwards).
+ * A small convolutional network that tells images of horizontal stripes from images of vertical stripes, built from layer objects (PyTorch's
+ * shape). Each layer owns its weights; batch normalisation and dropout behave differently in training and afterwards (train(), eval()).
+ * examples/train_cnn_explained.php is the same network as plain functions: what the layers do underneath.
  *
  *   php -d extension=buffers.so -d extension=skein.so examples/train_cnn.php
  */
 require __DIR__ . '/../vendor/autoload.php';
 
-use Buffers\{Buffer, DType};
-use Skein\train\{AdamW, Model, Rng, Trainer};
-use function Skein\{cross_entropy, maximum, reshape};
-use function Skein\nn\{conv2d, batch_norm, max_pool2d, avg_pool2d, dropout, linear};
-use Skein\nn\init;
+use Buffers\{Buffer, DType, Tensor};
+use Skein\Expression;
+use Skein\nn\{Module, Conv2d, BatchNorm2d, MaxPool2d, AvgPool2d, Flatten, Dropout, Linear};
+use Skein\train\{AdamW, Rng, Trainer};
+use function Skein\{cross_entropy, relu};
 
 // the data: 64 grey 8x8 images, half with a bright row, half with a bright column, plus noise; label 0 or 1
 $pixels = $labels = [];
@@ -28,35 +28,46 @@ $batch = [
     'labels' => Buffer::fromString(pack('q*', ...$labels))->view(DType::Int64, [64]),
 ];
 
-// the weights, initialised as PyTorch's layers are (seeded); batch norm's running statistics are buffers: kept, not trained
-$rng = new Rng(seed: 1);
-$v = $buffers = [];
-[$v['conv1.weight'], $v['conv1.bias']] = init\conv2d(1, 8, 3, $rng);
-[$v['bn1.weight'], $v['bn1.bias'], $buffers['bn1.mean'], $buffers['bn1.var']] = init\batch_norm(8);
-[$v['conv2.weight'], $v['conv2.bias']] = init\conv2d(8, 16, 3, $rng);
-[$v['fc.weight'], $v['fc.bias']] = init\linear(16, 2, $rng);
+// the network: its layers are its properties (their weights are named after them: conv1.weight, bn1.running_mean, ...)
+final class Net extends Module
+{
+    public Conv2d $conv1, $conv2;
+    public BatchNorm2d $bn1;
+    public MaxPool2d $pool;
+    public AvgPool2d $gap;
+    public Flatten $flat;
+    public Dropout $drop;
+    public Linear $fc;
 
-// the model: weights and buffers ($p), a batch ($b), and whether it trains
-$dropoutRng = new Rng(seed: 2);
-$cnn = function (array $p, array $b, bool $training) use ($dropoutRng) {
-    $h = conv2d($b['images'], $p['conv1.weight'], $p['conv1.bias'], padding: 1);                                   // [N, 8, 8, 8]
-    [$h, $mean, $var] = batch_norm($h, $p['bn1.mean'], $p['bn1.var'], $p['bn1.weight'], $p['bn1.bias'], $training);
-    $h = max_pool2d(maximum($h, 0.0), 2);                                                                           // relu, [N, 8, 4, 4]
-    $h = maximum(conv2d($h, $p['conv2.weight'], $p['conv2.bias'], padding: 1), 0.0);                               // [N, 16, 4, 4]
-    $h = reshape(avg_pool2d($h, 4), [$h->shape[0], 16]);                                                            // [N, 16]
-    $h = dropout($h, 0.2, $dropoutRng, $training);
-    return ['scores' => linear($h, $p['fc.weight'], $p['fc.bias']), 'buffers' => ['bn1.mean' => $mean, 'bn1.var' => $var]];
-};
-$model = new Model($v, $cnn, $buffers, rng: $dropoutRng);
+    public function __construct(Rng $rng)
+    {
+        $this->conv1 = new Conv2d(1, 8, 3, $rng, padding: 1);
+        $this->bn1 = new BatchNorm2d(8);
+        $this->pool = new MaxPool2d(2);
+        $this->conv2 = new Conv2d(8, 16, 3, $rng, padding: 1);
+        $this->gap = new AvgPool2d(4);
+        $this->flat = new Flatten();
+        $this->drop = new Dropout(0.2, $rng);
+        $this->fc = new Linear(16, 2, $rng);
+    }
 
-$train = new Trainer($model, loss: fn(array $out, array $b) => cross_entropy($out['scores'], $b['labels']), optimizer: new AdamW(lr: 0.01));
+    public function __invoke(Tensor|Expression $x): Expression
+    {
+        $h = $this->pool(relu($this->bn1($this->conv1($x))));   // [N, 8, 4, 4]
+        $h = $this->flat($this->gap(relu($this->conv2($h))));   // [N, 16]
+        return $this->fc($this->drop($h));                       // [N, 2]
+    }
+}
+
+$net = new Net(new Rng(seed: 1));
+$train = new Trainer($net, loss: fn(array $b) => cross_entropy($net($b['images']), $b['labels']), optimizer: new AdamW(lr: 0.01));
 for ($step = 1; $step <= 60; $step++) {
     $loss = $train->step($batch);
     if ($step % 20 === 0) printf("step %2d: loss %.4f\n", $step, $loss);
 }
 
 // not training: batch norm with its running statistics, no dropout
-$scores = $model->run(['images' => $batch['images']])['scores']->toArray();
+$scores = $net->eval()($batch['images'])->compute()->toArray();
 $right = 0;
 foreach ($labels as $i => $label) $right += (int)(($scores[$i][1] > $scores[$i][0]) === ($label === 1));
 printf("accuracy: %d of 64\n", $right);
