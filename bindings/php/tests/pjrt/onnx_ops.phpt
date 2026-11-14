@@ -53,4 +53,4 @@ echo count($graphs), " models: ", count($fail) ? implode("\n", $fail) : 'all agr
 foreach (['conv', 'conv_group', 'conv1d', 'maxpool', 'averagepool', 'global_pools', 'einsum', 'einsum_more', 'atan', 'asin_acos', 'loop_scan_outputs'] as $n) if (!isset($graphs[$n])) echo "$n: not run\n";
 ?>
 --EXPECT--
-153 models: all agree
+156 models: all agree

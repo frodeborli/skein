@@ -269,6 +269,14 @@ case("averagepool", [N("AveragePool", ["x"], ["y"], kernel_shape=[3, 3], pads=[1
 case("global_pools", [N("GlobalAveragePool", ["x"], ["y"]), N("GlobalMaxPool", ["x"], ["z"])], {"x": f32(2, 3, 4, 5)}, ["y", "z"])
 case("einsum_more", [N("Einsum", ["a", "b"], ["c"], equation="bij,bjk->bik"), N("Einsum", ["a", "a"], ["d"], equation="bij,bkj"), N("Einsum", ["a"], ["e"], equation="bij->jb"),
                      N("Einsum", ["a", "b"], ["f"], equation="...ij,...jk->...ik")], {"a": f32(2, 3, 4), "b": f32(2, 4, 5)}, ["c", "d", "e", "f"], opset=21)
+case("maxpool_indices", [N("MaxPool", ["x"], ["y", "i"], kernel_shape=[3, 2], strides=[2, 2], pads=[1, 0, 1, 1]),
+                         N("MaxPool", ["x"], ["z", "j"], kernel_shape=[2, 2], storage_order=1)], {"x": f32(2, 2, 6, 5)}, ["y", "i", "z", "j"])
+case("pool_ceil", [N("MaxPool", ["x"], ["y"], kernel_shape=[3, 3], strides=[2, 2], ceil_mode=1),
+                   N("AveragePool", ["x"], ["z"], kernel_shape=[3, 2], strides=[2, 2], pads=[1, 0, 1, 0], ceil_mode=1),
+                   N("AveragePool", ["x"], ["w"], kernel_shape=[3, 2], strides=[2, 2], pads=[1, 0, 1, 0], ceil_mode=1, count_include_pad=1)],
+     {"x": f32(1, 2, 6, 7)}, ["y", "z", "w"])
+case("einsum_diagonal", [N("Einsum", ["a"], ["c"], equation="ii->i"), N("Einsum", ["a"], ["d"], equation="ii"), N("Einsum", ["b", "a"], ["e"], equation="bjj,jk->bk")],
+     {"a": f32(4, 4), "b": f32(2, 4, 4)}, ["c", "d", "e"])
 case("asin_acos", [N("Asin", ["a"], ["c"]), N("Acos", ["a"], ["d"])], {"a": f32(2, 5, lo=-0.99, hi=0.99)}, ["c", "d"])
 case("opaque_det", [N("Det", ["a"], ["c"])], {"a": f32(2, 3, 3)}, ["c"], opaque=True)
 json.dump(cases, open(os.path.join(out, "index.json"), "w"))

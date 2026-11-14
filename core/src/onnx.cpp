@@ -1474,7 +1474,7 @@ struct Importer {
 		if (any) {
 			std::vector<int64_t> w(2 * (n + 2), 0);
 			for (size_t a = 0; a < n; a++) { w[2 * (a + 2)] = pads[a]; w[2 * (a + 2) + 1] = pads[a + n]; }
-			x = b.pad(x, w, padv);
+			x = float_dtype(dtype(x)) ? b.pad(x, w, padv) : b.pad(x, w, (int64_t)padv);
 		}
 		osz.assign(n, 0);
 		for (size_t a = 0; a < n; a++) {
@@ -1516,12 +1516,28 @@ struct Importer {
 				pads[q + n] = tot - pads[q];
 			}
 		} else if (ap != "NOTSET") raise(SK_E_VALUE, "%s: auto_pad %s", what, ap.c_str());
-		if (ai(a, "ceil_mode", 0)) raise(SK_E_UNSUPPORTED, "%s with ceil_mode", what);
+		if (ai(a, "ceil_mode", 0) && strcmp(what, "MaxPool") && strcmp(what, "AveragePool")) raise(SK_E_VALUE, "%s with ceil_mode", what);
+	}
+	/* ceil_mode: the extra padding at the end of each axis that makes the last, partial window (one that starts inside the input or its padding at
+	 * the start) an output */
+	std::vector<int64_t> ceil_extra(const std::vector<int64_t> &d, const std::vector<int64_t> &k, const std::vector<int64_t> &st, const std::vector<int64_t> &dil,
+		const std::vector<int64_t> &pads)
+	{
+		const size_t n = k.size();
+		std::vector<int64_t> extra(n, 0);
+		for (size_t q = 0; q < n; q++) {
+			int64_t D = d[q + 2], span = D + pads[q] + pads[q + n] - dil[q] * (k[q] - 1) - 1;
+			if (span < 0) continue;
+			int64_t o = (span + st[q] - 1) / st[q] + 1;
+			if ((o - 1) * st[q] >= D + pads[q]) o--;
+			extra[q] = std::max<int64_t>(0, (o - 1) * st[q] + dil[q] * (k[q] - 1) + 1 - (D + pads[q] + pads[q + n]));
+		}
+		return extra;
 	}
 
 	/* numpy's einsum of one or two operands (more: pairwise, left to right): letters of both kept in the result are a batch, of both and not kept are
 	 * summed by the product, of one only and not kept are summed first; "..." stands for the leading dimensions (aligned from the right). A letter
-	 * twice in one operand (a diagonal) is refused */
+	 * twice in one operand is its diagonal */
 	Ref einsum(std::vector<Ref> xs, std::string eq)
 	{
 		eq.erase(std::remove(eq.begin(), eq.end(), ' '), eq.end());
@@ -1550,7 +1566,21 @@ struct Importer {
 			for (int c = 0; c < ell; c++) out += (char)('A' + c);
 			for (char c = 'a'; c <= 'z'; c++) if (std::count(all.begin(), all.end(), c) == 1) out += c;
 		}
-		for (auto &s_ : subs) for (char c : s_) if (std::count(s_.begin(), s_.end(), c) > 1) raise(SK_E_UNSUPPORTED, "Einsum with a letter twice in one operand (a diagonal)");
+		for (size_t i = 0; i < xs.size(); i++) {   /* a letter twice in one operand: the diagonal of its two dimensions (a product with the identity, summed) */
+			for (size_t j2 = 1; j2 < subs[i].size(); j2++) {
+				size_t j1 = subs[i].find(subs[i][j2]);
+				if (j1 == j2) continue;
+				std::vector<int64_t> d = static_dims(xs[i], "Einsum");
+				if (d[j1] != d[j2]) raise(SK_E_VALUE, "Einsum: the diagonal of dimensions of sizes %" PRId64 " and %" PRId64, d[j1], d[j2]);
+				Items s1(d.size(), Item(1)), s2(d.size(), Item(1));
+				s1[j1] = Item(d[j1]); s2[j2] = Item(d[j2]);
+				Ref r = b.arange((int64_t)0, d[j1], (int64_t)1, SK_INT64);
+				Ref eye = b.cast(b.equal(b.reshape(r, s1), b.reshape(r, s2)), dtype(xs[i]));
+				xs[i] = b.sum(b.mul(xs[i], eye), { (int64_t)j2 }, false);
+				subs[i].erase(j2, 1);
+				j2--;
+			}
+		}
 		/* one operand: what is not kept summed, then the result's order */
 		auto reduce_to = [&](Ref x, std::string sub, const std::string &keep) {
 			std::vector<int64_t> ax;
@@ -1637,24 +1667,63 @@ struct Importer {
 		}
 		if (op == "MaxPool" || op == "AveragePool" || op == "LpPool") {
 			if (op == "LpPool") return false;
-			if (n.outputs.size() > 1 && !n.outputs[1].empty()) raise(SK_E_UNSUPPORTED, "MaxPool's indices");
 			Ref x = T(in, 0);
 			std::vector<int64_t> dx = static_dims(x, op.c_str()), st, dil, pads, osz;
 			const std::vector<int64_t> *ks = aints(a, "kernel_shape");
 			if (!ks) raise(SK_E_VALUE, "%s without kernel_shape", op.c_str());
 			conv_geometry(a, dx, *ks, st, dil, pads, op.c_str());
-			bool mx = op == "MaxPool";
-			Ref win = windows(x, *ks, st, dil, pads, mx ? -INFINITY : 0.0, osz, op.c_str());
+			const size_t nk = ks->size();
+			std::vector<int64_t> extra = ai(a, "ceil_mode", 0) ? ceil_extra(dx, *ks, st, dil, pads) : std::vector<int64_t>(nk, 0), pw = pads;
+			for (size_t q = 0; q < nk; q++) pw[q + nk] += extra[q];
 			std::vector<int64_t> kax{ 2 };
-			if (mx) return one(b.reduce("max", win, &kax, false));
-			Ref s_ = b.sum(win, { 2 }, false);
+			if (op == "MaxPool") {
+				Ref win = windows(x, *ks, st, dil, pw, -INFINITY, osz, op.c_str());
+				Ref y = b.reduce("max", win, &kax, false);
+				if (n.outputs.size() < 2 || n.outputs[1].empty()) return one(y);
+				/* Indices: the flat position in x (row-major over N, C, D1 .. Dn; storage_order 1 swaps the last two spatial axes) of the first
+				 * maximum of each window: the same windows of the positions, the smallest where the value is the maximum */
+				if (ai(a, "storage_order", 0) && nk != 2) raise(SK_E_VALUE, "MaxPool: storage_order 1 for a kernel of %zu axes", nk);
+				int64_t total = 1;
+				Items shp;
+				for (int64_t v : dx) { total *= v; shp.push_back(Item(v)); }
+				Ref pos = b.reshape(b.arange((int64_t)0, total, (int64_t)1, SK_INT64), shp);
+				if (ai(a, "storage_order", 0)) {   /* column-major over the two spatial axes: h + w H */
+					int64_t H = dx[2], W = dx[3];
+					Ref h = b.reshape(b.arange((int64_t)0, H, (int64_t)1, SK_INT64), { Item(1), Item(1), Item(H), Item(1) });
+					Ref w = b.reshape(b.arange((int64_t)0, W, (int64_t)1, SK_INT64), { Item(1), Item(1), Item(1), Item(W) });
+					Ref nc = b.mul(b.reshape(b.arange((int64_t)0, dx[0] * dx[1], (int64_t)1, SK_INT64), { Item(dx[0]), Item(dx[1]), Item(1), Item(1) }), H * W);
+					pos = b.add(nc, b.add(h, b.mul(w, H)));
+				}
+				/* (the first offset of the maximum in Int32, then the position at it: no 64-bit integer maximum, which ONNX Runtime gets wrong) */
+				Ref pwin = windows(pos, *ks, st, dil, pw, 0.0, osz, op.c_str());
+				Ref hit = b.equal(win, b.reduce("max", win, &kax, true));
+				int64_t K = 1;
+				for (int64_t v : *ks) K *= v;
+				Items oshape{ Item(1), Item(1), Item(K) };
+				for (size_t q = 0; q < nk; q++) oshape.push_back(Item(1));
+				Ref offs = b.reshape(b.arange((int64_t)0, K, (int64_t)1, SK_INT32), oshape);
+				Ref first = b.un("neg", b.reduce("max", b.where(hit, b.un("neg", offs), b.full({}, (int64_t)INT32_MIN, SK_INT32)), &kax, true));
+				Ref at = b.where(b.equal(offs, first), pwin, b.full({}, (int64_t)0, SK_INT64));
+				out = { Val(y), Val(b.sum(at, kax, false)) };
+				return true;
+			}
+			Ref s_ = b.sum(windows(x, *ks, st, dil, pw, 0.0, osz, op.c_str()), { 2 }, false);
 			bool padded = false;
-			for (int64_t p : pads) padded = padded || p;
-			if (!padded || ai(a, "count_include_pad", 0)) { int64_t K = 1; for (int64_t v : *ks) K *= v; return one(b.div(s_, (double)K)); }
-			/* the elements of each window that are not padding: the same windows of ones */
+			for (int64_t p : pw) padded = padded || p;
+			int64_t K = 1;
+			for (int64_t v : *ks) K *= v;
+			if (!padded) return one(b.div(s_, (double)K));
+			/* the divisor: the elements of each window inside the input, or (count_include_pad) inside the input and its explicit padding; the
+			 * padding of ceil_mode never counts. The same windows of ones */
+			bool incl = ai(a, "count_include_pad", 0) != 0;
 			Items ones{ Item(1), Item(1) };
-			for (size_t q = 2; q < dx.size(); q++) ones.push_back(Item(dx[q]));
-			Ref cnt = b.sum(windows(b.full(ones, 1.0, dtype(x)), *ks, st, dil, pads, 0.0, osz, op.c_str()), { 2 }, false);
+			std::vector<int64_t> cp(2 * nk, 0);
+			for (size_t q = 0; q < nk; q++) {
+				ones.push_back(Item(dx[q + 2] + (incl ? pads[q] + pads[q + nk] : 0)));
+				cp[q] = incl ? 0 : pads[q];
+				cp[q + nk] = (incl ? 0 : pads[q + nk]) + extra[q];
+			}
+			Ref cnt = b.sum(windows(b.full(ones, 1.0, dtype(x)), *ks, st, dil, cp, 0.0, osz, op.c_str()), { 2 }, false);
 			return one(b.div(s_, cnt));
 		}
 		if (op == "GlobalAveragePool" || op == "GlobalMaxPool") {
