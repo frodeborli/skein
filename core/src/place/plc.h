@@ -64,6 +64,10 @@ typedef struct pl_target {
 	bool host;                  /* host memory: no transfer into it */
 	double link_gbps;           /* measured link (0: not measured) */
 	double probe_hop_s;
+	/* measured on first use when the profile has no entry for it (probe; remembered in the cache directory): memory bandwidth B/s, Float32 and
+	 * Float16 product op/s, the cost of one run in seconds (0: not measured) */
+	double probe_bw, probe_tput[2], probe_ovh;
+	bool probed;
 	bool failed;                /* left out after a failure at run time */
 	bool simulated;
 	bool graphs;                /* its stages replay captured graphs (stage_options cuda_graph): the profile's *_graph_us times apply */
@@ -114,6 +118,9 @@ typedef struct {
 	/* optional, nsteps: steps with the same id >= 0 stay in one stage (a pattern a backend runs as one, a quantisation and its reader); NULL: none */
 	const int32_t *unit;
 	pl_target *(*find)(void *ctx, const char *name);   /* a target by name (pins) */
+	const char *const *input_names;    /* optional, ninputs: the inputs' names (the explanation of the plan names them) */
+	bool no_apart;                     /* program-order stages only: nothing kept apart (the option keep_apart => false) */
+	const bool *off;                   /* internal (pl_place): nsteps, steps that another stage of the plan computes (the planner leaves them out) */
 	void (*probe)(void *ctx, pl_target *t);
 	void *ctx;
 } pl_place_in;
@@ -127,8 +134,23 @@ typedef struct {
 	bool host_take;
 } pl_stage;
 
+/* a value the plan keeps on a device other than the one doing most of the work (where it lives is chosen apart from where the rest is
+ * computed): an embedding table looked up there, the optimizer's state and the Float32 weights updated there */
+enum { PL_RES_LOOKUP, PL_RES_UPDATED, PL_RES_CONVERTED, PL_RES_OTHER };
+typedef struct {
+	int32_t step;                      /* the PARAM or INPUT step */
+	pl_target *dev;
+	uint64_t bytes;
+	int role;                          /* PL_RES_*: what is done with it there */
+} pl_resident;
+
 typedef struct {
 	pl_stage *st; uint32_t n; int32_t *step_stage; uint64_t E_typ, E_max;
+	pl_resident *res; uint32_t nres;   /* the values kept apart from the main work (empty: none) */
+	double base_time_s;                /* the estimate of the plan without them (program-order stages only), when res is not empty */
+	uint64_t moved_per_run;            /* bytes that go between those values' device and the rest per run */
+	double fixed_s;                    /* of time_s: the work done once per run whatever its sizes (updates of weights and state, their conversions) */
+	char why[300];                     /* when nothing is kept apart: why, in plain words ("" when there is a single device) */
 	bool *host_take;
 	double time_s;
 	uint64_t cpu_weights; uint32_t cpu_ops;
@@ -139,6 +161,8 @@ typedef struct {
 bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen);
 void pl_place_free(pl_plan_out *o);
 void pl_place_report(const pl_place_in *in, const pl_plan_out *o, smart_str *s);
+/* the plan in plain words, one line each (what lives where and why), for Graph::placement()['explain'] */
+void pl_place_explain(const pl_place_in *in, const pl_plan_out *o, smart_str *s);
 uint64_t pl_parse_cap(const skj *z);   /* "20G", "512M", 123456: bytes; 0 if it is not one */
 
 #ifdef __cplusplus

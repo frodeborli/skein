@@ -139,3 +139,70 @@ t('split: training llama-tiny (AdamW with weight decay, clipping, warmup + cosin
         }
     }
 });
+
+t('split: a training step whose fast GPU cannot also hold the Adam state (memory caps on both GPUs): the state and the Float32 weights are kept on the CPU and updated there, the products stay on the GPU; the weights after 6 steps equal those of program-order stages, and a step is no slower', function () {
+    if (!($T = split_targets())) { echo "     (skipped: needs two GPUs and the CPU in the ggml plugin)\n"; return; }
+    [$L, $N, $R] = [8, 1024, 4096];   // 8 layers of 1024 x 1024 (Float32 weights used as Float16), 4096 tokens
+    mt_srand(1);
+    $rnd = function (array $shape, float $s) {   /* (packed in pieces: the test harness runs with PHP's default memory limit) */
+        $b = '';
+        for ($left = array_product($shape); $left > 0; $left -= 65536) { $v = []; for ($i = min(65536, $left); $i > 0; $i--) $v[] = (mt_rand() / mt_getrandmax() - 0.5) * $s; $b .= pack('g*', ...$v); }
+        return Buffers\Buffer::fromString($b)->view(DType::Float32, $shape);
+    };
+    $h = $x = new Input('x', DType::Float32, [$R, $N]);
+    $ws = [];
+    for ($i = 0; $i < $L; $i++) { $ws["w$i"] = new Input("w$i", DType::Float32, [$N, $N]); $h = Skein\tanh(Skein\cast(Skein\matmul(Skein\cast($h, DType::Float16), Skein\cast($ws["w$i"], DType::Float16)), DType::Float32)); }
+    $loss = Skein\sum($h * $h) * (1.0 / ($R * $N));
+    $gr = Skein\grad($loss, $ws);
+    $out = ['loss' => $loss];
+    $step = new Input('t', DType::Float32, []);
+    foreach ($ws as $n => $w) [$out[$n], $out["m.$n"], $out["v.$n"]] = Skein\adamw($w, $gr[$n], new Input("m.$n", DType::Float32, [$N, $N]), new Input("v.$n", DType::Float32, [$N, $N]), $step, 1e-3);
+    $g = new Graph($out);
+    $wsn = array_keys($ws);
+    $vals = ['x' => $rnd([$R, $N], 2.0)];
+    foreach ($ws as $n => $_) { $vals[$n] = $rnd([$N, $N], 2.0 / sqrt($N)); $vals["m.$n"] = Buffers\Buffer::fromString(str_repeat("\0", $N * $N * 4))->view(DType::Float32, [$N, $N]); $vals["v.$n"] = $vals["m.$n"]; }
+    /* the caps: the fast GPU holds the step's work (its activations) but not the state as well; the other GPU too little for the work. A cap
+     * includes what the backend keeps for itself, which is learned in the first runs of a plan (and remembered): the caps are set again from
+     * what the plan then says until they hold still */
+    $t1 = $vals + ['t' => F([1.0], [])];
+    $ws = fn(string $dev, array $caps) => array_values(array_filter($g->withBackend('auto', ['devices' => $caps])->placement($t1)['stages'], fn($s) => $s['target'] === $dev))[0]['workspace'] ?? null;
+    $one = $g->withBackend('auto', ['devices' => [$T['a']]]);
+    $one->compute($t1);
+    $acts = $one->placement($t1)['stages'][0]['activations'];
+    $caps = null;
+    for ($k = 0; $k < 8; $k++) {
+        $wa = $caps ? ($ws($T['a'], $caps) ?? 0) : $one->placement($t1)['stages'][0]['workspace'];
+        $next = [$T['a'] => (int)(max($wa, 600 * 2**20) + $acts + 64 * 2**20), $T['b'] => 256 * 2**20, $T['c'] => '16G'];
+        if ($next === $caps) break;
+        $caps = $next;
+        $gw = $g->withBackend('auto', ['devices' => $caps]);
+        $gw->compute($t1); $gw->compute($t1);
+    }
+    $run = function (bool $apart) use ($g, $caps, $vals, $wsn) {
+        $gp = $g->withBackend('auto', ['devices' => $caps, 'keep_apart' => $apart]);
+        $v = $vals; $ts = [];
+        for ($s = 1; $s <= 6; $s++) {
+            $v['t'] = F([(float)$s], []);
+            $t0 = microtime(true);
+            $r = $gp->compute($v);
+            $ts[] = microtime(true) - $t0;
+            $r = array_is_list($r) ? array_combine(array_keys($gp->outputs), $r) : $r;
+            foreach ($wsn as $n) foreach ([$n, "m.$n", "v.$n"] as $k) $v[$k] = $r[$k]->to(Buffers\CpuDevice::get());
+        }
+        sort($ts);
+        return [$v, $ts[2], $gp->placement($v)];
+    };
+    [$va, $ta, $pa] = $run(true);
+    [$vb, $tb, $pb] = $run(false);
+    echo '     ', implode("\n     ", $pa['explain']), sprintf("\n     a step: %.1f ms, with program-order stages only: %.1f ms\n", $ta * 1e3, $tb * 1e3);
+    check(count($pa['kept_apart']) > 0, 'nothing kept apart: ' . implode(' ', $pa['explain']) . ' caps ' . json_encode($caps) . ', activations ' . $acts . ', stages ' . json_encode(array_map(fn($s) => [$s['target'], $s['workspace'], $s['available'], $s['weights'] + $s['state'] + $s['activations']], $pa['stages'])));
+    foreach ($wsn as $n) {   /* (compared on the host, 1e-5 of the largest weight) */
+        $d = Skein\max(Skein\abs($va[$n] - $vb[$n]))->compute()->value; $m = Skein\max(Skein\abs($vb[$n]))->compute()->value;
+        check($d <= 1e-5 * $m, "$n after 6 steps: differs by $d (largest $m)");
+    }
+    check($ta <= 1.1 * $tb + 0.005, sprintf('a step is slower with values kept apart: %.1f ms against %.1f ms', $ta * 1e3, $tb * 1e3));
+    /* the speeds the plan assumed were measured (no profile here); the host link of a GPU through a Float32 tensor: the probe measured it with a
+     * UInt8 tensor, which ggml holds as Float32, and timed the conversion (0.08 GB/s on a PCIe 4 card) */
+    $sp = $pa['speeds'][$T['a']];
+    check($sp['source'] !== 'defaults' && $sp['link_gbps'] > 0.3 && $sp['f16_gflops'] > 0, 'speeds of ' . $T['a'] . ': ' . json_encode($sp));
+});

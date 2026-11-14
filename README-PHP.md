@@ -356,7 +356,9 @@ print_r($g3->placement());   // stages, memory per stage, bytes handed over, est
 
 **How the planner splits a graph**
 - It cuts the graph into stages and runs each stage on one target. Data is handed over between stages through host memory.
-- It uses device speeds measured by `bin/skein-profile` (stored in `~/.cache/skein/profile.json`) plus the overhead it has learned per program.
+- Device speeds come from `bin/skein-profile` (stored in `~/.cache/skein/profile.json`). A device without a profile entry is measured the first time a placement uses it: memory bandwidth, Float32 and Float16 products, the cost of one run, and the host link. The results are kept in `~/.cache/skein/placement-learned.json` with the overhead learned per program. `placement()['speeds']` shows what the plan assumed and where it came from.
+- Where a value lives is chosen apart from where the main work runs. When the fastest device cannot hold everything, a slower device can serve as a store. An embedding table is looked up there, and only the rows move. The optimizer's state and Float32 weights are updated there once per step: the gradients go over and the new weights come back. The heavy work stays on the fastest device, which uses the freed memory for more of it. The values and operations to move are found by a minimum cut (fewest bytes crossing per run). The plan is used only when its estimate beats program-order stages alone. `keep_apart => false` turns this off.
+- `placement()['explain']` describes the plan in plain words, for example "An embedding table 'embed' on ggml:ggml-vulkan:0: 128.0 MB, looked up once per token there (only the rows it needs move)." `placement()['kept_apart']` lists those values.
 - A plan that does not fit throws `Skein\DoesNotFitException`, whose `$breakdown` shows memory per device and per stage.
 
 **Placement options**
@@ -367,6 +369,7 @@ print_r($g3->placement());   // stages, memory per stage, bytes handed over, est
 | `pins` | operation => target |
 | `stage_options` | backend => options |
 | `simulate` | plan for devices you don't have |
+| `keep_apart` | `false`: program-order stages only, nothing kept on a store device (default `true`) |
 
 ## Models (skein-std)
 

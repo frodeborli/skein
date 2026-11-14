@@ -45,13 +45,16 @@ final class Trainer
     private array $graphs = [];
     private string $backend;
     private array $options;
+    /** the inputs of the last step (placement() plans for them) */
+    private array $lastInputs = [];
 
     /**
      * @param \Closure $loss fn(array $out, array $batch): Expression, the loss to make smaller: $out the model's outputs ('logits': [T, vocab] or
      *        [B, T, vocab]), $batch the batch's values as graph inputs, under the keys step() gets
      * @param ?DType $precision the dtype the model computes in (null: measured, training_precision())
      * @param LossScaler|bool|null $lossScaling a scaler, false for none, null: one when the model computes in Float16
-     * @param ?array $devices the devices to train on, as placement targets ("ggml:ggml-cuda:0", ...) (null: all of the ggml plugin's)
+     * @param ?array $devices the devices to train on, as placement targets ("ggml:ggml-cuda:0", ...), or a map of them to memory caps
+     *        (["ggml:ggml-cuda:0" => '6G', ...]: the plan uses at most that much there) (null: all of the ggml plugin's)
      * @param ?string $backend one backend for the whole step instead of a placement ('reference', 'ggml', 'pjrt'), with $backendOptions
      */
     public function __construct(CausalLM $model, private \Closure $loss, public readonly Optimizer $optimizer = new AdamW(), public readonly ?Schedule $schedule = null,
@@ -76,7 +79,9 @@ final class Trainer
         $g = $this->graph($batch);
         if ($this->schedule) $this->optimizer->lr = $this->schedule->lr($this->steps);
         $values = $this->model->parameters();
-        $this->lastLoss = $this->optimizer->step($g, $values, $this->state, $this->steps + 1, array_intersect_key($batch, $g->inputs));
+        $data = array_intersect_key($batch, $g->inputs);
+        $this->lastLoss = $this->optimizer->step($g, $values, $this->state, $this->steps + 1, $data);
+        $this->lastInputs = array_intersect_key($values + $this->state + $data + $this->optimizer->inputs($this->steps + 1), $g->inputs);
         $this->steps++;
         return $this->lastLoss;
     }
@@ -94,10 +99,21 @@ final class Trainer
         return $this->graphs[$key] = $this->optimizer->graph($loss, $this->model->parameterInputs())->withBackend($this->backend, $this->options);
     }
 
+    /**
+     * Where the last step ran and why, as Graph::placement() gives it: 'explain' is the plan in plain words (which device does the main work,
+     * which weights, tables or optimizer state live on another device and what moves between them), 'stages' the parts in order. Before the
+     * first step there is no plan: an error.
+     */
+    public function placement(): array
+    {
+        $g = end($this->graphs) ?: throw new \LogicException('No step has run yet: the plan is made at the first step');
+        return $g->placement($this->lastInputs);
+    }
+
     /** the devices the training runs on ("ggml-cuda:0", ...; "reference" for the reference backend) */
     public function devices(): array
     {
-        if (isset($this->options['devices'])) return array_map(fn($t) => explode(':', $t, 2)[1] ?? $t, array_keys($this->options['devices']) === range(0, count($this->options['devices']) - 1) ? $this->options['devices'] : array_keys($this->options['devices']));
+        if (isset($this->options['devices'])) return array_map(fn($t) => explode(':', $t, 2)[1] ?? $t, array_is_list($this->options['devices']) ? $this->options['devices'] : array_keys($this->options['devices']));
         return [$this->options['device'] ?? $this->backend];
     }
 
@@ -140,8 +156,9 @@ final class Trainer
         $ggml = \Skein\backends()['ggml'] ?? [];
         $devices ??= array_map(fn($d) => "ggml:$d", array_values(array_filter($ggml, fn($d) => !str_starts_with($d, 'ggml-rpc'))));
         if (!$devices) return ['reference', [], null];
-        $measure = array_map(function ($t) { [$b, $d] = explode(':', $t, 2); return [$b, ['device' => $d]]; }, $devices);
-        if (count($devices) === 1) return [$measure[0][0], $measure[0][1], $measure];
+        $names = array_is_list($devices) ? $devices : array_keys($devices);   /* (a map: target => memory cap) */
+        $measure = array_map(function ($t) { [$b, $d] = explode(':', $t, 2); return [$b, ['device' => $d]]; }, $names);
+        if (count($devices) === 1 && array_is_list($devices)) return [$measure[0][0], $measure[0][1], $measure];
         return ['auto', $options + ['devices' => $devices], $measure];
     }
 

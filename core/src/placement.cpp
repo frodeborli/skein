@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <sys/stat.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
@@ -28,7 +29,7 @@ namespace sk {
 
 namespace {
 
-const char *const PLACE_KEYS[] = { "devices", "placement", "pins", "profile", "workload", "simulate", "dimensions", "stage_options" };
+const char *const PLACE_KEYS[] = { "devices", "placement", "pins", "profile", "workload", "simulate", "dimensions", "stage_options", "keep_apart" };
 
 bool is_place_key(const std::string &k) { for (const char *p : PLACE_KEYS) if (k == p) return true; return false; }
 
@@ -192,6 +193,7 @@ struct PPlan {
 	std::map<std::pair<BackendRec *, uint32_t>, bool> allow_cache;
 	std::vector<int32_t> unit_of;              /* per step: the group it stays with (units of the targets' backends, Q8_1 pairs), -1 none */
 	bool require_kernels = false;              /* the decomposition of a named operation is an error */
+	bool keep_apart = true;                    /* option keep_apart: weights, tables and state may live on another device than the main work */
 	std::vector<uint32_t> dc_ops;              /* the planner's costs of decompositions (decomp_costs) */
 	std::vector<uint64_t> dc_bytes, dc_peak;
 	/* replicas */
@@ -306,16 +308,17 @@ skj *load_profile(const skj *given)
 	return doc;
 }
 
-/* the link of a GPU target: a few 32 MB copies and the latency of a small one (once, when the profile has no entry for it) */
+/* the link of a GPU target: a few 32 MB copies and the latency of a small one (once, when the profile has no entry for it). Float32: a
+ * backend may hold other dtypes converted (ggml holds UInt8 as Float32), and that conversion measured the link 100 times too slow */
 void probe_link(void *, pl_target *t)
 {
 	const size_t nb = (size_t)32 << 20;
-	std::vector<uint8_t> host(nb, 1), small(4, 1);
-	int64_t shape[1] = { (int64_t)nb }, sshape[1] = { 4 };
+	std::vector<float> host(nb / 4, 1.0f), small(4, 1.0f);
+	int64_t shape[1] = { (int64_t)(nb / 4) }, sshape[1] = { 4 };
 	DLManagedTensorVersioned h{}, s{};
 	auto mk = [](DLManagedTensorVersioned &m, void *data, int64_t *shape) {
 		m.dl_tensor.data = data; m.dl_tensor.device = { kDLCPU, 0 }; m.dl_tensor.ndim = 1;
-		m.dl_tensor.dtype = { kDLUInt, 8, 1 }; m.dl_tensor.shape = shape;
+		m.dl_tensor.dtype = { kDLFloat, 32, 1 }; m.dl_tensor.shape = shape;
 	};
 	mk(h, host.data(), shape);
 	mk(s, small.data(), sshape);
@@ -340,8 +343,11 @@ void probe_link(void *, pl_target *t)
 		if (sk_transfer(nullptr, x, "cpu", &y) == SK_OK) y->deleter(y); else clear_error();
 		x->deleter(x);
 	}
+	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: link of %s: up %.2f GB/s, down %.2f GB/s\n", t->name, up, down);
 	if (up > 0 && down > 0) { t->link_gbps = 2.0 / (1.0 / up + 1.0 / down); t->probe_hop_s = secs(a, now()) / 40.0; }
 }
+
+void probe_target(void *, pl_target *t);
 
 /* ---- targets ---- */
 
@@ -627,9 +633,14 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 	}
 }
 
+std::string program_hash(const sk_program *p);
+uint64_t learned_load(const std::string &key);
+
 sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, pl_plan_out &out, AllowCtx &ac, pl_place_in &in, std::vector<uint64_t> &caps, int mode,
 	std::vector<int64_t> &dmax, std::vector<int64_t> &dtyp)
 {
+	if (pl->ghash.empty()) pl->ghash = program_hash(pl->prog);   /* what each backend kept for itself in earlier runs of this program (placement() plans with it too) */
+	for (auto &t : pl->targets) if (!t->learned_ws && !t->simulated) t->learned_ws = learned_load(pl->ghash + "|" + t->name);
 	ac.pl = pl;
 	ac.devs.clear();
 	caps.clear();
@@ -650,6 +661,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	in.profile = pl->profile_doc;
 	in.workload = pl->workload;
 	in.mode = mode;
+	in.no_apart = !pl->keep_apart;
 	in.allow = allow_step;
 	in.allow_ctx = &ac;
 	if (pl->unit_of.size() != pl->prog->nsteps) {   /* the groups that stay together: a Q8_1 quantisation with the casts that read it, and every target backend's units, merged */
@@ -682,7 +694,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	}
 	in.unit = pl->unit_of.data();
 	in.find = find_target;
-	in.probe = probe_link;
+	in.probe = probe_target;
 	in.ctx = &ac;
 	if (!in.ndims) { uint64_t o = observed_extent(pl->prog, inputs), e = 64; while (e < o * 2) e *= 2; in.extent = e; }
 	{   /* the sizes of every step at the maximum and the typical sizes of the inputs */
@@ -1009,6 +1021,89 @@ void learned_store(const std::string &key, uint64_t bytes)
 	if (fclose(f) != 0 || !ok || rename(tmp.c_str(), learned_path().c_str()) != 0) unlink(tmp.c_str());
 }
 
+/* the time of the best of `reps` runs of a program of two inputs [n] or [n, n] and one operation on target t (its backend, its device), in seconds;
+ * 0 when it cannot run there */
+static double probe_op(pl_target *t, int op, sk_dtype dt, int64_t n, bool square, int reps)
+{
+	BackendRec *be = (BackendRec *)t->user;
+	int64_t dims[2] = { n, n };
+	int32_t ops[2] = { 0, 1 }, outs[1] = { 2 };
+	sk_step st[3];
+	sk_program prog{};
+	sk_dtype_info di;
+	if (!be || sk_dtype_describe(dt, &di) != SK_OK) return 0;
+	memset(st, 0, sizeof st);
+	for (int k = 0; k < 3; k++) { st[k].dtype = dt; st[k].ndim = square ? 2 : 1; st[k].dims = dims; }
+	for (int k = 0; k < 2; k++) { st[k].kind = SK_STEP_INPUT; st[k].op = SKOP_INPUT; st[k].op_name = "input"; st[k].index = k; }
+	st[2].kind = SK_STEP_OP; st[2].op = op; st[2].op_name = op == SKOP_MATMUL ? "matmul" : "add"; st[2].operands = ops; st[2].noperands = 2;
+	prog.nsteps = 3; prog.steps = st; prog.ninputs = 2; prog.noutputs = 1; prog.outputs = outs;
+	prog.matmul_precision = SK_MATMUL_PRECISION_DEFAULT; prog.priority = SK_PRIORITY_DEFAULT;
+	std::string dopt = std::string("device=\"") + t->device + "\"";
+	const char *ov[1] = { dopt.c_str() };
+	void *plan = nullptr;
+	char why[200];
+	if (be->b.supports && !be->b.supports(be->b.state, &prog, why, sizeof why)) return 0;
+	if (be->b.compile(be->b.state, &prog, ov, 1, &plan) != SK_OK || !plan) { clear_error(); return 0; }
+	size_t elems = (size_t)(square ? n * n : n);
+	std::vector<uint8_t> host(elems * di.size, 0);
+	int64_t shape[2] = { n, n };
+	DLManagedTensorVersioned h{};
+	h.dl_tensor.data = host.data(); h.dl_tensor.device = { kDLCPU, 0 }; h.dl_tensor.ndim = square ? 2 : 1; h.dl_tensor.shape = shape;
+	sk_dtype_to_dlpack(dt, &h.dl_tensor.dtype);
+	DLManagedTensorVersioned *a = nullptr, *b = nullptr;
+	double best = 0;
+	if (sk_transfer(nullptr, &h, t->device, &a) == SK_OK && sk_transfer(nullptr, &h, t->device, &b) == SK_OK) {
+		const DLManagedTensorVersioned *ins[2] = { a, b };
+		for (int r = 0; r <= reps; r++) {   /* (the first run: warm-up) */
+			DLManagedTensorVersioned *out[1] = { nullptr };
+			auto t0 = std::chrono::steady_clock::now();
+			sk_status rs = be->b.run(be->b.state, plan, nullptr, ins, nullptr, out);
+			double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+			if (out[0] && out[0]->deleter) out[0]->deleter(out[0]);
+			if (rs != SK_OK) { best = 0; break; }
+			if (r > 0 && (best == 0 || s < best)) best = s;
+		}
+	}
+	clear_error();
+	if (a && a->deleter) a->deleter(a);
+	if (b && b->deleter) b->deleter(b);
+	be->b.free_plan(be->b.state, plan);
+	return best;
+}
+
+/* a target's speeds, the first time a placement uses it without a profile entry: memory bandwidth (an addition of two large vectors),
+ * Float32 and Float16 products, the cost of one run (an addition of one element), and for a GPU the host link (probe_link). Remembered in the
+ * cache directory per target, physical device and memory size; bin/skein-profile measures more (per-operation bandwidths, latencies) */
+void probe_target(void *ctx, pl_target *t)
+{
+	char key[400];
+	t->probed = true;
+	snprintf(key, sizeof key, "speed|%s|%s|%" PRIu64 "|", t->name, t->phys, t->mem_total >> 20);
+	std::string k = key;
+	uint64_t bw = learned_load(k + "bw"), f32 = learned_load(k + "f32"), f16 = learned_load(k + "f16"), ovh = learned_load(k + "run_ns"), link = learned_load(k + "link_mbps"), hop = learned_load(k + "hop_ns");
+	bool gpu = !t->unified && !t->host && t->kind != PL_CPU;
+	if (!bw) {
+		const int64_t nb = gpu ? (int64_t)16 << 20 : (int64_t)4 << 20, nm = gpu ? 2048 : 512;
+		double s;
+		if ((s = probe_op(t, SKOP_ADD, SK_FLOAT32, 1, false, 20)) > 0) ovh = (uint64_t)(s * 1e9);
+		if ((s = probe_op(t, SKOP_ADD, SK_FLOAT32, nb, false, 3)) > 0) bw = (uint64_t)(3.0 * 4.0 * (double)nb / s);
+		if ((s = probe_op(t, SKOP_MATMUL, SK_FLOAT32, nm, true, 3)) > 0) f32 = (uint64_t)(2.0 * (double)nm * nm * nm / s);
+		if ((s = probe_op(t, SKOP_MATMUL, SK_FLOAT16, nm, true, 3)) > 0) f16 = (uint64_t)(2.0 * (double)nm * nm * nm / s);
+		if (gpu) {
+			probe_link(ctx, t);
+			link = (uint64_t)(t->link_gbps * 1e3); hop = (uint64_t)(t->probe_hop_s * 1e9);
+		}
+		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: measured %s: %.0f GB/s, Float32 products %.0f Gop/s, Float16 %.0f Gop/s, a run %.0f us, link %.1f GB/s\n", t->name, bw / 1e9, f32 / 1e9, f16 / 1e9, ovh / 1e3, link / 1e3);
+		if (bw) { learned_store(k + "bw", bw); learned_store(k + "f32", f32 ? f32 : 1); learned_store(k + "f16", f16 ? f16 : 1); learned_store(k + "run_ns", ovh ? ovh : 1); }
+		if (gpu && link) { learned_store(k + "link_mbps", link); learned_store(k + "hop_ns", hop ? hop : 1); }
+	} else if (gpu && link > 1) { t->link_gbps = link / 1e3; t->probe_hop_s = hop > 1 ? hop / 1e9 : 0; }
+	else if (gpu && !link) probe_link(ctx, t);
+	t->probe_bw = (double)bw;
+	t->probe_tput[0] = f32 > 1 ? (double)f32 : 0;
+	t->probe_tput[1] = f16 > 1 ? (double)f16 : 0;
+	t->probe_ovh = ovh > 1 ? ovh / 1e9 : 0;
+}
+
 bool target_memory(pl_target *t, uint64_t *used)
 {
 	BackendRec *r = (BackendRec *)t->user;
@@ -1076,8 +1171,6 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	bool replan = pl->placed;
 	uint64_t was = pl->planned_extent;
 
-	if (pl->ghash.empty()) pl->ghash = program_hash(pl->prog);
-	for (auto &t : pl->targets) if (!t->learned_ws && !t->simulated) t->learned_ws = learned_load(pl->ghash + "|" + t->name);
 	if ((st = plan_placement(pl, inputs, scalars, out, ac, in, caps, pl->mode == PL_PLACE_REPLICATE ? PL_PLACE_SINGLE : pl->mode, dmax, dtyp)) != SK_OK) return st;
 	pl_place_free(&pl->out);
 	pl->out = out;
@@ -1522,6 +1615,7 @@ sk_status p_compile(void *, const sk_program *p, const char *const *options, siz
 		else if (k == "profile") pl->profile_opt = x;
 		else if (k == "workload") pl->workload = x;
 		else if (k == "simulate") pl->simulate = x;
+		else if (k == "keep_apart") { pl->keep_apart = skj_true(x); skj_free(x); }
 		else if (k == "dimensions") {
 			if (x->kind != SKJ_OBJ) { skj_free(x); return pfail(SK_E_VALUE, "The option 'dimensions' maps names to [min, opt, max]"); }
 			pl->dims_doc = x;
@@ -1635,10 +1729,15 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 	std::vector<uint64_t> caps;
 	std::vector<int64_t> dmax, dtyp;
 	pl_plan_out out;
-	if ((st = plan_placement(pl, inputs, nullptr, out, ac, in, caps, pl->mode == PL_PLACE_REPLICATE ? PL_PLACE_SINGLE : pl->mode, dmax, dtyp)) != SK_OK) return st;
-	smart_str rep = {}, s = {};
+	std::vector<const char *> in_names;
+	for (const std::string &n : names) in_names.push_back(n.c_str());
+	st = plan_placement(pl, inputs, nullptr, out, ac, in, caps, pl->mode == PL_PLACE_REPLICATE ? PL_PLACE_SINGLE : pl->mode, dmax, dtyp);
+	if (st != SK_OK) return st;
+	smart_str rep = {}, s = {}, ex = {};
 	const sk_program *p = pl->prog;
+	in.input_names = in_names.empty() ? nullptr : in_names.data();
 	pl_place_report(&in, &out, &rep);
+	pl_place_explain(&in, &out, &ex);
 	smart_str_appends(&s, "{\"stages\":[");
 	for (uint32_t i = 0; i < out.n; i++) {
 		std::vector<uint32_t> cnt(SKOP_COUNT, 0);
@@ -1695,10 +1794,45 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 		else if ((unsigned char)*c < 0x20) smart_str_append_printf(&s, "\\u%04x", (unsigned char)*c);
 		else smart_str_appendc(&s, *c);
 	}
-	smart_str_appends(&s, "\"}");
+	smart_str_appends(&s, "\",\"explain\":[");
+	{   /* one string per line */
+		const char *c = ex.s ? ZSTR_VAL(ex.s) : "";
+		bool open = false, any = false;
+		for (; *c; c++) {
+			if (!open) { smart_str_appends(&s, any ? ",\"" : "\""); open = any = true; }
+			if (*c == '\n') { smart_str_appendc(&s, '"'); open = false; }
+			else if (*c == '"' || *c == '\\') { smart_str_appendc(&s, '\\'); smart_str_appendc(&s, *c); }
+			else if ((unsigned char)*c < 0x20) smart_str_append_printf(&s, "\\u%04x", (unsigned char)*c);
+			else smart_str_appendc(&s, *c);
+		}
+		if (open) smart_str_appendc(&s, '"');
+	}
+	smart_str_appends(&s, "],\"speeds\":{");   /* what the plan assumed of each target: the profile's, measured on first use, or the defaults by kind */
+	for (size_t k = 0; k < pl->targets.size(); k++) {
+		pl_target *t = pl->targets[k].get();
+		pl_prof pf;
+		pl_profile_for(t, pl->profile_doc, &pf, nullptr, nullptr);
+		smart_str_append_printf(&s, "%s\"%s\":{\"source\":\"%s\",\"memory_gbps\":%.4g,\"link_gbps\":%.4g,\"f32_gflops\":%.4g,\"f16_gflops\":%.4g,\"run_us\":%.4g}", k ? "," : "", t->name,
+			pf.measured ? "profile" : t->probe_bw > 0 ? "measured" : "defaults", pf.bw / 1e9, pf.link / 1e9, pf.tput[0] / 1e9, pf.tput[1] / 1e9, pf.run_ovh * 1e6);
+	}
+	smart_str_appends(&s, "},\"kept_apart\":[");
+	for (uint32_t r = 0; r < out.nres; r++) {
+		const sk_step &rs = p->steps[out.res[r].step];
+		static const char *const roles[] = { "lookup", "updated", "converted", "other" };
+		const char *nm = rs.kind == SK_STEP_INPUT && rs.index >= 0 && (size_t)rs.index < names.size() ? names[rs.index].c_str() : "";
+		smart_str_append_printf(&s, "%s{\"name\":\"", r ? "," : "");
+		for (const char *c = nm; *c; c++) { if (*c == '"' || *c == '\\') smart_str_appendc(&s, '\\'); smart_str_appendc(&s, (unsigned char)*c < 0x20 ? ' ' : *c); }
+		smart_str_append_printf(&s, "\",\"kind\":\"%s\",\"target\":\"%s\",\"bytes\":%" PRIu64 ",\"role\":\"%s\"}", rs.kind == SK_STEP_PARAM ? "weight" : "input", out.res[r].dev->name, out.res[r].bytes, roles[out.res[r].role]);
+	}
+	{
+		double wo = out.nres ? out.base_time_s : out.time_s;
+		if (std::isfinite(wo)) smart_str_append_printf(&s, "],\"without_kept_apart_seconds\":%.17g", wo); else smart_str_appends(&s, "],\"without_kept_apart_seconds\":null");
+		smart_str_append_printf(&s, ",\"moved_bytes_per_run\":%" PRIu64 "}", out.moved_per_run);
+	}
 	json = ZSTR_VAL(s.s);
 	smart_str_free(&s);
 	smart_str_free(&rep);
+	smart_str_free(&ex);
 	pl_place_free(&out);
 	return SK_OK;
 }

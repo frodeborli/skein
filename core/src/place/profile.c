@@ -1,8 +1,9 @@
 /* The performance profile of the targets: what the placement uses to estimate time. A JSON document written by bin/skein-profile:
  * {"fingerprint": ..., "devices": {"<backend>:<device>": {"bw_gbps", "link_gbps", "op_latency_us", "run_overhead_us", "hop_latency_us",
  * "matmul_gflops": {"f32", "f16", "i8"}, "op_gbps": {...}, "workspace_mb"}}}. Profiles of earlier versions keyed devices by the device
- * name alone ("reference" for the reference backend): that key is read too. Targets without an entry get defaults by kind, which are rough:
- * they choose sensibly between a GPU and the CPU, not between two similar GPUs. */
+ * name alone ("reference" for the reference backend): that key is read too. A target without an entry is measured the first time a placement
+ * uses it (memory bandwidth, Float32 and Float16 products, the cost of a run, the host link: placement.cpp's probe_target, remembered in the
+ * cache directory); what that cannot measure keeps the defaults by kind. */
 #include "plc.h"
 #include <math.h>
 
@@ -84,8 +85,13 @@ void pl_profile_for(pl_target *d, const skj *doc, pl_prof *p, void (*probe)(void
 		}
 	}
 	if (e && e->kind == SKJ_OBJ) { apply(e, p, d->graphs); return; }
-	/* the first time a GPU without a profile entry is planned for: its link is measured, the rest stays at the defaults */
-	if (probe && !d->simulated && !d->unified && !d->host && d->kind != PL_CPU && d->link_gbps <= 0 && !d->failed) probe(probe_ctx, d);
+	/* the first time a target without a profile entry is planned for: its speeds are measured (and its link, for a GPU), once; what was not
+	 * measured stays at the defaults by kind */
+	if (probe && !d->simulated && !d->failed && !d->probed) probe(probe_ctx, d);
 	defaults(d, p);
 	if (d->probe_hop_s > 0) p->hop_lat = d->probe_hop_s;
+	if (d->probe_bw > 0) p->bw = d->probe_bw;
+	if (d->probe_tput[0] > 0) p->tput[0] = d->probe_tput[0];
+	if (d->probe_tput[1] > 0) p->tput[1] = p->tput[2] = d->probe_tput[1];
+	if (d->probe_ovh > 0) p->run_ovh = d->probe_ovh;
 }
