@@ -755,6 +755,11 @@ struct Tr {
 		auto at = [&](ggml_tensor *t, int64_t r0, int64_t n, int64_t i2, int64_t i3) {   /* rows r0 .. r0 + n of one matrix of the batch */
 			return ggml_cont(g, ggml_view_2d(g, t, t->ne[0], n, t->nb[1], (size_t)r0 * t->nb[1] + (size_t)(t->ne[2] > 1 ? i2 : 0) * t->nb[2] + (size_t)(t->ne[3] > 1 ? i3 : 0) * t->nb[3]));
 		};
+		if (x->ne[1] <= chunk_rows && x->ne[2] == 1 && x->ne[3] == 1) {   /* (one part: the product as it is) */
+			ggml_tensor *m = ggml_mul_mat(g, w, x);
+			ggml_mul_mat_set_prec(m, GGML_PREC_F32);
+			return m;
+		}
 		std::vector<ggml_tensor *> b3;
 		for (int64_t i3 = 0; i3 < x->ne[3]; i3++) {
 			std::vector<ggml_tensor *> b2;
@@ -1717,7 +1722,17 @@ bool Tr::step(uint32_t i)
 		const sk_step &a = p->steps[s.operands[0]], &bs = p->steps[s.operands[1]];
 		/* Float32 products at a precision above the device's batched products' (product_class()): 'highest' where those are 'high' by three
 		 * products (mul_mat_exact()); 'high' and 'highest' where they are less, in parts of the rows its Float32 kernels take (mul_mat_rows()) */
-		const int want = a.dtype == SK_FLOAT32 && bs.dtype == SK_FLOAT32 ? sk_step_precision(p, &s) : 0;
+		auto widened = [&](int32_t k) {   /* (a Float32 value cast from Float16, BFloat16 or blocks: exact in the device's narrower inputs, as product_class()'s check) */
+			for (int hop = 0; hop < 8 && k >= 0; hop++) {
+				const sk_step &x = p->steps[k];
+				if (x.kind != SK_STEP_OP) return false;
+				if (x.op == SKOP_CAST) { int src = p->steps[x.operands[0]].dtype; return src == SK_FLOAT16 || src == SK_BFLOAT16 || SK_DTYPE_IS_QUANT(src); }
+				if (x.op != SKOP_RESHAPE && x.op != SKOP_PERMUTE_DIMS && x.op != SKOP_BROADCAST_TO && x.op != SKOP_CONTIGUOUS) return false;
+				k = x.operands[0];
+			}
+			return false;
+		};
+		const int want = a.dtype == SK_FLOAT32 && bs.dtype == SK_FLOAT32 && !widened(s.operands[0]) && !widened(s.operands[1]) ? sk_step_precision(p, &s) : 0;
 		const bool exact = want > prod_prec && (prod_prec == SK_PRECISION_HIGH || (chunk_rows && want >= SK_PRECISION_HIGH));
 		if (a.ndim < 2 || bs.ndim < 2) {   /* numpy's vectors: a [K] one row; b [K] one column ([.., K] x [K]: the rows of a against it) */
 			if (bs.ndim > 2 || (bs.ndim == 2 && a.ndim != 1)) return no("a product of a vector and a batch of matrices");
