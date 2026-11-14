@@ -15,7 +15,7 @@ use Buffers\{Buffer, DType, Tensor};
 function reduced_count(Tensor|Expression $x, int|array|null $axis): int|Expression
 {
     $nd = $x->ndim;
-    $axes = $axis === null ? range(0, $nd - 1) : (array)$axis;
+    $axes = $axis === null ? ($nd ? range(0, $nd - 1) : []) : (array)$axis;   // (range(0, -1) is [0, -1])
     $n = 1;
     foreach ($axes as $a) {
         $d = $x->shape[$a < 0 ? $a + $nd : $a];
@@ -301,4 +301,309 @@ function random_normal(Tensor|Expression|int $seed, Tensor|Expression|int $offse
 function random_blocks(array $shape, int $values = 1): int
 {
     return intdiv((int)array_product($shape) * $values + 3, 4);
+}
+
+/* ---- comparisons, logic, rounding (NumPy / PyTorch names): compositions of less, equal, bitwise operations on Bool and floor_divide ---- */
+
+function greater(Tensor|Expression|int|float $a, Tensor|Expression|int|float $b): Expression
+{
+    return less($b, $a);
+}
+
+/** a <= b (false where either is NaN) */
+function less_equal(Tensor|Expression|int|float $a, Tensor|Expression|int|float $b): Expression
+{
+    return bitwise_or(less($a, $b), equal($a, $b));
+}
+
+function greater_equal(Tensor|Expression|int|float $a, Tensor|Expression|int|float $b): Expression
+{
+    return less_equal($b, $a);
+}
+
+/** a != b (true where either is NaN) */
+function not_equal(Tensor|Expression|int|float $a, Tensor|Expression|int|float $b): Expression
+{
+    return logical_not(equal($a, $b));
+}
+
+/** the logical operations: any dtype, nonzero is true; Bool results */
+function logical_not(Tensor|Expression $x): Expression
+{
+    return equal(cast($x, DType::Bool), false);
+}
+
+function logical_and(Tensor|Expression $a, Tensor|Expression $b): Expression
+{
+    return bitwise_and(cast($a, DType::Bool), cast($b, DType::Bool));
+}
+
+function logical_or(Tensor|Expression $a, Tensor|Expression $b): Expression
+{
+    return bitwise_or(cast($a, DType::Bool), cast($b, DType::Bool));
+}
+
+function isnan(Tensor|Expression $x): Expression
+{
+    return not_equal($x, $x);
+}
+
+function isinf(Tensor|Expression $x): Expression
+{
+    return equal(abs($x), INF);
+}
+
+/** neither NaN nor infinite (x - x is 0 exactly then) */
+function isfinite(Tensor|Expression $x): Expression
+{
+    return equal($x - $x, 0);
+}
+
+/** whether any (all) of the elements along $axis are nonzero; an empty reduction is false (true) as in NumPy */
+function any(Tensor|Expression $x, int|array|null $axis = null, bool $keepdims = false): Expression
+{
+    return less(0, sum(cast(cast($x, DType::Bool), DType::Int32), $axis, $keepdims));
+}
+
+function all(Tensor|Expression $x, int|array|null $axis = null, bool $keepdims = false): Expression
+{
+    return equal(sum(cast(logical_not($x), DType::Int32), $axis, $keepdims), 0);
+}
+
+/** rounding of floats (integers are returned as they are); the gradient is zero, as in PyTorch */
+function floor(Tensor|Expression $x): Expression
+{
+    return $x->dtype->isFloatingPoint() ? floor_divide($x, 1) : $x + 0;
+}
+
+function ceil(Tensor|Expression $x): Expression
+{
+    return $x->dtype->isFloatingPoint() ? neg(floor(neg($x))) : $x + 0;
+}
+
+/** towards zero */
+function trunc(Tensor|Expression $x): Expression
+{
+    return $x->dtype->isFloatingPoint() ? where(less($x, 0), ceil($x), floor($x)) : $x + 0;
+}
+
+/** to the nearest integer, halves to the even one (numpy.round, torch.round) */
+function round(Tensor|Expression $x): Expression
+{
+    if (!$x->dtype->isFloatingPoint()) return $x + 0;
+    $f = floor($x);
+    $d = $x - $f;
+    $up = logical_or(less(0.5, $d), logical_and(equal($d, 0.5), equal(remainder($f, 2), 1)));
+    return where($up, $f + 1, $f);
+}
+
+/** -1, 0 or 1 (NaN stays NaN) */
+function sign(Tensor|Expression $x): Expression
+{
+    $s = cast(less(0, $x), $x->dtype) - cast(less($x, 0), $x->dtype);
+    return $x->dtype->isFloatingPoint() ? where(isnan($x), $x, $s) : $s;
+}
+
+/** $x limited to [$min, $max] (either may be null); the gradient passes where $min <= x <= $max, as in PyTorch away from the bounds */
+function clamp(Tensor|Expression $x, Tensor|Expression|int|float|null $min = null, Tensor|Expression|int|float|null $max = null): Expression
+{
+    if ($min !== null) $x = maximum($x, $min);
+    return $max !== null ? minimum($x, $max) : $x + 0;
+}
+
+/* ---- reductions ---- */
+
+/** index of the first minimum along $axis, as Int64 (torch.argmin) */
+function argmin(Tensor|Expression $x, int $axis = -1): Expression
+{
+    $nd = $x->ndim;
+    $ax = $axis < 0 ? $axis + $nd : $axis;
+    $n = $x->shape[$ax];
+    $hit = equal($x, min($x, $ax, true));
+    return cast(min(where($hit, iota($nd, $ax, $n, DType::Int32), $n), $ax), DType::Int64);
+}
+
+/** the variance along $axis: the mean squared deviation, divided by n - $correction (NumPy's ddof: 0, the default of NumPy and JAX; torch.var's default is 1) */
+function variance(Tensor|Expression $x, int|array|null $axis = null, bool $keepdims = false, int $correction = 0): Expression
+{
+    $d = $x - mean($x, $axis, true);
+    return sum($d * $d, $axis, $keepdims) / (reduced_count($x, $axis) - $correction);
+}
+
+/** the standard deviation: sqrt(variance()) */
+function std(Tensor|Expression $x, int|array|null $axis = null, bool $keepdims = false, int $correction = 0): Expression
+{
+    return sqrt(variance($x, $axis, $keepdims, $correction));
+}
+
+/** log(sum(exp(x))) along $axis without overflow: the maximum taken out first (a slice of -inf stays -inf) */
+function logsumexp(Tensor|Expression $x, int|array|null $axis = null, bool $keepdims = false): Expression
+{
+    $m = max($x, $axis, true);
+    $m = where(equal($m, -INF), 0, $m);
+    $r = log(sum(exp($x - $m), $axis, $keepdims));
+    return $r + ($keepdims ? $m : reshape($m, $r->shape->toArray()));
+}
+
+/** vector norms along $axis (null: all axes): $ord 2 (Euclidean), 1, INF, -INF, or any other p > 0 */
+function norm(Tensor|Expression $x, float $ord = 2, int|array|null $axis = null, bool $keepdims = false): Expression
+{
+    return match (true) {
+        $ord == 2 => sqrt(sum($x * $x, $axis, $keepdims)),
+        $ord == 1 => sum(abs($x), $axis, $keepdims),
+        $ord == INF => max(abs($x), $axis, $keepdims),
+        $ord == -INF => min(abs($x), $axis, $keepdims),
+        $ord > 0 => pow(sum(pow(abs($x), $ord), $axis, $keepdims), 1 / $ord),
+        default => throw new \ValueError("norm(): no norm of order $ord"),
+    };
+}
+
+/* ---- cumulative operations: log2(n) steps of x op (x shifted by 1, 2, 4 ... along the axis); the gradients follow from the steps ---- */
+
+function scan_shifted(callable $op, Tensor|Expression $x, int $axis): Expression
+{
+    $nd = $x->ndim;
+    $ax = $axis < 0 ? $axis + $nd : $axis;
+    $n = $x->shape[$ax];
+    if (!is_int($n)) throw new \ValueError('a cumulative operation needs the length of its axis');
+    for ($k = 1; $k < $n; $k *= 2) {
+        $r = array_fill(0, $nd, [null, null]);
+        $r[$ax] = [0, $n - $k];
+        $w = array_fill(0, $nd, [0, 0]);
+        $w[$ax] = [$k, 0];
+        $x = where(less(iota($nd, $ax, $n, DType::Int32), $k), $x, $op($x, pad(slice($x, $r), $w, 0)));
+    }
+    return $x + 0;
+}
+
+function cumsum(Tensor|Expression $x, int $axis = 0): Expression
+{
+    return scan_shifted(fn($a, $b) => $a + $b, $x, $axis);
+}
+
+function cumprod(Tensor|Expression $x, int $axis = 0): Expression
+{
+    return scan_shifted(fn($a, $b) => $a * $b, $x, $axis);
+}
+
+function cummax(Tensor|Expression $x, int $axis = 0): Expression
+{
+    return scan_shifted(fn($a, $b) => maximum($a, $b), $x, $axis);
+}
+
+function cummin(Tensor|Expression $x, int $axis = 0): Expression
+{
+    return scan_shifted(fn($a, $b) => minimum($a, $b), $x, $axis);
+}
+
+/* ---- sorting and indexing ---- */
+
+/** the values sorted along $axis and their indices (Int64): topk() of the whole axis, so equal values keep their order (a stable sort) @return array{Expression, Expression} */
+function sort(Tensor|Expression $x, int $axis = -1, bool $descending = false): array
+{
+    $n = $x->shape[$axis < 0 ? $axis + $x->ndim : $axis];
+    return topk($x, $n, $axis, $descending);
+}
+
+function argsort(Tensor|Expression $x, int $axis = -1, bool $descending = false): Expression
+{
+    return sort($x, $axis, $descending)[1];
+}
+
+/**
+ * the elements of $x at $indices along $axis (numpy.take_along_axis, torch.gather): $indices has the rank of $x, the other axes broadcast against
+ * those of $x; negative indices count from the end. One take() from the flattened $x (its gradient: a scatter_add)
+ */
+function take_along_axis(Tensor|Expression $x, Tensor|Expression $indices, int $axis): Expression
+{
+    $nd = $x->ndim;
+    $ax = $axis < 0 ? $axis + $nd : $axis;
+    $xs = $x->shape->toArray();
+    if ($indices->ndim !== $nd) throw new \ValueError("take_along_axis(): the indices have {$indices->ndim} axes, x $nd");
+    $is = $xs;
+    $is[$ax] = $indices->shape[$ax];
+    $i = broadcast_to(cast($indices, DType::Int64), $is);
+    $i = where(less($i, 0), $i + $xs[$ax], $i);
+    $lin = null;
+    $stride = 1;
+    for ($a = $nd - 1; $a >= 0; $a--) {
+        $t = ($a === $ax ? $i : iota($nd, $a, $is[$a])) * $stride;
+        $lin = $lin === null ? $t : $lin + $t;
+        $stride *= $xs[$a];
+    }
+    return take(reshape($x, [$stride]), $lin, 0);
+}
+
+/** $x with the elements below (tril: above) the $diagonal-th diagonal of the last two axes set to zero (numpy.triu / numpy.tril) */
+function triu(Tensor|Expression $x, int $diagonal = 0): Expression
+{
+    [$n, $m] = array_slice($x->shape->toArray(), -2);
+    return where(tril_mask($n, $m, $diagonal - 1), 0, $x);
+}
+
+function tril(Tensor|Expression $x, int $diagonal = 0): Expression
+{
+    [$n, $m] = array_slice($x->shape->toArray(), -2);
+    return where(tril_mask($n, $m, $diagonal), $x, 0);
+}
+
+/** one-hot vectors of $n classes on a new last axis (torch.nn.functional.one_hot; jax.nn.one_hot gives Float32): an index outside [0, n) gives zeros */
+function one_hot(Tensor|Expression $indices, int $n, DType $dtype = DType::Int64): Expression
+{
+    return cast(equal(reshape($indices, [...$indices->shape->toArray(), 1]), arange(0, $n, 1, $indices->dtype)), $dtype);
+}
+
+/**
+ * Einstein summation (numpy.einsum, torch.einsum) of one or more operands: "ij,jk->ik", "bhqd,bhkd->bhqk", "ii" is not supported (a label twice in
+ * one operand: a diagonal), nor "..." (write the labels). Without "->" the output is the labels that occur once, in alphabetical order. Each pair is
+ * a batched matmul (permute_dims, reshape, matmul), operands from left to right; a label of one operand that is not in the output is summed first.
+ */
+function einsum(string $spec, Tensor|Expression ...$operands): Expression
+{
+    $spec = str_replace(' ', '', $spec);
+    if (str_contains($spec, '.')) throw new \ValueError('einsum(): no "..." (write the labels)');
+    [$ins, $out] = str_contains($spec, '->') ? explode('->', $spec, 2) : [$spec, null];
+    $ins = explode(',', $ins);
+    if (count($ins) !== count($operands)) throw new \ValueError('einsum(): ' . count($ins) . ' operand specs, ' . count($operands) . ' operands');
+    if ($out === null) {
+        $cnt = count_chars(implode('', $ins), 1);
+        $out = implode('', array_map('chr', array_keys(array_filter($cnt, fn($c) => $c === 1))));
+    }
+    $size = [];
+    foreach ($ins as $k => $l) {
+        if (strlen($l) !== $operands[$k]->ndim) throw new \ValueError("einsum(): '$l' names " . strlen($l) . " axes of an operand of {$operands[$k]->ndim}");
+        if (count(array_unique(str_split($l))) !== strlen($l) && $l !== '') throw new \ValueError("einsum(): '$l' repeats a label (diagonals are not supported)");
+        foreach (str_split($l) as $j => $c) {
+            if ($l === '') break;
+            $d = $operands[$k]->shape[$j];
+            if (isset($size[$c]) && $size[$c] !== $d) throw new \ValueError("einsum(): label $c has sizes {$size[$c]} and $d");
+            $size[$c] = $d;
+        }
+    }
+    $labels = fn(string $s) => $s === '' ? [] : str_split($s);
+    /* sums away the labels of $x ($l) that are not in $keep: [Expression, labels left] */
+    $reduce = function (Tensor|Expression $x, array $l, array $keep): array {
+        $axes = array_keys(array_filter($l, fn($c) => !in_array($c, $keep, true)));
+        return $axes ? [sum($x, $axes), array_values(array_intersect($l, $keep))] : [$x, $l];
+    };
+    $outL = $labels($out);
+    [$acc, $al] = $reduce($operands[0], $labels($ins[0]), array_merge($outL, ...array_map($labels, array_slice($ins, 1))));
+    for ($k = 1; $k < count($operands); $k++) {
+        $later = array_merge($outL, ...array_map($labels, array_slice($ins, $k + 1)));
+        [$b, $bl] = $reduce($operands[$k], $labels($ins[$k]), array_merge($later, $al));
+        [$acc, $al] = $reduce($acc, $al, array_merge($later, $bl));
+        $batch = array_values(array_filter($al, fn($c) => in_array($c, $bl, true) && in_array($c, $later, true)));
+        $con = array_values(array_filter($al, fn($c) => in_array($c, $bl, true) && !in_array($c, $later, true)));
+        $am = array_values(array_diff($al, $bl));
+        $bn = array_values(array_diff($bl, $al));
+        $p = fn(array $ls) => array_product(array_map(fn($c) => $size[$c], $ls));
+        $A = reshape(permute_dims($acc, array_map(fn($c) => array_search($c, $al, true), [...$batch, ...$am, ...$con])), [$p($batch), $p($am), $p($con)]);
+        $B = reshape(permute_dims($b, array_map(fn($c) => array_search($c, $bl, true), [...$batch, ...$con, ...$bn])), [$p($batch), $p($con), $p($bn)]);
+        $al = [...$batch, ...$am, ...$bn];
+        $acc = reshape(matmul($A, $B), array_map(fn($c) => $size[$c], $al));
+    }
+    [$acc, $al] = $reduce($acc, $al, $outL);
+    if (count($al) !== count($outL) || array_diff($outL, $al)) throw new \ValueError("einsum(): an output label is not in any operand");
+    $perm = array_map(fn($c) => array_search($c, $al, true), $outL);
+    return $perm === array_keys($perm) ? $acc + 0 : permute_dims($acc, $perm);
 }

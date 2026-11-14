@@ -17,7 +17,7 @@ function split(array $docs, float $fraction, int $seed = 0): array
 {
     $n = count($docs);
     $nv = max(1, (int)round($n * $fraction));
-    $order = (new \Random\Randomizer(new \Random\Engine\PcgOneseq128XslRr64($seed)))->shuffleArray(range(0, $n - 1));
+    $order = (new \Random\Randomizer(new \Random\Engine\PcgOneseq128XslRr64($seed)))->shuffleArray($n ? range(0, $n - 1) : []);
     $val = array_flip(array_slice($order, 0, $nv));
     $a = $b = [];
     foreach ($docs as $i => $d) if (isset($val[$i])) $b[] = $d; else $a[] = $d;

@@ -38,8 +38,16 @@ t('autoTune: measurements per device, op, type, shape, B and kernel; per model t
     check(isset($d['measurements']["$id|matmul|q8_0|64x64|2|llama.cpp"], $d['measurements']["$id|matmul|q8_0|64x64|2|exact"]) && count($mine) === count(Tune::products($m)) * 3 * 2, 'keys: ' . json_encode(array_keys($mine)));
     $models = array_values(array_filter(array_keys($d['models']), fn($k) => $k !== 'm'));
     check(count($models) === 1 && isset($d['models'][$models[0]][$id]['step_us'][4]), 'the model\'s conclusions');
-    $t0 = hrtime(true);
-    $m->autoTune($f, ['reference:cpu'], [1, 2, 4]);
+    // the second run: its spot-check measures what the file holds (not the machine's timing, which a busy machine makes more than 15% off
+    // three times: the device then rightly measured anew), so the entries are reused as they are
+    foreach ($mine as $k => $_) $d['measurements'][$k] = 123.0;
+    file_put_contents($f, json_encode($d));
+    Tune::$measureWith = fn() => 123.0;
+    try {
+        $m->autoTune($f, ['reference:cpu'], [1, 2, 4]);
+    } finally {
+        Tune::$measureWith = null;
+    }
     check(Tune::read($f)['measurements'] == $d['measurements'], 'reused');
 });
 
@@ -52,7 +60,12 @@ t('autoTune: a device more than 15% off at its spot-check is measured anew (stal
     foreach ($d['measurements'] as $k => &$v) $v = 1e6;   // as if the device had been 10^4 times slower
     unset($v);
     file_put_contents($f, json_encode($d));
-    $m->autoTune($f, ['reference:cpu'], [1, 2]);
+    Tune::$measureWith = fn() => 50.0;   // (the device's products now take 50 us: 15% off by far, whatever the machine's load)
+    try {
+        $m->autoTune($f, ['reference:cpu'], [1, 2]);
+    } finally {
+        Tune::$measureWith = null;
+    }
     $after = Tune::read($f)['measurements'];
     check(count($after) === count($d['measurements']) && max($after) < 1e6, 'measured anew: ' . json_encode(array_slice($after, 0, 2)));
     file_put_contents($f, json_encode(['format' => 99, 'whatever' => true]));

@@ -26,6 +26,8 @@ final class Tune
 {
     public const FORMAT = 1;
     public const BATCHES = [1, 2, 4, 8, 16, 32];
+    /** null: measure() times the products; else measure() returns what this gives for the same arguments (tests: the cache's logic without the machine's timing) */
+    public static ?\Closure $measureWith = null;
 
     /** the default cache: $SKEIN_TUNE (a file; "none": no default), else <cache dir>/tune.json (the cache dir of the device profile) */
     public static function defaultFile(): ?string
@@ -76,6 +78,7 @@ final class Tune
     /** microseconds of one product of B rows by the weight $name on $target with $kernel (the difference of 9 and 1 products in one run, by 8: a run's own cost cancels) */
     public static function measure(CausalLM $m, string $name, string $target, int $b, string $kernel): float
     {
+        if (self::$measureWith) return (self::$measureWith)($m, $name, $target, $b, $kernel);
         [$be, $dev] = explode(':', $target, 2) + [1 => ''];
         $w = $m->weights;
         $wq = $w->quantFormat($name) || $w->layout($name) ? cast($w->quantized($name), DType::Float32) : cast($w->get($name), DType::Float32);

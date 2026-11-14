@@ -92,7 +92,7 @@ final class Loader
     private function order(): array
     {
         if ($this->orderEpoch !== $this->epoch) {
-            $ids = range(0, $this->tokens->count() - 1);
+            $ids = $this->tokens->count() ? range(0, $this->tokens->count() - 1) : [];   // (range(0, -1) is [0, -1])
             $this->order = $this->shuffle ? (new \Random\Randomizer(new \Random\Engine\PcgOneseq128XslRr64($this->seed * 1000003 + $this->epoch)))->shuffleArray($ids) : $ids;
             $this->orderEpoch = $this->epoch;
         }

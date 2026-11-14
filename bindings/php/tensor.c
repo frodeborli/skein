@@ -226,7 +226,7 @@ zend_object *ps_tensor_from_dlpack(DLManagedTensorVersioned *m, const char *back
 	d = buffers_dtype_describe(dt);
 	for (int i = t->ndim - 1; i >= 0; i--) {
 		shape[i] = t->shape[i];
-		strides[i] = t->strides ? t->strides[i] : acc;
+		strides[i] = t->strides && t->shape[i] > 1 ? t->strides[i] : acc;   /* (an axis of one or no elements: its stride means nothing; a backend's may be 0) */
 		acc *= t->shape[i] ? t->shape[i] : 1;
 		if (t->shape[i] == 0) empty = true;
 	}
@@ -252,7 +252,7 @@ zend_object *ps_tensor_from_dlpack(DLManagedTensorVersioned *m, const char *back
 	buf = buffers_buffer_create_foreign(base, length, !(m->flags & DLPACK_FLAG_BITMASK_READ_ONLY), dev, dlpack_buffer_deleter, m);
 	if (dev) OBJ_RELEASE(dev);   /* the buffer holds the device */
 	if (!buf) return NULL;   /* the buffer's deleter released m */
-	view = buffers_tensor_create(buf, dt, t->ndim, shape, t->ndim ? strides : NULL, -lo);
+	view = buffers_tensor_create(buf, dt, t->ndim, shape, t->ndim && !empty ? strides : NULL, -lo);   /* (no elements: no strides) */
 	OBJ_RELEASE(buf);
 	return view;
 }

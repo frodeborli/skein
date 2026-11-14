@@ -172,8 +172,7 @@ function run_fibers(array $fns): array
 }
 
 t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent sequences over 3 slots all complete, take their slots first come first served, and equal their runs alone; a pool of no slot fails at once; the model\'s settings (config()) are the generator\'s from its next batch', function () {
-    // the reference backend: on ggml the batched runs of this model fail (a permute_dims of 5 dimensions in its batch form: round 37, open)
-    $backend = 'reference';
+    $backend = isset(Skein\backends()['ggml']) ? 'ggml' : 'reference';   // (ggml: its batch form permutes 5 dimensions, round 38)
     $m = mload(__DIR__ . '/data/qwen3_5-tiny', $backend);
     $prompts = array_map(fn($k) => [1 + $k, 5 + 2 * $k, 9, 3 + $k], range(0, 6));
     $solo = new Skein\models\Generator($m, 32, ['backend' => $backend]);

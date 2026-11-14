@@ -206,6 +206,12 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 	case SKOP_ERF: if (diff(0)) out[0] = b.mul(g, b.mul(b.un("exp", b.un("neg", b.mul(in(0), in(0)))), 1.1283791670955126 /* 2 / sqrt(pi) */)); break;
 	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_REMAINDER: {
 		Ref a = in(0), c = in(1), ga, gc;
+		/* (operands of another dtype than the result's: the derivatives in the result's, as the operation computed; pow's c - 1 in a Float16 c
+		 * lost bits) */
+		if (is_diff(x->t.dtype)) {
+			if (x->in[0]->t.dtype != x->t.dtype) a = b.cast(a, x->t.dtype);
+			if (x->in[1]->t.dtype != x->t.dtype) c = b.cast(c, x->t.dtype);
+		}
 		switch (x->op) {
 		case SKOP_ADD: ga = g; gc = g; break;
 		case SKOP_SUB: ga = g; gc = b.un("neg", g); break;
@@ -297,14 +303,23 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 		if (sk_apply(b.ctx, b.id("topk"), &v, 1, at, 3, r, 2) != SK_OK) raise_last();
 		Ref vals(r[0]), idx(r[1]);
 		int64_t ax = x->iv[1];
-		if (ax != ndim(in(0)) - 1 || ndim(in(0)) > 2) raise(SK_E_UNSUPPORTED, "grad(): topk() other than along the last axis of at most 2 dimensions");
-		if (ndim(in(0)) == 1) { out[0] = b.apply("scatter_add", { b.zeros(in(0)), idx, g }, { Builder::a_int("axis", 0) }); break; }
-		/* rows: the k positions of row r are r * n + idx in the flat x */
-		Items xd = b.dims(in(0));
-		Ref flat = b.reshape(b.zeros(in(0)), { Item(-1) });
-		Ref rowoff = b.mul(b.reshape(b.arange(0, xd[0].opd(), 1, SK_INT64), { xd[0], Item(1) }), xd[1].opd());
-		Ref pos = b.reshape(b.add(b.cast(idx, SK_INT64), rowoff), { Item(-1) });
-		out[0] = b.reshape(b.apply("scatter_add", { flat, pos, b.reshape(g, { Item(-1) }) }, { Builder::a_int("axis", 0) }), xd);
+		const int nd = ndim(in(0));
+		if (ax < 0) ax += nd;
+		if (nd == 1) { out[0] = b.apply("scatter_add", { b.zeros(in(0)), idx, g }, { Builder::a_int("axis", 0) }); break; }
+		/* the axis last (a permutation), the others as rows: the k positions of row r are r * n + idx in the flat x; then back */
+		std::vector<int64_t> perm, inv((size_t)nd);
+		for (int a = 0; a < nd; a++) if (a != ax) perm.push_back(a);
+		perm.push_back(ax);
+		for (int a = 0; a < nd; a++) inv[(size_t)perm[(size_t)a]] = a;
+		Ref z = b.zeros(in(0)), ip = idx, gp = g;
+		if (ax != nd - 1) { z = b.permute_dims(z, perm); ip = b.permute_dims(idx, perm); gp = b.permute_dims(g, perm); }
+		Items zd = b.dims(z);
+		Ref z2 = b.reshape(z, { Item(-1), zd[(size_t)nd - 1] });
+		Items d2 = b.dims(z2);
+		Ref rowoff = b.mul(b.reshape(b.arange(0, d2[0].opd(), 1, SK_INT64), { d2[0], Item(1) }), d2[1].opd());
+		Ref pos = b.reshape(b.add(b.cast(b.reshape(ip, { Item(-1), Item(x->iv[0]) }), SK_INT64), rowoff), { Item(-1) });
+		Ref y2 = b.reshape(b.apply("scatter_add", { b.reshape(z2, { Item(-1) }), pos, b.reshape(gp, { Item(-1) }) }, { Builder::a_int("axis", 0) }), zd);
+		out[0] = ax != nd - 1 ? b.permute_dims(y2, inv) : y2;
 		break;
 	}
 	default:

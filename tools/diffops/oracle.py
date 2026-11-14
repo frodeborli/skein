@@ -1,0 +1,477 @@
+"""tools/diffops/oracle.py <run dir>... --doc <coverage.md> [--json <results.json>]
+
+Checks what tools/diffops/run.php wrote (one directory per process: the same seeded cases, each run on some targets) against torch in Float64:
+each operation's results rounded once to the result's dtype, and the gradients of the same loss. Status per case and target:
+  ok        within the tolerance of the operation's contract
+  mismatch  out of it (a bug: the values, the dtype or the shape differ)
+  fallback  a plan ran on another backend than the target's (a silent fallback)
+  error     the target refused the case with an error (unsupported: the message says why)
+  crash     the process died (an abort in a backend)
+Prints the mismatches and fallbacks, writes the coverage matrix (operation x target x {forward, gradient}), exits 1 when any case is a
+mismatch or fallback, or an error that is not in KNOWN_ERRORS (deliberate, documented refusals)."""
+import json, math, os, re, sys
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+torch.set_default_dtype(torch.float64)
+TD = {'Float64': torch.float64, 'Float32': torch.float32, 'Float16': torch.float16, 'BFloat16': torch.bfloat16, 'Int64': torch.int64, 'Int32': torch.int32,
+      'Int16': torch.int16, 'Int8': torch.int8, 'UInt8': torch.uint8, 'Bool': torch.bool, 'UInt32': torch.int64, 'UInt64': torch.int64, 'UInt16': torch.int64}
+EPS = {'Float64': 2.0 ** -52, 'Float32': 2.0 ** -23, 'Float16': 2.0 ** -10, 'BFloat16': 2.0 ** -7}
+FLOATS = set(EPS)
+
+# what the contract allows: exact (bit for bit after rounding once), elem (a few ulp per element), comp (a composite: relative to the largest
+# magnitude), mm (a composite with Float32 products at matmul precision 'high')
+EXACT = {'neg', 'abs', 'maximum', 'minimum', 'less', 'equal', 'where', 'cast', 'max', 'min', 'argmax', 'reshape', 'permute_dims', 'broadcast_to', 'slice', 'pad',
+         'flip', 'update_slice', 'concat', 'contiguous', 'take', 'topk', 'set_rows', 'embedding', 'full', 'arange', 'repeat_interleave',
+         'bitwise_and', 'bitwise_or', 'bitwise_xor', 'bitwise_left_shift', 'bitwise_right_shift',
+         'greater', 'less_equal', 'greater_equal', 'not_equal', 'logical_and', 'logical_or', 'logical_not', 'isnan', 'isinf', 'isfinite', 'floor', 'ceil',
+         'trunc', 'round', 'sign', 'clamp', 'any', 'all', 'argmin', 'cummax', 'cummin', 'sort', 'argsort', 'take_along_axis', 'triu', 'tril', 'one_hot', 'max_pool2d'}
+ELEM = {'exp', 'log', 'sqrt', 'sin', 'cos', 'tanh', 'erf', 'sigmoid', 'reciprocal', 'rsqrt', 'log1p', 'silu', 'softplus', 'gelu', 'add', 'sub', 'mul', 'div', 'pow',
+        'floor_divide', 'remainder'}
+MM = {'matmul', 'attention', 'conv1d', 'conv2d', 'einsum'}
+
+# deliberate refusals: (operation, target pattern, message pattern) -> the reason, listed in the coverage document
+KNOWN_ERRORS = [
+    ('pad', '', 'widths must be non-negative', 'negative widths (cropping) are refused, as numpy.pad does: slice() crops'),
+    ('bitwise_.*', 'ggml', 'bitwise operations on integers|bitwise_.* is not translated', 'ggml has no integer bit operations (it holds integers as Int32 and computes in Float32)'),
+    ('div', 'ggml', 'div of dtype 15', 'true division of integers is Float64 (numpy\'s promotion), which ggml does not hold'),
+]
+
+
+def load(d, spec):
+    n = int(np.prod(spec['shape'])) if spec['shape'] else 1
+    a = np.fromfile(os.path.join(d, spec['file']), dtype='<f8') if n else np.zeros(0)
+    return a.reshape(spec['shape'])
+
+
+def tens(a, dt):
+    t = torch.from_numpy(np.array(a, dtype=np.float64))
+    if dt in FLOATS:
+        return t   # (exact: the input's values, computed in Float64)
+    if dt == 'Bool':
+        return t != 0
+    return t.to(TD[dt])
+
+
+def sl(r):
+    r = list(r) + [None] * (3 - len(r))
+    return slice(r[0], r[1], r[2])
+
+
+def neg_idx(i, n):
+    return torch.where(i < 0, i + n, i)
+
+
+def build(op, I, a, dts):
+    """the results in Float64 (or the integer/Bool dtype the op computes in)"""
+    x = I.get('x')
+    if op in ('neg', 'exp', 'log', 'sqrt', 'sin', 'cos', 'tanh', 'erf', 'sigmoid', 'reciprocal', 'abs', 'rsqrt', 'log1p'):
+        return [getattr(torch, op)(x)]
+    if op == 'silu': return [F.silu(x)]
+    if op == 'softplus': return [torch.log1p(torch.exp(-x.abs())) + torch.clamp(x, min=0)]
+    if op == 'gelu': return [F.gelu(x, approximate='tanh' if a['approximate'] else 'none')]
+    A, B = I.get('a'), I.get('b')
+    if op == 'floor_divide' and A.is_floating_point() and B.is_floating_point(): return [torch.floor(A / B)]
+    if op in ('add', 'sub', 'mul', 'maximum', 'minimum', 'less', 'equal', 'remainder', 'bitwise_and', 'bitwise_or', 'bitwise_xor', 'bitwise_left_shift', 'bitwise_right_shift', 'floor_divide'):
+        A2, B2 = (A, B)
+        if A.dtype != B.dtype and not (A.is_floating_point() and B.is_floating_point()):
+            ct = torch.promote_types(A.dtype, B.dtype); A2, B2 = A.to(ct), B.to(ct)
+        f = {'add': torch.add, 'sub': torch.sub, 'mul': torch.mul, 'maximum': torch.maximum, 'minimum': torch.minimum, 'less': torch.lt, 'equal': torch.eq,
+             'remainder': torch.remainder, 'bitwise_and': torch.bitwise_and, 'bitwise_or': torch.bitwise_or, 'bitwise_xor': torch.bitwise_xor,
+             'bitwise_left_shift': torch.bitwise_left_shift, 'bitwise_right_shift': torch.bitwise_right_shift, 'floor_divide': torch.floor_divide}[op]
+        return [f(A2, B2)]
+    if op == 'div': return [A.double() / B.double()]
+    if op == 'floor_divide' and A.is_floating_point() and B.is_floating_point(): return [torch.floor(A / B)]
+    if op == 'pow': return [torch.pow(A, B)]
+    if op == 'where': return [torch.where(I['c'], I['a'], I['b'])]
+    if op == 'cast':
+        to = a['to']
+        if to in FLOATS: return [x.double() if x.dtype != torch.bool else x.double()]
+        if to == 'Bool': return [x != 0]
+        if x.is_floating_point(): x = torch.trunc(x)
+        return [x.to(torch.int64).to(TD[to])]
+    if op in ('sum', 'max', 'prod', 'min', 'mean'):
+        ax = a['axis']; kd = a['keepdims']
+        dims = None if ax is None else ([ax] if isinstance(ax, int) else ax)
+        if op == 'sum':
+            if not x.is_floating_point(): x = x.to(torch.int64)
+            return [x.sum() if dims is None and not kd else x.sum(dim=dims if dims is not None else tuple(range(x.dim())), keepdim=kd)]
+        if op == 'mean': return [x.mean() if dims is None and not kd else x.mean(dim=dims if dims is not None else tuple(range(x.dim())), keepdim=kd)]
+        if op == 'prod':
+            if not x.is_floating_point(): x = x.to(torch.int64)
+            y = x
+            for d in sorted([d % max(1, x.dim()) for d in (dims if dims is not None else range(x.dim()))], reverse=True):
+                y = y.prod(dim=d, keepdim=kd)
+            return [y]
+        f = torch.amax if op == 'max' else torch.amin
+        return [f(x) if dims is None and not kd else f(x, dim=dims if dims is not None else tuple(range(x.dim())), keepdim=kd)]
+    if op == 'argmax': return [torch.argmax(x, dim=a['axis'])]
+    if op == 'matmul': return [torch.matmul(A, B) if A.is_floating_point() else torch.matmul(A.to(torch.int64), B.to(torch.int64))]
+    if op == 'reshape': return [x.reshape(a['shape'])]
+    if op == 'permute_dims': return [x.permute(*a['axes'])]
+    if op == 'broadcast_to': return [torch.broadcast_to(x, a['shape'])]
+    if op == 'slice':
+        if any(len(r) > 2 and r[2] is not None and r[2] < 0 for r in a['ranges']): return [neg_slice(x, a['ranges'])]
+        return [x[tuple(sl(r) for r in a['ranges'])]]
+    if op == 'pad':
+        w = a['widths']
+        shape = [s + lo + hi for s, (lo, hi) in zip(x.shape, w)]
+        y = torch.full(shape, a['value'], dtype=x.dtype)
+        y = y.clone()
+        y[tuple(slice(lo, lo + s) for s, (lo, hi) in zip(x.shape, w))] = x
+        return [y]
+    if op == 'flip':
+        ax = a['axes']; ax = list(range(x.dim())) if ax is None else ([ax] if isinstance(ax, int) else ax)
+        return [torch.flip(x, ax)]
+    if op == 'update_slice':
+        y = x.clone(); u = I['u']
+        y[tuple(slice(s, s + n) for s, n in zip(a['start'], u.shape))] = u.to(y.dtype)
+        return [y]
+    if op == 'concat':
+        xs = [I[k] for k in sorted(I, key=lambda k: int(k[1:]))]
+        return [torch.cat(xs, dim=a['axis'])]
+    if op == 'contiguous': return [x.clone()]
+    if op == 'take':
+        ax = a['axis'] % x.dim(); i = neg_idx(I['i'].to(torch.int64), x.shape[ax])
+        y = torch.index_select(x, ax, i.reshape(-1))
+        return [y.reshape(list(x.shape[:ax]) + list(i.shape) + list(x.shape[ax + 1:]))]
+    if op == 'scatter_add':
+        ax = a['axis'] % x.dim(); i = neg_idx(I['i'].to(torch.int64), x.shape[ax])
+        u = I['u'].reshape(list(x.shape[:ax]) + [i.numel()] + list(x.shape[ax + 1:]))
+        return [torch.index_add(x, ax, i.reshape(-1), u)]
+    if op == 'topk':
+        xx = x if x.is_floating_point() else x.to(torch.int64)
+        v, i = torch.sort(xx, dim=a['axis'], descending=a['largest'], stable=True)
+        k = a['k']; ax = a['axis']
+        return [v.narrow(ax, 0, k).to(x.dtype) if not x.is_floating_point() else torch.gather(x, ax, i.narrow(ax, 0, k)), i.narrow(ax, 0, k)]
+    if op == 'set_rows':
+        y = x.clone(); y[I['i']] = I['u']
+        return [y]
+    if op == 'embedding': return [x[I['i']]]
+    if op == 'full':
+        dt = a['dtype']
+        return [torch.full(a['shape'], a['value'], dtype=torch.float64 if dt in FLOATS else TD[dt])]
+    if op == 'arange':
+        dt = a['dtype']
+        n = max(0, math.ceil((a['stop'] - a['start']) / a['step']))
+        r = a['start'] + torch.arange(n, dtype=torch.float64) * a['step']
+        return [r if dt in FLOATS else r.to(TD[dt])]
+    if op == 'softmax': return [torch.softmax(x, dim=a['axis'])]
+    if op == 'log_softmax': return [torch.log_softmax(x, dim=a['axis'])]
+    if op == 'l2_normalize': return [x * torch.rsqrt((x * x).sum(dim=a['axis'], keepdim=True) + 1e-6)]
+    if op == 'rms_norm':
+        y = x * torch.rsqrt((x * x).mean(dim=-1, keepdim=True) + 1e-6)
+        return [y * I['w'] if 'w' in I else y]
+    if op == 'layer_norm': return [F.layer_norm(x, x.shape[-1:], I.get('w'), I.get('b'), 1e-5)]
+    if op == 'cross_entropy':
+        V = x.shape[-1]; t = I['t'].reshape(-1)
+        ig = a['ignore'] if a['ignore'] is not None else -100
+        y = F.cross_entropy(x.reshape(-1, V), t, reduction=a['reduction'], ignore_index=ig)
+        return [y.reshape(I['t'].shape) if a['reduction'] == 'none' else y]
+    if op == 'attention':
+        q, k, v = I['q'], I['k'], I['v']
+        g = q.shape[1] // k.shape[1]
+        k = k.repeat_interleave(g, dim=1); v = v.repeat_interleave(g, dim=1)
+        s = q @ k.transpose(-1, -2) / math.sqrt(q.shape[-1])
+        if a['causal']:
+            T, S = q.shape[-2], k.shape[-2]
+            m = torch.arange(S)[None, :] <= torch.arange(T)[:, None] + S - T
+            s = s.masked_fill(~m, -math.inf)
+        return [torch.softmax(s, dim=-1) @ v]
+    if op == 'rope':
+        p = I['p'].double(); D = x.shape[-1]; rd = a['rd'] or D
+        inv = torch.tensor([1.0 / a['theta'] ** (2 * i / rd) for i in range(rd // 2)]).float().double()
+        ang = p[:, None] * inv[None, :]
+        c, s = torch.cos(ang), torch.sin(ang)
+        xr, xp = x[..., :rd], x[..., rd:]
+        if a['il']:
+            x1, x2 = xr[..., 0::2], xr[..., 1::2]
+            o = torch.stack([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1).reshape(xr.shape)
+        else:
+            x1, x2 = xr[..., :rd // 2], xr[..., rd // 2:]
+            o = torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1)
+        return [torch.cat([o, xp], dim=-1)]
+    if op == 'conv1d': return [F.conv1d(x, I['w'], I.get('b'), a['stride'], a['padding'], a['dilation'])]
+    if op == 'conv2d': return [F.conv2d(x, I['w'], I.get('b'), a['stride'], a['padding'], a['dilation'])]
+    if op == 'repeat_interleave': return [torch.repeat_interleave(x, a['times'], dim=a['axis'])]
+    # the compositions of skein-std
+    if op in ('greater', 'less_equal', 'greater_equal', 'not_equal'):
+        return [{'greater': torch.gt, 'less_equal': torch.le, 'greater_equal': torch.ge, 'not_equal': torch.ne}[op](A, B)]
+    if op in ('logical_and', 'logical_or'): return [(torch.logical_and if op == 'logical_and' else torch.logical_or)(A, B)]
+    if op == 'logical_not': return [torch.logical_not(x)]
+    if op in ('isnan', 'isinf', 'isfinite'): return [getattr(torch, op)(A / B)]
+    if op in ('floor', 'ceil', 'trunc', 'round', 'sign'): return [getattr(torch, op)(x) if x.is_floating_point() else (torch.sign(x) if op == 'sign' else x.clone())]
+    if op == 'clamp': return [torch.clamp(x, a['min'], a['max'])]
+    if op in ('any', 'all'):
+        ax = a['axis']; dims = tuple(range(x.dim())) if ax is None else (ax,) if isinstance(ax, int) else tuple(ax)
+        y = x != 0
+        for d in sorted([d % max(1, x.dim()) for d in dims], reverse=True): y = getattr(y, op)(dim=d, keepdim=a['keepdims'])
+        return [y]
+    if op == 'argmin': return [torch.argmin(x, dim=a['axis'])]
+    if op in ('variance', 'std'):
+        ax = a['axis']; dims = tuple(range(x.dim())) if ax is None else ax
+        return [(torch.var if op == 'variance' else torch.std)(x, dim=dims, correction=a['correction'], keepdim=a['keepdims'])]
+    if op == 'logsumexp':
+        ax = a['axis']; dims = tuple(range(x.dim())) if ax is None else ax
+        return [torch.logsumexp(x, dim=dims, keepdim=a['keepdims'])]
+    if op == 'norm':
+        o = {'inf': math.inf, '-inf': -math.inf}.get(a['ord'], a['ord'])
+        return [torch.linalg.vector_norm(x, ord=o, dim=a['axis'], keepdim=a['keepdims'])]
+    if op in ('cumsum', 'cumprod'):
+        y = getattr(torch, op)(x, dim=a['axis'])
+        return [y if x.is_floating_point() else y.to(x.dtype)]
+    if op in ('cummax', 'cummin'): return [getattr(torch, op)(x, dim=a['axis']).values]
+    if op in ('sort', 'argsort'):
+        v, i = torch.sort(x, dim=a['axis'], descending=a['descending'], stable=True)
+        return [v, i] if op == 'sort' else [i]
+    if op == 'take_along_axis':
+        ax = a['axis'] % x.dim(); i = neg_idx(I['i'].to(torch.int64), x.shape[ax])
+        shape = list(x.shape); shape[ax] = i.shape[ax]
+        return [torch.gather(x, ax, torch.broadcast_to(i, shape))]
+    if op == 'triu': return [torch.triu(x, a['diagonal'])]
+    if op == 'tril': return [torch.tril(x, a['diagonal'])]
+    if op == 'one_hot':
+        y = F.one_hot(I['i'].to(torch.int64), a['n'])
+        return [y.double() if a['dtype'] in FLOATS else y.to(TD[a['dtype']])]
+    if op == 'einsum': return [torch.einsum(a['spec'], *[I[k] for k in sorted(I, key=lambda k: int(k[1:]))])]
+    if op == 'max_pool2d': return [F.max_pool2d(x, a['kernel'], a['stride'], a['padding'])]
+    if op == 'avg_pool2d': return [F.avg_pool2d(x, a['kernel'], a['stride'], a['padding'])]
+    raise KeyError(op)
+
+
+def neg_slice(x, ranges):
+    """numpy slicing with negative steps (torch has none): flip, then slice"""
+    idx = []
+    for d, r in enumerate(ranges):
+        s = sl(r)
+        idx.append(torch.tensor(list(range(x.shape[d]))[s], dtype=torch.int64))
+    y = x
+    for d, i in enumerate(idx):
+        y = torch.index_select(y, d, i)
+    return y
+
+
+def rounded(t, dt):
+    """the exact value rounded once to dtype dt, back in Float64 (NaN kept)"""
+    if dt in FLOATS:
+        return t.double().to(TD[dt]).double() if dt != 'Float64' else t.double()
+    return t.double()
+
+
+def magnitude(op, I, a, k, dts):
+    """S: the result of the operation on |inputs| (sum, mean, matmul, conv: the bound of the summation error), else |result|"""
+    if op in ('sum', 'mean', 'matmul', 'conv1d', 'conv2d', 'scatter_add', 'einsum', 'cumsum', 'avg_pool2d', 'logsumexp'):
+        J = {n: (v.abs() if v.is_floating_point() else v) for n, v in I.items()}
+        with torch.no_grad():
+            return build(op, J, a, dts)[k].double().abs()
+    return None
+
+
+def compare(op, got, want, dt, S, cls):
+    """None if within tolerance, else the description"""
+    if tuple(got.shape) != tuple(want.shape):
+        return 'shape %s, want %s' % (list(got.shape), list(want.shape))
+    if got.numel() == 0:
+        return None
+    gn, wn = torch.isnan(got), torch.isnan(want)
+    if not torch.equal(gn, wn):
+        return 'NaN at %d places, want %d' % (int(gn.sum()), int(wn.sum()))
+    g, w = got[~wn], want[~wn]
+    gi, wi = torch.isinf(g), torch.isinf(w)
+    if not torch.equal(gi, wi) or not torch.equal(g[wi], w[wi]):
+        return 'infinities differ'
+    g, w = g[~wi], w[~wi]
+    if g.numel() == 0:
+        return None
+    d = (g - w).abs()
+    if cls == 'exact' or dt not in FLOATS:
+        if torch.equal(g, w): return None
+        j = int(torch.argmax(d))
+        return 'not exact: %d of %d differ, the most by %.4g (got %.8g, want %.8g)' % (int((d > 0).sum()), d.numel(), float(d[j]), float(g[j]), float(w[j]))
+    e = EPS[dt]; m = float(w.abs().max())
+    if cls == 'elem':
+        # (sin and cos near a zero: a GPU's Float32 sin/cos err by a few ulp of the argument's scale, not of the result)
+        tol = 8 * e * w.abs() + 4 * e * (max(m, 1.0) if op in ('sin', 'cos') else m)
+    elif cls == 'mm':
+        s = S[~wn][~wi] if S is not None else torch.full_like(w, m)
+        tol = (2.0 ** -10 + 64 * e) * (s if S is not None else torch.full_like(w, m) * 8) + 8 * e * w.abs()
+    else:
+        s = S[~wn][~wi] if S is not None else None
+        tol = (64 * e * s + 8 * e * w.abs()) if s is not None else (64 * e * m + 8 * e * w.abs())
+    bad = d > tol
+    if not bad.any(): return None
+    j = int(torch.argmax(d - tol))
+    return '%d of %d out of tolerance, the most by %.4g (got %.8g, want %.8g, tolerance %.3g)' % (int(bad.sum()), d.numel(), float(d[j]), float(g[j]), float(w[j]), float(tol[j]))
+
+
+def check_case(d, case):
+    """per target: {'fwd': status, 'grad': status, 'why': ...}"""
+    op, a = case['op'], case['attrs'] if isinstance(case['attrs'], dict) else {}
+    dts = {n: s['dtype'] for n, s in case['inputs'].items()}
+    I = {n: tens(load(d, s), s['dtype']) for n, s in case['inputs'].items()}
+    for n, t in I.items():
+        if t.is_floating_point(): t.requires_grad_(True)
+    out = {}
+    try:
+        want = build(op, I, a, dts)
+    except Exception as ex:
+        return {t: {'fwd': ('oracle', repr(ex)), 'grad': None} for t in case['targets']}
+    cls = 'exact' if op in EXACT else 'elem' if op in ELEM else 'mm' if op in MM else 'comp'
+    # the gradient: of sum_k sum(rounded(o_k) * cot_k), the float results
+    gw = None
+    if case.get('cotangents'):
+        loss = 0
+        for k, c in (case['cotangents'].items() if isinstance(case['cotangents'], dict) else enumerate(case['cotangents'])):
+            loss = loss + (want[int(k)].double() * tens(load(d, c), 'Float64')).sum()
+        fl = [n for n, t in I.items() if t.is_floating_point()]
+        try:
+            gs = torch.autograd.grad(loss, [I[n] for n in fl], allow_unused=True)
+        except Exception as ex:
+            return {t: {'fwd': ('oracle', repr(ex)), 'grad': None} for t in case['targets']}
+        gw = {n: (g if g is not None else torch.zeros_like(I[n])).detach() for n, g in zip(fl, gs)}
+    for t, r in case['targets'].items():
+        res = {'fwd': None, 'grad': None}
+        for what in ('fwd', 'grad'):
+            rr = r.get(what)
+            if rr is None: continue
+            if rr['status'] in ('error', 'crash'):
+                res[what] = (rr['status'], rr['error']); continue
+            if any(not (b == 'reference' if t == 'reference' else b.startswith('pjrt') if t == 'pjrt' else b.startswith('ggml')) for b in rr['ran_on']) or not rr['ran_on']:
+                res[what] = ('fallback', 'ran on %s' % rr['ran_on']); continue
+            why = []
+            if what == 'fwd':
+                ref = case['targets'].get('reference', {}).get('fwd')
+                for k, o in enumerate(rr['outputs'] if isinstance(rr['outputs'], list) else rr['outputs'].values()):
+                    if ref and ref['status'] == 'ok':
+                        ro = (ref['outputs'] if isinstance(ref['outputs'], list) else list(ref['outputs'].values()))[k]
+                        if ro['dtype'] != o['dtype']: why.append('result %d: dtype %s, the reference %s' % (k, o['dtype'], ro['dtype']))
+                    w = rounded(want[k].detach(), o['dtype'])
+                    S = magnitude(op, {n: v.detach() for n, v in I.items()}, a, k, dts)
+                    got = tens(load(d, o), 'Float64')
+                    if op == 'topk' and k == 1 and tuple(got.shape) == tuple(w.shape):
+                        # (which of equal values comes first is the backend's (op_schema('topk')): the indices must hold the k values, each once)
+                        gi = got.to(torch.int64)
+                        ok = bool(((gi >= 0) & (gi < I['x'].shape[a['axis']])).all())
+                        if ok:
+                            ok = torch.equal(torch.gather(I['x'].detach().double(), a['axis'], gi), want[0].detach().double()) and \
+                                bool((torch.sort(gi, dim=a['axis'])[0].diff(dim=a['axis']) > 0).all())
+                        if not ok: why.append('result 1: indices that do not hold the k values once each')
+                        continue
+                    m = compare(op, got, w, o['dtype'], S, cls)
+                    if m: why.append('result %d: %s' % (k, m))
+            else:
+                # (a gradient through a lower precision is rounded there, in torch too: the case's lowest precision sets the tolerance)
+                fo = (case['targets'].get(t, {}).get('fwd') or {}).get('outputs') or []
+                fo = fo.values() if isinstance(fo, dict) else fo
+                low = max([EPS.get(x, 0) for x in dts.values()] + [EPS.get(x['dtype'], 0) for x in fo])
+                lowdt = {v: k for k, v in EPS.items()}.get(low, 'Float64')
+                for n, o in rr['outputs'].items():
+                    gdt = o['dtype'] if EPS.get(o['dtype'], 0) >= low else lowdt
+                    m = compare(op, tens(load(d, o), 'Float64'), rounded(gw[n], o['dtype'] if o['dtype'] in FLOATS else 'Float64'), gdt, None, 'mm' if cls == 'mm' else 'comp')
+                    if m: why.append('d/d%s: %s' % (n, m))
+            res[what] = ('mismatch', '; '.join(why)) if why else ('ok', None)
+        out[t] = res
+    return out
+
+
+def known(op, t, msg):
+    for kop, kt, kmsg, reason in KNOWN_ERRORS:
+        if re.fullmatch(kop, op) and re.search(kt, t) and re.search(kmsg, msg or ''):
+            return reason
+    return None
+
+
+def main():
+    args = sys.argv[1:]
+    doc = args[args.index('--doc') + 1] if '--doc' in args else None
+    jout = args[args.index('--json') + 1] if '--json' in args else None
+    dirs = [x for i, x in enumerate(args) if not x.startswith('--') and (i == 0 or args[i - 1] not in ('--doc', '--json'))]
+    cases = {}   # id -> (label, op, {target: result})
+    targets = []
+    for root in dirs:
+        idx = json.load(open(os.path.join(root, 'index.json')))
+        targets += [t for t in idx['targets'] if t not in targets]
+        for cid in idx['cases']:
+            d = os.path.join(root, cid)
+            case = json.load(open(os.path.join(d, 'case.json')))
+            for key in ('targets', 'inputs', 'attrs'):   # (PHP writes an empty array as [])
+                if not isinstance(case.get(key), dict): case[key] = {}
+            e = cases.setdefault(cid, {'label': case['label'], 'op': case['op'], 'res': {}, 'build': case.get('build_error'), 'gbuild': case.get('grad_build_error')})
+            if case.get('build_error'): continue
+            e['res'].update(check_case(d, case))
+    bad = 0
+    matrix = {}   # op -> target -> what -> counter
+    lines = []
+    for cid in sorted(cases):
+        c = cases[cid]
+        if c['build']:
+            r = known(c['op'], '', c['build'])
+            lines.append(('error' if r else 'BUILD', c['label'], '', c['build'] + (' [deliberate: %s]' % r if r else '')))
+            if not r: bad += 1
+            for t in targets:
+                matrix.setdefault(c['op'], {}).setdefault(t, {}).setdefault('fwd', {}).setdefault('error' if r else 'build', 0)
+                matrix[c['op']][t]['fwd']['error' if r else 'build'] += 1
+            continue
+        for t in targets:
+            r = c['res'].get(t, {})
+            for what in ('fwd', 'grad'):
+                st = r.get(what)
+                if st is None:
+                    if what == 'grad' and c['gbuild']:
+                        st = ('error', c['gbuild'])
+                    else:
+                        continue
+                kind, why = st
+                if kind == 'error':
+                    reason = known(c['op'], t, why)
+                    if not reason:
+                        kind = 'unlisted error'
+                cnt = matrix.setdefault(c['op'], {}).setdefault(t, {}).setdefault(what, {})
+                cnt[kind] = cnt.get(kind, 0) + 1
+                if kind != 'ok' and kind != 'error':
+                    bad += 1
+                    lines.append((kind, c['label'], '%s %s' % (t, what), why))
+    for kind, label, where, why in lines:
+        print('%-15s %-70s %-22s %s' % (kind, label[:70], where, (why or '')[:300]))
+    print('%d cases, %d targets, %d problems' % (len(cases), len(targets), bad))
+    if jout:
+        json.dump({'targets': targets, 'matrix': matrix, 'problems': lines}, open(jout, 'w'), indent=1)
+    if doc:
+        write_doc(doc, targets, matrix, cases)
+    sys.exit(1 if bad else 0)
+
+
+def cell(cnt):
+    if not cnt: return '·'
+    ok = cnt.get('ok', 0); n = sum(cnt.values())
+    if ok == n: return 'ok %d' % n
+    parts = ['%d/%d ok' % (ok, n)] + ['%d %s' % (v, k) for k, v in sorted(cnt.items()) if k != 'ok']
+    return ', '.join(parts)
+
+
+def write_doc(path, targets, matrix, cases):
+    out = ['# Operation coverage', '',
+           'Generated by `tools/diffops/run.sh` (tools/diffops/run.php runs the cases, tools/diffops/oracle.py checks them against torch in Float64);',
+           'do not edit by hand. Per operation and target: the cases forward and of the gradient, and how many are within the operation\'s',
+           'contract (`ok`); `error` is a deliberate refusal with a clear error (listed below), anything else is a defect. The cases cover',
+           'Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axes, broadcasting and strided (non-contiguous) inputs.', '']
+    out.append('| operation | ' + ' | '.join('%s fwd | %s grad' % (t, t) for t in targets) + ' |')
+    out.append('|---|' + '---|---|' * len(targets))
+    for op in sorted(matrix):
+        row = [op]
+        for t in targets:
+            row += [cell(matrix[op].get(t, {}).get('fwd')), cell(matrix[op].get(t, {}).get('grad'))]
+        out.append('| ' + ' | '.join(row) + ' |')
+    out += ['', '## Deliberate refusals', '']
+    out += ['- `%s` on %s: %s' % (op, t or 'every target', reason) for op, t, msg, reason in KNOWN_ERRORS] or ['(none)']
+    out += ['', '## Not covered', '',
+            '- The order of equal values in `topk` (and `sort`) indices on the ggml GPUs is unspecified (the reference and pjrt keep the lower index first);',
+            '  the cases with ties check that the indices point at the right values, and their gradients are not compared.',
+            '- Not provided: linear algebra (det, inv, solve, cholesky, qr, svd, eigh) and FFTs; `einsum` without diagonals or `...`',
+            '  (skein-std docs/feature-ledger.md, rows 91 and 92).']
+    open(path, 'w').write('\n'.join(out) + '\n')
+
+
+if __name__ == '__main__':
+    main()

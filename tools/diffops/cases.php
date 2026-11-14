@@ -1,0 +1,265 @@
+<?php
+/* The cases of the differential op tests: diffops_build() makes an operation's results from Inputs (oracle.py computes the same in torch, by the
+ * same key), diffops_cases() lists the cases (dtypes, shapes from rank 0 to 6, size-0 and size-1 axes, broadcasting, strided inputs). */
+use Buffers\DType;
+use function Skein\{reshape, permute_dims, broadcast_to, slice, pad, flip, update_slice, concat, cast, take, scatter_add, topk, where, matmul};
+
+const DIFFOPS_UNARY = ['neg', 'exp', 'log', 'sqrt', 'sin', 'cos', 'tanh', 'erf', 'sigmoid', 'reciprocal'];
+const DIFFOPS_BINARY = ['add', 'sub', 'mul', 'div', 'pow', 'maximum', 'less', 'equal', 'floor_divide', 'remainder'];
+const DIFFOPS_BITWISE = ['bitwise_and', 'bitwise_or', 'bitwise_xor', 'bitwise_left_shift', 'bitwise_right_shift'];
+const DIFFOPS_STD = ['abs', 'rsqrt', 'log1p', 'minimum', 'min', 'mean', 'argmax', 'log_softmax', 'l2_normalize'];
+
+function diffops_build(string $op, array $I, array $a): array
+{
+    if (in_array($op, DIFFOPS_UNARY, true) || in_array($op, ['silu', 'softplus'], true)) return [("Skein\\$op")($I['x'])];
+    if (in_array($op, DIFFOPS_BINARY, true) || in_array($op, DIFFOPS_BITWISE, true)) return [("Skein\\$op")($I['a'], $I['b'])];
+    return match ($op) {
+        'abs', 'rsqrt', 'log1p' => [("Skein\\$op")($I['x'])],
+        'minimum' => [Skein\minimum($I['a'], $I['b'])],
+        'gelu' => [Skein\gelu($I['x'], $a['approximate'])],
+        'where' => [where($I['c'], $I['a'], $I['b'])],
+        'cast' => [cast($I['x'], constant(DType::class . '::' . $a['to']))],
+        'sum', 'max', 'prod' => [("Skein\\$op")($I['x'], $a['axis'], $a['keepdims'])],
+        'min', 'mean' => [("Skein\\$op")($I['x'], $a['axis'], $a['keepdims'])],
+        'argmax' => [Skein\argmax($I['x'], $a['axis'])],
+        'matmul' => [matmul($I['a'], $I['b'])],
+        'reshape' => [reshape($I['x'], $a['shape'])],
+        'permute_dims' => [permute_dims($I['x'], $a['axes'])],
+        'broadcast_to' => [broadcast_to($I['x'], $a['shape'])],
+        'slice' => [slice($I['x'], $a['ranges'])],
+        'pad' => [pad($I['x'], $a['widths'], $a['value'])],
+        'flip' => [flip($I['x'], $a['axes'])],
+        'update_slice' => [update_slice($I['x'], $I['u'], $a['start'])],
+        'concat' => [concat(array_values(array_filter($I, fn($k) => $k[0] === 'x', ARRAY_FILTER_USE_KEY)), $a['axis'])],
+        'contiguous' => [Skein\contiguous($I['x'])],
+        'take' => [take($I['x'], $I['i'], $a['axis'])],
+        'scatter_add' => [scatter_add($I['x'], $I['i'], $I['u'], $a['axis'])],
+        'topk' => topk($I['x'], $a['k'], $a['axis'], $a['largest']),
+        'set_rows' => [Skein\set_rows($I['x'], $I['i'], $I['u'])],
+        'full' => [Skein\full($a['shape'], $a['value'], constant(DType::class . '::' . $a['dtype']))],
+        'arange' => [Skein\arange($a['start'], $a['stop'], $a['step'], constant(DType::class . '::' . $a['dtype']))],
+        'softmax' => [Skein\softmax($I['x'], $a['axis'])],
+        'log_softmax' => [Skein\log_softmax($I['x'], $a['axis'])],
+        'l2_normalize' => [Skein\l2_normalize($I['x'], $a['axis'])],
+        'rms_norm' => [Skein\rms_norm($I['x'], $I['w'] ?? null, 1e-6)],
+        'layer_norm' => [Skein\layer_norm($I['x'], $I['w'] ?? null, $I['b'] ?? null, 1e-5)],
+        'cross_entropy' => [Skein\cross_entropy($I['x'], $I['t'], $a['reduction'], $a['ignore'])],
+        'attention' => [Skein\attention($I['q'], $I['k'], $I['v'], null, null, $a['causal'])],
+        'rope' => [Skein\rope($I['x'], $I['p'], $a['theta'], $a['rd'], $a['il'])],
+        'conv1d' => [Skein\nn\conv1d($I['x'], $I['w'], $I['b'] ?? null, $a['stride'], $a['padding'], $a['dilation'])],
+        'conv2d' => [Skein\nn\conv2d($I['x'], $I['w'], $I['b'] ?? null, $a['stride'], $a['padding'], $a['dilation'])],
+        'embedding' => [Skein\nn\embedding($I['i'], $I['x'])],
+        'repeat_interleave' => [Skein\repeat_interleave($I['x'], $a['times'], $a['axis'])],
+        'greater', 'less_equal', 'greater_equal', 'not_equal', 'logical_and', 'logical_or' => [("Skein\\$op")($I['a'], $I['b'])],
+        'logical_not', 'floor', 'ceil', 'trunc', 'round', 'sign' => [("Skein\\$op")($I['x'])],
+        'isnan', 'isinf', 'isfinite' => [("Skein\\$op")(Skein\div($I['a'], $I['b']))],   /* (0/0, 1/0: NaN and infinities) */
+        'clamp' => [Skein\clamp($I['x'], $a['min'], $a['max'])],
+        'any', 'all', 'logsumexp' => [("Skein\\$op")($I['x'], $a['axis'], $a['keepdims'])],
+        'argmin' => [Skein\argmin($I['x'], $a['axis'])],
+        'variance', 'std' => [("Skein\\$op")($I['x'], $a['axis'], $a['keepdims'], $a['correction'])],
+        'norm' => [Skein\norm($I['x'], match ($a['ord']) { 'inf' => INF, '-inf' => -INF, default => $a['ord'] }, $a['axis'], $a['keepdims'])],
+        'cumsum', 'cumprod', 'cummax', 'cummin' => [("Skein\\$op")($I['x'], $a['axis'])],
+        'sort' => Skein\sort($I['x'], $a['axis'], $a['descending']),
+        'argsort' => [Skein\argsort($I['x'], $a['axis'], $a['descending'])],
+        'take_along_axis' => [Skein\take_along_axis($I['x'], $I['i'], $a['axis'])],
+        'triu', 'tril' => [("Skein\\$op")($I['x'], $a['diagonal'])],
+        'one_hot' => [Skein\one_hot($I['i'], $a['n'], constant(DType::class . '::' . $a['dtype']))],
+        'einsum' => [Skein\einsum($a['spec'], ...array_values(array_filter($I, fn($k) => $k[0] === 'x', ARRAY_FILTER_USE_KEY)))],
+        'max_pool2d', 'avg_pool2d' => [("Skein\\nn\\$op")($I['x'], $a['kernel'], $a['stride'], $a['padding'])],
+        default => throw new LogicException("no case builder for $op"),
+    };
+}
+
+function diffops_cases(): array
+{
+    $c = [];
+    $add = function (string $op, array $inputs, array $attrs = [], ?string $label = null, bool $grad = true) use (&$c) {
+        $c[] = ['op' => $op, 'inputs' => $inputs, 'attrs' => $attrs, 'grad' => $grad,
+            'label' => $label ?? $op . ' ' . implode(' ', array_map(fn($k, $s) => "$k:" . $s['dtype'] . '[' . implode(',', $s['shape']) . ']' . (($s['layout'] ?? 'c') !== 'c' ? '/' . $s['layout'] : ''), array_keys($inputs), $inputs))
+                . ($attrs ? ' ' . json_encode($attrs) : '')];
+    };
+    $in = fn(string $dt, array $shape, string $kind = 'n', string $layout = 'c') => ['dtype' => $dt, 'shape' => $shape, 'kind' => $kind, 'layout' => $layout];
+    $shapes = [[], [1], [7], [0, 3], [3, 1, 5], [2, 3, 1, 2, 3, 2]];
+    $kinds = ['log' => 'pos', 'sqrt' => 'pos', 'reciprocal' => 'nz', 'rsqrt' => 'pos', 'log1p' => 'pos'];
+
+    /* elementwise unary */
+    foreach ([...DIFFOPS_UNARY, 'abs', 'rsqrt', 'log1p', 'silu', 'softplus', 'gelu', 'gelu_tanh'] as $op) {
+        $k = $kinds[$op] ?? 'n';
+        $o = $op === 'gelu_tanh' ? 'gelu' : $op;
+        $at = $o === 'gelu' ? ['approximate' => $op === 'gelu_tanh'] : [];
+        foreach ($shapes as $s) $add($o, ['x' => $in('Float32', $s, $k)], $at);
+        $add($o, ['x' => $in('Float32', [4, 6], $k, 't')], $at);
+        $add($o, ['x' => $in('Float32', [3, 5], $k, 's')], $at);
+        foreach (['Float16', 'BFloat16'] as $dt) $add($o, ['x' => $in($dt, [5, 7], $k)], $at);
+    }
+    foreach (['neg', 'abs'] as $op) foreach (['Int32', 'Int64', 'Int8'] as $dt) $add($op, ['x' => $in($dt, [3, 4], 'int')]);
+
+    /* elementwise binary, broadcasting */
+    $pairs = [[[3, 4], [3, 4]], [[3, 1], [1, 4]], [[2, 1, 3], [3]], [[], [2, 3]], [[0, 3], [1, 3]], [[2, 3, 1, 4, 1, 2], [1, 3, 5, 1, 2, 1]]];
+    foreach ([...DIFFOPS_BINARY, 'minimum'] as $op) {
+        $ka = $op === 'pow' ? 'pos' : ($op === 'equal' ? 'small' : 'n');
+        $kb = in_array($op, ['div', 'floor_divide', 'remainder'], true) ? 'nz' : ($op === 'equal' ? 'small' : 'n');
+        foreach ($pairs as [$sa, $sb]) $add($op, ['a' => $in('Float32', $sa, $ka), 'b' => $in('Float32', $sb, $kb)]);
+        $add($op, ['a' => $in('Float32', [4, 5], $ka, 't'), 'b' => $in('Float32', [4, 5], $kb, 's')]);
+        foreach (['Float16', 'BFloat16'] as $dt) $add($op, ['a' => $in($dt, [3, 5], $ka), 'b' => $in($dt, [1, 5], $kb)]);
+        $add($op, ['a' => $in('Float32', [2, 3], $ka), 'b' => $in('Float16', [3], $kb)], [], null);   /* (promotion) */
+        if ($op !== 'pow' && $op !== 'div') foreach (['Int32', 'Int64'] as $dt) $add($op, ['a' => $in($dt, [3, 4], 'int'), 'b' => $in($dt, [1, 4], in_array($op, ['floor_divide', 'remainder'], true) ? 'nzint' : 'int')]);
+    }
+    $add('div', ['a' => $in('Int32', [3, 4], 'int'), 'b' => $in('Int32', [3, 4], 'nzint')], [], null);
+    foreach (DIFFOPS_BITWISE as $op) foreach (['Int32', 'Int64', 'UInt8'] as $dt)
+        $add($op, ['a' => $in($dt, [3, 4], $dt === 'UInt8' ? 'uint' : 'int'), 'b' => $in($dt, [1, 4], str_contains($op, 'shift') ? 'shift' : ($dt === 'UInt8' ? 'uint' : 'int'))]);
+    foreach (['bitwise_and', 'bitwise_or', 'bitwise_xor'] as $op) $add($op, ['a' => $in('Bool', [3, 4], 'bool'), 'b' => $in('Bool', [3, 4], 'bool')]);
+    foreach ([[[3, 4], [3, 4], [3, 4]], [[3, 1], [1, 4], [3, 4]], [[], [2, 3], [1]], [[0, 2], [0, 2], [1, 2]]] as [$sc, $sa, $sb])
+        $add('where', ['c' => $in('Bool', $sc, 'bool'), 'a' => $in('Float32', $sa), 'b' => $in('Float32', $sb)]);
+    $add('where', ['c' => $in('Bool', [3, 4], 'bool'), 'a' => $in('Int32', [3, 4], 'int'), 'b' => $in('Int32', [3, 4], 'int')]);
+
+    /* casts */
+    foreach ([['Float32', 'Float16'], ['Float32', 'BFloat16'], ['Float16', 'Float32'], ['BFloat16', 'Float32'], ['Float32', 'Int32'], ['Float32', 'Int64'],
+        ['Int64', 'Float32'], ['Int32', 'Float16'], ['Bool', 'Float32'], ['Float32', 'Bool'], ['Int64', 'Int32'], ['Int32', 'Int8'], ['Int32', 'UInt8'], ['Float32', 'Float64']] as [$f, $t]) {
+        $k = $f === 'Bool' ? 'bool' : (str_starts_with($f, 'Int') ? 'int' : 'n');
+        $add('cast', ['x' => $in($f, [3, 5], $k === 'n' && $t === 'Bool' ? 'small' : $k)], ['to' => $t]);
+    }
+    $add('cast', ['x' => $in('Float32', [4, 3], 'n', 't')], ['to' => 'Float16']);
+
+    /* reductions */
+    foreach (['sum', 'max', 'prod', 'min', 'mean'] as $op) {
+        $k = $op === 'max' || $op === 'min' ? 'distinct' : 'n';
+        foreach ([[[3, 4, 5], null, false], [[3, 4, 5], 1, false], [[3, 4, 5], -1, true], [[3, 4, 5], [0, 2], false], [[2, 1, 3, 1, 2, 2], [1, 3, 5], true], [[7], 0, false], [[], null, false]] as [$s, $ax, $kd])
+            $add($op, ['x' => $in('Float32', $s, $k)], ['axis' => $ax, 'keepdims' => $kd]);
+        $add($op, ['x' => $in('Float32', [5, 6], $k, 't')], ['axis' => 0, 'keepdims' => false]);
+        $add($op, ['x' => $in('Float16', [4, 9], $k)], ['axis' => 1, 'keepdims' => false]);
+        if ($op !== 'max' && $op !== 'min') $add($op, ['x' => $in('Float32', [0, 3])], ['axis' => 0, 'keepdims' => false]);
+        if ($op === 'sum' || $op === 'max' || $op === 'prod') $add($op, ['x' => $in('Int32', [3, 4], 'int')], ['axis' => 1, 'keepdims' => false]);
+    }
+    foreach ([[[4, 7], -1], [[3, 4, 5], 1], [[6], 0]] as [$s, $ax]) $add('argmax', ['x' => $in('Float32', $s, 'distinct')], ['axis' => $ax]);
+
+    /* products */
+    foreach ([[[3, 4], [4, 5]], [[2, 3, 4], [4, 5]], [[2, 1, 3, 4], [3, 4, 2]], [[4], [4, 5]], [[3, 4], [4]], [[1, 1], [1, 1]], [[3, 0], [0, 2]], [[17, 33], [33, 9]]] as [$sa, $sb])
+        $add('matmul', ['a' => $in('Float32', $sa), 'b' => $in('Float32', $sb)]);
+    $add('matmul', ['a' => $in('Float32', [5, 4], 'n', 't'), 'b' => $in('Float32', [4, 3], 'n', 's')]);
+    foreach (['Float16', 'BFloat16'] as $dt) $add('matmul', ['a' => $in($dt, [3, 16]), 'b' => $in($dt, [16, 5])]);
+    $add('matmul', ['a' => $in('Int32', [3, 4], 'int'), 'b' => $in('Int32', [4, 2], 'int')]);
+
+    /* movement */
+    foreach ([[[2, 3, 4], [6, 4]], [[2, 3, 4], [4, -1]], [[], [1, 1]], [[6], [1, 2, 1, 3, 1, 1]], [[0, 4], [2, 0]]] as [$s, $to]) $add('reshape', ['x' => $in('Float32', $s)], ['shape' => $to]);
+    $add('reshape', ['x' => $in('Float32', [3, 4], 'n', 't')], ['shape' => [12]]);
+    foreach ([[[2, 3, 4], [2, 0, 1]], [[2, 3, 4, 5, 1, 2], [5, 3, 1, 0, 4, 2]], [[3], [0]], [[0, 2], [1, 0]]] as [$s, $ax]) $add('permute_dims', ['x' => $in('Float32', $s)], ['axes' => $ax]);
+    foreach ([[[3, 1], [3, 4]], [[], [2, 3]], [[1, 4], [2, 3, 4]], [[2, 1, 3], [2, 0, 3]]] as [$s, $to]) $add('broadcast_to', ['x' => $in('Float32', $s)], ['shape' => $to]);
+    foreach ([[[5, 6], [[1, 4], [0, 6, 2]]], [[5, 6], [[4, 0, -1], [-2, null]]], [[7], [[null, null, -3]]], [[3, 4], [[2, 2], [0, 4]]], [[2, 3, 4, 5], [[1, 2], [0, 3, 2], [3, 0, -2], [null, null]]]] as [$s, $r])
+        $add('slice', ['x' => $in('Float32', $s)], ['ranges' => $r]);
+    foreach ([[[3, 4], [[1, 2], [0, 3]], 0.5], [[2, 3, 4], [[0, 0], [2, 1], [1, 1]], 0], [[5], [[-1, 2]], 0], [[0, 2], [[1, 1], [0, 0]], 2]] as [$s, $w, $v]) $add('pad', ['x' => $in('Float32', $s)], ['widths' => $w, 'value' => $v]);
+    $add('pad', ['x' => $in('Int32', [2, 3], 'int')], ['widths' => [[1, 0], [0, 2]], 'value' => 7]);
+    foreach ([[[3, 4], null], [[3, 4, 5], [0, 2]], [[6], 0], [[2, 3, 2, 3, 2, 3], [1, 5]]] as [$s, $ax]) $add('flip', ['x' => $in('Float32', $s)], ['axes' => $ax]);
+    foreach ([[[5, 6], [2, 3], [1, 2]], [[4], [0], [0]], [[3, 4, 5], [1, 4, 2], [2, 0, 3]], [[3, 4], [0, 4], [1, 0]]] as [$s, $us, $st]) $add('update_slice', ['x' => $in('Float32', $s), 'u' => $in('Float32', $us)], ['start' => $st]);
+    foreach ([[[[2, 3], [4, 3]], 0], [[[2, 3], [2, 1], [2, 4]], 1], [[[2, 0], [2, 3]], -1], [[[3]], 0], [[[1, 2, 1, 2, 1, 2], [1, 2, 1, 2, 1, 1]], 5]] as [$ss, $ax]) {
+        $ins = []; foreach ($ss as $j => $s) $ins["x$j"] = $in('Float32', $s);
+        $add('concat', $ins, ['axis' => $ax]);
+    }
+    $add('concat', ['x0' => $in('Float32', [2, 3]), 'x1' => $in('Float16', [1, 3])], ['axis' => 0]);
+    $add('contiguous', ['x' => $in('Float32', [4, 5], 'n', 't')]);
+    $add('contiguous', ['x' => $in('Float32', [3, 5], 'n', 's')]);
+
+    /* indexing */
+    foreach ([[[6, 4], [5], 0, 'idx:6'], [[6, 4], [2, 3], 0, 'idx:6'], [[3, 7], [4], 1, 'idx:7'], [[3, 4, 5], [6], -1, 'idx:5'], [[5], [], 0, 'idx:5'], [[4, 3], [0], 0, 'idx:4']] as [$s, $is, $ax, $k])
+        $add('take', ['x' => $in('Float32', $s), 'i' => $in('Int64', $is, $k)], ['axis' => $ax]);
+    $add('take', ['x' => $in('Float32', [6, 4]), 'i' => $in('Int32', [5], 'idx:6')], ['axis' => 0]);
+    $add('take', ['x' => $in('Float16', [6, 4]), 'i' => $in('Int64', [5], 'idx+:6')], ['axis' => 0]);
+    $add('take', ['x' => $in('Int32', [6, 4], 'int'), 'i' => $in('Int64', [5], 'idx+:6')], ['axis' => 0]);
+    foreach ([[[5, 3], [7], 0, 'idx:5'], [[4, 6], [3], 1, 'idx+:6'], [[3, 4, 2], [2, 2], 1, 'idx+:4']] as [$s, $is, $ax, $k]) {
+        $us = $s; array_splice($us, $ax < 0 ? count($s) + $ax : $ax, 1, $is);
+        $add('scatter_add', ['x' => $in('Float32', $s), 'i' => $in('Int64', $is, $k), 'u' => $in('Float32', $us)], ['axis' => $ax]);
+    }
+    foreach ([[[4, 9], 3, -1, true], [[4, 9], 9, -1, false], [[6, 3], 2, 0, true], [[17], 5, 0, true], [[2, 3, 33], 4, -1, false]] as [$s, $k, $ax, $lg])
+        $add('topk', ['x' => $in('Float32', $s, 'distinct')], ['k' => $k, 'axis' => $ax, 'largest' => $lg]);
+    $add('topk', ['x' => $in('Int32', [3, 8], 'int')], ['k' => 3, 'axis' => -1, 'largest' => true]);
+    $add('topk', ['x' => $in('Float32', [3, 8], 'small')], ['k' => 4, 'axis' => -1, 'largest' => true], 'topk ties', false);   /* (equal values: the gradient goes where the backend's indices say) */
+    $add('set_rows', ['x' => $in('Float32', [6, 4]), 'i' => ['dtype' => 'Int64', 'shape' => [2], 'values' => [4, 1]], 'u' => $in('Float32', [2, 4])], [], null);
+    $add('embedding', ['x' => $in('Float32', [10, 4]), 'i' => $in('Int64', [2, 3], 'idx+:10')]);
+
+    /* creation */
+    foreach ([[[2, 3], 1.5, 'Float32'], [[], 7, 'Int64'], [[0, 4], 1, 'Float32'], [[2, 2], true, 'Bool']] as [$s, $v, $dt]) $add('full', [], ['shape' => $s, 'value' => $v, 'dtype' => $dt]);
+    foreach ([[0, 7, 1, 'Int64'], [2, 11, 3, 'Int32'], [0.5, 3.0, 0.25, 'Float32'], [5, 0, -2, 'Int64'], [3, 3, 1, 'Float32']] as [$a0, $a1, $st, $dt]) $add('arange', [], ['start' => $a0, 'stop' => $a1, 'step' => $st, 'dtype' => $dt]);
+
+    /* named operations and nn */
+    foreach ([[[4, 9], -1], [[3, 4, 5], 1], [[1], 0], [[2, 3, 1, 2, 3, 7], -1]] as [$s, $ax]) { $add('softmax', ['x' => $in('Float32', $s)], ['axis' => $ax]); $add('log_softmax', ['x' => $in('Float32', $s)], ['axis' => $ax]); }
+    foreach (['Float16', 'BFloat16'] as $dt) $add('softmax', ['x' => $in($dt, [3, 17])], ['axis' => -1]);
+    $add('l2_normalize', ['x' => $in('Float32', [3, 8])], ['axis' => -1]);
+    foreach ([[[3, 16], true], [[2, 3, 7], true], [[4, 32], false]] as [$s, $w]) {
+        $add('rms_norm', ['x' => $in('Float32', $s)] + ($w ? ['w' => $in('Float32', [end($s)])] : []));
+        $add('layer_norm', ['x' => $in('Float32', $s)] + ($w ? ['w' => $in('Float32', [end($s)]), 'b' => $in('Float32', [end($s)])] : []));
+    }
+    $add('rms_norm', ['x' => $in('Float16', [3, 16]), 'w' => $in('Float32', [16])]);
+    foreach ([['mean', null], ['sum', null], ['none', null], ['mean', 2]] as [$red, $ig])
+        $add('cross_entropy', ['x' => $in('Float32', [5, 7]), 't' => $in('Int64', [5], 'idx+:7')], ['reduction' => $red, 'ignore' => $ig]);
+    $add('cross_entropy', ['x' => $in('Float32', [2, 3, 11]), 't' => $in('Int64', [2, 3], 'idx+:11')], ['reduction' => 'mean', 'ignore' => null]);
+    foreach ([[[1, 2, 4, 8], [1, 2, 6, 8], false], [[2, 4, 5, 16], [2, 2, 5, 16], true], [[1, 1, 1, 8], [1, 1, 3, 8], false]] as [$sq, $sk, $causal]) {
+        $sv = $sk;
+        $add('attention', ['q' => $in('Float32', $sq), 'k' => $in('Float32', $sk), 'v' => $in('Float32', $sv)], ['causal' => $causal]);
+    }
+    $add('attention', ['q' => $in('Float16', [1, 2, 4, 16]), 'k' => $in('Float16', [1, 2, 4, 16]), 'v' => $in('Float16', [1, 2, 4, 16])], ['causal' => true]);
+    foreach ([[0, false], [0, true], [8, false]] as [$rd, $il])
+        $add('rope', ['x' => $in('Float32', [1, 2, 5, 16]), 'p' => $in('Int64', [5], 'idx+:100')], ['theta' => 10000.0, 'rd' => $rd, 'il' => $il]);
+    foreach ([[[2, 3, 10], [4, 3, 3], 1, 0, 1, true], [[1, 2, 9], [3, 2, 2], 2, 1, 1, false], [[1, 2, 9], [2, 2, 3], 1, 2, 2, true]] as [$sx, $sw, $st, $p, $d, $b])
+        $add('conv1d', ['x' => $in('Float32', $sx), 'w' => $in('Float32', $sw)] + ($b ? ['b' => $in('Float32', [$sw[0]])] : []), ['stride' => $st, 'padding' => $p, 'dilation' => $d]);
+    foreach ([[[1, 2, 6, 7], [3, 2, 3, 3], 1, 1, 1, true], [[2, 1, 5, 5], [2, 1, 2, 2], 2, 0, 1, false], [[1, 2, 7, 6], [2, 2, 3, 2], [1, 2], [1, 0], [2, 1], true]] as [$sx, $sw, $st, $p, $d, $b])
+        $add('conv2d', ['x' => $in('Float32', $sx), 'w' => $in('Float32', $sw)] + ($b ? ['b' => $in('Float32', [$sw[0]])] : []), ['stride' => $st, 'padding' => $p, 'dilation' => $d]);
+    foreach ([[[3, 4], 2, 0], [[2, 3, 2], 3, 1], [[5], 2, -1]] as [$s, $t, $ax]) $add('repeat_interleave', ['x' => $in('Float32', $s)], ['times' => $t, 'axis' => $ax]);
+
+    /* compositions of skein-std (round 38: the gaps against torch and jax) */
+    foreach (['greater', 'less_equal', 'greater_equal', 'not_equal'] as $op) {
+        foreach ([[[3, 4], [3, 4]], [[3, 1], [1, 4]], [[0, 3], [1, 3]]] as [$sa, $sb]) $add($op, ['a' => $in('Float32', $sa, 'small'), 'b' => $in('Float32', $sb, 'small')]);
+        $add($op, ['a' => $in('Int32', [3, 4], 'int'), 'b' => $in('Int32', [1, 4], 'int')]);
+    }
+    foreach (['logical_and', 'logical_or'] as $op) {
+        $add($op, ['a' => $in('Bool', [3, 4], 'bool'), 'b' => $in('Bool', [3, 1], 'bool')]);
+        $add($op, ['a' => $in('Float32', [3, 4], 'small'), 'b' => $in('Int32', [3, 4], 'int')]);
+    }
+    foreach ([['Bool', 'bool'], ['Float32', 'small'], ['Int32', 'int']] as [$dt, $k]) $add('logical_not', ['x' => $in($dt, [3, 4], $k)]);
+    $nanin = ['a' => ['dtype' => 'Float32', 'shape' => [2, 4], 'values' => [0, 1, -1, 0, 2, 0, -3, 0.5]], 'b' => ['dtype' => 'Float32', 'shape' => [2, 4], 'values' => [0, 0, 0, 1, 0, 3, 2, 0]]];
+    foreach (['isnan', 'isinf', 'isfinite'] as $op) $add($op, $nanin, [], null, false);
+    $halves = ['dtype' => 'Float32', 'shape' => [2, 6], 'values' => [0.5, 1.5, 2.5, -0.5, -1.5, -2.5, 0.49, -0.51, 3.7, -3.7, 0, 1e7 + 0.5]];
+    foreach (['floor', 'ceil', 'trunc', 'round', 'sign'] as $op) {
+        $add($op, ['x' => $halves]);
+        $add($op, ['x' => $in('Float32', [3, 1, 5])]);
+        $add($op, ['x' => $in('Float16', [4, 5], 'n', 't')]);
+        $add($op, ['x' => $in('Int32', [3, 4], 'int')]);
+    }
+    foreach ([[-0.3137, 0.4519], [null, 0.2113], [-0.1171, null]] as [$lo, $hi]) $add('clamp', ['x' => $in('Float32', [3, 5])], ['min' => $lo, 'max' => $hi]);
+    $add('clamp', ['x' => $in('Int32', [3, 4], 'int')], ['min' => -2, 'max' => 3]);
+    foreach (['any', 'all'] as $op) {
+        foreach ([[[3, 4], null, false], [[3, 4], 1, true], [[0, 3], 0, false], [[2, 3, 1, 2, 3, 2], [1, 4], false]] as [$s, $ax, $kd]) $add($op, ['x' => $in('Bool', $s, 'bool')], ['axis' => $ax, 'keepdims' => $kd]);
+        $add($op, ['x' => $in('Float32', [3, 4], 'small')], ['axis' => 0, 'keepdims' => false]);
+    }
+    foreach ([[[4, 7], -1], [[3, 4, 5], 1], [[6], 0]] as [$s, $ax]) $add('argmin', ['x' => $in('Float32', $s, 'distinct')], ['axis' => $ax]);
+    foreach (['variance', 'std'] as $op) {
+        foreach ([[[3, 4, 5], null, false, 0], [[3, 4, 5], 1, true, 1], [[2, 1, 3, 1, 2, 2], [0, 5], false, 0], [[7], 0, false, 1]] as [$s, $ax, $kd, $cr])
+            $add($op, ['x' => $in('Float32', $s)], ['axis' => $ax, 'keepdims' => $kd, 'correction' => $cr]);
+        $add($op, ['x' => $in('Float16', [4, 9])], ['axis' => -1, 'keepdims' => false, 'correction' => 0]);
+    }
+    foreach ([[[3, 4, 5], null, false], [[3, 4, 5], 1, true], [[4, 7], -1, false], [[0, 3], 1, false]] as [$s, $ax, $kd]) $add('logsumexp', ['x' => $in('Float32', $s)], ['axis' => $ax, 'keepdims' => $kd]);
+    $add('logsumexp', ['x' => $in('Float16', [3, 17])], ['axis' => -1, 'keepdims' => false]);
+    foreach ([[2, null, false], [2, -1, true], [1, 0, false], ['inf', -1, false], ['-inf', 1, false], [3, -1, false]] as [$ord, $ax, $kd])
+        $add('norm', ['x' => $in('Float32', [4, 6], 'nz')], ['ord' => $ord, 'axis' => $ax, 'keepdims' => $kd]);   /* (the infinite orders as strings: JSON has no infinity) */
+    foreach (['cumsum', 'cumprod', 'cummax', 'cummin'] as $op) {
+        foreach ([[[7], 0], [[3, 9], 1], [[3, 9], 0], [[2, 3, 1, 2, 3, 5], -1], [[1], 0], [[0, 4], 1], [[2, 17], -1]] as [$s, $ax])
+            $add($op, ['x' => $in('Float32', $s, $op === 'cumprod' ? 'small' : ($op === 'cumsum' ? 'n' : 'distinct'))], ['axis' => $ax]);
+        $add($op, ['x' => $in('Float32', [4, 5], $op === 'cumprod' ? 'small' : 'distinct', 't')], ['axis' => 0]);
+        $add($op, ['x' => $in('Int32', [3, 6], 'int')], ['axis' => 1]);
+    }
+    foreach ([[[4, 9], -1, false], [[4, 9], 0, true], [[2, 3, 17], 1, false], [[1], 0, true]] as [$s, $ax, $de]) {
+        $add('sort', ['x' => $in('Float32', $s, 'distinct')], ['axis' => $ax, 'descending' => $de]);
+        $add('argsort', ['x' => $in('Float32', $s, 'distinct')], ['axis' => $ax, 'descending' => $de]);
+    }
+    foreach ([[[4, 6], [4, 3], 1, 'idx:6'], [[5, 3], [2, 3], 0, 'idx:5'], [[2, 3, 4], [2, 5, 4], 1, 'idx:3'], [[2, 3, 4], [2, 3, 1], -1, 'idx+:4'], [[3, 4], [1, 4], 0, 'idx+:3'], [[4], [6], 0, 'idx:4']] as [$s, $is, $ax, $k])
+        $add('take_along_axis', ['x' => $in('Float32', $s), 'i' => $in('Int64', $is, $k)], ['axis' => $ax]);
+    foreach (['triu', 'tril'] as $op) foreach ([[[4, 5], 0], [[2, 3, 4], 1], [[5, 3], -2], [[2, 4, 4], 0]] as [$s, $d]) $add($op, ['x' => $in('Float32', $s)], ['diagonal' => $d]);
+    foreach ([[[5], 4, 'Int64'], [[2, 3], 7, 'Float32'], [[], 3, 'Int32']] as [$s, $n, $dt]) $add('one_hot', ['i' => $in('Int64', $s, "idx+:$n")], ['n' => $n, 'dtype' => $dt]);
+    foreach ([['ij,jk->ik', [[3, 4], [4, 5]]], ['bij,bjk->bik', [[2, 3, 4], [2, 4, 5]]], ['bhqd,bhkd->bhqk', [[1, 2, 3, 4], [1, 2, 5, 4]]], ['ij->ji', [[3, 4]]], ['ij->', [[3, 4]]],
+        ['i,i->', [[5], [5]]], ['i,j->ij', [[3], [4]]], ['ijk,ikl,lm->jm', [[2, 3, 4], [2, 4, 5], [5, 3]]], ['abc,cd', [[2, 3, 4], [4, 2]]], ['ij,kj->ik', [[3, 4], [2, 4]]]] as [$spec, $ss]) {
+        $ins = []; foreach ($ss as $j => $s) $ins["x$j"] = $in('Float32', $s);
+        $add('einsum', $ins, ['spec' => $spec]);
+    }
+    foreach (['max_pool2d', 'avg_pool2d'] as $op) foreach ([[[1, 2, 6, 6], 2, null, 0], [[2, 1, 7, 5], 3, 2, 1], [[1, 2, 5, 7], [2, 3], [1, 2], [1, 0]]] as [$s, $k, $st, $p])
+        $add($op, ['x' => $in('Float32', $s, 'distinct')], ['kernel' => $k, 'stride' => $st, 'padding' => $p]);
+    return $c;
+}

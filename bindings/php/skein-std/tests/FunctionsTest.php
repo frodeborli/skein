@@ -7,12 +7,30 @@ t('mean, abs, min, minimum, rsqrt, log1p', function () {
     $x = F([1, -2, 3, 4, 5, -6], [2, 3]);
     close(flat(mean($x, 1)), [2 / 3, 1]);
     close(flat(mean($x, null)), [5 / 6]);
+    close(flat(mean(F([2.5], []), null)), [2.5]);   // a 0-d tensor: was 'Index 0 is out of range' (range(0, -1) is [0, -1])
     close(flat(abs($x)), [1, 2, 3, 4, 5, 6]);
     close(flat(min($x, 1)), [-2, -6]);
     close(flat(minimum($x, 0.0)), [0, -2, 0, 0, 0, -6]);
     check(minimum($x, 0.0)->dtype === DType::Float32 && minimum(1, $x)->dtype === DType::Float32, 'minimum() with a PHP number keeps the dtype (was Float64)');
     close(flat(rsqrt(F([4.0, 16.0]))), [0.5, 0.25]);
     close(flat(log1p(F([0.0, 1.0]))), [0, log(2)]);
+});
+
+t('round 38 compositions (each checked against torch on every backend by tools/diffops): einsum, cumsum, sort, take_along_axis, round, logsumexp, max_pool2d', function () {
+    $a = F([1, 2, 3, 4, 5, 6], [2, 3]);
+    $b = F([1, 0, 2, 1, 0, 3], [3, 2]);
+    close(flat(Skein\einsum('ij,jk->ik', $a, $b)), [5, 11, 14, 23]);
+    close(flat(Skein\einsum('ij->j', $a)), [5, 7, 9]);
+    close(flat(Skein\einsum('i,j', F([1, 2]), F([3, 4, 5]))), [3, 4, 5, 6, 8, 10]);
+    close(flat(Skein\cumsum($a, 1)), [1, 3, 6, 4, 9, 15]);
+    close(flat(Skein\cumprod(F([1, 2, 3, 4, 5]), 0)), [1, 2, 6, 24, 120]);
+    [$v, $i] = Skein\sort(F([3, 1, 2, 1]), -1);
+    close(flat($v), [1, 1, 2, 3]);
+    close(flat($i), [1, 3, 2, 0]);   // (stable)
+    close(flat(Skein\take_along_axis($a, Skein\cast(F([2, 0, -1, 1], [2, 2]), DType::Int64), 1)), [3, 1, 6, 5]);   // (the bug of the first version: strides multiplied twice)
+    close(flat(Skein\round(F([0.5, 1.5, 2.5, -0.5, -1.5, 0.49]))), [0, 2, 2, 0, -2, 0]);
+    close(flat(Skein\logsumexp(F([1000, 1000]))), [1000 + log(2)]);
+    close(flat(Skein\nn\max_pool2d(F(range(1, 16), [1, 1, 4, 4]), 2)), [6, 8, 14, 16]);
 });
 
 t('rms_norm: Llama and Qwen3.5 conventions', function () {

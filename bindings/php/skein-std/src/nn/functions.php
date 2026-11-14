@@ -76,6 +76,38 @@ function conv2d(Tensor|Expression $x, Tensor|Expression $w, Tensor|Expression|nu
     return $b === null ? $y : $y + reshape($b, [1, $o, 1, 1]);
 }
 
+/**
+ * max and average pooling of x [N, C, H, W] over windows of $kernel (stride: the kernel's by default), with $padding on both sides (-inf for the
+ * maximum; zeros for the average, which divides by the whole window: torch's count_include_pad). The windows are strided slices of x, folded
+ * with maximum (the gradient goes to the maximum of each window) or summed
+ */
+function max_pool2d(Tensor|Expression $x, array|int $kernel, array|int|null $stride = null, array|int $padding = 0): Expression
+{
+    return pool2d($x, $kernel, $stride, $padding, true);
+}
+
+function avg_pool2d(Tensor|Expression $x, array|int $kernel, array|int|null $stride = null, array|int $padding = 0): Expression
+{
+    return pool2d($x, $kernel, $stride, $padding, false);
+}
+
+function pool2d(Tensor|Expression $x, array|int $kernel, array|int|null $stride, array|int $padding, bool $max): Expression
+{
+    [$kh, $kw] = is_array($kernel) ? $kernel : [$kernel, $kernel];
+    [$sh, $sw] = $stride === null ? [$kh, $kw] : (is_array($stride) ? $stride : [$stride, $stride]);
+    [$ph, $pw] = is_array($padding) ? $padding : [$padding, $padding];
+    [, , $h, $wd] = $x->shape->toArray();
+    if ($ph || $pw) $x = pad($x, [[0, 0], [0, 0], [$ph, $ph], [$pw, $pw]], $max ? -INF : 0);
+    $ho = intdiv($h + 2 * $ph - $kh, $sh) + 1;
+    $wo = intdiv($wd + 2 * $pw - $kw, $sw) + 1;
+    $y = null;
+    for ($i = 0; $i < $kh; $i++) for ($j = 0; $j < $kw; $j++) {
+        $s = slice($x, [[null, null], [null, null], [$i, $i + $sh * ($ho - 1) + 1, $sh], [$j, $j + $sw * ($wo - 1) + 1, $sw]]);
+        $y = $y === null ? $s : ($max ? \Skein\maximum($y, $s) : $y + $s);
+    }
+    return $max ? $y + 0 : $y / ($kh * $kw);
+}
+
 /** a two-layer MLP: linear, activation ('gelu', 'gelu_tanh', 'relu', 'silu'), linear; $p: fc1.weight, fc1.bias, fc2.weight, fc2.bias (biases optional) */
 function mlp(Tensor|Expression $x, array $p, string $activation = 'gelu'): Expression
 {

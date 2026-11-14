@@ -2901,13 +2901,11 @@ bool hlo_step_supported(const sk_program *p, uint32_t i, char *why, size_t whyle
 		if (s->dtype < 0) NO("a value whose dtype is not known yet");
 		if (!hlo_element_type(s->dtype)) NO("dtype %s has no StableHLO type here", hlo_dt_name(s->dtype));
 		if (s->ndim < 0) NO("a value of unknown rank");
-		for (int a = 0; a < s->ndim; a++) if (s->dims[a] == 0) NO("a tensor with a zero-length dimension (the reference backend defines those)");
 		return true;
 	}
 	if (s->op == SKOP_EXTERNAL || s->op == SKOP_RESULT) NO("'%s' is an opaque external node: only the backend that names it can run it", s->name ? s->name : "external");
 	if (s->dtype >= 0 && !hlo_element_type(s->dtype)) NO("an operation of dtype %s has no StableHLO type here", hlo_dt_name(s->dtype));
 	if (s->dtype < 0 || s->ndim < 0) NO("an operation whose dtype or rank is not known at build time");
-	for (int a = 0; a < s->ndim; a++) if (s->dims[a] == 0) NO("a tensor with a zero-length dimension (the reference backend defines those)");
 	if (is_uint(s->dtype)) for (int a = 0; a < s->ndim; a++) if (s->dims[a] < 0) NO("an unsigned tensor with a dimension of unknown size (IREE cannot legalize the dimension queries of unsigned types)");
 	for (uint32_t j = 0; j < s->noperands; j++) {
 		const sk_step *o = &p->steps[s->operands[j]];
@@ -2917,7 +2915,6 @@ bool hlo_step_supported(const sk_program *p, uint32_t i, char *why, size_t whyle
 		if (o->dtype < 0 || !hlo_element_type(o->dtype)) NO("an operand of dtype %s", o->dtype < 0 ? "unknown (a weak scalar)" : hlo_dt_name(o->dtype));
 		if (o->ndim < 0) NO("an operand of unknown rank");
 	}
-	if (s->op == SKOP_SLICE) for (uint32_t k = 0; k < s->niv / 4; k++) if (s->iv[4 * k + 2] < -1) NO("a slice with a negative step other than -1 (IREE miscompiles a strided slice that is reversed)");
 	if (s->op == SKOP_FLIP) {
 		const sk_step *o = &p->steps[s->operands[0]];
 
