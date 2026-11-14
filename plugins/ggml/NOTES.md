@@ -789,3 +789,21 @@ What was wrong:
   where that measures smaller (each gradient is used by its update right away): 25 % less graph memory for the 135M and 0.5B models.
 - Every input below 16 MB had a copy of its own made at compile time, used or not (a training step's weights from the step before are on the
   device already). Now an input has memory of its own only when a run uploads it, and ggml-cpu reads a host input where it is.
+
+## Round 43: checkpointing that saves memory, random numbers
+
+- Activation checkpointing saved nothing on ggml: the backward pass computed each layer again where the program's order put it, and that order
+  (depth first from the results) computed every layer's values early and kept them until their weight gradients came at the end. Each step now
+  says its place in the order the program was written (sk_step.made: the order its expressions were made in; plugin ABI 5): there the backward
+  pass computes a layer again, its weight gradients, and the layer's input gradient one layer after another. The plugin measures four orders
+  (ggml's; the written one; the program's steps as they are, round 42's; each node just before its first reader) and keeps the smallest.
+  Another order can change which neighbouring kernels a backend fuses: ggml-vulkan's AdamW gradients in grad.phpt went from 5e-3 to 5.8e-3
+  off; that test's GPU tolerance is now the 1e-2 README-PHP.md gives.
+  SmolLM2-135M, 4096 tokens, on ggml-cuda: 10.3 GB without checkpointing, 7.5 GB with it (the graph's values 7.2 and 4.4 GB). At 1024 tokens
+  the largest part is the optimizer's update of every weight, which checkpointing does not touch: 5.0 GB either way.
+- The planner's estimate of a decomposed scan was its largest value; it is now what its iterations hold at once in the written order, and the
+  margin. The costs of every decomposition of more than one operand had been zero (the operands of the decomposition were all named '#', and two
+  inputs of one name are an error): fixed. A result of a step of several (an optimizer's update) was not counted as the program's result.
+- philox (random numbers: dropout, a VAE's noise) had no ggml form: ggml has no 32-bit unsigned integers. The plugin claims philox where its bits
+  are only read as random_uniform() reads them (shifted, then a float), and computes those floats itself on the host where the graph reaches them
+  (an own operation, as the q4_K kernel is): the same numbers as every other backend. The seed and the offset are held as Int32 there (below 2^31).

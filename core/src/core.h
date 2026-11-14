@@ -127,6 +127,7 @@ template <typename T, size_t N> struct SmallVec {
 
 struct sk_expr {
 	std::atomic<uint32_t> rc{1};
+	uint64_t serial = 0;             /* creation order: operands always have smaller serials */
 	int op = SKOP_CONSTANT;
 	sk::Type t;
 	uint32_t n = 0;

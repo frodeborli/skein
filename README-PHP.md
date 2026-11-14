@@ -256,6 +256,10 @@ for ($step = 0; $step < 300; $step++) $loss = $train->step($data);   // a batch 
 
 `Model($values, $forward)`: `$forward($params, $batch)` returns the outputs from the parameters and the batch, both as graph inputs. The loss is any function of the outputs and the batch. Training writes the new values into `$values`.
 
+Two more things a model may have. `buffers:` are values it keeps but does not train, such as batch norm's running mean and variance; the function reads them in `$params` and returns their new values under the output `'buffers'`. `rng:` is the `Skein\train\Rng` its random numbers come from (dropout, a VAE's noise); each step draws new ones, and the same seed gives the same numbers on every backend. The function gets a third argument, `$training`: true in a training step, false in `$model->run($batch)`, which computes the outputs with dropout off and batch norm on its running statistics. A checkpoint (`Trainer::save()`) keeps the buffers and the Rng's position. `examples/train_cnn.php` is a small convolutional network with both.
+
+`Skein\nn` has the layers as plain functions of their parameters (PyTorch's layouts): `linear`, `embedding`, `conv1d`, `conv2d`, `max_pool2d`, `avg_pool2d`, `upsample_nearest2d`, `batch_norm` (returns the output and the new running statistics), `group_norm`, `dropout`, `mlp`, `transformer_block` (with a key mask, for an encoder), `lstm_cell`, `gru_cell`, and `lstm`/`gru` over a sequence (a scan: the step compiles once). `Skein\layer_norm` is a named operation. `Skein\nn\init` has PyTorch's starting values (`linear`, `conv2d`, `batch_norm`, `constant`, the kaiming and xavier schemes). skein-std's FamiliesTest trains an MLP, a CNN with batch norm, a small ViT, a BERT-style encoder with masked tokens, an LSTM and a GRU, a small UNet that predicts a diffusion step's noise, and a VAE, on every backend, against PyTorch.
+
 A language model trains the same way. `Skein\models\load()` gives a `CausalLM`, which reads the batch's `'tokens'` and gives `'logits'`:
 
 ```php
@@ -277,7 +281,7 @@ The Trainer chooses, and each choice is a named argument of its constructor:
 - the devices (`devices:`, or one `backend:`): every device of the ggml plugin, split by the planner;
 - the number format a CausalLM computes in (`precision:`): measured on the fastest device with `training_precision()`;
 - Float32 master weights when that format is narrower, and a loss scaler for Float16 (`lossScaling:`);
-- activation checkpointing (`checkpointLayers:`): each layer keeps only its input for the backward pass and computes its other values again there. Automatic: on only when the step does not fit the devices without it; `placement()['explain']` says which and why. Llama-like models and Qwen3.5 have it (`CausalLM::checkpointable()`; `Skein\checkpoint($f, $values)` checkpoints any part of a graph). On ggml it does not save memory yet: ggml runs the checkpointed layers unrolled, and the memory measured is the same with it (a 135M model at 1024 tokens). On pjrt, XLA runs them as a loop;
+- activation checkpointing (`checkpointLayers:`): each layer keeps only its input for the backward pass and computes its other values again there. Automatic: on when the step does not fit the devices without it, or fits fewer devices with it (a card alone instead of a card and the CPU); `placement()['explain']` says which, why and what it costs (the layers computed again, the extra compute per step, the memory saved by the plan's estimate). Llama-like models and Qwen3.5 have it (`CausalLM::checkpointable()`; `Skein\checkpoint($f, $values)` checkpoints any part of a graph). It saves the layers' activations, not the weights, their gradients or the optimizer's state: SmolLM2-135M at 4096 tokens on ggml-cuda takes 7.5 GB with it, 10.3 GB without; at 1024 tokens the optimizer's update is the largest part and the two are the same (5.0 GB). On pjrt, XLA runs the layers as a loop;
 - the optimizer's state, the step count, and one training graph per batch shape.
 
 A step that does not fit the devices is an error that says what to try: a smaller batch, activation checkpointing, another device or a larger cap. Qwen3.5 0.8B trains, every weight with AdamW, on one 24 GB card with the CPU as a store (32 tokens: 19.5 GB on the card, the embedding's update on the CPU, about 9 s a step).
@@ -538,3 +542,4 @@ Measured on one RTX 3090, decode tok/s:
 **Slow paths and limits**
 - ggml-cpu with K-quant models in exact numerics.
 - The planner assumes stages run one after another. With a single sequence there is no pipelining across devices yet.
+- Random numbers on ggml are computed on the host where the graph reaches them (ggml has no 32-bit unsigned integers): one wait for the device per draw, and the seed and offset must be below 2^31 there.

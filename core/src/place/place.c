@@ -33,6 +33,7 @@ typedef struct {
 	uint64_t *bytes_max, *bytes_typ;   /* per position: bytes of the result */
 	uint64_t *cross_typ;               /* per cut position p (0..n): activation bytes alive across a cut before position p (typical sizes) */
 	uint64_t *cross_max;
+	uint64_t *out_res;                 /* per step: the bytes of its results the program returns that are steps of their own (SKOP_RESULT: an optimizer's update, a node of several results) */
 	uint64_t *param_bytes;             /* per param index */
 	uint64_t *param_extra;             /* scratch */
 	bool *folded;                      /* per program step: a constant converted when loading (a cast, reshape or permute_dims of weights; backends fold it) */
@@ -217,7 +218,7 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 
 static void pctx_free(pctx *c)
 {
-	efree(c->step_pos); efree(c->op_step); efree(c->bytes_max); efree(c->bytes_typ); efree(c->cross_typ); efree(c->cross_max); efree(c->param_bytes); efree(c->param_extra); efree(c->folded); efree(c->to_off);
+	efree(c->step_pos); efree(c->op_step); efree(c->bytes_max); efree(c->bytes_typ); efree(c->cross_typ); efree(c->cross_max); if (c->out_res) efree(c->out_res); efree(c->param_bytes); efree(c->param_extra); efree(c->folded); efree(c->to_off);
 }
 
 /* ---- the memory of a stage ---- */
@@ -292,6 +293,7 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 		}
 	}
 	if (is_output[slot] || c->to_off[slot]) { a->state += c->bytes_max[q]; a->outs += c->bytes_max[q]; }
+	if (c->out_res) { a->state += c->out_res[slot]; a->outs += c->out_res[slot]; }
 	if (c->bytes_max[q] > a->maxstep) a->maxstep = c->bytes_max[q];
 	if (c->cross_max[q] + a->outs > a->peak) a->peak = c->cross_max[q] + a->outs;
 }
@@ -388,6 +390,18 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 		if (c->bytes_max[q] > mx) mx = c->bytes_max[q];
 	}
 	efree(seen); efree(iseen); efree(fseen);
+	for (uint32_t i = 0; c->out_res && i < p->nsteps; i++) outb += c->out_res[i];
+	{   /* the activations as a stage of the whole program would be estimated (sacc_acts, and what its decompositions need while they run) */
+		sacc a;
+		uint64_t xm = 0;
+		sacc_init(&a, p);
+		for (uint32_t q = 0; q < c->n; q++) {
+			sacc_add(&a, c, q, is_output, host_take);
+			if (c->in->decomp_peak && nd && c->in->decomp_peak[(size_t)c->op_step[q] * nd] > xm) xm = c->in->decomp_peak[(size_t)c->op_step[q] * nd];
+		}
+		mx = sacc_acts(&a, c, c->n) + xm;
+		sacc_free(&a);
+	}
 	for (uint32_t i = 0; i < nd; i++) {
 		char b[32];
 
@@ -395,8 +409,8 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 		lp += (size_t)snprintf(list + lp, sizeof list - lp, "%s%s %s", i ? ", " : "", devs[i].dev->name, b);
 		if (devs[i].usable != UINT64_MAX) avail += devs[i].usable;
 	}
-	need = w + st + outb + 2 * mx;
-	fmt_bytes(b1, sizeof b1, w); fmt_bytes(b2, sizeof b2, st + outb); fmt_bytes(b3, sizeof b3, 2 * mx); fmt_bytes(b4, sizeof b4, avail);
+	need = w + st + outb + mx;
+	fmt_bytes(b1, sizeof b1, w); fmt_bytes(b2, sizeof b2, st + outb); fmt_bytes(b3, sizeof b3, mx); fmt_bytes(b4, sizeof b4, avail);
 	fmt_bytes(b5, sizeof b5, need > avail ? need - avail : 0);
 	snprintf(err, errlen, "The program does not fit the devices: weights %s, state (inputs such as a KV cache, and results) %s at the maximum sizes of the symbolic dimensions (%" PRIu64 "), activations about %s; "
 		"available: %s (total %s, short by about %s). Reduce the bounds of the dimensions (Graph::withDimensions(), e.g. the context length), add a device or raise a cap (e.g. 'cpu' => '16G' as the last resort), "
@@ -406,11 +420,11 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 		smart_str d = {0};
 
 		smart_str_append_printf(&d, "{\"needed\":%" PRIu64 ",\"available\":%" PRIu64 ",\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"activations\":%" PRIu64 ",\"extent\":%" PRIu64 ",\"devices\":[",
-			need, avail, w, st + outb, 2 * mx, c->E_max);
+			need, avail, w, st + outb, mx, c->E_max);
 		for (uint32_t i = 0; i < nd; i++) {
 			smart_str_append_printf(&d, "%s{\"device\":\"%s\",\"needed\":%" PRIu64 ",\"available\":", i ? "," : "", devs[i].dev->name, need);
 			if (devs[i].usable == UINT64_MAX) smart_str_appends(&d, "null"); else smart_str_append_printf(&d, "%" PRIu64, devs[i].usable);
-			smart_str_append_printf(&d, ",\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"activations\":%" PRIu64 ",\"workspace\":%" PRIu64 "}", w, st + outb, 2 * mx, devs[i].workspace);
+			smart_str_append_printf(&d, ",\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"activations\":%" PRIu64 ",\"workspace\":%" PRIu64 "}", w, st + outb, mx, devs[i].workspace);
 		}
 		/* the stages a pass over the targets in their order would make (each filled up to what it has, the last one takes the rest): where it does not fit */
 		smart_str_appends(&d, "],\"stages\":[");
@@ -745,6 +759,11 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 	memset(out, 0, sizeof *out);
 	for (uint32_t k = 0; k < p->noutputs; k++) is_output[p->outputs[k]] = true;
 	pctx_init(&c, in);
+	c.out_res = ecalloc(p->nsteps + 1, sizeof(uint64_t));
+	for (uint32_t k = 0; k < p->noutputs; k++) {
+		const sk_step *o = &p->steps[p->outputs[k]];
+		if (o->kind == SK_STEP_OP && o->op == SKOP_RESULT && o->noperands == 1) c.out_res[o->operands[0]] += step_bytes(&c, o, true);
+	}
 	profdoc = in->profile;
 	pl_profile_for(in->host, profdoc, &pr_host, NULL, NULL);
 	for (uint32_t i = 0; i < in->ndev && nd < 32; i++) {
@@ -1078,6 +1097,11 @@ done_dp:
 			st[s].usable = host ? 0 : usable[blks[s].dev];
 			st[s].workspace = host ? 0 : devs[blks[s].dev].workspace;
 			st[s].weights = a.weights; st[s].state = a.state; st[s].acts = sacc_acts(&a, &c, last);
+			if (!host && in->decomp_peak) {   /* what its decompositions need while they run (the largest: one runs at a time) */
+				uint64_t xm = 0;
+				for (uint32_t k = first; k < last; k++) if (in->decomp_peak[(size_t)c.op_step[k] * nd + blks[s].dev] > xm) xm = in->decomp_peak[(size_t)c.op_step[k] * nd + blks[s].dev];
+				st[s].acts += xm;
+			}
 			st[s].cross_out = last < c.n ? c.cross_typ[last] : 0;
 			st[s].time = tp[(size_t)blks[s].dev * W + last] - tp[(size_t)blks[s].dev * W + first] + (host ? 0 : pf->run_ovh);
 			if (s > 0) st[s].time += hop_time(&(dpc){ .nd = nd, .pr = pr }, blks[s - 1].dev, blks[s].dev, c.cross_typ[first]);

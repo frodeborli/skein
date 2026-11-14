@@ -86,3 +86,24 @@ function linear(int $in, int $out, Rng $rng, bool $bias = true, DType $dtype = D
     $bound = 1.0 / sqrt($in);
     return [$w, $bias ? uniform([$out], $rng, -$bound, $bound, $dtype) : null];
 }
+
+/** a tensor of $shape filled with $value (torch.nn.init.constant_) */
+function constant(array $shape, float $value, DType $dtype = DType::Float32): Tensor
+{
+    return compute(\Skein\cast(\Skein\broadcast_to($value, $shape), $dtype));
+}
+
+/** torch.nn.Conv2d's default: weight [out, in, kh, kw] kaiming_uniform(a = sqrt(5)), bias [out] U(-1/sqrt(fan_in), 1/sqrt(fan_in)): [weight, bias] */
+function conv2d(int $in, int $out, array|int $kernel, Rng $rng, bool $bias = true, DType $dtype = DType::Float32): array
+{
+    [$kh, $kw] = is_array($kernel) ? $kernel : [$kernel, $kernel];
+    $w = kaiming_uniform([$out, $in, $kh, $kw], $rng, sqrt(5.0), 'fan_in', 'leaky_relu', $dtype);
+    $bound = 1.0 / sqrt($in * $kh * $kw);
+    return [$w, $bias ? uniform([$out], $rng, -$bound, $bound, $dtype) : null];
+}
+
+/** torch.nn.BatchNorm's start: [weight (ones), bias (zeros), running mean (zeros), running variance (ones)], [$channels] each */
+function batch_norm(int $channels, DType $dtype = DType::Float32): array
+{
+    return [constant([$channels], 1.0, $dtype), constant([$channels], 0.0, $dtype), constant([$channels], 0.0, $dtype), constant([$channels], 1.0, $dtype)];
+}

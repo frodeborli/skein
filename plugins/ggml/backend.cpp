@@ -473,6 +473,7 @@ struct Plan {
 	                                         * the default from the 3090's (docs/design/marlin-q4k.md, round 34): at 1 and 2 rows ggml's MMVQ is as fast
 	                                         * and the step keeps ggml-cuda's fused gate+up+GLU and one graph; above 32 rows MMQ's int8 mma wins */
 	bool own_ops = false;                   /* the graph has nodes the plugin runs itself (own_op) */
+	std::unordered_map<const ggml_tensor *, uint32_t> made;   /* the graph's tensors: the place of the step that made them in the order the program was written (sk_step.made) */
 	bool host_mem = false;                  /* the device computes in host memory (ggml-cpu): it reads a host input where it is */
 	bool allocated = false;                 /* the graph's memory as the last run allocated it */
 	std::vector<ggml_tensor *> last_bound;  /* the tensors that run bound to memory of their own */
@@ -538,6 +539,43 @@ int skein_q4k_mma_mul(ggml_backend_t be, const void *w, const float *x, float *y
  * it, launches it on the backend's stream, and goes on */
 void own_op_cpu(ggml_tensor *, int, int, void *) { fprintf(stderr, "ggml plugin: an own operation reached ggml\n"); abort(); }
 bool own_op(const ggml_tensor *t) { return t->op == GGML_OP_CUSTOM && ((const ggml_custom_op_params *)t->op_params)->fun == own_op_cpu; }
+/* the own operation of random numbers (its userdata): float(philox(seed, offset) >> shift), srcs seed, offset, shift (scalars) */
+char philox_own;
+
+/* Philox4x32-10 (core's decomposition of philox, ops.cpp): the 4 words of counter block j from the offset are elements 4j .. 4j+3 */
+void philox_words(uint64_t seed, uint64_t offset, uint32_t *out, int64_t n)
+{
+	for (int64_t j = 0; 4 * j < n; j++) {
+		uint64_t ctr = (uint64_t)j + offset;
+		uint32_t c0 = (uint32_t)ctr, c1 = (uint32_t)(ctr >> 32), c2 = 0, c3 = 0, k0 = (uint32_t)seed, k1 = (uint32_t)(seed >> 32);
+		for (int r = 0; r < 10; r++) {
+			if (r) { k0 += 0x9E3779B9u; k1 += 0xBB67AE85u; }
+			uint64_t p0 = (uint64_t)c0 * 0xD2511F53u, p1 = (uint64_t)c2 * 0xCD9E8D57u;
+			uint32_t n0 = (uint32_t)(p1 >> 32) ^ c1 ^ k0, n2 = (uint32_t)(p0 >> 32) ^ c3 ^ k1;
+			c1 = (uint32_t)p1; c3 = (uint32_t)p0; c0 = n0; c2 = n2;
+		}
+		uint32_t w[4] = { c0, c1, c2, c3 };
+		for (int k = 0; k < 4 && 4 * j + k < n; k++) out[4 * j + k] = w[k];
+	}
+}
+
+/* philox's step i as ggml runs it: every reader a right shift of its bits by a scalar, every reader of those a cast to a float (random_uniform's
+ * form). ggml has no 32-bit unsigned integers: the plugin computes those floats itself (an own operation), on the host, where the graph reaches them */
+bool philox_as_floats(const sk_program *p, uint32_t i)
+{
+	auto readers = [&](uint32_t k, auto ok) {
+		bool any = false;
+		for (uint32_t r = k + 1; r < p->nsteps; r++) for (uint32_t j = 0; j < p->steps[r].noperands; j++) if ((uint32_t)p->steps[r].operands[j] == k) { if (!ok(r, j)) return false; any = true; }
+		for (uint32_t o = 0; o < p->noutputs; o++) if ((uint32_t)p->outputs[o] == k) return false;
+		return any;
+	};
+	auto scalar = [&](int32_t k) { while (p->steps[k].kind == SK_STEP_OP && p->steps[k].op == SKOP_CAST) k = p->steps[k].operands[0]; return p->steps[k].kind == SK_STEP_OP && p->steps[k].op == SKOP_CONSTANT && p->steps[k].ndim == 0; };
+	return readers(i, [&](uint32_t r, uint32_t j) {
+		const sk_step &sh = p->steps[r];
+		return sh.kind == SK_STEP_OP && sh.op == SKOP_BITWISE_RIGHT_SHIFT && j == 0 && scalar(sh.operands[1])
+			&& readers(r, [&](uint32_t c, uint32_t) { const sk_step &x = p->steps[c]; return x.kind == SK_STEP_OP && x.op == SKOP_CAST && (x.dtype == SK_FLOAT32 || x.dtype == SK_FLOAT16 || x.dtype == SK_BFLOAT16); });
+	});
+}
 bool host_readable(const sk_program *p, int32_t k);
 
 struct Tr {
@@ -1324,6 +1362,20 @@ bool Tr::step(uint32_t i)
 	}
 	{ auto pit = pre.find((int32_t)i); if (pit != pre.end()) { v[i] = pit->second; return true; } }
 	if (s.op == SKOP_CAST && !is_floatish(s.dtype) && argmax(i)) return true;
+	if (s.op == SKOP_CAST && p->steps[s.operands[0]].kind == SK_STEP_OP && p->steps[s.operands[0]].op == SKOP_BITWISE_RIGHT_SHIFT) {   /* random numbers (philox_as_floats) */
+		const sk_step &sh = p->steps[s.operands[0]], &ph = p->steps[sh.operands[0]];
+		if (ph.kind == SK_STEP_OP && ph.op == SKOP_PHILOX) {
+			int32_t k = sh.operands[1];
+			while (p->steps[k].op == SKOP_CAST) k = p->steps[k].operands[0];
+			ggml_tensor *seed = v[ph.operands[0]].t, *off = v[ph.operands[1]].t, *by = v[k].t;
+			int64_t ne[4];
+			if (!seed || !off || !by || !ne_of(s, ne)) return no("random numbers: the seed, the offset or the shift is not a value here");
+			ggml_tensor *args[3] = { seed, off, by };
+			pl->own_ops = true;
+			v[i] = { as_dt(ggml_custom_4d(g, GGML_TYPE_F32, ne[0], ne[1], ne[2], ne[3], args, 3, own_op_cpu, 1, &philox_own), s.dtype), s.dtype };
+			return true;
+		}
+	}
 	if (s.op != SKOP_MATMUL_NBITS && s.op != SKOP_RESULT)
 		for (uint32_t j = 0; j < s.noperands; j++) {
 			int32_t o = s.operands[j];
@@ -2210,6 +2262,10 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 	case SKOP_RMS_NORM:
 		if (!is_floatish(p->steps[s.operands[0]].dtype)) NOC("rms_norm of an integer");
 		return true;
+	case SKOP_PHILOX:   /* computed by the plugin (philox_as_floats) */
+		if (!philox_as_floats(p, i)) NOC("philox: its bits read other than as random_uniform() reads them (ggml has no 32-bit unsigned integers)");
+		for (int a = 0; a < s.ndim; a++) if (s.dims[a] < 0) NOC("philox: unknown dimensions");
+		return true;
 	case SKOP_CAUSAL_CONV1D:   /* ggml_ssm_conv: the taps summed in Float32 (the decomposition rounds after each in the dtype of x) */
 		for (int j = 0; j < 3; j++) for (int a = 0; a < p->steps[s.operands[j]].ndim; a++) if (dim(s.operands[j], a) < 0) NOC("causal_conv1d: unknown dimensions");
 		if (!is_floatish(p->steps[s.operands[0]].dtype)) NOC("causal_conv1d of an integer");
@@ -3013,8 +3069,13 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 	static bool tm = getenv("SKEIN_GGML_TRACE") != nullptr;   /* stderr: the nodes per operation of each large plan, the time of each run */
 	pl->gf = ggml_new_graph_custom(pl->gctx, nt, false);
 	tr.gf = pl->gf;
+	ggml_tensor *last_made = nullptr;
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		bool ok = tr.step(i);
+		if (!check) {
+			ggml_tensor *t = last_made ? ggml_get_next_tensor(tr.g, last_made) : ggml_get_first_tensor(tr.g);
+			for (; t; t = ggml_get_next_tensor(tr.g, t)) { pl->made[t] = p->steps[i].made; last_made = t; }
+		}
 		if (tm && !check && p->nsteps > 300) {
 			ggml_tensor *t = last_seen ? ggml_get_next_tensor(tr.g, last_seen) : ggml_get_first_tensor(tr.g);
 			for (; t; t = ggml_get_next_tensor(tr.g, t)) { made_by[t] = i; last_seen = t; }
@@ -3251,6 +3312,20 @@ ggml_status compute_own_ops(Plan *pl)
 		i0 = k + 1;
 		if (k == n) break;
 		ggml_tensor *t = ggml_graph_node(gf, k), *x = t->src[0], *w = t->src[1];
+		if (((const ggml_custom_op_params *)t->op_params)->userdata == &philox_own) {   /* float(philox(seed, offset) >> shift): the scalars read when they are computed */
+			ggml_backend_synchronize(pl->be);
+			auto scalar = [](const ggml_tensor *s) {
+				if (s->type == GGML_TYPE_I32) { int32_t v; ggml_backend_tensor_get(s, &v, 0, 4); return (int64_t)v; }
+				float v; ggml_backend_tensor_get(s, &v, 0, 4); return (int64_t)v;
+			};
+			int64_t n = ggml_nelements(t), shift = scalar(t->src[2]);
+			std::vector<uint32_t> bits(n);
+			philox_words((uint64_t)scalar(x), (uint64_t)scalar(w), bits.data(), n);
+			std::vector<float> f(n);
+			for (int64_t e = 0; e < n; e++) f[e] = (float)(shift >= 32 ? 0u : bits[e] >> shift);
+			ggml_backend_tensor_set(t, f.data(), 0, n * sizeof(float));
+			continue;
+		}
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		const bool det = ((const ggml_custom_op_params *)t->op_params)->userdata != nullptr;
 		if (skein_q4k_mma_mul(pl->be, w->data, (const float *)x->data, (float *)t->data, x->ne[0], t->ne[0], t->ne[1], det) != 0) return GGML_STATUS_FAILED;
@@ -3656,12 +3731,19 @@ bool g_supports(void *, const sk_program *p, char *why, size_t whylen)
 
 bool measure_values(ggml_gallocr_t ga, ggml_cgraph *gf, const int *nodes, const int *leafs, size_t *sizes);
 
-/* the graph's nodes in the order the program makes them, where that needs less memory. The graph is built by expanding the program's results one
- * after another, and ggml orders the nodes depth first from each: a training step's first result (a weight of the first layer, updated) pulls in
- * the whole backward pass, and every other gradient waits, alive, until its own update comes. In the order the program makes them (the order
- * of the tensors in the graph's context), each gradient is used by its update right away. The graph keeps the same nodes; the order with the
- * smaller memory (ggml's allocator measures both) is kept. Sets compute_bytes; false: neither order fits ggml's allocator */
-bool order_as_made(Plan *pl)
+/* the graph's nodes in the order of four that needs the least memory (ggml's allocator measures each; the graph keeps its nodes):
+ * - as built: the program's results expanded one after another, ggml ordering the nodes depth first from each. A training step's first result
+ *   (a weight of the first layer, updated) pulls in the whole backward pass, and every other gradient waits, alive, until its own update comes;
+ * - as made: the order the program was written in (sk_step.made; within a step, the order its tensors were made): each gradient used by
+ *   its update right away, and a checkpointed layer computed again in the backward pass right where its gradients need it;
+ * - as the program's steps are: each step's operands before it, depth first from the results (round 42's order; for some graphs, Qwen3-0.6B's
+ *   training step, it is the smallest: 6.1 GB of values where the written order takes 7.4);
+ * - late: each node made just before its first reader, the operand with the shortest chain behind it first (it suits a step without
+ *   checkpointing: the activations of the forward pass are freed in the order the backward pass is done with them).
+ * (An order changes which neighbouring kernels a backend fuses: ggml-vulkan's AdamW gradients in tests/ggml/grad.phpt moved from 5e-3 of the
+ * reference to 5.8e-3, within the 1e-2 README-PHP.md gives for the GPUs' gradients.)
+ * Sets compute_bytes; false: no order fits ggml's allocator */
+bool order_for_memory(Plan *pl)
 {
 	ggml_cgraph *gf = pl->gf;
 	std::vector<ggml_tensor *> was(gf->nodes, gf->nodes + gf->n_nodes);
@@ -3669,21 +3751,56 @@ bool order_as_made(Plan *pl)
 		gf->n_nodes = 0; gf->n_leafs = 0;
 		ggml_hash_set_reset(&gf->visited_hash_set);
 		for (ggml_tensor *t : order) ggml_build_forward_expand(gf, t);
-	};
-	size_t before = 0, after = 0;
-	bool ok0 = measure_values(pl->alloc->ga, gf, nullptr, nullptr, &before);
-	std::unordered_set<const ggml_tensor *> node(was.begin(), was.end());
-	std::vector<ggml_tensor *> made;
-	for (ggml_tensor *t = ggml_get_first_tensor(pl->gctx); t; t = ggml_get_next_tensor(pl->gctx, t)) if (node.count(t)) made.push_back(t);
-	if (made.size() == was.size()) {
-		rebuild(made);
 		if (pl->be->iface.graph_optimize) pl->be->iface.graph_optimize(pl->be, gf);   /* (as compile() does to the first order) */
 		if (pl->own_ops) group_own_ops(gf);
-		if (gf->n_nodes == (int)was.size() && measure_values(pl->alloc->ga, gf, nullptr, nullptr, &after) && (!ok0 || after < before)) { pl->compute_bytes = after; return true; }
+	};
+	auto real = [](const ggml_tensor *t, int j) { return t->src[j] && t->src[j] != t; };   /* (ggml_cast() names its result as its own second source) */
+	std::unordered_map<const ggml_tensor *, int> depth;   /* the longest chain of nodes behind each */
+	std::unordered_set<const ggml_tensor *> read;
+	for (ggml_tensor *t : was) {
+		int d = 0;
+		for (int j = 0; j < GGML_MAX_SRC; j++) if (real(t, j)) { auto it = depth.find(t->src[j]); if (it != depth.end()) d = std::max(d, it->second + 1); read.insert(t->src[j]); }
+		depth[t] = d;
 	}
-	rebuild(was);   /* (was: grouped already) */
-	pl->compute_bytes = before;
-	return ok0;
+	std::vector<std::vector<ggml_tensor *>> orders(3);
+	for (ggml_tensor *t = ggml_get_first_tensor(pl->gctx); t; t = ggml_get_next_tensor(pl->gctx, t)) if (depth.count(t)) orders[2].push_back(t);
+	orders[0] = orders[2];
+	std::stable_sort(orders[0].begin(), orders[0].end(), [&](const ggml_tensor *a, const ggml_tensor *b) {
+		auto x = pl->made.find(a), y = pl->made.find(b);
+		return (x == pl->made.end() ? 0 : x->second) < (y == pl->made.end() ? 0 : y->second);
+	});
+	std::unordered_set<const ggml_tensor *> done;
+	std::vector<std::pair<ggml_tensor *, bool>> st;
+	for (ggml_tensor *sink : was) {
+		if (read.count(sink)) continue;
+		st.push_back({ sink, false });
+		while (!st.empty()) {
+			auto [t, operands_done] = st.back();
+			st.pop_back();
+			if (done.count(t)) continue;
+			if (operands_done) { done.insert(t); orders[1].push_back(t); continue; }
+			st.push_back({ t, true });
+			std::vector<ggml_tensor *> ops;
+			for (int j = 0; j < GGML_MAX_SRC; j++) if (real(t, j) && depth.count(t->src[j]) && !done.count(t->src[j])) ops.push_back(t->src[j]);
+			std::stable_sort(ops.begin(), ops.end(), [&](const ggml_tensor *x, const ggml_tensor *y) { return depth[x] > depth[y]; });
+			for (ggml_tensor *o : ops) st.push_back({ o, false });   /* (the last pushed, the shortest chain, is made first) */
+		}
+	}
+	size_t best = 0;
+	bool ok = measure_values(pl->alloc->ga, gf, nullptr, nullptr, &best);
+	int pick = -1;
+	for (size_t k = 0; k < orders.size(); k++) {
+		size_t b = 0;
+		if (orders[k].size() != was.size()) continue;
+		rebuild(orders[k]);
+		if (gf->n_nodes == (int)was.size() && measure_values(pl->alloc->ga, gf, nullptr, nullptr, &b) && (!ok || b < best)) { best = b; ok = true; pick = (int)k; }
+	}
+	if (pick != (int)orders.size() - 1) {
+		if (pick < 0) { gf->n_nodes = 0; gf->n_leafs = 0; ggml_hash_set_reset(&gf->visited_hash_set); for (ggml_tensor *t : was) ggml_build_forward_expand(gf, t); }   /* (was: optimized and grouped already) */
+		else rebuild(orders[pick]);
+	}
+	pl->compute_bytes = best;
+	return ok;
 }
 /* while the graph's values are measured, before the weights and inputs have their memory: those marked as having memory of their own (they do
  * by the run). Laid out with the values they were counted as values (a training step's weights and optimizer state: gigabytes), and 3554 of
@@ -3799,7 +3916,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 			wa = pl->alloc;
 		}
 		BoundMark bm(pl.get());
-		if (!order_as_made(pl.get())) {
+		if (!order_for_memory(pl.get())) {
 			char detail[80];
 			snprintf(detail, sizeof detail, "{\"split\":%u}", p->nsteps);
 			host->fail_detail(SK_E_BACKEND, "ggml: the program's graph has more values than ggml's memory planner can lay out at once (it keeps track of 256 free "
@@ -4032,6 +4149,17 @@ void g_units(void *, const sk_program *p, int32_t *unit_of)
 		g.push_back(ix);
 		if (p->steps[wh].noperands > 2 && p->steps[p->steps[wh].operands[2]].kind == SK_STEP_OP && p->steps[p->steps[wh].operands[2]].op == SKOP_CONSTANT) g.push_back(p->steps[wh].operands[2]);
 		for (int32_t k : g) unit_of[k] = (int32_t)i;
+	}
+	/* random numbers (philox_as_floats): philox with its shifts, their scalars' casts and the casts to floats, which the plugin computes as one */
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		if (!is((int32_t)i, SKOP_PHILOX) || !philox_as_floats(p, i)) continue;
+		unit_of[i] = (int32_t)i;
+		for (uint32_t r = i + 1; r < p->nsteps; r++) {
+			if (!is((int32_t)r, SKOP_BITWISE_RIGHT_SHIFT) || p->steps[r].operands[0] != (int32_t)i) continue;
+			unit_of[r] = (int32_t)i;
+			for (int32_t k = p->steps[r].operands[1]; is(k, SKOP_CAST); k = p->steps[k].operands[0]) unit_of[k] = (int32_t)i;
+			for (uint32_t c = r + 1; c < p->nsteps; c++) if (is((int32_t)c, SKOP_CAST) && p->steps[c].operands[0] == (int32_t)r) unit_of[c] = (int32_t)i;
+		}
 	}
 }
 

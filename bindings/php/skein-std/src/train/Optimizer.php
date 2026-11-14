@@ -138,13 +138,14 @@ abstract class Optimizer
     }
 
     /**
-     * The graph of one training step: "loss", then per parameter its new value "<name>" and state "<slot>.<name>" (bind them back: step()).
+     * The graph of one training step: "loss", then per parameter its new value "<name>" and state "<slot>.<name>" (bind them back: step()), and
+     * the outputs $also (name => Expression: what the step computes besides, such as a model's buffers).
      *
      * @param array<string, Input> $params
      */
-    public function graph(Expression $loss, array $params): Graph
+    public function graph(Expression $loss, array $params, array $also = []): Graph
     {
-        if (!$this->lossScaler) return $this->underContext(new Graph(['loss' => $loss] + $this->updates($params, grad($loss, $params))));
+        if (!$this->lossScaler) return $this->underContext(new Graph(['loss' => $loss] + $this->updates($params, grad($loss, $params)) + $also));
         /* loss scaling: the gradients of loss * scale (in Float32), divided by the scale; a step with a gradient that is not finite keeps every
          * parameter and state as it was, and says so in "finite" */
         $scale = cast($this->h('loss_scale'), DType::Float32);
@@ -160,7 +161,7 @@ abstract class Optimizer
             $old = $params[$k] ?? $this->stateInputs[$k];   /* (a state: the Input updates() read) */
             $out[$k] = \Skein\where($finite, $v, $old);
         }
-        return $this->underContext(new Graph(['loss' => $loss, 'finite' => cast($finite, DType::Float32)] + $out));
+        return $this->underContext(new Graph(['loss' => $loss, 'finite' => cast($finite, DType::Float32)] + $out + $also));
     }
 
     /**
@@ -199,12 +200,13 @@ abstract class Optimizer
 
     /**
      * Runs step $t (1, 2, ...) of $graph (graph()): writes the new parameters into the tensors of $values and the new state into those of $state
-     * (computeInto: in place, so a backend may update them in their own memory), returns the loss (before the update).
+     * (computeInto: in place, so a backend may update them in their own memory), and the outputs $also of graph() into the tensors of $also (name
+     * => Tensor); returns the loss (before the update).
      */
-    public function step(Graph $graph, array $values, array $state, int $t, array $data): float
+    public function step(Graph $graph, array $values, array $state, int $t, array $data, array $also = []): float
     {
         $loss = (new Buffer($graph->outputs['loss']->dtype->byteSize()))->view($graph->outputs['loss']->dtype, []);
-        $into = ['loss' => $loss];
+        $into = ['loss' => $loss] + $also;
         foreach ($values as $name => $v) {
             $into[$name] = $v;
             foreach ($this->slots() as $k) if (isset($state["$k.$name"])) $into["$k.$name"] = $state["$k.$name"];

@@ -26,8 +26,8 @@ use Skein\models\CausalLM;
  *   kept and updated in Float32 when it is narrower (master weights). A Model computes as its function does, in the dtypes of its values;
  * - loss scaling ($lossScaling): a LossScaler when the model computes in Float16, none otherwise;
  * - activation checkpointing ($checkpointLayers: each layer keeps only its input for the backward pass and computes its other values again there):
- *   on when the step does not fit the devices without it (with several devices, for a CausalLM that has it); placement()'s 'explain' says
- *   what was chosen and why;
+ *   on when the step does not fit the devices without it, or fits fewer of them with it (for a CausalLM that has it); placement()'s 'explain'
+ *   says what was chosen, why, and what it costs;
  * - the optimizer's state (zeros at first), the step count (the schedule's position and Adam's bias correction), the training graph (made at the
  *   first step of each batch shape).
  *
@@ -65,7 +65,7 @@ final class Trainer
      *        (["ggml:ggml-cuda:0" => '6G', ...]: the plan uses at most that much there) (null: all of the ggml plugin's)
      * @param ?string $backend one backend for the whole step instead of a placement ('reference', 'ggml', 'pjrt'), with $backendOptions
      * @param ?bool $checkpointLayers activation checkpointing (CausalLM::$checkpointLayers) on or off; null: on when the step does not fit the
-     *        devices without it (with several devices; one device: off)
+     *        devices without it or fits fewer devices with it (with a placement over devices; one backend: off)
      */
     public function __construct(CausalLM|Model $model, private \Closure $loss, public readonly Optimizer $optimizer = new AdamW(), public readonly ?Schedule $schedule = null,
         ?DType $precision = null, LossScaler|bool|null $lossScaling = null, ?array $devices = null, ?string $backend = null, array $backendOptions = [],
@@ -89,17 +89,21 @@ final class Trainer
         if ($this->model instanceof CausalLM && !isset($batch['tokens'])) throw new \ValueError("A batch for a language model needs 'tokens' (its input)");
         if ($this->schedule) $this->optimizer->lr = $this->schedule->lr($this->steps);
         $values = $this->values();
-        $all = $values + $this->state + $batch + $this->optimizer->inputs($this->steps + 1);
+        $model = $this->model instanceof Model ? $this->model->buffers + ($this->model->rng?->inputs() ?? []) : [];   /* (the rng's inputs: once its graph is made) */
+        $all = $values + $this->state + $batch + $model + $this->optimizer->inputs($this->steps + 1);
         try {
             $g = $this->graph($batch, $all);
-            $this->lastLoss = $this->optimizer->step($g, $values, $this->state, $this->steps + 1, array_intersect_key($batch, $g->inputs));
+            if ($this->model instanceof Model) $model = $this->model->buffers + ($this->model->rng?->inputs() ?? []);
+            $also = $this->model instanceof Model ? array_intersect_key($this->model->buffers, $g->outputs) : [];   /* (new values computed from the old: written over them) */
+            $this->lastLoss = $this->optimizer->step($g, $values, $this->state, $this->steps + 1, array_intersect_key($batch + $model, $g->inputs), $also);
         } catch (\Skein\DoesNotFitException|\RuntimeException $e) {
             if (!$e instanceof \Skein\DoesNotFitException && !str_contains($e->getMessage(), 'no memory')) throw $e;
             $ck = $this->model instanceof CausalLM && $this->model->checkpointable() ? ($this->model->checkpointLayers ? 'activation checkpointing is on already' : 'activation checkpointing (checkpointLayers: true)') : 'activation checkpointing (this model has none)';
             $smaller = $this->model instanceof CausalLM ? 'fewer tokens per batch' : 'a smaller batch';
             throw new \RuntimeException("The training step does not fit the devices: {$e->getMessage()} To make it fit: $smaller, $ck, or another device (or a larger memory cap for one)", 0, $e);
         }
-        $this->lastInputs = array_intersect_key($all, $g->inputs);
+        $this->lastInputs = array_intersect_key($all + $model, $g->inputs);
+        if ($this->model instanceof Model) $this->model->rng?->advance();
         $this->steps++;
         return $this->lastLoss;
     }
@@ -111,9 +115,12 @@ final class Trainer
         if (isset($this->graphs[$key])) return $this->graphs[$key];
         $make = function (bool $ck) use ($batch): Graph {
             $in = [];
+            $also = [];
             if ($this->model instanceof Model) {
                 foreach ($batch as $k => $t) $in[$k] = new Input($k, $t->dtype, $t->shape->toArray());
                 $out = $this->model->outputs($in);
+                $also = $out['buffers'] ?? [];
+                unset($out['buffers']);
             } else {
                 $this->model->checkpointLayers = $ck;
                 $shape = $batch['tokens']->shape->toArray();
@@ -121,27 +128,58 @@ final class Trainer
                 foreach ($batch as $k => $t) $in[$k] = $fwd->inputs[$k] ?? new Input($k, $t->dtype, $t->shape->toArray());
                 $out = $fwd->outputs;
             }
-            return $this->optimizer->graph(($this->loss)($out, $in), $this->inputs())->withBackend($this->backend, $this->options);
+            return $this->optimizer->graph(($this->loss)($out, $in), $this->inputs(), $also)->withBackend($this->backend, $this->options);
         };
         if ($this->checkpointLayers !== null || $this->backend !== 'auto' || !$this->model instanceof CausalLM || !$this->model->checkpointable()) {
             if ($this->checkpointLayers && !($this->model instanceof CausalLM && $this->model->checkpointable())) throw new \LogicException('This model has no activation checkpointing (CausalLM::checkpointable())');
             return $this->graphs[$key] = $make($this->checkpointLayers ?? false);
         }
-        /* automatic: on when the step does not fit the devices without it. Not where it only spreads the step over several devices: there the
-         * memory is mostly the weights, their gradients and the optimizer's state, which checkpointing does not touch (round 42: Qwen3.5 0.8B,
-         * 32 tokens: the same 19.5 GB on the GPU with it); and on ggml, which runs the layers unrolled, it saves nothing yet (the same memory at
-         * 1024 tokens of a 135M model, measured) */
+        /* automatic: on when the step does not fit the devices without it, or fits fewer devices with it (a GPU alone instead of a GPU and
+         * the CPU). Checkpointing frees the layers' activations, not the weights, their gradients or the optimizer's state: where those
+         * dominate (short sequences) it changes little, and the plan says so by fitting either way */
+        $in = fn(Graph $g) => array_intersect_key($all, $g->inputs);
+        $activations = fn(array $p) => max(array_column($p['stages'], 'activations'));   // (the largest stage's: those of several devices are not one memory)
+        $targets = fn(array $p) => count(array_unique(array_column($p['stages'], 'target')));
         $kept = $make(false);
         try {
-            $kept->placement(array_intersect_key($all, $kept->inputs));
-            $use = false;
-        } catch (\Skein\DoesNotFitException) {
-            $use = true;
+            $off = $kept->placement($in($kept));
+            $acts = $activations($off);
+        } catch (\Skein\DoesNotFitException $e) {
+            $off = null;
+            $acts = $e->breakdown['activations'] ?? null;
         }
-        $this->checkpointWhy[$key] = $use ? 'Activation checkpointing is on: without it the step does not fit the devices. Each layer keeps only its input for the backward pass and computes its other values again there: less memory, about one more forward pass of work.'
+        $use = false;
+        if ($off === null || $targets($off) > 1) {
+            $ck = $make(true);
+            $on = $ck->placement($in($ck));   // (does not fit either: the error says what to do, step())
+            $use = $off === null || $targets($on) < $targets($off);
+        }
+        $this->checkpointWhy[$key] = $use
+            ? 'Activation checkpointing is on: ' . ($off === null ? 'without it the step does not fit the devices' : "without it the step needs {$targets($off)} devices, with it {$targets($on)}") . '. ' . $this->checkpointCost($batch, $acts === null ? null : $acts - $activations($on))
             : 'Activation checkpointing is off: the step fits the devices without it (checkpointLayers: true turns it on).';
         $this->model->checkpointLayers = $use;
-        return $this->graphs[$key] = $use ? $make(true) : $kept;
+        return $this->graphs[$key] = $use ? $ck : $kept;
+    }
+
+    /**
+     * what checkpointing costs, in words: the layers computed again and that work as a share of the step's (the products of the weights and the
+     * attention's, counted: a training step is about three forward passes of work, and the layers' forward pass is done once more), and the memory
+     * it saves ($saved bytes: the activations of the plan without it less those with it, estimated; null: not known)
+     */
+    private function checkpointCost(array $batch, ?int $saved): string
+    {
+        $layers = (int)$this->model->config['num_hidden_layers'];
+        $shape = $batch['tokens']->shape->toArray();
+        $t = end($shape);
+        $inLayers = $other = 0;
+        foreach ($this->model->parameters() as $name => $v) {
+            $n = array_product($v->shape->toArray());
+            if (str_contains($name, 'layers.')) $inLayers += $n; else $other += $n;
+        }
+        $layerWork = $inLayers + $layers * 2 * $t * $this->model->hiddenSize();   // (per token: each weight once, and the attention's two products over t positions)
+        $share = $layerWork / (3 * ($layerWork + $other));
+        return sprintf('It computes the %d layers again in the backward pass: about %d%% more compute per step%s.', $layers, round(100 * $share),
+            $saved === null || $saved <= 0 ? '' : sprintf(', and saves about %.1f GB of activations by the plan\'s estimate', $saved / 1e9));
     }
 
     /**
@@ -173,17 +211,19 @@ final class Trainer
     /** the Inputs that stand for them in the training graph */
     private function inputs(): array
     {
-        return $this->model instanceof Model ? $this->model->inputs : $this->model->parameterInputs();
+        return $this->model instanceof Model ? array_intersect_key($this->model->inputs, $this->model->values) : $this->model->parameterInputs();
     }
 
-    /** writes the weights, the optimizer's state, the step, the optimizer's settings and the loss scale to the directory $dir */
+    /** writes the weights, the optimizer's state, the step, the optimizer's settings and the loss scale to the directory $dir (a Model: its buffers and its Rng's position too) */
     public function save(string $dir): void
     {
         if (!is_dir($dir) && !mkdir($dir, 0777, true)) throw new \RuntimeException("Cannot make the directory $dir");
         $meta = ['trainer.precision' => $this->precision->name] + ($this->model instanceof CausalLM ? ['trainer.model' => (string)$this->model->source] : []);
         if ($this->lossScaler) $meta += ['trainer.loss_scale' => (string)$this->lossScaler->scale, 'trainer.loss_scale_skipped' => (string)$this->lossScaler->skipped];
         $g = end($this->graphs) ?: null;
-        Checkpoint::save("$dir/checkpoint.safetensors", $this->steps, $this->values(), $this->state, null, $this->optimizer, $meta, graph: $g);
+        $buffers = [];
+        if ($this->model instanceof Model) foreach ($this->model->buffers as $k => $v) $buffers["buffer.$k"] = $v;
+        Checkpoint::save("$dir/checkpoint.safetensors", $this->steps, $this->values(), $this->state + $buffers, $this->model instanceof Model ? $this->model->rng : null, $this->optimizer, $meta, graph: $g);
     }
 
     /**
@@ -204,7 +244,11 @@ final class Trainer
         if ($ctx = $c->context()) $opt->context = $ctx;
         $p = $t->values();
         foreach ($c->values as $k => $v) if (isset($p[$k])) { if ($t->model instanceof Model) $t->model->values[$k] = $v; else $t->model->weights->values[$k] = $v; }
-        foreach ($c->state as $k => $v) if (isset($t->state[$k])) $t->state[$k] = $v;
+        foreach ($c->state as $k => $v) {
+            if (isset($t->state[$k])) $t->state[$k] = $v;
+            elseif (str_starts_with($k, 'buffer.') && $t->model instanceof Model && isset($t->model->buffers[substr($k, 7)])) $t->model->buffers[substr($k, 7)] = $v;
+        }
+        if ($t->model instanceof Model && $t->model->rng && ($r = $c->rng())) [$t->model->rng->seed, $t->model->rng->offset] = [$r->seed, $r->offset];
         $t->steps = $c->step;
         return $t;
     }

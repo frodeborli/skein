@@ -59,6 +59,13 @@ struct Dfs {
 		}
 	}
 	uint32_t index(const sk_expr *o) const { return seen.at(o) - 1; }
+	/* the nodes in the order they were made (substitute(): the replacements are then made in the order of the originals, and a
+	 * program's sk_step.made keeps the order it was written in through decompositions) */
+	void by_creation()
+	{
+		std::stable_sort(order.begin(), order.end(), [](const sk_expr *a, const sk_expr *b) { return a->serial < b->serial; });
+		for (uint32_t i = 0; i < order.size(); i++) seen[order[i]] = i + 1;
+	}
 };
 
 Compiled::~Compiled()
@@ -89,6 +96,13 @@ Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim
 	uint32_t nscalars = 0;
 
 	for (sk_expr *r : roots) d.visit(r);
+	std::vector<uint32_t> made(d.order.size());   /* (each step's place among the steps by the order their expressions were made) */
+	{
+		std::vector<uint32_t> ix(d.order.size());
+		for (uint32_t i = 0; i < ix.size(); i++) ix[i] = i;
+		std::stable_sort(ix.begin(), ix.end(), [&](uint32_t a, uint32_t b) { return d.order[a]->serial < d.order[b]->serial; });
+		for (uint32_t r = 0; r < ix.size(); r++) made[ix[r]] = r;
+	}
 	expr_slot.resize(d.order.size());
 	slot_lists.resize(d.order.size());
 	iv_lists.resize(d.order.size());
@@ -98,6 +112,7 @@ Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim
 		sk_expr *x = d.order[oi];
 		sk_step s{};
 
+		s.made = made[oi];
 		s.op = x->op;
 		s.op_name = op_names[x->op];
 		if (x->op == SKOP_INPUT) {
@@ -273,6 +288,7 @@ bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const st
 	bool ok = true;
 
 	for (sk_expr *r : roots) d.visit(r);
+	d.by_creation();
 	for (uint32_t oi = 0; oi < d.order.size() && ok; oi++) {
 		sk_expr *x = d.order[oi], *nv = nullptr;
 
@@ -917,7 +933,8 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 		sk_dim d[SK_MAX_NDIM];
 		sk_expr *e = nullptr;
 		for (int a = 0; a < in[j].ndim && a < SK_MAX_NDIM; a++) { d[a].value = in[j].dims[a]; d[a].symbol = nullptr; d[a].name = nullptr; }
-		if (sk_input(ctx, "#", (sk_dtype)in[j].dtype, in[j].ndim, d, &e) != SK_OK) ok = false; else ph.push_back(e);
+		std::string name = "#" + std::to_string(j);   /* (each its own name: one program cannot have two inputs of one name) */
+		if (sk_input(ctx, name.c_str(), (sk_dtype)in[j].dtype, in[j].ndim, d, &e) != SK_OK) ok = false; else ph.push_back(e);
 	}
 	if (ok && SKOP_IS_NAMED(x->op)) ok = decompose_named(ctx, x, ph, outs);
 	else if (ok && x->ext && x->ext->decompose) {
@@ -927,19 +944,37 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 	for (sk_expr *e : outs) if (!e) ok = false;
 	if (ok) {
 		std::unique_ptr<Bound> b(bound_build(outs, {}));
-		Bound *d = b ? decomposed_chain(ctx, b.get()) : nullptr;
+		Bound *d = !b ? nullptr : x->op == SKOP_SCAN ? b.get() : decomposed_chain(ctx, b.get());   /* (a loop: its iterations as they are, the named operations in them whole, as the backend that runs the loop would claim them) */
 		if (!d) ok = false;
-		for (uint32_t i = 0; ok && i < d->prog->p.nsteps; i++) {
-			const sk_step &s = d->prog->steps[i];
+		uint32_t ns = ok ? d->prog->p.nsteps : 0;
+		const sk_step *st = ok ? d->prog->steps.data() : nullptr;
+		std::vector<uint32_t> at(ns), pos(ns), last(ns, 0);   /* at: the steps in the order they were made (what a backend that schedules runs) */
+		for (uint32_t i = 0; i < ns; i++) at[i] = i;
+		std::stable_sort(at.begin(), at.end(), [&](uint32_t a, uint32_t b) { return st[a].made < st[b].made; });
+		for (uint32_t k = 0; k < ns; k++) pos[at[k]] = k;
+		for (uint32_t i = 0; i < ns; i++) for (uint32_t j = 0; j < st[i].noperands; j++) last[st[i].operands[j]] = std::max(last[st[i].operands[j]], pos[i]);
+		for (uint32_t k = 0; ok && k < d->prog->p.noutputs; k++) last[d->prog->p.outputs[k]] = ns - 1;   /* (its results too: a stacking copy makes them while its rows are alive) */
+		std::vector<uint64_t> freed(ns + 1, 0);
+		uint64_t live = 0, largest = 0;
+		for (uint32_t k = 0; k < ns; k++) {   /* the values alive at once in that order */
+			uint32_t i = at[k];
+			const sk_step &s = st[i];
 			uint64_t n = 1;
-			if (s.kind != SK_STEP_OP || s.op == SKOP_CONSTANT || s.op == SKOP_RESULT) continue;
-			(*ops)++;
-			if (s.dtype < 0 || s.ndim < 0) continue;
-			for (int a = 0; a < s.ndim; a++) n *= s.dims[a] > 0 ? (uint64_t)s.dims[a] : 1;
-			n = (n * desc(s.dtype).bits + 7) / 8;
-			*bytes += n;
-			if (n > *peak) *peak = n;
+			if (s.kind == SK_STEP_OP && s.op != SKOP_CONSTANT && s.op != SKOP_RESULT) {
+				(*ops)++;
+				if (s.dtype >= 0 && s.ndim >= 0) {
+					for (int a = 0; a < s.ndim; a++) n *= s.dims[a] > 0 ? (uint64_t)s.dims[a] : 1;
+					n = (n * desc(s.dtype).bits + 7) / 8;
+					*bytes += n;
+					largest = std::max(largest, n);
+					bool view = s.op == SKOP_RESHAPE || s.op == SKOP_PERMUTE_DIMS || s.op == SKOP_SLICE || s.op == SKOP_BROADCAST_TO;   /* (backends make these views, or read them as they are) */
+					if (!view) { live += n; freed[std::max(last[i], k)] += n; }
+				}
+			}
+			*peak = std::max(*peak, live);
+			live -= freed[k];
 		}
+		*peak += 3 * largest;   /* (the stage's margin, place.c: a backend's temporaries, a few times the largest value) */
 	}
 	for (sk_expr *e : outs) if (e) release(e);
 	for (sk_expr *e : ph) release(e);

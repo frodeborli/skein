@@ -12,8 +12,10 @@ static char *dupstr(const char *s) { size_t n = strlen(s) + 1; char *r = (char *
 
 sk_expr *expr_new(sk_context *ctx, int op, const Type &t, sk_expr **operands, uint32_t n, const int64_t *iv, uint32_t niv, double fv)
 {
+	static std::atomic<uint64_t> made{0};
 	sk_expr *x = new sk_expr;
 
+	x->serial = ++made;
 	x->ctx = ctx;
 	x->op = op;
 	x->t = t;

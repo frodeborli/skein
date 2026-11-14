@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define SKEIN_PLUGIN_ABI_VERSION 4
+#define SKEIN_PLUGIN_ABI_VERSION 5
 
 /* ---- programs: what a backend compiles ----
  *
@@ -132,6 +132,10 @@ typedef struct sk_step {
 	 * A backend that does not claim WHILE_LOOP or COND never gets them: libskein runs the program in parts and drives the loop (or picks the
 	 * branch) itself between the parts. */
 	const struct sk_program *body;
+	/* the step's place in the order the program was written (its expressions made one after another; the steps themselves are in an order of
+	 * their dependencies). A backend that schedules may run the steps in this order: it keeps a gradient next to what it reads, and a layer
+	 * computed again for the backward pass (activation checkpointing) next to its use */
+	uint32_t made;
 } sk_step;
 
 typedef struct sk_dim_range { const char *name; int64_t min, typical, max; } sk_dim_range;
