@@ -121,6 +121,17 @@ function iota(int $ndim, int $axis, int $n, DType $dtype = DType::Int64): Expres
     return reshape(arange(0, $n, 1, $dtype), $shape);
 }
 
+/**
+ * Seeds the library's generator (Skein\train\Rng::default(), torch.manual_seed's equivalent): the layers made after it without an Rng of their own
+ * get the same starting weights for the same seed, and Dropout the same masks. Returns the generator.
+ */
+function seed(int $seed): train\Rng
+{
+    $rng = train\Rng::default();
+    [$rng->seed, $rng->offset, $rng->blocksPerStep] = [$seed, 0, 0];   // (a fresh generator: the graphs made after it count their numbers from 0)
+    return $rng;
+}
+
 /** an upper-left to lower-right triangle of ones: 1 where column <= row + $diagonal (a causal mask of $n by $m) */
 function tril_mask(int $n, int $m, int $diagonal = 0): Expression
 {

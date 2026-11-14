@@ -104,7 +104,7 @@ function gfd_backend_cases(): array
         'cross_entropy [B, T, V], ignore_index, none' => [['a' => $x([2, 3, 11], 3)], fn($i) => [Skein\cross_entropy($i['a'], gfd_ints([2, 3], [0, -100, 10, 3, 3, -100]), 'mean', -100),
             Skein\cross_entropy($i['a'], gfd_ints([2, 3], [0, 1, 10, 3, 3, 2]), 'none')]],
         'adamw' => [['p' => $x([6]), 'g' => $x([6]), 'm' => $x([6], 0.1), 'v' => $x([6], 0.1, 0.2)], fn($i) => Skein\adamw($i['p'], $i['g'], $i['m'], $i['v'], Skein\cast(gfd_ints([], [3]), DType::Float32)->compute(), 0.1, 0.9, 0.99, 1e-3, 0.05)],
-        'attention' => [['q' => $x([1, 4, 3, 16]), 'k' => $x([1, 2, 5, 16]), 'v' => $x([1, 2, 5, 16])], fn($i) => attention($i['q'], $i['k'], $i['v'], less(reshape(Skein\arange(0, 5), [1, 5]), reshape(Skein\arange(0, 3), [3, 1]) + 3))],
+        'attention' => [['q' => $x([1, 4, 3, 16]), 'k' => $x([1, 2, 5, 16]), 'v' => $x([1, 2, 5, 16])], fn($i) => attention($i['q'], $i['k'], $i['v'], less(reshape(Skein\arange(0, 3), [3, 1]) + 2, reshape(Skein\arange(0, 5), [1, 5])))],
         'attention_kv (a dynamic position)' => [['q' => $x([1, 3, 64]), 'k' => $x([1, 3, 32]), 'v' => $x([1, 3, 32]), 'kc' => $x([1, 2, 9, 16]), 'vc' => $x([1, 2, 9, 16]), 'p' => $pos],
             fn($i) => attention_kv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], $i['p'], 4, 2)],
         'causal_conv1d' => [['a' => $x([1, 3, 6]), 's' => $x([1, 6, 3]), 'w' => $x([6, 4])], fn($i) => causal_conv1d($i['a'], $i['s'], $i['w'], true)],

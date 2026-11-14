@@ -5,7 +5,7 @@ use Buffers\Tensor;
 use Skein\Expression;
 
 /** torch.nn.GELU: 0.5 x (1 + erf(x / sqrt 2)); $approximate: the tanh form */
-final class GELU extends Module
+final class GELU extends Layer
 {
     public function __construct(public readonly bool $approximate = false)
     {

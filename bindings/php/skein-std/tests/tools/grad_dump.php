@@ -71,7 +71,7 @@ $cases = [
     'rope_partial_pairs' => [['x' => r64([1, 2, 3, 8])], fn($i) => [Skein\rope($i['x'], i64([1, 2, 3]), 500.0, 4, true)], ['positions' => '1,2,3', 'theta' => 500.0, 'rd' => 4, 'interleaved' => 1]],
     'attention' => [['q' => r64([1, 4, 3, 8]), 'k' => r64([1, 2, 5, 8]), 'v' => r64([1, 2, 5, 6])], fn($i) => [Skein\attention($i['q'], $i['k'], $i['v'])], []],
     'attention_masked' => [['q' => r64([1, 4, 3, 8]), 'k' => r64([1, 2, 5, 8]), 'v' => r64([1, 2, 5, 6])],
-        fn($i) => [Skein\attention($i['q'], $i['k'], $i['v'], Skein\less(Skein\reshape(Skein\arange(0, 5), [1, 5]), Skein\reshape(Skein\arange(0, 3), [3, 1]) + 3))], ['offset' => 2]],
+        fn($i) => [Skein\attention($i['q'], $i['k'], $i['v'], Skein\less(Skein\reshape(Skein\arange(0, 3), [3, 1]) + 2, Skein\reshape(Skein\arange(0, 5), [1, 5])))], ['offset' => 2]],
     'attention_kv' => [['q' => r64([1, 3, 32]), 'k' => r64([1, 3, 16]), 'v' => r64([1, 3, 16]), 'kc' => r64([1, 2, 9, 8]), 'vc' => r64([1, 2, 9, 8])],
         fn($i) => Skein\attention_kv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], i64([4]), 4, 2), ['pos' => 4, 'heads' => 4, 'kv_heads' => 2, 'window' => 0, 'layout' => 'heads']],
     'attention_kv_positions_window' => [['q' => r64([1, 3, 32]), 'k' => r64([1, 3, 16]), 'v' => r64([1, 3, 16]), 'kc' => r64([1, 9, 2, 8]), 'vc' => r64([1, 9, 2, 8])],

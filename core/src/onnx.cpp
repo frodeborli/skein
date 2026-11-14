@@ -669,18 +669,18 @@ Out gqa(B &b, const In &in, const Attrs &a, bool shared)
 		if (group == 1) return t;
 		return b.reshape(b.broadcast_to(b.reshape(t, { bb, kvHeads, 1, total, d }), { bb, kvHeads, group, total, d }), { bb, heads, total, d });
 	};
-	/* query i of batch b is at position seqlens_k[b] + 1 - s + i: it sees the keys at positions up to its own */
+	/* query i of batch b is at position seqlens_k[b] + 1 - s + i: it sees the keys at positions up to its own (masked: those after it) */
 	Ref qpos0 = b.add(b.reshape(b.cast(seqlensK, SK_INT64), { bb, 1, 1, 1 }), b.sub(b.reshape(b.arange(int64_t(0), s.opd(), int64_t(1), SK_INT64), { 1, 1, s, 1 }), b.sub(s.opd(), int64_t(1))));
 	Ref kpos0 = b.reshape(b.arange(int64_t(0), total.opd(), int64_t(1), SK_INT64), { 1, 1, 1, total });
 	double softcap = af(a, "softcap", 0.0);
 	if (softcap <= 0.0) {   /* the named attention (grouped heads, a Bool mask) */
-		Ref out = b.apply("attention", { q4, presentK, presentV, b.less(kpos0, b.add(qpos0, int64_t(1))) }, { Builder::a_float("scale", scale) });
+		Ref out = b.apply("attention", { q4, presentK, presentV, b.less(qpos0, kpos0) }, { Builder::a_float("scale", scale) });
 		return { b.reshape(b.permute_dims(out, { 0, 2, 1, 3 }), { bb, s, hidden }), presentK, presentV };
 	}
 	Ref kk = expand(presentK), vv = expand(presentV);
 	Ref scores = b.mul(b.matmul(q4, b.permute_dims(kk, { 0, 1, 3, 2 })), scale);
 	if (softcap > 0.0) scores = b.mul(b.un("tanh", b.div(scores, softcap)), softcap);
-	/* query i of batch b is at position seqlens_k[b] + 1 - s + i: it sees the keys at positions up to its own */
+	/* query i of batch b is at position seqlens_k[b] + 1 - s + i: it sees the keys at positions up to its own (masked: those after it) */
 	Ref qpos = b.add(b.reshape(b.cast(seqlensK, SK_INT64), { bb, 1, 1, 1 }), b.sub(b.reshape(b.arange(int64_t(0), s.opd(), int64_t(1), SK_INT64), { 1, 1, s, 1 }), b.sub(s.opd(), int64_t(1))));
 	Ref kpos = b.reshape(b.arange(int64_t(0), total.opd(), int64_t(1), SK_INT64), { 1, 1, 1, total });
 	scores = b.where(b.less(kpos, b.add(qpos, int64_t(1))), scores, -INFINITY);

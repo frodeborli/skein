@@ -1,6 +1,6 @@
 """PyTorch models whose state_dicts skein-std's layer objects load (ModulesTest.php): an nn.Sequential CNN (its batch norm trained a few steps,
 so its running statistics and step count are its own) and a sequence model (Embedding, LSTM, GRU, LayerNorm, MultiheadAttention, GroupNorm,
-Linear). Writes the two state_dicts as safetensors (by hand: no safetensors package needed) and, in a JSON file, the inputs and the outputs of
+Linear; its attention also with PyTorch's boolean attn_mask and key_padding_mask). Writes the two state_dicts as safetensors (by hand: no safetensors package needed) and, in a JSON file, the inputs and the outputs of
 each model not training. Run with a Python that has torch: python -I modules_torch.py <dir>"""
 import json, struct, sys
 import torch, torch.nn as nn
@@ -44,6 +44,15 @@ x = torch.randn(2, 3, 8, 8)
 tokens = torch.tensor([[1, 4, 2, 9, 0], [3, 3, 7, 5, 8]])
 with torch.no_grad():
     ref = {'cnn': {'x': x.flatten().tolist(), 'y': cnn(x).flatten().tolist()}, 'seq': {'tokens': tokens.flatten().tolist(), 'y': seq(tokens).flatten().tolist()}}
+# SeqNet's MultiheadAttention with boolean masks (true: not looked at): an attn_mask [T, S], a key_padding_mask [B, S], both
+y = torch.randn(2, 5, 8)
+attn_mask = torch.tensor([[0, 1, 0, 1, 1], [0, 0, 1, 0, 1], [1, 0, 0, 0, 1], [0, 1, 1, 0, 0], [0, 0, 0, 1, 0]], dtype=torch.bool)
+padding = torch.tensor([[0, 0, 0, 0, 0], [0, 0, 0, 1, 1]], dtype=torch.bool)
+with torch.no_grad():
+    ref['mha'] = {'y': y.flatten().tolist(), 'attn_mask': attn_mask.flatten().int().tolist(), 'key_padding_mask': padding.flatten().int().tolist(),
+                  'attn': seq.attn(y, y, y, attn_mask=attn_mask, need_weights=False)[0].flatten().tolist(),
+                  'padding': seq.attn(y, y, y, key_padding_mask=padding, need_weights=False)[0].flatten().tolist(),
+                  'both': seq.attn(y, y, y, attn_mask=attn_mask, key_padding_mask=padding, need_weights=False)[0].flatten().tolist()}
 save(f'{out}/torch-cnn.safetensors', cnn.state_dict())
 save(f'{out}/torch-seq.safetensors', seq.state_dict())
 json.dump(ref, open(f'{out}/torch-modules.json', 'w'))

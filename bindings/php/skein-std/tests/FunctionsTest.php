@@ -136,7 +136,7 @@ t('attention: GQA agrees with a direct computation; causal mask; cache_set', fun
     $q = F([1, 0, 0, 1, 1, 1, -1, 1], [1, 2, 2, 2]);      // [B=1, Hq=2, Tq=2, D=2]
     $k = F([1, 0, 0, 1, 1, 1], [1, 1, 3, 2]);
     $v = F([1, 2, 3, 4, 5, 6], [1, 1, 3, 2]);
-    $mask = Skein\tril_mask(2, 3, 1);                     // query i sees keys <= i + 1
+    $mask = Skein\logical_not(Skein\tril_mask(2, 3, 1));  // masked: query i may not look at the keys > i + 1
     $got = flat(Skein\attention($q, $k, $v, $mask));
     $qs = [[[1, 0], [0, 1]], [[1, 1], [-1, 1]]];
     $ks = [[1, 0], [0, 1], [1, 1]]; $vs = [[1, 2], [3, 4], [5, 6]];
@@ -200,7 +200,7 @@ foreach ([1, 3] as $T) {
         $positions = Skein\iota(1, 0, $T) + $pos;
         $kc = $T === 1 ? Skein\cache_set($in['kc'], $k4, I([$pos])) : Skein\cache_set_chunk($in['kc'], $k4, $positions);
         $vc = $T === 1 ? Skein\cache_set($in['vc'], $v4, I([$pos])) : Skein\cache_set_chunk($in['vc'], $v4, $positions);
-        $mask = Skein\less(Skein\iota(2, 1, $MAX), Skein\reshape($positions, [$T, 1]) + 1);
+        $mask = Skein\less(Skein\reshape($positions, [$T, 1]), Skein\iota(2, 1, $MAX));   // masked: the keys after each token
         $want = flat(Skein\reshape(Skein\permute_dims(Skein\attention($q4, $kc, $vc, $mask), [0, 2, 1, 3]), [1, $T, $H * $D]));
         $ref = $g->withBackend('reference')->compute($in);
         close(flat($ref[0]), $want, 1e-5, 'output');

@@ -20,6 +20,16 @@ final class Rng
     {
     }
 
+    /**
+     * The library's generator: what a layer draws its starting weights from, and a Dropout its masks, when given no Rng of its own (seed 0 until
+     * Skein\seed() sets one). One object for the process, so the layers made before a Skein\seed() see its new seed too.
+     */
+    public static function default(): self
+    {
+        static $rng = new self();
+        return $rng;
+    }
+
     private function base(int $blocks): Expression
     {
         $this->seedIn ??= new Input('rng.seed', DType::Int64, []);

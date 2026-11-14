@@ -233,16 +233,16 @@ function mlp(Tensor|Expression $x, array $p, string $activation = 'gelu'): Expre
 /**
  * A pre-norm transformer block (GPT-2's): x + proj(attention(ln1(x))), then + mlp(ln2(...)); x [B, T, D], $heads heads, causal. $p: ln1.weight, ln1.bias,
  * attn.weight [3D, D], attn.bias, proj.weight, proj.bias, ln2.weight, ln2.bias, fc1.*, fc2.* (mlp()). Dropout ($rng, $p_drop) after the attention
- * and the MLP when training. $mask: which keys each position sees (Bool [T, T] or [B, 1, T, T], true: seen; an encoder's padding), as attention()'s.
+ * and the MLP when training. $masked: which keys each position may NOT look at (Bool [T, T] or [B, 1, T, T], true: masked, PyTorch's boolean attn_mask; an encoder's padding), as attention()'s.
  */
 function transformer_block(Tensor|Expression $x, array $p, int $heads, bool $causal = true, ?Rng $rng = null, float $pDrop = 0.0, string $activation = 'gelu_tanh',
-    Tensor|Expression|null $mask = null): Expression
+    Tensor|Expression|null $masked = null): Expression
 {
     [$b, $t, $d] = $x->shape->toArray();
     $hd = intdiv($d, $heads);
     $qkv = linear(layer_norm($x, $p['ln1.weight'], $p['ln1.bias'] ?? null), $p['attn.weight'], $p['attn.bias'] ?? null);
     $part = fn(int $k) => permute_dims(reshape(slice($qkv, [[null, null], [null, null], [$k * $d, ($k + 1) * $d]]), [$b, $t, $heads, $hd]), [0, 2, 1, 3]);
-    $a = reshape(permute_dims(attention($part(0), $part(1), $part(2), $mask, null, $causal), [0, 2, 1, 3]), [$b, $t, $d]);
+    $a = reshape(permute_dims(attention($part(0), $part(1), $part(2), $masked, null, $causal), [0, 2, 1, 3]), [$b, $t, $d]);
     $a = linear($a, $p['proj.weight'], $p['proj.bias'] ?? null);
     if ($rng) $a = dropout($a, $pDrop, $rng);
     $x = $x + $a;

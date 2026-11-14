@@ -5,12 +5,12 @@ use Buffers\Tensor;
 use Skein\Expression;
 
 /** torch.nn.Sequential: the layers one after another, each given the previous one's result; its values named by position ("0.weight", "1.running_mean") */
-final class Sequential extends Module
+final class Sequential extends Layer
 {
-    /** @var list<Module> */
+    /** @var list<Layer> */
     public array $layers;
 
-    public function __construct(Module ...$layers)
+    public function __construct(Layer ...$layers)
     {
         $this->layers = array_values($layers);
     }

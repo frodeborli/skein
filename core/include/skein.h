@@ -596,7 +596,8 @@ SK_API sk_status sk_graph_eager(sk_graph *g, const sk_binding *inputs, size_t ni
  * current. An input without a binding: SK_E_VALUE. */
 SK_API sk_status sk_expr_eager(sk_expr *e, const sk_binding *inputs, size_t ninputs, const sk_backend_spec *backend, uint64_t generation, const DLManagedTensorVersioned **value);
 SK_API sk_status sk_graph_find_nonfinite(sk_graph *g, const sk_binding *inputs, size_t ninputs, const sk_eager_options *opts, char **json_out);
-/* The identity of the devices of all loaded backends: a device profile carries it, and is stale when it differs. sk_free_string. */
+/* The identity of the devices of all loaded backends and of the drivers (the kernel release, NVIDIA's module version): a device profile carries
+ * it, and is stale when it differs. sk_free_string. */
 SK_API sk_status sk_devices_fingerprint(sk_context *ctx, char **out);
 
 /* ONNX import/export (the importer lives in libskein). */

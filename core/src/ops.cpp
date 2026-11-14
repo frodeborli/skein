@@ -415,7 +415,7 @@ Ref attention(Dec &b, const Ref &q, const Ref &k, const Ref &v, const Ref *mask,
 
 	if (mask) {
 		Ref m = ndim(*mask) == 2 ? b.reshape(*mask, { 1, 1, 1, tq, s }) : b.reshape(*mask, { bb, 1, 1, tq, s });
-		sc = b.add(sc, b.where(m, b.full(Items{}, 0.0, c), -INFINITY));   /* (an additive mask: the select on [Tq, S] only; sc + 0 is sc, sc - inf is -inf) */
+		sc = b.add(sc, b.where(m, -INFINITY, b.full(Items{}, 0.0, c)));   /* true: masked, not looked at (PyTorch's attn_mask); an additive mask: the select on [Tq, S] only, sc + 0 is sc, sc - inf is -inf */
 	}
 	Ref e = b.ex(b.sub(sc, b.max1(sc, 4, true)));
 	Ref p = b.div(e, b.sum1(e, 4, true));
@@ -448,8 +448,8 @@ std::vector<Ref> attention_kv_slots(Dec &b, const std::vector<Ref> &o, const Att
 	Ref kc = write(k, kp), vc = write(v, vp);
 	Ref kh = bypos ? b.permute_dims(kc, { 0, 2, 1, 3 }) : kc, vh = bypos ? b.permute_dims(vc, { 0, 2, 1, 3 }) : vc;
 	Ref qp = b.add(b.reshape(p, { bb, 1, 1, 1 }), b.iota(4, 2, t)), km = b.iota(4, 3, mx);
-	Ref mask = b.less(km, b.add(qp, 1));                                                     /* [B, 1, T, MAX] */
-	if (int64_t w = attr_i(at, "window")) mask = b.bin("bitwise_and", mask, b.less(b.sub(qp, w), km));
+	Ref mask = b.less(qp, km);                                                               /* [B, 1, T, MAX]: masked, the keys after the token */
+	if (int64_t w = attr_i(at, "window")) mask = b.bin("bitwise_or", mask, b.less(km, b.sub(qp, w - 1)));   /* and those window or more before it */
 	Ref q4 = b.permute_dims(b.reshape(q, { bb, t, h, d }), { 0, 2, 1, 3 });
 	std::vector<sk_attr> sa{ Builder::a_float("scale", attr_f(at, "scale")) };
 	Ref a = b.apply("attention", { q4, kh, vh, mask }, sa);
@@ -557,11 +557,11 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 	}
 	case SKOP_ATTENTION: {
 		if (!attr_i(at, "causal")) return { attention(b, o[0], o[1], o[2], o.size() > 3 ? &o[3] : nullptr, attr_f(at, "scale")) };
-		/* causal: query i (of Tq, the last Tq of the S keys' positions) sees the keys j <= i + S - Tq; and the mask, when there is one */
+		/* causal: query i (of Tq, the last Tq of the S keys' positions) sees the keys j <= i + S - Tq (masked: j > i + S - Tq); and the mask, when there is one */
 		Items qd = b.dims(o[0]), kd = b.dims(o[1]);
 		Ref qi = b.add(b.iota(2, 0, qd[2]), b.sub(kd[2].opd(), qd[2].opd())), kj = b.iota(2, 1, kd[2]);
-		Ref m = b.less(kj, b.add(qi, 1));
-		if (o.size() > 3) m = b.bin("bitwise_and", o[3], m);
+		Ref m = b.less(qi, kj);
+		if (o.size() > 3) m = b.bin("bitwise_or", o[3], m);
 		return { attention(b, o[0], o[1], o[2], &m, attr_f(at, "scale")) };
 	}
 	case SKOP_SET_ROWS: {   /* slot s takes the row j(s) = the last b with idx[b] == s, where there is one: where(any_b, take(rows, j), pool) (exact for every dtype) */
@@ -597,8 +597,8 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 			vh = vc2 = b.update_slice(vc, v4, { 0, 0, Item(p), 0 });
 		}
 		Ref qp = b.add(b.reshape(pos, { 1, 1 }), b.iota(2, 0, t)), km = b.iota(2, 1, mx);
-		Ref mask = b.less(km, b.add(qp, 1));   /* [T, MAX]: key m is visible to the token at p + i when m <= p + i */
-		if (int64_t w = attr_i(at, "window")) mask = b.bin("bitwise_and", mask, b.less(b.sub(qp, w), km));   /* and p + i - m < window */
+		Ref mask = b.less(qp, km);   /* [T, MAX]: key m is masked for the token at p + i when m > p + i */
+		if (int64_t w = attr_i(at, "window")) mask = b.bin("bitwise_or", mask, b.less(km, b.sub(qp, w - 1)));   /* and when p + i - m >= window */
 		std::vector<sk_attr> sa{ Builder::a_float("scale", attr_f(at, "scale")) };
 		Ref a = b.apply("attention", { q4, kh, vh, mask }, sa);
 		return { b.reshape(b.permute_dims(a, { 0, 2, 1, 3 }), { bb, t, Item(h * d) }), kc2, vc2 };

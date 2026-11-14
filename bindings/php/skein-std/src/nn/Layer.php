@@ -10,14 +10,14 @@ use Skein\train\Rng;
  * is callable ($y = $layer($x)) and calls those functions with its own values.
  *
  * Its parts are its public properties: a Tensor is a weight (trained), unless bufferNames() lists it (kept, not trained: batch norm's running
- * statistics); a Module is a child layer, an array of Modules a list of them. The names of the values are the property names joined with dots,
+ * statistics); a Layer is a child layer, an array of Layers a list of them. The names of the values are the property names joined with dots,
  * as PyTorch's state_dict names them ("conv1.weight", "bn1.running_mean", "blocks.0.ln1.weight"), so a checkpoint PyTorch saved loads into an
  * equivalent model (load()).
  *
  * train() and eval() switch every layer of the tree (dropout, batch norm's statistics). A layer that updates a buffer in training says so with
  * updated(); the Trainer writes the new value after the step.
  */
-abstract class Module
+abstract class Layer
 {
     /** training (dropout on, batch norm with the batch's statistics) or not */
     public bool $training = true;
@@ -34,17 +34,17 @@ abstract class Module
     public function __call(string $name, array $args): mixed
     {
         $layer = public_properties($this)[$name] ?? null;
-        if (!$layer instanceof Module) throw new \BadMethodCallException(static::class . " has no method or layer '$name'");
+        if (!$layer instanceof Layer) throw new \BadMethodCallException(static::class . " has no method or layer '$name'");
         return $layer(...$args);
     }
 
-    /** this layer's children by name: its public Module properties, and the Modules of its public array properties ("<property>.<index>") */
+    /** this layer's children by name: its public Layer properties, and the Layers of its public array properties ("<property>.<index>") */
     public function children(): array
     {
         $c = [];
         foreach (public_properties($this) as $k => $v) {
-            if ($v instanceof Module) $c[$k] = $v;
-            elseif (is_array($v)) foreach ($v as $i => $m) if ($m instanceof Module) $c["$k.$i"] = $m;
+            if ($v instanceof Layer) $c[$k] = $v;
+            elseif (is_array($v)) foreach ($v as $i => $m) if ($m instanceof Layer) $c["$k.$i"] = $m;
         }
         return $c;
     }
@@ -76,7 +76,7 @@ abstract class Module
         return $r;
     }
 
-    /** the layer of the tree that owns the value $name, and the property: [Module, property] */
+    /** the layer of the tree that owns the value $name, and the property: [Layer, property] */
     private function owner(string $name): array
     {
         $m = $this;

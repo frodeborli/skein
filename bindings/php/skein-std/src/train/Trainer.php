@@ -4,10 +4,10 @@ namespace Skein\train;
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Graph, Input};
 use Skein\models\CausalLM;
-use Skein\nn\Module;
+use Skein\nn\Layer;
 
 /**
- * Trains a model: one call of step() per batch. The model is layers (a Skein\nn\Module), a Model (any function of trainable values) or a language
+ * Trains a model: one call of step() per batch. The model is layers (a Skein\nn\Layer), a Model (any function of trainable values) or a language
  * model (CausalLM); a batch is any named tensors, and the loss any function of the model's outputs and the batch.
  *
  *   $net = new Net($rng);                                                       // examples/train_cnn.php
@@ -39,10 +39,10 @@ use Skein\nn\Module;
  */
 final class Trainer
 {
-    /** the model being trained: the Model given, or the trainable copy of a CausalLM (CausalLM::trainable(): its parameters() are the weights), or the Model a Module's layers make */
+    /** the model being trained: the Model given, or the trainable copy of a CausalLM (CausalLM::trainable(): its parameters() are the weights), or the Model a Layer's layers make */
     public readonly CausalLM|Model $model;
-    /** the layers given (a Module), null: none; training writes into their weights and buffers */
-    public readonly ?Module $module;
+    /** the layers given (a Layer), null: none; training writes into their weights and buffers */
+    public readonly ?Layer $layer;
     /** steps done so far */
     public int $steps = 0;
     /** the dtype a CausalLM computes in (a Model: Float32 unless given; its function decides) */
@@ -64,7 +64,7 @@ final class Trainer
 
     /**
      * @param \Closure $loss fn(array $out, array $batch): Expression, the loss to make smaller: $out the model's outputs (a CausalLM's 'logits':
-     *        [T, vocab] or [B, T, vocab]), $batch the batch's values as graph inputs, under the keys step() gets. A Module: fn(array $batch), which
+     *        [T, vocab] or [B, T, vocab]), $batch the batch's values as graph inputs, under the keys step() gets. A Layer: fn(array $batch), which
      *        calls the layers itself (fn($b) => cross_entropy($net($b['images']), $b['labels']))
      * @param ?DType $precision the dtype a CausalLM computes in (null: measured, training_precision())
      * @param LossScaler|bool|null $lossScaling a scaler, false for none, null: one when the model computes in Float16
@@ -74,7 +74,7 @@ final class Trainer
      * @param ?bool $checkpointLayers activation checkpointing (CausalLM::$checkpointLayers) on or off; null: on when the step does not fit the
      *        devices without it or fits fewer devices with it (with a placement over devices; one backend: off)
      */
-    public function __construct(CausalLM|Model|Module $model, private \Closure $loss, public readonly Optimizer $optimizer = new AdamW(), public readonly ?Schedule $schedule = null,
+    public function __construct(CausalLM|Model|Layer $model, private \Closure $loss, public readonly Optimizer $optimizer = new AdamW(), public readonly ?Schedule $schedule = null,
         ?DType $precision = null, LossScaler|bool|null $lossScaling = null, ?array $devices = null, ?string $backend = null, array $backendOptions = [],
         public readonly ?bool $checkpointLayers = null)
     {
@@ -82,11 +82,11 @@ final class Trainer
         $this->precision = $precision ?? ($measure && $model instanceof CausalLM ? self::measuredPrecision($measure) : DType::Float32);
         $this->lossScaler = $lossScaling instanceof LossScaler ? $lossScaling : ($lossScaling === false || ($lossScaling === null && $this->precision !== DType::Float16) ? null : new LossScaler());
         $this->optimizer->lossScaler = $this->lossScaler;
-        $this->module = $model instanceof Module ? $model : null;
-        if ($model instanceof Module) {   /* the layers as a Model: their weights the values (the same tensors), their buffers, their Rng; the loss calls the layers */
+        $this->layer = $model instanceof Layer ? $model : null;
+        if ($model instanceof Layer) {   /* the layers as a Model: their weights the values (the same tensors), their buffers, their Rng; the loss calls the layers */
             $user = $loss;
             $model = new Model($model->parameters(), function (array $p, array $b, bool $training) use ($user) {
-                [$l, $buffers] = $this->module->with($p, $training, fn() => $user($b));
+                [$l, $buffers] = $this->layer->with($p, $training, fn() => $user($b));
                 return ['loss' => $l, 'buffers' => $buffers];
             }, $model->buffers(), $model->rng());
             $this->loss = fn(array $out) => $out['loss'];
@@ -247,7 +247,7 @@ final class Trainer
      * are code, so they are given again, and so is a Model (its function); a CausalLM defaults to the checkpoint's model directory. The other
      * arguments are the constructor's.
      */
-    public static function resume(string $dir, \Closure $loss, CausalLM|Model|Module|null $model = null, ?Schedule $schedule = null, ?array $devices = null,
+    public static function resume(string $dir, \Closure $loss, CausalLM|Model|Layer|null $model = null, ?Schedule $schedule = null, ?array $devices = null,
         ?string $backend = null, array $backendOptions = []): self
     {
         $c = Checkpoint::load("$dir/checkpoint.safetensors");
@@ -256,7 +256,7 @@ final class Trainer
         $opt = Optimizer::fromConfig($m['optimizer'], json_decode($m['optimizer.config'], true, 512, JSON_THROW_ON_ERROR));
         $scaler = isset($m['trainer.loss_scale']) ? new LossScaler((float)$m['trainer.loss_scale']) : false;
         if ($scaler) $scaler->skipped = (int)($m['trainer.loss_scale_skipped'] ?? 0);
-        if ($model instanceof Module) {   /* (the layers get the saved values; the Trainer's Model is made of them) */
+        if ($model instanceof Layer) {   /* (the layers get the saved values; the Trainer's Model is made of them) */
             $saved = $c->values;
             foreach ($c->state as $k => $v) if (str_starts_with($k, 'buffer.')) $saved[substr($k, 7)] = $v;
             $model->load($saved);
@@ -264,10 +264,10 @@ final class Trainer
         $t = new self($model, $loss, $opt, $schedule, constant(DType::class . '::' . $m['trainer.precision']), $scaler, $devices, $backend, $backendOptions);
         if ($ctx = $c->context()) $opt->context = $ctx;
         $p = $t->values();
-        if (!$t->module) foreach ($c->values as $k => $v) if (isset($p[$k])) { if ($t->model instanceof Model) $t->model->values[$k] = $v; else $t->model->weights->values[$k] = $v; }
+        if (!$t->layer) foreach ($c->values as $k => $v) if (isset($p[$k])) { if ($t->model instanceof Model) $t->model->values[$k] = $v; else $t->model->weights->values[$k] = $v; }
         foreach ($c->state as $k => $v) {
             if (isset($t->state[$k])) $t->state[$k] = $v;
-            elseif (!$t->module && str_starts_with($k, 'buffer.') && $t->model instanceof Model && isset($t->model->buffers[substr($k, 7)])) $t->model->buffers[substr($k, 7)] = $v;
+            elseif (!$t->layer && str_starts_with($k, 'buffer.') && $t->model instanceof Model && isset($t->model->buffers[substr($k, 7)])) $t->model->buffers[substr($k, 7)] = $v;
         }
         if ($t->model instanceof Model && $t->model->rng && ($r = $c->rng())) [$t->model->rng->seed, $t->model->rng->offset] = [$r->seed, $r->offset];
         $t->steps = $c->step;

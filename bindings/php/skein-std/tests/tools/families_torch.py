@@ -57,8 +57,8 @@ def vit_fwd(p, buf, b, training):
 
 def bert_fwd(p, buf, b, training):
     tok = b['tokens']; n, t = tok.shape
-    keys = b['attend'].bool()                          # [N, T]: true for a real token, false for padding
-    mask = keys[:, None, None, :].expand(n, 1, t, t)  # each position sees the real tokens
+    pad = b['padding']                                 # [N, T]: torch.nn.MultiheadAttention's key_padding_mask (true: padding, not looked at)
+    mask = ~pad[:, None, None, :].expand(n, 1, t, t)  # (scaled_dot_product_attention's bool mask is the other way: true takes part)
     h = F.layer_norm(p['tok_emb'][tok] + p['pos_emb'], (16,), p['emb_ln.weight'], p['emb_ln.bias'])
     for i in range(2): h = block(h, p, f'blocks.{i}.', 2, mask)
     logits = F.linear(F.layer_norm(h, (16,), p['ln.weight'], p['ln.bias']), p['head.weight'], p['head.bias'])
@@ -138,8 +138,8 @@ def fams():
     targets = torch.tensor([[5, 7, 2, 9, 4, 3, 8, 6], [4, 10, 3, 11, 5, 2, 0, 0]])
     predict = torch.tensor([[0, 1, 0, 0, 1, 0, 0, 0], [0, 0, 1, 0, 0, 1, 0, 0]], dtype=dt)
     tokens = torch.where(predict.bool(), torch.tensor(1), targets)   # (1: the mask token)
-    attend = torch.tensor([[1] * 8, [1] * 6 + [0] * 2], dtype=dt)
-    f['bert'] = (bert_fwd, pb, {}, {'tokens': tokens, 'targets': targets, 'predict': predict, 'attend': attend})
+    padding = torch.tensor([[False] * 8, [False] * 6 + [True] * 2])
+    f['bert'] = (bert_fwd, pb, {}, {'tokens': tokens, 'targets': targets, 'predict': predict, 'padding': padding})
     pr = {}
     for pre, i in (('lstm.', 4), ('gru.', 6)):
         g = 4 if pre == 'lstm.' else 3
@@ -157,7 +157,7 @@ def fams():
                 {'x': rnd(8, 12, s=1), 'eps': rnd(8, 4, s=1)})
     return f
 
-def flat(t): return {'shape': list(t.shape), 'dtype': 'int64' if not t.is_floating_point() else 'float', 'data': t.flatten().tolist()}
+def flat(t): return {'shape': list(t.shape), 'dtype': 'bool' if t.dtype == torch.bool else 'int64' if not t.is_floating_point() else 'float', 'data': t.flatten().tolist()}
 
 out = {'lr': LR, 'steps': STEPS, 'alpha_bar': ALPHA_BAR}
 for name, (fwd, p0, buf0, batch) in fams().items():

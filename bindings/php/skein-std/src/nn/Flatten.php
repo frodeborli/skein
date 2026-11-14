@@ -5,7 +5,7 @@ use Buffers\Tensor;
 use Skein\Expression;
 
 /** torch.nn.Flatten: the axes from $start on as one ([N, C, H, W] -> [N, C H W]) */
-final class Flatten extends Module
+final class Flatten extends Layer
 {
     public function __construct(public readonly int $start = 1)
     {

@@ -8,7 +8,7 @@ use Skein\Expression;
  * torch.nn.BatchNorm2d: x [N, C, H, W] normalised per channel; training: with the batch's statistics, and the running ones moved toward them;
  * not training: with the running ones. Weights weight, bias [C]; buffers running_mean, running_var [C], num_batches_tracked (the steps trained)
  */
-final class BatchNorm2d extends Module
+final class BatchNorm2d extends Layer
 {
     public Tensor|Expression $weight, $bias, $running_mean, $running_var, $num_batches_tracked;
 

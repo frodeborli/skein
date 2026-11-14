@@ -5,7 +5,7 @@ use Buffers\Tensor;
 use Skein\Expression;
 
 /** torch.nn.LayerNorm over the last axis: weight [D] (ones), bias [D] (zeros) */
-final class LayerNorm extends Module
+final class LayerNorm extends Layer
 {
     public Tensor|Expression $weight, $bias;
 

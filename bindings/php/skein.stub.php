@@ -367,8 +367,8 @@ function softplus(\Buffers\Tensor|Expression $x): Expression {}
 function rope(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $positions, float $theta, int $rotaryDim = 0, bool $interleaved = false, array $scaling = []): Expression {}
 /** rotary position embedding with given tables (custom position schemes): x cos + rotate(x) sin over the first $rotaryDim features (0: all), rotate = [-x2, x1] of the halves (or of the pairs, $interleaved); $cos, $sin: $rotaryDim features, broadcastable */
 function rope_tables(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $cos, \Buffers\Tensor|Expression $sin, int $rotaryDim = 0, bool $interleaved = false): Expression {}
-/** softmax(q k^T * scale, masked) v: q [B, Hq, Tq, D], k [B, Hk, S, D], v [B, Hk, S, Dv] (grouped heads), mask Bool [Tq, S] or [B, 1, Tq, S] (true: visible); scale default 1 / sqrt(D); $causal: query i sees the keys j <= i + S - Tq (with a mask too: both) */
-function attention(\Buffers\Tensor|Expression $q, \Buffers\Tensor|Expression $k, \Buffers\Tensor|Expression $v, \Buffers\Tensor|Expression|null $mask = null, ?float $scale = null, bool $causal = false): Expression {}
+/** softmax(q k^T * scale, masked) v: q [B, Hq, Tq, D], k [B, Hk, S, D], v [B, Hk, S, Dv] (grouped heads); $masked Bool [Tq, S] or [B, 1, Tq, S], true where a query may NOT look at a key (PyTorch's boolean attn_mask; a padding key: true); scale default 1 / sqrt(D); $causal: query i sees only the keys j <= i + S - Tq (with $masked too: either masks) */
+function attention(\Buffers\Tensor|Expression $q, \Buffers\Tensor|Expression $k, \Buffers\Tensor|Expression $v, \Buffers\Tensor|Expression|null $masked = null, ?float $scale = null, bool $causal = false): Expression {}
 /**
  * causal attention over a key/value cache [B, Hk, MAX, D] with the new keys and values (q, k, v [B, T, H*D]) written at $position (Int64 [1]): [output [B, T, Hq*D], key cache, value cache];
  * $window > 0: the token at p sees the keys p - $window + 1 .. p only; $cacheLayout "heads" ([B, Hk, MAX, D]) or "positions" ([B, MAX, Hk, D]: a position's keys of all heads together,

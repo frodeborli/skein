@@ -87,8 +87,8 @@ function decoder_blocks(int $n): array
     $seen = new SplObjectStorage(); $ops = 0; $stack = [$h];
     while ($stack) {
         $e = array_pop($stack);
-        if (!$e instanceof Skein\Expression || $seen->contains($e)) continue;
-        $seen->attach($e);
+        if (!$e instanceof Skein\Expression || isset($seen[$e])) continue;
+        $seen[$e] = true;
         $ops++;
         foreach ($e->inputs as $i) $stack[] = $i;
     }
@@ -183,12 +183,12 @@ function measure(array $t, bool $thorough): array
 
     // the link to the host
     if ($dev && !$t['unified']) {
-        $nb = 1 << 25;
-        $host = filled(DType::Int8, [$nb]);
+        $nb = 1 << 25;   // Float32, as libskein's own link probe: a backend may hold other dtypes converted (ggml holds Int8 as Int32, converted on
+        $host = filled(DType::Float32, [$nb / 4]);   // the host value by value), and Int8 measured ggml's link 20 times too slow (0.1 GB/s)
         $up = timeit(fn() => $host->to($dev), 2, 5);
         $d = $host->to($dev);
         $down = timeit(fn() => $d->to(CpuDevice::get()), 2, 5);
-        $small = filled(DType::Int8, [4]);
+        $small = filled(DType::Float32, [4]);
         $sm = timeit(function () use ($small, $dev) { $small->to($dev)->to(CpuDevice::get()); }, 5, 41);
         $r['link_gbps'] = $up && $down ? round(2 / (1 / ($nb / $up / 1e9) + 1 / ($nb / $down / 1e9)), 2) : null;
         $r['link_up_gbps'] = $up ? round($nb / $up / 1e9, 2) : null;

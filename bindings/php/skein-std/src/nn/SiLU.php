@@ -5,7 +5,7 @@ use Buffers\Tensor;
 use Skein\Expression;
 
 /** torch.nn.SiLU: x sigmoid(x) */
-final class SiLU extends Module
+final class SiLU extends Layer
 {
     public function __invoke(Tensor|Expression $x): Expression
     {

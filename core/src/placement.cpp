@@ -15,6 +15,8 @@
 #include <chrono>
 #include <cmath>
 #include <sys/stat.h>
+#include <sys/utsname.h>
+#include <cctype>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
@@ -238,9 +240,33 @@ void phint(int level, const char *fmt, ...)
 
 /* ---- the profile: the option, else the file (SKEIN_PROFILE; empty or "none": none) ---- */
 
+/* the drivers' identity: the kernel's release (the GPU drivers in the kernel: amdgpu, i915/xe; on macOS the OS, Metal included) and the version of
+ * NVIDIA's own kernel module where it is loaded. A driver upgrade changes measured speeds, so it makes a profile stale; nothing that changes
+ * from run to run is in it. (Not seen: a userland Vulkan driver's own version, Mesa's.) */
+static std::string drivers_identity()
+{
+	std::string s = "drivers|";
+	struct utsname u;
+	if (uname(&u) == 0) s += u.release;
+	if (FILE *f = fopen("/proc/driver/nvidia/version", "r")) {
+		char line[512];
+		while (fgets(line, sizeof line, f)) {
+			const char *m = strstr(line, "Kernel Module");
+			if (!m) continue;
+			for (m += 13; *m && !isdigit((unsigned char)*m); m++) {}
+			std::string v;
+			for (; *m && (isdigit((unsigned char)*m) || *m == '.'); m++) v += *m;
+			s += "|nvidia-" + v;
+			break;
+		}
+		fclose(f);
+	}
+	return s + ";";
+}
+
 std::string fingerprint_all()
 {
-	std::string s;
+	std::string s = drivers_identity();
 	for (size_t i = 0; i < backend_count(); i++) {
 		BackendRec *r = backend_at(i);
 		const sk_backend_device *ds;

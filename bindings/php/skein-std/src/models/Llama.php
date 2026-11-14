@@ -120,7 +120,7 @@ class Llama extends CausalLM
             $pos = new Input('positions', DType::Int64, $batch ? [$batch, $t] : [$t]);
             $seg = new Input('segments', DType::Int64, $batch ? [$batch, $t] : [$t]);
             $positions = $batch ? reshape($pos, [$b, 1, $t]) : $pos;
-            $docMask = $batch ? equal(reshape($seg, [$b, 1, $t, 1]), reshape($seg, [$b, 1, 1, $t])) : equal(reshape($seg, [$t, 1]), reshape($seg, [1, $t]));
+            $docMask = $batch ? \Skein\not_equal(reshape($seg, [$b, 1, $t, 1]), reshape($seg, [$b, 1, 1, $t])) : \Skein\not_equal(reshape($seg, [$t, 1]), reshape($seg, [1, $t]));   // masked: another document's keys
         }
         $pairs = (bool)($c['rope_interleaved'] ?? false);   // GGUF's llama weights: llama.cpp rotates adjacent pairs
         $scaling = [];

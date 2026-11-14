@@ -5,7 +5,7 @@ use Buffers\Tensor;
 use Skein\Expression;
 
 /** torch.nn.GroupNorm: x [N, C, ...], the channels in $groups groups; weight [C] (ones), bias [C] (zeros) */
-final class GroupNorm extends Module
+final class GroupNorm extends Layer
 {
     public Tensor|Expression $weight, $bias;
 

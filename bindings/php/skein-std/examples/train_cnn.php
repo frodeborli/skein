@@ -10,9 +10,9 @@ require __DIR__ . '/../vendor/autoload.php';
 
 use Buffers\{Buffer, DType, Tensor};
 use Skein\Expression;
-use Skein\nn\{Module, Conv2d, BatchNorm2d, MaxPool2d, AvgPool2d, Flatten, Dropout, Linear};
-use Skein\train\{AdamW, Rng, Trainer};
-use function Skein\{cross_entropy, relu};
+use Skein\nn\{Layer, Conv2d, BatchNorm2d, MaxPool2d, AvgPool2d, Flatten, Dropout, Linear};
+use Skein\train\{AdamW, Trainer};
+use function Skein\{cross_entropy, relu, seed};
 
 // the data: 64 grey 8x8 images, half with a bright row, half with a bright column, plus noise; label 0 or 1
 $pixels = $labels = [];
@@ -29,7 +29,7 @@ $batch = [
 ];
 
 // the network: its layers are its properties (their weights are named after them: conv1.weight, bn1.running_mean, ...)
-final class Net extends Module
+final class Net extends Layer
 {
     public Conv2d $conv1, $conv2;
     public BatchNorm2d $bn1;
@@ -39,16 +39,16 @@ final class Net extends Module
     public Dropout $drop;
     public Linear $fc;
 
-    public function __construct(Rng $rng)
+    public function __construct()
     {
-        $this->conv1 = new Conv2d(1, 8, 3, $rng, padding: 1);
+        $this->conv1 = new Conv2d(1, 8, 3, padding: 1);
         $this->bn1 = new BatchNorm2d(8);
         $this->pool = new MaxPool2d(2);
-        $this->conv2 = new Conv2d(8, 16, 3, $rng, padding: 1);
+        $this->conv2 = new Conv2d(8, 16, 3, padding: 1);
         $this->gap = new AvgPool2d(4);
         $this->flat = new Flatten();
-        $this->drop = new Dropout(0.2, $rng);
-        $this->fc = new Linear(16, 2, $rng);
+        $this->drop = new Dropout(0.2);
+        $this->fc = new Linear(16, 2);
     }
 
     public function __invoke(Tensor|Expression $x): Expression
@@ -59,7 +59,8 @@ final class Net extends Module
     }
 }
 
-$net = new Net(new Rng(seed: 1));
+seed(1);   // the starting weights and the dropout masks: the same on every run (torch.manual_seed)
+$net = new Net();
 $train = new Trainer($net, loss: fn(array $b) => cross_entropy($net($b['images']), $b['labels']), optimizer: new AdamW(lr: 0.01));
 for ($step = 1; $step <= 60; $step++) {
     $loss = $train->step($batch);
