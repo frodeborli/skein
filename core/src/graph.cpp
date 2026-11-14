@@ -734,7 +734,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 				return nullptr;
 			}
 		}
-		if (why[0]) fail(SK_E_VALUE, "Backend '%s' cannot run this graph: %s", be->name.c_str(), why);
+		if (why[0]) fail(SK_E_VALUE, "Backend '%s' cannot run this graph: %s. To run it anyway, list several devices (withBackend('auto', ['devices' => [...]])): each part then runs on a device that can run it; or use another backend, or change what the message names (for example a dtype this backend holds)", be->name.c_str(), why);
 		else fail(SK_E_VALUE, "Backend '%s' cannot run this graph", be->name.c_str());
 		return nullptr;
 	}
@@ -1114,7 +1114,9 @@ static std::shared_ptr<Compiled> specialised(sk_graph *g, Bound *b, BackendRec *
 	if (!changed) {
 		if (!b->compiled) {   /* (lazy: nothing symbolic was left to resolve after all) */
 			std::vector<std::string> opts = graph_options(g);
-			if (!(b->compiled = plan_for(g->ctx, b, be, g->opt_key, opts))) return nullptr;
+			std::string key = g->opt_key;
+			if (be == &placer_rec) { opts.push_back("__backend=\"" + g->backend + "\""); key += g->backend; }
+			if (!(b->compiled = plan_for(g->ctx, b, be, key, opts))) return nullptr;
 		}
 		b->spec[sig] = b->compiled;
 		return b->compiled;
@@ -1142,7 +1144,9 @@ static std::shared_ptr<Compiled> specialised(sk_graph *g, Bound *b, BackendRec *
 	}
 	sp->p.steps = sp->steps.data();
 	std::vector<std::string> opts = graph_options(g);
-	std::shared_ptr<Compiled> c = plan_for(g->ctx, b, be, g->opt_key, opts, sp, sig);
+	std::string key = g->opt_key;
+	if (be == &placer_rec) { opts.push_back("__backend=\"" + g->backend + "\""); key += g->backend; }
+	std::shared_ptr<Compiled> c = plan_for(g->ctx, b, be, key, opts, sp, sig);
 	if (c) b->spec[sig] = c;
 	return c;
 }
@@ -1241,8 +1245,30 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 	if (nb > b->names.size() && !check_unknown(b, bindings, nb, &g->in_names)) return last_status();
 	rp.params.clear();
 	for (sk_expr *p : b->params) rp.params.push_back(p->tensor);
-	if (placement_requested(g->options)) be = &placer_rec;   /* several targets: the placer runs the stages (and decomposes per stage) */
-	else {
+	if (placement_requested(g->options)) {
+		be = &placer_rec;   /* several targets: the placer runs the stages (and decomposes per stage) */
+		/* placed for each shape (placement_specialises()), on devices of one backend: the named operations that backend does not claim decomposed for
+		 * these shapes first, as for one device (a stage decomposes from the program's expressions, which keep the symbolic sizes) */
+		BackendRec *one = has_symbolic(b->prog->p) && placement_specialises(g->options) ? backend_find(placement_backend(g->options).c_str()) : nullptr;
+		if (one && (b->has_named || b->has_q8_1)) {
+			ShapeCtx sc;
+			char buf[32];
+			for (size_t i = 0; i < b->names.size(); i++) {
+				sc.sig += ";" + b->names[i] + ":";
+				for (int a = 0; a < rp.ins[i]->dl_tensor.ndim; a++) { snprintf(buf, sizeof buf, "%" PRId64 ",", rp.ins[i]->dl_tensor.shape[a]); sc.sig += buf; }
+			}
+			sc.input = [&](const std::string &name) -> const DLManagedTensorVersioned * {
+				for (size_t k = 0; k < nb; k++) if (bindings[k].name && name == bindings[k].name && bindings[k].value.kind == SK_VALUE_TENSOR) return bindings[k].value.u.tensor;
+				return nullptr;
+			};
+			std::vector<std::string> po = graph_options(g);
+			Policy pol;
+			if (!resolve_policy(ctx, po, pol)) return last_status();
+			Bound *eb = for_backend(ctx, b, one, kernels_required(g->options), pol, &sc);
+			if (!eb) return last_status();
+			if (eb != b) return prepare_bound_full(g, eb, bindings, nb, rp);
+		}
+	} else {
 		Bound *eb = b;
 		ShapeCtx sc;
 		if (has_symbolic(b->prog->p)) {
@@ -1268,8 +1294,9 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 	}
 	/* a backend with static shapes compiles a program with symbolic dimensions only specialised to the shapes of each run (its support of the
 	 * operations is decided there too: an unknown dimension is not something it runs) */
-	bool spec = be != &placer_rec && ((be->b.flags & SK_BACKEND_STATIC_SHAPES) || ((be->b.flags & SK_BACKEND_SPECIALIZE_SYMBOLIC) && has_symbolic(b->prog->p)) || getenv("SKEIN_SPECIALIZE_ALL"));
-	bool lazy = spec && be != &placer_rec && has_symbolic(b->prog->p);
+	bool spec = be == &placer_rec ? has_symbolic(b->prog->p) && placement_specialises(g->options)   /* (a placement for each shape: its stages' backends see fixed shapes) */
+		: (be->b.flags & SK_BACKEND_STATIC_SHAPES) || ((be->b.flags & SK_BACKEND_SPECIALIZE_SYMBOLIC) && has_symbolic(b->prog->p)) || getenv("SKEIN_SPECIALIZE_ALL");
+	bool lazy = spec && has_symbolic(b->prog->p);
 	if (b->be != be || (!b->compiled && !lazy) || b->policy_key != pkey) {
 		std::shared_ptr<Compiled> c;
 		if (!lazy) {
@@ -1288,12 +1315,13 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 	rp.ctx = ctx;
 	rp.c = b->compiled;
 	bool empty = false;   /* an input with a zero-length dimension: a backend that only specialises for speed runs its general plan (which passes such a run on) */
-	if (spec && !(be->b.flags & SK_BACKEND_STATIC_SHAPES) && !getenv("SKEIN_SPECIALIZE_ALL"))
+	if (spec && be != &placer_rec && !(be->b.flags & SK_BACKEND_STATIC_SHAPES) && !getenv("SKEIN_SPECIALIZE_ALL"))
 		for (const DLManagedTensorVersioned *t : rp.ins) for (int a = 0; t && a < t->dl_tensor.ndim; a++) if (t->dl_tensor.shape[a] == 0) empty = true;
 	if (spec && !empty) {   /* the program specialised to these input shapes, compiled once per shape signature (SKEIN_SPECIALIZE_ALL: to test the specialisation on any backend) */
 		std::shared_ptr<Compiled> c = specialised(g, b, be, rp);
 		if (!c) return last_status();
 		rp.c = c;
+		if (be == &placer_rec) { g->last_placed = c; g->last_placed_names = b->names; }
 	} else if (!rp.c) {
 		std::shared_ptr<Compiled> c = plan_for(ctx, b, be, g->opt_key, graph_options(g));
 		if (!c) return last_status();
@@ -2184,6 +2212,14 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 		if (!slot) { g->cache.erase(req); return last_status(); }
 	}
 	Bound *b = slot.get();
+	if (!n && g->last_placed) {   /* (placed per shape: the last run's) */
+		std::string json;
+		sk_status st = placement_json(g->last_placed->plan, nullptr, g->last_placed_names, json);
+		if (st != SK_OK) return st;
+		if (!json.empty() && json[0] == '{') json = "{\"metadata\":" + metadata_json(g) + ",\"policy\":" + (g->last_placed->policy.empty() ? "null" : g->last_placed->policy) + "," + json.substr(1);
+		*json_out = strdup(json.c_str());
+		return SK_OK;
+	}
 	std::vector<std::string> opts = graph_options(g);
 	opts.push_back("__backend=\"" + g->backend + "\"");
 	std::shared_ptr<Compiled> c = plan_for(g->ctx, b, &placer_rec, g->opt_key + g->backend, opts);

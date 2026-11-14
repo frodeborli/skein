@@ -1594,6 +1594,34 @@ bool placement_requested(const std::vector<std::string> &options)
 	return false;
 }
 
+/* whether a placed program with symbolic dimensions is placed (and its stages compiled) for the shapes of each run: the backends of most devices
+ * (ggml) compile fixed shapes only. Not a pipeline: its stages take the rows of a symbolic batch as they come */
+bool placement_specialises(const std::vector<std::string> &options)
+{
+	for (const std::string &o : options) if (opt_key_of(o) == "placement" && opt_val_of(o).find("pipeline") != std::string::npos) return false;
+	return true;
+}
+
+/* the backend of every device the option "devices" lists ("ggml:ggml-cuda:0", ...), when they share one and none is simulated; "" otherwise */
+std::string placement_backend(const std::vector<std::string> &options)
+{
+	std::string one;
+	bool ok = true;
+	for (const std::string &o : options) {
+		if (opt_key_of(o) == "simulate") return "";
+		if (opt_key_of(o) != "devices") continue;
+		skj *x = skj_parse(opt_val_of(o).c_str());
+		for (skj *e = x && (x->kind == SKJ_OBJ || x->kind == SKJ_ARR) ? x->child : nullptr; e && ok; e = e->next) {
+			std::string n = x->kind == SKJ_OBJ ? (e->key ? e->key : "") : e->kind == SKJ_STR ? e->str : "";
+			size_t c = n.find(':');
+			std::string b = c == std::string::npos ? "" : n.substr(0, c);
+			if (b.empty() || !backend_find(b.c_str()) || (!one.empty() && b != one)) ok = false; else one = b;
+		}
+		skj_free(x);
+	}
+	return ok ? one : "";
+}
+
 /* placement(): the plan for these inputs (by program input; entries may be NULL) as JSON */
 sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, const std::vector<std::string> &names, std::string &json)
 {

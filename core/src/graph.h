@@ -13,7 +13,7 @@ namespace sk {
 struct Prog {
 	sk_program p{};
 	uint32_t magic = 0x50524f47;               /* "PROG": libskein's own backends (the placer) find the Prog of a program they compile */
-	std::vector<sk_expr *> step_expr;          /* per step: the expression it comes from (borrowed: the Bound's roots hold them; empty in a specialised copy) */
+	std::vector<sk_expr *> step_expr;          /* per step: the expression it comes from (borrowed: the Bound's roots hold them; a specialised copy has its base's) */
 	std::vector<sk_step> steps;
 	std::vector<int32_t> slots;
 	std::vector<int64_t> ivs;
@@ -176,6 +176,8 @@ struct sk_graph {
 	std::recursive_mutex mu;
 	std::map<std::vector<uint32_t>, std::unique_ptr<sk::Bound>> cache;
 	std::vector<uint32_t> last_req;            /* the outputs the last run computed (placement() reports that run's plan) */
+	std::shared_ptr<sk::Compiled> last_placed; /* the placement of the last run when it is made per shape (placement_specialises()), and its input names */
+	std::vector<std::string> last_placed_names;
 	std::shared_ptr<sk::BatchInfo> batch;      /* batch_info(): computed on first use */
 	std::shared_ptr<sk::Batcher> batcher;      /* run.cpp: dynamic batching of concurrent runs */
 	std::shared_ptr<sk::Pipeline> pipeline;    /* run.cpp: the stages its batched calls go through (made at the first) */
@@ -222,6 +224,8 @@ struct SplitStage { std::string backend, device; std::vector<std::string> option
 sk_status placement_split(void *plan, const DLManagedTensorVersioned *const *inputs, std::vector<int32_t> &step_stage, std::vector<SplitStage> &stages);
 extern BackendRec placer_rec;
 bool placement_requested(const std::vector<std::string> &options);
+bool placement_specialises(const std::vector<std::string> &options);
+std::string placement_backend(const std::vector<std::string> &options);
 sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, const std::vector<std::string> &names, std::string &json);
 std::string profile_fingerprint();
 
