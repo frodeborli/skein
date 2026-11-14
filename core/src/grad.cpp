@@ -247,7 +247,18 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 		Ref gk = keep ? g : b.reshape(g, kd), yk = keep ? y : b.reshape(y, kd);
 		Ref gb = b.broadcast_to(gk, xd);
 		if (x->op == SKOP_SUM) out[0] = gb;
-		else if (x->op == SKOP_PROD) out[0] = b.div(b.mul(gb, b.broadcast_to(yk, xd)), in(0));
+		else if (x->op == SKOP_PROD) {
+			/* the product of the others: y / x where the reduced slice has no zero; where it has one zero, the product of the nonzero others at
+			 * that zero and 0 elsewhere; 0 for two or more (y / x alone is NaN at a zero) */
+			std::vector<int64_t> ax;
+			for (size_t a = 0; a < xd.size(); a++) if (kd[a].is_int && kd[a].v == 1 && !(xd[a].is_int && xd[a].v == 1)) ax.push_back((int64_t)a);
+			Ref zero = b.equal(in(0), (int64_t)0), zf = b.cast(zero, x->t.dtype);
+			Ref nz = b.where(zero, b.cast(b.full(Items{}, (int64_t)1, x->t.dtype), x->t.dtype), in(0));
+			Ref pz = ax.empty() ? nz : b.reduce("prod", nz, &ax, true), cz = ax.empty() ? zf : b.sum(zf, ax, true);
+			Ref others = b.where(b.equal(cz, (int64_t)0), b.div(b.broadcast_to(yk, xd), in(0)),
+				b.where(b.equal(cz, (int64_t)1), b.mul(zf, b.broadcast_to(pz, xd)), b.cast(b.full(Items{}, (int64_t)0, x->t.dtype), x->t.dtype)));
+			out[0] = b.mul(gb, others);
+		}
 		else {
 			Ref hit = b.cast(b.equal(in(0), yk), x->t.dtype);
 			std::vector<int64_t> ax;
