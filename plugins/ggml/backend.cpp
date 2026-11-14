@@ -1599,8 +1599,9 @@ bool Tr::step(uint32_t i)
 		}
 		ggml_tensor *xa = cont(direct ? v[p->steps[a.operands[0]].operands[0]].t : O(0).t);   /* a Float16 activation as it is: the product accumulates in Float32 either way */
 		/* (ggml-cuda gives every product of a Float16 activation to cuBLAS, which at Float32 precision first copies the whole weight to Float32: a
-		 * Float32 activation keeps few rows on its own kernels) */
-		if (!(xa->type == GGML_TYPE_F16 && wt->type == GGML_TYPE_F16) || cuda) xa = f32(xa);
+		 * Float32 activation keeps few rows on its own kernels. Not under numerics 'llama.cpp': there a Float16 product stays as llama.cpp's
+		 * kernels take it, one row and several alike, the batch-identity gate's contract) */
+		if (!(xa->type == GGML_TYPE_F16 && wt->type == GGML_TYPE_F16) || (cuda && p->numerics != SK_NUMERICS_LLAMACPP)) xa = f32(xa);
 		if (wt->ne[0] != xa->ne[0]) return no("a product of mismatched shapes");
 		if (xa->ne[2] % wt->ne[2] || xa->ne[3] % wt->ne[3]) {   /* (ggml broadcasts the weight's batch only: one activation for a batch of weights, the experts of a mixture) */
 			int64_t b2 = std::max(xa->ne[2], wt->ne[2]), b3 = std::max(xa->ne[3], wt->ne[3]);   /* (numpy's broadcast: each batch dimension 1 or the result's) */

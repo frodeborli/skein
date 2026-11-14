@@ -752,7 +752,10 @@ form is kept (no reshape around the product). Metal's scaling stops at B = 4 for
   weights, 5.5 bits) measured 33.2 / 53.3 tok/s (k = 0 / 3); Q4_1 (5 bits) 35.9 / 61.5.
 - **Float16 weights on ggml-cuda.** ggml-cuda gives every product of a Float16 activation to cuBLAS, which at Float32 precision copies the whole
   weight to Float32 first (5 GB for the 27B's head): the activation is Float32 on CUDA (few rows then run on mmvf), and more than 16 rows of a
-  large Float16 weight are computed in parts of 256 MB of the weight (joined with concat).
+  large Float16 weight are computed in parts of 256 MB of the weight (joined with concat). Not under numerics 'llama.cpp': there the Float32
+  activation changed Qwen3-30B-A3B's batched slots (runs/r34/mgates6.sh, B2 first difference at tokens 27 and 16, deterministic), so
+  'llama.cpp' keeps the Float16 activation as before. ggml-cuda's Float16 products of one row and of two rows are not bit-identical
+  either way (5 seeds), so no unit test pins it: the gate's A3B line is the regression check.
 - Per decode step of the 27B (k = 0, nsys): MMVQ 19.5 ms of 29.5 (Q5_0), the head (mmvf, Float16) 3.2 ms, the Float16 rounding copies
   (cpy_scalar_contiguous, about 1,600 a step) 2 ms. The rest of the gap to onnxruntime's 40.8 tok/s is the weight bytes (Q4_1: 5 bits against
   MatMulNBits' 4.625) and those copies.
