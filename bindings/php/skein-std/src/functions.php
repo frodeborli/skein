@@ -62,7 +62,7 @@ function log1p(Tensor|Expression $x): Expression
 
 /**
  * rms_norm($x + $residual, ...) and the sum itself (the residual stream of a transformer: the sum feeds the next layer, its norm this one), the sum in
- * the dtype of $x. Not an operation: a backend may fuse the add into the norm (the onnxruntime plugin's AddRmsNorm). @return array{Expression, Expression}
+ * the dtype of $x. Not an operation: a backend may fuse the add into the norm (ggml-cuda fuses it). @return array{Expression, Expression}
  */
 function add_rms_norm(Tensor|Expression $x, Tensor|Expression $residual, Tensor|Expression $weight, float $eps = 1e-6, bool $offset = false): array
 {
@@ -90,7 +90,7 @@ function argmax(Tensor|Expression $x, int $axis = -1): Expression
     $n = $x->shape[$ax];
     $shape = array_fill(0, $nd, 1);
     $shape[$ax] = $n;
-    $idx = reshape(arange(0, $n, 1, DType::Int32), $shape);   // Int32: a 64-bit integer max is not available everywhere (onnxruntime), and no vocabulary has 2^31 entries
+    $idx = reshape(arange(0, $n, 1, DType::Int32), $shape);   // Int32: a 64-bit integer max is not available everywhere, and no vocabulary has 2^31 entries
     $hit = equal($x, max($x, $ax, true));
     return cast(min(where($hit, $idx, $n), $ax), DType::Int64);
 }

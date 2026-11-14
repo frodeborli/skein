@@ -2,8 +2,11 @@
 /**
  * Greedy text generation with a Hugging Face ONNX export of a Llama-style model (SmolLM2-135M-Instruct, "with past" export), KV cache included.
  *
- *   php generate.php <model.onnx> <tokenizer.json> "prompt" [--tokens=50] [--chat] [--providers=cpu|cuda,cpu] [--backend=reference|onnxruntime|iree] [--target=cuda:0] [--ids]
- *                    [--devices='{"onnxruntime:cuda:0": "664M", "iree:iree-vulkan:0": "580M", "0": "iree:cpu"}'] (caps include the backend's own memory) [--placement=pipeline]
+ *   php generate.php <model.onnx> <tokenizer.json> "prompt" [--tokens=50] [--chat] [--backend=reference|ggml] [--device=ggml-cuda:0] [--ids] [--fixed]
+ *                    [--devices='{"ggml:ggml-cuda:0": "664M", "ggml:ggml-vulkan:0": "580M"}'] (caps include the backend's own memory) [--placement=pipeline]
+ *
+ * The backend: ggml when its plugin is there (--device: a ggml device; the cache then stays in its memory), else the reference backend. The ONNX file
+ * is imported by libskein (Skein\onnx\load()): no ONNX Runtime.
  *
  * The model is a node in a Buffers graph; the choice of the next token (an argmax) is written with Buffers primitives on top of its logits
  * and runs in the same graph, so only a single Int32 comes back per token, besides the new key/value tensors that are fed straight back in.
@@ -15,19 +18,19 @@ use Skein\Graph;
 use function Skein\{arange, cast, equal, flip, max, reshape, slice, sub, where};
 
 $args = array_slice($argv, 1);
-$opts = ['tokens' => 50, 'chat' => false, 'providers' => 'cpu', 'ids' => false, 'backend' => null, 'threads' => null, 'cache' => 'shared', 'device' => 'cpu', 'graph' => false, 'fixed' => false, 'target' => null, 'devices' => null, 'placement' => null];
+$opts = ['tokens' => 50, 'chat' => false, 'ids' => false, 'backend' => null, 'cache' => 'shared', 'device' => null, 'fixed' => false, 'devices' => null, 'placement' => null];
 $pos = [];
 foreach ($args as $a) {
-    if (preg_match('/^--(tokens|providers|backend|threads|cache|device|target|devices|placement)=(.*)$/s', $a, $m)) {
+    if (preg_match('/^--(tokens|backend|cache|device|devices|placement)=(.*)$/s', $a, $m)) {
         $opts[$m[1]] = $m[2];
-    } elseif ($a === '--chat' || $a === '--ids' || $a === '--graph' || $a === '--fixed') {
+    } elseif ($a === '--chat' || $a === '--ids' || $a === '--fixed') {
         $opts[substr($a, 2)] = true;
     } else {
         $pos[] = $a;
     }
 }
 if (count($pos) < 3) {
-    fwrite(STDERR, "usage: php generate.php <model.onnx> <tokenizer.json> \"prompt\" [--tokens=50] [--chat] [--providers=cpu|cuda,cpu] [--ids]\n");
+    fwrite(STDERR, "usage: php generate.php <model.onnx> <tokenizer.json> \"prompt\" [--tokens=50] [--chat] [--backend=reference|ggml] [--device=ggml-cuda:0] [--ids]\n");
     exit(2);
 }
 [$modelPath, $tokenizerPath, $prompt] = $pos;
@@ -38,7 +41,8 @@ if ($opts['chat']) {
 $tok = new Tokenizer($tokenizerPath);
 $shared = $opts['cache'] === 'shared';
 $model = Skein\onnx\load($modelPath, ['cpu'], $shared ? ['kv_cache' => 'shared'] : []);
-$backend = ['providers' => explode(',', $opts['providers'])] + ($opts['threads'] !== null ? ['threads' => (int)$opts['threads']] : []) + ($opts['graph'] ? ['cuda_graph' => true] : []);
+$opts['backend'] ??= isset(Skein\backends()['ggml']) ? 'ggml' : 'reference';
+if ($opts['backend'] === 'ggml') $opts['device'] ??= Skein\backends()['ggml'][0];
 
 // the cache tensors: every input called past_key_values.N.key|value has a present.N.key|value output
 $layers = 0;
@@ -53,7 +57,7 @@ $vocab = $model->outputs['logits']->shape[2];
 
 // next token = the first index of the largest logit of the last position, computed on top of the model's output
 $last = reshape(slice($model->outputs['logits'], [[0, 1], [-1, null], [null, null]]), [$vocab]);
-// topk(.., 1): the first index of the largest logit (the lower index wins ties, as argmax), one TopK kernel on onnxruntime, reductions in chunks on iree
+// topk(.., 1): the first index of the largest logit (the lower index wins ties, as argmax)
 $outputs = ['next' => cast(reshape(Skein\topk($last, 1, 0)[1], []), DType::Int32)];
 for ($l = 0; $l < $layers; $l++) {
     foreach (['key', 'value'] as $kv) {
@@ -68,11 +72,9 @@ if ($opts['backend'] === 'reference') {
     // bounds: one sequence, the prompt as the longest step, the cache as long as the generation (the planner plans memory for the maximum sizes)
     $longest = count($tok->encode($prompt)) + (int)$opts['tokens'];
     $step = $step->withDimensions(['batch_size' => 1, 'sequence_length' => [1, 1, $longest], 'past_sequence_length' => [1, $longest, $longest], 'total_sequence_length' => [1, $longest, $longest]]);
-    $step = $step->withBackend($opts['backend'] ?? 'auto', ['devices' => json_decode($opts['devices'], true, 8, JSON_THROW_ON_ERROR)] + ($opts['placement'] ? ['placement' => $opts['placement']] : []));
-} elseif ($opts['backend'] === 'iree') {   // --target: an IREE device (iree-cuda:0, iree-vulkan:0), default the host CPU
-    $step = $step->withBackend('iree', $opts['target'] !== null ? ['target' => $opts['target']] : []);
-} elseif ($opts['backend'] || $opts['threads'] !== null || $opts['providers'] !== 'cpu') {
-    $step = $step->withBackend('onnxruntime', $backend);
+    $step = $step->withBackend('auto', ['devices' => json_decode($opts['devices'], true, 8, JSON_THROW_ON_ERROR)] + ($opts['placement'] ? ['placement' => $opts['placement']] : []));
+} else {
+    $step = $step->withBackend($opts['backend'], $opts['device'] !== null ? ['device' => $opts['device']] : []);
 }
 
 /** A [1, n] Int64 tensor */
@@ -91,14 +93,10 @@ $kvType = $model->inputs['past_key_values.0.key']->dtype;   // Float32, or Float
 $kvBytes = $kvType->byteSize();
 $empty = (new Buffer(\max(4, $kvBytes * $heads * $cap * $headDim)))->view($kvType, [1, $heads, $cap, $headDim]);
 $nextOut = (new Buffer(4))->view(DType::Int32, []);
-// --device=cuda: the cache (and the token) live in GPU memory between the steps; only the next token id is read back
-$device = match (true) {
-    $opts['device'] === 'cuda' => new Skein\onnx\CudaDevice(0),
-    str_starts_with($opts['device'], 'iree-') => new Skein\iree\Device($opts['device']),   // --device=iree-cuda:0, iree-vulkan:0: the cache stays in that device's memory
-    default => null,
-};
-if ($device && !$shared) {
-    fwrite(STDERR, "--device=cuda needs --cache=shared\n");
+// ggml: the cache (and the token) live in the device's memory between the steps; only the next token id is read back
+$device = $opts['backend'] === 'ggml' && $opts['devices'] === null && $shared ? new Skein\ggml\Device($opts['device']) : null;
+if ($opts['backend'] === 'ggml' && !$shared) {
+    fwrite(STDERR, "ggml needs --cache=shared\n");
     exit(2);
 }
 if ($device) {
@@ -111,26 +109,13 @@ for ($l = 0; $l < $layers; $l++) {
             : (new Buffer($kvBytes * $heads * $cap * $headDim))->view($kvType, [1, $heads, $cap, $headDim]));
     }
 }
-// --graph (with --device=cuda): ONNX Runtime captures the step once and replays it. That needs the same device addresses and shapes at every step: the cache and these three fixed tensors, written
-// in place before each step; the attention mask has the final length with ones for the tokens so far, and the prompt goes through one token at a time
-// --fixed (implied by --graph and by the iree backend): every step has the same shapes (one token, the attention mask at its final length), so a backend that
-// compiles for static shapes (iree) compiles one module for the whole generation
-$fixed = $opts['graph'] || $opts['fixed'] || $opts['backend'] === 'iree';
+// --fixed: every step has the same shapes (one token, the attention mask at its final length): one plan for the whole generation
+$fixed = $opts['fixed'];
 if ($fixed && !$shared) {
     fwrite(STDERR, "fixed shapes need --cache=shared\n");
     exit(2);
 }
 if ($fixed) {
-    $mask = array_fill(0, $cap, 0);
-}
-if ($opts['graph']) {
-    if (!$device) {
-        fwrite(STDERR, "--graph needs --device=cuda\n");
-        exit(2);
-    }
-    $gIds = (new Buffer(8))->view(DType::Int64, [1, 1])->to($device);
-    $gPos = (new Buffer(8))->view(DType::Int64, [1, 1])->to($device);
-    $gMask = (new Buffer(8 * $cap))->view(DType::Int64, [1, $cap])->to($device);
     $mask = array_fill(0, $cap, 0);
 }
 $generated = [];
@@ -144,14 +129,7 @@ for ($i = 0; $i < (int)$opts['tokens']; $i++) {
     if ($fixed) {
         foreach ($feed as $f) {
             $mask[$total] = 1;
-            if ($opts['graph']) {   // CUDA graph replay: the same device addresses at every step
-                Skein\onnx\copy_into($gIds, ints([$f]));
-                Skein\onnx\copy_into($gPos, ints([$total]));
-                Skein\onnx\copy_into($gMask, ints($mask));
-                $fin = ['input_ids' => $gIds, 'attention_mask' => $gMask, 'position_ids' => $gPos];
-            } else {
-                $fin = ['input_ids' => ints([$f]), 'attention_mask' => ints($mask), 'position_ids' => ints([$total])];
-            }
+            $fin = ['input_ids' => ints([$f]), 'attention_mask' => ints($mask), 'position_ids' => ints([$total])];
             $step->computeInto(['next' => $nextOut] + array_combine(array_map(fn($k) => 'present.' . substr($k, 16), array_keys($past)), $past), $fin + $past);
             $total++;
         }

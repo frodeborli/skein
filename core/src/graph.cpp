@@ -1545,6 +1545,12 @@ sk_status copy_any(sk_context *ctx, DLManagedTensorVersioned *dst, const DLManag
 {
 	(void)ctx;
 	if (device_is_host(dst->dl_tensor.device) && device_is_host(src->dl_tensor.device)) return copy_host(dst, src, what);
+	{   /* the same dtype and shape before a backend copies (a backend copied the bytes of a smaller tensor into a larger one: round 37) */
+		Type dt, st;
+		bool same = type_of_tensor(dst, &dt) && type_of_tensor(src, &st) && dt.dtype == st.dtype && dt.ndim == st.ndim;
+		for (int i = 0; same && i < dt.ndim; i++) same = dt.dims[i] == st.dims[i];
+		if (!same) return copy_host(dst, src, what);   /* (says how they differ) */
+	}
 	for (size_t i = 0; i < backend_count(); i++) {
 		BackendRec *r = backend_at(i);
 		sk_status st;

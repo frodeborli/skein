@@ -494,6 +494,11 @@ function save(Graph|array $values, string $path, array $options = []): void {}
  * 'shape', 'dtype', 'file', 'offset', 'length', 'mapped' ...]]]: what load() gives (a quantised layout: its 'parts', 'bits' and 'group_size').
  */
 function tensors_info(string $path): array {}
+/**
+ * Copies the elements of $src into $dst (the same shape and dtype; either in host or device memory: an upload, a download or a copy on the device
+ * into memory that already exists, as fixed inputs want). $dst must be writable.
+ */
+function copy_into(\Buffers\Tensor $dst, \Buffers\Tensor $src): void {}
 /** x [.., K] times the transpose of a 4-bit block-quantised weight: B UInt4 [N, K], scales [N, K/block], zero points UInt4 [N, K/block] or null (8) */
 function matmul_nbits(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $b, \Buffers\Tensor|Expression $scales, \Buffers\Tensor|Expression|null $zeros, int $n, int $k, int $blockSize = 32): Expression {}
 

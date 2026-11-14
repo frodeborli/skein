@@ -396,7 +396,7 @@ abstract class CausalLM
     }
 
     /** x @ W^T for a weight W of shape [out, in] (a dense weight, or a quantised one: see QuantizedLinear) */
-    /** the SwiGLU MLP under $p (gate_proj, up_proj, down_proj): down(silu(gate(x)) * up(x)) (a backend may fuse the gate and up products, the onnxruntime plugin for 4-bit weights) */
+    /** the SwiGLU MLP under $p (gate_proj, up_proj, down_proj): down(silu(gate(x)) * up(x)) (a backend may fuse the gate and up products: ggml-cuda with its GLU) */
     protected function mlp(Tensor|Expression $x, string $p): Expression
     {
         if ($this->weights->has($this->real($this->prefix . $p . 'gate_up_proj.weight'))) {   // the gate and up products fused (Phi-3): the first half the gate

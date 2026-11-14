@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 86d9913f1208faa7a6b39a9ba4875115d75b03fc */
+ * Stub hash: 1cd357cd9a7c9ab8baafc295fa5d51679b32a626 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
@@ -398,6 +398,11 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_tensors_info, 0, 1, IS_ARR
 	ZEND_ARG_TYPE_INFO(0, path, IS_STRING, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_copy_into, 0, 2, IS_VOID, 0)
+	ZEND_ARG_OBJ_INFO(0, dst, Buffers\\Tensor, 0)
+	ZEND_ARG_OBJ_INFO(0, src, Buffers\\Tensor, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_matmul_nbits, 0, 6, Skein\\Expression, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, 0, NULL)
 	ZEND_ARG_OBJ_TYPE_MASK(0, b, Buffers\\Tensor|Skein\\Expression, 0, NULL)
@@ -660,6 +665,7 @@ ZEND_FUNCTION(Skein_grad);
 ZEND_FUNCTION(Skein_load);
 ZEND_FUNCTION(Skein_save);
 ZEND_FUNCTION(Skein_tensors_info);
+ZEND_FUNCTION(Skein_copy_into);
 ZEND_FUNCTION(Skein_matmul_nbits);
 ZEND_METHOD(Skein_Expression, compute);
 ZEND_METHOD(Skein_Expression, computeInto);
@@ -786,6 +792,7 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "load"), zif_Skein_load, arginfo_Skein_load, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "save"), zif_Skein_save, arginfo_Skein_save, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "tensors_info"), zif_Skein_tensors_info, arginfo_Skein_tensors_info, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "copy_into"), zif_Skein_copy_into, arginfo_Skein_copy_into, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "matmul_nbits"), zif_Skein_matmul_nbits, arginfo_Skein_matmul_nbits, 0, NULL, NULL)
 	ZEND_FE_END
 };

@@ -1578,6 +1578,21 @@ bool Tr::step(uint32_t i)
 				}
 			} else if (wt->type != GGML_TYPE_F16 && wt->type != GGML_TYPE_F32 && wt->type != GGML_TYPE_BF16) return no("a weight of type %s", ggml_type_name(wt->type));
 			else if (cpu && wt->type != GGML_TYPE_F32 && a.dtype == SK_FLOAT32) wt = f32(wt);   /* ggml-cpu would round the activation to the weight's type: the weight in Float32 (exact) */
+		} else if (bs.kind == SK_STEP_PARAM && bs.ndim == 2 && (bs.dtype == SK_FLOAT32 || bs.dtype == SK_FLOAT16 || bs.dtype == SK_BFLOAT16)
+			&& (check || param_bytes(p, s.operands[1]))) {
+			/* a captured weight [K, N] (an ONNX MatMul's): transposed (and widened to Float32, as the product read it) once, when the plan is
+			 * made, not at every run */
+			const uint8_t *pb = param_bytes(p, s.operands[1]);
+			const int64_t K = bs.dims[0], N = bs.dims[1];
+			const int src = bs.dtype, dst = SK_FLOAT32;
+			int64_t wne[4] = { K, N, 1, 1 };
+			char key[48]; snprintf(key, sizeof key, "tr:%p", (const void *)pb);
+			HostFill f;
+			if (!check && !have_weight(gtype(dst), wne, key)) f = [pb, K, N, src, dst](uint8_t *d) {
+				const size_t sb = sk_dtype_bytes((sk_dtype)src, 1), db = sk_dtype_bytes((sk_dtype)dst, 1);
+				par_for(N, 1, [&](int64_t lo, int64_t hi) { for (int64_t n = lo; n < hi; n++) sk_convert((sk_dtype)src, pb + (size_t)n * sb, N, (sk_dtype)dst, d + (size_t)(n * K) * db, 1, K); });
+			};
+			wt = host_weight(gtype(dst), wne, std::move(f), key);
 		} else {
 			ggml_tensor *b = f32(v[s.operands[1]].t);
 			wt = ggml_cont(g, ggml_transpose(g, b));

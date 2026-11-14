@@ -2,7 +2,7 @@
 /**
  * A small completion server on fibers: one Generator with slot pools serves every connection; concurrent requests coalesce into batches.
  *
- *   php server.php <model dir | file.gguf> [port 8080] [slots 8] [backend: ggml-cuda:0 | ggml-vulkan:0 | ort] [max context 1024]
+ *   php server.php <model dir | file.gguf> [port 8080] [slots 8] [device: ggml-cuda:0 | ggml-vulkan:0] [max context 1024]
  *
  * GET /stats: the generator's batching counters. POST /v1/completions with {"prompt": "text" (or a list of token ids), "max_tokens": n, "temperature": t} (OpenAI's shape, enough of it for
  * load.php): {"choices": [{"text": ...}], "usage": {"prompt_tokens": p, "completion_tokens": n}}. It generates max_tokens tokens (no stop token: as
@@ -13,10 +13,9 @@ require (getenv('SKEIN_STD') ?: __DIR__ . '/../../skein-std') . '/vendor/autoloa
 use Buffers\DType;
 
 [, $path, $port, $slots, $device, $ctx] = $argv + [2 => 8080, 3 => 8, 4 => 'ggml-cuda:0', 5 => 1024];
-$ort = $device === 'ort';
-$model = Skein\models\load($path, $ort ? DType::Float16 : DType::Float32);
+$model = Skein\models\load($path, str_ends_with(strtolower($path), '.gguf') ? DType::Float32 : DType::Float16);   // (a model directory: Float16, its dense weights as they are)
 $tok = $model->weights instanceof Skein\gguf\Weights ? $model->weights->tokenizer() : Skein\tokenizers\load($path);
-$opts = $ort ? ['backend' => 'onnxruntime', 'providers' => ['cuda', 'cpu']] : ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false];
+$opts = ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false];
 $model->config(['slots' => (int)$slots, 'max_batch' => max(8, (int)$slots)]);   // the model's settings: every request's generate() shares them
 $gen = new Skein\models\Generator($model, (int)$ctx, $opts);
 Skein\set_waiter(fn($stream) => Fiber::suspend($stream));

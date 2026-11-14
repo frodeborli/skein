@@ -6,15 +6,14 @@ use Skein\Graph;
 
 /**
  * Runs a model over one graph, CausalLM::decoder(): the prompt goes through it a chunk at a time, then one token at a time. It owns the state tensors (key/value caches,
- * recurrent states) and the fixed input tensors, and writes every run's new state over the old one with computeInto() (no allocation per token). With the CUDA graph option
- * a run is replayed from a captured graph: the state, the inputs and the outputs then live in GPU memory at fixed addresses, and only the next token id (or the logits, when
- * sampling) comes back.
+ * recurrent states) and the fixed input tensors, and writes every run's new state over the old one with computeInto() (no allocation per token). On a device (ggml) the
+ * states and the small inputs live in its memory, and only the next token id (or the K candidates, or the logits) comes back.
  *
- * Options: backend ('onnxruntime' by default when it is there; 'ggml' with device 'ggml-vulkan:0' / 'ggml-cuda:0', the first ggml device by default), providers (['cuda', 'cpu']), cuda_graph (bool), embedInGraph (false: the embedding rows are looked up on the host and given to the
- * graph, which keeps the embedding table out of GPU memory), session_dir (default: sessions/ in the cache directory, '' to turn it off: weights that are mapped files are handed to onnxruntime as files, not as memory it copies), sampleK (K > 0: the graph also picks the K highest logits on the device, and greedy and sampled decoding both use them: only K numbers
+ * Options: backend ('ggml' by default when the plugin is there, else 'reference'; 'pjrt'), device ('ggml-cuda:0', 'ggml-vulkan:0': the first ggml device by default), embedInGraph (false: the embedding rows are looked up on the host and given to the
+ * graph, which keeps the embedding table out of GPU memory), sampleK (K > 0: the graph also picks the K highest logits on the device, and greedy and sampled decoding both use them: only K numbers
  * and K token ids come back per token; sampling is then limited to the K most likely tokens), prefillChunk (the tokens of the prompt per run, default 512, at most maxLen: halved
  * when a chunk does not fit in the device's memory; 1 feeds the prompt token by token, which is never the default), threads, and any other option of withBackend().
- * Chunks and steps run the same graph, so its weights are on the device once. A backend that compiles per shape (pjrt, iree) or replays CUDA graphs sees few sizes:
+ * Chunks and steps run the same graph, so its weights are on the device once. A backend that compiles per shape (pjrt) sees few sizes:
  * the chunk, then the rest of the prompt in powers of two, then 1.
  *
  * Slot pools (the model's setting slots => N, or 'auto': as many as fit in the device's memory next to the weights: CausalLM::config()): the generator serves N sequences at once. The states
@@ -28,7 +27,7 @@ final class Generator
     public private(set) int $position = 0;
     private Graph $graph;
     private ?array $state = null;
-    /** with CUDA graphs the new state goes to a second set of tensors and the roles swap every step: a run that writes over its own input cannot be replayed (the output aliases an input) */
+    /** the states a run writes to (null: over the ones it reads); a second set whose roles swap every step */
     private ?array $spare = null;
     private Tensor $tokenT;
     private Tensor $positionT;
@@ -42,11 +41,10 @@ final class Generator
     /** runs after which a placement's plan is checked for the devices of the states */
     private int $settle = 0;
     private bool $embedInGraph;
-    private bool $graphMode;
     private ?Graph $embedGraph = null;
     /** the prompt goes through decoder() this many tokens at a time (the remainder in one run, or, $bucketed, in runs of powers of two) */
     public private(set) int $chunk = 512;
-    /** the backend compiles per shape (pjrt, iree) or replays CUDA graphs: T only from a few sizes (the chunk, powers of two, 1) */
+    /** the backend compiles per shape (pjrt): T only from a few sizes (the chunk, powers of two, 1) */
     private bool $bucketed = false;
     /** per T > 1: the tokens (or embeds) tensor of that size at a fixed address */
     private array $tokensBy = [];
@@ -121,20 +119,16 @@ final class Generator
             throw new \InvalidArgumentException("slots is a setting of the model: \$model->config(['slots' => n])");
         }
         $this->source = $model;
-        $backend = $options['backend'] ?? (isset(\Skein\backends()['onnxruntime']) ? 'onnxruntime' : 'reference');
+        $backend = $options['backend'] ?? (isset(\Skein\backends()['ggml']) ? 'ggml' : 'reference');
         if (isset($options['devices'])) foreach (array_keys($options['devices']) as $t) $this->tuneAt[$t] = explode(':', $t, 2)[1] ?? $t;
         else $this->tuneAt[$backend . ':' . ($options['device'] ?? (\Skein\backends()[$backend][0] ?? 'cpu'))] = $options['device'] ?? '0';
         $this->model = $model;
         $this->embedInGraph = $options['embedInGraph'] ?? true;
-        $this->graphMode = (bool)($options['cuda_graph'] ?? false);
-        $providers = $options['providers'] ?? ['cpu'];
-        if ($providers[0] !== 'cpu' && str_starts_with($providers[0], 'cuda')) {
-            $this->device = new \Skein\onnx\CudaDevice((int)(explode(':', $providers[0])[1] ?? 0));
-        }
         if ($backend === 'ggml') {   // the states, the token and the position live on its device
             $this->device = self::deviceOf('ggml', $options['device'] ?? (\Skein\backends()['ggml'][0] ?? throw new \RuntimeException('The ggml plugin has no device')));
         }
         $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1]);
+        if ($backend === 'ggml' && !isset($opts['devices'])) $opts['device'] = $this->device->name;   // (the device the states are on: the graph's too)
         if ($backend === 'ggml' && !isset($opts['mmq_from']) && ($mf = $model->tuned()[array_key_first($this->tuneAt)]['mmq_from'] ?? [])) {   // (the tuning's kernel choice: plan options)
             $opts['mmq_from'] = implode(',', array_map(fn($t, $b) => Tune::ggmlType($t) . ":$b", array_keys($mf), $mf));
         }
@@ -142,16 +136,6 @@ final class Generator
         $this->sampleK = (int)($options['sampleK'] ?? 0);
         $this->chunkAsked = (int)($options['prefillChunk'] ?? 512);
         $this->chunk = max(1, min($maxLen, $this->chunkAsked));
-        if ($backend === 'onnxruntime' && !isset($opts['session_dir'])) {
-            // weights that are mapped files are given to onnxruntime as files (it maps them and copies to the device straight from the mapping) instead of as memory it copies first
-            $dir = \Skein\safetensors\Weights::cacheDir() . '/sessions';
-            if (is_dir($dir) || @mkdir($dir, 0777, true)) {
-                $opts['session_dir'] = $dir;
-            }
-        }
-        if (($opts['session_dir'] ?? null) === '') {
-            unset($opts['session_dir']);
-        }
         if (($k = (int)($options['mtp'] ?? 0)) > 0) {
             $this->initSpeculative($k, $backend, $opts);
             return;
@@ -163,11 +147,8 @@ final class Generator
         }
         $stateDev = [];   // per state: the device it lives on (null: host memory)
         if (isset($opts['devices'])) {
-            // placement: every state lives on the device of the stage that reads it and is updated in place there (no state crosses between host and device per step);
-            // CUDA graphs only for a plan of one stage on a GPU (stages of a split take activations that move every step)
-            // cuda_graph: the onnxruntime stages replay CUDA graphs (the placement keeps their inputs and outputs at fixed device addresses)
-            $placed = array_diff_key($opts, ['cuda_graph' => 1]) + ($this->graphMode ? ['stage_options' => ['onnxruntime' => ['cuda_graph' => true]]] : []);
-            $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($maxLen, $this->embedInGraph, $this->sampleK)->withBackend($options['backend'] ?? 'auto', $placed));
+            // placement: every state lives on the device of the stage that reads it and is updated in place there (no state crosses between host and device per step)
+            $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($maxLen, $this->embedInGraph, $this->sampleK)->withBackend($options['backend'] ?? 'auto', $opts));
             $this->state = $model->newState($maxLen);   // the plan for the tensors the runs will take
             $planInputs = ['position' => self::scalar(0)] + $this->state + ($this->embedInGraph ? ['tokens' => self::scalar(0)] : []);
             $plan = $this->graph->placement($planInputs);
@@ -177,9 +158,6 @@ final class Generator
             }
             $one = count($plan['stages']) === 1 ? $at($plan['stages'][0]) : null;
             $this->device = $one;   // the small inputs and outputs: on the device of a one-stage plan, else in host memory
-            if ($this->graphMode && $one !== null) {
-                $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($maxLen, $this->embedInGraph, $this->sampleK)->withBackend($options['backend'] ?? 'auto', $opts));
-            }   // several stages: the onnxruntime stages replay graphs (stage_options above); the states alternate between two sets below all the same
         } else {
             $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($maxLen, $this->embedInGraph, $this->sampleK)->withBackend($backend, $backend === 'reference' ? [] : $opts));
         }
@@ -204,30 +182,13 @@ final class Generator
             $this->embedsT = $dev((new Buffer($h * $model->dtype->byteSize()))->view($model->dtype, [1, 1, $h]));
         }
         $this->chunk = max(1, min($maxLen, (int)($options['prefillChunk'] ?? 512)));
-        $this->bucketed = in_array($backend, ['pjrt', 'iree'], true) || $this->graphMode;
+        $this->bucketed = $backend === 'pjrt';
         $this->settle = isset($opts['devices']) ? 3 : 0;
-        if ($this->graphMode) {
-            $this->spare = $model->newState($maxLen);
-            foreach ($this->spare as $k => $t) {
-                if ($stateDev[$k]) {
-                    $this->spare[$k] = $t->to($stateDev[$k]);
-                }
-            }
-            foreach ($model->inPlaceStates() as $k) {
-                $this->spare[$k] = $this->state[$k];   // written over itself: no second copy of a cache that is gigabytes at a long context
-            }
-        }
     }
 
     /** the Buffers\Device of a placement target's device (null: host memory) */
     private static function deviceOf(string $backend, string $device): ?object
     {
-        if ($backend === 'onnxruntime' && str_starts_with($device, 'cuda')) {
-            return new \Skein\onnx\CudaDevice((int)(explode(':', $device)[1] ?? 0));
-        }
-        if ($backend === 'iree' && $device !== 'cpu') {
-            return new \Skein\iree\Device($device);
-        }
         if ($backend === 'ggml') {
             return new \Skein\ggml\Device($device);
         }
@@ -256,14 +217,6 @@ final class Generator
         $spec = $this->model->speculativeStateSpec($this->maxLen);
         $dev = fn(Tensor $t) => $this->device ? $t->to($this->device) : $t;
         $this->state = array_map($dev, $this->model->newState($this->maxLen, $spec));
-        if ($this->graphMode) {   // the states that are not written in place alternate between two sets (a replayed graph keeps its addresses)
-            $this->spare = [];
-            foreach ($this->model->newState($this->maxLen, $spec) as $name => $t) {
-                // the MTP layer's caches are written several times in a round (a chain of draft steps): not over the memory they are read from
-                $inPlace = (str_starts_with($name, 'k.') || str_starts_with($name, 'v.')) && !str_ends_with($name, '.mtp');
-                $this->spare[$name] = $inPlace ? $this->state[$name] : $dev($t);
-            }
-        }
         $this->tokenT = $dev(self::scalar(0, $k + 1));
         $this->positionT = $dev(self::scalar(0));
         $this->fixedT = $dev(self::scalar(0));
@@ -388,9 +341,6 @@ final class Generator
 
     private function initSlots(int|string $setting, string $backend, array $opts): void
     {
-        if ($this->graphMode) {
-            throw new \LogicException('Slots do not go with cuda_graph (yet)');
-        }
         $c = $this->model->config;
         $perToken = 4 * (8 * $this->model->hiddenSize() + 4 * (int)($c['intermediate_size'] ?? 4 * $this->model->hiddenSize()));   // (Float32 activations of a layer, a few alive at once)
         $stateDev = [];
@@ -464,7 +414,7 @@ final class Generator
             $d = array_key_exists($k, $stateDev) ? $stateDev[$k] : $this->device;
             $this->state[$k] = $d ? $t->to($d) : $t;
         }
-        $this->bucketed = in_array($backend, ['pjrt', 'iree'], true);
+        $this->bucketed = $backend === 'pjrt';
     }
 
     /** the inputs a pipeline of the batch form is planned for: one row of one token, pools of $slots slots (zero-filled host tensors: only their sizes count) */
@@ -720,7 +670,7 @@ final class Generator
         } elseif ($logits) {
             $this->logitsT ??= (function () {
                 $t = (new Buffer(4 * $this->model->vocabSize()))->view(DType::Float32, [1, $this->model->vocabSize()]);
-                return $this->device && $this->graphMode ? $t->to($this->device) : $t;
+                return $t;
             })();
             $into['logits'] = $this->logitsT;
         } else {
@@ -772,7 +722,7 @@ final class Generator
     public function logits(): Tensor
     {
         $l = $this->logitsT ?? throw new \LogicException('No logits: call step() with $logits = true');
-        return $this->device && $this->graphMode ? $l->to(\Buffers\CpuDevice::get()) : $l;
+        return $l;
     }
 
     /**

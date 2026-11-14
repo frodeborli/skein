@@ -2,17 +2,17 @@
 /**
  * Generates text with a model directory (config.json + safetensors + tokenizer.json): Llama-family and Qwen3.5 models, dense or 4-bit quantised.
  *
- *   php examples/generate.php <model-dir> "prompt" [--tokens=50] [--dtype=float32|float16|bfloat16] [--cuda] [--graph] [--maxlen=2048]
+ *   php examples/generate.php <model-dir> "prompt" [--tokens=50] [--dtype=float32|float16|bfloat16] [--device=ggml-cuda:0] [--maxlen=2048]
  *                             [--temperature=0.7 --top-p=0.9 --top-k=40 --seed=1] [--ids] [--embed-on-host] [--chat] [--prefill=16]
  *
- * --cuda runs on the GPU (onnxruntime CUDA build; with float16 weights), --graph replays the captured step (CUDA graphs), --embed-on-host keeps the embedding table out of GPU memory.
- * Needs ext-buffers, ext-buffers-graph and, for speed, ext-buffers-onnx.
+ * --device picks the ggml device (default: the first one the ggml plugin has, else the reference backend on the CPU), --embed-on-host keeps the
+ * embedding table out of GPU memory, --prefill the prompt tokens per run (default 512). Needs ext-buffers, ext-skein and, for speed, libskein's ggml plugin.
  */
 require __DIR__ . '/../vendor/autoload.php';
 
 use Buffers\DType;
 
-$opts = ['tokens' => 50, 'dtype' => 'float32', 'maxlen' => 2048, 'cuda' => false, 'graph' => false, 'ids' => false, 'embed-on-host' => false, 'chat' => false, 'temperature' => 0, 'top-p' => 1.0, 'top-k' => 0, 'seed' => null, 'prefill' => 0];
+$opts = ['tokens' => 50, 'dtype' => 'float32', 'maxlen' => 2048, 'device' => null, 'ids' => false, 'embed-on-host' => false, 'chat' => false, 'temperature' => 0, 'top-p' => 1.0, 'top-k' => 0, 'seed' => null, 'prefill' => 0];
 $pos = [];
 foreach (array_slice($argv, 1) as $a) {
     if (preg_match('/^--([a-z-]+)=(.*)$/', $a, $m)) {
@@ -35,10 +35,7 @@ if ($opts['chat']) {
 $t0 = microtime(true);
 $model = Skein\models\load($dir, $dtype);
 $tok = Skein\tokenizers\load($dir);
-$backend = ['embedInGraph' => !$opts['embed-on-host'], 'prefillChunk' => (int)$opts['prefill']];
-if ($opts['cuda']) {
-    $backend += ['providers' => ['cuda', 'cpu'], 'cuda_graph' => (bool)$opts['graph']];
-}
+$backend = ['embedInGraph' => !$opts['embed-on-host']] + ((int)$opts['prefill'] > 0 ? ['prefillChunk' => (int)$opts['prefill']] : []) + ($opts['device'] ? ['device' => $opts['device']] : []);
 $gen = new Skein\models\Generator($model, (int)$opts['maxlen'], $backend);
 $ids = $tok->encode($prompt);
 fprintf(STDERR, "loaded in %.1f s; prompt %d tokens\n", microtime(true) - $t0, count($ids));

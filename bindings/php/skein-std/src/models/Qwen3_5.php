@@ -249,7 +249,7 @@ final class Qwen3_5 extends CausalLM
             $x = $r + $this->mlp($n, "layers.$l.mlp.");
         }
         $hidden = $this->norm($x, 'norm.weight');                                                 // [1, T, H]: the input of the head, and of the MTP layer
-        // the greedy token: topk(.., 1) is argmax with the same ties (the lower index wins), and a fast kernel (onnxruntime's TopK) where argmax's reductions over the vocabulary are slow
+        // the greedy token: topk(.., 1) is argmax with the same ties (the lower index wins), (ggml finds it with its argmax)
         $greedy = fn($logits) => topk($logits, 1, -1)[1];
         $p = reshape($greedy(matmul($hidden, $headW)), [$t]);                                    // the prediction after each token
 

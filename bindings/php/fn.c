@@ -1577,6 +1577,21 @@ ZEND_FUNCTION(Skein_save)
 	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
 }
 
+ZEND_FUNCTION(Skein_copy_into)
+{
+	zval *zd, *zs;
+	ps_dl d, s;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2)
+		Z_PARAM_OBJECT(zd)
+		Z_PARAM_OBJECT(zs)
+	ZEND_PARSE_PARAMETERS_END();
+	if (!buffers_is_tensor(Z_OBJ_P(zd))) { zend_argument_type_error(1, "must be a Tensor"); RETURN_THROWS(); }
+	if (!buffers_is_tensor(Z_OBJ_P(zs))) { zend_argument_type_error(2, "must be a Tensor"); RETURN_THROWS(); }
+	if (!ps_tensor_dlpack(Z_OBJ_P(zd), &d) || !ps_tensor_dlpack(Z_OBJ_P(zs), &s)) RETURN_THROWS();
+	if (sk_copy(ps_ctx(), &d.m, &s.m) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+}
+
 ZEND_FUNCTION(Skein_tensors_info)
 {
 	zend_string *path;

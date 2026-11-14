@@ -145,7 +145,7 @@ class Weights
     private array $converted = [];
 
     /**
-     * The tensor in another dtype, computed once and kept (read-only, contiguous): a cast left in the graph would run again at every step, because onnxruntime does not fold it
+     * The tensor in another dtype, computed once and kept (read-only, contiguous): a cast left in the graph would run again at every step, because a backend does not fold it
      * for weights that are mapped (the constant is not in the model).
      *
      * Large conversions are kept in a cache directory (SKEIN_STD_CACHE_DIR, default ~/.cache/skein-std), keyed by the checkpoint file (path, size, modification time), the tensor and

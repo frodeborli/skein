@@ -140,7 +140,7 @@ t('cache_set_chunk writes T tokens at their positions, leaving the rest', functi
 });
 
 foreach ([1, 3] as $T) {
-    t("attention_kv ($T token" . ($T > 1 ? 's' : '') . "): the decomposition equals cache_set + attention; the fused kernel equals it, in place", function () use ($T) {
+    t("attention_kv ($T token" . ($T > 1 ? 's' : '') . "): the decomposition equals cache_set + attention", function () use ($T) {
         [$H, $Hk, $D, $MAX, $pos] = [4, 2, 8, 16, 5];
         mt_srand(11);
         $rnd = fn(array $shape) => F(array_map(fn() => mt_rand() / mt_getrandmax() - 0.5, range(1, array_product($shape))), $shape);
@@ -160,81 +160,12 @@ foreach ([1, 3] as $T) {
         $ref = $g->withBackend('reference')->compute($in);
         close(flat($ref[0]), $want, 1e-5, 'output');
         close(flat($ref[1]), flat($kc), 1e-6, 'key cache');
-        if (!isset(Skein\backends()['onnxruntime'])) { echo "     (skipped: no onnxruntime backend)\n"; return; }
-        $ort = $g->withBackend('onnxruntime');
-        $got = $ort->compute($in);
-        close(flat($got[0]), $want, 1e-5, 'fused output');
-        $kcT = $rnd([1, $Hk, $MAX, $D]); $vcT = $rnd([1, $Hk, $MAX, $D]);
-        mt_srand(11); $rnd2 = fn(array $shape) => F(array_map(fn() => mt_rand() / mt_getrandmax() - 0.5, range(1, array_product($shape))), $shape);
-        $rnd2([1, $T, $H * $D]); $rnd2([1, $T, $Hk * $D]); $rnd2([1, $T, $Hk * $D]);
-        $kcT = $rnd2([1, $Hk, $MAX, $D]); $vcT = $rnd2([1, $Hk, $MAX, $D]);
-        $o2 = new Buffers\Buffer(4 * $T * $H * $D);
-        $ort->computeInto(['o' => $o2->view(DType::Float32, [1, $T, $H * $D]), 'kc' => $kcT, 'vc' => $vcT], ['q' => $in['q'], 'k' => $in['k'], 'v' => $in['v'], 'kc' => $kcT, 'vc' => $vcT, 'pos' => $in['pos']]);
-        close(flat($o2->view(DType::Float32, [1, $T, $H * $D])), $want, 1e-5, 'in place output');
-        close(flat($kcT), flat($kc), 1e-6, 'key cache written in place');
-        close(flat($vcT), flat($vc), 1e-6, 'value cache written in place');
     });
 }
 
-t('rms_norm: the kernel of onnxruntime (the plugin\'s RmsNorm, or SimplifiedLayerNormalization) equals the decomposition (the reference backend); Qwen (1 + w) and Llama (cast before the scale) forms, Float32 and Float16', function () {
-    mt_srand(5);
-    $vals = fn($n) => array_map(fn() => mt_rand(-2000, 2000) / 500, range(1, $n));
-    foreach ([DType::Float32, DType::Float16] as $dt) {
-        foreach ([[false, false], [true, false], [false, true]] as [$offset, $before]) {
-            $x = Skein\cast(F($vals(3 * 64), [1, 3, 64]), $dt)->compute();
-            $w = F($vals(64), [64]);
-            $xi = new Skein\Input('x', $dt, [1, 3, 64]);
-            $fused = new Skein\Graph(['y' => Skein\rms_norm($xi, $w, 1e-6, $offset, $before)]);
-            $want = flat(Skein\cast($fused->withBackend('reference')->compute(['x' => $x])[0], DType::Float32));
-            if (!isset(Skein\backends()['onnxruntime'])) { continue; }
-            // Float32 and the Qwen form: the same arithmetic; the Llama form in Float16 rounds the normalised value where ONNX Runtime's kernel does it a little differently (2 ulp)
-            $tol = $dt === DType::Float16 && $before ? 8e-3 : 2e-6;
-            close(flat(Skein\cast($fused->withBackend('onnxruntime', ['require_kernels' => true])->compute(['x' => $x])[0], DType::Float32)), $want, $tol, "onnxruntime {$dt->name} offset=$offset before=$before");
-        }
-    }
-});
-
-/* one decode step of a gated delta rule layer as Qwen3.5 writes it: the gates from the raw a, b (or g and beta as given), the rule, the gated RMSNorm
- * of its output rounded to the model's dtype. The onnxruntime plugin runs all of it as one kernel (a fusion it finds in the program) */
-function gdr_layer(array $I, Tensor $w, DType $dt, ?array $raw = null): array
-{
-    $f = DType::Float32;
-    [$g, $beta] = $raw === null ? [$I['g'], $I['beta']]
-        : [Skein\neg(Skein\exp($raw['A_log'])) * Skein\softplus(cast($I['a'], $f) + $raw['dt_bias']), cast(Skein\sigmoid($I['b']), $f)];
-    [$o, $s] = Skein\gated_delta_rule($I['q'], $I['k'], $I['v'], $g, $beta, $I['s']);
-    return [cast(rms_norm($o, $w, 1e-6) * silu(cast($I['z'], $f)), $dt), $s];
-}
-
-t('gated delta rule decode step (the plugin\'s fused kernel on onnxruntime, CPU and CUDA) equals the decomposition on the reference backend; key heads grouped, gated norm, raw gates, Float32 and Float16', function () {
-    if (!isset(Skein\backends()['onnxruntime'])) { echo "     (skipped: no onnxruntime backend)\n"; return; }
-    mt_srand(11);
-    $rnd = fn(array $shape, float $sc = 1.0) => F(array_map(fn() => (mt_rand() / mt_getrandmax() - 0.5) * 2 * $sc, range(1, array_product($shape))), $shape);
-    $host = fn($t) => $t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get());
-    $providers = [['cpu']];
-    if (in_array('cuda:0', Skein\backends()['onnxruntime'], true)) $providers[] = ['cuda', 'cpu'];
-    foreach ([[DType::Float32, false], [DType::Float16, false], [DType::Float16, true]] as [$dt, $rawGates]) {
-        [$B, $Hk, $Hv, $dk, $dv] = $rawGates ? [1, 2, 4, 32, 32] : [1, 2, 6, 64, 32];
-        $in = ['q' => cast($rnd([$B, 1, $Hk, $dk]), $dt)->compute(), 'k' => cast($rnd([$B, 1, $Hk, $dk]), $dt)->compute(), 'v' => cast($rnd([$B, 1, $Hv, $dv]), $dt)->compute(),
-            's' => $rnd([$B, $Hv, $dk, $dv], 0.3), 'z' => cast($rnd([$B, 1, $Hv, $dv], 2), $dt)->compute()];
-        $in += $rawGates ? ['a' => cast($rnd([$B, 1, $Hv], 3), $dt)->compute(), 'b' => cast($rnd([$B, 1, $Hv], 3), $dt)->compute()] : ['g' => $rnd([$B, 1, $Hv], 0.5), 'beta' => $rnd([$B, 1, $Hv], 0.5)];
-        $I = [];
-        foreach ($in as $n => $t) $I[$n] = new Input($n, $t->dtype, $t->shape->toArray());
-        [$y, $s] = gdr_layer($I, $rnd([$dv]), $dt, $rawGates ? ['A_log' => $rnd([$Hv]), 'dt_bias' => $rnd([$Hv])] : null);
-        $g = new Graph(['y' => $y, 's' => $s]);
-        $want = $g->withBackend('reference')->compute($in);
-        foreach ($providers as $p) {
-            $got = $g->withBackend('onnxruntime', ['providers' => $p, 'require_kernels' => true])->compute($in);
-            // Float32 throughout: sums in another order (1e-6); a Float16 result: one Float16 step at most
-            close(flat(cast($host($got[0]), DType::Float32)), flat(cast($want[0], DType::Float32)), $dt === DType::Float16 ? 2e-3 : 1e-5, "{$dt->name} raw=" . (int)$rawGates . " {$p[0]} y");
-            close(flat($host($got[1])), flat($want[1]), 1e-6, "{$dt->name} raw=" . (int)$rawGates . " {$p[0]} state");
-        }
-    }
-});
-
-t('causal_conv1d: one token, the plugin\'s kernel on onnxruntime equals the decomposition; T tokens equal T single steps', function () {
+t('causal_conv1d: T tokens equal T single steps', function () {
     mt_srand(5);
     $rnd = fn(array $shape, float $sc = 1.0) => F(array_map(fn() => (mt_rand() / mt_getrandmax() - 0.5) * 2 * $sc, range(1, array_product($shape))), $shape);
-    $host = fn($t) => $t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get());
     [$B, $C, $K] = [1, 64, 4];
     $w = $rnd([$C, $K]);
     // T tokens at once equal the steps one after the other (the same products and sums)
@@ -244,40 +175,17 @@ t('causal_conv1d: one token, the plugin\'s kernel on onnxruntime equals the deco
     for ($t = 0; $t < 3; $t++) { [$yt, $st] = Skein\causal_conv1d(Skein\slice($x3, [[null, null], [$t, $t + 1]]), $st, $w, true); $ys = array_merge($ys, flat($yt)); $st = $st->compute(); }
     close(flat($y3), $ys, 1e-6, 'T tokens y');
     close(flat($n3), flat($st), 0.0, 'T tokens state');
-    if (!isset(Skein\backends()['onnxruntime'])) { echo "     (skipped: no onnxruntime backend)\n"; return; }
-    $providers = [['cpu']];
-    if (in_array('cuda:0', Skein\backends()['onnxruntime'], true)) $providers[] = ['cuda', 'cpu'];
-    foreach ([DType::Float32, DType::Float16] as $dt) {
-        $in = ['x' => cast($rnd([$B, 1, $C], 2), $dt)->compute(), 's' => cast($rnd([$B, $C, $K - 1], 2), $dt)->compute()];
-        [$y, $ns] = Skein\causal_conv1d(new Input('x', $dt, [$B, 1, $C]), new Input('s', $dt, [$B, $C, $K - 1]), cast($w, $dt)->compute(), true);
-        $g = new Graph(['y' => $y, 'ns' => $ns]);
-        $want = $g->withBackend('reference')->compute($in);
-        foreach ($providers as $p) {
-            $got = $g->withBackend('onnxruntime', ['providers' => $p, 'require_kernels' => true])->compute($in);
-            // the products and sums are rounded as in the decomposition; silu in Float16 as ONNX Runtime computes it: one Float16 step at most
-            close(flat(cast($host($got[0]), DType::Float32)), flat(cast($want[0], DType::Float32)), $dt === DType::Float16 ? 4e-3 : 1e-6, "conv {$dt->name} {$p[0]} y");
-            close(flat(cast($host($got[1]), DType::Float32)), flat(cast($want[1], DType::Float32)), 0.0, "conv {$dt->name} {$p[0]} state");
-        }
-    }
 });
 
-t('add_rms_norm: rms_norm(x + r) and x + r; the plugin\'s AddRmsNorm on onnxruntime (a fusion of the add and the norm) equals the decomposition', function () {
+t('add_rms_norm: rms_norm(x + r) and x + r', function () {
     mt_srand(9);
     $vals = fn($n) => array_map(fn() => mt_rand(-2000, 2000) / 500, range(1, $n));
-    $host = fn($t) => $t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get());
-    $providers = isset(Skein\backends()['onnxruntime']) ? [['cpu']] : [];
-    if ($providers && in_array('cuda:0', Skein\backends()['onnxruntime'], true)) $providers[] = ['cuda', 'cpu'];
     foreach ([DType::Float32, DType::Float16] as $dt) {
         $in = ['x' => cast(F($vals(3 * 96), [1, 3, 96]), $dt)->compute(), 'r' => cast(F($vals(3 * 96), [1, 3, 96]), $dt)->compute()];
         [$y, $sum] = Skein\add_rms_norm(new Input('x', $dt, [1, 3, 96]), new Input('r', $dt, [1, 3, 96]), F($vals(96), [96]), 1e-6, true);
         $g = new Graph(['y' => $y, 'sum' => $sum]);
         $want = $g->withBackend('reference')->compute($in);
         close(flat(cast($want[1], DType::Float32)), flat(cast($in['x'] + $in['r'], DType::Float32)), 0.0, "{$dt->name} sum");
-        foreach ($providers as $p) {
-            $got = $g->withBackend('onnxruntime', ['providers' => $p])->compute($in);
-            close(flat(cast($host($got[1]), DType::Float32)), flat(cast($want[1], DType::Float32)), 0.0, "{$dt->name} {$p[0]} sum");
-            close(flat(cast($host($got[0]), DType::Float32)), flat(cast($want[0], DType::Float32)), $dt === DType::Float16 ? 8e-3 : 4e-6, "{$dt->name} {$p[0]} norm");
-        }
     }
 });
 
