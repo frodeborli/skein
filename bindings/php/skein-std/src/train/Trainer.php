@@ -70,15 +70,15 @@ final class Trainer
      * @param LossScaler|bool|null $lossScaling a scaler, false for none, null: one when the model computes in Float16
      * @param ?array $devices the devices to train on, as placement targets ("ggml:ggml-cuda:0", ...), or a map of them to memory caps
      *        (["ggml:ggml-cuda:0" => '6G', ...]: the plan uses at most that much there) (null: all of the ggml plugin's)
-     * @param ?string $backend one backend for the whole step instead of a placement ('reference', 'ggml', 'pjrt'), with $backendOptions
+     * @param ?string $backend one backend for the whole step instead of a placement ('reference', 'ggml', 'pjrt'), with $options
      * @param ?bool $checkpointLayers activation checkpointing (CausalLM::$checkpointLayers) on or off; null: on when the step does not fit the
      *        devices without it or fits fewer devices with it (with a placement over devices; one backend: off)
      */
     public function __construct(CausalLM|Model|Layer $model, private \Closure $loss, public readonly Optimizer $optimizer = new AdamW(), public readonly ?Schedule $schedule = null,
-        ?DType $precision = null, LossScaler|bool|null $lossScaling = null, ?array $devices = null, ?string $backend = null, array $backendOptions = [],
+        ?DType $precision = null, LossScaler|bool|null $lossScaling = null, ?array $devices = null, ?string $backend = null, array $options = [],
         public readonly ?bool $checkpointLayers = null)
     {
-        [$this->backend, $this->options, $measure] = self::target($devices, $backend, $backendOptions);
+        [$this->backend, $this->options, $measure] = self::target($devices, $backend, $options);
         $this->precision = $precision ?? ($measure && $model instanceof CausalLM ? self::measuredPrecision($measure) : DType::Float32);
         $this->lossScaler = $lossScaling instanceof LossScaler ? $lossScaling : ($lossScaling === false || ($lossScaling === null && $this->precision !== DType::Float16) ? null : new LossScaler());
         $this->optimizer->lossScaler = $this->lossScaler;
@@ -239,7 +239,7 @@ final class Trainer
         $g = end($this->graphs) ?: null;
         $buffers = [];
         if ($this->model instanceof Model) foreach ($this->model->buffers as $k => $v) $buffers["buffer.$k"] = $v;
-        Checkpoint::save("$dir/checkpoint.safetensors", $this->steps, $this->values(), $this->state + $buffers, $this->model instanceof Model ? $this->model->rng : null, $this->optimizer, $meta, graph: $g);
+        Checkpoint::save($this->values(), "$dir/checkpoint.safetensors", $this->steps, $this->state + $buffers, $this->model instanceof Model ? $this->model->rng : null, $this->optimizer, $meta, graph: $g);
     }
 
     /**
@@ -248,7 +248,7 @@ final class Trainer
      * arguments are the constructor's.
      */
     public static function resume(string $dir, \Closure $loss, CausalLM|Model|Layer|null $model = null, ?Schedule $schedule = null, ?array $devices = null,
-        ?string $backend = null, array $backendOptions = []): self
+        ?string $backend = null, array $options = []): self
     {
         $c = Checkpoint::load("$dir/checkpoint.safetensors");
         $m = $c->metadata;
@@ -261,7 +261,7 @@ final class Trainer
             foreach ($c->state as $k => $v) if (str_starts_with($k, 'buffer.')) $saved[substr($k, 7)] = $v;
             $model->load($saved);
         }
-        $t = new self($model, $loss, $opt, $schedule, constant(DType::class . '::' . $m['trainer.precision']), $scaler, $devices, $backend, $backendOptions);
+        $t = new self($model, $loss, $opt, $schedule, constant(DType::class . '::' . $m['trainer.precision']), $scaler, $devices, $backend, $options);
         if ($ctx = $c->context()) $opt->context = $ctx;
         $p = $t->values();
         if (!$t->layer) foreach ($c->values as $k => $v) if (isset($p[$k])) { if ($t->model instanceof Model) $t->model->values[$k] = $v; else $t->model->weights->values[$k] = $v; }

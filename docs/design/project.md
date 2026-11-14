@@ -1,0 +1,481 @@
+# Project: where you decide which resources a program may use
+
+Status: design for Frode's review (round 47). Nothing here is implemented. Code marked *pseudocode* uses models Skein does not have yet.
+
+## The problem in one paragraph
+
+Today every Skein graph plans for itself. `placement()` looks at the devices, subtracts what the backend needs for its own bookkeeping, and
+splits the graph over what is left. That works for one model. It breaks as soon as a program uses several models: a text-to-image pipeline
+(a text encoder, a UNet run thirty times, a VAE decoder, an upscaler), or a chat model next to a batch job. Each graph plans as if it owned the
+machine; the second one to start finds the card full and fails, or both fit only because the user hand-tuned memory caps. PyTorch has no
+answer: it hands out memory until CUDA says no. The tools people actually use each grew their own substitute: ComfyUI's
+`model_management.py` (load a model to the GPU when a node needs it, unload others when it does not fit, with a "low VRAM" mode that streams
+layers), vLLM's memory manager (claim 90% of the card at start, carve it into KV-cache blocks), and Accelerate's `device_map` (the user
+writes which layer goes to which device). They are all hand-built, and none of them plans more than one model at a time.
+
+A **Project** is the place where you say which resources the program may use, and the thing that shares them out between the graphs
+attached to it. Frode's words: "where you decide which resources are available to work with"; a graph attached to a project "borrows
+resources when it begins computing, but those resources can be reclaimed by the project when another graph needs them".
+
+It becomes Skein's fifth core concept:
+
+| Concept | What it is |
+|---|---|
+| Buffer | bytes on a device |
+| Tensor | a Buffer with a dtype, shape and strides |
+| Expression | a lazy computation |
+| Graph | named Expressions, compiled and run |
+| **Project** | the devices and memory a set of graphs may use, and the rules for sharing them |
+
+The audience this is for, besides Skein's existing users: people who build ComfyUI workflows. They are already wiring models together
+(a CLIP node into a sampler into a VAE decode) without thinking of it as "model wiring". A Project is that wiring made explicit, with the
+memory juggling done by a planner instead of by trial and error.
+
+## 1. What a Project owns
+
+### Devices and memory budgets
+
+A project lists the devices it may use and how much of each:
+
+```php
+$p = new Skein\Project(devices: [
+    'ggml:ggml-cuda:0'   => ['budget' => '20G', 'reserve' => '2G'],   // the 3090: use 20 GB, never the last 2 GB (the desktop)
+    'ggml:ggml-vulkan:1' => ['budget' => '7G'],                       // the old 8 GB card
+    'cpu'                => ['budget' => '32G', 'role' => 'overflow'], // host RAM: where evicted weights wait
+], spill: '/var/tmp/skein-spill');                                     // disk, the last resort for weights that exist nowhere else
+```
+
+- `budget` is the most the project will ever hold on the device. `reserve` is memory the project leaves free even if the card reports it
+  as free: the desktop, a browser, a game. A device with neither gets "what the device reports free when the project opens, minus the
+  backend's workspace" (today's behaviour).
+- Two names for one physical card (`ggml-cuda:0` and `ggml-vulkan:0` on the same 3090) share one budget, exactly as placement already does
+  with `physical_id`.
+- `role: 'overflow'` marks a device as a place to *keep* things (evicted weights, kept-apart tables) rather than a place to compute. The CPU
+  can still compute (it is a ggml device), but the planner prefers not to.
+- `spill` is a directory. Weights that were loaded from a file never need it (the file is their copy); only weights that exist nowhere
+  else (trained, merged, or quantised at load) are written there when even the overflow device is full.
+
+### Default settings
+
+A project holds a `Context` (priority, matmul precision, numerics, batching keys, determinism). Every graph attached to the project starts
+from it. A graph's own settings still win, as today: product setting > graph `config()` > graph context > project context.
+
+### Priorities
+
+Each attached graph has a priority: `interactive`, `normal` (default) or `background`. Priority decides who waits and whose memory is taken
+first (section 2). It is a per-graph property, set when attaching or later (`$graph->setPriority('background')`).
+
+### Shared caches
+
+Things that are per machine, not per graph, move under the project:
+
+- the device profile (`profile.json`: measured bandwidth and speeds) and its fingerprint;
+- `placement-learned.json` (measurements of devices without a profile entry);
+- `tune.json` (autoTune's results per model and target);
+- compiled plans (the backend caches under `SKEIN_CACHE_DIR`).
+
+Today these live in `~/.cache/skein`. The default project keeps them there. A project with a folder (section 7) can keep its own copy so a
+shared project brings its tuning along, but reads the machine's profile when the fingerprint matches.
+
+## 2. Leases: borrowing and giving back
+
+### Three kinds of memory
+
+What a graph holds on a device falls into three kinds, and the rules differ:
+
+| Kind | Examples | Lifetime | Can the project take it back? |
+|---|---|---|---|
+| **Working memory** | activations, temporaries, the backend's scratch | one run | it is freed at the end of the run anyway |
+| **Weights** | a model's parameters, a dequantised weight | as long as the graph exists | yes, between runs: they can be put back |
+| **State** | KV caches, slot pools, recurrent states, optimizer moments | across runs, owned by a sequence or a training run | only by moving it, never by dropping it |
+
+### A lease
+
+Every `compute()`, every Generator step and every Trainer step is a *run*. At the start of a run the graph asks the project for a lease:
+the working memory its plan needs plus residency for its weights and state on the devices of its plan. The lease is held for the run and
+given back at its end.
+
+- Working memory is returned to the project at the end of the run (the project may keep the allocation pooled for the next lease of the
+  same size, so a decode loop does not allocate per token).
+- Weights stay where they are after the run, as a **soft claim**: nobody pays to move them, and the next run of the same graph finds them
+  in place. A soft claim is the thing the project reclaims when another graph needs room.
+- State stays where it is, as a **hard claim** while it is live (a sequence holds a slot; a Trainer has optimizer moments).
+
+### Safe points
+
+The project only ever reclaims memory **between runs**. That is a safe point: no kernel is running, nothing the graph will read is in flight.
+Concretely:
+
+- `compute()`: between two calls.
+- Generator: between two tokens (or two speculative rounds), and between prompt chunks.
+- Trainer: between two optimizer steps.
+- A UNet sampling loop of 30 denoising steps is 30 runs (each step is one `compute()`), so it has 29 safe points inside it.
+
+Never mid-kernel, never between two operations of one run. A single run that is very long (one huge prefill) is not interrupted; that is
+what prompt chunking already exists for. (This matches "resumable jobs" in `accelerator-ideas.md`: safe points are its checkpoints.)
+
+### Eviction
+
+When a lease asks for memory the device does not have free within the budget, the project looks for soft claims to take back. The rules,
+in order:
+
+1. **Never** take memory from a graph that is running (holding a lease) right now.
+2. Only weights are evicted. State is never dropped. It is moved only under rule 6.
+3. Candidates are ordered by:
+   1. **priority**, lowest first (background before normal before interactive);
+   2. **cost to restore**, cheapest first, in seconds: bytes divided by the bandwidth from where it would go back to where it is.
+      A weight loaded from a file that is still mapped costs one read from the page cache or disk. A weight that would go to host RAM
+      costs one host-to-device copy. A weight that would go to the spill directory costs a disk write now and a disk read later, so it
+      is the most expensive;
+   3. **last used**, oldest first.
+4. An evicted weight goes to the cheapest place that has room: dropped, if a file holds it unchanged; else the overflow device; else the
+   spill directory.
+5. Eviction stops as soon as the lease fits. The project evicts whole graphs' weights per device rather than single tensors, so a model
+   is either resident on a device or not. (Partial residency, keeping half of a model's layers, is what the planner's "kept apart" stores
+   and pipelines already do inside one graph; the project does not slice further.)
+6. State of an **idle, lower-priority** graph may be moved to the overflow device at a safe point, if evicting weights was not enough.
+   The graph's next run moves it back before it starts. This is how a paused background job gives room to an interactive one without
+   losing its KV caches.
+
+When the evicted graph runs again, its lease brings its weights back the same way (rules 1–5 apply to whoever is in the way).
+
+### Priority, dynamic batching and slot pools
+
+- **Within one graph** nothing changes. Dynamic batching coalesces the concurrent calls of one graph into one run, and the run is one lease.
+  Slot pools are state of their Generator's graph.
+- **Between graphs on one device**, the project grants leases in priority order. If an interactive graph asks for a lease while a background
+  graph is running, the background graph finishes its current run (its safe point comes at the end of the run) and then waits. Graphs of
+  equal priority are served first come, first served.
+- The background graph's slot pool memory is a hard claim while its sequences live. If the interactive graph needs that memory, rule 6
+  moves the idle pool to host RAM, never discards it.
+- A slot pool's size is fixed when it is made (as today). The project does not shrink a pool. A future `slots => 'auto'` could take the
+  project's free budget into account instead of the device's free memory, but it remains a choice made when no sequence holds a slot.
+
+### When even eviction cannot make room
+
+- If the lease could never fit, even with every other graph evicted (the request is larger than the device's budget), the run fails at once
+  with `Skein\DoesNotFitException` and a plain-words reason: *"The UNet needs 11.2 GB on the 3090 (weights 5.1 GB, activations 6.1 GB at
+  1024x1024); this project allows 20 GB there, but the 3090 is also the only device in the plan. Smaller images, the old card as a second
+  stage (devices: ...), or 'Float16' weights would fit."*
+- If it would fit once other graphs finish their runs, the run **waits** for the next safe point of the graph in the way, up to a timeout
+  (the project's `leaseTimeout`, default 30 s), then fails with the same exception listing who held what: *"Waited 30 s for 9.2 GB on the
+  3090. Held: 'chat' (interactive, running for 31 s, 11.0 GB of weights and 2.1 GB of KV cache); 'clip' (normal, idle, 1.4 GB, not
+  evicted: the overflow device is full)."*
+- A waiting lease in a fiber suspends through the existing waiter, so other fibers run meanwhile. Without fibers, `compute()` blocks.
+
+## 3. Placing all graphs of a project together
+
+Round 41's planner splits one graph across devices: a minimum cut, store devices for tables that are only looked up, stages in program
+order. A project adds one level above it: which graphs get which devices, given how often each one runs.
+
+### The idea in one example
+
+A text-to-image workflow, per image: the text encoder runs once, the UNet runs 30 times, the VAE decoder runs once, the upscaler runs once.
+The UNet is 94% of the work. So:
+
+- the 3090 should hold the UNet, always, and nothing should ever evict it during a batch of images;
+- the text encoder, the VAE and the upscaler go to the old 8 GB card if they fit there, so they never displace the UNet;
+- if the old card cannot hold all three at once, they take turns on it. Swapping a 170 MB VAE in once per image costs about 20 ms over
+  PCIe, nothing next to 30 UNet steps.
+
+The cost the planner minimises is the expected time of one round of the workflow:
+
+```
+sum over graphs:  runs_per_round(graph) * run_time(graph on its devices)
+                + transfers between graphs (the text embedding into the UNet: kilobytes; the latent into the VAE: megabytes)
+                + expected restores (a graph that cannot stay resident pays its load time every round)
+```
+
+subject to each device's budget at every moment (graphs that never run at the same time may share memory: the project knows the order of
+a round from the runs it has seen).
+
+### Where `runs_per_round` comes from
+
+- **Observed.** The project counts runs per graph. After the first image it knows the UNet ran 30 times per text-encoder run. Plans are made
+  again when the counts change much.
+- **Declared.** A hint when attaching (`runsPerRound: 30`) for the first round, before anything was observed.
+
+### What stays as it is
+
+Each graph's own placement still uses the existing planner. The project gives each graph its set of devices and its budget on each, and the
+graph places itself within them: the UNet may still pipeline over the 3090 and the old card if it alone does not fit the 3090. The project
+plan is a layer above, not a replacement.
+
+### Rules of thumb the planner should reproduce
+
+- The fastest device gets the graph that runs most often per round (the UNet, a decode loop).
+- A slower device gets what runs once per round or rarely (encoders, decoders, upscalers, a safety classifier), or what barely changes the
+  time of a round.
+- An old card is worth adding for its memory even if it is slow: everything it holds is something the fast card never has to swap.
+
+## 4. The default Project: simple code needs no Project code
+
+```php
+$model = Skein\models\load($dir);
+$gen = new Skein\models\Generator($model, maxLen: 512);
+foreach ($gen->generate($prompt, 64) as $t) echo $tok->decode([$t]);
+```
+
+This stays exactly as it is. Every graph that is not attached to a project belongs to the **default project**: all devices Skein finds,
+each with today's budget (free memory minus the backend's workspace), the CPU as overflow, priority `normal` for everything, the default
+Context. With one model this behaves as today. With two models in one script it starts to behave better: the second model evicts the
+first's idle weights instead of failing.
+
+`Skein\Project::default()` returns it, so it can be configured without creating a project:
+
+```php
+Skein\Project::default()->setBudget('ggml:ggml-cuda:0', '20G', reserve: '2G');
+```
+
+## 5. Where it lives
+
+### In the C core
+
+The project lives in libskein, next to the planner and the plan cache, so Python and Node bindings get the same behaviour and two bindings in
+one process share one project. A sketch of the ABI, in the style of the existing `sk_context_*` calls:
+
+```c
+typedef struct sk_project sk_project;
+
+sk_status sk_project_create(sk_project **out);
+sk_status sk_project_default(sk_project **out);                     /* the implicit one (retained) */
+void      sk_project_retain(sk_project *p);
+void      sk_project_release(sk_project *p);
+
+sk_status sk_project_set_device(sk_project *p, const char *target,  /* "ggml:ggml-cuda:0", "cpu" */
+                                uint64_t budget_bytes, uint64_t reserve_bytes, int role /* SK_ROLE_COMPUTE | SK_ROLE_OVERFLOW */);
+sk_status sk_project_set_spill(sk_project *p, const char *dir);
+sk_status sk_project_set_context(sk_project *p, sk_context *ctx);     /* the default settings of its graphs */
+sk_status sk_project_set_lease_timeout(sk_project *p, double seconds);
+
+sk_status sk_project_attach(sk_project *p, sk_graph *g, int priority /* SK_PRIORITY_INTERACTIVE | _NORMAL | _BACKGROUND */,
+                            double runs_per_round /* 0: unknown */);
+sk_status sk_project_detach(sk_project *p, sk_graph *g);
+
+/* leases are taken and returned inside sk_graph_run(); these exist for bindings that run several graphs as one unit (a pipeline stage) */
+sk_status sk_project_lease_begin(sk_project *p, sk_graph *g, double timeout_s, sk_lease **out);
+void      sk_project_lease_end(sk_lease *l);
+
+sk_status sk_project_plan(sk_project *p);                             /* the joint placement, made again on demand */
+sk_status sk_project_explain(sk_project *p, char **json_out);         /* where everything is, what was evicted, why */
+sk_status sk_project_on_event(sk_project *p, void (*cb)(const sk_project_event *, void *), void *user);   /* evict, restore, wait */
+```
+
+A plugin needs one new capability: to move a resident weight buffer to another place and back (today a plan's weights are uploaded once at
+compile time). ggml has what it needs (buffers per backend, `ggml_backend_tensor_copy`). A plugin without the capability can still be part
+of a project; its weights are just never evicted (they count as hard claims).
+
+### Two processes on one GPU
+
+Out of scope. A project shares resources between graphs of **one process**. Two Skein processes on one card each see only what the driver
+reports free, as today, and the `reserve` setting is how a user leaves room for the other one. Sharing across processes needs a daemon that
+owns the device and serves runs to clients. That is skein-node's job, and the project's lease protocol is designed so it can later be
+spoken over a socket (a lease is a request for bytes on a device with a priority and a timeout, nothing process-local).
+
+## 6. How it relates to what exists
+
+- **Context.** A project *holds* the default Context; it does not replace the Context class. `Context` stays the bundle of "how to compute"
+  (precision, priority, numerics, determinism); `Project` is "with what". `Context::setDefault($ctx)` becomes a shortcut for
+  `Project::default()->setContext($ctx)`. The Context keys `devices`, `backend` and `placement` move conceptually to the project (a graph's
+  own `withBackend('ggml', ['devices' => ...])` still works and narrows the project's devices for that graph).
+- **Graph.** `$graph->withProject($p)` attaches (a derived graph, like `withContext`). Graphs not attached use the default project.
+- **placement().** Unchanged for one graph, with one difference: it plans within the budgets the project gives the graph, not the device's
+  free memory. `$p->explain()` is the new project-level report (section 8).
+- **Generator.** Each token is a run, so each token is a lease. Its states (KV caches, slot pools) are hard claims. A Generator made from a
+  model attached to a project is attached to the same project.
+- **Trainer.** Each step is a run. Optimizer moments and Float32 master weights are state. A Trainer takes `project:` like it takes
+  `devices:` today. Training a model while serving another from the same project is the two-LLM example below with a Trainer in place of
+  the batch job.
+- **Device profile and autoTune.** Read and written through the project (section 1). `autoTune()` tunes for the devices the project gives
+  the model, which is what the user wants (tuning for a card the model will never get is wasted).
+
+## 7. Optional: a Project folder
+
+A project can be saved as a folder, and opened again or shared:
+
+```
+my-workflow/
+  project.json        devices (by physical id and name), budgets, reserve, spill, the default Context, the graphs and their priorities and hints
+  models/             model files, or a models.json of paths and hashes when the files live elsewhere
+  tune.json           autoTune results for these devices
+  checkpoints/        what Trainer::save() writes when the project has a folder
+  runs/               one line per round: what ran where, time, evictions (explain() output, appended)
+```
+
+```php
+$p = Skein\Project::open('my-workflow');   // devices that are not here are left out, and explain() says so
+$p->save();
+```
+
+That is all. No experiment tracking, no metrics database, no UI: the folder is plain files a person can read and commit. A shared folder
+opened on another machine re-plans for that machine's devices; its `tune.json` entries for devices that are not there are kept but unused.
+
+## 8. The PHP API, worked through
+
+### A text-to-image pipeline on a 3090 plus an old 8 GB card
+
+*Pseudocode*: Skein has no CLIP, UNet or VAE models yet. The shape of the code is the point. Model sizes are typical of SDXL in Float16.
+
+```php
+use Skein\Project;
+
+$p = new Project(devices: [
+    'ggml:ggml-cuda:0'   => ['budget' => '22G', 'reserve' => '2G'],   // RTX 3090 (24 GB)
+    'ggml:ggml-vulkan:1' => ['budget' => '7G'],                       // GTX 1080 (8 GB)
+    'cpu'                => ['budget' => '24G', 'role' => 'overflow'],
+]);
+
+$clip    = $p->load('models/clip-l+bigg', priority: 'normal', runsPerRound: 1);     // text encoders, 1.6 GB
+$unet    = $p->load('models/sdxl-unet',   priority: 'normal', runsPerRound: 30);    // 5.1 GB
+$vae     = $p->load('models/sdxl-vae',    priority: 'normal', runsPerRound: 1);     // 0.17 GB, but 3.4 GB of activations at 1024x1024
+$upscale = $p->load('models/4x-esrgan',   priority: 'normal', runsPerRound: 1);     // 0.07 GB, 2.8 GB of activations at 2048x2048
+
+foreach ($prompts as $i => $prompt) {
+    $cond   = $clip->encode($prompt);                       // one run
+    $latent = Skein\random_normal([1, 4, 128, 128], seed: $i);
+    foreach ($scheduler->steps(30) as $t) {                 // 30 runs, a safe point between each
+        $latent = $scheduler->step($unet($latent, $t, $cond), $t, $latent);
+    }
+    $image = $vae->decode($latent);                         // one run
+    if ($upscaleWanted) $image = $upscale($image);          // one run
+    save_png($image, "out/$i.png");
+}
+
+echo $p->explain();
+```
+
+What `explain()` prints after the second image (the first image was planned from the hints; the second from observed runs):
+
+```
+Project: 3 devices, 4 graphs, 2 rounds observed (1 text encode, 30 UNet steps, 1 VAE decode, 1 upscale per round).
+
+Where everything is
+  RTX 3090 (ggml-cuda:0)       budget 22.0 GB, 2.0 GB reserved for the desktop
+    sdxl-unet      5.1 GB weights, 6.1 GB working memory per step     runs 30 times a round: kept here, never evicted in a round
+    free           10.8 GB
+  GTX 1080 (ggml-vulkan:1)     budget 7.0 GB
+    clip-l+bigg    1.6 GB weights                                     runs once a round
+    sdxl-vae       0.2 GB weights, 3.4 GB working memory              runs once a round
+    4x-esrgan      0.1 GB weights, 2.8 GB working memory              runs once a round
+    (the three never run at the same time: their working memory is the same 3.4 GB, used in turn)
+  host RAM (overflow)          budget 24.0 GB
+    nothing
+
+Why
+  The UNet is 94% of a round's work (30 of 33 runs, each the largest), so it has the fastest device to itself.
+  The encoders, the VAE and the upscaler fit the old card together (5.2 GB of 7.0 GB at the largest moment); on the 3090 they would
+  cost 0.4 s a round less compute but would share memory with the UNet's working memory.
+  Hand-overs: the text embedding to the 3090 (0.6 MB, once), the latent to the GTX 1080 (0.5 MB, once).
+
+Time per round (estimated / last measured)
+  text encode 0.21 s / 0.19 s    UNet 30 x 0.29 s / 30 x 0.31 s    VAE decode 0.62 s / 0.66 s    upscale 0.80 s / 0.85 s
+  round 10.1 s / 10.9 s
+
+Events
+  round 1   loaded clip-l+bigg on ggml-vulkan:1 (0.9 s from disk)
+  round 1   loaded sdxl-unet on ggml-cuda:0 (2.6 s from disk)
+  round 1   loaded sdxl-vae, 4x-esrgan on ggml-vulkan:1 (0.2 s)
+  round 2   nothing moved
+```
+
+And the same workflow with a 12 GB upscaler that does not fit the old card next to the others (for example a diffusion-based upscaler):
+
+```
+Events
+  round 1   loaded sd-upscaler on ggml-cuda:0 (it does not fit ggml-vulkan:1; next to the UNet on the 3090: 17.6 GB of 22.0 GB)
+  round 2   nothing moved
+Why
+  The upscaler runs once a round but needs 12.0 GB; only the 3090 has room. It and the UNet never run at the same time, so their working
+  memory is shared: the 3090's peak is 17.6 GB, not 23.7 GB.
+```
+
+And when the user lowers the 3090's budget to 12 GB:
+
+```
+Events
+  round 1   evicted sd-upscaler from ggml-cuda:0 to host RAM (normal priority, idle, 0.4 s to restore) to run sdxl-unet
+  round 1   evicted sdxl-unet from ggml-cuda:0 to host RAM (idle until the next round, 0.5 s to restore) to run sd-upscaler
+  round 2   the same two moves: 0.9 s a round of moving weights (8% of a round). More budget on ggml-cuda:0 (17.6 GB) would remove them.
+```
+
+### Two language models: a chat model and a background batch job
+
+Real today: these models load in Skein now. Only the project calls are new.
+
+```php
+use Skein\Project;
+use Skein\models\{Generator, load};
+
+$p = new Project(devices: ['ggml:ggml-cuda:0' => ['budget' => '22G'], 'cpu' => ['budget' => '48G', 'role' => 'overflow']]);
+
+$chatModel  = $p->load('/models/qwen3.5-9b-Q4_K_M.gguf', priority: 'interactive');   // 5.6 GB of weights
+$batchModel = $p->load('/models/qwen3-14b-Q4_K_M.gguf', priority: 'background');    // 8.4 GB of weights
+$batchModel->config(['slots' => 8]);
+
+$chat  = new Generator($chatModel, maxLen: 8192);
+$batch = new Generator($batchModel, maxLen: 4096);
+
+// a fiber per batch document; the chat request comes in from a socket in another fiber
+foreach ($documents as $doc) Fiber::run(fn() => summarise($batch, $doc));
+Fiber::run(fn() => serve_chat($chat, $socket));
+```
+
+What happens:
+
+- Both models fit the 3090 with room for both KV caches: they run side by side. Each token of either is a lease; the chat model's leases
+  go first whenever both wait, so the batch job slows down while someone chats and speeds up again when they stop.
+- If the chat model's KV cache grows past what is free (a long conversation), the project evicts the batch model's **weights** at the
+  batch job's next safe point (between two of its tokens), to host RAM. The batch job's 8 slots of KV cache stay on the card if there is
+  room, or move to host RAM too (rule 6). The batch job then waits until the chat is idle, and its next token brings its weights back
+  (about 4 s at the 2.2 GB/s host link this 3090 measures; dropping file-backed weights and reading them again from the page cache costs the same).
+- `explain()`:
+
+```
+  ggml-cuda:0   qwen3.5-9b (interactive) 5.6 GB weights, 9.8 GB KV cache (a 120k-token conversation), running
+                qwen3-14b (background) weights dropped at 14:02:11 (the chat needed 6.2 GB more KV cache; they are re-read from the
+                file, 4 s), its 8 slots of KV cache (2.4 GB) kept on the card
+```
+
+## 9. Open questions for Frode
+
+| Question | Options | Recommendation |
+|---|---|---|
+| How is a graph attached? | (a) `$graph->withProject($p)`, (b) `$p->attach($graph)`, (c) `$p->load($dir)` for models | All three: (a) is the low-level form (like `withContext`), (c) is what most code uses, (b) is (a) for a graph you already hold |
+| Does `Context::setDefault()` survive? | keep as a shortcut / remove | Keep as a shortcut for `Project::default()->setContext()`: one less thing to unlearn |
+| Priority levels | three names / an integer | Three names (`interactive`, `normal`, `background`). An integer invites arguments about 7 vs 8; three cover every case we have |
+| Granularity of eviction | whole model per device / per layer | Whole model per device. Per-layer residency is what pipelines and stores already give inside one graph |
+| Does a lease wait or fail by default? | wait with a timeout / fail at once | Wait, 30 s default, configurable per project (0: fail at once). Waiting is what a user of a busy machine expects |
+| Can a running background graph be stopped mid-run? | only at the end of a run / at sub-run checkpoints | Only at the end of a run for now. Sub-run checkpoints are the resumable-jobs idea, a later step |
+| Budgets as bytes or fractions? | `'20G'` / `0.85` / both | Both: a fraction of the device's total is what people copy between machines, bytes are what they mean on their own machine |
+| Where `runs_per_round` comes from | observed / declared / both | Both; observed wins once one round has been seen |
+| Should the default project use all devices? | all / the fastest only | All, with the CPU as overflow only. A user who adds an old card expects it to be used; one who doesn't want it lists devices |
+| Name of the class | Project / Workspace / Session / Pool | Project (Frode's word); "Workspace" suggests files, "Session" suggests a connection, "Pool" suggests only memory |
+| Project folders: in or out of the first version? | in / later | Later. The in-memory project is the core; the folder is a save format for it |
+
+## 10. Implementation plan
+
+Ordered; each step depends on the ones before it unless noted. No step changes behaviour for code that does not use a project, except
+step 3, which is the point.
+
+1. **Memory accounting per graph.** Each plan reports its weights, state and working memory per device as three numbers (the estimate
+   exists; the split into the three kinds does not). Tests: the split adds up to today's estimate on every model test.
+2. **Project object with budgets, no eviction.** `sk_project` in the core, `Skein\Project` in PHP, the default project, `withProject()`.
+   Placement plans within the project's budgets. A lease is taken and returned around each run, but only counted, never waited for.
+   Depends on 1.
+3. **Two graphs, one card: refuse clearly.** When a lease does not fit, `DoesNotFitException` lists every graph holding memory there.
+   This alone changes the two-model case from a CUDA out-of-memory error to a readable one. Depends on 2.
+4. **Weight residency in the plugins.** Move a plan's weight buffers to host memory and back, and drop file-backed weights (re-read them
+   from the mapping). ggml first; pjrt keeps its weights resident (hard claims). Independent of 2–3; needed by 5.
+5. **Eviction at safe points.** The rules of section 2 (soft claims, the cost order, the overflow device, the spill directory). Tests: two
+   models that do not fit together both run, alternating, with the same results as alone; a background graph's weights move before a
+   normal one's. Depends on 3 and 4.
+6. **Priorities and waiting.** Leases granted in priority order per device; the wait with a timeout; the waiter (fibers). Tests: the
+   two-LLM example's ordering with tiny models. Depends on 5.
+7. **Moving idle state (rule 6).** KV caches and slot pools of idle, lower-priority graphs to host RAM and back. Depends on 6.
+8. **Joint placement.** Run counts per graph; the project plan of section 3; `explain()`. Tests: a simulated three-graph workflow
+   (simulate: devices you don't have, as placement has today) puts the most-run graph on the fastest device. Depends on 5; easier after 6.
+9. **Shared caches through the project.** Profile, learned measurements, tune.json, plan cache read and written through it. Independent;
+   can be done any time after 2.
+10. **Project folder.** `Project::open()` / `save()`. Depends on 8 and 9.
+11. **A real multi-model pipeline as the test.** The first image model Skein gets (a small UNet and VAE, or the existing 'unet' family
+    test model grown into a pipeline) run as section 8 does, on the 3090 and the Mac. Depends on 8.

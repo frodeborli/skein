@@ -132,15 +132,15 @@ t('generator: speculative decoding with the model\'s MTP head (mtp => k) gives t
     foreach ([1, 2, 3] as $k) {
         $g = new Skein\models\Generator($m, 128, $opts + ['mtp' => $k]);
         $got = iterator_to_array($g->generate($prompt, 24), false);
-        $why = Skein\models\greedy_agrees($got, $want, $gaps, $tops, DType::Float32);
+        $why = Skein\models\internal\greedy_agrees($got, $want, $gaps, $tops, DType::Float32);
         check($why === null, "k=$k: $why: " . json_encode($got) . ' want ' . json_encode($want));
         check($g->rounds > 0 && $g->accepted <= $g->rounds * $k, "k=$k: rounds and accepted drafts are counted");
     }
     // the comparison itself: a different token where the logits are far apart is a divergence, one at a near-tie is not
     $far = $want; $far[3] = $far[3] + 1; $gapsFar = $gaps; $gapsFar[3] = 1.0;
-    check(Skein\models\greedy_agrees($far, $want, $gapsFar, $tops, DType::Float32) !== null, 'a real divergence is reported');
+    check(Skein\models\internal\greedy_agrees($far, $want, $gapsFar, $tops, DType::Float32) !== null, 'a real divergence is reported');
     $gapsTie = $gaps; $gapsTie[3] = 0.0;
-    check(Skein\models\greedy_agrees($far, $want, $gapsTie, $tops, DType::Float32) === null, 'a near-tie is not');
+    check(Skein\models\internal\greedy_agrees($far, $want, $gapsTie, $tops, DType::Float32) === null, 'a near-tie is not');
 });
 
 /** fibers with the waiter set to suspend on the stream; runs until all end. @return array{array, list<int|string>} the results and the order the fibers ended */
@@ -254,7 +254,7 @@ t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent se
     $alone = function (array $res) use ($want, $greedy) {
         foreach ($res as $k => $got) {
             [$gw, $gaps, $tops] = $greedy[$k];
-            $why = Skein\models\greedy_agrees($want[$k], $gw, $gaps, $tops, DType::Float32) ?? Skein\models\greedy_agrees($got, $gw, $gaps, $tops, DType::Float32);
+            $why = Skein\models\internal\greedy_agrees($want[$k], $gw, $gaps, $tops, DType::Float32) ?? Skein\models\internal\greedy_agrees($got, $gw, $gaps, $tops, DType::Float32);
             check($why === null, "sequence $k equal to its run alone: $why: " . json_encode($got) . ' want ' . json_encode($want[$k]));
         }
     };

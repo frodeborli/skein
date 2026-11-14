@@ -127,7 +127,7 @@ t('train: Lora on llama-tiny: B = 0 leaves the model as it is; trained adapters 
     foreach ($lora->inputs as $name => $in) if (str_ends_with($name, '.B')) $lora->values[$name] = $r($in->shape->toArray(), 0.5);
     $adapted = flat($m->forward(4)->compute($lora->values + $data, 'logits')[0]);
     check(\abs($adapted[0] - $plain[0]) > 1e-4, 'the adapter changes the logits');
-    $merged = new Skein\models\Llama($m->weights->withTensors($lora->merged($lora->values)), Skein\models\config($dir));
+    $merged = new Skein\models\Llama($m->weights->withTensors($lora->merged($lora->values)), Skein\models\internal\config($dir));
     close(flat($merged->forward(4)->compute($data, 'logits')[0]), $adapted, 1e-4, 'merged');
     $m->scanLayers = true;   /* the layers as a scan: the same logits */
     close(flat($m->forward(4)->compute($lora->values + $data, 'logits')[0]), $adapted, 1e-6, 'scan');

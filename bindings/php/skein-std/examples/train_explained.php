@@ -60,6 +60,6 @@ printf("trained in %s on %s%s\n", $dtype->name, $options['device'] ?? $backend,
 
 // 9. Saving: the weights, the optimizer state and the step number (Skein\train\Checkpoint::load reads it back).
 $file = sys_get_temp_dir() . '/train_explained-' . getmypid() . '.safetensors';
-Skein\train\Checkpoint::save($file, $steps, $weights, $state, null, $opt);
+Skein\train\Checkpoint::save($weights, $file, $steps, $state, null, $opt);
 printf("saved %d weights and %d state tensors (%.1f MB)\n", count($weights), count($state), filesize($file) / 1e6);
 unlink($file);

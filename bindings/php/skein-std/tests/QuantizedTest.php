@@ -34,7 +34,7 @@ function make_pack_quantized(string $dir, string $name, int $n, int $k, int $gro
         for ($g = 0; $g < $n / 8; $g++) for ($b = 0; $b < $nb; $b++) { $v = 0; for ($i = 0; $i < 8; $i++) { $v |= $zp[$g * 8 + $i][$b] << (4 * $i); } $z[] = $v > 0x7fffffff ? $v - 0x100000000 : $v; }
         $tensors["$name.weight_zero_point"] = Buffer::fromString(pack('l*', ...$z))->view(DType::Int32, [intdiv($n, 8), $nb]);
     }
-    save("$dir/w$seed.safetensors", $tensors);
+    save($tensors, "$dir/w$seed.safetensors");
     return [$w, "$dir/w$seed.safetensors"];
 }
 

@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: f35a2458285846f144fe30965fc07d0824ddcd5f */
+ * Stub hash: f7e653eee07d2328dc923f281a38b3b9486041eb */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
@@ -199,8 +199,8 @@ ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_softmax, 0, 1, Skein\\Expre
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_cross_entropy, 0, 2, Skein\\Expression, 0)
-	ZEND_ARG_OBJ_TYPE_MASK(0, logits, Buffers\\Tensor|Skein\\Expression, 0, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, targets, Buffers\\Tensor|Skein\\Expression, 0, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, input, Buffers\\Tensor|Skein\\Expression, 0, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, target, Buffers\\Tensor|Skein\\Expression, 0, NULL)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, reduction, IS_STRING, 0, "\'mean\'")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, ignoreIndex, IS_LONG, 1, "null")
 ZEND_END_ARG_INFO()

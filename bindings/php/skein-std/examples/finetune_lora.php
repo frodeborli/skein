@@ -38,7 +38,7 @@ $m->adapter = $lora;
 $logits = $m->forward($T)->outputs['logits'];
 $targets = new Input('targets', DType::Int64, [$T]);
 $opt = new AdamW(2e-4, weightDecay: 0.0);
-$schedule = Schedule::warmupCosine(2e-4, 20, $steps, 0.1);
+$schedule = Schedule::warmupCosine(2e-4, 20, $steps, 2e-5);
 $trainGraph = $opt->graph(Skein\cross_entropy($logits, $targets, 'mean', Loader::IGNORE), $lora->inputs)->withBackend('pjrt');
 $valGraph = (new Graph(['loss' => Skein\cross_entropy($logits, $targets, 'sum', Loader::IGNORE)]))->withBackend('pjrt');
 
@@ -71,13 +71,13 @@ for ($s = $start; $s < min($steps, $stop); $s++) {
         $v = Skein\text\evaluate($valGraph, $valLoader, $values);
         $log->log($s + 1, ['val_loss' => $v['loss'], 'val_perplexity' => $v['perplexity']]);
         printf("step %d: loss %.4f, validation loss %.4f, perplexity %.2f\n", $s + 1, $loss, $v['loss'], $v['perplexity']);
-        Checkpoint::save("$out/checkpoint.safetensors", $s + 1, $values, $state, null, $opt, loader: $prefetch->state(), graph: $trainGraph);
+        Checkpoint::save($values, "$out/checkpoint.safetensors", $s + 1, $state, null, $opt, loader: $prefetch->state(), graph: $trainGraph);
     }
 }
-if ($s < $steps) { Checkpoint::save("$out/checkpoint.safetensors", $s, $values, $state, null, $opt, loader: $prefetch->state(), graph: $trainGraph); exit("stopped at step $s: run again to resume\n"); }
+if ($s < $steps) { Checkpoint::save($values, "$out/checkpoint.safetensors", $s, $state, null, $opt, loader: $prefetch->state(), graph: $trainGraph); exit("stopped at step $s: run again to resume\n"); }
 
 /* the adapters merged into the base weights, as GGUF (Q8_0) for llama.cpp; PEFT's adapter file too */
 $host = array_map(fn($t) => $t->to(Buffers\CpuDevice::get()), $values);
-Skein\safetensors\save("$out/adapter_model.safetensors", $lora->peft($host));
-Skein\gguf\export("$out/model-q8_0.gguf", $m->weights->withTensors($lora->merged($host)), $model, 'q8_0', 'Llama 3.2 1B dolly LoRA');
+Skein\safetensors\save($lora->peft($host), "$out/adapter_model.safetensors");
+Skein\gguf\export($m->weights->withTensors($lora->merged($host)), $model, "$out/model-q8_0.gguf", 'q8_0', 'Llama 3.2 1B dolly LoRA');
 echo "wrote $out/model-q8_0.gguf\n";

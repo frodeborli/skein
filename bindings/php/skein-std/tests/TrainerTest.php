@@ -52,8 +52,8 @@ t('optimizers: every setting is a named constructor argument (clipNorm too); fro
         check($c::class === $o::class && $c->config() == $o->config(), $o::class . ': ' . json_encode([$o->config(), $c->config()]));
     }
     check((new SGD(momentum: 0.9, nesterov: true))->config()['nesterov'] === true, 'SGD saves nesterov');
-    $s = Schedule::warmupCosine(lr: 1.0, warmup: 2, steps: 10, minFactor: 0.1);
-    close([$s->lr(0), $s->lr(1), $s->lr(2), $s->lr(10)], [0.0, 0.5, 1.0, 0.1], 1e-9, 'warmup from 0, peak, floor');
+    $s = Schedule::warmupCosine(lr: 2.0, warmup: 2, steps: 10, minLr: 0.2);
+    close([$s->lr(0), $s->lr(1), $s->lr(2), $s->lr(10)], [0.0, 1.0, 2.0, 0.2], 1e-9, 'warmup from 0, peak, floor');
 });
 
 t('models: parameters() of an inference model is an error that names trainable(); trainable() is a copy whose parameters() are every weight', function () {

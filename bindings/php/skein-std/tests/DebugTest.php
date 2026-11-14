@@ -32,7 +32,7 @@ t('debugging: findNonFinite() names the first operation that makes a non-finite 
     $w = new Skein\safetensors\Weights($dir);
     $name = 'model.layers.1.input_layernorm.weight';
     $bad = (new Skein\Graph([Skein\cast($w->get($name), DType::Float32) * 1e20]))->withBackend('reference')->compute([])[0];
-    $m = new Skein\models\Llama($w->withTensors([$name => $bad]), Skein\models\config($dir));
+    $m = new Skein\models\Llama($w->withTensors([$name => $bad]), Skein\models\internal\config($dir));
     $r = $m->forward(8)->findNonFinite(['tokens' => I([5, 17, 3, 42, 8, 99, 1, 23])]);
     check($r['found'] && ($r['name'] ?? '') === 'attention' && $r['module'] === 'layer.1.attention', json_encode([$r['found'], $r['name'] ?? null, $r['module'] ?? null]));
     check($r['operands'][0]['nonfinite'] === 0 && $r['operands'][0]['max'] > 1e18 && $r['value']['nonfinite'] > 0, 'operands ' . json_encode($r['operands'][0]));

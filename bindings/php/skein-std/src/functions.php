@@ -10,19 +10,7 @@
 namespace Skein;
 
 use Buffers\{Buffer, DType, Tensor};
-
-/** the elements of a reduction: the product of the sizes of $axes (all axes if null), as an int when the shapes are known, else as a 0-d Int64 Expression */
-function reduced_count(Tensor|Expression $x, int|array|null $axis): int|Expression
-{
-    $nd = $x->ndim;
-    $axes = $axis === null ? ($nd ? range(0, $nd - 1) : []) : (array)$axis;   // (range(0, -1) is [0, -1])
-    $n = 1;
-    foreach ($axes as $a) {
-        $d = $x->shape[$a < 0 ? $a + $nd : $a];
-        $n = $n * $d;
-    }
-    return $n;
-}
+use function Skein\internal\{reduced_count, stand_ins, scan_shifted};
 
 /** the mean over $axis (null: all axes) */
 function mean(Tensor|Expression $x, int|array|null $axis = null, bool $keepdims = false): Expression
@@ -222,14 +210,6 @@ function checkpoint(callable $f, array $values): array
     return $c;
 }
 
-/** Inputs standing for the values of $like (Tensors or Expressions of known shape), under the same keys */
-function stand_ins(string $prefix, array $like): array
-{
-    $r = [];
-    foreach ($like as $k => $v) $r[$k] = new Input($prefix . count($r), $v->dtype, $v->shape->toArray());
-    return $r;
-}
-
 /**
  * A loop while a predicate holds, as one operation (JAX's lax.while_loop): $cond(array $carry) returns a 0-d Bool, $body(array $carry) the next
  * carries under the keys of $init (same dtypes and shapes). Returns the final carries. The callables may read any value from outside (inputs,
@@ -303,7 +283,6 @@ function custom_vjp(callable $f, callable $bwd, array $args): Expression|array
     $r = custom_vjp_op(array_values($outs), array_values($params), array_values($cot), $grads, array_values($args));
     return $one ? $r[0] : array_combine(array_keys($outs), $r);
 }
-
 
 /**
  * Uniform random numbers in [$lo, $hi) of $shape from Philox bits (Skein\philox: $seed, the counter $offset in blocks of 4 words): the top 24 bits of
@@ -509,22 +488,6 @@ function norm(Tensor|Expression $x, float $ord = 2, int|array|null $axis = null,
 }
 
 /* ---- cumulative operations: log2(n) steps of x op (x shifted by 1, 2, 4 ... along the axis); the gradients follow from the steps ---- */
-
-function scan_shifted(callable $op, Tensor|Expression $x, int $axis): Expression
-{
-    $nd = $x->ndim;
-    $ax = $axis < 0 ? $axis + $nd : $axis;
-    $n = $x->shape[$ax];
-    if (!is_int($n)) throw new \ValueError('a cumulative operation needs the length of its axis');
-    for ($k = 1; $k < $n; $k *= 2) {
-        $r = array_fill(0, $nd, [null, null]);
-        $r[$ax] = [0, $n - $k];
-        $w = array_fill(0, $nd, [0, 0]);
-        $w[$ax] = [$k, 0];
-        $x = where(less(iota($nd, $ax, $n, DType::Int32), $k), $x, $op($x, pad(slice($x, $r), $w, 0)));
-    }
-    return $x + 0;
-}
 
 function cumsum(Tensor|Expression $x, int $axis = 0): Expression
 {

@@ -66,8 +66,9 @@ class Llama extends CausalLM
     }
 
 
-    public function forward(int $t, int $batch = 0): Graph
+    public function forward(int $seqLen, int $batch = 0): Graph
     {
+        $t = $seqLen;
         return $this->build($t, $t, true, true, 0, true, $batch);
     }
 

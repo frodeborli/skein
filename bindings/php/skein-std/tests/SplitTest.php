@@ -119,7 +119,7 @@ t('split: training llama-tiny (AdamW with weight decay, clipping, warmup + cosin
         $m = load($dir, weights: $P);
         $loss = Skein\cross_entropy(Skein\slice($m->forward(16)->outputs['logits'], [[0, 15]]), new Input('targets', DType::Int64, [15]));
         if ($sgd) { $opt = new SGD(0.5, momentum: 0.9, weightDecay: 1e-4, nesterov: true, clipNorm: 1.0); $s = Schedule::constant(0.5); }
-        else { $opt = new AdamW(1e-2, weightDecay: 1e-2, clipNorm: 1.0); $s = Schedule::warmupCosine(1e-2, 3, 30, 0.1); }
+        else { $opt = new AdamW(1e-2, weightDecay: 1e-2, clipNorm: 1.0); $s = Schedule::warmupCosine(1e-2, 3, 30, 1e-3); }
         $g = $opt->graph($loss, $P->inputs)->withBackend($backend, $o);
         $vals = $P->values; $st = $opt->state($vals);
         $l = [];

@@ -17,7 +17,7 @@ $mesh = $argv[2] ?? '4';
 $steps = (int)($argv[3] ?? 20); $B = (int)($argv[4] ?? 8); $T = (int)($argv[5] ?? 16);
 $dev = Skein\backends()['pjrt'][0] ?? throw new RuntimeException('no PJRT plugin (SKEIN_PJRT_PLUGIN)');
 mt_srand(11);
-$V = Skein\models\config($dir)['vocab_size'];
+$V = Skein\models\internal\config($dir)['vocab_size'];
 $data = [];
 $batches = [];   /* two batches, alternately (the loss falls as the model learns them) */
 for ($k = 0; $k < 2; $k++) $batches[] = array_map(fn() => array_map(fn() => mt_rand(0, $V - 1), range(0, $T)), range(1, $B));

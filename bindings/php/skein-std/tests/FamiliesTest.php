@@ -318,7 +318,7 @@ foreach (array_keys(fam_models()) as $fam) {
             $buffers = array_map('fam_tensor', $ref['buffers']);
             $batch = array_map('fam_tensor', $ref['batch']);
             $model = new Model($values, fam_models()[$fam], $buffers);
-            $t = new Trainer($model, loss: fn($o) => $o['loss'], optimizer: new SGD(lr: fam_ref()['lr']), backend: $backend, backendOptions: $options);
+            $t = new Trainer($model, loss: fn($o) => $o['loss'], optimizer: new SGD(lr: fam_ref()['lr']), backend: $backend, options: $options);
             $losses = [];
             for ($s = 0; $s < fam_ref()['steps']; $s++) $losses[] = $t->step($batch);
             $d = fam_diff($losses, $ref['losses']);
@@ -334,7 +334,7 @@ foreach (array_keys(fam_models()) as $fam) {
             }
             /* the layer objects: the same graph, so the same numbers */
             $net = fam_layer($fam);
-            $tl = new Trainer($net, loss: fn($b) => $net($b)['loss'], optimizer: new SGD(lr: fam_ref()['lr']), backend: $backend, backendOptions: $options);
+            $tl = new Trainer($net, loss: fn($b) => $net($b)['loss'], optimizer: new SGD(lr: fam_ref()['lr']), backend: $backend, options: $options);
             $ll = [];
             for ($s = 0; $s < fam_ref()['steps']; $s++) $ll[] = $tl->step($batch);
             check($ll === $losses, sprintf('%s on %s, layer objects: losses %s, the functions\' %s', $fam, $label, json_encode($ll), json_encode($losses)));
@@ -385,7 +385,7 @@ t('a VAE drawing its noise in the graph (Model with an Rng): the same seed gives
             $model = new Model(array_map('fam_tensor', $ref['params']), function (array $p, array $b, bool $training) use ($vae, $rng) {
                 return $vae($p, ['eps' => $rng->normal([8, 4])] + $b, $training);
             }, rng: $rng);
-            $t = new Trainer($model, loss: fn($o) => $o['loss'], optimizer: new SGD(lr: 0.0), backend: $backend, backendOptions: $options);   // (no update: the losses differ only by the noise)
+            $t = new Trainer($model, loss: fn($o) => $o['loss'], optimizer: new SGD(lr: 0.0), backend: $backend, options: $options);   // (no update: the losses differ only by the noise)
             $l = [];
             for ($s = 0; $s < 3; $s++) $l[] = $t->step(['x' => fam_tensor($ref['batch']['x'])]);
             $runs[] = $l;

@@ -5,8 +5,8 @@ use function Skein\safetensors\{open, load, save};
 t('safetensors: save and load round trip, metadata, sharded index', function () {
     $dir = sys_get_temp_dir() . '/bst' . getmypid();
     mkdir($dir);
-    save("$dir/a.safetensors", ['x' => F([1, 2, 3, 4], [2, 2]), 'y' => I([7, 8, 9])], ['format' => 'pt']);
-    save("$dir/b.safetensors", ['z' => F([0.5], [1])]);
+    save(['x' => F([1, 2, 3, 4], [2, 2]), 'y' => I([7, 8, 9])], "$dir/a.safetensors", ['format' => 'pt']);
+    save(['z' => F([0.5], [1])], "$dir/b.safetensors");
     file_put_contents("$dir/model.safetensors.index.json", json_encode(['weight_map' => ['x' => 'a.safetensors', 'y' => 'a.safetensors', 'z' => 'b.safetensors']]));
     $w = open($dir);
     check($w->names() === ['x', 'y', 'z']);
@@ -19,7 +19,7 @@ t('safetensors: save and load round trip, metadata, sharded index', function () 
     close(flat($g->outputs['z']), [0.5]);
     check(!$g->outputs['z']->buffer->isWritable(), 'mapped weights are read-only');
     // rows, converted (read-only) copies
-    save("$dir/c.safetensors", ['m' => F([1, 2, 3, 4, 5, 6], [3, 2]), 'v' => F([0.5, 1.5])]);
+    save(['m' => F([1, 2, 3, 4, 5, 6], [3, 2]), 'v' => F([0.5, 1.5])], "$dir/c.safetensors");
     $w2 = open("$dir/c.safetensors");
     close(flat($w2->row('m', 2)), [5, 6]);
     $c = $w2->converted('m', DType::Float64);

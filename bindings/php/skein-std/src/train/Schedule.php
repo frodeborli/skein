@@ -15,31 +15,31 @@ abstract class Schedule
         return new class($lr) extends Schedule { public function __construct(private float $lr) {} public function lr(int $k): float { return $this->lr; } };
     }
 
-    /** LinearLR: from start_factor to end_factor of $lr over $iters steps, then end_factor (linear warmup: start small, end 1) */
-    public static function linear(float $lr, float $startFactor, float $endFactor, int $iters): self
+    /** LinearLR: from start_factor to end_factor of $lr over $steps steps (PyTorch's total_iters), then end_factor (linear warmup: start small, end 1) */
+    public static function linear(float $lr, float $startFactor, float $endFactor, int $steps): self
     {
-        return new class($lr, $startFactor, $endFactor, $iters) extends Schedule {
+        return new class($lr, $startFactor, $endFactor, $steps) extends Schedule {
             public function __construct(private float $lr, private float $s, private float $e, private int $n) {}
             public function lr(int $k): float { return $this->lr * ($k >= $this->n ? $this->e : $this->s + ($this->e - $this->s) * $k / $this->n); }
         };
     }
 
-    /** CosineAnnealingLR (its closed form): eta_min + (lr - eta_min) (1 + cos(pi k / T)) / 2 */
-    public static function cosine(float $lr, int $tMax, float $etaMin = 0.0): self
+    /** CosineAnnealingLR (its closed form, T_max = $steps, eta_min = $minLr): minLr + (lr - minLr) (1 + cos(pi k / steps)) / 2 */
+    public static function cosine(float $lr, int $steps, float $minLr = 0.0): self
     {
-        return new class($lr, $tMax, $etaMin) extends Schedule {
+        return new class($lr, $steps, $minLr) extends Schedule {
             public function __construct(private float $lr, private int $t, private float $min) {}
             public function lr(int $k): float { return $this->min + ($this->lr - $this->min) * (1 + cos(M_PI * $k / $this->t)) / 2; }
         };
     }
 
     /**
-     * The rate rises in a straight line from 0 to $lr (the peak) over the first $warmup steps, then falls along half a cosine to $minFactor x $lr at step
-     * $steps, and stays there (transformers' get_cosine_schedule_with_warmup, with a floor; a LambdaLR)
+     * The rate rises in a straight line from 0 to $lr (the peak) over the first $warmup steps, then falls along half a cosine toward 0 at step $steps,
+     * never below $minLr, and stays there (transformers' get_cosine_schedule_with_warmup, with a floor; a LambdaLR)
      */
-    public static function warmupCosine(float $lr, int $warmup, int $steps, float $minFactor = 0.0): self
+    public static function warmupCosine(float $lr, int $warmup, int $steps, float $minLr = 0.0): self
     {
-        return new class($lr, $warmup, $steps, $minFactor) extends Schedule {
+        return new class($lr, $warmup, $steps, $lr > 0 ? $minLr / $lr : 0.0) extends Schedule {
             public function __construct(private float $lr, private int $w, private int $t, private float $min) {}
             public function lr(int $k): float
             {

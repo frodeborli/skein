@@ -10,7 +10,7 @@ use Buffers\{Buffer, CpuDevice, Tensor};
  * the same run: the same parameters, moments, step number (bias correction, schedule) and random numbers (Philox counters) as an uninterrupted run,
  * bit for bit on the reference backend.
  *
- *   Checkpoint::save($path, $step, $values, $state, $rng, $optimizer);
+ *   Checkpoint::save($values, $path, $step, $state, $rng, $optimizer);   // (values first, as Skein\save())
  *   $c = Checkpoint::load($path);   // $c->step, $c->values, $c->state (writable host tensors), $c->rng(), $c->loader(), $c->metadata
  */
 final class Checkpoint
@@ -32,7 +32,7 @@ final class Checkpoint
      * @param ?\Skein\Graph $graph the training graph: its resolved policy (Graph::stats(), the plan of its last run) is recorded, and context()
      *        pins it on resume, so a later Skein whose 'fastest' means something else continues with the same settings
      */
-    public static function save(string $path, int $step, array $values, array $state = [], ?Rng $rng = null, ?Optimizer $optimizer = null, array $metadata = [], ?array $loader = null, ?\Skein\Graph $graph = null): void
+    public static function save(array $values, string $path, int $step, array $state = [], ?Rng $rng = null, ?Optimizer $optimizer = null, array $metadata = [], ?array $loader = null, ?\Skein\Graph $graph = null): void
     {
         $host = fn(Tensor $t) => $t->to(CpuDevice::get());
         $tensors = [];
@@ -44,7 +44,7 @@ final class Checkpoint
         if ($graph !== null && ($plans = $graph->stats()['plans'] ?? []) && isset(end($plans)['policy'])) $meta['policy'] = json_encode(end($plans)['policy'], JSON_THROW_ON_ERROR);
         if ($optimizer) $meta += ['optimizer' => $optimizer::class, 'optimizer.config' => json_encode($optimizer->config(), JSON_THROW_ON_ERROR)];
         $tmp = "$path.tmp";
-        \Skein\safetensors\save($tmp, $tensors, $meta);
+        \Skein\safetensors\save($tensors, $tmp, $meta);
         rename($tmp, $path);   /* (a crash while writing leaves the previous checkpoint) */
     }
 

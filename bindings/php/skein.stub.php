@@ -347,11 +347,11 @@ function layer_norm(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression|nu
 /** softmax along $axis, in Float32 (Float64 for Float64), the result in the dtype of x */
 function softmax(\Buffers\Tensor|Expression $x, int $axis = -1): Expression {}
 /**
- * the cross-entropy of $logits [..., V] against the class indices $targets [...] (torch.nn.functional.cross_entropy): -log_softmax(logits)[target], stable, in
- * Float32 (Float64 for Float64); $reduction 'mean' (a scalar), 'sum' (a scalar) or 'none' (the shape of the targets); a target equal to $ignoreIndex (padding)
+ * the cross-entropy of the logits $input [..., V] against the class indices $target [...] (torch.nn.functional.cross_entropy(input, target)): -log_softmax(input)[target], stable, in
+ * Float32 (Float64 for Float64); $reduction 'mean' (a scalar), 'sum' (a scalar) or 'none' (the shape of $target); a target equal to $ignoreIndex (padding)
  * counts 0 and is left out of the mean. A named operation (a backend's kernel: ggml's, for 'mean' of [N, V] without ignoreIndex) whose gradient is cross_entropy_grad
  */
-function cross_entropy(\Buffers\Tensor|Expression $logits, \Buffers\Tensor|Expression $targets, string $reduction = 'mean', ?int $ignoreIndex = null): Expression {}
+function cross_entropy(\Buffers\Tensor|Expression $input, \Buffers\Tensor|Expression $target, string $reduction = 'mean', ?int $ignoreIndex = null): Expression {}
 /** x * sigmoid(x) */
 function silu(\Buffers\Tensor|Expression $x): Expression {}
 /** 0.5 x (1 + erf(x / sqrt 2)); $approximate: the tanh form */

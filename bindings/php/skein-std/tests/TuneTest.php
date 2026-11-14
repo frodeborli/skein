@@ -10,7 +10,7 @@ function tune_model(string $type = 'q8_0'): string
     if (!isset($files[$type])) {
         $files[$type] = sys_get_temp_dir() . "/skein-tune-tiny-$type-" . getmypid() . '.gguf';
         $dir = __DIR__ . '/data/llama-tiny';
-        Skein\gguf\export($files[$type], new Skein\safetensors\Weights($dir), $dir, $type);
+        Skein\gguf\export(new Skein\safetensors\Weights($dir), $dir, $files[$type], $type);
         register_shutdown_function(fn() => @unlink($files[$type]));
     }
     return $files[$type];

@@ -34,6 +34,15 @@ modules), `Skein\onnx\CudaDevice`, `Skein\onnx\copy_into()` (now `Skein\copy_int
 `Buffers\Tensor` (ext-buffers) is a concrete strided tensor on a device. `Skein\Expression` is a lazy, immutable computation. `Skein\Input` is a named
 placeholder, whose dimensions may be symbolic (`null`, or a name).
 
+Names used throughout, the same in every function:
+
+- `axis` is an index into the shape (an int, negative counts from the end; `axes` where a function takes several, as numpy's). `dim` is a size: `LayerNorm($dim)`, `Embedding($num, $dim)`, `MultiheadAttention($dim, $heads)`. **PyTorch's `dim=` is our `axis=`.**
+- Losses take `$input`, then `$target` (PyTorch's names and order): `cross_entropy($input, $target)`, `mse_loss($input, $target)`.
+- Saving takes the values first, then the path: `Skein\save($values, $path)`, `Skein\safetensors\save($tensors, $path)`, `Checkpoint::save($values, $path, $step, ...)`.
+- `seqLen` is the tokens of a training or data row (`Loader($tokens, $seqLen)`, `CausalLM::forward($seqLen)`); `maxLen` is a context's capacity (`new Generator($model, $maxLen)`).
+- Learning-rate schedules count `steps` and floor at `minLr`.
+- `Skein\internal`, `Skein\nn\internal` and `Skein\models\internal` hold the library's own helpers: not API, they may change.
+
 ```php
 use Buffers\{Tensor, DType};
 use function Skein\{matmul, softmax};
@@ -403,7 +412,7 @@ A layer whose norm weight has grown too large (here: made so on purpose):
 $w = new Skein\safetensors\Weights($dir);
 $name = 'model.layers.1.input_layernorm.weight';
 $bad = (new Skein\Graph([Skein\cast($w->get($name), DType::Float32) * 1e20]))->withBackend('reference')->compute([])[0];
-$m = new Skein\models\Llama($w->withTensors([$name => $bad]), Skein\models\config($dir));
+$m = Skein\models\load($dir, weights: $w->withTensors([$name => $bad]));
 $g = $m->forward(8);
 $r = $g->findNonFinite(['tokens' => $tokens]);
 printf("first non-finite value: %s in %s, after %d operations\n", $r['name'] ?? $r['op'], $r['module'], $r['operations']);

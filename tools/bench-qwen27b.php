@@ -26,7 +26,7 @@ $out = []; $times = [];
 foreach ($gen->generate($tok->encode($base['prompt']), $n) as $id) { $out[] = $id; $times[] = microtime(true); }
 $q = (int)(count($times) / 4);
 $want = array_slice($base['tokens'], 0, count($out));
-$why = Skein\models\greedy_agrees($out, $want, $base['gaps'], $base['tops'], Buffers\DType::Float16);
+$why = Skein\models\internal\greedy_agrees($out, $want, $base['gaps'], $base['tops'], Buffers\DType::Float16);
 $first = null;
 foreach ($out as $i => $v) if ($v !== ($want[$i] ?? null)) { $first = $i; break; }
 echo json_encode([

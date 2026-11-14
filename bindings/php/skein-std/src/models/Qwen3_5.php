@@ -323,8 +323,9 @@ final class Qwen3_5 extends CausalLM
         return count($this->layerTypes()) > 1;
     }
 
-    public function forward(int $t, int $batch = 0): Graph
+    public function forward(int $seqLen, int $batch = 0): Graph
     {
+        $t = $seqLen;
         if ($this->documentMask) throw new \LogicException('Qwen3_5::forward(): documentMask is not implemented (its linear attention would need its state reset per document)');
         if ($batch) throw new \LogicException('Qwen3_5::forward(): one sequence (no batch yet)');
         return $this->build($t, $t, true, true, 0, true);

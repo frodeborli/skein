@@ -78,7 +78,7 @@ of the model over $k + 1 positions (one graph per round, `Qwen3_5::speculative()
 **Identity**: the tokens are those of plain greedy decoding except at fp16 ties: where the two highest logits are within two steps of Float16 at that size, the batched
 verification (other matrix kernels than the single-token step, which sum in another order) may round the other way and pick the other token. On the 27B the first
 such place in the test prompt is token 134 (the two logits 0.0156 apart, one Float16 step); everything before it is identical for every k, and k = 4 was identical over all
-256 tokens. `Skein\models\greedy_agrees()` compares two runs this way (tests/ModelsTest.php uses it, with Qwen3.5-0.8B: identical for k = 1..3). The same holds for a model split
+256 tokens. `Skein\models\internal\greedy_agrees()` compares two runs this way (tests/ModelsTest.php uses it, with Qwen3.5-0.8B: identical for k = 1..3). The same holds for a model split
 across backends by the placement: SmolLM2 over two backends differs from transformers at one token of one prompt, where float32 transformers has the two
 logits 0.020 apart.
 

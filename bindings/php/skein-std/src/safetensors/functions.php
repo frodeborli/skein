@@ -27,7 +27,7 @@ function load(string $path, ?array $names = null): Graph
  * @param array<string, \Buffers\Tensor|\Skein\Expression> $tensors
  * @param array<string, string> $metadata
  */
-function save(string $path, array $tensors, array $metadata = []): void
+function save(array $tensors, string $path, array $metadata = []): void
 {
     \Skein\save($tensors, $path, ['format' => 'safetensors'] + ($metadata ? ['metadata' => $metadata] : []));   // (the format named: a path need not end in .safetensors)
 }

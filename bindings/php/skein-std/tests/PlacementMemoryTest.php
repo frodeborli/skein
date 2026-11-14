@@ -72,7 +72,7 @@ t('activation checkpointing saves memory on ggml (round 43): a 12-layer llama at
         if (!preg_match('/^model\.layers\.(\d+)\.(.*)$/', $name, $m)) { $out[$name] = $v; continue; }
         for ($l = (int)$m[1]; $l < 12; $l += 2) $out["model.layers.$l.$m[2]"] = $v;   // (the two layers, repeated)
     }
-    Skein\safetensors\save("$dir/model.safetensors", $out);
+    Skein\safetensors\save($out, "$dir/model.safetensors");
     $row = []; for ($i = 0; $i <= 256; $i++) $row[] = ($i * 7 + 3) % 100;
     $r = [];
     try {

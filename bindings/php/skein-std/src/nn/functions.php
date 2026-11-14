@@ -10,6 +10,7 @@ namespace Skein\nn;
 use Buffers\{DType, Tensor};
 use Skein\Expression;
 use Skein\train\Rng;
+use function Skein\nn\internal\{pool2d, reduce_loss};
 use function Skein\{matmul, permute_dims, take, reshape, slice, pad, concat, cast, attention, layer_norm, gelu, silu, less};
 
 /** x W^T (+ b): torch.nn.functional.linear */
@@ -89,23 +90,6 @@ function max_pool2d(Tensor|Expression $x, array|int $kernel, array|int|null $str
 function avg_pool2d(Tensor|Expression $x, array|int $kernel, array|int|null $stride = null, array|int $padding = 0): Expression
 {
     return pool2d($x, $kernel, $stride, $padding, false);
-}
-
-function pool2d(Tensor|Expression $x, array|int $kernel, array|int|null $stride, array|int $padding, bool $max): Expression
-{
-    [$kh, $kw] = is_array($kernel) ? $kernel : [$kernel, $kernel];
-    [$sh, $sw] = $stride === null ? [$kh, $kw] : (is_array($stride) ? $stride : [$stride, $stride]);
-    [$ph, $pw] = is_array($padding) ? $padding : [$padding, $padding];
-    [, , $h, $wd] = $x->shape->toArray();
-    if ($ph || $pw) $x = pad($x, [[0, 0], [0, 0], [$ph, $ph], [$pw, $pw]], $max ? -INF : 0);
-    $ho = intdiv($h + 2 * $ph - $kh, $sh) + 1;
-    $wo = intdiv($wd + 2 * $pw - $kw, $sw) + 1;
-    $y = null;
-    for ($i = 0; $i < $kh; $i++) for ($j = 0; $j < $kw; $j++) {
-        $s = slice($x, [[null, null], [null, null], [$i, $i + $sh * ($ho - 1) + 1, $sh], [$j, $j + $sw * ($wo - 1) + 1, $sw]]);
-        $y = $y === null ? $s : ($max ? \Skein\maximum($y, $s) : $y + $s);
-    }
-    return $max ? $y + 0 : $y / ($kh * $kw);
 }
 
 /**
@@ -253,55 +237,44 @@ function transformer_block(Tensor|Expression $x, array $p, int $heads, bool $cau
 
 /* ---- losses (torch.nn.functional's, reduction 'mean', 'sum' or 'none'): compositions, so every backend runs them and grad() differentiates them ---- */
 
-/** the reduction of per-element losses */
-function reduce_loss(Tensor|Expression $l, string $reduction): Tensor|Expression
+/** (input - target)^2: F.mse_loss (every loss takes input, then target, as PyTorch's) */
+function mse_loss(Tensor|Expression $input, Tensor|Expression $target, string $reduction = 'mean'): Tensor|Expression
 {
-    return match ($reduction) {
-        'mean' => \Skein\mean($l),
-        'sum' => \Skein\sum($l),
-        'none' => $l,
-        default => throw new \ValueError("reduction must be 'mean', 'sum' or 'none', not '$reduction'"),
-    };
-}
-
-/** (x - y)^2: F.mse_loss */
-function mse_loss(Tensor|Expression $x, Tensor|Expression $y, string $reduction = 'mean'): Tensor|Expression
-{
-    $d = $x - $y;
+    $d = $input - $target;
     return reduce_loss($d * $d, $reduction);
 }
 
-/** |x - y|: F.l1_loss */
-function l1_loss(Tensor|Expression $x, Tensor|Expression $y, string $reduction = 'mean'): Tensor|Expression
+/** |input - target|: F.l1_loss */
+function l1_loss(Tensor|Expression $input, Tensor|Expression $target, string $reduction = 'mean'): Tensor|Expression
 {
-    return reduce_loss(\Skein\abs($x - $y), $reduction);
+    return reduce_loss(\Skein\abs($input - $target), $reduction);
 }
 
-/** 0.5 d^2 where |d| < delta, delta (|d| - 0.5 delta) beyond: F.huber_loss (smooth_l1_loss is huber_loss / delta) */
-function huber_loss(Tensor|Expression $x, Tensor|Expression $y, string $reduction = 'mean', float $delta = 1.0): Tensor|Expression
+/** 0.5 d^2 where |d| < delta, delta (|d| - 0.5 delta) beyond (d = input - target): F.huber_loss (smooth_l1_loss is huber_loss / delta) */
+function huber_loss(Tensor|Expression $input, Tensor|Expression $target, string $reduction = 'mean', float $delta = 1.0): Tensor|Expression
 {
-    $d = \Skein\abs($x - $y);
+    $d = \Skein\abs($input - $target);
     $q = \Skein\minimum($d, $delta);   /* (the quadratic part; the rest is linear: 0.5 q^2 + delta (d - q)) */
     return reduce_loss($q * $q * 0.5 + ($d - $q) * $delta, $reduction);
 }
 
-/** -(y log sigmoid(x) + (1 - y) log(1 - sigmoid(x))), as max(x, 0) - x y + log(1 + exp(-|x|)) (stable for large |x|): F.binary_cross_entropy_with_logits */
-function binary_cross_entropy_with_logits(Tensor|Expression $x, Tensor|Expression $y, string $reduction = 'mean'): Tensor|Expression
+/** -(y log sigmoid(x) + (1 - y) log(1 - sigmoid(x))) of logits x = $input and labels y = $target, as max(x, 0) - x y + log(1 + exp(-|x|)) (stable for large |x|): F.binary_cross_entropy_with_logits */
+function binary_cross_entropy_with_logits(Tensor|Expression $input, Tensor|Expression $target, string $reduction = 'mean'): Tensor|Expression
 {
-    return reduce_loss(\Skein\maximum($x, 0.0) - $x * $y + \Skein\log1p(\Skein\exp(-\Skein\abs($x))), $reduction);
+    return reduce_loss(\Skein\maximum($input, 0.0) - $input * $target + \Skein\log1p(\Skein\exp(-\Skein\abs($input))), $reduction);
 }
 
-/** -logp[i, target_i] of log-probabilities [N, C] and Int64 targets [N]: F.nll_loss (no weights, no ignore_index) */
-function nll_loss(Tensor|Expression $logp, Tensor|Expression $targets, string $reduction = 'mean'): Tensor|Expression
+/** -input[i, target_i] of log-probabilities $input [N, C] and Int64 class indices $target [N]: F.nll_loss (no weights, no ignore_index) */
+function nll_loss(Tensor|Expression $input, Tensor|Expression $target, string $reduction = 'mean'): Tensor|Expression
 {
-    $picked = \Skein\take_along_axis($logp, \Skein\reshape($targets, [$targets->shape->toArray()[0], 1]), 1);
-    return reduce_loss(-\Skein\reshape($picked, [$targets->shape->toArray()[0]]), $reduction);
+    $picked = \Skein\take_along_axis($input, \Skein\reshape($target, [$target->shape->toArray()[0], 1]), 1);
+    return reduce_loss(-\Skein\reshape($picked, [$target->shape->toArray()[0]]), $reduction);
 }
 
-/** sum q (log q - log p) of log-probabilities $logp (the input) and probabilities $q (the target): F.kl_div(logp, q); 'batchmean' divides the
+/** sum q (log q - log p) of log-probabilities log p = $input and probabilities q = $target: F.kl_div(input, target); 'batchmean' divides the
  * sum by the first dimension (what torch recommends); q = 0 contributes 0 */
-function kl_div(Tensor|Expression $logp, Tensor|Expression $q, string $reduction = 'batchmean'): Tensor|Expression
+function kl_div(Tensor|Expression $input, Tensor|Expression $target, string $reduction = 'batchmean'): Tensor|Expression
 {
-    $l = \Skein\where(\Skein\less(0.0, $q), $q * (\Skein\log(\Skein\maximum($q, 1e-38)) - $logp), 0.0);
-    return $reduction === 'batchmean' ? \Skein\sum($l) / (float)$logp->shape->toArray()[0] : reduce_loss($l, $reduction);
+    $l = \Skein\where(\Skein\less(0.0, $target), $target * (\Skein\log(\Skein\maximum($target, 1e-38)) - $input), 0.0);
+    return $reduction === 'batchmean' ? \Skein\sum($l) / (float)$input->shape->toArray()[0] : reduce_loss($l, $reduction);
 }

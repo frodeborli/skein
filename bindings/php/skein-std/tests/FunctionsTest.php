@@ -277,10 +277,29 @@ t('round 46 API names: one name per concept (flip axis:, nll_loss targets:, line
     $x = F([1, 2, 3, 4, 5, 6], [2, 3]);
     close(flat(Skein\flip($x, axis: 1)), [3, 2, 1, 6, 5, 4]);
     $logp = F([-1, -2, -3, -4], [2, 2]);
-    close(flat(Skein\nn\nll_loss($logp, targets: Skein\cast(F([1, 0]), DType::Int64), reduction: 'none')), [2, 3]);
+    close(flat(Skein\nn\nll_loss($logp, target: Skein\cast(F([1, 0]), DType::Int64), reduction: 'none')), [2, 3]);
     close(flat(Skein\nn\linear($x, weight: F([1, 0, 0, 0, 1, 0], [2, 3]), bias: F([10, 20]))), [11, 22, 14, 25]);
     close(flat(Skein\nn\conv1d(F([1, 2, 3], [1, 1, 3]), weight: F([1, 1], [1, 1, 2]), bias: F([1]))), [4, 6]);
     close(flat(Skein\nn\conv2d(F([1, 2, 3, 4], [1, 1, 2, 2]), weight: F([1], [1, 1, 1, 1]), bias: F([0]))), [1, 2, 3, 4]);
     check((new ReflectionFunction('Skein\nn\transformer_block'))->getParameters()[5]->name === 'dropout', 'transformer_block(dropout:)');
     close([Skein\train\Schedule::warmupCosine(lr: 2.0, warmup: 2, steps: 4)->lr(2)], [2]);
+});
+
+t('round 47 API names (Frode, on round 46): losses (input:, target:), schedules (steps:, minLr:), Loader(seqLen:), values first in save(); the helpers in internal namespaces', function () {
+    $p = F([0.5, 1.5]); $q = F([1.0, 1.0]);
+    close(flat(Skein\nn\mse_loss(input: $p, target: $q)), [0.25]);
+    close(flat(Skein\nn\l1_loss(input: $p, target: $q, reduction: 'sum')), [1.0]);
+    close(flat(Skein\cross_entropy(input: F([0, 0], [1, 2]), target: Skein\cast(F([1]), DType::Int64))), [log(2)]);
+    close(flat(Skein\nn\nll_loss(input: F([-1, -2], [1, 2]), target: Skein\cast(F([1]), DType::Int64))), [2]);
+    close([Skein\train\Schedule::cosine(lr: 1.0, steps: 10, minLr: 0.5)->lr(10), Skein\train\Schedule::warmupCosine(lr: 1.0, warmup: 0, steps: 4, minLr: 0.3)->lr(4),
+        Skein\train\Schedule::linear(lr: 1.0, startFactor: 0.5, endFactor: 1.0, steps: 2)->lr(1)], [0.5, 0.3, 0.75]);
+    check((new Skein\data\Loader(Skein\data\Tokens::fromIds([[1, 2, 3, 4, 5]]), seqLen: 2))->seqLen === 2, 'Loader(seqLen:)');
+    $dir = sys_get_temp_dir() . '/skein-r47-' . getmypid();
+    @mkdir($dir);
+    Skein\safetensors\save(['a' => F([1, 2])], "$dir/a.safetensors");
+    close(flat(Skein\safetensors\open("$dir/a.safetensors")->get('a')), [1, 2]);
+    unlink("$dir/a.safetensors"); rmdir($dir);
+    foreach (['Skein\nn\pool2d', 'Skein\nn\reduce_loss', 'Skein\reduced_count', 'Skein\stand_ins', 'Skein\scan_shifted', 'Skein\models\config', 'Skein\models\greedy_agrees', 'Skein\gguf\export_llama'] as $f)
+        check(!function_exists($f), "$f is not public");
+    foreach (['Skein\nn\internal\pool2d', 'Skein\internal\scan_shifted', 'Skein\models\internal\greedy_agrees'] as $f) check(function_exists($f), "$f");
 });

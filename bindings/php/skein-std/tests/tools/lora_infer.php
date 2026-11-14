@@ -20,7 +20,7 @@ $base = Skein\models\load($dir);
 $lora = new Lora($base->weights, explode(',', $cfg['targets']), $cfg['rank'], (float)$cfg['alpha']);
 $lora->fromPeft($adapter);
 $w = $base->weights->withTensors($lora->merged($lora->values));
-$m = new Skein\models\Llama($w, Skein\models\config($dir));
+$m = new Skein\models\Llama($w, Skein\models\internal\config($dir));
 $tok = Skein\tokenizers\load($dir);
 $prompt = $tok->encode("ROMEO:\n", true);
 $run = function (array $opts) use ($m, $prompt, $n): array {
@@ -46,6 +46,6 @@ $rb = getenv('SKEIN_INFER_REFERENCE') ?: 'pjrt';
 echo "$rb: ", json_encode($ref), ' ', json_encode($tok->decode($ref)), "\n";
 foreach ($devs as $d) {
     [$got] = $run(['backend' => 'ggml', 'device' => $d]);
-    $why = Skein\models\greedy_agrees($got, $ref, $gaps, $tops, DType::Float32);
+    $why = Skein\models\internal\greedy_agrees($got, $ref, $gaps, $tops, DType::Float32);
     printf("%s: %s%s\n", $d, $got === $ref ? "identical ($n tokens)" : ($why === null ? 'agrees (a near-tie)' : "differs: $why"), $got === $ref ? '' : ' ' . json_encode($tok->decode($got)));
 }

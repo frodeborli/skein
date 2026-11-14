@@ -10,7 +10,7 @@ use Skein\safetensors\Weights as SafetensorsWeights;
  * computable Tensor (Float32, Float16, BFloat16: F32, F16, BF16), or ['type' => 'Q8_0' | 'Q4_K' | ..., 'shape' => the logical shape, 'bytes' =>
  * the blocks (string) or a function that returns them]. A tensor's data is made only when it is written, one after another.
  */
-function save(string $path, array $metadata, array $tensors): void
+function save(array $tensors, string $path, array $metadata = []): void
 {
     $types = array_flip(array_map(fn($t) => $t[0], GgufFile::TYPES));
     $dense = ['Float32' => 'F32', 'Float16' => 'F16', 'BFloat16' => 'BF16', 'Float64' => 'F64', 'Int8' => 'I8', 'Int16' => 'I16', 'Int32' => 'I32', 'Int64' => 'I64'];
@@ -91,9 +91,9 @@ function save(string $path, array $metadata, array $tensors): void
  * llama.cpp's rotary layout, Llama 3's rope_freqs), qwen2 (Qwen2, Qwen2.5: q/k/v biases), qwen3 (q_norm, k_norm). Others need their names and keys
  * (Gemma 3: norms stored as w + 1, sliding-window keys; Phi-3: the fused products): not written.
  */
-function export(string $path, SafetensorsWeights $weights, string $dir, string $type = 'bf16', ?string $name = null): void
+function export(SafetensorsWeights $weights, string $dir, string $path, string $type = 'bf16', ?string $name = null): void
 {
-    $c = \Skein\models\config($dir);
+    $c = \Skein\models\internal\config($dir);
     $a = (string)($c['model_type'] ?? '');
     if (!in_array($a, ['llama', 'qwen2', 'qwen3'], true)) throw new \InvalidArgumentException("gguf\\export(): $dir is a '$a' model (written: llama, qwen2, qwen3)");
     $type = strtolower($type);
@@ -149,14 +149,9 @@ function export(string $path, SafetensorsWeights $weights, string $dir, string $
             })(),
         };
     }
-    save($path, $meta, $tensors);
+    save($tensors, $path, $meta);
 }
 
-/** @deprecated the name of round 25: export() */
-function export_llama(string $path, SafetensorsWeights $weights, string $dir, string $type = 'bf16', ?string $name = null): void
-{
-    export($path, $weights, $dir, $type, $name);
-}
 
 /** GGUF tensor names (after blk.N.) => Hugging Face names (after model.layers.N.): Llama, Qwen2, Qwen3 */
 const HF_NAMES = [

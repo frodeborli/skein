@@ -75,7 +75,7 @@ t('toolkit: gradient clipping by the global norm, schedules (linear warmup, cosi
     $o = new AdamW(1e-2, weightDecay: 1e-2);
     $o->clipNorm = 0.05;
     toolkit_close('adamw_clip', toolkit_run('adamw_clip', $o), 1e-10);
-    foreach (['sgd_linear' => Schedule::linear(0.1, 0.1, 1.0, 5), 'sgd_cosine' => Schedule::cosine(0.1, 15, 0.01), 'sgd_warmup_cosine' => Schedule::warmupCosine(0.1, 3, 15, 0.1)] as $n => $s) {
+    foreach (['sgd_linear' => Schedule::linear(0.1, 0.1, 1.0, 5), 'sgd_cosine' => Schedule::cosine(0.1, 15, 0.01), 'sgd_warmup_cosine' => Schedule::warmupCosine(0.1, 3, 15, 0.01)] as $n => $s) {
         $ref = toolkit_ref()['runs'][$n];
         close(array_map(fn($k) => $s->lr($k), range(0, 14)), $ref['lrs'], 1e-12, "$n rates");
         toolkit_close($n, toolkit_run($n, new SGD(0.1), $s), 1e-10);
@@ -149,7 +149,7 @@ function toolkit_resumable(string $backend, int $from, int $steps, ?string $resu
     $opt->clipNorm = 0.5;
     if ($resume) $opt->context = $c->context();   /* (the policy the checkpoint recorded, pinned) */
     $st ??= $opt->state($vals);
-    $s = Schedule::warmupCosine(1e-2, 3, 12, 0.1);
+    $s = Schedule::warmupCosine(1e-2, 3, 12, 1e-3);
     $g = $opt->graph(Skein\mean($d * $d), $p)->withBackend($backend);
     $data = ['x' => f64($r['x'], [16, 6]), 'y' => f64($r['y'], [16, 3])];
     $l = [];
@@ -158,7 +158,7 @@ function toolkit_resumable(string $backend, int $from, int $steps, ?string $resu
         $l[] = $opt->step($g, $vals, $st, $k + 1, $data + $rng->inputs());
         $rng->advance();
     }
-    if ($save) Skein\train\Checkpoint::save($save, $from + $steps, $vals, $st, $rng, $opt, graph: $g);
+    if ($save) Skein\train\Checkpoint::save($vals, $save, $from + $steps, $st, $rng, $opt, graph: $g);
     return [$l, array_map(fn($t) => flat($t), $vals + $st), end($g->stats()['plans'])['policy']];
 }
 
