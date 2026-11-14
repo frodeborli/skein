@@ -236,9 +236,31 @@ $loss = Skein\sum(Skein\rms_norm($x, $w) * 2.0);
 
 ### Training a model (skein-std)
 
+A model is its trainable values and a function of them. A first one, a small classifier of two interleaving half circles (`examples/train_classifier.php`):
+
+```php
+use Skein\train\{AdamW, Model, Rng, Trainer};
+use function Skein\{cross_entropy, tanh};
+use function Skein\nn\linear;
+
+$data = Skein\data\two_moons(n: 200, noise: 0.1, seed: 1);          // 'points' [200, 2], 'labels' [200]
+$rng = new Rng(seed: 7);
+foreach (['l1' => [2, 16], 'l2' => [16, 2]] as $name => [$in, $out]) {
+    [$values["$name.weight"], $values["$name.bias"]] = Skein\nn\init\linear($in, $out, $rng);
+}
+$model = new Model($values, fn($p, $b) => ['scores' =>
+    linear(tanh(linear($b['points'], $p['l1.weight'], $p['l1.bias'])), $p['l2.weight'], $p['l2.bias'])]);
+$train = new Trainer($model, loss: fn($out, $b) => cross_entropy($out['scores'], $b['labels']), optimizer: new AdamW(lr: 0.05));
+for ($step = 0; $step < 300; $step++) $loss = $train->step($data);   // a batch is any named tensors
+```
+
+`Model($values, $forward)`: `$forward($params, $batch)` returns the outputs from the parameters and the batch, both as graph inputs. The loss is any function of the outputs and the batch. Training writes the new values into `$values`.
+
+A language model trains the same way. `Skein\models\load()` gives a `CausalLM`, which reads the batch's `'tokens'` and gives `'logits'`:
+
 ```php
 use Skein\train\{AdamW, Schedule, Trainer};
-use function Skein\train\next_token_batch;
+use function Skein\text\next_token_batch;
 
 $model = Skein\models\load('path/to/model');
 $train = new Trainer($model,
@@ -253,11 +275,14 @@ $train = Trainer::resume('ckpt/', loss: fn($out, $batch) => ...);
 The Trainer chooses, and each choice is a named argument of its constructor:
 
 - the devices (`devices:`, or one `backend:`): every device of the ggml plugin, split by the planner;
-- the number format the model computes in (`precision:`): measured on the fastest device with `training_precision()`;
+- the number format a CausalLM computes in (`precision:`): measured on the fastest device with `training_precision()`;
 - Float32 master weights when that format is narrower, and a loss scaler for Float16 (`lossScaling:`);
+- activation checkpointing (`checkpointLayers:`): each layer keeps only its input for the backward pass and computes its other values again there. Automatic: on only when the step does not fit the devices without it; `placement()['explain']` says which and why. Llama-like models and Qwen3.5 have it (`CausalLM::checkpointable()`; `Skein\checkpoint($f, $values)` checkpoints any part of a graph). On ggml it does not save memory yet: ggml runs the checkpointed layers unrolled, and the memory measured is the same with it (a 135M model at 1024 tokens). On pjrt, XLA runs them as a loop;
 - the optimizer's state, the step count, and one training graph per batch shape.
 
-`next_token_batch($tokens)` makes `'tokens'` (all but the last) and `'targets'` (all but the first) from a list of token ids or a list of rows. `$model->trainable()` is the copy whose weights are trained. `$model->parameters()` lists those weights by name, and `$model->parameterInputs()` gives the graph inputs that stand for them. Every optimizer takes its settings as named constructor arguments, `clipNorm:` included. `examples/train_tiny.php` is the short version. `examples/train_explained.php` builds the same step by hand with comments: precision, master weights, loss scaling, the one-graph step, optimizer state and saving.
+A step that does not fit the devices is an error that says what to try: a smaller batch, activation checkpointing, another device or a larger cap. Qwen3.5 0.8B trains, every weight with AdamW, on one 24 GB card with the CPU as a store (32 tokens: 19.5 GB on the card, the embedding's update on the CPU, about 9 s a step).
+
+`Skein\text\next_token_batch($tokens)` makes `'tokens'` (all but the last) and `'targets'` (all but the first) from a list of token ids or a list of rows. `$model->trainable()` is the copy whose weights are trained. `$model->parameters()` lists those weights by name, and `$model->parameterInputs()` gives the graph inputs that stand for them. Every optimizer takes its settings as named constructor arguments, `clipNorm:` included. `examples/train_tiny.php` is the short version. `examples/train_explained.php` builds the same step by hand with comments: precision, master weights, loss scaling, the one-graph step, optimizer state and saving.
 
 `Skein\cross_entropy()` (stable; any leading shape, reduction 'mean', 'sum' or 'none', PyTorch's ignore_index) and `Skein\adamw()` (one AdamW update) are named operations, and grad() writes named backward operations (`attention_grad`, `rms_norm_grad`, `softmax_grad`, `silu_grad`, `rope_grad`, `cross_entropy_grad`) that a backend can run as its kernels (XLA: cuDNN's fused attention; ggml: its backward kernels). skein-std adds `CausalLM::forward($t)` (the logits of every token, no caches), `CausalLM::$productDtype` (autocast-style BFloat16 products), `Skein\train\Parameters` (the advanced type underneath `trainable()`: a checkpoint's tensors as trainable Inputs) and `Skein\train\AdamW` (`torch.optim.AdamW`'s update, fused with the gradients into one training-step graph; `step()` updates the parameters and moments in place). `Skein\scan_loop()` (skein-std: `Skein\scan()`) is a loop over stacked rows as one operation (JAX's lax.scan; the pjrt backend compiles the body once, grad() of it is a reverse scan); `CausalLM::$scanLayers` makes forward() a scan over the layers. `Skein\shard($x, $axes)` lays a tensor out over a device mesh for SPMD partitioning on the pjrt backend (option `mesh`): data-parallel and tensor-parallel graphs, XLA inserting the collectives. `Graph::stats()` lists a graph's compiled plans with their compile and run times.
 
@@ -356,7 +381,9 @@ print_r($g3->placement());   // stages, memory per stage, bytes handed over, est
 
 **How the planner splits a graph**
 - It cuts the graph into stages and runs each stage on one target. Data is handed over between stages through host memory.
-- Device speeds come from `bin/skein-profile` (stored in `~/.cache/skein/profile.json`). A device without a profile entry is measured the first time a placement uses it: memory bandwidth, Float32 and Float16 products, the cost of one run, and the host link. The results are kept in `~/.cache/skein/placement-learned.json` with the overhead learned per program. `placement()['speeds']` shows what the plan assumed and where it came from.
+- Device speeds come from `bin/skein-profile` (stored in `~/.cache/skein/profile.json`). A device without a profile entry is measured the first time a placement uses it: memory bandwidth, Float32 and Float16 products, the cost of one run, and the host link. The results are kept in `~/.cache/skein/placement-learned.json`. `placement()['speeds']` shows what the plan assumed and where it came from.
+- Memory: a stage's estimate is its weights, its state (the inputs it is given and the results it keeps) and its activations. The activations are the most values alive at once in program order, the stage's results once more (a backend computes them in its own memory before handing them over), and a stated margin: the stage's largest value three times more (the temporaries of one operation a backend computes as several kernels) and 256 bytes per operation (alignment). Measured against what ggml lays out (skein-std's `PlacementMemoryTest`, and `runs/r42/gates.sh` up to training Qwen3.5 0.8B), the estimate stays above. The plan keeps a device's `workspace` free on top (the backend's own memory: its context, cuBLAS). After the stages are compiled, the plan compares each device with what the backend says its stages need (`plan_memory`); where that is more, the plan is made again with the difference kept free. `placement()['beyond_estimate']` shows it per device (0 when the estimate held) and `'explain'` says it in words. The same program on the same devices always gets the same plan: nothing is learned from what else the process holds.
+- Two backends on one card (`ggml-cuda:0` and `ggml-vulkan:0`) share its memory: devices with the same `physical_id` (`Skein\devices()`: the card's UUID, as every backend reports it) get one budget, the smaller of what each reports, minus each one's workspace. A device that runs out of memory is not retried on another backend of the same card.
 - Where a value lives is chosen apart from where the main work runs. When the fastest device cannot hold everything, a slower device can serve as a store. An embedding table is looked up there, and only the rows move. The optimizer's state and Float32 weights are updated there once per step: the gradients go over and the new weights come back. The heavy work stays on the fastest device, which uses the freed memory for more of it. The values and operations to move are found by a minimum cut (fewest bytes crossing per run). The plan is used only when its estimate beats program-order stages alone. `keep_apart => false` turns this off.
 - `placement()['explain']` describes the plan in plain words, for example "An embedding table 'embed' on ggml:ggml-vulkan:0: 128.0 MB, looked up once per token there (only the rows it needs move)." `placement()['kept_apart']` lists those values.
 - A plan that does not fit throws `Skein\DoesNotFitException`, whose `$breakdown` shows memory per device and per stage.

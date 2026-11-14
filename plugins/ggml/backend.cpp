@@ -44,6 +44,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <csetjmp>
+#include <cinttypes>
+#include <unordered_set>
 #include <functional>
 #include <deque>
 #include <atomic>
@@ -470,14 +473,16 @@ struct Plan {
 	                                         * the default from the 3090's (docs/design/marlin-q4k.md, round 34): at 1 and 2 rows ggml's MMVQ is as fast
 	                                         * and the step keeps ggml-cuda's fused gate+up+GLU and one graph; above 32 rows MMQ's int8 mma wins */
 	bool own_ops = false;                   /* the graph has nodes the plugin runs itself (own_op) */
+	bool host_mem = false;                  /* the device computes in host memory (ggml-cpu): it reads a host input where it is */
 	bool allocated = false;                 /* the graph's memory as the last run allocated it */
 	std::vector<ggml_tensor *> last_bound;  /* the tensors that run bound to memory of their own */
 	ggml_backend_t be = nullptr;
 	const sk_program *p = nullptr;
 	ggml_context *wctx = nullptr, *ictx = nullptr, *gctx = nullptr;
-	ggml_context *lctx = nullptr;               /* large inputs (16 MB and more: slot pools, caches): no memory of their own until a run uploads one */
+	ggml_context *lctx = nullptr;               /* the program's inputs: no memory of their own until a run uploads one */
 	std::vector<ggml_backend_buffer_t> lbufs;   /* the memory of those that a run uploaded */
 	ggml_backend_buffer_t wbuf = nullptr, ibuf = nullptr;
+	size_t compute_bytes = 0;                   /* what this graph's values take in the device's graph memory (ggml_gallocr_reserve_n_size) */
 	ggml_cgraph *gf = nullptr;
 	std::shared_ptr<SharedAlloc> alloc;   /* the device's graph memory */
 	std::vector<ggml_tensor *> placed;    /* the tensors it places there (no memory before the first run): cleared before it places them again */
@@ -541,8 +546,8 @@ struct Tr {
 	bool check;                    /* supports(): build into a scratch context, report the first problem */
 	ggml_context *g;               /* graph tensors */
 	ggml_context *w;               /* weights */
-	ggml_context *in;              /* inputs and scalars */
-	ggml_context *lin;             /* large inputs (Plan::lctx) */
+	ggml_context *in;              /* scalars and the plan's own small inputs (positions, masks) */
+	ggml_context *lin;             /* the program's inputs (Plan::lctx) */
 	std::vector<Val> v;
 	std::vector<std::vector<Val>> res;   /* steps with several results */
 	std::vector<uint32_t> uses;   /* per step: its readers (steps and outputs of the program) */
@@ -799,12 +804,13 @@ struct Tr {
 		int64_t rne[4] = { r3->ne[0], r3->ne[1], r3->ne[2], r3->ne[3] };
 		return select(fin, r3, mm(w, x), rne);
 	}
-	/* a constant of the shape ne */
+	/* a constant of the shape ne: computed where it is needed (an arange scaled to 0, plus c). ggml_fill() of a shape's template made the template
+	 * a leaf of the graph, and ggml's allocator lays leaves out before everything else: a training step's 900 of them, each freed after its fill,
+	 * left more holes than the allocator keeps track of (it aborted the process) */
 	ggml_tensor *filled(const int64_t ne[4], float c)
 	{
-		if (ggml_tensor *r = runs(ggml_fill(g, shape_tmpl(ne), c))) return r;
 		int64_t n = ne[0] * ne[1] * ne[2] * ne[3];
-		return ggml_reshape_4d(g, ggml_scale_bias(g, ggml_arange(g, 0.0f, (float)n, 1.0f), 0.0f, c), ne[0], ne[1], ne[2], ne[3]);
+		return ggml_reshape_4d(g, ggml_scale_bias_inplace(g, ggml_arange(g, 0.0f, (float)n, 1.0f), 0.0f, c), ne[0], ne[1], ne[2], ne[3]);
 	}
 	/* take()'s indices (step k, held as t) of an axis of dim rows, flattened, as get_rows reads them: a negative index counts from the end (the
 	 * reference's take; get_rows would read out of bounds), except where they cannot be negative (topk's, an arange from 0 up) */
@@ -1276,7 +1282,9 @@ bool Tr::step(uint32_t i)
 			const sk_step &q = p->steps[j];
 			if (q.kind == SK_STEP_OP && q.op == SKOP_ATTENTION_KV && (q.operands[3] == (int32_t)i || q.operands[4] == (int32_t)i) && attr_i(q, "cache_layout", 0) == 1 && s.ndim == 4 && s.dims[0] == 1) rows2d = true;
 		}
-		ggml_context *ic = ggml_row_size(t, ne[0]) * (size_t)(ne[1] * ne[2] * ne[3]) >= ((size_t)16 << 20) ? lin : in;   /* (a slot pool: memory per plan for nothing, it is bound) */
+		/* no memory of its own until a run uploads one (run_plan()): an input that comes as a ggml tensor on the device is used where it is
+		 * (a slot pool, a training step's weights from the step before), and on a device in host memory a host input is read where it is */
+		ggml_context *ic = lin;
 		ggml_tensor *leaf = rows2d ? ggml_new_tensor_2d(ic, t, ne[0] * ne[1], ne[2]) : ggml_new_tensor_4d(ic, t, ne[0], ne[1], ne[2], ne[3]);
 		ggml_set_input(leaf);
 		InSpec is; is.step = (int32_t)i; is.index = s.index; is.leaf = leaf; is.dt = s.dtype;
@@ -3258,6 +3266,8 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	const sk_program *p = pl->p;
 	std::vector<DLManagedTensorVersioned *> made(p->noutputs, nullptr);
 	std::vector<std::pair<ggml_tensor *, std::pair<void *, ggml_backend_buffer_t>>> restore;
+	std::unordered_set<ggml_tensor *> uploaded;
+	struct Borrowed { std::vector<ggml_backend_buffer_t> b; ~Borrowed() { for (ggml_backend_buffer_t x : b) ggml_backend_buffer_free(x); } } borrowed;   /* (host inputs read where they are) */
 	/* inputs */
 	for (size_t q = 0; q < pl->ins.size(); q++) {
 		InSpec &is = pl->ins[q];
@@ -3276,7 +3286,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 				if (!dg || dg->dev != pl->dev) {   /* no destination of ours: a new device tensor */
 					const sk_step &s = p->steps[pl->outs[k].step];
 					GT *n = gt_new(pl->dev, s.dtype, s.ndim, s.dims);
-					if (!n) return fail(SK_E_DEVICE, "ggml: no memory for a cache");
+					if (!n) return fail(SK_E_OUT_OF_MEMORY, "ggml: no memory for a cache");
 					made[k] = &n->m;
 					dg = n;
 				}
@@ -3297,16 +3307,22 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		}
 		if (ggml_nbytes(leaf) == 0) continue;   /* (no elements: nothing to upload, and ggml gives such a leaf no memory) */
 		if (t->dl_tensor.device.device_type != kDLCPU || !contiguous(t->dl_tensor)) return fail(SK_E_UNSUPPORTED, "ggml: an input in memory it cannot read (a contiguous host or ggml tensor)");
-		if (leaf->data == lazy_mark) {   /* a large input uploaded: memory of its own from now on (its views follow) */
+		uint8_t *at = (uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset;
+		if (leaf->data == lazy_mark && pl->host_mem && held(is.dt) == is.dt && is.layout == LAYOUT_PLAIN && (uintptr_t)at % ggml_backend_buft_get_alignment(ggml_backend_get_default_buffer_type(pl->be)) == 0) {
+			/* in host memory: read where it is, this run (no copy of the caller's tensor next to it) */
+			ggml_backend_buffer_t hb = ggml_backend_cpu_buffer_from_ptr(at, ggml_nbytes(leaf));
+			borrowed.b.push_back(hb);
+			restore.push_back({ leaf, { leaf->data, leaf->buffer } });
+			leaf->data = at; leaf->buffer = hb;
+			continue;
+		}
+		if (leaf->data == lazy_mark) {   /* an input uploaded: memory of its own from now on (its views follow) */
 			ggml_backend_buffer_t lb = ggml_backend_alloc_buffer(pl->be, ggml_nbytes(leaf));
-			if (!lb) { for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; } for (auto *m : made) if (m) m->deleter(m); return fail(SK_E_DEVICE, "ggml: no memory for an input"); }
+			if (!lb) { for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; } for (auto *m : made) if (m) m->deleter(m); return fail(SK_E_OUT_OF_MEMORY, "ggml: no memory for an input"); }
 			pl->lbufs.push_back(lb);
 			leaf->data = nullptr;
 			ggml_backend_tensor_alloc(lb, leaf, ggml_backend_buffer_get_base(lb));
-			for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {
-				ggml_tensor *n = ggml_graph_node(pl->gf, k);
-				if (n->view_src == leaf) { n->data = (char *)leaf->data + n->view_offs; n->buffer = lb; }
-			}
+			uploaded.insert(leaf);
 		}
 		const uint8_t *src = (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset;
 		if (held(is.dt) != is.dt) set_held(leaf, is.dt, src, last_dim(t->dl_tensor));   /* (Int64 positions and token ids as Int32, ...) */
@@ -3315,6 +3331,11 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			if (is.layout == LAYOUT_HEADS_T) heads_transpose(leaf, pl->dev);   /* from the host: into ggml's order */
 		}
 	}
+	if (!uploaded.empty())   /* (the views of the inputs that got memory of their own) */
+		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {
+			ggml_tensor *n = ggml_graph_node(pl->gf, k);
+			if (n->view_src && uploaded.count(n->view_src)) { n->data = (char *)n->view_src->data + n->view_offs; n->buffer = n->view_src->buffer; }
+		}
 	if (pl->scalar_held.size() != pl->scalars.size()) pl->scalar_held.assign(pl->scalars.size(), { -2, 0 });
 	for (size_t k = 0; k < pl->scalars.size(); k++) {
 		std::pair<int, uint32_t> &h = pl->scalar_held[k];
@@ -3423,7 +3444,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		pl->alloc->last = nullptr;
 		for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 		for (auto *m : made) if (m) m->deleter(m);
-		return fail(SK_E_DEVICE, "ggml: the graph's memory");
+		return fail(SK_E_OUT_OF_MEMORY, "ggml: no memory for the graph's values");
 	}
 	pl->allocated = true;
 	for (SlotView &sv : pl->slot_views) {   /* slot pools (attention_kv, take): each row's view at its slot this run */
@@ -3556,7 +3577,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			continue;
 		}
 		GT *n = gt_new(pl->dev, s.dtype, s.ndim, s.dims);
-		if (!n) { st = fail(SK_E_DEVICE, "ggml: no memory for a result"); break; }
+		if (!n) { st = fail(SK_E_OUT_OF_MEMORY, "ggml: no memory for a result"); break; }
 		copy_any_layout(o.t, n->t);
 		n->layout = o.layout;
 		outputs[k] = &n->m;
@@ -3628,6 +3649,49 @@ bool g_supports(void *, const sk_program *p, char *why, size_t whylen)
 	return ok;
 }
 
+bool measure_values(ggml_gallocr_t ga, ggml_cgraph *gf, const int *nodes, const int *leafs, size_t *sizes);
+
+/* the graph's nodes in the order the program makes them, where that needs less memory. The graph is built by expanding the program's results one
+ * after another, and ggml orders the nodes depth first from each: a training step's first result (a weight of the first layer, updated) pulls in
+ * the whole backward pass, and every other gradient waits, alive, until its own update comes. In the order the program makes them (the order
+ * of the tensors in the graph's context), each gradient is used by its update right away. The graph keeps the same nodes; the order with the
+ * smaller memory (ggml's allocator measures both) is kept. Sets compute_bytes; false: neither order fits ggml's allocator */
+bool order_as_made(Plan *pl)
+{
+	ggml_cgraph *gf = pl->gf;
+	std::vector<ggml_tensor *> was(gf->nodes, gf->nodes + gf->n_nodes);
+	auto rebuild = [&](const std::vector<ggml_tensor *> &order) {
+		gf->n_nodes = 0; gf->n_leafs = 0;
+		ggml_hash_set_reset(&gf->visited_hash_set);
+		for (ggml_tensor *t : order) ggml_build_forward_expand(gf, t);
+	};
+	size_t before = 0, after = 0;
+	bool ok0 = measure_values(pl->alloc->ga, gf, nullptr, nullptr, &before);
+	std::unordered_set<const ggml_tensor *> node(was.begin(), was.end());
+	std::vector<ggml_tensor *> made;
+	for (ggml_tensor *t = ggml_get_first_tensor(pl->gctx); t; t = ggml_get_next_tensor(pl->gctx, t)) if (node.count(t)) made.push_back(t);
+	if (made.size() == was.size()) {
+		rebuild(made);
+		if (pl->be->iface.graph_optimize) pl->be->iface.graph_optimize(pl->be, gf);   /* (as compile() does to the first order) */
+		if (pl->own_ops) group_own_ops(gf);
+		if (gf->n_nodes == (int)was.size() && measure_values(pl->alloc->ga, gf, nullptr, nullptr, &after) && (!ok0 || after < before)) { pl->compute_bytes = after; return true; }
+	}
+	rebuild(was);   /* (was: grouped already) */
+	pl->compute_bytes = before;
+	return ok0;
+}
+/* while the graph's values are measured, before the weights and inputs have their memory: those marked as having memory of their own (they do
+ * by the run). Laid out with the values they were counted as values (a training step's weights and optimizer state: gigabytes), and 3554 of
+ * them made more holes than ggml's allocator keeps track of: it aborted the process */
+struct BoundMark {
+	std::vector<ggml_tensor *> marked;
+	explicit BoundMark(Plan *pl);
+	~BoundMark() { for (ggml_tensor *t : marked) t->data = nullptr; }
+};
+
+uint64_t plan_need(const Plan *pl);
+sk_status oom(const Plan *pl, const char *what);
+
 sk_status g_compile(void *, const sk_program *p, const char *const *options, size_t n, void **plan_out)
 {
 	char why[400] = "";
@@ -3665,6 +3729,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	}
 	if (pl->threads <= 0) pl->threads = (int)std::max(1u, std::thread::hardware_concurrency() / 2);   /* (the cores, where each runs two hardware threads: products of a step are bound by memory, not by threads) */
 	pl->be = backend_of(pl->dev);
+	pl->host_mem = ggml_backend_buft_is_host(ggml_backend_get_default_buffer_type(pl->be));
 	pl->p = p;
 	auto t0 = std::chrono::steady_clock::now();
 	if (!translate(pl.get(), p, false, why, sizeof why)) return fail(SK_E_UNSUPPORTED, "ggml: %s", why);
@@ -3719,10 +3784,28 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) if (t->data != lazy_mark) (shared.count(t) ? by[ggml_type_name(t->type)].second : by[ggml_type_name(t->type)].first) += ggml_nbytes(t);
 		for (auto &kv : by) fprintf(stderr, "weights %-6s %9.1f MiB own %9.1f MiB shared\n", kv.first.c_str(), kv.second.first / 1048576.0, kv.second.second / 1048576.0);
 	}
+	{   /* what the graph's values take (ggml's allocator measures it without allocating), before anything is allocated: a plan that does not
+		 * fit says how much it needs (plan_memory, and the error's detail) */
+		std::weak_ptr<SharedAlloc> &wa = shared_allocs[pl->dev];
+		pl->alloc = wa.lock();
+		if (!pl->alloc) {
+			pl->alloc = std::make_shared<SharedAlloc>();
+			pl->alloc->ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(pl->be));
+			wa = pl->alloc;
+		}
+		BoundMark bm(pl.get());
+		if (!order_as_made(pl.get())) {
+			char detail[80];
+			snprintf(detail, sizeof detail, "{\"split\":%u}", p->nsteps);
+			host->fail_detail(SK_E_BACKEND, "ggml: the program's graph has more values than ggml's memory planner can lay out at once (it keeps track of 256 free "
+				"blocks per buffer); placement runs it as several smaller graphs on the same device", detail);
+			return SK_E_BACKEND;
+		}
+	}
 	bool any_own = false;
 	for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t && !any_own; t = ggml_get_next_tensor(pl->wctx, t)) any_own = !t->data;
 	pl->wbuf = any_own ? ggml_backend_alloc_ctx_tensors(pl->wctx, pl->be) : nullptr;
-	if (!pl->wbuf && any_own) return fail(SK_E_DEVICE, "ggml: no memory for the weights");
+	if (!pl->wbuf && any_own) return oom(pl.get(), "the weights");
 	if (pl->wbuf) {
 		auto own = std::make_shared<WBuf>();
 		own->b = pl->wbuf;
@@ -3753,16 +3836,13 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	}
 	if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] ggml: translation (the host-made weights included) %.2f s, weights to the device %.2f s\n", std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count());
 	pl->ibuf = ggml_backend_alloc_ctx_tensors(pl->ictx, pl->be);
+	if (!pl->ibuf && ggml_get_first_tensor(pl->ictx)) return oom(pl.get(), "its inputs");
 	for (ggml_tensor *t = ggml_get_first_tensor(pl->lctx); t; t = ggml_get_next_tensor(pl->lctx, t)) t->data = lazy_mark;   /* (the graph's memory does not hold them) */
-	std::weak_ptr<SharedAlloc> &wa = shared_allocs[pl->dev];
-	pl->alloc = wa.lock();
-	if (!pl->alloc) {
-		pl->alloc = std::make_shared<SharedAlloc>();
-		pl->alloc->ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(pl->be));
-		wa = pl->alloc;
-	}
 	pl->alloc->last = nullptr;   /* (reserve() lays out this graph: the plan that held the memory allocates again) */
-	if (!ggml_gallocr_reserve(pl->alloc->ga, pl->gf)) return fail(SK_E_DEVICE, "ggml: the graph's memory");
+	{
+		BoundMark bm(pl.get());
+		if (!ggml_gallocr_reserve(pl->alloc->ga, pl->gf)) return oom(pl.get(), "the graph's values");
+	}
 	*plan_out = pl.release();
 	return SK_OK;
 }
@@ -3782,7 +3862,7 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"own_nodes\":%d,\"parts\":%d}", nodes, own, parts);
+	snprintf(buf, n, "{\"nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 "}", nodes, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes);
 }
 
 void g_free(void *, void *plan) { DevLock dl(((Plan *)plan)->dev); std::lock_guard<std::recursive_mutex> lk(g_mu); delete (Plan *)plan; }
@@ -3853,7 +3933,7 @@ sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *ds
 		if (gtype(dt) == GGML_TYPE_COUNT) return fail(SK_E_UNSUPPORTED, "ggml: no ggml type for dtype %d", dt);
 		if (src->dl_tensor.ndim > SK_MAX_NDIM || !contiguous(src->dl_tensor)) return fail(SK_E_UNSUPPORTED, "ggml: a tensor with gaps");
 		GT *n = gt_new(d, dt, src->dl_tensor.ndim, src->dl_tensor.shape);
-		if (!n) return fail(SK_E_DEVICE, "ggml: no memory on %s", dst_device);
+		if (!n) return fail(SK_E_OUT_OF_MEMORY, "ggml: no memory on %s", dst_device);
 		if (sg) { ggml_backend_tensor_copy(sg->t, n->t); n->layout = sg->layout; }
 		else if (src->dl_tensor.device.device_type == kDLCPU) {
 			set_held(n->t, dt, (const uint8_t *)src->dl_tensor.data + src->dl_tensor.byte_offset, last_dim(src->dl_tensor));
@@ -3950,19 +4030,56 @@ void g_units(void *, const sk_program *p, int32_t *unit_of)
 	}
 }
 
-bool process_mem(const std::string &phys, uint64_t *used);
-
-/* the memory this process holds on the card (NVML: what a placement learns per card), else all in use on it */
-sk_status g_memory(void *, const char *device, uint64_t *used, uint64_t *total)
+/* ggml_gallocr_reserve_n_size(), but false where ggml's allocator gives up (GGML_ASSERT "out of free blocks": it aborts the process). The
+ * allocator only plans here (no memory is allocated) and starts every plan from scratch, so leaving it by longjmp from ggml's abort callback
+ * leaves nothing behind */
+thread_local jmp_buf *measure_jmp = nullptr;
+void measure_abort(const char *) { if (measure_jmp) longjmp(*measure_jmp, 1); }
+bool measure_values(ggml_gallocr_t ga, ggml_cgraph *gf, const int *nodes, const int *leafs, size_t *sizes)
 {
-	std::lock_guard<std::recursive_mutex> lk(g_mu);
-	int d = dev_by_name(device);
-	if (d < 0) return SK_E_UNSUPPORTED;
-	size_t fr = 0, tot = 0;
-	ggml_backend_dev_memory(devs[d].dev, &fr, &tot);
-	*total = tot;
-	if (!process_mem(devs[d].phys, used)) *used = tot - fr;
-	return SK_OK;
+	jmp_buf jb;
+	ggml_abort_callback_t was = ggml_set_abort_callback(measure_abort);
+	bool ok = true;
+	measure_jmp = &jb;
+	if (setjmp(jb) == 0) ggml_gallocr_reserve_n_size(ga, gf, nodes, leafs, sizes);
+	else ok = false;
+	measure_jmp = nullptr;
+	ggml_set_abort_callback(was);
+	return ok;
+}
+
+BoundMark::BoundMark(Plan *pl)
+{
+	for (ggml_context *c : { pl->wctx, pl->ictx, pl->lctx })   /* (weights and inputs: memory of their own, made after the measure) */
+		for (ggml_tensor *t = c ? ggml_get_first_tensor(c) : nullptr; t; t = ggml_get_next_tensor(c, t)) if (!t->data && !t->view_src) { t->data = lazy_mark; marked.push_back(t); }
+}
+
+
+/* what a plan needs on its device besides the tensors it is given: its weights (those another plan holds as well: it needs them there), its own
+ * inputs (small ones, made here) and the graph's values as ggml's allocator lays them out (exact: the allocator's own measure) */
+uint64_t plan_need(const Plan *pl)
+{
+	uint64_t b = pl->compute_bytes;
+	for (ggml_context *c : { pl->wctx, pl->ictx })
+		for (ggml_tensor *t = c ? ggml_get_first_tensor(c) : nullptr; t; t = ggml_get_next_tensor(c, t)) if (t->data != lazy_mark) b += ggml_nbytes(t);
+	return b;
+}
+
+sk_status g_plan_memory(void *, void *plan, uint64_t *bytes) { *bytes = plan_need((Plan *)plan); return SK_OK; }
+/* the graph's values live in the device's one graph buffer, which each plan on the device uses in turn (SharedAlloc) */
+sk_status g_plan_memory_shared(void *, void *plan, uint64_t *bytes) { *bytes = ((Plan *)plan)->compute_bytes; return SK_OK; }
+
+/* a plan that did not fit its device: out of memory, with what it needs as the error's detail ({"needs": bytes}: placement plans again with it) */
+sk_status oom(const Plan *pl, const char *what)
+{
+	char msg[300], detail[80];
+	uint64_t need = plan_need(pl);
+	snprintf(msg, sizeof msg, "ggml: no memory on %s for %s (the program needs %.2f GB there, of which the values its graph computes take %.2f GB)", devs[pl->dev].name.c_str(), what,
+		need / 1073741824.0, pl->compute_bytes / 1073741824.0);
+	snprintf(detail, sizeof detail, "{\"needs\":%llu}", (unsigned long long)need);
+	if (getenv("SKEIN_GGML_TRACE")) fprintf(stderr, "ggml plugin: %s\n", msg);
+	host->fail_detail(SK_E_OUT_OF_MEMORY, msg, detail);
+	return SK_E_OUT_OF_MEMORY;
 }
 
 void g_shutdown(void *)
@@ -3983,29 +4100,6 @@ void *nvml_lib()
 	static void *nvml = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
 	static bool ok = nvml && dlsym(nvml, "nvmlInit_v2") && ((init_fn)dlsym(nvml, "nvmlInit_v2"))() == 0;
 	return ok ? nvml : nullptr;
-}
-
-bool process_mem(const std::string &phys, uint64_t *used)
-{
-	struct proc { unsigned int pid; unsigned long long used; unsigned int gi, ci; };
-	typedef int (*by_uuid_fn)(const char *, void **);
-	typedef int (*procs_fn)(void *, unsigned int *, proc *);
-	void *nvml = nvml_lib(), *h = nullptr;
-	if (!nvml || phys.size() != 32) return false;
-	by_uuid_fn by_uuid = (by_uuid_fn)dlsym(nvml, "nvmlDeviceGetHandleByUUID");
-	std::string u = "GPU-" + phys.substr(0, 8) + "-" + phys.substr(8, 4) + "-" + phys.substr(12, 4) + "-" + phys.substr(16, 4) + "-" + phys.substr(20);
-	if (!by_uuid || by_uuid(u.c_str(), &h) != 0) return false;
-	*used = 0;
-	bool any = false;
-	for (const char *fn : { "nvmlDeviceGetComputeRunningProcesses_v3", "nvmlDeviceGetGraphicsRunningProcesses_v3" }) {   /* a Vulkan context is a graphics one */
-		procs_fn f = (procs_fn)dlsym(nvml, fn);
-		proc pr[256];
-		unsigned int n = 256;
-		if (!f || f(h, &n, pr) != 0) continue;
-		any = true;
-		for (unsigned int i = 0; i < n; i++) if (pr[i].pid == (unsigned int)getpid() && pr[i].used > *used) *used = pr[i].used;
-	}
-	return any;
 }
 
 std::string phys_of(const char *pci)
@@ -4111,7 +4205,8 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.transfer = g_transfer;
 	b.copy = g_copy;
 	b.shutdown = g_shutdown;
-	b.memory_in_use = g_memory;
+	b.plan_memory = g_plan_memory;
+	b.plan_memory_shared = g_plan_memory_shared;
 	b.claims = g_claims;
 	b.units = g_units;
 	b.plan_info = g_plan_info;

@@ -224,7 +224,11 @@ static void pctx_free(pctx *c)
 
 typedef struct {
 	uint64_t weights, state, maxstep;
-	uint64_t peak;                     /* the most activation bytes alive at once inside the stage (a training step keeps the forward's values for the backward) */
+	uint64_t peak;                     /* the most activation bytes alive at once inside the stage (a training step keeps the forward's values for the backward),
+	                                    * the results it has made so far included */
+	uint64_t outs;                     /* the results it makes (returned, or handed to a stage apart): a backend computes them in its own memory
+	                                    * before it hands them over, so they count twice, as state and as values alive until the stage ends */
+	uint32_t nops;                     /* its operations */
 	uint64_t acts;                     /* 2 * maxstep + the bytes that cross out of it */
 	bool *param_in;                    /* params (then folded constants, at nparams + step) already counted in this stage */
 	bool *input_in;
@@ -241,7 +245,8 @@ static void sacc_reset(sacc *a, const sk_program *p)
 {
 	memset(a->param_in, 0, p->nparams + p->nsteps + 1);
 	memset(a->input_in, 0, p->ninputs + 1);
-	a->weights = a->state = a->maxstep = a->acts = a->peak = 0;
+	a->weights = a->state = a->maxstep = a->acts = a->peak = a->outs = 0;
+	a->nops = 0;
 }
 
 /* the bytes of a converted constant (folded) on the device: a block-quantised weight's dequantisation (a cast to a float type, reshaped or
@@ -270,6 +275,7 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 	const sk_step *s = &p->steps[slot];
 
 	if (c->folded[slot] && !is_output[slot]) return;   /* converted when loading: counted, in its dtype, where it is used */
+	a->nops++;
 	for (uint32_t j = 0; j < s->noperands; j++) {
 		const sk_step *o = &p->steps[s->operands[j]];
 
@@ -285,15 +291,24 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 			a->state += step_bytes(c, o, true);
 		}
 	}
-	if (is_output[slot] || c->to_off[slot]) a->state += c->bytes_max[q];
+	if (is_output[slot] || c->to_off[slot]) { a->state += c->bytes_max[q]; a->outs += c->bytes_max[q]; }
 	if (c->bytes_max[q] > a->maxstep) a->maxstep = c->bytes_max[q];
-	if (c->cross_max[q] > a->peak) a->peak = c->cross_max[q];
+	if (c->cross_max[q] + a->outs > a->peak) a->peak = c->cross_max[q] + a->outs;
 }
 
-static uint64_t sacc_total(const sacc *a, const pctx *c, uint32_t end_cut)
+/* the stage's activations: the most values alive at once, in the order of the program, and a margin: the stage's largest value three times
+ * more, and 256 bytes per operation. The margin is for what a backend makes beyond the program's values: it computes one operation (an
+ * optimizer update, a gather's gradient) as several kernels, each with a result of its own, and those temporaries are at most a few times
+ * the largest value; and it aligns each value's address (to 256 bytes at most). Measured against what ggml lays out (round 42: skein-std's
+ * PlacementMemoryTest), the estimate stays above */
+#define SK_PLACE_MARGIN_LARGEST 3
+#define SK_PLACE_MARGIN_PER_OP 256
+static uint64_t sacc_acts(const sacc *a, const pctx *c, uint32_t end_cut)
 {
-	return a->weights + a->state + a->maxstep + (a->peak > c->cross_max[end_cut] ? a->peak : c->cross_max[end_cut]);
+	uint64_t live = a->peak > c->cross_max[end_cut] + a->outs ? a->peak : c->cross_max[end_cut] + a->outs;
+	return (1 + SK_PLACE_MARGIN_LARGEST) * a->maxstep + live + (uint64_t)SK_PLACE_MARGIN_PER_OP * a->nops;
 }
+static uint64_t sacc_total(const sacc *a, const pctx *c, uint32_t end_cut) { return a->weights + a->state + sacc_acts(a, c, end_cut); }
 
 /* ---- devices ---- */
 
@@ -419,7 +434,7 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 					if ((q > first && devs[dv].usable != UINT64_MAX && need_q > devs[dv].usable + devs[dv].workspace) || !(allow[q] >> dv & 1u)) close = q > first;
 				}
 				if (close) {
-					uint64_t acts = a.maxstep + c->cross_max[q], need_s = a.weights + a.state + acts;
+					uint64_t acts = sacc_acts(&a, c, q), need_s = a.weights + a.state + acts;
 
 					smart_str_append_printf(&d, "%s{\"target\":\"%s\",\"first_step\":%d,\"operations\":%u,\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"activations\":%" PRIu64 ",\"workspace\":%" PRIu64 ",\"needed\":%" PRIu64 ",\"available\":",
 						ns ? "," : "", devs[dv].dev->name, first < c->n ? c->op_step[first] : -1, q - first, a.weights, a.state, acts, devs[dv].workspace, need_s);
@@ -459,6 +474,7 @@ typedef struct {
 	uint32_t *bad;                     /* (nd+1) x (n+1): positions before q that do not allow the device */
 	double *tp;                        /* (nd+1) x (n+1): prefix sums of the time of the operations on the device */
 	const pl_prof *pr;                 /* nd profiles */
+	uint32_t maxops[33];               /* per device: the most operations a block may have (0: any) */
 	double pen;                        /* what a block costs besides its time: a gain has to be worth it */
 } dpc;
 
@@ -506,6 +522,7 @@ static bool run_dp(const dpc *x, bool monotone, const uint64_t *usable, const do
 				double bc;
 
 				if (!block_allowed(x, d, i, j)) continue;
+				if (d < (int)x->nd && x->maxops[d] && x->cand[j] - x->cand[i] > x->maxops[d]) continue;
 				if (d < (int)x->nd && mm + (x->xmem ? x->xmem[((size_t)d * M + i) * M + j] : 0) > usable[d]) continue;
 				bc = block_time(x, d, i, j) * (weight && d < (int)x->nd ? weight[d] : 1.0);
 				if (i == 0) {
@@ -516,7 +533,7 @@ static bool run_dp(const dpc *x, bool monotone, const uint64_t *usable, const do
 					double cost;
 					double fp = f[(size_t)i * D + q];
 
-					if (q == d || fp == INFINITY) continue;
+					if ((q == d && !(d < (int)x->nd && x->maxops[d])) || fp == INFINITY) continue;   /* (one device twice in a row: only when its blocks are bounded) */
 					if (monotone && q < (int)x->nd && d < (int)x->nd && q > d) continue;
 					cost = fp + bc + x->pen + hop_time(x, q, d, x->c->cross_typ[x->cand[i]]);
 					if (cost < f[(size_t)j * D + d]) { f[(size_t)j * D + d] = cost; pi[(size_t)j * D + d] = (int32_t)i; pd[(size_t)j * D + d] = q; }
@@ -590,6 +607,8 @@ static void refine(const dpc *x, const limits *lim, blk *out, uint32_t nout)
 				if (m == keep) continue;
 				if (x->mem[(size_t)out[k].first * x->M + m] == UINT64_MAX || x->mem[(size_t)m * x->M + out[k + 1].last] == UINT64_MAX) continue;
 				if (!block_allowed(x, out[k].dev, out[k].first, m) || !block_allowed(x, out[k + 1].dev, m, out[k + 1].last)) continue;
+				if ((out[k].dev < (int)x->nd && x->maxops[out[k].dev] && x->cand[m] - x->cand[out[k].first] > x->maxops[out[k].dev]) ||
+					(out[k + 1].dev < (int)x->nd && x->maxops[out[k + 1].dev] && x->cand[out[k + 1].last] - x->cand[m] > x->maxops[out[k + 1].dev])) continue;
 				out[k].last = m; out[k + 1].first = m;
 				double c = chain_cost(x, out, nout);
 				if (c < cur - 1e-12 && chain_fits(x, lim, out, nout, bad, false, "", 0)) { cur = c; best = m; better = true; }
@@ -709,7 +728,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 	uint32_t nd = 0;
 	bool *is_output = ecalloc(p->nsteps + 1, 1), *host_take = ecalloc(p->nsteps + 1, 1);
 	int32_t *stage_of_pos = NULL;
-	uint64_t group_cap[32], usable[32];
+	uint64_t group_cap[32], group_ws[32], usable[32];
 	int group[32];
 	char *phys_seen[32];
 	int ngroups = 0;
@@ -733,15 +752,19 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 
 		devs[nd].dev = in->devs[i];
 		pl_profile_for(in->devs[i], profdoc, &pr[nd], in->probe, in->ctx);
-		{ uint64_t ws = in->devs[i]->learned_ws ? in->devs[i]->learned_ws : pr[nd].workspace > 0 ? (uint64_t)pr[nd].workspace : 0;   /* learned, else the profile's or the default */
+		{ uint64_t ws = (pr[nd].workspace > 0 ? (uint64_t)pr[nd].workspace : 0) + in->devs[i]->plan_extra;   /* the profile's or the default, and what the compiled stages needed beyond the estimate */
 		devs[nd].usable = device_usable_ws(in->devs[i], in->caps ? in->caps[i] : 0, ws);
 		devs[nd].workspace = ws;
 		for (int q = 0; q < ngroups; q++) if (!strcmp(phys_seen[q], in->devs[i]->phys)) g = q;
-		if (g < 0) { g = ngroups; phys_seen[ngroups] = in->devs[i]->phys; group_cap[ngroups] = device_usable_ws(in->devs[i], 0, ws); ngroups++; } }
+		if (g < 0) { g = ngroups; phys_seen[ngroups] = in->devs[i]->phys; group_cap[ngroups] = UINT64_MAX; group_ws[ngroups] = 0; ngroups++; }
+		/* one physical device, several targets (ggml-cuda:0 and ggml-vulkan:0 on one card): one memory, the smallest size any of them reports
+		 * (they differ), less what each backend keeps there for itself */
+		{ uint64_t have = device_usable_ws(in->devs[i], 0, 0); if (have < group_cap[g]) group_cap[g] = have; group_ws[g] += ws; } }
 		devs[nd].group = g; group[nd] = g;
-		usable[nd] = devs[nd].usable < group_cap[g] ? devs[nd].usable : group_cap[g];
 		nd++;
 	}
+	for (int q = 0; q < ngroups; q++) if (group_cap[q] != UINT64_MAX) group_cap[q] = group_cap[q] > group_ws[q] ? group_cap[q] - group_ws[q] : 0;
+	for (uint32_t d = 0; d < nd; d++) usable[d] = devs[d].usable < group_cap[group[d]] ? devs[d].usable : group_cap[group[d]];
 	/* which operations are gathers in place on the host, and what is pinned where */
 	allow = emalloc((c.n + 1) * sizeof(uint32_t));
 	{
@@ -983,6 +1006,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 
 			memset(&x, 0, sizeof x);
 			x.c = &c; x.is_output = is_output; x.host_take = host_take; x.nd = nd; x.M = M; x.cand = cand; x.mem = mem; x.bad = bad; x.tp = tp; x.pr = pr;
+			for (uint32_t d = 0; d < nd; d++) x.maxops[d] = in->devs[d]->max_stage_ops;
 			x.xmem = NULL;
 			if (in->decomp_peak) {   /* per device and block: the largest intermediate of a decomposition that device runs in it */
 				x.xmem = ecalloc((size_t)nd * M * M + 1, sizeof(uint64_t));
@@ -1053,7 +1077,7 @@ done_dp:
 			st[s].first = first; st[s].last = last; st[s].host_take = host;
 			st[s].usable = host ? 0 : usable[blks[s].dev];
 			st[s].workspace = host ? 0 : devs[blks[s].dev].workspace;
-			st[s].weights = a.weights; st[s].state = a.state; st[s].acts = a.maxstep + (a.peak > c.cross_max[last] ? a.peak : c.cross_max[last]);
+			st[s].weights = a.weights; st[s].state = a.state; st[s].acts = sacc_acts(&a, &c, last);
 			st[s].cross_out = last < c.n ? c.cross_typ[last] : 0;
 			st[s].time = tp[(size_t)blks[s].dev * W + last] - tp[(size_t)blks[s].dev * W + first] + (host ? 0 : pf->run_ovh);
 			if (s > 0) st[s].time += hop_time(&(dpc){ .nd = nd, .pr = pr }, blks[s - 1].dev, blks[s].dev, c.cross_typ[first]);
@@ -1203,7 +1227,7 @@ static uint64_t usable_of(const pl_place_in *in, uint32_t d, uint64_t *ws_out)
 	pl_prof pf;
 	uint64_t ws;
 	pl_profile_for(in->devs[d], in->profile, &pf, NULL, NULL);
-	ws = in->devs[d]->learned_ws ? in->devs[d]->learned_ws : pf.workspace > 0 ? (uint64_t)pf.workspace : 0;
+	ws = (pf.workspace > 0 ? (uint64_t)pf.workspace : 0) + in->devs[d]->plan_extra;
 	if (ws_out) *ws_out = ws;
 	return device_usable_ws(in->devs[d], in->caps ? in->caps[d] : 0, ws);
 }
@@ -1314,7 +1338,10 @@ bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 	for (uint32_t sd = 0; sd < nd; sd++) {
 		static const double lambdas[] = { 0.5, 0.95 };
 		uint64_t ws_s, use_s;
+		bool shared = false;
 		if ((int)sd == fast) continue;
+		for (uint32_t e = 0; e < nd; e++) if (e != sd && !strcmp(in->devs[e]->phys, in->devs[sd]->phys)) shared = true;
+		if (shared) continue;   /* (a store on a card that another target also uses frees no memory there) */
 		use_s = usable_of(in, sd, &ws_s);
 		for (size_t li = 0; li < sizeof lambdas / sizeof lambdas[0]; li++) {
 			const int S = 0, T = 1, NN = 2 + 3 * (int)N;
@@ -1683,5 +1710,9 @@ void pl_place_explain(const pl_place_in *in, const pl_plan_out *o, smart_str *s)
 		if (o->base_time_s == INFINITY) smart_str_appends(s, "Without keeping them there, the program does not fit the devices.\n");
 		else smart_str_append_printf(s, "Without keeping them there, the estimate is %s per run.\n", t2);
 	} else if (o->why[0]) smart_str_append_printf(s, "Nothing is kept on another device: %s.\n", o->why);
+	for (uint32_t d = 0; d < in->ndev; d++) if (in->devs[d]->plan_extra) {   /* the estimate was short (make_placement measured the compiled stages) */
+		fmt_bytes(b1, sizeof b1, in->devs[d]->plan_extra);
+		smart_str_append_printf(s, "The compiled work on %s needs %s more than estimated; the plan keeps that much free there.\n", in->devs[d]->name, b1);
+	}
 }
 

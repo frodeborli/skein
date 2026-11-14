@@ -204,9 +204,7 @@ struct PPlan {
 	std::atomic<uint64_t> runs{0}, moves{0}, moved_bytes{0}, move_ns{0}, run_ns{0};
 	std::atomic<uint64_t> hd_bytes{0};
 	/* the backend's own memory, learned around the first run of a placement */
-	std::string ghash;                         /* the program's structure: the key of what was learned */
-	std::map<pl_target *, uint64_t> mem0;      /* device memory in use before the stages were compiled */
-	bool learn_pending = false, drop_old = false, learned_once = false;
+	int32_t failed_stage = -1;                 /* build_stages(): the stage whose compile failed */
 	uint64_t async_runs = 0;         /* bytes between host and device memory: hand-overs, host inputs of GPU stages (the backend uploads them), results copied across */
 
 	~PPlan()
@@ -633,14 +631,11 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 	}
 }
 
-std::string program_hash(const sk_program *p);
 uint64_t learned_load(const std::string &key);
 
 sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, pl_plan_out &out, AllowCtx &ac, pl_place_in &in, std::vector<uint64_t> &caps, int mode,
 	std::vector<int64_t> &dmax, std::vector<int64_t> &dtyp)
 {
-	if (pl->ghash.empty()) pl->ghash = program_hash(pl->prog);   /* what each backend kept for itself in earlier runs of this program (placement() plans with it too) */
-	for (auto &t : pl->targets) if (!t->learned_ws && !t->simulated) t->learned_ws = learned_load(pl->ghash + "|" + t->name);
 	ac.pl = pl;
 	ac.devs.clear();
 	caps.clear();
@@ -938,6 +933,7 @@ sk_status build_stages(PPlan *pl)
 		st->sub.p.params = nullptr; st->sub.p.param_paths = nullptr; st->sub.p.param_offsets = nullptr;
 		if (cst != SK_OK || !st->plan) {
 			st->plan = nullptr;
+			pl->failed_stage = (int32_t)si;
 			if (last_status() == SK_OK) fail(cst != SK_OK ? cst : SK_E_BACKEND, "Backend '%s' could not compile stage %u of the placement", st->be->name.c_str(), si);
 			return last_status();
 		}
@@ -956,21 +952,6 @@ sk_status build_stages(PPlan *pl)
 
 /* ---- what a backend keeps for itself, learned: <cache dir>/placement-learned.json {"<program hash>|<target>": bytes} ---- */
 
-std::string program_hash(const sk_program *p)
-{
-	uint64_t h = 1469598103934665603ull;
-	auto mix = [&](int64_t v) { for (int i = 0; i < 8; i++) { h ^= (uint64_t)(v >> (8 * i)) & 0xff; h *= 1099511628211ull; } };
-	for (uint32_t i = 0; i < p->nsteps; i++) {
-		const sk_step &s = p->steps[i];
-		mix(s.kind); mix(s.op); mix(s.dtype); mix(s.ndim); mix(s.index);
-		for (int a = 0; a < s.ndim && a < SK_MAX_NDIM; a++) mix(s.dims[a]);
-		for (uint32_t j = 0; j < s.niv; j++) mix(s.iv[j]);
-		for (uint32_t j = 0; j < s.noperands; j++) mix(s.operands[j]);
-	}
-	char b[24];
-	snprintf(b, sizeof b, "%016" PRIx64, h);
-	return b;
-}
 
 std::string learned_path() { return std::string(host_api.cache_dir()) + "/placement-learned.json"; }
 
@@ -1104,62 +1085,11 @@ void probe_target(void *ctx, pl_target *t)
 	t->probe_ovh = ovh > 1 ? ovh / 1e9 : 0;
 }
 
-bool target_memory(pl_target *t, uint64_t *used)
-{
-	BackendRec *r = (BackendRec *)t->user;
-	uint64_t total = 0;
-	if (!r || t->simulated || t->kind == PL_CPU || r->b.struct_size < offsetof(sk_backend, memory_in_use) + sizeof(void *) || !r->b.memory_in_use) return false;
-	return r->b.memory_in_use(r->b.state, t->device, used, &total) == SK_OK;
-}
 
-/* after the first run of a placement: what each device's backend took beyond the planned weights and activations; remembered for this program,
- * and a placement that went over a cap is planned again (for the next run) with it */
-void learn_overhead(PPlan *pl)
-{
-	pl->learn_pending = false;
-	bool again = false;
-	for (auto &m : pl->mem0) {
-		pl_target *t = m.first;
-		uint64_t used1;
-		if (!target_memory(t, &used1)) continue;
-		uint64_t w = 0, a = 0, st = 0;
-		/* the stages on this physical device: another target on the same card (a second backend) holds its share of what the device reports */
-		for (uint32_t i = 0; i < pl->out.n; i++) {
-			const pl_target *d = pl->out.st[i].dev;
-			if (pl->out.st[i].host_take || !d || (d != t && (!t->phys[0] || strcmp(d->phys, t->phys)))) continue;
-			w += pl->out.st[i].weights; a += pl->out.st[i].acts; st += pl->out.st[i].state;
-		}
-		uint32_t sharing = 0;   /* the targets of this card with stages: what the process holds beyond the plan is their overheads together, counted once on the card */
-		for (auto &m2 : pl->mem0) {
-			const pl_target *u = m2.first;
-			if (u != t && (!t->phys[0] || strcmp(u->phys, t->phys))) continue;
-			for (uint32_t i = 0; i < pl->out.n; i++) if (!pl->out.st[i].host_take && pl->out.st[i].dev == u) { sharing++; break; }
-		}
-		uint64_t planned = w + a + st, learned = used1 > planned ? (used1 - planned) / (sharing ? sharing : 1) : 1;   /* what the process holds there beyond the plan's tensors: context, arenas, workspaces */
-		learned = (learned + (1u << 20) - 1) & ~(uint64_t)((1u << 20) - 1);
-		uint64_t before = t->learned_ws;
-		if (learned < before) learned = before;   /* the largest seen: a process that already holds a context or freed sessions measures less than a fresh one */
-		learned_store(pl->ghash + "|" + t->name, learned);
-		t->learned_ws = learned;
-		size_t ti = 0;
-		for (; ti < pl->targets.size() && pl->targets[ti].get() != t; ti++) {}
-		uint64_t cap = ti < pl->caps.size() ? pl->caps[ti] : 0;
-		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: the process holds %.0f MB on %s: %.0f MB beyond the plan's weights, state and activations (%.0f, %.0f, %.0f MB)\n", used1 / 1048576.0, t->name, learned / 1048576.0, w / 1048576.0, st / 1048576.0, a / 1048576.0);
-		if (cap && w + a + st + learned > cap && learned > before) {
-			char b1[32], b2[32];
-			snprintf(b1, sizeof b1, "%.0f MB", (double)learned / 1048576.0);
-			snprintf(b2, sizeof b2, "%.1f GB", (double)cap / 1073741824.0);
-			phint(SK_HINT_INFO, "The backend on %s keeps %s for itself, more than the placement reserved: the plan went over the cap of %s and is made again for the next run (what was measured is remembered for this model)", t->name, b1, b2);
-			again = true;
-		}
-	}
-	pl->mem0.clear();
-	if (again) {
-		pl->placed = false;
-		pl->drop_old = !pl->async_runs;   /* the old stages' memory is given back before the new ones are made (no asynchronous run of them can be in flight) */
-	}
-}
-
+/* the placement, its stages compiled. What a compiled stage needs on its device (the backend's plan_memory, or what a compile that ran out of
+ * memory said it needs) is compared with the plan's estimate for it; where it is more, the difference is reserved on that device and the
+ * program planned again (at most 4 times: what is reserved only grows). So the plan holds what the backends really allocate, the same every
+ * time for the same program and devices, and is not learned from what else the process holds on a device */
 sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars)
 {
 	AllowCtx ac;
@@ -1171,21 +1101,68 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	bool replan = pl->placed;
 	uint64_t was = pl->planned_extent;
 
-	if ((st = plan_placement(pl, inputs, scalars, out, ac, in, caps, pl->mode == PL_PLACE_REPLICATE ? PL_PLACE_SINGLE : pl->mode, dmax, dtyp)) != SK_OK) return st;
-	pl_place_free(&pl->out);
-	pl->out = out;
-	pl->planned_extent = in.extent;
-	pl->placed = true;
-	if (pl->drop_old) { pl->stages.clear(); pl->retired.clear(); pl->drop_old = false; }
-	pl->mem0.clear();
-	for (uint32_t i = 0; i < pl->out.n; i++) {
-		uint64_t u;
-		pl_target *t = pl->out.st[i].host_take ? nullptr : pl->out.st[i].dev;
-		if (t && !pl->mem0.count(t) && target_memory(t, &u)) pl->mem0[t] = u;
+	for (int attempt = 0;; attempt++) {
+		if ((st = plan_placement(pl, inputs, scalars, out, ac, in, caps, pl->mode == PL_PLACE_REPLICATE ? PL_PLACE_SINGLE : pl->mode, dmax, dtyp)) != SK_OK) return st;
+		pl_place_free(&pl->out);
+		pl->out = out;
+		pl->planned_extent = in.extent;
+		pl->placed = true;
+		pl->stages.clear(); pl->retired.clear();   /* (the old stages' memory given back before the new ones are made; runs hold no stage between calls) */
+		pl->failed_stage = -1;
+		st = build_stages(pl);
+		std::map<pl_target *, uint64_t> more;
+		if (st == SK_OK) {   /* per device: what its stages hold each (their weights, inputs and results), and the largest of what they share */
+			std::map<pl_target *, uint64_t> est, held, shared;
+			for (uint32_t i = 0; i < pl->out.n && i < pl->stages.size(); i++) {
+				Stage *sg = pl->stages[i].get();
+				const pl_stage &ps = pl->out.st[i];
+				uint64_t need = 0, sh = 0;
+				if (ps.host_take || !sg->plan || !sg->be->b.plan_memory || sg->be->b.plan_memory(sg->be->b.state, sg->plan, &need) != SK_OK) continue;
+				if (sg->be->b.struct_size < offsetof(sk_backend, plan_memory_shared) + sizeof sg->be->b.plan_memory_shared || !sg->be->b.plan_memory_shared
+					|| sg->be->b.plan_memory_shared(sg->be->b.state, sg->plan, &sh) != SK_OK || sh > need) sh = 0;
+				est[ps.dev] += ps.weights + ps.state + ps.acts;
+				held[ps.dev] += need - sh + ps.state;   /* (the inputs it is given and the results it keeps: not the backend's) */
+				if (sh > shared[ps.dev]) shared[ps.dev] = sh;
+			}
+			for (auto &e : est) if (held[e.first] + shared[e.first] > e.second) more[e.first] = held[e.first] + shared[e.first] - e.second;
+		} else if (last_status() == SK_E_OUT_OF_MEMORY && pl->failed_stage >= 0 && (uint32_t)pl->failed_stage < pl->out.n) {
+			const pl_stage &ps = pl->out.st[pl->failed_stage];
+			const sk_error *e = last_error();
+			skj *d = e->detail ? skj_parse(e->detail) : nullptr;
+			const skj *nz = d ? skj_get(d, "needs") : nullptr;
+			uint64_t need = nz && nz->kind == SKJ_NUM ? (uint64_t)nz->num + ps.state : 0;
+			skj_free(d);
+			if (need > ps.weights + ps.state + ps.acts) more[ps.dev] += need - (ps.weights + ps.state + ps.acts);
+			if (more.empty()) { pl->placed = false; return st; }
+		} else if (pl->failed_stage >= 0 && (uint32_t)pl->failed_stage < pl->out.n && last_error()->detail && strstr(last_error()->detail, "\"split\"")) {
+			/* the backend cannot lay out a graph that large at once: stages of at most half as many operations on that device */
+			pl_stage &ps = pl->out.st[pl->failed_stage];
+			uint32_t half = ps.nsteps / 2;
+			if (half < 16 || attempt >= 8) { pl->placed = false; return st; }
+			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s cannot run %u operations as one graph: at most %u per stage\n", ps.dev->name, ps.nsteps, half);
+			ps.dev->max_stage_ops = ps.dev->max_stage_ops && ps.dev->max_stage_ops <= half ? ps.dev->max_stage_ops / 2 : half;
+			clear_error();
+			continue;
+		} else { pl->placed = false; return st; }
+		bool grew = false;
+		for (auto &m : more) {
+			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: the stages on %s need %.0f MB more than estimated (attempt %d)\n", m.first->name, m.second / 1048576.0, attempt);
+			if (m.second > m.first->plan_extra) { m.first->plan_extra = m.second; grew = true; }
+		}
+		if (st == SK_OK && (!grew || attempt >= 3)) break;
+		if (st != SK_OK && attempt >= 3) { pl->placed = false; return st; }
+		if (st == SK_OK && grew) {   /* planned again only when a device now holds more than it may */
+			bool over = false;
+			std::map<pl_target *, uint64_t> used;
+			for (uint32_t i = 0; i < pl->out.n; i++) if (!pl->out.st[i].host_take) used[pl->out.st[i].dev] += pl->out.st[i].weights + pl->out.st[i].state + pl->out.st[i].acts;
+			for (uint32_t i = 0; i < pl->out.n; i++) {
+				const pl_stage &ps = pl->out.st[i];
+				if (!ps.host_take && ps.usable != UINT64_MAX && more.count(ps.dev) && used[ps.dev] + more[ps.dev] > ps.usable) over = true;
+			}
+			if (!over) break;
+		}
+		clear_error();
 	}
-	pl->learn_pending = !pl->mem0.empty() && !pl->learned_once;   /* measured once, around the first placement (after a re-plan the baseline holds what the freed stages left) */
-	pl->learned_once = true;
-	if ((st = build_stages(pl)) != SK_OK) { pl->placed = false; return st; }
 	if (!pl->warned && pl->out.cpu_ops) {
 		bool gpu = false;
 		for (pl_target *t : ac.devs) if (t->kind != PL_CPU) gpu = true;
@@ -1515,7 +1492,6 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 		if (st == SK_OK) {
 			pl->runs++;
 			pl->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
-			if (pl->learn_pending) { std::lock_guard<std::recursive_mutex> g(pl->mu); learn_overhead(pl); }
 			return SK_OK;
 		}
 		clear_error();   /* the general path below: what the backend does not run (empty tensors ...) on the host, a failed device left out */
@@ -1537,15 +1513,19 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 		std::lock_guard<std::recursive_mutex> g(pl->mu);
 		size_t alive = 0;
 		for (auto &x : pl->targets) if (!x->failed) alive++;
-		if ((st == SK_E_BACKEND || st == SK_E_DEVICE) && t->kind != PL_CPU && alive > 1 && !stages[si]->host_take) {
+		if ((st == SK_E_BACKEND || st == SK_E_DEVICE || st == SK_E_OUT_OF_MEMORY) && t->kind != PL_CPU && alive > 1 && !stages[si]->host_take) {
 			std::string msg = last_error()->message;
 			sk_status orig = st;
-			t->failed = true;
+			/* out of memory: every target on that physical device (the same card through another backend has the same memory) */
+			std::vector<pl_target *> out_now;
+			for (auto &x : pl->targets)
+				if (!x->failed && (x.get() == t || (orig == SK_E_OUT_OF_MEMORY && t->phys[0] && strcmp(t->phys, "host") && !strcmp(x->phys, t->phys)))) { x->failed = true; out_now.push_back(x.get()); }
 			if (make_placement(pl, inputs, scalars) != SK_OK) {   /* nothing fits without it: the first failure is the error */
-				t->failed = false;
+				for (pl_target *x : out_now) x->failed = false;
 				return fail(orig, "%s", msg.c_str());
 			}
-			phint(SK_HINT_WARNING, "A stage of the placement failed on %s (%.300s); the model is placed again without it", t->name, msg.c_str());
+			phint(SK_HINT_WARNING, "A stage of the placement failed on %s (%.300s); the model is placed again without it%s", t->name, msg.c_str(),
+				out_now.size() > 1 ? " and without the other targets on the same physical device" : "");
 			return run_placed(pl, params, inputs, scalars, outputs);
 		}
 		return st;
@@ -1575,7 +1555,6 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 	}
 	pl->runs++;
 	pl->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
-	if (pl->learn_pending) { std::lock_guard<std::recursive_mutex> g(pl->mu); learn_overhead(pl); }
 	if (getenv("SKEIN_PLACE_DEBUG"))
 		fprintf(stderr, "placement run: %zu stages, %.2f ms; %" PRIu64 " hand-overs through the host, %.1f KB, %.3f ms\n", stages.size(),
 			std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), pl->moves.load() - moves0, (double)(pl->moved_bytes.load() - bytes0) / 1024.0, (double)(pl->move_ns.load() - ns0) / 1e6);
@@ -1661,7 +1640,7 @@ sk_status p_run_async(void *, void *plan, const DLManagedTensorVersioned *const 
 		}
 	}
 	std::lock_guard<std::recursive_mutex> g(pl->mu);
-	if (!pl->placed || pl->learn_pending || !(st = whole_program_stage(pl, inputs)) || !st->be->b.run_async) return SK_E_UNSUPPORTED;
+	if (!pl->placed || !(st = whole_program_stage(pl, inputs)) || !st->be->b.run_async) return SK_E_UNSUPPORTED;
 	pl->async_runs++;
 	return st->be->b.run_async(st->be->b.state, st->plan, params, inputs, scalars, outputs, done);
 }
@@ -1776,7 +1755,12 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 	for (size_t i = 0; i < pl->stages.size(); i++) {
 		Stage *st = pl->stages[i].get();
 		uint64_t r = st->runs.load() > 1 ? st->runs.load() - 1 : 0;
-		smart_str_append_printf(&s, "%s{\"target\":\"%s\",\"runs\":%" PRIu64 ",\"ms_per_run\":%.17g,\"named\":[", i ? "," : "", st->t->name, r, r ? (double)st->ns.load() / r / 1e6 : 0.0);
+		uint64_t need = 0;   /* what the backend says the compiled stage needs on its device (its weights, its values; the tensors it is given aside) */
+		uint64_t shared = 0;   /* of which shared with the other stages of the device (it holds the largest of these once) */
+		if (st->plan && st->be->b.plan_memory && st->be->b.plan_memory(st->be->b.state, st->plan, &need) != SK_OK) need = 0;
+		if (!st->plan || st->be->b.struct_size < offsetof(sk_backend, plan_memory_shared) + sizeof st->be->b.plan_memory_shared || !st->be->b.plan_memory_shared
+			|| st->be->b.plan_memory_shared(st->be->b.state, st->plan, &shared) != SK_OK) shared = 0;
+		smart_str_append_printf(&s, "%s{\"target\":\"%s\",\"runs\":%" PRIu64 ",\"ms_per_run\":%.17g,\"backend_bytes\":%" PRIu64 ",\"backend_shared_bytes\":%" PRIu64 ",\"named\":[", i ? "," : "", st->t->name, r, r ? (double)st->ns.load() / r / 1e6 : 0.0, need, shared);
 		for (size_t k = 0; k < st->named.size(); k++) {
 			smart_str_appends(&s, k ? ",\"" : "\"");
 			for (const char *c = st->named[k].c_str(); *c; c++) { if (*c == '"' || *c == '\\') smart_str_appendc(&s, '\\'); smart_str_appendc(&s, (unsigned char)*c < 0x20 ? ' ' : *c); }
@@ -1807,7 +1791,9 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 		}
 		if (open) smart_str_appendc(&s, '"');
 	}
-	smart_str_appends(&s, "],\"speeds\":{");   /* what the plan assumed of each target: the profile's, measured on first use, or the defaults by kind */
+	smart_str_appends(&s, "],\"beyond_estimate\":{");   /* per target: what its compiled stages needed beyond the plan's estimate (0: the estimate held) */
+	for (size_t k = 0; k < pl->targets.size(); k++) smart_str_append_printf(&s, "%s\"%s\":%" PRIu64, k ? "," : "", pl->targets[k]->name, pl->targets[k]->plan_extra);
+	smart_str_appends(&s, "},\"speeds\":{");   /* what the plan assumed of each target: the profile's, measured on first use, or the defaults by kind */
 	for (size_t k = 0; k < pl->targets.size(); k++) {
 		pl_target *t = pl->targets[k].get();
 		pl_prof pf;

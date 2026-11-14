@@ -200,6 +200,17 @@ function scan(callable $body, array $init, int $length, bool $reverse = false, b
     return [array_combine(array_keys($carry), array_slice($r, 0, count($carry))), $values ? array_combine(array_keys($values), array_slice($r, count($carry))) : []];
 }
 
+/**
+ * Activation checkpointing of a part of a model: $f(array $values): array, the values it returns under the keys of $values, each of the same
+ * shape and dtype (a layer: the residual stream in and out). grad() keeps only $values for the backward pass and computes what $f makes from
+ * them again there: less memory (a layer's inner values are not kept), about one more forward pass of work. A scan of one iteration.
+ */
+function checkpoint(callable $f, array $values): array
+{
+    [$c] = scan(fn(array $c, callable $row) => [$f($c), []], $values, 1, false, true);
+    return $c;
+}
+
 /** Inputs standing for the values of $like (Tensors or Expressions of known shape), under the same keys */
 function stand_ins(string $prefix, array $like): array
 {

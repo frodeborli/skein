@@ -58,7 +58,7 @@ $values = array_map(fn($t) => $t->to($dev), $values);
 $state = array_map(fn($t) => $t->to($dev), $state);
 $log = new Metrics("$out/metrics.jsonl", "$out/tensorboard");
 if ($start === 0) {   /* the base model's validation loss */
-    $v = Skein\train\evaluate($valGraph, $valLoader, $values);
+    $v = Skein\text\evaluate($valGraph, $valLoader, $values);
     $log->log(0, ['val_loss' => $v['loss'], 'val_perplexity' => $v['perplexity']]);
     printf("step 0: validation loss %.4f, perplexity %.2f (%d validation targets)\n", $v['loss'], $v['perplexity'], $v['targets']);
 }
@@ -68,7 +68,7 @@ for ($s = $start; $s < min($steps, $stop); $s++) {
     $loss = $prefetch->step(fn($batch) => $opt->step($trainGraph, $values, $state, $s + 1, $batch->inputs));
     $log->log($s + 1, ['loss' => $loss, 'lr' => $opt->lr]);
     if (($s + 1) % 100 === 0 || $s + 1 === $steps) {
-        $v = Skein\train\evaluate($valGraph, $valLoader, $values);
+        $v = Skein\text\evaluate($valGraph, $valLoader, $values);
         $log->log($s + 1, ['val_loss' => $v['loss'], 'val_perplexity' => $v['perplexity']]);
         printf("step %d: loss %.4f, validation loss %.4f, perplexity %.2f\n", $s + 1, $loss, $v['loss'], $v['perplexity']);
         Checkpoint::save("$out/checkpoint.safetensors", $s + 1, $values, $state, null, $opt, loader: $prefetch->state(), graph: $trainGraph);

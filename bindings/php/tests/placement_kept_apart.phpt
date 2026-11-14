@@ -51,8 +51,8 @@ foreach ($ws as $n => $w) {
 }
 $g = new Graph($out);
 show($g, ['fast', 'old', 'host'], $sim);
-show($g, ['fast' => '320M', 'old', 'host'], $sim);                         // the fast card holds the work, not the state as well
-show($g, ['fast' => '320M', 'old', 'host'], $sim, ['keep_apart' => false]);
+show($g, ['fast' => '400M', 'old', 'host'], $sim);                         // the fast card holds the work, not the state as well
+show($g, ['fast' => '400M', 'old', 'host'], $sim, ['keep_apart' => false]);
 ?>
 --EXPECT--
 -- inference: a 128 MB embedding table given as an input, 12 layers of 4 MB (a lookup at the start: program-order stages already put it apart)
@@ -68,7 +68,7 @@ old(take:1) > fast(add:12 matmul:12)
 fast(reshape:1 permute_dims:15 broadcast_to:1 cast:47 sum:1 matmul:23 full:1 adamw:8)
   The work runs on fast; estimated T per run.
   Nothing is kept on another device: everything fits on fast, the device estimated fastest for this program.
-old(cast:8) > fast(reshape:1 permute_dims:15 broadcast_to:1 cast:30 sum:1 matmul:23 full:1) > old(cast:1) > old(cast:8 adamw:8)
+old(cast:8) > fast(reshape:1 permute_dims:15 broadcast_to:1 cast:31 sum:1 matmul:23 full:1) > old(cast:8 adamw:8)
   The work runs mostly on fast; estimated T per run.
   Training state 'w0' on old: 4.0 MB, updated there once per step (the gradient comes in, the new values go out).
   Training state 'w1' on old: 4.0 MB, updated there once per step (the gradient comes in, the new values go out).

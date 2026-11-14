@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define SKEIN_PLUGIN_ABI_VERSION 3
+#define SKEIN_PLUGIN_ABI_VERSION 4
 
 /* ---- programs: what a backend compiles ----
  *
@@ -298,10 +298,6 @@ typedef struct sk_backend {
 
 	void (*shutdown)(void *state);
 
-	/* Optional: the memory this process holds on one of this backend's devices (its context included; when the backend cannot tell, the
-	 * memory in use on the device) and the device's size. After a plan's first run, the placement takes what is held beyond the plan's
-	 * weights, state and activations as the backend's own memory for that program (SK_E_UNSUPPORTED: not known). */
-	sk_status (*memory_in_use)(void *state, const char *device, uint64_t *used, uint64_t *total);
 
 	/* Optional: does this backend run the step (a named operation or an EXTERNAL node) whole, as a kernel of its own or as part of a fusion
 	 * with the steps around it? Called with the program the backend will get, for each such step; must be deterministic. A named operation
@@ -315,6 +311,9 @@ typedef struct sk_backend {
 	void (*units)(void *state, const sk_program *program, int32_t *unit_of);
 	/* Optional: what the backend knows of a plan, as a JSON object (sk_graph_stats' "backend_info"): written into buf (n bytes), NUL-terminated */
 	void (*plan_info)(void *state, void *plan, char *buf, size_t n);
+	/* Optional: the part of plan_memory that the plan shares with this backend's other plans on the same device (one buffer that each plan
+	 * uses in turn while it runs): a device holds the largest of these once, not their sum. NULL: nothing is shared. */
+	sk_status (*plan_memory_shared)(void *state, void *plan, uint64_t *bytes);
 } sk_backend;
 
 /* The plugin entry point. Return SK_OK after registering zero or more backends via `register_backend` (the structure and the strings

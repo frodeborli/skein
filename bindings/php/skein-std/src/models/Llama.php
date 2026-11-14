@@ -30,6 +30,11 @@ class Llama extends CausalLM
         return method_exists($this->weights, 'stacked');
     }
 
+    public function checkpointable(): bool
+    {
+        return $this->layers() > 1 && $this->denseLayers();
+    }
+
     private function layers(): int
     {
         return (int)$this->config['num_hidden_layers'];

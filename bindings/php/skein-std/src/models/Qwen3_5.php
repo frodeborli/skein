@@ -318,6 +318,11 @@ final class Qwen3_5 extends CausalLM
         }
     }
 
+    public function checkpointable(): bool
+    {
+        return count($this->layerTypes()) > 1;
+    }
+
     public function forward(int $t, int $batch = 0): Graph
     {
         if ($this->documentMask) throw new \LogicException('Qwen3_5::forward(): documentMask is not implemented (its linear attention would need its state reset per document)');
@@ -365,19 +370,26 @@ final class Qwen3_5 extends CausalLM
         $out = [];
         $pending = null;   // the MLP output of the last layer, added to the residual stream by the next norm (add_rms_norm: one kernel)
         foreach ($this->layerTypes() as $l => $type) {
-            if ($pending === null) {
-                $n = $this->norm($x, "layers.$l.input_layernorm.weight");
+            $layer = function (Expression $x, ?Expression $pending) use ($l, $type, &$state, $t, $positions, $position, $train, &$out): array {
+                if ($pending === null) {
+                    $n = $this->norm($x, "layers.$l.input_layernorm.weight");
+                } else {
+                    [$n, $x] = $this->addNorm($x, $pending, "layers.$l.input_layernorm.weight");
+                }
+                $n = $this->label($n, $l, 'attn_norm');
+                [$mix, $new] = $type === 'linear_attention' ? $this->linearAttention($l, $n, $state, $t) : $this->fullAttention($l, $n, $state, $positions, $position, $t);
+                $mix = $this->label($mix, $l, $type === 'linear_attention' ? 'linear_attn' : 'attn');
+                foreach ($train ? [] : $new as $name => $e) {
+                    $out["out.$name"] = $e;
+                }
+                [$n, $x] = $this->addNorm($x, $mix, "layers.$l.post_attention_layernorm.weight");
+                return [$x, $this->label($this->mlp($this->label($n, $l, 'mlp_norm'), "layers.$l.mlp."), $l, 'mlp')];
+            };
+            if ($train && $this->checkpointLayers && $pending !== null) {   // the layer's inner values computed again in the backward pass
+                ['x' => $x, 'p' => $pending] = \Skein\checkpoint(fn(array $c) => array_combine(['x', 'p'], $layer($c['x'], $c['p'])), ['x' => $x, 'p' => $pending]);
             } else {
-                [$n, $x] = $this->addNorm($x, $pending, "layers.$l.input_layernorm.weight");
+                [$x, $pending] = $layer($x, $pending);
             }
-            $n = $this->label($n, $l, 'attn_norm');
-            [$mix, $new] = $type === 'linear_attention' ? $this->linearAttention($l, $n, $state, $t) : $this->fullAttention($l, $n, $state, $positions, $position, $t);
-            $mix = $this->label($mix, $l, $type === 'linear_attention' ? 'linear_attn' : 'attn');
-            foreach ($train ? [] : $new as $name => $e) {
-                $out["out.$name"] = $e;
-            }
-            [$n, $x] = $this->addNorm($x, $mix, "layers.$l.post_attention_layernorm.weight");
-            $pending = $this->label($this->mlp($this->label($n, $l, 'mlp_norm'), "layers.$l.mlp."), $l, 'mlp');
         }
         if (!$head) {
             return $this->describe(new Graph($out));

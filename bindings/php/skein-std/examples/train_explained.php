@@ -8,7 +8,8 @@ require __DIR__ . '/../vendor/autoload.php';
 
 use Buffers\DType;
 use Skein\train\{AdamW, LossScaler, Schedule};
-use function Skein\train\{next_token_batch, training_precision};
+use function Skein\text\next_token_batch;
+use function Skein\train\training_precision;
 
 $steps = (int)($argv[1] ?? 40);
 

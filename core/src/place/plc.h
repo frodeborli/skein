@@ -71,7 +71,10 @@ typedef struct pl_target {
 	bool failed;                /* left out after a failure at run time */
 	bool simulated;
 	bool graphs;                /* its stages replay captured graphs (stage_options cuda_graph): the profile's *_graph_us times apply */
-	uint64_t learned_ws;        /* what the backend kept for itself on this device in an earlier run of this program (0: not learned) */
+	uint32_t max_stage_ops;     /* the most operations of the program one stage on it may have (0: any): its backend could not lay out a larger
+	                             * graph at once (ggml's memory planner), so the placement runs it as several stages on the device */
+	uint64_t plan_extra;        /* what the compiled stages of this placement need on this device beyond the plan's estimate (the backend's plan_memory, or
+	                             * what a compile that ran out of memory said it needs): reserved when planning again (0: none) */
 	void *user;                 /* libskein's backend record (NULL when simulated) */
 } pl_target;
 

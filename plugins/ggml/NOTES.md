@@ -762,3 +762,30 @@ form is kept (no reshape around the product). Metal's scaling stops at B = 4 for
 - Per decode step of the 27B (k = 0, nsys): MMVQ 19.5 ms of 29.5 (Q5_0), the head (mmvf, Float16) 3.2 ms, the Float16 rounding copies
   (cpy_scalar_contiguous, about 1,600 a step) 2 ms. The rest of the gap to onnxruntime's 40.8 tok/s is the weight bytes (Q4_1: 5 bits against
   MatMulNBits' 4.625) and those copies.
+
+## Round 42: memory that is bounded and measured
+
+What a plan needs is measured when it is compiled, before anything is allocated: ggml's allocator lays the graph out without memory
+(`ggml_gallocr_reserve_n_size`), and `plan_memory` reports that plus the plan's own tensors. `plan_memory_shared` reports the part every plan of
+the device uses in turn (the one graph buffer per device). A plan that does not fit fails with `SK_E_OUT_OF_MEMORY` and what it needs, and
+placement plans again with that much kept free. Nothing is learned from the process's memory on the card any more (`memory_in_use` is gone
+from the plugin ABI, version 4).
+
+Training graphs, Qwen3.5 0.8B with AdamW, 32 tokens (one 24 GB card, the CPU as a store):
+
+| | graph buffer | the step |
+|---|---|---|
+| round 41 | aborted the process (ggml-alloc: "out of free blocks") | none |
+| measure only, the stage split in two by placement | | 46 s, 4 stages, the CPU holding 28 GB |
+| + nodes in program order, inputs without memory of their own | 7.3 GB on the card | about 9 s, 2 stages, 19.5 GB on the card (NVML: 21.1 GB for the process) |
+
+What was wrong:
+- The weights and inputs of a plan were laid out by the allocator as values of the graph (3554 leaves without memory yet), and ggml_fill()'s
+  shape templates made 900 more leaves. Each freed in its own place, they left more holes than ggml's allocator tracks (256 per buffer) and it
+  aborted the process. Now they are marked as having memory while the graph is measured, and a constant is an arange scaled in place. Where the
+  allocator still gives up, the abort is caught (ggml's abort callback, a longjmp out of the measuring) and placement splits the stage.
+- ggml orders a graph depth first from each result: a training step's first result (a weight of the first layer, updated) pulled in the whole
+  backward pass, and every other gradient stayed alive until its update came. The graph now keeps the order the program makes its nodes in,
+  where that measures smaller (each gradient is used by its update right away): 25 % less graph memory for the 135M and 0.5B models.
+- Every input below 16 MB had a copy of its own made at compile time, used or not (a training step's weights from the step before are on the
+  device already). Now an input has memory of its own only when a run uploads it, and ggml-cpu reads a host input where it is.

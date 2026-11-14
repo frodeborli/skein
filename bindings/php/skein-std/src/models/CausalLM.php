@@ -44,8 +44,16 @@ abstract class CausalLM
      */
     public bool $scanLayers = false;
 
-    /** activation checkpointing in forward(): the layers as a scan that keeps only each layer's input for the backward pass and computes the rest again (less memory, about a third more work); it implies the scan */
+    /** activation checkpointing in forward(): each layer keeps only its input for the backward pass and computes the rest again there (less memory,
+     *  about a third more work). Llama-like models: the layers as one scan (it implies the scan); Qwen3.5: each layer on its own (checkpoint()).
+     *  checkpointable() says whether the model has it */
     public bool $checkpointLayers = false;
+
+    /** whether $checkpointLayers changes this model's training graph */
+    public function checkpointable(): bool
+    {
+        return false;
+    }
 
     /**
      * packed training sequences with document boundaries (Skein\data\Loader with documents: true): forward() takes the inputs `segments` (the document of

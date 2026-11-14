@@ -102,7 +102,7 @@ t('data: evaluate() is the mean loss per counted target over an epoch (padding i
     $logits = Skein\take($w, $x, 0);
     $g = (new Graph(['loss' => Skein\cross_entropy($logits, $y, 'sum', Loader::IGNORE)]))->withBackend('reference');
     $wv = Buffers\Buffer::fromString(pack('g*', ...array_map(fn($i) => sin($i) * 2, range(1, $V * $V))))->view(DType::Float32, [$V, $V]);
-    $e = Skein\train\evaluate($g, $l, ['w' => $wv]);
+    $e = Skein\text\evaluate($g, $l, ['w' => $wv]);
     $W = flat($wv); $sum = 0.0; $n = 0;
     foreach ($l->epochBatches() as $b) {
         [$t, $tg] = data_rows($b);

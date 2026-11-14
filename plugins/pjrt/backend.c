@@ -1079,19 +1079,6 @@ static sk_status pj_copy(void *state, DLManagedTensorVersioned *dst, const DLMan
 	return SK_OK;
 }
 
-static sk_status pj_memory(void *state, const char *device, uint64_t *used, uint64_t *total)
-{
-	(void)state;
-	int d = dev_by_name(device);
-	if (d < 0 || !api->PJRT_Device_MemoryStats) return SK_E_UNSUPPORTED;
-	PJRT_Device_MemoryStats_Args m = { .struct_size = PJRT_Device_MemoryStats_Args_STRUCT_SIZE, .device = pdev[d] };
-	char eb[512];
-	if (perr(api->PJRT_Device_MemoryStats(&m), eb, sizeof eb)) return SK_E_UNSUPPORTED;
-	*used = (uint64_t)m.bytes_in_use;
-	*total = m.bytes_limit_is_set ? (uint64_t)m.bytes_limit : 0;
-	return SK_OK;
-}
-
 /* ---- asynchronous runs (round 27) ----
  * run_async runs pj_run on a thread of its own and completes the job there: with Skein\set_waiter() a compute() inside a Fiber returns to the
  * caller's other work (the next batch of a data loader) while XLA computes. Every entry point that touches the plugin's state (plans, executables,
@@ -1183,7 +1170,6 @@ SK_API sk_status skein_plugin_init(const sk_host_api *h, sk_register_backend_fn 
 	b.transfer = L_transfer;
 	b.copy = L_copy;
 	b.claims = pj_claims;
-	b.memory_in_use = pj_memory;
 	b.plan_info = L_plan_info;
 	return reg(&b);
 }

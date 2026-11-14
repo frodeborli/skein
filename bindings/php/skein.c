@@ -115,7 +115,7 @@ void ps_throw_status(sk_status st, const char *msg)
 	switch (st) {
 	case SK_E_TYPE: ce = zend_ce_type_error; break;
 	case SK_E_VALUE: case SK_E_SHAPE: case SK_E_UNBOUND: case SK_E_INVALID_ARGUMENT: case SK_E_DOES_NOT_FIT: ce = zend_ce_value_error; break;
-	case SK_E_BACKEND: case SK_E_DEVICE: case SK_E_IO: ce = spl_ce_RuntimeException; break;
+	case SK_E_BACKEND: case SK_E_DEVICE: case SK_E_IO: case SK_E_OUT_OF_MEMORY: ce = spl_ce_RuntimeException; break;
 	default: ce = zend_ce_error; break;
 	}
 	zend_throw_exception(ce, msg && *msg ? msg : "libskein reported an error", 0);

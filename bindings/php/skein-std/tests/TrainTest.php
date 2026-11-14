@@ -88,6 +88,27 @@ t('train: the layers as a scan (CausalLM::$scanLayers), and with activation chec
     close($runs[2], $runs[0], 1e-6, 'losses with activation checkpointing');
 });
 
+t('train: activation checkpointing of each layer of qwen3_5-tiny (its layers differ: Skein\checkpoint() per layer): the same losses and gradients as without', function () {
+    $dir = __DIR__ . '/data/qwen3_5-tiny';
+    $tok = [5, 17, 3, 42, 8, 99, 1, 23];
+    $data = ['tokens' => I($tok), 'targets' => I(array_slice($tok, 1))];
+    $runs = []; $nodes = [];
+    foreach ([false, true] as $ck) {
+        $P = new Parameters($dir);
+        $m = load($dir, weights: $P);
+        $m->checkpointLayers = $ck;
+        $loss = cross_entropy(Skein\slice($m->forward(8)->outputs['logits'], [[0, 7]]), new Input('targets', DType::Int64, [7]));
+        $opt = new AdamW(1e-2);
+        $g = $opt->graph($loss, $P->inputs)->withBackend('reference');
+        $vals = $P->values; $st = $opt->state($vals);
+        $l = [];
+        for ($s = 1; $s <= 3; $s++) $l[] = $opt->step($g, $vals, $st, $s, $data);
+        $runs[] = $l;
+        $nodes[] = $g->stats()['steps'] ?? 0;
+    }
+    close($runs[1], $runs[0], 1e-6, 'losses with activation checkpointing');
+});
+
 t('train: Lora on llama-tiny: B = 0 leaves the model as it is; trained adapters change it, and merged() into the weights gives the adapted logits', function () {
     $dir = __DIR__ . '/data/llama-tiny';
     $m = load($dir);

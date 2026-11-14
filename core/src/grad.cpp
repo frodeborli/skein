@@ -346,16 +346,21 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 {
 	if (depth > 16) raise(SK_E_INTERNAL, "grad(): named operations nested too deep");
 	std::vector<sk_expr *> order;   /* topological (operands first) */
-	{
+	{   /* depth first from each seed in turn: a seed that another seed reads (a scan body's next carry that the next value of another carry is
+	     * computed from) comes before it, so its gradient has every part before it is passed on (all seeds on the stack at once marked it seen,
+	     * and it came after its reader: round 42) */
 		std::unordered_set<const sk_expr *> seen;
 		std::vector<std::pair<sk_expr *, uint32_t>> st;
-		for (auto &sd : seeds) if (seen.insert(sd.first).second) st.push_back({ sd.first, 0 });
-		while (!st.empty()) {
-			auto &f = st.back();
-			if (!stop.count(f.first) && f.second < f.first->n) {
-				sk_expr *c = f.first->in[f.second++];
-				if (seen.insert(c).second) st.push_back({ c, 0 });
-			} else { order.push_back(f.first); st.pop_back(); }
+		for (auto &sd : seeds) {
+			if (!seen.insert(sd.first).second) continue;
+			st.push_back({ sd.first, 0 });
+			while (!st.empty()) {
+				auto &f = st.back();
+				if (!stop.count(f.first) && f.second < f.first->n) {
+					sk_expr *c = f.first->in[f.second++];
+					if (seen.insert(c).second) st.push_back({ c, 0 });
+				} else { order.push_back(f.first); st.pop_back(); }
+			}
 		}
 	}
 	std::unordered_map<const sk_expr *, Ref> grads;

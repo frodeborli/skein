@@ -10,7 +10,7 @@
 require __DIR__ . '/../vendor/autoload.php';
 
 use Skein\train\{AdamW, Schedule, Trainer};
-use function Skein\train\next_token_batch;
+use function Skein\text\next_token_batch;
 
 $steps = (int)($argv[1] ?? 40);
 $model = Skein\models\load(__DIR__ . '/../tests/data/llama-tiny');
