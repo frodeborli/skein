@@ -1,26 +1,27 @@
 <?php
 namespace Skein\nn;
 
-use Buffers\DType;
-use Skein\{Expression, Parameter, Input};
+use Buffers\Tensor;
+use Skein\{Expression, Parameter, MatMul, Add, PermuteDims};
 use Skein\train\Rng;
 
 /**
- * torch.nn.Linear: x W^T + b (affine()), built on $input (an Expression, or the name of its hole; default a hole 'x' [any, in]). weight [out, in],
- * bias [out]: PyTorch's initialisation (init\linear_weights()), from $rng (default the library's: Skein\seed()). $name: its Parameters' names
- * (name: 'fc1': "fc1.weight", "fc1.bias"; null: "weight", "bias")
+ * torch.nn.Linear: x W^T + b, on $input (an Expression or Tensor; a name or null: a hole of that name, default 'x'). weight [out, in], bias [out]
+ * (bias: false, none): PyTorch's starting values (init\linear_weights()), from $rng (default the library's: Skein\seed()). Its Parameters are named
+ * by the property that holds the layer (parameters(): $this->fc1 gives fc1.weight, fc1.bias); $name overrides that ('fc1': fc1.weight).
  */
 final class Linear extends Expression
 {
-    public Parameter $weight;
-    public ?Parameter $bias = null;
+    public readonly Parameter $weight;
+    public readonly ?Parameter $bias;
 
-    public function __construct(int $in, int $out, Expression|string|null $input = null, bool $bias = true, ?Rng $rng = null, ?string $name = null)
+    public function __construct(int $in, int $out, Expression|Tensor|string|null $input = null, bool $bias = true, ?Rng $rng = null, ?string $name = null)
     {
-        $n = $name === null ? '' : "$name.";
         [$w, $b] = init\linear_weights($in, $out, $rng, $bias);
-        $this->weight = new Parameter("{$n}weight", $w);
-        if ($b) $this->bias = new Parameter("{$n}bias", $b);
-        parent::__construct(affine(($input instanceof Expression ? $input : new Input($input ?? 'x', DType::Float32, [null, $in])), $this->weight, $this->bias));
+        $this->weight = new Parameter($w, $name === null ? null : "$name.weight");
+        $this->bias = $bias ? new Parameter($b, $name === null ? null : "$name.bias") : null;
+        $chain = [new MatMul(null, new PermuteDims($this->weight, [1, 0]))];
+        if ($bias) $chain[] = new Add(null, $this->bias);
+        parent::__construct($input ?? 'x', ...$chain);
     }
 }

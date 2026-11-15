@@ -123,7 +123,7 @@ inputs: compiles +3 (all outputs, a, b+a)
 steps: 6 (x, mul, 1, add, 2, add)
 steps for q alone: 4
 Expression::compute: compiles +0 (add 5 and add 6 share a plan: the scalar is a run-time value)
-declarations: compiles +2
+declarations: compiles +1
 a new Graph for each of 1000 int scalars: compiles +1
 floats and ints, two scalars: compiles +2 (one more structure: add)
 operators with 2000 scalar values: compiles +1

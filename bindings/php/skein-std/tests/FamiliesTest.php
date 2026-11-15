@@ -4,7 +4,8 @@ use Skein\{Expression, Graph, Input, Parameter};
 use Skein\nn\{Linear, Conv2d, BatchNorm2d, LayerNorm, GroupNorm, LSTM, GRU, TransformerBlock};
 use Skein\train\{Rng, SGD, Trainer};
 use function Skein\{cross_entropy, concat, reshape, permute_dims, slice, take, log_softmax, take_along_axis, sum, mean, tanh, exp, silu, sqrt, sin, cos, cast, relu, where};
-use function Skein\nn\{max_pool2d, avg_pool2d, upsample_nearest2d, mse_loss, dropout, training};
+use function Skein\nn\{max_pool2d, avg_pool2d, upsample_nearest2d, mse_loss, dropout};
+use function Skein\nn\internal\training;
 
 /*
  * Model families end to end: each trains three SGD steps and runs not training after them, on every target (the reference backend, each kind of
@@ -44,7 +45,7 @@ function fam_targets(): array
 /** a Parameter of the reference's starting value (the families' own, not a layer's) */
 function fam_param(string $name, Rng $r, array $shape): Parameter
 {
-    return new Parameter($name, Skein\nn\init\normal($shape, $r));
+    return new Parameter(Skein\nn\init\normal($shape, $r), $name);
 }
 
 final class FamMlp extends Expression
@@ -246,7 +247,7 @@ foreach (array_keys(fam_ref()) as $fam) {
             if ($dump = getenv('FAM_LOSSES')) file_put_contents($dump, json_encode([$fam, $label, $losses]) . "\n", FILE_APPEND);   /* (to compare with another build) */
             $d = fam_diff($losses, $ref['losses']);
             check($d < 1e-3, sprintf('%s on %s: losses %s, torch %s (%.2g)', $fam, $label, json_encode($losses), json_encode($ref['losses']), $d));
-            $out = array_combine(array_keys($model->outputs), $model->withBackend($backend, $options)->compute(array_intersect_key($batch, $model->inputs)));   // not training
+            $out = array_combine(array_keys($model->outputs), $model->withBackend($backend, $options)->compute(array_intersect_key($batch + ['training' => false], $model->inputs)));   // not training
             foreach ($ref['outputs'] as $k => $want) {
                 $d = fam_diff(fam_host($out[$k]), $want['data']);
                 check($d < 1e-3, sprintf('%s on %s: output %s differs from torch by %.2g', $fam, $label, $k, $d));

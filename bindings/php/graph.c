@@ -107,10 +107,34 @@ bool ps_bindings_with_parameters(sk_graph *g, HashTable *bindings, bool values, 
 
 	*out = NULL;
 	sk_graph_inputs(g, &ins, &n);
+	if (values && bindings) for (size_t i = 0; i < n; i++) {   /* a hole given a bool, an int or a float: a 0-d Tensor of its declared dtype (else Bool, Int64, Float32) */
+		zval *v = zend_symtable_str_find(bindings, ins[i].name, strlen(ins[i].name));
+		if (!v || ps_is_parameter(sk_expr_binding_data(ins[i].expr))) continue;
+		ZVAL_DEREF(v);
+		if (Z_TYPE_P(v) != IS_TRUE && Z_TYPE_P(v) != IS_FALSE && Z_TYPE_P(v) != IS_LONG && Z_TYPE_P(v) != IS_DOUBLE) continue;
+		sk_expr_info xi;
+		sk_expr_get_info(ins[i].expr, &xi);
+		int dt = xi.dtype != SK_DTYPE_UNKNOWN ? (int)xi.dtype : Z_TYPE_P(v) == IS_LONG ? (int)SK_INT64 : Z_TYPE_P(v) == IS_DOUBLE ? (int)SK_FLOAT32 : (int)SK_BOOL;
+		zval args[2], t, fn;
+		ZVAL_COPY(&args[0], v);
+		buffers_dtype_to_zval(dt, &args[1]);
+		ZVAL_STRING(&fn, "Buffers\\Tensor::fromArray");
+		ZVAL_UNDEF(&t);
+		call_user_function(NULL, NULL, &fn, &t, 2, args);
+		zval_ptr_dtor(&fn); zval_ptr_dtor(&args[0]); zval_ptr_dtor(&args[1]);
+		if (EG(exception)) { zval_ptr_dtor(&t); goto fail; }
+		if (!r) r = zend_array_dup(bindings);
+		zend_symtable_str_update(r, ins[i].name, strlen(ins[i].name), &t);
+	}
+	if (r) bindings = r;
 	for (size_t i = 0; i < n; i++) {
 		zend_object *o = sk_expr_binding_data(ins[i].expr);
 		zval c, *by;
 
+		if (values && !ps_is_parameter(o) && ps_unnamed_input(ins[i].name) && !(bindings && zend_symtable_str_exists(bindings, ins[i].name, strlen(ins[i].name)))) {
+			zend_value_error("An unnamed Input is still open at compute: give the Input a name (new Input('x')) and fill it by that name, or fill it before: in a chain, or with withInputs() by the Input itself");
+			goto fail;
+		}
 		if (!ps_is_parameter(o)) continue;
 		if (!r) r = bindings ? zend_array_dup(bindings) : zend_new_array(4);
 		if (zend_symtable_str_exists(r, ins[i].name, strlen(ins[i].name))) continue;   /* (bound by its name in the graph) */
@@ -436,26 +460,63 @@ out:
 	if (dstp) efree(dstp);
 }
 
+/* the graph Expression::compute() runs for x: one per recipe (and default context) for the request, so that the calls of fibers computing one
+ * recipe (this Expression, or one built alike on the same Parameters and tensors) share its plan and its queue and coalesce as Graph::compute()'s
+ * do (round 58). A new reference; NULL after throwing */
+static sk_graph *expr_compute_graph(ps_expr *x)
+{
+	sk_graph *sg;
+	if (!x->rkey) x->rkey = ps_recipe_key(x->e);
+	HashTable *ds = ps_context_default_spec();   /* (an expression has no backend of its own) */
+	smart_str key = {0};
+	smart_str_append(&key, x->rkey);
+	if (ds) { zval dz; ZVAL_ARR(&dz, ds); smart_str_appendc(&key, '|'); php_json_encode(&key, &dz, 0); }
+	smart_str_0(&key);
+	sg = zend_hash_find_ptr(&PSG(expr_graphs), key.s);
+	if (sg) { sk_graph_retain(sg); smart_str_free(&key); if (ds) zend_array_release(ds); return sg; }
+	sk_graph *base;
+	sk_named_expr out = { "result", x->e };
+	if (sk_graph_create(ps_ctx(), &out, 1, NULL, 0, &base) != SK_OK) { ps_throw(); smart_str_free(&key); if (ds) zend_array_release(ds); return NULL; }
+	if (ds) { sg = ps_context_apply(base, ds); sk_graph_release(base); zend_array_release(ds); }
+	else sg = base;
+	if (!sg) { smart_str_free(&key); return NULL; }
+	if (zend_hash_num_elements(&PSG(expr_graphs)) >= 1024) zend_hash_clean(&PSG(expr_graphs));   /* (a bound: recipes made anew each time) */
+	sk_graph_retain(sg);
+	zend_hash_update_ptr(&PSG(expr_graphs), key.s, sg);
+	smart_str_free(&key);
+	return sg;
+}
+
+/* Expression::stats(): the counters of the graph compute() runs (Graph::stats()'s) */
+PHP_METHOD(Skein_Expression, stats)
+{
+	char *json = NULL;
+	ZEND_PARSE_PARAMETERS_NONE();
+	ps_expr *x = ps_expr_from(Z_OBJ_P(ZEND_THIS));
+	if (!x->e) { zend_throw_error(NULL, "This Expression was not built"); RETURN_THROWS(); }
+	sk_graph *sg = expr_compute_graph(x);
+	if (!sg) RETURN_THROWS();
+	sk_status st = sk_graph_stats(sg, &json);
+	sk_graph_release(sg);
+	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	php_json_decode_ex(return_value, json, strlen(json), PHP_JSON_OBJECT_AS_ARRAY, 64);
+	sk_free_string(json);
+}
+
 void ps_compute_expr(zend_object *self, HashTable *bindings, zend_object *into, zval *return_value)
 {
 	ps_expr *x = ps_expr_from(self);
 	const char *names[1] = { "result" };
 	zval val, unused;
-	sk_graph *sg;
+	sk_graph *sg = expr_compute_graph(x);
 
-	if (!x->g) {
-		sk_named_expr out = { "result", x->e };
-		if (sk_graph_create(ps_ctx(), &out, 1, NULL, 0, &x->g) != SK_OK) { ps_throw(); return; }
-	}
-	HashTable *ds = ps_context_default_spec();   /* (an expression has no backend of its own) */
-	if (ds) {
-		sg = ps_context_apply(x->g, ds);
-		zend_array_release(ds);
-		if (!sg) return;
-	} else { sg = x->g; sk_graph_retain(sg); }
+	if (!sg) return;
+	HashTable *ds = ps_context_default_spec();   /* (the default context's backend options: async_min_ns, as a Graph's withBackend() options) */
+	zval *dopts = ds ? zend_hash_str_find(ds, "options", sizeof("options") - 1) : NULL;
 	ZVAL_OBJ(&val, self);
 	ZVAL_UNDEF(&unused);
-	run_graph(sg, NULL, bindings, names, &val, 1, into ? &into : NULL, true, return_value ? return_value : &unused);
+	run_graph(sg, dopts && Z_TYPE_P(dopts) == IS_ARRAY ? Z_ARRVAL_P(dopts) : NULL, bindings, names, &val, 1, into ? &into : NULL, true, return_value ? return_value : &unused);
+	if (ds) zend_array_release(ds);
 	sk_graph_release(sg);
 	if (!return_value) zval_ptr_dtor(&unused);
 }

@@ -176,7 +176,7 @@ bool scan_view(const sk_expr *x, ScanView &v);
 /* the gradients of a scan's operands (share, per operand; need: which ones are wanted) given those of its results (gk) */
 bool scan_vjp(sk_context *ctx, sk_expr *x, const std::vector<sk_expr *> &gk, const std::vector<bool> &need, std::vector<sk_expr *> &share);
 /* ---- while_loop, cond, custom_vjp (control.cpp) ---- */
-inline bool is_ctl(int op) { return op == SKOP_WHILE_LOOP || op == SKOP_COND || op == SKOP_CUSTOM_VJP; }
+inline bool is_ctl(int op) { return op == SKOP_WHILE_LOOP || op == SKOP_COND || op == SKOP_CUSTOM_VJP || op == SKOP_CALLBACK; }
 bool ctl_retype(const sk_expr *like, sk_expr *const *ops, uint32_t n, std::vector<Type> &outs);
 /* the body of a control flow node (serial.cpp, the ONNX writer): params (n0 explicit: a while_loop's carries, the counter and the stacks included;
  * then nf hoisted values = the operands after the explicit ones), roots (as CtlDef has them) */

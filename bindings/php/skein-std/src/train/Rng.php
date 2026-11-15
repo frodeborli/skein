@@ -49,8 +49,8 @@ final class Rng
 
     private function base(int $blocks): Expression
     {
-        $this->seedParam ??= new Parameter('rng.seed', self::i64($this->seed), false);
-        $this->offsetParam ??= new Parameter('rng.offset', self::i64($this->offset), false);
+        $this->seedParam ??= new Parameter(self::i64($this->seed), 'rng.seed', false);
+        $this->offsetParam ??= new Parameter(self::i64($this->offset), 'rng.offset', false);
         $at = $this->blocksPerStep;
         $this->blocksPerStep += $blocks;
         $this->offsetParam->update = $this->offsetParam + \Skein\cast($this->blocksPerStep, DType::Int64);   /* (past every block taken: a training step's next) */

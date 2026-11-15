@@ -70,7 +70,7 @@ TypeError: update_slice(): the values are Int32 but the tensor is Float32; cast(
 ValueError: update_slice(): the values have 1 dimensions but the tensor has 2
 ValueError: update_slice(): 1 start positions for a tensor of 2 dimensions
 ValueError: Skein\update_slice(): Argument #3 ($start) positions must not be negative
-Skein\Expression
+Skein\UpdateSlice
 TypeError: neg() is not defined for Bool; cast() it to a number first (cast($x, DType::Int8))
 TypeError: exp() is not defined for Int32; cast() it to a floating point type first (cast($x, DType::Float32))
 TypeError: log() is not defined for Bool; cast() it to a floating point type first (cast($x, DType::Float32))
@@ -86,7 +86,7 @@ TypeError: Skein\cast(): Argument #2 ($dtype) must be of type Buffers\DType, str
 ArgumentCountError: Skein\cast() expects exactly 2 arguments, 1 given
 TypeError: where(): the condition must be bool, got Float32; compare it first, e.g. less(0, $c), or cast($c, DType::Bool)
 TypeError: bitwise_and() needs integer or bool operands, got Float32; cast() them to an integer type (cast($x, DType::Int64))
-Skein\Expression
+Skein\BitwiseLeftShift
 TypeError: floor_divide() is not defined for complex operands; use div() and the real or imaginary parts instead
 TypeError: maximum() is not defined for Complex64 operands: they have no order
 TypeError: less() is not defined for Complex64 operands: they have no order
@@ -95,24 +95,24 @@ TypeError: Cannot promote Float16 and BFloat16: two different low-precision type
 TypeError: Cannot promote Float8E4M3 and Float8E5M2: two different low-precision types need an explicit cast(); cast() one operand to the other's type, or both to Float32 (cast($x, DType::Float32))
 TypeError: Cannot promote Float16 and BFloat16: two different low-precision types need an explicit cast(); cast() one operand to the other's type, or both to Float32 (cast($x, DType::Float32))
 "Float32"
-Error: Skein\Expression cannot be instantiated: use the functions of the Skein namespace, new Skein\Input(), or a class that extends it (a layer)
-Error: Trying to clone an uncloneable object of class Skein\Expression
-Exception: Serialization of 'Skein\Expression' is not allowed
+Error: Cannot instantiate abstract class Skein\Expression
+Error: Trying to clone an uncloneable object of class Skein\Add
+Exception: Serialization of 'Skein\Add' is not allowed
 Error: Cannot create dynamic property Skein\Input::$undefined
-ValueError: Skein\Input::__construct(): Argument #1 ($name) must not be empty
+ValueError: Skein\Input::__construct(): Argument #1 ($name) must be a name (not empty, not starting with #) or null
 ValueError: Skein\Input::__construct(): Argument #3 ($shape) must contain non-negative ints, nulls and names (strings) of symbolic dimensions
 ValueError: Skein\Input::__construct(): Argument #3 ($shape) must contain non-negative ints, nulls and names (strings) of symbolic dimensions
 ValueError: Skein\Input::__construct(): Argument #3 ($shape) must have at most 8 dimensions
-ArgumentCountError: Skein\Input::__construct() expects at least 1 argument, 0 given
+Skein\Input
 Error: Input is already constructed
-Error: Property Skein\Expression::$op is read-only
-Error: Property Skein\Expression::$operands is read-only
-Error: Property Skein\Expression::$attributes is read-only
-Error: Property Skein\Expression::$dtype is read-only
-Error: Property Skein\Expression::$shape is read-only
-Error: Property Skein\Expression::$ndim is read-only
-Error: Property Skein\Expression::$name is read-only
-Error: Cannot unset hooked property Skein\Expression::$op
+Error: Property Skein\Add::$op is read-only
+Error: Property Skein\Add::$operands is read-only
+Error: Property Skein\Add::$attributes is read-only
+Error: Property Skein\Add::$dtype is read-only
+Error: Property Skein\Add::$shape is read-only
+Error: Property Skein\Add::$ndim is read-only
+Error: Property Skein\Add::$name is read-only
+Error: Cannot unset hooked property Skein\Add::$op
 Error: An Expression is immutable; use Skein\update_slice() to build a modified copy
 Error: An Expression is immutable; elements cannot be removed
 Error: An Expression is immutable; use Skein\update_slice() to build a modified copy

@@ -1,0 +1,611 @@
+/* This is a generated file, edit the .stub.php file instead.
+ * Stub hash: 0f48e884a0b4c78a7ee279686d374ff0aae46ade */
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Reshape___construct, 0, 0, 2)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_TYPE_INFO(0, shape, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_PermuteDims___construct, 0, 0, 2)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_TYPE_INFO(0, axes, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
+#define arginfo_class_Skein_BroadcastTo___construct arginfo_class_Skein_Reshape___construct
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Slice___construct, 0, 0, 2)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_TYPE_INFO(0, ranges, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Pad___construct, 0, 0, 2)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_TYPE_INFO(0, widths, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_MASK(0, value, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL, "0")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Flip___construct, 0, 0, 1)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_TYPE_MASK(0, axis, MAY_BE_ARRAY|MAY_BE_LONG|MAY_BE_NULL, "null")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_UpdateSlice___construct, 0, 0, 3)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, values, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_TYPE_INFO(0, start, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Neg___construct, 0, 0, 1)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+ZEND_END_ARG_INFO()
+
+#define arginfo_class_Skein_Exp___construct arginfo_class_Skein_Neg___construct
+
+#define arginfo_class_Skein_Log___construct arginfo_class_Skein_Neg___construct
+
+#define arginfo_class_Skein_Sqrt___construct arginfo_class_Skein_Neg___construct
+
+#define arginfo_class_Skein_Sin___construct arginfo_class_Skein_Neg___construct
+
+#define arginfo_class_Skein_Reciprocal___construct arginfo_class_Skein_Neg___construct
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Add___construct, 0, 0, 2)
+	ZEND_ARG_OBJ_TYPE_MASK(0, a, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, b, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+ZEND_END_ARG_INFO()
+
+#define arginfo_class_Skein_Sub___construct arginfo_class_Skein_Add___construct
+
+#define arginfo_class_Skein_Mul___construct arginfo_class_Skein_Add___construct
+
+#define arginfo_class_Skein_Div___construct arginfo_class_Skein_Add___construct
+
+#define arginfo_class_Skein_Pow___construct arginfo_class_Skein_Add___construct
+
+#define arginfo_class_Skein_Maximum___construct arginfo_class_Skein_Add___construct
+
+#define arginfo_class_Skein_Less___construct arginfo_class_Skein_Add___construct
+
+#define arginfo_class_Skein_Equal___construct arginfo_class_Skein_Add___construct
+
+#define arginfo_class_Skein_FloorDivide___construct arginfo_class_Skein_Add___construct
+
+#define arginfo_class_Skein_Remainder___construct arginfo_class_Skein_Add___construct
+
+#define arginfo_class_Skein_BitwiseAnd___construct arginfo_class_Skein_Add___construct
+
+#define arginfo_class_Skein_BitwiseOr___construct arginfo_class_Skein_Add___construct
+
+#define arginfo_class_Skein_BitwiseXor___construct arginfo_class_Skein_Add___construct
+
+#define arginfo_class_Skein_BitwiseLeftShift___construct arginfo_class_Skein_Add___construct
+
+#define arginfo_class_Skein_BitwiseRightShift___construct arginfo_class_Skein_Add___construct
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Where___construct, 0, 0, 3)
+	ZEND_ARG_OBJ_TYPE_MASK(0, cond, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, a, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, b, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Cast___construct, 0, 0, 2)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_INFO(0, dtype, Buffers\\DType, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Sum___construct, 0, 0, 1)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_TYPE_MASK(0, axis, MAY_BE_ARRAY|MAY_BE_LONG|MAY_BE_NULL, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, keepdims, _IS_BOOL, 0, "false")
+ZEND_END_ARG_INFO()
+
+#define arginfo_class_Skein_Max___construct arginfo_class_Skein_Sum___construct
+
+#define arginfo_class_Skein_Prod___construct arginfo_class_Skein_Sum___construct
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_MatMul___construct, 0, 0, 2)
+	ZEND_ARG_OBJ_TYPE_MASK(0, a, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, b, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, precision, Skein\\Precision, 1, "null")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Take___construct, 0, 0, 2)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, indices, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, axis, IS_LONG, 0, "0")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Full___construct, 0, 0, 2)
+	ZEND_ARG_TYPE_INFO(0, shape, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_MASK(0, value, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL, NULL)
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, dtype, Buffers\\DType, 1, "null")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Arange___construct, 0, 0, 1)
+	ZEND_ARG_OBJ_TYPE_MASK(0, start, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, stop, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_NULL, "null")
+	ZEND_ARG_OBJ_TYPE_MASK(0, step, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE, "1")
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, dtype, Buffers\\DType, 1, "null")
+ZEND_END_ARG_INFO()
+
+#define arginfo_class_Skein_Contiguous___construct arginfo_class_Skein_Neg___construct
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_ScatterAdd___construct, 0, 0, 3)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, indices, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, updates, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, axis, IS_LONG, 0, "0")
+ZEND_END_ARG_INFO()
+
+#define arginfo_class_Skein_ShapeOf___construct arginfo_class_Skein_Neg___construct
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Concat___construct, 0, 0, 1)
+	ZEND_ARG_TYPE_INFO(0, tensors, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, axis, IS_LONG, 0, "0")
+ZEND_END_ARG_INFO()
+
+#define arginfo_class_Skein_Cos___construct arginfo_class_Skein_Neg___construct
+
+#define arginfo_class_Skein_Tanh___construct arginfo_class_Skein_Neg___construct
+
+#define arginfo_class_Skein_Erf___construct arginfo_class_Skein_Neg___construct
+
+#define arginfo_class_Skein_Sigmoid___construct arginfo_class_Skein_Neg___construct
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_RmsNorm___construct, 0, 0, 1)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, weight, Buffers\\Tensor|Skein\\Expression, MAY_BE_NULL, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, eps, IS_DOUBLE, 0, "1.0E-6")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, offset, _IS_BOOL, 0, "false")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, castBeforeScale, _IS_BOOL, 0, "false")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_LayerNorm___construct, 0, 0, 1)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, weight, Buffers\\Tensor|Skein\\Expression, MAY_BE_NULL, "null")
+	ZEND_ARG_OBJ_TYPE_MASK(0, bias, Buffers\\Tensor|Skein\\Expression, MAY_BE_NULL, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, eps, IS_DOUBLE, 0, "1.0E-5")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Softmax___construct, 0, 0, 1)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, axis, IS_LONG, 0, "-1")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Silu___construct, 0, 0, 1)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Gelu___construct, 0, 0, 1)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, approximate, _IS_BOOL, 0, "false")
+ZEND_END_ARG_INFO()
+
+#define arginfo_class_Skein_Softplus___construct arginfo_class_Skein_Silu___construct
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Rope___construct, 0, 0, 3)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, positions, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_TYPE_INFO(0, theta, IS_DOUBLE, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, rotaryDim, IS_LONG, 0, "0")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, interleaved, _IS_BOOL, 0, "false")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, scaling, IS_ARRAY, 0, "array()")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_RopeTables___construct, 0, 0, 3)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, cos, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, sin, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, rotaryDim, IS_LONG, 0, "0")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, interleaved, _IS_BOOL, 0, "false")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Attention___construct, 0, 0, 3)
+	ZEND_ARG_OBJ_TYPE_MASK(0, q, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, k, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, v, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, masked, Buffers\\Tensor|Skein\\Expression, MAY_BE_NULL, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, scale, IS_DOUBLE, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, causal, _IS_BOOL, 0, "false")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_MatMulNbits___construct, 0, 0, 6)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, b, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, scales, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, zeros, Buffers\\Tensor|Skein\\Expression, MAY_BE_NULL|MAY_BE_STRING, NULL)
+	ZEND_ARG_TYPE_INFO(0, n, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO(0, k, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, blockSize, IS_LONG, 0, "32")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_CrossEntropy___construct, 0, 0, 2)
+	ZEND_ARG_OBJ_TYPE_MASK(0, input, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, target, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, reduction, Skein\\Reduction, 0, "Skein\\Reduction::Mean")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, ignoreIndex, IS_LONG, 1, "null")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Shard___construct, 0, 0, 2)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_TYPE_INFO(0, axes, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Philox___construct, 0, 0, 3)
+	ZEND_ARG_OBJ_TYPE_MASK(0, seed, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, offset, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_TYPE_INFO(0, shape, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_SetRows___construct, 0, 0, 3)
+	ZEND_ARG_OBJ_TYPE_MASK(0, pool, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, indices, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, rows, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Clamp___construct, 0, 0, 1)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_TYPE_MASK(0, min, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_NULL, "null")
+	ZEND_ARG_TYPE_MASK(0, max, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_NULL, "null")
+ZEND_END_ARG_INFO()
+
+ZEND_METHOD(Skein_Reshape, __construct);
+ZEND_METHOD(Skein_PermuteDims, __construct);
+ZEND_METHOD(Skein_BroadcastTo, __construct);
+ZEND_METHOD(Skein_Slice, __construct);
+ZEND_METHOD(Skein_Pad, __construct);
+ZEND_METHOD(Skein_Flip, __construct);
+ZEND_METHOD(Skein_UpdateSlice, __construct);
+ZEND_METHOD(Skein_Neg, __construct);
+ZEND_METHOD(Skein_Exp, __construct);
+ZEND_METHOD(Skein_Log, __construct);
+ZEND_METHOD(Skein_Sqrt, __construct);
+ZEND_METHOD(Skein_Sin, __construct);
+ZEND_METHOD(Skein_Reciprocal, __construct);
+ZEND_METHOD(Skein_Add, __construct);
+ZEND_METHOD(Skein_Sub, __construct);
+ZEND_METHOD(Skein_Mul, __construct);
+ZEND_METHOD(Skein_Div, __construct);
+ZEND_METHOD(Skein_Pow, __construct);
+ZEND_METHOD(Skein_Maximum, __construct);
+ZEND_METHOD(Skein_Less, __construct);
+ZEND_METHOD(Skein_Equal, __construct);
+ZEND_METHOD(Skein_FloorDivide, __construct);
+ZEND_METHOD(Skein_Remainder, __construct);
+ZEND_METHOD(Skein_BitwiseAnd, __construct);
+ZEND_METHOD(Skein_BitwiseOr, __construct);
+ZEND_METHOD(Skein_BitwiseXor, __construct);
+ZEND_METHOD(Skein_BitwiseLeftShift, __construct);
+ZEND_METHOD(Skein_BitwiseRightShift, __construct);
+ZEND_METHOD(Skein_Where, __construct);
+ZEND_METHOD(Skein_Cast, __construct);
+ZEND_METHOD(Skein_Sum, __construct);
+ZEND_METHOD(Skein_Max, __construct);
+ZEND_METHOD(Skein_Prod, __construct);
+ZEND_METHOD(Skein_MatMul, __construct);
+ZEND_METHOD(Skein_Take, __construct);
+ZEND_METHOD(Skein_Full, __construct);
+ZEND_METHOD(Skein_Arange, __construct);
+ZEND_METHOD(Skein_Contiguous, __construct);
+ZEND_METHOD(Skein_ScatterAdd, __construct);
+ZEND_METHOD(Skein_ShapeOf, __construct);
+ZEND_METHOD(Skein_Concat, __construct);
+ZEND_METHOD(Skein_Cos, __construct);
+ZEND_METHOD(Skein_Tanh, __construct);
+ZEND_METHOD(Skein_Erf, __construct);
+ZEND_METHOD(Skein_Sigmoid, __construct);
+ZEND_METHOD(Skein_RmsNorm, __construct);
+ZEND_METHOD(Skein_LayerNorm, __construct);
+ZEND_METHOD(Skein_Softmax, __construct);
+ZEND_METHOD(Skein_Silu, __construct);
+ZEND_METHOD(Skein_Gelu, __construct);
+ZEND_METHOD(Skein_Softplus, __construct);
+ZEND_METHOD(Skein_Rope, __construct);
+ZEND_METHOD(Skein_RopeTables, __construct);
+ZEND_METHOD(Skein_Attention, __construct);
+ZEND_METHOD(Skein_MatMulNbits, __construct);
+ZEND_METHOD(Skein_CrossEntropy, __construct);
+ZEND_METHOD(Skein_Shard, __construct);
+ZEND_METHOD(Skein_Philox, __construct);
+ZEND_METHOD(Skein_SetRows, __construct);
+ZEND_METHOD(Skein_Clamp, __construct);
+
+static const zend_function_entry class_Skein_Reshape_methods[] = {
+	ZEND_ME(Skein_Reshape, __construct, arginfo_class_Skein_Reshape___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_PermuteDims_methods[] = {
+	ZEND_ME(Skein_PermuteDims, __construct, arginfo_class_Skein_PermuteDims___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_BroadcastTo_methods[] = {
+	ZEND_ME(Skein_BroadcastTo, __construct, arginfo_class_Skein_BroadcastTo___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Slice_methods[] = {
+	ZEND_ME(Skein_Slice, __construct, arginfo_class_Skein_Slice___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Pad_methods[] = {
+	ZEND_ME(Skein_Pad, __construct, arginfo_class_Skein_Pad___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Flip_methods[] = {
+	ZEND_ME(Skein_Flip, __construct, arginfo_class_Skein_Flip___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_UpdateSlice_methods[] = {
+	ZEND_ME(Skein_UpdateSlice, __construct, arginfo_class_Skein_UpdateSlice___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Neg_methods[] = {
+	ZEND_ME(Skein_Neg, __construct, arginfo_class_Skein_Neg___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Exp_methods[] = {
+	ZEND_ME(Skein_Exp, __construct, arginfo_class_Skein_Exp___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Log_methods[] = {
+	ZEND_ME(Skein_Log, __construct, arginfo_class_Skein_Log___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Sqrt_methods[] = {
+	ZEND_ME(Skein_Sqrt, __construct, arginfo_class_Skein_Sqrt___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Sin_methods[] = {
+	ZEND_ME(Skein_Sin, __construct, arginfo_class_Skein_Sin___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Reciprocal_methods[] = {
+	ZEND_ME(Skein_Reciprocal, __construct, arginfo_class_Skein_Reciprocal___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Add_methods[] = {
+	ZEND_ME(Skein_Add, __construct, arginfo_class_Skein_Add___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Sub_methods[] = {
+	ZEND_ME(Skein_Sub, __construct, arginfo_class_Skein_Sub___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Mul_methods[] = {
+	ZEND_ME(Skein_Mul, __construct, arginfo_class_Skein_Mul___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Div_methods[] = {
+	ZEND_ME(Skein_Div, __construct, arginfo_class_Skein_Div___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Pow_methods[] = {
+	ZEND_ME(Skein_Pow, __construct, arginfo_class_Skein_Pow___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Maximum_methods[] = {
+	ZEND_ME(Skein_Maximum, __construct, arginfo_class_Skein_Maximum___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Less_methods[] = {
+	ZEND_ME(Skein_Less, __construct, arginfo_class_Skein_Less___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Equal_methods[] = {
+	ZEND_ME(Skein_Equal, __construct, arginfo_class_Skein_Equal___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_FloorDivide_methods[] = {
+	ZEND_ME(Skein_FloorDivide, __construct, arginfo_class_Skein_FloorDivide___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Remainder_methods[] = {
+	ZEND_ME(Skein_Remainder, __construct, arginfo_class_Skein_Remainder___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_BitwiseAnd_methods[] = {
+	ZEND_ME(Skein_BitwiseAnd, __construct, arginfo_class_Skein_BitwiseAnd___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_BitwiseOr_methods[] = {
+	ZEND_ME(Skein_BitwiseOr, __construct, arginfo_class_Skein_BitwiseOr___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_BitwiseXor_methods[] = {
+	ZEND_ME(Skein_BitwiseXor, __construct, arginfo_class_Skein_BitwiseXor___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_BitwiseLeftShift_methods[] = {
+	ZEND_ME(Skein_BitwiseLeftShift, __construct, arginfo_class_Skein_BitwiseLeftShift___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_BitwiseRightShift_methods[] = {
+	ZEND_ME(Skein_BitwiseRightShift, __construct, arginfo_class_Skein_BitwiseRightShift___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Where_methods[] = {
+	ZEND_ME(Skein_Where, __construct, arginfo_class_Skein_Where___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Cast_methods[] = {
+	ZEND_ME(Skein_Cast, __construct, arginfo_class_Skein_Cast___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Sum_methods[] = {
+	ZEND_ME(Skein_Sum, __construct, arginfo_class_Skein_Sum___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Max_methods[] = {
+	ZEND_ME(Skein_Max, __construct, arginfo_class_Skein_Max___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Prod_methods[] = {
+	ZEND_ME(Skein_Prod, __construct, arginfo_class_Skein_Prod___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_MatMul_methods[] = {
+	ZEND_ME(Skein_MatMul, __construct, arginfo_class_Skein_MatMul___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Take_methods[] = {
+	ZEND_ME(Skein_Take, __construct, arginfo_class_Skein_Take___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Full_methods[] = {
+	ZEND_ME(Skein_Full, __construct, arginfo_class_Skein_Full___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Arange_methods[] = {
+	ZEND_ME(Skein_Arange, __construct, arginfo_class_Skein_Arange___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Contiguous_methods[] = {
+	ZEND_ME(Skein_Contiguous, __construct, arginfo_class_Skein_Contiguous___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_ScatterAdd_methods[] = {
+	ZEND_ME(Skein_ScatterAdd, __construct, arginfo_class_Skein_ScatterAdd___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_ShapeOf_methods[] = {
+	ZEND_ME(Skein_ShapeOf, __construct, arginfo_class_Skein_ShapeOf___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Concat_methods[] = {
+	ZEND_ME(Skein_Concat, __construct, arginfo_class_Skein_Concat___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Cos_methods[] = {
+	ZEND_ME(Skein_Cos, __construct, arginfo_class_Skein_Cos___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Tanh_methods[] = {
+	ZEND_ME(Skein_Tanh, __construct, arginfo_class_Skein_Tanh___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Erf_methods[] = {
+	ZEND_ME(Skein_Erf, __construct, arginfo_class_Skein_Erf___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Sigmoid_methods[] = {
+	ZEND_ME(Skein_Sigmoid, __construct, arginfo_class_Skein_Sigmoid___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_RmsNorm_methods[] = {
+	ZEND_ME(Skein_RmsNorm, __construct, arginfo_class_Skein_RmsNorm___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_LayerNorm_methods[] = {
+	ZEND_ME(Skein_LayerNorm, __construct, arginfo_class_Skein_LayerNorm___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Softmax_methods[] = {
+	ZEND_ME(Skein_Softmax, __construct, arginfo_class_Skein_Softmax___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Silu_methods[] = {
+	ZEND_ME(Skein_Silu, __construct, arginfo_class_Skein_Silu___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Gelu_methods[] = {
+	ZEND_ME(Skein_Gelu, __construct, arginfo_class_Skein_Gelu___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Softplus_methods[] = {
+	ZEND_ME(Skein_Softplus, __construct, arginfo_class_Skein_Softplus___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Rope_methods[] = {
+	ZEND_ME(Skein_Rope, __construct, arginfo_class_Skein_Rope___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_RopeTables_methods[] = {
+	ZEND_ME(Skein_RopeTables, __construct, arginfo_class_Skein_RopeTables___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Attention_methods[] = {
+	ZEND_ME(Skein_Attention, __construct, arginfo_class_Skein_Attention___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_MatMulNbits_methods[] = {
+	ZEND_ME(Skein_MatMulNbits, __construct, arginfo_class_Skein_MatMulNbits___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_CrossEntropy_methods[] = {
+	ZEND_ME(Skein_CrossEntropy, __construct, arginfo_class_Skein_CrossEntropy___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Shard_methods[] = {
+	ZEND_ME(Skein_Shard, __construct, arginfo_class_Skein_Shard___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Philox_methods[] = {
+	ZEND_ME(Skein_Philox, __construct, arginfo_class_Skein_Philox___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_SetRows_methods[] = {
+	ZEND_ME(Skein_SetRows, __construct, arginfo_class_Skein_SetRows___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Clamp_methods[] = {
+	ZEND_ME(Skein_Clamp, __construct, arginfo_class_Skein_Clamp___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};

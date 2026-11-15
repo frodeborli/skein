@@ -370,7 +370,7 @@ SK_API sk_status sk_expr_set_label(sk_expr *e, const char *label);
 SK_API const char *sk_expr_label(const sk_expr *e);   /* NULL: none */
 
 /* ---- host callbacks: run binding code on real data inside a graph ----
- * fn runs on the binding's thread only, when the binding pumps the job (sk_job_poll). Inputs are read-only tensors
+ * fn runs on the thread that runs the graph (sk_run, sk_run_sync: the binding's), between the parts of the graph. Inputs are read-only host tensors
  * (borrowed for the call); the callback returns its outputs as DLPack tensors (handed over). Never sent to a node. */
 typedef sk_status (*sk_callback_fn)(void *user_data, const DLManagedTensorVersioned *const *inputs, size_t ninputs,
                                     DLManagedTensorVersioned **outputs, size_t noutputs);
@@ -384,7 +384,7 @@ typedef struct sk_callback_def {
 	const sk_dim *const *output_dims;
 } sk_callback_def;
 SK_API sk_status sk_callback(sk_context *ctx, const sk_callback_def *def, const sk_value *operands, size_t n,
-                             sk_expr **out, size_t nout);   /* not implemented in 0.1 */
+                             sk_expr **out, size_t nout);   /* its results: RESULT expressions (out[0 .. noutputs)); the graph runs in parts around it (control.cpp); gradients stop at it */
 
 /* ===================================================================================================================
  * Operation registry (the schema that bindings are generated from; also queryable at run time)

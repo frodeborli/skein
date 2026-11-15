@@ -8,7 +8,7 @@ print_r($q);
 var_dump(Skein\cast($q, Buffers\DType::Float32));
 ?>
 --EXPECTF--
-Skein\Expression Object
+Skein\Operation Object
 (
     [op] => tensor
     [dtype] => q4_1
@@ -19,7 +19,7 @@ Skein\Expression Object
         )
 
 )
-object(Skein\Expression)#%d (4) {
+object(Skein\Cast)#%d (4) {
   ["op"]=>
   string(4) "cast"
   ["dtype"]=>

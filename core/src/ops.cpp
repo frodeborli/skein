@@ -58,6 +58,8 @@ const NOp &nop(int op)
 		{ "while_loop", 0, 1u << 20, 0, { { "ncarry", SK_ATTR_INT, 0, true }, { "max_trips", SK_ATTR_INT, -1, false }, { "counter", SK_ATTR_INT, -1, false } } },   /* (made by sk_while_loop) */
 		{ "cond", 1, 1u << 20, 0, { { "nout", SK_ATTR_INT, 0, true } } },   /* (made by sk_cond) */
 		{ "custom_vjp", 0, 1u << 20, 0, { { "nout", SK_ATTR_INT, 0, true } } },   /* (made by sk_custom_vjp) */
+		{ "clamp", 1, 1, 1, { { "min", SK_ATTR_FLOAT, -INFINITY, false }, { "max", SK_ATTR_FLOAT, INFINITY, false } } },
+		{ "callback", 0, 1u << 20, 0, { { "nout", SK_ATTR_INT, 0, true } } },   /* (made by sk_callback) */
 	};
 	return t[op - SKOP_FIRST_NAMED];
 }
@@ -166,6 +168,11 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		return false;
 	}
 	switch (op) {
+	case SKOP_CLAMP:
+		if (x->t.dtype >= 0 && x->t.dtype == SK_BOOL) { fail(SK_E_TYPE, "clamp(): x must be numbers, not Bool"); return false; }
+		if (attr_f(at, "min") > attr_f(at, "max")) { fail(SK_E_VALUE, "clamp(): min %g is above max %g", attr_f(at, "min"), attr_f(at, "max")); return false; }
+		outs.push_back(x->t);
+		return true;
 	case SKOP_RMS_NORM: case SKOP_LAYER_NORM: case SKOP_SOFTMAX: case SKOP_SILU: case SKOP_GELU: case SKOP_SOFTPLUS:
 		if (!is_floatish(x->t.dtype)) { fail(SK_E_TYPE, "%s(): x must be of a floating point dtype, not %s", d.name, dtname(x->t.dtype)); return false; }
 		if ((op == SKOP_RMS_NORM || op == SKOP_LAYER_NORM) && x->t.ndim == 0) { fail(SK_E_SHAPE, "%s(): x needs an axis to normalise (it is 0-d)", d.name); return false; }
@@ -503,6 +510,18 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 	}
 	case SKOP_SOFTMAX: return { softmax(b, o[0], attr_i(at, "axis")) };
 	case SKOP_SILU: return { b.mul(o[0], b.sigmoid(o[0])) };
+	case SKOP_CLAMP: {   /* NaN stays (both comparisons false); an integer x: the limits rounded inwards, in its dtype */
+		Ref y = o[0];
+		int dt = dtype(y);
+		double lo = attr_f(at, "min"), hi = attr_f(at, "max");
+		auto lim = [&](double v, bool up) -> Ref {
+			if (dt >= 0 && is_int(dt)) return b.full({}, (int64_t)(up ? std::ceil(v) : std::floor(v)), dt);
+			return b.full({}, v, dt >= 0 ? dt : SK_FLOAT32);
+		};
+		if (std::isfinite(lo)) { Ref l = lim(lo, true); y = b.where(b.less(y, l), l, y); }
+		if (std::isfinite(hi)) { Ref h = lim(hi, false); y = b.where(b.less(h, y), h, y); }
+		return { y.p == o[0].p ? b.add(y, dt >= 0 && is_int(dt) ? Opd((int64_t)0) : Opd(0.0)) : y };
+	}
 	case SKOP_GELU: {
 		const Ref &x = o[0];
 		if (attr_i(at, "approximate"))

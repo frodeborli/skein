@@ -175,6 +175,7 @@ struct Writer {
 			const sk_expr *x = st.back().first;
 			int &phase = st.back().second;
 			if (idx.count(x)) { st.pop_back(); continue; }
+			if (x->op == SKOP_CALLBACK) bld::raise(SK_E_UNSUPPORTED, "save(): the graph has a callback (the program's own code): it cannot be saved");
 			if (phase == 0) {
 				phase = 1;
 				std::vector<const sk_expr *> deps;

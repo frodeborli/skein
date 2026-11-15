@@ -28,7 +28,7 @@ function embedding(Tensor|Expression $ids, Tensor|Expression $table): Expression
 
 /**
  * Dropout (training): each element kept with probability 1 - p, scaled by 1 / (1 - p); the mask from $rng (Philox: the same mask on every backend for
- * the same seed and offset). Not training, or p = 0: x. $training: a bool, or a Bool Expression (training(): the layers'), both computed then and
+ * the same seed and offset). Not training, or p = 0: x. $training: a bool, or a Bool Expression (the layers' shared Input 'training'), both computed then and
  * one chosen.
  */
 function dropout(Tensor|Expression $x, float $p, Rng $rng, bool|Expression $training = true): Tensor|Expression
@@ -39,48 +39,51 @@ function dropout(Tensor|Expression $x, float $p, Rng $rng, bool|Expression $trai
 }
 
 /**
- * Training or not, for the layers that differ (Dropout, BatchNorm2d): a Bool 0-d Parameter that is not trained, false (a Trainer computes its steps
- * with it true; compute(['training' => true]) does too). One for the process: every layer reads the same.
- */
-function training(): Parameter
-{
-    static $t = new Parameter('training', \Buffers\Buffer::fromString("\0")->view(DType::Bool, []), false);
-    return $t;
-}
-
-/**
- * The Parameters of what $of computes (an Expression, a Graph, or a list of Expressions), by their names, found by walking it: its operands, and the
- * public properties of the classes that extend Expression (a layer's Parameters that only update themselves, batch norm's num_batches_tracked;
- * the layers a model class holds). The names are unique: a second Parameter of a name is "<name>#2" (save() and load_state_dict() refuse those:
- * name the layers apart, new Linear(8, 16, name: 'fc1')). Not training(): it is the process's. $trainable: only those (true) or only the others
- * (false); null: all.
+ * The Parameters of what $of computes (an Expression, a Graph, or a list of Expressions), by name, as PyTorch's state_dict names them: by the
+ * property path that holds them, found by walking the public properties (and arrays of them) of the classes that extend Expression ($this->conv1
+ * holds a Conv2d: conv1.weight; $this->blocks[0]->fc: blocks.0.fc.weight), in the order they are declared; a Parameter made with a name keeps
+ * it (name: overrides the path). Then the Parameters only the recipe reads (its operands, a scan's body): their own names, else "parameter.<n>".
+ * Two Parameters of one name are an error that names them. $trainable: only those (true) or only the others (false); null: all.
  *
  * @return array<string, Parameter>
  */
 function parameters(Expression|Graph|array $of, ?bool $trainable = null): array
 {
     $outs = $of instanceof Graph ? array_values(array_filter($of->outputs, fn($e) => $e instanceof Expression)) : ($of instanceof Expression ? [$of] : array_values($of));
-    static $props = [];   // per class: its public properties that a class extending Expression declares
-    $all = $seen = [];
+    static $props = [];   // per class: its public properties declared in userland (a layer's, a model's)
+    $named = new \SplObjectStorage();   // Parameter => its name
+    $seen = new \SplObjectStorage();
+    $walk = function (mixed $v, string $path) use (&$walk, &$props, $named, $seen) {
+        if (is_array($v)) { foreach ($v as $k => $x) $walk($x, $path === '' ? (string)$k : "$path.$k"); return; }
+        if ($v instanceof Parameter) { if (!$named->offsetExists($v)) $named[$v] = $v->name ?? $path; return; }
+        if (!$v instanceof Expression || $seen->offsetExists($v)) return;
+        $seen[$v] = true;
+        $props[$v::class] ??= (new \ReflectionClass($v))->isUserDefined() ? array_map(fn(\ReflectionProperty $p) => $p->getName(), array_filter((new \ReflectionClass($v))
+            ->getProperties(\ReflectionProperty::IS_PUBLIC), fn(\ReflectionProperty $p) => $p->getDeclaringClass()->isUserDefined() && !$p->isStatic())) : [];
+        foreach ($props[$v::class] as $k) if (isset($v->$k)) $walk($v->$k, $path === '' ? $k : "$path.$k");
+    };
+    foreach ($outs as $o) $walk($o, '');
+    /* the rest: what the recipe reads (operands; a Parameter's update; a scan's body through the Graph) */
     $stack = array_reverse($outs);
+    $visited = new \SplObjectStorage();
+    $rest = [];
     while ($stack) {
         $e = array_pop($stack);
-        if (isset($seen[spl_object_id($e)])) continue;
-        $seen[spl_object_id($e)] = $e;
-        if ($e instanceof Parameter) { $all[spl_object_id($e)] = $e; if ($e->update !== null) $stack[] = $e->update; continue; }
-        $next = [];   // (a class's own properties first: a model's layers in the order it declares them, as PyTorch lists its modules)
-        $props[$e::class] ??= (new \ReflectionClass($e))->isUserDefined() ? array_map(fn(\ReflectionProperty $p) => $p->getName(), array_filter((new \ReflectionClass($e))
-            ->getProperties(\ReflectionProperty::IS_PUBLIC), fn(\ReflectionProperty $p) => $p->getDeclaringClass()->isUserDefined() && !$p->isStatic())) : [];
-        foreach ($props[$e::class] as $k) if (isset($e->$k)) foreach (is_array($e->$k) ? $e->$k : [$e->$k] as $v) if ($v instanceof Expression) $next[] = $v;
-        foreach (array_reverse([...$next, ...$e->operands]) as $o) if ($o instanceof Expression) $stack[] = $o;
+        if ($visited->offsetExists($e)) continue;
+        $visited[$e] = true;
+        if ($e instanceof Parameter) { if (!$named->offsetExists($e)) $rest[] = $e; if ($e->update !== null) $stack[] = $e->update; continue; }
+        foreach (array_reverse($e->operands) as $o) if ($o instanceof Expression) $stack[] = $o;
     }
-    foreach (($of instanceof Graph ? $of : new Graph($outs))->parameters as $p) $all[spl_object_id($p)] ??= $p;   /* (those inside a scan's body) */
-    unset($all[spl_object_id(training())]);   /* (the process's, not a model's) */
+    foreach (($of instanceof Graph ? $of : new Graph($outs))->parameters as $p) if (!$named->offsetExists($p) && !in_array($p, $rest, true)) $rest[] = $p;
+    $k = 0;
+    foreach ($rest as $p) $named[$p] = $p->name ?? 'parameter.' . $k++;
     $r = [];
-    foreach ($all as $p) {
-        for ($k = 2, $u = $p->name; isset($r[$u]); $k++) $u = "{$p->name}#$k";
-        $r[$u] = $p;
+    foreach ($named as $p) {
+        $n = $named[$p];
+        if (isset($r[$n])) throw new \ValueError("parameters(): two Parameters are named '$n': name them apart (hold the layers in properties of their own, or give them names: new Linear(8, 16, name: 'fc1'))");
+        $r[$n] = $p;
     }
+    /* a model's Parameters that the recipe does not read (a layer held but not used): theirs too, as PyTorch lists every module's */
     return $trainable === null ? $r : array_filter($r, fn(Parameter $p) => $p->trainable === $trainable);
 }
 
@@ -110,15 +113,13 @@ function load_into(array $params, array|string $values, bool $strict = true): vo
         $values = [];
         foreach ($w->names() as $n) $values[$n] = $w->get($n);
     }
-    foreach ($params as $n => $_) if (str_contains($n, '#') && ($strict || isset($values[preg_replace('/#\d+$/', '', $n)])))
-        throw new \ValueError("load(): two Parameters are named '" . preg_replace('/#\d+$/', '', $n) . "': name the layers apart (new Linear(8, 16, name: 'fc1'))");
     if ($strict && ($missing = array_diff_key($params, $values))) throw new \ValueError('load(): no value for ' . implode(', ', array_keys($missing)));
     if ($strict && ($extra = array_diff_key($values, $params))) throw new \ValueError('load(): no place for ' . implode(', ', array_keys($extra)));
     foreach (array_intersect_key($values, $params) as $n => $t) {
         $p = $params[$n];
         $want = $p->value->shape->toArray();
         if ($t->shape->toArray() !== $want) throw new \ValueError("load(): '$n' is [" . implode(', ', $t->shape->toArray()) . '], the Parameter [' . implode(', ', $want) . ']');
-        $p->value = \Buffers\Buffer::fromString(cast(\Skein\contiguous($t), $p->value->dtype)->compute()->buffer->toString())->view($p->value->dtype, $want);
+        $p->assign(\Buffers\Buffer::fromString(cast(\Skein\contiguous($t), $p->value->dtype)->compute()->buffer->toString())->view($p->value->dtype, $want));
     }
 }
 
@@ -181,12 +182,12 @@ function avg_pool2d(Tensor|Expression $x, array|int $kernel, array|int|null $str
  * (over every axis but C; the variance divided by the count), and the running statistics moved toward the batch's: (1 - momentum) running +
  * momentum batch (the variance divided by the count less one, as torch keeps it). Not training: x normalised with the running statistics.
  * Then times $weight, plus $bias ([C] each, optional). Returns [y, running mean, running variance] (not training: those given). $training: a bool,
- * or a Bool Expression (training(): the layers'), both computed then and one chosen.
+ * or a Bool Expression (the layers' shared Input 'training'), both computed then and one chosen.
  */
 function batch_norm(Tensor|Expression $x, Tensor|Expression $mean, Tensor|Expression $var, Tensor|Expression|null $weight, Tensor|Expression|null $bias,
     bool|Expression $training, float $momentum = 0.1, float $eps = 1e-5): array
 {
-    if ($training instanceof Expression) {   /* (both, one chosen: training() of the layers) */
+    if ($training instanceof Expression) {   /* (both, one chosen: the layers' Input 'training') */
         [$y, $m, $v] = batch_norm($x, $mean, $var, $weight, $bias, true, $momentum, $eps);
         [$y0] = batch_norm($x, $mean, $var, $weight, $bias, false, $momentum, $eps);
         return [\Skein\where($training, $y, $y0), \Skein\where($training, $m, $mean), \Skein\where($training, $v, $var)];
@@ -219,7 +220,7 @@ function group_norm(Tensor|Expression $x, int $groups, Tensor|Expression|null $w
     $shape = $x->shape->toArray();
     [$n, $c] = $shape;
     if ($c % $groups) throw new \ValueError("group_norm(): $c channels do not divide into $groups groups");
-    $g = reshape($x, [$n, $groups, intdiv((int)array_product($shape), $n * $groups)]);
+    $g = reshape($x, [$n, $groups, intdiv((int)array_product(array_slice($shape, 1)), $groups)]);   /* ($n may be symbolic: a batch) */
     $y = reshape(($g - \Skein\mean($g, 2, true)) * \Skein\rsqrt(\Skein\variance($g, 2, true) + $eps), $shape);
     $at = array_fill(0, count($shape), 1);
     $at[1] = $c;
@@ -307,7 +308,7 @@ function mlp(Tensor|Expression $x, array $p, string $activation = 'gelu'): Expre
 /**
  * A pre-norm transformer block (GPT-2's): x + proj(attention(ln1(x))), then + mlp(ln2(...)); x [B, T, D], $heads heads, causal. $p: ln1.weight, ln1.bias,
  * attn.weight [3D, D], attn.bias, proj.weight, proj.bias, ln2.weight, ln2.bias, fc1.*, fc2.* (mlp()). Dropout ($rng, $dropout) after the attention
- * and the MLP when training ($training: a bool, or training()). $masked: which keys each position may NOT look at (Bool [T, T] or [B, 1, T, T], true: masked, PyTorch's boolean attn_mask; an encoder's padding), as attention()'s.
+ * and the MLP when training ($training: a bool, or a Bool Expression: the layers' Input 'training'). $masked: which keys each position may NOT look at (Bool [T, T] or [B, 1, T, T], true: masked, PyTorch's boolean attn_mask; an encoder's padding), as attention()'s.
  */
 function transformer_block(Tensor|Expression $x, array $p, int $heads, bool $causal = true, ?Rng $rng = null, float $dropout = 0.0, string $activation = 'gelu_tanh',
     Tensor|Expression|null $masked = null, bool|Expression $training = true): Expression

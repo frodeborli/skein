@@ -32,7 +32,7 @@ $sh = mul($x, $x);
 $r = add($sh, $sh)->withInputs(['x' => $tw]);
 echo $r->operands[0] === $r->operands[1] ? 'shared node stays shared' : 'duplicated', ' ', C($r), "\n";
 // the substitute is checked by the same rules: errors surface on the line
-echo E(fn() => $e->withInputs(['w' => T(DType::Float32, [3])])), "\n", E(fn() => $e->withInputs(['nope' => 1])), "\n", E(fn() => $e->withInputs(['x' => 'a'])), "\n", E(fn() => $e->withInputs(['x' => T(DType::Float16, [2]), 'w' => T(DType::BFloat16, [2])])), "\n";
+echo E(fn() => $e->withInputs(['w' => T(DType::Float32, [3])])), "\n", E(fn() => $e->withInputs(['nope' => 1])), "\n", E(fn() => 'renamed: ' . implode(',', array_keys((new Skein\Graph(['y' => $e->withInputs(['x' => 'a'])]))->inputs))), "\n", E(fn() => $e->withInputs(['x' => T(DType::Float16, [2]), 'w' => T(DType::BFloat16, [2])])), "\n";
 // a bare input
 echo get_debug_type($x->withInputs(['x' => $tx])), ' ', $x->withInputs(['x' => $tx])->op->name, ' ', C($x->withInputs(['x' => $tx])), ' ', C($x->withInputs(['x' => 4])), ' ', E(fn() => $x->withInputs(['w' => 1])), "\n";
 // a new input takes the place of an old one
@@ -68,9 +68,9 @@ same object when nothing changed
 shared node stays shared Float32[200.0,800.0]
 ValueError: Shapes [2] and [3] cannot be broadcast together
 ValueError: Unknown input 'nope'
-TypeError: An input can be replaced by a Tensor, an Expression, an int, a float or a bool, string given
+"renamed: a,w"
 TypeError: Cannot promote Float16 and BFloat16: two different low-precision types need an explicit cast(); cast() one operand to the other's type, or both to Float32 (cast($x, DType::Float32))
-Skein\Expression Contiguous Float32[1.0,2.0] Int644 ValueError: Unknown input 'w'
+Skein\Contiguous Contiguous Float32[1.0,2.0] Int644 ValueError: Unknown input 'w'
 Float32[2.0,5.0]
 NULL Float32 Int8 Float64
 x,w x ["Float32[11.0,41.0]","Float32[9.0,18.0]"] ["Float32[11.0,41.0]","Float32[9.0,18.0]"]

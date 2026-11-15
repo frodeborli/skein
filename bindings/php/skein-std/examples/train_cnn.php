@@ -1,9 +1,10 @@
 <?php
 /**
  * A small convolutional network that tells images of horizontal stripes from images of vertical stripes, built from layers: each layer is an
- * Expression built with its own Parameters, on the one before (docs/glossary.md). The network is itself an Expression, a class that keeps its
- * layers; each layer's name: names its Parameters as PyTorch's state_dict does (conv1.weight, bn1.running_mean, ...). Batch normalisation and dropout behave
- * differently in training: the Trainer's steps compute with Skein\nn\training() true, compute() afterwards with it false.
+ * Expression built with its own Parameters, on the one before (docs/design/expressions.md). The network is itself an Expression, a class that
+ * keeps its layers in properties; the properties name its Parameters as PyTorch's state_dict does (conv1.weight, bn1.running_mean, ...). Batch
+ * normalisation and dropout behave differently in training: they read the Input 'training', which the Trainer's steps fill with true and
+ * compute() afterwards with false.
  * examples/train_cnn_explained.php is the same network written with Parameters and functions: what the layers do underneath.
  *
  *   php -d extension=buffers.so -d extension=skein.so examples/train_cnn.php
@@ -34,18 +35,18 @@ $batch = [
 // the network: an Expression built on its input, of layers named as PyTorch would name them
 final class Net extends Expression
 {
-    public Conv2d $conv1, $conv2;
-    public BatchNorm2d $bn1;
-    public Linear $fc;
+    public readonly Conv2d $conv1, $conv2;
+    public readonly BatchNorm2d $bn1;
+    public readonly Linear $fc;
 
     public function __construct(Expression $images)
     {
-        $this->conv1 = new Conv2d(1, 8, 3, $images, padding: 1, name: 'conv1');   // [N, 8, 8, 8]
-        $this->bn1 = new BatchNorm2d(8, $this->conv1, name: 'bn1');
-        $h = new MaxPool2d(2, relu($this->bn1));                                  // [N, 8, 4, 4]
-        $this->conv2 = new Conv2d(8, 16, 3, $h, padding: 1, name: 'conv2');       // [N, 16, 4, 4]
-        $h = new Flatten(new AvgPool2d(4, relu($this->conv2)));                   // [N, 16]
-        $this->fc = new Linear(16, 2, new Dropout(0.2, $h), name: 'fc');          // [N, 2]
+        $this->conv1 = new Conv2d(1, 8, 3, $images, padding: 1);       // [N, 8, 8, 8]
+        $this->bn1 = new BatchNorm2d(8, $this->conv1);
+        $h = new MaxPool2d(2, relu($this->bn1));                        // [N, 8, 4, 4]
+        $this->conv2 = new Conv2d(8, 16, 3, $h, padding: 1);            // [N, 16, 4, 4]
+        $h = new Flatten(new AvgPool2d(4, relu($this->conv2)));         // [N, 16]
+        $this->fc = new Linear(16, 2, new Dropout(0.2, $h));            // [N, 2]
         parent::__construct($this->fc);
     }
 }
@@ -59,7 +60,7 @@ for ($step = 1; $step <= 60; $step++) {
 }
 
 // not training: batch norm with its running statistics, no dropout
-$scores = $net->compute(['images' => $batch['images']])->toArray();
+$scores = $net->compute(['images' => $batch['images'], 'training' => false])->toArray();
 $right = 0;
 foreach ($labels as $i => $label) $right += (int)(($scores[$i][1] > $scores[$i][0]) === ($label === 1));
 printf("accuracy: %d of 64\n", $right);

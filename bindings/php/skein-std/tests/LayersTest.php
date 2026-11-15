@@ -4,12 +4,12 @@ use Skein\{Expression, Input, Parameter, Graph};
 use Skein\nn\{Dropout, Conv2d, BatchNorm2d, ReLU, GELU, MaxPool2d, AvgPool2d, Flatten, Linear, Embedding, LSTM, GRU, LayerNorm, MultiheadAttention, GroupNorm};
 use Skein\train\{AdamW, Rng, SGD, Trainer};
 use function Skein\{permute_dims, cross_entropy, relu};
-use function Skein\nn\{mse_loss, training, parameters, state_dict, load_state_dict};
+use function Skein\nn\{mse_loss, parameters, state_dict, load_state_dict};
 
 /*
- * Layers (Expressions built with their own Parameters, docs/glossary.md): PyTorch's state_dict names (name:), so its checkpoints load
- * (tests/tools/modules_torch.py wrote two), training() for dropout and batch norm, the Parameters that are not trained (batch norm's running
- * statistics) updated by the Trainer, and the rules of holes.
+ * Layers (Expressions built with their own Parameters, docs/design/expressions.md): PyTorch's state_dict names (the property paths that hold
+ * the layers, or name:), so its checkpoints load (tests/tools/modules_torch.py wrote two), the Input 'training' of dropout and batch norm, the
+ * Parameters that are not trained (batch norm's running statistics) updated by the Trainer, and the rules of holes.
  */
 
 /** torch's nn.Sequential CNN of modules_torch.py: its layers named by position ("0.weight", "1.running_mean") */
@@ -34,27 +34,27 @@ final class TorchCnn extends Expression
     }
 }
 
-/** modules_torch.py's SeqNet: tokens [2, 5] */
+/** modules_torch.py's SeqNet: tokens [2, 5]; its Parameters named by the properties that hold its layers (emb.weight, attn.out_proj.weight, ...) */
 final class SeqNet extends Expression
 {
-    public Embedding $emb;
-    public LSTM $lstm;
-    public GRU $gru;
-    public LayerNorm $ln;
-    public MultiheadAttention $attn;
-    public GroupNorm $gn;
-    public Linear $head;
+    public readonly Embedding $emb;
+    public readonly LSTM $lstm;
+    public readonly GRU $gru;
+    public readonly LayerNorm $ln;
+    public readonly MultiheadAttention $attn;
+    public readonly GroupNorm $gn;
+    public readonly Linear $head;
 
     public function __construct(?Rng $rng = null)
     {
-        $this->emb = new Embedding(10, 8, new Input('tokens', DType::Int64, [2, 5]), rng: $rng, name: 'emb');
-        $this->lstm = new LSTM(8, 8, permute_dims($this->emb, [1, 0, 2]), rng: $rng, name: 'lstm');   // (sequence first)
-        $this->gru = new GRU(8, 8, $this->lstm, rng: $rng, name: 'gru');
-        $this->ln = new LayerNorm(8, permute_dims($this->gru, [1, 0, 2]), name: 'ln');
-        $this->attn = new MultiheadAttention(8, 2, $this->ln, rng: $rng, name: 'attn');
+        $this->emb = new Embedding(10, 8, new Input('tokens', DType::Int64, [2, 5]), rng: $rng);
+        $this->lstm = new LSTM(8, 8, permute_dims($this->emb, [1, 0, 2]), rng: $rng);   // (sequence first)
+        $this->gru = new GRU(8, 8, $this->lstm, rng: $rng);
+        $this->ln = new LayerNorm(8, permute_dims($this->gru, [1, 0, 2]));
+        $this->attn = new MultiheadAttention(8, 2, $this->ln, rng: $rng);
         $y = $this->ln + $this->attn;
-        $this->gn = new GroupNorm(2, 8, permute_dims($y, [0, 2, 1]), name: 'gn');
-        $this->head = new Linear(8, 3, permute_dims($this->gn, [0, 2, 1]), rng: $rng, name: 'head');
+        $this->gn = new GroupNorm(2, 8, permute_dims($y, [0, 2, 1]));
+        $this->head = new Linear(8, 3, permute_dims($this->gn, [0, 2, 1]), rng: $rng);
         parent::__construct($this->head);
     }
 }
@@ -80,7 +80,7 @@ t('layers: PyTorch checkpoints load by their state_dict names (an nn.Sequential 
         sort($names); sort($have);
         check($have === $names, "$name: names " . json_encode($have) . ', torch\'s ' . json_encode($names));
         load_state_dict($net, $file);
-        $y = flat_values($net->compute($x));   // (not training: training() is false)
+        $y = flat_values($net->compute($x + ($name === 'cnn' ? ['training' => false] : [])));   // (not training)
         $d = 0.0;
         foreach ($ref[$name]['y'] as $i => $w) $d = max($d, abs($y[$i] - $w));
         check(count($y) === count($ref[$name]['y']) && $d < 1e-5, "$name: off by $d");
@@ -94,8 +94,7 @@ t('layers: PyTorch checkpoints load by their state_dict names (an nn.Sequential 
 t('masks follow PyTorch (true: not looked at): MultiheadAttention with torch\'s boolean attn_mask [T, S], key_padding_mask [B, S] and both gives torch\'s outputs (within 1e-5)', function () {
     $ref = json_decode(file_get_contents(__DIR__ . '/data/torch-modules.json'), true)['mha'];
     load_state_dict($seq = new SeqNet(), __DIR__ . '/data/torch-seq.safetensors');
-    $trained = [];
-    foreach (state_dict($seq->attn) as $k => $t) if (str_starts_with($k, 'attn.')) $trained[substr($k, strlen('attn.'))] = $t;   // (the layer's own names: in_proj_weight, out_proj.weight, ...)
+    $trained = array_filter(state_dict($seq->attn), fn($k) => !str_starts_with($k, 'parameter.'), ARRAY_FILTER_USE_KEY);   // (the layer's own, by its properties: in_proj_weight, out_proj.weight, ...; the layers before it, which it reads, are parameter.<n>)
     $y = Buffer::fromString(pack('g*', ...$ref['y']))->view(DType::Float32, [2, 5, 8]);
     $attnMask = Buffer::fromString(pack('C*', ...$ref['attn_mask']))->view(DType::Bool, [5, 5]);
     $padding = Buffer::fromString(pack('C*', ...$ref['key_padding_mask']))->view(DType::Bool, [2, 5]);
@@ -110,15 +109,16 @@ t('masks follow PyTorch (true: not looked at): MultiheadAttention with torch\'s 
     }
 });
 
-t('layers: training() is false unless a Trainer\'s step (or compute([\'training\' => true])); the Trainer updates batch norm\'s running statistics and its step count by themselves (their update)', function () {
+t('layers: the Input \'training\' is true in a Trainer\'s step, else given (compute([\'training\' => false])); the Trainer updates batch norm\'s running statistics and its step count by themselves (their update)', function () {
     $net = new TorchCnn(new Rng(seed: 1));
     $x = Skein\nn\init\normal([2, 3, 8, 8], new Rng(seed: 9));
     $bn = $net->layers[1];
     $buffers = array_keys(parameters($net, false));
     sort($buffers);
     check(!$bn->running_mean->trainable && $bn->weight->trainable && $buffers === ['1.num_batches_tracked', '1.running_mean', '1.running_var'], json_encode($buffers));
-    $eval = flat_values($net->compute(['x' => $x]));
-    $train = flat_values($net->compute(['x' => $x, 'training' => Buffer::fromString("\1")->view(DType::Bool, [])]));
+    $eval = flat_values($net->compute(['x' => $x, 'training' => false]));
+    $train = flat_values($net->compute(['x' => $x, 'training' => true]));
+    try { $net->compute(['x' => $x]); check(false, 'no error without training'); } catch (ValueError $e) { check(str_contains($e->getMessage(), "'training'"), $e->getMessage()); }
     check($eval !== $train, 'training: the batch\'s statistics');
     $before = $bn->running_mean->value->toArray();
     $labels = Buffer::fromString(pack('q*', 0, 1))->view(DType::Int64, [2]);
@@ -128,7 +128,6 @@ t('layers: training() is false unless a Trainer\'s step (or compute([\'training\
     $t->step(['x' => $x, 'labels' => $labels]);
     check($bn->running_mean->value->toArray() !== $before, 'the running mean moved');
     check($bn->num_batches_tracked->value->toArray() === 2, 'two steps tracked: ' . json_encode($bn->num_batches_tracked->value->toArray()));
-    check(training()->value->toArray() === false, 'training() is false again');
 });
 
 t('layers: Trainer::resume() gives the Parameters of a model built again the saved numbers (trained and not), and goes on as if never stopped', function () {
@@ -175,7 +174,7 @@ t('the glossary\'s rules (docs/glossary.md): a layer is an Expression with its o
     Skein\seed(3);
     $data = Skein\nn\init\normal([4, 8], new Rng(seed: 1));
     $h = new Linear(8, 16);
-    check($h instanceof Expression && array_keys((new Graph([$h]))->inputs) === ['x'] && $h->shape->toArray()[1] === 16, 'a hole x [any, 8]');
+    check($h instanceof Expression && array_keys((new Graph([$h]))->inputs) === ['x'], 'a hole x (its type: the data\'s)');
     $h = relu($h);                                    // (the first layer is dropped here)
     $y = new Linear(16, 4, $h);
     gc_collect_cycles();
@@ -197,9 +196,12 @@ t('the glossary\'s rules (docs/glossary.md): a layer is an Expression with its o
     $l->weight->value = Skein\nn\init\constant([4, 8], 0.0);
     check(max(array_map('abs', array_merge(...Skein\sub($other, $l->bias)->getTensor()->toArray()))) == 0.0, 'the same Parameter objects: their new numbers (W 0: the bias)');
     try { $l->getTensor(); check(false, 'no error'); } catch (ValueError $e) { check(str_contains($e->getMessage(), "open holes ('a')"), $e->getMessage()); }
-    /* names: a layer's name: prefixes its Parameters' */
+    /* names: the property paths (round 58), name: overrides them; Parameters no property holds: parameter.<n> */
     check(array_keys(state_dict(new Linear(2, 3, name: 'fc1'))) === ['fc1.weight', 'fc1.bias'], 'name:');
-    check(array_keys(Skein\nn\parameters($two)) === ['weight', 'bias', 'weight#2', 'bias#2'], json_encode(array_keys(Skein\nn\parameters($two))));
+    check(array_keys(state_dict(new Linear(2, 3))) === ['weight', 'bias'], 'the layer itself: its properties');
+    check(array_keys(Skein\nn\parameters($two)) === ['parameter.0', 'parameter.1', 'parameter.2', 'parameter.3'], json_encode(array_keys(Skein\nn\parameters($two))));
+    try { Skein\nn\parameters(Skein\add(new Linear(8, 4, 'p', name: 'fc'), new Linear(8, 4, 'q', name: 'fc'))); check(false, 'no error'); }
+    catch (ValueError $e) { check(str_contains($e->getMessage(), "two Parameters are named 'fc.weight'"), $e->getMessage()); }
     /* the glossary's MLP trains */
     $train = new Trainer($y, loss: fn($out, $batch) => mse_loss($out, $batch['y']), optimizer: new AdamW(lr: 0.01), backend: 'reference');
     $target = Skein\nn\init\normal([4, 4], new Rng(seed: 4));

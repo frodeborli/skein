@@ -38,6 +38,9 @@ typedef struct {
 	uint64_t *param_bytes;             /* per param index */
 	uint64_t *param_extra;             /* scratch */
 	bool *folded;                      /* per program step: a constant converted when loading (a cast, reshape or permute_dims of weights; backends fold it) */
+	int32_t *view_of;                  /* per program step: the INPUT step it is a view of (a reshape or permute_dims of an input that no loop or callback
+	                                    * reads: the backend makes a view, no memory of its own; round 58: weights passed as Parameters, inputs of the run,
+	                                    * counted their transposes as activations), else -1. A loop takes its operands into buffers of its own */
 	bool *to_off;                      /* per program step: read by a step of a stage apart (in->off): handed over like a result */
 } pctx;
 
@@ -190,6 +193,24 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 		}
 		c->folded[i] = f && s->dtype >= 0 && s->ndim >= 0;
 	}
+	c->view_of = emalloc((p->nsteps + 1) * sizeof(int32_t));
+	bool *to_loop = ecalloc(p->nsteps + 1, sizeof(bool));   /* read by a loop or a callback: it takes its operands into buffers of its own (no view) */
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step *s = &p->steps[i];
+		if (s->kind == SK_STEP_OP && (s->op == SKOP_SCAN || s->op == SKOP_WHILE_LOOP || s->op == SKOP_COND || s->op == SKOP_CALLBACK))
+			for (uint32_t j = 0; j < s->noperands; j++) to_loop[s->operands[j]] = true;
+	}
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step *s = &p->steps[i];
+		int32_t v = -1;
+
+		if (s->kind == SK_STEP_OP && (s->op == SKOP_RESHAPE || s->op == SKOP_PERMUTE_DIMS) && s->noperands >= 1 && !c->folded[i] && !to_loop[i]) {
+			int32_t o = s->operands[0];
+			v = p->steps[o].kind == SK_STEP_INPUT ? o : c->view_of[o];
+		}
+		c->view_of[i] = v;
+	}
+	efree(to_loop);
 	c->pel = ecalloc(p->nsteps + 1, sizeof(uint64_t)); c->npel = 0;
 	{   /* the weights, and the inputs given back as an output of their size (training state: a weight passed in, an optimizer's moments; not
 		 * a batch, whose activations are of its size) */
@@ -232,7 +253,7 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 				int32_t o = s->operands[j], po = c->step_pos[o];
 
 				if (po < 0 && p->steps[o].op == SKOP_RESULT && c->step_pos[p->steps[o].operands[0]] >= 0) po = c->step_pos[p->steps[o].operands[0]];
-				if (po >= 0 && !c->folded[o] && last[o] < (int32_t)q) last[o] = (int32_t)q;   /* a folded constant is a weight of the stage that uses it, not an activation */
+				if (po >= 0 && !c->folded[o] && c->view_of[o] < 0 && last[o] < (int32_t)q) last[o] = (int32_t)q;   /* a folded constant is a weight of the stage that uses it, not an activation */
 			}
 		}
 		for (uint32_t q = 0; q < c->n; q++) {
@@ -254,7 +275,7 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 
 static void pctx_free(pctx *c)
 {
-	efree(c->step_pos); efree(c->op_step); efree(c->bytes_max); efree(c->bytes_typ); efree(c->cross_typ); efree(c->cross_max); if (c->out_res) efree(c->out_res); efree(c->param_bytes); efree(c->param_extra); efree(c->folded); efree(c->to_off); efree(c->pel);
+	efree(c->step_pos); efree(c->op_step); efree(c->bytes_max); efree(c->bytes_typ); efree(c->cross_typ); efree(c->cross_max); if (c->out_res) efree(c->out_res); efree(c->param_bytes); efree(c->param_extra); efree(c->folded); efree(c->view_of); efree(c->to_off); efree(c->pel);
 }
 
 /* ---- the memory of a stage ---- */
@@ -314,10 +335,10 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 	int32_t slot = c->op_step[q];
 	const sk_step *s = &p->steps[slot];
 
-	if (c->folded[slot] && !is_output[slot]) return;   /* converted when loading: counted, in its dtype, where it is used */
+	if ((c->folded[slot] || c->view_of[slot] >= 0) && !is_output[slot]) return;   /* converted when loading, or a view of an input: counted where it is used */
 	a->nops++;
 	for (uint32_t j = 0; j < s->noperands; j++) {
-		const sk_step *o = &p->steps[s->operands[j]];
+		const sk_step *o = &p->steps[c->view_of[s->operands[j]] >= 0 ? c->view_of[s->operands[j]] : s->operands[j]];   /* (a view: the input it shows) */
 
 		if (c->folded[s->operands[j]]) {   /* a converted constant: its converted size, once per stage (the original counts only where it is used as it is) */
 			if (!a->param_in[p->nparams + s->operands[j]]) { a->param_in[p->nparams + s->operands[j]] = true; a->weights += folded_bytes(c, s->operands[j]); }
@@ -393,7 +414,7 @@ static const char *const op_names[] = {
 	"reshape", "permute_dims", "broadcast_to", "slice", "pad", "flip", "update_slice", "neg", "exp", "log", "sqrt", "sin", "reciprocal", "add", "sub", "mul", "div", "pow", "maximum", "less",
 	"equal", "floor_divide", "remainder", "bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift", "bitwise_right_shift", "where", "cast", "sum", "max", "prod", "matmul", "take",
 	"full", "arange", "contiguous", "scatter_add", "shape_of", "concat", "cos", "tanh", "erf", "sigmoid", "external", "result", "input", "constant", "dim", "topk_values", "topk_indices",
-	"rms_norm", "layer_norm", "softmax", "silu", "gelu", "softplus", "rope", "rope_tables", "attention", "attention_kv", "gated_delta_rule", "causal_conv1d", "matmul_nbits", "attention_grad", "rms_norm_grad", "softmax_grad", "silu_grad", "rope_grad", "cross_entropy", "cross_entropy_grad", "adamw", "shard", "philox", "set_rows", "scan", "while_loop", "cond", "custom_vjp"
+	"rms_norm", "layer_norm", "softmax", "silu", "gelu", "softplus", "rope", "rope_tables", "attention", "attention_kv", "gated_delta_rule", "causal_conv1d", "matmul_nbits", "attention_grad", "rms_norm_grad", "softmax_grad", "silu_grad", "rope_grad", "cross_entropy", "cross_entropy_grad", "adamw", "shard", "philox", "set_rows", "scan", "while_loop", "cond", "custom_vjp", "clamp", "callback"
 };
 _Static_assert(sizeof(op_names) / sizeof(op_names[0]) == SKOP_COUNT, "op_names follows the Op enum");
 
@@ -422,9 +443,9 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 	for (uint32_t q = 0; q < c->n; q++) {
 		const sk_step *s = &p->steps[c->op_step[q]];
 
-		if (c->folded[c->op_step[q]] && !is_output[c->op_step[q]]) continue;
+		if ((c->folded[c->op_step[q]] || c->view_of[c->op_step[q]] >= 0) && !is_output[c->op_step[q]]) continue;
 		for (uint32_t j = 0; j < s->noperands; j++) {
-			const sk_step *o = &p->steps[s->operands[j]];
+			const sk_step *o = &p->steps[c->view_of[s->operands[j]] >= 0 ? c->view_of[s->operands[j]] : s->operands[j]];
 
 			if (c->folded[s->operands[j]]) { if (!fseen[s->operands[j]]) { fseen[s->operands[j]] = true; w += folded_bytes(c, s->operands[j]); } continue; }
 			if (host_take[c->op_step[q]] && o->kind == SK_STEP_PARAM) continue;

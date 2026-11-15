@@ -230,6 +230,7 @@ PHP_RINIT_FUNCTION(skein)
 #if defined(ZTS) && defined(COMPILE_DL_SKEIN)
 	ZEND_TSRMLS_CACHE_UPDATE();
 #endif
+	ps_callbacks_rinit();
 	return SUCCESS;
 }
 
@@ -240,6 +241,7 @@ PHP_RSHUTDOWN_FUNCTION(skein)
 	ps_context_rshutdown();
 	ps_eager_rshutdown();
 	if (PSG(ctx)) sk_context_quiesce(PSG(ctx));   /* in-flight work is cancelled and waited for; cached plans (and the tensors they hold) go */
+	ps_callbacks_rshutdown();
 	return SUCCESS;
 }
 

@@ -15,7 +15,7 @@ const char *const op_names[OP_REGISTRY_COUNT] = {
 	"scatter_add", "shape_of", "concat", "cos", "tanh", "erf", "sigmoid",
 	"external", "result", "input", "constant", "dim", "topk_values", "topk_indices",
 	"rms_norm", "layer_norm", "softmax", "silu", "gelu", "softplus", "rope", "rope_tables",
-	"attention", "attention_kv", "gated_delta_rule", "causal_conv1d", "matmul_nbits", "attention_grad", "rms_norm_grad", "softmax_grad", "silu_grad", "rope_grad", "cross_entropy", "cross_entropy_grad", "adamw", "shard", "philox", "set_rows", "scan", "while_loop", "cond", "custom_vjp",
+	"attention", "attention_kv", "gated_delta_rule", "causal_conv1d", "matmul_nbits", "attention_grad", "rms_norm_grad", "softmax_grad", "silu_grad", "rope_grad", "cross_entropy", "cross_entropy_grad", "adamw", "shard", "philox", "set_rows", "scan", "while_loop", "cond", "custom_vjp", "clamp", "callback",
 	"tensor", "topk",
 };
 

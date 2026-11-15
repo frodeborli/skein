@@ -14,12 +14,13 @@ use Skein\models\CausalLM;
  *   $y = new Linear(16, 4, relu($h));
  *   $train = new Trainer($y, loss: fn($out, $batch) => mse_loss($out, $batch['y']), optimizer: new AdamW(lr: 0.01));
  *   foreach ($batches as $batch) $loss = $train->step($batch);   // $batch: ['x' => Tensor, 'y' => Tensor]
- *   $y->compute(['x' => $data]);              // not training: the trained Parameters, dropout off, batch norm with its running statistics
+ *   $y->compute(['x' => $data]);              // the trained Parameters (a model with dropout or batch norm: also 'training' => false)
  *   $train->save('ckpt/');
  *   $train = Trainer::resume('ckpt/', loss: ..., model: $y);
  *
- * A batch fills the model's holes by name ('x'); its other entries are Inputs of the loss ($batch['y']). In a step the Parameter
- * Skein\nn\training() is true (dropout on, batch norm with the batch's statistics), and the Parameters that are not trained but have an update
+ * A batch fills the model's holes by name ('x'; a hole without declared dtype or shape takes the batch's); its other entries are Inputs of the
+ * loss ($batch['y']). In a step the Input 'training' that dropout and batch norm share is true (dropout on, batch norm with the batch's
+ * statistics); compute() afterwards is given it as false. The Parameters that are not trained but have an update
  * (batch norm's running statistics, an Rng's counter) get their next values. A CausalLM (Skein\models\load($dir)) reads the batch's 'tokens' and
  * gives 'logits'; Skein\text\next_token_batch() makes such batches.
  *
@@ -89,8 +90,10 @@ final class Trainer
         } else {
             $all = \Skein\nn\parameters($model);
             $this->parameters = array_filter($all, fn(Parameter $p) => $p->trainable);
-            $this->buffers = array_filter($all, fn(Parameter $p) => !$p->trainable && $p !== \Skein\nn\training());
+            $this->buffers = array_filter($all, fn(Parameter $p) => !$p->trainable);
             if (!$this->parameters) throw new \ValueError('Trainer: the model has no trainable Parameters');
+            if ($lost = self::onlyThroughCallbacks($model, $this->parameters))
+                trigger_error('Trainer: the Parameters ' . implode(', ', $lost) . ' reach the model\'s output only through a callback: gradients stop there, so they would never learn (build that part as a stage of the chain, $this->f() instead of $this->f(...))', E_USER_WARNING);
         }
         $this->state = $this->optimizer->state($this->values());
     }
@@ -122,6 +125,35 @@ final class Trainer
         return $this->lastLoss;
     }
 
+    /** whether a hole's shape is declared (its rank known) */
+    private static function declared(Input $h): bool
+    {
+        try { $h->ndim; return true; } catch (\Error) { return false; }
+    }
+
+    /** the names of the trainable Parameters that $model reads only through callbacks (gradients stop at a callback) */
+    private static function onlyThroughCallbacks(Expression|Graph $model, array $params): array
+    {
+        $roots = $model instanceof Graph ? array_values(array_filter($model->outputs, fn($e) => $e instanceof Expression)) : [$model];
+        $reach = function (bool $cross) use ($roots): \SplObjectStorage {
+            $seen = new \SplObjectStorage();
+            $stack = $roots;
+            while ($stack) {
+                $e = array_pop($stack);
+                if ($seen->offsetExists($e)) continue;
+                $seen[$e] = true;
+                if (!$cross && ($e instanceof \Skein\Callback || $e->op === \Skein\Op::Callback)) continue;
+                foreach ($e->operands as $o) if ($o instanceof Expression) $stack[] = $o;
+            }
+            return $seen;
+        };
+        $direct = $reach(false);
+        $all = $reach(true);
+        $lost = [];
+        foreach ($params as $n => $p) if ($all->offsetExists($p) && !$direct->offsetExists($p)) $lost[] = $n;
+        return $lost;
+    }
+
     /** the training graph for this batch's shapes (made once per shape), with activation checkpointing or without ($all: the step's inputs, for the plan) */
     private function graph(array $batch, array $all): Graph
     {
@@ -131,16 +163,22 @@ final class Trainer
             $in = [];
             $also = [];
             if (!$this->model instanceof CausalLM) {   /* the batch fills the model's holes; its other entries are Inputs of the loss */
-                $holes = $this->model instanceof Graph ? $this->model->inputs : (new Graph([$this->model]))->inputs;
+                /* the model and the updates of its buffers, its holes typed as the batch (a hole without declared type: the batch's), the
+                 * layers' Input 'training' true (a step trains: dropout on ...) */
+                $outs = $this->model instanceof Graph ? $this->model->outputs : ['out' => $this->model];
+                foreach ($this->buffers as $n => $p) if ($p->update !== null) $outs["update.$n"] = $p->update;
+                $whole = new Graph($outs);
+                $fill = [];
+                foreach ($whole->inputs as $k => $h) {
+                    if ($k === 'training' && !isset($batch['training'])) $fill[$k] = true;
+                    elseif (isset($batch[$k]) && ($h->dtype === null || !self::declared($h))) $fill[$k] = new Input($k, $batch[$k]->dtype, $batch[$k]->shape->toArray());
+                }
+                if ($fill) $whole = $whole->withInputs($fill);
+                $holes = $whole->inputs;
                 foreach ($batch as $k => $t) $in[$k] = $holes[$k] ?? new Input($k, $t->dtype, $t->shape->toArray());
-                $out = $this->model instanceof Graph ? $this->model->outputs : $this->model;
-                $parts = ['loss' => ($this->loss)($out, $in)];
-                foreach ($this->buffers as $n => $p) if ($p->update !== null) $parts["update.$n"] = $p->update;
-                $step = new Graph($parts);
-                if (in_array(\Skein\nn\training(), $step->parameters, true)) $step = $step->withInputs(['training' => true]);   /* (a step trains: dropout on ...) */
-                $loss = $step->outputs['loss'];
-                unset($parts['loss']);
-                foreach ($parts as $k => $_) $also[$k] = $step->outputs[$k];
+                $out = $this->model instanceof Graph ? array_intersect_key($whole->outputs, $this->model->outputs) : $whole->outputs['out'];
+                $loss = ($this->loss)($out, $in);
+                foreach ($whole->outputs as $k => $e) if (str_starts_with($k, 'update.')) $also[$k] = $e;
                 return $this->optimizer->graph($loss, $this->parameters, $also)->withBackend($this->backend, $this->options);
             } else {
                 $this->model->checkpointLayers = $ck;

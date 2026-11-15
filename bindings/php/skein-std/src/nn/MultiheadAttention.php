@@ -15,15 +15,15 @@ use function Skein\{attention, permute_dims, reshape, slice};
  */
 final class MultiheadAttention extends Expression
 {
-    public Parameter $in_proj_weight, $in_proj_bias;
-    public Linear $out_proj;
+    public readonly Parameter $in_proj_weight, $in_proj_bias;
+    public readonly Linear $out_proj;
 
     public function __construct(public readonly int $dim, public readonly int $heads, Expression $query, ?Expression $key = null, ?Expression $value = null,
         Tensor|Expression|null $masked = null, public readonly bool $causal = false, ?Rng $rng = null, ?string $name = null)
     {
-        $n = $name === null ? '' : "$name.";
-        $this->in_proj_weight = new Parameter("{$n}in_proj_weight", init\xavier_uniform([3 * $dim, $dim], $rng));
-        $this->in_proj_bias = new Parameter("{$n}in_proj_bias", init\constant([3 * $dim], 0.0));
+        $n = fn(string $p) => $name === null ? null : "$name.$p";
+        $this->in_proj_weight = new Parameter(init\xavier_uniform([3 * $dim, $dim], $rng), $n('in_proj_weight'));
+        $this->in_proj_bias = new Parameter(init\constant([3 * $dim], 0.0), $n('in_proj_bias'));
         [$b, $t] = $query->shape->toArray();
         $d = $dim;
         $hd = intdiv($d, $heads);
@@ -33,8 +33,8 @@ final class MultiheadAttention extends Expression
             return permute_dims(reshape(affine($x, $w, $bias), [$b, $x->shape[1], $heads, $hd]), [0, 2, 1, 3]);
         };
         $a = attention($proj($query, 0), $proj($key ?? $query, 1), $proj($value ?? $key ?? $query, 2), $masked, null, $causal);
-        $this->out_proj = new Linear($dim, $dim, reshape(permute_dims($a, [0, 2, 1, 3]), [$b, $t, $d]), rng: $rng, name: "{$n}out_proj");
-        $this->out_proj->bias->value = init\constant([$dim], 0.0);
+        $this->out_proj = new Linear($dim, $dim, reshape(permute_dims($a, [0, 2, 1, 3]), [$b, $t, $d]), rng: $rng, name: $n('out_proj'));
+        $this->out_proj->bias->assign(init\constant([$dim], 0.0));
         parent::__construct($this->out_proj);
     }
 }

@@ -152,7 +152,6 @@ SK_API void sk_convert(sk_dtype src_dtype, const void *src, int64_t src_stride, 
 #define NOT_IMPLEMENTED(what) sk::fail(SK_E_UNSUPPORTED, "%s is not implemented in libskein %s", what, "0.1")
 
 SK_API sk_status sk_profile_run(sk_context *, sk_profile_mode, const char *) { return NOT_IMPLEMENTED("sk_profile_run()"); }
-SK_API sk_status sk_callback(sk_context *, const sk_callback_def *, const sk_value *, size_t, sk_expr **, size_t) { return NOT_IMPLEMENTED("sk_callback()"); }
 SK_API sk_status sk_graph_call(const sk_graph *, const sk_binding *, size_t, sk_named_expr **, size_t *) { return NOT_IMPLEMENTED("sk_graph_call()"); }
 SK_API sk_status sk_graph_plan(sk_graph *, char **) { return NOT_IMPLEMENTED("sk_graph_plan()"); }
 SK_API void sk_free_string(char *s) { free(s); }

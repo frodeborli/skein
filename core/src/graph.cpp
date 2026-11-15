@@ -1038,7 +1038,8 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 			}
 			live -= freed[k];
 		}
-		if (!depth) *peak += 3 * largest;   /* (the stage's margin, place.c: a backend's temporaries, a few times the largest value; once, not again for a named operation inside) */
+		if (!depth) *peak += 2 * largest;   /* (the margin of a backend's temporaries, twice the largest value: once, not again for a named operation inside;
+		                                     * round 58: three times, with place.c's stage margin on top, estimated a recurrent network's run at twice what it held) */
 	}
 	for (sk_expr *e : outs) if (e) release(e);
 	for (sk_expr *e : ph) release(e);
@@ -1127,6 +1128,12 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 			char why[200];
 
 			if (!s.decomposable || backend_claims(be, p, i, why, sizeof why)) continue;
+			if (s.op == SKOP_CALLBACK) {   /* (no decomposition, whatever its operands: the graph runs in parts around it; round 58: one of no operands was copied, not
+				                         * refused, and the expansion repeated until memory ran out) */
+				tl_ctl_unclaimed = true;
+				fail(SK_E_UNSUPPORTED, "callback() has no decomposition: the backend does not claim it (libskein runs the graph in parts around it)");
+				return nullptr;
+			}
 			if (require && SKOP_IS_NAMED(s.op)) {
 				fail(SK_E_VALUE, "require_kernels: %s (step %u) would be decomposed on %s: %s", s.op_name, i, be->name.c_str(), why[0] ? why : "not claimed");
 				return nullptr;
@@ -1168,10 +1175,12 @@ static bool specialises(const BackendRec *be)
 }
 
 /* whether a program has a dimension that is not known before it runs */
-static bool has_symbolic(const sk_program &p)
+static bool has_symbolic(const sk_program &p)   /* (an input of unknown type or rank too, round 58: a hole without declared type is the usual one) */
 {
-	for (uint32_t i = 0; i < p.nsteps; i++)
+	for (uint32_t i = 0; i < p.nsteps; i++) {
+		if (p.steps[i].kind == SK_STEP_INPUT && (p.steps[i].dtype < 0 || p.steps[i].ndim < 0)) return true;
 		for (int a = 0; a < p.steps[i].ndim; a++) if (p.steps[i].dims[a] < 0) return true;
+	}
 	return false;
 }
 
@@ -1344,6 +1353,46 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 		rp.ins[i] = z->value.u.tensor;
 	}
 	if (nb > b->names.size() && !check_unknown(b, bindings, nb, &g->in_names)) return last_status();
+	{   /* inputs of unknown type or rank (a hole without declared type: the usual one, round 58): the program made again with them typed as the run's
+		 * tensors (its dimensions still symbolic), once per type signature; before, the backends could not claim its operations and it ran on the reference */
+		std::string tk;
+		for (size_t i = 0; i < b->names.size(); i++) {
+			const sk_step &s = b->prog->steps[b->in_step[i]];
+			if (s.dtype >= 0 && s.ndim >= 0) continue;
+			sk_dtype dt;
+			if (sk_dtype_from_dlpack(rp.ins[i]->dl_tensor.dtype, &dt) != SK_OK) return last_status();
+			char buf[48];
+			snprintf(buf, sizeof buf, ";%zu:%d:%d", i, (int)dt, rp.ins[i]->dl_tensor.ndim);
+			tk += buf;
+		}
+		if (!tk.empty()) {
+			tk = "\x02typed" + tk;
+			auto it = b->expanded.find(tk);
+			if (it == b->expanded.end()) {
+				std::map<const sk_expr *, sk_expr *> rep;
+				bool ok = true;
+				for (size_t i = 0; i < b->names.size() && ok; i++) {
+					const sk_step &s = b->prog->steps[b->in_step[i]];
+					if (s.dtype >= 0 && s.ndim >= 0) continue;
+					sk_dtype dt;
+					sk_dim d[SK_MAX_NDIM];
+					int nd = rp.ins[i]->dl_tensor.ndim;
+					sk_dtype_from_dlpack(rp.ins[i]->dl_tensor.dtype, &dt);
+					for (int a = 0; a < nd && a < SK_MAX_NDIM; a++) { d[a].value = s.ndim == nd && s.dims[a] >= 0 ? s.dims[a] : -1; d[a].symbol = nullptr; d[a].name = nullptr; }
+					sk_expr *h = nullptr;
+					if (sk_input(ctx, b->names[i].c_str(), s.dtype >= 0 ? (sk_dtype)s.dtype : dt, nd, d, &h) != SK_OK) ok = false;
+					else rep[b->input_nodes[i]] = h;
+				}
+				std::vector<sk_expr *> res;
+				Bound *tb = ok && substitute(ctx, nullptr, 0, b->roots, res, nullptr, nullptr, &rep) ? bound_build(res, b->prog->ranges) : nullptr;
+				for (sk_expr *r : res) release(r);
+				for (auto &kv : rep) release(kv.second);
+				if (!tb) return last_status();
+				it = b->expanded.emplace(tk, std::unique_ptr<Bound>(tb)).first;
+			}
+			return prepare_bound_full(g, it->second.get(), bindings, nb, rp);
+		}
+	}
 	rp.params.clear();
 	for (sk_expr *p : b->params) rp.params.push_back(p->tensor);
 	if (placement_requested(g->options)) {

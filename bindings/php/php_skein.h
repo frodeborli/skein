@@ -33,6 +33,7 @@ ZEND_TSRMLS_CACHE_EXTERN()
 	X(RmsNorm, "rms_norm") X(LayerNorm, "layer_norm") X(Softmax, "softmax") X(Silu, "silu") X(Gelu, "gelu") X(Softplus, "softplus") X(Rope, "rope") X(RopeTables, "rope_tables") \
 	X(Attention, "attention") X(AttentionKv, "attention_kv") X(GatedDeltaRule, "gated_delta_rule") X(CausalConv1d, "causal_conv1d") X(MatmulNbits, "matmul_nbits") X(AttentionGrad, "attention_grad") X(RmsNormGrad, "rms_norm_grad") X(SoftmaxGrad, "softmax_grad") X(SiluGrad, "silu_grad") X(RopeGrad, "rope_grad") \
 	X(CrossEntropy, "cross_entropy") X(CrossEntropyGrad, "cross_entropy_grad") X(Adamw, "adamw") X(Shard, "shard") X(Philox, "philox") X(SetRows, "set_rows") X(Scan, "scan") X(WhileLoop, "while_loop") X(Cond, "cond") X(CustomVjp, "custom_vjp") \
+	X(Clamp, "clamp") X(Callback, "callback") \
 	X(Tensor, "tensor")
 
 enum {
@@ -43,14 +44,24 @@ enum {
 };
 
 extern const char *const ps_op_names[PS_OP_ALL];
-extern zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_parameter, *ps_ce_graph, *ps_ce_op, *ps_ce_context;
+extern zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_parameter, *ps_ce_graph, *ps_ce_op, *ps_ce_context, *ps_ce_operation, *ps_ce_callback;
+/* the operation classes (ops_gen.h, made by tools/gen-ops.php): per class its op, the function that builds it, the required operands that may be
+ * holes (a bit per parameter), its methods; and the enums of settings with fixed values */
+typedef struct { const char *cls; int op; const char *fn; uint32_t holes; const zend_function_entry *methods; } ps_op_class;
+typedef struct { const char *name; const char *cases[8]; const char *values[8]; } ps_op_enum;
+extern const ps_op_class ps_op_classes[];
+extern const size_t ps_nop_classes;
+extern const ps_op_enum ps_op_enums[];
+extern const size_t ps_nop_enums;
+void ps_op_construct(INTERNAL_FUNCTION_PARAMETERS, size_t cls);
 
 typedef struct {
 	sk_expr *e;                       /* owned */
 	sk_graph *g;                      /* compute(): the graph of this expression alone, made once */
 	HashTable *keep;                  /* the Parameters and Layers (objects of user classes) it is computed from, or objects that keep such: held so
 	                                   * that they live as long as it (a layer dropped after it was built on: its Parameters' numbers stay) */
-	zend_string *pname;               /* a Parameter: its name (its input's name in the graph is made unique: "<name>#<n>") */
+	zend_string *pname;               /* a Parameter: its name, if it has one (its input's name in the graph is made unique: "<name>#<n>") */
+	zend_string *rkey;                /* compute(): its recipe (structure, scalars, the identity of its Parameters and tensors), made once */
 	zend_object std;
 } ps_expr;
 
@@ -83,6 +94,10 @@ ZEND_BEGIN_MODULE_GLOBALS(skein)
 	sk_binding *eager_b; ps_dl_ptr eager_dl; uint32_t eager_n;
 	uint64_t eager_gen;
 	bool eager_busy;
+	HashTable expr_graphs;            /* Expression::compute(): recipe (and default spec) -> its graph, one per recipe, so that fibers computing one
+	                                   * recipe share its plan and its batching queue (round 58); the request's */
+	HashTable callbacks;              /* Skein\Callback: id -> its function and what it saw (ps_callback); the request's */
+	uint64_t callback_serial;
 ZEND_END_MODULE_GLOBALS(skein)
 ZEND_EXTERN_MODULE_GLOBALS(skein)
 #ifdef ZTS
@@ -99,6 +114,10 @@ void ps_throw_status(sk_status st, const char *msg);
 
 /* expr.c */
 void ps_expr_minit(void);
+bool ps_unnamed_input(const char *name);
+zend_string *ps_recipe_key(sk_expr *e);   /* (Expression::compute()'s graphs, keyed by it) */   /* an Input node made without a name (internally "#<n>") */
+void ps_callbacks_rinit(void);
+void ps_callbacks_rshutdown(void);
 /* the PHP value of an expression: the same object for the same node while it lives; a captured tensor gives its Tensor (new reference in rv) */
 void ps_expr_to_zval(sk_expr *e, zval *rv);
 zend_object *ps_expr_object(sk_expr *e);   /* new reference; e is borrowed */

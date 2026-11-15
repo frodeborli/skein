@@ -42,9 +42,9 @@ ValueError: Input 'x' must be Float32, got Float64
 ValueError: Input 'x' must have shape [?, 3], got [2, 4]
 ValueError: Input 'x' must have shape [?, 3], got [3]
 ValueError: Input 'x' must have shape [?, 3], got [2, 3, 1]
-TypeError: Input 'x' must be a Buffers\Tensor, int given
+ValueError: Input 'x' must have shape [?, 3], got []
 TypeError: Input 'x' must be a Buffers\Tensor, array given
-TypeError: Input 'x' must be a Buffers\Tensor, Skein\Expression given
+TypeError: Input 'x' must be a Buffers\Tensor, Skein\Add given
 Float32[]Float32[[2.0,3.0,4.0]]
 Int8[3] ValueError: Unknown input 'x'
 Int16[6,8]Float16[[2.0,4.0],[6.0,8.0]]

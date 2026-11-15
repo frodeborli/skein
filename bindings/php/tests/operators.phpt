@@ -61,13 +61,13 @@ $x2 = $x + 1;
 echo var_export($x2 == $x2, true), var_export($x2 == ($x + 1), true), var_export($x2 === $x2, true), var_export($x2 != ($x + 1), true), var_export($x == $x, true), var_export(new Input('q') == new Input('q'), true), "\n";
 echo json_encode(array_map(fn($e) => $e === $x2, [$x2, $x])), ' ', var_export(in_array($x2, [$x, $x + 1]), true), var_export(in_array($x2, [$x, $x2], true), true), "\n";
 --EXPECT--
-Skein\Expression Add Float32[11.0,22.0,33.0]
+Skein\Add Add Float32[11.0,22.0,33.0]
 Float32[-9.0,-18.0,-27.0]Float32[10.0,40.0,90.0]Float32[0.10000000149011612,0.10000000149011612,0.10000000149011612]Float32[1.0,4.0,9.0]Int32[3,1,1]Float32[-1.0,-2.0,-3.0]Float32[2.0,3.0,4.0]Float32[2.0,3.0,4.0]Float32[1.0,0.0,-1.0]Float32[2.0,4.0,6.0]Float32[1.0,0.5,0.3333333432674408]Float32[2.0,4.0,8.0]Float32[0.5,1.5,2.5]Int32[3,-4,1]
 Float64[3.5,-3.5,4.5]Float64[17.5,-17.5,22.5]Int32[-7,7,-9]Int32[49,49,81]Int32[-1,-3,-3]Int32[14,-14,18]
 Float32 Float32[0.5,-2.3333334922790527,-2.25]
 Float32[-1.0,-2.0,-3.0]Input Neg Neg Mul Mul Float32
-Skein\Expression
-Skein\Expression Float32[4.0,6.0,8.0] Float32[1.0,2.0,3.0]
+Skein\Mul
+Skein\Mul Float32[4.0,6.0,8.0] Float32[1.0,2.0,3.0]
 Float32[0.0,0.0,0.0]
 Float32[11.0,22.0,33.0]Float32[9.0,18.0,27.0]Float32[7.0,-14.0,27.0]Float32[1.0,-5.0,3.0]
 Int32[5,-2,5]

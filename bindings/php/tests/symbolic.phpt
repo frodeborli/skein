@@ -48,7 +48,7 @@ echo E(fn() => add($w, 1.5)->compute(['w' => T(DType::Int8, [2], [1, 2])])), E(f
 echo E(fn() => Skein\neg(Skein\sub($w, 1))->compute(['w' => T(DType::Bool, [1], [true])])), E(fn() => Skein\sqrt($w)->compute(['w' => T(DType::Int8, [1], [4])])), "\n";
 --EXPECT--
 [?,3]2Float32 symbolic
-Skein\Expression Dim Int64 0 {"axis":0} of x 3
+Skein\Operation Dim Int64 0 {"axis":0} of x 3
 Int645Int642
 [?,3][?,3][4,3][?][3][3,?][?,5][?,3][?,3][?,3]
 [?,3][?,3][?,2][?,4][?,3][?,3]

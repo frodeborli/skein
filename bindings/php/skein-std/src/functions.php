@@ -435,13 +435,6 @@ function sign(Tensor|Expression $x): Expression
     return $x->dtype->isFloatingPoint() ? where(isnan($x), $x, $s) : $s;
 }
 
-/** $x limited to [$min, $max] (either may be null); the gradient passes where $min <= x <= $max, as in PyTorch away from the bounds */
-function clamp(Tensor|Expression $x, Tensor|Expression|int|float|null $min = null, Tensor|Expression|int|float|null $max = null): Expression
-{
-    if ($min !== null) $x = maximum($x, $min);
-    return $max !== null ? minimum($x, $max) : $x + 0;
-}
-
 /* ---- reductions ---- */
 
 /** index of the first minimum along $axis, as Int64 (torch.argmin) */

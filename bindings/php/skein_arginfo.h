@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 01b492d2984762195479d4b8e5c13714eab44bc3 */
+ * Stub hash: c52c63f07f9aae40adbd568f80457f7674bf2842 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
@@ -216,6 +216,12 @@ ZEND_END_ARG_INFO()
 
 #define arginfo_Skein_softplus arginfo_Skein_silu
 
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_clamp, 0, 1, Skein\\Expression, 0)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE, NULL)
+	ZEND_ARG_TYPE_MASK(0, min, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_NULL, "null")
+	ZEND_ARG_TYPE_MASK(0, max, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_NULL, "null")
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_rope, 0, 3, Skein\\Expression, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, 0, NULL)
 	ZEND_ARG_OBJ_TYPE_MASK(0, positions, Buffers\\Tensor|Skein\\Expression, 0, NULL)
@@ -414,9 +420,13 @@ ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_matmul_nbits, 0, 6, Skein\\
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Expression___construct, 0, 0, 1)
-	ZEND_ARG_OBJ_TYPE_MASK(0, op, Skein\\Expression, MAY_BE_STRING, NULL)
-	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, operands, IS_ARRAY, 0, "[]")
-	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, attributes, IS_ARRAY, 0, "[]")
+	ZEND_ARG_OBJ_TYPE_MASK(0, start, Closure|Skein\\Expression|Buffers\\TensorInterface|Buffers\\Tensor, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_VARIADIC_OBJ_TYPE_MASK(0, then, Closure|Skein\\Expression, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Expression_of, 0, 1, Skein\\Expression, 0)
+	ZEND_ARG_OBJ_TYPE_MASK(0, start, Closure|Skein\\Expression|Buffers\\TensorInterface|Buffers\\Tensor, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_VARIADIC_OBJ_TYPE_MASK(0, then, Closure|Skein\\Expression, 0)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Expression_getTensor, 0, 0, Buffers\\Tensor, 0)
@@ -431,13 +441,15 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Expression_computeIn
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, inputs, IS_ARRAY, 0, "[]")
 ZEND_END_ARG_INFO()
 
+#define arginfo_class_Skein_Expression_stats arginfo_Skein_backends
+
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Expression_value, 0, 0, Buffers\\Tensor, 1)
 ZEND_END_ARG_INFO()
 
 #define arginfo_class_Skein_Expression___toString arginfo_Skein_devices_fingerprint
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Expression_withInputs, 0, 1, Skein\\Expression, 0)
-	ZEND_ARG_TYPE_INFO(0, bindings, IS_ARRAY, 0)
+	ZEND_ARG_OBJ_TYPE_MASK(0, bindings, SplObjectStorage, MAY_BE_ARRAY, NULL)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Expression_offsetExists, 0, 1, _IS_BOOL, 0)
@@ -457,16 +469,33 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Expression_offsetUns
 	ZEND_ARG_TYPE_INFO(0, offset, IS_MIXED, 0)
 ZEND_END_ARG_INFO()
 
-ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Input___construct, 0, 0, 1)
-	ZEND_ARG_TYPE_INFO(0, name, IS_STRING, 0)
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Operation___construct, 0, 0, 1)
+	ZEND_ARG_TYPE_INFO(0, op, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, operands, IS_ARRAY, 0, "[]")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, settings, IS_ARRAY, 0, "[]")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Input___construct, 0, 0, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, name, IS_STRING, 1, "null")
 	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, dtype, Buffers\\DType, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, shape, IS_ARRAY, 1, "null")
 ZEND_END_ARG_INFO()
 
-ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Parameter___construct, 0, 0, 2)
-	ZEND_ARG_TYPE_INFO(0, name, IS_STRING, 0)
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Parameter___construct, 0, 0, 1)
 	ZEND_ARG_OBJ_INFO(0, value, Buffers\\Tensor, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, name, IS_STRING, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, trainable, _IS_BOOL, 0, "true")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Parameter_assign, 0, 1, IS_VOID, 0)
+	ZEND_ARG_OBJ_INFO(0, value, Buffers\\Tensor, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Callback___construct, 0, 0, 1)
+	ZEND_ARG_OBJ_INFO(0, compute, Closure, 0)
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, gradient, Closure, 1, "null")
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, dtype, Buffers\\DType, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, shape, IS_ARRAY, 1, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Graph___construct, 0, 0, 1)
@@ -736,6 +765,7 @@ ZEND_FUNCTION(Skein_cross_entropy);
 ZEND_FUNCTION(Skein_silu);
 ZEND_FUNCTION(Skein_gelu);
 ZEND_FUNCTION(Skein_softplus);
+ZEND_FUNCTION(Skein_clamp);
 ZEND_FUNCTION(Skein_rope);
 ZEND_FUNCTION(Skein_rope_tables);
 ZEND_FUNCTION(Skein_attention);
@@ -764,9 +794,11 @@ ZEND_FUNCTION(Skein_tensors_info);
 ZEND_FUNCTION(Skein_copy_into);
 ZEND_FUNCTION(Skein_matmul_nbits);
 ZEND_METHOD(Skein_Expression, __construct);
+ZEND_METHOD(Skein_Expression, of);
 ZEND_METHOD(Skein_Expression, getTensor);
 ZEND_METHOD(Skein_Expression, compute);
 ZEND_METHOD(Skein_Expression, computeInto);
+ZEND_METHOD(Skein_Expression, stats);
 ZEND_METHOD(Skein_Expression, value);
 ZEND_METHOD(Skein_Expression, __toString);
 ZEND_METHOD(Skein_Expression, withInputs);
@@ -774,8 +806,11 @@ ZEND_METHOD(Skein_Expression, offsetExists);
 ZEND_METHOD(Skein_Expression, offsetGet);
 ZEND_METHOD(Skein_Expression, offsetSet);
 ZEND_METHOD(Skein_Expression, offsetUnset);
+ZEND_METHOD(Skein_Operation, __construct);
 ZEND_METHOD(Skein_Input, __construct);
 ZEND_METHOD(Skein_Parameter, __construct);
+ZEND_METHOD(Skein_Parameter, assign);
+ZEND_METHOD(Skein_Callback, __construct);
 ZEND_METHOD(Skein_Graph, __construct);
 ZEND_METHOD(Skein_Graph, compute);
 ZEND_METHOD(Skein_Graph, computeInto);
@@ -885,6 +920,7 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "silu"), zif_Skein_silu, arginfo_Skein_silu, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "gelu"), zif_Skein_gelu, arginfo_Skein_gelu, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "softplus"), zif_Skein_softplus, arginfo_Skein_softplus, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "clamp"), zif_Skein_clamp, arginfo_Skein_clamp, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "rope"), zif_Skein_rope, arginfo_Skein_rope, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "rope_tables"), zif_Skein_rope_tables, arginfo_Skein_rope_tables, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "attention"), zif_Skein_attention, arginfo_Skein_attention, 0, NULL, NULL)
@@ -917,9 +953,11 @@ static const zend_function_entry ext_functions[] = {
 
 static const zend_function_entry class_Skein_Expression_methods[] = {
 	ZEND_ME(Skein_Expression, __construct, arginfo_class_Skein_Expression___construct, ZEND_ACC_PROTECTED)
-	ZEND_ME(Skein_Expression, getTensor, arginfo_class_Skein_Expression_getTensor, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Expression, of, arginfo_class_Skein_Expression_of, ZEND_ACC_PUBLIC|ZEND_ACC_STATIC)
+	ZEND_ME(Skein_Expression, getTensor, arginfo_class_Skein_Expression_getTensor, ZEND_ACC_PUBLIC|ZEND_ACC_FINAL)
 	ZEND_ME(Skein_Expression, compute, arginfo_class_Skein_Expression_compute, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Expression, computeInto, arginfo_class_Skein_Expression_computeInto, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Expression, stats, arginfo_class_Skein_Expression_stats, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Expression, value, arginfo_class_Skein_Expression_value, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Expression, __toString, arginfo_class_Skein_Expression___toString, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Expression, withInputs, arginfo_class_Skein_Expression_withInputs, ZEND_ACC_PUBLIC)
@@ -930,6 +968,11 @@ static const zend_function_entry class_Skein_Expression_methods[] = {
 	ZEND_FE_END
 };
 
+static const zend_function_entry class_Skein_Operation_methods[] = {
+	ZEND_ME(Skein_Operation, __construct, arginfo_class_Skein_Operation___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
 static const zend_function_entry class_Skein_Input_methods[] = {
 	ZEND_ME(Skein_Input, __construct, arginfo_class_Skein_Input___construct, ZEND_ACC_PUBLIC)
 	ZEND_FE_END
@@ -937,6 +980,12 @@ static const zend_function_entry class_Skein_Input_methods[] = {
 
 static const zend_function_entry class_Skein_Parameter_methods[] = {
 	ZEND_ME(Skein_Parameter, __construct, arginfo_class_Skein_Parameter___construct, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Parameter, assign, arginfo_class_Skein_Parameter_assign, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Callback_methods[] = {
+	ZEND_ME(Skein_Callback, __construct, arginfo_class_Skein_Callback___construct, ZEND_ACC_PUBLIC)
 	ZEND_FE_END
 };
 

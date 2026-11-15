@@ -86,6 +86,9 @@ typedef enum sk_program_op {
 	SKOP_WHILE_LOOP,                      /* a loop while a predicate holds (sk_while_loop): step.body computes the predicate and the next carries (below) */
 	SKOP_COND,                            /* one of two branches (sk_cond): step.body computes both branches' results (below); only the chosen one runs */
 	SKOP_CUSTOM_VJP,                      /* a function with a gradient of its own (sk_custom_vjp): its decomposition is the function itself */
+	SKOP_CLAMP,                           /* x limited to [min, max] (attributes; NaN stays NaN): where(x < min, min, where(max < x, max, x)) */
+	SKOP_CALLBACK,                        /* the binding's code on real numbers (sk_callback): no decomposition, no backend claims it; libskein runs the graph
+	                                       * in parts around it and calls it between them, on the binding's thread; its results are RESULT steps */
 	SKOP_COUNT
 } sk_program_op;
 #define SKOP_FIRST_NAMED SKOP_RMS_NORM

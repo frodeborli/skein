@@ -19,7 +19,7 @@ echo strlen(print_r($e, true)) < 400 ? "small\n" : "huge\n";
 echo count((array) $x) >= 0 ? "ok\n" : "";
 ?>
 --EXPECT--
-Skein\Expression Object
+Skein\Mul Object
 (
     [op] => mul
     [dtype] => float32
@@ -55,7 +55,7 @@ Skein\Input Object
     [dtype] => 
     [shape] => unknown rank
 )
-Skein\Expression Object
+Skein\Take Object
 (
     [op] => take
     [dtype] => float32

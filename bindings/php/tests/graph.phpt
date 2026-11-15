@@ -83,7 +83,7 @@ ValueError: Missing input 'b'
 ValueError: Unknown output 'nope'
 ValueError: Unknown input 'd'
 ValueError: Unknown input 'x'
-TypeError: Input 'a' must be a Buffers\Tensor, int given
+ValueError: Input 'a' must have shape [2], got []
 TypeError: Skein\Graph::compute(): Argument #2 must be of type string, int given
 in is the input, const is the tensor, sum is fresh, sums are two tensors
 Input::compute returns the tensor tensor output as is

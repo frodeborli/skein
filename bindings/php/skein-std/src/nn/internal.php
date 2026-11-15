@@ -3,8 +3,8 @@
 
 namespace Skein\nn\internal;
 
-use Buffers\Tensor;
-use Skein\Expression;
+use Buffers\{DType, Tensor};
+use Skein\{Expression, Input};
 use function Skein\{pad, slice};
 
 function pool2d(Tensor|Expression $x, array|int $kernel, array|int|null $stride, array|int $padding, bool $max): Expression
@@ -38,5 +38,22 @@ function reduce_loss(Tensor|Expression $l, string $reduction): Tensor|Expression
 /** the Parameters of $of (Skein\nn\parameters()) without an Rng's (Skein\train\Rng: its seed and counter) */
 function model_parameters(Expression|\Skein\Graph|array $of): array
 {
-    return array_filter(\Skein\nn\parameters($of), fn(\Skein\Parameter $p) => $p->name !== 'rng.seed' && $p->name !== 'rng.offset');
+    return array_filter(\Skein\nn\parameters($of), fn(string $k) => $k !== 'rng.seed' && $k !== 'rng.offset', ARRAY_FILTER_USE_KEY);
+}
+
+/**
+ * Training or not, for the layers that differ (Dropout, BatchNorm2d, TransformerBlock's dropout): one Input named 'training' (Bool, 0-d) that they
+ * all share, so a model has one such hole. A Trainer's steps fill it with true; compute() is given it (['training' => false]). (Round 58: it was a
+ * Parameter of the process, Skein\nn\training(); now an ordinary Input.)
+ */
+function training(): Input
+{
+    static $t = new Input('training', DType::Bool, []);
+    return $t;
+}
+
+/** an unnamed hole of $x's dtype and shape (a symbolic dimension: unknown), for a layer's stage whose composition needs the sizes */
+function hole_like(Expression|Tensor $x): Input
+{
+    return new Input(null, $x->dtype, array_map(fn($d) => is_int($d) ? $d : null, $x->shape->toArray()));
 }

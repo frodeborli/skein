@@ -1,6 +1,7 @@
 /* Contexts and the operation registry (the schema of every operation). */
 #include "graph.h"
 #include <cstdlib>
+#include <cmath>
 
 namespace sk {
 
@@ -181,6 +182,10 @@ std::vector<OpDef> &defs()
 				{ P("pred", "bool"), P("operands", "any", true, true) }, { A("nout", SK_ATTR_INT, "results") }, { "results" }, "as its branches' operations", "If", "stablehlo.if" },
 			{ "custom_vjp", SK_OP_NAMED, "a function with a gradient of its own (JAX's custom_vjp), made by sk_custom_vjp(): its value is the function (its decomposition), grad() uses the gradient expressions given with it",
 				{ P("operands", "any", true, true) }, { A("nout", SK_ATTR_INT, "results") }, { "results" }, "as its function's operations", "(decomposition)", "(decomposition)" },
+			{ "clamp", SK_OP_NAMED, "x limited to [min, max]: min where x < min, max where x > max, else x (NaN stays NaN; an integer x: the limits rounded inwards); without a limit, no limit on that side",
+				{ P("x", "integer|float") }, { AF("min", "the lower limit (absent: none)", -INFINITY), AF("max", "the upper limit (absent: none)", INFINITY) }, { "y" }, exact, "Clip", "stablehlo.clamp" },
+			{ "callback", SK_OP_NAMED, "the binding's code run on the real numbers of its operands (sk_callback; a Skein\\Callback in PHP): no decomposition and no backend claims it, so libskein runs the graph in parts around it and calls it on the binding's thread between them; gradients stop at it",
+				{ P("operands", "any", true, true) }, { A("nout", SK_ATTR_INT, "results") }, { "results" }, "the binding's code", "", "" },
 			{ "tensor", SK_OP_PSEUDO, "a captured tensor (sk_constant)", {}, {}, { "y" }, "", "", "" },
 			{ "topk", SK_OP_PRIMITIVE, "the k largest (or smallest) along an axis, best first; ties by the lower index; NaN greater than every number", { P("x", "integer|float") },
 				{ A("k", SK_ATTR_INT, ""), A("axis", SK_ATTR_INT, "", true, -1), A("largest", SK_ATTR_BOOL, "", true, 1) }, { "values", "indices" }, exact, "TopK", "chlo.top_k" },

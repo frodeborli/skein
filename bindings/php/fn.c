@@ -924,6 +924,17 @@ ZEND_FUNCTION(Skein_softplus)
 	named(return_value, PS_OP_Softplus, &x, 1, NULL, 0, 1);
 }
 
+ZEND_FUNCTION(Skein_clamp)
+{
+	zval *x;
+	double lo = -INFINITY, hi = INFINITY;
+	bool lo_null = true, hi_null = true;
+
+	ZEND_PARSE_PARAMETERS_START(1, 3) Z_PARAM_ZVAL(x) Z_PARAM_OPTIONAL Z_PARAM_DOUBLE_OR_NULL(lo, lo_null) Z_PARAM_DOUBLE_OR_NULL(hi, hi_null) ZEND_PARSE_PARAMETERS_END();
+	sk_attr at[2] = { a_float("min", lo_null ? -INFINITY : lo), a_float("max", hi_null ? INFINITY : hi) };
+	named(return_value, PS_OP_Clamp, &x, 1, at, 2, 1);
+}
+
 ZEND_FUNCTION(Skein_rope)
 {
 	zval *x, *pos, *ff = NULL, *z;

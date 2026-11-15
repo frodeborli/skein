@@ -98,6 +98,7 @@ const char *grad_contract(int op)
 		if (op == SKOP_COND) return "a cond of the branches' gradients (the chosen branch computed again); the predicate: none";
 		if (op == SKOP_WHILE_LOOP) return "with max_trips: the reverse scan of the loop as a scan of max_trips iterations (the states kept per iteration); unbounded: an error";
 		if (op == SKOP_CUSTOM_VJP) return "the gradients given with it (sk_custom_vjp); values read from outside: none";
+		if (op == SKOP_CALLBACK) return "none: gradients stop at a callback (its operands get no gradient through it)";
 		if (SKOP_IS_NAMED(op)) return op == SKOP_MATMUL_NBITS ? "x: through its decomposition; the 4-bit weight: none (frozen)" : "the gradient of its decomposition";
 		return "";
 	}
@@ -512,6 +513,7 @@ extern "C" SK_API sk_status sk_grad(sk_context *ctx, sk_expr *y, sk_expr *seed, 
 {
 	if (!ctx || !y || (n && (!wrt || !out))) return fail(SK_E_INVALID_ARGUMENT, "sk_grad(): NULL argument");
 	for (size_t i = 0; i < n; i++) out[i] = nullptr;
+	if (y->t.dtype < 0) return fail(SK_E_TYPE, "grad(): the value differentiated has no known dtype yet (it reads an Input without one): declare the Input's dtype, new Input('x', DType::Float32), or fill it with a typed one");
 	if (!is_diff(y->t.dtype)) return fail(SK_E_TYPE, "grad(): the value differentiated must be of a floating point dtype");
 	for (size_t i = 0; i < n; i++) {
 		if (!wrt[i]) return fail(SK_E_INVALID_ARGUMENT, "sk_grad(): NULL argument");

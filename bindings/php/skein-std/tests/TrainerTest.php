@@ -44,12 +44,16 @@ t('Trainer with an Expression (a classifier of two moons built from layers, no l
     $r = Trainer::resume($tmp, loss: $loss, model: $make(), backend: 'reference');
     array_map('unlink', glob("$tmp/*")); rmdir($tmp);
     close([$r->step($data)], [$t->step($data)], 1e-6, 'the next step after resume()');
-    /* the same names twice (layers not named): training works, saving says what to do */
+    /* layers not named and not held by properties: the outer one's by its properties, the one inside it by position (round 58: no "weight#2") */
     $u = new Trainer(new Skein\nn\Linear(16, 2, Skein\tanh(new Skein\nn\Linear(2, 16, 'points'))), loss: $loss, backend: 'reference');
-    check(array_keys($u->parameters) === ['weight', 'bias', 'weight#2', 'bias#2'], json_encode(array_keys($u->parameters)));
+    check(array_keys($u->parameters) === ['weight', 'bias', 'parameter.0', 'parameter.1'], json_encode(array_keys($u->parameters)));
     $u->step($data);
-    try { $u->save($tmp); check(false, 'no error'); } catch (ValueError $e) { check(str_contains($e->getMessage(), "two Parameters are named 'weight': name the layers apart"), $e->getMessage()); }
-    check(!is_dir($tmp), 'nothing written');
+    $u->save($tmp);
+    check(is_file("$tmp/model.safetensors") || glob("$tmp/*") !== [], 'saved');
+    array_map('unlink', glob("$tmp/*")); rmdir($tmp);
+    /* two Parameters given one name: an error that says what to do */
+    try { new Trainer(Skein\add(new Skein\nn\Linear(2, 2, 'p', name: 'fc'), new Skein\nn\Linear(2, 2, 'q', name: 'fc')), loss: $loss, backend: 'reference'); check(false, 'no error'); }
+    catch (ValueError $e) { check(str_contains($e->getMessage(), "two Parameters are named 'fc.weight'"), $e->getMessage()); }
 });
 
 t('optimizers: every setting is a named constructor argument (clipNorm too); fromConfig(config()) makes an equal optimizer', function () {
@@ -130,7 +134,7 @@ t('Trainer: activation checkpointing (checkpointLayers): the same losses on and 
         check($t->model->checkpointLayers === $ck, 'as asked');
     }
     close($l[1], $l[0], 1e-6, 'losses with and without');
-    $m = new Skein\Parameter('w', I([1], [1], DType::Float32)) * 2.0;
+    $m = new Skein\Parameter(I([1], [1], DType::Float32), 'w') * 2.0;
     try { (new Trainer($m, loss: fn($o, $b) => Skein\sum($o), backend: 'reference', checkpointLayers: true))->step(['x' => I([1], [1], DType::Float32)]); check(false, 'no error'); }
     catch (LogicException $e) { check(str_contains($e->getMessage(), 'no activation checkpointing'), $e->getMessage()); }
     $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));

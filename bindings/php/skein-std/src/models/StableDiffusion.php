@@ -36,35 +36,42 @@ final class StableDiffusion
     }
 
     /**
-     * The three graphs for images of $height x $width: 'text' (tokens Int64 [2, 77]: the unconditioned prompt, then the prompt -> 'hidden'
-     * [2, 77, 768]), 'unet' (one DDIM step with guidance: the latent x [1, 4, h, w], hidden, t, the cumulative alphas at t and at the step
-     * before, guidance (Float32 scalars) -> 'x' at the step before) and 'vae' (the latent [1, 4, h, w] -> 'image' [1, 3, H, W], -1 .. 1).
+     * The three graphs for images of $height x $width, each over a batch (a symbolic first dimension named batch: calls from fibers coalesce,
+     * Graph::compute()'s dynamic batching): 'text' (tokens Int64 [B, 77], a prompt per row -> 'hidden' [B, 77, 768]), 'unet' (one DDIM step
+     * with classifier-free guidance per row: the latents x [B, 4, h, w], hidden [B, 2, 77, 768] (each row's unconditioned prompt, then its
+     * prompt), t, the cumulative alphas at t and at the step before, guidance (Float32 [B]: each row its own step, prompt and guidance) -> 'x'
+     * at the step before) and 'vae' (the latent [1, 4, h, w] -> 'image' [1, 3, H, W], -1 .. 1).
      */
     public function graphs(int $height = 512, int $width = 512): array
     {
         [$h, $w] = [intdiv($height, 8), intdiv($width, 8)];
-        $tokens = new Input('tokens', DType::Int64, [2, 77]);
+        $tokens = new Input('tokens', DType::Int64, ['batch', 77]);
         $text = new Graph(['hidden' => $this->textEncoder($tokens)]);
-        $x = new Input('x', DType::Float32, [1, 4, $h, $w]);
-        $ctx = new Input('hidden', DType::Float32, [2, 77, (int)$this->teConfig['hidden_size']]);
-        $s = fn(string $n) => new Input($n, DType::Float32, []);
+        $x = new Input('x', DType::Float32, ['batch', 4, $h, $w]);
+        $d = (int)$this->teConfig['hidden_size'];
+        $ctx = new Input('hidden', DType::Float32, ['batch', 2, 77, $d]);
+        $s = fn(string $n) => new Input($n, DType::Float32, ['batch']);
         [$t, $at, $aPrev, $guide] = [$s('t'), $s('alpha'), $s('alpha_prev'), $s('guidance')];
-        $eps = $this->unet(concat([$x, $x], 0), \Skein\broadcast_to(reshape($t, [1]), [2]), $ctx);
-        $eu = slice($eps, [[0, 1]]); $ec = slice($eps, [[1, 2]]);
-        $e = $eu + $guide * ($ec - $eu);
-        $x0 = ($x - sqrt(1.0 - $at) * $e) / sqrt($at);
-        $unet = new Graph(['x' => sqrt($aPrev) * $x0 + sqrt(1.0 - $aPrev) * $e]);
+        $b = $x->shape[0];
+        $col = fn(Expression $v) => reshape($v, [$b, 1, 1, 1]);   /* (a value per row against [B, 4, h, w]) */
+        /* the pair of each row: the UNet on the unconditioned prompt and on the prompt (two passes of B rows: the rows stay apart) */
+        $half = fn(int $k) => reshape(slice($ctx, [[null, null], [$k, $k + 1]]), [$b, 77, $d]);
+        $eu = $this->unet($x, $t, $half(0));
+        $ec = $this->unet($x, $t, $half(1));
+        $e = $eu + $col($guide) * ($ec - $eu);
+        $x0 = ($x - sqrt(1.0 - $col($at)) * $e) / sqrt($col($at));
+        $unet = new Graph(['x' => sqrt($col($aPrev)) * $x0 + sqrt(1.0 - $col($aPrev)) * $e]);
         $z = new Input('x', DType::Float32, [1, 4, $h, $w]);
         $vae = new Graph(['image' => $this->decoder($z * (1.0 / (float)($this->vaConfig['scaling_factor'] ?? 0.18215)))]);
         return ['text' => $text, 'unet' => $unet, 'vae' => $vae];
     }
 
-    /** the UNet's noise prediction alone: x [2, 4, h, w], t Float32 [2], hidden [2, 77, 768] -> 'noise' [2, 4, h, w] (another sampler's step) */
+    /** the UNet's noise prediction alone: x [B, 4, h, w], t Float32 [B], hidden [B, 77, 768] -> 'noise' [B, 4, h, w] (another sampler's step) */
     public function noiseGraph(int $height = 512, int $width = 512): Graph
     {
         [$h, $w] = [intdiv($height, 8), intdiv($width, 8)];
-        return new Graph(['noise' => $this->unet(new Input('x', DType::Float32, [2, 4, $h, $w]), new Input('t', DType::Float32, [2]),
-            new Input('hidden', DType::Float32, [2, 77, (int)$this->teConfig['hidden_size']]))]);
+        return new Graph(['noise' => $this->unet(new Input('x', DType::Float32, ['batch', 4, $h, $w]), new Input('t', DType::Float32, ['batch']),
+            new Input('hidden', DType::Float32, ['batch', 77, (int)$this->teConfig['hidden_size']]))]);
     }
 
     /** the DDIM timesteps for $steps steps and the cumulative alphas: [list of [t, alpha_t, alpha_prev]] (diffusers' DDIMScheduler: "leading" spacing, steps_offset, set_alpha_to_one) */
@@ -93,7 +100,8 @@ final class StableDiffusion
     /**
      * An image for $prompt: [1, 3, H, W] Float32 (-1 .. 1). $latents: the starting noise [1, 4, H/8, W/8] (null: drawn from $seed with PHP's
      * Mt19937 and Box-Muller: not torch's numbers); $place: fn(Graph, string $name): Graph puts each graph where it runs (a backend, a Project); $graphs:
-     * graphs() made before (kept compiled between images)
+     * graphs() made before (kept compiled between images). Fibers generating with the same graphs at once share their runs: their text encodings
+     * and their denoising steps coalesce into batches (Skein\\set_waiter(); rows at different steps, prompts, guidance and step counts alike)
      */
     public function generate(string $prompt, int $steps = 25, float $guidance = 7.5, ?Tensor $latents = null, int $seed = 0, int $height = 512, int $width = 512,
         ?callable $place = null, ?array $graphs = null, string $negative = ''): Tensor
@@ -102,8 +110,10 @@ final class StableDiffusion
         if ($place) foreach ($g as $n => $x) $g[$n] = $place($x, $n);
         $ids = array_merge($this->tokenizer->encode($negative), $this->tokenizer->encode($prompt));
         $hidden = $g['text']->compute(['tokens' => Buffer::fromString(pack('q*', ...$ids))->view(DType::Int64, [2, 77])])[0];
+        $hidden = $hidden->buffer->device->hostAccessible ? $hidden : $hidden->to(\Buffers\CpuDevice::get());
+        $hidden = Buffer::fromString(\Skein\contiguous($hidden)->getTensor()->buffer->toString())->view(DType::Float32, [1, ...$hidden->shape->toArray()]);   /* (one row: its pair) */
         $x = $latents ?? self::noise([1, 4, intdiv($height, 8), intdiv($width, 8)], $seed);
-        $f = fn(float $v) => Buffer::fromString(pack('g', $v))->view(DType::Float32, []);
+        $f = fn(float $v) => Buffer::fromString(pack('g', $v))->view(DType::Float32, [1]);
         foreach ($this->schedule($steps) as [$t, $at, $ap]) {
             $x = $g['unet']->compute(['x' => $x, 'hidden' => $hidden, 't' => $f($t), 'alpha' => $f($at), 'alpha_prev' => $f($ap), 'guidance' => $f($guidance)])[0];
         }
@@ -147,15 +157,15 @@ final class StableDiffusion
         $p = 'text_model.';
         $W = fn(string $n) => $this->te->get($p . $n);
         [$d, $heads, $eps] = [(int)$c['hidden_size'], (int)$c['num_attention_heads'], (float)($c['layer_norm_eps'] ?? 1e-5)];
-        $len = $tokens->shape[1];
+        [$b, $len] = $tokens->shape->toArray();   /* ($b: the batch, symbolic) */
         $x = take($W('embeddings.token_embedding.weight'), $tokens, 0) + slice($W('embeddings.position_embedding.weight'), [[0, $len]]);
         $lin = fn(Expression $x, string $n) => matmul($x, permute_dims($W("$n.weight"), [1, 0])) + $W("$n.bias");
-        $split = fn(Expression $y) => permute_dims(reshape($y, [2, $len, $heads, intdiv($d, $heads)]), [0, 2, 1, 3]);
+        $split = fn(Expression $y) => permute_dims(reshape($y, [$b, $len, $heads, intdiv($d, $heads)]), [0, 2, 1, 3]);
         for ($l = 0; $l < (int)$c['num_hidden_layers']; $l++) {
             $q = "encoder.layers.$l.";
             $hN = layer_norm($x, $W("{$q}layer_norm1.weight"), $W("{$q}layer_norm1.bias"), $eps);
             $a = attention($split($lin($hN, "{$q}self_attn.q_proj")), $split($lin($hN, "{$q}self_attn.k_proj")), $split($lin($hN, "{$q}self_attn.v_proj")), causal: true);
-            $x = $x + $lin(reshape(permute_dims($a, [0, 2, 1, 3]), [2, $len, $d]), "{$q}self_attn.out_proj");
+            $x = $x + $lin(reshape(permute_dims($a, [0, 2, 1, 3]), [$b, $len, $d]), "{$q}self_attn.out_proj");
             $hN = $lin(layer_norm($x, $W("{$q}layer_norm2.weight"), $W("{$q}layer_norm2.bias"), $eps), "{$q}mlp.fc1");
             $hN = ($c['hidden_act'] ?? 'quick_gelu') === 'quick_gelu' ? $hN * sigmoid($hN * 1.702) : gelu($hN);
             $x = $x + $lin($hN, "{$q}mlp.fc2");
@@ -179,14 +189,16 @@ final class StableDiffusion
         $half = intdiv($ch[0], 2);
         $shift = (float)($c['freq_shift'] ?? 0);
         $freqs = Buffer::fromString(pack('g*', ...array_map(fn($i) => \exp(-\log(10000.0) * $i / ($half - $shift)), range(0, $half - 1))))->view(DType::Float32, [1, $half]);
-        $ang = reshape($t, [2, 1]) * $freqs;
+        $nb0 = $x->shape[0];   /* (the batch: symbolic) */
+        $ang = reshape($t, [$nb0, 1]) * $freqs;
         $emb = ($c['flip_sin_to_cos'] ?? true) ? concat([cos($ang), sin($ang)], 1) : concat([sin($ang), cos($ang)], 1);
         $lin = fn(Expression $v, string $n, bool $bias = true) => $bias ? matmul($v, permute_dims($W("$n.weight"), [1, 0])) + $W("$n.bias") : matmul($v, permute_dims($W("$n.weight"), [1, 0]));
         $temb = $lin(silu($lin($emb, 'time_embedding.linear_1')), 'time_embedding.linear_2');
         $conv = fn(Expression $v, string $n, int $stride = 1) => conv2d($v, $W("$n.weight"), $W("$n.bias"), stride: $stride, padding: intdiv($this->un->shape("$n.weight")[2], 2));
-        $resnet = function (Expression $v, string $n) use ($W, $conv, $lin, $temb, $groups, $eps) {
+        $resnet = function (Expression $v, string $n) use ($W, $conv, $lin, $temb, $groups, $eps, $nb0) {
             $h = $conv(silu(group_norm($v, $groups, $W("$n.norm1.weight"), $W("$n.norm1.bias"), $eps)), "$n.conv1");
-            $h = $h + reshape($lin(silu($temb), "$n.time_emb_proj"), [2, $this->un->shape("$n.time_emb_proj.weight")[0], 1, 1]);
+            $p = $lin(silu($temb), "$n.time_emb_proj");
+            $h = $h + reshape($p, [$p->shape[0], $this->un->shape("$n.time_emb_proj.weight")[0], 1, 1]);
             $h = $conv(silu(group_norm($h, $groups, $W("$n.norm2.weight"), $W("$n.norm2.bias"), $eps)), "$n.conv2");
             return ($this->un->has("$n.conv_shortcut.weight") ? $conv($v, "$n.conv_shortcut") : $v) + $h;
         };

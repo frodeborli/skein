@@ -29,8 +29,31 @@ namespace sk {
 
 thread_local bool tl_ctl_unclaimed = false;
 
+/* a callback (sk_callback): the binding's function, and the types of its results as declared (unknown parts: the first operand's) */
+struct CbDef {
+	sk_callback_fn fn = nullptr;
+	void *user_data = nullptr;
+	void (*free_user_data)(void *) = nullptr;
+	std::vector<int32_t> dtype, ndim;             /* per result: SK_DTYPE_UNKNOWN / -1: the first operand's */
+	std::vector<std::vector<int64_t>> dims;
+	~CbDef() { if (free_user_data) free_user_data(user_data); }
+	std::vector<Type> outputs(sk_expr *const *ops, uint32_t n) const
+	{
+		std::vector<Type> r;
+		for (size_t k = 0; k < dtype.size(); k++) {
+			Type t;
+			t.dtype = dtype[k] >= 0 ? dtype[k] : n ? ops[0]->t.dtype : -1;
+			t.ndim = ndim[k] >= 0 ? ndim[k] : n ? ops[0]->t.ndim : -1;
+			for (int a = 0; a < t.ndim && a < MAX_NDIM; a++) t.dims[a] = ndim[k] >= 0 ? dims[k][a] : ops[0]->t.dims[a];
+			r.push_back(t);
+		}
+		return r;
+	}
+};
+
 struct CtlDef {
 	int kind = 0;
+	std::shared_ptr<CbDef> cb;       /* CALLBACK: the function */
 	std::vector<sk_expr *> params;   /* held: n0 explicit parameters, then nf hoisted values */
 	std::vector<sk_expr *> roots;    /* held: WHILE_LOOP: predicate, next carries (n0); COND: true results, false results; CUSTOM_VJP: results */
 	uint32_t n0 = 0, nf = 0;
@@ -138,7 +161,7 @@ std::vector<sk_expr *> topo(const std::vector<sk_expr *> &roots, const std::unor
 	return order;
 }
 
-const char *kind_name(int k) { return k == SKOP_WHILE_LOOP ? "while_loop" : k == SKOP_COND ? "cond" : "custom_vjp"; }
+const char *kind_name(int k) { return k == SKOP_WHILE_LOOP ? "while_loop" : k == SKOP_COND ? "cond" : k == SKOP_CALLBACK ? "callback" : "custom_vjp"; }
 
 sk_expr *result_of(sk_context *ctx, sk_expr *x, uint32_t k)
 {
@@ -299,6 +322,10 @@ bool is_pred(const sk_expr *p) { return p && p->t.dtype == SK_BOOL && p->t.ndim 
 
 bool ctl_retype(const sk_expr *like, sk_expr *const *ops, uint32_t n, std::vector<Type> &outs)
 {
+	if (like->op == SKOP_CALLBACK) {   /* (its results follow its operands where they are not declared: a hole filled later) */
+		outs = like->ext->ctl->cb->outputs(ops, n);
+		return true;
+	}
 	if (n != like->n) { fail(SK_E_VALUE, "%s(): %u operands, the node has %u", like->ext->name.c_str(), n, like->n); return false; }
 	for (uint32_t k = 0; k < n; k++) if (!same_type(ops[k]->t, like->in[k]->t)) { fail(SK_E_TYPE, "%s(): operand %u has another type than the node was made for", like->ext->name.c_str(), k); return false; }
 	outs = like->ext->outputs;
@@ -320,7 +347,7 @@ bool ctl_view(const sk_expr *x, CtlView &v)
 bool ctl_decompose(sk_context *ctx, const sk_expr *x, const std::vector<sk_expr *> &ops, std::vector<sk_expr *> &outs)
 {
 	const CtlDef &sd = *x->ext->ctl;
-	if (sd.kind != SKOP_CUSTOM_VJP) {
+	if (sd.kind != SKOP_CUSTOM_VJP) {   /* (a callback likewise: libskein calls it between the parts) */
 		tl_ctl_unclaimed = true;
 		fail(SK_E_UNSUPPORTED, "%s() has no decomposition: the backend does not claim it (libskein runs the graph in parts around it)", kind_name(sd.kind));
 		return false;
@@ -335,12 +362,12 @@ bool ctl_inside(const sk_expr *x, std::unordered_map<const sk_expr *, bool> &mem
 {
 	auto it = memo.find(x);
 	if (it != memo.end()) return it->second;
-	bool r = x->op == SKOP_WHILE_LOOP || x->op == SKOP_COND;
+	bool r = x->op == SKOP_WHILE_LOOP || x->op == SKOP_COND || x->op == SKOP_CALLBACK;
 	memo[x] = r;
 	if (!r && (x->op == SKOP_SCAN || x->op == SKOP_CUSTOM_VJP)) {
 		std::vector<sk_expr *> roots;
 		if (x->op == SKOP_SCAN) { ScanView v; scan_view(x, v); roots = v.roots; } else roots = x->ext->ctl->roots;
-		for (sk_expr *e : topo(roots)) if (e != x && (e->op == SKOP_WHILE_LOOP || e->op == SKOP_COND || ((e->op == SKOP_SCAN || e->op == SKOP_CUSTOM_VJP) && ctl_inside(e, memo)))) { r = true; break; }
+		for (sk_expr *e : topo(roots)) if (e != x && (e->op == SKOP_WHILE_LOOP || e->op == SKOP_COND || e->op == SKOP_CALLBACK || ((e->op == SKOP_SCAN || e->op == SKOP_CUSTOM_VJP) && ctl_inside(e, memo)))) { r = true; break; }
 		memo[x] = r;
 	}
 	return r;
@@ -543,6 +570,7 @@ bool custom_vjp(sk_context *ctx, sk_expr *x, const std::vector<sk_expr *> &gk, c
 bool ctl_vjp(sk_context *ctx, sk_expr *x, const std::vector<sk_expr *> &gk, const std::vector<bool> &need, std::vector<sk_expr *> &share)
 {
 	share.assign(x->n, nullptr);
+	if (x->op == SKOP_CALLBACK) return true;   /* gradients stop at a callback: its operands get none from it */
 	bool ok = x->op == SKOP_COND ? cond_vjp(ctx, x, gk, need, share) : x->op == SKOP_WHILE_LOOP ? while_vjp(ctx, x, gk, need, share) : custom_vjp(ctx, x, gk, need, share);
 	if (!ok) for (sk_expr *&e : share) if (e) { release(e); e = nullptr; }
 	return ok;
@@ -597,13 +625,31 @@ std::shared_ptr<CtlPlan> make_plan(sk_graph *g, const std::vector<uint32_t> &req
 	std::map<const sk_expr *, sk_expr *> repl;   /* the results of the parts made so far -> their Inputs */
 	std::vector<sk_expr *> order = topo(roots);
 	std::unordered_map<const sk_expr *, std::vector<sk_expr *>> results;   /* a node -> its RESULT nodes in the graph */
-	for (sk_expr *e : order) if (e->op == SKOP_RESULT && (e->in[0]->op == SKOP_WHILE_LOOP || e->in[0]->op == SKOP_COND)) results[e->in[0]].push_back(e);
+	for (sk_expr *e : order) if (e->op == SKOP_RESULT && (e->in[0]->op == SKOP_WHILE_LOOP || e->in[0]->op == SKOP_COND || e->in[0]->op == SKOP_CALLBACK)) results[e->in[0]].push_back(e);
 	for (sk_expr *x : order) {
-		if (x->op != SKOP_WHILE_LOOP && x->op != SKOP_COND) continue;
+		if (x->op != SKOP_WHILE_LOOP && x->op != SKOP_COND && x->op != SKOP_CALLBACK) continue;
 		const CtlDef &sd = *x->ext->ctl;
 		auto st = std::make_unique<CtlStep>();
 		st->x = x;
 		uint64_t id = serial.fetch_add(1);
+		if (x->op == SKOP_CALLBACK) {   /* its operands (a part of their own, if it has any), then the call; its results inputs of the later parts */
+			if (x->n) {
+				std::vector<sk_expr *> ops(x->in, x->in + x->n), r;
+				if (!substitute(ctx, nullptr, 0, ops, r, nullptr, nullptr, &repl)) return nullptr;
+				if (!(st->ops = part(g, r))) return nullptr;
+			}
+			for (uint32_t j = 0; j < x->ext->outputs.size(); j++) {
+				char role[32];
+				snprintf(role, sizeof role, "r%u", j);
+				sk_expr *in = new_input(ctx, x->ext->outputs[j], role, id);
+				if (!in) return nullptr;
+				pl->held.push_back(in);
+				st->res.push_back(in->name);
+				for (sk_expr *r : results[x]) if ((uint32_t)r->iv[0] == j) repl[r] = in;
+			}
+			pl->steps.push_back(std::move(st));
+			continue;
+		}
 		if (x->op == SKOP_WHILE_LOOP) {   /* the carries the graph reads: the caller's, the counter, a stack only where a result reads it */
 			std::vector<bool> lv(sd.n0, false);
 			for (uint32_t j = 0; j < sd.n0; j++) lv[j] = j < sd.nout || (int32_t)j == sd.counter;
@@ -734,7 +780,7 @@ bool graph_has_ctl(sk_graph *g)
 	if (g->ctl < 0) {
 		std::unordered_map<const sk_expr *, bool> memo;
 		g->ctl = 0;
-		for (sk_expr *e : topo(g->outs)) if (SKOP_IS_NAMED(e->op) && (e->op == SKOP_WHILE_LOOP || e->op == SKOP_COND || ((e->op == SKOP_SCAN || e->op == SKOP_CUSTOM_VJP) && ctl_inside(e, memo)))) { g->ctl = 1; break; }
+		for (sk_expr *e : topo(g->outs)) if (SKOP_IS_NAMED(e->op) && (e->op == SKOP_WHILE_LOOP || e->op == SKOP_COND || e->op == SKOP_CALLBACK || ((e->op == SKOP_SCAN || e->op == SKOP_CUSTOM_VJP) && ctl_inside(e, memo)))) { g->ctl = 1; break; }
 	}
 	return g->ctl > 0;
 }
@@ -760,6 +806,31 @@ sk_status ctl_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const s
 		CtlStep &st = *stp;
 		const CtlDef &sd = *st.x->ext->ctl;
 		std::vector<TV> ops, res;
+		if (st.x->op == SKOP_CALLBACK) {
+			if (st.ops && !run_part(st.ops, caller, mine, ops)) return last_status();
+			std::vector<TV> host;   /* (the function reads them on the host) */
+			std::vector<const DLManagedTensorVersioned *> in;
+			for (TV &t : ops) {
+				if (device_is_host(t->dl_tensor.device)) host.push_back(t);
+				else {
+					DLManagedTensorVersioned *h = nullptr;
+					if (sk_transfer(ctx, t.get(), "cpu", &h) != SK_OK) return last_status();
+					host.push_back(owned(h));
+				}
+				in.push_back(host.back().get());
+			}
+			size_t no = sd.cb->dtype.size();
+			std::vector<DLManagedTensorVersioned *> out(no, nullptr);
+			clear_error();
+			sk_status cs = sd.cb->fn(sd.cb->user_data, in.data(), in.size(), out.data(), no);
+			for (size_t j = 0; j < no; j++) {
+				if (cs == SK_OK && !out[j]) cs = fail(SK_E_VALUE, "callback: result %zu was not given", j);
+				if (out[j]) res.push_back(owned(out[j]));
+			}
+			if (cs != SK_OK) return last_status() != SK_OK ? last_status() : fail(cs, "callback: the function failed");
+			for (size_t j = 0; j < st.res.size() && j < res.size(); j++) mine[st.res[j]] = res[j];
+			continue;
+		}
 		if (!run_part(st.ops, caller, mine, ops)) return last_status();
 		std::map<std::string, TV> p;   /* the body's parameters */
 		if (st.x->op == SKOP_COND) {
@@ -816,6 +887,60 @@ sk_status check_params(const char *what, sk_expr *const *p, size_t n, std::unord
 	}
 	return SK_OK;
 }
+}
+
+extern "C" SK_API sk_status sk_callback(sk_context *ctx, const sk_callback_def *def, const sk_value *operands, size_t n, sk_expr **out, size_t nout)
+{
+	if (!ctx || !def || !def->fn || !out || (n && !operands)) return fail(SK_E_INVALID_ARGUMENT, "sk_callback(): NULL argument");
+	if (def->noutputs == 0) return fail(SK_E_VALUE, "callback(): no results");
+	if (nout < def->noutputs) return fail(SK_E_INVALID_ARGUMENT, "callback() has %zu results: no room for them", def->noutputs);
+	std::vector<sk_expr *> ops;
+	for (size_t k = 0; k < n; k++) {
+		if (operands[k].kind != SK_VALUE_EXPR || !operands[k].u.expr) return fail(SK_E_INVALID_ARGUMENT, "callback(): operand %zu must be an expression", k);
+		ops.push_back(operands[k].u.expr);
+	}
+	auto cb = std::make_shared<CbDef>();
+	for (size_t j = 0; j < def->noutputs; j++) {
+		int32_t nd = def->output_ndims ? def->output_ndims[j] : -1;
+		if (nd > MAX_NDIM) return fail(SK_E_VALUE, "callback(): result %zu has %d dimensions (at most %d)", j, nd, MAX_NDIM);
+		cb->dtype.push_back(def->output_dtypes ? (int32_t)def->output_dtypes[j] : -1);
+		cb->ndim.push_back(nd);
+		std::vector<int64_t> d;
+		for (int32_t a = 0; a < nd; a++) d.push_back(def->output_dims && def->output_dims[j] ? def->output_dims[j][a].value : -1);
+		cb->dims.push_back(d);
+		if (!n && (cb->dtype.back() < 0 || nd < 0))   /* (no operand to take them from: a program of unknown types is nothing a backend can claim) */
+			return fail(SK_E_VALUE, "callback(): a callback without operands needs its result's dtype and rank declared (result %zu)", j);
+	}
+	clear_error();
+	auto sd = std::make_shared<CtlDef>();
+	sd->kind = SKOP_CALLBACK;
+	sd->nout = (uint32_t)def->noutputs;
+	sd->cb = cb;
+	auto ext = std::make_shared<Ext>();
+	ext->name = "callback";
+	ext->ctl = sd;
+	ext->ctx = ctx;
+	{
+		sk_attr a;
+		memset(&a, 0, sizeof a);
+		a.name = "nout"; a.kind = SK_ATTR_INT; a.u.i = sd->nout;
+		ext->attrs.copy_from(&a, 1);
+	}
+	ext->outputs = cb->outputs(ops.data(), (uint32_t)ops.size());
+	char key[64];
+	snprintf(key, sizeof key, "callback.%p", (void *)cb.get());   /* (each function its own: plans of two never merge) */
+	ext->key = key;
+	cb->fn = def->fn;   /* (set last: the user data is ours to free from here on) */
+	cb->user_data = def->user_data;
+	cb->free_user_data = def->free_user_data;
+	std::vector<sk_expr *> in;
+	for (sk_expr *e : ops) in.push_back(retain(e));
+	Type t;
+	sk_expr *x = expr_new(ctx, SKOP_CALLBACK, t, in.data(), (uint32_t)in.size(), nullptr, 0, 0);
+	x->ext = ext;
+	for (size_t k = 0; k < def->noutputs; k++) out[k] = result_of(ctx, x, (uint32_t)k);
+	release(x);
+	return SK_OK;
 }
 
 extern "C" SK_API sk_status sk_while_loop(sk_context *ctx, sk_expr *cond_output, sk_expr *const *body_outputs, sk_expr *const *carry_params, size_t ncarry,

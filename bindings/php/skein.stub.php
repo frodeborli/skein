@@ -91,6 +91,10 @@ enum Op: string
     case WhileLoop = 'while_loop';
     case Cond = 'cond';
     case CustomVjp = 'custom_vjp';
+    /** x limited to [min, max] (NaN stays NaN) */
+    case Clamp = 'clamp';
+    /** your code on real numbers between the compiled parts (Skein\Callback) */
+    case Callback = 'callback';
     /** a captured tensor that is not a Buffers\Tensor: a block-quantised one (quantized()) */
     case Tensor = 'tensor';
 }
@@ -113,20 +117,24 @@ enum Op: string
  *
  * @implements \ArrayAccess<int, Expression>
  */
-class Expression implements \Buffers\TensorInterface, \ArrayAccess
+abstract class Expression implements \Buffers\TensorInterface, \ArrayAccess
 {
     /**
-     * For a class that extends Expression (a layer): this object becomes $op when it is an Expression, the one it built (the same node: an
-     * operation that reads this object reads it, and walking a graph through `operands` finds this object); or the operation named $op, built by
-     * the function of that name in Skein\ with $operands and $attributes as its arguments, by position or by parameter name
-     * (`parent::__construct('matmul', ['a' => $a, 'b' => $b])`). What it was built from (its Parameters, the expressions it is built on) lives as
-     * long as it does.
+     * A class of yours becomes what its chain builds (docs/design/expressions.md, section 6): where it starts, then what happens next.
+     * $start: an Expression, a Tensor or another TensorInterface (its holes stay open); null or a string, a hole of that name (null: an
+     * unnamed one); a Closure with parameters, a Callback whose parameters are holes named after them; a Closure without parameters, a
+     * data source called on every compute. Each of $then: a Closure, a Callback of the result before it (real numbers, on every compute);
+     * or an Expression with exactly one open hole, a fixed stage: the hole is filled with the result before it. A stage with no or several
+     * open holes is a ValueError naming them; a Closure that takes Expressions is one too ("call it directly instead"). (The TensorInterface
+     * of ext-buffers stands for the design's TensorAggregate until ext-buffers has that interface.)
      */
-    protected function __construct(Expression|string $op, array $operands = [], array $attributes = []) {}
+    protected function __construct(\Closure|Expression|\Buffers\TensorInterface|\Buffers\Tensor|string|null $start, \Closure|Expression ...$then) {}
+    /** The same chain outside a class: the Expression it builds (a Closure start: a Callback). */
+    public static function of(\Closure|Expression|\Buffers\TensorInterface|\Buffers\Tensor|string|null $start, \Closure|Expression ...$then): Expression {}
     /**
      * Its numbers: compute() with no inputs given. An Expression with open holes (Inputs that are not Parameters) throws a ValueError naming them.
      */
-    public function getTensor(): \Buffers\Tensor {}
+    final public function getTensor(): \Buffers\Tensor {}
     /**
      * Computes the value. $inputs maps input names to Tensors. The plan is cached by the structure of the expression (ops, attributes,
      * dtypes, shapes), never by the values of captured Tensors. If the expression is itself an Input or a Tensor operand
@@ -138,14 +146,21 @@ class Expression implements \Buffers\TensorInterface, \ArrayAccess
      * captured: the result is the same as if it did not alias them (an in-place update).
      */
     public function computeInto(\Buffers\Tensor $out, array $inputs = []): void {}
+    /**
+     * The counters of the graph compute() runs (Graph::stats()'s: its plans, and with an input dimension named batch the coalesced runs and
+     * calls). compute() runs one graph per recipe in a request: fibers computing this Expression, or one built alike on the same Parameters
+     * and tensors, share its plan and its queue, and their calls coalesce as Graph::compute()'s do.
+     */
+    public function stats(): array {}
     /** its value now (Skein\eager()'s backend, else the reference backend), a host Tensor; null while an input has no value (Skein\eager() binds them) */
     public function value(): ?\Buffers\Tensor {}
     /** the values, when they can be computed (json), else what the expression is */
     public function __toString(): string {}
     /**
-     * A new Expression with inputs substituted by Expressions, Tensors or scalars, keyed by input name.
+     * A new Expression with holes filled by Expressions, Tensors or scalars: keyed by the hole's name (an array), or by the hole itself (an
+     * SplObjectStorage of Input => value: unnamed holes). A string as the value renames the hole (['a' => 'x']: a new Input named x).
      */
-    public function withInputs(array $bindings): Expression {}
+    public function withInputs(array|\SplObjectStorage $bindings): Expression {}
     /** Whether $offset is an int (it is not checked against the shape). */
     public function offsetExists(mixed $offset): bool {}
     /** A lazy slice along the first axis, like Tensor indexing: the axis is dropped. $offset must be an int in range, like Tensor indexing. */
@@ -157,36 +172,60 @@ class Expression implements \Buffers\TensorInterface, \ArrayAccess
 }
 
 /**
+ * One operation of Skein's: one node (sealed: only Skein's classes extend it). The operations of the table have classes of their own
+ * (Skein\MatMul, Skein\Add, ...: ops.stub.php, generated); new Operation('name', ...) builds any operation by the function of that name in
+ * Skein\, its operands and settings as that function's arguments, by position or by parameter name. An operand given as null or a string is
+ * a hole (an Input of that name; null: the operand's name). Every node Skein makes (gradients, ONNX imports) is an object of its operation's class.
+ */
+class Operation extends Expression
+{
+    public function __construct(string $op, array $operands = [], array $settings = []) {}
+}
+
+/**
  * A hole in an Expression: a placeholder for a Tensor that is supplied to compute() (or an Expression: withInputs()), by its name. Holes are
  * objects: two Input objects with the same name are different holes, and two of them in one Expression are an error when it is computed;
- * sharing a hole means passing the same Input.
+ * sharing a hole means passing the same Input. An unnamed Input is filled by a chain or by withInputs() with the Input itself; one still
+ * open at compute is an error that asks to give it a name.
  */
-class Input extends Expression
+final class Input extends Expression
 {
     /**
      * $shape: a list of ints, nulls and strings; a null dimension is unknown (symbolic), a string too, and its name is kept (it shows in
      * Expression::$attributes["dims"]); a null $shape is an unknown rank.
      */
-    public function __construct(string $name, ?\Buffers\DType $dtype = null, ?array $shape = null) {}
+    public function __construct(?string $name = null, ?\Buffers\DType $dtype = null, ?array $shape = null) {}
 }
 
 /**
- * An Input that keeps its numbers (docs/glossary.md): a weight. Computing an Expression reads its current value; a Trainer finds the
- * Parameters of an Expression by walking it and updates the values of the trainable ones after each step. Its name is for people and files
- * (state_dict names: "fc1.weight"); its hole is filled by itself, so Parameters of one name in one Expression are no error (in the graph its
- * input is named "<name>#<n>"). compute(['<name>' => $t]) and withInputs(['<name>' => ...]) replace it, when one Parameter of the
- * Expression has that name.
+ * Numbers training may change (docs/glossary.md): a weight. Not a hole: computing reads its current value. A Trainer finds the Parameters
+ * of an Expression by walking it and updates the trainable ones after each step. Its name, for people and files, is optional: skein-std's
+ * parameters() names it by the property path that holds it (conv1.weight, like PyTorch); $name overrides that. In the graph its input is
+ * named "<name>#<n>" (or "parameter#<n>"); compute(['<name>' => $t]) and withInputs(['<name>' => ...]) replace a named one.
  */
-final class Parameter extends Input
+final class Parameter extends Expression
 {
-    /** its numbers now (the dtype and shape of the first ones: a value of another dtype or shape is an error when it is computed) */
+    /** its numbers now (the dtype and shape of the first ones: assign() checks the shape) */
     public \Buffers\Tensor $value;
-    /** false: not trained by gradients (batch norm's running statistics, an Rng's counter, the training flag) */
+    /** false: not trained by gradients (batch norm's running statistics, an Rng's counter) */
     public bool $trainable = true;
     /** a Parameter that is not trained: its next value, computed with each training step and written into it after it (batch norm's running statistics) */
     public ?Expression $update = null;
 
-    public function __construct(string $name, \Buffers\Tensor $value, bool $trainable = true) {}
+    public function __construct(\Buffers\Tensor $value, ?string $name = null, bool $trainable = true) {}
+    /** new numbers of its shape (a ValueError otherwise), converted to its dtype */
+    public function assign(\Buffers\Tensor $value): void {}
+}
+
+/**
+ * Your code on real numbers between the compiled parts (skein_callback in the core): on every compute, $compute gets its operands as
+ * Tensors (on the host) and returns a Tensor, or an Expression without holes that is computed at once (its plan cached by its structure;
+ * Parameters in it are not trained: a warning). Its holes are named after the Closure's parameters. Its result's dtype and shape default to
+ * the first operand's. Gradients stop at a callback ($gradient: not yet supported). A recipe that cannot be saved (save() refuses it).
+ */
+final class Callback extends Expression
+{
+    public function __construct(\Closure $compute, ?\Closure $gradient = null, ?\Buffers\DType $dtype = null, ?array $shape = null) {}
 }
 
 /**
@@ -509,6 +548,11 @@ function silu(\Buffers\Tensor|Expression $x): Expression {}
 function gelu(\Buffers\Tensor|Expression $x, bool $approximate = false): Expression {}
 /** log(1 + exp(x)) */
 function softplus(\Buffers\Tensor|Expression $x): Expression {}
+/**
+ * $x limited to [$min, $max] (torch.clamp; a null limit: none on that side). NaN stays NaN; an integer $x takes the limits rounded inwards;
+ * $min above $max is a ValueError. For limits that are tensors: maximum() and minimum()
+ */
+function clamp(\Buffers\Tensor|Expression|int|float $x, int|float|null $min = null, int|float|null $max = null): Expression {}
 /**
  * rotary position embedding of the first $rotaryDim features (0: all) of x [.., T, D] at integer $positions (broadcastable against x without its last axis, e.g. [T]):
  * frequencies 1 / $theta^(2i / rotaryDim) (Float32), divided by $scaling['freq_factors'] (Float32 [rotaryDim / 2]: Llama 3's rope_freqs, LongRoPE's short or long

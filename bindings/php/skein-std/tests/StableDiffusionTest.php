@@ -55,3 +55,50 @@ t('models: Stable Diffusion (bk-sdm-tiny) generates diffusers\' image (128 x 128
         check(count($got) === count($want) && $mean < 0.03 && $mx < 0.5, "$dev: the image differs from diffusers' (largest $mx, mean $mean)");
     }
 });
+
+/* round 58: fibers generating at once with the same graphs: their denoising steps coalesce (the unet graph's rows: each its own step, prompt and
+ * guidance; the pair of classifier-free guidance inside each row), and each image is the one it is alone: within the gate's bounds above, or
+ * (ggml-cuda, whose flash attention stages keys and values as Float16 and whose products differ by batch size) no further from it than the
+ * device's own solo image is from the CPU's. Round 58 on the 3090: the CPU within 3e-3 (mean 1e-4), ggml-cuda mean 0.004 to 0.036 (its solo
+ * images are 0.09 from the CPU's at guidance 9) */
+t('models: Stable Diffusion (bk-sdm-tiny): three fibers generating at once (other prompts, guidance and step counts) coalesce into fewer UNet runs, and each image is its solo generation', function () {
+    $d = getenv('SD_DIR') ?: '';
+    if (!is_file("$d/model_index.json")) { echo "     (skipped: set SD_DIR)\n"; return; }
+    $devs = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($x) => !str_starts_with($x, 'ggml-rpc')));
+    if (!$devs) { echo "     (skipped: no ggml backend)\n"; return; }
+    ini_set('memory_limit', '-1');
+    $sd = new StableDiffusion($d);
+    $prev = Skein\Context::default();
+    Skein\Context::setDefault((new Skein\Context(priority: 'accurate'))->withDeterministic(false)->withBatching('dynamic', 8));
+    try {
+        $cpuSolo = null;
+        foreach (array_unique([...array_slice(array_filter($devs, fn($x) => str_starts_with($x, 'ggml-cpu')), 0, 1), $devs[0]]) as $dev) {
+            $graphs = array_map(fn($g) => $g->withBackend('ggml', ['device' => $dev]), $sd->graphs(64, 64));
+            $jobs = [['a red apple on a wooden table', 4, 7.5, 1], ['a blue car in the rain', 3, 5.0, 2], ['a green forest at dawn', 5, 9.0, 3]];
+            $gen = fn(array $j) => $sd->generate($j[0], $j[1], $j[2], seed: $j[3], height: 64, width: 64, graphs: $graphs);
+            $host = fn($t) => unpack('g*', ($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get()))->buffer->toString());
+            $counts = fn() => $graphs['unet']->stats()['batching'];
+            $c0 = $counts();
+            $solo = array_map(fn($j) => $host($gen($j)), $jobs);
+            $c1 = $counts();
+            $cpuSolo ??= str_starts_with($dev, 'ggml-cpu') ? $solo : null;
+            [$res] = run_fibers(array_map(fn($j) => fn() => $host($gen($j)), $jobs));
+            $c2 = $counts();
+            $steps = array_sum(array_column($jobs, 1));
+            $runs = fn($a, $b) => ($b['coalesced_runs'] - $a['coalesced_runs']) + $steps - ($b['coalesced_calls'] - $a['coalesced_calls']);
+            printf("     %s: UNet runs alone %d, at once %d (%d steps)\n", $dev, $runs($c0, $c1), $runs($c1, $c2), $steps);
+            check($runs($c0, $c1) === $steps && $runs($c1, $c2) < $steps, "$dev: runs alone {$runs($c0, $c1)}, at once {$runs($c1, $c2)}, of $steps steps");
+            foreach ($jobs as $k => $j) {
+                $mx = 0; $sum = 0;
+                foreach ($solo[$k] as $i => $w) { $e = abs($res[$k][$i] - $w); $mx = max($mx, $e); $sum += $e; }
+                $mean = $sum / count($solo[$k]);
+                $own = 0.0;   /* (how far the device's solo image is from the CPU's) */
+                if ($cpuSolo !== null && $cpuSolo !== $solo) { foreach ($solo[$k] as $i => $w) $own += abs($w - $cpuSolo[$k][$i]); $own /= count($solo[$k]); }
+                printf("     %s: image %d (\"%s\", %d steps, guidance %.1f): largest difference to its solo %.3g, mean %.3g (its solo to the CPU's: mean %.3g)\n", $dev, $k, $j[0], $j[1], $j[2], $mx, $mean, $own);
+                check(($mean < 0.03 && $mx < 0.5) || $mean <= $own, "$dev: image $k differs from its solo generation (largest $mx, mean $mean; its solo from the CPU's $own)");
+            }
+        }
+    } finally {
+        Skein\Context::setDefault($prev);
+    }
+});

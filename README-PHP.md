@@ -18,7 +18,10 @@ The words this document and the code use, in short ([docs/glossary.md](docs/glos
   (`compute()`, `getTensor()`). It has a readable `op` and `operands`.
 - An **Input** is a named hole in an Expression, filled with numbers at compute time or with another Expression (`withInputs()`). Holes are
   objects: two Inputs of one name in one Expression are an error; sharing a hole is passing the same Input.
-- A **Parameter** is an Input that keeps its numbers (a weight): computing reads its value, training updates it.
+- A **Parameter** is a Tensor training may change (a weight), its own class: computing reads its value, training updates it. It is named
+  by the property holding it (`conv1.weight`), as PyTorch names a state_dict.
+- An **Operation** is one primitive node, a generated class per operation (`Skein\MatMul`, `Skein\Add`); a **Callback** runs PHP on the
+  numbers on every compute. A class of yours extending Expression builds a chain of them (docs/design/expressions.md).
 - A **layer** is an Expression built with its own Parameters (`new Linear(8, 16)`: a hole `x`, Parameters weight and bias); there is no
   layer base class, `Linear` extends Expression. Layers are built on each other; a network is a class extending Expression that builds one,
   or a PHP function that returns one.
@@ -344,7 +347,7 @@ $train = new Trainer($y, loss: fn($out, $batch) => mse_loss($out, $batch['y']), 
 for ($step = 0; $step < 100; $step++) $loss = $train->step(['x' => $data, 'y' => $target]);
 ```
 
-The Trainer finds the Parameters by walking the Expression and updates the trainable ones. A batch fills the model's holes by name (`x`); its other entries are Inputs of the loss (`$batch['y']`). A network of its own is a class that extends Expression: its constructor builds the layers on its input and passes the last to `parent::__construct()` (`examples/train_cnn.php`). Name the layers (`name: 'conv1'`) and their Parameters are named as PyTorch names them:
+The Trainer finds the Parameters by walking the Expression and updates the trainable ones. A batch fills the model's holes by name (`x`); its other entries are Inputs of the loss (`$batch['y']`). A network of its own is a class that extends Expression: its constructor builds the layers on its input and passes the last to `parent::__construct()` (`examples/train_cnn.php`). Keep the layers in properties and their Parameters are named as PyTorch names them (`$this->conv1`: `conv1.weight`):
 
 ```php
 use Skein\{Expression, Input};
@@ -353,16 +356,16 @@ use function Skein\{cross_entropy, relu, reshape, seed};
 
 final class Net extends Expression
 {
-    public Conv2d $conv1;
-    public BatchNorm2d $bn1;
-    public Linear $fc;
+    public readonly Conv2d $conv1;
+    public readonly BatchNorm2d $bn1;
+    public readonly Linear $fc;
 
     public function __construct(Expression $images)
     {
-        $this->conv1 = new Conv2d(1, 8, 3, $images, padding: 1, name: 'conv1');
-        $this->bn1 = new BatchNorm2d(8, $this->conv1, name: 'bn1');
+        $this->conv1 = new Conv2d(1, 8, 3, $images, padding: 1);
+        $this->bn1 = new BatchNorm2d(8, $this->conv1);
         $h = new MaxPool2d(2, relu($this->bn1));
-        $this->fc = new Linear(8 * 4 * 4, 2, reshape($h, [64, 8 * 4 * 4]), name: 'fc');
+        $this->fc = new Linear(8 * 4 * 4, 2, reshape($h, [64, 8 * 4 * 4]));
         parent::__construct($this->fc);                   // the object is the Expression it built
     }
 }
@@ -371,13 +374,13 @@ seed(1);                                                   // the same starting 
 $net = new Net(new Input('images', DType::Float32, [64, 1, 8, 8]));
 $train = new Trainer($net, loss: fn($scores, $b) => cross_entropy($scores, $b['labels']), optimizer: new AdamW(lr: 0.01));
 for ($step = 0; $step < 60; $step++) $train->step($batch);   // $batch: ['images' => ..., 'labels' => ...]
-$scores = $net->compute(['images' => $batch['images']]);     // not training: batch norm on its running statistics, no dropout
+$scores = $net->compute(['images' => $batch['images'], 'training' => false]);   // not training: batch norm on its running statistics, no dropout
 ```
 
 - The layers: `Linear`, `Conv2d`, `BatchNorm2d`, `LayerNorm`, `GroupNorm`, `Dropout`, `Embedding`, `LSTM`, `GRU`, `MultiheadAttention`, `TransformerBlock`, `MaxPool2d`, `AvgPool2d`, `Flatten`, `ReLU`, `GELU`, `SiLU`. A layer's constructor takes its input (an Expression, or the name of its hole; `Linear`, `LayerNorm`, `Embedding` and the activations make a hole of their own without one). Those that compute over a known shape (convolutions, pooling, `GroupNorm`, the recurrent layers, attention) need an input whose shape they can read. The activations are also functions: `Skein\relu`, `gelu`, `silu`, `leaky_relu`, `elu`, `tanh`, `sigmoid`.
 - Holes are objects: `add(new Linear(8, 4), new Linear(8, 4))` has two holes named `x`, an error that says to name them (`new Linear(8, 4, 'left')`); sharing one is passing the same Input (`$x = new Input(...); add(new Linear(8, 8, $x), $x)`). The same weights on another input: `$layer->withInputs(['x' => $other])`.
-- Names: a layer's `name:` prefixes its Parameters' names, so a network named as PyTorch names its modules has PyTorch's `state_dict()` names: `conv1.weight`, `bn1.running_mean`; a composite layer passes its name on (`new TransformerBlock(..., name: 'blocks.0')`: `blocks.0.ln1.weight`). `Skein\nn\parameters($expression)` finds the Parameters of any Expression by walking it (`trainable: false`: batch norm's running statistics, PyTorch's buffers), `Skein\nn\state_dict($net)` gives their numbers (not an Rng's seed and counter) and `Skein\nn\load_state_dict($net, 'model.safetensors')` loads a checkpoint PyTorch saved for the same network (strict; `strict: false` loads what matches). A second Parameter of a name is `<name>#2`: training works, saving and loading ask to name the layers apart.
-- Training or not: the Bool Parameter `Skein\nn\training()`, false; Dropout and BatchNorm2d read it. A Trainer's step computes with it true. Batch norm's running statistics are Parameters that are not trained (`trainable: false`); their `update` is their next value, which the step writes into them.
+- Names: Parameters are named by the property paths that hold them, as PyTorch names a module's: `$this->conv1` gives `conv1.weight`, an array `$this->blocks[0]->fc` gives `blocks.0.fc.weight`, so a network built as PyTorch's has PyTorch's `state_dict()` names. A layer's `name:` overrides (`new TransformerBlock(..., name: 'blocks.0')`: `blocks.0.ln1.weight`); a Parameter no property holds is `parameter.<n>`. `Skein\nn\parameters($expression)` finds the Parameters of any Expression by walking it (`trainable: false`: batch norm's running statistics, PyTorch's buffers), `Skein\nn\state_dict($net)` gives their numbers (not an Rng's seed and counter) and `Skein\nn\load_state_dict($net, 'model.safetensors')` loads a checkpoint PyTorch saved for the same network (strict; `strict: false` loads what matches). Two Parameters of one name are an error.
+- Training or not: a Bool Input named `training`, which Dropout and BatchNorm2d read. A Trainer's step fills it with true; `compute()` of a model that reads it is given `'training' => false` (or true). Batch norm's running statistics are Parameters that are not trained (`trainable: false`); their `update` is their next value, which the step writes into them.
 - Several outputs: a layer is its first; `outputs()` gives them all (`LSTM`: [outputs, h, c]). A model of several outputs is a Graph: `new Trainer(new Graph(['x' => $vae, 'mu' => $vae->mu]), loss: fn($o, $b) => ...)`.
 - Random numbers: a layer given no `Skein\train\Rng` draws its starting weights from the library's generator, and a Dropout its masks. `Skein\seed($n)` seeds that generator (as `torch.manual_seed`). An Rng's seed and counter are Parameters of the graph; each training step draws new numbers (the counter's update), the same seed gives the same numbers on every backend.
 - Masks follow PyTorch: `true` means masked, the position is not looked at. `MultiheadAttention`, `TransformerBlock`, `transformer_block()` and `Skein\attention()` take it as `masked:` (Bool [T, S] or [B, 1, T, S]). A `key_padding_mask` [B, S] is `Skein\broadcast_to(Skein\reshape($padding, [B, 1, 1, S]), [B, 1, T, S])`; `Skein\logical_or()` combines it with an attn_mask.
@@ -392,14 +395,14 @@ use Skein\{Input, Parameter};
 use function Skein\nn\affine;
 use Skein\nn\init;
 
-$w1 = new Parameter('fc1.weight', init\kaiming_uniform([16, 8]));   $b1 = new Parameter('fc1.bias', init\constant([16], 0.0));
-$w2 = new Parameter('fc2.weight', init\kaiming_uniform([4, 16]));   $b2 = new Parameter('fc2.bias', init\constant([4], 0.0));
+$w1 = new Parameter(init\kaiming_uniform([16, 8]), 'fc1.weight');   $b1 = new Parameter(init\constant([16], 0.0), 'fc1.bias');
+$w2 = new Parameter(init\kaiming_uniform([4, 16]), 'fc2.weight');   $b2 = new Parameter(init\constant([4], 0.0), 'fc2.bias');
 $x = new Input('x', DType::Float32, [null, 8]);
 $mlp = affine(relu(affine($x, $w1, $b1)), $w2, $b2);                 // the same Expression as the layers'
 $train = new Trainer($mlp, loss: fn($out, $batch) => mse_loss($out, $batch['y']), optimizer: new AdamW(lr: 0.01));
 ```
 
-`Skein\nn` has the layers as plain functions of their parameters (PyTorch's layouts): `affine` (x W^T + b: torch's `F.linear`), `embedding`, `conv1d`, `conv2d`, `max_pool2d`, `avg_pool2d`, `upsample_nearest2d`, `batch_norm` (returns the output and the new running statistics; `training:` a bool or `training()`), `group_norm`, `dropout`, `mlp`, `transformer_block` (with `masked:`, for an encoder's padding), `lstm_cell`, `gru_cell`, and `lstm`/`gru` over a sequence (a scan: the step compiles once). `Skein\layer_norm` is a named operation. `Skein\nn\init` has PyTorch's starting values (`linear_weights`, `conv2d_weights`, `batch_norm_weights`, `constant`, the kaiming and xavier schemes). skein-std's FamiliesTest trains an MLP, a CNN with batch norm, a small ViT, a BERT-style encoder with masked tokens, an LSTM and a GRU, a small UNet that predicts a diffusion step's noise, and a VAE, built from layers, on every backend, against PyTorch.
+`Skein\nn` has the layers as plain functions of their parameters (PyTorch's layouts): `affine` (x W^T + b: torch's `F.linear`), `embedding`, `conv1d`, `conv2d`, `max_pool2d`, `avg_pool2d`, `upsample_nearest2d`, `batch_norm` (returns the output and the new running statistics; `training:` a bool or a Bool Expression), `group_norm`, `dropout`, `mlp`, `transformer_block` (with `masked:`, for an encoder's padding), `lstm_cell`, `gru_cell`, and `lstm`/`gru` over a sequence (a scan: the step compiles once). `Skein\layer_norm` is a named operation. `Skein\nn\init` has PyTorch's starting values (`linear_weights`, `conv2d_weights`, `batch_norm_weights`, `constant`, the kaiming and xavier schemes). skein-std's FamiliesTest trains an MLP, a CNN with batch norm, a small ViT, a BERT-style encoder with masked tokens, an LSTM and a GRU, a small UNet that predicts a diffusion step's noise, and a VAE, built from layers, on every backend, against PyTorch.
 
 A language model trains the same way. `Skein\models\load()` gives a `CausalLM`, which reads the batch's `'tokens'` and gives `'logits'`:
 
