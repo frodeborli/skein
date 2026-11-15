@@ -29,3 +29,29 @@ t('models: Stable Diffusion (bk-sdm-tiny): the CLIP tokenizer, the DDIM schedule
         -0.3883766, 0.0229435, -0.0521966, -0.1840608, -0.6698817, 0.6586233, 0.4036673, -1.0222626,
         0.9109761, -0.2588840, -0.4177747, -1.1626546, 0.9472134, 0.4562244, -0.5268186, -0.9741687], 1e-4, 'the prompt\'s hidden states');
 });
+
+/* the whole pipeline, small (128 x 128, DDIM 4 steps, guidance 7.5, diffusers' starting latents): the image against diffusers' on every ggml
+ * device (round 55). The tolerance is of the image (-1 .. 1), a mean difference below 0.03 and none above 0.5: ggml-cuda's flash attention
+ * stages keys and values as Float16 (mean 0.013, largest 0.18 there); ggml-vulkan and ggml-cpu: mean 4e-5 (round 55, the 3090) */
+t('models: Stable Diffusion (bk-sdm-tiny) generates diffusers\' image (128 x 128, 4 steps) on every ggml device', function () {
+    $d = getenv('SD_DIR') ?: '';
+    if (!is_file("$d/model_index.json")) { echo "     (skipped: set SD_DIR)\n"; return; }
+    $devs = Skein\backends()['ggml'] ?? [];
+    if (!$devs) { echo "     (skipped: no ggml backend)\n"; return; }
+    ini_set('memory_limit', '-1');
+    $sd = new StableDiffusion($d);
+    $ref = new Skein\safetensors\Weights(__DIR__ . '/data/sd-bk-tiny-128-4.safetensors');
+    $want = unpack('g*', $ref->get('image')->buffer->toString());
+    foreach ($devs as $dev) {
+        $t0 = microtime(true);
+        $img = $sd->generate('a red apple on a wooden table, studio photo', 4, 7.5, $ref->get('lat0'), height: 128, width: 128,
+            place: fn($g, $n) => $g->withBackend('ggml', ['device' => $dev]));
+        $t = $img->buffer->device->hostAccessible ? $img : $img->to(Buffers\CpuDevice::get());
+        $got = unpack('g*', $t->buffer->toString());
+        $mx = 0; $sum = 0;
+        foreach ($want as $i => $w) { $e = abs($got[$i] - $w); $mx = max($mx, $e); $sum += $e; }
+        $mean = $sum / count($want);
+        printf("     %s: %.1f s, largest difference %.3g, mean %.3g\n", $dev, microtime(true) - $t0, $mx, $mean);
+        check(count($got) === count($want) && $mean < 0.03 && $mx < 0.5, "$dev: the image differs from diffusers' (largest $mx, mean $mean)");
+    }
+});

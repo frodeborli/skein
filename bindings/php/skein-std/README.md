@@ -89,5 +89,5 @@ graph one token at a time unless `prefillChunk` is set (chunked prefill is a sec
 
 ## Tests
 
-`tests/run.sh` (needs the three extensions built; `EXT_DIR`), with `SMOL_DIR` and `QWEN35_DIR` for the tests that use real models. `tests/tools/make_tiny_models.py` regenerates the
+`tests/run.sh` (`BUILD`: a build of the three extensions by tools/build.sh, default /tmp/skein-build), with `SMOL_DIR`, `QWEN35_DIR`, `SD_DIR` (bk-sdm-tiny) and `SKEIN_MODELS` (a folder of Hugging Face models, default ~/models) for the tests that use real models. `tests/tools/make_tiny_models.py` regenerates the
 transformers reference data.

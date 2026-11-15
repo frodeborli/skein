@@ -3,7 +3,7 @@ Shakespeare), page-cache eviction (a cold load), and the JSON result line."""
 import json, os, sys
 
 GATE = '<|im_start|>user\nExplain in three sentences why the sky is blue.<|im_end|>\n<|im_start|>assistant\n'
-TEXT = '/home-lvm/frode/data/tinyshakespeare.txt'
+TEXT = os.environ.get('TINYSHAKESPEARE', os.path.expanduser('~/data/tinyshakespeare.txt'))   # (the file of karpathy/char-rnn)
 
 def long_prompt_ids(tok_encode, n):
     ids = tok_encode(open(TEXT).read()[:200000])

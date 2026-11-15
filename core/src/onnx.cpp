@@ -12,6 +12,7 @@
 #include "pbr.h"
 #include "onnxw/onnxw.h"
 #include "mapped.h"
+#include <algorithm>
 #include <array>
 
 #include <cinttypes>
@@ -1503,9 +1504,9 @@ struct Importer {
 	{
 		const size_t n = k.size();
 		const std::vector<int64_t> *s_ = aints(a, "strides"), *d_ = aints(a, "dilations"), *p_ = aints(a, "pads");
-		st = s_ ? *s_ : std::vector<int64_t>(n, 1);
-		dil = d_ ? *d_ : std::vector<int64_t>(n, 1);
-		pads = p_ ? *p_ : std::vector<int64_t>(2 * n, 0);
+		if (s_) st = *s_; else st.assign(n, 1);   /* (assign, not a conditional of temporaries: GCC 14 warns -Wfree-nonheap-object about that) */
+		if (d_) dil = *d_; else dil.assign(n, 1);
+		if (p_) pads = *p_; else pads.assign(2 * n, 0);
 		if (st.size() != n || dil.size() != n || pads.size() != 2 * n) raise(SK_E_VALUE, "%s: strides, dilations or pads of another rank than the kernel's", what);
 		std::string ap = as(a, "auto_pad", "NOTSET");
 		if (ap == "VALID") pads.assign(2 * n, 0);

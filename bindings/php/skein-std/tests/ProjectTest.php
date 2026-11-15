@@ -203,6 +203,12 @@ function project_tokens(Skein\models\Generator $g, array $prompt, int $n): array
 }
 
 /** the largest total a model's graphs hold on a target in a project */
+/** the directory of the real models some tests use (smollm2-135m, qwen2.5-0.5b, qwen3-0.6b as Hugging Face folders): $SKEIN_MODELS, else ~/models */
+function project_models(): string
+{
+    return rtrim(getenv('SKEIN_MODELS') ?: getenv('HOME') . '/models', '/');
+}
+
 function project_held(Project $p, string $name, string $target): int
 {
     $mem = 0;
@@ -266,8 +272,8 @@ t('project: eviction on every ggml device: two models that do not fit a budget t
 
 t('project: eviction order: an idle background model\'s weights go before an idle normal one\'s, even when it ran more recently (real models)', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
-    $H = getenv('HOME');
-    $dirs = ['smollm2' => "$H/models/smollm2-135m", 'qwen2.5' => "$H/models/qwen2.5-0.5b", 'qwen3' => "$H/models/qwen3-0.6b"];
+    $H = project_models();
+    $dirs = ['smollm2' => "$H/smollm2-135m", 'qwen2.5' => "$H/qwen2.5-0.5b", 'qwen3' => "$H/qwen3-0.6b"];
     if (!$gpu || array_filter($dirs, fn($d) => !is_dir($d))) { echo "     (skipped: it needs ggml-cuda and ~/models/smollm2-135m, qwen2.5-0.5b, qwen3-0.6b)\n"; return; }
     ini_set('memory_limit', '-1');
     $opts = ['backend' => 'ggml', 'device' => $gpu[0]];
@@ -292,7 +298,7 @@ t('project: eviction order: an idle background model\'s weights go before an idl
 
 t('project: two real models over a budget on one GPU take turns: each run moves the other off, tokens identical to running alone; explain() says what moved, when, why and what bringing it back costs', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
-    $dirs = ['qwen3' => getenv('HOME') . '/models/qwen3-0.6b', 'qwen2.5' => getenv('HOME') . '/models/qwen2.5-0.5b'];
+    $dirs = ['qwen3' => project_models() . '/qwen3-0.6b', 'qwen2.5' => project_models() . '/qwen2.5-0.5b'];
     if (!$gpu || !is_dir($dirs['qwen3']) || !is_dir($dirs['qwen2.5'])) { echo "     (skipped: it needs ggml-cuda and ~/models/qwen3-0.6b, ~/models/qwen2.5-0.5b)\n"; return; }
     ini_set('memory_limit', '-1');
     $opts = ['backend' => 'ggml', 'device' => $gpu[0]];
@@ -316,7 +322,7 @@ t('project: two real models over a budget on one GPU take turns: each run moves 
 
 t('project: priorities: while an interactive model generates, its runs go before a background job\'s (with a hold window: no background run between two of its runs); the background job goes on after (fibers; the order of turns, not the clock)', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
-    $dirs = ['chat' => getenv('HOME') . '/models/smollm2-135m', 'batch' => getenv('HOME') . '/models/qwen2.5-0.5b'];
+    $dirs = ['chat' => project_models() . '/smollm2-135m', 'batch' => project_models() . '/qwen2.5-0.5b'];
     if (!$gpu || !is_dir($dirs['chat']) || !is_dir($dirs['batch'])) { echo "     (skipped: it needs ggml-cuda and ~/models/smollm2-135m, ~/models/qwen2.5-0.5b)\n"; return; }
     ini_set('memory_limit', '-1');
     $opts = ['backend' => 'ggml', 'device' => $gpu[0]];
@@ -361,7 +367,7 @@ t('project: priorities: while an interactive model generates, its runs go before
 
 t('project: waiting: a run that waits longer than the lease timeout is refused, naming who holds the device; with timeout 0 at once; a waiting fiber that is cancelled leaves the queue (the order of turns fixed by an explicit hold window, not by the machine\'s speed)', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
-    $dirs = ['a' => getenv('HOME') . '/models/qwen2.5-0.5b', 'b' => getenv('HOME') . '/models/smollm2-135m'];
+    $dirs = ['a' => project_models() . '/qwen2.5-0.5b', 'b' => project_models() . '/smollm2-135m'];
     if (!$gpu || !is_dir($dirs['a']) || !is_dir($dirs['b'])) { echo "     (skipped: it needs ggml-cuda and ~/models/qwen2.5-0.5b, ~/models/smollm2-135m)\n"; return; }
     ini_set('memory_limit', '-1');
     $opts = ['backend' => 'ggml', 'device' => $gpu[0]];
@@ -443,7 +449,7 @@ t('project: dynamic batching and slot pools in a project: a Generator with slots
 
 t('project: a long interactive conversation pushes an idle background job\'s KV cache off the card to host memory (after its weights), and the job\'s tokens are unchanged when it goes on (real models, step 7)', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
-    $dirs = ['batch' => getenv('HOME') . '/models/qwen2.5-0.5b', 'chat' => getenv('HOME') . '/models/qwen3-0.6b'];
+    $dirs = ['batch' => project_models() . '/qwen2.5-0.5b', 'chat' => project_models() . '/qwen3-0.6b'];
     if (!$gpu || !is_dir($dirs['batch']) || !is_dir($dirs['chat'])) { echo "     (skipped: it needs ggml-cuda, ~/models/qwen2.5-0.5b and ~/models/qwen3-0.6b)\n"; return; }
     ini_set('memory_limit', '-1');
     $opts = ['backend' => 'ggml', 'device' => $gpu[0]];
@@ -491,7 +497,7 @@ t('project: a graph compiled while another graph of the same weights has them mo
 });
 t('project: two real models placed over the 3090 and the CPU, over the card\'s budget together, are arranged instead of swapped: the interactive one on the card, the background one mostly on the CPU; nothing moves between turns, tokens as alone; explain() says why (step 8)', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
-    $dirs = ['chat' => getenv('HOME') . '/models/qwen3-0.6b', 'batch' => getenv('HOME') . '/models/qwen2.5-0.5b'];
+    $dirs = ['chat' => project_models() . '/qwen3-0.6b', 'batch' => project_models() . '/qwen2.5-0.5b'];
     if (!$gpu || !in_array('ggml-cpu:0', project_ggml_devices(), true) || !is_dir($dirs['chat']) || !is_dir($dirs['batch'])) { echo "     (skipped: it needs ggml-cuda, ggml-cpu, ~/models/qwen3-0.6b and ~/models/qwen2.5-0.5b)\n"; return; }
     ini_set('memory_limit', '-1');
     $prompt = [9707, 11, 1879];
@@ -512,7 +518,7 @@ t('project: two real models placed over the 3090 and the CPU, over the card\'s b
 });
 t('project: arranging weighs the costs per round: a model that runs once per round with a long prompt is swapped onto the card rather than run on the CPU, and explain() gives the numbers behind the choice (real models, step 8)', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
-    $dirs = ['chat' => getenv('HOME') . '/models/qwen3-0.6b', 'encoder' => getenv('HOME') . '/models/qwen2.5-0.5b'];
+    $dirs = ['chat' => project_models() . '/qwen3-0.6b', 'encoder' => project_models() . '/qwen2.5-0.5b'];
     if (!$gpu || !in_array('ggml-cpu:0', project_ggml_devices(), true) || !is_dir($dirs['chat']) || !is_dir($dirs['encoder'])) { echo "     (skipped: it needs ggml-cuda, ggml-cpu, ~/models/qwen3-0.6b and ~/models/qwen2.5-0.5b)\n"; return; }
     ini_set('memory_limit', '-1');
     $row = []; for ($i = 0; $i <= 512; $i++) $row[] = ($i * 7 + 3) % 1000;
@@ -540,7 +546,7 @@ t('project: arranging weighs the costs per round: a model that runs once per rou
 });
 t('project: models made for one device are arranged when the user allows it (load(..., devices: \'any\'), or new Project(movable: true)); without it they keep their device and explain() gives the hint (real models, step 8)', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
-    $dirs = ['chat' => getenv('HOME') . '/models/qwen3-0.6b', 'batch' => getenv('HOME') . '/models/qwen2.5-0.5b'];
+    $dirs = ['chat' => project_models() . '/qwen3-0.6b', 'batch' => project_models() . '/qwen2.5-0.5b'];
     if (!$gpu || !in_array('ggml-cpu:0', project_ggml_devices(), true) || !is_dir($dirs['chat']) || !is_dir($dirs['batch'])) { echo "     (skipped: it needs ggml-cuda, ggml-cpu, ~/models/qwen3-0.6b and ~/models/qwen2.5-0.5b)\n"; return; }
     ini_set('memory_limit', '-1');
     $prompt = [9707, 11, 1879];
@@ -567,7 +573,7 @@ t('project: models made for one device are arranged when the user allows it (loa
 
 t('project: models loaded and released in a loop inside a project leave the device memory flat (step 9: the plans of a project\'s graphs go with them)', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
-    $dir = getenv('HOME') . '/models/qwen2.5-0.5b';
+    $dir = project_models() . '/qwen2.5-0.5b';
     $smi = trim((string)@shell_exec('nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 0 2>/dev/null'));
     if (!$gpu || !is_dir($dir) || !is_numeric($smi)) { echo "     (skipped: it needs ggml-cuda, nvidia-smi and ~/models/qwen2.5-0.5b)\n"; return; }
     ini_set('memory_limit', '-1');
@@ -782,7 +788,7 @@ t('project: a text-to-image pipeline (step 11 groundwork; the families\' text en
 
 t('project: graphs that are gone leave no weights on the GPU that a new one cannot get: a compile out of device memory frees the cached plans no graph uses (round 49: the plan cache kept every gone graph\'s weights, and the card ran out after a dozen models)', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
-    $dir = getenv('HOME') . '/models/qwen2.5-0.5b';
+    $dir = project_models() . '/qwen2.5-0.5b';
     if (!$gpu || !is_dir($dir)) { echo "     (skipped: it needs ggml-cuda and ~/models/qwen2.5-0.5b)\n"; return; }
     ini_set('memory_limit', '-1');
     $in = ['tokens' => next_token_batch([1, 2, 3, 4, 5])['tokens']];
@@ -797,7 +803,7 @@ t('project: graphs that are gone leave no weights on the GPU that a new one cann
 });
 t('project: a placed graph is placed within the project\'s budgets (not checked after placement): its stages on the GPU fit the budget, and it computes what it computes unplaced', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
-    $dir = getenv('HOME') . '/models/qwen2.5-0.5b';
+    $dir = project_models() . '/qwen2.5-0.5b';
     if (!$gpu || !in_array('ggml-cpu:0', project_ggml_devices(), true) || !is_dir($dir)) { echo "     (skipped: it needs ggml-cuda, ggml-cpu and ~/models/qwen2.5-0.5b)\n"; return; }
     ini_set('memory_limit', '-1');
     $row = []; for ($i = 0; $i <= 64; $i++) $row[] = ($i * 7 + 3) % 100;

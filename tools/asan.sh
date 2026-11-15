@@ -1,11 +1,11 @@
 #!/bin/sh
-# usage: tools/asan.sh [build dir] [test dir]   - builds everything with AddressSanitizer/UBSan (libskein, plugins, ext-buffers, php-skein, the
+# usage: tools/asan.sh [build dir (default $BUILD-asan, /tmp/skein-build-asan)] [test dir]   - builds everything with AddressSanitizer/UBSan (libskein, plugins, ext-buffers, php-skein, the
 # test extension) and runs the phpt suite with libasan preloaded into an uninstrumented PHP (USE_ZEND_ALLOC=0: every allocation is a malloc,
 # so LeakSanitizer sees it). Reports go to <build dir>/asan/; any report that names skein code fails. Also runs the C smoke test.
 # RUNNER=run-phpt-ggml.sh runs the ggml plugin's suite instead of the core one (CMAKE_ARGS selects the plugins to build).
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd)
-b=${1:-/home-lvm/frode/skein/build/asan}
+b=${1:-${BUILD:-/tmp/skein-build}-asan}
 t=${2:-$here/bindings/php/tests}
 CMAKE_ARGS="-DSKEIN_ASAN=ON -DCMAKE_BUILD_TYPE=Debug $CMAKE_ARGS" EXTRA_CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" "$here/tools/build.sh" "$b" >/dev/null
 rm -rf "$b/asan" && mkdir -p "$b/asan"

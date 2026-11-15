@@ -4,6 +4,7 @@
  * they run. The default project only counts, and checks budgets once some are set: code that does not use a project behaves as before. */
 #include "graph.h"
 #include "place/plc.h"
+#include <algorithm>
 #include <chrono>
 #include <cinttypes>
 #include <condition_variable>

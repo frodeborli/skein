@@ -796,7 +796,7 @@ static V topk_step(T *c, const sk_step *s, V x)
 		if (c->ntk == 8) { fail(c, "too many topk operations in one module"); return x; }
 		if (k <= 16 && x.d[ax] > 256) {   /* the axis last, the other dimensions as rows: [R, n] */
 			int perm[ND], inv[ND], m = 0;
-			int64_t R = 1, td[ND], bd[ND], od[ND];
+			int64_t R = 1, td[ND], bd[ND] = { 0 }, od[ND];
 			char ps[128] = "", pi[128] = "";
 			size_t pp = 0, pq = 0;
 			V t = ky;

@@ -561,6 +561,12 @@ What happens:
 Ordered; each step depends on the ones before it unless noted. No step changes behaviour for code that does not use a project, except
 step 3, which is the point.
 
+Status after round 55: the text-to-image model runs on every device there is: ggml-cuda, ggml-vulkan, ggml-cpu and pjrt (XLA's CUDA plugin)
+here, ggml-metal and ggml-cpu on the Mac Mini, each giving diffusers' apple (README-PHP.md, "Text to image", has the table of times and
+differences). Nothing had to change for it. skein-std's StableDiffusionTest generates a 128 x 128, 4-step image on every ggml device
+against stored diffusers output (mean difference < 0.03, largest < 0.5), and the gates run it (runs/r55/gates.sh). README-PHP.md now
+starts with an Install section, checked from zero in a fresh Debian 13 container and in a fresh directory on the Mac.
+
 Status after round 54: explain() says what happened, and the estimates are upper bounds again. A model arranged to be swapped onto a
 device now says what came of it ("So far nothing was moved for it: each time it ran, ggml-cuda:0 had room for it next to the others (it held
 4.81 GB there; the estimates are an upper bound)", or how many times models were moved off for it), and the decision is worded as the

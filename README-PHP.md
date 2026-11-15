@@ -10,6 +10,73 @@ The design in four sentences:
 - A graph can run on one backend, or be **placed** across several (backend, device) targets, for example ggml-cuda plus ggml-vulkan on one machine.
 - Models, from safetensors, GGUF or ONNX, are built as ordinary expression graphs. Nothing is a black box that only one runtime can execute.
 
+## Install
+
+From source, Linux (Debian 13; any distribution with PHP 8.4 or later) or macOS on Apple Silicon. Three source trees sit side by side: libskein
+(this repository), ext-buffers at the commit libskein is tested with, and llama.cpp at the commit the ggml plugin is tested with
+(plugins/ggml/NOTES.md). The build writes everything to one directory, `build/` here; nothing is installed system-wide.
+
+**1. Tools and PHP.** Debian 13 / Ubuntu 25.04 or later (as root, or with sudo):
+
+```sh
+apt-get install -y build-essential cmake git php8.4-cli php8.4-dev php8.4-mbstring php8.4-intl composer
+```
+
+macOS (Xcode Command Line Tools: `xcode-select --install`; Homebrew):
+
+```sh
+eval "$(/opt/homebrew/bin/brew shellenv)"        # Homebrew's setup, if this shell hasn't run it (ssh, cron: then autoconf isn't found)
+brew install cmake autoconf automake libtool php composer
+export PATH="$(brew --prefix php)/bin:$PATH"     # Homebrew's php, phpize and php-config first
+```
+
+Without installing packages (no admin rights, or a shared Homebrew): CMake from a Python venv and Composer's phar, in the directory of step 2:
+
+```sh
+python3 -m venv tools && tools/bin/pip install cmake
+php -r "copy('https://getcomposer.org/installer', 'composer-setup.php');" && php composer-setup.php --install-dir=tools/bin --filename=composer
+export PATH="$PWD/tools/bin:$PATH"
+```
+
+**2. The sources**, in one directory:
+
+```sh
+mkdir skein-src && cd skein-src
+git clone https://github.com/frodeborli/skein.git libskein
+git clone https://github.com/frodeborli/php-ext-buffers.git ext-buffers && git -C ext-buffers checkout 84ec545
+git clone https://github.com/ggml-org/llama.cpp.git && git -C llama.cpp checkout 1269cb1ff
+```
+
+**3. ggml**, from llama.cpp. CPU only:
+
+```sh
+cmake -S llama.cpp -B ggml-build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DLLAMA_CURL=OFF -DGGML_BACKEND_DL=OFF
+cmake --build ggml-build -j --target ggml
+```
+
+Add `-DGGML_CUDA=ON` (the CUDA toolkit) and/or `-DGGML_VULKAN=ON` (the Vulkan SDK, `glslc`) for those GPUs. On macOS add
+`-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_BLAS=OFF -DGGML_ACCELERATE=OFF -DCMAKE_BUILD_RPATH=@loader_path` (Metal; ggml-cpu then sums
+as on Linux).
+
+**4. libskein, the ggml plugin, ext-buffers and ext-skein:**
+
+```sh
+BUFFERS_SRC=$PWD/ext-buffers CMAKE_ARGS="-DSKEIN_PLUGIN_GGML=ON -DGGML_LIB_DIR=$PWD/ggml-build/bin -DGGML_INCLUDE_DIR=$PWD/llama.cpp/ggml/include" \
+    libskein/tools/build.sh $PWD/build
+(cd libskein/bindings/php/skein-std && composer dump-autoload)     # skein-std's autoloader
+```
+
+`tools/build.sh` uses the `phpize` and `php-config` first on `PATH` (`PHP_BIN=<dir>` for another PHP). It ends with `built <dir>: ...`,
+and prints the build log when a step fails.
+
+**5. Run** a first training (a few seconds on the CPU):
+
+```sh
+export SKEIN_PLUGIN_PATH=$PWD/build/cmake/plugins/ggml/libskein-backend-ggml.so
+php -d extension=$PWD/build/buffers/modules/buffers.so -d extension=$PWD/build/php/modules/skein.so libskein/bindings/php/skein-std/examples/train_classifier.php
+php -d extension=$PWD/build/buffers/modules/buffers.so -d extension=$PWD/build/php/modules/skein.so libskein/bindings/php/skein-std/examples/train_cnn.php
+```
+
 ## Setup
 
 ```sh
@@ -568,6 +635,19 @@ Skein\models\StableDiffusion::savePng($img, 'apple.png');
 
 `graphs()` gives the graphs to keep compiled between images. `schedule($steps)` gives DDIM's timesteps and alphas. The noise comes from
 `seed` (Mt19937, not torch's numbers), or `latents:` takes the starting latents.
+
+With diffusers' starting latents (512 x 512, DDIM 25 steps, guidance 7.5), the image against diffusers' (Float32 on the CPU), on -1 .. 1:
+
+| device | time (all 25 steps and the decoder) | mean difference | largest |
+|---|---|---|---|
+| ggml-cuda (RTX 3090) | 3.7 s | 0.016 | 0.42 |
+| ggml-vulkan (RTX 3090) | 22.9 s | 0.0016 | 0.088 |
+| pjrt (XLA's CUDA plugin, RTX 3090; the time includes XLA's compiles) | 44.2 s | 0.011 | 0.48 |
+| ggml-cpu (this host) | 230 s | 3.7e-6 | 2.9e-4 |
+| ggml-metal (Mac Mini M4) | 42.0 s | 5.5e-4 | 0.029 |
+| ggml-cpu (Mac Mini M4) | 228 s | 4.2e-6 | 2.1e-4 |
+
+ggml-cuda's larger difference is its flash attention, which stages K and V as Float16; XLA's is its GPU matrix products' lower default precision. Each is the same apple.
 
 **Other entry points**
 - `Skein\onnx\load($path)` / `save($graph, $path)`: ONNX import and export as Graphs (libskein's own reader and writer: no ONNX Runtime). Operators without a mapping (Conv, Atan, Einsum and a `Loop` with scan outputs in the test models) stay opaque nodes, which no backend runs.
