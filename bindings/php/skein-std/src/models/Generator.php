@@ -38,6 +38,10 @@ final class Generator
     private ?Tensor $topV = null;
     private ?Tensor $topI = null;
     private ?object $device = null;
+    /** the device of the small inputs and outputs (token, position, next token): the states' device, but host memory for a model in a project,
+     * whose run copies them to the device in its turn (a write to a device waits, blocking every fiber, for the run in flight there) */
+    private ?object $io = null;
+    private ?Graph $zeroGraph = null;
     /** runs after which a placement's plan is checked for the devices of the states */
     private int $settle = 0;
     private bool $embedInGraph;
@@ -169,7 +173,8 @@ final class Generator
             }
             $stateDev[$k] = $d;
         }
-        $dev = fn(Tensor $t) => $this->device ? $t->to($this->device) : $t;
+        $this->io = $model->setting('project') !== null ? null : $this->device;
+        $dev = fn(Tensor $t) => $this->io ? $t->to($this->io) : $t;
         $this->tokenT = $dev(self::scalar(0));
         $this->positionT = $dev(self::scalar(0));
         $this->nextT = $dev(self::scalar(0));
@@ -599,6 +604,15 @@ final class Generator
     public function reset(): void
     {
         $this->position = 0;
+        if ($this->device && $this->io === null && ($p = $this->source->setting('project')) !== null && $this->mtpK === 0 && $this->slots === 0) {
+            // a model in a project: the states are zeroed by a run of the project, in its turn (a copy to the device would wait, blocking
+            // every fiber, for the run in flight there)
+            $this->zeroGraph ??= (new Graph(array_map(fn(Tensor $t) => \Skein\full($t->shape->toArray(), 0, $t->dtype), $this->state)))
+                ->withBackend('ggml', ['device' => $this->device->name])
+                ->withProject($p, $this->source->setting('name') ?? 'model', $this->source->setting('rank') ?? 'normal');
+            $this->zeroGraph->computeInto($this->state, []);
+            return;
+        }
         foreach ($this->model->newState($this->maxLen) as $k => $fresh) {
             \Skein\copy_into($this->state[$k], $fresh);
         }
@@ -632,7 +646,7 @@ final class Generator
     private function tokensOf(int $n): Tensor
     {
         if ($n === 1) return $this->tokenT;
-        return $this->tokensBy[$n] ??= ($this->device ? self::scalar(0, $n)->to($this->device) : self::scalar(0, $n));
+        return $this->tokensBy[$n] ??= ($this->io ? self::scalar(0, $n)->to($this->io) : self::scalar(0, $n));
     }
 
     private function embedsOf(int $n): Tensor
@@ -640,7 +654,7 @@ final class Generator
         if ($n === 1) return $this->embedsT;
         $h = $this->model->hiddenSize();
         $t = (new Buffer($n * $h * $this->model->dtype->byteSize()))->view($this->model->dtype, [1, $n, $h]);
-        return $this->embedsBy[$n] ??= ($this->device ? $t->to($this->device) : $t);
+        return $this->embedsBy[$n] ??= ($this->io ? $t->to($this->io) : $t);
     }
 
     /** $tokens through decoder() at the next position: the states advance by count($tokens); the outputs of the last token (see step()) */
@@ -717,13 +731,13 @@ final class Generator
         if ($logits) {
             return null;
         }
-        return (int)($this->device ? $this->nextT->to(\Buffers\CpuDevice::get()) : $this->nextT)[0];
+        return (int)($this->io ? $this->nextT->to(\Buffers\CpuDevice::get()) : $this->nextT)[0];
     }
 
     /** with the sampleK option: the K highest logits of the last step, best first, and their token ids (the only things that left the device). @return array{list<float>, list<int>} */
     public function candidates(): array
     {
-        $h = fn(Tensor $t) => $this->device ? $t->to(\Buffers\CpuDevice::get()) : $t;
+        $h = fn(Tensor $t) => $this->io ? $t->to(\Buffers\CpuDevice::get()) : $t;
         return [$h($this->topV)->jsonSerialize()[0], $h($this->topI)->jsonSerialize()[0]];
     }
 

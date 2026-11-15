@@ -588,12 +588,14 @@ std::vector<std::string> graph_options(const sk_graph *g)
 	std::vector<std::string> o = g->options;
 	int st = g->stage >= 0 ? g->stage : placement_requested(g->options) ? -1 : 0;
 	std::string dev = st >= 0 ? option_of(g->options, "device") : std::string();
-	std::lock_guard<std::mutex> l(g->config->mu);
-	o.insert(o.end(), g->config->kv.begin(), g->config->kv.end());
-	auto add = [&](const std::string &sel) { auto it = g->config->stage.find(sel); if (it != g->config->stage.end()) o.insert(o.end(), it->second.begin(), it->second.end()); };
-	if (st >= 0) add(std::to_string(st));
-	if (!dev.empty()) add(dev);
-	if (st < 0) {   /* a placed graph in a project with budgets: placed within them */
+	{
+		std::lock_guard<std::mutex> l(g->config->mu);
+		o.insert(o.end(), g->config->kv.begin(), g->config->kv.end());
+		auto add = [&](const std::string &sel) { auto it = g->config->stage.find(sel); if (it != g->config->stage.end()) o.insert(o.end(), it->second.begin(), it->second.end()); };
+		if (st >= 0) add(std::to_string(st));
+		if (!dev.empty()) add(dev);
+	}
+	if (st < 0) {   /* a placed graph in a project with budgets (an explicit project: arranged with its other placed graphs): placed within them */
 		std::string caps = project_caps(g);
 		if (!caps.empty()) o.push_back("project_caps=" + caps);
 	}

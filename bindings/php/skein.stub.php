@@ -296,6 +296,14 @@ final class Project
      * 'overflow' (host memory for weights moved off a device: its budget bounds what eviction keeps there; beyond it they go to the spill directory).
      */
     public function setBudget(string $device, ?string $budget = null, ?float $fraction = null, ?string $reserve = null, string $role = 'compute'): void {}
+    /**
+     * How often the graphs of the model $name run per round of the workflow (30 for a UNet's denoising steps, 1 for the VAE and the text
+     * encoder); 0 unsets it. A hint: without one, the project counts the runs of the last 30 seconds. The graphs of the project that are placed
+     * over several devices (withBackend('auto', ['devices' => ...])) are arranged together: the model that runs most gets the fast devices'
+     * budgets first, the next what is left, and one that does not fit runs on the slower devices (the CPU) instead of moving models on and off
+     * between turns. explain() gives the reason per model.
+     */
+    public function setRunsPerRound(string $name, float $runs): void {}
     /** $graph attached to this project: Graph::withProject() */
     public function attach(Graph $graph, ?string $name = null, string $rank = 'normal'): Graph {}
     /**

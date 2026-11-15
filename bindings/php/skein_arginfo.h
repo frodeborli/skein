@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 4f30f140f3a24f841359d8ca97111bca532cafd5 */
+ * Stub hash: 2d06d1366eda90c60f270dd908c7b4161eda4f05 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
@@ -548,6 +548,11 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_setBudget, 0
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, role, IS_STRING, 0, "\'compute\'")
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_setRunsPerRound, 0, 2, IS_VOID, 0)
+	ZEND_ARG_TYPE_INFO(0, name, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO(0, runs, IS_DOUBLE, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Project_attach, 0, 1, Skein\\Graph, 0)
 	ZEND_ARG_OBJ_INFO(0, graph, Skein\\Graph, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, name, IS_STRING, 1, "null")
@@ -744,6 +749,7 @@ ZEND_METHOD(Skein_Graph, reside);
 ZEND_METHOD(Skein_Project, __construct);
 ZEND_METHOD(Skein_Project, default);
 ZEND_METHOD(Skein_Project, setBudget);
+ZEND_METHOD(Skein_Project, setRunsPerRound);
 ZEND_METHOD(Skein_Project, attach);
 ZEND_METHOD(Skein_Project, load);
 ZEND_METHOD(Skein_Project, memory);
@@ -897,6 +903,7 @@ static const zend_function_entry class_Skein_Project_methods[] = {
 	ZEND_ME(Skein_Project, __construct, arginfo_class_Skein_Project___construct, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, default, arginfo_class_Skein_Project_default, ZEND_ACC_PUBLIC|ZEND_ACC_STATIC)
 	ZEND_ME(Skein_Project, setBudget, arginfo_class_Skein_Project_setBudget, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Project, setRunsPerRound, arginfo_class_Skein_Project_setRunsPerRound, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, attach, arginfo_class_Skein_Project_attach, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, load, arginfo_class_Skein_Project_load, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, memory, arginfo_class_Skein_Project_memory, ZEND_ACC_PUBLIC)

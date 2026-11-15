@@ -1197,7 +1197,7 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		}
 		clear_error();
 	}
-	if (!pl->warned && pl->out.cpu_ops) {
+	if (!pl->warned && pl->out.cpu_ops && !pl->project_caps) {   /* (a project's caps: its explain() says why a model runs on the CPU) */
 		bool gpu = false;
 		for (pl_target *t : ac.devs) if (t->kind != PL_CPU) gpu = true;
 		if (gpu) {

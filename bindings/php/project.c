@@ -142,6 +142,17 @@ PHP_METHOD(Skein_Project, setBudget)
 	if (!set_device(p, ZSTR_VAL(device), budget, fraction_null ? 0 : fraction, reserve, role)) RETURN_THROWS();
 }
 
+PHP_METHOD(Skein_Project, setRunsPerRound)
+{
+	zend_string *name;
+	double runs;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2) Z_PARAM_STR(name) Z_PARAM_DOUBLE(runs) ZEND_PARSE_PARAMETERS_END();
+	sk_project *p = this_project(ZEND_THIS);
+	if (!p) RETURN_THROWS();
+	if (sk_project_set_runs_per_round(p, ZSTR_VAL(name), runs) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+}
+
 PHP_METHOD(Skein_Project, attach)
 {
 	zend_object *g;

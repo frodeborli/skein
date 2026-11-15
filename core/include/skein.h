@@ -738,6 +738,9 @@ SK_API sk_status sk_project_set_lease_timeout(sk_project *p, double seconds);
 /* Where eviction writes weights that have nowhere else to go (host memory full under the overflow device's budget, or a device that shares host
  * memory); NULL or "": none. */
 SK_API sk_status sk_project_set_spill(sk_project *p, const char *dir);
+/* Step 8: how often the graphs of the model `name` run per round of the workflow (a hint; 0: unset, their runs are counted instead). The
+ * placed graphs of a project (several devices each) are arranged together: the most-run gets the fast devices' budgets first. */
+SK_API sk_status sk_project_set_runs_per_round(sk_project *p, const char *name, double runs);
 
 /* The memory of the graph's last run per device, by kind: {"<target>": {"weights", "state", "working", "total", "source": "plan" |
  * "estimate", "plan_memory" (what the backend reports for its plans there), "estimate": {...} (a placed graph: the placement's own estimate

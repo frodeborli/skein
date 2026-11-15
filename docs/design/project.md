@@ -117,6 +117,11 @@ given back at its end.
 > 50 ms): without it a decode loop and a background job strictly alternate, because the chat's next token is asked for a moment after
 > its previous run ends. A Generator writes its inputs to the device before it asks for its lease, and a write to a device waits,
 > blocking the process, for what runs there; a fiber's run therefore asks for its turn only after the run in flight on that device ends.
+>
+> **Changed in round 50.** That ordering is fixed for models in a project: their Generators keep the token, the position and the next
+> token in host memory (the run copies them to the device in its turn, on the device's worker thread), and `reset()` zeroes the states
+> with a run of the project instead of a copy. A fiber's run now asks for its turn at once and waits in the queue while another runs.
+> (Generators outside a project are unchanged.)
 
 ### Safe points
 
@@ -168,6 +173,13 @@ When the evicted graph runs again, its lease brings its weights back the same wa
 > event in `explain()`. Round 48's `reside('drop')` dropped nothing (it looked at the program's captured tensors after the compile, when
 > they are no longer set); fixed, with a test that a dropped model keeps less than 5% of its weights in host memory.
 >
+> **Changed in round 50 (step 7, rule 6).** Built: when moving weights off is not enough, the state of an idle model of a *lower* rank than
+> the one asking (its KV caches, slot pools, recurrent states) moves to host memory, whole per device, and comes back when its next run is
+> granted, bit-identical. ggml moves a state tensor by copying it to host memory and freeing its device buffer; the tensor object stays the
+> same (its DLPack handle points at the plugin's record, not at device memory), and any later use of it, inside or outside a project, brings
+> it back first. Not on unified memory (it would free nothing), and not beyond the overflow device's budget (state is never written to the
+> spill directory). A model never makes room for itself: its own graphs (a Generator's step and its reset) are not candidates.
+
 > Not in the design: **cached plans of graphs that are gone.** The context's plan cache keeps a compiled plan (and with ggml its weights
 > on the device) after the graph that made it is gone, so the next graph of the same model and structure compiles nothing. Those plans
 > belong to no project. A compile that runs out of device memory now frees the cached plans no graph uses before it evicts anything or
@@ -205,6 +217,18 @@ When the evicted graph runs again, its lease brings its weights back the same wa
 > sooner: give it a higher rank, give the project more memory there, or a longer lease timeout."*
 
 ## 3. Placing all graphs of a project together
+
+> **Changed in implementation (round 50), a first version.** Built for the graphs that are placed over several devices
+> (`withBackend('auto', ['devices' => [...]])`): the project arranges them before each is placed. Models are ordered by how often they
+> run: runs per round where `Project::setRunsPerRound($name, $n)` gives it, else their leases in the last 30 s; a model keeps its place
+> until another runs half as often again (no flapping), then the higher rank, then the one attached first. In that order each model gets
+> what is left of each fast device's budget (or of 96% of its memory without one): a model that fits takes what it needs, the first that
+> does not fit gets the rest and its slower devices the remainder, the ones after it none of that device. The result is the placement cap
+> per model and device (`project_caps`), so a change compiles new plans; the arrangement is kept while the members, the budgets and the
+> order stay the same. Not built: the cost model of the example below (seconds per round from the profile, transfers between graphs); the
+> rule is "the fast devices to the most-run models, nothing moved between turns". A graph pinned to one device cannot be arranged: two
+> such models over a budget still swap every turn (rules 1-5), and `explain()` then says that placing them over several devices would
+> avoid it.
 
 Round 41's planner splits one graph across devices: a minimum cut, store devices for tables that are only looked up, stages in program
 order. A project adds one level above it: which graphs get which devices, given how often each one runs.
@@ -517,6 +541,14 @@ What happens:
 
 Ordered; each step depends on the ones before it unless noted. No step changes behaviour for code that does not use a project, except
 step 3, which is the point.
+
+Status after round 50: steps 7 and a first version of 8 are built (section 2's rule 6; section 3's note), and a model's runs in a project
+no longer block other fibers while they write their inputs. Tests in `ProjectTest`: a long interactive conversation (qwen3-0.6B, 8192
+positions) pushes an idle background job's KV cache (qwen2.5-0.5B) to host memory after its weights, and the job's next tokens are the
+ones it gives alone; two models placed over the 3090 and the CPU under a 3.2 GB budget are arranged (the interactive one on the card, the
+background one on the CPU), with no model moved between turns and the tokens they give alone; `project_arrange.phpt`: a simulated
+three-graph workflow on a 64 MB card, rearranged by runs per round. Also fixed: a compile of a plan whose weights another plan had moved
+off took a lock that bringing them back takes too, and the process hung (r49).
 
 Status after round 49: steps 5 and 6 are built, the part of step 2 that round 48 left out (placement plans within the project's
 budgets: a placed graph's targets are capped by the budget of their physical device, and a budget change compiles a new plan), and a

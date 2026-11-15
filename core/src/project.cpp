@@ -1,8 +1,9 @@
-/* Projects (docs/design/project.md, steps 1-3): the memory each graph holds per device, by kind (weights, state, working memory), budgets per
- * device, and a lease around each run that is checked against them. The default project has no budgets: it only counts, and code that does not
- * use a project behaves as before. Eviction (step 5) is not here yet: a lease that does not fit is refused, with every graph that holds memory
- * on that device listed. */
+/* Projects (docs/design/project.md): the memory each graph holds per device, by kind (weights, state, working memory), budgets per device, a
+ * lease around each run (its turn on each device, by rank; its memory), eviction at safe points (idle models' weights, then lower-ranked
+ * models' idle state, to host memory, a file or the spill directory), waiting leases, and the arrangement of placed graphs by how often
+ * they run. The default project only counts, and checks budgets once some are set: code that does not use a project behaves as before. */
 #include "graph.h"
+#include "place/plc.h"
 #include <chrono>
 #include <cinttypes>
 #include <condition_variable>
@@ -228,6 +229,21 @@ struct sk_project {
 	std::string spill;                         /* the spill directory ("": none) */
 	std::deque<Event> events;
 	std::map<std::string, double> rate;        /* "<phys>|host" / "<phys>|spill": measured restore rate, bytes/s */
+	std::map<std::string, uint64_t> spilled;   /* "<name>|<rank>|<phys>": bytes of a model's weights written to the spill directory, until they come back */
+	struct Away { uint64_t bytes = 0; std::string phys; BackendRec *be = nullptr; };
+	std::map<const void *, Away> st_away;      /* step 7: state tensors moved to host memory (their next lease brings them back) */
+	uint64_t state_moves = 0;
+	/* step 8: graphs placed over several devices, arranged together (who gets the fast devices, by how often they run) */
+	struct Target { std::string name, phys; uint64_t total = 0, cap = 0; bool host = false; };
+	struct Member { std::string name; int rank = 1; uint64_t est = 0; std::vector<Target> ts; uint64_t seq = 0; };
+	std::map<const sk_graph *, Member> members;
+	uint64_t member_seq = 0;
+	std::map<std::string, double> hints;       /* runs per round, per model name (setRunsPerRound) */
+	std::map<std::pair<std::string, int>, std::deque<std::chrono::steady_clock::time_point>> run_times;   /* each model's leases in the last 30 s */
+	struct Arr { std::map<std::string, uint64_t> caps; std::string why; double score = 0; bool hinted = false; };
+	std::map<std::pair<std::string, int>, Arr> arr;   /* the arrangement in force */
+	std::vector<std::pair<std::string, int>> arr_order;
+	std::string arr_key;                       /* what it was made from (members, budgets): made again when that changes or the order does */
 
 	/* the most the project's graphs may hold on a physical device together (UINT64_MAX: no budget there) */
 	uint64_t cap(const std::string &phys) const
@@ -353,7 +369,7 @@ Held held_on(sk_project *p, const std::string &phys, const sk_graph *self)
 				if (r.ids.empty()) { h.weights += r.weights; w.weights += r.weights; }
 				for (auto &i : r.ids) if (!h.ids.count(i.first)) { h.ids[i.first] = i.second; h.weights += i.second; w.weights += i.second; }
 			} else w.resident = false;
-			for (auto &s : r.st) if (!h.st.count(s.first)) { h.st[s.first] = s.second; h.state += s.second; w.state += s.second; }
+			for (auto &s : r.st) if (!h.st.count(s.first) && !p->st_away.count(s.first)) { h.st[s.first] = s.second; h.state += s.second; w.state += s.second; }
 			if (r.placed) { h.state += r.state; w.state += r.state; }
 			h.working = std::max(h.working, r.working);
 			w.working = std::max(w.working, r.working);
@@ -444,7 +460,9 @@ std::vector<Candidate> candidates(sk_project *p, const std::string &phys, const 
 	std::set<uint64_t> my_ids;
 	for (auto &e : mine) for (auto &i : e.second.ids) my_ids.insert(i.first);
 	std::map<std::pair<std::string, int>, Candidate> by;
-	std::set<std::pair<std::string, int>> out;   /* running, or sharing the leasing graph's weights */
+	std::set<std::pair<std::string, int>> out;   /* running, or sharing the leasing graph's weights, or the leasing graph's own model */
+	auto si = p->holders.find(self);
+	if (si != p->holders.end()) out.insert({ si->second.name, si->second.rank });
 	for (auto &e : p->holders) {
 		if (e.first == self) continue;
 		auto k = std::make_pair(e.second.name, e.second.rank);
@@ -530,7 +548,80 @@ void evict(sk_project *p, const Candidate &c, const std::string &phys, const std
 	if (phys == "host" && c.where != SK_RESIDE_SPILL) msg += " This device shares host memory: only what is read again from a file left memory (" + gb(c.frees) + ").";
 	std::lock_guard<std::mutex> l(p->mu);
 	p->evictions++;
+	if (c.where == SK_RESIDE_SPILL && c.bytes > c.drop) p->spilled[c.name + "|" + std::to_string(c.rank) + "|" + phys] = c.bytes - c.drop;
 	p->event(msg);
+}
+
+bool has_tensor_reside(const BackendRec *be) { return be && be->b.struct_size >= offsetof(sk_backend, tensor_reside) + sizeof be->b.tensor_reside && be->b.tensor_reside; }
+
+/* step 7: the state of an idle model of a lower rank than the leasing graph's (KV caches, slot pools), to move to host memory when moving
+ * weights off was not enough */
+struct StateMove {
+	std::string name;
+	int rank = 0;
+	uint64_t bytes = 0;
+	std::vector<std::pair<const void *, BackendRec *>> keys;
+};
+
+/* p->mu held */
+StateMove state_candidate(sk_project *p, const std::string &phys, const sk_graph *self, const Row &need, int rank)
+{
+	if (phys == "host") return StateMove();   /* (unified memory: moving to host memory frees nothing) */
+	std::set<std::pair<std::string, int>> out;
+	for (auto &e : p->holders) if (e.second.running) out.insert({ e.second.name, e.second.rank });
+	std::map<std::pair<std::string, int>, StateMove> by;
+	std::map<std::pair<std::string, int>, std::chrono::steady_clock::time_point> used;
+	std::set<const void *> seen;
+	for (auto &e : p->holders) {
+		auto k = std::make_pair(e.second.name, e.second.rank);
+		if (e.first == self || e.second.rank >= rank || out.count(k)) continue;
+		for (auto &rr : e.second.rows) {
+			const Row &r = rr.second;
+			if (r.phys != phys) continue;
+			BackendRec *be = backend_find(rr.first.substr(0, rr.first.find(':')).c_str());
+			if (!has_tensor_reside(be)) continue;
+			for (auto &x : r.st) {
+				if (need.st.count(x.first) || p->st_away.count(x.first) || !seen.insert(x.first).second) continue;
+				StateMove &m = by[k];
+				m.name = k.first; m.rank = k.second;
+				m.bytes += x.second;
+				m.keys.push_back({ x.first, be });
+			}
+			used[k] = std::max(used[k], e.second.used);
+		}
+	}
+	uint64_t host_cap = p->cap("host"), host_used = 0;
+	if (host_cap != UINT64_MAX) {
+		Held hh = held_on(p, "host", nullptr);
+		host_used = hh.weights + hh.state;
+		for (auto &a : p->st_away) host_used += a.second.bytes;
+	}
+	StateMove best;
+	std::pair<std::string, int> bk;
+	for (auto &m : by) {
+		if (!m.second.bytes || (host_cap != UINT64_MAX && host_used + m.second.bytes > host_cap)) continue;
+		if (best.bytes == 0 || m.second.rank < best.rank || (m.second.rank == best.rank && used[m.first] < used[bk])) { best = m.second; bk = m.first; }
+	}
+	return best;
+}
+
+/* moves a model's idle state to host memory (not under p->mu); records it */
+void move_state(sk_project *p, const StateMove &m, const std::string &phys, const std::string &device, const std::string &for_whom, int for_rank, uint64_t short_by)
+{
+	auto t0 = std::chrono::steady_clock::now();
+	uint64_t moved = 0;
+	std::vector<std::pair<const void *, sk_project::Away>> done;
+	for (auto &k : m.keys) {
+		uint64_t n = 0;
+		if (k.second->b.tensor_reside(k.second->b.state, k.first, SK_RESIDE_HOST, &n) == SK_OK && n) { moved += n; done.push_back({ k.first, { n, phys, k.second } }); }
+	}
+	clear_error();
+	double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+	std::lock_guard<std::mutex> l(p->mu);
+	for (auto &d : done) p->st_away[d.first] = d.second;
+	p->state_moves++;
+	p->event("moved the state of '" + m.name + "' (" + rank_name(m.rank) + ", idle) off " + device + " to host memory: " + gb(moved) + " (its KV caches, slot pools or recurrent states), in "
+		+ secs(took) + ", to make room for '" + for_whom + "' (" + rank_name(for_rank) + ", " + gb(short_by) + " short; moving weights off was not enough). Its next run brings it back.");
 }
 
 } // namespace
@@ -643,6 +734,16 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 					evicted = true;
 					break;
 				}
+				if (w + s + e.second.working <= cap) {   /* rule 6: an idle lower-ranked model's state to host memory */
+					StateMove sm = state_candidate(p, e.first, g, e.second, rank);
+					if (sm.bytes) {
+						std::string dev = e.second.device, nm = h.name;
+						l.unlock();
+						move_state(p, sm, e.first, dev, nm, rank, total - cap);
+						evicted = true;
+						break;
+					}
+				}
 				if (w + s + e.second.working <= cap && o.running) {   /* what a running graph holds is free to move once its run ends */
 					why = gb(total - cap) + " more on " + e.second.device;
 					can_wait = true;
@@ -700,6 +801,7 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 			bool first = true;
 			for (const std::string &d : D) {
 				Held o = held_on(p, d, g);
+				o.who.erase(std::remove_if(o.who.begin(), o.who.end(), [&](const Held::Who &w) { return w.name == h.name && w.rank == rank; }), o.who.end());   /* (its own model's other graphs: not who is in the way) */
 				if (o.who.empty()) continue;
 				std::string dn = d == "host" ? "host memory" : d;   /* (the device's name, not its physical id) */
 				for (auto &e : mine) if (e.second.phys == d && d != "host") dn = e.second.device;
@@ -754,22 +856,37 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 		h.running++;
 		h.runs++;
 		p->leases++;
+		if (sched) {
+			auto &q = p->run_times[{ h.name, h.rank }];
+			auto nowr = std::chrono::steady_clock::now();
+			q.push_back(nowr);
+			while (!q.empty() && (nowr - q.front() > std::chrono::seconds(30) || q.size() > 4096)) q.pop_front();
+		}
 		lease.p = p;
 		lease.phys.clear();
 		lease.turn = sched;
 		if (sched) for (const std::string &d : D) { p->busy[d]++; lease.phys.push_back(d); }
 		sk_project_retain(p);
+		std::vector<std::pair<const void *, sk_project::Away>> back;   /* its state that was moved to host memory: back now */
+		for (const StateRef &x : st) { auto a = p->st_away.find(x.data); if (a != p->st_away.end()) { back.push_back(*a); p->st_away.erase(a); } }
+		std::string myname = h.name;
+		std::map<std::string, std::string> mydev;
+		for (auto &e : h.rows) mydev[e.second.phys] = e.second.device;
 		if (away) {   /* its weights come back now (timed: what bringing a model back costs on this device) */
 			std::map<std::string, std::pair<uint64_t, uint64_t>> by;   /* per device: bytes from host memory or a file, from the spill directory */
 			std::map<std::string, std::string> devname;
 			for (auto &e : h.rows) if (!e.second.resident) {
 				for (auto &i : e.second.ids) {
-					uint64_t hb = e.second.host.count(i.first) ? e.second.host.at(i.first) : 0, db = e.second.drop.count(i.first) ? e.second.drop.at(i.first) : 0;
-					uint64_t disk = i.second > hb + db ? i.second - hb - db : 0;
-					by[e.second.phys].first += i.second - disk;
-					by[e.second.phys].second += disk;
+					by[e.second.phys].first += i.second;
 				}
 				devname[e.second.phys] = e.second.device;
+			}
+			for (auto &d : by) {   /* what the eviction wrote to the spill directory comes from there (only that: round 49 counted rounding as spilled) */
+				auto sp = p->spilled.find(h.name + "|" + std::to_string(rank) + "|" + d.first);
+				if (sp == p->spilled.end()) continue;
+				uint64_t disk = std::min(sp->second, d.second.first);
+				d.second.first -= disk; d.second.second += disk;
+				p->spilled.erase(sp);
 			}
 			std::string name = h.name;
 			l.unlock();
@@ -787,6 +904,17 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 				p->event("brought '" + name + "' back to " + devname[d.first] + ": " + gb(tot) + " of weights in " + secs(took) + " (" + rb + (d.second.second ? ", " + gb(d.second.second) + " of it from the spill directory" : std::string()) + ")");
 			}
 			refresh(p);
+		}
+		if (!back.empty()) {
+			if (l.owns_lock()) l.unlock();
+			auto t0 = std::chrono::steady_clock::now();
+			uint64_t n = 0;
+			std::string dev;
+			for (auto &b : back) { uint64_t k = 0; if (b.second.be->b.tensor_reside(b.second.be->b.state, b.first, SK_RESIDE_DEVICE, &k) == SK_OK) n += k; dev = mydev.count(b.second.phys) ? mydev[b.second.phys] : b.second.phys; }
+			clear_error();
+			double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+			std::lock_guard<std::mutex> l2(p->mu);
+			p->event("brought the state of '" + myname + "' back to " + dev + ": " + gb(n) + " in " + secs(took));
 		}
 		return SK_OK;
 	}
@@ -828,7 +956,14 @@ void lease_unwait(sk_graph *g, std::shared_ptr<void> &token)
 void project_forget(sk_graph *g)
 {
 	if (g->project) {
-		{ std::lock_guard<std::mutex> l(g->project->mu); g->project->holders.erase(g); }
+		{
+			std::lock_guard<std::mutex> l(g->project->mu);
+			g->project->holders.erase(g);
+			g->project->members.erase(g);
+			std::set<const void *> live;   /* (state moved to host memory that no graph of the project binds any more: forgotten) */
+			for (auto &h : g->project->holders) for (auto &x : h.second.st) live.insert(x.data);
+			for (auto it = g->project->st_away.begin(); it != g->project->st_away.end();) if (live.count(it->first)) ++it; else it = g->project->st_away.erase(it);
+		}
 		wake_all(g->project);   /* (what it held is free) */
 	}
 	if (g->in_default) { sk_project *d = default_project(); std::lock_guard<std::mutex> l(d->mu); d->holders.erase(g); }
@@ -860,9 +995,190 @@ bool project_make_room(sk_graph *g)
 	return true;
 }
 
+/* step 8: the targets of a placed graph's option 'devices' (simulated ones from 'simulate'), with their physical device, memory and the cap given there */
+static std::vector<sk_project::Target> placed_targets(const sk_graph *g)
+{
+	std::vector<sk_project::Target> ts;
+	std::string dv, sim;
+	for (const std::string &o : g->options) {
+		if (o.compare(0, 8, "devices=") == 0) dv = o.substr(8);
+		if (o.compare(0, 9, "simulate=") == 0) sim = o.substr(9);
+	}
+	skj *d = dv.empty() ? nullptr : skj_parse(dv.c_str()), *sd = sim.empty() ? nullptr : skj_parse(sim.c_str());
+	if (d && (d->kind == SKJ_ARR || d->kind == SKJ_OBJ))
+		for (const skj *z = d->child; z; z = z->next) {
+			sk_project::Target t;
+			bool listed = d->kind == SKJ_ARR || (z->key && *z->key && strspn(z->key, "0123456789") == strlen(z->key));
+			if (listed && z->kind == SKJ_STR) t.name = z->str;
+			else if (!listed) { t.name = z->key; t.cap = pl_parse_cap(z); }
+			if (t.name.empty()) continue;
+			if (const skj *x = sd ? skj_get(sd, t.name.c_str()) : nullptr) {   /* a simulated device */
+				const skj *f;
+				t.phys = (f = skj_get(x, "phys")) && f->kind == SKJ_STR ? f->str : "sim:" + t.name;
+				t.total = (f = skj_get(x, "memory")) ? pl_parse_cap(f) : 0;
+				t.host = !((f = skj_get(x, "kind")) && f->kind == SKJ_STR && strcmp(f->str, "cpu"));
+			} else {
+				std::string dev, phys;
+				uint64_t total = 0;
+				size_t c = t.name.find(':');
+				BackendRec *be = c != std::string::npos ? backend_find(t.name.substr(0, c).c_str()) : nullptr;
+				bool found = be && find_device(be, t.name.substr(c + 1), &dev, &phys, &total);
+				for (size_t i = 0; i < backend_count() && !found; i++) { BackendRec *b = backend_at(i); if (b != &placer_rec) found = find_device(b, t.name, &dev, &phys, &total); }
+				if (!found) continue;
+				t.phys = phys; t.total = total; t.host = phys == "host";
+			}
+			ts.push_back(t);
+		}
+	skj_free(d); skj_free(sd);
+	return ts;
+}
+
+/* the bytes of a graph's captured tensors (its weights, before it has run: what an arrangement counts for it until it has rows) */
+static uint64_t captured_bytes(sk_graph *g)
+{
+	std::lock_guard<std::recursive_mutex> l(g->mu);
+	uint64_t n = 0;
+	for (auto &e : g->cache) {
+		if (!e.second || !e.second->prog) continue;
+		uint64_t m = 0;
+		for (const DLManagedTensorVersioned *t : e.second->prog->params) {
+			if (!t) continue;
+			const DLTensor &d = t->dl_tensor;
+			uint64_t k = 1;
+			for (int i = 0; i < d.ndim; i++) k *= (uint64_t)d.shape[i];
+			m += (k * d.dtype.bits * std::max<uint16_t>(d.dtype.lanes, 1) + 7) / 8;
+		}
+		n = std::max(n, m);
+	}
+	return n;
+}
+
+/* step 8, p->mu held: the placed models of p arranged on the fast devices (not the host) in the order of how often they run (runs per round
+ * where given, else the leases of the last 30 s; a model keeps its place until another runs half as often again; then the higher rank, then
+ * the one attached first): each gets what is left of a device's budget; one that does not fit gets the rest and its other devices the
+ * remainder; the next gets none of that device */
+static void arrange(sk_project *p)
+{
+	struct M { std::pair<std::string, int> k; uint64_t size = 0, seq = 0; double score = 0; bool hinted = false; std::vector<sk_project::Target> ts; };
+	std::map<std::pair<std::string, int>, M> ms;
+	auto now = std::chrono::steady_clock::now();
+	bool any_hint = false;
+	for (auto &e : p->members) {
+		auto k = std::make_pair(e.second.name, e.second.rank);
+		M &m = ms[k];
+		if (m.ts.empty()) { m.k = k; m.seq = e.second.seq; m.ts = e.second.ts; }
+		m.seq = std::min(m.seq, e.second.seq);
+		uint64_t size = e.second.est;
+		auto h = p->holders.find(e.first);   /* measured: what its plan holds over all its devices */
+		if (h != p->holders.end() && !h->second.rows.empty()) {
+			uint64_t w = 0, st = 0, wk = 0;
+			for (auto &r : h->second.rows) { w += r.second.wbytes(); st += r.second.state; wk = std::max(wk, r.second.working); }
+			size = w + st + wk;
+		}
+		m.size = std::max(m.size, size);
+		if (p->hints.count(k.first)) { m.score = p->hints[k.first]; m.hinted = true; any_hint = true; }
+		else {
+			auto q = p->run_times.find(k);
+			m.score = 0;
+			if (q != p->run_times.end()) for (auto &t : q->second) if (now - t <= std::chrono::seconds(30)) m.score++;
+		}
+	}
+	if (any_hint) for (auto &m : ms) if (!m.second.hinted) m.second.score = 1;
+	/* the order: the previous one kept unless a model runs half as often again as one before it */
+	std::vector<M *> v;
+	for (auto &m : ms) v.push_back(&m.second);
+	auto prev = [&](const M *m) { auto it = std::find(p->arr_order.begin(), p->arr_order.end(), m->k); return it == p->arr_order.end() ? SIZE_MAX : (size_t)(it - p->arr_order.begin()); };
+	auto before = [&](const M *a, const M *b) {
+		if (a->score > 1.5 * b->score + 1e-9 && a->score > b->score) return true;
+		if (b->score > 1.5 * a->score + 1e-9 && b->score > a->score) return false;
+		size_t pa = prev(a), pb = prev(b);
+		if (pa != pb && pa != SIZE_MAX && pb != SIZE_MAX) return pa < pb;
+		if (a->score != b->score && (pa == SIZE_MAX || pb == SIZE_MAX)) return a->score > b->score;
+		if (a->k.second != b->k.second) return a->k.second > b->k.second;
+		return a->seq < b->seq;
+	};
+	for (size_t i = 1; i < v.size(); i++) for (size_t j = i; j > 0 && before(v[j], v[j - 1]); j--) std::swap(v[j], v[j - 1]);
+	std::vector<std::pair<std::string, int>> order;
+	for (M *m : v) order.push_back(m->k);
+	std::string key;
+	for (auto &e : p->members) key += e.second.name + "|" + std::to_string(e.second.rank) + ";";
+	for (auto &d : p->devs) key += d.phys + "=" + std::to_string(p->cap(d.phys)) + ";";
+	for (auto &k : order) key += "#" + k.first + "|" + std::to_string(k.second);
+	if (key == p->arr_key) return;   /* (nothing changed: the caps stay, and the plans with them) */
+	p->arr_key = key;
+	p->arr_order = order;
+	p->arr.clear();
+	std::map<std::string, uint64_t> left;   /* per fast physical device: what is not given yet */
+	std::map<std::string, std::vector<std::string>> holders_of;   /* per device: who got it, for the reasons */
+	std::map<std::string, std::string> label;
+	for (M *m : v) for (auto &t : m->ts) {
+		if (t.host || left.count(t.phys)) continue;
+		uint64_t c = p->cap(t.phys);
+		if (c == UINT64_MAX) c = t.total ? (uint64_t)((double)t.total * 0.96) : UINT64_MAX;
+		if (t.cap && t.cap < c) c = t.cap;
+		left[t.phys] = c;
+		label[t.phys] = t.name.find(':') != std::string::npos ? t.name.substr(t.name.find(':') + 1) : t.name;
+	}
+	double total_score = 0;
+	for (M *m : v) total_score += m->score;
+	for (M *m : v) {
+		sk_project::Arr a;
+		a.score = m->score; a.hinted = m->hinted;
+		std::string why, slow;
+		for (auto &t : m->ts) if (t.host) slow = t.name.find(':') != std::string::npos ? t.name.substr(t.name.find(':') + 1) : t.name;
+		uint64_t need = m->size;
+		for (auto &t : m->ts) {
+			if (t.host) { uint64_t c = p->cap(t.phys); if (c != UINT64_MAX) a.caps[t.phys] = c; continue; }
+			uint64_t &l = left[t.phys];
+			if (need == 0) { a.caps[t.phys] = 1; continue; }
+			if (l == UINT64_MAX || need <= l) {
+				a.caps[t.phys] = l == UINT64_MAX ? 0 : l;
+				why += (why.empty() ? "" : "; ") + std::string("all of it (") + gb(need) + ") on " + label[t.phys];
+				if (l != UINT64_MAX) l -= need;
+				need = 0;
+				holders_of[t.phys].push_back(m->k.first);
+			} else if (l > need / 20 && l > (64ull << 20)) {
+				a.caps[t.phys] = l;
+				why += std::string(why.empty() ? "" : "; ") + "up to " + gb(l) + " on " + label[t.phys] + " (what is left of its budget)";
+				need -= l;
+				l = 0;
+				holders_of[t.phys].push_back(m->k.first);
+			} else {
+				a.caps[t.phys] = 1;   /* (none of it there) */
+				std::string who;
+				for (auto &n : holders_of[t.phys]) who += (who.empty() ? "'" : ", '") + n + "'";
+				why += (why.empty() ? "" : "; ") + std::string("none on ") + label[t.phys] + (who.empty() ? std::string(" (no room)") : ": its budget holds " + who + ", which run" + (holders_of[t.phys].size() == 1 ? "s" : "") + " more often or rank higher");
+			}
+		}
+		if (need && !slow.empty()) why += "; the rest (" + gb(need) + ") on " + slow + ", where it runs more slowly but nothing is moved between its turns";
+		(void)total_score;
+		a.why = why;
+		p->arr[m->k] = a;
+	}
+}
+
 std::string project_caps(const sk_graph *g)
 {
 	sk_project *p = project_of(g);
+	if (p->scheduled()) {   /* step 8: arranged with the project's other placed graphs */
+		std::vector<sk_project::Target> ts = placed_targets(g);
+		uint64_t est = captured_bytes(const_cast<sk_graph *>(g));
+		std::lock_guard<std::mutex> l(p->mu);
+		auto it = p->members.find(g);
+		if (it == p->members.end()) {
+			sk_project::Member m;
+			m.name = graph_name(g); m.rank = g->proj_rank; m.ts = ts; m.seq = p->member_seq++; m.est = est;
+			it = p->members.emplace(g, m).first;
+		} else if (est > it->second.est) it->second.est = est;
+		arrange(p);
+		auto a = p->arr.find({ it->second.name, it->second.rank });
+		if (a != p->arr.end()) {
+			std::string s;
+			for (auto &c : a->second.caps) if (c.second) s += (s.empty() ? "{\"" : ",\"") + esc(c.first) + "\":" + std::to_string(c.second);
+			if (!s.empty()) return s + "}";
+		}
+		if (!p->budgets.load()) return "";
+	}
 	if (!p->budgets.load()) return "";
 	std::lock_guard<std::mutex> l(p->mu);
 	std::string s;
@@ -1050,7 +1366,7 @@ SK_API sk_status sk_project_explain(sk_project *p, char **text_out)
 		s += "; held now " + gb(o.weights + o.state + o.working) + " (weights " + gb(o.weights) + ", state " + gb(o.state) + ", working memory " + gb(o.working) + ")";
 		if (cap != UINT64_MAX) s += ", free " + gb(cap > o.weights + o.state + o.working ? cap - (o.weights + o.state + o.working) : 0);
 		s += "\n";
-		if (phys == "host") s += "  This memory is shared by the CPU and the GPU (unified memory, as on Apple's chips): moving weights to host memory frees nothing here. To make room, the project drops weights that are read again from their files"
+		if (phys == "host") s += std::string(dn.second.find("metal") != std::string::npos ? "  This memory is shared by the CPU and the GPU (unified memory, as on Apple's chips)" : "  This is host memory (the CPU's)") + ": moving weights to host memory frees nothing here. To make room, the project drops weights that are read again from their files"
 			+ std::string(p->spill.empty() ? " (it has no spill directory for the others)" : " and writes the others to the spill directory") + ".\n";
 		std::map<std::pair<std::string, int>, Holder *> seen;
 		for (auto &e : p->holders) {
@@ -1059,10 +1375,11 @@ SK_API sk_status sk_project_explain(sk_project *p, char **text_out)
 			if (here) seen[{ e.second.name, e.second.rank }] = &e.second;
 		}
 		for (auto &kv : seen) {
-			uint64_t w = 0, st = 0, wk = 0, runs = 0, away_file = 0, away_host = 0, away_all = 0;
+			uint64_t w = 0, st = 0, wk = 0, runs = 0, away_file = 0, away_host = 0, away_all = 0, st_off = 0;
 			int running = 0;
 			bool resident = true;
 			std::set<uint64_t> ids;
+			std::set<const void *> sts;
 			for (auto &e : p->holders) {
 				if (e.second.name != kv.first.first || e.second.rank != kv.first.second) continue;
 				running += e.second.running; runs += e.second.runs;
@@ -1079,13 +1396,16 @@ SK_API sk_status sk_project_explain(sk_project *p, char **text_out)
 					if (r.second.ids.empty()) w += r.second.weights;
 					if (!r.second.resident) resident = false;
 					st += r.second.state;
+					for (auto &x : r.second.st) if (p->st_away.count(x.first) && sts.insert(x.first).second) st_off += x.second;
 					wk = std::max(wk, r.second.working);
 				}
 			}
 			s += "  '" + kv.first.first + "' (" + rank_name(kv.first.second) + ", " + (running ? "running" : "idle") + ", " + std::to_string(runs) + " run" + (runs == 1 ? "" : "s") + "): ";
 			if (resident) s += "weights " + gb(w) + " here";
 			else {
-				uint64_t disk = away_all > away_file + away_host ? away_all - away_file - away_host : 0;
+				auto sp = p->spilled.find(kv.first.first + "|" + std::to_string(kv.first.second) + "|" + phys);
+				uint64_t disk = sp == p->spilled.end() ? 0 : sp->second;
+				if (disk) away_host = away_host > disk ? away_host - disk : 0;
 				s += "weights " + gb(w) + " moved off (";
 				std::string parts;
 				if (away_file) parts += gb(away_file) + " read again from its file";
@@ -1093,9 +1413,29 @@ SK_API sk_status sk_project_explain(sk_project *p, char **text_out)
 				if (disk) parts += (parts.empty() ? "" : ", ") + gb(disk) + " in the spill directory";
 				s += (parts.empty() ? std::string("nothing kept") : parts) + "; its next run brings them back)";
 			}
-			s += ", state " + gb(st) + ", working memory " + gb(wk) + "\n";
+			s += ", state " + gb(st) + (st_off ? " (" + (st_off >= st ? std::string("all of it") : gb(st_off)) + " moved to host memory; its next run brings it back)" : std::string()) + ", working memory " + gb(wk) + "\n";
 		}
 	}
+	if (!p->arr.empty()) {
+		s += "\nArranged (graphs placed over several devices; the fast devices go to the models that run most, then to the higher rank)\n";
+		uint64_t all = 0;
+		auto nowx = std::chrono::steady_clock::now();
+		std::map<std::pair<std::string, int>, uint64_t> recent;
+		for (auto &k : p->arr_order) { auto q = p->run_times.find(k); uint64_t n = 0; if (q != p->run_times.end()) for (auto &t : q->second) if (nowx - t <= std::chrono::seconds(30)) n++; recent[k] = n; all += n; }
+		for (auto &k : p->arr_order) {
+			auto a = p->arr.find(k);
+			if (a == p->arr.end()) continue;
+			char sc[96];
+			auto hi = p->hints.find(k.first);
+			if (hi != p->hints.end()) snprintf(sc, sizeof sc, "%g run%s per round (given)", hi->second, hi->second == 1 ? "" : "s");
+			else snprintf(sc, sizeof sc, "%" PRIu64 " of the %" PRIu64 " runs of the last 30 s", recent[k], all);
+			s += "  '" + k.first + "' (" + rank_name(k.second) + ", " + sc + "): " + a->second.why + "\n";
+		}
+	}
+	if (p->evictions >= 4 && p->arr.empty())
+		s += "\nModels were moved off and brought back " + std::to_string(p->evictions) + " times. Each of them runs on one device; placed over several (withBackend('auto', "
+			"['devices' => [...]]): a card and the CPU), the project arranges them instead: the model that runs most on the card, the others on the CPU, "
+			"nothing moved between turns.\n";
 	if (!p->waiting.empty()) {
 		s += "\nWaiting now\n";
 		auto now = std::chrono::steady_clock::now();
@@ -1132,6 +1472,16 @@ SK_API sk_status sk_project_set_lease_timeout(sk_project *p, double seconds)
 	if (!(seconds >= 0) || seconds > 86400 * 365) return fail(SK_E_VALUE, "A lease timeout is a number of seconds, 0 or more (it is %g)", seconds);
 	std::lock_guard<std::mutex> l(p->mu);
 	p->timeout = seconds;
+	return SK_OK;
+}
+
+SK_API sk_status sk_project_set_runs_per_round(sk_project *p, const char *name, double runs)
+{
+	if (!p || !name) return fail(SK_E_INVALID_ARGUMENT, "sk_project_set_runs_per_round(): NULL argument");
+	if (!(runs >= 0) || std::isinf(runs)) return fail(SK_E_VALUE, "Runs per round is a number of 0 or more (it is %g for '%s')", runs, name);
+	std::lock_guard<std::mutex> l(p->mu);
+	if (runs > 0) p->hints[name] = runs; else p->hints.erase(name);
+	p->arr_key.clear();   /* (arranged again at the next plan) */
 	return SK_OK;
 }
 

@@ -325,6 +325,10 @@ typedef struct sk_backend {
 	/* Optional: move the plan's weights (and those of every plan that shares them) to where (SK_RESIDE_*; SK_RESIDE_SPILL: as DROP, then the
 	 * bytes kept in host memory written to a file in spill_dir and freed). A run of any of those plans brings them back to the device first. */
 	sk_status (*plan_reside)(void *state, void *plan, int where, const char *spill_dir);
+	/* Optional: move a device tensor of this backend (its DLPack data pointer, as a run was given it) to host memory, freeing its device memory
+	 * (where SK_RESIDE_HOST), or back (SK_RESIDE_DEVICE); *bytes: what moved. Any later use of the tensor brings it back first. SK_E_UNSUPPORTED: not
+	 * one of its device tensors, or one whose memory is the host's. Projects (step 7): the idle state of a lower-ranked graph. */
+	sk_status (*tensor_reside)(void *state, const void *data, int where, uint64_t *bytes);
 } sk_backend;
 
 typedef struct sk_plan_memory {

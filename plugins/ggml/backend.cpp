@@ -298,6 +298,8 @@ struct GT {
 	int dev = -1;
 	int dt = -1;      /* its dtype; the ggml tensor holds held(dt) */
 	int layout = 0;   /* LAYOUT_HEADS_T: a [.., d, d] state held with each d x d matrix transposed (ggml_gated_delta_net's order); 0: as its shape says */
+	bool away = false;              /* moved to host memory (g_tensor_reside(), a project's idle state): its bytes in `kept`, no device buffer; the next */
+	std::vector<uint8_t> kept;      /* use of it (gt_of()) brings it back */
 };
 enum { LAYOUT_PLAIN = 0, LAYOUT_HEADS_T = 1 };
 
@@ -345,7 +347,16 @@ bool same_memory(const ggml_tensor *a, const ggml_tensor *b)
 	return a && b && a->data == b->data && ra->buffer == rb->buffer;
 }
 /* the device tensor of m: its own, or one that m views whole (any shape of the same bytes) */
+bool gt_home(GT *g);
+GT *gt_of_(const DLManagedTensorVersioned *m);
+/* the device tensor of m (null: m is not one), brought back to its device when a project moved it to host memory */
 GT *gt_of(const DLManagedTensorVersioned *m)
+{
+	GT *g = gt_of_(m);
+	if (g && g->away) gt_home(g);
+	return g;
+}
+GT *gt_of_(const DLManagedTensorVersioned *m)
 {
 	if (!m) return nullptr;
 	if (m->deleter == gt_deleter) return (GT *)m->manager_ctx;
@@ -395,6 +406,51 @@ GT *gt_new(int d, int dt, int nd, const int64_t *shape)
 	g->m.dl_tensor.shape = g->shape;
 	g->m.dl_tensor.strides = g->strides;
 	return g;
+}
+
+/* a device tensor a project moved to host memory back on its device: a new buffer, its bytes written there (false: no device memory for it) */
+bool gt_home(GT *g)
+{
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
+	if (!g->away) return true;
+	ggml_backend_buffer_type_t bt = ggml_backend_get_default_buffer_type(backend_of(g->dev));
+	size_t sz = ggml_backend_buft_get_alloc_size(bt, g->t);
+	ggml_backend_buffer_t b = ggml_backend_buft_alloc_buffer(bt, sz);
+	if (!b) return false;
+	if (ggml_backend_tensor_alloc(b, g->t, ggml_backend_buffer_get_base(b)) != GGML_STATUS_SUCCESS) { ggml_backend_buffer_free(b); return false; }
+	g->buf = b;
+	ggml_backend_tensor_set(g->t, g->kept.data(), 0, g->kept.size());
+	g->away = false;
+	std::vector<uint8_t>().swap(g->kept);
+	return true;
+}
+
+/* projects (step 7): a device tensor (its DLPack data pointer: the GT) moved to host memory and its device buffer freed, or brought back.
+ * *bytes: what moved. SK_E_UNSUPPORTED: not a device tensor of this plugin, or one whose memory is the host's already */
+sk_status g_tensor_reside(void *, const void *data, int where, uint64_t *bytes)
+{
+	if (bytes) *bytes = 0;
+	{ std::lock_guard<std::mutex> lk(gt_mu); if (!gt_live.count(data)) return SK_E_UNSUPPORTED; }
+	GT *g = (GT *)data;
+	if (g->dev < 0 || g->dev >= (int)devs.size() || devs[g->dev].unified) return SK_E_UNSUPPORTED;
+	DevLock dl(g->dev);
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
+	if (where == SK_RESIDE_DEVICE) {
+		size_t n = g->kept.size();
+		if (!gt_home(g)) return fail(SK_E_OUT_OF_MEMORY, "ggml: no memory on %s to bring a state back (%zu bytes)", devs[g->dev].name.c_str(), n);
+		if (bytes) *bytes = n;
+		return SK_OK;
+	}
+	if (g->away) return SK_OK;
+	g->kept.resize(ggml_nbytes(g->t));
+	ggml_backend_tensor_get(g->t, g->kept.data(), 0, g->kept.size());
+	ggml_backend_buffer_free(g->buf);
+	g->buf = nullptr;
+	g->t->data = nullptr;
+	g->t->buffer = nullptr;
+	g->away = true;
+	if (bytes) *bytes = g->kept.size();
+	return SK_OK;
 }
 
 /* a host array of dtype dt into the ggml tensor t that holds it (held(dt)), and back; rows of `row` elements */
@@ -4044,6 +4100,19 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	}
 	/* weights: the captured tensors and the ones made here, uploaded once */
 	std::set<ggml_tensor *> shared;   /* the weights another plan has on the device already: used where they are */
+	{   /* those another plan moved off the device come back first (wbuf_restore() takes wcache_mu itself: round 50, it was taken here and the process hung) */
+		std::vector<std::shared_ptr<WBuf>> away;
+		{
+			std::lock_guard<std::mutex> lk(wcache_mu);
+			for (auto &kv : pl->wkey) {
+				auto it = wcache.find(kv.second);
+				if (it == wcache.end()) continue;
+				std::shared_ptr<WBuf> h = it->second.owner.lock();
+				if (h && h->where && std::find(away.begin(), away.end(), h) == away.end()) away.push_back(h);
+			}
+		}
+		for (auto &h : away) if (h->where && !wbuf_restore(h.get())) return oom(pl.get(), "the weights another plan holds (brought back to the device)");
+	}
 	{
 		std::lock_guard<std::mutex> lk(wcache_mu);
 		for (auto &kv : pl->wkey) {
@@ -4051,7 +4120,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 			if (it == wcache.end()) continue;
 			std::shared_ptr<WBuf> h = it->second.owner.lock();
 			if (!h) { wcache.erase(it); continue; }
-			if (h->where && !wbuf_restore(h.get())) return oom(pl.get(), "the weights another plan holds (brought back to the device)");
+			if (h->where) return oom(pl.get(), "the weights another plan holds (brought back to the device)");
 			kv.first->data = it->second.data;
 			kv.first->buffer = it->second.buffer;
 			pl->held.push_back(h);
@@ -4713,6 +4782,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.plan_memory_shared = g_plan_memory_shared;
 	b.plan_memory_kinds = g_plan_memory_kinds;
 	b.plan_reside = g_plan_reside;
+	b.tensor_reside = g_tensor_reside;
 	b.claims = g_claims;
 	b.units = g_units;
 	b.plan_info = g_plan_info;
