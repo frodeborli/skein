@@ -735,6 +735,28 @@ SK_API sk_status sk_project_explain(sk_project *p, char **text_out);
 /* How long a lease waits for its turn or for memory before the run fails with SK_E_DOES_NOT_FIT (default 30 s; 0: refused at once). A waiting
  * run is a job that is not done yet: sk_job_waitable() becomes readable when it should be polled again, so a waiting fiber does not block others. */
 SK_API sk_status sk_project_set_lease_timeout(sk_project *p, double seconds);
+/* The hold window: how long the device is kept for a model after one of its runs, for its next run (seconds; negative: automatic, the default:
+ * for a model of a higher rank that runs again and again, twice its usual gap, at most 50 ms). Set, it applies to every model, against models of
+ * its rank or lower: a pipeline's steps keep their device, and the order of turns does not depend on how fast the machine gets to the next run.
+ * The device is kept for the model that ran there last (another model's lease ends its window); the others wait out the window after its last
+ * run, so a long one suits models that run in a sequence. 
+ * sk_project_hold_window: the window set (negative: automatic). */
+SK_API sk_status sk_project_set_hold_window(sk_project *p, double seconds);
+SK_API double sk_project_hold_window(const sk_project *p);
+/* Step 10, the project folder (docs/design/project.md §7). sk_project_add_model: a model the project loaded from `path`, under `name` with a
+ * rank: what a saved project refers to (bindings call it when they load a model into a project). sk_project_models: name => {"path", "rank",
+ * "devices": "any" (movable), "runs_per_round"} as JSON (handed over; sk_free_string). sk_project_save: the project into the folder `dir` (NULL:
+ * the one it was opened from or saved to): project.json (its devices and budgets, lease timeout, hold window, spill, the models by path (copied
+ * into models/ when copy_models), ranks, runs per round, movable), and the project's cache (device profile, learned speeds, tune.json) when that
+ * is elsewhere; a project with no cache directory keeps its measurements in the folder from then on. sk_project_open: a project from a folder;
+ * its cache directory is the folder. On other drivers or devices than it was saved with, the measurements in the folder are moved to stale/
+ * (they are made again here); a device that is not here is replaced by one of its family (ggml-cuda), else of its kind (a GPU, the CPU), else
+ * left out; sk_project_explain() says what opening it found. sk_project_folder: the folder ("": none). */
+SK_API sk_status sk_project_add_model(sk_project *p, const char *name, const char *path, int rank);
+SK_API sk_status sk_project_models(sk_project *p, char **json_out);
+SK_API sk_status sk_project_save(sk_project *p, const char *dir, int copy_models);
+SK_API sk_status sk_project_open(const char *dir, sk_project **out);
+SK_API const char *sk_project_folder(sk_project *p);
 /* Where eviction writes weights that have nowhere else to go (host memory full under the overflow device's budget, or a device that shares host
  * memory); NULL or "": none. */
 SK_API sk_status sk_project_set_spill(sk_project *p, const char *dir);

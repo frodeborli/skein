@@ -289,7 +289,30 @@ final class Project
      * CPU last), so that the project can arrange them (load(..., devices: 'any') does it for one model); false keeps them where they were made for.
      * $cache: the project's own cache directory (see cacheDir()).
      */
-    public function __construct(array $devices = [], float $leaseTimeout = 30.0, ?string $spill = null, bool $movable = false, ?string $cache = null) {}
+    public function __construct(array $devices = [], float $leaseTimeout = 30.0, ?string $spill = null, bool $movable = false, ?string $cache = null, ?float $holdWindow = null) {}
+    /** the hold window (the constructor's $holdWindow): seconds the device is kept for a model after one of its runs, for its next run, against models of its rank or lower; null: automatic (for a model of a higher rank that runs again and again, twice its usual gap, at most 50 ms) */
+    public function holdWindow(): ?float {}
+    /** sets the hold window (null: automatic). The device is kept for the model that ran there last; the others wait out its window after its last run */
+    public function setHoldWindow(?float $seconds): void {}
+    /**
+     * A project from a folder that save() wrote (docs/design/project.md §7): its devices and budgets, lease timeout, hold window, spill directory,
+     * the models it refers to (load() them by name), their ranks, runs per round and devices ('any'). Its cache directory is the folder (device
+     * profile, learned speeds, tune.json). On other drivers or devices than it was saved with, those measurements are moved to stale/ and made
+     * again; a device that is not here is replaced by one of its family (ggml-cuda), else of its kind (a GPU, the CPU), else left out; explain()
+     * says what opening it found.
+     */
+    public static function open(string $dir): Project {}
+    /**
+     * The project into a folder ($dir; null: the one it was opened from or saved to): project.json (plain JSON a person can read and commit) and,
+     * when the project's cache is elsewhere, its measurements. Models are referred to by path (relative inside the folder); $copyModels: copied
+     * into the folder's models/ first. Checkpoints and runs stay with the Trainer. A project with no cache directory keeps its measurements in the
+     * folder from then on.
+     */
+    public function save(?string $dir = null, bool $copyModels = false): void {}
+    /** the folder it was opened from or saved to; null: none */
+    public function folder(): ?string {}
+    /** the models the project refers to (loaded by path, or from its folder): name => ['path' => ..., 'rank' => ..., 'devices' => 'any' (when movable), 'runs_per_round' => ... (when given)] */
+    public function models(): array {}
     /** whether the project may place every model's Generators over its devices (the constructor's $movable): models pinned to one device can then be arranged */
     public function movable(): bool {}
     /** the project's own cache directory (the constructor's $cache): the device profile, the placement's learned memory corrections and skein-std's tune.json are read and written there; null: the context's */
@@ -315,9 +338,11 @@ final class Project
     /**
      * Skein\models\load($path, ...$options) with the model attached to this project (its config() 'project', 'name' (default: the last part of $path)
      * and 'rank'): every graph it makes runs here. $devices 'any': its Generators made for one device may be placed over the project's devices, so
-     * that the project can arrange the model (config() 'devices'); null keeps them on the device they are made for.
+     * that the project can arrange the model (config() 'devices'); null keeps them on the device they are made for. $rank null: 'normal'. The project
+     * refers to the model from then on (models(), save()); $path may be the name of a model it refers to (an opened folder's): its path, rank and
+     * devices then.
      */
-    public function load(string $path, ?string $name = null, string $rank = 'normal', array $options = [], ?string $devices = null): \Skein\models\CausalLM {}
+    public function load(string $path, ?string $name = null, ?string $rank = null, array $options = [], ?string $devices = null): \Skein\models\CausalLM {}
     /**
      * The project as it is: 'devices' (per device its budget, what is 'allowed' and what its graphs hold: 'weights', 'state', 'working', 'total'),
      * 'graphs' (per graph its name, rank, whether it is running, its runs and its memory per device as Graph::memory() gives it), 'leases', 'refused'.

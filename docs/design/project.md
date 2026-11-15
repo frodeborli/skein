@@ -122,6 +122,13 @@ given back at its end.
 > token in host memory (the run copies them to the device in its turn, on the device's worker thread), and `reset()` zeroes the states
 > with a run of the project instead of a copy. A fiber's run now asks for its turn at once and waits in the queue while another runs.
 > (Generators outside a project are unchanged.)
+>
+> **Changed in round 52: an explicit hold window.** The automatic window depends on timing: how fast the machine gets to the model's next
+> run. `new Project(holdWindow: s)` / `setHoldWindow(s)` (C: `sk_project_set_hold_window`) sets it: after any model's run the device is
+> kept that long for that model's next run, against models of its rank or lower, and that next run goes before the leases of its rank
+> waiting there. Either way the window is the last model's on that device: another model's lease since ends it. The others wait it out
+> after the model's last run, so a long window suits models that run in a sequence (a sampler's steps). The tests that check the order of
+> turns (waiting and refusal, priorities) set one, so they assert the order and not the clock.
 
 ### Safe points
 
@@ -554,6 +561,27 @@ What happens:
 Ordered; each step depends on the ones before it unless noted. No step changes behaviour for code that does not use a project, except
 step 3, which is the point.
 
+Status after round 52: step 10 (section 7) and step 11's groundwork; the order of turns in tests made deterministic (section 2's round 52
+note). The folder: `Project::open($dir)` / `save(?$dir, copyModels: false)` (C: `sk_project_open` / `sk_project_save`). `project.json` holds
+the devices (target, physical id, kind: cpu, gpu or unified, memory; budget in bytes or a fraction, reserve, role), lease timeout, hold
+window, spill directory, the models by path (relative inside the folder; `copyModels` copies them into `models/`), their ranks, runs per
+round and movable models, and the drivers' fingerprint. The folder is the project's cache directory (device profile, learned speeds,
+`tune.json`); a project with no cache directory keeps its measurements there once saved. `load('name')` loads a model the project refers to.
+Opened on other drivers, or with a device in use that the fingerprint does not have, the measurements are moved to `stale/` and made
+again; a device that is not here is replaced by one of its family (ggml-cuda), else of its kind, else left out; a byte budget larger than
+the device is cut to it; `explain()` lists all of it under "Opened from". Checkpoints and runs stay with the Trainer; no experiment tracking.
+
+Step 11's groundwork, a pipeline test (`ProjectTest`): the families' text encoder (BERT), UNet (with a DDIM update) and VAE decoder, synthetic
+weights, a 256 x 256 latent, text once, the UNet six times, decode once, in one project over the 3090 and the CPU and on the Mac; it matches
+each model run alone, with no budget and with a card budget that holds the UNet and part of the rest. It found three things, fixed:
+the arrangement sized a model by what it was measured to hold while the placement fits its caps with its own estimate (for this UNet about
+1 GB of activations and workspace against 145 MB held), so the card was given to a model whose placement then did not use it; the
+arrangement now asks the placement what it would put on each device given the room ("its placement does not use it even with the whole
+budget"). The swap cost counted all of a model's memory; a swap moves its weights and state (and those of the models it pushes off), and
+working memory is let go and taken again. `explain()` now says when a placement put a model elsewhere than the room it was given, and on
+unified memory (Apple) that there is nothing to arrange. Not fixed, a finding: the placement's memory estimate for convolutions on ggml-cuda
+is several times what the backend allocates (memory gate: estimate an upper bound, by far here).
+
 Status after round 51: step 8 with its cost model (section 3's note) and step 9 (item 9 of the plan). Tests: `project_arrange.phpt` (a
 simulated workflow; a fast link swaps the rarely-run model onto the card, a slow one runs it on the CPU, with the numbers); `ProjectTest`:
 two models placed over the 3090 and the CPU are arranged with the CPU chosen by measured costs, as in round 50; a model that runs once per
@@ -606,6 +634,7 @@ budget, and bit-identical results after host and drop round trips on every ggml 
    its plan, so they are per project too. When a graph of an explicit project goes, the cached plans no graph uses go with it, so models
    loaded and released in a loop leave device memory flat.)* Profile, learned measurements, tune.json, plan cache read and written through it. Independent;
    can be done any time after 2.
-10. **Project folder.** `Project::open()` / `save()`. Depends on 8 and 9.
+10. **Project folder.** `Project::open()` / `save()`. Depends on 8 and 9. *(Round 52: built; see the status notes.)*
 11. **A real multi-model pipeline as the test.** The first image model Skein gets (a small UNet and VAE, or the existing 'unet' family
-    test model grown into a pipeline) run as section 8 does, on the 3090 and the Mac. Depends on 8.
+    test model grown into a pipeline) run as section 8 does, on the 3090 and the Mac. Depends on 8. *(Round 52: the families' models as a
+    pipeline with synthetic weights; a real image model is still to come.)*

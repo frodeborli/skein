@@ -12,6 +12,7 @@
 #include <ctime>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <unistd.h>
 #include <sys/stat.h>
 #ifdef __APPLE__
@@ -228,6 +229,7 @@ struct sk_project {
 	std::vector<Waiter> waiting;
 	uint64_t seq = 0;
 	double timeout = 30;                       /* seconds a lease waits (0: refused at once) */
+	double hold = -1;                          /* the hold window, seconds: the device kept for a model between its runs (< 0: automatic) */
 	std::string spill;                         /* the spill directory ("": none) */
 	std::deque<Event> events;
 	std::map<std::string, double> rate;        /* "<phys>|host" / "<phys>|spill": measured restore rate, bytes/s */
@@ -251,6 +253,11 @@ struct sk_project {
 	bool movable = false;                      /* step 8: models pinned to one device may be placed over the project's devices (every model) */
 	std::set<std::string> movable_models;      /* ... these models */
 	std::string cache_dir;                     /* step 9: the project's own cache (profile, learned memory, tune.json): "" the context's */
+	/* step 10: the project folder */
+	struct ModelRef { std::string path; int rank = SK_RANK_NORMAL; };
+	std::map<std::string, ModelRef> models;    /* the models loaded by path (sk_project_add_model): what save() refers to */
+	std::string folder;                        /* the folder it was opened from or saved to ("": none) */
+	std::vector<std::string> notes;            /* what opening it found, in words (other devices or drivers) */
 	std::map<std::pair<std::string, int>, Arr> arr;   /* the arrangement in force */
 	std::vector<std::pair<std::string, int>> arr_order;
 	std::string arr_key;                       /* what it was made from (members, budgets): made again when that changes or the order does */
@@ -682,17 +689,33 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 		std::string why, why_dev;
 		bool can_wait = false;
 		/* its turn: the device is free, and no lease of a higher rank (or of its rank, earlier) waits for it, and no graph of a higher rank that
-		 * runs again and again (a chat generating) is between two of its runs: the device is kept for it for twice its usual gap (at most 50 ms) */
+		 * runs again and again (a chat generating) is between two of its runs: the device is kept for it for twice its usual gap (at most 50 ms).
+		 * An explicit hold window (sk_project_set_hold_window) keeps it that long after any model's run, against models of its rank or lower,
+		 * and the model's own next run in that window goes before the leases waiting there. Either way it is kept for the model that ran there
+		 * last: another model's lease since ends the window */
 		auto now0 = std::chrono::steady_clock::now();
 		std::chrono::steady_clock::time_point hold_until{};
+		bool kept_for_me = false;
 		if (sched)
 			for (auto &o : p->holders) {
-				if (o.first == g || o.second.rank <= rank || o.second.running || o.second.gap < 0 || o.second.ended == std::chrono::steady_clock::time_point{}) continue;
+				bool mine_ = o.second.name == h.name && o.second.rank == rank;
+				if (o.first == g || o.second.running || o.second.ended == std::chrono::steady_clock::time_point{}) continue;
+				if (p->hold >= 0 ? o.second.rank < rank : (mine_ || o.second.rank <= rank || o.second.gap < 0)) continue;
 				bool shares = false;
 				for (auto &r : o.second.rows) if (std::find(D.begin(), D.end(), r.second.phys) != D.end()) shares = true;
 				if (!shares) continue;
-				auto until = o.second.ended + std::chrono::microseconds((int64_t)(std::min(0.05, std::max(0.0005, 2 * o.second.gap)) * 1e6));
-				if (now0 < until && until > hold_until) {
+				double win = p->hold >= 0 ? p->hold : std::min(0.05, std::max(0.0005, 2 * o.second.gap));
+				auto until = o.second.ended + std::chrono::microseconds((int64_t)(win * 1e6));
+				if (now0 >= until) continue;
+				bool superseded = false;   /* (the device is kept for the model that ran there last: another model's lease since ends the window) */
+				for (auto &x : p->holders) {
+					if (x.second.name == o.second.name && x.second.rank == o.second.rank) continue;
+					if (x.second.used <= o.second.ended) continue;
+					for (auto &r : x.second.rows) if (std::find(D.begin(), D.end(), r.second.phys) != D.end()) superseded = true;
+				}
+				if (superseded) continue;
+				if (mine_) { kept_for_me = true; continue; }
+				if (until > hold_until) {
 					hold_until = until;
 					why = "its turn: the device is kept for '" + o.second.name + "' (" + rank_name(o.second.rank) + ") between its runs";
 					can_wait = true;
@@ -702,7 +725,7 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 			for (const std::string &d : D) {
 				bool ahead = false;
 				for (const Waiter &w : p->waiting)
-					if (w.seq != myseq && std::find(w.phys.begin(), w.phys.end(), d) != w.phys.end() && (w.rank > rank || (w.rank == rank && w.seq < myseq))) ahead = true;
+					if (w.seq != myseq && std::find(w.phys.begin(), w.phys.end(), d) != w.phys.end() && (w.rank > rank || (w.rank == rank && w.seq < myseq && !kept_for_me))) ahead = true;   /* (in its own model's window: before those of its rank) */
 				if (p->busy[d] > 0 || ahead) {
 					for (auto &e : mine) if (e.second.phys == d) why_dev = e.second.device;
 					why = "its turn on " + (why_dev.empty() ? d : why_dev);
@@ -1079,7 +1102,7 @@ static std::string secs_words(double s) { char b[32]; snprintf(b, sizeof b, s < 
  * device's link), times how often it follows another model there per round. */
 static void arrange(sk_project *p)
 {
-	struct M { std::pair<std::string, int> k; uint64_t size = 0, seq = 0; double score = 0, runs = 0, swaps = 0; bool hinted = false, measured = false, ran_any = false; std::vector<sk_project::Target> ts; const sk_project::Member *mem = nullptr; std::shared_ptr<Prog> ran; };
+	struct M { std::pair<std::string, int> k; uint64_t size = 0, moved = 0, seq = 0; double score = 0, runs = 0, swaps = 0; bool hinted = false, measured = false, ran_any = false; std::vector<sk_project::Target> ts; const sk_project::Member *mem = nullptr; std::shared_ptr<Prog> ran; };
 	std::map<std::pair<std::string, int>, M> ms;
 	auto now = std::chrono::steady_clock::now();
 	bool any_hint = false;
@@ -1095,14 +1118,16 @@ static void arrange(sk_project *p)
 			std::shared_ptr<Compiled> c = h != p->holders.end() ? h->second.c.lock() : nullptr;
 			if (c && c->be == &placer_rec && c->prog) m.ran = c->prog;
 		}
-		uint64_t size = e.second.est;
+		uint64_t size = e.second.est, moved = e.second.est;
 		auto h = p->holders.find(e.first);   /* measured: what its plan holds over all its devices */
 		if (h != p->holders.end() && !h->second.rows.empty()) {
 			uint64_t w = 0, st = 0, wk = 0;
 			for (auto &r : h->second.rows) { w += r.second.wbytes(); st += r.second.state; wk = std::max(wk, r.second.working); }
 			size = w + st + wk;
+			moved = w + st;   /* (what a swap moves: its weights and state; working memory is let go and taken again, not moved) */
 		}
 		m.size = std::max(m.size, size);
+		m.moved = std::max(m.moved, moved);
 		auto rq = p->run_times.find(k), sq = p->switch_times.find(k);
 		m.runs = recent(rq == p->run_times.end() ? nullptr : &rq->second);
 		m.swaps = recent(sq == p->switch_times.end() ? nullptr : &sq->second);
@@ -1154,6 +1179,7 @@ static void arrange(sk_project *p)
 		sk_project::Arr a;
 		a.score = m->score; a.hinted = m->hinted;
 		std::string why, slow, decision;
+		bool unused = false;   /* (a fast device its placement would not use) */
 		for (auto &t : m->ts) if (t.host) slow = t.name.find(':') != std::string::npos ? t.name.substr(t.name.find(':') + 1) : t.name;
 		uint64_t need = m->size;
 		auto caps_json = [&](const std::map<std::string, uint64_t> &c) { std::string s; for (auto &x : c) if (x.second) s += (s.empty() ? "{\"" : ",\"") + esc(x.first) + "\":" + std::to_string(x.second); return s.empty() ? s : s + "}"; };
@@ -1162,6 +1188,25 @@ static void arrange(sk_project *p)
 			if (t.host) continue;
 			uint64_t &l = left[t.phys];
 			if (need == 0) { a.caps[t.phys] = 1; continue; }
+			/* what its placement would put here given the whole budget, by its own estimate (the one it fits the caps with; what a model was
+			 * measured to hold can be far less): nothing, and the device is left to the others */
+			if (m->mem && m->mem->prog) {
+				std::map<std::string, uint64_t> c = a.caps, planned;
+				c[t.phys] = cap_of[t.phys] == UINT64_MAX ? 0 : cap_of[t.phys];
+				double ts_ = 0;
+				const Prog &pg = m->ran ? *m->ran : *m->mem->prog;
+				if (placement_estimate(pg, m->mem->scalars, m->mem->opts, caps_json(c), &ts_, nullptr, &planned) == SK_OK) {
+					uint64_t b = planned.count(t.phys) ? planned[t.phys] : 0;
+					if (b == 0) {
+						a.caps[t.phys] = 1;
+						unused = true;
+						why += (why.empty() ? "" : "; ") + std::string("none on ") + label[t.phys] + ": its placement does not use it even with the whole budget (" + gb(cap_of[t.phys]) + "): by its estimate it needs more there, or runs as well elsewhere";
+						continue;
+					}
+					need = b;
+				}
+				clear_error();
+			}
 			if (l == UINT64_MAX || need <= l) {
 				a.caps[t.phys] = l == UINT64_MAX ? 0 : l;
 				why += (why.empty() ? "" : "; ") + std::string("all of it (") + gb(need) + ") on " + label[t.phys];
@@ -1211,15 +1256,18 @@ static void arrange(sk_project *p)
 			auto rt = p->rate.find(t.phys + "|host");
 			double rate = rt != p->rate.end() ? rt->second : links.count(t.phys) && links[t.phys] > 0 ? links[t.phys] : 3e9;
 			bool rate_measured = rt != p->rate.end();
-			uint64_t displaced = std::min<uint64_t>(need > l ? need - l : 0, cap_of[t.phys] - l);   /* what the models before it hold that it would push off */
+			/* what a swap moves: its weights and state, and those of the models before it that it pushes off (at most what they have) */
+			uint64_t others = 0;
+			for (auto &n : holders_of[t.phys]) for (M *o : v) if (o->k.first == n) others += o->moved;
+			uint64_t displaced = std::min<uint64_t>(std::min<uint64_t>(need > l ? need - l : 0, cap_of[t.phys] - l), others);
 			double cost_slow = t_split >= 0 && t_full >= 0 ? m->runs * std::max(0.0, t_split - t_full) : -1;
-			double cost_swap = m->swaps * (double)(need + displaced) / rate;
+			double cost_swap = m->swaps * (double)(m->moved + displaced) / rate;
 			char nb[600];
 			if (cost_slow >= 0 && cost_slow > cost_swap) {   /* swapping: the whole budget when it runs; the eviction makes room */
 				a.caps[t.phys] = cap_of[t.phys];
-				snprintf(nb, sizeof nb, "it does not fit next to the models before it on %s. On %s: about %s more %s (%g run%s at %s instead of %s). Swapping: about %s %s (%g swap%s of %s, its own and what it pushes off, at %.3g GB/s%s). Chose swapping: it gets %s when it runs",
+				snprintf(nb, sizeof nb, "it does not fit next to the models before it on %s. On %s: about %s more %s (%g run%s at %s instead of %s). Swapping: about %s %s (%g swap%s of %s: its weights and state, and those of the models it pushes off, at %.3g GB/s%s). Chose swapping: it gets %s when it runs",
 					label[t.phys].c_str(), slow.empty() ? "the other devices" : slow.c_str(), secs_words(cost_slow).c_str(), per, m->runs, m->runs == 1 ? "" : "s", secs_words(t_split).c_str(), secs_words(t_full).c_str(),
-					secs_words(cost_swap).c_str(), per, m->swaps, m->swaps == 1 ? "" : "s", gb(need + displaced).c_str(), rate / 1e9, rate_measured ? ", measured" : ", the device's link", label[t.phys].c_str());
+					secs_words(cost_swap).c_str(), per, m->swaps, m->swaps == 1 ? "" : "s", gb(m->moved + displaced).c_str(), rate / 1e9, rate_measured ? ", measured" : ", the device's link", label[t.phys].c_str());
 				why += (why.empty() ? "" : "; ") + std::string(nb);
 				a.costed = true;
 				need = 0;
@@ -1231,15 +1279,19 @@ static void arrange(sk_project *p)
 			if (share > 1) { why += (why.empty() ? "" : "; ") + std::string("up to ") + gb(l) + " on " + label[t.phys] + " (what is left of its budget)"; need -= l; l = 0; holders_of[t.phys].push_back(m->k.first); }
 			else why += (why.empty() ? "" : "; ") + std::string("none on ") + label[t.phys] + (who.empty() ? std::string(" (no room)") : ": its budget holds " + who + ", which run" + (holders_of[t.phys].size() == 1 ? "s" : "") + " more often or rank higher");
 			if (cost_slow >= 0) {
-				snprintf(nb, sizeof nb, ". On %s: about %s more %s (%g run%s at %s instead of %s). Swapping: about %s %s (%g swap%s of %s, its own and what it would push off, at %.3g GB/s%s). Chose %s: nothing is moved between its turns",
+				snprintf(nb, sizeof nb, ". On %s: about %s more %s (%g run%s at %s instead of %s). Swapping: about %s %s (%g swap%s of %s: its weights and state, and those of the models it would push off, at %.3g GB/s%s). Chose %s: nothing is moved between its turns",
 					slow.empty() ? "the other devices" : slow.c_str(), secs_words(cost_slow).c_str(), per, m->runs, m->runs == 1 ? "" : "s", secs_words(t_split).c_str(), secs_words(t_full).c_str(),
-					secs_words(cost_swap).c_str(), per, m->swaps, m->swaps == 1 ? "" : "s", gb(need + displaced).c_str(), rate / 1e9, rate_measured ? ", measured" : ", the device's link",
+					secs_words(cost_swap).c_str(), per, m->swaps, m->swaps == 1 ? "" : "s", gb(m->moved + displaced).c_str(), rate / 1e9, rate_measured ? ", measured" : ", the device's link",
 					slow.empty() ? "the other devices" : slow.c_str());
 				decision = nb;
 				a.costed = true;
 			}
 		}
-		if (need && !slow.empty()) why += "; the rest (" + gb(need) + ") on " + slow + (decision.empty() ? ", where it runs more slowly but nothing is moved between its turns" : "");
+		bool any_fast = false;
+		std::string shared;
+		for (auto &t : m->ts) { if (!t.host) any_fast = true; else shared += (shared.empty() ? "" : " and ") + (t.name.find(':') != std::string::npos ? t.name.substr(t.name.find(':') + 1) : t.name); }
+		if (!any_fast) why = "all of it (" + gb(m->size) + ") in host memory, which " + shared + " share: nothing to arrange; its placement chooses where it runs";
+		else if (need && !slow.empty()) why += "; the rest (" + gb(need) + ") on " + slow + (decision.empty() && !unused ? ", where it runs more slowly but nothing is moved between its turns" : "");
 		why += decision;
 		p->arr[m->k] = a;
 		p->arr[m->k].why = why;
@@ -1469,6 +1521,10 @@ SK_API sk_status sk_project_explain(sk_project *p, char **text_out)
 		p->is_default ? " (the default)" : "", devname.size(), devname.size() == 1 ? "" : "s", p->holders.size(), p->holders.size() == 1 ? "" : "s", names.size(), names.size() == 1 ? "" : "s",
 		p->leases, p->waited, p->refused, p->evictions, p->evictions == 1 ? "" : "s");
 	std::string s = b;
+	if (!p->notes.empty()) {
+		s += "\nOpened from " + p->folder + "\n";
+		for (auto &n : p->notes) s += "  " + n + "\n";
+	}
 	for (auto &dn : devname) {
 		const std::string &phys = dn.first;
 		uint64_t cap = p->cap(phys), total = 0;
@@ -1544,7 +1600,22 @@ SK_API sk_status sk_project_explain(sk_project *p, char **text_out)
 			auto hi = p->hints.find(k.first);
 			if (hi != p->hints.end()) snprintf(sc, sizeof sc, "%g run%s per round (given)", hi->second, hi->second == 1 ? "" : "s");
 			else snprintf(sc, sizeof sc, "%" PRIu64 " of the %" PRIu64 " runs of the last 30 s", recent[k], all);
-			s += "  '" + k.first + "' (" + rank_name(k.second) + ", " + sc + "): " + a->second.why + "\n";
+			/* where its placement then put it, when that is not the devices it was given room on: within the room, the placement goes where
+			 * it runs fastest (a small graph: often the CPU) */
+			std::map<std::string, uint64_t> on;
+			std::map<std::string, std::string> dname;
+			for (auto &e : p->holders)
+				if (e.second.name == k.first && e.second.rank == k.second)
+					for (auto &r : e.second.rows) { on[r.second.phys] += r.second.wbytes() + r.second.state + r.second.working; dname[r.second.phys] = r.second.device; }
+			bool given_unused = false, any_held = false;
+			std::string where;
+			for (auto &c : a->second.caps) if (c.first != "host" && c.second > 1 && on.count(c.first) && on[c.first] == 0) given_unused = true;
+			for (auto &c : a->second.caps) if (c.first != "host" && c.second > 1 && !on.count(c.first)) given_unused = true;
+			for (auto &o : on) if (o.second > 0) { any_held = true; where += (where.empty() ? "" : ", ") + (o.first == "host" ? std::string("the CPU") : dname[o.first]); }
+			bool on_given = false;
+			for (auto &c : a->second.caps) if (c.first != "host" && c.second > 1 && on.count(c.first) && on[c.first] > 0) on_given = true;
+			std::string note = given_unused && !on_given && any_held ? " (its placement put it on " + where + " instead: the best it found within that room)" : "";
+			s += "  '" + k.first + "' (" + rank_name(k.second) + ", " + sc + "): " + a->second.why + note + "\n";
 		}
 	}
 	if (p->evictions >= 4 && p->arr.empty())
@@ -1579,6 +1650,22 @@ SK_API sk_status sk_project_explain(sk_project *p, char **text_out)
 	}
 	*text_out = strdup(s.c_str());
 	return SK_OK;
+}
+
+SK_API sk_status sk_project_set_hold_window(sk_project *p, double seconds)
+{
+	if (!p) return fail(SK_E_INVALID_ARGUMENT, "sk_project_set_hold_window(): NULL argument");
+	if (std::isnan(seconds)) return fail(SK_E_INVALID_ARGUMENT, "sk_project_set_hold_window(): seconds is NaN");
+	std::lock_guard<std::mutex> l(p->mu);
+	p->hold = seconds < 0 ? -1 : seconds;
+	return SK_OK;
+}
+
+SK_API double sk_project_hold_window(const sk_project *p)
+{
+	if (!p) return -1;
+	std::lock_guard<std::mutex> l(const_cast<sk_project *>(p)->mu);
+	return p->hold;
 }
 
 SK_API sk_status sk_project_set_lease_timeout(sk_project *p, double seconds)
@@ -1674,5 +1761,250 @@ SK_API sk_status sk_project_json(sk_project *p, char **json_out)
 	}
 	snprintf(b, sizeof b, "],\"leases\":%" PRIu64 ",\"refused\":%" PRIu64 "}", p->leases, p->refused);
 	*json_out = strdup((s + b).c_str());
+	return SK_OK;
+}
+
+/* ---- step 10: the project folder (project.json, the models it refers to, the project's cache: profile, learned speeds, tune.json) ---- */
+
+namespace {
+
+struct CurDev { std::string target, phys, kind; uint64_t total = 0; };
+
+/* the devices of the loaded backends, as targets, with their kind: "cpu", "gpu" (memory of its own) or "unified" (a GPU on host memory) */
+std::vector<CurDev> current_devices()
+{
+	std::vector<CurDev> out;
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *be = backend_at(i);
+		if (be == &placer_rec || !be->b.devices) continue;
+		const sk_backend_device *ds = nullptr;
+		size_t n = 0;
+		if (be->b.devices(be->b.state, &ds, &n) != SK_OK) continue;
+		for (size_t k = 0; k < n; k++) {
+			CurDev d;
+			std::string dn = ds[k].name;
+			d.target = be->name + ":" + dn;
+			d.phys = ds[k].physical_id && *ds[k].physical_id ? ds[k].physical_id : dn;
+			d.total = ds[k].memory_bytes ? ds[k].memory_bytes : (ds[k].host_accessible ? host_ram() : 0);
+			d.kind = dn.find("cpu") != std::string::npos ? "cpu" : ds[k].host_accessible ? "unified" : "gpu";
+			out.push_back(d);
+		}
+	}
+	return out;
+}
+
+const char *kind_words(const std::string &k) { return k == "cpu" ? "the CPU" : k == "unified" ? "a GPU on shared memory" : "a GPU"; }
+
+/* the family of a device by its name: "ggml:ggml-cuda:0" -> "ggml:ggml-cuda" */
+std::string family(const std::string &target) { size_t c = target.rfind(':'); return c == std::string::npos ? target : target.substr(0, c); }
+
+bool read_file(const std::string &path, std::string &out)
+{
+	FILE *f = fopen(path.c_str(), "rb");
+	if (!f) return false;
+	char chunk[65536];
+	size_t n;
+	out.clear();
+	while ((n = fread(chunk, 1, sizeof chunk, f)) > 0) out.append(chunk, n);
+	fclose(f);
+	return true;
+}
+
+std::string num(double v) { char b[64]; snprintf(b, sizeof b, "%.17g", v); return b; }
+
+} // namespace
+
+SK_API sk_status sk_project_add_model(sk_project *p, const char *name, const char *path, int rank)
+{
+	if (!p || !name || !path) return fail(SK_E_INVALID_ARGUMENT, "sk_project_add_model(): NULL argument");
+	if (rank < SK_RANK_BACKGROUND || rank > SK_RANK_INTERACTIVE) return fail(SK_E_VALUE, "Unknown rank %d (background, normal or interactive)", rank);
+	std::error_code ec;
+	std::string abs = std::filesystem::absolute(path, ec).lexically_normal().string();   /* (a later save() may run from another directory) */
+	std::lock_guard<std::mutex> l(p->mu);
+	p->models[name] = { abs.empty() ? std::string(path) : abs, rank };
+	return SK_OK;
+}
+
+SK_API sk_status sk_project_models(sk_project *p, char **json_out)
+{
+	if (!p || !json_out) return fail(SK_E_INVALID_ARGUMENT, "sk_project_models(): NULL argument");
+	std::lock_guard<std::mutex> l(p->mu);
+	std::string s = "{";
+	for (auto &m : p->models) {
+		auto h = p->hints.find(m.first);
+		s += (s.size() > 1 ? ",\"" : "\"") + esc(m.first) + "\":{\"path\":\"" + esc(m.second.path) + "\",\"rank\":\"" + rank_name(m.second.rank) + "\""
+			+ (p->movable_models.count(m.first) ? ",\"devices\":\"any\"" : "") + (h != p->hints.end() ? ",\"runs_per_round\":" + num(h->second) : "") + "}";
+	}
+	*json_out = strdup((s + "}").c_str());
+	return SK_OK;
+}
+
+SK_API const char *sk_project_folder(sk_project *p) { return p ? p->folder.c_str() : ""; }
+
+SK_API sk_status sk_project_save(sk_project *p, const char *dir, int copy_models)
+{
+	if (!p) return fail(SK_E_INVALID_ARGUMENT, "sk_project_save(): NULL argument");
+	if (p->is_default) return fail(SK_E_VALUE, "The default project is not saved: make a Project, or open a folder");
+	std::string d = dir && *dir ? dir : p->folder;
+	if (d.empty()) return fail(SK_E_VALUE, "sk_project_save(): no folder (the project was not opened from one: give it)");
+	while (d.size() > 1 && d.back() == '/') d.pop_back();
+	std::error_code ec;
+	std::filesystem::create_directories(d, ec);
+	if (access(d.c_str(), W_OK) != 0) return fail(SK_E_IO, "The project folder '%s' is not a writable directory", d.c_str());
+	std::string abs = std::filesystem::absolute(d, ec).lexically_normal().string();
+	std::unique_lock<std::mutex> l(p->mu);
+	std::string cache = p->cache_dir;
+	auto models = p->models;
+	l.unlock();
+	/* the models: paths (relative when inside the folder), or copies in models/ when asked */
+	for (auto &m : models) {
+		std::filesystem::path src = std::filesystem::absolute(m.second.path, ec).lexically_normal();
+		if (copy_models) {
+			std::filesystem::path to = std::filesystem::path(abs) / "models" / src.filename();
+			if (src != to) {
+				std::filesystem::create_directories(to.parent_path(), ec);
+				std::filesystem::remove_all(to, ec);
+				std::filesystem::copy(src, to, std::filesystem::copy_options::recursive, ec);
+				if (ec) return fail(SK_E_IO, "Could not copy the model '%s' from %s to %s: %s", m.first.c_str(), src.c_str(), to.c_str(), ec.message().c_str());
+			}
+			src = to;
+		}
+		std::string rel = src.lexically_relative(abs).string();
+		m.second.path = !rel.empty() && rel.compare(0, 2, "..") != 0 ? rel : src.string();
+	}
+	/* the project's cache, when it is elsewhere: its measurements come along */
+	if (!cache.empty() && std::filesystem::absolute(cache, ec).lexically_normal() != std::filesystem::path(abs))
+		for (const char *f : { "profile.json", "placement-learned.json", "tune.json" })
+			if (std::filesystem::exists(std::filesystem::path(cache) / f, ec))
+				std::filesystem::copy_file(std::filesystem::path(cache) / f, std::filesystem::path(abs) / f, std::filesystem::copy_options::overwrite_existing, ec);
+	l.lock();
+	std::string s = "{\n\"skein_project\": 1,\n\"fingerprint\": \"" + esc(profile_fingerprint()) + "\",\n\"lease_timeout\": " + num(p->timeout);
+	if (p->hold >= 0) s += ",\n\"hold_window\": " + num(p->hold);
+	if (!p->spill.empty()) s += ",\n\"spill\": \"" + esc(p->spill) + "\"";
+	s += std::string(",\n\"movable\": ") + (p->movable ? "true" : "false") + ",\n\"devices\": [";
+	auto cur = current_devices();
+	for (size_t i = 0; i < p->devs.size(); i++) {
+		const sk_project::Dev &x = p->devs[i];
+		std::string kind = x.target == "cpu" ? "cpu" : "gpu";
+		for (auto &c : cur) if (c.target == x.target) kind = c.kind;
+		s += std::string(i ? ",\n  " : "\n  ") + "{\"target\": \"" + esc(x.target) + "\", \"physical\": \"" + esc(x.phys) + "\", \"kind\": \"" + kind + "\", \"memory\": " + std::to_string(x.total);
+		if (x.budget) s += ", \"budget\": " + std::to_string(x.budget);
+		if (x.fraction > 0) s += ", \"fraction\": " + num(x.fraction);
+		if (x.reserve) s += ", \"reserve\": " + std::to_string(x.reserve);
+		s += std::string(", \"role\": \"") + (x.role == SK_ROLE_OVERFLOW ? "overflow" : "compute") + "\"}";
+	}
+	s += "\n],\n\"models\": {";
+	bool first = true;
+	for (auto &m : models) {
+		s += std::string(first ? "\n  \"" : ",\n  \"") + esc(m.first) + "\": {\"path\": \"" + esc(m.second.path) + "\", \"rank\": \"" + rank_name(m.second.rank) + "\"}";
+		first = false;
+	}
+	s += "\n},\n\"runs_per_round\": {";
+	first = true;
+	for (auto &h : p->hints) { s += std::string(first ? "\"" : ", \"") + esc(h.first) + "\": " + num(h.second); first = false; }
+	s += "},\n\"movable_models\": [";
+	first = true;
+	for (auto &m : p->movable_models) { s += std::string(first ? "\"" : ", \"") + esc(m) + "\""; first = false; }
+	s += "]\n}\n";
+	for (auto &m : models) p->models[m.first].path = (std::filesystem::path(m.second.path).is_absolute() ? std::filesystem::path(m.second.path) : std::filesystem::path(abs) / m.second.path).string();
+	p->folder = abs;
+	if (p->cache_dir.empty()) p->cache_dir = abs;   /* (its measurements are kept with it from now on) */
+	l.unlock();
+	std::string tmp = abs + "/project.json.tmp" + std::to_string(getpid());
+	FILE *f = fopen(tmp.c_str(), "wb");
+	if (!f) return fail(SK_E_IO, "Could not write %s/project.json", abs.c_str());
+	bool ok = fwrite(s.data(), 1, s.size(), f) == s.size();
+	if (fclose(f) != 0 || !ok || rename(tmp.c_str(), (abs + "/project.json").c_str()) != 0) { unlink(tmp.c_str()); return fail(SK_E_IO, "Could not write %s/project.json", abs.c_str()); }
+	return SK_OK;
+}
+
+SK_API sk_status sk_project_open(const char *dir, sk_project **out)
+{
+	if (!dir || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_project_open(): NULL argument");
+	std::error_code ec;
+	std::string abs = std::filesystem::absolute(dir, ec).lexically_normal().string();
+	while (abs.size() > 1 && abs.back() == '/') abs.pop_back();
+	std::string text;
+	if (!read_file(abs + "/project.json", text)) return fail(SK_E_IO, "No project folder at %s (it has no project.json)", abs.c_str());
+	skj *doc = skj_parse(text.c_str());
+	if (!doc || doc->kind != SKJ_OBJ || !skj_get(doc, "skein_project")) { skj_free(doc); return fail(SK_E_VALUE, "%s/project.json is not a project (no \"skein_project\")", abs.c_str()); }
+	std::unique_ptr<skj, void (*)(skj *)> hold_doc(doc, skj_free);
+	sk_project *p = nullptr;
+	sk_status st = sk_project_create(&p);
+	if (st != SK_OK) return st;
+	std::unique_ptr<sk_project, void (*)(sk_project *)> guard(p, sk_project_release);
+	std::vector<std::string> notes;
+	const skj *v;
+	if ((v = skj_get(doc, "lease_timeout")) && v->kind == SKJ_NUM) p->timeout = v->num;
+	if ((v = skj_get(doc, "hold_window")) && v->kind == SKJ_NUM) p->hold = v->num;
+	if ((v = skj_get(doc, "movable"))) p->movable = skj_true(v);
+	if ((v = skj_get(doc, "spill")) && v->kind == SKJ_STR) {
+		if (access(v->str, W_OK) == 0) p->spill = v->str;
+		else notes.push_back(std::string("Its spill directory ") + v->str + " is not here: it has none.");
+	}
+	/* devices: by name, else one of the same family (ggml-cuda), else of the same kind (a GPU, the CPU); budgets as they were (bytes at most the device's memory) */
+	auto cur = current_devices();
+	std::set<std::string> taken;
+	CurDev host_dev; host_dev.target = "cpu"; host_dev.phys = "host"; host_dev.kind = "cpu"; host_dev.total = host_ram();
+	if ((v = skj_get(doc, "devices")) && v->kind == SKJ_ARR)
+		for (const skj *e = v->child; e; e = e->next) {
+			const skj *t = skj_get(e, "target"), *ph = skj_get(e, "physical"), *k = skj_get(e, "kind");
+			if (!t || t->kind != SKJ_STR) continue;
+			std::string target = t->str, kind = k && k->kind == SKJ_STR ? k->str : (target == "cpu" ? "cpu" : "gpu"), phys = ph && ph->kind == SKJ_STR ? ph->str : "";
+			uint64_t budget = (uint64_t)skj_int(skj_get(e, "budget"), 0), reserve = (uint64_t)skj_int(skj_get(e, "reserve"), 0), mem = (uint64_t)skj_int(skj_get(e, "memory"), 0);
+			const skj *fr = skj_get(e, "fraction"), *ro = skj_get(e, "role");
+			double fraction = fr && fr->kind == SKJ_NUM ? fr->num : 0;
+			int role = ro && ro->kind == SKJ_STR && !strcmp(ro->str, "overflow") ? SK_ROLE_OVERFLOW : SK_ROLE_COMPUTE;
+			const CurDev *to = nullptr;
+			if (target == "cpu") to = &host_dev;
+			for (auto &c : cur) if (!to && c.target == target && !taken.count(c.target)) to = &c;
+			for (auto &c : cur) if (!to && family(c.target) == family(target) && !taken.count(c.target)) to = &c;
+			for (auto &c : cur) if (!to && c.kind == kind && !taken.count(c.target)) to = &c;
+			if (!to) { notes.push_back(target + " (" + kind_words(kind) + ", " + gb(mem) + ") is not here and no device of its kind is: left out."); continue; }
+			taken.insert(to->target);
+			if (to->target != target) notes.push_back(target + " (" + kind_words(kind) + ", " + gb(mem) + ") is not here: " + to->target + " (" + kind_words(to->kind) + ", " + gb(to->total) + ") takes its place.");
+			else if (!phys.empty() && phys != to->phys && target != "cpu") notes.push_back(target + " is another device here (" + gb(to->total) + "; it was " + gb(mem) + ").");
+			if (budget && to->total && budget > to->total) { notes.push_back(to->target + ": its budget of " + gb(budget) + " is more than the device has: " + gb(to->total) + "."); budget = to->total; }
+			if ((st = sk_project_set_device(p, to->target.c_str(), budget, fraction, reserve, role)) != SK_OK) return st;
+		}
+	/* other drivers, or other devices in use than it was measured with: its measurements are not trusted, they are made again here */
+	const skj *fp = skj_get(doc, "fingerprint");
+	if (fp && fp->kind == SKJ_STR) {
+		std::string now_fp = profile_fingerprint(), saved = fp->str;
+		bool stale = now_fp.substr(0, now_fp.find(';') + 1) != saved.substr(0, saved.find(';') + 1);   /* (the drivers) */
+		for (size_t a = now_fp.find(';') + 1, b; !stale && (b = now_fp.find(';', a)) != std::string::npos; a = b + 1) {
+			std::string seg = now_fp.substr(a, b - a + 1), t = seg.substr(0, seg.find('|'));
+			if (taken.count(t) && saved.find(seg) == std::string::npos) stale = true;   /* (a device in use that it was not measured with) */
+		}
+		if (stale) {
+			bool moved = false;
+			for (const char *f : { "profile.json", "placement-learned.json", "tune.json" })
+				if (std::filesystem::exists(abs + "/" + f, ec)) {
+					std::filesystem::create_directories(abs + "/stale", ec);
+					std::filesystem::rename(abs + "/" + f, abs + "/stale/" + f, ec);
+					moved = moved || !ec;
+				}
+			notes.insert(notes.begin(), std::string("It was saved on other devices or drivers than these") + (moved ? ": its measurements (the device profile, learned speeds, tune.json) were moved to stale/ and are made again here." : "."));
+		}
+	}
+	if ((v = skj_get(doc, "models")) && v->kind == SKJ_OBJ)
+		for (const skj *e = v->child; e; e = e->next) {
+			const skj *pa = skj_get(e, "path"), *rk = skj_get(e, "rank");
+			if (!e->key || !pa || pa->kind != SKJ_STR) continue;
+			std::filesystem::path mp = pa->str;
+			if (mp.is_relative()) mp = std::filesystem::path(abs) / mp;
+			int rank = SK_RANK_NORMAL;
+			if (rk && rk->kind == SKJ_STR) rank = !strcmp(rk->str, "background") ? SK_RANK_BACKGROUND : !strcmp(rk->str, "interactive") ? SK_RANK_INTERACTIVE : SK_RANK_NORMAL;
+			if (!std::filesystem::exists(mp, ec)) notes.push_back("The model '" + std::string(e->key) + "' is not at " + mp.string() + ".");
+			p->models[e->key] = { mp.string(), rank };
+		}
+	if ((v = skj_get(doc, "runs_per_round")) && v->kind == SKJ_OBJ)
+		for (const skj *e = v->child; e; e = e->next) if (e->key && e->kind == SKJ_NUM && e->num > 0) p->hints[e->key] = e->num;
+	if ((v = skj_get(doc, "movable_models")) && v->kind == SKJ_ARR)
+		for (const skj *e = v->child; e; e = e->next) if (e->kind == SKJ_STR) p->movable_models.insert(e->str);
+	p->folder = abs;
+	p->cache_dir = abs;
+	p->notes = notes;
+	*out = guard.release();
 	return SK_OK;
 }

@@ -91,11 +91,14 @@ PHP_METHOD(Skein_Project, __construct)
 	bool movable = false;
 	zend_string *cache = NULL;
 
-	ZEND_PARSE_PARAMETERS_START(0, 5) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(devices) Z_PARAM_DOUBLE(timeout) Z_PARAM_STR_OR_NULL(spill) Z_PARAM_BOOL(movable) Z_PARAM_STR_OR_NULL(cache) ZEND_PARSE_PARAMETERS_END();
+	double hold = -1;
+	bool hold_null = true;
+	ZEND_PARSE_PARAMETERS_START(0, 6) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(devices) Z_PARAM_DOUBLE(timeout) Z_PARAM_STR_OR_NULL(spill) Z_PARAM_BOOL(movable) Z_PARAM_STR_OR_NULL(cache) Z_PARAM_DOUBLE_OR_NULL(hold, hold_null) ZEND_PARSE_PARAMETERS_END();
+	if (!hold_null && !(hold >= 0)) { zend_argument_value_error(6, "is a number of seconds of 0 or more, or null (automatic)"); RETURN_THROWS(); }
 	if (p->p) { zend_throw_error(NULL, "Skein\\Project is already constructed"); RETURN_THROWS(); }
 	if (sk_project_create(&p->p) != SK_OK) { ps_throw(); RETURN_THROWS(); }
 	if (sk_project_set_lease_timeout(p->p, timeout) != SK_OK || (spill && sk_project_set_spill(p->p, ZSTR_VAL(spill)) != SK_OK)
-		|| sk_project_set_movable(p->p, NULL, movable) != SK_OK || (cache && sk_project_set_cache_dir(p->p, ZSTR_VAL(cache)) != SK_OK)) { ps_throw(); RETURN_THROWS(); }
+		|| sk_project_set_movable(p->p, NULL, movable) != SK_OK || sk_project_set_hold_window(p->p, hold_null ? -1 : hold) != SK_OK || (cache && sk_project_set_cache_dir(p->p, ZSTR_VAL(cache)) != SK_OK)) { ps_throw(); RETURN_THROWS(); }
 	if (!devices) return;
 	ZEND_HASH_FOREACH_STR_KEY_VAL(devices, k, v) {
 		if (!k || Z_TYPE_P(v) != IS_ARRAY) { zend_argument_value_error(1, "must map devices to ['budget' => '20G', 'fraction' => 0.9, 'reserve' => '2G', 'role' => 'compute' | 'overflow']"); RETURN_THROWS(); }
@@ -191,22 +194,47 @@ PHP_METHOD(Skein_Project, attach)
 /* Skein\models\load($path, ...$options), then the model's config(['project' => $this, 'name' => ..., 'rank' => ...]) */
 PHP_METHOD(Skein_Project, load)
 {
-	zend_string *path, *name = NULL, *rank = NULL;
+	zend_string *path, *name = NULL, *rank = NULL, *devices = NULL;
 	HashTable *options = NULL;
-	zval fn, args[1], model, cfg, ret;
+	zval fn, args[1], model, cfg, ret, refs;
 
-	zend_string *devices = NULL;
-	ZEND_PARSE_PARAMETERS_START(1, 5) Z_PARAM_STR(path) Z_PARAM_OPTIONAL Z_PARAM_STR_OR_NULL(name) Z_PARAM_STR(rank) Z_PARAM_ARRAY_HT(options) Z_PARAM_STR_OR_NULL(devices) ZEND_PARSE_PARAMETERS_END();
+	ZEND_PARSE_PARAMETERS_START(1, 5) Z_PARAM_STR(path) Z_PARAM_OPTIONAL Z_PARAM_STR_OR_NULL(name) Z_PARAM_STR_OR_NULL(rank) Z_PARAM_ARRAY_HT(options) Z_PARAM_STR_OR_NULL(devices) ZEND_PARSE_PARAMETERS_END();
 	if (devices && !zend_string_equals_literal(devices, "any")) { zend_argument_value_error(5, "is 'any' (its Generators may be placed over the project's devices) or null, not '%s'", ZSTR_VAL(devices)); RETURN_THROWS(); }
-	if (!this_project(ZEND_THIS)) RETURN_THROWS();
+	sk_project *sp = this_project(ZEND_THIS);
+	if (!sp) RETURN_THROWS();
 	if (rank && ps_rank_of(rank) < 0) RETURN_THROWS();
+	bool any = devices != NULL;
+	/* a model the project refers to (an opened folder's) by its name, when no file is at `path`: its path, rank and devices */
+	ZVAL_UNDEF(&refs);
+	zend_stat_t sb = {0};
+	if (VCWD_STAT(ZSTR_VAL(path), &sb) != 0) {
+		char *mj = NULL;
+		if (sk_project_models(sp, &mj) == SK_OK) { php_json_decode_ex(&refs, mj, strlen(mj), PHP_JSON_OBJECT_AS_ARRAY, 8); sk_free_string(mj); }
+		zval *r = Z_TYPE(refs) == IS_ARRAY ? zend_hash_find(Z_ARRVAL(refs), path) : NULL, *rp, *rr;
+		if (r && Z_TYPE_P(r) == IS_ARRAY && (rp = zend_hash_str_find(Z_ARRVAL_P(r), "path", 4)) && Z_TYPE_P(rp) == IS_STRING) {
+			if (!name) name = path;
+			if (!rank && (rr = zend_hash_str_find(Z_ARRVAL_P(r), "rank", 4)) && Z_TYPE_P(rr) == IS_STRING) rank = Z_STR_P(rr);
+			if (zend_hash_str_find(Z_ARRVAL_P(r), "devices", 7)) any = true;
+			path = Z_STR_P(rp);   /* (refs holds them until the end) */
+		}
+	}
+	/* its name in the project: given, else the file's or folder's name */
+	zend_string *mname;
+	if (name) mname = zend_string_copy(name);
+	else {
+		const char *base = strrchr(ZSTR_VAL(path), '/');
+		const char *b = base && base[1] ? base + 1 : ZSTR_VAL(path);
+		size_t n = strlen(b);
+		while (n > 1 && b[n - 1] == '/') n--;
+		mname = zend_string_init(b, n, 0);
+	}
 	ZVAL_STRING(&fn, "Skein\\models\\load");
 	ZVAL_STR_COPY(&args[0], path);
 	ZVAL_UNDEF(&model);
 	zend_fcall_info fci = empty_fcall_info;
 	zend_fcall_info_cache fcc = empty_fcall_info_cache;
 	if (zend_fcall_info_init(&fn, 0, &fci, &fcc, NULL, NULL) != SUCCESS) {
-		zval_ptr_dtor(&fn); zval_ptr_dtor(&args[0]);
+		zval_ptr_dtor(&fn); zval_ptr_dtor(&args[0]); zval_ptr_dtor(&refs); zend_string_release(mname);
 		zend_throw_error(NULL, "Skein\\Project::load() needs skein-std (the function Skein\\models\\load())");
 		RETURN_THROWS();
 	}
@@ -217,26 +245,88 @@ PHP_METHOD(Skein_Project, load)
 	zend_call_function(&fci, &fcc);
 	zval_ptr_dtor(&fn);
 	zval_ptr_dtor(&args[0]);
-	if (EG(exception) || Z_TYPE(model) != IS_OBJECT) { zval_ptr_dtor(&model); RETURN_THROWS(); }
-	array_init(&cfg);
-	Z_ADDREF_P(ZEND_THIS);
-	add_assoc_zval(&cfg, "project", ZEND_THIS);
-	if (name) add_assoc_str(&cfg, "name", zend_string_copy(name));
-	else {
-		const char *base = strrchr(ZSTR_VAL(path), '/');
-		const char *b = base && base[1] ? base + 1 : ZSTR_VAL(path);
-		size_t n = strlen(b);
-		while (n > 1 && b[n - 1] == '/') n--;
-		add_assoc_stringl(&cfg, "name", b, n);
+	if (!EG(exception) && Z_TYPE(model) == IS_OBJECT) {
+		array_init(&cfg);
+		Z_ADDREF_P(ZEND_THIS);
+		add_assoc_zval(&cfg, "project", ZEND_THIS);
+		add_assoc_str(&cfg, "name", zend_string_copy(mname));
+		if (rank) add_assoc_str(&cfg, "rank", zend_string_copy(rank));
+		if (any) add_assoc_string(&cfg, "devices", "any");
+		ZVAL_UNDEF(&ret);
+		zend_call_method_with_1_params(Z_OBJ(model), Z_OBJCE(model), NULL, "config", &ret, &cfg);
+		zval_ptr_dtor(&cfg);
+		zval_ptr_dtor(&ret);
+		/* what a saved project refers to */
+		if (!EG(exception) && (sk_project_add_model(sp, ZSTR_VAL(mname), ZSTR_VAL(path), rank ? ps_rank_of(rank) : SK_RANK_NORMAL) != SK_OK
+			|| (any && sk_project_set_movable(sp, ZSTR_VAL(mname), 1) != SK_OK))) ps_throw();
 	}
-	if (rank) add_assoc_str(&cfg, "rank", zend_string_copy(rank));
-	if (devices) add_assoc_str(&cfg, "devices", zend_string_copy(devices));
-	ZVAL_UNDEF(&ret);
-	zend_call_method_with_1_params(Z_OBJ(model), Z_OBJCE(model), NULL, "config", &ret, &cfg);
-	zval_ptr_dtor(&cfg);
-	zval_ptr_dtor(&ret);
-	if (EG(exception)) { zval_ptr_dtor(&model); RETURN_THROWS(); }
+	zval_ptr_dtor(&refs);
+	zend_string_release(mname);
+	if (EG(exception) || Z_TYPE(model) != IS_OBJECT) { zval_ptr_dtor(&model); RETURN_THROWS(); }
 	RETURN_COPY_VALUE(&model);
+}
+
+/* step 10: the project folder */
+PHP_METHOD(Skein_Project, open)
+{
+	zend_string *dir;
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_PATH_STR(dir) ZEND_PARSE_PARAMETERS_END();
+	(void)ps_ctx();   /* (the plugins loaded: the folder's devices are looked up among theirs) */
+	zend_object *o = project_create(ps_ce_project);
+	if (sk_project_open(ZSTR_VAL(dir), &proj_from(o)->p) != SK_OK) { OBJ_RELEASE(o); ps_throw(); RETURN_THROWS(); }
+	RETURN_OBJ(o);
+}
+
+PHP_METHOD(Skein_Project, save)
+{
+	zend_string *dir = NULL;
+	bool copy = false;
+	ZEND_PARSE_PARAMETERS_START(0, 2) Z_PARAM_OPTIONAL Z_PARAM_PATH_STR_OR_NULL(dir) Z_PARAM_BOOL(copy) ZEND_PARSE_PARAMETERS_END();
+	sk_project *p = this_project(ZEND_THIS);
+	if (!p) RETURN_THROWS();
+	if (sk_project_save(p, dir ? ZSTR_VAL(dir) : NULL, copy) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+}
+
+PHP_METHOD(Skein_Project, folder)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	sk_project *p = this_project(ZEND_THIS);
+	if (!p) RETURN_THROWS();
+	const char *d = sk_project_folder(p);
+	if (!d || !*d) RETURN_NULL();
+	RETURN_STRING(d);
+}
+
+PHP_METHOD(Skein_Project, models)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	sk_project *p = this_project(ZEND_THIS);
+	char *mj = NULL;
+	if (!p) RETURN_THROWS();
+	if (sk_project_models(p, &mj) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	php_json_decode_ex(return_value, mj, strlen(mj), PHP_JSON_OBJECT_AS_ARRAY, 8);
+	sk_free_string(mj);
+}
+
+PHP_METHOD(Skein_Project, setHoldWindow)
+{
+	double h = -1;
+	bool h_null = true;
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_DOUBLE_OR_NULL(h, h_null) ZEND_PARSE_PARAMETERS_END();
+	sk_project *p = this_project(ZEND_THIS);
+	if (!p) RETURN_THROWS();
+	if (!h_null && !(h >= 0)) { zend_argument_value_error(1, "is a number of seconds of 0 or more, or null (automatic)"); RETURN_THROWS(); }
+	if (sk_project_set_hold_window(p, h_null ? -1 : h) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+}
+
+PHP_METHOD(Skein_Project, holdWindow)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	sk_project *p = this_project(ZEND_THIS);
+	if (!p) RETURN_THROWS();
+	double h = sk_project_hold_window(p);
+	if (h < 0) RETURN_NULL();
+	RETURN_DOUBLE(h);
 }
 
 PHP_METHOD(Skein_Project, explain)

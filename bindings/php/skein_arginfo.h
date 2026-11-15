@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 3676072a0be36d221eba2f9de9de9164bd1198e4 */
+ * Stub hash: 18f21f15bdd798c0cc4ad09c796dc12477fa3ea5 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
@@ -537,13 +537,34 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Project___construct, 0, 0, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, spill, IS_STRING, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, movable, _IS_BOOL, 0, "false")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, cache, IS_STRING, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, holdWindow, IS_DOUBLE, 1, "null")
 ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_holdWindow, 0, 0, IS_DOUBLE, 1)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_setHoldWindow, 0, 1, IS_VOID, 0)
+	ZEND_ARG_TYPE_INFO(0, seconds, IS_DOUBLE, 1)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Project_open, 0, 1, Skein\\Project, 0)
+	ZEND_ARG_TYPE_INFO(0, dir, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_save, 0, 0, IS_VOID, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, dir, IS_STRING, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, copyModels, _IS_BOOL, 0, "false")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_folder, 0, 0, IS_STRING, 1)
+ZEND_END_ARG_INFO()
+
+#define arginfo_class_Skein_Project_models arginfo_Skein_backends
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_movable, 0, 0, _IS_BOOL, 0)
 ZEND_END_ARG_INFO()
 
-ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_cacheDir, 0, 0, IS_STRING, 1)
-ZEND_END_ARG_INFO()
+#define arginfo_class_Skein_Project_cacheDir arginfo_class_Skein_Project_folder
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Project_default, 0, 0, Skein\\Project, 0)
 ZEND_END_ARG_INFO()
@@ -570,7 +591,7 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Project_load, 0, 1, Skein\\models\\CausalLM, 0)
 	ZEND_ARG_TYPE_INFO(0, path, IS_STRING, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, name, IS_STRING, 1, "null")
-	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, rank, IS_STRING, 0, "\'normal\'")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, rank, IS_STRING, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, devices, IS_STRING, 1, "null")
 ZEND_END_ARG_INFO()
@@ -756,6 +777,12 @@ ZEND_METHOD(Skein_Graph, withProject);
 ZEND_METHOD(Skein_Graph, memory);
 ZEND_METHOD(Skein_Graph, reside);
 ZEND_METHOD(Skein_Project, __construct);
+ZEND_METHOD(Skein_Project, holdWindow);
+ZEND_METHOD(Skein_Project, setHoldWindow);
+ZEND_METHOD(Skein_Project, open);
+ZEND_METHOD(Skein_Project, save);
+ZEND_METHOD(Skein_Project, folder);
+ZEND_METHOD(Skein_Project, models);
 ZEND_METHOD(Skein_Project, movable);
 ZEND_METHOD(Skein_Project, cacheDir);
 ZEND_METHOD(Skein_Project, default);
@@ -912,6 +939,12 @@ static const zend_function_entry class_Skein_Graph_methods[] = {
 
 static const zend_function_entry class_Skein_Project_methods[] = {
 	ZEND_ME(Skein_Project, __construct, arginfo_class_Skein_Project___construct, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Project, holdWindow, arginfo_class_Skein_Project_holdWindow, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Project, setHoldWindow, arginfo_class_Skein_Project_setHoldWindow, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Project, open, arginfo_class_Skein_Project_open, ZEND_ACC_PUBLIC|ZEND_ACC_STATIC)
+	ZEND_ME(Skein_Project, save, arginfo_class_Skein_Project_save, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Project, folder, arginfo_class_Skein_Project_folder, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Project, models, arginfo_class_Skein_Project_models, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, movable, arginfo_class_Skein_Project_movable, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, cacheDir, arginfo_class_Skein_Project_cacheDir, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, default, arginfo_class_Skein_Project_default, ZEND_ACC_PUBLIC|ZEND_ACC_STATIC)

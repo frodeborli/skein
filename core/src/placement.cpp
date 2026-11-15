@@ -1694,9 +1694,10 @@ sk_status p_run_async(void *, void *plan, const DLManagedTensorVersioned *const 
 /* the stages of the current placement of a placed plan, for the memory accounting of projects (project.cpp): per stage its target, its compiled
  * plan (NULL: not compiled yet) and the placement's estimate of what it holds there; stages the host takes over are left out */
 /* projects (step 8): what a placement of the program would take per run with `caps` ({"<physical device>": bytes}) in place of a project's,
- * planned only (no stage compiled): seconds by the placement's own estimate (its transfers included); per physical device its link, B/s */
+ * planned only (no stage compiled): seconds by the placement's own estimate (its transfers included); per physical device its link, B/s, and
+ * the bytes the plan puts there */
 sk_status placement_estimate(const Prog &prog, const std::vector<sk_scalar> &scalars, const std::vector<std::string> &opts, const std::string &caps, double *seconds,
-	std::map<std::string, double> *links)
+	std::map<std::string, double> *links, std::map<std::string, uint64_t> *bytes)
 {
 	std::vector<std::string> o;
 	for (const std::string &x : opts) if (x.compare(0, 13, "project_caps=") != 0) o.push_back(x);
@@ -1723,6 +1724,10 @@ sk_status placement_estimate(const Prog &prog, const std::vector<sk_scalar> &sca
 	std::lock_guard<std::recursive_mutex> g(pl->mu);
 	if ((st = plan_placement(pl.get(), nullptr, scalars.empty() ? nullptr : scalars.data(), out, ac, in, cp, pl->mode == PL_PLACE_REPLICATE ? PL_PLACE_SINGLE : pl->mode, dmax, dtyp)) != SK_OK) return st;
 	*seconds = out.time_s;
+	if (bytes) {   /* what the plan puts on each physical device: its stages' weights, state, activations and workspace, and the values kept there */
+		for (uint32_t i = 0; i < out.n; i++) if (out.st[i].dev && !out.st[i].host_take) (*bytes)[out.st[i].dev->phys] += out.st[i].weights + out.st[i].state + out.st[i].acts + out.st[i].workspace;
+		for (uint32_t i = 0; i < out.nres; i++) if (out.res[i].dev) (*bytes)[out.res[i].dev->phys] += out.res[i].bytes;
+	}
 	if (links) for (auto &t : pl->targets) { pl_prof pf; pl_profile_for(t.get(), pl->profile_doc, &pf, nullptr, nullptr); (*links)[t->phys] = pf.link; }
 	pl_place_free(&out);
 	return SK_OK;
