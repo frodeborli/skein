@@ -2763,8 +2763,17 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		const sk_step &qs = st(0), &vs = st(2);
 		int64_t B = qs.dims[0], H = qs.dims[1], T = qs.dims[2], Dv = vs.dims[3];
 		int dt = qs.dtype;
-		ggml_tensor *o = ggml_flash_attn_ext(g, f32(cont(O(0).t)), cont(O(1).t), cont(O(2).t), nullptr, (float)attr_f(s, "scale", 1.0 / std::sqrt((double)qs.dims[3])), 0.0f, 0.0f);
+		float scale = (float)attr_f(s, "scale", 1.0 / std::sqrt((double)qs.dims[3]));
+		ggml_tensor *q = f32(cont(O(0).t)), *k = cont(O(1).t), *vv = cont(O(2).t);
+		ggml_tensor *o = ggml_flash_attn_ext(g, q, k, vv, nullptr, scale, 0.0f, 0.0f);
 		ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
+		if (!ggml_backend_supports_op(backend_of(pl->dev), o)) {   /* not on this device (ggml-cuda: a head dimension of 512 with Float32 keys, as an SD VAE's
+			                                                         * one-head attention): the scores, their softmax and the product with v, in Float32 */
+			ggml_tensor *kq = ggml_soft_max_ext(g, ggml_mul_mat(g, f32(k), q), nullptr, scale, 0.0f);   /* [S, T, H, B] */
+			ggml_tensor *r = ggml_mul_mat(g, ggml_cont(g, ggml_transpose(g, f32(vv))), kq);   /* [Dv, T, H, B]: ours [B, H, T, Dv] */
+			v[i] = { as_dt(r, dt), dt };
+			return true;
+		}
 		/* o: [Dv, H, T, B] -> ours [B, H, T, Dv] */
 		o = ggml_cont(g, ggml_permute(g, o, 0, 2, 1, 3));
 		v[i] = { as_dt(ggml_reshape_4d(g, o, Dv, T, H, B), dt), dt };

@@ -550,6 +550,20 @@ spot-checked and reused. The conclusions become the model's Generators' defaults
 `max_batch` = B*); what `config()` sets wins. A model that is never tuned reads the default cache (`$SKEIN_TUNE`, else `<cache dir>/tune.json`;
 `SKEIN_TUNE=none`: none) without measuring.
 
+**Text to image.** `Skein\models\StableDiffusion` reads a Stable Diffusion 1.x folder in diffusers' layout (`text_encoder/`, `unet/`, `vae/`,
+`tokenizer/`; tested with nota-ai/bk-sdm-tiny). Its three graphs are the CLIP text encoder, one UNet step and the VAE decoder. The UNet step
+does the classifier-free guidance and the DDIM update inside the graph.
+
+```php
+$sd  = new Skein\models\StableDiffusion('/models/bk-sdm-tiny');
+$img = $sd->generate('a red apple on a wooden table', steps: 25, guidance: 7.5, seed: 1,
+                     place: fn($g, $name) => $p->attach($g->withBackend('auto'), $name));   // or any withBackend()
+Skein\models\StableDiffusion::savePng($img, 'apple.png');
+```
+
+`graphs()` gives the graphs to keep compiled between images. `schedule($steps)` gives DDIM's timesteps and alphas. The noise comes from
+`seed` (Mt19937, not torch's numbers), or `latents:` takes the starting latents.
+
 **Other entry points**
 - `Skein\onnx\load($path)` / `save($graph, $path)`: ONNX import and export as Graphs (libskein's own reader and writer: no ONNX Runtime). Operators without a mapping (Conv, Atan, Einsum and a `Loop` with scan outputs in the test models) stay opaque nodes, which no backend runs.
 - `Skein\copy_into($dst, $src)`: copies into a tensor that exists, host or device memory.
@@ -595,7 +609,7 @@ $g = Skein\load('/out/model');                       // the same Graph: inputs, 
 
 ### Supported and verified
 
-Tokenizers: byte-level BPE (tokenizer.json) and SentencePiece/BPE from GGUF metadata. Both are checked against Hugging Face / llama.cpp token ids. Chat
+Tokenizers: byte-level BPE (tokenizer.json), SentencePiece/BPE from GGUF metadata and CLIP's BPE (vocab.json + merges.txt). All are checked against Hugging Face / llama.cpp token ids. Chat
 templates (Jinja) are not supported, so the caller formats turns.
 
 | Architecture | Source | Verified against |
@@ -606,6 +620,7 @@ templates (Jinja) are not supported, so the caller formats turns.
 | Phi-3.5 (fused qkv, LongRoPE) | GGUF | llama.cpp |
 | Qwen3-MoE (e.g. 30B-A3B) | GGUF | llama.cpp CUDA/Vulkan |
 | Qwen3.5/3.6 hybrid (gated delta rule), incl. 27B AWQ int4 and MTP speculative decoding | safetensors | transformers, vLLM (identical greedy tokens) |
+| Stable Diffusion 1.x (CLIP text encoder, UNet, VAE decoder; DDIM) | safetensors (diffusers folder) | diffusers: bk-sdm-tiny, each part 1e-5 on the CPU; the 25-step image 0.016 mean difference on the 3090 |
 
 Measured on one RTX 3090, decode tok/s:
 - **Qwen3.8-27B AWQ int4, ggml-cuda:** 35.8 tok/s, and 61.9 with MTP speculative decoding (k = 3); numerics `auto` (the 4-bit products as

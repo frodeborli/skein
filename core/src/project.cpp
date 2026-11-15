@@ -1164,6 +1164,9 @@ static void arrange(sk_project *p)
 	p->arr_order = order;
 	p->arr.clear();
 	std::map<std::string, uint64_t> left, cap_of;   /* per fast physical device: what is not given yet; its budget */
+	std::map<std::string, uint64_t> ws_paid;   /* per device: the backend's own memory there (its workspace), paid once, by the first model given room
+	                                           * on it (round 53: before, every model paid it; a model's placement takes it from its cap, so the caps
+	                                           * of the models after the first are what is left and that) */
 	std::map<std::string, std::vector<std::string>> holders_of;   /* per device: who got it, for the reasons */
 	std::map<std::string, std::string> label;
 	for (M *m : v) for (auto &t : m->ts) {
@@ -1186,31 +1189,33 @@ static void arrange(sk_project *p)
 		for (auto &t : m->ts) if (t.host) { uint64_t c = p->cap(t.phys); if (c != UINT64_MAX) a.caps[t.phys] = c; }
 		for (auto &t : m->ts) {
 			if (t.host) continue;
-			uint64_t &l = left[t.phys];
+			uint64_t &l = left[t.phys], &paid = ws_paid[t.phys], ws_here = 0;
 			if (need == 0) { a.caps[t.phys] = 1; continue; }
 			/* what its placement would put here given the whole budget, by its own estimate (the one it fits the caps with; what a model was
 			 * measured to hold can be far less): nothing, and the device is left to the others */
 			if (m->mem && m->mem->prog) {
-				std::map<std::string, uint64_t> c = a.caps, planned;
+				std::map<std::string, uint64_t> c = a.caps, planned, wsm;
 				c[t.phys] = cap_of[t.phys] == UINT64_MAX ? 0 : cap_of[t.phys];
 				double ts_ = 0;
 				const Prog &pg = m->ran ? *m->ran : *m->mem->prog;
-				if (placement_estimate(pg, m->mem->scalars, m->mem->opts, caps_json(c), &ts_, nullptr, &planned) == SK_OK) {
+				if (placement_estimate(pg, m->mem->scalars, m->mem->opts, caps_json(c), &ts_, nullptr, &planned, &wsm) == SK_OK) {
 					uint64_t b = planned.count(t.phys) ? planned[t.phys] : 0;
+					ws_here = wsm.count(t.phys) ? wsm[t.phys] : 0;
 					if (b == 0) {
 						a.caps[t.phys] = 1;
 						unused = true;
 						why += (why.empty() ? "" : "; ") + std::string("none on ") + label[t.phys] + ": its placement does not use it even with the whole budget (" + gb(cap_of[t.phys]) + "): by its estimate it needs more there, or runs as well elsewhere";
 						continue;
 					}
-					need = b;
+					need = b - (paid ? std::min(b, std::min(paid, ws_here)) : 0);
 				}
 				clear_error();
 			}
 			if (l == UINT64_MAX || need <= l) {
-				a.caps[t.phys] = l == UINT64_MAX ? 0 : l;
+				a.caps[t.phys] = l == UINT64_MAX ? 0 : l + paid;
 				why += (why.empty() ? "" : "; ") + std::string("all of it (") + gb(need) + ") on " + label[t.phys];
 				if (l != UINT64_MAX) l -= need;
+				if (!paid) paid = ws_here;
 				need = 0;
 				holders_of[t.phys].push_back(m->k.first);
 				continue;
@@ -1231,7 +1236,7 @@ static void arrange(sk_project *p)
 			}
 			uint64_t share = l > need / 20 && l > (64ull << 20) ? l : 1;
 			std::map<std::string, uint64_t> c_split = a.caps, c_full = a.caps;
-			c_split[t.phys] = share;
+			c_split[t.phys] = share > 1 ? share + paid : share;
 			c_full[t.phys] = cap_of[t.phys];
 			double t_split = -1, t_full = -1, t_cur = -1;
 			std::map<std::string, double> links;
@@ -1273,10 +1278,10 @@ static void arrange(sk_project *p)
 				need = 0;
 				continue;
 			}
-			a.caps[t.phys] = share;
+			a.caps[t.phys] = share > 1 ? share + paid : share;
 			std::string who;
 			for (auto &n : holders_of[t.phys]) who += (who.empty() ? "'" : ", '") + n + "'";
-			if (share > 1) { why += (why.empty() ? "" : "; ") + std::string("up to ") + gb(l) + " on " + label[t.phys] + " (what is left of its budget)"; need -= l; l = 0; holders_of[t.phys].push_back(m->k.first); }
+			if (share > 1) { why += (why.empty() ? "" : "; ") + std::string("up to ") + gb(l) + " on " + label[t.phys] + " (what is left of its budget)"; need -= l; l = 0; if (!paid) paid = ws_here; holders_of[t.phys].push_back(m->k.first); }
 			else why += (why.empty() ? "" : "; ") + std::string("none on ") + label[t.phys] + (who.empty() ? std::string(" (no room)") : ": its budget holds " + who + ", which run" + (holders_of[t.phys].size() == 1 ? "s" : "") + " more often or rank higher");
 			if (cost_slow >= 0) {
 				snprintf(nb, sizeof nb, ". On %s: about %s more %s (%g run%s at %s instead of %s). Swapping: about %s %s (%g swap%s of %s: its weights and state, and those of the models it would push off, at %.3g GB/s%s). Chose %s: nothing is moved between its turns",

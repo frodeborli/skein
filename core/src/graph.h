@@ -245,7 +245,7 @@ std::string project_cache(const sk_graph *g);   /* an explicit project's own cac
 struct PlacedStage { std::string target, device, phys; uint64_t total = 0; BackendRec *be = nullptr; void *plan = nullptr; uint64_t w = 0, s = 0, a = 0, ws = 0; };
 void placed_stages(void *plan, std::vector<PlacedStage> &out);
 sk_status placement_estimate(const Prog &prog, const std::vector<sk_scalar> &scalars, const std::vector<std::string> &opts, const std::string &caps, double *seconds,
-	std::map<std::string, double> *links, std::map<std::string, uint64_t> *bytes = nullptr);   /* step 8: seconds per run of a placement planned with caps (nothing compiled) */   /* the stages of the current placement (on the host: left out) */
+	std::map<std::string, double> *links, std::map<std::string, uint64_t> *bytes = nullptr, std::map<std::string, uint64_t> *workspace = nullptr);   /* step 8: seconds per run of a placement planned with caps (nothing compiled) */   /* the stages of the current placement (on the host: left out) */
 
 /* the stages of a placed graph as graphs of their own (its pipeline, made from the placement for these inputs); none: it runs as one stage
  * (pl.why says why); false after fail() */

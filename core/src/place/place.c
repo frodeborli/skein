@@ -31,6 +31,7 @@ typedef struct {
 	int32_t *op_step;                  /* position -> program step */
 	int32_t *step_pos;                 /* program step -> position (-1: not an op in the list) */
 	uint64_t *bytes_max, *bytes_typ;   /* per position: bytes of the result */
+	uint64_t *pel; uint32_t npel;      /* the element counts of the weights and of the inputs given back (training state), sorted (a value of one of these sizes: a gradient, an optimizer's new state) */
 	uint64_t *cross_typ;               /* per cut position p (0..n): activation bytes alive across a cut before position p (typical sizes) */
 	uint64_t *cross_max;
 	uint64_t *out_res;                 /* per step: the bytes of its results the program returns that are steps of their own (SKOP_RESULT: an optimizer's update, a node of several results) */
@@ -84,6 +85,17 @@ static uint64_t tensor_bytes(const DLManagedTensorVersioned *t)
 }
 
 static bool op_in_list(const sk_step *s) { return s->kind == SK_STEP_OP && s->op != SKOP_CONSTANT && s->op != SKOP_RESULT; }
+
+static int cmp_u64(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
+
+/* whether a value has the element count of a weight or of training state passed in */
+static bool param_sized(const pctx *c, const sk_step *s)
+{
+	uint64_t n = 1;
+	if (s->ndim < 0 || !c->npel) return false;
+	for (int a = 0; a < s->ndim; a++) n *= dim_size(c, s, a, true);
+	return bsearch(&n, c->pel, c->npel, sizeof(uint64_t), cmp_u64) != NULL;
+}
 
 static void pctx_init(pctx *c, const pl_place_in *in)
 {
@@ -178,6 +190,30 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 		}
 		c->folded[i] = f && s->dtype >= 0 && s->ndim >= 0;
 	}
+	c->pel = ecalloc(p->nsteps + 1, sizeof(uint64_t)); c->npel = 0;
+	{   /* the weights, and the inputs given back as an output of their size (training state: a weight passed in, an optimizer's moments; not
+		 * a batch, whose activations are of its size) */
+		uint64_t *oel = ecalloc(p->noutputs + 1, sizeof(uint64_t));
+		uint32_t no = 0;
+		for (uint32_t k = 0; k < p->noutputs; k++) {
+			const sk_step *s = &p->steps[p->outputs[k]];
+			uint64_t n = 1;
+			if (s->ndim < 0) continue;
+			for (int a = 0; a < s->ndim; a++) n *= dim_size(c, s, a, true);
+			oel[no++] = n;
+		}
+		qsort(oel, no, sizeof(uint64_t), cmp_u64);
+		for (uint32_t i = 0; i < p->nsteps; i++) {
+			const sk_step *s = &p->steps[i];
+			uint64_t n = 1;
+			if ((s->kind != SK_STEP_PARAM && s->kind != SK_STEP_INPUT) || s->ndim < 0) continue;
+			for (int a = 0; a < s->ndim; a++) n *= dim_size(c, s, a, true);
+			if (s->kind == SK_STEP_INPUT && !bsearch(&n, oel, no, sizeof(uint64_t), cmp_u64)) continue;
+			c->pel[c->npel++] = n;
+		}
+		efree(oel);
+	}
+	qsort(c->pel, c->npel, sizeof(uint64_t), cmp_u64);
 	for (uint32_t q = 0; q < c->n; q++) {
 		const sk_step *s = &p->steps[c->op_step[q]];
 
@@ -218,7 +254,7 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 
 static void pctx_free(pctx *c)
 {
-	efree(c->step_pos); efree(c->op_step); efree(c->bytes_max); efree(c->bytes_typ); efree(c->cross_typ); efree(c->cross_max); if (c->out_res) efree(c->out_res); efree(c->param_bytes); efree(c->param_extra); efree(c->folded); efree(c->to_off);
+	efree(c->step_pos); efree(c->op_step); efree(c->bytes_max); efree(c->bytes_typ); efree(c->cross_typ); efree(c->cross_max); if (c->out_res) efree(c->out_res); efree(c->param_bytes); efree(c->param_extra); efree(c->folded); efree(c->to_off); efree(c->pel);
 }
 
 /* ---- the memory of a stage ---- */
@@ -230,6 +266,9 @@ typedef struct {
 	uint64_t outs;                     /* the results it makes (returned, or handed to a stage apart): a backend computes them in its own memory
 	                                    * before it hands them over, so they count twice, as state and as values alive until the stage ends */
 	uint32_t nops;                     /* its operations */
+	uint64_t named;                    /* the largest value of a weight's or a training state's size (a training step's gradients and an optimizer's new state; training state: an input given back as an output of its size) */
+	uint64_t exec;                     /* the most bytes alive while one of its operations runs: what goes into it and is still needed, the result it
+	                                    * makes, and the results made so far */
 	uint64_t acts;                     /* 2 * maxstep + the bytes that cross out of it */
 	bool *param_in;                    /* params (then folded constants, at nparams + step) already counted in this stage */
 	bool *input_in;
@@ -246,7 +285,7 @@ static void sacc_reset(sacc *a, const sk_program *p)
 {
 	memset(a->param_in, 0, p->nparams + p->nsteps + 1);
 	memset(a->input_in, 0, p->ninputs + 1);
-	a->weights = a->state = a->maxstep = a->acts = a->peak = a->outs = 0;
+	a->weights = a->state = a->maxstep = a->acts = a->peak = a->outs = a->exec = a->named = 0;
 	a->nops = 0;
 }
 
@@ -292,23 +331,29 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 			a->state += step_bytes(c, o, true);
 		}
 	}
+	{ uint64_t e = c->cross_max[q] + c->bytes_max[q] + a->outs; if (e > a->exec) a->exec = e; }
+	if (c->bytes_max[q] > a->named && param_sized(c, s)) a->named = c->bytes_max[q];
 	if (is_output[slot] || c->to_off[slot]) { a->state += c->bytes_max[q]; a->outs += c->bytes_max[q]; }
 	if (c->out_res) { a->state += c->out_res[slot]; a->outs += c->out_res[slot]; }
 	if (c->bytes_max[q] > a->maxstep) a->maxstep = c->bytes_max[q];
 	if (c->cross_max[q] + a->outs > a->peak) a->peak = c->cross_max[q] + a->outs;
 }
 
-/* the stage's activations: the most values alive at once, in the order of the program, and a margin: the stage's largest value three times
- * more, and 256 bytes per operation. The margin is for what a backend makes beyond the program's values: it computes one operation (an
- * optimizer update, a gather's gradient) as several kernels, each with a result of its own, and those temporaries are at most a few times
- * the largest value; and it aligns each value's address (to 256 bytes at most). Measured against what ggml lays out (round 42: skein-std's
- * PlacementMemoryTest), the estimate stays above */
-#define SK_PLACE_MARGIN_LARGEST 3
-#define SK_PLACE_MARGIN_PER_OP 256
+/* the stage's activations: the most memory alive while one operation runs (the values alive across it, its result and the stage's outputs),
+ * or the most alive at the stage's end if more, and a margin for what a backend makes beyond the program's values: the stage's largest value
+ * once more (a backend lowers an operation to kernels of its own, a one-hot as a concatenation, a convolution through an im2col buffer, with
+ * intermediates of about that size), five times its largest value of a weight's or a training state's size (an optimizer update or a gather's gradient
+ * runs as several kernels, each with a result of that size) and 24 bytes per operation (the alignment of each value's address). Fitted in
+ * round 53 against what ggml holds (runs/r53/memory.sh: the seven model families, the UNet pipeline and the language models, on the card and
+ * the CPU): the estimate stays above it and within twice it (held / estimate 0.52 .. 0.99). Before, the margin was the largest value three
+ * times more and 256 bytes per operation, and the estimate came to up to six times what was held on small graphs, 2.5 times on convolutions */
+#define SK_PLACE_MARGIN_LARGEST 1
+#define SK_PLACE_MARGIN_PARAM_SIZED 5
+#define SK_PLACE_MARGIN_PER_OP 24
 static uint64_t sacc_acts(const sacc *a, const pctx *c, uint32_t end_cut)
 {
 	uint64_t live = a->peak > c->cross_max[end_cut] + a->outs ? a->peak : c->cross_max[end_cut] + a->outs;
-	return (1 + SK_PLACE_MARGIN_LARGEST) * a->maxstep + live + (uint64_t)SK_PLACE_MARGIN_PER_OP * a->nops;
+	return (a->exec > live ? a->exec : live) + SK_PLACE_MARGIN_LARGEST * a->maxstep + SK_PLACE_MARGIN_PARAM_SIZED * a->named + (uint64_t)SK_PLACE_MARGIN_PER_OP * a->nops;
 }
 static uint64_t sacc_total(const sacc *a, const pctx *c, uint32_t end_cut) { return a->weights + a->state + sacc_acts(a, c, end_cut); }
 
@@ -1097,10 +1142,12 @@ done_dp:
 			st[s].usable = host ? 0 : usable[blks[s].dev];
 			st[s].workspace = host ? 0 : devs[blks[s].dev].workspace;
 			st[s].weights = a.weights; st[s].state = a.state; st[s].acts = sacc_acts(&a, &c, last);
+			st[s].live = a.peak > c.cross_max[last] + a.outs ? a.peak : c.cross_max[last] + a.outs; st[s].largest = a.maxstep; st[s].nops = a.nops; st[s].decomp = 0; st[s].exec = a.exec; st[s].named = a.named;
 			if (!host && in->decomp_peak) {   /* what its decompositions need while they run (the largest: one runs at a time) */
 				uint64_t xm = 0;
 				for (uint32_t k = first; k < last; k++) if (in->decomp_peak[(size_t)c.op_step[k] * nd + blks[s].dev] > xm) xm = in->decomp_peak[(size_t)c.op_step[k] * nd + blks[s].dev];
 				st[s].acts += xm;
+				st[s].decomp = xm;
 			}
 			st[s].cross_out = last < c.n ? c.cross_typ[last] : 0;
 			st[s].time = tp[(size_t)blks[s].dev * W + last] - tp[(size_t)blks[s].dev * W + first] + (host ? 0 : pf->run_ovh);

@@ -727,6 +727,8 @@ t('project: a text-to-image pipeline (step 11 groundwork; the families\' text en
     $held = [];
     foreach (['text', 'unet', 'vae'] as $n) { $held[$n] = 0; foreach ($gs[$n]->placement($ins[$n])['stages'] as $st) if ($st['target'] === "ggml:$gpu") $held[$n] += $st['weights'] + $st['state'] + $st['activations'] + $st['workspace']; }
     check($held['unet'] > 0, 'the UNet has no stage on the card without a budget: ' . json_encode($held));
+    // (the backend's own memory on the card, its workspace, is paid once, by the UNet: round 53; the others' estimates without it)
+    foreach (['text', 'vae'] as $n) foreach ($gs[$n]->placement($ins[$n])['stages'] as $st) if ($st['target'] === "ggml:$gpu") $held[$n] -= $st['workspace'];
     $budget = $held['unet'] + intdiv(max($held['text'], $held['vae']), 2);
     unset($gs, $p);
     $p = new Project([$gpu => ['budget' => (string)$budget]]);
@@ -737,6 +739,8 @@ t('project: a text-to-image pipeline (step 11 groundwork; the families\' text en
     echo "     | " . str_replace("\n", "\n     | ", trim($x)) . "\n";
     check(str_contains($x, '0 refused') && preg_match("/'unet' \\(normal, 6 runs per round \\(given\\)\\): all of it \\([^)]*\\) on (ggml-)?$gpu\\n/", $x) === 1 && project_held($p, 'unet', "ggml:$gpu") > 0, "budget " . json_encode($held) . " (the UNet on the card):\n$x");
     check(preg_match("/'(text|vae)' \\(background, 1 run per round \\(given\\)\\): [^\\n]*(Chose (swapping|ggml-cpu:0)|its placement does not use it)/", $x) === 1, "nothing was arranged around the budget " . json_encode($held) . ":\n$x");
+    // the text encoder (the smaller) fits next to the UNet: the card's workspace is not paid again by every model (round 53)
+    check(preg_match("/'text' \\(background, 1 run per round \\(given\\)\\): all of it /", $x) === 1, "the text encoder does not fit next to the UNet " . json_encode($held) . ":\n$x");
 });
 
 t('project: graphs that are gone leave no weights on the GPU that a new one cannot get: a compile out of device memory frees the cached plans no graph uses (round 49: the plan cache kept every gone graph\'s weights, and the card ran out after a dozen models)', function () {

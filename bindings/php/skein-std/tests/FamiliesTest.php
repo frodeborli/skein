@@ -431,3 +431,16 @@ t('a Model\'s buffers and Rng in a checkpoint: the CNN (batch norm\'s running st
         @rmdir($dir);
     }
 });
+
+t('a placed graph whose Bool mask only a named operation reads (the BERT family\'s padding mask, read by attention): placed over the ggml devices (withBackend auto), it computes what it computes on each device (round 53: the mask was asked of the backend together with the attention, which ggml\'s fused kernels did not claim under the priority \'accurate\', so no target could run the reshape of the mask)', function () {
+    $devs = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-rpc')));
+    if (!$devs) { echo "     (skipped: no ggml backend)\n"; return; }
+    $ref = fam_ref()['bert'];
+    $outs = (fam_models()['bert'])(array_map('fam_tensor', $ref['params']), array_map('fam_tensor', $ref['batch']), false);
+    $g = new Skein\Graph(['logits' => $outs['logits']]);
+    foreach ($devs as $d) {
+        $want = fam_flat(fam_host($g->withBackend('ggml', ['device' => $d])->compute([])[0]));
+        $got = fam_flat(fam_host($g->withBackend('auto', ['devices' => ["ggml:$d"]])->compute([])[0]));
+        check(fam_diff($got, $want) < 1e-5, "$d: placed and not placed differ by " . fam_diff($got, $want));
+    }
+});

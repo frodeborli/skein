@@ -1,0 +1,283 @@
+<?php
+namespace Skein\models;
+
+use Buffers\{Buffer, DType, Tensor};
+use Skein\{Expression, Graph, Input};
+use Skein\safetensors\Weights;
+use Skein\tokenizers\ClipTokenizer;
+use function Skein\{attention, cast, concat, cos, exp, gelu, layer_norm, matmul, permute_dims, reshape, sigmoid, silu, sin, slice, sqrt, take};
+use function Skein\nn\{conv2d, group_norm, upsample_nearest2d};
+
+/**
+ * A Stable Diffusion 1.x pipeline from a diffusers checkpoint folder (model_index.json; text_encoder/, tokenizer/, unet/, vae/, scheduler/ with
+ * safetensors weights): CLIP's text encoder (transformers' CLIPTextModel, its last hidden state), the UNet (diffusers' UNet2DConditionModel with
+ * CrossAttnDownBlock2D / DownBlock2D / CrossAttnUpBlock2D / UpBlock2D blocks, the mid block optional: SD 1.5, and distilled ones such as BK-SDM
+ * that drop blocks), the VAE's decoder (AutoencoderKL) and DDIM sampling (diffusers' DDIMScheduler, eta 0, "leading" timesteps) with
+ * classifier-free guidance. Each model is a graph of its own (graphs()): run them in a Project to share one GPU's memory.
+ */
+final class StableDiffusion
+{
+    public readonly ClipTokenizer $tokenizer;
+    private Weights $te, $un, $va;
+    private array $teConfig, $unConfig, $vaConfig, $scheduler;
+
+    public function __construct(public readonly string $dir)
+    {
+        $read = fn(string $f) => json_decode(file_get_contents("$dir/$f"), true, 512, JSON_THROW_ON_ERROR);
+        $this->teConfig = $read('text_encoder/config.json');
+        $this->unConfig = $read('unet/config.json');
+        $this->vaConfig = $read('vae/config.json');
+        $this->scheduler = $read('scheduler/scheduler_config.json');
+        $file = fn(string $sub) => is_file("$dir/$sub/model.safetensors") ? "$dir/$sub/model.safetensors" : "$dir/$sub/diffusion_pytorch_model.safetensors";
+        $this->te = new Weights($file('text_encoder'));
+        $this->un = new Weights($file('unet'));
+        $this->va = new Weights($file('vae'));
+        $this->tokenizer = new ClipTokenizer("$dir/tokenizer");
+    }
+
+    /**
+     * The three graphs for images of $height x $width: 'text' (tokens Int64 [2, 77]: the unconditioned prompt, then the prompt -> 'hidden'
+     * [2, 77, 768]), 'unet' (one DDIM step with guidance: the latent x [1, 4, h, w], hidden, t, the cumulative alphas at t and at the step
+     * before, guidance (Float32 scalars) -> 'x' at the step before) and 'vae' (the latent [1, 4, h, w] -> 'image' [1, 3, H, W], -1 .. 1).
+     */
+    public function graphs(int $height = 512, int $width = 512): array
+    {
+        [$h, $w] = [intdiv($height, 8), intdiv($width, 8)];
+        $tokens = new Input('tokens', DType::Int64, [2, 77]);
+        $text = new Graph(['hidden' => $this->textEncoder($tokens)]);
+        $x = new Input('x', DType::Float32, [1, 4, $h, $w]);
+        $ctx = new Input('hidden', DType::Float32, [2, 77, (int)$this->teConfig['hidden_size']]);
+        $s = fn(string $n) => new Input($n, DType::Float32, []);
+        [$t, $at, $aPrev, $guide] = [$s('t'), $s('alpha'), $s('alpha_prev'), $s('guidance')];
+        $eps = $this->unet(concat([$x, $x], 0), \Skein\broadcast_to(reshape($t, [1]), [2]), $ctx);
+        $eu = slice($eps, [[0, 1]]); $ec = slice($eps, [[1, 2]]);
+        $e = $eu + $guide * ($ec - $eu);
+        $x0 = ($x - sqrt(1.0 - $at) * $e) / sqrt($at);
+        $unet = new Graph(['x' => sqrt($aPrev) * $x0 + sqrt(1.0 - $aPrev) * $e]);
+        $z = new Input('x', DType::Float32, [1, 4, $h, $w]);
+        $vae = new Graph(['image' => $this->decoder($z * (1.0 / (float)($this->vaConfig['scaling_factor'] ?? 0.18215)))]);
+        return ['text' => $text, 'unet' => $unet, 'vae' => $vae];
+    }
+
+    /** the UNet's noise prediction alone: x [2, 4, h, w], t Float32 [2], hidden [2, 77, 768] -> 'noise' [2, 4, h, w] (another sampler's step) */
+    public function noiseGraph(int $height = 512, int $width = 512): Graph
+    {
+        [$h, $w] = [intdiv($height, 8), intdiv($width, 8)];
+        return new Graph(['noise' => $this->unet(new Input('x', DType::Float32, [2, 4, $h, $w]), new Input('t', DType::Float32, [2]),
+            new Input('hidden', DType::Float32, [2, 77, (int)$this->teConfig['hidden_size']]))]);
+    }
+
+    /** the DDIM timesteps for $steps steps and the cumulative alphas: [list of [t, alpha_t, alpha_prev]] (diffusers' DDIMScheduler: "leading" spacing, steps_offset, set_alpha_to_one) */
+    public function schedule(int $steps): array
+    {
+        $c = $this->scheduler;
+        $n = (int)($c['num_train_timesteps'] ?? 1000);
+        [$b0, $b1] = [(float)($c['beta_start'] ?? 0.00085), (float)($c['beta_end'] ?? 0.012)];
+        $ac = []; $p = 1.0;
+        for ($i = 0; $i < $n; $i++) {
+            $beta = ($c['beta_schedule'] ?? 'scaled_linear') === 'scaled_linear' ? (\sqrt($b0) + (\sqrt($b1) - \sqrt($b0)) * $i / ($n - 1)) ** 2 : $b0 + ($b1 - $b0) * $i / ($n - 1);
+            $p *= 1.0 - $beta;
+            $ac[$i] = $p;
+        }
+        $final = ($c['set_alpha_to_one'] ?? true) ? 1.0 : $ac[0];
+        $ratio = intdiv($n, $steps);
+        $out = [];
+        for ($k = $steps - 1; $k >= 0; $k--) {
+            $t = $k * $ratio + (int)($c['steps_offset'] ?? 0);
+            $prev = $t - $ratio;
+            $out[] = [$t, $ac[$t], $prev >= 0 ? $ac[$prev] : $final];
+        }
+        return $out;
+    }
+
+    /**
+     * An image for $prompt: [1, 3, H, W] Float32 (-1 .. 1). $latents: the starting noise [1, 4, H/8, W/8] (null: drawn from $seed with PHP's
+     * Mt19937 and Box-Muller: not torch's numbers); $place: fn(Graph, string $name): Graph puts each graph where it runs (a backend, a Project); $graphs:
+     * graphs() made before (kept compiled between images)
+     */
+    public function generate(string $prompt, int $steps = 25, float $guidance = 7.5, ?Tensor $latents = null, int $seed = 0, int $height = 512, int $width = 512,
+        ?callable $place = null, ?array $graphs = null, string $negative = ''): Tensor
+    {
+        $g = $graphs ?? $this->graphs($height, $width);
+        if ($place) foreach ($g as $n => $x) $g[$n] = $place($x, $n);
+        $ids = array_merge($this->tokenizer->encode($negative), $this->tokenizer->encode($prompt));
+        $hidden = $g['text']->compute(['tokens' => Buffer::fromString(pack('q*', ...$ids))->view(DType::Int64, [2, 77])])[0];
+        $x = $latents ?? self::noise([1, 4, intdiv($height, 8), intdiv($width, 8)], $seed);
+        $f = fn(float $v) => Buffer::fromString(pack('g', $v))->view(DType::Float32, []);
+        foreach ($this->schedule($steps) as [$t, $at, $ap]) {
+            $x = $g['unet']->compute(['x' => $x, 'hidden' => $hidden, 't' => $f($t), 'alpha' => $f($at), 'alpha_prev' => $f($ap), 'guidance' => $f($guidance)])[0];
+        }
+        return $g['vae']->compute(['x' => $x])[0];
+    }
+
+    /** standard normal noise of $shape from $seed (Mt19937, Box-Muller) */
+    public static function noise(array $shape, int $seed): Tensor
+    {
+        mt_srand($seed);
+        $n = (int)array_product($shape);
+        $v = [];
+        while (count($v) < $n) {
+            $u1 = (mt_rand() + 1) / (mt_getrandmax() + 2); $u2 = mt_rand() / mt_getrandmax();
+            $r = \sqrt(-2.0 * \log($u1));
+            $v[] = $r * \cos(2 * M_PI * $u2); $v[] = $r * \sin(2 * M_PI * $u2);
+        }
+        return Buffer::fromString(pack('g*', ...array_slice($v, 0, $n)))->view(DType::Float32, $shape);
+    }
+
+    /** a [1, 3, H, W] image (-1 .. 1) as a PNG file */
+    public static function savePng(Tensor $image, string $path): void
+    {
+        $t = $image->buffer->device->hostAccessible ? $image : $image->to(\Buffers\CpuDevice::get());
+        [, $c, $h, $w] = $t->shape->toArray();
+        $v = unpack('g*', $t->buffer->toString());
+        $raw = '';
+        for ($y = 0; $y < $h; $y++) {
+            $raw .= "\0";
+            for ($x = 0; $x < $w; $x++) for ($k = 0; $k < 3; $k++) $raw .= chr((int)round((max(-1.0, min(1.0, $v[1 + ($k * $h + $y) * $w + $x])) + 1.0) * 127.5));
+        }
+        $chunk = fn(string $type, string $data) => pack('N', strlen($data)) . $type . $data . pack('N', crc32($type . $data));
+        file_put_contents($path, "\x89PNG\r\n\x1a\n" . $chunk('IHDR', pack('NNCCCCC', $w, $h, 8, 2, 0, 0, 0)) . $chunk('IDAT', gzcompress($raw)) . $chunk('IEND', ''));
+    }
+
+    /* ---- CLIP's text encoder ---- */
+
+    private function textEncoder(Expression $tokens): Expression
+    {
+        $c = $this->teConfig;
+        $p = 'text_model.';
+        $W = fn(string $n) => $this->te->get($p . $n);
+        [$d, $heads, $eps] = [(int)$c['hidden_size'], (int)$c['num_attention_heads'], (float)($c['layer_norm_eps'] ?? 1e-5)];
+        $len = $tokens->shape[1];
+        $x = take($W('embeddings.token_embedding.weight'), $tokens, 0) + slice($W('embeddings.position_embedding.weight'), [[0, $len]]);
+        $lin = fn(Expression $x, string $n) => matmul($x, permute_dims($W("$n.weight"), [1, 0])) + $W("$n.bias");
+        $split = fn(Expression $y) => permute_dims(reshape($y, [2, $len, $heads, intdiv($d, $heads)]), [0, 2, 1, 3]);
+        for ($l = 0; $l < (int)$c['num_hidden_layers']; $l++) {
+            $q = "encoder.layers.$l.";
+            $hN = layer_norm($x, $W("{$q}layer_norm1.weight"), $W("{$q}layer_norm1.bias"), $eps);
+            $a = attention($split($lin($hN, "{$q}self_attn.q_proj")), $split($lin($hN, "{$q}self_attn.k_proj")), $split($lin($hN, "{$q}self_attn.v_proj")), causal: true);
+            $x = $x + $lin(reshape(permute_dims($a, [0, 2, 1, 3]), [2, $len, $d]), "{$q}self_attn.out_proj");
+            $hN = $lin(layer_norm($x, $W("{$q}layer_norm2.weight"), $W("{$q}layer_norm2.bias"), $eps), "{$q}mlp.fc1");
+            $hN = ($c['hidden_act'] ?? 'quick_gelu') === 'quick_gelu' ? $hN * sigmoid($hN * 1.702) : gelu($hN);
+            $x = $x + $lin($hN, "{$q}mlp.fc2");
+        }
+        return layer_norm($x, $W('final_layer_norm.weight'), $W('final_layer_norm.bias'), $eps);
+    }
+
+    /* ---- the UNet ---- */
+
+    private function unet(Expression $x, Expression $t, Expression $ctx): Expression
+    {
+        $c = $this->unConfig;
+        $W = fn(string $n) => $this->un->get($n);
+        $ch = $c['block_out_channels'];
+        $groups = (int)($c['norm_num_groups'] ?? 32);
+        $eps = (float)($c['norm_eps'] ?? 1e-5);
+        $heads = $c['num_attention_heads'] ?? $c['attention_head_dim'] ?? 8;   /* (SD 1.x's configs call the heads attention_head_dim) */
+        $nb = count($ch);
+        $headsOf = fn(int $i) => is_array($heads) ? (int)$heads[$i] : (int)$heads;
+        // the time embedding (diffusers' get_timestep_embedding: flip_sin_to_cos, freq_shift)
+        $half = intdiv($ch[0], 2);
+        $shift = (float)($c['freq_shift'] ?? 0);
+        $freqs = Buffer::fromString(pack('g*', ...array_map(fn($i) => \exp(-\log(10000.0) * $i / ($half - $shift)), range(0, $half - 1))))->view(DType::Float32, [1, $half]);
+        $ang = reshape($t, [2, 1]) * $freqs;
+        $emb = ($c['flip_sin_to_cos'] ?? true) ? concat([cos($ang), sin($ang)], 1) : concat([sin($ang), cos($ang)], 1);
+        $lin = fn(Expression $v, string $n, bool $bias = true) => $bias ? matmul($v, permute_dims($W("$n.weight"), [1, 0])) + $W("$n.bias") : matmul($v, permute_dims($W("$n.weight"), [1, 0]));
+        $temb = $lin(silu($lin($emb, 'time_embedding.linear_1')), 'time_embedding.linear_2');
+        $conv = fn(Expression $v, string $n, int $stride = 1) => conv2d($v, $W("$n.weight"), $W("$n.bias"), stride: $stride, padding: intdiv($this->un->shape("$n.weight")[2], 2));
+        $resnet = function (Expression $v, string $n) use ($W, $conv, $lin, $temb, $groups, $eps) {
+            $h = $conv(silu(group_norm($v, $groups, $W("$n.norm1.weight"), $W("$n.norm1.bias"), $eps)), "$n.conv1");
+            $h = $h + reshape($lin(silu($temb), "$n.time_emb_proj"), [2, $this->un->shape("$n.time_emb_proj.weight")[0], 1, 1]);
+            $h = $conv(silu(group_norm($h, $groups, $W("$n.norm2.weight"), $W("$n.norm2.bias"), $eps)), "$n.conv2");
+            return ($this->un->has("$n.conv_shortcut.weight") ? $conv($v, "$n.conv_shortcut") : $v) + $h;
+        };
+        $transformer = function (Expression $v, string $n, int $heads) use ($W, $lin, $conv, $ctx, $groups) {
+            [$b, $cc, $hh, $ww] = $v->shape->toArray();
+            $res = $v;
+            $h = group_norm($v, $groups, $W("$n.norm.weight"), $W("$n.norm.bias"), 1e-6);
+            $linearProj = count($this->un->shape("$n.proj_in.weight")) === 2;
+            if (!$linearProj) $h = $conv($h, "$n.proj_in");
+            $h = reshape(permute_dims(reshape($h, [$b, $cc, $hh * $ww]), [0, 2, 1]), [$b, $hh * $ww, $cc]);
+            if ($linearProj) $h = $lin($h, "$n.proj_in");
+            $split = fn(Expression $y, int $len) => permute_dims(reshape($y, [$b, $len, $heads, intdiv($cc, $heads)]), [0, 2, 1, 3]);
+            $merge = fn(Expression $a, int $len) => reshape(permute_dims($a, [0, 2, 1, 3]), [$b, $len, $cc]);
+            for ($k = 0; $this->un->has("$n.transformer_blocks.$k.norm1.weight"); $k++) {
+                $q = "$n.transformer_blocks.$k.";
+                $nrm = fn(Expression $y, string $m) => layer_norm($y, $W("$q$m.weight"), $W("$q$m.bias"), 1e-5);
+                $s = $nrm($h, 'norm1');
+                $a = attention($split($lin($s, "{$q}attn1.to_q", false), $hh * $ww), $split($lin($s, "{$q}attn1.to_k", false), $hh * $ww), $split($lin($s, "{$q}attn1.to_v", false), $hh * $ww));
+                $h = $h + $lin($merge($a, $hh * $ww), "{$q}attn1.to_out.0");
+                $s = $nrm($h, 'norm2');
+                $len = $ctx->shape[1];
+                $a = attention($split($lin($s, "{$q}attn2.to_q", false), $hh * $ww), $split($lin($ctx, "{$q}attn2.to_k", false), $len), $split($lin($ctx, "{$q}attn2.to_v", false), $len));
+                $h = $h + $lin($merge($a, $hh * $ww), "{$q}attn2.to_out.0");
+                $f = $lin($nrm($h, 'norm3'), "{$q}ff.net.0.proj");   /* GEGLU: the first half times gelu of the second */
+                $inner = intdiv($this->un->shape("{$q}ff.net.0.proj.weight")[0], 2);
+                $f = slice($f, [[null, null], [null, null], [0, $inner]]) * gelu(slice($f, [[null, null], [null, null], [$inner, 2 * $inner]]));
+                $h = $h + $lin($f, "{$q}ff.net.2");
+            }
+            if ($linearProj) $h = $lin($h, "$n.proj_out");
+            $h = reshape(permute_dims($h, [0, 2, 1]), [$b, $cc, $hh, $ww]);
+            if (!$linearProj) $h = $conv($h, "$n.proj_out");
+            return $h + $res;
+        };
+        $h = $conv($x, 'conv_in');
+        $skips = [$h];
+        for ($i = 0; $i < $nb; $i++) {
+            for ($j = 0; $this->un->has("down_blocks.$i.resnets.$j.conv1.weight"); $j++) {
+                $h = $resnet($h, "down_blocks.$i.resnets.$j");
+                if ($this->un->has("down_blocks.$i.attentions.$j.norm.weight")) $h = $transformer($h, "down_blocks.$i.attentions.$j", $headsOf($i));
+                $skips[] = $h;
+            }
+            if ($this->un->has("down_blocks.$i.downsamplers.0.conv.weight")) { $h = $conv($h, "down_blocks.$i.downsamplers.0.conv", 2); $skips[] = $h; }
+        }
+        if ($this->un->has('mid_block.resnets.0.conv1.weight')) {
+            $h = $resnet($h, 'mid_block.resnets.0');
+            for ($j = 0; $this->un->has("mid_block.attentions.$j.norm.weight"); $j++) {
+                $h = $transformer($h, "mid_block.attentions.$j", $headsOf($nb - 1));
+                $h = $resnet($h, 'mid_block.resnets.' . ($j + 1));
+            }
+        }
+        for ($i = 0; $i < $nb; $i++) {
+            for ($j = 0; $this->un->has("up_blocks.$i.resnets.$j.conv1.weight"); $j++) {
+                $h = $resnet(concat([$h, array_pop($skips)], 1), "up_blocks.$i.resnets.$j");
+                if ($this->un->has("up_blocks.$i.attentions.$j.norm.weight")) $h = $transformer($h, "up_blocks.$i.attentions.$j", $headsOf($nb - 1 - $i));
+            }
+            if ($this->un->has("up_blocks.$i.upsamplers.0.conv.weight")) $h = $conv(upsample_nearest2d($h, 2), "up_blocks.$i.upsamplers.0.conv");
+        }
+        return $conv(silu(group_norm($h, $groups, $W('conv_norm_out.weight'), $W('conv_norm_out.bias'), $eps)), 'conv_out');
+    }
+
+    /* ---- the VAE's decoder ---- */
+
+    private function decoder(Expression $z): Expression
+    {
+        $W = fn(string $n) => $this->va->get($n);
+        $groups = (int)($this->vaConfig['norm_num_groups'] ?? 32);
+        $conv = fn(Expression $v, string $n) => conv2d($v, $W("$n.weight"), $W("$n.bias"), padding: intdiv($this->va->shape("$n.weight")[2], 2));
+        $resnet = function (Expression $v, string $n) use ($W, $conv, $groups) {
+            $h = $conv(silu(group_norm($v, $groups, $W("$n.norm1.weight"), $W("$n.norm1.bias"), 1e-6)), "$n.conv1");
+            $h = $conv(silu(group_norm($h, $groups, $W("$n.norm2.weight"), $W("$n.norm2.bias"), 1e-6)), "$n.conv2");
+            return ($this->va->has("$n.conv_shortcut.weight") ? $conv($v, "$n.conv_shortcut") : $v) + $h;
+        };
+        $attn = function (Expression $v, string $n) use ($W, $groups) {   /* one head over every position (the old names query/key/value/proj_attn, or to_q/to_k/to_v/to_out.0) */
+            [$b, $c, $hh, $ww] = $v->shape->toArray();
+            $old = $this->va->has("$n.query.weight");
+            $nm = fn(string $new, string $o) => $old ? "$n.$o" : "$n.$new";
+            $h = group_norm($v, $groups, $W("$n.group_norm.weight"), $W("$n.group_norm.bias"), 1e-6);
+            $h = reshape(permute_dims(reshape($h, [$b, $c, $hh * $ww]), [0, 2, 1]), [$b, 1, $hh * $ww, $c]);
+            $lin = fn(Expression $y, string $k) => matmul($y, permute_dims(reshape($W("$k.weight"), [$c, $c]), [1, 0])) + $W("$k.bias");
+            $a = attention($lin($h, $nm('to_q', 'query')), $lin($h, $nm('to_k', 'key')), $lin($h, $nm('to_v', 'value')));
+            $o = $lin(reshape($a, [$b, $hh * $ww, $c]), $nm('to_out.0', 'proj_attn'));
+            return reshape(permute_dims($o, [0, 2, 1]), [$b, $c, $hh, $ww]) + $v;
+        };
+        $h = $conv(conv2d($z, $W('post_quant_conv.weight'), $W('post_quant_conv.bias')), 'decoder.conv_in');
+        $h = $resnet($h, 'decoder.mid_block.resnets.0');
+        $h = $attn($h, 'decoder.mid_block.attentions.0');
+        $h = $resnet($h, 'decoder.mid_block.resnets.1');
+        for ($i = 0; $this->va->has("decoder.up_blocks.$i.resnets.0.conv1.weight"); $i++) {
+            for ($j = 0; $this->va->has("decoder.up_blocks.$i.resnets.$j.conv1.weight"); $j++) $h = $resnet($h, "decoder.up_blocks.$i.resnets.$j");
+            if ($this->va->has("decoder.up_blocks.$i.upsamplers.0.conv.weight")) $h = $conv(upsample_nearest2d($h, 2), "decoder.up_blocks.$i.upsamplers.0.conv");
+        }
+        return $conv(silu(group_norm($h, $groups, $W('decoder.conv_norm_out.weight'), $W('decoder.conv_norm_out.bias'), 1e-6)), 'decoder.conv_out');
+    }
+}

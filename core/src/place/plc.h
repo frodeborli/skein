@@ -135,6 +135,8 @@ typedef struct {
 	uint64_t usable, workspace;
 	double time;
 	bool host_take;
+	uint64_t live, exec, largest, named, decomp;   /* of acts: the most values alive at once, the most alive while an operation runs (its result included), the largest value, the largest of a weight's or a training state's size, what its decompositions need (0: not known) */
+	uint32_t nops;
 } pl_stage;
 
 /* a value the plan keeps on a device other than the one doing most of the work (where it lives is chosen apart from where the rest is

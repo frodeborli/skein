@@ -44,6 +44,8 @@ function nop_cases(): array
             $c["rope $n rd=$rd il=" . (int)$il] = [['x' => nop_rand([1, 4, 5, 64], 1, $dt), 'p' => Buffer::fromString(pack('q*', 0, 7, 513, 1000, 4096))->view(DType::Int64, [5]),
                 'f' => Buffer::fromString(pack('g*', ...array_map(fn($k) => 1.0 + $k / 7, range(0, ($rd ?: 64) / 2 - 1))))->view(DType::Float32, [($rd ?: 64) / 2])],
                 fn($i) => [Skein\rope($i['x'], $i['p'], 500000.0, $rd, $il), Skein\rope($i['x'], $i['p'], 10000.0, $rd, $il, ['freq_factors' => $i['f'], 'attn_factor' => 1.19])], $dt === $f16 ? 8e-3 : ROPE_TOL];
+        /* one head of 512 features (an SD VAE's attention): a head dimension ggml-cuda's flash attention lists, but not with Float32 keys (round 53) */
+        $c["attention $n D=512"] = [['q' => nop_rand([1, 1, 6, 512], 1, $dt), 'k' => nop_rand([1, 1, 9, 512], 1, $dt), 'v' => nop_rand([1, 1, 9, 512], 1, $dt)], fn($i) => [Skein\attention($i['q'], $i['k'], $i['v'])], $dt === $f16 ? 8e-3 : 1e-3];
         $c["attention $n"] = [['q' => nop_rand([1, 4, 3, 16], 1, $dt), 'k' => nop_rand([1, 2, 5, 16], 1, $dt), 'v' => nop_rand([1, 2, 5, 8], 1, $dt)],
             fn($i) => [Skein\attention($i['q'], $i['k'], $i['v']), Skein\attention($i['q'], $i['k'], $i['v'], Skein\less(Skein\reshape(Skein\arange(0, 3), [3, 1]) + 2, Skein\reshape(Skein\arange(0, 5), [1, 5])))], $dt === $f16 ? 8e-3 : 1e-3];
         $c["attention $n causal"] = [['q' => nop_rand([1, 4, 3, 16], 1, $dt), 'k' => nop_rand([1, 2, 5, 16], 1, $dt), 'v' => nop_rand([1, 2, 5, 8], 1, $dt)],

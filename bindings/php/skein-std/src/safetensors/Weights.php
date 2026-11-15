@@ -126,7 +126,7 @@ class Weights
         return $c;
     }
 
-    /** the tensor: read-only, mapped, contiguous. The same object for every call. */
+    /** the tensor: read-only, mapped, contiguous (a copy in memory when the file places it at an offset not aligned to its element size). The same object for every call. */
     public function get(string $name): Tensor
     {
         if (isset($this->cache[$name])) {
@@ -138,7 +138,10 @@ class Weights
         }
         $dt = $e['dtype'] ?? throw new \RuntimeException("{$this->path}: tensor '$name' has the dtype {$e['dtypeName']}, which Buffers does not have");
         $buf = $e['length'] > 0 ? Buffer::fromFile($e['file'], $e['offset'], $e['length']) : Buffer::fromString("\0");
-        return $this->cache[$name] = $buf->view($dt, $e['shape']);
+        $t = $buf->view($dt, $e['shape']);
+        $size = $dt->byteSize();
+        if ($size !== null && $size > 1 && $e['offset'] % $size !== 0) $t = $t->convert($dt);   /* (a file that places it off its element size's alignment: an aligned copy) */
+        return $this->cache[$name] = $t;
     }
 
     /** @var array<string, Tensor|Expression> */

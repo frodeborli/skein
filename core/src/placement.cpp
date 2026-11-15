@@ -554,15 +554,18 @@ bool allow_step(void *ctx, uint32_t step, uint32_t d)
 			outs.clear();
 			std::vector<bool> in(pp->nsteps, false);
 			in[step] = true;
+			bool decomposed = false;   /* (read by a named operation: claimed, or decomposed for the stage, which computes the value with it) */
 			for (uint32_t j = step + 1; j < pp->nsteps; j++) {   /* its readers, and theirs where those are such values too */
 				const sk_step &r = pp->steps[j];
 				bool reads = false;
 				for (uint32_t o = 0; o < r.noperands && !reads; o++) reads = in[r.operands[o]] && recomputed(pp, (uint32_t)r.operands[o]);
 				if (!reads || r.kind != SK_STEP_OP) continue;
+				if (r.decomposable) { decomposed = true; continue; }
 				in[j] = true;
 				steps.push_back((int32_t)j);
 				if (!recomputed(pp, j)) outs.push_back((int32_t)j);
 			}
+			if (outs.empty() && decomposed && steps.size() == 1) { a->pl->allow_cache[key] = true; return true; }   /* (only named operations read it) */
 			if (outs.empty()) outs.push_back((int32_t)step);
 		}
 		if (step < u.size() && u[step] >= 0) {   /* a group that stays together: the whole of it, its results those read outside it */
@@ -1695,9 +1698,9 @@ sk_status p_run_async(void *, void *plan, const DLManagedTensorVersioned *const 
  * plan (NULL: not compiled yet) and the placement's estimate of what it holds there; stages the host takes over are left out */
 /* projects (step 8): what a placement of the program would take per run with `caps` ({"<physical device>": bytes}) in place of a project's,
  * planned only (no stage compiled): seconds by the placement's own estimate (its transfers included); per physical device its link, B/s, and
- * the bytes the plan puts there */
+ * the bytes the plan puts there (the workspace, of which: the backend's own memory there, once per device) */
 sk_status placement_estimate(const Prog &prog, const std::vector<sk_scalar> &scalars, const std::vector<std::string> &opts, const std::string &caps, double *seconds,
-	std::map<std::string, double> *links, std::map<std::string, uint64_t> *bytes)
+	std::map<std::string, double> *links, std::map<std::string, uint64_t> *bytes, std::map<std::string, uint64_t> *workspace)
 {
 	std::vector<std::string> o;
 	for (const std::string &x : opts) if (x.compare(0, 13, "project_caps=") != 0) o.push_back(x);
@@ -1724,8 +1727,16 @@ sk_status placement_estimate(const Prog &prog, const std::vector<sk_scalar> &sca
 	std::lock_guard<std::recursive_mutex> g(pl->mu);
 	if ((st = plan_placement(pl.get(), nullptr, scalars.empty() ? nullptr : scalars.data(), out, ac, in, cp, pl->mode == PL_PLACE_REPLICATE ? PL_PLACE_SINGLE : pl->mode, dmax, dtyp)) != SK_OK) return st;
 	*seconds = out.time_s;
-	if (bytes) {   /* what the plan puts on each physical device: its stages' weights, state, activations and workspace, and the values kept there */
-		for (uint32_t i = 0; i < out.n; i++) if (out.st[i].dev && !out.st[i].host_take) (*bytes)[out.st[i].dev->phys] += out.st[i].weights + out.st[i].state + out.st[i].acts + out.st[i].workspace;
+	if (bytes) {   /* what the plan puts on each physical device: its stages' weights, state and activations, the values kept there, and the
+		            * workspace once per device (the backend's own memory there, not one per stage: round 53) */
+		std::map<std::string, uint64_t> ws;
+		for (uint32_t i = 0; i < out.n; i++) if (out.st[i].dev && !out.st[i].host_take) {
+			(*bytes)[out.st[i].dev->phys] += out.st[i].weights + out.st[i].state + out.st[i].acts;
+			uint64_t &w = ws[out.st[i].dev->phys];
+			if (out.st[i].workspace > w) w = out.st[i].workspace;
+		}
+		for (auto &w : ws) (*bytes)[w.first] += w.second;
+		if (workspace) *workspace = ws;
 		for (uint32_t i = 0; i < out.nres; i++) if (out.res[i].dev) (*bytes)[out.res[i].dev->phys] += out.res[i].bytes;
 	}
 	if (links) for (auto &t : pl->targets) { pl_prof pf; pl_profile_for(t.get(), pl->profile_doc, &pf, nullptr, nullptr); (*links)[t->phys] = pf.link; }
@@ -1828,9 +1839,9 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 		std::vector<uint32_t> cnt(SKOP_COUNT, 0);
 		bool first = true;
 		const pl_target *t = out.st[i].host_take ? pl->host.get() : out.st[i].dev;
-		smart_str_append_printf(&s, "%s{\"backend\":\"%s\",\"device\":\"%s\",\"target\":\"%s\",\"first_step\":%u,\"operations\":%u,\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"activations\":%" PRIu64 ",\"passed_on\":%" PRIu64 ",\"workspace\":%" PRIu64 ",\"available\":%" PRIu64 ",\"seconds\":%.17g,\"host_in_place\":%s",
+		smart_str_append_printf(&s, "%s{\"backend\":\"%s\",\"device\":\"%s\",\"target\":\"%s\",\"first_step\":%u,\"operations\":%u,\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"activations\":%" PRIu64 ",\"passed_on\":%" PRIu64 ",\"workspace\":%" PRIu64 ",\"available\":%" PRIu64 ",\"seconds\":%.17g,\"host_in_place\":%s,\"acts_live\":%" PRIu64 ",\"acts_exec\":%" PRIu64 ",\"acts_largest\":%" PRIu64 ",\"acts_largest_param_sized\":%" PRIu64 ",\"acts_decomp\":%" PRIu64 ",\"operations_counted\":%u",
 			i ? "," : "", t->backend, t->simulated ? t->name : t->device, t->name, out.st[i].first, out.st[i].nsteps, out.st[i].weights, out.st[i].state, out.st[i].acts, out.st[i].cross_out, out.st[i].workspace,
-			out.st[i].usable == UINT64_MAX ? (uint64_t)0 : out.st[i].usable, out.st[i].time, out.st[i].host_take ? "true" : "false");
+			out.st[i].usable == UINT64_MAX ? (uint64_t)0 : out.st[i].usable, out.st[i].time, out.st[i].host_take ? "true" : "false", out.st[i].live, out.st[i].exec, out.st[i].largest, out.st[i].named, out.st[i].decomp, out.st[i].nops);
 		/* (the compile time of the stage as the graph runs it: when the plan it runs is this one, after its first run) */
 		if (i < pl->stages.size() && pl->stages.size() == out.n && pl->stages[i]->compile_ms >= 0) smart_str_append_printf(&s, ",\"compile_ms\":%.17g", pl->stages[i]->compile_ms);
 		smart_str_appends(&s, ",\"op_counts\":{");

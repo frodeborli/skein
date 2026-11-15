@@ -561,6 +561,29 @@ What happens:
 Ordered; each step depends on the ones before it unless noted. No step changes behaviour for code that does not use a project, except
 step 3, which is the point.
 
+Status after round 53: step 11 with a real model. `Skein\models\StableDiffusion` loads nota-ai/bk-sdm-tiny (an SD 1.x distillation,
+CreativeML OpenRAIL-M; text encoder 492 MB, UNet 1.29 GB, VAE 335 MB as Float32 safetensors) as three graphs and generates on the 3090:
+tokens as diffusers', and with diffusers' starting latents, DDIM 25 steps and guidance 7.5, an image of mean difference 0.016 of diffusers'
+(on the CPU each part alone: 1e-5). As a Project with the old-card scenario simulated (an 8 GB budget on the 3090, and the CPU):
+
+```
+ggml-cuda:0: budget 8.00 GB of 23.55 GB; held now 6.48 GB (weights 1.85 GB, state 4 MB, working memory 4.63 GB), free 1.52 GB
+  'unet' (interactive, 25 runs per round (given)): all of it (2.61 GB) on ggml-cuda:0
+  'text' (normal, 1 run per round (given)): all of it (481 MB) on ggml-cuda:0
+  'vae' (normal, 1 run per round (given)): it does not fit next to the models before it on ggml-cuda:0. On ggml-cpu:0: about 52.1 s more
+   per round (1 run at 52.7 s instead of 587 ms). Swapping: about 1.4 s per round (1 swap of 1.85 GB ...). Chose swapping
+```
+
+The memory estimates are tight now (runs/r53/memory.sh, in the gates): the placement's activations are the most alive while one operation
+runs, plus the largest value, five times the largest value of a weight's size and 24 bytes per operation; on every model family, the UNet
+pipeline and the language models, on the card and the CPU, what ggml holds is 0.52 to 0.99 of the estimate (before: 0.17 to 0.99; the
+pipeline's UNet 145 MB held against 361 MB estimated, now 220 MB). The old margin was three times the largest value, which in a convolution
+graph is the im2col buffer the execution peak already counts. One configuration outside the gate's rows is short: a training step of
+SmolLM2-135M at 4096 tokens with activation checkpointing is estimated at 6.73 GB against 7.52 GB held (it was 8.24 GB); the placement
+measures the difference when it compiles (829 MB, `beyond_estimate`) and plans with it from then on, as it did before for any shortfall. The workspace (the backend's own memory, 544 MB by default on CUDA; measured:
+the CUDA context about 260 MB, and 50 MB more once graphs run) is paid once per device in a project: every model paid it before (the
+text encoder above was 1.00 GB, now 481 MB).
+
 Status after round 52: step 10 (section 7) and step 11's groundwork; the order of turns in tests made deterministic (section 2's round 52
 note). The folder: `Project::open($dir)` / `save(?$dir, copyModels: false)` (C: `sk_project_open` / `sk_project_save`). `project.json` holds
 the devices (target, physical id, kind: cpu, gpu or unified, memory; budget in bytes or a fraction, reserve, role), lease timeout, hold
