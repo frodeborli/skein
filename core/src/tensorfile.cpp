@@ -14,6 +14,7 @@
 #include "zip.h"
 #include "place/json.h"
 #include <algorithm>
+#include <cerrno>
 #include <cinttypes>
 #include <cmath>
 #include <dirent.h>
@@ -68,6 +69,33 @@ bool read_file(const std::string &path, std::string &out)
 
 
 static int64_t elems(const std::vector<int64_t> &shape) { int64_t n = 1; for (int64_t d : shape) n *= d; return n; }
+
+/* a file's shape as untrusted input: at most SK_MAX_NDIM dimensions, none negative, and an element count and size (in bytes, of dtype dt when it is
+ * known) that fit in 63 bits; "" when it holds, else what is wrong */
+static std::string shape_problem(const std::vector<int64_t> &shape, int dt)
+{
+	if (shape.size() > SK_MAX_NDIM) return "a shape of " + std::to_string(shape.size()) + " dimensions (at most " + std::to_string(SK_MAX_NDIM) + ")";
+	int64_t n = 1;
+	for (int64_t d : shape) {
+		if (d < 0) return "a negative dimension";
+		if (__builtin_mul_overflow(n, d, &n)) return "a shape whose element count overflows";
+	}
+	if (dt >= 0) {
+		const DTypeDesc &dd = dtypes[dt];
+		int64_t b;
+		if (dd.block ? __builtin_mul_overflow(n / dd.block, (int64_t)dd.block_bytes, &b) : dd.size ? __builtin_mul_overflow(n, (int64_t)dd.size, &b) : __builtin_mul_overflow(n, (int64_t)dd.bits, &b))
+			return "a shape whose size in bytes overflows";
+	}
+	return "";
+}
+
+/* a JSON number that is a whole number in [0, 2^53] (offsets, dimensions) */
+static bool json_count(const skj *x, int64_t &v)
+{
+	if (!x || x->kind != SKJ_NUM || !(x->num >= 0) || x->num > 9007199254740992.0 || x->num != (double)(int64_t)x->num) return false;
+	v = (int64_t)x->num;
+	return true;
+}
 
 /* ---- dtype names ---- */
 
@@ -144,13 +172,16 @@ static bool npy_header(const uint8_t *p, size_t len, Rec &r, uint64_t &data_off,
 		while (q < qe && (*q == ' ' || *q == ',')) q++;
 		if (q >= qe) break;
 		char *end;
+		errno = 0;
 		long long v = strtoll(q, &end, 10);
-		if (end == q || v < 0) { err = "a malformed .npy shape"; return false; }
+		if (end == q || v < 0 || errno == ERANGE) { err = "a malformed .npy shape"; return false; }
 		r.shape.push_back(v);
 		q = end;
 		while (q < qe && (*q == 'L')) q++;
 	}
 	if (r.shape.size() > SK_MAX_NDIM) { err = "an .npy array of more dimensions than libskein has"; return false; }
+	std::string sp = shape_problem(r.shape, r.dtype);
+	if (!sp.empty()) { err = "an .npy array of " + sp; return false; }
 	return true;
 }
 
@@ -189,7 +220,11 @@ static bool add_safetensors(Source &s, const std::string &file, std::string &err
 	if (!ok || !j.parse(h.c_str()) || j.v->kind != SKJ_OBJ) { err = "'" + file + "' has a malformed safetensors header"; return false; }
 	for (skj *e = j.v->child; e; e = e->next) {
 		if (!strcmp(e->key, "__metadata__")) {
-			for (skj *m = e->child; m; m = m->next) if (m->kind == SKJ_STR) s.metadata[file][m->key] = m->str;
+			if (e->kind != SKJ_OBJ) { err = "'" + file + "': __metadata__ is not an object"; return false; }
+			for (skj *m = e->child; m; m = m->next) {
+				if (m->kind != SKJ_STR) { err = "'" + file + "': __metadata__ '" + m->key + "' is not a string (safetensors' metadata maps strings to strings)"; return false; }
+				s.metadata[file][m->key] = m->str;
+			}
 			continue;
 		}
 		skj *dt = skj_get(e, "dtype"), *sh = skj_get(e, "shape"), *off = skj_get(e, "data_offsets");
@@ -198,11 +233,19 @@ static bool add_safetensors(Source &s, const std::string &file, std::string &err
 		r.name = e->key;
 		r.fdtype = dt->str;
 		r.dtype = st_dtype(dt->str);
-		for (skj *d = sh->child; d; d = d->next) r.shape.push_back((int64_t)d->num);
+		for (skj *d = sh->child; d; d = d->next) {
+			int64_t v;
+			if (!json_count(d, v)) { err = "'" + file + "': the shape of '" + r.name + "' is not a list of dimensions (whole numbers, not negative)"; return false; }
+			r.shape.push_back(v);
+		}
+		int64_t b0, b1;
+		if (!json_count(off->child, b0) || !json_count(off->child->next, b1) || b1 < b0) { err = "'" + file + "': the data_offsets of '" + r.name + "' are not [begin, end] with begin <= end"; return false; }
 		r.file = file;
-		r.off = 8 + hl + (uint64_t)off->child->num;
-		r.len = (uint64_t)off->child->next->num - (uint64_t)off->child->num;
-		if (r.off + r.len > fsize) { err = "'" + file + "': the data of '" + r.name + "' lies outside the file"; return false; }
+		r.off = 8 + hl + (uint64_t)b0;
+		r.len = (uint64_t)(b1 - b0);
+		if ((uint64_t)b1 > fsize - 8 - hl) { err = "'" + file + "': the data of '" + r.name + "' lies outside the file"; return false; }
+		std::string sp = shape_problem(r.shape, r.dtype);
+		if (!sp.empty()) { err = "'" + file + "': '" + r.name + "' has " + sp; return false; }
 		if (s.by_name.count(r.name)) { err = "the tensor '" + r.name + "' is in two files"; return false; }
 		s.by_name[r.name] = s.recs.size();
 		s.recs.push_back(r);
@@ -225,6 +268,19 @@ static bool add_safetensors(Source &s, const std::string &file, std::string &err
 		}
 	}
 	if (s.metadata[file].empty()) s.metadata.erase(file);
+	/* each tensor's bytes as its dtype and shape say, and no two tensors over the same bytes */
+	std::vector<std::pair<uint64_t, uint64_t>> spans;
+	for (Rec &r : s.recs) {
+		if (r.file != file) continue;
+		std::string sp = shape_problem(r.shape, r.dtype);
+		if (!sp.empty()) { err = "'" + file + "': '" + r.name + "' has " + sp; return false; }
+		if (r.dtype >= 0 && bytes_of(r.dtype, elems(r.shape)) != r.len) {
+			err = "'" + file + "': '" + r.name + "' is " + std::to_string(r.len) + " bytes, but " + std::to_string(bytes_of(r.dtype, elems(r.shape))) + " as its dtype and shape say"; return false;
+		}
+		if (r.len) spans.push_back({ r.off, r.off + r.len });
+	}
+	std::sort(spans.begin(), spans.end());
+	for (size_t k = 1; k < spans.size(); k++) if (spans[k].first < spans[k - 1].second) { err = "'" + file + "': two tensors' data overlap"; return false; }
 	return true;
 }
 
@@ -341,8 +397,19 @@ bool add_index(Source &s, const std::string &idx, std::string &err)
 	if (!wm || wm->kind != SKJ_OBJ) { err = "'" + idx + "' has no weight_map"; return false; }
 	std::vector<std::string> files;
 	std::set<std::string> seen;
-	for (skj *e = wm->child; e; e = e->next) if (e->kind == SKJ_STR && seen.insert(e->str).second) files.push_back(e->str);
+	for (skj *e = wm->child; e; e = e->next) {
+		if (e->kind != SKJ_STR) { err = "'" + idx + "': the weight_map entry '" + e->key + "' is not a file name"; return false; }
+		std::string f = e->str;
+		if (f.empty() || f[0] == '/' || f == ".." || !f.compare(0, 3, "../") || f.find("/../") != std::string::npos || (f.size() >= 3 && !f.compare(f.size() - 3, 3, "/.."))) {
+			err = "'" + idx + "': the weight_map names '" + f + "', which is not a file beside it"; return false;
+		}
+		if (seen.insert(f).second) files.push_back(f);
+	}
 	for (const std::string &f : files) if (!add_safetensors(s, dir_of(idx) + "/" + f, err)) return false;
+	for (skj *e = wm->child; e; e = e->next) {   /* each tensor it names is in the file it names */
+		auto it = s.by_name.find(e->key);
+		if (it == s.by_name.end() || s.recs[it->second].file != dir_of(idx) + "/" + e->str) { err = "'" + idx + "': the weight_map puts '" + e->key + "' in '" + e->str + "', which does not have it"; return false; }
+	}
 	return true;
 }
 
@@ -926,17 +993,41 @@ Ref emit(Ld &ld, const Source &src, const Logical &l, bool convert, std::string 
 static std::mutex cache_mu;
 static std::vector<std::pair<std::string, std::shared_ptr<Source>>> cache;
 
+/* what a file is now: its size, inode, times, and a hash of its first and last 64 KiB (a file rewritten in place within the clock's tick, with the same
+ * size, has other bytes: its header is read again); a directory: that of each of its files */
 static std::string cache_key(const std::string &path)
 {
 	struct stat st;
-	char buf[128];
+	char buf[160];
 	if (stat(path.c_str(), &st) != 0) return "";
+	if (S_ISDIR(st.st_mode)) {
+		std::vector<std::string> names;
+		if (DIR *d = opendir(path.c_str())) {
+			while (struct dirent *e = readdir(d)) if (ends_with(e->d_name, ".safetensors") || ends_with(e->d_name, ".json")) names.push_back(e->d_name);
+			closedir(d);
+		}
+		std::sort(names.begin(), names.end());
+		std::string k = path + "/";
+		for (const std::string &n : names) k += "|" + cache_key(path + "/" + n);
+		return k;
+	}
 #ifdef __APPLE__
 	const struct timespec &mt = st.st_mtimespec;   /* (macOS names it so; POSIX: st_mtim) */
 #else
 	const struct timespec &mt = st.st_mtim;
 #endif
-	snprintf(buf, sizeof buf, "|%lld|%lld|%lld", (long long)st.st_size, (long long)mt.tv_sec, (long long)mt.tv_nsec);
+	size_t h = 0;
+	if (FILE *f = fopen(path.c_str(), "rb")) {
+		std::string b(65536, '\0');
+		size_t n = fread(&b[0], 1, b.size(), f);
+		h = std::hash<std::string>()(b.substr(0, n));
+		if ((uint64_t)st.st_size > b.size() && fseeko(f, st.st_size > (off_t)b.size() * 2 ? st.st_size - (off_t)b.size() : (off_t)b.size(), SEEK_SET) == 0) {
+			n = fread(&b[0], 1, b.size(), f);
+			h ^= std::hash<std::string>()(b.substr(0, n)) * 31;
+		}
+		fclose(f);
+	}
+	snprintf(buf, sizeof buf, "|%lld|%llu|%lld|%lld|%zx", (long long)st.st_size, (unsigned long long)st.st_ino, (long long)mt.tv_sec, (long long)mt.tv_nsec, h);
 	return path + buf;
 }
 
@@ -1234,7 +1325,14 @@ SK_API sk_status sk_load(sk_context *ctx, const char *path, const char *const *o
 	auto o = tf::options(options, noptions);
 	struct stat st;
 	std::string cfg;
-	if (stat(path, &st) == 0 && S_ISDIR(st.st_mode) && o["graph"] != "false" && tf::config_has_graph(path, cfg)) return tf::model_load(ctx, path, cfg, out);
+	if (stat(path, &st) == 0 && S_ISDIR(st.st_mode) && o["graph"] != "false") {
+		if (tf::config_has_graph(path, cfg)) return tf::model_load(ctx, path, cfg, out);
+		tf::Json j;   /* (a config.json that is not JSON, or a "skein" section that is not one save() wrote: an error, not the weights alone) */
+		std::string cp = std::string(path) + "/config.json";
+		if (cfg.empty() && stat(cp.c_str(), &st) == 0) return fail(SK_E_VALUE, "load(): '%s' is empty; 'graph' => false loads the weights only", cp.c_str());
+		if (!cfg.empty() && (!j.parse(cfg.c_str()) || j.v->kind != SKJ_OBJ)) return fail(SK_E_VALUE, "load(): '%s' is not a JSON object; 'graph' => false loads the weights only", cp.c_str());
+		if (!cfg.empty() && skj_get(j.v, "skein")) return fail(SK_E_VALUE, "load(): '%s/config.json' has a section \"skein\" that is not a saved model's (no graph in it); 'graph' => false loads the weights only", path);
+	}
 	std::string err;
 	auto src = tf::source(path, err);
 	if (!src) return fail(SK_E_IO, "load(): %s", err.c_str());

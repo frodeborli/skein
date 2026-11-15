@@ -21,7 +21,7 @@ function mean(Tensor|Expression $x, int|array|null $axis = null, bool $keepdims 
 /** the absolute value (of a float or signed integer tensor) */
 function abs(Tensor|Expression $x): Expression
 {
-    return maximum($x, neg($x));
+    return $x->dtype === DType::Bool || str_starts_with($x->dtype->name, 'UInt') ? $x + 0 : maximum($x, neg($x));   // (unsigned: -x wraps around, and max(x, -x) was not |x|)
 }
 
 function minimum(Tensor|Expression|int|float $a, Tensor|Expression|int|float $b): Expression
@@ -79,8 +79,10 @@ function argmax(Tensor|Expression $x, int $axis = -1): Expression
     $shape = array_fill(0, $nd, 1);
     $shape[$ax] = $n;
     $idx = reshape(arange(0, $n, 1, DType::Int32), $shape);   // Int32: a 64-bit integer max is not available everywhere, and no vocabulary has 2^31 entries
-    $hit = equal($x, max($x, $ax, true));
-    return cast(min(where($hit, $idx, $n), $ax), DType::Int64);
+    $first = fn($v) => cast(min(where(equal($v, max($v, $ax, true)), $idx, $n), $ax), DType::Int64);   // (the first index of the largest)
+    $r = $first($x);
+    // a NaN along the axis: the first NaN (NumPy's, torch's): max() is NaN there and nothing equals it, so $r is n
+    return $x->dtype->isFloatingPoint() ? where(equal($r, $n), $first(cast(isnan($x), DType::Float32)), $r) : $r;
 }
 
 /** repeats every slice along $axis $times times in a row (numpy.repeat / torch.repeat_interleave): [a, b] with times 2 -> [a, a, b, b] */
@@ -402,7 +404,7 @@ function all(Tensor|Expression $x, int|array|null $axis = null, bool $keepdims =
 /** rounding of floats (integers are returned as they are); the gradient is zero, as in PyTorch */
 function floor(Tensor|Expression $x): Expression
 {
-    return $x->dtype->isFloatingPoint() ? floor_divide($x, 1) : $x + 0;
+    return $x->dtype->isFloatingPoint() ? where(isfinite($x), floor_divide($x, 1), $x) : $x + 0;   // (infinities and NaN as they are)
 }
 
 function ceil(Tensor|Expression $x): Expression
@@ -448,8 +450,8 @@ function argmin(Tensor|Expression $x, int $axis = -1): Expression
     $nd = $x->ndim;
     $ax = $axis < 0 ? $axis + $nd : $axis;
     $n = $x->shape[$ax];
-    $hit = equal($x, min($x, $ax, true));
-    return cast(min(where($hit, iota($nd, $ax, $n, DType::Int32), $n), $ax), DType::Int64);
+    $r = cast(min(where(equal($x, min($x, $ax, true)), iota($nd, $ax, $n, DType::Int32), $n), $ax), DType::Int64);
+    return $x->dtype->isFloatingPoint() ? where(equal($r, $n), argmax(cast(isnan($x), DType::Float32), $ax), $r) : $r;   // (a NaN: the first NaN)
 }
 
 /** the variance along $axis: the mean squared deviation, divided by n - $correction (NumPy's ddof: 0, the default of NumPy and JAX; torch.var's default is 1) */
@@ -537,6 +539,8 @@ function take_along_axis(Tensor|Expression $x, Tensor|Expression $indices, int $
     $is[$ax] = $indices->shape[$ax];
     $i = broadcast_to(cast($indices, DType::Int64), $is);
     $i = where(less($i, 0), $i + $xs[$ax], $i);
+    /* an index out of range made one that take() refuses (else it would pick an element of another row: a silent wrong answer) */
+    $i = where(logical_or(less($i, 0), greater_equal($i, $xs[$ax])), -2 * \max(1, (int)array_product($xs)), $i);
     $lin = null;
     $stride = 1;
     for ($a = $nd - 1; $a >= 0; $a--) {

@@ -1369,9 +1369,21 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 		j->outs.assign(nc, nullptr);
 		if (!into.empty()) {
 			j->into = into;
+			for (size_t i = 0; i < into.size(); i++) if (into[i] && (into[i]->flags & DLPACK_FLAG_BITMASK_READ_ONLY)) {
+				std::string nm = i < j->rp.names.size() && j->rp.names[i] ? j->rp.names[i] : "result";
+				j->rp = RunPrep(); job_free(j);
+				return fail(SK_E_STATE, "output '%s' cannot be written: the buffer of the tensor is read-only", nm.c_str());   /* (as copy_any()'s: before any backend writes it) */
+			}
 			for (size_t i = 0; i < j->rp.b->amap.size(); i++) {
 				const Alias &al = j->rp.b->amap[i];
-				if (al.kind == ALIAS_COMPUTED && !j->dst[al.idx]) j->dst[al.idx] = j->into[i];
+				if (al.kind != ALIAS_COMPUTED || j->dst[al.idx]) continue;
+				/* a backend writes a destination it is given as it is: only one of the result's dtype and shape (else the result is copied, and the copy
+				 * says how they differ) */
+				const sk_step &os = j->rp.c->prog->p.steps[j->rp.c->prog->p.outputs[al.idx]];
+				Type dt;
+				bool same = j->into[i] && type_of_tensor(j->into[i], &dt) && dt.dtype == os.dtype && dt.ndim == os.ndim;
+				for (int a = 0; same && a < dt.ndim; a++) same = dt.dims[a] == os.dims[a];
+				if (same) j->dst[al.idx] = j->into[i];
 			}
 		}
 	}

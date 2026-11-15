@@ -1,5 +1,5 @@
 --TEST--
-ggml: take() of indices out of range, given as an input in host memory, fails with an exception naming the index and the axis on every ggml device (round 54: ggml's get_rows read out of range, or aborted the process); an abort in ggml (an index computed in the graph, ggml-cpu) ends the process at once with ggml's message instead of hanging in a backtrace
+ggml: take() of indices out of range, given as an input in host memory, fails with an exception naming the index and the axis on every ggml device (round 54: ggml's get_rows read out of range, or aborted the process); indices computed in the graph out of range: an exception after the run (round 56; ggml-cpu aborted)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
@@ -23,22 +23,16 @@ foreach ([Skein\take($t, $ids), Skein\take($table, $ids)] as $k => $y) {   /* th
     }
 }
 echo $bad ? implode("\n", $bad) . "\n" : "out of range: an exception on every device; in range: the rows\n";
-// an abort: indices computed in the graph (not checked), out of range on ggml-cpu, in a child process with this one's extensions
-$so = [];
-foreach (is_readable('/proc/self/maps') ? file('/proc/self/maps') : [] as $l) if (preg_match('#\s(/\S+/(buffers|skein)\.so)$#', trim($l), $m)) $so[$m[2]] = $m[1];
-if (count($so) < 2 || !in_array('ggml-cpu:0', Skein\backends()['ggml'], true)) { echo "abort: ended at once with ggml's message\n"; return; }
-$code = 'use Buffers\{Buffer, DType}; use Skein\{Graph, Input};'
-    . '$ids = new Input("ids", DType::Int64, [3]); $t = Buffer::fromString(str_repeat("\0", 96))->view(DType::Float32, [12, 2]);'
-    . '(new Graph(["y" => Skein\take($t, Skein\add($ids, 100))]))->withBackend("ggml", ["device" => "ggml-cpu:0"])->compute(["ids" => Buffer::fromString(pack("q*", 1, 2, 3))->view(DType::Int64, [3])]);';
-$env = getenv(); unset($env['GGML_BACKTRACE'], $env['GGML_NO_BACKTRACE']);
-$t0 = microtime(true);
-$p = proc_open(['timeout', '120', PHP_BINARY, '-n', '-d', 'extension=' . $so['buffers'], '-d', 'extension=' . $so['skein'], '-r', $code], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $env);
-stream_get_contents($pipes[1]);
-$err = stream_get_contents($pipes[2]);
-$status = proc_close($p);
-$s = microtime(true) - $t0;
-echo $status !== 0 && $s < 30 && str_contains($err, 'ggml: ') && !str_contains($err, 'gdb') ? "abort: ended at once with ggml's message\n" : sprintf("abort: status %d after %.1f s: %s\n", $status, $s, $err);
+// indices computed in the graph (round 56: ggml-cpu aborted the process on them, the GPUs read out of range): clamped for the kernel and
+// counted, an exception after the run on every device
+foreach (Skein\backends()['ggml'] as $name) {
+    try {
+        (new Graph(['y' => Skein\take($table, Skein\add($ids, 100))]))->withBackend('ggml', ['device' => $name])->compute(['ids' => Buffer::fromString(pack('q*', 1, 2, 3))->view(DType::Int64, [3])]);
+        echo "$name computed: no error\n";
+    } catch (Throwable $e) { if (!preg_match('/computed in the graph is out of range for an axis of 12 \(3 of them\); this run\'s results are not valid/', $e->getMessage())) echo "$name computed: ", $e->getMessage(), "\n"; }
+}
+echo "computed: an exception after the run on every device\n";
 ?>
 --EXPECT--
 out of range: an exception on every device; in range: the rows
-abort: ended at once with ggml's message
+computed: an exception after the run on every device

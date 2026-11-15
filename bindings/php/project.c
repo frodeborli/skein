@@ -51,6 +51,7 @@ static bool parse_bytes(const char *what, zend_string *s, uint64_t *out)
 	}
 	if (*end == 'B' || *end == 'b') end++;
 	if (*end) goto bad;
+	if (!(v * m < 9.2e18)) goto bad;   /* (NaN, infinite, or more than 2^63 bytes: (uint64_t) of it is undefined) */
 	*out = (uint64_t)(v * m);
 	return true;
 bad:

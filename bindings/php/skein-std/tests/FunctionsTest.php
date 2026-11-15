@@ -303,3 +303,23 @@ t('round 47 API names (Frode, on round 46): losses (input:, target:), schedules 
         check(!function_exists($f), "$f is not public");
     foreach (['Skein\nn\internal\pool2d', 'Skein\internal\scan_shifted', 'Skein\models\internal\greedy_agrees'] as $f) check(function_exists($f), "$f");
 });
+
+t('round 56 misuse (tools/fuzz/misuse.php): take_along_axis() out of range, abs() of unsigned, floor() of infinities, argmax() and argmin() of NaN', function () {
+    $a = F([1, 2, 3, 4, 5, 6], [2, 3]);
+    // in range (the first version of the out-of-range check called Skein\max() for PHP's max(): every call failed)
+    close(flat(Skein\take_along_axis($a, I([2, 0, -1, 1], [2, 2]), 1)), [3, 1, 6, 5]);
+    // out of range: an index of another row was picked (a silent wrong answer); now an index take() refuses
+    foreach ([[3, 0, 0, 0], [0, -4, 0, 0]] as $ix) {
+        try { flat(Skein\take_along_axis($a, I($ix, [2, 2]), 1)); check(false, 'take_along_axis() out of range: no error for ' . json_encode($ix)); }
+        catch (RuntimeException $e) { if (str_starts_with($e->getMessage(), 'take_along_axis() out of range: no error')) throw $e; }
+        catch (Throwable) {}
+    }
+    // abs() of UInt8: max(x, -x) of a wrapped -x was not |x|
+    $u = Buffers\Buffer::fromString(pack('C*', 8, 200, 0))->view(DType::UInt8, [3]);
+    close(flat(abs($u)), [8, 200, 0]);
+    close(flat(Skein\floor(F([INF, -INF, -1.5, 2.5]))), [INF, -INF, -2, 2]);
+    $n = F([1, NAN, 3, NAN, -2], [5]);
+    close(flat(argmax($n)), [1]);   // the first NaN (NumPy's, torch's)
+    close(flat(Skein\argmin($n)), [1]);
+    close(flat(argmax(F([1, 3, 3, -2]))), [1]);
+});

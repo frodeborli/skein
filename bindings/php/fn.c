@@ -1317,6 +1317,13 @@ ZEND_FUNCTION(Skein_eager)
 	else if (Z_TYPE_P(zb) == IS_TRUE) backend = NULL;
 	else if (Z_TYPE_P(zb) == IS_STRING) backend = Z_STR_P(zb);
 	else { zend_argument_type_error(1, "must be a backend name, true or false"); RETURN_THROWS(); }
+	if (backend && strcmp(ZSTR_VAL(backend), "auto")) {   /* (a backend that is not there: an error now, not at every operation after it) */
+		const char *const *names;
+		size_t n;
+		bool found = false;
+		if (sk_backends(ps_ctx(), &names, &n) == SK_OK) for (size_t i = 0; i < n; i++) if (!strcmp(names[i], ZSTR_VAL(backend))) found = true;
+		if (!found) { zend_argument_value_error(1, "names no backend there is ('%s')", ZSTR_VAL(backend)); RETURN_THROWS(); }
+	}
 	if (PSG(eager_backend)) RETVAL_STR_COPY(PSG(eager_backend)); else RETVAL_FALSE;   /* (the previous mode) */
 	eager_clear();
 	PSG(eager_gen) += 2;   /* (values kept on expressions are of the generation before: computed again) */

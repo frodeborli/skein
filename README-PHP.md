@@ -498,10 +498,46 @@ first non-finite value: attention in layer.1.attention, after 51 operations
 The logits are all NaN; the finder says where it starts: the queries and keys of layer 1 are about 1e19, their products overflow the attention
 scores. `$g->withTaps(['layer.1.q', 'layer.1.attn_norm'])->compute(...)` then shows the values on the way there.
 
-**Indices out of range.** On ggml, `take()` of indices given as an input in host memory (token ids, say) throws when one is out of range,
-naming the index and the axis. Indices computed in the graph or already on a device are not read back to check: on ggml-cpu one out of range
-stops the process with ggml's message (a GGML_ASSERT), at once (the plugin turns off ggml's gdb backtrace, which could hang for minutes;
-`GGML_BACKTRACE=1` keeps it); on a GPU ggml does not check, and what it reads is undefined.
+**Indices out of range.** On ggml, `take()` of indices given as an input in host memory (token ids, say) throws before the run when one is out
+of range, naming the index and the axis. Indices computed in the graph (or already on a device) are checked without a round trip to the host
+per step: each use is clamped into range for ggml's kernel and the count of those that were not is a flag computed in the graph, read back with
+the outputs (4 bytes per use). A count above 0 throws a `ValueError` after the run ("take(): an index computed in the graph is out of range for
+an axis of 12 (3 of them); this run's results are not valid"), and the outputs are not returned. The same holds for the start of a dynamic
+`slice()` / `update_slice()`, the rows of `set_rows()` and the targets of `cross_entropy()` (`attention_kv()`'s slots and positions are
+checked before the run when they are in host memory). The
+reference backend throws at run time, and so does pjrt (its programs check their indices themselves). Two operations define what an index out
+of range does instead: `one_hot()` gives a row of zeros, and `cross_entropy()`'s decomposition (the reference, pjrt) a NaN loss for a target that
+is not a class; `set_rows()` with indices out of range is an error on ggml and writes nothing for them elsewhere.
+
+### Misuse and untrusted input
+
+No input should crash the process: a wrong call is a PHP exception (`ValueError`, `TypeError`, `Skein\...` errors), or a result the documentation
+gives. `tools/fuzz/misuse.sh <build> <out> [fast|full] [targets...]` checks it: seeded cases (`MISUSE_SEED`) of every operation with wrong dtypes,
+mismatched shapes, rank 0, ranks 7 and 9, empty and huge dimensions (beyond any device's memory), NaN and infinities, indices out of range given
+and computed, non-contiguous, offset and misaligned views and inputs on another device; of the PHP entry points (Graph, `compute()`,
+`computeInto()`, `withInputs()`, `withBackend()`, Input, grad(), the control operations, Project, Trainer); and corrupt and truncated files for
+every loader (npy, npz, safetensors and its shard index, gguf, onnx, saved and Hugging Face model directories). Each target (the reference, each
+ggml device, pjrt) runs in a child process under a memory cap with a time limit per case: a crash, abort, hang, sanitizer report (`ASAN=<build
+of tools/asan.sh>`) or a result that differs from the reference's is reported as a bug. The fast set (about 1,700 cases) is part of the suites,
+the full set (about 16,000) of the gates.
+
+What it settled:
+
+- **Loaders** treat files as untrusted: header lengths, offsets, shapes and dtypes are checked against the file's length and each other (no
+  overlap, sizes without integer overflow), a shard index names files inside its directory only, and a model directory needs a valid
+  `config.json`. A file rewritten in place is read again (the cache key includes the inode and a hash of its first and last 64 KiB).
+- **NaN** propagates through `max()` and `maximum()`; `argmax()` / `argmin()` give the first NaN (NumPy's, torch's); `topk()` and
+  `sort()` order NaN above +inf. `pow()`, `floor_divide()` and `remainder()` follow C and NumPy at infinities and NaN (`x // inf` is 0 or -1,
+  `x % inf` x or inf, `1 ** nan` 1).
+- **Integers narrower than Int32** wrap in their dtype on every backend (`-UInt8(8)` is 248). ggml holds Int64 as Int32: an Int64 input
+  beyond Int32 is refused, and integers computed beyond 2^24 are as exact as Float32.
+- **ggml on GPUs**: the order of equal values' indices in `sort()`, `argsort()` and `topk()` is the device's (the values are the same, and so
+  are the elements the indices pick).
+- **Sizes**: a value of more than 2^40 elements is refused on ggml and pjrt (more than any device holds; XLA fused some such broadcasts
+  into reductions, and crashed or hung on others), and the reference backend refuses a value larger than the machine's memory before it is
+  allocated (macOS would give it, lazily).
+- **computeInto()** refuses destinations of another shape or dtype and read-only ones; `withBackend('ggml', ['device' => ...])` and
+  `eager()` refuse names that are not there.
 
 ## Backends and placement
 

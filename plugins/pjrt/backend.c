@@ -994,6 +994,13 @@ static bool pj_supports(void *state, const sk_program *p, char *why, size_t whyl
 	(void)state;
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		const sk_step *s = &p->steps[i];
+		{	/* a value of more than 2^40 elements, more than any device holds (as the ggml plugin): XLA ran out of host memory compiling such a
+			 * broadcast, hung or aborted (an absl StatusOr of an overflowed shape), round 56 */
+			int64_t n = 1;
+			bool over = false;
+			for (int a = 0; a < s->ndim; a++) if (s->dims[a] > 0 && (__builtin_mul_overflow(n, s->dims[a], &n) || n > ((int64_t)1 << 40))) over = true;
+			if (over) { snprintf(why, whylen, "a value of more than 2^40 elements (more than any device holds)"); return false; }
+		}
 		if (s->kind == SK_STEP_OP && (s->op == SKOP_ATTENTION || s->op == SKOP_ATTENTION_GRAD)) { if (!fmha_ok(p, s, why, whylen)) return false; continue; }
 		if (s->kind == SK_STEP_OP && s->op == SKOP_SCAN) { if (!scan_ok(s, why, whylen)) return false; continue; }
 		if (s->kind == SK_STEP_OP && (s->op == SKOP_WHILE_LOOP || s->op == SKOP_COND)) { if (!ctl_ok(s, why, whylen)) return false; continue; }

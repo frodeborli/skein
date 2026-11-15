@@ -72,7 +72,7 @@ struct Dfs {
 Compiled::~Compiled()
 {
 	if (plan) be->b.free_plan(be->b.state, plan);
-	if (ref_plan) reference_backend.free_plan(nullptr, ref_plan);
+	for (auto &e : ref_plans) reference_backend.free_plan(nullptr, e.second);
 	for (sk_expr *e : held) release(e);
 }
 
@@ -1460,17 +1460,23 @@ static sk_status run_reference(RunPrep &rp, DLManagedTensorVersioned **outs)
 {
 	Compiled *c = rp.c.get();
 	Bound *rb = rp.b;
+	void *plan = nullptr;
 	{
 		std::lock_guard<std::mutex> g(c->ref_mu);
 		if (rb->has_named && !(rb = decomposed_chain(rp.ctx, rp.b))) return last_status();   /* owned by rp.b */
-		if (!c->ref_plan && reference_backend.compile(nullptr, &rb->prog->p, nullptr, 0, &c->ref_plan) != SK_OK) return last_status();
+		/* (the plan of this program: round 56 ran one bound's program with the plan of another's, freed with it) */
+		for (auto &e : c->ref_plans) if (e.first == rb->prog) plan = e.second;
+		if (!plan) {
+			if (reference_backend.compile(nullptr, &rb->prog->p, nullptr, 0, &plan) != SK_OK) return last_status();
+			c->ref_plans.push_back({ rb->prog, plan });
+		}
 	}
-	if (rb == rp.b) return reference_backend.run(nullptr, c->ref_plan, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), outs);
+	if (rb == rp.b) return reference_backend.run(nullptr, plan, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), outs);
 	std::vector<const DLManagedTensorVersioned *> ins(rb->names.size(), nullptr), params;
 	for (size_t i = 0; i < rb->names.size(); i++)
 		for (size_t k = 0; k < rp.b->names.size(); k++) if (rp.b->names[k] == rb->names[i]) ins[i] = rp.ins[k];
 	for (sk_expr *x : rb->params) params.push_back(x->tensor);
-	return reference_backend.run(nullptr, c->ref_plan, params.data(), ins.data(), rb->scalars.data(), outs);
+	return reference_backend.run(nullptr, plan, params.data(), ins.data(), rb->scalars.data(), outs);
 }
 
 sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorVersioned **outs, bool *wrote)

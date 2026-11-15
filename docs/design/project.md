@@ -561,6 +561,13 @@ What happens:
 Ordered; each step depends on the ones before it unless noted. No step changes behaviour for code that does not use a project, except
 step 3, which is the point.
 
+Status after round 56: no input may crash the process. tools/fuzz/misuse.sh (README-PHP.md, "Misuse and untrusted input") runs about
+16,000 seeded wrong calls, corrupt files and edge values on every target in child processes; the fast set is in the suites, the full set in
+the gates. What it found was fixed, each with a regression test (bindings/php/tests/r56_misuse.phpt, tests/ggml/r56_misuse.phpt,
+take_out_of_range.phpt, skein-std's FunctionsTest and GgufMisuseTest). Indices computed in the graph are clamped and flagged on ggml (an
+exception after the run, no host round trip per step), and the loaders treat files as untrusted input (checked under AddressSanitizer).
+Nothing in the project API changed.
+
 Status after round 55: the text-to-image model runs on every device there is: ggml-cuda, ggml-vulkan, ggml-cpu and pjrt (XLA's CUDA plugin)
 here, ggml-metal and ggml-cpu on the Mac Mini, each giving diffusers' apple (README-PHP.md, "Text to image", has the table of times and
 differences). Nothing had to change for it. skein-std's StableDiffusionTest generates a 128 x 128, 4-step image on every ggml device

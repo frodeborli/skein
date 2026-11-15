@@ -4,6 +4,7 @@
  * double (floats of every width) or a pair of doubles (complex). After every operation the result is rounded to its dtype
  * (decoded after encoding with convert()), so a Float16 or Int8 result has exactly the values a tensor of that dtype can hold.
  * Correctness over speed: it is the oracle for other backends. Ported from ext-buffers-graph (reference.c). */
+#include <unistd.h>
 #include "graph.h"
 #include <cinttypes>
 #include <cmath>
@@ -50,6 +51,11 @@ static rv *rv_new(int dt, int ndim, const int64_t *shape)
 		n *= shape[i];
 	}
 	r->n = n;
+	/* (more than the machine's memory: refused before it is allocated. Linux refuses such a calloc(); macOS gives it, lazily, and the run then
+	 * fills swap: round 56's huge broadcasts on the Mac) */
+	static const double phys = [] { long pg = sysconf(_SC_PHYS_PAGES), ps = sysconf(_SC_PAGESIZE); return pg > 0 && ps > 0 ? (double)pg * (double)ps : 0.0; }();
+	double bytes = (double)n * (double)wsz[r->cls];
+	if (phys > 0 && bytes > phys) { free(r); fail(SK_E_OUT_OF_MEMORY, "The reference backend cannot hold %" PRId64 " elements (%.3g GB, more than this machine's %.3g GB)", n, bytes / 1e9, phys / 1e9); return NULL; }
 	r->data = calloc(n ? (size_t)n : 1, wsz[r->cls]);
 	if (!r->data) { free(r); fail(SK_E_OUT_OF_MEMORY, "The reference backend cannot allocate %" PRId64 " elements", n); return NULL; }
 	return r;

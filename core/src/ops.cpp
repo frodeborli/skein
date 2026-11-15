@@ -134,6 +134,26 @@ bool rank(const NOp &d, const sk_expr *x, int n, const char *what)
 	return true;
 }
 
+/* b (a weight, the positions' tables) broadcasts to x's shape: else the error here (a backend's kernel would read past it, or abort) */
+static bool to_shape(const NOp &d, const Type &b, const Type &x, const char *what)
+{
+	if (b.ndim < 0 || x.ndim < 0) return true;
+	bool ok = true;
+	for (int i = 0; i < b.ndim && ok; i++) {
+		int xi = x.ndim - b.ndim + i;
+		int64_t bd = b.dims[i];
+		if (xi < 0) ok = bd == 1 || bd < 0;
+		else if (bd >= 0 && x.dims[xi] >= 0) ok = bd == 1 || bd == x.dims[xi];
+	}
+	if (!ok) {
+		std::string sb = "[", sx = "[";
+		for (int i = 0; i < b.ndim; i++) sb += (i ? ", " : "") + std::to_string(b.dims[i]);
+		for (int i = 0; i < x.ndim; i++) sx += (i ? ", " : "") + std::to_string(x.dims[i]);
+		fail(SK_E_SHAPE, "%s(): %s %s] does not broadcast to x %s]", d.name, what, sb.c_str(), sx.c_str());
+	}
+	return ok;
+}
+
 bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vector<Type> &outs)
 {
 	const NOp &d = nop(op);
@@ -148,6 +168,9 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 	switch (op) {
 	case SKOP_RMS_NORM: case SKOP_LAYER_NORM: case SKOP_SOFTMAX: case SKOP_SILU: case SKOP_GELU: case SKOP_SOFTPLUS:
 		if (!is_floatish(x->t.dtype)) { fail(SK_E_TYPE, "%s(): x must be of a floating point dtype, not %s", d.name, dtname(x->t.dtype)); return false; }
+		if ((op == SKOP_RMS_NORM || op == SKOP_LAYER_NORM) && x->t.ndim == 0) { fail(SK_E_SHAPE, "%s(): x needs an axis to normalise (it is 0-d)", d.name); return false; }
+		if (op == SKOP_RMS_NORM && n > 1 && !to_shape(d, in[1]->t, x->t, "the weight")) return false;
+		if (op == SKOP_LAYER_NORM && ((n > 1 && !to_shape(d, in[1]->t, x->t, "the weight")) || (n > 2 && !to_shape(d, in[2]->t, x->t, "the bias")))) return false;
 		if (op == SKOP_SOFTMAX && x->t.ndim >= 0) {
 			int64_t ax = attr_i(at, "axis");
 			if (ax < -x->t.ndim || ax >= x->t.ndim) { fail(SK_E_VALUE, "softmax(): axis %" PRId64 " is out of bounds for %d dimensions", ax, x->t.ndim); return false; }
@@ -165,6 +188,14 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		if (x->t.ndim == 0) { fail(SK_E_VALUE, "rope(): x needs a feature axis"); return false; }
 		if (rd < 0 || rd % 2 || (last >= 0 && rd > last)) { fail(SK_E_VALUE, "rope(): rotary_dim %" PRId64 " must be even and at most the last dimension", rd); return false; }
 		if (last >= 0 && rd == 0 && last % 2) { fail(SK_E_VALUE, "rope(): the last dimension must be even"); return false; }
+		if (n > 1 && in[1]->t.ndim >= 0 && x->t.ndim > 0) {   /* the tables: the positions' shape (rope_tables(): cos's but its last) and the feature axis */
+			Type tb = in[1]->t;
+			if (op == SKOP_ROPE_TABLES) tb.ndim = tb.ndim > 0 ? tb.ndim - 1 : 0;
+			if (tb.ndim + 1 <= MAX_NDIM) {
+				tb.dims[tb.ndim++] = last;
+				if (!to_shape(d, tb, x->t, op == SKOP_ROPE ? "the positions' tables" : "cos and sin")) return false;
+			}
+		}
 		outs.push_back(x->t);
 		return true;
 	}
@@ -406,6 +437,7 @@ Ref attention(Dec &b, const Ref &q, const Ref &k, const Ref &v, const Ref *mask,
 	Items qd = b.dims(q), kd = b.dims(k), vd = b.dims(v);
 	int64_t hq = b.known(qd[1], "the number of query heads"), hk = b.known(kd[1], "the number of key heads");
 	Item bb = qd[0], tq = qd[2], d = qd[3], s = kd[2], dv = vd[3];
+	if (hk <= 0 || hq % hk) raise(SK_E_SHAPE, "attention(): %lld query heads in groups over %lld key heads", (long long)hq, (long long)hk);   /* (0 key heads: a division by zero, round 56) */
 	int64_t g = hq / hk;
 	int in = dtype(q);
 	Ref q5 = b.reshape(q, { bb, hk, g, tq, d });
@@ -747,10 +779,13 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		Ref hot = b.equal(b.iota(r, r - 1, d[r - 1]), b.reshape(t, col));
 		Ref loss = b.neg(b.sum1(b.mul(ls, b.cast(hot, c)), r - 1, false));   /* (log_softmax is finite: ls * 1 is ls, ls * 0 is 0) */
 		Ref keep;   /* the targets that count (ignore_index: as PyTorch's, a loss of 0 and out of the mean's count) */
+		Ref hits = b.sum1(b.cast(hot, c), r - 1, false);   /* (1 where the target is a class; 0 where it is not one: out of range) */
 		if (ig != SK_NO_IGNORE_INDEX) {
 			keep = b.sub(1.0, b.cast(b.equal(t, ig), c));
 			loss = b.mul(loss, keep);
+			hits = b.add(hits, b.sub(1.0, keep));
 		}
+		loss = b.where(b.less(hits, 0.5), NAN, loss);   /* a target that is not a class (nor ignore_index): a NaN loss, not 0 (torch raises; a device cannot) */
 		if (red == 2 || r == 1) {
 			if (red != 0 || !keep.p) return { loss };
 			return { b.div(loss, keep) };   /* (one target: its loss, or NaN when ignored, as PyTorch's 0 / 0) */
@@ -895,7 +930,17 @@ bool decompose_named(sk_context *ctx, const sk_expr *x, const std::vector<sk_exp
 		Dec b(ctx);
 		std::vector<Ref> o;
 		for (sk_expr *e : ops) o.push_back(Ref::borrow(e));
-		std::vector<Ref> r = decompose_op(b, x->op, o, x->ext->attrs);
+		/* results of no elements: empty, whatever the operation (a reduction inside its decomposition over an empty axis would refuse: softmax of [4, 0]) */
+		bool empty = !x->ext->outputs.empty();
+		for (const Type &t : x->ext->outputs) {
+			bool none = t.ndim >= 0 && t.dtype >= 0;
+			for (int a = 0; none && a < t.ndim; a++) none = t.dims[a] >= 0;
+			if (none) { none = false; for (int a = 0; a < t.ndim; a++) if (t.dims[a] == 0) none = true; }
+			if (!none) empty = false;
+		}
+		std::vector<Ref> r;
+		if (empty) for (const Type &t : x->ext->outputs) { Items d; for (int a = 0; a < t.ndim; a++) d.push_back(Item(t.dims[a])); r.push_back(b.full(d, (int64_t)0, t.dtype)); }
+		else r = decompose_op(b, x->op, o, x->ext->attrs);
 		outs.clear();
 		for (Ref &e : r) { outs.push_back(e.p); e.p = nullptr; }
 		return true;

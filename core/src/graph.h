@@ -38,7 +38,9 @@ struct Compiled {
 	std::shared_ptr<Prog> prog;
 	std::vector<sk_expr *> held;               /* the captured tensors a CONST_PARAMS plan was built from */
 	std::mutex ref_mu;
-	void *ref_plan = nullptr;                  /* the reference backend's plan, for runs the backend hands back (SK_E_UNSUPPORTED) */
+	/* the reference backend's plans, for runs the backend hands back (SK_E_UNSUPPORTED): one per program (bounds of one structure share a Compiled,
+	 * each with its own decomposed chain), the program held (the plan points into it) */
+	std::vector<std::pair<std::shared_ptr<Prog>, void *>> ref_plans;
 	double compile_ms = 0;                     /* the backend's compile() (sk_graph_stats) */
 	std::string policy;                        /* the resolved policy, JSON (sk_graph_stats: "policy") */
 	std::atomic<uint64_t> hits{0}, runs{0}, run_ns{0};   /* plan cache hits after the first; synchronous runs and their time */
