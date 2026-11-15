@@ -64,6 +64,7 @@ struct Pipeline;
 struct sk_job {
 	sk_context *ctx = nullptr;
 	sk_graph *graph = nullptr;         /* held: it owns the bound program the job runs */
+	sk_project *lease = nullptr;       /* the project its run's lease is given back to (project.cpp) */
 	sk_completion done_c{ this };
 	std::atomic<int> done{0};
 	int rfd = -1, wfd = -1;
@@ -222,6 +223,7 @@ static void job_complete(sk_completion *c, sk_status status, const char *message
 {
 	sk_job *j = c->job;
 
+	if (j->lease) { lease_end(j->lease, j->graph); j->lease = nullptr; }   /* (before the job may be released) */
 	j->status = status;
 	if (status != SK_OK) j->message = message ? message : "";
 	if (j->bat) {   /* the device is free: the waiting calls go (their waiters run the next batch), a coalesced run's calls take their results */
@@ -365,6 +367,7 @@ static void register_job(sk_context *ctx, sk_job *j)
 
 static void job_free(sk_job *j)
 {
+	if (j->lease) { lease_end(j->lease, j->graph); j->lease = nullptr; }
 	for (DLManagedTensorVersioned *o : j->outs) if (o && o->deleter) o->deleter(o);
 	if (!j->results_taken) for (DLManagedTensorVersioned *r : j->results) if (r && r->deleter) r->deleter(r);
 	if (j->rfd >= 0 && !j->borrowed_chan) close(j->rfd);
@@ -1236,7 +1239,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	j->pid = my_pid();
 	j->graph = g;
 	sk_graph_retain(g);
-	if ((st = prepare(g, inputs, ninputs, req, j->rp)) != SK_OK) { j->rp = RunPrep(); job_free(j); return st; }
+	if ((st = prepare(g, inputs, ninputs, req, j->rp)) != SK_OK) { st = project_compile_failed(g, st); j->rp = RunPrep(); job_free(j); return st; }
 	j->backend = j->rp.c->be->name;
 	{
 		uint32_t nc = j->rp.c->prog->p.noutputs;
@@ -1295,6 +1298,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			}
 		}
 	}
+	if ((st = lease_begin(g, j->rp, &j->lease)) != SK_OK) { job_free(j); return st; }
 	if (hold) { std::lock_guard<std::recursive_mutex> bl(hold->mu); hold->passes++; hold->rows_run += (uint64_t)std::max<int64_t>(0, call_rows(g, std::vector<sk_binding>(inputs, inputs + ninputs))); }
 	{
 		const sk_backend &b = j->rp.c->be->b;
@@ -1313,6 +1317,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 				return SK_OK;
 			}
 			for (auto &o : j->outs) o = nullptr;
+			if (j->lease && st != SK_E_UNSUPPORTED) { lease_end(j->lease, g); j->lease = nullptr; }   /* (handed back, SK_E_UNSUPPORTED: kept, it runs synchronously below) */
 			if (j->bat) {   /* it did not start: the device is free */
 				std::lock_guard<std::recursive_mutex> bl(j->bat->mu);
 				j->bat->busy = false;
@@ -1336,6 +1341,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 		/* synchronously: the job is done when sk_run returns */
 		bool wrote = false;
 		st = run_sync(j->rp, j->into.empty() ? nullptr : j->dst.data(), j->outs.data(), &wrote);
+		if (j->lease) { lease_end(j->lease, g); j->lease = nullptr; }
 		j->finished = true;
 		j->done = 1;
 		if (st == SK_OK) {

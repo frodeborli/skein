@@ -137,6 +137,15 @@ void ps_bindings_free(sk_binding *b, uint32_t n, zend_string **names, ps_operand
 /* job.c */
 void ps_job_rshutdown(void);
 zval *ps_waiter(void);
+/* project.c */
+extern zend_class_entry *ps_ce_project;
+void ps_project_minit(void);
+sk_project *ps_project_handle(zend_object *o);
+int ps_rank_of(zend_string *s);   /* SK_RANK_*, -1 after throwing */
+/* graph.c: a Graph attached to a project (Graph::withProject(), Project::attach()); NULL after throwing */
+zend_object *ps_graph_with_project(zend_object *g, zend_object *project, const char *name, int rank);
+extern zend_class_entry *ps_ce_graph;
+
 /* context.c */
 void ps_context_minit(void);
 void ps_context_rshutdown(void);

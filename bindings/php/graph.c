@@ -1059,6 +1059,65 @@ PHP_METHOD(Skein_Graph, withContext)
 	RETURN_OBJ(r);
 }
 
+/* g attached to a project (a derived Graph): its runs take leases there (Skein\Project) */
+zend_object *ps_graph_with_project(zend_object *go, zend_object *project, const char *name, int rank)
+{
+	ps_graph *g = graph_from(go);
+	sk_graph *ng = NULL;
+	if (!g->g) { zend_throw_error(NULL, "Skein\\Graph is not constructed"); return NULL; }
+	if (sk_project_attach(ps_project_handle(project), g->g, name, rank, &ng) != SK_OK) { ps_throw(); return NULL; }
+	return graph_derive(g, ng, true);
+}
+
+PHP_METHOD(Skein_Graph, withProject)
+{
+	zend_object *p;
+	zend_string *name = NULL, *rank = NULL;
+	ZEND_PARSE_PARAMETERS_START(1, 3) Z_PARAM_OBJ_OF_CLASS(p, ps_ce_project) Z_PARAM_OPTIONAL Z_PARAM_STR_OR_NULL(name) Z_PARAM_STR(rank) ZEND_PARSE_PARAMETERS_END();
+	if (!graph_of(ZEND_THIS)) RETURN_THROWS();
+	int r = rank ? ps_rank_of(rank) : SK_RANK_NORMAL;
+	if (r < 0) RETURN_THROWS();
+	zend_object *ng = ps_graph_with_project(Z_OBJ_P(ZEND_THIS), p, name ? ZSTR_VAL(name) : NULL, r);
+	if (!ng) RETURN_THROWS();
+	RETURN_OBJ(ng);
+}
+
+/* the memory of the graph's last run per device, by kind (sk_graph_memory) */
+PHP_METHOD(Skein_Graph, memory)
+{
+	ps_graph *g = graph_from(Z_OBJ_P(ZEND_THIS));
+	char *json = NULL;
+	zval *w;
+	ZEND_PARSE_PARAMETERS_NONE();
+	if (!graph_of(ZEND_THIS)) RETURN_THROWS();
+	sk_graph *sg = graph_under(g, &w);
+	if (!sg) RETURN_THROWS();
+	sk_status st = sk_graph_memory(sg, &json);
+	sk_graph_release(sg);
+	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	php_json_decode_ex(return_value, json, strlen(json), PHP_JSON_OBJECT_AS_ARRAY, 64);
+	sk_free_string(json);
+}
+
+/* where the weights of the graph's compiled plans are: 'host', 'drop', 'device' (sk_graph_reside), for the graph and its runs under contexts */
+PHP_METHOD(Skein_Graph, reside)
+{
+	ps_graph *g = graph_from(Z_OBJ_P(ZEND_THIS));
+	zend_string *where;
+	int w;
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_STR(where) ZEND_PARSE_PARAMETERS_END();
+	if (!graph_of(ZEND_THIS)) RETURN_THROWS();
+	if (zend_string_equals_literal(where, "device")) w = SK_RESIDE_DEVICE;
+	else if (zend_string_equals_literal(where, "host")) w = SK_RESIDE_HOST;
+	else if (zend_string_equals_literal(where, "drop")) w = SK_RESIDE_DROP;
+	else { zend_argument_value_error(1, "must be 'device', 'host' or 'drop', not '%s'", ZSTR_VAL(where)); RETURN_THROWS(); }
+	if (sk_graph_reside(g->g, w) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	if (g->derived) {
+		zval *d;
+		ZEND_HASH_FOREACH_VAL(g->derived, d) { if (sk_graph_reside((sk_graph *)Z_PTR_P(d), w) != SK_OK) { ps_throw(); RETURN_THROWS(); } } ZEND_HASH_FOREACH_END();
+	}
+}
+
 PHP_METHOD(Skein_Graph, withDimensions)
 {
 	ps_graph *g = graph_from(Z_OBJ_P(ZEND_THIS));

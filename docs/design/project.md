@@ -101,6 +101,14 @@ given back at its end.
   in place. A soft claim is the thing the project reclaims when another graph needs room.
 - State stays where it is, as a **hard claim** while it is live (a sequence holds a slot; a Trainer has optimizer moments).
 
+> **Changed in implementation (round 48).** The lease is checked *after* the plan is compiled, not before: ggml puts a plan's weights on the
+> device when it compiles it, and only then does the backend know what the plan needs. A refused run therefore gives back the weights its
+> compile uploaded (they are dropped, unless another graph shares them; its next run brings them back). A compile that runs out of device
+> memory in a project is turned into the same `DoesNotFitException` with the holders listed. Working memory is counted per device as the
+> **largest** working memory of the graphs there, not their sum: ggml's plans on one device share one graph buffer, each using it in turn.
+> Weights are counted per weight buffer, so the prefill and decode graphs of one model, which share their weights, count them once; state
+> tensors (a KV cache bound to two graphs) likewise. Leases are counted (running, runs) but never wait (step 6).
+
 ### Safe points
 
 The project only ever reclaims memory **between runs**. That is a safe point: no kernel is running, nothing the graph will read is in flight.
@@ -221,6 +229,12 @@ each with today's budget (free memory minus the backend's workspace), the CPU as
 Context. With one model this behaves as today. With two models in one script it starts to behave better: the second model evicts the
 first's idle weights instead of failing.
 
+> **Changed in implementation (round 48).** The default project has **no budgets** until `setBudget()` gives it some: it only counts its
+> graphs. Today's budget (free memory minus the workspace) is what the backend and placement already enforce, and a second check of the
+> same thing could only refuse runs that work today. Eviction (step 5) is what makes the default project useful for two models; until then
+> its listing (`Project::default()->memory()`) is what it adds. The rank of a graph is called **rank** (`'background' | 'normal' |
+> 'interactive'`), not priority: `priority` is already the Context's setting (`fastest`, `balanced`, `accurate`).
+
 `Skein\Project::default()` returns it, so it can be configured without creating a project:
 
 ```php
@@ -265,6 +279,18 @@ A plugin needs one new capability: to move a resident weight buffer to another p
 compile time). ggml has what it needs (buffers per backend, `ggml_backend_tensor_copy`). A plugin without the capability can still be part
 of a project; its weights are just never evicted (they count as hard claims).
 
+> **As built (round 48).** The ABI is smaller than the sketch above, which stays the target: `sk_project_create/default/retain/release`,
+> `sk_project_set_device(p, target, budget, fraction, reserve, role)` (bytes and a fraction, the smaller wins, never the last `reserve`
+> bytes), `sk_project_attach(p, g, name, rank, &out)` (a new graph, as the other `sk_graph_with_*` calls make; there is no detach: release
+> the graph), `sk_project_json()`, plus `sk_graph_memory(g)` (the last run's memory per device by kind) and `sk_graph_reside(g, where)`.
+> Leases are taken inside `sk_run()`; there is no public lease call yet. Two plugin entries were added to `sk_backend`:
+> `plan_memory_kinds` (weights and working memory, the weight buffers by id, whether they are on the device) and `plan_reside`
+> (`SK_RESIDE_DEVICE | HOST | DROP`). In ggml a plan's own weight buffer is freed and its tensors placed again on the way back; every
+> tensor of another plan that points into it (shared weights, views) is pointed at the new memory. `DROP` keeps in host memory only the
+> weights that were transformed on upload (dequantised, transposed); those uploaded as they are from a mapped file are read from it again.
+> On ggml-cpu `HOST` changes nothing (the weights are in host memory already). On Apple's Metal the copy and free do happen, but unified
+> memory means the total RAM in use stays the same: `HOST` is not a way to free memory there, only `DROP` of file-backed weights is.
+
 ### Two processes on one GPU
 
 Out of scope. A project shares resources between graphs of **one process**. Two Skein processes on one card each see only what the driver
@@ -281,6 +307,8 @@ spoken over a socket (a lease is a request for bytes on a device with a priority
 - **Graph.** `$graph->withProject($p)` attaches (a derived graph, like `withContext`). Graphs not attached use the default project.
 - **placement().** Unchanged for one graph, with one difference: it plans within the budgets the project gives the graph, not the device's
   free memory. `$p->explain()` is the new project-level report (section 8).
+  > **Not yet (round 48).** Placement does not read the project's budgets; a placed graph's lease is checked against them after it is
+  > placed. `memory()` (on a Graph and on a Project) is the report for now; `explain()` comes with joint placement (step 8).
 - **Generator.** Each token is a run, so each token is a lease. Its states (KV caches, slot pools) are hard claims. A Generator made from a
   model attached to a project is attached to the same project.
 - **Trainer.** Each step is a run. Optimizer moments and Float32 master weights are state. A Trainer takes `project:` like it takes
@@ -456,6 +484,11 @@ What happens:
 
 Ordered; each step depends on the ones before it unless noted. No step changes behaviour for code that does not use a project, except
 step 3, which is the point.
+
+Status after round 48: steps 1–4 are built (`Graph::memory()`, `Skein\Project`, `DoesNotFitException` with the holders,
+`Graph::reside()` in ggml), with the differences marked above. Tested in skein-std's `ProjectTest`: the kinds add up to the backend's
+`plan_memory` on every device (a placed graph's per-device numbers also next to its placement's estimate), two real models over a 3090
+budget, and bit-identical results after host and drop round trips on every ggml device, Apple's Metal included.
 
 1. **Memory accounting per graph.** Each plan reports its weights, state and working memory per device as three numbers (the estimate
    exists; the split into the three kinds does not). Tests: the split adds up to today's estimate on every model test.

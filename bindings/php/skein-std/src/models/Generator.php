@@ -295,6 +295,12 @@ final class Generator
     /** slot pools: the sequences that took a slot, in the order they took it (Generator::$admitted: tests and statistics) */
     public private(set) int $admitted = 0;
 
+    /** the step graph it runs (Graph::memory(), Graph::reside(): its weights are the model's, shared with its other graphs) */
+    public function graph(): Graph
+    {
+        return $this->graph;
+    }
+
     /** the statistics of the graph it runs (Graph::stats(): its plans, dynamic batching) */
     public function stats(): array
     {

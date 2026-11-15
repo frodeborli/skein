@@ -240,6 +240,62 @@ final class Graph
      * backends as the option "dimensions" of compile(); a graph without symbolic dimensions ignores them, and without bounds backends plan from the shapes they see.
      */
     public function withDimensions(array $bounds): Graph {}
+    /**
+     * This graph attached to a project (a new Graph; graphs derived from it stay attached): each run takes a lease there, checked against the project's
+     * budgets (a run that does not fit throws Skein\DoesNotFitException, which lists every graph that holds memory on that device). $name names it in
+     * messages (default: its metadata 'model', else 'graph'); $rank: 'background', 'normal' or 'interactive'. The same as Project::attach().
+     */
+    public function withProject(Project $project, ?string $name = null, string $rank = 'normal'): Graph {}
+    /**
+     * The memory of the graph's last run per device ("<backend>:<device>" => [...]): 'weights' (its plans' weights there), 'state' (the tensors bound to
+     * the run that live there: KV caches, slot pools), 'working' (activations and the backend's scratch; the plans of a device share it), 'total',
+     * 'source' ('plan': what the backend reports for its compiled plans; 'estimate': a placed stage not compiled yet), 'plan_memory' (what the backend
+     * reports for its plans there, as placement() and today's estimate count it), 'resident' (false: its weights are not on the device: reside()), and for
+     * a placed graph 'estimate' (the placement's own weights, state and activations of its stages there).
+     */
+    public function memory(): array {}
+    /**
+     * Where the weights of the graph's compiled plans are: 'host' (copied to host memory, the device memory freed), 'drop' (the device memory freed;
+     * weights that are a mapped model file's tensors as they are, are read from it again; the others are kept in host memory) or 'device' (back; the
+     * next run does this itself). Plans that share the weights (a model's other graphs) follow. Results are bit-identical after a round trip. On the
+     * CPU, and on Apple's unified memory where 'host' and device memory are the same RAM, the weights move but the total memory in use does not shrink.
+     * A backend that cannot move its weights keeps them (memory() says 'resident').
+     */
+    public function reside(string $where): void {}
+}
+
+/**
+ * The devices and memory a set of graphs may use (docs/design/project.md). Graphs are attached with Graph::withProject() or attach(), models with
+ * load(); every run of an attached graph takes a lease: what its plan needs on each device (weights, state, working memory), checked against the
+ * project's budget there next to what the project's other graphs hold. A run that does not fit throws Skein\DoesNotFitException with every graph
+ * that holds memory there, in plain words (its $breakdown: 'device', 'budget', 'needs', 'held' => [['name', 'rank', 'running', 'weights', 'state',
+ * 'working'], ...]). Graphs that are not attached belong to the default project, which has no budgets unless set: code without a Project runs as
+ * before. A device's weights are not yet moved to make room (eviction is a later step): Graph::reside() moves them by hand.
+ */
+final class Project
+{
+    /** $devices: target ("ggml:ggml-cuda:0", "cuda:0", "cpu") => ['budget' => '20G', 'fraction' => 0.9, 'reserve' => '2G', 'role' => 'compute' | 'overflow'] (all optional): setBudget() for each */
+    public function __construct(array $devices = []) {}
+    /** the default project: the one graphs that are not attached belong to */
+    public static function default(): Project {}
+    /**
+     * What the project's graphs may hold on a device together: at most $budget ('20G', '512M', bytes), at most $fraction of its memory, and never its
+     * last $reserve; the smallest of those that are given (none: no limit). Two names of one physical device share one budget. $role: 'compute' or
+     * 'overflow' (where eviction will put weights; not used yet).
+     */
+    public function setBudget(string $device, ?string $budget = null, ?float $fraction = null, ?string $reserve = null, string $role = 'compute'): void {}
+    /** $graph attached to this project: Graph::withProject() */
+    public function attach(Graph $graph, ?string $name = null, string $rank = 'normal'): Graph {}
+    /**
+     * Skein\models\load($path, ...$options) with the model attached to this project (its config() 'project', 'name' (default: the last part of $path)
+     * and 'rank'): every graph it makes runs here.
+     */
+    public function load(string $path, ?string $name = null, string $rank = 'normal', array $options = []): \Skein\models\CausalLM {}
+    /**
+     * The project as it is: 'devices' (per device its budget, what is 'allowed' and what its graphs hold: 'weights', 'state', 'working', 'total'),
+     * 'graphs' (per graph its name, rank, whether it is running, its runs and its memory per device as Graph::memory() gives it), 'leases', 'refused'.
+     */
+    public function memory(): array {}
 }
 
 /**

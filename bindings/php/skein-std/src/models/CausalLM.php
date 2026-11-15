@@ -123,7 +123,8 @@ abstract class CausalLM
      * runs under them. $settings: an array or a Context (a bundle of settings): the keys of Graph::config() (batching, max_batch, max_batch_tokens,
      * priority, matmul_precision, deterministic, fused_kernels, stages: a pipeline stage's own limits), and 'slots' (the sequences a Generator serves
      * at once: an int, or 'auto': as many as fit next to the weights; null: one sequence, no pools) and 'numerics' ('exact', 'llama.cpp', 'mixed', 'auto';
-     * see the constructor). A null value unsets a key. A change applies from the next batch of the model's Generators: calls in flight finish under
+     * see the constructor), and 'project' (a Skein\Project: every graph of the model runs there; Project::load() sets it), 'name' (the
+     * model's name in the project's messages; default its model type) and 'rank' ('background', 'normal', 'interactive'), which apply to the graphs made after they are set (set them before making Generators). A null value unsets a key. A change applies from the next batch of the model's Generators: calls in flight finish under
      * the old settings; a new precision compiles its plan at the next run, new numerics make the step graph again, and a new number of slots takes
      * effect when no sequence holds one (the pools are then made again). Returns the resolved settings (with no argument: only that), which config()
      * takes back.
@@ -141,10 +142,16 @@ abstract class CausalLM
                     if ($v !== null && !in_array($v, ['exact', 'llama.cpp', 'mixed', 'auto'], true)) throw new \ValueError("numerics must be 'exact', 'llama.cpp', 'mixed' or 'auto', not " . json_encode($v));
                 } elseif ($k === 'slots') {
                     if ($v !== null && $v !== 'auto' && !(is_int($v) && $v >= 0)) throw new \ValueError("slots is a number of sequences, or 'auto', not " . json_encode($v));
+                } elseif ($k === 'project') {
+                    if ($v !== null && !$v instanceof \Skein\Project) throw new \TypeError('project is a Skein\\Project or null, not ' . get_debug_type($v));
+                } elseif ($k === 'name') {
+                    if ($v !== null && !is_string($v)) throw new \TypeError('name is a string or null, not ' . get_debug_type($v));
+                } elseif ($k === 'rank') {
+                    if ($v !== null && !in_array($v, ['background', 'normal', 'interactive'], true)) throw new \ValueError("rank must be 'background', 'normal' or 'interactive', not " . json_encode($v));
                 } elseif (in_array($k, self::GRAPH_KEYS, true)) {
                     $graph[$k] = $v;
                 } else {
-                    throw new \ValueError("config(): no setting '$k' (" . implode(', ', self::GRAPH_KEYS) . ', slots, numerics)');
+                    throw new \ValueError("config(): no setting '$k' (" . implode(', ', self::GRAPH_KEYS) . ', slots, numerics, project, name, rank)');
                 }
             }
             $this->resolveGraphSettings($graph);   // (validated before anything changes)
@@ -163,7 +170,8 @@ abstract class CausalLM
             }
             $this->settings->version++;
         }
-        return $this->resolveGraphSettings($this->graphSettings()) + ['slots' => $this->settings->values['slots'] ?? null, 'numerics' => $this->numerics];
+        return $this->resolveGraphSettings($this->graphSettings()) + ['slots' => $this->settings->values['slots'] ?? null, 'numerics' => $this->numerics]
+            + array_intersect_key($this->settings->values, ['project' => 1, 'name' => 1, 'rank' => 1]);
     }
 
     /** the settings of config() that are a graph's, as they are set (Graph::config() takes them) */
@@ -195,7 +203,9 @@ abstract class CausalLM
      */
     protected function describe(Graph $g): Graph
     {
-        $d = $g->withMetadata(['model_type' => (string)($this->config['model_type'] ?? static::class), 'dtype' => $this->dtype->name, 'numerics' => $this->numerics]);
+        $name = $this->settings->values['name'] ?? (string)($this->config['model_type'] ?? static::class);
+        $d = $g->withMetadata(['model_type' => (string)($this->config['model_type'] ?? static::class), 'model' => $name, 'dtype' => $this->dtype->name, 'numerics' => $this->numerics]);
+        if ($p = $this->settings->values['project'] ?? null) $d = $d->withProject($p, $name, $this->settings->values['rank'] ?? 'normal');
         $d->config(['numerics' => $this->numerics]);
         return $d;
     }

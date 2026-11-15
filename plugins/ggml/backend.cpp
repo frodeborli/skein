@@ -463,6 +463,9 @@ struct SlotReset { ggml_tensor *pool; int32_t slot_step, x_step; int k_scalar, k
 
 struct Weight { ggml_tensor *t; };
 
+struct Plan;
+void plan_gone(Plan *pl);   /* (the weight memory it reads forgets it) */
+
 struct Plan {
 	int dev = -1;
 	int threads = 0;                        /* ggml-cpu: the threads of a run (option threads=N; default: half the hardware threads) */
@@ -510,6 +513,7 @@ struct Plan {
 	std::mutex run_mu;
 	~Plan()
 	{
+		plan_gone(this);
 		if (alloc && alloc->last == this) alloc->last = nullptr;   /* (a later plan at this address is not this one) */
 		if (ibuf) ggml_backend_buffer_free(ibuf);
 		if (gctx) ggml_free(gctx);
@@ -522,10 +526,29 @@ struct Plan {
 
 /* the weight memory of a plan, shared with the plans that use its weights (a model's step with and without logits, its prefill, ...: the
  * weights once on the device): freed with the last of them */
-struct WBuf { ggml_backend_buffer_t b = nullptr; ~WBuf() { if (b) ggml_backend_buffer_free(b); } };
+struct WBuf {
+	ggml_backend_buffer_t b = nullptr;
+	uint64_t id = 0;                      /* never reused in the process (sk_plan_memory.weight_ids) */
+	size_t bytes = 0;                     /* the device memory it takes */
+	int dev = -1;
+	/* residency (sk_backend.plan_reside; docs/design/project.md): the plan whose weight context holds its tensors made them; while the weights are
+	 * not on the device, its tensors have no memory, and ggml_backend_alloc_ctx_tensors() of that context places them again */
+	Plan *owner = nullptr;                /* (null once that plan is gone: the memory then stays where it is) */
+	std::vector<ggml_tensor *> tensors;   /* the owner's weights in it */
+	std::vector<int32_t> param_of;        /* per tensor: the captured tensor it was uploaded from as it is (-1: made on the host) */
+	std::set<Plan *> users;               /* every plan that reads it (the owner too) */
+	std::atomic<int> where{0};            /* SK_RESIDE_DEVICE, SK_RESIDE_HOST, SK_RESIDE_DROP (read without g_mu: g_plan_memory_kinds) */
+	std::vector<std::vector<uint8_t>> saved;   /* per tensor while away: its bytes (empty under SK_RESIDE_DROP: read from its captured tensor again) */
+	struct Ref { Plan *pl; ggml_tensor *t; size_t ti; size_t off; };
+	std::vector<Ref> refs;                /* while away: the other tensors that point into it (views of a weight, another plan's use of it) */
+	std::vector<std::pair<std::string, size_t>> wkeys;   /* the weight cache's entries that point at its tensors (key, tensor) */
+	~WBuf() { if (b) ggml_backend_buffer_free(b); }
+};
+std::atomic<uint64_t> wbuf_serial{1};
 std::mutex wcache_mu;
 struct WEntry { std::weak_ptr<WBuf> owner; ggml_backend_buffer_t buffer; void *data; };   /* buffer: the weight's own (ggml splits a large allocation into several) */
 std::map<std::string, WEntry> wcache;   /* key (device, source, transform) -> where the weight is */
+bool wbuf_restore(WBuf *h);
 
 /* ---- the translation ---- */
 
@@ -3424,8 +3447,10 @@ ggml_status compute_own_ops(Plan *pl)
 	return GGML_STATUS_SUCCESS;
 }
 
+sk_status oom(const Plan *pl, const char *what);
 sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
 {
+	for (auto &h : pl->held) if (h->where && !wbuf_restore(h.get())) return oom(pl, "its weights (brought back to the device)");   /* (moved away: sk_graph_reside) */
 	auto tr0 = std::chrono::steady_clock::now();
 	timespec cpu0; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu0);
 	std::lock_guard<std::mutex> g(pl->run_mu);
@@ -4008,6 +4033,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 			if (it == wcache.end()) continue;
 			std::shared_ptr<WBuf> h = it->second.owner.lock();
 			if (!h) { wcache.erase(it); continue; }
+			if (h->where && !wbuf_restore(h.get())) return oom(pl.get(), "the weights another plan holds (brought back to the device)");
 			kv.first->data = it->second.data;
 			kv.first->buffer = it->second.buffer;
 			pl->held.push_back(h);
@@ -4037,17 +4063,31 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 			return SK_E_BACKEND;
 		}
 	}
-	bool any_own = false;
-	for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t && !any_own; t = ggml_get_next_tensor(pl->wctx, t)) any_own = !t->data;
+	std::vector<ggml_tensor *> own_t;   /* the weights this plan places on the device itself */
+	for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) if (!t->data && !t->view_src) own_t.push_back(t);
+	bool any_own = !own_t.empty();
 	pl->wbuf = any_own ? ggml_backend_alloc_ctx_tensors(pl->wctx, pl->be) : nullptr;
 	if (!pl->wbuf && any_own) return oom(pl.get(), "the weights");
 	if (pl->wbuf) {
 		auto own = std::make_shared<WBuf>();
 		own->b = pl->wbuf;
+		own->id = wbuf_serial++;
+		own->bytes = ggml_backend_buffer_get_size(pl->wbuf);
+		own->dev = pl->dev;
+		own->owner = pl.get();
+		own->tensors = own_t;
+		own->param_of.assign(own_t.size(), -1);
+		{
+			std::map<ggml_tensor *, size_t> at;
+			for (size_t i = 0; i < own_t.size(); i++) at[own_t[i]] = i;
+			for (auto &wp : pl->wparams) { auto it = at.find(wp.second); if (it != at.end()) own->param_of[it->second] = wp.first; }
+			for (auto &kv : pl->wkey) { auto it = at.find(kv.first); if (it != at.end() && !shared.count(kv.first)) own->wkeys.push_back({ kv.second, it->second }); }
+		}
 		pl->held.push_back(own);
 		std::lock_guard<std::mutex> lk(wcache_mu);
 		for (auto &kv : pl->wkey) if (!shared.count(kv.first)) { wcache[kv.second] = { own, kv.first->buffer, kv.first->data }; }
 	}
+	for (auto &h : pl->held) h->users.insert(pl.get());
 	for (auto &wp : pl->wparams) {
 		if (shared.count(wp.second)) continue;
 		const DLManagedTensorVersioned *t = p->params ? p->params[wp.first] : nullptr;
@@ -4312,6 +4352,153 @@ uint64_t plan_need(const Plan *pl)
 }
 
 sk_status g_plan_memory(void *, void *plan, uint64_t *bytes) { *bytes = plan_need((Plan *)plan); return SK_OK; }
+
+/* ---- weight residency (docs/design/project.md, step 4) ---- */
+
+/* the weights of h away from the device: copied to the host (SK_RESIDE_HOST), or (SK_RESIDE_DROP) only those that were not uploaded as they are from a
+ * captured tensor in host memory (a mapped model file: read from it again). The tensors of every plan that point into it are remembered, and the
+ * device memory is freed. On ggml-cpu the weights are in host memory already: SK_RESIDE_HOST changes nothing there. (g_mu held) */
+bool wbuf_evict(WBuf *h, int where)
+{
+	if (h->where || !h->b || !h->owner) return true;   /* (away already; or its maker is gone: it stays) */
+	if (where == SK_RESIDE_HOST && devs[h->dev].cpu) return true;
+	Plan *o = h->owner;
+	std::vector<std::pair<const char *, size_t>> rng;   /* the tensors' memory: start, index (sorted) */
+	for (size_t i = 0; i < h->tensors.size(); i++) rng.push_back({ (const char *)h->tensors[i]->data, i });
+	std::sort(rng.begin(), rng.end());
+	auto inside = [&](const ggml_tensor *t, size_t *ti, size_t *off) {
+		if (!t->data) return false;
+		const char *d = (const char *)t->data;
+		auto it = std::upper_bound(rng.begin(), rng.end(), std::make_pair(d, SIZE_MAX));
+		if (it == rng.begin()) return false;
+		--it;
+		const ggml_tensor *w = h->tensors[it->second];
+		if (d >= it->first + std::max<size_t>(ggml_nbytes(w), 1) || t->buffer != w->buffer) return false;
+		*ti = it->second; *off = (size_t)(d - it->first);
+		return true;
+	};
+	std::set<const ggml_tensor *> mine(h->tensors.begin(), h->tensors.end());
+	h->refs.clear();
+	for (Plan *u : h->users)
+		for (ggml_context *c : { u->wctx, u->gctx, u->ictx, u->lctx })
+			for (ggml_tensor *t = c ? ggml_get_first_tensor(c) : nullptr; t; t = ggml_get_next_tensor(c, t)) {
+				size_t ti, off;
+				if (!mine.count(t) && inside(t, &ti, &off)) h->refs.push_back({ u, t, ti, off });
+			}
+	h->saved.assign(h->tensors.size(), {});
+	for (size_t i = 0; i < h->tensors.size(); i++) {
+		ggml_tensor *t = h->tensors[i];
+		int32_t pi = h->param_of[i];
+		const DLManagedTensorVersioned *src = pi >= 0 && o->p && o->p->params ? o->p->params[pi] : nullptr;
+		if (where == SK_RESIDE_DROP && src && !gt_of(src) && src->dl_tensor.device.device_type == kDLCPU && contiguous(src->dl_tensor)) continue;
+		h->saved[i].resize(ggml_nbytes(t));
+		ggml_backend_tensor_get(t, h->saved[i].data(), 0, ggml_nbytes(t));
+	}
+	for (WBuf::Ref &r : h->refs) { r.t->data = nullptr; r.t->buffer = nullptr; }
+	for (ggml_tensor *t : h->tensors) { t->data = nullptr; t->buffer = nullptr; }
+	{
+		std::lock_guard<std::mutex> lk(wcache_mu);
+		for (auto &k : h->wkeys) { auto it = wcache.find(k.first); if (it != wcache.end()) { it->second.data = nullptr; it->second.buffer = nullptr; } }
+	}
+	ggml_backend_buffer_free(h->b);
+	h->b = nullptr;
+	o->wbuf = nullptr;
+	h->where = where;
+	for (Plan *u : h->users) u->allocated = false;
+	return true;
+}
+
+/* the weights of h on the device again, where they were made (their maker's context placed again) and every tensor that pointed into them made to
+ * point into the new memory; false: no memory on the device (g_mu held) */
+bool wbuf_restore(WBuf *h)
+{
+	if (!h->where) return true;
+	Plan *o = h->owner;
+	if (!o) return false;
+	/* only its own tensors are placed: the others of the context without memory (those of weight memory of other plans that is away too, views)
+	 * are hidden from the allocator meanwhile (it would place them in this buffer, and a view of memory that is away cannot be made) */
+	std::set<const ggml_tensor *> mine(h->tensors.begin(), h->tensors.end());
+	std::vector<ggml_tensor *> hidden;
+	for (ggml_tensor *t = ggml_get_first_tensor(o->wctx); t; t = ggml_get_next_tensor(o->wctx, t))
+		if (!t->data && !mine.count(t)) { t->data = lazy_mark; hidden.push_back(t); }
+	ggml_backend_buffer_t nb = ggml_backend_alloc_ctx_tensors(o->wctx, o->be);
+	for (ggml_tensor *t : hidden) t->data = nullptr;
+	if (!nb) return false;
+	h->b = nb;
+	o->wbuf = nb;
+	h->bytes = ggml_backend_buffer_get_size(nb);
+	for (size_t i = 0; i < h->tensors.size(); i++) {
+		ggml_tensor *t = h->tensors[i];
+		if (!h->saved[i].empty()) { ggml_backend_tensor_set(t, h->saved[i].data(), 0, ggml_nbytes(t)); continue; }
+		const DLManagedTensorVersioned *src = o->p->params[h->param_of[i]];
+		ggml_backend_tensor_set(t, (const uint8_t *)src->dl_tensor.data + src->dl_tensor.byte_offset, 0, ggml_nbytes(t));
+	}
+	for (WBuf::Ref &r : h->refs) { r.t->data = (char *)h->tensors[r.ti]->data + r.off; r.t->buffer = h->tensors[r.ti]->buffer; }
+	{
+		std::lock_guard<std::mutex> lk(wcache_mu);
+		for (auto &k : h->wkeys) { auto it = wcache.find(k.first); if (it != wcache.end()) { it->second.data = h->tensors[k.second]->data; it->second.buffer = h->tensors[k.second]->buffer; } }
+	}
+	h->refs.clear();
+	h->saved.clear();
+	h->where = SK_RESIDE_DEVICE;
+	for (Plan *u : h->users) u->allocated = false;
+	return true;
+}
+
+/* a plan goes: the weight memory it reads forgets it; the memory its maker made comes back to the device first if other plans still read it (they
+ * cannot be placed again without the maker's context) */
+void plan_gone(Plan *pl)
+{
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
+	for (auto &h : pl->held) {
+		h->users.erase(pl);
+		h->refs.erase(std::remove_if(h->refs.begin(), h->refs.end(), [pl](const WBuf::Ref &r) { return r.pl == pl; }), h->refs.end());
+		if (h->owner != pl) continue;
+		if (h->where && !h->users.empty()) wbuf_restore(h.get());
+		h->owner = nullptr;
+		h->tensors.clear();
+		h->param_of.clear();
+		h->saved.clear();
+	}
+}
+
+sk_status g_plan_memory_kinds(void *, void *plan, sk_plan_memory *out)
+{
+	Plan *pl = (Plan *)plan;
+	/* (without g_mu: a project asks before each run, and a running plan holds g_mu for the whole run; what it reads is set at compile, residency
+	 * aside, which is atomic) */
+	thread_local std::vector<uint64_t> ids, bytes;   /* (valid until this thread's next call) */
+	uint64_t w = 0;
+	if (pl->wctx) for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) if (t->data != lazy_mark) w += ggml_nbytes(t);
+	out->device = devs[pl->dev].name.c_str();
+	out->weights = w;
+	out->working = plan_need(pl) - w;
+	ids.clear(); bytes.clear();
+	out->resident = true;
+	std::set<uint64_t> seen;
+	for (auto &h : pl->held) {
+		if (!seen.insert(h->id).second) continue;
+		ids.push_back(h->id);
+		bytes.push_back(h->bytes);
+		if (h->where) out->resident = false;
+	}
+	out->weight_ids = ids.data();
+	out->weight_bytes = bytes.data();
+	out->nweights = ids.size();
+	return SK_OK;
+}
+
+sk_status g_plan_reside(void *, void *plan, int where)
+{
+	Plan *pl = (Plan *)plan;
+	DevLock dl(pl->dev);
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
+	for (auto &h : pl->held) {
+		if (where == SK_RESIDE_DEVICE) { if (h->where && !wbuf_restore(h.get())) return oom(pl, "its weights (brought back to the device)"); }
+		else if (!wbuf_evict(h.get(), where)) return fail(SK_E_BACKEND, "ggml: the weights could not be moved");
+	}
+	return SK_OK;
+}
 /* the graph's values live in the device's one graph buffer, which each plan on the device uses in turn (SharedAlloc) */
 sk_status g_plan_memory_shared(void *, void *plan, uint64_t *bytes) { *bytes = ((Plan *)plan)->compute_bytes; return SK_OK; }
 
@@ -4453,6 +4640,8 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.shutdown = g_shutdown;
 	b.plan_memory = g_plan_memory;
 	b.plan_memory_shared = g_plan_memory_shared;
+	b.plan_memory_kinds = g_plan_memory_kinds;
+	b.plan_reside = g_plan_reside;
 	b.claims = g_claims;
 	b.units = g_units;
 	b.plan_info = g_plan_info;

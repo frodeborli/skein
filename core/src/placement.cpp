@@ -1678,6 +1678,28 @@ sk_status p_run_async(void *, void *plan, const DLManagedTensorVersioned *const 
 
 } // namespace
 
+/* the stages of the current placement of a placed plan, for the memory accounting of projects (project.cpp): per stage its target, its compiled
+ * plan (NULL: not compiled yet) and the placement's estimate of what it holds there; stages the host takes over are left out */
+void placed_stages(void *plan, std::vector<PlacedStage> &out)
+{
+	PPlan *pl = (PPlan *)plan;
+	std::lock_guard<std::recursive_mutex> g(pl->mu);
+	out.clear();
+	if (!pl->placed) return;
+	for (uint32_t i = 0; i < pl->out.n; i++) {
+		const pl_stage &ps = pl->out.st[i];
+		if (ps.host_take || !ps.dev) continue;
+		PlacedStage x;
+		x.target = ps.dev->name;
+		x.device = ps.dev->device;
+		x.phys = ps.dev->phys;
+		x.total = ps.dev->mem_total;
+		x.w = ps.weights; x.s = ps.state; x.a = ps.acts; x.ws = ps.workspace;
+		if (i < pl->stages.size() && pl->stages.size() == pl->out.n) { x.be = pl->stages[i]->be; x.plan = pl->stages[i]->plan; }
+		out.push_back(x);
+	}
+}
+
 BackendRec placer_rec = [] {
 	BackendRec r;
 	memset(&r.b, 0, sizeof r.b);

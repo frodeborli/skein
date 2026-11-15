@@ -30,6 +30,8 @@ struct Prog {
 	std::vector<std::vector<int64_t>> spec_ivs;
 };
 
+struct StateRef { const void *data; uint64_t bytes; DLDevice device; };   /* a tensor bound to a run, and where it is */
+
 struct Compiled {
 	BackendRec *be = nullptr;
 	void *plan = nullptr;
@@ -187,6 +189,14 @@ struct sk_graph {
 	int ctl = -1;                              /* control.cpp: whether it holds a while_loop or cond (-1: not known yet) */
 	std::atomic<int> ctl_host{0};              /* 0: not known yet; 1: its backend does not claim them, it runs in parts (ctl_run); 2: claimed */
 	std::map<std::vector<uint32_t>, std::shared_ptr<sk::CtlPlan>> ctl_plans;   /* per set of outputs: its parts */
+	/* projects (project.cpp) */
+	sk_project *project = nullptr;             /* held: sk_project_attach() (copied to derived graphs); NULL: the default project */
+	std::string proj_name;                     /* its name there ("": the metadata's "model", else "graph") */
+	int proj_rank = 1;                         /* SK_RANK_* */
+	std::atomic<bool> in_default{false};       /* the default project counts it (its holder goes with the graph) */
+	std::mutex last_mu;
+	std::weak_ptr<sk::Compiled> last_c;        /* the plan of its last run, and the tensors bound to it (sk_graph_memory()) */
+	std::vector<sk::StateRef> last_state;
 	void views();
 };
 
@@ -216,7 +226,16 @@ void ctl_own_results(sk_job *j, const std::function<DLManagedTensorVersioned *(c
 sk_status copy_any(sk_context *ctx, DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src, const char *what);
 DLManagedTensorVersioned *shared_view(DLManagedTensorVersioned *t, int uses, std::vector<DLManagedTensorVersioned *> &views);
 
+/* projects (project.cpp): around each run of sk_run, after prepare(); *lease: the project to give it back to (NULL: none taken) */
+sk_status lease_begin(sk_graph *g, RunPrep &rp, sk_project **lease);
+void lease_end(sk_project *p, const sk_graph *g);
+void project_forget(sk_graph *g);          /* (sk_graph_release) */
+sk_status project_compile_failed(sk_graph *g, sk_status st);   /* a plan that did not fit its device when compiled: in a project, the holders */
+
 /* placement (placement.cpp) */
+struct PlacedStage { std::string target, device, phys; uint64_t total = 0; BackendRec *be = nullptr; void *plan = nullptr; uint64_t w = 0, s = 0, a = 0, ws = 0; };
+void placed_stages(void *plan, std::vector<PlacedStage> &out);   /* the stages of the current placement (on the host: left out) */
+
 /* the stages of a placed graph as graphs of their own (its pipeline, made from the placement for these inputs); none: it runs as one stage
  * (pl.why says why); false after fail() */
 bool pipeline_split(sk_graph *g, const sk_binding *inputs, size_t n, Pipeline &pl);

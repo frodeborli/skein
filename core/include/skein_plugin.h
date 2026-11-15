@@ -263,6 +263,7 @@ typedef struct sk_backend_device {
 #define SK_BACKEND_CONST_PARAMS 1u         /* compile() may bake the values of read-only captured tensors into the plan: plans are then shared
                                               only by programs that capture the same memory, and the plan holds those tensors */
 
+struct sk_plan_memory;
 typedef struct sk_backend {
 	uint32_t struct_size;
 	const char *name;                     /* "ggml", "pjrt", "reference", ... */
@@ -318,7 +319,24 @@ typedef struct sk_backend {
 	/* Optional: the part of plan_memory that the plan shares with this backend's other plans on the same device (one buffer that each plan
 	 * uses in turn while it runs): a device holds the largest of these once, not their sum. NULL: nothing is shared. */
 	sk_status (*plan_memory_shared)(void *state, void *plan, uint64_t *bytes);
+	/* Optional: plan_memory by kind (projects: docs/design/project.md). weights + working = plan_memory. The arrays stay valid until the
+	 * calling thread's next call. Called before each run of a graph in a project with budgets, possibly while the plan runs on another thread. */
+	sk_status (*plan_memory_kinds)(void *state, void *plan, struct sk_plan_memory *out);
+	/* Optional: move the plan's weights (and those of every plan that shares them) to where (SK_RESIDE_*). A run of any of those plans brings
+	 * them back to the device first. */
+	sk_status (*plan_reside)(void *state, void *plan, int where);
 } sk_backend;
+
+typedef struct sk_plan_memory {
+	uint32_t struct_size;
+	const char *device;                   /* the plan's device: one of the backend's device names */
+	uint64_t weights;                     /* weight memory the plan reads on the device (whether another plan holds it too or not) */
+	uint64_t working;                     /* the rest of plan_memory: its graph's values (plan_memory_shared) and small inputs of its own */
+	const uint64_t *weight_ids;           /* the weight buffers it reads: an id each (never reused in the process), and their bytes: */
+	const uint64_t *weight_bytes;         /* the same buffer in two plans has the same id (counted once on a device) */
+	size_t nweights;
+	bool resident;                        /* every one of them is on the device now */
+} sk_plan_memory;
 
 /* The plugin entry point. Return SK_OK after registering zero or more backends via `register_backend` (the structure and the strings
  * it points to are copied). */

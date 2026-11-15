@@ -700,6 +700,44 @@ SK_API void sk_context_quiesce(sk_context *ctx);
 SK_API void sk_context_after_fork_child(sk_context *ctx);
 
 /* ===================================================================================================================
+ * Projects (docs/design/project.md): the devices and memory a set of graphs may use
+ * =================================================================================================================== */
+
+typedef struct sk_project sk_project;
+enum { SK_ROLE_COMPUTE = 0, SK_ROLE_OVERFLOW = 1 };
+enum { SK_RANK_BACKGROUND = 0, SK_RANK_NORMAL = 1, SK_RANK_INTERACTIVE = 2 };   /* a graph's priority in its project (not the policy's sk_priority) */
+enum { SK_RESIDE_DEVICE = 0, SK_RESIDE_HOST = 1, SK_RESIDE_DROP = 2 };
+
+/* A new project: no devices listed, so no budgets: its graphs run where their backend options say, as without a project. */
+SK_API sk_status sk_project_create(sk_project **out);
+/* The process' default project (retained): every graph not attached to another belongs to it. No budgets unless set. */
+SK_API sk_status sk_project_default(sk_project **out);
+SK_API void sk_project_retain(sk_project *p);
+SK_API void sk_project_release(sk_project *p);
+/* A device the project may use ("ggml:ggml-cuda:0", or a device name): at most budget bytes, or the fraction of the device's memory (0: no
+ * limit of that kind; both: the smaller), never the last reserve bytes of the device; role SK_ROLE_*. Two names of one physical device share
+ * one budget (the smaller). */
+SK_API sk_status sk_project_set_device(sk_project *p, const char *target, uint64_t budget, double fraction, uint64_t reserve, int role);
+/* g attached to p under a name (for messages; NULL: the graph's metadata "model", else "graph") and a rank (SK_RANK_*): a new graph (a copy of
+ * g, as sk_graph_with_backend makes); graphs derived from it stay attached. Each run of an attached graph takes a lease: the memory of its plan
+ * on its devices, checked against the budgets before the run (SK_E_DOES_NOT_FIT with every graph that holds memory there when it does not fit)
+ * and given back at the end of the run (its weights and state stay counted while the graph lives). */
+SK_API sk_status sk_project_attach(sk_project *p, const sk_graph *g, const char *name, int rank, sk_graph **out);
+/* The project as JSON: its devices and budgets, the graphs that hold memory on each (weights, state, working memory, running or not) and
+ * its lease counts. Handed over; sk_free_string. */
+SK_API sk_status sk_project_json(sk_project *p, char **json_out);
+
+/* The memory of the graph's last run per device, by kind: {"<target>": {"weights", "state", "working", "total", "source": "plan" |
+ * "estimate", "plan_memory" (what the backend reports for its plans there), "estimate": {...} (a placed graph: the placement's own estimate
+ * of its stages there)}}. Handed over; sk_free_string. */
+SK_API sk_status sk_graph_memory(sk_graph *g, char **json_out);
+/* Where the weights of the graph's compiled plans are: SK_RESIDE_HOST (copied to host memory, the device memory freed), SK_RESIDE_DROP (the
+ * device memory freed; weights read from captured tensors, such as a mapped model file, are read from them again, the others kept in host
+ * memory), SK_RESIDE_DEVICE (back on the device; the next run does this itself). Plans that share the weights follow. Backends without the
+ * capability keep their weights where they are (SK_OK; sk_graph_memory says "resident"). */
+SK_API sk_status sk_graph_reside(sk_graph *g, int where);
+
+/* ===================================================================================================================
  * Compute nodes (remote devices)
  * =================================================================================================================== */
 

@@ -1,0 +1,53 @@
+--TEST--
+Skein\Project: graphs attached, memory by kind, a budget that refuses a run with the holders listed (reference backend)
+--SKIPIF--
+<?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
+--FILE--
+<?php
+use Buffers\{DType, Tensor};
+use Skein\{Graph, Input, Project};
+
+$x = new Input('x', DType::Float32, [128, 128]);
+$g = (new Graph(['y' => Skein\mul($x, 2.0)]))->withBackend('reference');
+$v = Tensor::fromArray(array_fill(0, 128, array_fill(0, 128, 1.0)), DType::Float32);
+$p = new Project();
+$a = $p->attach($g, 'first', 'background');
+$b = $g->withProject($p, 'second');
+$a->compute(['x' => $v]);
+$m = $a->memory();
+echo json_encode(array_keys($m)), ' state ', $m['reference:cpu']['state'], ' ', $m['reference:cpu']['source'], "\n";
+echo json_encode(array_map(fn($h) => [$h['name'], $h['rank'], $h['runs'], $h['running']], $p->memory()['graphs'])), "\n";
+$p->setBudget('cpu', '80K');   // the first holds 64 KB of state: the second's 64 KB do not fit next to it
+try { $b->compute(['x' => Tensor::fromArray(array_fill(0, 128, array_fill(0, 128, 2.0)), DType::Float32)]); echo "ran\n"; }
+catch (Skein\DoesNotFitException $e) {
+    echo $e->getMessage(), "\n";
+    echo json_encode([$e->breakdown['graph'], $e->breakdown['budget'], $e->breakdown['held'][0]['name'], $e->breakdown['held'][0]['state']]), "\n";
+}
+$a->compute(['x' => $v]);   // the same tensors again: no more than before
+echo "first ran again\n";
+$p->setBudget('cpu');
+$b->compute(['x' => $v]);
+$j = $p->memory();
+echo json_encode([$j['leases'], $j['refused'], $j['devices'][0]['target'], $j['devices'][0]['held']['state']]), "\n";
+unset($a, $b);
+echo count($p->memory()['graphs']), " graphs after release\n";
+foreach ([fn() => $p->setBudget('cpu', 'lots'), fn() => $p->setBudget('cpu', fraction: 1.5), fn() => $p->attach($g, rank: 'urgent'), fn() => $g->reside('moon'), fn() => new Project(['cpu' => ['memory' => '1G']])] as $f) {
+    try { $f(); echo "no error\n"; } catch (Throwable $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
+}
+$d = Project::default()->memory();
+echo json_encode([$d['default'], $d['devices']]), "\n";
+?>
+--EXPECT--
+["reference:cpu"] state 65536 plan
+[["first","background",1,0]]
+'second' does not fit on cpu in this project: it needs 64 KB there (weights 0 KB, working memory 0 KB, state 64 KB), and the project allows 80 KB there, of which 64 KB is held by 'first' (background, idle: weights 0 KB, state 64 KB, working memory 0 KB). To make room: give the project more of cpu (Project::setBudget()), let go of a model you no longer use (unset it so its graphs are released), move a model's weights off the device (Graph::reside('host')), or run 'second' on another device.
+["second",81920,"first",65536]
+first ran again
+[3,1,"cpu",65536]
+0 graphs after release
+ValueError: The budget must be a size such as '20G', '512M' or a number of bytes, not 'lots'
+ValueError: A budget fraction is between 0 and 1 (it is 1.5 for 'cpu')
+ValueError: A rank is 'background', 'normal' or 'interactive', not 'urgent'
+ValueError: Skein\Graph::reside(): Argument #1 ($where) must be 'device', 'host' or 'drop', not 'moon'
+ValueError: Skein\Project::__construct(): Argument #1 ($devices) has a device setting 'memory' (budget, fraction, reserve, role)
+[true,[]]

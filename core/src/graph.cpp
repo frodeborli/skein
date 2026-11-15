@@ -1698,6 +1698,9 @@ static sk_graph *graph_copy(const sk_graph *g, bool with_outputs)
 	n->opt_key = g->opt_key;
 	n->dims = g->dims;
 	n->metadata = g->metadata;
+	if ((n->project = g->project)) sk_project_retain(n->project);
+	n->proj_name = g->proj_name;
+	n->proj_rank = g->proj_rank;
 	{   /* the settings as they are now: the copy is configured on its own from here on */
 		std::lock_guard<std::mutex> l(g->config->mu);
 		n->config->kv = g->config->kv;
@@ -1904,6 +1907,8 @@ SK_API void sk_graph_retain(sk_graph *g) { if (g) g->rc.fetch_add(1); }
 SK_API void sk_graph_release(sk_graph *g)
 {
 	if (!g || g->rc.fetch_sub(1) != 1) return;
+	project_forget(g);
+	if (g->project) sk_project_release(g->project);
 	g->cache.clear();
 	for (sk_expr *e : g->outs) release(e);
 	for (sk_expr *e : g->ins) release(e);
