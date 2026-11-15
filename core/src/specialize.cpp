@@ -26,8 +26,9 @@ struct Shp {
 bool int_dtype(int dt) { return dt >= SK_INT2 && dt <= SK_UINT64; }
 
 /* the types of the results of step i (a named operation, or an external node with a decomposition) for operands of the types `in`: the operation
- * built again over placeholders of those types (an external node: its decomposition). false when the program has no expressions */
-static bool result_types(const sk_program *p, uint32_t i, const std::vector<Type> &in, std::vector<Type> &outs)
+ * built again over placeholders of those types (an external node: its decomposition). false when the program has no expressions; err: why the
+ * named operation refuses those types */
+static bool result_types(const sk_program *p, uint32_t i, const std::vector<Type> &in, std::vector<Type> &outs, Err *err = nullptr)
 {
 	const Prog *g = reinterpret_cast<const Prog *>(p);
 	if (g->magic != 0x50524f47) return false;
@@ -46,7 +47,12 @@ static bool result_types(const sk_program *p, uint32_t i, const std::vector<Type
 	}
 	if (ok && SKOP_IS_NAMED(x->op)) {
 		sk_expr *n = named_node(ctx, x->op, ph.data(), (uint32_t)ph.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size(), x);
-		if (n) { outs = n->ext->outputs; release(n); } else ok = false;
+		if (n) { outs = n->ext->outputs; release(n); }
+		else {
+			ok = false;
+			const sk_error *le = last_error();
+			if (err && err->st == SK_OK && le && le->status != SK_OK) { err->st = le->status; snprintf(err->msg, sizeof err->msg, "%s", le->message ? le->message : "a named operation refuses the shapes of this run"); }
+		}
 	} else if (ok) {
 		std::vector<sk_expr *> o(x->ext->outputs.size(), nullptr);
 		if (x->ext->decompose(x->ext->user_data, ctx, (const sk_expr *const *)ph.data(), ph.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size(), o.data(), o.size()) == SK_OK) {
@@ -60,7 +66,7 @@ static bool result_types(const sk_program *p, uint32_t i, const std::vector<Type
 }
 
 void propagate(const sk_program *p, const DLManagedTensorVersioned *const *params, const sk_scalar *scalars, const std::function<int64_t(const sk_step &, int)> &input_dim, std::vector<int64_t> &out,
-	std::vector<std::vector<int64_t>> *out_iv, std::vector<bool> *scalars_read)
+	std::vector<std::vector<int64_t>> *out_iv, std::vector<bool> *scalars_read, Err *err)
 {
 	if (out_iv) out_iv->assign(p->nsteps, {});
 	if (scalars_read) scalars_read->assign(p->nscalars, false);
@@ -93,7 +99,7 @@ void propagate(const sk_program *p, const DLManagedTensorVersioned *const *param
 		} else if (s.decomposable) {   /* inferred again from the operands' sizes */
 			std::vector<Type> in(s.noperands);
 			for (uint32_t j = 0; j < s.noperands; j++) in[j] = v[s.operands[j]].t;
-			if (result_types(p, i, in, res[i]) && SKOP_IS_NAMED(s.op) && res[i].size() == 1 && res[i][0].ndim == s.ndim)
+			if (result_types(p, i, in, res[i], err) && SKOP_IS_NAMED(s.op) && res[i].size() == 1 && res[i][0].ndim == s.ndim)
 				for (int a = 0; a < s.ndim; a++) if (r.t.dims[a] < 0 && res[i][0].dims[a] >= 0) r.t.dims[a] = res[i][0].dims[a];
 		} else if (s.op == SKOP_EXTERNAL) {
 			/* the declared outputs */
@@ -146,7 +152,8 @@ void propagate(const sk_program *p, const DLManagedTensorVersioned *const *param
 			Err e;
 			if (infer(s.op, iv.data(), (uint32_t)iv.size(), s.dtype, in.data(), (uint32_t)in.size(), &t, &e) && t.ndim == s.ndim) {
 				for (int a = 0; a < s.ndim; a++) if (r.t.dims[a] < 0 && t.dims[a] >= 0) r.t.dims[a] = t.dims[a];
-			}
+			} else if (err && err->st == SK_OK && e.st != SK_OK && s.op != SKOP_FULL && s.op != SKOP_ARANGE) *err = e;   /* (the shapes of this run do not fit: round 57, a reshape of [2] into [4, 1]
+			                                                                    * reached ggml, which aborted) */
 			if (s.op == SKOP_ARANGE && s.ndim == 1 && r.t.dims[0] < 0 && iv.size() > 4 && iv[4] >= 0) r.t.dims[0] = iv[4];
 			/* the values shapes are computed from */
 			if (int_dtype(s.dtype) || s.op == SKOP_SHAPE_OF || s.op == SKOP_DIM) {

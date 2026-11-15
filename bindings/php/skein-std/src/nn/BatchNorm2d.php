@@ -1,36 +1,38 @@
 <?php
 namespace Skein\nn;
 
-use Buffers\{Buffer, DType, Tensor};
-use Skein\Expression;
+use Buffers\{Buffer, DType};
+use Skein\{Expression, Parameter};
+use function Skein\{cast, where};
 
 /**
- * torch.nn.BatchNorm2d: x [N, C, H, W] normalised per channel; training: with the batch's statistics, and the running ones moved toward them;
- * not training: with the running ones. Weights weight, bias [C]; buffers running_mean, running_var [C], num_batches_tracked (the steps trained)
+ * torch.nn.BatchNorm2d built on $input [N, C, H, W]: normalised per channel; training (training()): with the batch's statistics, and the running ones
+ * moved toward them; not training: with the running ones. Parameters weight, bias [C]; not trained (buffers): running_mean, running_var [C],
+ * num_batches_tracked (the steps trained), each with its next value as its update (a Trainer writes them after each step). outputs(): [y, the new
+ * running mean, the new running variance]
  */
-final class BatchNorm2d extends Layer
+final class BatchNorm2d extends Expression
 {
-    public Tensor|Expression $weight, $bias, $running_mean, $running_var, $num_batches_tracked;
+    public Parameter $weight, $bias, $running_mean, $running_var, $num_batches_tracked;
+    private array $results;
 
-    public function __construct(int $channels, public readonly float $momentum = 0.1, public readonly float $eps = 1e-5)
+    public function __construct(int $channels, Expression $input, float $momentum = 0.1, float $eps = 1e-5, ?string $name = null)
     {
-        [$this->weight, $this->bias, $this->running_mean, $this->running_var] = init\batch_norm($channels);
-        $this->num_batches_tracked = Buffer::fromString(pack('q', 0))->view(DType::Int64, []);
+        $n = $name === null ? '' : "$name.";
+        [$w, $b, $m, $v] = init\batch_norm_weights($channels);
+        $this->weight = new Parameter("{$n}weight", $w);
+        $this->bias = new Parameter("{$n}bias", $b);
+        $this->running_mean = new Parameter("{$n}running_mean", $m, false);
+        $this->running_var = new Parameter("{$n}running_var", $v, false);
+        $this->num_batches_tracked = new Parameter("{$n}num_batches_tracked", Buffer::fromString(pack('q', 0))->view(DType::Int64, []), false);
+        $this->results = batch_norm($input, $this->running_mean, $this->running_var, $this->weight, $this->bias, training(), $momentum, $eps);
+        [, $this->running_mean->update, $this->running_var->update] = $this->results;
+        $this->num_batches_tracked->update = where(training(), $this->num_batches_tracked + cast(1, DType::Int64), $this->num_batches_tracked);
+        parent::__construct($this->results[0]);
     }
 
-    protected function bufferNames(): array
+    public function outputs(): array
     {
-        return ['running_mean', 'running_var', 'num_batches_tracked'];
-    }
-
-    public function __invoke(Tensor|Expression $x): Expression
-    {
-        [$y, $mean, $var] = batch_norm($x, $this->running_mean, $this->running_var, $this->weight, $this->bias, $this->training, $this->momentum, $this->eps);
-        if ($this->training) {
-            $this->updated('running_mean', $mean);
-            $this->updated('running_var', $var);
-            $this->updated('num_batches_tracked', $this->num_batches_tracked + \Skein\cast(1, DType::Int64));
-        }
-        return $y;
+        return [$this, $this->results[1], $this->results[2]];
     }
 }

@@ -90,9 +90,10 @@ Bound *scan_body(sk_context *ctx, const sk_expr *x);   /* the program of one ite
 void scan_patch(Bound *b, const sk_expr *x);   /* a program of x's body (expanded for a backend): its inputs numbered as the body's, its outputs every value */
 
 /* specialize.cpp: the dimensions of every step (nsteps x SK_MAX_NDIM, -1 unknown) from input_dim (a step and an axis: its size, or -1),
- * and per step the operand codes rewritten to known shape values (empty: unchanged); scalars_read: the scalars the values came from */
+ * and per step the operand codes rewritten to known shape values (empty: unchanged); scalars_read: the scalars the values came from; err: the first
+ * step whose operands' shapes do not fit it (with the dimensions given, an error of the run) */
 void propagate(const sk_program *p, const DLManagedTensorVersioned *const *params, const sk_scalar *scalars, const std::function<int64_t(const sk_step &, int)> &input_dim,
-	std::vector<int64_t> &out, std::vector<std::vector<int64_t>> *out_iv = nullptr, std::vector<bool> *scalars_read = nullptr);
+	std::vector<int64_t> &out, std::vector<std::vector<int64_t>> *out_iv = nullptr, std::vector<bool> *scalars_read = nullptr, Err *err = nullptr);
 
 /* the program of these roots; NULL after fail() */
 Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges);

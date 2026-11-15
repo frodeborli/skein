@@ -1,7 +1,8 @@
 <?php
 /**
  * Parameter initialisation (torch.nn.init's formulas; the numbers from Philox, Skein\train\Rng: the same tensors on every machine for one seed and
- * offset, not PyTorch's own numbers). Each returns a host Tensor and moves $rng's offset past the numbers it took.
+ * offset, not PyTorch's own numbers). Each returns a host Tensor and moves $rng's offset past the numbers it took ($rng null: Rng::default(),
+ * the library's generator: Skein\seed()).
  */
 
 namespace Skein\nn\init;
@@ -35,22 +36,24 @@ function compute(\Skein\Expression $e): Tensor
     return (new \Skein\Graph([$e]))->withBackend('reference')->compute([])[0];
 }
 
-function uniform(array $shape, Rng $rng, float $a = 0.0, float $b = 1.0, DType $dtype = DType::Float32): Tensor
+function uniform(array $shape, ?Rng $rng = null, float $a = 0.0, float $b = 1.0, DType $dtype = DType::Float32): Tensor
 {
+    $rng ??= Rng::default();   // (none given: the library's generator, Skein\seed())
     $t = compute(\Skein\random_uniform($rng->seed, $rng->offset, $shape, $a, $b, $dtype));
     $rng->offset += \Skein\random_blocks($shape);
     return $t;
 }
 
-function normal(array $shape, Rng $rng, float $mean = 0.0, float $std = 1.0, DType $dtype = DType::Float32): Tensor
+function normal(array $shape, ?Rng $rng = null, float $mean = 0.0, float $std = 1.0, DType $dtype = DType::Float32): Tensor
 {
+    $rng ??= Rng::default();   // (none given: the library's generator, Skein\seed())
     $t = compute(\Skein\random_normal($rng->seed, $rng->offset, $shape, $mean, $std, $dtype));
     $rng->offset += \Skein\random_blocks($shape, 2);
     return $t;
 }
 
 /** xavier_uniform_: U(-a, a), a = gain sqrt(6 / (fan_in + fan_out)) */
-function xavier_uniform(array $shape, Rng $rng, float $gain = 1.0, DType $dtype = DType::Float32): Tensor
+function xavier_uniform(array $shape, ?Rng $rng = null, float $gain = 1.0, DType $dtype = DType::Float32): Tensor
 {
     [$fi, $fo] = fans($shape);
     $a = $gain * sqrt(6.0 / ($fi + $fo));
@@ -58,14 +61,14 @@ function xavier_uniform(array $shape, Rng $rng, float $gain = 1.0, DType $dtype 
 }
 
 /** xavier_normal_: N(0, std), std = gain sqrt(2 / (fan_in + fan_out)) */
-function xavier_normal(array $shape, Rng $rng, float $gain = 1.0, DType $dtype = DType::Float32): Tensor
+function xavier_normal(array $shape, ?Rng $rng = null, float $gain = 1.0, DType $dtype = DType::Float32): Tensor
 {
     [$fi, $fo] = fans($shape);
     return normal($shape, $rng, 0.0, $gain * sqrt(2.0 / ($fi + $fo)), $dtype);
 }
 
 /** kaiming_uniform_: U(-b, b), b = gain(nonlinearity, a) sqrt(3 / fan) (fan_in or fan_out) */
-function kaiming_uniform(array $shape, Rng $rng, float $a = 0.0, string $mode = 'fan_in', string $nonlinearity = 'leaky_relu', DType $dtype = DType::Float32): Tensor
+function kaiming_uniform(array $shape, ?Rng $rng = null, float $a = 0.0, string $mode = 'fan_in', string $nonlinearity = 'leaky_relu', DType $dtype = DType::Float32): Tensor
 {
     [$fi, $fo] = fans($shape);
     $b = gain($nonlinearity, $a) * sqrt(3.0 / ($mode === 'fan_in' ? $fi : $fo));
@@ -73,14 +76,14 @@ function kaiming_uniform(array $shape, Rng $rng, float $a = 0.0, string $mode = 
 }
 
 /** kaiming_normal_: N(0, std), std = gain(nonlinearity, a) / sqrt(fan) */
-function kaiming_normal(array $shape, Rng $rng, float $a = 0.0, string $mode = 'fan_in', string $nonlinearity = 'leaky_relu', DType $dtype = DType::Float32): Tensor
+function kaiming_normal(array $shape, ?Rng $rng = null, float $a = 0.0, string $mode = 'fan_in', string $nonlinearity = 'leaky_relu', DType $dtype = DType::Float32): Tensor
 {
     [$fi, $fo] = fans($shape);
     return normal($shape, $rng, 0.0, gain($nonlinearity, $a) / sqrt($mode === 'fan_in' ? $fi : $fo), $dtype);
 }
 
-/** torch.nn.Linear's default: weight kaiming_uniform(a = sqrt(5)) (U(-1/sqrt(in), 1/sqrt(in))), bias U(-1/sqrt(in), 1/sqrt(in)): [weight, bias] */
-function linear(int $in, int $out, Rng $rng, bool $bias = true, DType $dtype = DType::Float32): array
+/** torch.nn.Linear's starting values (the layer is Linear, the operation affine()): weight kaiming_uniform(a = sqrt(5)) (U(-1/sqrt(in), 1/sqrt(in))), bias U(-1/sqrt(in), 1/sqrt(in)): [weight, bias] */
+function linear_weights(int $in, int $out, ?Rng $rng = null, bool $bias = true, DType $dtype = DType::Float32): array
 {
     $w = kaiming_uniform([$out, $in], $rng, sqrt(5.0), 'fan_in', 'leaky_relu', $dtype);
     $bound = 1.0 / sqrt($in);
@@ -94,7 +97,7 @@ function constant(array $shape, float $value, DType $dtype = DType::Float32): Te
 }
 
 /** torch.nn.Conv2d's default: weight [out, in, kh, kw] kaiming_uniform(a = sqrt(5)), bias [out] U(-1/sqrt(fan_in), 1/sqrt(fan_in)): [weight, bias] */
-function conv2d(int $in, int $out, array|int $kernel, Rng $rng, bool $bias = true, DType $dtype = DType::Float32): array
+function conv2d_weights(int $in, int $out, array|int $kernel, ?Rng $rng = null, bool $bias = true, DType $dtype = DType::Float32): array
 {
     [$kh, $kw] = is_array($kernel) ? $kernel : [$kernel, $kernel];
     $w = kaiming_uniform([$out, $in, $kh, $kw], $rng, sqrt(5.0), 'fan_in', 'leaky_relu', $dtype);
@@ -103,7 +106,7 @@ function conv2d(int $in, int $out, array|int $kernel, Rng $rng, bool $bias = tru
 }
 
 /** torch.nn.BatchNorm's start: [weight (ones), bias (zeros), running mean (zeros), running variance (ones)], [$channels] each */
-function batch_norm(int $channels, DType $dtype = DType::Float32): array
+function batch_norm_weights(int $channels, DType $dtype = DType::Float32): array
 {
     return [constant([$channels], 1.0, $dtype), constant([$channels], 0.0, $dtype), constant([$channels], 0.0, $dtype), constant([$channels], 1.0, $dtype)];
 }

@@ -43,16 +43,25 @@ enum {
 };
 
 extern const char *const ps_op_names[PS_OP_ALL];
-extern zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_graph, *ps_ce_op, *ps_ce_context;
+extern zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_parameter, *ps_ce_graph, *ps_ce_op, *ps_ce_context;
 
 typedef struct {
 	sk_expr *e;                       /* owned */
 	sk_graph *g;                      /* compute(): the graph of this expression alone, made once */
+	HashTable *keep;                  /* the Parameters and Layers (objects of user classes) it is computed from, or objects that keep such: held so
+	                                   * that they live as long as it (a layer dropped after it was built on: its Parameters' numbers stay) */
+	zend_string *pname;               /* a Parameter: its name (its input's name in the graph is made unique: "<name>#<n>") */
 	zend_object std;
 } ps_expr;
 
 static inline ps_expr *ps_expr_from(zend_object *o) { return (ps_expr *)((char *)o - XtOffsetOf(ps_expr, std)); }
 static inline bool ps_is_expr(const zend_object *o) { return o && instanceof_function(o->ce, ps_ce_expression); }
+static inline bool ps_is_parameter(const zend_object *o) { return o && o->ce == ps_ce_parameter; }
+zval *ps_parameter_value(zend_object *p);   /* its numbers (the property value: a Tensor, or UNDEF) */
+/* the bindings of g's Parameters: a name given that is a Parameter's name (and no hole's) stands for it (one Parameter of g has it), and with
+ * values, every Parameter not bound gets its numbers. *out: a new array, or NULL when g has no Parameters (bindings as they are). false: an
+ * error (thrown) */
+bool ps_bindings_with_parameters(sk_graph *g, HashTable *bindings, bool values, HashTable **out);
 
 typedef void *ps_dl_ptr;   /* (ps_dl *: defined below) */
 ZEND_BEGIN_MODULE_GLOBALS(skein)

@@ -8,13 +8,13 @@
 namespace Skein\nn;
 
 use Buffers\{DType, Tensor};
-use Skein\Expression;
+use Skein\{Expression, Graph, Parameter};
 use Skein\train\Rng;
 use function Skein\nn\internal\{pool2d, reduce_loss};
 use function Skein\{matmul, permute_dims, take, reshape, slice, pad, concat, cast, attention, layer_norm, gelu, silu, less};
 
-/** x W^T (+ b): torch.nn.functional.linear */
-function linear(Tensor|Expression $x, Tensor|Expression $weight, Tensor|Expression|null $bias = null): Expression
+/** x W^T (+ b), an affine map: torch.nn.functional.linear (the layer is Linear, its starting values init\linear_weights()) */
+function affine(Tensor|Expression $x, Tensor|Expression $weight, Tensor|Expression|null $bias = null): Expression
 {
     $y = matmul($x, permute_dims($weight, [1, 0]));
     return $bias === null ? $y : $y + $bias;
@@ -28,14 +28,98 @@ function embedding(Tensor|Expression $ids, Tensor|Expression $table): Expression
 
 /**
  * Dropout (training): each element kept with probability 1 - p, scaled by 1 / (1 - p); the mask from $rng (Philox: the same mask on every backend for
- * the same seed and offset). Not training, or p = 0: x.
+ * the same seed and offset). Not training, or p = 0: x. $training: a bool, or a Bool Expression (training(): the layers'), both computed then and
+ * one chosen.
  */
-function dropout(Tensor|Expression $x, float $p, Rng $rng, bool $training = true): Tensor|Expression
+function dropout(Tensor|Expression $x, float $p, Rng $rng, bool|Expression $training = true): Tensor|Expression
 {
-    if (!$training || $p == 0.0) return $x;
-    if ($p >= 1.0) return $x * 0.0;
-    $keep = cast(less($p, $rng->uniform($x->shape->toArray())), $x->dtype);
-    return $x * $keep * (1.0 / (1.0 - $p));
+    if ($training === false || $p == 0.0) return $x;
+    $y = $p >= 1.0 ? $x * 0.0 : $x * cast(less($p, $rng->uniform($x->shape->toArray())), $x->dtype) * (1.0 / (1.0 - $p));
+    return $training === true ? $y : \Skein\where($training, $y, $x);
+}
+
+/**
+ * Training or not, for the layers that differ (Dropout, BatchNorm2d): a Bool 0-d Parameter that is not trained, false (a Trainer computes its steps
+ * with it true; compute(['training' => true]) does too). One for the process: every layer reads the same.
+ */
+function training(): Parameter
+{
+    static $t = new Parameter('training', \Buffers\Buffer::fromString("\0")->view(DType::Bool, []), false);
+    return $t;
+}
+
+/**
+ * The Parameters of what $of computes (an Expression, a Graph, or a list of Expressions), by their names, found by walking it: its operands, and the
+ * public properties of the classes that extend Expression (a layer's Parameters that only update themselves, batch norm's num_batches_tracked;
+ * the layers a model class holds). The names are unique: a second Parameter of a name is "<name>#2" (save() and load_state_dict() refuse those:
+ * name the layers apart, new Linear(8, 16, name: 'fc1')). Not training(): it is the process's. $trainable: only those (true) or only the others
+ * (false); null: all.
+ *
+ * @return array<string, Parameter>
+ */
+function parameters(Expression|Graph|array $of, ?bool $trainable = null): array
+{
+    $outs = $of instanceof Graph ? array_values(array_filter($of->outputs, fn($e) => $e instanceof Expression)) : ($of instanceof Expression ? [$of] : array_values($of));
+    static $props = [];   // per class: its public properties that a class extending Expression declares
+    $all = $seen = [];
+    $stack = array_reverse($outs);
+    while ($stack) {
+        $e = array_pop($stack);
+        if (isset($seen[spl_object_id($e)])) continue;
+        $seen[spl_object_id($e)] = $e;
+        if ($e instanceof Parameter) { $all[spl_object_id($e)] = $e; if ($e->update !== null) $stack[] = $e->update; continue; }
+        $next = [];   // (a class's own properties first: a model's layers in the order it declares them, as PyTorch lists its modules)
+        $props[$e::class] ??= (new \ReflectionClass($e))->isUserDefined() ? array_map(fn(\ReflectionProperty $p) => $p->getName(), array_filter((new \ReflectionClass($e))
+            ->getProperties(\ReflectionProperty::IS_PUBLIC), fn(\ReflectionProperty $p) => $p->getDeclaringClass()->isUserDefined() && !$p->isStatic())) : [];
+        foreach ($props[$e::class] as $k) if (isset($e->$k)) foreach (is_array($e->$k) ? $e->$k : [$e->$k] as $v) if ($v instanceof Expression) $next[] = $v;
+        foreach (array_reverse([...$next, ...$e->operands]) as $o) if ($o instanceof Expression) $stack[] = $o;
+    }
+    foreach (($of instanceof Graph ? $of : new Graph($outs))->parameters as $p) $all[spl_object_id($p)] ??= $p;   /* (those inside a scan's body) */
+    unset($all[spl_object_id(training())]);   /* (the process's, not a model's) */
+    $r = [];
+    foreach ($all as $p) {
+        for ($k = 2, $u = $p->name; isset($r[$u]); $k++) $u = "{$p->name}#$k";
+        $r[$u] = $p;
+    }
+    return $trainable === null ? $r : array_filter($r, fn(Parameter $p) => $p->trainable === $trainable);
+}
+
+/**
+ * @return array<string, Tensor> the numbers of the Parameters of $of by name (parameters()), without an Rng's seed and counter ("rng.seed",
+ * "rng.offset": the random numbers' state, not the model's; Trainer::save() keeps them): PyTorch's state_dict()
+ */
+function state_dict(Expression|Graph|array $of): array
+{
+    return array_map(fn(Parameter $p) => $p->value, internal\model_parameters($of));
+}
+
+/** sets the Parameters of $of (as state_dict() names them) from $values or a safetensors file: load_into(); PyTorch's load_state_dict() */
+function load_state_dict(Expression|Graph|array $of, array|string $values, bool $strict = true): void
+{
+    load_into(internal\model_parameters($of), $values, $strict);
+}
+
+/**
+ * Sets the numbers of the Parameters $params (name => Parameter) from $values (name => Tensor) or a safetensors file (a PyTorch state_dict saved
+ * with safetensors), each copied into memory of its own in the Parameter's dtype. $strict: every Parameter given a value, and no value without one.
+ */
+function load_into(array $params, array|string $values, bool $strict = true): void
+{
+    if (is_string($values)) {
+        $w = new \Skein\safetensors\Weights($values);
+        $values = [];
+        foreach ($w->names() as $n) $values[$n] = $w->get($n);
+    }
+    foreach ($params as $n => $_) if (str_contains($n, '#') && ($strict || isset($values[preg_replace('/#\d+$/', '', $n)])))
+        throw new \ValueError("load(): two Parameters are named '" . preg_replace('/#\d+$/', '', $n) . "': name the layers apart (new Linear(8, 16, name: 'fc1'))");
+    if ($strict && ($missing = array_diff_key($params, $values))) throw new \ValueError('load(): no value for ' . implode(', ', array_keys($missing)));
+    if ($strict && ($extra = array_diff_key($values, $params))) throw new \ValueError('load(): no place for ' . implode(', ', array_keys($extra)));
+    foreach (array_intersect_key($values, $params) as $n => $t) {
+        $p = $params[$n];
+        $want = $p->value->shape->toArray();
+        if ($t->shape->toArray() !== $want) throw new \ValueError("load(): '$n' is [" . implode(', ', $t->shape->toArray()) . '], the Parameter [' . implode(', ', $want) . ']');
+        $p->value = \Buffers\Buffer::fromString(cast(\Skein\contiguous($t), $p->value->dtype)->compute()->buffer->toString())->view($p->value->dtype, $want);
+    }
 }
 
 /**
@@ -96,11 +180,17 @@ function avg_pool2d(Tensor|Expression $x, array|int $kernel, array|int|null $str
  * Batch normalisation of x [N, C, ...] per channel (torch.nn.functional.batch_norm). Training: x normalised with the batch's mean and variance
  * (over every axis but C; the variance divided by the count), and the running statistics moved toward the batch's: (1 - momentum) running +
  * momentum batch (the variance divided by the count less one, as torch keeps it). Not training: x normalised with the running statistics.
- * Then times $weight, plus $bias ([C] each, optional). Returns [y, running mean, running variance] (not training: those given).
+ * Then times $weight, plus $bias ([C] each, optional). Returns [y, running mean, running variance] (not training: those given). $training: a bool,
+ * or a Bool Expression (training(): the layers'), both computed then and one chosen.
  */
 function batch_norm(Tensor|Expression $x, Tensor|Expression $mean, Tensor|Expression $var, Tensor|Expression|null $weight, Tensor|Expression|null $bias,
-    bool $training, float $momentum = 0.1, float $eps = 1e-5): array
+    bool|Expression $training, float $momentum = 0.1, float $eps = 1e-5): array
 {
+    if ($training instanceof Expression) {   /* (both, one chosen: training() of the layers) */
+        [$y, $m, $v] = batch_norm($x, $mean, $var, $weight, $bias, true, $momentum, $eps);
+        [$y0] = batch_norm($x, $mean, $var, $weight, $bias, false, $momentum, $eps);
+        return [\Skein\where($training, $y, $y0), \Skein\where($training, $m, $mean), \Skein\where($training, $v, $var)];
+    }
     $shape = $x->shape->toArray();
     $c = $shape[1];
     $at = array_fill(0, count($shape), 1);
@@ -152,7 +242,7 @@ function upsample_nearest2d(Tensor|Expression $x, int $scale): Expression
  */
 function lstm_cell(Tensor|Expression $x, Tensor|Expression $h, Tensor|Expression $c, array $p): array
 {
-    $z = linear($x, $p['weight_ih'], $p['bias_ih'] ?? null) + linear($h, $p['weight_hh'], $p['bias_hh'] ?? null);
+    $z = affine($x, $p['weight_ih'], $p['bias_ih'] ?? null) + affine($h, $p['weight_hh'], $p['bias_hh'] ?? null);
     $hs = $h->shape->toArray()[1];
     $gate = fn(int $k) => slice($z, [[null, null], [$k * $hs, ($k + 1) * $hs]]);
     $c = \Skein\sigmoid($gate(1)) * $c + \Skein\sigmoid($gate(0)) * \Skein\tanh($gate(2));
@@ -165,8 +255,8 @@ function lstm_cell(Tensor|Expression $x, Tensor|Expression $h, Tensor|Expression
  */
 function gru_cell(Tensor|Expression $x, Tensor|Expression $h, array $p): Expression
 {
-    $a = linear($x, $p['weight_ih'], $p['bias_ih'] ?? null);
-    $b = linear($h, $p['weight_hh'], $p['bias_hh'] ?? null);
+    $a = affine($x, $p['weight_ih'], $p['bias_ih'] ?? null);
+    $b = affine($h, $p['weight_hh'], $p['bias_hh'] ?? null);
     $hs = $h->shape->toArray()[1];
     $part = fn(Expression $z, int $k) => slice($z, [[null, null], [$k * $hs, ($k + 1) * $hs]]);
     $r = \Skein\sigmoid($part($a, 0) + $part($b, 0));
@@ -206,32 +296,32 @@ function gru(Tensor|Expression $x, array $p, Tensor|Expression|null $h0 = null):
 /** a two-layer MLP: linear, activation ('gelu', 'gelu_tanh', 'relu', 'silu'), linear; $p: fc1.weight, fc1.bias, fc2.weight, fc2.bias (biases optional) */
 function mlp(Tensor|Expression $x, array $p, string $activation = 'gelu'): Expression
 {
-    $h = linear($x, $p['fc1.weight'], $p['fc1.bias'] ?? null);
+    $h = affine($x, $p['fc1.weight'], $p['fc1.bias'] ?? null);
     $h = match ($activation) {
         'gelu' => gelu($h), 'gelu_tanh' => gelu($h, true), 'silu' => silu($h), 'relu' => \Skein\maximum($h, 0.0),
         default => throw new \ValueError("mlp(): no activation '$activation'"),
     };
-    return linear($h, $p['fc2.weight'], $p['fc2.bias'] ?? null);
+    return affine($h, $p['fc2.weight'], $p['fc2.bias'] ?? null);
 }
 
 /**
  * A pre-norm transformer block (GPT-2's): x + proj(attention(ln1(x))), then + mlp(ln2(...)); x [B, T, D], $heads heads, causal. $p: ln1.weight, ln1.bias,
  * attn.weight [3D, D], attn.bias, proj.weight, proj.bias, ln2.weight, ln2.bias, fc1.*, fc2.* (mlp()). Dropout ($rng, $dropout) after the attention
- * and the MLP when training. $masked: which keys each position may NOT look at (Bool [T, T] or [B, 1, T, T], true: masked, PyTorch's boolean attn_mask; an encoder's padding), as attention()'s.
+ * and the MLP when training ($training: a bool, or training()). $masked: which keys each position may NOT look at (Bool [T, T] or [B, 1, T, T], true: masked, PyTorch's boolean attn_mask; an encoder's padding), as attention()'s.
  */
 function transformer_block(Tensor|Expression $x, array $p, int $heads, bool $causal = true, ?Rng $rng = null, float $dropout = 0.0, string $activation = 'gelu_tanh',
-    Tensor|Expression|null $masked = null): Expression
+    Tensor|Expression|null $masked = null, bool|Expression $training = true): Expression
 {
     [$b, $t, $d] = $x->shape->toArray();
     $hd = intdiv($d, $heads);
-    $qkv = linear(layer_norm($x, $p['ln1.weight'], $p['ln1.bias'] ?? null), $p['attn.weight'], $p['attn.bias'] ?? null);
+    $qkv = affine(layer_norm($x, $p['ln1.weight'], $p['ln1.bias'] ?? null), $p['attn.weight'], $p['attn.bias'] ?? null);
     $part = fn(int $k) => permute_dims(reshape(slice($qkv, [[null, null], [null, null], [$k * $d, ($k + 1) * $d]]), [$b, $t, $heads, $hd]), [0, 2, 1, 3]);
     $a = reshape(permute_dims(attention($part(0), $part(1), $part(2), $masked, null, $causal), [0, 2, 1, 3]), [$b, $t, $d]);
-    $a = linear($a, $p['proj.weight'], $p['proj.bias'] ?? null);
-    if ($rng) $a = dropout($a, $dropout, $rng);
+    $a = affine($a, $p['proj.weight'], $p['proj.bias'] ?? null);
+    if ($rng) $a = dropout($a, $dropout, $rng, $training);
     $x = $x + $a;
     $m = mlp(layer_norm($x, $p['ln2.weight'], $p['ln2.bias'] ?? null), $p, $activation);
-    if ($rng) $m = dropout($m, $dropout, $rng);
+    if ($rng) $m = dropout($m, $dropout, $rng, $training);
     return $x + $m;
 }
 

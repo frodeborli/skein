@@ -1,14 +1,14 @@
 <?php
 namespace Skein\nn;
 
-use Buffers\Tensor;
-use Skein\Expression;
+use Buffers\DType;
+use Skein\{Expression, Input};
 
-/** torch.nn.SiLU: x sigmoid(x) */
-final class SiLU extends Layer
+/** torch.nn.SiLU: x sigmoid(x) of $input (default a hole 'x', Float32) */
+final class SiLU extends Expression
 {
-    public function __invoke(Tensor|Expression $x): Expression
+    public function __construct(Expression|string|null $input = null)
     {
-        return \Skein\silu($x);
+        parent::__construct(\Skein\silu(($input instanceof Expression ? $input : new Input($input ?? 'x', DType::Float32, null))));
     }
 }

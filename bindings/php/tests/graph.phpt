@@ -73,9 +73,9 @@ ValueError: Input 'c' is not used by the outputs
 ValueError: Input 'a' is listed twice
 ValueError: Input 'b' is not used by the outputs
 TypeError: The inputs must be a list of Skein\Input objects, string given
-ValueError: Two different inputs are named 'a'
-ValueError: Two different inputs are named 'a'
-ValueError: Two different inputs are named 'a'
+ValueError: Two different inputs are named 'a': name them apart (new Input('left', ...), a layer's input: new Linear(8, 4, input: 'left')), or pass one Input to both to share it
+ValueError: Two different inputs are named 'a': name them apart (new Input('left', ...), a layer's input: new Linear(8, 4, input: 'left')), or pass one Input to both to share it
+ValueError: Two different inputs are named 'a': name them apart (new Input('left', ...), a layer's input: new Linear(8, 4, input: 'left')), or pass one Input to both to share it
 Float32[110.0,240.0]Float32[99.0,198.0]
 Float32[99.0,198.0] ["Float32[99.0,198.0]","Float32[110.0,240.0]","Float32[99.0,198.0]"]
 ["Float32[99.0,198.0]"]["Float32[99.0,198.0]"]

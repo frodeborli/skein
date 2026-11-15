@@ -2,32 +2,31 @@
 namespace Skein\train;
 
 use Buffers\{Buffer, DType, Tensor};
-use Skein\{Expression, Graph, Input};
+use Skein\{Expression, Graph, Input, Parameter};
 use Skein\models\CausalLM;
-use Skein\nn\Layer;
 
 /**
- * Trains a model: one call of step() per batch. The model is layers (a Skein\nn\Layer), a Model (any function of trainable values) or a language
- * model (CausalLM); a batch is any named tensors, and the loss any function of the model's outputs and the batch.
+ * Trains a model: one call of step() per batch. The model is an Expression (layers built on each other: docs/glossary.md), a Graph of several
+ * outputs, or a language model (CausalLM). The Trainer finds the model's Parameters by walking it (Skein\nn\parameters()) and updates the
+ * trainable ones; the loss is any function of the model's output and the batch.
  *
- *   $net = new Net($rng);                                                       // examples/train_cnn.php
- *   $train = new Trainer($net, loss: fn($b) => cross_entropy($net($b['images']), $b['labels']));
- *
- *   $model = new Model($values, fn($p, $b) => ['scores' => ...]);              // examples/train_classifier.php
- *   $train = new Trainer($model,
- *       loss: fn($out, $batch) => Skein\cross_entropy($out['scores'], $batch['labels']),
- *       optimizer: new AdamW(lr: 1e-2, weightDecay: 1e-2, clipNorm: 1.0),
- *       schedule: Schedule::warmupCosine(lr: 1e-2, warmup: 3, steps: 40));
- *   foreach ($batches as $batch) $loss = $train->step($batch);   // $batch: ['points' => Tensor, 'labels' => Tensor]
+ *   $h = new Linear(8, 16);                    // hole 'x' [any, 8]
+ *   $y = new Linear(16, 4, relu($h));
+ *   $train = new Trainer($y, loss: fn($out, $batch) => mse_loss($out, $batch['y']), optimizer: new AdamW(lr: 0.01));
+ *   foreach ($batches as $batch) $loss = $train->step($batch);   // $batch: ['x' => Tensor, 'y' => Tensor]
+ *   $y->compute(['x' => $data]);              // not training: the trained Parameters, dropout off, batch norm with its running statistics
  *   $train->save('ckpt/');
- *   $train = Trainer::resume('ckpt/', loss: ..., model: $model);
+ *   $train = Trainer::resume('ckpt/', loss: ..., model: $y);
  *
- * A CausalLM (Skein\models\load($dir)) reads the batch's 'tokens' and gives 'logits'; Skein\text\next_token_batch() makes such batches.
+ * A batch fills the model's holes by name ('x'); its other entries are Inputs of the loss ($batch['y']). In a step the Parameter
+ * Skein\nn\training() is true (dropout on, batch norm with the batch's statistics), and the Parameters that are not trained but have an update
+ * (batch norm's running statistics, an Rng's counter) get their next values. A CausalLM (Skein\models\load($dir)) reads the batch's 'tokens' and
+ * gives 'logits'; Skein\text\next_token_batch() makes such batches.
  *
  * What it decides, each overridable by a named argument of the constructor:
  * - where it runs ($devices): every device of the ggml plugin (GPUs and the CPU), placed by the planner; else the reference backend;
  * - the dtype a CausalLM computes in ($precision): training_precision() of the fastest device (BFloat16, Float16, or Float32); the weights are
- *   kept and updated in Float32 when it is narrower (master weights). A Model computes as its function does, in the dtypes of its values;
+ *   kept and updated in Float32 when it is narrower (master weights). An Expression computes in the dtypes of its Parameters;
  * - loss scaling ($lossScaling): a LossScaler when the model computes in Float16, none otherwise;
  * - activation checkpointing ($checkpointLayers: each layer keeps only its input for the backward pass and computes its other values again there):
  *   on when the step does not fit the devices without it, or fits fewer of them with it (for a CausalLM that has it); placement()'s 'explain'
@@ -39,13 +38,15 @@ use Skein\nn\Layer;
  */
 final class Trainer
 {
-    /** the model being trained: the Model given, or the trainable copy of a CausalLM (CausalLM::trainable(): its parameters() are the weights), or the Model a Layer's layers make */
-    public readonly CausalLM|Model $model;
-    /** the layers given (a Layer), null: none; training writes into their weights and buffers */
-    public readonly ?Layer $layer;
+    /** the model being trained: the Expression or Graph given, or the trainable copy of a CausalLM (CausalLM::trainable(): its parameters() are the weights) */
+    public readonly CausalLM|Expression|Graph $model;
+    /** @var array<string, Parameter> an Expression's or a Graph's trainable Parameters, by name (Skein\nn\parameters()) */
+    public readonly array $parameters;
+    /** @var array<string, Parameter> its Parameters that are not trained (batch norm's running statistics, an Rng's counter), by name: a step writes their updates */
+    public readonly array $buffers;
     /** steps done so far */
     public int $steps = 0;
-    /** the dtype a CausalLM computes in (a Model: Float32 unless given; its function decides) */
+    /** the dtype a CausalLM computes in (an Expression: Float32 unless given; its Parameters decide) */
     public readonly DType $precision;
     public readonly ?LossScaler $lossScaler;
     /** the loss of the last step */
@@ -63,9 +64,9 @@ final class Trainer
     private array $checkpointWhy = [];
 
     /**
-     * @param \Closure $loss fn(array $out, array $batch): Expression, the loss to make smaller: $out the model's outputs (a CausalLM's 'logits':
-     *        [T, vocab] or [B, T, vocab]), $batch the batch's values as graph inputs, under the keys step() gets. A Layer: fn(array $batch), which
-     *        calls the layers itself (fn($b) => cross_entropy($net($b['images']), $b['labels']))
+     * @param \Closure $loss fn($out, array $batch): Expression, the loss to make smaller: $out the model's output (an Expression's: itself; a Graph's:
+     *        its outputs by name; a CausalLM's: ['logits' => [T, vocab] or [B, T, vocab]]), $batch the batch's entries as Expressions under the keys
+     *        step() gets (the model's own holes where they name one)
      * @param ?DType $precision the dtype a CausalLM computes in (null: measured, training_precision())
      * @param LossScaler|bool|null $lossScaling a scaler, false for none, null: one when the model computes in Float16
      * @param ?array $devices the devices to train on, as placement targets ("ggml:ggml-cuda:0", ...), or a map of them to memory caps
@@ -74,7 +75,7 @@ final class Trainer
      * @param ?bool $checkpointLayers activation checkpointing (CausalLM::$checkpointLayers) on or off; null: on when the step does not fit the
      *        devices without it or fits fewer devices with it (with a placement over devices; one backend: off)
      */
-    public function __construct(CausalLM|Model|Layer $model, private \Closure $loss, public readonly Optimizer $optimizer = new AdamW(), public readonly ?Schedule $schedule = null,
+    public function __construct(CausalLM|Expression|Graph $model, private \Closure $loss, public readonly Optimizer $optimizer = new AdamW(), public readonly ?Schedule $schedule = null,
         ?DType $precision = null, LossScaler|bool|null $lossScaling = null, ?array $devices = null, ?string $backend = null, array $options = [],
         public readonly ?bool $checkpointLayers = null)
     {
@@ -82,22 +83,21 @@ final class Trainer
         $this->precision = $precision ?? ($measure && $model instanceof CausalLM ? self::measuredPrecision($measure) : DType::Float32);
         $this->lossScaler = $lossScaling instanceof LossScaler ? $lossScaling : ($lossScaling === false || ($lossScaling === null && $this->precision !== DType::Float16) ? null : new LossScaler());
         $this->optimizer->lossScaler = $this->lossScaler;
-        $this->layer = $model instanceof Layer ? $model : null;
-        if ($model instanceof Layer) {   /* the layers as a Model: their weights the values (the same tensors), their buffers, their Rng; the loss calls the layers */
-            $user = $loss;
-            $model = new Model($model->parameters(), function (array $p, array $b, bool $training) use ($user) {
-                [$l, $buffers] = $this->layer->with($p, $training, fn() => $user($b));
-                return ['loss' => $l, 'buffers' => $buffers];
-            }, $model->buffers(), $model->rng());
-            $this->loss = fn(array $out) => $out['loss'];
-        }
         $this->model = $model instanceof CausalLM ? $model->trainable($this->precision) : $model;
+        if ($model instanceof CausalLM) {
+            $this->parameters = $this->buffers = [];
+        } else {
+            $all = \Skein\nn\parameters($model);
+            $this->parameters = array_filter($all, fn(Parameter $p) => $p->trainable);
+            $this->buffers = array_filter($all, fn(Parameter $p) => !$p->trainable && $p !== \Skein\nn\training());
+            if (!$this->parameters) throw new \ValueError('Trainer: the model has no trainable Parameters');
+        }
         $this->state = $this->optimizer->state($this->values());
     }
 
     /**
      * One training step on $batch (name => Tensor, or a list of ints for an Int64 vector): the loss before the update. A CausalLM reads 'tokens'
-     * ([T] or [B, T]); a Model's function reads what it reads; the other entries are for the loss.
+     * ([T] or [B, T]); an Expression its holes; the other entries are for the loss.
      */
     public function step(array $batch): float
     {
@@ -105,21 +105,19 @@ final class Trainer
         if ($this->model instanceof CausalLM && !isset($batch['tokens'])) throw new \ValueError("A batch for a language model needs 'tokens' (its input)");
         if ($this->schedule) $this->optimizer->lr = $this->schedule->lr($this->steps);
         $values = $this->values();
-        $model = $this->model instanceof Model ? $this->model->buffers + ($this->model->rng?->inputs() ?? []) : [];   /* (the rng's inputs: once its graph is made) */
-        $all = $values + $this->state + $batch + $model + $this->optimizer->inputs($this->steps + 1);
+        $all = $values + $this->state + $batch + $this->optimizer->inputs($this->steps + 1);
         try {
             $g = $this->graph($batch, $all);
-            if ($this->model instanceof Model) $model = $this->model->buffers + ($this->model->rng?->inputs() ?? []);
-            $also = $this->model instanceof Model ? array_intersect_key($this->model->buffers, $g->outputs) : [];   /* (new values computed from the old: written over them) */
-            $this->lastLoss = $this->optimizer->step($g, $values, $this->state, $this->steps + 1, array_intersect_key($batch + $model, $g->inputs), $also);
+            $also = [];
+            foreach ($this->buffers as $n => $p) if (isset($g->outputs["update.$n"])) $also["update.$n"] = $p->value;   /* (new values from the old: written over them) */
+            $this->lastLoss = $this->optimizer->step($g, $values, $this->state, $this->steps + 1, array_intersect_key($batch, $g->inputs), $also);
         } catch (\Skein\DoesNotFitException|\RuntimeException $e) {
             if (!$e instanceof \Skein\DoesNotFitException && !str_contains($e->getMessage(), 'no memory')) throw $e;
             $ck = $this->model instanceof CausalLM && $this->model->checkpointable() ? ($this->model->checkpointLayers ? 'activation checkpointing is on already' : 'activation checkpointing (checkpointLayers: true)') : 'activation checkpointing (this model has none)';
             $smaller = $this->model instanceof CausalLM ? 'fewer tokens per batch' : 'a smaller batch';
             throw new \RuntimeException("The training step does not fit the devices: {$e->getMessage()} To make it fit: $smaller, $ck, or another device (or a larger memory cap for one)", 0, $e);
         }
-        $this->lastInputs = array_intersect_key($all + $model, $g->inputs);
-        if ($this->model instanceof Model) $this->model->rng?->advance();
+        $this->lastInputs = array_intersect_key($all, $g->inputs);
         $this->steps++;
         return $this->lastLoss;
     }
@@ -132,11 +130,18 @@ final class Trainer
         $make = function (bool $ck) use ($batch): Graph {
             $in = [];
             $also = [];
-            if ($this->model instanceof Model) {
-                foreach ($batch as $k => $t) $in[$k] = new Input($k, $t->dtype, $t->shape->toArray());
-                $out = $this->model->outputs($in);
-                $also = $out['buffers'] ?? [];
-                unset($out['buffers']);
+            if (!$this->model instanceof CausalLM) {   /* the batch fills the model's holes; its other entries are Inputs of the loss */
+                $holes = $this->model instanceof Graph ? $this->model->inputs : (new Graph([$this->model]))->inputs;
+                foreach ($batch as $k => $t) $in[$k] = $holes[$k] ?? new Input($k, $t->dtype, $t->shape->toArray());
+                $out = $this->model instanceof Graph ? $this->model->outputs : $this->model;
+                $parts = ['loss' => ($this->loss)($out, $in)];
+                foreach ($this->buffers as $n => $p) if ($p->update !== null) $parts["update.$n"] = $p->update;
+                $step = new Graph($parts);
+                if (in_array(\Skein\nn\training(), $step->parameters, true)) $step = $step->withInputs(['training' => true]);   /* (a step trains: dropout on ...) */
+                $loss = $step->outputs['loss'];
+                unset($parts['loss']);
+                foreach ($parts as $k => $_) $also[$k] = $step->outputs[$k];
+                return $this->optimizer->graph($loss, $this->parameters, $also)->withBackend($this->backend, $this->options);
             } else {
                 $this->model->checkpointLayers = $ck;
                 $shape = $batch['tokens']->shape->toArray();
@@ -221,55 +226,58 @@ final class Trainer
     /** the values being trained, by name */
     public function values(): array
     {
-        return $this->model instanceof Model ? $this->model->values : $this->model->parameters();
+        return $this->model instanceof CausalLM ? $this->model->parameters() : array_map(fn(Parameter $p) => $p->value, $this->parameters);
     }
 
-    /** the Inputs that stand for them in the training graph */
+    /** the Inputs that stand for them in the training graph (a CausalLM's) */
     private function inputs(): array
     {
-        return $this->model instanceof Model ? array_intersect_key($this->model->inputs, $this->model->values) : $this->model->parameterInputs();
+        return $this->model->parameterInputs();
     }
 
-    /** writes the weights, the optimizer's state, the step, the optimizer's settings and the loss scale to the directory $dir (a Model: its buffers and its Rng's position too) */
+    /**
+     * writes the weights, the optimizer's state, the step, the optimizer's settings and the loss scale to the directory $dir (an Expression: its
+     * Parameters that are not trained too: batch norm's running statistics, an Rng's counter). Parameters are saved by name: two of one name
+     * (Skein\nn\parameters() calls the second "<name>#2") are an error: name the layers apart (name: 'fc1')
+     */
     public function save(string $dir): void
     {
+        foreach ($this->parameters + $this->buffers as $n => $_) if (str_contains($n, '#'))
+            throw new \ValueError("save(): two Parameters are named '" . preg_replace('/#\d+$/', '', $n) . "': name the layers apart (new Linear(8, 16, name: 'fc1'))");
         if (!is_dir($dir) && !mkdir($dir, 0777, true)) throw new \RuntimeException("Cannot make the directory $dir");
         $meta = ['trainer.precision' => $this->precision->name] + ($this->model instanceof CausalLM ? ['trainer.model' => (string)$this->model->source] : []);
         if ($this->lossScaler) $meta += ['trainer.loss_scale' => (string)$this->lossScaler->scale, 'trainer.loss_scale_skipped' => (string)$this->lossScaler->skipped];
         $g = end($this->graphs) ?: null;
         $buffers = [];
-        if ($this->model instanceof Model) foreach ($this->model->buffers as $k => $v) $buffers["buffer.$k"] = $v;
-        Checkpoint::save($this->values(), "$dir/checkpoint.safetensors", $this->steps, $this->state + $buffers, $this->model instanceof Model ? $this->model->rng : null, $this->optimizer, $meta, graph: $g);
+        foreach ($this->buffers as $k => $p) $buffers["buffer.$k"] = $p->value;
+        Checkpoint::save($this->values(), "$dir/checkpoint.safetensors", $this->steps, $this->state + $buffers, null, $this->optimizer, $meta, graph: $g);
     }
 
     /**
      * Continues the training saved in $dir: the same weights, optimizer state and settings, step count and loss scale. The loss (and a schedule)
-     * are code, so they are given again, and so is a Model (its function); a CausalLM defaults to the checkpoint's model directory. The other
-     * arguments are the constructor's.
+     * are code, so they are given again, and so is an Expression or a Graph (built again: its Parameters get the saved numbers by name); a CausalLM
+     * defaults to the checkpoint's model directory. The other arguments are the constructor's.
      */
-    public static function resume(string $dir, \Closure $loss, CausalLM|Model|Layer|null $model = null, ?Schedule $schedule = null, ?array $devices = null,
+    public static function resume(string $dir, \Closure $loss, CausalLM|Expression|Graph|null $model = null, ?Schedule $schedule = null, ?array $devices = null,
         ?string $backend = null, array $options = []): self
     {
         $c = Checkpoint::load("$dir/checkpoint.safetensors");
         $m = $c->metadata;
-        $model ??= \Skein\models\load($m['trainer.model'] ?? throw new \RuntimeException("$dir: the checkpoint does not say which model it trained (a Model: give it)"));
+        $model ??= \Skein\models\load($m['trainer.model'] ?? throw new \RuntimeException("$dir: the checkpoint does not say which model it trained (an Expression: give it)"));
         $opt = Optimizer::fromConfig($m['optimizer'], json_decode($m['optimizer.config'], true, 512, JSON_THROW_ON_ERROR));
         $scaler = isset($m['trainer.loss_scale']) ? new LossScaler((float)$m['trainer.loss_scale']) : false;
         if ($scaler) $scaler->skipped = (int)($m['trainer.loss_scale_skipped'] ?? 0);
-        if ($model instanceof Layer) {   /* (the layers get the saved values; the Trainer's Model is made of them) */
-            $saved = $c->values;
-            foreach ($c->state as $k => $v) if (str_starts_with($k, 'buffer.')) $saved[substr($k, 7)] = $v;
-            $model->load($saved);
-        }
         $t = new self($model, $loss, $opt, $schedule, constant(DType::class . '::' . $m['trainer.precision']), $scaler, $devices, $backend, $options);
         if ($ctx = $c->context()) $opt->context = $ctx;
-        $p = $t->values();
-        if (!$t->layer) foreach ($c->values as $k => $v) if (isset($p[$k])) { if ($t->model instanceof Model) $t->model->values[$k] = $v; else $t->model->weights->values[$k] = $v; }
-        foreach ($c->state as $k => $v) {
-            if (isset($t->state[$k])) $t->state[$k] = $v;
-            elseif (!$t->layer && str_starts_with($k, 'buffer.') && $t->model instanceof Model && isset($t->model->buffers[substr($k, 7)])) $t->model->buffers[substr($k, 7)] = $v;
+        if ($t->model instanceof CausalLM) {
+            $p = $t->values();
+            foreach ($c->values as $k => $v) if (isset($p[$k])) $t->model->weights->values[$k] = $v;
+        } else {
+            $saved = $c->values;
+            foreach ($c->state as $k => $v) if (str_starts_with($k, 'buffer.')) $saved[substr($k, 7)] = $v;
+            \Skein\nn\load_into($t->parameters + $t->buffers, $saved);
         }
-        if ($t->model instanceof Model && $t->model->rng && ($r = $c->rng())) [$t->model->rng->seed, $t->model->rng->offset] = [$r->seed, $r->offset];
+        foreach ($c->state as $k => $v) if (isset($t->state[$k])) $t->state[$k] = $v;
         $t->steps = $c->step;
         return $t;
     }

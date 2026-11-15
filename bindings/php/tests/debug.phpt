@@ -29,7 +29,7 @@ Skein\Expression Object
             [1] => 3
         )
 
-    [inputs] => Array
+    [operands] => Array
         (
             [0] => add
             [1] => x
@@ -64,7 +64,7 @@ Skein\Expression Object
             [0] => 3
         )
 
-    [inputs] => Array
+    [operands] => Array
         (
             [0] => add
             [1] => constant

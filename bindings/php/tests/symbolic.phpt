@@ -12,7 +12,7 @@ use function Skein\{add, mul, reshape, sum, matmul, slice, permute_dims, broadca
 $x = new Input('x', DType::Float32, [null, 3]);
 echo shape($x), $x->ndim, $x->dtype->name, $x->shape->concrete ? ' concrete' : ' symbolic', "\n";
 $d = $x->shape[0];
-echo get_debug_type($d), ' ', $d->op->name, ' ', $d->dtype->name, ' ', $d->ndim, ' ', json_encode($d->attributes), ' ', $d->inputs[0] === $x ? 'of x' : '?', ' ', $x->shape[1], "\n";
+echo get_debug_type($d), ' ', $d->op->name, ' ', $d->dtype->name, ' ', $d->ndim, ' ', json_encode($d->attributes), ' ', $d->operands[0] === $x ? 'of x' : '?', ' ', $x->shape[1], "\n";
 echo C($d, ['x' => T(DType::Float32, [5, 3])]), C($x->shape[0], ['x' => T(DType::Float32, [2, 3])]), "\n";
 // unknown dimensions propagate
 echo shape(add($x, $x)), shape(mul($x, T(DType::Float32, [3]))), shape(add($x, T(DType::Float32, [4, 3]))), shape(sum($x, 1)), shape(sum($x, 0)), shape(permute_dims($x, [1, 0])), shape(matmul($x, T(DType::Float32, [3, 5]))), shape(pad($x, [[1, 1], [0, 0]])), shape(flip($x)), shape(contiguous($x)), "\n";
@@ -34,7 +34,7 @@ echo C($r, ['x' => T(DType::Float32, [2, 3], [1, 2, 3, 4, 5, 6])]), "\n";
 echo C(Skein\sum($n), ['x' => T(DType::Float32, [2, 3])]), C(add($n, 1), ['x' => T(DType::Float32, [2, 3])]), C(mul($n, $n), ['x' => T(DType::Float32, [7, 3])]), "\n";
 // results of operations on symbolic shapes
 $z = add($x, 1);
-echo $z->shape[0]->op->name, ' ', $z->shape[0]->inputs[0] === $z ? 'dim of z' : '?', ' ', C($z->shape[0], ['x' => T(DType::Float32, [4, 3])]), "\n";
+echo $z->shape[0]->op->name, ' ', $z->shape[0]->operands[0] === $z ? 'dim of z' : '?', ' ', C($z->shape[0], ['x' => T(DType::Float32, [4, 3])]), "\n";
 // an unknown rank
 $u = new Input('u', DType::Float32);
 echo $u->dtype->name, ' ', E(fn() => $u->ndim), ' | ', E(fn() => $u->shape), "\n";

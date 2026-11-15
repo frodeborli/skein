@@ -1,18 +1,19 @@
 <?php
 /**
- * examples/train_cnn.php with nothing hidden: the same network as plain functions of a dictionary of weights, what the layer objects do
- * underneath. The weights and batch norm's running statistics are named values; the function gets them, the batch, and whether it trains, and
- * returns the scores and batch norm's new statistics (the step writes those over the old ones). Batch norm uses the batch's statistics while
- * training and its running ones afterwards; dropout is on while training and off afterwards.
+ * examples/train_cnn.php with nothing hidden: the same network written with Parameters and functions, what the layers do underneath. A Parameter
+ * is an Input that keeps its numbers (docs/glossary.md); the network is one Expression of them and of the hole 'images'. Batch norm's running
+ * statistics are Parameters that are not trained: their update is their next value, which the Trainer writes after each step. Batch norm and
+ * dropout read Skein\nn\training(): true in the Trainer's steps, false afterwards. With the same seed it prints what train_cnn.php prints.
  *
  *   php -d extension=buffers.so -d extension=skein.so examples/train_cnn_explained.php
  */
 require __DIR__ . '/../vendor/autoload.php';
 
 use Buffers\{Buffer, DType};
-use Skein\train\{AdamW, Model, Rng, Trainer};
-use function Skein\{cross_entropy, relu, reshape};
-use function Skein\nn\{conv2d, batch_norm, max_pool2d, avg_pool2d, dropout, linear};
+use Skein\{Input, Parameter};
+use Skein\train\{AdamW, Rng, Trainer};
+use function Skein\{cross_entropy, relu, reshape, seed};
+use function Skein\nn\{conv2d, batch_norm, max_pool2d, avg_pool2d, dropout, affine, training};
 use Skein\nn\init;
 
 // the data: 64 grey 8x8 images, half with a bright row, half with a bright column, plus noise; label 0 or 1
@@ -29,35 +30,38 @@ $batch = [
     'labels' => Buffer::fromString(pack('q*', ...$labels))->view(DType::Int64, [64]),
 ];
 
-// the weights, initialised as PyTorch's layers are (seeded); batch norm's running statistics are buffers: kept, not trained
-$rng = new Rng(seed: 1);
-$v = $buffers = [];
-[$v['conv1.weight'], $v['conv1.bias']] = init\conv2d(1, 8, 3, $rng);
-[$v['bn1.weight'], $v['bn1.bias'], $buffers['bn1.mean'], $buffers['bn1.var']] = init\batch_norm(8);
-[$v['conv2.weight'], $v['conv2.bias']] = init\conv2d(8, 16, 3, $rng);
-[$v['fc.weight'], $v['fc.bias']] = init\linear(16, 2, $rng);
+// the Parameters, initialised as PyTorch's layers are (seeded); batch norm's running statistics are not trained
+seed(1);
+$p = [];
+foreach ([['conv1', init\conv2d_weights(1, 8, 3)], ['conv2', init\conv2d_weights(8, 16, 3)], ['fc', init\linear_weights(16, 2)]] as [$name, [$w, $b]]) {
+    $p["$name.weight"] = new Parameter("$name.weight", $w);
+    $p["$name.bias"] = new Parameter("$name.bias", $b);
+}
+[$w, $b, $mean, $var] = init\batch_norm_weights(8);
+$p['bn1.weight'] = new Parameter('bn1.weight', $w);
+$p['bn1.bias'] = new Parameter('bn1.bias', $b);
+$p['bn1.running_mean'] = new Parameter('bn1.running_mean', $mean, trainable: false);
+$p['bn1.running_var'] = new Parameter('bn1.running_var', $var, trainable: false);
 
-// the model: weights and buffers ($p), a batch ($b), and whether it trains
-$dropoutRng = new Rng(seed: 2);
-$cnn = function (array $p, array $b, bool $training) use ($dropoutRng) {
-    $h = conv2d($b['images'], $p['conv1.weight'], $p['conv1.bias'], padding: 1);                                   // [N, 8, 8, 8]
-    [$h, $mean, $var] = batch_norm($h, $p['bn1.mean'], $p['bn1.var'], $p['bn1.weight'], $p['bn1.bias'], $training);
-    $h = max_pool2d(relu($h), 2);                                                                                   // [N, 8, 4, 4]
-    $h = relu(conv2d($h, $p['conv2.weight'], $p['conv2.bias'], padding: 1));                                     // [N, 16, 4, 4]
-    $h = reshape(avg_pool2d($h, 4), [$h->shape[0], 16]);                                                            // [N, 16]
-    $h = dropout($h, 0.2, $dropoutRng, $training);
-    return ['scores' => linear($h, $p['fc.weight'], $p['fc.bias']), 'buffers' => ['bn1.mean' => $mean, 'bn1.var' => $var]];
-};
-$model = new Model($v, $cnn, $buffers, rng: $dropoutRng);
+// the network: one Expression of the hole 'images' and the Parameters
+$images = new Input('images', DType::Float32, [64, 1, 8, 8]);
+$h = conv2d($images, $p['conv1.weight'], $p['conv1.bias'], padding: 1);                                        // [N, 8, 8, 8]
+[$h, $p['bn1.running_mean']->update, $p['bn1.running_var']->update] =
+    batch_norm($h, $p['bn1.running_mean'], $p['bn1.running_var'], $p['bn1.weight'], $p['bn1.bias'], training());  // (training: the batch's statistics)
+$h = max_pool2d(relu($h), 2);                                                                                   // [N, 8, 4, 4]
+$h = relu(conv2d($h, $p['conv2.weight'], $p['conv2.bias'], padding: 1));                                     // [N, 16, 4, 4]
+$h = reshape(avg_pool2d($h, 4), [64, 16]);                                                                      // [N, 16]
+$h = dropout($h, 0.2, Rng::default(), training());                                                              // (training: a mask)
+$scores = affine($h, $p['fc.weight'], $p['fc.bias']);                                                           // [N, 2]
 
-$train = new Trainer($model, loss: fn(array $out, array $b) => cross_entropy($out['scores'], $b['labels']), optimizer: new AdamW(lr: 0.01));
+$train = new Trainer($scores, loss: fn($scores, $b) => cross_entropy($scores, $b['labels']), optimizer: new AdamW(lr: 0.01));
 for ($step = 1; $step <= 60; $step++) {
     $loss = $train->step($batch);
     if ($step % 20 === 0) printf("step %2d: loss %.4f\n", $step, $loss);
 }
 
 // not training: batch norm with its running statistics, no dropout
-$scores = $model->run(['images' => $batch['images']])['scores']->toArray();
+$out = $scores->compute(['images' => $batch['images']])->toArray();
 $right = 0;
-foreach ($labels as $i => $label) $right += (int)(($scores[$i][1] > $scores[$i][0]) === ($label === 1));
+foreach ($labels as $i => $label) $right += (int)(($out[$i][1] > $out[$i][0]) === ($label === 1));
 printf("accuracy: %d of 64\n", $right);

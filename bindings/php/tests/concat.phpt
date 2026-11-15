@@ -15,7 +15,7 @@ echo C(concat([$a, $b])), C(concat([$a, T(DType::Int8, [2, 1], [7, 8])], -1)), C
 echo C(concat([$a])), C(concat([$a, T(DType::Int8, [0, 2])])), C(concat([$a, $a, $a], 1)), "\n";
 // one node, the dtype of the promotion, the shape of the sum
 $c = concat([$a, $b]);
-echo $c->op->name, ' ', $c->dtype->name, shape($c), ' ', json_encode($c->attributes), ' ', count($c->inputs), "\n";
+echo $c->op->name, ' ', $c->dtype->name, shape($c), ' ', json_encode($c->attributes), ' ', count($c->operands), "\n";
 // unknown and symbolic dimensions
 $x = new Input('x', DType::Float32, [null, 2]);
 $y = new Input('y', DType::Float32, [3, 2]);

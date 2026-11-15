@@ -271,6 +271,7 @@ bool ps_operand_from_zval(zval *arg, int argno, ps_operand *out)
 	case IS_OBJECT:
 		if (ps_is_expr(Z_OBJ_P(arg))) {
 			out->e = ps_expr_from(Z_OBJ_P(arg))->e;
+			if (!out->e) { zend_throw_error(NULL, "This %s was not built: its constructor must pass the Expression it built to parent::__construct()", ZSTR_VAL(Z_OBJCE_P(arg)->name)); return false; }
 			sk_expr_retain(out->e);
 			return true;
 		}

@@ -2,30 +2,33 @@
 namespace Skein\nn;
 
 use Buffers\Tensor;
-use Skein\Expression;
+use Skein\{Expression, Parameter};
 use Skein\train\Rng;
 
 /**
- * torch.nn.LSTM, one layer, sequence first: x [T, B, I]; [h0, c0]: the state ([B, H] each, zeros when null). Weights as PyTorch names them: weight_ih_l0 [4H, I], weight_hh_l0 [4H, H],
- * bias_ih_l0, bias_hh_l0 [4H], each U(-1/sqrt(H), 1/sqrt(H)) from $rng. Returns [outputs [T, B, H], h, c] (Skein\nn\lstm(): a scan)
+ * torch.nn.LSTM, one layer, sequence first, built on $input [T, B, I] (its shape known) from the state [$h0, $c0] ([B, H] each, zeros when null): a
+ * scan (Skein\nn\lstm()). The layer is the outputs [T, B, H]; outputs(): [outputs, h, c] (the last state). Parameters as PyTorch names them:
+ * weight_ih_l0 [4H, I], weight_hh_l0 [4H, H], bias_ih_l0, bias_hh_l0 [4H], each U(-1/sqrt(H), 1/sqrt(H)) from $rng
  */
-final class LSTM extends Layer
+final class LSTM extends Expression
 {
-    public Tensor|Expression $weight_ih_l0, $weight_hh_l0, $bias_ih_l0, $bias_hh_l0;
+    public Parameter $weight_ih_l0, $weight_hh_l0, $bias_ih_l0, $bias_hh_l0;
+    private array $results;
 
-    public function __construct(int $input, int $hidden, ?Rng $rng = null)
+    public function __construct(int $inputSize, int $hidden, Expression $input, Tensor|Expression|null $h0 = null, Tensor|Expression|null $c0 = null, ?Rng $rng = null, ?string $name = null)
     {
-        $rng ??= Rng::default();   // (none given: the library's generator, Skein\seed())
+        $n = $name === null ? '' : "$name.";
         $k = 1.0 / sqrt($hidden);
-        $this->weight_ih_l0 = init\uniform([4 * $hidden, $input], $rng, -$k, $k);
-        $this->weight_hh_l0 = init\uniform([4 * $hidden, $hidden], $rng, -$k, $k);
-        $this->bias_ih_l0 = init\uniform([4 * $hidden], $rng, -$k, $k);
-        $this->bias_hh_l0 = init\uniform([4 * $hidden], $rng, -$k, $k);
+        $this->weight_ih_l0 = new Parameter("{$n}weight_ih_l0", init\uniform([4 * $hidden, $inputSize], $rng, -$k, $k));
+        $this->weight_hh_l0 = new Parameter("{$n}weight_hh_l0", init\uniform([4 * $hidden, $hidden], $rng, -$k, $k));
+        $this->bias_ih_l0 = new Parameter("{$n}bias_ih_l0", init\uniform([4 * $hidden], $rng, -$k, $k));
+        $this->bias_hh_l0 = new Parameter("{$n}bias_hh_l0", init\uniform([4 * $hidden], $rng, -$k, $k));
+        $this->results = lstm($input, ['weight_ih' => $this->weight_ih_l0, 'weight_hh' => $this->weight_hh_l0, 'bias_ih' => $this->bias_ih_l0, 'bias_hh' => $this->bias_hh_l0], $h0, $c0);
+        parent::__construct($this->results[0]);
     }
 
-    public function __invoke(Tensor|Expression $x, Tensor|Expression|null $h0 = null, Tensor|Expression|null $c0 = null): array
+    public function outputs(): array
     {
-        $p = ['weight_ih' => $this->weight_ih_l0, 'weight_hh' => $this->weight_hh_l0, 'bias_ih' => $this->bias_ih_l0, 'bias_hh' => $this->bias_hh_l0];
-        return lstm($x, $p, $h0, $c0);
+        return [$this, $this->results[1], $this->results[2]];
     }
 }

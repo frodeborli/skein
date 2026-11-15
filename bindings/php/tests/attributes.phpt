@@ -15,7 +15,7 @@ $b = new Input('b', DType::Bool, [2, 3]);
 $p = new Input('p', DType::Int64, []);
 function enc($v) { return is_array($v) ? array_map('enc', $v) : ($v instanceof Expression ? '<' . ($v->name ?? $v->op->name) . '>' : $v); }
 function show(Expression $e): void {
-    echo str_pad($e->op->name, 18), str_pad($e->op->value, 20), str_pad($e->dtype?->name ?? 'null', 9), str_pad(shape($e), 8), json_encode(enc($e->attributes), JSON_PRESERVE_ZERO_FRACTION), ' ', count($e->inputs), "\n";
+    echo str_pad($e->op->name, 18), str_pad($e->op->value, 20), str_pad($e->dtype?->name ?? 'null', 9), str_pad(shape($e), 8), json_encode(enc($e->attributes), JSON_PRESERVE_ZERO_FRACTION), ' ', count($e->operands), "\n";
 }
 $u = new Input('u', DType::Float32, [null, 3]);
 foreach ([
@@ -29,14 +29,14 @@ foreach ([
 echo json_encode(array_map(fn($o) => $o->name, [$x, $i])), "\n";
 // operands are the same objects, scalars are Constants with their dtype
 $e = add($x, 2);
-echo $e->inputs[0] === $x ? 'same' : 'copy', ' ', $e->inputs[1]->op->name, ' ', $e->inputs[1]->dtype->name, ' ', json_encode($e->inputs[1]->attributes), ' ', json_encode($e->inputs[1]->inputs), "\n";
+echo $e->operands[0] === $x ? 'same' : 'copy', ' ', $e->operands[1]->op->name, ' ', $e->operands[1]->dtype->name, ' ', json_encode($e->operands[1]->attributes), ' ', json_encode($e->operands[1]->operands), "\n";
 $t = T(DType::Float32, [2, 3]);
 $e = add($x, $t);
-echo $e->inputs[1] === $t ? 'the tensor itself' : 'copy', "\n";
+echo $e->operands[1] === $t ? 'the tensor itself' : 'copy', "\n";
 // the dtype of constants: weak ones have none until the other operand is known
 $w = new Input('w');
 $e = add($w, 2.5);
-echo var_export($e->dtype, true), ' ', var_export($e->inputs[1]->dtype, true), ' ', json_encode($e->inputs[1]->attributes), "\n";
+echo var_export($e->dtype, true), ' ', var_export($e->operands[1]->dtype, true), ' ', json_encode($e->operands[1]->attributes), "\n";
 --EXPECT--
 Reshape           reshape             Float32  [3,2]   {"shape":[3,-1]} 1
 PermuteDims       permute_dims        Float32  [3,2]   {"axes":[1,0]} 1

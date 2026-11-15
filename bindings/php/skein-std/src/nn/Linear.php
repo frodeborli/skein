@@ -1,24 +1,26 @@
 <?php
 namespace Skein\nn;
 
-use Buffers\Tensor;
-use Skein\Expression;
+use Buffers\DType;
+use Skein\{Expression, Parameter, Input};
 use Skein\train\Rng;
 
-/** torch.nn.Linear: x W^T + b; weight [out, in], bias [out] (PyTorch's initialisation, from $rng) */
-final class Linear extends Layer
+/**
+ * torch.nn.Linear: x W^T + b (affine()), built on $input (an Expression, or the name of its hole; default a hole 'x' [any, in]). weight [out, in],
+ * bias [out]: PyTorch's initialisation (init\linear_weights()), from $rng (default the library's: Skein\seed()). $name: its Parameters' names
+ * (name: 'fc1': "fc1.weight", "fc1.bias"; null: "weight", "bias")
+ */
+final class Linear extends Expression
 {
-    public Tensor|Expression $weight;
-    public Tensor|Expression|null $bias;
+    public Parameter $weight;
+    public ?Parameter $bias = null;
 
-    public function __construct(int $in, int $out, ?Rng $rng = null, bool $bias = true)
+    public function __construct(int $in, int $out, Expression|string|null $input = null, bool $bias = true, ?Rng $rng = null, ?string $name = null)
     {
-        $rng ??= Rng::default();   // (none given: the library's generator, Skein\seed())
-        [$this->weight, $this->bias] = init\linear($in, $out, $rng, $bias);
-    }
-
-    public function __invoke(Tensor|Expression $x): Expression
-    {
-        return linear($x, $this->weight, $this->bias);
+        $n = $name === null ? '' : "$name.";
+        [$w, $b] = init\linear_weights($in, $out, $rng, $bias);
+        $this->weight = new Parameter("{$n}weight", $w);
+        if ($b) $this->bias = new Parameter("{$n}bias", $b);
+        parent::__construct(affine(($input instanceof Expression ? $input : new Input($input ?? 'x', DType::Float32, [null, $in])), $this->weight, $this->bias));
     }
 }

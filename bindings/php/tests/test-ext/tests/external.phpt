@@ -12,7 +12,7 @@ use function Skein\{add, mul};
 $x = new Input('x', DType::Float64, [2]);
 $w = new Input('w', DType::Float64, [2]);
 [$a, $b] = bgt_external([$x, $w], 2);
-echo $a->op->name, ' ', $a->dtype->name, shape($a), ' ', json_encode($a->attributes), ' ', $b->attributes['index'], ' ', $a->inputs[0] === $b->inputs[0] ? 'one node' : 'two nodes', ' ', $a->inputs[0]->op->name, ' ', json_encode($a->inputs[0]->attributes), count($a->inputs[0]->inputs), "\n";
+echo $a->op->name, ' ', $a->dtype->name, shape($a), ' ', json_encode($a->attributes), ' ', $b->attributes['index'], ' ', $a->operands[0] === $b->operands[0] ? 'one node' : 'two nodes', ' ', $a->operands[0]->op->name, ' ', json_encode($a->operands[0]->attributes), count($a->operands[0]->operands), "\n";
 // they are ordinary Expressions: the primitives compose with them, inputs are found by walking
 $g = new Graph(['y' => add($a, 1), 'z' => mul($b, $b)]);
 echo implode(',', array_keys($g->inputs)), "\n";
@@ -27,7 +27,7 @@ echo count(bgt_stats()) > 0 ? 'ran' : '', ' steps=', bgt_stats()['nsteps'], ' ni
 $g2 = $g->withInputs(['w' => T(DType::Float64, [2], [100, 200])]);
 echo implode(',', array_keys($g2->inputs)), ' ', json_encode(array_map(fn($t) => $t->dtype->name, $g2->withBackend('test')->compute(['x' => $in['x']]))), ' nparams=', bgt_stats()['nparams'], "\n";
 $e2 = $a->withInputs(['x' => 5.0]);
-echo $e2->op->name, ' ', $e2->inputs[0]->op->name, ' ', $a->inputs[0]->inputs[0] === $x ? 'original intact' : 'changed', "\n";
+echo $e2->op->name, ' ', $e2->operands[0]->op->name, ' ', $a->operands[0]->operands[0] === $x ? 'original intact' : 'changed', "\n";
 // the plan is keyed by the node's key: another payload with the same key shares it
 $c0 = bgt_stats()['compiles'];
 [$a2] = bgt_external([$x, $w]);

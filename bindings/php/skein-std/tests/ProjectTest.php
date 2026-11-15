@@ -157,8 +157,8 @@ t('project: weights one graph shares with another that also has its own: moved o
     $devs = project_ggml_devices();
     if (!$devs) { echo "     (skipped: no ggml backend)\n"; return; }
     $rng = new Skein\train\Rng(seed: 7);
-    [$w1] = Skein\nn\init\linear(64, 64, $rng, bias: false);
-    [$w2] = Skein\nn\init\linear(64, 32, $rng, bias: false);
+    [$w1] = Skein\nn\init\linear_weights(64, 64, $rng, bias: false);
+    [$w2] = Skein\nn\init\linear_weights(64, 32, $rng, bias: false);
     $x = new Skein\Input('x', DType::Float32, [4, 64]);
     $h = Skein\matmul($x, Skein\permute_dims($w1, [1, 0]));
     $xv = Skein\nn\init\uniform([4, 64], $rng, -1.0, 1.0);
@@ -700,7 +700,7 @@ function pipeline_graphs(int $S = 256): array
     $x = new Input('x', DType::Float32, [2, 1, $S, $S]); $t = new Input('t', DType::Int64, [2]); $cond = new Input('cond', DType::Float32, [2, 16]);
     $freqs = Buffers\Buffer::fromString(pack('g*', ...array_map(fn($i) => \exp(-\log(100.0) * $i / 4), range(0, 3))))->view(DType::Float32, [1, 4]);
     $ang = Skein\reshape(Skein\cast($t, DType::Float32), [2, 1]) * $freqs;
-    $temb = Skein\silu(Skein\nn\linear(Skein\concat([Skein\sin($ang), Skein\cos($ang)], 1), $u['time.weight'], $u['time.bias'])) + Skein\slice($cond, [[null, null], [0, 8]]);
+    $temb = Skein\silu(Skein\nn\affine(Skein\concat([Skein\sin($ang), Skein\cos($ang)], 1), $u['time.weight'], $u['time.bias'])) + Skein\slice($cond, [[null, null], [0, 8]]);
     $h1 = Skein\silu(Skein\nn\group_norm(Skein\nn\conv2d($x, $u['conv1.weight'], $u['conv1.bias'], padding: 1), 2, $u['gn1.weight'], $u['gn1.bias'])) + Skein\reshape($temb, [2, 8, 1, 1]);
     $mid = Skein\silu(Skein\nn\conv2d(Skein\nn\avg_pool2d($h1, 2), $u['conv2.weight'], $u['conv2.bias'], padding: 1));
     $eps = Skein\nn\conv2d(Skein\concat([Skein\nn\upsample_nearest2d($mid, 2), $h1], 1), $u['conv3.weight'], $u['conv3.bias'], padding: 1);
@@ -712,7 +712,7 @@ function pipeline_graphs(int $S = 256): array
     $v = $P('vae');
     $lat = new Input('x', DType::Float32, [2, 1, $S, $S]);
     $z = Skein\reshape($lat, [intdiv(2 * $S * $S, 4), 4]);
-    $vae = new Graph(['image' => Skein\nn\linear(Skein\tanh(Skein\nn\linear($z, $v['dec.weight'], $v['dec.bias'])), $v['out.weight'], $v['out.bias'])]);
+    $vae = new Graph(['image' => Skein\nn\affine(Skein\tanh(Skein\nn\affine($z, $v['dec.weight'], $v['dec.bias'])), $v['out.weight'], $v['out.bias'])]);
     return ['text' => $text, 'unet' => $unet, 'vae' => $vae];
 }
 

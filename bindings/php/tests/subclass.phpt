@@ -1,5 +1,5 @@
 --TEST--
-Expression, Input and Graph cannot be extended or implemented in PHP code
+A user class may extend Expression (a layer: it inherits Expression's TensorInterface), but not implement Buffers\TensorInterface itself
 --SKIPIF--
 <?php
 if (!extension_loaded('skein')) die('skip buffers_graph extension not loaded');
@@ -7,7 +7,11 @@ if (getenv('USE_ZEND_ALLOC') === '0') die('skip a fatal error leaves memory behi
 ?>
 --FILE--
 <?php
-class Mine extends Skein\Expression {}
+class Mine extends Skein\Expression { public function __construct() { parent::__construct(Skein\add(new Skein\Input('x'), 1)); } }
+var_dump(new Mine() instanceof Buffers\TensorInterface);
+eval('abstract class Other implements Buffers\TensorInterface {}');
 echo "not reached\n";
 --EXPECTF--
-Fatal error: Class Mine cannot implement interface Buffers\TensorInterface: only internal classes can implement it in %s on line %d
+bool(true)
+
+Fatal error: Class Other cannot implement interface Buffers\TensorInterface: only internal classes can implement it in %s on line %d

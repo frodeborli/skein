@@ -8,7 +8,8 @@
 #include "zend_interfaces.h"
 #include "skein_arginfo.h"
 
-zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_op;
+zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_parameter, *ps_ce_op;
+static uint32_t param_value_slot, param_serial;
 static zend_object_handlers expr_handlers;
 
 static const char *const op_cases[PS_OP_COUNT] = {
@@ -26,6 +27,7 @@ static zend_object *expr_create(zend_class_entry *ce)
 	ps_expr *x = zend_object_alloc(sizeof(ps_expr), ce);
 
 	zend_object_std_init(&x->std, ce);
+	object_properties_init(&x->std, ce);   /* (Parameter's properties, and a layer's: a user class's) */
 	x->std.handlers = &expr_handlers;
 	return &x->std;
 }
@@ -34,12 +36,90 @@ static void expr_free(zend_object *o)
 {
 	ps_expr *x = ps_expr_from(o);
 
+	if (x->keep) { zend_hash_destroy(x->keep); FREE_HASHTABLE(x->keep); x->keep = NULL; }
+	if (x->pname) { zend_string_release(x->pname); x->pname = NULL; }
+
 	if (x->e) {
 		if (sk_expr_binding_data(x->e) == o) sk_expr_set_binding_data(x->e, NULL);
 		sk_expr_release(x->e);
 	}
 	if (x->g) sk_graph_release(x->g);
 	zend_object_std_dtor(o);
+}
+
+/* an object that an expression built on it keeps: a Parameter, an object of a user class (a Layer), or one that keeps such */
+static bool keeper(zend_object *o)
+{
+	if (!ps_is_expr(o)) return false;
+	if (ps_is_parameter(o) || o->ce->type == ZEND_USER_CLASS) return true;
+	return ps_expr_from(o)->keep && zend_hash_num_elements(ps_expr_from(o)->keep);
+}
+
+static void keep_add(ps_expr *x, zend_object *o)
+{
+	zval z;
+
+	if (!x->keep) { ALLOC_HASHTABLE(x->keep); zend_hash_init(x->keep, 2, NULL, ZVAL_PTR_DTOR, 0); }
+	ZVAL_OBJ_COPY(&z, o);
+	zend_hash_next_index_insert(x->keep, &z);
+}
+
+/* x keeps the keepers among the objects of e's operands; an operand without an object (made inside libskein: withInputs(), a decomposition)
+ * is looked through, down to the nodes that have one */
+static void keep_operands(ps_expr *x, sk_expr *e)
+{
+	HashTable seen;
+	sk_expr **stack;
+	size_t n = 0, cap = 16;
+	zend_object *self = &x->std;
+
+	zend_hash_init(&seen, 8, NULL, NULL, 0);
+	stack = emalloc(cap * sizeof *stack);
+	stack[n++] = e;
+	while (n) {
+		sk_expr *c = stack[--n];
+		sk_expr_info info;
+
+		sk_expr_get_info(c, &info);
+		for (size_t i = 0; i < info.noperands; i++) {
+			sk_value v;
+			zend_object *o;
+
+			sk_expr_operand(c, i, &v);
+			if (!zend_hash_index_add_empty_element(&seen, PKEY(v.u.expr))) continue;
+			o = sk_expr_binding_data(v.u.expr);
+			if (o && o != self) { if (keeper(o)) keep_add(x, o); continue; }
+			if (n == cap) stack = erealloc(stack, (cap *= 2) * sizeof *stack);
+			stack[n++] = v.u.expr;
+		}
+	}
+	efree(stack);
+	zend_hash_destroy(&seen);
+}
+
+static HashTable *expr_get_gc(zend_object *o, zval **table, int *n)
+{
+	ps_expr *x = ps_expr_from(o);
+	zend_get_gc_buffer *buf;
+	zval *z;
+
+	if (!x->keep) return zend_std_get_gc(o, table, n);
+	buf = zend_get_gc_buffer_create();
+	ZEND_HASH_FOREACH_VAL(x->keep, z) zend_get_gc_buffer_add_zval(buf, z); ZEND_HASH_FOREACH_END();
+	if (!o->properties) for (int i = 0; i < o->ce->default_properties_count; i++) zend_get_gc_buffer_add_zval(buf, &o->properties_table[i]);
+	zend_get_gc_buffer_use(buf, table, n);
+	return o->properties;
+}
+
+zval *ps_parameter_value(zend_object *p) { return OBJ_PROP_NUM(p, param_value_slot); }
+
+/* Buffers\TensorInterface admits internal classes only (its properties are internal hooks); a user class that extends Expression (a layer)
+ * inherits Expression's hooks, so it is admitted here: the interface's check wrapped, not changed */
+static zend_result (*tensor_if_check)(zend_class_entry *iface, zend_class_entry *ce);
+static zend_result tensor_if_check_layers(zend_class_entry *iface, zend_class_entry *ce)
+{
+	if (ce->type == ZEND_USER_CLASS && ce->parent && instanceof_function(ce->parent, ps_ce_expression)) return SUCCESS;
+	return tensor_if_check ? tensor_if_check(iface, ce) : SUCCESS;
 }
 
 static int op_index(const sk_expr *e)
@@ -66,6 +146,7 @@ zend_object *ps_expr_object_as(sk_expr *e, int op)
 	x->e = e;
 	sk_expr_retain(e);
 	sk_expr_set_binding_data(e, o);
+	keep_operands(x, e);
 	if (PSG(eager_backend) && !PSG(eager_busy) && k != PS_OP_Input && k != PS_OP_Constant) {   /* eager mode: the operation runs now (if its inputs have values) */
 		sk_expr_info info;
 		sk_expr_get_info(e, &info);
@@ -111,7 +192,8 @@ static HashTable *expr_get_debug_info(zend_object *o, int *is_temp)
 	sk_expr_get_info(x->e, &info);
 	ZVAL_STRING(&z, info.op_name);
 	zend_hash_str_add_new(ht, "op", 2, &z);
-	if (op_index(x->e) == PS_OP_Input && info.name) { ZVAL_STRING(&z, info.name); zend_hash_str_add_new(ht, "name", 4, &z); }
+	if (x->pname) { ZVAL_STR_COPY(&z, x->pname); zend_hash_str_add_new(ht, "name", 4, &z); }
+	else if (op_index(x->e) == PS_OP_Input && info.name) { ZVAL_STRING(&z, info.name); zend_hash_str_add_new(ht, "name", 4, &z); }
 	if (info.dtype >= 0 && buffers_dtype_describe(info.dtype)) ZVAL_STRING(&z, buffers_dtype_describe(info.dtype)->value);
 	else if (info.dtype >= 0) ZVAL_STRING(&z, sk_dtype_name((sk_dtype)info.dtype));   /* a block format ("q4_1"): no Buffers dtype */
 	else ZVAL_NULL(&z);
@@ -134,10 +216,14 @@ static HashTable *expr_get_debug_info(zend_object *o, int *is_temp)
 			sk_expr_operand(x->e, i, &v);
 			sk_expr_get_info(v.u.expr, &ci);
 			if (!strcmp(ci.op_name, "tensor")) add_next_index_string(&l, "Tensor");
-			else if (!strcmp(ci.op_name, "input") && ci.name) add_next_index_string(&l, ci.name);
+			else if (!strcmp(ci.op_name, "input") && ci.name) {
+				zend_object *co = sk_expr_binding_data(v.u.expr);
+				if (ps_is_parameter(co) && ps_expr_from(co)->pname) add_next_index_str(&l, zend_string_copy(ps_expr_from(co)->pname));
+				else add_next_index_string(&l, ci.name);
+			}
 			else add_next_index_string(&l, ci.op_name);
 		}
-		zend_hash_str_add_new(ht, "inputs", 6, &l);
+		zend_hash_str_add_new(ht, "operands", 8, &l);
 	}
 	return ht;
 }
@@ -145,7 +231,7 @@ static HashTable *expr_get_debug_info(zend_object *o, int *is_temp)
 static zend_function *expr_get_constructor(zend_object *o)
 {
 	if (o->ce == ps_ce_expression) {
-		zend_throw_error(NULL, "Skein\\Expression cannot be instantiated: use the functions of the Skein namespace, or new Skein\\Input()");
+		zend_throw_error(NULL, "Skein\\Expression cannot be instantiated: use the functions of the Skein namespace, new Skein\\Input(), or a class that extends it (a layer)");
 		return NULL;
 	}
 	return zend_std_get_constructor(o);
@@ -204,7 +290,7 @@ static ZEND_NAMED_FUNCTION(hook_op)
 	RETURN_OBJ_COPY(zend_enum_get_case_cstr(ps_ce_op, op_cases[i]));
 }
 
-static ZEND_NAMED_FUNCTION(hook_inputs)
+static ZEND_NAMED_FUNCTION(hook_operands)
 {
 	sk_expr_info info;
 
@@ -455,6 +541,7 @@ static ZEND_NAMED_FUNCTION(hook_name)
 
 	ZEND_PARSE_PARAMETERS_NONE();
 	SELF_E();
+	if (ps_expr_from(Z_OBJ_P(ZEND_THIS))->pname) RETURN_STR_COPY(ps_expr_from(Z_OBJ_P(ZEND_THIS))->pname);
 	sk_expr_get_info(e, &info);
 	if (op_index(e) != PS_OP_Input || !info.name) RETURN_NULL();
 	RETURN_STRING(info.name);
@@ -600,6 +687,150 @@ PHP_METHOD(Skein_Expression, offsetUnset)
 	zend_throw_error(NULL, "An Expression is immutable; elements cannot be removed");
 }
 
+/* a class that extends Expression (a layer) becomes the expression it built: the same node, this object its object from now on (an Expression
+ * of the node made before stays usable; walking the graph, operands, finds this one) */
+/* this object becomes src, the Expression its constructor built */
+static void adopt(zval *this_, zend_object *src)
+{
+	ps_expr *x = ps_expr_from(Z_OBJ_P(this_)), *s = ps_expr_from(src);
+	if (x->e) { zend_throw_error(NULL, "This %s is already built", ZSTR_VAL(Z_OBJCE_P(this_)->name)); return; }
+	if (!s->e) { zend_throw_error(NULL, "The %s given was not built (its constructor did not call parent::__construct())", ZSTR_VAL(src->ce->name)); return; }
+	if (instanceof_function(src->ce, ps_ce_input) || op_index(s->e) == PS_OP_Input) {
+		zend_throw_error(NULL, "%s: an Input cannot be a layer's expression itself (a layer computes something of its input)", ZSTR_VAL(Z_OBJCE_P(this_)->name));
+		return;
+	}
+	zend_object *cur = sk_expr_binding_data(s->e);
+	x->e = s->e;
+	sk_expr_retain(x->e);
+	if (cur && keeper(cur)) keep_add(x, cur);   /* (what it keeps: the expression it was) */
+	else keep_operands(x, x->e);
+	sk_expr_set_binding_data(x->e, Z_OBJ_P(this_));
+}
+
+/* parent::__construct($expression): this object becomes it; parent::__construct('matmul', ['a' => $a, 'b' => $b], [...]): the operation, built by
+ * the function of that name in Skein\ with the operands and attributes as its arguments (by position or by parameter name) */
+PHP_METHOD(Skein_Expression, __construct)
+{
+	zend_object *src = NULL;
+	zend_string *op = NULL;
+	HashTable *operands = NULL, *attributes = NULL;
+
+	ZEND_PARSE_PARAMETERS_START(1, 3)
+		Z_PARAM_OBJ_OF_CLASS_OR_STR(src, ps_ce_expression, op)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_ARRAY_HT(operands)
+		Z_PARAM_ARRAY_HT(attributes)
+	ZEND_PARSE_PARAMETERS_END();
+	if (src) {
+		if ((operands && zend_hash_num_elements(operands)) || (attributes && zend_hash_num_elements(attributes))) {
+			zend_argument_value_error(2, "must be empty when an Expression is given (it is already built)");
+			RETURN_THROWS();
+		}
+		adopt(ZEND_THIS, src);
+		return;
+	}
+	zend_string *fname = zend_string_concat2("skein\\", sizeof "skein\\" - 1, ZSTR_VAL(op), ZSTR_LEN(op));
+	zend_string *lc = zend_string_tolower(fname);
+	zend_function *fn = zend_hash_find_ptr(EG(function_table), lc);
+	zend_string_release(lc);
+	zend_string_release(fname);
+	if (!fn || !ZSTR_LEN(op) || memchr(ZSTR_VAL(op), '\\', ZSTR_LEN(op))) { zend_argument_value_error(1, "is not an operation of Skein: no function Skein\\%s()", ZSTR_VAL(op)); RETURN_THROWS(); }
+	uint32_t n = 0;
+	zval *pos = NULL, *v, ret;
+	zend_string *k;
+	HashTable *named = NULL;
+	HashTable *parts[2] = { operands, attributes };
+	for (int t = 0; t < 2; t++) if (parts[t]) n += zend_hash_num_elements(parts[t]);
+	if (n) pos = safe_emalloc(n, sizeof(zval), 0);
+	n = 0;
+	for (int t = 0; t < 2; t++) {
+		if (!parts[t]) continue;
+		ZEND_HASH_FOREACH_STR_KEY_VAL(parts[t], k, v) {
+			if (k) { if (!named) named = zend_new_array(4); Z_TRY_ADDREF_P(v); zend_hash_update(named, k, v); }
+			else if (named) { zend_argument_value_error(t + 2, "has a positional value after a named one"); goto out; }
+			else ZVAL_COPY(&pos[n++], v);
+		} ZEND_HASH_FOREACH_END();
+	}
+	ZVAL_UNDEF(&ret);
+	zend_call_known_function(fn, NULL, NULL, &ret, n, pos, named);
+	if (!EG(exception)) {
+		if (Z_TYPE(ret) == IS_OBJECT && instanceof_function(Z_OBJCE(ret), ps_ce_expression)) adopt(ZEND_THIS, Z_OBJ(ret));
+		else zend_type_error("Skein\\%s() gives %s, not one Expression: a class of it cannot be built on it", ZSTR_VAL(op), zend_zval_value_name(&ret));
+	}
+	zval_ptr_dtor(&ret);
+out:
+	for (uint32_t i = 0; i < n; i++) zval_ptr_dtor(&pos[i]);
+	if (pos) efree(pos);
+	if (named) zend_array_release(named);
+}
+
+/* its numbers: compute() with nothing given; an Expression with open holes (Inputs that are not Parameters) says which */
+PHP_METHOD(Skein_Expression, getTensor)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	ps_expr *x = ps_expr_from(Z_OBJ_P(ZEND_THIS));
+	if (!self_expr(ZEND_THIS)) RETURN_THROWS();
+	if (!x->g) {
+		sk_named_expr out = { "result", x->e };
+		if (sk_graph_create(ps_ctx(), &out, 1, NULL, 0, &x->g) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	}
+	const sk_named_expr *ins;
+	size_t n;
+	smart_str open = {0};
+	sk_graph_inputs(x->g, &ins, &n);
+	for (size_t i = 0; i < n; i++) {
+		if (ps_is_parameter(sk_expr_binding_data(ins[i].expr))) continue;
+		smart_str_appends(&open, open.s ? "', '" : "'");
+		smart_str_appends(&open, ins[i].name);
+	}
+	if (open.s) {
+		smart_str_0(&open);
+		zend_value_error("getTensor(): the Expression has open holes (%s'): fill them with compute([...]) or withInputs([...])", ZSTR_VAL(open.s));
+		smart_str_free(&open);
+		RETURN_THROWS();
+	}
+	ps_compute_expr(Z_OBJ_P(ZEND_THIS), NULL, NULL, return_value);
+}
+
+PHP_METHOD(Skein_Parameter, __construct)
+{
+	ps_expr *x = ps_expr_from(Z_OBJ_P(ZEND_THIS));
+	zend_string *name;
+	zend_object *value;
+	bool trainable = true;
+	buffers_tensor_info ti;
+	sk_dim dims[BUFFERS_MAX_NDIM];
+	sk_expr *e;
+	char *unique;
+
+	ZEND_PARSE_PARAMETERS_START(2, 3)
+		Z_PARAM_STR(name)
+		Z_PARAM_OBJ(value)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_BOOL(trainable)
+	ZEND_PARSE_PARAMETERS_END();
+	if (x->e) { zend_throw_error(NULL, "Parameter is already constructed"); RETURN_THROWS(); }
+	if (ZSTR_LEN(name) == 0) { zend_argument_value_error(1, "must not be empty"); RETURN_THROWS(); }
+	if (!buffers_is_tensor(value)) { zend_argument_type_error(2, "must be a Buffers\\Tensor, %s given", ZSTR_VAL(value->ce->name)); RETURN_THROWS(); }
+	if (buffers_tensor_get_info(value, &ti) != SUCCESS) RETURN_THROWS();
+	memset(dims, 0, sizeof dims);
+	for (int i = 0; i < ti.ndim; i++) dims[i].value = ti.shape[i];
+	unique = emalloc(ZSTR_LEN(name) + 24);
+	snprintf(unique, ZSTR_LEN(name) + 24, "%s#%u", ZSTR_VAL(name), ++param_serial);
+	sk_status st = sk_input(ps_ctx(), unique, (sk_dtype)ti.dtype, ti.ndim, dims, &e);
+	efree(unique);
+	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	x->e = e;
+	x->pname = zend_string_copy(name);
+	sk_expr_set_binding_data(e, Z_OBJ_P(ZEND_THIS));
+	zval z;
+	ZVAL_OBJ_COPY(&z, value);
+	zend_update_property_ex(ps_ce_parameter, Z_OBJ_P(ZEND_THIS), ZSTR_KNOWN(ZEND_STR_VALUE), &z);
+	zval_ptr_dtor(&z);
+	ZVAL_BOOL(&z, trainable);
+	zend_update_property(ps_ce_parameter, Z_OBJ_P(ZEND_THIS), "trainable", 9, &z);
+}
+
 PHP_METHOD(Skein_Input, __construct)
 {
 	ps_expr *x = ps_expr_from(Z_OBJ_P(ZEND_THIS));
@@ -660,7 +891,7 @@ void ps_expr_minit(void)
 	zval v;
 	const buffers_virtual_prop props[] = {
 		{ "op", class_type("Skein\\Op", false), hook_op, ai_hook_op },
-		{ "inputs", (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY), hook_inputs, ai_hook_array },
+		{ "operands", (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY), hook_operands, ai_hook_array },
 		{ "attributes", (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY), hook_attributes, ai_hook_array },
 		{ "name", (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING | MAY_BE_NULL), hook_name, ai_hook_name },
 	};
@@ -680,6 +911,7 @@ void ps_expr_minit(void)
 	expr_handlers.do_operation = expr_do_operation;
 	expr_handlers.get_constructor = expr_get_constructor;
 	expr_handlers.get_debug_info = expr_get_debug_info;
+	expr_handlers.get_gc = expr_get_gc;
 
 	INIT_CLASS_ENTRY(ce, "Skein\\Expression", class_Skein_Expression_methods);
 	ps_ce_expression = zend_register_internal_class_ex(&ce, NULL);
@@ -688,9 +920,30 @@ void ps_expr_minit(void)
 	buffers_declare_virtual_props(ps_ce_expression, props, 4);
 	buffers_implement_tensor_interface(ps_ce_expression, hook_dtype, hook_shape, hook_ndim);
 	zend_class_implements(ps_ce_expression, 1, zend_ce_arrayaccess);
+	{
+		zend_class_entry *tif = buffers_get_class(BUFFERS_CE_TENSOR_INTERFACE);
+		if (tif && tif->interface_gets_implemented != tensor_if_check_layers) { tensor_if_check = tif->interface_gets_implemented; tif->interface_gets_implemented = tensor_if_check_layers; }
+	}
 
 	INIT_CLASS_ENTRY(ce, "Skein\\Input", class_Skein_Input_methods);
 	ps_ce_input = zend_register_internal_class_ex(&ce, ps_ce_expression);
-	ps_ce_input->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
+	ps_ce_input->ce_flags |= ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;   /* (not final: Parameter extends it) */
 	ps_ce_input->create_object = expr_create;
+
+	INIT_CLASS_ENTRY(ce, "Skein\\Parameter", class_Skein_Parameter_methods);
+	ps_ce_parameter = zend_register_internal_class_ex(&ce, ps_ce_input);
+	ps_ce_parameter->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
+	ps_ce_parameter->create_object = expr_create;
+	{
+		zval undef, f, n;
+		zend_string *pn;
+		ZVAL_UNDEF(&undef); ZVAL_TRUE(&f); ZVAL_NULL(&n);
+		pn = zend_string_init_interned("value", 5, 1);
+		zend_property_info *vi = zend_declare_typed_property(ps_ce_parameter, pn, &undef, ZEND_ACC_PUBLIC, NULL, class_type("Buffers\\Tensor", false));
+		param_value_slot = OBJ_PROP_TO_NUM(vi->offset);
+		pn = zend_string_init_interned("trainable", 9, 1);
+		zend_declare_typed_property(ps_ce_parameter, pn, &f, ZEND_ACC_PUBLIC, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_BOOL));
+		pn = zend_string_init_interned("update", 6, 1);
+		zend_declare_typed_property(ps_ce_parameter, pn, &n, ZEND_ACC_PUBLIC, NULL, class_type("Skein\\Expression", true));
+	}
 }

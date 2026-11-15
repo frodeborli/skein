@@ -90,7 +90,7 @@ function decoder_blocks(int $n): array
         if (!$e instanceof Skein\Expression || isset($seen[$e])) continue;
         $seen[$e] = true;
         $ops++;
-        foreach ($e->inputs as $i) $stack[] = $i;
+        foreach ($e->operands as $i) $stack[] = $i;
     }
     return [$h, $ops];
 }

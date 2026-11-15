@@ -42,7 +42,7 @@ echo C(where($b, $f16, 3)), "\n";
 echo C(where($b, true, false)), "\n";
 // the dtype of the expression is known when it is built
 $e = add($i8, 1.5);
-echo $e->dtype->name, ' ', $e->inputs[1]->dtype->name, ' ', $e->inputs[1]->op->name, "\n";
+echo $e->dtype->name, ' ', $e->operands[1]->dtype->name, ' ', $e->operands[1]->op->name, "\n";
 // two scalars alone
 echo C(add(1, 2)), ' ', C(add(1, 2.5)), ' ', C(Skein\neg(2)), ' ', C(Skein\bitwise_or(true, false)), "\n";
 echo E(fn() => add(true, true)), "\n";

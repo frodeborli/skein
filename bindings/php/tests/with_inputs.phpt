@@ -17,7 +17,7 @@ $tw = T(DType::Float32, [2], [10, 20]);
 $e = add(mul($x, $w), 1);
 // substitute by a tensor, an expression, a scalar
 $e1 = $e->withInputs(['w' => $tw]);
-echo C($e1, ['x' => $tx]), ' ', json_encode(array_map('nm', $e1->inputs[0]->inputs)), ' ', $e1->inputs[0]->inputs[1] === $tw ? 'tensor operand' : '?', "\n";
+echo C($e1, ['x' => $tx]), ' ', json_encode(array_map('nm', $e1->operands[0]->operands)), ' ', $e1->operands[0]->operands[1] === $tw ? 'tensor operand' : '?', "\n";
 $e2 = $e->withInputs(['x' => sub($w, 1)]);
 echo C($e2, ['w' => $tw]), "\n";
 $e3 = $e->withInputs(['x' => 3]);
@@ -25,12 +25,12 @@ echo C($e3, ['w' => $tw]), ' ', $e3->dtype->name, "\n";
 $e4 = $e->withInputs(['x' => 2.5, 'w' => $tx]);
 echo C($e4), ' ', $e4->dtype->name, "\n";
 // the original is unchanged; sharing is kept where nothing changed
-echo C($e, ['x' => $tx, 'w' => $tw]), ' ', $e->inputs[0]->inputs[0] === $x ? 'original intact' : 'changed', "\n";
+echo C($e, ['x' => $tx, 'w' => $tw]), ' ', $e->operands[0]->operands[0] === $x ? 'original intact' : 'changed', "\n";
 $unchanged = add($x, 1);
 echo $unchanged->withInputs(['x' => $x]) === $unchanged ? 'same object when nothing changed' : 'rebuilt', "\n";
 $sh = mul($x, $x);
 $r = add($sh, $sh)->withInputs(['x' => $tw]);
-echo $r->inputs[0] === $r->inputs[1] ? 'shared node stays shared' : 'duplicated', ' ', C($r), "\n";
+echo $r->operands[0] === $r->operands[1] ? 'shared node stays shared' : 'duplicated', ' ', C($r), "\n";
 // the substitute is checked by the same rules: errors surface on the line
 echo E(fn() => $e->withInputs(['w' => T(DType::Float32, [3])])), "\n", E(fn() => $e->withInputs(['nope' => 1])), "\n", E(fn() => $e->withInputs(['x' => 'a'])), "\n", E(fn() => $e->withInputs(['x' => T(DType::Float16, [2]), 'w' => T(DType::BFloat16, [2])])), "\n";
 // a bare input

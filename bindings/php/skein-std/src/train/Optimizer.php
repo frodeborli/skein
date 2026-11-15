@@ -213,7 +213,7 @@ abstract class Optimizer
         }
         $finite = null;
         if (isset($graph->outputs['finite'])) $into['finite'] = $finite = (new Buffer(4))->view(DType::Float32, []);
-        $graph->computeInto($into, $values + $state + $data + array_intersect_key($this->inputs($t), $graph->inputs));
+        $graph->computeInto($into, array_intersect_key($values + $state + $data + $this->inputs($t), $graph->inputs));   /* (Parameters bind themselves: not inputs) */
         if ($finite && $this->lossScaler) $this->lossScaler->update($finite->value > 0);
         return (float)$loss->value;
     }
@@ -230,7 +230,7 @@ abstract class Optimizer
         $l = 0.0;
         foreach ($batches as $data) {
             $loss = (new Buffer(8))->view($gradients->outputs['loss']->dtype, []);
-            $gradients->computeInto(['loss' => $loss] + $acc, $values + $acc + $data);
+            $gradients->computeInto(['loss' => $loss] + $acc, array_intersect_key($values + $acc + $data, $gradients->inputs));
             $l += (float)$loss->value;
         }
         $into = [];
@@ -238,7 +238,7 @@ abstract class Optimizer
             $into[$name] = $v;
             foreach ($this->slots() as $k) if (isset($state["$k.$name"])) $into["$k.$name"] = $state["$k.$name"];
         }
-        $apply->computeInto($into, $values + $state + $acc + array_intersect_key($this->inputs($t, count($batches)), $apply->inputs));
+        $apply->computeInto($into, array_intersect_key($values + $state + $acc + $this->inputs($t, count($batches)), $apply->inputs));
         return $l / count($batches);
     }
 }

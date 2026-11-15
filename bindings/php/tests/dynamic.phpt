@@ -14,7 +14,7 @@ use function Skein\{slice, update_slice, add, sum};
 $x = T(DType::Int32, [5], [0, 1, 2, 3, 4]);
 $pos = new Input('pos', DType::Int64, []);
 $e = slice($x, [[$pos, 3]]);
-echo shape($e), ' ', json_encode(array_map('nm', $e->inputs)), ' ';
+echo shape($e), ' ', json_encode(array_map('nm', $e->operands)), ' ';
 foreach ([0, 1, 2, 3, 4, 7, -1, -5, -9] as $p) echo C($e, ['pos' => T(DType::Int64, [], [$p])]);
 echo "\n";
 $f = slice($x, [[$pos, add($pos, 2)]]);
@@ -29,7 +29,7 @@ $step = new Input('step', DType::Float32, [1, 2]);
 $p = new Input('p', DType::Int32, []);
 $u = update_slice($cache, $step, [$p, 0]);
 echo shape($u), $u->dtype->name, ' ', C($u, ['step' => T(DType::Float32, [1, 2], [7, 8]), 'p' => T(DType::Int32, [], [2])]), "\n";
-echo json_encode($u->attributes['start'][1]), get_debug_type($u->attributes['start'][0]), ' ', json_encode(array_map('nm', $u->inputs)), "\n";
+echo json_encode($u->attributes['start'][1]), get_debug_type($u->attributes['start'][0]), ' ', json_encode(array_map('nm', $u->operands)), "\n";
 // the update is functional: the source keeps its contents, and a chain of updates builds up
 $state = $cache;
 foreach ([0, 1, 2] as $k) {

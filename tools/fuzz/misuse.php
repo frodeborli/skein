@@ -440,12 +440,9 @@ function misuse_cases(string $set): array
 
     /* Trainer::step() */
     $trainer = function (string $t) {
-        $rng = new Skein\train\Rng(seed: 7);
-        $v = [];
-        [$v['w'], $v['b']] = Skein\nn\init\linear(2, 2, $rng);
-        $model = new Skein\train\Model($v, fn(array $p, array $b) => ['scores' => Skein\nn\linear($b['points'], $p['w'], $p['b'])]);
+        $model = new Skein\nn\Linear(2, 2, 'points', rng: new Skein\train\Rng(seed: 7));
         $opts = match (true) { $t === 'reference' => ['backend' => 'reference'], $t === 'pjrt' => ['backend' => 'pjrt'], default => ['devices' => ["ggml:$t"]] };
-        return new Skein\train\Trainer(...['model' => $model, 'loss' => fn(array $o, array $b) => Skein\cross_entropy($o['scores'], $b['labels']), 'optimizer' => new Skein\train\SGD(lr: 0.1)] + $opts);
+        return new Skein\train\Trainer(...['model' => $model, 'loss' => fn($scores, array $b) => Skein\cross_entropy($scores, $b['labels']), 'optimizer' => new Skein\train\SGD(lr: 0.1)] + $opts);
     };
     $pts = fn(array $shape, string $kind = 'n') => make_input(['dtype' => 'Float32', 'shape' => $shape, 'kind' => $kind]);
     $lab = fn(array $vals) => Buffer::fromString(pack('q*', ...$vals))->view(DType::Int64, [count($vals)]);

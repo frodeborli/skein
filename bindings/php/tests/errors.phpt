@@ -30,7 +30,7 @@ $in = new Input('a');
 echo E(fn() => $in->__construct('b')), "\n";
 // read-only properties
 $e = add($x, 1);
-foreach (['op', 'inputs', 'attributes', 'dtype', 'shape', 'ndim', 'name'] as $p) echo E(function () use ($e, $p) { $e->$p = 1; }), "\n";
+foreach (['op', 'operands', 'attributes', 'dtype', 'shape', 'ndim', 'name'] as $p) echo E(function () use ($e, $p) { $e->$p = 1; }), "\n";
 echo E(function () use ($e) { unset($e->op); }), "\n";
 echo E(function () use ($e) { $e[0] = 1; }), "\n", E(function () use ($e) { unset($e[0]); }), "\n", E(function () use ($e) { $e[] = 1; }), "\n", E(fn() => $e['a']), "\n", E(fn() => $e[1.5]), "\n", E(fn() => $e[5]), "\n", E(fn() => $e[-1]), "\n", var_export(isset($e[0]), true), var_export(isset($e['a']), true), "\n";
 --EXPECT--
@@ -95,7 +95,7 @@ TypeError: Cannot promote Float16 and BFloat16: two different low-precision type
 TypeError: Cannot promote Float8E4M3 and Float8E5M2: two different low-precision types need an explicit cast(); cast() one operand to the other's type, or both to Float32 (cast($x, DType::Float32))
 TypeError: Cannot promote Float16 and BFloat16: two different low-precision types need an explicit cast(); cast() one operand to the other's type, or both to Float32 (cast($x, DType::Float32))
 "Float32"
-Error: Skein\Expression cannot be instantiated: use the functions of the Skein namespace, or new Skein\Input()
+Error: Skein\Expression cannot be instantiated: use the functions of the Skein namespace, new Skein\Input(), or a class that extends it (a layer)
 Error: Trying to clone an uncloneable object of class Skein\Expression
 Exception: Serialization of 'Skein\Expression' is not allowed
 Error: Cannot create dynamic property Skein\Input::$undefined
@@ -106,7 +106,7 @@ ValueError: Skein\Input::__construct(): Argument #3 ($shape) must have at most 8
 ArgumentCountError: Skein\Input::__construct() expects at least 1 argument, 0 given
 Error: Input is already constructed
 Error: Property Skein\Expression::$op is read-only
-Error: Property Skein\Expression::$inputs is read-only
+Error: Property Skein\Expression::$operands is read-only
 Error: Property Skein\Expression::$attributes is read-only
 Error: Property Skein\Expression::$dtype is read-only
 Error: Property Skein\Expression::$shape is read-only

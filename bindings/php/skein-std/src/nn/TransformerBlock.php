@@ -2,35 +2,45 @@
 namespace Skein\nn;
 
 use Buffers\Tensor;
-use Skein\Expression;
+use Skein\{Expression, Parameter};
 use Skein\train\Rng;
+use function Skein\{attention, gelu, permute_dims, reshape, silu, slice};
 
 /**
- * A pre-norm transformer block (GPT-2's; Skein\nn\transformer_block()): x [B, T, D] + proj(attention(ln1(x))), then + fc2(act(fc1(ln2(...)))). Children
- * ln1, attn (D -> 3D: q, k, v), proj, ln2, fc1 (D -> $hidden), fc2, and drop when $dropout > 0 (with $rng). $masked: which keys each position may NOT look at (true: masked, as PyTorch's attn_mask)
+ * A pre-norm transformer block (GPT-2's; the same operations as Skein\nn\transformer_block()) built on $input [B, T, D] (its shape known):
+ * x + proj(attention(ln1(x))), then + fc2(act(fc1(ln2(...)))). Its layers ln1, attn (D -> 3D: q, k, v), proj, ln2, fc1 (D -> $hidden), fc2; with
+ * $dropout > 0 dropout after the attention and the MLP in training (training()), the masks from $rng. $masked: which keys each position may NOT
+ * look at (true: masked, as PyTorch's attn_mask). $name: its Parameters' prefix (name: 'blocks.0': "blocks.0.ln1.weight", ...)
  */
-final class TransformerBlock extends Layer
+final class TransformerBlock extends Expression
 {
     public LayerNorm $ln1, $ln2;
     public Linear $attn, $proj, $fc1, $fc2;
-    public ?Dropout $drop = null;
 
-    public function __construct(int $dim, public readonly int $heads, ?Rng $rng = null, ?int $hidden = null, public readonly bool $causal = false, float $dropout = 0.0,
-        public readonly string $activation = 'gelu_tanh')
+    public function __construct(int $dim, public readonly int $heads, Expression $input, ?int $hidden = null, public readonly bool $causal = false, float $dropout = 0.0,
+        public readonly string $activation = 'gelu_tanh', Tensor|Expression|null $masked = null, ?Rng $rng = null, ?string $name = null)
     {
-        $rng ??= Rng::default();   // (none given: the library's generator, Skein\seed())
-        $this->ln1 = new LayerNorm($dim);
-        $this->attn = new Linear($dim, 3 * $dim, $rng);
-        $this->proj = new Linear($dim, $dim, $rng);
-        $this->ln2 = new LayerNorm($dim);
-        $this->fc1 = new Linear($dim, $hidden ?? 4 * $dim, $rng);
-        $this->fc2 = new Linear($hidden ?? 4 * $dim, $dim, $rng);
-        if ($dropout > 0) $this->drop = new Dropout($dropout, $rng);
-    }
-
-    public function __invoke(Tensor|Expression $x, Tensor|Expression|null $masked = null): Expression
-    {
-        $drop = $this->drop && $this->training ? $this->drop : null;
-        return transformer_block($x, $this->parameters(), $this->heads, $this->causal, $drop?->rng, $drop?->p ?? 0.0, $this->activation, $masked);
+        $rng ??= Rng::default();
+        $n = $name === null ? '' : "$name.";
+        $hidden ??= 4 * $dim;
+        [$b, $t, $d] = $input->shape->toArray();
+        $hd = intdiv($d, $heads);
+        /* (the starting values drawn in transformer_block()'s order of the old layer: ln1, attn, proj, ln2, fc1, fc2) */
+        $this->ln1 = new LayerNorm($dim, $input, name: "{$n}ln1");
+        $this->attn = new Linear($dim, 3 * $dim, $this->ln1, rng: $rng, name: "{$n}attn");
+        $part = fn(int $k) => permute_dims(reshape(slice($this->attn, [[null, null], [null, null], [$k * $d, ($k + 1) * $d]]), [$b, $t, $heads, $hd]), [0, 2, 1, 3]);
+        $a = reshape(permute_dims(attention($part(0), $part(1), $part(2), $masked, null, $causal), [0, 2, 1, 3]), [$b, $t, $d]);
+        $this->proj = new Linear($dim, $dim, $a, rng: $rng, name: "{$n}proj");
+        $a = $dropout > 0 ? dropout($this->proj, $dropout, $rng, training()) : $this->proj;
+        $x = $input + $a;
+        $this->ln2 = new LayerNorm($dim, $x, name: "{$n}ln2");
+        $this->fc1 = new Linear($dim, $hidden, $this->ln2, rng: $rng, name: "{$n}fc1");
+        $h = match ($activation) {
+            'gelu' => gelu($this->fc1), 'gelu_tanh' => gelu($this->fc1, true), 'silu' => silu($this->fc1), 'relu' => \Skein\maximum($this->fc1, 0.0),
+            default => throw new \ValueError("TransformerBlock: no activation '$activation'"),
+        };
+        $this->fc2 = new Linear($hidden, $dim, $h, rng: $rng, name: "{$n}fc2");
+        $m = $dropout > 0 ? dropout($this->fc2, $dropout, $rng, training()) : $this->fc2;
+        parent::__construct($x + $m);
     }
 }

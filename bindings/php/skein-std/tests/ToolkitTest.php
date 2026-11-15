@@ -21,8 +21,8 @@ function toolkit_problem(int $rows = 16): array
     $p = [];
     foreach ($r['shapes'] as $k => $sh) $p[$k] = new Input($k, DType::Float64, $sh);
     $x = new Input('x', DType::Float64, [$rows, 6]); $y = new Input('y', DType::Float64, [$rows, 3]);
-    $h = Skein\tanh(Skein\nn\linear($x, $p['w1'], $p['b1']));
-    $d = Skein\nn\linear($h, $p['w2'], $p['b2']) - $y;
+    $h = Skein\tanh(Skein\nn\affine($x, $p['w1'], $p['b1']));
+    $d = Skein\nn\affine($h, $p['w2'], $p['b2']) - $y;
     $loss = Skein\mean($d * $d);
     $vals = [];
     foreach ($r['shapes'] as $k => $sh) $vals[$k] = f64($r['init'][$k], $sh);
@@ -108,7 +108,7 @@ t('toolkit: initialisation (PyTorch\'s formulas: xavier, kaiming, nn.Linear\'s d
     $n = flat(Skein\nn\init\kaiming_normal([512, 256], $rng, 0.0, 'fan_in', 'relu'));
     $mean = array_sum($n) / count($n); $var = array_sum(array_map(fn($v) => ($v - $mean) ** 2, $n)) / count($n);
     close([$mean, sqrt($var)], [0.0, sqrt(2.0) / 16.0], 2e-3, 'kaiming_normal moments');
-    [$lw, $lb] = Skein\nn\init\linear(64, 32, $rng);
+    [$lw, $lb] = Skein\nn\init\linear_weights(64, 32, $rng);
     check(max(array_map('abs', flat($lw))) <= 0.125 && max(array_map('abs', flat($lb))) <= 0.125, 'nn.Linear bounds');
     $r1 = new Skein\train\Rng(7, 100); $r2 = new Skein\train\Rng(7, 100);
     check(flat(Skein\nn\init\normal([33], $r1)) === flat(Skein\nn\init\normal([33], $r2)) && $r1->offset === 100 + Skein\random_blocks([33], 2), 'reproducible, the offset moved');
@@ -119,10 +119,10 @@ t('toolkit: dropout keeps each value with 1 - p and scales by 1 / (1 - p); its m
     $x = new Input('x', DType::Float32, [4000]);
     $g = new Graph(['y' => Skein\nn\dropout($x, 0.25, $rng)]);
     $ones = F(array_fill(0, 4000, 1.0), [4000]);
-    $a = flat($g->compute(['x' => $ones] + $rng->inputs())[0]);
-    $b = flat($g->compute(['x' => $ones] + $rng->inputs())[0]);
+    $a = flat($g->compute(['x' => $ones])[0]);
+    $b = flat($g->compute(['x' => $ones])[0]);
     $rng->advance();
-    $c = flat($g->compute(['x' => $ones] + $rng->inputs())[0]);
+    $c = flat($g->compute(['x' => $ones])[0]);
     $kept = count(array_filter($a, fn($v) => $v > 0));
     check(abs($kept / 4000 - 0.75) < 0.03 && abs(max($a) - 1 / 0.75) < 1e-6, "kept $kept");
     check($a === $b && $a !== $c, 'the same mask for one offset, another after advance()');
@@ -143,8 +143,8 @@ function toolkit_resumable(string $backend, int $from, int $steps, ?string $resu
     $p = [];
     foreach ($r['shapes'] as $k => $sh) $p[$k] = new Input($k, DType::Float64, $sh);
     $x = new Input('x', DType::Float64, [16, 6]); $y = new Input('y', DType::Float64, [16, 3]);
-    $h = Skein\nn\dropout(Skein\tanh(Skein\nn\linear($x, $p['w1'], $p['b1'])), 0.2, $rng);
-    $d = Skein\nn\linear($h, $p['w2'], $p['b2']) - $y;
+    $h = Skein\nn\dropout(Skein\tanh(Skein\nn\affine($x, $p['w1'], $p['b1'])), 0.2, $rng);
+    $d = Skein\nn\affine($h, $p['w2'], $p['b2']) - $y;
     $opt = new AdamW(1e-2, weightDecay: 1e-2);
     $opt->clipNorm = 0.5;
     if ($resume) $opt->context = $c->context();   /* (the policy the checkpoint recorded, pinned) */
@@ -155,7 +155,7 @@ function toolkit_resumable(string $backend, int $from, int $steps, ?string $resu
     $l = [];
     for ($k = $from; $k < $from + $steps; $k++) {
         $opt->lr = $s->lr($k);
-        $l[] = $opt->step($g, $vals, $st, $k + 1, $data + $rng->inputs());
+        $l[] = $opt->step($g, $vals, $st, $k + 1, $data);
         $rng->advance();
     }
     if ($save) Skein\train\Checkpoint::save($vals, $save, $from + $steps, $st, $rng, $opt, graph: $g);

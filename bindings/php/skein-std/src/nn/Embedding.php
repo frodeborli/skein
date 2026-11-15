@@ -1,23 +1,19 @@
 <?php
 namespace Skein\nn;
 
-use Buffers\Tensor;
-use Skein\Expression;
+use Buffers\DType;
+use Skein\{Expression, Parameter, Input};
 use Skein\train\Rng;
 
-/** torch.nn.Embedding: the rows of weight [num, dim] (normal(0, 1), from $rng) at integer ids */
-final class Embedding extends Layer
+/** torch.nn.Embedding: the rows of weight [num, dim] (normal(0, 1), from $rng) at the integer ids $input (default a hole 'ids', Int64 [any]) */
+final class Embedding extends Expression
 {
-    public Tensor|Expression $weight;
+    public Parameter $weight;
 
-    public function __construct(int $num, int $dim, ?Rng $rng = null)
+    public function __construct(int $num, int $dim, Expression|string|null $input = null, ?Rng $rng = null, ?string $name = null)
     {
-        $rng ??= Rng::default();   // (none given: the library's generator, Skein\seed())
-        $this->weight = init\normal([$num, $dim], $rng);
-    }
-
-    public function __invoke(Tensor|Expression $ids): Expression
-    {
-        return embedding($ids, $this->weight);
+        $n = $name === null ? '' : "$name.";
+        $this->weight = new Parameter("{$n}weight", init\normal([$num, $dim], $rng));
+        parent::__construct(embedding($input instanceof Expression ? $input : new Input($input ?? 'ids', DType::Int64, [null]), $this->weight));
     }
 }

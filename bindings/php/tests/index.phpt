@@ -23,7 +23,7 @@ echo E(fn() => $x[3]), "\n", E(fn() => $x[-1]), "\n", E(fn() => $x['a']), "\n", 
 echo E(fn() => $s[5]->compute(['s' => T(DType::Float32, [2, 3, 2])])), "\n";
 echo var_export(isset($x[1]), true), var_export(isset($x[1.5]), true), var_export(isset($x['a']), true), "\n";
 // lazy
-echo json_encode(array_map('nm', $x[1]->inputs)), json_encode($x[1]->inputs[0]->attributes), "\n";
+echo json_encode(array_map('nm', $x[1]->operands)), json_encode($x[1]->operands[0]->attributes), "\n";
 // negative index and offsets of the first axis
 $f = new Input('f', DType::Float64, [4]);
 echo C($f[3], ['f' => T(DType::Float64, [4], [1, 2, 3, 4])]), shape($f[0]), $f[0]->ndim, "\n";

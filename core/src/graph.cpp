@@ -119,7 +119,7 @@ Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim
 		if (x->op == SKOP_INPUT) {
 			auto it = names.find(x->name);
 
-			if (it != names.end() && it->second != x) { fail(SK_E_VALUE, "Two different inputs are named '%s'", x->name); return nullptr; }
+			if (it != names.end() && it->second != x) { fail(SK_E_VALUE, "Two different inputs are named '%s': name them apart (new Input('left', ...), a layer's input: new Linear(8, 4, input: 'left')), or pass one Input to both to share it", x->name); return nullptr; }
 			names[x->name] = x;
 			s.kind = SK_STEP_INPUT;
 			s.index = (int32_t)b->names.size();
@@ -1183,6 +1183,7 @@ static std::shared_ptr<Compiled> specialised(sk_graph *g, Bound *b, BackendRec *
 	std::vector<int64_t> dims;
 	std::vector<std::vector<int64_t>> ivs;
 	std::vector<bool> sread;
+	Err perr;
 	auto signature = [&](const std::vector<bool> &sr) {
 		std::string sig = "\x01shapes";
 		for (const DLManagedTensorVersioned *t : rp.ins) {
@@ -1201,7 +1202,8 @@ static std::shared_ptr<Compiled> specialised(sk_graph *g, Bound *b, BackendRec *
 	}
 	propagate(p, rp.params.empty() ? nullptr : rp.params.data(), b->scalars.empty() ? nullptr : b->scalars.data(),
 		[&](const sk_step &s, int a) -> int64_t { const DLManagedTensorVersioned *t = rp.ins[s.index]; return t && a < t->dl_tensor.ndim ? t->dl_tensor.shape[a] : -1; },
-		dims, &ivs, &sread);
+		dims, &ivs, &sread, &perr);
+	if (perr.st != SK_OK) { fail(perr.st, "%s", perr.msg); return nullptr; }
 	b->spec_sread = sread; b->spec_sread_known = true;
 	std::string sig = signature(sread);
 	bool changed = false;
@@ -1736,7 +1738,7 @@ static bool discover(sk_graph *g)
 		if (x->op != SKOP_INPUT) continue;
 		auto it = names.find(x->name);
 		if (it != names.end()) {
-			if (it->second != x) { fail(SK_E_VALUE, "Two different inputs are named '%s'", x->name); return false; }
+			if (it->second != x) { fail(SK_E_VALUE, "Two different inputs are named '%s': name them apart (new Input('left', ...), a layer's input: new Linear(8, 4, input: 'left')), or pass one Input to both to share it", x->name); return false; }
 			continue;
 		}
 		names[x->name] = x;

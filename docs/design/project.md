@@ -561,6 +561,15 @@ What happens:
 Ordered; each step depends on the ones before it unless noted. No step changes behaviour for code that does not use a project, except
 step 3, which is the point.
 
+Status after round 57: skein-std rebuilt on docs/glossary.md (Frode's v3, approved 2026-11-15). Everything computed is an Expression; a
+`Skein\Parameter` is an Input that keeps its numbers; a layer is an Expression built with its own Parameters, on its input (or a hole of its
+own), and there is no `Layer` class (Frode's amendment); its `name:` names its Parameters (PyTorch's state_dict names); `Skein\train\Model`, `Sequential`
+and the callable layer objects are gone. The Trainer takes an Expression, a Graph or a CausalLM and finds the Parameters by walking. The
+families (MLP, CNN, ViT, BERT, LSTM+GRU, UNet, VAE) are one style now and give the same losses as before to the bit on every target. Before
+that, the 27B's decode was back at r55's speed: the index guard of round 56 is skipped where the program shows an index's range, shared
+between readers of one index and cheaper, and topk() of NaN on ggml is a flag (an error after the run) instead of two selects over the
+vocabulary. Nothing in the project API changed.
+
 Status after round 56: no input may crash the process. tools/fuzz/misuse.sh (README-PHP.md, "Misuse and untrusted input") runs about
 16,000 seeded wrong calls, corrupt files and edge values on every target in child processes; the fast set is in the suites, the full set in
 the gates. What it found was fixed, each with a regression test (bindings/php/tests/r56_misuse.phpt, tests/ggml/r56_misuse.phpt,

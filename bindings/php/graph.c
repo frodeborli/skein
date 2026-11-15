@@ -11,7 +11,8 @@ static zend_object_handlers graph_handlers;
 
 typedef struct {
 	HashTable outs;                      /* name => Expression|Tensor, declared order (the values as given) */
-	HashTable ins;                       /* name => Input, discovery order (or the explicit order) */
+	HashTable ins;                       /* name => Input (not a Parameter), discovery order (or the explicit order) */
+	HashTable params;                    /* the Parameters, discovery order */
 	HashTable dims;                      /* withDimensions(): name => [min, opt, max] */
 	zend_string *backend;
 	HashTable *options;                  /* withBackend() */
@@ -31,6 +32,7 @@ static zend_object *graph_create(zend_class_entry *ce)
 	g->std.handlers = &graph_handlers;
 	zend_hash_init(&g->outs, 4, NULL, ZVAL_PTR_DTOR, 0);
 	zend_hash_init(&g->ins, 4, NULL, ZVAL_PTR_DTOR, 0);
+	zend_hash_init(&g->params, 4, NULL, ZVAL_PTR_DTOR, 0);
 	zend_hash_init(&g->dims, 2, NULL, ZVAL_PTR_DTOR, 0);
 	ZVAL_UNDEF(&g->waiter);
 	return &g->std;
@@ -42,6 +44,7 @@ static void graph_free(zend_object *o)
 
 	zend_hash_destroy(&g->outs);
 	zend_hash_destroy(&g->ins);
+	zend_hash_destroy(&g->params);
 	zend_hash_destroy(&g->dims);
 	if (g->backend) zend_string_release(g->backend);
 	if (g->options) zend_array_release(g->options);
@@ -94,6 +97,78 @@ void ps_bindings_free(sk_binding *b, uint32_t n, zend_string **names, ps_operand
 	if (b) efree(b);
 	if (names) efree(names);
 	if (ops) efree(ops);
+}
+
+bool ps_bindings_with_parameters(sk_graph *g, HashTable *bindings, bool values, HashTable **out)
+{
+	const sk_named_expr *ins;
+	size_t n;
+	HashTable *r = NULL, *named = NULL;
+
+	*out = NULL;
+	sk_graph_inputs(g, &ins, &n);
+	for (size_t i = 0; i < n; i++) {
+		zend_object *o = sk_expr_binding_data(ins[i].expr);
+		zval c, *by;
+
+		if (!ps_is_parameter(o)) continue;
+		if (!r) r = bindings ? zend_array_dup(bindings) : zend_new_array(4);
+		if (zend_symtable_str_exists(r, ins[i].name, strlen(ins[i].name))) continue;   /* (bound by its name in the graph) */
+		zend_string *pn = ps_expr_from(o)->pname;
+		by = pn && bindings ? zend_symtable_find(bindings, pn) : NULL;
+		if (by) {
+			bool hole = false;
+			for (size_t j = 0; j < n; j++) {
+				zend_object *q = sk_expr_binding_data(ins[j].expr);
+				if (j != i && ps_is_parameter(q) && ps_expr_from(q)->pname && zend_string_equals(ps_expr_from(q)->pname, pn)) {
+					zend_value_error("Two Parameters of this graph are named '%s': give the one to replace by its object (withInputs() of the expression that reads it), or name them apart", ZSTR_VAL(pn));
+					goto fail;
+				}
+				if (!ps_is_parameter(q) && !strcmp(ins[j].name, ZSTR_VAL(pn))) hole = true;
+			}
+			if (!hole) {
+				ZVAL_COPY(&c, by);
+				zend_symtable_str_update(r, ins[i].name, strlen(ins[i].name), &c);
+				if (!named) named = zend_new_array(2);
+				zend_hash_add_empty_element(named, pn);
+				continue;
+			}
+		}
+		if (!values) continue;
+		zval *v = ps_parameter_value(o);
+		if (Z_ISUNDEF_P(v)) { zend_throw_error(NULL, "The Parameter '%s' has no value", pn ? ZSTR_VAL(pn) : ins[i].name); goto fail; }
+		{   /* (its value of the dtype and shape it was made with: said by its own name) */
+			buffers_tensor_info ti;
+			sk_expr_info xi;
+			sk_expr_get_info(ins[i].expr, &xi);
+			if (buffers_tensor_get_info(Z_OBJ_P(v), &ti) != SUCCESS) goto fail;
+			bool same = ti.dtype == (int)xi.dtype && ti.ndim == xi.ndim;
+			for (int a = 0; same && a < ti.ndim; a++) same = xi.dims[a].value < 0 || xi.dims[a].value == ti.shape[a];
+			if (!same) {
+				smart_str w = {0}, h = {0};
+				for (int a = 0; a < xi.ndim; a++) { smart_str_appends(&w, a ? ", " : ""); smart_str_append_long(&w, xi.dims[a].value); }
+				for (int a = 0; a < ti.ndim; a++) { smart_str_appends(&h, a ? ", " : ""); smart_str_append_long(&h, ti.shape[a]); }
+				smart_str_0(&w); smart_str_0(&h);
+				zend_value_error("The Parameter '%s' is %s [%s]; its value now is %s [%s] (a Parameter's dtype and shape are fixed: make a new one)",
+					pn ? ZSTR_VAL(pn) : ins[i].name, sk_dtype_name((sk_dtype)xi.dtype), w.s ? ZSTR_VAL(w.s) : "", sk_dtype_name((sk_dtype)ti.dtype), h.s ? ZSTR_VAL(h.s) : "");
+				smart_str_free(&w); smart_str_free(&h);
+				goto fail;
+			}
+		}
+		ZVAL_COPY(&c, v);
+		zend_symtable_str_update(r, ins[i].name, strlen(ins[i].name), &c);
+	}
+	if (named) {
+		zend_string *k;
+		ZEND_HASH_FOREACH_STR_KEY(named, k) zend_symtable_del(r, k); ZEND_HASH_FOREACH_END();
+		zend_array_release(named);
+	}
+	*out = r;
+	return true;
+fail:
+	if (named) zend_array_release(named);
+	if (r) zend_array_release(r);
+	return false;
 }
 
 /* ---- running ---- */
@@ -256,8 +331,11 @@ static void run_graph(sk_graph *g, HashTable *options, HashTable *bindings, cons
 	DLManagedTensorVersioned **dstp = NULL, **res = NULL;
 	zval *waiter;
 
+	HashTable *withp = NULL;
 	memset(&ri, 0, sizeof ri);
-	if (!apply_ini_backend() || !run_inputs_make(bindings, g, &ri)) goto out;
+	if (!apply_ini_backend() || !ps_bindings_with_parameters(g, bindings, true, &withp)) goto out;
+	if (withp) bindings = withp;
+	if (!run_inputs_make(bindings, g, &ri)) goto out;
 	memset(&o, 0, sizeof o);
 	o.struct_size = sizeof o;
 	o.outputs = names;
@@ -353,6 +431,7 @@ static void run_graph(sk_graph *g, HashTable *options, HashTable *bindings, cons
 out:
 	if (job) sk_job_release(job);
 	run_inputs_free(&ri);
+	if (withp) zend_array_release(withp);
 	if (dst) efree(dst);
 	if (dstp) efree(dstp);
 }
@@ -388,9 +467,17 @@ sk_expr *ps_expr_with_inputs(sk_expr *e, HashTable *bindings)
 	zend_string **names;
 	ps_operand *ops;
 	sk_expr *r = NULL;
+	sk_graph *g;
+	HashTable *withp = NULL;
+	sk_named_expr out = { "result", e };
 
-	if (ps_bindings(bindings, &b, &n, &names, &ops) && sk_expr_with_inputs(e, b, n, &r) != SK_OK) { ps_throw(); r = NULL; }
+	if (sk_graph_create(ps_ctx(), &out, 1, NULL, 0, &g) != SK_OK) { ps_throw(); return NULL; }   /* (its inputs: a Parameter's name stands for it) */
+	bool ok = ps_bindings_with_parameters(g, bindings, false, &withp);
+	sk_graph_release(g);
+	if (!ok) return NULL;
+	if (ps_bindings(withp ? withp : bindings, &b, &n, &names, &ops) && sk_expr_with_inputs(e, b, n, &r) != SK_OK) { ps_throw(); r = NULL; }
 	ps_bindings_free(b, n, names, ops);
+	if (withp) zend_array_release(withp);
 	return r;
 }
 
@@ -403,12 +490,14 @@ static void graph_fill_inputs(ps_graph *g)
 	size_t n;
 
 	zend_hash_clean(&g->ins);
+	zend_hash_clean(&g->params);
 	sk_graph_inputs(g->g, &ins, &n);
 	for (size_t i = 0; i < n; i++) {
 		zval z;
 
 		ZVAL_OBJ(&z, ps_expr_object(ins[i].expr));
-		zend_symtable_str_update(&g->ins, ins[i].name, strlen(ins[i].name), &z);
+		if (ps_is_parameter(Z_OBJ(z))) zend_hash_next_index_insert(&g->params, &z);
+		else zend_symtable_str_update(&g->ins, ins[i].name, strlen(ins[i].name), &z);
 	}
 }
 
@@ -472,7 +561,7 @@ PHP_METHOD(Skein_Graph, __construct)
 		ins = ecalloc(zend_hash_num_elements(explicit_ins) + 1, sizeof *ins);
 		ZEND_HASH_FOREACH_VAL(explicit_ins, e) {
 			ZVAL_DEREF(e);
-			if (Z_TYPE_P(e) != IS_OBJECT || Z_OBJCE_P(e) != ps_ce_input || !ps_expr_from(Z_OBJ_P(e))->e) {
+			if (Z_TYPE_P(e) != IS_OBJECT || !instanceof_function(Z_OBJCE_P(e), ps_ce_input) || !ps_expr_from(Z_OBJ_P(e))->e) {
 				zend_type_error("The inputs must be a list of Skein\\Input objects, %s given", zend_zval_type_name(e));
 				goto fail;
 			}
@@ -669,12 +758,17 @@ PHP_METHOD(Skein_Graph, withInputs)
 
 	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_ARRAY_HT(ht) ZEND_PARSE_PARAMETERS_END();
 	if (!graph_of(ZEND_THIS)) RETURN_THROWS();
+	HashTable *withp = NULL;
+	if (!ps_bindings_with_parameters(g->g, ht, false, &withp)) RETURN_THROWS();
+	if (withp) ht = withp;
 	if (!ps_bindings(ht, &b, &n, &names, &ops) || sk_graph_with_inputs(g->g, b, n, &ng) != SK_OK) {
 		if (!EG(exception)) ps_throw();
 		ps_bindings_free(b, n, names, ops);
+		if (withp) zend_array_release(withp);
 		RETURN_THROWS();
 	}
 	ps_bindings_free(b, n, names, ops);
+	if (withp) zend_array_release(withp);
 	r = graph_derive(g, ng, false);
 	sk_graph_outputs(ng, &outs, &nout);
 	ZEND_HASH_FOREACH_KEY_VAL(&g->outs, h, k, v) {   /* the outputs, keyed as before */
@@ -796,7 +890,9 @@ PHP_METHOD(Skein_Graph, eager)
 	char **opts; size_t nopts;
 	if (!spec_of(backend, options, &spec, &opts, &nopts)) { ps_free_options(opts, nopts); RETURN_THROWS(); }
 	run_inputs ri;
-	if (!run_inputs_make(bindings, g->g, &ri)) { run_inputs_free(&ri); ps_free_options(opts, nopts); RETURN_THROWS(); }
+	HashTable *withp = NULL;
+	memset(&ri, 0, sizeof ri);
+	if (!ps_bindings_with_parameters(g->g, bindings, true, &withp) || !run_inputs_make(withp ? withp : bindings, g->g, &ri)) { run_inputs_free(&ri); if (withp) zend_array_release(withp); ps_free_options(opts, nopts); RETURN_THROWS(); }
 	const sk_named_expr *outs; size_t n;
 	sk_graph_outputs(g->g, &outs, &n);
 	DLManagedTensorVersioned **res = ecalloc(n ? n : 1, sizeof *res);
@@ -819,6 +915,7 @@ PHP_METHOD(Skein_Graph, eager)
 	}
 	efree(res);
 	run_inputs_free(&ri);
+	if (withp) zend_array_release(withp);
 	ps_free_options(opts, nopts);
 	if (EG(exception)) RETURN_THROWS();
 }
@@ -880,13 +977,16 @@ PHP_METHOD(Skein_Graph, findNonFinite)
 	char **opts; size_t nopts;
 	if (!spec_of(backend, options, &spec, &opts, &nopts)) { ps_free_options(opts, nopts); RETURN_THROWS(); }
 	run_inputs ri;
-	if (!run_inputs_make(bindings, g->g, &ri)) { run_inputs_free(&ri); ps_free_options(opts, nopts); RETURN_THROWS(); }
+	HashTable *withp = NULL;
+	memset(&ri, 0, sizeof ri);
+	if (!ps_bindings_with_parameters(g->g, bindings, true, &withp) || !run_inputs_make(withp ? withp : bindings, g->g, &ri)) { run_inputs_free(&ri); if (withp) zend_array_release(withp); ps_free_options(opts, nopts); RETURN_THROWS(); }
 	sk_eager_options eo;
 	memset(&eo, 0, sizeof eo);
 	eo.struct_size = sizeof eo; eo.backend = &spec;
 	char *json = NULL;
 	sk_status st = sk_graph_find_nonfinite(g->g, ri.b, ri.n, &eo, &json);
 	run_inputs_free(&ri);
+	if (withp) zend_array_release(withp);
 	ps_free_options(opts, nopts);
 	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
 	php_json_decode_ex(return_value, json, strlen(json), PHP_JSON_OBJECT_AS_ARRAY, 64);
@@ -1168,6 +1268,7 @@ PHP_METHOD(Skein_Graph, withDimensions)
 }
 
 static ZEND_NAMED_FUNCTION(hook_inputs) { ZEND_PARSE_PARAMETERS_NONE(); RETURN_ARR(zend_array_dup(&graph_from(Z_OBJ_P(ZEND_THIS))->ins)); }
+static ZEND_NAMED_FUNCTION(hook_parameters) { ZEND_PARSE_PARAMETERS_NONE(); RETURN_ARR(zend_array_dup(&graph_from(Z_OBJ_P(ZEND_THIS))->params)); }
 static ZEND_NAMED_FUNCTION(hook_outputs) { ZEND_PARSE_PARAMETERS_NONE(); RETURN_ARR(zend_array_dup(&graph_from(Z_OBJ_P(ZEND_THIS))->outs)); }
 
 static ZEND_NAMED_FUNCTION(hook_dimensions)
@@ -1223,6 +1324,7 @@ void ps_graph_minit(void)
 		{ "inputs", (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY), hook_inputs, ai_graph_hook_array },
 		{ "outputs", (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY), hook_outputs, ai_graph_hook_array },
 		{ "dimensions", (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY), hook_dimensions, ai_graph_hook_array },
+		{ "parameters", (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY), hook_parameters, ai_graph_hook_array },
 	};
 
 	memcpy(&graph_handlers, &std_object_handlers, sizeof graph_handlers);
@@ -1233,5 +1335,5 @@ void ps_graph_minit(void)
 	ps_ce_graph = zend_register_internal_class_ex(&ce, NULL);
 	ps_ce_graph->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
 	ps_ce_graph->create_object = graph_create;
-	buffers_declare_virtual_props(ps_ce_graph, props, 3);
+	buffers_declare_virtual_props(ps_ce_graph, props, 4);
 }

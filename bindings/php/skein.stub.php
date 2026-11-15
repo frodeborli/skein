@@ -96,13 +96,14 @@ enum Op: string
 }
 
 /**
- * One lazy tensor-valued computation: an operation, its operands and the dtype and shape inferred for the result. Immutable; built
- * only by the functions of this namespace, by operators (+ - * / % ** and unary - on a Tensor or an Expression), by indexing, and by
- * `new Input()`. Nothing runs until compute(). Only internal classes can extend it. Its properties are read-only and computed when
+ * One lazy tensor-valued computation: an operation, its operands and the dtype and shape inferred for the result (docs/glossary.md: everything
+ * you compute is an Expression). Immutable; built by the functions of this namespace, by operators (+ - * / % ** and unary - on a Tensor or an
+ * Expression), by indexing, by `new Input()` and `new Parameter()`, and by classes that extend it (layers such as Skein\nn\Linear: an Expression built with its own
+ * Parameters), whose constructor builds an Expression and passes it to parent::__construct(). Nothing runs until compute(). Its properties are read-only and computed when
  * read (the three of TensorInterface, and these):
  *
  * @property-read Op $op
- * @property-read list<Expression|Tensor> $inputs the operands (a scalar operand is a Constant expression)
+ * @property-read list<Expression|Tensor> $operands (a scalar operand is a Constant expression)
  * @property-read array<string, mixed> $attributes the non-tensor arguments of the primitive ("shape", "axes", "keepdims" ...)
  * @property-read ?DType $dtype (from TensorInterface) null if it depends on an input whose dtype is not declared
  * @property-read Shape $shape (from TensorInterface) each dimension an int, or a 0-d Int64 Expression when it is symbolic;
@@ -114,6 +115,18 @@ enum Op: string
  */
 class Expression implements \Buffers\TensorInterface, \ArrayAccess
 {
+    /**
+     * For a class that extends Expression (a layer): this object becomes $op when it is an Expression, the one it built (the same node: an
+     * operation that reads this object reads it, and walking a graph through `operands` finds this object); or the operation named $op, built by
+     * the function of that name in Skein\ with $operands and $attributes as its arguments, by position or by parameter name
+     * (`parent::__construct('matmul', ['a' => $a, 'b' => $b])`). What it was built from (its Parameters, the expressions it is built on) lives as
+     * long as it does.
+     */
+    protected function __construct(Expression|string $op, array $operands = [], array $attributes = []) {}
+    /**
+     * Its numbers: compute() with no inputs given. An Expression with open holes (Inputs that are not Parameters) throws a ValueError naming them.
+     */
+    public function getTensor(): \Buffers\Tensor {}
     /**
      * Computes the value. $inputs maps input names to Tensors. The plan is cached by the structure of the expression (ops, attributes,
      * dtypes, shapes), never by the values of captured Tensors. If the expression is itself an Input or a Tensor operand
@@ -143,8 +156,12 @@ class Expression implements \Buffers\TensorInterface, \ArrayAccess
     public function offsetUnset(mixed $offset): void {}
 }
 
-/** A placeholder for a Tensor that is supplied to compute(). Two Input objects with the same name are different inputs. */
-final class Input extends Expression
+/**
+ * A hole in an Expression: a placeholder for a Tensor that is supplied to compute() (or an Expression: withInputs()), by its name. Holes are
+ * objects: two Input objects with the same name are different holes, and two of them in one Expression are an error when it is computed;
+ * sharing a hole means passing the same Input.
+ */
+class Input extends Expression
 {
     /**
      * $shape: a list of ints, nulls and strings; a null dimension is unknown (symbolic), a string too, and its name is kept (it shows in
@@ -154,9 +171,30 @@ final class Input extends Expression
 }
 
 /**
- * Named outputs (Expressions or Tensors) and the Inputs they depend on. Immutable.
+ * An Input that keeps its numbers (docs/glossary.md): a weight. Computing an Expression reads its current value; a Trainer finds the
+ * Parameters of an Expression by walking it and updates the values of the trainable ones after each step. Its name is for people and files
+ * (state_dict names: "fc1.weight"); its hole is filled by itself, so Parameters of one name in one Expression are no error (in the graph its
+ * input is named "<name>#<n>"). compute(['<name>' => $t]) and withInputs(['<name>' => ...]) replace it, when one Parameter of the
+ * Expression has that name.
+ */
+final class Parameter extends Input
+{
+    /** its numbers now (the dtype and shape of the first ones: a value of another dtype or shape is an error when it is computed) */
+    public \Buffers\Tensor $value;
+    /** false: not trained by gradients (batch norm's running statistics, an Rng's counter, the training flag) */
+    public bool $trainable = true;
+    /** a Parameter that is not trained: its next value, computed with each training step and written into it after it (batch norm's running statistics) */
+    public ?Expression $update = null;
+
+    public function __construct(string $name, \Buffers\Tensor $value, bool $trainable = true) {}
+}
+
+/**
+ * Named outputs (Expressions or Tensors) and the Inputs they depend on. Immutable. A Graph is the runnable form of Expressions (several named
+ * outputs, compiled for devices); it does not own the Parameters, it reads them.
  *
- * @property-read array<string, Input> $inputs in discovery order
+ * @property-read array<string, Input> $inputs its holes (the Inputs that are not Parameters), in discovery order
+ * @property-read list<Parameter> $parameters the Parameters it reads, in discovery order
  * @property-read array<string, Expression|Tensor> $outputs in declared order
  * @property-read array<string, array{min: int, opt: int, max: int}> $dimensions the bounds declared with withDimensions()
  */

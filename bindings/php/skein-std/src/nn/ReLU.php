@@ -1,14 +1,14 @@
 <?php
 namespace Skein\nn;
 
-use Buffers\Tensor;
-use Skein\Expression;
+use Buffers\DType;
+use Skein\{Expression, Input};
 
-/** torch.nn.ReLU: max(x, 0) */
-final class ReLU extends Layer
+/** torch.nn.ReLU: max(x, 0) of $input (default a hole 'x', Float32) */
+final class ReLU extends Expression
 {
-    public function __invoke(Tensor|Expression $x): Expression
+    public function __construct(Expression|string|null $input = null)
     {
-        return \Skein\relu($x);
+        parent::__construct(\Skein\relu(($input instanceof Expression ? $input : new Input($input ?? 'x', DType::Float32, null))));
     }
 }

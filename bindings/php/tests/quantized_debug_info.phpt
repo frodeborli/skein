@@ -31,7 +31,7 @@ object(Skein\Expression)#%d (4) {
     [1]=>
     int(32)
   }
-  ["inputs"]=>
+  ["operands"]=>
   array(1) {
     [0]=>
     string(6) "Tensor"

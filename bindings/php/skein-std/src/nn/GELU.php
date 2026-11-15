@@ -1,18 +1,14 @@
 <?php
 namespace Skein\nn;
 
-use Buffers\Tensor;
-use Skein\Expression;
+use Buffers\DType;
+use Skein\{Expression, Input};
 
-/** torch.nn.GELU: 0.5 x (1 + erf(x / sqrt 2)); $approximate: the tanh form */
-final class GELU extends Layer
+/** torch.nn.GELU: 0.5 x (1 + erf(x / sqrt 2)) of $input (default a hole 'x', Float32); $approximate: the tanh form */
+final class GELU extends Expression
 {
-    public function __construct(public readonly bool $approximate = false)
+    public function __construct(Expression|string|null $input = null, public readonly bool $approximate = false)
     {
-    }
-
-    public function __invoke(Tensor|Expression $x): Expression
-    {
-        return \Skein\gelu($x, $this->approximate);
+        parent::__construct(\Skein\gelu($input instanceof Expression ? $input : new Input($input ?? 'x', DType::Float32, null), $approximate));
     }
 }

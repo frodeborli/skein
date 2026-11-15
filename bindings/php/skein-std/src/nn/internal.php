@@ -34,3 +34,9 @@ function reduce_loss(Tensor|Expression $l, string $reduction): Tensor|Expression
         default => throw new \ValueError("reduction must be 'mean', 'sum' or 'none', not '$reduction'"),
     };
 }
+
+/** the Parameters of $of (Skein\nn\parameters()) without an Rng's (Skein\train\Rng: its seed and counter) */
+function model_parameters(Expression|\Skein\Graph|array $of): array
+{
+    return array_filter(\Skein\nn\parameters($of), fn(\Skein\Parameter $p) => $p->name !== 'rng.seed' && $p->name !== 'rng.offset');
+}

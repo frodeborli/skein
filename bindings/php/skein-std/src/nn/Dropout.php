@@ -1,23 +1,21 @@
 <?php
 namespace Skein\nn;
 
-use Buffers\Tensor;
 use Skein\Expression;
 use Skein\train\Rng;
 
-/** torch.nn.Dropout: in training each value kept with probability 1 - p and scaled by 1 / (1 - p), the mask from $rng (one Rng for a model's layers); not training: x */
-final class Dropout extends Layer
+/**
+ * torch.nn.Dropout built on $input: in training (training()) each value kept with probability 1 - p and scaled by 1 / (1 - p), the mask from $rng
+ * (default the library's: Skein\seed()); not training: the input
+ */
+final class Dropout extends Expression
 {
-    /** where its masks come from: one Rng for a model's layers */
-    public Rng $rng;
+    /** where its masks come from */
+    public readonly Rng $rng;
 
-    public function __construct(public readonly float $p, ?Rng $rng = null)
+    public function __construct(public readonly float $p, Expression $input, ?Rng $rng = null)
     {
-        $this->rng = $rng ?? Rng::default();   // (none given: the library's generator, Skein\seed())
-    }
-
-    public function __invoke(Tensor|Expression $x): Tensor|Expression
-    {
-        return dropout($x, $this->p, $this->rng, $this->training);
+        $this->rng = $rng ?? Rng::default();
+        parent::__construct(\Skein\where(training(), dropout($input, $p, $this->rng), $input));
     }
 }

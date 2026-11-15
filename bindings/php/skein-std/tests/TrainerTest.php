@@ -20,22 +20,22 @@ t('Skein\\text\\next_token_batch: tokens are all but the last, targets all but t
     check(flat($b['targets']) === [2, 3, 5, 6], 'from a Tensor');
 });
 
-t('Trainer with a Model (a classifier of two moons, no language model): the loss falls, the points end on the right side; save() and resume() of a Model', function () {
+t('Trainer with an Expression (a classifier of two moons built from layers, no language model): the loss falls, the points end on the right side; save() and resume() of an Expression', function () {
     $data = Skein\data\two_moons(n: 200, noise: 0.1, seed: 1);
     check($data['points']->shape->toArray() === [200, 2] && $data['labels']->dtype === DType::Int64 && array_sum($data['labels']->toArray()) === 100, 'two moons: 100 of each');
     $make = function () {
         $rng = new Skein\train\Rng(seed: 7);
-        $v = [];
-        foreach (['l1' => [2, 16], 'l2' => [16, 2]] as $n => [$i, $o]) [$v["$n.weight"], $v["$n.bias"]] = Skein\nn\init\linear($i, $o, $rng);
-        return new Skein\train\Model($v, fn($p, $b) => ['scores' => Skein\nn\linear(Skein\tanh(Skein\nn\linear($b['points'], $p['l1.weight'], $p['l1.bias'])), $p['l2.weight'], $p['l2.bias'])]);
+        $l1 = new Skein\nn\Linear(2, 16, 'points', rng: $rng, name: 'l1');
+        return new Skein\nn\Linear(16, 2, Skein\tanh($l1), rng: $rng, name: 'l2');
     };
-    $loss = fn($out, $b) => cross_entropy($out['scores'], $b['labels']);
+    $loss = fn($scores, $b) => cross_entropy($scores, $b['labels']);
     $m = $make();
     $t = new Trainer($m, loss: $loss, optimizer: new AdamW(lr: 0.05), backend: 'reference');
+    check(array_keys($t->parameters) === ['l2.weight', 'l2.bias', 'l1.weight', 'l1.bias'], 'found by walking: ' . json_encode(array_keys($t->parameters)));
     $l = [];
     for ($k = 0; $k < 150; $k++) $l[] = $t->step($data);
     check($l[149] < 0.1 * $l[0], 'loss ' . json_encode([$l[0], $l[149]]));
-    $s = (new Skein\Graph($m->outputs(['points' => new Input('points', DType::Float32, [200, 2])])))->withBackend('reference')->compute($m->values + ['points' => $data['points']])[0]->toArray();
+    $s = $m->compute(['points' => $data['points']])->toArray();
     $right = 0;
     foreach ($data['labels']->toArray() as $i => $y) $right += (int)(($s[$i][1] > $s[$i][0]) === ($y === 1));
     check($right >= 196, "$right of 200 right");
@@ -44,6 +44,12 @@ t('Trainer with a Model (a classifier of two moons, no language model): the loss
     $r = Trainer::resume($tmp, loss: $loss, model: $make(), backend: 'reference');
     array_map('unlink', glob("$tmp/*")); rmdir($tmp);
     close([$r->step($data)], [$t->step($data)], 1e-6, 'the next step after resume()');
+    /* the same names twice (layers not named): training works, saving says what to do */
+    $u = new Trainer(new Skein\nn\Linear(16, 2, Skein\tanh(new Skein\nn\Linear(2, 16, 'points'))), loss: $loss, backend: 'reference');
+    check(array_keys($u->parameters) === ['weight', 'bias', 'weight#2', 'bias#2'], json_encode(array_keys($u->parameters)));
+    $u->step($data);
+    try { $u->save($tmp); check(false, 'no error'); } catch (ValueError $e) { check(str_contains($e->getMessage(), "two Parameters are named 'weight': name the layers apart"), $e->getMessage()); }
+    check(!is_dir($tmp), 'nothing written');
 });
 
 t('optimizers: every setting is a named constructor argument (clipNorm too); fromConfig(config()) makes an equal optimizer', function () {
@@ -114,7 +120,7 @@ t('Trainer (default: every ggml device, placed): the loss falls as on the refere
     check($l[19] < 0.2 * $l[0], $t->precision->name . ' on ' . implode(', ', $t->devices()) . ': ' . json_encode($l));
 });
 
-t('Trainer: activation checkpointing (checkpointLayers): the same losses on and off; automatic: off where the step fits, and placement() says so, on where it does not (and the error says what to do); a Model without it: an error', function () {
+t('Trainer: activation checkpointing (checkpointLayers): the same losses on and off; automatic: off where the step fits, and placement() says so, on where it does not (and the error says what to do); an Expression without it: an error', function () {
     $dir = __DIR__ . '/data/llama-tiny';
     $batch = next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5]);
     $l = [];
@@ -124,8 +130,8 @@ t('Trainer: activation checkpointing (checkpointLayers): the same losses on and 
         check($t->model->checkpointLayers === $ck, 'as asked');
     }
     close($l[1], $l[0], 1e-6, 'losses with and without');
-    $m = new Skein\train\Model(['w' => I([1], [1], DType::Float32)], fn($p, $b) => ['y' => $p['w'] * 2.0]);
-    try { (new Trainer($m, loss: fn($o, $b) => Skein\sum($o['y']), backend: 'reference', checkpointLayers: true))->step(['x' => I([1], [1], DType::Float32)]); check(false, 'no error'); }
+    $m = new Skein\Parameter('w', I([1], [1], DType::Float32)) * 2.0;
+    try { (new Trainer($m, loss: fn($o, $b) => Skein\sum($o), backend: 'reference', checkpointLayers: true))->step(['x' => I([1], [1], DType::Float32)]); check(false, 'no error'); }
     catch (LogicException $e) { check(str_contains($e->getMessage(), 'no activation checkpointing'), $e->getMessage()); }
     $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
     if (!$gpu || !in_array('ggml-cpu:0', Skein\backends()['ggml'], true)) { echo "     (automatic: skipped, it needs a GPU and the CPU of the ggml plugin)\n"; return; }

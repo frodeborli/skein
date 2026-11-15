@@ -32,7 +32,7 @@ echo S($g->compute(['x' => T(DType::Float32, [4, 2], [1, -1, 2, -2, 3, -3, 4, -4
 echo json_encode(array_map(fn($t) => $t->jsonSerialize(), $g->withBackend('reference')->compute(['x' => $x]))), "\n";
 // it can be inspected: the nodes of the model are primitives
 $names = [];
-for ($e = $g->outputs['s']; $e->op !== Skein\Op::Input; $e = $e->inputs[0]) $names[] = $e->op->name . json_encode($e->attributes);
+for ($e = $g->outputs['s']; $e->op !== Skein\Op::Input; $e = $e->operands[0]) $names[] = $e->op->name . json_encode($e->attributes);
 echo implode(' <- ', $names), ' <- ', $e->op->name, ' ', json_encode($e->attributes), "\n";
 
 // weights as inputs: bound with withInputs(), a Python scalar takes the dtype of the input

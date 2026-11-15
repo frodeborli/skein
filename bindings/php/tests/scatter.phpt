@@ -21,7 +21,7 @@ $taken = take($x, $idx);
 $grad = scatter_add(full([3, 2], 0.0, DType::Float32), $idx, full([4, 2], 1.0, DType::Float32));
 echo shape($taken), C($grad), "\n";
 $e = scatter_add($x, $idx, T(DType::Float32, [4, 2]));
-echo $e->op->name, ' ', $e->dtype->name, shape($e), ' ', json_encode($e->attributes), count($e->inputs), "\n";
+echo $e->op->name, ' ', $e->dtype->name, shape($e), ' ', json_encode($e->attributes), count($e->operands), "\n";
 // symbolic
 $xi = new Input('x', DType::Float32, [null, 2]);
 $ii = new Input('i', DType::Int64, [null]);

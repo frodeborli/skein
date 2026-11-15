@@ -1,7 +1,7 @@
 <?php
 use Buffers\DType;
 use Skein\Input;
-use Skein\train\{AdamW, Model, Rng, Trainer};
+use Skein\train\{AdamW, Rng, Trainer};
 use function Skein\cross_entropy;
 use function Skein\models\load;
 use function Skein\text\next_token_batch;
@@ -46,10 +46,8 @@ t('placement memory: the estimate is an upper bound of what the compiled stages 
         }
     }
     $rng = new Rng(seed: 3);
-    $v = [];
-    foreach (['l1' => [2, 64], 'l2' => [64, 2]] as $k => [$i, $o]) [$v["$k.weight"], $v["$k.bias"]] = Skein\nn\init\linear($i, $o, $rng);
-    $t = new Trainer(new Model($v, fn($p, $b) => ['scores' => Skein\nn\linear(Skein\tanh(Skein\nn\linear($b['points'], $p['l1.weight'], $p['l1.bias'])), $p['l2.weight'], $p['l2.bias'])]),
-        loss: fn($o, $b) => cross_entropy($o['scores'], $b['labels']), devices: $devs);
+    $scores = new Skein\nn\Linear(64, 2, Skein\tanh(new Skein\nn\Linear(2, 64, 'points', rng: $rng, name: 'l1')), rng: $rng, name: 'l2');
+    $t = new Trainer($scores, loss: fn($o, $b) => cross_entropy($o, $b['labels']), devices: $devs);
     $t->step(Skein\data\two_moons(512));
     $plans['a classifier, training'] = $t->placement();
     foreach ($plans as $what => $p) {
