@@ -62,6 +62,7 @@ struct Bound {
 	BackendRec *be = nullptr;
 	std::shared_ptr<Compiled> compiled;
 	std::string policy_key;                   /* the resolved policy `compiled` (and spec) were made for: another (a changed default context) makes new ones */
+	std::string caps;                         /* a placed graph: the project's budgets `compiled` was placed within (project_caps()) */
 	bool has_named = false;                    /* named operations or decomposable external nodes */
 	bool has_q8_1 = false;                     /* activation quantisations: a cast to Q8_1 read back by casts (the policy's numerics may remove them) */
 	std::atomic<uint64_t> avg_ns{0};
@@ -227,10 +228,17 @@ sk_status copy_any(sk_context *ctx, DLManagedTensorVersioned *dst, const DLManag
 DLManagedTensorVersioned *shared_view(DLManagedTensorVersioned *t, int uses, std::vector<DLManagedTensorVersioned *> &views);
 
 /* projects (project.cpp): around each run of sk_run, after prepare(); *lease: the project to give it back to (NULL: none taken) */
-sk_status lease_begin(sk_graph *g, RunPrep &rp, sk_project **lease);
-void lease_end(sk_project *p, const sk_graph *g);
+struct Lease { sk_project *p = nullptr; std::vector<std::string> phys; bool turn = false; };
+/* *wait: not granted yet; the job (job, given) waits: lease_wake(job) when it should look again (sk_run's lease pump calls lease_begin again);
+ * *token is its place in the queue (lease_unwait() when it goes before) */
+sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::shared_ptr<void> *token, bool *wait);
+void lease_end(Lease &lease, const sk_graph *g);
+void lease_unwait(sk_graph *g, std::shared_ptr<void> &token);
+extern void (*lease_wake)(void *job);
 void project_forget(sk_graph *g);          /* (sk_graph_release) */
 sk_status project_compile_failed(sk_graph *g, sk_status st);   /* a plan that did not fit its device when compiled: in a project, the holders */
+bool project_make_room(sk_graph *g);       /* a compile ran out of device memory: an idle model's weights moved off a device (false: none) */
+std::string project_caps(const sk_graph *g);   /* a placed graph in a project with budgets: {"<physical device>": bytes} ("": none) */
 
 /* placement (placement.cpp) */
 struct PlacedStage { std::string target, device, phys; uint64_t total = 0; BackendRec *be = nullptr; void *plan = nullptr; uint64_t w = 0, s = 0, a = 0, ws = 0; };

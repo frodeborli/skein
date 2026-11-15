@@ -64,7 +64,11 @@ struct Pipeline;
 struct sk_job {
 	sk_context *ctx = nullptr;
 	sk_graph *graph = nullptr;         /* held: it owns the bound program the job runs */
-	sk_project *lease = nullptr;       /* the project its run's lease is given back to (project.cpp) */
+	Lease lease;                       /* its run's lease (project.cpp), given back at the end of the run */
+	bool lease_wait = false;           /* it waits for its lease: lease_pump() asks again when its channel is readable */
+	std::shared_ptr<void> lease_tok;   /* (its place among the waiting leases) */
+	std::shared_ptr<sk::Batcher> lease_hold;   /* (sk_run's state for the run's start: the batcher a piece's run holds, its rows) */
+	int64_t lease_rows = 0;
 	sk_completion done_c{ this };
 	std::atomic<int> done{0};
 	int rfd = -1, wfd = -1;
@@ -223,7 +227,7 @@ static void job_complete(sk_completion *c, sk_status status, const char *message
 {
 	sk_job *j = c->job;
 
-	if (j->lease) { lease_end(j->lease, j->graph); j->lease = nullptr; }   /* (before the job may be released) */
+	if (j->lease.p) lease_end(j->lease, j->graph);   /* (before the job may be released) */
 	j->status = status;
 	if (status != SK_OK) j->message = message ? message : "";
 	if (j->bat) {   /* the device is free: the waiting calls go (their waiters run the next batch), a coalesced run's calls take their results */
@@ -367,7 +371,8 @@ static void register_job(sk_context *ctx, sk_job *j)
 
 static void job_free(sk_job *j)
 {
-	if (j->lease) { lease_end(j->lease, j->graph); j->lease = nullptr; }
+	if (j->lease_tok) lease_unwait(j->graph, j->lease_tok);
+	if (j->lease.p) lease_end(j->lease, j->graph);
 	for (DLManagedTensorVersioned *o : j->outs) if (o && o->deleter) o->deleter(o);
 	if (!j->results_taken) for (DLManagedTensorVersioned *r : j->results) if (r && r->deleter) r->deleter(r);
 	if (j->rfd >= 0 && !j->borrowed_chan) close(j->rfd);
@@ -385,10 +390,13 @@ static void job_free(sk_job *j)
 
 static void member_pump(sk_job *j);
 namespace sk { static void pipe_pump(sk_job *j); }
+static void lease_pump(sk_job *j);
+static void lease_fail(sk_job *j, sk_status st, const char *msg, const char *detail);
 
 static void job_wait_done(sk_job *j)
 {
 	while (!job_done(j)) {
+		if (j->lease_wait) { lease_pump(j); if (job_done(j)) break; }
 		if (j->queued) { member_pump(j); if (job_done(j)) break; }
 		if (j->pipe) { pipe_pump(j); if (job_done(j)) break; }
 		chan_wait(j, -1);
@@ -398,6 +406,7 @@ static void job_wait_done(sk_job *j)
 
 static void job_cancel(sk_job *j)
 {
+	if (j->lease_wait && !job_done(j) && j->pid == my_pid()) { lease_fail(j, SK_E_CANCELLED, "cancelled while it waited for its lease", nullptr); return; }
 	if (j->async && !job_done(j) && !j->cancelled && j->rp.c && j->rp.c->be->b.cancel && j->pid == my_pid()) {
 		j->cancelled = true;
 		j->rp.c->be->b.cancel(j->rp.c->be->b.state, j->rp.c->plan, &j->done_c);
@@ -1183,6 +1192,118 @@ void ctl_own_results(sk_job *j, const std::function<DLManagedTensorVersioned *(c
 
 extern "C" {
 
+/* a run whose lease was granted: started asynchronously when it is worth it, else run here (the job is done on return); SK_OK with the job's state
+ * set, or an error before anything started (the job is not freed) */
+static sk_status run_start(sk_job *j)
+{
+	sk_graph *g = j->graph;
+	std::shared_ptr<Batcher> hold = j->lease_hold;
+	int64_t min_ns = j->min_ns;
+	sk_status st;
+	if (hold) { std::lock_guard<std::recursive_mutex> bl(hold->mu); hold->passes++; hold->rows_run += (uint64_t)j->lease_rows; }
+	{
+		const sk_backend &b = j->rp.c->be->b;
+		bool go_async = b.run_async && j->rp.c->prog->p.noutputs && j->rp.b->nruns.load() > 0 && (uint64_t)j->rp.b->avg_ns.load() >= (uint64_t)min_ns && min_ns != INT64_MAX;
+
+		if (go_async && j->rfd < 0 && !chan_open(j)) return fail(SK_E_IO, "Cannot create the completion channel of a job");
+		if (go_async) register_job(g->ctx, j);   /* only work in flight needs finding at request end or fork */
+		if (go_async) {
+			j->async = true;
+			clear_error();
+			for (size_t k = 0; k < j->outs.size(); k++) j->outs[k] = j->dst[k];   /* the slots the backend fills (or the destinations it writes) */
+			if (hold && !j->owes) { std::lock_guard<std::recursive_mutex> bl(hold->mu); hold->busy = true; j->bat = hold; j->owes = true; hold->owed++; }
+			st = b.run_async(b.state, j->rp.c->plan, j->rp.params.data(), j->rp.ins.data(), j->rp.b->scalars.data(), j->outs.data(), &j->done_c);
+			if (st == SK_OK) return SK_OK;
+			for (auto &o : j->outs) o = nullptr;
+			if (j->lease.p && st != SK_E_UNSUPPORTED) lease_end(j->lease, g);   /* (handed back, SK_E_UNSUPPORTED: kept, it runs synchronously below) */
+			if (j->bat) {   /* it did not start: the device is free */
+				std::lock_guard<std::recursive_mutex> bl(j->bat->mu);
+				j->bat->busy = false;
+				if (j->owes) { j->owes = false; j->bat->owed--; }
+				for (sk_job *q : j->bat->q) chan_signal(q);
+				if (!j->members.empty()) j->bat = nullptr;   /* (a coalesced run: launch() fails its calls) */
+			}
+			{
+				std::lock_guard<std::mutex> g2(j->ctx->jobs->mu);
+				j->ctx->jobs->jobs.erase(j);
+			}
+			j->async = false;
+			if (st != SK_E_UNSUPPORTED) {
+				set_failed(j, st, last_status() != SK_OK ? last_error()->message : "the backend could not start the run");
+				j->finished = true;
+				j->done = 1;
+				return SK_OK;
+			}
+		}
+		/* synchronously: the job is done when sk_run returns */
+		bool wrote = false;
+		st = run_sync(j->rp, j->into.empty() ? nullptr : j->dst.data(), j->outs.data(), &wrote);
+		if (j->lease.p) lease_end(j->lease, g);
+		j->finished = true;
+		j->done = 1;
+		if (st == SK_OK) {
+			if (!wrote) for (auto &d : j->dst) d = nullptr;   /* fresh results: job_finish copies them into the destinations */
+			for (size_t k = 0; k < j->outs.size(); k++) if (j->outs[k] && j->outs[k] == j->dst[k]) j->outs[k] = nullptr;   /* written into a destination: not ours */
+			if (job_finish(j) == SK_OK) j->state = SK_JOB_DONE;
+			else set_failed(j, last_status(), last_error()->message, last_error()->detail);
+		} else {
+			set_failed(j, st, last_error()->message, last_error()->detail);
+		}
+	}
+	return SK_OK;
+}
+
+extern "C++" {
+/* a waiting job's run went here (synchronously) or will not run: the device it held for its calls is free again, and they look */
+static void lease_settled(sk_job *j)
+{
+	if (j->bat) {
+		std::lock_guard<std::recursive_mutex> bl(j->bat->mu);
+		j->bat->busy = false;
+		if (j->owes && j->members.empty()) { j->owes = false; j->bat->owed--; }   /* (a piece's run: it owes nothing now) */
+		for (sk_job *q : j->bat->q) chan_signal(q);
+		for (sk_job *m : j->members) if (m) chan_signal(m);
+	}
+	chan_signal(j);
+}
+
+static void lease_fail(sk_job *j, sk_status st, const char *msg, const char *detail)
+{
+	if (j->lease_tok) lease_unwait(j->graph, j->lease_tok);
+	j->lease_wait = false;
+	set_failed(j, st, msg, detail);
+	j->finished = true;
+	j->done.store(1, std::memory_order_release);
+	lease_settled(j);
+}
+
+/* a job that waits for its lease, when its channel was readable: asks again; granted, its run starts (or runs here) */
+static void lease_pump(sk_job *j)
+{
+	if (!j->lease_wait || job_done(j)) return;
+	chan_drain(j);
+	bool wait = false;
+	sk_status st = lease_begin(j->graph, j->rp, j->lease, j, &j->lease_tok, &wait);
+	if (st == SK_OK && wait) return;
+	if (st != SK_OK) { lease_fail(j, st, last_error()->message, last_error()->detail); return; }
+	lease_unwait(j->graph, j->lease_tok);   /* (no wake reaches it from here on) */
+	j->lease_wait = false;
+	st = run_start(j);
+	if (st != SK_OK) { if (j->lease.p) lease_end(j->lease, j->graph); lease_fail(j, st, last_error()->message, last_error()->detail); return; }
+	if (j->finished) lease_settled(j);   /* (it ran here) */
+}
+
+/* the project wakes a waiting job (any thread, the job held alive by its wake token): its channel, and its coalesced run's calls, which poll it
+ * (while it waits its calls wait for it: they are there; not under the batcher's lock, which a poll that gives the token back may hold) */
+static void lease_wake_job(void *p)
+{
+	sk_job *j = (sk_job *)p;
+	for (sk_job *m : j->members) if (m) chan_signal(m);
+	chan_signal(j);
+}
+static const bool lease_wake_set = (sk::lease_wake = lease_wake_job, true);
+}
+
 SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const sk_run_options *opts, sk_job **out)
 {
 	std::vector<uint32_t> req;
@@ -1239,7 +1360,8 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	j->pid = my_pid();
 	j->graph = g;
 	sk_graph_retain(g);
-	if ((st = prepare(g, inputs, ninputs, req, j->rp)) != SK_OK) { st = project_compile_failed(g, st); j->rp = RunPrep(); job_free(j); return st; }
+	while ((st = prepare(g, inputs, ninputs, req, j->rp)) == SK_E_OUT_OF_MEMORY && (plans_trim(g->ctx) || project_make_room(g))) j->rp = RunPrep();   /* (the plans of graphs that are gone freed; then, in a project, an idle model's weights moved off; compiled again) */
+	if (st != SK_OK) { st = project_compile_failed(g, st); j->rp = RunPrep(); job_free(j); return st; }
 	j->backend = j->rp.c->be->name;
 	{
 		uint32_t nc = j->rp.c->prog->p.noutputs;
@@ -1298,61 +1420,23 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			}
 		}
 	}
-	if ((st = lease_begin(g, j->rp, &j->lease)) != SK_OK) { job_free(j); return st; }
-	if (hold) { std::lock_guard<std::recursive_mutex> bl(hold->mu); hold->passes++; hold->rows_run += (uint64_t)std::max<int64_t>(0, call_rows(g, std::vector<sk_binding>(inputs, inputs + ninputs))); }
+	j->lease_hold = hold;
+	j->min_ns = min_ns;
+	if (hold) j->lease_rows = std::max<int64_t>(0, call_rows(g, std::vector<sk_binding>(inputs, inputs + ninputs)));
 	{
-		const sk_backend &b = j->rp.c->be->b;
-		bool go_async = b.run_async && j->rp.c->prog->p.noutputs && j->rp.b->nruns.load() > 0 && (uint64_t)j->rp.b->avg_ns.load() >= (uint64_t)min_ns && min_ns != INT64_MAX;
-
-		if (go_async && !chan_open(j)) { job_free(j); return fail(SK_E_IO, "Cannot create the completion channel of a job"); }
-		if (go_async) register_job(g->ctx, j);   /* only work in flight needs finding at request end or fork */
-		if (go_async) {
+		bool wait = false;
+		if ((st = lease_begin(g, j->rp, j->lease, j, &j->lease_tok, &wait)) != SK_OK) { job_free(j); return st; }
+		if (wait) {   /* its turn or its memory is not there yet: a job that waits (lease_pump() starts it) */
+			if (!chan_open(j)) { lease_unwait(g, j->lease_tok); job_free(j); return fail(SK_E_IO, "Cannot create the completion channel of a job"); }
+			j->lease_wait = true;
 			j->async = true;
-			clear_error();
-			for (size_t k = 0; k < j->outs.size(); k++) j->outs[k] = j->dst[k];   /* the slots the backend fills (or the destinations it writes) */
+			register_job(g->ctx, j);
 			if (hold) { std::lock_guard<std::recursive_mutex> bl(hold->mu); hold->busy = true; j->bat = hold; j->owes = true; hold->owed++; }
-			st = b.run_async(b.state, j->rp.c->plan, j->rp.params.data(), j->rp.ins.data(), j->rp.b->scalars.data(), j->outs.data(), &j->done_c);
-			if (st == SK_OK) {
-				*out = j;
-				return SK_OK;
-			}
-			for (auto &o : j->outs) o = nullptr;
-			if (j->lease && st != SK_E_UNSUPPORTED) { lease_end(j->lease, g); j->lease = nullptr; }   /* (handed back, SK_E_UNSUPPORTED: kept, it runs synchronously below) */
-			if (j->bat) {   /* it did not start: the device is free */
-				std::lock_guard<std::recursive_mutex> bl(j->bat->mu);
-				j->bat->busy = false;
-				if (j->owes) { j->owes = false; j->bat->owed--; }
-				for (sk_job *q : j->bat->q) chan_signal(q);
-				if (!j->members.empty()) j->bat = nullptr;   /* (a coalesced run: launch() fails its calls) */
-			}
-			{
-				std::lock_guard<std::mutex> g2(j->ctx->jobs->mu);
-				j->ctx->jobs->jobs.erase(j);
-			}
-			j->async = false;
-			if (st != SK_E_UNSUPPORTED) {
-				set_failed(j, st, last_status() != SK_OK ? last_error()->message : "the backend could not start the run");
-				j->finished = true;
-				j->done = 1;
-				*out = j;
-				return SK_OK;
-			}
-		}
-		/* synchronously: the job is done when sk_run returns */
-		bool wrote = false;
-		st = run_sync(j->rp, j->into.empty() ? nullptr : j->dst.data(), j->outs.data(), &wrote);
-		if (j->lease) { lease_end(j->lease, g); j->lease = nullptr; }
-		j->finished = true;
-		j->done = 1;
-		if (st == SK_OK) {
-			if (!wrote) for (auto &d : j->dst) d = nullptr;   /* fresh results: job_finish copies them into the destinations */
-			for (size_t k = 0; k < j->outs.size(); k++) if (j->outs[k] && j->outs[k] == j->dst[k]) j->outs[k] = nullptr;   /* written into a destination: not ours */
-			if (job_finish(j) == SK_OK) j->state = SK_JOB_DONE;
-			else set_failed(j, last_status(), last_error()->message, last_error()->detail);
-		} else {
-			set_failed(j, st, last_error()->message, last_error()->detail);
+			*out = j;
+			return SK_OK;
 		}
 	}
+	if ((st = run_start(j)) != SK_OK) { job_free(j); return st; }
 	*out = j;
 	return SK_OK;
 }
@@ -1377,6 +1461,10 @@ static sk_status check_pid(sk_job *j)
 SK_API sk_status sk_job_poll(sk_job *job, sk_job_state *state)
 {
 	if (check_pid(job) != SK_OK) return last_status();
+	if (job->lease_wait) {
+		lease_pump(job);
+		if (job->lease_wait) { *state = SK_JOB_RUNNING; return SK_OK; }
+	}
 	if (job->queued || job->pipe) {   /* a call waiting for (or in) a coalesced run; a pipeline call */
 		if (job->pipe) pipe_pump(job); else member_pump(job);
 		if (!job_done(job)) { *state = SK_JOB_RUNNING; return SK_OK; }
@@ -1405,6 +1493,7 @@ SK_API sk_status sk_job_wait(sk_job *job, int64_t timeout_ns, sk_job_state *stat
 	if (check_pid(job) != SK_OK) return last_status();
 	while (job->async && !job_done(job)) {
 		int64_t left = -1;
+		if (job->lease_wait) { lease_pump(job); if (job_done(job)) break; }
 		if (job->queued) { member_pump(job); if (job_done(job)) break; }
 		if (job->pipe) { pipe_pump(job); if (job_done(job)) break; }
 		if (timeout_ns >= 0) {

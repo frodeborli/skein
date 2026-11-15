@@ -125,6 +125,20 @@ t('project: weights moved to host memory and back, and dropped and read again, g
                     check($got === $want, "$name {$dt->name} on $dev: other results after reside('$where')");
                     check(array_values($g->memory())[0]['resident'], "$name {$dt->name} on $dev: the run did not bring the weights back");
                 }
+                // round 49: 'drop' leaves nothing in host memory for weights that are the file's tensors as they are (round 48 kept a copy: the plan
+                // looked for the captured tensors after compile, when it no longer has them); 'host' keeps them all
+                if ($dt === DType::Float32 && !str_starts_with($dev, 'ggml-cpu')) {
+                    $g->reside('drop');
+                    $m = array_values($g->memory())[0];
+                    check($m['kept_in_host'] <= 0.05 * $m['weights'], "$name on $dev: reside('drop') kept {$m['kept_in_host']} of {$m['weights']} bytes in host memory");   // (only weights transformed on upload)
+                    $g->reside('device');
+                    $g->reside('host');
+                    $m = array_values($g->memory())[0];
+                    check($m['kept_in_host'] >= $m['weights'] * 0.9, "$name on $dev: reside('host') kept only {$m['kept_in_host']} of {$m['weights']} bytes");
+                    $g->reside('spill');
+                    check(array_values($g->memory())[0]['kept_in_host'] === 0, "$name on $dev: reside('spill') kept bytes in host memory");
+                    check(project_flat($g->compute($in, 'logits')[0]) === $want, "$name on $dev: other results after the spill directory");
+                }
             }
         }
         // a model's graphs share weights: moving them through one graph moves them for the Generator too; its tokens stay the same
@@ -167,43 +181,294 @@ t('project: weights one graph shares with another that also has its own: moved o
     }
 });
 
-t('project: two real models over a budget on one GPU: the second is refused with DoesNotFitException listing the first, not a CUDA out-of-memory error; moving the first one\'s weights off makes room', function () {
-    $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
-    $dirs = [getenv('HOME') . '/models/qwen3-0.6b', getenv('HOME') . '/models/qwen2.5-0.5b'];
-    if (!$gpu || !is_dir($dirs[0]) || !is_dir($dirs[1])) { echo "     (skipped: it needs ggml-cuda and ~/models/qwen3-0.6b, ~/models/qwen2.5-0.5b)\n"; return; }
-    ini_set('memory_limit', '-1');   // real checkpoints: their converted embedding tables
-    $p = new Project();
-    $opts = ['backend' => 'ggml', 'device' => $gpu[0]];
-    $a = $p->load($dirs[0], 'qwen3', 'interactive');
-    $b = $p->load($dirs[1], 'qwen2.5');
-    $ga = new Skein\models\Generator($a, 64, $opts);
-    $ta = iterator_to_array($ga->generate([9707, 11, 1879], 4), false);
+/** a stream that is always readable (a fiber that only yields to the others: run_fibers() resumes it at once) */
+function project_ready_stream()
+{
+    static $s = null;
+    if ($s === null) { $s = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP); fwrite($s[1], 'x'); }
+    return $s[0];
+}
+
+/** a model of a tiny test checkpoint attached to $p, and a Generator of it on $opts */
+function project_tiny(Project $p, string $name, string $rank, array $opts): Skein\models\Generator
+{
+    return new Skein\models\Generator($p->load(__DIR__ . "/data/$name", $name, $rank), 32, $opts);
+}
+
+/** greedy tokens of a fresh sequence */
+function project_tokens(Skein\models\Generator $g, array $prompt, int $n): array
+{
+    $g->reset();
+    return iterator_to_array($g->generate($prompt, $n), false);
+}
+
+/** the largest total a model's graphs hold on a target in a project */
+function project_held(Project $p, string $name, string $target): int
+{
     $mem = 0;
-    foreach ($p->memory()['graphs'] as $h) foreach ($h['memory'] as $t => $x) if ($t === "ggml:$gpu[0]") $mem = max($mem, $x['total']);
-    check($mem > 500 << 20, "qwen3 holds only $mem bytes on $gpu[0]");
-    foreach ($p->memory()['graphs'] as $h) foreach ($h['memory'] as $t => $x) check($x['weights'] + $x['working'] === $x['plan_memory'] && $x['source'] === 'plan', "{$h['name']} on $t: " . json_encode($x));
-    $p->setBudget($gpu[0], (string)($mem + (300 << 20)));   // room for the first and not for both
-    $gb = new Skein\models\Generator($b, 64, $opts);
-    try {
-        iterator_to_array($gb->generate([9707, 11, 1879], 4), false);
-        check(false, 'the second model ran over the budget');
-    } catch (Skein\DoesNotFitException $e) {
-        $msg = $e->getMessage();
-        check(str_contains($msg, "'qwen2.5' does not fit on $gpu[0]") && str_contains($msg, "'qwen3' (interactive, idle: weights") && str_contains($msg, 'Project::setBudget()'), $msg);
-        $bd = $e->breakdown;
-        check($bd['graph'] === 'qwen2.5' && $bd['held'][0]['name'] === 'qwen3' && $bd['held'][0]['weights'] > 0 && $bd['needs']['weights'] > 0 && $bd['budget'] === $mem + (300 << 20), json_encode($bd));
-        echo "     (the message: $msg)\n";
+    foreach ($p->memory()['graphs'] as $h) if ($h['name'] === $name) foreach ($h['memory'] as $t => $x) if ($t === $target) $mem = max($mem, $x['weights'] + $x['working'] + $x['state']);
+    return $mem;
+}
+
+t('project: eviction on every ggml device: two models that do not fit a budget together both run, alternating, with the tokens they give alone; on host memory (the CPU, Apple\'s unified memory) only weights read again from their files leave memory, and explain() says so', function () {
+    $devs = project_ggml_devices();
+    if (!$devs) { echo "     (skipped: no ggml backend)\n"; return; }
+    foreach ($devs as $dev) {
+        $opts = ['backend' => 'ggml', 'device' => $dev];
+        $alone = [];
+        foreach (['llama-tiny', 'qwen3_5-tiny'] as $n) $alone[$n] = project_tokens(new Skein\models\Generator(load(__DIR__ . "/data/$n"), 32, $opts), [5, 17, 3], 6);
+        $p = new Project();
+        $a = project_tiny($p, 'llama-tiny', 'normal', $opts);
+        $b = project_tiny($p, 'qwen3_5-tiny', 'background', $opts);
+        project_tokens($a, [5, 17, 3], 6);
+        project_tokens($b, [5, 17, 3], 6);
+        $target = "ggml:$dev";
+        $ha = project_held($p, 'llama-tiny', $target); $hb = project_held($p, 'qwen3_5-tiny', $target);
+        $p->setBudget($dev, (string)(max($ha, $hb) + (min($ha, $hb) >> 2)));   // one at a time, with room to spare, not both
+        foreach ([1, 2, 3] as $round) {
+            check(project_tokens($a, [5, 17, 3], 6) === $alone['llama-tiny'], "llama-tiny on $dev, round $round: other tokens");
+            check(project_tokens($b, [5, 17, 3], 6) === $alone['qwen3_5-tiny'], "qwen3_5-tiny on $dev, round $round: other tokens");
+        }
+        $x = $p->explain();
+        check(substr_count($x, "moved 'llama-tiny'") >= 2 && substr_count($x, "moved 'qwen3_5-tiny'") >= 2 && str_contains($x, "brought 'llama-tiny' back"), "$dev: the moves are not in explain():\n$x");
+        if (str_starts_with($dev, 'ggml-cpu') || str_contains($dev, 'metal')) check(str_contains($x, 'frees nothing here') && str_contains($x, 'This device shares host memory'), "$dev: explain() does not say what host memory means:\n$x");
+        check($p->memory()['refused'] === 0, "$dev: a run was refused");
     }
-    check($p->memory()['refused'] >= 1, 'the refusal is not counted');
-    $ga->graph()->reside('host');   // the first model's weights off the card: the second fits
-    $gb->reset();
-    $tb = iterator_to_array($gb->generate([9707, 11, 1879], 4), false);
-    $alone = iterator_to_array((new Skein\models\Generator(load($dirs[1]), 64, $opts))->generate([9707, 11, 1879], 4), false);
-    check($tb === $alone, 'qwen2.5 in the project: ' . json_encode($tb) . ', alone: ' . json_encode($alone));
-    // now the first does not fit next to the second (its weights would come back)
-    try { $ga->reset(); iterator_to_array($ga->generate([9707, 11, 1879], 4), false); check(false, 'the first model came back over the budget'); }
-    catch (Skein\DoesNotFitException $e) { check(str_contains($e->getMessage(), "'qwen3' does not fit") && str_contains($e->getMessage(), "'qwen2.5' (normal, idle"), $e->getMessage()); }
-    $p->setBudget($gpu[0]);   // no budget: both run, the first one's tokens as before
-    $ga->reset();
-    check(iterator_to_array($ga->generate([9707, 11, 1879], 4), false) === $ta, 'qwen3 gave other tokens after its weights went to the host and back');
+});
+
+t('project: eviction order: an idle background model\'s weights go before an idle normal one\'s, even when it ran more recently (real models)', function () {
+    $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
+    $H = getenv('HOME');
+    $dirs = ['smollm2' => "$H/models/smollm2-135m", 'qwen2.5' => "$H/models/qwen2.5-0.5b", 'qwen3' => "$H/models/qwen3-0.6b"];
+    if (!$gpu || array_filter($dirs, fn($d) => !is_dir($d))) { echo "     (skipped: it needs ggml-cuda and ~/models/smollm2-135m, qwen2.5-0.5b, qwen3-0.6b)\n"; return; }
+    ini_set('memory_limit', '-1');
+    $opts = ['backend' => 'ggml', 'device' => $gpu[0]];
+    $p = new Project();
+    $g = [];
+    foreach (['qwen2.5' => 'normal', 'smollm2' => 'background', 'qwen3' => 'interactive'] as $n => $r) $g[$n] = new Skein\models\Generator($p->load($dirs[$n], $n, $r), 64, $opts);
+    $want = [];
+    foreach ($g as $n => $x) $want[$n] = project_tokens($x, [9707, 11, 1879], 3);   // no budget yet: all three on the card
+    $h = []; foreach ($g as $n => $_) $h[$n] = project_held($p, $n, "ggml:$gpu[0]");
+    $p->setBudget($gpu[0], (string)($h['qwen2.5'] + $h['qwen3'] + ($h['smollm2'] >> 1)));   // two of them, not three
+    $g['smollm2']->graph()->reside('drop'); $g['qwen3']->graph()->reside('drop');           // qwen3 off; then: qwen2.5 runs, smollm2 runs (most recent)
+    check(project_tokens($g['qwen2.5'], [9707, 11, 1879], 3) === $want['qwen2.5'], 'qwen2.5 tokens');
+    check(project_tokens($g['smollm2'], [9707, 11, 1879], 3) === $want['smollm2'], 'smollm2 tokens');
+    check(project_tokens($g['qwen3'], [9707, 11, 1879], 3) === $want['qwen3'], 'qwen3 tokens');   // room for it: one of the two goes
+    $x = $p->explain();
+    check(str_contains($x, "moved 'smollm2' (background, idle) off") && !str_contains($x, "moved 'qwen2.5'"), "the normal model moved, or the background one did not:\n$x");
+    $res = [];
+    foreach ($p->memory()['graphs'] as $e) foreach ($e['memory'] as $t => $m) if ($t === "ggml:$gpu[0]") $res[$e['name']] = $m['resident'];
+    check($res['qwen2.5'] && $res['qwen3'] && !$res['smollm2'], json_encode($res));
+});
+
+t('project: two real models over a budget on one GPU take turns: each run moves the other off, tokens identical to running alone; explain() says what moved, when, why and what bringing it back costs', function () {
+    $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
+    $dirs = ['qwen3' => getenv('HOME') . '/models/qwen3-0.6b', 'qwen2.5' => getenv('HOME') . '/models/qwen2.5-0.5b'];
+    if (!$gpu || !is_dir($dirs['qwen3']) || !is_dir($dirs['qwen2.5'])) { echo "     (skipped: it needs ggml-cuda and ~/models/qwen3-0.6b, ~/models/qwen2.5-0.5b)\n"; return; }
+    ini_set('memory_limit', '-1');
+    $opts = ['backend' => 'ggml', 'device' => $gpu[0]];
+    $prompt = [9707, 11, 1879];
+    $alone = [];
+    foreach ($dirs as $n => $d) $alone[$n] = project_tokens(new Skein\models\Generator(load($d), 64, $opts), $prompt, 4);
+    $p = new Project([$gpu[0] => ['budget' => '3200M']]);   // either fits, not both (2.8 GB and 1.8 GB of weights)
+    $a = new Skein\models\Generator($p->load($dirs['qwen3'], 'qwen3', 'interactive'), 64, $opts);
+    $b = new Skein\models\Generator($p->load($dirs['qwen2.5'], 'qwen2.5', 'background'), 64, $opts);
+    foreach ([1, 2, 3] as $round) {
+        check(project_tokens($a, $prompt, 4) === $alone['qwen3'], "qwen3, round $round: other tokens");
+        check(project_tokens($b, $prompt, 4) === $alone['qwen2.5'], "qwen2.5, round $round: other tokens");
+    }
+    $x = $p->explain();
+    echo preg_replace('/^/m', '     | ', rtrim($x)), "\n";
+    check(preg_match_all("/moved '(qwen3|qwen2\.5)' \((interactive|background), idle\) off $gpu[0]: .* of weights, dropped \(read again from its file\), in .*, to make room for '(qwen3|qwen2\.5)'/", $x) >= 5, "five moves expected:\n$x");
+    check(str_contains($x, 'Bringing it back: about') && str_contains($x, "brought 'qwen3' back to $gpu[0]") && str_contains($x, 'from host memory or their files:'), "restore costs missing:\n$x");
+    check($p->memory()['refused'] === 0, 'a run was refused');
+});
+
+t('project: priorities: while an interactive model generates, its runs go before a background job\'s; the background job slows down and recovers after (fibers)', function () {
+    $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
+    $dirs = ['chat' => getenv('HOME') . '/models/smollm2-135m', 'batch' => getenv('HOME') . '/models/qwen2.5-0.5b'];
+    if (!$gpu || !is_dir($dirs['chat']) || !is_dir($dirs['batch'])) { echo "     (skipped: it needs ggml-cuda and ~/models/smollm2-135m, ~/models/qwen2.5-0.5b)\n"; return; }
+    ini_set('memory_limit', '-1');
+    $opts = ['backend' => 'ggml', 'device' => $gpu[0]];
+    $chatAlone = project_tokens(new Skein\models\Generator(load($dirs['chat']), 128, $opts), [1, 2, 3], 40);
+    $p = new Project();
+    $chat = new Skein\models\Generator($p->load($dirs['chat'], 'chat', 'interactive'), 128, $opts);
+    $batch = new Skein\models\Generator($p->load($dirs['batch'], 'batch', 'background'), 512, $opts);
+    project_tokens($chat, [1, 2, 3], 4); project_tokens($batch, [1, 2, 3], 4);   // (compiled, timed: the runs go asynchronously from here)
+    $t = [];      // when each background token came
+    $chatT = [];  // when each chat token came
+    $start = null;
+    [$res] = run_fibers([
+        'batch' => function () use ($batch, &$t) {
+            $batch->reset();
+            foreach ($batch->generate([1, 2, 3], 300) as $tok) $t[] = hrtime(true);
+            return true;
+        },
+        'chat' => function () use ($chat, &$t, &$chatT, &$start) {
+            while (count($t) < 100) Fiber::suspend(project_ready_stream());   // the background job runs alone first
+            $start = hrtime(true);
+            $chat->reset();
+            $out = [];
+            foreach ($chat->generate([1, 2, 3], 40) as $tok) { $out[] = $tok; $chatT[] = hrtime(true); }
+            return $out;
+        },
+    ]);
+    check($res['chat'] === $chatAlone, 'the chat model gave other tokens: ' . json_encode($res['chat']));
+    $end = end($chatT);
+    $rate = fn($a, $b) => count(array_filter($t, fn($x) => $x >= $a && $x < $b)) / (($b - $a) / 1e9);
+    $before = $rate($t[20], $start); $during = $rate($start, $end); $after = $rate($end, end($t));
+    $chatRate = count($chatT) / (($end - $start) / 1e9);
+    printf("     (background tokens/s: alone %.0f, while the chat runs %.0f, after %.0f; chat tokens/s %.0f)\n", $before, $during, $after, $chatRate);
+    check($during < 0.8 * $before, sprintf('the background job did not slow down: %.0f tokens/s alone, %.0f during the chat', $before, $during));
+    check($after > 0.8 * $before, sprintf('the background job did not recover: %.0f tokens/s alone, %.0f after the chat', $before, $after));
+    check($chatRate > $during, sprintf('the chat (%.0f tokens/s) did not go before the background job (%.0f)', $chatRate, $during));
+});
+
+t('project: waiting: a run that waits longer than the lease timeout is refused, naming who holds the device; with timeout 0 at once; a waiting fiber that is cancelled leaves the queue', function () {
+    $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
+    $dirs = ['a' => getenv('HOME') . '/models/qwen2.5-0.5b', 'b' => getenv('HOME') . '/models/smollm2-135m'];
+    if (!$gpu || !is_dir($dirs['a']) || !is_dir($dirs['b'])) { echo "     (skipped: it needs ggml-cuda and ~/models/qwen2.5-0.5b, ~/models/smollm2-135m)\n"; return; }
+    ini_set('memory_limit', '-1');
+    $opts = ['backend' => 'ggml', 'device' => $gpu[0]];
+    $long = array_map(fn($i) => 100 + $i % 1000, range(1, 1500));   // a's prompt: runs long enough to be in flight when the late run asks
+    // the late run: a forward pass with its inputs in host memory (a Generator writes its inputs to the device first, and a write to a device
+    // waits, blocking, for what runs there: the late run would ask only after the busy one is done)
+    $in = ['tokens' => next_token_batch([1, 2, 3, 4, 5, 6, 7, 8, 9])['tokens']];
+    $late = fn(Project $p) => $p->attach(load($dirs['b'])->forward(8)->withBackend('ggml', $opts), 'late', 'background');
+    foreach ([0.001, 0.0] as $timeout) {
+        $p = new Project(leaseTimeout: $timeout);
+        $a = new Skein\models\Generator($p->load($dirs['a'], 'busy', 'background'), 2048, $opts);
+        $b = $late($p);
+        project_tokens($a, $long, 2); $b->compute($in);   // (compiled and timed: asynchronous from here)
+        $err = null;
+        run_fibers([
+            'a' => fn() => project_tokens($a, $long, 2),
+            'b' => function () use ($b, $in, &$err) {
+                try { return $b->compute($in); } catch (Skein\DoesNotFitException $e) { $err = $e; return null; }
+            },
+        ]);
+        check($err !== null, "timeout $timeout: the late run was not refused: " . $p->explain());
+        $m = $err->getMessage();
+        $want = $timeout > 0 ? "'late' (background) waited " : "'late' (background) could not get its turn on $gpu[0]";
+        check(str_contains($m, $want) && str_contains($m, "'busy' (background, running"), "timeout $timeout: $m");
+        if ($timeout > 0) echo "     (the message: $m)\n";
+        check($err->breakdown['graph'] === 'late' && isset($err->breakdown['held']), json_encode($err->breakdown));
+    }
+    // a waiting fiber that is cancelled (the waiter throws): its run leaves the queue, the others go on
+    $p = new Project();
+    $a = new Skein\models\Generator($p->load($dirs['a'], 'busy', 'background'), 2048, $opts);
+    $b = $late($p);
+    $b->compute($in);
+    $want = project_tokens($a, $long, 2);
+    $prev = Skein\waiter();
+    Skein\set_waiter(fn($s) => Fiber::suspend($s));
+    try {
+        $fa = new Fiber(fn() => project_tokens($a, $long, 2));
+        $fb = new Fiber(function () use ($b, $in) { try { $b->compute($in); } catch (RuntimeException $e) { return $e->getMessage(); } return 'ran'; });
+        $sa = $fa->start();
+        $sb = $fb->start();
+        check(!$fb->isTerminated() && str_contains($p->explain(), "Waiting now\n  'late'"), 'the late run does not wait: ' . $p->explain());
+        $fb->throw(new RuntimeException('cancelled by the caller'));
+        check($fb->isTerminated() && $fb->getReturn() === 'cancelled by the caller', 'the cancelled fiber did not end');
+        check(!str_contains($p->explain(), 'Waiting now'), 'the cancelled run is still waiting: ' . $p->explain());
+        while (!$fa->isTerminated()) { $r = [$sa]; $w = $e = null; stream_select($r, $w, $e, 30); $sa = $fa->resume(); }
+        check($fa->getReturn() === $want, 'the other fiber gave other tokens');
+    } finally {
+        Skein\set_waiter($prev);
+    }
+});
+
+t('project: dynamic batching and slot pools in a project: a Generator with slots serves sequences from fibers as coalesced runs (one lease each), with the tokens it gives outside a project', function () {
+    $dev = array_values(array_filter(project_ggml_devices(), fn($d) => !str_starts_with($d, 'ggml-cpu')))[0] ?? (project_ggml_devices()[0] ?? null);
+    if (!$dev) { echo "     (skipped: no ggml backend)\n"; return; }
+    $opts = ['backend' => 'ggml', 'device' => $dev];
+    $prompts = [[5, 17, 3], [9, 2], [4, 4, 8, 1], [7, 7], [3, 1, 4, 1, 5]];
+    $run = function (?Project $p) use ($opts, $prompts) {
+        $m = $p ? $p->load(__DIR__ . '/data/llama-tiny', 'pool') : load(__DIR__ . '/data/llama-tiny');
+        $m->config(['slots' => 3, 'priority' => 'fastest']);   // (dynamic batching: not under the tests' default 'accurate', which is deterministic)
+        $g = new Skein\models\Generator($m, 32, $opts);
+        [$res] = run_fibers(array_map(fn($k) => fn() => iterator_to_array($g->generate($prompts[$k], 6), false), array_keys($prompts)));
+        return [$res, $g->stats()['batching']];
+    };
+    [$want] = $run(null);
+    $p = new Project([$dev => ['budget' => '2G']]);
+    [$got, $st] = $run($p);
+    check($got === $want, 'other tokens in the project: ' . json_encode($got) . ' want ' . json_encode($want));
+    check($st['coalesced_calls'] > $st['coalesced_runs'], 'not coalesced: ' . json_encode($st));
+    $leases = $p->memory()['leases'];
+    check($leases < $st['coalesced_calls'], "a lease per call ($leases leases, {$st['coalesced_calls']} calls in {$st['coalesced_runs']} runs), not per run");
+});
+
+t('project: graphs that are gone leave no weights on the GPU that a new one cannot get: a compile out of device memory frees the cached plans no graph uses (round 49: the plan cache kept every gone graph\'s weights, and the card ran out after a dozen models)', function () {
+    $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
+    $dir = getenv('HOME') . '/models/qwen2.5-0.5b';
+    if (!$gpu || !is_dir($dir)) { echo "     (skipped: it needs ggml-cuda and ~/models/qwen2.5-0.5b)\n"; return; }
+    ini_set('memory_limit', '-1');
+    $in = ['tokens' => next_token_batch([1, 2, 3, 4, 5])['tokens']];
+    $want = null;
+    for ($i = 0; $i < 16; $i++) {   // more models than a 24 GB card holds at once (1.84 GB of weights each)
+        $g = load($dir)->forward(4)->withBackend('ggml', ['device' => $gpu[0]]);   // (a model loaded again: other tensors, its own plan)
+        $got = project_flat($g->compute($in, 'logits')[0]);
+        $want ??= $got;
+        check($got === $want, "model $i: other logits");
+        unset($g, $got);
+    }
+});
+t('project: a placed graph is placed within the project\'s budgets (not checked after placement): its stages on the GPU fit the budget, and it computes what it computes unplaced', function () {
+    $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
+    $dir = getenv('HOME') . '/models/qwen2.5-0.5b';
+    if (!$gpu || !in_array('ggml-cpu:0', project_ggml_devices(), true) || !is_dir($dir)) { echo "     (skipped: it needs ggml-cuda, ggml-cpu and ~/models/qwen2.5-0.5b)\n"; return; }
+    ini_set('memory_limit', '-1');
+    $row = []; for ($i = 0; $i <= 64; $i++) $row[] = ($i * 7 + 3) % 100;
+    $in = ['tokens' => next_token_batch($row)['tokens']];
+    $base = load($dir)->forward(64);
+    $want = project_flat($base->withBackend('ggml', ['device' => $gpu[0]])->compute($in, 'logits')[0]);
+    foreach (['2G', '1500M'] as $budget) {
+        $p = new Project([$gpu[0] => ['budget' => $budget]]);
+        $g = $p->attach($base->withBackend('auto', ['devices' => ["ggml:$gpu[0]", 'ggml:ggml-cpu:0']]), 'placed');
+        $got = project_flat($g->compute($in, 'logits')[0]);
+        $pl = $g->placement($in);
+        $on = 0; $cpu = 0;
+        foreach ($pl['stages'] as $s) {
+            if ($s['target'] === "ggml:$gpu[0]") $on += $s['weights'] + $s['state'] + $s['activations'] + $s['workspace'];
+            if ($s['target'] === 'ggml:ggml-cpu:0') $cpu += $s['weights'];
+        }
+        $cap = (int)(rtrim($budget, 'GM') * (str_ends_with($budget, 'G') ? 1 << 30 : 1 << 20));
+        check($on > 0 && $on <= $cap && $cpu > 0, "budget $budget: the GPU stages hold $on bytes (the CPU $cpu of weights)");
+        $n = intdiv(count($want), 65);   // greedy tokens: the same, or a near tie (the CPU's products round differently from the GPU's)
+        foreach (array_chunk($got, $n) as $k => $r) {
+            $w = array_slice($want, $k * $n, $n);
+            $t = array_search(max($r), $r);
+            check($w[$t] >= max($w) - 1e-2, "budget $budget: row $k picks token $t, unplaced " . array_search(max($w), $w) . ' by more than a near tie');
+        }
+        close($got, $want, 5e-2, "budget $budget: logits");
+        check($p->memory()['refused'] === 0, "budget $budget: refused");
+    }
+});
+
+t('project: eviction writes weights with nowhere else to go to the spill directory (host memory full under the overflow device\'s budget), and brings them back from there (every ggml GPU; on unified memory, where keeping weights in host memory frees nothing, without the overflow budget)', function () {
+    $devs = array_values(array_filter(project_ggml_devices(), fn($d) => !str_starts_with($d, 'ggml-cpu')));
+    if (!$devs) { echo "     (skipped: no ggml GPU)\n"; return; }
+    $dir = sys_get_temp_dir() . '/skein-spill-test-' . getmypid();
+    @mkdir($dir);
+    try {
+        foreach ($devs as $dev) {
+            $opts = ['backend' => 'ggml', 'device' => $dev];
+            $alone = project_tokens(new Skein\models\Generator(load(__DIR__ . '/data/qwen3_5-tiny'), 32, $opts), [5, 17, 3], 6);
+            // (on unified memory the device's memory is host memory: a budget for 'cpu' would be the device's too; with a spill directory
+            // what is not dropped goes there, keeping it in host memory frees nothing)
+            $p = str_contains($dev, 'metal') ? new Project(spill: $dir) : new Project(['cpu' => ['budget' => '1K', 'role' => 'overflow']], spill: $dir);
+            $a = project_tiny($p, 'qwen3_5-tiny', 'background', $opts);
+            $b = project_tiny($p, 'llama-tiny', 'normal', $opts);
+            project_tokens($a, [5, 17, 3], 6); project_tokens($b, [5, 17, 3], 6);
+            $ha = project_held($p, 'qwen3_5-tiny', "ggml:$dev"); $hb = project_held($p, 'llama-tiny', "ggml:$dev");
+            $p->setBudget($dev, (string)(max($ha, $hb) + (min($ha, $hb) >> 2)));
+            project_tokens($b, [5, 17, 3], 6);   // qwen3_5-tiny goes: its transformed weights cannot stay in 1 KB of host memory
+            check(str_contains($p->explain(), 'written to the spill directory'), "$dev: nothing spilled:\n" . $p->explain());
+            check(project_tokens($a, [5, 17, 3], 6) === $alone, "$dev: other tokens after the spill directory");
+            check(glob("$dir/skein-spill-*") === [], "$dev: spill files left: " . json_encode(glob("$dir/*")));
+        }
+    } finally {
+        array_map('unlink', glob("$dir/*")); @rmdir($dir);
+    }
 });

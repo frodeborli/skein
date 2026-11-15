@@ -1110,7 +1110,8 @@ PHP_METHOD(Skein_Graph, reside)
 	if (zend_string_equals_literal(where, "device")) w = SK_RESIDE_DEVICE;
 	else if (zend_string_equals_literal(where, "host")) w = SK_RESIDE_HOST;
 	else if (zend_string_equals_literal(where, "drop")) w = SK_RESIDE_DROP;
-	else { zend_argument_value_error(1, "must be 'device', 'host' or 'drop', not '%s'", ZSTR_VAL(where)); RETURN_THROWS(); }
+	else if (zend_string_equals_literal(where, "spill")) w = SK_RESIDE_SPILL;
+	else { zend_argument_value_error(1, "must be 'device', 'host', 'drop' or 'spill', not '%s'", ZSTR_VAL(where)); RETURN_THROWS(); }
 	if (sk_graph_reside(g->g, w) != SK_OK) { ps_throw(); RETURN_THROWS(); }
 	if (g->derived) {
 		zval *d;

@@ -250,14 +250,16 @@ final class Graph
      * The memory of the graph's last run per device ("<backend>:<device>" => [...]): 'weights' (its plans' weights there), 'state' (the tensors bound to
      * the run that live there: KV caches, slot pools), 'working' (activations and the backend's scratch; the plans of a device share it), 'total',
      * 'source' ('plan': what the backend reports for its compiled plans; 'estimate': a placed stage not compiled yet), 'plan_memory' (what the backend
-     * reports for its plans there, as placement() and today's estimate count it), 'resident' (false: its weights are not on the device: reside()), and for
+     * reports for its plans there, as placement() and today's estimate count it), 'resident' (false: its weights are not on the device: reside()),
+     * 'kept_in_host' (bytes of its weights kept in host memory while they are off the device: not those read again from a file or spilled), and for
      * a placed graph 'estimate' (the placement's own weights, state and activations of its stages there).
      */
     public function memory(): array {}
     /**
      * Where the weights of the graph's compiled plans are: 'host' (copied to host memory, the device memory freed), 'drop' (the device memory freed;
-     * weights that are a mapped model file's tensors as they are, are read from it again; the others are kept in host memory) or 'device' (back; the
-     * next run does this itself). Plans that share the weights (a model's other graphs) follow. Results are bit-identical after a round trip. On the
+     * weights that are a mapped model file's tensors as they are, are read from it again; the others are kept in host memory), 'spill' (as 'drop', and
+     * what would stay in host memory written to the project's spill directory, else the temporary directory) or 'device' (back; the next run does
+     * this itself). A project does this by itself to make room (eviction); this is the same by hand. Plans that share the weights (a model's other graphs) follow. Results are bit-identical after a round trip. On the
      * CPU, and on Apple's unified memory where 'host' and device memory are the same RAM, the weights move but the total memory in use does not shrink.
      * A backend that cannot move its weights keeps them (memory() says 'resident').
      */
@@ -266,22 +268,32 @@ final class Graph
 
 /**
  * The devices and memory a set of graphs may use (docs/design/project.md). Graphs are attached with Graph::withProject() or attach(), models with
- * load(); every run of an attached graph takes a lease: what its plan needs on each device (weights, state, working memory), checked against the
- * project's budget there next to what the project's other graphs hold. A run that does not fit throws Skein\DoesNotFitException with every graph
- * that holds memory there, in plain words (its $breakdown: 'device', 'budget', 'needs', 'held' => [['name', 'rank', 'running', 'weights', 'state',
- * 'working'], ...]). Graphs that are not attached belong to the default project, which has no budgets unless set: code without a Project runs as
- * before. A device's weights are not yet moved to make room (eviction is a later step): Graph::reside() moves them by hand.
+ * load(). Every run of an attached graph takes a lease on the devices of its plan:
+ * - its turn: one run per device at a time, granted by rank ('interactive' before 'normal' before 'background'), then first come. A waiting run
+ *   inside a Fiber with a waiter (Skein\set_waiter()) suspends that fiber; the others go on;
+ * - its memory, checked against the project's budget there next to what the project's other graphs hold. When it is short, idle models' weights are
+ *   moved off the device, a whole model at a time: the lowest rank first, then the cheapest to bring back, then the least recently used. Weights read
+ *   from a model file are dropped (read again when needed), others kept in host memory, or written to the spill directory when host memory is full
+ *   (an 'overflow' device's budget) or the device shares host memory (Apple). The model's next run brings them back.
+ * A run waits up to $leaseTimeout seconds (0: not at all) for its turn or for memory a running graph holds, then throws Skein\DoesNotFitException
+ * with every graph that holds memory there, in plain words (its $breakdown: 'device', 'budget', 'needs', 'held' => [['name', 'rank', 'running',
+ * 'weights', 'state', 'working'], ...]). A placed graph (withBackend() option 'devices') is placed within the budgets. Graphs that are not attached
+ * belong to the default project, which only counts until budgets are set: code without a Project runs as before.
  */
 final class Project
 {
-    /** $devices: target ("ggml:ggml-cuda:0", "cuda:0", "cpu") => ['budget' => '20G', 'fraction' => 0.9, 'reserve' => '2G', 'role' => 'compute' | 'overflow'] (all optional): setBudget() for each */
-    public function __construct(array $devices = []) {}
+    /**
+     * $devices: target ("ggml:ggml-cuda:0", "cuda:0", "cpu") => ['budget' => '20G', 'fraction' => 0.9, 'reserve' => '2G', 'role' => 'compute' | 'overflow']
+     * (all optional): setBudget() for each. $leaseTimeout: seconds a run waits for its turn or memory (0: refused at once). $spill: a directory for
+     * weights that have nowhere else to go.
+     */
+    public function __construct(array $devices = [], float $leaseTimeout = 30.0, ?string $spill = null) {}
     /** the default project: the one graphs that are not attached belong to */
     public static function default(): Project {}
     /**
      * What the project's graphs may hold on a device together: at most $budget ('20G', '512M', bytes), at most $fraction of its memory, and never its
      * last $reserve; the smallest of those that are given (none: no limit). Two names of one physical device share one budget. $role: 'compute' or
-     * 'overflow' (where eviction will put weights; not used yet).
+     * 'overflow' (host memory for weights moved off a device: its budget bounds what eviction keeps there; beyond it they go to the spill directory).
      */
     public function setBudget(string $device, ?string $budget = null, ?float $fraction = null, ?string $reserve = null, string $role = 'compute'): void {}
     /** $graph attached to this project: Graph::withProject() */
@@ -296,6 +308,11 @@ final class Project
      * 'graphs' (per graph its name, rank, whether it is running, its runs and its memory per device as Graph::memory() gives it), 'leases', 'refused'.
      */
     public function memory(): array {}
+    /**
+     * The project in plain words: per device its budget and what each model holds there, or where its weights went; the runs waiting now; measured
+     * rates of bringing weights back; and the events: what moved off which device, when, why and what bringing it back costs, long waits, refusals.
+     */
+    public function explain(): string {}
 }
 
 /**

@@ -108,6 +108,15 @@ given back at its end.
 > **largest** working memory of the graphs there, not their sum: ggml's plans on one device share one graph buffer, each using it in turn.
 > Weights are counted per weight buffer, so the prefill and decode graphs of one model, which share their weights, count them once; state
 > tensors (a KV cache bound to two graphs) likewise. Leases are counted (running, runs) but never wait (step 6).
+>
+> **Changed in implementation (round 49).** In a project made with `new Project(...)` every run takes a *turn* on each physical device of
+> its plan: one run at a time per device, granted by rank, then first come first served. (The default project schedules nothing; it
+> only checks budgets once some are set, so code without a Project runs exactly as before.) A run that cannot have its turn or its memory
+> yet becomes a waiting job; in a fiber it suspends through the waiter, without fibers `compute()` blocks. A higher-ranked graph that has
+> just ended a run keeps the device for a short **hold window** (twice the gap it usually leaves between its runs, between 0.5 ms and
+> 50 ms): without it a decode loop and a background job strictly alternate, because the chat's next token is asked for a moment after
+> its previous run ends. A Generator writes its inputs to the device before it asks for its lease, and a write to a device waits,
+> blocking the process, for what runs there; a fiber's run therefore asks for its turn only after the run in flight on that device ends.
 
 ### Safe points
 
@@ -147,6 +156,23 @@ in order:
 
 When the evicted graph runs again, its lease brings its weights back the same way (rules 1–5 apply to whoever is in the way).
 
+> **Changed in implementation (round 49).** Rules 1–5 are built; rule 6 is step 7. The candidates are the idle graphs with weights on
+> the device that share none of them with the graph asking; they are ordered by rank, then "dropped or kept in host memory" before "written
+> to the spill directory", then the measured cost to bring them back (bytes, until a restore on that device was timed), then least recently
+> used. Whole models go, per device. **Dropping** frees the weights that ggml reads unchanged from a captured host tensor (the mapped
+> file) and keeps in host memory only those it transformed on upload (a few KB of a quantised model; a dequantised weight in full).
+> A model goes to the **spill directory** (`new Project(spill: $dir)`) when keeping it in host memory would exceed the overflow device's
+> budget (`['cpu' => ['budget' => ..., 'role' => 'overflow']]`), or when the device shares its memory with the host. On a device whose
+> memory *is* host memory (the CPU, Apple's unified memory, physical id `host`), moving weights to host memory frees nothing, so there
+> only dropped (or spilled) bytes count as made room, and `explain()` says so. Every move, and every restore with its measured time, is an
+> event in `explain()`. Round 48's `reside('drop')` dropped nothing (it looked at the program's captured tensors after the compile, when
+> they are no longer set); fixed, with a test that a dropped model keeps less than 5% of its weights in host memory.
+>
+> Not in the design: **cached plans of graphs that are gone.** The context's plan cache keeps a compiled plan (and with ggml its weights
+> on the device) after the graph that made it is gone, so the next graph of the same model and structure compiles nothing. Those plans
+> belong to no project. A compile that runs out of device memory now frees the cached plans no graph uses before it evicts anything or
+> fails; without that a card ran out after about a dozen models loaded and released in turn.
+
 ### Priority, dynamic batching and slot pools
 
 - **Within one graph** nothing changes. Dynamic batching coalesces the concurrent calls of one graph into one run, and the run is one lease.
@@ -170,6 +196,13 @@ When the evicted graph runs again, its lease brings its weights back the same wa
   3090. Held: 'chat' (interactive, running for 31 s, 11.0 GB of weights and 2.1 GB of KV cache); 'clip' (normal, idle, 1.4 GB, not
   evicted: the overflow device is full)."*
 - A waiting lease in a fiber suspends through the existing waiter, so other fibers run meanwhile. Without fibers, `compute()` blocks.
+
+> **Changed in implementation (round 49).** As described, with `leaseTimeout: 0` meaning "never wait: refuse at once". A waiting fiber
+> that is cancelled (the waiter throws) leaves the queue. Dynamic batching: the calls of one graph that queue while its run waits for its
+> turn become one run when the turn comes (one lease, as above); slot pools are state, so they are never moved off (rule 6 is step 7).
+> The refusal names the device and every holder: *"'late' (background) waited 0.001 s for its turn on ggml-cuda:0 (the project's lease
+> timeout is 0.001 s). On ggml-cuda:0: 'busy' (background, running: weights 1.84 GB, state 48 MB, working memory 126 MB). To run it
+> sooner: give it a higher rank, give the project more memory there, or a longer lease timeout."*
 
 ## 3. Placing all graphs of a project together
 
@@ -484,6 +517,15 @@ What happens:
 
 Ordered; each step depends on the ones before it unless noted. No step changes behaviour for code that does not use a project, except
 step 3, which is the point.
+
+Status after round 49: steps 5 and 6 are built, the part of step 2 that round 48 left out (placement plans within the project's
+budgets: a placed graph's targets are capped by the budget of their physical device, and a budget change compiles a new plan), and a
+first `Project::explain()` (step 8's): per device the budget and what is held, per model where its weights are, what moved, the measured
+restore rate, and the events. Steps 5 and 6 are tested in `ProjectTest` with tiny models on every ggml device and with real models on the
+3090 (two models over a budget taking turns with the tokens they give alone; a background model's weights going before a normal one's;
+an interactive chat and a background job in fibers: the job's 179 tokens/s fall to 9 while the chat runs and recover to 169). A placed
+graph's first plan can still exceed the budget when the backend needs more than the placement estimated (a warning says so); the
+placement learns the difference and its next plan fits.
 
 Status after round 48: steps 1–4 are built (`Graph::memory()`, `Skein\Project`, `DoesNotFitException` with the holders,
 `Graph::reside()` in ggml), with the differences marked above. Tested in skein-std's `ProjectTest`: the kinds add up to the backend's

@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: abc7d11a870258ea10d63cca95289674ff63075f */
+ * Stub hash: 4f30f140f3a24f841359d8ca97111bca532cafd5 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
@@ -533,6 +533,8 @@ ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Project___construct, 0, 0, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, devices, IS_ARRAY, 0, "[]")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, leaseTimeout, IS_DOUBLE, 0, "30.0")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, spill, IS_STRING, 1, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Project_default, 0, 0, Skein\\Project, 0)
@@ -560,6 +562,8 @@ ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Project_load, 0, 1, S
 ZEND_END_ARG_INFO()
 
 #define arginfo_class_Skein_Project_memory arginfo_Skein_backends
+
+#define arginfo_class_Skein_Project_explain arginfo_Skein_devices_fingerprint
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Context___construct, 0, 0, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, priority, IS_STRING, 1, "null")
@@ -743,6 +747,7 @@ ZEND_METHOD(Skein_Project, setBudget);
 ZEND_METHOD(Skein_Project, attach);
 ZEND_METHOD(Skein_Project, load);
 ZEND_METHOD(Skein_Project, memory);
+ZEND_METHOD(Skein_Project, explain);
 ZEND_METHOD(Skein_Context, __construct);
 ZEND_METHOD(Skein_Context, withPriority);
 ZEND_METHOD(Skein_Context, withMatmulPrecision);
@@ -895,6 +900,7 @@ static const zend_function_entry class_Skein_Project_methods[] = {
 	ZEND_ME(Skein_Project, attach, arginfo_class_Skein_Project_attach, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, load, arginfo_class_Skein_Project_load, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, memory, arginfo_class_Skein_Project_memory, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Project, explain, arginfo_class_Skein_Project_explain, ZEND_ACC_PUBLIC)
 	ZEND_FE_END
 };
 

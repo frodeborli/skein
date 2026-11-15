@@ -593,6 +593,10 @@ std::vector<std::string> graph_options(const sk_graph *g)
 	auto add = [&](const std::string &sel) { auto it = g->config->stage.find(sel); if (it != g->config->stage.end()) o.insert(o.end(), it->second.begin(), it->second.end()); };
 	if (st >= 0) add(std::to_string(st));
 	if (!dev.empty()) add(dev);
+	if (st < 0) {   /* a placed graph in a project with budgets: placed within them */
+		std::string caps = project_caps(g);
+		if (!caps.empty()) o.push_back("project_caps=" + caps);
+	}
 	return o;
 }
 
@@ -696,6 +700,21 @@ void plans_clear(sk_context *ctx)
 	}
 }
 
+/* a compile ran out of device memory: the cached plans no graph uses any more (graphs that are gone; a plan of a backend that bakes its weights
+ * holds them on the device) are freed. True when there were any */
+bool plans_trim(sk_context *ctx)
+{
+	std::vector<std::shared_ptr<Compiled>> drop;   /* released outside the lock */
+	if (!ctx->plans) return false;
+	{
+		std::lock_guard<std::mutex> g(ctx->plans->mu);
+		for (auto it = ctx->plans->m.begin(); it != ctx->plans->m.end();)
+			if (it->second.use_count() == 1) { drop.push_back(std::move(it->second)); it = ctx->plans->m.erase(it); }
+			else ++it;
+	}
+	return !drop.empty();
+}
+
 static void tensor_identity(std::string &k, const DLManagedTensorVersioned *m)
 {
 	const DLTensor &t = m->dl_tensor;
@@ -731,6 +750,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 	key.append(opt_key);
 	key.push_back(0);
 	key.append(pol.key());   /* (the resolved policy: a context's settings make their own plans) */
+	for (const std::string &o : options) if (o.compare(0, 13, "project_caps=") == 0) { key.push_back(0); key.append(o); }   /* (a project's budgets: their own placement) */
 	pol.apply(prog->p);
 	if (be->b.flags & SK_BACKEND_CONST_PARAMS) {   /* the plan holds the values of these very tensors */
 		key.push_back(0);
@@ -1357,7 +1377,8 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 		if (!c) return last_status();
 		rp.c = c;
 		if (be == &placer_rec) { g->last_placed = c; g->last_placed_names = b->names; }
-	} else if (!rp.c) {
+	} else if (!rp.c || (be == &placer_rec && b->caps != project_caps(g))) {   /* (placed: made again when the project's budgets changed) */
+		b->caps = project_caps(g);
 		std::shared_ptr<Compiled> c = plan_for(ctx, b, be, g->opt_key, graph_options(g));
 		if (!c) return last_status();
 		b->compiled = rp.c = c;

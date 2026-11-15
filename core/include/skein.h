@@ -706,7 +706,7 @@ SK_API void sk_context_after_fork_child(sk_context *ctx);
 typedef struct sk_project sk_project;
 enum { SK_ROLE_COMPUTE = 0, SK_ROLE_OVERFLOW = 1 };
 enum { SK_RANK_BACKGROUND = 0, SK_RANK_NORMAL = 1, SK_RANK_INTERACTIVE = 2 };   /* a graph's priority in its project (not the policy's sk_priority) */
-enum { SK_RESIDE_DEVICE = 0, SK_RESIDE_HOST = 1, SK_RESIDE_DROP = 2 };
+enum { SK_RESIDE_DEVICE = 0, SK_RESIDE_HOST = 1, SK_RESIDE_DROP = 2, SK_RESIDE_SPILL = 3 };
 
 /* A new project: no devices listed, so no budgets: its graphs run where their backend options say, as without a project. */
 SK_API sk_status sk_project_create(sk_project **out);
@@ -719,13 +719,25 @@ SK_API void sk_project_release(sk_project *p);
  * one budget (the smaller). */
 SK_API sk_status sk_project_set_device(sk_project *p, const char *target, uint64_t budget, double fraction, uint64_t reserve, int role);
 /* g attached to p under a name (for messages; NULL: the graph's metadata "model", else "graph") and a rank (SK_RANK_*): a new graph (a copy of
- * g, as sk_graph_with_backend makes); graphs derived from it stay attached. Each run of an attached graph takes a lease: the memory of its plan
- * on its devices, checked against the budgets before the run (SK_E_DOES_NOT_FIT with every graph that holds memory there when it does not fit)
- * and given back at the end of the run (its weights and state stay counted while the graph lives). */
+ * g, as sk_graph_with_backend makes); graphs derived from it stay attached. Each run of an attached graph takes a lease on the devices of its
+ * plan: its turn there (one run per device at a time, granted by rank, then first come) and its memory, checked against the budgets. When the
+ * memory is short, idle models' weights are moved off the device (lowest rank first, then the cheapest to bring back, then the least recently
+ * used; file-backed weights dropped, the rest kept in host memory, else written to the spill directory); when that is not enough, or the device
+ * is taken, the run waits (sk_project_set_lease_timeout), then fails with SK_E_DOES_NOT_FIT naming every graph that holds memory there. The
+ * lease is given back at the end of the run; its weights and state stay counted while the graph lives. */
 SK_API sk_status sk_project_attach(sk_project *p, const sk_graph *g, const char *name, int rank, sk_graph **out);
 /* The project as JSON: its devices and budgets, the graphs that hold memory on each (weights, state, working memory, running or not) and
  * its lease counts. Handed over; sk_free_string. */
 SK_API sk_status sk_project_json(sk_project *p, char **json_out);
+/* The project in plain words: per device its budget and what each model holds there (or where its weights went), the leases waiting now, measured
+ * restore rates and the events (what moved off a device, when, why, at what cost to bring back; long waits; refusals). Handed over; sk_free_string. */
+SK_API sk_status sk_project_explain(sk_project *p, char **text_out);
+/* How long a lease waits for its turn or for memory before the run fails with SK_E_DOES_NOT_FIT (default 30 s; 0: refused at once). A waiting
+ * run is a job that is not done yet: sk_job_waitable() becomes readable when it should be polled again, so a waiting fiber does not block others. */
+SK_API sk_status sk_project_set_lease_timeout(sk_project *p, double seconds);
+/* Where eviction writes weights that have nowhere else to go (host memory full under the overflow device's budget, or a device that shares host
+ * memory); NULL or "": none. */
+SK_API sk_status sk_project_set_spill(sk_project *p, const char *dir);
 
 /* The memory of the graph's last run per device, by kind: {"<target>": {"weights", "state", "working", "total", "source": "plan" |
  * "estimate", "plan_memory" (what the backend reports for its plans there), "estimate": {...} (a placed graph: the placement's own estimate

@@ -76,6 +76,7 @@ static bool set_device(sk_project *p, const char *target, zend_string *budget, d
 	if (reserve && !parse_bytes("The reserve", reserve, &r)) return false;
 	if (role && zend_string_equals_literal(role, "overflow")) ro = SK_ROLE_OVERFLOW;
 	else if (role && !zend_string_equals_literal(role, "compute")) { zend_value_error("A device's role is 'compute' or 'overflow', not '%s'", ZSTR_VAL(role)); return false; }
+	(void)ps_ctx();   /* (the context loads the backend plugins: a Project made before anything else names their devices) */
 	if (sk_project_set_device(p, target, b, fraction, r, ro) != SK_OK) { ps_throw(); return false; }
 	return true;
 }
@@ -84,12 +85,14 @@ PHP_METHOD(Skein_Project, __construct)
 {
 	ps_project *p = proj_from(Z_OBJ_P(ZEND_THIS));
 	HashTable *devices = NULL;
-	zend_string *k;
+	zend_string *k, *spill = NULL;
 	zval *v;
+	double timeout = 30;
 
-	ZEND_PARSE_PARAMETERS_START(0, 1) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(devices) ZEND_PARSE_PARAMETERS_END();
+	ZEND_PARSE_PARAMETERS_START(0, 3) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(devices) Z_PARAM_DOUBLE(timeout) Z_PARAM_STR_OR_NULL(spill) ZEND_PARSE_PARAMETERS_END();
 	if (p->p) { zend_throw_error(NULL, "Skein\\Project is already constructed"); RETURN_THROWS(); }
 	if (sk_project_create(&p->p) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	if (sk_project_set_lease_timeout(p->p, timeout) != SK_OK || (spill && sk_project_set_spill(p->p, ZSTR_VAL(spill)) != SK_OK)) { ps_throw(); RETURN_THROWS(); }
 	if (!devices) return;
 	ZEND_HASH_FOREACH_STR_KEY_VAL(devices, k, v) {
 		if (!k || Z_TYPE_P(v) != IS_ARRAY) { zend_argument_value_error(1, "must map devices to ['budget' => '20G', 'fraction' => 0.9, 'reserve' => '2G', 'role' => 'compute' | 'overflow']"); RETURN_THROWS(); }
@@ -199,6 +202,17 @@ PHP_METHOD(Skein_Project, load)
 	zval_ptr_dtor(&ret);
 	if (EG(exception)) { zval_ptr_dtor(&model); RETURN_THROWS(); }
 	RETURN_COPY_VALUE(&model);
+}
+
+PHP_METHOD(Skein_Project, explain)
+{
+	char *text = NULL;
+	ZEND_PARSE_PARAMETERS_NONE();
+	sk_project *p = this_project(ZEND_THIS);
+	if (!p) RETURN_THROWS();
+	if (sk_project_explain(p, &text) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	RETVAL_STRING(text);
+	sk_free_string(text);
 }
 
 PHP_METHOD(Skein_Project, memory)

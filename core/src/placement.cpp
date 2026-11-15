@@ -31,7 +31,7 @@ namespace sk {
 
 namespace {
 
-const char *const PLACE_KEYS[] = { "devices", "placement", "pins", "profile", "workload", "simulate", "dimensions", "stage_options", "keep_apart" };
+const char *const PLACE_KEYS[] = { "devices", "placement", "pins", "profile", "workload", "simulate", "dimensions", "stage_options", "keep_apart", "project_caps" };
 
 bool is_place_key(const std::string &k) { for (const char *p : PLACE_KEYS) if (k == p) return true; return false; }
 
@@ -178,6 +178,7 @@ struct PPlan {
 	std::vector<std::string> rest;             /* the options that are not the placement's: for stages of the default backend */
 	std::map<std::string, std::vector<std::string>> stage_opts;   /* stage_options {"<backend>": {key: value}}: options for that backend's stages */
 	skj *devices = nullptr, *pins = nullptr, *profile_opt = nullptr, *workload = nullptr, *simulate = nullptr, *dims_doc = nullptr;
+	skj *project_caps = nullptr;               /* {"<physical device>": bytes}: a project's budgets (project.cpp), caps of the targets there */
 	skj *profile_doc = nullptr;                /* the profile in use (the option, else the file); owned */
 	std::vector<sk_dim_range> dims;
 	int mode = PL_PLACE_AUTO;
@@ -212,7 +213,7 @@ struct PPlan {
 	~PPlan()
 	{
 		pl_place_free(&out);
-		skj_free(devices); skj_free(pins); skj_free(profile_opt); skj_free(workload); skj_free(simulate); skj_free(dims_doc); skj_free(profile_doc);
+		skj_free(devices); skj_free(pins); skj_free(profile_opt); skj_free(workload); skj_free(simulate); skj_free(dims_doc); skj_free(profile_doc); skj_free(project_caps);
 	}
 };
 
@@ -485,6 +486,8 @@ sk_status resolve(PPlan *pl)
 		if (st != SK_OK) return st;
 		for (auto &o : pl->targets) if (!strcmp(o->name, t->name)) return pfail(SK_E_VALUE, "The device '%s' is listed twice", name.c_str());
 		if (pl->targets.size() >= 31) return pfail(SK_E_VALUE, "At most 31 targets");
+		if (const skj *pc = pl->project_caps ? skj_get(pl->project_caps, t->phys) : nullptr)   /* a project's budget on its physical device */
+			if (pc->kind == SKJ_NUM && pc->num > 0 && (!cap || (uint64_t)pc->num < cap)) cap = (uint64_t)pc->num;
 		pl->targets.push_back(std::move(t));
 		pl->caps.push_back(cap);
 	}
@@ -1610,6 +1613,7 @@ sk_status p_compile(void *, const sk_program *p, const char *const *options, siz
 		if (k == "require_kernels") { pl->require_kernels = v == "true" || v == "1"; continue; }
 		if (!is_place_key(k)) { pl->rest.push_back(o); continue; }
 		skj *x = skj_parse(v.c_str());
+		if (k == "project_caps") { pl->project_caps = x; continue; }
 		if (k == "devices") pl->devices = x;
 		else if (k == "pins") pl->pins = x;
 		else if (k == "stage_options") {

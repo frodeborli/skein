@@ -273,3 +273,14 @@ t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent se
     $m->config(['slots' => 0]);
     try { new Skein\models\Generator($m, 32, ['backend' => $backend]); check(false, 'no DoesNotFitException'); } catch (Skein\DoesNotFitException $e) { check(str_contains($e->getMessage(), 'slot'), $e->getMessage()); }
 });
+
+t('generator: a prompt of 400 tokens at the priority \'accurate\' (exact Float32 products in parts of 8 rows on devices whose batched products are below \'high\') compiles and gives the reference backend\'s tokens, on every ggml device (round 49: the plan\'s graph ran out of room for the parts and ggml aborted the process from 300 tokens on ggml-cuda)', function () {
+    if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml backend)\n"; return; }
+    $prompt = array_map(fn($i) => ($i * 7 + 3) % 100, range(1, 400));
+    $want = iterator_to_array((new Skein\models\Generator(load(__DIR__ . '/data/llama-tiny'), 512, ['backend' => 'reference']))->generate($prompt, 4), false);
+    foreach (Skein\backends()['ggml'] as $d) {
+        if (str_starts_with($d, 'ggml-rpc')) continue;
+        $got = iterator_to_array((new Skein\models\Generator(load(__DIR__ . '/data/llama-tiny'), 512, ['backend' => 'ggml', 'device' => $d]))->generate($prompt, 4), false);
+        check($got === $want, "$d: " . json_encode($got) . ' want ' . json_encode($want));
+    }
+});

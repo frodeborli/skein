@@ -461,21 +461,25 @@ print_r($g3->placement());   // stages, memory per stage, bytes handed over, est
 
 ### Projects: several graphs on the same devices
 
-A `Skein\Project` holds the budgets for a set of graphs and models that share devices. Each run of an attached graph takes a lease: the plan's memory on each device is checked against the budget there, next to what the project's other graphs already hold. Graphs that are not attached belong to the default project (`Project::default()`), which has no budgets unless you set them, so code without a Project runs as before.
+A `Skein\Project` holds the budgets for a set of graphs and models that share devices. Each run of an attached graph takes a lease: its turn on each device of its plan (one run at a time per device, by rank) and its memory there, checked against the budget next to what the project's other graphs hold. When the memory is not free, idle models' weights are moved off to make room, and their next run brings them back. Graphs that are not attached belong to the default project (`Project::default()`), which schedules nothing and has no budgets unless you set them, so code without a Project runs as before.
 
 ```php
-$p = new Skein\Project(['ggml:ggml-cuda:0' => ['budget' => '20G', 'reserve' => '2G']]);
+$p = new Skein\Project(['ggml:ggml-cuda:0' => ['budget' => '20G', 'reserve' => '2G']], leaseTimeout: 30.0, spill: '/var/tmp/skein');
 $chat  = $p->load('/models/qwen3-0.6b', 'chat', 'interactive');   // Skein\models\load() with the model attached
-$batch = $p->load('/models/qwen2.5-0.5b', 'batch');
+$batch = $p->load('/models/qwen2.5-0.5b', 'batch', 'background');
 $g = $p->attach($graph, 'encoder');                               // or $graph->withProject($p, 'encoder')
-print_r($p->memory());        // per device: budget, what the graphs hold; per graph: weights, state, working memory
+echo $p->explain();           // in words: where every graph is, what moved, when, why and what bringing it back costs
+print_r($p->memory());        // the same as data: per device budget and holders; per graph weights, state, working memory
 print_r($g->memory());        // the last run's memory per device, by kind
-$g->reside('host');           // its weights off the device ('drop': re-read from the mapped file); its next run brings them back
+$g->reside('host');           // by hand: weights off the device ('drop': re-read from the file; 'spill': to the spill directory)
 ```
 
 - Memory is counted in three kinds: **weights** (from the backend's compiled plans; weights two graphs share are counted once), **state** (the tensors bound to a run that live on the device: KV caches, slot pools), and **working** memory (activations and scratch; ggml's plans on one device share one buffer, so the largest counts). For a compiled plan, weights + working equals what the backend reports (`plan_memory`); a placed graph also shows the placement's own estimate per device.
-- A run that does not fit throws `Skein\DoesNotFitException`, which names every graph holding memory on that device and says what to do. Its `$breakdown` has the same information as data. For example: *'qwen2.5' does not fit on ggml-cuda:0 in this project: it needs 1.84 GB there (weights 1.84 GB, working memory 3 MB, state 2 MB), and the project allows 3.12 GB there, of which 2.83 GB is held by 'qwen3' (interactive, idle: weights 2.80 GB, state 14 MB, working memory 15 MB). To make room: ...*
-- `reside()` moves weights by hand. On the CPU, and on Apple's unified memory, the weights do move, but the total RAM in use stays the same. A project does not yet free memory by itself (eviction comes next), and placement does not yet plan within a project's budgets.
+- Ranks are `'background'`, `'normal'` (the default) and `'interactive'`. Runs on a device go in rank order, so a chat's tokens go before a background job's; the job slows down while the chat runs and recovers after. A graph that just ran keeps the device for a moment (a few milliseconds, from the gaps between its runs) so a decode loop is not interleaved token by token.
+- Making room (between runs, never during one): idle models only, whole models per device, lowest rank first, then the cheapest to bring back (measured), then the least recently used. Weights read unchanged from a file are dropped and read again; the others are kept in host memory, or written to the spill directory when host memory is full (an overflow budget: `['cpu' => ['budget' => '8G', 'role' => 'overflow']]`). On the CPU and on Apple's unified memory, keeping weights "in host memory" frees nothing, so there only dropped or spilled weights make room; `explain()` says so. State (KV caches, slot pools) is never moved off.
+- A run whose turn or memory is not there yet waits, up to `leaseTimeout` seconds (30 by default; 0: refuse at once). In a fiber it suspends through the waiter (`Skein\set_waiter()`), so other fibers run; a waiting fiber that is cancelled leaves the queue. Without fibers it blocks.
+- A run that does not fit, or waited too long, throws `Skein\DoesNotFitException`, which names every graph holding memory on that device and says what to do. Its `$breakdown` has the same information as data. For example: *'late' (background) waited 0.001 s for its turn on ggml-cuda:0 (the project's lease timeout is 0.001 s). On ggml-cuda:0: 'busy' (background, running: weights 1.84 GB, state 48 MB, working memory 126 MB). To run it sooner: give it a higher rank, give the project more memory there, or a longer lease timeout.*
+- A placed graph (`withBackend('auto', ['devices' => ...])`) is planned within the project's budgets: its stages on a device fit the budget there.
 
 ## Models (skein-std)
 

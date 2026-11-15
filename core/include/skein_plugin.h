@@ -322,9 +322,9 @@ typedef struct sk_backend {
 	/* Optional: plan_memory by kind (projects: docs/design/project.md). weights + working = plan_memory. The arrays stay valid until the
 	 * calling thread's next call. Called before each run of a graph in a project with budgets, possibly while the plan runs on another thread. */
 	sk_status (*plan_memory_kinds)(void *state, void *plan, struct sk_plan_memory *out);
-	/* Optional: move the plan's weights (and those of every plan that shares them) to where (SK_RESIDE_*). A run of any of those plans brings
-	 * them back to the device first. */
-	sk_status (*plan_reside)(void *state, void *plan, int where);
+	/* Optional: move the plan's weights (and those of every plan that shares them) to where (SK_RESIDE_*; SK_RESIDE_SPILL: as DROP, then the
+	 * bytes kept in host memory written to a file in spill_dir and freed). A run of any of those plans brings them back to the device first. */
+	sk_status (*plan_reside)(void *state, void *plan, int where, const char *spill_dir);
 } sk_backend;
 
 typedef struct sk_plan_memory {
@@ -336,6 +336,8 @@ typedef struct sk_plan_memory {
 	const uint64_t *weight_bytes;         /* the same buffer in two plans has the same id (counted once on a device) */
 	size_t nweights;
 	bool resident;                        /* every one of them is on the device now */
+	const uint64_t *weight_droppable;     /* per buffer: its bytes that SK_RESIDE_DROP reads again from a captured tensor (a mapped file) */
+	const uint64_t *weight_host;          /* per buffer: the bytes it keeps in host memory while away (0: on the device, or spilled) */
 } sk_plan_memory;
 
 /* The plugin entry point. Return SK_OK after registering zero or more backends via `register_backend` (the structure and the strings
