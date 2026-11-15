@@ -14,7 +14,7 @@ use Skein\models\CausalLM;
  *   $y = new Linear(16, 4, relu($h));
  *   $train = new Trainer($y, loss: fn($out, $batch) => mse_loss($out, $batch['y']), optimizer: new AdamW(lr: 0.01));
  *   foreach ($batches as $batch) $loss = $train->step($batch);   // $batch: ['x' => Tensor, 'y' => Tensor]
- *   $y->compute(['x' => $data]);              // the trained Parameters (a model with dropout or batch norm: also 'training' => false)
+ *   $y->compute(['x' => $data]);              // the trained Parameters (not training: dropout off, batch norm on its running statistics)
  *   $train->save('ckpt/');
  *   $train = Trainer::resume('ckpt/', loss: ..., model: $y);
  *

@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 0f48e884a0b4c78a7ee279686d374ff0aae46ade */
+ * Stub hash: 3902d1b9a795d8ea3f461e18568ea0b568d717ac */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Reshape___construct, 0, 0, 2)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)

@@ -3,8 +3,8 @@
  * A small convolutional network that tells images of horizontal stripes from images of vertical stripes, built from layers: each layer is an
  * Expression built with its own Parameters, on the one before (docs/design/expressions.md). The network is itself an Expression, a class that
  * keeps its layers in properties; the properties name its Parameters as PyTorch's state_dict does (conv1.weight, bn1.running_mean, ...). Batch
- * normalisation and dropout behave differently in training: they read the Input 'training', which the Trainer's steps fill with true and
- * compute() afterwards with false.
+ * normalisation and dropout behave differently in training: they read the Input 'training', false unless given, which the Trainer's steps fill
+ * with true.
  * examples/train_cnn_explained.php is the same network written with Parameters and functions: what the layers do underneath.
  *
  *   php -d extension=buffers.so -d extension=skein.so examples/train_cnn.php
@@ -60,7 +60,7 @@ for ($step = 1; $step <= 60; $step++) {
 }
 
 // not training: batch norm with its running statistics, no dropout
-$scores = $net->compute(['images' => $batch['images'], 'training' => false])->toArray();
+$scores = $net->compute(['images' => $batch['images']])->toArray();
 $right = 0;
 foreach ($labels as $i => $label) $right += (int)(($scores[$i][1] > $scores[$i][0]) === ($label === 1));
 printf("accuracy: %d of 64\n", $right);

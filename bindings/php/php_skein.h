@@ -62,6 +62,7 @@ typedef struct {
 	                                   * that they live as long as it (a layer dropped after it was built on: its Parameters' numbers stay) */
 	zend_string *pname;               /* a Parameter: its name, if it has one (its input's name in the graph is made unique: "<name>#<n>") */
 	zend_string *rkey;                /* compute(): its recipe (structure, scalars, the identity of its Parameters and tensors), made once */
+	zval dflt;                        /* an Input: the value that fills it when compute() is not given one (UNDEF: none) */
 	zend_object std;
 } ps_expr;
 
@@ -115,6 +116,9 @@ void ps_throw_status(sk_status st, const char *msg);
 /* expr.c */
 void ps_expr_minit(void);
 bool ps_unnamed_input(const char *name);
+bool ps_source_input(const char *name);
+bool ps_defaulted_input(const zend_object *o);
+bool ps_source_value(const char *name, zval *out);
 zend_string *ps_recipe_key(sk_expr *e);   /* (Expression::compute()'s graphs, keyed by it) */   /* an Input node made without a name (internally "#<n>") */
 void ps_callbacks_rinit(void);
 void ps_callbacks_rshutdown(void);

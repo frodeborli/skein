@@ -52,7 +52,7 @@ echo J((new Despeckle(F([0.1, 9], [2])))->getTensor()), "\n";
 echo J(Expression::of(F([1, 2], [2]), new Mul(null, 3))->getTensor()), "\n";
 $k = 0;
 $src = Expression::of(function () use (&$k): Tensor { $k++; return F([$k, $k], [2]); }, new Add(null, 1.0));
-echo J($src->getTensor()), ' ', J($src->getTensor()), ' (called ', $k, " times: once at build to learn its type)\n";
+echo 'built: called ', $k, ' times; ', J($src->getTensor()), ' ', J($src->getTensor()), ' (called ', $k, " times: once per compute, never at build, round 59)\n";
 $two = Expression::of(fn(Tensor $img, Tensor $mask): Tensor => F([array_sum($img->toArray()) * array_sum($mask->toArray())], [1]));
 echo implode(',', array_keys((new Graph(['y' => $two]))->inputs)), ' ', J($two->compute(['img' => F([1, 2], [2]), 'mask' => F([3], [1])])), "\n";
 $u = new Input();
@@ -109,7 +109,7 @@ Lin Add [[3.5,7.5,11.5]] x
 [0.10000000149011612,0.3499999940395355,0.30000001192092896,0] [0.5,0.5,0.75,0.20000000298023224] calls 2
 [0.10000000149011612,0.3499999940395355]
 [3,6]
-[3,3] [4,4] (called 3 times: once at build to learn its type)
+built: called 0 times; [2,2] [3,3] (called 2 times: once per compute, never at build, round 59)
 img,mask [9]
 [0,0.7310585975646973]
 ValueError: Stage 1 of the chain has 2 open holes ('a', 'b'): a stage needs exactly one, which the result before it fills (fill the others first with withInputs(), or share one Input)

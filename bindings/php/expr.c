@@ -33,6 +33,7 @@ static zend_object *expr_create(zend_class_entry *ce)
 
 	zend_object_std_init(&x->std, ce);
 	object_properties_init(&x->std, ce);   /* (Parameter's properties, and a layer's: a user class's) */
+	ZVAL_UNDEF(&x->dflt);
 	x->std.handlers = &expr_handlers;
 	return &x->std;
 }
@@ -44,6 +45,8 @@ static void expr_free(zend_object *o)
 	if (x->keep) { zend_hash_destroy(x->keep); FREE_HASHTABLE(x->keep); x->keep = NULL; }
 	if (x->pname) { zend_string_release(x->pname); x->pname = NULL; }
 	if (x->rkey) { zend_string_release(x->rkey); x->rkey = NULL; }
+	zval_ptr_dtor(&x->dflt);
+	ZVAL_UNDEF(&x->dflt);
 
 	if (x->e) {
 		if (sk_expr_binding_data(x->e) == o) sk_expr_set_binding_data(x->e, NULL);
@@ -57,7 +60,7 @@ static void expr_free(zend_object *o)
 static bool keeper(zend_object *o)
 {
 	if (!ps_is_expr(o)) return false;
-	if (ps_is_parameter(o) || o->ce->type == ZEND_USER_CLASS) return true;
+	if (ps_is_parameter(o) || o->ce->type == ZEND_USER_CLASS || ps_defaulted_input(o)) return true;
 	return ps_expr_from(o)->keep && zend_hash_num_elements(ps_expr_from(o)->keep);
 }
 
@@ -787,6 +790,12 @@ static sk_expr *hole_node(const char *name, int dtype, int ndim, const sk_dim *d
 /* whether an Input node is unnamed */
 bool ps_unnamed_input(const char *name) { return name && name[0] == '#'; }
 
+/* whether an Input node is a data source's: a Closure without parameters, called at every compute to fill it */
+bool ps_source_input(const char *name) { return name && !strncmp(name, "#src", 4); }
+
+/* whether an object is an Input with a default value (it fills itself when compute() is not given one) */
+bool ps_defaulted_input(const zend_object *o) { return o && o->ce == ps_ce_input && !Z_ISUNDEF(ps_expr_from((zend_object *)o)->dflt); }
+
 /* the open holes of e: its Input nodes that are not Parameters, each once (by node: holes are objects) */
 static void holes_of(sk_expr *e, sk_expr ***out, size_t *n)
 {
@@ -804,7 +813,7 @@ static void holes_of(sk_expr *e, sk_expr ***out, size_t *n)
 		sk_expr_info info;
 		sk_expr_get_info(c, &info);
 		if (op_index(c) == PS_OP_Input) {
-			if (!ps_is_parameter(sk_expr_binding_data(c))) { if (*n == cap) *out = erealloc(*out, (cap *= 2) * sizeof **out); (*out)[(*n)++] = c; }
+			if (!ps_is_parameter(sk_expr_binding_data(c)) && !ps_source_input(info.name) && !ps_defaulted_input(sk_expr_binding_data(c))) { if (*n == cap) *out = erealloc(*out, (cap *= 2) * sizeof **out); (*out)[(*n)++] = c; }
 			continue;
 		}
 		for (size_t i = info.noperands; i-- > 0; ) {   /* (last first: the holes in operand order) */
@@ -1022,6 +1031,30 @@ out:
 	return st == SK_OK ? SK_OK : SK_E_VALUE;
 }
 
+/* the value of a data source's hole now (out: a Tensor): its Closure called; an Expression it returns is computed at once */
+bool ps_source_value(const char *name, zval *out)
+{
+	ps_callback *c = zend_hash_index_find_ptr(&PSG(callbacks), (zend_ulong)strtoull(name + 4, NULL, 10));
+	ZVAL_UNDEF(out);
+	if (!c) { zend_throw_error(NULL, "This data source's code is gone: it was made in an earlier request"); return false; }
+	call_user_function(NULL, NULL, &c->fn, out, 0, NULL);
+	if (EG(exception)) { zval_ptr_dtor(out); ZVAL_UNDEF(out); return false; }
+	if (Z_TYPE_P(out) == IS_OBJECT && ps_is_expr(Z_OBJ_P(out))) {
+		zval t;
+		ZVAL_UNDEF(&t);
+		ps_compute_expr(Z_OBJ_P(out), NULL, NULL, &t);
+		zval_ptr_dtor(out);
+		ZVAL_COPY_VALUE(out, &t);
+		if (EG(exception)) { zval_ptr_dtor(out); ZVAL_UNDEF(out); return false; }
+	}
+	if (Z_TYPE_P(out) != IS_OBJECT || !buffers_is_tensor(Z_OBJ_P(out))) {
+		zend_type_error("A data source (a Closure without parameters) returns a Buffers\\Tensor, or an Expression without holes; %s given", zend_zval_value_name(out));
+		zval_ptr_dtor(out); ZVAL_UNDEF(out);
+		return false;
+	}
+	return true;
+}
+
 static void callback_ud_free(void *p) { free(p); }
 
 /* a parameter type of a closure that is (or admits only) an Expression: such a function is a builder, not a callback */
@@ -1091,23 +1124,16 @@ static sk_expr *callback_of_closure(zval *closure, int dtype, int ndim, const sk
 	const char *names[16];
 	sk_expr *ops[16], *r;
 	uint32_t n;
-	sk_dim learned[BUFFERS_MAX_NDIM];
 	if (!closure_params(closure, names, &n, 16)) return NULL;
-	if (!n && (dtype < 0 || ndim < 0)) {   /* a data source of undeclared type: called once now to learn its dtype and rank (its sizes stay free) */
-		zval r;
-		buffers_tensor_info ti;
-		ZVAL_UNDEF(&r);
-		call_user_function(NULL, NULL, closure, &r, 0, NULL);
-		if (EG(exception)) { zval_ptr_dtor(&r); return NULL; }
-		if (Z_TYPE(r) == IS_OBJECT && ps_is_expr(Z_OBJ(r))) { zval t; ZVAL_UNDEF(&t); ps_compute_expr(Z_OBJ(r), NULL, NULL, &t); zval_ptr_dtor(&r); if (EG(exception)) { zval_ptr_dtor(&t); return NULL; } ZVAL_COPY_VALUE(&r, &t); }
-		if (Z_TYPE(r) != IS_OBJECT || !buffers_is_tensor(Z_OBJ(r)) || buffers_tensor_get_info(Z_OBJ(r), &ti) != SUCCESS) {
-			if (!EG(exception)) zend_type_error("A data source (a Closure without parameters) returns a Buffers\\Tensor; %s given", zend_zval_value_name(&r));
-			zval_ptr_dtor(&r);
-			return NULL;
-		}
-		if (dtype < 0) dtype = ti.dtype;
-		if (ndim < 0) { ndim = ti.ndim; memset(learned, 0, sizeof learned); for (int a = 0; a < ndim; a++) learned[a].value = -1; dims = learned; }
-		zval_ptr_dtor(&r);
+	if (!n && (dtype < 0 || ndim < 0)) {   /* a data source of undeclared type: a hole that every compute fills by calling it (round 59: never called
+		                                    * while building; its type and shape are learned at the compute, as an undeclared Input's) */
+		ps_callback *c = emalloc(sizeof *c);
+		char sn[32];
+		ZVAL_COPY(&c->fn, closure);
+		c->last = NULL; c->repeat = 0; c->warned = false;
+		snprintf(sn, sizeof sn, "#src%llu", (unsigned long long)++PSG(callback_serial));
+		zend_hash_index_update_ptr(&PSG(callbacks), PSG(callback_serial), c);
+		return hole_node(sn, dtype, -1, NULL);
 	}
 	for (uint32_t i = 0; i < n; i++) if (!(ops[i] = hole_node(names[i], SK_DTYPE_UNKNOWN, -1, NULL))) { while (i--) sk_expr_release(ops[i]); return NULL; }
 	r = callback_node(closure, ops, n, dtype, ndim, dims);
@@ -1385,6 +1411,11 @@ PHP_METHOD(Skein_Callback, __construct)
 			else { zend_argument_value_error(4, "must contain non-negative ints and nulls"); RETURN_THROWS(); }
 		} ZEND_HASH_FOREACH_END();
 	}
+	const zend_function *ff = zend_get_closure_method_def(Z_OBJ_P(fn));
+	if (!ff->common.num_args && !(ff->common.fn_flags & ZEND_ACC_VARIADIC) && (!dt || ndim < 0)) {   /* (never called to learn them: nothing runs at build) */
+		zend_value_error("A Callback without parameters needs its result's dtype: and shape: declared (or start a chain with the Closure: a data source, whose type is learned at compute)");
+		RETURN_THROWS();
+	}
 	sk_expr *e = callback_of_closure(fn, dt ? buffers_dtype_from_object(dt) : -1, ndim, dims);
 	if (!e) RETURN_THROWS();
 	ps_expr *x = ps_expr_from(Z_OBJ_P(ZEND_THIS));
@@ -1408,7 +1439,7 @@ PHP_METHOD(Skein_Expression, getTensor)
 	smart_str open = {0};
 	sk_graph_inputs(x->g, &ins, &n);
 	for (size_t i = 0; i < n; i++) {
-		if (ps_is_parameter(sk_expr_binding_data(ins[i].expr))) continue;
+		if (ps_is_parameter(sk_expr_binding_data(ins[i].expr)) || ps_source_input(ins[i].name) || ps_defaulted_input(sk_expr_binding_data(ins[i].expr))) continue;
 		if (open.s) smart_str_appends(&open, ", ");
 		if (ps_unnamed_input(ins[i].name)) smart_str_appends(&open, "an unnamed Input: give the Input a name");
 		else { smart_str_appendc(&open, '\''); smart_str_appends(&open, ins[i].name); smart_str_appendc(&open, '\''); }
@@ -1523,16 +1554,23 @@ PHP_METHOD(Skein_Input, __construct)
 	zend_string *name = NULL;
 	zend_object *dt = NULL;
 	HashTable *shape = NULL;
+	zval *dflt = NULL;
 	int ndim = -1;
 	sk_dim dims[BUFFERS_MAX_NDIM];
 	sk_expr *e;
 
-	ZEND_PARSE_PARAMETERS_START(0, 3)
+	ZEND_PARSE_PARAMETERS_START(0, 4)
 		Z_PARAM_OPTIONAL
 		Z_PARAM_STR_OR_NULL(name)
 		Z_PARAM_OBJ_OF_CLASS_OR_NULL(dt, buffers_get_class(BUFFERS_CE_DTYPE))
 		Z_PARAM_ARRAY_HT_OR_NULL(shape)
+		Z_PARAM_ZVAL(dflt)
 	ZEND_PARSE_PARAMETERS_END();
+	if (dflt && Z_TYPE_P(dflt) != IS_NULL && Z_TYPE_P(dflt) != IS_TRUE && Z_TYPE_P(dflt) != IS_FALSE && Z_TYPE_P(dflt) != IS_LONG && Z_TYPE_P(dflt) != IS_DOUBLE
+		&& !(Z_TYPE_P(dflt) == IS_OBJECT && buffers_is_tensor(Z_OBJ_P(dflt)))) {
+		zend_argument_type_error(4, "must be a Buffers\\Tensor, a bool, an int, a float or null, %s given", zend_zval_value_name(dflt));
+		RETURN_THROWS();
+	}
 	if (x->e) { zend_throw_error(NULL, "Input is already constructed"); RETURN_THROWS(); }
 	if (name && (ZSTR_LEN(name) == 0 || ZSTR_VAL(name)[0] == '#')) { zend_argument_value_error(1, "must be a name (not empty, not starting with #) or null"); RETURN_THROWS(); }
 	memset(dims, 0, sizeof dims);
@@ -1540,6 +1578,7 @@ PHP_METHOD(Skein_Input, __construct)
 	if (!(e = hole_node(name ? ZSTR_VAL(name) : NULL, dt ? (sk_dtype)buffers_dtype_from_object(dt) : SK_DTYPE_UNKNOWN, ndim, dims))) RETURN_THROWS();
 	x->e = e;
 	sk_expr_set_binding_data(e, Z_OBJ_P(ZEND_THIS));
+	if (dflt && Z_TYPE_P(dflt) != IS_NULL) ZVAL_COPY(&x->dflt, dflt);
 }
 
 /* Operation is sealed: a class of userland that extends it is refused when it is made (its own constructor would bypass Operation's) */

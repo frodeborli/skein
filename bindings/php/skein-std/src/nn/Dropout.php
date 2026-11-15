@@ -8,7 +8,7 @@ use Skein\train\Rng;
 /**
  * torch.nn.Dropout on $input (an Expression of known shape, or a Tensor): in training each value kept with probability 1 - p and scaled by
  * 1 / (1 - p), the mask from $rng (default the library's: Skein\seed()); not training: the input. Training is the Input named 'training'
- * (Bool, 0-d) that every such layer shares: a Trainer's steps fill it with true; compute() is given it (['training' => false]).
+ * (Bool, 0-d) that every such layer shares: false unless given; a Trainer's steps fill it with true.
  */
 final class Dropout extends Expression
 {

@@ -253,6 +253,9 @@ typedef struct sk_backend_device {
 	uint32_t flags;                       /* SK_DEVICE_* */
 } sk_backend_device;
 
+#define SK_DEVICE_EMULATED_F32_PRODUCTS 2u  /* its Float32 products above matmul precision 'medium' are emulated (operands split into parts and several
+                                              products, or products in parts of a few rows): temporaries of the operands' and the result's size that the
+                                              placement's estimate counts for each such product (round 59) */
 #define SK_DEVICE_Q8_1_PRODUCTS 1u         /* the device multiplies block-quantised weights by Q8_1-quantised activations with integer kernels, faster
                                               than its exact products: under the priority 'fastest', the numerics 'auto' keep a program's activation
                                               quantisations (sk_program.numerics) on it */

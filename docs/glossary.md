@@ -103,15 +103,17 @@ The implementation, and the defaults it chose where the design left a choice (ea
   `load_state_dict($e, $valuesOrFile)` use these names, so PyTorch's state_dict files load.
 - **Operations** are generated (`tools/gen-ops.php`, with a freshness check) from the operation table: one final class each, with its
   docblock, typed operands and enums for fixed settings. Every node is wrapped as its class (`instanceof MatMul` holds for nodes from
-  gradients and imports). `new Operation('matmul', ...)` gives an object of class `Operation`. `Operation` cannot be extended by user code.
-- **Callbacks.** A Closure without parameters and without a declared type is called once at build to learn its result's type and shape.
+  gradients and imports). `new Operation('matmul', ...)` gives an object of class `Operation`, not `MatMul` (PHP's `new` cannot give another class; `new MatMul` or
+  `Skein\matmul()` give the class). `Operation` cannot be extended by user code.
+- **Data sources.** A Closure without parameters is never called while building: it fills a hole of its own at every compute, and its type
+  and shape are learned there (until then unknown, as an undeclared Input's).
   `Expression::stats()` reports how often an Expression was computed and how many calls a run coalesced.
 - **Batching.** `Expression::compute()` from several fibers coalesces calls on the same Expression, or on Expressions built alike, into one
   run along a dimension named `batch` (the same rules as a Graph's dynamic batching).
 - *(default)* **Several outputs:** a layer is its first output; `outputs()` gives all of them: `LSTM` [outputs, h, c], `GRU` [outputs, h],
   `BatchNorm2d` [y, new running mean, new running variance].
-- *(default)* **Training or not:** one shared Bool Input named `training`; Dropout and BatchNorm2d read it. A Trainer's step fills it with
-  true; `compute(['training' => false])` must fill it when a model reads it. Scalars (`true`, `1`, `0.5`) are accepted as inputs.
+- *(default)* **Training or not:** one shared Bool Input named `training`, false unless given (an Input may have a default value, round 59);
+  Dropout and BatchNorm2d read it. A Trainer's step fills it with true. Scalars (`true`, `1`, `0.5`) are accepted as inputs.
 - *(default)* **"linear":** the operation is `Skein\nn\affine($x, $w, $b)`, the layer `Linear`, the starting values `init\linear_weights()`.
 - **Removed** (pre-release, no aliases): `Skein\train\Model`, `Skein\nn\Layer`, `Sequential`, `Skein\nn\training()`, Parameter names with
   `#2`, user subclasses of Operation.

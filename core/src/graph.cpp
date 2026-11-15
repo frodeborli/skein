@@ -962,13 +962,15 @@ static bool elementwise_op(int32_t op)
  * is the loop's values alive then and its decomposition's peak (round 54: a checkpointed model's backward loop recomputes each layer, and
  * ggml decomposes the attention's gradient, whose scores [heads, T, T] were not counted: 0.8 GB short at 4096 tokens). policy: the program
  * whose resolved policy (precision, priority, fused kernels) the claims see */
-bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t *ops, uint64_t *bytes, uint64_t *peak, BackendRec *be, const sk_program *policy, int depth)
+bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t *ops, uint64_t *bytes, uint64_t *peak, BackendRec *be, const sk_program *policy, int depth,
+	uint64_t *peak_emulated)
 {
 	sk_context *ctx = x->ctx;
 	std::vector<sk_expr *> ph, outs;
 	bool ok = true;
 
 	*ops = 0; *bytes = 0; *peak = 0;
+	uint64_t emul = 0;   /* (peak_emulated: the most alive while a Float32 product above 'medium' runs emulated, with its temporaries; placement.cpp) */
 	for (size_t j = 0; j < in.size() && ok; j++) {
 		sk_dim d[SK_MAX_NDIM];
 		sk_expr *e = nullptr;
@@ -1025,6 +1027,11 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 				}
 			}
 			*peak = std::max(*peak, live);
+			if (peak_emulated && s.kind == SK_STEP_OP && s.op == SKOP_MATMUL && s.noperands == 2 && st[s.operands[0]].dtype == SK_FLOAT32 && st[s.operands[1]].dtype == SK_FLOAT32
+				&& sk_step_precision(policy ? policy : &d->prog->p, &s) > SK_PRECISION_MEDIUM) {
+				auto by = [&](uint32_t k) { uint64_t m = 4; for (int a = 0; a < st[k].ndim; a++) m *= st[k].dims[a] > 0 ? (uint64_t)st[k].dims[a] : 1; return m; };
+				emul = std::max(emul, live + 3 * (by(s.operands[0]) + by(s.operands[1])) + 5 * by(i));   /* (as placement.cpp's decomp_costs() for a product of the program) */
+			}
 			if (x->op == SKOP_SCAN && s.kind == SK_STEP_OP && SKOP_IS_NAMED(s.op) && s.decomposable && depth < 3 && i < d->prog->step_expr.size() && d->prog->step_expr[i]
 				&& (!be || !claims_with(i))) {   /* a named operation of the loop that runs as its decomposition */
 				std::vector<Type> ti(s.noperands);
@@ -1040,6 +1047,7 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 		}
 		if (!depth) *peak += 2 * largest;   /* (the margin of a backend's temporaries, twice the largest value: once, not again for a named operation inside;
 		                                     * round 58: three times, with place.c's stage margin on top, estimated a recurrent network's run at twice what it held) */
+		if (peak_emulated) *peak_emulated = std::max(*peak, emul + (depth ? 0 : 2 * largest));
 	}
 	for (sk_expr *e : outs) if (e) release(e);
 	for (sk_expr *e : ph) release(e);

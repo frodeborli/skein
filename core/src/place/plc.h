@@ -73,6 +73,7 @@ typedef struct pl_target {
 	bool graphs;                /* its stages replay captured graphs (stage_options cuda_graph): the profile's *_graph_us times apply */
 	uint32_t max_stage_ops;     /* the most operations of the program one stage on it may have (0: any): its backend could not lay out a larger
 	                             * graph at once (ggml's memory planner), so the placement runs it as several stages on the device */
+	bool emulated_f32;          /* its Float32 products above 'medium' are emulated (SK_DEVICE_EMULATED_F32_PRODUCTS): their temporaries are estimated */
 	uint64_t plan_extra;        /* what the compiled stages of this placement need on this device beyond the plan's estimate (the backend's plan_memory, or
 	                             * what a compile that ran out of memory said it needs): reserved when planning again (0: none) */
 	void *user;                 /* libskein's backend record (NULL when simulated) */

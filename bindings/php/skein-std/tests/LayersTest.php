@@ -80,7 +80,7 @@ t('layers: PyTorch checkpoints load by their state_dict names (an nn.Sequential 
         sort($names); sort($have);
         check($have === $names, "$name: names " . json_encode($have) . ', torch\'s ' . json_encode($names));
         load_state_dict($net, $file);
-        $y = flat_values($net->compute($x + ($name === 'cnn' ? ['training' => false] : [])));   // (not training)
+        $y = flat_values($net->compute($x));   // (not training: the default)
         $d = 0.0;
         foreach ($ref[$name]['y'] as $i => $w) $d = max($d, abs($y[$i] - $w));
         check(count($y) === count($ref[$name]['y']) && $d < 1e-5, "$name: off by $d");
@@ -109,7 +109,7 @@ t('masks follow PyTorch (true: not looked at): MultiheadAttention with torch\'s 
     }
 });
 
-t('layers: the Input \'training\' is true in a Trainer\'s step, else given (compute([\'training\' => false])); the Trainer updates batch norm\'s running statistics and its step count by themselves (their update)', function () {
+t('layers: the Input \'training\' is true in a Trainer\'s step, false unless given (round 59: its default); the Trainer updates batch norm\'s running statistics and its step count by themselves (their update)', function () {
     $net = new TorchCnn(new Rng(seed: 1));
     $x = Skein\nn\init\normal([2, 3, 8, 8], new Rng(seed: 9));
     $bn = $net->layers[1];
@@ -118,7 +118,8 @@ t('layers: the Input \'training\' is true in a Trainer\'s step, else given (comp
     check(!$bn->running_mean->trainable && $bn->weight->trainable && $buffers === ['1.num_batches_tracked', '1.running_mean', '1.running_var'], json_encode($buffers));
     $eval = flat_values($net->compute(['x' => $x, 'training' => false]));
     $train = flat_values($net->compute(['x' => $x, 'training' => true]));
-    try { $net->compute(['x' => $x]); check(false, 'no error without training'); } catch (ValueError $e) { check(str_contains($e->getMessage(), "'training'"), $e->getMessage()); }
+    check(flat_values($net->compute(['x' => $x])) === $eval, 'not given: false (not training)');
+    check(isset((new Skein\Graph(['y' => $net]))->inputs['training']), 'training is still an Input of the graph, which can be given');
     check($eval !== $train, 'training: the batch\'s statistics');
     $before = $bn->running_mean->value->toArray();
     $labels = Buffer::fromString(pack('q*', 0, 1))->view(DType::Int64, [2]);

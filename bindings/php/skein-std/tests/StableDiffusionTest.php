@@ -31,8 +31,9 @@ t('models: Stable Diffusion (bk-sdm-tiny): the CLIP tokenizer, the DDIM schedule
 });
 
 /* the whole pipeline, small (128 x 128, DDIM 4 steps, guidance 7.5, diffusers' starting latents): the image against diffusers' on every ggml
- * device (round 55). The tolerance is of the image (-1 .. 1), a mean difference below 0.03 and none above 0.5: ggml-cuda's flash attention
- * stages keys and values as Float16 (mean 0.013, largest 0.18 there); ggml-vulkan and ggml-cpu: mean 4e-5 (round 55, the 3090) */
+ * device (round 55). The tolerance is of the image (-1 .. 1): a mean difference below 1e-3 and none above 0.01. Round 59: ggml-cuda was mean
+ * 0.018, largest 0.3 (blamed on its flash attention; it was its products: TF32 where Float32 was asked, the device's products measured as
+ * Float32 by a probe that could not see TF32); now every device on the 3090 and the Mac mean 3e-5 to 4e-5, largest below 7e-4 */
 t('models: Stable Diffusion (bk-sdm-tiny) generates diffusers\' image (128 x 128, 4 steps) on every ggml device', function () {
     $d = getenv('SD_DIR') ?: '';
     if (!is_file("$d/model_index.json")) { echo "     (skipped: set SD_DIR)\n"; return; }
@@ -52,15 +53,15 @@ t('models: Stable Diffusion (bk-sdm-tiny) generates diffusers\' image (128 x 128
         foreach ($want as $i => $w) { $e = abs($got[$i] - $w); $mx = max($mx, $e); $sum += $e; }
         $mean = $sum / count($want);
         printf("     %s: %.1f s, largest difference %.3g, mean %.3g\n", $dev, microtime(true) - $t0, $mx, $mean);
-        check(count($got) === count($want) && $mean < 0.03 && $mx < 0.5, "$dev: the image differs from diffusers' (largest $mx, mean $mean)");
+        check(count($got) === count($want) && $mean < 1e-3 && $mx < 0.01, "$dev: the image differs from diffusers' (largest $mx, mean $mean)");
     }
 });
 
 /* round 58: fibers generating at once with the same graphs: their denoising steps coalesce (the unet graph's rows: each its own step, prompt and
- * guidance; the pair of classifier-free guidance inside each row), and each image is the one it is alone: within the gate's bounds above, or
- * (ggml-cuda, whose flash attention stages keys and values as Float16 and whose products differ by batch size) no further from it than the
- * device's own solo image is from the CPU's. Round 58 on the 3090: the CPU within 3e-3 (mean 1e-4), ggml-cuda mean 0.004 to 0.036 (its solo
- * images are 0.09 from the CPU's at guidance 9) */
+ * guidance; the pair of classifier-free guidance inside each row), and each image is the one it is alone: a mean difference below 2e-3, none
+ * above 0.05; and each device's solo image is the CPU's (mean below 1e-3). Round 59 (ggml-cuda's products Float32 again): the CPU within 2.3e-3
+ * of its solo (mean 1e-4), ggml-cuda within 6.5e-3 (mean 3.5e-4), its solo images 2e-5 to 8e-5 from the CPU's (round 58: 0.09, and the test
+ * had to allow it) */
 t('models: Stable Diffusion (bk-sdm-tiny): three fibers generating at once (other prompts, guidance and step counts) coalesce into fewer UNet runs, and each image is its solo generation', function () {
     $d = getenv('SD_DIR') ?: '';
     if (!is_file("$d/model_index.json")) { echo "     (skipped: set SD_DIR)\n"; return; }
@@ -95,7 +96,8 @@ t('models: Stable Diffusion (bk-sdm-tiny): three fibers generating at once (othe
                 $own = 0.0;   /* (how far the device's solo image is from the CPU's) */
                 if ($cpuSolo !== null && $cpuSolo !== $solo) { foreach ($solo[$k] as $i => $w) $own += abs($w - $cpuSolo[$k][$i]); $own /= count($solo[$k]); }
                 printf("     %s: image %d (\"%s\", %d steps, guidance %.1f): largest difference to its solo %.3g, mean %.3g (its solo to the CPU's: mean %.3g)\n", $dev, $k, $j[0], $j[1], $j[2], $mx, $mean, $own);
-                check(($mean < 0.03 && $mx < 0.5) || $mean <= $own, "$dev: image $k differs from its solo generation (largest $mx, mean $mean; its solo from the CPU's $own)");
+                check($mean < 2e-3 && $mx < 0.05, "$dev: image $k differs from its solo generation (largest $mx, mean $mean)");
+                check($own < 1e-3, "$dev: image $k alone differs from the CPU's (mean $own)");
             }
         }
     } finally {

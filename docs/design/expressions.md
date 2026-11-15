@@ -51,6 +51,8 @@ abstract Expression                 protected __construct(Closure|Expression|Ten
 - `$e->op` and `$e->operands` are readable on every Expression: nothing hidden.
 - Every node Skein creates (gradients, ONNX imports, decompositions) is wrapped as its matching class, so `instanceof MatMul` is reliable.
 - The functions stay as one-line shortcuts: `Skein\matmul($a, $b)` returns `new MatMul($a, $b)`.
+- `new Operation('matmul', ...)` builds the same node, but the object is an `Operation`, not a `MatMul`: PHP's `new` cannot return another
+  class. `new MatMul(...)` or `Skein\matmul()` give the class (and `$e->op` is `Op::MatMul` either way). (As built, round 58.)
 
 ```php
 new MatMul($a, $b, Precision::High);

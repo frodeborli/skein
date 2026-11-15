@@ -83,7 +83,7 @@ foreach ($classes as $c) {
     $s = $c['schema'];
     $doc = $s['doc'] !== '' ? $s['doc'] : ($fdoc[$c['op']] ?? "The operation {$c['op']}");
     $doc = ucfirst(rtrim(trim($doc), '.')) . '.';
-    $lines = [$doc, '', "One node: \$e->op is Op::{$c['case']}. The function Skein\\{$c['op']}() is a shortcut that returns one."];
+    $lines = [$doc, '', "One node: \$e->op is Op::{$c['case']}. The function Skein\\{$c['op']}() is a shortcut that returns one. new Operation('{$c['op']}', ...) builds the same node, but as an object of class Operation, not {$c['class']} (PHP's new cannot give another class): instanceof {$c['class']} holds for new {$c['class']}(...), Skein\\{$c['op']}() and the nodes Skein makes."];
     if ($c['holes']) $lines[] = 'An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand\'s own name, ' . implode(', ', array_column(array_filter($c['params'], fn($p) => $p['hole']), 'name')) . ').';
     if (!empty($s['contract'])) $lines[] = "Numerics: {$s['contract']}";
     if (!empty($s['gradient'])) $lines[] = "Gradient: {$s['gradient']}";

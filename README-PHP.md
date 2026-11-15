@@ -265,8 +265,11 @@ Float32 products default to `'medium'` (BFloat16 inputs, Float32 accumulation, a
 training runs within PyTorch's own bfloat16-autocast deviation). `'high'` is TF32-class, `'highest'` true Float32; set it per product
 (`matmul($a, $b, 'highest')`), per graph (`config(['matmul_precision' => ...])`, a context's `matmulPrecision`, or the option `matmul_precision`), or as the default
 (`Skein\set_matmul_precision('highest')` changes the default context). Each level has its tolerance in `op_schema('matmul')`, and a backend runs a
-product only at a level it meets: ggml-cuda and ggml-vulkan decline `'highest'`, ggml-metal declines Float32 products of more than 8 rows (its batched
-kernel stages them as Float16), ggml-cpu and the reference are always Float32. Other dtypes are not affected.
+product only at a level it meets. ggml measures each GPU's Float32 products (ggml-cuda: TF32, `'high'`; ggml-vulkan and ggml-metal: Float16-staged
+above 8 rows) and meets the levels above them by emulation: `'highest'` on ggml-cuda as three TF32 products of split operands (3xTF32),
+`'high'` and `'highest'` on ggml-vulkan and ggml-metal in parts of 8 rows; the placement counts the emulation's temporaries. ggml-cpu and the
+reference are always Float32. (Round 59: ggml-cuda's probe took an exact small kernel for the class of all its products, so its `'highest'`
+products were TF32; a Float32 model on CUDA at `'accurate'` now agrees with the CPU as PyTorch's CUDA Float32 does.) Other dtypes are not affected.
 A model whose inputs carry a large offset (features of 100 + N(0, 1): BFloat16 keeps 8 bits of the 100) trains as badly at `'medium'` as under
 bfloat16 autocast; such a model wants `'highest'`, or the priority `'accurate'`.
 
@@ -374,13 +377,13 @@ seed(1);                                                   // the same starting 
 $net = new Net(new Input('images', DType::Float32, [64, 1, 8, 8]));
 $train = new Trainer($net, loss: fn($scores, $b) => cross_entropy($scores, $b['labels']), optimizer: new AdamW(lr: 0.01));
 for ($step = 0; $step < 60; $step++) $train->step($batch);   // $batch: ['images' => ..., 'labels' => ...]
-$scores = $net->compute(['images' => $batch['images'], 'training' => false]);   // not training: batch norm on its running statistics, no dropout
+$scores = $net->compute(['images' => $batch['images']]);   // not training (the default): batch norm on its running statistics, no dropout
 ```
 
 - The layers: `Linear`, `Conv2d`, `BatchNorm2d`, `LayerNorm`, `GroupNorm`, `Dropout`, `Embedding`, `LSTM`, `GRU`, `MultiheadAttention`, `TransformerBlock`, `MaxPool2d`, `AvgPool2d`, `Flatten`, `ReLU`, `GELU`, `SiLU`. A layer's constructor takes its input (an Expression, or the name of its hole; `Linear`, `LayerNorm`, `Embedding` and the activations make a hole of their own without one). Those that compute over a known shape (convolutions, pooling, `GroupNorm`, the recurrent layers, attention) need an input whose shape they can read. The activations are also functions: `Skein\relu`, `gelu`, `silu`, `leaky_relu`, `elu`, `tanh`, `sigmoid`.
 - Holes are objects: `add(new Linear(8, 4), new Linear(8, 4))` has two holes named `x`, an error that says to name them (`new Linear(8, 4, 'left')`); sharing one is passing the same Input (`$x = new Input(...); add(new Linear(8, 8, $x), $x)`). The same weights on another input: `$layer->withInputs(['x' => $other])`.
 - Names: Parameters are named by the property paths that hold them, as PyTorch names a module's: `$this->conv1` gives `conv1.weight`, an array `$this->blocks[0]->fc` gives `blocks.0.fc.weight`, so a network built as PyTorch's has PyTorch's `state_dict()` names. A layer's `name:` overrides (`new TransformerBlock(..., name: 'blocks.0')`: `blocks.0.ln1.weight`); a Parameter no property holds is `parameter.<n>`. `Skein\nn\parameters($expression)` finds the Parameters of any Expression by walking it (`trainable: false`: batch norm's running statistics, PyTorch's buffers), `Skein\nn\state_dict($net)` gives their numbers (not an Rng's seed and counter) and `Skein\nn\load_state_dict($net, 'model.safetensors')` loads a checkpoint PyTorch saved for the same network (strict; `strict: false` loads what matches). Two Parameters of one name are an error.
-- Training or not: a Bool Input named `training`, which Dropout and BatchNorm2d read. A Trainer's step fills it with true; `compute()` of a model that reads it is given `'training' => false` (or true). Batch norm's running statistics are Parameters that are not trained (`trainable: false`); their `update` is their next value, which the step writes into them.
+- Training or not: a Bool Input named `training`, which Dropout and BatchNorm2d read. It is false unless given (an Input with a default: `new Input('training', DType::Bool, [], default: false)`); a Trainer's step fills it with true, and `compute([..., 'training' => true])` does too. Batch norm's running statistics are Parameters that are not trained (`trainable: false`); their `update` is their next value, which the step writes into them.
 - Several outputs: a layer is its first; `outputs()` gives them all (`LSTM`: [outputs, h, c]). A model of several outputs is a Graph: `new Trainer(new Graph(['x' => $vae, 'mu' => $vae->mu]), loss: fn($o, $b) => ...)`.
 - Random numbers: a layer given no `Skein\train\Rng` draws its starting weights from the library's generator, and a Dropout its masks. `Skein\seed($n)` seeds that generator (as `torch.manual_seed`). An Rng's seed and counter are Parameters of the graph; each training step draws new numbers (the counter's update), the same seed gives the same numbers on every backend.
 - Masks follow PyTorch: `true` means masked, the position is not looked at. `MultiheadAttention`, `TransformerBlock`, `transformer_block()` and `Skein\attention()` take it as `masked:` (Bool [T, S] or [B, 1, T, S]). A `key_padding_mask` [B, S] is `Skein\broadcast_to(Skein\reshape($padding, [B, 1, 1, S]), [B, 1, T, S])`; `Skein\logical_or()` combines it with an attn_mask.
@@ -763,7 +766,7 @@ templates (Jinja) are not supported, so the caller formats turns.
 | Phi-3.5 (fused qkv, LongRoPE) | GGUF | llama.cpp |
 | Qwen3-MoE (e.g. 30B-A3B) | GGUF | llama.cpp CUDA/Vulkan |
 | Qwen3.5/3.6 hybrid (gated delta rule), incl. 27B AWQ int4 and MTP speculative decoding | safetensors | transformers, vLLM (identical greedy tokens) |
-| Stable Diffusion 1.x (CLIP text encoder, UNet, VAE decoder; DDIM) | safetensors (diffusers folder) | diffusers: bk-sdm-tiny, each part 1e-5 on the CPU; the 25-step image 0.016 mean difference on the 3090 |
+| Stable Diffusion 1.x (CLIP text encoder, UNet, VAE decoder; DDIM) | safetensors (diffusers folder) | diffusers: bk-sdm-tiny, each part 1e-5 on the CPU; the 25-step image 0.016 mean difference on the 3090 at the default priority (Float32 products at `'medium'`); at `'accurate'` every ggml device's 4-step images are 2e-5 to 3e-4 from diffusers' CPU image, as PyTorch's own CUDA Float32 (round 59) |
 
 Measured on one RTX 3090, decode tok/s:
 - **Qwen3.8-27B AWQ int4, ggml-cuda:** 35.8 tok/s, and 61.9 with MTP speculative decoding (k = 3); numerics `auto` (the 4-bit products as

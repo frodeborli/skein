@@ -123,13 +123,13 @@ abstract class Expression implements \Buffers\TensorInterface, \ArrayAccess
      * A class of yours becomes what its chain builds (docs/design/expressions.md, section 6): where it starts, then what happens next.
      * $start: an Expression, a Tensor or another TensorInterface (its holes stay open); null or a string, a hole of that name (null: an
      * unnamed one); a Closure with parameters, a Callback whose parameters are holes named after them; a Closure without parameters, a
-     * data source called on every compute. Each of $then: a Closure, a Callback of the result before it (real numbers, on every compute);
+     * data source called on every compute (never while building: its type and shape are learned at the first compute). Each of $then: a Closure, a Callback of the result before it (real numbers, on every compute);
      * or an Expression with exactly one open hole, a fixed stage: the hole is filled with the result before it. A stage with no or several
      * open holes is a ValueError naming them; a Closure that takes Expressions is one too ("call it directly instead"). (The TensorInterface
      * of ext-buffers stands for the design's TensorAggregate until ext-buffers has that interface.)
      */
     protected function __construct(\Closure|Expression|\Buffers\TensorInterface|\Buffers\Tensor|string|null $start, \Closure|Expression ...$then) {}
-    /** The same chain outside a class: the Expression it builds (a Closure start: a Callback). */
+    /** The same chain outside a class: the Expression it builds (a Closure start with parameters: a Callback; without: a hole it fills at every compute). */
     public static function of(\Closure|Expression|\Buffers\TensorInterface|\Buffers\Tensor|string|null $start, \Closure|Expression ...$then): Expression {}
     /**
      * Its numbers: compute() with no inputs given. An Expression with open holes (Inputs that are not Parameters) throws a ValueError naming them.
@@ -176,6 +176,8 @@ abstract class Expression implements \Buffers\TensorInterface, \ArrayAccess
  * (Skein\MatMul, Skein\Add, ...: ops.stub.php, generated); new Operation('name', ...) builds any operation by the function of that name in
  * Skein\, its operands and settings as that function's arguments, by position or by parameter name. An operand given as null or a string is
  * a hole (an Input of that name; null: the operand's name). Every node Skein makes (gradients, ONNX imports) is an object of its operation's class.
+ * new Operation('matmul', ...) itself is an object of class Operation, not MatMul (PHP's new cannot give another class): new MatMul(...) or
+ * Skein\matmul() give the class; $e->op is Op::MatMul either way.
  */
 class Operation extends Expression
 {
@@ -192,9 +194,11 @@ final class Input extends Expression
 {
     /**
      * $shape: a list of ints, nulls and strings; a null dimension is unknown (symbolic), a string too, and its name is kept (it shows in
-     * Expression::$attributes["dims"]); a null $shape is an unknown rank.
+     * Expression::$attributes["dims"]); a null $shape is an unknown rank. $default: the value that fills the Input when compute() is not
+     * given one (a scalar becomes a 0-d Tensor of $dtype); an Input with a default is not an open hole (getTensor() computes, a chain's
+     * stage does not count it), and it is still filled by its name when given (skein-std's 'training': false unless a Trainer fills true).
      */
-    public function __construct(?string $name = null, ?\Buffers\DType $dtype = null, ?array $shape = null) {}
+    public function __construct(?string $name = null, ?\Buffers\DType $dtype = null, ?array $shape = null, \Buffers\Tensor|bool|int|float|null $default = null) {}
 }
 
 /**

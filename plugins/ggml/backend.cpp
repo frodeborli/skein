@@ -134,12 +134,12 @@ ggml_backend_t backend_of(int d)
 }
 
 /* Whether the device's Float32 product of `rows` rows (a batch of B) gives the Float32 result for an operand value v at x[0] and 1 + 2^-k at
- * w[0] (the rest ones, K = 256: a device may pick its kernel by K, ggml-metal its batched one from K = 64 on, which K = 32 never reached, so that
- * ggml-metal measured as Float32 and its products of more rows were not exact, round 46): within 2^-22 of it. v = 7e4 tests the range (Float16 staging: INF), v = 1 + 2^-20 the inputs' bits (TF32
+ * w[0] (the rest of w ones, of x zero but for a 1 in each other row; K = 256: a device may pick its kernel by K, ggml-metal its batched one from K = 64 on, which K = 32 never reached, so that
+ * ggml-metal measured as Float32 and its products of more rows were not exact, round 46): within 2^-22 of it. v = 2^17 tests the range (Float16 staging: INF), v = 1 + 2^-20 the inputs' bits (TF32
  * truncates them to 11), v = 1 + 2^-10 with k = 10 whether 11-bit inputs multiply and add exactly (what mul_mat_exact() needs) */
-bool product_exact(int d, int64_t rows, int64_t B, float v, int k)
+bool product_exact(int d, int64_t rows, int64_t B, float v, int k, int64_t N = 4)
 {
-	const int64_t K = 256, N = 4;
+	const int64_t K = 256;
 	ggml_init_params ip = { 8 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
 	ggml_context *c = ggml_init(ip);
 	ggml_tensor *w = ggml_new_tensor_3d(c, GGML_TYPE_F32, K, N, 1), *x = ggml_new_tensor_3d(c, GGML_TYPE_F32, K, rows, B);
@@ -151,15 +151,18 @@ bool product_exact(int d, int64_t rows, int64_t B, float v, int k)
 	ggml_backend_buffer_t buf = be ? ggml_backend_alloc_ctx_tensors(c, be) : nullptr;
 	bool ok = false;
 	if (buf) {
-		std::vector<float> wv(K * N, 1.0f), xv(K * rows * B, 1.0f), rv(N * rows * B);
+		std::vector<float> wv(K * N, 1.0f), xv(K * rows * B, 0.0f), rv(N * rows * B);   /* (the rest of x zero: the result is the one product, whose bits
+		                                                                                     * Float32 keeps; next to a sum of 255 ones it could not show
+		                                                                                     * TF32's rounding, round 59) */
 		wv[0] = 1.0f + std::ldexp(1.0f, -k);
 		xv[0] = v;
+		for (int64_t q = 1; q < rows * B; q++) xv[q * K + 1] = 1.0f;   /* (the other rows: a value, so that a kernel has rows to compute) */
 		ggml_backend_tensor_set(w, wv.data(), 0, wv.size() * 4);
 		ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * 4);
 		if (ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS) {
 			ggml_backend_tensor_get(r, rv.data(), 0, rv.size() * 4);
-			double want = (double)v * wv[0] + (K - 1);
-			ok = std::fabs(rv[0] - want) <= std::ldexp(want, -22);
+			double want = (double)v * wv[0];
+			ok = std::fabs(rv[0] - want) <= std::ldexp(std::fabs(want), -22);
 		}
 		ggml_backend_buffer_free(buf);
 	}
@@ -176,9 +179,14 @@ void product_class(int d)
 	std::lock_guard<std::mutex> lk(probe_mu);
 	Dev &x = devs[d];
 	if (x.measured || x.cpu) { x.measured = true; return; }
-	const float big = 7e4f, fine = 1.0f + std::ldexp(1.0f, -20), tf = 1.0f + std::ldexp(1.0f, -10);
-	if (product_exact(d, 16, 2, big, 20) && product_exact(d, 16, 2, fine, 20)) x.precision = SK_PRECISION_HIGHEST;
-	else if (product_exact(d, 16, 2, big, 10) && product_exact(d, 16, 2, tf, 10)) x.precision = SK_PRECISION_HIGH;
+	const float big = 131072.0f, fine = 1.0f + std::ldexp(1.0f, -20), tf = 1.0f + std::ldexp(1.0f, -10);   /* (big: 2^17, beyond Float16's range, one bit) */
+	/* the worst of a few sizes: a device picks its kernel by size (round 59: ggml-cuda's product of 4 weight rows and 16 x 2 rows took an exact
+	 * Float32 kernel, larger ones cuBLAS with TF32 math, so ggml-cuda measured 'highest' and its products of 'highest' were TF32: a Float32 model
+	 * on CUDA computed below Float32, Stable Diffusion's images 0.06 from the CPU's) */
+	const int64_t shapes[][3] = { { 4, 16, 2 }, { 64, 64, 1 }, { 256, 512, 1 } };   /* (weight rows N, rows, batch) */
+	auto every = [&](float v, int k) { for (auto &sh : shapes) if (!product_exact(d, sh[1], sh[2], v, k, sh[0])) return false; return true; };
+	if (every(big, 20) && every(fine, 20)) x.precision = SK_PRECISION_HIGHEST;
+	else if (every(big, 10) && every(tf, 10)) x.precision = SK_PRECISION_HIGH;
 	else {
 		x.precision = 0;
 		x.chunk_rows = product_exact(d, 8, 1, big, 20) && product_exact(d, 8, 1, fine, 20) ? 8 : 0;
@@ -479,6 +487,39 @@ bool contiguous(const DLTensor &t)
 }
 
 int64_t numel(const DLTensor &t) { int64_t n = 1; for (int i = 0; i < t.ndim; i++) n *= t.shape[i]; return n; }
+
+/* the bytes of m packed in its shape's order (out), wherever they are: host memory, or a ggml device tensor of any device that m views with
+ * any strides and offset (a strided view of a result of another device: round 59, it was refused as "a weight in memory it cannot read").
+ * false: memory it cannot read */
+bool host_bytes(const DLManagedTensorVersioned *m, std::vector<uint8_t> &out)
+{
+	const DLTensor &d = m->dl_tensor;
+	const uint8_t *base = nullptr;
+	std::vector<uint8_t> dev;
+	if (d.dtype.bits % 8) return false;
+	if (d.device.device_type == kDLCPU) base = (const uint8_t *)d.data;
+	else if (d.device.device_type == kDLExtDev) {
+		GT *g = nullptr;
+		{ std::lock_guard<std::mutex> lk(gt_mu); if (gt_live.count(d.data)) g = (GT *)d.data; }
+		if (!g || g->layout != LAYOUT_PLAIN) return false;
+		if (g->away) gt_home(g);
+		dev.resize(ggml_nbytes(g->t));
+		ggml_backend_tensor_get(g->t, dev.data(), 0, dev.size());
+		base = dev.data();
+	} else return false;
+	const size_t es = d.dtype.bits / 8 * d.dtype.lanes;
+	const int64_t n = numel(d);
+	out.resize((size_t)n * es);
+	if (contiguous(d)) { memcpy(out.data(), base + d.byte_offset, out.size()); return true; }
+	int64_t idx[SK_MAX_NDIM] = {0};
+	for (int64_t k = 0; k < n; k++) {
+		int64_t off = 0;
+		for (int a = 0; a < d.ndim; a++) off += idx[a] * d.strides[a];
+		memcpy(out.data() + (size_t)k * es, base + d.byte_offset + off * (int64_t)es, es);
+		for (int a = d.ndim - 1; a >= 0; a--) { if (++idx[a] < d.shape[a]) break; idx[a] = 0; }
+	}
+	return true;
+}
 
 /* ---- plans ---- */
 
@@ -4480,7 +4521,12 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		if (!t) return fail(SK_E_INVALID_ARGUMENT, "ggml: the plan needs the captured tensors (SK_BACKEND_CONST_PARAMS)");
 		GT *gt = gt_of(t);
 		if (gt && gt->dev == pl->dev) { ggml_backend_tensor_copy(gt->t, wp.second); continue; }
-		if (t->dl_tensor.device.device_type != kDLCPU || !contiguous(t->dl_tensor)) return fail(SK_E_UNSUPPORTED, "ggml: a weight in memory it cannot read");
+		if (t->dl_tensor.device.device_type != kDLCPU || !contiguous(t->dl_tensor)) {   /* (another device's tensor, or a strided view: packed through the host) */
+			std::vector<uint8_t> b;
+			if (!host_bytes(t, b) || b.size() != ggml_nbytes(wp.second)) return fail(SK_E_UNSUPPORTED, "ggml: a weight in memory it cannot read");
+			ggml_backend_tensor_set(wp.second, b.data(), 0, b.size());
+			continue;
+		}
 		ggml_backend_tensor_set(wp.second, (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset, 0, ggml_nbytes(wp.second));
 	}
 	for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) {
@@ -5060,6 +5106,8 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		bd.memory_bytes = devs[i].total;
 		bd.host_accessible = devs[i].unified;   /* (for the planner: no link cost to the host; the tensors are still the plugin's, kDLExtDev) */
 		bd.flags = devs[i].float_qmm ? 0 : SK_DEVICE_Q8_1_PRODUCTS;   /* (ggml-cuda, ggml-cpu: MMVQ/MMQ, vec_dot) */
+		if (!devs[i].cpu) bd.flags |= SK_DEVICE_EMULATED_F32_PRODUCTS;   /* (a GPU's Float32 products are TF32 or Float16-staged: 'high' and 'highest' are
+		                                                                   * mul_mat_exact()'s or mul_mat_rows()'s, product_class(); measured lazily, so every GPU says so) */
 		dev_list.push_back(bd);
 	}
 	sk_backend b;

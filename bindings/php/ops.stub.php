@@ -30,7 +30,9 @@ enum Reduction: string
  * Shapes ($shape of reshape(), broadcast_to(), full()) may contain 0-d integer Tensors or Expressions (for example $x->shape[0]): resolved
  * when computing.
  *
- * One node: $e->op is Op::Reshape. The function Skein\reshape() is a shortcut that returns one.
+ * One node: $e->op is Op::Reshape. The function Skein\reshape() is a shortcut that returns one. new Operation('reshape', ...) builds the same
+ * node, but as an object of class Operation, not Reshape (PHP's new cannot give another class): instanceof Reshape holds for new Reshape(...),
+ * Skein\reshape() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: exact
  * Gradient: the gradient rearranged back
@@ -44,7 +46,9 @@ final class Reshape extends Operation
 /**
  * The operation permute_dims.
  *
- * One node: $e->op is Op::PermuteDims. The function Skein\permute_dims() is a shortcut that returns one.
+ * One node: $e->op is Op::PermuteDims. The function Skein\permute_dims() is a shortcut that returns one. new Operation('permute_dims', ...)
+ * builds the same node, but as an object of class Operation, not PermuteDims (PHP's new cannot give another class): instanceof PermuteDims
+ * holds for new PermuteDims(...), Skein\permute_dims() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: exact
  * Gradient: the gradient rearranged back
@@ -58,7 +62,9 @@ final class PermuteDims extends Operation
 /**
  * The operation broadcast_to.
  *
- * One node: $e->op is Op::BroadcastTo. The function Skein\broadcast_to() is a shortcut that returns one.
+ * One node: $e->op is Op::BroadcastTo. The function Skein\broadcast_to() is a shortcut that returns one. new Operation('broadcast_to', ...)
+ * builds the same node, but as an object of class Operation, not BroadcastTo (PHP's new cannot give another class): instanceof BroadcastTo
+ * holds for new BroadcastTo(...), Skein\broadcast_to() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: exact
  * Gradient: summed over the broadcast axes
@@ -72,7 +78,9 @@ final class BroadcastTo extends Operation
 /**
  * The operation slice.
  *
- * One node: $e->op is Op::Slice. The function Skein\slice() is a shortcut that returns one.
+ * One node: $e->op is Op::Slice. The function Skein\slice() is a shortcut that returns one. new Operation('slice', ...) builds the same node,
+ * but as an object of class Operation, not Slice (PHP's new cannot give another class): instanceof Slice holds for new Slice(...),
+ * Skein\slice() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: exact
  * Gradient: placed back into zeros (other steps: scattered; their bounds static)
@@ -85,7 +93,9 @@ final class Slice extends Operation
 /**
  * The operation pad.
  *
- * One node: $e->op is Op::Pad. The function Skein\pad() is a shortcut that returns one.
+ * One node: $e->op is Op::Pad. The function Skein\pad() is a shortcut that returns one. new Operation('pad', ...) builds the same node, but as
+ * an object of class Operation, not Pad (PHP's new cannot give another class): instanceof Pad holds for new Pad(...), Skein\pad() and the
+ * nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: exact
  * Gradient: the unpadded part
@@ -100,7 +110,9 @@ final class Pad extends Operation
 /**
  * The operation flip.
  *
- * One node: $e->op is Op::Flip. The function Skein\flip() is a shortcut that returns one.
+ * One node: $e->op is Op::Flip. The function Skein\flip() is a shortcut that returns one. new Operation('flip', ...) builds the same node, but
+ * as an object of class Operation, not Flip (PHP's new cannot give another class): instanceof Flip holds for new Flip(...), Skein\flip() and
+ * the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: exact
  * Gradient: the gradient rearranged back
@@ -113,7 +125,9 @@ final class Flip extends Operation
 /**
  * $start: the position of the region, one int or 0-d integer Tensor/Expression per axis.
  *
- * One node: $e->op is Op::UpdateSlice. The function Skein\update_slice() is a shortcut that returns one.
+ * One node: $e->op is Op::UpdateSlice. The function Skein\update_slice() is a shortcut that returns one. new Operation('update_slice', ...)
+ * builds the same node, but as an object of class Operation, not UpdateSlice (PHP's new cannot give another class): instanceof UpdateSlice
+ * holds for new UpdateSlice(...), Skein\update_slice() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x, values).
  * Numerics: exact
  * Gradient: x: the gradient with the slice zeroed; values: the slice (the positions: none)
@@ -127,7 +141,9 @@ final class UpdateSlice extends Operation
 /**
  * The operation neg.
  *
- * One node: $e->op is Op::Neg. The function Skein\neg() is a shortcut that returns one.
+ * One node: $e->op is Op::Neg. The function Skein\neg() is a shortcut that returns one. new Operation('neg', ...) builds the same node, but as
+ * an object of class Operation, not Neg (PHP's new cannot give another class): instanceof Neg holds for new Neg(...), Skein\neg() and the
+ * nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: computed in double precision, rounded once
  * Gradient: the derivative (float)
@@ -140,7 +156,9 @@ final class Neg extends Operation
 /**
  * The operation exp.
  *
- * One node: $e->op is Op::Exp. The function Skein\exp() is a shortcut that returns one.
+ * One node: $e->op is Op::Exp. The function Skein\exp() is a shortcut that returns one. new Operation('exp', ...) builds the same node, but as
+ * an object of class Operation, not Exp (PHP's new cannot give another class): instanceof Exp holds for new Exp(...), Skein\exp() and the
+ * nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: computed in double precision, rounded once
  * Gradient: the derivative (float)
@@ -153,7 +171,9 @@ final class Exp extends Operation
 /**
  * The operation log.
  *
- * One node: $e->op is Op::Log. The function Skein\log() is a shortcut that returns one.
+ * One node: $e->op is Op::Log. The function Skein\log() is a shortcut that returns one. new Operation('log', ...) builds the same node, but as
+ * an object of class Operation, not Log (PHP's new cannot give another class): instanceof Log holds for new Log(...), Skein\log() and the
+ * nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: computed in double precision, rounded once
  * Gradient: the derivative (float)
@@ -166,7 +186,9 @@ final class Log extends Operation
 /**
  * The operation sqrt.
  *
- * One node: $e->op is Op::Sqrt. The function Skein\sqrt() is a shortcut that returns one.
+ * One node: $e->op is Op::Sqrt. The function Skein\sqrt() is a shortcut that returns one. new Operation('sqrt', ...) builds the same node, but
+ * as an object of class Operation, not Sqrt (PHP's new cannot give another class): instanceof Sqrt holds for new Sqrt(...), Skein\sqrt() and
+ * the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: computed in double precision, rounded once
  * Gradient: the derivative (float)
@@ -179,7 +201,9 @@ final class Sqrt extends Operation
 /**
  * The operation sin.
  *
- * One node: $e->op is Op::Sin. The function Skein\sin() is a shortcut that returns one.
+ * One node: $e->op is Op::Sin. The function Skein\sin() is a shortcut that returns one. new Operation('sin', ...) builds the same node, but as
+ * an object of class Operation, not Sin (PHP's new cannot give another class): instanceof Sin holds for new Sin(...), Skein\sin() and the
+ * nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: computed in double precision, rounded once
  * Gradient: the derivative (float)
@@ -192,7 +216,9 @@ final class Sin extends Operation
 /**
  * The operation reciprocal.
  *
- * One node: $e->op is Op::Reciprocal. The function Skein\reciprocal() is a shortcut that returns one.
+ * One node: $e->op is Op::Reciprocal. The function Skein\reciprocal() is a shortcut that returns one. new Operation('reciprocal', ...) builds
+ * the same node, but as an object of class Operation, not Reciprocal (PHP's new cannot give another class): instanceof Reciprocal holds for
+ * new Reciprocal(...), Skein\reciprocal() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: computed in double precision, rounded once
  * Gradient: the derivative (float)
@@ -205,7 +231,9 @@ final class Reciprocal extends Operation
 /**
  * The operation add.
  *
- * One node: $e->op is Op::Add. The function Skein\add() is a shortcut that returns one.
+ * One node: $e->op is Op::Add. The function Skein\add() is a shortcut that returns one. new Operation('add', ...) builds the same node, but as
+ * an object of class Operation, not Add (PHP's new cannot give another class): instanceof Add holds for new Add(...), Skein\add() and the
+ * nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
  * Numerics: float: computed in double precision, rounded once
  * Gradient: the partial derivatives, summed over broadcast axes (float)
@@ -218,7 +246,9 @@ final class Add extends Operation
 /**
  * The operation sub.
  *
- * One node: $e->op is Op::Sub. The function Skein\sub() is a shortcut that returns one.
+ * One node: $e->op is Op::Sub. The function Skein\sub() is a shortcut that returns one. new Operation('sub', ...) builds the same node, but as
+ * an object of class Operation, not Sub (PHP's new cannot give another class): instanceof Sub holds for new Sub(...), Skein\sub() and the
+ * nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
  * Numerics: float: computed in double precision, rounded once
  * Gradient: the partial derivatives, summed over broadcast axes (float)
@@ -231,7 +261,9 @@ final class Sub extends Operation
 /**
  * The operation mul.
  *
- * One node: $e->op is Op::Mul. The function Skein\mul() is a shortcut that returns one.
+ * One node: $e->op is Op::Mul. The function Skein\mul() is a shortcut that returns one. new Operation('mul', ...) builds the same node, but as
+ * an object of class Operation, not Mul (PHP's new cannot give another class): instanceof Mul holds for new Mul(...), Skein\mul() and the
+ * nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
  * Numerics: float: computed in double precision, rounded once
  * Gradient: the partial derivatives, summed over broadcast axes (float)
@@ -244,7 +276,9 @@ final class Mul extends Operation
 /**
  * True division: the result is always floating point (or complex).
  *
- * One node: $e->op is Op::Div. The function Skein\div() is a shortcut that returns one.
+ * One node: $e->op is Op::Div. The function Skein\div() is a shortcut that returns one. new Operation('div', ...) builds the same node, but as
+ * an object of class Operation, not Div (PHP's new cannot give another class): instanceof Div holds for new Div(...), Skein\div() and the
+ * nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
  * Numerics: float: computed in double precision, rounded once
  * Gradient: the partial derivatives, summed over broadcast axes (float)
@@ -257,7 +291,9 @@ final class Div extends Operation
 /**
  * The operation pow.
  *
- * One node: $e->op is Op::Pow. The function Skein\pow() is a shortcut that returns one.
+ * One node: $e->op is Op::Pow. The function Skein\pow() is a shortcut that returns one. new Operation('pow', ...) builds the same node, but as
+ * an object of class Operation, not Pow (PHP's new cannot give another class): instanceof Pow holds for new Pow(...), Skein\pow() and the
+ * nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
  * Numerics: float: computed in double precision, rounded once
  * Gradient: the partial derivatives, summed over broadcast axes (float)
@@ -270,7 +306,9 @@ final class Pow extends Operation
 /**
  * The operation maximum.
  *
- * One node: $e->op is Op::Maximum. The function Skein\maximum() is a shortcut that returns one.
+ * One node: $e->op is Op::Maximum. The function Skein\maximum() is a shortcut that returns one. new Operation('maximum', ...) builds the same
+ * node, but as an object of class Operation, not Maximum (PHP's new cannot give another class): instanceof Maximum holds for new Maximum(...),
+ * Skein\maximum() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
  * Numerics: exact
  * Gradient: to the larger operand, to x on ties
@@ -283,7 +321,9 @@ final class Maximum extends Operation
 /**
  * The operation less.
  *
- * One node: $e->op is Op::Less. The function Skein\less() is a shortcut that returns one.
+ * One node: $e->op is Op::Less. The function Skein\less() is a shortcut that returns one. new Operation('less', ...) builds the same node, but
+ * as an object of class Operation, not Less (PHP's new cannot give another class): instanceof Less holds for new Less(...), Skein\less() and
+ * the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
  * Numerics: exact
  * Gradient: none (not differentiable)
@@ -296,7 +336,9 @@ final class Less extends Operation
 /**
  * The operation equal.
  *
- * One node: $e->op is Op::Equal. The function Skein\equal() is a shortcut that returns one.
+ * One node: $e->op is Op::Equal. The function Skein\equal() is a shortcut that returns one. new Operation('equal', ...) builds the same node,
+ * but as an object of class Operation, not Equal (PHP's new cannot give another class): instanceof Equal holds for new Equal(...),
+ * Skein\equal() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
  * Numerics: exact
  * Gradient: none (not differentiable)
@@ -309,7 +351,9 @@ final class Equal extends Operation
 /**
  * The operation floor_divide.
  *
- * One node: $e->op is Op::FloorDivide. The function Skein\floor_divide() is a shortcut that returns one.
+ * One node: $e->op is Op::FloorDivide. The function Skein\floor_divide() is a shortcut that returns one. new Operation('floor_divide', ...)
+ * builds the same node, but as an object of class Operation, not FloorDivide (PHP's new cannot give another class): instanceof FloorDivide
+ * holds for new FloorDivide(...), Skein\floor_divide() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
  * Numerics: exact
  * Gradient: none (not differentiable)
@@ -322,7 +366,9 @@ final class FloorDivide extends Operation
 /**
  * The result has the sign of the divisor.
  *
- * One node: $e->op is Op::Remainder. The function Skein\remainder() is a shortcut that returns one.
+ * One node: $e->op is Op::Remainder. The function Skein\remainder() is a shortcut that returns one. new Operation('remainder', ...) builds the
+ * same node, but as an object of class Operation, not Remainder (PHP's new cannot give another class): instanceof Remainder holds for new
+ * Remainder(...), Skein\remainder() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
  * Numerics: exact
  * Gradient: x: the gradient; y: -gradient * floor(x / y) (float)
@@ -335,7 +381,9 @@ final class Remainder extends Operation
 /**
  * The operation bitwise_and.
  *
- * One node: $e->op is Op::BitwiseAnd. The function Skein\bitwise_and() is a shortcut that returns one.
+ * One node: $e->op is Op::BitwiseAnd. The function Skein\bitwise_and() is a shortcut that returns one. new Operation('bitwise_and', ...)
+ * builds the same node, but as an object of class Operation, not BitwiseAnd (PHP's new cannot give another class): instanceof BitwiseAnd holds
+ * for new BitwiseAnd(...), Skein\bitwise_and() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
  * Numerics: exact
  * Gradient: none (not differentiable)
@@ -348,7 +396,9 @@ final class BitwiseAnd extends Operation
 /**
  * The operation bitwise_or.
  *
- * One node: $e->op is Op::BitwiseOr. The function Skein\bitwise_or() is a shortcut that returns one.
+ * One node: $e->op is Op::BitwiseOr. The function Skein\bitwise_or() is a shortcut that returns one. new Operation('bitwise_or', ...) builds
+ * the same node, but as an object of class Operation, not BitwiseOr (PHP's new cannot give another class): instanceof BitwiseOr holds for new
+ * BitwiseOr(...), Skein\bitwise_or() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
  * Numerics: exact
  * Gradient: none (not differentiable)
@@ -361,7 +411,9 @@ final class BitwiseOr extends Operation
 /**
  * The operation bitwise_xor.
  *
- * One node: $e->op is Op::BitwiseXor. The function Skein\bitwise_xor() is a shortcut that returns one.
+ * One node: $e->op is Op::BitwiseXor. The function Skein\bitwise_xor() is a shortcut that returns one. new Operation('bitwise_xor', ...)
+ * builds the same node, but as an object of class Operation, not BitwiseXor (PHP's new cannot give another class): instanceof BitwiseXor holds
+ * for new BitwiseXor(...), Skein\bitwise_xor() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
  * Numerics: exact
  * Gradient: none (not differentiable)
@@ -374,7 +426,9 @@ final class BitwiseXor extends Operation
 /**
  * The operation bitwise_left_shift.
  *
- * One node: $e->op is Op::BitwiseLeftShift. The function Skein\bitwise_left_shift() is a shortcut that returns one.
+ * One node: $e->op is Op::BitwiseLeftShift. The function Skein\bitwise_left_shift() is a shortcut that returns one. new
+ * Operation('bitwise_left_shift', ...) builds the same node, but as an object of class Operation, not BitwiseLeftShift (PHP's new cannot give
+ * another class): instanceof BitwiseLeftShift holds for new BitwiseLeftShift(...), Skein\bitwise_left_shift() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
  * Numerics: exact
  * Gradient: none (not differentiable)
@@ -387,7 +441,10 @@ final class BitwiseLeftShift extends Operation
 /**
  * The operation bitwise_right_shift.
  *
- * One node: $e->op is Op::BitwiseRightShift. The function Skein\bitwise_right_shift() is a shortcut that returns one.
+ * One node: $e->op is Op::BitwiseRightShift. The function Skein\bitwise_right_shift() is a shortcut that returns one. new
+ * Operation('bitwise_right_shift', ...) builds the same node, but as an object of class Operation, not BitwiseRightShift (PHP's new cannot
+ * give another class): instanceof BitwiseRightShift holds for new BitwiseRightShift(...), Skein\bitwise_right_shift() and the nodes Skein
+ * makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
  * Numerics: exact
  * Gradient: none (not differentiable)
@@ -400,7 +457,9 @@ final class BitwiseRightShift extends Operation
 /**
  * The operation where.
  *
- * One node: $e->op is Op::Where. The function Skein\where() is a shortcut that returns one.
+ * One node: $e->op is Op::Where. The function Skein\where() is a shortcut that returns one. new Operation('where', ...) builds the same node,
+ * but as an object of class Operation, not Where (PHP's new cannot give another class): instanceof Where holds for new Where(...),
+ * Skein\where() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, cond, a, b).
  * Numerics: exact
  * Gradient: a where cond is true, b where false; cond: none
@@ -413,7 +472,9 @@ final class Where extends Operation
 /**
  * The operation cast.
  *
- * One node: $e->op is Op::Cast. The function Skein\cast() is a shortcut that returns one.
+ * One node: $e->op is Op::Cast. The function Skein\cast() is a shortcut that returns one. new Operation('cast', ...) builds the same node, but
+ * as an object of class Operation, not Cast (PHP's new cannot give another class): instanceof Cast holds for new Cast(...), Skein\cast() and
+ * the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: exact
  * Gradient: float to float: cast back; to Q8_1: straight-through; from a block-quantised weight: none (frozen); integers, Bool: none
@@ -427,7 +488,9 @@ final class Cast extends Operation
 /**
  * $axis: an int, a list of ints, or null for all axes. Integer and Bool sums accumulate in Int64 (UInt64 for unsigned types).
  *
- * One node: $e->op is Op::Sum. The function Skein\sum() is a shortcut that returns one.
+ * One node: $e->op is Op::Sum. The function Skein\sum() is a shortcut that returns one. new Operation('sum', ...) builds the same node, but as
+ * an object of class Operation, not Sum (PHP's new cannot give another class): instanceof Sum holds for new Sum(...), Skein\sum() and the
+ * nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: summation order is free
  * Gradient: broadcast back
@@ -440,7 +503,9 @@ final class Sum extends Operation
 /**
  * The operation max.
  *
- * One node: $e->op is Op::Max. The function Skein\max() is a shortcut that returns one.
+ * One node: $e->op is Op::Max. The function Skein\max() is a shortcut that returns one. new Operation('max', ...) builds the same node, but as
+ * an object of class Operation, not Max (PHP's new cannot give another class): instanceof Max holds for new Max(...), Skein\max() and the
+ * nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: exact
  * Gradient: split evenly over the positions of the maximum
@@ -453,7 +518,9 @@ final class Max extends Operation
 /**
  * The operation prod.
  *
- * One node: $e->op is Op::Prod. The function Skein\prod() is a shortcut that returns one.
+ * One node: $e->op is Op::Prod. The function Skein\prod() is a shortcut that returns one. new Operation('prod', ...) builds the same node, but
+ * as an object of class Operation, not Prod (PHP's new cannot give another class): instanceof Prod holds for new Prod(...), Skein\prod() and
+ * the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: order is free
  * Gradient: the product over the others (y / x)
@@ -469,7 +536,9 @@ final class Prod extends Operation
  * accumulation); null: the graph's (withBackend option matmul_precision), the context's (set_matmul_precision()), else the default ('medium').
  * The tolerances: op_schema('matmul').
  *
- * One node: $e->op is Op::Matmul. The function Skein\matmul() is a shortcut that returns one.
+ * One node: $e->op is Op::Matmul. The function Skein\matmul() is a shortcut that returns one. new Operation('matmul', ...) builds the same
+ * node, but as an object of class Operation, not MatMul (PHP's new cannot give another class): instanceof MatMul holds for new MatMul(...),
+ * Skein\matmul() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
  * Numerics: float: summation order is free; Float32 x Float32 at a precision, relative to S = sum |a b|: highest K 2^-24 S, high (2^-10 + K
  * 2^-24) S, medium (2^-8 + 2^-17 + K 2^-24) S
@@ -485,7 +554,9 @@ final class MatMul extends Operation
 /**
  * The operation take.
  *
- * One node: $e->op is Op::Take. The function Skein\take() is a shortcut that returns one.
+ * One node: $e->op is Op::Take. The function Skein\take() is a shortcut that returns one. new Operation('take', ...) builds the same node, but
+ * as an object of class Operation, not Take (PHP's new cannot give another class): instanceof Take holds for new Take(...), Skein\take() and
+ * the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x, indices).
  * Numerics: exact
  * Gradient: x: scatter_add into zeros (the indices: none)
@@ -498,7 +569,9 @@ final class Take extends Operation
 /**
  * The operation full.
  *
- * One node: $e->op is Op::Full. The function Skein\full() is a shortcut that returns one.
+ * One node: $e->op is Op::Full. The function Skein\full() is a shortcut that returns one. new Operation('full', ...) builds the same node, but
+ * as an object of class Operation, not Full (PHP's new cannot give another class): instanceof Full holds for new Full(...), Skein\full() and
+ * the nodes Skein makes.
  * Numerics: exact
  * Gradient: none (not differentiable)
  * @param int|float|bool $value bool, int or float
@@ -512,7 +585,9 @@ final class Full extends Operation
 /**
  * The operation arange.
  *
- * One node: $e->op is Op::Arange. The function Skein\arange() is a shortcut that returns one.
+ * One node: $e->op is Op::Arange. The function Skein\arange() is a shortcut that returns one. new Operation('arange', ...) builds the same
+ * node, but as an object of class Operation, not Arange (PHP's new cannot give another class): instanceof Arange holds for new Arange(...),
+ * Skein\arange() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, start).
  * Numerics: exact
  * Gradient: none (not differentiable)
@@ -525,7 +600,9 @@ final class Arange extends Operation
 /**
  * The operation contiguous.
  *
- * One node: $e->op is Op::Contiguous. The function Skein\contiguous() is a shortcut that returns one.
+ * One node: $e->op is Op::Contiguous. The function Skein\contiguous() is a shortcut that returns one. new Operation('contiguous', ...) builds
+ * the same node, but as an object of class Operation, not Contiguous (PHP's new cannot give another class): instanceof Contiguous holds for
+ * new Contiguous(...), Skein\contiguous() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: computed in double precision, rounded once
  * Gradient: the gradient rearranged back
@@ -539,7 +616,9 @@ final class Contiguous extends Operation
  * $x with $updates added at the positions $indices along $axis (functional; duplicate indices accumulate; negative indices count from the
  * end). $updates has the shape of take($x, $indices, $axis). The gradient of take().
  *
- * One node: $e->op is Op::ScatterAdd. The function Skein\scatter_add() is a shortcut that returns one.
+ * One node: $e->op is Op::ScatterAdd. The function Skein\scatter_add() is a shortcut that returns one. new Operation('scatter_add', ...)
+ * builds the same node, but as an object of class Operation, not ScatterAdd (PHP's new cannot give another class): instanceof ScatterAdd holds
+ * for new ScatterAdd(...), Skein\scatter_add() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x, indices, updates).
  * Numerics: float: accumulation order is free
  * Gradient: x: the gradient; updates: take() of it (the indices: none)
@@ -552,7 +631,9 @@ final class ScatterAdd extends Operation
 /**
  * The dimensions of $x as a 1-D Int64 Expression (the rank must be known).
  *
- * One node: $e->op is Op::ShapeOf. The function Skein\shape_of() is a shortcut that returns one.
+ * One node: $e->op is Op::ShapeOf. The function Skein\shape_of() is a shortcut that returns one. new Operation('shape_of', ...) builds the
+ * same node, but as an object of class Operation, not ShapeOf (PHP's new cannot give another class): instanceof ShapeOf holds for new
+ * ShapeOf(...), Skein\shape_of() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: computed in double precision, rounded once
  * Gradient: none (not differentiable)
@@ -566,7 +647,9 @@ final class ShapeOf extends Operation
  * Joins tensors along an existing axis. The dtype is the promotion of all operands; the other dimensions must agree. At least one tensor (no
  * scalars).
  *
- * One node: $e->op is Op::Concat. The function Skein\concat() is a shortcut that returns one.
+ * One node: $e->op is Op::Concat. The function Skein\concat() is a shortcut that returns one. new Operation('concat', ...) builds the same
+ * node, but as an object of class Operation, not Concat (PHP's new cannot give another class): instanceof Concat holds for new Concat(...),
+ * Skein\concat() and the nodes Skein makes.
  * Numerics: exact
  * Gradient: the slices of the gradient
  */
@@ -578,7 +661,9 @@ final class Concat extends Operation
 /**
  * Cos, tanh, erf and sigmoid (1 / (1 + exp(-x))) are defined for real floating point types only.
  *
- * One node: $e->op is Op::Cos. The function Skein\cos() is a shortcut that returns one.
+ * One node: $e->op is Op::Cos. The function Skein\cos() is a shortcut that returns one. new Operation('cos', ...) builds the same node, but as
+ * an object of class Operation, not Cos (PHP's new cannot give another class): instanceof Cos holds for new Cos(...), Skein\cos() and the
+ * nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: computed in double precision, rounded once
  * Gradient: the derivative (float)
@@ -591,7 +676,9 @@ final class Cos extends Operation
 /**
  * The operation tanh.
  *
- * One node: $e->op is Op::Tanh. The function Skein\tanh() is a shortcut that returns one.
+ * One node: $e->op is Op::Tanh. The function Skein\tanh() is a shortcut that returns one. new Operation('tanh', ...) builds the same node, but
+ * as an object of class Operation, not Tanh (PHP's new cannot give another class): instanceof Tanh holds for new Tanh(...), Skein\tanh() and
+ * the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: computed in double precision, rounded once
  * Gradient: the derivative (float)
@@ -604,7 +691,9 @@ final class Tanh extends Operation
 /**
  * The operation erf.
  *
- * One node: $e->op is Op::Erf. The function Skein\erf() is a shortcut that returns one.
+ * One node: $e->op is Op::Erf. The function Skein\erf() is a shortcut that returns one. new Operation('erf', ...) builds the same node, but as
+ * an object of class Operation, not Erf (PHP's new cannot give another class): instanceof Erf holds for new Erf(...), Skein\erf() and the
+ * nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: computed in double precision, rounded once
  * Gradient: the derivative (float)
@@ -617,7 +706,9 @@ final class Erf extends Operation
 /**
  * The operation sigmoid.
  *
- * One node: $e->op is Op::Sigmoid. The function Skein\sigmoid() is a shortcut that returns one.
+ * One node: $e->op is Op::Sigmoid. The function Skein\sigmoid() is a shortcut that returns one. new Operation('sigmoid', ...) builds the same
+ * node, but as an object of class Operation, not Sigmoid (PHP's new cannot give another class): instanceof Sigmoid holds for new Sigmoid(...),
+ * Skein\sigmoid() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: computed in double precision, rounded once
  * Gradient: the derivative (float)
@@ -631,7 +722,9 @@ final class Sigmoid extends Operation
  * X * rsqrt(mean(x^2, last axis) + eps) * w (offset: 1 + w), the statistics in Float32 (Float64 for Float64), the result in the dtype of x;
  * cast_before_scale: rounded to that dtype before the weight (Llama).
  *
- * One node: $e->op is Op::RmsNorm. The function Skein\rms_norm() is a shortcut that returns one.
+ * One node: $e->op is Op::RmsNorm. The function Skein\rms_norm() is a shortcut that returns one. new Operation('rms_norm', ...) builds the
+ * same node, but as an object of class Operation, not RmsNorm (PHP's new cannot give another class): instanceof RmsNorm holds for new
+ * RmsNorm(...), Skein\rms_norm() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: relative 1e-5 of the Float32 statistics, then the rounding to the dtype of x
  * Gradient: rms_norm_grad with a weight (a backward kernel, or the gradient of the decomposition); without: the gradient of its decomposition
@@ -645,7 +738,9 @@ final class RmsNorm extends Operation
 /**
  * (x - mean) * rsqrt(var + eps) * weight + bias over the last axis, statistics in Float32 (Float64 for Float64).
  *
- * One node: $e->op is Op::LayerNorm. The function Skein\layer_norm() is a shortcut that returns one.
+ * One node: $e->op is Op::LayerNorm. The function Skein\layer_norm() is a shortcut that returns one. new Operation('layer_norm', ...) builds
+ * the same node, but as an object of class Operation, not LayerNorm (PHP's new cannot give another class): instanceof LayerNorm holds for new
+ * LayerNorm(...), Skein\layer_norm() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: relative 1e-5 of the Float32 statistics
  * Gradient: the gradient of its decomposition
@@ -658,7 +753,9 @@ final class LayerNorm extends Operation
 /**
  * Exp(x - max) / sum(exp(x - max)) along an axis, in Float32 (Float64 for Float64).
  *
- * One node: $e->op is Op::Softmax. The function Skein\softmax() is a shortcut that returns one.
+ * One node: $e->op is Op::Softmax. The function Skein\softmax() is a shortcut that returns one. new Operation('softmax', ...) builds the same
+ * node, but as an object of class Operation, not Softmax (PHP's new cannot give another class): instanceof Softmax holds for new Softmax(...),
+ * Skein\softmax() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: summation order is free
  * Gradient: its _grad operation (a backward kernel, or the gradient of the decomposition)
@@ -671,7 +768,9 @@ final class Softmax extends Operation
 /**
  * X * sigmoid(x).
  *
- * One node: $e->op is Op::Silu. The function Skein\silu() is a shortcut that returns one.
+ * One node: $e->op is Op::Silu. The function Skein\silu() is a shortcut that returns one. new Operation('silu', ...) builds the same node, but
+ * as an object of class Operation, not Silu (PHP's new cannot give another class): instanceof Silu holds for new Silu(...), Skein\silu() and
+ * the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: as its decomposition, in the dtype of x
  * Gradient: its _grad operation (a backward kernel, or the gradient of the decomposition)
@@ -684,7 +783,9 @@ final class Silu extends Operation
 /**
  * 0.5 x (1 + erf(x / sqrt 2)); approximate: the tanh form.
  *
- * One node: $e->op is Op::Gelu. The function Skein\gelu() is a shortcut that returns one.
+ * One node: $e->op is Op::Gelu. The function Skein\gelu() is a shortcut that returns one. new Operation('gelu', ...) builds the same node, but
+ * as an object of class Operation, not Gelu (PHP's new cannot give another class): instanceof Gelu holds for new Gelu(...), Skein\gelu() and
+ * the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: as its decomposition
  * Gradient: the gradient of its decomposition
@@ -697,7 +798,9 @@ final class Gelu extends Operation
 /**
  * Log(1 + exp(x)), as max(x, 0) + log(1 + exp(-|x|)).
  *
- * One node: $e->op is Op::Softplus. The function Skein\softplus() is a shortcut that returns one.
+ * One node: $e->op is Op::Softplus. The function Skein\softplus() is a shortcut that returns one. new Operation('softplus', ...) builds the
+ * same node, but as an object of class Operation, not Softplus (PHP's new cannot give another class): instanceof Softplus holds for new
+ * Softplus(...), Skein\softplus() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: as its decomposition
  * Gradient: the gradient of its decomposition
@@ -713,7 +816,9 @@ final class Softplus extends Operation
  * [rotary_dim / 2]: Llama 3's rope_freqs, LongRoPE's short or long factors), the angles position * inv (Float32), cos and sin times
  * attn_factor (LongRoPE's magnitude scale); then rope_tables.
  *
- * One node: $e->op is Op::Rope. The function Skein\rope() is a shortcut that returns one.
+ * One node: $e->op is Op::Rope. The function Skein\rope() is a shortcut that returns one. new Operation('rope', ...) builds the same node, but
+ * as an object of class Operation, not Rope (PHP's new cannot give another class): instanceof Rope holds for new Rope(...), Skein\rope() and
+ * the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x, positions).
  * Numerics: float: as its decomposition, but a kernel may compute the angles itself (powers of theta in its own order, sin and cos in
  * Float32): each result within 1e-6 (1 + |position|) attn_factor max|x| of the decomposition (ggml's ROPE: up to 2.5e-7 (1 + position),
@@ -732,7 +837,9 @@ final class Rope extends Operation
  * cos + rotate(x) sin, rotate = [-x2, x1] of the halves, or of the pairs when interleaved (custom position schemes; rope() makes the usual
  * tables).
  *
- * One node: $e->op is Op::RopeTables. The function Skein\rope_tables() is a shortcut that returns one.
+ * One node: $e->op is Op::RopeTables. The function Skein\rope_tables() is a shortcut that returns one. new Operation('rope_tables', ...)
+ * builds the same node, but as an object of class Operation, not RopeTables (PHP's new cannot give another class): instanceof RopeTables holds
+ * for new RopeTables(...), Skein\rope_tables() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x, cos, sin).
  * Numerics: float: as its decomposition
  * Gradient: the gradient of its decomposition
@@ -746,7 +853,9 @@ final class RopeTables extends Operation
  * Softmax(q k^T * scale, masked) v for q [B, Hq, Tq, D], k [B, Hk, S, D], v [B, Hk, S, Dv] (Hq a multiple of Hk: grouped heads); masked Bool
  * [Tq, S] or [B, 1, Tq, S], true where masked (not looked at: PyTorch's boolean attn_mask); scores in Float32 (Float64 for Float64).
  *
- * One node: $e->op is Op::Attention. The function Skein\attention() is a shortcut that returns one.
+ * One node: $e->op is Op::Attention. The function Skein\attention() is a shortcut that returns one. new Operation('attention', ...) builds the
+ * same node, but as an object of class Operation, not Attention (PHP's new cannot give another class): instanceof Attention holds for new
+ * Attention(...), Skein\attention() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, q, k, v).
  * Numerics: float: relative 1e-3 (summation order and the online softmax of a kernel are free)
  * Gradient: attention_grad (a backward kernel, or the gradient of the decomposition: its definition); the mask: none
@@ -762,7 +871,9 @@ final class Attention extends Operation
  * X [.., K] times the transpose of a block-quantised weight: B UInt4 [N, K], scales [N, K/block], zero points UInt4 [N, K/block] (absent: 8);
  * value = (nibble - zero) * scale.
  *
- * One node: $e->op is Op::MatmulNbits. The function Skein\matmul_nbits() is a shortcut that returns one.
+ * One node: $e->op is Op::MatmulNbits. The function Skein\matmul_nbits() is a shortcut that returns one. new Operation('matmul_nbits', ...)
+ * builds the same node, but as an object of class Operation, not MatMulNbits (PHP's new cannot give another class): instanceof MatMulNbits
+ * holds for new MatMulNbits(...), Skein\matmul_nbits() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x, b, scales, zeros).
  * Numerics: float: summation order is free
  * Gradient: x: through its decomposition; the 4-bit weight: none (frozen)
@@ -777,7 +888,9 @@ final class MatMulNbits extends Operation
  * (2, the shape of the targets), in Float32 (Float64 for Float64); targets equal to ignore_index count 0 and are left out of the mean
  * (PyTorch's).
  *
- * One node: $e->op is Op::CrossEntropy. The function Skein\cross_entropy() is a shortcut that returns one.
+ * One node: $e->op is Op::CrossEntropy. The function Skein\cross_entropy() is a shortcut that returns one. new Operation('cross_entropy', ...)
+ * builds the same node, but as an object of class Operation, not CrossEntropy (PHP's new cannot give another class): instanceof CrossEntropy
+ * holds for new CrossEntropy(...), Skein\cross_entropy() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, input, target).
  * Numerics: float: relative 1e-5
  * Gradient: logits: cross_entropy_grad (a backward kernel, or the gradient of the decomposition); the targets: none
@@ -792,7 +905,9 @@ final class CrossEntropy extends Operation
  * X itself, laid out over a device mesh (SPMD partitioning): axes, per dimension of x the mesh axis it is split along (-1: the dimension whole
  * on every device). The mesh is the backend's (pjrt: the option mesh); elsewhere nothing.
  *
- * One node: $e->op is Op::Shard. The function Skein\shard() is a shortcut that returns one.
+ * One node: $e->op is Op::Shard. The function Skein\shard() is a shortcut that returns one. new Operation('shard', ...) builds the same node,
+ * but as an object of class Operation, not Shard (PHP's new cannot give another class): instanceof Shard holds for new Shard(...),
+ * Skein\shard() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: exact
  * Gradient: the gradient of its decomposition
@@ -807,7 +922,9 @@ final class Shard extends Operation
  * Random bits: Philox4x32-10 (Random123) of a seed and a counter offset, UInt32 [shape]; element 4j+i is word i of block offset+j (counter (j
  * lo, j hi, 0, 0), key (seed lo, seed hi)); the same bits on every backend.
  *
- * One node: $e->op is Op::Philox. The function Skein\philox() is a shortcut that returns one.
+ * One node: $e->op is Op::Philox. The function Skein\philox() is a shortcut that returns one. new Operation('philox', ...) builds the same
+ * node, but as an object of class Operation, not Philox (PHP's new cannot give another class): instanceof Philox holds for new Philox(...),
+ * Skein\philox() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, seed, offset).
  * Numerics: exact
  * Gradient: the gradient of its decomposition
@@ -822,7 +939,9 @@ final class Philox extends Operation
  * Pool [S, ...] with row idx[b] replaced by rows[b] [B, ...] for every b (the other rows as they are): the state of B sequences written into
  * their slots of a pool; the indices distinct and in 0 .. S-1 (a repeated index: one of its rows, which one is not specified).
  *
- * One node: $e->op is Op::SetRows. The function Skein\set_rows() is a shortcut that returns one.
+ * One node: $e->op is Op::SetRows. The function Skein\set_rows() is a shortcut that returns one. new Operation('set_rows', ...) builds the
+ * same node, but as an object of class Operation, not SetRows (PHP's new cannot give another class): instanceof SetRows holds for new
+ * SetRows(...), Skein\set_rows() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, pool, indices, rows).
  * Numerics: exact
  * Gradient: the gradient of its decomposition
@@ -836,7 +955,9 @@ final class SetRows extends Operation
  * X limited to [min, max]: min where x < min, max where x > max, else x (NaN stays NaN; an integer x: the limits rounded inwards); without a
  * limit, no limit on that side.
  *
- * One node: $e->op is Op::Clamp. The function Skein\clamp() is a shortcut that returns one.
+ * One node: $e->op is Op::Clamp. The function Skein\clamp() is a shortcut that returns one. new Operation('clamp', ...) builds the same node,
+ * but as an object of class Operation, not Clamp (PHP's new cannot give another class): instanceof Clamp holds for new Clamp(...),
+ * Skein\clamp() and the nodes Skein makes.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: exact
  * Gradient: the gradient of its decomposition

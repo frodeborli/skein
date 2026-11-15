@@ -3,7 +3,7 @@
  * examples/train_cnn.php with nothing hidden: the same network written with Parameters and functions, what the layers do underneath. A Parameter
  * is numbers training may change (docs/design/expressions.md); the network is one Expression of them and of the holes 'images' and 'training'.
  * Batch norm's running statistics are Parameters that are not trained: their update is their next value, which the Trainer writes after each
- * step. Batch norm and dropout read the Input 'training': the Trainer's steps fill it with true, compute() afterwards with false. With the same
+ * step. Batch norm and dropout read the Input 'training': the Trainer's steps fill it with true, else it is false (its default). With the same
  * seed it prints what train_cnn.php prints.
  *
  *   php -d extension=buffers.so -d extension=skein.so examples/train_cnn_explained.php
@@ -46,7 +46,7 @@ $p['bn1.running_var'] = new Parameter($var, 'bn1.running_var', trainable: false)
 
 // the network: one Expression of the holes 'images' and 'training' and the Parameters
 $images = new Input('images', DType::Float32, [64, 1, 8, 8]);
-$training = new Input('training', DType::Bool, []);
+$training = new Input('training', DType::Bool, [], default: false);   // (false unless given: the Trainer's steps give true)
 $h = conv2d($images, $p['conv1.weight'], $p['conv1.bias'], padding: 1);                                        // [N, 8, 8, 8]
 [$h, $p['bn1.running_mean']->update, $p['bn1.running_var']->update] =
     batch_norm($h, $p['bn1.running_mean'], $p['bn1.running_var'], $p['bn1.weight'], $p['bn1.bias'], $training);   // (training: the batch's statistics)
@@ -63,7 +63,7 @@ for ($step = 1; $step <= 60; $step++) {
 }
 
 // not training: batch norm with its running statistics, no dropout
-$out = $scores->compute(['images' => $batch['images'], 'training' => false])->toArray();
+$out = $scores->compute(['images' => $batch['images']])->toArray();
 $right = 0;
 foreach ($labels as $i => $label) $right += (int)(($out[$i][1] > $out[$i][0]) === ($label === 1));
 printf("accuracy: %d of 64\n", $right);

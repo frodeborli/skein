@@ -107,6 +107,15 @@ bool ps_bindings_with_parameters(sk_graph *g, HashTable *bindings, bool values, 
 
 	*out = NULL;
 	sk_graph_inputs(g, &ins, &n);
+	if (values) for (size_t i = 0; i < n; i++) {   /* an Input with a default value, not given one: its default */
+		zend_object *o = sk_expr_binding_data(ins[i].expr);
+		if (!ps_defaulted_input(o) || (bindings && zend_symtable_str_exists(bindings, ins[i].name, strlen(ins[i].name)))) continue;
+		if (!r) r = bindings ? zend_array_dup(bindings) : zend_new_array(4);
+		zval c;
+		ZVAL_COPY(&c, &ps_expr_from(o)->dflt);
+		zend_symtable_str_update(r, ins[i].name, strlen(ins[i].name), &c);
+	}
+	if (r) bindings = r;
 	if (values && bindings) for (size_t i = 0; i < n; i++) {   /* a hole given a bool, an int or a float: a 0-d Tensor of its declared dtype (else Bool, Int64, Float32) */
 		zval *v = zend_symtable_str_find(bindings, ins[i].name, strlen(ins[i].name));
 		if (!v || ps_is_parameter(sk_expr_binding_data(ins[i].expr))) continue;
@@ -131,6 +140,13 @@ bool ps_bindings_with_parameters(sk_graph *g, HashTable *bindings, bool values, 
 		zend_object *o = sk_expr_binding_data(ins[i].expr);
 		zval c, *by;
 
+		if (ps_source_input(ins[i].name)) {   /* a data source: its Closure called now, at every compute */
+			if (!values || (bindings && zend_symtable_str_exists(bindings, ins[i].name, strlen(ins[i].name)))) continue;
+			if (!ps_source_value(ins[i].name, &c)) goto fail;
+			if (!r) r = bindings ? zend_array_dup(bindings) : zend_new_array(4);
+			zend_symtable_str_update(r, ins[i].name, strlen(ins[i].name), &c);
+			continue;
+		}
 		if (values && !ps_is_parameter(o) && ps_unnamed_input(ins[i].name) && !(bindings && zend_symtable_str_exists(bindings, ins[i].name, strlen(ins[i].name)))) {
 			zend_value_error("An unnamed Input is still open at compute: give the Input a name (new Input('x')) and fill it by that name, or fill it before: in a chain, or with withInputs() by the Input itself");
 			goto fail;
@@ -556,6 +572,7 @@ static void graph_fill_inputs(ps_graph *g)
 	for (size_t i = 0; i < n; i++) {
 		zval z;
 
+		if (ps_source_input(ins[i].name)) continue;   /* (a data source fills itself) */
 		ZVAL_OBJ(&z, ps_expr_object(ins[i].expr));
 		if (ps_is_parameter(Z_OBJ(z))) zend_hash_next_index_insert(&g->params, &z);
 		else zend_symtable_str_update(&g->ins, ins[i].name, strlen(ins[i].name), &z);

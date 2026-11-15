@@ -204,6 +204,19 @@ function project_tokens(Skein\models\Generator $g, array $prompt, int $n): array
 
 /** the largest total a model's graphs hold on a target in a project */
 /** the directory of the real models some tests use (smollm2-135m, qwen2.5-0.5b, qwen3-0.6b as Hugging Face folders): $SKEIN_MODELS, else ~/models */
+/** a test of real language models at the priority 'fastest' (the tests' default is 'accurate'): those that are about a project's budgets, eviction
+ * and arrangement, which were fitted to the models' memory at products of 'medium'. At 'accurate' a Float32 model's products on ggml-cuda are
+ * 'highest', emulated since round 59 (3xTF32: before, TF32), and a 0.6B model's tied head alone splits into 1.8 GB of temporaries: a model no
+ * longer fits these budgets. The test runs with that default and gives it back */
+function project_fastest(Closure $f): Closure
+{
+    return function () use ($f) {
+        $prev = Skein\Context::default();
+        Skein\Context::setDefault($prev->withPriority('fastest'));
+        try { $f(); } finally { Skein\Context::setDefault($prev); }
+    };
+}
+
 function project_models(): string
 {
     return rtrim(getenv('SKEIN_MODELS') ?: getenv('HOME') . '/models', '/');
@@ -270,7 +283,7 @@ t('project: eviction on every ggml device: two models that do not fit a budget t
     }
 });
 
-t('project: eviction order: an idle background model\'s weights go before an idle normal one\'s, even when it ran more recently (real models)', function () {
+t('project: eviction order: an idle background model\'s weights go before an idle normal one\'s, even when it ran more recently (real models)', project_fastest(function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
     $H = project_models();
     $dirs = ['smollm2' => "$H/smollm2-135m", 'qwen2.5' => "$H/qwen2.5-0.5b", 'qwen3' => "$H/qwen3-0.6b"];
@@ -294,9 +307,9 @@ t('project: eviction order: an idle background model\'s weights go before an idl
     $res = [];
     foreach ($p->memory()['graphs'] as $e) foreach ($e['memory'] as $t => $m) if ($t === "ggml:$gpu[0]" && $m['weights'] > 0) $res[$e['name']] = $m['resident'];   // (a Generator's reset graph has no weights)
     check($res['qwen2.5'] && $res['qwen3'] && !$res['smollm2'], json_encode($res));
-});
+}));
 
-t('project: two real models over a budget on one GPU take turns: each run moves the other off, tokens identical to running alone; explain() says what moved, when, why and what bringing it back costs', function () {
+t('project: two real models over a budget on one GPU take turns: each run moves the other off, tokens identical to running alone; explain() says what moved, when, why and what bringing it back costs', project_fastest(function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
     $dirs = ['qwen3' => project_models() . '/qwen3-0.6b', 'qwen2.5' => project_models() . '/qwen2.5-0.5b'];
     if (!$gpu || !is_dir($dirs['qwen3']) || !is_dir($dirs['qwen2.5'])) { echo "     (skipped: it needs ggml-cuda and ~/models/qwen3-0.6b, ~/models/qwen2.5-0.5b)\n"; return; }
@@ -318,7 +331,7 @@ t('project: two real models over a budget on one GPU take turns: each run moves 
     check(preg_match_all("/moved '(qwen3|qwen2\.5)' \((interactive|background), idle\) off $gpu[0]: .* of weights, dropped \(read again from its file\), in .*, to make room for '(qwen3|qwen2\.5)'/", $x) >= 5, "five moves expected:\n$x");
     check(str_contains($x, 'Bringing it back: about') && str_contains($x, "brought 'qwen3' back to $gpu[0]") && str_contains($x, 'from host memory or their files:'), "restore costs missing:\n$x");
     check($p->memory()['refused'] === 0, 'a run was refused');
-});
+}));
 
 t('project: priorities: while an interactive model generates, its runs go before a background job\'s (with a hold window: no background run between two of its runs); the background job goes on after (fibers; the order of turns, not the clock)', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
@@ -544,7 +557,7 @@ t('project: arranging weighs the costs per round: a model that runs once per rou
     check(preg_match("/'encoder' \\(normal, 1 run per round \\(given\\)\\): [^\\n]*On ggml-cpu:0: about [^\\n]* more per round[^\\n]*Swapping: about [^\\n]*Chose swapping/", $x) === 1, "the encoder was not swapped, with the numbers:\n$x");
     check(str_contains($x, "moved 'chat'") && str_contains($x, "brought 'chat' back"), "the models were not swapped:\n$x");
 });
-t('project: models made for one device are arranged when the user allows it (load(..., devices: \'any\'), or new Project(movable: true)); without it they keep their device and explain() gives the hint (real models, step 8)', function () {
+t('project: models made for one device are arranged when the user allows it (load(..., devices: \'any\'), or new Project(movable: true)); without it they keep their device and explain() gives the hint (real models, step 8)', project_fastest(function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
     $dirs = ['chat' => project_models() . '/qwen3-0.6b', 'batch' => project_models() . '/qwen2.5-0.5b'];
     if (!$gpu || !in_array('ggml-cpu:0', project_ggml_devices(), true) || !is_dir($dirs['chat']) || !is_dir($dirs['batch'])) { echo "     (skipped: it needs ggml-cuda, ggml-cpu, ~/models/qwen3-0.6b and ~/models/qwen2.5-0.5b)\n"; return; }
@@ -569,7 +582,7 @@ t('project: models made for one device are arranged when the user allows it (loa
     $g = ['chat' => new Skein\models\Generator($p->load($dirs['chat'], 'chat', 'interactive'), 512, $opts), 'batch' => new Skein\models\Generator($p->load($dirs['batch'], 'batch', 'background'), 512, $opts)];
     for ($round = 0; $round < 3; $round++) foreach ($g as $x) project_tokens($x, $prompt, 6);
     check(str_contains($p->explain(), 'Each of them runs on one device; placed over several'), "no hint:\n" . $p->explain());
-});
+}));
 
 t('project: models loaded and released in a loop inside a project leave the device memory flat (step 9: the plans of a project\'s graphs go with them)', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));

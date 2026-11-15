@@ -247,7 +247,7 @@ foreach (array_keys(fam_ref()) as $fam) {
             if ($dump = getenv('FAM_LOSSES')) file_put_contents($dump, json_encode([$fam, $label, $losses]) . "\n", FILE_APPEND);   /* (to compare with another build) */
             $d = fam_diff($losses, $ref['losses']);
             check($d < 1e-3, sprintf('%s on %s: losses %s, torch %s (%.2g)', $fam, $label, json_encode($losses), json_encode($ref['losses']), $d));
-            $out = array_combine(array_keys($model->outputs), $model->withBackend($backend, $options)->compute(array_intersect_key($batch + ['training' => false], $model->inputs)));   // not training
+            $out = array_combine(array_keys($model->outputs), $model->withBackend($backend, $options)->compute(array_intersect_key($batch, $model->inputs)));   // not training (the default)
             foreach ($ref['outputs'] as $k => $want) {
                 $d = fam_diff(fam_host($out[$k]), $want['data']);
                 check($d < 1e-3, sprintf('%s on %s: output %s differs from torch by %.2g', $fam, $label, $k, $d));

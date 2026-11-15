@@ -43,12 +43,12 @@ function model_parameters(Expression|\Skein\Graph|array $of): array
 
 /**
  * Training or not, for the layers that differ (Dropout, BatchNorm2d, TransformerBlock's dropout): one Input named 'training' (Bool, 0-d) that they
- * all share, so a model has one such hole. A Trainer's steps fill it with true; compute() is given it (['training' => false]). (Round 58: it was a
- * Parameter of the process, Skein\nn\training(); now an ordinary Input.)
+ * all share, so a model has one such hole. It is false unless given (its default): a Trainer's steps fill it with true, and compute(['training' =>
+ * true]) does too. (Round 58: it was a Parameter of the process, Skein\nn\training(); now an ordinary Input; round 59: false by default.)
  */
 function training(): Input
 {
-    static $t = new Input('training', DType::Bool, []);
+    static $t = new Input('training', DType::Bool, [], default: false);
     return $t;
 }
 

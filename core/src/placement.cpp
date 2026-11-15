@@ -423,6 +423,7 @@ sk_status make_target(PPlan *pl, const std::string &spec, std::unique_ptr<pl_tar
 		for (const std::string &o : pl->stage_opts[be->name]) if (o == "cuda_graph=true") t->graphs = true;
 	if (found) {
 		t->mem_total = found->memory_bytes;
+		t->emulated_f32 = (found->flags & SK_DEVICE_EMULATED_F32_PRODUCTS) != 0;
 		snprintf(t->phys, sizeof t->phys, "%s", found->physical_id && *found->physical_id ? found->physical_id : found->name);
 	} else {
 #ifdef __APPLE__
@@ -646,7 +647,18 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 		const sk_step &s = p->steps[i];
 		bool have = false;
 		uint32_t o = 0, o2;
-		uint64_t b = 0, pk = 0, b2, pk2;
+		uint64_t b = 0, pk = 0, b2, pk2, pke = 0;
+		if (s.kind == SK_STEP_OP && s.op == SKOP_MATMUL && s.noperands == 2 && p->steps[s.operands[0]].dtype == SK_FLOAT32 && p->steps[s.operands[1]].dtype == SK_FLOAT32
+			&& sk_step_precision(p, &s) > SK_PRECISION_MEDIUM) {
+			/* a Float32 product above 'medium' on a device that emulates it (ggml's GPUs: each operand split in a high and a low part, three products,
+			 * their sum, the finite check and the plain product it falls back to; or products in parts of a few rows): while it runs, about three
+			 * times each operand and five times the result, beyond the program's values. Round 59: ggml-cuda's products at 'highest' became
+			 * emulated (they had been TF32) and the memory gate's CUDA rows at the priority 'accurate' held up to 1.44 times the estimate */
+			auto sz = [&](int32_t k) { const sk_step &x = p->steps[k]; uint64_t n = 4; for (int a = 0; a < x.ndim && a < SK_MAX_NDIM; a++) n *= (uint64_t)(dmax[(size_t)k * SK_MAX_NDIM + a] > 0 ? dmax[(size_t)k * SK_MAX_NDIM + a] : 1); return n; };
+			uint64_t extra = 3 * (sz(s.operands[0]) + sz(s.operands[1])) + 5 * sz((int32_t)i);
+			for (size_t d = 0; d < nd; d++) if (ac.devs[d]->emulated_f32) peak[(size_t)i * nd + d] = extra;
+			continue;
+		}
 		if (s.kind != SK_STEP_OP || !s.decomposable) continue;
 		BackendRec *had = nullptr;
 		for (size_t d = 0; d < nd; d++) {
@@ -664,12 +676,12 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 					}
 				}
 				decomposition_stats(g->step_expr[i], ti, &o, &b, &pk2, be, p);
-				decomposition_stats(g->step_expr[i], tm, &o2, &b2, &pk, be, p);
+				decomposition_stats(g->step_expr[i], tm, &o2, &b2, &pk, be, p, 0, &pke);
 				have = true;
 			}
 			ops[(size_t)i * nd + d] = o > 1 ? o - 1 : 0;
 			bytes[(size_t)i * nd + d] = b;
-			peak[(size_t)i * nd + d] = pk;
+			peak[(size_t)i * nd + d] = ac.devs[d]->emulated_f32 ? std::max(pk, pke) : pk;   /* (a loop's Float32 products, emulated on that device) */
 		}
 	}
 }
