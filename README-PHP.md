@@ -500,8 +500,9 @@ scores. `$g->withTaps(['layer.1.q', 'layer.1.attn_norm'])->compute(...)` then sh
 
 **Indices out of range.** On ggml, `take()` of indices given as an input in host memory (token ids, say) throws before the run when one is out
 of range, naming the index and the axis. Indices computed in the graph (or already on a device) are checked without a round trip to the host
-per step: each use is clamped into range for ggml's kernel and the count of those that were not is a flag computed in the graph, read back with
-the outputs (4 bytes per use). A count above 0 throws a `ValueError` after the run ("take(): an index computed in the graph is out of range for
+per step: each use is clamped into range for ggml's kernel and the ones that were not are flagged in the graph, read back with the outputs (a
+few bytes per use; one guard per index however many operations read it). Indices whose range the program shows (`arange()`, `topk()`'s
+indices, constants, and sums, slices and reshapes of those) need no guard when that range fits the axis. A flag above 0 throws a `ValueError` after the run ("take(): an index computed in the graph is out of range for
 an axis of 12 (3 of them); this run's results are not valid"), and the outputs are not returned. The same holds for the start of a dynamic
 `slice()` / `update_slice()`, the rows of `set_rows()` and the targets of `cross_entropy()` (`attention_kv()`'s slots and positions are
 checked before the run when they are in host memory). The
@@ -527,7 +528,8 @@ What it settled:
   overlap, sizes without integer overflow), a shard index names files inside its directory only, and a model directory needs a valid
   `config.json`. A file rewritten in place is read again (the cache key includes the inode and a hash of its first and last 64 KiB).
 - **NaN** propagates through `max()` and `maximum()`; `argmax()` / `argmin()` give the first NaN (NumPy's, torch's); `topk()` and
-  `sort()` order NaN above +inf. `pow()`, `floor_divide()` and `remainder()` follow C and NumPy at infinities and NaN (`x // inf` is 0 or -1,
+  `sort()` order NaN above +inf, except `topk()` on ggml, whose sort cannot place NaN: an error after the run there (ordering it as the
+  reference does cost a 27B's decode 5 to 10%). `pow()`, `floor_divide()` and `remainder()` follow C and NumPy at infinities and NaN (`x // inf` is 0 or -1,
   `x % inf` x or inf, `1 ** nan` 1).
 - **Integers narrower than Int32** wrap in their dtype on every backend (`-UInt8(8)` is 248). ggml holds Int64 as Int32: an Int64 input
   beyond Int32 is refused, and integers computed beyond 2^24 are as exact as Float32.

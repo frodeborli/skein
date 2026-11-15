@@ -34,6 +34,14 @@ check('take() at computed indices out of range', [Skein\take($X, Skein\add($i2, 
 check('take() at computed indices below the axis', [Skein\take($X, Skein\sub($i2, 9), 1)], ['x' => $x23, 'i' => L([0, 1], [2])], $late);
 check('take() at computed indices in range', [Skein\take($X, Skein\add($i2, 1), 1)], ['x' => $x23, 'i' => L([0, 1], [2])]);
 check('take() of an axis of 1 at a computed index 3', [Skein\take(new Input('y', DType::Float32, [1, 3]), Skein\add(new Input('j', DType::Int64, [1]), 3), 0)], ['y' => F([1, 2, 3], [1, 3]), 'j' => L([0], [1])], $late);
+/* round 57: indices of a known range (arange, topk's, constants and sums of them) are not guarded, unless out of range; one guard per index
+ * however many read it; more than 64 indices are counted in the graph, fewer read back as they are */
+check('take() at arange() + 1, out of range', [Skein\take($X, Skein\add(Skein\arange(0, 3, 1, DType::Int64), 1), 1)], ['x' => $x23], $late);
+check('take() at arange() + 0, in range', [Skein\take($X, Skein\add(Skein\arange(0, 3, 1, DType::Int64), 0), 1)], ['x' => $x23]);
+check('take() at topk() indices', [Skein\take(Skein\reshape($X, [6]), Skein\topk(Skein\reshape($X, [6]), 2)[1], 0)], ['x' => $x23]);
+$w = new Input('w', DType::Int64, [100]); $w100 = L(array_map(fn($k) => $k % 3 + ($k % 7 === 0 ? 3 : 0), range(0, 99)), [100]);
+check('take() at 100 computed indices, 15 out of range', [Skein\take($X, Skein\add($w, 0), 1)], ['x' => $x23, 'w' => $w100], '/out of range for an axis of 3 \(15 of them\)/');
+check('the same computed indices read twice, one guard', [Skein\take($X, $s2 = Skein\add($i2, 2), 1), Skein\take(Skein\mul($X, 2.0), $s2, 1)], ['x' => $x23, 'i' => L([0, 1], [2])], '/out of range for an axis of 3 \(1 of them\)/');
 check('update_slice() at a computed start out of range', [Skein\update_slice($X, Skein\full([1, 3], 9.0, DType::Float32), [Skein\add(new Input('s', DType::Int64, []), 3), 0])], ['x' => $x23, 's' => L([2], [])], '/outside an axis.*results are not valid/');
 check('update_slice() at a computed start in range', [Skein\update_slice($X, Skein\full([1, 3], 9.0, DType::Float32), [Skein\sub(new Input('s', DType::Int64, []), 1), 0])], ['x' => $x23, 's' => L([2], [])]);
 check('cross_entropy() with computed targets out of range', [Skein\cross_entropy($X, Skein\add($i2, 5))], ['x' => $x23, 'i' => L([0, 1], [2])], '/not a class.*results are not valid/');
@@ -58,7 +66,10 @@ check('floor_divide() at infinities and NaN', [Skein\floor_divide($A, $B), Skein
 check('remainder() at infinities and NaN', [Skein\remainder($A, $B), Skein\remainder($B, $A)], ['a' => $av, 'b' => $bv]);
 $n = F([1, NAN, 3, INF, -INF, 2], [6]); $N = new Input('n', DType::Float32, [6]);
 check('max(), maximum() with NaN', [Skein\max($N), Skein\maximum($N, 2.0), Skein\maximum(2.0, $N)], ['n' => $n]);
-check('topk() with NaN and infinities', Skein\topk($N, 3), ['n' => $n]);
+/* topk() of NaN: ggml's sort cannot place it, so an exception after the run (round 57: the two selects that ordered it as the reference does cost
+ * the 27B's decode 5% at k=0, 10% at k=3); of infinities, the reference's order */
+check('topk() with NaN', Skein\topk($N, 3), ['n' => $n], '/NaN in what it orders.*results are not valid/');
+check('topk() with infinities', Skein\topk($N, 3), ['n' => F([1, -INF, 3, INF, -INF, 2], [6])]);
 check('sin(), cos() of NaN and infinities (ggml-metal gave 0)', [Skein\sin($N), Skein\cos($N)], ['n' => $n]);
 /* casts of NaN and infinities: to integers 0 (ggml gave INT_MIN), to BFloat16 NaN (ggml-vulkan rounded the GPU's NaN to -0) */
 check('cast() of NaN and infinities to Int32, Int8, BFloat16', [Skein\cast($N, DType::Int32), Skein\cast($N, DType::Int8), Skein\cast($N, DType::BFloat16), Skein\cast(Skein\sqrt(Skein\neg($N)), DType::BFloat16)], ['n' => $n]);

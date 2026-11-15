@@ -562,8 +562,10 @@ struct Plan {
 	struct SlotDep { ggml_tensor *t; size_t sv; size_t delta; };
 	std::vector<SlotDep> slot_deps;
 	std::vector<std::pair<int32_t, int64_t>> slot_checks;   /* take(pool, slots) as one get_rows: the slots step, the pool's rows (checked before each run) */
-	ggml_tensor *bad_index = nullptr;           /* per guarded index use (Tr::guard()), the count of its indices out of range this run: read back with the results */
-	std::vector<std::string> bad_index_what;   /* (per element: the operation's message) */
+	ggml_tensor *bad_index = nullptr;           /* per guarded index use (Tr::guard()), its indices minus their clamped values, or its count out of range (Tr::Bad): read back with the results */
+	struct BadAt { size_t use; bool count; };
+	std::vector<BadAt> bad_index_what;           /* (per element: the guarded use it is of, and whether it is that use's count) */
+	std::vector<std::string> bad_index_msg;      /* (per guarded use: the operation's message) */
 	std::vector<std::pair<int32_t, int64_t>> index_checks;   /* take()'s indices given as inputs: the step, the axis's length; the ones in host memory are
 	                                                          * checked before each run (ggml's get_rows reads out of range, or aborts the process) */
 	std::vector<SlotReset> slot_resets;
@@ -699,7 +701,10 @@ struct Tr {
 	int prod_prec;    /* (Dev::precision, Dev::chunk_rows: product_class()) */
 	int chunk_rows;
 
-	std::vector<std::pair<ggml_tensor *, std::string>> bad;   /* guard(): per index use, the count out of range (a [1] Float32) and what it is */
+	/* guard(): per index use, what it is and, as a 1-d Float32, either its indices minus their clamped values (a few indices: nonzero where one
+	 * is out of range) or the count of those out of range (many: one value) */
+	struct Bad { ggml_tensor *t; std::string what; bool count; };
+	std::vector<Bad> bad;
 
 	/* indices that the graph computes (or that a device holds), as Float32 f, where an operation reads or writes rows by them: valid when lo <= f <= hi.
 	 * The count of the invalid ones goes to a flag that the run reads back with its results (Plan::bad_index: a ValueError after the run, whose
@@ -708,11 +713,13 @@ struct Tr {
 	 * as well (index_checks, slot_checks), with the index in the message */
 	ggml_tensor *guard(ggml_tensor *f, double lo, double hi, const std::string &what)
 	{
-		if (!check) {
-			ggml_tensor *below = ggml_step(g, ggml_scale_bias(g, f, -1.0f, (float)lo)), *above = ggml_step(g, ggml_scale_bias(g, f, 1.0f, (float)-hi));
-			bad.push_back({ ggml_sum(g, ggml_add(g, below, above)), what });
+		ggml_tensor *c = ggml_clamp(g, ggml_scale(g, f, 1.0f), (float)lo, (float)hi);   /* (ggml_clamp() is in place: a copy, so that f stays whole) */
+		if (!check) {   /* (the few kernels of a guard matter: a decode step has dozens of them) */
+			ggml_tensor *d = ggml_reshape_1d(g, ggml_sub(g, f, c), ggml_nelements(f));
+			bool few = ggml_nelements(f) <= 64;
+			bad.push_back({ few ? d : ggml_sum(g, ggml_step(g, ggml_abs(g, d))), what, !few });
 		}
-		return ggml_clamp(g, ggml_scale(g, f, 1.0f), (float)lo, (float)hi);   /* (ggml_clamp() is in place: a copy, so that f's other readers, the count among them, see it whole) */
+		return c;
 	}
 
 	bool no(const char *fmt, ...) __attribute__((format(printf, 2, 3)))
@@ -991,7 +998,67 @@ struct Tr {
 	}
 	/* take()'s indices (step k, held as t) of an axis of dim rows, flattened, as get_rows reads them: a negative index counts from the end (the
 	 * reference's take; get_rows would read out of bounds), except where they cannot be negative (topk's, an arange from 0 up) */
+	/* the values step k can hold, when the program says (an integer interval): arange, topk's indices (of its axis), a constant, and what passes
+	 * them on (reshapes, casts to an integer, broadcasts, slices, where of two such, + and - of two such). An index from such a source needs no guard */
+	bool range_of(int32_t k, int64_t &lo, int64_t &hi, int depth = 0)
+	{
+		if (k < 0 || depth > 12) return false;
+		const sk_step &s = p->steps[k];
+		if (s.kind != SK_STEP_OP) return false;
+		int64_t a0, a1, b0, b1;
+		switch (s.op) {
+		case SKOP_ARANGE:
+			if (s.niv < 4 || s.iv[3] || s.iv[2] == 0) return false;
+			{ int64_t n = s.iv[2] > 0 ? (s.iv[1] - s.iv[0] + s.iv[2] - 1) / s.iv[2] : (s.iv[0] - s.iv[1] - s.iv[2] - 1) / -s.iv[2]; if (n <= 0) return false;
+			  int64_t last = s.iv[0] + (n - 1) * s.iv[2]; lo = std::min(s.iv[0], last); hi = std::max(s.iv[0], last); return true; }
+		case SKOP_TOPK_INDICES: {
+			const sk_step &x = p->steps[s.operands[0]];
+			int64_t ax = s.iv[1] < 0 ? s.iv[1] + x.ndim : s.iv[1];
+			if (ax < 0 || ax >= x.ndim || x.dims[ax] <= 0) return false;
+			lo = 0; hi = x.dims[ax] - 1; return true;
+		}
+		case SKOP_FULL:
+			if (is_floatish(s.dtype) || s.dtype == SK_FLOAT64 || (int)s.niv <= s.ndim) return false;
+			lo = hi = s.iv[s.ndim]; return true;
+		case SKOP_CAST: if (is_floatish(s.dtype) || s.dtype == SK_FLOAT64 || s.dtype == SK_BOOL) return false; /* fallthrough */
+		case SKOP_RESHAPE: case SKOP_CONTIGUOUS: case SKOP_BROADCAST_TO: case SKOP_SLICE: case SKOP_PERMUTE_DIMS: case SKOP_FLIP:
+			return range_of(s.operands[0], lo, hi, depth + 1);
+		case SKOP_WHERE:
+			if (!range_of(s.operands[1], a0, a1, depth + 1) || !range_of(s.operands[2], b0, b1, depth + 1)) return false;
+			lo = std::min(a0, b0); hi = std::max(a1, b1); return true;
+		case SKOP_ADD: case SKOP_SUB:
+			if (!range_of(s.operands[0], a0, a1, depth + 1) || !range_of(s.operands[1], b0, b1, depth + 1)) return false;
+			if (s.op == SKOP_ADD) { lo = a0 + b0; hi = a1 + b1; } else { lo = a0 - b1; hi = a1 - b0; }
+			return true;
+		default: return false;
+		}
+	}
+	std::set<int32_t> topk_flagged;   /* topk()'s operands whose NaN count is a flag already (its values and indices are two steps) */
+	/* what step k computes, written out down to its leaves (the program's inputs and captured tensors by their step): two steps of the same key
+	 * hold the same values (a model computes the same positions once per layer) */
+	std::string expr_key(int32_t k, int depth = 0)
+	{
+		const sk_step &s = p->steps[k];
+		if (s.kind != SK_STEP_OP || depth > 12 || s.nattrs || s.ndim < 0) return "#" + std::to_string(k);
+		char fv[48]; snprintf(fv, sizeof fv, "%a", s.fv);
+		std::string r = "(" + std::to_string(s.op) + ":" + std::to_string(s.dtype) + ":" + std::to_string(s.index) + ":" + fv;
+		for (int a = 0; a < s.ndim && a < SK_MAX_NDIM; a++) r += "," + std::to_string(s.dims[a]);
+		r += "|";
+		for (uint32_t i = 0; i < s.niv; i++) r += std::to_string(s.iv[i]) + ",";
+		for (uint32_t j = 0; j < s.noperands; j++) r += " " + expr_key(s.operands[j], depth + 1);
+		return r + ")";
+	}
+	std::map<std::pair<std::string, int64_t>, ggml_tensor *> rows_made;   /* rows_index() per index (expr_key) and axis length: one guard however many read it */
 	ggml_tensor *rows_index(int32_t k, ggml_tensor *t, int64_t dim, const char *fn = "take")
+	{
+		std::pair<std::string, int64_t> key{ expr_key(k), dim };
+		auto memo = rows_made.find(key);
+		if (memo != rows_made.end() && ggml_nelements(memo->second) == ggml_nelements(t)) return memo->second;
+		ggml_tensor *r = rows_index_(k, t, dim, fn);
+		rows_made[key] = r;
+		return r;
+	}
+	ggml_tensor *rows_index_(int32_t k, ggml_tensor *t, int64_t dim, const char *fn)
 	{
 		t = cont(ggml_reshape_1d(g, cont(t), ggml_nelements(t)));
 		const sk_step &x = p->steps[k];
@@ -1007,7 +1074,10 @@ struct Tr {
 			host = ok;
 		}   /* (inputs and captured indices: checked on the host before each run, so not guarded: a
 		                                                    * captured weight's take() stays foldable, folded_weights.phpt) */
-		if (x.kind == SK_STEP_OP && (x.op == SKOP_TOPK_INDICES || (x.op == SKOP_ARANGE && x.niv > 2 && x.iv[0] >= 0 && x.iv[2] >= 0 && !x.iv[3] && x.iv[1] <= dim))) return t;
+		int64_t lo, hi;
+		bool known = range_of(k, lo, hi);
+		if (known && lo >= 0 && hi < dim) return t->type == GGML_TYPE_I32 ? t : ggml_cast(g, t, GGML_TYPE_I32);   /* (in range by construction) */
+		if (known && lo >= -dim && hi < dim) host = true;   /* (in range, some from the end: no guard) */
 		ggml_tensor *f = host ? f32(t) : guard(f32(t), (double)-dim, (double)(dim - 1), std::string(fn) + "(): an index computed in the graph is out of range for an axis of " + std::to_string(dim));
 		return ggml_cast(g, ggml_add(g, f, ggml_scale(g, ggml_step(g, ggml_neg(g, f)), (float)dim)), GGML_TYPE_I32);
 	}
@@ -2387,12 +2457,10 @@ bool Tr::step(uint32_t i)
 		if (ax != x.ndim - 1) xf = cont(permute(*this, xf, x.ndim, perm));
 		int64_t len = xf->ne[0], rows = ggml_nelements(xf) / len;
 		ggml_tensor *key = ggml_reshape_2d(g, xf, len, rows);
-		if (is_floatish(x.dtype)) {   /* NaN the largest (after +inf), as the reference orders them: NaN as +inf, +inf as the largest finite value */
-			int64_t kn[4] = { len, rows, 1, 1 };
-			ggml_tensor *isinf_ = ggml_step(g, ggml_scale_bias(g, key, 1.0f, -FLT_MAX));   /* (x > FLT_MAX: +inf) */
-			key = select(isinf_, filled(kn, FLT_MAX), key, kn);
-			key = select(nan01(key), filled(kn, INFINITY), key, kn);
-		}
+		if (is_floatish(x.dtype) && !check && topk_flagged.insert(s.operands[0]).second)   /* NaN: the reference orders it the largest, ggml's sort cannot (its
+			* comparisons pass over it); counted in the graph and an error after the run, as an index out of range. (Round 56 put NaN in place with
+			* two selects over the row: 10% of a 27B decode step, whose sampler sorts the vocabulary, round 57) */
+			bad.push_back({ ggml_sum(g, nan01(key)), "topk(): NaN in what it orders (ggml's sort cannot place it; the reference orders it the largest)", true });
 		ggml_tensor *idx = ggml_cont(g, ggml_argsort_top_k(g, s.iv[2] ? key : ggml_neg(g, key), (int)k));   /* I32 [k, rows] */
 		r = s.op == SKOP_TOPK_INDICES ? idx : as_dt(ggml_get_rows(g, ggml_reshape_3d(g, xf, 1, len, rows), idx), dt);   /* (per row its own indices: [1, k, rows]) */
 		if (s.op == SKOP_TOPK_INDICES) dt = SK_INT32;
@@ -3392,10 +3460,11 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 		pl->outs.push_back(o);
 	}
 	if (!tr.bad.empty()) {   /* the guarded index uses' counts, one vector: the run reads it back with the results */
-		ggml_tensor *b = tr.bad[0].first;
-		for (size_t k = 1; k < tr.bad.size(); k++) b = ggml_concat(pl->gctx, b, tr.bad[k].first, 0);
+		ggml_tensor *b = tr.bad[0].t;
+		for (size_t k = 1; k < tr.bad.size(); k++) b = ggml_concat(pl->gctx, b, tr.bad[k].t, 0);
 		pl->bad_index = b;
-		for (auto &e : tr.bad) pl->bad_index_what.push_back(e.second);
+		for (size_t k = 0; k < tr.bad.size(); k++) for (int64_t q = 0; q < ggml_nelements(tr.bad[k].t); q++) pl->bad_index_what.push_back({ k, tr.bad[k].count });
+		for (auto &e : tr.bad) pl->bad_index_msg.push_back(e.what);
 		ggml_set_output(b);
 		ggml_build_forward_expand(pl->gf, b);
 	}
@@ -4023,7 +4092,13 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	if (st == SK_OK && pl->bad_index) {   /* indices out of range (clamped for the kernels): an error, the results not given */
 		std::vector<float> nb((size_t)ggml_nelements(pl->bad_index));
 		ggml_backend_tensor_get(pl->bad_index, nb.data(), 0, nb.size() * 4);
-		for (size_t k = 0; k < nb.size(); k++) if (nb[k] > 0) { st = fail(SK_E_VALUE, "%s (%.0f of them); this run's results are not valid", pl->bad_index_what[k].c_str(), (double)nb[k]); break; }
+		for (size_t k = 0; k < nb.size(); k++) if (nb[k] != 0) {
+			size_t use = pl->bad_index_what[k].use;
+			double n = 0;
+			for (size_t q = k; q < nb.size() && pl->bad_index_what[q].use == use; q++) n += pl->bad_index_what[q].count ? nb[q] : nb[q] != 0;
+			st = fail(SK_E_VALUE, "%s (%.0f of them); this run's results are not valid", pl->bad_index_msg[use].c_str(), n);
+			break;
+		}
 	}
 	auto tr2 = std::chrono::steady_clock::now();
 	/* results */
