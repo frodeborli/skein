@@ -741,6 +741,15 @@ SK_API sk_status sk_project_set_spill(sk_project *p, const char *dir);
 /* Step 8: how often the graphs of the model `name` run per round of the workflow (a hint; 0: unset, their runs are counted instead). The
  * placed graphs of a project (several devices each) are arranged together: the most-run gets the fast devices' budgets first. */
 SK_API sk_status sk_project_set_runs_per_round(sk_project *p, const char *name, double runs);
+/* Step 8: whether models pinned to one device may be placed over the project's devices (name NULL: every model; else that model). Bindings
+ * that make single-device graphs (skein-std's Generator) ask sk_project_movable() and place them over the project's devices instead. */
+SK_API sk_status sk_project_set_movable(sk_project *p, const char *name, int movable);
+SK_API int sk_project_movable(sk_project *p, const char *name);
+/* Step 9: the project's own cache directory (created if missing): the device profile is read there first, the placement's learned memory
+ * corrections are read and written there (keyed by the project's caps as well), and bindings keep their tuning there (skein-std's tune.json).
+ * "" or NULL: the context's cache. */
+SK_API sk_status sk_project_set_cache_dir(sk_project *p, const char *dir);
+SK_API const char *sk_project_cache_dir(sk_project *p);
 
 /* The memory of the graph's last run per device, by kind: {"<target>": {"weights", "state", "working", "total", "source": "plan" |
  * "estimate", "plan_memory" (what the backend reports for its plans there), "estimate": {...} (a placed graph: the placement's own estimate

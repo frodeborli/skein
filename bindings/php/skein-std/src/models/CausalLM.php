@@ -123,7 +123,7 @@ abstract class CausalLM
      * runs under them. $settings: an array or a Context (a bundle of settings): the keys of Graph::config() (batching, max_batch, max_batch_tokens,
      * priority, matmul_precision, deterministic, fused_kernels, stages: a pipeline stage's own limits), and 'slots' (the sequences a Generator serves
      * at once: an int, or 'auto': as many as fit next to the weights; null: one sequence, no pools) and 'numerics' ('exact', 'llama.cpp', 'mixed', 'auto';
-     * see the constructor), and 'project' (a Skein\Project: every graph of the model runs there; Project::load() sets it), 'name' (the
+     * see the constructor), and 'project' (a Skein\Project: every graph of the model runs there; Project::load() sets it), 'devices' ('any': a Generator made for one device may be placed over the project's devices, so the project can arrange it), 'name' (the
      * model's name in the project's messages; default its model type) and 'rank' ('background', 'normal', 'interactive'), which apply to the graphs made after they are set (set them before making Generators). A null value unsets a key. A change applies from the next batch of the model's Generators: calls in flight finish under
      * the old settings; a new precision compiles its plan at the next run, new numerics make the step graph again, and a new number of slots takes
      * effect when no sequence holds one (the pools are then made again). Returns the resolved settings (with no argument: only that), which config()
@@ -148,10 +148,12 @@ abstract class CausalLM
                     if ($v !== null && !is_string($v)) throw new \TypeError('name is a string or null, not ' . get_debug_type($v));
                 } elseif ($k === 'rank') {
                     if ($v !== null && !in_array($v, ['background', 'normal', 'interactive'], true)) throw new \ValueError("rank must be 'background', 'normal' or 'interactive', not " . json_encode($v));
+                } elseif ($k === 'devices') {
+                    if ($v !== null && $v !== 'any') throw new \ValueError("devices is 'any' (its Generators may be placed over the project's devices) or null, not " . json_encode($v));
                 } elseif (in_array($k, self::GRAPH_KEYS, true)) {
                     $graph[$k] = $v;
                 } else {
-                    throw new \ValueError("config(): no setting '$k' (" . implode(', ', self::GRAPH_KEYS) . ', slots, numerics, project, name, rank)');
+                    throw new \ValueError("config(): no setting '$k' (" . implode(', ', self::GRAPH_KEYS) . ', slots, numerics, project, name, rank, devices)');
                 }
             }
             $this->resolveGraphSettings($graph);   // (validated before anything changes)
@@ -171,7 +173,7 @@ abstract class CausalLM
             $this->settings->version++;
         }
         return $this->resolveGraphSettings($this->graphSettings()) + ['slots' => $this->settings->values['slots'] ?? null, 'numerics' => $this->numerics]
-            + array_intersect_key($this->settings->values, ['project' => 1, 'name' => 1, 'rank' => 1]);
+            + array_intersect_key($this->settings->values, ['project' => 1, 'name' => 1, 'rank' => 1, 'devices' => 1]);
     }
 
     /** the settings of config() that are a graph's, as they are set (Graph::config() takes them) */
@@ -212,7 +214,7 @@ abstract class CausalLM
 
     /**
      * Measures what is fastest for this model on each device and keeps it in a cache file shared by every model and process ($cacheFile, e.g. the
-     * default Tune::defaultFile()): per device its quantised products at batch sizes 1 to 32 with each kernel (the numerics 'llama.cpp' and 'exact'),
+     * default: tuneFile(), the project's own tune.json or Tune::defaultFile()): per device its quantised products at batch sizes 1 to 32 with each kernel (the numerics 'llama.cpp' and 'exact'),
      * then per model and device the faster kernel and B* (the batch size from which more rows a pass give less than 15% more tokens a second). Entries
      * already in the file are spot-checked (one product measured again; a device more than 15% (plus 10 us) off three times is measured anew) and the rest reused; devices and
      * models in the file that are not these are kept. The conclusions apply to this model's Generators from their next batch: the numerics of a device
@@ -224,8 +226,9 @@ abstract class CausalLM
      * target => ['kernel', 'max_batch', 'b_star', 'mmq_from' => [type => B], 'q4k_mma_rows' => 'from:to' | 'none', 'step_us' => [B => us],
      * 'choices' => [type|KxN => [B => kernel]]].
      */
-    public function autoTune(string $cacheFile, ?array $devices = null, array $batches = Tune::BATCHES): array
+    public function autoTune(?string $cacheFile = null, ?array $devices = null, array $batches = Tune::BATCHES): array
     {
+        $cacheFile ??= $this->tuneFile() ?? throw new \InvalidArgumentException('autoTune(): no cache file (SKEIN_TUNE is "none" and the model is in no project with a cache directory)');
         $devices ??= (function () {
             $gpu = array_values(array_filter(\Skein\devices(), fn($d) => !$d['host_accessible'] && $d['backend'] === 'ggml'));
             $all = $gpu ?: array_values(array_filter(\Skein\devices(), fn($d) => $d['backend'] === 'ggml' || $d['backend'] === 'reference'));
@@ -278,12 +281,20 @@ abstract class CausalLM
         return $found;
     }
 
+    /** the tuning cache of this model: its project's own (Project::cacheDir()/tune.json) when the project has one, else Tune::defaultFile() */
+    public function tuneFile(): ?string
+    {
+        $p = $this->settings->values['project'] ?? null;
+        if ($p instanceof \Skein\Project && ($d = $p->cacheDir()) !== null) return "$d/tune.json";
+        return Tune::defaultFile();
+    }
+
     /** the conclusions of a tuning for this model per target: autoTune()'s, else (once) the default cache's for the devices there are */
     public function tuned(): array
     {
         if ($this->settings->tuned === null) {
             $this->settings->tuned = [];
-            $f = Tune::defaultFile();
+            $f = $this->tuneFile();
             $data = $f && is_file($f) ? Tune::read($f) : null;
             if ($data && ($data['format'] ?? 0) <= Tune::FORMAT && isset($data['models'][$this->tuneKey()])) {
                 foreach (\Skein\devices() as $d) {

@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 2d06d1366eda90c60f270dd908c7b4161eda4f05 */
+ * Stub hash: 3676072a0be36d221eba2f9de9de9164bd1198e4 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, waiter, IS_CALLABLE, 1)
@@ -535,6 +535,14 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Project___construct, 0, 0, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, devices, IS_ARRAY, 0, "[]")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, leaseTimeout, IS_DOUBLE, 0, "30.0")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, spill, IS_STRING, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, movable, _IS_BOOL, 0, "false")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, cache, IS_STRING, 1, "null")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_movable, 0, 0, _IS_BOOL, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_cacheDir, 0, 0, IS_STRING, 1)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Project_default, 0, 0, Skein\\Project, 0)
@@ -564,6 +572,7 @@ ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Project_load, 0, 1, S
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, name, IS_STRING, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, rank, IS_STRING, 0, "\'normal\'")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, devices, IS_STRING, 1, "null")
 ZEND_END_ARG_INFO()
 
 #define arginfo_class_Skein_Project_memory arginfo_Skein_backends
@@ -747,6 +756,8 @@ ZEND_METHOD(Skein_Graph, withProject);
 ZEND_METHOD(Skein_Graph, memory);
 ZEND_METHOD(Skein_Graph, reside);
 ZEND_METHOD(Skein_Project, __construct);
+ZEND_METHOD(Skein_Project, movable);
+ZEND_METHOD(Skein_Project, cacheDir);
 ZEND_METHOD(Skein_Project, default);
 ZEND_METHOD(Skein_Project, setBudget);
 ZEND_METHOD(Skein_Project, setRunsPerRound);
@@ -901,6 +912,8 @@ static const zend_function_entry class_Skein_Graph_methods[] = {
 
 static const zend_function_entry class_Skein_Project_methods[] = {
 	ZEND_ME(Skein_Project, __construct, arginfo_class_Skein_Project___construct, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Project, movable, arginfo_class_Skein_Project_movable, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Project, cacheDir, arginfo_class_Skein_Project_cacheDir, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, default, arginfo_class_Skein_Project_default, ZEND_ACC_PUBLIC|ZEND_ACC_STATIC)
 	ZEND_ME(Skein_Project, setBudget, arginfo_class_Skein_Project_setBudget, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, setRunsPerRound, arginfo_class_Skein_Project_setRunsPerRound, ZEND_ACC_PUBLIC)

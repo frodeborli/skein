@@ -31,7 +31,10 @@ namespace sk {
 
 namespace {
 
-const char *const PLACE_KEYS[] = { "devices", "placement", "pins", "profile", "workload", "simulate", "dimensions", "stage_options", "keep_apart", "project_caps" };
+const char *const PLACE_KEYS[] = { "devices", "placement", "pins", "profile", "workload", "simulate", "dimensions", "stage_options", "keep_apart", "project_caps", "project_cache" };
+/* a project's own cache directory while a placement of it is resolved and planned (step 9): its profile and learned measurements there */
+thread_local std::string tl_cache_dir;
+struct CacheDirScope { std::string was; CacheDirScope(const std::string &d) : was(tl_cache_dir) { if (!d.empty()) tl_cache_dir = d; } ~CacheDirScope() { tl_cache_dir = was; } };
 
 bool is_place_key(const std::string &k) { for (const char *p : PLACE_KEYS) if (k == p) return true; return false; }
 
@@ -179,6 +182,7 @@ struct PPlan {
 	std::map<std::string, std::vector<std::string>> stage_opts;   /* stage_options {"<backend>": {key: value}}: options for that backend's stages */
 	skj *devices = nullptr, *pins = nullptr, *profile_opt = nullptr, *workload = nullptr, *simulate = nullptr, *dims_doc = nullptr;
 	skj *project_caps = nullptr;               /* {"<physical device>": bytes}: a project's budgets (project.cpp), caps of the targets there */
+	std::string cache_dir;                     /* a project's own cache directory ("": the context's) */
 	skj *profile_doc = nullptr;                /* the profile in use (the option, else the file); owned */
 	std::vector<sk_dim_range> dims;
 	int mode = PL_PLACE_AUTO;
@@ -302,6 +306,7 @@ std::string profile_path()
 	const char *env = getenv("SKEIN_PROFILE"), *old = getenv("BUFFERS_PROFILE"), *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
 	if (env) return *env && strcmp(env, "none") ? env : "";
 	if (old && *old) return old;
+	if (!tl_cache_dir.empty() && access((tl_cache_dir + "/profile.json").c_str(), R_OK) == 0) return tl_cache_dir + "/profile.json";   /* (a project's own) */
 	std::string mine = std::string(host_api.cache_dir()) + "/profile.json";
 	if (access(mine.c_str(), R_OK) == 0) return mine;
 	if (xdg && *xdg) return std::string(xdg) + "/buffers/profile.json";   /* written by earlier versions (bin/buffers-profile) */
@@ -468,6 +473,7 @@ sk_status sim_target(PPlan *pl, const std::string &name, const skj *d, std::uniq
 
 sk_status resolve(PPlan *pl)
 {
+	CacheDirScope cds(pl->cache_dir);
 	if (pl->resolved) return SK_OK;
 	const skj *devs = pl->devices;
 	if (!devs || (devs->kind != SKJ_ARR && devs->kind != SKJ_OBJ) || !devs->n) return pfail(SK_E_VALUE, "The option 'devices' is a list of targets, or a map of targets to memory caps");
@@ -670,6 +676,7 @@ uint64_t learned_load(const std::string &key);
 sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, pl_plan_out &out, AllowCtx &ac, pl_place_in &in, std::vector<uint64_t> &caps, int mode,
 	std::vector<int64_t> &dmax, std::vector<int64_t> &dtyp)
 {
+	CacheDirScope cds(pl->cache_dir);
 	ac.pl = pl;
 	ac.devs.clear();
 	caps.clear();
@@ -987,7 +994,8 @@ sk_status build_stages(PPlan *pl)
 /* ---- what a backend keeps for itself, learned: <cache dir>/placement-learned.json {"<program hash>|<target>": bytes} ---- */
 
 
-std::string learned_path() { return std::string(host_api.cache_dir()) + "/placement-learned.json"; }
+std::string learned_dir() { return tl_cache_dir.empty() ? std::string(host_api.cache_dir()) : tl_cache_dir; }
+std::string learned_path() { return learned_dir() + "/placement-learned.json"; }
 
 skj *learned_doc()
 {
@@ -1028,7 +1036,7 @@ void learned_store(const std::string &key, uint64_t bytes)
 	char b[64];
 	snprintf(b, sizeof b, "%" PRIu64, bytes);
 	out += (first ? "\n\"" : ",\n\"") + key + "\": " + b + "\n}\n";
-	std::string dir = host_api.cache_dir(), tmp = learned_path() + ".tmp" + std::to_string(getpid());
+	std::string dir = learned_dir(), tmp = learned_path() + ".tmp" + std::to_string(getpid());
 	mkdir(dir.c_str(), 0777);
 	FILE *f = fopen(tmp.c_str(), "wb");
 	if (!f) return;
@@ -1614,6 +1622,7 @@ sk_status p_compile(void *, const sk_program *p, const char *const *options, siz
 		if (!is_place_key(k)) { pl->rest.push_back(o); continue; }
 		skj *x = skj_parse(v.c_str());
 		if (k == "project_caps") { pl->project_caps = x; continue; }
+		if (k == "project_cache") { pl->cache_dir = x->kind == SKJ_STR ? x->str : ""; skj_free(x); continue; }
 		if (k == "devices") pl->devices = x;
 		else if (k == "pins") pl->pins = x;
 		else if (k == "stage_options") {
@@ -1684,6 +1693,41 @@ sk_status p_run_async(void *, void *plan, const DLManagedTensorVersioned *const 
 
 /* the stages of the current placement of a placed plan, for the memory accounting of projects (project.cpp): per stage its target, its compiled
  * plan (NULL: not compiled yet) and the placement's estimate of what it holds there; stages the host takes over are left out */
+/* projects (step 8): what a placement of the program would take per run with `caps` ({"<physical device>": bytes}) in place of a project's,
+ * planned only (no stage compiled): seconds by the placement's own estimate (its transfers included); per physical device its link, B/s */
+sk_status placement_estimate(const Prog &prog, const std::vector<sk_scalar> &scalars, const std::vector<std::string> &opts, const std::string &caps, double *seconds,
+	std::map<std::string, double> *links)
+{
+	std::vector<std::string> o;
+	for (const std::string &x : opts) if (x.compare(0, 13, "project_caps=") != 0) o.push_back(x);
+	if (!caps.empty()) o.push_back("project_caps=" + caps);
+	std::vector<const char *> ov;
+	for (const std::string &x : o) ov.push_back(x.c_str());
+	Prog q;   /* (a Prog, not a bare sk_program: the planner finds the steps' expressions through it, prog_of(); its steps stay prog's) */
+	q.p = prog.p;
+	q.step_expr = prog.step_expr;
+	q.p.params = prog.params.data();
+	q.p.param_paths = prog.param_paths.data();
+	q.p.param_offsets = prog.param_offsets.data();
+	q.p.nparams = (uint32_t)prog.params.size();
+	void *plan = nullptr;
+	sk_status st = p_compile(nullptr, &q.p, ov.data(), ov.size(), &plan);
+	if (st != SK_OK) return st;
+	std::unique_ptr<PPlan> pl((PPlan *)plan);
+	if ((st = resolve(pl.get())) != SK_OK) return st;
+	AllowCtx ac;
+	pl_place_in in;
+	std::vector<uint64_t> cp;
+	std::vector<int64_t> dmax, dtyp;
+	pl_plan_out out;
+	std::lock_guard<std::recursive_mutex> g(pl->mu);
+	if ((st = plan_placement(pl.get(), nullptr, scalars.empty() ? nullptr : scalars.data(), out, ac, in, cp, pl->mode == PL_PLACE_REPLICATE ? PL_PLACE_SINGLE : pl->mode, dmax, dtyp)) != SK_OK) return st;
+	*seconds = out.time_s;
+	if (links) for (auto &t : pl->targets) { pl_prof pf; pl_profile_for(t.get(), pl->profile_doc, &pf, nullptr, nullptr); (*links)[t->phys] = pf.link; }
+	pl_place_free(&out);
+	return SK_OK;
+}
+
 void placed_stages(void *plan, std::vector<PlacedStage> &out)
 {
 	PPlan *pl = (PPlan *)plan;

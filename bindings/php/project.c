@@ -88,11 +88,14 @@ PHP_METHOD(Skein_Project, __construct)
 	zend_string *k, *spill = NULL;
 	zval *v;
 	double timeout = 30;
+	bool movable = false;
+	zend_string *cache = NULL;
 
-	ZEND_PARSE_PARAMETERS_START(0, 3) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(devices) Z_PARAM_DOUBLE(timeout) Z_PARAM_STR_OR_NULL(spill) ZEND_PARSE_PARAMETERS_END();
+	ZEND_PARSE_PARAMETERS_START(0, 5) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(devices) Z_PARAM_DOUBLE(timeout) Z_PARAM_STR_OR_NULL(spill) Z_PARAM_BOOL(movable) Z_PARAM_STR_OR_NULL(cache) ZEND_PARSE_PARAMETERS_END();
 	if (p->p) { zend_throw_error(NULL, "Skein\\Project is already constructed"); RETURN_THROWS(); }
 	if (sk_project_create(&p->p) != SK_OK) { ps_throw(); RETURN_THROWS(); }
-	if (sk_project_set_lease_timeout(p->p, timeout) != SK_OK || (spill && sk_project_set_spill(p->p, ZSTR_VAL(spill)) != SK_OK)) { ps_throw(); RETURN_THROWS(); }
+	if (sk_project_set_lease_timeout(p->p, timeout) != SK_OK || (spill && sk_project_set_spill(p->p, ZSTR_VAL(spill)) != SK_OK)
+		|| sk_project_set_movable(p->p, NULL, movable) != SK_OK || (cache && sk_project_set_cache_dir(p->p, ZSTR_VAL(cache)) != SK_OK)) { ps_throw(); RETURN_THROWS(); }
 	if (!devices) return;
 	ZEND_HASH_FOREACH_STR_KEY_VAL(devices, k, v) {
 		if (!k || Z_TYPE_P(v) != IS_ARRAY) { zend_argument_value_error(1, "must map devices to ['budget' => '20G', 'fraction' => 0.9, 'reserve' => '2G', 'role' => 'compute' | 'overflow']"); RETURN_THROWS(); }
@@ -142,6 +145,24 @@ PHP_METHOD(Skein_Project, setBudget)
 	if (!set_device(p, ZSTR_VAL(device), budget, fraction_null ? 0 : fraction, reserve, role)) RETURN_THROWS();
 }
 
+PHP_METHOD(Skein_Project, movable)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	sk_project *p = this_project(ZEND_THIS);
+	if (!p) RETURN_THROWS();
+	RETURN_BOOL(sk_project_movable(p, NULL));
+}
+
+PHP_METHOD(Skein_Project, cacheDir)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	sk_project *p = this_project(ZEND_THIS);
+	if (!p) RETURN_THROWS();
+	const char *d = sk_project_cache_dir(p);
+	if (!d || !*d) RETURN_NULL();
+	RETURN_STRING(d);
+}
+
 PHP_METHOD(Skein_Project, setRunsPerRound)
 {
 	zend_string *name;
@@ -174,7 +195,9 @@ PHP_METHOD(Skein_Project, load)
 	HashTable *options = NULL;
 	zval fn, args[1], model, cfg, ret;
 
-	ZEND_PARSE_PARAMETERS_START(1, 4) Z_PARAM_STR(path) Z_PARAM_OPTIONAL Z_PARAM_STR_OR_NULL(name) Z_PARAM_STR(rank) Z_PARAM_ARRAY_HT(options) ZEND_PARSE_PARAMETERS_END();
+	zend_string *devices = NULL;
+	ZEND_PARSE_PARAMETERS_START(1, 5) Z_PARAM_STR(path) Z_PARAM_OPTIONAL Z_PARAM_STR_OR_NULL(name) Z_PARAM_STR(rank) Z_PARAM_ARRAY_HT(options) Z_PARAM_STR_OR_NULL(devices) ZEND_PARSE_PARAMETERS_END();
+	if (devices && !zend_string_equals_literal(devices, "any")) { zend_argument_value_error(5, "is 'any' (its Generators may be placed over the project's devices) or null, not '%s'", ZSTR_VAL(devices)); RETURN_THROWS(); }
 	if (!this_project(ZEND_THIS)) RETURN_THROWS();
 	if (rank && ps_rank_of(rank) < 0) RETURN_THROWS();
 	ZVAL_STRING(&fn, "Skein\\models\\load");
@@ -207,6 +230,7 @@ PHP_METHOD(Skein_Project, load)
 		add_assoc_stringl(&cfg, "name", b, n);
 	}
 	if (rank) add_assoc_str(&cfg, "rank", zend_string_copy(rank));
+	if (devices) add_assoc_str(&cfg, "devices", zend_string_copy(devices));
 	ZVAL_UNDEF(&ret);
 	zend_call_method_with_1_params(Z_OBJ(model), Z_OBJCE(model), NULL, "config", &ret, &cfg);
 	zval_ptr_dtor(&cfg);

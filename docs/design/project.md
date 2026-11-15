@@ -225,10 +225,22 @@ When the evicted graph runs again, its lease brings its weights back the same wa
 > what is left of each fast device's budget (or of 96% of its memory without one): a model that fits takes what it needs, the first that
 > does not fit gets the rest and its slower devices the remainder, the ones after it none of that device. The result is the placement cap
 > per model and device (`project_caps`), so a change compiles new plans; the arrangement is kept while the members, the budgets and the
-> order stay the same. Not built: the cost model of the example below (seconds per round from the profile, transfers between graphs); the
-> rule is "the fast devices to the most-run models, nothing moved between turns". A graph pinned to one device cannot be arranged: two
-> such models over a budget still swap every turn (rules 1-5), and `explain()` then says that placing them over several devices would
-> avoid it.
+> order stay the same.
+>
+> **Round 51: the cost model.** A model that does not fit next to the ones before it is placed one of two ways, whichever costs less per
+> round: on the slower devices (and what is left of the fast one), its runs take longer: its runs per round times the difference between a
+> run placed that way and a run with the fast device's whole budget, both by the placement's own estimate (planned, not compiled; its
+> transfers between stages included); or swapping: it gets the fast device's whole budget, and the eviction moves it and the models in its
+> way on and off: its bytes and what it pushes off, over the measured restore rate (else the device's link from the profile), times how
+> often it follows another model's run per round. A round is the hinted one (`setRunsPerRound()`: each model swaps at most once per
+> round), else the last 30 seconds, counted. Measured where possible: once a model has run eight times under an arrangement, its measured
+> seconds per run replace the estimate of that arrangement, and the other is scaled by the estimates' ratio (a ratio holds better than the
+> estimates themselves, which a default profile makes far off). A counted model that has run is moved only by its measurements, never by
+> the estimates alone. `explain()` gives the numbers per model ("On ggml-cpu:0: about 1.6 s more per 30 s (16 runs at 107 ms instead of
+> 3.9 ms). Swapping: about 4.5 s per 30 s (3 swaps of 2.61 GB …). Chose ggml-cpu:0"). Models pinned to one device are arranged too when
+> the user allows it: `Project::load(..., devices: 'any')` per model, or `new Project(movable: true)`; skein-std's Generator then places
+> them over their device, the project's other devices and the CPU. Without it they keep their device, swap when they must, and
+> `explain()` says that allowing it would avoid that.
 
 Round 41's planner splits one graph across devices: a minimum cut, store devices for tables that are only looked up, stages in program
 order. A project adds one level above it: which graphs get which devices, given how often each one runs.
@@ -542,6 +554,12 @@ What happens:
 Ordered; each step depends on the ones before it unless noted. No step changes behaviour for code that does not use a project, except
 step 3, which is the point.
 
+Status after round 51: step 8 with its cost model (section 3's note) and step 9 (item 9 of the plan). Tests: `project_arrange.phpt` (a
+simulated workflow; a fast link swaps the rarely-run model onto the card, a slow one runs it on the CPU, with the numbers); `ProjectTest`:
+two models placed over the 3090 and the CPU are arranged with the CPU chosen by measured costs, as in round 50; a model that runs once per
+round with a 512-token prompt is swapped onto the card instead ("Chose swapping"); pinned models arranged with `devices: 'any'` and
+`movable: true`; a project's own cache; models loaded and released in a loop in a project with flat device memory.
+
 Status after round 50: steps 7 and a first version of 8 are built (section 2's rule 6; section 3's note), and a model's runs in a project
 no longer block other fibers while they write their inputs. Tests in `ProjectTest`: a long interactive conversation (qwen3-0.6B, 8192
 positions) pushes an idle background job's KV cache (qwen2.5-0.5B) to host memory after its weights, and the job's next tokens are the
@@ -581,7 +599,12 @@ budget, and bit-identical results after host and drop round trips on every ggml 
 7. **Moving idle state (rule 6).** KV caches and slot pools of idle, lower-priority graphs to host RAM and back. Depends on 6.
 8. **Joint placement.** Run counts per graph; the project plan of section 3; `explain()`. Tests: a simulated three-graph workflow
    (simulate: devices you don't have, as placement has today) puts the most-run graph on the fastest device. Depends on 5; easier after 6.
-9. **Shared caches through the project.** Profile, learned measurements, tune.json, plan cache read and written through it. Independent;
+9. **Shared caches through the project.** *(Round 51: built as follows. `new Project(cache: $dir)`: the device profile is read there first,
+   the placement's learned measurements (device speeds) are read and written there, skein-std keeps the model's tuning in its
+   `tune.json` (`CausalLM::tuneFile()`; `autoTune()` writes there by default). Plans: a placed graph's plan is keyed by its project's caps
+   and cache, so two projects with other budgets keep plans of their own for one graph; the memory corrections a placement learns live in
+   its plan, so they are per project too. When a graph of an explicit project goes, the cached plans no graph uses go with it, so models
+   loaded and released in a loop leave device memory flat.)* Profile, learned measurements, tune.json, plan cache read and written through it. Independent;
    can be done any time after 2.
 10. **Project folder.** `Project::open()` / `save()`. Depends on 8 and 9.
 11. **A real multi-model pipeline as the test.** The first image model Skein gets (a small UNet and VAE, or the existing 'unet' family

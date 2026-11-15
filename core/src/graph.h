@@ -238,11 +238,14 @@ extern void (*lease_wake)(void *job);
 void project_forget(sk_graph *g);          /* (sk_graph_release) */
 sk_status project_compile_failed(sk_graph *g, sk_status st);   /* a plan that did not fit its device when compiled: in a project, the holders */
 bool project_make_room(sk_graph *g);       /* a compile ran out of device memory: an idle model's weights moved off a device (false: none) */
-std::string project_caps(const sk_graph *g);   /* a placed graph in a project with budgets: {"<physical device>": bytes} ("": none) */
+std::string project_caps(const sk_graph *g);
+std::string project_cache(const sk_graph *g);   /* an explicit project's own cache directory ("": none) */   /* a placed graph in a project with budgets: {"<physical device>": bytes} ("": none) */
 
 /* placement (placement.cpp) */
 struct PlacedStage { std::string target, device, phys; uint64_t total = 0; BackendRec *be = nullptr; void *plan = nullptr; uint64_t w = 0, s = 0, a = 0, ws = 0; };
-void placed_stages(void *plan, std::vector<PlacedStage> &out);   /* the stages of the current placement (on the host: left out) */
+void placed_stages(void *plan, std::vector<PlacedStage> &out);
+sk_status placement_estimate(const Prog &prog, const std::vector<sk_scalar> &scalars, const std::vector<std::string> &opts, const std::string &caps, double *seconds,
+	std::map<std::string, double> *links);   /* step 8: seconds per run of a placement planned with caps (nothing compiled) */   /* the stages of the current placement (on the host: left out) */
 
 /* the stages of a placed graph as graphs of their own (its pipeline, made from the placement for these inputs); none: it runs as one stage
  * (pl.why says why); false after fail() */

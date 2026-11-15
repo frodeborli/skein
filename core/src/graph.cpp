@@ -598,6 +598,8 @@ std::vector<std::string> graph_options(const sk_graph *g)
 	if (st < 0) {   /* a placed graph in a project with budgets (an explicit project: arranged with its other placed graphs): placed within them */
 		std::string caps = project_caps(g);
 		if (!caps.empty()) o.push_back("project_caps=" + caps);
+		std::string pc = project_cache(g);
+		if (!pc.empty()) o.push_back("project_cache=\"" + pc + "\"");
 	}
 	return o;
 }
@@ -752,7 +754,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 	key.append(opt_key);
 	key.push_back(0);
 	key.append(pol.key());   /* (the resolved policy: a context's settings make their own plans) */
-	for (const std::string &o : options) if (o.compare(0, 13, "project_caps=") == 0) { key.push_back(0); key.append(o); }   /* (a project's budgets: their own placement) */
+	for (const std::string &o : options) if (o.compare(0, 13, "project_caps=") == 0 || o.compare(0, 14, "project_cache=") == 0) { key.push_back(0); key.append(o); }   /* (a project's budgets and cache: their own placement and plans) */
 	pol.apply(prog->p);
 	if (be->b.flags & SK_BACKEND_CONST_PARAMS) {   /* the plan holds the values of these very tensors */
 		key.push_back(0);
@@ -1931,8 +1933,10 @@ SK_API void sk_graph_release(sk_graph *g)
 {
 	if (!g || g->rc.fetch_sub(1) != 1) return;
 	project_forget(g);
+	bool in_project = g->project != nullptr;
 	if (g->project) sk_project_release(g->project);
 	g->cache.clear();
+	if (in_project) plans_trim(g->ctx);   /* (an explicit project's graph gone: the cached plans no graph uses go, and the device memory they hold) */
 	for (sk_expr *e : g->outs) release(e);
 	for (sk_expr *e : g->ins) release(e);
 	sk_context *ctx = g->ctx;

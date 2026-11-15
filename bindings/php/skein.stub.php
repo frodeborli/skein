@@ -285,9 +285,15 @@ final class Project
     /**
      * $devices: target ("ggml:ggml-cuda:0", "cuda:0", "cpu") => ['budget' => '20G', 'fraction' => 0.9, 'reserve' => '2G', 'role' => 'compute' | 'overflow']
      * (all optional): setBudget() for each. $leaseTimeout: seconds a run waits for its turn or memory (0: refused at once). $spill: a directory for
-     * weights that have nowhere else to go.
+     * weights that have nowhere else to go. $movable: every model's Generators made for one device may be placed over the project's devices (the
+     * CPU last), so that the project can arrange them (load(..., devices: 'any') does it for one model); false keeps them where they were made for.
+     * $cache: the project's own cache directory (see cacheDir()).
      */
-    public function __construct(array $devices = [], float $leaseTimeout = 30.0, ?string $spill = null) {}
+    public function __construct(array $devices = [], float $leaseTimeout = 30.0, ?string $spill = null, bool $movable = false, ?string $cache = null) {}
+    /** whether the project may place every model's Generators over its devices (the constructor's $movable): models pinned to one device can then be arranged */
+    public function movable(): bool {}
+    /** the project's own cache directory (the constructor's $cache): the device profile, the placement's learned memory corrections and skein-std's tune.json are read and written there; null: the context's */
+    public function cacheDir(): ?string {}
     /** the default project: the one graphs that are not attached belong to */
     public static function default(): Project {}
     /**
@@ -308,9 +314,10 @@ final class Project
     public function attach(Graph $graph, ?string $name = null, string $rank = 'normal'): Graph {}
     /**
      * Skein\models\load($path, ...$options) with the model attached to this project (its config() 'project', 'name' (default: the last part of $path)
-     * and 'rank'): every graph it makes runs here.
+     * and 'rank'): every graph it makes runs here. $devices 'any': its Generators made for one device may be placed over the project's devices, so
+     * that the project can arrange the model (config() 'devices'); null keeps them on the device they are made for.
      */
-    public function load(string $path, ?string $name = null, string $rank = 'normal', array $options = []): \Skein\models\CausalLM {}
+    public function load(string $path, ?string $name = null, string $rank = 'normal', array $options = [], ?string $devices = null): \Skein\models\CausalLM {}
     /**
      * The project as it is: 'devices' (per device its budget, what is 'allowed' and what its graphs hold: 'weights', 'state', 'working', 'total'),
      * 'graphs' (per graph its name, rank, whether it is running, its runs and its memory per device as Graph::memory() gives it), 'leases', 'refused'.

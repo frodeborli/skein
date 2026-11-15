@@ -124,6 +124,18 @@ final class Generator
         }
         $this->source = $model;
         $backend = $options['backend'] ?? (isset(\Skein\backends()['ggml']) ? 'ggml' : 'reference');
+        if ($backend === 'ggml' && !isset($options['devices']) && ($p = $model->setting('project')) !== null && ($model->setting('devices') === 'any' || $p->movable())) {
+            // a model the project may move: placed over its device and the project's other devices (the CPU last), so that the project can arrange it
+            $one = 'ggml:' . ($options['device'] ?? (\Skein\backends()['ggml'][0] ?? 'ggml-cpu:0'));
+            $devs = [$one];
+            foreach ($p->memory()['devices'] as $d) if (str_starts_with($d['target'], 'ggml:') && !in_array($d['target'], $devs, true) && $d['target'] !== 'ggml:ggml-cpu:0') $devs[] = $d['target'];
+            if (in_array('ggml-cpu:0', \Skein\backends()['ggml'] ?? [], true) && $one !== 'ggml:ggml-cpu:0') $devs[] = 'ggml:ggml-cpu:0';
+            if (count($devs) > 1) {
+                unset($options['device']);
+                $options['devices'] = $devs;
+                $options['backend'] = $backend = 'auto';
+            }
+        }
         if (isset($options['devices'])) foreach (array_keys($options['devices']) as $t) $this->tuneAt[$t] = explode(':', $t, 2)[1] ?? $t;
         else $this->tuneAt[$backend . ':' . ($options['device'] ?? (\Skein\backends()[$backend][0] ?? 'cpu'))] = $options['device'] ?? '0';
         $this->model = $model;
