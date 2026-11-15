@@ -1,5 +1,5 @@
 --TEST--
-Device profile: the fingerprint names the devices and the drivers (the kernel release; NVIDIA's module version where loaded), is the same on every call (nothing volatile), and a profile measured under other drivers is reported stale once; one with this machine's fingerprint is not
+Device profile: the fingerprint names the devices and the drivers (the kernel release; NVIDIA's module version where loaded), is the same on every call (nothing volatile), and a profile measured under other drivers is reported stale once, naming what it lacks; one with this machine's fingerprint is not
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
@@ -33,4 +33,4 @@ the devices
 this machine's:
 an older driver's:
 
-Notice: %s: The device profile %s was measured on other hardware or drivers; run bin/skein-profile to refresh it (it is used as it is) in %s on line %d
+Notice: %s: The device profile %s was measured on other hardware or drivers (it has no 'drivers|%s'); run bin/skein-profile to refresh it (it is used as it is) in %s on line %d

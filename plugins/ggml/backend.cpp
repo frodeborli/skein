@@ -561,6 +561,8 @@ struct Plan {
 	struct SlotDep { ggml_tensor *t; size_t sv; size_t delta; };
 	std::vector<SlotDep> slot_deps;
 	std::vector<std::pair<int32_t, int64_t>> slot_checks;   /* take(pool, slots) as one get_rows: the slots step, the pool's rows (checked before each run) */
+	std::vector<std::pair<int32_t, int64_t>> index_checks;   /* take()'s indices given as inputs: the step, the axis's length; the ones in host memory are
+	                                                          * checked before each run (ggml's get_rows reads out of range, or aborts the process) */
 	std::vector<SlotReset> slot_resets;
 	std::vector<std::pair<int32_t, HostFill>> wdata;   /* weights made on the host: written and uploaded one at a time after allocation */
 	std::vector<std::pair<int32_t, ggml_tensor *>> wparams;        /* params uploaded as they are */
@@ -955,6 +957,7 @@ struct Tr {
 	{
 		t = cont(ggml_reshape_1d(g, cont(t), ggml_nelements(t)));
 		const sk_step &x = p->steps[k];
+		if (host_readable(p, k)) pl->index_checks.push_back({ k, dim });   /* (inputs: checked before each run) */
 		if (x.kind == SK_STEP_OP && (x.op == SKOP_TOPK_INDICES || (x.op == SKOP_ARANGE && x.niv > 2 && x.iv[0] >= 0 && x.iv[2] >= 0 && !x.iv[3]))) return t;
 		ggml_tensor *f = f32(t);
 		return ggml_cast(g, ggml_add(g, f, ggml_scale(g, ggml_step(g, ggml_neg(g, f)), (float)dim)), GGML_TYPE_I32);
@@ -3744,7 +3747,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		if (slot < 0 || slot >= rows) {
 			for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 			for (auto *m : made) if (m) m->deleter(m);
-			return fail(SK_E_VALUE, "ggml: slot %lld of row %lld is not a slot of the pool", ss.size() > (size_t)sv.b ? (long long)ss[sv.b] : -1LL, (long long)sv.b);
+			return fail(SK_E_VALUE, "take(): index %lld (row %lld) is out of range for an axis of %lld: not a slot of the pool", ss.size() > (size_t)sv.b ? (long long)ss[sv.b] : -1LL, (long long)sv.b, (long long)rows);
 		}
 		sv.view->view_offs = (size_t)slot * sv.stride;
 		sv.view->data = (char *)sv.view->view_src->data + sv.view->view_offs;
@@ -3756,14 +3759,29 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		d.t->data = (char *)d.t->view_src->data + d.t->view_offs;
 		d.t->buffer = d.t->view_src->buffer;
 	}
-	auto bad_slot = [&](int64_t slot, int64_t b) {
+	auto bad_slot = [&](int64_t slot, int64_t b, int64_t rows) {
 		for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 		for (auto *m : made) if (m) m->deleter(m);
-		return fail(SK_E_VALUE, "ggml: slot %lld of row %lld is not a slot of the pool", (long long)slot, (long long)b);
+		return fail(SK_E_VALUE, "take(): index %lld (row %lld) is out of range for an axis of %lld: not a slot of the pool", (long long)slot, (long long)b, (long long)rows);
 	};
 	for (auto &c : pl->slot_checks) {   /* take(pool, slots) as one get_rows */
 		const std::vector<int64_t> &ss = row_values(c.first);
-		for (size_t b = 0; b < ss.size(); b++) if (ss[b] < -c.second || ss[b] >= c.second) return bad_slot(ss[b], (int64_t)b);   /* (negative: from the end) */
+		for (size_t b = 0; b < ss.size(); b++) if (ss[b] < -c.second || ss[b] >= c.second) return bad_slot(ss[b], (int64_t)b, c.second);   /* (negative: from the end) */
+	}
+	for (auto &c : pl->index_checks) {   /* take()'s indices in host memory, in range (after the slot pools' checks, which say more) (a device's are not read back for it) */
+		const sk_step &s = p->steps[c.first];
+		std::vector<int32_t> parts;
+		if (s.kind == SK_STEP_OP && s.op == SKOP_CONCAT) parts.assign(s.operands, s.operands + s.noperands); else parts.push_back(c.first);
+		for (int32_t k : parts) for (InSpec &is : pl->ins) if (is.step == k) {
+			const DLTensor &d = inputs[is.index]->dl_tensor;
+			if (d.device.device_type != kDLCPU || (d.dtype.code != kDLInt && d.dtype.code != kDLUInt) || (d.dtype.bits != 32 && d.dtype.bits != 64)) continue;
+			std::vector<int64_t> x = read_i64s(inputs[is.index]);
+			for (size_t q = 0; q < x.size(); q++) if (x[q] < -c.second || x[q] >= c.second) {
+				for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
+				for (auto *m : made) if (m) m->deleter(m);
+				return fail(SK_E_VALUE, "take(): index %lld (element %zu of input %d) is out of range for an axis of %lld", (long long)x[q], q, (int)is.index, (long long)c.second);
+			}
+		}
 	}
 	for (SlotReset &rs : pl->slot_resets) {   /* the rows of sequences that start in their slot this run, filled in place */
 		const std::vector<int64_t> &ss = row_values(rs.slot_step), &xs = row_values(rs.x_step);
@@ -3773,7 +3791,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		std::vector<uint8_t> row;
 		for (size_t b = 0; b < ss.size() && b < xs.size(); b++) {
 			if ((double)xs[b] != k) continue;
-			if (ss[b] < 0 || ss[b] >= rs.S) return bad_slot(ss[b], (int64_t)b);
+			if (ss[b] < 0 || ss[b] >= rs.S) return bad_slot(ss[b], (int64_t)b, rs.S);
 			if (fv == 0.0 && !std::signbit(fv)) { ggml_backend_tensor_memset(rs.pool, 0, (size_t)ss[b] * rowb, rowb); continue; }
 			if (row.empty()) {
 				row.resize(rowb);
@@ -4706,6 +4724,13 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	host = h;
 	if (h->abi_version != SKEIN_PLUGIN_ABI_VERSION) return SK_E_UNSUPPORTED;
 	setenv("GGML_VK_DISABLE_MMVQ", "1", 0);
+	/* an abort in ggml (a GGML_ASSERT) prints its message and ends the process at once: ggml's default forks gdb to print a backtrace, which can
+	 * hang for minutes (round 53: 8 minutes, a get_rows out of range on ggml-cpu); GGML_BACKTRACE=1 keeps ggml's. Also for ggml's std::terminate
+	 * handler (GGML_NO_BACKTRACE) */
+	if (!getenv("GGML_BACKTRACE")) {
+		setenv("GGML_NO_BACKTRACE", "1", 0);
+		ggml_set_abort_callback([](const char *message) { fprintf(stderr, "ggml: %s\n", message); fflush(stderr); });
+	}
 	ggml_log_set([](ggml_log_level level, const char *text, void *) { if (level >= GGML_LOG_LEVEL_WARN) fputs(text, stderr); }, nullptr);   /* ggml's chatter off */   /* products with quantised weights in floating point: the activation is not quantised */
 	/* SKEIN_GGML_RPC=host:port[,host:port...]: the devices of those ggml-rpc servers (ggml-rpc-server) as devices "ggml-rpc:N", when ggml was
 	 * built with GGML_RPC. A remote device is taken to multiply in floating point (its activation not quantised) with Metal's limits, the

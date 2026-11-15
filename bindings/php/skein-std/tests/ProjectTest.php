@@ -210,6 +210,32 @@ function project_held(Project $p, string $name, string $target): int
     return $mem;
 }
 
+/** explain()'s claims agree with its events and with what each model holds (round 54: the SD VAE's line said it was swapped onto the card while
+ * nothing was ever moved): the count in the first line is the moves in Events; a model arranged to be swapped says what came of it, as Events
+ * have it (models moved off for it, or nothing); a model given "all of it" on a device holds memory there, unless the line says its placement
+ * put it elsewhere */
+function explain_consistent(Project $p, string $x, string $what = ''): void
+{
+    preg_match('/weights moved off a device (\d+) times?/', $x, $m);
+    $ev = substr($x, (int)strpos($x, "\nEvents\n"));
+    check(isset($m[1]) && (int)$m[1] === preg_match_all("/moved '[^']+' \\([^)]*\\) off [^\\n]* of weights/", $ev), "$what: the count of moves is not what Events list:\n$x");
+    foreach (explode("\n", $x) as $line) {
+        if (!preg_match("/^  '([^']+)' \\([a-z]+, [^:]*\\): (.*)$/", $line, $l)) continue;
+        [, $name, $why] = $l;
+        $made = preg_match_all("/to make room for '" . preg_quote($name, '/') . "'/", $ev);
+        if (str_contains($why, 'Chose swapping')) {
+            if (preg_match('/So far models were moved off (\d+) times?/', $why, $n)) check((int)$n[1] === $made, "$what: '$name' says $n[1] moves for it, Events have $made:\n$x");
+            elseif (str_contains($why, 'So far nothing was moved for it')) check($made === 0, "$what: '$name' says nothing was moved for it, Events have $made:\n$x");
+            else check(!preg_match("/^  '" . preg_quote($name, '/') . "' \\([a-z]+, [a-z]+, [1-9]/m", $x), "$what: '$name' is swapped and has run, but its line does not say what came of it:\n$x");
+        }
+        if (preg_match('/^all of it \\([^)]*\\) on ([^;\\s(]+)/', $why, $d) && !str_contains($why, 'its placement put it on')) {
+            $held = 0;
+            foreach ($p->memory()['graphs'] as $h) if ($h['name'] === $name) foreach ($h['memory'] as $t => $mm) if (str_ends_with($t, $d[1])) $held = max($held, $mm['weights'] + $mm['working'] + $mm['state']);
+            check($held > 0, "$what: '$name' was given all of it on $d[1] and holds nothing there:\n$x");
+        }
+    }
+}
+
 t('project: eviction on every ggml device: two models that do not fit a budget together both run, alternating, with the tokens they give alone; on host memory (the CPU, Apple\'s unified memory) only weights read again from their files leave memory, and explain() says so', function () {
     $devs = project_ggml_devices();
     if (!$devs) { echo "     (skipped: no ggml backend)\n"; return; }
@@ -230,6 +256,7 @@ t('project: eviction on every ggml device: two models that do not fit a budget t
             check(project_tokens($b, [5, 17, 3], 6) === $alone['qwen3_5-tiny'], "qwen3_5-tiny on $dev, round $round: other tokens");
         }
         $x = $p->explain();
+        explain_consistent($p, $x, __LINE__ . '');
         check(substr_count($x, "moved 'llama-tiny'") >= 2 && substr_count($x, "moved 'qwen3_5-tiny'") >= 2 && str_contains($x, "brought 'llama-tiny' back"), "$dev: the moves are not in explain():\n$x");
         if (str_starts_with($dev, 'ggml-cpu') || str_contains($dev, 'metal')) check(str_contains($x, 'frees nothing here') && str_contains($x, 'This device shares host memory'), "$dev: explain() does not say what host memory means:\n$x");
         check(!str_contains($x, 'from the spill directory'), "$dev: a restore names the spill directory, which the project does not have (round 49: rounding was counted as spilled):\n$x");
@@ -256,6 +283,7 @@ t('project: eviction order: an idle background model\'s weights go before an idl
     check(project_tokens($g['smollm2'], [9707, 11, 1879], 3) === $want['smollm2'], 'smollm2 tokens');
     check(project_tokens($g['qwen3'], [9707, 11, 1879], 3) === $want['qwen3'], 'qwen3 tokens');   // room for it: one of the two goes
     $x = $p->explain();
+    explain_consistent($p, $x, __LINE__ . '');
     check(str_contains($x, "moved 'smollm2' (background, idle) off") && !str_contains($x, "moved 'qwen2.5'"), "the normal model moved, or the background one did not:\n$x");
     $res = [];
     foreach ($p->memory()['graphs'] as $e) foreach ($e['memory'] as $t => $m) if ($t === "ggml:$gpu[0]" && $m['weights'] > 0) $res[$e['name']] = $m['resident'];   // (a Generator's reset graph has no weights)
@@ -279,6 +307,7 @@ t('project: two real models over a budget on one GPU take turns: each run moves 
         check(project_tokens($b, $prompt, 4) === $alone['qwen2.5'], "qwen2.5, round $round: other tokens");
     }
     $x = $p->explain();
+    explain_consistent($p, $x, __LINE__ . '');
     echo preg_replace('/^/m', '     | ', rtrim($x)), "\n";
     check(preg_match_all("/moved '(qwen3|qwen2\.5)' \((interactive|background), idle\) off $gpu[0]: .* of weights, dropped \(read again from its file\), in .*, to make room for '(qwen3|qwen2\.5)'/", $x) >= 5, "five moves expected:\n$x");
     check(str_contains($x, 'Bringing it back: about') && str_contains($x, "brought 'qwen3' back to $gpu[0]") && str_contains($x, 'from host memory or their files:'), "restore costs missing:\n$x");
@@ -433,6 +462,7 @@ t('project: a long interactive conversation pushes an idle background job\'s KV 
     $p->setBudget($gpu[0], (string)($max('chat', 'weights') + $max('chat', 'state') + $max('chat', 'working') + intdiv($max('batch', 'state'), 2)));
     project_tokens($chat, $long, 20);   // the conversation goes on
     $x = $p->explain();
+    explain_consistent($p, $x, __LINE__ . '');
     check(str_contains($x, "moved the state of 'batch' (background, idle) off $gpu[0] to host memory"), "the job's state did not move:\n$x");
     check(str_contains($x, "'batch' (background, idle") && str_contains($x, 'moved to host memory; its next run brings it back'), "explain() does not say where the job's state is:\n$x");
     $job->next();
@@ -473,6 +503,7 @@ t('project: two real models placed over the 3090 and the CPU, over the card\'s b
           'batch' => new Skein\models\Generator($p->load($dirs['batch'], 'batch', 'background'), 512, $placed)];
     for ($round = 0; $round < 3; $round++) foreach ($g as $n => $x) check(project_tokens($x, $prompt, 6) === $alone[$n], "round $round: $n gave other tokens");
     $x = $p->explain();
+    explain_consistent($p, $x, __LINE__ . '');
     echo preg_replace('/^/m', '     | ', rtrim($x)), "\n";
     check(str_contains($x, 'weights moved off a device 0 times'), "models were moved on and off:\n$x");
     check(preg_match("/'chat' \\(interactive, [^\\n]*\\): all of it \\([^)]*\\) on $gpu[0]/", $x) === 1, "the chat is not all on the card:\n$x");
@@ -502,6 +533,7 @@ t('project: arranging weighs the costs per round: a model that runs once per rou
         close($got, $want, 5e-2, "round $round: the encoder's logits");
     }
     $x = $p->explain();
+    explain_consistent($p, $x, __LINE__ . '');
     echo preg_replace('/^/m', '     | ', rtrim($x)), "\n";
     check(preg_match("/'encoder' \\(normal, 1 run per round \\(given\\)\\): [^\\n]*On ggml-cpu:0: about [^\\n]* more per round[^\\n]*Swapping: about [^\\n]*Chose swapping/", $x) === 1, "the encoder was not swapped, with the numbers:\n$x");
     check(str_contains($x, "moved 'chat'") && str_contains($x, "brought 'chat' back"), "the models were not swapped:\n$x");
@@ -522,6 +554,7 @@ t('project: models made for one device are arranged when the user allows it (loa
               'batch' => new Skein\models\Generator($p->load($dirs['batch'], 'batch', 'background', devices: $any), 512, $opts)];
         for ($round = 0; $round < 3; $round++) foreach ($g as $n => $x) check(project_tokens($x, $prompt, 6) === $alone[$n], "$how, round $round: $n gave other tokens");
         $x = $p->explain();
+        explain_consistent($p, $x, __LINE__ . '');
         check(str_contains($x, 'weights moved off a device 0 times') && preg_match("/'batch' \\(background, [^\\n]*ggml-cpu:0/", $x) === 1, "$how: not arranged:\n$x");
         unset($g, $p);
     }
@@ -624,6 +657,7 @@ t('project: a project folder (step 10): save() writes project.json (devices and 
         file_put_contents("$tmp/a/project.json", json_encode($j));
         $o2 = Project::open("$tmp/a");
         $x = $o2->explain();
+        explain_consistent($o2, $x, __LINE__ . '');
         echo "     | " . str_replace("\n", "\n     | ", trim(substr($x, strpos($x, 'Opened from'), strpos($x . "\n\n", "\n\n", strpos($x, 'Opened from')) - strpos($x, 'Opened from')))) . "\n";
         check(str_contains($x, "Opened from $tmp/a") && str_contains($x, 'saved on other devices or drivers than these') && is_file("$tmp/a/stale/tune.json") && is_file("$tmp/a/stale/placement-learned.json") && !is_file("$tmp/a/tune.json"), "stale measurements:\n$x");
         if ($gpus) check(preg_match("~ggml:ggml-elsewhere:0 \\(a GPU[^)]*\\) is not here: ggml:[^ ]+ \\(a GPU~", $x) === 1 && str_contains($x, 'is more than the device has'), "devices not mapped by kind:\n$x");
@@ -717,6 +751,7 @@ t('project: a text-to-image pipeline (step 11 groundwork; the families\' text en
     foreach ($xs as $i => $x) $close($x, $wantXs[$i], 'the latent after step ' . ($i + 1));
     $close($image, $wantImage, 'the image');
     $x = $p->explain();
+    explain_consistent($p, $x, __LINE__ . '');
     if ($unified) {   // (one memory for the GPU and the CPU: nothing to arrange; the placement chooses where each runs)
         echo "     | " . str_replace("\n", "\n     | ", trim($x)) . "\n";
         check(str_contains($x, '0 refused') && substr_count($x, "in host memory, which ") === 3, "unified memory:\n$x");
@@ -727,8 +762,9 @@ t('project: a text-to-image pipeline (step 11 groundwork; the families\' text en
     $held = [];
     foreach (['text', 'unet', 'vae'] as $n) { $held[$n] = 0; foreach ($gs[$n]->placement($ins[$n])['stages'] as $st) if ($st['target'] === "ggml:$gpu") $held[$n] += $st['weights'] + $st['state'] + $st['activations'] + $st['workspace']; }
     check($held['unet'] > 0, 'the UNet has no stage on the card without a budget: ' . json_encode($held));
-    // (the backend's own memory on the card, its workspace, is paid once, by the UNet: round 53; the others' estimates without it)
-    foreach (['text', 'vae'] as $n) foreach ($gs[$n]->placement($ins[$n])['stages'] as $st) if ($st['target'] === "ggml:$gpu") $held[$n] -= $st['workspace'];
+    // (the backend's own memory on the card, its workspace, is paid once, by the UNet: round 53; and ggml's working memory is one buffer the
+    // plans of a device share, the UNet's the largest: round 54. The others need their weights and state)
+    foreach (['text', 'vae'] as $n) foreach ($gs[$n]->placement($ins[$n])['stages'] as $st) if ($st['target'] === "ggml:$gpu") $held[$n] -= $st['workspace'] + $st['activations'];
     $budget = $held['unet'] + intdiv(max($held['text'], $held['vae']), 2);
     unset($gs, $p);
     $p = new Project([$gpu => ['budget' => (string)$budget]]);
@@ -736,6 +772,7 @@ t('project: a text-to-image pipeline (step 11 groundwork; the families\' text en
     foreach ($xs as $i => $x) $close($x, $wantXs[$i], 'budget: the latent after step ' . ($i + 1));
     $close($image, $wantImage, 'budget: the image');
     $x = $p->explain();
+    explain_consistent($p, $x, __LINE__ . '');
     echo "     | " . str_replace("\n", "\n     | ", trim($x)) . "\n";
     check(str_contains($x, '0 refused') && preg_match("/'unet' \\(normal, 6 runs per round \\(given\\)\\): all of it \\([^)]*\\) on (ggml-)?$gpu\\n/", $x) === 1 && project_held($p, 'unet', "ggml:$gpu") > 0, "budget " . json_encode($held) . " (the UNet on the card):\n$x");
     check(preg_match("/'(text|vae)' \\(background, 1 run per round \\(given\\)\\): [^\\n]*(Chose (swapping|ggml-cpu:0)|its placement does not use it)/", $x) === 1, "nothing was arranged around the budget " . json_encode($held) . ":\n$x");

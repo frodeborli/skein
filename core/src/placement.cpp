@@ -303,15 +303,12 @@ skj *skj_copy(const skj *v)
 
 std::string profile_path()
 {
-	const char *env = getenv("SKEIN_PROFILE"), *old = getenv("BUFFERS_PROFILE"), *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+	/* one place (round 54: the old $BUFFERS_PROFILE and ~/.cache/buffers/profile.json of bin/buffers-profile are no longer read): $SKEIN_PROFILE,
+	 * else a project's own cache directory's, else the cache directory's (bin/skein-profile writes it) */
+	const char *env = getenv("SKEIN_PROFILE");
 	if (env) return *env && strcmp(env, "none") ? env : "";
-	if (old && *old) return old;
 	if (!tl_cache_dir.empty() && access((tl_cache_dir + "/profile.json").c_str(), R_OK) == 0) return tl_cache_dir + "/profile.json";   /* (a project's own) */
-	std::string mine = std::string(host_api.cache_dir()) + "/profile.json";
-	if (access(mine.c_str(), R_OK) == 0) return mine;
-	if (xdg && *xdg) return std::string(xdg) + "/buffers/profile.json";   /* written by earlier versions (bin/buffers-profile) */
-	if (home && *home) return std::string(home) + "/.cache/buffers/profile.json";
-	return "";
+	return std::string(host_api.cache_dir()) + "/profile.json";
 }
 
 skj *load_profile(const skj *given)
@@ -331,14 +328,15 @@ skj *load_profile(const skj *given)
 	if (!doc || doc->kind != SKJ_OBJ) { skj_free(doc); return nullptr; }
 	const skj *fp = skj_get(doc, "fingerprint");
 	bool stale = false;   /* a loaded device the profile was not measured with (other plugins may be loaded or not) */
+	std::string missing;   /* the first such entry of this machine's fingerprint */
 	if (fp && fp->kind == SKJ_STR) {
 		std::string all = fingerprint_all();
 		for (size_t a = 0, b; !stale && (b = all.find(';', a)) != std::string::npos; a = b + 1)
-			if (!strstr(fp->str, all.substr(a, b - a + 1).c_str())) stale = true;
+			if (!strstr(fp->str, all.substr(a, b - a + 1).c_str())) { stale = true; missing = all.substr(a, b - a); }
 	}
 	if (!stale_said && stale) {
 		stale_said = true;
-		phint(SK_HINT_INFO, "The device profile %s was measured on other hardware or drivers; run bin/skein-profile to refresh it (it is used as it is)", path.c_str());
+		phint(SK_HINT_INFO, "The device profile %s was measured on other hardware or drivers (it has no '%s'); run bin/skein-profile to refresh it (it is used as it is)", path.c_str(), missing.c_str());
 	}
 	return doc;
 }
@@ -650,10 +648,12 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 		uint32_t o = 0, o2;
 		uint64_t b = 0, pk = 0, b2, pk2;
 		if (s.kind != SK_STEP_OP || !s.decomposable) continue;
+		BackendRec *had = nullptr;
 		for (size_t d = 0; d < nd; d++) {
 			BackendRec *be = (BackendRec *)ac.devs[d]->user;
 			if (!be || backend_claims(be, p, i, nullptr, 0)) continue;
-			if (!have) {   /* the decomposition at the typical and the maximum sizes of its operands */
+			if (!have || (s.op == SKOP_SCAN && be != had)) {   /* (a loop: per backend, which claims the named operations in it or not) */
+				had = be;   /* the decomposition at the typical and the maximum sizes of its operands */
 				std::vector<Type> ti(s.noperands), tm(s.noperands);
 				for (uint32_t j = 0; j < s.noperands; j++) {
 					const sk_step &os = p->steps[s.operands[j]];
@@ -663,8 +663,8 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 						tm[j].dims[a] = dmax[(size_t)s.operands[j] * SK_MAX_NDIM + a];
 					}
 				}
-				decomposition_stats(g->step_expr[i], ti, &o, &b, &pk2);
-				decomposition_stats(g->step_expr[i], tm, &o2, &b2, &pk);
+				decomposition_stats(g->step_expr[i], ti, &o, &b, &pk2, be, p);
+				decomposition_stats(g->step_expr[i], tm, &o2, &b2, &pk, be, p);
 				have = true;
 			}
 			ops[(size_t)i * nd + d] = o > 1 ? o - 1 : 0;
@@ -1698,9 +1698,10 @@ sk_status p_run_async(void *, void *plan, const DLManagedTensorVersioned *const 
  * plan (NULL: not compiled yet) and the placement's estimate of what it holds there; stages the host takes over are left out */
 /* projects (step 8): what a placement of the program would take per run with `caps` ({"<physical device>": bytes}) in place of a project's,
  * planned only (no stage compiled): seconds by the placement's own estimate (its transfers included); per physical device its link, B/s, and
- * the bytes the plan puts there (the workspace, of which: the backend's own memory there, once per device) */
+ * the bytes the plan puts there (the workspace, of which: the backend's own memory there, once per device; working: the largest activations of
+ * a stage there, what a backend that shares its working memory between plans holds once) */
 sk_status placement_estimate(const Prog &prog, const std::vector<sk_scalar> &scalars, const std::vector<std::string> &opts, const std::string &caps, double *seconds,
-	std::map<std::string, double> *links, std::map<std::string, uint64_t> *bytes, std::map<std::string, uint64_t> *workspace)
+	std::map<std::string, double> *links, std::map<std::string, uint64_t> *bytes, std::map<std::string, uint64_t> *workspace, std::map<std::string, uint64_t> *working)
 {
 	std::vector<std::string> o;
 	for (const std::string &x : opts) if (x.compare(0, 13, "project_caps=") != 0) o.push_back(x);
@@ -1734,6 +1735,7 @@ sk_status placement_estimate(const Prog &prog, const std::vector<sk_scalar> &sca
 			(*bytes)[out.st[i].dev->phys] += out.st[i].weights + out.st[i].state + out.st[i].acts;
 			uint64_t &w = ws[out.st[i].dev->phys];
 			if (out.st[i].workspace > w) w = out.st[i].workspace;
+			if (working) { uint64_t &a = (*working)[out.st[i].dev->phys]; if (out.st[i].acts > a) a = out.st[i].acts; }
 		}
 		for (auto &w : ws) (*bytes)[w.first] += w.second;
 		if (workspace) *workspace = ws;

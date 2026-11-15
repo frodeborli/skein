@@ -946,7 +946,22 @@ Bound *bound_decomposed(sk_context *ctx, Bound *b)
 	return nb;
 }
 
-bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t *ops, uint64_t *bytes, uint64_t *peak)
+static bool elementwise_op(int32_t op)
+{
+	switch (op) {
+	case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_COS: case SKOP_RECIPROCAL: case SKOP_TANH: case SKOP_ERF: case SKOP_SIGMOID:
+	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_WHERE: return true;
+	default: return false;
+	}
+}
+
+/* what running the decomposition of x on inputs of types `in` costs: its operations, the bytes of its values, and the most memory alive at once
+ * (with the stage's margin). A loop's decomposition keeps the named operations of its iterations whole, as the backend that runs the loop
+ * claims them; one that backend `be` does not claim (any, without `be`) runs as its own decomposition there, and the most alive while it runs
+ * is the loop's values alive then and its decomposition's peak (round 54: a checkpointed model's backward loop recomputes each layer, and
+ * ggml decomposes the attention's gradient, whose scores [heads, T, T] were not counted: 0.8 GB short at 4096 tokens). policy: the program
+ * whose resolved policy (precision, priority, fused kernels) the claims see */
+bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t *ops, uint64_t *bytes, uint64_t *peak, BackendRec *be, const sk_program *policy, int depth)
 {
 	sk_context *ctx = x->ctx;
 	std::vector<sk_expr *> ph, outs;
@@ -978,8 +993,15 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 		for (uint32_t k = 0; k < ns; k++) pos[at[k]] = k;
 		for (uint32_t i = 0; i < ns; i++) for (uint32_t j = 0; j < st[i].noperands; j++) last[st[i].operands[j]] = std::max(last[st[i].operands[j]], pos[i]);
 		for (uint32_t k = 0; ok && k < d->prog->p.noutputs; k++) last[d->prog->p.outputs[k]] = ns - 1;   /* (its results too: a stacking copy makes them while its rows are alive) */
-		std::vector<uint64_t> freed(ns + 1, 0);
+		std::vector<uint64_t> freed(ns + 1, 0), sz(ns, 0);   /* sz: the bytes a step's value takes (0: a view, an input) */
+		std::vector<bool> is_result(ns, false);
+		for (uint32_t k = 0; ok && k < d->prog->p.noutputs; k++) is_result[d->prog->p.outputs[k]] = true;
 		uint64_t live = 0, largest = 0;
+		auto claims_with = [&](uint32_t i) {   /* (the loop's program under the enclosing program's policy) */
+			if (policy) { d->prog->p.matmul_precision = policy->matmul_precision; d->prog->p.priority = policy->priority; d->prog->p.deterministic = policy->deterministic;
+				d->prog->p.fused_kernels = policy->fused_kernels; d->prog->p.numerics = policy->numerics; }
+			return backend_claims(be, &d->prog->p, i, nullptr, 0);
+		};
 		for (uint32_t k = 0; k < ns; k++) {   /* the values alive at once in that order */
 			uint32_t i = at[k];
 			const sk_step &s = st[i];
@@ -992,13 +1014,30 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 					*bytes += n;
 					largest = std::max(largest, n);
 					bool view = s.op == SKOP_RESHAPE || s.op == SKOP_PERMUTE_DIMS || s.op == SKOP_SLICE || s.op == SKOP_BROADCAST_TO;   /* (backends make these views, or read them as they are) */
-					if (!view) { live += n; freed[std::max(last[i], k)] += n; }
+					/* inside a loop's named operation (depth > 0): an elementwise step writes over an operand of its size that it reads last, as
+					 * ggml's allocator does (in place), so it adds nothing; at depth 0 every value its own (the estimate as it was) */
+					int32_t over = -1;
+					if (depth && !view && elementwise_op(s.op))
+						for (uint32_t j = 0; j < s.noperands && over < 0; j++) { int32_t o = s.operands[j]; if (sz[o] == n && last[o] == k && !is_result[o]) over = o; }
+					if (over >= 0) { freed[k] -= sz[over]; freed[std::max(last[i], k)] += n; sz[i] = n; }
+					else if (!view) { live += n; freed[std::max(last[i], k)] += n; sz[i] = n; }
 				}
 			}
 			*peak = std::max(*peak, live);
+			if (x->op == SKOP_SCAN && s.kind == SK_STEP_OP && SKOP_IS_NAMED(s.op) && s.decomposable && depth < 3 && i < d->prog->step_expr.size() && d->prog->step_expr[i]
+				&& (!be || !claims_with(i))) {   /* a named operation of the loop that runs as its decomposition */
+				std::vector<Type> ti(s.noperands);
+				for (uint32_t j = 0; j < s.noperands; j++) {
+					const sk_step &os = st[s.operands[j]];
+					ti[j].dtype = os.dtype; ti[j].ndim = os.ndim;
+					for (int a = 0; a < os.ndim && a < SK_MAX_NDIM; a++) ti[j].dims[a] = os.dims[a];
+				}
+				uint32_t io = 0; uint64_t ib = 0, ip = 0;
+				if (decomposition_stats(d->prog->step_expr[i], ti, &io, &ib, &ip, be, policy, depth + 1) && ip > n) *peak = std::max(*peak, live + ip - n);
+			}
 			live -= freed[k];
 		}
-		*peak += 3 * largest;   /* (the stage's margin, place.c: a backend's temporaries, a few times the largest value) */
+		if (!depth) *peak += 3 * largest;   /* (the stage's margin, place.c: a backend's temporaries, a few times the largest value; once, not again for a named operation inside) */
 	}
 	for (sk_expr *e : outs) if (e) release(e);
 	for (sk_expr *e : ph) release(e);

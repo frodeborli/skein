@@ -11,11 +11,10 @@
  * Plugins are found as libskein finds them (SKEIN_PLUGIN_PATH). Every (backend, device) pair is a target, keyed "backend:device" as
  * placement names them: "ggml:ggml-cuda:0", "ggml:ggml-vulkan:0", "pjrt:cuda:0", "reference:cpu".
  *
- * The file is the one libskein reads: $SKEIN_PROFILE, else $BUFFERS_PROFILE, else <cache dir>/profile.json (cache dir: $SKEIN_CACHE_DIR,
- * else $XDG_CACHE_HOME/skein, else ~/.cache/skein). The format is the one bin/buffers-profile wrote (version 1) with new keys; libskein
- * still reads the old key "reference" and the old file (~/.cache/buffers/profile.json)
- * when there is no new one, so nothing has to be migrated: a run of this tool writes the new file, which is then read instead. The
- * fingerprint is Skein\devices_fingerprint(); an old profile has an older fingerprint and is reported as stale once (it is still used).
+ * The file is the one libskein reads: $SKEIN_PROFILE, else <cache dir>/profile.json (cache dir: $SKEIN_CACHE_DIR, else
+ * $XDG_CACHE_HOME/skein, else ~/.cache/skein; a Project with a cache directory of its own reads its profile.json first). The old
+ * ~/.cache/buffers/profile.json and $BUFFERS_PROFILE are no longer read (round 54). The fingerprint is Skein\devices_fingerprint(); a
+ * profile measured without one of this machine's devices or drivers is reported as stale once, naming it (it is still used).
  */
 
 use Buffers\{Buffer, CpuDevice, DType, Tensor};
@@ -299,7 +298,7 @@ if (!isset($o['no-save'])) {
     $env = getenv('SKEIN_PROFILE');
     if ($env !== false && ($env === '' || $env === 'none') && !isset($o['out'])) { fwrite(STDERR, "SKEIN_PROFILE is '$env' (no profile): pass --out=FILE or --no-save\n"); exit(2); }
     $cache = getenv('SKEIN_CACHE_DIR') ?: ((getenv('XDG_CACHE_HOME') ?: getenv('HOME') . '/.cache') . '/skein');
-    $path = $o['out'] ?? ($env ?: (getenv('BUFFERS_PROFILE') ?: "$cache/profile.json"));
+    $path = $o['out'] ?? ($env ?: "$cache/profile.json");
     if (!is_dir(dirname($path))) mkdir(dirname($path), 0777, true);
     file_put_contents($path, json_encode($profile, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
 }

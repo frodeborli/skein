@@ -561,6 +561,22 @@ What happens:
 Ordered; each step depends on the ones before it unless noted. No step changes behaviour for code that does not use a project, except
 step 3, which is the point.
 
+Status after round 54: explain() says what happened, and the estimates are upper bounds again. A model arranged to be swapped onto a
+device now says what came of it ("So far nothing was moved for it: each time it ran, ggml-cuda:0 had room for it next to the others (it held
+4.81 GB there; the estimates are an upper bound)", or how many times models were moved off for it), and the decision is worded as the
+estimates' ("by the estimates it does not fit ... (it needs up to 6.50 GB there, 4.88 GB is left)"). ggml's plans of one device share one
+working-memory buffer (the largest plan's), and the arrangement now counts it so: a model after the first needs only the working memory it
+has beyond what was given before. ProjectTest checks on every explain() it reads that the count of moves, each swapped model's outcome and
+each "all of it" agree with Events and with what the models hold. The SD VAE (by its estimate 7.2 GB, held 4.8 GB) still is the one swapped
+under an 8 GB budget, and its line now says nothing was moved for it.
+
+The checkpointing shortfall (SmolLM2-135M, 4096 tokens: 6.73 GB estimated, 7.52 GB held) was the backward loop's decomposition: a loop's
+iterations keep their named operations whole, and ggml decomposes the attention's gradient (causal) in each recomputed layer, whose scores
+[heads, T, T] were not counted. decomposition_stats() now adds, for each named operation in a loop that the device's backend does not claim
+(under the program's policy), its own decomposition's peak at the point it runs, with ggml's in-place reuse of an elementwise step's operand
+inside it. Now 9.23 GB estimated against 7.52 GB held; automatic checkpointing under a 10 GB cap still turns on. The memory gate
+(runs/r54/memory.sh) has four checkpointing rows (SmolLM2 at 1024 and 4096 tokens, Qwen3-0.6B at 512 and 2048).
+
 Status after round 53: step 11 with a real model. `Skein\models\StableDiffusion` loads nota-ai/bk-sdm-tiny (an SD 1.x distillation,
 CreativeML OpenRAIL-M; text encoder 492 MB, UNet 1.29 GB, VAE 335 MB as Float32 safetensors) as three graphs and generates on the 3090:
 tokens as diffusers', and with diffusers' starting latents, DDIM 25 steps and guidance 7.5, an image of mean difference 0.016 of diffusers'

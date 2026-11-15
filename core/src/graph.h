@@ -110,7 +110,7 @@ bool keeps_q8_1(int32_t num, int32_t prio, BackendRec *be, const std::string &de
 bool backend_claims(BackendRec *be, const sk_program *p, uint32_t i, char *why, size_t whylen);
 /* what the decomposition of the node x (a named operation or a decomposable external node) costs for operands of the types `in`, down to primitives:
  * its operations, the bytes of their results, the largest of them */
-bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t *ops, uint64_t *bytes, uint64_t *peak);
+bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t *ops, uint64_t *bytes, uint64_t *peak, BackendRec *be = nullptr, const sk_program *policy = nullptr, int depth = 0);
 /* the option that makes the decomposition of a named operation an error (require_kernels=true) */
 bool kernels_required(const std::vector<std::string> &options);
 
@@ -245,7 +245,7 @@ std::string project_cache(const sk_graph *g);   /* an explicit project's own cac
 struct PlacedStage { std::string target, device, phys; uint64_t total = 0; BackendRec *be = nullptr; void *plan = nullptr; uint64_t w = 0, s = 0, a = 0, ws = 0; };
 void placed_stages(void *plan, std::vector<PlacedStage> &out);
 sk_status placement_estimate(const Prog &prog, const std::vector<sk_scalar> &scalars, const std::vector<std::string> &opts, const std::string &caps, double *seconds,
-	std::map<std::string, double> *links, std::map<std::string, uint64_t> *bytes = nullptr, std::map<std::string, uint64_t> *workspace = nullptr);   /* step 8: seconds per run of a placement planned with caps (nothing compiled) */   /* the stages of the current placement (on the host: left out) */
+	std::map<std::string, double> *links, std::map<std::string, uint64_t> *bytes = nullptr, std::map<std::string, uint64_t> *workspace = nullptr, std::map<std::string, uint64_t> *working = nullptr);   /* step 8: seconds per run of a placement planned with caps (nothing compiled) */   /* the stages of the current placement (on the host: left out) */
 
 /* the stages of a placed graph as graphs of their own (its pipeline, made from the placement for these inputs); none: it runs as one stage
  * (pl.why says why); false after fail() */
