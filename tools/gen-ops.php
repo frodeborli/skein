@@ -7,7 +7,7 @@
  * flow's results come in groups keyed as the caller's arrays. Writes bindings/php/ops.stub.php (the classes and their docblocks; gen_stub.php
  * makes ops_arginfo.h of it) and bindings/php/ops_gen.h (the table the extension registers them from).
  *
- *   php -d extension=buffers.so -d extension=skein.so tools/gen-ops.php           write them (then: php gen_stub.php bindings/php/ops.stub.php)
+ *   php -d extension=buffers.so -d extension=skein.so tools/gen-ops.php           write them (then: tools/gen-arginfo.sh path/to/gen_stub.php, not stock gen_stub.php: see there)
  *   php -d extension=buffers.so -d extension=skein.so tools/gen-ops.php --check   exit 1 if the files in the tree are not what it writes
  */
 
@@ -143,7 +143,7 @@ if (in_array('--check', $argv, true)) {
     foreach ($files as $f => $want) if (!is_file($f) || file_get_contents($f) !== $want) $bad[] = basename($f);
     $arg = @file_get_contents("$dir/ops_arginfo.h");
     if (!$arg || !preg_match('/Stub hash: ([0-9a-f]{40})/', $arg, $m) || $m[1] !== sha1(str_replace("\r\n", "\n", $stub))) $bad[] = 'ops_arginfo.h';
-    if ($bad) { fwrite(STDERR, 'not current: ' . implode(', ', $bad) . " (run tools/gen-ops.php, then gen_stub.php on ops.stub.php)\n"); exit(1); }
+    if ($bad) { fwrite(STDERR, 'not current: ' . implode(', ', $bad) . " (run tools/gen-ops.php, then tools/gen-arginfo.sh)\n"); exit(1); }
     echo count($classes) . " operation classes, current\n";
     exit(0);
 }

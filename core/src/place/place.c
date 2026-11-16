@@ -328,6 +328,26 @@ static uint64_t folded_bytes(const pctx *c, int32_t i)
 	return step_bytes(c, &p->steps[i], true);
 }
 
+/* what a BFloat16 elementwise operation needs while it runs beyond its values: a backend without BFloat16 kernels for it (ggml-cuda's
+ * binary, unary and activation kernels take Float32 and Float16) computes it in Float32, its operands and result copied to Float32 first and
+ * the result rounded back, so twice their bytes. Round 63: a BFloat16 training step of SmolLM2-135M held 906 MB more on ggml-cuda than the
+ * Float16 one (5835 MB where 5740 MB were estimated: these copies, and the allocator's arrangement of them) */
+static uint64_t bf16_staging(const pctx *c, const sk_step *s, uint32_t q)
+{
+	const sk_program *p = c->in->p;
+	uint64_t b;
+
+	if (s->kind != SK_STEP_OP || s->dtype != SK_BFLOAT16) return 0;
+	switch (s->op) {
+	case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_COS: case SKOP_RECIPROCAL: case SKOP_TANH: case SKOP_ERF: case SKOP_SIGMOID:
+	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_WHERE: break;
+	default: if (!SKOP_IS_NAMED(s->op)) return 0;   /* (a named operation's kernel: silu, rms_norm ... the same) */
+	}
+	b = c->bytes_max[q];
+	for (uint32_t j = 0; j < s->noperands; j++) if (p->steps[s->operands[j]].dtype == SK_BFLOAT16) b += step_bytes(c, &p->steps[s->operands[j]], true);
+	return 2 * b;
+}
+
 /* adds the op at position q to the stage: its weights, inputs and (if the program returns it) its result */
 static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, const bool *host_take)
 {
@@ -352,7 +372,7 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 			a->state += step_bytes(c, o, true);
 		}
 	}
-	{ uint64_t e = c->cross_max[q] + c->bytes_max[q] + a->outs; if (e > a->exec) a->exec = e; }
+	{ uint64_t e = c->cross_max[q] + c->bytes_max[q] + a->outs + bf16_staging(c, s, q); if (e > a->exec) a->exec = e; }
 	if (c->bytes_max[q] > a->named && param_sized(c, s)) a->named = c->bytes_max[q];
 	if (is_output[slot] || c->to_off[slot]) { a->state += c->bytes_max[q]; a->outs += c->bytes_max[q]; }
 	if (c->out_res) { a->state += c->out_res[slot]; a->outs += c->out_res[slot]; }
@@ -1332,21 +1352,30 @@ typedef struct {
 } apart;
 
 /* the memory of the two stages apart ([0] before the main stages, [1] after): weights and inputs each reads (once per stage), the values it
- * gets from elsewhere and the ones it hands on or returns (state), its largest value (acts, with what it hands on: cross_out) */
+ * gets from elsewhere and the ones it hands on or returns (state; cross_out: what it hands on), and its activations as sacc_acts() counts a
+ * stage's: the values it hands on or returns once more (the backend makes them in its own memory before they are copied out, as a main
+ * stage's outputs are counted), the most of its own values alive at once, and the margins (its largest value once, five times its largest of
+ * a weight's size, 24 bytes per operation). Round 63: counting its largest value alone estimated a BFloat16 model's optimizer update on the
+ * CPU at 19.2 GB where it held 28.2 GB (the 9.0 GB of new weights and moments it hands on, in ggml's memory too) */
 static void apart_mem(const pctx *c, const apart *a, const uint32_t *cstart, const uint32_t *clist, pl_stage two[2])
 {
 	const sk_program *p = c->in->p;
 	uint8_t *counted = ecalloc(p->nsteps + 1, 1);
+	uint64_t *drop = ecalloc(p->nsteps + 1, sizeof *drop);   /* bytes of the stage's own values last used by step i (of i's stage) */
+	uint64_t outs[2] = { 0, 0 }, live[2] = { 0, 0 };
 
 	memset(two, 0, 2 * sizeof *two);
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		const sk_step *s = &p->steps[i];
 		int k = a->early[i] ? 0 : 1;
 		uint64_t bm;
+		uint32_t last = i;
 		bool leaves = false;
 		if (!a->off[i] || s->op == SKOP_RESULT) continue;
 		bm = step_bytes(c, s, true);
-		if (bm > two[k].acts) two[k].acts = bm;
+		two[k].nops++;
+		if (bm > two[k].largest) two[k].largest = bm;
+		if (bm > two[k].named && param_sized(c, s)) two[k].named = bm;
 		for (uint32_t j = 0; j < s->noperands; j++) {
 			int32_t o = s->operands[j];
 			const sk_step *os = &p->steps[o];
@@ -1356,12 +1385,19 @@ static void apart_mem(const pctx *c, const apart *a, const uint32_t *cstart, con
 		}
 		for (uint32_t q = cstart[i]; q < cstart[i + 1]; q++) {
 			uint32_t w = clist[q];
-			if (p->steps[w].op == SKOP_RESULT) { two[k].state += step_bytes(c, &p->steps[w], true); two[k].cross_out += step_bytes(c, &p->steps[w], false); continue; }   /* (its results: returned, or read elsewhere) */
+			if (p->steps[w].op == SKOP_RESULT) { uint64_t r = step_bytes(c, &p->steps[w], true); two[k].state += r; outs[k] += r; two[k].cross_out += step_bytes(c, &p->steps[w], false); continue; }   /* (its results: returned, or read elsewhere) */
 			if (!a->off[w] || (a->early[w] ? 0 : 1) != k) leaves = true;
+			else if (w > last) last = w;
 		}
 		for (uint32_t q = 0; q < p->noutputs; q++) if (p->outputs[q] == (int32_t)i) leaves = true;
-		if (leaves) { two[k].state += bm; two[k].cross_out += step_bytes(c, s, false); }
+		if (leaves) { two[k].state += bm; outs[k] += bm; two[k].cross_out += step_bytes(c, s, false); }
+		else if (last > i) { live[k] += bm; drop[last] += bm; }   /* (its own value: alive to its last use, a step of the same stage) */
+		if (two[k].live < live[k]) two[k].live = live[k];
+		live[k] -= drop[i];
 	}
+	for (int k = 0; k < 2; k++)
+		two[k].acts = outs[k] + two[k].live + SK_PLACE_MARGIN_LARGEST * two[k].largest + SK_PLACE_MARGIN_PARAM_SIZED * two[k].named + (uint64_t)SK_PLACE_MARGIN_PER_OP * two[k].nops;
+	efree(drop);
 	efree(counted);
 }
 
@@ -1588,7 +1624,7 @@ bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 			for (int k = 0; k < 2; k++) {
 				pl_stage *x = k == 0 ? (npre ? &st[0] : NULL) : (npost ? &st[n - 1] : NULL);
 				if (!x) continue;
-				x->weights = two[k].weights; x->state = two[k].state; x->acts = two[k].acts; x->cross_out = two[k].cross_out;
+				x->weights = two[k].weights; x->state = two[k].state; x->acts = two[k].acts; x->cross_out = two[k].cross_out; x->live = two[k].live; x->largest = two[k].largest; x->named = two[k].named; x->nops = two[k].nops;
 			}
 		}
 		for (uint32_t i = 0; i < N; i++) {   /* the bytes between the store device and the rest */
