@@ -240,20 +240,6 @@ ZEND_FUNCTION(Skein_matmul)
 	RETURN_EXPR(r);
 }
 
-ZEND_FUNCTION(Skein_set_matmul_precision)
-{
-	zend_string *prec = NULL;
-	sk_precision pr = SK_PRECISION_DEFAULT;
-	zval v;
-
-	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_STR_OR_NULL(prec) ZEND_PARSE_PARAMETERS_END();
-	if (prec && sk_precision_parse(ZSTR_VAL(prec), &pr) != SK_OK) { zend_argument_value_error(1, "must be 'medium', 'high', 'highest', 'default' or null"); RETURN_THROWS(); }
-	if (pr) ZVAL_STRING(&v, sk_precision_name(pr)); else ZVAL_NULL(&v);   /* (the default Context with this matmul precision) */
-	bool ok = ps_context_default_set("matmul_precision", &v);
-	zval_ptr_dtor(&v);
-	if (!ok) RETURN_THROWS();
-}
-
 FN_BINARY(floor_divide, PS_OP_FloorDivide) FN_BINARY(remainder, PS_OP_Remainder)
 FN_BINARY(bitwise_and, PS_OP_BitwiseAnd) FN_BINARY(bitwise_or, PS_OP_BitwiseOr) FN_BINARY(bitwise_xor, PS_OP_BitwiseXor)
 FN_BINARY(bitwise_left_shift, PS_OP_BitwiseLeftShift) FN_BINARY(bitwise_right_shift, PS_OP_BitwiseRightShift)

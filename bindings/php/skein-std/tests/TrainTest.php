@@ -11,7 +11,7 @@ t('cross_entropy (the named operation): -log_softmax at the targets, the mean; i
     $ls = [log(exp(3) / (exp(1) + exp(2) + exp(3))), -1000 - log(2 + exp(-1000))];
     close(flat(cross_entropy($x, $t)), [(-$ls[0] + 1000.0) / 2], 1e-5);
     $in = new Input('x', DType::Float32, [2, 3]);
-    $g = flat(grad(cross_entropy($in, $t), [$in])[0]->compute(['x' => $x]));
+    $g = flat(P()->compute(grad(cross_entropy($in, $t), [$in])[0], ['x' => $x]));
     $sm = flat(softmax($x));
     close($g, [$sm[0] / 2, $sm[1] / 2, ($sm[2] - 1) / 2, ($sm[3] - 1) / 2, $sm[4] / 2, $sm[5] / 2], 1e-6);
 });
@@ -24,7 +24,7 @@ t('models: forward() gives the logits of every token without caches (causal atte
         $n = count($exp['tokens']);
         $g = $m->forward($n);
         check(array_keys($g->inputs) === ['tokens'], "$name: inputs " . json_encode(array_keys($g->inputs)));
-        $l = $g->compute(['tokens' => I($exp['tokens'])], 'logits')[0];
+        $l = P()->compute($g, ['tokens' => I($exp['tokens'])], 'logits')[0];
         check($l->shape->toArray() === [$n, 128], 'shape ' . json_encode($l->shape->toArray()));
         close(array_slice(flat($l), ($n - 1) * 128), $exp['last_logits'], 2e-4, "$name last logits");
         close(array_slice(flat($l), 0, 128), $exp['first_logits'], 2e-4, "$name first logits");
@@ -35,10 +35,10 @@ t('models: forward($t, $batch) (Llama): the batch\'s rows are each sequence\'s o
     $dir = __DIR__ . '/data/llama-tiny';
     $m = load($dir);
     $seqs = [[5, 17, 3, 42, 8], [99, 1, 23, 7, 64]];
-    $l = $m->forward(5, 2)->compute(['tokens' => I(array_merge(...$seqs), [2, 5])], 'logits')[0];
+    $l = P()->compute($m->forward(5, 2), ['tokens' => I(array_merge(...$seqs), [2, 5])], 'logits')[0];
     check($l->shape->toArray() === [2, 5, 128], 'shape ' . json_encode($l->shape->toArray()));
     $all = flat($l);
-    foreach ($seqs as $b => $s) close(array_slice($all, $b * 5 * 128, 5 * 128), flat($m->forward(5)->compute(['tokens' => I($s)], 'logits')[0]), 1e-5, "row $b");
+    foreach ($seqs as $b => $s) close(array_slice($all, $b * 5 * 128, 5 * 128), flat(P()->compute($m->forward(5), ['tokens' => I($s)], 'logits')[0]), 1e-5, "row $b");
     $tg = [[17, 3, 42, 8, 1], [1, 23, 7, 64, 2]];
     $ce = flat(cross_entropy($l, I(array_merge(...$tg), [2, 5])))[0];
     $each = array_map(fn($b) => flat(cross_entropy(Skein\reshape(Skein\slice($l, [[$b, $b + 1]]), [5, 128]), I($tg[$b])))[0], [0, 1]);
@@ -52,7 +52,8 @@ t('train: Parameters + AdamW on llama-tiny, 10 steps: the loss falls; the parame
     $tok = [5, 17, 3, 42, 8, 99, 1, 23];
     $loss = cross_entropy(Skein\slice($m->forward(8)->outputs['logits'], [[0, 7]]), new Input('targets', DType::Int64, [7]));
     $opt = new AdamW(1e-2);
-    $g = $opt->graph($loss, $P->inputs)->withBackend('reference');
+    $opt->project = Skein\internal\reference();
+        $g = $opt->graph($loss, $P->inputs);
     check(count($P->inputs) === 11, count($P->inputs) . ' parameters (the layers\' stacked: 9 + 2)');
     $vals = $P->values; $st = $opt->state($vals);
     $data = ['tokens' => I($tok), 'targets' => I(array_slice($tok, 1))];
@@ -62,7 +63,7 @@ t('train: Parameters + AdamW on llama-tiny, 10 steps: the loss falls; the parame
     check(flat($vals['model.norm.weight']) !== $before && $vals['model.norm.weight'] === $P->values['model.norm.weight'], 'the parameters updated in place');
     $opt->lr = 1e-3; $opt->beta2 = 0.99;   /* a schedule: the hyperparameters are inputs, the one plan runs on */
     $opt->step($g, $vals, $st, 11, $data);
-    $pl = $g->stats()['plans'];
+    $pl = $opt->project->stats($g)['plans'];
     check(count($pl) === 1 && $pl[0]['runs'] >= 11, 'one plan for every step (runs: a plan is shared by graphs of its structure): ' . json_encode(array_map(fn($p) => [$p['outputs'] === null, $p['runs']], $pl)));
 });
 
@@ -78,7 +79,8 @@ t('train: the layers as a scan (CausalLM::$scanLayers), and with activation chec
         $m->checkpointLayers = $scan === 'checkpoint';
         $loss = cross_entropy(Skein\slice($m->forward(8)->outputs['logits'], [[0, 7]]), new Input('targets', DType::Int64, [7]));
         $opt = new AdamW(1e-2);
-        $g = $opt->graph($loss, $P->inputs)->withBackend('reference');
+        $opt->project = Skein\internal\reference();
+        $g = $opt->graph($loss, $P->inputs);
         $vals = $P->values; $st = $opt->state($vals);
         $l = [];
         for ($s = 1; $s <= 4; $s++) $l[] = $opt->step($g, $vals, $st, $s, $data);
@@ -99,12 +101,13 @@ t('train: activation checkpointing of each layer of qwen3_5-tiny (its layers dif
         $m->checkpointLayers = $ck;
         $loss = cross_entropy(Skein\slice($m->forward(8)->outputs['logits'], [[0, 7]]), new Input('targets', DType::Int64, [7]));
         $opt = new AdamW(1e-2);
-        $g = $opt->graph($loss, $P->inputs)->withBackend('reference');
+        $opt->project = Skein\internal\reference();
+        $g = $opt->graph($loss, $P->inputs);
         $vals = $P->values; $st = $opt->state($vals);
         $l = [];
         for ($s = 1; $s <= 3; $s++) $l[] = $opt->step($g, $vals, $st, $s, $data);
         $runs[] = $l;
-        $nodes[] = $g->stats()['steps'] ?? 0;
+        $nodes[] = $opt->project->stats($g)['steps'] ?? 0;
     }
     close($runs[1], $runs[0], 1e-6, 'losses with activation checkpointing');
 });
@@ -121,16 +124,16 @@ t('train: Lora on llama-tiny: B = 0 leaves the model as it is; trained adapters 
     foreach ($lora->inputs as $name => $in) $lora->values[$name] = str_ends_with($name, '.A') ? $r($in->shape->toArray(), 0.5) : F(array_fill(0, array_product($in->shape->toArray()), 0.0), $in->shape->toArray());
     $tok = [5, 17, 3, 42];
     $data = ['tokens' => I($tok)];
-    $plain = flat($m->forward(4)->compute($data, 'logits')[0]);
+    $plain = flat(P()->compute($m->forward(4), $data, 'logits')[0]);
     $m->adapter = $lora;
-    close(flat($m->forward(4)->compute($lora->values + $data, 'logits')[0]), $plain, 1e-6, 'B = 0');
+    close(flat(P()->compute($m->forward(4), $lora->values + $data, 'logits')[0]), $plain, 1e-6, 'B = 0');
     foreach ($lora->inputs as $name => $in) if (str_ends_with($name, '.B')) $lora->values[$name] = $r($in->shape->toArray(), 0.5);
-    $adapted = flat($m->forward(4)->compute($lora->values + $data, 'logits')[0]);
+    $adapted = flat(P()->compute($m->forward(4), $lora->values + $data, 'logits')[0]);
     check(\abs($adapted[0] - $plain[0]) > 1e-4, 'the adapter changes the logits');
     $merged = new Skein\models\Llama($m->weights->withTensors($lora->merged($lora->values)), Skein\models\internal\config($dir));
-    close(flat($merged->forward(4)->compute($data, 'logits')[0]), $adapted, 1e-4, 'merged');
+    close(flat(P()->compute($merged->forward(4), $data, 'logits')[0]), $adapted, 1e-4, 'merged');
     $m->scanLayers = true;   /* the layers as a scan: the same logits */
-    close(flat($m->forward(4)->compute($lora->values + $data, 'logits')[0]), $adapted, 1e-6, 'scan');
+    close(flat(P()->compute($m->forward(4), $lora->values + $data, 'logits')[0]), $adapted, 1e-6, 'scan');
     $m->scanLayers = false;
     }
 });
@@ -152,7 +155,8 @@ function tiny_train(Skein\train\Optimizer $opt, int $steps, DType $dtype = DType
     $m = load($dir, $dtype, weights: $P);
     $tok = [5, 17, 3, 42, 8, 99, 1, 23, 5, 17, 3, 42, 8, 99, 1, 23];
     $loss = cross_entropy(Skein\slice($m->forward(16)->outputs['logits'], [[0, 15]]), new Input('targets', DType::Int64, [15]));
-    $g = $opt->graph($loss, $P->inputs)->withBackend($backend, $options);
+    $opt->project = new Skein\Project(prefer: 'accuracy', backend: $backend, options: $options);
+    $g = $opt->graph($loss, $P->inputs);
     $values = $P->values; $st = $opt->state($values);
     $data = ['tokens' => I($tok), 'targets' => I(array_slice($tok, 1))];
     $l = [];

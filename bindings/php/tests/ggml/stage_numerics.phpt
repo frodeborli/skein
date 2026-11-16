@@ -1,5 +1,5 @@
 --TEST--
-ggml: numerics per pipeline stage. A placement over a device with integer products of quantised activations (ggml-cuda, ggml-cpu) and one without (ggml-vulkan, ggml-metal): under 'auto' each stage resolves its own ('mixed' on the first: the activation quantisations kept, each product with its fastest kernel; exact on the second), config()['stages'] says which, a stage's numerics can be pinned, and 'exact' / 'llama.cpp' apply to every stage; B=1 and B=2
+ggml: numerics per pipeline stage. A placement over a device with integer products of quantised activations (ggml-cuda, ggml-cpu) and one without (ggml-vulkan, ggml-metal): under 'auto' each stage resolves its own ('mixed' on the first: the activation quantisations kept, each product with its fastest kernel; exact on the second), a stage's numerics can be pinned, and 'exact' / 'llama.cpp' apply to every stage; B=1 and B=2
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip');
 $d = Skein\backends()['ggml'] ?? [];
@@ -7,7 +7,7 @@ if (!array_filter($d, fn($x) => str_contains($x, 'vulkan') || str_contains($x, '
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{quantize, cast, matmul, mul, tanh, sigmoid, add, maximum};
 
 $devs = Skein\backends()['ggml'];
@@ -28,11 +28,11 @@ $x = new Input('x', DType::Float32, ['batch', $K]);
 $Q = fn($v) => cast(quantize($v), DType::Float32);
 $a = tanh(mul(matmul($Q(mul($x, 1.0)), $w), 0.01));                 // stage 0 (pinned by tanh): 0 quantised, tanh(0.186) exact
 $b = sigmoid(add(mul(matmul($Q(mul(maximum($x, 0.0), 2.0)), $w), 0.01), $a)); // stage 1 (pinned by maximum and sigmoid): its product 0 quantised, 0.372 exact
-$g = (new Graph(['a' => $a, 'b' => $b]))->withBackend('auto', ['devices' => ["ggml:$q", "ggml:$f"], 'placement' => 'pipeline',
-    'pins' => ['tanh' => "ggml:$q", 'maximum' => "ggml:$f", 'sigmoid' => "ggml:$f"], 'async_min_ns' => 0]);
-$g->config(['numerics' => 'auto']);
-$what = function (Graph $g, int $B) use ($rows) {
-    [$ta, $tb] = $g->compute(['x' => $rows($B)]);
+$g = new Graph(['a' => $a, 'b' => $b]);
+$p = new Project(backend: 'auto', options: ['devices' => ["ggml:$q", "ggml:$f"], 'placement' => 'pipeline',
+    'pins' => ['tanh' => "ggml:$q", 'maximum' => "ggml:$f", 'sigmoid' => "ggml:$f"], 'async_min_ns' => 0], numerics: 'auto');
+$what = function (Project $p, int $B) use ($g, $rows) {
+    [$ta, $tb] = $p->compute($g, ['x' => $rows($B)]);
     $host = fn($t) => array_values(unpack('g*', $t->to(Buffers\CpuDevice::get())->buffer->toString()));
     $out = [];
     foreach ([0, $B - 1] as $r) {
@@ -42,30 +42,25 @@ $what = function (Graph $g, int $B) use ($rows) {
     }
     return implode(' ', array_unique($out));
 };
-$names = fn(Graph $g) => implode(', ', array_map(fn($s) => $s['numerics'] ?? '-', $g->config()['stages']));
-foreach ([1, 2] as $B) echo "auto B=$B: ", $what($g, $B), "\n";
-echo "stages: ", $names($g), " (on ", implode(', ', array_map(fn($s) => $s['device'] === $q ? 'Q' : 'F', $g->stats()['pipeline']['stages'])), ")\n";
-$g->config(['stages' => [0 => ['numerics' => 'exact']]]);
-foreach ([1, 2] as $B) echo "stage 0 pinned exact B=$B: ", $what($g, $B), "\n";
-echo "stages: ", $names($g), "\n";
-$g->config(['stages' => [0 => ['numerics' => null]], 'numerics' => 'llama.cpp']);
-foreach ([1, 2] as $B) echo "llama.cpp B=$B: ", $what($g, $B), "\n";
-$g->config(['numerics' => 'exact']);
-foreach ([1, 2] as $B) echo "exact B=$B: ", $what($g, $B), "\n";
-echo "stages: ", $names($g), "\n";
-$g->config(['numerics' => 'auto', 'priority' => 'balanced']);
-echo "auto, balanced: ", $what($g, 2), "\n";
+foreach ([1, 2] as $B) echo "auto B=$B: ", $what($p, $B), "\n";
+echo "stages: on ", implode(', ', array_map(fn($s) => $s['device'] === $q ? 'Q' : 'F', $p->stats($g)['pipeline']['stages'])), "\n";
+$p->add($g, stages: [0 => ['numerics' => 'exact']]);
+foreach ([1, 2] as $B) echo "stage 0 pinned exact B=$B: ", $what($p, $B), "\n";
+$p->add($g, numerics: 'llama.cpp', stages: [0 => ['numerics' => null]]);
+foreach ([1, 2] as $B) echo "llama.cpp B=$B: ", $what($p, $B), "\n";
+$p->add($g, numerics: 'exact');
+foreach ([1, 2] as $B) echo "exact B=$B: ", $what($p, $B), "\n";
+$p->add($g, numerics: 'auto', prefer: 'balance');
+echo "auto, balanced: ", $what($p, 2), "\n";
 ?>
 --EXPECT--
 auto B=1: quantised/exact
 auto B=2: quantised/exact
-stages: mixed, exact (on Q, F)
+stages: on Q, F
 stage 0 pinned exact B=1: exact/exact
 stage 0 pinned exact B=2: exact/exact
-stages: exact, exact
 llama.cpp B=1: quantised/quantised
 llama.cpp B=2: quantised/quantised
 exact B=1: exact/exact
 exact B=2: exact/exact
-stages: exact, exact
 auto, balanced: exact/exact

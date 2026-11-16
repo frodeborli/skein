@@ -16,14 +16,7 @@ const char *const ps_op_names[PS_OP_ALL] = {
 	"topk",
 };
 
-static PHP_INI_MH(OnUpdateBackend)
-{
-	PSG(ini_backend) = new_value;
-	return SUCCESS;
-}
-
 PHP_INI_BEGIN()
-	PHP_INI_ENTRY("skein.backend", "", PHP_INI_ALL, OnUpdateBackend)
 	PHP_INI_ENTRY("skein.plugins", "", PHP_INI_SYSTEM, NULL)
 	PHP_INI_ENTRY("skein.pjrt_plugin", "", PHP_INI_SYSTEM, NULL)   /* the PJRT plugin of the pjrt backend (SKEIN_PJRT_PLUGIN): XLA's xla_cuda_plugin.so */
 	PHP_INI_ENTRY("skein.profile", "", PHP_INI_SYSTEM, NULL)
@@ -39,6 +32,7 @@ static PHP_GINIT_FUNCTION(skein)
 	memset(skein_globals, 0, sizeof(*skein_globals));
 	zend_hash_init(&skein_globals->leaves, 64, NULL, ptr_dtor_none, 1);
 	ZVAL_UNDEF(&skein_globals->waiter);
+	ZVAL_UNDEF(&skein_globals->default_project);
 }
 
 static PHP_GSHUTDOWN_FUNCTION(skein)
@@ -204,7 +198,6 @@ PHP_MINIT_FUNCTION(skein)
 	}
 	ps_expr_minit();
 	ps_graph_minit();
-	ps_context_minit();
 	ps_project_minit();
 	ps_onnx_minit();
 	ps_ggml_minit();
@@ -237,8 +230,8 @@ PHP_RINIT_FUNCTION(skein)
 PHP_RSHUTDOWN_FUNCTION(skein)
 {
 	ps_job_rshutdown();
-	ps_context_set_default(NULL);
-	ps_context_rshutdown();
+	zval_ptr_dtor(&PSG(default_project));   /* (the default project's object; libskein's default stays) */
+	ZVAL_UNDEF(&PSG(default_project));
 	ps_eager_rshutdown();
 	if (PSG(ctx)) sk_context_quiesce(PSG(ctx));   /* in-flight work is cancelled and waited for; cached plans (and the tensors they hold) go */
 	ps_callbacks_rshutdown();

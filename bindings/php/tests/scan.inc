@@ -41,8 +41,8 @@ function scan_check(string $backend, float $tol): void
     $fl = function ($t) { $o = []; $a = [$t->to(Buffers\CpuDevice::get())->toArray()]; array_walk_recursive($a, function ($x) use (&$o) { $o[] = $x; }); return $o; };
     foreach ($cases as $name => [$a, $u]) {
         $ga = new Graph($a); $gb = new Graph($u);
-        $ra = array_combine(array_keys($a), $ga->withBackend($backend)->compute($in));
-        $rb = array_combine(array_keys($u), $gb->withBackend($backend)->compute($in));
+        $ra = array_combine(array_keys($a), (new Skein\Project(backend: $backend))->compute($ga, $in));
+        $rb = array_combine(array_keys($u), (new Skein\Project(backend: $backend))->compute($gb, $in));
         $worst = 0.0;
         foreach (['l', 'gW', 'gh', 'gs'] as $k) foreach (array_map(null, $fl($ra[$k]), $fl($rb[$k])) as [$p, $q]) $worst = max($worst, abs($p - $q) / (1 + abs($q)));
         printf("%s: the loss and the gradients of W, h0 and s %s; stacked %s\n", $name, $worst <= $tol ? 'as unrolled' : "off by $worst", json_encode($ra['ys']->shape->toArray()));

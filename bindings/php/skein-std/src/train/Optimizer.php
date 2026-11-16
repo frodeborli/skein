@@ -16,13 +16,9 @@ use function Skein\{cast, grad, sum, sqrt, minimum};
  */
 abstract class Optimizer
 {
-    /** the context of the graphs graph(), gradients() and apply() make (Graph::withContext(): priority, matmul precision, ...); null: the default */
-    public ?\Skein\Context $context = null;
+    /** the project step() and stepAccumulated() run their graphs in (where and how: Project::add() settings); null: the default */
+    public ?\Skein\Project $project = null;
 
-    private function underContext(Graph $g): Graph
-    {
-        return $this->context ? $g->withContext($this->context) : $g;
-    }
 
     /** global-norm gradient clipping (null: none; every optimizer's constructor takes it as clipNorm:); the value is an input too ("<prefix>.max_norm") */
     public ?float $clipNorm = null;
@@ -145,7 +141,7 @@ abstract class Optimizer
      */
     public function graph(Expression $loss, array $params, array $also = []): Graph
     {
-        if (!$this->lossScaler) return $this->underContext(new Graph(['loss' => $loss] + $this->updates($params, grad($loss, $params)) + $also));
+        if (!$this->lossScaler) return (new Graph(['loss' => $loss] + $this->updates($params, grad($loss, $params)) + $also));
         /* loss scaling: the gradients of loss * scale (in Float32), divided by the scale; a step with a gradient that is not finite keeps every
          * parameter and state as it was, and says so in "finite" */
         $scale = cast($this->h('loss_scale'), DType::Float32);
@@ -161,7 +157,7 @@ abstract class Optimizer
             $old = $params[$k] ?? $this->stateInputs[$k];   /* (a state: the Input updates() read) */
             $out[$k] = \Skein\where($finite, $v, $old);
         }
-        return $this->underContext(new Graph(['loss' => $loss, 'finite' => cast($finite, DType::Float32)] + $out + $also));
+        return (new Graph(['loss' => $loss, 'finite' => cast($finite, DType::Float32)] + $out + $also));
     }
 
     /**
@@ -172,7 +168,7 @@ abstract class Optimizer
     {
         $out = ['loss' => $loss];
         foreach (grad($loss, $params) as $name => $g) $out["grad.$name"] = new Input("grad.$name", $g->dtype, $g->shape->toArray()) + $g;
-        return $this->underContext(new Graph($out));
+        return (new Graph($out));
     }
 
     /** Gradient accumulation, the second graph: the update from the accumulated gradients divided by their count ("<prefix>.accumulated") */
@@ -181,7 +177,7 @@ abstract class Optimizer
         $n = $this->h('accumulated');
         $grads = [];
         foreach ($params as $name => $p) $grads[$name] = new Input("grad.$name", $p->dtype, $p->shape->toArray()) / cast($n, $p->dtype);
-        return $this->underContext(new Graph($this->updates($params, $grads)));
+        return (new Graph($this->updates($params, $grads)));
     }
 
     /** zeros for the state of the parameters' values */
@@ -213,7 +209,7 @@ abstract class Optimizer
         }
         $finite = null;
         if (isset($graph->outputs['finite'])) $into['finite'] = $finite = (new Buffer(4))->view(DType::Float32, []);
-        $graph->computeInto($into, array_intersect_key($values + $state + $data + $this->inputs($t), $graph->inputs));   /* (Parameters bind themselves: not inputs) */
+        ($this->project ?? \Skein\Project::default())->computeInto($graph, $into, array_intersect_key($values + $state + $data + $this->inputs($t), $graph->inputs));   /* (Parameters bind themselves: not inputs) */
         if ($finite && $this->lossScaler) $this->lossScaler->update($finite->value > 0);
         return (float)$loss->value;
     }
@@ -230,7 +226,7 @@ abstract class Optimizer
         $l = 0.0;
         foreach ($batches as $data) {
             $loss = (new Buffer(8))->view($gradients->outputs['loss']->dtype, []);
-            $gradients->computeInto(['loss' => $loss] + $acc, array_intersect_key($values + $acc + $data, $gradients->inputs));
+            ($this->project ?? \Skein\Project::default())->computeInto($gradients, ['loss' => $loss] + $acc, array_intersect_key($values + $acc + $data, $gradients->inputs));
             $l += (float)$loss->value;
         }
         $into = [];
@@ -238,7 +234,7 @@ abstract class Optimizer
             $into[$name] = $v;
             foreach ($this->slots() as $k) if (isset($state["$k.$name"])) $into["$k.$name"] = $state["$k.$name"];
         }
-        $apply->computeInto($into, array_intersect_key($values + $state + $acc + $this->inputs($t, count($batches)), $apply->inputs));
+        ($this->project ?? \Skein\Project::default())->computeInto($apply, $into, array_intersect_key($values + $state + $acc + $this->inputs($t, count($batches)), $apply->inputs));
         return $l / count($batches);
     }
 }

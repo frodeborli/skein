@@ -17,7 +17,7 @@ if (!getenv('SKEIN_GGUF_DIR') || !getenv('SKEIN_LLAMA_GREEDY')) {
 
 function gguf_steps(string $file, int $n, string $prompt): array
 {
-    $model = Skein\models\load($file, DType::Float32);
+    $model = Skein\models\load($file, DType::Float32, project: P());
     $tok = Skein\tokenizers\load($file);
     $p = $tok->encode($prompt);
     $gen = new Generator($model, 64, ['backend' => 'reference']);

@@ -29,7 +29,7 @@ echo count($gb->inputs), ' ', S($gb->compute([])[1]), "\n";
 // a non-contiguous input is copied
 echo S($g->compute(['x' => T(DType::Float32, [4, 2], [1, -1, 2, -2, 3, -3, 4, -4])->buffer->view(DType::Float32, [2, 4], [1, 2])])[1]), "\n";
 // the model is Expressions: any backend runs it (here the reference backend)
-echo json_encode(array_map(fn($t) => $t->jsonSerialize(), $g->withBackend('reference')->compute(['x' => $x]))), "\n";
+echo json_encode(array_map(fn($t) => $t->jsonSerialize(), (new Skein\Project(backend: 'reference'))->compute($g, ['x' => $x]))), "\n";
 // it can be inspected: the nodes of the model are primitives
 $names = [];
 for ($e = $g->outputs['s']; $e->op !== Skein\Op::Input; $e = $e->operands[0]) $names[] = $e->op->name . json_encode($e->attributes);

@@ -5,7 +5,7 @@ ggml: Float32 products at matmul precision 'highest' on every ggml device (round
 --FILE--
 <?php
 use Buffers\{Buffer, DType, Tensor};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 
 function t(array $shape, array $v): Tensor { return Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, $shape); }
 function flat(Tensor $t): array
@@ -41,10 +41,11 @@ $cases = [
 ];
 $bad = 0;
 foreach (Skein\backends()['ggml'] as $d) {
+    $pd = new Project(backend: 'ggml', options: ['device' => $d]);
     foreach ($cases as $name => [$as, $av, $bs, $bv]) {
         $a = new Input('a', DType::Float32, $as); $b = new Input('b', DType::Float32, $bs);
-        $g = (new Graph(['hi' => Skein\matmul($a, $b, 'highest'), 'lo' => Skein\matmul($a, $b, 'high')]))->withBackend('ggml', ['device' => $d]);
-        [$hi, $lo] = array_map('flat', $g->compute(['a' => t($as, $av), 'b' => t($bs, $bv)]));
+        $g = new Graph(['hi' => Skein\matmul($a, $b, 'highest'), 'lo' => Skein\matmul($a, $b, 'high')]);
+        [$hi, $lo] = array_map('flat', $pd->compute($g, ['a' => t($as, $av), 'b' => t($bs, $bv)]));
         [$want, $mag] = product($av, $as, $bv, $bs);
         $eh = $el = 0.0;
         foreach ($want as $k => $w) { $eh = max($eh, abs($hi[$k] - $w) / $mag[$k]); $el = max($el, abs($lo[$k] - $w) / $mag[$k]); }
@@ -54,10 +55,10 @@ foreach (Skein\backends()['ggml'] as $d) {
     /* an operand that is a view at an odd offset (a slice of a row), and infinities and NaN */
     $x = new Input('x', DType::Float32, [5, 7]); $y = new Input('y', DType::Float32, [6, 4]);
     $v = Skein\slice($x, [[1, 5], [1, 7]]);   /* [4, 6], starting at element 8 */
-    $g = (new Graph(['p' => Skein\matmul($v, $y, 'highest')]))->withBackend('ggml', ['device' => $d]);
+    $g = new Graph(['p' => Skein\matmul($v, $y, 'highest')]);
     $xv = vals(35, 3, 9); $yv = vals(24, 3, 10);
     $xv[8] = INF; $xv[16] = NAN; $yv[3] = 0.0; $yv[7] = 0.0;   /* row 0 of the view starts with inf (times 0 in column 3: NaN), row 1 has a NaN */
-    $got = flat($g->compute(['x' => t([5, 7], $xv), 'y' => t([6, 4], $yv)])[0]);
+    $got = flat($pd->compute($g, ['x' => t([5, 7], $xv), 'y' => t([6, 4], $yv)])[0]);
     $sv = []; for ($i = 1; $i < 5; $i++) for ($k = 1; $k < 7; $k++) $sv[] = $xv[$i * 7 + $k];
     [$want, $mag] = product($sv, [4, 6], $yv, [6, 4]);
     foreach ($want as $k => $w) {

@@ -13,29 +13,29 @@ $x = new Input('x', DType::Float64, [2]);
 $g = new Graph(['y' => add(softplus($x), silu($x))]);
 $in = ['x' => T(DType::Float64, [2], [1, 2])];
 bgt_set_claims([]);
-$g->withBackend('test')->compute($in);
+(new Skein\Project(backend: 'test'))->compute($g, $in);
 $decomposed = bgt_stats()['nsteps'];
 bgt_set_claims(['softplus', 'silu']);
-$g->withBackend('test')->compute($in);
+(new Skein\Project(backend: 'test'))->compute($g, $in);
 $whole = bgt_stats()['nsteps'];
 echo "steps: decomposed $decomposed, claimed $whole\n";
 bgt_set_claims(['silu']);
-$g->withBackend('test')->compute($in);
+(new Skein\Project(backend: 'test'))->compute($g, $in);
 echo "softplus decomposed, silu whole: ", bgt_stats()['nsteps'], "\n";
 // the reference backend claims nothing: the decompositions are the definition
-echo json_encode($g->withBackend('reference')->compute($in)[0]->jsonSerialize()), "\n";
+echo json_encode((new Skein\Project(backend: 'reference'))->compute($g, $in)[0]->jsonSerialize()), "\n";
 // require_kernels: a decomposition is an error
 bgt_set_claims(['silu']);
-echo E(fn() => $g->withBackend('test', ['require_kernels' => true])->compute($in)), "\n";
+echo E(fn() => (new Skein\Project(backend: 'test', options: ['require_kernels' => true]))->compute($g, $in)), "\n";
 bgt_set_claims(['softplus', 'silu']);
-$g->withBackend('test', ['require_kernels' => true])->compute($in);
+(new Skein\Project(backend: 'test', options: ['require_kernels' => true]))->compute($g, $in);
 echo "require_kernels with every one claimed: ran\n";
 // placement: the stages report how each named operation ran
-$p = $g->withBackend('test', ['devices' => ['test:test:0' => '1G']]);
+$p = new Skein\Project(backend: 'test', options: ['devices' => ['test:test:0' => '1G']]);
 bgt_set_claims(['silu']);
-$p->compute($in);
-$p->compute($in);
-$ran = $p->placement($in)['ran'];
+$p->compute($g, $in);
+$p->compute($g, $in);
+$ran = $p->placement($g, $in)['ran'];
 echo count($ran), ' ', $ran[0]['target'], ' ', json_encode($ran[0]['named']), "\n";
 ?>
 --EXPECT--

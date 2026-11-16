@@ -6,7 +6,7 @@ ggml: MXFP4 and NVFP4 weights (quantized(), as load() converts gpt-oss / compres
 <?php
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{quantized, cast, matmul, permute_dims};
 
 $K = 256; $N = 32;
@@ -24,8 +24,8 @@ foreach (['mxfp4' => [32, 17], 'nvfp4' => [64, 36]] as $f => [$bs, $bb]) {
     foreach ([1, 5] as $T) {
         $x = nop_rand([$T, $K], 2);
         $g = new Graph(['y' => matmul(new Input('x', DType::Float32, [$T, $K]), permute_dims(cast($w, DType::Float32), [1, 0]))]);
-        $want = nop_flat($g->withBackend('reference')->compute(['x' => $x])[0]);
-        $got = nop_flat($g->withBackend('ggml', ['device' => 'ggml-cpu:0'])->compute(['x' => $x])[0]);
+        $want = nop_flat((new Project(backend: 'reference'))->compute($g, ['x' => $x])[0]);
+        $got = nop_flat((new Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']))->compute($g, ['x' => $x])[0]);
         $m = max(array_map('abs', $want));
         $d = 0; foreach ($want as $i => $v) $d = max($d, abs($v - $got[$i]));
         echo "$f T=$T: ", $d <= 1e-6 * $m ? 'within 1e-6' : "differs by $d of $m", "\n";

@@ -1,57 +1,56 @@
 --TEST--
-Graph::config(): the graph's shared settings, changed in place (batching, max_batch, max_batch_tokens, priority, matmul_precision, deterministic, fused_kernels, per-stage limits); the resolved settings returned and taken back; a Context as a bundle; a precision change compiles its plan at the next run; derived graphs start with a copy; compute() takes no Context
+Project::add() overrides and Project::settings(): a recipe's own settings over the project's (batching, max_batch, max_batch_tokens, prefer, matmul_precision, deterministic, fused_kernels, per-stage limits), with their sources; refused values change nothing; a precision change compiles its plan at the next run; a Project's settings as a bundle; a second add() changes what a shared recipe gives
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Context, Graph, Input};
+use Skein\{Graph, Input, Project};
 $x = new Input('x', DType::Float32, [2, 2]);
-$g = (new Graph(['y' => Skein\matmul($x, $x)]))->withBackend('reference');
+$g = new Graph(['y' => Skein\matmul($x, $x)]);
 $in = ['x' => Buffer::fromString(pack('g*', 1, 2, 3, 4))->view(DType::Float32, [2, 2])];
-echo json_encode($g->config()), "\n";
-echo json_encode($g->config(['max_batch' => 4, 'max_batch_tokens' => 512, 'stages' => [1 => ['max_batch' => 2], 'ggml-cuda:0' => ['max_batch_tokens' => 64]]])), "\n";
-$g->config(['max_batch_tokens' => null, 'stages' => [1 => ['max_batch' => null]]]);
-echo json_encode($g->config()), "\n";
-foreach ([['max_batch' => -1], ['quick' => 1], ['batching' => 'sometimes'], ['stages' => [0 => ['priority' => 'fastest']]], ['require_kernels' => true], ['max_batch' => [1]]] as $bad) {
-    try { $g->config($bad); echo "accepted\n"; } catch (ValueError | TypeError $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
+$p = new Project(backend: 'reference');
+$vals = fn(Project $p, Graph $g) => json_encode(array_map(fn($v) => $v['value'], array_diff_key($p->settings($g), ['devices' => 1])));
+echo $vals($p, $g), "\n";
+$p->add($g, maxBatch: 4, maxBatchTokens: 512, stages: [1 => ['max_batch' => 2], 'ggml-cuda:0' => ['max_batch_tokens' => 64]]);
+echo $vals($p, $g), "\n";
+echo json_encode(array_map(fn($v) => $v['source'], array_intersect_key($p->settings($g), ['max_batch' => 1, 'prefer' => 1, 'stage.1.max_batch' => 1]))), "\n";
+$p->add($g, maxBatchTokens: 0);
+echo $vals($p, $g), "\n";
+foreach ([['maxBatch' => -1], ['batching' => 'sometimes'], ['stages' => [0 => ['prefer' => 'speed']]], ['prefer' => 'fastest'], ['stages' => [0 => ['quick' => 1]]]] as $bad) {
+    try { $p->add($g, ...$bad); echo "accepted\n"; } catch (ValueError | TypeError $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
 }
-echo json_encode($g->config()), "\n";   // (nothing of a refused call changed)
+echo $vals($p, $g), "\n";   // (nothing of a refused call changed)
 // the precision: the next run compiles the plan of the new settings
-$g->compute($in);
-$g->config(['matmul_precision' => 'highest']);
-$g->compute($in);
-echo json_encode(array_map(fn($p) => [$p['policy']['matmul_precision'], $p['runs']], $g->stats()['plans'])), "\n";
-// a Context as a bundle of settings; one that says where to run is refused
-$g->config(new Context(priority: 'accurate')->withBatching('off', 3));
-echo json_encode($g->config()), "\n";
-try { $g->config(new Context(backend: 'reference')); } catch (ValueError $e) { echo $e->getMessage(), "\n"; }
-// a derived graph starts with a copy; each is configured on its own from then on
-$h = $g->withBackend('reference');
-$g->config(['max_batch' => 6]);
-echo $h->config()['max_batch'], ' ', $g->config()['max_batch'], "\n";
-// the resolved settings pin another graph exactly
-$k = (new Graph(['y' => Skein\matmul($x, $x)]))->withBackend('reference');
-echo $k->config($g->config()) === $g->config() ? 'pinned' : 'differs', "\n";
+$p->compute($g, $in);
+$p->add($g, matmulPrecision: 'highest');
+$p->compute($g, $in);
+echo json_encode(array_map(fn($q) => [$q['policy']['matmul_precision'], $q['runs']], $p->stats($g)['plans'])), "\n";
+// a Project as a bundle of settings: what prefer implies, and where each setting came from
+$b = new Project(backend: 'reference', prefer: 'accuracy', batching: 'off', maxBatch: 3);
+echo json_encode(array_map(fn($v) => [$v['value'], $v['source']], array_intersect_key($b->settings($g), ['prefer' => 1, 'matmul_precision' => 1, 'deterministic' => 1, 'fused_kernels' => 1, 'batching' => 1, 'max_batch' => 1]))), "\n";
+try { new Project(prefer: 'quick'); } catch (ValueError $e) { echo $e->getMessage(), "\n"; }
+// a shared recipe: a second add() changes what it gives, in the project it was added to only
+$h = new Graph(['y' => Skein\matmul($x, $x)]);
+$p->add($h, maxBatch: 3);
+$p->add($h, maxBatch: 6);
+echo $p->settings($h)['max_batch']['value'], ' ', $b->settings($h)['max_batch']['value'], "\n";
 // compute() carries no settings
-try { $g->compute($in, context: new Context()); } catch (Error $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
-try { $g->computeInto(['y' => $in['x']], $in, new Context()); } catch (Error $e) { echo get_class($e), "\n"; }
+try { $p->compute($g, $in, 1); } catch (Error $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
 ?>
 --EXPECT--
-{"priority":"fastest","matmul_precision":"medium","deterministic":false,"fused_kernels":true,"numerics":null,"batching":"dynamic","max_batch":8,"max_batch_tokens":0,"stages":[]}
-{"priority":"fastest","matmul_precision":"medium","deterministic":false,"fused_kernels":true,"numerics":null,"batching":"dynamic","max_batch":4,"max_batch_tokens":512,"stages":{"1":{"max_batch":2},"ggml-cuda:0":{"max_batch_tokens":64}}}
-{"priority":"fastest","matmul_precision":"medium","deterministic":false,"fused_kernels":true,"numerics":null,"batching":"dynamic","max_batch":4,"max_batch_tokens":0,"stages":{"ggml-cuda:0":{"max_batch_tokens":64}}}
-ValueError: max_batch is a number of rows (0: the default), not '-1'
-ValueError: sk_graph_config(): no setting 'quick' (batching, max_batch, max_batch_tokens, priority, matmul_precision, deterministic, fused_kernels, numerics, stage.<stage>.<key>)
-ValueError: batching is 'dynamic' or 'off', not 'sometimes'
-ValueError: sk_graph_config(): a stage has max_batch, max_batch_tokens and numerics of its own, not 'priority'
-ValueError: config(): require_kernels is a setting of a graph's backend (withBackend(), withContext()), not a shared one
-TypeError: config(): 'max_batch' is array, not a setting's value (int, bool, string or null)
-{"priority":"fastest","matmul_precision":"medium","deterministic":false,"fused_kernels":true,"numerics":null,"batching":"dynamic","max_batch":4,"max_batch_tokens":0,"stages":{"ggml-cuda:0":{"max_batch_tokens":64}}}
+{"backend":"reference","batching":"dynamic","deterministic":false,"fused_kernels":true,"matmul_precision":"medium","max_batch":8,"max_batch_tokens":0,"prefer":"speed"}
+{"backend":"reference","batching":"dynamic","deterministic":false,"fused_kernels":true,"matmul_precision":"medium","max_batch":4,"max_batch_tokens":512,"prefer":"speed","stage.1.max_batch":2,"stage.ggml-cuda:0.max_batch_tokens":64}
+{"max_batch":"add()","prefer":"what prefer implies","stage.1.max_batch":"add()"}
+{"backend":"reference","batching":"dynamic","deterministic":false,"fused_kernels":true,"matmul_precision":"medium","max_batch":4,"max_batch_tokens":0,"prefer":"speed","stage.1.max_batch":2,"stage.ggml-cuda:0.max_batch_tokens":64}
+ValueError: add(): max_batch is a whole number of rows, 0 or more (0: the default), not '-1'
+ValueError: add(): batching is 'dynamic' or 'off', not 'sometimes'
+ValueError: add(): 'stage.0.prefer' is not stage.<index or device>.<max_batch | max_batch_tokens | numerics>
+ValueError: add(): prefer is 'speed', 'balance' or 'accuracy', not 'fastest'
+ValueError: add(): 'stage.0.quick' is not stage.<index or device>.<max_batch | max_batch_tokens | numerics>
+{"backend":"reference","batching":"dynamic","deterministic":false,"fused_kernels":true,"matmul_precision":"medium","max_batch":4,"max_batch_tokens":0,"prefer":"speed","stage.1.max_batch":2,"stage.ggml-cuda:0.max_batch_tokens":64}
 [["highest",1]]
-{"priority":"accurate","matmul_precision":"highest","deterministic":true,"fused_kernels":false,"numerics":null,"batching":"off","max_batch":3,"max_batch_tokens":0,"stages":{"ggml-cuda:0":{"max_batch_tokens":64}}}
-config(): a Context's backend, options, devices, placement and waiter say where and how a graph runs, not its shared settings (Graph::withContext())
-3 6
-pinned
-ArgumentCountError: Skein\Graph::compute() does not accept unknown named parameters
-ArgumentCountError
+{"batching":["off","new Project()"],"deterministic":[true,"what prefer implies"],"fused_kernels":[false,"what prefer implies"],"matmul_precision":["highest","what prefer implies"],"max_batch":[3,"new Project()"],"prefer":["accuracy","new Project()"]}
+new Project(): prefer is 'speed', 'balance' or 'accuracy', not 'quick'
+6 3
+TypeError: An output name must be of type string, int given

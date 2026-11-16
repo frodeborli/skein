@@ -37,39 +37,34 @@ final class R58Mlp extends Expression
 t('round 58: Expression::compute() from fibers coalesces as Graph::compute() does (one graph per recipe: one plan, one queue): fibers computing one model, and models built alike on the same Parameters, run in fewer runs than calls, and each gets its own rows, equal to its solo result', function () {
     if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml backend)\n"; return; }
     $dev = Skein\backends()['ggml'][0];
-    $prev = Skein\Context::default();
-    Skein\Context::setDefault((new Skein\Context(priority: 'accurate'))->withDeterministic(false)->withBackend('ggml', ['device' => $dev, 'async_min_ns' => 0])->withBatching('dynamic', 16));   // (async_min_ns 0: every run asynchronous, however small)
-    try {
-        $x = new Input('x', DType::Float32, ['batch', 8]);
-        $model = new R58Mlp($x);
-        $rows = fn(int $k) => r58_f32(array_map(fn($i) => sin($k * 8 + $i), range(0, 15)), [2, 8]);
-        $solo = [];
-        for ($k = 0; $k < 6; $k++) $solo[$k] = r58_host($model->compute(['x' => $rows($k)]));
-        $before = $model->stats()['batching'] ?? null;
-        check($before !== null && $before['enabled'], 'batching enabled: ' . json_encode($before));
-        /* six fibers on the one model; then six on models built alike (the same layers' Parameters, a new Expression each) */
-        $alike = fn() => Skein\add($model->fc2, 0.0);
-        foreach (['one model' => fn() => $model, 'built alike' => $alike] as $what => $make) {
-            $b0 = $make()->stats()['batching'];
-            $fns = [];
-            for ($k = 0; $k < 6; $k++) $fns[$k] = function () use ($k, $make, $rows) { return r58_host($make()->compute(['x' => $rows($k)])); };
-            [$res] = run_fibers($fns);
-            $b1 = $make()->stats()['batching'];
-            $runs = $b1['coalesced_runs'] - $b0['coalesced_runs'];   // (runs of several calls, and those calls; a call that ran alone counts in neither)
-            $calls = $b1['coalesced_calls'] - $b0['coalesced_calls'];
-            $total = $runs + 6 - $calls;
-            check($runs >= 1 && $total < 6, "$what: 6 calls in $total runs ($calls of them coalesced into $runs)");
-            echo "     ($what: 6 calls in $total runs)\n";
-            foreach ($res as $k => $r) {
-                $d = 0.0;
-                foreach (array_merge(...$r) as $i => $v) $d = max($d, abs($v - array_merge(...$solo[$k])[$i]));
-                check($d < 1e-5, "$what: fiber $k's rows differ from its solo result by $d");
-            }
+    $p = new Skein\Project(prefer: 'accuracy', deterministic: false, backend: 'ggml', options: ['device' => $dev, 'async_min_ns' => 0], batching: 'dynamic', maxBatch: 16);   // (async_min_ns 0: every run asynchronous, however small)
+    $x = new Input('x', DType::Float32, ['batch', 8]);
+    $model = new R58Mlp($x);
+    $rows = fn(int $k) => r58_f32(array_map(fn($i) => sin($k * 8 + $i), range(0, 15)), [2, 8]);
+    $solo = [];
+    for ($k = 0; $k < 6; $k++) $solo[$k] = r58_host($p->compute($model, ['x' => $rows($k)]));
+    $before = $p->stats($model)['batching'] ?? null;
+    check($before !== null && $before['enabled'], 'batching enabled: ' . json_encode($before));
+    /* six fibers on the one model; then six on models built alike (the same layers' Parameters, a new Expression each) */
+    $alike = fn() => Skein\add($model->fc2, 0.0);
+    foreach (['one model' => fn() => $model, 'built alike' => $alike] as $what => $make) {
+        $b0 = $p->stats($make())['batching'];
+        $fns = [];
+        for ($k = 0; $k < 6; $k++) $fns[$k] = function () use ($k, $make, $rows, $p) { return r58_host($p->compute($make(), ['x' => $rows($k)])); };
+        [$res] = run_fibers($fns);
+        $b1 = $p->stats($make())['batching'];
+        $runs = $b1['coalesced_runs'] - $b0['coalesced_runs'];   // (runs of several calls, and those calls; a call that ran alone counts in neither)
+        $calls = $b1['coalesced_calls'] - $b0['coalesced_calls'];
+        $total = $runs + 6 - $calls;
+        check($runs >= 1 && $total < 6, "$what: 6 calls in $total runs ($calls of them coalesced into $runs)");
+        echo "     ($what: 6 calls in $total runs)\n";
+        foreach ($res as $k => $r) {
+            $d = 0.0;
+            foreach (array_merge(...$r) as $i => $v) $d = max($d, abs($v - array_merge(...$solo[$k])[$i]));
+            check($d < 1e-5, "$what: fiber $k's rows differ from its solo result by $d");
         }
-        check($model->stats()['plans'] !== [] && count($model->stats()['plans']) <= 2, 'one plan for the recipe (plus the specialised one of its shape)');
-    } finally {
-        Skein\Context::setDefault($prev);
     }
+    check($p->stats($model)['plans'] !== [] && count($p->stats($model)['plans']) <= 2, 'one plan for the recipe (plus the specialised one of its shape)');
 });
 
 t('round 58: a Callback runs between the compiled parts on every backend (the reference, each ggml device, pjrt): a chain of a fixed stage, a callback and a fixed Clamp stage gives the same numbers everywhere; a data source (a Closure without parameters) too', function () {
@@ -82,8 +77,8 @@ t('round 58: a Callback runs between the compiled parts on every backend (the re
     $src = Expression::of(fn(): Tensor => r58_f32([1, 2, 3], [3]), new Mul(null, 2.0));
     $x = r58_f32([1, 2, 3, 4], [2, 2]);
     foreach (r58_targets() as $label => $target) {
-        $g = (new Graph(['y' => $e, 's' => $src]))->withBackend('auto', ['devices' => [$target]]);
-        [$y, $s] = $g->compute(['x' => $x], 'y', 's');
+        $g = new Graph(['y' => $e, 's' => $src]);
+        [$y, $s] = (new Skein\Project(prefer: 'accuracy', backend: 'auto', options: ['devices' => [$target]]))->compute($g, ['x' => $x], 'y', 's');
         check(r58_host($y) === [[15.0, -15.0], [15.0, -15.0]] || r58_host($y) === [[15, -15], [15, -15]], "$label: " . json_encode(r58_host($y)));
         check(r58_host($s) == [2, 4, 6], "$label: the data source " . json_encode(r58_host($s)));
     }
@@ -93,10 +88,10 @@ t('round 58: a Callback runs between the compiled parts on every backend (the re
 t('round 58: holes without a declared type run on the devices (regression: a program with an untyped input was planned untyped, no ggml device claimed its operations, and the placement failed or fell back to the reference)', function () {
     if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml backend)\n"; return; }
     $l = new Linear(2, 3, rng: new Rng(seed: 1));   // a hole 'x' of no declared type
-    $want = r58_host((new Graph(['y' => $l]))->withBackend('reference')->compute(['x' => r58_f32([1, 2], [1, 2])])[0]);
+    $want = r58_host(Skein\internal\reference()->compute(new Graph(['y' => $l]), ['x' => r58_f32([1, 2], [1, 2])])[0]);
     foreach (Skein\backends()['ggml'] as $d) {
         if (str_starts_with($d, 'ggml-rpc')) continue;
-        [$y] = (new Graph(['y' => $l]))->withBackend('auto', ['devices' => ["ggml:$d"]])->compute(['x' => r58_f32([1, 2], [1, 2])]);
+        [$y] = (new Skein\Project(prefer: 'accuracy', backend: 'auto', options: ['devices' => ["ggml:$d"]]))->compute(new Graph(['y' => $l]), ['x' => r58_f32([1, 2], [1, 2])]);
         $got = r58_host($y);
         check(abs($got[0][0] - $want[0][0]) < 1e-5 && abs($got[0][2] - $want[0][2]) < 1e-5, "$d: " . json_encode($got) . ' vs ' . json_encode($want));
     }
@@ -126,12 +121,12 @@ t('round 58: Parameter names come from the property paths (nested layers and arr
     check(array_keys(state_dict($a)) === ['blocks.0.fc.weight', 'blocks.0.fc.bias', 'blocks.1.fc.weight', 'blocks.1.fc.bias', 'out.weight', 'out.bias'], json_encode(array_keys(state_dict($a))));
     $b = $make(50);
     $x = r58_f32(range(1, 8), [2, 4]);
-    check(r58_host($a->compute(['x' => $x])) !== r58_host($b->compute(['x' => $x])), 'other seeds: other outputs');
+    check(r58_host(P()->compute($a, ['x' => $x])) !== r58_host(P()->compute($b, ['x' => $x])), 'other seeds: other outputs');
     $file = sys_get_temp_dir() . '/r58-state-' . getmypid() . '.safetensors';
     Skein\safetensors\save(state_dict($a), $file);
     load_state_dict($b, $file);
     unlink($file);
-    check(r58_host($a->compute(['x' => $x])) === r58_host($b->compute(['x' => $x])), 'loaded: the same outputs');
+    check(r58_host(P()->compute($a, ['x' => $x])) === r58_host(P()->compute($b, ['x' => $x])), 'loaded: the same outputs');
 });
 
 t('round 58: a Trainer warns when a Parameter reaches the output only through a callback (gradients stop there: it would never learn), and trains a chain with a callback at its end', function () {
@@ -140,7 +135,7 @@ t('round 58: a Trainer warns when a Parameter reaches the output only through a 
     $msgs = [];
     set_error_handler(function ($no, $msg) use (&$msgs) { $msgs[] = $msg; return true; });
     /* the Linear before the callback is behind it: a warning that names its Parameters; $w after it is not */
-    $t = new Trainer(Expression::of($l, fn(Tensor $t) => $t, new Mul(null, $w)), loss: fn($o, $b) => mse_loss($o, $b['y']), optimizer: new SGD(lr: 0.1), backend: 'reference');
+    $t = new Trainer(Expression::of($l, fn(Tensor $t) => $t, new Mul(null, $w)), loss: fn($o, $b) => mse_loss($o, $b['y']), optimizer: new SGD(lr: 0.1), backend: 'reference', project: P());
     restore_error_handler();
     check(count($msgs) === 1 && str_contains($msgs[0], 'only through a callback') && substr_count($msgs[0], 'parameter.') === 2, json_encode($msgs));
     $batch = ['x' => r58_f32([1, 2, 3, 4], [2, 2]), 'y' => r58_f32([0, 0, 0, 0], [2, 2])];

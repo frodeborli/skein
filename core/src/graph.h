@@ -106,7 +106,7 @@ bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const st
 /* the nodes of b that read an activation quantisation back (a cast of a cast to Q8_1): what substitute() with them in `expand` removes (each one
  * becomes the quantised value's source, cast to its dtype) */
 std::set<const sk_expr *> q8_1_readbacks(const Bound *b);
-/* whether a program under numerics `num` (SK_NUMERICS_*) and priority `prio` keeps its activation quantisations on backend be's device (empty: the
+/* whether a program under numerics `num` (SK_NUMERICS_*) and prefer `prio` keeps its activation quantisations on backend be's device (empty: the
  * backend's first) */
 bool keeps_q8_1(int32_t num, int32_t prio, BackendRec *be, const std::string &device);
 /* does the backend claim step i of p (a named operation or an external node)? why: the reason when not */
@@ -199,6 +199,9 @@ struct sk_graph {
 	std::string proj_name;                     /* its name there ("": the metadata's "model", else "graph") */
 	int proj_rank = 1;                         /* SK_RANK_* */
 	std::atomic<bool> in_default{false};       /* the default project counts it (its holder goes with the graph) */
+	std::mutex rt_mu;                          /* (runtimes, added_in) */
+	std::map<std::pair<const sk_project *, uint64_t>, sk_graph *> runtimes;   /* a recipe's: the graphs projects run for it (sk_project_graph; held) */
+	std::vector<sk_project *> added_in;        /* the projects it was added to (sk_project_add; not held) */
 	std::mutex last_mu;
 	std::weak_ptr<sk::Compiled> last_c;        /* the plan of its last run, and the tensors bound to it (sk_graph_memory()) */
 	std::vector<sk::StateRef> last_state;
@@ -240,10 +243,13 @@ void lease_end(Lease &lease, const sk_graph *g);
 void lease_unwait(sk_graph *g, std::shared_ptr<void> &token);
 extern void (*lease_wake)(void *job);
 void project_forget(sk_graph *g);          /* (sk_graph_release) */
+void project_forget_recipe(sk_graph *g);   /* (sk_graph_release: a recipe's projects and graphs) */
 sk_status project_compile_failed(sk_graph *g, sk_status st);   /* a plan that did not fit its device when compiled: in a project, the holders */
 bool project_make_room(sk_graph *g);       /* a compile ran out of device memory: an idle model's weights moved off a device (false: none) */
 std::string project_caps(const sk_graph *g);
-std::string project_cache(const sk_graph *g);   /* an explicit project's own cache directory ("": none) */   /* a placed graph in a project with budgets: {"<physical device>": bytes} ("": none) */
+std::string project_cache(const sk_graph *g);   /* an explicit project's own cache directory ("": none) */
+std::vector<std::string> project_policy(const sk_graph *g);
+void devices_rpc_env();                   /* SKEIN_DEVICES' rpc:// servers into SKEIN_GGML_RPC, before the plugins load */   /* the policy settings of the project g runs in, "key=value" (round 60) */
 
 /* placement (placement.cpp) */
 struct PlacedStage { std::string target, device, phys; uint64_t total = 0; BackendRec *be = nullptr; void *plan = nullptr; uint64_t w = 0, s = 0, a = 0, ws = 0; };

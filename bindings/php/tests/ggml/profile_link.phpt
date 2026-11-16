@@ -10,7 +10,7 @@ memory_limit=-1
 --FILE--
 <?php
 use Buffers\DType;
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 
 // the tool, in a PHP started as this one (its -n and -d extension=... options)
 $args = is_readable('/proc/self/cmdline') ? explode("\0", rtrim((string)file_get_contents('/proc/self/cmdline'), "\0"))
@@ -24,7 +24,7 @@ $checked = 0; $off = [];
 foreach ($tool as $target => $d) {
     if (empty($d['link_gbps'])) continue;   // (the CPU: no link)
     $x = new Input('x', DType::Float32, [4]);
-    $own = (new Graph(['y' => $x + 1.0]))->withBackend('auto', ['devices' => [$target]])->placement()['speeds'][$target]['link_gbps'];
+    $own = (new Project(backend: 'auto', options: ['devices' => [$target]]))->placement((new Graph(['y' => $x + 1.0])))['speeds'][$target]['link_gbps'];
     $r = $d['link_gbps'] / $own;
     $checked++;
     if (!($r > 1 / 3 && $r < 3)) $off[] = sprintf('%s: %.3g GB/s, libskein\'s probe %.3g', $target, $d['link_gbps'], $own);

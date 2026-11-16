@@ -35,7 +35,6 @@ zval *ps_waiter(void)
 {
 	void *me = EG(active_fiber) ? (void *)EG(active_fiber) : (void *)1;
 	for (uint32_t i = 0; i < PSG(n_in_waiter); i++) if (PSG(in_waiter)[i] == me) return NULL;
-	if (PSG(call_waiter)) return PSG(call_waiter);
 	if (Z_TYPE(PSG(waiter)) == IS_UNDEF) return NULL;
 	return &PSG(waiter);
 }

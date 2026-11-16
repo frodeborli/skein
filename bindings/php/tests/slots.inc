@@ -19,11 +19,11 @@ function slots_check(array $targets): void
         $pool = slots_rand([4, 3, 5], $dt, 1); $rows = slots_rand([2, 3, 5], $dt, 2);
         $g = new Graph(['y' => Skein\set_rows($in('p', $pool), new Input('i', DType::Int64, ['batch']), $in('r', $rows))]);
         $args = ['p' => $pool, 'i' => slots_i([3, 1]), 'r' => $rows];
-        $want = slots_flat($g->withBackend('reference')->compute($args)[0]);
+        $want = slots_flat((new Skein\Project(backend: 'reference'))->compute($g, $args)[0]);
         $p = slots_flat($pool); $r = slots_flat($rows);
         $exact = array_merge(array_slice($p, 0, 15), array_slice($r, 15, 15), array_slice($p, 30, 15), array_slice($r, 0, 15));
         echo "set_rows {$dt->name} reference: ", $want === $exact ? 'rows 3, 1 replaced' : 'WRONG', "\n";
-        foreach ($targets as $label => [$be, $opt]) echo "set_rows {$dt->name} $label: ", slots_flat($g->withBackend($be, $opt)->compute($args)[0]) === $want ? 'equal' : 'DIFFERENT', "\n";
+        foreach ($targets as $label => [$be, $opt]) echo "set_rows {$dt->name} $label: ", slots_flat((new Skein\Project(backend: $be, options: $opt))->compute($g, $args)[0]) === $want ? 'equal' : 'DIFFERENT', "\n";
         // a recurrent state of a pool (Qwen3_5::stateOf()): take(pool, slots), the rows at position 0 reset to a fill value, the new state written back with set_rows.
         // B = 1, 3 (one view; one gather); fills 0 and 1.5 (the ggml plugin fills those rows in place before the run); an infinity and a NaN in the reset rows' old states
         foreach ([[[2], [0]], [[2, 0, 3], [0, 5, 0]], [[1, 3, 0], [7, 0, 2]]] as [$sl, $ps]) foreach ([0.0, 1.5] as $fill) {
@@ -36,7 +36,7 @@ function slots_check(array $targets): void
             $new = Skein\cast(Skein\cast($state, DType::Float32) * 0.5 + 0.25, $dt);
             $g = new Graph(['y' => Skein\sum(Skein\cast($state, DType::Float32), -1), 'p' => Skein\set_rows($pin, $sin, $new)]);
             $args = ['p' => $pool, 'sl' => slots_i($sl), 'pos' => slots_i($ps)];
-            [$Y, $P] = array_map('slots_flat', $g->withBackend('reference')->compute($args));
+            [$Y, $P] = array_map('slots_flat', (new Skein\Project(backend: 'reference'))->compute($g, $args));
             $okr = true;   // the reference as defined: each row from its slot, or the fill; the pool's other rows untouched
             foreach ($sl as $b => $s) {
                 $row = $ps[$b] === 0 ? array_fill(0, 24, $fill) : array_slice(slots_flat($pool), $s * 24, 24);
@@ -46,7 +46,7 @@ function slots_check(array $targets): void
             $case = "pool state reset {$dt->name} B=$B fill=$fill";
             echo "$case reference: ", $okr ? 'rows reset or taken, other slots untouched' : 'WRONG', "\n";
             foreach ($targets as $label => [$be, $opt]) {
-                [$Y2, $P2] = array_map('slots_flat', $g->withBackend($be, $opt)->compute(['p' => slots_t($pv, [4, 3, 8], $dt)] + $args));
+                [$Y2, $P2] = array_map('slots_flat', (new Skein\Project(backend: $be, options: $opt))->compute($g, ['p' => slots_t($pv, [4, 3, 8], $dt)] + $args));
                 $same = json_encode($P2) === json_encode($P);
                 $close = count($Y2) === count($Y);
                 foreach ($Y2 as $i => $y) $close = $close && slots_close($y, $Y[$i]);
@@ -61,21 +61,21 @@ function slots_check(array $targets): void
             $args = $x + ['pos' => slots_i([4, 1]), 'sl' => slots_i([2, 0])];
             [$o, $k2, $v2] = Skein\attention_kv($in('q', $x['q']), $in('k', $x['k']), $in('v', $x['v']), $in('kp', $x['kp']), $in('vp', $x['vp']), new Input('pos', DType::Int64, ['batch']), $H, $Hk, null, $win, $lay, new Input('sl', DType::Int64, ['batch']));
             $g = new Graph(['o' => $o, 'k' => $k2, 'v' => $v2]);
-            [$O, $K, $V] = array_map('slots_flat', $g->withBackend('reference')->compute($args));
+            [$O, $K, $V] = array_map('slots_flat', (new Skein\Project(backend: 'reference'))->compute($g, $args));
             // per row: the one-sequence attention_kv over the row's slot
             $ok = true; $n = $T * $H * $D; $cn = $MAX * $Hk * $D;
             foreach ([[0, 2, 4], [1, 0, 1]] as [$b, $s, $p]) {
                 $one = fn($t) => Skein\slice($t, [[$b, $b + 1]]);
                 $slot = fn($t) => Skein\slice($t, [[$s, $s + 1]]);
                 [$o1, $k1] = Skein\attention_kv($one($x['q']), $one($x['k']), $one($x['v']), $slot($x['kp']), $slot($x['vp']), slots_i([$p]), $H, $Hk, null, $win, $lay);
-                [$O1, $K1] = array_map('slots_flat', (new Graph(['o' => $o1, 'k' => $k1]))->withBackend('reference')->compute([]));
+                [$O1, $K1] = array_map('slots_flat', (new Skein\Project(backend: 'reference'))->compute((new Graph(['o' => $o1, 'k' => $k1])), []));
                 $ok = $ok && $O1 === array_slice($O, $b * $n, $n) && $K1 === array_slice($K, $s * $cn, $cn);
             }
             $ok = $ok && array_slice($K, $cn, $cn) === array_slice(slots_flat($x['kp']), $cn, $cn);   // slot 1: untouched
             $case = "attention_kv slots {$dt->name} T=$T $lay window=$win";
             echo "$case reference: ", $ok ? 'each row its own attention_kv, slot 1 untouched' : 'WRONG', "\n";
             foreach ($targets as $label => [$be, $opt]) {
-                [$O2, $K2, $V2] = array_map('slots_flat', $g->withBackend($be, $opt)->compute($args));
+                [$O2, $K2, $V2] = array_map('slots_flat', (new Skein\Project(backend: $be, options: $opt))->compute($g, $args));
                 $err = 0.0;
                 foreach ($O2 as $i => $y) $err = max($err, abs($y - $O[$i]) / (1 + abs($O[$i])));
                 echo "$case $label: ", $K2 === $K && $V2 === $V ? 'caches equal' : 'caches DIFFERENT', ', output ', $err <= 1e-3 ? 'within 1e-3' : sprintf('OFF by %.2e', $err), "\n";

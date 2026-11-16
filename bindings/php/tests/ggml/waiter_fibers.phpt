@@ -5,25 +5,26 @@ ggml: the waiter with fibers that enter and leave it in any order: every compute
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{add, matmul, tanh};
 $n = 256;
 $x = new Input('x', DType::Float32, [1, $n]);
 $m = Buffer::fromString(pack('f*', ...array_map(fn($i) => sin($i * 0.37) / 16, range(0, $n * $n - 1))))->view(DType::Float32, [$n, $n]);
 $y = $x;
 for ($i = 0; $i < 16; $i++) $y = tanh(add(matmul($y, $m), 0.01));
-$g = (new Graph(['y' => $y]))->withBackend('ggml', ['async_min_ns' => 0, 'device' => Skein\backends()['ggml'][0]]);   // (no batch axis: each call its own run)
+$g = new Graph(['y' => $y]);
+$pg = new Project(backend: 'ggml', options: ['async_min_ns' => 0, 'device' => Skein\backends()['ggml'][0]]);   // (no batch axis: each call its own run)
 $row = Buffer::fromString(pack('f*', ...array_fill(0, $n, 0.5)))->view(DType::Float32, [1, $n]);
-$g->compute(['x' => $row]);
+$pg->compute($g, ['x' => $row]);
 $waits = [];
 Skein\set_waiter(function ($s) use (&$waits) { $waits[spl_object_id(Fiber::getCurrent())] = true; return Fiber::suspend($s); });
 $calls = $waited = 0;
 $fibers = [];
-for ($k = 0; $k < 2; $k++) $fibers[$k] = new Fiber(function () use ($g, $row, &$waits, &$calls, &$waited) {
+for ($k = 0; $k < 2; $k++) $fibers[$k] = new Fiber(function () use ($pg, $g, $row, &$waits, &$calls, &$waited) {
     for ($j = 0; $j < 4; $j++) {
         $id = spl_object_id(Fiber::getCurrent());
         unset($waits[$id]);
-        $g->compute(['x' => $row]);
+        $pg->compute($g, ['x' => $row]);
         $calls++;
         if (isset($waits[$id])) $waited++;
         Fiber::suspend($GLOBALS['ready'][0]);   // (suspended outside the waiter: an HTTP handler waiting for its socket)

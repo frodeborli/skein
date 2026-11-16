@@ -5,7 +5,7 @@ ggml: defects that round 39's cases (linear algebra in skein-std, ONNX MaxPool i
 --FILE--
 <?php
 use Buffers\{Buffer, DType, Tensor};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 require getenv('SKEIN_STD') ? getenv('SKEIN_STD') . '/vendor/autoload.php' : __DIR__ . '/../../skein-std/vendor/autoload.php';
 
 function t(array $shape, array $v, DType $dt = DType::Float32): Tensor
@@ -38,14 +38,13 @@ foreach ($cases as $name => [$in, $fn, $tol]) {
     $outs = $fn($I);
     $g = new Graph(array_combine(array_map(fn($k) => "o$k", array_keys($outs)), array_values($outs)));
     $vals = array_intersect_key($in, $g->inputs);
-    $want = array_map('flat', $g->withBackend('reference')->compute($vals));
+    $want = array_map('flat', (new Project(backend: 'reference'))->compute($g, $vals));
     foreach (Skein\backends()['ggml'] as $d) {
         if (isset($only[$name]) && !str_starts_with($d, $only[$name])) continue;
         try {
-            $gg = $g->withBackend('ggml', ['device' => $d]);
-            $gg->config(['priority' => 'accurate', 'matmul_precision' => 'high']);
-            $got = array_map('flat', $gg->compute($vals));
-            foreach ($gg->stats()['plans'] as $p) if (!str_starts_with((string)$p['backend'], 'ggml')) throw new Exception("ran on $p[backend]");
+            $gp = new Project(backend: 'ggml', options: ['device' => $d], prefer: 'accuracy', matmulPrecision: 'high');
+            $got = array_map('flat', $gp->compute($g, $vals));
+            foreach ($gp->stats($g)['plans'] as $p) if (!str_starts_with((string)$p['backend'], 'ggml')) throw new Exception("ran on $p[backend]");
         } catch (Throwable $e) { $bad++; echo "$name on $d: ", get_class($e), ': ', $e->getMessage(), "\n"; continue; }
         foreach ($want as $k => $w) {
             $fin = array_filter($w, 'is_finite');

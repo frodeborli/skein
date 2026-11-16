@@ -19,6 +19,11 @@ foreach ($gen->generate($tok->encode($prompt), 100, ['temperature' => 0.7, 'top_
 
 `php examples/generate.php <model-dir> "prompt" [--dtype=float16 --cuda --graph --embed-on-host --tokens=N --temperature=T --chat]`.
 
+The model's graphs run in a Project (README-PHP.md, "Settings: the Project"): the default project above; a project of your own, with its
+devices and settings, at load: `load($dir, project: new Skein\Project('ggml:ggml-cuda:0'), name: 'chat', rank: 'interactive', slots: 8,
+settings: ['maxBatch' => 8])` (or `$project->load($dir, ...)`). A model's settings are given there and do not change. `Trainer(project:,
+settings:)` and `StableDiffusion($dir, $project)` take theirs the same way.
+
 ## What is in it
 
 | | |

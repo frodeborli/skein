@@ -23,9 +23,10 @@ final class Qwen3_5 extends CausalLM
      * linear_value_order "tiled" (value head j reads key head j mod Hk, instead of j / (Hv / Hk)), and the decay A itself (linear_attn.A) instead of A_log.
      */
     public function __construct(\Skein\safetensors\Weights $weights, array $config, DType $dtype = DType::Float32, string $prefix = 'model.language_model.',
-        ?DType $cacheDtype = null, string $numerics = 'exact')
+        ?DType $cacheDtype = null, string $numerics = 'exact', ?\Skein\Project $project = null, ?string $name = null, string $rank = 'normal',
+        int|string|null $slots = null, ?string $devices = null, array $settings = [])
     {
-        parent::__construct($weights, $config, $dtype, $prefix, $cacheDtype, $numerics);
+        parent::__construct($weights, $config, $dtype, $prefix, $cacheDtype, $numerics, $project, $name, $rank, $slots, $devices, $settings);
         if (!($config['attn_output_gate'] ?? true)) {
             throw new \RuntimeException('Qwen3.5 without the attention output gate (attn_output_gate: false) is not implemented');
         }

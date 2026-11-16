@@ -6,7 +6,7 @@ ggml: a product of a Float32 activation with a Q4_K weight (numerics 'exact') is
 <?php
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{quantized, cast, matmul, permute_dims};
 
 $K = 512; $N = 384;
@@ -16,7 +16,7 @@ $bytes = '';
 for ($i = 0; $i < $nb * 144; $i++) $bytes .= chr(mt_rand(0, 255));
 for ($b = 0; $b < $nb; $b++) foreach ([0, 2] as $o) $bytes[$b * 144 + $o + 1] = chr(mt_rand(0, 255) & 0x2B);   // small finite Float16 d and dmin
 $w = quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), 'q4_k', [$N, $K]);
-$wd = nop_flat((new Graph(['w' => cast($w, DType::Float32)]))->withBackend('reference')->compute([])[0]);   // the dequantised weight [N, K]
+$wd = nop_flat((new Project(backend: 'reference'))->compute((new Graph(['w' => cast($w, DType::Float32)])), [])[0]);   // the dequantised weight [N, K]
 $tol = 2 ** -8 + 2 ** -17 + $K * 2 ** -24;
 $cudaOwn = true;
 foreach ([1, 3, 8, 12, 16, 32, 40] as $T) {
@@ -34,14 +34,12 @@ foreach ([1, 3, 8, 12, 16, 32, 40] as $T) {
         $s[] = $a;
     }
     $g = new Graph(['y' => matmul(new Input('x', DType::Float32, [$T, $K]), permute_dims(cast($w, DType::Float32), [1, 0]))]);
-    $want = nop_flat($g->withBackend('reference')->compute(['x' => $x])[0]);
+    $want = nop_flat((new Project(backend: 'reference'))->compute($g, ['x' => $x])[0]);
     $bad = [];
     foreach (Skein\backends()['ggml'] as $name) {
-        $got = nop_flat($g->withBackend('ggml', ['device' => $name])->compute(['x' => $x])[0]);
-        $dense = nop_flat($g->withBackend('ggml', ['device' => $name, 'q4k_mma' => 'off'])->compute(['x' => $x])[0]);
-        $hi = $g->withBackend('ggml', ['device' => $name]);
-        $hi->config(['matmul_precision' => 'high']);
-        $high = nop_flat($hi->compute(['x' => $x])[0]);
+        $got = nop_flat((new Project(backend: 'ggml', options: ['device' => $name]))->compute($g, ['x' => $x])[0]);
+        $dense = nop_flat((new Project(backend: 'ggml', options: ['device' => $name, 'q4k_mma' => 'off']))->compute($g, ['x' => $x])[0]);
+        $high = nop_flat((new Project(backend: 'ggml', options: ['device' => $name], matmulPrecision: 'high'))->compute($g, ['x' => $x])[0]);
         $staged16 = str_contains($name, 'vulkan') || str_contains($name, 'metal');   // (their batched products stage the activation as Float16: rows beyond its range or below its normals are their known limit, NOTES.md)
         $worst = 0.0;
         foreach ($want as $i => $v) {
@@ -51,9 +49,8 @@ foreach ([1, 3, 8, 12, 16, 32, 40] as $T) {
         if (!($worst <= $tol)) $bad[] = "$name: |error| / S up to $worst";
         if (str_contains($name, 'cuda')) {
             if ($got === $dense) $cudaOwn = false;
-            $hi = $g->withBackend('ggml', ['device' => $name, 'q4k_mma' => 'off']);
-            $hi->config(['matmul_precision' => 'high']);
-            if ($high !== nop_flat($hi->compute(['x' => $x])[0])) $bad[] = "$name at precision 'high' is not the dense weight's product";
+            $hi = new Project(backend: 'ggml', options: ['device' => $name, 'q4k_mma' => 'off'], matmulPrecision: 'high');
+            if ($high !== nop_flat($hi->compute($g, ['x' => $x])[0])) $bad[] = "$name at precision 'high' is not the dense weight's product";
         }
     }
     echo "q4_k T=$T: ", $bad ? implode('; ', $bad) : "every device within 'medium'", "\n";
@@ -66,10 +63,10 @@ foreach (is_readable('/proc/self/maps') ? file('/proc/self/maps') : [] as $l) if
 $uploads = [];
 foreach (Skein\backends()['ggml'] as $name) foreach (['on', 'off'] as $opt) {
     if (count($so) < 2) break 2;
-    $code = 'use Buffers\{Buffer, DType}; use Skein\{Graph, Input}; use function Skein\{quantized, cast, matmul, permute_dims};'
+    $code = 'use Buffers\{Buffer, DType}; use Skein\{Graph, Input, Project}; use function Skein\{quantized, cast, matmul, permute_dims};'
         . '$b = str_repeat("\0", 384 * 2 * 144); $w = quantized(Buffer::fromString($b, false)->view(DType::UInt8, [strlen($b)]), "q4_k", [384, 512]);'
-        . '$g = (new Graph(["y" => matmul(new Input("x", DType::Float32, [1, 512]), permute_dims(cast($w, DType::Float32), [1, 0]))]))->withBackend("ggml", ["device" => "' . $name . '", "q4k_mma" => "' . $opt . '"]);'
-        . '$g->compute(["x" => Buffer::fromString(str_repeat("\0", 2048), false)->view(DType::Float32, [1, 512])]);';
+        . '$g = new Graph(["y" => matmul(new Input("x", DType::Float32, [1, 512]), permute_dims(cast($w, DType::Float32), [1, 0]))]);'
+        . '(new Project(backend: "ggml", options: ["device" => "' . $name . '", "q4k_mma" => "' . $opt . '"]))->compute($g, ["x" => Buffer::fromString(str_repeat("\0", 2048), false)->view(DType::Float32, [1, 512])]);';
     $p = proc_open([PHP_BINARY, '-n', '-d', 'extension=' . $so['buffers'], '-d', 'extension=' . $so['skein'], '-r', $code], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, ['SKEIN_GGML_TRACE' => '1'] + getenv());
     stream_get_contents($pipes[1]);
     $err = stream_get_contents($pipes[2]);

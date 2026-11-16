@@ -1,5 +1,5 @@
 --TEST--
-Skein\Project: graphs attached, memory by kind, a budget that refuses a run with the holders listed (reference backend)
+Skein\Project: graphs added, memory by kind, a budget that refuses a run with the holders listed (reference backend)
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
 --FILE--
@@ -8,30 +8,31 @@ use Buffers\{DType, Tensor};
 use Skein\{Graph, Input, Project};
 
 $x = new Input('x', DType::Float32, [128, 128]);
-$g = (new Graph(['y' => Skein\mul($x, 2.0)]))->withBackend('reference');
+$g = new Graph(['y' => Skein\mul($x, 2.0)]);
+$g2 = new Graph(['y' => Skein\mul($x, 2.0)]);   // (the same structure: its own holder in the project)
 $v = Tensor::fromArray(array_fill(0, 128, array_fill(0, 128, 1.0)), DType::Float32);
-$p = new Project();
-$a = $p->attach($g, 'first', 'background');
-$b = $g->withProject($p, 'second');
-$a->compute(['x' => $v]);
-$m = $a->memory();
+$p = new Project(backend: 'reference');
+$p->add($g, name: 'first', rank: 'background');
+$p->add($g2, name: 'second');
+$p->compute($g, ['x' => $v]);
+$m = $p->memory($g);
 echo json_encode(array_keys($m)), ' state ', $m['reference:cpu']['state'], ' ', $m['reference:cpu']['source'], "\n";
 echo json_encode(array_map(fn($h) => [$h['name'], $h['rank'], $h['runs'], $h['running']], $p->memory()['graphs'])), "\n";
 $p->setBudget('cpu', '80K');   // the first holds 64 KB of state: the second's 64 KB do not fit next to it
-try { $b->compute(['x' => Tensor::fromArray(array_fill(0, 128, array_fill(0, 128, 2.0)), DType::Float32)]); echo "ran\n"; }
+try { $p->compute($g2, ['x' => Tensor::fromArray(array_fill(0, 128, array_fill(0, 128, 2.0)), DType::Float32)]); echo "ran\n"; }
 catch (Skein\DoesNotFitException $e) {
     echo $e->getMessage(), "\n";
     echo json_encode([$e->breakdown['graph'], $e->breakdown['budget'], $e->breakdown['held'][0]['name'], $e->breakdown['held'][0]['state']]), "\n";
 }
-$a->compute(['x' => $v]);   // the same tensors again: no more than before
+$p->compute($g, ['x' => $v]);   // the same tensors again: no more than before
 echo "first ran again\n";
 $p->setBudget('cpu');
-$b->compute(['x' => $v]);
+$p->compute($g2, ['x' => $v]);
 $j = $p->memory();
 echo json_encode([$j['leases'], $j['refused'], $j['devices'][0]['target'], $j['devices'][0]['held']['state']]), "\n";
-unset($a, $b);
+unset($g, $g2, $e);   // (the exception's trace holds the graph as an argument)
 echo count($p->memory()['graphs']), " graphs after release\n";
-foreach ([fn() => $p->setBudget('cpu', 'lots'), fn() => $p->setBudget('cpu', fraction: 1.5), fn() => $p->attach($g, rank: 'urgent'), fn() => $g->reside('moon'), fn() => new Project(['cpu' => ['memory' => '1G']])] as $f) {
+foreach ([fn() => $p->setBudget('cpu', 'lots'), fn() => $p->setBudget('cpu', fraction: 1.5), fn() => $p->add(new Graph(['y' => Skein\mul($x, 1.0)]), rank: 'urgent'), fn() => $p->reside(new Graph(['y' => Skein\mul($x, 1.0)]), 'moon'), fn() => new Project(['cpu' => ['memory' => '1G']])] as $f) {
     try { $f(); echo "no error\n"; } catch (Throwable $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
 }
 $d = Project::default()->memory();
@@ -48,6 +49,6 @@ first ran again
 ValueError: The budget must be a size such as '20G', '512M' or a number of bytes, not 'lots'
 ValueError: A budget fraction is between 0 and 1 (it is 1.5 for 'cpu')
 ValueError: A rank is 'background', 'normal' or 'interactive', not 'urgent'
-ValueError: Skein\Graph::reside(): Argument #1 ($where) must be 'device', 'host', 'drop' or 'spill', not 'moon'
+ValueError: Skein\Project::reside(): Argument #2 ($where) must be 'device', 'host', 'drop' or 'spill', not 'moon'
 ValueError: Skein\Project::__construct(): Argument #1 ($devices) has a device setting 'memory' (budget, fraction, reserve, role)
 [true,[]]

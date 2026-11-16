@@ -28,9 +28,10 @@ $m->adapter = $lora;
 $loss = Skein\cross_entropy(Skein\slice($m->forward($T)->outputs['logits'], [[0, $T]]), new Input('targets', DType::Int64, [$T]), getenv('SKEIN_LOSS_REDUCTION') ?: 'mean');   /* (SKEIN_LOSS_REDUCTION=sum: a changed program, for the compile measurements) */
 $opt = new AdamW($cfg['lr'], 0.9, 0.999, 1e-8, 0.0);
 $g = $opt->graph($loss, $lora->inputs);
-if ($backend === 'reference') $g = $g->withBackend('reference');
-elseif (str_starts_with($backend, 'pjrt-')) { [$d, $prec] = explode('@', $backend . '@highest'); $g = $g->withBackend('pjrt', ['device' => $d, 'precision' => $prec, 'cache' => getenv('SKEIN_PJRT_CACHE') !== '0']); }   /* (SKEIN_PJRT_CACHE=0: compile, not the disk cache) */
-else $g = $g->withBackend('ggml', ['device' => $backend]);
+if ($backend === 'reference') $pr = new Skein\Project(backend: 'reference');
+elseif (str_starts_with($backend, 'pjrt-')) { [$d, $prec] = explode('@', $backend . '@highest'); $pr = new Skein\Project(backend: 'pjrt', options: ['device' => $d, 'precision' => $prec, 'cache' => getenv('SKEIN_PJRT_CACHE') !== '0']); }   /* (SKEIN_PJRT_CACHE=0: compile, not the disk cache) */
+else $pr = new Skein\Project(backend: 'ggml', options: ['device' => $backend]);
+$opt->project = $pr;
 
 $buildS = microtime(true) - $tBuild;   /* (loading the model and building the training graph: PHP and libskein) */
 $i64 = fn(array $v) => Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, [count($v)]);
@@ -56,11 +57,11 @@ file_put_contents("$out/skein.$label.json", json_encode(['loss' => $losses, 'tok
 $h = []; $data = '';
 $host = array_map(fn($t) => $t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get()), $vals);
 foreach ($lora->peft($host) as $name => $t) {   /* (per module: the layers' adapters are stacked in $vals) */
-    $b = Skein\contiguous($t)->compute()->buffer->toString();
+    $b = Skein\Project::default()->compute(Skein\contiguous($t))->buffer->toString();
     $h[$name] = ['dtype' => 'F32', 'shape' => $t->shape->toArray(), 'data_offsets' => [strlen($data), strlen($data) + strlen($b)]];
     $data .= $b;
 }
 $j = json_encode($h); $j .= str_repeat(' ', (8 - strlen($j) % 8) % 8);
 file_put_contents("$out/skein-final.$label.safetensors", pack('P', strlen($j)) . $j . $data);
-$xla = 0.0; foreach ($g->stats()['plans'] as $pl) $xla += ($pl['backend_info']['xla_ms'] ?? 0) / 1000;
+$xla = 0.0; foreach ($pr->stats($g)['plans'] as $pl) $xla += ($pl['backend_info']['xla_ms'] ?? 0) / 1000;
 printf("skein %s: loss %.4f -> %.4f, %.0f tokens/s, first step %.1f s (XLA's compile %.1f s), building the graph %.1f s%s\n", $backend, $losses[0], end($losses), $tps, $tc, $xla, $buildS, $m->scanLayers ? ', layers as a scan' : '');

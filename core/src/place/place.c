@@ -311,7 +311,7 @@ static void sacc_reset(sacc *a, const sk_program *p)
 }
 
 /* the bytes of a converted constant (folded) on the device: a block-quantised weight's dequantisation (a cast to a float type, reshaped or
- * permuted) stays in its blocks where the products read it so: under the numerics llama.cpp, and auto with the priority 'fastest' (each
+ * permuted) stays in its blocks where the products read it so: under the numerics llama.cpp, and auto with the prefer 'speed' (each
  * device then multiplies it as it is: integer products of quantised activations, or a float product that dequantises on load) */
 static uint64_t folded_bytes(const pctx *c, int32_t i)
 {
@@ -323,7 +323,7 @@ static uint64_t folded_bytes(const pctx *c, int32_t i)
 		if (p->steps[k].op == SKOP_CAST && SK_DTYPE_IS_QUANT(o->dtype)) dq = true;
 		k = p->steps[k].operands[0];
 	}
-	if (dq && k >= 0 && p->steps[k].kind == SK_STEP_PARAM && (p->numerics == SK_NUMERICS_LLAMACPP || p->numerics == SK_NUMERICS_MIXED || (p->numerics == SK_NUMERICS_AUTO && p->priority == 1)))
+	if (dq && k >= 0 && p->steps[k].kind == SK_STEP_PARAM && (p->numerics == SK_NUMERICS_LLAMACPP || p->numerics == SK_NUMERICS_MIXED || (p->numerics == SK_NUMERICS_AUTO && p->prefer == 1)))
 		return c->param_bytes[p->steps[k].index];
 	return step_bytes(c, &p->steps[i], true);
 }

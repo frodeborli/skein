@@ -1,12 +1,12 @@
 --TEST--
-ggml-cuda: numerics 'mixed' (what 'auto' resolves to under the priority 'fastest' on a device with integer products of Q8_1 activations): a Q4_K product of a Q8_1 activation with q4k_mma_rows rows (default 3 to 32) is the plugin's own product of the activation's source, other row counts ggml's MMVQ/MMQ bit for bit as under 'llama.cpp' (a plan of one row has no own nodes: one part; a plan of only the own product: no part); within matmul precision 'medium' of the reference's unquantised product; the option q4k_mma_rows sets the rows (none: never); deterministic: identical bits run after run (the K slices' sums added in order), also under 'exact'
+ggml-cuda: numerics 'mixed' (what 'auto' resolves to under prefer 'speed' on a device with integer products of Q8_1 activations): a Q4_K product of a Q8_1 activation with q4k_mma_rows rows (default 3 to 32) is the plugin's own product of the activation's source, other row counts ggml's MMVQ/MMQ bit for bit as under 'llama.cpp' (a plan of one row has no own nodes: one part; a plan of only the own product: no part); within matmul precision 'medium' of the reference's unquantised product; the option q4k_mma_rows sets the rows (none: never); deterministic: identical bits run after run (the K slices' sums added in order), also under 'exact'
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) die('skip needs ggml-cuda'); ?>
 --FILE--
 <?php
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{quantized, quantize, cast, matmul, permute_dims};
 
 $K = 512; $N = 384;
@@ -22,12 +22,11 @@ foreach ([1, 2, 3, 8, 32] as $T) {
     $in = new Input('x', DType::Float32, [$T, $K]);
     $x = nop_rand([$T, $K], 2);
     $g = new Graph(['y' => matmul(cast(quantize($in), DType::Float32), $wt)]);   // llama.cpp's numerics: the activation quantised to Q8_1
-    $plain = nop_flat((new Graph(['y' => matmul($in, $wt)]))->withBackend('reference')->compute(['x' => $x])[0]);
+    $plain = nop_flat((new Project(backend: 'reference'))->compute((new Graph(['y' => matmul($in, $wt)])), ['x' => $x])[0]);
     $run = function (string $num, array $opt = [], bool $det = false) use ($g, $x) {
-        $gg = $g->withBackend('ggml', ['device' => 'ggml-cuda:0'] + $opt);
-        $gg->config(['numerics' => $num, 'deterministic' => $det]);
-        $o = $gg->compute(['x' => $x])[0];
-        return [$o, $gg->stats()['plans'][0]['backend_info']];
+        $gp = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0'] + $opt, numerics: $num, deterministic: $det);
+        $o = $gp->compute($g, ['x' => $x])[0];
+        return [$o, $gp->stats($g)['plans'][0]['backend_info']];
     };
     [$l, $li] = $run('llama.cpp');
     [$m, $mi] = $run('mixed');

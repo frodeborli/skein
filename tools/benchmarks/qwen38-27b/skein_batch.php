@@ -13,7 +13,7 @@ $new = (int)($argv[4] ?? 128); $plen = (int)($argv[5] ?? 128);
 $bs = array_map('intval', explode(',', $bs));
 $base = json_decode(file_get_contents(__DIR__ . '/../../../docs/baselines/qwen27b-3090.tokens.json'), true, 16, JSON_THROW_ON_ERROR);
 $gguf = str_ends_with(strtolower($file), '.gguf');
-$model = Skein\models\load($file, $gguf ? DType::Float32 : DType::Float16);   // (a model directory: Float16, its dense weights as they are)
+$model = Skein\models\load($file, $gguf ? DType::Float32 : DType::Float16, slots: max($bs), settings: ['maxBatch' => max(8, max($bs))]);   // (a model directory: Float16, its dense weights as they are)
 $tok = $gguf ? $model->weights->tokenizer() : Skein\tokenizers\load($file);
 $ids = array_map(fn($t) => $t % $model->vocabSize(), [...$tok->encode($base['prompt']), ...$base['tokens']]);   // (another model's vocabulary: ids within it)
 $prompts = [];
@@ -24,7 +24,6 @@ for ($k = 0; $k < max($bs); $k++) {   // distinct prompts of $plen tokens: the b
 $opts = ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false];
 if ($mf = getenv('MMQ_FROM')) $opts['mmq_from'] = $mf;   // ggml-cuda: products of these weight types with this many rows or more as MMQ, e.g. MMQ_FROM=q4_K:4
 if ($devs = getenv('DEVICES')) $opts = ['backend' => 'auto', 'devices' => json_decode($devs, true, 4, JSON_THROW_ON_ERROR), 'placement' => 'pipeline', 'embedInGraph' => false];   // a pipeline: DEVICES='{"ggml:ggml-cuda:0":"20G",...}'
-$model->config(['slots' => max($bs), 'max_batch' => max(8, max($bs))]);
 $gen = new Skein\models\Generator($model, $plen + $new + 8, $opts);
 Skein\set_waiter(fn($s) => Fiber::suspend($s));
 $round = function (int $b, int $n) use ($gen, $prompts) {

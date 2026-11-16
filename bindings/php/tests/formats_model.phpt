@@ -23,7 +23,6 @@ $c = new Input('c', DType::Float32, [8]);
 $r = new Input('r', DType::Float32, [8]);
 [$cf, $ys] = scan_loop([add(mul($c, 0.5), $r), mul($r, $w['norm'])], [$c], [$r], [$rnd([8], 5)], [$rnd([3, 8], 6)], 3);
 $g = (new Graph(['y' => $y, 'vals' => $vals, 'idx' => $idx, 'att' => attention($q, $q, $q, null, null, true), 'cf' => $cf, 'ys' => $ys, 'yh' => cast($y, DType::Float16)]))->withMetadata(['note' => 'test']);
-$g->config(['max_batch' => 4, 'matmul_precision' => 'highest']);
 Skein\save($g, "$d/model", ['config' => ['architectures' => ['TestForCausalLM'], 'hidden_size' => 8]]);
 
 echo json_encode(array_map('basename', glob("$d/model/*"))), "\n";
@@ -37,7 +36,7 @@ $o1 = $g->compute($in);
 $o2 = $g2->compute($in);
 foreach (array_keys($g->outputs) as $i => $k) echo $k, ': ', json_encode($o1[$i]->jsonSerialize()) === json_encode($o2[$i]->jsonSerialize()) ? 'the same' : 'differs', "\n";
 echo json_encode(array_keys($g2->inputs)), ' ', json_encode(array_keys($g2->outputs)), "\n";
-echo json_encode($g2->config()['max_batch']), ' ', $g2->config()['matmul_precision'], ' ', json_encode($g2->stats()['metadata']), ' ', json_encode($g2->labels()), "\n";
+echo json_encode(Skein\Project::default()->stats($g2)['metadata']), ' ', json_encode($g2->labels()), "\n";
 echo json_encode(array_keys(Skein\load("$d/model", ['graph' => false])->outputs)), "\n";
 
 /* saved again from the loaded graph: the same files */
@@ -62,7 +61,7 @@ cf: the same
 ys: the same
 yh: the same
 ["x","ids"] ["y","vals","idx","att","cf","ys","yh"]
-4 highest {"note":"test"} ["mlp_out"]
+{"note":"test"} ["mlp_out"]
 ["norm","emb","w1","w2","skein.tensor.4","skein.tensor.5"]
 saved again: the same weights
 ValueError: save(): the option config must be a JSON object (the Hugging Face config.json fields)

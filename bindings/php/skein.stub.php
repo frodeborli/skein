@@ -135,23 +135,10 @@ abstract class Expression implements \Buffers\TensorInterface, \ArrayAccess
      * Its numbers: compute() with no inputs given. An Expression with open holes (Inputs that are not Parameters) throws a ValueError naming them.
      */
     final public function getTensor(): \Buffers\Tensor {}
-    /**
-     * Computes the value. $inputs maps input names to Tensors. The plan is cached by the structure of the expression (ops, attributes,
-     * dtypes, shapes), never by the values of captured Tensors. If the expression is itself an Input or a Tensor operand
-     * it returns that Tensor, otherwise a fresh Tensor (see the aliasing rule in the README).
-     */
+    /** Its value in the default project: exactly Project::default()->compute($this, $inputs). */
     public function compute(array $inputs = []): \Buffers\Tensor {}
-    /**
-     * Writes the result into $out, an existing Tensor of the same dtype and shape (writable; a strided view is fine). $out may be one of the inputs or a tensor the expression
-     * captured: the result is the same as if it did not alias them (an in-place update).
-     */
+    /** Project::default()->computeInto($this, $out, $inputs): the result written into $out (see Project::computeInto()). */
     public function computeInto(\Buffers\Tensor $out, array $inputs = []): void {}
-    /**
-     * The counters of the graph compute() runs (Graph::stats()'s: its plans, and with an input dimension named batch the coalesced runs and
-     * calls). compute() runs one graph per recipe in a request: fibers computing this Expression, or one built alike on the same Parameters
-     * and tensors, share its plan and its queue, and their calls coalesce as Graph::compute()'s do.
-     */
-    public function stats(): array {}
     /** its value now (Skein\eager()'s backend, else the reference backend), a host Tensor; null while an input has no value (Skein\eager() binds them) */
     public function value(): ?\Buffers\Tensor {}
     /** the values, when they can be computed (json), else what the expression is */
@@ -249,55 +236,15 @@ final class Graph
      * Two different Input objects with the same name are an error.
      */
     public function __construct(array $outputs, ?array $inputs = null) {}
-    /**
-     * Computes the named outputs (all of them, in declared order, if none are named) in one plan: shared nodes run once. A call carries only
-     * what belongs to the request (its inputs); the engine's settings are the graph's (config()).
-     */
+    /** Its outputs in the default project: exactly Project::default()->compute($this, $inputs, ...$names). */
     public function compute(array $inputs, string ...$names): array {}
-    /**
-     * Writes the named outputs ($outputs: name => existing Tensor of the dtype and shape of the output, writable, strided views allowed) instead of returning new tensors; the other outputs
-     * are not computed. A destination may alias an input (the update of a parameter or a KV cache in place): the results are those of a computation that finished before anything was written.
-     */
+    /** Project::default()->computeInto($this, $outputs, $inputs) (see Project::computeInto()). */
     public function computeInto(array $outputs, array $inputs): void {}
     /**
      * A new Graph with inputs substituted by Expressions, Tensors or scalars; its inputs are found again by walking.
      */
     public function withInputs(array $bindings): Graph {}
-    /**
-     * A new Graph that computes on the named backend, with backend specific options. With the option 'devices' (a list of targets, or target => memory cap: `['ggml:ggml-cuda:0' => '20G',
-     * 'ggml:ggml-vulkan:0', 'reference:cpu']`; a target is "<backend>:<device>", or a device of the named backend; '' or 'auto' names none) the graph runs as stages on those targets: see placement().
-     * A cap is the device memory the placement may take in total, the backend's own memory included (the profile's workspace_mb, else a default per device kind: 544 MB for CUDA, 480 MB for Vulkan).
-     */
-    public function withBackend(string $name, array $options = []): Graph {}
-    /**
-     * Where a graph with the option 'devices' would run: the stages (backend, device, the program steps, the memory of weights, state and activations, the bytes passed on), the estimated time,
-     * per input the stage that reads it ('inputs' => [name => ['stage', 'backend', 'device']]: keep a state there and it is updated in place, never moved), the hand-overs of the
-     * runs so far (with the bytes between host and device per run), and a readable report. Options of withBackend(): 'placement' (auto | pipeline | single | replicate), 'dimensions' (bounds, default withDimensions()),
-     * 'pins' (operation => target), 'profile' (else the profile file), 'workload' (a list of ['<dimension>' => size, ..., 'weight' => w]), 'simulate' (target => ['kind' => 'cuda', 'memory' => '24G',
-     * 'backend' => ...]: devices that do not exist, planning only). $inputs give the sizes of unknown dimensions when there are no bounds. A plan that does not fit throws Skein\DoesNotFitException
-     * with the breakdown (per device and per stage).
-     */
-    public function placement(array $inputs = []): array {}
-    /**
-     * The plans this graph has compiled and run: `['plans' => [['backend', 'outputs' (the names computed), 'operations', 'compile_ms' (the backend's compile),
-     * 'plan_cache_hits' (later builds that found the compiled plan), 'runs', 'ms_per_run' (synchronous runs), 'backend_info' (the backend's own: pjrt says whether
-     * the executable came from its disk cache)], ...]]`: one plan per set of outputs, and per input shape signature for backends that compile static shapes.
-     */
-    public function stats(): array {}
-    /**
-     * The graph's shared settings, changed in place (the one method that changes a Graph): whoever holds the graph configures it, and every call on it,
-     * from any fiber, runs under them. $settings: an array, or a Context (its settings of these keys; a reusable bundle): 'batching' ('dynamic' |
-     * 'off'), 'max_batch' (rows per coalesced run), 'max_batch_tokens' (tokens per run; 0: no cap), 'priority', 'matmul_precision', 'deterministic',
-     * 'fused_kernels', and 'stages' => [stage index or device => ['max_batch' => n, 'max_batch_tokens' => n]] (a pipeline stage's own limits; the
-     * plain keys apply to every stage). A null value unsets a key. A change applies from the next batch: calls in flight finish under the old
-     * settings; one that needs another plan (a matmul precision) compiles it at its next run. Graphs derived from this one (withBackend(),
-     * withInputs() ...) start with a copy of its settings. Returns the resolved settings (with no argument: only that), which config() takes back
-     * (record them, pin them later).
-     */
-    public function config(array|Context|null $settings = null): array {}
-    /** this graph under a context: its backend, options, devices and placement (where it sets them), its policy, its waiter */
-    public function withContext(Context $context): Graph {}
-    /** a copy with metadata (name => value strings): what describes it, e.g. a model's numerics; shown by stats() and placement(), not part of plans */
+    /** a copy with metadata (name => value strings): what describes it, e.g. a model's numerics; shown by Project::stats() and placement(), not part of plans */
     public function withMetadata(array $metadata): Graph {}
     /**
      * Debugging: every value computed in turn, one operation at a time, on $backend (default the reference: the definition), the outputs returned by
@@ -321,125 +268,169 @@ final class Graph
      * backends as the option "dimensions" of compile(); a graph without symbolic dimensions ignores them, and without bounds backends plan from the shapes they see.
      */
     public function withDimensions(array $bounds): Graph {}
-    /**
-     * This graph attached to a project (a new Graph; graphs derived from it stay attached): each run takes a lease there, checked against the project's
-     * budgets (a run that does not fit throws Skein\DoesNotFitException, which lists every graph that holds memory on that device). $name names it in
-     * messages (default: its metadata 'model', else 'graph'); $rank: 'background', 'normal' or 'interactive'. The same as Project::attach().
-     */
-    public function withProject(Project $project, ?string $name = null, string $rank = 'normal'): Graph {}
-    /**
-     * The memory of the graph's last run per device ("<backend>:<device>" => [...]): 'weights' (its plans' weights there), 'state' (the tensors bound to
-     * the run that live there: KV caches, slot pools), 'working' (activations and the backend's scratch; the plans of a device share it), 'total',
-     * 'source' ('plan': what the backend reports for its compiled plans; 'estimate': a placed stage not compiled yet), 'plan_memory' (what the backend
-     * reports for its plans there, as placement() and today's estimate count it), 'resident' (false: its weights are not on the device: reside()),
-     * 'kept_in_host' (bytes of its weights kept in host memory while they are off the device: not those read again from a file or spilled), and for
-     * a placed graph 'estimate' (the placement's own weights, state and activations of its stages there).
-     */
-    public function memory(): array {}
-    /**
-     * Where the weights of the graph's compiled plans are: 'host' (copied to host memory, the device memory freed), 'drop' (the device memory freed;
-     * weights that are a mapped model file's tensors as they are, are read from it again; the others are kept in host memory), 'spill' (as 'drop', and
-     * what would stay in host memory written to the project's spill directory, else the temporary directory) or 'device' (back; the next run does
-     * this itself). A project does this by itself to make room (eviction); this is the same by hand. Plans that share the weights (a model's other graphs) follow. Results are bit-identical after a round trip. On the
-     * CPU, and on Apple's unified memory where 'host' and device memory are the same RAM, the weights move but the total memory in use does not shrink.
-     * A backend that cannot move its weights keeps them (memory() says 'resident').
-     */
-    public function reside(string $where): void {}
 }
 
 /**
- * The devices and memory a set of graphs may use (docs/design/project.md). Graphs are attached with Graph::withProject() or attach(), models with
- * load(). Every run of an attached graph takes a lease on the devices of its plan:
+ * The runtime of recipes (docs/design/project.md): Expressions and Graphs are recipes, a Project runs them on its devices under its settings, and is
+ * the one place for both. compute() runs a recipe (the first compute attaches it: its own name, rank 'normal'); add() names it, ranks it or gives it
+ * settings of its own. Where a setting comes from, in order: an operation's own (a MatMul's precision) > add() > new Project() > what `prefer`
+ * implies. Every run of a recipe in a project takes a lease on the devices of its plan:
  * - its turn: one run per device at a time, granted by rank ('interactive' before 'normal' before 'background'), then first come. A waiting run
  *   inside a Fiber with a waiter (Skein\set_waiter()) suspends that fiber; the others go on;
- * - its memory, checked against the project's budget there next to what the project's other graphs hold. When it is short, idle models' weights are
+ * - its memory, checked against the project's budget there next to what the project's other recipes hold. When it is short, idle models' weights are
  *   moved off the device, a whole model at a time: the lowest rank first, then the cheapest to bring back, then the least recently used. Weights read
  *   from a model file are dropped (read again when needed), others kept in host memory, or written to the spill directory when host memory is full
  *   (an 'overflow' device's budget) or the device shares host memory (Apple). The model's next run brings them back.
- * A run waits up to $leaseTimeout seconds (0: not at all) for its turn or for memory a running graph holds, then throws Skein\DoesNotFitException
- * with every graph that holds memory there, in plain words (its $breakdown: 'device', 'budget', 'needs', 'held' => [['name', 'rank', 'running',
- * 'weights', 'state', 'working'], ...]). A placed graph (withBackend() option 'devices') is placed within the budgets. Graphs that are not attached
- * belong to the default project, which only counts until budgets are set: code without a Project runs as before.
+ * A run waits up to $leaseTimeout seconds (0: not at all) for its turn or for memory a running recipe holds, then throws Skein\DoesNotFitException
+ * with every recipe that holds memory there, in plain words (its $breakdown: 'device', 'budget', 'needs', 'held' => [['name', 'rank', 'running',
+ * 'weights', 'state', 'working'], ...]).
+ *
+ * The default project (default(); Graph::compute() and Expression::compute() run there) is made on first use with every device found and the
+ * default settings, and nothing changes it (its setters refuse; add() gives a recipe settings there). explain() shows its devices and settings.
+ * A program that wants other devices or settings makes a Project of its own.
  */
 final class Project
 {
     /**
-     * $devices: target ("ggml:ggml-cuda:0", "cuda:0", "cpu") => ['budget' => '20G', 'fraction' => 0.9, 'reserve' => '2G', 'role' => 'compute' | 'overflow']
-     * (all optional): setBudget() for each. $leaseTimeout: seconds a run waits for its turn or memory (0: refused at once). $spill: a directory for
-     * weights that have nowhere else to go. $movable: every model's Generators made for one device may be placed over the project's devices (the
-     * CPU last), so that the project can arrange them (load(..., devices: 'any') does it for one model); false keeps them where they were made for.
-     * $cache: the project's own cache directory (see cacheDir()).
+     * $devices: the devices string ("cuda:0=20G, vulkan:1, rpc://host:port, cpu:overflow": target[=budget][:role], budget a size, a share "90%"
+     * or "-2G" (all but that), role 'compute' or 'overflow'), or an array: target ("ggml:ggml-cuda:0", "cuda:0", "cpu") => ['budget' => '20G',
+     * 'fraction' => 0.9, 'reserve' => '2G', 'role' => 'compute' | 'overflow'] (all optional), or a target alone. With compute devices listed, its
+     * recipes run there (one: pinned to it; several: placed over them, see placement()); without, where the backends choose.
+     * The settings of everything it runs (null: not set): $prefer 'speed' (the default) | 'balance' | 'accuracy' (a soft choice among defined
+     * meanings, resolved per backend and device: docs/design/project.md "What prefer means"); $matmulPrecision 'medium' | 'high' | 'highest';
+     * $deterministic; $fusedKernels; $requireKernels; $numerics 'exact' | 'llama.cpp' | 'mixed' | 'auto'; dynamic batching: $batching 'dynamic' |
+     * 'off', $maxBatch (rows per coalesced run), $maxBatchTokens (tokens per run; 0: no cap); $backend (a backend's name: its recipes run there);
+     * $options (that backend's options, e.g. async_min_ns); $placement ('auto' | 'pipeline' | 'single' | 'replicate', over several devices).
+     * $leaseTimeout: seconds a run waits for its turn or memory (0: refused at once). $spill: a directory for weights that have nowhere else to go.
+     * $movable: every model's Generators made for one device may be placed over the project's devices (the CPU last), so that the project can
+     * arrange them (load(..., devices: 'any') does it for one model). $cache: the project's own cache directory (cacheDir()). $holdWindow: see holdWindow().
      */
-    public function __construct(array $devices = [], float $leaseTimeout = 30.0, ?string $spill = null, bool $movable = false, ?string $cache = null, ?float $holdWindow = null) {}
+    public function __construct(array|string $devices = [], ?string $prefer = null, ?string $matmulPrecision = null, ?bool $deterministic = null,
+        ?bool $fusedKernels = null, ?bool $requireKernels = null, ?string $numerics = null, ?string $batching = null, ?int $maxBatch = null,
+        ?int $maxBatchTokens = null, ?string $backend = null, array $options = [], ?string $placement = null, float $leaseTimeout = 30.0,
+        ?string $spill = null, bool $movable = false, ?string $cache = null, ?float $holdWindow = null) {}
+    /**
+     * A recipe in this project under a $name (in messages and explain(); default: its metadata 'model', else 'graph'), a $rank ('background',
+     * 'normal' (the first time's default), 'interactive') and settings of its own over the project's (null: as before): where it runs ($devices: names, a list or "a, b";
+     * budgets are the project's; $backend, $options, $placement) and how ($prefer ... $maxBatchTokens as new Project()'s; $stages: a pipeline
+     * stage (its index or its device) => ['max_batch' => n, 'max_batch_tokens' => n, 'numerics' => ...]; $runsPerRound: setRunsPerRound() for its
+     * name). Only needed for those: compute() attaches a recipe by itself. A second add() changes what it gives (a string setting of '' and a
+     * stage setting of null remove its own value: the project's applies again); the recipe's next run uses it, as a graph of its own (planned
+     * again where the settings differ; stats() counts from there). Project::default() takes add() too: a recipe's settings there.
+     */
+    public function add(Graph|Expression $recipe, ?string $name = null, ?string $rank = null, array|string|null $devices = null, ?string $backend = null,
+        ?array $options = null, ?string $placement = null, ?string $prefer = null, ?string $matmulPrecision = null, ?bool $deterministic = null,
+        ?bool $fusedKernels = null, ?bool $requireKernels = null, ?string $numerics = null, ?string $batching = null, ?int $maxBatch = null,
+        ?int $maxBatchTokens = null, ?array $stages = null, ?float $runsPerRound = null): void {}
+    /**
+     * Runs a recipe here. A Graph: its named outputs (all of them, in declared order, if none are named) in one plan, a list of Tensors. An
+     * Expression: its value, one Tensor (no names). $inputs maps input names to Tensors. The plan is cached by the structure of the recipe, never by
+     * the values of captured Tensors; calls of several fibers on one recipe coalesce into batched runs (dynamic batching). An output that is an
+     * Input or a Tensor operand is that Tensor, otherwise a fresh Tensor (see the aliasing rule in the README).
+     */
+    public function compute(Graph|Expression $recipe, array $inputs = [], string ...$names): array|\Buffers\Tensor {}
+    /**
+     * Writes the results instead of returning new tensors: a Graph's $into maps output names to existing Tensors of the outputs' dtype and shape (the
+     * other outputs are not computed); an Expression's $into is one Tensor. Writable, strided views allowed; a destination may alias an input (the
+     * update of a parameter or a KV cache in place): the results are those of a computation that finished before anything was written.
+     */
+    public function computeInto(Graph|Expression $recipe, array|\Buffers\Tensor $into, array $inputs = []): void {}
+    /**
+     * Where the recipe runs here: the stages (backend, device, the program steps, the memory of weights, state and activations, the bytes passed on),
+     * the estimated time, per input the stage that reads it ('inputs' => [name => ['stage', 'backend', 'device']]: keep a state there and it is updated
+     * in place, never moved), the hand-overs of the runs so far, and a readable report. Placed over several devices with the backend 'auto' and the
+     * options 'devices' (a list of targets, or target => memory cap), 'placement', 'dimensions', 'pins' (operation => target), 'profile', 'workload',
+     * 'simulate' (target => ['kind' => 'cuda', 'memory' => '24G', 'backend' => ...]: devices that do not exist, planning only), given to add() or
+     * new Project(). $inputs give the sizes of unknown dimensions when there are no bounds. A plan that does not fit throws Skein\DoesNotFitException.
+     */
+    public function placement(Graph|Expression $recipe, array $inputs = []): array {}
+    /**
+     * The plans the recipe has compiled and run here: `['plans' => [['backend', 'outputs', 'operations', 'compile_ms', 'plan_cache_hits', 'runs',
+     * 'ms_per_run', 'policy' (the resolved settings), 'backend_info'], ...], 'batching' => [...]]`.
+     */
+    public function stats(Graph|Expression $recipe): array {}
+    /**
+     * The project's memory (no recipe): 'devices' (per device its budget, what is 'allowed' and what its recipes hold: 'weights', 'state', 'working',
+     * 'total'), 'graphs' (per recipe its name, rank, whether it is running, its runs and its memory per device), 'leases', 'refused'. With a recipe:
+     * the memory of its last run here per device ("<backend>:<device>" => 'weights', 'state', 'working', 'total', 'source' ('plan' | 'estimate'),
+     * 'plan_memory', 'resident', 'kept_in_host', and for a placed recipe 'estimate').
+     */
+    public function memory(Graph|Expression|null $recipe = null): array {}
+    /**
+     * Where the weights of the recipe's plans here are: 'host' (copied to host memory, the device memory freed), 'drop' (the device memory freed;
+     * weights that are a mapped model file's tensors are read from it again; the others are kept in host memory), 'spill' (as 'drop', and what would
+     * stay in host memory written to the spill directory) or 'device' (back; the next run does this itself). The project does this by itself to make
+     * room; this is the same by hand. Plans that share the weights follow. Results are bit-identical after a round trip.
+     */
+    public function reside(Graph|Expression $recipe, string $where): void {}
+    /**
+     * The settings and where each came from: key => ['value' => ..., 'source' => 'new Project()' | 'add()' | ...];
+     * 'devices' => ['value' => the devices string, 'source', 'targets' => its compute devices]. With a recipe also its add() settings (source
+     * 'add()') and what the rest resolve to for it (source 'what prefer implies'): the settings a Checkpoint records.
+     */
+    public function settings(Graph|Expression|null $recipe = null): array {}
+    /**
+     * The project in plain words: its settings and where each came from ("devices: ggml:ggml-cuda:0=20G (from new Project())"), per device its budget and
+     * what each model holds there or where its weights went, the runs waiting now, measured rates of bringing weights back, and the events (what
+     * moved off which device, when, why and at what cost, long waits, refusals). With a recipe, then its name, rank and settings with their sources.
+     */
+    public function explain(Graph|Expression|null $recipe = null): string {}
     /** the hold window (the constructor's $holdWindow): seconds the device is kept for a model after one of its runs, for its next run, against models of its rank or lower; null: automatic (for a model of a higher rank that runs again and again, twice its usual gap, at most 50 ms) */
     public function holdWindow(): ?float {}
-    /** sets the hold window (null: automatic). The device is kept for the model that ran there last; the others wait out its window after its last run */
+    /** sets the hold window (null: automatic). The device is kept for the model that ran there last; the others wait out its window after its last run. Not on the default project */
     public function setHoldWindow(?float $seconds): void {}
     /**
-     * A project from a folder that save() wrote (docs/design/project.md §7): its devices and budgets, lease timeout, hold window, spill directory,
-     * the models it refers to (load() them by name), their ranks, runs per round and devices ('any'). Its cache directory is the folder (device
-     * profile, learned speeds, tune.json). On other drivers or devices than it was saved with, those measurements are moved to stale/ and made
-     * again; a device that is not here is replaced by one of its family (ggml-cuda), else of its kind (a GPU, the CPU), else left out; explain()
-     * says what opening it found.
+     * A project from a folder that save() wrote (docs/design/project.md §7): its devices and budgets, settings, lease timeout, hold window, spill
+     * directory, the models it refers to (load() them by name), their ranks, runs per round and devices ('any'). Its cache directory is the folder
+     * (device profile, learned speeds, tune.json). On other drivers or devices than it was saved with, those measurements are moved to stale/ and
+     * made again; a device that is not here is replaced by one of its family (ggml-cuda), else of its kind (a GPU, the CPU), else left out;
+     * explain() says what opening it found.
      */
     public static function open(string $dir): Project {}
     /**
      * The project into a folder ($dir; null: the one it was opened from or saved to): project.json (plain JSON a person can read and commit) and,
      * when the project's cache is elsewhere, its measurements. Models are referred to by path (relative inside the folder); $copyModels: copied
-     * into the folder's models/ first. Checkpoints and runs stay with the Trainer. A project with no cache directory keeps its measurements in the
-     * folder from then on.
+     * into the folder's models/ first. Checkpoints and runs stay with the Trainer.
      */
     public function save(?string $dir = null, bool $copyModels = false): void {}
     /** the folder it was opened from or saved to; null: none */
     public function folder(): ?string {}
     /** the models the project refers to (loaded by path, or from its folder): name => ['path' => ..., 'rank' => ..., 'devices' => 'any' (when movable), 'runs_per_round' => ... (when given)] */
     public function models(): array {}
-    /** whether the project may place every model's Generators over its devices (the constructor's $movable): models pinned to one device can then be arranged */
+    /** whether the project may place every model's Generators over its devices (the constructor's $movable) */
     public function movable(): bool {}
     /** the project's own cache directory (the constructor's $cache): the device profile, the placement's learned memory corrections and skein-std's tune.json are read and written there; null: the context's */
     public function cacheDir(): ?string {}
-    /** the default project: the one graphs that are not attached belong to */
+    /** the default project (made on first use: every device found, the default settings; see the class) */
     public static function default(): Project {}
     /**
-     * What the project's graphs may hold on a device together: at most $budget ('20G', '512M', bytes), at most $fraction of its memory, and never its
+     * What the project's recipes may hold on a device together: at most $budget ('20G', '512M', bytes), at most $fraction of its memory, and never its
      * last $reserve; the smallest of those that are given (none: no limit). Two names of one physical device share one budget. $role: 'compute' or
      * 'overflow' (host memory for weights moved off a device: its budget bounds what eviction keeps there; beyond it they go to the spill directory).
+     * Not on the default project.
      */
     public function setBudget(string $device, ?string $budget = null, ?float $fraction = null, ?string $reserve = null, string $role = 'compute'): void {}
     /**
-     * How often the graphs of the model $name run per round of the workflow (30 for a UNet's denoising steps, 1 for the VAE and the text
-     * encoder); 0 unsets it. A hint: without one, the project counts the runs of the last 30 seconds. The graphs of the project that are placed
-     * over several devices (withBackend('auto', ['devices' => ...])) are arranged together: the model that runs most gets the fast devices'
-     * budgets first, the next what is left, and one that does not fit runs on the slower devices (the CPU) instead of moving models on and off
-     * between turns. explain() gives the reason per model.
+     * How often the recipes of the model $name run per round of the workflow (30 for a UNet's denoising steps, 1 for the VAE and the text encoder);
+     * 0 unsets it. A hint: without one, the project counts the runs of the last 30 seconds. The recipes placed over several devices are arranged
+     * together: the model that runs most gets the fast devices' budgets first, the next what is left, and one that does not fit runs on the slower
+     * devices (the CPU) instead of moving models on and off between turns. explain() gives the reason per model.
      */
     public function setRunsPerRound(string $name, float $runs): void {}
-    /** $graph attached to this project: Graph::withProject() */
-    public function attach(Graph $graph, ?string $name = null, string $rank = 'normal'): Graph {}
     /**
-     * Skein\models\load($path, ...$options) with the model attached to this project (its config() 'project', 'name' (default: the last part of $path)
-     * and 'rank'): every graph it makes runs here. $devices 'any': its Generators made for one device may be placed over the project's devices, so
-     * that the project can arrange the model (config() 'devices'); null keeps them on the device they are made for. $rank null: 'normal'. The project
-     * refers to the model from then on (models(), save()); $path may be the name of a model it refers to (an opened folder's): its path, rank and
-     * devices then.
+     * Skein\models\load($path, ...$options, project: $this, name: $name, rank: $rank, devices: $devices): the model attached to this project, every
+     * graph it makes runs here. $name: default the last part of $path; $rank null: 'normal'. $options: the loader's other named arguments (dtype,
+     * numerics, slots, settings: CausalLM::__construct()). $devices 'any': its Generators made for one device may be placed over the project's
+     * devices, so that the project can arrange the model; null keeps them on the device they are made for. The project refers to the model from
+     * then on (models(), save()); $path may be the name of a model it refers to (an opened folder's): its path, rank and devices then.
      */
     public function load(string $path, ?string $name = null, ?string $rank = null, array $options = [], ?string $devices = null): \Skein\models\CausalLM {}
-    /**
-     * The project as it is: 'devices' (per device its budget, what is 'allowed' and what its graphs hold: 'weights', 'state', 'working', 'total'),
-     * 'graphs' (per graph its name, rank, whether it is running, its runs and its memory per device as Graph::memory() gives it), 'leases', 'refused'.
-     */
-    public function memory(): array {}
-    /**
-     * The project in plain words: per device its budget and what each model holds there, or where its weights went; the runs waiting now; measured
-     * rates of bringing weights back; and the events: what moved off which device, when, why and what bringing it back costs, long waits, refusals.
-     */
-    public function explain(): string {}
 }
 
 /**
  * Transparent async: with a waiter set, a compute() or computeInto() (Graph or Expression) that runs inside a Fiber on a backend that can run asynchronously starts the work as a job and calls
  * $waiter($job->stream); the waiter returns when the stream is readable (it suspends the fiber), then the results are collected and compute() returns normally. Outside a fiber, without a
- * waiter, for runs that are too small to be worth it (withBackend() option async_min_ns, default 200000: the run is timed synchronously the first time) and inside the waiter itself, compute() blocks as it always did.
+ * waiter, for runs that are too small to be worth it (the backend option async_min_ns: new Project(options: ...), add(options: ...); default 200000: the run is timed synchronously the first time) and inside the waiter itself, compute() blocks as it always did.
  * If the waiter throws, the job is cancelled, its native state lives until the work has ended, and the exception propagates. null removes the waiter; it is reset at the end of the request.
  */
 function set_waiter(?callable $waiter): void {}
@@ -507,11 +498,9 @@ function prod(\Buffers\Tensor|Expression|int|float|bool $x, int|array|null $axis
 /**
  * The matrix product (NumPy's matmul: batch axes broadcast, vectors as one row or column). $precision: of a Float32 x Float32 product, PyTorch's
  * levels: 'highest' (Float32), 'high' (TF32 or BFloat16x3: at least TF32's accuracy), 'medium' (BFloat16 inputs, Float32 accumulation); null: the
- * graph's (withBackend option matmul_precision), the context's (set_matmul_precision()), else the default ('medium'). The tolerances: op_schema('matmul').
+ * recipe's (Project::add(matmulPrecision: ...)), the project's (new Project(matmulPrecision: ...)), else what prefer implies ('medium' under 'speed'). The tolerances: op_schema('matmul').
  */
 function matmul(\Buffers\Tensor|Expression|int|float|bool $a, \Buffers\Tensor|Expression|int|float|bool $b, ?string $precision = null): Expression {}
-/** The precision of Float32 products for this request's graphs ('medium', 'high', 'highest'; null: the default, 'medium'); see matmul() */
-function set_matmul_precision(?string $precision): void {}
 function take(\Buffers\Tensor|Expression|int|float|bool $x, \Buffers\Tensor|Expression|int|float|bool $indices, int $axis = 0): Expression {}
 function full(array $shape, int|float|bool $value, ?\Buffers\DType $dtype = null): Expression {}
 function arange(int|float|\Buffers\Tensor|Expression $start, int|float|\Buffers\Tensor|Expression|null $stop = null, int|float|\Buffers\Tensor|Expression $step = 1, ?\Buffers\DType $dtype = null): Expression {}
@@ -531,7 +520,7 @@ function shape_of(\Buffers\Tensor|Expression|int|float|bool $x): Expression {}
 /*
  * The named operations: each is defined by its decomposition into the primitives above (which the reference backend runs, and every backend
  * that does not claim the operation); a backend that claims one runs a kernel of its own within the operation's numerical contract
- * (Skein\op_schema()). Graph::placement() and the "decomposed" entries of a backend's plan say which ran how; withBackend(..., ['require_kernels' => true])
+ * (Skein\op_schema()). Project::placement() and the "decomposed" entries of a backend's plan say which ran how; requireKernels: true (new Project(), add())
  * makes a decomposition an error.
  */
 /** x * rsqrt(mean(x^2 over the last axis) + eps) * w (offset: 1 + w): statistics in Float32, the result in the dtype of x; castBeforeScale: rounded to that dtype before the weight (Llama) */
@@ -700,38 +689,3 @@ function tensors_info(string $path): array {}
 function copy_into(\Buffers\Tensor $dst, \Buffers\Tensor $src): void {}
 /** x [.., K] times the transpose of a 4-bit block-quantised weight: B UInt4 [N, K], scales [N, K/block], zero points UInt4 [N, K/block] or null (8) */
 function matmul_nbits(\Buffers\Tensor|Expression $x, \Buffers\Tensor|Expression $b, \Buffers\Tensor|Expression $scales, \Buffers\Tensor|Expression|null $zeros, int $n, int $k, int $blockSize = 32): Expression {}
-
-/**
- * The settings of graphs and runs as one immutable value: with*() return a copy; nothing is ambient or scoped. A graph carries one
- * (Graph::withContext()), Graph::config() takes one as a bundle of settings, and setDefault() sets what the others fall back to. A call
- * (compute()) carries no settings: they are the graph's, shared by every caller.
- * Resolution: a product's own precision > the graph's configured settings > its own (withContext(), withBackend() options) > the default > what the priority implies.
- *
- * priority: 'fastest' (the default), 'balanced', 'accurate': a soft choice among defined meanings, resolved per backend and device, which may change
- * in later versions as faster methods with stated contracts appear. Today: matmul precision 'medium' / 'high' / 'highest'; fused kernels with a
- * tolerance contract (cuDNN's and ggml's fused attention) allowed under fastest and balanced; deterministic only under accurate.
- * The RESOLVED settings are in Graph::stats() ("policy" of each plan); Context::fromResolved() pins them exactly.
- */
-final class Context
-{
-    public function __construct(?string $priority = null, ?string $matmulPrecision = null, ?bool $deterministic = null, ?bool $fusedKernels = null,
-        ?bool $requireKernels = null, ?string $backend = null, array $options = [], ?array $devices = null, ?string $placement = null, ?callable $waiter = null) {}
-    public function withPriority(?string $priority): Context {}
-    public function withMatmulPrecision(?string $precision): Context {}
-    public function withDeterministic(?bool $value): Context {}
-    public function withFusedKernels(?bool $value): Context {}
-    public function withRequireKernels(?bool $value): Context {}
-    public function withBackend(?string $name, array $options = []): Context {}
-    public function withDevices(?array $devices, ?string $placement = null): Context {}
-    public function withWaiter(?callable $waiter): Context {}
-    /** dynamic batching: 'dynamic' (the default) or 'off'; rows per coalesced run (max_batch, default 8); tokens per coalesced run (max_batch_tokens: the rows times
-     *  their sequence length, 0 no cap; a Generator with slots sets it from the device's free memory) */
-    public function withBatching(?string $batching = null, ?int $maxBatch = null, ?int $maxBatchTokens = null): Context {}
-    /** the settings that are set (keys priority, matmul_precision, deterministic, fused_kernels, require_kernels, backend, options, devices, placement) */
-    public function toArray(): array {}
-    public static function default(): Context {}
-    /** the default (null: none); the policy keys become the libskein context's options, the waiter the default waiter, the backend the default backend */
-    public static function setDefault(?Context $context): void {}
-    /** a context that pins resolved settings exactly: a plan's "policy" from Graph::stats(), or what a Checkpoint recorded */
-    public static function fromResolved(array $resolved): Context {}
-}

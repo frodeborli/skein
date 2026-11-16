@@ -90,8 +90,8 @@ abstract class CausalLM
     }
 
     /**
-     * @param string $numerics "auto": per device, under the priority 'fastest' llama.cpp's where the device has integer products of quantised
-     *        activations (ggml-cuda, ggml-cpu), exact elsewhere and under the other priorities (resolved per device by libskein: the graph's setting
+     * @param string $numerics "auto": per device, under prefer 'speed' llama.cpp's where the device has integer products of quantised
+     *        activations (ggml-cuda, ggml-cpu), exact elsewhere and under the other values of prefer (resolved per device by libskein: the graph's setting
      *        'numerics', each pipeline stage its own); "exact": a product with a block-quantised weight multiplies the dequantised weight by the activation as it is; "llama.cpp":
      *        the activation is quantised to Q8_1 first (Skein\quantize()) where llama.cpp's integer products do that and their arithmetic is the product of
      *        the two dequantised operands: weights in Q8_0, Q4_K, Q5_K and Q6_K (ggml-cuda's MMVQ for every batch; its MMQ, for more than 8 rows, sums
@@ -99,117 +99,84 @@ abstract class CausalLM
      *        Q5_0 and Q5_1 keep the float activation: llama.cpp folds their offsets with the float sum of the activation, which is no product of
      *        dequantised operands. Dense weights (F32, F16, BF16) keep it too, as in llama.cpp.
      */
+    /**
+     * The model's runtime is a project (round 60): $project (null: the default project) runs every graph of the model, under $name (in the
+     * project's messages; default its model type) and $rank ('background', 'normal', 'interactive'). $slots: the sequences a Generator serves at
+     * once (an int, or 'auto': as many as fit next to the weights; null: one sequence, no pools). $devices 'any': a Generator made for one device
+     * may be placed over the project's devices, so that the project can arrange it. $settings: the settings of the model's graphs in the project,
+     * Project::add()'s named arguments (prefer, matmulPrecision, deterministic, fusedKernels, batching, maxBatch, maxBatchTokens, stages: a
+     * pipeline stage's own limits). They are given here, when the model is attached (Project::load() and Skein\models\load() pass them), and do
+     * not change; a copy (withNumerics()) shares them.
+     */
     public function __construct(public readonly Weights $weights, array $config, public readonly DType $dtype = DType::Float32, protected string $prefix = 'model.', ?DType $cacheDtype = null,
-        string $numerics = 'exact')
+        string $numerics = 'exact', ?\Skein\Project $project = null, ?string $name = null, string $rank = 'normal', int|string|null $slots = null, ?string $devices = null,
+        array $settings = [])
     {
         $this->config = $config;
         $this->cacheDtype = $cacheDtype ?? $dtype;
         if (!in_array($numerics, ['exact', 'llama.cpp', 'mixed', 'auto'], true)) throw new \ValueError("numerics must be 'exact', 'llama.cpp', 'mixed' or 'auto', not '$numerics'");
+        if ($slots !== null && $slots !== 'auto' && !(is_int($slots) && $slots >= 0)) throw new \ValueError("slots is a number of sequences, or 'auto', not " . json_encode($slots));
+        if (!in_array($rank, ['background', 'normal', 'interactive'], true)) throw new \ValueError("rank must be 'background', 'normal' or 'interactive', not " . json_encode($rank));
+        if ($devices !== null && $devices !== 'any') throw new \ValueError("devices is 'any' (its Generators may be placed over the project's devices) or null, not " . json_encode($devices));
+        $bad = array_diff(array_keys($settings), self::GRAPH_KEYS);
+        if ($bad) throw new \ValueError('settings: no setting ' . implode(', ', $bad) . ' (' . implode(', ', self::GRAPH_KEYS) . ')');
         $this->numerics = $numerics;
         $this->settings = new Settings();
+        $this->settings->values = ['project' => $project, 'name' => $name, 'rank' => $rank, 'slots' => $slots, 'devices' => $devices] + $settings;
     }
 
     /** "exact", "llama.cpp", or "auto" (the model's graphs carry the activation quantisations and the setting 'numerics' resolves them per device) */
     public protected(set) string $numerics;
 
-    /** the shared settings (config()); copies of the model share them */
+    /** the model's runtime and settings (the constructor's); copies of the model share them */
     private Settings $settings;
 
-    /** the keys of config() that are a graph's (Graph::config()) */
-    private const GRAPH_KEYS = ['batching', 'max_batch', 'max_batch_tokens', 'priority', 'matmul_precision', 'deterministic', 'fused_kernels', 'stages'];
+    /** the settings of the model's graphs: Project::add()'s named arguments */
+    private const GRAPH_KEYS = ['prefer', 'matmulPrecision', 'deterministic', 'fusedKernels', 'batching', 'maxBatch', 'maxBatchTokens', 'stages'];
 
-    /**
-     * The model's shared settings: whoever holds the model configures it, and every Generator of it (with every fiber that generates through them)
-     * runs under them. $settings: an array or a Context (a bundle of settings): the keys of Graph::config() (batching, max_batch, max_batch_tokens,
-     * priority, matmul_precision, deterministic, fused_kernels, stages: a pipeline stage's own limits), and 'slots' (the sequences a Generator serves
-     * at once: an int, or 'auto': as many as fit next to the weights; null: one sequence, no pools) and 'numerics' ('exact', 'llama.cpp', 'mixed', 'auto';
-     * see the constructor), and 'project' (a Skein\Project: every graph of the model runs there; Project::load() sets it), 'devices' ('any': a Generator made for one device may be placed over the project's devices, so the project can arrange it), 'name' (the
-     * model's name in the project's messages; default its model type) and 'rank' ('background', 'normal', 'interactive'), which apply to the graphs made after they are set (set them before making Generators). A null value unsets a key. A change applies from the next batch of the model's Generators: calls in flight finish under
-     * the old settings; a new precision compiles its plan at the next run, new numerics make the step graph again, and a new number of slots takes
-     * effect when no sequence holds one (the pools are then made again). Returns the resolved settings (with no argument: only that), which config()
-     * takes back.
-     */
-    public function config(array|\Skein\Context|null $settings = null): array
+    /** the project the model's graphs run in (the constructor's, else the default) */
+    public function project(): \Skein\Project
     {
-        if ($settings instanceof \Skein\Context) {
-            (new Graph(['y' => \Skein\neg(new Input('x', DType::Float32, [1]))]))->config($settings);   // (what a Context may bring: validated there)
-            $settings = $settings->toArray();
-        }
-        if ($settings) {
-            $graph = [];
-            foreach ($settings as $k => $v) {
-                if ($k === 'numerics') {
-                    if ($v !== null && !in_array($v, ['exact', 'llama.cpp', 'mixed', 'auto'], true)) throw new \ValueError("numerics must be 'exact', 'llama.cpp', 'mixed' or 'auto', not " . json_encode($v));
-                } elseif ($k === 'slots') {
-                    if ($v !== null && $v !== 'auto' && !(is_int($v) && $v >= 0)) throw new \ValueError("slots is a number of sequences, or 'auto', not " . json_encode($v));
-                } elseif ($k === 'project') {
-                    if ($v !== null && !$v instanceof \Skein\Project) throw new \TypeError('project is a Skein\\Project or null, not ' . get_debug_type($v));
-                } elseif ($k === 'name') {
-                    if ($v !== null && !is_string($v)) throw new \TypeError('name is a string or null, not ' . get_debug_type($v));
-                } elseif ($k === 'rank') {
-                    if ($v !== null && !in_array($v, ['background', 'normal', 'interactive'], true)) throw new \ValueError("rank must be 'background', 'normal' or 'interactive', not " . json_encode($v));
-                } elseif ($k === 'devices') {
-                    if ($v !== null && $v !== 'any') throw new \ValueError("devices is 'any' (its Generators may be placed over the project's devices) or null, not " . json_encode($v));
-                } elseif (in_array($k, self::GRAPH_KEYS, true)) {
-                    $graph[$k] = $v;
-                } else {
-                    throw new \ValueError("config(): no setting '$k' (" . implode(', ', self::GRAPH_KEYS) . ', slots, numerics, project, name, rank, devices)');
-                }
-            }
-            $this->resolveGraphSettings($graph);   // (validated before anything changes)
-            foreach ($settings as $k => $v) {
-                if ($k === 'stages' && is_array($v)) {
-                    foreach ($v as $sel => $st) foreach ((array)$st as $sk => $sv) {
-                        if ($sv === null) unset($this->settings->values['stages'][$sel][$sk]); else $this->settings->values['stages'][$sel][$sk] = $sv;
-                        if (empty($this->settings->values['stages'][$sel])) unset($this->settings->values['stages'][$sel]);
-                    }
-                } elseif ($v === null) {
-                    unset($this->settings->values[$k]);
-                } else {
-                    $this->settings->values[$k] = $v;
-                }
-                if ($k === 'numerics') $this->numerics = $v ?? 'exact';
-            }
-            $this->settings->version++;
-        }
-        return $this->resolveGraphSettings($this->graphSettings()) + ['slots' => $this->settings->values['slots'] ?? null, 'numerics' => $this->numerics]
-            + array_intersect_key($this->settings->values, ['project' => 1, 'name' => 1, 'rank' => 1, 'devices' => 1]);
+        return $this->settings->values['project'] ?? \Skein\Project::default();
     }
 
-    /** the settings of config() that are a graph's, as they are set (Graph::config() takes them) */
+    /** the settings of the model's graphs (the constructor's $settings: Project::add()'s named arguments) */
     public function graphSettings(): array
     {
-        return array_intersect_key($this->settings->values, array_flip(self::GRAPH_KEYS));
+        return array_filter(array_intersect_key($this->settings->values, array_flip(self::GRAPH_KEYS)), fn($v) => $v !== null);
     }
 
-    /** a setting of config() as it is set (null: not set) */
+    /** a runtime setting as the constructor gave it (project, name, rank, slots, devices, or a graph setting; null: not set) */
     public function setting(string $key): mixed
     {
         return $this->settings->values[$key] ?? null;
     }
 
-    /** the version of the settings (a Generator applies them again when it changes) */
+    /** the version of the model's tuning conclusions (a Generator applies them again when it changes) */
     public function settingsVersion(): int
     {
         return $this->settings->version;
     }
 
-    private function resolveGraphSettings(array $graph): array
+    /**
+     * $g added to the model's project under its name and rank, with the model's settings, its numerics and $more (Project::add()'s named
+     * arguments: a Generator's backend, options, stages ...): the graph the project runs for it
+     */
+    public function addTo(Graph $g, array $more = []): Graph
     {
-        return (new Graph(['y' => \Skein\neg(new Input('x', DType::Float32, [1]))]))->config($graph);
+        $this->project()->add($g, ...['name' => $this->settings->values['name'] ?? (string)($this->config['model_type'] ?? static::class), 'rank' => $this->settings->values['rank'] ?? 'normal']
+            + $more + $this->graphSettings() + ['numerics' => $this->numerics]);
+        return $g;
     }
 
     /**
-     * a graph of this model with what describes it as metadata (Graph::stats(), placement()): the model type, the dtype, the numerics; and its setting
-     * 'numerics' (libskein resolves "auto" per device: Graph::config()['stages'] once it has run)
+     * a graph of this model with what describes it as metadata (Project::stats(), placement()): the model type, the dtype, the numerics (its
+     * setting 'numerics' is given when it is added to the project: addTo(); libskein resolves "auto" per device)
      */
     protected function describe(Graph $g): Graph
     {
         $name = $this->settings->values['name'] ?? (string)($this->config['model_type'] ?? static::class);
-        $d = $g->withMetadata(['model_type' => (string)($this->config['model_type'] ?? static::class), 'model' => $name, 'dtype' => $this->dtype->name, 'numerics' => $this->numerics]);
-        if ($p = $this->settings->values['project'] ?? null) $d = $d->withProject($p, $name, $this->settings->values['rank'] ?? 'normal');
-        $d->config(['numerics' => $this->numerics]);
-        return $d;
+        return $g->withMetadata(['model_type' => (string)($this->config['model_type'] ?? static::class), 'model' => $name, 'dtype' => $this->dtype->name, 'numerics' => $this->numerics]);
     }
 
     /**
@@ -486,7 +453,7 @@ abstract class CausalLM
     protected function linear(Tensor|Expression $x, string $name): Expression
     {
         if (Quantized::isQuantized($this->weights, $this->prefix . $name)) {   // compressed-tensors 4-bit: matmul_nbits (a fused kernel where a backend has one); the other layouts are weights libskein converts
-            // under 'mixed' (and 'auto', which resolves to it under the priority 'fastest' on ggml-cuda and ggml-cpu) with llama.cpp's Q8_1 activation:
+            // under 'mixed' (and 'auto', which resolves to it under prefer 'speed' on ggml-cuda and ggml-cpu) with llama.cpp's Q8_1 activation:
             // ggml's integer product of the weight's blocks (exact numerics there make the weight dense: a 4-bit 27B does not fit on a 24 GB card)
             $y = Quantized::linear($this->weights, $this->prefix . $name, in_array($this->numerics, ['mixed', 'auto'], true) && is_object($x) ? $this->q8($x) : $x, $this->dtype);
         } elseif ($this->weights->has($this->real($this->prefix . $name . '.weight')) && $this->productDtype) {   // (autocast: the operands rounded to it, the result in it)

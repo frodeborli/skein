@@ -189,7 +189,7 @@ class Weights
         $bytes = array_product($full) * $dtype->byteSize();
         $make = function () use ($names, $dtype, $shape) {
             $parts = array_map(fn($n) => \Skein\reshape(\Skein\cast($this->get($n), $dtype), [1, ...$shape]), $names);   // (the file's tensors: not converted(), which a subclass makes parameters of)
-            return (new \Skein\Graph(['s' => \Skein\concat($parts, 0)]))->withBackend('reference')->compute([])[0]->buffer;
+            return \Skein\internal\reference()->compute(new \Skein\Graph(['s' => \Skein\concat($parts, 0)]))[0]->buffer;
         };
         $replaced = false;
         foreach ($names as $n) $replaced = $replaced || isset($this->replaced[$n]);
@@ -253,7 +253,7 @@ class Weights
         $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
         if (isset($e['layout'])) {   /* a quantised layout: its rows of the Expression */
             $idx = Buffer::fromString(pack('q*', ...$rows))->view(DType::Int64, [count($rows)]);
-            $v = (new \Skein\Graph(['r' => \Skein\cast(\Skein\take($this->quantized($name), $idx, 0), DType::Float32)]))->withBackend('reference')->compute([])[0];
+            $v = \Skein\internal\reference()->compute(new \Skein\Graph(['r' => \Skein\cast(\Skein\take($this->quantized($name), $idx, 0), DType::Float32)]))[0];
             return $shape === null ? $v : \Skein\contiguous(\Skein\reshape($v, $shape))->compute();
         }
         $bytes = intdiv($e['length'], $e['shape'][0]);

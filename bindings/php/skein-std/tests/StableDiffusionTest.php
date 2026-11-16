@@ -17,13 +17,13 @@ t('models: Stable Diffusion (bk-sdm-tiny): the CLIP tokenizer, the DDIM schedule
     $d = getenv('SD_DIR') ?: '';
     if (!is_file("$d/model_index.json")) { echo "     (skipped: set SD_DIR)\n"; return; }
     ini_set('memory_limit', '-1');   // (the text encoder's file is misaligned: its weights are copied, into PHP's memory)
-    $sd = new StableDiffusion($d);
+    $sd = new StableDiffusion($d, project: P());
     $ids = $sd->tokenizer->encode('a red apple on a wooden table, studio photo');
     check(array_slice($ids, 0, 13) === [49406, 320, 736, 3055, 525, 320, 9057, 2175, 267, 3155, 1125, 49407, 49407] && count($ids) === 77 && $ids[76] === 49407, 'tokens ' . json_encode(array_slice($ids, 0, 13)));
     $s = $sd->schedule(25);
     check(array_column($s, 0) === range(961, 1, -40), 'timesteps ' . json_encode(array_column($s, 0)));
     close([$s[24][2]], [1 - 0.00085], 1e-6, 'the last step goes to the first alpha (set_alpha_to_one false)');
-    $emb = $sd->graphs(64, 64)['text']->compute(['tokens' => Buffers\Buffer::fromString(pack('q*', ...$sd->tokenizer->encode(''), ...$ids))->view(Buffers\DType::Int64, [2, 77])])[0];
+    $emb = P()->compute($sd->graphs(64, 64)['text'], ['tokens' => Buffers\Buffer::fromString(pack('q*', ...$sd->tokenizer->encode(''), ...$ids))->view(Buffers\DType::Int64, [2, 77])])[0];
     $e = $emb->jsonSerialize()[1];
     close(array_merge(...array_map(fn($i) => array_slice($e[$i], 0, 4), [0, 5, 11, 40])), [
         -0.3883766, 0.0229435, -0.0521966, -0.1840608, -0.6698817, 0.6586233, 0.4036673, -1.0222626,
@@ -40,13 +40,12 @@ t('models: Stable Diffusion (bk-sdm-tiny) generates diffusers\' image (128 x 128
     $devs = Skein\backends()['ggml'] ?? [];
     if (!$devs) { echo "     (skipped: no ggml backend)\n"; return; }
     ini_set('memory_limit', '-1');
-    $sd = new StableDiffusion($d);
     $ref = new Skein\safetensors\Weights(__DIR__ . '/data/sd-bk-tiny-128-4.safetensors');
     $want = unpack('g*', $ref->get('image')->buffer->toString());
     foreach ($devs as $dev) {
         $t0 = microtime(true);
-        $img = $sd->generate('a red apple on a wooden table, studio photo', 4, 7.5, $ref->get('lat0'), height: 128, width: 128,
-            place: fn($g, $n) => $g->withBackend('ggml', ['device' => $dev]));
+        $sd = new StableDiffusion($d, project: P(), settings: ['backend' => 'ggml', 'options' => ['device' => $dev]]);
+        $img = $sd->generate('a red apple on a wooden table, studio photo', 4, 7.5, $ref->get('lat0'), height: 128, width: 128);
         $t = $img->buffer->device->hostAccessible ? $img : $img->to(Buffers\CpuDevice::get());
         $got = unpack('g*', $t->buffer->toString());
         $mx = 0; $sum = 0;
@@ -68,39 +67,34 @@ t('models: Stable Diffusion (bk-sdm-tiny): three fibers generating at once (othe
     $devs = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($x) => !str_starts_with($x, 'ggml-rpc')));
     if (!$devs) { echo "     (skipped: no ggml backend)\n"; return; }
     ini_set('memory_limit', '-1');
-    $sd = new StableDiffusion($d);
-    $prev = Skein\Context::default();
-    Skein\Context::setDefault((new Skein\Context(priority: 'accurate'))->withDeterministic(false)->withBatching('dynamic', 8));
-    try {
-        $cpuSolo = null;
-        foreach (array_unique([...array_slice(array_filter($devs, fn($x) => str_starts_with($x, 'ggml-cpu')), 0, 1), $devs[0]]) as $dev) {
-            $graphs = array_map(fn($g) => $g->withBackend('ggml', ['device' => $dev]), $sd->graphs(64, 64));
-            $jobs = [['a red apple on a wooden table', 4, 7.5, 1], ['a blue car in the rain', 3, 5.0, 2], ['a green forest at dawn', 5, 9.0, 3]];
-            $gen = fn(array $j) => $sd->generate($j[0], $j[1], $j[2], seed: $j[3], height: 64, width: 64, graphs: $graphs);
-            $host = fn($t) => unpack('g*', ($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get()))->buffer->toString());
-            $counts = fn() => $graphs['unet']->stats()['batching'];
-            $c0 = $counts();
-            $solo = array_map(fn($j) => $host($gen($j)), $jobs);
-            $c1 = $counts();
-            $cpuSolo ??= str_starts_with($dev, 'ggml-cpu') ? $solo : null;
-            [$res] = run_fibers(array_map(fn($j) => fn() => $host($gen($j)), $jobs));
-            $c2 = $counts();
-            $steps = array_sum(array_column($jobs, 1));
-            $runs = fn($a, $b) => ($b['coalesced_runs'] - $a['coalesced_runs']) + $steps - ($b['coalesced_calls'] - $a['coalesced_calls']);
-            printf("     %s: UNet runs alone %d, at once %d (%d steps)\n", $dev, $runs($c0, $c1), $runs($c1, $c2), $steps);
-            check($runs($c0, $c1) === $steps && $runs($c1, $c2) < $steps, "$dev: runs alone {$runs($c0, $c1)}, at once {$runs($c1, $c2)}, of $steps steps");
-            foreach ($jobs as $k => $j) {
-                $mx = 0; $sum = 0;
-                foreach ($solo[$k] as $i => $w) { $e = abs($res[$k][$i] - $w); $mx = max($mx, $e); $sum += $e; }
-                $mean = $sum / count($solo[$k]);
-                $own = 0.0;   /* (how far the device's solo image is from the CPU's) */
-                if ($cpuSolo !== null && $cpuSolo !== $solo) { foreach ($solo[$k] as $i => $w) $own += abs($w - $cpuSolo[$k][$i]); $own /= count($solo[$k]); }
-                printf("     %s: image %d (\"%s\", %d steps, guidance %.1f): largest difference to its solo %.3g, mean %.3g (its solo to the CPU's: mean %.3g)\n", $dev, $k, $j[0], $j[1], $j[2], $mx, $mean, $own);
-                check($mean < 2e-3 && $mx < 0.05, "$dev: image $k differs from its solo generation (largest $mx, mean $mean)");
-                check($own < 1e-3, "$dev: image $k alone differs from the CPU's (mean $own)");
-            }
+    $cpuSolo = null;
+    foreach (array_unique([...array_slice(array_filter($devs, fn($x) => str_starts_with($x, 'ggml-cpu')), 0, 1), $devs[0]]) as $dev) {
+        $pr = new Skein\Project(prefer: 'accuracy', deterministic: false, backend: 'ggml', options: ['device' => $dev], batching: 'dynamic', maxBatch: 8);
+        $sd = new StableDiffusion($d, $pr);
+        $graphs = $sd->graphs(64, 64);
+        $jobs = [['a red apple on a wooden table', 4, 7.5, 1], ['a blue car in the rain', 3, 5.0, 2], ['a green forest at dawn', 5, 9.0, 3]];
+        $gen = fn(array $j) => $sd->generate($j[0], $j[1], $j[2], seed: $j[3], height: 64, width: 64, graphs: $graphs);
+        $host = fn($t) => unpack('g*', ($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get()))->buffer->toString());
+        $counts = fn() => $pr->stats($graphs['unet'])['batching'];
+        $c0 = $counts();
+        $solo = array_map(fn($j) => $host($gen($j)), $jobs);
+        $c1 = $counts();
+        $cpuSolo ??= str_starts_with($dev, 'ggml-cpu') ? $solo : null;
+        [$res] = run_fibers(array_map(fn($j) => fn() => $host($gen($j)), $jobs));
+        $c2 = $counts();
+        $steps = array_sum(array_column($jobs, 1));
+        $runs = fn($a, $b) => ($b['coalesced_runs'] - $a['coalesced_runs']) + $steps - ($b['coalesced_calls'] - $a['coalesced_calls']);
+        printf("     %s: UNet runs alone %d, at once %d (%d steps)\n", $dev, $runs($c0, $c1), $runs($c1, $c2), $steps);
+        check($runs($c0, $c1) === $steps && $runs($c1, $c2) < $steps, "$dev: runs alone {$runs($c0, $c1)}, at once {$runs($c1, $c2)}, of $steps steps");
+        foreach ($jobs as $k => $j) {
+            $mx = 0; $sum = 0;
+            foreach ($solo[$k] as $i => $w) { $e = abs($res[$k][$i] - $w); $mx = max($mx, $e); $sum += $e; }
+            $mean = $sum / count($solo[$k]);
+            $own = 0.0;   /* (how far the device's solo image is from the CPU's) */
+            if ($cpuSolo !== null && $cpuSolo !== $solo) { foreach ($solo[$k] as $i => $w) $own += abs($w - $cpuSolo[$k][$i]); $own /= count($solo[$k]); }
+            printf("     %s: image %d (\"%s\", %d steps, guidance %.1f): largest difference to its solo %.3g, mean %.3g (its solo to the CPU's: mean %.3g)\n", $dev, $k, $j[0], $j[1], $j[2], $mx, $mean, $own);
+            check($mean < 2e-3 && $mx < 0.05, "$dev: image $k differs from its solo generation (largest $mx, mean $mean)");
+            check($own < 1e-3, "$dev: image $k alone differs from the CPU's (mean $own)");
         }
-    } finally {
-        Skein\Context::setDefault($prev);
     }
 });

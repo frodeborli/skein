@@ -17,7 +17,7 @@ $g = (new Graph(['y' => $h]))->withDimensions(['n' => [1, 1, 8]]);
 foreach ([['card0', 'card0'], ['card0', 'card1']] as [$pa, $pb]) {
     $sim = ['a' => ['kind' => 'cuda', 'memory' => '40M', 'phys' => $pa, 'backend' => 'ggml'], 'b' => ['kind' => 'vulkan', 'memory' => '44M', 'phys' => $pb, 'backend' => 'ggml']];
     try {
-        $p = $g->withBackend('auto', ['devices' => ['a', 'b'], 'simulate' => $sim])->placement();
+        $p = (new Skein\Project(backend: 'auto', options: ['devices' => ['a', 'b'], 'simulate' => $sim]))->placement($g);
         echo "$pa/$pb: ", implode(' > ', array_map(fn($s) => "{$s['device']}(" . ($s['op_counts']['matmul'] ?? 0) . ')', $p['stages'])), "\n";
     } catch (Skein\DoesNotFitException $e) { echo "$pa/$pb: does not fit\n"; }
 }

@@ -62,7 +62,7 @@ foreach ($names as $name) {
     }
     foreach (['reference'] as $backend) {
         try {
-            $got = $g->withBackend($backend)->compute($in);
+            $got = (new Skein\Project(backend: $backend))->compute($g, $in);
         } catch (Throwable $e) {
             if ($backend === 'reference' && $spec['opaque']) { $onlyOrt++; continue; }   // no mapping: no backend runs it
             $fail[] = "$name on $backend: " . get_class($e) . ': ' . substr($e->getMessage(), 0, 200);

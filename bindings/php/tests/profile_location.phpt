@@ -20,7 +20,7 @@ file_put_contents("$old/profile.json", $stale);
 $place = function (int $n) {   /* (another graph each time: a compiled placement is kept per graph structure) */
     $x = new Input('x', DType::Float32, [4]);
     for ($i = 0; $i < $n; $i++) $x = $x * 2.0;
-    (new Graph(['y' => $x]))->withBackend('auto', ['devices' => ['reference:cpu']])->placement();
+    (new Skein\Project(backend: 'auto', options: ['devices' => ['reference:cpu']]))->placement((new Graph(['y' => $x])));
 };
 echo "only the old file and \$BUFFERS_PROFILE:\n";
 $place(1);

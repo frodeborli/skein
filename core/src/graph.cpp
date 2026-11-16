@@ -463,8 +463,8 @@ static bool supports(BackendRec *r, const sk_program *p, char *why, size_t n)
 	return !r->b.supports || r->b.supports(r->b.state, p, why, n);
 }
 
-/* The policy of a plan: the policy keys of the graph's options (priority, matmul_precision, deterministic, fused_kernels: taken out of what the backend
- * gets), else the context's options, else what the priority implies (sk_priority). The resolved values are part of the plan key. */
+/* The policy of a plan: the policy keys of the graph's options (prefer, matmul_precision, deterministic, fused_kernels: taken out of what the backend
+ * gets), else what prefer implies (sk_prefer). The resolved values are part of the plan key. */
 const char *numerics_name(int32_t n);
 
 struct Policy {
@@ -474,10 +474,10 @@ struct Policy {
 	int32_t batching = -1; int64_t max_batch = 0;   /* dynamic batching (run.cpp): 0 dynamic, 1 off (-1: unset); rows per run (0: unset). Not part of the plans */
 	int64_t max_batch_tokens = -1;                  /* tokens per coalesced run (rows times the sizes of the batched inputs' other symbolic dimensions); 0 no cap, -1 unset */
 	std::string key() const { return std::string(1, (char)('0' + prio)) + (char)('0' + prec) + (char)('0' + det) + (char)('0' + fused) + (char)('0' + num); }
-	void apply(sk_program &p) const { p.priority = prio; p.matmul_precision = prec; p.deterministic = det; p.fused_kernels = fused; p.numerics = num; }
+	void apply(sk_program &p) const { p.prefer = prio; p.matmul_precision = prec; p.deterministic = det; p.fused_kernels = fused; p.numerics = num; }
 	std::string json() const
 	{
-		return std::string("{\"priority\":\"") + sk_priority_name((sk_priority)prio) + "\",\"matmul_precision\":\"" + sk_precision_name((sk_precision)prec)
+		return std::string("{\"prefer\":\"") + sk_prefer_name((sk_prefer)prio) + "\",\"matmul_precision\":\"" + sk_precision_name((sk_precision)prec)
 			+ "\",\"deterministic\":" + (det ? "true" : "false") + ",\"fused_kernels\":" + (fused ? "true" : "false") + ",\"numerics\":" + (num > 0 ? std::string("\"") + numerics_name(num) + "\"" : std::string("null")) + "}";
 	}
 };
@@ -487,13 +487,13 @@ const char *numerics_name(int32_t n)
 	return n == SK_NUMERICS_EXACT ? "exact" : n == SK_NUMERICS_LLAMACPP ? "llama.cpp" : n == SK_NUMERICS_AUTO ? "auto" : n == SK_NUMERICS_MIXED ? "mixed" : "as written";
 }
 
-/* whether a program under numerics `num` and priority `prio` keeps its activation quantisations on backend be's device `device` (empty: the backend's
- * first): 'auto' keeps them where the device has integer products of Q8_1 activations (SK_DEVICE_Q8_1_PRODUCTS) and the priority is 'fastest'
+/* whether a program under numerics `num` and prefer `prio` keeps its activation quantisations on backend be's device `device` (empty: the backend's
+ * first): 'auto' keeps them where the device has integer products of Q8_1 activations (SK_DEVICE_Q8_1_PRODUCTS) and prefer is 'speed'
  * (as 'mixed': resolve_auto()) */
 bool keeps_q8_1(int32_t num, int32_t prio, BackendRec *be, const std::string &device)
 {
 	if (num != SK_NUMERICS_AUTO && num != SK_NUMERICS_MIXED) return num != SK_NUMERICS_EXACT;
-	if ((num == SK_NUMERICS_AUTO && prio != SK_PRIORITY_FASTEST) || !be || !be->b.devices) return false;   /* ('mixed': on such a device under any priority) */
+	if ((num == SK_NUMERICS_AUTO && prio != SK_PREFER_SPEED) || !be || !be->b.devices) return false;   /* ('mixed': on such a device under any prefer) */
 	const sk_backend_device *ds = nullptr;
 	size_t n = 0;
 	if (be->b.devices(be->b.state, &ds, &n) != SK_OK) { clear_error(); return false; }
@@ -511,7 +511,7 @@ static bool policy_value(const std::string &k, std::string v, Policy &pol)
 		else { fail(SK_E_VALUE, "The policy key %s is true or false, not '%s'", k.c_str(), v.c_str()); return false; }
 		return true;
 	};
-	if (k == "priority") { sk_priority p; if (sk_priority_parse(v.c_str(), &p) != SK_OK) return false; pol.prio = p; return true; }
+	if (k == "prefer") { sk_prefer p; if (sk_prefer_parse(v.c_str(), &p) != SK_OK) return false; pol.prio = p; return true; }
 	if (k == "matmul_precision") { sk_precision p; if (sk_precision_parse(v.c_str(), &p) != SK_OK) return false; pol.prec = p; return true; }
 	if (k == "deterministic") return flag(pol.det);
 	if (k == "fused_kernels") return flag(pol.fused);
@@ -541,7 +541,7 @@ static bool policy_value(const std::string &k, std::string v, Policy &pol)
 	return true;
 }
 
-static bool is_policy_key(const std::string &k) { return k == "priority" || k == "matmul_precision" || k == "deterministic" || k == "fused_kernels" || k == "numerics" || k == "batching" || k == "max_batch" || k == "max_batch_tokens"; }
+static bool is_policy_key(const std::string &k) { return k == "prefer" || k == "matmul_precision" || k == "deterministic" || k == "fused_kernels" || k == "numerics" || k == "batching" || k == "max_batch" || k == "max_batch_tokens"; }
 
 /* false after fail() */
 static bool resolve_policy(sk_context *ctx, std::vector<std::string> &opts, Policy &pol)
@@ -555,19 +555,15 @@ static bool resolve_policy(sk_context *ctx, std::vector<std::string> &opts, Poli
 		if (!policy_value(k, opts[i].substr(eq + 1), pol)) return false;
 		opts.erase(opts.begin() + (long)i);
 	}
-	Policy c;
-	{
-		std::lock_guard<std::mutex> g(ctx->mu);
-		for (const auto &kv : ctx->options) if (is_policy_key(kv.first) && !policy_value(kv.first, kv.second, c)) return false;
-	}
-	if (!pol.prio) pol.prio = c.prio ? c.prio : SK_PRIORITY_DEFAULT;
-	if (!pol.prec) pol.prec = c.prec ? c.prec : pol.prio == SK_PRIORITY_ACCURATE ? SK_PRECISION_HIGHEST : pol.prio == SK_PRIORITY_BALANCED ? SK_PRECISION_HIGH : SK_MATMUL_PRECISION_DEFAULT;
-	if (pol.det < 0) pol.det = c.det >= 0 ? c.det : pol.prio == SK_PRIORITY_ACCURATE;
-	if (pol.fused < 0) pol.fused = c.fused >= 0 ? c.fused : pol.prio != SK_PRIORITY_ACCURATE;
-	if (pol.num < 0) pol.num = c.num >= 0 ? c.num : SK_NUMERICS_AS_WRITTEN;
-	if (pol.batching < 0) pol.batching = c.batching >= 0 ? c.batching : 0;
-	if (!pol.max_batch) pol.max_batch = c.max_batch ? c.max_batch : 8;
-	if (pol.max_batch_tokens < 0) pol.max_batch_tokens = c.max_batch_tokens > 0 ? c.max_batch_tokens : 0;
+	(void)ctx;   /* (round 60: no settings of the context; a project's are in the options) */
+	if (!pol.prio) pol.prio = SK_PREFER_DEFAULT;
+	if (!pol.prec) pol.prec = pol.prio == SK_PREFER_ACCURACY ? SK_PRECISION_HIGHEST : pol.prio == SK_PREFER_BALANCE ? SK_PRECISION_HIGH : SK_MATMUL_PRECISION_DEFAULT;
+	if (pol.det < 0) pol.det = pol.prio == SK_PREFER_ACCURACY;
+	if (pol.fused < 0) pol.fused = pol.prio != SK_PREFER_ACCURACY;
+	if (pol.num < 0) pol.num = SK_NUMERICS_AS_WRITTEN;
+	if (pol.batching < 0) pol.batching = 0;
+	if (!pol.max_batch) pol.max_batch = 8;
+	if (pol.max_batch_tokens < 0) pol.max_batch_tokens = 0;
 	return true;
 }
 
@@ -586,7 +582,8 @@ static std::string option_of(const std::vector<std::string> &opts, const char *k
  * configured for its stage, by index then by device */
 std::vector<std::string> graph_options(const sk_graph *g)
 {
-	std::vector<std::string> o = g->options;
+	std::vector<std::string> o = project_policy(g);   /* (the project's settings first: the graph's own win) */
+	o.insert(o.end(), g->options.begin(), g->options.end());
 	int st = g->stage >= 0 ? g->stage : placement_requested(g->options) ? -1 : 0;
 	std::string dev = st >= 0 ? option_of(g->options, "device") : std::string();
 	{
@@ -628,7 +625,7 @@ static BackendRec *select_backend(sk_graph *g, Bound *b, const std::vector<const
 {
 	sk_context *ctx = g->ctx;
 	const std::string &explicit_name = g->backend;
-	bool require = kernels_required(g->options);
+	bool require = kernels_required(graph_options(g));
 	std::vector<std::string> gopts = graph_options(g);
 	Policy pol;
 	if (!resolve_policy(ctx, gopts, pol)) return nullptr;
@@ -646,7 +643,7 @@ static BackendRec *select_backend(sk_graph *g, Bound *b, const std::vector<const
 		return supports(r, q, nullptr, 0);
 	};
 	const DLDevice *dev = nullptr;
-	std::string devname = "cpu", deflt;
+	std::string devname = "cpu";
 
 	*eb = b;
 	if (!explicit_name.empty()) {
@@ -665,17 +662,6 @@ static BackendRec *select_backend(sk_graph *g, Bound *b, const std::vector<const
 		dev = &d;
 	}
 	if (dev) devname = device_name_of(*dev);
-	{
-		std::lock_guard<std::mutex> g(ctx->mu);
-		auto it = ctx->options.find("default_backend");
-		if (it != ctx->options.end()) deflt = it->second;
-	}
-	if (!deflt.empty()) {
-		BackendRec *r = backend_find(deflt.c_str());
-
-		if (!r) { fail(SK_E_VALUE, "The default backend is an unknown backend '%s'", deflt.c_str()); return nullptr; }
-		if (backend_lists(r, dev) && runs(r)) return r;
-	}
 	for (size_t i = 0; i < backend_count(); i++) {
 		BackendRec *r = backend_at(i);
 		if (backend_lists(r, dev) && runs(r)) return r;
@@ -775,7 +761,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 				return nullptr;
 			}
 		}
-		if (why[0]) fail(SK_E_VALUE, "Backend '%s' cannot run this graph: %s. To run it anyway, list several devices (withBackend('auto', ['devices' => [...]])): each part then runs on a device that can run it; or use another backend, or change what the message names (for example a dtype this backend holds)", be->name.c_str(), why);
+		if (why[0]) fail(SK_E_VALUE, "Backend '%s' cannot run this graph: %s. To run it anyway, list several devices (a project's devices, or the backend option devices of backend 'auto'): each part then runs on a device that can run it; or use another backend, or change what the message names (for example a dtype this backend holds)", be->name.c_str(), why);
 		else fail(SK_E_VALUE, "Backend '%s' cannot run this graph", be->name.c_str());
 		return nullptr;
 	}
@@ -961,7 +947,7 @@ static bool elementwise_op(int32_t op)
  * claims them; one that backend `be` does not claim (any, without `be`) runs as its own decomposition there, and the most alive while it runs
  * is the loop's values alive then and its decomposition's peak (round 54: a checkpointed model's backward loop recomputes each layer, and
  * ggml decomposes the attention's gradient, whose scores [heads, T, T] were not counted: 0.8 GB short at 4096 tokens). policy: the program
- * whose resolved policy (precision, priority, fused kernels) the claims see */
+ * whose resolved policy (precision, prefer, fused kernels) the claims see */
 bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t *ops, uint64_t *bytes, uint64_t *peak, BackendRec *be, const sk_program *policy, int depth,
 	uint64_t *peak_emulated)
 {
@@ -1001,7 +987,7 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 		for (uint32_t k = 0; ok && k < d->prog->p.noutputs; k++) is_result[d->prog->p.outputs[k]] = true;
 		uint64_t live = 0, largest = 0;
 		auto claims_with = [&](uint32_t i) {   /* (the loop's program under the enclosing program's policy) */
-			if (policy) { d->prog->p.matmul_precision = policy->matmul_precision; d->prog->p.priority = policy->priority; d->prog->p.deterministic = policy->deterministic;
+			if (policy) { d->prog->p.matmul_precision = policy->matmul_precision; d->prog->p.prefer = policy->prefer; d->prog->p.deterministic = policy->deterministic;
 				d->prog->p.fused_kernels = policy->fused_kernels; d->prog->p.numerics = policy->numerics; }
 			return backend_claims(be, &d->prog->p, i, nullptr, 0);
 		};
@@ -1422,7 +1408,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 			std::vector<std::string> po = graph_options(g);
 			Policy pol;
 			if (!resolve_policy(ctx, po, pol)) return last_status();
-			Bound *eb = for_backend(ctx, b, one, kernels_required(g->options), pol, &sc);
+			Bound *eb = for_backend(ctx, b, one, kernels_required(po), pol, &sc);
 			if (!eb) return last_status();
 			if (eb != b) return prepare_bound_full(g, eb, bindings, nb, rp);
 		}
@@ -1964,6 +1950,7 @@ bool pipeline_split(sk_graph *g, const sk_binding *inputs, size_t n, Pipeline &p
 		if (!sg) { std::string w = last_error()->message; clear_error(); return give_up("the stage's graph: " + w); }
 		sg->backend = ss[s].backend;
 		sg->options = ss[s].options;
+		for (const std::string &o : project_policy(g)) sg->options.push_back(o);   /* (its project's settings, then the graph's own) */
 		for (const std::string &o : g->options) { std::string k = o.substr(0, o.find('=')); if (is_policy_key(k) || k == "require_kernels") sg->options.push_back(o); }
 		if (ss[s].backend == "ggml") sg->options.push_back("host_results=true");   /* (its results are handed on through host memory, read by the device's own worker) */
 		sg->opt_key.clear();
@@ -2037,11 +2024,13 @@ SK_API void sk_graph_retain(sk_graph *g) { if (g) g->rc.fetch_add(1); }
 SK_API void sk_graph_release(sk_graph *g)
 {
 	if (!g || g->rc.fetch_sub(1) != 1) return;
+	project_forget_recipe(g);
 	project_forget(g);
-	bool in_project = g->project != nullptr;
+	bool model = g->project != nullptr && !g->proj_name.empty();
 	if (g->project) sk_project_release(g->project);
 	g->cache.clear();
-	if (in_project) plans_trim(g->ctx);   /* (an explicit project's graph gone: the cached plans no graph uses go, and the device memory they hold) */
+	if (model) plans_trim(g->ctx);   /* (a named model of a project gone: the cached plans no graph uses go, and the device memory they hold. Not for
+	                                  * every graph of a project: round 60, where a project runs every graph, a Graph made per call compiled each time) */
 	for (sk_expr *e : g->outs) release(e);
 	for (sk_expr *e : g->ins) release(e);
 	sk_context *ctx = g->ctx;
@@ -2168,7 +2157,7 @@ SK_API sk_status sk_graph_with_policy(const sk_graph *g, const char *const *kv, 
 		Policy t;
 		if (!eq) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_with_policy(): '%s' is not key=value", kv[i]);
 		std::string k(kv[i], eq - kv[i]);
-		if (k != "require_kernels" && !is_policy_key(k)) return fail(SK_E_VALUE, "sk_graph_with_policy(): no policy key '%s' (priority, matmul_precision, deterministic, fused_kernels, require_kernels)", k.c_str());
+		if (k != "require_kernels" && !is_policy_key(k)) return fail(SK_E_VALUE, "sk_graph_with_policy(): no policy key '%s' (prefer, matmul_precision, deterministic, fused_kernels, require_kernels)", k.c_str());
 		if (is_policy_key(k) && !policy_value(k, eq + 1, t)) return last_status();
 	}
 	ng = graph_copy(g, true);
@@ -2201,7 +2190,7 @@ SK_API sk_status sk_graph_config(sk_graph *g, const char *const *kv, size_t n)
 			it.stage = it.key.substr(6, dot - 6);
 			it.key = it.key.substr(dot + 1);
 			if (it.key != "max_batch" && it.key != "max_batch_tokens" && it.key != "numerics") return fail(SK_E_VALUE, "sk_graph_config(): a stage has max_batch, max_batch_tokens and numerics of its own, not '%s'", it.key.c_str());
-		} else if (!is_policy_key(it.key)) return fail(SK_E_VALUE, "sk_graph_config(): no setting '%s' (batching, max_batch, max_batch_tokens, priority, matmul_precision, deterministic, fused_kernels, numerics, stage.<stage>.<key>)", it.key.c_str());
+		} else if (!is_policy_key(it.key)) return fail(SK_E_VALUE, "sk_graph_config(): no setting '%s' (batching, max_batch, max_batch_tokens, prefer, matmul_precision, deterministic, fused_kernels, numerics, stage.<stage>.<key>)", it.key.c_str());
 		Policy t;
 		if (!it.val.empty() && it.val != "default" && !policy_value(it.key, it.val, t)) return last_status();
 		items.push_back(it);
@@ -2275,7 +2264,7 @@ SK_API sk_status sk_graph_with_backend(const sk_graph *g, const sk_backend_spec 
 	if (!automatic && !backend_find(spec->backend)) return fail(SK_E_VALUE, "Unknown backend '%s'", spec->backend);
 	ng = graph_copy(g, true);
 	ng->backend = automatic ? "" : spec->backend;
-	std::vector<std::string> kept;   /* the graph's policy keys stay unless the spec sets them (withContext() then withBackend()) */
+	std::vector<std::string> kept;   /* the graph's policy keys stay unless the spec sets them (the recipe's settings, then where its project runs it) */
 	for (const std::string &o : ng->options) {
 		std::string k = o.substr(0, o.find('='));
 		if (!is_policy_key(k) && k != "require_kernels") continue;

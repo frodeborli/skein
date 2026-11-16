@@ -103,7 +103,7 @@ final class Lora
             if (!str_contains($module, 'layers.*.')) { $vals[$name] = \Skein\contiguous(cast($per[$module][$k], DType::Float32))->compute(); continue; }
             $parts = [];
             for ($l = 0; $l < $in->shape[0]; $l++) $parts[] = \Skein\reshape(cast($per[str_replace('layers.*.', "layers.$l.", $module)][$k], DType::Float32), [1, ...array_slice($in->shape->toArray(), 1)]);
-            $vals[$name] = (new \Skein\Graph([\Skein\concat($parts, 0)]))->withBackend('reference')->compute([])[0];
+            $vals[$name] = \Skein\internal\reference()->compute(new \Skein\Graph([\Skein\concat($parts, 0)]))[0];
         }
         return $vals;
     }
@@ -126,7 +126,7 @@ final class Lora
         foreach ($this->dims as $module => $_) {
             [$a, $b] = $this->of($module, $values);
             $g = new \Skein\Graph([\Skein\contiguous($a), \Skein\contiguous($b)]);
-            [$out["base_model.model.$module.lora_A.weight"], $out["base_model.model.$module.lora_B.weight"]] = $g->withBackend('reference')->compute([]);
+            [$out["base_model.model.$module.lora_A.weight"], $out["base_model.model.$module.lora_B.weight"]] = \Skein\internal\reference()->compute($g);
         }
         return $out;
     }
@@ -169,7 +169,7 @@ final class Lora
             [$a, $b] = $this->of($module, $values);
             $delta = matmul($b, $a) * ($this->alpha / $this->rank);
             $g = new \Skein\Graph([cast(cast($w, DType::Float32) + $delta, $w->dtype)]);
-            $out["$module.weight"] = $g->withBackend('reference')->compute([])[0];
+            $out["$module.weight"] = \Skein\internal\reference()->compute($g)[0];
         }
         return $out;
     }

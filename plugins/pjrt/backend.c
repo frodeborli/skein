@@ -6,7 +6,7 @@
  * Programs are compiled with static shapes (one executable per input shape signature), cached in memory by the module text and the options, and
  * on disk as serialized executables (the host's cache directory, pjrt/<key>). Captured tensors that are read-only are uploaded once per plan.
  * Results are tensors in the device's memory (DLPack kDLExtDev, device id 200 + device); host tensors and our own device tensors are accepted as
- * inputs; transfer() and copy() move them. Options of withBackend('pjrt', [...]): device ("pjrt-cuda:0"), precision (legacy: the plan's matmul
+ * inputs; transfer() and copy() move them. Backend options (new Project(backend: 'pjrt', options: [...])): device ("pjrt-cuda:0"), precision (legacy: the plan's matmul
  * precision, as the option matmul_precision: "highest", "high", "medium"), cache (false: no disk cache). */
 #include "../common/hlo.h"
 #include "../common/json.h"
@@ -1029,7 +1029,7 @@ static bool fmha_ok(const sk_program *p, const sk_step *s, char *why, size_t why
 			NOF("XLA_FLAGS asks for deterministic ops: the decomposition");
 	}
 	if (p->deterministic > 0) NOF("deterministic (the policy): the decomposition (XLA 0.12's cuDNN attention backward fails under its deterministic flags)");
-	if (!p->fused_kernels) NOF("fused kernels off (priority 'accurate'): the decomposition");
+	if (!p->fused_kernels) NOF("fused kernels off (prefer 'accuracy'): the decomposition");
 	if (q->dtype != SK_FLOAT16 && q->dtype != SK_BFLOAT16) NOF("XLA compiles the decomposition (cuDNN's fused attention takes Float16 and BFloat16 only)");
 	if (k->dtype != q->dtype || v->dtype != q->dtype) NOF("attention of mixed dtypes: the decomposition");
 	if (s->noperands != (s->op == SKOP_ATTENTION ? 3u : 4u)) NOF("attention with a mask operand: the decomposition (cuDNN takes the causal mask only)");
@@ -1201,7 +1201,7 @@ SK_API sk_status skein_plugin_init(const sk_host_api *h, sk_register_backend_fn 
 	memset(&b, 0, sizeof b);
 	b.struct_size = sizeof b;
 	b.name = "pjrt";
-	b.priority = 2;   /* (below the other backends: XLA is chosen by name, withBackend("pjrt")) */
+	b.priority = 2;   /* (below the other backends: XLA is chosen by name, backend "pjrt") */
 	b.flags = SK_BACKEND_STATIC_SHAPES | SK_BACKEND_CONST_PARAMS;   /* (CONST_PARAMS: the plan holds its captured tensors, which the upload cache relies on) */
 	b.devices = pj_devices;
 	b.supports = pj_supports;

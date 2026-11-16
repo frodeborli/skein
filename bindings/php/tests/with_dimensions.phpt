@@ -23,8 +23,8 @@ echo $b->compute($in(2))[0]->value, "\n";
 try { $b->compute($in(65)); } catch (ValueError $e) { echo $e->getMessage(), "\n"; }
 $c = $g->withDimensions(['batch' => [2, 3, 8]]);
 try { $c->compute($in(1)); } catch (ValueError $e) { echo $e->getMessage(), "\n"; }
-// they survive withInputs() and withBackend()
-echo json_encode($b->withBackend('reference')->dimensions), "\n";
+// they survive withInputs() (and are the same when computed through a Project)
+echo json_encode($b->dimensions), "\n";
 echo json_encode($b->withInputs(['y' => $x])->dimensions), "\n";
 ?>
 --EXPECT--

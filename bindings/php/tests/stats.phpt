@@ -1,5 +1,5 @@
 --TEST--
-Graph::stats(): the plans a graph compiled (one per set of outputs computed), their compile time, plan cache hits and runs (a plan's: graphs of the same structure share it)
+Project::stats(): the plans a graph compiled (one per set of outputs computed), their compile time, plan cache hits and runs (a plan's: graphs of the same structure share it)
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
 --FILE--
@@ -8,22 +8,23 @@ require __DIR__ . '/helpers.inc';
 use Buffers\DType;
 use Skein\{Graph, Input};
 $a = new Input('a', DType::Float32, [2]);
-$g = (new Graph(['c' => Skein\exp($a), 'd' => $a * 2.0]))->withBackend('reference');
-echo json_encode($g->stats()), "\n";
+$g = new Graph(['c' => Skein\exp($a), 'd' => $a * 2.0]);
+$pr = new Skein\Project(backend: 'reference');
+echo json_encode($pr->stats($g)), "\n";
 $in = ['a' => T(DType::Float32, [2], [1, 2])];
-$g->compute($in); $g->compute($in); $g->compute($in, 'd');
-$show = fn($x) => array_map(fn($p) => printf("%s %s: %d operations, compiled %s, %d cache hits, %d runs, %s per run\n", $p['backend'], json_encode($p['outputs']), $p['operations'], is_float($p['compile_ms']) || is_int($p['compile_ms']) ? 'yes' : 'no', $p['plan_cache_hits'], $p['runs'], $p['ms_per_run'] >= 0 ? 'ms' : '?'), $x->stats()['plans']);
+$pr->compute($g, $in); $pr->compute($g, $in); $pr->compute($g, $in, 'd');
+$show = fn($x) => array_map(fn($p) => printf("%s %s: %d operations, compiled %s, %d cache hits, %d runs, %s per run\n", $p['backend'], json_encode($p['outputs']), $p['operations'], is_float($p['compile_ms']) || is_int($p['compile_ms']) ? 'yes' : 'no', $p['plan_cache_hits'], $p['runs'], $p['ms_per_run'] >= 0 ? 'ms' : '?'), $pr->stats($x)['plans']);
 $show($g);
 /* a graph of the same structure finds the plan: the plan's counts (plans are shared) */
-$h = (new Graph(['c' => Skein\exp($a), 'd' => $a * 2.0]))->withBackend('reference');
-$h->compute($in);
+$h = new Graph(['c' => Skein\exp($a), 'd' => $a * 2.0]);
+$pr->compute($h, $in);
 $show($h);
 /* regression (round 23): many outputs with long names made the JSON longer than a fixed buffer, and stats() returned null */
 $outs = [];
 for ($i = 0; $i < 40; $i++) $outs["model.layers.$i.self_attn.q_proj.weight.with.a.long.name"] = $a * (float)$i;
-$m = (new Graph($outs))->withBackend('reference');
-$m->compute($in);
-echo count($m->stats()['plans'][0]['outputs']), " outputs listed\n";
+$m = new Graph($outs);
+$pr->compute($m, $in);
+echo count($pr->stats($m)['plans'][0]['outputs']), " outputs listed\n";
 ?>
 --EXPECT--
 {"metadata":[],"plans":[]}

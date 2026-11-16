@@ -392,7 +392,7 @@ sk_status make_target(PPlan *pl, const std::string &spec, std::unique_ptr<pl_tar
 	if (colon != std::string::npos && backend_find(spec.substr(0, colon).c_str())) { bname = spec.substr(0, colon); name = spec.substr(colon + 1); }
 	BackendRec *be = bname.empty() ? nullptr : backend_find(bname.c_str());
 	if (!be) {
-		if (bname.empty()) return pfail(SK_E_VALUE, "The placement target '%s' names no backend: write it as '<backend>:<device>' (e.g. 'ggml:ggml-cuda:0', 'ggml:ggml-vulkan:0', 'reference:cpu') or choose a backend with withBackend()", spec.c_str());
+		if (bname.empty()) return pfail(SK_E_VALUE, "The placement target '%s' names no backend: write it as '<backend>:<device>' (e.g. 'ggml:ggml-cuda:0', 'ggml:ggml-vulkan:0', 'reference:cpu') or give the project a backend (new Project(backend: ...))", spec.c_str());
 		return pfail(SK_E_VALUE, "Unknown backend '%s' in the placement target '%s'", bname.c_str(), spec.c_str());
 	}
 	std::unique_ptr<pl_target> t(new pl_target());
@@ -653,7 +653,7 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 			/* a Float32 product above 'medium' on a device that emulates it (ggml's GPUs: each operand split in a high and a low part, three products,
 			 * their sum, the finite check and the plain product it falls back to; or products in parts of a few rows): while it runs, about three
 			 * times each operand and five times the result, beyond the program's values. Round 59: ggml-cuda's products at 'highest' became
-			 * emulated (they had been TF32) and the memory gate's CUDA rows at the priority 'accurate' held up to 1.44 times the estimate */
+			 * emulated (they had been TF32) and the memory gate's CUDA rows at the prefer 'accuracy' held up to 1.44 times the estimate */
 			auto sz = [&](int32_t k) { const sk_step &x = p->steps[k]; uint64_t n = 4; for (int a = 0; a < x.ndim && a < SK_MAX_NDIM; a++) n *= (uint64_t)(dmax[(size_t)k * SK_MAX_NDIM + a] > 0 ? dmax[(size_t)k * SK_MAX_NDIM + a] : 1); return n; };
 			uint64_t extra = 3 * (sz(s.operands[0]) + sz(s.operands[1])) + 5 * sz((int32_t)i);
 			for (size_t d = 0; d < nd; d++) if (ac.devs[d]->emulated_f32) peak[(size_t)i * nd + d] = extra;
@@ -799,7 +799,7 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 	}
 	const Prog *g = prog_of(p);
 	SubProg &sb = st->sub;
-	if (g && !keeps_q8_1(p->numerics, p->priority, st->be, st->t->device)) {   /* the numerics resolved for the stage's device: exact, its activation quantisations removed */
+	if (g && !keeps_q8_1(p->numerics, p->prefer, st->be, st->t->device)) {   /* the numerics resolved for the stage's device: exact, its activation quantisations removed */
 		std::set<const sk_expr *> ins;
 		for (int32_t src : sb.in_src) ins.insert(g->step_expr[src]);
 		for (uint32_t i = 0; i < sp->nsteps; i++) {
@@ -954,7 +954,7 @@ sk_status build_stages(PPlan *pl)
 		}
 		for (uint32_t i = 0; i < p->nsteps; i++) if (pl->out.step_stage[i] == (int32_t)si && p->steps[i].op != SKOP_EXTERNAL && (last[i] > (int32_t)si || is_out[i])) outs.push_back((int32_t)i);
 		build_sub(p, set, outs, st->sub);
-		st->sub.p.matmul_precision = p->matmul_precision; st->sub.p.priority = p->priority; st->sub.p.deterministic = p->deterministic; st->sub.p.fused_kernels = p->fused_kernels;
+		st->sub.p.matmul_precision = p->matmul_precision; st->sub.p.prefer = p->prefer; st->sub.p.deterministic = p->deterministic; st->sub.p.fused_kernels = p->fused_kernels;
 		for (int32_t ps_i : st->sub.param_src) {
 			st->sub.params.push_back(pl->params.empty() ? nullptr : pl->params[ps_i]);
 			st->sub.param_paths.push_back(pl->param_paths.empty() ? nullptr : pl->param_paths[ps_i]);
@@ -973,8 +973,8 @@ sk_status build_stages(PPlan *pl)
 		std::vector<const char *> ov;
 		for (const std::string &o : opts) ov.push_back(o.c_str());
 		char why[300] = "";
-		st->sub.p.matmul_precision = p->matmul_precision; st->sub.p.priority = p->priority; st->sub.p.deterministic = p->deterministic; st->sub.p.fused_kernels = p->fused_kernels;   /* (the whole program's resolved policy) */
-		st->sub.p.numerics = keeps_q8_1(p->numerics, p->priority, st->be, st->t->device) ? (p->numerics == SK_NUMERICS_AUTO ? SK_NUMERICS_MIXED : p->numerics) : SK_NUMERICS_EXACT;
+		st->sub.p.matmul_precision = p->matmul_precision; st->sub.p.prefer = p->prefer; st->sub.p.deterministic = p->deterministic; st->sub.p.fused_kernels = p->fused_kernels;   /* (the whole program's resolved policy) */
+		st->sub.p.numerics = keeps_q8_1(p->numerics, p->prefer, st->be, st->t->device) ? (p->numerics == SK_NUMERICS_AUTO ? SK_NUMERICS_MIXED : p->numerics) : SK_NUMERICS_EXACT;
 		if (st->be->b.supports && !st->be->b.supports(st->be->b.state, &st->sub.p, why, sizeof why))
 			return pfail(SK_E_VALUE, "Stage %u of the placement (on %s) cannot run there: %s", si, st->t->name, why[0] ? why : "the backend does not support it");
 		if (st->be->b.flags & SK_BACKEND_CONST_PARAMS) {
@@ -1075,7 +1075,7 @@ static double probe_op(pl_target *t, int op, sk_dtype dt, int64_t n, bool square
 	for (int k = 0; k < 2; k++) { st[k].kind = SK_STEP_INPUT; st[k].op = SKOP_INPUT; st[k].op_name = "input"; st[k].index = k; }
 	st[2].kind = SK_STEP_OP; st[2].op = op; st[2].op_name = op == SKOP_MATMUL ? "matmul" : "add"; st[2].operands = ops; st[2].noperands = 2;
 	prog.nsteps = 3; prog.steps = st; prog.ninputs = 2; prog.noutputs = 1; prog.outputs = outs;
-	prog.matmul_precision = SK_MATMUL_PRECISION_DEFAULT; prog.priority = SK_PRIORITY_DEFAULT;
+	prog.matmul_precision = SK_MATMUL_PRECISION_DEFAULT; prog.prefer = SK_PREFER_DEFAULT;
 	std::string dopt = std::string("device=\"") + t->device + "\"";
 	const char *ov[1] = { dopt.c_str() };
 	void *plan = nullptr;

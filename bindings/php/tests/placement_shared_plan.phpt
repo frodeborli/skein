@@ -19,14 +19,15 @@ $w = [zeros([64, 64]), zeros([64, 64])];
 $make = function () use ($w, $sim) {
     $h = new Input('x', DType::Float32, ['batch', 64]);
     foreach ($w as $m) $h = softmax(matmul($h, $m), -1);
-    return (new Graph(['y' => $h]))->withBackend('auto', ['devices' => ['a', 'b'], 'simulate' => $sim]);
+    return new Graph(['y' => $h]);
 };
 $x = zeros([3, 64]);
 for ($round = 0; $round < 3; $round++) {
     $g = $make();
-    $p = $g->placement(['x' => $x]);
+    $pr = new Skein\Project(backend: 'auto', options: ['devices' => ['a', 'b'], 'simulate' => $sim]);
+    $p = $pr->placement($g, ['x' => $x]);
     echo "round $round: ", count($p['stages']), " stage(s)\n";
-    unset($g, $p);
+    unset($g, $p, $pr);
     gc_collect_cycles();
 }
 ?>

@@ -5,7 +5,7 @@ ggml: argmax as skein-std writes it over several long rows at once (a batched de
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{arange, cast, equal, max, neg, reshape, where};
 function am($x, int $n) { $idx = reshape(arange(0, $n, 1, DType::Int32), [1, $n]); return cast(neg(max(neg(where(equal($x, max($x, -1, true)), $idx, $n)), -1)), DType::Int64); }
 foreach ([151936, 1000] as $n) {
@@ -20,7 +20,7 @@ foreach ([151936, 1000] as $n) {
     $g = new Graph(['i' => am(new Input('x', DType::Float32, [count($rows), $n]), $n)]);
     $bad = [];
     foreach (Skein\backends()['ggml'] as $d) {
-        $got = $g->withBackend('ggml', ['device' => $d])->compute(['x' => $x])[0]->to(Buffers\CpuDevice::get())->jsonSerialize();
+        $got = (new Project(backend: 'ggml', options: ['device' => $d]))->compute($g, ['x' => $x])[0]->to(Buffers\CpuDevice::get())->jsonSerialize();
         if ($got !== $want) $bad[] = "$d: " . json_encode($got);
     }
     echo "$n x 4: ", $bad ? implode(', ', $bad) . ' (want ' . json_encode($want) . ')' : 'every device ' . json_encode($want), "\n";

@@ -29,10 +29,10 @@ final class Checkpoint
      * @param array<string, Tensor> $state the optimizer's state ("<slot>.<name>")
      * @param array<string, string> $metadata more, stored as given
      * @param array|null $loader the data loader's position (Loader::state(), Prefetch::state())
-     * @param ?\Skein\Graph $graph the training graph: its resolved policy (Graph::stats(), the plan of its last run) is recorded, and context()
-     *        pins it on resume, so a later Skein whose 'fastest' means something else continues with the same settings
+     * @param ?array $policy the training graph's resolved settings (Project::stats(): the 'policy' of its last plan): recorded, and settings()
+     *        gives them back for Project::add() on resume, so a later Skein whose 'speed' means something else continues with the same settings
      */
-    public static function save(array $values, string $path, int $step, array $state = [], ?Rng $rng = null, ?Optimizer $optimizer = null, array $metadata = [], ?array $loader = null, ?\Skein\Graph $graph = null): void
+    public static function save(array $values, string $path, int $step, array $state = [], ?Rng $rng = null, ?Optimizer $optimizer = null, array $metadata = [], ?array $loader = null, ?array $policy = null): void
     {
         $host = fn(Tensor $t) => $t->to(CpuDevice::get());
         $tensors = [];
@@ -41,7 +41,7 @@ final class Checkpoint
         $meta = ['format' => 'skein.checkpoint', 'step' => (string)$step] + $metadata;
         if ($rng) $meta += ['rng.seed' => (string)$rng->seed, 'rng.offset' => (string)$rng->offset];
         if ($loader !== null) $meta['loader'] = json_encode($loader, JSON_THROW_ON_ERROR);
-        if ($graph !== null && ($plans = $graph->stats()['plans'] ?? []) && isset(end($plans)['policy'])) $meta['policy'] = json_encode(end($plans)['policy'], JSON_THROW_ON_ERROR);
+        if ($policy !== null) $meta['policy'] = json_encode($policy, JSON_THROW_ON_ERROR);
         if ($optimizer) $meta += ['optimizer' => $optimizer::class, 'optimizer.config' => json_encode($optimizer->config(), JSON_THROW_ON_ERROR)];
         $tmp = "$path.tmp";
         \Skein\safetensors\save($tensors, $tmp, $meta);
@@ -63,10 +63,18 @@ final class Checkpoint
         return new self((int)$meta['step'], $values, $state, $meta);
     }
 
-    /** the context that pins the recorded policy (null: none was recorded): Optimizer::$context, Graph::withContext() */
-    public function context(): ?\Skein\Context
+    /**
+     * the recorded settings as Project::add()'s named arguments (prefer, matmulPrecision, deterministic, fusedKernels; empty: none was recorded):
+     * resuming adds the training graph with them, so the resumed run uses exactly the same settings
+     */
+    public function settings(): array
     {
-        return isset($this->metadata['policy']) ? \Skein\Context::fromResolved(json_decode($this->metadata['policy'], true, 512, JSON_THROW_ON_ERROR)) : null;
+        if (!isset($this->metadata['policy'])) return [];
+        $p = json_decode($this->metadata['policy'], true, 512, JSON_THROW_ON_ERROR);
+        $r = [];
+        foreach (['prefer' => 'prefer', 'matmul_precision' => 'matmulPrecision', 'deterministic' => 'deterministic', 'fused_kernels' => 'fusedKernels'] as $k => $arg)
+            if (isset($p[$k])) $r[$arg] = $p[$k];
+        return $r;
     }
 
     /** the data loader's position (null: none was saved): Loader::restore(), Prefetch::restore() */

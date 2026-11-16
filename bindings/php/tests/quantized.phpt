@@ -16,14 +16,14 @@ foreach ($fmts as $f => [$bs, $bb, $scales]) {
     for ($i = 0; $i < $rows * $nb * $bb; $i++) $bytes .= chr(mt_rand(0, 255));
     for ($b = 0; $b < $rows * $nb; $b++) foreach ($scales as $o) $bytes[$b * $bb + $o + 1] = chr(mt_rand(0, 255) & 0x7B);   // finite Float16 scales (their offsets in a block)
     $q = quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), $f, [$rows, $k]);
-    $y = (new Graph(['y' => cast($q, DType::Float32)]))->withBackend('reference')->compute([])[0];
+    $y = (new Skein\Project(backend: 'reference'))->compute((new Graph(['y' => cast($q, DType::Float32)])), [])[0];
     echo $f, ' ', var_export($q->dtype, true), ' ', $q->op->value, ' ', sha1(contiguous($y)->compute()->buffer->toString()), "\n";
 }
 // a product with the dequantised weight, as a model writes it
 $bytes = str_repeat("\x00\x38" . str_repeat("\x98", 16), 2);   // q4_0: d = 0.5 (Float16 0x3800), elements 0-15 the nibble 8: 0, elements 16-31 the nibble 9: 0.5
 $w = quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [36]), 'q4_0', [2, 32]);
 $x = Buffer::fromString(pack('g*', ...array_fill(0, 32, 1.0)))->view(DType::Float32, [1, 32]);
-echo json_encode((new Graph(['y' => matmul($x, permute_dims(cast($w, DType::Float32), [1, 0]))]))->withBackend('reference')->compute([])[0]->jsonSerialize()), "\n";
+echo json_encode((new Skein\Project(backend: 'reference'))->compute((new Graph(['y' => matmul($x, permute_dims(cast($w, DType::Float32), [1, 0]))])), [])[0]->jsonSerialize()), "\n";
 foreach ([fn() => add($w, 1), fn() => cast($w, DType::Int32), fn() => quantized(Buffer::fromString($bytes)->view(DType::UInt8, [36]), 'q4_0', [2, 30]), fn() => quantized(Buffer::fromString($bytes)->view(DType::UInt8, [36]), 'q9', [2, 32])] as $bad) {
     try { $bad(); echo "no error\n"; } catch (Throwable $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
 }

@@ -157,9 +157,9 @@ typedef struct sk_program {
 	/* compile(): the precision (sk_precision, 1 .. 3, resolved) of the Float32 products that do not say their own (MATMUL iv[0], a named operation's
 	 * attribute `precision`); a scan's body has the enclosing program's. A backend that cannot meet it for a product does not support (or claim) it. */
 	int32_t matmul_precision;
-	/* compile(): the rest of the resolved policy (sk_priority; deterministic: run to run identical results asked for; fused_kernels: kernels with a
+	/* compile(): the rest of the resolved policy (sk_prefer; deterministic: run to run identical results asked for; fused_kernels: kernels with a
 	 * tolerance contract instead of the decomposition's exact steps are allowed, e.g. cuDNN's fused attention). A scan's body: the enclosing program's. */
-	int32_t priority;
+	int32_t prefer;
 	int32_t deterministic;
 	int32_t fused_kernels;
 	/* the numerics of the program's activation quantisations (a cast to Q8_1 that casts read back: llama.cpp's numerics): SK_NUMERICS_*, resolved
@@ -172,7 +172,7 @@ typedef struct sk_program {
 #define SK_NUMERICS_AS_WRITTEN 0   /* the casts as the graph has them (the default) */
 #define SK_NUMERICS_EXACT 1        /* removed */
 #define SK_NUMERICS_LLAMACPP 2     /* kept */
-#define SK_NUMERICS_AUTO 3         /* under the priority 'fastest' on a device with SK_DEVICE_Q8_1_PRODUCTS: mixed (below); elsewhere exact (resolved per device) */
+#define SK_NUMERICS_AUTO 3         /* under the prefer 'speed' on a device with SK_DEVICE_Q8_1_PRODUCTS: mixed (below); elsewhere exact (resolved per device) */
 #define SK_NUMERICS_MIXED 4        /* kept, and the backend may run each product of a quantised activation with whatever kernel is fastest for its weight
                                     * type, shape and rows, under any contract (llama.cpp's integer products, or a float product of the activation's
                                     * source): results may depend on the rows a run has */
@@ -257,7 +257,7 @@ typedef struct sk_backend_device {
                                               products, or products in parts of a few rows): temporaries of the operands' and the result's size that the
                                               placement's estimate counts for each such product (round 59) */
 #define SK_DEVICE_Q8_1_PRODUCTS 1u         /* the device multiplies block-quantised weights by Q8_1-quantised activations with integer kernels, faster
-                                              than its exact products: under the priority 'fastest', the numerics 'auto' keep a program's activation
+                                              than its exact products: under the prefer 'speed', the numerics 'auto' keep a program's activation
                                               quantisations (sk_program.numerics) on it */
 
 #define SK_BACKEND_STATIC_SHAPES 2u        /* compile() gets the program specialised to the input shapes of the runs: every dimension that follows from

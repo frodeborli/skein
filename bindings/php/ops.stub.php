@@ -533,8 +533,8 @@ final class Prod extends Operation
 /**
  * The matrix product (NumPy's matmul: batch axes broadcast, vectors as one row or column). $precision: of a Float32 x Float32 product,
  * PyTorch's levels: 'highest' (Float32), 'high' (TF32 or BFloat16x3: at least TF32's accuracy), 'medium' (BFloat16 inputs, Float32
- * accumulation); null: the graph's (withBackend option matmul_precision), the context's (set_matmul_precision()), else the default ('medium').
- * The tolerances: op_schema('matmul').
+ * accumulation); null: the recipe's (Project::add(matmulPrecision: ...)), the project's (new Project(matmulPrecision: ...)), else what prefer
+ * implies ('medium' under 'speed'). The tolerances: op_schema('matmul').
  *
  * One node: $e->op is Op::Matmul. The function Skein\matmul() is a shortcut that returns one. new Operation('matmul', ...) builds the same
  * node, but as an object of class Operation, not MatMul (PHP's new cannot give another class): instanceof MatMul holds for new MatMul(...),
@@ -543,8 +543,8 @@ final class Prod extends Operation
  * Numerics: float: summation order is free; Float32 x Float32 at a precision, relative to S = sum |a b|: highest K 2^-24 S, high (2^-10 + K
  * 2^-24) S, medium (2^-8 + 2^-17 + K 2^-24) S
  * Gradient: g b^T and a^T g, summed over broadcast batch axes
- * @param ?Precision $precision Float32 products: 'medium' | 'high' | 'highest' (PyTorch's levels; absent: the graph's, the context's, then the
- * default 'medium')
+ * @param ?Precision $precision Float32 products: 'medium' | 'high' | 'highest' (PyTorch's levels; absent: the project's setting
+ * matmul_precision for the recipe, then what prefer implies)
  */
 final class MatMul extends Operation
 {

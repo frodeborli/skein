@@ -51,7 +51,7 @@ foreach ($names as $name) {
         if (isset($g->inputs[$k])) $in[$k] = tensorOf($s, $dtypes, $pack);
     }
     try {
-        $got = $g->withBackend('reference')->compute($in);
+        $got = (new Skein\Project(backend: 'reference'))->compute($g, $in);
     } catch (Throwable $e) {
         if ($spec['opaque']) { $opaque[] = $name; continue; }   // no mapping
         $fail[] = "$name: " . get_class($e) . ': ' . substr($e->getMessage(), 0, 200);

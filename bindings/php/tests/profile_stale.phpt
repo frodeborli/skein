@@ -18,7 +18,7 @@ $place = function (string $fingerprint, int $n) use ($file) {   /* (another grap
     putenv("SKEIN_PROFILE=$file");
     $x = new Input('x', DType::Float32, [4]);
     for ($i = 0; $i < $n; $i++) $x = $x * 2.0;
-    (new Graph(['y' => $x]))->withBackend('auto', ['devices' => ['reference:cpu']])->placement();
+    (new Skein\Project(backend: 'auto', options: ['devices' => ['reference:cpu']]))->placement((new Graph(['y' => $x])));
 };
 echo "this machine's:\n";
 $place($fp, 1);

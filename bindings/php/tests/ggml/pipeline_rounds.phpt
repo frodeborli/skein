@@ -5,7 +5,7 @@ ggml: a pipeline of two stages and 4 callers that each make one-row calls in a l
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{add, matmul, tanh, sigmoid, set_waiter};
 
 function F(array $v, array $shape): Buffers\Tensor { return Buffer::fromString(pack('f*', ...$v))->view(DType::Float32, $shape); }
@@ -21,19 +21,20 @@ $a = $x;
 for ($i = 0; $i < 3; $i++) $a = tanh(add(matmul($a, $m), 0.01));
 for ($i = 0; $i < 3; $i++) $a = sigmoid(add(matmul($a, $m), 0.02));
 $opts = ['async_min_ns' => 0];
-$plain = (new Graph(['y' => $a]))->withBackend('ggml', $opts + ['device' => $cpu]);
-$two = (new Graph(['y' => $a]))->withBackend('auto', $opts + ['devices' => ["ggml:$d0", "ggml:$d1"], 'placement' => 'pipeline', 'pins' => ['tanh' => "ggml:$d0", 'sigmoid' => "ggml:$d1"]]);
+$g = new Graph(['y' => $a]);
+$plain = new Project(backend: 'ggml', options: $opts + ['device' => $cpu]);
+$two = new Project(backend: 'auto', options: $opts + ['devices' => ["ggml:$d0", "ggml:$d1"], 'placement' => 'pipeline', 'pins' => ['tanh' => "ggml:$d0", 'sigmoid' => "ggml:$d1"]]);
 $host = fn($t) => $t->to(\Buffers\CpuDevice::get())->jsonSerialize();
 $row = fn(int $k) => F(array_map(fn($i) => cos($i * 0.1 + $k), range(0, $n - 1)), [1, $n]);
-foreach ([1, 2, 4] as $b) $two->compute(['x' => F(array_fill(0, $b * $n, 0.5), [$b, $n])]);   /* (each composition compiles once) */
+foreach ([1, 2, 4] as $b) $two->compute($g, ['x' => F(array_fill(0, $b * $n, 0.5), [$b, $n])]);   /* (each composition compiles once) */
 
 set_waiter(fn($s) => Fiber::suspend($s));
 $rounds = 12;
 $fibers = $streams = $got = [];
 for ($k = 0; $k < 4; $k++) {
-    $fibers[$k] = new Fiber(function () use ($two, $host, $row, $k, $rounds) { $out = []; for ($r = 0; $r < $rounds; $r++) $out[] = $host($two->compute(['x' => $row($k * 100 + $r)])[0])[0]; return $out; });
+    $fibers[$k] = new Fiber(function () use ($two, $g, $host, $row, $k, $rounds) { $out = []; for ($r = 0; $r < $rounds; $r++) $out[] = $host($two->compute($g, ['x' => $row($k * 100 + $r)])[0])[0]; return $out; });
 }
-$s0 = $two->stats()['pipeline']['stages'];
+$s0 = $two->stats($g)['pipeline']['stages'];
 foreach ($fibers as $k => $f) $streams[$k] = $f->start();
 while ($fibers) {
     $r = $streams; $w = $e = null;
@@ -43,9 +44,9 @@ while ($fibers) {
         if ($fibers[$k]->isTerminated()) { $got[$k] = $fibers[$k]->getReturn(); unset($fibers[$k], $streams[$k]); } else $streams[$k] = $s;
     }
 }
-$s1 = $two->stats()['pipeline']['stages'];
+$s1 = $two->stats($g)['pipeline']['stages'];
 $d = 0;
-foreach ($got as $k => $rs) foreach ($rs as $r => $v) foreach ($host($plain->compute(['x' => $row($k * 100 + $r)])[0])[0] as $j => $w) $d = max($d, abs($v[$j] - $w));
+foreach ($got as $k => $rs) foreach ($rs as $r => $v) foreach ($host($plain->compute($g, ['x' => $row($k * 100 + $r)])[0])[0] as $j => $w) $d = max($d, abs($v[$j] - $w));
 echo "results: ", $d < 2e-3 ? 'same' : "differ by $d", "\n";
 foreach ($s1 as $i => $s) {
     $p = $s['passes'] - $s0[$i]['passes']; $rw = $s['rows'] - $s0[$i]['rows'];

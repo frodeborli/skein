@@ -15,11 +15,11 @@ $E = new Input('e', DType::Float32, [0, 3]);
 $s = Skein\slice($X, [[null, null, -3], [2, 0, -2]]);
 $g = new Graph([$s, Skein\neg($E), Skein\sum($E, 0), Skein\concat([$E, Skein\slice($X, [[0, 2]])], 0), ...Skein\grad(Skein\sum(Skein\mul($s, $s)), [$X])]);
 $flat = fn($t) => array_product($t->shape->toArray()) ? array_values(unpack('g*', $t->to(Buffers\CpuDevice::get())->convert(DType::Float32)->buffer->toString())) : [];
-$want = array_map($flat, $g->withBackend('reference')->compute(['x' => $x, 'e' => $e]));
-$pg = $g->withBackend('pjrt');
-$got = array_map($flat, $pg->compute(['x' => $x, 'e' => $e]));
+$want = array_map($flat, (new Skein\Project(backend: 'reference'))->compute($g, ['x' => $x, 'e' => $e]));
+$pg = new Skein\Project(backend: 'pjrt');
+$got = array_map($flat, $pg->compute($g, ['x' => $x, 'e' => $e]));
 foreach ($want as $k => $w) printf("result %d: %s\n", $k, $got[$k] === $w ? 'as the reference' : 'differs ' . json_encode($got[$k]));
-echo 'ran on: ', implode(', ', array_unique(array_map(fn($p) => (string)$p['backend'], $pg->stats()['plans']))), "\n";
+echo 'ran on: ', implode(', ', array_unique(array_map(fn($p) => (string)$p['backend'], $pg->stats($g)['plans']))), "\n";
 ?>
 --EXPECTF--
 result 0: as the reference

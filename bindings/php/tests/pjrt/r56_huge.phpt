@@ -16,11 +16,11 @@ $cases = [
     'matmul of broadcast values' => [[Skein\matmul(Skein\full([1, 1 << 20], 1.0, DType::Float32), Skein\full([1 << 20, 1 << 21], 1.0, DType::Float32))], []],
 ];
 foreach ($cases as $what => [$outs, $in]) {
-    try { (new Graph($outs))->withBackend('pjrt')->compute($in); echo "$what: no exception\n"; }
+    try { (new Skein\Project(backend: 'pjrt'))->compute((new Graph($outs)), $in); echo "$what: no exception\n"; }
     catch (Throwable $e) { echo "$what: ", str_contains($e->getMessage(), '2^40') ? 'refused' : $e->getMessage(), "\n"; }
 }
 // a value of ordinary size still runs
-echo json_encode((new Graph([Skein\sum($X)]))->withBackend('pjrt')->compute(['x' => $x])[0]->to(Buffers\CpuDevice::get())->toArray()), "\n";
+echo json_encode((new Skein\Project(backend: 'pjrt'))->compute((new Graph([Skein\sum($X)])), ['x' => $x])[0]->to(Buffers\CpuDevice::get())->toArray()), "\n";
 ?>
 --EXPECT--
 full([2^62, 4]): refused

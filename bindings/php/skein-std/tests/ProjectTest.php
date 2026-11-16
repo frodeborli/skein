@@ -16,13 +16,24 @@ function project_flat(Buffers\Tensor $t): array
     return flat($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get()));
 }
 
-/** a forward pass of a tiny model on one target, and its inputs */
-function project_forward(string $name, string $backend, ?string $device, int $n = 8): array
+/** a project that runs on one target, under the tests' prefer 'accuracy' */
+function project_on(string $backend, ?string $device): Project
+{
+    return new Project(prefer: 'accuracy', backend: $backend, options: $device === null ? [] : ['device' => $device]);
+}
+
+/** the project of the tests that measure prefer 'speed' (real models: budgets, eviction and arrangement; see the note below) */
+function project_speed(): Project
+{
+    static $p;
+    return $p ??= new Project(prefer: 'speed');
+}
+
+/** a forward pass of a tiny model, and its inputs (it runs in a project_on() of its target) */
+function project_forward(string $name, int $n = 8): array
 {
     $row = []; for ($i = 0; $i <= $n; $i++) $row[] = ($i * 7 + 3) % 100;
-    $g = load(__DIR__ . "/data/$name")->forward($n);
-    $g = $device === null ? $g->withBackend($backend) : $g->withBackend($backend, ['device' => $device]);
-    return [$g, ['tokens' => next_token_batch($row)['tokens']]];
+    return [load(__DIR__ . "/data/$name")->forward($n), ['tokens' => next_token_batch($row)['tokens']]];
 }
 
 t('project: memory() splits each device of a plan into weights, state and working memory, adding up to what the backend reports (every device; a placed graph against its placement estimate)', function () {
@@ -30,9 +41,10 @@ t('project: memory() splits each device of a plan into weights, state and workin
     foreach (project_ggml_devices() as $d) $targets[] = ['ggml', $d];
     foreach ($targets as [$be, $dev]) {
         foreach (['llama-tiny', 'qwen3_5-tiny'] as $name) {
-            [$g, $in] = project_forward($name, $be, $dev);
-            $g->compute($in);
-            $mem = $g->memory();
+            [$g, $in] = project_forward($name);
+            $pb = project_on($be, $dev);
+            $pb->compute($g, $in);
+            $mem = $pb->memory($g);
             check(count($mem) === 1, "$name on $be:$dev: one device, got " . json_encode(array_keys($mem)));
             foreach ($mem as $t => $m) {
                 check($m['source'] === 'plan' && $m['resident'], "$name on $t: " . json_encode($m));
@@ -45,10 +57,10 @@ t('project: memory() splits each device of a plan into weights, state and workin
     // a Generator's step graph: its KV cache is state on the device it lives on
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => !str_starts_with($d, 'ggml-cpu')));
     if ($gpu) {
-        $m = load(__DIR__ . '/data/llama-tiny');
+        $m = load(__DIR__ . '/data/llama-tiny', project: P());
         $gen = new Skein\models\Generator($m, 32, ['backend' => 'ggml', 'device' => $gpu[0]]);
         foreach ([5, 17, 3] as $tok) $gen->step($tok);
-        $p = Project::default()->memory();
+        $p = P()->memory();
         $seen = false;
         foreach ($p['graphs'] as $h) foreach ($h['memory'] as $t => $x) if ($t === "ggml:$gpu[0]" && $x['state'] > 0) $seen = true;
         check($seen, 'the Generator\'s KV cache is not counted as state on ' . $gpu[0] . ': ' . json_encode($p['graphs']));
@@ -57,11 +69,12 @@ t('project: memory() splits each device of a plan into weights, state and workin
     if ($gpu && in_array('ggml-cpu:0', project_ggml_devices(), true)) {
         foreach (['llama-tiny', 'qwen3_5-tiny'] as $name) {
             $row = []; for ($i = 0; $i <= 32; $i++) $row[] = ($i * 7 + 3) % 100;
-            $g = load(__DIR__ . "/data/$name")->forward(32)->withBackend('auto', ['devices' => ["ggml:$gpu[0]", 'ggml:ggml-cpu:0']]);
+            $g = load(__DIR__ . "/data/$name")->forward(32);
+            $pb = new Project(prefer: 'accuracy', backend: 'auto', options: ['devices' => ["ggml:$gpu[0]", 'ggml:ggml-cpu:0']]);
             $in = ['tokens' => next_token_batch($row)['tokens']];
-            $g->compute($in);
-            $pl = $g->placement($in);
-            $mem = $g->memory();
+            $pb->compute($g, $in);
+            $pl = $pb->placement($g, $in);
+            $mem = $pb->memory($g);
             $est = [];
             foreach ($pl['stages'] as $s) {
                 if ($s['host_in_place']) continue;
@@ -80,22 +93,25 @@ t('project: memory() splits each device of a plan into weights, state and workin
     }
 });
 
-t('project: a graph without a project computes as before; an attached one gives the same results and is listed with its runs', function () {
+t('project: a graph computes in any project; one added with a name and rank gives the same results and is listed with its runs', function () {
     $dev = project_ggml_devices()[0] ?? null;
-    [$g, $in] = $dev ? project_forward('llama-tiny', 'ggml', $dev) : project_forward('llama-tiny', 'reference', null);
-    $a = project_flat($g->compute($in, 'logits')[0]);
-    $p = new Project();
-    $pg = $p->attach($g, 'tiny', 'interactive');
-    $b = project_flat($pg->compute($in, 'logits')[0]);
-    check($a === $b, 'the attached graph computed other values');
-    $pg->compute($in);
+    [$g, $in] = project_forward('llama-tiny');
+    $on = fn() => $dev ? project_on('ggml', $dev) : project_on('reference', null);
+    $a = project_flat($on()->compute($g, $in, 'logits')[0]);
+    $p = $on();
+    $p->add($g, name: 'tiny', rank: 'interactive');
+    $b = project_flat($p->compute($g, $in, 'logits')[0]);
+    check($a === $b, 'the added graph computed other values');
+    $p->compute($g, $in);
     $m = $p->memory();
     check(count($m['graphs']) === 1 && $m['graphs'][0]['name'] === 'tiny' && $m['graphs'][0]['rank'] === 'interactive' && $m['graphs'][0]['runs'] === 2 && $m['graphs'][0]['running'] === 0, json_encode($m['graphs']));
     check($m['leases'] === 2 && $m['refused'] === 0, json_encode($m));
-    $d = $g->withMetadata(['x' => '1']);   // graphs derived from an attached one stay attached; from an unattached one, not
-    $pg->withMetadata(['x' => '1'])->compute($in);
+    $d = $g->withMetadata(['x' => '1']);   // a derived graph is a recipe of its own: listed while it lives
+    $p->compute($d, $in);
+    check(count($p->memory()['graphs']) === 2, 'a derived graph is not listed');
+    unset($d);
     check(count($p->memory()['graphs']) === 1, 'a derived graph that is gone is still listed');
-    unset($pg);
+    unset($g);
     check($p->memory()['graphs'] === [], 'a released graph is still listed');
     // models: Project::load() names and ranks every graph the model makes
     $model = $p->load(__DIR__ . '/data/qwen3_5-tiny', rank: 'background');
@@ -114,43 +130,44 @@ t('project: weights moved to host memory and back, and dropped and read again, g
         foreach (['llama-tiny', 'qwen3_5-tiny'] as $name) {
             foreach ([DType::Float32, DType::Float16] as $dt) {
                 $row = []; for ($i = 0; $i <= 8; $i++) $row[] = ($i * 7 + 3) % 100;
-                $g = load(__DIR__ . "/data/$name", $dt)->forward(8)->withBackend('ggml', ['device' => $dev]);
+                $g = load(__DIR__ . "/data/$name", $dt)->forward(8);
+                $pb = project_on('ggml', $dev);
                 $in = ['tokens' => next_token_batch($row)['tokens']];
-                $want = project_flat($g->compute($in, 'logits')[0]);
+                $want = project_flat($pb->compute($g, $in, 'logits')[0]);
                 foreach (['host', 'drop', 'host', 'device', 'drop'] as $where) {
-                    $g->reside($where);
-                    $m = array_values($g->memory())[0];
+                    $pb->reside($g, $where);
+                    $m = array_values($pb->memory($g))[0];
                     if ($where !== 'device' && !($where === 'host' && str_starts_with($dev, 'ggml-cpu'))) check(!$m['resident'] || $m['weights'] === 0, "$name {$dt->name} on $dev after reside('$where'): still resident " . json_encode($m));
-                    $got = project_flat($g->compute($in, 'logits')[0]);
+                    $got = project_flat($pb->compute($g, $in, 'logits')[0]);
                     check($got === $want, "$name {$dt->name} on $dev: other results after reside('$where')");
-                    check(array_values($g->memory())[0]['resident'], "$name {$dt->name} on $dev: the run did not bring the weights back");
+                    check(array_values($pb->memory($g))[0]['resident'], "$name {$dt->name} on $dev: the run did not bring the weights back");
                 }
                 // round 49: 'drop' leaves nothing in host memory for weights that are the file's tensors as they are (round 48 kept a copy: the plan
                 // looked for the captured tensors after compile, when it no longer has them); 'host' keeps them all
                 if ($dt === DType::Float32 && !str_starts_with($dev, 'ggml-cpu')) {
-                    $g->reside('drop');
-                    $m = array_values($g->memory())[0];
+                    $pb->reside($g, 'drop');
+                    $m = array_values($pb->memory($g))[0];
                     check($m['kept_in_host'] <= 0.05 * $m['weights'], "$name on $dev: reside('drop') kept {$m['kept_in_host']} of {$m['weights']} bytes in host memory");   // (only weights transformed on upload)
-                    $g->reside('device');
-                    $g->reside('host');
-                    $m = array_values($g->memory())[0];
+                    $pb->reside($g, 'device');
+                    $pb->reside($g, 'host');
+                    $m = array_values($pb->memory($g))[0];
                     check($m['kept_in_host'] >= $m['weights'] * 0.9, "$name on $dev: reside('host') kept only {$m['kept_in_host']} of {$m['weights']} bytes");
-                    $g->reside('spill');
-                    check(array_values($g->memory())[0]['kept_in_host'] === 0, "$name on $dev: reside('spill') kept bytes in host memory");
-                    check(project_flat($g->compute($in, 'logits')[0]) === $want, "$name on $dev: other results after the spill directory");
+                    $pb->reside($g, 'spill');
+                    check(array_values($pb->memory($g))[0]['kept_in_host'] === 0, "$name on $dev: reside('spill') kept bytes in host memory");
+                    check(project_flat($pb->compute($g, $in, 'logits')[0]) === $want, "$name on $dev: other results after the spill directory");
                 }
             }
         }
         // a model's graphs share weights: moving them through one graph moves them for the Generator too; its tokens stay the same
-        $m = load(__DIR__ . '/data/llama-tiny');
+        $m = load(__DIR__ . '/data/llama-tiny', project: P());
         $gen = new Skein\models\Generator($m, 32, ['backend' => 'ggml', 'device' => $dev]);
         $a = iterator_to_array($gen->generate([5, 17, 3], 6), false);
         $gen->reset();
-        $gen->graph()->reside('drop');
+        $m->project()->reside($gen->graph(), 'drop');
         $b = iterator_to_array($gen->generate([5, 17, 3], 6), false);
         check($a === $b, "llama-tiny on $dev: tokens " . json_encode($b) . ' after the weights were dropped, ' . json_encode($a) . ' before');
     }
-    try { $g->reside('moon'); check(false, 'a bad place was taken'); } catch (ValueError $e) { check(str_contains($e->getMessage(), "'moon'"), $e->getMessage()); }
+    try { $pb->reside($g, 'moon'); check(false, 'a bad place was taken'); } catch (ValueError $e) { check(str_contains($e->getMessage(), "'moon'"), $e->getMessage()); }
 });
 
 t('project: weights one graph shares with another that also has its own: moved off through either graph and back, in any order, the results stay bit-identical (every ggml device)', function () {
@@ -163,21 +180,22 @@ t('project: weights one graph shares with another that also has its own: moved o
     $h = Skein\matmul($x, Skein\permute_dims($w1, [1, 0]));
     $xv = Skein\nn\init\uniform([4, 64], $rng, -1.0, 1.0);
     foreach ($devs as $dev) {
-        $g1 = (new Graph(['y' => $h]))->withBackend('ggml', ['device' => $dev]);
-        $g2 = (new Graph(['y' => Skein\matmul($h, Skein\permute_dims($w2, [1, 0]))]))->withBackend('ggml', ['device' => $dev]);   // w1 shared with g1, w2 its own
-        $want1 = project_flat($g1->compute(['x' => $xv])[0]);
-        $want2 = project_flat($g2->compute(['x' => $xv])[0]);
+        $pb = project_on('ggml', $dev);
+        $g1 = new Graph(['y' => $h]);
+        $g2 = new Graph(['y' => Skein\matmul($h, Skein\permute_dims($w2, [1, 0]))]);   // w1 shared with g1, w2 its own
+        $want1 = project_flat($pb->compute($g1, ['x' => $xv])[0]);
+        $want2 = project_flat($pb->compute($g2, ['x' => $xv])[0]);
         foreach ([['g2', 'host', 'g1'], ['g2', 'drop', 'g2'], ['g1', 'host', 'g2'], ['g1', 'drop', 'g1'], ['g2', 'host', 'g2']] as [$via, $where, $first]) {
-            ($via === 'g1' ? $g1 : $g2)->reside($where);
+            $pb->reside($via === 'g1' ? $g1 : $g2, $where);
             $order = $first === 'g1' ? [$g1, $g2] : [$g2, $g1];
             foreach ($order as $g) {
-                $got = project_flat($g->compute(['x' => $xv])[0]);
+                $got = project_flat($pb->compute($g, ['x' => $xv])[0]);
                 check($got === ($g === $g1 ? $want1 : $want2), "$dev: other results after reside('$where') through $via, $first run first");
             }
         }
         unset($g1);   // the maker of the shared weights goes while they are away: the other graph still runs
-        $g2->reside('drop');
-        check(project_flat($g2->compute(['x' => $xv])[0]) === $want2, "$dev: the shared weights' maker released while they were away");
+        $pb->reside($g2, 'drop');
+        check(project_flat($pb->compute($g2, ['x' => $xv])[0]) === $want2, "$dev: the shared weights' maker released while they were away");
     }
 });
 
@@ -202,21 +220,11 @@ function project_tokens(Skein\models\Generator $g, array $prompt, int $n): array
     return iterator_to_array($g->generate($prompt, $n), false);
 }
 
-/** the largest total a model's graphs hold on a target in a project */
-/** the directory of the real models some tests use (smollm2-135m, qwen2.5-0.5b, qwen3-0.6b as Hugging Face folders): $SKEIN_MODELS, else ~/models */
-/** a test of real language models at the priority 'fastest' (the tests' default is 'accurate'): those that are about a project's budgets, eviction
- * and arrangement, which were fitted to the models' memory at products of 'medium'. At 'accurate' a Float32 model's products on ggml-cuda are
- * 'highest', emulated since round 59 (3xTF32: before, TF32), and a 0.6B model's tied head alone splits into 1.8 GB of temporaries: a model no
- * longer fits these budgets. The test runs with that default and gives it back */
-function project_fastest(Closure $f): Closure
-{
-    return function () use ($f) {
-        $prev = Skein\Context::default();
-        Skein\Context::setDefault($prev->withPriority('fastest'));
-        try { $f(); } finally { Skein\Context::setDefault($prev); }
-    };
-}
+/* The tests of real language models about a project's budgets, eviction and arrangement (marked project_speed) run at prefer 'speed': they were
+ * fitted to the models' memory at products of 'medium'. At 'accuracy' a Float32 model's products on ggml-cuda are 'highest', emulated since
+ * round 59 (3xTF32: before, TF32), and a 0.6B model's tied head alone splits into 1.8 GB of temporaries: a model no longer fits these budgets. */
 
+/** the directory of the real models some tests use (smollm2-135m, qwen2.5-0.5b, qwen3-0.6b as Hugging Face folders): $SKEIN_MODELS, else ~/models */
 function project_models(): string
 {
     return rtrim(getenv('SKEIN_MODELS') ?: getenv('HOME') . '/models', '/');
@@ -261,8 +269,8 @@ t('project: eviction on every ggml device: two models that do not fit a budget t
     foreach ($devs as $dev) {
         $opts = ['backend' => 'ggml', 'device' => $dev];
         $alone = [];
-        foreach (['llama-tiny', 'qwen3_5-tiny'] as $n) $alone[$n] = project_tokens(new Skein\models\Generator(load(__DIR__ . "/data/$n"), 32, $opts), [5, 17, 3], 6);
-        $p = new Project();
+        foreach (['llama-tiny', 'qwen3_5-tiny'] as $n) $alone[$n] = project_tokens(new Skein\models\Generator(load(__DIR__ . "/data/$n", project: P()), 32, $opts), [5, 17, 3], 6);
+        $p = new Project(prefer: 'accuracy');
         $a = project_tiny($p, 'llama-tiny', 'normal', $opts);
         $b = project_tiny($p, 'qwen3_5-tiny', 'background', $opts);
         project_tokens($a, [5, 17, 3], 6);
@@ -283,21 +291,21 @@ t('project: eviction on every ggml device: two models that do not fit a budget t
     }
 });
 
-t('project: eviction order: an idle background model\'s weights go before an idle normal one\'s, even when it ran more recently (real models)', project_fastest(function () {
+t('project: eviction order: an idle background model\'s weights go before an idle normal one\'s, even when it ran more recently (real models)', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
     $H = project_models();
     $dirs = ['smollm2' => "$H/smollm2-135m", 'qwen2.5' => "$H/qwen2.5-0.5b", 'qwen3' => "$H/qwen3-0.6b"];
     if (!$gpu || array_filter($dirs, fn($d) => !is_dir($d))) { echo "     (skipped: it needs ggml-cuda and ~/models/smollm2-135m, qwen2.5-0.5b, qwen3-0.6b)\n"; return; }
     ini_set('memory_limit', '-1');
     $opts = ['backend' => 'ggml', 'device' => $gpu[0]];
-    $p = new Project();
+    $p = new Project(prefer: 'speed');
     $g = [];
     foreach (['qwen2.5' => 'normal', 'smollm2' => 'background', 'qwen3' => 'interactive'] as $n => $r) $g[$n] = new Skein\models\Generator($p->load($dirs[$n], $n, $r), 64, $opts);
     $want = [];
     foreach ($g as $n => $x) $want[$n] = project_tokens($x, [9707, 11, 1879], 3);   // no budget yet: all three on the card
     $h = []; foreach ($g as $n => $_) $h[$n] = project_held($p, $n, "ggml:$gpu[0]");
     $p->setBudget($gpu[0], (string)($h['qwen2.5'] + $h['qwen3'] + ($h['smollm2'] >> 1)));   // two of them, not three
-    $g['smollm2']->graph()->reside('drop'); $g['qwen3']->graph()->reside('drop');           // qwen3 off; then: qwen2.5 runs, smollm2 runs (most recent)
+    $p->reside($g['smollm2']->graph(), 'drop'); $p->reside($g['qwen3']->graph(), 'drop');           // qwen3 off; then: qwen2.5 runs, smollm2 runs (most recent)
     check(project_tokens($g['qwen2.5'], [9707, 11, 1879], 3) === $want['qwen2.5'], 'qwen2.5 tokens');
     check(project_tokens($g['smollm2'], [9707, 11, 1879], 3) === $want['smollm2'], 'smollm2 tokens');
     check(project_tokens($g['qwen3'], [9707, 11, 1879], 3) === $want['qwen3'], 'qwen3 tokens');   // room for it: one of the two goes
@@ -307,9 +315,9 @@ t('project: eviction order: an idle background model\'s weights go before an idl
     $res = [];
     foreach ($p->memory()['graphs'] as $e) foreach ($e['memory'] as $t => $m) if ($t === "ggml:$gpu[0]" && $m['weights'] > 0) $res[$e['name']] = $m['resident'];   // (a Generator's reset graph has no weights)
     check($res['qwen2.5'] && $res['qwen3'] && !$res['smollm2'], json_encode($res));
-}));
+});
 
-t('project: two real models over a budget on one GPU take turns: each run moves the other off, tokens identical to running alone; explain() says what moved, when, why and what bringing it back costs', project_fastest(function () {
+t('project: two real models over a budget on one GPU take turns: each run moves the other off, tokens identical to running alone; explain() says what moved, when, why and what bringing it back costs', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
     $dirs = ['qwen3' => project_models() . '/qwen3-0.6b', 'qwen2.5' => project_models() . '/qwen2.5-0.5b'];
     if (!$gpu || !is_dir($dirs['qwen3']) || !is_dir($dirs['qwen2.5'])) { echo "     (skipped: it needs ggml-cuda and ~/models/qwen3-0.6b, ~/models/qwen2.5-0.5b)\n"; return; }
@@ -317,8 +325,8 @@ t('project: two real models over a budget on one GPU take turns: each run moves 
     $opts = ['backend' => 'ggml', 'device' => $gpu[0]];
     $prompt = [9707, 11, 1879];
     $alone = [];
-    foreach ($dirs as $n => $d) $alone[$n] = project_tokens(new Skein\models\Generator(load($d), 64, $opts), $prompt, 4);
-    $p = new Project([$gpu[0] => ['budget' => '3200M']]);   // either fits, not both (2.8 GB and 1.8 GB of weights)
+    foreach ($dirs as $n => $d) $alone[$n] = project_tokens(new Skein\models\Generator(load($d, project: project_speed()), 64, $opts), $prompt, 4);
+    $p = new Project([$gpu[0] => ['budget' => '3200M']], prefer: 'speed');   // either fits, not both (2.8 GB and 1.8 GB of weights)
     $a = new Skein\models\Generator($p->load($dirs['qwen3'], 'qwen3', 'interactive'), 64, $opts);
     $b = new Skein\models\Generator($p->load($dirs['qwen2.5'], 'qwen2.5', 'background'), 64, $opts);
     foreach ([1, 2, 3] as $round) {
@@ -331,7 +339,7 @@ t('project: two real models over a budget on one GPU take turns: each run moves 
     check(preg_match_all("/moved '(qwen3|qwen2\.5)' \((interactive|background), idle\) off $gpu[0]: .* of weights, dropped \(read again from its file\), in .*, to make room for '(qwen3|qwen2\.5)'/", $x) >= 5, "five moves expected:\n$x");
     check(str_contains($x, 'Bringing it back: about') && str_contains($x, "brought 'qwen3' back to $gpu[0]") && str_contains($x, 'from host memory or their files:'), "restore costs missing:\n$x");
     check($p->memory()['refused'] === 0, 'a run was refused');
-}));
+});
 
 t('project: priorities: while an interactive model generates, its runs go before a background job\'s (with a hold window: no background run between two of its runs); the background job goes on after (fibers; the order of turns, not the clock)', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
@@ -339,8 +347,8 @@ t('project: priorities: while an interactive model generates, its runs go before
     if (!$gpu || !is_dir($dirs['chat']) || !is_dir($dirs['batch'])) { echo "     (skipped: it needs ggml-cuda and ~/models/smollm2-135m, ~/models/qwen2.5-0.5b)\n"; return; }
     ini_set('memory_limit', '-1');
     $opts = ['backend' => 'ggml', 'device' => $gpu[0]];
-    $chatAlone = project_tokens(new Skein\models\Generator(load($dirs['chat']), 128, $opts), [1, 2, 3], 40);
-    $p = new Project();
+    $chatAlone = project_tokens(new Skein\models\Generator(load($dirs['chat'], project: P()), 128, $opts), [1, 2, 3], 40);
+    $p = new Project(prefer: 'accuracy');
     $chat = new Skein\models\Generator($p->load($dirs['chat'], 'chat', 'interactive'), 128, $opts);
     $batch = new Skein\models\Generator($p->load($dirs['batch'], 'batch', 'background'), 512, $opts);
     project_tokens($chat, [1, 2, 3], 4); project_tokens($batch, [1, 2, 3], 4);   // (compiled, timed: the runs go asynchronously from here)
@@ -393,7 +401,7 @@ t('project: waiting: a run that waits longer than the lease timeout is refused, 
     // between its runs, so the late run is refused whatever the machine's speed: it is set after both are warmed up, 'busy' last (the device
     // is kept for the model that ran there last).
     foreach ([0.001, 0.0] as $timeout) {
-        $p = new Project(leaseTimeout: $timeout);
+        $p = new Project(leaseTimeout: $timeout, prefer: 'accuracy');
         $b = $late($p);
         $a = new Skein\models\Generator($p->load($dirs['a'], 'busy', 'background'), 2048, $opts);
         project_tokens($b, [1, 2, 3], 3); project_tokens($a, $long, 2);   // (compiled and timed: asynchronous from here)
@@ -415,7 +423,7 @@ t('project: waiting: a run that waits longer than the lease timeout is refused, 
         check($err->breakdown['graph'] === 'late' && isset($err->breakdown['held']), json_encode($err->breakdown));
     }
     // a waiting fiber that is cancelled (the waiter throws): its run leaves the queue, the others go on
-    $p = new Project();
+    $p = new Project(prefer: 'accuracy');
     $a = new Skein\models\Generator($p->load($dirs['a'], 'busy', 'background'), 2048, $opts);
     $b = $late($p);
     project_tokens($b, [1, 2, 3], 3);
@@ -445,14 +453,14 @@ t('project: dynamic batching and slot pools in a project: a Generator with slots
     $opts = ['backend' => 'ggml', 'device' => $dev];
     $prompts = [[5, 17, 3], [9, 2], [4, 4, 8, 1], [7, 7], [3, 1, 4, 1, 5]];
     $run = function (?Project $p) use ($opts, $prompts) {
-        $m = $p ? $p->load(__DIR__ . '/data/llama-tiny', 'pool') : load(__DIR__ . '/data/llama-tiny');
-        $m->config(['slots' => 3, 'priority' => 'fastest']);   // (dynamic batching: not under the tests' default 'accurate', which is deterministic)
+        $more = ['slots' => 3, 'settings' => ['prefer' => 'speed']];   // (dynamic batching: not under the tests' prefer 'accuracy', which is deterministic)
+        $m = $p ? $p->load(__DIR__ . '/data/llama-tiny', 'pool', options: $more) : load(__DIR__ . '/data/llama-tiny', project: P(), slots: 3, settings: ['prefer' => 'speed']);
         $g = new Skein\models\Generator($m, 32, $opts);
         [$res] = run_fibers(array_map(fn($k) => fn() => iterator_to_array($g->generate($prompts[$k], 6), false), array_keys($prompts)));
         return [$res, $g->stats()['batching']];
     };
     [$want] = $run(null);
-    $p = new Project([$dev => ['budget' => '2G']]);
+    $p = new Project([$dev => ['budget' => '2G']], prefer: 'accuracy');
     [$got, $st] = $run($p);
     check($got === $want, 'other tokens in the project: ' . json_encode($got) . ' want ' . json_encode($want));
     check($st['coalesced_calls'] > $st['coalesced_runs'], 'not coalesced: ' . json_encode($st));
@@ -467,8 +475,8 @@ t('project: a long interactive conversation pushes an idle background job\'s KV 
     ini_set('memory_limit', '-1');
     $opts = ['backend' => 'ggml', 'device' => $gpu[0]];
     $prompt = [9707, 11, 1879, 374, 264];
-    $alone = iterator_to_array((new Skein\models\Generator(load($dirs['batch']), 4096, $opts))->generate($prompt, 12), false);
-    $p = new Project();
+    $alone = iterator_to_array((new Skein\models\Generator(load($dirs['batch'], project: P()), 4096, $opts))->generate($prompt, 12), false);
+    $p = new Project(prefer: 'accuracy');
     $batch = new Skein\models\Generator($p->load($dirs['batch'], 'batch', 'background'), 4096, $opts);
     $chat = new Skein\models\Generator($p->load($dirs['chat'], 'chat', 'interactive'), 8192, $opts + ['prefillChunk' => 64]);
     $long = array_map(fn($i) => 100 + $i % 500, range(1, 600));
@@ -495,13 +503,14 @@ t('project: a graph compiled while another graph of the same weights has them mo
         $m = load(__DIR__ . '/data/llama-tiny');
         $row = []; for ($i = 0; $i <= 12; $i++) $row[] = ($i * 7 + 3) % 100;
         $in = fn(int $n) => ['tokens' => next_token_batch(array_slice($row, 0, $n + 1))['tokens']];
-        $want = project_flat($m->forward(8)->withBackend('reference')->compute($in(8))[0]);
-        $g4 = $m->forward(4)->withBackend('ggml', ['device' => $dev]);
-        $g4->compute($in(4));
+        $want = project_flat(Skein\internal\reference()->compute($m->forward(8), $in(8))[0]);
+        $pb = project_on('ggml', $dev);
+        $g4 = $m->forward(4);
+        $pb->compute($g4, $in(4));
         foreach (['host', 'drop'] as $where) {
-            $g4->reside($where);
-            $g8 = $m->forward(8)->withBackend('ggml', ['device' => $dev]);   // (a new plan of the same weights)
-            $got = project_flat($g8->compute($in(8))[0]);
+            $pb->reside($g4, $where);
+            $g8 = $m->forward(8);   // (a new plan of the same weights)
+            $got = project_flat($pb->compute($g8, $in(8))[0]);
             check(count($got) > 0, "$dev $where: no result");
             close($got, $want, 1e-3, "$dev $where");
             unset($g8);
@@ -515,8 +524,8 @@ t('project: two real models placed over the 3090 and the CPU, over the card\'s b
     ini_set('memory_limit', '-1');
     $prompt = [9707, 11, 1879];
     $alone = [];
-    foreach ($dirs as $n => $d) $alone[$n] = project_tokens(new Skein\models\Generator(load($d), 512, ['backend' => 'ggml', 'device' => $gpu[0]]), $prompt, 6);
-    $p = new Project([$gpu[0] => ['budget' => '3200M']]);   // either fits, not both (2.8 GB and 1.8 GB of weights)
+    foreach ($dirs as $n => $d) $alone[$n] = project_tokens(new Skein\models\Generator(load($d, project: P()), 512, ['backend' => 'ggml', 'device' => $gpu[0]]), $prompt, 6);
+    $p = new Project([$gpu[0] => ['budget' => '3200M'], 'ggml:ggml-cpu:0'], prefer: 'accuracy');   // either fits, not both (2.8 GB and 1.8 GB of weights)
     $placed = ['backend' => 'auto', 'devices' => ["ggml:$gpu[0]", 'ggml:ggml-cpu:0']];
     $g = ['chat' => new Skein\models\Generator($p->load($dirs['chat'], 'chat', 'interactive'), 512, $placed),
           'batch' => new Skein\models\Generator($p->load($dirs['batch'], 'batch', 'background'), 512, $placed)];
@@ -536,19 +545,20 @@ t('project: arranging weighs the costs per round: a model that runs once per rou
     ini_set('memory_limit', '-1');
     $row = []; for ($i = 0; $i <= 512; $i++) $row[] = ($i * 7 + 3) % 1000;
     $in = ['tokens' => next_token_batch($row)['tokens']];
-    $want = project_flat(load($dirs['encoder'])->forward(512)->withBackend('ggml', ['device' => $gpu[0]])->compute($in, 'logits')[0]);
-    $p = new Project([$gpu[0] => ['budget' => '3200M']]);   // either fits, not both
+    $want = project_flat(project_on('ggml', $gpu[0])->compute(load($dirs['encoder'])->forward(512), $in, 'logits')[0]);
+    $p = new Project([$gpu[0] => ['budget' => '3200M'], 'ggml:ggml-cpu:0'], prefer: 'accuracy');   // either fits, not both
     $p->setRunsPerRound('chat', 30);      // a conversation's tokens
     $p->setRunsPerRound('encoder', 1);    // once per round, 512 tokens at a time
     $placed = ['devices' => ["ggml:$gpu[0]", 'ggml:ggml-cpu:0']];
     $chat = new Skein\models\Generator($p->load($dirs['chat'], 'chat', 'interactive'), 512, ['backend' => 'auto'] + $placed);
-    $enc = $p->attach(load($dirs['encoder'])->forward(512)->withBackend('auto', $placed), 'encoder');
+    $enc = load($dirs['encoder'])->forward(512);
+    $p->add($enc, name: 'encoder', backend: 'auto', options: $placed);
     $chatAlone = null;
     for ($round = 0; $round < 3; $round++) {
         $t = project_tokens($chat, [9707, 11, 1879], 30);
         $chatAlone ??= $t;
         check($t === $chatAlone, "round $round: the chat gave other tokens");
-        $got = project_flat($enc->compute($in, 'logits')[0]);
+        $got = project_flat($p->compute($enc, $in, 'logits')[0]);
         close($got, $want, 5e-2, "round $round: the encoder's logits");
     }
     $x = $p->explain();
@@ -557,7 +567,7 @@ t('project: arranging weighs the costs per round: a model that runs once per rou
     check(preg_match("/'encoder' \\(normal, 1 run per round \\(given\\)\\): [^\\n]*On ggml-cpu:0: about [^\\n]* more per round[^\\n]*Swapping: about [^\\n]*Chose swapping/", $x) === 1, "the encoder was not swapped, with the numbers:\n$x");
     check(str_contains($x, "moved 'chat'") && str_contains($x, "brought 'chat' back"), "the models were not swapped:\n$x");
 });
-t('project: models made for one device are arranged when the user allows it (load(..., devices: \'any\'), or new Project(movable: true)); without it they keep their device and explain() gives the hint (real models, step 8)', project_fastest(function () {
+t('project: models made for one device are arranged when the user allows it (load(..., devices: \'any\'), or new Project(movable: true)); without it they keep their device and explain() gives the hint (real models, step 8)', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
     $dirs = ['chat' => project_models() . '/qwen3-0.6b', 'batch' => project_models() . '/qwen2.5-0.5b'];
     if (!$gpu || !in_array('ggml-cpu:0', project_ggml_devices(), true) || !is_dir($dirs['chat']) || !is_dir($dirs['batch'])) { echo "     (skipped: it needs ggml-cuda, ggml-cpu, ~/models/qwen3-0.6b and ~/models/qwen2.5-0.5b)\n"; return; }
@@ -565,9 +575,9 @@ t('project: models made for one device are arranged when the user allows it (loa
     $prompt = [9707, 11, 1879];
     $opts = ['backend' => 'ggml', 'device' => $gpu[0]];
     $alone = [];
-    foreach ($dirs as $n => $d) $alone[$n] = project_tokens(new Skein\models\Generator(load($d), 512, $opts), $prompt, 6);
+    foreach ($dirs as $n => $d) $alone[$n] = project_tokens(new Skein\models\Generator(load($d, project: project_speed()), 512, $opts), $prompt, 6);
     foreach (['per model', 'project-wide'] as $how) {
-        $p = $how === 'project-wide' ? new Project([$gpu[0] => ['budget' => '3200M']], movable: true) : new Project([$gpu[0] => ['budget' => '3200M']]);
+        $p = $how === 'project-wide' ? new Project([$gpu[0] => ['budget' => '3200M'], 'ggml:ggml-cpu:0'], movable: true, prefer: 'speed') : new Project([$gpu[0] => ['budget' => '3200M'], 'ggml:ggml-cpu:0'], prefer: 'speed');
         $any = $how === 'project-wide' ? null : 'any';
         $g = ['chat' => new Skein\models\Generator($p->load($dirs['chat'], 'chat', 'interactive', devices: $any), 512, $opts),
               'batch' => new Skein\models\Generator($p->load($dirs['batch'], 'batch', 'background', devices: $any), 512, $opts)];
@@ -578,11 +588,11 @@ t('project: models made for one device are arranged when the user allows it (loa
         unset($g, $p);
     }
     // pinned (the default): they take turns on the card, and explain() says how to avoid it
-    $p = new Project([$gpu[0] => ['budget' => '3200M']]);
+    $p = new Project([$gpu[0] => ['budget' => '3200M']], prefer: 'speed');
     $g = ['chat' => new Skein\models\Generator($p->load($dirs['chat'], 'chat', 'interactive'), 512, $opts), 'batch' => new Skein\models\Generator($p->load($dirs['batch'], 'batch', 'background'), 512, $opts)];
     for ($round = 0; $round < 3; $round++) foreach ($g as $x) project_tokens($x, $prompt, 6);
     check(str_contains($p->explain(), 'Each of them runs on one device; placed over several'), "no hint:\n" . $p->explain());
-}));
+});
 
 t('project: models loaded and released in a loop inside a project leave the device memory flat (step 9: the plans of a project\'s graphs go with them)', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
@@ -591,7 +601,7 @@ t('project: models loaded and released in a loop inside a project leave the devi
     if (!$gpu || !is_dir($dir) || !is_numeric($smi)) { echo "     (skipped: it needs ggml-cuda, nvidia-smi and ~/models/qwen2.5-0.5b)\n"; return; }
     ini_set('memory_limit', '-1');
     $used = fn() => (int)trim((string)shell_exec('nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 0'));
-    $p = new Project([$gpu[0] => ['budget' => '8G']]);
+    $p = new Project([$gpu[0] => ['budget' => '8G']], prefer: 'accuracy');
     $seen = [];
     for ($i = 0; $i < 6; $i++) {
         $g = new Skein\models\Generator($p->load($dir, 'model', 'normal'), 256, ['backend' => 'ggml', 'device' => $gpu[0]]);
@@ -614,25 +624,24 @@ t('project: a project\'s own cache (step 9): its placements read and write their
         if ($devs && in_array('ggml-cpu:0', project_ggml_devices(), true)) try {
             putenv('SKEIN_PROFILE=none');   // (the placement measures a device only when no profile describes it: then it learns, into the project's cache)
             $base = load(__DIR__ . '/data/llama-tiny')->forward(8);
-            $pa = new Project(["ggml:$devs[0]" => ['budget' => '1G']], cache: $dirs[0]);
-            $pb = new Project(["ggml:$devs[0]" => ['budget' => '1'], ], cache: $dirs[1]);   // (nothing fits there: all of it on the CPU)
-            $ga = $pa->attach($base->withBackend('auto', ['devices' => ["ggml:$devs[0]", 'ggml:ggml-cpu:0']]), 'tiny');
-            $gb = $pb->attach($base->withBackend('auto', ['devices' => ["ggml:$devs[0]", 'ggml:ggml-cpu:0']]), 'tiny');
-            $ra = project_flat($ga->compute($in, 'logits')[0]);
-            $rb = project_flat($gb->compute($in, 'logits')[0]);
+            $pa = new Project(["ggml:$devs[0]" => ['budget' => '1G'], 'ggml:ggml-cpu:0'], cache: $dirs[0], prefer: 'accuracy');
+            $pb = new Project(["ggml:$devs[0]" => ['budget' => '1'], 'ggml:ggml-cpu:0'], cache: $dirs[1], prefer: 'accuracy');   // (nothing fits there: all of it on the CPU)
+            foreach ([$pa, $pb] as $px) $px->add($base, name: 'tiny', backend: 'auto', options: ['devices' => ["ggml:$devs[0]", 'ggml:ggml-cpu:0']]);
+            $ra = project_flat($pa->compute($base, $in, 'logits')[0]);
+            $rb = project_flat($pb->compute($base, $in, 'logits')[0]);
             close($ra, $rb, 1e-3, 'the two projects compute the same');
             // each project placed it within its own budget: A offers it the card (1 GB: all of it, or its placement finds the CPU better for
             // so small a model), B nothing (their plans are kept apart by their budgets)
             $aLine = "/'tiny' \\(normal, [^\\n]*: (all of it \\([^)]*\\) on $devs[0]|none on $devs[0]: its placement does not use it even with the whole budget \\(1.00 GB\\))/";
             check(preg_match($aLine, $pa->explain()) === 1, 'project A: ' . $pa->explain());
             check(preg_match("/'tiny' \\(normal, [^\\n]*: none on $devs[0]/", $pb->explain()) === 1 && preg_match($aLine, $pb->explain()) === 0, 'project B: ' . $pb->explain());
-            $ga->compute($in, 'logits');
+            $pa->compute($base, $in, 'logits');
             check(preg_match($aLine, $pa->explain()) === 1, 'project A changed after B: ' . $pa->explain());
             check(str_contains((string)@file_get_contents("$dirs[0]/placement-learned.json"), "speed|ggml:$devs[0]|"), 'project A\'s measurements of the card are not in its cache: ' . json_encode(glob("$dirs[0]/*")));
         } finally {
             putenv($profile === false ? 'SKEIN_PROFILE' : "SKEIN_PROFILE=$profile");
         }
-        $p = new Project(cache: $dirs[0]);
+        $p = new Project(cache: $dirs[0], prefer: 'accuracy');
         check($p->cacheDir() === $dirs[0] && is_dir($dirs[0]), 'cacheDir()');
         $m = $p->load(__DIR__ . '/data/llama-tiny', 'tiny');
         check($m->tuneFile() === "$dirs[0]/tune.json", 'tuneFile(): ' . var_export($m->tuneFile(), true));
@@ -647,11 +656,11 @@ t('project: a project folder (step 10): save() writes project.json (devices and 
     try {
         $gpus = array_values(array_map(fn($d) => $d['backend'] . ':' . $d['name'], array_filter(Skein\devices(), fn($d) => $d['backend'] === 'ggml' && !str_contains($d['name'], 'cpu') && !str_starts_with($d['name'], 'ggml-rpc'))));
         $devs = ['cpu' => ['fraction' => 0.5]] + ($gpus ? [$gpus[0] => ['budget' => '3G', 'reserve' => '256M']] : []);
-        $p = new Project($devs, leaseTimeout: 5.0, holdWindow: 0.25);
+        $p = new Project($devs, leaseTimeout: 5.0, holdWindow: 0.25);   // (default settings: what open() gives back)
         $m = $p->load(__DIR__ . '/data/llama-tiny', 'tiny', 'interactive');
         $p->load(__DIR__ . '/data/qwen3_5-tiny', 'q', 'background', devices: 'any');
         $p->setRunsPerRound('tiny', 12);
-        $want = $m->forward(4)->compute(['tokens' => next_token_batch([3, 1, 4, 1, 5])['tokens']], 'logits')[0];
+        $want = $p->compute($m->forward(4), ['tokens' => next_token_batch([3, 1, 4, 1, 5])['tokens']], 'logits')[0];
         check(array_keys($p->models()) === ['q', 'tiny'] && $p->models()['tiny']['rank'] === 'interactive' && $p->models()['tiny']['runs_per_round'] == 12 && $p->models()['q']['devices'] === 'any', json_encode($p->models()));
         $p->save("$tmp/a");
         $j = json_decode(file_get_contents("$tmp/a/project.json"), true);
@@ -665,9 +674,9 @@ t('project: a project folder (step 10): save() writes project.json (devices and 
         check($o->holdWindow() === 0.25 && $o->cacheDir() === "$tmp/a" && $o->folder() === "$tmp/a" && $o->models() == $p->models(), 'opened: ' . json_encode($o->models()));
         check(!str_contains($o->explain(), 'Opened from'), 'notes on the machine it was saved on: ' . $o->explain());
         $om = $o->load('tiny');
-        check($om->config()['rank'] === 'interactive' && $om->config()['name'] === 'tiny' && $om->tuneFile() === "$tmp/a/tune.json", json_encode(array_intersect_key($om->config(), ['rank' => 1, 'name' => 1])));
-        check(project_flat($om->forward(4)->compute(['tokens' => next_token_batch([3, 1, 4, 1, 5])['tokens']], 'logits')[0]) === project_flat($want), 'the opened model computes otherwise');
-        check($o->load('q')->config()['devices'] === 'any', 'devices any not kept');
+        check($om->setting('rank') === 'interactive' && $om->setting('name') === 'tiny' && $om->tuneFile() === "$tmp/a/tune.json", json_encode([$om->setting('rank'), $om->setting('name')]));
+        check(project_flat($o->compute($om->forward(4), ['tokens' => next_token_batch([3, 1, 4, 1, 5])['tokens']], 'logits')[0]) === project_flat($want), 'the opened model computes otherwise');
+        check($o->load('q')->setting('devices') === 'any', 'devices any not kept');
         // another machine: other drivers, a device of a kind that is here under another name, a budget larger than the device
         file_put_contents("$tmp/a/tune.json", '{}'); file_put_contents("$tmp/a/placement-learned.json", '{}');
         $j['fingerprint'] = 'drivers|another-kernel;' . $j['fingerprint'];
@@ -730,17 +739,17 @@ function pipeline_graphs(int $S = 256): array
 }
 
 /** the pipeline run once: [the latent after each step, the image] */
-function pipeline_run(array $g, int $steps, int $S = 256, ?array &$ins = null): array
+function pipeline_run(Project $p, array $g, int $steps, int $S = 256, ?array &$ins = null): array
 {
     $tokens = Buffers\Buffer::fromString(pack('q*', 1, 5, 2, 7, 3, 0, 4, 9, 6, 2, 8, 1, 11, 3, 0, 5))->view(DType::Int64, [2, 8]);
-    $cond = $g['text']->compute($ins['text'] = ['tokens' => $tokens])[0];
+    $cond = $p->compute($g['text'], $ins['text'] = ['tokens' => $tokens])[0];
     $x = Buffers\Buffer::fromString(pack('g*', ...array_map(fn($i) => \sin($i * 0.37), range(1, 2 * $S * $S))))->view(DType::Float32, [2, 1, $S, $S]);   // (the starting noise, fixed)
     $xs = [];
     for ($s = $steps; $s >= 1; $s--) {
-        $x = $g['unet']->compute($ins['unet'] = ['x' => $x, 't' => Buffers\Buffer::fromString(pack('q*', $s, $s))->view(DType::Int64, [2]), 'cond' => $cond])[0];
+        $x = $p->compute($g['unet'], $ins['unet'] = ['x' => $x, 't' => Buffers\Buffer::fromString(pack('q*', $s, $s))->view(DType::Int64, [2]), 'cond' => $cond])[0];
         $xs[] = project_flat($x);
     }
-    return [$xs, project_flat($g['vae']->compute($ins['vae'] = ['x' => $x])[0])];
+    return [$xs, project_flat($p->compute($g['vae'], $ins['vae'] = ['x' => $x])[0])];
 }
 
 t('project: a text-to-image pipeline (step 11 groundwork; the families\' text encoder, UNet and VAE decoder, synthetic weights): text once, the UNet 6 times, decode once, in one project over a GPU and the CPU, gives what each model gives alone; with a card budget too small for all three it still does, and explain() says where each went (the UNet on the card) and that nothing was refused', function () {
@@ -749,23 +758,22 @@ t('project: a text-to-image pipeline (step 11 groundwork; the families\' text en
     $gpu = $all[0]['name']; $unified = $all[0]['host_accessible'];
     $devices = ["ggml:$gpu", 'ggml:ggml-cpu:0'];
     $steps = 6;
-    $place = fn(array $gs) => array_map(fn(Graph $g) => $g->withBackend('auto', ['devices' => $devices]), $gs);
-    [$wantXs, $wantImage] = pipeline_run($place(pipeline_graphs()), $steps);   // each model alone (no project)
+    [$wantXs, $wantImage] = pipeline_run(new Project(prefer: 'accuracy', backend: 'auto', options: ['devices' => $devices]), pipeline_graphs(), $steps);   // each model alone (a project of its own, no budget)
     $close = function (array $got, array $want, string $what) {
         $m = max(array_map('abs', $want)) ?: 1.0;
         $d = max(array_map(fn($a, $b) => abs($a - $b), $got, $want));
         check($d <= 1e-4 * $m, "$what: differs by $d (largest $m)");
     };
-    $inProject = function (Project $p) use ($place, $steps) {
+    $inProject = function (Project $p) use ($devices, $steps) {
         $p->setRunsPerRound('unet', $steps); $p->setRunsPerRound('text', 1); $p->setRunsPerRound('vae', 1);
         $gs = [];
-        foreach ($place(pipeline_graphs()) as $n => $g) $gs[$n] = $p->attach($g, $n, $n === 'unet' ? 'normal' : 'background');
-        pipeline_run($gs, $steps);   // (arranged by the hints, compiled)
-        $r = pipeline_run($gs, $steps, ins: $ins);
+        foreach (pipeline_graphs() as $n => $g) { $p->add($g, name: $n, rank: $n === 'unet' ? 'normal' : 'background', backend: 'auto', options: ['devices' => $devices]); $gs[$n] = $g; }
+        pipeline_run($p, $gs, $steps);   // (arranged by the hints, compiled)
+        $r = pipeline_run($p, $gs, $steps, ins: $ins);
         return [$gs, $r, $ins];
     };
     // 1. one project, no budget: the same results; every model on the card
-    $p = new Project();
+    $p = new Project(prefer: 'accuracy');
     [$gs, [$xs, $image], $ins] = $inProject($p);
     foreach ($xs as $i => $x) $close($x, $wantXs[$i], 'the latent after step ' . ($i + 1));
     $close($image, $wantImage, 'the image');
@@ -779,14 +787,14 @@ t('project: a text-to-image pipeline (step 11 groundwork; the families\' text en
     // with; what a model was measured to hold can be less). Not on unified memory: there the card's budget is the CPU's too
     if ($unified) { echo "     (a card budget: skipped on unified memory)\n"; return; }
     $held = [];
-    foreach (['text', 'unet', 'vae'] as $n) { $held[$n] = 0; foreach ($gs[$n]->placement($ins[$n])['stages'] as $st) if ($st['target'] === "ggml:$gpu") $held[$n] += $st['weights'] + $st['state'] + $st['activations'] + $st['workspace']; }
+    foreach (['text', 'unet', 'vae'] as $n) { $held[$n] = 0; foreach ($p->placement($gs[$n], $ins[$n])['stages'] as $st) if ($st['target'] === "ggml:$gpu") $held[$n] += $st['weights'] + $st['state'] + $st['activations'] + $st['workspace']; }
     check($held['unet'] > 0, 'the UNet has no stage on the card without a budget: ' . json_encode($held));
     // (the backend's own memory on the card, its workspace, is paid once, by the UNet: round 53; and ggml's working memory is one buffer the
     // plans of a device share, the UNet's the largest: round 54. The others need their weights and state)
-    foreach (['text', 'vae'] as $n) foreach ($gs[$n]->placement($ins[$n])['stages'] as $st) if ($st['target'] === "ggml:$gpu") $held[$n] -= $st['workspace'] + $st['activations'];
+    foreach (['text', 'vae'] as $n) foreach ($p->placement($gs[$n], $ins[$n])['stages'] as $st) if ($st['target'] === "ggml:$gpu") $held[$n] -= $st['workspace'] + $st['activations'];
     $budget = $held['unet'] + intdiv(max($held['text'], $held['vae']), 2);
     unset($gs, $p);
-    $p = new Project([$gpu => ['budget' => (string)$budget]]);
+    $p = new Project([$gpu => ['budget' => (string)$budget], 'ggml:ggml-cpu:0'], prefer: 'accuracy');
     [$gs, [$xs, $image], $ins] = $inProject($p);
     foreach ($xs as $i => $x) $close($x, $wantXs[$i], 'budget: the latent after step ' . ($i + 1));
     $close($image, $wantImage, 'budget: the image');
@@ -806,9 +814,10 @@ t('project: graphs that are gone leave no weights on the GPU that a new one cann
     ini_set('memory_limit', '-1');
     $in = ['tokens' => next_token_batch([1, 2, 3, 4, 5])['tokens']];
     $want = null;
+    $pb = project_on('ggml', $gpu[0]);
     for ($i = 0; $i < 16; $i++) {   // more models than a 24 GB card holds at once (1.84 GB of weights each)
-        $g = load($dir)->forward(4)->withBackend('ggml', ['device' => $gpu[0]]);   // (a model loaded again: other tensors, its own plan)
-        $got = project_flat($g->compute($in, 'logits')[0]);
+        $g = load($dir)->forward(4);   // (a model loaded again: other tensors, its own plan)
+        $got = project_flat($pb->compute($g, $in, 'logits')[0]);
         $want ??= $got;
         check($got === $want, "model $i: other logits");
         unset($g, $got);
@@ -822,12 +831,12 @@ t('project: a placed graph is placed within the project\'s budgets (not checked 
     $row = []; for ($i = 0; $i <= 64; $i++) $row[] = ($i * 7 + 3) % 100;
     $in = ['tokens' => next_token_batch($row)['tokens']];
     $base = load($dir)->forward(64);
-    $want = project_flat($base->withBackend('ggml', ['device' => $gpu[0]])->compute($in, 'logits')[0]);
+    $want = project_flat(project_on('ggml', $gpu[0])->compute($base, $in, 'logits')[0]);
     foreach (['2G', '1500M'] as $budget) {
-        $p = new Project([$gpu[0] => ['budget' => $budget]]);
-        $g = $p->attach($base->withBackend('auto', ['devices' => ["ggml:$gpu[0]", 'ggml:ggml-cpu:0']]), 'placed');
-        $got = project_flat($g->compute($in, 'logits')[0]);
-        $pl = $g->placement($in);
+        $p = new Project([$gpu[0] => ['budget' => $budget], 'ggml:ggml-cpu:0'], prefer: 'accuracy');
+        $p->add($base, name: 'placed', backend: 'auto', options: ['devices' => ["ggml:$gpu[0]", 'ggml:ggml-cpu:0']]);
+        $got = project_flat($p->compute($base, $in, 'logits')[0]);
+        $pl = $p->placement($base, $in);
         $on = 0; $cpu = 0;
         foreach ($pl['stages'] as $s) {
             if ($s['target'] === "ggml:$gpu[0]") $on += $s['weights'] + $s['state'] + $s['activations'] + $s['workspace'];
@@ -854,10 +863,10 @@ t('project: eviction writes weights with nowhere else to go to the spill directo
     try {
         foreach ($devs as $dev) {
             $opts = ['backend' => 'ggml', 'device' => $dev];
-            $alone = project_tokens(new Skein\models\Generator(load(__DIR__ . '/data/qwen3_5-tiny'), 32, $opts), [5, 17, 3], 6);
+            $alone = project_tokens(new Skein\models\Generator(load(__DIR__ . '/data/qwen3_5-tiny', project: P()), 32, $opts), [5, 17, 3], 6);
             // (on unified memory the device's memory is host memory: a budget for 'cpu' would be the device's too; with a spill directory
             // what is not dropped goes there, keeping it in host memory frees nothing)
-            $p = str_contains($dev, 'metal') ? new Project(spill: $dir) : new Project(['cpu' => ['budget' => '1K', 'role' => 'overflow']], spill: $dir);
+            $p = str_contains($dev, 'metal') ? new Project(spill: $dir, prefer: 'accuracy') : new Project(['cpu' => ['budget' => '1K', 'role' => 'overflow']], spill: $dir, prefer: 'accuracy');
             $a = project_tiny($p, 'qwen3_5-tiny', 'background', $opts);
             $b = project_tiny($p, 'llama-tiny', 'normal', $opts);
             project_tokens($a, [5, 17, 3], 6); project_tokens($b, [5, 17, 3], 6);

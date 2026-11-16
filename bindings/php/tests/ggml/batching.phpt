@@ -5,7 +5,7 @@ ggml: dynamic batching (asynchronous runs on the plugin's worker): concurrent co
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{add, matmul, tanh, sum, set_waiter};
 
 function F(array $v, array $shape): Buffers\Tensor { return Buffer::fromString(pack('f*', ...$v))->view(DType::Float32, $shape); }
@@ -39,63 +39,77 @@ $m = F(array_map(fn($i) => sin($i * 0.37) / 16, range(0, $n * $n - 1)), [$n, $n]
 $big = $x;
 for ($i = 0; $i < 24; $i++) $big = tanh(add(matmul($big, $m), 0.01));
 $opts = ['async_min_ns' => 0, 'device' => Skein\backends()['ggml'][0]];
-$g = (new Graph(['y' => $big]))->withBackend('ggml', $opts);
+$g = new Graph(['y' => $big]);
+$pg = new Project(backend: 'ggml', options: $opts);
 $row = fn(int $k) => F(array_map(fn($i) => cos($i * 0.1 + $k), range(0, $n - 1)), [1, $n]);
 $solo = [];
-foreach (range(0, 7) as $k) $solo[$k] = $g->compute(['x' => $row($k)])[0]->to(\Buffers\CpuDevice::get())->jsonSerialize();   // alone (synchronous, outside fibers)
+foreach (range(0, 7) as $k) $solo[$k] = $pg->compute($g, ['x' => $row($k)])[0]->to(\Buffers\CpuDevice::get())->jsonSerialize();   // alone (synchronous, outside fibers)
 
 // (a) eight fibers, one row each: every result is the call's own, equal to its run alone
-[$res] = run_fibers(array_map(fn($k) => fn() => $g->compute(['x' => $row($k)])[0]->to(\Buffers\CpuDevice::get())->jsonSerialize(), range(0, 7)));
+[$res] = run_fibers(array_map(fn($k) => fn() => $pg->compute($g, ['x' => $row($k)])[0]->to(\Buffers\CpuDevice::get())->jsonSerialize(), range(0, 7)));
 $same = true;
 foreach ($res as $k => $v) foreach ($v[0] as $j => $y) if (abs($y - $solo[$k][0][$j]) > 1e-4) $same = false;
-$st = $g->stats()['batching'];
+$st = $pg->stats($g)['batching'];
 echo 'equal to the runs alone: ', $same ? 'yes' : 'no', '; coalesced: ', $st['coalesced_runs'] > 0 && $st['coalesced_calls'] > $st['coalesced_runs'] ? 'yes' : 'no', "\n";   // (how many calls wait depends on timing)
 
 // (b) first come, first served, at most two rows a run: the calls that waited finish in the order they came (call 0 ran at once)
-$g2 = (new Graph(['y' => $big]))->withBackend('ggml', $opts + ['max_batch' => 2]);
-$g2->compute(['x' => $row(0)]);
-[$res, $order] = run_fibers(array_map(fn($k) => fn() => $g2->compute(['x' => $row($k)])[0]->to(\Buffers\CpuDevice::get())->jsonSerialize(), range(0, 6)));
-$st = $g2->stats()['batching'];
+$p2 = new Project(backend: 'ggml', options: $opts, maxBatch: 2);
+$p2->compute($g, ['x' => $row(0)]);
+[$res, $order] = run_fibers(array_map(fn($k) => fn() => $p2->compute($g, ['x' => $row($k)])[0]->to(\Buffers\CpuDevice::get())->jsonSerialize(), range(0, 6)));
+$st = $p2->stats($g)['batching'];
 echo 'order of the waiting calls: ', json_encode(array_values(array_filter($order, fn($k) => $k > 0))), '; runs ', $st['coalesced_runs'], ' for ', $st['coalesced_calls'], " calls\n";
 
-// (b2) config(): the graph's settings, shared by every fiber; a change applies from the next batch (four rows a run now)
-$before = $g2->stats()['batching'];
-$g2->config(['max_batch' => 4]);
-$g2->compute(['x' => $row(0)]);
-run_fibers(array_map(fn($k) => fn() => $g2->compute(['x' => $row($k)]), range(0, 6)));
-$st = $g2->stats()['batching'];
-echo 'after config(max_batch 4): runs ', $st['coalesced_runs'] - $before['coalesced_runs'], ' for ', $st['coalesced_calls'] - $before['coalesced_calls'], " calls\n";
+// (b2) add(): the recipe's settings, shared by every fiber; a change applies from the next batch (four rows a run now; add() starts the counters afresh)
+$p2->add($g, maxBatch: 4);
+$p2->compute($g, ['x' => $row(0)]);
+run_fibers(array_map(fn($k) => fn() => $p2->compute($g, ['x' => $row($k)]), range(0, 6)));
+$st = $p2->stats($g)['batching'];
+echo 'after add(maxBatch: 4): runs ', $st['coalesced_runs'], ' for ', $st['coalesced_calls'], " calls\n";
 
-// (c) at most six tokens a run (max_batch_tokens: the rows times their sequence length): calls of three tokens run two at a time; also through a Context
+// (c) at most six tokens a run (max_batch_tokens: the rows times their sequence length): calls of three tokens run two at a time; also as a setting of the project
 $xs = new Input('xs', DType::Float32, ['batch', 'seq', $n]);
 $bs = $xs;
 for ($i = 0; $i < 24; $i++) $bs = tanh(add(matmul($bs, $m), 0.01));
 $seq = fn(int $k) => F(array_map(fn($i) => cos($i * 0.1 + $k), range(0, 3 * $n - 1)), [1, 3, $n]);
-foreach ([(new Graph(['y' => $bs]))->withBackend('ggml', $opts + ['max_batch_tokens' => 6]), (new Graph(['y' => $bs]))->withBackend('ggml', $opts)->withContext(new Skein\Context()->withBatching(maxBatchTokens: 6))] as $g3) {
-    $g3->compute(['xs' => $seq(0)]);
-    run_fibers(array_map(fn($k) => fn() => $g3->compute(['xs' => $seq($k)]), range(0, 6)));
-    $st = $g3->stats()['batching'];
+$gs = new Graph(['y' => $bs]);
+$p3b = new Project(backend: 'ggml', options: $opts);
+$p3b->add($gs, maxBatchTokens: 6);
+foreach ([new Project(backend: 'ggml', options: $opts, maxBatchTokens: 6), $p3b] as $p3) {
+    $p3->compute($gs, ['xs' => $seq(0)]);
+    run_fibers(array_map(fn($k) => fn() => $p3->compute($gs, ['xs' => $seq($k)]), range(0, 6)));
+    $st = $p3->stats($gs)['batching'];
     echo 'six tokens a run: runs ', $st['coalesced_runs'], ' for ', $st['coalesced_calls'], " calls\n";
 }
 
 // (d) rows that are not independent: refused, with the reason
-$h = (new Graph(['s' => sum(matmul($x, $m), axis: 0)]))->withBackend('ggml', $opts);
-echo json_encode($h->stats()['batching']), "\n";
+$h = new Graph(['s' => sum(matmul($x, $m), axis: 0)]);
+echo json_encode($pg->stats($h)['batching']), "\n";
 
-// (f) deterministic runs (what priority 'accurate' implies; ggml-cuda has no 'highest' products): no coalescing (a row's numerics would depend on the rows it ran with)
-$ga = (new Graph(['y' => $big]))->withBackend('ggml', $opts + ['deterministic' => true]);
-$ga->compute(['x' => $row(0)]);
-[$res] = run_fibers(array_map(fn($k) => fn() => $ga->compute(['x' => $row($k)])[0]->to(\Buffers\CpuDevice::get())->jsonSerialize(), range(0, 7)));
+// (f) deterministic runs (what prefer 'accuracy' implies; ggml-cuda has no 'highest' products): no coalescing (a row's numerics would depend on the rows it ran with)
+$pa = new Project(backend: 'ggml', options: $opts, deterministic: true);
+$pa->compute($g, ['x' => $row(0)]);
+[$res] = run_fibers(array_map(fn($k) => fn() => $pa->compute($g, ['x' => $row($k)])[0]->to(\Buffers\CpuDevice::get())->jsonSerialize(), range(0, 7)));
 $same = true;
-foreach ($res as $k => $v) foreach ($v[0] as $j => $y) if ($y !== $ga->compute(['x' => $row($k)])[0]->to(\Buffers\CpuDevice::get())->jsonSerialize()[0][$j]) $same = false;
-$st = $ga->stats()['batching'];
+foreach ($res as $k => $v) foreach ($v[0] as $j => $y) if ($y !== $pa->compute($g, ['x' => $row($k)])[0]->to(\Buffers\CpuDevice::get())->jsonSerialize()[0][$j]) $same = false;
+$st = $pa->stats($g)['batching'];
 echo 'accurate: identical ', $same ? 'yes' : 'no', ', coalesced runs ', $st['coalesced_runs'], "\n";
+
+// (g) regression (round 60): two recipes in one project, its turns taken by leases. A call that waited for the next batch of g got a run that then
+// waited for its turn (the other fiber's run of g2 went first); nobody polled that run, and the fibers waited for ever (two fibers generating
+// with Stable Diffusion's graphs)
+$g2 = new Graph(['y' => tanh(add(matmul($big, $m), 0.5))]);
+$pt = new Project(backend: 'ggml', options: $opts, leaseTimeout: 20);
+$pt->compute($g, ['x' => $row(0)]); $pt->compute($g2, ['x' => $row(0)]);
+[$res] = run_fibers([fn() => [$pt->compute($g, ['x' => $row(1)]), $pt->compute($g2, ['x' => $row(1)]), $pt->compute($g2, ['x' => $row(2)])],
+    fn() => [$pt->compute($g, ['x' => $row(3)]), $pt->compute($g2, ['x' => $row(3)])]]);
+echo 'two recipes, two fibers: ', count($res[0]), ' and ', count($res[1]), " runs\n";
 ?>
 --EXPECT--
 equal to the runs alone: yes; coalesced: yes
 order of the waiting calls: [1,2,3,4,5,6]; runs 3 for 6 calls
-after config(max_batch 4): runs 2 for 6 calls
+after add(maxBatch: 4): runs 2 for 6 calls
 six tokens a run: runs 3 for 6 calls
 six tokens a run: runs 3 for 6 calls
 {"enabled":false,"reason":"a reduction over the batch axis","coalesced_runs":0,"coalesced_calls":0,"passes":0,"rows":0}
 accurate: identical yes, coalesced runs 0
+two recipes, two fibers: 3 and 2 runs

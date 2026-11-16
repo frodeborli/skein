@@ -13,8 +13,8 @@ function same($a, $b, $tol) { if (is_nan($a) || is_nan($b)) return is_nan($a) &&
 function check($name, $outs, $in, $tol = 0.0) {
   $g = new Graph($outs); $res = [];
   foreach (['reference', 'pjrt'] as $b) {
-    try { $gb = $g->withBackend($b); $r = $gb->compute(array_intersect_key($in, $g->inputs)); $res[$b] = array_map('vals', $r);
-      $on = array_unique(array_map(fn($p) => (string)$p['backend'], $gb->stats()['plans'])); if ($on != [$b]) $res[$b] = 'ran on ' . implode(',', $on); }
+    try { $pb = new Skein\Project(backend: $b); $r = $pb->compute($g, array_intersect_key($in, $g->inputs)); $res[$b] = array_map('vals', $r);
+      $on = array_unique(array_map(fn($p) => (string)$p['backend'], $pb->stats($g)['plans'])); if ($on != [$b]) $res[$b] = 'ran on ' . implode(',', $on); }
     catch (Throwable $e) { $res[$b] = get_class($e) . ': ' . $e->getMessage(); }
   }
   [$a, $p] = [$res['reference'], $res['pjrt']];

@@ -97,8 +97,15 @@ function in_fiber(callable $fn) {
     }
     return $f->getReturn();
 }
-/** BG_OPTS: a JSON object, the options of withBackend() (e.g. {"target":"cuda:0"}) */
+/** BG_OPTS: a JSON object, the backend's options (e.g. {"target":"cuda:0"}) */
 function backend_opts(): array { return getenv('BG_OPTS') ? json_decode(getenv('BG_OPTS'), true, 8, JSON_THROW_ON_ERROR) : []; }
+/** where the graphs run: a project on BG_BACKEND with BG_OPTS (and $more options), else the default */
+function on(array $more = []): Skein\Project
+{
+    static $p = [];
+    if (!getenv('BG_BACKEND')) return Skein\Project::default();
+    return $p[json_encode($more)] ??= new Skein\Project(backend: getenv('BG_BACKEND'), options: backend_opts() + $more);
+}
 /** a result that a device backend left on its device is read back */
 function on_host(Buffers\Tensor $r): Buffers\Tensor { return $r->buffer->device->hostAccessible ? $r : $r->to(Buffers\CpuDevice::get()); }
 function check_async(array $c, Buffers\Tensor $r): void {
@@ -108,15 +115,15 @@ function check_async(array $c, Buffers\Tensor $r): void {
     $e = build($c['tree'], $ins, $bind, !empty($c['use_inputs']));
     if (!is_object($e) || $e instanceof Buffers\Tensor) return;
     $g = new Graph(['y' => $e]);
-    if (getenv('BG_BACKEND')) $g = $g->withBackend(getenv('BG_BACKEND'), backend_opts() + ['async_min_ns' => 0]);
-    $g->compute($bind);   // the first run of a graph is synchronous
-    $got = in_fiber(fn() => $g->compute($bind)[0]);
+    $p = on(['async_min_ns' => 0]);
+    $p->compute($g, $bind);   // the first run of a graph is synchronous
+    $got = in_fiber(fn() => $p->compute($g, $bind)[0]);
     if (bytes_of($got) !== $want) throw new Error("compute in a fiber differs from compute");
     $dt = $r->dtype;
     if ($dt->byteSize()) {
         $shape = $r->shape->toArray();
         $dst = (new Buffer(\max(1, (int)array_product($shape)) * $dt->byteSize()))->view($dt, $shape);
-        in_fiber(fn() => $g->computeInto(['y' => $dst], $bind));
+        in_fiber(fn() => $p->computeInto($g, ['y' => $dst], $bind));
         if (bytes_of($dst) !== $want) throw new Error("computeInto in a fiber differs from compute");
     }
 }
@@ -145,8 +152,7 @@ function check_into(array $c, Buffers\Tensor $r): void {
             if (!$dst) continue;
         }
         $g = new Graph(['y' => $e]);
-        if (getenv('BG_BACKEND')) $g = $g->withBackend(getenv('BG_BACKEND'), backend_opts());
-        $g->computeInto(['y' => $dst], $bind);
+        on()->computeInto($g, ['y' => $dst], $bind);
         if (bytes_of($dst) !== $want) throw new Error("computeInto ($mode) differs from compute");
     }
 }
@@ -161,8 +167,7 @@ foreach ($cases as $c) {
         elseif (!is_object($e)) { throw new Error("tree is a scalar"); }
         elseif (!empty($c['graph']) || getenv('BG_BACKEND')) {
             $g = new Graph(['y' => $e]);
-            if (getenv('BG_BACKEND')) $g = $g->withBackend(getenv('BG_BACKEND'), backend_opts());
-            [$r] = $g->compute($bind);
+            [$r] = on()->compute($g, $bind);
             $r = on_host($r);
         }
         else { $r = $e->compute($bind); }

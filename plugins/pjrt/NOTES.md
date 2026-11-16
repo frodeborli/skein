@@ -115,7 +115,7 @@ finished before anything was written); there the backend gives that argument's b
 executable per aliasing pattern, `non_donatable_input_indices` without it). The full fine-tune's parameters and moments (1.6 GB) are then not
 held twice: peak 3398 -> 2336 MiB (-31 %), below PyTorch's. No new API: the donation is invisible but in memory.
 
-**Graph::stats()**: compile_ms, plan cache hits, runs and ms per run of each compiled plan, and the backend's own: pjrt says whether the
+**Project::stats($graph)** (Graph::stats() before round 60): compile_ms, plan cache hits, runs and ms per run of each compiled plan, and the backend's own: pjrt says whether the
 executable came from its disk cache, XLA's own time, the number of donating variants.
 
 ## Round 22: determinism, casts, sharding
@@ -178,7 +178,7 @@ and results without one are whole on every device (`[{}, {}]`, closed). The comp
 `use_shardy_partitioner`; XLA's partitioner propagates the layouts and inserts the collectives. A run uploads each argument's block to its
 device (a strided view of the host tensor, no copy), executes over the mesh's devices (`num_devices` argument lists), and gathers each result
 on the host from its devices' blocks (a whole result: device 0's). The plan checks that every split dimension divides evenly and that the
-plugin has the devices. Graph::stats() says `partitions`.
+plugin has the devices. Project::stats() says `partitions`.
 
 Checked: the graphs of `tests/pjrt-cpu/sharding.phpt` (data parallel loss and gradient, a column split, a row split with its all-reduce,
 Megatron's SwiGLU MLP (gate and up by columns, down by rows), a 2x2 mesh with a constraint inside) and one data-parallel training step of the

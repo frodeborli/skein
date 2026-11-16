@@ -6,7 +6,7 @@ ggml: the primitives of backward graphs as ggml operations equal the reference b
 <?php
 require __DIR__ . '/../grad.inc';
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{where, less, equal, bitwise_and, bitwise_or, bitwise_xor, maximum, max, full, pad, update_slice, slice, take, scatter_add, pow, erf, cast, reshape};
 mt_srand(4);
 $f32 = fn(array $s, array $v) => Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, $s);
@@ -31,10 +31,10 @@ $cases = [
 foreach ($cases as $name => $outs) {
     $g = new Graph(is_array($outs) ? $outs : [$outs]);
     $need = array_intersect_key($in, $g->inputs);
-    $want = array_map('gfd_flat', $g->withBackend('reference')->compute($need));
+    $want = array_map('gfd_flat', (new Project(backend: 'reference'))->compute($g, $need));
     $line = [];
     foreach (Skein\backends()['ggml'] as $d) {
-        try { $got = array_map(fn($t) => gfd_flat($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get())), $g->withBackend('ggml', ['device' => $d])->compute($need)); }
+        try { $got = array_map(fn($t) => gfd_flat($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get())), (new Project(backend: 'ggml', options: ['device' => $d]))->compute($g, $need)); }
         catch (Throwable $e) { $line[] = "$d: " . $e->getMessage(); continue; }
         $ulp = str_starts_with($name, 'pow') ? 2.4e-7 : 0.0;
         foreach ($want as $j => $w) foreach ($w as $e => $v) if (!(is_nan($v) ? is_nan($got[$j][$e]) : $v === $got[$j][$e] || \abs($v - $got[$j][$e]) <= $ulp * \abs($v))) { $line[] = "$d: output $j [$e] " . json_encode(fx([$got[$j][$e], $v])); break; }
@@ -43,10 +43,10 @@ foreach ($cases as $name => $outs) {
 }
 $e = erf(new Input('e', DType::Float32, [64]));
 $ev = $r([64], 3);
-$want = gfd_flat((new Graph([$e]))->withBackend('reference')->compute(['e' => $ev])[0]);
+$want = gfd_flat((new Project(backend: 'reference'))->compute((new Graph([$e])), ['e' => $ev])[0]);
 $off = [];   /* (one line for any number of devices) */
 foreach (Skein\backends()['ggml'] as $d) {
-    $got = gfd_flat((new Graph([$e]))->withBackend('ggml', ['device' => $d])->compute(['e' => $ev])[0]->to(Buffers\CpuDevice::get()));
+    $got = gfd_flat((new Project(backend: 'ggml', options: ['device' => $d]))->compute((new Graph([$e])), ['e' => $ev])[0]->to(Buffers\CpuDevice::get()));
     $m = 0.0; foreach ($want as $k => $v) $m = \max($m, \abs($v - $got[$k]));
     if (!($m <= 2e-7)) $off[] = "$d off by $m";
 }

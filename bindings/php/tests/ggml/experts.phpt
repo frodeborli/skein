@@ -6,7 +6,7 @@ ggml: the products of a mixture's chosen experts (matmul of x with the transpose
 <?php
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 mt_srand(9);
 $E = 6; $N = 64; $K = 128; $k = 3;
 $bytes = '';
@@ -19,9 +19,9 @@ $sel = Skein\permute_dims(Skein\cast(Skein\take($W, $ids, 0), DType::Float32), [
 foreach (['one activation' => [$x1, [1, 1, $K]], 'one per expert' => [$xk, [$k, 1, $K]]] as $label => [$x, $shape]) {
     $g = new Graph(['y' => Skein\matmul($x, $sel)]);
     $in = ['x' => nop_rand($shape), 'ids' => Buffer::fromString(pack('q*', 4, 0, 4))->view(DType::Int64, [$k])];
-    $want = nop_flat($g->withBackend('reference')->compute($in)[0]);
+    $want = nop_flat((new Project(backend: 'reference'))->compute($g, $in)[0]);
     foreach (Skein\backends()['ggml'] as $name) {
-        $got = nop_flat($g->withBackend('ggml', ['device' => $name])->compute($in)[0]);
+        $got = nop_flat((new Project(backend: 'ggml', options: ['device' => $name]))->compute($g, $in)[0]);
         $d = 0; $m = 0; foreach ($want as $i => $v) { $d = max($d, abs($v - $got[$i])); $m = max($m, abs($v)); }
         echo "$name $label: ", $d <= 1e-5 * $m ? 'as the reference' : "differs by $d of $m", "\n";
     }

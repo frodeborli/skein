@@ -5,14 +5,14 @@ ggml: a product's weight made of captured tensors only (an FP8 weight times its 
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{cast, matmul, permute_dims, quantized, take};
 $K = 256; $N = 64;
 $f32 = fn(array $s, callable $f) => Buffer::fromString(pack('g*', ...array_map($f, range(0, array_product($s) - 1))))->view(DType::Float32, $s);
 $i64 = fn(array $v) => Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, [count($v)]);
 $one = fn($r) => is_array($r) ? reset($r) : $r;
 $flat = function ($t) { if (!$t->buffer->device->hostAccessible) $t = $t->to(Buffers\CpuDevice::get()); $o = []; $j = $t->jsonSerialize(); array_walk_recursive($j, function ($x) use (&$o) { $o[] = $x; }); return $o; };
-$w8 = $one((new Graph(['w' => cast($f32([$N, $K], fn($i) => sin($i * 0.37) * 3), DType::Float8E4M3FN)]))->withBackend('reference')->compute([]));
+$w8 = $one((new Project(backend: 'reference'))->compute((new Graph(['w' => cast($f32([$N, $K], fn($i) => sin($i * 0.37) * 3), DType::Float8E4M3FN)])), []));
 $perChannel = cast($w8, DType::Float32) * $f32([$N, 1], fn($i) => 0.01 + $i * 1e-4);
 $blocks = $f32([$N / 32, $K / 128], fn($i) => 0.02 + $i * 3e-3);   // 32 x 128 blocks, taken per row and per column
 $blockScaled = cast($w8, DType::Float32) * take(take($blocks, $i64(array_map(fn($r) => intdiv($r, 32), range(0, $N - 1))), 0), $i64(array_map(fn($c) => intdiv($c, 128), range(0, $K - 1))), 1);
@@ -27,13 +27,12 @@ foreach (Skein\backends()['ggml'] as $dev) {
     $cpu = str_contains($dev, 'cpu');
     foreach (['fp8 per channel' => $perChannel, 'fp8 blocks' => $blockScaled, 'nvfp4 / global' => $nv] as $name => $w) {
         $g = new Graph(['y' => matmul($x, permute_dims($w, [1, 0]))]);
-        $want = $flat($one($g->withBackend('reference')->compute($xs)));
-        $gg = $g->withBackend('ggml', ['device' => $dev]);
-        if (!$cpu) $gg->config(['matmul_precision' => 'high']);
-        $got = $flat($one($gg->compute($xs)));
+        $want = $flat($one((new Project(backend: 'reference'))->compute($g, $xs)));
+        $gp = new Project(backend: 'ggml', options: ['device' => $dev], matmulPrecision: $cpu ? null : 'high');
+        $got = $flat($one($gp->compute($g, $xs)));
         $m = max(array_map('abs', $want)); $d = 0;
         foreach ($want as $i => $v) $d = max($d, abs($v - $got[$i]));
-        $info = $gg->stats()['plans'][0]['backend_info'];
+        $info = $gp->stats($g)['plans'][0]['backend_info'];
         $ok = $d <= ($cpu ? 1e-5 : 2e-3) * $m;
         if ($cpu || !$ok) echo "$name: ", $ok ? 'agrees' : "differs by $d of $m on $dev", ", nodes {$info['nodes']}\n";
         elseif ($info['nodes'] !== ($name === 'nvfp4 / global' ? 2 : 1)) echo "$name on $dev: {$info['nodes']} nodes\n";

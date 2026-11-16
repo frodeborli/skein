@@ -7,7 +7,7 @@ if (count($d) < 2) die('skip needs the ggml plugin with two devices'); ?>
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{less, where, tanh, sigmoid, maximum, mul, add, matmul, set_rows, take};
 
 $devs = Skein\backends()['ggml'];
@@ -34,20 +34,20 @@ foreach (['batch', 'fixed'] as $kind) {
     $outs = ['a' => $a, 'b' => $b];
     if ($kind === 'batch') $outs['out.pool'] = set_rows($pool, $slots, mul($a, 2.0));
     $g = new Graph($outs);
-    $one = $g->withBackend('ggml', ['device' => $d0]);
-    $two = $g->withBackend('auto', ['devices' => ["ggml:$d0", "ggml:$d1"], 'placement' => 'pipeline', 'pins' => ['tanh' => "ggml:$d0", 'maximum' => "ggml:$d1", 'sigmoid' => "ggml:$d1"], 'async_min_ns' => 0]);
+    $one = new Project(backend: 'ggml', options: ['device' => $d0]);
+    $two = new Project(backend: 'auto', options: ['devices' => ["ggml:$d0", "ggml:$d1"], 'placement' => 'pipeline', 'pins' => ['tanh' => "ggml:$d0", 'maximum' => "ggml:$d1", 'sigmoid' => "ggml:$d1"], 'async_min_ns' => 0]);
     foreach ($kind === 'batch' ? [1, 2] : [2] as $rows) {
         $in = ['x' => $rowsOf($rows, $rows)];
         if ($kind === 'batch') { $in['pool'] = $F(array_map(fn($i) => 0.01 * $i, range(0, 4 * $n - 1)), [4, $n]); $in['slots'] = Buffer::fromString(pack('q*', ...range(1, $rows)))->view(DType::Int64, [$rows]); }
         if ($kind === 'batch') {
-            $pl = $two->placement($in);
+            $pl = $two->placement($g, $in);
             echo "$kind: ", count($pl['stages']), " stages; the pool on ", $pl['inputs']['pool']['device'] === $d0 ? 'the first' : $pl['inputs']['pool']['device'], "\n";
             $in['pool'] = $in['pool']->to(new Skein\ggml\Device($d0));
         }
-        $run = function (Graph $g, array $in) use ($kind, $rows, $n, $F) {   // (a pool is written into its destination: the batched form)
-            if ($kind !== 'batch') return @$g->compute($in);   // (the stages-one-after-another path warns where a pinned stage is the CPU)
+        $run = function (Project $p, array $in) use ($g, $kind, $rows, $n, $F) {   // (a pool is written into its destination: the batched form)
+            if ($kind !== 'batch') return @$p->compute($g, $in);   // (the stages-one-after-another path warns where a pinned stage is the CPU)
             $into = ['a' => $F(array_fill(0, $rows * $n, 0.0), [$rows, $n]), 'b' => $F(array_fill(0, $rows * $n, 0.0), [$rows, $n]), 'out.pool' => $in['pool']];
-            $g->computeInto($into, $in);
+            $p->computeInto($g, $into, $in);
             return $into;
         };
         $p1 = $F(array_map(fn($i) => 0.01 * $i, range(0, 4 * $n - 1)), [4, $n]);

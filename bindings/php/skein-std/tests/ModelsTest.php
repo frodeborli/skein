@@ -2,12 +2,10 @@
 use Buffers\DType;
 use function Skein\models\{load};
 
-/** a model for $backend: on ggml at matmul precision 'high' (ggml-cuda's and ggml-vulkan's Float32 products; the tests' default priority 'accurate' asks for 'highest') */
-function mload(string $dir, string $backend, DType $dt = DType::Float32): Skein\models\CausalLM
+/** a model for $backend in the tests' project: on ggml at matmul precision 'high' (ggml-cuda's and ggml-vulkan's Float32 products; the tests' prefer 'accuracy' asks for 'highest'); $slots and $settings: load()'s */
+function mload(string $dir, string $backend, DType $dt = DType::Float32, int|string|null $slots = null, array $settings = []): Skein\models\CausalLM
 {
-    $m = load($dir, $dt);
-    if ($backend === 'ggml') $m->config(['matmul_precision' => 'high']);
-    return $m;
+    return load($dir, $dt, project: P(), slots: $slots, settings: ($backend === 'ggml' ? ['matmulPrecision' => 'high'] : []) + $settings);
 }
 
 /** tokens through the step graph one at a time; returns the logits of the last one and the greedy token after each */
@@ -176,7 +174,8 @@ t('slot pools in host memory written in place (computeInto() with each pool as i
     $m = mload(__DIR__ . '/data/qwen3_5-tiny', 'ggml');
     $spec = $m->stateSpec(32);
     $run = function (string $backend, array $opts, bool $inPlace) use ($m, $spec) {
-        $g = $m->decoder(32, true, 0, 1)->withBackend($backend, $opts);
+        $g = $m->decoder(32, true, 0, 1);
+        $pb = new Skein\Project(prefer: 'accuracy', matmulPrecision: 'high', backend: $backend, options: $opts);
         $st = [];
         foreach ($spec as $n => [$dt, $shape]) { $shape[0] = 1; $st[$n] = (new Buffers\Buffer(max(1, array_product($shape)) * $dt->byteSize()))->view($dt, $shape); }
         $pos = 0; $tok = [3, 11, 11]; $seq = [];
@@ -186,11 +185,11 @@ t('slot pools in host memory written in place (computeInto() with each pool as i
             if ($inPlace) {
                 $into = $s ? ['next' => (new Buffers\Buffer(8))->view(DType::Int64, [1])] : [];   // (the prefill: the new states only, as the Generator's)
                 foreach ($st as $k => $t) $into["out.$k"] = $t;
-                $g->computeInto($into, $in);
+                $pb->computeInto($g, $into, $in);
                 if (!$s) { $pos = 3; $tok = [7]; continue; }
                 $next = flat($into['next'])[0];
             } else {
-                $outs = $g->compute($in, 'next', ...array_map(fn($k) => "out.$k", array_keys($st)));
+                $outs = $pb->compute($g, $in, 'next', ...array_map(fn($k) => "out.$k", array_keys($st)));
                 if (!$s) { $i = 1; foreach ($st as $k => $_) $st[$k] = $outs[$i++]->to(Buffers\CpuDevice::get()); $pos = 3; $tok = [7]; continue; }
                 $next = flat($outs[0])[0];
                 $i = 1; foreach ($st as $k => $_) $st[$k] = $outs[$i++]->to(Buffers\CpuDevice::get());
@@ -221,9 +220,10 @@ t('generator on every ggml device, its states on the device and each its own des
     }
 });
 
-t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent sequences over 3 slots all complete, take their slots first come first served, and equal their runs alone; a pool of no slot fails at once; the model\'s settings (config()) are the generator\'s from its next batch', function () {
+t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent sequences over 3 slots all complete, take their slots first come first served, and equal their runs alone; a pool of no slot fails at once; a model loaded with other slots makes a generator of that many', function () {
     $backend = isset(Skein\backends()['ggml']) ? 'ggml' : 'reference';   // (ggml: its batch form permutes 5 dimensions, round 38)
     $m = mload(__DIR__ . '/data/qwen3_5-tiny', $backend);
+    $dir = __DIR__ . '/data/qwen3_5-tiny';
     $prompts = array_map(fn($k) => [1 + $k, 5 + 2 * $k, 9, 3 + $k], range(0, 6));
     $solo = new Skein\models\Generator($m, 32, ['backend' => $backend]);
     $want = [];
@@ -233,12 +233,10 @@ t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent se
         $greedy[$k] = greedy_with_gaps($m, $p, 6, ['backend' => $backend]);   // (the gaps between the two best logits: near-ties, below)
     }
     // (e) one slot, sequences one after another: each starts from a clean slot (the recurrent states zero again at position 0)
-    $m->config(['slots' => 1]);
-    $one = new Skein\models\Generator($m, 32, ['backend' => $backend]);
+    $one = new Skein\models\Generator(mload($dir, $backend, slots: 1), 32, ['backend' => $backend]);
     foreach ([0, 1, 0] as $k) check(iterator_to_array($one->generate($prompts[$k], 6), false) === $want[$k], "slot reused by sequence $k");
-    // 7 fibers over 3 slots, the priority 'fastest' (dynamic batching): the first three start, the others wait for a slot, in the order they came
-    $m->config(['slots' => 3, 'priority' => 'fastest']);
-    $g = new Skein\models\Generator($m, 32, ['backend' => $backend]);
+    // 7 fibers over 3 slots, prefer 'speed' (dynamic batching): the first three start, the others wait for a slot, in the order they came
+    $g = new Skein\models\Generator(mload($dir, $backend, slots: 3, settings: ['prefer' => 'speed']), 32, ['backend' => $backend]);
     $first = new ArrayObject();
     [$res] = run_fibers(array_map(fn($k) => function () use ($g, $prompts, $k, $first) {
         $out = [];
@@ -247,10 +245,10 @@ t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent se
     }, range(0, 6)));
     $first = $first->getArrayCopy();
     // regression (round 46): step() and feed() on a pool's Generator failed with 'Typed property ... $positionT must not be accessed before initialization'
-    try { $g->step(1); check(false, 'step() on a slot pool'); } catch (LogicException $e) { check(str_contains($e->getMessage(), "'slots' => null"), $e->getMessage()); }
+    try { $g->step(1); check(false, 'step() on a slot pool'); } catch (LogicException $e) { check(str_contains($e->getMessage(), 'a model loaded without slots'), $e->getMessage()); }
     // equal to the runs alone, but for a near-tie: a batched product may sum in another order than a single row's (ggml-metal's matrix-vector
     // kernels: every row count above 1 differs from 1 in the last bits; round 46), and greedy decoding may then take the other of two tied tokens
-    // (README-PHP.md: batched results are bit-identical only with priority 'accurate')
+    // (README-PHP.md: batched results are bit-identical only with prefer 'accuracy')
     $alone = function (array $res) use ($want, $greedy) {
         foreach ($res as $k => $got) {
             [$gw, $gaps, $tops] = $greedy[$k];
@@ -263,24 +261,23 @@ t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent se
     check($g->admitted === 7, 'every sequence took a slot');
     $st = $g->stats()['batching'];
     if ($backend === 'ggml') check($st['enabled'] && $st['coalesced_calls'] > $st['coalesced_runs'], 'coalesced: ' . json_encode($st));
-    // the model's settings are the generator's, from its next batch: two slots now (the pools made again: none is held), and the same tokens
-    $m->config(['slots' => 2]);
-    [$res] = run_fibers(array_map(fn($k) => fn() => iterator_to_array($g->generate($prompts[$k], 6), false), range(0, 3)));
-    check($g->slots === 2, 'after config(slots 2): ' . $g->slots . ' slots');
+    check($g->stats()['plans'][0]['policy']['prefer'] === 'speed', 'the model\'s prefer');
+    // a model loaded with two slots: two slots, and the same tokens
+    $g2 = new Skein\models\Generator(mload($dir, $backend, slots: 2, settings: ['prefer' => 'speed']), 32, ['backend' => $backend]);
+    [$res] = run_fibers(array_map(fn($k) => fn() => iterator_to_array($g2->generate($prompts[$k], 6), false), range(0, 3)));
+    check($g2->slots === 2, 'slots 2: ' . $g2->slots . ' slots');
     $alone($res);
-    check($g->stats()['plans'][0]['policy']['priority'] === 'fastest', 'the model\'s priority');
-    try { new Skein\models\Generator($m, 32, ['backend' => $backend, 'slots' => 2]); check(false, 'option slots accepted'); } catch (InvalidArgumentException $e) { check(str_contains($e->getMessage(), 'config'), $e->getMessage()); }
-    $m->config(['slots' => 0]);
-    try { new Skein\models\Generator($m, 32, ['backend' => $backend]); check(false, 'no DoesNotFitException'); } catch (Skein\DoesNotFitException $e) { check(str_contains($e->getMessage(), 'slot'), $e->getMessage()); }
+    try { new Skein\models\Generator($m, 32, ['backend' => $backend, 'slots' => 2]); check(false, 'option slots accepted'); } catch (InvalidArgumentException $e) { check(str_contains($e->getMessage(), 'setting of the model'), $e->getMessage()); }
+    try { new Skein\models\Generator(mload($dir, $backend, slots: 0), 32, ['backend' => $backend]); check(false, 'no DoesNotFitException'); } catch (Skein\DoesNotFitException $e) { check(str_contains($e->getMessage(), 'slot'), $e->getMessage()); }
 });
 
-t('generator: a prompt of 400 tokens at the priority \'accurate\' (exact Float32 products in parts of 8 rows on devices whose batched products are below \'high\') compiles and gives the reference backend\'s tokens, on every ggml device (round 49: the plan\'s graph ran out of room for the parts and ggml aborted the process from 300 tokens on ggml-cuda)', function () {
+t('generator: a prompt of 400 tokens at prefer \'accuracy\' (exact Float32 products in parts of 8 rows on devices whose batched products are below \'high\') compiles and gives the reference backend\'s tokens, on every ggml device (round 49: the plan\'s graph ran out of room for the parts and ggml aborted the process from 300 tokens on ggml-cuda)', function () {
     if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml backend)\n"; return; }
     $prompt = array_map(fn($i) => ($i * 7 + 3) % 100, range(1, 400));
-    $want = iterator_to_array((new Skein\models\Generator(load(__DIR__ . '/data/llama-tiny'), 512, ['backend' => 'reference']))->generate($prompt, 4), false);
+    $want = iterator_to_array((new Skein\models\Generator(load(__DIR__ . '/data/llama-tiny', project: P()), 512, ['backend' => 'reference']))->generate($prompt, 4), false);
     foreach (Skein\backends()['ggml'] as $d) {
         if (str_starts_with($d, 'ggml-rpc')) continue;
-        $got = iterator_to_array((new Skein\models\Generator(load(__DIR__ . '/data/llama-tiny'), 512, ['backend' => 'ggml', 'device' => $d]))->generate($prompt, 4), false);
+        $got = iterator_to_array((new Skein\models\Generator(load(__DIR__ . '/data/llama-tiny', project: P()), 512, ['backend' => 'ggml', 'device' => $d]))->generate($prompt, 4), false);
         check($got === $want, "$d: " . json_encode($got) . ' want ' . json_encode($want));
     }
 });

@@ -236,7 +236,6 @@ DLManagedTensorVersioned *view_of(const DLManagedTensorVersioned *t, void (*rele
 struct sk_context {
 	std::atomic<uint32_t> rc{1};
 	std::mutex mu;
-	std::map<std::string, std::string> options;
 	std::string cache_dir;
 	sk_hint_fn hint = nullptr;
 	void *hint_user_data = nullptr;

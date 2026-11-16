@@ -157,7 +157,7 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
   depends on which eigenvectors are picked within its space (any are right): neither is compared.
 - det: the gradient at a singular matrix is the cofactors; the oracle is the determinant as a sum over permutations, because torch's
   gradient is zero for some singular matrices.
-- attention on the ggml GPUs (ggml's flash attention, the default under the priority 'fastest'): keys and values are stored as
-  Float16, so a key or value above 65504 in magnitude becomes infinite (and one below 6e-8 becomes 0). Priority 'accurate' (no fused
+- attention on the ggml GPUs (ggml's flash attention, the default under prefer 'speed'): keys and values are stored as
+  Float16, so a key or value above 65504 in magnitude becomes infinite (and one below 6e-8 becomes 0). prefer 'accuracy' (no fused
   kernels) or matmul precision 'highest' computes attention from Float32 products instead.
 - Not provided: eig (non-symmetric), matrix functions (expm, sqrtm), complex dtypes (complex values are [re, im] pairs in Skein\fft).

@@ -94,8 +94,8 @@ function ctl_check(string $backend, float $tol, array $options = []): void
         }
         foreach (grad($loss, $ins) as $k => $g) $named["g$k"] = $g;
         $g = new Skein\Graph($named);
-        $a = array_combine(array_keys($named), $g->withBackend($backend, $options)->compute($vals));
-        $b = array_combine(array_keys($named), $g->withBackend('reference')->compute($vals));
+        $a = array_combine(array_keys($named), (new Skein\Project(backend: $backend, options: $options))->compute($g, $vals));
+        $b = array_combine(array_keys($named), (new Skein\Project(backend: 'reference'))->compute($g, $vals));
         $worst = 0.0;
         foreach ($named as $k => $_) foreach (array_map(null, gfd_flat($a[$k]->to(Buffers\CpuDevice::get())), gfd_flat($b[$k])) as [$p, $q]) $worst = \max($worst, abs($p - $q) / (1 + abs($q)));
         printf("%s: %s\n", $name, $worst <= $tol ? 'as the reference backend' : "off by $worst");

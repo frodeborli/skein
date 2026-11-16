@@ -33,7 +33,7 @@ function gain(string $nonlinearity, ?float $param = null): float
 
 function compute(\Skein\Expression $e): Tensor
 {
-    return (new \Skein\Graph([$e]))->withBackend('reference')->compute([])[0];
+    return \Skein\internal\reference()->compute(new \Skein\Graph([$e]))[0];
 }
 
 function uniform(array $shape, ?Rng $rng = null, float $a = 0.0, float $b = 1.0, DType $dtype = DType::Float32): Tensor

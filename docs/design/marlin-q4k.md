@@ -1,9 +1,9 @@
 # A Marlin-style Q4_K product for ggml-cuda (design round 31, built round 32)
 
-Status: **built** (round 32), **the default for GGUF models at priority 'fastest'** (round 34, Frode's decision: under 'fastest' inaccuracy is
+Status: **built** (round 32), **the default for GGUF models under prefer 'speed'** (round 34, Frode's decision: under 'speed' inaccuracy is
 fine): `plugins/ggml/marlin_q4k.cuh` (kernel), `plugins/ggml/marlin.cu` (the plugin's launcher on ggml-cuda's stream), the prototype and its
 timing `tools/kbench/marlin_q4k.cu`. The plugin runs it for a Q4_K product under numerics 'exact' at matmul precision 'medium', and under
-numerics 'mixed' (what 'auto' resolves to under 'fastest' on ggml-cuda) for the Q4_K products of 3 to 32 rows. Under 'llama.cpp' nothing
+numerics 'mixed' (what 'auto' resolves to under prefer 'speed' on ggml-cuda) for the Q4_K products of 3 to 32 rows. Under 'llama.cpp' nothing
 changed. See "Round 34" at the end. Nothing goes upstream without Frode's OK.
 
 ## Why: the headroom on the 27B (RTX 3090, Qwen3.8-27B Q4_K_M)
@@ -44,11 +44,11 @@ at B=4–6, where neither kernel is good today). That is enough headroom to buil
 - **Activations.** X (B <= 32 columns) is staged to fp16 in shared memory with cp.async, double-buffered along K. B tiles are
   `tile<8,8,half2>`; B up to 8 is one n-tile, and B=16 or 32 is 2 or 4.
 - **Work split.** A block of 8 warps covers 256 output rows (2 m16 tiles per warp) and splits K, so even down (N=5120) fills 82 SMs.
-  Partial sums are added with atomicAdd on fp32, or with a second tiny reduce when the result must be deterministic (priority
-  'accurate' already avoids this path).
+  Partial sums are added with atomicAdd on fp32, or with a second tiny reduce when the result must be deterministic (prefer
+  'accuracy' already avoids this path).
 - **Numerics.** fp16 products with fp32 accumulation: the activation is not quantised to Q8_1. That is 'exact' numerics with matmul precision
   'medium'. It is neither llama.cpp's Q8_1 integer products nor bitwise llama.cpp: a different, documented contract. The plugin offers it as
-  the kernel for a Q4_K product when the activation is Float32 or Float16 and the numerics resolve to 'exact' at priority 'fastest'. Kernel
+  the kernel for a Q4_K product when the activation is Float32 or Float16 and the numerics resolve to 'exact' under prefer 'speed'. Kernel
   choice stays a backend decision (autoTune measures it as one more kernel).
 
 ## Prototype and gate
@@ -166,12 +166,12 @@ should exist; (2) if so, the kernel chosen per B (autoTune, as mmq_from): MMVQ a
 
 ## Round 34: kernels mixed per product and batch size (numerics 'mixed')
 
-Frode's decision: under the priority 'fastest' inaccuracy is fine, and kernels may mix numerics contracts per layer and per batch size.
+Frode's decision: under prefer 'speed' inaccuracy is fine, and kernels may mix numerics contracts per layer and per batch size.
 
 ### What it is
 
-- A third resolution of the numerics of a GGUF model: `mixed` (SK_NUMERICS_MIXED). `auto` resolves to it under 'fastest' on a device with integer
-  products of Q8_1 activations (ggml-cuda, ggml-cpu); it can also be set (`config(['numerics' => 'mixed'])`). The graph keeps its Q8_1
+- A third resolution of the numerics of a GGUF model: `mixed` (SK_NUMERICS_MIXED). `auto` resolves to it under prefer 'speed' on a device with integer
+  products of Q8_1 activations (ggml-cuda, ggml-cpu); it can also be set (`new Project(numerics: 'mixed')`, `add($g, numerics: 'mixed')`). The graph keeps its Q8_1
   activation quantisations, and the backend may run any such product with whatever kernel is fastest for its weight type, shape and row count.
   `llama.cpp` stays llama.cpp's products bit for bit; `exact` keeps its meaning.
 - The ggml plugin under `mixed`, on ggml-cuda: a Q4_K product of `q4k_mma_rows` rows (plan option `<from>:<to>`, default 3:32) is this kernel,
@@ -216,9 +216,9 @@ come together), and a part of views alone is not given to ggml. Llama-3.2-1B Q4_
 
 ### Deterministic
 
-The policy key `deterministic` (true under 'accurate', or set) now keeps this kernel and adds its K slices' sums in a fixed order: each slice's
+The policy key `deterministic` (true under prefer 'accuracy', or set) now keeps this kernel and adds its K slices' sums in a fixed order: each slice's
 sums stored ([slices][B][N] Float32) and summed in slice order by a second kernel (`q4k_mma_reduce`) instead of atomicAdd. Before, the kernel
-was not offered then (the dense weight instead, 405-490 µs). The default at 'fastest' stays atomicAdd. Cost on the 27B's shapes
+was not offered then (the dense weight instead, 405-490 µs). The default under 'speed' stays atomicAdd. Cost on the 27B's shapes
 (`runs/r34/detcost*.out`; identical bits over 5 runs deterministic, 2-5 distinct results with atomicAdd):
 
 | B | 1 | 4 | 8 | 16 | 32 |

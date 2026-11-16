@@ -10,9 +10,9 @@ use Skein\{Graph, Input};
 slots_check([]);
 $pool = new Input('p', DType::Float32, [4, 3]);
 $s = new Input('s', DType::Int64, ['batch']); $r = new Input('r', DType::Float32, ['batch', 3]);
-echo json_encode((new Graph(['y' => Skein\set_rows($pool, $s, $r)]))->stats()['batching']['enabled']), "\n";
-echo json_encode((new Graph(['y' => Skein\sum(Skein\set_rows($pool, $s, $r))]))->stats()['batching']['reason']), "\n";
-echo json_encode((new Graph(['y' => Skein\take($pool, $s, 0) * 2 + $r]))->stats()['batching']['enabled']), "\n";
+echo json_encode(Skein\Project::default()->stats(new Graph(['y' => Skein\set_rows($pool, $s, $r)]))['batching']['enabled']), "\n";
+echo json_encode(Skein\Project::default()->stats(new Graph(['y' => Skein\sum(Skein\set_rows($pool, $s, $r))]))['batching']['reason']), "\n";
+echo json_encode(Skein\Project::default()->stats(new Graph(['y' => Skein\take($pool, $s, 0) * 2 + $r]))['batching']['enabled']), "\n";
 ?>
 --EXPECTF--
 set_rows Float32 reference: rows 3, 1 replaced

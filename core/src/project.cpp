@@ -261,6 +261,16 @@ struct sk_project {
 	std::map<std::string, ModelRef> models;    /* the models loaded by path (sk_project_add_model): what save() refers to */
 	std::string folder;                        /* the folder it was opened from or saved to ("": none) */
 	std::vector<std::string> notes;            /* what opening it found, in words (other devices or drivers) */
+	/* round 60: the settings of the graphs it runs (sk_project_set_setting), with where each came from; the policy keys among them as "key=value"
+	 * (graph_options() puts them before a graph's own) */
+	struct Setting { std::string value, source; };
+	std::map<std::string, Setting> settings;
+	std::string devices_source;                /* where its devices came from ("": set one by one) */
+	std::vector<std::string> policy;
+	std::mutex set_mu;                         /* (settings, devices_source, policy: read while runs plan) */
+	struct Recipe { std::string name; int rank = SK_RANK_NORMAL; std::map<std::string, std::string> kv, src; };
+	std::map<const sk_graph *, Recipe> recipes;   /* sk_project_add(): by recipe (not held: a recipe that goes takes its entry with it) */
+	~sk_project();
 	std::map<std::pair<std::string, int>, Arr> arr;   /* the arrangement in force */
 	std::vector<std::pair<std::string, int>> arr_order;
 	std::string arr_key;                       /* what it was made from (members, budgets): made again when that changes or the order does */
@@ -283,6 +293,7 @@ struct sk_project {
 
 namespace {
 
+/* the default project: every device found, default settings; nothing changes it (round 60) */
 sk_project *default_project()
 {
 	static sk_project *p = [] { sk_project *x = new sk_project; x->is_default = true; return x; }();
@@ -1192,7 +1203,8 @@ static void arrange(sk_project *p)
 		std::string why, slow, decision;
 		bool unused = false;   /* (a fast device its placement would not use) */
 		for (auto &t : m->ts) if (t.host) slow = t.name.find(':') != std::string::npos ? t.name.substr(t.name.find(':') + 1) : t.name;
-		uint64_t need = m->size;
+		uint64_t need = std::max<uint64_t>(m->size, 1);   /* (a model of no weights measured or estimated yet still runs somewhere: round 60, a weightless graph got
+		                                                    * caps of 1 byte, the "nothing left to place" of the devices after the one that took it all) */
 		auto caps_json = [&](const std::map<std::string, uint64_t> &c) { std::string s; for (auto &x : c) if (x.second) s += (s.empty() ? "{\"" : ",\"") + esc(x.first) + "\":" + std::to_string(x.second); return s.empty() ? s : s + "}"; };
 		for (auto &t : m->ts) if (t.host) { uint64_t c = p->cap(t.phys); if (c != UINT64_MAX) a.caps[t.phys] = c; }
 		for (auto &t : m->ts) {
@@ -1358,7 +1370,9 @@ std::string project_caps(const sk_graph *g)
 		if (prog && (!it->second.prog || est >= it->second.est)) { it->second.prog = prog; it->second.scalars = scalars; it->second.opts = g->options; }
 		arrange(p);
 		auto a = p->arr.find({ it->second.name, it->second.rank });
-		if (a != p->arr.end()) {
+		if (a != p->arr.end() && p->arr.size() > 1) {   /* (one model alone: nothing to arrange; its placement has the devices and the budgets, as in
+		                                                 * the default project. Round 60: every graph of a project of its own was capped by the
+		                                                 * arrangement, and a model that fits the first device was kept off the others) */
 			std::string s;
 			for (auto &c : a->second.caps) if (c.second) s += (s.empty() ? "{\"" : ",\"") + esc(c.first) + "\":" + std::to_string(c.second);
 			if (!s.empty()) return s + "}";
@@ -1402,6 +1416,8 @@ sk_status project_compile_failed(sk_graph *g, sk_status st)
 
 } // namespace sk
 
+static sk_status refuse_default(const char *what);
+
 SK_API sk_status sk_project_create(sk_project **out)
 {
 	if (!out) return fail(SK_E_INVALID_ARGUMENT, "sk_project_create(): NULL argument");
@@ -1428,6 +1444,7 @@ SK_API void sk_project_release(sk_project *p)
 SK_API sk_status sk_project_set_device(sk_project *p, const char *target, uint64_t budget, double fraction, uint64_t reserve, int role)
 {
 	if (!p || !target) return fail(SK_E_INVALID_ARGUMENT, "sk_project_set_device(): NULL argument");
+	if (p->is_default) return refuse_default("sk_project_set_device()");
 	if (fraction < 0 || fraction > 1 || std::isnan(fraction)) return fail(SK_E_VALUE, "A budget fraction is between 0 and 1 (it is %g for '%s')", fraction, target);
 	if (role != SK_ROLE_COMPUTE && role != SK_ROLE_OVERFLOW) return fail(SK_E_VALUE, "Unknown device role %d", role);
 	std::string t = target, dev, phys, full;
@@ -1455,9 +1472,319 @@ SK_API sk_status sk_project_set_device(sk_project *p, const char *target, uint64
 	return SK_OK;
 }
 
-SK_API sk_status sk_project_attach(sk_project *p, const sk_graph *g, const char *name, int rank, sk_graph **out)
+/* ---- round 60: a project's settings, its devices in one string, its recipes ----
+ *
+ * Where a setting comes from, in order (docs/design/project.md, "Settings"): an operation's own (a MatMul's precision) > the recipe's in the
+ * project (sk_project_add) > the project's (sk_project_set_setting) > what `prefer` implies. The default project has every device found and
+ * default settings; nothing changes it. */
+
+namespace {
+
+const char *const SETTING_KEYS[] = { "prefer", "matmul_precision", "deterministic", "fused_kernels", "require_kernels", "numerics", "batching", "max_batch",
+	"max_batch_tokens", "backend", "placement" };
+
+bool is_policy_setting(const std::string &k)
 {
-	if (!p || !g || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_project_attach(): NULL argument");
+	return k == "prefer" || k == "matmul_precision" || k == "deterministic" || k == "fused_kernels" || k == "require_kernels" || k == "numerics" || k == "batching" || k == "max_batch" || k == "max_batch_tokens";
+}
+
+std::string trim(const std::string &s)
+{
+	size_t a = s.find_first_not_of(" \t\n\r"), b = s.find_last_not_of(" \t\n\r");
+	return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+}
+
+bool parse_flag(const std::string &v, bool &out)
+{
+	if (v == "true" || v == "1" || v == "yes" || v == "on") { out = true; return true; }
+	if (v == "false" || v == "0" || v == "no" || v == "off") { out = false; return true; }
+	return false;
+}
+
+/* "20G", "512M", "1.5T", "123456" (bytes) */
+bool parse_size(const std::string &v, uint64_t &out)
+{
+	const char *s = v.c_str();
+	char *end = nullptr;
+	double x = strtod(s, &end), m = 1;
+	if (end == s || !(x >= 0)) return false;
+	switch (*end) {
+	case 0: break;
+	case 'k': case 'K': m = 1024.0; end++; break;
+	case 'm': case 'M': m = 1048576.0; end++; break;
+	case 'g': case 'G': m = 1073741824.0; end++; break;
+	case 't': case 'T': m = 1099511627776.0; end++; break;
+	default: return false;
+	}
+	if (*end == 'B' || *end == 'b') end++;
+	if (*end || !(x * m < 9.2e18)) return false;
+	out = (uint64_t)(x * m);
+	return true;
+}
+
+std::string size_words(uint64_t b)
+{
+	char t[40];
+	if (b && b % 1073741824ull == 0) snprintf(t, sizeof t, "%" PRIu64 "G", (uint64_t)(b / 1073741824ull));
+	else if (b && b % 1048576ull == 0) snprintf(t, sizeof t, "%" PRIu64 "M", (uint64_t)(b / 1048576ull));
+	else snprintf(t, sizeof t, "%" PRIu64, b);
+	return t;
+}
+
+/* a setting's value checked and in its usual form (*canon); false: *why says what is wrong with it */
+bool check_setting(const std::string &k, const std::string &v, std::string &canon, std::string &why)
+{
+	bool f;
+	canon = v;
+	auto one_of = [&](std::initializer_list<const char *> ok, const char *what) {
+		for (const char *o : ok) if (v == o) return true;
+		why = std::string(what) + " is ";
+		size_t i = 0;
+		for (const char *o : ok) { why += (i ? (i + 1 == ok.size() ? " or '" : ", '") : "'") + std::string(o) + "'"; i++; }
+		why += ", not '" + v + "'";
+		return false;
+	};
+	if (k == "prefer") return one_of({ "speed", "balance", "accuracy" }, "prefer");
+	if (k == "matmul_precision") return one_of({ "medium", "high", "highest" }, "the matmul precision");
+	if (k == "numerics") return one_of({ "exact", "llama.cpp", "mixed", "auto" }, "numerics");
+	if (k == "batching") return one_of({ "dynamic", "off" }, "batching");
+	if (k == "placement") return one_of({ "auto", "pipeline", "single", "replicate" }, "the placement");
+	if (k == "deterministic" || k == "fused_kernels" || k == "require_kernels") {
+		if (!parse_flag(v, f)) { why = k + " is true or false (1, 0, yes, no, on, off), not '" + v + "'"; return false; }
+		canon = f ? "true" : "false";
+		return true;
+	}
+	if (k == "max_batch" || k == "max_batch_tokens") {
+		char *end = nullptr;
+		long long n = strtoll(v.c_str(), &end, 10);
+		if (v.empty() || *end || n < 0) { why = k + " is a whole number of " + (k == "max_batch" ? "rows" : "tokens") + ", 0 or more (0: " + (k == "max_batch" ? "the default" : "no cap") + "), not '" + v + "'"; return false; }
+		canon = std::to_string(n);
+		return true;
+	}
+	if (k == "backend") {
+		if (v == "auto" || backend_find(v.c_str())) return true;
+		why = "no backend '" + v + "' (";
+		for (size_t i = 0; i < backend_count(); i++) { if (backend_at(i) == &placer_rec) continue; why += backend_at(i)->name + ", "; }
+		why += "auto)";
+		return false;
+	}
+	why = "no setting '" + k + "' (prefer, matmul_precision, deterministic, fused_kernels, require_kernels, numerics, batching, max_batch, max_batch_tokens, backend, placement, option.<a backend option>)";
+	return false;
+}
+
+bool is_setting(const std::string &k) { for (const char *x : SETTING_KEYS) if (k == x) return true; return !k.compare(0, 7, "option.") && k.size() > 7; }
+
+struct DevEntry { std::string text, target; uint64_t budget = 0, reserve = 0; double fraction = 0; int role = SK_ROLE_COMPUTE; };
+
+/* the devices string: entries separated by commas, each target[=budget][:role] (docs/design/project.md, "The devices string") */
+bool parse_devices(const std::string &s, std::vector<DevEntry> &out, std::string &why)
+{
+	size_t a = 0;
+	if (trim(s).empty()) return true;   /* (none named: every device found) */
+	for (;;) {
+		size_t c = s.find(',', a);
+		DevEntry e;
+		e.text = trim(s.substr(a, c == std::string::npos ? std::string::npos : c - a));
+		std::string t = e.text;
+		if (t.empty()) { why = "an empty entry (entries are separated by single commas)"; return false; }
+		for (const char *r : { ":overflow", ":compute" }) {
+			size_t n = strlen(r);
+			if (t.size() > n && !t.compare(t.size() - n, n, r)) { e.role = !strcmp(r, ":overflow") ? SK_ROLE_OVERFLOW : SK_ROLE_COMPUTE; t = trim(t.substr(0, t.size() - n)); break; }
+		}
+		size_t eq = t.find('=');
+		e.target = trim(t.substr(0, eq));
+		if (e.target.empty()) { why = "'" + e.text + "' names no device"; return false; }
+		if (eq != std::string::npos) {
+			std::string amt = trim(t.substr(eq + 1));
+			bool ok;
+			if (!amt.empty() && amt.back() == '%') {
+				char *end = nullptr;
+				double pc = strtod(amt.c_str(), &end);
+				ok = end == amt.c_str() + amt.size() - 1 && pc > 0 && pc <= 100;
+				e.fraction = pc / 100;
+			} else if (!amt.empty() && amt[0] == '-') ok = parse_size(amt.substr(1), e.reserve) && e.reserve > 0;
+			else ok = parse_size(amt, e.budget) && e.budget > 0;
+			if (!ok) { why = "'" + e.text + "': '" + amt + "' is not a budget (a size such as 20G, a share such as 90%, or -2G: all but 2G)"; return false; }
+		}
+		out.push_back(e);
+		if (c == std::string::npos) break;
+		a = c + 1;
+	}
+	return true;
+}
+
+/* "rpc://host:port": the device of that ggml-rpc server, by its physical id (the ggml plugin's) */
+std::string rpc_device(const std::string &target)
+{
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *be = backend_at(i);
+		const sk_backend_device *ds = nullptr;
+		size_t n = 0;
+		if (be == &placer_rec || !be->b.devices || be->b.devices(be->b.state, &ds, &n) != SK_OK) { clear_error(); continue; }
+		for (size_t k = 0; k < n; k++)
+			if (ds[k].physical_id && !strncmp(ds[k].physical_id, target.c_str(), target.size()) && (!ds[k].physical_id[target.size()] || ds[k].physical_id[target.size()] == '#'))
+				return be->name + ":" + ds[k].name;
+	}
+	return "";
+}
+
+} // namespace
+
+static sk_status set_setting(sk_project *p, const std::string &k, const std::string &v, const std::string &source)
+{
+	std::string canon = v, why;
+	if (!is_setting(k)) { check_setting(k, v, canon, why); return fail(SK_E_VALUE, "%s: %s", source.c_str(), why.c_str()); }
+	if (!v.empty() && k.compare(0, 7, "option.") && !check_setting(k, v, canon, why)) return fail(SK_E_VALUE, "%s: %s", source.c_str(), why.c_str());
+	std::lock_guard<std::mutex> l(p->set_mu);
+	if (canon.empty()) p->settings.erase(k); else p->settings[k] = { canon, source };
+	p->policy.clear();
+	for (auto &e : p->settings) if (is_policy_setting(e.first)) p->policy.push_back(e.first + "=" + e.second.value);
+	return SK_OK;
+}
+
+static sk_status set_devices(sk_project *p, const std::string &spec, const std::string &source)
+{
+	std::vector<DevEntry> es;
+	std::string why;
+	if (!parse_devices(spec, es, why)) return fail(SK_E_VALUE, "%s: %s", source.c_str(), why.c_str());
+	std::vector<sk_project::Dev> was;
+	{ std::lock_guard<std::mutex> l(p->mu); was.swap(p->devs); }
+	for (DevEntry &e : es) {
+		std::string t = e.target;
+		if (!t.compare(0, 6, "rpc://")) {
+			t = rpc_device(e.target);
+			if (t.empty()) { std::lock_guard<std::mutex> l(p->mu); p->devs.swap(was); return fail(SK_E_VALUE, "%s: '%s': no ggml-rpc server's device at %s (is the server running, and was ggml built with GGML_RPC?)", source.c_str(), e.text.c_str(), e.target.c_str() + 6); }
+		}
+		if (sk_project_set_device(p, t.c_str(), e.budget, e.fraction, e.reserve, e.role) != SK_OK) {
+			std::string m = last_error()->message;
+			std::lock_guard<std::mutex> l(p->mu);
+			p->devs.swap(was);
+			return fail(SK_E_VALUE, "%s: '%s': %s", source.c_str(), e.text.c_str(), m.c_str());
+		}
+	}
+	std::lock_guard<std::mutex> l(p->set_mu);
+	p->devices_source = source;
+	return SK_OK;
+}
+
+static sk_status open_into(sk_project *p, const std::string &dir, const std::string &source);
+
+/* the policy settings of the project a graph runs in, as "key=value" (graph_options() puts them first: the graph's own win) */
+std::vector<std::string> sk::project_policy(const sk_graph *g)
+{
+	sk_project *p = project_of(g);
+	std::lock_guard<std::mutex> l(p->set_mu);
+	return p->policy;
+}
+
+static sk_status refuse_default(const char *what)
+{
+	return fail(SK_E_STATE, "%s: the default project does not change (every device found, default settings); make a project of your own for other devices or settings", what);
+}
+
+SK_API sk_status sk_project_set_setting(sk_project *p, const char *key, const char *value, const char *source)
+{
+	if (!p || !key) return fail(SK_E_INVALID_ARGUMENT, "sk_project_set_setting(): NULL argument");
+	if (p->is_default) return refuse_default("sk_project_set_setting()");
+	return set_setting(p, key, value ? value : "", source && *source ? source : key);
+}
+
+SK_API sk_status sk_project_set_devices(sk_project *p, const char *devices, const char *source)
+{
+	if (!p || !devices) return fail(SK_E_INVALID_ARGUMENT, "sk_project_set_devices(): NULL argument");
+	if (p->is_default) return refuse_default("sk_project_set_devices()");
+	return set_devices(p, devices, source && *source ? source : "devices");
+}
+
+/* the devices as the devices string */
+static std::string devices_string(const sk_project *p)
+{
+	std::string s;
+	for (const sk_project::Dev &d : p->devs) {
+		if (!s.empty()) s += ", ";
+		s += d.target;
+		if (d.budget) s += "=" + size_words(d.budget);
+		else if (d.fraction > 0) { char t[32]; snprintf(t, sizeof t, "=%g%%", d.fraction * 100); s += t; }
+		else if (d.reserve) s += "=-" + size_words(d.reserve);
+		if (d.role == SK_ROLE_OVERFLOW) s += ":overflow";
+	}
+	return s;
+}
+
+SK_API sk_status sk_project_settings(sk_project *p, const sk_graph *recipe, char **json_out)
+{
+	if (!json_out) return fail(SK_E_INVALID_ARGUMENT, "sk_project_settings(): NULL argument");
+	if (!p) p = default_project();
+	std::map<std::string, sk_project::Setting> rs;   /* the recipe's: its own, then what the rest resolve to for it */
+	if (recipe) {
+		sk_graph *rt = nullptr;
+		sk_status st = sk_project_graph(p, recipe, &rt);
+		if (st != SK_OK) return st;
+		char *cj = nullptr;
+		st = sk_graph_config_json(rt, &cj);
+		sk_graph_release(rt);
+		if (st != SK_OK) return st;
+		{
+			std::lock_guard<std::mutex> l(p->mu);
+			auto it = p->recipes.find(recipe);
+			if (it != p->recipes.end()) for (auto &e : it->second.kv) rs[e.first] = { e.second, it->second.src[e.first] };
+		}
+		std::lock_guard<std::mutex> l(p->set_mu);
+		if (skj *doc = skj_parse(cj)) {
+			for (const skj *e = doc->child; e; e = e->next) {
+				if (!e->key || !is_policy_setting(e->key) || rs.count(e->key) || p->settings.count(e->key) || e->kind == SKJ_NULL) continue;
+				std::string v = e->kind == SKJ_STR ? e->str : e->kind == SKJ_NUM ? std::to_string((long long)e->num) : skj_true(e) ? "true" : "false";
+				rs[e->key] = { v, "what prefer implies" };
+			}
+			skj_free(doc);
+		}
+		sk_free_string(cj);
+	}
+	std::string devs, targets;
+	{
+		std::lock_guard<std::mutex> l(p->mu);
+		devs = devices_string(p);
+		for (const sk_project::Dev &d : p->devs) if (d.role == SK_ROLE_COMPUTE && d.target != "cpu") targets += std::string(targets.empty() ? "\"" : ", \"") + esc(d.target) + "\"";
+	}
+	std::lock_guard<std::mutex> l(p->set_mu);
+	std::string s = "{\"devices\": {\"value\": \"" + esc(devs) + "\", \"source\": \"" + esc(devs.empty() ? std::string("every device found") : p->devices_source.empty() ? std::string("set by the program") : p->devices_source)
+		+ "\", \"targets\": [" + targets + "]}";
+	std::map<std::string, sk_project::Setting> all = p->settings;
+	for (auto &e : rs) all[e.first] = e.second;
+	auto typed = [](const std::string &k, const std::string &v) -> std::string {   /* (values as JSON of their type: booleans, counts, a backend option's JSON) */
+		if (v == "true" || v == "false") return v;
+		if (!v.empty() && v.find_first_not_of("0123456789") == std::string::npos && v.size() < 19) return v;
+		if (!k.compare(0, 7, "option.")) { if (skj *j = skj_parse(v.c_str())) { skj_free(j); return v; } }
+		return "\"" + esc(v) + "\"";
+	};
+	for (auto &e : all) s += ", \"" + esc(e.first) + "\": {\"value\": " + typed(e.first, e.second.value) + ", \"source\": \"" + esc(e.second.source) + "\"}";
+	*json_out = strdup((s + "}").c_str());
+	return *json_out ? SK_OK : fail(SK_E_OUT_OF_MEMORY, "sk_project_settings(): out of memory");
+}
+
+/* the settings in words, with where each came from (sk_project_explain's first lines) */
+static std::string settings_words(sk_project *p)
+{
+	std::string devs;
+	{ std::lock_guard<std::mutex> l(p->mu); devs = devices_string(p); }
+	std::lock_guard<std::mutex> l(p->set_mu);
+	std::string s = "Settings:\n  devices: ";
+	s += devs.empty() ? std::string("every device found (autodetected)") : devs + " (from " + (p->devices_source.empty() ? std::string("the program") : p->devices_source) + ")";
+	s += "\n";
+	for (const char *k : SETTING_KEYS) {
+		auto it = p->settings.find(k);
+		if (it == p->settings.end()) continue;
+		s += std::string("  ") + k + ": " + it->second.value + " (from " + it->second.source + ")\n";
+	}
+	if (!p->settings.count("prefer")) s += "  prefer: not set (the default: speed)\n";
+	s += "  the rest: what prefer implies\n";
+	return s;
+}
+
+/* g attached to p under a name and rank: a copy (sk_project_graph) */
+static sk_status project_attach(sk_project *p, const sk_graph *g, const char *name, int rank, sk_graph **out)
+{
+	if (!p || !g || !out) return fail(SK_E_INVALID_ARGUMENT, "project_attach(): NULL argument");
 	if (rank < SK_RANK_BACKGROUND || rank > SK_RANK_INTERACTIVE) return fail(SK_E_VALUE, "Unknown rank %d (background, normal or interactive)", rank);
 	sk_graph *n = nullptr;
 	sk_status st = sk_graph_with_metadata(g, nullptr, 0, &n);   /* (a copy) */
@@ -1468,6 +1795,201 @@ SK_API sk_status sk_project_attach(sk_project *p, const sk_graph *g, const char 
 	if (name) n->proj_name = name;
 	n->proj_rank = rank;
 	*out = n;
+	return SK_OK;
+}
+
+/* ---- round 60: recipes in a project (sk_project_add, sk_project_graph) ---- */
+
+sk_project::~sk_project()
+{
+	for (auto &r : recipes) {   /* (the recipes forget this project) */
+		sk_graph *g = const_cast<sk_graph *>(r.first);
+		std::lock_guard<std::mutex> l(g->rt_mu);
+		g->added_in.erase(std::remove(g->added_in.begin(), g->added_in.end(), this), g->added_in.end());
+	}
+}
+
+/* a recipe that goes: its entries in the projects it was added to go with it (sk_graph_release) */
+void sk::project_forget_recipe(sk_graph *g)
+{
+	std::vector<sk_project *> in;
+	{ std::lock_guard<std::mutex> l(g->rt_mu); in.swap(g->added_in); }
+	for (sk_project *p : in) { std::lock_guard<std::mutex> l(p->mu); p->recipes.erase(g); }
+	std::map<std::pair<const sk_project *, uint64_t>, sk_graph *> rts;
+	{ std::lock_guard<std::mutex> l(g->rt_mu); rts.swap(g->runtimes); }
+	for (auto &r : rts) sk_graph_release(r.second);   /* (outside the lock: a project they hold may go, and its destructor takes it) */
+}
+
+static bool add_key_ok(const std::string &k, const std::string &v, std::string &canon, std::string &why)
+{
+	canon = v;
+	if (v.empty()) return true;
+	if (k == "devices" || k == "runs_per_round" || (!k.compare(0, 7, "option.") && k.size() > 7)) {
+		if (k == "runs_per_round") { char *end = nullptr; double r = strtod(v.c_str(), &end); if (*end || !(r >= 0)) { why = "runs_per_round is a number, 0 or more, not '" + v + "'"; return false; } }
+		return true;
+	}
+	if (!k.compare(0, 6, "stage.")) {
+		size_t dot = k.rfind('.');
+		std::string sk = dot > 6 ? k.substr(dot + 1) : "";
+		if (sk != "max_batch" && sk != "max_batch_tokens" && sk != "numerics") { why = "'" + k + "' is not stage.<index or device>.<max_batch | max_batch_tokens | numerics>"; return false; }
+		return check_setting(sk, v, canon, why);
+	}
+	for (const char *x : SETTING_KEYS) if (k == x) return check_setting(k, v, canon, why);
+	why = "no setting '" + k + "' for a recipe (prefer, matmul_precision, deterministic, fused_kernels, require_kernels, numerics, batching, max_batch, max_batch_tokens, backend, placement, devices, option.<a backend option>, stage.<stage>.<key>, runs_per_round)";
+	return false;
+}
+
+SK_API sk_status sk_project_add(sk_project *p, sk_graph *recipe, const char *name, int rank, const char *const *kv, size_t n, const char *source)
+{
+	if (!recipe || (n && !kv)) return fail(SK_E_INVALID_ARGUMENT, "sk_project_add(): NULL argument");
+	if (!p) p = default_project();
+	if (rank >= 0 && (rank < SK_RANK_BACKGROUND || rank > SK_RANK_INTERACTIVE)) return fail(SK_E_VALUE, "Unknown rank %d (background, normal or interactive)", rank);
+	std::string src = source && *source ? source : "sk_project_add()";
+	std::vector<std::pair<std::string, std::string>> items;
+	for (size_t i = 0; i < n; i++) {
+		const char *eq = kv[i] ? strchr(kv[i], '=') : nullptr;
+		if (!eq) return fail(SK_E_INVALID_ARGUMENT, "sk_project_add(): '%s' is not key=value", kv[i] ? kv[i] : "(null)");
+		std::string k(kv[i], eq - kv[i]), canon, why;
+		if (!add_key_ok(k, eq + 1, canon, why)) return fail(SK_E_VALUE, "%s: %s", src.c_str(), why.c_str());
+		items.push_back({ k, canon });
+	}
+	std::string rname;
+	double runs = -1;
+	{
+		std::lock_guard<std::mutex> l(p->mu);
+		bool fresh = !p->recipes.count(recipe);
+		sk_project::Recipe &r = p->recipes[recipe];
+		if (name) r.name = name;
+		if (rank >= 0) r.rank = rank;
+		for (auto &it : items) {
+			if (it.first == "runs_per_round") { runs = it.second.empty() ? 0 : strtod(it.second.c_str(), nullptr); continue; }
+			if (it.second.empty()) { r.kv.erase(it.first); r.src.erase(it.first); } else { r.kv[it.first] = it.second; r.src[it.first] = src; }
+		}
+		rname = r.name;
+		if (fresh) { std::lock_guard<std::mutex> g(recipe->rt_mu); recipe->added_in.push_back(p); }
+	}
+	if (runs >= 0) {
+		if (rname.empty()) return fail(SK_E_VALUE, "%s: runs per round are a named model's: give the recipe a name", src.c_str());
+		return sk_project_set_runs_per_round(p, rname.c_str(), runs);
+	}
+	return SK_OK;
+}
+
+SK_API sk_status sk_project_graph(sk_project *p, const sk_graph *recipe_c, sk_graph **out)
+{
+	if (!recipe_c || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_project_graph(): NULL argument");
+	sk_graph *recipe = const_cast<sk_graph *>(recipe_c);
+	if (!p) p = default_project();
+	sk_project::Recipe ent;
+	bool has;
+	std::vector<std::string> targets;
+	{
+		std::lock_guard<std::mutex> l(p->mu);
+		auto it = p->recipes.find(recipe);
+		if ((has = it != p->recipes.end())) ent = it->second;
+		for (const sk_project::Dev &d : p->devs) if (d.role == SK_ROLE_COMPUTE && d.target != "cpu") targets.push_back(d.target);
+	}
+	std::map<std::string, sk_project::Setting> set;
+	{ std::lock_guard<std::mutex> l(p->set_mu); set = p->settings; }
+	auto get = [&](const std::string &k) -> const std::string * {
+		auto a = ent.kv.find(k);
+		if (a != ent.kv.end()) return &a->second;
+		auto b = set.find(k);
+		return b != set.end() ? &b->second.value : nullptr;
+	};
+	const std::string *backend = get("backend"), *placement = get("placement");
+	std::vector<std::string> devs, opts;
+	bool own_where = ent.kv.count("backend") || ent.kv.count("placement") || ent.kv.count("option.device") || ent.kv.count("option.devices");
+	if (!own_where) devs = targets;   /* (the project's devices, unless the recipe says where it runs: round 60, a budget set on a device made a
+	                                   * model whose Generator pins it there another graph, and what it had moved off was not brought back) */
+	if (ent.kv.count("devices")) {
+		devs.clear();
+		std::string d = ent.kv["devices"];
+		for (size_t a = 0;;) { size_t c = d.find(',', a); std::string t = trim(d.substr(a, c == std::string::npos ? std::string::npos : c - a)); if (!t.empty()) devs.push_back(t); if (c == std::string::npos) break; a = c + 1; }
+	}
+	std::map<std::string, std::string> om;
+	for (auto &e : set) if (!e.first.compare(0, 7, "option.")) om[e.first.substr(7)] = e.second.value;
+	for (auto &e : ent.kv) if (!e.first.compare(0, 7, "option.")) om[e.first.substr(7)] = e.second;
+	for (auto &e : om) opts.push_back(e.first + "=" + e.second);
+	bool spec = backend || placement || !devs.empty() || !opts.empty();
+	if (p->is_default && !has && !spec) { sk_graph_retain(recipe); *out = recipe; return SK_OK; }   /* (the default project, nothing said: the recipe's own graph) */
+	uint64_t gen;   /* (what its graph is made of: a change to another recipe or to a budget leaves this one's graph, its queue and its counters) */
+	{
+		std::string sig = ent.name + '\0' + std::to_string(ent.rank) + '\0';
+		for (auto &e : ent.kv) sig += e.first + '=' + e.second + '\0';
+		sig += '\1';
+		for (auto &e : set) sig += e.first + '=' + e.second.value + '\0';
+		sig += '\1';
+		for (auto &t : devs) sig += t + '\0';
+		gen = std::hash<std::string>{}(sig);
+	}
+	{
+		std::lock_guard<std::mutex> l(recipe->rt_mu);
+		auto it = recipe->runtimes.find({ p, gen });
+		if (it != recipe->runtimes.end()) { sk_graph_retain(it->second); *out = it->second; return SK_OK; }
+	}
+	sk_graph *cur = recipe, *ng = nullptr;
+	sk_graph_retain(cur);
+	sk_status st;
+	if (spec) {   /* where it runs: one device pinned ("ggml:ggml-cuda:0": the backend ggml, its device ggml-cuda:0), several placed over */
+		std::string be = backend ? *backend : "";
+		if (devs.size() == 1 && !placement) {
+			size_t c = devs[0].find(':');
+			if (c != std::string::npos && backend_find(devs[0].substr(0, c).c_str()) && (be.empty() || be == devs[0].substr(0, c))) {
+				be = devs[0].substr(0, c);
+				opts.push_back("device=\"" + devs[0].substr(c + 1) + "\"");
+				devs.clear();
+			}
+		}
+		std::vector<const char *> ov, dv;
+		for (auto &o : opts) ov.push_back(o.c_str());
+		for (auto &d : devs) dv.push_back(d.c_str());
+		sk_backend_spec sp;
+		memset(&sp, 0, sizeof sp);
+		sp.struct_size = sizeof sp;
+		sp.backend = be.empty() ? "auto" : be.c_str();
+		sp.options = ov.data(); sp.noptions = ov.size();
+		sp.devices = dv.data(); sp.ndevices = dv.size();
+		sp.placement = placement ? placement->c_str() : nullptr;
+		st = sk_graph_with_backend(cur, &sp, &ng);
+		sk_graph_release(cur);
+		if (st != SK_OK) return st;
+		cur = ng;
+	}
+	std::vector<std::string> pol, stg;
+	for (auto &e : ent.kv) { if (is_policy_setting(e.first)) pol.push_back(e.first + "=" + e.second); else if (!e.first.compare(0, 6, "stage.")) stg.push_back(e.first + "=" + e.second); }
+	if (!pol.empty()) {   /* the recipe's own settings: its graph's policy, over the project's */
+		std::vector<const char *> kv;
+		for (auto &x : pol) kv.push_back(x.c_str());
+		st = sk_graph_with_policy(cur, kv.data(), kv.size(), &ng);
+		sk_graph_release(cur);
+		if (st != SK_OK) return st;
+		cur = ng;
+	}
+	if (!stg.empty()) {
+		std::vector<const char *> kv;
+		for (auto &x : stg) kv.push_back(x.c_str());
+		if ((st = sk_graph_config(cur, kv.data(), kv.size())) != SK_OK) { sk_graph_release(cur); return st; }
+	}
+	if (!p->is_default || has) {   /* attached: its runs take leases in p under its name and rank */
+		st = project_attach(p, cur, ent.name.empty() ? nullptr : ent.name.c_str(), ent.rank, &ng);
+		sk_graph_release(cur);
+		if (st != SK_OK) return st;
+		cur = ng;
+	}
+	std::map<std::pair<const sk_project *, uint64_t>, sk_graph *> old;
+	bool dup;
+	{
+		std::lock_guard<std::mutex> l(recipe->rt_mu);
+		if (recipe->runtimes.size() >= 16) old.swap(recipe->runtimes);   /* (a bound) */
+		for (auto it = recipe->runtimes.begin(); it != recipe->runtimes.end();)   /* (p's graphs for settings it no longer has) */
+			if (it->first.first == p) { old.insert(*it); it = recipe->runtimes.erase(it); } else ++it;
+		sk_graph_retain(cur);
+		dup = !recipe->runtimes.insert({ { p, gen }, cur }).second;
+	}
+	if (dup) sk_graph_release(cur);
+	for (auto &r : old) sk_graph_release(r.second);
+	*out = cur;
 	return SK_OK;
 }
 
@@ -1525,10 +2047,36 @@ SK_API sk_status sk_graph_reside(sk_graph *g, int where)
 	return SK_OK;
 }
 
-SK_API sk_status sk_project_explain(sk_project *p, char **text_out)
+SK_API sk_status sk_project_explain(sk_project *p, const sk_graph *recipe, char **text_out)
 {
-	if (!p || !text_out) return fail(SK_E_INVALID_ARGUMENT, "sk_project_explain(): NULL argument");
+	if (!text_out) return fail(SK_E_INVALID_ARGUMENT, "sk_project_explain(): NULL argument");
+	if (!p) p = default_project();
+	std::string rw;
+	if (recipe) {   /* the recipe: its name, rank and settings with where each came from */
+		char *j = nullptr;
+		sk_status st = sk_project_settings(p, recipe, &j);
+		if (st != SK_OK) return st;
+		std::string name;
+		int rank = SK_RANK_NORMAL;
+		bool has;
+		{
+			std::lock_guard<std::mutex> l(p->mu);
+			auto it = p->recipes.find(recipe);
+			if ((has = it != p->recipes.end())) { name = it->second.name; rank = it->second.rank; }
+		}
+		rw = "\nThis recipe" + (name.empty() ? std::string() : " '" + name + "'") + " (rank " + rank_name(rank) + (has ? ")" : "; attached when first computed)") + ":\n";
+		if (skj *doc = skj_parse(j)) {
+			for (const skj *e = doc->child; e; e = e->next) {
+				const skj *v = skj_get(e, "value"), *src = skj_get(e, "source");
+				if (!e->key || !v || v->kind != SKJ_STR || !*v->str) continue;
+				rw += std::string("  ") + e->key + ": " + v->str + " (from " + (src && src->kind == SKJ_STR && *src->str ? src->str : "?") + ")\n";
+			}
+			skj_free(doc);
+		}
+		sk_free_string(j);
+	}
 	refresh(p);
+	std::string sw = settings_words(p);
 	std::lock_guard<std::mutex> l(p->mu);
 	std::set<std::string> names;
 	for (auto &e : p->holders) names.insert(e.second.name);
@@ -1539,7 +2087,7 @@ SK_API sk_status sk_project_explain(sk_project *p, char **text_out)
 	snprintf(b, sizeof b, "Project%s: %zu device%s, %zu graph%s of %zu model%s; %" PRIu64 " runs, %" PRIu64 " waited for their turn or for memory, %" PRIu64 " refused; weights moved off a device %" PRIu64 " time%s.\n",
 		p->is_default ? " (the default)" : "", devname.size(), devname.size() == 1 ? "" : "s", p->holders.size(), p->holders.size() == 1 ? "" : "s", names.size(), names.size() == 1 ? "" : "s",
 		p->leases, p->waited, p->refused, p->evictions, p->evictions == 1 ? "" : "s");
-	std::string s = b;
+	std::string s = b + sw;
 	if (!p->notes.empty()) {
 		s += "\nOpened from " + p->folder + "\n";
 		for (auto &n : p->notes) s += "  " + n + "\n";
@@ -1645,8 +2193,8 @@ SK_API sk_status sk_project_explain(sk_project *p, char **text_out)
 		}
 	}
 	if (p->evictions >= 4 && p->arr.empty())
-		s += "\nModels were moved off and brought back " + std::to_string(p->evictions) + " times. Each of them runs on one device; placed over several (withBackend('auto', "
-			"['devices' => [...]]): a card and the CPU), the project arranges them instead: the model that runs most on the card, the others on the CPU, "
+		s += "\nModels were moved off and brought back " + std::to_string(p->evictions) + " times. Each of them runs on one device; placed over several (the project's devices, "
+			"or add(recipe, devices: ...): a card and the CPU), the project arranges them instead: the model that runs most on the card, the others on the CPU, "
 			"nothing moved between turns.\n";
 	if (!p->waiting.empty()) {
 		s += "\nWaiting now\n";
@@ -1674,6 +2222,7 @@ SK_API sk_status sk_project_explain(sk_project *p, char **text_out)
 		strftime(b, sizeof b, "%H:%M:%S", &tm);
 		s += "  " + std::string(b) + "  " + e.text + "\n";
 	}
+	s += rw;
 	*text_out = strdup(s.c_str());
 	return SK_OK;
 }
@@ -1681,6 +2230,7 @@ SK_API sk_status sk_project_explain(sk_project *p, char **text_out)
 SK_API sk_status sk_project_set_hold_window(sk_project *p, double seconds)
 {
 	if (!p) return fail(SK_E_INVALID_ARGUMENT, "sk_project_set_hold_window(): NULL argument");
+	if (p->is_default) return refuse_default("sk_project_set_hold_window()");
 	if (std::isnan(seconds)) return fail(SK_E_INVALID_ARGUMENT, "sk_project_set_hold_window(): seconds is NaN");
 	std::lock_guard<std::mutex> l(p->mu);
 	p->hold = seconds < 0 ? -1 : seconds;
@@ -1697,6 +2247,7 @@ SK_API double sk_project_hold_window(const sk_project *p)
 SK_API sk_status sk_project_set_lease_timeout(sk_project *p, double seconds)
 {
 	if (!p) return fail(SK_E_INVALID_ARGUMENT, "sk_project_set_lease_timeout(): NULL argument");
+	if (p->is_default) return refuse_default("sk_project_set_lease_timeout()");
 	if (!(seconds >= 0) || seconds > 86400 * 365) return fail(SK_E_VALUE, "A lease timeout is a number of seconds, 0 or more (it is %g)", seconds);
 	std::lock_guard<std::mutex> l(p->mu);
 	p->timeout = seconds;
@@ -1716,6 +2267,7 @@ SK_API sk_status sk_project_set_runs_per_round(sk_project *p, const char *name, 
 SK_API sk_status sk_project_set_movable(sk_project *p, const char *name, int movable)
 {
 	if (!p) return fail(SK_E_INVALID_ARGUMENT, "sk_project_set_movable(): NULL argument");
+	if (p->is_default && !name) return refuse_default("sk_project_set_movable()");
 	std::lock_guard<std::mutex> l(p->mu);
 	if (!name) p->movable = movable != 0;
 	else if (movable) p->movable_models.insert(name);
@@ -1733,6 +2285,7 @@ SK_API int sk_project_movable(sk_project *p, const char *name)
 SK_API sk_status sk_project_set_cache_dir(sk_project *p, const char *dir)
 {
 	if (!p) return fail(SK_E_INVALID_ARGUMENT, "sk_project_set_cache_dir(): NULL argument");
+	if (p->is_default) return refuse_default("sk_project_set_cache_dir()");
 	if (dir && *dir) {
 		mkdir(dir, 0755);
 		if (access(dir, W_OK) != 0) return fail(SK_E_IO, "The project's cache directory '%s' is not a writable directory", dir);
@@ -1747,6 +2300,7 @@ SK_API const char *sk_project_cache_dir(sk_project *p) { return p ? p->cache_dir
 SK_API sk_status sk_project_set_spill(sk_project *p, const char *dir)
 {
 	if (!p) return fail(SK_E_INVALID_ARGUMENT, "sk_project_set_spill(): NULL argument");
+	if (p->is_default) return refuse_default("sk_project_set_spill()");
 	if (dir && *dir && access(dir, W_OK) != 0) return fail(SK_E_IO, "The spill directory '%s' is not a writable directory", dir);
 	std::lock_guard<std::mutex> l(p->mu);
 	p->spill = dir ? dir : "";
@@ -1931,7 +2485,13 @@ SK_API sk_status sk_project_save(sk_project *p, const char *dir, int copy_models
 	s += "},\n\"movable_models\": [";
 	first = true;
 	for (auto &m : p->movable_models) { s += std::string(first ? "\"" : ", \"") + esc(m) + "\""; first = false; }
-	s += "]\n}\n";
+	s += "],\n\"settings\": {";
+	{
+		std::lock_guard<std::mutex> sl(p->set_mu);
+		first = true;
+		for (auto &e : p->settings) { s += std::string(first ? "\"" : ", \"") + esc(e.first) + "\": \"" + esc(e.second.value) + "\""; first = false; }
+	}
+	s += "}\n}\n";
 	for (auto &m : models) p->models[m.first].path = (std::filesystem::path(m.second.path).is_absolute() ? std::filesystem::path(m.second.path) : std::filesystem::path(abs) / m.second.path).string();
 	p->folder = abs;
 	if (p->cache_dir.empty()) p->cache_dir = abs;   /* (its measurements are kept with it from now on) */
@@ -1947,6 +2507,17 @@ SK_API sk_status sk_project_save(sk_project *p, const char *dir, int copy_models
 SK_API sk_status sk_project_open(const char *dir, sk_project **out)
 {
 	if (!dir || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_project_open(): NULL argument");
+	sk_project *p = nullptr;
+	sk_status st = sk_project_create(&p);
+	if (st != SK_OK) return st;
+	if ((st = open_into(p, dir, "")) != SK_OK) { sk_project_release(p); return st; }
+	*out = p;
+	return SK_OK;
+}
+
+/* the folder `dir` into the new project p (its settings' source: `source` and the folder; "": the folder) */
+static sk_status open_into(sk_project *p, const std::string &dir, const std::string &source)
+{
 	std::error_code ec;
 	std::string abs = std::filesystem::absolute(dir, ec).lexically_normal().string();
 	while (abs.size() > 1 && abs.back() == '/') abs.pop_back();
@@ -1955,11 +2526,9 @@ SK_API sk_status sk_project_open(const char *dir, sk_project **out)
 	skj *doc = skj_parse(text.c_str());
 	if (!doc || doc->kind != SKJ_OBJ || !skj_get(doc, "skein_project")) { skj_free(doc); return fail(SK_E_VALUE, "%s/project.json is not a project (no \"skein_project\")", abs.c_str()); }
 	std::unique_ptr<skj, void (*)(skj *)> hold_doc(doc, skj_free);
-	sk_project *p = nullptr;
-	sk_status st = sk_project_create(&p);
-	if (st != SK_OK) return st;
-	std::unique_ptr<sk_project, void (*)(sk_project *)> guard(p, sk_project_release);
+	sk_status st;
 	std::vector<std::string> notes;
+	std::string src = (source.empty() ? std::string() : source + ": ") + abs + "/project.json";
 	const skj *v;
 	if ((v = skj_get(doc, "lease_timeout")) && v->kind == SKJ_NUM) p->timeout = v->num;
 	if ((v = skj_get(doc, "hold_window")) && v->kind == SKJ_NUM) p->hold = v->num;
@@ -2028,9 +2597,12 @@ SK_API sk_status sk_project_open(const char *dir, sk_project **out)
 		for (const skj *e = v->child; e; e = e->next) if (e->key && e->kind == SKJ_NUM && e->num > 0) p->hints[e->key] = e->num;
 	if ((v = skj_get(doc, "movable_models")) && v->kind == SKJ_ARR)
 		for (const skj *e = v->child; e; e = e->next) if (e->kind == SKJ_STR) p->movable_models.insert(e->str);
+	if ((v = skj_get(doc, "settings")) && v->kind == SKJ_OBJ)   /* (round 60) */
+		for (const skj *e = v->child; e; e = e->next)
+			if (e->key && e->kind == SKJ_STR && (st = set_setting(p, e->key, e->str, src)) != SK_OK) return st;
+	if (!p->devs.empty()) { std::lock_guard<std::mutex> l(p->set_mu); p->devices_source = src; }
 	p->folder = abs;
 	p->cache_dir = abs;
 	p->notes = notes;
-	*out = guard.release();
 	return SK_OK;
 }

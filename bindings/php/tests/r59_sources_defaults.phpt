@@ -26,7 +26,7 @@ echo J($w->getTensor()), " ($frames frames)\n";
 echo J($y), ' ', J($z), " ($frames frames: one per compute, shared by the outputs)\n";
 echo J($cam->getTensor()), " ($frames frames)\n";
 foreach (['reference:cpu'] as $dev) {   // (on every ggml device: ggml/callback.phpt's data source)
-    [$r] = (new Graph(['z' => $src]))->withBackend('auto', ['devices' => [$dev]])->compute([], 'z');
+    [$r] = (new Skein\Project(backend: 'auto', options: ['devices' => [$dev]]))->compute(new Graph(['z' => $src]), [], 'z');
     echo "$dev: ", J($r), "\n";
 }
 echo E(fn() => Expression::of(fn() => 5)->getTensor()), "\n";

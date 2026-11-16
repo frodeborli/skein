@@ -12,7 +12,7 @@ t("gguf: Gemma 3's local layers attend over their sliding window: beyond 512 pos
     check($np > 600, "a prompt of $np tokens");
     $opts = ['backend' => 'reference'];
     foreach (Skein\backends()['ggml'] ?? [] as $d) { $opts = ['backend' => 'ggml', 'device' => $d]; break; }   /* (the reference backend takes minutes for 650 positions) */
-    $model = Skein\models\load($f, Buffers\DType::Float32);
+    $model = Skein\models\load($f, Buffers\DType::Float32, project: P());
     $run = function (Skein\models\CausalLM $model) use ($o, $np, $n, $opts) {   /* teacher-forced along llama.cpp's tokens: per step, our logit of its best token minus its top logit, and our best */
         $gen = new Skein\models\Generator($model, $np + $n + 8, $opts);
         $gen->feed(array_slice($o['prompt'], 0, -1));
@@ -30,7 +30,7 @@ t("gguf: Gemma 3's local layers attend over their sliding window: beyond 512 pos
     $mean = array_sum(array_map('abs', array_column($with, 0))) / $n;
     check($mean < 0.02 * $top, sprintf('the logits differ from llama.cpp\'s by %.3f on average (top logits %.1f)', $mean, $top));
     foreach ($with as $k => [, $best]) check($best === $o['ids'][$k][0] || $o['ids'][$k][3] < 0.02 * abs($o['ids'][$k][2]), "step $k: $best, llama.cpp {$o['ids'][$k][0]} by {$o['ids'][$k][3]}");
-    $without = $run(new Skein\models\Gemma3($model->weights, ['sliding_window' => 0] + $model->config, Buffers\DType::Float32, cacheDtype: $model->cacheDtype));
+    $without = $run(new Skein\models\Gemma3($model->weights, ['sliding_window' => 0] + $model->config, Buffers\DType::Float32, cacheDtype: $model->cacheDtype, project: P()));
     $mean0 = array_sum(array_map('abs', array_column($without, 0))) / $n;
     check($mean0 > 5 * $mean, sprintf('without the window the logits differ by %.3f on average, with it by %.3f', $mean0, $mean));
 });

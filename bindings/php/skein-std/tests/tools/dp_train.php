@@ -31,13 +31,14 @@ $run = function (?string $mesh) use ($dir, $steps, $B, $T, $data, $i64, $dev) {
     $loss = cross_entropy($m->forward($T, $B)->outputs['logits'], $tgt);
     if ($mesh) $loss = $loss->withInputs(['tokens' => shard($tok, [0, null]), 'targets' => shard($tgt, [0, null])]);   /* the batch split by rows */
     $opt = new AdamW(1e-2);
-    $g = $opt->graph($loss, $P->inputs)->withBackend('pjrt', ['device' => $dev] + ($mesh ? ['mesh' => $mesh] : []));
+    $opt->project = $pr = new Skein\Project(backend: 'pjrt', options: ['device' => $dev] + ($mesh ? ['mesh' => $mesh] : []));
+    $g = $opt->graph($loss, $P->inputs);
     $vals = $P->values; $st = $opt->state($vals);
     $l = []; $t0 = microtime(true);
     foreach ($data as $s => $rows) {
         $l[] = $opt->step($g, $vals, $st, $s + 1, ['tokens' => $i64(array_map(fn($r) => array_slice($r, 0, $T), $rows)), 'targets' => $i64(array_map(fn($r) => array_slice($r, 1), $rows))]);
     }
-    return [$l, microtime(true) - $t0, $g->stats()['plans'][0]['backend_info']['partitions'] ?? 1];
+    return [$l, microtime(true) - $t0, $pr->stats($g)['plans'][0]['backend_info']['partitions'] ?? 1];
 };
 [$one, $t1] = $run(null);
 [$dp, $t2, $parts] = $run($mesh);

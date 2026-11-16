@@ -88,6 +88,8 @@ new Operation('matmul', ['a' => $a, 'b' => $b], ['precision' => Precision::High]
   - `Expression::compute(array $inputs = []): Tensor`
   - `Graph::compute(array $inputs, string ...$names): array`: a list of Tensors, in the order you named them
   - `Expression::getTensor(): Tensor`: compute with no inputs; throws, naming the holes, if any are open. Final: cannot be overridden.
+  - `Project::compute(Graph|Expression $recipe, array $inputs = [], string ...$names)`: the same in a project of your own (its devices and
+    settings); the two above are `Project::default()->compute()` (section 11).
 - Compute returns a **Tensor** (real numbers), not an aggregate.
 - Compiled plans are cached by the recipe's structure, never by the values.
 - Computing an Expression **while building** works only if it has no open holes, and the result is a constant frozen into the
@@ -246,18 +248,21 @@ parent::__construct(new Linear(8, 16), new Relu(null), $this->despeckle(...), ne
 
 ---
 
-## 11. Project (proposed; Open on method shapes)
+## 11. Project (landed, round 60)
 
-- Expressions and Graphs are **pure descriptions**; the Project is the **runtime**: devices, budgets, compiled plans, priorities,
-  eviction, explain.
-- Proposed shape:
+- Expressions and Graphs are **pure recipes**; the Project is the **runtime** and the one place for devices **and** settings: budgets,
+  compiled plans, ranks, eviction, `prefer`, matmul precision, batching, explain.
+- The shape:
   ```php
-  $p->add($graph, name: 'chat', rank: 'interactive');   // attach (run settings live here, not on the Graph)
-  [$logits] = $p->compute($graph, ['tokens' => $t], 'logits');
-  $p->explain(); $p->memory($graph); $p->reside($graph, 'host');
+  $p = new Skein\Project('cuda:0=20G', prefer: 'speed');          // its devices and the settings of everything it runs
+  [$logits] = $p->compute($graph, ['tokens' => $t], 'logits');     // the first compute attaches the recipe
+  $p->add($graph, name: 'chat', rank: 'interactive', maxBatch: 4); // only to name, rank or configure it
+  $p->explain($graph); $p->settings($graph); $p->memory($graph); $p->reside($graph, 'host'); $p->placement($graph); $p->stats($graph);
   ```
-- `$expression->compute()` / `$graph->compute()` keep working and mean "on the default Project", so beginners need no Project.
-- Moves from Graph to Project: `withProject`, `withBackend`, `placement`, `memory`, `reside`.
+- Where a setting comes from: an operation's own > `add()` > the Project > what `prefer` implies.
+- `$expression->compute()` / `$graph->compute()` are `Project::default()->compute()`: the default project (every device found, default
+  settings, no setters), so beginners need no Project.
+- docs/design/project.md has the rest (settings, the devices string, the C API).
 
 ---
 
@@ -270,7 +275,7 @@ parent::__construct(new Linear(8, 16), new Relu(null), $this->despeckle(...), ne
 ## 13. Still open
 
 1. Parameter: subclass of Input, or its own sealed class (section 8). Round 58 default: its own sealed class.
-2. Project method shapes (section 11).
+2. ~~Project method shapes (section 11)~~: landed in round 60.
 3. The round-57 defaults (section 12).
 4. PHP 8.5 as the minimum (enables the pipe operator `|>` in examples), or support 8.4 too.
 5. A `forward()` convenience: later, if wanted.

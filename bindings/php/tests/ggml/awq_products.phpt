@@ -6,7 +6,7 @@ if (!in_array('ggml-cuda:0', Skein\backends()['ggml'], true)) die('skip needs gg
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{matmul_nbits, matmul, permute_dims, cast, quantize};
 
 $N = 64; $K = 256; $nb = $K / 32;
@@ -26,13 +26,13 @@ $x = new Input('x', DType::Float16, ['t', $K]);
 $xq = cast(quantize(cast($x, DType::Float32)), DType::Float16);
 $Bq = Buffer::fromString($qb)->view(DType::UInt4, [$N, $K]);
 $Z = Buffer::fromString($zu4)->view(DType::UInt4, [$N, $nb]);
-$mixed = (new Graph(['nbits' => matmul_nbits($xq, $Bq, $s, $Z, $N, $K, 32), 'loaded' => matmul($xq, permute_dims(cast($W, DType::Float16), [1, 0]))]))->withBackend('ggml', ['device' => 'ggml-cuda:0']);
-$mixed->config(['numerics' => 'mixed']);
+$mixed = new Graph(['nbits' => matmul_nbits($xq, $Bq, $s, $Z, $N, $K, 32), 'loaded' => matmul($xq, permute_dims(cast($W, DType::Float16), [1, 0]))]);
+$pm = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0'], numerics: 'mixed');
 foreach ([1, 4, 20] as $T) {
     $xs = []; for ($i = 0; $i < $T * $K; $i++) $xs[] = mt_rand(-1000, 1000) / 250.0;
     $xt = Buffer::fromString(pack('g*', ...$xs))->view(DType::Float32, [$T, $K])->convert(DType::Float16);
     $host = fn($t) => $t->to(Buffers\CpuDevice::get());
-    [$a, $b] = array_map($host, $mixed->compute(['x' => $xt]));
+    [$a, $b] = array_map($host, $pm->compute($mixed, ['x' => $xt]));
     printf("T=%d: %s\n", $T, $a->buffer->toString() === $b->buffer->toString() ? 'the loaded weight\'s product, bit for bit' : 'differs');
 }
 array_map('unlink', glob("$dir/*")); rmdir($dir);

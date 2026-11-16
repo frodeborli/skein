@@ -170,7 +170,6 @@ typedef struct sk_context_options {
 	const char *const *plugin_paths;      /* NULL-terminated; NULL: built-in search path + SKEIN_PLUGIN_PATH */
 	const char *cache_dir;                /* compiled modules, optimised sessions, converted weights; NULL: platform cache dir */
 	const char *profile_path;             /* device profile; NULL: <cache_dir>/profile.json */
-	const char *const *options;           /* NULL-terminated "key=value" pairs (e.g. "default_backend=ggml") */
 } sk_context_options;
 
 SK_API sk_status sk_context_create(const sk_context_options *options, sk_context **out);
@@ -179,8 +178,6 @@ SK_API void sk_context_release(sk_context *ctx);
 /* Process end: calls every backend's shutdown (devices, drivers and runtimes are released while the process can still do it; a GPU driver's
  * own exit handlers may otherwise run first). Call it once, after the last context is released; libskein is not used afterwards. */
 SK_API void sk_shutdown(void);
-/* Changes one "key=value" option of the context after creation (e.g. "default_backend=ggml"; an empty value removes it). */
-SK_API sk_status sk_context_set_option(sk_context *ctx, const char *key_value);
 
 /* The binding's current source location, used in errors, hints and plan explanations (cheap; per thread). */
 SK_API void sk_set_call_site(sk_context *ctx, const char *file, int32_t line);
@@ -275,8 +272,8 @@ typedef enum sk_attr_kind {
 	SK_ATTR_BYTES                             /* opaque bytes (e.g. the NodeProto of an ONNX operator) */
 } sk_attr_kind;
 /* The precision of Float32 products (PyTorch's torch.set_float32_matmul_precision levels): matmul's attribute `precision`, the attribute
- * `precision` of the named operations that contain products (attention, attention_kv, gated_delta_rule, matmul_nbits, attention_grad), a graph's
- * option matmul_precision (withBackend), the context's option matmul_precision; otherwise SK_MATMUL_PRECISION_DEFAULT. Only products of two
+ * `precision` of the named operations that contain products (attention, attention_kv, gated_delta_rule, matmul_nbits, attention_grad), the
+ * project's setting matmul_precision for the recipe (sk_project_add, sk_project_set_setting); otherwise what prefer implies (SK_MATMUL_PRECISION_DEFAULT under speed). Only products of two
  * Float32 operands are concerned (other dtypes have one meaning). The tolerances (relative to S = sum_k |a_ik b_kj|, the summands' magnitudes):
  *   HIGHEST  Float32 products and accumulation: |error| <= K 2^-24 S
  *   HIGH     at least TF32 (inputs rounded to 10 mantissa bits, or BFloat16x3), Float32 accumulation: |error| <= (2^-10 + K 2^-24) S
@@ -285,20 +282,20 @@ typedef enum sk_attr_kind {
  * contract (op_schema) is stated at HIGHEST; at a lower level the tolerance of its Float32 products adds to it (gated_delta_rule's or matmul_nbits'
  * Float32 results at HIGH: 1e-4 .. 1e-3 of the largest on XLA). */
 typedef enum sk_precision { SK_PRECISION_DEFAULT = 0, SK_PRECISION_MEDIUM = 1, SK_PRECISION_HIGH = 2, SK_PRECISION_HIGHEST = 3 } sk_precision;
-#define SK_MATMUL_PRECISION_DEFAULT SK_PRECISION_MEDIUM   /* the level of the default priority, FASTEST (round 27: measured within PyTorch's bfloat16-autocast deviation) */
+#define SK_MATMUL_PRECISION_DEFAULT SK_PRECISION_MEDIUM   /* the level of the default, prefer SPEED (round 27: measured within PyTorch's bfloat16-autocast deviation) */
 SK_API const char *sk_precision_name(sk_precision p);           /* "medium", "high", "highest"; "default" for 0 */
 SK_API sk_status sk_precision_parse(const char *name, sk_precision *out);   /* the inverse (also "default") */
 
-/* The priority of a graph's settings (a context's, a graph's, a run's: the policy key `priority`): a soft choice among defined meanings, resolved
+/* What a graph's settings prefer (a project's, a recipe's: the policy key `prefer`): a soft choice among defined meanings, resolved
  * per backend and device; its resolution may change in later versions as faster methods with stated contracts appear, so the RESOLVED settings are
  * recorded (sk_graph_stats: "policy") and can be pinned (policy keys matmul_precision, deterministic, fused_kernels).
- *   FASTEST   matmul precision 'medium', fused kernels with a tolerance contract allowed (cuDNN's fused attention), not deterministic
- *   BALANCED  'high', fused kernels allowed, not deterministic
- *   ACCURATE  'highest', no fused kernels, deterministic (run to run identical results where a backend can promise it) */
-typedef enum sk_priority { SK_PRIORITY_UNSET = 0, SK_PRIORITY_FASTEST = 1, SK_PRIORITY_BALANCED = 2, SK_PRIORITY_ACCURATE = 3 } sk_priority;
-#define SK_PRIORITY_DEFAULT SK_PRIORITY_FASTEST   /* the one place the default priority is chosen */
-SK_API const char *sk_priority_name(sk_priority p);             /* "fastest", "balanced", "accurate"; "default" for 0 */
-SK_API sk_status sk_priority_parse(const char *name, sk_priority *out);
+ *   SPEED     matmul precision 'medium', fused kernels with a tolerance contract allowed (cuDNN's fused attention), not deterministic
+ *   BALANCE   'high', fused kernels allowed, not deterministic
+ *   ACCURACY  'highest', no fused kernels, deterministic (run to run identical results where a backend can promise it) */
+typedef enum sk_prefer { SK_PREFER_UNSET = 0, SK_PREFER_SPEED = 1, SK_PREFER_BALANCE = 2, SK_PREFER_ACCURACY = 3 } sk_prefer;
+#define SK_PREFER_DEFAULT SK_PREFER_SPEED   /* the one place the default is chosen */
+SK_API const char *sk_prefer_name(sk_prefer p);             /* "speed", "balance", "accuracy"; "default" for 0 */
+SK_API sk_status sk_prefer_parse(const char *name, sk_prefer *out);
 
 typedef struct sk_attr {
 	const char *name;
@@ -521,23 +518,22 @@ SK_API sk_status sk_graph_with_dimensions(const sk_graph *g, const sk_dim_bound 
  * object; a bare word is taken as a string). All optional. Plans are cached per backend and options. */
 typedef struct sk_backend_spec {
 	uint32_t struct_size;
-	const char *backend;                  /* NULL: automatic (input devices, then default, then priority) */
+	const char *backend;                  /* NULL: automatic (input devices, then default, then the backends' order) */
 	const char *const *devices; size_t ndevices;
 	const char *placement;
 	const char *const *options; size_t noptions;
 } sk_backend_spec;
 SK_API sk_status sk_graph_with_backend(const sk_graph *g, const sk_backend_spec *spec, sk_graph **out);
-/* A copy of the graph with policy keys ("key=value", as a context's options: priority, matmul_precision, deterministic, fused_kernels,
- * require_kernels) that replace its own; the backend and its options stay. A key not set here or in the graph comes from the context's options,
- * then from the priority. The resolved policy of each plan: sk_graph_stats(), "policy". */
+/* A copy of the graph with policy keys ("key=value", as a context's options: prefer, matmul_precision, deterministic, fused_kernels,
+ * require_kernels) that replace its own; the backend and its options stay. A key not set here or in the graph comes from what prefer implies. The resolved policy of each plan: sk_graph_stats(), "policy". */
 SK_API sk_status sk_graph_with_policy(const sk_graph *g, const char *const *kv, size_t n, sk_graph **out);
 /* The graph's shared settings, changed in place: whoever holds the graph configures it, and every call on it (concurrent calls of several threads
  * or fibers included) runs under the same settings. A change applies from the next batch: runs in flight finish under the old settings; one that
  * needs another plan (a matmul precision) compiles it at its next run. Keys "key=value": batching ('dynamic' | 'off'), max_batch (rows per
- * coalesced run), max_batch_tokens (tokens per run, 0 no cap), priority, matmul_precision, deterministic, fused_kernels; and per pipeline stage
+ * coalesced run), max_batch_tokens (tokens per run, 0 no cap), prefer, matmul_precision, deterministic, fused_kernels; and per pipeline stage
  * "stage.<index or device>.max_batch" / ".max_batch_tokens" (a stage's own limits; the plain keys apply to every stage). An empty value (or
- * "default") unsets a key. They win over the graph's options (sk_graph_with_backend) and the context's. A graph derived from this one starts with
- * a copy of its settings. sk_graph_config_json: the resolved settings as JSON {"priority", "matmul_precision", "deterministic", "fused_kernels",
+ * "default") unsets a key. They win over the graph's options (sk_graph_with_backend). A graph derived from this one starts with
+ * a copy of its settings. sk_graph_config_json: the resolved settings as JSON {"prefer", "matmul_precision", "deterministic", "fused_kernels",
  * "batching", "max_batch", "max_batch_tokens", "stages": {selector: {key: value}}}; handed over, sk_free_string. */
 SK_API sk_status sk_graph_config(sk_graph *g, const char *const *kv, size_t n);
 SK_API sk_status sk_graph_config_json(sk_graph *g, char **json_out);
@@ -655,7 +651,7 @@ typedef struct sk_run_options {
 	DLManagedTensorVersioned *const *into; size_t ninto;  /* optional destinations (borrowed, writable), parallel to
 	                                                         outputs: results are written there (computeInto); a
 	                                                         destination may alias an input (in-place update) */
-	int64_t async_min_ns;                                 /* run synchronously below this estimated duration; <0 default */
+	int64_t async_min_ns;                                 /* run synchronously below this estimated duration; <0 default (the graph's backend option async_min_ns, else 200 us) */
 } sk_run_options;
 
 /* Start a computation. Always yields a job; inputs (tensors: bindings of kind SK_VALUE_TENSOR) are borrowed until the job finishes.
@@ -705,12 +701,12 @@ SK_API void sk_context_after_fork_child(sk_context *ctx);
 
 typedef struct sk_project sk_project;
 enum { SK_ROLE_COMPUTE = 0, SK_ROLE_OVERFLOW = 1 };
-enum { SK_RANK_BACKGROUND = 0, SK_RANK_NORMAL = 1, SK_RANK_INTERACTIVE = 2 };   /* a graph's priority in its project (not the policy's sk_priority) */
+enum { SK_RANK_BACKGROUND = 0, SK_RANK_NORMAL = 1, SK_RANK_INTERACTIVE = 2 };   /* a graph's scheduling rank in its project */
 enum { SK_RESIDE_DEVICE = 0, SK_RESIDE_HOST = 1, SK_RESIDE_DROP = 2, SK_RESIDE_SPILL = 3 };
 
 /* A new project: no devices listed, so no budgets: its graphs run where their backend options say, as without a project. */
 SK_API sk_status sk_project_create(sk_project **out);
-/* The process' default project (retained): every graph not attached to another belongs to it. No budgets unless set. */
+/* The process' default project (retained): every device found, default settings, no budgets; nothing changes it. Graphs not attached to another belong to it. */
 SK_API sk_status sk_project_default(sk_project **out);
 SK_API void sk_project_retain(sk_project *p);
 SK_API void sk_project_release(sk_project *p);
@@ -718,20 +714,13 @@ SK_API void sk_project_release(sk_project *p);
  * limit of that kind; both: the smaller), never the last reserve bytes of the device; role SK_ROLE_*. Two names of one physical device share
  * one budget (the smaller). */
 SK_API sk_status sk_project_set_device(sk_project *p, const char *target, uint64_t budget, double fraction, uint64_t reserve, int role);
-/* g attached to p under a name (for messages; NULL: the graph's metadata "model", else "graph") and a rank (SK_RANK_*): a new graph (a copy of
- * g, as sk_graph_with_backend makes); graphs derived from it stay attached. Each run of an attached graph takes a lease on the devices of its
- * plan: its turn there (one run per device at a time, granted by rank, then first come) and its memory, checked against the budgets. When the
- * memory is short, idle models' weights are moved off the device (lowest rank first, then the cheapest to bring back, then the least recently
- * used; file-backed weights dropped, the rest kept in host memory, else written to the spill directory); when that is not enough, or the device
- * is taken, the run waits (sk_project_set_lease_timeout), then fails with SK_E_DOES_NOT_FIT naming every graph that holds memory there. The
- * lease is given back at the end of the run; its weights and state stay counted while the graph lives. */
-SK_API sk_status sk_project_attach(sk_project *p, const sk_graph *g, const char *name, int rank, sk_graph **out);
 /* The project as JSON: its devices and budgets, the graphs that hold memory on each (weights, state, working memory, running or not) and
  * its lease counts. Handed over; sk_free_string. */
 SK_API sk_status sk_project_json(sk_project *p, char **json_out);
-/* The project in plain words: per device its budget and what each model holds there (or where its weights went), the leases waiting now, measured
- * restore rates and the events (what moved off a device, when, why, at what cost to bring back; long waits; refusals). Handed over; sk_free_string. */
-SK_API sk_status sk_project_explain(sk_project *p, char **text_out);
+/* The project in plain words (p NULL: the default): its devices and settings and where each came from, per device its budget and what each model
+ * holds there (or where its weights went), the leases waiting now, measured restore rates and the events (what moved off a device, when, why, at
+ * what cost to bring back; long waits; refusals); with a recipe g, then its name, rank and settings with their sources. Handed over; sk_free_string. */
+SK_API sk_status sk_project_explain(sk_project *p, const sk_graph *g, char **text_out);
 /* How long a lease waits for its turn or for memory before the run fails with SK_E_DOES_NOT_FIT (default 30 s; 0: refused at once). A waiting
  * run is a job that is not done yet: sk_job_waitable() becomes readable when it should be polled again, so a waiting fiber does not block others. */
 SK_API sk_status sk_project_set_lease_timeout(sk_project *p, double seconds);
@@ -772,6 +761,39 @@ SK_API int sk_project_movable(sk_project *p, const char *name);
  * "" or NULL: the context's cache. */
 SK_API sk_status sk_project_set_cache_dir(sk_project *p, const char *dir);
 SK_API const char *sk_project_cache_dir(sk_project *p);
+
+/* Round 60: the project is the runtime of recipes (graphs) and the one place for devices and settings (docs/design/project.md, "Settings").
+ * Where a setting comes from, in order: an operation's own (a MatMul's precision) > the recipe's in the project (sk_project_add) > the
+ * project's (sk_project_set_setting) > what `prefer` implies.
+ *
+ * sk_project_set_setting: key prefer, matmul_precision, deterministic, fused_kernels, require_kernels, numerics, batching, max_batch,
+ * max_batch_tokens (the policy: every graph that runs in the project gets them), backend, placement, "option.<key>" (a backend option, its
+ * value JSON: where its recipes run); value NULL or "": unset. source: where the value came from, in words ("new Project()"); a malformed value
+ * fails with SK_E_VALUE, the message beginning with the source and naming the bad part.
+ * sk_project_set_devices: the devices in one string, replacing the project's: entries separated by commas, each target[=budget][:role], target
+ * a device ("cuda:0", "ggml:ggml-cuda:0", "vulkan:1", "cpu") or "rpc://host:port" (the device of a ggml-rpc server the ggml plugin connected:
+ * SKEIN_GGML_RPC), budget a size ("20G": at most that), a share ("90%" of the device's memory) or "-2G" (all but that), role "compute" (the
+ * default) or "overflow". With compute devices (other than the host), the project's recipes run there: one pinned to it, several placed over.
+ * The default project (every device found, default settings) refuses these and every other setter of its devices and settings (SK_E_STATE).
+ *
+ * sk_project_add: recipe g in p (NULL: the default) under a name (for messages and explain(); NULL: as before, else the graph's metadata
+ * "model", else "graph"), a rank (SK_RANK_*; -1: as before) and settings of its own, "key=value" (empty value: unset): the policy keys,
+ * backend, placement, option.<key>, devices (names, "a, b": budgets are the project's), stage.<index or device>.<max_batch | max_batch_tokens
+ * | numerics>, runs_per_round (sk_project_set_runs_per_round for its name). Not needed to run a recipe: sk_project_graph attaches it by itself.
+ * The entry goes with the recipe (not held). source: as sk_project_set_setting's.
+ * sk_project_graph: the graph p (NULL: the default) runs for recipe g, retained: made on first use and kept with the recipe (made again when
+ * the project's devices or settings or the recipe's change): g under where it runs and its settings, attached to p, so that its runs take
+ * leases there (its turn on each device of its plan, granted by rank, then first come; its memory checked against the budgets; idle models'
+ * weights moved off when short; the run waits sk_project_set_lease_timeout, then fails with SK_E_DOES_NOT_FIT naming every graph that holds
+ * memory there). In the default project, a recipe nothing was said about runs as itself.
+ * sk_project_settings: {"devices": {"value": the devices string, "source", "targets": [compute devices]}, "<key>": {"value", "source"}...}:
+ * the keys set; with a recipe also its own (their source as given to sk_project_add) and what the policy keys set nowhere resolve to for it
+ * (source "what prefer implies"). Handed over, sk_free_string. */
+SK_API sk_status sk_project_set_setting(sk_project *p, const char *key, const char *value, const char *source);
+SK_API sk_status sk_project_set_devices(sk_project *p, const char *devices, const char *source);
+SK_API sk_status sk_project_add(sk_project *p, sk_graph *g, const char *name, int rank, const char *const *kv, size_t n, const char *source);
+SK_API sk_status sk_project_graph(sk_project *p, const sk_graph *g, sk_graph **out);
+SK_API sk_status sk_project_settings(sk_project *p, const sk_graph *g, char **json_out);
 
 /* The memory of the graph's last run per device, by kind: {"<target>": {"weights", "state", "working", "total", "source": "plan" |
  * "estimate", "plan_memory" (what the backend reports for its plans there), "estimate": {...} (a placed graph: the placement's own estimate

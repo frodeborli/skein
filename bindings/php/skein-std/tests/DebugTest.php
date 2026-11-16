@@ -14,7 +14,8 @@ t('debugging: the models label their places (layer.<l>.<what>, embed, norm, logi
         $m = load($dir, weights: $P);
         $loss = Skein\cross_entropy(Skein\slice($m->forward(8)->outputs['logits'], [[0, 7]]), new Input('targets', DType::Int64, [7]));
         $opt = new AdamW(1e-2);
-        $g = $opt->graph($loss, $P->inputs)->withBackend('reference');
+        $opt->project = Skein\internal\reference();
+        $g = $opt->graph($loss, $P->inputs);
         if (!$eager) {
             $labels = $g->labels();
             check(in_array('layer.1.attention', $labels, true) && in_array('layer.0.mlp', $labels, true) && in_array('logits', $labels, true), 'labels ' . json_encode($labels));
@@ -31,7 +32,7 @@ t('debugging: findNonFinite() names the first operation that makes a non-finite 
     $dir = __DIR__ . '/data/llama-tiny';
     $w = new Skein\safetensors\Weights($dir);
     $name = 'model.layers.1.input_layernorm.weight';
-    $bad = (new Skein\Graph([Skein\cast($w->get($name), DType::Float32) * 1e20]))->withBackend('reference')->compute([])[0];
+    $bad = Skein\internal\reference()->compute(new Skein\Graph([Skein\cast($w->get($name), DType::Float32) * 1e20]))[0];
     $m = new Skein\models\Llama($w->withTensors([$name => $bad]), Skein\models\internal\config($dir));
     $r = $m->forward(8)->findNonFinite(['tokens' => I([5, 17, 3, 42, 8, 99, 1, 23])]);
     check($r['found'] && ($r['name'] ?? '') === 'attention' && $r['module'] === 'layer.1.attention', json_encode([$r['found'], $r['name'] ?? null, $r['module'] ?? null]));

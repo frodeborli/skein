@@ -15,7 +15,7 @@ $w2 = T(DType::Float64, [2], [3, 4]);
 $in = ['x' => T(DType::Float64, [2], [5, 6])];
 $run = function (Buffers\Tensor $w, string $backend = 'test') use ($x, $in): int {
     $c0 = bgt_stats()['compiles'];
-    (new Graph(['y' => add(mul($x, $w), 1)]))->withBackend($backend)->compute($in);
+    (new Skein\Project(backend: $backend))->compute((new Graph(['y' => add(mul($x, $w), 1)])), $in);
     return bgt_stats()['compiles'] - $c0;
 };
 
@@ -24,12 +24,12 @@ echo 'ordinary: ', $run($w1), $run($w2), $run($w1), ' params seen: ', bgt_stats(
 // a backend that bakes in the tensors: a plan per tensor, found again for the same tensor
 echo 'const params: ', $run($w1, 'testc'), $run($w2, 'testc'), $run($w1, 'testc'), $run($w2, 'testc'), ' params seen: ', bgt_stats()['params_seen'], "\n";
 // the plan keeps its tensor alive: the address cannot be taken by another tensor and find a stale plan
-$g = (new Graph(['y' => add(mul($x, T(DType::Float64, [2], [7, 8])), 1)]))->withBackend('testc');
-$g->compute($in);
+$g = new Graph(['y' => add(mul($x, T(DType::Float64, [2], [7, 8])), 1)]);
+(new Skein\Project(backend: 'testc'))->compute($g, $in);
 $before = bgt_stats()['compiles'];
 unset($g);
 gc_collect_cycles();
-for ($i = 0; $i < 20; $i++) { (new Graph(['y' => add(mul($x, T(DType::Float64, [2], [$i, 1])), 1)]))->withBackend('testc')->compute($in); }
+for ($i = 0; $i < 20; $i++) { (new Skein\Project(backend: 'testc'))->compute((new Graph(['y' => add(mul($x, T(DType::Float64, [2], [$i, 1])), 1)])), $in); }
 echo 'twenty new tensors, twenty plans: ', bgt_stats()['compiles'] - $before, "\n";
 --EXPECT--
 ordinary: 100 params seen: -1

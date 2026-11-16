@@ -5,7 +5,7 @@ ggml: the shapes of a run that do not fit an operation are an exception, as on t
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{cross_entropy, add};
 $s = new Input('s', DType::Float32, [null, 2]);
 $l = new Input('l', DType::Int64, [null]);
@@ -16,8 +16,8 @@ $ab = ['a' => Buffer::fromString(pack('g*', 1, 2, 3))->view(DType::Float32, [3])
 foreach (['ggml', 'ggml:ggml-cpu:0'] as $t) {
     foreach ([[cross_entropy($s, $l), $in], [add($a, $b), $ab]] as [$e, $vals]) {
         $g = new Graph([$e]);
-        $g = $t === 'ggml' ? $g->withBackend('ggml') : $g->withBackend('ggml', ['devices' => [$t]]);
-        try { $g->compute($vals); echo "$t: no exception\n"; } catch (ValueError $x) { echo "$t: ", $x->getMessage(), "\n"; }
+        $p = $t === 'ggml' ? new Project(backend: 'ggml') : new Project(backend: 'ggml', options: ['devices' => [$t]]);
+        try { $p->compute($g, $vals); echo "$t: no exception\n"; } catch (ValueError $x) { echo "$t: ", $x->getMessage(), "\n"; }
     }
 }
 ?>

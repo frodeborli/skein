@@ -65,16 +65,16 @@ for ($l = 0; $l < $layers; $l++) {
     }
 }
 $step = new Graph($outputs);
-// the backend and its options belong to the Graph that is computed (load() returned another one): "reference" runs the decompositions into primitives, slowly
+// where the step runs is the Project's: "reference" runs the decompositions into primitives, slowly
 if ($opts['backend'] === 'reference') {
-    $step = $step->withBackend('reference');
+    $project = new Skein\Project(backend: 'reference');
 } elseif ($opts['devices'] !== null) {   // placement: stages on several targets (backend:device), split by the memory caps
     // bounds: one sequence, the prompt as the longest step, the cache as long as the generation (the planner plans memory for the maximum sizes)
     $longest = count($tok->encode($prompt)) + (int)$opts['tokens'];
     $step = $step->withDimensions(['batch_size' => 1, 'sequence_length' => [1, 1, $longest], 'past_sequence_length' => [1, $longest, $longest], 'total_sequence_length' => [1, $longest, $longest]]);
-    $step = $step->withBackend('auto', ['devices' => json_decode($opts['devices'], true, 8, JSON_THROW_ON_ERROR)] + ($opts['placement'] ? ['placement' => $opts['placement']] : []));
+    $project = new Skein\Project(backend: 'auto', options: ['devices' => json_decode($opts['devices'], true, 8, JSON_THROW_ON_ERROR)] + ($opts['placement'] ? ['placement' => $opts['placement']] : []));
 } else {
-    $step = $step->withBackend($opts['backend'], $opts['device'] !== null ? ['device' => $opts['device']] : []);
+    $project = new Skein\Project(backend: $opts['backend'], options: $opts['device'] !== null ? ['device' => $opts['device']] : []);
 }
 
 /** A [1, n] Int64 tensor */
@@ -130,7 +130,7 @@ for ($i = 0; $i < (int)$opts['tokens']; $i++) {
         foreach ($feed as $f) {
             $mask[$total] = 1;
             $fin = ['input_ids' => ints([$f]), 'attention_mask' => ints($mask), 'position_ids' => ints([$total])];
-            $step->computeInto(['next' => $nextOut] + array_combine(array_map(fn($k) => 'present.' . substr($k, 16), array_keys($past)), $past), $fin + $past);
+            $project->computeInto($step, ['next' => $nextOut] + array_combine(array_map(fn($k) => 'present.' . substr($k, 16), array_keys($past)), $past), $fin + $past);
             $total++;
         }
         $next = (int)$nextOut->to(Buffers\CpuDevice::get())->value;
@@ -146,10 +146,10 @@ for ($i = 0; $i < (int)$opts['tokens']; $i++) {
     }
     $inputs = ['input_ids' => ints($feed), 'attention_mask' => ints(array_fill(0, $total + $n, 1)), 'position_ids' => ints(range($total, $total + $n - 1))] + $past;
     if ($shared) {
-        $step->computeInto(['next' => $nextOut] + array_combine(array_map(fn($k) => 'present.' . substr($k, 16), array_keys($past)), $past), $inputs);
+        $project->computeInto($step, ['next' => $nextOut] + array_combine(array_map(fn($k) => 'present.' . substr($k, 16), array_keys($past)), $past), $inputs);
         $next = (int)($device ? $nextOut->to(Buffers\CpuDevice::get())->value : $nextOut->value);
     } else {
-        $res = $step->compute($inputs);
+        $res = $project->compute($step, $inputs);
         $next = (int)$res[0]->value;
     }
     if ($first === null) {
@@ -170,7 +170,7 @@ for ($i = 0; $i < (int)$opts['tokens']; $i++) {
 }
 $t1 = microtime(true);
 if ($opts['devices'] !== null) {   // the plan, and what the hand-overs between the stages cost
-    $pp = $step->placement();
+    $pp = $project->placement($step);
     fwrite(STDERR, $pp['report']);
     fprintf(STDERR, "hand-overs: %.1f per step, %.1f KB, %.3f ms of %.2f ms per step\n", $pp['handover']['transfers_per_run'], $pp['handover']['bytes_per_run'] / 1024, $pp['handover']['ms_per_run'], $pp['handover']['run_ms']);
     foreach ($pp['ran'] ?? [] as $i => $r) {   // the stages as they ran: time per run (the first, compiling, included), and how the named operations ran there

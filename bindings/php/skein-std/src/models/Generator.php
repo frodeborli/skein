@@ -12,14 +12,14 @@ use Skein\Graph;
  * Options: backend ('ggml' by default when the plugin is there, else 'reference'; 'pjrt'), device ('ggml-cuda:0', 'ggml-vulkan:0': the first ggml device by default), embedInGraph (false: the embedding rows are looked up on the host and given to the
  * graph, which keeps the embedding table out of GPU memory), sampleK (K > 0: the graph also picks the K highest logits on the device, and greedy and sampled decoding both use them: only K numbers
  * and K token ids come back per token; sampling is then limited to the K most likely tokens), prefillChunk (the tokens of the prompt per run, default 512, at most maxLen: halved
- * when a chunk does not fit in the device's memory; 1 feeds the prompt token by token, which is never the default), threads, and any other option of withBackend().
+ * when a chunk does not fit in the device's memory; 1 feeds the prompt token by token, which is never the default), threads, and any other backend option (Project::add()'s options).
  * Chunks and steps run the same graph, so its weights are on the device once. A backend that compiles per shape (pjrt) sees few sizes:
  * the chunk, then the rest of the prompt in powers of two, then 1.
  *
- * Slot pools (the model's setting slots => N, or 'auto': as many as fit in the device's memory next to the weights: CausalLM::config()): the generator serves N sequences at once. The states
+ * Slot pools (the model's setting slots: N, or 'auto': as many as fit in the device's memory next to the weights: CausalLM::__construct()): the generator serves N sequences at once. The states
  * are pools of N slots (CausalLM::decoder()'s batch form); each generate() takes a free slot before its first run and holds it until its last token, first
  * come first served: when every slot is taken, the generate() waits (inside a Fiber, through the waiter, Skein\waiter()) until one is free. The runs of
- * concurrent generate() calls in fibers coalesce into batches (dynamic batching, up to the model's max_batch rows a run: CausalLM::config()). A generator without fibers
+ * concurrent generate() calls in fibers coalesce into batches (dynamic batching, up to the model's maxBatch rows a run: CausalLM::__construct()). A generator without fibers
  * runs its sequences one after another. step(), feed() and reset() are for the one sequence of a generator without slots.
  */
 final class Generator
@@ -56,27 +56,51 @@ final class Generator
 
     public readonly CausalLM $model;
 
-    /** the model as it was given: its settings (CausalLM::config()) are the generator's */
+    /** the model as it was given: its settings (CausalLM::__construct(): its runtime) are the generator's */
     private CausalLM $source;
     /** the version of the model's settings last applied, the graph settings applied then, the generator's own defaults (max_batch_tokens with slots) */
     private int $seen = -1;
     private array $applied = [];
     private array $defaults = [];
-    /** its devices for the tuning of the model (CausalLM::tuned()): target ("backend:name") => the stage selector of config() */
+    /** its devices for the tuning of the model (CausalLM::tuned()): target ("backend:name") => the stage selector of settings() */
     private array $tuneAt = [];
     /** the numerics the step graph was made with (exact: without activation quantisations; otherwise with them, the graph's setting resolving them per device) */
     private string $builtNumerics = '';
-    /** makes the step graph of a model (for numerics changed by config()) */
+    /** makes the step graph of a model (for numerics the tuning changes), and where it runs (Project::add()'s backend and options) */
     private ?\Closure $build = null;
+    private array $where = [];
 
-    /** the step graph of $model made by $make, under the model's settings (kept to make it again when the model's numerics change) */
-    private function made(\Closure $make): Graph
+    /** the project the model runs in (its runtime: CausalLM::project()) */
+    private \Skein\Project $project;
+
+    /**
+     * the step graph of $model made by $make, added to the model's project on $backend with $opts under the model's settings (kept to make it again
+     * when the numerics change)
+     */
+    private function made(\Closure $make, string $backend, array $opts): Graph
     {
         $this->build = $make;
+        $this->where = ['backend' => $backend, 'options' => $backend === 'reference' ? [] : $opts];
         $this->builtNumerics = $this->model->numerics;
         $this->seen = -1;
         $this->applied = [];
-        return $make($this->model);
+        return $this->model->addTo($make($this->model), $this->where);
+    }
+
+    /** Project::add()'s named arguments of settings as libskein names them (max_batch => maxBatch ...) */
+    private static function addArgs(array $set): array
+    {
+        $r = [];
+        foreach ($set as $k => $v) if ($v !== null) $r[lcfirst(str_replace('_', '', ucwords($k, '_')))] = $v;
+        return $r;
+    }
+
+    /** the model's graph settings (Project::add()'s names) as libskein names them */
+    private static function snake(array $set): array
+    {
+        $r = [];
+        foreach ($set as $k => $v) $r[strtolower(preg_replace('/[A-Z]/', '_$0', $k))] = $v;
+        return $r;
     }
 
     /** the model's settings applied to the step graph when they changed (from the next batch): graph settings, numerics, slots */
@@ -87,15 +111,15 @@ final class Generator
         $num = $this->source->numerics;
         if (($num === 'exact') !== ($this->builtNumerics === 'exact') && $this->build !== null) {   // to or from exact: another step graph (the states stay)
             $this->model = $this->source->withNumerics($num);
-            $this->graph = $this->made($this->build);
+            $this->graph = $this->made($this->build, $this->where['backend'], $this->where['options']);
             $this->seen = $this->source->settingsVersion();
         }
-        $user = $this->source->graphSettings();
-        $tuned = [];   // the tuning's conclusions per device, under what config() sets: a device's numerics when the model's are 'auto', its max_batch
+        $user = self::snake($this->source->graphSettings());
+        $tuned = [];   // the tuning's conclusions per device, under what the model sets: a device's numerics when the model's are 'auto', its max_batch
         foreach ($this->tuneAt as $t => $sel) {
             $c = $this->source->tuned()[$t] ?? null;
             if (!$c) continue;
-            if ($num === 'auto' && $c['kernel'] !== 'mixed' && $this->source->setting('numerics') === null && !isset($user['stages'][$sel]['numerics'])) $tuned['stages'][$sel]['numerics'] = $c['kernel'];   // ('mixed': what 'auto' is at 'fastest')
+            if ($num === 'auto' && $c['kernel'] !== 'mixed' && $this->source->setting('numerics') === null && !isset($user['stages'][$sel]['numerics'])) $tuned['stages'][$sel]['numerics'] = $c['kernel'];   // ('mixed': what 'auto' is under prefer 'speed')
             if (!isset($user['max_batch']) && !isset($user['stages'][$sel]['max_batch'])) $tuned['stages'][$sel]['max_batch'] = $c['max_batch'];
         }
         $want = array_replace_recursive($this->defaults, $tuned, $user, ['numerics' => $num]);
@@ -107,22 +131,23 @@ final class Generator
                 $set[$k] = null;
             }
         }
-        if ($set) $this->graph->config($set);
+        if ($set && ($args = self::addArgs($set))) $this->project->add($this->graph, ...$args);
         $this->applied = $want;
         if ($this->slots > 0) $this->syncChunk();
     }
 
     /**
-     * The model's settings (CausalLM::config(): batching, max_batch, priority, matmul precision, slots, numerics ...) are the generator's: whoever holds
-     * the model configures it, and a change applies from the next batch. A GGUF model's numerics "auto" resolve per device, each pipeline stage for
-     * its own (config()['stages']).
+     * The model's runtime is the generator's: its project runs the step graph, under the model's settings (CausalLM::__construct(): name, rank,
+     * slots, batching, max_batch, prefer, matmul precision ...). A GGUF model's numerics "auto" resolve per device, each pipeline stage for its own
+     * (settings()['stages']).
      */
     public function __construct(CausalLM $model, public readonly int $maxLen = 2048, array $options = [])
     {
         if (isset($options['slots'])) {
-            throw new \InvalidArgumentException("slots is a setting of the model: \$model->config(['slots' => n])");
+            throw new \InvalidArgumentException("slots is a setting of the model: Skein\\models\\load(..., slots: n), Project::load(..., options: ['slots' => n])");
         }
         $this->source = $model;
+        $this->project = $model->project();
         $backend = $options['backend'] ?? (isset(\Skein\backends()['ggml']) ? 'ggml' : 'reference');
         if ($backend === 'ggml' && !isset($options['devices']) && ($p = $model->setting('project')) !== null && ($model->setting('devices') === 'any' || $p->movable())) {
             // a model the project may move: placed over its device and the project's other devices (the CPU last), so that the project can arrange it
@@ -164,10 +189,10 @@ final class Generator
         $stateDev = [];   // per state: the device it lives on (null: host memory)
         if (isset($opts['devices'])) {
             // placement: every state lives on the device of the stage that reads it and is updated in place there (no state crosses between host and device per step)
-            $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($maxLen, $this->embedInGraph, $this->sampleK)->withBackend($options['backend'] ?? 'auto', $opts));
+            $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($maxLen, $this->embedInGraph, $this->sampleK), $options['backend'] ?? 'auto', $opts);
             $this->state = $model->newState($maxLen);   // the plan for the tensors the runs will take
             $planInputs = ['position' => self::scalar(0)] + $this->state + ($this->embedInGraph ? ['tokens' => self::scalar(0)] : []);
-            $plan = $this->graph->placement($planInputs);
+            $plan = $this->project->placement($this->graph, $planInputs);
             $at = fn(array $i) => self::deviceOf($i['backend'], $i['device']);
             foreach (array_keys($model->newState(1)) as $k) {
                 $stateDev[$k] = isset($plan['inputs'][$k]) ? $at($plan['inputs'][$k]) : null;
@@ -175,7 +200,7 @@ final class Generator
             $one = count($plan['stages']) === 1 ? $at($plan['stages'][0]) : null;
             $this->device = $one;   // the small inputs and outputs: on the device of a one-stage plan, else in host memory
         } else {
-            $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($maxLen, $this->embedInGraph, $this->sampleK)->withBackend($backend, $backend === 'reference' ? [] : $opts));
+            $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($maxLen, $this->embedInGraph, $this->sampleK), $backend, $opts);
         }
         $this->state ??= $model->newState($maxLen);
         foreach ($this->state as $k => $t) {
@@ -230,7 +255,7 @@ final class Generator
         }
         $this->mtpK = $k;
         $this->embedInGraph = true;
-        $this->graph = $this->made(fn(CausalLM $m) => $m->speculative($this->maxLen, $k)->withBackend($backend, $backend === 'reference' ? [] : $opts));
+        $this->graph = $this->made(fn(CausalLM $m) => $m->speculative($this->maxLen, $k), $backend, $opts);
         $spec = $this->model->speculativeStateSpec($this->maxLen);
         $dev = fn(Tensor $t) => $this->device ? $t->to($this->device) : $t;
         $this->state = array_map($dev, $this->model->newState($this->maxLen, $spec));
@@ -266,7 +291,7 @@ final class Generator
         foreach (($this->spare ?? $this->state) as $name => $t) {
             $into["out.$name"] = $t;
         }
-        $this->graph->computeInto($into, ['tokens' => $this->tokenT, 'position' => $this->positionT, 'fixed' => $this->fixedT] + $this->state);
+        $this->project->computeInto($this->graph, $into, ['tokens' => $this->tokenT, 'position' => $this->positionT, 'fixed' => $this->fixedT] + $this->state);
         if ($this->spare !== null) {
             [$this->state, $this->spare] = [$this->spare, $this->state];
         }
@@ -318,21 +343,28 @@ final class Generator
         return $this->graph;
     }
 
-    /** the statistics of the graph it runs (Graph::stats(): its plans, dynamic batching) */
+    /** the statistics of the graph it runs (Project::stats(): its plans, dynamic batching) */
     public function stats(): array
     {
-        return $this->graph->stats();
+        return $this->project->stats($this->graph);
     }
 
     /**
-     * The settings this generator runs under, resolved: the model's (CausalLM::config()) as its step graph has them, with each pipeline stage's own
-     * under 'stages' once the first batch has run (its max_batch, max_batch_tokens and numerics resolved for its device). $model->config() takes
-     * them back to pin them.
+     * The settings this generator runs under, resolved: the model's as its step graph has them in the project (Project::settings(): batching,
+     * max_batch, max_batch_tokens, prefer, matmul_precision, deterministic, fused_kernels), with each pipeline stage's own under 'stages' (index or
+     * device => max_batch, max_batch_tokens, numerics: given, or tuned once the first batch has run), and the model's slots and numerics.
      */
-    public function config(): array
+    public function settings(): array
     {
         $this->sync();
-        return $this->graph->config() + ['slots' => $this->source->setting('slots'), 'numerics' => $this->source->numerics];
+        $r = [];
+        $stages = [];
+        foreach ($this->project->settings($this->graph) as $k => $e) {
+            if (preg_match('/^stage\.(.+)\.([a-z_]+)$/', $k, $m)) $stages[$m[1]][$m[2]] = $e['value'];   /* (a stage's own: 'stage.<index or device>.<key>') */
+            else $r[$k] = $e['value'] ?? null;
+        }
+        unset($r['devices'], $r['options'], $r['backend']);
+        return $r + ['stages' => $stages, 'slots' => $this->source->setting('slots'), 'numerics' => $this->source->numerics];
     }
 
     /** the bytes of one slot's states (every pool's row) */
@@ -356,7 +388,7 @@ final class Generator
         return $mem;
     }
 
-    /** the setting slots the pools were made for, and the backend and options to make them again (a new number of slots: CausalLM::config()) */
+    /** the setting slots the pools were made for, and the backend and options to make them again (slots changed: not since round 60, the settings are the model's from its start) */
     private int|string|null $slotsSetting = null;
     private array $slotArgs = [];
     /** the prompt tokens per run asked for (option prefillChunk) */
@@ -372,7 +404,7 @@ final class Generator
             // a pipeline (placement over several devices): each stage holds the pools of its own layers on its device; a sequence takes a slot in every
             // stage, so the slots are as many as the stage with the least room has (the per-stage count's minimum). The stages are planned for one row of
             // one token (libskein plans a pipeline so), and so are they here: the plan says where each pool lives
-            $plan = $this->model->decoder($this->maxLen, $this->embedInGraph, $this->sampleK, 1)->withBackend($backend, $opts)->placement($this->slotPlanInputs(1));
+            $plan = (new \Skein\Project(backend: $backend, options: $opts))->placement($this->model->decoder($this->maxLen, $this->embedInGraph, $this->sampleK, 1), $this->slotPlanInputs(1));
             $avail = [];
             foreach ($plan['stages'] as $st) {
                 if (!empty($st['host_in_place'])) continue;   // (a gather on the host: part of the pipeline stage after it)
@@ -407,7 +439,7 @@ final class Generator
         // pools (the generator's default; a pipeline: per stage, what that stage's device holds); a prompt goes in chunks of at most that many tokens, so a
         // run of several prompts is bounded too
         unset($this->defaults['max_batch_tokens'], $this->defaults['stages']);
-        if ($this->source->setting('max_batch_tokens') === null && !isset($opts['max_batch_tokens'])) {
+        if ($this->source->setting('maxBatchTokens') === null && !isset($opts['max_batch_tokens'])) {
             if ($tokensFor !== null) {
                 foreach ($tokensFor as $i => $t) $this->defaults['stages'][$i]['max_batch_tokens'] = $t;
                 $this->defaults['max_batch_tokens'] = min($tokensFor);
@@ -421,7 +453,7 @@ final class Generator
                 $this->defaults['max_batch_tokens'] = $tokens;
             }
         }
-        $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($this->maxLen, $this->embedInGraph, $this->sampleK, $this->slots)->withBackend($backend, $backend === 'reference' ? [] : $opts));
+        $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($this->maxLen, $this->embedInGraph, $this->sampleK, $this->slots), $backend, $opts);
         $spec = [];
         foreach ($this->model->stateSpec($this->maxLen) as $name => [$dt, $shape]) {
             $shape[0] = $slots;
@@ -429,7 +461,7 @@ final class Generator
         }
         $this->state = null;
         if (isset($opts['devices'])) {   // every pool on the device of the stage that reads it (written in place there)
-            $plan = $this->graph->placement($this->slotPlanInputs($slots));
+            $plan = $this->project->placement($this->graph, $this->slotPlanInputs($slots));
             foreach (array_keys($spec) as $k) $stateDev[$k] = isset($plan['inputs'][$k]) ? self::deviceOf($plan['inputs'][$k]['backend'], $plan['inputs'][$k]['device']) : null;
         }
         $this->state = [];
@@ -460,7 +492,7 @@ final class Generator
     /** slot pools: the tokens of a run (max_batch_tokens as the graph has it) bound the prompt's chunks */
     private function syncChunk(): void
     {
-        $this->maxBatchTokens = (int)$this->graph->config()['max_batch_tokens'];
+        $this->maxBatchTokens = (int)($this->project->settings($this->graph)['max_batch_tokens']['value'] ?? 0);
         $this->chunk = max(1, min($this->chunkAsked, $this->maxLen, $this->maxBatchTokens > 0 ? $this->maxBatchTokens : PHP_INT_MAX));
     }
 
@@ -476,7 +508,7 @@ final class Generator
         }
         $this->sync();
         if ($n > $this->slots) {
-            throw new \Skein\DoesNotFitException("$n slots asked of a pool of {$this->slots}: ask for fewer, or set more on the model (\$model->config(['slots' => $n]))");
+            throw new \Skein\DoesNotFitException("$n slots asked of a pool of {$this->slots}: ask for fewer, or load the model with more (slots: $n)");
         }
         if (count($this->freeSlots) < $n || $this->slotWaiters) {
             $waiter = \Skein\waiter();
@@ -580,7 +612,7 @@ final class Generator
             $inputs['tokens'] = Buffer::fromString(pack('q*', ...$tokens))->view(DType::Int64, [1, $n]);
         } else {
             $rows = $this->model->weights->rows($this->model->embeddingTable(), $tokens, [1, $n, $this->model->hiddenSize()]);
-            if ($rows->dtype !== $this->model->dtype) $rows = (new Graph(['e' => \Skein\cast($rows, $this->model->dtype)]))->withBackend('reference')->compute([])[0];
+            if ($rows->dtype !== $this->model->dtype) $rows = \Skein\internal\reference()->compute(new Graph(['e' => \Skein\cast($rows, $this->model->dtype)]))[0];
             $inputs['embeds'] = $rows;
         }
         $into = [];
@@ -596,7 +628,7 @@ final class Generator
         } else {
             $into['next'] = $seq->nextT;
         }
-        $this->graph->computeInto($into, $inputs);
+        $this->project->computeInto($this->graph, $into, $inputs);
         $seq->position += $n;
         return $want === 'next' ? (int)$seq->nextT[0] : 0;
     }
@@ -616,13 +648,12 @@ final class Generator
     public function reset(): void
     {
         $this->position = 0;
-        if ($this->device && $this->io === null && ($p = $this->source->setting('project')) !== null && $this->mtpK === 0 && $this->slots === 0) {
+        if ($this->device && $this->io === null && $this->source->setting('project') !== null && $this->mtpK === 0 && $this->slots === 0) {
             // a model in a project: the states are zeroed by a run of the project, in its turn (a copy to the device would wait, blocking
             // every fiber, for the run in flight there)
-            $this->zeroGraph ??= (new Graph(array_map(fn(Tensor $t) => \Skein\full($t->shape->toArray(), 0, $t->dtype), $this->state)))
-                ->withBackend('ggml', ['device' => $this->device->name])
-                ->withProject($p, $this->source->setting('name') ?? 'model', $this->source->setting('rank') ?? 'normal');
-            $this->zeroGraph->computeInto($this->state, []);
+            $this->zeroGraph ??= $this->model->addTo(new Graph(array_map(fn(Tensor $t) => \Skein\full($t->shape->toArray(), 0, $t->dtype), $this->state)),
+                ['backend' => 'ggml', 'options' => ['device' => $this->device->name]]);
+            $this->project->computeInto($this->zeroGraph, $this->state, []);
             return;
         }
         foreach ($this->model->newState($this->maxLen) as $k => $fresh) {
@@ -643,7 +674,7 @@ final class Generator
             $x = new \Skein\Input('row', $row->dtype, [$h]);
             return new Graph(['e' => \Skein\cast(\Skein\reshape($x, [1, 1, $h]), $dt)]);   // computed by the reference backend: a row is 10 KB
         })();
-        return $this->embedGraph->withBackend('reference')->compute(['row' => $row])[0];
+        return \Skein\internal\reference()->compute($this->embedGraph, ['row' => $row])[0];
     }
 
     /**
@@ -673,7 +704,7 @@ final class Generator
     private function run(array $tokens, bool $logits = false): ?int
     {
         if ($this->slots > 0) {
-            throw new \LogicException("step() and feed() drive one sequence, and this Generator serves a pool of {$this->slots} slots (the model's setting slots): use generate(), or make the Generator after \$model->config(['slots' => null])");
+            throw new \LogicException("step() and feed() drive one sequence, and this Generator serves a pool of {$this->slots} slots (the model's setting slots): use generate(), or make the Generator of a model loaded without slots");
         }
         $this->sync();
         $n = count($tokens);
@@ -688,7 +719,7 @@ final class Generator
         } else {
             $rows = $n === 1 ? $this->embedRow($tokens[0])
                 : $this->model->weights->rows($this->model->embeddingTable(), $tokens, [1, $n, $this->model->hiddenSize()]);   // (read and dequantised in one go)
-            if ($n > 1 && $rows->dtype !== $this->model->dtype) $rows = (new Graph(['e' => \Skein\cast($rows, $this->model->dtype)]))->withBackend('reference')->compute([])[0];
+            if ($n > 1 && $rows->dtype !== $this->model->dtype) $rows = \Skein\internal\reference()->compute(new Graph(['e' => \Skein\cast($rows, $this->model->dtype)]))[0];
             $this->put($this->embedsOf($n), $rows);
             $inputs['embeds'] = $this->embedsOf($n);
         }
@@ -711,12 +742,12 @@ final class Generator
         } else {
             $into['next'] = $this->nextT;
         }
-        $this->graph->computeInto($into, $inputs);
+        $this->project->computeInto($this->graph, $into, $inputs);
         if ($this->settle > 0) {
             // the plan the placement runs for states already in device memory can put a stage boundary a layer away from the plan made for the
             // fresh states (the memory and the moves it counts differ): the states follow it, else one would cross between devices at every step
             $this->settle--;
-            $plan = $this->graph->placement();
+            $plan = $this->project->placement($this->graph);
             $moved = false;
             foreach ($this->state as $k => $t) {
                 $want = isset($plan['inputs'][$k]) ? self::deviceOf($plan['inputs'][$k]['backend'], $plan['inputs'][$k]['device']) : null;

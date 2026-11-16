@@ -16,9 +16,13 @@ use Buffers\{Buffer, DType, Tensor};
 })();
 require __DIR__ . '/../vendor/autoload.php';
 
-/* the tests compare exact meanings (the reference, PyTorch in Float32/Float64, finite differences): the priority 'accurate' (Float32 products at
- * 'highest', no fused kernels, deterministic), not the default; a test that measures another setting says so */
-Skein\Context::setDefault(new Skein\Context(priority: 'accurate'));
+/* the tests compare exact meanings (the reference, PyTorch in Float32/Float64, finite differences): prefer 'accuracy' (Float32 products at
+ * 'highest', no fused kernels, deterministic), not the default project's 'speed'; a test that measures another setting makes its own Project */
+function P(): Skein\Project
+{
+    static $p;
+    return $p ??= new Skein\Project(prefer: 'accuracy');
+}
 
 $GLOBALS['__t'] = ['pass' => 0, 'fail' => 0];
 
@@ -59,11 +63,11 @@ function I(array $flat, ?array $shape = null, DType $dt = DType::Int64): Tensor
     return Buffer::fromString(pack($dt === DType::Int64 ? 'q*' : 'l*', ...$flat))->view($dt, $shape);
 }
 
-/** the flat list of a tensor or expression (computed with the default backend) */
+/** the flat list of a tensor or expression (computed in P()) */
 function flat(Tensor|Skein\Expression $x): array
 {
-    $t = $x instanceof Tensor ? $x : $x->compute();
-    $t = Skein\contiguous($t)->compute();
+    $t = $x instanceof Tensor ? $x : P()->compute($x);
+    $t = P()->compute(Skein\contiguous($t));
     $out = [];
     $walk = function ($v) use (&$out, &$walk) {
         if (is_array($v)) { foreach ($v as $e) { $walk($e); } } else { $out[] = $v; }

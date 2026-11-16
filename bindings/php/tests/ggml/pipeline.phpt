@@ -1,11 +1,11 @@
 --TEST--
-ggml: pipelines (a placement over several devices, each stage a graph with its own coalescing queue and limits): results equal the graph on one device at B=1, B=2 and for many rows, whatever the per-stage limits (config stages: by index or by device; config() gives each stage's resolved limits by index); a call larger than a stage's limit runs there in passes, handed on pass by pass; a call that fits a stage's limit is held there until its rows have arrived and runs as one pass (ggml/pipeline3.phpt: three stages); concurrent calls interleave in a stage and each gets its own rows in its order; first come, first served; placement() of a graph with a symbolic batch reads the sizes of the inputs given (tensors)
+ggml: pipelines (a placement over several devices, each stage a graph with its own coalescing queue and limits): results equal the graph on one device at B=1, B=2 and for many rows, whatever the per-stage limits (add(stages: ...) by index or by device); a call larger than a stage's limit runs there in passes, handed on pass by pass; a call that fits a stage's limit is held there until its rows have arrived and runs as one pass (ggml/pipeline3.phpt: three stages); concurrent calls interleave in a stage and each gets its own rows in its order; first come, first served; placement() of a graph with a symbolic batch reads the sizes of the inputs given (tensors)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || count(Skein\backends()['ggml'] ?? []) < 2) die('skip needs the ggml plugin with two devices'); ?>
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{add, matmul, tanh, sigmoid, exp, set_waiter};
 
 function F(array $v, array $shape): Buffers\Tensor { return Buffer::fromString(pack('f*', ...$v))->view(DType::Float32, $shape); }
@@ -47,69 +47,70 @@ for ($i = 0; $i < 3; $i++) $b = sigmoid(add(matmul($b, $m), 0.02));
 $c = $b;
 for ($i = 0; $i < 3; $i++) $c = exp(add(matmul($c, $m), -4.0));
 $opts = ['async_min_ns' => 0];
-$plain = (new Graph(['y' => $c]))->withBackend('ggml', $opts + ['device' => $cpu]);
-$two = (new Graph(['y' => $c]))->withBackend('auto', $opts + ['devices' => ["ggml:$d0", "ggml:$d1"], 'placement' => 'pipeline', 'pins' => ['tanh' => "ggml:$d0", 'sigmoid' => "ggml:$d1", 'exp' => "ggml:$d1"]]);
+$g = new Graph(['y' => $c]);
+$plain = new Project(backend: 'ggml', options: $opts + ['device' => $cpu]);
+$mk = fn() => new Project(backend: 'auto', options: $opts + ['devices' => ["ggml:$d0", "ggml:$d1"], 'placement' => 'pipeline', 'pins' => ['tanh' => "ggml:$d0", 'sigmoid' => "ggml:$d1", 'exp' => "ggml:$d1"]]);
+$two = $mk();
 $rows = fn(int $b, int $k = 0) => F(array_map(fn($i) => cos($i * 0.1 + $k), range(0, $b * $n - 1)), [$b, $n]);
 $host = fn($t) => $t->to(\Buffers\CpuDevice::get())->jsonSerialize();
-$want = fn(int $b, int $k = 0) => $host($plain->compute(['x' => $rows($b, $k)])[0]);
+$want = fn(int $b, int $k = 0) => $host($plain->compute($g, ['x' => $rows($b, $k)])[0]);
 $same = function ($got, $want) {   /* (the stages' products: ggml-cuda's Float32 products are TF32-class at precision medium) */
     if (count($got) !== count($want)) return 'rows ' . count($got) . ' != ' . count($want);
     $d = 0;
     foreach ($got as $i => $r) foreach ($r as $j => $v) $d = max($d, abs($v - $want[$i][$j]));
     return $d < 2e-3 ? 'same' : "differs by $d";
 };
-$delta = function (Graph $g, array $before) {
+/* (add() starts a recipe's counters afresh: before its next run it has no pipeline yet) */
+$stages = fn(Project $p) => $p->stats($g)['pipeline']['stages'] ?? [['passes' => 0, 'rows' => 0], ['passes' => 0, 'rows' => 0]];
+$delta = function (Project $p, array $before) use ($g) {
     $out = [];
-    foreach ($g->stats()['pipeline']['stages'] as $i => $s) $out[] = ($s['passes'] - $before[$i]['passes']) . '/' . ($s['rows'] - $before[$i]['rows']);
+    foreach ($p->stats($g)['pipeline']['stages'] as $i => $s) $out[] = ($s['passes'] - $before[$i]['passes']) . '/' . ($s['rows'] - $before[$i]['rows']);
     return implode(' ', $out);
 };
 
 echo "== placement() of a symbolic batch reads the inputs' sizes\n";
-$pl = $two->placement(['x' => $rows(3)]);
+$pl = $two->placement($g, ['x' => $rows(3)]);
 echo count($pl['stages'] ?? []) >= 2 ? "two stages\n" : json_encode($pl) . "\n";
 
 echo "== two stages, blocking: B=1, B=2, 16 rows\n";
-foreach ([1, 2, 16] as $B) echo "B=$B ", $same($host($two->compute(['x' => $rows($B, $B)])[0]), $want($B, $B)), "\n";
-$st = $two->stats()['pipeline'];
+foreach ([1, 2, 16] as $B) echo "B=$B ", $same($host($two->compute($g, ['x' => $rows($B, $B)])[0]), $want($B, $B)), "\n";
+$st = $two->stats($g)['pipeline'];
 echo count($st['stages']), " stages: ", implode(', ', array_map(fn($s) => $s['device'], $st['stages'])) === "$d0, $d1" ? 'on their devices' : json_encode($st), "\n";
 
 echo "== 16 rows through limits 2 then 32: 8 passes, handed on pass by pass, one pass of 16 at the second stage\n";
-$two->config(['stages' => [0 => ['max_batch' => 2], 1 => ['max_batch' => 32]]]);
-$s0 = $two->stats()['pipeline']['stages'];
-echo $same($host($two->compute(['x' => $rows(16, 7)])[0]), $want(16, 7)), " (passes/rows per stage: ", $delta($two, $s0), ")\n";
+$two->add($g, stages: [0 => ['max_batch' => 2], 1 => ['max_batch' => 32]]);
+$s0 = $stages($two);
+echo $same($host($two->compute($g, ['x' => $rows(16, 7)])[0]), $want(16, 7)), " (passes/rows per stage: ", $delta($two, $s0), ")\n";
 
 echo "== unequal limits 2 and 4 (by device): B=1, B=2, and six concurrent calls\n";
-$two->config(['stages' => [0 => ['max_batch' => null], 1 => ['max_batch' => null], $d0 => ['max_batch' => 2], $d1 => ['max_batch' => 4]]]);
-$cs = [];
-foreach ($two->config()['stages'] as $k => $v) $cs[str_replace([$d0, $d1], ['D0', 'D1'], (string)$k)] = $v;
-ksort($cs);
-echo json_encode($cs), "\n";
-foreach ([1, 2] as $B) echo "B=$B ", $same($host($two->compute(['x' => $rows($B, 10 + $B)])[0]), $want($B, 10 + $B)), "\n";
-[$res] = run_fibers(array_map(fn($k) => fn() => $host($two->compute(['x' => $rows(1 + $k % 3, 20 + $k)])[0]), range(0, 5)));
+$two = $mk();   // (a stage's setting cannot be cleared by add(): a project of its own for the limits by device)
+$two->add($g, stages: [$d0 => ['max_batch' => 2], $d1 => ['max_batch' => 4]]);
+foreach ([1, 2] as $B) echo "B=$B ", $same($host($two->compute($g, ['x' => $rows($B, 10 + $B)])[0]), $want($B, 10 + $B)), "\n";
+[$res] = run_fibers(array_map(fn($k) => fn() => $host($two->compute($g, ['x' => $rows(1 + $k % 3, 20 + $k)])[0]), range(0, 5)));
 $ok = 0;
 foreach ($res as $k => $r) $ok += $same($r, $want(1 + $k % 3, 20 + $k)) === 'same';
 echo "six calls: $ok of 6 the same\n";
 
 echo "== two concurrent calls (16 rows, 3 rows) through limits 2 then 32: each its own rows, in order; the second stage merges them\n";
-$two->config(['stages' => [$d0 => ['max_batch' => 2], $d1 => ['max_batch' => 32]]]);
-$s0 = $two->stats()['pipeline']['stages'];
-[$res] = run_fibers([fn() => $host($two->compute(['x' => $rows(16, 30)])[0]), fn() => $host($two->compute(['x' => $rows(3, 31)])[0])]);
+$two->add($g, stages: [$d0 => ['max_batch' => 2], $d1 => ['max_batch' => 32]]);
+$s0 = $stages($two);
+[$res] = run_fibers([fn() => $host($two->compute($g, ['x' => $rows(16, 30)])[0]), fn() => $host($two->compute($g, ['x' => $rows(3, 31)])[0])]);
 echo "16 rows: ", $same($res[0], $want(16, 30)), "; 3 rows: ", $same($res[1], $want(3, 31)), "\n";
-$s1 = $two->stats()['pipeline']['stages'];
+$s1 = $stages($two);
 echo "first stage: ", $s1[0]['rows'] - $s0[0]['rows'], " rows in ", $s1[0]['passes'] - $s0[0]['passes'], " passes\n";
 echo "second stage: ", $s1[1]['rows'] - $s0[1]['rows'], " rows, ", $s1[1]['passes'] - $s0[1]['passes'] <= 3 ? 'in at most 3 passes' : 'in ' . ($s1[1]['passes'] - $s0[1]['passes']) . ' passes', "\n";
 
 echo "== first come, first served: three equal calls through limit 1 finish in their order\n";
-$two->config(['stages' => [$d0 => ['max_batch' => 1], $d1 => ['max_batch' => 1]]]);
-[$res, $order] = run_fibers(array_map(fn($k) => fn() => $host($two->compute(['x' => $rows(1, 40 + $k)])[0]), range(0, 2)));
+$two->add($g, stages: [$d0 => ['max_batch' => 1], $d1 => ['max_batch' => 1]]);
+[$res, $order] = run_fibers(array_map(fn($k) => fn() => $host($two->compute($g, ['x' => $rows(1, 40 + $k)])[0]), range(0, 2)));
 echo json_encode($order), "\n";
 
 echo "== many short calls of two fibers (a run's completion signals its caller after it is done: a caller woken before saw it running and waited for good)\n";
-$two->config(['stages' => [$d0 => ['max_batch' => null], $d1 => ['max_batch' => null]]]);
+$two = $mk();
 $one = $rows(1, 60);
 $bad = 0;
 for ($round = 0; $round < 1000; $round++) {
-    [$res] = run_fibers([fn() => $two->compute(['x' => $one])[0], fn() => $two->compute(['x' => $one])[0]]);
+    [$res] = run_fibers([fn() => $two->compute($g, ['x' => $one])[0], fn() => $two->compute($g, ['x' => $one])[0]]);
     if ($round % 250 === 0) $bad += ($same($host($res[0]), $want(1, 60)) !== 'same') + ($same($host($res[1]), $want(1, 60)) !== 'same');
 }
 echo "1000 rounds, $bad wrong\n";
@@ -126,7 +127,6 @@ B=16 same
 == 16 rows through limits 2 then 32: 8 passes, handed on pass by pass, one pass of 16 at the second stage
 same (passes/rows per stage: 8/16 1/16)
 == unequal limits 2 and 4 (by device): B=1, B=2, and six concurrent calls
-{"0":{"max_batch":2,"max_batch_tokens":0},"1":{"max_batch":4,"max_batch_tokens":0},"D0":{"max_batch":2},"D1":{"max_batch":4}}
 B=1 same
 B=2 same
 six calls: 6 of 6 the same

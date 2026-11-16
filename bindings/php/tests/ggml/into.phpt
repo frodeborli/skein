@@ -5,13 +5,13 @@ ggml: a result computed into a destination in the device's memory is written the
 --FILE--
 <?php
 use Buffers\{Buffer, CpuDevice, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 foreach (Skein\backends()['ggml'] as $name) {
     $d = new Skein\ggml\Device($name);
     $x = new Input('x', DType::Float32, [4]);
-    $g = (new Graph(['y' => $x * 2.0]))->withBackend('ggml', ['device' => $name]);
+    $g = new Graph(['y' => $x * 2.0]);
     $dst = Buffer::fromString(str_repeat("\0", 16))->view(DType::Float32, [4])->to($d);
-    $g->computeInto(['y' => $dst], ['x' => Buffer::fromString(pack('g*', 1, 2, 3, 4))->view(DType::Float32, [4])]);
+    (new Project(backend: 'ggml', options: ['device' => $name]))->computeInto($g, ['y' => $dst], ['x' => Buffer::fromString(pack('g*', 1, 2, 3, 4))->view(DType::Float32, [4])]);
     echo $name, ': ', json_encode(array_values(unpack('g*', $dst->to(CpuDevice::get())->buffer->toString()))), "\n";
 }
 ?>

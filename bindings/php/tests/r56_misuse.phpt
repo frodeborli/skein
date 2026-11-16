@@ -14,22 +14,23 @@ function refuses(string $what, callable $f): void
     catch (Throwable $e) { if ($e instanceof ArgumentCountError || $e instanceof TypeError && !str_contains($e->getMessage(), 'Skein')) $bad[] = "$what: " . get_class($e) . ': ' . $e->getMessage(); }
 }
 $x23 = fn() => Buffer::fromString(pack('g*', 1, 2, 3, 4, 5, 6))->view(DType::Float32, [2, 3]);
-$g = (new Graph([Skein\exp(new Input('x', DType::Float32, [2, 3]))]))->withBackend('reference');
+$ref = new Skein\Project(backend: 'reference');
+$g = new Graph([Skein\exp(new Input('x', DType::Float32, [2, 3]))]);
 /* computeInto(): a destination of another shape or dtype, or read-only (round 56: written, or accepted) */
-refuses('computeInto() of the wrong shape', fn() => $g->computeInto([Buffer::fromString(str_repeat("\0", 16))->view(DType::Float32, [4])], ['x' => $x23()]));
-refuses('computeInto() of the wrong dtype', fn() => $g->computeInto([Buffer::fromString(str_repeat("\0", 48))->view(DType::Float64, [2, 3])], ['x' => $x23()]));
+refuses('computeInto() of the wrong shape', fn() => $ref->computeInto($g, [Buffer::fromString(str_repeat("\0", 16))->view(DType::Float32, [4])], ['x' => $x23()]));
+refuses('computeInto() of the wrong dtype', fn() => $ref->computeInto($g, [Buffer::fromString(str_repeat("\0", 48))->view(DType::Float64, [2, 3])], ['x' => $x23()]));
 $ro = Buffer::fromString(str_repeat("\0", 24), false);
-refuses('computeInto() of a read-only destination', fn() => $g->computeInto([$ro->view(DType::Float32, [2, 3])], ['x' => $x23()]));
+refuses('computeInto() of a read-only destination', fn() => $ref->computeInto($g, [$ro->view(DType::Float32, [2, 3])], ['x' => $x23()]));
 if ($ro->toString() !== str_repeat("\0", 24)) $bad[] = 'a read-only destination was written';
 /* unknown backends and devices, budgets */
 refuses("eager('nope')", fn() => Skein\eager('nope'));
 refuses("setBudget(device, 'banana')", fn() => (new Skein\Project())->setBudget('ggml-cuda:0', 'banana'));
 refuses("setBudget(device, '99999999999999999999G')", fn() => (new Skein\Project())->setBudget('ggml-cuda:0', '99999999999999999999G'));
 /* a value larger than the machine's memory: refused before it is allocated (macOS gave the calloc(), and the run crashed) */
-refuses('a broadcast to 2^41 elements', fn() => (new Graph([Skein\neg(Skein\broadcast_to(new Input('s', DType::Float32, []), [1 << 20, 1 << 21]))]))->withBackend('reference')->compute(['s' => Buffer::fromString(pack('g', 1.5))->view(DType::Float32, [])]));
+refuses('a broadcast to 2^41 elements', fn() => $ref->compute(new Graph([Skein\neg(Skein\broadcast_to(new Input('s', DType::Float32, []), [1 << 20, 1 << 21]))]), ['s' => Buffer::fromString(pack('g', 1.5))->view(DType::Float32, [])]));
 /* attention() of 0 key heads: a division by zero in its decomposition (SIGFPE) */
 $q = new Input('q', DType::Float32, [1, 2, 4, 16]); $k = new Input('k', DType::Float32, [1, 0, 4, 16]);
-refuses('attention() of 0 key heads', fn() => (new Graph([Skein\attention($q, $k, $k, causal: true)]))->withBackend('reference')->compute(['q' => Buffer::fromString(str_repeat("\0", 512))->view(DType::Float32, [1, 2, 4, 16]), 'k' => Buffer::fromString('')->view(DType::Float32, [1, 0, 4, 16])]));
+refuses('attention() of 0 key heads', fn() => $ref->compute(new Graph([Skein\attention($q, $k, $k, causal: true)]), ['q' => Buffer::fromString(str_repeat("\0", 512))->view(DType::Float32, [1, 2, 4, 16]), 'k' => Buffer::fromString('')->view(DType::Float32, [1, 0, 4, 16])]));
 
 /* files */
 $dir = sys_get_temp_dir() . '/skein-r56-' . getmypid();
@@ -71,7 +72,7 @@ $p = $file($one([]), 'safetensors');
 $v1 = Skein\load($p);
 file_put_contents($p, $st(['a' => ['dtype' => 'F32', 'shape' => [4, 6], 'data_offsets' => [0, 96]]], pack('g*', ...range(101, 124))));
 $v2 = Skein\load($p);
-$val = fn(Graph $l) => $l->withBackend('reference')->compute([])[0]->toArray()[0][0];
+$val = fn(Graph $l) => $ref->compute($l, [])[0]->toArray()[0][0];
 if (($a = $val($v1)) !== 1.0 || ($b = $val($v2)) !== 101.0) $bad[] = "a file rewritten in place: $a, $b";
 exec('rm -rf ' . escapeshellarg($dir));
 echo $bad ? implode("\n", $bad) . "\n" : "every misuse refused\n";

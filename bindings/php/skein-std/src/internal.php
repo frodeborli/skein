@@ -46,3 +46,10 @@ function scan_shifted(callable $op, Tensor|Expression $x, int $axis): Expression
     }
     return $x + 0;
 }
+
+/** a project that runs on the reference backend (small host-side computations of the library: a cast of a row, a table's statistics) */
+function reference(): \Skein\Project
+{
+    static $p = null;
+    return $p ??= new \Skein\Project(backend: 'reference');
+}

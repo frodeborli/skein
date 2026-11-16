@@ -25,21 +25,21 @@ foreach ($cases as $name => $f) {
     $g = new Graph($outs);
     $mesh = str_contains($name, '2x2') ? '2x2' : '4';
     $ins = array_intersect_key(['x' => $X, 'w' => $W], $g->inputs);
-    $want = $g->withBackend('reference')->compute($ins);
-    $gp = $g->withBackend('pjrt', ['device' => 'pjrt-cpu:0', 'mesh' => $mesh]);
-    $got = $gp->compute($ins);
+    $want = (new Skein\Project(backend: 'reference'))->compute($g, $ins);
+    $gp = new Skein\Project(backend: 'pjrt', options: ['device' => 'pjrt-cpu:0', 'mesh' => $mesh]);
+    $got = $gp->compute($g, $ins);
     $err = 0.0;
     foreach ($want as $k => $t) foreach (array_map(null, $flat($t), $flat($got[$k])) as [$a, $b]) $err = max($err, abs($a - $b) / (1 + abs($a)));
-    $info = $gp->stats()['plans'][0]['backend_info'] ?? [];
+    $info = $gp->stats($g)['plans'][0]['backend_info'] ?? [];
     printf("%s: %s (%d partitions)\n", $name, $err < 1e-5 ? 'the same' : "off by $err", $info['partitions'] ?? 1);
 }
 $in = Buffer::fromString(pack('g*', ...range(1, 8)))->view(DType::Float32, [8]);
 $dst = (new Buffer(32))->view(DType::Float32, [8]);
-(new Graph(['y' => shard(new Input('v', DType::Float32, [8]), [0]) * 2.0]))->withBackend('pjrt', ['device' => 'pjrt-cpu:0', 'mesh' => '4'])->computeInto(['y' => $dst], ['v' => $in]);
+(new Skein\Project(backend: 'pjrt', options: ['device' => 'pjrt-cpu:0', 'mesh' => '4']))->computeInto(new Graph(['y' => shard(new Input('v', DType::Float32, [8]), [0]) * 2.0]), ['y' => $dst], ['v' => $in]);
 echo 'computeInto: ', json_encode($dst->toArray()), "\n";
 foreach ([['4', fn() => shard(new Input('v', DType::Float32, [6]), [0])], ['8', fn() => shard(new Input('v', DType::Float32, [8]), [0])], ['2x', fn() => shard(new Input('v', DType::Float32, [8]), [0])],
     ['4', fn() => shard(new Input('v', DType::Float32, [8]), [1])]] as [$mesh, $f])
-    try { (new Graph(['y' => $f() + 1.0]))->withBackend('pjrt', ['device' => 'pjrt-cpu:0', 'mesh' => $mesh])->compute(['v' => (new Buffer(64))->view(DType::Float32, [$f()->shape->toArray()[0]])]); echo "no error\n"; }
+    try { (new Skein\Project(backend: 'pjrt', options: ['device' => 'pjrt-cpu:0', 'mesh' => $mesh]))->compute((new Graph(['y' => $f() + 1.0])), ['v' => (new Buffer(64))->view(DType::Float32, [$f()->shape->toArray()[0]])]); echo "no error\n"; }
     catch (Throwable $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
 try { shard($x, [0]); } catch (Throwable $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
 ?>

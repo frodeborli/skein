@@ -12,7 +12,7 @@ t('gguf: the tiny Llama exported (F32, query and key permuted to llama.cpp\'s ro
             && abs($g->metadata['llama.attention.layer_norm_rms_epsilon'] - 1e-5) < 1e-12 && $g->metadata['general.file_type'] === 0, 'metadata');
         check(!isset($g->tensors['output.weight']) && $g->tensors['blk.0.attn_q.weight']['shape'] === [64, 64] && $g->tensors['blk.1.attn_k.weight']['typeName'] === 'F32', 'tensors');
         $exp = json_decode(file_get_contents("$dir/expected.json"), true);
-        $gen = new Skein\models\Generator(Skein\models\load($f), 16, ['backend' => 'reference']);
+        $gen = new Skein\models\Generator(Skein\models\load($f, project: P()), 16, ['backend' => 'reference']);
         $greedy = [];
         foreach ($exp['tokens'] as $i => $tk) if ($i === count($exp['tokens']) - 1) $gen->step($tk, true); else $greedy[] = $gen->step($tk);
         $logits = flat($gen->logits());

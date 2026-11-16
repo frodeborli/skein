@@ -28,7 +28,8 @@ foreach (['reference' => ['reference', []], 'highest' => ['pjrt', ['matmul_preci
     foreach ($d['cases'] as $case => [$names, $lr, $steps]) {
         $opt = new Adam($lr);
         $pp = array_intersect_key($p, array_flip($names));
-        $g = $opt->graph($case === 'regression' ? $l1 : $l2, $pp)->withBackend($be, $o);
+        $opt->project = new Skein\Project(backend: $be, options: $o);
+        $g = $opt->graph($case === 'regression' ? $l1 : $l2, $pp);
         $vals = []; foreach ($names as $k) $vals[$k] = $t($d['init'][$k], $d['shapes'][$k]);
         $st = $opt->state($vals);
         for ($s = 0; $s < $steps; $s++) $loss = $opt->step($g, $vals, $st, $s + 1, array_intersect_key($data, $g->inputs));

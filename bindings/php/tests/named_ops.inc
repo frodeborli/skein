@@ -92,11 +92,11 @@ function named_ops_check(array $targets, array $known = []): void
         foreach ($in as $k => $t) $I[$k] = new Input($k, $t->dtype, $t->shape->toArray());
         $outs = $fn($I);
         $g = new Graph(array_combine(array_map(fn($k) => "o$k", array_keys($outs)), $outs));
-        $want = array_map('nop_flat', $g->withBackend('reference')->compute($in));
+        $want = array_map('nop_flat', (new Skein\Project(backend: 'reference'))->compute($g, $in));
         foreach ($targets as $label => [$be, $opts]) {
             if (in_array("$name@$label", $known, true)) { $kn++; continue; }
             $n++;
-            try { $got = array_map('nop_flat', $g->withBackend($be, $opts)->compute($in)); }
+            try { $got = array_map('nop_flat', (new Skein\Project(backend: $be, options: $opts))->compute($g, $in)); }
             catch (Throwable $e) { if (str_contains($e->getMessage(), 'at matmul precision')) continue;   /* (declined by the precision contract: ggml-metal's batched Float32 products) */
                 $bad++; echo "$name on $label: ", get_class($e), ': ', substr($e->getMessage(), 0, 200), "\n"; continue; }
             foreach ($want as $k => $w) {

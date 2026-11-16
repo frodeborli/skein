@@ -21,8 +21,17 @@ final class StableDiffusion
     private Weights $te, $un, $va;
     private array $teConfig, $unConfig, $vaConfig, $scheduler;
 
-    public function __construct(public readonly string $dir)
+    /** the graphs added to the project (each once: under the model's name, rank and settings) */
+    private \WeakMap $added;
+
+    /**
+     * $project: the model's runtime (null: the default project): its graphs run there under $name ('<name>.text', '.unet', '.vae'; default
+     * 'stable-diffusion'), $rank, and $settings (Project::add()'s named arguments: devices, backend, options, prefer, matmulPrecision ...).
+     */
+    public function __construct(public readonly string $dir, private ?\Skein\Project $project = null, private ?string $name = null, private string $rank = 'normal',
+        private array $settings = [])
     {
+        $this->added = new \WeakMap();
         $read = fn(string $f) => json_decode(file_get_contents("$dir/$f"), true, 512, JSON_THROW_ON_ERROR);
         $this->teConfig = $read('text_encoder/config.json');
         $this->unConfig = $read('unet/config.json');
@@ -37,7 +46,7 @@ final class StableDiffusion
 
     /**
      * The three graphs for images of $height x $width, each over a batch (a symbolic first dimension named batch: calls from fibers coalesce,
-     * Graph::compute()'s dynamic batching): 'text' (tokens Int64 [B, 77], a prompt per row -> 'hidden' [B, 77, 768]), 'unet' (one DDIM step
+     * Project::compute()'s dynamic batching): 'text' (tokens Int64 [B, 77], a prompt per row -> 'hidden' [B, 77, 768]), 'unet' (one DDIM step
      * with classifier-free guidance per row: the latents x [B, 4, h, w], hidden [B, 2, 77, 768] (each row's unconditioned prompt, then its
      * prompt), t, the cumulative alphas at t and at the step before, guidance (Float32 [B]: each row its own step, prompt and guidance) -> 'x'
      * at the step before) and 'vae' (the latent [1, 4, h, w] -> 'image' [1, 3, H, W], -1 .. 1).
@@ -99,25 +108,29 @@ final class StableDiffusion
 
     /**
      * An image for $prompt: [1, 3, H, W] Float32 (-1 .. 1). $latents: the starting noise [1, 4, H/8, W/8] (null: drawn from $seed with PHP's
-     * Mt19937 and Box-Muller: not torch's numbers); $place: fn(Graph, string $name): Graph puts each graph where it runs (a backend, a Project); $graphs:
-     * graphs() made before (kept compiled between images). Fibers generating with the same graphs at once share their runs: their text encodings
+     * Mt19937 and Box-Muller: not torch's numbers); $graphs: graphs() made before (kept compiled between images); they run in the model's project
+     * (the constructor's). Fibers generating with the same graphs at once share their runs: their text encodings
      * and their denoising steps coalesce into batches (Skein\\set_waiter(); rows at different steps, prompts, guidance and step counts alike)
      */
     public function generate(string $prompt, int $steps = 25, float $guidance = 7.5, ?Tensor $latents = null, int $seed = 0, int $height = 512, int $width = 512,
-        ?callable $place = null, ?array $graphs = null, string $negative = ''): Tensor
+        ?array $graphs = null, string $negative = ''): Tensor
     {
         $g = $graphs ?? $this->graphs($height, $width);
-        if ($place) foreach ($g as $n => $x) $g[$n] = $place($x, $n);
+        $p = $this->project ?? \Skein\Project::default();
+        foreach ($g as $n => $x) if (!isset($this->added[$x])) {
+            $p->add($x, ...['name' => ($this->name ?? 'stable-diffusion') . ".$n", 'rank' => $this->rank] + $this->settings);
+            $this->added[$x] = true;
+        }
         $ids = array_merge($this->tokenizer->encode($negative), $this->tokenizer->encode($prompt));
-        $hidden = $g['text']->compute(['tokens' => Buffer::fromString(pack('q*', ...$ids))->view(DType::Int64, [2, 77])])[0];
+        $hidden = $p->compute($g['text'], ['tokens' => Buffer::fromString(pack('q*', ...$ids))->view(DType::Int64, [2, 77])])[0];
         $hidden = $hidden->buffer->device->hostAccessible ? $hidden : $hidden->to(\Buffers\CpuDevice::get());
         $hidden = Buffer::fromString(\Skein\contiguous($hidden)->getTensor()->buffer->toString())->view(DType::Float32, [1, ...$hidden->shape->toArray()]);   /* (one row: its pair) */
         $x = $latents ?? self::noise([1, 4, intdiv($height, 8), intdiv($width, 8)], $seed);
         $f = fn(float $v) => Buffer::fromString(pack('g', $v))->view(DType::Float32, [1]);
         foreach ($this->schedule($steps) as [$t, $at, $ap]) {
-            $x = $g['unet']->compute(['x' => $x, 'hidden' => $hidden, 't' => $f($t), 'alpha' => $f($at), 'alpha_prev' => $f($ap), 'guidance' => $f($guidance)])[0];
+            $x = $p->compute($g['unet'], ['x' => $x, 'hidden' => $hidden, 't' => $f($t), 'alpha' => $f($at), 'alpha_prev' => $f($ap), 'guidance' => $f($guidance)])[0];
         }
-        return $g['vae']->compute(['x' => $x])[0];
+        return $p->compute($g['vae'], ['x' => $x])[0];
     }
 
     /** standard normal noise of $shape from $seed (Mt19937, Box-Muller) */

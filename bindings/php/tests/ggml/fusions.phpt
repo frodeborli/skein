@@ -6,14 +6,14 @@ ggml: silu(a) * b and gelu(a) * b (tanh and erf), which the plugin fuses into on
 <?php
 require __DIR__ . '/../named_ops.inc';
 use Buffers\DType;
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 foreach (Skein\backends()['ggml'] as $name) {
     foreach ([DType::Float32, DType::Float16] as $dt) {
         $in = ['a' => nop_rand([3, 64], 4, $dt), 'b' => nop_rand([3, 64], 2, $dt)];
         $I = ['a' => new Input('a', $dt, [3, 64]), 'b' => new Input('b', $dt, [3, 64])];
         $g = new Graph(['y' => Skein\silu($I['a']) * $I['b'], 'z' => $I['b'] * Skein\silu($I['a'] + $I['b']), 'g' => Skein\gelu($I['a'], true) * $I['b'], 'h' => Skein\gelu($I['a']) * $I['b']]);
-        $want = array_map('nop_flat', $g->withBackend('reference')->compute($in));
-        $got = array_map('nop_flat', $g->withBackend('ggml', ['device' => $name])->compute($in));
+        $want = array_map('nop_flat', (new Project(backend: 'reference'))->compute($g, $in));
+        $got = array_map('nop_flat', (new Project(backend: 'ggml', options: ['device' => $name]))->compute($g, $in));
         $tol = $dt === DType::Float16 ? 4e-3 : 2e-6;
         foreach ($want as $k => $w) {
             $d = 0; $m = 1e-30;

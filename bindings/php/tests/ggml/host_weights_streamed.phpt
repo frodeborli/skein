@@ -7,13 +7,13 @@ if (!is_writable('/proc/self/clear_refs')) die('skip needs /proc/self/clear_refs
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\matmul_nbits;
 
 $N = 4096; $K = 4096; $nb = $K / 32; $L = 8;
 $kb = fn(string $f) => (int)preg_replace('/.*' . $f . ':\s+(\d+).*/s', '$1', file_get_contents('/proc/self/status'));
 // ggml-cuda's context first (its host memory is not what is measured)
-(new Graph(['y' => new Input('a', DType::Float32, [4]) * 2.0]))->withBackend('ggml', ['device' => 'ggml-cuda:0'])->compute(['a' => Buffer::fromString(str_repeat("\0\0\x80\x3f", 4))->view(DType::Float32, [4])]);
+(new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']))->compute((new Graph(['y' => new Input('a', DType::Float32, [4]) * 2.0])), ['a' => Buffer::fromString(str_repeat("\0\0\x80\x3f", 4))->view(DType::Float32, [4])]);
 mt_srand(3);
 $x = new Input('x', DType::Float32, [1, $K]);
 $outs = [];
@@ -23,10 +23,11 @@ for ($l = 0; $l < $L; $l++) {
     $z = Buffer::fromString(random_bytes($N * $nb / 2), false)->view(DType::UInt4, [$N, $nb]);
     $outs["y$l"] = matmul_nbits($x, $q, $s, $z, $N, $K, 32);
 }
-$g = (new Graph($outs))->withBackend('ggml', ['device' => 'ggml-cuda:0']);
+$g = new Graph($outs);
+$pg = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']);
 $base = $kb('VmRSS');
 file_put_contents('/proc/self/clear_refs', '5');   // (VmHWM from now)
-$r = $g->compute(['x' => Buffer::fromString(str_repeat("\0\0\x80\x3f", $K))->view(DType::Float32, [1, $K])]);
+$r = $pg->compute($g, ['x' => Buffer::fromString(str_repeat("\0\0\x80\x3f", $K))->view(DType::Float32, [1, $K])]);
 $peak = ($kb('VmHWM') - $base) / 1024;
 $dense = $N * $K * 4 / 1048576;
 echo count($r), " products\n";

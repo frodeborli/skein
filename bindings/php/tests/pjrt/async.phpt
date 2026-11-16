@@ -14,14 +14,15 @@ $a = Buffer::fromString(pack('g*', ...array_map(fn() => mt_rand(-100, 100) / 100
 $x = new Input('x', DType::Float32, [$n, $n]);
 $y = $x;
 for ($i = 0; $i < 8; $i++) $y = tanh(matmul($y, $x));
-$g = (new Graph(['y' => $y]))->withBackend('pjrt', ['precision' => 'highest']);
-$sync = $g->compute(['x' => $a])[0]->to(CpuDevice::get())->buffer->toString();   /* (also the compile: a later run is timed) */
+$g = new Graph(['y' => $y]);
+$pp = new Skein\Project(backend: 'pjrt', options: ['precision' => 'highest']);
+$sync = $pp->compute($g, ['x' => $a])[0]->to(CpuDevice::get())->buffer->toString();   /* (also the compile: a later run is timed) */
 
 /* the waiter gives the thread back (the fiber suspends with the job's stream) and the main loop resumes it when the stream is readable: other
  * work could run meanwhile. (Not "did other work run": whether XLA is still busy at the first look depends on the machine) */
 $calls = 0;
 set_waiter(function ($stream) use (&$calls) { $calls++; Fiber::suspend($stream); });
-$f = new Fiber(fn() => $g->compute(['x' => $a])[0]);
+$f = new Fiber(fn() => $pp->compute($g, ['x' => $a])[0]);
 $s = $f->start();
 $gaveBack = $f->isSuspended() && is_resource($s);
 while (!$f->isTerminated()) { $r = [$s]; $w = $e = null; stream_select($r, $w, $e, 30); $s = $f->resume(); }
@@ -30,12 +31,13 @@ echo 'async = sync: ', $got === $sync ? 'yes' : 'no', '; the waiter was called: 
 
 /* computeInto in place (donation), in a fiber */
 $s = new Input('s', DType::Float32, [4]);
-$u = (new Graph(['s' => $s * 2.0 + 1.0]))->withBackend('pjrt', ['async_min_ns' => 0]);   /* (a small run: asynchronous anyway) */
+$u = new Graph(['s' => $s * 2.0 + 1.0]);
+$pu = new Skein\Project(backend: 'pjrt', options: ['async_min_ns' => 0]);   /* (a small run: asynchronous anyway) */
 $st = Buffer::fromString(pack('g*', 1, 2, 3, 4))->view(DType::Float32, [4])->to(new Skein\pjrt\Device(Skein\backends()['pjrt'][0]));
-$u->computeInto(['s' => $st], ['s' => $st]);
+$pu->computeInto($u, ['s' => $st], ['s' => $st]);
 $calls = 0;
 set_waiter(function ($stream) use (&$calls) { $calls++; $r = [$stream]; $w = $e = null; stream_select($r, $w, $e, 30); });   /* (waits in place: these fibers are not resumed) */
-for ($i = 0; $i < 3; $i++) (new Fiber(fn() => $u->computeInto(['s' => $st], ['s' => $st])))->start();
+for ($i = 0; $i < 3; $i++) (new Fiber(fn() => $pu->computeInto($u, ['s' => $st], ['s' => $st])))->start();
 echo json_encode($st->to(CpuDevice::get())->toArray()), '; asynchronous runs: ', $calls, "\n";
 set_waiter(null);
 ?>

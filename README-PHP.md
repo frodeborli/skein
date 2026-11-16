@@ -26,7 +26,9 @@ The words this document and the code use, in short ([docs/glossary.md](docs/glos
   layer base class, `Linear` extends Expression. Layers are built on each other; a network is a class extending Expression that builds one,
   or a PHP function that returns one.
 - A **Graph** is the runnable form: several named outputs compiled for devices (`new Graph(['logits' => $y, 'loss' => $loss])`). It reads the
-  Parameters, it does not own them. A **Project** decides which devices and how much memory a set of Graphs may use.
+  Parameters, it does not own them. Expressions and Graphs are **recipes**: they say what to compute, not where or how.
+- A **Project** is the runtime: it runs recipes on its devices under its settings, and is the one place for both (which devices, how much
+  memory, `prefer`, matmul precision, batching ...). `$graph->compute()` runs in the default project.
 - The verbs: **create** Parameters, **build** Expressions, **compile** (automatic, once per shape), **compute** (every step or request).
 
 ## Install
@@ -141,7 +143,13 @@ $r = $y->compute(['x' => Tensor::fromArray([[1, 2, 3], [4, 5, 6]], DType::Float3
 $g = new Skein\Graph(['y' => $y, 'logits' => matmul($x, $w)]);   // named outputs; shared nodes run once
 [$y1, $l1] = $g->compute(['x' => $input]);
 $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing tensors; a destination may alias an input (in-place state updates)
+
+$p = new Skein\Project('ggml:ggml-cuda:0', prefer: 'accuracy');   // a runtime of your own: its devices and its settings
+[$y2, $l2] = $p->compute($g, ['x' => $input]);             // the same recipe, run there
 ```
+
+`$g->compute()` and `$y->compute()` are `Project::default()->compute($g, ...)`: the default project, made on first use with every device
+found and the default settings. It has no setters; a program that wants other devices or settings makes a Project of its own (below).
 
 **Execution**
 - Plans are cached by the structure of the graph (ops, attributes, dtypes, shapes), never by values. A step graph with fixed shapes compiles once and can be replayed.
@@ -158,13 +166,13 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
 **Dynamic batching** (on by default)
 - A graph declares a batch axis by naming an input dimension `batch`: `new Input('x', DType::Float32, ['batch', 512])`. libskein follows that axis through
   the graph and checks that its rows never mix (a reduction, a reshape or a slice across the batch, an operation not known to keep rows apart are refused).
-  `$g->stats()['batching']` says whether it is enabled, and if not, why.
+  `$project->stats($g)['batching']` says whether it is enabled, and if not, why.
 - Concurrent `compute()` calls of fibers on such a graph are coalesced. The first starts at once; calls that arrive while it runs wait and then run as
   one batch (up to `max_batch` rows, default 8), first come first served; each call gets its own rows back (or has them written into its destinations).
-- Settings (`$graph->config([...])`, below): `batching` (`'dynamic'` by default, or `'off'`), `max_batch`, `max_batch_tokens`. `max_batch_tokens` caps the tokens of a coalesced run: a call's tokens are its rows times the sizes of
-  its batched inputs' other symbolic dimensions (a sequence's T); 0 is no cap, the default outside a Generator. Priority `'accurate'` (deterministic) does not coalesce, because a row's
+- Settings (the project's, below): `batching` (`'dynamic'` by default, or `'off'`), `maxBatch`, `maxBatchTokens`. `maxBatchTokens` caps the tokens of a coalesced run: a call's tokens are its rows times the sizes of
+  its batched inputs' other symbolic dimensions (a sequence's T); 0 is no cap, the default outside a Generator. A deterministic recipe (`deterministic: true`, or `prefer: 'accuracy'`) does not coalesce, because a row's
   numerics could then depend on the rows it ran with (a GEMM over 4 rows may sum in another order than over 1). Batched results equal the solo run within
-  the operations' contracts; they are bit-identical only with `'accurate'`.
+  the operations' contracts; they are bit-identical only when deterministic.
 - Version 1: calls with the same per-row shapes coalesce (no ragged packing). A call larger than `max_batch` runs in parts of at most `max_batch` rows
   (7 rows at `max_batch` 4: 4, then 3) whose results are joined, so the caller sees one result (a call that writes a slot pool too: each pass writes
   its rows' slots in place). This is the one-stage case of a pipeline (below). A run does not start while the calls of the run before have not taken their results: their callers' next calls join it. Backends that run asynchronously
@@ -179,7 +187,7 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
   write it into the same destination coalesce; the composed run writes the pool once. The slots of one batch must be distinct (the caller's part).
   Runs that write a pool take turns even with batching off (a run writes the pool as a whole).
 - `CausalLM::decoder($maxLen, $embedInGraph, $sampleK, slots: S)` is the batch form: `tokens` [batch, T], `positions` [batch], `slots` [batch], every
-  state a pool of S rows (Qwen3_5 has it; a row at position 0 starts with zero recurrent states). `$model->config(['slots' => S])` (or `'auto'`: as
+  state a pool of S rows (Qwen3_5 has it; a row at position 0 starts with zero recurrent states). `load($dir, slots: S)` (or `'auto'`: as
   many as fit next to the weights) makes the model's Generators serve S sequences: each `generate()` takes a free slot first come first served and holds it until
   its last token; while every slot is taken it waits through the waiter (`Skein\waiter()`, inside a Fiber). Concurrent `generate()` calls in fibers
   coalesce into batches of up to `max_batch` rows. A pool of no slot is `Skein\DoesNotFitException` at once. With slots the generator sets
@@ -193,30 +201,35 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
 - `bindings/php/examples/chat/server.php`: an OpenAI-style `/v1/completions` server on fibers over one such Generator (`load.php` is its load test).
   The 27B at 8 concurrent sequences: docs/benchmarks/qwen38-27b-3090.md.
 
-**Settings: config()**
-The engine's settings are shared, not per call: one fiber cannot ask for `max_batch` 4 while another asks for 2 on the same graph. Whoever holds a
-graph (or a model) configures it, and every call on it, from any fiber, runs under the same settings. `compute()` carries only what belongs to the
-request: its inputs (later candidates: a deadline, cancellation, a sampling seed).
+**Settings: the Project**
+The engine's settings are shared, not per call: one fiber cannot ask for `maxBatch` 4 while another asks for 2 on the same recipe. The project
+that runs a recipe holds its settings, and every call of it there, from any fiber, runs under the same ones. `compute()` carries only what belongs
+to the request: its inputs (later candidates: a deadline, cancellation, a sampling seed).
 ```php
-$g->config(['max_batch' => 4, 'max_batch_tokens' => 2048, 'matmul_precision' => 'high']);   // changed in place; returns the resolved settings
-$g->config(['stages' => [1 => ['max_batch' => 2], 'ggml-cpu:0' => ['max_batch' => 16]]]);   // a pipeline stage's own limits (by index or device)
-$g->config(new Skein\Context(priority: 'accurate'));      // a Context as a reusable bundle of settings
-$pinned = $g->config();                                   // the resolved settings: record them; $other->config($pinned) pins them exactly
-$model->config(['slots' => 8, 'max_batch' => 8, 'numerics' => 'llama.cpp']);   // a model's: its Generators' (plus slots and numerics)
+$p = new Skein\Project('ggml:ggml-cuda:0', prefer: 'speed', maxBatch: 8);     // the settings of everything it runs
+$p->add($g, name: 'encoder', rank: 'interactive', maxBatch: 4, maxBatchTokens: 2048, matmulPrecision: 'high');   // this recipe's own, over the project's
+$p->add($g, stages: [1 => ['max_batch' => 2], 'ggml-cpu:0' => ['max_batch' => 16]]);   // a pipeline stage's own limits (by index or device)
+$p->settings($g);   // ['max_batch' => ['value' => 4, 'source' => 'add()'], 'prefer' => ['value' => 'speed', 'source' => 'new Project()'], 'deterministic' => ['value' => false, 'source' => 'what prefer implies'], ...]
+echo $p->explain($g);   // the same in words: "matmul_precision: high (from add())"
+$model = Skein\models\load($dir, project: $p, name: 'chat', slots: 8, settings: ['maxBatch' => 8]);   // a model's: every graph it makes (plus slots and numerics)
 ```
-- Keys: `batching`, `max_batch`, `max_batch_tokens`, `priority`, `matmul_precision`, `deterministic`, `fused_kernels`, `numerics`, `stages`; a model adds
-  `slots`. A null value unsets a key.
+- Where a setting comes from, in this order: an operation's own (a product's `matmul($a, $b, 'highest')`) > the recipe's `add()` > the
+  Project's (`new Project(...)`) > what `prefer` implies. This is the one rule; `settings()` and `explain()` name the source of each value.
+- The settings: `prefer`, `matmulPrecision`, `deterministic`, `fusedKernels`, `requireKernels`, `numerics`, `batching`, `maxBatch`,
+  `maxBatchTokens`, and where a recipe runs: `devices`, `backend`, `options` (the backend's), `placement`; `add()` also takes `stages` and
+  `runsPerRound`. In `settings()` they are snake_case (`max_batch`), as the C API and the checkpoints have them.
+- `compute()` attaches a recipe by itself the first time (under its own name, rank `'normal'`); `add()` is only needed to name it, rank it or
+  give it settings of its own. A second `add()` changes what it gives (a string setting of `''`, a stage setting of null, removes its own value:
+  the project's applies again). `Project::default()` takes `add()` too: a recipe's settings there.
 - `numerics` says what a graph's activation quantisations (a cast to Q8_1 that casts read back: llama.cpp's numerics) are: `'exact'` removes them,
   `'llama.cpp'` keeps them (bit for bit llama.cpp's products), `'mixed'` keeps them and lets the backend run each such product with whatever kernel
   is fastest for its weight type, shape and number of rows, whatever that kernel's contract (below), and `'auto'` is `'mixed'` on a device with
-  integer products of quantised activations (ggml-cuda, ggml-cpu) under the priority `'fastest'` and `'exact'` elsewhere; unset, they are as
-  written. It resolves per device: each pipeline stage for its own.
-- Once a graph's pipeline is made (its first batched call), `config()['stages']` gives each stage's resolved `max_batch`, `max_batch_tokens` and
-  `numerics` by index; `config(['stages' => [0 => ['numerics' => 'exact']]])` pins a stage's.
-- A change applies from the next batch: calls in flight finish under the old settings. One that needs another plan (a matmul precision) compiles
-  it at its next run; a model's new numerics make its Generators' step graph again; a new number of slots takes effect when no sequence holds one.
-- A graph derived from a configured one (`withBackend()`, `withInputs()`, ...) starts with a copy of its settings and is configured on its own from
-  then on. Two models (or graphs) in one script each have their own settings.
+  integer products of quantised activations (ggml-cuda, ggml-cpu) under `prefer: 'speed'` and `'exact'` elsewhere; unset, they are as
+  written. It resolves per device: each pipeline stage for its own; `add($g, stages: [0 => ['numerics' => 'exact']])` pins a stage's.
+- A change applies from the recipe's next run: calls in flight finish under the old settings. The recipe then runs as a graph of its own with the
+  new settings (planned again where they differ; `stats()` counts from there). A model's settings are given when it is loaded and do not change;
+  a model with other numerics is `$model->withNumerics('llama.cpp')`.
+- Two projects in one script each have their own settings, and so do two recipes in one project.
 
 **Pipelines** (a batched graph placed over several devices)
 A graph with a batch axis and `devices` (placement) runs its batched calls as a pipeline: each stage of the placement is a graph of its own on its
@@ -226,13 +239,13 @@ device, with its own coalescing queue and its own limits. A graph on one device 
   A call that fits a stage's limits whole is held there until all its rows have arrived and runs as one pass (16 rows after a stage of 2, into a stage
   of 32: one pass of 16); held rows are not in the stage's queue, so the stage runs other calls meanwhile. A stage's queue merges the rows of any calls,
   first come first served; the results come together only at the exit, in each caller's order.
-- Per-stage limits: `config(['stages' => [index or device => ['max_batch' => n, 'max_batch_tokens' => t]]])`; a plain `max_batch` applies to every
-  stage. Results equal the unpipelined run whatever the limits (`stats()['pipeline']['stages']`: per stage its backend, device, passes and rows).
+- Per-stage limits: `$p->add($g, stages: [index or device => ['max_batch' => n, 'max_batch_tokens' => t]])`; a plain `maxBatch` applies to every
+  stage. Results equal the unpipelined run whatever the limits (`$p->stats($g)['pipeline']['stages']`: per stage its backend, device, passes and rows).
 - A sequence has at most one step in flight (token n + 1 needs token n), so one sequence never overlaps itself across stages: the overlap comes from
   other sequences (and prompt chunks) filling the stages. A Generator over `devices` with slots holds each pool on the device of the stage that
   reads it; a sequence takes the same slot in every stage, so the slots are as many as the stage with the least room holds.
 - The stages are planned for one row of one token (the decode step a pipeline is for) unless the graph has dimension bounds; hand-overs go through
-  host memory. Calls that do not batch (batching off, priority `'accurate'`) run the stages one after another as before.
+  host memory. Calls that do not batch (batching off, deterministic) run the stages one after another as before.
 - What a stage never hands over: a Bool value or a Q8_1 activation (a stage that reads one of an earlier stage computes it again from its
   operands). A slot pool is read and written in one stage: no stage ends between its first read and its write (set_rows), and the write is
   planned with the layer that made its rows. A stage that would compute nothing a later stage reads (a lone weight cast) is dropped.
@@ -240,38 +253,40 @@ device, with its own coalescing queue and its own limits. A graph on one device 
   first stage until their callers have taken the results and come back), unless it has a full pass. A decode round is one pass per stage; stages
   overlap when there is more than one full pass of work.
 - Another machine's device: `SKEIN_GGML_RPC=host:port[,...]` (a ggml built with GGML_RPC, `ggml-rpc-server` on the other end) adds ggml devices
-  `ggml-rpc:0`, ... that a placement or pipeline takes like local ones, e.g. `'devices' => ['ggml:ggml-rpc:0' => '600M', 'ggml:ggml-cuda:0' => '20G']`.
+  `ggml-rpc:0`, ... that a placement or pipeline takes like local ones, e.g. `new Project('rpc://host:50052=600M, cuda:0=20G')` (`rpc://host:port`
+  is the device of the server at that address).
 
-**Context and priority**
-`Skein\Context` is an immutable bundle (`with*()` returns a copy): `priority`, `matmulPrecision`, `deterministic`, `fusedKernels`,
-`requireKernels`, `backend` and its `options`, `devices`, `placement`, the async `waiter`, and the batching keys. A graph derived under one
-(`$graph->withContext($ctx)`, `Optimizer::$context`) runs where and how it says; `config($ctx)` takes its settings; `Context::setDefault($ctx)`
-sets the fallback: all of its settings, including backend, devices, placement and options for graphs without a backend of their own. A product's
-own setting wins over the graph's configured settings, then its context, then the default.
+**prefer and deterministic**
+`prefer` is `'speed'` (the default), `'balance'` or `'accuracy'`: a soft choice among defined meanings, resolved per backend and device, which may
+change in later versions as faster methods appear. Today it implies: Float32 matmul precision `'medium'` / `'high'` / `'highest'`; fused kernels
+with a tolerance contract (cuDNN's and ggml's fused attention) under speed and balance, none under accuracy; deterministic only under accuracy;
+a GGUF model's numerics `'auto'` resolve to `'mixed'` on ggml-cuda/cpu under speed and to `'exact'` otherwise (the resolved numerics are in
+`stats()` and `placement()`, `"metadata"`). Each of these can be set on its own, over what prefer implies.
 ```php
-$exact = $g->withContext(new Skein\Context(priority: 'accurate'));   // 'highest' products, no fused kernels, deterministic
-$exact->compute($in);                                    // one plan per resolved setting, each reused
-$exact->stats()['plans'][0]['policy'];                   // the resolved settings, e.g. {"priority":"accurate","matmul_precision":"highest",...}
+$p = new Skein\Project(prefer: 'accuracy');              // 'highest' products, no fused kernels, deterministic
+$p->compute($g, $in);                                     // one plan per resolved setting, each reused
+$p->stats($g)['plans'][0]['policy'];                      // the resolved settings, e.g. {"prefer":"accuracy","matmul_precision":"highest",...}
 ```
-`priority` is `'fastest'` (default), `'balanced'` or `'accurate'`: a soft choice among defined meanings, resolved per backend and device, which may
-change in later versions as faster methods appear. Today it means: Float32 matmul precision `'medium'` / `'high'` / `'highest'`; fused kernels
-with a tolerance contract (cuDNN's and ggml's fused attention) under fastest and balanced; determinism only under accurate (or
-`deterministic: true`); a GGUF model's numerics, when not given, `'mixed'` on ggml-cuda/cpu under fastest and exact otherwise (the resolved
-numerics are in `stats()` and `placement()`, `"metadata"`). Because 'fastest' may change, the resolved settings
-are recorded (`stats()`, a `Checkpoint` given the training graph) and `Context::fromResolved($policy)` pins them exactly (`$checkpoint->context()`).
+`deterministic: true` makes a recipe's results repeat bit for bit, run after run, on the same machine and build. It costs speed, and only some
+runs need it: comparing two training runs, reproducing a bug, sharing a seed and settings on one machine, and resuming exactly. Per backend
+(measured): ggml run alone repeats bit-identically in practice, but this is not promised; rows in a dynamic batch depend on their batch partners
+(deterministic recipes do not coalesce); the plugin's Q4_K product (marlin) sums in a run-dependent order unless deterministic; XLA (pjrt)
+training under `'speed'` drifts run to run from about step 8 and is bit-identical with `deterministic: true`, at 10-14% of its tokens a second.
+docs/design/project.md ("What prefer means") has the details. Because what `'speed'` implies may change, the resolved settings are recorded
+(`stats()`, a `Checkpoint` of the training graph), and `Trainer::resume()` gives the training graph exactly those settings again (`add()`).
 
 **Matmul precision**
 Float32 products default to `'medium'` (BFloat16 inputs, Float32 accumulation, as `torch.set_float32_matmul_precision('medium')`; on the measured
 training runs within PyTorch's own bfloat16-autocast deviation). `'high'` is TF32-class, `'highest'` true Float32; set it per product
-(`matmul($a, $b, 'highest')`), per graph (`config(['matmul_precision' => ...])`, a context's `matmulPrecision`, or the option `matmul_precision`), or as the default
-(`Skein\set_matmul_precision('highest')` changes the default context). Each level has its tolerance in `op_schema('matmul')`, and a backend runs a
+(`matmul($a, $b, 'highest')`), per recipe (`$p->add($g, matmulPrecision: 'highest')`) or per project (`new Project(matmulPrecision: 'highest')`).
+Each level has its tolerance in `op_schema('matmul')`, and a backend runs a
 product only at a level it meets. ggml measures each GPU's Float32 products (ggml-cuda: TF32, `'high'`; ggml-vulkan and ggml-metal: Float16-staged
 above 8 rows) and meets the levels above them by emulation: `'highest'` on ggml-cuda as three TF32 products of split operands (3xTF32),
 `'high'` and `'highest'` on ggml-vulkan and ggml-metal in parts of 8 rows; the placement counts the emulation's temporaries. ggml-cpu and the
 reference are always Float32. (Round 59: ggml-cuda's probe took an exact small kernel for the class of all its products, so its `'highest'`
-products were TF32; a Float32 model on CUDA at `'accurate'` now agrees with the CPU as PyTorch's CUDA Float32 does.) Other dtypes are not affected.
+products were TF32; a Float32 model on CUDA under `prefer: 'accuracy'` now agrees with the CPU as PyTorch's CUDA Float32 does.) Other dtypes are not affected.
 A model whose inputs carry a large offset (features of 100 + N(0, 1): BFloat16 keeps 8 bits of the 100) trains as badly at `'medium'` as under
-bfloat16 autocast; such a model wants `'highest'`, or the priority `'accurate'`.
+bfloat16 autocast; such a model wants `'highest'`, or `prefer: 'accuracy'`.
 
 ### Primitives
 
@@ -313,8 +328,8 @@ docblocks in `bindings/php/skein.stub.php` give the exact definitions.
 - `Skein\op_schema('attention')` returns an operation's schema: operands, attributes, outputs, and its numerical contract (`"exact"` or the tolerance a kernel must keep).
 
 **Verifying which kernels ran**
-- Pass `withBackend(..., ['require_kernels' => true])` to make it an error when a named operation would fall back to its decomposition instead of a kernel.
-- `Graph::placement()` reports which operations ran as kernels and which were decomposed.
+- `new Project(requireKernels: true)` (or `add($g, requireKernels: true)`) makes it an error when a named operation would fall back to its decomposition instead of a kernel.
+- `$project->placement($g)` reports which operations ran as kernels and which were decomposed.
 
 ## Gradients and training
 
@@ -429,17 +444,18 @@ The Trainer chooses, and each choice is a named argument of its constructor:
 - the number format a CausalLM computes in (`precision:`): measured on the fastest device with `training_precision()`;
 - Float32 master weights when that format is narrower, and a loss scaler for Float16 (`lossScaling:`);
 - activation checkpointing (`checkpointLayers:`): each layer keeps only its input for the backward pass and computes its other values again there. Automatic: on when the step does not fit the devices without it, or fits fewer devices with it (a card alone instead of a card and the CPU); `placement()['explain']` says which, why and what it costs (the layers computed again, the extra compute per step, the memory saved by the plan's estimate). Llama-like models and Qwen3.5 have it (`CausalLM::checkpointable()`; `Skein\checkpoint($f, $values)` checkpoints any part of a graph). It saves the layers' activations, not the weights, their gradients or the optimizer's state: SmolLM2-135M at 4096 tokens on ggml-cuda takes 7.5 GB with it, 10.3 GB without; at 1024 tokens the optimizer's update is the largest part and the two are the same (5.0 GB). On pjrt, XLA runs the layers as a loop;
-- the optimizer's state, the step count, and one training graph per batch shape.
+- the optimizer's state, the step count, and one training graph per batch shape;
+- where the steps run and under which settings (`project:`, default the default project; `settings:`, `Project::add()`'s named arguments for the training graph: `prefer`, `matmulPrecision`, `deterministic` ...). `save()` records the training graph's resolved settings in the checkpoint, and `Trainer::resume()` adds the graph with them, so a resumed run continues with exactly the same settings (and, deterministic, the same losses).
 
 A step that does not fit the devices is an error that says what to try: a smaller batch, activation checkpointing, another device or a larger cap. Qwen3.5 0.8B trains, every weight with AdamW, on one 24 GB card with the CPU as a store (32 tokens: 19.5 GB on the card, the embedding's update on the CPU, about 9 s a step).
 
 `Skein\text\next_token_batch($tokens)` makes `'tokens'` (all but the last) and `'targets'` (all but the first) from a list of token ids or a list of rows. `$model->trainable()` is the copy whose weights are trained. `$model->parameters()` lists those weights by name, and `$model->parameterInputs()` gives the graph inputs that stand for them. Every optimizer takes its settings as named constructor arguments, `clipNorm:` included. `examples/train_tiny.php` is the short version. `examples/train_explained.php` builds the same step by hand with comments: precision, master weights, loss scaling, the one-graph step, optimizer state and saving.
 
-`Skein\cross_entropy()` (stable; any leading shape, reduction 'mean', 'sum' or 'none', PyTorch's ignore_index) and `Skein\adamw()` (one AdamW update) are named operations, and grad() writes named backward operations (`attention_grad`, `rms_norm_grad`, `softmax_grad`, `silu_grad`, `rope_grad`, `cross_entropy_grad`) that a backend can run as its kernels (XLA: cuDNN's fused attention; ggml: its backward kernels). skein-std adds `CausalLM::forward($t)` (the logits of every token, no caches), `CausalLM::$productDtype` (autocast-style BFloat16 products), `Skein\train\Parameters` (the advanced type underneath `trainable()`: a checkpoint's tensors as trainable Inputs) and `Skein\train\AdamW` (`torch.optim.AdamW`'s update, fused with the gradients into one training-step graph; `step()` updates the parameters and moments in place). `Skein\scan_loop()` (skein-std: `Skein\scan()`) is a loop over stacked rows as one operation (JAX's lax.scan; the pjrt backend compiles the body once, grad() of it is a reverse scan); `CausalLM::$scanLayers` makes forward() a scan over the layers. `Skein\shard($x, $axes)` lays a tensor out over a device mesh for SPMD partitioning on the pjrt backend (option `mesh`): data-parallel and tensor-parallel graphs, XLA inserting the collectives. `Graph::stats()` lists a graph's compiled plans with their compile and run times.
+`Skein\cross_entropy()` (stable; any leading shape, reduction 'mean', 'sum' or 'none', PyTorch's ignore_index) and `Skein\adamw()` (one AdamW update) are named operations, and grad() writes named backward operations (`attention_grad`, `rms_norm_grad`, `softmax_grad`, `silu_grad`, `rope_grad`, `cross_entropy_grad`) that a backend can run as its kernels (XLA: cuDNN's fused attention; ggml: its backward kernels). skein-std adds `CausalLM::forward($t)` (the logits of every token, no caches), `CausalLM::$productDtype` (autocast-style BFloat16 products), `Skein\train\Parameters` (the advanced type underneath `trainable()`: a checkpoint's tensors as trainable Inputs) and `Skein\train\AdamW` (`torch.optim.AdamW`'s update, fused with the gradients into one training-step graph; `step()` updates the parameters and moments in place). `Skein\scan_loop()` (skein-std: `Skein\scan()`) is a loop over stacked rows as one operation (JAX's lax.scan; the pjrt backend compiles the body once, grad() of it is a reverse scan); `CausalLM::$scanLayers` makes forward() a scan over the layers. `Skein\shard($x, $axes)` lays a tensor out over a device mesh for SPMD partitioning on the pjrt backend (option `mesh`): data-parallel and tensor-parallel graphs, XLA inserting the collectives. `$project->stats($g)` lists a recipe's compiled plans with their compile and run times.
 
 LoRA: `Skein\train\Lora` adapts the linear layers of a model (`$model->adapter = $lora`), starts from a PEFT adapter file and merges into the weights for inference (`Weights::withTensors($lora->merged($values))`).
 
-**The pjrt backend** (`withBackend('pjrt', ['device' => 'pjrt-cuda:0', 'precision' => 'highest'])`) compiles whole graphs with XLA through a PJRT plugin loaded at run time (`SKEIN_PJRT_PLUGIN`: XLA's CUDA plugin, `xla_cuda_plugin.so` of the `jax-cuda12-pjrt` wheel). Training graphs, forward and backward, go there best: XLA fuses the decompositions itself. Products are Float32 at the default precision `'highest'`; `'default'` lets XLA use TF32. Executables are cached on disk. See plugins/pjrt/NOTES.md.
+**The pjrt backend** (`new Project(backend: 'pjrt', options: ['device' => 'pjrt-cuda:0', 'precision' => 'highest'])`) compiles whole graphs with XLA through a PJRT plugin loaded at run time (`SKEIN_PJRT_PLUGIN`: XLA's CUDA plugin, `xla_cuda_plugin.so` of the `jax-cuda12-pjrt` wheel). Training graphs, forward and backward, go there best: XLA fuses the decompositions itself. Products are Float32 at the default precision `'highest'`; `'default'` lets XLA use TF32. Executables are cached on disk. See plugins/pjrt/NOTES.md.
 
 On ggml the backward graph uses ggml's backward kernels where it has them (RMS_NORM_BACK, SOFT_MAX_BACK, SILU_BACK, ROPE_BACK, CROSS_ENTROPY_LOSS_BACK, OPT_STEP_ADAMW); attention's backward is the decomposition (ggml has no GPU flash-attention backward). ggml's Float32 products on the GPUs are not Float32: ggml-cuda's use TF32 and ggml-vulkan's stage their operands as Float16. Expect gradients within about 1e-2 relative there, against 1e-6 on the reference backend and on ggml-cpu.
 
@@ -480,7 +496,7 @@ ONNX: the importer maps `If` to cond and `Loop` (its trip count, condition and c
 A graph is compiled and run as a whole, so what happens inside it is out of sight. Four things bring it back, all without changing the
 model's code:
 
-- **Eager mode.** `Skein\eager('reference', $inputs)` makes `Graph::compute()` and `computeInto()` run one operation at a time (each
+- **Eager mode.** `Skein\eager('reference', $inputs)` makes `compute()` and `computeInto()` run one operation at a time (each
   operation a graph of its own, on the backend named: `'reference'`, the definition, or `'ggml'` with `['device' => 'ggml-cpu']`), with
   the same results; and an expression whose inputs have values (`$inputs`: name => Tensor) is computed as it is made, so `echo $x` prints
   its values and `$x->value()` returns them. `Skein\eager(false)` turns it off: the same training loop runs compiled again. On the tiny
@@ -501,7 +517,7 @@ A layer whose norm weight has grown too large (here: made so on purpose):
 ```php
 $w = new Skein\safetensors\Weights($dir);
 $name = 'model.layers.1.input_layernorm.weight';
-$bad = (new Skein\Graph([Skein\cast($w->get($name), DType::Float32) * 1e20]))->withBackend('reference')->compute([])[0];
+$bad = (new Skein\Project(backend: 'reference'))->compute(new Skein\Graph([Skein\cast($w->get($name), DType::Float32) * 1e20]))[0];
 $m = Skein\models\load($dir, weights: $w->withTensors([$name => $bad]));
 $g = $m->forward(8);
 $r = $g->findNonFinite(['tokens' => $tokens]);
@@ -539,7 +555,7 @@ No input should crash the process: a wrong call is a PHP exception (`ValueError`
 gives. `tools/fuzz/misuse.sh <build> <out> [fast|full] [targets...]` checks it: seeded cases (`MISUSE_SEED`) of every operation with wrong dtypes,
 mismatched shapes, rank 0, ranks 7 and 9, empty and huge dimensions (beyond any device's memory), NaN and infinities, indices out of range given
 and computed, non-contiguous, offset and misaligned views and inputs on another device; of the PHP entry points (Graph, `compute()`,
-`computeInto()`, `withInputs()`, `withBackend()`, Input, grad(), the control operations, Project, Trainer); and corrupt and truncated files for
+`computeInto()`, `withInputs()`, Input, grad(), the control operations, Project (`new Project()`, `add()`, the devices string), Trainer); and corrupt and truncated files for
 every loader (npy, npz, safetensors and its shard index, gguf, onnx, saved and Hugging Face model directories). Each target (the reference, each
 ggml device, pjrt) runs in a child process under a memory cap with a time limit per case: a crash, abort, hang, sanitizer report (`ASAN=<build
 of tools/asan.sh>`) or a result that differs from the reference's is reported as a bug. The fast set (about 1,700 cases) is part of the suites,
@@ -561,20 +577,28 @@ What it settled:
 - **Sizes**: a value of more than 2^40 elements is refused on ggml and pjrt (more than any device holds; XLA fused some such broadcasts
   into reductions, and crashed or hung on others), and the reference backend refuses a value larger than the machine's memory before it is
   allocated (macOS would give it, lazily).
-- **computeInto()** refuses destinations of another shape or dtype and read-only ones; `withBackend('ggml', ['device' => ...])` and
+- **computeInto()** refuses destinations of another shape or dtype and read-only ones; a project's devices, backend and options and
   `eager()` refuse names that are not there.
 
 ## Backends and placement
 
 ```php
-$g1 = $graph->withBackend('ggml', ['device' => 'ggml-vulkan:0']);
-$g2 = $graph->withBackend('pjrt', ['device' => 'pjrt-cuda:0']);
-$g3 = $graph->withBackend('auto', ['devices' => ['ggml:ggml-cuda:0' => '13G', 'ggml:ggml-vulkan:0' => '10G']]);   // split across targets, memory caps
-print_r($g3->placement());   // stages, memory per stage, bytes handed over, estimated time, readable report
+$vk = new Skein\Project('ggml:ggml-vulkan:0');                    // one device: every recipe pinned to it
+$xla = new Skein\Project(backend: 'pjrt', options: ['device' => 'pjrt-cuda:0']);
+$two = new Skein\Project('ggml:ggml-cuda:0=13G, ggml:ggml-vulkan:0=10G');   // several: each recipe split across them, within the budgets
+print_r($two->placement($graph));   // stages, memory per stage, bytes handed over, estimated time, readable report
 ```
+
+**The devices string** (`new Project($devices)`): entries separated by commas, each `target[=budget][:role]`. A target is a device
+(`ggml:ggml-cuda:0`, `cuda:0`, `vulkan:1`, `cpu`) or `rpc://host:port` (the device of a ggml-rpc server the ggml plugin connected,
+`SKEIN_GGML_RPC`); a budget is a size (`20G`: at most that), a share (`90%` of the device's memory) or `-2G` (all but that); a role is
+`compute` (the default) or `overflow` (host memory for weights moved off a device). `''` (the default): every device found, the backends
+choose. One compute device other than the CPU pins the project's recipes to it; several place them over those. An array works too:
+`['ggml:ggml-cuda:0' => ['budget' => '20G', 'reserve' => '2G'], 'cpu' => ['role' => 'overflow']]`. A malformed entry is a `ValueError` naming it.
 
 **How the planner splits a graph**
 - It cuts the graph into stages and runs each stage on one target. Data is handed over between stages through host memory.
+- The backend `'auto'` with the backend option `devices` (a list of targets, or target => memory cap: `new Project(backend: 'auto', options: ['devices' => [...]])`) places a recipe over targets without making them the project's devices; the placement options below go in `options` too.
 - Device speeds come from `bin/skein-profile` (stored in `<cache dir>/profile.json`: `$SKEIN_CACHE_DIR`, else `~/.cache/skein`; `$SKEIN_PROFILE` names another file). A profile measured without one of this machine's devices or drivers is reported once, naming what it lacks. A device without a profile entry is measured the first time a placement uses it: memory bandwidth, Float32 and Float16 products, the cost of one run, and the host link. The results are kept in `~/.cache/skein/placement-learned.json`. `placement()['speeds']` shows what the plan assumed and where it came from.
 - Memory: a stage's estimate is its weights, its state (the inputs it is given and the results it keeps) and its activations. The activations are the most memory alive while one operation runs (the values alive across it, its result and the stage's results), what a decomposition the backend runs needs at its peak (inside a loop, also the decompositions of the named operations the backend does not claim), and a stated margin: the stage's largest value once more, five times its largest value of a weight's or training state's size (an optimizer update's or a gradient's temporaries) and 24 bytes per operation (alignment). Measured against what ggml lays out (`runs/r54/memory.sh`: the model families, a pipeline's UNet, language models, training with activation checkpointing), the estimate stays above and within twice it. The plan keeps a device's `workspace` free on top (the backend's own memory: its context, cuBLAS). After the stages are compiled, the plan compares each device with what the backend says its stages need (`plan_memory`); where that is more, the plan is made again with the difference kept free. `placement()['beyond_estimate']` shows it per device (0 when the estimate held) and `'explain'` says it in words. The same program on the same devices always gets the same plan: nothing is learned from what else the process holds.
 - Two backends on one card (`ggml-cuda:0` and `ggml-vulkan:0`) share its memory: devices with the same `physical_id` (`Skein\devices()`: the card's UUID, as every backend reports it) get one budget, the smaller of what each reports, minus each one's workspace. A device that runs out of memory is not retried on another backend of the same card.
@@ -582,7 +606,7 @@ print_r($g3->placement());   // stages, memory per stage, bytes handed over, est
 - `placement()['explain']` describes the plan in plain words, for example "An embedding table 'embed' on ggml:ggml-vulkan:0: 128.0 MB, looked up once per token there (only the rows it needs move)." `placement()['kept_apart']` lists those values.
 - A plan that does not fit throws `Skein\DoesNotFitException`, whose `$breakdown` shows memory per device and per stage.
 
-**Placement options**
+**Placement options** (`new Project(options: [...])` or `add($g, options: [...])`)
 
 | Option | Values |
 |---|---|
@@ -594,17 +618,17 @@ print_r($g3->placement());   // stages, memory per stage, bytes handed over, est
 
 ### Projects: several graphs on the same devices
 
-A `Skein\Project` holds the budgets for a set of graphs and models that share devices. Each run of an attached graph takes a lease: its turn on each device of its plan (one run at a time per device, by rank) and its memory there, checked against the budget next to what the project's other graphs hold. When the memory is not free, idle models' weights are moved off to make room, and their next run brings them back. Graphs that are not attached belong to the default project (`Project::default()`), which schedules nothing and has no budgets unless you set them, so code without a Project runs as before.
+Every recipe runs in a project, so a project is also how several graphs and models share devices. Each run of a recipe takes a lease: its turn on each device of its plan (one run at a time per device, by rank) and its memory there, checked against the budget next to what the project's other recipes hold. When the memory is not free, idle models' weights are moved off to make room, and their next run brings them back. The default project (`Project::default()`) only counts: it has every device found, no budgets, and no setters.
 
 ```php
 $p = new Skein\Project(['ggml:ggml-cuda:0' => ['budget' => '20G', 'reserve' => '2G']], leaseTimeout: 30.0, spill: '/var/tmp/skein');
-$chat  = $p->load('/models/qwen3-0.6b', 'chat', 'interactive');   // Skein\models\load() with the model attached
+$chat  = $p->load('/models/qwen3-0.6b', 'chat', 'interactive');   // Skein\models\load() with the model's graphs in this project
 $batch = $p->load('/models/qwen2.5-0.5b', 'batch', 'background');
-$g = $p->attach($graph, 'encoder');                               // or $graph->withProject($p, 'encoder')
-echo $p->explain();           // in words: where every graph is, what moved, when, why and what bringing it back costs
-print_r($p->memory());        // the same as data: per device budget and holders; per graph weights, state, working memory
-print_r($g->memory());        // the last run's memory per device, by kind
-$g->reside('host');           // by hand: weights off the device ('drop': re-read from the file; 'spill': to the spill directory)
+$p->add($graph, 'encoder');                                       // a graph of your own: its name and rank here (compute() alone attaches it as 'graph')
+echo $p->explain();           // in words: the settings and where each came from, where every recipe is, what moved, when, why and what bringing it back costs
+print_r($p->memory());        // the same as data: per device budget and holders; per recipe weights, state, working memory
+print_r($p->memory($graph));  // the last run's memory per device, by kind
+$p->reside($graph, 'host');   // by hand: weights off the device ('drop': re-read from the file; 'spill': to the spill directory)
 ```
 
 - Memory is counted in three kinds: **weights** (from the backend's compiled plans; weights two graphs share are counted once), **state** (the tensors bound to a run that live on the device: KV caches, slot pools), and **working** memory (activations and scratch; ggml's plans on one device share one buffer, so the largest counts). For a compiled plan, weights + working equals what the backend reports (`plan_memory`); a placed graph also shows the placement's own estimate per device.
@@ -613,7 +637,7 @@ $g->reside('host');           // by hand: weights off the device ('drop': re-rea
 - A run whose turn or memory is not there yet waits, up to `leaseTimeout` seconds (30 by default; 0: refuse at once). In a fiber it suspends through the waiter (`Skein\set_waiter()`), so other fibers run; a waiting fiber that is cancelled leaves the queue. Without fibers it blocks.
 - A run that does not fit, or waited too long, throws `Skein\DoesNotFitException`, which names every graph holding memory on that device and says what to do. Its `$breakdown` has the same information as data. For example: *'late' (background) waited 0.001 s for its turn on ggml-cuda:0 (the project's lease timeout is 0.001 s). On ggml-cuda:0: 'busy' (background, running: weights 1.84 GB, state 48 MB, working memory 126 MB). To run it sooner: give it a higher rank, give the project more memory there, or a longer lease timeout.*
 - When moving weights off is not enough, the state (KV caches, slot pools) of an idle model of a lower rank moves to host memory and comes back, bit for bit, with its next run.
-- Graphs placed over several devices (`withBackend('auto', ['devices' => ...])`; a Generator's `devices` option) are arranged together within the budgets: the model that runs most gets the fast devices first, the next what is left. One that does not fit runs on the slower devices or is swapped onto the fast one when it runs, whichever costs less per round: the slowdown of its runs (the placement's estimates, scaled by its measured runs) against moving it and the models in its way (bytes over the measured restore rate, times how often it would happen). How often a model runs is counted (the last 30 seconds), or given: `$p->setRunsPerRound('unet', 30)`. `explain()` gives the numbers behind each choice.
+- Recipes placed over several devices (a project of several devices, the backend `'auto'` with the option `devices`; a Generator's `devices` option) are arranged together within the budgets: the model that runs most gets the fast devices first, the next what is left. One that does not fit runs on the slower devices or is swapped onto the fast one when it runs, whichever costs less per round: the slowdown of its runs (the placement's estimates, scaled by its measured runs) against moving it and the models in its way (bytes over the measured restore rate, times how often it would happen). How often a model runs is counted (the last 30 seconds), or given: `$p->setRunsPerRound('unet', 30)`. `explain()` gives the numbers behind each choice.
 - Models made for one device keep it unless you allow the project to move them: `$p->load($path, $name, $rank, devices: 'any')`, or `new Project(..., movable: true)` for every model. Their Generators are then placed over their device, the project's other devices and the CPU, and arranged like the rest.
 - `new Project(..., cache: $dir)`: the project's own cache directory (the device profile, the placement's measurements, skein-std's `tune.json`); plans of a placed graph are kept per project budget.
 - The hold window: after a model's run, the device is kept briefly for its next run. Automatic by default (for a higher-ranked model that runs again and again: twice its usual gap, at most 50 ms); `new Project(..., holdWindow: 0.5)` or `$p->setHoldWindow(0.5)` sets it for every model, against models of its rank or lower. It belongs to the model that ran last on the device; the others wait it out after its last run.
@@ -651,15 +675,15 @@ shapes can be replayed (ggml-cuda records its CUDA graphs). Prompts are always f
 | `sampleK` | top-K on the device |
 | `prefillChunk` | the largest number of prompt tokens per run (512; halved when it does not fit) |
 | `threads` | CPU threads |
-| `devices` | placement, as in `withBackend()` |
+| `devices` | placement over several targets, as the backend option `devices` |
 
-Any other `withBackend()` option is passed through.
+Any other option is passed to the backend. The Generator's graphs run in the model's project (`load(project: ...)`; the default project otherwise).
 
 **Sampling.** `generate($prompt, $max, ['temperature' => .7, 'top_p' => .9, 'top_k' => 40, 'seed' => 1, 'stop' => [...]])`. Temperature 0, the default, is greedy and stays on the device.
 
 **Numerics of a GGUF model.** `exact`: Float32 activations and Float16 KV caches, as llama.cpp defines them. `llama.cpp` adds llama.cpp's Q8_1
 activation quantisation before quantised products (Q8_0 and K-quants). That enables ggml-cuda's and ggml-cpu's integer kernels: about 2–3× faster there,
-and larger models fit; the tokens are llama.cpp's. `mixed` (what `auto` resolves to under the priority `'fastest'`, the default, on ggml-cuda and
+and larger models fit; the tokens are llama.cpp's. `mixed` (what `auto` resolves to under `prefer: 'speed'`, the default, on ggml-cuda and
 ggml-cpu): each quantised product runs with the fastest kernel for its weight type, shape and rows. On ggml-cuda a Q4_K product of 3 to 32 rows is
 the plugin's own (marlin.cu: the activation's source staged as fp16, scaled per row and 256 columns by a power of two, fp32 sums; about 1e-4 of
 sum |w x|) and every other product llama.cpp's (MMVQ, MMQ of the Q8_1 activation): a pass of one or two rows (a decode step of one or two
@@ -667,9 +691,9 @@ sequences) or of more than 32 is llama.cpp's bit for bit, other passes (a short 
 tokens can depend on what ran with it. On the 27B Q4_K_M (RTX 3090) this gives +20% decode tok/s at 4 sequences and +16% at 8 (round 34,
 docs/design/marlin-q4k.md); of four chat prompts, three give llama.cpp's greedy tokens for 64 tokens and one differs from token 32 on. `deterministic: true` keeps the choice and
 makes the plugin's product add its partial sums in a fixed order (+11 % a product at 1 row to +87 % at 32 on the 3090). `load()` gives `auto`, the
-default: the model's graphs carry the quantisations and the graph setting `numerics` (above) resolves them per device, so a pipeline over ggml-cuda
-and ggml-vulkan runs mixed numerics on the CUDA stage and exact ones on the Vulkan stage. `$generator->config()` shows what each stage resolved to;
-`config(['numerics' => 'llama.cpp'])` keeps llama.cpp's products everywhere.
+default: the model's graphs carry the quantisations and the setting `numerics` (above) resolves them per device, so a pipeline over ggml-cuda
+and ggml-vulkan runs mixed numerics on the CUDA stage and exact ones on the Vulkan stage. `$generator->settings()` shows the resolved settings;
+`load($gguf, numerics: 'llama.cpp')` keeps llama.cpp's products everywhere.
 
 **Tuning.** `$model->autoTune($cacheFile)` measures the model's products on each GPU (ggml devices; or `autoTune($file, ['ggml:ggml-cuda:0'])`) at
 batch sizes 1 to 32 with each kernel (numerics `llama.cpp` and `exact`; on ggml-cuda also MMQ up to 8 rows and the plugin's Q4_K product at every
@@ -680,7 +704,7 @@ the plan options that give it: `mmq_from` and `q4k_mma_rows`, the rows for which
 Without a tuning, `mixed` takes the plugin's Q4_K product from 3 to 32 rows on any CUDA device that runs it (compute capability 7.5 and later).
 Writes lock the file, read it again under the lock and replace it by a rename; a newer format is never rewritten. Entries already there are
 spot-checked and reused. The conclusions become the model's Generators' defaults per device (the numerics, when the model's are `auto`, and
-`max_batch` = B*); what `config()` sets wins. A model that is never tuned reads the default cache (`$SKEIN_TUNE`, else `<cache dir>/tune.json`;
+`max_batch` = B*); the model's own settings (`load(settings: ...)`) win. A model that is never tuned reads the default cache (`$SKEIN_TUNE`, else `<cache dir>/tune.json`;
 `SKEIN_TUNE=none`: none) without measuring.
 
 **Text to image.** `Skein\models\StableDiffusion` reads a Stable Diffusion 1.x folder in diffusers' layout (`text_encoder/`, `unet/`, `vae/`,
@@ -688,9 +712,9 @@ spot-checked and reused. The conclusions become the model's Generators' defaults
 does the classifier-free guidance and the DDIM update inside the graph.
 
 ```php
-$sd  = new Skein\models\StableDiffusion('/models/bk-sdm-tiny');
-$img = $sd->generate('a red apple on a wooden table', steps: 25, guidance: 7.5, seed: 1,
-                     place: fn($g, $name) => $p->attach($g->withBackend('auto'), $name));   // or any withBackend()
+$p   = new Skein\Project('ggml:ggml-cuda:0');                     // where its graphs run (null: the default project)
+$sd  = new Skein\models\StableDiffusion('/models/bk-sdm-tiny', $p, name: 'sd');   // its graphs there as 'sd.text', 'sd.unet', 'sd.vae'
+$img = $sd->generate('a red apple on a wooden table', steps: 25, guidance: 7.5, seed: 1);
 Skein\models\StableDiffusion::savePng($img, 'apple.png');
 ```
 
@@ -750,7 +774,7 @@ $g = Skein\load('/out/model');                       // the same Graph: inputs, 
 
 - **Model directories:** `save()` of a Graph writes `model.safetensors` (weights under the names they had in the checkpoints they came from) and
   `config.json`. The file holds the Hugging Face fields you give and a versioned `skein` section: the nodes of the graph, its inputs and outputs,
-  the `config()` settings, metadata and dimension bounds. Named operations stay named. ONNX nodes are written as their decompositions, and a
+  metadata and dimension bounds (the settings are a project's, not the graph's: not saved). Named operations stay named. ONNX nodes are written as their decompositions, and a
   graph with an opaque node is refused. The backend is recorded but not restored.
 
 ### Supported and verified

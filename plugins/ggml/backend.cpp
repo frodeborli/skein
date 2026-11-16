@@ -8,7 +8,7 @@
  * activation to 8 bits, are turned off on Vulkan (GGML_VK_DISABLE_MMVQ), and Metal has none; on CUDA and the CPU, where they cannot be turned off, the
  * weight is dequantised once into a dense matrix (NOTES.md), except a Q4_K weight on CUDA at matmul precision 'medium': it keeps its blocks and the
  * product is the plugin's own (marlin.cu: fp16 values, fp32 sums; option q4k_mma=off: the dense matrix). Numerics 'mixed' (a Q8_1 activation,
- * what 'auto' is under 'fastest' on CUDA and the CPU): llama.cpp's integer products, except a Q4_K product of q4k_mma_rows rows on CUDA: the
+ * what 'auto' is under prefer 'speed' on CUDA and the CPU): llama.cpp's integer products, except a Q4_K product of q4k_mma_rows rows on CUDA: the
  * plugin's own of the activation's source. The
  * 4-bit AWQ product (matmul_nbits, group 32) multiplies the exact weights (q - z) s: with zero points they are Q5_0 blocks (d = s, the 5-bit
  * value q - z + 16), without them Q4_0 (q - 8); on CUDA (and for Float32 scales) a dense Float32 matrix (NOTES.md), except under numerics 'mixed'
@@ -2183,7 +2183,7 @@ bool Tr::step(uint32_t i)
 				if (cuda && q8_dot && !float_qmm && mf != pl->mmq_from.end() && mf->second > 0 && rows >= mf->second && rows <= 8 && wt->ne[2] == 1 && wt->ne[3] == 1) mmq_pad = 9 - rows;
 				if (q8_dot && !float_qmm && (cpu || (rows <= 8 && !mmq_pad) || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q6_K)) direct = true;
 #ifdef SKEIN_GGML_CUDA_KERNELS
-				/* numerics 'exact' at matmul precision 'medium' (priority 'fastest'), ggml-cuda: a Q4_K weight stays Q4_K (as ggml holds it, 4.5 bits a weight) and the
+				/* numerics 'exact' at matmul precision 'medium' (prefer 'speed'), ggml-cuda: a Q4_K weight stays Q4_K (as ggml holds it, 4.5 bits a weight) and the
 				 * product is the plugin's own (marlin.cu, marlin_q4k.cuh: the activation scaled per row and superblock by a power of two and rounded to fp16,
 				 * the weight's values in fp16, fp32 sums; |error| about 1e-4 of sum |w x| against 'medium's 2^-8): no dense weight. Numerics 'mixed': the
 				 * same for products of mma_from .. mma_to activation rows, of the Q8_1 activation's source (no quantisation), instead of ggml's MMVQ/MMQ.
@@ -2607,7 +2607,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 #define NOC(...) do { if (why && n) snprintf(why, n, __VA_ARGS__); return false; } while (0)
 	auto dim = [&](int32_t slot, int a) { const sk_step &x = p->steps[slot]; return a < x.ndim ? x.dims[a] : -1; };
 	if ((s.op == SKOP_ATTENTION || s.op == SKOP_ATTENTION_KV || s.op == SKOP_ATTENTION_GRAD) && !p->fused_kernels)
-		NOC("%s: fused kernels off (priority 'accurate'): ggml's flash attention is not used", s.op_name);
+		NOC("%s: fused kernels off (prefer 'accuracy'): ggml's flash attention is not used", s.op_name);
 	if ((s.op == SKOP_ATTENTION || s.op == SKOP_ATTENTION_KV || s.op == SKOP_ATTENTION_GRAD) && p->steps[s.operands[0]].dtype == SK_FLOAT32
 		&& sk_step_precision(p, &s) == SK_PRECISION_HIGHEST)   /* (ggml's flash attention stages K and V as Float16: 'high' at most; the decomposition's products are Float32 on ggml-cpu) */
 		NOC("%s of Float32 values at matmul precision 'highest': ggml's flash attention has Float16 keys and values", s.op_name);
@@ -5083,6 +5083,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		ggml_backend_dev_props props;
 		ggml_backend_dev_get_props(d, &props);
 		x.phys = x.unified ? "host" : props.device_id ? phys_of(props.device_id) : x.name;   /* (one memory: the planner counts it once) */
+		if (kind == "rpc") x.phys = std::string("rpc://") + (ggml_backend_dev_description(d) ? ggml_backend_dev_description(d) : "") + "#" + std::to_string(idx);   /* (its server: SKEIN_DEVICES names it rpc://host:port) */
 		devs.push_back(x);
 	}
 	/* ggml's registry unloads its backend libraries at exit, under the threads that the GPU drivers keep running: the process then crashes on the

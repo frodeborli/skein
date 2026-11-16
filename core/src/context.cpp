@@ -89,7 +89,7 @@ std::vector<OpDef> &defs()
 			{ "sum", SK_OP_PRIMITIVE, "", { P("x") }, { A("axes", SK_ATTR_INTS, "absent: all", true), A("keepdims", SK_ATTR_BOOL, "", true, 0) }, { "y" }, "float: summation order is free", "ReduceSum", "stablehlo.reduce add" },
 			{ "max", SK_OP_PRIMITIVE, "", { P("x") }, { A("axes", SK_ATTR_INTS, "absent: all", true), A("keepdims", SK_ATTR_BOOL, "", true, 0) }, { "y" }, exact, "ReduceMax", "stablehlo.reduce max" },
 			{ "prod", SK_OP_PRIMITIVE, "", { P("x") }, { A("axes", SK_ATTR_INTS, "absent: all", true), A("keepdims", SK_ATTR_BOOL, "", true, 0) }, { "y" }, "float: order is free", "ReduceProd", "stablehlo.reduce multiply" },
-			{ "matmul", SK_OP_PRIMITIVE, "", { P("a", "number"), P("b", "number") }, { A("precision", SK_ATTR_STRING, "Float32 products: 'medium' | 'high' | 'highest' (PyTorch's levels; absent: the graph's, the context's, then the default 'medium')", true) }, { "y" }, "float: summation order is free; Float32 x Float32 at a precision, relative to S = sum |a b|: highest K 2^-24 S, high (2^-10 + K 2^-24) S, medium (2^-8 + 2^-17 + K 2^-24) S", "MatMul", "stablehlo.dot_general" },
+			{ "matmul", SK_OP_PRIMITIVE, "", { P("a", "number"), P("b", "number") }, { A("precision", SK_ATTR_STRING, "Float32 products: 'medium' | 'high' | 'highest' (PyTorch's levels; absent: the project's setting matmul_precision for the recipe, then what prefer implies)", true) }, { "y" }, "float: summation order is free; Float32 x Float32 at a precision, relative to S = sum |a b|: highest K 2^-24 S, high (2^-10 + K 2^-24) S, medium (2^-8 + 2^-17 + K 2^-24) S", "MatMul", "stablehlo.dot_general" },
 			{ "take", SK_OP_PRIMITIVE, "", { P("x"), P("indices", "integer") }, { A("axis", SK_ATTR_INT, "", true, 0) }, { "y" }, exact, "Gather", "stablehlo.gather" },
 			{ "full", SK_OP_PRIMITIVE, "", {}, { A("shape", SK_ATTR_DIMS, ""), A("value", SK_ATTR_FLOAT, "bool, int or float"), A("dtype", SK_ATTR_DTYPE, "default: from the value", true) }, { "y" }, exact, "ConstantOfShape", "stablehlo.broadcast_in_dim" },
 			{ "arange", SK_OP_PRIMITIVE, "", { P("start", "integer", true), P("stop", "integer"), P("step", "integer", true) }, { A("dtype", SK_ATTR_DTYPE, "", true) }, { "y" }, exact, "Range", "stablehlo.iota" },
@@ -239,12 +239,6 @@ SK_API sk_status sk_context_create(const sk_context_options *o, sk_context **out
 		ctx->hint = o->hint;
 		ctx->hint_user_data = o->hint_user_data;
 		if (o->cache_dir) ctx->cache_dir = o->cache_dir;
-		if (o->options) {
-			for (const char *const *p = o->options; *p; p++) {
-				const char *eq = strchr(*p, '=');
-				if (eq) ctx->options[std::string(*p, eq - *p)] = eq + 1;
-			}
-		}
 	}
 	backends_init(o ? o->plugin_paths : nullptr);
 	schemas_init(ctx);
@@ -264,19 +258,19 @@ SK_API void sk_context_release(sk_context *ctx)
 	delete ctx;
 }
 
-SK_API const char *sk_priority_name(sk_priority p)
+SK_API const char *sk_prefer_name(sk_prefer p)
 {
-	switch (p) { case SK_PRIORITY_FASTEST: return "fastest"; case SK_PRIORITY_BALANCED: return "balanced"; case SK_PRIORITY_ACCURATE: return "accurate"; default: return "default"; }
+	switch (p) { case SK_PREFER_SPEED: return "speed"; case SK_PREFER_BALANCE: return "balance"; case SK_PREFER_ACCURACY: return "accuracy"; default: return "default"; }
 }
 
-SK_API sk_status sk_priority_parse(const char *n, sk_priority *out)
+SK_API sk_status sk_prefer_parse(const char *n, sk_prefer *out)
 {
-	if (!n || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_priority_parse(): NULL argument");
-	if (!strcmp(n, "fastest")) *out = SK_PRIORITY_FASTEST;
-	else if (!strcmp(n, "balanced")) *out = SK_PRIORITY_BALANCED;
-	else if (!strcmp(n, "accurate")) *out = SK_PRIORITY_ACCURATE;
-	else if (!strcmp(n, "default") || !*n) *out = SK_PRIORITY_UNSET;
-	else return fail(SK_E_VALUE, "The priority is 'fastest', 'balanced', 'accurate' or 'default', not '%s'", n);
+	if (!n || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_prefer_parse(): NULL argument");
+	if (!strcmp(n, "speed")) *out = SK_PREFER_SPEED;
+	else if (!strcmp(n, "balance")) *out = SK_PREFER_BALANCE;
+	else if (!strcmp(n, "accuracy")) *out = SK_PREFER_ACCURACY;
+	else if (!strcmp(n, "default") || !*n) *out = SK_PREFER_UNSET;
+	else return fail(SK_E_VALUE, "prefer is 'speed', 'balance', 'accuracy' or 'default', not '%s'", n);
 	return SK_OK;
 }
 
@@ -293,18 +287,6 @@ SK_API sk_status sk_precision_parse(const char *n, sk_precision *out)
 	else if (!strcmp(n, "highest")) *out = SK_PRECISION_HIGHEST;
 	else if (!strcmp(n, "default") || !*n) *out = SK_PRECISION_DEFAULT;
 	else return fail(SK_E_VALUE, "The matmul precision is 'medium', 'high', 'highest' or 'default', not '%s'", n);
-	return SK_OK;
-}
-
-SK_API sk_status sk_context_set_option(sk_context *ctx, const char *kv)
-{
-	const char *eq = kv ? strchr(kv, '=') : nullptr;
-
-	if (!ctx || !eq) return fail(SK_E_INVALID_ARGUMENT, "sk_context_set_option(): expected key=value");
-	std::lock_guard<std::mutex> g(ctx->mu);
-	sk::selection_gen++;
-	if (!eq[1]) ctx->options.erase(std::string(kv, eq - kv));
-	else ctx->options[std::string(kv, eq - kv)] = eq + 1;
 	return SK_OK;
 }
 

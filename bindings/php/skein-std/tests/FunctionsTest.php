@@ -42,7 +42,7 @@ t('round 39: linear algebra and Fourier transforms (each checked against torch o
     /* the gradient of det at a singular matrix: the cofactors (through LU it was wrong for a zero pivot before the last; torch gives zeros) */
     $s = new Skein\Input('s', DType::Float32, [3, 3]);
     [$g] = Skein\grad(Skein\linalg\det($s), [$s]);
-    close(flat($g->compute(['s' => F([1, 0, 2, 3, 0, 1, 2, 0, 5], [3, 3])])), [0, -13, 0, 0, 1, 0, 0, 5, 0], 1e-4);
+    close(flat(P()->compute($g, ['s' => F([1, 0, 2, 3, 0, 1, 2, 0, 5], [3, 3])])), [0, -13, 0, 0, 1, 0, 0, 5, 0], 1e-4);
     [$re, $im] = Skein\fft\fft(F([1, 2, 3, 4]));
     close(flat($re), [10, -2, -2, -2]);
     close(flat($im), [0, 2, 0, -2]);
@@ -107,7 +107,7 @@ t('repeat_interleave, tril_mask', function () {
 t('norms in a graph with symbolic inputs agree with eager values', function () {
     $x = new Input('x', DType::Float32, [null, 4]);
     $g = new Graph(['y' => softmax(rms_norm($x, F([1, 1, 1, 1]), 1e-6))]);
-    [$y] = $g->compute(['x' => F([1, 2, 3, 4, 4, 3, 2, 1], [2, 4])]);
+    [$y] = P()->compute($g, ['x' => F([1, 2, 3, 4, 4, 3, 2, 1], [2, 4])]);
     $a = flat($y);
     close([array_sum(array_slice($a, 0, 4)), array_sum(array_slice($a, 4, 4))], [1, 1]);
 });
@@ -167,7 +167,7 @@ t('gated delta rule: the chunked form equals the recurrent form token by token',
     for ($i = 0; $i < $T; $i++) {
         $sl = fn($x, $nd) => Skein\slice($x, array_merge([[null, null]], [[$i, $i + 1]], array_fill(0, $nd - 2, [null, null])));
         [$oi, $S] = Skein\gated_delta_rule($sl($q, 4), $sl($k, 4), $sl($v, 4), $sl($g, 3), $sl($beta, 3), $S);
-        $S = $S->compute();
+        $S = P()->compute($S);
         $want[] = flat($oi);
     }
     $got = flat($o);
@@ -202,7 +202,7 @@ foreach ([1, 3] as $T) {
         $vc = $T === 1 ? Skein\cache_set($in['vc'], $v4, I([$pos])) : Skein\cache_set_chunk($in['vc'], $v4, $positions);
         $mask = Skein\less(Skein\reshape($positions, [$T, 1]), Skein\iota(2, 1, $MAX));   // masked: the keys after each token
         $want = flat(Skein\reshape(Skein\permute_dims(Skein\attention($q4, $kc, $vc, $mask), [0, 2, 1, 3]), [1, $T, $H * $D]));
-        $ref = $g->withBackend('reference')->compute($in);
+        $ref = Skein\internal\reference()->compute($g, $in);
         close(flat($ref[0]), $want, 1e-5, 'output');
         close(flat($ref[1]), flat($kc), 1e-6, 'key cache');
     });
@@ -217,7 +217,7 @@ t('causal_conv1d: T tokens equal T single steps', function () {
     $x3 = $rnd([$B, 3, $C], 2); $s0 = $rnd([$B, $C, $K - 1], 2);
     [$y3, $n3] = Skein\causal_conv1d($x3, $s0, $w, true);
     $st = $s0; $ys = [];
-    for ($t = 0; $t < 3; $t++) { [$yt, $st] = Skein\causal_conv1d(Skein\slice($x3, [[null, null], [$t, $t + 1]]), $st, $w, true); $ys = array_merge($ys, flat($yt)); $st = $st->compute(); }
+    for ($t = 0; $t < 3; $t++) { [$yt, $st] = Skein\causal_conv1d(Skein\slice($x3, [[null, null], [$t, $t + 1]]), $st, $w, true); $ys = array_merge($ys, flat($yt)); $st = P()->compute($st); }
     close(flat($y3), $ys, 1e-6, 'T tokens y');
     close(flat($n3), flat($st), 0.0, 'T tokens state');
 });
@@ -226,10 +226,10 @@ t('add_rms_norm: rms_norm(x + r) and x + r', function () {
     mt_srand(9);
     $vals = fn($n) => array_map(fn() => mt_rand(-2000, 2000) / 500, range(1, $n));
     foreach ([DType::Float32, DType::Float16] as $dt) {
-        $in = ['x' => cast(F($vals(3 * 96), [1, 3, 96]), $dt)->compute(), 'r' => cast(F($vals(3 * 96), [1, 3, 96]), $dt)->compute()];
+        $in = ['x' => P()->compute(cast(F($vals(3 * 96), [1, 3, 96]), $dt)), 'r' => P()->compute(cast(F($vals(3 * 96), [1, 3, 96]), $dt))];
         [$y, $sum] = Skein\add_rms_norm(new Input('x', $dt, [1, 3, 96]), new Input('r', $dt, [1, 3, 96]), F($vals(96), [96]), 1e-6, true);
         $g = new Graph(['y' => $y, 'sum' => $sum]);
-        $want = $g->withBackend('reference')->compute($in);
+        $want = Skein\internal\reference()->compute($g, $in);
         close(flat(cast($want[1], DType::Float32)), flat(cast($in['x'] + $in['r'], DType::Float32)), 0.0, "{$dt->name} sum");
     }
 });
@@ -240,7 +240,7 @@ t('while_loop, cond, custom_vjp, stop_gradient', function () {
     $r = Skein\while_loop(fn($c) => Skein\less(Skein\sum($c['v']), 20.0), fn($c) => ['v' => $c['v'] * 2.0, 'n' => $c['n'] + 1],
         ['v' => $x, 'n' => cast(0, DType::Int64)], 16);
     $g = new Graph(['v' => $r['v'], 'n' => $r['n'], 'dx' => Skein\grad(Skein\sum($r['v']), ['x' => $x])['x']]);
-    [$v, $n, $dx] = $g->compute(['x' => F([1.0, 2.0])]);
+    [$v, $n, $dx] = P()->compute($g, ['x' => F([1.0, 2.0])]);
     close(flat($v), [8, 16]);
     check(flat($n) === [3], 'three iterations');
     close(flat($dx), [8, 8]);
@@ -252,9 +252,9 @@ t('while_loop, cond, custom_vjp, stop_gradient', function () {
     $one = Skein\cond(Skein\less($p, 0.0), fn($o) => $o['a'] * -1.0, fn($o) => Skein\sqrt($o['a']), ['a' => $p]);
     $two = Skein\cond(Skein\less($p, 0.0), fn() => ['s' => $p * 2.0, 'k' => cast(1, DType::Int64)], fn() => ['s' => $p * 3.0, 'k' => cast(2, DType::Int64)]);
     $cg = new Graph(['one' => $one, 's' => $two['s'], 'k' => $two['k'], 'd' => Skein\grad($one, ['p' => $p])['p']]);
-    [$o1, $s, $k, $d] = $cg->compute(['p' => F([4.0], [])]);
+    [$o1, $s, $k, $d] = P()->compute($cg, ['p' => F([4.0], [])]);
     close(flat($o1), [2]); close(flat($s), [12]); check(flat($k) === [2], 'false branch'); close(flat($d), [0.25]);
-    [$o1, $s, $k, $d] = $cg->compute(['p' => F([-4.0], [])]);
+    [$o1, $s, $k, $d] = P()->compute($cg, ['p' => F([-4.0], [])]);
     close(flat($o1), [4]); close(flat($s), [-8]); check(flat($k) === [1], 'true branch'); close(flat($d), [-1]);
 
     /* custom_vjp: the given gradient (clipped), not the function's; stop_gradient: none */
@@ -262,7 +262,7 @@ t('while_loop, cond, custom_vjp, stop_gradient', function () {
     $f = Skein\custom_vjp(fn($a) => $a['y'] * $a['y'], fn($a, $out, $ct) => ['y' => Skein\minimum(Skein\maximum($ct * $a['y'] * 2.0, -1.0), 1.0)], ['y' => $y]);
     $h = Skein\stop_gradient($y * 5.0) * $y;
     $vg = new Graph(['f' => $f, 'df' => Skein\grad(Skein\sum($f), ['y' => $y])['y'], 'dh' => Skein\grad(Skein\sum($h), ['y' => $y])['y']]);
-    [$fv, $df, $dh] = $vg->compute(['y' => F([0.25, 3.0, -2.0])]);
+    [$fv, $df, $dh] = P()->compute($vg, ['y' => F([0.25, 3.0, -2.0])]);
     close(flat($fv), [0.0625, 9, 4]);
     close(flat($df), [0.5, 1, -1]);
     close(flat($dh), [1.25, 15, -10]);

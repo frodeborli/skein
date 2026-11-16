@@ -26,7 +26,7 @@ $m = Skein\onnx\load($file);
 echo implode(',', array_keys($m->inputs)), ' | ', implode(',', array_keys($m->outputs)), "\n";
 echo $m->inputs['x']->dtype->name, shape($m->inputs['x']), ' ', $m->inputs['n']->dtype->name, shape($m->inputs['n']), "\n";
 $in = ['x' => T(DType::Float32, [2, 4], [0, 1, 2, 3, 4, 5, 6, 7]), 'n' => T(DType::Int64, [4], [1, 5, -7, 3])];
-$a = $g->withBackend('reference')->compute($in);
+$a = (new Skein\Project(backend: 'reference'))->compute($g, $in);
 $b = $m->compute($in);
 foreach (array_keys($m->outputs) as $k => $name) echo $name, ' ', S($a[$k]) === S($b[$k]) ? 'same' : 'DIFFERENT', ' ', S($b[$k]), "\n";
 
@@ -35,7 +35,7 @@ $s = new Input('s', DType::Float32, []);
 $g2 = new Graph(['y' => exp(Skein\mul($s, 3))]);
 Skein\onnx\save($g2, $file);
 $m2 = Skein\onnx\load($file);
-echo S($m2->compute(['s' => T(DType::Float32, [], [1.0])])[0]), ' ', S($g2->withBackend('reference')->compute(['s' => T(DType::Float32, [], [1.0])])[0]), "\n";
+echo S($m2->compute(['s' => T(DType::Float32, [], [1.0])])[0]), ' ', S((new Skein\Project(backend: 'reference'))->compute($g2, ['s' => T(DType::Float32, [], [1.0])])[0]), "\n";
 
 // an imported model is Expressions: it can be saved again, composites as the operators they were
 $models = __DIR__ . '/models/ops/';

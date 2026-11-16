@@ -10,7 +10,7 @@ use function Skein\topk;
 
 function T(array $v, array $shape, DType $dt = DType::Float32) { return Buffer::fromString(pack($dt === DType::Float32 ? 'g*' : 'q*', ...$v))->view($dt, $shape); }
 function fmt($v) { return is_array($v) ? '[' . implode(',', array_map('fmt', $v)) . ']' : (is_float($v) && is_nan($v) ? 'NAN' : (is_float($v) && is_infinite($v) ? ($v > 0 ? 'INF' : '-INF') : json_encode($v))); }
-function run($e) { return fmt((new Graph(['y' => $e]))->withBackend('reference')->compute([])[0]->jsonSerialize()); }
+function run($e) { return fmt((new Skein\Project(backend: 'reference'))->compute((new Graph(['y' => $e])), [])[0]->jsonSerialize()); }
 
 $x = T([3, 1, 4, 1, 5, 9, 2, 6], [2, 4]);
 [$v, $i] = topk($x, 2);

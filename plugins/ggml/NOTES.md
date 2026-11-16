@@ -659,7 +659,7 @@ form is kept (no reshape around the product). Metal's scaling stops at B = 4 for
 ## Round 31: numerics per stage, cut points
 
 - Devices report `SK_DEVICE_Q8_1_PRODUCTS` (ggml-cuda, ggml-cpu: MMVQ/MMQ and vec_dot take a quantised activation; not ggml-vulkan, whose MMVQ is
-  off, nor ggml-metal). The graph setting `numerics` 'auto' keeps the activation quantisations on such a device under 'fastest' and removes them
+  off, nor ggml-metal). The graph setting `numerics` 'auto' keeps the activation quantisations on such a device under prefer 'speed' and removes them
   elsewhere, per pipeline stage (libskein removes them before compile(): the plugin never sees a Q8_1 it would only dequantise).
 - Llama-3.2-1B Q8_0, slots 4, B=1 decode on the 3090: ggml-cuda alone 383.7 tok/s, ggml-vulkan alone 380.8; split cuda + vulkan (caps 3.7 GB
   each) 213.7 before (the whole pipeline exact: the CUDA stage multiplied dequantised Float32 weights), 334.7 after (CUDA stage llama.cpp's
@@ -714,7 +714,7 @@ form is kept (no reshape around the product). Metal's scaling stops at B = 4 for
 
 ## Round 34: numerics 'mixed'; the ONNX op models on ggml; weights folded once
 
-- Numerics `mixed` (SK_NUMERICS_MIXED; what `auto` resolves to under the priority 'fastest' on ggml-cuda and ggml-cpu): the graph keeps its Q8_1
+- Numerics `mixed` (SK_NUMERICS_MIXED; what `auto` resolves to under prefer 'speed' on ggml-cuda and ggml-cpu): the graph keeps its Q8_1
   activation quantisations and the plugin may run a product with another kernel than llama.cpp's. On ggml-cuda a Q4_K product of `q4k_mma_rows`
   rows (plan option `<from>:<to>`, default 3:32; CausalLM::autoTune() measures it per device) is the plugin's own (marlin.cu) of the Q8_1
   activation's source; every other product is ggml's MMVQ/MMQ as under `llama.cpp`. A plan for 1 or 2 rows has no own nodes and is one graph

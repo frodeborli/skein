@@ -5,7 +5,7 @@ ggml: a pipeline of three stages on three devices with limits 16, 2, 32: the thi
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{add, matmul, tanh, sigmoid, exp, set_waiter};
 
 function F(array $v, array $shape): Buffers\Tensor { return Buffer::fromString(pack('f*', ...$v))->view(DType::Float32, $shape); }
@@ -47,33 +47,36 @@ for ($i = 0; $i < 3; $i++) $b = sigmoid(add(matmul($b, $m), 0.02));
 $c = $b;
 for ($i = 0; $i < 3; $i++) $c = exp(add(matmul($c, $m), -4.0));
 $opts = ['async_min_ns' => 0];
-$plain = (new Graph(['y' => $c]))->withBackend('ggml', $opts + ['device' => $cpu]);
-$two = (new Graph(['y' => $c]))->withBackend('auto', $opts + ['devices' => ["ggml:$d0", "ggml:$d1"], 'placement' => 'pipeline', 'pins' => ['tanh' => "ggml:$d0", 'sigmoid' => "ggml:$d1", 'exp' => "ggml:$d1"]]);
-$three = (new Graph(['y' => $c]))->withBackend('auto', $opts + ['devices' => ["ggml:$d0", "ggml:$d1", "ggml:$d2"], 'placement' => 'pipeline', 'pins' => ['tanh' => "ggml:$d0", 'sigmoid' => "ggml:$d1", 'exp' => "ggml:$d2"]]);
+$g = new Graph(['y' => $c]);
+$plain = new Project(backend: 'ggml', options: $opts + ['device' => $cpu]);
+$two = new Project(backend: 'auto', options: $opts + ['devices' => ["ggml:$d0", "ggml:$d1"], 'placement' => 'pipeline', 'pins' => ['tanh' => "ggml:$d0", 'sigmoid' => "ggml:$d1", 'exp' => "ggml:$d1"]]);
+$three = new Project(backend: 'auto', options: $opts + ['devices' => ["ggml:$d0", "ggml:$d1", "ggml:$d2"], 'placement' => 'pipeline', 'pins' => ['tanh' => "ggml:$d0", 'sigmoid' => "ggml:$d1", 'exp' => "ggml:$d2"]]);
 $rows = fn(int $b, int $k = 0) => F(array_map(fn($i) => cos($i * 0.1 + $k), range(0, $b * $n - 1)), [$b, $n]);
 $host = fn($t) => $t->to(\Buffers\CpuDevice::get())->jsonSerialize();
-$want = fn(int $b, int $k = 0) => $host($plain->compute(['x' => $rows($b, $k)])[0]);
+$want = fn(int $b, int $k = 0) => $host($plain->compute($g, ['x' => $rows($b, $k)])[0]);
 $same = function ($got, $want) {   /* (the stages' products: ggml-cuda's Float32 products are TF32-class at precision medium) */
     if (count($got) !== count($want)) return 'rows ' . count($got) . ' != ' . count($want);
     $d = 0;
     foreach ($got as $i => $r) foreach ($r as $j => $v) $d = max($d, abs($v - $want[$i][$j]));
     return $d < 2e-3 ? 'same' : "differs by $d";
 };
-$delta = function (Graph $g, array $before) {
+/* (add() starts a recipe's counters afresh: before its next run it has no pipeline yet) */
+$stages = fn(Project $p) => $p->stats($g)['pipeline']['stages'] ?? [['passes' => 0, 'rows' => 0], ['passes' => 0, 'rows' => 0], ['passes' => 0, 'rows' => 0]];
+$delta = function (Project $p, array $before) use ($g) {
     $out = [];
-    foreach ($g->stats()['pipeline']['stages'] as $i => $s) $out[] = ($s['passes'] - $before[$i]['passes']) . '/' . ($s['rows'] - $before[$i]['rows']);
+    foreach ($p->stats($g)['pipeline']['stages'] as $i => $s) $out[] = ($s['passes'] - $before[$i]['passes']) . '/' . ($s['rows'] - $before[$i]['rows']);
     return implode(' ', $out);
 };
 
 echo "== three stages, limits 16, 2, 32: the third stage holds a 16-row call until it has arrived (one pass of 16); a call behind it is not held up (the queues are first come, first served: it reaches the third stage after the last rows of the first)\n";
-$three->config(['stages' => [0 => ['max_batch' => 16], 1 => ['max_batch' => 2], 2 => ['max_batch' => 32]]]);
-echo "B=1 ", $same($host($three->compute(['x' => $rows(1, 50)])[0]), $want(1, 50)), "\n";
-$s0 = $three->stats()['pipeline']['stages'];
-echo "16 rows: ", $same($host($three->compute(['x' => $rows(16, 51)])[0]), $want(16, 51)), " (passes/rows per stage: ", $delta($three, $s0), ")\n";
-$s0 = $three->stats()['pipeline']['stages'];
-[$res, $order] = run_fibers([fn() => $host($three->compute(['x' => $rows(16, 52)])[0]), fn() => $host($three->compute(['x' => $rows(1, 53)])[0])]);
+$three->add($g, stages: [0 => ['max_batch' => 16], 1 => ['max_batch' => 2], 2 => ['max_batch' => 32]]);
+echo "B=1 ", $same($host($three->compute($g, ['x' => $rows(1, 50)])[0]), $want(1, 50)), "\n";
+$s0 = $stages($three);
+echo "16 rows: ", $same($host($three->compute($g, ['x' => $rows(16, 51)])[0]), $want(16, 51)), " (passes/rows per stage: ", $delta($three, $s0), ")\n";
+$s0 = $stages($three);
+[$res, $order] = run_fibers([fn() => $host($three->compute($g, ['x' => $rows(16, 52)])[0]), fn() => $host($three->compute($g, ['x' => $rows(1, 53)])[0])]);
 echo "16 rows: ", $same($res[0], $want(16, 52)), "; 1 row: ", $same($res[1], $want(1, 53)), "; finished: ", json_encode($order), "\n";
-$s1 = $three->stats()['pipeline']['stages'];
+$s1 = $stages($three);
 echo "third stage: ", $s1[2]['passes'] - $s0[2]['passes'], " passes of ", $s1[2]['rows'] - $s0[2]['rows'], " rows\n";
 ?>
 --EXPECT--

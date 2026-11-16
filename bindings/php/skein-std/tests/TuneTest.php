@@ -92,33 +92,33 @@ t('autoTune: two processes tuning two models into one file at once: both models 
     check(count($d['models']) === 2 && isset($d['measurements']["$id|matmul|q8_0|64x64|4|exact"], $d['measurements']["$id|matmul|float32|64x64|4|exact"]), json_encode(array_keys($d['models'])));
 });
 
-t('autoTune: the conclusions are a Generator\'s defaults per device (max_batch at B*, the numerics of a model whose numerics are auto); what config() sets wins; a model never tuned reads the default cache ($SKEIN_TUNE); greedy tokens at B=1 and B=2 are those of the untuned model', function () {
+t('autoTune: the conclusions are a Generator\'s defaults per device (max_batch at B*, the numerics of a model whose numerics are auto); what the model\'s settings set wins; a model never tuned reads the default cache ($SKEIN_TUNE); greedy tokens at B=1 and B=2 are those of the untuned model', function () {
     $f = tune_file();
     $file = tune_model();
     $prompt = [1, 5, 9, 2];
     $run = function (Skein\models\CausalLM $m) use ($prompt): array {
-        $m->config(['slots' => 2]);
         $g = new Skein\models\Generator($m, 32, ['backend' => 'reference']);
         $one = iterator_to_array($g->generate($prompt, 6), false);
         [$two] = run_fibers([fn() => iterator_to_array($g->generate($prompt, 6), false), fn() => iterator_to_array($g->generate([1, 7], 6), false)]);
-        return [$one, $two, $g->config()];
+        return [$one, $two, $g->settings()];
     };
     $prev = getenv('SKEIN_TUNE');
     putenv('SKEIN_TUNE=none');
     try {
-        [$one0, $two0, $c0] = $run(Skein\models\load($file));
-        $m = Skein\models\load($file);
+        [$one0, $two0, $c0] = $run(Skein\models\load($file, project: P(), slots: 2));
+        $m = Skein\models\load($file, project: P(), slots: 2);
         $r = $m->autoTune($f, ['reference:cpu'], [1, 2, 4]);
         [$one, $two, $c] = $run($m);
         check($one === $one0 && $two === $two0, 'tokens: ' . json_encode([$one0, $one, $two0, $two]));
         check(($c['stages'][0]['max_batch'] ?? null) === $r['reference:cpu']['max_batch'] && ($c['stages'][0]['numerics'] ?? null) === $r['reference:cpu']['kernel'], 'applied: ' . json_encode($c['stages'] ?? null));
-        $m->config(['max_batch' => 3, 'stages' => ['0' => ['numerics' => 'exact']]]);
+        $m = Skein\models\load($file, project: P(), slots: 2, settings: ['maxBatch' => 3, 'stages' => ['0' => ['numerics' => 'exact']]]);
+        $m->autoTune($f, ['reference:cpu'], [1, 2, 4]);
         $g = new Skein\models\Generator($m, 32, ['backend' => 'reference']);
         $g->generate($prompt, 2)->current();
-        $c = $g->config();
-        check(($c['stages'][0]['max_batch'] ?? null) === 3 && ($c['stages'][0]['numerics'] ?? null) === 'exact', 'config() wins: ' . json_encode($c['stages'] ?? null));
+        $c = $g->settings();
+        check($c['max_batch'] === 3 && !isset($c['stages'][0]['max_batch']) && ($c['stages'][0]['numerics'] ?? null) === 'exact', 'the model\'s settings win: ' . json_encode($c));
         putenv("SKEIN_TUNE=$f");
-        [, , $c] = $run(Skein\models\load($file));
+        [, , $c] = $run(Skein\models\load($file, project: P(), slots: 2));
         check(($c['stages'][0]['max_batch'] ?? null) === $r['reference:cpu']['max_batch'], 'the default cache: ' . json_encode($c['stages'] ?? null));
     } finally {
         putenv($prev === false ? 'SKEIN_TUNE' : "SKEIN_TUNE=$prev");

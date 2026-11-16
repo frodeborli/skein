@@ -1,7 +1,7 @@
 # Skein glossary
 
 Status: approved by Frode 2026-11-15 (v3, then the final design in [design/expressions.md](design/expressions.md)), built in rounds 57
-and 58 (skein-std, php-skein). The section "As built" at the end says what the implementation chose where the design left a choice open.
+and 58 (skein-std, php-skein); the Project as the runtime in round 60. The section "As built" at the end says what the implementation chose where the design left a choice open.
 
 ## The one idea
 
@@ -21,7 +21,9 @@ The other words below are names for those cases.
 | **Parameter** | A Tensor that training may change. It carries its numbers, so computing needs no filling. Named by the property holding it (`conv1.weight`), or by `name:`. | `new Parameter($start)` |
 | **Callback** | A node that runs your language's code on the real numbers, on every compute. Gradients stop at it. | `new Callback(fn(Tensor $x): Tensor => ...)` |
 | **Graph** | Several named outputs computed together, compiled for devices, holding their plans. Does not own Parameters. | `new Graph(['logits' => $y, 'loss' => $loss])` |
-| **Project** | Where you decide which resources a set of Graphs may use, and how they share them: budgets, priorities (ranks), eviction. | 20 GB of the 3090 + the old card + RAM as overflow |
+| **Recipe** | An Expression or a Graph seen as what it is to the runtime: what to compute, with no devices or settings of its own. | `$graph` given to `$p->compute($graph, ...)` |
+| **Project** | The runtime: it runs recipes on its devices under its settings, the one place for both, and shares the devices between its recipes (budgets, ranks, eviction). | `new Project('cuda:0=20G, vulkan:1, cpu:overflow', prefer: 'speed')` |
+| **Default project** | The project `Graph::compute()` and `Expression::compute()` run in (`Project::default()`): made on first use with every device found and the default settings; it has no setters. | `$y->compute(['x' => $x])` |
 
 Every Expression implements `\Buffers\TensorInterface`, so it can be passed wherever a Tensor is.
 
@@ -40,7 +42,7 @@ Every Expression implements `\Buffers\TensorInterface`, so it can be passed wher
 | **create** | Parameters (or a layer that makes them) | the numbers exist | once |
 | **build** | operations and layers, on inputs | an Expression: the recipe is recorded, nothing is computed | once |
 | **compile** | an Expression | plans for the devices (automatic, cached by the recipe's structure) | once per shape |
-| **compute** | a Graph or Expression | real numbers (a Tensor) | every step / request |
+| **compute** | a recipe (Graph or Expression), in a Project | real numbers (a Tensor) | every step / request |
 
 PyTorch merges build and compute: calling a layer does the arithmetic at once, every step. Skein keeps them apart: your PHP code builds the
 recipe once, and the training loop or the server only computes. That separation is what lets Skein compile, place across GPUs and batch.
@@ -90,6 +92,17 @@ Rules:
 - Reusing the same weights on another input: `$layer->withInputs(['x' => $other])` (same Parameter objects).
 - A plain Tensor passed to an operation is a constant; learned numbers must be Parameters.
 
+## The runtime: Project and settings (round 60)
+
+| Term | Meaning | Example |
+|---|---|---|
+| **Setting** | How a project computes a recipe: `prefer`, `matmulPrecision`, `deterministic`, `fusedKernels`, `requireKernels`, `numerics`, `batching`, `maxBatch`, `maxBatchTokens`; and where: `devices`, `backend`, `options`, `placement`. Given to `new Project()` for all its recipes, to `add()` for one. | `new Project(maxBatch: 8)` |
+| **prefer** | The setting that chooses among defined meanings: `'speed'` (the default), `'balance'` or `'accuracy'`. It implies the matmul precision (medium / high / highest), fused kernels (on, on, off) and determinism (off, off, on) unless they are set. | `new Project(prefer: 'accuracy')` |
+| **Source of a setting** | Where a value came from, in the order that decides it: an operation's own > `add()` > the Project > "what prefer implies". `settings()` and `explain()` name it. | `'max_batch' => ['value' => 4, 'source' => 'add()']` |
+| **Rank** | A recipe's place in the queue for a device: `'interactive'`, `'normal'` (the default), `'background'`. | `$p->add($g, 'chat', 'interactive')` |
+| **Attach** | A recipe becomes one of a project's: by itself on its first `compute()` there, or by `add()` (to name, rank or configure it), or by `$p->load()` for a model. | `$p->add($g, name: 'encoder')` |
+| **Devices string** | A project's devices in one string: entries `target[=budget][:role]`, comma-separated; `''` is every device found. | `'cuda:0=20G, rpc://host:50052, cpu:overflow'` |
+
 ## As built (round 58)
 
 The implementation, and the defaults it chose where the design left a choice (each one is easy to change):
@@ -107,7 +120,7 @@ The implementation, and the defaults it chose where the design left a choice (ea
   `Skein\matmul()` give the class). `Operation` cannot be extended by user code.
 - **Data sources.** A Closure without parameters is never called while building: it fills a hole of its own at every compute, and its type
   and shape are learned there (until then unknown, as an undeclared Input's).
-  `Expression::stats()` reports how often an Expression was computed and how many calls a run coalesced.
+  `$project->stats($expression)` reports how often an Expression was computed and how many calls a run coalesced.
 - **Batching.** `Expression::compute()` from several fibers coalesces calls on the same Expression, or on Expressions built alike, into one
   run along a dimension named `batch` (the same rules as a Graph's dynamic batching).
 - *(default)* **Several outputs:** a layer is its first output; `outputs()` gives all of them: `LSTM` [outputs, h, c], `GRU` [outputs, h],

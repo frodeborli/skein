@@ -13,11 +13,12 @@ require (getenv('SKEIN_STD') ?: __DIR__ . '/../../skein-std') . '/vendor/autoloa
 use Buffers\DType;
 
 [, $path, $port, $slots, $device, $ctx] = $argv + [2 => 8080, 3 => 8, 4 => 'ggml-cuda:0', 5 => 1024];
-$model = Skein\models\load($path, str_ends_with(strtolower($path), '.gguf') ? DType::Float32 : DType::Float16);   // (a model directory: Float16, its dense weights as they are)
+$project = new Skein\Project("ggml:$device");   // the runtime, made once at startup: the device it serves from (every request's runs take turns there)
+$model = $project->load($path, name: 'chat', rank: 'interactive', options: [   // the model and its settings: every request's generate() shares them
+    'dtype' => str_ends_with(strtolower($path), '.gguf') ? DType::Float32 : DType::Float16,   // (a model directory: Float16, its dense weights as they are)
+    'slots' => (int)$slots, 'settings' => ['maxBatch' => max(8, (int)$slots)]]);
 $tok = $model->weights instanceof Skein\gguf\Weights ? $model->weights->tokenizer() : Skein\tokenizers\load($path);
-$opts = ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false];
-$model->config(['slots' => (int)$slots, 'max_batch' => max(8, (int)$slots)]);   // the model's settings: every request's generate() shares them
-$gen = new Skein\models\Generator($model, (int)$ctx, $opts);
+$gen = new Skein\models\Generator($model, (int)$ctx, ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false]);
 Skein\set_waiter(fn($stream) => Fiber::suspend($stream));
 
 /** one connection: the request, the completion, the response */

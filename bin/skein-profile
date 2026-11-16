@@ -2,7 +2,7 @@
 <?php
 /**
  * skein-profile: measures every device of every loaded libskein backend and writes the device profile that placement reads
- * (Graph::withBackend('auto', ['devices' => ...]), Graph::placement()).
+ * (a Project's placement() of its devices).
  *
  *   php -d extension=buffers.so -d extension=skein.so bin/skein-profile [--thorough] [--json] [--out=FILE] [--no-save] [--backends=ggml,pjrt,reference]
  *
@@ -100,7 +100,12 @@ function measure(array $t, bool $thorough): array
     $dev = $t['device'];
     $cpuish = $t['kind'] === 'cpu';
     $put = fn(Tensor $x) => $dev ? $x->to($dev) : $x;
-    $backend = fn(Graph $g) => $g->withBackend($t['backend'], $t['opts']);
+    $project = new Skein\Project(backend: $t['backend'], options: $t['opts']);
+    $backend = fn(Graph $g) => new class($project, $g) {   // a graph run on the target
+        public function __construct(private Skein\Project $p, private Graph $g) {}
+        public function compute(array $in): array { return $this->p->compute($this->g, $in); }
+        public function computeInto(array $into, array $in): void { $this->p->computeInto($this->g, $into, $in); }
+    };
     $reps = $thorough ? 21 : 7;
     $r = ['kind' => $t['kind'], 'label' => $t['label'], 'memory_bytes' => $t['memory'], 'unified' => $t['unified']];
 
@@ -271,10 +276,11 @@ if (isset($o['overhead-child'])) {   // the child: one session of 8 matrix produ
         $x = new Input('x', DType::Float16, [1, 4096]);
         $h = $x;
         for ($i = 0; $i < 8; $i++) $h = matmul($h, filled(DType::Float16, [4096, 4096]));
-        $g = (new Graph(['y' => $h]))->withBackend($t['backend'], $t['opts']);
+        $g = new Graph(['y' => $h]);
+        $p = new Skein\Project(backend: $t['backend'], options: $t['opts']);
         $in = filled(DType::Float16, [1, 4096]);
         if ($t['device']) $in = $in->to($t['device']);
-        for ($i = 0; $i < 3; $i++) $g->compute(['x' => $in]);
+        for ($i = 0; $i < 3; $i++) $p->compute($g, ['x' => $in]);
         echo "ready\n";
         fgets(STDIN);
     }

@@ -1,5 +1,5 @@
 --TEST--
-withInputs and withBackend: immutability and substitution
+withInputs and a Project's backend: immutability and substitution
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip buffers_graph extension not loaded'); ?>
 --FILE--
@@ -53,12 +53,12 @@ echo E(fn() => $g->withInputs(['q' => 1])), "\n", E(fn() => $g->withInputs(['x' 
 $gi = new Graph(['out' => $x]);
 $gi2 = $gi->withInputs(['x' => $tw]);
 echo $gi2->outputs['out'] === $tw ? 'output is the tensor' : '?', ' ', $gi2->compute([])[0] === $tw ? 'returned as is' : 'copy', ' ', json_encode($gi2->inputs), "\n";
-// withBackend
-$gb = $g->withBackend('reference');
-echo get_debug_type($gb), ' ', $gb === $g ? 'same' : 'new object', ' ', implode(',', array_keys($gb->inputs)), ' ', json_encode(array_map('S', $gb->compute(['x' => $tx, 'w' => $tw]))), ' ', json_encode(array_keys($gb->withInputs(['w' => 2])->inputs)), ' ', json_encode(array_map('S', $gb->withInputs(['w' => 2])->compute(['x' => $tx]))), "\n";
-echo E(fn() => $g->withBackend('nope')), "\n", E(fn() => $g->withBackend('reference', ['threads' => 4])->compute(['x' => $tx, 'w' => $tw])[0]), "\n";
+// a Project with a backend
+$pb = new Skein\Project(backend: 'reference');
+echo get_debug_type($g), ' ', implode(',', array_keys($g->inputs)), ' ', json_encode(array_map('S', $pb->compute($g, ['x' => $tx, 'w' => $tw]))), ' ', json_encode(array_keys($g->withInputs(['w' => 2])->inputs)), ' ', json_encode(array_map('S', $pb->compute($g->withInputs(['w' => 2]), ['x' => $tx]))), "\n";
+echo E(fn() => new Skein\Project(backend: 'nope')), "\n", E(fn() => (new Skein\Project(backend: 'reference', options: ['threads' => 4]))->compute($g, ['x' => $tx, 'w' => $tw])[0]), "\n";
 echo json_encode(Skein\backends()['reference']), "\n";
---EXPECT--
+--EXPECTF--
 Float32[11.0,41.0] ["x","tensor"] tensor operand
 Float32[91.0,381.0]
 Float32[31.0,61.0] Float32
@@ -79,7 +79,7 @@ ValueError: Unknown input 'q'
 TypeError: An input can be replaced by a Tensor, an Expression, an int, a float or a bool, array given
 [[11,41],[9,18]]
 output is the tensor returned as is []
-Skein\Graph new object x,w ["Float32[11.0,41.0]","Float32[9.0,18.0]"] ["x"] ["Float32[3.0,5.0]","Float32[1.0,0.0]"]
-ValueError: Unknown backend 'nope'
+Skein\Graph x,w ["Float32[11.0,41.0]","Float32[9.0,18.0]"] ["x"] ["Float32[3.0,5.0]","Float32[1.0,0.0]"]
+ValueError: new Project(): no backend 'nope' (%s)
 Float32[11.0,41.0]
 ["cpu"]

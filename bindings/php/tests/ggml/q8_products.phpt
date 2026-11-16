@@ -6,7 +6,7 @@ ggml: a product of a Q8_1 activation (quantize(), llama.cpp's numerics) with a b
 <?php
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{quantized, quantize, cast, matmul, permute_dims};
 
 $K = 512; $N = 64;
@@ -21,14 +21,14 @@ foreach ($fmts as $f => [$bs, $bb, $scales]) {
     foreach ([1, 3, 12] as $T) {
         $x = nop_rand([$T, $K], 2);
         $g = new Graph(['y' => matmul(cast(quantize(new Input('x', DType::Float32, [$T, $K])), DType::Float32), permute_dims(cast($w, DType::Float32), [1, 0]))]);
-        $want = nop_flat($g->withBackend('reference')->compute(['x' => $x])[0]);
+        $want = nop_flat((new Project(backend: 'reference'))->compute($g, ['x' => $x])[0]);
         $m = max(array_map('abs', $want));
         $bad = [];
         foreach (Skein\backends()['ggml'] as $name) {
-            $got = nop_flat($g->withBackend('ggml', ['device' => $name])->compute(['x' => $x])[0]);
+            $got = nop_flat((new Project(backend: 'ggml', options: ['device' => $name]))->compute($g, ['x' => $x])[0]);
             $d = 0; foreach ($want as $i => $v) $d = max($d, abs($v - $got[$i]));
             if (!($d <= 1e-3 * $m)) $bad[] = "$name differs by $d of $m";
-            $got = nop_flat($g->withBackend('ggml', ['device' => $name, 'mmq_from' => preg_replace('/_k$/', '_K', $f) . ':1'])->compute(['x' => $x])[0]);
+            $got = nop_flat((new Project(backend: 'ggml', options: ['device' => $name, 'mmq_from' => preg_replace('/_k$/', '_K', $f) . ':1']))->compute($g, ['x' => $x])[0]);
             $d = 0; foreach ($want as $i => $v) $d = max($d, abs($v - $got[$i]));
             if (!($d <= 1e-3 * $m)) $bad[] = "$name with mmq_from differs by $d of $m";
         }
@@ -39,11 +39,11 @@ $xi = new Input('x', DType::Float32, [3, $K]);
 $wt = permute_dims(cast($w, DType::Float32), [1, 0]);
 $g = new Graph(['y' => matmul($xi, $wt) + matmul($xi * 2.0, $wt)]);
 $x = nop_rand([3, $K], 3);
-$want = nop_flat($g->withBackend('reference')->compute(['x' => $x])[0]);
+$want = nop_flat((new Project(backend: 'reference'))->compute($g, ['x' => $x])[0]);
 $m = max(array_map('abs', $want));
 $bad = [];
 foreach (Skein\backends()['ggml'] as $name) {
-    $got = nop_flat($g->withBackend('ggml', ['device' => $name])->compute(['x' => $x])[0]);
+    $got = nop_flat((new Project(backend: 'ggml', options: ['device' => $name]))->compute($g, ['x' => $x])[0]);
     $d = 0; foreach ($want as $i => $v) $d = max($d, abs($v - $got[$i]));
     if (!($d <= 2e-3 * $m)) $bad[] = "$name differs by $d of $m";
 }

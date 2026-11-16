@@ -1,5 +1,5 @@
 /* skein_test: a tiny backend plugin (skein_plugin.h) and the PHP functions that look into it, in one shared object: loaded by PHP as an
- * extension and by libskein as a plugin (SKEIN_PLUGIN_PATH). It proves the registry (withBackend(), priority, the INI setting, the device of
+ * extension and by libskein as a plugin (SKEIN_PLUGIN_PATH). It proves the registry (a Project's backend, the backends' priority, the device of
  * the inputs, supports()) and that bound inputs, parameters and options arrive. For every program output it returns a Float64 tensor of
  * shape [3]: the sum of the first elements of all inputs and params, the number of inputs and the number of params. Not for production. */
 #ifdef HAVE_CONFIG_H

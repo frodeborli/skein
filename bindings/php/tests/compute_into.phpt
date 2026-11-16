@@ -68,7 +68,7 @@ Float32[1.0,1.0,1.0,2.0]
 ValueError: output 'y' is Float32, but the tensor to write it to is Float64
 ValueError: output 'y' has shape [4], but the tensor to write it to has shape [5]
 ValueError: Unknown output 'nope'
-TypeError: Skein\Graph::computeInto(): Argument #1 ($outputs) must map output names to Buffers\Tensor objects, int given
+TypeError: computeInto(): a Graph's outputs map output names to Buffers\Tensor objects, int given
 Error: output 'y' cannot be written: the buffer of the tensor is read-only
 ValueError: output 'result' is Float32, but the tensor to write it to is Int8
 null

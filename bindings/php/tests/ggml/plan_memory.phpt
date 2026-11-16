@@ -7,7 +7,7 @@ memory_limit=-1
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{add, mul, matmul, tanh, take, where, equal};
 
 function F(array $v, array $shape): Buffers\Tensor { return Buffer::fromString(pack('f*', ...$v))->view(DType::Float32, $shape); }
@@ -24,7 +24,7 @@ for ($i = 0; $i < 4; $i++) $h = tanh(add(mul($h, $h), 0.5));
 $big = new Graph(['y' => $h]);
 $xv = F(array_map(fn($i) => cos($i * 0.11), range(0, 4 * 64 - 1)), [4, 64]);
 $Xv = F(array_map(fn($i) => sin($i * 0.013), range(0, 512 * 512 - 1)), [512, 512]);
-$want = flat($small->withBackend('reference')->compute(['x' => $xv])[0]);
+$want = flat((new Project(backend: 'reference'))->compute($small, ['x' => $xv])[0]);
 
 // a pool [S=5, 3, 4, 8] of states, rows at slots read on the host; zeroed where the row's position is 0 (a per-row condition)
 $pool = new Input('pool', DType::Float32, [5, 3, 4, 8]);
@@ -41,28 +41,25 @@ $lg = new Graph(['r' => take($L, new Input('ls', DType::Int64, [2]), 0)]);
 $lin = fn(float $c, array $sl) => ['L' => F(array_map(fn($i) => $i * $c, range(0, 5 * 1024 * 1024 - 1)), [5, 1024, 1024]), 'ls' => I($sl, [2])];
 
 foreach (Skein\backends()['ggml'] as $dv) {
-    $s = $small->withBackend('ggml', ['device' => $dv]);
-    $b = $big->withBackend('ggml', ['device' => $dv]);
-    $r1 = flat($s->compute(['x' => $xv])[0]);
-    $b->compute(['X' => $Xv]);   // (a larger graph: the memory grows and is laid out for it)
-    $r2 = flat($s->compute(['x' => $xv])[0]);
+    $pd = new Project(backend: 'ggml', options: ['device' => $dv]);
+    $r1 = flat($pd->compute($small, ['x' => $xv])[0]);
+    $pd->compute($big, ['X' => $Xv]);   // (a larger graph: the memory grows and is laid out for it)
+    $r2 = flat($pd->compute($small, ['x' => $xv])[0]);
     echo "$dv: small, big, small: ", far($r1, $want, 1e-3) || far($r2, $want, 1e-3) ? 'WRONG' : 'equal', "\n";
-    $pgd = $pg->withBackend('ggml', ['device' => $dv]);
     $ok = true;
     foreach ([[[3, 1], [0, 7], 4], [[0, 4], [5, 0], 2], [[2, 2], [0, 0], 0]] as [$sl, $ps, $one]) {
-        $got = array_map('flat', $pgd->compute($pin($sl, $ps, $one)));
-        $ref = array_map('flat', $pg->withBackend('reference')->compute($pin($sl, $ps, $one)));
+        $got = array_map('flat', $pd->compute($pg, $pin($sl, $ps, $one)));
+        $ref = array_map('flat', (new Project(backend: 'reference'))->compute($pg, $pin($sl, $ps, $one)));
         foreach ($got as $k => $g) if ($g !== $ref[$k]) $ok = false;
     }
     echo "$dv: pool rows at slots, reset per row: ", $ok ? 'equal' : 'DIFFERENT', "\n";
-    $lgd = $lg->withBackend('ggml', ['device' => $dv]);
     $ok = true;
     foreach ([[0.5, [4, 0]], [-0.25, [1, 3]]] as [$c, $sl]) {
-        $got = flat($lgd->compute($lin($c, $sl))[0]);
+        $got = flat($pd->compute($lg, $lin($c, $sl))[0]);
         foreach ($sl as $k => $row) if ($got[$k * 1048576 + 777] !== (float)(($row * 1048576 + 777) * $c)) $ok = false;
     }
     echo "$dv: a large input uploaded twice: ", $ok ? 'equal' : 'DIFFERENT', "\n";
-    try { $pgd->compute($pin([5, 1], [1, 1], 0)); echo "$dv: slot 5 of 5: no error\n"; } catch (Throwable $e) { echo "$dv: slot 5 of 5: ", str_contains($e->getMessage(), 'not a slot') ? 'refused' : $e->getMessage(), "\n"; }
+    try { $pd->compute($pg, $pin([5, 1], [1, 1], 0)); echo "$dv: slot 5 of 5: no error\n"; } catch (Throwable $e) { echo "$dv: slot 5 of 5: ", str_contains($e->getMessage(), 'not a slot') ? 'refused' : $e->getMessage(), "\n"; }
 }
 ?>
 --EXPECTREGEX--

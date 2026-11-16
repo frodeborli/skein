@@ -241,13 +241,13 @@ foreach (array_keys(fam_ref()) as $fam) {
         foreach (fam_targets() as $label => [$backend, $options]) {
             [$model, $loss, $net] = fam_model($fam);
             $batch = array_map('fam_tensor', $ref['batch']);
-            $t = new Trainer($model, loss: $loss, optimizer: new SGD(lr: fam_ref()['lr']), backend: $backend, options: $options);
+            $t = new Trainer($model, loss: $loss, optimizer: new SGD(lr: fam_ref()['lr']), backend: $backend, options: $options, project: P());
             $losses = [];
             for ($s = 0; $s < fam_ref()['steps']; $s++) $losses[] = $t->step($batch);
             if ($dump = getenv('FAM_LOSSES')) file_put_contents($dump, json_encode([$fam, $label, $losses]) . "\n", FILE_APPEND);   /* (to compare with another build) */
             $d = fam_diff($losses, $ref['losses']);
             check($d < 1e-3, sprintf('%s on %s: losses %s, torch %s (%.2g)', $fam, $label, json_encode($losses), json_encode($ref['losses']), $d));
-            $out = array_combine(array_keys($model->outputs), $model->withBackend($backend, $options)->compute(array_intersect_key($batch, $model->inputs)));   // not training (the default)
+            $out = array_combine(array_keys($model->outputs), (new Skein\Project(prefer: 'accuracy', backend: $backend, options: $options))->compute($model, array_intersect_key($batch, $model->inputs)));   // not training (the default)
             foreach ($ref['outputs'] as $k => $want) {
                 $d = fam_diff(fam_host($out[$k]), $want['data']);
                 check($d < 1e-3, sprintf('%s on %s: output %s differs from torch by %.2g', $fam, $label, $k, $d));
@@ -272,8 +272,8 @@ t('random numbers: the same seed and offset give the same numbers on every targe
     if ($ggml) $targets['a placement over the ggml devices'] = ['auto', ['devices' => array_map(fn($d) => "ggml:$d", $ggml)]];   // (the numbers' steps stay together: units)
     foreach ($targets as $label => [$backend, $options]) {
         $rng = new Rng(seed: 7, offset: 3);
-        $g = $draw($rng)->withBackend($backend, $options);
-        $r = array_combine(array_keys($g->outputs), array_map('fam_host', $g->compute([])));   // (the Rng's seed and offset: Parameters)
+        $g = $draw($rng);
+        $r = array_combine(array_keys($g->outputs), array_map('fam_host', (new Skein\Project(prefer: 'accuracy', backend: $backend, options: $options))->compute($g, [])));   // (the Rng's seed and offset: Parameters)
         if ($want === null) {
             $want = $r;
             $kept = count(array_filter($r['dropped'], fn($v) => $v > 0));
@@ -295,7 +295,7 @@ t('a VAE drawing its noise in the graph (an Rng): the same seed gives the same l
         for ($k = 0; $k < 2; $k++) {
             $rng = new Rng(seed: 11);
             [$model, $loss] = fam_model('vae', $rng->normal([8, 4]));
-            $t = new Trainer($model, loss: $loss, optimizer: new SGD(lr: 0.0), backend: $backend, options: $options);   // (no update: the losses differ only by the noise)
+            $t = new Trainer($model, loss: $loss, optimizer: new SGD(lr: 0.0), backend: $backend, options: $options, project: P());   // (no update: the losses differ only by the noise)
             $l = [];
             for ($s = 0; $s < 3; $s++) $l[] = $t->step(['x' => fam_tensor($ref['batch']['x'])]);
             $runs[] = $l;
@@ -316,15 +316,15 @@ t('a model\'s Parameters that are not trained in a checkpoint: the CNN (batch no
             $batch = array_map('fam_tensor', fam_ref()[$fam]['batch']);
             unset($batch['eps']);
             [$m, $loss] = $model();
-            $whole = new Trainer($m, loss: $loss, optimizer: new SGD(lr: 0.05), backend: 'reference');
+            $whole = new Trainer($m, loss: $loss, optimizer: new SGD(lr: 0.05), backend: 'reference', project: P());
             $want = [];
             for ($s = 0; $s < 4; $s++) $want[] = $whole->step($batch);
             [$m, $loss] = $model();
-            $a = new Trainer($m, loss: $loss, optimizer: new SGD(lr: 0.05), backend: 'reference');
+            $a = new Trainer($m, loss: $loss, optimizer: new SGD(lr: 0.05), backend: 'reference', project: P());
             $got = [$a->step($batch), $a->step($batch)];
             $a->save($dir);
             [$m, $loss] = $model();
-            $b = Trainer::resume($dir, $loss, $m, backend: 'reference');
+            $b = Trainer::resume($dir, $loss, $m, backend: 'reference', project: P());
             $got[] = $b->step($batch);
             $got[] = $b->step($batch);
             check($got === $want, "$fam: losses " . json_encode($got) . ', without the checkpoint ' . json_encode($want));
@@ -337,15 +337,15 @@ t('a model\'s Parameters that are not trained in a checkpoint: the CNN (batch no
     }
 });
 
-t('a placed graph whose Bool mask only a named operation reads (the BERT family\'s padding mask, read by attention): placed over the ggml devices (withBackend auto), it computes what it computes on each device (round 53: the mask was asked of the backend together with the attention, which ggml\'s fused kernels did not claim under the priority \'accurate\', so no target could run the reshape of the mask)', function () {
+t('a placed graph whose Bool mask only a named operation reads (the BERT family\'s padding mask, read by attention): placed over the ggml devices (backend auto), it computes what it computes on each device (round 53: the mask was asked of the backend together with the attention, which ggml\'s fused kernels did not claim under prefer \'accuracy\', so no target could run the reshape of the mask)', function () {
     $devs = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-rpc')));
     if (!$devs) { echo "     (skipped: no ggml backend)\n"; return; }
     $ref = fam_ref()['bert'];
     [$model] = fam_model('bert');
     $g = $model->withInputs(array_intersect_key(array_map('fam_tensor', $ref['batch']), $model->inputs));
     foreach ($devs as $d) {
-        $want = fam_flat(fam_host($g->withBackend('ggml', ['device' => $d])->compute([])[0]));
-        $got = fam_flat(fam_host($g->withBackend('auto', ['devices' => ["ggml:$d"]])->compute([])[0]));
+        $want = fam_flat(fam_host((new Skein\Project(prefer: 'accuracy', backend: 'ggml', options: ['device' => $d]))->compute($g, [])[0]));
+        $got = fam_flat(fam_host((new Skein\Project(prefer: 'accuracy', backend: 'auto', options: ['devices' => ["ggml:$d"]]))->compute($g, [])[0]));
         check(fam_diff($got, $want) < 1e-5, "$d: placed and not placed differ by " . fam_diff($got, $want));
     }
 });

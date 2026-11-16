@@ -5,7 +5,7 @@ ggml: Skein\ggml\Device moves tensors (Int64 too, held as Int32 on the device) t
 --FILE--
 <?php
 use Buffers\{Buffer, CpuDevice, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 foreach (Skein\backends()['ggml'] as $name) {
     $d = new Skein\ggml\Device($name);
     $i = Buffer::fromString(pack('q*', 5, -7, 248319))->view(DType::Int64, [3]);
@@ -21,12 +21,12 @@ foreach (Skein\backends()['ggml'] as $name) {
     $g = new Graph(['o' => Skein\cast(Skein\neg(Skein\max(Skein\neg(Skein\where($hit, Skein\reshape(Skein\arange(0, 10, 1, DType::Int32), [1, 10]), 10)), 1)), DType::Int64)]);
     foreach ([[1, 5, 2, 5, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [-1, -3, -1, -9, -2, -1, -5, -6, -7, -8], [0, 0, 0, 0, 0, 0, 0, 0, 0, 7]] as $v) {
         $t = Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, [1, 10]);
-        $want = $g->withBackend('reference')->compute(['x' => $t])[0];
-        $got = $g->withBackend('ggml', ['device' => $name])->compute(['x' => $t])[0]->to(CpuDevice::get());
+        $want = (new Project(backend: 'reference'))->compute($g, ['x' => $t])[0];
+        $got = (new Project(backend: 'ggml', options: ['device' => $name]))->compute($g, ['x' => $t])[0]->to(CpuDevice::get());
         printf("  argmax %s: %d %s\n", json_encode($v), unpack('q', $got->buffer->toString())[1], $got->buffer->toString() === $want->buffer->toString() ? 'as the reference' : 'DIFFERS');
     }
     try {
-        (new Graph(['o' => Skein\cast(Skein\bitwise_left_shift(Skein\cast($x, DType::Int32), 1), DType::Float32)]))->withBackend('ggml', ['device' => $name])->compute(['x' => Buffer::fromString(str_repeat("\0", 40))->view(DType::Float32, [1, 10])]);
+        (new Project(backend: 'ggml', options: ['device' => $name]))->compute((new Graph(['o' => Skein\cast(Skein\bitwise_left_shift(Skein\cast($x, DType::Int32), 1), DType::Float32)])), ['x' => Buffer::fromString(str_repeat("\0", 40))->view(DType::Float32, [1, 10])]);
         echo "  no error\n";
     } catch (Throwable $e) { echo '  ', get_class($e), ': ', preg_replace('/^.*step/', 'step', $e->getMessage()), "\n"; }
 }

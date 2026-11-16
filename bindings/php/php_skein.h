@@ -44,7 +44,7 @@ enum {
 };
 
 extern const char *const ps_op_names[PS_OP_ALL];
-extern zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_parameter, *ps_ce_graph, *ps_ce_op, *ps_ce_context, *ps_ce_operation, *ps_ce_callback;
+extern zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_parameter, *ps_ce_graph, *ps_ce_op, *ps_ce_operation, *ps_ce_callback;
 /* the operation classes (ops_gen.h, made by tools/gen-ops.php): per class its op, the function that builds it, the required operands that may be
  * holes (a bit per parameter), its methods; and the enums of settings with fixed values */
 typedef struct { const char *cls; int op; const char *fn; uint32_t holes; const zend_function_entry *methods; } ps_op_class;
@@ -80,9 +80,8 @@ ZEND_BEGIN_MODULE_GLOBALS(skein)
 	sk_context *ctx;
 	sk_op_id ops[PS_OP_ALL];
 	HashTable leaves;                 /* Tensor object -> the sk_expr that captures it (not counted) */
-	zend_string *ini_backend;
 	zval waiter;
-	zval *call_waiter;                /* the waiter of the running compute() (its context's, or its graph's); NULL: the default */
+	zval default_project;             /* Skein\Project::default()'s object (the request's) */
 	void **in_waiter;                    /* the fibers (or 1: no fiber) whose waiter is running: compute() there blocks; other fibers go async. A set, not a
 	                                      * stack: fibers enter and leave their waiters in any order (a saved-and-restored pointer left a fiber marked that had
 	                                      * left; a later fiber at its address then ran every compute() synchronously: the chat server's calls stopped coalescing) */
@@ -174,22 +173,13 @@ extern zend_class_entry *ps_ce_project;
 void ps_project_minit(void);
 sk_project *ps_project_handle(zend_object *o);
 int ps_rank_of(zend_string *s);   /* SK_RANK_*, -1 after throwing */
-/* graph.c: a Graph attached to a project (Graph::withProject(), Project::attach()); NULL after throwing */
-zend_object *ps_graph_with_project(zend_object *g, zend_object *project, const char *name, int rank);
+/* compute() and computeInto() of a project (NULL: the default) for a Graph or an Expression; into: computeInto()'s outputs */
+void ps_project_compute(zend_object *project, zend_object *recipe, HashTable *inputs, zval *names, int nnames, zval *into, zval *return_value);
+/* graph.c: running recipes for projects */
+sk_graph *ps_recipe_graph(zend_object *o);
+void ps_run_recipe(zend_object *o, sk_graph *rt, HashTable *bindings, zval *names, int nnames, zval *into, zval *return_value);
 extern zend_class_entry *ps_ce_graph;
 
-/* context.c */
-void ps_context_minit(void);
-void ps_context_rshutdown(void);
-HashTable *ps_context_settings(zend_object *o);
-void ps_context_policy(HashTable *s, char ***out, size_t *n);
-sk_graph *ps_context_apply(sk_graph *g, HashTable *s);
-zend_string *ps_context_key(HashTable *s);
-zend_object *ps_context_default(void);
-bool ps_context_has_spec(HashTable *s);
-HashTable *ps_context_default_spec(void);
-void ps_context_set_default(zend_object *c);
-bool ps_context_default_set(const char *key, zval *v);
 /* waits for a job with the waiter ($waiter($stream)); false with an exception pending */
 bool ps_job_wait_with(sk_job *job, zval *waiter);
 

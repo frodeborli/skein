@@ -23,11 +23,12 @@ function product_speeds(string $backend, array $options = []): array
         $dt = constant(\Buffers\DType::class . "::$name");
         try {
             $x = new \Skein\Input('a', $dt, [$n, $n]);
-            $g = (new Graph(['p' => \Skein\cast(\Skein\matmul($x, $x), \Buffers\DType::Float32)]))->withBackend($backend, $options);
+            $g = new Graph(['p' => \Skein\cast(\Skein\matmul($x, $x), \Buffers\DType::Float32)]);
+            $p = new \Skein\Project(backend: $backend, options: $options);
             $a = $a32->convert($dt);
-            $r = $g->compute(['a' => $a])[0];
+            $r = $p->compute($g, ['a' => $a])[0];
             $times = [];
-            for ($k = 0; $k < 5; $k++) { $t0 = hrtime(true); $g->compute(['a' => $a]); $times[] = hrtime(true) - $t0; }
+            for ($k = 0; $k < 5; $k++) { $t0 = hrtime(true); $p->compute($g, ['a' => $a]); $times[] = hrtime(true) - $t0; }
             sort($times);
             $host = $r->buffer->device->hostAccessible ? $r : $r->to(\Buffers\CpuDevice::get());
             $vals = array_values(unpack('g*', $host->buffer->toString()));

@@ -35,16 +35,15 @@ foreach ($names as $name) {
     $g = Skein\onnx\load("$dir/$name.onnx");
     $in = [];
     foreach ($spec['inputs'] as $k => $s) if (isset($g->inputs[$k])) $in[$k] = $tensor($s);
-    $graphs[$name] = [$g, $in, array_map($flat, $g->withBackend('reference')->compute($in))];
+    $graphs[$name] = [$g, $in, array_map($flat, (new Skein\Project(backend: 'reference'))->compute($g, $in))];
 }
 foreach ($devices as $dev) {
     $cpu = str_contains($dev, 'cpu');
     $fail = [];
     foreach ($graphs as $name => [$g, $in, $ref]) {
         try {
-            $gg = $g->withBackend('ggml', ['device' => $dev]);
-            if (!$cpu) $gg->config(['matmul_precision' => 'high']);
-            $got = array_map($flat, $gg->compute($in));
+            $gp = new Skein\Project(backend: 'ggml', options: ['device' => $dev], matmulPrecision: $cpu ? null : 'high');
+            $got = array_map($flat, $gp->compute($g, $in));
         } catch (Throwable $e) { $fail[] = "$name: " . substr($e->getMessage(), 0, 160); continue; }
         /* (a GPU's Float32 products at precision 'high': about 2^-10 of the sum of |terms|, which the largest result bounds from below: the absolute
          * tolerance scales with it; a convolution sums many terms) */
@@ -60,7 +59,7 @@ foreach ($devices as $dev) {
 $x = Buffer::fromString(pack('g*', ...range(1, 12)))->view(DType::Float32, [4, 3]);
 $i = Buffer::fromString(pack('q*', -1, 0, -4))->view(DType::Int64, [3]);
 foreach ($devices as $dev) {
-    $o = (new Skein\Graph(['y' => take($x, $i, 0)]))->withBackend('ggml', ['device' => $dev])->compute([]);
+    $o = (new Skein\Project(backend: 'ggml', options: ['device' => $dev]))->compute((new Skein\Graph(['y' => take($x, $i, 0)])), []);
     $r = $flat(is_array($o) ? reset($o) : $o);
     if ($r[1] !== [10.0, 11.0, 12.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0]) echo "$dev: take with negative indices: ", json_encode($r[1]), "\n";
 }

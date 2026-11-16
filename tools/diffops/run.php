@@ -74,21 +74,21 @@ function dump(Tensor $t, string $file): array
 }
 
 /** compute() with the inputs the graph reads */
-function run(Graph $g, array $vals): array
+function run(Skein\Project $p, Graph $g, array $vals): array
 {
-    return $g->compute(array_intersect_key($vals, $g->inputs));
+    return $p->compute($g, array_intersect_key($vals, $g->inputs));
 }
 
-function target_graph(Graph $g, string $t): Graph
+/** the project of a target: prefer 'accuracy', matmul precision 'high' */
+function target(string $t): Skein\Project
 {
-    $g = $t === 'reference' ? $g->withBackend('reference') : ($t === 'pjrt' ? $g->withBackend('pjrt') : $g->withBackend('ggml', ['device' => $t]));
-    $g->config(['priority' => 'accurate', 'matmul_precision' => 'high']);
-    return $g;
+    static $p = [];
+    return $p[$t] ??= new Skein\Project(prefer: 'accuracy', matmulPrecision: 'high', backend: $t === 'reference' || $t === 'pjrt' ? $t : 'ggml', options: $t === 'reference' || $t === 'pjrt' ? [] : ['device' => $t]);
 }
 
-function backends_ran(Graph $g): array
+function backends_ran(Skein\Project $p, Graph $g): array
 {
-    return array_values(array_unique(array_map(fn($p) => (string)$p['backend'], $g->stats()['plans'] ?? [])));
+    return array_values(array_unique(array_map(fn($x) => (string)$x['backend'], $p->stats($g)['plans'] ?? [])));
 }
 
 /* a case that kills the process (an abort in a backend) is recorded as a crash: the driver starts this again, which skips the cases done */
@@ -113,7 +113,7 @@ foreach ($cases as $id => $c) {
     try {
         $outs = diffops_build($c['op'], $I, $c['attrs'] ?? []);
         $fg = new Graph(array_combine(array_map(fn($k) => "o$k", array_keys($outs)), array_values($outs)));
-        $want = run($fg->withBackend('reference'), $vals);
+        $want = run(new Skein\Project(backend: 'reference'), $fg, $vals);
     } catch (Throwable $e) {
         $rec['build_error'] = get_class($e) . ': ' . $e->getMessage();
         file_put_contents("$dir/case.json", json_encode($rec, JSON_PRETTY_PRINT));
@@ -147,13 +147,13 @@ foreach ($cases as $id => $c) {
             if ($g === null) continue;
             if (in_array("$id|$t|$what", $crashed, true)) { $r[$what] = ['status' => 'crash', 'error' => 'the process died (an abort)']; continue; }
             file_put_contents("$out/current", "$id|$t|$what");
-            $tg = target_graph($g, $t);
+            $tp = target($t);
             try {
-                $res = run($tg, $vals);
+                $res = run($tp, $g, $vals);
                 $files = [];
                 $names = array_keys($what === 'fwd' ? $outs : $wrt);
                 foreach (array_values($res) as $j => $v) $files[$names[$j]] = dump($v, "$dir/{$what}_" . preg_replace('/\W/', '_', $t) . "_{$names[$j]}.f64");
-                $r[$what] = ['status' => 'ok', 'outputs' => $files, 'ran_on' => backends_ran($tg)];
+                $r[$what] = ['status' => 'ok', 'outputs' => $files, 'ran_on' => backends_ran($tp, $g)];
             } catch (Throwable $e) {
                 $r[$what] = ['status' => 'error', 'error' => get_class($e) . ': ' . substr($e->getMessage(), 0, 400)];
             }

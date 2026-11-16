@@ -1,6 +1,8 @@
 # Project: where you decide which resources a program may use
 
-Status: design for Frode's review (round 47). Nothing here is implemented. Code marked *pseudocode* uses models Skein does not have yet.
+Status: built (rounds 48 to 60). Written as a design in round 47; the notes "Changed in implementation" and the status notes of section 10
+say what was built differently. Since round 60 the Project is the runtime of every recipe and the one place for devices **and** settings
+(section 1, "Settings"). Code marked *pseudocode* uses models Skein does not have yet.
 
 ## The problem in one paragraph
 
@@ -25,7 +27,7 @@ It becomes Skein's fifth core concept:
 | Tensor | a Buffer with a dtype, shape and strides |
 | Expression | a lazy computation |
 | Graph | named Expressions, compiled and run |
-| **Project** | the devices and memory a set of graphs may use, and the rules for sharing them |
+| **Project** | the runtime: it runs Expressions and Graphs (recipes) on its devices under its settings, and shares the devices and memory between them |
 
 The audience this is for, besides Skein's existing users: people who build ComfyUI workflows. They are already wiring models together
 (a CLIP node into a sampler into a VAE decode) without thinking of it as "model wiring". A Project is that wiring made explicit, with the
@@ -55,15 +57,107 @@ $p = new Skein\Project(devices: [
 - `spill` is a directory. Weights that were loaded from a file never need it (the file is their copy); only weights that exist nowhere
   else (trained, merged, or quantised at load) are written there when even the overflow device is full.
 
-### Default settings
+### Settings
 
-A project holds a `Context` (priority, matmul precision, numerics, batching keys, determinism). Every graph attached to the project starts
-from it. A graph's own settings still win, as today: product setting > graph `config()` > graph context > project context.
+*(Round 60.)* Expressions and Graphs are pure recipes: they say what to compute. The project is the runtime, and the one place where both
+the devices and the settings are given. A recipe has no backend, context or settings of its own any more.
 
-### Priorities
+```php
+$p = new Skein\Project('cuda:0=20G, cpu:overflow', prefer: 'speed', maxBatch: 8);   // devices and the settings of everything it runs
+$y = $p->compute($graph, ['x' => $x]);                                               // the first compute attaches the recipe (rank 'normal')
+$p->add($graph, name: 'encoder', rank: 'interactive', matmulPrecision: 'high');      // a recipe's name, rank and settings of its own
+$p->settings($graph);   // key => ['value' => ..., 'source' => 'add()' | 'new Project()' | 'what prefer implies']
+echo $p->explain($graph);
+```
 
-Each attached graph has a priority: `interactive`, `normal` (default) or `background`. Priority decides who waits and whose memory is taken
-first (section 2). It is a per-graph property, set when attaching or later (`$graph->setPriority('background')`).
+The settings: `prefer`, `matmul_precision`, `deterministic`, `fused_kernels`, `require_kernels`, `numerics`, `batching`, `max_batch`,
+`max_batch_tokens` (the policy: every plan of the recipe gets them), and where it runs: `backend`, `placement`, the backend's options
+(`option.<key>`, e.g. `async_min_ns`, `devices`, `simulate`), and the project's devices. `add()` also takes `devices` (names: budgets stay the
+project's), `stage.<index or device>.<max_batch | max_batch_tokens | numerics>` (PHP: `stages:`) and `runs_per_round`.
+
+**Where a value comes from, in this order:** an operation's own setting (a MatMul's `precision`) > the recipe's `add()` > the project's
+(`new Project(...)`) > what `prefer` implies. That is the whole rule. `settings()` and `explain()` name each value's source; a malformed value
+is refused naming the source and the bad part ("add(): prefer is 'speed', 'balance' or 'accuracy', not 'quick'") and changes nothing.
+
+A change (a second `add()`) applies from the recipe's next run: the recipe then runs as a graph of its own with the new settings (planned
+again where they differ; `stats()` counts from there); calls in flight finish under the old ones. A string setting of `''` (a stage setting of
+null in PHP) removes the recipe's own value. A model takes its settings when it is attached (`Skein\models\load(..., project:, settings:)`,
+`Project::load()`), and they do not change. A Trainer takes `project:` and `settings:` for its training graph; a `Checkpoint` records the
+graph's resolved settings (the `policy` of `stats()`), and `Trainer::resume()` adds the graph with them, so a resumed run continues under the
+same settings even if a later Skein's `'speed'` means something else.
+
+#### What prefer means
+
+`prefer` is `'speed'` (the default: `SK_PREFER_DEFAULT`), `'balance'` or `'accuracy'`: a soft choice among defined meanings, resolved per
+backend and device, which may change in later versions as faster methods appear. Today (core/src/graph.cpp, `resolve_policy`):
+
+| implies | speed | balance | accuracy |
+|---|---|---|---|
+| `matmul_precision` (Float32 products) | `'medium'` (BFloat16 inputs, Float32 sums) | `'high'` (TF32-class) | `'highest'` (Float32) |
+| `fused_kernels` (kernels with a tolerance contract: cuDNN's and ggml's fused attention) | on | on | off: the decompositions |
+| `deterministic` | off | off | on |
+| `numerics 'auto'` of a quantised model | `'mixed'` on a device with integer products of Q8_1 activations (ggml-cuda, ggml-cpu), else `'exact'` | `'exact'` | `'exact'` |
+
+Not implied by prefer: `batching` (`'dynamic'`), `max_batch` (8), `max_batch_tokens` (0: no cap), `numerics` (as written), `require_kernels`
+(off). Each implied value can be set on its own.
+
+**deterministic.** `deterministic: true` asks that a recipe's results repeat bit for bit, run after run, on the same machine, build and
+settings. It costs speed, so it is off by default and only some runs need it. Turn it on for:
+
+1. comparing training runs (two runs that differ only in what you changed);
+2. reproducing a bug (the same NaN at the same step);
+3. sharing a seed and settings with someone on the same machine;
+4. resuming exactly (the resumed losses are those of the run that was not interrupted).
+
+What it means and costs per backend, measured:
+
+- **Dynamic batching** (every backend): a deterministic recipe's calls do not coalesce. In a batch a row's numerics depend on its batch
+  partners (a product over 4 rows may sum in another order than over 1); batched results equal the solo run within the operations' contracts,
+  not bit for bit.
+- **ggml.** A recipe run alone repeats bit-identically in practice (Stable Diffusion at 512 x 512, 3 runs in each of 2 processes, on CUDA and
+  on Vulkan), but ggml does not promise it. The plugin's own Q4_K product (marlin, used by `numerics 'mixed'` on ggml-cuda from 3 to 32 rows)
+  adds its partial sums in a run-dependent order unless deterministic; deterministic it adds them in a fixed order (+11% a product at 1 row
+  to +87% at 32 on the 3090; docs/design/marlin-q4k.md). Under `'accuracy'` the fused attention is also replaced by its decomposition.
+- **pjrt (XLA).** Training under `'speed'` drifts run to run from about step 8 (operations that accumulate in a run-dependent order: atomics
+  such as the embedding gradient's scatter-add, reductions XLA splits across blocks; and each compile picking its own GEMM algorithms:
+  plugins/pjrt/NOTES.md, round 22). `deterministic: true` compiles with XLA's deterministic ops and the decomposed attention (XLA 0.12's cuDNN
+  attention backward fails under them): bit-identical runs, at a cost of 10-14% tokens/s (SmolLM2 full fine-tune).
+- **reference.** Always deterministic.
+
+### Devices: the devices string
+
+`new Project($devices)` takes the devices as one string (or an array, below): entries separated by commas, each `target[=budget][:role]`.
+
+- **target**: a device, `ggml:ggml-cuda:0`, `cuda:0`, `vulkan:1`, `cpu` (`Skein\devices()` lists them), or `rpc://host:port`: the device of
+  a ggml-rpc server the ggml plugin connected (`SKEIN_GGML_RPC`; its physical id is `rpc://host:port#index`).
+- **budget**: a size (`20G`: at most that), a share (`90%` of the device's memory) or `-2G` (all but that).
+- **role**: `compute` (the default) or `overflow` (host memory that keeps weights moved off a device).
+- `''` (the default): every device found; the backends choose.
+
+`'cuda:0=20G, vulkan:1, rpc://10.0.0.5:50052=600M, cpu:overflow'`. With compute devices other than the CPU, the project's recipes run there:
+one is a pin (the backend and its device), several a placement over them. The array form is target => `['budget', 'fraction', 'reserve',
+'role']` (section "Devices and memory budgets" above). A malformed entry is a `ValueError` naming it ("new Project(devices: ...):
+'cuda:0=lots': 'lots' is not a budget ..."); nothing is changed.
+
+### The C API, and PHP as a thin layer
+
+The Project's semantics live in libskein, so the Python, Node and Rust bindings to come get the same behaviour from the core; ext-skein only
+turns named arguments into these calls (core/include/skein.h, "Round 60"):
+
+- `sk_project_set_setting(p, key, value, source)`: a setting of the project (value `""`: unset); `source` is the words `settings()` shows.
+- `sk_project_set_devices(p, devices, source)`: the devices string.
+- `sk_project_add(p, recipe, name, rank, kv, n, source)`: a recipe's name, rank and settings of its own (`"key=value"`; empty value: unset).
+  The entry goes with the recipe (the project does not hold it).
+- `sk_project_graph(p, recipe, &out)`: the graph p runs for the recipe: made on first use, kept with the recipe, made again when the
+  project's or the recipe's settings change. This is the implicit attach.
+- `sk_project_settings(p, recipe, &json)`, `sk_project_explain(p, recipe, &text)`: the settings with their sources, as JSON and in words.
+- `p = NULL` is the default project. Its setters (`sk_project_set_setting`, `_set_devices`, `_set_device`, the lease timeout, hold
+  window, spill and cache directory, movable) fail with `SK_E_STATE`; `sk_project_add` works there (a recipe's settings in the default).
+
+### Ranks
+
+Each recipe in a project has a rank: `interactive`, `normal` (default) or `background`. The rank decides who waits and whose memory is taken
+first (section 2). It is given with `add($recipe, rank: ...)` or `Project::load(..., rank: ...)`.
 
 ### Shared caches
 
@@ -151,7 +245,7 @@ in order:
 1. **Never** take memory from a graph that is running (holding a lease) right now.
 2. Only weights are evicted. State is never dropped. It is moved only under rule 6.
 3. Candidates are ordered by:
-   1. **priority**, lowest first (background before normal before interactive);
+   1. **rank**, lowest first (background before normal before interactive);
    2. **cost to restore**, cheapest first, in seconds: bytes divided by the bandwidth from where it would go back to where it is.
       A weight loaded from a file that is still mapped costs one read from the page cache or disk. A weight that would go to host RAM
       costs one host-to-device copy. A weight that would go to the spill directory costs a disk write now and a disk read later, so it
@@ -162,7 +256,7 @@ in order:
 5. Eviction stops as soon as the lease fits. The project evicts whole graphs' weights per device rather than single tensors, so a model
    is either resident on a device or not. (Partial residency, keeping half of a model's layers, is what the planner's "kept apart" stores
    and pipelines already do inside one graph; the project does not slice further.)
-6. State of an **idle, lower-priority** graph may be moved to the overflow device at a safe point, if evicting weights was not enough.
+6. State of an **idle, lower-ranked** graph may be moved to the overflow device at a safe point, if evicting weights was not enough.
    The graph's next run moves it back before it starts. This is how a paused background job gives room to an interactive one without
    losing its KV caches.
 
@@ -187,18 +281,18 @@ When the evicted graph runs again, its lease brings its weights back the same wa
 > it back first. Not on unified memory (it would free nothing), and not beyond the overflow device's budget (state is never written to the
 > spill directory). A model never makes room for itself: its own graphs (a Generator's step and its reset) are not candidates.
 
-> Not in the design: **cached plans of graphs that are gone.** The context's plan cache keeps a compiled plan (and with ggml its weights
+> Not in the design: **cached plans of graphs that are gone.** The process's plan cache keeps a compiled plan (and with ggml its weights
 > on the device) after the graph that made it is gone, so the next graph of the same model and structure compiles nothing. Those plans
 > belong to no project. A compile that runs out of device memory now frees the cached plans no graph uses before it evicts anything or
 > fails; without that a card ran out after about a dozen models loaded and released in turn.
 
-### Priority, dynamic batching and slot pools
+### Rank, dynamic batching and slot pools
 
 - **Within one graph** nothing changes. Dynamic batching coalesces the concurrent calls of one graph into one run, and the run is one lease.
   Slot pools are state of their Generator's graph.
-- **Between graphs on one device**, the project grants leases in priority order. If an interactive graph asks for a lease while a background
+- **Between graphs on one device**, the project grants leases in rank order. If an interactive graph asks for a lease while a background
   graph is running, the background graph finishes its current run (its safe point comes at the end of the run) and then waits. Graphs of
-  equal priority are served first come, first served.
+  equal rank are served first come, first served.
 - The background graph's slot pool memory is a hard claim while its sequences live. If the interactive graph needs that memory, rule 6
   moves the idle pool to host RAM, never discards it.
 - A slot pool's size is fixed when it is made (as today). The project does not shrink a pool. A future `slots => 'auto'` could take the
@@ -226,7 +320,7 @@ When the evicted graph runs again, its lease brings its weights back the same wa
 ## 3. Placing all graphs of a project together
 
 > **Changed in implementation (round 50), a first version.** Built for the graphs that are placed over several devices
-> (`withBackend('auto', ['devices' => [...]])`): the project arranges them before each is placed. Models are ordered by how often they
+> (a project of several devices, or the backend `'auto'` with the option `devices`): the project arranges them before each is placed. Models are ordered by how often they
 > run: runs per round where `Project::setRunsPerRound($name, $n)` gives it, else their leases in the last 30 s; a model keeps its place
 > until another runs half as often again (no flapping), then the higher rank, then the one attached first. In that order each model gets
 > what is left of each fast device's budget (or of 96% of its memory without one): a model that fits takes what it needs, the first that
@@ -277,7 +371,7 @@ a round from the runs it has seen).
 
 - **Observed.** The project counts runs per graph. After the first image it knows the UNet ran 30 times per text-encoder run. Plans are made
   again when the counts change much.
-- **Declared.** A hint when attaching (`runsPerRound: 30`) for the first round, before anything was observed.
+- **Declared.** A hint (`add($recipe, 'unet', runsPerRound: 30)`, `setRunsPerRound()`) for the first round, before anything was observed.
 
 ### What stays as it is
 
@@ -298,24 +392,25 @@ plan is a layer above, not a replacement.
 $model = Skein\models\load($dir);
 $gen = new Skein\models\Generator($model, maxLen: 512);
 foreach ($gen->generate($prompt, 64) as $t) echo $tok->decode([$t]);
+$y = $graph->compute(['x' => $x]);          // Project::default()->compute($graph, ['x' => $x])
 ```
 
-This stays exactly as it is. Every graph that is not attached to a project belongs to the **default project**: all devices Skein finds,
-each with today's budget (free memory minus the backend's workspace), the CPU as overflow, priority `normal` for everything, the default
-Context. With one model this behaves as today. With two models in one script it starts to behave better: the second model evicts the
-first's idle weights instead of failing.
+Every recipe that is not run in a project of its own runs in the **default project**: `Skein\Project::default()`, made on first use with
+every device Skein finds and the default settings. `Graph::compute()`, `computeInto()` and `Expression::compute()` are exactly
+`Project::default()->compute($this, ...)`. With one model this behaves as a program without projects would. `explain()` shows its devices
+and settings ("devices: every device found (autodetected)", "prefer: not set (the default: speed)").
 
-> **Changed in implementation (round 48).** The default project has **no budgets** until `setBudget()` gives it some: it only counts its
-> graphs. Today's budget (free memory minus the workspace) is what the backend and placement already enforce, and a second check of the
-> same thing could only refuse runs that work today. Eviction (step 5) is what makes the default project useful for two models; until then
-> its listing (`Project::default()->memory()`) is what it adds. The rank of a graph is called **rank** (`'background' | 'normal' |
-> 'interactive'`), not priority: `priority` is already the Context's setting (`fastest`, `balanced`, `accurate`).
+Nothing changes the default project: it has no setters (devices, settings, budgets, lease timeout, hold window, spill, cache directory,
+movable all refuse, naming why). A program that wants other devices or settings makes a Project of its own and runs its recipes there;
+`Project::default()->add($recipe, ...)` gives one recipe settings of its own in the default, as in any project.
 
-`Skein\Project::default()` returns it, so it can be configured without creating a project:
-
-```php
-Skein\Project::default()->setBudget('ggml:ggml-cuda:0', '20G', reserve: '2G');
-```
+> **Changed in implementation (round 48).** The default project has **no budgets**: it only counts its graphs. Today's budget (free memory
+> minus the workspace) is what the backend and placement already enforce, and a second check of the same thing could only refuse runs that
+> work today. It schedules nothing (no turns, no arrangement); its listing (`Project::default()->memory()`) is what it adds. The rank of a
+> graph is called **rank** (`'background' | 'normal' | 'interactive'`).
+>
+> **Postponed (round 60).** Configuring the default project from outside (environment variables, php.ini) waits until the API surface is
+> complete.
 
 ## 5. Where it lives
 
@@ -335,10 +430,9 @@ void      sk_project_release(sk_project *p);
 sk_status sk_project_set_device(sk_project *p, const char *target,  /* "ggml:ggml-cuda:0", "cpu" */
                                 uint64_t budget_bytes, uint64_t reserve_bytes, int role /* SK_ROLE_COMPUTE | SK_ROLE_OVERFLOW */);
 sk_status sk_project_set_spill(sk_project *p, const char *dir);
-sk_status sk_project_set_context(sk_project *p, sk_context *ctx);     /* the default settings of its graphs */
 sk_status sk_project_set_lease_timeout(sk_project *p, double seconds);
 
-sk_status sk_project_attach(sk_project *p, sk_graph *g, int priority /* SK_PRIORITY_INTERACTIVE | _NORMAL | _BACKGROUND */,
+sk_status sk_project_attach(sk_project *p, sk_graph *g, int rank /* SK_RANK_INTERACTIVE | _NORMAL | _BACKGROUND */,
                             double runs_per_round /* 0: unknown */);
 sk_status sk_project_detach(sk_project *p, sk_graph *g);
 
@@ -358,7 +452,7 @@ of a project; its weights are just never evicted (they count as hard claims).
 > **As built (round 48).** The ABI is smaller than the sketch above, which stays the target: `sk_project_create/default/retain/release`,
 > `sk_project_set_device(p, target, budget, fraction, reserve, role)` (bytes and a fraction, the smaller wins, never the last `reserve`
 > bytes), `sk_project_attach(p, g, name, rank, &out)` (a new graph, as the other `sk_graph_with_*` calls make; there is no detach: release
-> the graph), `sk_project_json()`, plus `sk_graph_memory(g)` (the last run's memory per device by kind) and `sk_graph_reside(g, where)`.
+> the graph; round 60 replaced it by `sk_project_add` and `sk_project_graph`, section 1, "The C API"), `sk_project_json()`, plus `sk_graph_memory(g)` (the last run's memory per device by kind) and `sk_graph_reside(g, where)`.
 > Leases are taken inside `sk_run()`; there is no public lease call yet. Two plugin entries were added to `sk_backend`:
 > `plan_memory_kinds` (weights and working memory, the weight buffers by id, whether they are on the device) and `plan_reside`
 > (`SK_RESIDE_DEVICE | HOST | DROP`). In ggml a plan's own weight buffer is freed and its tensors placed again on the way back; every
@@ -372,23 +466,22 @@ of a project; its weights are just never evicted (they count as hard claims).
 Out of scope. A project shares resources between graphs of **one process**. Two Skein processes on one card each see only what the driver
 reports free, as today, and the `reserve` setting is how a user leaves room for the other one. Sharing across processes needs a daemon that
 owns the device and serves runs to clients. That is skein-node's job, and the project's lease protocol is designed so it can later be
-spoken over a socket (a lease is a request for bytes on a device with a priority and a timeout, nothing process-local).
+spoken over a socket (a lease is a request for bytes on a device with a rank and a timeout, nothing process-local).
 
 ## 6. How it relates to what exists
 
-- **Context.** A project *holds* the default Context; it does not replace the Context class. `Context` stays the bundle of "how to compute"
-  (precision, priority, numerics, determinism); `Project` is "with what". `Context::setDefault($ctx)` becomes a shortcut for
-  `Project::default()->setContext($ctx)`. The Context keys `devices`, `backend` and `placement` move conceptually to the project (a graph's
-  own `withBackend('ggml', ['devices' => ...])` still works and narrows the project's devices for that graph).
-- **Graph.** `$graph->withProject($p)` attaches (a derived graph, like `withContext`). Graphs not attached use the default project.
-- **placement().** Unchanged for one graph, with one difference: it plans within the budgets the project gives the graph, not the device's
-  free memory. `$p->explain()` is the new project-level report (section 8).
+- **Settings** *(round 60)*. The project is the one place for them (section 1, "Settings"), with where a recipe runs (backend, devices,
+  placement): its constructor and `add()`. Recipes carry none.
+- **Graph and Expression.** Recipes. `$p->compute($recipe)` attaches one by itself; `$p->add($recipe, ...)` names, ranks or configures it;
+  `$p->load($dir)` loads a model with every graph it makes in the project. Recipes not run in a project of their own use the default project.
+- **placement().** `$p->placement($recipe)`: unchanged for one graph, with one difference: it plans within the budgets the project gives
+  the graph, not the device's free memory. `$p->explain()` is the new project-level report (section 8).
   > **Not yet (round 48).** Placement does not read the project's budgets; a placed graph's lease is checked against them after it is
   > placed. `memory()` (on a Graph and on a Project) is the report for now; `explain()` comes with joint placement (step 8).
 - **Generator.** Each token is a run, so each token is a lease. Its states (KV caches, slot pools) are hard claims. A Generator made from a
-  model attached to a project is attached to the same project.
-- **Trainer.** Each step is a run. Optimizer moments and Float32 master weights are state. A Trainer takes `project:` like it takes
-  `devices:` today. Training a model while serving another from the same project is the two-LLM example below with a Trainer in place of
+  model in a project runs in the same project.
+- **Trainer.** Each step is a run. Optimizer moments and Float32 master weights are state. A Trainer takes `project:` (and `settings:`
+  for its training graph) next to `devices:`. Training a model while serving another from the same project is the two-LLM example below with a Trainer in place of
   the batch job.
 - **Device profile and autoTune.** Read and written through the project (section 1). `autoTune()` tunes for the devices the project gives
   the model, which is what the user wants (tuning for a card the model will never get is wasted).
@@ -399,7 +492,7 @@ A project can be saved as a folder, and opened again or shared:
 
 ```
 my-workflow/
-  project.json        devices (by physical id and name), budgets, reserve, spill, the default Context, the graphs and their priorities and hints
+  project.json        devices (by physical id and name), budgets, reserve, spill, the settings, the models and their ranks and hints
   models/             model files, or a models.json of paths and hashes when the files live elsewhere
   tune.json           autoTune results for these devices
   checkpoints/        what Trainer::save() writes when the project has a folder
@@ -429,10 +522,10 @@ $p = new Project(devices: [
     'cpu'                => ['budget' => '24G', 'role' => 'overflow'],
 ]);
 
-$clip    = $p->load('models/clip-l+bigg', priority: 'normal', runsPerRound: 1);     // text encoders, 1.6 GB
-$unet    = $p->load('models/sdxl-unet',   priority: 'normal', runsPerRound: 30);    // 5.1 GB
-$vae     = $p->load('models/sdxl-vae',    priority: 'normal', runsPerRound: 1);     // 0.17 GB, but 3.4 GB of activations at 1024x1024
-$upscale = $p->load('models/4x-esrgan',   priority: 'normal', runsPerRound: 1);     // 0.07 GB, 2.8 GB of activations at 2048x2048
+$clip    = $p->load('models/clip-l+bigg', rank: 'normal', runsPerRound: 1);     // text encoders, 1.6 GB
+$unet    = $p->load('models/sdxl-unet',   rank: 'normal', runsPerRound: 30);    // 5.1 GB
+$vae     = $p->load('models/sdxl-vae',    rank: 'normal', runsPerRound: 1);     // 0.17 GB, but 3.4 GB of activations at 1024x1024
+$upscale = $p->load('models/4x-esrgan',   rank: 'normal', runsPerRound: 1);     // 0.07 GB, 2.8 GB of activations at 2048x2048
 
 foreach ($prompts as $i => $prompt) {
     $cond   = $clip->encode($prompt);                       // one run
@@ -497,7 +590,7 @@ And when the user lowers the 3090's budget to 12 GB:
 
 ```
 Events
-  round 1   evicted sd-upscaler from ggml-cuda:0 to host RAM (normal priority, idle, 0.4 s to restore) to run sdxl-unet
+  round 1   evicted sd-upscaler from ggml-cuda:0 to host RAM (normal rank, idle, 0.4 s to restore) to run sdxl-unet
   round 1   evicted sdxl-unet from ggml-cuda:0 to host RAM (idle until the next round, 0.5 s to restore) to run sd-upscaler
   round 2   the same two moves: 0.9 s a round of moving weights (8% of a round). More budget on ggml-cuda:0 (17.6 GB) would remove them.
 ```
@@ -512,9 +605,8 @@ use Skein\models\{Generator, load};
 
 $p = new Project(devices: ['ggml:ggml-cuda:0' => ['budget' => '22G'], 'cpu' => ['budget' => '48G', 'role' => 'overflow']]);
 
-$chatModel  = $p->load('/models/qwen3.5-9b-Q4_K_M.gguf', priority: 'interactive');   // 5.6 GB of weights
-$batchModel = $p->load('/models/qwen3-14b-Q4_K_M.gguf', priority: 'background');    // 8.4 GB of weights
-$batchModel->config(['slots' => 8]);
+$chatModel  = $p->load('/models/qwen3.5-9b-Q4_K_M.gguf', rank: 'interactive');      // 5.6 GB of weights
+$batchModel = $p->load('/models/qwen3-14b-Q4_K_M.gguf', rank: 'background', options: ['slots' => 8]);   // 8.4 GB of weights
 
 $chat  = new Generator($chatModel, maxLen: 8192);
 $batch = new Generator($batchModel, maxLen: 4096);
@@ -544,9 +636,9 @@ What happens:
 
 | Question | Options | Recommendation |
 |---|---|---|
-| How is a graph attached? | (a) `$graph->withProject($p)`, (b) `$p->attach($graph)`, (c) `$p->load($dir)` for models | All three: (a) is the low-level form (like `withContext`), (c) is what most code uses, (b) is (a) for a graph you already hold |
-| Does `Context::setDefault()` survive? | keep as a shortcut / remove | Keep as a shortcut for `Project::default()->setContext()`: one less thing to unlearn |
-| Priority levels | three names / an integer | Three names (`interactive`, `normal`, `background`). An integer invites arguments about 7 vs 8; three cover every case we have |
+| How is a graph attached? | (a) a method of the graph, (b) a method of the project, (c) `$p->load($dir)` for models | Decided (round 60): the project's first `compute()` attaches a recipe by itself; `add()` names, ranks or configures it; (c) for models. Recipes have no project methods |
+| Where do the settings live? | a Context bundle / the project | Decided (round 60): the project, the one place for devices and settings; the default project has no setters |
+| Rank levels | three names / an integer | Decided: three names (`interactive`, `normal`, `background`) |
 | Granularity of eviction | whole model per device / per layer | Whole model per device. Per-layer residency is what pipelines and stores already give inside one graph |
 | Does a lease wait or fail by default? | wait with a timeout / fail at once | Wait, 30 s default, configurable per project (0: fail at once). Waiting is what a user of a busy machine expects |
 | Can a running background graph be stopped mid-run? | only at the end of a run / at sub-run checkpoints | Only at the end of a run for now. Sub-run checkpoints are the resumable-jobs idea, a later step |
@@ -560,6 +652,20 @@ What happens:
 
 Ordered; each step depends on the ones before it unless noted. No step changes behaviour for code that does not use a project, except
 step 3, which is the point.
+
+Status after round 60: the Project is the runtime (section 1, "Settings"). Expressions and Graphs are recipes with no backend, context or
+settings of their own; `$project->compute($recipe, $inputs, ...$names)` and `computeInto()` run them, attaching each by itself on its first
+compute; `add()` names, ranks and configures a recipe; `placement()`, `memory()`, `reside()`, `stats()`, `settings()` and `explain()` take
+the recipe first. `Graph::compute()` and `Expression::compute()` are `Project::default()->compute()`, and the default project has no
+setters. The setting `priority` ('fastest' | 'balanced' | 'accurate') is now `prefer` ('speed' | 'balance' | 'accuracy'), because in a
+project "priority" reads as scheduling order, which is the rank. Models take their settings when attached (`load(project:, settings:)`); a
+Checkpoint records the training graph's resolved settings and `Trainer::resume()` applies them through `add()`. The core has the calls
+(`sk_project_set_setting`, `_set_devices`, `_add`, `_graph`, `_settings`, `_explain`); ext-skein is a thin layer over them. Configuring
+the default from the environment or php.ini is postponed until the API surface is complete. Found while porting: a weightless graph alone
+in a project got caps of 1 byte from the arrangement (now: one model alone is not arranged, and a model's size is at least 1 byte); a Graph
+made per call in a project compiled every time (the plan-cache trim of section 10, item 9, is now for named models only); a coalesced run that waited for its turn was polled by nobody (its calls poll it now: two fibers on Stable Diffusion's graphs in a
+project waited for ever); a recipe's graph is made again only when what it is made of changes (its own settings, the project's settings, the
+devices it runs on), not when another recipe is added or a budget set (its batching queue, counters and moved-off memory stay with it).
 
 Status after round 57: skein-std rebuilt on docs/glossary.md (Frode's v3, approved 2026-11-15). Everything computed is an Expression; a
 `Skein\Parameter` is an Input that keeps its numbers; a layer is an Expression built with its own Parameters, on its input (or a hole of its
@@ -673,7 +779,7 @@ budget, and bit-identical results after host and drop round trips on every ggml 
 
 1. **Memory accounting per graph.** Each plan reports its weights, state and working memory per device as three numbers (the estimate
    exists; the split into the three kinds does not). Tests: the split adds up to today's estimate on every model test.
-2. **Project object with budgets, no eviction.** `sk_project` in the core, `Skein\Project` in PHP, the default project, `withProject()`.
+2. **Project object with budgets, no eviction.** `sk_project` in the core, `Skein\Project` in PHP, the default project, attaching graphs.
    Placement plans within the project's budgets. A lease is taken and returned around each run, but only counted, never waited for.
    Depends on 1.
 3. **Two graphs, one card: refuse clearly.** When a lease does not fit, `DoesNotFitException` lists every graph holding memory there.
@@ -683,17 +789,18 @@ budget, and bit-identical results after host and drop round trips on every ggml 
 5. **Eviction at safe points.** The rules of section 2 (soft claims, the cost order, the overflow device, the spill directory). Tests: two
    models that do not fit together both run, alternating, with the same results as alone; a background graph's weights move before a
    normal one's. Depends on 3 and 4.
-6. **Priorities and waiting.** Leases granted in priority order per device; the wait with a timeout; the waiter (fibers). Tests: the
+6. **Ranks and waiting.** Leases granted in rank order per device; the wait with a timeout; the waiter (fibers). Tests: the
    two-LLM example's ordering with tiny models. Depends on 5.
-7. **Moving idle state (rule 6).** KV caches and slot pools of idle, lower-priority graphs to host RAM and back. Depends on 6.
+7. **Moving idle state (rule 6).** KV caches and slot pools of idle, lower-ranked graphs to host RAM and back. Depends on 6.
 8. **Joint placement.** Run counts per graph; the project plan of section 3; `explain()`. Tests: a simulated three-graph workflow
    (simulate: devices you don't have, as placement has today) puts the most-run graph on the fastest device. Depends on 5; easier after 6.
 9. **Shared caches through the project.** *(Round 51: built as follows. `new Project(cache: $dir)`: the device profile is read there first,
    the placement's learned measurements (device speeds) are read and written there, skein-std keeps the model's tuning in its
    `tune.json` (`CausalLM::tuneFile()`; `autoTune()` writes there by default). Plans: a placed graph's plan is keyed by its project's caps
    and cache, so two projects with other budgets keep plans of their own for one graph; the memory corrections a placement learns live in
-   its plan, so they are per project too. When a graph of an explicit project goes, the cached plans no graph uses go with it, so models
-   loaded and released in a loop leave device memory flat.)* Profile, learned measurements, tune.json, plan cache read and written through it. Independent;
+   its plan, so they are per project too. When a named model's graph of an explicit project goes, the cached plans no graph uses go with it, so
+   models loaded and released in a loop leave device memory flat. (Round 60: only a named one's; since every recipe runs in a project, a
+   Graph made per call in a project of its own otherwise compiled every time.))* Profile, learned measurements, tune.json, plan cache read and written through it. Independent;
    can be done any time after 2.
 10. **Project folder.** `Project::open()` / `save()`. Depends on 8 and 9. *(Round 52: built; see the status notes.)*
 11. **A real multi-model pipeline as the test.** The first image model Skein gets (a small UNet and VAE, or the existing 'unet' family

@@ -80,7 +80,7 @@ t('layers: PyTorch checkpoints load by their state_dict names (an nn.Sequential 
         sort($names); sort($have);
         check($have === $names, "$name: names " . json_encode($have) . ', torch\'s ' . json_encode($names));
         load_state_dict($net, $file);
-        $y = flat_values($net->compute($x));   // (not training: the default)
+        $y = flat_values(P()->compute($net, $x));   // (not training: the default)
         $d = 0.0;
         foreach ($ref[$name]['y'] as $i => $w) $d = max($d, abs($y[$i] - $w));
         check(count($y) === count($ref[$name]['y']) && $d < 1e-5, "$name: off by $d");
@@ -102,7 +102,7 @@ t('masks follow PyTorch (true: not looked at): MultiheadAttention with torch\'s 
     $cases = ['attn' => $attnMask, 'padding' => $pad, 'both' => Skein\logical_or(Skein\broadcast_to($attnMask, [2, 1, 5, 5]), $pad)];
     foreach ($cases as $name => $masked) {
         load_state_dict($attn = new MultiheadAttention(8, 2, new Input('y', DType::Float32, [2, 5, 8]), masked: $masked), $trained);
-        $got = flat_values($attn->compute(['y' => $y]));
+        $got = flat_values(P()->compute($attn, ['y' => $y]));
         $d = 0.0;
         foreach ($ref[$name] as $i => $w) $d = max($d, abs($got[$i] - $w));
         check(count($got) === count($ref[$name]) && $d < 1e-5, "$name: off by $d");
@@ -116,14 +116,14 @@ t('layers: the Input \'training\' is true in a Trainer\'s step, false unless giv
     $buffers = array_keys(parameters($net, false));
     sort($buffers);
     check(!$bn->running_mean->trainable && $bn->weight->trainable && $buffers === ['1.num_batches_tracked', '1.running_mean', '1.running_var'], json_encode($buffers));
-    $eval = flat_values($net->compute(['x' => $x, 'training' => false]));
-    $train = flat_values($net->compute(['x' => $x, 'training' => true]));
-    check(flat_values($net->compute(['x' => $x])) === $eval, 'not given: false (not training)');
+    $eval = flat_values(P()->compute($net, ['x' => $x, 'training' => false]));
+    $train = flat_values(P()->compute($net, ['x' => $x, 'training' => true]));
+    check(flat_values(P()->compute($net, ['x' => $x])) === $eval, 'not given: false (not training)');
     check(isset((new Skein\Graph(['y' => $net]))->inputs['training']), 'training is still an Input of the graph, which can be given');
     check($eval !== $train, 'training: the batch\'s statistics');
     $before = $bn->running_mean->value->toArray();
     $labels = Buffer::fromString(pack('q*', 0, 1))->view(DType::Int64, [2]);
-    $t = new Trainer($net, loss: fn($scores, $b) => cross_entropy($scores, $b['labels']), optimizer: new SGD(lr: 0.1), backend: 'reference');
+    $t = new Trainer($net, loss: fn($scores, $b) => cross_entropy($scores, $b['labels']), optimizer: new SGD(lr: 0.1), backend: 'reference', project: P());
     check(isset($t->buffers['1.running_mean']) && !isset($t->buffers['training']), 'its buffers: ' . json_encode(array_keys($t->buffers)));
     $t->step(['x' => $x, 'labels' => $labels]);
     $t->step(['x' => $x, 'labels' => $labels]);
@@ -136,13 +136,13 @@ t('layers: Trainer::resume() gives the Parameters of a model built again the sav
     $batch = ['x' => $x, 'labels' => Buffer::fromString(pack('q*', 0, 1))->view(DType::Int64, [2])];
     $loss = fn($scores, $b) => cross_entropy($scores, $b['labels']);
     $a = new TorchCnn(new Rng(seed: 1));
-    $ta = new Trainer($a, loss: $loss, optimizer: new SGD(lr: 0.1), backend: 'reference');
+    $ta = new Trainer($a, loss: $loss, optimizer: new SGD(lr: 0.1), backend: 'reference', project: P());
     $ta->step($batch); $ta->step($batch);
     $dir = sys_get_temp_dir() . '/skein-modules-resume-' . getmypid();
     $ta->save($dir);
     $want = $ta->step($batch);
     $b = new TorchCnn(new Rng(seed: 2));   // other starting weights: the checkpoint's must replace them
-    $tb = Trainer::resume($dir, loss: $loss, model: $b, backend: 'reference');
+    $tb = Trainer::resume($dir, loss: $loss, model: $b, backend: 'reference', project: P());
     array_map('unlink', glob("$dir/*")); rmdir($dir);
     check($tb->model === $b && $tb->steps === 2, 'resumed at step 2 with the model given');
     check($b->layers[1]->num_batches_tracked->value->toArray() === 2, 'the step count of batch norm restored');
@@ -166,7 +166,7 @@ t('layers without an Rng draw from the library\'s generator: Skein\\seed(n) befo
     $loss = function () use ($batch) {
         Skein\seed(11);
         $net = new Dropout(0.5, new TorchCnn());
-        return (new Trainer($net, loss: fn($s, $b) => cross_entropy($s, $b['labels']), optimizer: new SGD(lr: 0.1), backend: 'reference'))->step($batch);
+        return (new Trainer($net, loss: fn($s, $b) => cross_entropy($s, $b['labels']), optimizer: new SGD(lr: 0.1), backend: 'reference', project: P()))->step($batch);
     };
     check($loss() === $loss(), 'the same seed: the same dropout masks, the same loss');
 });
@@ -180,10 +180,10 @@ t('the glossary\'s rules (docs/glossary.md): a layer is an Expression with its o
     $y = new Linear(16, 4, $h);
     gc_collect_cycles();
     check(array_keys((new Graph([$y]))->inputs) === ['x'], 'one hole');
-    $out = $y->compute(['x' => $data]);
+    $out = P()->compute($y, ['x' => $data]);
     check($out->shape->toArray() === [4, 4], 'computed');
     /* holes of one name */
-    try { Skein\add(new Linear(8, 4), new Linear(8, 4))->compute(['x' => $data]); check(false, 'no error'); }
+    try { P()->compute(Skein\add(new Linear(8, 4), new Linear(8, 4)), ['x' => $data]); check(false, 'no error'); }
     catch (ValueError $e) { check(str_contains($e->getMessage(), "Two different inputs are named 'x': name them apart") && str_contains($e->getMessage(), "input: 'left'"), $e->getMessage()); }
     $two = Skein\add(new Linear(8, 4, 'left'), new Linear(8, 4, 'right'));
     check(array_keys((new Graph([$two]))->inputs) === ['left', 'right'], 'named apart');
@@ -193,9 +193,9 @@ t('the glossary\'s rules (docs/glossary.md): a layer is an Expression with its o
     /* the same weights on another input */
     $l = new Linear(8, 4, 'a');
     $other = $l->withInputs(['a' => Skein\nn\init\normal([2, 8], new Rng(seed: 2))]);
-    check($other->getTensor()->toArray() === $l->compute(['a' => Skein\nn\init\normal([2, 8], new Rng(seed: 2))])->toArray(), 'withInputs: the same numbers');
+    check(P()->compute($other)->toArray() === P()->compute($l, ['a' => Skein\nn\init\normal([2, 8], new Rng(seed: 2))])->toArray(), 'withInputs: the same numbers');
     $l->weight->value = Skein\nn\init\constant([4, 8], 0.0);
-    check(max(array_map('abs', array_merge(...Skein\sub($other, $l->bias)->getTensor()->toArray()))) == 0.0, 'the same Parameter objects: their new numbers (W 0: the bias)');
+    check(max(array_map('abs', array_merge(...P()->compute(Skein\sub($other, $l->bias))->toArray()))) == 0.0, 'the same Parameter objects: their new numbers (W 0: the bias)');
     try { $l->getTensor(); check(false, 'no error'); } catch (ValueError $e) { check(str_contains($e->getMessage(), "open holes ('a')"), $e->getMessage()); }
     /* names: the property paths (round 58), name: overrides them; Parameters no property holds: parameter.<n> */
     check(array_keys(state_dict(new Linear(2, 3, name: 'fc1'))) === ['fc1.weight', 'fc1.bias'], 'name:');
@@ -204,7 +204,7 @@ t('the glossary\'s rules (docs/glossary.md): a layer is an Expression with its o
     try { Skein\nn\parameters(Skein\add(new Linear(8, 4, 'p', name: 'fc'), new Linear(8, 4, 'q', name: 'fc'))); check(false, 'no error'); }
     catch (ValueError $e) { check(str_contains($e->getMessage(), "two Parameters are named 'fc.weight'"), $e->getMessage()); }
     /* the glossary's MLP trains */
-    $train = new Trainer($y, loss: fn($out, $batch) => mse_loss($out, $batch['y']), optimizer: new AdamW(lr: 0.01), backend: 'reference');
+    $train = new Trainer($y, loss: fn($out, $batch) => mse_loss($out, $batch['y']), optimizer: new AdamW(lr: 0.01), backend: 'reference', project: P());
     $target = Skein\nn\init\normal([4, 4], new Rng(seed: 4));
     $first = $train->step(['x' => $data, 'y' => $target]);
     for ($k = 0; $k < 30; $k++) $last = $train->step(['x' => $data, 'y' => $target]);

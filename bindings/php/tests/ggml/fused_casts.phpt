@@ -5,17 +5,17 @@ ggml: placement() reports the casts the plugin absorbs into their readers (a Flo
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 $x = new Input('x', DType::Float16, [1, 64]); $w = new Input('w', DType::Float32, [64, 32]);
 $graph = new Graph(['y' => Skein\matmul(Skein\cast(Skein\quantize(Skein\cast($x, DType::Float32)), DType::Float32), $w)]);
 $in = ['x' => Skein\cast(Buffer::fromString(pack('g*', ...array_map(fn($k) => sin($k), range(1, 64))))->view(DType::Float32, [1, 64]), DType::Float16)->compute(),
     'w' => Buffer::fromString(pack('g*', ...array_map(fn($k) => cos($k), range(1, 64 * 32))))->view(DType::Float32, [64, 32])];
-$want = $graph->withBackend('reference')->compute($in)[0]->jsonSerialize()[0];
+$want = (new Project(backend: 'reference'))->compute($graph, $in)[0]->jsonSerialize()[0];
 foreach (Skein\backends()['ggml'] as $d) {
-    $g = $graph->withBackend('auto', ['devices' => ["ggml:$d"]]);
-    $got = $g->compute($in)[0]->to(Buffers\CpuDevice::get())->jsonSerialize()[0];
+    $pa = new Project(backend: 'auto', options: ['devices' => ["ggml:$d"]]);
+    $got = $pa->compute($graph, $in)[0]->to(Buffers\CpuDevice::get())->jsonSerialize()[0];
     $err = 0; foreach ($want as $k => $v) $err = max($err, abs($v - $got[$k]));
-    echo $d, ': ', implode('; ', $g->placement()['ran'][0]['named']), $err < 1e-3 ? '' : " (differs by $err)", "\n";
+    echo $d, ': ', implode('; ', $pa->placement($graph)['ran'][0]['named']), $err < 1e-3 ? '' : " (differs by $err)", "\n";
 }
 ?>
 --EXPECTREGEX--

@@ -79,14 +79,14 @@ t('data: documentMask (packed documents in one row): the logits of a document eq
     $b = $l->next();
     $m = Skein\models\load($dir);
     $m->documentMask = true;
-    $g = $m->forward(11)->withBackend('reference');
-    $packed = flat($g->compute(array_intersect_key($b->inputs, $g->inputs))[0]);
+    $g = $m->forward(11);
+    $packed = flat(Skein\internal\reference()->compute($g, array_intersect_key($b->inputs, $g->inputs))[0]);
     $m2 = Skein\models\load($dir);
     $V = 128; $off = 0; $worst = 0.0;
     foreach ($docs as $doc) {
         $len = min(count($doc), 11 - $off);
         if ($len <= 0) break;
-        $alone = flat($m2->forward($len)->withBackend('reference')->compute(['tokens' => Buffers\Buffer::fromString(pack('q*', ...array_slice($doc, 0, $len)))->view(DType::Int64, [$len])])[0]);
+        $alone = flat(Skein\internal\reference()->compute($m2->forward($len), ['tokens' => Buffers\Buffer::fromString(pack('q*', ...array_slice($doc, 0, $len)))->view(DType::Int64, [$len])])[0]);
         foreach ($alone as $i => $v) $worst = max($worst, abs($v - $packed[$off * $V + $i]));
         $off += $len;
     }
@@ -100,7 +100,7 @@ t('data: evaluate() is the mean loss per counted target over an epoch (padding i
     $w = new Input('w', DType::Float32, [$V, $V]);
     $x = new Input('tokens', DType::Int64, [2, 8]); $y = new Input('targets', DType::Int64, [2, 8]);
     $logits = Skein\take($w, $x, 0);
-    $g = (new Graph(['loss' => Skein\cross_entropy($logits, $y, 'sum', Loader::IGNORE)]))->withBackend('reference');
+    $g = new Graph(['loss' => Skein\cross_entropy($logits, $y, 'sum', Loader::IGNORE)]);
     $wv = Buffers\Buffer::fromString(pack('g*', ...array_map(fn($i) => sin($i) * 2, range(1, $V * $V))))->view(DType::Float32, [$V, $V]);
     $e = Skein\text\evaluate($g, $l, ['w' => $wv]);
     $W = flat($wv); $sum = 0.0; $n = 0;

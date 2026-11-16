@@ -20,7 +20,7 @@ $sim = [
 ];
 function show(Graph $g, array $devices, array $sim, array $more = []): void
 {
-    $p = $g->withBackend('auto', ['devices' => $devices, 'simulate' => $sim] + $more)->placement();
+    $p = (new Skein\Project(backend: 'auto', options: ['devices' => $devices, 'simulate' => $sim] + $more))->placement($g);
     echo implode(' > ', array_map(fn($s) => "{$s['device']}(" . implode(' ', array_map(fn($k, $n) => "$k:$n", array_keys($s['op_counts']), $s['op_counts'])) . ')', $p['stages'])), "\n";
     foreach ($p['explain'] as $line) echo '  ', preg_replace('/[0-9.]+ (us|ms|s)\b/', 'T', $line), "\n";
     foreach ($p['kept_apart'] as $k) echo '  kept apart: ', $k['name'] ?: '(a weight)', " {$k['role']} on {$k['target']}\n";

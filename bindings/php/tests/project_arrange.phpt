@@ -16,11 +16,12 @@ $sim = [
     'cuda24' => ['kind' => 'cuda', 'memory' => '64M', 'backend' => 'ggml', 'bw_gbps' => 900, 'link_gbps' => 24, 'matmul_gflops' => ['f32' => 30000, 'f16' => 60000, 'i8' => 60000]],
     'host' => ['kind' => 'cpu', 'memory' => '64G', 'backend' => 'ggml', 'bw_gbps' => 4, 'matmul_gflops' => ['f32' => 500, 'f16' => 100, 'i8' => 500]],
 ];
-$p = new Project();
 $o = ['devices' => ['cuda24', 'host'], 'simulate' => $sim];
-$g = ['clip' => $p->attach(chain(3)->withBackend('auto', $o), 'clip'), 'unet' => $p->attach(chain(10)->withBackend('auto', $o), 'unet'), 'vae' => $p->attach(chain(5)->withBackend('auto', $o), 'vae')];
-$show = function () use ($g) { foreach ($g as $n => $x) { $pl = $x->placement(); echo "  $n: ", implode(' > ', array_map(fn($s) => "{$s['device']}(" . ($s['op_counts']['matmul'] ?? 0) . ')', $pl['stages'])), "\n"; } };
-foreach ($g as $x) $x->placement();   // (each registers)
+$p = new Project(backend: 'auto', options: $o);
+$g = ['clip' => chain(3), 'unet' => chain(10), 'vae' => chain(5)];
+foreach ($g as $n => $x) $p->add($x, name: $n);
+$show = function () use ($g, $p) { foreach ($g as $n => $x) { $pl = $p->placement($x); echo "  $n: ", implode(' > ', array_map(fn($s) => "{$s['device']}(" . ($s['op_counts']['matmul'] ?? 0) . ')', $pl['stages'])), "\n"; } };
+foreach ($g as $x) $p->placement($x);   // (each registers)
 echo "no hints:\n"; $show();
 $p->setRunsPerRound('unet', 30); $p->setRunsPerRound('vae', 1); $p->setRunsPerRound('clip', 1);
 echo "unet 30, vae 1, clip 1:\n"; $show();
@@ -29,12 +30,13 @@ echo "vae 50:\n"; $show();
 echo preg_replace("/.*?(Arranged.*?)\n\n.*/s", "\$1", $p->explain()), "\n";
 // the same over a slow link (0.05 GB/s): moving a model on and off costs more than running it on the CPU
 $sim['cuda24']['link_gbps'] = 0.05;
-$p2 = new Project();
 $o2 = ['devices' => ['cuda24', 'host'], 'simulate' => $sim];
-$g2 = ['unet' => $p2->attach(chain(10)->withBackend('auto', $o2), 'unet'), 'vae' => $p2->attach(chain(5)->withBackend('auto', $o2), 'vae'), 'clip' => $p2->attach(chain(3)->withBackend('auto', $o2), 'clip')];
+$p2 = new Project(backend: 'auto', options: $o2);
+$g2 = ['unet' => chain(10), 'vae' => chain(5), 'clip' => chain(3)];
+foreach ($g2 as $n => $x) $p2->add($x, name: $n);
 $p2->setRunsPerRound('unet', 30); $p2->setRunsPerRound('vae', 1); $p2->setRunsPerRound('clip', 1);
-foreach ($g2 as $x) $x->placement();
-echo "slow link:\n"; foreach ($g2 as $n => $x) { $pl = $x->placement(); echo "  $n: ", implode(' > ', array_map(fn($s) => "{$s['device']}(" . ($s['op_counts']['matmul'] ?? 0) . ')', $pl['stages'])), "\n"; }
+foreach ($g2 as $x) $p2->placement($x);
+echo "slow link:\n"; foreach ($g2 as $n => $x) { $pl = $p2->placement($x); echo "  $n: ", implode(' > ', array_map(fn($s) => "{$s['device']}(" . ($s['op_counts']['matmul'] ?? 0) . ')', $pl['stages'])), "\n"; }
 echo preg_replace("/.*?(Arranged.*?)\n\n.*/s", "\$1", $p2->explain()), "\n";
 ?>
 --EXPECT--

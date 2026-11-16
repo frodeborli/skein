@@ -19,7 +19,7 @@ foreach ([1, 3] as $L) {
     $ux = $x; $up = $q;
     for ($i = 0; $i < $L; $i++) { $ux = $ux + $up; $up = tanh(matmul($ux, $w)); }
     $worst = 0.0;
-    foreach ([[$sx, $sp], [$ux, $up]] as $k => [$a, $b]) $g[$k] = (new Graph(grad(sum($a * $a * 0.5) + sum($b * 3.0), ['x' => $x, 'q' => $q, 'w' => $w])))->withBackend('reference')->compute($in);
+    foreach ([[$sx, $sp], [$ux, $up]] as $k => [$a, $b]) $g[$k] = (new Skein\Project(backend: 'reference'))->compute(new Graph(grad(sum($a * $a * 0.5) + sum($b * 3.0), ['x' => $x, 'q' => $q, 'w' => $w])), $in);
     foreach ($g[0] as $i => $t) foreach (array_map(null, $fl($t), $fl($g[1][$i])) as [$p, $r]) $worst = max($worst, abs($p - $r));
     printf("%d iteration(s): the gradients of x, q and w %s\n", $L, $worst < 1e-5 ? 'as unrolled' : "off by $worst");
 }

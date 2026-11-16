@@ -63,9 +63,9 @@ if ($section === 'all' || $section === 'compute') {
     $tens = tensor($f, [1]);
     best('rebuild around a Tensor + compute',          fn() => bench_rebuild_tensor_compute(50000, $tens), 50000);
     if (extension_loaded('skein_test')) {
-        $gt = $g->withBackend('test');
-        $gt->compute($in);
-        best('Graph::compute on the null test backend (dispatch only)', fn() => bench_graph_compute($r, $gt, $in), $r);
+        $pt = new Skein\Project(backend: 'test');
+        $pt->compute($g, $in);
+        best('Project::compute on the null test backend (dispatch only)', fn() => bench_project_compute($r, $pt, $g, $in), $r);
     }
 }
 if ($jit) {

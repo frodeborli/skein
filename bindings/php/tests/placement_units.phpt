@@ -17,7 +17,7 @@ $h = cast(quantize($h), DType::Float32);                                   // th
 for ($i = 0; $i < 6; $i++) $h = matmul($h, zeros([1024, 1024])) + 1.0;
 $sim = ['a' => ['kind' => 'cuda', 'memory' => '24G', 'backend' => 'ggml', 'bw_gbps' => 900, 'link_gbps' => 24],
     'b' => ['kind' => 'cuda', 'memory' => '24G', 'backend' => 'ggml', 'bw_gbps' => 900, 'link_gbps' => 24]];
-$p = (new Graph(['y' => $h]))->withBackend('auto', ['devices' => ['a' => '44M', 'b' => '44M'], 'simulate' => $sim])->placement();
+$p = (new Skein\Project(backend: 'auto', options: ['devices' => ['a' => '44M', 'b' => '44M'], 'simulate' => $sim]))->placement((new Graph(['y' => $h])));
 foreach ($p['stages'] as $s) echo $s['device'], ': matmul ', $s['op_counts']['matmul'] ?? 0, ', cast ', $s['op_counts']['cast'] ?? 0, "\n";
 ?>
 --EXPECTF--

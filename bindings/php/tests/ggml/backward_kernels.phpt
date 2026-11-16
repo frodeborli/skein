@@ -6,7 +6,7 @@ ggml: the backward and optimizer operations grad() and AdamW write (rms_norm_gra
 <?php
 require __DIR__ . '/../grad.inc';
 use Buffers\DType;
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 mt_srand(3);
 $f = fn($s, $sc = 1.0, $o = 0.0) => Skein\cast(gfd_rand($s, $sc, $o), DType::Float32)->compute();
 $v = ['x' => $f([1, 4, 6, 64]), 'w' => $f([64]), 'l' => $f([6, 50], 3), 'p' => $f([64]), 'g' => $f([64]), 'm' => $f([64], 0.1), 'v2' => $f([64], 0.1, 0.2)];
@@ -19,10 +19,10 @@ $loss = Skein\sum(Skein\mul($y, $f([1, 4, 6, 64]))) + Skein\cross_entropy($i['l'
 $gr = Skein\grad($loss, ['x' => $i['x'], 'w' => $i['w'], 'l' => $i['l']]);
 [$p2, $m2, $v2] = Skein\adamw($i['p'], $i['g'], $i['m'], $i['v2'], Skein\cast(gfd_ints([], [4]), DType::Float32)->compute(), 0.01, 0.9, 0.99, 1e-8, 0.1);
 $g = new Graph(['loss' => $loss] + $gr + ['p' => $p2, 'm' => $m2, 'v' => $v2]);
-$want = array_map('gfd_flat', $g->withBackend('reference')->compute($v));
+$want = array_map('gfd_flat', (new Project(backend: 'reference'))->compute($g, $v));
 $ok = 0;   /* (one line for any number of devices) */
 foreach (Skein\backends()['ggml'] as $d) {
-    try { $got = array_map(fn($t) => gfd_flat($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get())), $g->withBackend('ggml', ['device' => $d, 'require_kernels' => true])->compute($v)); }
+    try { $got = array_map(fn($t) => gfd_flat($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get())), (new Project(backend: 'ggml', options: ['device' => $d, 'require_kernels' => true]))->compute($g, $v)); }
     catch (Throwable $e) { echo "$d: ", $e->getMessage(), "\n"; continue; }
     $bad = [];
     foreach ($want as $k => $w) {

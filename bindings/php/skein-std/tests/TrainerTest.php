@@ -30,29 +30,29 @@ t('Trainer with an Expression (a classifier of two moons built from layers, no l
     };
     $loss = fn($scores, $b) => cross_entropy($scores, $b['labels']);
     $m = $make();
-    $t = new Trainer($m, loss: $loss, optimizer: new AdamW(lr: 0.05), backend: 'reference');
+    $t = new Trainer($m, loss: $loss, optimizer: new AdamW(lr: 0.05), backend: 'reference', project: P());
     check(array_keys($t->parameters) === ['l2.weight', 'l2.bias', 'l1.weight', 'l1.bias'], 'found by walking: ' . json_encode(array_keys($t->parameters)));
     $l = [];
     for ($k = 0; $k < 150; $k++) $l[] = $t->step($data);
     check($l[149] < 0.1 * $l[0], 'loss ' . json_encode([$l[0], $l[149]]));
-    $s = $m->compute(['points' => $data['points']])->toArray();
+    $s = P()->compute($m, ['points' => $data['points']])->toArray();
     $right = 0;
     foreach ($data['labels']->toArray() as $i => $y) $right += (int)(($s[$i][1] > $s[$i][0]) === ($y === 1));
     check($right >= 196, "$right of 200 right");
     $tmp = sys_get_temp_dir() . '/trainer-model-' . getmypid();
     $t->save($tmp);
-    $r = Trainer::resume($tmp, loss: $loss, model: $make(), backend: 'reference');
+    $r = Trainer::resume($tmp, loss: $loss, model: $make(), backend: 'reference', project: P());
     array_map('unlink', glob("$tmp/*")); rmdir($tmp);
     close([$r->step($data)], [$t->step($data)], 1e-6, 'the next step after resume()');
     /* layers not named and not held by properties: the outer one's by its properties, the one inside it by position (round 58: no "weight#2") */
-    $u = new Trainer(new Skein\nn\Linear(16, 2, Skein\tanh(new Skein\nn\Linear(2, 16, 'points'))), loss: $loss, backend: 'reference');
+    $u = new Trainer(new Skein\nn\Linear(16, 2, Skein\tanh(new Skein\nn\Linear(2, 16, 'points'))), loss: $loss, backend: 'reference', project: P());
     check(array_keys($u->parameters) === ['weight', 'bias', 'parameter.0', 'parameter.1'], json_encode(array_keys($u->parameters)));
     $u->step($data);
     $u->save($tmp);
     check(is_file("$tmp/model.safetensors") || glob("$tmp/*") !== [], 'saved');
     array_map('unlink', glob("$tmp/*")); rmdir($tmp);
     /* two Parameters given one name: an error that says what to do */
-    try { new Trainer(Skein\add(new Skein\nn\Linear(2, 2, 'p', name: 'fc'), new Skein\nn\Linear(2, 2, 'q', name: 'fc')), loss: $loss, backend: 'reference'); check(false, 'no error'); }
+    try { new Trainer(Skein\add(new Skein\nn\Linear(2, 2, 'p', name: 'fc'), new Skein\nn\Linear(2, 2, 'q', name: 'fc')), loss: $loss, backend: 'reference', project: P()); check(false, 'no error'); }
     catch (ValueError $e) { check(str_contains($e->getMessage(), "two Parameters are named 'fc.weight'"), $e->getMessage()); }
 });
 
@@ -80,14 +80,14 @@ t('Trainer (reference backend): the loss falls; save() and resume() continue wit
     $dir = __DIR__ . '/data/llama-tiny';
     $batch = next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5]);
     $t = new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2, weightDecay: 1e-2, clipNorm: 1.0),
-        schedule: Schedule::warmupCosine(lr: 1e-2, warmup: 2, steps: 20), backend: 'reference');
+        schedule: Schedule::warmupCosine(lr: 1e-2, warmup: 2, steps: 20), backend: 'reference', project: P());
     check($t->precision === DType::Float32 && $t->lossScaler === null && $t->devices() === ['reference'], 'reference: Float32, no loss scaling');
     $l = [];
     for ($k = 0; $k < 10; $k++) $l[] = $t->step($batch);
     check($l[9] < 0.5 * $l[0] && $t->steps === 10, 'loss ' . json_encode($l));
     $tmp = sys_get_temp_dir() . '/trainer-test-' . getmypid();
     $t->save($tmp);
-    $r = Trainer::resume($tmp, loss: trainer_loss(), schedule: Schedule::warmupCosine(lr: 1e-2, warmup: 2, steps: 20), backend: 'reference');
+    $r = Trainer::resume($tmp, loss: trainer_loss(), schedule: Schedule::warmupCosine(lr: 1e-2, warmup: 2, steps: 20), backend: 'reference', project: P());
     array_map('unlink', glob("$tmp/*")); rmdir($tmp);
     check($r->steps === 10 && $r->optimizer instanceof AdamW && $r->optimizer->clipNorm === 1.0 && $r->optimizer->weightDecay === 1e-2, 'step and settings');
     $a = $t->step($batch); $b = $r->step($batch);
@@ -98,10 +98,10 @@ t('Trainer (reference backend): the loss falls; save() and resume() continue wit
 
 t('Trainer: overrides by named argument (precision, lossScaling); a [B, T] batch; Float16 brings a loss scaler that survives resume()', function () {
     $dir = __DIR__ . '/data/llama-tiny';
-    $t = new Trainer(load($dir), loss: trainer_loss(), precision: DType::Float16, backend: 'reference');
+    $t = new Trainer(load($dir), loss: trainer_loss(), precision: DType::Float16, backend: 'reference', project: P());
     check($t->precision === DType::Float16 && $t->lossScaler instanceof LossScaler, 'Float16: a loss scaler');
     check(array_values($t->model->parameters())[0]->dtype === DType::Float32, 'Float32 master weights');
-    $t2 = new Trainer(load($dir), loss: trainer_loss(), precision: DType::Float16, lossScaling: false, backend: 'reference');
+    $t2 = new Trainer(load($dir), loss: trainer_loss(), precision: DType::Float16, lossScaling: false, backend: 'reference', project: P());
     check($t2->lossScaler === null, 'lossScaling: false');
     $batch = next_token_batch([[5, 17, 3, 42, 8], [99, 1, 23, 7, 64]]);
     $l = [];
@@ -109,7 +109,7 @@ t('Trainer: overrides by named argument (precision, lossScaling); a [B, T] batch
     check($l[7] < $l[0], 'Float16 [B, T]: ' . json_encode($l));
     $tmp = sys_get_temp_dir() . '/trainer-test-' . getmypid();
     $t->save($tmp);
-    $r = Trainer::resume($tmp, loss: trainer_loss(), backend: 'reference');
+    $r = Trainer::resume($tmp, loss: trainer_loss(), backend: 'reference', project: P());
     array_map('unlink', glob("$tmp/*")); rmdir($tmp);
     check($r->precision === DType::Float16 && $r->lossScaler?->scale === $t->lossScaler->scale, 'precision and loss scale restored');
 });
@@ -118,7 +118,7 @@ t('Trainer (default: every ggml device, placed): the loss falls as on the refere
     if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml plugin)\n"; return; }
     $dir = __DIR__ . '/data/llama-tiny';
     $batch = next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5, 17, 3, 42, 8, 99, 1, 23]);
-    $t = new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2, weightDecay: 1e-2, clipNorm: 1.0));
+    $t = new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2, weightDecay: 1e-2, clipNorm: 1.0), project: P());
     $l = [];
     for ($k = 0; $k < 20; $k++) $l[] = $t->step($batch);
     check($l[19] < 0.2 * $l[0], $t->precision->name . ' on ' . implode(', ', $t->devices()) . ': ' . json_encode($l));
@@ -129,21 +129,21 @@ t('Trainer: activation checkpointing (checkpointLayers): the same losses on and 
     $batch = next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5]);
     $l = [];
     foreach ([false, true] as $ck) {
-        $t = new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2), backend: 'reference', checkpointLayers: $ck);
+        $t = new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2), backend: 'reference', checkpointLayers: $ck, project: P());
         for ($k = 0; $k < 3; $k++) $l[(int)$ck][] = $t->step($batch);
         check($t->model->checkpointLayers === $ck, 'as asked');
     }
     close($l[1], $l[0], 1e-6, 'losses with and without');
     $m = new Skein\Parameter(I([1], [1], DType::Float32), 'w') * 2.0;
-    try { (new Trainer($m, loss: fn($o, $b) => Skein\sum($o), backend: 'reference', checkpointLayers: true))->step(['x' => I([1], [1], DType::Float32)]); check(false, 'no error'); }
+    try { (new Trainer($m, loss: fn($o, $b) => Skein\sum($o), backend: 'reference', checkpointLayers: true, project: P()))->step(['x' => I([1], [1], DType::Float32)]); check(false, 'no error'); }
     catch (LogicException $e) { check(str_contains($e->getMessage(), 'no activation checkpointing'), $e->getMessage()); }
     $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
     if (!$gpu || !in_array('ggml-cpu:0', Skein\backends()['ggml'], true)) { echo "     (automatic: skipped, it needs a GPU and the CPU of the ggml plugin)\n"; return; }
     $devs = ["ggml:$gpu[0]", 'ggml:ggml-cpu:0'];
-    $tight = new Trainer(load($dir), loss: trainer_loss(), devices: [$devs[0] => '1M', $devs[1] => '1M']);
+    $tight = new Trainer(load($dir), loss: trainer_loss(), devices: [$devs[0] => '1M', $devs[1] => '1M'], project: P());
     try { $tight->step($batch); check(false, 'no error'); }
     catch (RuntimeException $e) { check($tight->model->checkpointLayers && str_contains($e->getMessage(), 'does not fit') && str_contains($e->getMessage(), 'To make it fit: fewer tokens per batch, activation checkpointing is on already, or another device'), $e->getMessage()); }
-    $roomy = new Trainer(load($dir), loss: trainer_loss(), devices: $devs);
+    $roomy = new Trainer(load($dir), loss: trainer_loss(), devices: $devs, project: P());
     $roomy->step($batch);
     $ex = implode("\n", $roomy->placement()['explain']);
     check(!$roomy->model->checkpointLayers && str_contains($ex, 'Activation checkpointing is off: the step fits the devices'), $ex);

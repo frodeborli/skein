@@ -17,10 +17,10 @@ foreach ([[DType::BFloat16, 8e-3], [DType::Float16, 4e-3], [DType::Float32, 1e-5
         $o = Skein\attention($i['q'], $i['k'], $i['v'], null, null, $causal);
         $loss = Skein\sum(Skein\mul(Skein\cast($o, DType::Float32), Skein\cast(gfd_rand([1, 4, $t, $d]), DType::Float32)->compute()));
         $g = new Graph(['o' => $o] + Skein\grad($loss, $i));
-        $want = array_map('gfd_flat', $g->withBackend('reference')->compute($v));
+        $want = array_map('gfd_flat', (new Skein\Project(backend: 'reference'))->compute($g, $v));
         $label = sprintf('%s %s T=%d D=%d', $dt->name, $causal ? 'causal' : 'no mask', $t, $d);
         try {
-            $got = array_map(fn($x) => gfd_flat($x->to(Buffers\CpuDevice::get())), $g->withBackend('pjrt', ['require_kernels' => true])->compute($v));
+            $got = array_map(fn($x) => gfd_flat($x->to(Buffers\CpuDevice::get())), (new Skein\Project(backend: 'pjrt', options: ['require_kernels' => true]))->compute($g, $v));
         } catch (Throwable $e) {
             echo "$label: ", preg_replace('/^.*?(attention[^:]*: )/', '$1', $e->getMessage()), "\n";
             continue;

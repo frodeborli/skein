@@ -30,7 +30,8 @@ $lora->init(new Skein\train\Rng(0));
 $m->adapter = $lora;
 $loss = Skein\cross_entropy($m->forward($T)->outputs['logits'], new Input('targets', DType::Int64, [$T]), 'mean', Loader::IGNORE);
 $opt = new AdamW(2e-4, 0.9, 0.999, 1e-8, 0.0);
-$g = $opt->graph($loss, $lora->inputs)->withBackend('pjrt', ['device' => 'pjrt-cuda:0']);
+$opt->project = new Skein\Project(backend: 'pjrt', options: ['device' => 'pjrt-cuda:0']);
+$g = $opt->graph($loss, $lora->inputs);
 $dev = new Skein\pjrt\Device('pjrt-cuda:0');
 $res = [];
 foreach ($modes as $mode) {

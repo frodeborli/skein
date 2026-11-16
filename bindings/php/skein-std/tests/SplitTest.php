@@ -54,17 +54,17 @@ t('split: forward logits and gradients of llama-tiny and qwen3_5-tiny cut over t
         $wrt = array_slice($P->inputs, 0, 3, true) + array_slice($P->inputs, -2, 2, true);
         $g = new Graph(['logits' => $logits] + Skein\grad($loss, $wrt));
         $in = ['tokens' => I($tok), 'targets' => I(array_slice($tok, 1))] + $P->values;
-        $want = array_map('flat', $g->withBackend('reference')->compute($in));
+        $want = array_map('flat', Skein\internal\reference()->compute($g, $in));
         $alone = array_fill(0, count($want), 0.0);   /* per output: the largest difference of one device on its own (its kernels' numerics) */
         foreach ($T as $t) {
-            $one = $g->withBackend('ggml', ['device' => explode(':', $t, 2)[1]]);
-            foreach (array_map('host_flat', $one->compute($in)) as $k => $got) $alone[$k] = max($alone[$k], rel_diff($got, $want[$k]));
+            $one = new Skein\Project(prefer: 'accuracy', backend: 'ggml', options: ['device' => explode(':', $t, 2)[1]]);
+            foreach (array_map('host_flat', $one->compute($g, $in)) as $k => $got) $alone[$k] = max($alone[$k], rel_diff($got, $want[$k]));
         }
         foreach (split_placements($T) as $what => $o) {
-            $p = $g->withBackend('auto', $o);
-            $stages = $p->placement($in)['stages'];
+            $p = new Skein\Project(prefer: 'accuracy', backend: 'auto', options: $o);
+            $stages = $p->placement($g, $in)['stages'];
             check(count($stages) >= 6 && count(array_unique(array_column($stages, 'target'))) === 3, "$name, $what: " . count($stages) . ' stages');
-            foreach (array_map('host_flat', $p->compute($in)) as $k => $got) {
+            foreach (array_map('host_flat', $p->compute($g, $in)) as $k => $got) {
                 $r = rel_diff($got, $want[$k]);
                 check($r <= 2 * $alone[$k] + 1e-4, "$name, $what, output $k: off by $r of the largest (one device alone: {$alone[$k]})");
             }
@@ -77,8 +77,9 @@ t('split: a decode with its KV cache (and Qwen3.5\'s recurrent state) split over
     foreach (['llama-tiny', 'qwen3_5-tiny'] as $name) {
         $dir = __DIR__ . "/data/$name";
         $prompt = [5, 17, 3, 42, 8, 99, 1, 23, 7];
-        $run = function (array $o) use ($dir, $prompt) {
-            $g = new Skein\models\Generator(load($dir), 32, $o + ['prefillChunk' => 4]);
+        $pr = new Skein\Project(array_values($T), prefer: 'accuracy');   // (the project's devices: where a placement may go)
+        $run = function (array $o) use ($dir, $prompt, $pr) {
+            $g = new Skein\models\Generator(load($dir, project: $pr), 32, $o + ['prefillChunk' => 4]);
             $toks = iterator_to_array($g->generate($prompt, 8), false);
             $g->reset();
             $g->feed($prompt);
@@ -98,12 +99,12 @@ t('split: slot pools batched across a split (3 slots, 5 concurrent sequences, dy
     if (!($T = split_targets())) { echo "     (skipped: needs two GPUs and the CPU in the ggml plugin)\n"; return; }
     $dir = __DIR__ . '/data/qwen3_5-tiny';
     $prompts = array_map(fn($k) => [1 + $k, 5 + 2 * $k, 9, 3 + $k], range(0, 4));
-    $solo = new Skein\models\Generator(load($dir), 32, ['backend' => 'reference']);
+    $solo = new Skein\models\Generator(load($dir, project: P()), 32, ['backend' => 'reference']);
+    $pr = new Skein\Project(array_values($T), prefer: 'accuracy');   // (the project's devices: where a placement may go)
     $want = [];
     foreach ($prompts as $k => $p) { $solo->reset(); $want[$k] = iterator_to_array($solo->generate($p, 6), false); }
     $o = array_values(split_placements($T))[0];
-    $m = load($dir);
-    $m->config(['slots' => 3, 'priority' => 'fastest']);
+    $m = load($dir, project: $pr, slots: 3, settings: ['prefer' => 'speed']);
     $g = new Skein\models\Generator($m, 32, ['backend' => 'auto'] + $o);
     [$res] = run_fibers(array_map(fn($k) => fn() => iterator_to_array($g->generate($prompts[$k], 6), false), range(0, 4)));
     check($res === $want, 'tokens ' . json_encode($res) . ' want ' . json_encode($want));
@@ -120,7 +121,8 @@ t('split: training llama-tiny (AdamW with weight decay, clipping, warmup + cosin
         $loss = Skein\cross_entropy(Skein\slice($m->forward(16)->outputs['logits'], [[0, 15]]), new Input('targets', DType::Int64, [15]));
         if ($sgd) { $opt = new SGD(0.5, momentum: 0.9, weightDecay: 1e-4, nesterov: true, clipNorm: 1.0); $s = Schedule::constant(0.5); }
         else { $opt = new AdamW(1e-2, weightDecay: 1e-2, clipNorm: 1.0); $s = Schedule::warmupCosine(1e-2, 3, 30, 1e-3); }
-        $g = $opt->graph($loss, $P->inputs)->withBackend($backend, $o);
+        $opt->project = new Skein\Project(prefer: 'accuracy', backend: $backend, options: $o);
+        $g = $opt->graph($loss, $P->inputs);
         $vals = $P->values; $st = $opt->state($vals);
         $l = [];
         for ($k = 0; $k < 30; $k++) { $opt->lr = $s->lr($k); $l[] = $opt->step($g, $vals, $st, $k + 1, $data); }
@@ -164,30 +166,30 @@ t('split: a training step whose fast GPU cannot also hold the Adam state (memory
     /* the caps: the fast GPU holds the step's work (its activations, and what its backend keeps for itself: the plan's workspace, the same
      * every time) but not the state as well; the other GPU too little for the work */
     $t1 = $vals + ['t' => F([1.0], [])];
-    $one = $g->withBackend('auto', ['devices' => [$T['a']]]);
-    $one->compute($t1);
-    $s1 = $one->placement($t1)['stages'][0];
+    $one = new Skein\Project(prefer: 'accuracy', backend: 'auto', options: ['devices' => [$T['a']]]);
+    $one->compute($g, $t1);
+    $s1 = $one->placement($g, $t1)['stages'][0];
     $caps = [$T['a'] => (int)($s1['workspace'] + $s1['activations'] + 64 * 2**20), $T['b'] => 256 * 2**20, $T['c'] => '16G'];
     $run = function (bool $apart) use ($g, $caps, $vals, $wsn) {
-        $gp = $g->withBackend('auto', ['devices' => $caps, 'keep_apart' => $apart]);
+        $gp = new Skein\Project(prefer: 'accuracy', backend: 'auto', options: ['devices' => $caps, 'keep_apart' => $apart]);
         $v = $vals; $ts = [];
         for ($s = 1; $s <= 6; $s++) {
             $v['t'] = F([(float)$s], []);
             $t0 = microtime(true);
-            $r = $gp->compute($v);
+            $r = $gp->compute($g, $v);
             $ts[] = microtime(true) - $t0;
-            $r = array_is_list($r) ? array_combine(array_keys($gp->outputs), $r) : $r;
+            $r = array_is_list($r) ? array_combine(array_keys($g->outputs), $r) : $r;
             foreach ($wsn as $n) foreach ([$n, "m.$n", "v.$n"] as $k) $v[$k] = $r[$k]->to(Buffers\CpuDevice::get());
         }
         sort($ts);
-        return [$v, $ts[2], $gp->placement($v)];
+        return [$v, $ts[2], $gp->placement($g, $v)];
     };
     [$va, $ta, $pa] = $run(true);
     [$vb, $tb, $pb] = $run(false);
     echo '     ', implode("\n     ", $pa['explain']), sprintf("\n     a step: %.1f ms (estimated %.1f ms), with program-order stages only: %.1f ms (estimated %.1f ms)\n", $ta * 1e3, $pa['seconds'] * 1e3, $tb * 1e3, $pb['seconds'] * 1e3);
     check(count($pa['kept_apart']) > 0, 'nothing kept apart: ' . implode(' ', $pa['explain']) . ' caps ' . json_encode($caps) . ', stages ' . json_encode(array_map(fn($s) => [$s['target'], $s['workspace'], $s['available'], $s['weights'] + $s['state'] + $s['activations']], $pa['stages'])));
     foreach ($wsn as $n) {   /* (compared on the host, 1e-5 of the largest weight) */
-        $d = Skein\max(Skein\abs($va[$n] - $vb[$n]))->compute()->value; $m = Skein\max(Skein\abs($vb[$n]))->compute()->value;
+        $d = P()->compute(Skein\max(Skein\abs($va[$n] - $vb[$n])))->value; $m = P()->compute(Skein\max(Skein\abs($vb[$n])))->value;
         check($d <= 1e-5 * $m, "$n after 6 steps: differs by $d (largest $m)");
     }
     // (the plan's own estimate, not the clock: a measured step depends on what else the machine does; the times above are for reading)

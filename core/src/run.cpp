@@ -441,7 +441,7 @@ void jobs_after_fork(sk_context *ctx)
  * while it runs wait in a queue (first come, first served) and, when the device is free, the waiter that polls first runs the waiting calls that
  * fit (max_batch rows) as one: a graph per composition (the calls' rows) with an input per call and batched input, concatenated along the batch
  * axis, and an output per call and requested output, sliced back. The calls' results are their own tensors (or written into their destinations).
- * Off for batching 'off' and deterministic runs (priority 'accurate'): a row's numerics would depend on the rows it ran with.
+ * Off for batching 'off' and deterministic runs (prefer 'accuracy'): a row's numerics would depend on the rows it ran with.
  * Slot pools (batch.cpp): an output the rows write their slots of is written into a destination, the same for every call (with the same pool as
  * input): the composed graph computes it once, into that destination. */
 
@@ -708,6 +708,14 @@ static void member_pump(sk_job *j)
 	if (!j->parent) launch(j->graph, bp);
 	if (job_done(j)) return;   /* (failed in launch) */
 	sk_job *p = j->parent;
+	if (p && p->lease_wait) {   /* its run waits for its lease (a project's turn or memory): the calls' polls ask for it, as its own poll would. Round 60:
+		                         * nobody polls the run itself, and two fibers on Stable Diffusion's graphs in a project waited for ever */
+		lk.unlock();
+		lease_pump(p);
+		lk.lock();
+		if (job_done(j)) return;
+		p = j->parent;
+	}
 	if (!p || !job_done(p)) return;
 	if (!p->passed_on) {   /* its pieces go on to the next stage as one: owed to it until each gets there (else the first one there runs alone) */
 		p->passed_on = true;
@@ -1325,6 +1333,8 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	}
 	if (opts && opts->ninto && opts->ninto != req.size()) return fail(SK_E_INVALID_ARGUMENT, "sk_run(): %zu destinations for %zu outputs", opts->ninto, req.size());
 	if (opts && opts->async_min_ns >= 0) min_ns = opts->async_min_ns;
+	else if (opts && opts->async_min_ns == -1)   /* (the graph's backend option async_min_ns, when it has one: a project's or a recipe's option) */
+		for (const std::string &o : g->options) if (!o.compare(0, 13, "async_min_ns=")) min_ns = strtoll(o.c_str() + 13, nullptr, 10);
 	std::vector<DLManagedTensorVersioned *> into;
 	if (opts && opts->ninto) into.assign(opts->into, opts->into + opts->ninto);
 	if (graph_has_ctl(g)) {   /* a while_loop or cond: compiled where the backend claims it, else the graph runs in parts (control.cpp) */

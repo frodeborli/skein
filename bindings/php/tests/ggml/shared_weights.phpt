@@ -8,7 +8,7 @@ GGML_VK_FORCE_MAX_ALLOCATION_SIZE=262144
 <?php
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 mt_srand(3);
 $w = [];
 for ($i = 0; $i < 6; $i++) $w[] = Buffer::fromString(nop_rand([128, 128], 0.1)->buffer->toString(), false)->view(DType::Float32, [128, 128]);   // read-only: weights
@@ -18,11 +18,11 @@ foreach ($w as $m) $h = Skein\silu(Skein\matmul($h, Skein\permute_dims($m, [1, 0
 $in = ['x' => nop_rand([1, 128])];
 $a = new Graph(['y' => $h]);
 $b = new Graph(['y' => $h, 's' => Skein\sum($h, -1, true)]);
-$want = nop_flat($a->withBackend('reference')->compute($in)[0]);
+$want = nop_flat((new Project(backend: 'reference'))->compute($a, $in)[0]);
 foreach (Skein\backends()['ggml'] as $name) {
-    $ya = nop_flat($a->withBackend('ggml', ['device' => $name])->compute($in)[0]);
-    $yb = nop_flat($b->withBackend('ggml', ['device' => $name])->compute($in)[0]);
-    $ya2 = nop_flat($a->withBackend('ggml', ['device' => $name])->compute($in)[0]);
+    $ya = nop_flat((new Project(backend: 'ggml', options: ['device' => $name]))->compute($a, $in)[0]);
+    $yb = nop_flat((new Project(backend: 'ggml', options: ['device' => $name]))->compute($b, $in)[0]);
+    $ya2 = nop_flat((new Project(backend: 'ggml', options: ['device' => $name]))->compute($a, $in)[0]);
     $d = 0; foreach ($want as $i => $v) $d = max($d, abs($v - $ya[$i]), abs($v - $yb[$i]), abs($v - $ya2[$i]));
     echo $name, ': ', $d < 1e-4 ? 'both plans as the reference' : "differ by $d", "\n";
 }

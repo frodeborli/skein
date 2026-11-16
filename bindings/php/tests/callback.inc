@@ -19,8 +19,8 @@ function cb_check(string $backend, array $options = []): void
     $xv = $f([1, 2, 3, 4], [2, 2]);
     $want = [];
     foreach (['reference' => [], $backend => $options] as $be => $opts) {
-        $g = (new Graph(['y' => $e, 's' => $src, 'r' => $recipe]))->withBackend($be, $opts);
-        [$y, $s, $r] = $g->compute(['x' => $xv], 'y', 's', 'r');
+        $g = new Graph(['y' => $e, 's' => $src, 'r' => $recipe]);
+        [$y, $s, $r] = (new Skein\Project(backend: $be, options: $opts))->compute($g, ['x' => $xv], 'y', 's', 'r');
         $got = [$host($y), $host($s), $host($r)];
         if ($be === 'reference') { $want = $got; continue; }
         echo $got === $want ? "callback on $be: as the reference backend\n" : "callback on $be: " . json_encode($got) . ' vs ' . json_encode($want) . "\n";

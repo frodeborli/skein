@@ -5,7 +5,7 @@ ggml: argmax as skein-std writes it (the first index of the largest) over long r
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{arange, cast, equal, max, neg, reshape, where};
 function am($x, int $n) { $idx = reshape(arange(0, $n, 1, DType::Int32), [1, $n]); return cast(neg(max(neg(where(equal($x, max($x, -1, true)), $idx, $n)), -1)), DType::Int64); }
 foreach ([128256, 151936] as $n) {
@@ -19,7 +19,7 @@ foreach ([128256, 151936] as $n) {
         $x = Buffer::fromString(pack('g*', ...$vals))->view(DType::Float32, [1, $n]);
         $bad = [];
         foreach (Skein\backends()['ggml'] as $d) {
-            $got = $g->withBackend('ggml', ['device' => $d])->compute(['x' => $x])[0]->to(Buffers\CpuDevice::get())->jsonSerialize()[0];
+            $got = (new Project(backend: 'ggml', options: ['device' => $d]))->compute($g, ['x' => $x])[0]->to(Buffers\CpuDevice::get())->jsonSerialize()[0];
             if ($got !== $want) $bad[] = "$d: $got";
         }
         echo "$n $name: ", $bad ? implode(', ', $bad) . " (want $want)" : "every device $want", "\n";

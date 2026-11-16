@@ -32,19 +32,20 @@ function toolkit_problem(int $rows = 16): array
 function toolkit_run(string $name, $opt, ?Schedule $s = null, int $accumulate = 0): array
 {
     [$loss, $p, $vals, $data] = toolkit_problem();
+    $opt->project = Skein\internal\reference();
     $st = $opt->state($vals);
     $l = [];
     if ($accumulate) {   /* the same batch in $accumulate micro-batches: the mean of their gradients is the batch's */
         [$micro, $pm] = toolkit_problem(16 / $accumulate);   /* (its mean over the micro-batch's rows) */
-        [$gG, $aG] = [$opt->gradients($micro, $pm)->withBackend('reference'), $opt->apply($p)->withBackend('reference')];
-        $rows = fn($t, $i, $n) => Skein\slice($t, [[$i * $n, ($i + 1) * $n]])->compute();
+        [$gG, $aG] = [$opt->gradients($micro, $pm), $opt->apply($p)];
+        $rows = fn($t, $i, $n) => P()->compute(Skein\slice($t, [[$i * $n, ($i + 1) * $n]]));
         for ($k = 0; $k < 15; $k++) {
             $mb = [];
             for ($i = 0; $i < $accumulate; $i++) $mb[] = ['x' => $rows($data['x'], $i, 16 / $accumulate), 'y' => $rows($data['y'], $i, 16 / $accumulate)];
             $l[] = $opt->stepAccumulated($gG, $aG, $vals, $st, $k + 1, $mb);
         }
     } else {
-        $g = $opt->graph($loss, $p)->withBackend('reference');
+        $g = $opt->graph($loss, $p);
         for ($k = 0; $k < 15; $k++) {
             if ($s) $opt->lr = $s->lr($k);
             $l[] = $opt->step($g, $vals, $st, $k + 1, $data);
@@ -95,7 +96,7 @@ t('toolkit: conv1d and conv2d (stride, padding, dilation) and their gradients: P
         $r = f64($c['r'], $c['yshape']);
         $g = Skein\grad(Skein\sum($y * $r), ['x' => $x, 'w' => $w, 'b' => $b]);
         $in = ['x' => f64($c['x'], $xs), 'w' => f64($c['w'], $ws), 'b' => f64($c['b'], [$ws[0]])];
-        $out = (new Graph(['y' => $y, 'gx' => $g['x'], 'gw' => $g['w'], 'gb' => $g['b']]))->withBackend('reference')->compute($in);
+        $out = Skein\internal\reference()->compute(new Graph(['y' => $y, 'gx' => $g['x'], 'gw' => $g['w'], 'gb' => $g['b']]), $in);
         foreach (['y', 'gx', 'gw', 'gb'] as $i => $n) close(flat($out[$i]), $c[$n], 1e-10, "$k $n");
     }
 });
@@ -119,10 +120,10 @@ t('toolkit: dropout keeps each value with 1 - p and scales by 1 / (1 - p); its m
     $x = new Input('x', DType::Float32, [4000]);
     $g = new Graph(['y' => Skein\nn\dropout($x, 0.25, $rng)]);
     $ones = F(array_fill(0, 4000, 1.0), [4000]);
-    $a = flat($g->compute(['x' => $ones])[0]);
-    $b = flat($g->compute(['x' => $ones])[0]);
+    $a = flat(P()->compute($g, ['x' => $ones])[0]);
+    $b = flat(P()->compute($g, ['x' => $ones])[0]);
     $rng->advance();
-    $c = flat($g->compute(['x' => $ones])[0]);
+    $c = flat(P()->compute($g, ['x' => $ones])[0]);
     $kept = count(array_filter($a, fn($v) => $v > 0));
     check(abs($kept / 4000 - 0.75) < 0.03 && abs(max($a) - 1 / 0.75) < 1e-6, "kept $kept");
     check($a === $b && $a !== $c, 'the same mask for one offset, another after advance()');
@@ -147,10 +148,12 @@ function toolkit_resumable(string $backend, int $from, int $steps, ?string $resu
     $d = Skein\nn\affine($h, $p['w2'], $p['b2']) - $y;
     $opt = new AdamW(1e-2, weightDecay: 1e-2);
     $opt->clipNorm = 0.5;
-    if ($resume) $opt->context = $c->context();   /* (the policy the checkpoint recorded, pinned) */
+    /* (a resumed run: in a project under the default settings, the recorded ones added to the graph) */
+    $opt->project = $pr = $resume ? new Skein\Project(backend: $backend) : new Skein\Project(prefer: 'accuracy', backend: $backend);
     $st ??= $opt->state($vals);
     $s = Schedule::warmupCosine(1e-2, 3, 12, 1e-3);
-    $g = $opt->graph(Skein\mean($d * $d), $p)->withBackend($backend);
+    $g = $opt->graph(Skein\mean($d * $d), $p);
+    if ($resume) $pr->add($g, ...$c->settings());
     $data = ['x' => f64($r['x'], [16, 6]), 'y' => f64($r['y'], [16, 3])];
     $l = [];
     for ($k = $from; $k < $from + $steps; $k++) {
@@ -158,8 +161,8 @@ function toolkit_resumable(string $backend, int $from, int $steps, ?string $resu
         $l[] = $opt->step($g, $vals, $st, $k + 1, $data);
         $rng->advance();
     }
-    if ($save) Skein\train\Checkpoint::save($vals, $save, $from + $steps, $st, $rng, $opt, graph: $g);
-    return [$l, array_map(fn($t) => flat($t), $vals + $st), end($g->stats()['plans'])['policy']];
+    if ($save) Skein\train\Checkpoint::save($vals, $save, $from + $steps, $st, $rng, $opt, policy: end($pr->stats($g)['plans'])['policy']);
+    return [$l, array_map(fn($t) => flat($t), $vals + $st), end($pr->stats($g)['plans'])['policy']];
 }
 
 t('toolkit: checkpoint save and resume (parameters, AdamW moments, step, Rng offset, the training graph\'s resolved policy, pinned on resume: safetensors with metadata): 12 steps == 6 + save + load + 6, bit for bit on the reference; on pjrt when loaded, within 1e-9 of the reference', function () {
@@ -191,7 +194,7 @@ t('toolkit: a GPT-2 transformer block (Skein\nn\transformer_block: layer_norm, l
     foreach ($c['pshape'] as $n => $sh) { $p[$n] = new Input($n, DType::Float64, $sh); $in[$n] = f64($c['p'][$n], $sh); }
     $y = Skein\nn\transformer_block($x, $p, $c['heads']);
     $g = Skein\grad(Skein\sum($y * f64($c['r'], $c['shape'])), ['x' => $x] + $p);
-    $out = (new Graph(['y' => $y] + $g))->withBackend('reference')->compute(['x' => f64($c['x'], $c['shape'])] + $in);
+    $out = Skein\internal\reference()->compute(new Graph(['y' => $y] + $g), ['x' => f64($c['x'], $c['shape'])] + $in);
     close(flat($out[0]), $c['y'], 1e-10, 'block y');
     close(flat($out[1]), $c['gx'], 1e-10, 'block grad x');
     foreach (array_keys($c['pshape']) as $i => $n) close(flat($out[$i + 2]), $c['g'][$n], 1e-10, "block grad $n");

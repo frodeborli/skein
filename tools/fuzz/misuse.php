@@ -2,7 +2,7 @@
 /* tools/fuzz/misuse.php: the misuse fuzzer. Wrong calls of every operation of tools/diffops/cases.php (each of its cases mutated: wrong dtypes,
  * mismatched shapes, rank 0 and ranks 7 and 9, empty and huge dimensions, NaN and infinities, indices out of range given as inputs and computed in
  * the graph, non-contiguous, offset and misaligned views, inputs on another device), of the PHP entry points (Graph, compute(), computeInto(),
- * withInputs(), withBackend(), config(), Input, grad(), the control operations, Project, load() / save(), Trainer::step()) and corrupt and
+ * withInputs(), Project (new Project(), add(), its settings and devices), Input, grad(), the control operations, load() / save(), Trainer::step()) and corrupt and
  * truncated files for every loader (npy, npz, safetensors and its index, gguf, onnx, a saved model directory, a Hugging Face model directory).
  * Seeded (MISUSE_SEED, default 1): the same cases and values on every run and every machine.
  *
@@ -101,13 +101,28 @@ function contig(Tensor $t): Tensor
     return $t->convert($t->dtype);
 }
 
-function on_target(Graph $g, string $t): Graph
+/** the project of a target (round 60: a project runs a graph where it says) */
+function target_project(string $t): Skein\Project
 {
-    return match (true) {
-        $t === 'reference' => $g->withBackend('reference'),
-        $t === 'pjrt' => $g->withBackend('pjrt'),
-        default => $g->withBackend('ggml', ['device' => $t]),
+    static $p = [];
+    return $p[$t] ??= match (true) {
+        $t === 'reference', $t === 'pjrt' => new Skein\Project(backend: $t),
+        default => new Skein\Project(backend: 'ggml', options: ['device' => $t]),
     };
+}
+
+/** a graph on a target: compute() and computeInto() run it in the target's project */
+final class OnTarget
+{
+    public function __construct(public readonly Skein\Project $p, public readonly Graph $g) {}
+    public function compute(array $in, string ...$names): array { return $this->p->compute($this->g, $in, ...$names); }
+    public function computeInto(array $outs, array $in): void { $this->p->computeInto($this->g, $outs, $in); }
+    public function __get(string $k): mixed { return $this->g->$k; }
+}
+
+function on_target(Graph $g, string $t): OnTarget
+{
+    return new OnTarget(target_project($t), $g);
 }
 
 /** a device other than the target's, for inputs that are elsewhere (null: none) */
@@ -163,8 +178,8 @@ function op_run(array $c, array $inputs, string $t, int $seed, array $wrap = [],
     if (in_array($c['op'], ['sort', 'argsort', 'topk'], true) && isset($vals['x']) && $r && ($ix = end($r)) instanceof Tensor && $ix->ndim === $vals['x']->ndim) {
         $x = contig($vals['x']);
         try {
-            $r[array_key_last($r)] = (new Graph([Skein\take_along_axis(new Input('x', $x->dtype, $x->shape->toArray()), new Input('i', $ix->dtype, $ix->shape->toArray()), $c['attrs']['axis'] ?? -1)]))
-                ->withBackend('reference')->compute(['x' => $x, 'i' => contig($ix)])[0];
+            $r[array_key_last($r)] = target_project('reference')->compute(new Graph([Skein\take_along_axis(new Input('x', $x->dtype, $x->shape->toArray()), new Input('i', $ix->dtype, $ix->shape->toArray()), $c['attrs']['axis'] ?? -1)]),
+                ['x' => $x, 'i' => contig($ix)])[0];
         } catch (Throwable $e) { if (getenv("MISUSE_DUMP")) fwrite(STDERR, "gather: " . $e->getMessage() . "\n"); }
     }
     return $r;
@@ -314,17 +329,29 @@ function misuse_cases(string $set): array
         ['computeInto', 'a destination that is not a tensor', 'throw', fn($t) => $G([Skein\exp($X())], $t)->computeInto([42], ['x' => $x23()])],
         ['computeInto', 'a destination on another device', 'value', function ($t) use ($G, $X, $x23) { $o = other_device($t); if (!$o) return ['skip' => 'no other device']; $d = Buffer::fromString(str_repeat("\0", 24))->view(DType::Float32, [2, 3])->to($o); $G([Skein\exp($X())], $t)->computeInto([$d], ['x' => $x23()]); return [$d]; }],
         ['computeInto', 'Expression::computeInto() of the wrong shape', 'throw', fn($t) => Skein\exp($X())->computeInto(Buffer::fromString(str_repeat("\0", 16))->view(DType::Float32, [4]), ['x' => $x23()])],
-        /* withBackend(), config(), Context */
-        ['backend', "withBackend('nope')", 'throw', fn($t) => (new Graph([Skein\exp($X())]))->withBackend('nope')->compute(['x' => $x23()])],
-        ['backend', "withBackend('ggml', device: 'ggml-nope:7')", 'throw', fn($t) => (new Graph([Skein\exp($X())]))->withBackend('ggml', ['device' => 'ggml-nope:7'])->compute(['x' => $x23()])],
-        ['backend', "withBackend('ggml', device: [])", 'throw', fn($t) => (new Graph([Skein\exp($X())]))->withBackend('ggml', ['device' => []])->compute(['x' => $x23()])],
-        ['backend', "withBackend('auto', devices: [])", 'any', fn($t) => (new Graph([Skein\exp($X())]))->withBackend('auto', ['devices' => []])->compute(['x' => $x23()])],
-        ['backend', "withBackend('auto', devices: ['nope:0'])", 'throw', fn($t) => (new Graph([Skein\exp($X())]))->withBackend('auto', ['devices' => ['nope:0']])->compute(['x' => $x23()])],
-        ['backend', "config(['priority' => 'banana'])", 'throw', fn($t) => $G([Skein\exp($X())], $t)->config(['priority' => 'banana'])],
-        ['backend', "config(['matmul_precision' => 5])", 'throw', fn($t) => $G([Skein\exp($X())], $t)->config(['matmul_precision' => 5])],
-        ['backend', "config(['no_such_setting' => 1])", 'throw', fn($t) => $G([Skein\exp($X())], $t)->config(['no_such_setting' => 1])],
-        ['backend', "new Context(priority: 'x')", 'throw', fn($t) => new Skein\Context('x')],
-        ['backend', "set_matmul_precision('bogus')", 'throw', fn($t) => Skein\set_matmul_precision('bogus')],
+        /* where and how a project runs a recipe: new Project(), add() */
+        ['backend', "new Project(backend: 'nope')", 'throw', fn($t) => (new Skein\Project(backend: 'nope'))->compute(new Graph([Skein\exp($X())]), ['x' => $x23()])],
+        ['backend', "Project(backend: 'ggml', device: 'ggml-nope:7')", 'throw', fn($t) => (new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-nope:7']))->compute(new Graph([Skein\exp($X())]), ['x' => $x23()])],
+        ['backend', "Project(backend: 'ggml', device: [])", 'throw', fn($t) => (new Skein\Project(backend: 'ggml', options: ['device' => []]))->compute(new Graph([Skein\exp($X())]), ['x' => $x23()])],
+        ['backend', "Project(backend: 'auto', devices: [])", 'any', fn($t) => (new Skein\Project(backend: 'auto', options: ['devices' => []]))->compute(new Graph([Skein\exp($X())]), ['x' => $x23()])],
+        ['backend', "Project(backend: 'auto', devices: ['nope:0'])", 'throw', fn($t) => (new Skein\Project(backend: 'auto', options: ['devices' => ['nope:0']]))->compute(new Graph([Skein\exp($X())]), ['x' => $x23()])],
+        ['backend', "add(recipe, prefer: 'banana')", 'throw', fn($t) => target_project($t)->add(new Graph([Skein\exp($X())]), prefer: 'banana')],
+        ['backend', "add(recipe, matmulPrecision: '5')", 'throw', fn($t) => target_project($t)->add(new Graph([Skein\exp($X())]), matmulPrecision: '5')],
+        ['backend', "add(recipe, maxBatch: -1)", 'throw', fn($t) => target_project($t)->add(new Graph([Skein\exp($X())]), maxBatch: -1)],
+        ['backend', "add(recipe, stages: ['0' => ['nope' => 1]])", 'throw', fn($t) => target_project($t)->add(new Graph([Skein\exp($X())]), stages: ['0' => ['nope' => 1]])],
+        ['backend', "add(recipe, stages: 5)", 'throw', fn($t) => target_project($t)->add(new Graph([Skein\exp($X())]), stages: 5)],
+        ['backend', "add(recipe, devices: [5])", 'throw', fn($t) => target_project($t)->add(new Graph([Skein\exp($X())]), devices: [5])],
+        ['backend', "add(recipe, devices: 'nope:9'), run", 'throw', function ($t) use ($X, $x23) { $p = new Skein\Project(); $g = new Graph([Skein\exp($X())]); $p->add($g, devices: 'nope:9'); return $p->compute($g, ['x' => $x23()]); }],
+        ['backend', "add(recipe, runsPerRound: 2) without a name", 'throw', fn($t) => target_project($t)->add(new Graph([Skein\exp($X())]), runsPerRound: 2.0)],
+        ['backend', "add(new stdClass)", 'throw', fn($t) => target_project($t)->add(new stdClass)],
+        ['backend', "compute(an Expression, names)", 'throw', fn($t) => target_project($t)->compute(Skein\exp($X()), ['x' => $x23()], 'y')],
+        ['backend', "computeInto(an Expression, an array)", 'throw', fn($t) => target_project($t)->computeInto(Skein\exp($X()), [], ['x' => $x23()])],
+        ['backend', "computeInto(a Graph, a Tensor)", 'throw', fn($t) => target_project($t)->computeInto(new Graph([Skein\exp($X())]), $x23(), ['x' => $x23()])],
+        ['backend', "new Project(prefer: 'x')", 'throw', fn($t) => new Skein\Project(prefer: 'x')],
+        ['backend', "new Project(maxBatch: -3)", 'throw', fn($t) => new Skein\Project(maxBatch: -3)],
+        ['backend', "new Project(options: [NAN])", 'any', fn($t) => (new Skein\Project(options: ['x' => NAN]))->compute(new Graph([Skein\exp($X())]), ['x' => $x23()])],
+        ['backend', "Project::default()->setBudget()", 'throw', fn($t) => Skein\Project::default()->setBudget('cpu', '1G')],
+        ['backend', "Project::default()->setHoldWindow()", 'throw', fn($t) => Skein\Project::default()->setHoldWindow(1.0)],
         ['backend', "eager('nope')", 'throw', fn($t) => Skein\eager('nope')],
         ['backend', 'withDimensions() with a negative bound', 'throw', fn($t) => $G([Skein\exp(new Input('x', DType::Float32, [null]))], $t)->withDimensions(['x' => [-5]])],
         /* Input and Expression */
@@ -429,8 +456,10 @@ function misuse_cases(string $set): array
     $add('project', 'setRunsPerRound(name, NAN)', 'throw', fn($t) => (new Skein\Project())->setRunsPerRound('m', NAN));
     $add('project', 'setRunsPerRound(name, -1)', 'throw', fn($t) => (new Skein\Project())->setRunsPerRound('m', -1));
     $add('project', 'setHoldWindow(-1)', 'throw', fn($t) => (new Skein\Project())->setHoldWindow(-1.0));
-    $add('project', "attach(graph, rank: 'nope')", 'throw', fn($t) => (new Skein\Project())->attach(new Graph([Skein\exp($X())]), 'g', 'nope'));
-    $add('project', 'one graph attached twice, run', 'value', function ($t) use ($X, $x23) { $p = new Skein\Project(); $g = on_target(new Graph([Skein\exp($X())]), $t); $p->attach($g, 'a'); return $p->attach($g, 'a')->compute(['x' => $x23()]); });
+    foreach (['', ',', 'cuda:0=', 'cuda:0=lots', 'cpu=0', 'cpu=101%', 'cpu=-0', 'nope:3', 'cpu:sideways', 'rpc://nowhere:1', ' , cpu', str_repeat('cpu,', 10000) . 'cpu', "cpu=\0G"] as $k => $ds)
+        $add('project', 'new Project(devices: ' . json_encode(substr($ds, 0, 40)) . ')', $ds === '' || $ds === str_repeat('cpu,', 10000) . 'cpu' ? 'any' : 'throw', fn($t) => new Skein\Project($ds));
+    $add('project', "add(graph, rank: 'nope')", 'throw', fn($t) => (new Skein\Project())->add(new Graph([Skein\exp($X())]), 'g', 'nope'));
+    $add('project', 'one graph added twice, run', 'value', function ($t) use ($X, $x23) { $p = target_project($t); $g = new Graph([Skein\exp($X())]); $p->add($g, 'a'); $p->add($g, 'a', maxBatch: 2); return $p->compute($g, ['x' => $x23()]); });
     $add('project', "Project::open('/nonexistent')", 'throw', fn($t) => Skein\Project::open('/nonexistent/skein-project'));
     $add('project', 'Project::open() of a file', 'throw', fn($t) => Skein\Project::open(__FILE__));
     foreach (['', '{', '[]', 'null', '{"devices": 5}', '{"devices": {"ggml-cuda:0": {"budget": "banana"}}}', '{"models": [{"path": 5}]}', '{"models": {"a": {"path": "/nonexistent", "rank": "nope"}}}', '{"lease_timeout": -1}', '{"version": 99}', str_repeat('[', 100000)] as $k => $json)
@@ -533,13 +562,13 @@ function load_all(string $fmt, string $path)
     switch ($fmt) {
     case 'gguf':
         $w = new Skein\gguf\Weights($path);
-        foreach ($w->names() as $name) $out[$name] = $w->quantFormat($name) ? (new Graph([Skein\cast($w->quantized($name), DType::Float32)]))->withBackend('reference')->compute([])[0] : contig($w->get($name));
+        foreach ($w->names() as $name) $out[$name] = $w->quantFormat($name) ? target_project('reference')->compute(new Graph([Skein\cast($w->quantized($name), DType::Float32)]), [])[0] : contig($w->get($name));
         return $out;
     case 'onnx':
         $g = Skein\onnx\load($path);
         $vals = [];
         foreach ($g->inputs as $n => $in) $vals[$n] = make_input(['dtype' => $in->dtype->name, 'shape' => array_map(fn($d) => $d ?? 2, $in->shape), 'kind' => 'n']);
-        return $g->withBackend('reference')->compute($vals);
+        return target_project('reference')->compute($g, $vals);
     case 'hf model':
         $m = Skein\models\load(dirname($path));
         return [$m->generate([1, 2, 3], 2)];
@@ -547,11 +576,11 @@ function load_all(string $fmt, string $path)
         $g = Skein\load(dirname($path));
         $vals = [];
         foreach ($g->inputs as $n => $in) $vals[$n] = make_input(['dtype' => $in->dtype->name, 'shape' => array_map(fn($d) => $d ?? 2, $in->shape), 'kind' => 'n']);
-        return $g->withBackend('reference')->compute($vals);
+        return target_project('reference')->compute($g, $vals);
     default:
         $info = Skein\tensors_info($path);
         $g = Skein\load($path);
-        return ['info' => count($info['tensors'] ?? [])] + $g->withBackend('reference')->compute([]);
+        return ['info' => count($info['tensors'] ?? [])] + target_project('reference')->compute($g, []);
     }
 }
 

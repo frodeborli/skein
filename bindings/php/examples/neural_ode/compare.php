@@ -23,7 +23,8 @@ foreach (array_slice($argv, 3) as $kv) { [$k, $v] = explode('=', $kv, 2); $opts[
 $host = fn($e) => $e instanceof Tensor ? $e : $e->compute();
 $flat = function ($t) { $t = $t instanceof Tensor ? $t : $t->compute(); $t = $t->buffer->device->hostAccessible ? $t : $t->to(CpuDevice::get()); $a = [$t->toArray()]; $o = []; array_walk_recursive($a, function ($x) use (&$o) { $o[] = $x; }); return $o; };
 $diff = function ($a, $b) use ($flat) { $m = 0.0; $s = 0.0; foreach (array_map(null, $flat($a), $flat($b)) as [$p, $q]) { $m = \max($m, \abs($p - $q)); $s = \max($s, \abs($q)); } return [$m, $m / \max($s, 1e-300)]; };
-$run = fn(Graph $g, array $in = []) => array_combine(array_keys($g->outputs), $g->withBackend($backend, $opts)->compute($in));
+$project = new Skein\Project(backend: $backend, options: $opts);   // where the comparison runs
+$run = fn(Graph $g, array $in = []) => array_combine(array_keys($g->outputs), $project->compute($g, $in));
 $dt = $ref['true_y']->dtype;
 $rtol = (float)$host($ref['rtol'])->toArray(); $atol = (float)$host($ref['atol'])->toArray();
 $ts = $flat($ref['t']);
@@ -72,7 +73,7 @@ printf("   forward and backward %.1f ms (first run: plans made)\n", $tg * 1e3);
 $iters = count($flat($ref['train_loss']));
 $opt = new AdamW(lr: 1e-3, weightDecay: 0.0);
 $step = $opt->graph($loss, $P);
-if ($backend !== 'reference' || $opts) $step = $step->withBackend($backend, $opts);
+$opt->project = $project;
 $values = [];
 foreach ($init as $k => $v) $values[$k] = Skein\contiguous($v)->compute();
 $state = $opt->state($values);

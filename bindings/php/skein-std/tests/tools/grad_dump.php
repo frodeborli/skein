@@ -16,14 +16,14 @@ $backends = array_values(array_filter(array_slice($argv, 2), fn($a) => $a[0] !==
 $train = in_array('--train', $argv, true);
 @mkdir($out, 0777, true);
 
-function graph_on(Graph $g, string $backend): Graph
+function project_for(string $backend): Skein\Project
 {
-    if ($backend === 'reference') return $g->withBackend('reference');
+    if ($backend === 'reference') return Skein\internal\reference();
     if (str_starts_with($backend, 'pjrt-')) {   /* pjrt-cuda:0, or pjrt-cuda:0@high: the precision of the products */
         [$d, $prec] = explode('@', $backend . '@highest');
-        return $g->withBackend('pjrt', ['device' => $d, 'precision' => $prec]);
+        return new Skein\Project(backend: 'pjrt', options: ['device' => $d, 'precision' => $prec]);
     }
-    return $g->withBackend('ggml', ['device' => $backend]);
+    return new Skein\Project(backend: 'ggml', options: ['device' => $backend]);
 }
 
 /** safetensors from name => Tensor (contiguous host copies) and string metadata */
@@ -31,9 +31,9 @@ function write_safetensors(string $file, array $tensors, array $meta = []): void
 {
     $h = []; $data = ''; $codes = ['Float64' => 'F64', 'Float32' => 'F32', 'Int64' => 'I64', 'Int32' => 'I32'];
     foreach ($tensors as $name => $t) {
-        $t = $t instanceof Expression ? $t->compute() : $t;
+        $t = $t instanceof Expression ? Skein\Project::default()->compute($t) : $t;
         $t = $t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get());
-        $b = Skein\contiguous($t)->compute()->buffer->toString();
+        $b = Skein\Project::default()->compute(Skein\contiguous($t))->buffer->toString();
         $h[$name] = ['dtype' => $codes[$t->dtype->name], 'shape' => $t->shape->toArray(), 'data_offsets' => [strlen($data), strlen($data) + strlen($b)]];
         $data .= $b;
     }
@@ -88,17 +88,17 @@ $st = []; $meta = []; $per = [];
 foreach ($cases as $name => [$vals, $f, $attrs]) {
     foreach ($backends as $backend) {   /* the same in Float32 on each backend: its inputs (rounded) and gradients */
         if ($backend === 'reference') continue;
-        $v32 = array_map(fn($t) => $t->dtype === DType::Float64 ? (new Graph([Skein\cast($t, DType::Float32)]))->withBackend('reference')->compute([])[0] : $t, $vals);
+        $v32 = array_map(fn($t) => $t->dtype === DType::Float64 ? Skein\internal\reference()->compute(new Graph([Skein\cast($t, DType::Float32)]))[0] : $t, $vals);
         $in32 = [];
         foreach ($v32 as $k => $t) $in32[$k] = new Input($k, $t->dtype, $t->shape->toArray());
         $loss = null;
         foreach ($f($in32) as $j => $o) {
-            $term = Skein\sum(Skein\mul($o, (new Graph([Skein\cast($st0["$name/R/$j"] ??= r64((new Graph([$o]))->withBackend('reference')->compute($v32)[0]->shape->toArray()), DType::Float32)]))->withBackend('reference')->compute([])[0]));
+            $term = Skein\sum(Skein\mul($o, Skein\internal\reference()->compute(new Graph([Skein\cast($st0["$name/R/$j"] ??= r64(Skein\internal\reference()->compute(new Graph([$o]), $v32)[0]->shape->toArray()), DType::Float32)]))[0]));
             $loss = $loss === null ? $term : $loss + $term;
         }
         $gs = Skein\grad($loss, $in32);
         try {
-            $g = graph_on(new Graph(array_values($gs) + ['loss' => $loss]), $backend)->compute($v32);
+            $g = project_for($backend)->compute(new Graph(array_values($gs) + ['loss' => $loss]), $v32);
             foreach (array_keys($in32) as $j => $k) { $per[$backend]["$name/in/$k"] = $v32[$k]; $per[$backend]["$name/grad/$k"] = $g[$j]; }
         } catch (Throwable $e) {
             echo "$name on $backend: ", $e->getMessage(), "\n";
@@ -109,13 +109,13 @@ foreach ($cases as $name => [$vals, $f, $attrs]) {
     $outs = $f($ins);
     $loss = null;
     foreach ($outs as $j => $o) {
-        $r = $st0["$name/R/$j"] ??= r64((new Graph([$o]))->compute($vals)[0]->shape->toArray());
+        $r = $st0["$name/R/$j"] ??= r64(Skein\Project::default()->compute(new Graph([$o]), $vals)[0]->shape->toArray());
         $st["$name/R/$j"] = $r;
         $term = Skein\sum(Skein\mul($o, $r));
         $loss = $loss === null ? $term : $loss + $term;
     }
     $gs = Skein\grad($loss, $ins);
-    $g = (new Graph(array_values($gs) + ['loss' => $loss]))->withBackend('reference')->compute($vals);   /* (with the loss: a gradient need not read every input) */
+    $g = Skein\internal\reference()->compute(new Graph(array_values($gs) + ['loss' => $loss]), $vals);   /* (with the loss: a gradient need not read every input) */
     foreach (array_keys($ins) as $j => $k) { $st["$name/in/$k"] = $vals[$k]; $st["$name/grad/$k"] = $g[$j]; }
     $meta[$name] = json_encode($attrs);
 }
@@ -135,15 +135,17 @@ foreach (['llama-tiny', 'qwen3_5-tiny'] as $model) {
         $loss = Skein\cross_entropy(Skein\slice($logits, [[0, $T - 1]]), new Input('targets', DType::Int64, [$T - 1]));
         $data = ['tokens' => i64($tokens), 'targets' => i64(array_slice($tokens, 1))];
         $gs = Skein\grad($loss, $P->inputs);
-        $g = graph_on(new Graph(['loss' => $loss] + $gs), $backend);
+        $g = new Graph(['loss' => $loss] + $gs);
+        $pr = project_for($backend);
         $t0 = microtime(true);
-        $r = array_combine(array_keys($g->outputs), $g->compute($P->values + $data));
+        $r = array_combine(array_keys($g->outputs), $pr->compute($g, $P->values + $data));
         $ms = (microtime(true) - $t0) * 1000;
         $mt = [];
         $curve = [];
         if ($train) {   /* 50 steps of AdamW (lr 1e-3, weight decay 0.01) on the same sequence */
             $opt = new AdamW(1e-3, 0.9, 0.999, 1e-8, 0.01);
-            $tg = graph_on($opt->graph($loss, $P->inputs), $backend);
+            $opt->project = $pr;
+            $tg = $opt->graph($loss, $P->inputs);
             $vals = $P->values; $state = $opt->state($vals);
             for ($s = 1; $s <= 50; $s++) $curve[] = $opt->step($tg, $vals, $state, $s, $data);
             $mt['curve'] = json_encode($curve);

@@ -9,7 +9,7 @@ GGML_VK_PERF_LOGGER_FREQUENCY=1
 <?php
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{rms_norm, rope, permute_dims, reshape, arange, attention_kv, cast};
 $I = ['q' => new Input('q', DType::Float32, [1, 1, 8, 128]), 'k' => new Input('k', DType::Float32, [1, 1, 2, 128]), 'v' => new Input('v', DType::Float32, [1, 1, 256]),
     'kc' => new Input('kc', DType::Float16, [1, 64, 2, 128]), 'vc' => new Input('vc', DType::Float16, [1, 64, 2, 128]), 'pos' => new Input('pos', DType::Int64, [1])];
@@ -21,8 +21,8 @@ $k = reshape(permute_dims(rope(permute_dims(rms_norm($I['k'], $w, 1e-6), [0, 2, 
 $graph = new Graph(['a' => $a, 'out.kc' => $kc, 'out.vc' => $vc]);
 $in = ['q' => nop_rand([1, 1, 8, 128]), 'k' => nop_rand([1, 1, 2, 128]), 'v' => nop_rand([1, 1, 256]), 'kc' => nop_rand([1, 64, 2, 128], 1, DType::Float16),
     'vc' => nop_rand([1, 64, 2, 128], 1, DType::Float16), 'pos' => Buffer::fromString(pack('q', 5))->view(DType::Int64, [1])];
-$want = nop_flat($graph->withBackend('reference')->compute($in)[0]);
-$got = nop_flat($graph->withBackend('ggml', ['device' => 'ggml-vulkan:0'])->compute($in)[0]);
+$want = nop_flat((new Project(backend: 'reference'))->compute($graph, $in)[0]);
+$got = nop_flat((new Project(backend: 'ggml', options: ['device' => 'ggml-vulkan:0']))->compute($graph, $in)[0]);
 $d = 0; foreach ($want as $j => $x) $d = max($d, abs($x - $got[$j]));
 echo $d < 1e-2 ? "as the reference\n" : "differs by $d\n";
 ?>

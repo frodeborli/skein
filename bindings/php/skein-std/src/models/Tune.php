@@ -16,7 +16,7 @@ use function Skein\{cast, matmul, permute_dims};
  *
  * A device id is its target ("ggml:ggml-cuda:0"), physical id, memory, driver series and a hash of the plugin that has its kernels: another card,
  * driver or Skein build is another device. A kernel is the numerics of a quantised product ('llama.cpp': integer products of a Q8_1 activation;
- * 'exact': the dequantised weight; on ggml-cuda a Q4_K weight's is the plugin's own product, marlin.cu, at the priority 'fastest' it measures).
+ * 'exact': the dequantised weight; on ggml-cuda a Q4_K weight's is the plugin's own product, marlin.cu, at prefer 'speed' it measures).
  * On ggml-cuda the conclusions choose per weight type, shape and B among ggml's MMVQ and MMQ and the plugin's Q4_K product (numerics 'mixed':
  * each product with the fastest kernel whatever its contract): "choices" per product, and the plan options that give them, mmq_from and
  * q4k_mma_rows. Writes take an exclusive lock (<file>.lock), read the file again under it, merge, and replace the file by a rename; a file of
@@ -95,14 +95,14 @@ final class Tune
             }
             $xs = ['x' => Buffer::fromString(pack('g*', ...array_map(fn($j) => sin($j * 0.01), range(0, $b * $k - 1))))->view(DType::Float32, [$b, $k])];
             $o = $be === 'reference' ? [] : ['device' => $dev] + ($kernel === 'mmq' ? ['mmq_from' => self::ggmlType((string)$w->quantFormat($name)) . ':1'] : []);
-            $g = (new Graph(['y' => $y]))->withBackend($be, $o);
-            $g->config(['numerics' => $kernel === 'mmq' ? 'llama.cpp' : $kernel, 'priority' => 'fastest', 'batching' => 'off']);
-            for ($i = 0; $i < 2; $i++) $g->compute($xs);   // (compiled, weights on the device)
+            $g = new Graph(['y' => $y]);
+            $p = new \Skein\Project(backend: $be, options: $o, numerics: $kernel === 'mmq' ? 'llama.cpp' : $kernel, prefer: 'speed', batching: 'off');
+            for ($i = 0; $i < 2; $i++) $p->compute($g, $xs);   // (compiled, weights on the device)
             $best = INF;
             for ($rep = 0; $rep < 3; $rep++) {
                 $n = 0;
                 $t0 = hrtime(true);
-                do { $g->compute($xs); $n++; } while (hrtime(true) - $t0 < 20e6 && $n < 200);
+                do { $p->compute($g, $xs); $n++; } while (hrtime(true) - $t0 < 20e6 && $n < 200);
                 $best = min($best, (hrtime(true) - $t0) / 1e3 / $n);
             }
             return $best;

@@ -46,9 +46,10 @@ foreach ([['reference', null], ['ggml', null]] as [$backend]) {
             [$w, $path] = make_pack_quantized($dir, 'layer.fc', 16, 128, 32, $zp, $zp ? 3 : 4);
             $weights = new Weights($path);
             $x = new Input('x', DType::Float32, [1, 1, 128]);
-            $g = (new Graph(['y' => Quantized::linear($weights, 'layer.fc', $x, DType::Float32)]))->withBackend($backend);
+            $g = new Graph(['y' => Quantized::linear($weights, 'layer.fc', $x, DType::Float32)]);
+            $pb = new Skein\Project(prefer: 'accuracy', backend: $backend);
             $xv = []; for ($i = 0; $i < 128; $i++) $xv[] = sin($i) + 0.5;
-            $got = $g->compute(['x' => F($xv, [1, 1, 128])])[0];
+            $got = $pb->compute($g, ['x' => F($xv, [1, 1, 128])])[0];
             $got = flat($got->buffer->device->hostAccessible ? $got : $got->to(Buffers\CpuDevice::get()));
             $want = [];
             for ($r = 0; $r < 16; $r++) { $s = 0.0; for ($c = 0; $c < 128; $c++) $s += $w[$r][$c] * $xv[$c]; $want[] = $s; }

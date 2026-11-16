@@ -84,7 +84,7 @@ ValueError: Unknown output 'nope'
 ValueError: Unknown input 'd'
 ValueError: Unknown input 'x'
 ValueError: Input 'a' must have shape [2], got []
-TypeError: Skein\Graph::compute(): Argument #2 must be of type string, int given
+TypeError: An output name must be of type string, int given
 in is the input, const is the tensor, sum is fresh, sums are two tensors
 Input::compute returns the tensor tensor output as is
 fresh new buffer Float32[1.0,2.0]

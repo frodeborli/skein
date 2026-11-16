@@ -22,6 +22,7 @@ function build_chain(int $n, $x, $y) { $e = $x; for ($i = 0; $i < $n; $i++) { $e
 function bench_chain(int $reps, int $n, $x, $y): int { $t = hrtime(true); for ($i = 0; $i < $reps; $i++) { $e = build_chain($n, $x, $y); } return hrtime(true) - $t; }
 function bench_graph_new(int $reps, $e): int { $t = hrtime(true); for ($i = 0; $i < $reps; $i++) { $g = new Graph(['y' => $e]); } return hrtime(true) - $t; }
 function bench_graph_compute(int $n, $g, array $in): int { $t = hrtime(true); for ($i = 0; $i < $n; $i++) { $r = $g->compute($in); } return hrtime(true) - $t; }
+function bench_project_compute(int $n, $p, $g, array $in): int { $t = hrtime(true); for ($i = 0; $i < $n; $i++) { $r = $p->compute($g, $in); } return hrtime(true) - $t; }
 function bench_expr_compute(int $n, $e, array $in): int { $t = hrtime(true); for ($i = 0; $i < $n; $i++) { $r = $e->compute($in); } return hrtime(true) - $t; }
 function bench_expr_rebuild_compute(int $n, $x, array $in): int { $t = hrtime(true); for ($i = 0; $i < $n; $i++) { $r = add(mul($x, 2), 1)->compute($in); } return hrtime(true) - $t; }
 function bench_rebuild_tensor_compute(int $n, $tensor): int { $t = hrtime(true); for ($i = 0; $i < $n; $i++) { $r = add(mul($tensor, 2), 1)->compute(); } return hrtime(true) - $t; }

@@ -5,7 +5,7 @@ ggml: placement() of a graph whose argmax only the plugin's pattern runs (the st
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{arange, cast, equal, matmul, max, neg, reshape, where};
 $n = 4096;
 $x = new Input('x', DType::Float32, [1, 64]);
@@ -15,11 +15,11 @@ $graph = new Graph(['i' => cast(neg(max(neg(where(equal($l, max($l, -1, true)), 
 mt_srand(9);
 $in = ['x' => Buffer::fromString(pack('g*', ...array_map(fn() => mt_rand() / mt_getrandmax() - 0.5, range(1, 64))))->view(DType::Float32, [1, 64]),
     'w' => Buffer::fromString(pack('g*', ...array_map(fn() => mt_rand() / mt_getrandmax() - 0.5, range(1, 64 * $n))))->view(DType::Float32, [64, $n])];
-$want = $graph->withBackend('reference')->compute($in)[0]->jsonSerialize()[0];
+$want = (new Project(backend: 'reference'))->compute($graph, $in)[0]->jsonSerialize()[0];
 foreach (Skein\backends()['ggml'] as $d) {
-    $g = $graph->withBackend('auto', ['devices' => ["ggml:$d"]]);
-    $p = $g->placement();
-    $got = $g->compute($in)[0]->to(Buffers\CpuDevice::get())->jsonSerialize()[0];
+    $pa = new Project(backend: 'auto', options: ['devices' => ["ggml:$d"]]);
+    $p = $pa->placement($graph);
+    $got = $pa->compute($graph, $in)[0]->to(Buffers\CpuDevice::get())->jsonSerialize()[0];
     echo $d, ': ', count($p['stages']), ' stage, ', $got === $want ? 'as the reference' : "$got, want $want", "\n";
 }
 ?>

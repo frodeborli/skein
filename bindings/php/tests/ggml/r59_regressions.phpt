@@ -5,7 +5,7 @@ ggml: round 59's defects on every ggml device: (1) a Float32 product of a convol
 --FILE--
 <?php
 use Buffers\{Buffer, DType, Tensor};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 
 function host(Tensor $t): array { return unpack('g*', ($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get()))->buffer->toString()); }
 mt_srand(59);
@@ -25,8 +25,8 @@ $e = Skein\matmul(new Input('a', DType::Float32, [$M, $K]), Skein\permute_dims($
 $bad = '';
 foreach (Skein\backends()['ggml'] as $d) {
     if (str_starts_with($d, 'ggml-rpc')) continue;
-    $g = (new Graph(['y' => $e]))->withContext(new Skein\Context(priority: 'accurate'))->withBackend('ggml', ['device' => $d]);
-    $y = host($g->compute(['a' => $a], 'y')[0]);
+    $g = new Graph(['y' => $e]);
+    $y = host((new Project(backend: 'ggml', options: ['device' => $d], prefer: 'accuracy'))->compute($g, ['a' => $a], 'y')[0]);
     $worst = 0.0;
     foreach ($want as $i => $v) $worst = max($worst, abs($y[$i + 1] - $v) / $abs[$i]);
     if ($worst > 2 ** -21) $bad .= sprintf("%s: an error of %.3g of sum |a b| (Float32: 2^-21 = %.3g)\n", $d, $worst, 2 ** -21);
@@ -35,11 +35,11 @@ echo $bad === '' ? "every ggml device: Float32 at 'highest'\n" : $bad;
 
 // (2) a strided view of a result of one device (a permute_dims of ggml-cpu's) used as a constant on each device
 $x = Buffer::fromString(pack('g*', 1, 2, 3, 4, 5, 6))->view(DType::Float32, [2, 3]);
-[$t] = (new Graph(['t' => Skein\permute_dims(Skein\add(new Input('x', DType::Float32, [2, 3]), 0.0), [1, 0])]))->withBackend('ggml', ['device' => 'ggml-cpu:0'])->compute(['x' => $x], 't');
+[$t] = (new Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']))->compute((new Graph(['t' => Skein\permute_dims(Skein\add(new Input('x', DType::Float32, [2, 3]), 0.0), [1, 0])])), ['x' => $x], 't');
 $out = [];
 foreach (Skein\backends()['ggml'] as $d) {
     if (str_starts_with($d, 'ggml-rpc')) continue;
-    try { [$z] = (new Graph(['z' => Skein\mul($t, 2.0)]))->withBackend('ggml', ['device' => $d])->compute([], 'z'); $out[json_encode(host($z))][] = $d; }
+    try { [$z] = (new Project(backend: 'ggml', options: ['device' => $d]))->compute((new Graph(['z' => Skein\mul($t, 2.0)])), [], 'z'); $out[json_encode(host($z))][] = $d; }
     catch (Throwable $ex) { $out[$ex->getMessage()][] = $d; }
 }
 foreach ($out as $r => $ds) echo count($ds) === count(array_filter(Skein\backends()['ggml'], fn($d) => !str_starts_with($d, 'ggml-rpc'))) ? 'every ggml device' : implode(', ', $ds), ": $r\n";

@@ -11,8 +11,8 @@ use function Skein\{take, scatter_add, update_slice, pow, sum, reshape, scan_loo
 function T(DType $dt, array $shape, array $v) { return Buffer::fromString(pack('e*', ...$v))->view(DType::Float64, [count($v)])->convert($dt)->buffer->view($dt, $shape); }
 function flat($t) { return array_values(unpack('e*', $t->to(CpuDevice::get())->convert(DType::Float64)->buffer->toString() ?: '')); }
 function run(Graph $g, string $b, array $in) {
-    try { $gb = $g->withBackend($b); $r = array_map('flat', $gb->compute(array_intersect_key($in, $g->inputs)));
-        return [$r, implode(',', array_unique(array_map(fn($p) => (string)$p['backend'], $gb->stats()['plans'])))]; }
+    try { $pb = new Skein\Project(backend: $b); $r = array_map('flat', $pb->compute($g, array_intersect_key($in, $g->inputs)));
+        return [$r, implode(',', array_unique(array_map(fn($p) => (string)$p['backend'], $pb->stats($g)['plans'])))]; }
     catch (Throwable $e) { return [get_class($e) . ': ' . $e->getMessage(), '']; }
 }
 
@@ -56,30 +56,33 @@ echo 'while (a predicate that takes): ', $got, "\n";
 $dev = new Skein\pjrt\Device(Skein\backends()['pjrt'][0]);
 $s = new Input('s', DType::Float32, [5]); $q = new Input('q', DType::Int64, []);
 $sent = fn() => T(DType::Float32, [5], [-1, -1, -1, -1, -1]);
-$u = (new Graph(['s' => scatter_add($s, $i, T(DType::Float32, [2], [1, 1]))]))->withBackend('pjrt');
-$kv = (new Graph(['s' => update_slice($s, T(DType::Float32, [2], [7, 8]), [$q])]))->withBackend('pjrt');
+$u = new Graph(['s' => scatter_add($s, $i, T(DType::Float32, [2], [1, 1]))]);
+$kv = new Graph(['s' => update_slice($s, T(DType::Float32, [2], [7, 8]), [$q])]);
+$pp = new Skein\Project(backend: 'pjrt');
 foreach (['in place' => [$u, true, 'i', [0, 7], [0, 0]], 'into a device tensor' => [$u, false, 'i', [0, 7], [0, 0]], 'into a host tensor' => [$u, null, 'i', [0, 7], [0, 0]],
           'update_slice in place' => [$kv, true, 'q', [4], [3]]] as $what => [$g, $mode, $ix, $bad, $good]) {
     $dst = $mode === null ? $sent() : $sent()->to($dev);
     $src = $mode ? $dst : $sent()->to($dev);
     $mk = fn($v) => count($v) > 1 ? T(DType::Int64, [2], $v) : T(DType::Int64, [], $v);
-    try { $g->computeInto(['s' => $dst], ['s' => $src, $ix => $mk($bad)]); $r = 'no error'; } catch (Throwable $e) { $r = get_class($e) . ': ' . $e->getMessage(); }
+    try { $pp->computeInto($g, ['s' => $dst], ['s' => $src, $ix => $mk($bad)]); $r = 'no error'; } catch (Throwable $e) { $r = get_class($e) . ': ' . $e->getMessage(); }
     echo "computeInto $what, a failing check: $r; the destination: ", json_encode(flat($dst)), "\n";
-    $g->computeInto(['s' => $dst], ['s' => $src, $ix => $mk($good)]);
+    $pp->computeInto($g, ['s' => $dst], ['s' => $src, $ix => $mk($good)]);
     echo "computeInto $what, then in range: ", json_encode(flat($dst)), "\n";
 }
-foreach (['scatter_add' => $u, 'update_slice' => $kv] as $n => $g) echo "$n in place donated: ", max(array_map(fn($p) => $p['backend_info']['donation_variants'], $g->stats()['plans'])) > 0 ? 'yes' : 'no', "\n";
+foreach (['scatter_add' => $u, 'update_slice' => $kv] as $n => $g) echo "$n in place donated: ", max(array_map(fn($p) => $p['backend_info']['donation_variants'], $pp->stats($g)['plans'])) > 0 ? 'yes' : 'no', "\n";
 
 /* a partitioned plan (the option mesh: pj_run_spmd; one device here) */
-$m = (new Graph([take($t, $i)]))->withBackend('pjrt', ['mesh' => '1']);
-foreach ($ins as $what => $in) { try { $r = json_encode(flat($m->compute(['t' => $tv, 'i' => $in['i']])[0])); } catch (Throwable $e) { $r = get_class($e) . ': ' . $e->getMessage(); } echo "partitioned, $what: $r\n"; }
+$m = new Graph([take($t, $i)]);
+$pm = new Skein\Project(backend: 'pjrt', options: ['mesh' => '1']);
+foreach ($ins as $what => $in) { try { $r = json_encode(flat($pm->compute($m, ['t' => $tv, 'i' => $in['i']])[0])); } catch (Throwable $e) { $r = get_class($e) . ': ' . $e->getMessage(); } echo "partitioned, $what: $r\n"; }
 
 /* asynchronously (set_waiter(), a Fiber): the run is made again synchronously and fails with the message */
-$a = (new Graph([take($t, $i)]))->withBackend('pjrt', ['async_min_ns' => 0]);
-$a->compute(['t' => $tv, 'i' => $ins['in range']['i']]);
+$a = new Graph([take($t, $i)]);
+$pa = new Skein\Project(backend: 'pjrt', options: ['async_min_ns' => 0]);
+$pa->compute($a, ['t' => $tv, 'i' => $ins['in range']['i']]);
 $calls = 0;
 set_waiter(function ($stream) use (&$calls) { $calls++; $r = [$stream]; $w = $e = null; stream_select($r, $w, $e, 5); });
-$f = new Fiber(function () use ($a, $ins, $tv) { try { $a->compute(['t' => $tv, 'i' => $ins['out of range']['i']]); return 'no error'; } catch (Throwable $e) { return get_class($e) . ': ' . $e->getMessage(); } });
+$f = new Fiber(function () use ($pa, $a, $ins, $tv) { try { $pa->compute($a, ['t' => $tv, 'i' => $ins['out of range']['i']]); return 'no error'; } catch (Throwable $e) { return get_class($e) . ': ' . $e->getMessage(); } });
 $f->start();
 echo 'asynchronously, out of range: ', $f->getReturn(), '; the waiter was called: ', $calls > 0 ? 'yes' : 'no', "\n";
 set_waiter(null);

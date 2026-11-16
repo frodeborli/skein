@@ -33,15 +33,14 @@ foreach ($names as $name) {
     $g = Skein\onnx\load("$dir/$name.onnx");
     $in = [];
     foreach ($spec['inputs'] as $k => $s) if (isset($g->inputs[$k])) $in[$k] = $tensor($s);
-    $graphs[$name] = [$g, $in, array_map($flat, $g->withBackend('reference')->compute($in))];
+    $graphs[$name] = [$g, $in, array_map($flat, (new Skein\Project(backend: 'reference'))->compute($g, $in))];
 }
 $fail = [];
 foreach ($graphs as $name => [$g, $in, $ref]) {
     try {
-        $gg = $g->withBackend('pjrt');
-        $gg->config(['matmul_precision' => 'high']);
-        $got = array_map($flat, $gg->compute($in));
-        foreach ($gg->stats()['plans'] as $p) if (!str_starts_with((string)$p['backend'], 'pjrt')) throw new Exception("a plan ran on $p[backend]");
+        $pp = new Skein\Project(backend: 'pjrt', matmulPrecision: 'high');
+        $got = array_map($flat, $pp->compute($g, $in));
+        foreach ($pp->stats($g)['plans'] as $p) if (!str_starts_with((string)$p['backend'], 'pjrt')) throw new Exception("a plan ran on $p[backend]");
     } catch (Throwable $e) { $fail[] = "$name: " . substr($e->getMessage(), 0, 160); continue; }
     foreach ($got as $k => $o) {
         $m = 1.0;

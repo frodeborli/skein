@@ -59,6 +59,8 @@ final class Trainer
     private array $graphs = [];
     private string $backend;
     private array $options;
+    /** the runtime of the steps */
+    public readonly \Skein\Project $project;
     /** the inputs of the last step (placement() plans for them) */
     private array $lastInputs = [];
     /** per batch shape: why activation checkpointing is on or off (a line of placement()'s 'explain'), when it was decided by the plan */
@@ -75,11 +77,16 @@ final class Trainer
      * @param ?string $backend one backend for the whole step instead of a placement ('reference', 'ggml', 'pjrt'), with $options
      * @param ?bool $checkpointLayers activation checkpointing (CausalLM::$checkpointLayers) on or off; null: on when the step does not fit the
      *        devices without it or fits fewer devices with it (with a placement over devices; one backend: off)
+     * @param ?\Skein\Project $project the runtime of the training steps (null: the default project)
+     * @param array $settings the training graph's settings in the project: Project::add()'s named arguments (prefer, matmulPrecision,
+     *        deterministic, fusedKernels ...); resume() gives the checkpoint's
      */
     public function __construct(CausalLM|Expression|Graph $model, private \Closure $loss, public readonly Optimizer $optimizer = new AdamW(), public readonly ?Schedule $schedule = null,
         ?DType $precision = null, LossScaler|bool|null $lossScaling = null, ?array $devices = null, ?string $backend = null, array $options = [],
-        public readonly ?bool $checkpointLayers = null)
+        public readonly ?bool $checkpointLayers = null, ?\Skein\Project $project = null, private array $settings = [])
     {
+        $this->project = $project ?? \Skein\Project::default();
+        $this->optimizer->project = $this->project;
         [$this->backend, $this->options, $measure] = self::target($devices, $backend, $options);
         $this->precision = $precision ?? ($measure && $model instanceof CausalLM ? self::measuredPrecision($measure) : DType::Float32);
         $this->lossScaler = $lossScaling instanceof LossScaler ? $lossScaling : ($lossScaling === false || ($lossScaling === null && $this->precision !== DType::Float16) ? null : new LossScaler());
@@ -154,6 +161,13 @@ final class Trainer
         return $lost;
     }
 
+    /** $g in the project, where the steps run (the backend and its options) and under the training's settings */
+    private function placed(Graph $g): Graph
+    {
+        $this->project->add($g, ...['backend' => $this->backend, 'options' => $this->options] + $this->settings);
+        return $g;
+    }
+
     /** the training graph for this batch's shapes (made once per shape), with activation checkpointing or without ($all: the step's inputs, for the plan) */
     private function graph(array $batch, array $all): Graph
     {
@@ -179,7 +193,7 @@ final class Trainer
                 $out = $this->model instanceof Graph ? array_intersect_key($whole->outputs, $this->model->outputs) : $whole->outputs['out'];
                 $loss = ($this->loss)($out, $in);
                 foreach ($whole->outputs as $k => $e) if (str_starts_with($k, 'update.')) $also[$k] = $e;
-                return $this->optimizer->graph($loss, $this->parameters, $also)->withBackend($this->backend, $this->options);
+                return $this->placed($this->optimizer->graph($loss, $this->parameters, $also));
             } else {
                 $this->model->checkpointLayers = $ck;
                 $shape = $batch['tokens']->shape->toArray();
@@ -187,7 +201,7 @@ final class Trainer
                 foreach ($batch as $k => $t) $in[$k] = $fwd->inputs[$k] ?? new Input($k, $t->dtype, $t->shape->toArray());
                 $out = $fwd->outputs;
             }
-            return $this->optimizer->graph(($this->loss)($out, $in), $this->inputs(), $also)->withBackend($this->backend, $this->options);
+            return $this->placed($this->optimizer->graph(($this->loss)($out, $in), $this->inputs(), $also));
         };
         if ($this->checkpointLayers !== null || $this->backend !== 'auto' || !$this->model instanceof CausalLM || !$this->model->checkpointable()) {
             if ($this->checkpointLayers && !($this->model instanceof CausalLM && $this->model->checkpointable())) throw new \LogicException('This model has no activation checkpointing (CausalLM::checkpointable())');
@@ -201,7 +215,7 @@ final class Trainer
         $targets = fn(array $p) => count(array_unique(array_column($p['stages'], 'target')));
         $kept = $make(false);
         try {
-            $off = $kept->placement($in($kept));
+            $off = $this->project->placement($kept, $in($kept));
             $acts = $activations($off);
         } catch (\Skein\DoesNotFitException $e) {
             $off = null;
@@ -210,7 +224,7 @@ final class Trainer
         $use = false;
         if ($off === null || $targets($off) > 1) {
             $ck = $make(true);
-            $on = $ck->placement($in($ck));   // (does not fit either: the error says what to do, step())
+            $on = $this->project->placement($ck, $in($ck));   // (does not fit either: the error says what to do, step())
             $use = $off === null || $targets($on) < $targets($off);
         }
         $this->checkpointWhy[$key] = $use
@@ -242,14 +256,14 @@ final class Trainer
     }
 
     /**
-     * Where the last step ran and why, as Graph::placement() gives it: 'explain' is the plan in plain words (which device does the main work,
+     * Where the last step ran and why, as Project::placement() gives it: 'explain' is the plan in plain words (which device does the main work,
      * which weights, tables or optimizer state live on another device and what moves between them), 'stages' the parts in order. Before the
      * first step there is no plan: an error.
      */
     public function placement(): array
     {
         $g = end($this->graphs) ?: throw new \LogicException('No step has run yet: the plan is made at the first step');
-        $p = $g->placement($this->lastInputs);
+        $p = $this->project->placement($g, $this->lastInputs);
         if (isset($this->checkpointWhy[key($this->graphs)])) $p['explain'][] = $this->checkpointWhy[key($this->graphs)];
         return $p;
     }
@@ -288,7 +302,8 @@ final class Trainer
         $g = end($this->graphs) ?: null;
         $buffers = [];
         foreach ($this->buffers as $k => $p) $buffers["buffer.$k"] = $p->value;
-        Checkpoint::save($this->values(), "$dir/checkpoint.safetensors", $this->steps, $this->state + $buffers, null, $this->optimizer, $meta, graph: $g);
+        $plans = $g ? ($this->project->stats($g)['plans'] ?? []) : [];
+        Checkpoint::save($this->values(), "$dir/checkpoint.safetensors", $this->steps, $this->state + $buffers, null, $this->optimizer, $meta, policy: $plans ? (end($plans)['policy'] ?? null) : null);
     }
 
     /**
@@ -297,7 +312,7 @@ final class Trainer
      * defaults to the checkpoint's model directory. The other arguments are the constructor's.
      */
     public static function resume(string $dir, \Closure $loss, CausalLM|Expression|Graph|null $model = null, ?Schedule $schedule = null, ?array $devices = null,
-        ?string $backend = null, array $options = []): self
+        ?string $backend = null, array $options = [], ?\Skein\Project $project = null): self
     {
         $c = Checkpoint::load("$dir/checkpoint.safetensors");
         $m = $c->metadata;
@@ -305,8 +320,8 @@ final class Trainer
         $opt = Optimizer::fromConfig($m['optimizer'], json_decode($m['optimizer.config'], true, 512, JSON_THROW_ON_ERROR));
         $scaler = isset($m['trainer.loss_scale']) ? new LossScaler((float)$m['trainer.loss_scale']) : false;
         if ($scaler) $scaler->skipped = (int)($m['trainer.loss_scale_skipped'] ?? 0);
-        $t = new self($model, $loss, $opt, $schedule, constant(DType::class . '::' . $m['trainer.precision']), $scaler, $devices, $backend, $options);
-        if ($ctx = $c->context()) $opt->context = $ctx;
+        $t = new self($model, $loss, $opt, $schedule, constant(DType::class . '::' . $m['trainer.precision']), $scaler, $devices, $backend, $options,
+            project: $project, settings: $c->settings());   /* (the recorded settings: the same run as before) */
         if ($t->model instanceof CausalLM) {
             $p = $t->values();
             foreach ($c->values as $k => $v) if (isset($p[$k])) $t->model->weights->values[$k] = $v;

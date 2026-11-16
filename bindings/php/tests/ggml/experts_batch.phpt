@@ -5,7 +5,7 @@ ggml: a mixture-of-experts block in the batch form ([batch, seq, hidden], severa
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 use function Skein\{softmax, topk, reshape, take, broadcast_to, matmul, sum, permute_dims};
 
 $x = new Input('x', DType::Float32, ['batch', 'seq', 8]);
@@ -21,13 +21,14 @@ $mm = matmul($xb, permute_dims(take($E, $idx, 0), [0, 1, 3, 2]));               
 $y = sum(reshape($mm, [$b, $t, 2, 6]) * reshape($w, [$b, $t, 2, 1]), 2);                                // [B, T, out]
 
 $xv = Buffer::fromString(pack('g*', ...array_map(fn($i) => sin($i * 0.3), range(0, 2 * 2 * 8 - 1))))->view(DType::Float32, [2, 2, 8]);
-$want = (new Graph(['y' => $y]))->withBackend('reference')->compute(['x' => $xv])[0]->jsonSerialize();
+$want = (new Project(backend: 'reference'))->compute((new Graph(['y' => $y])), ['x' => $xv])[0]->jsonSerialize();
 foreach (Skein\backends()['ggml'] as $d) {
-    $g = (new Graph(['y' => $y]))->withBackend('ggml', ['device' => $d]);
-    $got = $g->compute(['x' => $xv])[0]->to(Buffers\CpuDevice::get())->jsonSerialize();
+    $g = new Graph(['y' => $y]);
+    $pd = new Project(backend: 'ggml', options: ['device' => $d]);
+    $got = $pd->compute($g, ['x' => $xv])[0]->to(Buffers\CpuDevice::get())->jsonSerialize();
     $e = 0;
     foreach ($want as $i => $rows) foreach ($rows as $j => $r) foreach ($r as $k => $v) $e = max($e, abs($v - $got[$i][$j][$k]));
-    echo $d === Skein\backends()['ggml'][0] ? 'batches: ' . json_encode($g->stats()['batching']['enabled']) . "\n" : '';
+    echo $d === Skein\backends()['ggml'][0] ? 'batches: ' . json_encode($pd->stats($g)['batching']['enabled']) . "\n" : '';
     if ($e > 1e-3) echo "$d: max err $e\n";
 }
 echo "done\n";

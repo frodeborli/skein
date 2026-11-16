@@ -5,7 +5,7 @@ ggml-cuda and ggml-vulkan on one card: tensors move between the two devices, a p
 --FILE--
 <?php
 use Buffers\{Buffer, CpuDevice, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 $cuda = new Skein\ggml\Device('ggml-cuda:0');
 $vk = new Skein\ggml\Device('ggml-vulkan:0');
 $t = Buffer::fromString(pack('g*', 1, -2, 3.5, 4))->view(DType::Float32, [2, 2]);
@@ -19,16 +19,16 @@ $h = $x;
 for ($i = 0; $i < 6; $i++) $h = Skein\silu(Skein\matmul(Skein\rms_norm($h, null, 1e-6), $w));
 $g = new Graph(['y' => $h]);
 $in = ['x' => Buffer::fromString(pack('g*', ...array_map(fn($i) => cos($i), range(1, 256))))->view(DType::Float32, [4, 64])];
-$want = $back($g->withBackend('reference')->compute($in)[0]);
+$want = $back((new Project(backend: 'reference'))->compute($g, $in)[0]);
 $near = function (string $a, string $b): string { $a = json_decode($a); $b = json_decode($b); $d = 0; foreach ($a as $i => $v) $d = max($d, abs($v - $b[$i])); return $d < 2e-3 ? 'as the reference' : "differs by $d"; };   // (ggml-cuda's Float32 products: matmul precision 'high', TF32)
 
 $dst = Buffer::fromString(str_repeat("\0", 1024))->view(DType::Float32, [4, 64])->to($cuda);
-$g->withBackend('auto', ['devices' => ['ggml:ggml-vulkan:0' => '2G']])->computeInto(['y' => $dst], $in);
+(new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-vulkan:0' => '2G']]))->computeInto($g, ['y' => $dst], $in);
 echo "placed on ggml-vulkan, into cuda memory: ", $near($back($dst), $want), "\n";
 
-$both = $g->withBackend('auto', ['devices' => ['ggml:ggml-cuda:0' => '2G', 'ggml:ggml-vulkan:0' => '2G'], 'pins' => ['silu' => 'ggml:ggml-vulkan:0', 'matmul' => 'ggml:ggml-cuda:0']]);
-echo "placed over both: ", $near($back($both->compute($in)[0]), $want), "\n";
-$ts = array_values(array_unique(array_map(fn($s) => $s['target'], $both->placement($in)['stages'])));
+$both = new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cuda:0' => '2G', 'ggml:ggml-vulkan:0' => '2G'], 'pins' => ['silu' => 'ggml:ggml-vulkan:0', 'matmul' => 'ggml:ggml-cuda:0']]);
+echo "placed over both: ", $near($back($both->compute($g, $in)[0]), $want), "\n";
+$ts = array_values(array_unique(array_map(fn($s) => $s['target'], $both->placement($g, $in)['stages'])));
 sort($ts);
 echo "targets: ", implode(', ', $ts), "\n";
 ?>

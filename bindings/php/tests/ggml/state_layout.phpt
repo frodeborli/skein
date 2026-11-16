@@ -6,7 +6,7 @@ ggml: a delta-rule state kept on the device from step to step (held in ggml's or
 <?php
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 foreach (Skein\backends()['ggml'] as $name) {
     $d = new Skein\ggml\Device($name);
     foreach ([[16, 2, 4], [64, 2, 2]] as [$dk, $hk, $hv]) {
@@ -15,16 +15,16 @@ foreach (Skein\backends()['ggml'] as $name) {
             'g' => new Input('g', DType::Float32, [1, 1, $hv]), 'b' => new Input('b', DType::Float32, [1, 1, $hv]), 's' => new Input('s', DType::Float32, [1, $hv, $dk, $dk])];
         [$o, $sn] = Skein\gated_delta_rule($I['q'], $I['k'], $I['v'], Skein\neg(Skein\exp($I['g'])), Skein\sigmoid($I['b']), $I['s']);
         $g = new Graph(['o' => $o, 's' => $sn]);
-        $gg = $g->withBackend('ggml', ['device' => $name]);
+        $gp = new Project(backend: 'ggml', options: ['device' => $name]);
         $sref = nop_rand([1, $hv, $dk, $dk], 0.3);
         $sdev = $sref->to($d);
         $out = Buffer::fromString(str_repeat("\0", 4 * $hv * $dk))->view(DType::Float32, [1, 1, $hv, $dk])->to($d);
         $worst = 0.0;
         for ($step = 0; $step < 4; $step++) {
             $in = ['q' => nop_rand([1, 1, $hk, $dk]), 'k' => nop_rand([1, 1, $hk, $dk]), 'v' => nop_rand([1, 1, $hv, $dk]), 'g' => nop_rand([1, 1, $hv], 0.5), 'b' => nop_rand([1, 1, $hv], 0.5)];
-            $w = $g->withBackend('reference')->compute($in + ['s' => $sref]);
+            $w = (new Project(backend: 'reference'))->compute($g, $in + ['s' => $sref]);
             $sref = $w[1];
-            $gg->computeInto(['o' => $out, 's' => $sdev], $in + ['s' => $sdev]);   /* the state stays on the device, in place */
+            $gp->computeInto($g, ['o' => $out, 's' => $sdev], $in + ['s' => $sdev]);   /* the state stays on the device, in place */
             $a = nop_flat($w[0]); $b = nop_flat($out);
             foreach ($a as $j => $x) $worst = max($worst, abs($x - $b[$j]));
         }

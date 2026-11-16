@@ -5,18 +5,18 @@ ggml: round 56's misuse findings (tools/fuzz/misuse.php) on every ggml device ag
 --FILE--
 <?php
 use Buffers\{Buffer, DType, CpuDevice};
-use Skein\{Graph, Input};
+use Skein\{Graph, Input, Project};
 function F(array $v, array $shape) { return Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, $shape); }
 function L(array $v, array $shape) { return Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, $shape); }
 function flat($t) { $f = []; $a = $t->to(CpuDevice::get())->toArray(); array_walk_recursive($a, function ($x) use (&$f) { $f[] = is_float($x) && is_nan($x) ? 'nan' : (is_float($x) && is_infinite($x) ? ($x > 0 ? 'inf' : '-inf') : (is_float($x) ? round($x, 4) + 0.0 : $x)); }); return $f; }
-function on(Graph $g, string $t) { return $t === 'reference' ? $g->withBackend('reference') : $g->withBackend('ggml', ['device' => $t]); }
+function on(string $t): Project { return $t === 'reference' ? new Project(backend: 'reference') : new Project(backend: 'ggml', options: ['device' => $t]); }
 $bad = [];
 /* each case: on every ggml device as on the reference (the same values, or both an exception; $msg: the device's exception must match it) */
 function check(string $what, array $outs, array $in, ?string $msg = null): void
 {
     global $bad;
     $g = new Graph($outs);
-    $res = fn($t) => (function () use ($g, $t, $in) { try { return array_map('flat', on($g, $t)->compute($in)); } catch (Throwable $e) { return $e; } })();
+    $res = fn($t) => (function () use ($g, $t, $in) { try { return array_map('flat', on($t)->compute($g, $in)); } catch (Throwable $e) { return $e; } })();
     $ref = $res('reference');
     foreach (Skein\backends()['ggml'] as $t) {
         $got = $res($t);
@@ -79,20 +79,21 @@ check('a broadcast to 2^41 times the input', [Skein\exp(Skein\broadcast_to($X, [
 /* a run handed back to the reference (a strided input ggml does not read) after a host input was bound where it is: the next run wrote its input
  * into the first run's memory, freed by then (round 56: heap corruption, found under AddressSanitizer) */
 foreach (Skein\backends()['ggml'] as $t) {
-    $g2 = on(new Graph([Skein\add($S0 = new Input('s', DType::Float32, []), $M = new Input('m', DType::Float32, [2, 3]))]), $t);
+    $g2 = new Graph([Skein\add($S0 = new Input('s', DType::Float32, []), $M = new Input('m', DType::Float32, [2, 3]))]);
+    $p2 = on($t);
     for ($r = 0; $r < 3; $r++) {
         $sv = F([$r], []); $mv = $r === 0 ? Buffer::fromString(pack('g*', ...range(1, 12)))->view(DType::Float32, [2, 3], [6, 2]) : F(range(1, 6), [2, 3]);
-        $got = flat($g2->compute(['s' => $sv, 'm' => $mv])[0]);
+        $got = flat($p2->compute($g2, ['s' => $sv, 'm' => $mv])[0]);
         $want = $r === 0 ? [1, 3, 5, 7, 9, 11] : array_map(fn($v) => $v + $r, range(1, 6));
         if ($got != $want) $bad[] = "a run after one handed back on $t (run $r): " . json_encode($got);
         unset($sv, $mv);
     }
 }
 /* an unknown device; Int64 values beyond Int32 (held as Int32) */
-try { (new Graph([Skein\exp($X)]))->withBackend('ggml', ['device' => 'ggml-nope:7'])->compute(['x' => $x23]); $bad[] = 'an unknown device: no exception'; }
+try { (new Project(backend: 'ggml', options: ['device' => 'ggml-nope:7']))->compute((new Graph([Skein\exp($X)])), ['x' => $x23]); $bad[] = 'an unknown device: no exception'; }
 catch (Throwable $e) { if (!str_contains($e->getMessage(), "no device 'ggml-nope:7'")) $bad[] = 'an unknown device: ' . $e->getMessage(); }
 foreach (Skein\backends()['ggml'] as $t) {
-    try { $r = flat(on(new Graph([Skein\add($i2, 1)]), $t)->compute(['i' => L([(1 << 40) + 1, 5], [2])])[0]); if ($r !== [(1 << 40) + 2, 6]) $bad[] = "Int64 beyond Int32 on $t: " . json_encode($r); }
+    try { $r = flat(on($t)->compute(new Graph([Skein\add($i2, 1)]), ['i' => L([(1 << 40) + 1, 5], [2])])[0]); if ($r !== [(1 << 40) + 2, 6]) $bad[] = "Int64 beyond Int32 on $t: " . json_encode($r); }
     catch (Throwable $e) { if (!str_contains($e->getMessage(), 'Int32')) $bad[] = "Int64 beyond Int32 on $t: " . $e->getMessage(); }
 }
 echo $bad ? implode("\n", $bad) . "\n" : "every case as the reference's on every ggml device\n";

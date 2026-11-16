@@ -42,7 +42,8 @@ if ($dtype === DType::Float16) $opt->lossScaler = new LossScaler();
 
 // 7. One graph does the whole step: the forward pass, the gradients of the loss by every weight (automatic differentiation), and the
 //    optimizer's update. The weights, the optimizer state and the hyperparameters are its inputs, so the one compiled plan serves every step.
-$step = $opt->graph($loss, $model->parameterInputs())->withBackend($backend, $options);
+$opt->project = new Skein\Project(backend: $backend, options: $options);   // where the steps run
+$step = $opt->graph($loss, $model->parameterInputs());
 $state = $opt->state($weights);   // the running averages, zeros at first
 
 // 8. The learning rate per step: up from 0 over 3 steps, then down along half a cosine.
