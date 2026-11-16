@@ -96,6 +96,33 @@ t('Trainer (reference backend): the loss falls; save() and resume() continue wit
     close([$b], [$a], 1e-6, 'and the one after (the optimizer state too)');
 });
 
+t('Trainer: a step returns the loss before its update and changes the weights, so a second step on the same batch has another loss; a step the loss scaler skips (its gradients overflowed) changes nothing, and does not count as a step of the optimizer: the first update after skipped steps is the update of a run without them (AdamW\'s bias correction)', function () {
+    $dir = __DIR__ . '/data/llama-tiny';
+    $batch = next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 7, 64]);
+    $snap = fn(Trainer $t) => array_map(fn($v) => $v->toArray(), $t->values());
+    $t = new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2), precision: DType::Float32, backend: 'reference', project: P());
+    $w0 = $snap($t);
+    $l1 = $t->step($batch);
+    $w1 = $snap($t);
+    $l2 = $t->step($batch);
+    check($w1 !== $w0 && $l2 < $l1, "Float32: the weights change, the loss falls: $l1, $l2");
+    $f16 = fn(float $scale) => new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2), precision: DType::Float16, lossScaling: new LossScaler($scale), backend: 'reference', project: P());
+    $a = $f16(2.0 ** 30);   /* (far too large: the first steps overflow) */
+    $w = $snap($a);
+    $losses = [];
+    while ($a->lossScaler->skipped === count($losses) && count($losses) < 20) {
+        $losses[] = $a->step($batch);
+        if ($a->lossScaler->skipped === count($losses)) check($snap($a) === $w, 'a skipped step leaves the weights');
+    }
+    $skipped = $a->lossScaler->skipped;
+    check($skipped >= 1 && $skipped < 20 && $snap($a) !== $w, "$skipped steps skipped, then an update");
+    check(count(array_unique($losses)) === 1, 'the skipped steps\' losses are the first\'s: ' . json_encode($losses));
+    $b = $f16($a->lossScaler->scale);   /* (the scale of $a's first update: the same gradients) */
+    $b->step($batch);
+    check($b->lossScaler->skipped === 0 && $snap($a) === $snap($b), "the first update after $skipped skipped steps is a first update");
+    check($a->step($batch) < $losses[0], 'and the loss falls');
+});
+
 t('Trainer: overrides by named argument (precision, lossScaling); a [B, T] batch; Float16 brings a loss scaler that survives resume()', function () {
     $dir = __DIR__ . '/data/llama-tiny';
     $t = new Trainer(load($dir), loss: trainer_loss(), precision: DType::Float16, backend: 'reference', project: P());
