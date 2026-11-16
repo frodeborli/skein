@@ -267,7 +267,9 @@ device, with its own coalescing queue and its own limits. A graph on one device 
 change in later versions as faster methods appear. Today it implies: Float32 matmul precision `'medium'` / `'high'` / `'highest'`; fused kernels
 with a tolerance contract (cuDNN's and ggml's fused attention) under speed and balance, none under accuracy; deterministic only under accuracy;
 a GGUF model's numerics `'auto'` resolve to `'mixed'` on ggml-cuda/cpu under speed and to `'exact'` otherwise (the resolved numerics are in
-`stats()` and `placement()`, `"metadata"`). Each of these can be set on its own, over what prefer implies.
+`stats()` and `placement()`, `"metadata"`); the Trainer's dtype is half precision under speed unless the device's Float32 products are 2.5 times
+as fast (BFloat16 unless it runs under half of Float16's speed, else Float16 with a loss scaler; measured once per device, driver and Skein build), Float32 under
+balance (TF32-class products) and accuracy. Each of these can be set on its own, over what prefer implies.
 ```php
 $p = new Skein\Project(prefer: 'accuracy');              // 'highest' products, no fused kernels, deterministic
 $p->compute($g, $in);                                     // one plan per resolved setting, each reused
@@ -476,7 +478,7 @@ $train = Trainer::resume('ckpt/', loss: fn($out, $batch) => ...);
 The Trainer chooses, and each choice is a named argument of its constructor:
 
 - the devices (`devices:`, or one `backend:`): every device of the ggml plugin, split by the planner;
-- the number format a CausalLM computes in (`precision:`): measured on the fastest device with `training_precision()`;
+- the number format a CausalLM computes in (`precision:`): under `prefer: 'speed'` half precision unless the fastest device's Float32 products are 2.5 times as fast (`training_precision()`: BFloat16 unless it runs under half of Float16's speed, else Float16 with a loss scaler; a close measurement is measured longer and stays half precision), under `'balance'` and `'accuracy'` Float32. It is measured once per machine (the speeds are cached by the device, its driver and the Skein build, so every later run chooses the same); `placement()['explain']` says which format and whether it was measured or cached; `resume()` keeps the checkpoint's;
 - Float32 master weights when that format is narrower, and a loss scaler for Float16 (`lossScaling:`);
 - activation checkpointing (`checkpointLayers:`): each layer keeps only its input for the backward pass and computes its other values again there. Automatic: on when the step does not fit the devices without it, or fits fewer devices with it (a card alone instead of a card and the CPU); `placement()['explain']` says which, why and what it costs (the layers computed again, the extra compute per step, the memory saved by the plan's estimate). Llama-like models and Qwen3.5 have it (`CausalLM::checkpointable()`; `new Skein\Checkpoint($f, $values)` checkpoints any part of a graph). It saves the layers' activations, not the weights, their gradients or the optimizer's state: SmolLM2-135M at 4096 tokens on ggml-cuda takes 7.5 GB with it, 10.3 GB without; at 1024 tokens the optimizer's update is the largest part and the two are the same (5.0 GB). On pjrt, XLA runs the layers as a loop;
 - the optimizer's state, the step count, and one training graph per batch shape;

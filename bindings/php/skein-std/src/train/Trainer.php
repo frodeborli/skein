@@ -49,6 +49,8 @@ final class Trainer
     public int $steps = 0;
     /** the dtype a CausalLM computes in (an Expression: Float32 unless given; its Parameters decide) */
     public readonly DType $precision;
+    /** how $precision was chosen, a line of placement()'s 'explain': given, measured on a device (and its products' speeds) or taken from the cache of an earlier measurement, recorded in a checkpoint */
+    private string $precisionWhy;
     public readonly ?LossScaler $lossScaler;
     /** the loss of the last step */
     public ?float $lastLoss = null;
@@ -88,7 +90,9 @@ final class Trainer
         $this->project = $project ?? \Skein\Project::default();
         $this->optimizer->project = $this->project;
         [$this->backend, $this->options, $measure] = self::target($devices, $backend, $options);
-        $this->precision = $precision ?? ($measure && $model instanceof CausalLM ? self::measuredPrecision($measure) : DType::Float32);
+        if ($precision !== null) [$this->precision, $this->precisionWhy] = [$precision, "Training precision: {$precision->name} (given)."];
+        elseif ($measure && $model instanceof CausalLM) [$this->precision, $this->precisionWhy] = self::measuredPrecision($measure, $settings['prefer'] ?? $this->project->settings()['prefer']['value'] ?? 'speed');
+        else [$this->precision, $this->precisionWhy] = [DType::Float32, 'Training precision: Float32' . ($model instanceof CausalLM ? ' (the reference backend).' : ' (an Expression: its Parameters decide).')];
         $this->lossScaler = $lossScaling instanceof LossScaler ? $lossScaling : ($lossScaling === false || ($lossScaling === null && $this->precision !== DType::Float16) ? null : new LossScaler());
         $this->optimizer->lossScaler = $this->lossScaler;
         $this->model = $model instanceof CausalLM ? $model->trainable($this->precision) : $model;
@@ -268,6 +272,7 @@ final class Trainer
     {
         $g = end($this->graphs) ?: throw new \LogicException('No step has run yet: the plan is made at the first step');
         $p = $this->project->placement($g, $this->lastInputs);
+        $p['explain'][] = $this->precisionWhy;
         if (isset($this->checkpointWhy[key($this->graphs)])) $p['explain'][] = $this->checkpointWhy[key($this->graphs)];
         return $p;
     }
@@ -336,6 +341,7 @@ final class Trainer
         }
         foreach ($c->state as $k => $v) if (isset($t->state[$k])) $t->state[$k] = $v;
         $t->steps = $c->step;
+        $t->precisionWhy = "Training precision: {$t->precision->name} (recorded in the checkpoint).";
         return $t;
     }
 
@@ -352,15 +358,22 @@ final class Trainer
         return ['auto', $options + ['devices' => $devices], $measure];
     }
 
-    /** the training dtype of the fastest of the targets (the one whose Float32 products are fastest does the heavy work) */
-    private static function measuredPrecision(array $targets): DType
+    /**
+     * the training dtype of the fastest of the targets (the one whose Float32 products are fastest does the heavy work) under prefer $prefer
+     * (training_precision()), and why in words
+     */
+    private static function measuredPrecision(array $targets, string $prefer): array
     {
-        $best = null;
+        if ($prefer !== 'speed') return [DType::Float32, "Training precision: Float32 (prefer '$prefer': Float32 whatever the devices measure)."];
+        $best = $where = null;
         foreach ($targets as [$b, $o]) {
-            $p = training_precision($b, $o);
-            if ($best === null || ($p['speeds']['Float32'] ?? 0) > ($best['speeds']['Float32'] ?? 0)) $best = $p;
+            $p = training_precision($b, $o, prefer: $prefer);
+            if ($best === null || ($p['speeds']['Float32'] ?? 0) > ($best['speeds']['Float32'] ?? 0)) [$best, $where] = [$p, $b . ':' . ($o['device'] ?? '')];
         }
-        return $best['dtype'];
+        $s = $best['speeds'];
+        $x = fn(string $k) => isset($s[$k], $s['Float32']) && $s['Float32'] > 0 ? sprintf('%.2fx', $s[$k] / $s['Float32']) : 'none';
+        return [$best['dtype'], sprintf("Training precision: %s (prefer 'speed': %s on %s, Float16 products %s as fast as Float32's, BFloat16 %s; half precision unless Float32 is 2.5x as fast, BFloat16 unless under 0.5x Float16).",
+            $best['dtype']->name, $best['source'] === 'cached' ? 'cached from an earlier measurement' : $best['source'], $where, $x('Float16'), $x('BFloat16'))];
     }
 }
 

@@ -182,15 +182,84 @@ t('train: mixed precision: Float32 master weights (Parameters::$master) with the
     check(end($f16) < 0.3 * $f16[0] && $opt->lossScaler->skipped < 10, 'Float16 ' . json_encode(array_map(fn($x) => round($x, 3), $f16)) . ', skipped ' . $opt->lossScaler->skipped);
 });
 
-t('train: training_precision() picks by the measured speed and support of a target\'s products, never by its name: BFloat16 when fast, else Float16 with a loss scaler, else Float32 (an older GPU with slow Float16 and no BFloat16, simulated)', function () {
-    $pick = fn(array $s) => Skein\train\training_precision('reference', [], $s);
-    check($pick(['Float32' => 6000.0, 'Float16' => 95.0, 'BFloat16' => null])['dtype'] === DType::Float32, 'slow Float16, no BFloat16: Float32');
+t('train: training_precision() under prefer \'speed\' picks by the measured speed and support of a target\'s products, never by its name: half precision unless Float32 is 2.5 times as fast (a Pascal card\'s Float16, simulated); a close measurement is half precision; BFloat16 unless it runs under half of Float16\'s speed, else Float16 with a loss scaler; \'balance\' and \'accuracy\' train in Float32 without measuring', function () {
+    $pick = fn(array $s, string $prefer = 'speed') => Skein\train\training_precision('reference', [], $s, prefer: $prefer);
+    check($pick(['Float32' => 6000.0, 'Float16' => 95.0, 'BFloat16' => null])['dtype'] === DType::Float32, 'slow Float16 (1/64 rate), no BFloat16: Float32');
+    check($pick(['Float32' => 10000.0, 'Float16' => 3900.0, 'BFloat16' => 3800.0])['dtype'] === DType::Float32, 'Float32 2.56x as fast: Float32');
+    $p = $pick(['Float32' => 10000.0, 'Float16' => 4500.0, 'BFloat16' => null]);
+    check($p['dtype'] === DType::Float16 && $p['loss_scaler'] instanceof Skein\train\LossScaler, 'Float32 2.2x as fast (close): half precision, Float16 with loss scaling');
+    check($pick(['Float32' => 25000.0, 'Float16' => 21600.0, 'BFloat16' => 18200.0])['dtype'] === DType::BFloat16, 'a 3090 with TF32 products (Float32 a little faster, BFloat16 0.84x Float16): BFloat16');
     $p = $pick(['Float32' => 14000.0, 'Float16' => 60000.0, 'BFloat16' => null]);
     check($p['dtype'] === DType::Float16 && $p['loss_scaler'] instanceof Skein\train\LossScaler, 'fast Float16, no BFloat16: Float16 with loss scaling');
+    $p = $pick(['Float32' => 33000.0, 'Float16' => 28400.0, 'BFloat16' => 1760.0]);
+    check($p['dtype'] === DType::Float16 && $p['loss_scaler'] instanceof Skein\train\LossScaler, 'slow BFloat16 (a Vulkan device): Float16 with loss scaling');
     $p = $pick(['Float32' => 30000.0, 'Float16' => 120000.0, 'BFloat16' => 118000.0]);
     check($p['dtype'] === DType::BFloat16 && $p['loss_scaler'] === null, 'fast BFloat16: BFloat16, no loss scaling');
+    check(Skein\train\precision_choice(['Float32' => 10000.0, 'Float16' => 4500.0, 'BFloat16' => null])['close'] && !Skein\train\precision_choice(['Float32' => 14000.0, 'Float16' => 60000.0, 'BFloat16' => null])['close'], 'close and clear measurements told apart (a close one is measured longer)');
+    foreach (['balance', 'accuracy'] as $pr) {
+        $p = $pick(['Float32' => 1000.0, 'Float16' => 100000.0, 'BFloat16' => 100000.0], $pr);
+        check($p['dtype'] === DType::Float32 && $p['speeds'] === null && $p['source'] === "prefer '$pr'", "$pr: Float32 whatever the speeds");
+    }
     $m = Skein\train\product_speeds('reference');
     check($m['Float32'] > 0 && array_keys($m) === ['Float32', 'Float16', 'BFloat16'], 'measured on the reference backend: ' . json_encode($m));
+});
+
+t('train: training_precision() measured twice on a GPU, once with every CPU core busy, chooses the same', function () {
+    $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
+    if (!$gpu) { echo "     (skipped: no ggml GPU)\n"; return; }
+    $quiet = Skein\train\training_precision('ggml', ['device' => $gpu[0]], cache: '');
+    $busy = [];
+    $n = (int)trim((string)shell_exec('nproc')) ?: 8;
+    for ($i = 0; $i < $n; $i++) $busy[] = proc_open([PHP_BINARY, '-n', '-r', '$t = microtime(true); while (microtime(true) - $t < 60) {}'], [], $pipes);
+    try {
+        $loaded = Skein\train\training_precision('ggml', ['device' => $gpu[0]], cache: '');
+    } finally {
+        foreach ($busy as $p) { proc_terminate($p); proc_close($p); }
+    }
+    $r = fn($x) => json_encode(array_map(fn($v) => $v === null ? null : round($v / $x['speeds']['Float32'], 2), $x['speeds']));
+    check($quiet['dtype'] === $loaded['dtype'], "$gpu[0]: quiet {$quiet['dtype']->name} ({$quiet['source']}) {$r($quiet)}, $n cores busy {$loaded['dtype']->name} ({$loaded['source']}) {$r($loaded)}");
+});
+
+t('train: training_precision() is the same on every run on a machine: the first measures and keeps the speeds in the cache by the device\'s identity (target, physical id, memory, driver, plugin, Skein\'s version), later runs reuse them; an entry of another device or driver is not used', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu device)\n"; return; }
+    $f = sys_get_temp_dir() . '/skein-precision-' . getmypid() . '.json';
+    @unlink($f);
+    try {
+        $a = Skein\train\training_precision('ggml', ['device' => 'ggml-cpu:0'], cache: $f);
+        $b = Skein\train\training_precision('ggml', ['device' => 'ggml-cpu:0'], cache: $f);
+        check($a['source'] === 'measured' && $b['source'] === 'cached', "first $a[source], then $b[source]");
+        check($a['dtype'] === $b['dtype'] && $a['speeds'] === $b['speeds'] && $a['device'] === $b['device'], 'the same choice: ' . $a['dtype']->name . ' ' . json_encode($a['speeds']));
+        [$id, $info] = Skein\models\Tune::device('ggml:ggml-cpu:0');
+        check($a['device'] === "$id|skein-" . phpversion('skein'), 'keyed by the device and Skein\'s version');
+        /* entries of the same target on another physical device, another driver and another Skein version: none is used */
+        $bf = ['Float32' => 1.0, 'Float16' => 1.0, 'BFloat16' => 100.0];
+        $other = [];
+        foreach ([['physical_id' => 'other-card'], ['driver' => 'nvidia-1'], []] as $k => $change) {
+            $d = array_replace($info, $change);
+            $oid = substr(md5(json_encode($d)), 0, 16) . '|skein-' . ($change ? phpversion('skein') : '0.0.0-other');
+            $other[$oid] = ['target' => 'ggml:ggml-cpu:0', 'speeds' => $bf];
+        }
+        file_put_contents($f, json_encode(['format' => 1, 'devices' => [], 'measurements' => [], 'models' => [], 'precision' => $other]));
+        $c = Skein\train\training_precision('ggml', ['device' => 'ggml-cpu:0'], cache: $f);
+        check($c['source'] === 'measured' && $c['dtype'] === $a['dtype'], "another device's, driver's or version's entry: $c[source], " . $c['dtype']->name);
+        /* the device's own entry is used as it is (here one that says BFloat16) */
+        $data = json_decode(file_get_contents($f), true);
+        $data['precision'][$a['device']]['speeds'] = $bf;
+        file_put_contents($f, json_encode($data));
+        $d = Skein\train\training_precision('ggml', ['device' => 'ggml-cpu:0'], cache: $f);
+        check($d['source'] === 'cached' && $d['dtype'] === DType::BFloat16, "its own entry: $d[source], " . $d['dtype']->name);
+        $e = Skein\train\training_precision('ggml', ['device' => 'ggml-cpu:0'], cache: '');
+        check($e['source'] === 'measured' && $e['dtype'] === $a['dtype'], 'no cache: measured');
+        /* a Trainer says which in placement()'s explanation */
+        putenv("SKEIN_TUNE=$f");
+        $t = new Skein\train\Trainer(load(__DIR__ . '/data/llama-tiny'), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), devices: ['ggml:ggml-cpu:0' => '4G'], project: P(), settings: ['prefer' => 'speed']);   // (the tests' project prefers accuracy)   // (a map: a placement, which placement() explains)
+        $t->step(Skein\text\next_token_batch([5, 17, 3, 42, 8]));
+        $why = array_values(array_filter($t->placement()['explain'], fn($l) => str_starts_with($l, 'Training precision')));
+        check($t->precision === DType::BFloat16 && count($why) === 1 && str_contains($why[0], 'cached'), json_encode($why));
+    } finally {
+        putenv('SKEIN_TUNE');
+        @unlink($f); @unlink("$f.lock");
+    }
 });
 
 t('train: SGD (momentum, dampening, Nesterov) and Lion run on the ggml devices as on the reference backend (their scalar arithmetic was Float64, which ggml holds only where it is cast: they were refused)', function () {

@@ -97,6 +97,7 @@ backend and device, which may change in later versions as faster methods appear.
 | `fused_kernels` (kernels with a tolerance contract: cuDNN's and ggml's fused attention) | on | on | off: the decompositions |
 | `deterministic` | off | off | on |
 | `numerics 'auto'` of a quantised model | `'mixed'` on a device with integer products of Q8_1 activations (ggml-cuda, ggml-cpu), else `'exact'` | `'exact'` | `'exact'` |
+| the training dtype (skein-std's `Trainer`, `training_precision()`) | half precision unless the device's Float32 products are 2.5x as fast (a close first measurement is measured longer; still close: half); BFloat16 unless it runs under half of Float16's speed, else Float16 with a loss scaler; measured once per device, driver and Skein build (cached) | Float32 (TF32-class products) | Float32 |
 
 Not implied by prefer: `batching` (`'dynamic'`), `max_batch` (8), `max_batch_tokens` (0: no cap), `numerics` (as written), `require_kernels`
 (off). Each implied value can be set on its own.
