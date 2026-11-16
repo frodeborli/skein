@@ -6,14 +6,15 @@ pjrt: with set_waiter(), compute() and computeInto() inside a Fiber run on the p
 <?php
 use Buffers\{Buffer, CpuDevice, DType};
 use Skein\{Graph, Input};
-use function Skein\{matmul, tanh, set_waiter};
+use function Skein\set_waiter;
+use Skein\{MatMul, Tanh};
 
 $n = 1024;
 mt_srand(3);
 $a = Buffer::fromString(pack('g*', ...array_map(fn() => mt_rand(-100, 100) / 1000, range(1, $n * $n))))->view(DType::Float32, [$n, $n]);
 $x = new Input('x', DType::Float32, [$n, $n]);
 $y = $x;
-for ($i = 0; $i < 8; $i++) $y = tanh(matmul($y, $x));
+for ($i = 0; $i < 8; $i++) $y = new Tanh(new MatMul($y, $x));
 $g = new Graph(['y' => $y]);
 $pp = new Skein\Project(backend: 'pjrt', options: ['precision' => 'highest']);
 $sync = $pp->compute($g, ['x' => $a])[0]->to(CpuDevice::get())->buffer->toString();   /* (also the compile: a later run is timed) */

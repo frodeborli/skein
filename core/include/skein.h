@@ -361,6 +361,15 @@ typedef struct sk_binding { const char *name; sk_value value; } sk_binding;
 SK_API sk_status sk_expr_with_inputs(const sk_expr *e, const sk_binding *bindings, size_t n, sk_expr **out);
 /* Dimension `axis` of e as a 0-d Int64 expression (pseudo-op "dim"): a new expression. */
 SK_API sk_status sk_expr_dim(const sk_expr *e, int32_t axis, sk_expr **out);
+/* A scalar as a node of its own (pseudo-op "constant", weak like a scalar operand of sk_apply): v of kind SK_VALUE_INT, _FLOAT or _BOOL. */
+SK_API sk_status sk_expr_scalar(sk_context *ctx, const sk_value *v, sk_expr **out);
+/* The same operation and attributes over other operands (n of them, as many as e has): a new expression, inferred again. A "result" expression
+ * stands for its node: the node is rebuilt and the result of the same index returned. A leaf (no operands) is returned itself. */
+SK_API sk_status sk_expr_with_operands(const sk_expr *e, sk_expr *const *operands, size_t n, sk_expr **out);
+/* The results of the node e stands for (a "result" expression stands for its node; any other expression is its one result): their number, and
+ * result k (e itself when it is that result, else a new "result" expression of the node). */
+SK_API sk_status sk_expr_results(const sk_expr *e, size_t *n);
+SK_API sk_status sk_expr_result(const sk_expr *e, size_t k, sk_expr **out);
 /* A label: a name of the value for debugging (Skein\tap(): taps, sk_graph_eager's callback, the NaN finder's module names). It is metadata: not part of
  * the structure (plans do not differ by it), kept where a substitution rebuilds the node. NULL clears it. */
 SK_API sk_status sk_expr_set_label(sk_expr *e, const char *label);

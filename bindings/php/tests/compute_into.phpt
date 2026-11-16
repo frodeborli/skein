@@ -7,10 +7,10 @@ computeInto: results written into existing tensors, strided and aliasing destina
 require __DIR__ . '/helpers.inc';
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
-use function Skein\{add, mul, sum, slice, concat, permute_dims, reshape};
+use Skein\{Add, Mul, Slice, Sum, UpdateSlice};
 
 $x = new Input('x', DType::Float32, [4]);
-$g = new Graph(['y' => mul($x, 2), 's' => sum($x), 'x2' => $x]);
+$g = new Graph(['y' => new Mul($x, 2), 's' => new Sum($x), 'x2' => $x]);
 $in = T(DType::Float32, [4], [1, 2, 3, 4]);
 // plain
 $y = T(DType::Float32, [4]);
@@ -30,19 +30,19 @@ echo S($buf->view(DType::Float32, [8])), "\n";
 $g->computeInto(['y' => $in], ['x' => $in]);
 echo S($in), "\n";
 // shifted in place: out[i] = x[i + 1] written over x itself (overlapping memory)
-$sh = new Graph(['z' => slice($x, [[1, null]])]);
+$sh = new Graph(['z' => new Slice($x, [[1, null]])]);
 $v = T(DType::Float32, [4], [10, 20, 30, 40]);
 $shifted = $v->buffer->view(DType::Float32, [3]);
 $sh->computeInto(['z' => $shifted], ['x' => $v]);
 echo S($v), "\n";
 // a KV-cache style update: write new values at a position, the rest stays
 $cache = new Input('c', DType::Float32, [6]);
-$upd = Skein\update_slice($cache, T(DType::Float32, [2], [7, 8]), [2]);
+$upd = new UpdateSlice($cache, T(DType::Float32, [2], [7, 8]), [2]);
 $cv = T(DType::Float32, [6], [1, 2, 3, 4, 5, 6]);
 (new Graph(['c2' => $upd]))->computeInto(['c2' => $cv], ['c' => $cv]);
 echo S($cv), "\n";
 // Expression::computeInto
-$e = add($x, 1);
+$e = new Add($x, 1);
 $o = T(DType::Float32, [4]);
 $e->computeInto($o, ['x' => T(DType::Float32, [4], [0, 0, 0, 1])]);
 echo S($o), "\n";

@@ -1,10 +1,7 @@
 <?php
 use Buffers\{DType, Buffer};
 use Skein\{Input, Graph};
-use function Skein\{reshape, permute_dims, broadcast_to, slice, pad, flip, update_slice, neg, exp, log, sqrt, sin, reciprocal, add, sub, mul, div, pow,
-    maximum, less, equal, floor_divide, remainder, bitwise_and, bitwise_or, bitwise_xor, bitwise_left_shift, bitwise_right_shift, where, cast, sum, max, prod,
-    matmul, take, full, arange, contiguous};
-
+use Skein\{Arange, BroadcastTo, Cast, Concat, Contiguous, Flip, Full, Max, Pad, PermuteDims, Prod, Reshape, ScatterAdd, Slice, Sum, Take, UpdateSlice, Where};
 /* Helper of numpy_fuzz.py: builds every case's inputs and expression tree from the JSON spec, computes it with the reference backend
  * and prints {dtype, shape, hex} or {error} per case. */
 $cases = json_decode(file_get_contents($argv[1]), true);
@@ -49,28 +46,29 @@ function build(array $n, array $inputs, array &$bind, bool $use_inputs) {
         }
     }
     switch ($op) {
-    case 'reshape': return reshape($a[0], dyns($at['shape'], $inputs, $bind, $use_inputs));
-    case 'index': $ix = $a[0] instanceof Buffers\Tensor ? Skein\contiguous($a[0]) : $a[0]; return $ix[$at['i']];
-    case 'scatter_add': return Skein\scatter_add($a[0], $a[1], $a[2], $at['axis']);
-    case 'permute_dims': return permute_dims($a[0], $at['axes']);
-    case 'broadcast_to': return broadcast_to($a[0], dyns($at['shape'], $inputs, $bind, $use_inputs));
-    case 'slice': return slice($a[0], array_map(fn($r) => array_map(fn($x) => is_array($x) ? $a[$x['arg']] : $x, $r), $at['ranges']));
-    case 'pad': return pad($a[0], $at['widths'], dec($at['value']));
-    case 'flip': return flip($a[0], $at['axes']);
-    case 'update_slice': return update_slice($a[0], $a[1], $at['start']);
-    case 'where': return where($a[0], $a[1], $a[2]);
-    case 'cast': return cast($a[0], dt($at['dtype']));
-    case 'sum': return sum($a[0], $at['axis'], $at['keepdims']);
-    case 'max': return max($a[0], $at['axis'], $at['keepdims']);
-    case 'prod': return prod($a[0], $at['axis'], $at['keepdims']);
-    case 'take': return take($a[0], $a[1], $at['axis']);
-    case 'topk_values': return Skein\topk($a[0], $at['k'], $at['axis'], $at['largest'])[0];
-    case 'topk_indices': return Skein\topk($a[0], $at['k'], $at['axis'], $at['largest'])[1];
-    case 'concat': return Skein\concat($a, $at['axis']);
-    case 'full': return full(dyns($at['shape'], $inputs, $bind, $use_inputs), dec($at['value']), isset($at['dtype']) ? dt($at['dtype']) : null);
-    case 'arange': return arange(dyn($at['start'], $inputs, $bind, $use_inputs), isset($at['stop']) ? dyn($at['stop'], $inputs, $bind, $use_inputs) : null, dyn($at['step'], $inputs, $bind, $use_inputs), isset($at['dtype']) ? dt($at['dtype']) : null);
+    case 'reshape': return new Reshape($a[0], dyns($at['shape'], $inputs, $bind, $use_inputs));
+    case 'index': $ix = $a[0] instanceof Buffers\Tensor ? new Contiguous($a[0]) : $a[0]; return $ix[$at['i']];
+    case 'scatter_add': return new ScatterAdd($a[0], $a[1], $a[2], $at['axis']);
+    case 'permute_dims': return new PermuteDims($a[0], $at['axes']);
+    case 'broadcast_to': return new BroadcastTo($a[0], dyns($at['shape'], $inputs, $bind, $use_inputs));
+    case 'slice': return new Slice($a[0], array_map(fn($r) => array_map(fn($x) => is_array($x) ? $a[$x['arg']] : $x, $r), $at['ranges']));
+    case 'pad': return new Pad($a[0], $at['widths'], dec($at['value']));
+    case 'flip': return new Flip($a[0], $at['axes']);
+    case 'update_slice': return new UpdateSlice($a[0], $a[1], $at['start']);
+    case 'where': return new Where($a[0], $a[1], $a[2]);
+    case 'cast': return new Cast($a[0], dt($at['dtype']));
+    case 'sum': return new Sum($a[0], $at['axis'], $at['keepdims']);
+    case 'max': return new Max($a[0], $at['axis'], $at['keepdims']);
+    case 'prod': return new Prod($a[0], $at['axis'], $at['keepdims']);
+    case 'take': return new Take($a[0], $a[1], $at['axis']);
+    case 'topk_values': return new Skein\TopkValues($a[0], $at['k'], $at['axis'], $at['largest']);
+    case 'topk_indices': return new Skein\TopkIndices($a[0], $at['k'], $at['axis'], $at['largest']);
+    case 'concat': return new Concat($a, $at['axis']);
+    case 'full': return new Full(dyns($at['shape'], $inputs, $bind, $use_inputs), dec($at['value']), isset($at['dtype']) ? dt($at['dtype']) : null);
+    case 'arange': return new Arange(dyn($at['start'], $inputs, $bind, $use_inputs), isset($at['stop']) ? dyn($at['stop'], $inputs, $bind, $use_inputs) : null, dyn($at['step'], $inputs, $bind, $use_inputs), isset($at['dtype']) ? dt($at['dtype']) : null);
     }
-    return ('Skein\\' . $op)(...$a);
+    $class = 'Skein\\' . str_replace('_', '', ucwords($op, '_'));   /* (the other operations by name: floor_divide is Skein\FloorDivide) */
+    return new $class(...$a);
 }
 
 function mk_inputs(array $c): array {
@@ -81,7 +79,7 @@ function mk_inputs(array $c): array {
     }
     return $inputs;
 }
-function bytes_of(Buffers\Tensor $t): string { return bin2hex(Skein\contiguous($t)->compute()->buffer->toString()); }
+function bytes_of(Buffers\Tensor $t): string { return bin2hex((new Contiguous($t))->compute()->buffer->toString()); }
 
 /* FUZZ_INTO: the same expression computed into a fresh tensor, a strided one and an input of the expression (in place) must give what compute() gave */
 /* FUZZ_ASYNC: the same expression computed inside a fiber with a waiter set (asynchronously, on a backend that can) must give the bytes compute() gave; with compute() and computeInto() */

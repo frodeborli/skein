@@ -2,17 +2,18 @@
 use Buffers\DType;
 use Skein\{Graph, Input};
 use Skein\train\{AdamW, Parameters, SGD};
-use function Skein\{cross_entropy, grad, softmax};
+use function Skein\grad;
 use function Skein\models\load;
+use Skein\{CrossEntropy, Reshape, Slice, Softmax};
 
 t('cross_entropy (the named operation): -log_softmax at the targets, the mean; its gradient is (softmax - one-hot) / N; stable for large logits', function () {
     $x = F([1, 2, 3, 0, 0, 1000], [2, 3]);
     $t = I([2, 0]);
     $ls = [log(exp(3) / (exp(1) + exp(2) + exp(3))), -1000 - log(2 + exp(-1000))];
-    close(flat(cross_entropy($x, $t)), [(-$ls[0] + 1000.0) / 2], 1e-5);
+    close(flat(new CrossEntropy($x, $t)), [(-$ls[0] + 1000.0) / 2], 1e-5);
     $in = new Input('x', DType::Float32, [2, 3]);
-    $g = flat(P()->compute(grad(cross_entropy($in, $t), [$in])[0], ['x' => $x]));
-    $sm = flat(softmax($x));
+    $g = flat(P()->compute(grad(new CrossEntropy($in, $t), [$in])[0], ['x' => $x]));
+    $sm = flat(new Softmax($x));
     close($g, [$sm[0] / 2, $sm[1] / 2, ($sm[2] - 1) / 2, ($sm[3] - 1) / 2, $sm[4] / 2, $sm[5] / 2], 1e-6);
 });
 
@@ -40,8 +41,8 @@ t('models: forward($t, $batch) (Llama): the batch\'s rows are each sequence\'s o
     $all = flat($l);
     foreach ($seqs as $b => $s) close(array_slice($all, $b * 5 * 128, 5 * 128), flat(P()->compute($m->forward(5), ['tokens' => I($s)], 'logits')[0]), 1e-5, "row $b");
     $tg = [[17, 3, 42, 8, 1], [1, 23, 7, 64, 2]];
-    $ce = flat(cross_entropy($l, I(array_merge(...$tg), [2, 5])))[0];
-    $each = array_map(fn($b) => flat(cross_entropy(Skein\reshape(Skein\slice($l, [[$b, $b + 1]]), [5, 128]), I($tg[$b])))[0], [0, 1]);
+    $ce = flat(new CrossEntropy($l, I(array_merge(...$tg), [2, 5])))[0];
+    $each = array_map(fn($b) => flat(new CrossEntropy(new Reshape(new Slice($l, [[$b, $b + 1]]), [5, 128]), I($tg[$b])))[0], [0, 1]);
     close([$ce], [($each[0] + $each[1]) / 2], 1e-5, 'the mean over the batch');
 });
 
@@ -50,7 +51,7 @@ t('train: Parameters + AdamW on llama-tiny, 10 steps: the loss falls; the parame
     $P = new Parameters($dir);
     $m = load($dir, weights: $P);
     $tok = [5, 17, 3, 42, 8, 99, 1, 23];
-    $loss = cross_entropy(Skein\slice($m->forward(8)->outputs['logits'], [[0, 7]]), new Input('targets', DType::Int64, [7]));
+    $loss = new CrossEntropy(new Slice($m->forward(8)->outputs['logits'], [[0, 7]]), new Input('targets', DType::Int64, [7]));
     $opt = new AdamW(1e-2);
     $opt->project = Skein\internal\reference();
         $g = $opt->graph($loss, $P->inputs);
@@ -77,7 +78,7 @@ t('train: the layers as a scan (CausalLM::$scanLayers), and with activation chec
         $m = load($dir, weights: $P);
         $m->scanLayers = $scan === true;
         $m->checkpointLayers = $scan === 'checkpoint';
-        $loss = cross_entropy(Skein\slice($m->forward(8)->outputs['logits'], [[0, 7]]), new Input('targets', DType::Int64, [7]));
+        $loss = new CrossEntropy(new Slice($m->forward(8)->outputs['logits'], [[0, 7]]), new Input('targets', DType::Int64, [7]));
         $opt = new AdamW(1e-2);
         $opt->project = Skein\internal\reference();
         $g = $opt->graph($loss, $P->inputs);
@@ -99,7 +100,7 @@ t('train: activation checkpointing of each layer of qwen3_5-tiny (its layers dif
         $P = new Parameters($dir);
         $m = load($dir, weights: $P);
         $m->checkpointLayers = $ck;
-        $loss = cross_entropy(Skein\slice($m->forward(8)->outputs['logits'], [[0, 7]]), new Input('targets', DType::Int64, [7]));
+        $loss = new CrossEntropy(new Slice($m->forward(8)->outputs['logits'], [[0, 7]]), new Input('targets', DType::Int64, [7]));
         $opt = new AdamW(1e-2);
         $opt->project = Skein\internal\reference();
         $g = $opt->graph($loss, $P->inputs);
@@ -154,7 +155,7 @@ function tiny_train(Skein\train\Optimizer $opt, int $steps, DType $dtype = DType
     if ($dtype !== DType::Float32) $P->master = DType::Float32;
     $m = load($dir, $dtype, weights: $P);
     $tok = [5, 17, 3, 42, 8, 99, 1, 23, 5, 17, 3, 42, 8, 99, 1, 23];
-    $loss = cross_entropy(Skein\slice($m->forward(16)->outputs['logits'], [[0, 15]]), new Input('targets', DType::Int64, [15]));
+    $loss = new CrossEntropy(new Slice($m->forward(16)->outputs['logits'], [[0, 15]]), new Input('targets', DType::Int64, [15]));
     $opt->project = new Skein\Project(prefer: 'accuracy', backend: $backend, options: $options);
     $g = $opt->graph($loss, $P->inputs);
     $values = $P->values; $st = $opt->state($values);

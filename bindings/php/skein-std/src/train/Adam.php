@@ -2,8 +2,7 @@
 namespace Skein\train;
 
 use Buffers\{DType, Tensor};
-use Skein\Expression;
-use function Skein\{cast, maximum, minimum, sqrt, sum, pow, where, less};
+use Skein\{Adamw, Expression};
 
 /**
  * Adam (torch.optim.Adam, without amsgrad): weight decay added to the gradient (L2), not decoupled as AdamW's.
@@ -24,7 +23,7 @@ final class Adam extends Optimizer
     {
         $g = $g + $p * self::as($this->h('weight_decay'), $p);
         /* (the rest is adamw's update with no decoupled decay: the named operation, its scalars in Float64) */
-        [$p2, $m, $v] = \Skein\adamw($p, $g, $s['m'], $s['v'], $t, $this->h('lr'), $this->h('beta1'), $this->h('beta2'), $this->h('eps'), $this->h('lr') * 0.0);
-        return ['p' => $p2, 'm' => $m, 'v' => $v];
+        $r = new Adamw($p, $g, $s['m'], $s['v'], $t, $this->h('lr'), $this->h('beta1'), $this->h('beta2'), $this->h('eps'), $this->h('lr') * 0.0);
+        return ['p' => $r, 'm' => $r->m, 'v' => $r->v];
     }
 }

@@ -1,5 +1,5 @@
 --TEST--
-pjrt: while_loop_op() as stablehlo.while, cond_op() as stablehlo.if (nested either way), custom_vjp_op(), and their gradients: the reference backend's values (Float32, matmul precision highest)
+pjrt: WhileLoop as stablehlo.while, Cond as stablehlo.if (nested either way), CustomVjp, and their gradients: the reference backend's values (Float32, matmul precision highest)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || empty(Skein\backends()['pjrt'])) die('skip no PJRT plugin (SKEIN_PJRT_PLUGIN)'); ?>
 --FILE--

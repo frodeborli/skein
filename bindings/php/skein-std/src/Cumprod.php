@@ -1,0 +1,14 @@
+<?php
+namespace Skein;
+
+use Buffers\Tensor;
+use function Skein\internal\scan_shifted;
+
+/** the running product along $axis (as Cumsum, with *) */
+final class Cumprod extends Expression
+{
+    public function __construct(Tensor|Expression $x, int $axis = 0)
+    {
+        parent::__construct(scan_shifted(fn($a, $b) => $a * $b, $x, $axis));
+    }
+}

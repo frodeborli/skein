@@ -7,10 +7,11 @@ A run the backend hands back (SK_E_UNSUPPORTED) runs on the reference backend wi
 require __DIR__ . '/../../helpers.inc';
 use Buffers\DType;
 use Skein\{Input, Graph};
+use Skein\{RmsNorm, Silu, Softplus};
 
 $x = new Input('x', DType::Float64, [2, 4]);
 $w = T(DType::Float64, [4], [1, 2, 3, 4]);
-$g = new Graph(['y' => Skein\silu(Skein\rms_norm($x, $w, 1e-6) + Skein\softplus($x))]);
+$g = new Graph(['y' => new Silu(new RmsNorm($x, $w, 1e-6) + new Softplus($x))]);
 $in = ['x' => T(DType::Float64, [2, 4], [1, -2, 3, -4, 0.5, 0.25, -1, 2])];
 $want = json_encode((new Skein\Project(backend: 'reference'))->compute($g, $in)[0]->jsonSerialize());
 bgt_set_claims(['rms_norm', 'silu']);

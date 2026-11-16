@@ -24,7 +24,7 @@ you build; numbers appear only when you compute.
 ```
 abstract Expression                 protected __construct(Closure|Expression|TensorAggregate|Tensor|string|null $start, Closure|Expression ...$then)
                                     static of(…same parameters…): Expression
-├── Operation   (sealed)            public __construct(string $op, array $operands = [], array $settings = [])
+├── Operation   (sealed)            no public constructor; one class per operation builds its node
 │   └── MatMul, Add, Sum, Clamp, …  generated from the operation table (Skein's own; sealed: userland can't extend Operation)
 ├── Input       (sealed)            a hole: public __construct(?string $name = null, ?DType $dtype = null, ?array $shape = null)
 ├── Callback    (sealed)            runs your language's code: __construct(Closure $compute, ?Closure $gradient = null, ?DType $dtype = null, ?array $shape = null)
@@ -33,8 +33,8 @@ abstract Expression                 protected __construct(Closure|Expression|Ten
 ```
 
 - **Expression is abstract.** You never get a bare one; always an Operation, an Input, a Parameter or a class of yours.
-- **Operation is sealed.** One primitive node. Only Skein defines its subclasses. `new Operation('…')` stays public for operations
-  without their own class (plugins, custom operations).
+- **Operation is sealed.** One node. Only Skein defines its subclasses, and it has no public constructor (round 61): you build a node with
+  the class of its operation. The nodes of what has no class (an imported model's opaque operators) are objects of Operation itself.
 - **Input is sealed.** A hole has nothing to customise.
 - **There is no Layer class and no Network class.** "Layer" is a word in the docs (section 7).
 
@@ -49,14 +49,23 @@ abstract Expression                 protected __construct(Closure|Expression|Ten
 - Parameter types come from the table (MatMul takes no plain numbers; Add does). Settings with fixed values are PHP enums
   (`Precision::High`).
 - `$e->op` and `$e->operands` are readable on every Expression: nothing hidden.
-- Every node Skein creates (gradients, ONNX imports, decompositions) is wrapped as its matching class, so `instanceof MatMul` is reliable.
-- The functions stay as one-line shortcuts: `Skein\matmul($a, $b)` returns `new MatMul($a, $b)`.
-- `new Operation('matmul', ...)` builds the same node, but the object is an `Operation`, not a `MatMul`: PHP's `new` cannot return another
-  class. `new MatMul(...)` or `Skein\matmul()` give the class (and `$e->op` is `Op::MatMul` either way). (As built, round 58.)
+- Every node Skein creates (gradients, ONNX imports, decompositions) is an object of its operation's class, so `instanceof MatMul` is
+  reliable. That includes the gradient operations (`SoftmaxGrad`, `AttentionGrad`, ...), the operations of several results and the
+  control-flow ones.
+- There are no function shortcuts (round 61; round 58 had `Skein\matmul($a, $b)` returning `new MatMul($a, $b)`): whatever builds a recipe is a
+  class, and a function remains only where it builds none (`grad()`, `tap()`, `op_schema()`, `load()`, `seed()`, ...). The
+  composites (below) are classes too, and PyTorch's `torch.nn.functional` is the namespace `Skein\nn\functional`.
+- A tool that rewrites a recipe uses `$e->withOperands([...])`: the same operation and settings over other operands, in the same class.
+- An operation of several results is its first result, and has a property for each: `$kv = new AttentionKv(...); $kv->y, $kv->kCache,
+  $kv->vCache`. `$e->results` has them all by name. `Scan` has `->carries` and `->values`, `WhileLoop` `->carries`, `Cond` and `CustomVjp` `->results`.
+- **Composites** are classes extending Expression that build a chain of operation classes in their constructor: `Relu` is `Maximum(null, 0.0)`,
+  `LogSoftmax` is `s - log(sum(exp(s)))` with `s = x - max(x)`, written with `Max`, `Exp`, `Sum`, `Log`. They are short on purpose: they are the teaching material for what an
+  operation means, and a user's own composite looks the same.
 
 ```php
 new MatMul($a, $b, Precision::High);
-new Operation('matmul', ['a' => $a, 'b' => $b], ['precision' => Precision::High]);   // the same, general form
+new Relu($x);                       // a composite: Expression, built from Maximum
+$qr = new Qr($a); $qr->q; $qr->r;   // a composite of several results: the properties name them
 ```
 
 ---
@@ -192,7 +201,7 @@ parent::__construct(new Linear(8, 16), new Relu(null), $this->despeckle(...), ne
   }
   ```
 - `bias:` decides whether there is one; its numbers come from the starting values, training, a loaded file, or `$fc->bias->assign($t)`.
-- Composing layers is just building: `new Linear(16, 4, relu(new Linear(8, 16)))` is an Expression.
+- Composing layers is just building: `new Linear(16, 4, new Relu(new Linear(8, 16)))` is an Expression.
 - Reusing the same weights on another input: `$layer->withInputs(['x' => $other])`; same Parameter objects, so training updates
   one shared set.
 - A model is usually your own class extending Expression that keeps its layers as properties (the CNN example).
@@ -268,7 +277,7 @@ parent::__construct(new Linear(8, 16), new Relu(null), $this->despeckle(...), ne
 
 ## 12. Defaults from round 57 (Open: flagged for you)
 
-- The three "linear"s: `affine()` (the operation), `Linear` (the layer), `init\linear_weights()` (starting values).
+- The three "linear"s: `nn\functional\Affine` (the operation, torch's `F.linear`), `Linear` (the layer), `init\linear_weights()` (starting values).
 - A layer with several outputs (LSTM, GRU, BatchNorm2d) is its first output; `outputs()` gives all as an array.
 - Training mode is currently a global switch `Skein\nn\training()`; I'd rather make it an ordinary named Input the Trainer fills.
 
@@ -277,6 +286,7 @@ parent::__construct(new Linear(8, 16), new Relu(null), $this->despeckle(...), ne
 1. Parameter: subclass of Input, or its own sealed class (section 8). Round 58 default: its own sealed class.
 2. ~~Project method shapes (section 11)~~: landed in round 60.
 3. The round-57 defaults (section 12).
-4. PHP 8.5 as the minimum (enables the pipe operator `|>` in examples), or support 8.4 too.
+4. ~~PHP 8.5 as the minimum~~: decided in round 61 the other way: PHP 8.3 is skein-std's minimum (no property hooks, no asymmetric visibility, no
+   `new C()->m()`); ext-buffers currently needs 8.4.
 5. A `forward()` convenience: later, if wanted.
 6. `Graph::compute()` returns a positional list today; a name-keyed array is the alternative.

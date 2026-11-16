@@ -4,7 +4,6 @@ use Skein\{Graph, Input};
 use Skein\models\Quantized;
 use Skein\safetensors\Weights;
 use function Skein\safetensors\save;
-use function Skein\cast;
 
 /** a compressed-tensors pack-quantized layer of random 4-bit weights: [dense float matrix W[N][K], file path] */
 function make_pack_quantized(string $dir, string $name, int $n, int $k, int $group, bool $zeroPoints, int $seed = 1): array

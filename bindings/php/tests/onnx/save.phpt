@@ -7,7 +7,7 @@ save(): a graph becomes a model that load() reads back; imported models, composi
 require __DIR__ . '/helpers.inc';
 use Buffers\DType;
 use Skein\{Graph, Input};
-use function Skein\{matmul, where, maximum, sum, less, floor_divide, cast, prod, exp};
+use Skein\{Add, Exp, FloorDivide, Less, MatMul, Maximum, Mul, Prod, Sum, Where};
 
 function EE(callable $f): string { return str_replace(sys_get_temp_dir(), 'TMP', E($f)); }
 $file = tempnam(sys_get_temp_dir(), 'bo') . '.onnx';
@@ -15,9 +15,9 @@ $file = tempnam(sys_get_temp_dir(), 'bo') . '.onnx';
 $x = new Input('x', DType::Float32, [null, 4]);
 $n = new Input('n', DType::Int64, [null]);
 $w = T(DType::Float32, [4, 3], range(1, 12));
-$h = maximum(add_(matmul($x, $w), 0.5), 0.0);
-function add_($a, $b) { return Skein\add($a, $b); }
-$g = new Graph(['h' => $h, 'rows' => sum($h, axis: 1), 'm' => where(less($n, 3), Skein\mul($n, 2), floor_divide($n, 2))]);
+$h = new Maximum(add_(new MatMul($x, $w), 0.5), 0.0);
+function add_($a, $b) { return new Add($a, $b); }
+$g = new Graph(['h' => $h, 'rows' => new Sum($h, axis: 1), 'm' => new Where(new Less($n, 3), new Mul($n, 2), new FloorDivide($n, 2))]);
 var_dump(Skein\onnx\save($g, $file));
 echo filesize($file) > 100 ? "written\n" : "empty\n";
 
@@ -32,7 +32,7 @@ foreach (array_keys($m->outputs) as $k => $name) echo $name, ' ', S($a[$k]) === 
 
 // captured scalars and graphs of one operation
 $s = new Input('s', DType::Float32, []);
-$g2 = new Graph(['y' => exp(Skein\mul($s, 3))]);
+$g2 = new Graph(['y' => new Exp(new Mul($s, 3))]);
 Skein\onnx\save($g2, $file);
 $m2 = Skein\onnx\load($file);
 echo S($m2->compute(['s' => T(DType::Float32, [], [1.0])])[0]), ' ', S((new Skein\Project(backend: 'reference'))->compute($g2, ['s' => T(DType::Float32, [], [1.0])])[0]), "\n";
@@ -60,8 +60,8 @@ foreach (['gqa_decode', 'rotary_interleaved', 'simplified_layernorm', 'net', 'co
 }
 
 // errors
-echo EE(fn() => Skein\onnx\save(new Graph(['r' => prod(new Input('p', DType::Int32, [3]))]), $file)), "\n";
-echo EE(fn() => Skein\onnx\save(new Graph(['_r' => exp($x)]), $file)), "\n";
+echo EE(fn() => Skein\onnx\save(new Graph(['r' => new Prod(new Input('p', DType::Int32, [3]))]), $file)), "\n";
+echo EE(fn() => Skein\onnx\save(new Graph(['_r' => new Exp($x)]), $file)), "\n";
 echo EE(fn() => Skein\onnx\save(new Graph(['x' => $x]), $file)), "\n";
 echo EE(fn() => Skein\onnx\save($g2, '/nonexistent-dir/model.onnx')), "\n";
 unlink($file);

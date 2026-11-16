@@ -6,6 +6,7 @@ Parameter (numbers training may change; not a hole) and classes that extend Expr
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Expression, Input, Parameter, Graph};
+use Skein\{Add, MatMul, Maximum, PermuteDims};
 function F(array $v, array $s) { return Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, $s); }
 function J($t) { return json_encode($t->toArray()); }
 /* a layer: x W^T, W ones (or $w); its hole x [any, in] unless given an input (an Expression or the hole's name) */
@@ -16,13 +17,13 @@ final class Lin extends Expression
     {
         $this->weight = new Parameter(F(array_fill(0, $in * $out, $w), [$out, $in]), 'weight');
         $x = $input instanceof Expression ? $input : new Input($input ?? 'x', DType::Float32, [null, $in]);
-        parent::__construct(Skein\matmul($x, Skein\permute_dims($this->weight, [1, 0])));
+        parent::__construct(new MatMul($x, new PermuteDims($this->weight, [1, 0])));
     }
 }
 final class Unbuilt extends Expression { public function __construct() {} }
 
 $h = new Lin(2, 3);
-$h = Skein\maximum($h, 0.0);           // the first layer is dropped here: its Parameter lives on in the expression
+$h = new Maximum($h, 0.0);           // the first layer is dropped here: its Parameter lives on in the expression
 $y = new Lin(3, 1, $h);
 gc_collect_cycles();
 echo J($y->compute(['x' => F([1, 2], [1, 2])])), ' ', get_class($y), ' ', $y instanceof Buffers\TensorInterface ? 'a TensorInterface' : '?', "\n";
@@ -37,18 +38,18 @@ try { (new Lin(2, 2))->getTensor(); } catch (ValueError $e) { echo $e->getMessag
 $p = new Parameter(F([3], [1]), 'p');
 echo J(($p * 2)->getTensor()), ' ', J(($p * 2)->compute(['p' => F([5], [1])])), ' ', J(($p * 2)->withInputs(['p' => 1.5])->getTensor()), "\n";   // by its name: replaced
 /* two holes of one name: an error that says what to do; one hole shared: no error */
-try { Skein\add(new Lin(2, 1), new Lin(2, 1))->compute(['x' => F([1, 2], [1, 2])]); } catch (ValueError $e) { echo $e->getMessage(), "\n"; }
+try { (new Add(new Lin(2, 1), new Lin(2, 1)))->compute(['x' => F([1, 2], [1, 2])]); } catch (ValueError $e) { echo $e->getMessage(), "\n"; }
 $x = new Input('x', DType::Float32, [null, 2]);
-echo J(Skein\add(new Lin(2, 1, $x), new Lin(2, 1, $x, 2.0))->compute(['x' => F([1, 2], [1, 2])])), "\n";
+echo J((new Add(new Lin(2, 1, $x), new Lin(2, 1, $x, 2.0)))->compute(['x' => F([1, 2], [1, 2])])), "\n";
 /* weight reuse: the same Parameters on another input */
 $l = new Lin(2, 1, 'a', 3.0);
 $z = $l->withInputs(['a' => F([1, 1], [1, 2])]);
 $l->weight->value = F([4, 4], [1, 2]);
 echo J($z->getTensor()), "\n";
 /* two Parameters of one name replaced by that name: ambiguous */
-try { Skein\add(new Lin(2, 1, $x), new Lin(2, 1, $x))->compute(['x' => F([1, 2], [1, 2]), 'weight' => F([1, 1], [1, 2])]); } catch (ValueError $e) { echo $e->getMessage(), "\n"; }
+try { (new Add(new Lin(2, 1, $x), new Lin(2, 1, $x)))->compute(['x' => F([1, 2], [1, 2]), 'weight' => F([1, 1], [1, 2])]); } catch (ValueError $e) { echo $e->getMessage(), "\n"; }
 /* misuse: a layer that did not build, an Input as a layer's expression, a Parameter of something not a Tensor */
-try { Skein\add(new Unbuilt(), 1); } catch (Error $e) { echo $e->getMessage(), "\n"; }
+try { new Add(new Unbuilt(), 1); } catch (Error $e) { echo $e->getMessage(), "\n"; }
 try { new class extends Expression { public function __construct() { parent::__construct(new Input('q')); } }; } catch (Error $e) { echo preg_replace('/^\S*@anonymous\S*:?/', 'class@anonymous:', $e->getMessage()), "\n"; }
 try { new Parameter(new stdClass()); } catch (TypeError $e) { echo $e->getMessage(), "\n"; }
 $p->value = F([1, 2], [2]);   // another shape: an error that names it, not a crash

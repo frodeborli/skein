@@ -4,12 +4,13 @@ grad(): the gradient of prod() where the reduced slice has zeros is the product 
 <?php
 use Buffers\{Buffer, DType};
 use Skein\Input;
+use Skein\{Prod, Sum};
 
 $x = Buffer::fromString(pack('g*', 1.5, 0, 2, -1, 0.5, 3, 0, 0, 2))->view(DType::Float32, [3, 3]);
 $X = new Input('x', DType::Float32, [3, 3]);
-[$g] = Skein\grad(Skein\sum(Skein\prod($X, 1)), [$X]);
+[$g] = Skein\grad(new Sum(new Prod($X, 1)), [$X]);
 echo json_encode(array_values(unpack('g*', $g->compute(['x' => $x])->buffer->toString()))), "\n";
-[$g] = Skein\grad(Skein\prod($X, null), [$X]);
+[$g] = Skein\grad(new Prod($X, null), [$X]);
 echo json_encode(array_values(unpack('g*', $g->compute(['x' => $x])->buffer->toString()))), "\n";
 ?>
 --EXPECT--

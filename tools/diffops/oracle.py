@@ -261,7 +261,7 @@ def build(op, I, a, dts):
     if op == 'inv': return [LA.inv(I['a'])]
     if op == 'solve': return [LA.solve(I['a'], I['b'])]
     if op == 'qr':
-        r = LA.qr(I['a'], mode=a['mode'])
+        r = LA.qr(I['a'], mode='reduced' if a['mode'] == 'r' else a['mode'])   # (mode 'r': the same R, from 'reduced': torch differentiates only that)
         return [r.R] if a['mode'] == 'r' else [r.Q, r.R]
     if op in ('eigh', 'eigvalsh'):
         A = (I['a'] + I['a'].mT) / 2

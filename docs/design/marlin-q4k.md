@@ -56,7 +56,7 @@ at B=4–6, where neither kernel is good today). That is enough headroom to buil
 1. `tools/kbench/marlin_q4k.cu`: the repack, the kernel, a reference check against ggml's dequantise-then-fp32 GEMM (max relative error
    within the 'medium' contract), and timing at B = 1, 2, 3, 4, 6, 8, 16, 32 on the 27B's two Q4_K shapes, next to ggml_mm's MMVQ and MMQ.
 2. Go only if it is no slower than MMVQ at B=1 (±3%) and at least 1.3x the best now from B=2 to 32. Otherwise record the numbers here and stop.
-3. On a go, integrate in the ggml plugin as a custom op (ggml_custom_4d with the kernel launched on the backend's stream) for a cast(Q4_K)
+3. On a go, integrate in the ggml plugin as a custom op (ggml_custom_4d with the kernel launched on the backend's stream) for a `Cast` of Q4_K
    product. Gates: the model gates with tokens identical where numerics are llama.cpp (untouched), greedy agreement where the new path runs,
    and decode at B=1/2/4/8 must not regress.
 

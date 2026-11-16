@@ -5,6 +5,7 @@
 use Buffers\{Buffer, DType, Tensor};
 const ROPE_TOL = 1e-6 * (1 + 4096) * 1.19;   /* rope(): a kernel computing its own angles: 1e-6 (1 + position) attn_factor max|x| (op_schema("rope")), positions up to 4096 here */
 use Skein\{Graph, Input};
+use Skein\{Arange, Attention, AttentionKv, Cast, CausalConv1d, Contiguous, Exp, GatedDeltaRule, Gelu, LayerNorm, Less, MatMulNbits, Neg, Reshape, RmsNorm, Rope, RopeTables, Sigmoid, Silu, Softmax, Softplus};
 
 function nop_rand(array $shape, float $scale = 1.0, ?DType $dt = null): Tensor
 {
@@ -12,13 +13,13 @@ function nop_rand(array $shape, float $scale = 1.0, ?DType $dt = null): Tensor
     $v = [];
     for ($i = 0; $i < $n; $i++) $v[] = (mt_rand() / mt_getrandmax() - 0.5) * 2 * $scale;
     $t = Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, $shape);
-    return $dt === null || $dt === DType::Float32 ? $t : Skein\cast($t, $dt)->compute();
+    return $dt === null || $dt === DType::Float32 ? $t : (new Cast($t, $dt))->compute();
 }
 
 function nop_flat($t): array
 {
     $t = $t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get());
-    $t = Skein\contiguous(Skein\cast($t, DType::Float64))->compute();   /* NaN and infinities too (JSON has none) */
+    $t = (new Contiguous(new Cast($t, DType::Float64)))->compute();   /* NaN and infinities too (JSON has none) */
     return array_values(unpack('e*', $t->buffer->toString()));
 }
 
@@ -32,44 +33,44 @@ function nop_cases(): array
         $t = $dt === $f16 ? 4e-3 : 2e-6;
         $n = $dt->name;
         foreach ([[false, false], [true, false], [false, true]] as [$off, $before])
-            $c["rms_norm $n offset=" . (int)$off . " before=" . (int)$before] = [['x' => nop_rand([2, 3, 64], 2, $dt), 'w' => nop_rand([64])], fn($i) => [Skein\rms_norm($i['x'], $i['w'], 1e-6, $off, $before)], $dt === $f16 && $before ? 8e-3 : $t];
-        $c["layer_norm $n"] = [['x' => nop_rand([3, 48], 2, $dt), 'w' => nop_rand([48]), 'b' => nop_rand([48])], fn($i) => [Skein\layer_norm($i['x'], $i['w'], $i['b'])], $t];
-        $c["softmax $n"] = [['x' => nop_rand([4, 33], 4, $dt)], fn($i) => [Skein\softmax($i['x'], -1)], $t];
-        $c["silu $n"] = [['x' => nop_rand([5, 40], 4, $dt)], fn($i) => [Skein\silu($i['x'])], $t];
-        $c["gelu $n"] = [['x' => nop_rand([5, 40], 4, $dt)], fn($i) => [Skein\gelu($i['x']), Skein\gelu($i['x'], true)], $t];
-        $c["softplus $n"] = [['x' => nop_rand([5, 40], 25, $dt)], fn($i) => [Skein\softplus($i['x'])], $t];
+            $c["rms_norm $n offset=" . (int)$off . " before=" . (int)$before] = [['x' => nop_rand([2, 3, 64], 2, $dt), 'w' => nop_rand([64])], fn($i) => [new RmsNorm($i['x'], $i['w'], 1e-6, $off, $before)], $dt === $f16 && $before ? 8e-3 : $t];
+        $c["layer_norm $n"] = [['x' => nop_rand([3, 48], 2, $dt), 'w' => nop_rand([48]), 'b' => nop_rand([48])], fn($i) => [new LayerNorm($i['x'], $i['w'], $i['b'])], $t];
+        $c["softmax $n"] = [['x' => nop_rand([4, 33], 4, $dt)], fn($i) => [new Softmax($i['x'], -1)], $t];
+        $c["silu $n"] = [['x' => nop_rand([5, 40], 4, $dt)], fn($i) => [new Silu($i['x'])], $t];
+        $c["gelu $n"] = [['x' => nop_rand([5, 40], 4, $dt)], fn($i) => [new Gelu($i['x']), new Gelu($i['x'], true)], $t];
+        $c["softplus $n"] = [['x' => nop_rand([5, 40], 25, $dt)], fn($i) => [new Softplus($i['x'])], $t];
         $c["rope $n"] = [['x' => nop_rand([1, 2, 3, 16], 1, $dt), 'c' => nop_rand([3, 8]), 's' => nop_rand([3, 8])],
-            fn($i) => [Skein\rope_tables($i['x'], $i['c'], $i['s'], 8), Skein\rope_tables($i['x'], $i['c'], $i['s'], 8, true)], $t];
+            fn($i) => [new RopeTables($i['x'], $i['c'], $i['s'], 8), new RopeTables($i['x'], $i['c'], $i['s'], 8, true)], $t];
         foreach ([[0, false], [0, true], [32, false]] as [$rd, $il])   /* positions up to 4096, with and without factors */
             $c["rope $n rd=$rd il=" . (int)$il] = [['x' => nop_rand([1, 4, 5, 64], 1, $dt), 'p' => Buffer::fromString(pack('q*', 0, 7, 513, 1000, 4096))->view(DType::Int64, [5]),
                 'f' => Buffer::fromString(pack('g*', ...array_map(fn($k) => 1.0 + $k / 7, range(0, ($rd ?: 64) / 2 - 1))))->view(DType::Float32, [($rd ?: 64) / 2])],
-                fn($i) => [Skein\rope($i['x'], $i['p'], 500000.0, $rd, $il), Skein\rope($i['x'], $i['p'], 10000.0, $rd, $il, ['freq_factors' => $i['f'], 'attn_factor' => 1.19])], $dt === $f16 ? 8e-3 : ROPE_TOL];
+                fn($i) => [new Rope($i['x'], $i['p'], 500000.0, $rd, $il), new Rope($i['x'], $i['p'], 10000.0, $rd, $il, ['freq_factors' => $i['f'], 'attn_factor' => 1.19])], $dt === $f16 ? 8e-3 : ROPE_TOL];
         /* one head of 512 features (an SD VAE's attention): a head dimension ggml-cuda's flash attention lists, but not with Float32 keys (round 53) */
-        $c["attention $n D=512"] = [['q' => nop_rand([1, 1, 6, 512], 1, $dt), 'k' => nop_rand([1, 1, 9, 512], 1, $dt), 'v' => nop_rand([1, 1, 9, 512], 1, $dt)], fn($i) => [Skein\attention($i['q'], $i['k'], $i['v'])], $dt === $f16 ? 8e-3 : 1e-3];
+        $c["attention $n D=512"] = [['q' => nop_rand([1, 1, 6, 512], 1, $dt), 'k' => nop_rand([1, 1, 9, 512], 1, $dt), 'v' => nop_rand([1, 1, 9, 512], 1, $dt)], fn($i) => [new Attention($i['q'], $i['k'], $i['v'])], $dt === $f16 ? 8e-3 : 1e-3];
         $c["attention $n"] = [['q' => nop_rand([1, 4, 3, 16], 1, $dt), 'k' => nop_rand([1, 2, 5, 16], 1, $dt), 'v' => nop_rand([1, 2, 5, 8], 1, $dt)],
-            fn($i) => [Skein\attention($i['q'], $i['k'], $i['v']), Skein\attention($i['q'], $i['k'], $i['v'], Skein\less(Skein\reshape(Skein\arange(0, 3), [3, 1]) + 2, Skein\reshape(Skein\arange(0, 5), [1, 5])))], $dt === $f16 ? 8e-3 : 1e-3];
+            fn($i) => [new Attention($i['q'], $i['k'], $i['v']), new Attention($i['q'], $i['k'], $i['v'], new Less(new Reshape(new Arange(0, 3), [3, 1]) + 2, new Reshape(new Arange(0, 5), [1, 5])))], $dt === $f16 ? 8e-3 : 1e-3];
         $c["attention $n causal"] = [['q' => nop_rand([1, 4, 3, 16], 1, $dt), 'k' => nop_rand([1, 2, 5, 16], 1, $dt), 'v' => nop_rand([1, 2, 5, 8], 1, $dt)],
-            fn($i) => [Skein\attention($i['q'], $i['k'], $i['v'], null, null, true), Skein\attention($i['q'], $i['k'], $i['v'], Skein\less(2, Skein\reshape(Skein\arange(0, 5), [1, 5])), null, true),
-                Skein\attention($i['q'], $i['q'], $i['q'], null, 0.3, true)], $dt === $f16 ? 8e-3 : 1e-3];
+            fn($i) => [new Attention($i['q'], $i['k'], $i['v'], null, null, true), new Attention($i['q'], $i['k'], $i['v'], new Less(2, new Reshape(new Arange(0, 5), [1, 5])), null, true),
+                new Attention($i['q'], $i['q'], $i['q'], null, 0.3, true)], $dt === $f16 ? 8e-3 : 1e-3];
         foreach ([1, 3] as $T)
             $c["attention_kv $n T=$T"] = [['q' => nop_rand([1, $T, 4 * 16], 1, $dt), 'k' => nop_rand([1, $T, 2 * 16], 1, $dt), 'v' => nop_rand([1, $T, 2 * 16], 1, $dt),
                 'kc' => nop_rand([1, 2, 12, 16], 1, $dt), 'vc' => nop_rand([1, 2, 12, 16], 1, $dt), 'pos' => Buffer::fromString(pack('q', 4))->view(DType::Int64, [1])],
-                fn($i) => Skein\attention_kv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], $i['pos'], 4, 2), $dt === $f16 ? 8e-3 : 1e-3];
+                fn($i) => array_values((new AttentionKv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], $i['pos'], 4, 2))->results), $dt === $f16 ? 8e-3 : 1e-3];
         foreach ([1, 3] as $T)   /* the caches by positions [B, MAX, Hk, D] (llama.cpp's layout): the same meaning */
             $c["attention_kv $n T=$T positions"] = [['q' => nop_rand([1, $T, 4 * 16], 1, $dt), 'k' => nop_rand([1, $T, 2 * 16], 1, $dt), 'v' => nop_rand([1, $T, 2 * 16], 1, $dt),
                 'kc' => nop_rand([1, 12, 2, 16], 1, $dt), 'vc' => nop_rand([1, 12, 2, 16], 1, $dt), 'pos' => Buffer::fromString(pack('q', 4))->view(DType::Int64, [1])],
-                fn($i) => Skein\attention_kv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], $i['pos'], 4, 2, null, 0, 'positions'), $dt === $f16 ? 8e-3 : 1e-3];
+                fn($i) => array_values((new AttentionKv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], $i['pos'], 4, 2, null, 0, 'positions'))->results), $dt === $f16 ? 8e-3 : 1e-3];
         foreach ([[1, 3], [3, 3], [3, 1]] as [$T, $w])   /* the token at 4 + i sees the keys 4 + i - w + 1 .. 4 + i (w = 1: itself only) */
             $c["attention_kv $n T=$T window=$w"] = [['q' => nop_rand([1, $T, 4 * 16], 1, $dt), 'k' => nop_rand([1, $T, 2 * 16], 1, $dt), 'v' => nop_rand([1, $T, 2 * 16], 1, $dt),
                 'kc' => nop_rand([1, 2, 12, 16], 1, $dt), 'vc' => nop_rand([1, 2, 12, 16], 1, $dt), 'pos' => Buffer::fromString(pack('q', 4))->view(DType::Int64, [1])],
-                fn($i) => Skein\attention_kv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], $i['pos'], 4, 2, null, $w), $dt === $f16 ? 8e-3 : 1e-3];
+                fn($i) => array_values((new AttentionKv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], $i['pos'], 4, 2, null, $w))->results), $dt === $f16 ? 8e-3 : 1e-3];
         foreach ([[1, 8], [5, 8], [1, 16], [5, 16]] as [$T, $dv])
             $c["gated_delta_rule $n T=$T dv=$dv"] = [['q' => nop_rand([1, $T, 2, 16], 1, $dt), 'k' => nop_rand([1, $T, 2, 16], 1, $dt), 'v' => nop_rand([1, $T, 4, $dv], 1, $dt),
                 'g' => nop_rand([1, $T, 4], 0.5), 'b' => nop_rand([1, $T, 4], 0.5), 's' => nop_rand([1, 4, 16, $dv], 0.3)],
-                fn($i) => Skein\gated_delta_rule($i['q'], $i['k'], $i['v'], Skein\neg(Skein\exp($i['g'])), Skein\sigmoid($i['b']), $i['s']), 1e-4];
+                fn($i) => array_values((new GatedDeltaRule($i['q'], $i['k'], $i['v'], new Neg(new Exp($i['g'])), new Sigmoid($i['b']), $i['s']))->results), 1e-4];
         foreach ([1, 3] as $T)
             $c["causal_conv1d $n T=$T"] = [['x' => nop_rand([1, $T, 24], 2, $dt), 's' => nop_rand([1, 24, 3], 2, $dt), 'w' => nop_rand([24, 4], 1, $dt)],
-                fn($i) => Skein\causal_conv1d($i['x'], $i['s'], $i['w'], true), $t];
+                fn($i) => array_values((new CausalConv1d($i['x'], $i['s'], $i['w'], true))->results), $t];
     }
     $nb = ''; for ($i = 0; $i < 16 * 64 / 2; $i++) $nb .= chr(mt_rand(0, 255));
     $zb = ''; for ($i = 0; $i < 16 * 2 / 2; $i++) $zb .= chr(mt_rand(0, 255));
@@ -78,7 +79,7 @@ function nop_cases(): array
     foreach ([DType::Float32, $f16] as $dt) {
         $S = nop_rand([16, 2], 0.05, $dt);
         foreach ([1, 3] as $T)
-            $c["matmul_nbits {$dt->name} T=$T"] = [['x' => nop_rand([1, $T, 64], 1, $dt)], fn($i) => [Skein\matmul_nbits($i['x'], $W, $S, $Z, 16, 64, 32), Skein\matmul_nbits($i['x'], $W, $S, null, 16, 64, 32)], $dt === $f16 ? 8e-3 : 1e-5];
+            $c["matmul_nbits {$dt->name} T=$T"] = [['x' => nop_rand([1, $T, 64], 1, $dt)], fn($i) => [new MatMulNbits($i['x'], $W, $S, $Z, 16, 64, 32), new MatMulNbits($i['x'], $W, $S, null, 16, 64, 32)], $dt === $f16 ? 8e-3 : 1e-5];
     }
     return $c;
 }

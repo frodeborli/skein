@@ -6,8 +6,9 @@ Project settings: validated; the resolved policy of each plan (Project::stats())
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
+use Skein\MatMul;
 $x = new Input('x', DType::Float32, [2, 2]);
-$g = new Graph(['y' => Skein\matmul($x, $x)]);
+$g = new Graph(['y' => new MatMul($x, $x)]);
 $in = ['x' => Buffer::fromString(pack('g*', 1, 2, 3, 4))->view(DType::Float32, [2, 2])];
 $pol = fn(Project $p, Graph $g) => json_encode(array_map(fn($q) => $q['policy'], $p->stats($g)['plans']));
 
@@ -34,7 +35,7 @@ $a->compute($g, $in);
 echo 'add() over the project: ', $pol($a, $g), "\n";
 echo json_encode($b->compute($g, $in)[0]->toArray()), "\n";
 /* the default project: every device found, the default settings, run through the recipe's compute() */
-$plain = new Graph(['y' => Skein\matmul($x, $x)]);
+$plain = new Graph(['y' => new MatMul($x, $x)]);
 $plain->compute($in);
 echo 'default project: ', json_encode(array_map(fn($q) => $q['policy']['prefer'], Project::default()->stats($plain)['plans'])), "\n";
 /* a project's backend applies to a graph without one of its own */

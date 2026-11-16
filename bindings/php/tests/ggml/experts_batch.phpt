@@ -6,19 +6,19 @@ ggml: a mixture-of-experts block in the batch form ([batch, seq, hidden], severa
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\{softmax, topk, reshape, take, broadcast_to, matmul, sum, permute_dims};
+use Skein\{BroadcastTo, MatMul, PermuteDims, Reshape, Softmax, Sum, Take};
 
 $x = new Input('x', DType::Float32, ['batch', 'seq', 8]);
 [$b, $t] = [$x->shape[0], $x->shape[1]];
 $W = Buffer::fromString(pack('g*', ...array_map(fn($i) => sin($i), range(0, 31))))->view(DType::Float32, [8, 4]);
 $E = Buffer::fromString(pack('g*', ...array_map(fn($i) => cos($i), range(0, 4 * 6 * 8 - 1))))->view(DType::Float32, [4, 6, 8]);
-$probs = softmax(reshape(matmul($x, $W), [$b, $t, 4]), -1);
-[$w, $idx] = topk($probs, 2, -1);
-$w = $w / sum($w, -1, true);
-$idx = reshape($idx, [$b, -1]);                                                                         // [B, T * k]
-$xb = reshape(broadcast_to(reshape($x, [$b, $t, 1, 8]), [$b, $t, 2, 8]), [$b, -1, 1, 8]);              // [B, T * k, 1, hid]
-$mm = matmul($xb, permute_dims(take($E, $idx, 0), [0, 1, 3, 2]));                                       // [B, T * k, 1, out]
-$y = sum(reshape($mm, [$b, $t, 2, 6]) * reshape($w, [$b, $t, 2, 1]), 2);                                // [B, T, out]
+$probs = new Softmax(new Reshape(new MatMul($x, $W), [$b, $t, 4]), -1);
+[$w, $idx] = [new Skein\TopkValues($probs, 2, -1), new Skein\TopkIndices($probs, 2, -1)];
+$w = $w / new Sum($w, -1, true);
+$idx = new Reshape($idx, [$b, -1]);                                                                         // [B, T * k]
+$xb = new Reshape(new BroadcastTo(new Reshape($x, [$b, $t, 1, 8]), [$b, $t, 2, 8]), [$b, -1, 1, 8]);              // [B, T * k, 1, hid]
+$mm = new MatMul($xb, new PermuteDims(new Take($E, $idx, 0), [0, 1, 3, 2]));                                       // [B, T * k, 1, out]
+$y = new Sum(new Reshape($mm, [$b, $t, 2, 6]) * new Reshape($w, [$b, $t, 2, 1]), 2);                                // [B, T, out]
 
 $xv = Buffer::fromString(pack('g*', ...array_map(fn($i) => sin($i * 0.3), range(0, 2 * 2 * 8 - 1))))->view(DType::Float32, [2, 2, 8]);
 $want = (new Project(backend: 'reference'))->compute((new Graph(['y' => $y])), ['x' => $xv])[0]->jsonSerialize();

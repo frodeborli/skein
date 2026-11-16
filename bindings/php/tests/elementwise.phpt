@@ -7,53 +7,53 @@ Elementwise primitives: values, integer wrap-around, divisions, shifts, NaN, com
 require __DIR__ . '/helpers.inc';
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Input, Graph};
-use function Skein\{neg, exp, log, sqrt, sin, reciprocal, add, sub, mul, div, pow, maximum, less, equal, floor_divide, remainder, bitwise_and, bitwise_or, bitwise_xor, bitwise_left_shift, bitwise_right_shift, where, cast};
+use Skein\{Add, BitwiseAnd, BitwiseLeftShift, BitwiseOr, BitwiseRightShift, BitwiseXor, Div, Equal, Exp, FloorDivide, Less, Log, Maximum, Mul, Neg, Pow, Reciprocal, Remainder, Sin, Sqrt, Sub, Where};
 
 $f = T(DType::Float64, [4], [-2.0, 0.0, 1.0, 4.0]);
 $g = T(DType::Float64, [4], [3.0, -2.0, 0.5, 2.0]);
-echo C(neg($f)), "\n", C(exp(T(DType::Float64, [2], [0.0, 1.0]))), "\n", C(log(T(DType::Float64, [3], [1.0, M_E, 0.0]))), "\n";
-echo C(sqrt(T(DType::Float64, [3], [4.0, 2.0, -1.0]))), "\n", C(sin(T(DType::Float64, [2], [0.0, M_PI_2]))), "\n", C(reciprocal($f)), "\n";
-echo C(add($f, $g)), "\n", C(sub($f, $g)), "\n", C(mul($f, $g)), "\n", C(div($f, $g)), "\n", C(pow($f, $g)), "\n", C(maximum($f, $g)), "\n";
-echo C(less($f, $g)), "\n", C(equal($f, $f)), "\n";
+echo C(new Neg($f)), "\n", C(new Exp(T(DType::Float64, [2], [0.0, 1.0]))), "\n", C(new Log(T(DType::Float64, [3], [1.0, M_E, 0.0]))), "\n";
+echo C(new Sqrt(T(DType::Float64, [3], [4.0, 2.0, -1.0]))), "\n", C(new Sin(T(DType::Float64, [2], [0.0, M_PI_2]))), "\n", C(new Reciprocal($f)), "\n";
+echo C(new Add($f, $g)), "\n", C(new Sub($f, $g)), "\n", C(new Mul($f, $g)), "\n", C(new Div($f, $g)), "\n", C(new Pow($f, $g)), "\n", C(new Maximum($f, $g)), "\n";
+echo C(new Less($f, $g)), "\n", C(new Equal($f, $f)), "\n";
 // floor_divide and remainder: the sign of the divisor, zero divisors
 $a = T(DType::Int32, [6], [7, -7, 7, -7, 5, 0]);
 $b = T(DType::Int32, [6], [2, 2, -2, -2, 0, 3]);
-echo C(floor_divide($a, $b)), "\n", C(remainder($a, $b)), "\n";
+echo C(new FloorDivide($a, $b)), "\n", C(new Remainder($a, $b)), "\n";
 $fa = T(DType::Float64, [6], [7.5, -7.5, 7.5, -7.5, 5.0, 0.0]);
 $fb = T(DType::Float64, [6], [2.0, 2.0, -2.0, -2.0, 0.0, 3.0]);
-echo C(floor_divide($fa, $fb)), "\n", C(remainder($fa, $fb)), "\n";
+echo C(new FloorDivide($fa, $fb)), "\n", C(new Remainder($fa, $fb)), "\n";
 // INT_MIN // -1 wraps
-echo C(floor_divide(T(DType::Int8, [1], [-128]), T(DType::Int8, [1], [-1]))), "\n";
+echo C(new FloorDivide(T(DType::Int8, [1], [-128]), T(DType::Int8, [1], [-1]))), "\n";
 // unsigned
-echo C(floor_divide(T(DType::UInt8, [2], [255, 7]), T(DType::UInt8, [2], [2, 0]))), "\n";
+echo C(new FloorDivide(T(DType::UInt8, [2], [255, 7]), T(DType::UInt8, [2], [2, 0]))), "\n";
 // integers wrap
-echo C(add(T(DType::Int8, [2], [127, -128]), T(DType::Int8, [2], [1, -1]))), "\n";
-echo C(mul(T(DType::UInt8, [2], [200, 3]), T(DType::UInt8, [2], [2, 100]))), "\n";
-echo C(add(T(DType::Int64, [1], [PHP_INT_MAX]), T(DType::Int64, [1], [1]))), "\n";
-echo C(pow(T(DType::Int8, [3], [2, 3, -2]), T(DType::Int8, [3], [3, 5, 3]))), "\n";
-echo E(fn() => pow(T(DType::Int32, [1], [2]), T(DType::Int32, [1], [-1]))->compute()), "\n";
-echo C(pow(T(DType::UInt8, [1], [2]), T(DType::UInt8, [1], [9]))), "\n";
+echo C(new Add(T(DType::Int8, [2], [127, -128]), T(DType::Int8, [2], [1, -1]))), "\n";
+echo C(new Mul(T(DType::UInt8, [2], [200, 3]), T(DType::UInt8, [2], [2, 100]))), "\n";
+echo C(new Add(T(DType::Int64, [1], [PHP_INT_MAX]), T(DType::Int64, [1], [1]))), "\n";
+echo C(new Pow(T(DType::Int8, [3], [2, 3, -2]), T(DType::Int8, [3], [3, 5, 3]))), "\n";
+echo E(fn() => (new Pow(T(DType::Int32, [1], [2]), T(DType::Int32, [1], [-1])))->compute()), "\n";
+echo C(new Pow(T(DType::UInt8, [1], [2]), T(DType::UInt8, [1], [9]))), "\n";
 // bitwise and shifts
 $x = T(DType::Int8, [5], [-1, 1, 64, -128, 5]);
 $s = T(DType::Int8, [5], [1, 7, 1, 7, 8]);
-echo C(bitwise_left_shift($x, $s)), "\n", C(bitwise_right_shift($x, $s)), "\n";
-echo C(bitwise_right_shift(T(DType::Int8, [3], [-128, 64, -1]), T(DType::Int8, [3], [-1, 100, 9]))), "\n";
-echo C(bitwise_left_shift(T(DType::UInt8, [3], [255, 1, 1]), T(DType::UInt8, [3], [1, 7, 8]))), "\n";
-echo C(bitwise_and(T(DType::UInt8, [2], [12, 10]), T(DType::UInt8, [2], [10, 6]))), C(bitwise_or(T(DType::UInt8, [2], [12, 10]), 1)), C(bitwise_xor(T(DType::Int8, [2], [12, -1]), T(DType::Int8, [2], [10, 5]))), "\n";
-echo C(bitwise_xor(T(DType::Bool, [4], [true, true, false, false]), T(DType::Bool, [4], [true, false, true, false]))), "\n";
+echo C(new BitwiseLeftShift($x, $s)), "\n", C(new BitwiseRightShift($x, $s)), "\n";
+echo C(new BitwiseRightShift(T(DType::Int8, [3], [-128, 64, -1]), T(DType::Int8, [3], [-1, 100, 9]))), "\n";
+echo C(new BitwiseLeftShift(T(DType::UInt8, [3], [255, 1, 1]), T(DType::UInt8, [3], [1, 7, 8]))), "\n";
+echo C(new BitwiseAnd(T(DType::UInt8, [2], [12, 10]), T(DType::UInt8, [2], [10, 6]))), C(new BitwiseOr(T(DType::UInt8, [2], [12, 10]), 1)), C(new BitwiseXor(T(DType::Int8, [2], [12, -1]), T(DType::Int8, [2], [10, 5]))), "\n";
+echo C(new BitwiseXor(T(DType::Bool, [4], [true, true, false, false]), T(DType::Bool, [4], [true, false, true, false]))), "\n";
 // NaN and infinity
 $n = T(DType::Float64, [3], [NAN, 1.0, INF]);
-echo C(maximum($n, T(DType::Float64, [3], [1.0, NAN, 5.0]))), "\n", C(less($n, 2)), "\n", C(equal($n, $n)), "\n";
+echo C(new Maximum($n, T(DType::Float64, [3], [1.0, NAN, 5.0]))), "\n", C(new Less($n, 2)), "\n", C(new Equal($n, $n)), "\n";
 // where
-echo C(where(T(DType::Bool, [3], [true, false, true]), T(DType::Int8, [3], [1, 2, 3]), T(DType::Int16, [3], [10, 20, 30]))), "\n";
+echo C(new Where(T(DType::Bool, [3], [true, false, true]), T(DType::Int8, [3], [1, 2, 3]), T(DType::Int16, [3], [10, 20, 30]))), "\n";
 // complex
 $c = T(DType::Complex128, [2], [[1.0, 2.0], [0.0, -1.0]]);
 $d = T(DType::Complex128, [2], [[3.0, -1.0], [2.0, 2.0]]);
-echo C(add($c, $d)), C(mul($c, $d)), C(div($c, $d)), "\n", C(neg($c)), C(exp(T(DType::Complex128, [1], [[0.0, 0.0]]))), C(sqrt(T(DType::Complex128, [2], [[-4.0, 0.0], [3.0, 4.0]]))), "\n";
-echo C(equal($c, $c)), C(pow($c, 2)), C(reciprocal($c)), "\n";
+echo C(new Add($c, $d)), C(new Mul($c, $d)), C(new Div($c, $d)), "\n", C(new Neg($c)), C(new Exp(T(DType::Complex128, [1], [[0.0, 0.0]]))), C(new Sqrt(T(DType::Complex128, [2], [[-4.0, 0.0], [3.0, 4.0]]))), "\n";
+echo C(new Equal($c, $c)), C(new Pow($c, 2)), C(new Reciprocal($c)), "\n";
 // float16 and float32 round after every operation
-echo C(add(T(DType::Float16, [1], [1.0]), T(DType::Float16, [1], [0.0004]))), C(mul(T(DType::Float32, [1], [16777216.0]), T(DType::Float32, [1], [1.0000001]))), "\n";
-echo C(exp(T(DType::BFloat16, [1], [1.0]))), C(sqrt(T(DType::Float8E4M3, [1], [2.0]))), "\n";
+echo C(new Add(T(DType::Float16, [1], [1.0]), T(DType::Float16, [1], [0.0004]))), C(new Mul(T(DType::Float32, [1], [16777216.0]), T(DType::Float32, [1], [1.0000001]))), "\n";
+echo C(new Exp(T(DType::BFloat16, [1], [1.0]))), C(new Sqrt(T(DType::Float8E4M3, [1], [2.0]))), "\n";
 --EXPECT--
 Float64[2.0,-0.0,-1.0,-4.0]
 Float64[1.0,2.718281828459045]

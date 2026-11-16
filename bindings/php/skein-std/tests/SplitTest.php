@@ -8,6 +8,7 @@ use Buffers\DType;
 use Skein\{Graph, Input};
 use Skein\train\{AdamW, Parameters, SGD, Schedule};
 use function Skein\models\load;
+use Skein\{Abs, Cast, CrossEntropy, MatMul, Max, Slice, Sum, Tanh};
 
 /** the ggml targets of this machine's GPUs and CPU, or null when it has fewer than two GPUs and a CPU */
 function split_targets(): ?array
@@ -50,7 +51,7 @@ t('split: forward logits and gradients of llama-tiny and qwen3_5-tiny cut over t
         $m = load($dir, weights: $P);
         $tok = [5, 17, 3, 42, 8, 99, 1, 23];
         $logits = $m->forward(8)->outputs['logits'];
-        $loss = Skein\cross_entropy(Skein\slice($logits, [[0, 7]]), new Input('targets', DType::Int64, [7]));
+        $loss = new CrossEntropy(new Slice($logits, [[0, 7]]), new Input('targets', DType::Int64, [7]));
         $wrt = array_slice($P->inputs, 0, 3, true) + array_slice($P->inputs, -2, 2, true);
         $g = new Graph(['logits' => $logits] + Skein\grad($loss, $wrt));
         $in = ['tokens' => I($tok), 'targets' => I(array_slice($tok, 1))] + $P->values;
@@ -118,7 +119,7 @@ t('split: training llama-tiny (AdamW with weight decay, clipping, warmup + cosin
     $train = function (string $backend, array $o, bool $sgd) use ($dir, $data) {
         $P = new Parameters($dir);
         $m = load($dir, weights: $P);
-        $loss = Skein\cross_entropy(Skein\slice($m->forward(16)->outputs['logits'], [[0, 15]]), new Input('targets', DType::Int64, [15]));
+        $loss = new CrossEntropy(new Slice($m->forward(16)->outputs['logits'], [[0, 15]]), new Input('targets', DType::Int64, [15]));
         if ($sgd) { $opt = new SGD(0.5, momentum: 0.9, weightDecay: 1e-4, nesterov: true, clipNorm: 1.0); $s = Schedule::constant(0.5); }
         else { $opt = new AdamW(1e-2, weightDecay: 1e-2, clipNorm: 1.0); $s = Schedule::warmupCosine(1e-2, 3, 30, 1e-3); }
         $opt->project = new Skein\Project(prefer: 'accuracy', backend: $backend, options: $o);
@@ -153,12 +154,15 @@ t('split: a training step whose fast GPU cannot also hold the Adam state (memory
     };
     $h = $x = new Input('x', DType::Float32, [$R, $N]);
     $ws = [];
-    for ($i = 0; $i < $L; $i++) { $ws["w$i"] = new Input("w$i", DType::Float32, [$N, $N]); $h = Skein\tanh(Skein\cast(Skein\matmul(Skein\cast($h, DType::Float16), Skein\cast($ws["w$i"], DType::Float16)), DType::Float32)); }
-    $loss = Skein\sum($h * $h) * (1.0 / ($R * $N));
+    for ($i = 0; $i < $L; $i++) { $ws["w$i"] = new Input("w$i", DType::Float32, [$N, $N]); $h = new Tanh(new Cast(new MatMul(new Cast($h, DType::Float16), new Cast($ws["w$i"], DType::Float16)), DType::Float32)); }
+    $loss = new Sum($h * $h) * (1.0 / ($R * $N));
     $gr = Skein\grad($loss, $ws);
     $out = ['loss' => $loss];
     $step = new Input('t', DType::Float32, []);
-    foreach ($ws as $n => $w) [$out[$n], $out["m.$n"], $out["v.$n"]] = Skein\adamw($w, $gr[$n], new Input("m.$n", DType::Float32, [$N, $N]), new Input("v.$n", DType::Float32, [$N, $N]), $step, 1e-3);
+    foreach ($ws as $n => $w) {
+        $u = new \Skein\Adamw($w, $gr[$n], new Input("m.$n", DType::Float32, [$N, $N]), new Input("v.$n", DType::Float32, [$N, $N]), $step, 1e-3);
+        [$out[$n], $out["m.$n"], $out["v.$n"]] = [$u->p, $u->m, $u->v];
+    }
     $g = new Graph($out);
     $wsn = array_keys($ws);
     $vals = ['x' => $rnd([$R, $N], 2.0)];
@@ -189,7 +193,7 @@ t('split: a training step whose fast GPU cannot also hold the Adam state (memory
     echo '     ', implode("\n     ", $pa['explain']), sprintf("\n     a step: %.1f ms (estimated %.1f ms), with program-order stages only: %.1f ms (estimated %.1f ms)\n", $ta * 1e3, $pa['seconds'] * 1e3, $tb * 1e3, $pb['seconds'] * 1e3);
     check(count($pa['kept_apart']) > 0, 'nothing kept apart: ' . implode(' ', $pa['explain']) . ' caps ' . json_encode($caps) . ', stages ' . json_encode(array_map(fn($s) => [$s['target'], $s['workspace'], $s['available'], $s['weights'] + $s['state'] + $s['activations']], $pa['stages'])));
     foreach ($wsn as $n) {   /* (compared on the host, 1e-5 of the largest weight) */
-        $d = P()->compute(Skein\max(Skein\abs($va[$n] - $vb[$n])))->value; $m = P()->compute(Skein\max(Skein\abs($vb[$n])))->value;
+        $d = P()->compute(new Max(new Abs($va[$n] - $vb[$n])))->value; $m = P()->compute(new Max(new Abs($vb[$n])))->value;
         check($d <= 1e-5 * $m, "$n after 6 steps: differs by $d (largest $m)");
     }
     // (the plan's own estimate, not the clock: a measured step depends on what else the machine does; the times above are for reading)

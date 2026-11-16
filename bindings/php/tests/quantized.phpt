@@ -6,7 +6,7 @@ quantized(): GGUF's block formats as tensors of libskein over their bytes; cast(
 <?php
 use Buffers\{Buffer, DType};
 use Skein\Graph;
-use function Skein\{quantized, cast, contiguous, matmul, permute_dims, add};
+use Skein\{Add, Cast, Contiguous, MatMul, PermuteDims, Quantized};
 
 $fmts = ['q4_0' => [32, 18, [0]], 'q4_1' => [32, 20, [0, 2]], 'q5_0' => [32, 22, [0]], 'q8_0' => [32, 34, [0]], 'q4_k' => [256, 144, [0, 2]], 'q5_k' => [256, 176, [0, 2]], 'q6_k' => [256, 210, [208]]];
 foreach ($fmts as $f => [$bs, $bb, $scales]) {
@@ -15,16 +15,16 @@ foreach ($fmts as $f => [$bs, $bb, $scales]) {
     $bytes = '';
     for ($i = 0; $i < $rows * $nb * $bb; $i++) $bytes .= chr(mt_rand(0, 255));
     for ($b = 0; $b < $rows * $nb; $b++) foreach ($scales as $o) $bytes[$b * $bb + $o + 1] = chr(mt_rand(0, 255) & 0x7B);   // finite Float16 scales (their offsets in a block)
-    $q = quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), $f, [$rows, $k]);
-    $y = (new Skein\Project(backend: 'reference'))->compute((new Graph(['y' => cast($q, DType::Float32)])), [])[0];
-    echo $f, ' ', var_export($q->dtype, true), ' ', $q->op->value, ' ', sha1(contiguous($y)->compute()->buffer->toString()), "\n";
+    $q = new Quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), $f, [$rows, $k]);
+    $y = (new Skein\Project(backend: 'reference'))->compute((new Graph(['y' => new Cast($q, DType::Float32)])), [])[0];
+    echo $f, ' ', var_export($q->dtype, true), ' ', $q->op->value, ' ', sha1((new Contiguous($y))->compute()->buffer->toString()), "\n";
 }
 // a product with the dequantised weight, as a model writes it
 $bytes = str_repeat("\x00\x38" . str_repeat("\x98", 16), 2);   // q4_0: d = 0.5 (Float16 0x3800), elements 0-15 the nibble 8: 0, elements 16-31 the nibble 9: 0.5
-$w = quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [36]), 'q4_0', [2, 32]);
+$w = new Quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [36]), 'q4_0', [2, 32]);
 $x = Buffer::fromString(pack('g*', ...array_fill(0, 32, 1.0)))->view(DType::Float32, [1, 32]);
-echo json_encode((new Skein\Project(backend: 'reference'))->compute((new Graph(['y' => matmul($x, permute_dims(cast($w, DType::Float32), [1, 0]))])), [])[0]->jsonSerialize()), "\n";
-foreach ([fn() => add($w, 1), fn() => cast($w, DType::Int32), fn() => quantized(Buffer::fromString($bytes)->view(DType::UInt8, [36]), 'q4_0', [2, 30]), fn() => quantized(Buffer::fromString($bytes)->view(DType::UInt8, [36]), 'q9', [2, 32])] as $bad) {
+echo json_encode((new Skein\Project(backend: 'reference'))->compute((new Graph(['y' => new MatMul($x, new PermuteDims(new Cast($w, DType::Float32), [1, 0]))])), [])[0]->jsonSerialize()), "\n";
+foreach ([fn() => new Add($w, 1), fn() => new Cast($w, DType::Int32), fn() => new Quantized(Buffer::fromString($bytes)->view(DType::UInt8, [36]), 'q4_0', [2, 30]), fn() => new Quantized(Buffer::fromString($bytes)->view(DType::UInt8, [36]), 'q9', [2, 32])] as $bad) {
     try { $bad(); echo "no error\n"; } catch (Throwable $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
 }
 ?>
@@ -39,5 +39,5 @@ q6_k NULL tensor 40a164279411660a3c4c61364476832dcd69d797
 [[8,8]]
 TypeError: add() cannot read a Q4_0 tensor: cast() it to a floating point dtype (the dequantisation) first
 TypeError: a Q4_0 tensor dequantises to a floating point dtype, not Int32
-ValueError: Skein\quantized(): Argument #3 ($shape) must end in a whole number of blocks of 32
-ValueError: Skein\quantized(): Argument #2 ($format) must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k, mxfp4, nvfp4
+ValueError: Skein\Quantized::__construct(): Argument #3 ($shape) must end in a whole number of blocks of 32
+ValueError: Skein\Quantized::__construct(): Argument #2 ($format) must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k, mxfp4, nvfp4

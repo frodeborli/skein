@@ -6,11 +6,11 @@ pow(x, 0.5) is pow, not sqrt: pow(-inf, 0.5) = +inf and pow(-0, 0.5) = +0 (NumPy
 <?php
 require __DIR__ . '/helpers.inc';
 use Buffers\DType;
-use function Skein\{pow, sqrt, reciprocal};
+use Skein\{Pow, Reciprocal, Sqrt};
 
 foreach ([DType::Float16, DType::Float32, DType::Float64] as $dt) {
     $x = T($dt, [3], [-INF, -0.0, 4.0]);
-    echo C(pow($x, 0.5)), " ", C(reciprocal(pow($x, 0.5))), " ", C(sqrt($x)), "\n";
+    echo C(new Pow($x, 0.5)), " ", C(new Reciprocal(new Pow($x, 0.5))), " ", C(new Sqrt($x)), "\n";
 }
 echo C($x ** 0.5), "\n";
 ?>

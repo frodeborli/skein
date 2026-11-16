@@ -353,7 +353,8 @@ bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const st
 				clear_error();
 				if (!decompose_named(ctx, x, ops, outs)) { ok = false; break; }
 				if (named_noutputs(x->op) == 1) nv = outs[0];   /* the value itself */
-				else { xout[x] = outs; nv = nullptr; }
+				else { xout[x] = outs; nv = outs.size() == 1 && outs[0] ? retain(outs[0]) : nullptr; }   /* (a scan, cond ... of one result is a value itself
+				                                                                                    * when it is not projected by a result: a root of grad()'s) */
 			} else if (expand && expand->count(x) && x->op == SKOP_EXTERNAL && x->ext->decompose) {
 				std::vector<sk_expr *> outs(x->ext->outputs.size(), nullptr);
 				sk_status st;
@@ -400,7 +401,11 @@ bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const st
 	}
 	if (ok) {
 		results.clear();
-		for (sk_expr *r : roots) results.push_back(retain(memo.at(r)));
+		for (sk_expr *r : roots) {
+			if (!memo.at(r)) { fail(SK_E_INTERNAL, "A node of several results is a root: take one of them"); ok = false; break; }
+			results.push_back(retain(memo.at(r)));
+		}
+		if (!ok) { for (sk_expr *r : results) release(r); results.clear(); }
 		/* every binding must name an input of the trees */
 		for (size_t i = 0; i < nb && ok; i++) {
 			bool found = used[i];
@@ -2422,6 +2427,28 @@ SK_API sk_status sk_expr_with_inputs(const sk_expr *e, const sk_binding *binding
 		return *out ? SK_OK : last_status();
 	}
 	*out = res[0];
+	return SK_OK;
+}
+
+SK_API sk_status sk_expr_with_operands(const sk_expr *e, sk_expr *const *operands, size_t n, sk_expr **out)
+{
+	if (!e || !out || (n && !operands)) return fail(SK_E_INVALID_ARGUMENT, "sk_expr_with_operands(): NULL argument");
+	clear_error();
+	const sk_expr *x = e->op == SKOP_RESULT && e->n == 1 ? e->in[0] : e;   /* (a result stands for its node) */
+	if (n != x->n) return fail(SK_E_VALUE, "The operation has %u operands, %zu given", x->n, n);
+	for (size_t i = 0; i < n; i++) if (!operands[i]) return fail(SK_E_INVALID_ARGUMENT, "sk_expr_with_operands(): operand %zu is NULL", i);
+	if (!n) { *out = retain(const_cast<sk_expr *>(e)); return SK_OK; }
+	std::vector<sk_expr *> ops(operands, operands + n);
+	sk_expr *nx = rebuild(e->ctx, x, ops);
+	if (!nx) return last_status() != SK_OK ? last_status() : fail(SK_E_INTERNAL, "The operation could not be rebuilt");
+	if (x != e) {
+		std::vector<sk_expr *> r{ nx };
+		sk_expr *res = rebuild(e->ctx, e, r);
+		release(nx);
+		if (!res) return last_status();
+		nx = res;
+	}
+	*out = nx;
 	return SK_OK;
 }
 

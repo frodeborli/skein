@@ -7,7 +7,7 @@ ggml: a product of a Float32 activation with a Q4_K weight (numerics 'exact') is
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\{quantized, cast, matmul, permute_dims};
+use Skein\{Cast, MatMul, PermuteDims, Quantized};
 
 $K = 512; $N = 384;
 mt_srand(7);
@@ -15,8 +15,8 @@ $nb = $N * $K / 256;
 $bytes = '';
 for ($i = 0; $i < $nb * 144; $i++) $bytes .= chr(mt_rand(0, 255));
 for ($b = 0; $b < $nb; $b++) foreach ([0, 2] as $o) $bytes[$b * 144 + $o + 1] = chr(mt_rand(0, 255) & 0x2B);   // small finite Float16 d and dmin
-$w = quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), 'q4_k', [$N, $K]);
-$wd = nop_flat((new Project(backend: 'reference'))->compute((new Graph(['w' => cast($w, DType::Float32)])), [])[0]);   // the dequantised weight [N, K]
+$w = new Quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), 'q4_k', [$N, $K]);
+$wd = nop_flat((new Project(backend: 'reference'))->compute((new Graph(['w' => new Cast($w, DType::Float32)])), [])[0]);   // the dequantised weight [N, K]
 $tol = 2 ** -8 + 2 ** -17 + $K * 2 ** -24;
 $cudaOwn = true;
 foreach ([1, 3, 8, 12, 16, 32, 40] as $T) {
@@ -33,7 +33,7 @@ foreach ([1, 3, 8, 12, 16, 32, 40] as $T) {
         for ($k = 0; $k < $K; $k++) $a += abs($wd[$n * $K + $k] * $xv[$t * $K + $k]);
         $s[] = $a;
     }
-    $g = new Graph(['y' => matmul(new Input('x', DType::Float32, [$T, $K]), permute_dims(cast($w, DType::Float32), [1, 0]))]);
+    $g = new Graph(['y' => new MatMul(new Input('x', DType::Float32, [$T, $K]), new PermuteDims(new Cast($w, DType::Float32), [1, 0]))]);
     $want = nop_flat((new Project(backend: 'reference'))->compute($g, ['x' => $x])[0]);
     $bad = [];
     foreach (Skein\backends()['ggml'] as $name) {
@@ -63,9 +63,9 @@ foreach (is_readable('/proc/self/maps') ? file('/proc/self/maps') : [] as $l) if
 $uploads = [];
 foreach (Skein\backends()['ggml'] as $name) foreach (['on', 'off'] as $opt) {
     if (count($so) < 2) break 2;
-    $code = 'use Buffers\{Buffer, DType}; use Skein\{Graph, Input, Project}; use function Skein\{quantized, cast, matmul, permute_dims};'
-        . '$b = str_repeat("\0", 384 * 2 * 144); $w = quantized(Buffer::fromString($b, false)->view(DType::UInt8, [strlen($b)]), "q4_k", [384, 512]);'
-        . '$g = new Graph(["y" => matmul(new Input("x", DType::Float32, [1, 512]), permute_dims(cast($w, DType::Float32), [1, 0]))]);'
+    $code = 'use Buffers\{Buffer, DType}; use Skein\{Graph, Input, Project, Cast, MatMul, PermuteDims, Quantized};'
+        . '$b = str_repeat("\0", 384 * 2 * 144); $w = new Quantized(Buffer::fromString($b, false)->view(DType::UInt8, [strlen($b)]), "q4_k", [384, 512]);'
+        . '$g = new Graph(["y" => new MatMul(new Input("x", DType::Float32, [1, 512]), new PermuteDims(new Cast($w, DType::Float32), [1, 0]))]);'
         . '(new Project(backend: "ggml", options: ["device" => "' . $name . '", "q4k_mma" => "' . $opt . '"]))->compute($g, ["x" => Buffer::fromString(str_repeat("\0", 2048), false)->view(DType::Float32, [1, 512])]);';
     $p = proc_open([PHP_BINARY, '-n', '-d', 'extension=' . $so['buffers'], '-d', 'extension=' . $so['skein'], '-r', $code], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, ['SKEIN_GGML_TRACE' => '1'] + getenv());
     stream_get_contents($pipes[1]);

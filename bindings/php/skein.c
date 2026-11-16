@@ -197,6 +197,7 @@ PHP_MINIT_FUNCTION(skein)
 		if (pj && *pj) setenv("SKEIN_PJRT_PLUGIN", pj, 1);   /* (the pjrt backend reads it when it first loads its plugin) */
 	}
 	ps_expr_minit();
+	ps_fn_minit();
 	ps_graph_minit();
 	ps_project_minit();
 	ps_onnx_minit();

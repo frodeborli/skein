@@ -6,7 +6,8 @@ ggml: a pipeline of three stages on three devices with limits 16, 2, 32: the thi
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\{add, matmul, tanh, sigmoid, exp, set_waiter};
+use function Skein\set_waiter;
+use Skein\{Add, Exp, MatMul, Sigmoid, Tanh};
 
 function F(array $v, array $shape): Buffers\Tensor { return Buffer::fromString(pack('f*', ...$v))->view(DType::Float32, $shape); }
 
@@ -41,11 +42,11 @@ $n = 64;
 $x = new Input('x', DType::Float32, ['batch', $n]);
 $m = F(array_map(fn($i) => sin($i * 0.37) / 8, range(0, $n * $n - 1)), [$n, $n]);
 $a = $x;
-for ($i = 0; $i < 3; $i++) $a = tanh(add(matmul($a, $m), 0.01));
+for ($i = 0; $i < 3; $i++) $a = new Tanh(new Add(new MatMul($a, $m), 0.01));
 $b = $a;
-for ($i = 0; $i < 3; $i++) $b = sigmoid(add(matmul($b, $m), 0.02));
+for ($i = 0; $i < 3; $i++) $b = new Sigmoid(new Add(new MatMul($b, $m), 0.02));
 $c = $b;
-for ($i = 0; $i < 3; $i++) $c = exp(add(matmul($c, $m), -4.0));
+for ($i = 0; $i < 3; $i++) $c = new Exp(new Add(new MatMul($c, $m), -4.0));
 $opts = ['async_min_ns' => 0];
 $g = new Graph(['y' => $c]);
 $plain = new Project(backend: 'ggml', options: $opts + ['device' => $cpu]);

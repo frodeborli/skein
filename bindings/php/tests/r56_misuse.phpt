@@ -6,6 +6,7 @@ Round 56's misuse findings (tools/fuzz/misuse.php) on the reference backend: com
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
+use Skein\{Attention, BroadcastTo, Exp, Neg};
 $bad = [];
 function refuses(string $what, callable $f): void
 {
@@ -15,7 +16,7 @@ function refuses(string $what, callable $f): void
 }
 $x23 = fn() => Buffer::fromString(pack('g*', 1, 2, 3, 4, 5, 6))->view(DType::Float32, [2, 3]);
 $ref = new Skein\Project(backend: 'reference');
-$g = new Graph([Skein\exp(new Input('x', DType::Float32, [2, 3]))]);
+$g = new Graph([new Exp(new Input('x', DType::Float32, [2, 3]))]);
 /* computeInto(): a destination of another shape or dtype, or read-only (round 56: written, or accepted) */
 refuses('computeInto() of the wrong shape', fn() => $ref->computeInto($g, [Buffer::fromString(str_repeat("\0", 16))->view(DType::Float32, [4])], ['x' => $x23()]));
 refuses('computeInto() of the wrong dtype', fn() => $ref->computeInto($g, [Buffer::fromString(str_repeat("\0", 48))->view(DType::Float64, [2, 3])], ['x' => $x23()]));
@@ -27,10 +28,10 @@ refuses("eager('nope')", fn() => Skein\eager('nope'));
 refuses("setBudget(device, 'banana')", fn() => (new Skein\Project())->setBudget('ggml-cuda:0', 'banana'));
 refuses("setBudget(device, '99999999999999999999G')", fn() => (new Skein\Project())->setBudget('ggml-cuda:0', '99999999999999999999G'));
 /* a value larger than the machine's memory: refused before it is allocated (macOS gave the calloc(), and the run crashed) */
-refuses('a broadcast to 2^41 elements', fn() => $ref->compute(new Graph([Skein\neg(Skein\broadcast_to(new Input('s', DType::Float32, []), [1 << 20, 1 << 21]))]), ['s' => Buffer::fromString(pack('g', 1.5))->view(DType::Float32, [])]));
+refuses('a broadcast to 2^41 elements', fn() => $ref->compute(new Graph([new Neg(new BroadcastTo(new Input('s', DType::Float32, []), [1 << 20, 1 << 21]))]), ['s' => Buffer::fromString(pack('g', 1.5))->view(DType::Float32, [])]));
 /* attention() of 0 key heads: a division by zero in its decomposition (SIGFPE) */
 $q = new Input('q', DType::Float32, [1, 2, 4, 16]); $k = new Input('k', DType::Float32, [1, 0, 4, 16]);
-refuses('attention() of 0 key heads', fn() => $ref->compute(new Graph([Skein\attention($q, $k, $k, causal: true)]), ['q' => Buffer::fromString(str_repeat("\0", 512))->view(DType::Float32, [1, 2, 4, 16]), 'k' => Buffer::fromString('')->view(DType::Float32, [1, 0, 4, 16])]));
+refuses('attention() of 0 key heads', fn() => $ref->compute(new Graph([new Attention($q, $k, $k, causal: true)]), ['q' => Buffer::fromString(str_repeat("\0", 512))->view(DType::Float32, [1, 2, 4, 16]), 'k' => Buffer::fromString('')->view(DType::Float32, [1, 0, 4, 16])]));
 
 /* files */
 $dir = sys_get_temp_dir() . '/skein-r56-' . getmypid();

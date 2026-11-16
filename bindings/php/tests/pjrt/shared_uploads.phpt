@@ -6,6 +6,7 @@ pjrt: a read-only captured tensor is uploaded once and found again by its addres
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
+use Skein\Rope;
 $x = new Input('x', DType::Float32, [4]);
 $one = Buffer::fromString(pack('g*', 1, 1, 1, 1))->view(DType::Float32, [4]);
 /* tensors of one size made and dropped in turn, each in a graph of one structure (one compiled executable): every result is its own tensor's */
@@ -23,7 +24,7 @@ $v = Buffer::fromString(pack('g*', ...array_map(fn() => mt_rand(-1000, 1000) / 1
 $p = Buffer::fromString(pack('q*', 0, 7, 513, 1000, 4096))->view(DType::Int64, [5]);
 $worst = 0.0;
 foreach ([10000.0, 500000.0, 1e6, 20000.0, 10000.0, 500000.0] as $theta) {
-    $g = new Graph(['y' => Skein\rope(new Input('v', DType::Float32, [1, 4, 5, 32]), new Input('p', DType::Int64, [5]), $theta, 32)]);
+    $g = new Graph(['y' => new Rope(new Input('v', DType::Float32, [1, 4, 5, 32]), new Input('p', DType::Int64, [5]), $theta, 32)]);
     $a = (new Skein\Project(backend: 'pjrt'))->compute($g, ['v' => $v, 'p' => $p])[0]->to(Buffers\CpuDevice::get())->toArray();
     $b = (new Skein\Project(backend: 'reference'))->compute($g, ['v' => $v, 'p' => $p])[0]->toArray();
     $fa = []; array_walk_recursive($a, function ($q) use (&$fa) { $fa[] = $q; });

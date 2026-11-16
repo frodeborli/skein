@@ -13,6 +13,6 @@ final class GroupNorm extends Expression
     {
         $this->weight = new Parameter(init\constant([$channels], 1.0), $name === null ? null : "$name.weight");
         $this->bias = new Parameter(init\constant([$channels], 0.0), $name === null ? null : "$name.bias");
-        parent::__construct($input, group_norm(internal\hole_like($input), $groups, $this->weight, $this->bias, $eps));
+        parent::__construct($input, new \Skein\nn\functional\GroupNorm(internal\hole_like($input), $groups, $this->weight, $this->bias, $eps));
     }
 }

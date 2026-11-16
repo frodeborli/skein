@@ -1,6 +1,7 @@
 <?php
 /** A tiny test harness: t('name', fn() => ...) runs a case, check()/close() assert. Run: php -d extension=... tests/run.php [filter] */
 use Buffers\{Buffer, DType, Tensor};
+use Skein\Contiguous;
 
 /* the autoloader must load every file composer.json lists (vendor/ is not in git: a checkout or a copy keeps an old one, and tests of the
  * functions it misses fail as undefined): regenerated here when it does not */
@@ -67,7 +68,7 @@ function I(array $flat, ?array $shape = null, DType $dt = DType::Int64): Tensor
 function flat(Tensor|Skein\Expression $x): array
 {
     $t = $x instanceof Tensor ? $x : P()->compute($x);
-    $t = P()->compute(Skein\contiguous($t));
+    $t = P()->compute(new Contiguous($t));
     $out = [];
     $walk = function ($v) use (&$out, &$walk) {
         if (is_array($v)) { foreach ($v as $e) { $walk($e); } } else { $out[] = $v; }

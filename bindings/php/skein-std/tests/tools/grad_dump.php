@@ -10,6 +10,7 @@ require __DIR__ . '/../../vendor/autoload.php';
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Graph, Input};
 use Skein\train\{AdamW, Parameters};
+use Skein\{Arange, Attention, AttentionKv, Cast, CausalConv1d, Contiguous, CrossEntropy, Exp, GatedDeltaRule, Gelu, LayerNorm, Less, MatMul, Mul, Neg, Reshape, RmsNorm, Rope, Sigmoid, Silu, Slice, Softmax, Softplus, Sum};
 
 $out = $argv[1] ?? die("usage: grad_dump.php <out dir> [backend ...] [--train]\n");
 $backends = array_values(array_filter(array_slice($argv, 2), fn($a) => $a[0] !== '-')) ?: ['reference'];
@@ -33,7 +34,7 @@ function write_safetensors(string $file, array $tensors, array $meta = []): void
     foreach ($tensors as $name => $t) {
         $t = $t instanceof Expression ? Skein\Project::default()->compute($t) : $t;
         $t = $t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get());
-        $b = Skein\Project::default()->compute(Skein\contiguous($t))->buffer->toString();
+        $b = Skein\Project::default()->compute(new Contiguous($t))->buffer->toString();
         $h[$name] = ['dtype' => $codes[$t->dtype->name], 'shape' => $t->shape->toArray(), 'data_offsets' => [strlen($data), strlen($data) + strlen($b)]];
         $data .= $b;
     }
@@ -59,41 +60,41 @@ function i64(array $v): Tensor
 mt_srand(11);
 $st0 = [];   /* the weights of each case's loss, shared by every backend */
 $cases = [
-    'rms_norm' => [['x' => r64([2, 3, 8]), 'w' => r64([8])], fn($i) => [Skein\rms_norm($i['x'], $i['w'], 1e-6)], []],
-    'rms_norm_offset' => [['x' => r64([2, 3, 8]), 'w' => r64([8])], fn($i) => [Skein\rms_norm($i['x'], $i['w'], 1e-6, true)], []],
-    'layer_norm' => [['x' => r64([3, 8]), 'w' => r64([8]), 'b' => r64([8])], fn($i) => [Skein\layer_norm($i['x'], $i['w'], $i['b'], 1e-5)], []],
-    'softmax' => [['x' => r64([3, 7], 3)], fn($i) => [Skein\softmax($i['x'], -1)], []],
-    'silu' => [['x' => r64([4, 6], 4)], fn($i) => [Skein\silu($i['x'])], []],
-    'gelu' => [['x' => r64([4, 6], 4)], fn($i) => [Skein\gelu($i['x'])], []],
-    'gelu_tanh' => [['x' => r64([4, 6], 4)], fn($i) => [Skein\gelu($i['x'], true)], []],
-    'softplus' => [['x' => r64([4, 6], 6)], fn($i) => [Skein\softplus($i['x'])], []],
-    'rope' => [['x' => r64([1, 2, 3, 8])], fn($i) => [Skein\rope($i['x'], i64([0, 5, 40]), 10000.0)], ['positions' => '0,5,40', 'theta' => 10000.0, 'rd' => 0, 'interleaved' => 0]],
-    'rope_partial_pairs' => [['x' => r64([1, 2, 3, 8])], fn($i) => [Skein\rope($i['x'], i64([1, 2, 3]), 500.0, 4, true)], ['positions' => '1,2,3', 'theta' => 500.0, 'rd' => 4, 'interleaved' => 1]],
-    'attention' => [['q' => r64([1, 4, 3, 8]), 'k' => r64([1, 2, 5, 8]), 'v' => r64([1, 2, 5, 6])], fn($i) => [Skein\attention($i['q'], $i['k'], $i['v'])], []],
+    'rms_norm' => [['x' => r64([2, 3, 8]), 'w' => r64([8])], fn($i) => [new RmsNorm($i['x'], $i['w'], 1e-6)], []],
+    'rms_norm_offset' => [['x' => r64([2, 3, 8]), 'w' => r64([8])], fn($i) => [new RmsNorm($i['x'], $i['w'], 1e-6, true)], []],
+    'layer_norm' => [['x' => r64([3, 8]), 'w' => r64([8]), 'b' => r64([8])], fn($i) => [new LayerNorm($i['x'], $i['w'], $i['b'], 1e-5)], []],
+    'softmax' => [['x' => r64([3, 7], 3)], fn($i) => [new Softmax($i['x'], -1)], []],
+    'silu' => [['x' => r64([4, 6], 4)], fn($i) => [new Silu($i['x'])], []],
+    'gelu' => [['x' => r64([4, 6], 4)], fn($i) => [new Gelu($i['x'])], []],
+    'gelu_tanh' => [['x' => r64([4, 6], 4)], fn($i) => [new Gelu($i['x'], true)], []],
+    'softplus' => [['x' => r64([4, 6], 6)], fn($i) => [new Softplus($i['x'])], []],
+    'rope' => [['x' => r64([1, 2, 3, 8])], fn($i) => [new Rope($i['x'], i64([0, 5, 40]), 10000.0)], ['positions' => '0,5,40', 'theta' => 10000.0, 'rd' => 0, 'interleaved' => 0]],
+    'rope_partial_pairs' => [['x' => r64([1, 2, 3, 8])], fn($i) => [new Rope($i['x'], i64([1, 2, 3]), 500.0, 4, true)], ['positions' => '1,2,3', 'theta' => 500.0, 'rd' => 4, 'interleaved' => 1]],
+    'attention' => [['q' => r64([1, 4, 3, 8]), 'k' => r64([1, 2, 5, 8]), 'v' => r64([1, 2, 5, 6])], fn($i) => [new Attention($i['q'], $i['k'], $i['v'])], []],
     'attention_masked' => [['q' => r64([1, 4, 3, 8]), 'k' => r64([1, 2, 5, 8]), 'v' => r64([1, 2, 5, 6])],
-        fn($i) => [Skein\attention($i['q'], $i['k'], $i['v'], Skein\less(Skein\reshape(Skein\arange(0, 3), [3, 1]) + 2, Skein\reshape(Skein\arange(0, 5), [1, 5])))], ['offset' => 2]],
+        fn($i) => [new Attention($i['q'], $i['k'], $i['v'], new Less(new Reshape(new Arange(0, 3), [3, 1]) + 2, new Reshape(new Arange(0, 5), [1, 5])))], ['offset' => 2]],
     'attention_kv' => [['q' => r64([1, 3, 32]), 'k' => r64([1, 3, 16]), 'v' => r64([1, 3, 16]), 'kc' => r64([1, 2, 9, 8]), 'vc' => r64([1, 2, 9, 8])],
-        fn($i) => Skein\attention_kv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], i64([4]), 4, 2), ['pos' => 4, 'heads' => 4, 'kv_heads' => 2, 'window' => 0, 'layout' => 'heads']],
+        fn($i) => array_values((new AttentionKv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], i64([4]), 4, 2))->results), ['pos' => 4, 'heads' => 4, 'kv_heads' => 2, 'window' => 0, 'layout' => 'heads']],
     'attention_kv_positions_window' => [['q' => r64([1, 3, 32]), 'k' => r64([1, 3, 16]), 'v' => r64([1, 3, 16]), 'kc' => r64([1, 9, 2, 8]), 'vc' => r64([1, 9, 2, 8])],
-        fn($i) => Skein\attention_kv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], i64([4]), 4, 2, null, 3, 'positions'), ['pos' => 4, 'heads' => 4, 'kv_heads' => 2, 'window' => 3, 'layout' => 'positions']],
+        fn($i) => array_values((new AttentionKv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], i64([4]), 4, 2, null, 3, 'positions'))->results), ['pos' => 4, 'heads' => 4, 'kv_heads' => 2, 'window' => 3, 'layout' => 'positions']],
     'gated_delta_rule' => [['q' => r64([1, 5, 2, 8]), 'k' => r64([1, 5, 2, 8]), 'v' => r64([1, 5, 4, 4]), 'a' => r64([1, 5, 4], 0.5), 'b' => r64([1, 5, 4], 0.5), 's' => r64([1, 4, 8, 4], 0.3)],
-        fn($i) => Skein\gated_delta_rule($i['q'], $i['k'], $i['v'], Skein\neg(Skein\exp($i['a'])), Skein\sigmoid($i['b']), $i['s']), []],
+        fn($i) => array_values((new GatedDeltaRule($i['q'], $i['k'], $i['v'], new Neg(new Exp($i['a'])), new Sigmoid($i['b']), $i['s']))->results), []],
     'gated_delta_rule_t1' => [['q' => r64([1, 1, 2, 8]), 'k' => r64([1, 1, 2, 8]), 'v' => r64([1, 1, 4, 4]), 'a' => r64([1, 1, 4], 0.5), 'b' => r64([1, 1, 4], 0.5), 's' => r64([1, 4, 8, 4], 0.3)],
-        fn($i) => Skein\gated_delta_rule($i['q'], $i['k'], $i['v'], Skein\neg(Skein\exp($i['a'])), Skein\sigmoid($i['b']), $i['s']), []],
-    'causal_conv1d' => [['x' => r64([1, 3, 6]), 's' => r64([1, 6, 3]), 'w' => r64([6, 4])], fn($i) => Skein\causal_conv1d($i['x'], $i['s'], $i['w'], true), []],
-    'matmul' => [['a' => r64([2, 3, 4]), 'b' => r64([4, 5])], fn($i) => [Skein\matmul($i['a'], $i['b'])], []],
-    'cross_entropy' => [['x' => r64([5, 11], 3)], fn($i) => [Skein\cross_entropy($i['x'], i64([0, 10, 3, 3, 7]))], ['targets' => '0,10,3,3,7']],
+        fn($i) => array_values((new GatedDeltaRule($i['q'], $i['k'], $i['v'], new Neg(new Exp($i['a'])), new Sigmoid($i['b']), $i['s']))->results), []],
+    'causal_conv1d' => [['x' => r64([1, 3, 6]), 's' => r64([1, 6, 3]), 'w' => r64([6, 4])], fn($i) => array_values((new CausalConv1d($i['x'], $i['s'], $i['w'], true))->results), []],
+    'matmul' => [['a' => r64([2, 3, 4]), 'b' => r64([4, 5])], fn($i) => [new MatMul($i['a'], $i['b'])], []],
+    'cross_entropy' => [['x' => r64([5, 11], 3)], fn($i) => [new CrossEntropy($i['x'], i64([0, 10, 3, 3, 7]))], ['targets' => '0,10,3,3,7']],
 ];
 $st = []; $meta = []; $per = [];
 foreach ($cases as $name => [$vals, $f, $attrs]) {
     foreach ($backends as $backend) {   /* the same in Float32 on each backend: its inputs (rounded) and gradients */
         if ($backend === 'reference') continue;
-        $v32 = array_map(fn($t) => $t->dtype === DType::Float64 ? Skein\internal\reference()->compute(new Graph([Skein\cast($t, DType::Float32)]))[0] : $t, $vals);
+        $v32 = array_map(fn($t) => $t->dtype === DType::Float64 ? Skein\internal\reference()->compute(new Graph([new Cast($t, DType::Float32)]))[0] : $t, $vals);
         $in32 = [];
         foreach ($v32 as $k => $t) $in32[$k] = new Input($k, $t->dtype, $t->shape->toArray());
         $loss = null;
         foreach ($f($in32) as $j => $o) {
-            $term = Skein\sum(Skein\mul($o, Skein\internal\reference()->compute(new Graph([Skein\cast($st0["$name/R/$j"] ??= r64(Skein\internal\reference()->compute(new Graph([$o]), $v32)[0]->shape->toArray()), DType::Float32)]))[0]));
+            $term = new Sum(new Mul($o, Skein\internal\reference()->compute(new Graph([new Cast($st0["$name/R/$j"] ??= r64(Skein\internal\reference()->compute(new Graph([$o]), $v32)[0]->shape->toArray()), DType::Float32)]))[0]));
             $loss = $loss === null ? $term : $loss + $term;
         }
         $gs = Skein\grad($loss, $in32);
@@ -111,7 +112,7 @@ foreach ($cases as $name => [$vals, $f, $attrs]) {
     foreach ($outs as $j => $o) {
         $r = $st0["$name/R/$j"] ??= r64(Skein\Project::default()->compute(new Graph([$o]), $vals)[0]->shape->toArray());
         $st["$name/R/$j"] = $r;
-        $term = Skein\sum(Skein\mul($o, $r));
+        $term = new Sum(new Mul($o, $r));
         $loss = $loss === null ? $term : $loss + $term;
     }
     $gs = Skein\grad($loss, $ins);
@@ -132,7 +133,7 @@ foreach (['llama-tiny', 'qwen3_5-tiny'] as $model) {
         $P = new Parameters($dir);
         $m = Skein\models\load($dir, weights: $P);
         $logits = $m->forward($T)->outputs['logits'];
-        $loss = Skein\cross_entropy(Skein\slice($logits, [[0, $T - 1]]), new Input('targets', DType::Int64, [$T - 1]));
+        $loss = new CrossEntropy(new Slice($logits, [[0, $T - 1]]), new Input('targets', DType::Int64, [$T - 1]));
         $data = ['tokens' => i64($tokens), 'targets' => i64(array_slice($tokens, 1))];
         $gs = Skein\grad($loss, $P->inputs);
         $g = new Graph(['loss' => $loss] + $gs);

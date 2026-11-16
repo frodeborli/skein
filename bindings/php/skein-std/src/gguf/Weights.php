@@ -5,7 +5,7 @@ use Buffers\DType;
 
 /**
  * The tensors of a GGUF file under the names of the Hugging Face checkpoint that the model builders read (model.layers.N.self_attn.q_proj.weight ...), mapped:
- * dense ones (F32, F16, BF16) as read-only Tensors, block-quantised ones (Q4_0, Q4_1, Q5_0, Q8_0, Q4_K) as Skein\quantized() Expressions over their bytes, which
+ * dense ones (F32, F16, BF16) as read-only Tensors, block-quantised ones (Q4_0, Q4_1, Q5_0, Q8_0, Q4_K) as Skein\Quantized Expressions over their bytes, which
  * converted() dequantises in the graph. config() is the configuration a config.json would give; tokenizer() the tokenizer of the metadata.
  */
 final class Weights extends \Skein\safetensors\Weights

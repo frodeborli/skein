@@ -2,8 +2,7 @@
 namespace Skein\models;
 
 use Buffers\DType;
-use Skein\{Expression, Graph, Input};
-use function Skein\{scan, rope, argmax, attention, attention_kv, cast, equal, iota, less, permute_dims, reshape, rms_norm, take, topk};
+use Skein\{Arange, Argmax, Attention, AttentionKv, Cast, Expression, Graph, Input, Iota, MatMul, NotEqual, PermuteDims, Reshape, RmsNorm, Rope, Scan, Slice, Take, TopkIndices, TopkValues};
 
 /**
  * The Llama family: RMSNorm, rotary embeddings, grouped-query attention, a gated SiLU MLP (Llama 2/3, SmolLM2, Mistral, Qwen2/3 without the biases and the QK norm...). Weights as in
@@ -96,11 +95,11 @@ class Llama extends CausalLM
         if ($embedInGraph && $slots) {
             $token = new Input('tokens', DType::Int64, ['batch', 'seq']);
             [$b, $t] = [$token->shape[0], $token->shape[1]];
-            $x = \Skein\tap(take($this->weights->converted($this->embeddingName(), $this->dtype), $token, 0), 'embed');   // [B, T, hidden]
+            $x = \Skein\tap(new Take($this->weights->converted($this->embeddingName(), $this->dtype), $token, 0), 'embed');   // [B, T, hidden]
         } elseif ($embedInGraph) {
             $token = new Input('tokens', DType::Int64, $batch ? [$batch, $t ?? 'seq'] : [$t ?? 'seq']);
             if ($sym) $t = $token->shape[0];
-            $x = \Skein\tap(reshape(take($this->weights->converted($this->embeddingName(), $this->dtype), $batch ? reshape($token, [$b * $t]) : $token, 0), [$b, $t, $this->hiddenSize()]), 'embed');
+            $x = \Skein\tap(new Reshape(new Take($this->weights->converted($this->embeddingName(), $this->dtype), $batch ? new Reshape($token, [$b * $t]) : $token, 0), [$b, $t, $this->hiddenSize()]), 'embed');
         } else {
             $x = new Input('embeds', $this->dtype, [$slots ? 'batch' : 1, $t ?? 'seq', $this->hiddenSize()]);
             if ($slots) $b = $x->shape[0];
@@ -112,16 +111,16 @@ class Llama extends CausalLM
             $state[$name] = new Input($name, $dt, $shape);
         }
         if ($slots) {   // per row: its position + 0 .. T-1, [B, 1, T] (against q, k [B, H, T, D])
-            $positions = reshape(reshape($position, [$b, 1]) + \Skein\arange(0, $t), [$b, 1, $t]);
+            $positions = new Reshape(new Reshape($position, [$b, 1]) + new Arange(0, $t), [$b, 1, $t]);
         } else {
-            $positions = $train ? iota(1, 0, $t) : reshape($position, [1]) + ($sym ? \Skein\arange(0, $t) : iota(1, 0, $t));       // [T]
+            $positions = $train ? new Iota(1, 0, $t) : new Reshape($position, [1]) + ($sym ? new Arange(0, $t) : new Iota(1, 0, $t));       // [T]
         }
         $docMask = null;
         if ($train && $this->documentMask) {   // packed documents: positions restart per document, attention stays inside a document
             $pos = new Input('positions', DType::Int64, $batch ? [$batch, $t] : [$t]);
             $seg = new Input('segments', DType::Int64, $batch ? [$batch, $t] : [$t]);
-            $positions = $batch ? reshape($pos, [$b, 1, $t]) : $pos;
-            $docMask = $batch ? \Skein\not_equal(reshape($seg, [$b, 1, $t, 1]), reshape($seg, [$b, 1, 1, $t])) : \Skein\not_equal(reshape($seg, [$t, 1]), reshape($seg, [1, $t]));   // masked: another document's keys
+            $positions = $batch ? new Reshape($pos, [$b, 1, $t]) : $pos;
+            $docMask = $batch ? new NotEqual(new Reshape($seg, [$b, 1, $t, 1]), new Reshape($seg, [$b, 1, 1, $t])) : new NotEqual(new Reshape($seg, [$t, 1]), new Reshape($seg, [1, $t]));   // masked: another document's keys
         }
         $pairs = (bool)($c['rope_interleaved'] ?? false);   // GGUF's llama weights: llama.cpp rotates adjacent pairs
         $scaling = [];
@@ -139,48 +138,48 @@ class Llama extends CausalLM
         $out = [];
         $layer = function (Expression $x, string $p, int $l) use ($b, $t, $h, $hk, $d, $eps, $theta, $pairs, $scaling, $positions, $position, $slotsIn, $docMask, $train, &$state, &$out): Expression {
             $r = $x;
-            $n = $this->label(rms_norm($x, $this->w($p . 'input_layernorm.weight'), $eps, castBeforeScale: true), $l, 'attn_norm');
+            $n = $this->label(new RmsNorm($x, $this->w($p . 'input_layernorm.weight'), $eps, castBeforeScale: true), $l, 'attn_norm');
             if ($this->weights->has($this->real($this->prefix . $p . 'self_attn.qkv_proj.weight')) || $this->weights->has($this->real($this->prefix . $p . 'self_attn.qkv_proj.qweight'))) {   // one product for q, k and v (Phi-3)
                 $qkv = $this->linear($n, $p . 'self_attn.qkv_proj');
-                $q = reshape(\Skein\slice($qkv, [[null, null], [null, null], [0, $h * $d]]), [$b, $t, $h, $d]);
-                $k = reshape(\Skein\slice($qkv, [[null, null], [null, null], [$h * $d, ($h + $hk) * $d]]), [$b, $t, $hk, $d]);
-                $vf = \Skein\slice($qkv, [[null, null], [null, null], [($h + $hk) * $d, ($h + 2 * $hk) * $d]]);
+                $q = new Reshape(new Slice($qkv, [[null, null], [null, null], [0, $h * $d]]), [$b, $t, $h, $d]);
+                $k = new Reshape(new Slice($qkv, [[null, null], [null, null], [$h * $d, ($h + $hk) * $d]]), [$b, $t, $hk, $d]);
+                $vf = new Slice($qkv, [[null, null], [null, null], [($h + $hk) * $d, ($h + 2 * $hk) * $d]]);
             } else {
-                $q = reshape($this->linear($n, $p . 'self_attn.q_proj'), [$b, $t, $h, $d]);
-                $k = reshape($this->linear($n, $p . 'self_attn.k_proj'), [$b, $t, $hk, $d]);
+                $q = new Reshape($this->linear($n, $p . 'self_attn.q_proj'), [$b, $t, $h, $d]);
+                $k = new Reshape($this->linear($n, $p . 'self_attn.k_proj'), [$b, $t, $hk, $d]);
                 $vf = null;
             }
             if ($this->weights->has($this->real($this->prefix . $p . 'self_attn.q_norm.weight'))) {   // Qwen3: RMSNorm of every head's query and key
-                $q = rms_norm($q, $this->w($p . 'self_attn.q_norm.weight'), $eps, castBeforeScale: true);
-                $k = rms_norm($k, $this->w($p . 'self_attn.k_norm.weight'), $eps, castBeforeScale: true);
+                $q = new RmsNorm($q, $this->w($p . 'self_attn.q_norm.weight'), $eps, castBeforeScale: true);
+                $k = new RmsNorm($k, $this->w($p . 'self_attn.k_norm.weight'), $eps, castBeforeScale: true);
             }
-            $q = permute_dims($this->label($q, $l, 'q'), [0, 2, 1, 3]);
-            $k = permute_dims($this->label($k, $l, 'k'), [0, 2, 1, 3]);
+            $q = new PermuteDims($this->label($q, $l, 'q'), [0, 2, 1, 3]);
+            $k = new PermuteDims($this->label($k, $l, 'k'), [0, 2, 1, 3]);
             $v = $this->label($vf ?? $this->linear($n, $p . 'self_attn.v_proj'), $l, 'v');
             if ($train) {   // the T tokens attend to each other only: no cache to write or read
-                $vh = permute_dims(reshape($v, [$b, $t, $hk, $d]), [0, 2, 1, 3]);
-                $a = attention(rope($q, $positions, $theta, 0, $pairs, $scaling), rope($k, $positions, $theta, 0, $pairs, $scaling), $vh, $docMask, null, true);
-                $a = reshape(permute_dims($a, [0, 2, 1, 3]), [$b, $t, $h * $d]);
+                $vh = new PermuteDims(new Reshape($v, [$b, $t, $hk, $d]), [0, 2, 1, 3]);
+                $a = new Attention(new Rope($q, $positions, $theta, 0, $pairs, $scaling), new Rope($k, $positions, $theta, 0, $pairs, $scaling), $vh, $docMask, null, true);
+                $a = new Reshape(new PermuteDims($a, [0, 2, 1, 3]), [$b, $t, $h * $d]);
             } else {
-                $q = reshape(permute_dims(rope($q, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [$b, $t, $h * $d]);
-                $k = reshape(permute_dims(rope($k, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [$b, $t, $hk * $d]);
-                [$a, $out["out.k.$l"], $out["out.v.$l"]] = attention_kv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk, null, 0, $this->cacheLayout, $slotsIn);   // [B,T,h*d]; the caches are written in place where the backend can
+                $q = new Reshape(new PermuteDims(new Rope($q, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [$b, $t, $h * $d]);
+                $k = new Reshape(new PermuteDims(new Rope($k, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [$b, $t, $hk * $d]);
+                $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk, null, 0, $this->cacheLayout, $slotsIn);   // [B,T,h*d]; the caches are written in place where the backend can
+                [$out["out.k.$l"], $out["out.v.$l"]] = [$a->kCache, $a->vCache];
             }
             $x = $r + $this->label($this->linear($this->label($a, $l, 'attention'), $p . 'self_attn.o_proj'), $l, 'attn');
             $r = $x;
-            $n = $this->label(rms_norm($x, $this->w($p . 'post_attention_layernorm.weight'), $eps, castBeforeScale: true), $l, 'mlp_norm');
+            $n = $this->label(new RmsNorm($x, $this->w($p . 'post_attention_layernorm.weight'), $eps, castBeforeScale: true), $l, 'mlp_norm');
             return $this->label($r + $this->label($this->mlp($n, $p . 'mlp.'), $l, 'mlp'), $l, 'out');
         };
         $stack = $train && $this->layers() > 1 && $this->denseLayers();
         if ($stack && ($this->scanLayers || $this->checkpointLayers)) {   // one loop over the stacked layers (the body: layer "*")
-            [$c] = scan(function (array $c, callable $row) use ($layer) {
+            $x = (new Scan(function (array $c, callable $row) use ($layer) {
                 $this->row = \Closure::fromCallable($row);
                 try { return [['x' => $layer($c['x'], 'layers.*.', -1)], []]; } finally { $this->row = null; }
-            }, ['x' => $x], $this->layers(), false, $this->checkpointLayers);
-            $x = $c['x'];
+            }, ['x' => $x], $this->layers(), false, $this->checkpointLayers))->carries['x'];
         } elseif ($stack && $this->weights instanceof \Skein\train\Parameters) {   // trained weights stacked (one AdamW update per kind of weight), each layer its row
             for ($l = 0; $l < $this->layers(); $l++) {
-                $this->row = \Closure::fromCallable(fn($s) => reshape(\Skein\slice($s, [[$l, $l + 1]]), array_slice($s->shape->toArray(), 1)));
+                $this->row = \Closure::fromCallable(fn($s) => new Reshape(new Slice($s, [[$l, $l + 1]]), array_slice($s->shape->toArray(), 1)));
                 try { $x = $layer($x, 'layers.*.', $l); } finally { $this->row = null; }
             }
         } else {
@@ -190,21 +189,21 @@ class Llama extends CausalLM
             return $this->describe(new Graph($out));
         }
         if ($sym) {   // the last token's logits only (the batch form: one row of logits per sequence)
-            $x = take($x, reshape($t - 1, [1]), 1);
+            $x = new Take($x, new Reshape($t - 1, [1]), 1);
             $t = $slots ? $b : 1;
         }
-        $x = \Skein\tap(rms_norm($x, $this->w('norm.weight'), $eps, castBeforeScale: true), 'norm');
+        $x = \Skein\tap(new RmsNorm($x, $this->w('norm.weight'), $eps, castBeforeScale: true), 'norm');
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
         $headW = $this->weights->converted($headName, $this->dtype);
         $lshape = $batch ? [$batch, $t, $this->vocabSize()] : [$t, $this->vocabSize()];
         $logits = $this->productDtype
-            ? cast(reshape(\Skein\matmul(cast($x, $this->productDtype), permute_dims(cast($headW, $this->productDtype), [1, 0])), $lshape), DType::Float32)
-            : cast(reshape(\Skein\matmul($this->act($x, $headName), permute_dims($headW, [1, 0])), $lshape), DType::Float32);
+            ? new Cast(new Reshape(new MatMul(new Cast($x, $this->productDtype), new PermuteDims(new Cast($headW, $this->productDtype), [1, 0])), $lshape), DType::Float32)
+            : new Cast(new Reshape(new MatMul($this->act($x, $headName), new PermuteDims($headW, [1, 0])), $lshape), DType::Float32);
         $extra = [];
         if ($sampleK > 0) {
-            [$extra['top.values'], $extra['top.indices']] = topk($logits, $sampleK, -1);
+            $extra = ['top.values' => new TopkValues($logits, $sampleK, -1), 'top.indices' => new TopkIndices($logits, $sampleK, -1)];
         }
         $logits = \Skein\tap($logits, 'logits');
-        return $this->describe(new Graph(['logits' => $logits, 'next' => argmax($logits, -1)] + $extra + $out));
+        return $this->describe(new Graph(['logits' => $logits, 'next' => new Argmax($logits, -1)] + $extra + $out));
     }
 }

@@ -6,12 +6,13 @@ ggml: placement() of a graph whose argmax only the plugin's pattern runs (the st
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\{arange, cast, equal, matmul, max, neg, reshape, where};
+use Skein\{Arange, Cast, Equal, MatMul, Max, Neg, Reshape, Where};
+
 $n = 4096;
 $x = new Input('x', DType::Float32, [1, 64]);
-$l = matmul($x, new Input('w', DType::Float32, [64, $n]));
-$idx = reshape(arange(0, $n, 1, DType::Int32), [1, $n]);
-$graph = new Graph(['i' => cast(neg(max(neg(where(equal($l, max($l, -1, true)), $idx, $n)), -1)), DType::Int64)]);
+$l = new MatMul($x, new Input('w', DType::Float32, [64, $n]));
+$idx = new Reshape(new Arange(0, $n, 1, DType::Int32), [1, $n]);
+$graph = new Graph(['i' => new Cast(new Neg(new Max(new Neg(new Where(new Equal($l, new Max($l, -1, true)), $idx, $n)), -1)), DType::Int64)]);
 mt_srand(9);
 $in = ['x' => Buffer::fromString(pack('g*', ...array_map(fn() => mt_rand() / mt_getrandmax() - 0.5, range(1, 64))))->view(DType::Float32, [1, 64]),
     'w' => Buffer::fromString(pack('g*', ...array_map(fn() => mt_rand() / mt_getrandmax() - 0.5, range(1, 64 * $n))))->view(DType::Float32, [64, $n])];

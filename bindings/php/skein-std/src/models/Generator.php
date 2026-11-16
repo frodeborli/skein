@@ -2,7 +2,7 @@
 namespace Skein\models;
 
 use Buffers\{Buffer, DType, Tensor};
-use Skein\Graph;
+use Skein\{Cast, Contiguous, Full, Graph, Reshape};
 
 /**
  * Runs a model over one graph, CausalLM::decoder(): the prompt goes through it a chunk at a time, then one token at a time. It owns the state tensors (key/value caches,
@@ -21,10 +21,31 @@ use Skein\Graph;
  * come first served: when every slot is taken, the generate() waits (inside a Fiber, through the waiter, Skein\waiter()) until one is free. The runs of
  * concurrent generate() calls in fibers coalesce into batches (dynamic batching, up to the model's maxBatch rows a run: CausalLM::__construct()). A generator without fibers
  * runs its sequences one after another. step(), feed() and reset() are for the one sequence of a generator without slots.
+ *
+ * @property-read int $position the tokens of the one sequence so far (step(), feed())
+ * @property-read int $chunk the prompt's tokens per run
+ * @property-read int $rounds rounds after the prompt (drafts: acceptance = accepted / (rounds * k))
+ * @property-read int $accepted the drafts those rounds accepted
+ * @property-read int $slots slot pools: the number of slots (0: none)
+ * @property-read int $admitted slot pools: the sequences that took a slot
+ * @property-read int $maxBatchTokens slot pools: the tokens of a coalesced run at most (0: no cap)
  */
 final class Generator
 {
-    public private(set) int $position = 0;
+    /** the counters above, read-only outside the class (the properties are private: written only here) */
+    private const READABLE = ['position', 'chunk', 'rounds', 'accepted', 'slots', 'admitted', 'maxBatchTokens'];
+
+    public function __get(string $name): int
+    {
+        return in_array($name, self::READABLE, true) ? $this->$name : throw new \Error('Undefined property: ' . self::class . '::$' . $name);
+    }
+
+    public function __isset(string $name): bool
+    {
+        return in_array($name, self::READABLE, true);
+    }
+
+    private int $position = 0;
     private Graph $graph;
     private ?array $state = null;
     /** the states a run writes to (null: over the ones it reads); a second set whose roles swap every step */
@@ -47,7 +68,7 @@ final class Generator
     private bool $embedInGraph;
     private ?Graph $embedGraph = null;
     /** the prompt goes through decoder() this many tokens at a time (the remainder in one run, or, $bucketed, in runs of powers of two) */
-    public private(set) int $chunk = 512;
+    private int $chunk = 512;
     /** the backend compiles per shape (pjrt): T only from a few sizes (the chunk, powers of two, 1) */
     private bool $bucketed = false;
     /** per T > 1: the tokens (or embeds) tensor of that size at a fixed address */
@@ -245,8 +266,8 @@ final class Generator
     private ?Tensor $nextTokensT = null;
     private ?Tensor $nextPositionT = null;
     /** rounds after the prompt, and the drafts they accepted (acceptance = accepted / (rounds * k)) */
-    public private(set) int $rounds = 0;
-    public private(set) int $accepted = 0;
+    private int $rounds = 0;
+    private int $accepted = 0;
 
     private function initSpeculative(int $k, string $backend, array $opts): void
     {
@@ -330,12 +351,12 @@ final class Generator
     }
 
     /** slot pools: the number of slots (0: none), the free ones (lowest first), the generate() calls waiting for one (first come first served) */
-    public private(set) int $slots = 0;
+    private int $slots = 0;
     private array $freeSlots = [];
     /** @var list<array{resource, resource}> */
     private array $slotWaiters = [];
     /** slot pools: the sequences that took a slot, in the order they took it (Generator::$admitted: tests and statistics) */
-    public private(set) int $admitted = 0;
+    private int $admitted = 0;
 
     /** the step graph it runs (Graph::memory(), Graph::reside(): its weights are the model's, shared with its other graphs) */
     public function graph(): Graph
@@ -376,7 +397,7 @@ final class Generator
     }
 
     /** slot pools: the tokens of a coalesced run at most (max_batch_tokens: the model's setting, else what the device's memory holds; 0: no cap), and the most of a prompt per run */
-    public private(set) int $maxBatchTokens = 0;
+    private int $maxBatchTokens = 0;
 
     /** the memory of the generator's device (0: unknown) */
     private function deviceMemory(string $backend): int
@@ -612,7 +633,7 @@ final class Generator
             $inputs['tokens'] = Buffer::fromString(pack('q*', ...$tokens))->view(DType::Int64, [1, $n]);
         } else {
             $rows = $this->model->weights->rows($this->model->embeddingTable(), $tokens, [1, $n, $this->model->hiddenSize()]);
-            if ($rows->dtype !== $this->model->dtype) $rows = \Skein\internal\reference()->compute(new Graph(['e' => \Skein\cast($rows, $this->model->dtype)]))[0];
+            if ($rows->dtype !== $this->model->dtype) $rows = \Skein\internal\reference()->compute(new Graph(['e' => new Cast($rows, $this->model->dtype)]))[0];
             $inputs['embeds'] = $rows;
         }
         $into = [];
@@ -651,7 +672,7 @@ final class Generator
         if ($this->device && $this->io === null && $this->source->setting('project') !== null && $this->mtpK === 0 && $this->slots === 0) {
             // a model in a project: the states are zeroed by a run of the project, in its turn (a copy to the device would wait, blocking
             // every fiber, for the run in flight there)
-            $this->zeroGraph ??= $this->model->addTo(new Graph(array_map(fn(Tensor $t) => \Skein\full($t->shape->toArray(), 0, $t->dtype), $this->state)),
+            $this->zeroGraph ??= $this->model->addTo(new Graph(array_map(fn(Tensor $t) => new Full($t->shape->toArray(), 0, $t->dtype), $this->state)),
                 ['backend' => 'ggml', 'options' => ['device' => $this->device->name]]);
             $this->project->computeInto($this->zeroGraph, $this->state, []);
             return;
@@ -668,11 +689,11 @@ final class Generator
         $h = $this->model->hiddenSize();
         $dt = $this->model->dtype;
         if ($row->dtype === $dt) {
-            return \Skein\reshape($row, [1, 1, $h])->compute();
+            return (new Reshape($row, [1, 1, $h]))->compute();
         }
         $this->embedGraph ??= (function () use ($row, $h, $dt) {
             $x = new \Skein\Input('row', $row->dtype, [$h]);
-            return new Graph(['e' => \Skein\cast(\Skein\reshape($x, [1, 1, $h]), $dt)]);   // computed by the reference backend: a row is 10 KB
+            return new Graph(['e' => new Cast(new Reshape($x, [1, 1, $h]), $dt)]);   // computed by the reference backend: a row is 10 KB
         })();
         return \Skein\internal\reference()->compute($this->embedGraph, ['row' => $row])[0];
     }
@@ -719,7 +740,7 @@ final class Generator
         } else {
             $rows = $n === 1 ? $this->embedRow($tokens[0])
                 : $this->model->weights->rows($this->model->embeddingTable(), $tokens, [1, $n, $this->model->hiddenSize()]);   // (read and dequantised in one go)
-            if ($n > 1 && $rows->dtype !== $this->model->dtype) $rows = \Skein\internal\reference()->compute(new Graph(['e' => \Skein\cast($rows, $this->model->dtype)]))[0];
+            if ($n > 1 && $rows->dtype !== $this->model->dtype) $rows = \Skein\internal\reference()->compute(new Graph(['e' => new Cast($rows, $this->model->dtype)]))[0];
             $this->put($this->embedsOf($n), $rows);
             $inputs['embeds'] = $this->embedsOf($n);
         }
@@ -860,6 +881,6 @@ final class Generator
             return $sampler->sampleCandidates(...$this->candidates());
         }
         $this->step($token, true);
-        return $sampler->sample(\Skein\contiguous($this->logits())->compute());
+        return $sampler->sample((new Contiguous($this->logits()))->compute());
     }
 }

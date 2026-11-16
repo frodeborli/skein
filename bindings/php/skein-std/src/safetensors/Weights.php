@@ -2,21 +2,21 @@
 namespace Skein\safetensors;
 
 use Buffers\{Buffer, DType, Tensor};
-use Skein\Expression;
+use Skein\{Cast, Concat, Contiguous, Expression, Quantized, Reshape, Take};
 
 /**
  * The tensors of a safetensors model (one file, or the shards named by model.safetensors.index.json), as read-only Tensors over memory mapped files: nothing is read until it is used,
  * and the page cache is shared with every other process that maps the same weights. libskein reads the files (Skein\tensors_info(), Skein\load()): the tensors of a
  * quantised layout (AWQ, GPTQ, compressed-tensors, FP8 with scales, MXFP4, NVFP4, MLX) are one tensor under the dense name, whose Expression quantized() is (a block format
  * where it holds the values, else the dequantisation) and converted() casts; their stored parts stay readable by get(). A subclass gives other files' tensors the same way
- * (Skein\gguf\Weights), including block-quantised ones, which are Expressions (Skein\quantized()) that converted() dequantises.
+ * (Skein\gguf\Weights), including block-quantised ones, which are Expressions (Skein\Quantized) that converted() dequantises.
  */
 class Weights
 {
     /** @var array<string, array{file?: string, dtype: ?DType, shape: list<int>, offset?: int, length?: int, dtypeName: string, quant?: string, layout?: string}> quant: a GGUF block format; layout: a quantised layout libskein reads */
     protected array $entries = [];
     /** @var array<string, array<string, string>> the __metadata__ of each file */
-    public private(set) array $metadata = [];
+    public readonly array $metadata;
     /** @var ?list<string> the names load() gives (the stored parts of the quantised layouts are left out); null: every entry */
     private ?array $names = null;
     /** @var array<string, Tensor> */
@@ -27,6 +27,7 @@ class Weights
     {
         if ($entries !== null) {
             $this->entries = $entries;
+            $this->metadata = [];
             return;
         }
         $info = \Skein\tensors_info($path);
@@ -89,20 +90,20 @@ class Weights
     /** @var array<string, Expression> */
     private array $quantized = [];
 
-    /** a block-quantised tensor as an Expression over its mapped bytes (Skein\quantized()): only cast() reads it; a quantised layout: libskein's Expression of it (Skein\load()) */
+    /** a block-quantised tensor as an Expression over its mapped bytes (Skein\Quantized): only cast() reads it; a quantised layout: libskein's Expression of it (Skein\load()) */
     public function quantized(string $name): Expression
     {
         $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
         if (isset($e['layout'])) {
             return $this->quantized[$name] ??= (function () use ($name) {
                 $v = \Skein\load($this->path, ['names' => [$name]])->outputs[$name];
-                return $v instanceof Expression ? $v : \Skein\contiguous($v);
+                return $v instanceof Expression ? $v : new Contiguous($v);
             })();
         }
         if (!isset($e['quant'])) {
             throw new \LogicException("'$name' is not block-quantised");
         }
-        return $this->quantized[$name] ??= \Skein\quantized(Buffer::fromFile($e['file'], $e['offset'], $e['length'])->view(DType::UInt8, [$e['length']]), $e['quant'], $e['shape']);
+        return $this->quantized[$name] ??= new Quantized(Buffer::fromFile($e['file'], $e['offset'], $e['length'])->view(DType::UInt8, [$e['length']]), $e['quant'], $e['shape']);
     }
 
     /** @var array<string, true> tensors given by withTensors() (not the file's: never in the conversion cache) */
@@ -161,7 +162,7 @@ class Weights
     public function converted(string $name, DType $dtype): Tensor|Expression
     {
         if (isset($this->entries[$name]['quant']) || isset($this->entries[$name]['layout'])) {
-            return $this->converted[$name . '|' . $dtype->name] ??= \Skein\cast($this->quantized($name), $dtype);
+            return $this->converted[$name . '|' . $dtype->name] ??= new Cast($this->quantized($name), $dtype);
         }
         $t = $this->get($name);
         if ($t->dtype === $dtype) {
@@ -188,8 +189,8 @@ class Weights
         $full = [count($names), ...$shape];
         $bytes = array_product($full) * $dtype->byteSize();
         $make = function () use ($names, $dtype, $shape) {
-            $parts = array_map(fn($n) => \Skein\reshape(\Skein\cast($this->get($n), $dtype), [1, ...$shape]), $names);   // (the file's tensors: not converted(), which a subclass makes parameters of)
-            return \Skein\internal\reference()->compute(new \Skein\Graph(['s' => \Skein\concat($parts, 0)]))[0]->buffer;
+            $parts = array_map(fn($n) => new Reshape(new Cast($this->get($n), $dtype), [1, ...$shape]), $names);   // (the file's tensors: not converted(), which a subclass makes parameters of)
+            return \Skein\internal\reference()->compute(new \Skein\Graph(['s' => new Concat($parts, 0)]))[0]->buffer;
         };
         $replaced = false;
         foreach ($names as $n) $replaced = $replaced || isset($this->replaced[$n]);
@@ -253,8 +254,8 @@ class Weights
         $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
         if (isset($e['layout'])) {   /* a quantised layout: its rows of the Expression */
             $idx = Buffer::fromString(pack('q*', ...$rows))->view(DType::Int64, [count($rows)]);
-            $v = \Skein\internal\reference()->compute(new \Skein\Graph(['r' => \Skein\cast(\Skein\take($this->quantized($name), $idx, 0), DType::Float32)]))[0];
-            return $shape === null ? $v : \Skein\contiguous(\Skein\reshape($v, $shape))->compute();
+            $v = \Skein\internal\reference()->compute(new \Skein\Graph(['r' => new Cast(new Take($this->quantized($name), $idx, 0), DType::Float32)]))[0];
+            return $shape === null ? $v : (new Contiguous(new Reshape($v, $shape)))->compute();
         }
         $bytes = intdiv($e['length'], $e['shape'][0]);
         $fh = fopen($e['file'], 'rb');

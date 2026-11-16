@@ -7,19 +7,19 @@ namespace Skein\gguf;
  */
 final class GgufFile
 {
-    /** the ggml types this package reads: name, block elements, block bytes; the dense ones map to Buffers' DType, the block-quantised ones to Skein\quantized() */
+    /** the ggml types this package reads: name, block elements, block bytes; the dense ones map to Buffers' DType, the block-quantised ones to Skein\Quantized */
     public const TYPES = [
         0 => ['F32', 1, 4], 1 => ['F16', 1, 2], 2 => ['Q4_0', 32, 18], 3 => ['Q4_1', 32, 20], 6 => ['Q5_0', 32, 22], 7 => ['Q5_1', 32, 24],
         8 => ['Q8_0', 32, 34], 10 => ['Q2_K', 256, 84], 11 => ['Q3_K', 256, 110], 12 => ['Q4_K', 256, 144], 13 => ['Q5_K', 256, 176], 14 => ['Q6_K', 256, 210],
         24 => ['I8', 1, 1], 25 => ['I16', 1, 2], 26 => ['I32', 1, 4], 27 => ['I64', 1, 8], 28 => ['F64', 1, 8], 30 => ['BF16', 1, 2],
     ];
 
-    public private(set) int $version;
+    public readonly int $version;
     /** @var array<string, mixed> */
-    public private(set) array $metadata = [];
+    public readonly array $metadata;
     /** @var array<string, array{type: int, typeName: string, shape: list<int>, offset: int, length: int}> shape row-major (the reverse of ggml's ne) */
-    public private(set) array $tensors = [];
-    public private(set) int $dataOffset = 0;
+    public readonly array $tensors;
+    public readonly int $dataOffset;
 
     /** (the file's size: every count, length and offset of the header is checked against it, the file being untrusted input) */
     private int $size = 0;
@@ -38,10 +38,12 @@ final class GgufFile
             }
             $nt = $this->u64($fh);
             $nkv = $this->u64($fh);
+            $metadata = [];
             for ($i = 0; $i < $nkv; $i++) {
                 $key = $this->str($fh);
-                $this->metadata[$key] = $this->value($fh, $this->u32($fh));
+                $metadata[$key] = $this->value($fh, $this->u32($fh));
             }
+            $this->metadata = $metadata;
             $infos = [];
             for ($i = 0; $i < $nt; $i++) {
                 $name = $this->str($fh);
@@ -60,6 +62,7 @@ final class GgufFile
         } finally {
             fclose($fh);
         }
+        $tensors = [];
         foreach ($infos as $name => [$type, $shape, $off]) {
             [$tn, $be, $bb] = self::TYPES[$type] ?? ["type$type", 0, 0];
             $n = 1;
@@ -70,8 +73,9 @@ final class GgufFile
             if ($be && $n % $be) throw new \RuntimeException("$path: the tensor '$name' ($tn) has $n elements, not whole blocks of $be");
             $len = $be ? intdiv($n, $be) * $bb : 0;
             if ($off < 0 || $off > $this->size || $this->dataOffset + $off + $len > $this->size) throw new \RuntimeException("$path: the data of the tensor '$name' lies outside the file");
-            $this->tensors[$name] = ['type' => $type, 'typeName' => $tn, 'shape' => $shape, 'offset' => $this->dataOffset + $off, 'length' => $len];
+            $tensors[$name] = ['type' => $type, 'typeName' => $tn, 'shape' => $shape, 'offset' => $this->dataOffset + $off, 'length' => $len];
         }
+        $this->tensors = $tensors;
     }
 
     /** $n more bytes of the file, which must have them */

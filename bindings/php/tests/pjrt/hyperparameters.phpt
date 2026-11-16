@@ -6,11 +6,12 @@ pjrt: AdamW's hyperparameters and step are inputs (values of the run): new value
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
+use Skein\Adamw;
 $f32 = fn(array $v) => Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, [count($v)]);
 $s = fn(float $x, DType $dt) => Buffer::fromString(pack($dt === DType::Float64 ? 'e' : 'g', $x))->view($dt, []);
 $p = new Input('p', DType::Float32, [4]); $gr = new Input('g', DType::Float32, [4]); $m = new Input('m', DType::Float32, [4]); $v = new Input('v', DType::Float32, [4]);
 $h = []; foreach (['t' => DType::Float32, 'lr' => DType::Float64, 'b1' => DType::Float64, 'b2' => DType::Float64, 'eps' => DType::Float64, 'wd' => DType::Float64] as $k => $dt) $h[$k] = new Input($k, $dt, []);
-[$p2, $m2, $v2] = Skein\adamw($p, $gr, $m, $v, $h['t'], $h['lr'], $h['b1'], $h['b2'], $h['eps'], $h['wd']);
+[$p2, $m2, $v2] = array_values((new Adamw($p, $gr, $m, $v, $h['t'], $h['lr'], $h['b1'], $h['b2'], $h['eps'], $h['wd']))->results);
 $graph = new Graph(['p' => $p2, 'm' => $m2, 'v' => $v2]);
 $pp = new Skein\Project(backend: 'pjrt'); $pref = new Skein\Project(backend: 'reference');
 $base = ['p' => $f32([1, 2, 3, 4]), 'g' => $f32([0.5, -1, 0.25, 2]), 'm' => $f32([0.1, 0.1, 0, -0.2]), 'v' => $f32([0.01, 0.02, 0.03, 0.04])];

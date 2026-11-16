@@ -3,9 +3,9 @@ use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Graph, Input, Parameter};
 use Skein\nn\{Linear, Conv2d, BatchNorm2d, LayerNorm, GroupNorm, LSTM, GRU, TransformerBlock};
 use Skein\train\{Rng, SGD, Trainer};
-use function Skein\{cross_entropy, concat, reshape, permute_dims, slice, take, log_softmax, take_along_axis, sum, mean, tanh, exp, silu, sqrt, sin, cos, cast, relu, where};
-use function Skein\nn\{max_pool2d, avg_pool2d, upsample_nearest2d, mse_loss, dropout};
 use function Skein\nn\internal\training;
+use Skein\{BroadcastTo, Cast, Concat, Cos, CrossEntropy, Exp, LogSoftmax, Mean, PermuteDims, Relu, Reshape, Silu, Sin, Slice, Sqrt, Sum, Take, TakeAlongAxis, Tanh, Where};
+use Skein\nn\functional\{AvgPool2d, Dropout, MaxPool2d, MseLoss, UpsampleNearest2d};
 
 /*
  * Model families end to end: each trains three SGD steps and runs not training after them, on every target (the reference backend, each kind of
@@ -51,7 +51,7 @@ function fam_param(string $name, Rng $r, array $shape): Parameter
 final class FamMlp extends Expression
 {
     public Linear $fc1, $fc2;
-    public function __construct(array $b, Rng $r) { $this->fc1 = new Linear(8, 16, $b['x'], rng: $r, name: 'fc1'); $this->fc2 = new Linear(16, 4, relu($this->fc1), rng: $r, name: 'fc2'); parent::__construct($this->fc2); }
+    public function __construct(array $b, Rng $r) { $this->fc1 = new Linear(8, 16, $b['x'], rng: $r, name: 'fc1'); $this->fc2 = new Linear(16, 4, new Relu($this->fc1), rng: $r, name: 'fc2'); parent::__construct($this->fc2); }
 }
 
 final class FamCnn extends Expression
@@ -63,10 +63,10 @@ final class FamCnn extends Expression
     {
         $this->conv1 = new Conv2d(3, 8, 3, $b['x'], padding: 1, rng: $r, name: 'conv1');
         $this->bn1 = new BatchNorm2d(8, $this->conv1, name: 'bn1');
-        $h = max_pool2d(relu($this->bn1), 2);
+        $h = new MaxPool2d(new Relu($this->bn1), 2);
         $this->conv2 = new Conv2d(8, 8, 3, $h, padding: 1, rng: $r, name: 'conv2');
-        $h = avg_pool2d(relu($this->conv2), 4);                       // [N, 8, 1, 1]
-        $this->fc = new Linear(8, 5, reshape($h, [$h->shape[0], 8]), rng: $r, name: 'fc');
+        $h = new AvgPool2d(new Relu($this->conv2), 4);                       // [N, 8, 1, 1]
+        $this->fc = new Linear(8, 5, new Reshape($h, [$h->shape[0], 8]), rng: $r, name: 'fc');
         parent::__construct($this->fc);
     }
 }
@@ -81,13 +81,13 @@ final class FamVit extends Expression
     public function __construct(array $b, Rng $r)
     {
         $n = $b['x']->shape[0];
-        $patches = reshape(permute_dims(reshape($b['x'], [$n, 3, 2, 4, 2, 4]), [0, 2, 4, 1, 3, 5]), [$n, 4, 48]);   // 4 patches of 4x4
+        $patches = new Reshape(new PermuteDims(new Reshape($b['x'], [$n, 3, 2, 4, 2, 4]), [0, 2, 4, 1, 3, 5]), [$n, 4, 48]);   // 4 patches of 4x4
         $this->embed = new Linear(48, 16, $patches, rng: $r, name: 'embed');
         $this->cls = fam_param('cls', $r, [1, 1, 16]);
         $this->pos = fam_param('pos', $r, [1, 5, 16]);
-        $h = concat([Skein\broadcast_to($this->cls, [$n, 1, 16]), $this->embed], 1) + $this->pos;
+        $h = new Concat([new BroadcastTo($this->cls, [$n, 1, 16]), $this->embed], 1) + $this->pos;
         for ($i = 0; $i < 2; $i++) $h = $this->blocks[] = new TransformerBlock(16, 2, $h, hidden: 32, rng: $r, name: "blocks.$i");
-        $this->ln = new LayerNorm(16, reshape(slice($h, [[null, null], [0, 1]]), [$n, 16]), name: 'ln');
+        $this->ln = new LayerNorm(16, new Reshape(new Slice($h, [[null, null], [0, 1]]), [$n, 16]), name: 'ln');
         $this->head = new Linear(16, 3, $this->ln, rng: $r, name: 'head');
         parent::__construct($this->head);
     }
@@ -103,10 +103,10 @@ final class FamBert extends Expression
     public function __construct(array $b, Rng $r)
     {
         [$n, $t] = $b['tokens']->shape->toArray();
-        $masked = Skein\broadcast_to(reshape($b['padding'], [$n, 1, 1, $t]), [$n, 1, $t, $t]);   // PyTorch's key_padding_mask: no position looks at the padding
+        $masked = new BroadcastTo(new Reshape($b['padding'], [$n, 1, 1, $t]), [$n, 1, $t, $t]);   // PyTorch's key_padding_mask: no position looks at the padding
         $this->tok_emb = fam_param('tok_emb', $r, [12, 16]);
         $this->pos_emb = fam_param('pos_emb', $r, [8, 16]);
-        $h = $this->emb_ln = new LayerNorm(16, take($this->tok_emb, $b['tokens'], 0) + $this->pos_emb, name: 'emb_ln');
+        $h = $this->emb_ln = new LayerNorm(16, new Take($this->tok_emb, $b['tokens'], 0) + $this->pos_emb, name: 'emb_ln');
         for ($i = 0; $i < 2; $i++) $h = $this->blocks[] = new TransformerBlock(16, 2, $h, hidden: 32, masked: $masked, rng: $r, name: "blocks.$i");
         $this->ln = new LayerNorm(16, $h, name: 'ln');
         $this->head = new Linear(16, 12, $this->ln, rng: $r, name: 'head');
@@ -136,17 +136,17 @@ final class FamUnet extends Expression
     public function __construct(array $b, Rng $r)
     {
         $n = $b['t']->shape[0];
-        $ab = reshape(take(Buffer::fromString(pack('g*', ...fam_ref()['alpha_bar']))->view(DType::Float32, [10]), $b['t'], 0), [$n, 1, 1, 1]);   // each sample's noise level
-        $xt = sqrt($ab) * $b['x0'] + sqrt(1.0 - $ab) * $b['noise'];
+        $ab = new Reshape(new Take(Buffer::fromString(pack('g*', ...fam_ref()['alpha_bar']))->view(DType::Float32, [10]), $b['t'], 0), [$n, 1, 1, 1]);   // each sample's noise level
+        $xt = new Sqrt($ab) * $b['x0'] + new Sqrt(1.0 - $ab) * $b['noise'];
         $freqs = Buffer::fromString(pack('g*', ...array_map(fn($i) => \exp(-\log(100.0) * $i / 4), range(0, 3))))->view(DType::Float32, [1, 4]);
-        $ang = reshape(cast($b['t'], DType::Float32), [$n, 1]) * $freqs;
-        $this->time = new Linear(8, 8, concat([sin($ang), cos($ang)], 1), rng: $r, name: 'time');
-        $temb = silu($this->time);
+        $ang = new Reshape(new Cast($b['t'], DType::Float32), [$n, 1]) * $freqs;
+        $this->time = new Linear(8, 8, new Concat([new Sin($ang), new Cos($ang)], 1), rng: $r, name: 'time');
+        $temb = new Silu($this->time);
         $this->conv1 = new Conv2d(1, 8, 3, $xt, padding: 1, rng: $r, name: 'conv1');
         $this->gn1 = new GroupNorm(2, 8, $this->conv1, name: 'gn1');
-        $h1 = silu($this->gn1) + reshape($temb, [$n, 8, 1, 1]);
-        $this->conv2 = new Conv2d(8, 8, 3, avg_pool2d($h1, 2), padding: 1, rng: $r, name: 'conv2');
-        $this->conv3 = new Conv2d(16, 1, 3, concat([upsample_nearest2d(silu($this->conv2), 2), $h1], 1), padding: 1, rng: $r, name: 'conv3');
+        $h1 = new Silu($this->gn1) + new Reshape($temb, [$n, 8, 1, 1]);
+        $this->conv2 = new Conv2d(8, 8, 3, new AvgPool2d($h1, 2), padding: 1, rng: $r, name: 'conv2');
+        $this->conv3 = new Conv2d(16, 1, 3, new Concat([new UpsampleNearest2d(new Silu($this->conv2), 2), $h1], 1), padding: 1, rng: $r, name: 'conv3');
         parent::__construct($this->conv3);
     }
 }
@@ -159,13 +159,13 @@ final class FamVae extends Expression
     public function __construct(array $b, Rng $r)
     {
         $this->enc = new Linear(12, 16, $b['x'], rng: $r, name: 'enc');
-        $h = tanh($this->enc);
+        $h = new Tanh($this->enc);
         $this->mu = new Linear(16, 4, $h, rng: $r, name: 'mu');
         $this->logvar = new Linear(16, 4, $h, rng: $r, name: 'logvar');
-        $z = where(training(), $this->mu + exp($this->logvar * 0.5) * $b['eps'], $this->mu);   // the reparameterisation in training
+        $z = new Where(training(), $this->mu + new Exp($this->logvar * 0.5) * $b['eps'], $this->mu);   // the reparameterisation in training
         $this->dec = new Linear(4, 16, $z, rng: $r, name: 'dec');
-        $this->out = new Linear(16, 12, tanh($this->dec), rng: $r, name: 'out');
-        $this->kl = mean(sum(1.0 + $this->logvar - $this->mu * $this->mu - exp($this->logvar), 1) * -0.5);
+        $this->out = new Linear(16, 12, new Tanh($this->dec), rng: $r, name: 'out');
+        $this->kl = new Mean(new Sum(1.0 + $this->logvar - $this->mu * $this->mu - new Exp($this->logvar), 1) * -0.5);
         parent::__construct($this->out);
     }
     public function outputs(): array { return [$this, $this->mu, $this->kl]; }
@@ -188,16 +188,16 @@ function fam_model(string $fam, ?Expression $eps = null): array
     foreach ($ref['params'] + $ref['buffers'] as $k => $t) $v[preg_replace('/^(lstm|gru)\.(\w+)$/', '$1.$2_l0', $k)] = fam_tensor($t);
     Skein\nn\load_state_dict($net, $v, strict: false);   /* (batch norm's step count is not in the reference) */
     [$model, $loss] = match ($fam) {
-        'mlp' => [new Graph(['y' => $net]), fn($o, $b) => mse_loss($o['y'], $b['y'])],
-        'cnn', 'vit' => [new Graph(['scores' => $net]), fn($o, $b) => cross_entropy($o['scores'], $b['labels'])],
+        'mlp' => [new Graph(['y' => $net]), fn($o, $b) => new MseLoss($o['y'], $b['y'])],
+        'cnn', 'vit' => [new Graph(['scores' => $net]), fn($o, $b) => new CrossEntropy($o['scores'], $b['labels'])],
         'bert' => [new Graph(['logits' => $net]), function ($o, $b) {
             [$n, $t] = $b['tokens']->shape->toArray();
-            $nll = -reshape(take_along_axis(log_softmax($o['logits']), reshape($b['targets'], [$n, $t, 1]), 2), [$n, $t]);
-            return sum($nll * $b['predict']) / sum($b['predict']);   // the masked positions only
+            $nll = -new Reshape(new TakeAlongAxis(new LogSoftmax($o['logits']), new Reshape($b['targets'], [$n, $t, 1]), 2), [$n, $t]);
+            return new Sum($nll * $b['predict']) / new Sum($b['predict']);   // the masked positions only
         }],
-        'rnn' => [new Graph(['y' => $net]), fn($o, $b) => mse_loss($o['y'], $b['y'])],
-        'unet' => [new Graph(['noise' => $net]), fn($o, $b) => mse_loss($o['noise'], $b['noise'])],
-        'vae' => [new Graph(['x' => $net, 'mu' => $net->mu, 'kl' => $net->kl]), fn($o, $b) => mse_loss($o['x'], $b['x']) + $o['kl'] * 0.1],
+        'rnn' => [new Graph(['y' => $net]), fn($o, $b) => new MseLoss($o['y'], $b['y'])],
+        'unet' => [new Graph(['noise' => $net]), fn($o, $b) => new MseLoss($o['noise'], $b['noise'])],
+        'vae' => [new Graph(['x' => $net, 'mu' => $net->mu, 'kl' => $net->kl]), fn($o, $b) => new MseLoss($o['x'], $b['x']) + $o['kl'] * 0.1],
     };
     return [$model, $loss, $net];
 }
@@ -264,7 +264,7 @@ foreach (array_keys(fam_ref()) as $fam) {
 t('random numbers: the same seed and offset give the same numbers on every target and a placement (uniform and dropout\'s mask equal, normal within 1e-6: Philox), and dropout keeps about 1 - p of the values, scaled; not training it is the identity', function () {
     $draw = function (Rng $rng) {
         $ones = Buffer::fromString(pack('g*', ...array_fill(0, 256, 1.0)))->view(DType::Float32, [256]);
-        return new Skein\Graph(['uniform' => $rng->uniform([256]), 'normal' => $rng->normal([256]), 'dropped' => dropout($ones, 0.25, $rng), 'kept' => dropout($ones, 0.25, $rng, training: false) + 0.0]);
+        return new Skein\Graph(['uniform' => $rng->uniform([256]), 'normal' => $rng->normal([256]), 'dropped' => new Dropout($ones, 0.25, $rng), 'kept' => new Dropout($ones, 0.25, $rng, training: false) + 0.0]);
     };
     $want = null;
     $targets = fam_targets();

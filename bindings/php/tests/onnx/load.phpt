@@ -7,7 +7,7 @@ load(): an ONNX file imported as Expressions; outputs compose with primitives; w
 require __DIR__ . '/helpers.inc';
 use Buffers\DType;
 use Skein\Graph;
-use function Skein\{exp, mul};
+use Skein\{Exp, Mul};
 
 function EE(callable $f): string { return str_replace(__DIR__, 'DIR', E($f)); }
 
@@ -20,7 +20,7 @@ echo S($y), "\n", S($s), "\n";
 // a different batch size: the symbolic dimension
 echo shape($g->compute(['x' => T(DType::Float32, [5, 4], array_fill(0, 20, 1.0))])[0]), "\n";
 // outputs are ordinary Expressions: they compose with primitives, in one graph
-$c = new Graph(['e' => exp($g->outputs['y']), 's2' => mul($g->outputs['s'], 2)]);
+$c = new Graph(['e' => new Exp($g->outputs['y']), 's2' => new Mul($g->outputs['s'], 2)]);
 [$e, $s2] = $c->compute(['x' => $x]);
 echo S($e), "\n", S($s2), "\n";
 // binding an input

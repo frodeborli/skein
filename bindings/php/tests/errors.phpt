@@ -6,84 +6,83 @@ Errors on the line that builds the expression; closed classes and read-only prop
 <?php
 require __DIR__ . '/helpers.inc';
 use Buffers\{Buffer, DType, Tensor};
-use Skein\{Expression, Input, Graph, Op};
-use function Skein\{reshape, permute_dims, broadcast_to, slice, pad, flip, update_slice, neg, exp, add, sum, matmul, take, cast, where, full, arange, contiguous};
+use Skein\{Expression, Input, Graph, Op, Add, BitwiseAnd, BitwiseLeftShift, BroadcastTo, Cast, Exp, Flip, FloorDivide, Less, Log, Maximum, Neg, Pad, PermuteDims, Reshape, Slice, Sqrt, UpdateSlice, Where};
 
 // errors surface on the line that builds the expression (dtype and shape are inferred immediately)
 $x = T(DType::Float32, [2, 3]);
 $i = T(DType::Int32, [2, 3]);
-echo E(fn() => reshape($x, [4])), "\n", E(fn() => reshape($x, [-1, -1])), "\n", E(fn() => reshape($x, [-1, 4])), "\n", E(fn() => reshape($x, [-2])), "\n", E(fn() => reshape($x, [1, 2, 3, 1, 1, 1, 1, 1, 1])), "\n", E(fn() => reshape($x, ['a'])), "\n";
-echo E(fn() => permute_dims($x, [0])), "\n", E(fn() => permute_dims($x, [0, 0])), "\n", E(fn() => permute_dims($x, [0, 2])), "\n", E(fn() => permute_dims($x, [1.5, 0])), "\n";
-echo E(fn() => broadcast_to($x, [3])), "\n", E(fn() => broadcast_to($x, [4, 3])), "\n", E(fn() => broadcast_to($x, [3, 3])), "\n", E(fn() => broadcast_to($x, [-1])), "\n";
-echo E(fn() => slice($x, [[0, 1], [0, 1], [0, 1]])), "\n", E(fn() => slice($x, [[0, 1, 0]])), "\n", E(fn() => slice($x, [[0, 'a']])), "\n", E(fn() => slice($x, [0])), "\n", E(fn() => slice($x, [[0, 1, 2, 3]])), "\n", E(fn() => slice($x, [[T(DType::Int32, [2]), 1]])), "\n", E(fn() => slice($x, [[T(DType::Float32, []), 1]])), "\n", E(fn() => slice($x, [[0, 1, 1.5]])), "\n";
-echo E(fn() => pad($x, [[1, 1]])), "\n", E(fn() => pad($x, [[1, 1], [-1, 0]])), "\n", E(fn() => pad($x, [[1], [1, 1]])), "\n", E(fn() => pad($i, [[1, 1], [0, 0]], 1.5)), "\n", E(fn() => pad(T(DType::Bool, [1]), [[1, 1]], 1)), "\n";
-echo E(fn() => flip($x, 2)), "\n", E(fn() => flip($x, [0, 0])), "\n", E(fn() => flip($x, 'a')), "\n";
-echo E(fn() => update_slice($x, T(DType::Float32, [1, 4]), [0, 0])), "\n", E(fn() => update_slice($x, T(DType::Float32, [1, 1]), [2, 0])), "\n", E(fn() => update_slice($x, $i, [0, 0])), "\n", E(fn() => update_slice($x, T(DType::Float32, [2]), [0, 0])), "\n", E(fn() => update_slice($x, T(DType::Float32, [1, 1]), [0])), "\n", E(fn() => update_slice($x, T(DType::Float32, [1, 1]), [-1, 0])), "\n", E(fn() => update_slice($x, 1.0, [0, 0])), "\n";
-echo E(fn() => neg(T(DType::Bool, [1]))), "\n", E(fn() => exp($i)), "\n", E(fn() => Skein\log(true)), "\n", E(fn() => Skein\sqrt(T(DType::Bool, [1]))), "\n";
-echo E(fn() => add($x, 'a')), "\n", E(fn() => add($x, null)), "\n", E(fn() => add($x, [1])), "\n", E(fn() => add($x, new stdClass)), "\n", E(fn() => add($x)), "\n", E(fn() => neg()), "\n", E(fn() => add($x, $x, $x)), "\n";
-echo E(fn() => cast($x, 'float32')), "\n", E(fn() => cast($x)), "\n", E(fn() => where($x, $x, $x)), "\n";
-echo E(fn() => Skein\bitwise_and($x, $x)), "\n", E(fn() => Skein\bitwise_left_shift(T(DType::Bool, [1]), 1)), "\n", E(fn() => Skein\floor_divide(T(DType::Complex64, [1]), 1)), "\n", E(fn() => Skein\maximum(T(DType::Complex64, [1]), 1)), "\n", E(fn() => Skein\less(T(DType::Complex64, [1]), 1)), "\n";
-echo E(fn() => add(T(DType::UInt64, [1]), T(DType::Int8, [1]))), "\n", E(fn() => add(T(DType::Float16, [1]), T(DType::BFloat16, [1]))), "\n", E(fn() => add(T(DType::Float8E4M3, [1]), T(DType::Float8E5M2, [1]))), "\n", E(fn() => add(T(DType::Complex32, [1]), T(DType::BFloat16, [1]))), "\n", E(fn() => add(T(DType::Float8E5M2, [1]), T(DType::Float32, [1]))->dtype->name), "\n";
+echo E(fn() => new Reshape($x, [4])), "\n", E(fn() => new Reshape($x, [-1, -1])), "\n", E(fn() => new Reshape($x, [-1, 4])), "\n", E(fn() => new Reshape($x, [-2])), "\n", E(fn() => new Reshape($x, [1, 2, 3, 1, 1, 1, 1, 1, 1])), "\n", E(fn() => new Reshape($x, ['a'])), "\n";
+echo E(fn() => new PermuteDims($x, [0])), "\n", E(fn() => new PermuteDims($x, [0, 0])), "\n", E(fn() => new PermuteDims($x, [0, 2])), "\n", E(fn() => new PermuteDims($x, [1.5, 0])), "\n";
+echo E(fn() => new BroadcastTo($x, [3])), "\n", E(fn() => new BroadcastTo($x, [4, 3])), "\n", E(fn() => new BroadcastTo($x, [3, 3])), "\n", E(fn() => new BroadcastTo($x, [-1])), "\n";
+echo E(fn() => new Slice($x, [[0, 1], [0, 1], [0, 1]])), "\n", E(fn() => new Slice($x, [[0, 1, 0]])), "\n", E(fn() => new Slice($x, [[0, 'a']])), "\n", E(fn() => new Slice($x, [0])), "\n", E(fn() => new Slice($x, [[0, 1, 2, 3]])), "\n", E(fn() => new Slice($x, [[T(DType::Int32, [2]), 1]])), "\n", E(fn() => new Slice($x, [[T(DType::Float32, []), 1]])), "\n", E(fn() => new Slice($x, [[0, 1, 1.5]])), "\n";
+echo E(fn() => new Pad($x, [[1, 1]])), "\n", E(fn() => new Pad($x, [[1, 1], [-1, 0]])), "\n", E(fn() => new Pad($x, [[1], [1, 1]])), "\n", E(fn() => new Pad($i, [[1, 1], [0, 0]], 1.5)), "\n", E(fn() => new Pad(T(DType::Bool, [1]), [[1, 1]], 1)), "\n";
+echo E(fn() => new Flip($x, 2)), "\n", E(fn() => new Flip($x, [0, 0])), "\n", E(fn() => new Flip($x, 'a')), "\n";
+echo E(fn() => new UpdateSlice($x, T(DType::Float32, [1, 4]), [0, 0])), "\n", E(fn() => new UpdateSlice($x, T(DType::Float32, [1, 1]), [2, 0])), "\n", E(fn() => new UpdateSlice($x, $i, [0, 0])), "\n", E(fn() => new UpdateSlice($x, T(DType::Float32, [2]), [0, 0])), "\n", E(fn() => new UpdateSlice($x, T(DType::Float32, [1, 1]), [0])), "\n", E(fn() => new UpdateSlice($x, T(DType::Float32, [1, 1]), [-1, 0])), "\n", E(fn() => new UpdateSlice($x, 1.0, [0, 0])), "\n";
+echo E(fn() => new Neg(T(DType::Bool, [1]))), "\n", E(fn() => new Exp($i)), "\n", E(fn() => new Log(true)), "\n", E(fn() => new Sqrt(T(DType::Bool, [1]))), "\n";
+echo E(fn() => new Add($x, 'a')), "\n", E(fn() => new Add($x, null)), "\n", E(fn() => new Add($x, [1])), "\n", E(fn() => new Add($x, new stdClass)), "\n", E(fn() => new Add($x)), "\n", E(fn() => new Neg()), "\n", E(fn() => new Add($x, $x, $x)), "\n";
+echo E(fn() => new Cast($x, 'float32')), "\n", E(fn() => new Cast($x)), "\n", E(fn() => new Where($x, $x, $x)), "\n";
+echo E(fn() => new BitwiseAnd($x, $x)), "\n", E(fn() => new BitwiseLeftShift(T(DType::Bool, [1]), 1)), "\n", E(fn() => new FloorDivide(T(DType::Complex64, [1]), 1)), "\n", E(fn() => new Maximum(T(DType::Complex64, [1]), 1)), "\n", E(fn() => new Less(T(DType::Complex64, [1]), 1)), "\n";
+echo E(fn() => new Add(T(DType::UInt64, [1]), T(DType::Int8, [1]))), "\n", E(fn() => new Add(T(DType::Float16, [1]), T(DType::BFloat16, [1]))), "\n", E(fn() => new Add(T(DType::Float8E4M3, [1]), T(DType::Float8E5M2, [1]))), "\n", E(fn() => new Add(T(DType::Complex32, [1]), T(DType::BFloat16, [1]))), "\n", E(fn() => (new Add(T(DType::Float8E5M2, [1]), T(DType::Float32, [1])))->dtype->name), "\n";
 // a Tensor of another extension's class is not an operand; closed classes
-echo E(fn() => new Expression()), "\n", E(fn() => clone add($x, $x)), "\n", E(fn() => serialize(add($x, $x))), "\n", E(function () { $o = new Input('a'); $o->undefined = 1; }), "\n", E(fn() => new Input('')), "\n", E(fn() => new Input('a', null, [1, -1])), "\n", E(fn() => new Input('a', null, [1.5])), "\n", E(fn() => new Input('a', null, [1, 2, 3, 4, 5, 6, 7, 8, 9])), "\n", E(fn() => new Input()), "\n";
+echo E(fn() => new Expression()), "\n", E(fn() => clone new Add($x, $x)), "\n", E(fn() => serialize(new Add($x, $x))), "\n", E(function () { $o = new Input('a'); $o->undefined = 1; }), "\n", E(fn() => new Input('')), "\n", E(fn() => new Input('a', null, [1, -1])), "\n", E(fn() => new Input('a', null, [1.5])), "\n", E(fn() => new Input('a', null, [1, 2, 3, 4, 5, 6, 7, 8, 9])), "\n", E(fn() => new Input()), "\n";
 $in = new Input('a');
 echo E(fn() => $in->__construct('b')), "\n";
 // read-only properties
-$e = add($x, 1);
+$e = new Add($x, 1);
 foreach (['op', 'operands', 'attributes', 'dtype', 'shape', 'ndim', 'name'] as $p) echo E(function () use ($e, $p) { $e->$p = 1; }), "\n";
 echo E(function () use ($e) { unset($e->op); }), "\n";
 echo E(function () use ($e) { $e[0] = 1; }), "\n", E(function () use ($e) { unset($e[0]); }), "\n", E(function () use ($e) { $e[] = 1; }), "\n", E(fn() => $e['a']), "\n", E(fn() => $e[1.5]), "\n", E(fn() => $e[5]), "\n", E(fn() => $e[-1]), "\n", var_export(isset($e[0]), true), var_export(isset($e['a']), true), "\n";
 --EXPECT--
 ValueError: Cannot reshape a tensor of shape [2, 3] into [4]
-ValueError: Skein\reshape(): Argument #2 ($shape) can contain at most one -1
+ValueError: Skein\Reshape::__construct(): Argument #2 ($shape) can contain at most one -1
 ValueError: Cannot reshape a tensor of shape [2, 3] (6 elements) into the requested shape with one inferred dimension
-ValueError: Skein\reshape(): Argument #2 ($shape) must not contain -2
-ValueError: Skein\reshape(): Argument #2 ($shape) must have at most 8 entries
-TypeError: Skein\reshape(): Argument #2 ($shape) must be a list of ints and 0-d integer tensors, string given
+ValueError: Skein\Reshape::__construct(): Argument #2 ($shape) must not contain -2
+ValueError: Skein\Reshape::__construct(): Argument #2 ($shape) must have at most 8 entries
+TypeError: Skein\Reshape::__construct(): Argument #2 ($shape) must be a list of ints and 0-d integer tensors, string given
 ValueError: permute_dims(): 1 axes given for 2 dimensions
 ValueError: permute_dims(): the axes are not a permutation
 ValueError: permute_dims(): the axes are not a permutation
-TypeError: Skein\permute_dims(): Argument #2 ($axes) must be a list of ints, float given in $axes
+TypeError: Skein\PermuteDims::__construct(): Argument #2 ($axes) must be a list of ints, float given in $axes
 ValueError: Cannot broadcast a tensor of shape [2, 3] to [3]
 ValueError: Cannot broadcast a tensor of shape [2, 3] to [4, 3]
 ValueError: Cannot broadcast a tensor of shape [2, 3] to [3, 3]
-ValueError: Skein\broadcast_to(): Argument #2 ($shape) must not contain -1
+ValueError: Skein\BroadcastTo::__construct(): Argument #2 ($shape) must not contain -1
 ValueError: slice(): 3 ranges for a tensor of 2 dimensions
-ValueError: Skein\slice(): Argument #2 ($ranges) the step cannot be zero
-TypeError: Skein\slice(): Argument #2 ($ranges) start and stop must be int, null or a 0-d integer tensor, string given
-TypeError: Skein\slice(): Argument #2 ($ranges) must be a list of [start, stop, step] arrays (up to three entries each)
-TypeError: Skein\slice(): Argument #2 ($ranges) must be a list of [start, stop, step] arrays (up to three entries each)
-ValueError: Skein\slice(): Argument #2 ($ranges) a dynamic start or stop must be a 0-d tensor
-TypeError: Skein\slice(): Argument #2 ($ranges) a dynamic start or stop must be an integer tensor, Float32 given
-TypeError: Skein\slice(): Argument #2 ($ranges) the step must be an int or null
+ValueError: Skein\Slice::__construct(): Argument #2 ($ranges) the step cannot be zero
+TypeError: Skein\Slice::__construct(): Argument #2 ($ranges) start and stop must be int, null or a 0-d integer tensor, string given
+TypeError: Skein\Slice::__construct(): Argument #2 ($ranges) must be a list of [start, stop, step] arrays (up to three entries each)
+TypeError: Skein\Slice::__construct(): Argument #2 ($ranges) must be a list of [start, stop, step] arrays (up to three entries each)
+ValueError: Skein\Slice::__construct(): Argument #2 ($ranges) a dynamic start or stop must be a 0-d tensor
+TypeError: Skein\Slice::__construct(): Argument #2 ($ranges) a dynamic start or stop must be an integer tensor, Float32 given
+TypeError: Skein\Slice::__construct(): Argument #2 ($ranges) the step must be an int or null
 ValueError: pad(): 1 width pairs for a tensor of 2 dimensions
-ValueError: Skein\pad(): Argument #2 ($widths) widths must be non-negative ints
-TypeError: Skein\pad(): Argument #2 ($widths) must be a list of [before, after] pairs
-TypeError: Skein\pad(): Argument #3 ($value) the float value does not fit a Int32 tensor; use cast()
-TypeError: Skein\pad(): Argument #3 ($value) a bool tensor can only hold bool values
-ValueError: Skein\flip(): Argument #2 ($axis) axis 2 is out of bounds for a tensor of 2 dimensions
-ValueError: Skein\flip(): Argument #2 ($axis) contains axis 0 twice
-TypeError: Skein\flip(): Argument #2 ($axis) must be of type int|array|null, string given
+ValueError: Skein\Pad::__construct(): Argument #2 ($widths) widths must be non-negative ints
+TypeError: Skein\Pad::__construct(): Argument #2 ($widths) must be a list of [before, after] pairs
+TypeError: Skein\Pad::__construct(): Argument #3 ($value) the float value does not fit a Int32 tensor; use a Skein\Cast
+TypeError: Skein\Pad::__construct(): Argument #3 ($value) a bool tensor can only hold bool values
+ValueError: Skein\Flip::__construct(): Argument #2 ($axis) axis 2 is out of bounds for a tensor of 2 dimensions
+ValueError: Skein\Flip::__construct(): Argument #2 ($axis) contains axis 0 twice
+TypeError: Skein\Flip::__construct(): Argument #2 ($axis) must be of type array|int|null, string given
 ValueError: update_slice(): the region does not fit axis 1 (length 3)
 ValueError: update_slice(): the region does not fit axis 0 (length 2)
 TypeError: update_slice(): the values are Int32 but the tensor is Float32; cast() the values to Float32
 ValueError: update_slice(): the values have 1 dimensions but the tensor has 2
 ValueError: update_slice(): 1 start positions for a tensor of 2 dimensions
-ValueError: Skein\update_slice(): Argument #3 ($start) positions must not be negative
+ValueError: Skein\UpdateSlice::__construct(): Argument #3 ($start) positions must not be negative
 Skein\UpdateSlice
 TypeError: neg() is not defined for Bool; cast() it to a number first (cast($x, DType::Int8))
 TypeError: exp() is not defined for Int32; cast() it to a floating point type first (cast($x, DType::Float32))
 TypeError: log() is not defined for Bool; cast() it to a floating point type first (cast($x, DType::Float32))
 TypeError: sqrt() is not defined for Bool; cast() it to a floating point type first (cast($x, DType::Float32))
-TypeError: Skein\add(): Argument #2 ($b) must be of type Buffers\Tensor|Skein\Expression|int|float|bool, string given
-TypeError: Skein\add(): Argument #2 ($b) must be of type Buffers\Tensor|Skein\Expression|int|float|bool, null given
-TypeError: Skein\add(): Argument #2 ($b) must be of type Buffers\Tensor|Skein\Expression|int|float|bool, array given
-TypeError: Skein\add(): Argument #2 ($b) must be of type Buffers\Tensor|Skein\Expression|int|float|bool, stdClass given
-ArgumentCountError: Skein\add() expects exactly 2 arguments, 1 given
-ArgumentCountError: Skein\neg() expects exactly 1 argument, 0 given
-ArgumentCountError: Skein\add() expects exactly 2 arguments, 3 given
-TypeError: Skein\cast(): Argument #2 ($dtype) must be of type Buffers\DType, string given
-ArgumentCountError: Skein\cast() expects exactly 2 arguments, 1 given
+Skein\Add
+Skein\Add
+TypeError: Skein\Add::__construct(): Argument #2 ($b) must be of type Buffers\Tensor|Skein\Expression|string|int|float|bool|null, array given
+TypeError: Skein\Add::__construct(): Argument #2 ($b) must be of type Buffers\Tensor|Skein\Expression|string|int|float|bool|null, stdClass given
+ArgumentCountError: Skein\Add::__construct() expects exactly 2 arguments, 1 given
+ArgumentCountError: Skein\Neg::__construct() expects exactly 1 argument, 0 given
+ArgumentCountError: Skein\Add::__construct() expects exactly 2 arguments, 3 given
+ValueError: Skein\Cast::__construct(): Argument #2 ($dtype) must be a Buffers\DType or 'q8_1' (the one block format Skein quantises into)
+ArgumentCountError: Skein\Cast::__construct() expects exactly 2 arguments, 1 given
 TypeError: where(): the condition must be bool, got Float32; compare it first, e.g. less(0, $c), or cast($c, DType::Bool)
 TypeError: bitwise_and() needs integer or bool operands, got Float32; cast() them to an integer type (cast($x, DType::Int64))
 Skein\BitwiseLeftShift
@@ -113,9 +112,9 @@ Error: Property Skein\Add::$shape is read-only
 Error: Property Skein\Add::$ndim is read-only
 Error: Property Skein\Add::$name is read-only
 Error: Cannot unset hooked property Skein\Add::$op
-Error: An Expression is immutable; use Skein\update_slice() to build a modified copy
+Error: An Expression is immutable; use Skein\UpdateSlice to build a modified copy
 Error: An Expression is immutable; elements cannot be removed
-Error: An Expression is immutable; use Skein\update_slice() to build a modified copy
+Error: An Expression is immutable; use Skein\UpdateSlice to build a modified copy
 TypeError: An Expression is indexed by an int along its first axis, string given
 TypeError: An Expression is indexed by an int along its first axis, float given
 ValueError: Index 5 is out of range for an axis of length 2

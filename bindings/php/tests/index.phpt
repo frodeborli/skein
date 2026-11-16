@@ -8,14 +8,14 @@ require __DIR__ . '/helpers.inc';
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Input, Graph, Op};
 function nm($i) { return $i instanceof Tensor ? 'tensor' : ($i->name ?? $i->op->name); }
-use function Skein\{add, reshape, sum};
 
+use Skein\Add;
 $t = T(DType::Int32, [3, 2, 2], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
 $x = new Input('x', DType::Int32, [3, 2, 2]);
 $r = $x[1];
 echo $r->dtype->name, shape($r), ' ', $r->op->name, ' ', C($r, ['x' => $t]), C($x[2][1], ['x' => $t]), C($x[0][1][0], ['x' => $t]), ' ', shape($x[2][1]), shape($x[0][0][0]), "\n";
 echo C(T(DType::Int32, [3], [5, 6, 7]) + 0, []), "\n";
-$e = add($t, 0);
+$e = new Add($t, 0);
 echo C($e[2]), C($e[1][1]), "\n";
 $s = new Input('s', DType::Float32, [null, 3, null]);
 echo shape($s[0]), shape($s[2][1]), C($s[1], ['s' => T(DType::Float32, [2, 3, 2], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])]), "\n";

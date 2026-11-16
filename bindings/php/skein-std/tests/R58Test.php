@@ -3,8 +3,9 @@ use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Input, Parameter, Callback, Clamp, Mul, Graph};
 use Skein\nn\{Linear, Conv2d, BatchNorm2d};
 use Skein\train\{Rng, SGD, Trainer};
-use function Skein\relu;
-use function Skein\nn\{mse_loss, parameters, state_dict, load_state_dict};
+use function Skein\nn\{parameters, state_dict, load_state_dict};
+use Skein\{Add, Relu};
+use Skein\nn\functional\MseLoss;
 
 /*
  * Round 58 (docs/design/expressions.md): Expression::compute() coalescing across fibers, callbacks on every backend, holes without a declared
@@ -29,7 +30,7 @@ final class R58Mlp extends Expression
     public function __construct(Expression $x)
     {
         $this->fc1 = new Linear(8, 16, $x, rng: new Rng(seed: 3));
-        $this->fc2 = new Linear(16, 4, relu($this->fc1), rng: new Rng(seed: 4));
+        $this->fc2 = new Linear(16, 4, new Relu($this->fc1), rng: new Rng(seed: 4));
         parent::__construct($this->fc2);
     }
 }
@@ -46,7 +47,7 @@ t('round 58: Expression::compute() from fibers coalesces as Graph::compute() doe
     $before = $p->stats($model)['batching'] ?? null;
     check($before !== null && $before['enabled'], 'batching enabled: ' . json_encode($before));
     /* six fibers on the one model; then six on models built alike (the same layers' Parameters, a new Expression each) */
-    $alike = fn() => Skein\add($model->fc2, 0.0);
+    $alike = fn() => new Add($model->fc2, 0.0);
     foreach (['one model' => fn() => $model, 'built alike' => $alike] as $what => $make) {
         $b0 = $p->stats($make())['batching'];
         $fns = [];
@@ -100,7 +101,7 @@ t('round 58: holes without a declared type run on the devices (regression: a pro
 t('round 58: Parameter names come from the property paths (nested layers and arrays of them: blocks.0.fc.weight), name: overrides them, and a state_dict round trip loads them back into a model built again', function () {
     $block = fn(Expression $x, int $s) => new class($x, $s) extends Expression {
         public readonly Linear $fc;
-        public function __construct(Expression $x, int $s) { $this->fc = new Linear(4, 4, $x, rng: new Rng(seed: $s)); parent::__construct(relu($this->fc)); }
+        public function __construct(Expression $x, int $s) { $this->fc = new Linear(4, 4, $x, rng: new Rng(seed: $s)); parent::__construct(new Relu($this->fc)); }
     };
     $make = function (int $seed) use ($block) {
         return new class(new Input('x', DType::Float32, [null, 4]), $block, $seed) extends Expression {
@@ -135,7 +136,7 @@ t('round 58: a Trainer warns when a Parameter reaches the output only through a 
     $msgs = [];
     set_error_handler(function ($no, $msg) use (&$msgs) { $msgs[] = $msg; return true; });
     /* the Linear before the callback is behind it: a warning that names its Parameters; $w after it is not */
-    $t = new Trainer(Expression::of($l, fn(Tensor $t) => $t, new Mul(null, $w)), loss: fn($o, $b) => mse_loss($o, $b['y']), optimizer: new SGD(lr: 0.1), backend: 'reference', project: P());
+    $t = new Trainer(Expression::of($l, fn(Tensor $t) => $t, new Mul(null, $w)), loss: fn($o, $b) => new MseLoss($o, $b['y']), optimizer: new SGD(lr: 0.1), backend: 'reference', project: P());
     restore_error_handler();
     check(count($msgs) === 1 && str_contains($msgs[0], 'only through a callback') && substr_count($msgs[0], 'parameter.') === 2, json_encode($msgs));
     $batch = ['x' => r58_f32([1, 2, 3, 4], [2, 2]), 'y' => r58_f32([0, 0, 0, 0], [2, 2])];

@@ -10,8 +10,8 @@ require __DIR__ . '/../../vendor/autoload.php';
 use Buffers\{Buffer, DType};
 use Skein\Input;
 use Skein\train\{AdamW, Parameters};
-use function Skein\{cross_entropy, shard};
 
+use Skein\{CrossEntropy, Shard};
 $dir = ($argv[1] ?? '') ?: __DIR__ . '/../data/llama-tiny';
 $mesh = $argv[2] ?? '4';
 $steps = (int)($argv[3] ?? 20); $B = (int)($argv[4] ?? 8); $T = (int)($argv[5] ?? 16);
@@ -28,8 +28,8 @@ $run = function (?string $mesh) use ($dir, $steps, $B, $T, $data, $i64, $dev) {
     $P = new Parameters($dir);
     $m = Skein\models\load($dir, weights: $P);
     $tok = new Input('tokens', DType::Int64, [$B, $T]); $tgt = new Input('targets', DType::Int64, [$B, $T]);
-    $loss = cross_entropy($m->forward($T, $B)->outputs['logits'], $tgt);
-    if ($mesh) $loss = $loss->withInputs(['tokens' => shard($tok, [0, null]), 'targets' => shard($tgt, [0, null])]);   /* the batch split by rows */
+    $loss = new CrossEntropy($m->forward($T, $B)->outputs['logits'], $tgt);
+    if ($mesh) $loss = $loss->withInputs(['tokens' => new Shard($tok, [0, null]), 'targets' => new Shard($tgt, [0, null])]);   /* the batch split by rows */
     $opt = new AdamW(1e-2);
     $opt->project = $pr = new Skein\Project(backend: 'pjrt', options: ['device' => $dev] + ($mesh ? ['mesh' => $mesh] : []));
     $g = $opt->graph($loss, $P->inputs);

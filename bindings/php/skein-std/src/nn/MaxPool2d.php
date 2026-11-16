@@ -9,6 +9,6 @@ final class MaxPool2d extends Expression
 {
     public function __construct(public readonly array|int $kernel, Expression|Tensor $input, public readonly array|int|null $stride = null, public readonly array|int $padding = 0)
     {
-        parent::__construct($input, max_pool2d(internal\hole_like($input), $kernel, $stride, $padding));
+        parent::__construct($input, new \Skein\nn\functional\MaxPool2d(internal\hole_like($input), $kernel, $stride, $padding));
     }
 }

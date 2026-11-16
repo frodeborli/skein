@@ -2,8 +2,7 @@
 namespace Skein\train;
 
 use Buffers\{DType, Tensor};
-use Skein\Expression;
-use function Skein\{cast, maximum, minimum, sqrt, sum, pow, where, less};
+use Skein\{Cast, Expression, Less};
 
 /**
  * Lion (Chen et al. 2023, "Symbolic Discovery of Optimization Algorithms"; lion-pytorch's update):
@@ -26,7 +25,7 @@ final class Lion extends Optimizer
         $b1 = $this->h('beta1');
         $b2 = $this->h('beta2');
         $c = $s['m'] * self::as($b1, $p) + $g * self::as($this->h('one_minus_beta1'), $p);
-        $sign = cast(less(0.0, $c), $p->dtype) - cast(less($c, 0.0), $p->dtype);
+        $sign = new Cast(new Less(0.0, $c), $p->dtype) - new Cast(new Less($c, 0.0), $p->dtype);
         $p2 = $p * self::as($this->h('decay'), $p) - $sign * self::as($this->h('lr'), $p);
         return ['p' => $p2, 'm' => $s['m'] * self::as($b2, $p) + $g * self::as($this->h('one_minus_beta2'), $p)];
     }

@@ -1,12 +1,13 @@
 --TEST--
-pjrt: errors that only the values of a run reveal (take() and scatter_add() of an index out of range, update_slice() at a start where the region does not fit, an integer to a negative power) fail the run as on the reference backend, also inside a scan_loop(), a while_loop_op() body and the branch of a cond_op() that runs (regression: XLA clamped the index or the start and returned a wrong result). A while_loop_op() predicate that needs such a check is refused with the reason. Donation (computeInto in place) and asynchronous runs report the error too, and a failed run writes no destination of computeInto (regression, round 40: a donated destination took the failed run's values).
+pjrt: errors that only the values of a run reveal (take() and scatter_add() of an index out of range, update_slice() at a start where the region does not fit, an integer to a negative power) fail the run as on the reference backend, also inside a Scan, a WhileLoop body and the branch of a Cond that runs (regression: XLA clamped the index or the start and returned a wrong result). A WhileLoop predicate that needs such a check is refused with the reason. Donation (computeInto in place) and asynchronous runs report the error too, and a failed run writes no destination of computeInto (regression, round 40: a donated destination took the failed run's values).
 --SKIPIF--
 <?php if (!extension_loaded('skein') || empty(Skein\backends()['pjrt'])) die('skip no PJRT plugin (SKEIN_PJRT_PLUGIN)'); ?>
 --FILE--
 <?php
 use Buffers\{Buffer, CpuDevice, DType};
 use Skein\{Graph, Input};
-use function Skein\{take, scatter_add, update_slice, pow, sum, reshape, scan_loop, while_loop_op, cond_op, less, add, cast, set_waiter};
+use function Skein\set_waiter;
+use Skein\{Add, Cast, Cond, Less, Pow, Reshape, Scan, ScatterAdd, Sum, Take, UpdateSlice, WhileLoop};
 
 function T(DType $dt, array $shape, array $v) { return Buffer::fromString(pack('e*', ...$v))->view(DType::Float64, [count($v)])->convert($dt)->buffer->view($dt, $shape); }
 function flat($t) { return array_values(unpack('e*', $t->to(CpuDevice::get())->convert(DType::Float64)->buffer->toString() ?: '')); }
@@ -19,18 +20,15 @@ function run(Graph $g, string $b, array $in) {
 $t = new Input('t', DType::Float32, [5]); $i = new Input('i', DType::Int64, [2]); $p = new Input('p', DType::Int64, []);
 $tv = T(DType::Float32, [5], [10, 11, 12, 13, 14]);
 /* the body of the loops: h + t[ip] (ip a row of i) */
-$h = new Input('h', DType::Float32, []); $ip = new Input('ip', DType::Int64, []);
-$k = new Input('k', DType::Int64, []); $acc = new Input('acc', DType::Float32, []);
-$P = new Input('P', DType::Float32, [5]); $I = new Input('I', DType::Int64, [2]);   /* (the parameters of a branch) */
-$row = fn($x, $j) => reshape(take($x, reshape($j, [1])), []);
+$row = fn($x, $j) => new Reshape(new Take($x, new Reshape($j, [1])), []);
 $cases = [
-    'take' => [take($t, $i)],
-    'scatter_add' => [scatter_add($t, $i, T(DType::Float32, [2], [1, 2]))],
-    'update_slice' => [update_slice($t, T(DType::Float32, [2], [7, 8]), [$p])],
-    'pow' => [pow(cast($t, DType::Int32), cast($p, DType::Int32))],
-    'scan' => scan_loop([add($h, $row($t, $ip))], [$h], [$ip], [T(DType::Float32, [], [0])], [$i], 2),
-    'while' => while_loop_op(less($k, 2), [add($k, 1), add($acc, $row($t, $row($i, $k)))], [$k, $acc], [T(DType::Int64, [], [0]), T(DType::Float32, [], [0])]),
-    'cond (the branch that runs)' => cond_op(less($p, 3), [sum(take($P, $I))], [sum($P)], [$P, $I], [$t, $i]),
+    'take' => [new Take($t, $i)],
+    'scatter_add' => [new ScatterAdd($t, $i, T(DType::Float32, [2], [1, 2]))],
+    'update_slice' => [new UpdateSlice($t, T(DType::Float32, [2], [7, 8]), [$p])],
+    'pow' => [new Pow(new Cast($t, DType::Int32), new Cast($p, DType::Int32))],
+    'scan' => array_values((new Scan(fn($c, $rw) => [['h' => new Add($c['h'], $row($t, $rw($i)))], []], ['h' => T(DType::Float32, [], [0])], 2))->carries),
+    'while' => array_values((new WhileLoop(fn($c) => new Less($c['k'], 2), fn($c) => ['k' => new Add($c['k'], 1), 'acc' => new Add($c['acc'], $row($t, $row($i, $c['k'])))], ['k' => T(DType::Int64, [], [0]), 'acc' => T(DType::Float32, [], [0])]))->carries),
+    'cond (the branch that runs)' => [new Cond(new Less($p, 3), fn($o) => new Sum(new Take($o['P'], $o['I'])), fn($o) => new Sum($o['P']), ['P' => $t, 'I' => $i])],
 ];
 $ins = ['in range' => ['t' => $tv, 'i' => T(DType::Int64, [2], [4, -5]), 'p' => T(DType::Int64, [], [2])],
         'out of range' => ['t' => $tv, 'i' => T(DType::Int64, [2], [1, 5]), 'p' => T(DType::Int64, [], [-1])]];
@@ -43,11 +41,11 @@ foreach ($cases as $name => $outs) {
     }
 }
 /* a branch that does not run is not checked (the take reads the branch's parameters: it is not computed before the cond) */
-$g = new Graph(cond_op(less($p, 3), [sum($P)], [sum(take($P, $I))], [$P, $I], [$t, $i]));
+$g = new Graph([new Cond(new Less($p, 3), fn($o) => new Sum($o['P']), fn($o) => new Sum(new Take($o['P'], $o['I'])), ['P' => $t, 'I' => $i])]);
 [$want] = run($g, 'reference', $ins['out of range']); [$got] = run($g, 'pjrt', $ins['out of range']);
 echo 'cond (the branch that does not run), out of range: ', $got === $want ? 'as the reference' : 'differs: ' . json_encode($got) . ' (reference: ' . json_encode($want) . ')', "\n";
 /* a loop's predicate cannot report a check */
-[$got] = run(new Graph(while_loop_op(less($row($t, $k), 12), [add($k, 1)], [$k], [T(DType::Int64, [], [0])])), 'pjrt', ['t' => $tv]);
+[$got] = run(new Graph(array_values((new WhileLoop(fn($c) => new Less($row($t, $c['k']), 12), fn($c) => ['k' => new Add($c['k'], 1)], ['k' => T(DType::Int64, [], [0])]))->carries)), 'pjrt', ['t' => $tv]);
 echo 'while (a predicate that takes): ', $got, "\n";
 
 /* computeInto: a run whose check fails writes no destination (regression, round 40: a donated destination took the failed run's values).
@@ -56,8 +54,8 @@ echo 'while (a predicate that takes): ', $got, "\n";
 $dev = new Skein\pjrt\Device(Skein\backends()['pjrt'][0]);
 $s = new Input('s', DType::Float32, [5]); $q = new Input('q', DType::Int64, []);
 $sent = fn() => T(DType::Float32, [5], [-1, -1, -1, -1, -1]);
-$u = new Graph(['s' => scatter_add($s, $i, T(DType::Float32, [2], [1, 1]))]);
-$kv = new Graph(['s' => update_slice($s, T(DType::Float32, [2], [7, 8]), [$q])]);
+$u = new Graph(['s' => new ScatterAdd($s, $i, T(DType::Float32, [2], [1, 1]))]);
+$kv = new Graph(['s' => new UpdateSlice($s, T(DType::Float32, [2], [7, 8]), [$q])]);
 $pp = new Skein\Project(backend: 'pjrt');
 foreach (['in place' => [$u, true, 'i', [0, 7], [0, 0]], 'into a device tensor' => [$u, false, 'i', [0, 7], [0, 0]], 'into a host tensor' => [$u, null, 'i', [0, 7], [0, 0]],
           'update_slice in place' => [$kv, true, 'q', [4], [3]]] as $what => [$g, $mode, $ix, $bad, $good]) {
@@ -72,12 +70,12 @@ foreach (['in place' => [$u, true, 'i', [0, 7], [0, 0]], 'into a device tensor' 
 foreach (['scatter_add' => $u, 'update_slice' => $kv] as $n => $g) echo "$n in place donated: ", max(array_map(fn($p) => $p['backend_info']['donation_variants'], $pp->stats($g)['plans'])) > 0 ? 'yes' : 'no', "\n";
 
 /* a partitioned plan (the option mesh: pj_run_spmd; one device here) */
-$m = new Graph([take($t, $i)]);
+$m = new Graph([new Take($t, $i)]);
 $pm = new Skein\Project(backend: 'pjrt', options: ['mesh' => '1']);
 foreach ($ins as $what => $in) { try { $r = json_encode(flat($pm->compute($m, ['t' => $tv, 'i' => $in['i']])[0])); } catch (Throwable $e) { $r = get_class($e) . ': ' . $e->getMessage(); } echo "partitioned, $what: $r\n"; }
 
 /* asynchronously (set_waiter(), a Fiber): the run is made again synchronously and fails with the message */
-$a = new Graph([take($t, $i)]);
+$a = new Graph([new Take($t, $i)]);
 $pa = new Skein\Project(backend: 'pjrt', options: ['async_min_ns' => 0]);
 $pa->compute($a, ['t' => $tv, 'i' => $ins['in range']['i']]);
 $calls = 0;

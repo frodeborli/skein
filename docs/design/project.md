@@ -529,7 +529,7 @@ $upscale = $p->load('models/4x-esrgan',   rank: 'normal', runsPerRound: 1);     
 
 foreach ($prompts as $i => $prompt) {
     $cond   = $clip->encode($prompt);                       // one run
-    $latent = Skein\random_normal([1, 4, 128, 128], seed: $i);
+    $latent = new Skein\RandomNormal([1, 4, 128, 128], seed: $i);
     foreach ($scheduler->steps(30) as $t) {                 // 30 runs, a safe point between each
         $latent = $scheduler->step($unet($latent, $t, $cond), $t, $latent);
     }
@@ -673,7 +673,7 @@ own), and there is no `Layer` class (Frode's amendment); its `name:` names its P
 and the callable layer objects are gone. The Trainer takes an Expression, a Graph or a CausalLM and finds the Parameters by walking. The
 families (MLP, CNN, ViT, BERT, LSTM+GRU, UNet, VAE) are one style now and give the same losses as before to the bit on every target. Before
 that, the 27B's decode was back at r55's speed: the index guard of round 56 is skipped where the program shows an index's range, shared
-between readers of one index and cheaper, and topk() of NaN on ggml is a flag (an error after the run) instead of two selects over the
+between readers of one index and cheaper, and `TopkValues` of NaN on ggml is a flag (an error after the run) instead of two selects over the
 vocabulary. Nothing in the project API changed.
 
 Status after round 56: no input may crash the process. tools/fuzz/misuse.sh (README-PHP.md, "Misuse and untrusted input") runs about

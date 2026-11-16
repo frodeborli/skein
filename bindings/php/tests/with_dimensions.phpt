@@ -5,11 +5,11 @@ Graph::withDimensions(): bounds on named symbolic dimensions (immutable, validat
 require __DIR__ . '/helpers.inc';
 use Buffers\DType;
 use Skein\{Graph, Input};
-use function Skein\{add, sum};
+use Skein\{Add, Sum};
 
 $x = new Input('x', DType::Float32, ['batch', 4]);
 $y = new Input('y', DType::Float32, ['batch', 4]);
-$g = new Graph(['s' => sum(add($x, $y))]);
+$g = new Graph(['s' => new Sum(new Add($x, $y))]);
 var_dump($g->dimensions);
 $b = $g->withDimensions(['batch' => [1, 8, 64]]);
 var_dump($g->dimensions === [], $b->dimensions);

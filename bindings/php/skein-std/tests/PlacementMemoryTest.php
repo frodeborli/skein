@@ -2,9 +2,9 @@
 use Buffers\DType;
 use Skein\Input;
 use Skein\train\{AdamW, Rng, Trainer};
-use function Skein\cross_entropy;
 use function Skein\models\load;
 use function Skein\text\next_token_batch;
+use Skein\{CrossEntropy, Tanh};
 
 /**
  * per device of a plan that ran: [the plan's estimate (weights + state + activations of its stages), what the compiled stages hold there: each
@@ -36,7 +36,7 @@ t('placement memory: the estimate is an upper bound of what the compiled stages 
         $dir = __DIR__ . "/data/$name";
         foreach ([8, 32] as $n) {
             $row = []; for ($i = 0; $i <= $n; $i++) $row[] = ($i * 7 + 3) % 100;
-            $t = new Trainer(load($dir), loss: fn($o, $b) => cross_entropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-3), devices: $devs, project: P());
+            $t = new Trainer(load($dir), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-3), devices: $devs, project: P());
             $t->step(next_token_batch($row));
             $plans["$name training, $n tokens"] = $t->placement();
             $g = load($dir)->forward($n);
@@ -47,8 +47,8 @@ t('placement memory: the estimate is an upper bound of what the compiled stages 
         }
     }
     $rng = new Rng(seed: 3);
-    $scores = new Skein\nn\Linear(64, 2, Skein\tanh(new Skein\nn\Linear(2, 64, 'points', rng: $rng, name: 'l1')), rng: $rng, name: 'l2');
-    $t = new Trainer($scores, loss: fn($o, $b) => cross_entropy($o, $b['labels']), devices: $devs, project: P());
+    $scores = new Skein\nn\Linear(64, 2, new Tanh(new Skein\nn\Linear(2, 64, 'points', rng: $rng, name: 'l1')), rng: $rng, name: 'l2');
+    $t = new Trainer($scores, loss: fn($o, $b) => new CrossEntropy($o, $b['labels']), devices: $devs, project: P());
     $t->step(Skein\data\two_moons(512));
     $plans['a classifier, training'] = $t->placement();
     foreach ($plans as $what => $p) {
@@ -76,14 +76,14 @@ t('activation checkpointing saves memory on ggml (round 43): a 12-layer llama at
     $r = [];
     try {
         foreach ([false, true] as $ck) {
-            $t = new Trainer(load($dir), loss: fn($o, $b) => cross_entropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-3), devices: ['ggml:ggml-cpu:0' => '16G'], checkpointLayers: $ck, project: P());   // (a map: a placement, which gives the estimate)
+            $t = new Trainer(load($dir), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-3), devices: ['ggml:ggml-cpu:0' => '16G'], checkpointLayers: $ck, project: P());   // (a map: a placement, which gives the estimate)
             $loss = $t->step(next_token_batch($row));
             $p = $t->placement();
             foreach ($p['beyond_estimate'] as $dev => $b) check($b === 0, sprintf('checkpointing %s: %s needed %d bytes more than estimated', $ck ? 'on' : 'off', $dev, $b));
             $r[] = ['loss' => $loss, 'measured' => $p['ran'][0]['backend_shared_bytes'], 'estimated' => $p['stages'][0]['activations']];
         }
         /* automatic: a cap between the two needs, and checkpointing is chosen, with what it costs */
-        $t = new Trainer(load($dir), loss: fn($o, $b) => cross_entropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-3), devices: ['ggml:ggml-cpu:0' => '26M'], project: P());
+        $t = new Trainer(load($dir), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-3), devices: ['ggml:ggml-cpu:0' => '26M'], project: P());
         $t->step(next_token_batch($row));
         $why = implode("\n", $t->placement()['explain']);
         check($t->model->checkpointLayers, "automatic: $why");

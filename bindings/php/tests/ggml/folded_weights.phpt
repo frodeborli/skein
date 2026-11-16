@@ -6,27 +6,28 @@ ggml: a product's weight made of captured tensors only (an FP8 weight times its 
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\{cast, matmul, permute_dims, quantized, take};
+use Skein\{Cast, MatMul, PermuteDims, Quantized, Take};
+
 $K = 256; $N = 64;
 $f32 = fn(array $s, callable $f) => Buffer::fromString(pack('g*', ...array_map($f, range(0, array_product($s) - 1))))->view(DType::Float32, $s);
 $i64 = fn(array $v) => Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, [count($v)]);
 $one = fn($r) => is_array($r) ? reset($r) : $r;
 $flat = function ($t) { if (!$t->buffer->device->hostAccessible) $t = $t->to(Buffers\CpuDevice::get()); $o = []; $j = $t->jsonSerialize(); array_walk_recursive($j, function ($x) use (&$o) { $o[] = $x; }); return $o; };
-$w8 = $one((new Project(backend: 'reference'))->compute((new Graph(['w' => cast($f32([$N, $K], fn($i) => sin($i * 0.37) * 3), DType::Float8E4M3FN)])), []));
-$perChannel = cast($w8, DType::Float32) * $f32([$N, 1], fn($i) => 0.01 + $i * 1e-4);
+$w8 = $one((new Project(backend: 'reference'))->compute((new Graph(['w' => new Cast($f32([$N, $K], fn($i) => sin($i * 0.37) * 3), DType::Float8E4M3FN)])), []));
+$perChannel = new Cast($w8, DType::Float32) * $f32([$N, 1], fn($i) => 0.01 + $i * 1e-4);
 $blocks = $f32([$N / 32, $K / 128], fn($i) => 0.02 + $i * 3e-3);   // 32 x 128 blocks, taken per row and per column
-$blockScaled = cast($w8, DType::Float32) * take(take($blocks, $i64(array_map(fn($r) => intdiv($r, 32), range(0, $N - 1))), 0), $i64(array_map(fn($c) => intdiv($c, 128), range(0, $K - 1))), 1);
+$blockScaled = new Cast($w8, DType::Float32) * new Take(new Take($blocks, $i64(array_map(fn($r) => intdiv($r, 32), range(0, $N - 1))), 0), $i64(array_map(fn($c) => intdiv($c, 128), range(0, $K - 1))), 1);
 mt_srand(9);
 $bytes = '';
 for ($b = 0; $b < $N * $K / 64; $b++) { $blk = ''; for ($i = 0; $i < 36; $i++) $blk .= chr(mt_rand(0, 255)); for ($s = 0; $s < 4; $s++) $blk[$s] = chr(mt_rand(0x20, 0x40)); $bytes .= $blk; }
-$nv = cast(quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), 'nvfp4', [$N, $K]), DType::Float32) / Buffer::fromString(pack('g', 448.0 * 6))->view(DType::Float32, []);   // (a 0-d captured scale)
+$nv = new Cast(new Quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), 'nvfp4', [$N, $K]), DType::Float32) / Buffer::fromString(pack('g', 448.0 * 6))->view(DType::Float32, []);   // (a 0-d captured scale)
 $x = new Input('x', DType::Float32, [3, $K]);
 $xs = ['x' => $f32([3, $K], fn($i) => cos($i * 0.1))];
 foreach (Skein\backends()['ggml'] as $dev) {
     if (str_starts_with($dev, 'ggml-rpc')) continue;
     $cpu = str_contains($dev, 'cpu');
     foreach (['fp8 per channel' => $perChannel, 'fp8 blocks' => $blockScaled, 'nvfp4 / global' => $nv] as $name => $w) {
-        $g = new Graph(['y' => matmul($x, permute_dims($w, [1, 0]))]);
+        $g = new Graph(['y' => new MatMul($x, new PermuteDims($w, [1, 0]))]);
         $want = $flat($one((new Project(backend: 'reference'))->compute($g, $xs)));
         $gp = new Project(backend: 'ggml', options: ['device' => $dev], matmulPrecision: $cpu ? null : 'high');
         $got = $flat($one($gp->compute($g, $xs)));

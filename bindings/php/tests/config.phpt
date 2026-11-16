@@ -6,8 +6,9 @@ Project::add() overrides and Project::settings(): a recipe's own settings over t
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
+use Skein\MatMul;
 $x = new Input('x', DType::Float32, [2, 2]);
-$g = new Graph(['y' => Skein\matmul($x, $x)]);
+$g = new Graph(['y' => new MatMul($x, $x)]);
 $in = ['x' => Buffer::fromString(pack('g*', 1, 2, 3, 4))->view(DType::Float32, [2, 2])];
 $p = new Project(backend: 'reference');
 $vals = fn(Project $p, Graph $g) => json_encode(array_map(fn($v) => $v['value'], array_diff_key($p->settings($g), ['devices' => 1])));
@@ -31,7 +32,7 @@ $b = new Project(backend: 'reference', prefer: 'accuracy', batching: 'off', maxB
 echo json_encode(array_map(fn($v) => [$v['value'], $v['source']], array_intersect_key($b->settings($g), ['prefer' => 1, 'matmul_precision' => 1, 'deterministic' => 1, 'fused_kernels' => 1, 'batching' => 1, 'max_batch' => 1]))), "\n";
 try { new Project(prefer: 'quick'); } catch (ValueError $e) { echo $e->getMessage(), "\n"; }
 // a shared recipe: a second add() changes what it gives, in the project it was added to only
-$h = new Graph(['y' => Skein\matmul($x, $x)]);
+$h = new Graph(['y' => new MatMul($x, $x)]);
 $p->add($h, maxBatch: 3);
 $p->add($h, maxBatch: 6);
 echo $p->settings($h)['max_batch']['value'], ' ', $b->settings($h)['max_batch']['value'], "\n";

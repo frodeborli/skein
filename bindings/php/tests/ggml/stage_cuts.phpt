@@ -8,7 +8,7 @@ if (count($d) < 2) die('skip needs the ggml plugin with two devices'); ?>
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\{less, where, tanh, sigmoid, maximum, mul, add, matmul, set_rows, take};
+use Skein\{Add, Less, MatMul, Maximum, Mul, SetRows, Sigmoid, Take, Tanh, Where};
 
 $devs = Skein\backends()['ggml'];
 $d0 = $devs[0]; $d1 = $devs[1];
@@ -22,17 +22,17 @@ $close = function (array $a, array $b) { $d = 0; foreach ($a as $i => $v) $d = m
 foreach (['batch', 'fixed'] as $kind) {
     $B = $kind === 'batch' ? 'batch' : 2;
     $x = new Input('x', DType::Float32, [$B, $n]);
-    $mask = less($x, 0.25);                                              // a Bool value, read in both stages
-    $h = where($mask, $x, 0.0);
+    $mask = new Less($x, 0.25);                                              // a Bool value, read in both stages
+    $h = new Where($mask, $x, 0.0);
     if ($kind === 'batch') {                                             // a slot pool read at the start of stage 0 and written with its rows
         $pool = new Input('pool', DType::Float32, [4, $n]);
         $slots = new Input('slots', DType::Int64, ['batch']);
-        $h = add($h, take($pool, $slots, 0));
+        $h = new Add($h, new Take($pool, $slots, 0));
     }
-    $a = tanh(matmul($h, $m));                                           // stage 0 (tanh)
-    $b = sigmoid(where($mask, maximum(matmul($a, $m), -1.0), 1.0));      // stage 1 (maximum, sigmoid)
+    $a = new Tanh(new MatMul($h, $m));                                           // stage 0 (tanh)
+    $b = new Sigmoid(new Where($mask, new Maximum(new MatMul($a, $m), -1.0), 1.0));      // stage 1 (maximum, sigmoid)
     $outs = ['a' => $a, 'b' => $b];
-    if ($kind === 'batch') $outs['out.pool'] = set_rows($pool, $slots, mul($a, 2.0));
+    if ($kind === 'batch') $outs['out.pool'] = new SetRows($pool, $slots, new Mul($a, 2.0));
     $g = new Graph($outs);
     $one = new Project(backend: 'ggml', options: ['device' => $d0]);
     $two = new Project(backend: 'auto', options: ['devices' => ["ggml:$d0", "ggml:$d1"], 'placement' => 'pipeline', 'pins' => ['tanh' => "ggml:$d0", 'maximum' => "ggml:$d1", 'sigmoid' => "ggml:$d1"], 'async_min_ns' => 0]);

@@ -7,15 +7,16 @@ pjrt: attention and its gradients (attention_grad, what grad() writes) as XLA's 
 require __DIR__ . '/../grad.inc';
 use Buffers\DType;
 use Skein\{Graph, Input};
+use Skein\{Attention, Cast, Mul, Sum};
 mt_srand(2);
 foreach ([[DType::BFloat16, 8e-3], [DType::Float16, 4e-3], [DType::Float32, 1e-5]] as [$dt, $tol]) {
     foreach ([[true, 128, 64], [false, 96, 32]] as [$causal, $t, $d]) {
-        $mk = fn($s) => Skein\cast(gfd_rand($s, 1.0), $dt)->compute();
+        $mk = fn($s) => (new Cast(gfd_rand($s, 1.0), $dt))->compute();
         $v = ['q' => $mk([1, 4, $t, $d]), 'k' => $mk([1, 2, $t, $d]), 'v' => $mk([1, 2, $t, $d])];
         $i = [];
         foreach ($v as $k => $x) $i[$k] = new Input($k, $dt, $x->shape->toArray());
-        $o = Skein\attention($i['q'], $i['k'], $i['v'], null, null, $causal);
-        $loss = Skein\sum(Skein\mul(Skein\cast($o, DType::Float32), Skein\cast(gfd_rand([1, 4, $t, $d]), DType::Float32)->compute()));
+        $o = new Attention($i['q'], $i['k'], $i['v'], null, null, $causal);
+        $loss = new Sum(new Mul(new Cast($o, DType::Float32), (new Cast(gfd_rand([1, 4, $t, $d]), DType::Float32))->compute()));
         $g = new Graph(['o' => $o] + Skein\grad($loss, $i));
         $want = array_map('gfd_flat', (new Skein\Project(backend: 'reference'))->compute($g, $v));
         $label = sprintf('%s %s T=%d D=%d', $dt->name, $causal ? 'causal' : 'no mask', $t, $d);

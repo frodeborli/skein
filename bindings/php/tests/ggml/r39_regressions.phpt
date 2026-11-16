@@ -6,6 +6,8 @@ ggml: defects that round 39's cases (linear algebra in skein-std, ONNX MaxPool i
 <?php
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Graph, Input, Project};
+use Skein\{Arange, Less, MatMul, Reshape, Sum, Where};
+use Skein\linalg\{Cholesky, Eye, MatrixTranspose};
 require getenv('SKEIN_STD') ? getenv('SKEIN_STD') . '/vendor/autoload.php' : __DIR__ . '/../../skein-std/vendor/autoload.php';
 
 function t(array $shape, array $v, DType $dt = DType::Float32): Tensor
@@ -23,11 +25,11 @@ function flat(Tensor $t): array
 /* name => [inputs, fn(Inputs): list of results, tolerance (relative to the largest magnitude)] */
 $cases = [
     'the gradient of a transposed (strided) value broadcast: an upper Cholesky factor' => [['x' => t([2, 4, 4], seq([2, 4, 4]))],
-        fn($I) => Skein\grad(Skein\sum(Skein\linalg\cholesky(Skein\matmul($I['x'], Skein\linalg\mT($I['x']), 'highest') + Skein\linalg\eye(4) * 4, true) * Skein\arange(1.0, 5.0, 1.0, DType::Float32)), [$I['x']]), 1e-4],
+        fn($I) => Skein\grad(new Sum(new Cholesky(new MatMul($I['x'], new MatrixTranspose($I['x']), Skein\Precision::Highest) + new Eye(4) * 4, true) * new Arange(1.0, 5.0, 1.0, DType::Float32)), [$I['x']]), 1e-4],
     'an Int32 value of 5 dimensions broadcast in an elementwise operation' => [['x' => t([2, 3, 4, 1, 2], seq([2, 3, 4, 1, 2]))],
-        fn($I) => [Skein\where(Skein\less($I['x'], 0.1), Skein\reshape(Skein\arange(0, 4, 1, DType::Int32), [1, 1, 4, 1, 1]), -1)], 0],
+        fn($I) => [new Where(new Less($I['x'], 0.1), new Reshape(new Arange(0, 4, 1, DType::Int32), [1, 1, 4, 1, 1]), -1)], 0],
     'products of a batch of zero matrices (one broadcast)' => [['a' => t([0, 3, 3], []), 'b' => t([1, 3, 2], seq([1, 3, 2]))],
-        fn($I) => [Skein\matmul($I['a'], $I['a']), Skein\matmul($I['a'], $I['b'])], 0],
+        fn($I) => [new MatMul($I['a'], $I['a']), new MatMul($I['a'], $I['b'])], 0],
 ];
 /* (the linear algebra multiplies at matmul precision 'highest', which only ggml-cpu has: the first case runs there alone) */
 $only = ['the gradient of a transposed (strided) value broadcast: an upper Cholesky factor' => 'ggml-cpu'];

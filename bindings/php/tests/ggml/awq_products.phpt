@@ -7,7 +7,7 @@ if (!in_array('ggml-cuda:0', Skein\backends()['ggml'], true)) die('skip needs gg
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\{matmul_nbits, matmul, permute_dims, cast, quantize};
+use Skein\{Cast, MatMul, MatMulNbits, PermuteDims};
 
 $N = 64; $K = 256; $nb = $K / 32;
 mt_srand(7);
@@ -23,10 +23,10 @@ Skein\save(['l.weight_packed' => Buffer::fromString($qb)->view(DType::Int32, [$N
     'l.weight_zero_point' => Buffer::fromString(pack('l*', ...$zi32))->view(DType::Int32, [$N / 8, $nb]), 'l.weight_shape' => Buffer::fromString(pack('q*', $N, $K))->view(DType::Int64, [2])], "$dir/m.safetensors");
 $W = Skein\load("$dir/m.safetensors")->outputs['l.weight'];
 $x = new Input('x', DType::Float16, ['t', $K]);
-$xq = cast(quantize(cast($x, DType::Float32)), DType::Float16);
+$xq = new Cast(new Cast(new Cast($x, DType::Float32), 'q8_1'), DType::Float16);
 $Bq = Buffer::fromString($qb)->view(DType::UInt4, [$N, $K]);
 $Z = Buffer::fromString($zu4)->view(DType::UInt4, [$N, $nb]);
-$mixed = new Graph(['nbits' => matmul_nbits($xq, $Bq, $s, $Z, $N, $K, 32), 'loaded' => matmul($xq, permute_dims(cast($W, DType::Float16), [1, 0]))]);
+$mixed = new Graph(['nbits' => new MatMulNbits($xq, $Bq, $s, $Z, $N, $K, 32), 'loaded' => new MatMul($xq, new PermuteDims(new Cast($W, DType::Float16), [1, 0]))]);
 $pm = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0'], numerics: 'mixed');
 foreach ([1, 4, 20] as $T) {
     $xs = []; for ($i = 0; $i < $T * $K; $i++) $xs[] = mt_rand(-1000, 1000) / 250.0;

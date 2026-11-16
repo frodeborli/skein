@@ -2,6 +2,7 @@
 namespace Skein\train;
 
 use Buffers\{Buffer, CpuDevice, Tensor};
+use Skein\Contiguous;
 
 /**
  * A training checkpoint as one safetensors file: the parameters ("param/<name>"), the optimizer's state ("state/<slot>.<name>") and in the
@@ -56,7 +57,7 @@ final class Checkpoint
         $values = $state = [];
         foreach ($w->names() as $n) {
             $t = $w->get($n);
-            $copy = Buffer::fromString(\Skein\contiguous($t)->compute()->buffer->toString())->view($t->dtype, $t->shape->toArray());   /* writable, not the mapped file */
+            $copy = Buffer::fromString((new Contiguous($t))->compute()->buffer->toString())->view($t->dtype, $t->shape->toArray());   /* writable, not the mapped file */
             if (str_starts_with($n, 'param/')) $values[substr($n, 6)] = $copy;
             elseif (str_starts_with($n, 'state/')) $state[substr($n, 6)] = $copy;
         }

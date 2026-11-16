@@ -7,26 +7,27 @@ ggml: the primitives of backward graphs as ggml operations equal the reference b
 require __DIR__ . '/../grad.inc';
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\{where, less, equal, bitwise_and, bitwise_or, bitwise_xor, maximum, max, full, pad, update_slice, slice, take, scatter_add, pow, erf, cast, reshape};
+use Skein\{BitwiseAnd, BitwiseOr, BitwiseXor, Cast, Equal, Erf, Full, Less, Max, Maximum, Pad, Pow, Reshape, ScatterAdd, Slice, Take, UpdateSlice, Where};
+
 mt_srand(4);
 $f32 = fn(array $s, array $v) => Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, $s);
-$r = fn(array $s, $sc = 1.0) => Skein\cast(gfd_rand($s, $sc), DType::Float32)->compute();
+$r = fn(array $s, $sc = 1.0) => (new Cast(gfd_rand($s, $sc), DType::Float32))->compute();
 $x = new Input('x', DType::Float32, [3, 4]); $y = new Input('y', DType::Float32, [3, 4]); $p = new Input('p', DType::Int64, [1]);
 $in = ['x' => $f32([3, 4], [1, -2, INF, -INF, NAN, 0, 3, 3, -1.5, 2, 0.5, -0.5]), 'y' => $f32([3, 4], [1, 2, -INF, 7, 1, -0, 3, 4, 2, -2, 0.25, 0.5]), 'p' => gfd_ints([1], [1])];
 /* (comparisons of NaN, and integer casts of infinities, are left out: ggml's 1 - step(|a - b|) says NaN == 1, its conversion of -Inf to I32 is INT_MIN) */
 $fin = $f32([3, 4], [1, -2, 1e30, -7.5, 0.5, 0, 3, 3, -1.5, 2, 0.5, -0.5]);
-$b = less($fin, $y);
+$b = new Less($fin, $y);
 $cases = [
-    'where' => where($b, $x, $y), 'less, equal' => [cast($b, DType::Float32), cast(equal($fin, $y), DType::Float32)],
-    'and, or, xor' => [cast(bitwise_and($b, equal($fin, 3.0)), DType::Float32), cast(bitwise_or($b, equal($fin, 3.0)), DType::Float32), cast(bitwise_xor($b, equal($y, 3.0)), DType::Float32)],
-    'maximum' => maximum($x, $y), 'max' => [max($y, 1), max($y, 0, true), max($y)],
-    'full, pad' => [full([2, 3], 1.5, DType::Float32), pad($y, [[1, 0], [2, 1]], -3.0), pad($y, [[0, 1], [0, 0]])],
-    'update_slice' => [update_slice($y, reshape($x[1], [1, 4]), [2, 0]), update_slice($y, reshape($x[0], [1, 4]), [reshape($p, []), 0])],
-    'slice' => [slice($y, [[null, null], [1, null, 2]]), slice($y, [[null, null, 2], [null, null, 3]])],
-    'take' => [take($y, gfd_ints([3], [3, 0, 3]), 1), take(reshape($y, [12]), gfd_ints([2], [11, 5]))],
-    'scatter_add' => [scatter_add($y, gfd_ints([3], [0, 2, 0]), $f32([3, 4], range(1, 12))), scatter_add($y, gfd_ints([2], [3, 3]), $f32([3, 2], range(1, 6)), 1)],
-    'pow (within 1 ulp: exp(b log|a|))' => pow($f32([3, 4], [-2, -2, -2, 0, 0, 0, 2, 2, 4, -8, 1.5, -1]), $f32([3, 4], [2, 3, 0.5, 0, 2, -1, 0.5, -2, 1.5, 0, 2, 7])),
-    'casts' => [cast(cast($y, DType::Bool), DType::Float32), cast(cast($f32([3, 4], [1.5, -2.5, 0.75, -0.75, 7, 1e6, -3, 2.999, 0, -0.0, 100.5, -65536]), DType::Int32), DType::Float32), cast(cast($b, DType::Int64), DType::Float32)],
+    'where' => new Where($b, $x, $y), 'less, equal' => [new Cast($b, DType::Float32), new Cast(new Equal($fin, $y), DType::Float32)],
+    'and, or, xor' => [new Cast(new BitwiseAnd($b, new Equal($fin, 3.0)), DType::Float32), new Cast(new BitwiseOr($b, new Equal($fin, 3.0)), DType::Float32), new Cast(new BitwiseXor($b, new Equal($y, 3.0)), DType::Float32)],
+    'maximum' => new Maximum($x, $y), 'max' => [new Max($y, 1), new Max($y, 0, true), new Max($y)],
+    'full, pad' => [new Full([2, 3], 1.5, DType::Float32), new Pad($y, [[1, 0], [2, 1]], -3.0), new Pad($y, [[0, 1], [0, 0]])],
+    'update_slice' => [new UpdateSlice($y, new Reshape($x[1], [1, 4]), [2, 0]), new UpdateSlice($y, new Reshape($x[0], [1, 4]), [new Reshape($p, []), 0])],
+    'slice' => [new Slice($y, [[null, null], [1, null, 2]]), new Slice($y, [[null, null, 2], [null, null, 3]])],
+    'take' => [new Take($y, gfd_ints([3], [3, 0, 3]), 1), new Take(new Reshape($y, [12]), gfd_ints([2], [11, 5]))],
+    'scatter_add' => [new ScatterAdd($y, gfd_ints([3], [0, 2, 0]), $f32([3, 4], range(1, 12))), new ScatterAdd($y, gfd_ints([2], [3, 3]), $f32([3, 2], range(1, 6)), 1)],
+    'pow (within 1 ulp: exp(b log|a|))' => new Pow($f32([3, 4], [-2, -2, -2, 0, 0, 0, 2, 2, 4, -8, 1.5, -1]), $f32([3, 4], [2, 3, 0.5, 0, 2, -1, 0.5, -2, 1.5, 0, 2, 7])),
+    'casts' => [new Cast(new Cast($y, DType::Bool), DType::Float32), new Cast(new Cast($f32([3, 4], [1.5, -2.5, 0.75, -0.75, 7, 1e6, -3, 2.999, 0, -0.0, 100.5, -65536]), DType::Int32), DType::Float32), new Cast(new Cast($b, DType::Int64), DType::Float32)],
 ];
 foreach ($cases as $name => $outs) {
     $g = new Graph(is_array($outs) ? $outs : [$outs]);
@@ -41,7 +42,7 @@ foreach ($cases as $name => $outs) {
     }
     echo $name, ': ', $line ? implode('; ', $line) : 'equal', "\n";
 }
-$e = erf(new Input('e', DType::Float32, [64]));
+$e = new Erf(new Input('e', DType::Float32, [64]));
 $ev = $r([64], 3);
 $want = gfd_flat((new Project(backend: 'reference'))->compute((new Graph([$e])), ['e' => $ev])[0]);
 $off = [];   /* (one line for any number of devices) */

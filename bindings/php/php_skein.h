@@ -44,10 +44,12 @@ enum {
 };
 
 extern const char *const ps_op_names[PS_OP_ALL];
-extern zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_parameter, *ps_ce_graph, *ps_ce_op, *ps_ce_operation, *ps_ce_callback;
+extern zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_parameter, *ps_ce_graph, *ps_ce_op, *ps_ce_operation, *ps_ce_callback, *ps_ce_quantized;
 /* the operation classes (ops_gen.h, made by tools/gen-ops.php): per class its op, the function that builds it, the required operands that may be
  * holes (a bit per parameter), its methods; and the enums of settings with fixed values */
-typedef struct { const char *cls; int op; const char *fn; uint32_t holes; const zend_function_entry *methods; } ps_op_class;
+/* results: an operation of several, its results' names (camelCase), NULL-terminated; groups: control flow's, the arrays its builder gives
+ * (['carries' => [...], 'values' => [...]]), NULL-terminated; both NULL: one result */
+typedef struct { const char *cls; int op; zif_handler build; uint32_t holes; const zend_function_entry *methods; const char *const *results; const char *const *groups; } ps_op_class;
 typedef struct { const char *name; const char *cases[8]; const char *values[8]; } ps_op_enum;
 extern const ps_op_class ps_op_classes[];
 extern const size_t ps_nop_classes;
@@ -63,6 +65,9 @@ typedef struct {
 	zend_string *pname;               /* a Parameter: its name, if it has one (its input's name in the graph is made unique: "<name>#<n>") */
 	zend_string *rkey;                /* compute(): its recipe (structure, scalars, the identity of its Parameters and tensors), made once */
 	zval dflt;                        /* an Input: the value that fills it when compute() is not given one (UNDEF: none) */
+	sk_expr **res;                    /* an operation of several results made by its class's constructor: every result (retained), in order */
+	uint32_t nres;
+	HashTable *layout;                /* control flow's results keyed as the caller's arrays: group ('carries', 'values', 'results') => [key => index] */
 	zend_object std;
 } ps_expr;
 
@@ -98,6 +103,9 @@ ZEND_BEGIN_MODULE_GLOBALS(skein)
 	                                   * recipe share its plan and its batching queue (round 58); the request's */
 	HashTable callbacks;              /* Skein\Callback: id -> its function and what it saw (ps_callback); the request's */
 	uint64_t callback_serial;
+	void *scan_rows;                  /* Scan's bodies being traced (fn.c: a stack; the row closure finds its own by its Scan object) */
+	uint64_t ctl_serial;              /* the names of control flow's stand-in Inputs */
+	int vjp_depth;                    /* CustomVjp's nesting while its callables are traced */
 ZEND_END_MODULE_GLOBALS(skein)
 ZEND_EXTERN_MODULE_GLOBALS(skein)
 #ifdef ZTS
@@ -148,6 +156,7 @@ zend_object *ps_leaf_tensor(sk_expr *leaf);                       /* the Tensor 
 bool ps_type_of(zval *operand, int *dtype, int *ndim, int64_t *dims);   /* Tensor or Expression */
 
 /* fn.c */
+void ps_fn_minit(void);
 zend_result ps_operator_handler(uint8_t opcode, zval *result, zval *op1, zval *op2);
 zend_object *ps_index(zend_object *self, zend_long i);
 sk_expr *ps_apply1(int op, const ps_operand *ops, uint32_t n, const sk_attr *attrs, size_t nattrs);   /* NULL after throwing */

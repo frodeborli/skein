@@ -14,7 +14,7 @@ require __DIR__ . '/dopri5.php';
 use Buffers\{Buffer, CpuDevice, DType, Tensor};
 use Skein\{Graph, Input};
 use Skein\train\AdamW;
-use function Skein\{matmul, tanh, mean, abs, take, reshape, cast};
+use Skein\{Abs, Cast, Concat, Contiguous, MatMul, Mean, Reshape, Slice, Take, Tanh};
 
 $ref = Skein\load($argv[1])->outputs;
 $backend = $argv[2] ?? 'reference';
@@ -31,11 +31,11 @@ $ts = $flat($ref['t']);
 $bt = $flat($ref['batch_t']);
 
 /* 1. the true dynamics over the whole interval */
-$Am = cast(Buffer::fromString(pack('e*', -0.1, 2.0, -2.0, -0.1))->view(DType::Float64, [2, 2]), $dt);
-$y0 = cast(Buffer::fromString(pack('e*', 2.0, 0.0))->view(DType::Float64, [1, 2]), $dt);
-[$traj, $steps] = dopri5(fn($t, $y) => matmul($y * $y * $y, $Am), $y0, $ts, $rtol, $atol, 2000);
+$Am = new Cast(Buffer::fromString(pack('e*', -0.1, 2.0, -2.0, -0.1))->view(DType::Float64, [2, 2]), $dt);
+$y0 = new Cast(Buffer::fromString(pack('e*', 2.0, 0.0))->view(DType::Float64, [1, 2]), $dt);
+[$traj, $steps] = dopri5(fn($t, $y) => new MatMul($y * $y * $y, $Am), $y0, $ts, $rtol, $atol, 2000);
 $t0 = microtime(true);
-$r = $run(new Graph(['y' => reshape($traj, [count($ts), 2]), 'n' => $steps]));
+$r = $run(new Graph(['y' => new Reshape($traj, [count($ts), 2]), 'n' => $steps]));
 $tt = microtime(true) - $t0;
 [$m, $rel] = $diff($r['y'], $ref['true_y']);
 printf("1. the spiral, t in [0, 25], %d outputs: %d steps; max |y - torchdiffeq| %.3g (%.3g of max |y|); %.1f ms (torchdiffeq %.1f ms)\n", count($ts), $flat($r['n'])[0], $m, $rel, $tt * 1e3, $flat($ref['time_true'])[0] * 1e3);
@@ -45,14 +45,14 @@ $P = [];
 foreach (['W1', 'b1', 'W2', 'b2'] as $k) $P[$k] = new Input($k, $dt, $ref["init_$k"]->shape->toArray());
 $idx = new Input('idx', DType::Int64, [20]);
 $trueY = $host($ref['true_y']);
-$by0 = take($trueY, $idx, 0);
-$targets = Skein\concat(array_map(fn($k) => reshape(take($trueY, $idx + $k, 0), [1, 20, 2]), range(0, count($bt) - 1)), 0);
-[$pred, $nsteps] = dopri5(fn($t, $y) => matmul(tanh(matmul($y * $y * $y, $P['W1']) + $P['b1']), $P['W2']) + $P['b2'], $by0, $bt, $rtol, $atol, 200);
-$loss = mean(abs($pred - $targets));
+$by0 = new Take($trueY, $idx, 0);
+$targets = new Concat(array_map(fn($k) => new Reshape(new Take($trueY, $idx + $k, 0), [1, 20, 2]), range(0, count($bt) - 1)), 0);
+[$pred, $nsteps] = dopri5(fn($t, $y) => new MatMul(new Tanh(new MatMul($y * $y * $y, $P['W1']) + $P['b1']), $P['W2']) + $P['b2'], $by0, $bt, $rtol, $atol, 200);
+$loss = new Mean(new Abs($pred - $targets));
 
 /* 2. one batch at the initial weights */
 $idxAll = $host($ref['idx']);
-$batch = fn(int $i) => ['idx' => reshape(Skein\slice($idxAll, [[$i, $i + 1]]), [20])->compute()];
+$batch = fn(int $i) => ['idx' => (new Reshape(new Slice($idxAll, [[$i, $i + 1]]), [20]))->compute()];
 $init = [];
 foreach ($P as $k => $_) $init[$k] = $host($ref["init_$k"]);
 $g = Skein\grad($loss, $P);
@@ -75,7 +75,7 @@ $opt = new AdamW(lr: 1e-3, weightDecay: 0.0);
 $step = $opt->graph($loss, $P);
 $opt->project = $project;
 $values = [];
-foreach ($init as $k => $v) $values[$k] = Skein\contiguous($v)->compute();
+foreach ($init as $k => $v) $values[$k] = (new Contiguous($v))->compute();
 $state = $opt->state($values);
 $losses = [];
 $t0 = microtime(true);

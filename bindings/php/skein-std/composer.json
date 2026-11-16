@@ -18,8 +18,9 @@
         }
     ],
     "require": {
-        "php": ">=8.4",
+        "php": ">=8.3",
         "ext-buffers": "*",
+        "ext-mbstring": "*",
         "ext-skein": "*"
     },
     "suggest": {
@@ -41,8 +42,8 @@
             "src/data/functions.php",
             "src/train/functions.php",
             "src/text/functions.php",
-            "src/linalg/functions.php",
-            "src/fft/functions.php"
+            "src/linalg/internal.php",
+            "src/fft/internal.php"
         ]
     }
 }

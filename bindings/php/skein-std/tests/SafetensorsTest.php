@@ -1,6 +1,7 @@
 <?php
 use Buffers\DType;
 use function Skein\safetensors\{open, load, save};
+use Skein\Sum;
 
 t('safetensors: save and load round trip, metadata, sharded index', function () {
     $dir = sys_get_temp_dir() . '/bst' . getmypid();
@@ -36,5 +37,5 @@ t('safetensors: a real model (SmolLM2-135M)', function () {
     if (!is_file("$dir/model.safetensors")) { echo "     (skipped: set SMOL_DIR)\n"; return; }
     $w = open($dir);
     check($w->has('model.embed_tokens.weight') && $w->shape('model.embed_tokens.weight') === [49152, 576]);
-    check(is_finite(flat(Skein\sum($w->get('model.norm.weight')))[0]));
+    check(is_finite(flat(new Sum($w->get('model.norm.weight')))[0]));
 });

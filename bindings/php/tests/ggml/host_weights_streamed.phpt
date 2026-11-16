@@ -8,7 +8,7 @@ if (!is_writable('/proc/self/clear_refs')) die('skip needs /proc/self/clear_refs
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\matmul_nbits;
+use Skein\MatMulNbits;
 
 $N = 4096; $K = 4096; $nb = $K / 32; $L = 8;
 $kb = fn(string $f) => (int)preg_replace('/.*' . $f . ':\s+(\d+).*/s', '$1', file_get_contents('/proc/self/status'));
@@ -21,7 +21,7 @@ for ($l = 0; $l < $L; $l++) {
     $q = Buffer::fromString(random_bytes($N * $K / 2), false)->view(DType::UInt4, [$N, $K]);
     $s = Buffer::fromString(str_repeat(pack('v', 0x2000 + $l), $N * $nb), false)->view(DType::Float16, [$N, $nb]);
     $z = Buffer::fromString(random_bytes($N * $nb / 2), false)->view(DType::UInt4, [$N, $nb]);
-    $outs["y$l"] = matmul_nbits($x, $q, $s, $z, $N, $K, 32);
+    $outs["y$l"] = new MatMulNbits($x, $q, $s, $z, $N, $K, 32);
 }
 $g = new Graph($outs);
 $pg = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']);

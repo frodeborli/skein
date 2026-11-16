@@ -1,7 +1,7 @@
 <?php
 namespace Skein\train;
 
-use Skein\Graph;
+use Skein\{Cast, Graph, MatMul};
 
 /**
  * The speed of products in Float32, Float16 and BFloat16 on a target: GFLOP/s of a 512 x 512 x 512 product (the median of 5 runs after one to
@@ -23,7 +23,7 @@ function product_speeds(string $backend, array $options = []): array
         $dt = constant(\Buffers\DType::class . "::$name");
         try {
             $x = new \Skein\Input('a', $dt, [$n, $n]);
-            $g = new Graph(['p' => \Skein\cast(\Skein\matmul($x, $x), \Buffers\DType::Float32)]);
+            $g = new Graph(['p' => new Cast(new MatMul($x, $x), \Buffers\DType::Float32)]);
             $p = new \Skein\Project(backend: $backend, options: $options);
             $a = $a32->convert($dt);
             $r = $p->compute($g, ['a' => $a])[0];

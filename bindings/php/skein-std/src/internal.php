@@ -1,14 +1,13 @@
 <?php
 /**
- * Helpers of the library's own functions, not part of its API: they may change without notice. (PHP has no private functions; this namespace is
+ * Helpers of the library's own classes, not part of its API: they may change without notice. (PHP has no private functions; this namespace is
  * where they live.)
  */
 
 namespace Skein\internal;
 
 use Buffers\{DType, Tensor};
-use Skein\{Expression, Input};
-use function Skein\{iota, less, pad, slice, where};
+use Skein\{Expression, Iota, Less, Pad, Slice, Where};
 
 /** the elements of a reduction: the product of the sizes of $axes (all axes if null), as an int when the shapes are known, else as a 0-d Int64 Expression */
 function reduced_count(Tensor|Expression $x, int|array|null $axis): int|Expression
@@ -23,14 +22,7 @@ function reduced_count(Tensor|Expression $x, int|array|null $axis): int|Expressi
     return $n;
 }
 
-/** Inputs standing for the values of $like (Tensors or Expressions of known shape), under the same keys */
-function stand_ins(string $prefix, array $like): array
-{
-    $r = [];
-    foreach ($like as $k => $v) $r[$k] = new Input($prefix . count($r), $v->dtype, $v->shape->toArray());
-    return $r;
-}
-
+/** a cumulative operation along $axis: log2(n) steps of x op (x shifted by 1, 2, 4 ...), the first k elements kept at step k (Cumsum, Cumprod ...) */
 function scan_shifted(callable $op, Tensor|Expression $x, int $axis): Expression
 {
     $nd = $x->ndim;
@@ -42,7 +34,7 @@ function scan_shifted(callable $op, Tensor|Expression $x, int $axis): Expression
         $r[$ax] = [0, $n - $k];
         $w = array_fill(0, $nd, [0, 0]);
         $w[$ax] = [$k, 0];
-        $x = where(less(iota($nd, $ax, $n, DType::Int32), $k), $x, $op($x, pad(slice($x, $r), $w, 0)));
+        $x = new Where(new Less(new Iota($nd, $ax, $n, DType::Int32), $k), $x, $op($x, new Pad(new Slice($x, $r), $w, 0)));
     }
     return $x + 0;
 }

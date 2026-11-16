@@ -8,7 +8,7 @@ memory_limit=-1
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\{add, mul, matmul, tanh, take, where, equal};
+use Skein\{Add, Equal, MatMul, Mul, Take, Tanh, Where};
 
 function F(array $v, array $shape): Buffers\Tensor { return Buffer::fromString(pack('f*', ...$v))->view(DType::Float32, $shape); }
 function I(array $v, array $shape): Buffers\Tensor { return Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, $shape); }
@@ -17,10 +17,10 @@ function far(array $a, array $b, float $tol): bool { foreach ($a as $i => $v) if
 
 $x = new Input('x', DType::Float32, [4, 64]);
 $m = F(array_map(fn($i) => sin($i * 0.3) / 8, range(0, 64 * 64 - 1)), [64, 64]);
-$small = new Graph(['y' => tanh(matmul($x, $m))]);
+$small = new Graph(['y' => new Tanh(new MatMul($x, $m))]);
 $X = new Input('X', DType::Float32, [512, 512]);   // (elementwise: ggml-metal declines Float32 products of more than 8 rows at 'medium')
 $h = $X;
-for ($i = 0; $i < 4; $i++) $h = tanh(add(mul($h, $h), 0.5));
+for ($i = 0; $i < 4; $i++) $h = new Tanh(new Add(new Mul($h, $h), 0.5));
 $big = new Graph(['y' => $h]);
 $xv = F(array_map(fn($i) => cos($i * 0.11), range(0, 4 * 64 - 1)), [4, 64]);
 $Xv = F(array_map(fn($i) => sin($i * 0.013), range(0, 512 * 512 - 1)), [512, 512]);
@@ -30,14 +30,14 @@ $want = flat((new Project(backend: 'reference'))->compute($small, ['x' => $xv])[
 $pool = new Input('pool', DType::Float32, [5, 3, 4, 8]);
 $slots = new Input('slots', DType::Int64, [2]);
 $pos = new Input('pos', DType::Int64, [2, 1, 1, 1]);
-$rows = take($pool, $slots, 0);
-$pg = new Graph(['one' => take($pool, new Input('slot', DType::Int64, [1]), 0), 'rows' => $rows, 'reset' => where(equal($pos, 0), 0.0, $rows)]);
+$rows = new Take($pool, $slots, 0);
+$pg = new Graph(['one' => new Take($pool, new Input('slot', DType::Int64, [1]), 0), 'rows' => $rows, 'reset' => new Where(new Equal($pos, 0), 0.0, $rows)]);
 $pv = F(array_map(fn($i) => $i * 0.5 - 100, range(0, 5 * 3 * 4 * 8 - 1)), [5, 3, 4, 8]);
 $pin = fn(array $s, array $p, int $one) => ['pool' => $pv, 'slots' => I($s, [2]), 'pos' => I($p, [2, 1, 1, 1]), 'slot' => I([$one], [1])];
 
 // a large input (20 MB: no memory of its own until uploaded), its rows read through views
 $L = new Input('L', DType::Float32, [5, 1024, 1024]);
-$lg = new Graph(['r' => take($L, new Input('ls', DType::Int64, [2]), 0)]);
+$lg = new Graph(['r' => new Take($L, new Input('ls', DType::Int64, [2]), 0)]);
 $lin = fn(float $c, array $sl) => ['L' => F(array_map(fn($i) => $i * $c, range(0, 5 * 1024 * 1024 - 1)), [5, 1024, 1024]), 'ls' => I($sl, [2])];
 
 foreach (Skein\backends()['ggml'] as $dv) {

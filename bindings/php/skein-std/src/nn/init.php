@@ -9,6 +9,7 @@ namespace Skein\nn\init;
 
 use Buffers\{DType, Tensor};
 use Skein\train\Rng;
+use Skein\{BroadcastTo, Cast, RandomNormal, RandomUniform};
 
 /** [fan_in, fan_out] of a weight of $shape: [out, in, ...receptive field] (torch's _calculate_fan_in_and_fan_out) */
 function fans(array $shape): array
@@ -39,7 +40,7 @@ function compute(\Skein\Expression $e): Tensor
 function uniform(array $shape, ?Rng $rng = null, float $a = 0.0, float $b = 1.0, DType $dtype = DType::Float32): Tensor
 {
     $rng ??= Rng::default();   // (none given: the library's generator, Skein\seed())
-    $t = compute(\Skein\random_uniform($rng->seed, $rng->offset, $shape, $a, $b, $dtype));
+    $t = compute(new RandomUniform($rng->seed, $rng->offset, $shape, $a, $b, $dtype));
     $rng->offset += \Skein\random_blocks($shape);
     return $t;
 }
@@ -47,7 +48,7 @@ function uniform(array $shape, ?Rng $rng = null, float $a = 0.0, float $b = 1.0,
 function normal(array $shape, ?Rng $rng = null, float $mean = 0.0, float $std = 1.0, DType $dtype = DType::Float32): Tensor
 {
     $rng ??= Rng::default();   // (none given: the library's generator, Skein\seed())
-    $t = compute(\Skein\random_normal($rng->seed, $rng->offset, $shape, $mean, $std, $dtype));
+    $t = compute(new RandomNormal($rng->seed, $rng->offset, $shape, $mean, $std, $dtype));
     $rng->offset += \Skein\random_blocks($shape, 2);
     return $t;
 }
@@ -82,7 +83,7 @@ function kaiming_normal(array $shape, ?Rng $rng = null, float $a = 0.0, string $
     return normal($shape, $rng, 0.0, gain($nonlinearity, $a) / sqrt($mode === 'fan_in' ? $fi : $fo), $dtype);
 }
 
-/** torch.nn.Linear's starting values (the layer is Linear, the operation affine()): weight kaiming_uniform(a = sqrt(5)) (U(-1/sqrt(in), 1/sqrt(in))), bias U(-1/sqrt(in), 1/sqrt(in)): [weight, bias] */
+/** torch.nn.Linear's starting values (the layer is Linear, the operation functional\Affine): weight kaiming_uniform(a = sqrt(5)) (U(-1/sqrt(in), 1/sqrt(in))), bias U(-1/sqrt(in), 1/sqrt(in)): [weight, bias] */
 function linear_weights(int $in, int $out, ?Rng $rng = null, bool $bias = true, DType $dtype = DType::Float32): array
 {
     $w = kaiming_uniform([$out, $in], $rng, sqrt(5.0), 'fan_in', 'leaky_relu', $dtype);
@@ -93,7 +94,7 @@ function linear_weights(int $in, int $out, ?Rng $rng = null, bool $bias = true, 
 /** a tensor of $shape filled with $value (torch.nn.init.constant_) */
 function constant(array $shape, float $value, DType $dtype = DType::Float32): Tensor
 {
-    return compute(\Skein\cast(\Skein\broadcast_to($value, $shape), $dtype));
+    return compute(new Cast(new BroadcastTo($value, $shape), $dtype));
 }
 
 /** torch.nn.Conv2d's default: weight [out, in, kh, kw] kaiming_uniform(a = sqrt(5)), bias [out] U(-1/sqrt(fan_in), 1/sqrt(fan_in)): [weight, bias] */

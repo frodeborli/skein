@@ -2,6 +2,9 @@
 #include "php_skein.h"
 #include "zend_exceptions.h"
 #include "ext/json/php_json.h"
+#include "ext/spl/spl_exceptions.h"
+#include "zend_closures.h"
+#include "zend_smart_str.h"
 #include "skein_arginfo.h"
 
 #define MAX_OPERANDS 64
@@ -162,7 +165,7 @@ static bool scalar_for_dtype(zval *v, int dt, int argno)
 	case IS_TRUE: case IS_FALSE: case IS_LONG: break;
 	case IS_DOUBLE:
 		if (dt >= 0 && buffers_dtype_describe(dt)->kind != BUFFERS_KIND_FLOAT && buffers_dtype_describe(dt)->kind != BUFFERS_KIND_COMPLEX) {
-			zend_argument_type_error(argno, "the float value does not fit a %s tensor; use cast()", buffers_dtype_describe(dt)->name);
+			zend_argument_type_error(argno, "the float value does not fit a %s tensor; use a Skein\\Cast", buffers_dtype_describe(dt)->name);
 			return false;
 		}
 		break;
@@ -177,7 +180,7 @@ static bool scalar_for_dtype(zval *v, int dt, int argno)
 
 		if (d->kind == BUFFERS_KIND_INT) fits = d->bits >= 64 || (i >= -((int64_t)1 << (d->bits - 1)) && i < ((int64_t)1 << (d->bits - 1)));
 		else if (d->kind == BUFFERS_KIND_UINT) fits = i >= 0 && (d->bits >= 64 || i < ((int64_t)1 << d->bits));
-		if (!fits) { zend_argument_value_error(argno, "%" PRId64 " is out of range for %s; cast() the tensor first", i, d->name); return false; }
+		if (!fits) { zend_argument_value_error(argno, "%" PRId64 " is out of range for %s; cast the tensor first (Skein\\Cast)", i, d->name); return false; }
 	}
 	if (dt == BUFFERS_DT_BOOL && Z_TYPE_P(v) != IS_TRUE && Z_TYPE_P(v) != IS_FALSE) {
 		zend_argument_type_error(argno, "a bool tensor can only hold bool values");
@@ -259,20 +262,23 @@ ZEND_FUNCTION(Skein_where)
 	RETURN_EXPR(r);
 }
 
+/* Cast: $dtype a DType, or 'q8_1' (llama.cpp's quantisation of an activation, read by a Cast only) */
 ZEND_FUNCTION(Skein_cast)
 {
 	zval *a;
-	zend_object *dt;
+	zend_object *dt = NULL;
+	zend_string *fmt = NULL;
 	ps_operand o;
 	sk_attr at;
 	sk_expr *r;
 
 	ZEND_PARSE_PARAMETERS_START(2, 2)
 		Z_PARAM_ZVAL(a)
-		Z_PARAM_OBJ_OF_CLASS(dt, buffers_get_class(BUFFERS_CE_DTYPE))
+		Z_PARAM_OBJ_OF_CLASS_OR_STR(dt, buffers_get_class(BUFFERS_CE_DTYPE), fmt)
 	ZEND_PARSE_PARAMETERS_END();
+	if (fmt && !zend_string_equals_literal(fmt, "q8_1")) { zend_argument_value_error(2, "must be a Buffers\\DType or 'q8_1' (the one block format Skein quantises into)"); RETURN_THROWS(); }
 	if (!ps_operand_from_zval(a, 1, &o)) RETURN_THROWS();
-	at = a_dtype("dtype", buffers_dtype_from_object(dt));
+	at = a_dtype("dtype", fmt ? SK_Q8_1 : buffers_dtype_from_object(dt));
 	r = ps_apply1(PS_OP_Cast, &o, 1, &at, 1);
 	ps_operand_release(&o);
 	RETURN_EXPR(r);
@@ -305,7 +311,7 @@ ZEND_FUNCTION(Skein_concat)
 		if (n == 0) nd = ndim_of(v);
 		n++;
 	} ZEND_HASH_FOREACH_END();
-	if (nd == 0) { zend_argument_value_error(1, "must not contain a 0-d tensor: reshape() it first"); goto fail; }
+	if (nd == 0) { zend_argument_value_error(1, "must not contain a 0-d tensor: reshape it first (Skein\\Reshape)"); goto fail; }
 	if (axis < 0 && nd >= 0) axis += nd;
 	if (axis < 0 || (nd >= 0 && axis >= nd)) { zend_argument_value_error(2, "is out of bounds for tensors of %d dimensions", nd); goto fail; }
 	at = a_int("axis", axis);
@@ -611,7 +617,8 @@ ZEND_FUNCTION(Skein_take)
 	RETURN_EXPR(r);
 }
 
-ZEND_FUNCTION(Skein_topk)
+/* TopkValues and TopkIndices: one of the two results of the operation topk */
+static void topk_part(INTERNAL_FUNCTION_PARAMETERS, int part)
 {
 	zval *a;
 	zend_long k, axis = -1;
@@ -628,14 +635,45 @@ ZEND_FUNCTION(Skein_topk)
 	at[1] = a_int("axis", axis);
 	at[2] = a_bool("largest", largest);
 	v = ps_operand_value(&o);
-	ps_ctx();
 	if (sk_apply(ps_ctx(), PSG(ops)[PS_OP_TOPK], &v, 1, at, 3, out, 2) != SK_OK) { ps_operand_release(&o); ps_throw(); RETURN_THROWS(); }
 	ps_operand_release(&o);
-	array_init_size(return_value, 2);
-	add_next_index_object(return_value, ps_expr_object(out[0]));
-	add_next_index_object(return_value, ps_expr_object(out[1]));
-	sk_expr_release(out[0]);
-	sk_expr_release(out[1]);
+	sk_expr_release(out[1 - part]);
+	RETURN_EXPR(out[part]);
+}
+
+ZEND_FUNCTION(Skein_topk_values) { topk_part(INTERNAL_FUNCTION_PARAM_PASSTHRU, 0); }
+ZEND_FUNCTION(Skein_topk_indices) { topk_part(INTERNAL_FUNCTION_PARAM_PASSTHRU, 1); }
+
+/* Dim: dimension $axis of $x (negative: from the end) */
+ZEND_FUNCTION(Skein_dim)
+{
+	zval *a;
+	zend_long axis;
+	ps_operand o;
+	sk_expr *r = NULL;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2) Z_PARAM_ZVAL(a) Z_PARAM_LONG(axis) ZEND_PARSE_PARAMETERS_END();
+	if (!ps_operand_from_zval(a, 1, &o)) RETURN_THROWS();
+	if (!o.e) { ps_operand_release(&o); zend_argument_type_error(1, "must be a Buffers\\Tensor or a Skein\\Expression"); RETURN_THROWS(); }
+	if (!norm_axis(a, &axis, 2)) { ps_operand_release(&o); RETURN_THROWS(); }
+	if (sk_expr_dim(o.e, (int32_t)axis, &r) != SK_OK) { ps_operand_release(&o); ps_throw(); RETURN_THROWS(); }
+	ps_operand_release(&o);
+	RETURN_EXPR(r);
+}
+
+/* Constant: a scalar node */
+ZEND_FUNCTION(Skein_constant)
+{
+	zval *a;
+	ps_operand o;
+	sk_expr *r = NULL;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_ZVAL(a) ZEND_PARSE_PARAMETERS_END();
+	if (!ps_operand_from_zval(a, 1, &o)) RETURN_THROWS();
+	if (o.e) { ps_operand_release(&o); zend_argument_type_error(1, "must be an int, a float or a bool"); RETURN_THROWS(); }
+	sk_value v = ps_operand_value(&o);
+	if (sk_expr_scalar(ps_ctx(), &v, &r) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	RETURN_EXPR(r);
 }
 
 ZEND_FUNCTION(Skein_full)
@@ -870,17 +908,26 @@ ZEND_FUNCTION(Skein_softmax)
 	named(return_value, PS_OP_Softmax, &x, 1, at, 1, 1);
 }
 
+/* cross_entropy's $reduction and $ignoreIndex as its attributes; false after throwing */
+static bool cross_entropy_attrs(zend_string *red, bool ig_null, zend_long ig, uint32_t argno, sk_attr *at)
+{
+	int64_t r = !red || zend_string_equals_literal(red, "mean") ? 0 : zend_string_equals_literal(red, "sum") ? 1 : zend_string_equals_literal(red, "none") ? 2 : -1;
+	if (r < 0) { zend_argument_value_error(argno, "must be 'mean', 'sum' or 'none'"); return false; }
+	at[0] = a_int("reduction", r);
+	at[1] = a_int("ignore_index", ig_null ? SK_NO_IGNORE_INDEX : ig);
+	return true;
+}
+
 ZEND_FUNCTION(Skein_cross_entropy)
 {
 	zval *zs[2];
 	zend_string *red = NULL;
 	zend_long ig = 0;
 	bool ig_null = true;
+	sk_attr at[2];
 
 	ZEND_PARSE_PARAMETERS_START(2, 4) Z_PARAM_ZVAL(zs[0]) Z_PARAM_ZVAL(zs[1]) Z_PARAM_OPTIONAL Z_PARAM_STR(red) Z_PARAM_LONG_OR_NULL(ig, ig_null) ZEND_PARSE_PARAMETERS_END();
-	int64_t r = !red || zend_string_equals_literal(red, "mean") ? 0 : zend_string_equals_literal(red, "sum") ? 1 : zend_string_equals_literal(red, "none") ? 2 : -1;
-	if (r < 0) { zend_argument_value_error(3, "must be 'mean', 'sum' or 'none'"); RETURN_THROWS(); }
-	sk_attr at[2] = { a_int("reduction", r), a_int("ignore_index", ig_null ? SK_NO_IGNORE_INDEX : ig) };
+	if (!cross_entropy_attrs(red, ig_null, ig, 3, at)) RETURN_THROWS();
 	named(return_value, PS_OP_CrossEntropy, zs, 2, at, 2, 1);
 }
 
@@ -921,21 +968,32 @@ ZEND_FUNCTION(Skein_clamp)
 	named(return_value, PS_OP_Clamp, &x, 1, at, 2, 1);
 }
 
+/* rope's $scaling: its freq_factors operand (or NULL) and attn_factor */
+static bool rope_scaling(HashTable *scaling, uint32_t argno, zval **ff, double *af)
+{
+	zval *z;
+	zend_string *k;
+
+	*ff = NULL;
+	*af = 1.0;
+	if (scaling) ZEND_HASH_FOREACH_STR_KEY_VAL(scaling, k, z) {
+		if (k && zend_string_equals_literal(k, "freq_factors")) *ff = z;
+		else if (k && zend_string_equals_literal(k, "attn_factor") && (Z_TYPE_P(z) == IS_DOUBLE || Z_TYPE_P(z) == IS_LONG)) *af = zval_get_double(z);
+		else { zend_argument_value_error(argno, "takes the keys \"freq_factors\" (Float32 [rotaryDim / 2]) and \"attn_factor\" (a number)"); return false; }
+	} ZEND_HASH_FOREACH_END();
+	return true;
+}
+
 ZEND_FUNCTION(Skein_rope)
 {
-	zval *x, *pos, *ff = NULL, *z;
-	double theta, af = 1.0;
+	zval *x, *pos, *ff;
+	double theta, af;
 	zend_long rd = 0;
 	bool inter = false;
 	HashTable *scaling = NULL;
-	zend_string *k;
 
 	ZEND_PARSE_PARAMETERS_START(3, 6) Z_PARAM_ZVAL(x) Z_PARAM_ZVAL(pos) Z_PARAM_DOUBLE(theta) Z_PARAM_OPTIONAL Z_PARAM_LONG(rd) Z_PARAM_BOOL(inter) Z_PARAM_ARRAY_HT(scaling) ZEND_PARSE_PARAMETERS_END();
-	if (scaling) ZEND_HASH_FOREACH_STR_KEY_VAL(scaling, k, z) {
-		if (k && zend_string_equals_literal(k, "freq_factors")) ff = z;
-		else if (k && zend_string_equals_literal(k, "attn_factor") && (Z_TYPE_P(z) == IS_DOUBLE || Z_TYPE_P(z) == IS_LONG)) af = zval_get_double(z);
-		else { zend_argument_value_error(6, "takes the keys \"freq_factors\" (Float32 [rotaryDim / 2]) and \"attn_factor\" (a number)"); RETURN_THROWS(); }
-	} ZEND_HASH_FOREACH_END();
+	if (!rope_scaling(scaling, 6, &ff, &af)) RETURN_THROWS();
 	zval *zs[3] = { x, pos, ff };
 	sk_attr at[4] = { a_float("theta", theta), a_int("rotary_dim", rd), a_bool("interleaved", inter), a_float("attn_factor", af) };
 	named(return_value, PS_OP_Rope, zs, 3, at, 4, 1);
@@ -1070,6 +1128,78 @@ ZEND_FUNCTION(Skein_matmul_nbits)
 	named(return_value, PS_OP_MatmulNbits, zs, 4, at, 3, 1);
 }
 
+/* ---- the gradient operations (what grad() writes; dy first, then the forward operation's arguments) ---- */
+
+ZEND_FUNCTION(Skein_attention_grad)
+{
+	zval *q, *k, *v, *dy, *m = NULL;
+	double scale = 0;
+	bool scale_null = true, causal = false;
+
+	ZEND_PARSE_PARAMETERS_START(4, 7) Z_PARAM_ZVAL(q) Z_PARAM_ZVAL(k) Z_PARAM_ZVAL(v) Z_PARAM_ZVAL(dy) Z_PARAM_OPTIONAL Z_PARAM_ZVAL_OR_NULL(m) Z_PARAM_DOUBLE_OR_NULL(scale, scale_null) Z_PARAM_BOOL(causal) ZEND_PARSE_PARAMETERS_END();
+	zval *zs[5] = { q, k, v, dy, m };
+	sk_attr at[2] = { a_bool("causal", causal), a_float("scale", scale) };
+	named(return_value, PS_OP_AttentionGrad, zs, 5, at, scale_null ? 1 : 2, 3);
+}
+
+ZEND_FUNCTION(Skein_rms_norm_grad)
+{
+	zval *dy, *x, *w;
+	double eps = 1e-6;
+	bool offset = false, before = false;
+
+	ZEND_PARSE_PARAMETERS_START(3, 6) Z_PARAM_ZVAL(dy) Z_PARAM_ZVAL(x) Z_PARAM_ZVAL(w) Z_PARAM_OPTIONAL Z_PARAM_DOUBLE(eps) Z_PARAM_BOOL(offset) Z_PARAM_BOOL(before) ZEND_PARSE_PARAMETERS_END();
+	zval *zs[3] = { dy, x, w };
+	sk_attr at[3] = { a_float("eps", eps), a_bool("offset", offset), a_bool("cast_before_scale", before) };
+	named(return_value, PS_OP_RmsNormGrad, zs, 3, at, 3, 2);
+}
+
+ZEND_FUNCTION(Skein_softmax_grad)
+{
+	zval *zs[2];
+	zend_long axis = -1;
+
+	ZEND_PARSE_PARAMETERS_START(2, 3) Z_PARAM_ZVAL(zs[0]) Z_PARAM_ZVAL(zs[1]) Z_PARAM_OPTIONAL Z_PARAM_LONG(axis) ZEND_PARSE_PARAMETERS_END();
+	sk_attr at[1] = { a_int("axis", axis) };
+	named(return_value, PS_OP_SoftmaxGrad, zs, 2, at, 1, 1);
+}
+
+ZEND_FUNCTION(Skein_silu_grad)
+{
+	zval *zs[2];
+
+	ZEND_PARSE_PARAMETERS_START(2, 2) Z_PARAM_ZVAL(zs[0]) Z_PARAM_ZVAL(zs[1]) ZEND_PARSE_PARAMETERS_END();
+	named(return_value, PS_OP_SiluGrad, zs, 2, NULL, 0, 1);
+}
+
+ZEND_FUNCTION(Skein_rope_grad)
+{
+	zval *dy, *x, *pos, *ff;
+	double theta, af;
+	zend_long rd = 0;
+	bool inter = false;
+	HashTable *scaling = NULL;
+
+	ZEND_PARSE_PARAMETERS_START(4, 7) Z_PARAM_ZVAL(dy) Z_PARAM_ZVAL(x) Z_PARAM_ZVAL(pos) Z_PARAM_DOUBLE(theta) Z_PARAM_OPTIONAL Z_PARAM_LONG(rd) Z_PARAM_BOOL(inter) Z_PARAM_ARRAY_HT(scaling) ZEND_PARSE_PARAMETERS_END();
+	if (!rope_scaling(scaling, 7, &ff, &af)) RETURN_THROWS();
+	zval *zs[4] = { dy, x, pos, ff };
+	sk_attr at[4] = { a_float("theta", theta), a_int("rotary_dim", rd), a_bool("interleaved", inter), a_float("attn_factor", af) };
+	named(return_value, PS_OP_RopeGrad, zs, 4, at, 4, 1);
+}
+
+ZEND_FUNCTION(Skein_cross_entropy_grad)
+{
+	zval *zs[3];
+	zend_string *red = NULL;
+	zend_long ig = 0;
+	bool ig_null = true;
+	sk_attr at[2];
+
+	ZEND_PARSE_PARAMETERS_START(3, 5) Z_PARAM_ZVAL(zs[0]) Z_PARAM_ZVAL(zs[1]) Z_PARAM_ZVAL(zs[2]) Z_PARAM_OPTIONAL Z_PARAM_STR(red) Z_PARAM_LONG_OR_NULL(ig, ig_null) ZEND_PARSE_PARAMETERS_END();
+	if (!cross_entropy_attrs(red, ig_null, ig, 4, at)) RETURN_THROWS();
+	named(return_value, PS_OP_CrossEntropyGrad, zs, 3, at, 2, 1);
+}
+
 ZEND_FUNCTION(Skein_grad)
 {
 	zval *y, *seed = NULL, *z;
@@ -1109,6 +1239,8 @@ ZEND_FUNCTION(Skein_grad)
 	if (!ok) RETURN_THROWS();
 }
 
+/* ---- control flow: Scan, WhileLoop, Cond, CustomVjp ---- */
+
 /* the values of an array of operands (new references, *n of them); false after an exception */
 static bool scan_list(HashTable *h, uint32_t arg, sk_expr ***out, uint32_t *n)
 {
@@ -1124,40 +1256,6 @@ static bool scan_list(HashTable *h, uint32_t arg, sk_expr ***out, uint32_t *n)
 	return true;
 }
 
-ZEND_FUNCTION(Skein_scan_loop)
-{
-	HashTable *ho, *hc, *hx, *hi, *hs;
-	zend_long length;
-	bool reverse = false, checkpoint = false;
-	sk_expr **o = NULL, **c = NULL, **x = NULL, **in = NULL, **xs = NULL, **out = NULL;
-	uint32_t no = 0, nc = 0, nx = 0, ni = 0, ns = 0;
-
-	ZEND_PARSE_PARAMETERS_START(6, 8) Z_PARAM_ARRAY_HT(ho) Z_PARAM_ARRAY_HT(hc) Z_PARAM_ARRAY_HT(hx) Z_PARAM_ARRAY_HT(hi) Z_PARAM_ARRAY_HT(hs) Z_PARAM_LONG(length)
-		Z_PARAM_OPTIONAL Z_PARAM_BOOL(reverse) Z_PARAM_BOOL(checkpoint) ZEND_PARSE_PARAMETERS_END();
-	bool ok = scan_list(ho, 1, &o, &no) && scan_list(hc, 2, &c, &nc) && scan_list(hx, 3, &x, &nx) && scan_list(hi, 4, &in, &ni) && scan_list(hs, 5, &xs, &ns);
-	if (ok && (ni != nc || ns != nx)) { zend_value_error("Skein\\scan_loop(): %u carries and %u initial values, %u row parameters and %u stacked tensors", nc, ni, nx, ns); ok = false; }
-	if (ok) {
-		out = ecalloc(no ? no : 1, sizeof *out);
-		if (sk_scan(ps_ctx(), o, no, c, nc, x, nx, in, xs, length, (reverse ? SK_SCAN_REVERSE : 0) | (checkpoint ? SK_SCAN_CHECKPOINT : 0), out) != SK_OK) { ps_throw(); ok = false; }
-	}
-	if (ok) {
-		array_init_size(return_value, no);
-		for (uint32_t k = 0; k < no; k++) { zval e; ZVAL_OBJ(&e, ps_expr_object(out[k])); sk_expr_release(out[k]); zend_hash_next_index_insert(Z_ARRVAL_P(return_value), &e); }
-	}
-	sk_expr **lists[5] = { o, c, x, in, xs };
-	uint32_t ns_[5] = { no, nc, nx, ni, ns };
-	for (int l = 0; l < 5; l++) { if (!lists[l]) continue; for (uint32_t k = 0; k < ns_[l]; k++) if (lists[l][k]) sk_expr_release(lists[l][k]); efree(lists[l]); }
-	if (out) efree(out);
-	if (!ok) RETURN_THROWS();
-}
-
-/* a list of expressions as an array of Skein\Expression objects (taking the references) */
-static void expr_list_return(zval *return_value, sk_expr **out, uint32_t n)
-{
-	array_init_size(return_value, n);
-	for (uint32_t k = 0; k < n; k++) { zval e; ZVAL_OBJ(&e, ps_expr_object(out[k])); sk_expr_release(out[k]); zend_hash_next_index_insert(Z_ARRVAL_P(return_value), &e); }
-}
-
 static void expr_list_free(sk_expr **l, uint32_t n)
 {
 	if (!l) return;
@@ -1165,81 +1263,394 @@ static void expr_list_free(sk_expr **l, uint32_t n)
 	efree(l);
 }
 
-ZEND_FUNCTION(Skein_while_loop_op)
+/* the stand-ins of control flow: an Input per value of $like (a Tensor or an Expression), of its dtype and shape, named <prefix><id>.<what><n>,
+ * keyed as $like; false after throwing */
+static bool stand_ins(const char *prefix, uint64_t id, const char *what, HashTable *like, uint32_t argno, zval *out)
 {
-	zval *zc;
-	HashTable *hn, *hp, *hi;
-	zend_long max_trips = -1;
+	zend_string *k;
+	zend_ulong i;
+	zval *v;
+	uint32_t n = 0;
+
+	array_init_size(out, zend_hash_num_elements(like));
+	ZEND_HASH_FOREACH_KEY_VAL(like, i, k, v) {
+		int dt = -1, nd = -1;
+		int64_t dims[MAXD];
+		sk_dim sd[MAXD];
+		char name[96];
+		sk_expr *e;
+		zval z;
+
+		ZVAL_DEREF(v);
+		if (!ps_type_of(v, &dt, &nd, dims)) { zend_argument_type_error(argno, "must hold Buffers\\Tensor or Skein\\Expression values, %s given", zend_zval_value_name(v)); goto fail; }
+		memset(sd, 0, sizeof sd);
+		for (int d = 0; d < nd; d++) sd[d].value = dims[d];
+		snprintf(name, sizeof name, "%s%" PRIu64 ".%s%u", prefix, id, what, n++);
+		if (sk_input(ps_ctx(), name, (sk_dtype)dt, nd, nd > 0 ? sd : NULL, &e) != SK_OK) { ps_throw(); goto fail; }
+		ZVAL_OBJ(&z, ps_expr_object_as(e, PS_OP_Input));
+		sk_expr_release(e);
+		if (k) zend_hash_update(Z_ARRVAL_P(out), k, &z); else zend_hash_index_update(Z_ARRVAL_P(out), i, &z);
+	} ZEND_HASH_FOREACH_END();
+	return true;
+fail:
+	zval_ptr_dtor(out);
+	ZVAL_UNDEF(out);
+	return false;
+}
+
+/* whether two arrays have the same keys in the same order (array_keys($a) === array_keys($b)) */
+static bool same_keys(HashTable *a, HashTable *b)
+{
+	HashPosition pa, pb;
+
+	if (zend_hash_num_elements(a) != zend_hash_num_elements(b)) return false;
+	zend_hash_internal_pointer_reset_ex(a, &pa);
+	zend_hash_internal_pointer_reset_ex(b, &pb);
+	for (;;) {
+		zend_string *ka, *kb;
+		zend_ulong na, nb;
+		int ta = zend_hash_get_current_key_ex(a, &ka, &na, &pa), tb = zend_hash_get_current_key_ex(b, &kb, &nb, &pb);
+
+		if (ta != tb) return false;
+		if (ta == HASH_KEY_NON_EXISTENT) return true;
+		if (ta == HASH_KEY_IS_STRING ? !zend_string_equals(ka, kb) : na != nb) return false;
+		zend_hash_move_forward_ex(a, &pa);
+		zend_hash_move_forward_ex(b, &pb);
+	}
+}
+
+/* out[off ..] as objects keyed as the array keys (taking the references) */
+static void keyed(zval *rv, HashTable *keys, sk_expr **out, uint32_t off)
+{
+	zend_string *k;
+	zend_ulong i;
+	uint32_t j = off;
+
+	array_init_size(rv, zend_hash_num_elements(keys));
+	ZEND_HASH_FOREACH_KEY(keys, i, k) {
+		zval z;
+		ZVAL_OBJ(&z, ps_expr_object(out[j]));
+		sk_expr_release(out[j]);
+		out[j++] = NULL;
+		if (k) zend_hash_update(Z_ARRVAL_P(rv), k, &z); else zend_hash_index_update(Z_ARRVAL_P(rv), i, &z);
+	} ZEND_HASH_FOREACH_END();
+}
+
+/* calls a callable of the caller's; false after an exception */
+static bool call_user(zend_fcall_info *fci, zend_fcall_info_cache *fcc, zval *ret, uint32_t n, zval *args)
+{
+	fci->retval = ret;
+	fci->params = args;
+	fci->param_count = n;
+	fci->named_params = NULL;
+	ZVAL_UNDEF(ret);
+	if (zend_call_function(fci, fcc) != SUCCESS || EG(exception)) { zval_ptr_dtor(ret); ZVAL_UNDEF(ret); return false; }
+	return true;
+}
+
+/* one array of the values of a and then b (copies) */
+static HashTable *joined(HashTable *a, HashTable *b)
+{
+	HashTable *h = zend_new_array(zend_hash_num_elements(a) + (b ? zend_hash_num_elements(b) : 0));
+	zval *v;
+	ZEND_HASH_FOREACH_VAL(a, v) { Z_TRY_ADDREF_P(v); zend_hash_next_index_insert(h, v); } ZEND_HASH_FOREACH_END();
+	if (b) ZEND_HASH_FOREACH_VAL(b, v) { Z_TRY_ADDREF_P(v); zend_hash_next_index_insert(h, v); } ZEND_HASH_FOREACH_END();
+	return h;
+}
+
+/* a Scan's body being traced: the rows its $row() gave (spl object id of the stacked value => its Input) and the stacked values */
+typedef struct scan_rows {
+	struct scan_rows *up;
+	zend_object *owner;              /* the Scan under construction: the row closure is bound to it */
+	zend_long length;
+	uint64_t id;
+	HashTable rows, xs;
+} scan_rows;
+
+static zend_function *scan_row_fn;
+
+/* $row($stacked): the iteration's row of a [$length, ...] value, an Input (the same one for the same value) */
+static ZEND_NAMED_FUNCTION(ps_scan_row)
+{
+	zval *stacked;
+	int dt = -1, nd = -1;
+	int64_t dims[MAXD];
+
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_ZVAL(stacked) ZEND_PARSE_PARAMETERS_END();
+	scan_rows *st = PSG(scan_rows);
+	while (st && (Z_TYPE_P(ZEND_THIS) != IS_OBJECT || st->owner != Z_OBJ_P(ZEND_THIS))) st = st->up;
+	if (!st) { zend_throw_error(NULL, "A Scan's row function works while its body is traced, not after"); RETURN_THROWS(); }
+	if (!ps_type_of(stacked, &dt, &nd, dims)) { zend_argument_type_error(1, "must be a Buffers\\Tensor or a Skein\\Expression, %s given", zend_zval_value_name(stacked)); RETURN_THROWS(); }
+	ZVAL_DEREF(stacked);
+	zend_ulong key = Z_OBJ_HANDLE_P(stacked);
+	zval *have = zend_hash_index_find(&st->rows, key);
+	if (have) RETURN_COPY(have);
+	if (nd < 1 || dims[0] != st->length) {
+		smart_str s = { 0 };
+		for (int d = 0; d < nd; d++) {
+			if (d) smart_str_appends(&s, ", ");
+			if (dims[d] >= 0) smart_str_append_long(&s, dims[d]); else smart_str_appendc(&s, '?');
+		}
+		smart_str_0(&s);
+		zend_value_error("Skein\\Scan: a stacked tensor of [" ZEND_LONG_FMT ", ...] expected, [%s] given", st->length, s.s ? ZSTR_VAL(s.s) : "");
+		smart_str_free(&s);
+		RETURN_THROWS();
+	}
+	sk_dim sd[MAXD];
+	char name[96];
+	sk_expr *e;
+	memset(sd, 0, sizeof sd);
+	for (int d = 1; d < nd; d++) sd[d - 1].value = dims[d];
+	snprintf(name, sizeof name, "scan%" PRIu64 ".x%u", st->id, zend_hash_num_elements(&st->rows));
+	if (sk_input(ps_ctx(), name, (sk_dtype)dt, nd - 1, nd > 1 ? sd : NULL, &e) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	zval in, x;
+	ZVAL_OBJ(&in, ps_expr_object_as(e, PS_OP_Input));
+	sk_expr_release(e);
+	zend_hash_index_add_new(&st->rows, key, &in);
+	ZVAL_COPY(&x, stacked);
+	zend_hash_index_add_new(&st->xs, key, &x);
+	RETURN_COPY(&in);
+}
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_ps_scan_row, 0, 0, 1)
+	ZEND_ARG_INFO(0, stacked)
+ZEND_END_ARG_INFO()
+
+/* the row function's zend_function (a closure of it is bound to the Scan under construction): registered once, in no function table (after
+ * ps_expr_minit(): Scan is its scope) */
+void ps_fn_minit(void)
+{
+	zend_function_entry fe[2];
+	HashTable tmp;
+
+	memset(fe, 0, sizeof fe);
+	fe[0].fname = "row";
+	fe[0].handler = ps_scan_row;
+	fe[0].arg_info = (const zend_internal_arg_info *)arginfo_ps_scan_row;
+	fe[0].num_args = 1;
+	fe[0].flags = ZEND_ACC_PUBLIC;
+	zend_hash_init(&tmp, 1, NULL, NULL, 1);
+	zend_register_functions(zend_hash_str_find_ptr(CG(class_table), "skein\\scan", sizeof "skein\\scan" - 1), fe, &tmp, MODULE_PERSISTENT);   /* (a method of Scan's, outside its
+	                                                                                                                       * method table: a closure of it has $this) */
+	ZEND_HASH_FOREACH_PTR(&tmp, scan_row_fn) { break; } ZEND_HASH_FOREACH_END();
+	zend_hash_destroy(&tmp);
+}
+
+/* Scan: $body(array $carry, callable $row) => [array $nextCarry, array $values], traced once; ['carries' => [...], 'values' => [...]] */
+ZEND_FUNCTION(Skein_scan)
+{
+	zend_fcall_info fci;
+	zend_fcall_info_cache fcc;
+	HashTable *init, *outs = NULL;
+	zend_long length;
+	bool reverse = false, checkpoint = false, ok = false;
+	zval carry, row, args[2], ret;
+	scan_rows st;
+	sk_expr **o = NULL, **c = NULL, **x = NULL, **in = NULL, **xs = NULL, **out = NULL;
+	uint32_t no = 0, nc = 0, nx = 0, ni = 0, ns = 0;
+
+	ZEND_PARSE_PARAMETERS_START(3, 5) Z_PARAM_FUNC(fci, fcc) Z_PARAM_ARRAY_HT(init) Z_PARAM_LONG(length) Z_PARAM_OPTIONAL Z_PARAM_BOOL(reverse) Z_PARAM_BOOL(checkpoint) ZEND_PARSE_PARAMETERS_END();
+	uint64_t id = PSG(ctl_serial)++;
+	if (!stand_ins("scan", id, "c", init, 2, &carry)) RETURN_THROWS();
+	memset(&st, 0, sizeof st);
+	st.up = PSG(scan_rows);
+	st.owner = Z_TYPE_P(ZEND_THIS) == IS_OBJECT ? Z_OBJ_P(ZEND_THIS) : NULL;
+	st.length = length;
+	st.id = id;
+	zend_hash_init(&st.rows, 4, NULL, ZVAL_PTR_DTOR, 0);
+	zend_hash_init(&st.xs, 4, NULL, ZVAL_PTR_DTOR, 0);
+	zend_create_closure(&row, scan_row_fn, Z_OBJCE_P(ZEND_THIS), Z_OBJCE_P(ZEND_THIS), ZEND_THIS);   /* (bound to the Scan: Skein\\Scan::row() in messages) */
+	ZVAL_COPY_VALUE(&args[0], &carry);
+	ZVAL_COPY_VALUE(&args[1], &row);
+	PSG(scan_rows) = &st;
+	bool called = call_user(&fci, &fcc, &ret, 2, args);
+	PSG(scan_rows) = st.up;
+	zval_ptr_dtor(&row);
+	if (called) {
+		zval *next = Z_TYPE(ret) == IS_ARRAY ? zend_hash_index_find_deref(Z_ARRVAL(ret), 0) : NULL, *vals = Z_TYPE(ret) == IS_ARRAY ? zend_hash_index_find_deref(Z_ARRVAL(ret), 1) : NULL;
+		if (!next || !vals || Z_TYPE_P(next) != IS_ARRAY || Z_TYPE_P(vals) != IS_ARRAY) zend_value_error("Skein\\Scan: the body must return [array $nextCarry, array $values]");
+		else if (!same_keys(Z_ARRVAL_P(next), Z_ARRVAL(carry))) zend_value_error("Skein\\Scan: the body must return the carries under the keys of $init");
+		else if (!zend_hash_num_elements(Z_ARRVAL_P(next)) && !zend_hash_num_elements(Z_ARRVAL_P(vals))) zend_value_error("Skein\\Scan: no carries and no values: a loop of no results");
+		else {
+			outs = joined(Z_ARRVAL_P(next), Z_ARRVAL_P(vals));
+			ok = scan_list(outs, 1, &o, &no) && scan_list(Z_ARRVAL(carry), 2, &c, &nc) && scan_list(&st.rows, 1, &x, &nx) && scan_list(init, 2, &in, &ni) && scan_list(&st.xs, 1, &xs, &ns);
+			if (ok) {
+				out = ecalloc(no, sizeof *out);
+				if (sk_scan(ps_ctx(), o, no, c, nc, x, nx, in, xs, length, (reverse ? SK_SCAN_REVERSE : 0) | (checkpoint ? SK_SCAN_CHECKPOINT : 0), out) != SK_OK) { ps_throw(); ok = false; }
+			}
+			if (ok) {
+				zval cz, vz;
+				keyed(&cz, Z_ARRVAL(carry), out, 0);
+				keyed(&vz, Z_ARRVAL_P(vals), out, nc);
+				array_init_size(return_value, 2);
+				add_assoc_zval(return_value, "carries", &cz);
+				add_assoc_zval(return_value, "values", &vz);
+			}
+		}
+		zval_ptr_dtor(&ret);
+	}
+	if (outs) zend_array_release(outs);
+	expr_list_free(o, no); expr_list_free(c, nc); expr_list_free(x, nx); expr_list_free(in, ni); expr_list_free(xs, ns);
+	if (out) efree(out);
+	zend_hash_destroy(&st.rows);
+	zend_hash_destroy(&st.xs);
+	zval_ptr_dtor(&carry);
+	if (!ok) RETURN_THROWS();
+}
+
+/* WhileLoop: $body(array $carry) => the next carries, $cond(array $carry) => a 0-d Bool; ['carries' => [...]] */
+ZEND_FUNCTION(Skein_while_loop)
+{
+	zend_fcall_info fc, fb;
+	zend_fcall_info_cache cc, cb;
+	HashTable *init;
+	zend_long maxit = -1;
+	bool maxit_null = true, ok = false;
+	zval carry, next, pred;
+	ps_operand op = { 0 };
 	sk_expr **n = NULL, **p = NULL, **in = NULL, **out = NULL;
 	uint32_t nn = 0, np = 0, ni = 0;
-	ps_operand oc = { 0 };
 
-	ZEND_PARSE_PARAMETERS_START(4, 5) Z_PARAM_ZVAL(zc) Z_PARAM_ARRAY_HT(hn) Z_PARAM_ARRAY_HT(hp) Z_PARAM_ARRAY_HT(hi) Z_PARAM_OPTIONAL Z_PARAM_LONG(max_trips) ZEND_PARSE_PARAMETERS_END();
-	bool ok = ps_operand_from_zval(zc, 1, &oc) && scan_list(hn, 2, &n, &nn) && scan_list(hp, 3, &p, &np) && scan_list(hi, 4, &in, &ni);
-	if (ok && (nn != np || ni != np)) { zend_value_error("Skein\\while_loop_op(): %u carries, %u next values and %u initial values", np, nn, ni); ok = false; }
-	if (ok) {
-		out = ecalloc(np ? np : 1, sizeof *out);
-		if (sk_while_loop(ps_ctx(), oc.e, n, p, np, in, max_trips, out) != SK_OK) { ps_throw(); ok = false; }
+	ZEND_PARSE_PARAMETERS_START(3, 4) Z_PARAM_FUNC(fc, cc) Z_PARAM_FUNC(fb, cb) Z_PARAM_ARRAY_HT(init) Z_PARAM_OPTIONAL Z_PARAM_LONG_OR_NULL(maxit, maxit_null) ZEND_PARSE_PARAMETERS_END();
+	if (!zend_hash_num_elements(init)) { zend_argument_value_error(3, "must hold at least one carry"); RETURN_THROWS(); }
+	if (!stand_ins("while", PSG(ctl_serial)++, "c", init, 3, &carry)) RETURN_THROWS();
+	ZVAL_UNDEF(&pred);
+	if (call_user(&fb, &cb, &next, 1, &carry)) {
+		if (Z_TYPE(next) != IS_ARRAY || !same_keys(Z_ARRVAL(next), Z_ARRVAL(carry))) zend_value_error("Skein\\WhileLoop: the body must return the carries under the keys of $init");
+		else if (call_user(&fc, &cc, &pred, 1, &carry)) {
+			if (!ps_operand_from_zval(&pred, 1, &op) || !op.e) { if (!EG(exception)) zend_argument_type_error(1, "must return a 0-d Bool Skein\\Expression"); }
+			else ok = scan_list(Z_ARRVAL(next), 2, &n, &nn) && scan_list(Z_ARRVAL(carry), 3, &p, &np) && scan_list(init, 3, &in, &ni);
+			if (ok) {
+				out = ecalloc(np, sizeof *out);
+				if (sk_while_loop(ps_ctx(), op.e, n, p, np, in, maxit_null ? -1 : maxit, out) != SK_OK) { ps_throw(); ok = false; }
+			}
+			if (ok) {
+				zval cz;
+				keyed(&cz, Z_ARRVAL(carry), out, 0);
+				array_init_size(return_value, 1);
+				add_assoc_zval(return_value, "carries", &cz);
+			}
+		}
+		zval_ptr_dtor(&next);
 	}
-	if (ok) expr_list_return(return_value, out, np);
+	zval_ptr_dtor(&pred);
+	ps_operand_release(&op);
 	expr_list_free(n, nn); expr_list_free(p, np); expr_list_free(in, ni);
 	if (out) efree(out);
-	ps_operand_release(&oc);
+	zval_ptr_dtor(&carry);
 	if (!ok) RETURN_THROWS();
 }
 
-ZEND_FUNCTION(Skein_cond_op)
+/* Cond: $true(array $operands) and $false(array $operands) => an Expression or an array of them; ['results' => [...]] */
+ZEND_FUNCTION(Skein_cond)
 {
-	zval *zp;
-	HashTable *ht, *hf, *hp = NULL, *ho = NULL;
+	zval *zp, params, tv, fv, tw, fw;
+	zend_fcall_info ft, ff;
+	zend_fcall_info_cache ct, cf;
+	HashTable *operands = NULL;
+	bool ok = false, one = false;
+	ps_operand op = { 0 };
 	sk_expr **t = NULL, **f = NULL, **p = NULL, **o = NULL, **out = NULL;
 	uint32_t nt = 0, nf = 0, np = 0, no = 0;
-	ps_operand op = { 0 };
 
-	ZEND_PARSE_PARAMETERS_START(3, 5) Z_PARAM_ZVAL(zp) Z_PARAM_ARRAY_HT(ht) Z_PARAM_ARRAY_HT(hf) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(hp) Z_PARAM_ARRAY_HT(ho) ZEND_PARSE_PARAMETERS_END();
-	bool ok = ps_operand_from_zval(zp, 1, &op) && scan_list(ht, 2, &t, &nt) && scan_list(hf, 3, &f, &nf);
-	if (ok && hp) ok = scan_list(hp, 4, &p, &np);
-	if (ok && ho) ok = scan_list(ho, 5, &o, &no);
-	if (ok && (nt != nf || np != no)) { zend_value_error("Skein\\cond_op(): %u and %u results, %u parameters and %u operands", nt, nf, np, no); ok = false; }
-	if (ok) {
-		out = ecalloc(nt ? nt : 1, sizeof *out);
-		if (sk_cond(ps_ctx(), op.e, t, f, nt, p, np, o, out) != SK_OK) { ps_throw(); ok = false; }
+	ZEND_PARSE_PARAMETERS_START(3, 4) Z_PARAM_ZVAL(zp) Z_PARAM_FUNC(ft, ct) Z_PARAM_FUNC(ff, cf) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(operands) ZEND_PARSE_PARAMETERS_END();
+	if (!stand_ins("cond", PSG(ctl_serial)++, "p", operands ? operands : (HashTable *)&zend_empty_array, 4, &params)) RETURN_THROWS();
+	ZVAL_UNDEF(&tv); ZVAL_UNDEF(&fv); ZVAL_UNDEF(&tw); ZVAL_UNDEF(&fw);
+	if (call_user(&ft, &ct, &tv, 1, &params) && call_user(&ff, &cf, &fv, 1, &params)) {
+		one = Z_TYPE(tv) != IS_ARRAY;
+		if (one) { array_init_size(&tw, 1); Z_TRY_ADDREF(tv); add_next_index_zval(&tw, &tv); array_init_size(&fw, 1); Z_TRY_ADDREF(fv); add_next_index_zval(&fw, &fv); }
+		else { ZVAL_COPY(&tw, &tv); if (Z_TYPE(fv) == IS_ARRAY) ZVAL_COPY(&fw, &fv); else { array_init_size(&fw, 1); Z_TRY_ADDREF(fv); add_next_index_zval(&fw, &fv); } }
+		if (!same_keys(Z_ARRVAL(tw), Z_ARRVAL(fw))) zend_value_error("Skein\\Cond: both branches must return the same keys");
+		else if (!zend_hash_num_elements(Z_ARRVAL(tw))) zend_value_error("Skein\\Cond: the branches return no values");
+		else {
+			ok = ps_operand_from_zval(zp, 1, &op) && op.e && scan_list(Z_ARRVAL(tw), 2, &t, &nt) && scan_list(Z_ARRVAL(fw), 3, &f, &nf)
+				&& scan_list(Z_ARRVAL(params), 4, &p, &np) && scan_list(operands ? operands : (HashTable *)&zend_empty_array, 4, &o, &no);
+			if (!ok && !EG(exception)) zend_argument_type_error(1, "must be a 0-d Bool Buffers\\Tensor or Skein\\Expression");
+			if (ok) {
+				out = ecalloc(nt, sizeof *out);
+				if (sk_cond(ps_ctx(), op.e, t, f, nt, p, np, o, out) != SK_OK) { ps_throw(); ok = false; }
+			}
+			if (ok) {
+				zval rz;
+				keyed(&rz, Z_ARRVAL(tw), out, 0);
+				array_init_size(return_value, 1);
+				add_assoc_zval(return_value, "results", &rz);
+			}
+		}
 	}
-	if (ok) expr_list_return(return_value, out, nt);
+	zval_ptr_dtor(&tv); zval_ptr_dtor(&fv); zval_ptr_dtor(&tw); zval_ptr_dtor(&fw);
+	ps_operand_release(&op);
 	expr_list_free(t, nt); expr_list_free(f, nf); expr_list_free(p, np); expr_list_free(o, no);
 	if (out) efree(out);
-	ps_operand_release(&op);
+	zval_ptr_dtor(&params);
 	if (!ok) RETURN_THROWS();
 }
 
-ZEND_FUNCTION(Skein_custom_vjp_op)
+/* CustomVjp: $f(array $args) => an Expression or an array of them, $bwd($args, $outputs, $cotangents) => the gradients by key; ['results' => [...]] */
+ZEND_FUNCTION(Skein_custom_vjp)
 {
-	HashTable *ho, *hp, *hc, *hg, *hv;
-	sk_expr **o = NULL, **p = NULL, **c = NULL, **g = NULL, **v = NULL, **out = NULL;
+	zend_fcall_info ff, fb;
+	zend_fcall_info_cache cf, cb;
+	HashTable *args;
+	bool ok = false, traced = false, one = false;
+	zval params, outv, outs, cot, g, bargs[3];
+	sk_expr **o = NULL, **p = NULL, **c = NULL, **gr = NULL, **v = NULL, **out = NULL;
 	uint32_t no = 0, np = 0, nc = 0, ng = 0, nv = 0;
 
-	ZEND_PARSE_PARAMETERS_START(5, 5) Z_PARAM_ARRAY_HT(ho) Z_PARAM_ARRAY_HT(hp) Z_PARAM_ARRAY_HT(hc) Z_PARAM_ARRAY_HT(hg) Z_PARAM_ARRAY_HT(hv) ZEND_PARSE_PARAMETERS_END();
-	bool ok = scan_list(ho, 1, &o, &no) && scan_list(hp, 2, &p, &np) && scan_list(hc, 3, &c, &nc) && scan_list(hv, 5, &v, &nv);
-	if (ok) {   /* the gradients: expressions or null */
-		zval *z;
-		uint32_t k = 0;
-		ng = zend_hash_num_elements(hg);
-		g = ecalloc(ng ? ng : 1, sizeof *g);
-		ZEND_HASH_FOREACH_VAL(hg, z) {
-			ps_operand q;
-			if (Z_TYPE_P(z) == IS_NULL) { k++; continue; }
-			if (!ps_operand_from_zval(z, 4, &q) || !q.e) { if (!EG(exception)) zend_argument_type_error(4, "must hold Skein\\Expression values or null"); ok = false; break; }
-			g[k++] = q.e;
-		} ZEND_HASH_FOREACH_END();
+	ZEND_PARSE_PARAMETERS_START(3, 3) Z_PARAM_FUNC(ff, cf) Z_PARAM_FUNC(fb, cb) Z_PARAM_ARRAY_HT(args) ZEND_PARSE_PARAMETERS_END();
+	/* (the gradient is traced here, at once: a $bwd that makes the operation it is the gradient of recursed until memory ran out; a depth no real
+	 * nesting reaches turns that into an error) */
+	if (PSG(vjp_depth) >= 32) { zend_throw_exception(spl_ce_LogicException, "Skein\\CustomVjp: nested 32 deep; does the gradient function make the operation it is the gradient of?", 0); RETURN_THROWS(); }
+	uint64_t id = PSG(ctl_serial)++;
+	if (!stand_ins("vjp", id, "p", args, 3, &params)) RETURN_THROWS();
+	ZVAL_UNDEF(&outv); ZVAL_UNDEF(&outs); ZVAL_UNDEF(&cot); ZVAL_UNDEF(&g);
+	PSG(vjp_depth)++;
+	if (call_user(&ff, &cf, &outv, 1, &params)) {
+		one = Z_TYPE(outv) != IS_ARRAY;
+		if (one) { array_init_size(&outs, 1); Z_TRY_ADDREF(outv); add_next_index_zval(&outs, &outv); } else ZVAL_COPY(&outs, &outv);
+		if (!zend_hash_num_elements(Z_ARRVAL(outs))) zend_value_error("Skein\\CustomVjp: the function returns no values");
+		else if (stand_ins("vjp", id, "ct", Z_ARRVAL(outs), 1, &cot)) {
+			ZVAL_COPY_VALUE(&bargs[0], &params);
+			ZVAL_COPY_VALUE(&bargs[1], &outv);
+			if (one) { zval *first = zend_hash_index_find(Z_ARRVAL(cot), 0); ZVAL_COPY_VALUE(&bargs[2], first); } else ZVAL_COPY_VALUE(&bargs[2], &cot);
+			traced = call_user(&fb, &cb, &g, 3, bargs);
+		}
 	}
-	if (ok && (nc != no || ng != np || nv != np)) { zend_value_error("Skein\\custom_vjp_op(): %u outputs and %u cotangents, %u parameters, %u gradients and %u operands", no, nc, np, ng, nv); ok = false; }
-	if (ok) {
-		out = ecalloc(no ? no : 1, sizeof *out);
-		if (sk_custom_vjp(ps_ctx(), o, no, p, np, c, g, v, out) != SK_OK) { ps_throw(); ok = false; }
+	PSG(vjp_depth)--;
+	if (traced) {
+		if (Z_TYPE(g) != IS_ARRAY && Z_TYPE(g) != IS_NULL) zend_type_error("Skein\\CustomVjp: the gradient function must return an array of the gradients by key, %s returned", zend_zval_value_name(&g));
+		else {
+			zend_string *k;
+			zend_ulong i;
+			uint32_t j = 0;
+			ng = zend_hash_num_elements(Z_ARRVAL(params));
+			gr = ecalloc(ng ? ng : 1, sizeof *gr);
+			ok = true;
+			ZEND_HASH_FOREACH_KEY(Z_ARRVAL(params), i, k) {   /* (per argument its gradient: a key left out, or null, is none) */
+				zval *z = Z_TYPE(g) != IS_ARRAY ? NULL : k ? zend_hash_find_deref(Z_ARRVAL(g), k) : zend_hash_index_find_deref(Z_ARRVAL(g), i);
+				ps_operand q;
+				j++;
+				if (!z || Z_TYPE_P(z) == IS_NULL) continue;
+				if (!ps_operand_from_zval(z, 2, &q) || !q.e) { if (!EG(exception)) zend_argument_type_error(2, "must return Skein\\Expression gradients or null"); ok = false; break; }
+				gr[j - 1] = q.e;
+			} ZEND_HASH_FOREACH_END();
+			ok = ok && scan_list(Z_ARRVAL(outs), 1, &o, &no) && scan_list(Z_ARRVAL(params), 3, &p, &np) && scan_list(Z_ARRVAL(cot), 1, &c, &nc) && scan_list(args, 3, &v, &nv);
+			if (ok) {
+				out = ecalloc(no, sizeof *out);
+				if (sk_custom_vjp(ps_ctx(), o, no, p, np, c, gr, v, out) != SK_OK) { ps_throw(); ok = false; }
+			}
+			if (ok) {
+				zval rz;
+				keyed(&rz, Z_ARRVAL(outs), out, 0);
+				array_init_size(return_value, 1);
+				add_assoc_zval(return_value, "results", &rz);
+			}
+		}
 	}
-	if (ok) expr_list_return(return_value, out, no);
-	expr_list_free(o, no); expr_list_free(p, np); expr_list_free(c, nc); expr_list_free(g, ng); expr_list_free(v, nv);
+	zval_ptr_dtor(&g); zval_ptr_dtor(&cot); zval_ptr_dtor(&outs); zval_ptr_dtor(&outv);
+	expr_list_free(o, no); expr_list_free(p, np); expr_list_free(c, nc); expr_list_free(gr, ng); expr_list_free(v, nv);
 	if (out) efree(out);
+	zval_ptr_dtor(&params);
 	if (!ok) RETURN_THROWS();
 }
 
@@ -1392,23 +1803,6 @@ ZEND_FUNCTION(Skein_op_schema)
 	add_assoc_string(return_value, "onnx", sc->onnx ? (char *)sc->onnx : "");
 	add_assoc_string(return_value, "stablehlo", sc->stablehlo ? (char *)sc->stablehlo : "");
 	add_assoc_string(return_value, "gradient", (char *)sk_op_gradient(ps_ctx(), id));
-}
-
-ZEND_FUNCTION(Skein_quantize)
-{
-	zval *x;
-	zend_string *fmt = NULL;
-	ps_operand o;
-	sk_attr at;
-	sk_expr *r;
-
-	ZEND_PARSE_PARAMETERS_START(1, 2) Z_PARAM_ZVAL(x) Z_PARAM_OPTIONAL Z_PARAM_STR(fmt) ZEND_PARSE_PARAMETERS_END();
-	if (fmt && !zend_string_equals_literal(fmt, "q8_1")) { zend_argument_value_error(2, "must be \"q8_1\" (the one format skein quantises into)"); RETURN_THROWS(); }
-	if (!ps_operand_from_zval(x, 1, &o)) RETURN_THROWS();
-	at = a_dtype("dtype", SK_Q8_1);
-	r = ps_apply1(PS_OP_Cast, &o, 1, &at, 1);
-	ps_operand_release(&o);
-	RETURN_EXPR(r);
 }
 
 static void ps_free_blocks(void *p) { free(p); }

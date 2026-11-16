@@ -2,6 +2,7 @@
  * from node to object), so identity (===) means the same node. */
 #include "php_skein.h"
 #include "zend_smart_str.h"
+#include <ctype.h>
 #include "ext/json/php_json.h"
 #include "zend_enum.h"
 #include "zend_exceptions.h"
@@ -12,8 +13,9 @@
 
 static sk_expr *hole_node(const char *name, int dtype, int ndim, const sk_dim *dims);
 
-zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_parameter, *ps_ce_op, *ps_ce_operation, *ps_ce_callback;
+zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_parameter, *ps_ce_op, *ps_ce_operation, *ps_ce_callback, *ps_ce_quantized;
 static zend_class_entry *op_ce[PS_OP_COUNT];   /* the class of each operation's nodes (ops_gen.h); NULL: Operation */
+static const ps_op_class *op_row[PS_OP_COUNT];   /* its row of ps_op_classes */
 static uint32_t param_value_slot, param_serial, hole_serial;
 static zend_object_handlers expr_handlers;
 
@@ -45,6 +47,8 @@ static void expr_free(zend_object *o)
 	if (x->keep) { zend_hash_destroy(x->keep); FREE_HASHTABLE(x->keep); x->keep = NULL; }
 	if (x->pname) { zend_string_release(x->pname); x->pname = NULL; }
 	if (x->rkey) { zend_string_release(x->rkey); x->rkey = NULL; }
+	if (x->res) { for (uint32_t i = 0; i < x->nres; i++) sk_expr_release(x->res[i]); efree(x->res); x->res = NULL; x->nres = 0; }
+	if (x->layout) { zend_array_release(x->layout); x->layout = NULL; }
 	zval_ptr_dtor(&x->dflt);
 	ZVAL_UNDEF(&x->dflt);
 
@@ -140,6 +144,16 @@ static int op_index(const sk_expr *e)
 	return -1;
 }
 
+/* the node an object stands for as an operation: for a result of a node of several (an AttentionKv's, a Scan's, a Callback's ...), that node */
+static sk_expr *op_node(sk_expr *e)
+{
+	sk_value v;
+
+	if (op_index(e) != PS_OP_Result) return e;
+	sk_expr_operand(e, 0, &v);
+	return v.u.expr;
+}
+
 zend_object *ps_expr_object_as(sk_expr *e, int op)
 {
 	zend_object *o = sk_expr_binding_data(e);
@@ -150,11 +164,12 @@ zend_object *ps_expr_object_as(sk_expr *e, int op)
 		return o;
 	}
 	int k = op == PS_OP_Input ? op : op_index(e);   /* (the class follows the node's operation: instanceof MatMul is the node's op, wherever it was made) */
-	zend_class_entry *ce = k == PS_OP_Input ? ps_ce_input : k >= 0 && op_ce[k] ? op_ce[k] : ps_ce_operation;
-	if (k == PS_OP_Result) {   /* (a callback's result: a Callback) */
-		sk_value v;
-		sk_expr_operand(e, 0, &v);
-		if (op_index(v.u.expr) == PS_OP_Callback) ce = ps_ce_callback;
+	int m = k == PS_OP_Result ? op_index(op_node(e)) : k;   /* (a result of a node of several: that node's class, AttentionKv, Scan, Callback ...) */
+	zend_class_entry *ce = k == PS_OP_Input ? ps_ce_input : m >= 0 && op_ce[m] ? op_ce[m] : ps_ce_operation;
+	if (k == PS_OP_Tensor) {   /* (a captured tensor that is not a Buffers\Tensor: a block-quantised one) */
+		sk_expr_info ti;
+		sk_expr_get_info(e, &ti);
+		ce = SK_DTYPE_IS_QUANT(ti.dtype) ? ps_ce_quantized : ps_ce_operation;
 	}
 	o = expr_create(ce);
 	x = ps_expr_from(o);
@@ -205,7 +220,11 @@ static HashTable *expr_get_debug_info(zend_object *o, int *is_temp)
 	ht = zend_new_array(6);
 	if (!x->e) return ht;
 	sk_expr_get_info(x->e, &info);
-	ZVAL_STRING(&z, info.op_name);
+	{
+		sk_expr_info oi;
+		sk_expr_get_info(op_node(x->e), &oi);   /* (a result of a node of several: that node's operation) */
+		ZVAL_STRING(&z, oi.op_name);
+	}
 	zend_hash_str_add_new(ht, "op", 2, &z);
 	if (x->pname) { ZVAL_STR_COPY(&z, x->pname); zend_hash_str_add_new(ht, "name", 4, &z); }
 	else if (op_index(x->e) == PS_OP_Input && info.name) { ZVAL_STRING(&z, info.name); zend_hash_str_add_new(ht, "name", 4, &z); }
@@ -222,13 +241,15 @@ static HashTable *expr_get_debug_info(zend_object *o, int *is_temp)
 		}
 	}
 	zend_hash_str_add_new(ht, "shape", 5, &z);
+	sk_expr *on = op_node(x->e);
+	sk_expr_get_info(on, &info);
 	if (info.noperands) {
 		array_init_size(&l, (uint32_t)info.noperands);
 		for (size_t i = 0; i < info.noperands; i++) {
 			sk_value v;
 			sk_expr_info ci;
 
-			sk_expr_operand(x->e, i, &v);
+			sk_expr_operand(on, i, &v);
 			sk_expr_get_info(v.u.expr, &ci);
 			if (!strcmp(ci.op_name, "tensor")) add_next_index_string(&l, "Tensor");
 			else if (!strcmp(ci.op_name, "input") && ci.name) {
@@ -291,9 +312,8 @@ static ZEND_NAMED_FUNCTION(hook_op)
 {
 	ZEND_PARSE_PARAMETERS_NONE();
 	SELF_E();
-	int i = op_index(e);
+	int i = op_index(op_node(e));   /* (a result of a node of several is that node's operation: a Callback, an AttentionKv ...) */
 	if (i < 0) { zend_throw_error(NULL, "This expression has an operation that Skein\\Op does not know"); RETURN_THROWS(); }
-	if (i == PS_OP_Result && Z_OBJCE_P(ZEND_THIS) == ps_ce_callback) i = PS_OP_Callback;   /* (a Callback is its node's one result) */
 	RETURN_OBJ_COPY(zend_enum_get_case_cstr(ps_ce_op, op_cases[i]));
 }
 
@@ -303,6 +323,7 @@ static ZEND_NAMED_FUNCTION(hook_operands)
 
 	ZEND_PARSE_PARAMETERS_NONE();
 	SELF_E();
+	e = op_node(e);   /* (a result of a node of several: that node's operands) */
 	sk_expr_get_info(e, &info);
 	array_init_size(return_value, (uint32_t)info.noperands);
 	for (size_t i = 0; i < info.noperands; i++) {
@@ -374,6 +395,7 @@ static ZEND_NAMED_FUNCTION(hook_attributes)
 
 	ZEND_PARSE_PARAMETERS_NONE();
 	SELF_E();
+	e = op_node(e);   /* (a result of a node of several: that node's attributes) */
 	sk_expr_get_info(e, &info);
 	op = op_index(e);
 	array_init(return_value);
@@ -480,7 +502,7 @@ static ZEND_NAMED_FUNCTION(hook_attributes)
 	}
 	case PS_OP_Constant: add_attr(return_value, "value", e, "value"); break;
 	default:   /* the named operations: their attributes by name */
-		if (op >= PS_OP_RmsNorm && op <= PS_OP_CustomVjp) {
+		if (op >= PS_OP_RmsNorm && op <= PS_OP_Clamp) {
 			for (size_t i = 0; i < info.nattrs; i++) {
 				sk_attr a;
 				sk_expr_attr(e, i, &a);
@@ -596,7 +618,11 @@ PHP_METHOD(Skein_Expression, __toString)
 	if (EG(exception)) RETURN_THROWS();
 	smart_str s = {0};
 	smart_str_appends(&s, "Skein\\Expression(");
-	smart_str_appends(&s, info.op_name);
+	{
+		sk_expr_info oi;
+		sk_expr_get_info(op_node(e), &oi);   /* (a result of a node of several: that node's operation) */
+		smart_str_appends(&s, oi.op_name);
+	}
 	if (label) { smart_str_appends(&s, " '"); smart_str_appends(&s, label); smart_str_appends(&s, "'"); }
 	smart_str_appends(&s, ")");
 	if (v) {
@@ -742,7 +768,7 @@ PHP_METHOD(Skein_Expression, offsetSet)
 		Z_PARAM_ZVAL(a)
 		Z_PARAM_ZVAL(b)
 	ZEND_PARSE_PARAMETERS_END();
-	zend_throw_error(NULL, "An Expression is immutable; use Skein\\update_slice() to build a modified copy");
+	zend_throw_error(NULL, "An Expression is immutable; use Skein\\UpdateSlice to build a modified copy");
 }
 
 PHP_METHOD(Skein_Expression, offsetUnset)
@@ -1232,87 +1258,56 @@ PHP_METHOD(Skein_Expression, of)
 
 /* ---- operations ---- */
 
-/* the arguments of a function that builds an operation: holes for required operands given as null or a name, enums as their values */
-static void call_builder(zval *this_, zend_function *fn, zval *args, uint32_t n, HashTable *named, uint32_t holes, const zend_function *ctor)
+/* the object takes what its class's builder gave: one Expression (it becomes that node), or the results of an operation of several (it
+ * becomes the first and keeps them all: ->kCache, ->carries ... find them; control flow's groups keep the caller's keys) */
+static void take_results(zval *this_, const ps_op_class *c, zval *ret)
 {
-	zval ret;
-	for (uint32_t i = 0; i < n; i++) {
-		zval *v = &args[i];
-		ZVAL_DEREF(v);
-		if (i < 32 && (holes & (1u << i)) && (Z_TYPE_P(v) == IS_NULL || Z_TYPE_P(v) == IS_STRING)) {
-			const char *nm = Z_TYPE_P(v) == IS_STRING ? Z_STRVAL_P(v) : ctor ? ((const zend_internal_arg_info *)ctor->common.arg_info)[i].name : NULL;
-			if (Z_TYPE_P(v) == IS_STRING && !Z_STRLEN_P(v)) { zend_argument_value_error(i + 1, "must be a name, not empty"); return; }
-			sk_expr *h = hole_node(nm, SK_DTYPE_UNKNOWN, -1, NULL);
-			if (!h) return;
-			zval_ptr_dtor(&args[i]);
-			ZVAL_OBJ(&args[i], ps_expr_object(h));
-			sk_expr_release(h);
-		} else if (Z_TYPE_P(v) == IS_OBJECT && (Z_OBJCE_P(v)->ce_flags & ZEND_ACC_ENUM) && Z_OBJCE_P(v)->enum_backing_type != IS_UNDEF) {
-			zval c;
-			ZVAL_COPY(&c, zend_enum_fetch_case_value(Z_OBJ_P(v)));
-			zval_ptr_dtor(&args[i]);
-			ZVAL_COPY_VALUE(&args[i], &c);
-		}
-	}
-	ZVAL_UNDEF(&ret);
-	zend_call_known_function(fn, NULL, NULL, &ret, n, args, named);
-	if (!EG(exception)) {
-		if (Z_TYPE(ret) == IS_OBJECT && ps_is_expr(Z_OBJ(ret))) adopt(this_, Z_OBJ(ret));
-		else zend_type_error("%s() gives %s, not one Expression: no class of one node is built of it", ZSTR_VAL(fn->common.function_name), zend_zval_value_name(&ret));
-	}
-	zval_ptr_dtor(&ret);
-}
-
-/* new Operation('matmul', ['a' => $a, 'b' => $b], ['precision' => Precision::High]): the operation built by the function of that name in
- * Skein\ with the operands and settings as its arguments (by position or by parameter name); for operations without a class of their own */
-PHP_METHOD(Skein_Operation, __construct)
-{
-	zend_string *op;
-	HashTable *operands = NULL, *settings = NULL;
-
-	ZEND_PARSE_PARAMETERS_START(1, 3)
-		Z_PARAM_STR(op)
-		Z_PARAM_OPTIONAL
-		Z_PARAM_ARRAY_HT(operands)
-		Z_PARAM_ARRAY_HT(settings)
-	ZEND_PARSE_PARAMETERS_END();
-	if (ps_expr_from(Z_OBJ_P(ZEND_THIS))->e) { zend_throw_error(NULL, "This Operation is already built"); RETURN_THROWS(); }
-	zend_string *fname = zend_string_concat2("skein\\", sizeof "skein\\" - 1, ZSTR_VAL(op), ZSTR_LEN(op));
-	zend_string *lc = zend_string_tolower(fname);
-	zend_function *fn = zend_hash_find_ptr(EG(function_table), lc);
-	zend_string_release(lc);
-	zend_string_release(fname);
-	if (!fn || !ZSTR_LEN(op) || memchr(ZSTR_VAL(op), '\\', ZSTR_LEN(op)) || fn->type != ZEND_INTERNAL_FUNCTION) { zend_argument_value_error(1, "is not an operation of Skein: no function Skein\\%s()", ZSTR_VAL(op)); RETURN_THROWS(); }
-	uint32_t n = 0, holes = 0;
-	zval *pos = NULL, *v;
+	ps_expr *x = ps_expr_from(Z_OBJ_P(this_));
+	HashTable *layout = NULL;
+	zend_object *first = NULL;
+	sk_expr **res;
+	uint32_t n = 0;
 	zend_string *k;
-	HashTable *named = NULL;
-	HashTable *parts[2] = { operands, settings };
-	for (int t = 0; t < 2; t++) if (parts[t]) n += zend_hash_num_elements(parts[t]);
-	if (n) pos = safe_emalloc(n, sizeof(zval), 0);
-	n = 0;
-	for (int t = 0; t < 2; t++) {
-		if (!parts[t]) continue;
-		ZEND_HASH_FOREACH_STR_KEY_VAL(parts[t], k, v) {
-			ZVAL_DEREF(v);
-			zval c;
-			if (Z_TYPE_P(v) == IS_OBJECT && (Z_OBJCE_P(v)->ce_flags & ZEND_ACC_ENUM) && Z_OBJCE_P(v)->enum_backing_type != IS_UNDEF) ZVAL_COPY(&c, zend_enum_fetch_case_value(Z_OBJ_P(v)));
-			else if (t == 0 && (Z_TYPE_P(v) == IS_NULL || Z_TYPE_P(v) == IS_STRING)) {   /* (an operand as null or a name: a hole) */
-				sk_expr *h = hole_node(Z_TYPE_P(v) == IS_STRING ? Z_STRVAL_P(v) : k ? ZSTR_VAL(k) : NULL, SK_DTYPE_UNKNOWN, -1, NULL);
-				if (!h) goto out;
-				ZVAL_OBJ(&c, ps_expr_object(h));
-				sk_expr_release(h);
-			} else ZVAL_COPY(&c, v);
-			if (k) { if (!named) named = zend_new_array(4); zend_hash_update(named, k, &c); }
-			else if (named) { zval_ptr_dtor(&c); zend_argument_value_error(t + 2, "has a positional value after a named one"); goto out; }
-			else ZVAL_COPY_VALUE(&pos[n++], &c);
-		} ZEND_HASH_FOREACH_END();
+	zend_ulong i;
+	zval *v;
+
+	if (Z_TYPE_P(ret) == IS_OBJECT && ps_is_expr(Z_OBJ_P(ret))) { adopt(this_, Z_OBJ_P(ret)); return; }
+	if (Z_TYPE_P(ret) != IS_ARRAY || !(c->results || c->groups)) { zend_type_error("%s: its builder gave %s, not an Expression", c->cls, zend_zval_value_name(ret)); return; }
+	res = safe_emalloc(zend_hash_num_elements(Z_ARRVAL_P(ret)) + 1, sizeof *res, 0);
+	if (c->groups) {   /* control flow: ['carries' => [key => Expression], ...] */
+		uint32_t cap = zend_hash_num_elements(Z_ARRVAL_P(ret)) + 1;
+		layout = zend_new_array(2);
+		for (int g = 0; c->groups[g]; g++) {
+			zval *grp = zend_hash_str_find(Z_ARRVAL_P(ret), c->groups[g], strlen(c->groups[g])), keys;
+			array_init(&keys);
+			if (grp && Z_TYPE_P(grp) == IS_ARRAY) ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(grp), i, k, v) {
+				if (Z_TYPE_P(v) != IS_OBJECT || !ps_is_expr(Z_OBJ_P(v))) continue;
+				if (n == cap) res = safe_erealloc(res, cap *= 2, sizeof *res, 0);
+				if (!first) first = Z_OBJ_P(v);
+				res[n] = ps_expr_from(Z_OBJ_P(v))->e;
+				sk_expr_retain(res[n]);
+				if (k) add_assoc_long_ex(&keys, ZSTR_VAL(k), ZSTR_LEN(k), n); else add_index_long(&keys, i, n);
+				n++;
+			} ZEND_HASH_FOREACH_END();
+			zend_hash_str_update(layout, c->groups[g], strlen(c->groups[g]), &keys);
+		}
+	} else ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(ret), v) {   /* several results, in the table's order */
+		if (Z_TYPE_P(v) != IS_OBJECT || !ps_is_expr(Z_OBJ_P(v))) continue;
+		if (!first) first = Z_OBJ_P(v);
+		res[n] = ps_expr_from(Z_OBJ_P(v))->e;
+		sk_expr_retain(res[n++]);
+	} ZEND_HASH_FOREACH_END();
+	if (first) adopt(this_, first);
+	else zend_value_error("%s: no results", c->cls);
+	if (EG(exception)) {
+		for (uint32_t j = 0; j < n; j++) sk_expr_release(res[j]);
+		efree(res);
+		if (layout) zend_array_release(layout);
+		return;
 	}
-	call_builder(ZEND_THIS, fn, pos, n, named, holes, NULL);
-out:
-	for (uint32_t i = 0; i < n; i++) zval_ptr_dtor(&pos[i]);
-	if (pos) efree(pos);
-	if (named) zend_array_release(named);
+	x->res = res;
+	x->nres = n;
+	x->layout = layout;
 }
 
 /* the arguments of an operation class's constructor against its declared types (an internal function's are not checked by the engine) */
@@ -1345,6 +1340,7 @@ static bool op_args_typed(const zend_function *f, zval *args, uint32_t n)
 			break;
 		default: break;
 		}
+		if (!ok && (mask & MAY_BE_CALLABLE) && zend_is_callable(v, 0, NULL)) ok = true;
 		if (!ok) {
 			zend_string *ts = zend_type_to_string(t);
 			zend_argument_type_error(i + 1, "must be of type %s, %s given", ZSTR_VAL(ts), zend_zval_value_name(v));
@@ -1355,29 +1351,206 @@ static bool op_args_typed(const zend_function *f, zval *args, uint32_t n)
 	return true;
 }
 
-/* the constructor of an operation class (ops_gen.h): its function's arguments */
+/* the constructor of an operation class (ops_gen.h): its builder (fn.c) runs in the constructor's own call, on its arguments, so that PHP's
+ * argument errors name the class ("Skein\MatMul::__construct(): Argument #2 ($b) ..."); before it, a required operand given as null or a
+ * name becomes a hole (an Input of that name; null: the parameter's), and a setting's enum (Precision, Reduction) its value */
 void ps_op_construct(INTERNAL_FUNCTION_PARAMETERS, size_t cls)
 {
 	const ps_op_class *c = &ps_op_classes[cls];
-	zval *args = NULL, *copy = NULL;
-	uint32_t n = 0;
-	static zend_function *fns[256];
+	uint32_t n = ZEND_NUM_ARGS();
+	zval *args = ZEND_CALL_ARG(execute_data, 1), ret;
 
-	ZEND_PARSE_PARAMETERS_START(0, -1)
-		Z_PARAM_VARIADIC('*', args, n)
-	ZEND_PARSE_PARAMETERS_END();
 	if (ps_expr_from(Z_OBJ_P(ZEND_THIS))->e) { zend_throw_error(NULL, "This %s is already built", ZSTR_VAL(Z_OBJCE_P(ZEND_THIS)->name)); RETURN_THROWS(); }
-	zend_function *fn = cls < 256 ? fns[cls] : NULL;
-	if (!fn) {
-		fn = zend_hash_str_find_ptr(EG(function_table), c->fn, strlen(c->fn));
-		if (!fn) { zend_throw_error(NULL, "%s: no function %s", c->cls, c->fn); RETURN_THROWS(); }
-		if (cls < 256) fns[cls] = fn;
-	}
 	if (!op_args_typed(EX(func), args, n)) RETURN_THROWS();
-	if (n) { copy = safe_emalloc(n, sizeof(zval), 0); for (uint32_t i = 0; i < n; i++) ZVAL_COPY(&copy[i], &args[i]); }
-	call_builder(ZEND_THIS, fn, copy, n, NULL, c->holes, EX(func));
-	for (uint32_t i = 0; i < n; i++) zval_ptr_dtor(&copy[i]);
-	if (copy) efree(copy);
+	for (uint32_t i = 0; i < n; i++) {
+		zval *v = &args[i];
+		ZVAL_DEREF(v);
+		if (i < 32 && (c->holes & (1u << i)) && (Z_TYPE_P(v) == IS_NULL || Z_TYPE_P(v) == IS_STRING)) {
+			const char *nm = Z_TYPE_P(v) == IS_STRING ? Z_STRVAL_P(v) : ((const zend_internal_arg_info *)EX(func)->common.arg_info)[i].name;
+			if (Z_TYPE_P(v) == IS_STRING && !Z_STRLEN_P(v)) { zend_argument_value_error(i + 1, "must be a name, not empty"); RETURN_THROWS(); }
+			sk_expr *h = hole_node(nm, SK_DTYPE_UNKNOWN, -1, NULL);
+			if (!h) RETURN_THROWS();
+			zval_ptr_dtor(&args[i]);
+			ZVAL_OBJ(&args[i], ps_expr_object(h));
+			sk_expr_release(h);
+		} else if (Z_TYPE_P(v) == IS_OBJECT && (Z_OBJCE_P(v)->ce_flags & ZEND_ACC_ENUM) && Z_OBJCE_P(v)->enum_backing_type != IS_UNDEF
+			&& !strncmp(ZSTR_VAL(Z_OBJCE_P(v)->name), "Skein\\", 6)) {   /* (the settings' enums, Precision and Reduction: the builders take their values; a DType stays) */
+			zval cv;
+			ZVAL_COPY(&cv, zend_enum_fetch_case_value(Z_OBJ_P(v)));
+			zval_ptr_dtor(&args[i]);
+			ZVAL_COPY_VALUE(&args[i], &cv);
+		}
+	}
+	ZVAL_UNDEF(&ret);
+	c->build(execute_data, &ret);
+	if (!EG(exception)) take_results(ZEND_THIS, c, &ret);
+	zval_ptr_dtor(&ret);
+}
+
+/* Operation has no public constructor: its classes have theirs */
+PHP_METHOD(Skein_Operation, __construct)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	zend_throw_error(NULL, "Skein\\Operation has no public constructor: each operation's class has one (new Skein\\MatMul($a, $b))");
+}
+
+/* the same operation with the same settings over other operands */
+PHP_METHOD(Skein_Expression, withOperands)
+{
+	HashTable *ops;
+	zval *z;
+	uint32_t n, k = 0;
+	sk_expr **v, *r = NULL;
+	bool ok = true;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_ARRAY_HT(ops) ZEND_PARSE_PARAMETERS_END();
+	SELF_E();
+	n = zend_hash_num_elements(ops);
+	v = ecalloc(n ? n : 1, sizeof *v);
+	ZEND_HASH_FOREACH_VAL(ops, z) {
+		ps_operand o;
+		if (!ps_operand_from_zval(z, 1, &o)) { ok = false; break; }
+		if (o.e) v[k++] = o.e;
+		else {
+			sk_value sv = ps_operand_value(&o);
+			if (sk_expr_scalar(ps_ctx(), &sv, &v[k]) != SK_OK) { ps_throw(); ok = false; break; }
+			k++;
+		}
+	} ZEND_HASH_FOREACH_END();
+	if (ok && sk_expr_with_operands(e, v, k, &r) != SK_OK) { ps_throw(); ok = false; }
+	for (uint32_t i = 0; i < k; i++) sk_expr_release(v[i]);
+	efree(v);
+	if (!ok) RETURN_THROWS();
+	RETVAL_OBJ(ps_expr_object(r));
+	sk_expr_release(r);
+}
+
+PHP_METHOD(Skein_Operation, withOperands) { ZEND_MN(Skein_Expression_withOperands)(INTERNAL_FUNCTION_PARAM_PASSTHRU); }
+
+/* new Quantized($bytes, $format, $shape): the block-quantised leaf (fn.c's builder, in this call) */
+ZEND_FUNCTION(Skein_quantized);
+PHP_METHOD(Skein_Quantized, __construct)
+{
+	zval ret;
+
+	if (ps_expr_from(Z_OBJ_P(ZEND_THIS))->e) { zend_throw_error(NULL, "This Skein\\Quantized is already built"); RETURN_THROWS(); }
+	ZVAL_UNDEF(&ret);
+	zif_Skein_quantized(execute_data, &ret);
+	if (!EG(exception) && Z_TYPE(ret) == IS_OBJECT) adopt(ZEND_THIS, Z_OBJ(ret));
+	zval_ptr_dtor(&ret);
+}
+
+/* ---- results ---- */
+
+/* result k of the operation this object stands for (new reference; NULL after throwing) */
+static sk_expr *result_of(ps_expr *x, uint32_t k)
+{
+	sk_expr *r;
+
+	if (x->res && k < x->nres) { sk_expr_retain(x->res[k]); return x->res[k]; }
+	if (sk_expr_result(x->e, k, &r) != SK_OK) { ps_throw(); return NULL; }
+	return r;
+}
+
+/* the object of result k (a new reference in rv); one made here shares what self knows: the results and the caller's keys */
+static bool result_zval(zend_object *self, uint32_t k, zval *rv)
+{
+	ps_expr *x = ps_expr_from(self), *y;
+	sk_expr *r = result_of(x, k);
+	zend_object *o;
+
+	if (!r) return false;
+	o = ps_expr_object(r);
+	sk_expr_release(r);
+	y = ps_expr_from(o);
+	if (o != self && x->res && !y->res) {
+		y->res = safe_emalloc(x->nres, sizeof *y->res, 0);
+		for (uint32_t i = 0; i < x->nres; i++) { y->res[i] = x->res[i]; sk_expr_retain(y->res[i]); }
+		y->nres = x->nres;
+	}
+	if (o != self && x->layout && !y->layout) y->layout = zend_array_dup(x->layout);
+	ZVAL_OBJ(rv, o);
+	return true;
+}
+
+/* results lo .. hi - 1 as a list, or keyed by the operation table's output names (camelCase) */
+static bool results_array(zend_object *self, uint32_t lo, uint32_t hi, const char *const *names, zval *rv)
+{
+	array_init_size(rv, hi - lo);
+	for (uint32_t k = lo; k < hi; k++) {
+		zval z;
+		if (!result_zval(self, k, &z)) { zval_ptr_dtor(rv); ZVAL_UNDEF(rv); return false; }
+		if (!names) { add_next_index_zval(rv, &z); continue; }
+		char camel[64];
+		size_t j = 0;
+		for (const char *p = names[k]; *p && j + 1 < sizeof camel; p++) {
+			if (*p == '_' && p[1]) { camel[j++] = (char)toupper((unsigned char)*++p); continue; }
+			camel[j++] = *p;
+		}
+		camel[j] = 0;
+		add_assoc_zval(rv, camel, &z);
+	}
+	return true;
+}
+
+/* the result properties: $results (every operation's), the named results of an operation of several (->kCache), control flow's groups
+ * (->carries, ->values; Cond's and CustomVjp's $results): a get hook named "$<property>::get" */
+static ZEND_NAMED_FUNCTION(hook_results)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	SELF_E();
+	zend_object *self = Z_OBJ_P(ZEND_THIS);
+	ps_expr *x = ps_expr_from(self);
+	const char *fname = ZSTR_VAL(EX(func)->common.function_name) + 1;
+	size_t len = strcspn(fname, ":");
+	sk_expr *on = op_node(e);
+	int op = op_index(on);
+	const ps_op_class *c = op >= 0 ? op_row[op] : NULL;
+	size_t n = 1;
+	zval *grp;
+
+	sk_expr_results(e, &n);
+	if (x->layout && (grp = zend_hash_str_find(x->layout, fname, len))) {   /* (control flow made by its class: the caller's keys) */
+		zend_string *k;
+		zend_ulong i;
+		zval *idx;
+		array_init(return_value);
+		ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(grp), i, k, idx) {
+			zval z;
+			if (!result_zval(self, (uint32_t)Z_LVAL_P(idx), &z)) RETURN_THROWS();
+			if (k) zend_hash_update(Z_ARRVAL_P(return_value), k, &z); else zend_hash_index_update(Z_ARRVAL_P(return_value), i, &z);
+		} ZEND_HASH_FOREACH_END();
+		return;
+	}
+	if (c && c->groups) {   /* (a node Skein made: by position; a Scan's carries are its first ncarry results) */
+		for (int g = 0; c->groups[g]; g++) {
+			if (strlen(c->groups[g]) != len || memcmp(c->groups[g], fname, len)) continue;
+			uint32_t lo = 0, hi = (uint32_t)n;
+			if (op == PS_OP_Scan) {
+				const sk_attr *a = attr(on, "ncarry");
+				uint32_t nc = a ? (uint32_t)a->u.i : 0;
+				if (g == 0) hi = nc < hi ? nc : hi; else lo = nc < hi ? nc : hi;
+			}
+			if (!results_array(self, lo, hi, NULL, return_value)) RETURN_THROWS();
+			return;
+		}
+	}
+	if (len == 7 && !memcmp(fname, "results", 7)) {
+		const sk_op_schema *sc = NULL;
+		sk_expr_info info;
+		sk_expr_get_info(on, &info);
+		if (sk_op_describe(ps_ctx(), info.op, &sc) != SK_OK || !sc || sc->noutputs != n) sc = NULL;
+		if (!results_array(self, 0, (uint32_t)n, sc ? sc->output_names : NULL, return_value)) RETURN_THROWS();
+		return;
+	}
+	if (c && c->results) for (uint32_t k = 0; c->results[k]; k++) {
+		if (strlen(c->results[k]) == len && !memcmp(c->results[k], fname, len)) {
+			if (k >= n) { zend_throw_error(NULL, "This %s has no result %s", ZSTR_VAL(self->ce->name), c->results[k]); RETURN_THROWS(); }
+			if (!result_zval(self, k, return_value)) RETURN_THROWS();
+			return;
+		}
+	}
+	zend_throw_error(NULL, "This %s has no result %.*s", ZSTR_VAL(self->ce->name), (int)len, fname);
 }
 
 /* ---- Callback ---- */
@@ -1601,6 +1774,8 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_hook_array, 0, 0, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_hook_name, 0, 0, IS_STRING, 1)
 ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_hook_expr, 0, 0, Skein\\Expression, 0)
+ZEND_END_ARG_INFO()
 
 static zend_type class_type(const char *name, bool nullable)
 {
@@ -1651,6 +1826,10 @@ void ps_expr_minit(void)
 	ps_ce_operation = zend_register_internal_class_ex(&ce, ps_ce_expression);
 	ps_ce_operation->ce_flags |= ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;   /* (sealed: expr_get_constructor refuses a class of userland) */
 	ps_ce_operation->create_object = expr_create;
+	{
+		const buffers_virtual_prop rp = { "results", (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY), hook_results, ai_hook_array };
+		buffers_declare_virtual_props(ps_ce_operation, &rp, 1);
+	}
 	for (size_t i = 0; i < ps_nop_enums; i++) {
 		zend_class_entry *en = zend_register_internal_enum(ps_op_enums[i].name, IS_STRING, NULL);
 		for (int c = 0; ps_op_enums[i].cases[c]; c++) {
@@ -1665,7 +1844,24 @@ void ps_expr_minit(void)
 		c->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
 		c->create_object = expr_create;
 		op_ce[ps_op_classes[i].op] = c;
+		op_row[ps_op_classes[i].op] = &ps_op_classes[i];
+		/* the results of an operation of several, by name (->y, ->kCache, ->vCache), and control flow's groups (->carries, ->values; $results
+		 * is Operation's) */
+		for (int k = 0; ps_op_classes[i].results && ps_op_classes[i].results[k]; k++) {
+			buffers_virtual_prop rp = { ps_op_classes[i].results[k], class_type("Skein\\Expression", false), hook_results, ai_hook_expr };
+			buffers_declare_virtual_props(c, &rp, 1);
+		}
+		for (int k = 0; ps_op_classes[i].groups && ps_op_classes[i].groups[k]; k++) {
+			if (!strcmp(ps_op_classes[i].groups[k], "results")) continue;
+			buffers_virtual_prop rp = { ps_op_classes[i].groups[k], (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY), hook_results, ai_hook_array };
+			buffers_declare_virtual_props(c, &rp, 1);
+		}
 	}
+
+	INIT_CLASS_ENTRY(ce, "Skein\\Quantized", class_Skein_Quantized_methods);
+	ps_ce_quantized = zend_register_internal_class_ex(&ce, ps_ce_expression);
+	ps_ce_quantized->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
+	ps_ce_quantized->create_object = expr_create;
 
 	INIT_CLASS_ENTRY(ce, "Skein\\Input", class_Skein_Input_methods);
 	ps_ce_input = zend_register_internal_class_ex(&ce, ps_ce_expression);

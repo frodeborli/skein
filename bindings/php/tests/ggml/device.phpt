@@ -6,6 +6,7 @@ ggml: Skein\ggml\Device moves tensors (Int64 too, held as Int32 on the device) t
 <?php
 use Buffers\{Buffer, CpuDevice, DType};
 use Skein\{Graph, Input, Project};
+use Skein\{Arange, BitwiseLeftShift, Cast, Equal, Max, Neg, Reshape, Where};
 foreach (Skein\backends()['ggml'] as $name) {
     $d = new Skein\ggml\Device($name);
     $i = Buffer::fromString(pack('q*', 5, -7, 248319))->view(DType::Int64, [3]);
@@ -17,8 +18,8 @@ foreach (Skein\backends()['ggml'] as $name) {
         json_encode(array_values(unpack('g*', $f->to($d)->to(CpuDevice::get())->buffer->toString()))));
     $x = new Input('x', DType::Float32, [1, 10]);
     /* skein-std's argmax(): the first index of the largest */
-    $hit = Skein\equal($x, Skein\max($x, 1, true));
-    $g = new Graph(['o' => Skein\cast(Skein\neg(Skein\max(Skein\neg(Skein\where($hit, Skein\reshape(Skein\arange(0, 10, 1, DType::Int32), [1, 10]), 10)), 1)), DType::Int64)]);
+    $hit = new Equal($x, new Max($x, 1, true));
+    $g = new Graph(['o' => new Cast(new Neg(new Max(new Neg(new Where($hit, new Reshape(new Arange(0, 10, 1, DType::Int32), [1, 10]), 10)), 1)), DType::Int64)]);
     foreach ([[1, 5, 2, 5, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [-1, -3, -1, -9, -2, -1, -5, -6, -7, -8], [0, 0, 0, 0, 0, 0, 0, 0, 0, 7]] as $v) {
         $t = Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, [1, 10]);
         $want = (new Project(backend: 'reference'))->compute($g, ['x' => $t])[0];
@@ -26,7 +27,7 @@ foreach (Skein\backends()['ggml'] as $name) {
         printf("  argmax %s: %d %s\n", json_encode($v), unpack('q', $got->buffer->toString())[1], $got->buffer->toString() === $want->buffer->toString() ? 'as the reference' : 'DIFFERS');
     }
     try {
-        (new Project(backend: 'ggml', options: ['device' => $name]))->compute((new Graph(['o' => Skein\cast(Skein\bitwise_left_shift(Skein\cast($x, DType::Int32), 1), DType::Float32)])), ['x' => Buffer::fromString(str_repeat("\0", 40))->view(DType::Float32, [1, 10])]);
+        (new Project(backend: 'ggml', options: ['device' => $name]))->compute((new Graph(['o' => new Cast(new BitwiseLeftShift(new Cast($x, DType::Int32), 1), DType::Float32)])), ['x' => Buffer::fromString(str_repeat("\0", 40))->view(DType::Float32, [1, 10])]);
         echo "  no error\n";
     } catch (Throwable $e) { echo '  ', get_class($e), ': ', preg_replace('/^.*step/', 'step', $e->getMessage()), "\n"; }
 }

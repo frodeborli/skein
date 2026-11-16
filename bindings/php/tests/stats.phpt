@@ -7,8 +7,9 @@ Project::stats(): the plans a graph compiled (one per set of outputs computed), 
 require __DIR__ . '/helpers.inc';
 use Buffers\DType;
 use Skein\{Graph, Input};
+use Skein\Exp;
 $a = new Input('a', DType::Float32, [2]);
-$g = new Graph(['c' => Skein\exp($a), 'd' => $a * 2.0]);
+$g = new Graph(['c' => new Exp($a), 'd' => $a * 2.0]);
 $pr = new Skein\Project(backend: 'reference');
 echo json_encode($pr->stats($g)), "\n";
 $in = ['a' => T(DType::Float32, [2], [1, 2])];
@@ -16,7 +17,7 @@ $pr->compute($g, $in); $pr->compute($g, $in); $pr->compute($g, $in, 'd');
 $show = fn($x) => array_map(fn($p) => printf("%s %s: %d operations, compiled %s, %d cache hits, %d runs, %s per run\n", $p['backend'], json_encode($p['outputs']), $p['operations'], is_float($p['compile_ms']) || is_int($p['compile_ms']) ? 'yes' : 'no', $p['plan_cache_hits'], $p['runs'], $p['ms_per_run'] >= 0 ? 'ms' : '?'), $pr->stats($x)['plans']);
 $show($g);
 /* a graph of the same structure finds the plan: the plan's counts (plans are shared) */
-$h = new Graph(['c' => Skein\exp($a), 'd' => $a * 2.0]);
+$h = new Graph(['c' => new Exp($a), 'd' => $a * 2.0]);
 $pr->compute($h, $in);
 $show($h);
 /* regression (round 23): many outputs with long names made the JSON longer than a fixed buffer, and stats() returned null */

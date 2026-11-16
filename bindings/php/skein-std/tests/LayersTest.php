@@ -3,8 +3,9 @@ use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Input, Parameter, Graph};
 use Skein\nn\{Dropout, Conv2d, BatchNorm2d, ReLU, GELU, MaxPool2d, AvgPool2d, Flatten, Linear, Embedding, LSTM, GRU, LayerNorm, MultiheadAttention, GroupNorm};
 use Skein\train\{AdamW, Rng, SGD, Trainer};
-use function Skein\{permute_dims, cross_entropy, relu};
-use function Skein\nn\{mse_loss, parameters, state_dict, load_state_dict};
+use function Skein\nn\{parameters, state_dict, load_state_dict};
+use Skein\{Add, BroadcastTo, CrossEntropy, LogicalOr, PermuteDims, Reshape, Sub};
+use Skein\nn\functional\MseLoss;
 
 /*
  * Layers (Expressions built with their own Parameters, docs/design/expressions.md): PyTorch's state_dict names (the property paths that hold
@@ -48,13 +49,13 @@ final class SeqNet extends Expression
     public function __construct(?Rng $rng = null)
     {
         $this->emb = new Embedding(10, 8, new Input('tokens', DType::Int64, [2, 5]), rng: $rng);
-        $this->lstm = new LSTM(8, 8, permute_dims($this->emb, [1, 0, 2]), rng: $rng);   // (sequence first)
+        $this->lstm = new LSTM(8, 8, new PermuteDims($this->emb, [1, 0, 2]), rng: $rng);   // (sequence first)
         $this->gru = new GRU(8, 8, $this->lstm, rng: $rng);
-        $this->ln = new LayerNorm(8, permute_dims($this->gru, [1, 0, 2]));
+        $this->ln = new LayerNorm(8, new PermuteDims($this->gru, [1, 0, 2]));
         $this->attn = new MultiheadAttention(8, 2, $this->ln, rng: $rng);
         $y = $this->ln + $this->attn;
-        $this->gn = new GroupNorm(2, 8, permute_dims($y, [0, 2, 1]));
-        $this->head = new Linear(8, 3, permute_dims($this->gn, [0, 2, 1]), rng: $rng);
+        $this->gn = new GroupNorm(2, 8, new PermuteDims($y, [0, 2, 1]));
+        $this->head = new Linear(8, 3, new PermuteDims($this->gn, [0, 2, 1]), rng: $rng);
         parent::__construct($this->head);
     }
 }
@@ -98,8 +99,8 @@ t('masks follow PyTorch (true: not looked at): MultiheadAttention with torch\'s 
     $y = Buffer::fromString(pack('g*', ...$ref['y']))->view(DType::Float32, [2, 5, 8]);
     $attnMask = Buffer::fromString(pack('C*', ...$ref['attn_mask']))->view(DType::Bool, [5, 5]);
     $padding = Buffer::fromString(pack('C*', ...$ref['key_padding_mask']))->view(DType::Bool, [2, 5]);
-    $pad = Skein\broadcast_to(Skein\reshape($padding, [2, 1, 1, 5]), [2, 1, 5, 5]);   // key_padding_mask as a mask of every query
-    $cases = ['attn' => $attnMask, 'padding' => $pad, 'both' => Skein\logical_or(Skein\broadcast_to($attnMask, [2, 1, 5, 5]), $pad)];
+    $pad = new BroadcastTo(new Reshape($padding, [2, 1, 1, 5]), [2, 1, 5, 5]);   // key_padding_mask as a mask of every query
+    $cases = ['attn' => $attnMask, 'padding' => $pad, 'both' => new LogicalOr(new BroadcastTo($attnMask, [2, 1, 5, 5]), $pad)];
     foreach ($cases as $name => $masked) {
         load_state_dict($attn = new MultiheadAttention(8, 2, new Input('y', DType::Float32, [2, 5, 8]), masked: $masked), $trained);
         $got = flat_values(P()->compute($attn, ['y' => $y]));
@@ -123,7 +124,7 @@ t('layers: the Input \'training\' is true in a Trainer\'s step, false unless giv
     check($eval !== $train, 'training: the batch\'s statistics');
     $before = $bn->running_mean->value->toArray();
     $labels = Buffer::fromString(pack('q*', 0, 1))->view(DType::Int64, [2]);
-    $t = new Trainer($net, loss: fn($scores, $b) => cross_entropy($scores, $b['labels']), optimizer: new SGD(lr: 0.1), backend: 'reference', project: P());
+    $t = new Trainer($net, loss: fn($scores, $b) => new CrossEntropy($scores, $b['labels']), optimizer: new SGD(lr: 0.1), backend: 'reference', project: P());
     check(isset($t->buffers['1.running_mean']) && !isset($t->buffers['training']), 'its buffers: ' . json_encode(array_keys($t->buffers)));
     $t->step(['x' => $x, 'labels' => $labels]);
     $t->step(['x' => $x, 'labels' => $labels]);
@@ -134,7 +135,7 @@ t('layers: the Input \'training\' is true in a Trainer\'s step, false unless giv
 t('layers: Trainer::resume() gives the Parameters of a model built again the saved numbers (trained and not), and goes on as if never stopped', function () {
     $x = Skein\nn\init\normal([2, 3, 8, 8], new Rng(seed: 9));
     $batch = ['x' => $x, 'labels' => Buffer::fromString(pack('q*', 0, 1))->view(DType::Int64, [2])];
-    $loss = fn($scores, $b) => cross_entropy($scores, $b['labels']);
+    $loss = fn($scores, $b) => new CrossEntropy($scores, $b['labels']);
     $a = new TorchCnn(new Rng(seed: 1));
     $ta = new Trainer($a, loss: $loss, optimizer: new SGD(lr: 0.1), backend: 'reference', project: P());
     $ta->step($batch); $ta->step($batch);
@@ -166,7 +167,7 @@ t('layers without an Rng draw from the library\'s generator: Skein\\seed(n) befo
     $loss = function () use ($batch) {
         Skein\seed(11);
         $net = new Dropout(0.5, new TorchCnn());
-        return (new Trainer($net, loss: fn($s, $b) => cross_entropy($s, $b['labels']), optimizer: new SGD(lr: 0.1), backend: 'reference', project: P()))->step($batch);
+        return (new Trainer($net, loss: fn($s, $b) => new CrossEntropy($s, $b['labels']), optimizer: new SGD(lr: 0.1), backend: 'reference', project: P()))->step($batch);
     };
     check($loss() === $loss(), 'the same seed: the same dropout masks, the same loss');
 });
@@ -176,35 +177,35 @@ t('the glossary\'s rules (docs/glossary.md): a layer is an Expression with its o
     $data = Skein\nn\init\normal([4, 8], new Rng(seed: 1));
     $h = new Linear(8, 16);
     check($h instanceof Expression && array_keys((new Graph([$h]))->inputs) === ['x'], 'a hole x (its type: the data\'s)');
-    $h = relu($h);                                    // (the first layer is dropped here)
+    $h = new \Skein\Relu($h);                                    // (the first layer is dropped here)
     $y = new Linear(16, 4, $h);
     gc_collect_cycles();
     check(array_keys((new Graph([$y]))->inputs) === ['x'], 'one hole');
     $out = P()->compute($y, ['x' => $data]);
     check($out->shape->toArray() === [4, 4], 'computed');
     /* holes of one name */
-    try { P()->compute(Skein\add(new Linear(8, 4), new Linear(8, 4)), ['x' => $data]); check(false, 'no error'); }
+    try { P()->compute(new Add(new Linear(8, 4), new Linear(8, 4)), ['x' => $data]); check(false, 'no error'); }
     catch (ValueError $e) { check(str_contains($e->getMessage(), "Two different inputs are named 'x': name them apart") && str_contains($e->getMessage(), "input: 'left'"), $e->getMessage()); }
-    $two = Skein\add(new Linear(8, 4, 'left'), new Linear(8, 4, 'right'));
+    $two = new Add(new Linear(8, 4, 'left'), new Linear(8, 4, 'right'));
     check(array_keys((new Graph([$two]))->inputs) === ['left', 'right'], 'named apart');
     $x = new Input('x', DType::Float32, [null, 8]);
-    $res = Skein\add(new Linear(8, 8, $x), $x);   // a residual: the same hole
+    $res = new Add(new Linear(8, 8, $x), $x);   // a residual: the same hole
     check(array_keys((new Graph([$res]))->inputs) === ['x'], 'shared');
     /* the same weights on another input */
     $l = new Linear(8, 4, 'a');
     $other = $l->withInputs(['a' => Skein\nn\init\normal([2, 8], new Rng(seed: 2))]);
     check(P()->compute($other)->toArray() === P()->compute($l, ['a' => Skein\nn\init\normal([2, 8], new Rng(seed: 2))])->toArray(), 'withInputs: the same numbers');
     $l->weight->value = Skein\nn\init\constant([4, 8], 0.0);
-    check(max(array_map('abs', array_merge(...P()->compute(Skein\sub($other, $l->bias))->toArray()))) == 0.0, 'the same Parameter objects: their new numbers (W 0: the bias)');
+    check(max(array_map('abs', array_merge(...P()->compute(new Sub($other, $l->bias))->toArray()))) == 0.0, 'the same Parameter objects: their new numbers (W 0: the bias)');
     try { $l->getTensor(); check(false, 'no error'); } catch (ValueError $e) { check(str_contains($e->getMessage(), "open holes ('a')"), $e->getMessage()); }
     /* names: the property paths (round 58), name: overrides them; Parameters no property holds: parameter.<n> */
     check(array_keys(state_dict(new Linear(2, 3, name: 'fc1'))) === ['fc1.weight', 'fc1.bias'], 'name:');
     check(array_keys(state_dict(new Linear(2, 3))) === ['weight', 'bias'], 'the layer itself: its properties');
     check(array_keys(Skein\nn\parameters($two)) === ['parameter.0', 'parameter.1', 'parameter.2', 'parameter.3'], json_encode(array_keys(Skein\nn\parameters($two))));
-    try { Skein\nn\parameters(Skein\add(new Linear(8, 4, 'p', name: 'fc'), new Linear(8, 4, 'q', name: 'fc'))); check(false, 'no error'); }
+    try { Skein\nn\parameters(new Add(new Linear(8, 4, 'p', name: 'fc'), new Linear(8, 4, 'q', name: 'fc'))); check(false, 'no error'); }
     catch (ValueError $e) { check(str_contains($e->getMessage(), "two Parameters are named 'fc.weight'"), $e->getMessage()); }
     /* the glossary's MLP trains */
-    $train = new Trainer($y, loss: fn($out, $batch) => mse_loss($out, $batch['y']), optimizer: new AdamW(lr: 0.01), backend: 'reference', project: P());
+    $train = new Trainer($y, loss: fn($out, $batch) => new MseLoss($out, $batch['y']), optimizer: new AdamW(lr: 0.01), backend: 'reference', project: P());
     $target = Skein\nn\init\normal([4, 4], new Rng(seed: 4));
     $first = $train->step(['x' => $data, 'y' => $target]);
     for ($k = 0; $k < 30; $k++) $last = $train->step(['x' => $data, 'y' => $target]);

@@ -6,10 +6,11 @@ ggml, round 60: a recipe that says where it runs (add(backend:, options: device)
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
+use Skein\Exp;
 $dev = array_values(array_filter(Skein\backends()['ggml'], fn($d) => !str_contains($d, 'cpu') && !str_starts_with($d, 'ggml-rpc')))[0] ?? Skein\backends()['ggml'][0];
 $x = new Input('x', DType::Float32, [2, 3]);
 $in = ['x' => Buffer::fromString(pack('g*', 1, 2, 3, 4, 5, 6))->view(DType::Float32, [2, 3])];
-$g = new Graph([Skein\exp($x) * 2.0]);
+$g = new Graph([new Exp($x) * 2.0]);
 $p = new Project();
 $p->add($g, name: 'pinned', backend: 'ggml', options: ['device' => $dev]);
 $a = $p->compute($g, $in)[0]->to(Buffers\CpuDevice::get())->toArray();

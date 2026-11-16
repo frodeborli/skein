@@ -1,5 +1,5 @@
 --TEST--
-pjrt: scan_loop() as one stablehlo.while (forward, and grad()'s reverse scan): the same values as the loop unrolled, within Float64 rounding
+pjrt: Scan as one stablehlo.while (forward, and grad()'s reverse scan): the same values as the loop unrolled, within Float64 rounding
 --SKIPIF--
 <?php if (!extension_loaded('skein') || empty(Skein\backends()['pjrt'])) die('skip no PJRT plugin (SKEIN_PJRT_PLUGIN)'); ?>
 --FILE--

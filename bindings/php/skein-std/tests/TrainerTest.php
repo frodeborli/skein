@@ -2,13 +2,13 @@
 use Buffers\DType;
 use Skein\Input;
 use Skein\train\{Adam, AdamW, LossScaler, Lion, Optimizer, Parameters, Schedule, SGD, Trainer};
-use function Skein\cross_entropy;
 use function Skein\models\load;
 use function Skein\text\next_token_batch;
+use Skein\{Add, CrossEntropy, Sum, Tanh};
 
 function trainer_loss(): Closure
 {
-    return fn($out, $b) => cross_entropy($out['logits'], $b['targets']);
+    return fn($out, $b) => new CrossEntropy($out['logits'], $b['targets']);
 }
 
 t('Skein\\text\\next_token_batch: tokens are all but the last, targets all but the first; a list of rows gives [B, T-1]', function () {
@@ -26,9 +26,9 @@ t('Trainer with an Expression (a classifier of two moons built from layers, no l
     $make = function () {
         $rng = new Skein\train\Rng(seed: 7);
         $l1 = new Skein\nn\Linear(2, 16, 'points', rng: $rng, name: 'l1');
-        return new Skein\nn\Linear(16, 2, Skein\tanh($l1), rng: $rng, name: 'l2');
+        return new Skein\nn\Linear(16, 2, new Tanh($l1), rng: $rng, name: 'l2');
     };
-    $loss = fn($scores, $b) => cross_entropy($scores, $b['labels']);
+    $loss = fn($scores, $b) => new CrossEntropy($scores, $b['labels']);
     $m = $make();
     $t = new Trainer($m, loss: $loss, optimizer: new AdamW(lr: 0.05), backend: 'reference', project: P());
     check(array_keys($t->parameters) === ['l2.weight', 'l2.bias', 'l1.weight', 'l1.bias'], 'found by walking: ' . json_encode(array_keys($t->parameters)));
@@ -45,14 +45,14 @@ t('Trainer with an Expression (a classifier of two moons built from layers, no l
     array_map('unlink', glob("$tmp/*")); rmdir($tmp);
     close([$r->step($data)], [$t->step($data)], 1e-6, 'the next step after resume()');
     /* layers not named and not held by properties: the outer one's by its properties, the one inside it by position (round 58: no "weight#2") */
-    $u = new Trainer(new Skein\nn\Linear(16, 2, Skein\tanh(new Skein\nn\Linear(2, 16, 'points'))), loss: $loss, backend: 'reference', project: P());
+    $u = new Trainer(new Skein\nn\Linear(16, 2, new Tanh(new Skein\nn\Linear(2, 16, 'points'))), loss: $loss, backend: 'reference', project: P());
     check(array_keys($u->parameters) === ['weight', 'bias', 'parameter.0', 'parameter.1'], json_encode(array_keys($u->parameters)));
     $u->step($data);
     $u->save($tmp);
     check(is_file("$tmp/model.safetensors") || glob("$tmp/*") !== [], 'saved');
     array_map('unlink', glob("$tmp/*")); rmdir($tmp);
     /* two Parameters given one name: an error that says what to do */
-    try { new Trainer(Skein\add(new Skein\nn\Linear(2, 2, 'p', name: 'fc'), new Skein\nn\Linear(2, 2, 'q', name: 'fc')), loss: $loss, backend: 'reference', project: P()); check(false, 'no error'); }
+    try { new Trainer(new Add(new Skein\nn\Linear(2, 2, 'p', name: 'fc'), new Skein\nn\Linear(2, 2, 'q', name: 'fc')), loss: $loss, backend: 'reference', project: P()); check(false, 'no error'); }
     catch (ValueError $e) { check(str_contains($e->getMessage(), "two Parameters are named 'fc.weight'"), $e->getMessage()); }
 });
 
@@ -135,7 +135,7 @@ t('Trainer: activation checkpointing (checkpointLayers): the same losses on and 
     }
     close($l[1], $l[0], 1e-6, 'losses with and without');
     $m = new Skein\Parameter(I([1], [1], DType::Float32), 'w') * 2.0;
-    try { (new Trainer($m, loss: fn($o, $b) => Skein\sum($o), backend: 'reference', checkpointLayers: true, project: P()))->step(['x' => I([1], [1], DType::Float32)]); check(false, 'no error'); }
+    try { (new Trainer($m, loss: fn($o, $b) => new Sum($o), backend: 'reference', checkpointLayers: true, project: P()))->step(['x' => I([1], [1], DType::Float32)]); check(false, 'no error'); }
     catch (LogicException $e) { check(str_contains($e->getMessage(), 'no activation checkpointing'), $e->getMessage()); }
     $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
     if (!$gpu || !in_array('ggml-cpu:0', Skein\backends()['ggml'], true)) { echo "     (automatic: skipped, it needs a GPU and the CPU of the ggml plugin)\n"; return; }

@@ -10,19 +10,19 @@ require __DIR__ . '/../vendor/autoload.php';
 
 use Skein\nn\Linear;
 use Skein\train\{AdamW, Rng, Trainer};
-use function Skein\{cross_entropy, tanh};
 use function Skein\data\two_moons;
+use Skein\{CrossEntropy, Tanh};
 
 $data = two_moons(n: 200, noise: 0.1, seed: 1);          // 'points' [200, 2], 'labels' [200] (0 or 1)
 
 // three linear layers, 2 -> 16 -> 16 -> 2, initialised as PyTorch's nn.Linear is (seeded); a score per class out
 $rng = new Rng(seed: 7);
 $h = new Linear(2, 16, 'points', rng: $rng, name: 'l1');  // its hole: 'points' [any, 2]
-$h = new Linear(16, 16, tanh($h), rng: $rng, name: 'l2');
-$scores = new Linear(16, 2, tanh($h), rng: $rng, name: 'l3');
+$h = new Linear(16, 16, new Tanh($h), rng: $rng, name: 'l2');
+$scores = new Linear(16, 2, new Tanh($h), rng: $rng, name: 'l3');
 
 $train = new Trainer($scores,
-    loss: fn($scores, array $b) => cross_entropy($scores, $b['labels']),   // how wrong the scores are: what training makes smaller
+    loss: fn($scores, array $b) => new CrossEntropy($scores, $b['labels']),   // how wrong the scores are: what training makes smaller
     optimizer: new AdamW(lr: 0.05));
 
 for ($step = 1; $step <= 300; $step++) {

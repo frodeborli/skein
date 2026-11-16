@@ -15,8 +15,9 @@ use Buffers\{Buffer, DType};
 use Skein\{Expression, Input};
 use Skein\nn\{Conv2d, BatchNorm2d, MaxPool2d, AvgPool2d, Flatten, Dropout, Linear};
 use Skein\train\{AdamW, Trainer};
-use function Skein\{cross_entropy, relu, seed};
+use function Skein\seed;
 use function Skein\nn\state_dict;
+use Skein\{CrossEntropy, Relu};
 
 // the data: 64 grey 8x8 images, half with a bright row, half with a bright column, plus noise; label 0 or 1
 $pixels = $labels = [];
@@ -43,9 +44,9 @@ final class Net extends Expression
     {
         $this->conv1 = new Conv2d(1, 8, 3, $images, padding: 1);       // [N, 8, 8, 8]
         $this->bn1 = new BatchNorm2d(8, $this->conv1);
-        $h = new MaxPool2d(2, relu($this->bn1));                        // [N, 8, 4, 4]
+        $h = new MaxPool2d(2, new Relu($this->bn1));                    // [N, 8, 4, 4]
         $this->conv2 = new Conv2d(8, 16, 3, $h, padding: 1);            // [N, 16, 4, 4]
-        $h = new Flatten(new AvgPool2d(4, relu($this->conv2)));         // [N, 16]
+        $h = new Flatten(new AvgPool2d(4, new Relu($this->conv2)));     // [N, 16]
         $this->fc = new Linear(16, 2, new Dropout(0.2, $h));            // [N, 2]
         parent::__construct($this->fc);
     }
@@ -53,7 +54,7 @@ final class Net extends Expression
 
 seed(1);   // the starting weights and the dropout masks: the same on every run (torch.manual_seed)
 $net = new Net(new Input('images', DType::Float32, [64, 1, 8, 8]));
-$train = new Trainer($net, loss: fn($scores, $b) => cross_entropy($scores, $b['labels']), optimizer: new AdamW(lr: 0.01));
+$train = new Trainer($net, loss: fn($scores, $b) => new CrossEntropy($scores, $b['labels']), optimizer: new AdamW(lr: 0.01));
 for ($step = 1; $step <= 60; $step++) {
     $loss = $train->step($batch);   // 'images' fills the network's hole, 'labels' is the loss's
     if ($step % 20 === 0) printf("step %2d: loss %.4f\n", $step, $loss);

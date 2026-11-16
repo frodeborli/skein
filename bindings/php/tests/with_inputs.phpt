@@ -8,17 +8,17 @@ require __DIR__ . '/helpers.inc';
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Input, Graph, Op};
 function nm($i) { return $i instanceof Tensor ? 'tensor' : ($i->name ?? $i->op->name); }
-use function Skein\{add, mul, sub, sum, reshape, cast, matmul, slice, where};
 
+use Skein\{Add, Cast, Mul, Sub};
 $x = new Input('x', DType::Float32, [2]);
 $w = new Input('w', DType::Float32, [2]);
 $tx = T(DType::Float32, [2], [1, 2]);
 $tw = T(DType::Float32, [2], [10, 20]);
-$e = add(mul($x, $w), 1);
+$e = new Add(new Mul($x, $w), 1);
 // substitute by a tensor, an expression, a scalar
 $e1 = $e->withInputs(['w' => $tw]);
 echo C($e1, ['x' => $tx]), ' ', json_encode(array_map('nm', $e1->operands[0]->operands)), ' ', $e1->operands[0]->operands[1] === $tw ? 'tensor operand' : '?', "\n";
-$e2 = $e->withInputs(['x' => sub($w, 1)]);
+$e2 = $e->withInputs(['x' => new Sub($w, 1)]);
 echo C($e2, ['w' => $tw]), "\n";
 $e3 = $e->withInputs(['x' => 3]);
 echo C($e3, ['w' => $tw]), ' ', $e3->dtype->name, "\n";
@@ -26,10 +26,10 @@ $e4 = $e->withInputs(['x' => 2.5, 'w' => $tx]);
 echo C($e4), ' ', $e4->dtype->name, "\n";
 // the original is unchanged; sharing is kept where nothing changed
 echo C($e, ['x' => $tx, 'w' => $tw]), ' ', $e->operands[0]->operands[0] === $x ? 'original intact' : 'changed', "\n";
-$unchanged = add($x, 1);
+$unchanged = new Add($x, 1);
 echo $unchanged->withInputs(['x' => $x]) === $unchanged ? 'same object when nothing changed' : 'rebuilt', "\n";
-$sh = mul($x, $x);
-$r = add($sh, $sh)->withInputs(['x' => $tw]);
+$sh = new Mul($x, $x);
+$r = (new Add($sh, $sh))->withInputs(['x' => $tw]);
 echo $r->operands[0] === $r->operands[1] ? 'shared node stays shared' : 'duplicated', ' ', C($r), "\n";
 // the substitute is checked by the same rules: errors surface on the line
 echo E(fn() => $e->withInputs(['w' => T(DType::Float32, [3])])), "\n", E(fn() => $e->withInputs(['nope' => 1])), "\n", E(fn() => 'renamed: ' . implode(',', array_keys((new Skein\Graph(['y' => $e->withInputs(['x' => 'a'])]))->inputs))), "\n", E(fn() => $e->withInputs(['x' => T(DType::Float16, [2]), 'w' => T(DType::BFloat16, [2])])), "\n";
@@ -40,10 +40,10 @@ $z = new Input('z', DType::Float32, [2]);
 echo C($e->withInputs(['x' => $z, 'w' => $z]), ['z' => $tx]), "\n";
 // unknown dtypes become known by the substitute
 $u = new Input('u');
-$eu = add($u, 1);
+$eu = new Add($u, 1);
 echo var_export($eu->dtype, true), ' ', $eu->withInputs(['u' => $tx])->dtype->name, ' ', $eu->withInputs(['u' => T(DType::Int8, [1])])->dtype->name, ' ', $eu->withInputs(['u' => 1.5])->dtype->name, "\n";
 // Graph::withInputs
-$g = new Graph(['y' => add(mul($x, $w), 1), 'z' => sub($w, $x)]);
+$g = new Graph(['y' => new Add(new Mul($x, $w), 1), 'z' => new Sub($w, $x)]);
 $g2 = $g->withInputs(['w' => $tw]);
 echo implode(',', array_keys($g->inputs)), ' ', implode(',', array_keys($g2->inputs)), ' ', json_encode(array_map('S', $g2->compute(['x' => $tx]))), ' ', json_encode(array_map('S', $g->compute(['x' => $tx, 'w' => $tw]))), "\n";
 $g3 = $g->withInputs(['x' => $tx, 'w' => $tw]);

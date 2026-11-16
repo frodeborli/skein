@@ -2,7 +2,10 @@
 /* The cases of the differential op tests: diffops_build() makes an operation's results from Inputs (oracle.py computes the same in torch, by the
  * same key), diffops_cases() lists the cases (dtypes, shapes from rank 0 to 6, size-0 and size-1 axes, broadcasting, strided inputs). */
 use Buffers\DType;
-use function Skein\{reshape, permute_dims, broadcast_to, slice, pad, flip, update_slice, concat, cast, take, scatter_add, topk, where, matmul};
+use Skein\{Arange, Argmax, Argmin, Argsort, Attention, BroadcastTo, Cast, Clamp, Concat, Contiguous, CrossEntropy, Div, Einsum, Flip, Full, Gelu, L2Normalize, LayerNorm, LogSoftmax, MatMul, Minimum, Norm, OneHot, Pad, PermuteDims, RepeatInterleave, Reshape, RmsNorm, Rope, ScatterAdd, SetRows, Slice, Softmax, Sort, Sum, Take, TakeAlongAxis, UpdateSlice, Where};
+use Skein\nn\functional\{BinaryCrossEntropyWithLogits, Conv1d, Conv2d, Embedding, HuberLoss, KlDiv, NllLoss};
+use Skein\linalg\{Cholesky, Eigh, Eye, Lu, MatrixTranspose, Pinv, Qr, Slogdet, Svd, TriangularSolve};
+use Skein\fft\{Irfft, Irfftn, Rfft, Rfftn};
 
 const DIFFOPS_UNARY = ['neg', 'exp', 'log', 'sqrt', 'sin', 'cos', 'tanh', 'erf', 'sigmoid', 'reciprocal'];
 const DIFFOPS_BINARY = ['add', 'sub', 'mul', 'div', 'pow', 'maximum', 'less', 'equal', 'floor_divide', 'remainder'];
@@ -11,100 +14,115 @@ const DIFFOPS_STD = ['abs', 'rsqrt', 'log1p', 'minimum', 'min', 'mean', 'argmax'
 
 function diffops_build(string $op, array $I, array $a): array
 {
-    if (in_array($op, DIFFOPS_UNARY, true) || in_array($op, ['silu', 'softplus'], true)) return [("Skein\\$op")($I['x'])];
-    if (in_array($op, DIFFOPS_BINARY, true) || in_array($op, DIFFOPS_BITWISE, true)) return [("Skein\\$op")($I['a'], $I['b'])];
+    if (in_array($op, DIFFOPS_UNARY, true) || in_array($op, ['silu', 'softplus'], true)) return [diffops_new('', $op, $I['x'])];
+    if (in_array($op, DIFFOPS_BINARY, true) || in_array($op, DIFFOPS_BITWISE, true)) return [diffops_new('', $op, $I['a'], $I['b'])];
     return match ($op) {
-        'abs', 'rsqrt', 'log1p' => [("Skein\\$op")($I['x'])],
-        'minimum' => [Skein\minimum($I['a'], $I['b'])],
-        'gelu' => [Skein\gelu($I['x'], $a['approximate'])],
-        'where' => [where($I['c'], $I['a'], $I['b'])],
-        'cast' => [cast($I['x'], constant(DType::class . '::' . $a['to']))],
-        'sum', 'max', 'prod' => [("Skein\\$op")($I['x'], $a['axis'], $a['keepdims'])],
-        'min', 'mean' => [("Skein\\$op")($I['x'], $a['axis'], $a['keepdims'])],
-        'argmax' => [Skein\argmax($I['x'], $a['axis'])],
-        'matmul' => [matmul($I['a'], $I['b'])],
-        'reshape' => [reshape($I['x'], $a['shape'])],
-        'permute_dims' => [permute_dims($I['x'], $a['axes'])],
-        'broadcast_to' => [broadcast_to($I['x'], $a['shape'])],
-        'slice' => [slice($I['x'], $a['ranges'])],
-        'pad' => [pad($I['x'], $a['widths'], $a['value'])],
-        'flip' => [flip($I['x'], $a['axes'])],
-        'update_slice' => [update_slice($I['x'], $I['u'], $a['start'])],
-        'concat' => [concat(array_values(array_filter($I, fn($k) => $k[0] === 'x', ARRAY_FILTER_USE_KEY)), $a['axis'])],
-        'contiguous' => [Skein\contiguous($I['x'])],
-        'take' => [take($I['x'], $I['i'], $a['axis'])],
-        'scatter_add' => [scatter_add($I['x'], $I['i'], $I['u'], $a['axis'])],
-        'topk' => topk($I['x'], $a['k'], $a['axis'], $a['largest']),
-        'set_rows' => [Skein\set_rows($I['x'], $I['i'], $I['u'])],
-        'full' => [Skein\full($a['shape'], $a['value'], constant(DType::class . '::' . $a['dtype']))],
-        'arange' => [Skein\arange($a['start'], $a['stop'], $a['step'], constant(DType::class . '::' . $a['dtype']))],
-        'softmax' => [Skein\softmax($I['x'], $a['axis'])],
-        'log_softmax' => [Skein\log_softmax($I['x'], $a['axis'])],
-        'l2_normalize' => [Skein\l2_normalize($I['x'], $a['axis'])],
-        'rms_norm' => [Skein\rms_norm($I['x'], $I['w'] ?? null, 1e-6)],
-        'layer_norm' => [Skein\layer_norm($I['x'], $I['w'] ?? null, $I['b'] ?? null, 1e-5)],
-        'cross_entropy' => [Skein\cross_entropy($I['x'], $I['t'], $a['reduction'], $a['ignore'])],
-        'attention' => [Skein\attention($I['q'], $I['k'], $I['v'], null, null, $a['causal'])],
-        'rope' => [Skein\rope($I['x'], $I['p'], $a['theta'], $a['rd'], $a['il'])],
-        'conv1d' => [Skein\nn\conv1d($I['x'], $I['w'], $I['b'] ?? null, $a['stride'], $a['padding'], $a['dilation'])],
-        'conv2d' => [Skein\nn\conv2d($I['x'], $I['w'], $I['b'] ?? null, $a['stride'], $a['padding'], $a['dilation'])],
-        'embedding' => [Skein\nn\embedding($I['i'], $I['x'])],
-        'repeat_interleave' => [Skein\repeat_interleave($I['x'], $a['times'], $a['axis'])],
-        'greater', 'less_equal', 'greater_equal', 'not_equal', 'logical_and', 'logical_or' => [("Skein\\$op")($I['a'], $I['b'])],
-        'logical_not', 'floor', 'ceil', 'trunc', 'round', 'sign' => [("Skein\\$op")($I['x'])],
-        'isnan', 'isinf', 'isfinite' => [("Skein\\$op")(Skein\div($I['a'], $I['b']))],   /* (0/0, 1/0: NaN and infinities) */
-        'clamp' => [Skein\clamp($I['x'], $a['min'], $a['max'])],
-        'any', 'all', 'logsumexp' => [("Skein\\$op")($I['x'], $a['axis'], $a['keepdims'])],
-        'argmin' => [Skein\argmin($I['x'], $a['axis'])],
-        'variance', 'std' => [("Skein\\$op")($I['x'], $a['axis'], $a['keepdims'], $a['correction'])],
-        'norm' => [Skein\norm($I['x'], match ($a['ord']) { 'inf' => INF, '-inf' => -INF, default => $a['ord'] }, $a['axis'], $a['keepdims'])],
-        'cumsum', 'cumprod', 'cummax', 'cummin' => [("Skein\\$op")($I['x'], $a['axis'])],
-        'sort' => Skein\sort($I['x'], $a['axis'], $a['descending']),
-        'argsort' => [Skein\argsort($I['x'], $a['axis'], $a['descending'])],
-        'take_along_axis' => [Skein\take_along_axis($I['x'], $I['i'], $a['axis'])],
-        'triu', 'tril' => [("Skein\\$op")($I['x'], $a['diagonal'])],
-        'one_hot' => [Skein\one_hot($I['i'], $a['n'], constant(DType::class . '::' . $a['dtype']))],
-        'einsum' => [Skein\einsum($a['spec'], ...array_values(array_filter($I, fn($k) => $k[0] === 'x', ARRAY_FILTER_USE_KEY)))],
-        'max_pool2d', 'avg_pool2d' => [("Skein\\nn\\$op")($I['x'], $a['kernel'], $a['stride'], $a['padding'])],
+        'abs', 'rsqrt', 'log1p' => [diffops_new('', $op, $I['x'])],
+        'minimum' => [new Minimum($I['a'], $I['b'])],
+        'gelu' => [new Gelu($I['x'], $a['approximate'])],
+        'where' => [new Where($I['c'], $I['a'], $I['b'])],
+        'cast' => [new Cast($I['x'], constant(DType::class . '::' . $a['to']))],
+        'sum', 'max', 'prod' => [diffops_new('', $op, $I['x'], $a['axis'], $a['keepdims'])],
+        'min', 'mean' => [diffops_new('', $op, $I['x'], $a['axis'], $a['keepdims'])],
+        'argmax' => [new Argmax($I['x'], $a['axis'])],
+        'matmul' => [new MatMul($I['a'], $I['b'])],
+        'reshape' => [new Reshape($I['x'], $a['shape'])],
+        'permute_dims' => [new PermuteDims($I['x'], $a['axes'])],
+        'broadcast_to' => [new BroadcastTo($I['x'], $a['shape'])],
+        'slice' => [new Slice($I['x'], $a['ranges'])],
+        'pad' => [new Pad($I['x'], $a['widths'], $a['value'])],
+        'flip' => [new Flip($I['x'], $a['axes'])],
+        'update_slice' => [new UpdateSlice($I['x'], $I['u'], $a['start'])],
+        'concat' => [new Concat(array_values(array_filter($I, fn($k) => $k[0] === 'x', ARRAY_FILTER_USE_KEY)), $a['axis'])],
+        'contiguous' => [new Contiguous($I['x'])],
+        'take' => [new Take($I['x'], $I['i'], $a['axis'])],
+        'scatter_add' => [new ScatterAdd($I['x'], $I['i'], $I['u'], $a['axis'])],
+        'topk' => [new Skein\TopkValues($I['x'], $a['k'], $a['axis'], $a['largest']), new Skein\TopkIndices($I['x'], $a['k'], $a['axis'], $a['largest'])],
+        'set_rows' => [new SetRows($I['x'], $I['i'], $I['u'])],
+        'full' => [new Full($a['shape'], $a['value'], constant(DType::class . '::' . $a['dtype']))],
+        'arange' => [new Arange($a['start'], $a['stop'], $a['step'], constant(DType::class . '::' . $a['dtype']))],
+        'softmax' => [new Softmax($I['x'], $a['axis'])],
+        'log_softmax' => [new LogSoftmax($I['x'], $a['axis'])],
+        'l2_normalize' => [new L2Normalize($I['x'], $a['axis'])],
+        'rms_norm' => [new RmsNorm($I['x'], $I['w'] ?? null, 1e-6)],
+        'layer_norm' => [new LayerNorm($I['x'], $I['w'] ?? null, $I['b'] ?? null, 1e-5)],
+        'cross_entropy' => [new CrossEntropy($I['x'], $I['t'], Skein\Reduction::from($a['reduction']), $a['ignore'])],
+        'attention' => [new Attention($I['q'], $I['k'], $I['v'], null, null, $a['causal'])],
+        'rope' => [new Rope($I['x'], $I['p'], $a['theta'], $a['rd'], $a['il'])],
+        'conv1d' => [new Conv1d($I['x'], $I['w'], $I['b'] ?? null, $a['stride'], $a['padding'], $a['dilation'])],
+        'conv2d' => [new Conv2d($I['x'], $I['w'], $I['b'] ?? null, $a['stride'], $a['padding'], $a['dilation'])],
+        'embedding' => [new Embedding($I['i'], $I['x'])],
+        'repeat_interleave' => [new RepeatInterleave($I['x'], $a['times'], $a['axis'])],
+        'greater', 'less_equal', 'greater_equal', 'not_equal', 'logical_and', 'logical_or' => [diffops_new('', $op, $I['a'], $I['b'])],
+        'logical_not', 'floor', 'ceil', 'trunc', 'round', 'sign' => [diffops_new('', $op, $I['x'])],
+        'isnan', 'isinf', 'isfinite' => [diffops_new('', $op, new Div($I['a'], $I['b']))],   /* (0/0, 1/0: NaN and infinities) */
+        'clamp' => [new Clamp($I['x'], $a['min'], $a['max'])],
+        'any', 'all', 'logsumexp' => [diffops_new('', $op, $I['x'], $a['axis'], $a['keepdims'])],
+        'argmin' => [new Argmin($I['x'], $a['axis'])],
+        'variance', 'std' => [diffops_new('', $op, $I['x'], $a['axis'], $a['keepdims'], $a['correction'])],
+        'norm' => [new Norm($I['x'], match ($a['ord']) { 'inf' => INF, '-inf' => -INF, default => $a['ord'] }, $a['axis'], $a['keepdims'])],
+        'cumsum', 'cumprod', 'cummax', 'cummin' => [diffops_new('', $op, $I['x'], $a['axis'])],
+        'sort' => diffops_results(new Sort($I['x'], $a['axis'], $a['descending']), 'values', 'indices'),
+        'argsort' => [new Argsort($I['x'], $a['axis'], $a['descending'])],
+        'take_along_axis' => [new TakeAlongAxis($I['x'], $I['i'], $a['axis'])],
+        'triu', 'tril' => [diffops_new('', $op, $I['x'], $a['diagonal'])],
+        'one_hot' => [new OneHot($I['i'], $a['n'], constant(DType::class . '::' . $a['dtype']))],
+        'einsum' => [new Einsum($a['spec'], ...array_values(array_filter($I, fn($k) => $k[0] === 'x', ARRAY_FILTER_USE_KEY)))],
+        'max_pool2d', 'avg_pool2d' => [diffops_new("nn\\functional\\", $op, $I['x'], $a['kernel'], $a['stride'], $a['padding'])],
         /* losses (round 40) */
-        'mse_loss', 'l1_loss' => [("Skein\\nn\\$op")($I['x'], $I['y'], $a['reduction'])],
-        'huber_loss' => [Skein\nn\huber_loss($I['x'], $I['y'], $a['reduction'], $a['delta'])],
-        'binary_cross_entropy_with_logits' => [Skein\nn\binary_cross_entropy_with_logits($I['x'], $I['y'], $a['reduction'])],
-        'nll_loss' => [Skein\nn\nll_loss(Skein\log_softmax($I['x'], 1), $I['i'], $a['reduction'])],
-        'kl_div' => [Skein\nn\kl_div(Skein\log_softmax($I['x'], 1), $I['y'] / Skein\sum($I['y'], 1, true), $a['reduction'])],
+        'mse_loss', 'l1_loss' => [diffops_new("nn\\functional\\", $op, $I['x'], $I['y'], $a['reduction'])],
+        'huber_loss' => [new HuberLoss($I['x'], $I['y'], $a['reduction'], $a['delta'])],
+        'binary_cross_entropy_with_logits' => [new BinaryCrossEntropyWithLogits($I['x'], $I['y'], $a['reduction'])],
+        'nll_loss' => [new NllLoss(new LogSoftmax($I['x'], 1), $I['i'], $a['reduction'])],
+        'kl_div' => [new KlDiv(new LogSoftmax($I['x'], 1), $I['y'] / new Sum($I['y'], 1, true), $a['reduction'])],
         /* linear algebra (cholesky of x x^T + n I, a triangle with n added to its diagonal: well conditioned) */
-        'cholesky' => [Skein\linalg\cholesky(diffops_spd($I['x']), $a['upper'])],
-        'triangular_solve' => [Skein\linalg\triangular_solve(diffops_diag_up($I['a']), $I['b'], $a['lower'], $a['left'], $a['transpose'], $a['unit'])],
-        'lu' => Skein\linalg\lu($I['a']),
-        'det', 'inv', 'eigvalsh', 'svdvals' => [("Skein\\linalg\\$op")($I['a'])],
-        'slogdet', 'eigh' => ("Skein\\linalg\\$op")($I['a']),
-        'solve', 'lstsq' => [("Skein\\linalg\\$op")($I['a'], $I['b'])],
-        'qr' => (array)Skein\linalg\qr($I['a'], $a['mode']),
-        'svd' => Skein\linalg\svd($I['a'], false),
-        'pinv' => [Skein\linalg\pinv($I['a'])],
+        'cholesky' => [new Cholesky(diffops_spd($I['x']), $a['upper'])],
+        'triangular_solve' => [new TriangularSolve(diffops_diag_up($I['a']), $I['b'], $a['lower'], $a['left'], $a['transpose'], $a['unit'])],
+        'lu' => diffops_results(new Lu($I['a']), 'p', 'l', 'u'),
+        'det', 'inv', 'eigvalsh', 'svdvals' => [diffops_new("linalg\\", $op, $I['a'])],
+        'slogdet' => diffops_results(new Slogdet($I['a']), 'sign', 'logabsdet'),
+        'eigh' => diffops_results(new Eigh($I['a']), 'eigenvalues', 'eigenvectors'),
+        'solve', 'lstsq' => [diffops_new("linalg\\", $op, $I['a'], $I['b'])],
+        'qr' => $a['mode'] === 'r' ? [new Qr($I['a'], 'r')] : diffops_results(new Qr($I['a'], $a['mode']), 'q', 'r'),
+        'svd' => diffops_results(new Svd($I['a'], false), 'u', 's', 'vh'),
+        'pinv' => [new Pinv($I['a'])],
         /* Fourier transforms: complex values as [re, im] (inputs x and y) */
-        'fft', 'ifft' => ("Skein\\fft\\$op")($I['x'], $I['y'] ?? null, $a['n'], $a['axis'], $a['norm']),
-        'rfft' => Skein\fft\rfft($I['x'], $a['n'], $a['axis'], $a['norm']),
-        'irfft' => [Skein\fft\irfft($I['x'], $I['y'], $a['n'], $a['axis'], $a['norm'])],
-        'fftn', 'ifftn' => ("Skein\\fft\\$op")($I['x'], $I['y'] ?? null, $a['s'], $a['axes'], $a['norm']),
-        'rfftn' => Skein\fft\rfftn($I['x'], $a['s'], $a['axes'], $a['norm']),
-        'irfftn' => [Skein\fft\irfftn($I['x'], $I['y'], $a['s'], $a['axes'], $a['norm'])],
+        'fft', 'ifft' => diffops_results(diffops_new("fft\\", $op, $I['x'], $I['y'] ?? null, $a['n'], $a['axis'], $a['norm']), 'real', 'imag'),
+        'rfft' => diffops_results(new Rfft($I['x'], $a['n'], $a['axis'], $a['norm']), 'real', 'imag'),
+        'irfft' => [new Irfft($I['x'], $I['y'], $a['n'], $a['axis'], $a['norm'])],
+        'fftn', 'ifftn' => diffops_results(diffops_new("fft\\", $op, $I['x'], $I['y'] ?? null, $a['s'], $a['axes'], $a['norm']), 'real', 'imag'),
+        'rfftn' => diffops_results(new Rfftn($I['x'], $a['s'], $a['axes'], $a['norm']), 'real', 'imag'),
+        'irfftn' => [new Irfftn($I['x'], $I['y'], $a['s'], $a['axes'], $a['norm'])],
         default => throw new LogicException("no case builder for $op"),
     };
+}
+
+/** an operation of a case by its function's name ($op in snake case under the namespace $ns of Skein: floor_divide is Skein\FloorDivide) */
+function diffops_new(string $ns, string $op, mixed ...$args): Skein\Expression
+{
+    $name = ['isnan' => 'IsNan', 'isinf' => 'IsInf', 'isfinite' => 'IsFinite', 'logsumexp' => 'LogSumExp'][$op] ?? str_replace('_', '', ucwords($op, '_'));
+    $class = "Skein\\$ns$name";
+    return new $class(...$args);
+}
+
+/** the results of an operation of several, by name, in the order the oracle has them */
+function diffops_results(Skein\Expression $e, string ...$names): array
+{
+    return array_map(fn($n) => $e->$n, $names);
 }
 
 /** x x^T + n I (symmetric positive definite, its condition at most about 1 + |x|^2 / n) */
 function diffops_spd($x): Skein\Expression
 {
     $n = $x->shape[$x->ndim - 1];
-    return Skein\matmul($x, Skein\linalg\mT($x), 'highest') + Skein\linalg\eye($n, $x->dtype) * $n;
+    return new MatMul($x, new MatrixTranspose($x), Skein\Precision::Highest) + new Eye($n, $x->dtype) * $n;
 }
 
 /** a with n added to its diagonal */
 function diffops_diag_up($a): Skein\Expression
 {
     $n = $a->shape[$a->ndim - 1];
-    return $a + Skein\linalg\eye($n, $a->dtype) * $n;
+    return $a + new Eye($n, $a->dtype) * $n;
 }
 
 function diffops_cases(): array

@@ -20,8 +20,12 @@ The words this document and the code use, in short ([docs/glossary.md](docs/glos
   objects: two Inputs of one name in one Expression are an error; sharing a hole is passing the same Input.
 - A **Parameter** is a Tensor training may change (a weight), its own class: computing reads its value, training updates it. It is named
   by the property holding it (`conv1.weight`), as PyTorch names a state_dict.
-- An **Operation** is one primitive node, a generated class per operation (`Skein\MatMul`, `Skein\Add`); a **Callback** runs PHP on the
-  numbers on every compute. A class of yours extending Expression builds a chain of them (docs/design/expressions.md).
+- An **Operation** is one node: every operation has its own generated class (`Skein\MatMul`, `Skein\Add`, ... also the gradient, multi-result
+  and control-flow ones), and a node Skein makes itself (a gradient, an ONNX import) is an object of that class too. `Operation` has no public
+  constructor: you build a node with the class of its operation, `new MatMul($a, $b)`. A **Callback** runs PHP on the numbers on every compute.
+  A **composite** (`Skein\Relu`, `Skein\LogSoftmax`, `Skein\nn\functional\Conv2d`) is a class of the library extending Expression that builds a
+  chain of them in its constructor, short enough to read (docs/design/expressions.md). Whatever builds a recipe is a class; the functions that
+  remain (`grad()`, `tap()`, `op_schema()`, `load()`, `seed()`, ...) build none.
 - A **layer** is an Expression built with its own Parameters (`new Linear(8, 16)`: a hole `x`, Parameters weight and bias); there is no
   layer base class, `Linear` extends Expression. Layers are built on each other; a network is a class extending Expression that builds one,
   or a PHP function that returns one.
@@ -33,7 +37,8 @@ The words this document and the code use, in short ([docs/glossary.md](docs/glos
 
 ## Install
 
-From source, Linux (Debian 13; any distribution with PHP 8.4 or later) or macOS on Apple Silicon. Three source trees sit side by side: libskein
+From source, Linux (Debian 13; any distribution with PHP 8.4 or later) or macOS on Apple Silicon. skein-std needs PHP 8.3 and the extension builds and
+passes on 8.3, but ext-buffers currently needs 8.4, so the installation below is PHP 8.4 until ext-buffers builds on 8.3. Three source trees sit side by side: libskein
 (this repository), ext-buffers at the commit libskein is tested with, and llama.cpp at the commit the ggml plugin is tested with
 (plugins/ggml/NOTES.md). The build writes everything to one directory, `build/` here; nothing is installed system-wide.
 
@@ -125,7 +130,8 @@ placeholder, whose dimensions may be symbolic (`null`, or a name).
 Names used throughout, the same in every function:
 
 - `axis` is an index into the shape (an int, negative counts from the end; `axes` where a function takes several, as numpy's). `dim` is a size: `LayerNorm($dim)`, `Embedding($num, $dim)`, `MultiheadAttention($dim, $heads)`. **PyTorch's `dim=` is our `axis=`.**
-- Losses take `$input`, then `$target` (PyTorch's names and order): `cross_entropy($input, $target)`, `mse_loss($input, $target)`.
+- Losses take `$input`, then `$target` (PyTorch's names and order): `new CrossEntropy($input, $target)`, `new MseLoss($input, $target)`. A class's constructor takes
+  the arguments PyTorch's function takes, in its order.
 - Saving takes the values first, then the path: `Skein\save($values, $path)`, `Skein\safetensors\save($tensors, $path)`, `Checkpoint::save($values, $path, $step, ...)`.
 - `seqLen` is the tokens of a training or data row (`Loader($tokens, $seqLen)`, `CausalLM::forward($seqLen)`); `maxLen` is a context's capacity (`new Generator($model, $maxLen)`).
 - Learning-rate schedules count `steps` and floor at `minLr`.
@@ -133,14 +139,14 @@ Names used throughout, the same in every function:
 
 ```php
 use Buffers\{Tensor, DType};
-use function Skein\{matmul, softmax};
+use Skein\{MatMul, Softmax};
 
 $x = new Skein\Input('x', DType::Float32, ['batch', 3]);
 $w = Tensor::fromArray([[1, 0], [0, 1], [1, 1]], DType::Float32);
-$y = softmax(matmul($x, $w) * 2.0);                       // operators + - * / % ** and unary - build expressions too
+$y = new Softmax(new MatMul($x, $w) * 2.0);               // operators + - * / % ** and unary - build expressions too
 $r = $y->compute(['x' => Tensor::fromArray([[1, 2, 3], [4, 5, 6]], DType::Float32)]);
 
-$g = new Skein\Graph(['y' => $y, 'logits' => matmul($x, $w)]);   // named outputs; shared nodes run once
+$g = new Skein\Graph(['y' => $y, 'logits' => new MatMul($x, $w)]);   // named outputs; shared nodes run once
 [$y1, $l1] = $g->compute(['x' => $input]);
 $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing tensors; a destination may alias an input (in-place state updates)
 
@@ -179,7 +185,7 @@ found and the default settings. It has no setters; a program that wants other de
   (pjrt, ggml: a worker thread of the plugin runs its runs in order) coalesce.
 
 **Slot pools** (per-sequence state: KV caches, recurrent states)
-- `Skein\set_rows($pool, $slots, $rows)`: `$pool` [S, ...] with row `$slots[b]` replaced by `$rows[b]`. `attention_kv(..., slots: $slots)`: the caches
+- `new Skein\SetRows($pool, $slots, $rows)`: `$pool` [S, ...] with row `$slots[b]` replaced by `$rows[b]`. `new AttentionKv(..., slots: $slots)`: the caches
   are pools [S, Hk, MAX, D], the position is per row (Int64 [B]), and row b reads and writes the cache of slot `$slots[b]`. Both are named operations
   with decompositions (a `where` over the pool; a gather of the rows' caches, a per-row causal mask); ggml claims both (`ggml_set_rows` in place, flash
   attention per row over a view of its slot).
@@ -213,7 +219,7 @@ $p->settings($g);   // ['max_batch' => ['value' => 4, 'source' => 'add()'], 'pre
 echo $p->explain($g);   // the same in words: "matmul_precision: high (from add())"
 $model = Skein\models\load($dir, project: $p, name: 'chat', slots: 8, settings: ['maxBatch' => 8]);   // a model's: every graph it makes (plus slots and numerics)
 ```
-- Where a setting comes from, in this order: an operation's own (a product's `matmul($a, $b, 'highest')`) > the recipe's `add()` > the
+- Where a setting comes from, in this order: an operation's own (a product's `new MatMul($a, $b, 'highest')`) > the recipe's `add()` > the
   Project's (`new Project(...)`) > what `prefer` implies. This is the one rule; `settings()` and `explain()` name the source of each value.
 - The settings: `prefer`, `matmulPrecision`, `deterministic`, `fusedKernels`, `requireKernels`, `numerics`, `batching`, `maxBatch`,
   `maxBatchTokens`, and where a recipe runs: `devices`, `backend`, `options` (the backend's), `placement`; `add()` also takes `stages` and
@@ -278,7 +284,7 @@ docs/design/project.md ("What prefer means") has the details. Because what `'spe
 **Matmul precision**
 Float32 products default to `'medium'` (BFloat16 inputs, Float32 accumulation, as `torch.set_float32_matmul_precision('medium')`; on the measured
 training runs within PyTorch's own bfloat16-autocast deviation). `'high'` is TF32-class, `'highest'` true Float32; set it per product
-(`matmul($a, $b, 'highest')`), per recipe (`$p->add($g, matmulPrecision: 'highest')`) or per project (`new Project(matmulPrecision: 'highest')`).
+(`new MatMul($a, $b, 'highest')`), per recipe (`$p->add($g, matmulPrecision: 'highest')`) or per project (`new Project(matmulPrecision: 'highest')`).
 Each level has its tolerance in `op_schema('matmul')`, and a backend runs a
 product only at a level it meets. ggml measures each GPU's Float32 products (ggml-cuda: TF32, `'high'`; ggml-vulkan and ggml-metal: Float16-staged
 above 8 rows) and meets the levels above them by emulation: `'highest'` on ggml-cuda as three TF32 products of split operands (3xTF32),
@@ -292,35 +298,41 @@ bfloat16 autocast; such a model wants `'highest'`, or `prefer: 'accuracy'`.
 
 | Group | Primitives |
 |---|---|
-| Shape | `reshape`, `permute_dims`, `broadcast_to`, `slice`, `pad`, `flip`, `update_slice`, `concat`, `contiguous`, `shape_of` |
-| Elementwise | `neg`, `exp`, `log`, `sqrt`, `sin`, `cos`, `tanh`, `erf`, `sigmoid`, `reciprocal`, `add`, `sub`, `mul`, `div`, `pow`, `maximum`, `less`, `equal`, `floor_divide`, `remainder`, `bitwise_and`/`or`/`xor`/`left_shift`/`right_shift`, `where`, `cast` |
-| Reductions | `sum`, `max`, `prod` |
-| Other | `matmul`, `take`, `scatter_add`, `topk`, `full`, `arange` |
+| Shape | `Reshape`, `PermuteDims`, `BroadcastTo`, `Slice`, `Pad`, `Flip`, `UpdateSlice`, `Concat`, `Contiguous`, `ShapeOf` |
+| Elementwise | `Neg`, `Exp`, `Log`, `Sqrt`, `Sin`, `Cos`, `Tanh`, `Erf`, `Sigmoid`, `Reciprocal`, `Add`, `Sub`, `Mul`, `Div`, `Pow`, `Maximum`, `Less`, `Equal`, `FloorDivide`, `Remainder`, `BitwiseAnd`/`Or`/`Xor`/`LeftShift`/`RightShift`, `Where`, `Cast` |
+| Reductions | `Sum`, `Max`, `Prod` |
+| Other | `MatMul`, `Take`, `ScatterAdd`, `TopkValues`/`TopkIndices`, `Full`, `Arange` |
 
-Semantics follow the Array API / NumPy conventions; the reference backend is fuzzed against NumPy. Scalars broadcast.
+Each is a class in namespace `Skein` (`new Skein\Reshape($x, [2, 3])`), generated from the operation table (`bindings/php/ops.stub.php`), with the
+constructor's arguments documented there. Semantics follow the Array API / NumPy conventions; the reference backend is fuzzed against NumPy. Scalars
+broadcast. The classes are all there is to build a node with: `Operation` has no public constructor (`new Operation('matmul', ...)` is gone), and
+`$e->withOperands([...])` gives the same operation, in its class, over other operands: what a tool that rewrites a recipe needs.
 
 ### Named operations
 
-Each named operation has a decomposition, which the reference backend runs and which every backend uses when it does not claim the operation. The
-docblocks in `bindings/php/skein.stub.php` give the exact definitions.
+Each named operation is a class (`Skein\RmsNorm`, ...) and has a decomposition, which the reference backend runs and which every backend uses when it
+does not claim the operation. The docblocks in `bindings/php/ops.stub.php` give the exact definitions. An operation of several results is its first
+result and names every result as a property (`$kv = new AttentionKv(...); $kv->y, $kv->kCache, $kv->vCache`); `$kv->results` has them by name.
 
 | Operation | Meaning |
 |---|---|
-| `rms_norm($x, $w, $eps, $offset, $castBeforeScale)` | x · rsqrt(mean(x²) + eps) · w; statistics in Float32 |
-| `layer_norm($x, $w, $b, $eps)` | layer normalisation over the last axis |
-| `softmax($x, $axis)` | in Float32, the result in x's dtype |
-| `silu`, `gelu($x, $approximate)`, `softplus` | activations |
-| `rope($x, $positions, $theta, $rotaryDim, $interleaved, $scaling)` | rotary embedding at integer positions; `$scaling`: `freq_factors` (Llama 3 rope_freqs, LongRoPE factors), `attn_factor`. Kernels may compute the angles themselves: within 1e-6·(1+position)·max\|x\| |
-| `rope_tables($x, $cos, $sin, $rotaryDim, $interleaved)` | rotary embedding from your own cos/sin tables (custom position schemes) |
-| `attention($q, $k, $v, $masked, $scale, $causal)` | softmax(q kᵀ · scale) v with grouped heads; `$masked` Bool, true where a query may not look at a key (PyTorch's boolean attn_mask) |
-| `attention_kv($q, $k, $v, $kCache, $vCache, $position, $heads, $kvHeads, $scale, $window)` | causal attention over a KV cache, the cache write included; returns [out, kCache, vCache]; `$window` = sliding window |
-| `gated_delta_rule(...)` | linear-attention recurrence (Qwen3.5/3.6); returns [out, state] |
-| `causal_conv1d($x, $state, $w, $silu)` | short causal depthwise convolution with state |
-| `matmul_nbits($x, $b, $scales, $zeros, $n, $k, $block)` | 4-bit weight product (AWQ / ONNX MatMulNBits) |
-| `quantized($bytes, $format, $shape)` | a GGUF block-quantised tensor (q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k) over its raw bytes, zero-copy; `cast()` dequantises it bit-exactly as llama.cpp does |
-| `quantize($x, 'q8_1')` | llama.cpp's activation quantisation, bit-exact |
-| `quantize_blocks($x, 'q8_0' \| 'q4_k')` | a host Float32 tensor's GGUF blocks as bytes (a UInt8 tensor), bit-exact with llama-quantize (no importance matrix); `quantized()` reads them back |
-| `dequantize_blocks($blocks, $format, $shape)` | GGUF blocks (any format `quantized()` reads) back to a host Float32 tensor without a graph: the values of `cast(quantized(...), Float32)` (`Weights::rows()` of a quantised embedding table, one token a step) |
+| `RmsNorm($x, $w, $eps, $offset, $castBeforeScale)` | x · rsqrt(mean(x²) + eps) · w; statistics in Float32 |
+| `LayerNorm($x, $w, $b, $eps)` | layer normalisation over the last axis |
+| `Softmax($x, $axis)` | in Float32, the result in x's dtype |
+| `Silu`, `Gelu($x, $approximate)`, `Softplus` | activations |
+| `Rope($x, $positions, $theta, $rotaryDim, $interleaved, $scaling)` | rotary embedding at integer positions; `$scaling`: `freq_factors` (Llama 3 rope_freqs, LongRoPE factors), `attn_factor`. Kernels may compute the angles themselves: within 1e-6·(1+position)·max\|x\| |
+| `RopeTables($x, $cos, $sin, $rotaryDim, $interleaved)` | rotary embedding from your own cos/sin tables (custom position schemes) |
+| `Attention($q, $k, $v, $masked, $scale, $causal)` | softmax(q kᵀ · scale) v with grouped heads; `$masked` Bool, true where a query may not look at a key (PyTorch's boolean attn_mask) |
+| `AttentionKv($q, $k, $v, $kCache, $vCache, $position, $heads, $kvHeads, $scale, $window)` | causal attention over a KV cache, the cache write included; results `->y`, `->kCache`, `->vCache`; `$window` = sliding window |
+| `GatedDeltaRule(...)` | linear-attention recurrence (Qwen3.5/3.6); results `->o`, `->state` |
+| `CausalConv1d($x, $state, $w, $silu)` | short causal depthwise convolution with state |
+| `MatMulNbits($x, $b, $scales, $zeros, $n, $k, $block)` | 4-bit weight product (AWQ / ONNX MatMulNBits) |
+| `Quantized($bytes, $format, $shape)` | a GGUF block-quantised tensor (q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k) over its raw bytes, zero-copy, and the class of every such tensor Skein makes; `Cast` dequantises it bit-exactly as llama.cpp does |
+| `Cast($x, 'q8_1')` | llama.cpp's activation quantisation, bit-exact |
+| `quantize_blocks($x, 'q8_0' \| 'q4_k')` | a host Float32 tensor's GGUF blocks as bytes (a UInt8 tensor), bit-exact with llama-quantize (no importance matrix); `Quantized` reads them back |
+| `dequantize_blocks($blocks, $format, $shape)` | GGUF blocks (any format `Quantized` reads) back to a host Float32 tensor without a graph: the values of `new Cast(new Quantized(...), DType::Float32)` (`Weights::rows()` of a quantised embedding table, one token a step) |
+
+`quantize_blocks()`, `dequantize_blocks()` and the other functions listed under "Functions that remain" below build no recipe, so they are functions.
 
 **Exactness and tolerances**
 - Exact operations are bit-identical across backends.
@@ -331,20 +343,43 @@ docblocks in `bindings/php/skein.stub.php` give the exact definitions.
 - `new Project(requireKernels: true)` (or `add($g, requireKernels: true)`) makes it an error when a named operation would fall back to its decomposition instead of a kernel.
 - `$project->placement($g)` reports which operations ran as kernels and which were decomposed.
 
+### Classes, and the functions that remain
+
+Whatever builds a recipe is a class: `new Skein\MatMul($a, $b)`, `new Skein\Relu($x)`, `new Skein\LogSoftmax($x, axis: -1)`,
+`new Skein\nn\functional\Conv2d($x, $w, $b, stride: 2)`. There are no functions beside them (`Skein\matmul()`, `relu()`, `scan()` ... are gone). Three
+kinds of class:
+
+- **Operations**: the extension's generated classes, one per operation, extending the sealed `Skein\Operation`. Every node Skein makes, a gradient
+  or an ONNX import included, is an object of its class, so `$e instanceof Skein\MatMul` tells what a node is wherever it came from.
+- **Composites** (skein-std): classes extending `Expression` whose constructor chains other classes: `Relu` is `Maximum` of its input and 0,
+  `LogSoftmax` is `s - log(sum(exp(s)))` over `Max`, `Exp`, `Sum` and `Log`. They are meant to be read: open the file to see what the operation means. Those that PyTorch has
+  in `torch.nn.functional` (`Affine`, `Conv2d`, `MaxPool2d`, `BatchNorm`, `MseLoss`, `TransformerBlock` ...) are in the namespace `Skein\nn\functional`; the
+  layers (`Skein\nn\Conv2d`) own Parameters and are another thing.
+- **Multi-result classes**: the object is the first result, and its properties name every result, the first included: `$qr = new Qr($a); $qr->q, $qr->r`;
+  `$s = new Scan(...); $s->carries, $s->values`; `Svd` (`u`, `s`, `vh`), `Eigh`, `Sort` (`values`, `indices`), `Lu` (`p`, `l`, `u`), `LuFactor` (`l`, `u`, `perm`, `sign`), `Slogdet`, `AddRmsNorm`
+  (`norm`, `sum`), `RopeCosSin`, `Fft` and the others (`real`, `imag`), `BatchNorm` (`y`, `mean`, `var`), `Lstm` (`y`, `h`, `c`), `Gru`, `LstmCell`,
+  `Checkpoint` (`carries`). Every Operation also has `$results`, all of them by name.
+
+What stays a function builds no recipe: `grad()` (a transformation of a recipe, like `withInputs()`; the nodes it makes have classes), `tap()` (labels a
+node), `eager()`, `op_schema()`, `load()`, `save()`, `copy_into()`, `tensors_info()`, `quantize_blocks()`, `dequantize_blocks()`, `backends()`, `devices()`,
+`devices_fingerprint()`, `set_waiter()`, `waiter()`, `onnx\load()`, `onnx\save()`; in skein-std `seed()`, the starting values of `Skein\nn\init`, and
+the loaders and tools (`data\`, `text\`, `train\`, `models\`, `gguf\`, `safetensors\`, `tokenizers\`, `nn\parameters()`, `nn\state_dict()`,
+`nn\load_state_dict()`). A function's own helpers that build recipes are in the `internal` namespaces and are not API.
+
 ## Gradients and training
 
-`Skein\grad($y, $wrt, $seed = null)` is reverse-mode automatic differentiation in the core (`sk_grad()` in the C API). It returns, for each value of `$wrt` (Inputs, Tensors or intermediate Expressions; the keys are kept), the gradient of `$y` as an ordinary Expression over the same inputs. The result runs on any backend like any other graph.
+`Skein\grad($y, $wrt, $seed = null)` is reverse-mode automatic differentiation in the core (`sk_grad()` in the C API). It returns, for each value of `$wrt` (Inputs, Tensors or intermediate Expressions; the keys are kept), the gradient of `$y` as an ordinary Expression over the same inputs. The result runs on any backend like any other graph. `grad()` is a function because it transforms a recipe, as `withInputs()` does, and builds no node of its own: the nodes it makes are objects of the operations' classes (`Skein\SoftmaxGrad`, `Skein\Mul`, ...).
 
 ```php
 $x = new Skein\Input('x', DType::Float32, [4, 8]);
 $w = new Skein\Input('w', DType::Float32, [8]);
-$loss = Skein\sum(Skein\rms_norm($x, $w) * 2.0);
+$loss = new Skein\Sum(new Skein\RmsNorm($x, $w) * 2.0);
 ['x' => $gx, 'w' => $gw] = Skein\grad($loss, ['x' => $x, 'w' => $w]);
 ```
 
 - Every primitive has a rule (`Skein\op_schema($op)['gradient']` says which). A named operation is differentiated through its decomposition, which is its definition. Its forward value stays the named node, so a backend's kernel still computes it.
 - Float casts pass the gradient back. Quantising to Q8_1 is straight-through. Block-quantised weights are frozen: asking for their gradient is an error, and the activation's gradient flows through their dequantisation.
-- Integers, Bool values, indices (`take`'s, `topk`'s, argmax) and comparisons pass no gradient. A value that `$y` does not depend on gets zeros.
+- Integers, Bool values, indices (`Take`'s, `TopkValues`', `Argmax`) and comparisons pass no gradient. A value that `$y` does not depend on gets zeros.
 - Named operations compute in Float64 when given Float64. The gradients are checked against finite differences in Float64 for every primitive and named operation (`tests/grad_fd.phpt`), and against PyTorch (`skein-std/tests/tools/grad_torch.py`).
 
 ### Training a model (skein-std)
@@ -352,25 +387,25 @@ $loss = Skein\sum(Skein\rms_norm($x, $w) * 2.0);
 A network is layers built on each other: each layer is an Expression that owns its Parameters (`Skein\nn`'s classes, in PyTorch's shape), made in its constructor with PyTorch's formulas. The MLP of the glossary:
 
 ```php
+use Skein\Relu;
 use Skein\nn\Linear;
+use Skein\nn\functional\MseLoss;
 use Skein\train\{AdamW, Trainer};
-use function Skein\relu;
-use function Skein\nn\mse_loss;
 
 $h = new Linear(8, 16);          // an Expression: the hole 'x' [any, 8], Parameters weight and bias
-$h = relu($h);                   // the same hole
+$h = new Relu($h);               // the same hole
 $y = new Linear(16, 4, $h);      // built on $h: the only hole is still 'x'
 $y->compute(['x' => $data]);     // fill the hole with numbers
-$train = new Trainer($y, loss: fn($out, $batch) => mse_loss($out, $batch['y']), optimizer: new AdamW(lr: 0.01));
+$train = new Trainer($y, loss: fn($out, $batch) => new MseLoss($out, $batch['y']), optimizer: new AdamW(lr: 0.01));
 for ($step = 0; $step < 100; $step++) $loss = $train->step(['x' => $data, 'y' => $target]);
 ```
 
 The Trainer finds the Parameters by walking the Expression and updates the trainable ones. A batch fills the model's holes by name (`x`); its other entries are Inputs of the loss (`$batch['y']`). A network of its own is a class that extends Expression: its constructor builds the layers on its input and passes the last to `parent::__construct()` (`examples/train_cnn.php`). Keep the layers in properties and their Parameters are named as PyTorch names them (`$this->conv1`: `conv1.weight`):
 
 ```php
-use Skein\{Expression, Input};
+use Skein\{CrossEntropy, Expression, Input, Relu, Reshape};
 use Skein\nn\{Conv2d, BatchNorm2d, MaxPool2d, Linear};
-use function Skein\{cross_entropy, relu, reshape, seed};
+use function Skein\seed;
 
 final class Net extends Expression
 {
@@ -382,45 +417,45 @@ final class Net extends Expression
     {
         $this->conv1 = new Conv2d(1, 8, 3, $images, padding: 1);
         $this->bn1 = new BatchNorm2d(8, $this->conv1);
-        $h = new MaxPool2d(2, relu($this->bn1));
-        $this->fc = new Linear(8 * 4 * 4, 2, reshape($h, [64, 8 * 4 * 4]));
+        $h = new MaxPool2d(2, new Relu($this->bn1));
+        $this->fc = new Linear(8 * 4 * 4, 2, new Reshape($h, [64, 8 * 4 * 4]));
         parent::__construct($this->fc);                   // the object is the Expression it built
     }
 }
 
 seed(1);                                                   // the same starting weights on every run (torch.manual_seed)
 $net = new Net(new Input('images', DType::Float32, [64, 1, 8, 8]));
-$train = new Trainer($net, loss: fn($scores, $b) => cross_entropy($scores, $b['labels']), optimizer: new AdamW(lr: 0.01));
+$train = new Trainer($net, loss: fn($scores, $b) => new CrossEntropy($scores, $b['labels']), optimizer: new AdamW(lr: 0.01));
 for ($step = 0; $step < 60; $step++) $train->step($batch);   // $batch: ['images' => ..., 'labels' => ...]
 $scores = $net->compute(['images' => $batch['images']]);   // not training (the default): batch norm on its running statistics, no dropout
 ```
 
-- The layers: `Linear`, `Conv2d`, `BatchNorm2d`, `LayerNorm`, `GroupNorm`, `Dropout`, `Embedding`, `LSTM`, `GRU`, `MultiheadAttention`, `TransformerBlock`, `MaxPool2d`, `AvgPool2d`, `Flatten`, `ReLU`, `GELU`, `SiLU`. A layer's constructor takes its input (an Expression, or the name of its hole; `Linear`, `LayerNorm`, `Embedding` and the activations make a hole of their own without one). Those that compute over a known shape (convolutions, pooling, `GroupNorm`, the recurrent layers, attention) need an input whose shape they can read. The activations are also functions: `Skein\relu`, `gelu`, `silu`, `leaky_relu`, `elu`, `tanh`, `sigmoid`.
-- Holes are objects: `add(new Linear(8, 4), new Linear(8, 4))` has two holes named `x`, an error that says to name them (`new Linear(8, 4, 'left')`); sharing one is passing the same Input (`$x = new Input(...); add(new Linear(8, 8, $x), $x)`). The same weights on another input: `$layer->withInputs(['x' => $other])`.
+- The layers: `Linear`, `Conv2d`, `BatchNorm2d`, `LayerNorm`, `GroupNorm`, `Dropout`, `Embedding`, `LSTM`, `GRU`, `MultiheadAttention`, `TransformerBlock`, `MaxPool2d`, `AvgPool2d`, `Flatten`, `ReLU`, `GELU`, `SiLU`. A layer's constructor takes its input (an Expression, or the name of its hole; `Linear`, `LayerNorm`, `Embedding` and the activations make a hole of their own without one). Those that compute over a known shape (convolutions, pooling, `GroupNorm`, the recurrent layers, attention) need an input whose shape they can read. The activations are also classes of the expression language: `Skein\Relu`, `Gelu`, `Silu`, `LeakyRelu`, `Elu`, `Tanh`, `Sigmoid`.
+- Holes are objects: `new Add(new Linear(8, 4), new Linear(8, 4))` has two holes named `x`, an error that says to name them (`new Linear(8, 4, 'left')`); sharing one is passing the same Input (`$x = new Input(...); new Add(new Linear(8, 8, $x), $x)`). The same weights on another input: `$layer->withInputs(['x' => $other])`.
 - Names: Parameters are named by the property paths that hold them, as PyTorch names a module's: `$this->conv1` gives `conv1.weight`, an array `$this->blocks[0]->fc` gives `blocks.0.fc.weight`, so a network built as PyTorch's has PyTorch's `state_dict()` names. A layer's `name:` overrides (`new TransformerBlock(..., name: 'blocks.0')`: `blocks.0.ln1.weight`); a Parameter no property holds is `parameter.<n>`. `Skein\nn\parameters($expression)` finds the Parameters of any Expression by walking it (`trainable: false`: batch norm's running statistics, PyTorch's buffers), `Skein\nn\state_dict($net)` gives their numbers (not an Rng's seed and counter) and `Skein\nn\load_state_dict($net, 'model.safetensors')` loads a checkpoint PyTorch saved for the same network (strict; `strict: false` loads what matches). Two Parameters of one name are an error.
 - Training or not: a Bool Input named `training`, which Dropout and BatchNorm2d read. It is false unless given (an Input with a default: `new Input('training', DType::Bool, [], default: false)`); a Trainer's step fills it with true, and `compute([..., 'training' => true])` does too. Batch norm's running statistics are Parameters that are not trained (`trainable: false`); their `update` is their next value, which the step writes into them.
 - Several outputs: a layer is its first; `outputs()` gives them all (`LSTM`: [outputs, h, c]). A model of several outputs is a Graph: `new Trainer(new Graph(['x' => $vae, 'mu' => $vae->mu]), loss: fn($o, $b) => ...)`.
 - Random numbers: a layer given no `Skein\train\Rng` draws its starting weights from the library's generator, and a Dropout its masks. `Skein\seed($n)` seeds that generator (as `torch.manual_seed`). An Rng's seed and counter are Parameters of the graph; each training step draws new numbers (the counter's update), the same seed gives the same numbers on every backend.
-- Masks follow PyTorch: `true` means masked, the position is not looked at. `MultiheadAttention`, `TransformerBlock`, `transformer_block()` and `Skein\attention()` take it as `masked:` (Bool [T, S] or [B, 1, T, S]). A `key_padding_mask` [B, S] is `Skein\broadcast_to(Skein\reshape($padding, [B, 1, 1, S]), [B, 1, T, S])`; `Skein\logical_or()` combines it with an attn_mask.
+- Masks follow PyTorch: `true` means masked, the position is not looked at. `MultiheadAttention`, `TransformerBlock`, `functional\TransformerBlock` and `Skein\Attention` take it as `masked:` (Bool [T, S] or [B, 1, T, S]). A `key_padding_mask` [B, S] is `new Skein\BroadcastTo(new Skein\Reshape($padding, [B, 1, 1, S]), [B, 1, T, S])`; `Skein\LogicalOr` combines it with an attn_mask.
 - A checkpoint (`Trainer::save()`, `Trainer::resume($dir, loss: ..., model: $built_again)`) keeps the Parameters (trained and not), the optimizer's state and the step.
 
 #### What happens underneath
 
-A layer is a few lines calling the functions below on its Parameters; there is no second implementation. `examples/train_cnn_explained.php` is the CNN of `train_cnn.php` written with them: Parameters made by hand, one Expression of them and of the hole `images`, batch norm's updates set by hand. With the same seed it prints the same numbers.
+A layer is a few lines building the classes below on its Parameters; there is no second implementation. `examples/train_cnn_explained.php` is the CNN of `train_cnn.php` written with them: Parameters made by hand, one Expression of them and of the hole `images`, batch norm's updates set by hand. With the same seed it prints the same numbers.
 
 ```php
-use Skein\{Input, Parameter};
-use function Skein\nn\affine;
+use Skein\{Input, Parameter, Relu};
+use Skein\nn\functional\{Affine, MseLoss};
 use Skein\nn\init;
 
 $w1 = new Parameter(init\kaiming_uniform([16, 8]), 'fc1.weight');   $b1 = new Parameter(init\constant([16], 0.0), 'fc1.bias');
 $w2 = new Parameter(init\kaiming_uniform([4, 16]), 'fc2.weight');   $b2 = new Parameter(init\constant([4], 0.0), 'fc2.bias');
 $x = new Input('x', DType::Float32, [null, 8]);
-$mlp = affine(relu(affine($x, $w1, $b1)), $w2, $b2);                 // the same Expression as the layers'
-$train = new Trainer($mlp, loss: fn($out, $batch) => mse_loss($out, $batch['y']), optimizer: new AdamW(lr: 0.01));
+$mlp = new Affine(new Relu(new Affine($x, $w1, $b1)), $w2, $b2);                 // the same Expression as the layers'
+$train = new Trainer($mlp, loss: fn($out, $batch) => new MseLoss($out, $batch['y']), optimizer: new AdamW(lr: 0.01));
 ```
 
-`Skein\nn` has the layers as plain functions of their parameters (PyTorch's layouts): `affine` (x W^T + b: torch's `F.linear`), `embedding`, `conv1d`, `conv2d`, `max_pool2d`, `avg_pool2d`, `upsample_nearest2d`, `batch_norm` (returns the output and the new running statistics; `training:` a bool or a Bool Expression), `group_norm`, `dropout`, `mlp`, `transformer_block` (with `masked:`, for an encoder's padding), `lstm_cell`, `gru_cell`, and `lstm`/`gru` over a sequence (a scan: the step compiles once). `Skein\layer_norm` is a named operation. `Skein\nn\init` has PyTorch's starting values (`linear_weights`, `conv2d_weights`, `batch_norm_weights`, `constant`, the kaiming and xavier schemes). skein-std's FamiliesTest trains an MLP, a CNN with batch norm, a small ViT, a BERT-style encoder with masked tokens, an LSTM and a GRU, a small UNet that predicts a diffusion step's noise, and a VAE, built from layers, on every backend, against PyTorch.
+`Skein\nn\functional` (torch.nn.functional's counterpart) has the layers as classes of their parameters (PyTorch's layouts): `Affine` (x W^T + b: torch's `F.linear`), `Embedding`, `Conv1d`, `Conv2d`, `MaxPool2d`, `AvgPool2d`, `UpsampleNearest2d`, `BatchNorm` (the output `->y` and the new running statistics `->mean`, `->var`; `training:` a bool or a Bool Expression), `GroupNorm`, `Dropout`, `Mlp`, `TransformerBlock` (with `masked:`, for an encoder's padding), `LstmCell` (`->h`, `->c`), `GruCell`, and `Lstm` (`->y`, `->h`, `->c`) / `Gru` (`->y`, `->h`) over a sequence (a `Scan`: the step compiles once), and the losses (`MseLoss`, `L1Loss`, `HuberLoss`, `NllLoss`, `KlDiv`, `BinaryCrossEntropyWithLogits`). `Skein\LayerNorm` is a named operation. `Skein\nn\init` has PyTorch's starting values (`linear_weights`, `conv2d_weights`, `batch_norm_weights`, `constant`, the kaiming and xavier schemes). skein-std's FamiliesTest trains an MLP, a CNN with batch norm, a small ViT, a BERT-style encoder with masked tokens, an LSTM and a GRU, a small UNet that predicts a diffusion step's noise, and a VAE, built from layers, on every backend, against PyTorch.
 
 A language model trains the same way. `Skein\models\load()` gives a `CausalLM`, which reads the batch's `'tokens'` and gives `'logits'`:
 
@@ -430,7 +465,7 @@ use function Skein\text\next_token_batch;
 
 $model = Skein\models\load('path/to/model');
 $train = new Trainer($model,
-    loss: fn($out, $batch) => Skein\cross_entropy($out['logits'], $batch['targets']),
+    loss: fn($out, $batch) => new Skein\CrossEntropy($out['logits'], $batch['targets']),
     optimizer: new AdamW(lr: 1e-2, weightDecay: 1e-2, clipNorm: 1.0),
     schedule: Schedule::warmupCosine(lr: 1e-2, warmup: 3, steps: 40));
 foreach ($texts as $tokens) $loss = $train->step(next_token_batch($tokens));
@@ -443,7 +478,7 @@ The Trainer chooses, and each choice is a named argument of its constructor:
 - the devices (`devices:`, or one `backend:`): every device of the ggml plugin, split by the planner;
 - the number format a CausalLM computes in (`precision:`): measured on the fastest device with `training_precision()`;
 - Float32 master weights when that format is narrower, and a loss scaler for Float16 (`lossScaling:`);
-- activation checkpointing (`checkpointLayers:`): each layer keeps only its input for the backward pass and computes its other values again there. Automatic: on when the step does not fit the devices without it, or fits fewer devices with it (a card alone instead of a card and the CPU); `placement()['explain']` says which, why and what it costs (the layers computed again, the extra compute per step, the memory saved by the plan's estimate). Llama-like models and Qwen3.5 have it (`CausalLM::checkpointable()`; `Skein\checkpoint($f, $values)` checkpoints any part of a graph). It saves the layers' activations, not the weights, their gradients or the optimizer's state: SmolLM2-135M at 4096 tokens on ggml-cuda takes 7.5 GB with it, 10.3 GB without; at 1024 tokens the optimizer's update is the largest part and the two are the same (5.0 GB). On pjrt, XLA runs the layers as a loop;
+- activation checkpointing (`checkpointLayers:`): each layer keeps only its input for the backward pass and computes its other values again there. Automatic: on when the step does not fit the devices without it, or fits fewer devices with it (a card alone instead of a card and the CPU); `placement()['explain']` says which, why and what it costs (the layers computed again, the extra compute per step, the memory saved by the plan's estimate). Llama-like models and Qwen3.5 have it (`CausalLM::checkpointable()`; `new Skein\Checkpoint($f, $values)` checkpoints any part of a graph). It saves the layers' activations, not the weights, their gradients or the optimizer's state: SmolLM2-135M at 4096 tokens on ggml-cuda takes 7.5 GB with it, 10.3 GB without; at 1024 tokens the optimizer's update is the largest part and the two are the same (5.0 GB). On pjrt, XLA runs the layers as a loop;
 - the optimizer's state, the step count, and one training graph per batch shape;
 - where the steps run and under which settings (`project:`, default the default project; `settings:`, `Project::add()`'s named arguments for the training graph: `prefer`, `matmulPrecision`, `deterministic` ...). `save()` records the training graph's resolved settings in the checkpoint, and `Trainer::resume()` adds the graph with them, so a resumed run continues with exactly the same settings (and, deterministic, the same losses).
 
@@ -451,7 +486,7 @@ A step that does not fit the devices is an error that says what to try: a smalle
 
 `Skein\text\next_token_batch($tokens)` makes `'tokens'` (all but the last) and `'targets'` (all but the first) from a list of token ids or a list of rows. `$model->trainable()` is the copy whose weights are trained. `$model->parameters()` lists those weights by name, and `$model->parameterInputs()` gives the graph inputs that stand for them. Every optimizer takes its settings as named constructor arguments, `clipNorm:` included. `examples/train_tiny.php` is the short version. `examples/train_explained.php` builds the same step by hand with comments: precision, master weights, loss scaling, the one-graph step, optimizer state and saving.
 
-`Skein\cross_entropy()` (stable; any leading shape, reduction 'mean', 'sum' or 'none', PyTorch's ignore_index) and `Skein\adamw()` (one AdamW update) are named operations, and grad() writes named backward operations (`attention_grad`, `rms_norm_grad`, `softmax_grad`, `silu_grad`, `rope_grad`, `cross_entropy_grad`) that a backend can run as its kernels (XLA: cuDNN's fused attention; ggml: its backward kernels). skein-std adds `CausalLM::forward($t)` (the logits of every token, no caches), `CausalLM::$productDtype` (autocast-style BFloat16 products), `Skein\train\Parameters` (the advanced type underneath `trainable()`: a checkpoint's tensors as trainable Inputs) and `Skein\train\AdamW` (`torch.optim.AdamW`'s update, fused with the gradients into one training-step graph; `step()` updates the parameters and moments in place). `Skein\scan_loop()` (skein-std: `Skein\scan()`) is a loop over stacked rows as one operation (JAX's lax.scan; the pjrt backend compiles the body once, grad() of it is a reverse scan); `CausalLM::$scanLayers` makes forward() a scan over the layers. `Skein\shard($x, $axes)` lays a tensor out over a device mesh for SPMD partitioning on the pjrt backend (option `mesh`): data-parallel and tensor-parallel graphs, XLA inserting the collectives. `$project->stats($g)` lists a recipe's compiled plans with their compile and run times.
+`Skein\CrossEntropy` (stable; any leading shape, reduction 'mean', 'sum' or 'none', PyTorch's ignore_index) and `Skein\Adamw` (one AdamW update: `->p`, `->m`, `->v`) are named operations, and grad() writes named backward operations (`AttentionGrad`, `RmsNormGrad`, `SoftmaxGrad`, `SiluGrad`, `RopeGrad`, `CrossEntropyGrad`) that a backend can run as its kernels (XLA: cuDNN's fused attention; ggml: its backward kernels). skein-std adds `CausalLM::forward($t)` (the logits of every token, no caches), `CausalLM::$productDtype` (autocast-style BFloat16 products), `Skein\train\Parameters` (the advanced type underneath `trainable()`: a checkpoint's tensors as trainable Inputs) and `Skein\train\AdamW` (`torch.optim.AdamW`'s update, fused with the gradients into one training-step graph; `step()` updates the parameters and moments in place). `Skein\Scan` is a loop over stacked rows as one operation (JAX's lax.scan; the pjrt backend compiles the body once, grad() of it is a reverse scan); `CausalLM::$scanLayers` makes forward() a scan over the layers. `new Skein\Shard($x, $axes)` lays a tensor out over a device mesh for SPMD partitioning on the pjrt backend (option `mesh`): data-parallel and tensor-parallel graphs, XLA inserting the collectives. `$project->stats($g)` lists a recipe's compiled plans with their compile and run times.
 
 LoRA: `Skein\train\Lora` adapts the linear layers of a model (`$model->adapter = $lora`), starts from a PEFT adapter file and merges into the weights for inference (`Weights::withTensors($lora->merged($values))`).
 
@@ -461,35 +496,36 @@ On ggml the backward graph uses ggml's backward kernels where it has them (RMS_N
 
 ### Control flow
 
-`Skein\while_loop($cond, $body, $init, $maxIterations)` and `Skein\cond($pred, $true, $false, $operands)` (skein-std; the extension's `Skein\while_loop_op()` and `Skein\cond_op()` take the body as expressions of Inputs) put data-dependent control flow into the graph: a loop whose number of iterations depends on the values, and a branch of which only the chosen side runs. `Skein\custom_vjp($f, $bwd, $args)` gives a function a gradient of its own; `Skein\stop_gradient($x)` is one with none. The callables may read any value from outside (inputs, tensors, expressions); libskein hoists those into operands of the node, as it does for `scan`.
+`new Skein\WhileLoop($cond, $body, $init, $maxIterations)` and `new Skein\Cond($pred, $true, $false, $operands)` put data-dependent control flow into the graph: a loop whose number of iterations depends on the values, and a branch of which only the chosen side runs. They are the extension's operation classes and take the bodies as closures (`WhileLoop`: `->carries`; `Cond`: `->results`). `new Skein\CustomVjp($f, $bwd, $args)` gives a function a gradient of its own (`->results`); `new Skein\StopGradient($x)` is one with none. The callables may read any value from outside (inputs, tensors, expressions); libskein hoists those into operands of the node, as it does for `Scan`.
 
 ```php
-use function Skein\{while_loop, cond, less, sum, grad, cast};
+use Skein\{WhileLoop, Cond, Less, Sum, Cast, Sqrt};
+use function Skein\grad;
 $x = new Skein\Input('x', DType::Float32, [2]);
-$r = while_loop(fn($c) => less(sum($c['v']), 20.0),                 // while the sum is below 20
+$r = new WhileLoop(fn($c) => new Less(new Sum($c['v']), 20.0),      // while the sum is below 20
     fn($c) => ['v' => $c['v'] * 2.0, 'n' => $c['n'] + 1],            // double it, count the iterations
-    ['v' => $x, 'n' => cast(0, DType::Int64)], maxIterations: 16);
-$dx = grad(sum($r['v']), ['x' => $x])['x'];                          // reverse mode through the loop
-$y = cond(less(sum($x), 0.0), fn() => $x * -1.0, fn() => Skein\sqrt($x));
+    ['v' => $x, 'n' => new Cast(0, DType::Int64)], maxIterations: 16);
+$dx = grad(new Sum($r->carries['v']), ['x' => $x])['x'];             // reverse mode through the loop
+$y = new Cond(new Less(new Sum($x), 0.0), fn() => $x * -1.0, fn() => new Sqrt($x));
 ```
 
 Gradients:
-- `cond`: the gradient of the branch taken (a cond of the two branches' gradients, each recomputing its forward values).
-- `while_loop` with `$maxIterations`: the loop also counts its iterations and keeps each iteration's carries in one stack per carry (`[$maxIterations, ...carry]`). The gradient is a second loop that runs the iterations backwards from the count, takes each iteration's carries from the stacks, recomputes the body and applies its gradient. Memory: `$maxIterations` times the carries, allocated only when the gradient is taken (otherwise the counter and stacks are dropped from the graph). Rejected iterations of an adaptive solver are iterations too. Second order works (a gradient of a gradient). The loop stops after `$maxIterations` iterations even if the predicate still holds.
-- `while_loop` without `$maxIterations`: no gradient (an error that says to give one). JAX has the same rule (`lax.while_loop` is forward-only; `fori_loop` and `scan` are reverse-differentiable).
-- `custom_vjp`: `$bwd($args, $outputs, $cotangents)` returns the gradients of the arguments; values `$f` reads from outside get none (pass them in `$args`).
+- `Cond`: the gradient of the branch taken (a cond of the two branches' gradients, each recomputing its forward values).
+- `WhileLoop` with `$maxIterations`: the loop also counts its iterations and keeps each iteration's carries in one stack per carry (`[$maxIterations, ...carry]`). The gradient is a second loop that runs the iterations backwards from the count, takes each iteration's carries from the stacks, recomputes the body and applies its gradient. Memory: `$maxIterations` times the carries, allocated only when the gradient is taken (otherwise the counter and stacks are dropped from the graph). Rejected iterations of an adaptive solver are iterations too. Second order works (a gradient of a gradient). The loop stops after `$maxIterations` iterations even if the predicate still holds.
+- `WhileLoop` without `$maxIterations`: no gradient (an error that says to give one). JAX has the same rule (`lax.while_loop` is forward-only; `fori_loop` and `scan` are reverse-differentiable).
+- `CustomVjp`: `$bwd($args, $outputs, $cotangents)` returns the gradients of the arguments; values `$f` reads from outside get none (pass them in `$args`).
 
 | | reference | ggml (cpu, cuda, vulkan) | pjrt (XLA) |
 |---|---|---|---|
-| while_loop | libskein drives it | libskein drives it: one plan run per iteration, the predicate read after each | `stablehlo.while` (compiled whole) |
-| cond | libskein drives it | the chosen branch's plan | `stablehlo.if` |
-| custom_vjp, stop_gradient | its function | its function | its function |
+| WhileLoop | libskein drives it | libskein drives it: one plan run per iteration, the predicate read after each | `stablehlo.while` (compiled whole) |
+| Cond | libskein drives it | the chosen branch's plan | `stablehlo.if` |
+| CustomVjp, StopGradient | its function | its function | its function |
 
 Where a backend does not compile the loop, libskein splits the graph around it and runs the parts, reading the 0-d predicate between them (one small device-to-host read per iteration). On ggml each part is a cached plan, so a loop of tiny bodies is bound by the per-run overhead (about 2 ms an iteration on ggml-cpu for the neural ODE below); XLA has none of it. `SKEIN_PJRT_NO_CONTROL=1` makes the pjrt backend leave them to libskein too.
 
-ONNX: the importer maps `If` to cond and `Loop` (its trip count, condition and carries) to while_loop; a `Loop` with scan outputs (results that grow per iteration) stays an opaque node, which no backend runs. `Skein\onnx\save()` writes while_loop as `Loop` and cond as `If`, a gradient's loop with its stacks as further carries. `Skein\save()` (a model directory) writes loops and branches with their bodies; a gradient's graph, which reads a loop's saved states, is refused there (save the forward graph).
+ONNX: the importer maps `If` to `Cond` and `Loop` (its trip count, condition and carries) to `WhileLoop`; a `Loop` with scan outputs (results that grow per iteration) stays an opaque node, which no backend runs. `Skein\onnx\save()` writes `WhileLoop` as `Loop` and `Cond` as `If`, a gradient's loop with its stacks as further carries. `Skein\save()` (a model directory) writes loops and branches with their bodies; a gradient's graph, which reads a loop's saved states, is refused there (save the forward graph).
 
-`examples/neural_ode/` trains a neural ODE through an adaptive Dormand-Prince solver written as one while_loop (`dopri5.php`), against torchdiffeq (`reference.py`): Float64 trajectories within 3e-14, gradients within 1e-15 relative of torchdiffeq's backpropagation through the solver (its `odeint`; this is not the adjoint method, which differs by about 1e-6), 100 AdamW iterations with the same losses.
+`examples/neural_ode/` trains a neural ODE through an adaptive Dormand-Prince solver written as one `WhileLoop` (`dopri5.php`), against torchdiffeq (`reference.py`): Float64 trajectories within 3e-14, gradients within 1e-15 relative of torchdiffeq's backpropagation through the solver (its `odeint`; this is not the adjoint method, which differs by about 1e-6), 100 AdamW iterations with the same losses.
 
 ## Debugging
 
@@ -517,7 +553,7 @@ A layer whose norm weight has grown too large (here: made so on purpose):
 ```php
 $w = new Skein\safetensors\Weights($dir);
 $name = 'model.layers.1.input_layernorm.weight';
-$bad = (new Skein\Project(backend: 'reference'))->compute(new Skein\Graph([Skein\cast($w->get($name), DType::Float32) * 1e20]))[0];
+$bad = (new Skein\Project(backend: 'reference'))->compute(new Skein\Graph([new Skein\Cast($w->get($name), DType::Float32) * 1e20]))[0];
 $m = Skein\models\load($dir, weights: $w->withTensors([$name => $bad]));
 $g = $m->forward(8);
 $r = $g->findNonFinite(['tokens' => $tokens]);
@@ -537,17 +573,17 @@ first non-finite value: attention in layer.1.attention, after 51 operations
 The logits are all NaN; the finder says where it starts: the queries and keys of layer 1 are about 1e19, their products overflow the attention
 scores. `$g->withTaps(['layer.1.q', 'layer.1.attn_norm'])->compute(...)` then shows the values on the way there.
 
-**Indices out of range.** On ggml, `take()` of indices given as an input in host memory (token ids, say) throws before the run when one is out
+**Indices out of range.** On ggml, `Take` of indices given as an input in host memory (token ids, say) throws before the run when one is out
 of range, naming the index and the axis. Indices computed in the graph (or already on a device) are checked without a round trip to the host
 per step: each use is clamped into range for ggml's kernel and the ones that were not are flagged in the graph, read back with the outputs (a
-few bytes per use; one guard per index however many operations read it). Indices whose range the program shows (`arange()`, `topk()`'s
-indices, constants, and sums, slices and reshapes of those) need no guard when that range fits the axis. A flag above 0 throws a `ValueError` after the run ("take(): an index computed in the graph is out of range for
+few bytes per use; one guard per index however many operations read it). Indices whose range the program shows (`Arange`, `TopkValues`'s
+indices, constants, and sums, slices and reshapes of those) need no guard when that range fits the axis. A flag above 0 throws a `ValueError` after the run ("Skein\Take: an index computed in the graph is out of range for
 an axis of 12 (3 of them); this run's results are not valid"), and the outputs are not returned. The same holds for the start of a dynamic
-`slice()` / `update_slice()`, the rows of `set_rows()` and the targets of `cross_entropy()` (`attention_kv()`'s slots and positions are
+`Slice` / `UpdateSlice`, the rows of `SetRows` and the targets of `CrossEntropy` (`AttentionKv`'s slots and positions are
 checked before the run when they are in host memory). The
 reference backend throws at run time, and so does pjrt (its programs check their indices themselves). Two operations define what an index out
-of range does instead: `one_hot()` gives a row of zeros, and `cross_entropy()`'s decomposition (the reference, pjrt) a NaN loss for a target that
-is not a class; `set_rows()` with indices out of range is an error on ggml and writes nothing for them elsewhere.
+of range does instead: `OneHot` gives a row of zeros, and `CrossEntropy`'s decomposition (the reference, pjrt) a NaN loss for a target that
+is not a class; `SetRows` with indices out of range is an error on ggml and writes nothing for them elsewhere.
 
 ### Misuse and untrusted input
 
@@ -555,7 +591,7 @@ No input should crash the process: a wrong call is a PHP exception (`ValueError`
 gives. `tools/fuzz/misuse.sh <build> <out> [fast|full] [targets...]` checks it: seeded cases (`MISUSE_SEED`) of every operation with wrong dtypes,
 mismatched shapes, rank 0, ranks 7 and 9, empty and huge dimensions (beyond any device's memory), NaN and infinities, indices out of range given
 and computed, non-contiguous, offset and misaligned views and inputs on another device; of the PHP entry points (Graph, `compute()`,
-`computeInto()`, `withInputs()`, Input, grad(), the control operations, Project (`new Project()`, `add()`, the devices string), Trainer); and corrupt and truncated files for
+`computeInto()`, `withInputs()`, `withOperands()`, Input, grad(), the control operations, Project (`new Project()`, `add()`, the devices string), Trainer); and corrupt and truncated files for
 every loader (npy, npz, safetensors and its shard index, gguf, onnx, saved and Hugging Face model directories). Each target (the reference, each
 ggml device, pjrt) runs in a child process under a memory cap with a time limit per case: a crash, abort, hang, sanitizer report (`ASAN=<build
 of tools/asan.sh>`) or a result that differs from the reference's is reported as a bug. The fast set (about 1,700 cases) is part of the suites,
@@ -566,13 +602,13 @@ What it settled:
 - **Loaders** treat files as untrusted: header lengths, offsets, shapes and dtypes are checked against the file's length and each other (no
   overlap, sizes without integer overflow), a shard index names files inside its directory only, and a model directory needs a valid
   `config.json`. A file rewritten in place is read again (the cache key includes the inode and a hash of its first and last 64 KiB).
-- **NaN** propagates through `max()` and `maximum()`; `argmax()` / `argmin()` give the first NaN (NumPy's, torch's); `topk()` and
-  `sort()` order NaN above +inf, except `topk()` on ggml, whose sort cannot place NaN: an error after the run there (ordering it as the
-  reference does cost a 27B's decode 5 to 10%). `pow()`, `floor_divide()` and `remainder()` follow C and NumPy at infinities and NaN (`x // inf` is 0 or -1,
+- **NaN** propagates through `Max` and `Maximum`; `Argmax` / `Argmin` give the first NaN (NumPy's, torch's); `TopkValues` and
+  `Sort` order NaN above +inf, except `TopkValues` on ggml, whose sort cannot place NaN: an error after the run there (ordering it as the
+  reference does cost a 27B's decode 5 to 10%). `Pow`, `FloorDivide` and `Remainder` follow C and NumPy at infinities and NaN (`x // inf` is 0 or -1,
   `x % inf` x or inf, `1 ** nan` 1).
 - **Integers narrower than Int32** wrap in their dtype on every backend (`-UInt8(8)` is 248). ggml holds Int64 as Int32: an Int64 input
   beyond Int32 is refused, and integers computed beyond 2^24 are as exact as Float32.
-- **ggml on GPUs**: the order of equal values' indices in `sort()`, `argsort()` and `topk()` is the device's (the values are the same, and so
+- **ggml on GPUs**: the order of equal values' indices in `Sort`, `Argsort` and `TopkValues` is the device's (the values are the same, and so
   are the elements the indices pick).
 - **Sizes**: a value of more than 2^40 elements is refused on ggml and pjrt (more than any device holds; XLA fused some such broadcasts
   into reductions, and crashed or hung on others), and the reference backend refuses a value larger than the machine's memory before it is

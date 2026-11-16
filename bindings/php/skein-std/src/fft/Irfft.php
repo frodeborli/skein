@@ -1,0 +1,35 @@
+<?php
+namespace Skein\fft;
+
+use Buffers\Tensor;
+use Skein\{Concat, Expression, Flip, Slice};
+use function Skein\fft\internal\{dft, from_last, scale, to_last};
+
+/**
+ * The inverse of Rfft: the real signal of length $n (default 2 (m - 1), m the input's length) whose spectrum is the Hermitian extension of the
+ * n/2 + 1 given frequencies (the imaginary parts of the zero and the Nyquist frequency do not count, as in numpy)
+ */
+final class Irfft extends Expression
+{
+    public function __construct(Tensor|Expression $re, Tensor|Expression|null $im = null, ?int $n = null, int $axis = -1, string $norm = 'backward')
+    {
+        $nd = $re->ndim;
+        $m = $re->shape[$axis < 0 ? $axis + $nd : $axis];
+        $n ??= 2 * ($m - 1);
+        $h = intdiv($n, 2) + 1;
+        $r = to_last($re, $axis, $h);
+        $i = $im === null ? $r * 0 : to_last($im, $axis, $h);
+        /* X[k] for k > n/2 is conj(X[n - k]): the frequencies 1 .. (n - 1) / 2, reversed */
+        $keep = array_fill(0, $nd - 1, [null, null]);
+        $tail = intdiv($n - 1, 2);
+        if ($tail > 0) {
+            $rr = new Flip(new Slice($r, [...$keep, [1, 1 + $tail]]), [$nd - 1]);
+            $ri = new Flip(new Slice($i, [...$keep, [1, 1 + $tail]]), [$nd - 1]);
+            $r = new Concat([$r, $rr], $nd - 1);
+            $i = new Concat([$i, -$ri], $nd - 1);
+        }
+        [$xr] = dft($r, $i, 1);
+        $f = scale($n, $norm, true);
+        parent::__construct(from_last($f != 1.0 ? $xr * $f : $xr, $axis));
+    }
+}

@@ -1,5 +1,8 @@
 # ggml backend: notes
 
+Operations are written here by their name in the operation table (`take`, `set_rows`, `rms_norm_grad`, ...): the name `$e->op` and `op_schema()` give. Since round 61
+each is a class, `Op::Take` being `Skein\Take`, `Op::SetRows` `Skein\SetRows`; no function of that name exists any more. Notes of earlier rounds keep their wording.
+
 ## The first measurement (round 10, before the plugin): ggml's matrix-vector product at the 27B's shapes
 
 `bench-gemv.c` (built against ggml from llama.cpp's tree with CUDA and Vulkan, on the RTX 3090): one row of x (Float32) times a weight, eight products in one
@@ -192,7 +195,7 @@ Float16 once (its own products quantise the activation) and is CPU-bound at abou
 ## Round 14: Float32 activations, the sliding window, ggml-cuda, ggml-cpu
 
 GGUF models are built as llama.cpp defines them: Float32 activations, Float16 key/value caches (`CausalLM::$cacheDtype`). Gemma 3's local
-layers attend over their window (`attention_kv(..., window: 512)`). Steady decode tok/s; tokens against llama.cpp's CPU build (32 or 24 steps);
+layers attend over their window (`new AttentionKv(..., window: 512)`). Steady decode tok/s; tokens against llama.cpp's CPU build (32 or 24 steps);
 llama.cpp from round 13 (CUDA, Vulkan: `llama-bench -ngl 99`), CPU `llama-bench -ngl 0 -t 8` on the 2 x 14-core Xeon E5-2697 v3:
 
 | model (file) | nodes/step | tokens vs llama.cpp | ggml-vulkan | ggml-cuda | ggml-cpu (8 thr.) | llama.cpp CUDA | Vulkan | CPU |
@@ -258,7 +261,7 @@ NVML memory reporting has its fallback already (process_mem fails without NVML: 
 ## Round 15: llama.cpp's numerics as a model definition
 
 `Skein\models\load($gguf, numerics: 'llama.cpp')` quantises the activation of each product with a Q8_0, Q4_K, Q5_K or Q6_K weight to Q8_1
-(`Skein\quantize()`, quantize_row_q8_1_ref bit for bit); the default stays exact. Why those four types: ggml-cuda's MMVQ for them is the
+(`new Cast($x, 'q8_1')`, once `Skein\quantize()`; quantize_row_q8_1_ref bit for bit); the default stays exact. Why those four types: ggml-cuda's MMVQ for them is the
 product of the two dequantised operands (integer dot products, the K-quants' minimums times the integer sum of q); for Q4_0, Q4_1, Q5_0 and
 Q5_1 it uses the float sum of the unquantised activation for the offsets, and its MMQ (more than 8 rows) does that for Q4_K/Q5_K too:
 not a product of dequantised operands, so not part of the definition. The plugin holds a Q8_1 value as ggml's Q8_0, made by ggml's own
@@ -270,7 +273,7 @@ x * (127 / amax) and round half to even, where the reference computes x * (1 / d
 the scaled value is within a Float32 ulp of a half-integer a q differs by one, and that element of the activation by d. The Mac bring-up's case
 (K 6912, N 256, T 16, scale 2000, Q8_0 weight): x = -1617.33203 in a block of amax 1965.5614, x * (127 / amax) = -104.5 in Float32 (-104.500000776
 exactly): ggml-cpu and ggml-vulkan q = -104, the reference -105, the product 1.7e-4 of the largest off (deterministic, Linux and macOS alike;
-ggml-vulkan has 3 such q in that activation, ggml-cuda none). This is the "rounds a q the other way" of `Skein\quantize()`'s contract (relative
+ggml-vulkan has 3 such q in that activation, ggml-cuda none). This is the "rounds a q the other way" of the contract of `Cast` to q8_1 (`Skein\quantize()` until round 61) (relative
 1e-3 of the largest result), not a requantisation error. Kept rather than replaced by exact ops in the graph: the reference's q needs each block's
 maximum in front of every product, and llama.cpp's own activations are these device quantisers' (numerics "llama.cpp" stays what llama.cpp does). ggml-cpu
 does the same for weights whose dot type is Q8_0 or Q8_1; its K-quants quantise to 256-element Q8_K blocks, which cannot hold these values:

@@ -8,7 +8,7 @@ SKEIN_PROFILE=none
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
-use function Skein\{matmul, softmax, layer_norm};
+use Skein\{MatMul, Softmax};
 
 function zeros(array $shape): Buffers\Tensor { return Buffer::fromString(str_repeat("\0", array_product($shape) * 4))->view(DType::Float32, $shape); }
 $sim = [
@@ -18,7 +18,7 @@ $sim = [
 $w = [zeros([64, 64]), zeros([64, 64])];
 $make = function () use ($w, $sim) {
     $h = new Input('x', DType::Float32, ['batch', 64]);
-    foreach ($w as $m) $h = softmax(matmul($h, $m), -1);
+    foreach ($w as $m) $h = new Softmax(new MatMul($h, $m), -1);
     return new Graph(['y' => $h]);
 };
 $x = zeros([3, 64]);

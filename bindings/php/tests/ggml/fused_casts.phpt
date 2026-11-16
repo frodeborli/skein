@@ -6,9 +6,10 @@ ggml: placement() reports the casts the plugin absorbs into their readers (a Flo
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
+use Skein\{Cast, MatMul};
 $x = new Input('x', DType::Float16, [1, 64]); $w = new Input('w', DType::Float32, [64, 32]);
-$graph = new Graph(['y' => Skein\matmul(Skein\cast(Skein\quantize(Skein\cast($x, DType::Float32)), DType::Float32), $w)]);
-$in = ['x' => Skein\cast(Buffer::fromString(pack('g*', ...array_map(fn($k) => sin($k), range(1, 64))))->view(DType::Float32, [1, 64]), DType::Float16)->compute(),
+$graph = new Graph(['y' => new MatMul(new Cast(new Cast(new Cast($x, DType::Float32), 'q8_1'), DType::Float32), $w)]);
+$in = ['x' => (new Cast(Buffer::fromString(pack('g*', ...array_map(fn($k) => sin($k), range(1, 64))))->view(DType::Float32, [1, 64]), DType::Float16))->compute(),
     'w' => Buffer::fromString(pack('g*', ...array_map(fn($k) => cos($k), range(1, 64 * 32))))->view(DType::Float32, [64, 32])];
 $want = (new Project(backend: 'reference'))->compute($graph, $in)[0]->jsonSerialize()[0];
 foreach (Skein\backends()['ggml'] as $d) {

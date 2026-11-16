@@ -6,7 +6,7 @@ ggml: a block-quantised weight that a plan dequantises when it is made (a produc
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\{quantized, cast, matmul, permute_dims};
+use Skein\{Cast, MatMul, PermuteDims, Quantized};
 
 $K = 4096; $N = 4096;
 mt_srand(5);
@@ -15,8 +15,8 @@ $blk = '';
 for ($i = 0; $i < 34 * 64; $i++) $blk .= chr(mt_rand(0, 255));
 for ($b = 0; $b < 64; $b++) $blk[$b * 34 + 1] = chr(mt_rand(0, 255) & 0x2B);   // small finite Float16 scales
 $bytes = str_repeat($blk, $nb / 64);
-$w = quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), 'q8_0', [$N, $K]);
-$g = new Graph(['y' => matmul(new Input('x', DType::Float16, ['batch', $K]), permute_dims(cast($w, DType::Float16), [1, 0]))]);
+$w = new Quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), 'q8_0', [$N, $K]);
+$g = new Graph(['y' => new MatMul(new Input('x', DType::Float16, ['batch', $K]), new PermuteDims(new Cast($w, DType::Float16), [1, 0]))]);
 $pg = new Project(backend: 'ggml', options: ['device' => Skein\backends()['ggml'][0]]);
 $ms = [];
 foreach ([1, 2, 3] as $T) {

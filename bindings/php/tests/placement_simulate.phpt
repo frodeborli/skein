@@ -8,11 +8,11 @@ SKEIN_PROFILE=none
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
-use function Skein\matmul;
+use Skein\{Cast, MatMul, Take};
 
 function zeros(array $shape): Buffers\Tensor { return Buffer::fromString(str_repeat("\0", array_product($shape) * 4))->view(DType::Float32, $shape); }
 $h = new Input('x', DType::Float32, ['n', 1024]);
-for ($i = 0; $i < 12; $i++) $h = matmul($h, zeros([1024, 1024])) + 1.0;   // 12 layers of 4 MB
+for ($i = 0; $i < 12; $i++) $h = new MatMul($h, zeros([1024, 1024])) + 1.0;   // 12 layers of 4 MB
 $g = (new Graph(['y' => $h]))->withDimensions(['n' => [1, 1, 8]]);
 $sim = [
     'cuda24' => ['kind' => 'cuda', 'memory' => '24G', 'backend' => 'ggml', 'bw_gbps' => 900, 'link_gbps' => 24, 'matmul_gflops' => ['f32' => 30000, 'f16' => 60000, 'i8' => 60000]],
@@ -42,12 +42,12 @@ try {
 // int4 weights are packed: 2048 x 1024 elements are 1 MB (they were counted as a byte each: the 27B AWQ model looked twice its size)
 $w4 = Buffer::fromString(str_repeat("\0", 2048 * 1024 / 2))->view(DType::Int4, [2048, 1024]);
 $i4 = new Input('i4', DType::Int64, [1]);
-$p4 = (new Skein\Project(backend: 'auto', options: ['devices' => ['cuda24'], 'simulate' => $sim]))->placement((new Graph(['y' => Skein\cast(Skein\take($w4, $i4, 0), DType::Float32)])));
+$p4 = (new Skein\Project(backend: 'auto', options: ['devices' => ['cuda24'], 'simulate' => $sim]))->placement((new Graph(['y' => new Cast(new Take($w4, $i4, 0), DType::Float32)])));
 echo 'int4 weights: ', $p4['stages'][0]['weights'] / 1024, " KB\n";
 // a cast of weights is folded when loading: it counts as weights in the new dtype, not as activations (the 27B's lm_head bf16 -> fp16 was 2.37 GB of activations)
 $wb = Buffer::fromString(str_repeat("\0", 1024 * 1024 * 2))->view(DType::BFloat16, [1024, 1024]);
 $xb = new Input('xb', DType::Float16, [1, 1024]);
-$pb = (new Skein\Project(backend: 'auto', options: ['devices' => ['cuda24'], 'simulate' => $sim]))->placement((new Graph(['y' => matmul($xb, Skein\cast($wb, DType::Float16))])));
+$pb = (new Skein\Project(backend: 'auto', options: ['devices' => ['cuda24'], 'simulate' => $sim]))->placement((new Graph(['y' => new MatMul($xb, new Cast($wb, DType::Float16))])));
 echo 'cast weights: ', $pb['stages'][0]['weights'] / 2**20, ' MB, activations under 1 MB: ', var_export($pb['stages'][0]['activations'] < 2**20, true), "\n";
 // the faster device gets as many layers as it holds, the other the rest (the chain of the cheapest blocks put more there than it holds:
 // the search moves only what does not fit)

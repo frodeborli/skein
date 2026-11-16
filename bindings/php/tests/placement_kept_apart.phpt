@@ -10,7 +10,8 @@ memory_limit=-1
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
-use function Skein\{matmul, take, grad, adamw, sum, cast};
+use function Skein\grad;
+use Skein\{Adamw, Cast, MatMul, Sum, Take};
 
 function zeros(array $shape, DType $t = DType::Float32): Buffers\Tensor { return Buffer::fromString(str_repeat("\0", array_product($shape) * $t->byteSize()))->view($t, $shape); }
 $sim = [
@@ -30,8 +31,8 @@ function show(Graph $g, array $devices, array $sim, array $more = []): void
 echo "-- inference: a 128 MB embedding table given as an input, 12 layers of 4 MB (a lookup at the start: program-order stages already put it apart)\n";
 $tok = new Input('tokens', DType::Int64, ['n']);
 $table = new Input('embed', DType::Float32, [32768, 1024]);
-$h = take($table, $tok, 0);
-for ($i = 0; $i < 12; $i++) $h = matmul($h, zeros([1024, 1024])) + 1.0;
+$h = new Take($table, $tok, 0);
+for ($i = 0; $i < 12; $i++) $h = new MatMul($h, zeros([1024, 1024])) + 1.0;
 $g = (new Graph(['y' => $h]))->withDimensions(['n' => [1, 1, 8]]);
 show($g, ['fast', 'old', 'host'], $sim);                                  // everything fits the fast card
 show($g, ['fast' => '60M', 'old' => '1G'], $sim);                          // the layers fit it, the table does not
@@ -41,13 +42,13 @@ echo "-- training: 8 weights (Float32, used as Float16) with Adam, 4096 tokens\n
 $x = new Input('x', DType::Float32, [4096, 1024]);
 $ws = [];
 $h = $x;
-for ($i = 0; $i < 8; $i++) { $ws["w$i"] = new Input("w$i", DType::Float32, [1024, 1024]); $h = cast(matmul($h, cast($ws["w$i"], DType::Float16)), DType::Float32); }
-$loss = sum($h);
+for ($i = 0; $i < 8; $i++) { $ws["w$i"] = new Input("w$i", DType::Float32, [1024, 1024]); $h = new Cast(new MatMul($h, new Cast($ws["w$i"], DType::Float16)), DType::Float32); }
+$loss = new Sum($h);
 $gr = grad($loss, $ws);
 $out = ['loss' => $loss];
 $t = new Input('t', DType::Float32, []);
 foreach ($ws as $n => $w) {
-    [$out[$n], $out["m.$n"], $out["v.$n"]] = adamw($w, $gr[$n], new Input("m.$n", DType::Float32, [1024, 1024]), new Input("v.$n", DType::Float32, [1024, 1024]), $t);
+    [$out[$n], $out["m.$n"], $out["v.$n"]] = array_values((new Adamw($w, $gr[$n], new Input("m.$n", DType::Float32, [1024, 1024]), new Input("v.$n", DType::Float32, [1024, 1024]), $t))->results);
 }
 $g = new Graph($out);
 show($g, ['fast', 'old', 'host'], $sim);

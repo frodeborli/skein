@@ -1,5 +1,8 @@
 # pjrt backend: notes
 
+Operations are written here by their name in the operation table (`take`, `scatter_add`, `scan`, ...): the name `$e->op` and `op_schema()` give. Since round 61
+each is a class, `Op::Take` being `Skein\Take`; no function of that name exists any more. Notes of earlier rounds keep their wording.
+
 ## Setup (round 19)
 
 - The plugin: XLA's CUDA PJRT plugin from the `jax-cuda12-pjrt` wheel (0.12.0.1, `jax_plugins/xla_cuda12/xla_cuda_plugin.so`), with the CUDA 12.9 / cuDNN 9.28
@@ -170,7 +173,7 @@ The LoRA's peak grows by 240 MiB although less is in use: the plan compiles the 
 first in-place run, and the second compile's autotuning has the peak (the adapters themselves are 23 MB). Compiling the plain executable only
 when a run needs it would remove that.
 
-**Sharding** (SPMD, Shardy). `Skein\shard($x, $axes)` is a named operation: x itself, laid out over a device mesh, `$axes` per dimension the
+**Sharding** (SPMD, Shardy). `new Skein\Shard($x, $axes)` is a named operation: x itself, laid out over a device mesh, `$axes` per dimension the
 mesh axis it is split along (or null). It is the identity on every backend but this one, with the option `mesh` (`'4'`, `'2x2'`: the axes'
 sizes). The module gets `sdy.mesh @mesh = <["a0"=2, "a1"=2]>` and `mhlo.num_partitions`; a shard of an argument (an input or a captured
 tensor) is that argument's `sdy.sharding`, a shard that is a result is that result's, any other is an `sdy.sharding_constraint`; arguments
@@ -182,7 +185,7 @@ plugin has the devices. Project::stats() says `partitions`.
 
 Checked: the graphs of `tests/pjrt-cpu/sharding.phpt` (data parallel loss and gradient, a column split, a row split with its all-reduce,
 Megatron's SwiGLU MLP (gate and up by columns, down by rows), a 2x2 mesh with a constraint inside) and one data-parallel training step of the
-tiny Llama (forward, backward, AdamW; `CausalLM::forward($t, $batch)`, the batch of 8 split over 4 devices by `withInputs()` of shard()s of
+tiny Llama (forward, backward, AdamW; `CausalLM::forward($t, $batch)`, the batch of 8 split over 4 devices by `withInputs()` of `Shard`s of
 the tokens and targets). Each module, as the backend writes it (SKEIN_PJRT_DUMP_DIR, with the arguments of its first run), compiled by XLA's
 CPU client with 4 host devices (JAX's `xla_force_host_platform_device_count`) and with one, on the same arguments (`tools/spmd_check.py`):
 
@@ -217,7 +220,7 @@ off) and an empty autotune cache; "warm": the executable from the disk cache. to
 **The plain executable compiled at its first use.** A plan whose runs all donate (AdamW::step(): computeInto) compiled the plain executable
 for nothing; it is now compiled when a run needs it. The BF16 LoRA's peak: 3478 -> 3205 MiB (round 21: 3580).
 
-**Repeated layers as one loop: scan.** A named operation (`sk_scan`, `Skein\scan_loop()`, skein-std `Skein\scan()`): the body is one
+**Repeated layers as one loop: scan.** A named operation (`sk_scan`, `new Skein\Scan(...)`; before round 61 `Skein\scan_loop()` and skein-std's `Skein\scan()`): the body is one
 iteration's expressions over its own Inputs (carries, a row of each stacked tensor, the values read from outside, hoisted out as operands). Its
 meaning is its unrolling (the decomposition: every other backend runs that); this backend claims it and emits one `stablehlo.while` (counter,
 carries, the stacked operands, the invariants, the stacked results; rows by `dynamic_slice`, results by `dynamic_update_slice`). grad() of it is a
@@ -409,7 +412,7 @@ the values of the run (a slice from a position that is an input, `arange()` to a
 Run-time checks are on: an index out of range in `take()` and `scatter_add()`, an `update_slice()` region that does not fit at a start that is a
 value of the run, an integer to a negative power. Each kind is a 0-d Bool, the module's last result is the vector of them, and `pj_run` fails
 the run with the message of the first that is false (SK_E_VALUE, as the reference backend). Before, XLA clamped the index or moved the start
-and the result was silently wrong. A check inside a `scan_loop()`, a `while_loop_op()` body or a `cond_op()` branch is a carry of the loop
+and the result was silently wrong. A check inside a `Scan`, a `WhileLoop` body or a `Cond` branch is a carry of the loop
 (and-ed per iteration) or a result of the `stablehlo.if` (the branch that does not run gives true); a while_loop's predicate that needs one is
 refused (a cond region has no results). A failed check writes no destination of computeInto (round 40). A donating run (computeInto in
 place) of a program with checks first runs the checks alone (the same module with the checks as its only result, which XLA cuts down to

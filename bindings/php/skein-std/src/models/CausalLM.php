@@ -2,9 +2,8 @@
 namespace Skein\models;
 
 use Buffers\{Buffer, DType, Tensor};
-use Skein\{Expression, Graph, Input};
+use Skein\{Cast, Expression, Graph, Input, MatMul, PermuteDims, Reshape, Silu, Slice};
 use Skein\safetensors\Weights;
-use function Skein\{cast, matmul, permute_dims, take, reshape, silu};
 
 /**
  * A decoder-only language model built by hand from its weights: the base of the architectures in this package. A model is a recipe: `decoder()` returns the Graph that runs T new
@@ -45,7 +44,7 @@ abstract class CausalLM
     public bool $scanLayers = false;
 
     /** activation checkpointing in forward(): each layer keeps only its input for the backward pass and computes the rest again there (less memory,
-     *  about a third more work). Llama-like models: the layers as one scan (it implies the scan); Qwen3.5: each layer on its own (checkpoint()).
+     *  about a third more work). Llama-like models: the layers as one scan (it implies the scan); Qwen3.5: each layer on its own (Skein\Checkpoint).
      *  checkpointable() says whether the model has it */
     public bool $checkpointLayers = false;
 
@@ -93,7 +92,7 @@ abstract class CausalLM
      * @param string $numerics "auto": per device, under prefer 'speed' llama.cpp's where the device has integer products of quantised
      *        activations (ggml-cuda, ggml-cpu), exact elsewhere and under the other values of prefer (resolved per device by libskein: the graph's setting
      *        'numerics', each pipeline stage its own); "exact": a product with a block-quantised weight multiplies the dequantised weight by the activation as it is; "llama.cpp":
-     *        the activation is quantised to Q8_1 first (Skein\quantize()) where llama.cpp's integer products do that and their arithmetic is the product of
+     *        the activation is quantised to Q8_1 first (new Cast($x, 'q8_1')) where llama.cpp's integer products do that and their arithmetic is the product of
      *        the two dequantised operands: weights in Q8_0, Q4_K, Q5_K and Q6_K (ggml-cuda's MMVQ for every batch; its MMQ, for more than 8 rows, sums
      *        the activation's unquantised values for the minimums of Q4_K and Q5_K: a backend runs those as the definition says, not as MMQ). Q4_0, Q4_1,
      *        Q5_0 and Q5_1 keep the float activation: llama.cpp folds their offsets with the float sum of the activation, which is no product of
@@ -125,8 +124,19 @@ abstract class CausalLM
         $this->settings->values = ['project' => $project, 'name' => $name, 'rank' => $rank, 'slots' => $slots, 'devices' => $devices] + $settings;
     }
 
-    /** "exact", "llama.cpp", or "auto" (the model's graphs carry the activation quantisations and the setting 'numerics' resolves them per device) */
-    public protected(set) string $numerics;
+    /** "exact", "llama.cpp", or "auto" (the model's graphs carry the activation quantisations and the setting 'numerics' resolves them per device); read as $model->numerics (__get) */
+    protected string $numerics;
+
+    /** $numerics, read-only outside the class (withNumerics() gives a copy with other numerics) */
+    public function __get(string $name): string
+    {
+        return $name === 'numerics' ? $this->numerics : throw new \Error('Undefined property: ' . static::class . '::$' . $name);
+    }
+
+    public function __isset(string $name): bool
+    {
+        return $name === 'numerics';
+    }
 
     /** the model's runtime and settings (the constructor's); copies of the model share them */
     private Settings $settings;
@@ -302,13 +312,13 @@ abstract class CausalLM
     private function q8(Tensor|Expression $x): Tensor|Expression
     {
         $this->quantised ??= new \WeakMap();   // (one quantisation of an activation that several products read: q, k and v; gate and up)
-        return $this->quantised[$x] ??= cast(\Skein\quantize($this->dtype === DType::Float32 ? $x : cast($x, DType::Float32)), $this->dtype);
+        return $this->quantised[$x] ??= new Cast(new Cast($this->dtype === DType::Float32 ? $x : new Cast($x, DType::Float32), 'q8_1'), $this->dtype);
     }
 
     /** new keys or values in the dtype of the caches (as they are when it is the compute dtype) */
     protected function toCache(Expression $x): Expression
     {
-        return $this->cacheDtype === $this->dtype ? $x : cast($x, $this->cacheDtype);
+        return $this->cacheDtype === $this->dtype ? $x : new Cast($x, $this->cacheDtype);
     }
 
     public function vocabSize(): int
@@ -418,7 +428,7 @@ abstract class CausalLM
     public function embed(int $token): Tensor
     {
         $row = $this->weights->row($this->embeddingName(), $token);
-        return cast(reshape($row, [1, 1, $this->hiddenSize()]), $this->dtype)->compute();
+        return (new Cast(new Reshape($row, [1, 1, $this->hiddenSize()]), $this->dtype))->compute();
     }
 
     abstract protected function embeddingName(): string;
@@ -443,10 +453,10 @@ abstract class CausalLM
         if ($this->weights->has($this->real($this->prefix . $p . 'gate_up_proj.weight'))) {   // the gate and up products fused (Phi-3): the first half the gate
             $gu = $this->linear($x, $p . 'gate_up_proj');
             $f = intdiv((int)$gu->shape[$gu->ndim - 1], 2);
-            $h = silu(\Skein\slice($gu, [[null, null], [null, null], [0, $f]])) * \Skein\slice($gu, [[null, null], [null, null], [$f, 2 * $f]]);
+            $h = new Silu(new Slice($gu, [[null, null], [null, null], [0, $f]])) * new Slice($gu, [[null, null], [null, null], [$f, 2 * $f]]);
             return $this->linear($h, $p . 'down_proj');
         }
-        $h = silu($this->linear($x, $p . 'gate_proj')) * $this->linear($x, $p . 'up_proj');
+        $h = new Silu($this->linear($x, $p . 'gate_proj')) * $this->linear($x, $p . 'up_proj');
         return $this->linear($h, $p . 'down_proj');
     }
 
@@ -457,10 +467,10 @@ abstract class CausalLM
             // ggml's integer product of the weight's blocks (exact numerics there make the weight dense: a 4-bit 27B does not fit on a 24 GB card)
             $y = Quantized::linear($this->weights, $this->prefix . $name, in_array($this->numerics, ['mixed', 'auto'], true) && is_object($x) ? $this->q8($x) : $x, $this->dtype);
         } elseif ($this->weights->has($this->real($this->prefix . $name . '.weight')) && $this->productDtype) {   // (autocast: the operands rounded to it, the result in it)
-            $y = matmul(cast($x, $this->productDtype), permute_dims(cast($this->w($name . '.weight'), $this->productDtype), [1, 0]));
-            $y = $this->weights->has($this->real($this->prefix . $name . '.bias')) ? $y + cast($this->w($name . '.bias'), $this->productDtype) : $y;
+            $y = new MatMul(new Cast($x, $this->productDtype), new PermuteDims(new Cast($this->w($name . '.weight'), $this->productDtype), [1, 0]));
+            $y = $this->weights->has($this->real($this->prefix . $name . '.bias')) ? $y + new Cast($this->w($name . '.bias'), $this->productDtype) : $y;
         } elseif ($this->weights->has($this->real($this->prefix . $name . '.weight'))) {
-            $y = matmul($this->act($x, $this->prefix . $name . '.weight'), permute_dims($this->w($name . '.weight'), [1, 0]));
+            $y = new MatMul($this->act($x, $this->prefix . $name . '.weight'), new PermuteDims($this->w($name . '.weight'), [1, 0]));
             $y = $this->weights->has($this->real($this->prefix . $name . '.bias')) ? $y + $this->w($name . '.bias') : $y;   // (Qwen2's q, k, v biases)
         } else {
             $y = Quantized::linear($this->weights, $this->prefix . $name, $x, $this->dtype);

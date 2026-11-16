@@ -8,46 +8,47 @@ require __DIR__ . '/helpers.inc';
 require __DIR__ . '/grad.inc';
 use Buffers\{Buffer, DType};
 use Skein\Input;
-use function Skein\{grad, sum, mul, exp, less, where, cast, take, topk, floor_divide, rms_norm, quantize, quantized, matmul, permute_dims, op_schema};
+use function Skein\{grad, op_schema};
+use Skein\{Cast, Exp, FloorDivide, Less, MatMul, Mul, PermuteDims, Quantized, RmsNorm, Sum, Take, Where};
 
 function G($e, array $in): string { return S(gfd_compute($e, $in)); }   /* (a gradient need not read every input) */
 $x = new Input('x', DType::Float64, [3]);
 $xv = ['x' => T(DType::Float64, [3], [0.5, -1.0, 2.0])];
 // the keys are kept; the seed scales; a value y does not depend on gets zeros
 $w = T(DType::Float64, [3], [1, 2, 3]);
-$g = grad(sum(mul($x, $x)), ['a' => $x, 7 => $w]);
+$g = grad(new Sum(new Mul($x, $x)), ['a' => $x, 7 => $w]);
 echo json_encode(array_keys($g)), ' ', G($g['a'], $xv), ' ', G($g[7], $xv), "\n";
-echo G(grad(mul($x, 3.0), [$x], T(DType::Float64, [3], [1, 10, 100]))[0], $xv), "\n";
-echo G(grad(sum(exp($w)), [$x])[0], $xv), "\n";
+echo G(grad(new Mul($x, 3.0), [$x], T(DType::Float64, [3], [1, 10, 100]))[0], $xv), "\n";
+echo G(grad(new Sum(new Exp($w)), [$x])[0], $xv), "\n";
 // the gradient has the dtype of the value; Float32 values
 $x32 = new Input('x', DType::Float32, [3]);
-$g = grad(sum(cast($x32, DType::Float64) * 2.0), [$x32])[0];
+$g = grad(new Sum(new Cast($x32, DType::Float64) * 2.0), [$x32])[0];
 echo $g->dtype->name, ' ', G($g, ['x' => T(DType::Float32, [3], [1, 2, 3])]), "\n";
 // comparisons, integer arithmetic, indices pass no gradient: where's condition, take's indices, topk's indices, floor_divide
-$y = sum(where(less($x, 0.0), 1.0, 2.0)) + sum(cast(topk($x, 2)[1], DType::Float64)) + sum(cast(floor_divide(cast($x, DType::Int64), 2), DType::Float64));
+$y = new Sum(new Where(new Less($x, 0.0), 1.0, 2.0)) + new Sum(new Cast(new Skein\TopkIndices($x, 2), DType::Float64)) + new Sum(new Cast(new FloorDivide(new Cast($x, DType::Int64), 2), DType::Float64));
 echo G(grad($y, [$x])[0], $xv), "\n";
-echo G(grad(sum(take($w, cast(less($x, 1.0), DType::Int64))), [$x])[0], $xv), "\n";
+echo G(grad(new Sum(new Take($w, new Cast(new Less($x, 1.0), DType::Int64))), [$x])[0], $xv), "\n";
 // with respect to an intermediate value; through a named operation
-$h = mul($x, 2.0);
-$g = grad(sum(rms_norm($h)), [$h, $x]);
+$h = new Mul($x, 2.0);
+$g = grad(new Sum(new RmsNorm($h)), [$h, $x]);
 echo G($g[0], $xv), ' ', G($g[1], $xv), "\n";
 // quantising to Q8_1 is straight-through; a block-quantised weight is frozen: no gradient to it, the activation's flows through its dequantisation
 $x2 = new Input('x', DType::Float32, [1, 32]);
-$xq = cast(quantize($x2), DType::Float32);
+$xq = new Cast(new Cast($x2, 'q8_1'), DType::Float32);
 $v2 = ['x' => T(DType::Float32, [1, 32], range(1, 32))];
-echo G(grad(sum(mul($xq, 2.0)), [$x2])[0], $v2), "\n";
+echo G(grad(new Sum(new Mul($xq, 2.0)), [$x2])[0], $v2), "\n";
 $blk = pack('v', 0x3800) . str_repeat(chr(2), 32);   /* q8_0: a Float16 scale (0.5), then 32 Int8 (2): every value 1.0 */
-$W = quantized(Buffer::fromString($blk . $blk)->view(DType::UInt8, [68]), 'q8_0', [2, 32]);
-$y = sum(matmul($x2, permute_dims(cast($W, DType::Float32), [1, 0])));
+$W = new Quantized(Buffer::fromString($blk . $blk)->view(DType::UInt8, [68]), 'q8_0', [2, 32]);
+$y = new Sum(new MatMul($x2, new PermuteDims(new Cast($W, DType::Float32), [1, 0])));
 echo G(grad($y, [$x2])[0], $v2), "\n";
 echo E(fn() => grad($y, [$W])), "\n";
 // errors
-echo E(fn() => grad(sum(cast($x, DType::Int64)), [$x])), "\n";
-echo E(fn() => grad(sum($x), [cast($x, DType::Int32)])), "\n";
-echo E(fn() => grad(sum($x), [5])), "\n";
+echo E(fn() => grad(new Sum(new Cast($x, DType::Int64)), [$x])), "\n";
+echo E(fn() => grad(new Sum($x), [new Cast($x, DType::Int32)])), "\n";
+echo E(fn() => grad(new Sum($x), [5])), "\n";
 // with respect to a named operation's result
-$r = rms_norm($x);
-echo G(grad(sum($r) * 2.0, [$r])[0], []), "\n";
+$r = new RmsNorm($x);
+echo G(grad(new Sum($r) * 2.0, [$r])[0], []), "\n";
 // every operation documents its rule
 foreach (['reshape', 'slice', 'cast', 'take', 'max', 'less', 'topk', 'rms_norm', 'attention_kv', 'matmul_nbits'] as $op) echo "$op: ", op_schema($op)['gradient'], "\n";
 --EXPECT--

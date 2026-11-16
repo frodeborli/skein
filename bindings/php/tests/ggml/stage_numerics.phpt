@@ -8,7 +8,7 @@ if (!array_filter($d, fn($x) => str_contains($x, 'vulkan') || str_contains($x, '
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\{quantize, cast, matmul, mul, tanh, sigmoid, add, maximum};
+use Skein\{Add, Cast, MatMul, Maximum, Mul, Sigmoid, Tanh};
 
 $devs = Skein\backends()['ggml'];
 $q = array_values(array_filter($devs, fn($x) => str_contains($x, 'cuda') || str_contains($x, 'cpu')))[0];
@@ -25,9 +25,9 @@ $wv = [];
 for ($k = 0; $k < $K; $k++) for ($n = 0; $n < 32; $n++) $wv[] = $k % 32 === 0 ? 0.0 : 1.0;
 $w = Buffer::fromString(pack('g*', ...$wv))->view(DType::Float32, [$K, 32]);
 $x = new Input('x', DType::Float32, ['batch', $K]);
-$Q = fn($v) => cast(quantize($v), DType::Float32);
-$a = tanh(mul(matmul($Q(mul($x, 1.0)), $w), 0.01));                 // stage 0 (pinned by tanh): 0 quantised, tanh(0.186) exact
-$b = sigmoid(add(mul(matmul($Q(mul(maximum($x, 0.0), 2.0)), $w), 0.01), $a)); // stage 1 (pinned by maximum and sigmoid): its product 0 quantised, 0.372 exact
+$Q = fn($v) => new Cast(new Cast($v, 'q8_1'), DType::Float32);
+$a = new Tanh(new Mul(new MatMul($Q(new Mul($x, 1.0)), $w), 0.01));                 // stage 0 (pinned by tanh): 0 quantised, tanh(0.186) exact
+$b = new Sigmoid(new Add(new Mul(new MatMul($Q(new Mul(new Maximum($x, 0.0), 2.0)), $w), 0.01), $a)); // stage 1 (pinned by maximum and sigmoid): its product 0 quantised, 0.372 exact
 $g = new Graph(['a' => $a, 'b' => $b]);
 $p = new Project(backend: 'auto', options: ['devices' => ["ggml:$q", "ggml:$f"], 'placement' => 'pipeline',
     'pins' => ['tanh' => "ggml:$q", 'maximum' => "ggml:$f", 'sigmoid' => "ggml:$f"], 'async_min_ns' => 0], numerics: 'auto');

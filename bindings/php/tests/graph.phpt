@@ -7,7 +7,7 @@ Graph: input discovery and order, duplicate names, compute, aliasing
 require __DIR__ . '/helpers.inc';
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Input, Graph, Op};
-use function Skein\{add, mul, sub, sum, reshape, cast};
+use Skein\{Add, Mul, Sub};
 
 $a = new Input('a', DType::Float32, [2]);
 $b = new Input('b', DType::Float32, [2]);
@@ -17,20 +17,20 @@ $tb = T(DType::Float32, [2], [10, 20]);
 $tc = T(DType::Float32, [2], [100, 200]);
 
 // inputs are found by walking the outputs: each node once, first reached, outputs in order, operands left to right
-$g = new Graph(['y' => add(mul($b, $a), $c), 'z' => sub($c, $a)]);
+$g = new Graph(['y' => new Add(new Mul($b, $a), $c), 'z' => new Sub($c, $a)]);
 echo implode(',', array_keys($g->inputs)), ' ', implode(',', array_keys($g->outputs)), ' ', $g->inputs['a'] === $a ? 'same objects' : 'copies', "\n";
-$g2 = new Graph(['z' => sub($c, $a), 'y' => add(mul($b, $a), $c)]);
+$g2 = new Graph(['z' => new Sub($c, $a), 'y' => new Add(new Mul($b, $a), $c)]);
 echo implode(',', array_keys($g2->inputs)), ' ', implode(',', array_keys($g2->outputs)), "\n";
 // a shared node and an input reached twice are counted once
-$shared = mul($a, $a);
-echo implode(',', array_keys((new Graph(['p' => add($shared, $shared), 'q' => add($b, $shared)]))->inputs)), "\n";
+$shared = new Mul($a, $a);
+echo implode(',', array_keys((new Graph(['p' => new Add($shared, $shared), 'q' => new Add($b, $shared)]))->inputs)), "\n";
 // explicit order
-$g3 = new Graph(['y' => add($a, $b)], [$b, $a]);
+$g3 = new Graph(['y' => new Add($a, $b)], [$b, $a]);
 echo implode(',', array_keys($g3->inputs)), "\n";
-echo E(fn() => new Graph(['y' => add($a, $b)], [$a])), "\n", E(fn() => new Graph(['y' => add($a, $b)], [$a, $b, $c])), "\n", E(fn() => new Graph(['y' => add($a, $b)], [$a, $a])), "\n", E(fn() => new Graph(['y' => add($a, $b)], [$a, new Input('b')])), "\n", E(fn() => new Graph(['y' => add($a, $b)], [$a, 'b'])), "\n";
+echo E(fn() => new Graph(['y' => new Add($a, $b)], [$a])), "\n", E(fn() => new Graph(['y' => new Add($a, $b)], [$a, $b, $c])), "\n", E(fn() => new Graph(['y' => new Add($a, $b)], [$a, $a])), "\n", E(fn() => new Graph(['y' => new Add($a, $b)], [$a, new Input('b')])), "\n", E(fn() => new Graph(['y' => new Add($a, $b)], [$a, 'b'])), "\n";
 // two different Input objects with the same name
 $a2 = new Input('a', DType::Float32, [2]);
-echo E(fn() => new Graph(['y' => add($a, $a2)])), "\n", E(fn() => new Graph(['y' => $a, 'z' => $a2])), "\n", E(fn() => add($a, $a2)->compute(['a' => $ta])), "\n";
+echo E(fn() => new Graph(['y' => new Add($a, $a2)])), "\n", E(fn() => new Graph(['y' => $a, 'z' => $a2])), "\n", E(fn() => (new Add($a, $a2))->compute(['a' => $ta])), "\n";
 // compute: all outputs in declared order, or the named ones in the given order
 [$y, $z] = $g->compute(['a' => $ta, 'b' => $tb, 'c' => $tc]);
 echo S($y), S($z), "\n";
@@ -40,15 +40,15 @@ echo S($z2), ' ', json_encode(array_map('S', $g->compute(['a' => $ta, 'b' => $tb
 echo json_encode(array_map('S', $g->compute(['a' => $ta, 'c' => $tc], 'z'))), json_encode(array_map('S', $g->compute(['a' => $ta, 'b' => $tb, 'c' => $tc], 'z'))), "\n";
 echo E(fn() => $g->compute(['a' => $ta, 'c' => $tc])), "\n", E(fn() => $g->compute(['a' => $ta, 'b' => $tb, 'c' => $tc], 'nope')), "\n", E(fn() => $g->compute(['a' => $ta, 'b' => $tb, 'c' => $tc, 'd' => $ta])), "\n", E(fn() => $g->compute(['a' => $ta, 'c' => $tc, 'x' => $ta], 'z')), "\n", E(fn() => $g->compute(['a' => 5, 'b' => $tb, 'c' => $tc])), "\n", E(fn() => $g->compute(['a' => $ta, 'b' => $tb, 'c' => $tc], 5)), "\n";
 // outputs that are inputs or tensors are returned as they are, computed ones are fresh
-$gt = new Graph(['in' => $a, 'const' => $tb, 'sum' => add($a, $tb), 'sum2' => add($a, $tb)]);
+$gt = new Graph(['in' => $a, 'const' => $tb, 'sum' => new Add($a, $tb), 'sum2' => new Add($a, $tb)]);
 [$o1, $o2, $o3, $o4] = $gt->compute(['a' => $ta]);
 echo $o1 === $ta ? 'in is the input' : 'in is a copy', ', ', $o2 === $tb ? 'const is the tensor' : 'const is a copy', ', ', $o3 === $ta || $o3 === $tb ? 'sum aliases' : 'sum is fresh', ', ', $o3 === $o4 ? 'sums are one tensor' : 'sums are two tensors', "\n";
 echo $a->compute(['a' => $ta]) === $ta ? 'Input::compute returns the tensor' : 'copy', ' ', $ta === (new Graph(['t' => $ta]))->compute([])[0] ? 'tensor output as is' : 'copy', "\n";
-$fresh = add($ta, 0)->compute();
+$fresh = (new Add($ta, 0))->compute();
 echo $fresh === $ta ? 'alias' : 'fresh', ' ', $fresh->buffer === $ta->buffer ? 'shared buffer' : 'new buffer', ' ', S($fresh), "\n";
 // outputs: Expression|Tensor only; numeric keys
 echo E(fn() => new Graph(['x' => 5])), "\n", E(fn() => new Graph(['x' => 'a'])), "\n";
-$gn = new Graph([add($a, 1), mul($a, 2)]);
+$gn = new Graph([new Add($a, 1), new Mul($a, 2)]);
 echo json_encode(array_keys($gn->outputs)), ' ', json_encode(array_map('S', $gn->compute(['a' => $ta]))), json_encode(array_map('S', $gn->compute(['a' => $ta], '1'))), E(fn() => $gn->compute(['a' => $ta], 'x')), "\n";
 $ge = new Graph([]);
 echo json_encode($ge->compute([])), json_encode($ge->inputs), json_encode($ge->outputs), "\n";

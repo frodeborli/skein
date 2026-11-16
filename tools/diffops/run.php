@@ -6,6 +6,7 @@
  * fallback (each plan's backend is checked against the target's). Seeded: the same cases and values on every run. */
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Graph, Input};
+use Skein\{Add, Cast, Mul, Sum};
 
 require (getenv('SKEIN_STD') ?: __DIR__ . '/../../bindings/php/skein-std') . '/vendor/autoload.php';
 require __DIR__ . '/cases.php';
@@ -131,8 +132,8 @@ foreach ($cases as $id => $c) {
             $cn = "cot$j";
             $vals[$cn] = make_input(['dtype' => 'Float32', 'shape' => $w->shape->toArray(), 'kind' => 'n']);
             $rec['cotangents'][$j] = dump($vals[$cn], "$dir/cot$j.f64");
-            $term = Skein\sum(Skein\mul(Skein\cast($o, DType::Float32), new Input($cn, DType::Float32, $w->shape->toArray())));
-            $loss = $loss === null ? $term : Skein\add($loss, $term);
+            $term = new Sum(new Mul(new Cast($o, DType::Float32), new Input($cn, DType::Float32, $w->shape->toArray())));
+            $loss = $loss === null ? $term : new Add($loss, $term);
         }
         if ($loss !== null) {
             try {

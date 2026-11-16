@@ -3,6 +3,7 @@ namespace Skein\gguf;
 
 use Buffers\{DType, Tensor};
 use Skein\safetensors\Weights as SafetensorsWeights;
+use Skein\{Cast, Contiguous, PermuteDims, Reshape};
 
 /**
  * Writes a GGUF file (version 3, llama.cpp's format). $metadata: key => value, typed as llama.cpp's converter types them: int UINT32 (INT64 if
@@ -69,7 +70,7 @@ function save(array $tensors, string $path, array $metadata = []): void
     try {
         fwrite($fh, $head);
         foreach ($plan as [$name, $t, $bytes]) {
-            $data = $t instanceof Tensor ? \Skein\contiguous($t)->compute()->to(\Buffers\CpuDevice::get())->buffer->toString() : (is_string($t['bytes']) ? $t['bytes'] : ($t['bytes'])());
+            $data = $t instanceof Tensor ? (new Contiguous($t))->compute()->to(\Buffers\CpuDevice::get())->buffer->toString() : (is_string($t['bytes']) ? $t['bytes'] : ($t['bytes'])());
             if (strlen($data) !== $bytes) throw new \LogicException("gguf\\save(): '$name' has " . strlen($data) . " bytes, not $bytes");
             fwrite($fh, $data . str_repeat("\0", (32 - $bytes % 32) % 32));
             unset($data);
@@ -130,22 +131,22 @@ function export(SafetensorsWeights $weights, string $dir, string $path, string $
         if ($a === 'llama' && (str_ends_with($g, 'attn_q.weight') || str_ends_with($g, 'attn_k.weight'))) {   /* convert_hf_to_gguf.py's permute: rotate-half pairs to adjacent pairs */
             $n = str_ends_with($g, 'attn_q.weight') ? $heads : $kvHeads;
             [$rows, $cols] = $t->shape->toArray();
-            $t = \Skein\reshape(\Skein\permute_dims(\Skein\reshape($t, [$n, 2, intdiv($rows, 2 * $n), $cols]), [0, 2, 1, 3]), [$rows, $cols]);
+            $t = new Reshape(new PermuteDims(new Reshape($t, [$n, 2, intdiv($rows, 2 * $n), $cols]), [0, 2, 1, 3]), [$rows, $cols]);
         }
         $shape = $t->shape->toArray();
-        if (count($shape) === 1) { $tensors[$g] = \Skein\cast($t, DType::Float32)->compute(); continue; }
+        if (count($shape) === 1) { $tensors[$g] = (new Cast($t, DType::Float32))->compute(); continue; }
         $tensors[$g] = match ($type) {
-            'f32' => \Skein\cast($t, DType::Float32)->compute(),
-            'f16' => \Skein\cast($t, DType::Float16)->compute(),
-            'bf16' => \Skein\cast($t, DType::BFloat16)->compute(),
+            'f32' => (new Cast($t, DType::Float32))->compute(),
+            'f16' => (new Cast($t, DType::Float16))->compute(),
+            'bf16' => (new Cast($t, DType::BFloat16))->compute(),
             default => (function () use ($t, $type, $shape, $hf) {
                 /* llama-quantize's fallback: Q4_K needs rows of whole 256-blocks, else Q5_0, else (rows not of 32) F16; Q8_0 has none */
                 $q = $type === 'q4_k' && end($shape) % 256 ? 'q5_0' : $type;
                 if (end($shape) % 32) {
                     if ($type === 'q8_0') throw new \RuntimeException("gguf\\export(): '$hf' has rows of " . end($shape) . ' values, not whole Q8_0 blocks of 32');
-                    return \Skein\cast($t, DType::Float16)->compute();
+                    return (new Cast($t, DType::Float16))->compute();
                 }
-                return ['type' => strtoupper($q), 'shape' => $shape, 'bytes' => fn() => \Skein\quantize_blocks(\Skein\contiguous(\Skein\cast($t, DType::Float32))->compute(), $q)->buffer->toString()];
+                return ['type' => strtoupper($q), 'shape' => $shape, 'bytes' => fn() => \Skein\quantize_blocks((new Contiguous(new Cast($t, DType::Float32)))->compute(), $q)->buffer->toString()];
             })(),
         };
     }

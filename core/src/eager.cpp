@@ -37,6 +37,9 @@ std::vector<sk_expr *> order_of(const std::vector<sk_expr *> &roots)
 }
 
 bool multi(const sk_expr *x) { return x->ext && x->op != SKOP_RESULT && (x->op == SKOP_EXTERNAL || (SKOP_IS_NAMED(x->op) && x->ext->outputs.size() != 1)); }
+/* a node whose values are read through RESULT nodes: one of several results, or of an operation whose number of results varies (scan, while_loop,
+ * cond, custom_vjp, callback), which is also a value itself when it has one (grad() gives such nodes): never a graph's output itself */
+static bool parts(const sk_expr *x) { return multi(x) || (x->ext && x->op != SKOP_RESULT && SKOP_IS_NAMED(x->op) && named_noutputs(x->op) == 0); }
 
 struct Run {
 	sk_context *ctx;
@@ -101,7 +104,7 @@ bool compute_one(Run &r, sk_expr *x, std::vector<DLManagedTensorVersioned *> &ou
 	}
 	sk_expr *nx = ok ? res[0] : nullptr;
 	if (ok) {
-		if (multi(x)) {
+		if (parts(x)) {
 			for (size_t k = 0; k < x->ext->outputs.size(); k++) {
 				int64_t iv = (int64_t)k;
 				sk_expr *in1[1] = { retain(nx) };
@@ -392,7 +395,7 @@ extern "C" SK_API sk_status sk_expr_eager(sk_expr *e, const sk_binding *inputs, 
 		if (x->op == OP_TENSOR) { r.given[x] = x->tensor; continue; }
 		if (x->op == SKOP_CONSTANT) continue;
 		std::vector<DLManagedTensorVersioned *> out;
-		sk_expr *node = x->op == SKOP_RESULT && multi(x->in[0]) ? x->in[0] : x;
+		sk_expr *node = x->op == SKOP_RESULT && parts(x->in[0]) ? x->in[0] : x;
 		if (node != x && r.parts.count(node)) {
 			auto &pv = r.parts[node];
 			size_t k = (size_t)x->iv[0];

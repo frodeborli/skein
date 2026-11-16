@@ -4,6 +4,7 @@ load() of tensor files written by NumPy and the safetensors library (tools/forma
 <?php
 require __DIR__ . '/helpers.inc';
 use Buffers\DType;
+use Skein\Cast;
 
 $dir = __DIR__ . '/formats/t';
 $exp = json_decode(file_get_contents("$dir/expected.json"), true);
@@ -18,7 +19,7 @@ function values($t): array
         foreach (range(0, $t->shape[0] - 1) as $i) $o[] = $t[$i];   /* [re, im] */
         return $o;
     }
-    $j = $t->ndim === 0 ? [$t->value] : (new Skein\Graph(['v' => Skein\cast($t, DType::Float64)]))->compute([])[0]->jsonSerialize();
+    $j = $t->ndim === 0 ? [$t->value] : (new Skein\Graph(['v' => new Cast($t, DType::Float64)]))->compute([])[0]->jsonSerialize();
     $o = [];
     array_walk_recursive($j, function ($x) use (&$o) { $o[] = is_bool($x) ? (float)$x : (float)$x; });
     return $o;

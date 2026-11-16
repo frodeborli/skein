@@ -11,12 +11,13 @@ require __DIR__ . '/../vendor/autoload.php';
 
 use Skein\train\{AdamW, Schedule, Trainer};
 use function Skein\text\next_token_batch;
+use Skein\CrossEntropy;
 
 $steps = (int)($argv[1] ?? 40);
 $model = Skein\models\load(__DIR__ . '/../tests/data/llama-tiny');
 
 // The loss compares the model's prediction at each position with the token that really comes next.
-$loss = fn($out, $batch) => Skein\cross_entropy($out['logits'], $batch['targets']);
+$loss = fn($out, $batch) => new CrossEntropy($out['logits'], $batch['targets']);
 $train = new Trainer($model,
     loss: $loss,
     optimizer: new AdamW(lr: 1e-2, weightDecay: 1e-2, clipNorm: 1.0),

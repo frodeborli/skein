@@ -5,6 +5,7 @@ dequantize_blocks(): blocks of every GGUF format back to Float32 on the host equ
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
+use Skein\{Cast, Quantized};
 mt_srand(7);
 foreach (['q4_0' => 18, 'q4_1' => 20, 'q5_0' => 22, 'q8_0' => 34, 'q4_k' => 144, 'q5_k' => 176, 'q6_k' => 210] as $f => $bb) {
     $per = str_ends_with($f, '_k') ? 256 : 32;
@@ -12,7 +13,7 @@ foreach (['q4_0' => 18, 'q4_1' => 20, 'q5_0' => 22, 'q8_0' => 34, 'q4_k' => 144,
     $bytes = '';
     for ($k = 0; $k < $n / $per * $bb; $k++) $bytes .= chr(mt_rand(0, 255));
     $t = Buffer::fromString($bytes)->view(DType::UInt8, [strlen($bytes)]);
-    $want = Skein\cast(Skein\quantized($t, $f, [2, 512]), DType::Float32)->compute()->toArray();
+    $want = (new Cast(new Quantized($t, $f, [2, 512]), DType::Float32))->compute()->toArray();
     $got = Skein\dequantize_blocks($t, $f, [2, 512]);
     $str = fn(array $r) => json_encode(array_map(fn($row) => array_map(fn($x) => is_nan($x) ? 'nan' : (is_infinite($x) ? ($x > 0 ? 'inf' : '-inf') : $x), $row), $r));   /* (random scales: some infinite or NaN) */
     echo "$f: ", json_encode($got->shape->toArray()), ' ', $str($got->toArray()) === $str($want) ? 'equal' : 'DIFFERENT', "\n";

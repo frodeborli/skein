@@ -6,7 +6,8 @@ ggml: dynamic batching (asynchronous runs on the plugin's worker): concurrent co
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\{add, matmul, tanh, sum, set_waiter};
+use function Skein\set_waiter;
+use Skein\{Add, MatMul, Sum, Tanh};
 
 function F(array $v, array $shape): Buffers\Tensor { return Buffer::fromString(pack('f*', ...$v))->view(DType::Float32, $shape); }
 
@@ -37,7 +38,7 @@ $n = 384;   // (enough work per run that the calls overlap the run in flight)
 $x = new Input('x', DType::Float32, ['batch', $n]);
 $m = F(array_map(fn($i) => sin($i * 0.37) / 16, range(0, $n * $n - 1)), [$n, $n]);
 $big = $x;
-for ($i = 0; $i < 24; $i++) $big = tanh(add(matmul($big, $m), 0.01));
+for ($i = 0; $i < 24; $i++) $big = new Tanh(new Add(new MatMul($big, $m), 0.01));
 $opts = ['async_min_ns' => 0, 'device' => Skein\backends()['ggml'][0]];
 $g = new Graph(['y' => $big]);
 $pg = new Project(backend: 'ggml', options: $opts);
@@ -69,7 +70,7 @@ echo 'after add(maxBatch: 4): runs ', $st['coalesced_runs'], ' for ', $st['coale
 // (c) at most six tokens a run (max_batch_tokens: the rows times their sequence length): calls of three tokens run two at a time; also as a setting of the project
 $xs = new Input('xs', DType::Float32, ['batch', 'seq', $n]);
 $bs = $xs;
-for ($i = 0; $i < 24; $i++) $bs = tanh(add(matmul($bs, $m), 0.01));
+for ($i = 0; $i < 24; $i++) $bs = new Tanh(new Add(new MatMul($bs, $m), 0.01));
 $seq = fn(int $k) => F(array_map(fn($i) => cos($i * 0.1 + $k), range(0, 3 * $n - 1)), [1, 3, $n]);
 $gs = new Graph(['y' => $bs]);
 $p3b = new Project(backend: 'ggml', options: $opts);
@@ -82,7 +83,7 @@ foreach ([new Project(backend: 'ggml', options: $opts, maxBatchTokens: 6), $p3b]
 }
 
 // (d) rows that are not independent: refused, with the reason
-$h = new Graph(['s' => sum(matmul($x, $m), axis: 0)]);
+$h = new Graph(['s' => new Sum(new MatMul($x, $m), axis: 0)]);
 echo json_encode($pg->stats($h)['batching']), "\n";
 
 // (f) deterministic runs (what prefer 'accuracy' implies; ggml-cuda has no 'highest' products): no coalescing (a row's numerics would depend on the rows it ran with)
@@ -97,7 +98,7 @@ echo 'accurate: identical ', $same ? 'yes' : 'no', ', coalesced runs ', $st['coa
 // (g) regression (round 60): two recipes in one project, its turns taken by leases. A call that waited for the next batch of g got a run that then
 // waited for its turn (the other fiber's run of g2 went first); nobody polled that run, and the fibers waited for ever (two fibers generating
 // with Stable Diffusion's graphs)
-$g2 = new Graph(['y' => tanh(add(matmul($big, $m), 0.5))]);
+$g2 = new Graph(['y' => new Tanh(new Add(new MatMul($big, $m), 0.5))]);
 $pt = new Project(backend: 'ggml', options: $opts, leaseTimeout: 20);
 $pt->compute($g, ['x' => $row(0)]); $pt->compute($g2, ['x' => $row(0)]);
 [$res] = run_fibers([fn() => [$pt->compute($g, ['x' => $row(1)]), $pt->compute($g2, ['x' => $row(1)]), $pt->compute($g2, ['x' => $row(2)])],

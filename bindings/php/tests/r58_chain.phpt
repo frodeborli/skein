@@ -6,6 +6,7 @@ Round 58: the chain (Expression::__construct / Expression::of): the start (an Ex
 <?php
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Input, Parameter, Callback, MatMul, Add, Mul, Sigmoid, Clamp, PermuteDims, Graph};
+use Skein\Sum;
 function F(array $v, array $s) { return Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, $s); }
 function J($t) { return json_encode($t->toArray()); }
 function E(callable $f) { try { $r = $f(); return is_object($r) ? ($r instanceof Tensor ? J($r) : get_class($r)) : var_export($r, true); } catch (Throwable $e) { return get_class($e) . ': ' . $e->getMessage(); } }
@@ -66,40 +67,40 @@ echo E(fn() => Expression::of('x', fn(Expression $e) => $e)), "\n";
 echo E(fn() => Expression::of('x', 5)), "\n";
 echo E(fn() => Expression::of('')), "\n";
 // a callback: its output's type (the first input's, or declared), a recipe it returns computed at once, what it may not return
-$cb = new Callback(fn(Tensor $t) => Skein\mul($t, 2.0));
+$cb = new Callback(fn(Tensor $t) => new Mul($t, 2.0));
 echo get_class($cb), ' ', $cb->op->name, ' ', $cb->dtype?->name ?? 'null', ' ', J($cb->compute(['t' => F([1, 2], [2])])), "\n";
 $decl = new Callback(fn(Tensor $t) => Buffer::fromString(pack('q', 7))->view(DType::Int64, [1]), dtype: DType::Int64, shape: [1]);
 echo $decl->dtype->name, ' ', J($decl->compute(['t' => F([1], [1])])), "\n";
 echo E(fn() => new Callback(fn($t) => $t, fn($g) => $g)), "\n";
 echo E(fn() => Expression::of('x', fn(Tensor $t) => 5)->compute(['x' => F([1], [1])])), "\n";
-echo E(fn() => Expression::of('x', fn(Tensor $t) => Skein\mul($t, new Input('q')))->compute(['x' => F([1], [1])])), "\n";
+echo E(fn() => Expression::of('x', fn(Tensor $t) => new Mul($t, new Input('q')))->compute(['x' => F([1], [1])])), "\n";
 echo E(fn() => Expression::of('x', function (Tensor $t) { throw new RuntimeException('its own error'); })->compute(['x' => F([1], [1])])), "\n";
 // warnings: a recipe of the same structure several runs in a row (once); a recipe that reads Parameters
 $w = new Parameter(F([2], [1]));
-$rep = Expression::of('x', fn(Tensor $t) => Skein\mul($t, 3.0));
+$rep = Expression::of('x', fn(Tensor $t) => new Mul($t, 3.0));
 for ($i = 1; $i <= 4; $i++) echo J($rep->compute(['x' => F([$i], [1])])), "\n";
-echo J(Expression::of('x', fn(Tensor $t) => Skein\mul($t, $w))->compute(['x' => F([5], [1])])), "\n";
+echo J(Expression::of('x', fn(Tensor $t) => new Mul($t, $w))->compute(['x' => F([5], [1])])), "\n";
 // gradients stop at a callback; save() refuses a graph with one
-$y = Skein\sum(Expression::of(new Input('x', DType::Float32, [1]), new Mul(null, $w), fn(Tensor $t) => $t));
+$y = new Sum(Expression::of(new Input('x', DType::Float32, [1]), new Mul(null, $w), fn(Tensor $t) => $t));
 [$gw] = Skein\grad($y, [$w]);
 echo J($gw->getTensor()), ' (zero: the gradient stops at the callback)', "\n";
 echo E(fn() => Skein\save(new Graph(['y' => $y]), sys_get_temp_dir() . '/r58_chain_' . getmypid() . '.skein')), "\n";
 // unnamed holes: open at compute, an error that asks for a name; filled by a chain, or withInputs() by the Input itself
 $h = new Input();
-echo E(fn() => Skein\add($h, 1)->compute()), "\n";
-echo E(fn() => Skein\add($h, 1)->getTensor()), "\n";
+echo E(fn() => (new Add($h, 1))->compute()), "\n";
+echo E(fn() => (new Add($h, 1))->getTensor()), "\n";
 $by = new SplObjectStorage();
 $by[$h] = F([4], [1]);
-echo J(Skein\add($h, 1)->withInputs($by)->getTensor()), ' ', var_export($h->name, true), "\n";
+echo J((new Add($h, 1))->withInputs($by)->getTensor()), ' ', var_export($h->name, true), "\n";
 $ren = new SplObjectStorage();
 $ren[$h] = 'named';
-echo implode(',', array_keys((new Graph(['y' => Skein\add($h, 1)->withInputs($ren)]))->inputs)), ' ', implode(',', array_keys((new Graph(['y' => (new Add(null, 1))->withInputs(['a' => 'z'])]))->inputs)), "\n";
+echo implode(',', array_keys((new Graph(['y' => (new Add($h, 1))->withInputs($ren)]))->inputs)), ' ', implode(',', array_keys((new Graph(['y' => (new Add(null, 1))->withInputs(['a' => 'z'])]))->inputs)), "\n";
 echo E(fn() => new Input('#x')), "\n";
 // Parameter: its own class (not an Input), its numbers, an optional name, assign() checks the shape
 $p = new Parameter(F([1, 2], [2]));
 var_dump($p instanceof Input, $p->name, (new Parameter(F([1], [1]), 'fc.weight'))->name);
 $p->assign(Buffer::fromString(pack('e*', 5, 6))->view(DType::Float64, [2]));
-echo $p->value->dtype->name, ' ', J(Skein\add($p, 0)->getTensor()), "\n";
+echo $p->value->dtype->name, ' ', J((new Add($p, 0))->getTensor()), "\n";
 echo E(fn() => $p->assign(F([1, 2, 3], [3]))), "\n";
 ?>
 --EXPECT--

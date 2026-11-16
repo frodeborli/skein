@@ -2,8 +2,7 @@
 namespace Skein\train;
 
 use Buffers\{DType, Tensor};
-use Skein\Expression;
-use function Skein\{cast, maximum, minimum, sqrt, sum, pow, where, less};
+use Skein\{Expression, Less, Where};
 
 /**
  * SGD (torch.optim.SGD): with weight decay, momentum, dampening and Nesterov momentum.
@@ -30,7 +29,7 @@ final class SGD extends Optimizer
         $g = $g + $p * self::as($this->h('weight_decay'), $p);
         if (!$this->slots()) return ['p' => $p - $g * self::as($this->h('lr'), $p)];
         $mu = self::as($this->h('momentum'), $p);
-        $b = where(less($t, 1.5), $g, $s['b'] * $mu + $g * self::as($this->h('one_minus_dampening'), $p));   /* (torch: the buffer starts as the first gradient) */
+        $b = new Where(new Less($t, 1.5), $g, $s['b'] * $mu + $g * self::as($this->h('one_minus_dampening'), $p));   /* (torch: the buffer starts as the first gradient) */
         $d = $this->nesterov ? $g + $mu * $b : $b;
         return ['p' => $p - $d * self::as($this->h('lr'), $p), 'b' => $b];
     }

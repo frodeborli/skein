@@ -10,14 +10,15 @@ GGML_VK_PERF_LOGGER_FREQUENCY=1
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\{rms_norm, rope, permute_dims, reshape, arange, attention_kv, cast};
+use Skein\{Arange, AttentionKv, Cast, PermuteDims, Reshape, RmsNorm, Rope};
+
 $I = ['q' => new Input('q', DType::Float32, [1, 1, 8, 128]), 'k' => new Input('k', DType::Float32, [1, 1, 2, 128]), 'v' => new Input('v', DType::Float32, [1, 1, 256]),
     'kc' => new Input('kc', DType::Float16, [1, 64, 2, 128]), 'vc' => new Input('vc', DType::Float16, [1, 64, 2, 128]), 'pos' => new Input('pos', DType::Int64, [1])];
 $w = Buffer::fromString(pack('g*', ...array_fill(0, 128, 1.5)))->view(DType::Float32, [128]);
-$positions = reshape($I['pos'], [1]) + arange(0, 1, 1, DType::Int64);
-$q = reshape(permute_dims(rope(permute_dims(rms_norm($I['q'], $w, 1e-6), [0, 2, 1, 3]), $positions, 1e6), [0, 2, 1, 3]), [1, 1, 8 * 128]);
-$k = reshape(permute_dims(rope(permute_dims(rms_norm($I['k'], $w, 1e-6), [0, 2, 1, 3]), $positions, 1e6), [0, 2, 1, 3]), [1, 1, 2 * 128]);
-[$a, $kc, $vc] = attention_kv($q, cast($k, DType::Float16), cast($I['v'], DType::Float16), $I['kc'], $I['vc'], $I['pos'], 8, 2, null, 0, 'positions');
+$positions = new Reshape($I['pos'], [1]) + new Arange(0, 1, 1, DType::Int64);
+$q = new Reshape(new PermuteDims(new Rope(new PermuteDims(new RmsNorm($I['q'], $w, 1e-6), [0, 2, 1, 3]), $positions, 1e6), [0, 2, 1, 3]), [1, 1, 8 * 128]);
+$k = new Reshape(new PermuteDims(new Rope(new PermuteDims(new RmsNorm($I['k'], $w, 1e-6), [0, 2, 1, 3]), $positions, 1e6), [0, 2, 1, 3]), [1, 1, 2 * 128]);
+[$a, $kc, $vc] = array_values((new AttentionKv($q, new Cast($k, DType::Float16), new Cast($I['v'], DType::Float16), $I['kc'], $I['vc'], $I['pos'], 8, 2, null, 0, 'positions'))->results);
 $graph = new Graph(['a' => $a, 'out.kc' => $kc, 'out.vc' => $vc]);
 $in = ['q' => nop_rand([1, 1, 8, 128]), 'k' => nop_rand([1, 1, 2, 128]), 'v' => nop_rand([1, 1, 256]), 'kc' => nop_rand([1, 64, 2, 128], 1, DType::Float16),
     'vc' => nop_rand([1, 64, 2, 128], 1, DType::Float16), 'pos' => Buffer::fromString(pack('q', 5))->view(DType::Int64, [1])];

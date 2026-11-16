@@ -1,11 +1,12 @@
 --TEST--
-Round 59: a data source (a Closure without parameters starting a chain) is never called while building (its type and shape are learned at compute, unknown until then), once per compute after; an Input with a default value fills itself unless given (not an open hole); a Callback without parameters must declare its type; new Operation() is an Operation, not the operation's class
+Round 59: a data source (a Closure without parameters starting a chain) is never called while building (its type and shape are learned at compute, unknown until then), once per compute after; an Input with a default value fills itself unless given (not an open hole); a Callback without parameters must declare its type; an Operation is built by its class (round 61: Operation has no public constructor)
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein not loaded'); ?>
 --FILE--
 <?php
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Input, Callback, Operation, MatMul, Add, Mul, Graph};
+use Skein\Where;
 function F(array $v, array $s) { return Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, $s); }
 function J($t) { return json_encode(($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get()))->toArray()); }
 function E(callable $f) { try { $r = $f(); return is_object($r) ? ($r instanceof Tensor ? J($r) : get_class($r)) : var_export($r, true); } catch (Throwable $e) { return get_class($e) . ': ' . $e->getMessage(); } }
@@ -14,7 +15,7 @@ function E(callable $f) { try { $r = $f(); return is_object($r) ? ($r instanceof
 $frames = 0;
 $camera = function () use (&$frames): Tensor { $frames++; return F([$frames, 2 * $frames], [2]); };
 $src = Expression::of($camera, new Add(null, 0.5));
-$more = Skein\mul(new Mul($src, 2.0), new Input('gain'));                 // built on further
+$more = new Mul(new Mul($src, 2.0), new Input('gain'));                 // built on further
 $g = new Graph(['y' => $more, 'z' => $src]);
 $w = $more->withInputs(['gain' => F([10, 10], [2])]);
 final class Cam extends Expression { public function __construct(Closure $c) { parent::__construct($c, new Mul(null, 3.0)); } }
@@ -30,7 +31,7 @@ foreach (['reference:cpu'] as $dev) {   // (on every ggml device: ggml/callback.
     echo "$dev: ", J($r), "\n";
 }
 echo E(fn() => Expression::of(fn() => 5)->getTensor()), "\n";
-echo E(fn() => Expression::of(fn() => Skein\add(F([1], [1]), 1.0))->getTensor()), "\n";
+echo E(fn() => Expression::of(fn() => new Add(F([1], [1]), 1.0))->getTensor()), "\n";
 echo E(fn() => Expression::of(function () { throw new RuntimeException('no camera'); })->getTensor()), "\n";
 // a Callback object of no parameters: declared, or refused (never called to learn its type)
 echo E(fn() => new Callback(fn() => F([1], [1]))), "\n";
@@ -38,20 +39,19 @@ echo E(fn() => (new Callback(fn() => F([4, 5], [2]), dtype: DType::Float32, shap
 
 // an Input with a default value
 $training = new Input('training', DType::Bool, [], default: false);
-$e = Skein\where($training, F([1], [1]), F([2], [1]));
+$e = new Where($training, F([1], [1]), F([2], [1]));
 echo J($e->getTensor()), ' ', J($e->compute(['training' => true])), ' ', J($e->withInputs(['training' => true])->getTensor()), ' ', json_encode(array_keys((new Graph(['y' => $e]))->inputs)), "\n";
 $x = new Input('x', DType::Float32, [1], default: F([7], [1]));
-echo J(Skein\add($x, 1.0)->getTensor()), ' ', J(Skein\add($x, 1.0)->compute(['x' => F([1], [1])])), "\n";
+echo J((new Add($x, 1.0))->getTensor()), ' ', J((new Add($x, 1.0))->compute(['x' => F([1], [1])])), "\n";
 $u = new Input();
-echo J(Expression::of('v', Skein\where($training, Skein\mul($u, 0.0), $u))->compute(['v' => F([3], [1])])), "\n";   // a stage: the default does not count as its hole
+echo J(Expression::of('v', new Where($training, new Mul($u, 0.0), $u))->compute(['v' => F([3], [1])])), "\n";   // a stage: the default does not count as its hole
 echo E(fn() => new Input('n', default: 'no')), "\n";
-$k = Skein\mul(new Input('h', DType::Float32, [], default: 2.5), 2.0);   // (a scalar default: a 0-d Tensor; the Input object dropped, kept by $k)
+$k = new Mul(new Input('h', DType::Float32, [], default: 2.5), 2.0);   // (a scalar default: a 0-d Tensor; the Input object dropped, kept by $k)
 gc_collect_cycles();
 echo J($k->getTensor()), "\n";
 
-// new Operation('matmul') builds the node, as an Operation
-$o = new Operation('matmul', ['a' => F([1, 2], [1, 2]), 'b' => F([3, 4], [2, 1])]);
-echo get_class($o), ' ', $o->op->name, ' ', var_export($o instanceof MatMul, true), ' ', get_class(Skein\matmul(F([1], [1, 1]), F([1], [1, 1]))), ' ', J($o->getTensor()), "\n";
+// (round 61) Operation has no public constructor: an operation is built by its class
+echo E(fn() => new Operation('matmul', ['a' => F([1, 2], [1, 2]), 'b' => F([3, 4], [2, 1])])), ' ', get_class(new MatMul(F([1], [1, 1]), F([1], [1, 1]))), "\n";
 ?>
 --EXPECT--
 after building: 0 frames; dtype unknown, shape: Error: The rank of this Expression is unknown; inputs ["gain"]
@@ -70,4 +70,4 @@ ValueError: A Callback without parameters needs its result's dtype: and shape: d
 [3]
 TypeError: Skein\Input::__construct(): Argument #4 ($default) must be a Buffers\Tensor, a bool, an int, a float or null, string given
 5
-Skein\Operation Matmul false Skein\MatMul [[11]]
+Error: Call to private Skein\Operation::__construct() from global scope Skein\MatMul

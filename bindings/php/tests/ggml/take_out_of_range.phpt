@@ -6,11 +6,12 @@ ggml: take() of indices out of range, given as an input in host memory, fails wi
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
+use Skein\{Add, Take};
 $table = Buffer::fromString(pack('g*', ...range(1, 24)))->view(DType::Float32, [12, 2]);
 $ids = new Input('ids', DType::Int64, [3]);
 $t = new Input('table', DType::Float32, [12, 2]);
 $bad = [];
-foreach ([Skein\take($t, $ids), Skein\take($table, $ids)] as $k => $y) {   /* the table an input, and a tensor of the graph */
+foreach ([new Take($t, $ids), new Take($table, $ids)] as $k => $y) {   /* the table an input, and a tensor of the graph */
     $g = new Graph(['y' => $y]);
     foreach (Skein\backends()['ggml'] as $name) {
         $run = fn(array $v) => (new Project(backend: 'ggml', options: ['device' => $name]))->compute($g, ['ids' => Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, [3])] + ($k ? [] : ['table' => $table]))[0];
@@ -27,7 +28,7 @@ echo $bad ? implode("\n", $bad) . "\n" : "out of range: an exception on every de
 // counted, an exception after the run on every device
 foreach (Skein\backends()['ggml'] as $name) {
     try {
-        (new Project(backend: 'ggml', options: ['device' => $name]))->compute((new Graph(['y' => Skein\take($table, Skein\add($ids, 100))])), ['ids' => Buffer::fromString(pack('q*', 1, 2, 3))->view(DType::Int64, [3])]);
+        (new Project(backend: 'ggml', options: ['device' => $name]))->compute((new Graph(['y' => new Take($table, new Add($ids, 100))])), ['ids' => Buffer::fromString(pack('q*', 1, 2, 3))->view(DType::Int64, [3])]);
         echo "$name computed: no error\n";
     } catch (Throwable $e) { if (!preg_match('/computed in the graph is out of range for an axis of 12 \(3 of them\); this run\'s results are not valid/', $e->getMessage())) echo "$name computed: ", $e->getMessage(), "\n"; }
 }

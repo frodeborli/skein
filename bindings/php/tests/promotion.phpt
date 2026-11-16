@@ -5,7 +5,7 @@ Type promotion table: every pair of dtypes, bool and complex rules
 --FILE--
 <?php
 require __DIR__ . '/helpers.inc';
-use function Skein\{add, where, less, div, mul};
+use Skein\{Mul, Add, BitwiseOr, Less, Equal, Div, FloorDivide, Maximum, Where, BitwiseLeftShift, BitwiseAnd};
 
 // the type promotion table: add() of two 1-element tensors; "-" is a TypeError
 $names = ['Bool', 'Int8', 'Int16', 'Int32', 'Int64', 'UInt8', 'UInt16', 'UInt32', 'UInt64', 'Float16', 'BFloat16', 'Float32', 'Float64', 'Complex64', 'Complex128', 'Float8E4M3', 'Float8E5M2', 'Complex32', 'BComplex32'];
@@ -15,25 +15,25 @@ foreach ($names as $n) $t[$n] = T(constant("Buffers\\DType::$n"), [1]);
 foreach ($names as $a) {
     $row = [];
     foreach ($names as $b) {
-        try { $row[] = $short(Skein\mul($t[$a], $t[$b])->dtype->name); } catch (TypeError $e) { $row[] = '-'; }
+        try { $row[] = $short((new Mul($t[$a], $t[$b]))->dtype->name); } catch (TypeError $e) { $row[] = '-'; }
     }
     printf("%-5s %s\n", $short($a), implode(' ', array_map(fn($c) => sprintf('%-5s', $c), $row)));
 }
 // bool arithmetic, and the operations that are defined for bool
-echo E(fn() => add($t['Bool'], $t['Bool'])), "\n";
-echo E(fn() => Skein\bitwise_or($t['Bool'], $t['Bool'])->dtype->name), "\n";
-echo E(fn() => less($t['Bool'], $t['Bool'])->dtype->name), "\n";
-echo E(fn() => less($t['Complex64'], $t['Complex64'])->dtype->name), "\n";
-echo E(fn() => Skein\equal($t['Complex64'], $t['Int8'])->dtype->name), "\n";
-echo E(fn() => div($t['Int8'], $t['Int8'])->dtype->name), "\n";
-echo E(fn() => div($t['Float16'], $t['Float16'])->dtype->name), "\n";
-echo E(fn() => div($t['Bool'], $t['Bool'])->dtype->name), "\n";
-echo E(fn() => Skein\floor_divide($t['Complex64'], $t['Complex64'])->dtype->name), "\n";
-echo E(fn() => Skein\maximum($t['Bool'], $t['Bool'])->dtype->name), "\n";
-echo E(fn() => where($t['Bool'], $t['Int8'], $t['UInt8'])->dtype->name), "\n";
-echo E(fn() => where($t['Int8'], $t['Int8'], $t['UInt8'])->dtype->name), "\n";
-echo E(fn() => Skein\bitwise_left_shift($t['Bool'], $t['Bool'])->dtype->name), "\n";
-echo E(fn() => Skein\bitwise_and($t['Float32'], $t['Int8'])->dtype->name), "\n";
+echo E(fn() => new Add($t['Bool'], $t['Bool'])), "\n";
+echo E(fn() => (new BitwiseOr($t['Bool'], $t['Bool']))->dtype->name), "\n";
+echo E(fn() => (new Less($t['Bool'], $t['Bool']))->dtype->name), "\n";
+echo E(fn() => (new Less($t['Complex64'], $t['Complex64']))->dtype->name), "\n";
+echo E(fn() => (new Equal($t['Complex64'], $t['Int8']))->dtype->name), "\n";
+echo E(fn() => (new Div($t['Int8'], $t['Int8']))->dtype->name), "\n";
+echo E(fn() => (new Div($t['Float16'], $t['Float16']))->dtype->name), "\n";
+echo E(fn() => (new Div($t['Bool'], $t['Bool']))->dtype->name), "\n";
+echo E(fn() => (new FloorDivide($t['Complex64'], $t['Complex64']))->dtype->name), "\n";
+echo E(fn() => (new Maximum($t['Bool'], $t['Bool']))->dtype->name), "\n";
+echo E(fn() => (new Where($t['Bool'], $t['Int8'], $t['UInt8']))->dtype->name), "\n";
+echo E(fn() => (new Where($t['Int8'], $t['Int8'], $t['UInt8']))->dtype->name), "\n";
+echo E(fn() => (new BitwiseLeftShift($t['Bool'], $t['Bool']))->dtype->name), "\n";
+echo E(fn() => (new BitwiseAnd($t['Float32'], $t['Int8']))->dtype->name), "\n";
 --EXPECT--
 Bool  -     I8    I16   I32   I64   U8    U16   U32   U64   F16   BF16  F32   F64   C64   C128  F8a   F8b   C32   BC32 
 I8    I8    I8    I16   I32   I64   I16   I32   I64   -     F16   BF16  F32   F64   C64   C128  F8a   F8b   C32   BC32 

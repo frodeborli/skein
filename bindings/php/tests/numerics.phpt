@@ -6,7 +6,7 @@ The setting 'numerics' (activation quantisations: a cast to Q8_1 read back): uns
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
-use function Skein\{quantize, cast, matmul, mul};
+use Skein\{Cast, MatMul, Mul};
 
 // a block of 32 whose first value is 100 and the others 0.3: quantised (d = 100/127), the others round to 0; the weight of the first column is 0
 $K = 64;
@@ -17,8 +17,8 @@ $wv = [];
 for ($k = 0; $k < $K; $k++) for ($n = 0; $n < 4; $n++) $wv[] = $k % 32 === 0 ? 0.0 : 1.0;
 $w = Buffer::fromString(pack('g*', ...$wv))->view(DType::Float32, [$K, 4]);
 $in = new Input('x', DType::Float32, [2, $K]);
-$y = matmul(cast(quantize(mul($in, 1.0)), DType::Float32), $w);
-$plain = matmul(mul($in, 1.0), $w);
+$y = new MatMul(new Cast(new Cast(new Mul($in, 1.0), 'q8_1'), DType::Float32), $w);
+$plain = new MatMul(new Mul($in, 1.0), $w);
 $pr = new Skein\Project(backend: 'reference');
 $v = fn(Graph $g, ?Skein\Project $p = null) => round(unpack('g', ($p ?? $pr)->compute($g, ['x' => $x])[0]->buffer->toString())[1], 4);
 $gp = new Graph(['y' => $plain]);

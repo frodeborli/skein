@@ -6,8 +6,9 @@ ggml: argmax as skein-std writes it (the first index of the largest) over long r
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\{arange, cast, equal, max, neg, reshape, where};
-function am($x, int $n) { $idx = reshape(arange(0, $n, 1, DType::Int32), [1, $n]); return cast(neg(max(neg(where(equal($x, max($x, -1, true)), $idx, $n)), -1)), DType::Int64); }
+use Skein\{Arange, Cast, Equal, Max, Neg, Reshape, Where};
+
+function am($x, int $n) { $idx = new Reshape(new Arange(0, $n, 1, DType::Int32), [1, $n]); return new Cast(new Neg(new Max(new Neg(new Where(new Equal($x, new Max($x, -1, true)), $idx, $n)), -1)), DType::Int64); }
 foreach ([128256, 151936] as $n) {
     mt_srand(3);
     $cases = [];

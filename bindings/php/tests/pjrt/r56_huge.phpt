@@ -6,21 +6,22 @@ pjrt: values of more than 2^40 elements are refused with an exception (round 56,
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
+use Skein\{BroadcastTo, Full, MatMul, Sum, Take};
 $X = new Input('x', DType::Float32, [2, 3]);
 $x = Buffer::fromString(pack('g*', 1, 2, 3, 4, 5, 6))->view(DType::Float32, [2, 3]);
-$big = Skein\broadcast_to($X, [1 << 20, 1 << 21, 2, 3]);
+$big = new BroadcastTo($X, [1 << 20, 1 << 21, 2, 3]);
 $cases = [
-    'full([2^62, 4])' => [[Skein\full([1 << 62, 4], 1.0, DType::Float32)], []],
-    'take() of a broadcast' => [[Skein\take($big, Skein\full([2], 0, DType::Int64), 0)], ['x' => $x]],
-    'sum() of a broadcast' => [[Skein\sum($big)], ['x' => $x]],
-    'matmul of broadcast values' => [[Skein\matmul(Skein\full([1, 1 << 20], 1.0, DType::Float32), Skein\full([1 << 20, 1 << 21], 1.0, DType::Float32))], []],
+    'full([2^62, 4])' => [[new Full([1 << 62, 4], 1.0, DType::Float32)], []],
+    'take() of a broadcast' => [[new Take($big, new Full([2], 0, DType::Int64), 0)], ['x' => $x]],
+    'sum() of a broadcast' => [[new Sum($big)], ['x' => $x]],
+    'matmul of broadcast values' => [[new MatMul(new Full([1, 1 << 20], 1.0, DType::Float32), new Full([1 << 20, 1 << 21], 1.0, DType::Float32))], []],
 ];
 foreach ($cases as $what => [$outs, $in]) {
     try { (new Skein\Project(backend: 'pjrt'))->compute((new Graph($outs)), $in); echo "$what: no exception\n"; }
     catch (Throwable $e) { echo "$what: ", str_contains($e->getMessage(), '2^40') ? 'refused' : $e->getMessage(), "\n"; }
 }
 // a value of ordinary size still runs
-echo json_encode((new Skein\Project(backend: 'pjrt'))->compute((new Graph([Skein\sum($X)])), ['x' => $x])[0]->to(Buffers\CpuDevice::get())->toArray()), "\n";
+echo json_encode((new Skein\Project(backend: 'pjrt'))->compute((new Graph([new Sum($X)])), ['x' => $x])[0]->to(Buffers\CpuDevice::get())->toArray()), "\n";
 ?>
 --EXPECT--
 full([2^62, 4]): refused

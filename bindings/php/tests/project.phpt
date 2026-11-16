@@ -6,10 +6,11 @@ Skein\Project: graphs added, memory by kind, a budget that refuses a run with th
 <?php
 use Buffers\{DType, Tensor};
 use Skein\{Graph, Input, Project};
+use Skein\Mul;
 
 $x = new Input('x', DType::Float32, [128, 128]);
-$g = new Graph(['y' => Skein\mul($x, 2.0)]);
-$g2 = new Graph(['y' => Skein\mul($x, 2.0)]);   // (the same structure: its own holder in the project)
+$g = new Graph(['y' => new Mul($x, 2.0)]);
+$g2 = new Graph(['y' => new Mul($x, 2.0)]);   // (the same structure: its own holder in the project)
 $v = Tensor::fromArray(array_fill(0, 128, array_fill(0, 128, 1.0)), DType::Float32);
 $p = new Project(backend: 'reference');
 $p->add($g, name: 'first', rank: 'background');
@@ -32,7 +33,7 @@ $j = $p->memory();
 echo json_encode([$j['leases'], $j['refused'], $j['devices'][0]['target'], $j['devices'][0]['held']['state']]), "\n";
 unset($g, $g2, $e);   // (the exception's trace holds the graph as an argument)
 echo count($p->memory()['graphs']), " graphs after release\n";
-foreach ([fn() => $p->setBudget('cpu', 'lots'), fn() => $p->setBudget('cpu', fraction: 1.5), fn() => $p->add(new Graph(['y' => Skein\mul($x, 1.0)]), rank: 'urgent'), fn() => $p->reside(new Graph(['y' => Skein\mul($x, 1.0)]), 'moon'), fn() => new Project(['cpu' => ['memory' => '1G']])] as $f) {
+foreach ([fn() => $p->setBudget('cpu', 'lots'), fn() => $p->setBudget('cpu', fraction: 1.5), fn() => $p->add(new Graph(['y' => new Mul($x, 1.0)]), rank: 'urgent'), fn() => $p->reside(new Graph(['y' => new Mul($x, 1.0)]), 'moon'), fn() => new Project(['cpu' => ['memory' => '1G']])] as $f) {
     try { $f(); echo "no error\n"; } catch (Throwable $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
 }
 $d = Project::default()->memory();

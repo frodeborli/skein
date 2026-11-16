@@ -5,7 +5,8 @@ save() of a graph as a model directory and load() of it: model.safetensors holds
 require __DIR__ . '/helpers.inc';
 use Buffers\DType;
 use Skein\{Input, Graph};
-use function Skein\{matmul, rms_norm, add, mul, silu, reshape, cast, scan_loop, tap, topk, attention, take};
+use function Skein\tap;
+use Skein\{Add, Scan, Attention, Cast, MatMul, Mul, Reshape, RmsNorm, Silu, Take};
 
 $d = sys_get_temp_dir() . '/skein-fmt-model-' . getmypid();
 @mkdir($d);
@@ -15,14 +16,14 @@ $w = Skein\load("$d/ck.safetensors")->outputs;   // views of the mapped file (th
 
 $x = new Input('x', DType::Float32, [null, 8]);
 $ids = new Input('ids', DType::Int64, [null]);
-$h = rms_norm(add($x, take($w['emb'], $ids, 0)), $w['norm'], 1e-5);
-$y = tap(add(matmul(silu(matmul($h, $w['w1'])), $w['w2']), 0.5), 'mlp_out');
-[$vals, $idx] = topk($y, 3);
-$q = reshape($y, [1, -1, 2, 4]);
-$c = new Input('c', DType::Float32, [8]);
-$r = new Input('r', DType::Float32, [8]);
-[$cf, $ys] = scan_loop([add(mul($c, 0.5), $r), mul($r, $w['norm'])], [$c], [$r], [$rnd([8], 5)], [$rnd([3, 8], 6)], 3);
-$g = (new Graph(['y' => $y, 'vals' => $vals, 'idx' => $idx, 'att' => attention($q, $q, $q, null, null, true), 'cf' => $cf, 'ys' => $ys, 'yh' => cast($y, DType::Float16)]))->withMetadata(['note' => 'test']);
+$h = new RmsNorm(new Add($x, new Take($w['emb'], $ids, 0)), $w['norm'], 1e-5);
+$y = tap(new Add(new MatMul(new Silu(new MatMul($h, $w['w1'])), $w['w2']), 0.5), 'mlp_out');
+[$vals, $idx] = [new Skein\TopkValues($y, 3), new Skein\TopkIndices($y, 3)];
+$q = new Reshape($y, [1, -1, 2, 4]);
+$rows = $rnd([3, 8], 6);
+$sc = new Scan(function (array $c, callable $row) use ($rows, $w) { $r = $row($rows); return [['c' => new Add(new Mul($c['c'], 0.5), $r)], ['y' => new Mul($r, $w['norm'])]]; }, ['c' => $rnd([8], 5)], 3);
+[$cf, $ys] = [$sc, $sc->values['y']];
+$g = (new Graph(['y' => $y, 'vals' => $vals, 'idx' => $idx, 'att' => new Attention($q, $q, $q, null, null, true), 'cf' => $cf, 'ys' => $ys, 'yh' => new Cast($y, DType::Float16)]))->withMetadata(['note' => 'test']);
 Skein\save($g, "$d/model", ['config' => ['architectures' => ['TestForCausalLM'], 'hidden_size' => 8]]);
 
 echo json_encode(array_map('basename', glob("$d/model/*"))), "\n";

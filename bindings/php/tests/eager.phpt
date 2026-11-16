@@ -6,13 +6,14 @@ Debugging: Skein\eager() (expressions computed as they are made, Graph::compute 
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
+use Skein\{Exp, Log, Sqrt};
 $t = Buffer::fromString(pack('g*', 1, 2, 3, 4))->view(DType::Float32, [4]);
 $x = new Input('x', DType::Float32, [4]);
-$y = Skein\tap(Skein\exp($x) * 2.0, 'twice_exp');
-$z = Skein\log($y - 2.0);
+$y = Skein\tap(new Exp($x) * 2.0, 'twice_exp');
+$z = new Log($y - 2.0);
 echo "lazy: $z\n";
 var_dump(Skein\eager('reference', ['x' => $t]));
-$w = Skein\sqrt($x) + 1.0;
+$w = new Sqrt($x) + 1.0;
 echo "eager: $w\n";
 echo json_encode($w->value()->toArray()), "\n";
 $g = new Graph(['z' => $z]);
@@ -25,7 +26,7 @@ echo json_encode($g->labels()), "\n";
 $r = $g->withTaps(['twice_exp'])->compute(['x' => $t]);
 echo count($r), ' results, the output the same: ', $r[0]->toArray() === $compiled ? 'yes' : 'no', "\n";
 try { $g->withTaps(['nope']); } catch (Throwable $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
-$bad = Skein\log(Skein\tap($x - 2.5, 'layer.0.shift')) * 3.0;
+$bad = new Log(Skein\tap($x - 2.5, 'layer.0.shift')) * 3.0;
 $f = (new Graph(['o' => Skein\tap($bad + 1.0, 'layer.0.out')]))->findNonFinite(['x' => $t]);
 printf("%s: %s in %s; its operand %s [%g, %g]; %d of %d not finite\n", $f['found'] ? 'found' : 'none', $f['op'], $f['module'], $f['operands'][0]['label'], $f['operands'][0]['min'], $f['operands'][0]['max'], $f['value']['nonfinite'], $f['value']['elements']);
 echo json_encode((new Graph(['o' => $z]))->findNonFinite(['x' => $t])['found']), "\n";

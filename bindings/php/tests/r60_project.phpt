@@ -6,6 +6,7 @@ Round 60: the Project is the runtime. Expressions and Graphs are recipes; a proj
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
+use Skein\{Exp, MatMul, PermuteDims};
 $x23 = fn() => Buffer::fromString(pack('g*', 1, 2, 3, 4, 5, 6))->view(DType::Float32, [2, 3]);
 $X = new Input('x', DType::Float32, [2, 3]);
 $err = function (callable $f) { try { $f(); return 'no exception'; } catch (Throwable $e) { return get_class($e) . ': ' . $e->getMessage(); } };
@@ -18,11 +19,11 @@ foreach (['set_matmul_precision', 'get_matmul_precision'] as $f) if (function_ex
 if (method_exists(Project::class, 'attach')) echo "Project::attach() is still there\n";
 
 /* Graph::compute() and Expression::compute() are the default project's */
-$g = new Graph([Skein\exp($X)]);
+$g = new Graph([new Exp($X)]);
 $a = $g->compute(['x' => $x23()])[0]->toArray();
 $b = Project::default()->compute($g, ['x' => $x23()])[0]->toArray();
 echo 'Graph::compute() = Project::default()->compute(): ', $a === $b ? 'yes' : 'no', "\n";
-$e = Skein\exp($X);
+$e = new Exp($X);
 echo 'Expression::compute() = Project::default()->compute(): ', $e->compute(['x' => $x23()])->toArray() === Project::default()->compute($e, ['x' => $x23()])->toArray() ? 'yes' : 'no', "\n";
 echo 'runs of g in the default: ', array_sum(array_column(Project::default()->stats($g)['plans'], 'runs')), "\n";
 
@@ -33,7 +34,7 @@ foreach (['setBudget' => fn() => Project::default()->setBudget('cpu', '1G'), 'se
 
 /* implicit attach at the first compute; add() over the project's settings; sources */
 $p = new Project(prefer: 'accuracy', backend: 'reference');
-$g2 = new Graph(['y' => Skein\matmul($X, Skein\permute_dims($X, [1, 0]))]);
+$g2 = new Graph(['y' => new MatMul($X, new PermuteDims($X, [1, 0]))]);
 echo 'not computed yet, settings: ', json_encode(array_map(fn($s) => $s['source'], array_intersect_key($p->settings($g2), ['prefer' => 1, 'backend' => 1]))), "\n";
 $p->compute($g2, ['x' => $x23()]);
 echo 'attached by compute(): ', str_contains($p->explain($g2), 'attached when first computed') ? 'yes' : 'no', "\n";
@@ -47,7 +48,7 @@ echo '  still computes: ', json_encode($p->compute($g2, ['x' => $x23()])[0]->toA
 /* a project's stats are its own (counted from the last add(): the recipe's graph with its new settings) */
 echo 'runs of g2 in p: ', array_sum(array_column($p->stats($g2)['plans'], 'runs')), "\n";
 /* another recipe's add() leaves this one's graph (its batching queue, its counters) */
-$p->add(new Graph([Skein\exp($X)]), name: 'other', maxBatch: 3);
+$p->add(new Graph([new Exp($X)]), name: 'other', maxBatch: 3);
 $p->compute($g2, ['x' => $x23()]);
 echo 'runs of g2 after another add(): ', array_sum(array_column($p->stats($g2)['plans'], 'runs')), "\n";
 
@@ -67,7 +68,7 @@ foreach (['cpu', 'cpu=2G', 'cpu=50%', 'cpu=-1G', 'cpu:overflow', 'cuda:0=lots', 
  * devices after the one that took a model whole) and did not fit anywhere */
 $sim = ['a' => ['kind' => 'cuda', 'memory' => '40M', 'backend' => 'ggml'], 'b' => ['kind' => 'vulkan', 'memory' => '44M', 'backend' => 'ggml']];
 $ps = new Project(backend: 'auto', options: ['devices' => ['a', 'b'], 'simulate' => $sim]);
-$pl = $ps->placement(new Graph([Skein\exp($X)]), ['x' => $x23()]);
+$pl = $ps->placement(new Graph([new Exp($X)]), ['x' => $x23()]);
 echo 'weightless graph placed: ', implode(' > ', array_map(fn($s) => $s['device'], $pl['stages'])), "\n";
 ?>
 --EXPECTF--

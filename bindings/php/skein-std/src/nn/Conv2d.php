@@ -20,6 +20,6 @@ final class Conv2d extends Expression
         [$w, $b] = init\conv2d_weights($in, $out, $kernel, $rng, $bias);
         $this->weight = new Parameter($w, $name === null ? null : "$name.weight");
         $this->bias = $bias ? new Parameter($b, $name === null ? null : "$name.bias") : null;
-        parent::__construct($input, conv2d(internal\hole_like($input), $this->weight, $this->bias, $stride, $padding, $dilation));
+        parent::__construct($input, new \Skein\nn\functional\Conv2d(internal\hole_like($input), $this->weight, $this->bias, $stride, $padding, $dilation));
     }
 }

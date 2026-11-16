@@ -7,12 +7,13 @@ slot pools: set_rows(pool, slots, rows) replaces the rows of the slots; attentio
 require __DIR__ . '/slots.inc';
 use Buffers\DType;
 use Skein\{Graph, Input};
+use Skein\{SetRows, Sum, Take};
 slots_check([]);
 $pool = new Input('p', DType::Float32, [4, 3]);
 $s = new Input('s', DType::Int64, ['batch']); $r = new Input('r', DType::Float32, ['batch', 3]);
-echo json_encode(Skein\Project::default()->stats(new Graph(['y' => Skein\set_rows($pool, $s, $r)]))['batching']['enabled']), "\n";
-echo json_encode(Skein\Project::default()->stats(new Graph(['y' => Skein\sum(Skein\set_rows($pool, $s, $r))]))['batching']['reason']), "\n";
-echo json_encode(Skein\Project::default()->stats(new Graph(['y' => Skein\take($pool, $s, 0) * 2 + $r]))['batching']['enabled']), "\n";
+echo json_encode(Skein\Project::default()->stats(new Graph(['y' => new SetRows($pool, $s, $r)]))['batching']['enabled']), "\n";
+echo json_encode(Skein\Project::default()->stats(new Graph(['y' => new Sum(new SetRows($pool, $s, $r))]))['batching']['reason']), "\n";
+echo json_encode(Skein\Project::default()->stats(new Graph(['y' => new Take($pool, $s, 0) * 2 + $r]))['batching']['enabled']), "\n";
 ?>
 --EXPECTF--
 set_rows Float32 reference: rows 3, 1 replaced

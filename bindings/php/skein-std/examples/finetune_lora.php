@@ -13,6 +13,7 @@ use Buffers\DType;
 use Skein\{Graph, Input};
 use Skein\data\{Loader, Prefetch, Tokens};
 use Skein\train\{AdamW, Checkpoint, Lora, Metrics, Rng, Schedule};
+use Skein\{CrossEntropy, Reduction};
 
 [$_, $model, $jsonl, $out] = $argv;
 $steps = (int)($argv[4] ?? 300);
@@ -41,8 +42,8 @@ $opt = new AdamW(2e-4, weightDecay: 0.0);
 $schedule = Schedule::warmupCosine(2e-4, 20, $steps, 2e-5);
 $pjrt = new Skein\Project(backend: 'pjrt');   // where both graphs run
 $opt->project = $pjrt;
-$trainGraph = $opt->graph(Skein\cross_entropy($logits, $targets, 'mean', Loader::IGNORE), $lora->inputs);
-$valGraph = new Graph(['loss' => Skein\cross_entropy($logits, $targets, 'sum', Loader::IGNORE)]);
+$trainGraph = $opt->graph(new CrossEntropy($logits, $targets, Reduction::Mean, Loader::IGNORE), $lora->inputs);
+$valGraph = new Graph(['loss' => new CrossEntropy($logits, $targets, Reduction::Sum, Loader::IGNORE)]);
 
 /* start, or resume from the checkpoint */
 [$values, $state, $start] = [$lora->values, $opt->state($lora->values), 0];

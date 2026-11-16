@@ -23,6 +23,7 @@
  * indices compared as the values they pick); inputs on another device are computed by the reference from host copies. */
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Graph, Input};
+use Skein\{Add, Arange, BroadcastTo, Cast, Concat, Cond, CrossEntropy, CustomVjp, Exp, Full, Less, MatMul, MatMulNbits, Maximum, Neg, OneHot, Pad, PermuteDims, Philox, Quantized, RepeatInterleave, Reshape, Rope, Scan, Shard, Slice, Sub, Sum, Take, TakeAlongAxis, UpdateSlice, WhileLoop};
 
 require (getenv('SKEIN_STD') ?: __DIR__ . '/../../bindings/php/skein-std') . '/vendor/autoload.php';
 require __DIR__ . '/../diffops/cases.php';
@@ -178,7 +179,7 @@ function op_run(array $c, array $inputs, string $t, int $seed, array $wrap = [],
     if (in_array($c['op'], ['sort', 'argsort', 'topk'], true) && isset($vals['x']) && $r && ($ix = end($r)) instanceof Tensor && $ix->ndim === $vals['x']->ndim) {
         $x = contig($vals['x']);
         try {
-            $r[array_key_last($r)] = target_project('reference')->compute(new Graph([Skein\take_along_axis(new Input('x', $x->dtype, $x->shape->toArray()), new Input('i', $ix->dtype, $ix->shape->toArray()), $c['attrs']['axis'] ?? -1)]),
+            $r[array_key_last($r)] = target_project('reference')->compute(new Graph([new TakeAlongAxis(new Input('x', $x->dtype, $x->shape->toArray()), new Input('i', $ix->dtype, $ix->shape->toArray()), $c['attrs']['axis'] ?? -1)]),
                 ['x' => $x, 'i' => contig($ix)])[0];
         } catch (Throwable $e) { if (getenv("MISUSE_DUMP")) fwrite(STDERR, "gather: " . $e->getMessage() . "\n"); }
     }
@@ -241,7 +242,7 @@ function misuse_cases(string $set): array
             $add('empty', "$L | $nm [" . implode(',', $sh) . ']', 'value', fn($t) => op_run($c, $m, $t, $s0));
             /* huge: one input broadcast in the graph to 2^41 times its size */
             $nm = $names[($id + 1) % count($names)];
-            $hw = [$nm => fn($in) => Skein\broadcast_to($in, [...HUGE, ...$ins[$nm]['shape']])];
+            $hw = [$nm => fn($in) => new BroadcastTo($in, [...HUGE, ...$ins[$nm]['shape']])];
             $add('huge', "$L | $nm broadcast to [" . implode(',', HUGE) . ', ...]', 'throw', fn($t) => op_run($c, $ins, $t, $s0, $hw));
             /* NaN and infinities in every floating-point input */
             $fl = array_filter($ins, fn($s) => in_array($s['dtype'], ['Float32', 'Float16', 'BFloat16', 'Float64'], true));
@@ -271,7 +272,7 @@ function misuse_cases(string $set): array
                 $m = $ins; $m[$nm]['kind'] = "const:$v"; unset($m[$nm]['values']);
                 if (!$m[$nm]['shape'] && $how === 'computed') continue;
                 if ($s['dtype'] === 'Int32' && ($v >= 1 << 31 || $v < -(1 << 31))) continue;   /* (not an Int32: it would be cut to one) */
-                $w = $how === 'computed' ? [$nm => fn($in) => Skein\maximum($in, $v === PHP_INT_MIN ? PHP_INT_MIN : -(1 << 40))] : [];
+                $w = $how === 'computed' ? [$nm => fn($in) => new Maximum($in, $v === PHP_INT_MIN ? PHP_INT_MIN : -(1 << 40))] : [];
                 /* (set_rows(): indices in range are a precondition (the reference's decomposition writes none for the others); one_hot(): zeros) */
                 /* (cross_entropy(): a NaN loss there on a backend that runs its decomposition, an error after the run on ggml) */
                 $exp = in_array($c['op'], ['set_rows', 'one_hot', 'cross_entropy'], true) || in_array(0, $s['shape'], true) ? 'value' : 'throw';   /* (no indices: nothing out of range) */
@@ -294,153 +295,153 @@ function misuse_cases(string $set): array
         ['graph', 'new Graph([[1, 2]]) (a nested array)', 'throw', fn($t) => $G([[1, 2]], $t)->compute([])],
         ['graph', 'new Graph(["s" => "text"])', 'throw', fn($t) => $G(['s' => 'text'], $t)->compute([])],
         ['graph', 'an Input as the output', 'value', fn($t) => $G([$X()], $t)->compute(['x' => $x23()])],
-        ['graph', 'inputs listing a non-Input', 'throw', fn($t) => on_target(new Graph([Skein\exp($X())], [Skein\exp($X())]), $t)->compute(['x' => $x23()])],
-        ['graph', 'two Inputs named x of different dtypes', 'throw', fn($t) => $G([Skein\add($X(), new Input('x', DType::Int32, [2, 3]))], $t)->compute(['x' => $x23()])],
-        ['graph', 'two Inputs named x of different shapes', 'throw', fn($t) => $G([Skein\add($X(), new Input('x', DType::Float32, [3]))], $t)->compute(['x' => $x23()])],
+        ['graph', 'inputs listing a non-Input', 'throw', fn($t) => on_target(new Graph([new Exp($X())], [new Exp($X())]), $t)->compute(['x' => $x23()])],
+        ['graph', 'two Inputs named x of different dtypes', 'throw', fn($t) => $G([new Add($X(), new Input('x', DType::Int32, [2, 3]))], $t)->compute(['x' => $x23()])],
+        ['graph', 'two Inputs named x of different shapes', 'throw', fn($t) => $G([new Add($X(), new Input('x', DType::Float32, [3]))], $t)->compute(['x' => $x23()])],
         /* compute() */
-        ['compute', 'an input missing', 'throw', fn($t) => $G([Skein\exp($X())], $t)->compute([])],
-        ['compute', 'an input of another name', 'throw', fn($t) => $G([Skein\exp($X())], $t)->compute(['y' => $x23()])],
-        ['compute', 'an input and one more of another name', 'value', fn($t) => $G([Skein\exp($X())], $t)->compute(['x' => $x23(), 'y' => $x23()])],
-        ['compute', 'an input of the wrong dtype (Int32 for Float32)', 'value', fn($t) => $G([Skein\exp($X())], $t)->compute(['x' => Buffer::fromString(pack('l*', 1, 2, 3, 4, 5, 6))->view(DType::Int32, [2, 3])])],
-        ['compute', 'an input of the wrong shape', 'throw', fn($t) => $G([Skein\exp($X())], $t)->compute(['x' => Buffer::fromString(pack('g*', 1, 2, 3, 4))->view(DType::Float32, [4])])],
-        ['compute', 'an input of the wrong rank 7', 'throw', fn($t) => $G([Skein\exp($X())], $t)->compute(['x' => Buffer::fromString(pack('g*', 1, 2, 3, 4, 5, 6))->view(DType::Float32, [1, 1, 1, 1, 1, 2, 3])])],
-        ['compute', 'a PHP int for a tensor input', 'value', fn($t) => $G([Skein\exp(new Input('x', DType::Float32, []))], $t)->compute(['x' => 3])],
-        ['compute', 'a string for an input', 'throw', fn($t) => $G([Skein\exp($X())], $t)->compute(['x' => 'abc'])],
-        ['compute', 'null for an input', 'throw', fn($t) => $G([Skein\exp($X())], $t)->compute(['x' => null])],
-        ['compute', 'a PHP array for an input', 'value', fn($t) => $G([Skein\exp($X())], $t)->compute(['x' => [[1, 2, 3], [4, 5, 6]]])],
-        ['compute', 'an input of unknown shape bound to rank 7', 'value', fn($t) => $G([Skein\exp(new Input('x', DType::Float32))], $t)->compute(['x' => Buffer::fromString(pack('g*', 1, 2))->view(DType::Float32, [1, 1, 1, 1, 1, 1, 2])])],
-        ['compute', 'one tensor bound to two inputs', 'value', fn($t) => $G([Skein\sub($X(), new Input('y', DType::Float32, [2, 3]))], $t)->compute(['x' => ($v = $x23()), 'y' => $v])],
-        ['compute', 'an input filled twice (withInputs, then compute())', 'value', fn($t) => $G([Skein\exp($X())], $t)->withInputs(['x' => $x23()])->compute(['x' => Buffer::fromString(pack('g*', 0, 0, 0, 0, 0, 0))->view(DType::Float32, [2, 3])])],
-        ['compute', 'withInputs twice for one input', 'value', fn($t) => $G([Skein\exp($X())], $t)->withInputs(['x' => $x23()])->withInputs(['x' => Buffer::fromString(pack('g*', 0, 0, 0, 0, 0, 0))->view(DType::Float32, [2, 3])])->compute([])],
-        ['compute', 'withInputs of an unknown name', 'throw', fn($t) => $G([Skein\exp($X())], $t)->withInputs(['nope' => $x23()])->compute(['x' => $x23()])],
-        ['compute', 'withInputs of a string', 'throw', fn($t) => $G([Skein\exp($X())], $t)->withInputs(['x' => 'abc'])->compute([])],
-        ['compute', 'compute() with a names argument that is not an output', 'throw', fn($t) => $G(['a' => Skein\exp($X())], $t)->compute(['x' => $x23()], 'nope')],
-        ['compute', 'a NaN scalar input of an Int64 Input', 'throw', fn($t) => $G([Skein\neg(new Input('i', DType::Int64, []))], $t)->compute(['i' => NAN])],
-        ['compute', 'an Int64 input with values beyond 2^53 (exact)', 'value', fn($t) => $G([Skein\add(new Input('i', DType::Int64, [2]), 1)], $t)->compute(['i' => Buffer::fromString(pack('q*', (1 << 62) + 1, PHP_INT_MAX - 1))->view(DType::Int64, [2])])],
+        ['compute', 'an input missing', 'throw', fn($t) => $G([new Exp($X())], $t)->compute([])],
+        ['compute', 'an input of another name', 'throw', fn($t) => $G([new Exp($X())], $t)->compute(['y' => $x23()])],
+        ['compute', 'an input and one more of another name', 'value', fn($t) => $G([new Exp($X())], $t)->compute(['x' => $x23(), 'y' => $x23()])],
+        ['compute', 'an input of the wrong dtype (Int32 for Float32)', 'value', fn($t) => $G([new Exp($X())], $t)->compute(['x' => Buffer::fromString(pack('l*', 1, 2, 3, 4, 5, 6))->view(DType::Int32, [2, 3])])],
+        ['compute', 'an input of the wrong shape', 'throw', fn($t) => $G([new Exp($X())], $t)->compute(['x' => Buffer::fromString(pack('g*', 1, 2, 3, 4))->view(DType::Float32, [4])])],
+        ['compute', 'an input of the wrong rank 7', 'throw', fn($t) => $G([new Exp($X())], $t)->compute(['x' => Buffer::fromString(pack('g*', 1, 2, 3, 4, 5, 6))->view(DType::Float32, [1, 1, 1, 1, 1, 2, 3])])],
+        ['compute', 'a PHP int for a tensor input', 'value', fn($t) => $G([new Exp(new Input('x', DType::Float32, []))], $t)->compute(['x' => 3])],
+        ['compute', 'a string for an input', 'throw', fn($t) => $G([new Exp($X())], $t)->compute(['x' => 'abc'])],
+        ['compute', 'null for an input', 'throw', fn($t) => $G([new Exp($X())], $t)->compute(['x' => null])],
+        ['compute', 'a PHP array for an input', 'value', fn($t) => $G([new Exp($X())], $t)->compute(['x' => [[1, 2, 3], [4, 5, 6]]])],
+        ['compute', 'an input of unknown shape bound to rank 7', 'value', fn($t) => $G([new Exp(new Input('x', DType::Float32))], $t)->compute(['x' => Buffer::fromString(pack('g*', 1, 2))->view(DType::Float32, [1, 1, 1, 1, 1, 1, 2])])],
+        ['compute', 'one tensor bound to two inputs', 'value', fn($t) => $G([new Sub($X(), new Input('y', DType::Float32, [2, 3]))], $t)->compute(['x' => ($v = $x23()), 'y' => $v])],
+        ['compute', 'an input filled twice (withInputs, then compute())', 'value', fn($t) => $G([new Exp($X())], $t)->withInputs(['x' => $x23()])->compute(['x' => Buffer::fromString(pack('g*', 0, 0, 0, 0, 0, 0))->view(DType::Float32, [2, 3])])],
+        ['compute', 'withInputs twice for one input', 'value', fn($t) => $G([new Exp($X())], $t)->withInputs(['x' => $x23()])->withInputs(['x' => Buffer::fromString(pack('g*', 0, 0, 0, 0, 0, 0))->view(DType::Float32, [2, 3])])->compute([])],
+        ['compute', 'withInputs of an unknown name', 'throw', fn($t) => $G([new Exp($X())], $t)->withInputs(['nope' => $x23()])->compute(['x' => $x23()])],
+        ['compute', 'withInputs of a string', 'throw', fn($t) => $G([new Exp($X())], $t)->withInputs(['x' => 'abc'])->compute([])],
+        ['compute', 'compute() with a names argument that is not an output', 'throw', fn($t) => $G(['a' => new Exp($X())], $t)->compute(['x' => $x23()], 'nope')],
+        ['compute', 'a NaN scalar input of an Int64 Input', 'throw', fn($t) => $G([new Neg(new Input('i', DType::Int64, []))], $t)->compute(['i' => NAN])],
+        ['compute', 'an Int64 input with values beyond 2^53 (exact)', 'value', fn($t) => $G([new Add(new Input('i', DType::Int64, [2]), 1)], $t)->compute(['i' => Buffer::fromString(pack('q*', (1 << 62) + 1, PHP_INT_MAX - 1))->view(DType::Int64, [2])])],
         /* computeInto() */
-        ['computeInto', 'a destination of the wrong shape', 'throw', fn($t) => $G([Skein\exp($X())], $t)->computeInto([($d = Buffer::fromString(str_repeat("\0", 16))->view(DType::Float32, [4]))], ['x' => $x23()])],
-        ['computeInto', 'a destination of the wrong dtype', 'throw', fn($t) => $G([Skein\exp($X())], $t)->computeInto([Buffer::fromString(str_repeat("\0", 48))->view(DType::Float64, [2, 3])], ['x' => $x23()])],
-        ['computeInto', 'a read-only destination', 'throw', fn($t) => $G([Skein\exp($X())], $t)->computeInto([Buffer::fromString(str_repeat("\0", 24), false)->view(DType::Float32, [2, 3])], ['x' => $x23()])],
-        ['computeInto', 'a strided destination (written through its strides)', 'value', function ($t) use ($G, $X, $x23) { $b = Buffer::fromString(str_repeat("\0", 48)); $d = $b->view(DType::Float32, [2, 3], [6, 2]); $G([Skein\exp($X())], $t)->computeInto([$d], ['x' => $x23()]); return [$b->view(DType::Float32, [12])]; }],
-        ['computeInto', 'a misaligned destination', 'value', function ($t) use ($G, $X, $x23) { $b = Buffer::fromString(str_repeat("\0", 32)); $d = $b->view(DType::Float32, [2, 3], null, 1); $G([Skein\exp($X())], $t)->computeInto([$d], ['x' => $x23()]); return [$d]; }],
-        ['computeInto', 'the destination is the input (in place)', 'value', function ($t) use ($G, $X, $x23) { $x = $x23(); $G([Skein\exp($X())], $t)->computeInto([$x], ['x' => $x]); return [$x]; }],
-        ['computeInto', 'fewer destinations than outputs', 'throw', fn($t) => $G([Skein\exp($X()), Skein\neg($X())], $t)->computeInto([Buffer::fromString(str_repeat("\0", 24))->view(DType::Float32, [2, 3])], ['x' => $x23()])],
-        ['computeInto', 'more destinations than outputs', 'throw', fn($t) => $G([Skein\exp($X())], $t)->computeInto([Buffer::fromString(str_repeat("\0", 24))->view(DType::Float32, [2, 3]), Buffer::fromString(str_repeat("\0", 24))->view(DType::Float32, [2, 3])], ['x' => $x23()])],
-        ['computeInto', 'a destination that is not a tensor', 'throw', fn($t) => $G([Skein\exp($X())], $t)->computeInto([42], ['x' => $x23()])],
-        ['computeInto', 'a destination on another device', 'value', function ($t) use ($G, $X, $x23) { $o = other_device($t); if (!$o) return ['skip' => 'no other device']; $d = Buffer::fromString(str_repeat("\0", 24))->view(DType::Float32, [2, 3])->to($o); $G([Skein\exp($X())], $t)->computeInto([$d], ['x' => $x23()]); return [$d]; }],
-        ['computeInto', 'Expression::computeInto() of the wrong shape', 'throw', fn($t) => Skein\exp($X())->computeInto(Buffer::fromString(str_repeat("\0", 16))->view(DType::Float32, [4]), ['x' => $x23()])],
+        ['computeInto', 'a destination of the wrong shape', 'throw', fn($t) => $G([new Exp($X())], $t)->computeInto([($d = Buffer::fromString(str_repeat("\0", 16))->view(DType::Float32, [4]))], ['x' => $x23()])],
+        ['computeInto', 'a destination of the wrong dtype', 'throw', fn($t) => $G([new Exp($X())], $t)->computeInto([Buffer::fromString(str_repeat("\0", 48))->view(DType::Float64, [2, 3])], ['x' => $x23()])],
+        ['computeInto', 'a read-only destination', 'throw', fn($t) => $G([new Exp($X())], $t)->computeInto([Buffer::fromString(str_repeat("\0", 24), false)->view(DType::Float32, [2, 3])], ['x' => $x23()])],
+        ['computeInto', 'a strided destination (written through its strides)', 'value', function ($t) use ($G, $X, $x23) { $b = Buffer::fromString(str_repeat("\0", 48)); $d = $b->view(DType::Float32, [2, 3], [6, 2]); $G([new Exp($X())], $t)->computeInto([$d], ['x' => $x23()]); return [$b->view(DType::Float32, [12])]; }],
+        ['computeInto', 'a misaligned destination', 'value', function ($t) use ($G, $X, $x23) { $b = Buffer::fromString(str_repeat("\0", 32)); $d = $b->view(DType::Float32, [2, 3], null, 1); $G([new Exp($X())], $t)->computeInto([$d], ['x' => $x23()]); return [$d]; }],
+        ['computeInto', 'the destination is the input (in place)', 'value', function ($t) use ($G, $X, $x23) { $x = $x23(); $G([new Exp($X())], $t)->computeInto([$x], ['x' => $x]); return [$x]; }],
+        ['computeInto', 'fewer destinations than outputs', 'throw', fn($t) => $G([new Exp($X()), new Neg($X())], $t)->computeInto([Buffer::fromString(str_repeat("\0", 24))->view(DType::Float32, [2, 3])], ['x' => $x23()])],
+        ['computeInto', 'more destinations than outputs', 'throw', fn($t) => $G([new Exp($X())], $t)->computeInto([Buffer::fromString(str_repeat("\0", 24))->view(DType::Float32, [2, 3]), Buffer::fromString(str_repeat("\0", 24))->view(DType::Float32, [2, 3])], ['x' => $x23()])],
+        ['computeInto', 'a destination that is not a tensor', 'throw', fn($t) => $G([new Exp($X())], $t)->computeInto([42], ['x' => $x23()])],
+        ['computeInto', 'a destination on another device', 'value', function ($t) use ($G, $X, $x23) { $o = other_device($t); if (!$o) return ['skip' => 'no other device']; $d = Buffer::fromString(str_repeat("\0", 24))->view(DType::Float32, [2, 3])->to($o); $G([new Exp($X())], $t)->computeInto([$d], ['x' => $x23()]); return [$d]; }],
+        ['computeInto', 'Expression::computeInto() of the wrong shape', 'throw', fn($t) => (new Exp($X()))->computeInto(Buffer::fromString(str_repeat("\0", 16))->view(DType::Float32, [4]), ['x' => $x23()])],
         /* where and how a project runs a recipe: new Project(), add() */
-        ['backend', "new Project(backend: 'nope')", 'throw', fn($t) => (new Skein\Project(backend: 'nope'))->compute(new Graph([Skein\exp($X())]), ['x' => $x23()])],
-        ['backend', "Project(backend: 'ggml', device: 'ggml-nope:7')", 'throw', fn($t) => (new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-nope:7']))->compute(new Graph([Skein\exp($X())]), ['x' => $x23()])],
-        ['backend', "Project(backend: 'ggml', device: [])", 'throw', fn($t) => (new Skein\Project(backend: 'ggml', options: ['device' => []]))->compute(new Graph([Skein\exp($X())]), ['x' => $x23()])],
-        ['backend', "Project(backend: 'auto', devices: [])", 'any', fn($t) => (new Skein\Project(backend: 'auto', options: ['devices' => []]))->compute(new Graph([Skein\exp($X())]), ['x' => $x23()])],
-        ['backend', "Project(backend: 'auto', devices: ['nope:0'])", 'throw', fn($t) => (new Skein\Project(backend: 'auto', options: ['devices' => ['nope:0']]))->compute(new Graph([Skein\exp($X())]), ['x' => $x23()])],
-        ['backend', "add(recipe, prefer: 'banana')", 'throw', fn($t) => target_project($t)->add(new Graph([Skein\exp($X())]), prefer: 'banana')],
-        ['backend', "add(recipe, matmulPrecision: '5')", 'throw', fn($t) => target_project($t)->add(new Graph([Skein\exp($X())]), matmulPrecision: '5')],
-        ['backend', "add(recipe, maxBatch: -1)", 'throw', fn($t) => target_project($t)->add(new Graph([Skein\exp($X())]), maxBatch: -1)],
-        ['backend', "add(recipe, stages: ['0' => ['nope' => 1]])", 'throw', fn($t) => target_project($t)->add(new Graph([Skein\exp($X())]), stages: ['0' => ['nope' => 1]])],
-        ['backend', "add(recipe, stages: 5)", 'throw', fn($t) => target_project($t)->add(new Graph([Skein\exp($X())]), stages: 5)],
-        ['backend', "add(recipe, devices: [5])", 'throw', fn($t) => target_project($t)->add(new Graph([Skein\exp($X())]), devices: [5])],
-        ['backend', "add(recipe, devices: 'nope:9'), run", 'throw', function ($t) use ($X, $x23) { $p = new Skein\Project(); $g = new Graph([Skein\exp($X())]); $p->add($g, devices: 'nope:9'); return $p->compute($g, ['x' => $x23()]); }],
-        ['backend', "add(recipe, runsPerRound: 2) without a name", 'throw', fn($t) => target_project($t)->add(new Graph([Skein\exp($X())]), runsPerRound: 2.0)],
+        ['backend', "new Project(backend: 'nope')", 'throw', fn($t) => (new Skein\Project(backend: 'nope'))->compute(new Graph([new Exp($X())]), ['x' => $x23()])],
+        ['backend', "Project(backend: 'ggml', device: 'ggml-nope:7')", 'throw', fn($t) => (new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-nope:7']))->compute(new Graph([new Exp($X())]), ['x' => $x23()])],
+        ['backend', "Project(backend: 'ggml', device: [])", 'throw', fn($t) => (new Skein\Project(backend: 'ggml', options: ['device' => []]))->compute(new Graph([new Exp($X())]), ['x' => $x23()])],
+        ['backend', "Project(backend: 'auto', devices: [])", 'any', fn($t) => (new Skein\Project(backend: 'auto', options: ['devices' => []]))->compute(new Graph([new Exp($X())]), ['x' => $x23()])],
+        ['backend', "Project(backend: 'auto', devices: ['nope:0'])", 'throw', fn($t) => (new Skein\Project(backend: 'auto', options: ['devices' => ['nope:0']]))->compute(new Graph([new Exp($X())]), ['x' => $x23()])],
+        ['backend', "add(recipe, prefer: 'banana')", 'throw', fn($t) => target_project($t)->add(new Graph([new Exp($X())]), prefer: 'banana')],
+        ['backend', "add(recipe, matmulPrecision: '5')", 'throw', fn($t) => target_project($t)->add(new Graph([new Exp($X())]), matmulPrecision: '5')],
+        ['backend', "add(recipe, maxBatch: -1)", 'throw', fn($t) => target_project($t)->add(new Graph([new Exp($X())]), maxBatch: -1)],
+        ['backend', "add(recipe, stages: ['0' => ['nope' => 1]])", 'throw', fn($t) => target_project($t)->add(new Graph([new Exp($X())]), stages: ['0' => ['nope' => 1]])],
+        ['backend', "add(recipe, stages: 5)", 'throw', fn($t) => target_project($t)->add(new Graph([new Exp($X())]), stages: 5)],
+        ['backend', "add(recipe, devices: [5])", 'throw', fn($t) => target_project($t)->add(new Graph([new Exp($X())]), devices: [5])],
+        ['backend', "add(recipe, devices: 'nope:9'), run", 'throw', function ($t) use ($X, $x23) { $p = new Skein\Project(); $g = new Graph([new Exp($X())]); $p->add($g, devices: 'nope:9'); return $p->compute($g, ['x' => $x23()]); }],
+        ['backend', "add(recipe, runsPerRound: 2) without a name", 'throw', fn($t) => target_project($t)->add(new Graph([new Exp($X())]), runsPerRound: 2.0)],
         ['backend', "add(new stdClass)", 'throw', fn($t) => target_project($t)->add(new stdClass)],
-        ['backend', "compute(an Expression, names)", 'throw', fn($t) => target_project($t)->compute(Skein\exp($X()), ['x' => $x23()], 'y')],
-        ['backend', "computeInto(an Expression, an array)", 'throw', fn($t) => target_project($t)->computeInto(Skein\exp($X()), [], ['x' => $x23()])],
-        ['backend', "computeInto(a Graph, a Tensor)", 'throw', fn($t) => target_project($t)->computeInto(new Graph([Skein\exp($X())]), $x23(), ['x' => $x23()])],
+        ['backend', "compute(an Expression, names)", 'throw', fn($t) => target_project($t)->compute(new Exp($X()), ['x' => $x23()], 'y')],
+        ['backend', "computeInto(an Expression, an array)", 'throw', fn($t) => target_project($t)->computeInto(new Exp($X()), [], ['x' => $x23()])],
+        ['backend', "computeInto(a Graph, a Tensor)", 'throw', fn($t) => target_project($t)->computeInto(new Graph([new Exp($X())]), $x23(), ['x' => $x23()])],
         ['backend', "new Project(prefer: 'x')", 'throw', fn($t) => new Skein\Project(prefer: 'x')],
         ['backend', "new Project(maxBatch: -3)", 'throw', fn($t) => new Skein\Project(maxBatch: -3)],
-        ['backend', "new Project(options: [NAN])", 'any', fn($t) => (new Skein\Project(options: ['x' => NAN]))->compute(new Graph([Skein\exp($X())]), ['x' => $x23()])],
+        ['backend', "new Project(options: [NAN])", 'any', fn($t) => (new Skein\Project(options: ['x' => NAN]))->compute(new Graph([new Exp($X())]), ['x' => $x23()])],
         ['backend', "Project::default()->setBudget()", 'throw', fn($t) => Skein\Project::default()->setBudget('cpu', '1G')],
         ['backend', "Project::default()->setHoldWindow()", 'throw', fn($t) => Skein\Project::default()->setHoldWindow(1.0)],
         ['backend', "eager('nope')", 'throw', fn($t) => Skein\eager('nope')],
-        ['backend', 'withDimensions() with a negative bound', 'throw', fn($t) => $G([Skein\exp(new Input('x', DType::Float32, [null]))], $t)->withDimensions(['x' => [-5]])],
+        ['backend', 'withDimensions() with a negative bound', 'throw', fn($t) => $G([new Exp(new Input('x', DType::Float32, [null]))], $t)->withDimensions(['x' => [-5]])],
         /* Input and Expression */
-        ['input', "new Input('')", 'throw', fn($t) => $G([Skein\exp(new Input('', DType::Float32, [2]))], $t)->compute(['' => Buffer::fromString(pack('g*', 1, 2))->view(DType::Float32, [2])])],
+        ['input', "new Input('')", 'throw', fn($t) => $G([new Exp(new Input('', DType::Float32, [2]))], $t)->compute(['' => Buffer::fromString(pack('g*', 1, 2))->view(DType::Float32, [2])])],
         ['input', 'an Input of shape [-1]', 'throw', fn($t) => new Input('x', DType::Float32, [-1])],
-        ['input', 'an Input of shape [2^62]', 'throw', fn($t) => $G([Skein\exp(new Input('x', DType::Float32, [1 << 62]))], $t)->compute(['x' => $x23()])],
-        ['input', 'an Input of shape [2^40, 2^40] (the element count overflows)', 'throw', fn($t) => $G([Skein\exp(new Input('x', DType::Float32, [1 << 40, 1 << 40]))], $t)->compute(['x' => $x23()])],
-        ['input', 'an Input of shape ["a"] (a named dimension)', 'value', fn($t) => $G([Skein\exp(new Input('x', DType::Float32, ['a', 3]))], $t)->compute(['x' => $x23()])],
-        ['input', 'an Input of rank 40', 'throw', fn($t) => $G([Skein\exp(new Input('x', DType::Float32, array_fill(0, 40, 1)))], $t)->compute(['x' => Buffer::fromString(pack('g', 1))->view(DType::Float32, array_fill(0, 40, 1))])],
-        ['input', "an Expression's ['nope']", 'throw', fn($t) => Skein\exp($X())['nope']],
-        ['input', "an Expression's [100] (an index past its axis)", 'throw', fn($t) => $G([Skein\exp($X())[100]], $t)->compute(['x' => $x23()])],
-        ['input', "an Expression's [-3] (an index before its axis)", 'throw', fn($t) => $G([Skein\exp($X())[-3]], $t)->compute(['x' => $x23()])],
-        ['input', 'an Expression assigned to ($e[0] = 1)', 'throw', function ($t) use ($X) { $e = Skein\exp($X()); $e[0] = 1; return $e; }],
+        ['input', 'an Input of shape [2^62]', 'throw', fn($t) => $G([new Exp(new Input('x', DType::Float32, [1 << 62]))], $t)->compute(['x' => $x23()])],
+        ['input', 'an Input of shape [2^40, 2^40] (the element count overflows)', 'throw', fn($t) => $G([new Exp(new Input('x', DType::Float32, [1 << 40, 1 << 40]))], $t)->compute(['x' => $x23()])],
+        ['input', 'an Input of shape ["a"] (a named dimension)', 'value', fn($t) => $G([new Exp(new Input('x', DType::Float32, ['a', 3]))], $t)->compute(['x' => $x23()])],
+        ['input', 'an Input of rank 40', 'throw', fn($t) => $G([new Exp(new Input('x', DType::Float32, array_fill(0, 40, 1)))], $t)->compute(['x' => Buffer::fromString(pack('g', 1))->view(DType::Float32, array_fill(0, 40, 1))])],
+        ['input', "an Expression's ['nope']", 'throw', fn($t) => (new Exp($X()))['nope']],
+        ['input', "an Expression's [100] (an index past its axis)", 'throw', fn($t) => $G([(new Exp($X()))[100]], $t)->compute(['x' => $x23()])],
+        ['input', "an Expression's [-3] (an index before its axis)", 'throw', fn($t) => $G([(new Exp($X()))[-3]], $t)->compute(['x' => $x23()])],
+        ['input', 'an Expression assigned to ($e[0] = 1)', 'throw', function ($t) use ($X) { $e = new Exp($X()); $e[0] = 1; return $e; }],
         /* creation and shapes */
-        ['huge', 'full([2^40, 2^20])', 'throw', fn($t) => $G([Skein\full([1 << 40, 1 << 20], 1.0, DType::Float32)], $t)->compute([])],
-        ['huge', 'full([2^62, 4]) (bytes overflow)', 'throw', fn($t) => $G([Skein\full([1 << 62, 4], 1.0, DType::Float32)], $t)->compute([])],
-        ['huge', 'full([-3])', 'throw', fn($t) => $G([Skein\full([-3], 1.0, DType::Float32)], $t)->compute([])],
-        ['huge', 'arange(0, 2^45)', 'throw', fn($t) => $G([Skein\arange(0, 1 << 45, 1, DType::Int64)], $t)->compute([])],
-        ['huge', 'arange(0, 10, 0) (a step of 0)', 'throw', fn($t) => $G([Skein\arange(0, 10, 0, DType::Int64)], $t)->compute([])],
-        ['huge', 'arange(0, NAN, 1)', 'throw', fn($t) => $G([Skein\arange(0.0, NAN, 1.0, DType::Float32)], $t)->compute([])],
-        ['huge', 'arange(0, INF, 1)', 'throw', fn($t) => $G([Skein\arange(0.0, INF, 1.0, DType::Float32)], $t)->compute([])],
-        ['huge', 'reshape(x, [2^40, -1])', 'throw', fn($t) => $G([Skein\reshape($X(), [1 << 40, -1])], $t)->compute(['x' => $x23()])],
-        ['huge', 'reshape(x, [-1, -1])', 'throw', fn($t) => $G([Skein\reshape($X(), [-1, -1])], $t)->compute(['x' => $x23()])],
-        ['huge', 'reshape(x, [-2, 3])', 'throw', fn($t) => $G([Skein\reshape($X(), [-2, -3])], $t)->compute(['x' => $x23()])],
-        ['huge', 'pad(x, [[0, 2^40], [0, 0]])', 'throw', fn($t) => $G([Skein\pad($X(), [[0, 1 << 40], [0, 0]])], $t)->compute(['x' => $x23()])],
-        ['huge', 'repeat_interleave(x, 2^40)', 'throw', fn($t) => $G([Skein\repeat_interleave($X(), 1 << 40, 0)], $t)->compute(['x' => $x23()])],
-        ['huge', 'one_hot(i, 2^40)', 'throw', fn($t) => $G([Skein\one_hot(new Input('i', DType::Int64, [2]), 1 << 40, DType::Float32)], $t)->compute(['i' => Buffer::fromString(pack('q*', 0, 1))->view(DType::Int64, [2])])],
-        ['huge', 'topk(x, 2^40)', 'throw', fn($t) => $G(Skein\topk($X(), 1 << 40), $t)->compute(['x' => $x23()])],
-        ['huge', 'topk(x, -1)', 'throw', fn($t) => $G(Skein\topk($X(), -1), $t)->compute(['x' => $x23()])],
-        ['huge', 'topk(x, 4) of an axis of 3', 'throw', fn($t) => $G(Skein\topk($X(), 4), $t)->compute(['x' => $x23()])],
-        ['huge', 'philox(1, 0, [2^40, 2^10])', 'throw', fn($t) => $G([Skein\philox(1, 0, [1 << 40, 1 << 10])], $t)->compute([])],
-        ['huge', 'philox(1, 0, [-1])', 'throw', fn($t) => $G([Skein\philox(1, 0, [-1])], $t)->compute([])],
-        ['huge', 'matmul [1, 2^20] x [2^20, 2^21] of broadcast values', 'throw', fn($t) => $G([Skein\matmul(Skein\full([1, 1 << 20], 1.0, DType::Float32), Skein\full([1 << 20, 1 << 21], 1.0, DType::Float32))], $t)->compute([])],
-        ['huge', 'a 2^41-element sum', 'any', fn($t) => $G([Skein\sum(Skein\broadcast_to($X(), [...HUGE, 2, 3]))], $t)->compute(['x' => $x23()])],
+        ['huge', 'full([2^40, 2^20])', 'throw', fn($t) => $G([new Full([1 << 40, 1 << 20], 1.0, DType::Float32)], $t)->compute([])],
+        ['huge', 'full([2^62, 4]) (bytes overflow)', 'throw', fn($t) => $G([new Full([1 << 62, 4], 1.0, DType::Float32)], $t)->compute([])],
+        ['huge', 'full([-3])', 'throw', fn($t) => $G([new Full([-3], 1.0, DType::Float32)], $t)->compute([])],
+        ['huge', 'arange(0, 2^45)', 'throw', fn($t) => $G([new Arange(0, 1 << 45, 1, DType::Int64)], $t)->compute([])],
+        ['huge', 'arange(0, 10, 0) (a step of 0)', 'throw', fn($t) => $G([new Arange(0, 10, 0, DType::Int64)], $t)->compute([])],
+        ['huge', 'arange(0, NAN, 1)', 'throw', fn($t) => $G([new Arange(0.0, NAN, 1.0, DType::Float32)], $t)->compute([])],
+        ['huge', 'arange(0, INF, 1)', 'throw', fn($t) => $G([new Arange(0.0, INF, 1.0, DType::Float32)], $t)->compute([])],
+        ['huge', 'reshape(x, [2^40, -1])', 'throw', fn($t) => $G([new Reshape($X(), [1 << 40, -1])], $t)->compute(['x' => $x23()])],
+        ['huge', 'reshape(x, [-1, -1])', 'throw', fn($t) => $G([new Reshape($X(), [-1, -1])], $t)->compute(['x' => $x23()])],
+        ['huge', 'reshape(x, [-2, 3])', 'throw', fn($t) => $G([new Reshape($X(), [-2, -3])], $t)->compute(['x' => $x23()])],
+        ['huge', 'pad(x, [[0, 2^40], [0, 0]])', 'throw', fn($t) => $G([new Pad($X(), [[0, 1 << 40], [0, 0]])], $t)->compute(['x' => $x23()])],
+        ['huge', 'repeat_interleave(x, 2^40)', 'throw', fn($t) => $G([new RepeatInterleave($X(), 1 << 40, 0)], $t)->compute(['x' => $x23()])],
+        ['huge', 'one_hot(i, 2^40)', 'throw', fn($t) => $G([new OneHot(new Input('i', DType::Int64, [2]), 1 << 40, DType::Float32)], $t)->compute(['i' => Buffer::fromString(pack('q*', 0, 1))->view(DType::Int64, [2])])],
+        ['huge', 'topk(x, 2^40)', 'throw', fn($t) => $G((fn($t) => [new Skein\TopkValues($t, 1 << 40), new Skein\TopkIndices($t, 1 << 40)])($X()), $t)->compute(['x' => $x23()])],
+        ['huge', 'topk(x, -1)', 'throw', fn($t) => $G((fn($t) => [new Skein\TopkValues($t, -1), new Skein\TopkIndices($t, -1)])($X()), $t)->compute(['x' => $x23()])],
+        ['huge', 'topk(x, 4) of an axis of 3', 'throw', fn($t) => $G((fn($t) => [new Skein\TopkValues($t, 4), new Skein\TopkIndices($t, 4)])($X()), $t)->compute(['x' => $x23()])],
+        ['huge', 'philox(1, 0, [2^40, 2^10])', 'throw', fn($t) => $G([new Philox(1, 0, [1 << 40, 1 << 10])], $t)->compute([])],
+        ['huge', 'philox(1, 0, [-1])', 'throw', fn($t) => $G([new Philox(1, 0, [-1])], $t)->compute([])],
+        ['huge', 'matmul [1, 2^20] x [2^20, 2^21] of broadcast values', 'throw', fn($t) => $G([new MatMul(new Full([1, 1 << 20], 1.0, DType::Float32), new Full([1 << 20, 1 << 21], 1.0, DType::Float32))], $t)->compute([])],
+        ['huge', 'a 2^41-element sum', 'any', fn($t) => $G([new Sum(new BroadcastTo($X(), [...HUGE, 2, 3]))], $t)->compute(['x' => $x23()])],
         /* movement and indexing arguments */
-        ['shape', 'concat([])', 'throw', fn($t) => Skein\concat([])],
-        ['shape', 'concat([x, "a"])', 'throw', fn($t) => Skein\concat([$X(), 'a'])],
-        ['shape', 'concat along axis 5 of rank 2', 'throw', fn($t) => $G([Skein\concat([$X(), $X()], 5)], $t)->compute(['x' => $x23()])],
-        ['shape', 'take along axis 9', 'throw', fn($t) => $G([Skein\take($X(), 0, 9)], $t)->compute(['x' => $x23()])],
-        ['shape', 'take with Float32 indices', 'throw', fn($t) => $G([Skein\take($X(), new Input('i', DType::Float32, [1]), 0)], $t)->compute(['x' => $x23(), 'i' => Buffer::fromString(pack('g', 1))->view(DType::Float32, [1])])],
-        ['shape', 'permute_dims(x, [0, 0])', 'throw', fn($t) => $G([Skein\permute_dims($X(), [0, 0])], $t)->compute(['x' => $x23()])],
-        ['shape', 'permute_dims(x, [0, 5])', 'throw', fn($t) => $G([Skein\permute_dims($X(), [0, 5])], $t)->compute(['x' => $x23()])],
-        ['shape', 'slice(x, [[0, 1, 0]]) (a step of 0)', 'throw', fn($t) => $G([Skein\slice($X(), [[0, 1, 0]])], $t)->compute(['x' => $x23()])],
-        ['shape', 'slice(x, [[PHP_INT_MIN, PHP_INT_MAX, PHP_INT_MIN]])', 'value', fn($t) => $G([Skein\slice($X(), [[PHP_INT_MIN, PHP_INT_MAX, PHP_INT_MIN]])], $t)->compute(['x' => $x23()])],
-        ['shape', 'slice(x, three ranges of rank 2)', 'throw', fn($t) => $G([Skein\slice($X(), [[0, 1], [0, 1], [0, 1]])], $t)->compute(['x' => $x23()])],
-        ['shape', 'update_slice(x, values larger than x)', 'throw', fn($t) => $G([Skein\update_slice($X(), Skein\full([3, 3], 1.0, DType::Float32), [0, 0])], $t)->compute(['x' => $x23()])],
-        ['shape', 'update_slice(x, v, [5, 0]) (outside)', 'throw', fn($t) => $G([Skein\update_slice($X(), Skein\full([1, 3], 1.0, DType::Float32), [5, 0])], $t)->compute(['x' => $x23()])],
-        ['shape', 'update_slice(x, v, [-1, 0])', 'throw', fn($t) => $G([Skein\update_slice($X(), Skein\full([1, 3], 1.0, DType::Float32), [-1, 0])], $t)->compute(['x' => $x23()])],
-        ['index', 'update_slice() at a start computed in the graph out of range (5)', 'throw', fn($t) => $G([Skein\update_slice($X(), Skein\full([1, 3], 1.0, DType::Float32), [Skein\add(new Input('s', DType::Int64, []), 3), 0])], $t)->compute(['x' => $x23(), 's' => Buffer::fromString(pack('q', 2))->view(DType::Int64, [])])],
-        ['index', 'update_slice() at a start computed in the graph, -1', 'throw', fn($t) => $G([Skein\update_slice($X(), Skein\full([1, 3], 1.0, DType::Float32), [Skein\sub(new Input('s', DType::Int64, []), 3), 0])], $t)->compute(['x' => $x23(), 's' => Buffer::fromString(pack('q', 2))->view(DType::Int64, [])])],
-        ['index', 'update_slice() at a start computed in the graph, in range', 'value', fn($t) => $G([Skein\update_slice($X(), Skein\full([1, 3], 1.0, DType::Float32), [Skein\sub(new Input('s', DType::Int64, []), 1), 0])], $t)->compute(['x' => $x23(), 's' => Buffer::fromString(pack('q', 2))->view(DType::Int64, [])])],
-        ['index', 'take() of an axis of 1 at index 3 (computed)', 'throw', fn($t) => $G([Skein\take(new Input('x', DType::Float32, [1, 3]), Skein\add(new Input('i', DType::Int64, [1]), 3), 0)], $t)->compute(['x' => Buffer::fromString(pack('g*', 1, 2, 3))->view(DType::Float32, [1, 3]), 'i' => Buffer::fromString(pack('q', 0))->view(DType::Int64, [1])])],
-        ['index', 'take() of an axis of 1 at index 3 (an input)', 'throw', fn($t) => $G([Skein\take(new Input('x', DType::Float32, [1, 3]), new Input('i', DType::Int64, [1]), 0)], $t)->compute(['x' => Buffer::fromString(pack('g*', 1, 2, 3))->view(DType::Float32, [1, 3]), 'i' => Buffer::fromString(pack('q', 3))->view(DType::Int64, [1])])],
-        ['index', 'take() of one row of an input at index 9 (an input)', 'throw', fn($t) => $G([Skein\take($X(), new Input('i', DType::Int64, [1]), 0)], $t)->compute(['x' => $x23(), 'i' => Buffer::fromString(pack('q', 9))->view(DType::Int64, [1])])],
-        ['index', 'take() at indices that are an input on another device, out of range', 'throw', function ($t) use ($G, $X, $x23) { $o = other_device($t); if (!$o) return ['skip' => 'no other device']; return $G([Skein\take($X(), new Input('i', DType::Int64, [2]), 0)], $t)->compute(['x' => $x23(), 'i' => Buffer::fromString(pack('q*', 0, 7))->view(DType::Int64, [2])->to($o)]); }],
-        ['index', 'cross_entropy() with targets out of range (computed)', 'value', fn($t) => $G([Skein\cross_entropy($X(), Skein\add(new Input('y', DType::Int64, [2]), 5))], $t)->compute(['x' => $x23(), 'y' => Buffer::fromString(pack('q*', 0, 1))->view(DType::Int64, [2])])],
-        ['index', 'rope() at positions 2^40', 'value', fn($t) => $G([Skein\rope(Skein\full([1, 1, 2, 4], 1.0, DType::Float32), new Input('p', DType::Int64, [2]), 10000.0)], $t)->compute(['p' => Buffer::fromString(pack('q*', 1 << 40, -5))->view(DType::Int64, [2])])],
+        ['shape', 'concat([])', 'throw', fn($t) => new Concat([])],
+        ['shape', 'concat([x, "a"])', 'throw', fn($t) => new Concat([$X(), 'a'])],
+        ['shape', 'concat along axis 5 of rank 2', 'throw', fn($t) => $G([new Concat([$X(), $X()], 5)], $t)->compute(['x' => $x23()])],
+        ['shape', 'take along axis 9', 'throw', fn($t) => $G([new Take($X(), 0, 9)], $t)->compute(['x' => $x23()])],
+        ['shape', 'take with Float32 indices', 'throw', fn($t) => $G([new Take($X(), new Input('i', DType::Float32, [1]), 0)], $t)->compute(['x' => $x23(), 'i' => Buffer::fromString(pack('g', 1))->view(DType::Float32, [1])])],
+        ['shape', 'permute_dims(x, [0, 0])', 'throw', fn($t) => $G([new PermuteDims($X(), [0, 0])], $t)->compute(['x' => $x23()])],
+        ['shape', 'permute_dims(x, [0, 5])', 'throw', fn($t) => $G([new PermuteDims($X(), [0, 5])], $t)->compute(['x' => $x23()])],
+        ['shape', 'slice(x, [[0, 1, 0]]) (a step of 0)', 'throw', fn($t) => $G([new Slice($X(), [[0, 1, 0]])], $t)->compute(['x' => $x23()])],
+        ['shape', 'slice(x, [[PHP_INT_MIN, PHP_INT_MAX, PHP_INT_MIN]])', 'value', fn($t) => $G([new Slice($X(), [[PHP_INT_MIN, PHP_INT_MAX, PHP_INT_MIN]])], $t)->compute(['x' => $x23()])],
+        ['shape', 'slice(x, three ranges of rank 2)', 'throw', fn($t) => $G([new Slice($X(), [[0, 1], [0, 1], [0, 1]])], $t)->compute(['x' => $x23()])],
+        ['shape', 'update_slice(x, values larger than x)', 'throw', fn($t) => $G([new UpdateSlice($X(), new Full([3, 3], 1.0, DType::Float32), [0, 0])], $t)->compute(['x' => $x23()])],
+        ['shape', 'update_slice(x, v, [5, 0]) (outside)', 'throw', fn($t) => $G([new UpdateSlice($X(), new Full([1, 3], 1.0, DType::Float32), [5, 0])], $t)->compute(['x' => $x23()])],
+        ['shape', 'update_slice(x, v, [-1, 0])', 'throw', fn($t) => $G([new UpdateSlice($X(), new Full([1, 3], 1.0, DType::Float32), [-1, 0])], $t)->compute(['x' => $x23()])],
+        ['index', 'update_slice() at a start computed in the graph out of range (5)', 'throw', fn($t) => $G([new UpdateSlice($X(), new Full([1, 3], 1.0, DType::Float32), [new Add(new Input('s', DType::Int64, []), 3), 0])], $t)->compute(['x' => $x23(), 's' => Buffer::fromString(pack('q', 2))->view(DType::Int64, [])])],
+        ['index', 'update_slice() at a start computed in the graph, -1', 'throw', fn($t) => $G([new UpdateSlice($X(), new Full([1, 3], 1.0, DType::Float32), [new Sub(new Input('s', DType::Int64, []), 3), 0])], $t)->compute(['x' => $x23(), 's' => Buffer::fromString(pack('q', 2))->view(DType::Int64, [])])],
+        ['index', 'update_slice() at a start computed in the graph, in range', 'value', fn($t) => $G([new UpdateSlice($X(), new Full([1, 3], 1.0, DType::Float32), [new Sub(new Input('s', DType::Int64, []), 1), 0])], $t)->compute(['x' => $x23(), 's' => Buffer::fromString(pack('q', 2))->view(DType::Int64, [])])],
+        ['index', 'take() of an axis of 1 at index 3 (computed)', 'throw', fn($t) => $G([new Take(new Input('x', DType::Float32, [1, 3]), new Add(new Input('i', DType::Int64, [1]), 3), 0)], $t)->compute(['x' => Buffer::fromString(pack('g*', 1, 2, 3))->view(DType::Float32, [1, 3]), 'i' => Buffer::fromString(pack('q', 0))->view(DType::Int64, [1])])],
+        ['index', 'take() of an axis of 1 at index 3 (an input)', 'throw', fn($t) => $G([new Take(new Input('x', DType::Float32, [1, 3]), new Input('i', DType::Int64, [1]), 0)], $t)->compute(['x' => Buffer::fromString(pack('g*', 1, 2, 3))->view(DType::Float32, [1, 3]), 'i' => Buffer::fromString(pack('q', 3))->view(DType::Int64, [1])])],
+        ['index', 'take() of one row of an input at index 9 (an input)', 'throw', fn($t) => $G([new Take($X(), new Input('i', DType::Int64, [1]), 0)], $t)->compute(['x' => $x23(), 'i' => Buffer::fromString(pack('q', 9))->view(DType::Int64, [1])])],
+        ['index', 'take() at indices that are an input on another device, out of range', 'throw', function ($t) use ($G, $X, $x23) { $o = other_device($t); if (!$o) return ['skip' => 'no other device']; return $G([new Take($X(), new Input('i', DType::Int64, [2]), 0)], $t)->compute(['x' => $x23(), 'i' => Buffer::fromString(pack('q*', 0, 7))->view(DType::Int64, [2])->to($o)]); }],
+        ['index', 'cross_entropy() with targets out of range (computed)', 'value', fn($t) => $G([new CrossEntropy($X(), new Add(new Input('y', DType::Int64, [2]), 5))], $t)->compute(['x' => $x23(), 'y' => Buffer::fromString(pack('q*', 0, 1))->view(DType::Int64, [2])])],
+        ['index', 'rope() at positions 2^40', 'value', fn($t) => $G([new Rope(new Full([1, 1, 2, 4], 1.0, DType::Float32), new Input('p', DType::Int64, [2]), 10000.0)], $t)->compute(['p' => Buffer::fromString(pack('q*', 1 << 40, -5))->view(DType::Int64, [2])])],
         /* grad() and the control operations */
-        ['grad', 'grad() of an integer value', 'throw', fn($t) => Skein\grad(Skein\sum(new Input('i', DType::Int64, [2])), [new Input('i', DType::Int64, [2])])],
-        ['grad', 'grad() with respect to a string', 'throw', fn($t) => Skein\grad(Skein\sum($X()), ['a' => 'x'])],
-        ['grad', 'grad() of a non-scalar with no seed', 'value', fn($t) => $G(Skein\grad(Skein\exp($X()), ['x' => $X()]), $t)->compute(['x' => $x23()])],
-        ['grad', 'grad() with a seed of the wrong shape', 'throw', fn($t) => $G(Skein\grad(Skein\exp($X()), ['x' => $X()], Skein\full([5], 1.0, DType::Float32)), $t)->compute(['x' => $x23()])],
-        ['grad', 'grad() with respect to a value y does not depend on', 'value', fn($t) => $G(Skein\grad(Skein\sum($X()), ['y' => new Input('y', DType::Float32, [2])]), $t)->compute(['x' => $x23(), 'y' => Buffer::fromString(pack('g*', 1, 2))->view(DType::Float32, [2])])],
-        ['control', 'scan_loop() of length -1', 'throw', fn($t) => Skein\scan_loop([Skein\add(new Input('c', DType::Float32, []), 1)], [new Input('c', DType::Float32, [])], [], [0.0], [], -1)],
-        ['control', 'scan_loop() with more carries than outputs', 'throw', fn($t) => Skein\scan_loop([], [new Input('c', DType::Float32, [])], [], [0.0], [], 3)],
-        ['control', 'scan_loop() with rows shorter than its length', 'throw', fn($t) => $G(Skein\scan_loop([Skein\add(new Input('c', DType::Float32, []), new Input('r', DType::Float32, []))], [new Input('c', DType::Float32, [])], [new Input('r', DType::Float32, [])], [0.0], [Skein\full([2], 1.0, DType::Float32)], 5), $t)->compute([])],
-        ['control', 'while_loop_op() with maxTrips -1', 'throw', fn($t) => $G(Skein\while_loop_op(Skein\less(new Input('c', DType::Float32, []), 5), [Skein\add(new Input('c', DType::Float32, []), 1)], [new Input('c', DType::Float32, [])], [0.0], -1), $t)->compute([])],
-        ['control', 'while_loop_op() that never ends (maxTrips 2^40)', 'any', fn($t) => $G(Skein\while_loop_op(Skein\less(new Input('c', DType::Float32, []), 5), [Skein\add(new Input('c', DType::Float32, []), 0)], [new Input('c', DType::Float32, [])], [0.0], 1 << 40), $t)->compute([])],
-        ['control', 'while_loop_op() with a Float32 condition', 'throw', fn($t) => $G(Skein\while_loop_op(Skein\add(new Input('c', DType::Float32, []), 1), [Skein\add(new Input('c', DType::Float32, []), 1)], [new Input('c', DType::Float32, [])], [0.0], 4), $t)->compute([])],
-        ['control', 'cond_op() with branches of different shapes', 'throw', fn($t) => $G(Skein\cond_op(Skein\less(new Input('a', DType::Float32, []), 0), [Skein\full([2], 1.0, DType::Float32)], [Skein\full([3], 1.0, DType::Float32)]), $t)->compute(['a' => Buffer::fromString(pack('g', 1))->view(DType::Float32, [])])],
-        ['control', 'cond_op() with a predicate of shape [2]', 'throw', fn($t) => $G(Skein\cond_op(Skein\less(new Input('a', DType::Float32, [2]), 0), [Skein\full([2], 1.0, DType::Float32)], [Skein\full([2], 0.0, DType::Float32)]), $t)->compute(['a' => Buffer::fromString(pack('g*', 1, -1))->view(DType::Float32, [2])])],
-        ['control', 'custom_vjp_op() with nothing', 'throw', fn($t) => Skein\custom_vjp_op([], [], [], [], [])],
-        ['control', 'custom_vjp_op() with mismatched lists', 'throw', fn($t) => Skein\custom_vjp_op([Skein\exp($X())], [$X()], [], [], [])],
+        ['grad', 'grad() of an integer value', 'throw', fn($t) => Skein\grad(new Sum(new Input('i', DType::Int64, [2])), [new Input('i', DType::Int64, [2])])],
+        ['grad', 'grad() with respect to a string', 'throw', fn($t) => Skein\grad(new Sum($X()), ['a' => 'x'])],
+        ['grad', 'grad() of a non-scalar with no seed', 'value', fn($t) => $G(Skein\grad(new Exp($X()), ['x' => $X()]), $t)->compute(['x' => $x23()])],
+        ['grad', 'grad() with a seed of the wrong shape', 'throw', fn($t) => $G(Skein\grad(new Exp($X()), ['x' => $X()], new Full([5], 1.0, DType::Float32)), $t)->compute(['x' => $x23()])],
+        ['grad', 'grad() with respect to a value y does not depend on', 'value', fn($t) => $G(Skein\grad(new Sum($X()), ['y' => new Input('y', DType::Float32, [2])]), $t)->compute(['x' => $x23(), 'y' => Buffer::fromString(pack('g*', 1, 2))->view(DType::Float32, [2])])],
+        ['control', 'Scan of length -1', 'throw', fn($t) => new Scan(fn($c) => [['c' => $c['c'] + 1], []], ['c' => new Full([], 0.0, DType::Float32)], -1)],
+        ['control', 'Scan whose body drops a carry', 'throw', fn($t) => new Scan(fn($c) => [[], []], ['c' => new Full([], 0.0, DType::Float32)], 3)],
+        ['control', 'Scan with rows shorter than its length', 'throw', fn($t) => $G([new Scan(fn($c, $row) => [['c' => $c['c'] + $row(new Full([2], 1.0, DType::Float32))], []], ['c' => new Full([], 0.0, DType::Float32)], 5)], $t)->compute([])],
+        ['control', 'WhileLoop with maxIterations -2', 'throw', fn($t) => $G([new WhileLoop(fn($c) => new Less($c['c'], 5), fn($c) => ['c' => $c['c'] + 1], ['c' => new Full([], 0.0, DType::Float32)], -2)], $t)->compute([])],
+        ['control', 'WhileLoop that stops only at maxIterations (10^4)', 'any', fn($t) => $G([new WhileLoop(fn($c) => new Less($c['c'], 5), fn($c) => ['c' => $c['c'] + 0], ['c' => new Full([], 0.0, DType::Float32)], 10000)], $t)->compute([])],
+        ['control', 'WhileLoop with a Float32 condition', 'throw', fn($t) => $G([new WhileLoop(fn($c) => $c['c'] + 1, fn($c) => ['c' => $c['c'] + 1], ['c' => new Full([], 0.0, DType::Float32)], 4)], $t)->compute([])],
+        ['control', 'Cond with branches of different shapes', 'throw', fn($t) => $G([new Cond(new Less(new Input('a', DType::Float32, []), 0), fn() => new Full([2], 1.0, DType::Float32), fn() => new Full([3], 1.0, DType::Float32))], $t)->compute(['a' => Buffer::fromString(pack('g', 1))->view(DType::Float32, [])])],
+        ['control', 'Cond with a predicate of shape [2]', 'throw', fn($t) => $G([new Cond(new Less(new Input('a', DType::Float32, [2]), 0), fn() => new Full([2], 1.0, DType::Float32), fn() => new Full([2], 0.0, DType::Float32))], $t)->compute(['a' => Buffer::fromString(pack('g*', 1, -1))->view(DType::Float32, [2])])],
+        ['control', 'CustomVjp of nothing', 'throw', fn($t) => new CustomVjp(fn($a) => [], fn() => [], [])],
+        ['control', 'CustomVjp whose gradient has another shape than its argument', 'throw', fn($t) => Skein\grad(new Sum(new CustomVjp(fn($a) => new Exp($a['x']), fn($a, $o, $ct) => ['x' => new Sum($ct)], ['x' => $x = $X()])), ['x' => $x])],
         /* quantised blocks, copy_into, schemas */
-        ['quant', "quantized() of bytes of the wrong length", 'throw', fn($t) => $G([Skein\cast(Skein\quantized(Buffer::fromString(str_repeat("\1", 7))->view(DType::UInt8, [7]), 'q4_0', [2, 32]), DType::Float32)], $t)->compute([])],
-        ['quant', "quantized() of an unknown format", 'throw', fn($t) => Skein\quantized(Buffer::fromString(str_repeat("\1", 18))->view(DType::UInt8, [18]), 'q9_9', [32])],
-        ['quant', "quantized() of a shape not a multiple of the block", 'throw', fn($t) => Skein\quantized(Buffer::fromString(str_repeat("\1", 18))->view(DType::UInt8, [18]), 'q4_0', [31])],
-        ['quant', "quantized() of a shape [2^40, 32]", 'throw', fn($t) => $G([Skein\cast(Skein\quantized(Buffer::fromString(str_repeat("\1", 18))->view(DType::UInt8, [18]), 'q4_0', [1 << 40, 32]), DType::Float32)], $t)->compute([])],
+        ['quant', "quantized() of bytes of the wrong length", 'throw', fn($t) => $G([new Cast(new Quantized(Buffer::fromString(str_repeat("\1", 7))->view(DType::UInt8, [7]), 'q4_0', [2, 32]), DType::Float32)], $t)->compute([])],
+        ['quant', "quantized() of an unknown format", 'throw', fn($t) => new Quantized(Buffer::fromString(str_repeat("\1", 18))->view(DType::UInt8, [18]), 'q9_9', [32])],
+        ['quant', "quantized() of a shape not a multiple of the block", 'throw', fn($t) => new Quantized(Buffer::fromString(str_repeat("\1", 18))->view(DType::UInt8, [18]), 'q4_0', [31])],
+        ['quant', "quantized() of a shape [2^40, 32]", 'throw', fn($t) => $G([new Cast(new Quantized(Buffer::fromString(str_repeat("\1", 18))->view(DType::UInt8, [18]), 'q4_0', [1 << 40, 32]), DType::Float32)], $t)->compute([])],
         ['quant', "quantize_blocks() of 31 values", 'throw', fn($t) => Skein\quantize_blocks(Buffer::fromString(pack('g*', ...range(1, 31)))->view(DType::Float32, [31]), 'q8_0')],
         ['quant', "quantize_blocks() of NaN", 'any', fn($t) => Skein\quantize_blocks(Buffer::fromString(pack('g*', ...array_fill(0, 32, NAN)))->view(DType::Float32, [32]), 'q8_0')],
         ['quant', "dequantize_blocks() of the wrong length", 'throw', fn($t) => Skein\dequantize_blocks(Buffer::fromString(str_repeat("\1", 5))->view(DType::UInt8, [5]), 'q8_0', [32])],
-        ['quant', "quantize(x, 'nope')", 'throw', fn($t) => Skein\quantize($X(), 'nope')],
-        ['quant', 'matmul_nbits() with n = 0, k = -1', 'throw', fn($t) => $G([Skein\matmul_nbits($X(), Buffer::fromString(str_repeat("\1", 16))->view(DType::UInt8, [16]), Buffer::fromString(pack('g', 1))->view(DType::Float32, [1]), null, 0, -1)], $t)->compute(['x' => $x23()])],
-        ['quant', 'matmul_nbits() with n, k larger than the weights', 'throw', fn($t) => $G([Skein\matmul_nbits($X(), Buffer::fromString(str_repeat("\1", 16))->view(DType::UInt8, [16]), Buffer::fromString(pack('g', 1))->view(DType::Float32, [1]), null, 1 << 20, 3)], $t)->compute(['x' => $x23()])],
+        ['quant', "new Cast(x, 'nope')", 'throw', fn($t) => new Cast($X(), 'nope')],
+        ['quant', 'matmul_nbits() with n = 0, k = -1', 'throw', fn($t) => $G([new MatMulNbits($X(), Buffer::fromString(str_repeat("\1", 16))->view(DType::UInt8, [16]), Buffer::fromString(pack('g', 1))->view(DType::Float32, [1]), null, 0, -1)], $t)->compute(['x' => $x23()])],
+        ['quant', 'matmul_nbits() with n, k larger than the weights', 'throw', fn($t) => $G([new MatMulNbits($X(), Buffer::fromString(str_repeat("\1", 16))->view(DType::UInt8, [16]), Buffer::fromString(pack('g', 1))->view(DType::Float32, [1]), null, 1 << 20, 3)], $t)->compute(['x' => $x23()])],
         ['quant', 'copy_into() of a different shape', 'throw', fn($t) => Skein\copy_into(Buffer::fromString(str_repeat("\0", 16))->view(DType::Float32, [4]), $x23())],
         ['quant', 'copy_into() a read-only tensor', 'throw', fn($t) => Skein\copy_into(Buffer::fromString(str_repeat("\0", 24), false)->view(DType::Float32, [2, 3]), $x23())],
         ['quant', 'copy_into() of another dtype', 'value', function ($t) use ($x23) { $d = Buffer::fromString(str_repeat("\0", 12))->view(DType::Float16, [2, 3]); Skein\copy_into($d, $x23()); return [$d]; }],
         ['quant', "op_schema('nope')", 'throw', fn($t) => Skein\op_schema('nope')],
-        ['quant', "shard(x, [5, 7, 9])", 'throw', fn($t) => $G([Skein\shard($X(), [5, 7, 9])], $t)->compute(['x' => $x23()])],
+        ['quant', "shard(x, [5, 7, 9])", 'throw', fn($t) => $G([new Shard($X(), [5, 7, 9])], $t)->compute(['x' => $x23()])],
         ['quant', "tap(x, '')", 'any', fn($t) => $G([Skein\tap($X(), '')], $t)->compute(['x' => $x23()])],
     ];
     foreach ($api as [$cat, $label, $exp, $run]) $add($cat, $label, $exp, $run);
@@ -458,8 +459,8 @@ function misuse_cases(string $set): array
     $add('project', 'setHoldWindow(-1)', 'throw', fn($t) => (new Skein\Project())->setHoldWindow(-1.0));
     foreach (['', ',', 'cuda:0=', 'cuda:0=lots', 'cpu=0', 'cpu=101%', 'cpu=-0', 'nope:3', 'cpu:sideways', 'rpc://nowhere:1', ' , cpu', str_repeat('cpu,', 10000) . 'cpu', "cpu=\0G"] as $k => $ds)
         $add('project', 'new Project(devices: ' . json_encode(substr($ds, 0, 40)) . ')', $ds === '' || $ds === str_repeat('cpu,', 10000) . 'cpu' ? 'any' : 'throw', fn($t) => new Skein\Project($ds));
-    $add('project', "add(graph, rank: 'nope')", 'throw', fn($t) => (new Skein\Project())->add(new Graph([Skein\exp($X())]), 'g', 'nope'));
-    $add('project', 'one graph added twice, run', 'value', function ($t) use ($X, $x23) { $p = target_project($t); $g = new Graph([Skein\exp($X())]); $p->add($g, 'a'); $p->add($g, 'a', maxBatch: 2); return $p->compute($g, ['x' => $x23()]); });
+    $add('project', "add(graph, rank: 'nope')", 'throw', fn($t) => (new Skein\Project())->add(new Graph([new Exp($X())]), 'g', 'nope'));
+    $add('project', 'one graph added twice, run', 'value', function ($t) use ($X, $x23) { $p = target_project($t); $g = new Graph([new Exp($X())]); $p->add($g, 'a'); $p->add($g, 'a', maxBatch: 2); return $p->compute($g, ['x' => $x23()]); });
     $add('project', "Project::open('/nonexistent')", 'throw', fn($t) => Skein\Project::open('/nonexistent/skein-project'));
     $add('project', 'Project::open() of a file', 'throw', fn($t) => Skein\Project::open(__FILE__));
     foreach (['', '{', '[]', 'null', '{"devices": 5}', '{"devices": {"ggml-cuda:0": {"budget": "banana"}}}', '{"models": [{"path": 5}]}', '{"models": {"a": {"path": "/nonexistent", "rank": "nope"}}}', '{"lease_timeout": -1}', '{"version": 99}', str_repeat('[', 100000)] as $k => $json)
@@ -471,7 +472,7 @@ function misuse_cases(string $set): array
     $trainer = function (string $t) {
         $model = new Skein\nn\Linear(2, 2, 'points', rng: new Skein\train\Rng(seed: 7));
         $opts = match (true) { $t === 'reference' => ['backend' => 'reference'], $t === 'pjrt' => ['backend' => 'pjrt'], default => ['devices' => ["ggml:$t"]] };
-        return new Skein\train\Trainer(...['model' => $model, 'loss' => fn($scores, array $b) => Skein\cross_entropy($scores, $b['labels']), 'optimizer' => new Skein\train\SGD(lr: 0.1)] + $opts);
+        return new Skein\train\Trainer(...['model' => $model, 'loss' => fn($scores, array $b) => new CrossEntropy($scores, $b['labels']), 'optimizer' => new Skein\train\SGD(lr: 0.1)] + $opts);
     };
     $pts = fn(array $shape, string $kind = 'n') => make_input(['dtype' => 'Float32', 'shape' => $shape, 'kind' => $kind]);
     $lab = fn(array $vals) => Buffer::fromString(pack('q*', ...$vals))->view(DType::Int64, [count($vals)]);
@@ -522,8 +523,8 @@ function base_files(): array
     @mkdir("$d/sharded");
     Skein\save(['a' => $a, 'b' => $b, 'c' => $c], "$d/sharded/model.safetensors", ['max_shard_size' => '100']);
     $X = new Input('x', DType::Float32, [2, 6]);
-    Skein\save(new Graph(['y' => Skein\matmul($X, Skein\permute_dims($a, [1, 0]))]), "$d/model", ['config' => ['model_type' => 'misuse']]);
-    Skein\onnx\save(new Graph(['y' => Skein\add(Skein\matmul($X, Skein\permute_dims($a, [1, 0])), 1.5)]), "$d/m.onnx");
+    Skein\save(new Graph(['y' => new MatMul($X, new PermuteDims($a, [1, 0]))]), "$d/model", ['config' => ['model_type' => 'misuse']]);
+    Skein\onnx\save(new Graph(['y' => new Add(new MatMul($X, new PermuteDims($a, [1, 0])), 1.5)]), "$d/m.onnx");
     file_put_contents("$d/t.gguf", gguf_bytes());
     $hf = (getenv('SKEIN_STD') ?: __DIR__ . '/../../bindings/php/skein-std') . '/tests/data/llama-tiny';
     @mkdir("$d/hf");
@@ -562,7 +563,7 @@ function load_all(string $fmt, string $path)
     switch ($fmt) {
     case 'gguf':
         $w = new Skein\gguf\Weights($path);
-        foreach ($w->names() as $name) $out[$name] = $w->quantFormat($name) ? target_project('reference')->compute(new Graph([Skein\cast($w->quantized($name), DType::Float32)]), [])[0] : contig($w->get($name));
+        foreach ($w->names() as $name) $out[$name] = $w->quantFormat($name) ? target_project('reference')->compute(new Graph([new Cast($w->quantized($name), DType::Float32)]), [])[0] : contig($w->get($name));
         return $out;
     case 'onnx':
         $g = Skein\onnx\load($path);

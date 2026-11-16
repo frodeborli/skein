@@ -6,11 +6,12 @@ set_waiter(): argument checks; the waiter is only used for backends that run asy
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
-use function Skein\{add, mul, set_waiter};
+use function Skein\set_waiter;
+use Skein\{Add, Mul};
 
 function T(array $v) { return Buffer::fromString(pack('f*', ...$v))->view(DType::Float32, [count($v)]); }
 $x = new Input('x', DType::Float32, [null]);
-$g = new Graph(['y' => add(mul($x, 2), 1)]);
+$g = new Graph(['y' => new Add(new Mul($x, 2), 1)]);
 
 try { set_waiter('no_such_function'); } catch (TypeError $e) { echo "TypeError\n"; }
 $calls = 0;

@@ -6,8 +6,7 @@ Operators on tensors and expressions, the boolean guard, identity comparison
 <?php
 require __DIR__ . '/helpers.inc';
 use Buffers\{Buffer, DType, Tensor};
-use Skein\{Expression, Input, Graph, Op};
-use function Skein\{add, where};
+use Skein\{Expression, Input, Graph, Op, Less};
 
 $t = T(DType::Float32, [3], [1, 2, 3]);
 $u = T(DType::Float32, [3], [10, 20, 30]);
@@ -50,7 +49,7 @@ foreach ([
     'ternary' => fn() => $x ? 1 : 2,
     'while' => function () use ($x) { while ($x) { break; } },
     'filter' => fn() => array_filter([$x]),
-    'compare <' => fn() => \Skein\less($x, 1) ? 1 : 2,
+    'compare <' => fn() => new Less($x, 1) ? 1 : 2,
     'match' => fn() => match (true) { (bool) $x => 1, default => 2 },
     'in_array' => fn() => in_array($x, [1, 2]),
     'string' => fn() => (string) $x,

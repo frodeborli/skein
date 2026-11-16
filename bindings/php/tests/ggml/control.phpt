@@ -1,5 +1,5 @@
 --TEST--
-ggml: while_loop_op(), cond_op(), custom_vjp_op() and their gradients on every ggml device equal the reference backend's (libskein runs the graph in parts: one compiled plan per loop iteration, the predicate read after it; the chosen branch's plan)
+ggml: WhileLoop, Cond, CustomVjp and their gradients on every ggml device equal the reference backend's (libskein runs the graph in parts: one compiled plan per loop iteration, the predicate read after it; the chosen branch's plan)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--

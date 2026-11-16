@@ -8,11 +8,11 @@ SKEIN_PROFILE=none
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
-use function Skein\matmul;
+use Skein\MatMul;
 
 function zeros(array $shape): Buffers\Tensor { return Buffer::fromString(str_repeat("\0", array_product($shape) * 4))->view(DType::Float32, $shape); }
 $h = new Input('x', DType::Float32, ['n', 1024]);
-for ($i = 0; $i < 12; $i++) $h = matmul($h, zeros([1024, 1024])) + 1.0;   // 48 MB of weights
+for ($i = 0; $i < 12; $i++) $h = new MatMul($h, zeros([1024, 1024])) + 1.0;   // 48 MB of weights
 $g = (new Graph(['y' => $h]))->withDimensions(['n' => [1, 1, 8]]);
 foreach ([['card0', 'card0'], ['card0', 'card1']] as [$pa, $pb]) {
     $sim = ['a' => ['kind' => 'cuda', 'memory' => '40M', 'phys' => $pa, 'backend' => 'ggml'], 'b' => ['kind' => 'vulkan', 'memory' => '44M', 'phys' => $pb, 'backend' => 'ggml']];

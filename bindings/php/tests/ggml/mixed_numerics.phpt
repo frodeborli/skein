@@ -7,7 +7,7 @@ ggml-cuda: numerics 'mixed' (what 'auto' resolves to under prefer 'speed' on a d
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\{quantized, quantize, cast, matmul, permute_dims};
+use Skein\{Cast, MatMul, PermuteDims, Quantized};
 
 $K = 512; $N = 384;
 mt_srand(7);
@@ -15,14 +15,14 @@ $nb = $N * $K / 256;
 $bytes = '';
 for ($i = 0; $i < $nb * 144; $i++) $bytes .= chr(mt_rand(0, 255));
 for ($b = 0; $b < $nb; $b++) foreach ([0, 2] as $o) $bytes[$b * 144 + $o + 1] = chr(mt_rand(0, 255) & 0x2B);   // small finite Float16 d and dmin
-$w = quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), 'q4_k', [$N, $K]);
-$wt = permute_dims(cast($w, DType::Float32), [1, 0]);
+$w = new Quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), 'q4_k', [$N, $K]);
+$wt = new PermuteDims(new Cast($w, DType::Float32), [1, 0]);
 $bits = fn($t) => md5(($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get()))->buffer->toString());
 foreach ([1, 2, 3, 8, 32] as $T) {
     $in = new Input('x', DType::Float32, [$T, $K]);
     $x = nop_rand([$T, $K], 2);
-    $g = new Graph(['y' => matmul(cast(quantize($in), DType::Float32), $wt)]);   // llama.cpp's numerics: the activation quantised to Q8_1
-    $plain = nop_flat((new Project(backend: 'reference'))->compute((new Graph(['y' => matmul($in, $wt)])), ['x' => $x])[0]);
+    $g = new Graph(['y' => new MatMul(new Cast(new Cast($in, 'q8_1'), DType::Float32), $wt)]);   // llama.cpp's numerics: the activation quantised to Q8_1
+    $plain = nop_flat((new Project(backend: 'reference'))->compute((new Graph(['y' => new MatMul($in, $wt)])), ['x' => $x])[0]);
     $run = function (string $num, array $opt = [], bool $det = false) use ($g, $x) {
         $gp = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0'] + $opt, numerics: $num, deterministic: $det);
         $o = $gp->compute($g, ['x' => $x])[0];

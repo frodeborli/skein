@@ -27,7 +27,7 @@ final class AdamW extends Optimizer
 
     protected function update(Tensor|Expression $p, Tensor|Expression $g, array $s, Tensor|Expression $t): array
     {
-        [$p2, $m, $v] = \Skein\adamw($p, $g, $s['m'], $s['v'], $t, $this->h('lr'), $this->h('beta1'), $this->h('beta2'), $this->h('eps'), $this->h('weight_decay'));
-        return ['p' => $p2, 'm' => $m, 'v' => $v];
+        $r = new \Skein\Adamw($p, $g, $s['m'], $s['v'], $t, $this->h('lr'), $this->h('beta1'), $this->h('beta2'), $this->h('eps'), $this->h('weight_decay'));
+        return ['p' => $r, 'm' => $r->m, 'v' => $r->v];
     }
 }

@@ -6,6 +6,7 @@ ggml-cuda and ggml-vulkan on one card: tensors move between the two devices, a p
 <?php
 use Buffers\{Buffer, CpuDevice, DType};
 use Skein\{Graph, Input, Project};
+use Skein\{Cast, MatMul, RmsNorm, Silu};
 $cuda = new Skein\ggml\Device('ggml-cuda:0');
 $vk = new Skein\ggml\Device('ggml-vulkan:0');
 $t = Buffer::fromString(pack('g*', 1, -2, 3.5, 4))->view(DType::Float32, [2, 2]);
@@ -14,9 +15,9 @@ echo "cuda -> ggml-vulkan: ", $back($t->to($cuda)->to($vk)), "\n";
 echo "ggml-vulkan -> cuda: ", $back($t->to($vk)->to($cuda)), "\n";
 
 $x = new Input('x', DType::Float32, [4, 64]);
-$w = Skein\cast(Buffer::fromString(pack('g*', ...array_map(fn($i) => sin($i) / 8, range(1, 64 * 64))))->view(DType::Float32, [64, 64]), DType::Float32)->compute();
+$w = (new Cast(Buffer::fromString(pack('g*', ...array_map(fn($i) => sin($i) / 8, range(1, 64 * 64))))->view(DType::Float32, [64, 64]), DType::Float32))->compute();
 $h = $x;
-for ($i = 0; $i < 6; $i++) $h = Skein\silu(Skein\matmul(Skein\rms_norm($h, null, 1e-6), $w));
+for ($i = 0; $i < 6; $i++) $h = new Silu(new MatMul(new RmsNorm($h, null, 1e-6), $w));
 $g = new Graph(['y' => $h]);
 $in = ['x' => Buffer::fromString(pack('g*', ...array_map(fn($i) => cos($i), range(1, 256))))->view(DType::Float32, [4, 64])];
 $want = $back((new Project(backend: 'reference'))->compute($g, $in)[0]);

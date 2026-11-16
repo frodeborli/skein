@@ -5,6 +5,7 @@ save() of tensors: .npy byte for byte as NumPy writes it (C order, a Fortran-ord
 require __DIR__ . '/helpers.inc';
 use Buffers\DType;
 use Skein\Input;
+use Skein\{Add, Cast, Mul, Quantized};
 
 $src = __DIR__ . '/formats/t';
 $d = sys_get_temp_dir() . '/skein-fmt-write-' . getmypid();
@@ -33,17 +34,17 @@ echo 'deflated smaller: ', filesize("$d/z.npz") < filesize("$d/s.npz") / 4 ? 'ye
 
 /* safetensors: a Bool of 3 bytes first, then wider tensors: the data is ordered so that each starts at a multiple of its element size */
 $x = new Input('x', DType::Float32, [2]);
-$mix = ['flag' => T(DType::Bool, [3], [true, false, true]), 'w' => T(DType::Float32, [2, 2], [1, 2, 3, 4]), 'e' => Skein\mul(T(DType::Float64, [2], [1, 2]), 3.0), 'b' => Skein\cast(T(DType::Float32, [2], [1.5, -3]), DType::BFloat16)];
+$mix = ['flag' => T(DType::Bool, [3], [true, false, true]), 'w' => T(DType::Float32, [2, 2], [1, 2, 3, 4]), 'e' => new Mul(T(DType::Float64, [2], [1, 2]), 3.0), 'b' => new Cast(T(DType::Float32, [2], [1.5, -3]), DType::BFloat16)];
 Skein\save($mix, "$d/m.safetensors", ['metadata' => ['format' => 'pt', 'who' => 'test']]);
 $i = Skein\tensors_info("$d/m.safetensors");
 echo json_encode(array_keys($i['tensors'])), ' ', json_encode(reset($i['metadata'])), "\n";
 $al = true;
 foreach ($i['tensors'] as $n => $r) $al = $al && $r['offset'] % (int)max(1, $r['length'] / max(1, array_product($r['shape']))) === 0;
 echo 'aligned: ', $al ? 'yes' : 'no', ', e = ', json_encode($flat(Skein\load("$d/m.safetensors")->outputs['e'])), "\n";
-try { Skein\save(['x' => Skein\add($x, 1.0)], "$d/bad.safetensors"); } catch (Throwable $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
+try { Skein\save(['x' => new Add($x, 1.0)], "$d/bad.safetensors"); } catch (Throwable $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
 
 /* dtypes safetensors has no name for, stored as bytes with libskein's entry in the metadata (regression: 4-bit dtypes were not restored, their bytes were too few for the shape) */
-Skein\save(['u4' => Buffers\Buffer::fromString("\x21\x43")->view(DType::UInt4, [4]), 'q' => Skein\quantized(Buffers\Buffer::fromString(str_repeat("\x01", 40))->view(DType::UInt8, [40]), 'q4_1', [2, 32])], "$d/u.safetensors");
+Skein\save(['u4' => Buffers\Buffer::fromString("\x21\x43")->view(DType::UInt4, [4]), 'q' => new Quantized(Buffers\Buffer::fromString(str_repeat("\x01", 40))->view(DType::UInt8, [40]), 'q4_1', [2, 32])], "$d/u.safetensors");
 $i = Skein\tensors_info("$d/u.safetensors")['tensors'];
 echo $i['u4']['dtype'], ' ', $i['q']['dtype'], json_encode($i['q']['shape']), ' ', json_encode(Skein\load("$d/u.safetensors")->outputs['u4']->jsonSerialize()), "\n";
 

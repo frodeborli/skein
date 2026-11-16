@@ -10,6 +10,7 @@ use Buffers\DType;
 use Skein\train\{AdamW, LossScaler, Schedule};
 use function Skein\text\next_token_batch;
 use function Skein\train\training_precision;
+use Skein\CrossEntropy;
 
 $steps = (int)($argv[1] ?? 40);
 
@@ -30,7 +31,7 @@ $weights = $model->parameters();   // name => tensor, updated in place by every 
 $batch = next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5, 17, 3, 42, 8, 99, 1, 23]);
 $forward = $model->forward(15);   // a graph: input 'tokens' [15], output 'logits' [15, vocabulary]
 $targets = new Skein\Input('targets', DType::Int64, [15]);
-$loss = Skein\cross_entropy($forward->outputs['logits'], $targets);
+$loss = new CrossEntropy($forward->outputs['logits'], $targets);
 
 // 5. The optimizer turns gradients into weight changes. AdamW keeps two running averages per weight (its "state", as big as the weights
 //    together), shrinks weights a little each step (weightDecay) and scales the gradients down when their total size exceeds clipNorm.

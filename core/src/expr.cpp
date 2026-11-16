@@ -10,6 +10,8 @@ namespace sk {
 
 static char *dupstr(const char *s) { size_t n = strlen(s) + 1; char *r = (char *)malloc(n); memcpy(r, s, n); return r; }
 
+static std::mutex &results_mu() { static std::mutex m; return m; }
+
 sk_expr *expr_new(sk_context *ctx, int op, const Type &t, sk_expr **operands, uint32_t n, const int64_t *iv, uint32_t niv, double fv)
 {
 	static std::atomic<uint64_t> made{0};
@@ -26,6 +28,13 @@ sk_expr *expr_new(sk_context *ctx, int op, const Type &t, sk_expr **operands, ui
 	}
 	if (niv) x->iv.assign(iv, iv + niv);
 	x->fv = fv;
+	if (op == SKOP_RESULT && n && niv && iv[0] >= 0) {   /* (the node's result k: found again by sk_expr_result()) */
+		std::lock_guard<std::mutex> l(results_mu());
+		sk_expr *o = operands[0];
+		if (!o->results) o->results = new std::vector<sk_expr *>();
+		if (o->results->size() <= (size_t)iv[0]) o->results->resize((size_t)iv[0] + 1, nullptr);
+		if (!(*o->results)[(size_t)iv[0]]) (*o->results)[(size_t)iv[0]] = x;
+	}
 	return x;
 }
 
@@ -81,6 +90,12 @@ sk_expr *tensor_new(sk_context *ctx, DLManagedTensorVersioned *m)
 
 static void destroy(sk_expr *x)
 {
+	if (x->op == SKOP_RESULT && x->n && x->iv.size()) {   /* (its node forgets it; the node is not destroyed yet: release() destroys operands after) */
+		std::lock_guard<std::mutex> l(results_mu());
+		std::vector<sk_expr *> *r = x->in[0]->results;
+		if (r && (size_t)x->iv[0] < r->size() && (*r)[(size_t)x->iv[0]] == x) (*r)[(size_t)x->iv[0]] = nullptr;
+	}
+	delete x->results;
 	if (x->in != x->in_inline) delete[] x->in;
 	free(x->name);
 	if (x->dim_names) {
@@ -834,6 +849,51 @@ SK_API sk_status sk_expr_dim(const sk_expr *e, int32_t axis, sk_expr **out)
 	t.ndim = 0;
 	sk_expr *in[1] = { retain(const_cast<sk_expr *>(e)) };
 	*out = expr_new(e->ctx, SKOP_DIM, t, in, 1, &iv, 1, 0);
+	return SK_OK;
+}
+
+SK_API sk_status sk_expr_scalar(sk_context *ctx, const sk_value *v, sk_expr **out)
+{
+	if (!ctx || !v || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_expr_scalar(): NULL argument");
+	switch (v->kind) {
+	case SK_VALUE_INT: *out = constant_new(ctx, 2, v->u.i, (double)v->u.i, -1); break;
+	case SK_VALUE_FLOAT: *out = constant_new(ctx, 3, 0, v->u.f, -1); break;
+	case SK_VALUE_BOOL: *out = constant_new(ctx, 1, v->u.b, v->u.b, -1); break;
+	default: return fail(SK_E_TYPE, "sk_expr_scalar(): an int, a float or a bool");
+	}
+	return *out ? SK_OK : last_status();
+}
+
+/* the node a "result" expression stands for, and the number of results of a node (one, unless it is an external node or a named one of several) */
+static const sk_expr *owner_of(const sk_expr *e) { return e->op == SKOP_RESULT && e->n == 1 ? e->in[0] : e; }
+static size_t results_of(const sk_expr *x) { return x->ext && (x->op == SKOP_EXTERNAL || SKOP_IS_NAMED(x->op)) ? x->ext->outputs.size() : 1; }
+
+SK_API sk_status sk_expr_results(const sk_expr *e, size_t *n)
+{
+	if (!e || !n) return fail(SK_E_INVALID_ARGUMENT, "sk_expr_results(): NULL argument");
+	*n = results_of(owner_of(e));
+	return SK_OK;
+}
+
+SK_API sk_status sk_expr_result(const sk_expr *e, size_t k, sk_expr **out)
+{
+	if (!e || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_expr_result(): NULL argument");
+	const sk_expr *x = owner_of(e);
+	size_t n = results_of(x);
+	if (k >= n) return fail(SK_E_VALUE, "Result %zu does not exist: the operation has %zu", k, n);
+	if (x != e ? (size_t)e->iv[0] == k : x->op != SKOP_EXTERNAL && n == 1) { *out = retain(const_cast<sk_expr *>(e)); return SK_OK; }
+	{   /* the result asked for before, while it lives (taken only if it is not being released) */
+		std::lock_guard<std::mutex> l(results_mu());
+		if (x->results && k < x->results->size() && (*x->results)[k]) {
+			sk_expr *r = (*x->results)[k];
+			uint32_t c = r->rc.load();
+			while (c && !r->rc.compare_exchange_weak(c, c + 1)) {}
+			if (c) { *out = r; return SK_OK; }
+		}
+	}
+	int64_t iv = (int64_t)k;
+	sk_expr *in[1] = { retain(const_cast<sk_expr *>(x)) };
+	*out = expr_new(x->ctx, SKOP_RESULT, x->ext->outputs[k], in, 1, &iv, 1, 0);
 	return SK_OK;
 }
 

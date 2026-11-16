@@ -2,8 +2,8 @@
 namespace Skein\train;
 
 use Buffers\{Buffer, DType, Tensor};
-use Skein\{Expression, Graph, Input};
-use function Skein\{cast, grad, sum, sqrt, minimum};
+use Skein\{All, Cast, Expression, Graph, Input, IsFinite, LogicalAnd, Minimum, Sqrt, Sum, Where};
+use function Skein\grad;
 
 /**
  * An optimizer as part of a training-step graph: the update of every parameter written with Skein's operations (or a named operation: adamw), the
@@ -91,7 +91,7 @@ abstract class Optimizer
     /** a hyperparameter in the dtype of $like (its arithmetic done in Float64 before: pass an Expression of h()) */
     protected static function as(Tensor|Expression $x, Tensor|Expression $like): Expression
     {
-        return cast($x, $like->dtype);
+        return new Cast($x, $like->dtype);
     }
 
     /** the values of the step's inputs now: the step $t, the hyperparameters, the clipping norm */
@@ -118,9 +118,9 @@ abstract class Optimizer
             $acc = DType::Float32;
             foreach ($grads as $g) if ($g->dtype === DType::Float64) $acc = DType::Float64;
             $sq = null;
-            foreach ($grads as $g) { $w = cast($g, $g->dtype === DType::Float64 ? DType::Float64 : DType::Float32); $s = cast(sqrt(sum($w * $w)), $acc); $sq = $sq === null ? $s * $s : $sq + $s * $s; }
-            $coef = minimum(cast($this->h('max_norm'), $acc) / (sqrt($sq) + 1e-6), 1.0);
-            foreach ($grads as $n => $g) $grads[$n] = $g * cast($coef, $g->dtype);
+            foreach ($grads as $g) { $w = new Cast($g, $g->dtype === DType::Float64 ? DType::Float64 : DType::Float32); $s = new Cast(new Sqrt(new Sum($w * $w)), $acc); $sq = $sq === null ? $s * $s : $sq + $s * $s; }
+            $coef = new Minimum(new Cast($this->h('max_norm'), $acc) / (new Sqrt($sq) + 1e-6), 1.0);
+            foreach ($grads as $n => $g) $grads[$n] = $g * new Cast($coef, $g->dtype);
         }
         $out = [];
         foreach ($params as $name => $p) {
@@ -144,20 +144,20 @@ abstract class Optimizer
         if (!$this->lossScaler) return (new Graph(['loss' => $loss] + $this->updates($params, grad($loss, $params)) + $also));
         /* loss scaling: the gradients of loss * scale (in Float32), divided by the scale; a step with a gradient that is not finite keeps every
          * parameter and state as it was, and says so in "finite" */
-        $scale = cast($this->h('loss_scale'), DType::Float32);
-        $grads = grad(cast($loss, DType::Float32) * $scale, $params);
+        $scale = new Cast($this->h('loss_scale'), DType::Float32);
+        $grads = grad(new Cast($loss, DType::Float32) * $scale, $params);
         $finite = null;
         foreach ($grads as $n => $g) {
-            $grads[$n] = cast(cast($g, DType::Float32) / $scale, $g->dtype);
-            $ok = \Skein\all(\Skein\isfinite($g));
-            $finite = $finite === null ? $ok : \Skein\logical_and($finite, $ok);
+            $grads[$n] = new Cast(new Cast($g, DType::Float32) / $scale, $g->dtype);
+            $ok = new All(new IsFinite($g));
+            $finite = $finite === null ? $ok : new LogicalAnd($finite, $ok);
         }
         $out = [];
         foreach ($this->updates($params, $grads) as $k => $v) {
             $old = $params[$k] ?? $this->stateInputs[$k];   /* (a state: the Input updates() read) */
-            $out[$k] = \Skein\where($finite, $v, $old);
+            $out[$k] = new Where($finite, $v, $old);
         }
-        return (new Graph(['loss' => $loss, 'finite' => cast($finite, DType::Float32)] + $out + $also));
+        return (new Graph(['loss' => $loss, 'finite' => new Cast($finite, DType::Float32)] + $out + $also));
     }
 
     /**
@@ -176,7 +176,7 @@ abstract class Optimizer
     {
         $n = $this->h('accumulated');
         $grads = [];
-        foreach ($params as $name => $p) $grads[$name] = new Input("grad.$name", $p->dtype, $p->shape->toArray()) / cast($n, $p->dtype);
+        foreach ($params as $name => $p) $grads[$name] = new Input("grad.$name", $p->dtype, $p->shape->toArray()) / new Cast($n, $p->dtype);
         return (new Graph($this->updates($params, $grads)));
     }
 

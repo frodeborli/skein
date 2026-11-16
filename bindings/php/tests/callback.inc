@@ -15,7 +15,7 @@ function cb_check(string $backend, array $options = []): void
         return $f(array_map(fn($v) => $v * 10, array_merge(...$t->toArray())), $t->shape->toArray());
     }, new Clamp(null, -15.0, 15.0));
     $src = Expression::of(fn(): Tensor => $f([1, 2, 3], [3]), new Mul(null, 2.0));
-    $recipe = Expression::of($x, fn(Tensor $t) => Skein\mul($t, 3.0));   // (a recipe the callback returns: computed at once)
+    $recipe = Expression::of($x, fn(Tensor $t) => new Mul($t, 3.0));   // (a recipe the callback returns: computed at once)
     $xv = $f([1, 2, 3, 4], [2, 2]);
     $want = [];
     foreach (['reference' => [], $backend => $options] as $be => $opts) {

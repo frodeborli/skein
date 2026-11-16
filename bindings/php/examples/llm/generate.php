@@ -15,7 +15,7 @@ require __DIR__ . '/Tokenizer.php';
 
 use Buffers\{Buffer, DType, Tensor};
 use Skein\Graph;
-use function Skein\{arange, cast, equal, flip, max, reshape, slice, sub, where};
+use Skein\{Cast, Reshape, Slice};
 
 $args = array_slice($argv, 1);
 $opts = ['tokens' => 50, 'chat' => false, 'ids' => false, 'backend' => null, 'cache' => 'shared', 'device' => null, 'fixed' => false, 'devices' => null, 'placement' => null];
@@ -56,9 +56,9 @@ $headDim = $model->inputs['past_key_values.0.key']->shape[3];
 $vocab = $model->outputs['logits']->shape[2];
 
 // next token = the first index of the largest logit of the last position, computed on top of the model's output
-$last = reshape(slice($model->outputs['logits'], [[0, 1], [-1, null], [null, null]]), [$vocab]);
+$last = new Reshape(new Slice($model->outputs['logits'], [[0, 1], [-1, null], [null, null]]), [$vocab]);
 // topk(.., 1): the first index of the largest logit (the lower index wins ties, as argmax)
-$outputs = ['next' => cast(reshape(Skein\topk($last, 1, 0)[1], []), DType::Int32)];
+$outputs = ['next' => new Cast(new Reshape(new Skein\TopkIndices($last, 1, 0), []), DType::Int32)];
 for ($l = 0; $l < $layers; $l++) {
     foreach (['key', 'value'] as $kv) {
         $outputs["present.$l.$kv"] = $model->outputs["present.$l.$kv"];

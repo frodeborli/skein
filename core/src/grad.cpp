@@ -82,7 +82,7 @@ const char *grad_contract(int op)
 	case SKOP_PROD: return "the product over the others (y / x)";
 	case SKOP_MATMUL: return "g b^T and a^T g, summed over broadcast batch axes";
 	case SKOP_TAKE: return "x: scatter_add into zeros (the indices: none)";
-	case SKOP_SCATTER_ADD: return "x: the gradient; updates: take() of it (the indices: none)";
+	case SKOP_SCATTER_ADD: return "x: the gradient; updates: a take of it (the indices: none)";
 	case SKOP_CONCAT: return "the slices of the gradient";
 	case SKOP_TOPK_VALUES: return "scattered to the positions of the k values";
 	case SKOP_LESS: case SKOP_EQUAL: case SKOP_FLOOR_DIVIDE: case SKOP_BITWISE_AND: case SKOP_BITWISE_OR: case SKOP_BITWISE_XOR: case SKOP_BITWISE_LEFT_SHIFT:

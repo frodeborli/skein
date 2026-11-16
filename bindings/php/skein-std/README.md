@@ -2,10 +2,10 @@
 
 Building blocks for designing neural networks **by hand** in PHP, on top of libskein's PHP extension (`../`, namespace `Skein\`) and
 [ext-buffers](../../../../ext-buffers) (beside libskein) (`Buffers\`: tensors and dtypes), with any of libskein's backends underneath (reference,
-ggml, pjrt). Package `frodeborli/skein-std`.
+ggml, pjrt). Package `frodeborli/skein-std`. PHP 8.3 or later (the extension builds on 8.3; ext-buffers currently needs 8.4, so a working installation is 8.4 for now); `ext-mbstring` is required.
 
 The goal is not "run this model". It is that the library has what it takes for you to write the model yourself: every layer in `src/models/` is ordinary PHP over the
-primitives (`matmul`, `where`, `sum`, `take`, ...), and loading a checkpoint is only a consumer that proves the building blocks are complete. What had to exist, and why it is
+primitives (`MatMul`, `Where`, `Sum`, `Take`, ...), and loading a checkpoint is only a consumer that proves the building blocks are complete. What had to exist, and why it is
 a composite and not a new primitive, is in [docs/feature-ledger.md](docs/feature-ledger.md).
 
 ```php
@@ -28,14 +28,15 @@ settings:)` and `StableDiffusion($dir, $project)` take theirs the same way.
 
 | | |
 |---|---|
-| `src/functions.php` | building blocks over the primitives and the named operations of the extension (`rms_norm`, `layer_norm`, `silu`, `gelu`, `softplus`, `softmax`, `rope`, `attention`, `attention_kv`, `gated_delta_rule`, `causal_conv1d`, `matmul_nbits` are its functions): `l2_normalize`, `softmax`, `log_softmax`, `argmax`, `mean`, `abs`, `min`, `rsqrt`, `repeat_interleave`, `rope_inv_freq` / `rope_cos_sin` (the tables of `rope()`), `add_rms_norm`, `cache_set`, `cache_set_chunk`, `iota`, `tril_mask` |
-| `src/quantized.php` | the loaders of 4-bit weights for `matmul_nbits()` (a named operation: on ggml the weight's blocks with ggml's products, dequantise-and-multiply elsewhere), `dequantize_nbits()`, `repack_zero_points()` |
+| `src/*.php`, `src/linalg/`, `src/fft/`, `src/nn/functional/` | the composites: one class each, extending `Expression`, built from the extension's operation classes (`RmsNorm`, `LayerNorm`, `Silu`, `Gelu`, `Softplus`, `Softmax`, `Rope`, `Attention`, `AttentionKv`, `GatedDeltaRule`, `CausalConv1d`, `MatMulNbits` are the extension's): `L2Normalize`, `LogSoftmax`, `Relu`, `Mean`, `Abs`, `Min`, `Rsqrt`, `RepeatInterleave`, `RopeCosSin` (`->cos`, `->sin`: the tables of `Rope`), `AddRmsNorm` (`->norm`, `->sum`), `CacheSet`, `CacheSetChunk`, `Iota`, `TrilMask`, `Checkpoint`, `Sort`, ... Each is a few lines: they are meant to be read. A multi-result composite names its results as properties (`$qr = new linalg\Qr($a); $qr->q, $qr->r`). `src/linalg/` and `src/fft/` are `Skein\linalg\*` and `Skein\fft\*` (`LuFactor`: `->l`, `->u`, `->perm`, `->sign`; `Fft`: `->real`, `->imag`) |
+| `src/functions.php` | what is not a recipe: `seed()`, `rope_inv_freq()` (a table of numbers), `random_blocks()` |
+| `src/quantized.php` | the loaders of 4-bit weights for `MatMulNbits` (a named operation: on ggml the weight's blocks with ggml's products, dequantise-and-multiply elsewhere), `DequantizeNbits`, `repack_zero_points()` |
 | `Skein\safetensors\` | wrappers of libskein's `Skein\load()` / `save()`: `open()` (a `Weights` object: mapped read-only tensors, sharded index, metadata, single rows, converted copies, quantised layouts by name), `load()` (a Graph with outputs and no inputs), `save()` |
 | `Skein\data\` | documents as arrays (reading files is the caller's: plain PHP, or charm/jsonl, charm/csv, charm/parquet), `split()`, `Tokens`, `Loader` (packing with document boundaries, a seeded order, fixed shapes, a resumable position), `Prefetch` (the next batch made while the device computes). `examples/finetune_lora.php`: Llama 3.2 1B + LoRA on dolly-15k with validation, checkpoints and resume, exported to GGUF |
 | `Skein\gguf\` | `Weights` (a GGUF file's tensors under Hugging Face names, its configuration and tokenizer), `save()` (a GGUF writer), `export()` (Llama, Qwen2, Qwen3 as llama.cpp's converter and llama-quantize write them: BF16/F16/F32, Q8_0, Q4_K) |
 | `Skein\tokenizers\` | `load()`: byte-level BPE from `tokenizer.json` (regex Split, Digits, ByteLevel, NFC/NFD/NFKC/NFKD/Lowercase, added tokens, template post-processing); checked against Hugging Face `tokenizers` on 2 corpora |
 | `Skein\models\` | `llama()` (Llama, SmolLM2, Mistral, Qwen2/3 ...), `qwen3_5()` (hybrid gated delta-rule + gated GQA), `load($dir)` (dispatch on `model_type`), `Quantized` (compressed-tensors int4), `Generator` (state, `computeInto`, CUDA graphs, ping-pong state), `Sampler` |
-| `Skein\nn\` | layers (docs/glossary.md: a layer is an Expression built with its own Parameters, on its input; each extends Expression, there is no base class; the properties holding them name their Parameters, `name:` overrides): `Linear`, `Conv2d`, `BatchNorm2d`, `LayerNorm`, `GroupNorm`, `Dropout`, `Embedding`, `LSTM`, `GRU`, `MultiheadAttention`, `TransformerBlock`, pooling, activations; `parameters()` (the named Parameters of an Expression, found by walking it), `state_dict()`, `load_state_dict()` (Dropout and BatchNorm2d read the Bool Input `training`); the same as plain functions (PyTorch's layouts): `affine`, `embedding`, `dropout`, `conv1d`, `conv2d`, `batch_norm`, `mlp`, `transformer_block`, `lstm`, `gru`; `Skein\nn\init\`: PyTorch's initialisation formulas (xavier, kaiming, `linear_weights`, `conv2d_weights`) from Philox numbers |
+| `Skein\nn\` | layers (docs/glossary.md: a layer is an Expression built with its own Parameters, on its input; each extends Expression, there is no base class; the properties holding them name their Parameters, `name:` overrides): `Linear`, `Conv2d`, `BatchNorm2d`, `LayerNorm`, `GroupNorm`, `Dropout`, `Embedding`, `LSTM`, `GRU`, `MultiheadAttention`, `TransformerBlock`, pooling, activations; `parameters()` (the named Parameters of an Expression, found by walking it), `state_dict()`, `load_state_dict()` (Dropout and BatchNorm2d read the Bool Input `training`); the same computations as classes of their parameters (PyTorch's layouts; `torch.nn.functional`'s counterpart, namespace `Skein\nn\functional`): `Affine`, `Embedding`, `Dropout`, `Conv1d`, `Conv2d`, `BatchNorm` (`->y`, `->mean`, `->var`), `Mlp`, `TransformerBlock`, `Lstm` (`->y`, `->h`, `->c`), `Gru`, the losses; `Skein\nn\init\`: PyTorch's initialisation formulas (xavier, kaiming, `linear_weights`, `conv2d_weights`) from Philox numbers |
 | `Skein\train\` | `Parameters`, `Lora`, the optimizers `SGD`, `Adam`, `AdamW`, `Lion`, `Adafactor` (hyperparameters are run inputs; global-norm clipping; gradient accumulation), `Schedule`, `Rng` (Philox seed and offset as Parameters of the graph), `Trainer` (an Expression, a Graph or a CausalLM), `Checkpoint` (save and resume as safetensors). Checked against PyTorch: tests/ToolkitTest.php |
 
 A model is a recipe: `$model->decoder($maxLen)` returns **one** Graph over `T` tokens (`tokens` of shape `[seq]`, `T` symbolic and bounded by `$maxLen`) with the
@@ -48,7 +49,7 @@ goes as powers of two, so the number of plans stays small) and decodes with `T =
 
 `Weights::converted()` (a weight in the compute dtype) and the repacked zero points are computed once per checkpoint and kept as files in `SKEIN_STD_CACHE_DIR` (default `~/.cache/skein-std`; from 4 KB up; keyed by the checkpoint file's path, size and
 modification time, the tensor and the conversion) and mapped read-only from there: they are page cache, not anonymous memory (a 27B model: 11 GB less anonymous memory, and a second process does not convert or repack again). `Generator` option `sampleK` keeps the top-K selection on the device. The key/value caches are updated in place
-(`attention_kv`, `CausalLM::inPlaceStates()`).
+(`AttentionKv`, `CausalLM::inPlaceStates()`).
 
 ## Verified
 

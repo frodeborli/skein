@@ -2,9 +2,9 @@
 namespace Skein\models;
 
 use Buffers\{Buffer, DType, Tensor};
-use Skein\Expression;
+use Skein\{Expression, MatMulNbits};
 use Skein\safetensors\Weights;
-use function Skein\{cast, matmul_nbits, repack_zero_points};
+use function Skein\repack_zero_points;
 
 /**
  * Linear layers whose weights are stored block-quantised. Recognised layouts:
@@ -55,6 +55,6 @@ final class Quantized
             throw new \RuntimeException("No weight '$name.weight' or '$name.weight_packed'");
         }
         [$b, $scales, $zeros, $n, $k, $block] = self::operands($w, $name, $dtype);
-        return matmul_nbits($x, $b, $scales, $zeros, $n, $k, $block);
+        return new MatMulNbits($x, $b, $scales, $zeros, $n, $k, $block);
     }
 }

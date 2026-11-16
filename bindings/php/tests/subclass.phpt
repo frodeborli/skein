@@ -7,7 +7,7 @@ if (getenv('USE_ZEND_ALLOC') === '0') die('skip a fatal error leaves memory behi
 ?>
 --FILE--
 <?php
-class Mine extends Skein\Expression { public function __construct() { parent::__construct(Skein\add(new Skein\Input('x'), 1)); } }
+class Mine extends Skein\Expression { public function __construct() { parent::__construct(new Skein\Add(new Skein\Input('x'), 1)); } }
 var_dump(new Mine() instanceof Buffers\TensorInterface);
 eval('abstract class Other implements Buffers\TensorInterface {}');
 echo "not reached\n";

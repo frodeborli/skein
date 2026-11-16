@@ -6,6 +6,7 @@ ggml: Float32 products at matmul precision 'highest' on every ggml device (round
 <?php
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Graph, Input, Project};
+use Skein\{MatMul, Slice};
 
 function t(array $shape, array $v): Tensor { return Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, $shape); }
 function flat(Tensor $t): array
@@ -44,7 +45,7 @@ foreach (Skein\backends()['ggml'] as $d) {
     $pd = new Project(backend: 'ggml', options: ['device' => $d]);
     foreach ($cases as $name => [$as, $av, $bs, $bv]) {
         $a = new Input('a', DType::Float32, $as); $b = new Input('b', DType::Float32, $bs);
-        $g = new Graph(['hi' => Skein\matmul($a, $b, 'highest'), 'lo' => Skein\matmul($a, $b, 'high')]);
+        $g = new Graph(['hi' => new MatMul($a, $b, Skein\Precision::Highest), 'lo' => new MatMul($a, $b, Skein\Precision::High)]);
         [$hi, $lo] = array_map('flat', $pd->compute($g, ['a' => t($as, $av), 'b' => t($bs, $bv)]));
         [$want, $mag] = product($av, $as, $bv, $bs);
         $eh = $el = 0.0;
@@ -54,8 +55,8 @@ foreach (Skein\backends()['ggml'] as $d) {
     }
     /* an operand that is a view at an odd offset (a slice of a row), and infinities and NaN */
     $x = new Input('x', DType::Float32, [5, 7]); $y = new Input('y', DType::Float32, [6, 4]);
-    $v = Skein\slice($x, [[1, 5], [1, 7]]);   /* [4, 6], starting at element 8 */
-    $g = new Graph(['p' => Skein\matmul($v, $y, 'highest')]);
+    $v = new Slice($x, [[1, 5], [1, 7]]);   /* [4, 6], starting at element 8 */
+    $g = new Graph(['p' => new MatMul($v, $y, Skein\Precision::Highest)]);
     $xv = vals(35, 3, 9); $yv = vals(24, 3, 10);
     $xv[8] = INF; $xv[16] = NAN; $yv[3] = 0.0; $yv[7] = 0.0;   /* row 0 of the view starts with inf (times 0 in column 3: NaN), row 1 has a NaN */
     $got = flat($pd->compute($g, ['x' => t([5, 7], $xv), 'y' => t([6, 4], $yv)])[0]);

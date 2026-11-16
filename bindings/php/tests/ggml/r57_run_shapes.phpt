@@ -6,7 +6,8 @@ ggml: the shapes of a run that do not fit an operation are an exception, as on t
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\{cross_entropy, add};
+use Skein\{Add, CrossEntropy};
+
 $s = new Input('s', DType::Float32, [null, 2]);
 $l = new Input('l', DType::Int64, [null]);
 $in = ['s' => Buffer::fromString(pack('g*', 1, 2, 3, 4, 5, 6, 7, 8))->view(DType::Float32, [4, 2]), 'l' => Buffer::fromString(pack('q*', 0, 1))->view(DType::Int64, [2])];
@@ -14,7 +15,7 @@ $a = new Input('a', DType::Float32, [null]);
 $b = new Input('b', DType::Float32, [null]);
 $ab = ['a' => Buffer::fromString(pack('g*', 1, 2, 3))->view(DType::Float32, [3]), 'b' => Buffer::fromString(pack('g*', 1, 2))->view(DType::Float32, [2])];
 foreach (['ggml', 'ggml:ggml-cpu:0'] as $t) {
-    foreach ([[cross_entropy($s, $l), $in], [add($a, $b), $ab]] as [$e, $vals]) {
+    foreach ([[new CrossEntropy($s, $l), $in], [new Add($a, $b), $ab]] as [$e, $vals]) {
         $g = new Graph([$e]);
         $p = $t === 'ggml' ? new Project(backend: 'ggml') : new Project(backend: 'ggml', options: ['devices' => [$t]]);
         try { $p->compute($g, $vals); echo "$t: no exception\n"; } catch (ValueError $x) { echo "$t: ", $x->getMessage(), "\n"; }

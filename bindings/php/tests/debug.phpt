@@ -6,15 +6,15 @@ var_dump() and print_r() of an Expression show a summary, never the whole graph
 <?php
 use Buffers\DType;
 use Skein\{Input, Graph};
-use function Skein\{add, mul};
+use Skein\{Add, Mul};
 
 $x = new Input('x', DType::Float32, [null, 3]);
 $e = $x;
-for ($i = 0; $i < 20000; $i++) $e = mul(add($e, 1), $x);
+for ($i = 0; $i < 20000; $i++) $e = new Mul(new Add($e, 1), $x);
 print_r($e);
 print_r($x);
 print_r(new Input('u'));
-print_r(add($x, 1.5)[1]);
+print_r((new Add($x, 1.5))[1]);
 echo strlen(print_r($e, true)) < 400 ? "small\n" : "huge\n";
 echo count((array) $x) >= 0 ? "ok\n" : "";
 ?>

@@ -8,22 +8,21 @@ skein_test.priority=10
 <?php
 require __DIR__ . '/../../helpers.inc';
 use Buffers\{Buffer, DType, Tensor};
-use Skein\{Expression, Input, Graph, Op};
-use function Skein\{add, mul, sub};
+use Skein\{Expression, Input, Graph, Op, Add, Mul};
 
 // the test backend has the priority 10 (INI), the reference backend 0
 echo json_encode(Skein\backends()), "\n";
 $x = new Input('x', DType::Float64, [2]);
 $tx = T(DType::Float64, [2], [3, 4]);
-$e = add(mul($x, 2), 1);
+$e = new Add(new Mul($x, 2), 1);
 // by priority: the test backend answers
 $r = $e->compute(['x' => $tx]);
 echo S($r), ' ', json_encode(bgt_stats()), "\n";
 // the stats say what arrived: one input, no parameters; 3 steps (input, constant, mul, constant, add = 5)
-$r = (new Graph(['y' => add(mul($x, $tx), $tx)]))->compute(['x' => T(DType::Float64, [2], [100, 200])])[0];
+$r = (new Graph(['y' => new Add(new Mul($x, $tx), $tx)]))->compute(['x' => T(DType::Float64, [2], [100, 200])])[0];
 echo S($r), ' ', json_encode(bgt_stats()), "\n";
 // a Project's backend wins over the priority
-$g = new Graph(['y' => add($x, 1)]);
+$g = new Graph(['y' => new Add($x, 1)]);
 echo json_encode(array_map('S', (new Skein\Project(backend: 'reference'))->compute($g, ['x' => $tx]))), ' ', json_encode(array_map('S', $g->compute(['x' => $tx]))), ' ', json_encode(array_map('S', (new Skein\Project(backend: 'test'))->compute($g, ['x' => $tx]))), "\n";
 // the default project and a Project with a backend are independent
 $pr = new Skein\Project(backend: 'reference');
@@ -32,15 +31,15 @@ echo json_encode(array_map('S', $g->compute(['x' => $tx]))), json_encode(array_m
 echo E(fn() => new Skein\Project(backend: 'nope')), "\n";
 // the device of the inputs decides: a tensor on "test:0" can only be computed by the test backend
 $d = bgt_device_tensor(2);
-echo S(add($d, 1)->compute()), ' ', E(fn() => add($d, 1)->withInputs([])->compute()) === S(add($d, 1)->compute()) ? 'same' : 'differs', "\n";
-echo E(fn() => (new Skein\Project(backend: 'reference'))->compute((new Graph(['y' => add($d, 1)])), [])), "\n";
-echo E(fn() => (new Graph(['y' => add($x, $d)]))->compute(['x' => $tx])[0]), "\n";
+echo S((new Add($d, 1))->compute()), ' ', E(fn() => (new Add($d, 1))->withInputs([])->compute()) === S((new Add($d, 1))->compute()) ? 'same' : 'differs', "\n";
+echo E(fn() => (new Skein\Project(backend: 'reference'))->compute((new Graph(['y' => new Add($d, 1)])), [])), "\n";
+echo E(fn() => (new Graph(['y' => new Add($x, $d)]))->compute(['x' => $tx])[0]), "\n";
 $d2 = bgt_device_tensor(2);
-echo E(fn() => add($d, $d2)->compute()), "\n";
+echo E(fn() => (new Add($d, $d2))->compute()), "\n";
 // supports(): a backend that cannot run the graph is skipped; an explicit choice throws
 bgt_set_supports(false);
-$h = mul($x, 3);
-echo S($h->compute(['x' => $tx])), ' ', E(fn() => (new Skein\Project(backend: 'test'))->compute((new Graph(['y' => mul($x, 4)])), ['x' => $tx])), ' ', E(fn() => add($d, 7)->compute()), "\n";
+$h = new Mul($x, 3);
+echo S($h->compute(['x' => $tx])), ' ', E(fn() => (new Skein\Project(backend: 'test'))->compute((new Graph(['y' => new Mul($x, 4)])), ['x' => $tx])), ' ', E(fn() => (new Add($d, 7))->compute()), "\n";
 bgt_set_supports(true);
 // options reach compile(); a compile error is thrown
 (new Skein\Project(backend: 'test', options: ['label' => 'hello']))->compute($g, ['x' => $tx]);

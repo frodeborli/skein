@@ -148,6 +148,9 @@ struct sk_expr {
 	/* introspection, built on first use */
 	std::atomic<sk::AttrList *> info_attrs{nullptr};
 	std::atomic<sk_dim *> info_dims{nullptr};
+	/* a node of several results: its Result nodes, not owned (each holds the node; it takes itself out when it goes), so that a result asked for
+	 * again is the same node (sk_expr_result(); round 61: grad()'s attention_grad gave a new node for each read of a result) */
+	std::vector<sk_expr *> *results = nullptr;
 };
 
 namespace sk {

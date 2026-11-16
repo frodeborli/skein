@@ -5,14 +5,15 @@ philox(): Philox4x32-10 bits (Random123's known answer for counter 0 and key 0; 
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
+use Skein\Philox;
 $hex = fn($e) => implode(' ', array_map(fn($v) => sprintf('%08x', $v), $e->compute()->toArray()));
-echo $hex(Skein\philox(0, 0, [4])), "\n";
-echo $hex(Skein\philox(-1, 0xffffffff, [4])), "\n";
-echo $hex(Skein\philox(0, 0, [6])), "\n";
-echo $hex(Skein\philox(0, 1, [2])), "\n";   /* (block 1: the words 4 .. 5 of offset 0) */
+echo $hex(new Philox(0, 0, [4])), "\n";
+echo $hex(new Philox(-1, 0xffffffff, [4])), "\n";
+echo $hex(new Philox(0, 0, [6])), "\n";
+echo $hex(new Philox(0, 1, [2])), "\n";   /* (block 1: the words 4 .. 5 of offset 0) */
 $s = Buffer::fromString(pack('q', 7))->view(DType::Int64, []);
-$o = Skein\philox($s, 3, [2, 2])->compute()->toArray();
-$f = Skein\philox(7, 3, [4])->compute()->toArray();
+$o = (new Philox($s, 3, [2, 2]))->compute()->toArray();
+$f = (new Philox(7, 3, [4]))->compute()->toArray();
 echo json_encode($o === array_chunk($f, 2) ? 'tensor seed as int seed' : 'different'), "\n";
 ?>
 --EXPECT--

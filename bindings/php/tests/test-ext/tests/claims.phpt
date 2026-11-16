@@ -7,10 +7,10 @@ Claims: a named operation runs whole only on a backend that claims it (the backe
 require __DIR__ . '/../../helpers.inc';
 use Buffers\DType;
 use Skein\{Input, Graph};
-use function Skein\{add, softplus, silu};
+use Skein\{Add, Silu, Softplus};
 
 $x = new Input('x', DType::Float64, [2]);
-$g = new Graph(['y' => add(softplus($x), silu($x))]);
+$g = new Graph(['y' => new Add(new Softplus($x), new Silu($x))]);
 $in = ['x' => T(DType::Float64, [2], [1, 2])];
 bgt_set_claims([]);
 (new Skein\Project(backend: 'test'))->compute($g, $in);

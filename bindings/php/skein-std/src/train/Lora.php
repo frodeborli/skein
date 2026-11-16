@@ -2,9 +2,8 @@
 namespace Skein\train;
 
 use Buffers\{DType, Tensor};
-use Skein\{Expression, Input};
+use Skein\{Cast, Concat, Contiguous, Expression, Input, MatMul, PermuteDims, Reshape, Slice};
 use Skein\safetensors\Weights;
-use function Skein\{cast, matmul, permute_dims};
 
 /**
  * LoRA adapters (Hu et al.; PEFT's definition, dropout 0): the product y = x W^T of a targeted linear layer becomes y + (x A^T) B^T * alpha / r, with A [r, in]
@@ -89,7 +88,7 @@ final class Lora
     {
         $w = new Weights($file);
         $per = [];
-        foreach ($this->dims as $module => $_) foreach (['A', 'B'] as $k) $per[$module][$k] = cast($w->get("base_model.model.$module.lora_$k.weight"), DType::Float32);
+        foreach ($this->dims as $module => $_) foreach (['A', 'B'] as $k) $per[$module][$k] = new Cast($w->get("base_model.model.$module.lora_$k.weight"), DType::Float32);
         $this->values = $this->pack($per);
     }
 
@@ -100,10 +99,10 @@ final class Lora
         foreach ($this->inputs as $name => $in) {
             $k = substr($name, -1);
             $module = substr($name, 5, -2);
-            if (!str_contains($module, 'layers.*.')) { $vals[$name] = \Skein\contiguous(cast($per[$module][$k], DType::Float32))->compute(); continue; }
+            if (!str_contains($module, 'layers.*.')) { $vals[$name] = (new Contiguous(new Cast($per[$module][$k], DType::Float32)))->compute(); continue; }
             $parts = [];
-            for ($l = 0; $l < $in->shape[0]; $l++) $parts[] = \Skein\reshape(cast($per[str_replace('layers.*.', "layers.$l.", $module)][$k], DType::Float32), [1, ...array_slice($in->shape->toArray(), 1)]);
-            $vals[$name] = \Skein\internal\reference()->compute(new \Skein\Graph([\Skein\concat($parts, 0)]))[0];
+            for ($l = 0; $l < $in->shape[0]; $l++) $parts[] = new Reshape(new Cast($per[str_replace('layers.*.', "layers.$l.", $module)][$k], DType::Float32), [1, ...array_slice($in->shape->toArray(), 1)]);
+            $vals[$name] = \Skein\internal\reference()->compute(new \Skein\Graph([new Concat($parts, 0)]))[0];
         }
         return $vals;
     }
@@ -115,7 +114,7 @@ final class Lora
         [$tpl, $l] = $this->where[$module];
         return array_map(function ($k) use ($tpl, $l, $from) {
             $s = $from["lora.$tpl.$k"];
-            return \Skein\reshape(\Skein\slice($s, [[$l, $l + 1]]), array_slice($s->shape->toArray(), 1));
+            return new Reshape(new Slice($s, [[$l, $l + 1]]), array_slice($s->shape->toArray(), 1));
         }, ['A', 'B']);
     }
 
@@ -125,7 +124,7 @@ final class Lora
         $out = [];
         foreach ($this->dims as $module => $_) {
             [$a, $b] = $this->of($module, $values);
-            $g = new \Skein\Graph([\Skein\contiguous($a), \Skein\contiguous($b)]);
+            $g = new \Skein\Graph([new Contiguous($a), new Contiguous($b)]);
             [$out["base_model.model.$module.lora_A.weight"], $out["base_model.model.$module.lora_B.weight"]] = \Skein\internal\reference()->compute($g);
         }
         return $out;
@@ -143,8 +142,8 @@ final class Lora
                 if (isset($this->inputs["lora.$module.$k"])) return $row($this->inputs["lora.$module.$k"]);
                 if (!isset($this->stacks["$module.$k"])) {   /* (an Input per layer: stacked in the graph, small) */
                     $parts = [];
-                    for ($l = 0; isset($this->dims[$m = str_replace('layers.*.', "layers.$l.", $module)]); $l++) $parts[] = \Skein\reshape($this->inputs["lora.$m.$k"], [1, ...$this->inputs["lora.$m.$k"]->shape->toArray()]);
-                    $this->stacks["$module.$k"] = \Skein\concat($parts, 0);
+                    for ($l = 0; isset($this->dims[$m = str_replace('layers.*.', "layers.$l.", $module)]); $l++) $parts[] = new Reshape($this->inputs["lora.$m.$k"], [1, ...$this->inputs["lora.$m.$k"]->shape->toArray()]);
+                    $this->stacks["$module.$k"] = new Concat($parts, 0);
                 }
                 return $row($this->stacks["$module.$k"]);
             }, ['A', 'B']);
@@ -152,9 +151,9 @@ final class Lora
             if (!isset($this->dims[$module])) return $y;
             [$a, $b] = $this->of($module, $this->inputs);
         }
-        $xa = matmul(cast($x, DType::Float32), permute_dims($a, [1, 0]));
-        $d = matmul($xa, permute_dims($b, [1, 0])) * ($this->alpha / $this->rank);
-        return $y + cast($d, $y->dtype);
+        $xa = new MatMul(new Cast($x, DType::Float32), new PermuteDims($a, [1, 0]));
+        $d = new MatMul($xa, new PermuteDims($b, [1, 0])) * ($this->alpha / $this->rank);
+        return $y + new Cast($d, $y->dtype);
     }
 
     /**
@@ -167,8 +166,8 @@ final class Lora
         foreach ($this->dims as $module => $_) {
             $w = $this->weights->get("$module.weight");
             [$a, $b] = $this->of($module, $values);
-            $delta = matmul($b, $a) * ($this->alpha / $this->rank);
-            $g = new \Skein\Graph([cast(cast($w, DType::Float32) + $delta, $w->dtype)]);
+            $delta = new MatMul($b, $a) * ($this->alpha / $this->rank);
+            $g = new \Skein\Graph([new Cast(new Cast($w, DType::Float32) + $delta, $w->dtype)]);
             $out["$module.weight"] = \Skein\internal\reference()->compute($g)[0];
         }
         return $out;

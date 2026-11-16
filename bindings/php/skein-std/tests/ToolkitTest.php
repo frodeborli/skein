@@ -2,6 +2,8 @@
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
 use Skein\train\{AdamW, Adam, SGD, Lion, Adafactor, Schedule};
+use Skein\{Mean, Slice, Sum, Tanh};
+use Skein\nn\functional\{Affine, Conv1d, Conv2d, Dropout, TransformerBlock};
 
 function toolkit_ref(): array
 {
@@ -21,9 +23,9 @@ function toolkit_problem(int $rows = 16): array
     $p = [];
     foreach ($r['shapes'] as $k => $sh) $p[$k] = new Input($k, DType::Float64, $sh);
     $x = new Input('x', DType::Float64, [$rows, 6]); $y = new Input('y', DType::Float64, [$rows, 3]);
-    $h = Skein\tanh(Skein\nn\affine($x, $p['w1'], $p['b1']));
-    $d = Skein\nn\affine($h, $p['w2'], $p['b2']) - $y;
-    $loss = Skein\mean($d * $d);
+    $h = new Tanh(new Affine($x, $p['w1'], $p['b1']));
+    $d = new Affine($h, $p['w2'], $p['b2']) - $y;
+    $loss = new Mean($d * $d);
     $vals = [];
     foreach ($r['shapes'] as $k => $sh) $vals[$k] = f64($r['init'][$k], $sh);
     return [$loss, $p, $vals, ['x' => f64($r['x'], [16, 6]), 'y' => f64($r['y'], [16, 3])]];
@@ -38,7 +40,7 @@ function toolkit_run(string $name, $opt, ?Schedule $s = null, int $accumulate = 
     if ($accumulate) {   /* the same batch in $accumulate micro-batches: the mean of their gradients is the batch's */
         [$micro, $pm] = toolkit_problem(16 / $accumulate);   /* (its mean over the micro-batch's rows) */
         [$gG, $aG] = [$opt->gradients($micro, $pm), $opt->apply($p)];
-        $rows = fn($t, $i, $n) => P()->compute(Skein\slice($t, [[$i * $n, ($i + 1) * $n]]));
+        $rows = fn($t, $i, $n) => P()->compute(new Slice($t, [[$i * $n, ($i + 1) * $n]]));
         for ($k = 0; $k < 15; $k++) {
             $mb = [];
             for ($i = 0; $i < $accumulate; $i++) $mb[] = ['x' => $rows($data['x'], $i, 16 / $accumulate), 'y' => $rows($data['y'], $i, 16 / $accumulate)];
@@ -91,10 +93,10 @@ t('toolkit: conv1d and conv2d (stride, padding, dilation) and their gradients: P
         $xs = $k === 'conv1d' ? [2, 3, 11] : [2, 3, 9, 8];
         $ws = $k === 'conv1d' ? [4, 3, 3] : [5, 3, 3, 2];
         $x = new Input('x', DType::Float64, $xs); $w = new Input('w', DType::Float64, $ws); $b = new Input('b', DType::Float64, [$ws[0]]);
-        $y = $k === 'conv1d' ? Skein\nn\conv1d($x, $w, $b, 2, 1, 2) : Skein\nn\conv2d($x, $w, $b, [2, 1], [1, 2], [1, 2]);
+        $y = $k === 'conv1d' ? new Conv1d($x, $w, $b, 2, 1, 2) : new Conv2d($x, $w, $b, [2, 1], [1, 2], [1, 2]);
         check($y->shape->toArray() === $c['yshape'], "$k shape " . json_encode($y->shape->toArray()));
         $r = f64($c['r'], $c['yshape']);
-        $g = Skein\grad(Skein\sum($y * $r), ['x' => $x, 'w' => $w, 'b' => $b]);
+        $g = Skein\grad(new Sum($y * $r), ['x' => $x, 'w' => $w, 'b' => $b]);
         $in = ['x' => f64($c['x'], $xs), 'w' => f64($c['w'], $ws), 'b' => f64($c['b'], [$ws[0]])];
         $out = Skein\internal\reference()->compute(new Graph(['y' => $y, 'gx' => $g['x'], 'gw' => $g['w'], 'gb' => $g['b']]), $in);
         foreach (['y', 'gx', 'gw', 'gb'] as $i => $n) close(flat($out[$i]), $c[$n], 1e-10, "$k $n");
@@ -118,7 +120,7 @@ t('toolkit: initialisation (PyTorch\'s formulas: xavier, kaiming, nn.Linear\'s d
 t('toolkit: dropout keeps each value with 1 - p and scales by 1 / (1 - p); its mask is the same on two runs of one seed and offset, another on the next step', function () {
     $rng = new Skein\train\Rng(3);
     $x = new Input('x', DType::Float32, [4000]);
-    $g = new Graph(['y' => Skein\nn\dropout($x, 0.25, $rng)]);
+    $g = new Graph(['y' => new Dropout($x, 0.25, $rng)]);
     $ones = F(array_fill(0, 4000, 1.0), [4000]);
     $a = flat(P()->compute($g, ['x' => $ones])[0]);
     $b = flat(P()->compute($g, ['x' => $ones])[0]);
@@ -144,15 +146,15 @@ function toolkit_resumable(string $backend, int $from, int $steps, ?string $resu
     $p = [];
     foreach ($r['shapes'] as $k => $sh) $p[$k] = new Input($k, DType::Float64, $sh);
     $x = new Input('x', DType::Float64, [16, 6]); $y = new Input('y', DType::Float64, [16, 3]);
-    $h = Skein\nn\dropout(Skein\tanh(Skein\nn\affine($x, $p['w1'], $p['b1'])), 0.2, $rng);
-    $d = Skein\nn\affine($h, $p['w2'], $p['b2']) - $y;
+    $h = new Dropout(new Tanh(new Affine($x, $p['w1'], $p['b1'])), 0.2, $rng);
+    $d = new Affine($h, $p['w2'], $p['b2']) - $y;
     $opt = new AdamW(1e-2, weightDecay: 1e-2);
     $opt->clipNorm = 0.5;
     /* (a resumed run: in a project under the default settings, the recorded ones added to the graph) */
     $opt->project = $pr = $resume ? new Skein\Project(backend: $backend) : new Skein\Project(prefer: 'accuracy', backend: $backend);
     $st ??= $opt->state($vals);
     $s = Schedule::warmupCosine(1e-2, 3, 12, 1e-3);
-    $g = $opt->graph(Skein\mean($d * $d), $p);
+    $g = $opt->graph(new Mean($d * $d), $p);
     if ($resume) $pr->add($g, ...$c->settings());
     $data = ['x' => f64($r['x'], [16, 6]), 'y' => f64($r['y'], [16, 3])];
     $l = [];
@@ -192,8 +194,8 @@ t('toolkit: a GPT-2 transformer block (Skein\nn\transformer_block: layer_norm, l
     $x = new Input('x', DType::Float64, $c['shape']);
     $p = $in = [];
     foreach ($c['pshape'] as $n => $sh) { $p[$n] = new Input($n, DType::Float64, $sh); $in[$n] = f64($c['p'][$n], $sh); }
-    $y = Skein\nn\transformer_block($x, $p, $c['heads']);
-    $g = Skein\grad(Skein\sum($y * f64($c['r'], $c['shape'])), ['x' => $x] + $p);
+    $y = new TransformerBlock($x, $p, $c['heads']);
+    $g = Skein\grad(new Sum($y * f64($c['r'], $c['shape'])), ['x' => $x] + $p);
     $out = Skein\internal\reference()->compute(new Graph(['y' => $y] + $g), ['x' => f64($c['x'], $c['shape'])] + $in);
     close(flat($out[0]), $c['y'], 1e-10, 'block y');
     close(flat($out[1]), $c['gx'], 1e-10, 'block grad x');

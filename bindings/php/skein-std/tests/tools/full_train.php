@@ -11,6 +11,7 @@ require __DIR__ . '/../../vendor/autoload.php';
 use Buffers\{Buffer, DType};
 use Skein\Input;
 use Skein\train\{AdamW, Parameters};
+use Skein\{CrossEntropy, Reduction, Slice};
 
 [$_, $dir, $out] = $argv + [null, null, null];
 $backend = $argv[3] ?? 'pjrt-cuda:0';
@@ -22,7 +23,7 @@ $m = Skein\models\load($dir, DType::Float32, weights: $P);
 $m->scanLayers = getenv('SKEIN_SCAN') === '1';   /* (SKEIN_SCAN=1: the layers as one loop: the development mode, with XLA's autotune cache) */
 $m->checkpointLayers = getenv('SKEIN_CHECKPOINT') === '1';   /* (SKEIN_CHECKPOINT=1: activation checkpointing) */
 $m->productDtype = DType::BFloat16;
-$loss = Skein\cross_entropy(Skein\slice($m->forward($T)->outputs['logits'], [[0, $T]]), new Input('targets', DType::Int64, [$T]), getenv('SKEIN_LOSS_REDUCTION') ?: 'mean');   /* (SKEIN_LOSS_REDUCTION=sum: a changed program, for the compile measurements) */
+$loss = new CrossEntropy(new Slice($m->forward($T)->outputs['logits'], [[0, $T]]), new Input('targets', DType::Int64, [$T]), Reduction::from(getenv('SKEIN_LOSS_REDUCTION') ?: 'mean'));   /* (SKEIN_LOSS_REDUCTION=sum: a changed program, for the compile measurements) */
 $opt = new AdamW($cfg['lr'], 0.9, 0.999, 1e-8, 0.0);
 $g = $opt->graph($loss, $P->inputs);
 if ($backend === 'reference') $pr = new Skein\Project(backend: 'reference');

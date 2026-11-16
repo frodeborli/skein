@@ -6,9 +6,10 @@ pjrt: computeInto() with a destination that is also an input (the in-place updat
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
+use Skein\Sum;
 $dev = new Skein\pjrt\Device(Skein\backends()['pjrt'][0]);
 $p = new Input('p', DType::Float32, [4]); $m = new Input('m', DType::Float32, [4]);
-$g = new Graph(['p' => $p - $m * 0.5, 'm' => $m * 0.9 + $p, 'n' => Skein\sum($p * $p)]);
+$g = new Graph(['p' => $p - $m * 0.5, 'm' => $m * 0.9 + $p, 'n' => new Sum($p * $p)]);
 $pr = new Skein\Project(backend: 'pjrt');
 $pt = Buffer::fromString(pack('g*', 1, 2, 3, 4))->view(DType::Float32, [4])->to($dev);
 $mt = Buffer::fromString(pack('g*', 1, 1, 1, 1))->view(DType::Float32, [4])->to($dev);

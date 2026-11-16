@@ -5,7 +5,8 @@ ggml: the small ONNX op models (tests/onnx/models/ops, one operator each and com
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use function Skein\take;
+use Skein\Take;
+
 $dir = __DIR__ . '/../onnx/models/ops';
 $names = json_decode(file_get_contents("$dir/index.json"), true);
 $dtypes = ['float32' => DType::Float32, 'float64' => DType::Float64, 'float16' => DType::Float16, 'int64' => DType::Int64, 'int32' => DType::Int32, 'int8' => DType::Int8, 'uint8' => DType::UInt8, 'bool' => DType::Bool];
@@ -59,7 +60,7 @@ foreach ($devices as $dev) {
 $x = Buffer::fromString(pack('g*', ...range(1, 12)))->view(DType::Float32, [4, 3]);
 $i = Buffer::fromString(pack('q*', -1, 0, -4))->view(DType::Int64, [3]);
 foreach ($devices as $dev) {
-    $o = (new Skein\Project(backend: 'ggml', options: ['device' => $dev]))->compute((new Skein\Graph(['y' => take($x, $i, 0)])), []);
+    $o = (new Skein\Project(backend: 'ggml', options: ['device' => $dev]))->compute((new Skein\Graph(['y' => new Take($x, $i, 0)])), []);
     $r = $flat(is_array($o) ? reset($o) : $o);
     if ($r[1] !== [10.0, 11.0, 12.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0]) echo "$dev: take with negative indices: ", json_encode($r[1]), "\n";
 }

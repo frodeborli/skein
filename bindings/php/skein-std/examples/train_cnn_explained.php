@@ -13,9 +13,10 @@ require __DIR__ . '/../vendor/autoload.php';
 use Buffers\{Buffer, DType};
 use Skein\{Input, Parameter};
 use Skein\train\{AdamW, Rng, Trainer};
-use function Skein\{cross_entropy, relu, reshape, seed};
-use function Skein\nn\{conv2d, batch_norm, max_pool2d, avg_pool2d, dropout, affine};
+use function Skein\seed;
 use Skein\nn\init;
+use Skein\nn\functional\{Affine, AvgPool2d, BatchNorm, Conv2d, Dropout, MaxPool2d};
+use Skein\{CrossEntropy, Relu, Reshape};
 
 // the data: 64 grey 8x8 images, half with a bright row, half with a bright column, plus noise; label 0 or 1
 $pixels = $labels = [];
@@ -47,16 +48,16 @@ $p['bn1.running_var'] = new Parameter($var, 'bn1.running_var', trainable: false)
 // the network: one Expression of the holes 'images' and 'training' and the Parameters
 $images = new Input('images', DType::Float32, [64, 1, 8, 8]);
 $training = new Input('training', DType::Bool, [], default: false);   // (false unless given: the Trainer's steps give true)
-$h = conv2d($images, $p['conv1.weight'], $p['conv1.bias'], padding: 1);                                        // [N, 8, 8, 8]
-[$h, $p['bn1.running_mean']->update, $p['bn1.running_var']->update] =
-    batch_norm($h, $p['bn1.running_mean'], $p['bn1.running_var'], $p['bn1.weight'], $p['bn1.bias'], $training);   // (training: the batch's statistics)
-$h = max_pool2d(relu($h), 2);                                                                                   // [N, 8, 4, 4]
-$h = relu(conv2d($h, $p['conv2.weight'], $p['conv2.bias'], padding: 1));                                     // [N, 16, 4, 4]
-$h = reshape(avg_pool2d($h, 4), [64, 16]);                                                                      // [N, 16]
-$h = dropout($h, 0.2, Rng::default(), $training);                                                               // (training: a mask)
-$scores = affine($h, $p['fc.weight'], $p['fc.bias']);                                                           // [N, 2]
+$h = new Conv2d($images, $p['conv1.weight'], $p['conv1.bias'], padding: 1);                                        // [N, 8, 8, 8]
+$bn = new BatchNorm($h, $p['bn1.running_mean'], $p['bn1.running_var'], $p['bn1.weight'], $p['bn1.bias'], $training);   // (training: the batch's statistics)
+[$h, $p['bn1.running_mean']->update, $p['bn1.running_var']->update] = [$bn->y, $bn->mean, $bn->var];
+$h = new MaxPool2d(new Relu($h), 2);                                                                                   // [N, 8, 4, 4]
+$h = new Relu(new Conv2d($h, $p['conv2.weight'], $p['conv2.bias'], padding: 1));                                     // [N, 16, 4, 4]
+$h = new Reshape(new AvgPool2d($h, 4), [64, 16]);                                                                      // [N, 16]
+$h = new Dropout($h, 0.2, Rng::default(), $training);                                                               // (training: a mask)
+$scores = new Affine($h, $p['fc.weight'], $p['fc.bias']);                                                           // [N, 2]
 
-$train = new Trainer($scores, loss: fn($scores, $b) => cross_entropy($scores, $b['labels']), optimizer: new AdamW(lr: 0.01));
+$train = new Trainer($scores, loss: fn($scores, $b) => new CrossEntropy($scores, $b['labels']), optimizer: new AdamW(lr: 0.01));
 for ($step = 1; $step <= 60; $step++) {
     $loss = $train->step($batch);
     if ($step % 20 === 0) printf("step %2d: loss %.4f\n", $step, $loss);

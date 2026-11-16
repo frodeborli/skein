@@ -2,7 +2,7 @@
 namespace Skein\nn;
 
 use Buffers\Tensor;
-use Skein\Expression;
+use Skein\{Expression, Where};
 use Skein\train\Rng;
 
 /**
@@ -19,6 +19,6 @@ final class Dropout extends Expression
     {
         $this->rng = $rng ?? Rng::default();
         /* (built on its input: a stage would have two holes, the input's and 'training') */
-        parent::__construct(\Skein\where(internal\training(), dropout($input, $p, $this->rng), $input));
+        parent::__construct(new Where(internal\training(), new \Skein\nn\functional\Dropout($input, $p, $this->rng), $input));
     }
 }

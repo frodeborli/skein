@@ -3,6 +3,7 @@ load() of quantised safetensors checkpoints (tools/formats/make_fixtures.py: mad
 --FILE--
 <?php
 use Buffers\DType;
+use Skein\Cast;
 
 $base = __DIR__ . '/formats/q';
 function fmt($e): string
@@ -12,7 +13,7 @@ function fmt($e): string
 }
 function vals($e): array
 {
-    $j = (new Skein\Graph(['v' => Skein\cast($e, DType::Float64)]))->compute([])[0]->jsonSerialize();
+    $j = (new Skein\Graph(['v' => new Cast($e, DType::Float64)]))->compute([])[0]->jsonSerialize();
     $o = [];
     array_walk_recursive($j, function ($x) use (&$o) { $o[] = $x; });
     return $o;

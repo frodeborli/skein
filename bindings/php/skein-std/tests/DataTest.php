@@ -2,6 +2,7 @@
 use Buffers\DType;
 use Skein\{Graph, Input};
 use Skein\data\{Loader, Tokens, Prefetch};
+use Skein\{CrossEntropy, Reduction, Take};
 
 /** random documents of random lengths (vocabulary 1 .. 120): token ids, as a tokenizer would make them */
 function data_docs(int $n, int $seed = 1, int $max = 90): array
@@ -99,8 +100,8 @@ t('data: evaluate() is the mean loss per counted target over an epoch (padding i
     $l = new Loader($tok, 8, 2, 0, false, false);
     $w = new Input('w', DType::Float32, [$V, $V]);
     $x = new Input('tokens', DType::Int64, [2, 8]); $y = new Input('targets', DType::Int64, [2, 8]);
-    $logits = Skein\take($w, $x, 0);
-    $g = new Graph(['loss' => Skein\cross_entropy($logits, $y, 'sum', Loader::IGNORE)]);
+    $logits = new Take($w, $x, 0);
+    $g = new Graph(['loss' => new CrossEntropy($logits, $y, Reduction::Sum, Loader::IGNORE)]);
     $wv = Buffers\Buffer::fromString(pack('g*', ...array_map(fn($i) => sin($i) * 2, range(1, $V * $V))))->view(DType::Float32, [$V, $V]);
     $e = Skein\text\evaluate($g, $l, ['w' => $wv]);
     $W = flat($wv); $sum = 0.0; $n = 0;

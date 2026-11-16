@@ -2,8 +2,7 @@
 namespace Skein\models;
 
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input};
-use function Skein\{cast, matmul, permute_dims};
+use Skein\{Cast, Graph, Input, MatMul, PermuteDims};
 
 /**
  * The tuning cache of CausalLM::autoTune(): one JSON file shared by every model and process on the machine.
@@ -81,16 +80,16 @@ final class Tune
         if (self::$measureWith) return (self::$measureWith)($m, $name, $target, $b, $kernel);
         [$be, $dev] = explode(':', $target, 2) + [1 => ''];
         $w = $m->weights;
-        $wq = $w->quantFormat($name) || $w->layout($name) ? cast($w->quantized($name), DType::Float32) : cast($w->get($name), DType::Float32);
+        $wq = $w->quantFormat($name) || $w->layout($name) ? new Cast($w->quantized($name), DType::Float32) : new Cast($w->get($name), DType::Float32);
         $k = $w->shape($name)[1];
-        $wt = permute_dims($wq, [1, 0]);
+        $wt = new PermuteDims($wq, [1, 0]);
         $time = function (int $r) use ($be, $dev, $b, $k, $wt, $kernel, $w, $name): float {
             $x = new Input('x', DType::Float32, [$b, $k]);
             $y = null;
             for ($i = 0; $i < $r; $i++) {   // (one input: what the runs upload does not grow with r; each product its own activation, on the device)
                 $xi = $i ? $x + (float)$i / 64 : $x;
-                $a = $kernel !== 'exact' && $w->quantFormat($name) ? cast(\Skein\quantize($xi), DType::Float32) : $xi;
-                $p = matmul($a, $wt);
+                $a = $kernel !== 'exact' && $w->quantFormat($name) ? new Cast(new Cast($xi, 'q8_1'), DType::Float32) : $xi;
+                $p = new MatMul($a, $wt);
                 $y = $y === null ? $p : $y + $p;
             }
             $xs = ['x' => Buffer::fromString(pack('g*', ...array_map(fn($j) => sin($j * 0.01), range(0, $b * $k - 1))))->view(DType::Float32, [$b, $k])];

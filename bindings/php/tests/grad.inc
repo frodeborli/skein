@@ -4,8 +4,8 @@
  * times a fixed random tensor. Every float input is differentiated; up to 12 of its elements are perturbed by h. */
 use Buffers\{Buffer, DType, Tensor};
 use Skein\Input;
-use function Skein\{reshape, permute_dims, slice, pad, update_slice, exp, sin, erf, mul, pow, maximum, where, less, sum, max, matmul, take, concat, softmax, rms_norm, layer_norm, silu, gelu, rope, attention, attention_kv, causal_conv1d, gated_delta_rule};
 
+use Skein\{Adamw, Arange, Attention, AttentionKv, Cast, CausalConv1d, Concat, Contiguous, CrossEntropy, Erf, Exp, GatedDeltaRule, Gelu, LayerNorm, Less, Log, MatMul, Max, Maximum, Mul, Neg, Pad, Pow, Reduction, Reshape, RmsNorm, Rope, Sigmoid, Silu, Sin, Slice, Softmax, Sum, Take, UpdateSlice, Where};
 
 function gfd_rand(array $shape, float $scale = 1.0, float $off = 0.0): Tensor
 {
@@ -16,12 +16,12 @@ function gfd_rand(array $shape, float $scale = 1.0, float $off = 0.0): Tensor
 
 function gfd_ints(array $shape, array $v, DType $dt = DType::Int64): Tensor
 {
-    return Skein\cast(Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, $shape), $dt)->compute();
+    return (new Cast(Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, $shape), $dt))->compute();
 }
 
 function gfd_flat($t): array
 {
-    return array_values(unpack('e*', Skein\contiguous(Skein\cast($t, DType::Float64))->compute()->buffer->toString()));
+    return array_values(unpack('e*', (new Contiguous(new Cast($t, DType::Float64)))->compute()->buffer->toString()));
 }
 
 function gfd_isfloat(?DType $d): bool
@@ -53,7 +53,7 @@ function gfd_check(string $name, array $vals, callable $f, float $tol = 1e-6, fl
     foreach ($outs as $o) {
         if (!gfd_isfloat($o->dtype)) continue;
         $r = gfd_rand(gfd_compute($o, $vals)->shape->toArray());
-        $term = Skein\sum(Skein\mul(Skein\cast($o, DType::Float64), $r));
+        $term = new Sum(new Mul(new Cast($o, DType::Float64), $r));
         $loss = $loss === null ? $term : $loss + $term;
     }
     $wrt = [];
@@ -72,7 +72,7 @@ function gfd_check(string $name, array $vals, callable $f, float $tol = 1e-6, fl
             $y = [];
             foreach ([1, -1] as $s) {
                 $xp = $x; $xp[$e] += $s * $h;
-                $v[$k] = Skein\cast(Buffer::fromString(pack('e*', ...$xp))->view(DType::Float64, $vals[$k]->shape->toArray()), $vals[$k]->dtype)->compute();
+                $v[$k] = (new Cast(Buffer::fromString(pack('e*', ...$xp))->view(DType::Float64, $vals[$k]->shape->toArray()), $vals[$k]->dtype))->compute();
                 $y[] = gfd_flat(gfd_compute($loss, $v))[0];
             }
             $d = abs(($y[0] - $y[1]) / (2 * $h) - $g[$e]) / $scale;
@@ -86,30 +86,30 @@ function gfd_check(string $name, array $vals, callable $f, float $tol = 1e-6, fl
 function gfd_backend_cases(): array
 {
     mt_srand(9);
-    $x = fn($s, $sc = 1.0, $o = 0.0) => Skein\cast(gfd_rand($s, $sc, $o), DType::Float32)->compute();
+    $x = fn($s, $sc = 1.0, $o = 0.0) => (new Cast(gfd_rand($s, $sc, $o), DType::Float32))->compute();
     $pos = gfd_ints([1], [4]);
     $cases = [
-        'slices, pads, concat' => [['a' => $x([5, 6])], fn($i) => [slice($i['a'], [[1, 4], [null, null, 2]]), pad($i['a'], [[1, 0], [0, 2]], 0.5), concat([$i['a'], exp($i['a'])], 1)]],
-        'update_slice' => [['a' => $x([4, 5]), 'v' => $x([2, 3])], fn($i) => update_slice($i['a'], mul($i['v'], $i['v']), [1, 2])],
-        'pow, erf, maximum, where' => [['a' => $x([3, 4], 1, 2), 'b' => $x([3, 4])], fn($i) => [pow($i['a'], $i['b']), erf($i['b']), maximum($i['a'], $i['b'] + 2.0), where(less($i['b'], 0.0), sin($i['a']), $i['b'])]],
-        'max, sum' => [['a' => $x([3, 5])], fn($i) => [max($i['a'], 1), sum($i['a'], 0)]],
-        'matmul, take' => [['a' => $x([3, 4]), 'b' => $x([4, 5])], fn($i) => [matmul($i['a'], $i['b']), take($i['b'], gfd_ints([3], [0, 3, 3]), 0), take($i['b'], gfd_ints([2], [4, 1]), 1)]],
+        'slices, pads, concat' => [['a' => $x([5, 6])], fn($i) => [new Slice($i['a'], [[1, 4], [null, null, 2]]), new Pad($i['a'], [[1, 0], [0, 2]], 0.5), new Concat([$i['a'], new Exp($i['a'])], 1)]],
+        'update_slice' => [['a' => $x([4, 5]), 'v' => $x([2, 3])], fn($i) => new UpdateSlice($i['a'], new Mul($i['v'], $i['v']), [1, 2])],
+        'pow, erf, maximum, where' => [['a' => $x([3, 4], 1, 2), 'b' => $x([3, 4])], fn($i) => [new Pow($i['a'], $i['b']), new Erf($i['b']), new Maximum($i['a'], $i['b'] + 2.0), new Where(new Less($i['b'], 0.0), new Sin($i['a']), $i['b'])]],
+        'max, sum' => [['a' => $x([3, 5])], fn($i) => [new Max($i['a'], 1), new Sum($i['a'], 0)]],
+        'matmul, take' => [['a' => $x([3, 4]), 'b' => $x([4, 5])], fn($i) => [new MatMul($i['a'], $i['b']), new Take($i['b'], gfd_ints([3], [0, 3, 3]), 0), new Take($i['b'], gfd_ints([2], [4, 1]), 1)]],
         'cross-entropy (as skein-std writes it)' => [['a' => $x([5, 11], 3)], function ($i) {
-            $s = $i['a'] - max($i['a'], 1, true);
-            return Skein\neg(take(reshape($s - Skein\log(sum(exp($s), 1, true)), [-1]), gfd_ints([5], [0, 21, 25, 36, 51])));
+            $s = $i['a'] - new Max($i['a'], 1, true);
+            return new Neg(new Take(new Reshape($s - new Log(new Sum(new Exp($s), 1, true)), [-1]), gfd_ints([5], [0, 21, 25, 36, 51])));
         }],
-        'norms, activations' => [['a' => $x([3, 8]), 'w' => $x([8])], fn($i) => [rms_norm($i['a'], $i['w']), layer_norm($i['a'], $i['w'], $i['w']), softmax($i['a']), silu($i['a']), gelu($i['a'])]],
-        'rope' => [['a' => $x([1, 2, 3, 64])], fn($i) => rope($i['a'], gfd_ints([3], [0, 5, 40]), 10000.0)],
-        'cross_entropy (the named operation)' => [['a' => $x([5, 11], 3)], fn($i) => Skein\cross_entropy($i['a'], gfd_ints([5], [0, 10, 3, 3, 7]))],
-        'cross_entropy [B, T, V], ignore_index, none' => [['a' => $x([2, 3, 11], 3)], fn($i) => [Skein\cross_entropy($i['a'], gfd_ints([2, 3], [0, -100, 10, 3, 3, -100]), 'mean', -100),
-            Skein\cross_entropy($i['a'], gfd_ints([2, 3], [0, 1, 10, 3, 3, 2]), 'none')]],
-        'adamw' => [['p' => $x([6]), 'g' => $x([6]), 'm' => $x([6], 0.1), 'v' => $x([6], 0.1, 0.2)], fn($i) => Skein\adamw($i['p'], $i['g'], $i['m'], $i['v'], Skein\cast(gfd_ints([], [3]), DType::Float32)->compute(), 0.1, 0.9, 0.99, 1e-3, 0.05)],
-        'attention' => [['q' => $x([1, 4, 3, 16]), 'k' => $x([1, 2, 5, 16]), 'v' => $x([1, 2, 5, 16])], fn($i) => attention($i['q'], $i['k'], $i['v'], less(reshape(Skein\arange(0, 3), [3, 1]) + 2, reshape(Skein\arange(0, 5), [1, 5])))],
+        'norms, activations' => [['a' => $x([3, 8]), 'w' => $x([8])], fn($i) => [new RmsNorm($i['a'], $i['w']), new LayerNorm($i['a'], $i['w'], $i['w']), new Softmax($i['a']), new Silu($i['a']), new Gelu($i['a'])]],
+        'rope' => [['a' => $x([1, 2, 3, 64])], fn($i) => new Rope($i['a'], gfd_ints([3], [0, 5, 40]), 10000.0)],
+        'cross_entropy (the named operation)' => [['a' => $x([5, 11], 3)], fn($i) => new CrossEntropy($i['a'], gfd_ints([5], [0, 10, 3, 3, 7]))],
+        'cross_entropy [B, T, V], ignore_index, none' => [['a' => $x([2, 3, 11], 3)], fn($i) => [new CrossEntropy($i['a'], gfd_ints([2, 3], [0, -100, 10, 3, 3, -100]), Reduction::Mean, -100),
+            new CrossEntropy($i['a'], gfd_ints([2, 3], [0, 1, 10, 3, 3, 2]), Reduction::None)]],
+        'adamw' => [['p' => $x([6]), 'g' => $x([6]), 'm' => $x([6], 0.1), 'v' => $x([6], 0.1, 0.2)], fn($i) => array_values((new Adamw($i['p'], $i['g'], $i['m'], $i['v'], (new Cast(gfd_ints([], [3]), DType::Float32))->compute(), 0.1, 0.9, 0.99, 1e-3, 0.05))->results)],
+        'attention' => [['q' => $x([1, 4, 3, 16]), 'k' => $x([1, 2, 5, 16]), 'v' => $x([1, 2, 5, 16])], fn($i) => new Attention($i['q'], $i['k'], $i['v'], new Less(new Reshape(new Arange(0, 3), [3, 1]) + 2, new Reshape(new Arange(0, 5), [1, 5])))],
         'attention_kv (a dynamic position)' => [['q' => $x([1, 3, 64]), 'k' => $x([1, 3, 32]), 'v' => $x([1, 3, 32]), 'kc' => $x([1, 2, 9, 16]), 'vc' => $x([1, 2, 9, 16]), 'p' => $pos],
-            fn($i) => attention_kv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], $i['p'], 4, 2)],
-        'causal_conv1d' => [['a' => $x([1, 3, 6]), 's' => $x([1, 6, 3]), 'w' => $x([6, 4])], fn($i) => causal_conv1d($i['a'], $i['s'], $i['w'], true)],
+            fn($i) => array_values((new AttentionKv($i['q'], $i['k'], $i['v'], $i['kc'], $i['vc'], $i['p'], 4, 2))->results)],
+        'causal_conv1d' => [['a' => $x([1, 3, 6]), 's' => $x([1, 6, 3]), 'w' => $x([6, 4])], fn($i) => array_values((new CausalConv1d($i['a'], $i['s'], $i['w'], true))->results)],
         'gated_delta_rule' => [['q' => $x([1, 3, 2, 8]), 'k' => $x([1, 3, 2, 8]), 'v' => $x([1, 3, 4, 8]), 'g' => $x([1, 3, 4], 0.5), 'b' => $x([1, 3, 4], 0.5), 's' => $x([1, 4, 8, 8], 0.3)],
-            fn($i) => gated_delta_rule($i['q'], $i['k'], $i['v'], Skein\neg(exp($i['g'])), Skein\sigmoid($i['b']), $i['s'])],
+            fn($i) => array_values((new GatedDeltaRule($i['q'], $i['k'], $i['v'], new Neg(new Exp($i['g'])), new Sigmoid($i['b']), $i['s']))->results)],
     ];
     return $cases;
 }
@@ -125,8 +125,8 @@ function gfd_backend_check(array $targets, callable $tol): int
         $outs = $f($ins);
         foreach (is_array($outs) ? $outs : [$outs] as $o) {
             if (!gfd_isfloat($o->dtype)) continue;
-            $r = Skein\cast(gfd_rand(gfd_compute($o, $vals)->shape->toArray()), DType::Float32)->compute();
-            $term = Skein\sum(Skein\mul($o, $r));
+            $r = (new Cast(gfd_rand(gfd_compute($o, $vals)->shape->toArray()), DType::Float32))->compute();
+            $term = new Sum(new Mul($o, $r));
             $loss = $loss === null ? $term : $loss + $term;
         }
         $wrt = array_filter($ins, fn($in) => gfd_isfloat($in->dtype));

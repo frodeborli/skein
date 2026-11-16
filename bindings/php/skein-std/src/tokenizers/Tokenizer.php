@@ -17,7 +17,7 @@ final class Tokenizer
     /** @var array<string,int> "left right" => rank */
     private array $ranks = [];
     /** @var array<string,int> special token text => id */
-    public private(set) array $special = [];
+    public readonly array $special;
     /** @var array<string, list<string>> the special texts by their first byte, the longest first (vocabularies with thousands of them: Gemma) */
     private array $specialByFirst = [];
     /** @var array<int,string> byte => the unicode character that stands for it */
@@ -46,7 +46,8 @@ final class Tokenizer
             $this->scores = $json['model']['scores'];
             $this->spacePrefix = (bool)$json['model']['add_space_prefix'];
             foreach ($this->vocab as $token => $id) $this->tokens[$id] = $token;
-            foreach ($json['added_tokens'] as $t) { $this->special[$t['content']] = $t['id']; $this->tokens[$t['id']] = $t['content']; }
+            foreach ($json['added_tokens'] as $t) $this->tokens[$t['id']] = $t['content'];
+            $this->special = array_column($json['added_tokens'], 'id', 'content');
             $this->indexSpecial();
             $this->template = $json['bos'] !== null ? [$json['bos'], 'A'] : ['A'];
             return;
@@ -65,10 +66,8 @@ final class Tokenizer
         foreach ($json['model']['merges'] as $rank => $merge) {
             $this->ranks[is_array($merge) ? $merge[0] . ' ' . $merge[1] : $merge] = $rank;
         }
-        foreach ($json['added_tokens'] as $t) {
-            $this->special[$t['content']] = $t['id'];
-            $this->tokens[$t['id']] = $t['content'];
-        }
+        foreach ($json['added_tokens'] as $t) $this->tokens[$t['id']] = $t['content'];
+        $this->special = array_column($json['added_tokens'], 'id', 'content');
         $this->indexSpecial();
         $this->readNormalizer($json['normalizer'] ?? null);
         $this->readPre($json['pre_tokenizer'] ?? null);

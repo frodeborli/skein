@@ -19,7 +19,7 @@
 
 use Buffers\{Buffer, CpuDevice, DType, Tensor};
 use Skein\{Graph, Input};
-use function Skein\{matmul, exp, sum, take};
+use Skein\{Cast, Exp, MatMul, MatMulNbits, PermuteDims, RmsNorm, Silu, Sum, Take};
 
 if (!extension_loaded('skein')) { fwrite(STDERR, "skein-profile needs ext-buffers and php-skein, and libskein plugins on SKEIN_PLUGIN_PATH\n"); exit(2); }
 $o = getopt('', ['thorough', 'json', 'out::', 'no-save', 'backends::', 'help', 'overhead-child:']);
@@ -78,11 +78,11 @@ function timeit(callable $f, int $warm, int $reps): ?float
 function decoder_blocks(int $n): array
 {
     $h = new Input('h', DType::Float16, [1, 256]);
-    $w = fn(int $a, int $b) => Skein\permute_dims(Buffer::fromString(str_repeat("\x00\x1c", $a * $b), false)->view(DType::Float16, [$a, $b]), [1, 0]);
+    $w = fn(int $a, int $b) => new PermuteDims(Buffer::fromString(str_repeat("\x00\x1c", $a * $b), false)->view(DType::Float16, [$a, $b]), [1, 0]);
     $wn = Buffer::fromString(str_repeat(pack('g', 1.0), 256), false)->view(DType::Float32, [256]);
     for ($i = 0; $i < $n; $i++) {
-        $x = Skein\rms_norm($h, $wn, 1e-6);
-        $h = $h + matmul(Skein\silu(matmul($x, $w(512, 256))) * matmul($x, $w(512, 256)), $w(256, 512));
+        $x = new RmsNorm($h, $wn, 1e-6);
+        $h = $h + new MatMul(new Silu(new MatMul($x, $w(512, 256))) * new MatMul($x, $w(512, 256)), $w(256, 512));
     }
     $seen = new SplObjectStorage(); $ops = 0; $stack = [$h];
     while ($stack) {
@@ -114,7 +114,7 @@ function measure(array $t, bool $thorough): array
         try {
             $bm = 1024;
             $ba = new Input('a', DType::Float32, [$bm, $bm]);
-            $bg = $backend(new Graph(['y' => matmul($ba, $ba)]));
+            $bg = $backend(new Graph(['y' => new MatMul($ba, $ba)]));
             $bi = $put(filled(DType::Float32, [$bm, $bm]));
             $until = hrtime(true) + 600_000_000;
             while (hrtime(true) < $until) $bg->compute(['a' => $bi]);
@@ -131,7 +131,7 @@ function measure(array $t, bool $thorough): array
     [$blocks1, $ops1] = decoder_blocks(1);
     [$blocks8, $ops8] = decoder_blocks(8);
     $c1 = $backend(new Graph(['y' => $blocks1])); $c8 = $backend(new Graph(['y' => $blocks8]));
-    $qs = $put(Skein\cast(filled(DType::Float32, [1, 256]), DType::Float16)->compute());
+    $qs = $put((new Cast(filled(DType::Float32, [1, 256]), DType::Float16))->compute());
     $tc1 = timeit(fn() => $c1->compute(['h' => $qs]), 3, $reps * 3);
     $tc8 = timeit(fn() => $c8->compute(['h' => $qs]), 3, $reps * 3);
     $r['op_latency_us'] = $tc1 === null || $tc8 === null ? null : round(max(0.05, ($tc8 - $tc1) / ($ops8 - $ops1) * 1e6), 2);
@@ -156,7 +156,7 @@ function measure(array $t, bool $thorough): array
     foreach (['f32' => DType::Float32, 'f16' => DType::Float16, 'i8' => DType::Int8] as $name => $dt) {
         try {
             $a = new Input('a', $dt, [$m, $m]);
-            $g = $backend(new Graph(['y' => matmul($a, $a)]));
+            $g = $backend(new Graph(['y' => new MatMul($a, $a)]));
             $in = $put(filled($dt, [$m, $m]));
             $tm = timeit(fn() => $g->compute(['a' => $in]), 2, $thorough ? 11 : 5);
             $mm[$name] = $tm === null ? null : round(2.0 * $m ** 3 / $tm / 1e9, 1);
@@ -177,7 +177,7 @@ function measure(array $t, bool $thorough): array
             $tq = [];
             foreach ([1, 8] as $c) {
                 $h = $xq;
-                for ($i = 0; $i < $c; $i++) $h = Skein\matmul_nbits($h, $wq, $sq, $zq, $kq, $kq, 32);
+                for ($i = 0; $i < $c; $i++) $h = new MatMulNbits($h, $wq, $sq, $zq, $kq, $kq, 32);
                 $gq = $backend(new Graph(['y' => $h]));
                 $in = $put(filled(DType::Float16, [1, $kq]));
                 $tq[$c] = timeit(fn() => $gq->compute(['x' => $in]), 2, $reps);
@@ -208,11 +208,11 @@ function measure(array $t, bool $thorough): array
         $mat = new Input('q', DType::Float32, [4096, $cols]);
         $ids = new Input('i', DType::Int64, [4096]);
         $cases = [
-            'exp' => [new Graph(['y' => exp($v)]), ['v' => filled(DType::Float32, [$nn])], 2 * $nn * 4],
-            'sum' => [new Graph(['y' => sum($v)]), ['v' => filled(DType::Float32, [$nn])], $nn * 4],
-            'permute_dims' => [new Graph(['y' => Skein\permute_dims($mat, [1, 0])]), ['q' => filled(DType::Float32, [4096, $cols])], 2 * 4096 * $cols * 4],
-            'take' => [new Graph(['y' => take($mat, $ids, 0)]), ['q' => filled(DType::Float32, [4096, $cols]), 'i' => filled(DType::Int64, [4096])], 2 * 4096 * $cols * 4],
-            'cast' => [new Graph(['y' => Skein\cast($v, DType::Float16)]), ['v' => filled(DType::Float32, [$nn])], $nn * 6],
+            'exp' => [new Graph(['y' => new Exp($v)]), ['v' => filled(DType::Float32, [$nn])], 2 * $nn * 4],
+            'sum' => [new Graph(['y' => new Sum($v)]), ['v' => filled(DType::Float32, [$nn])], $nn * 4],
+            'permute_dims' => [new Graph(['y' => new PermuteDims($mat, [1, 0])]), ['q' => filled(DType::Float32, [4096, $cols])], 2 * 4096 * $cols * 4],
+            'take' => [new Graph(['y' => new Take($mat, $ids, 0)]), ['q' => filled(DType::Float32, [4096, $cols]), 'i' => filled(DType::Int64, [4096])], 2 * 4096 * $cols * 4],
+            'cast' => [new Graph(['y' => new Cast($v, DType::Float16)]), ['v' => filled(DType::Float32, [$nn])], $nn * 6],
         ];
         $ob = [];
         foreach ($cases as $name => [$g, $ins, $bytes]) {
@@ -275,7 +275,7 @@ if (isset($o['overhead-child'])) {   // the child: one session of 8 matrix produ
         if ($t['key'] !== $o['overhead-child']) continue;
         $x = new Input('x', DType::Float16, [1, 4096]);
         $h = $x;
-        for ($i = 0; $i < 8; $i++) $h = matmul($h, filled(DType::Float16, [4096, 4096]));
+        for ($i = 0; $i < 8; $i++) $h = new MatMul($h, filled(DType::Float16, [4096, 4096]));
         $g = new Graph(['y' => $h]);
         $p = new Skein\Project(backend: $t['backend'], options: $t['opts']);
         $in = filled(DType::Float16, [1, 4096]);

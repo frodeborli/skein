@@ -2,7 +2,7 @@
 namespace Skein\train;
 
 use Buffers\{DType, Tensor};
-use Skein\{Expression, Input};
+use Skein\{Cast, Contiguous, Expression, Input};
 use Skein\safetensors\Weights;
 
 /**
@@ -36,10 +36,10 @@ class Parameters extends Weights
         $keep = $this->master ?? $dtype;
         if (!isset($this->inputs[$name])) {
             foreach ($names as $n) if (isset($this->inputs[$n])) throw new \LogicException("The parameter '$n' is used alone and stacked: read it one way in the model (converted() or stacked()), the training graph has one input for it");
-            $this->values[$name] = \Skein\contiguous(parent::stacked($names, $keep))->compute();
+            $this->values[$name] = (new Contiguous(parent::stacked($names, $keep)))->compute();
             $this->inputs[$name] = new Input($name, $keep, $this->values[$name]->shape->toArray());
         }
-        return $keep === $dtype ? $this->inputs[$name] : \Skein\cast($this->inputs[$name], $dtype);
+        return $keep === $dtype ? $this->inputs[$name] : new Cast($this->inputs[$name], $dtype);
     }
 
     public function converted(string $name, DType $dtype): Tensor|Expression
@@ -51,9 +51,9 @@ class Parameters extends Weights
         if (isset($this->inputs[$name])) {
             if ($this->inputs[$name]->dtype !== $keep) throw new \LogicException("The parameter '$name' is used as {$this->inputs[$name]->dtype->name} and as {$keep->name}: read it in one dtype (cast() its value where another is needed)");
         } else {
-            $this->values[$name] = \Skein\contiguous(\Skein\cast($this->get($name), $keep))->compute();
+            $this->values[$name] = (new Contiguous(new Cast($this->get($name), $keep)))->compute();
             $this->inputs[$name] = new Input($name, $keep, $this->shape($name));
         }
-        return $keep === $dtype ? $this->inputs[$name] : \Skein\cast($this->inputs[$name], $dtype);
+        return $keep === $dtype ? $this->inputs[$name] : new Cast($this->inputs[$name], $dtype);
     }
 }

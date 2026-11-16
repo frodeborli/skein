@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 02aae9d7ec907fba9d3b725df6eac5463345a1cd */
+ * Stub hash: c0ffca7eaef9b35a70d7779d2c752e3d75f7a10a */
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_onnx_load, 0, 1, Skein\\Graph, 0)
 	ZEND_ARG_TYPE_INFO(0, path, IS_STRING, 0)
@@ -15,7 +15,13 @@ ZEND_FUNCTION(Skein_onnx_load);
 ZEND_FUNCTION(Skein_onnx_save);
 
 static const zend_function_entry ext_functions[] = {
+#if (PHP_VERSION_ID >= 80400)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein\\onnx", "load"), zif_Skein_onnx_load, arginfo_Skein_onnx_load, 0, NULL, NULL)
+#else
+#endif
+#if (PHP_VERSION_ID >= 80400)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein\\onnx", "save"), zif_Skein_onnx_save, arginfo_Skein_onnx_save, 0, NULL, NULL)
+#else
+#endif
 	ZEND_FE_END
 };

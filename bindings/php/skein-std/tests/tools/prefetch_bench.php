@@ -12,6 +12,7 @@ use Buffers\DType;
 use Skein\Input;
 use Skein\data\{Loader, Prefetch, Tokens};
 use Skein\train\{AdamW, Lora};
+use Skein\{CrossEntropy, Reduction};
 
 [$_, $dir, $jsonl] = $argv;
 $steps = (int)($argv[3] ?? 60);
@@ -28,7 +29,7 @@ $m = Skein\models\load($dir, DType::BFloat16);
 $lora = new Lora($m->weights, ['q_proj', 'v_proj'], 8, 16.0);
 $lora->init(new Skein\train\Rng(0));
 $m->adapter = $lora;
-$loss = Skein\cross_entropy($m->forward($T)->outputs['logits'], new Input('targets', DType::Int64, [$T]), 'mean', Loader::IGNORE);
+$loss = new CrossEntropy($m->forward($T)->outputs['logits'], new Input('targets', DType::Int64, [$T]), Reduction::Mean, Loader::IGNORE);
 $opt = new AdamW(2e-4, 0.9, 0.999, 1e-8, 0.0);
 $opt->project = new Skein\Project(backend: 'pjrt', options: ['device' => 'pjrt-cuda:0']);
 $g = $opt->graph($loss, $lora->inputs);

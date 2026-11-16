@@ -4,12 +4,13 @@ grad(): defects the differential op tests (tools/diffops) found in round 38: the
 <?php
 use Buffers\{Buffer, DType};
 use Skein\Input;
+use Skein\{Arange, Cast, Mul, Pow, Reshape, Sum};
 
 $a = Buffer::fromString(pack('g*', 0.7, 1.9, 2.6, 0.3, 1.1, 3.2))->view(DType::Float32, [2, 3]);
-$b = Skein\cast(Buffer::fromString(pack('g*', 0.0123, -1.37, 0.51))->view(DType::Float32, [3]), DType::Float16)->compute();
+$b = (new Cast(Buffer::fromString(pack('g*', 0.0123, -1.37, 0.51))->view(DType::Float32, [3]), DType::Float16))->compute();
 $A = new Input('a', DType::Float32, [2, 3]);
 $B = new Input('b', DType::Float16, [3]);
-[$ga] = Skein\grad(Skein\sum(Skein\pow($A, $B)), [$A]);
+[$ga] = Skein\grad(new Sum(new Pow($A, $B)), [$A]);
 $got = $ga->compute(['a' => $a, 'b' => $b]);
 $bad = 0;
 for ($r = 0; $r < 2; $r++) for ($c = 0; $c < 3; $c++) {
@@ -26,8 +27,8 @@ $X = new Input('x', DType::Float32, [2, 3, 4]);
 foreach ([[0, true], [1, false], [2, true], [-2, true]] as [$ax, $largest]) {
     $axn = $ax < 0 ? $ax + 3 : $ax;
     $kd = [2, 3, 4]; $kd[$axn] = 2;
-    [$vals, $idx] = Skein\topk($X, 2, $ax, $largest);
-    [$g] = Skein\grad(Skein\sum(Skein\mul($vals, Skein\reshape(Skein\arange(1.0, 1.0 + array_product($kd), 1.0, DType::Float32), $kd))), [$X]);
+    [$vals, $idx] = [new Skein\TopkValues($X, 2, $ax, $largest), new Skein\TopkIndices($X, 2, $ax, $largest)];
+    [$g] = Skein\grad(new Sum(new Mul($vals, new Reshape(new Arange(1.0, 1.0 + array_product($kd), 1.0, DType::Float32), $kd))), [$X]);
     [$gv, $iv] = [$g->compute(['x' => $x]), $idx->compute(['x' => $x])];
     $want = array_fill(0, 24, 0.0);
     for ($i = 0; $i < $kd[0]; $i++) for ($j = 0; $j < $kd[1]; $j++) for ($k = 0; $k < $kd[2]; $k++) {

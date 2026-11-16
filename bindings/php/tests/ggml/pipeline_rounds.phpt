@@ -6,7 +6,8 @@ ggml: a pipeline of two stages and 4 callers that each make one-row calls in a l
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\{add, matmul, tanh, sigmoid, set_waiter};
+use function Skein\set_waiter;
+use Skein\{Add, MatMul, Sigmoid, Tanh};
 
 function F(array $v, array $shape): Buffers\Tensor { return Buffer::fromString(pack('f*', ...$v))->view(DType::Float32, $shape); }
 
@@ -18,8 +19,8 @@ $n = 64;
 $x = new Input('x', DType::Float32, ['batch', $n]);
 $m = F(array_map(fn($i) => sin($i * 0.37) / 8, range(0, $n * $n - 1)), [$n, $n]);
 $a = $x;
-for ($i = 0; $i < 3; $i++) $a = tanh(add(matmul($a, $m), 0.01));
-for ($i = 0; $i < 3; $i++) $a = sigmoid(add(matmul($a, $m), 0.02));
+for ($i = 0; $i < 3; $i++) $a = new Tanh(new Add(new MatMul($a, $m), 0.01));
+for ($i = 0; $i < 3; $i++) $a = new Sigmoid(new Add(new MatMul($a, $m), 0.02));
 $opts = ['async_min_ns' => 0];
 $g = new Graph(['y' => $a]);
 $plain = new Project(backend: 'ggml', options: $opts + ['device' => $cpu]);

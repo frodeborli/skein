@@ -9,9 +9,10 @@ SKEIN_PROFILE=none
 ini_set('memory_limit', '512M');
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\matmul;
+use Skein\MatMul;
+
 function zeros(array $shape): Buffers\Tensor { return Buffer::fromString(str_repeat("\0", array_product($shape) * 4))->view(DType::Float32, $shape); }
-function chain(int $layers): Graph { $h = new Input('x', DType::Float32, ['n', 1024]); for ($i = 0; $i < $layers; $i++) $h = matmul($h, zeros([1024, 1024])) + 1.0; return (new Graph(['y' => $h]))->withDimensions(['n' => [1, 1, 8]]); }
+function chain(int $layers): Graph { $h = new Input('x', DType::Float32, ['n', 1024]); for ($i = 0; $i < $layers; $i++) $h = new MatMul($h, zeros([1024, 1024])) + 1.0; return (new Graph(['y' => $h]))->withDimensions(['n' => [1, 1, 8]]); }
 $sim = [
     'cuda24' => ['kind' => 'cuda', 'memory' => '64M', 'backend' => 'ggml', 'bw_gbps' => 900, 'link_gbps' => 24, 'matmul_gflops' => ['f32' => 30000, 'f16' => 60000, 'i8' => 60000]],
     'host' => ['kind' => 'cpu', 'memory' => '64G', 'backend' => 'ggml', 'bw_gbps' => 4, 'matmul_gflops' => ['f32' => 500, 'f16' => 100, 'i8' => 500]],
