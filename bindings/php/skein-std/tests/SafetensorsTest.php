@@ -18,7 +18,7 @@ t('safetensors: save and load round trip, metadata, sharded index', function () 
     check(array_values($w->metadata)[0] === ['format' => 'pt']);
     $g = load($dir, ['z']);
     close(flat($g->outputs['z']), [0.5]);
-    check(!$g->outputs['z']->buffer->isWritable(), 'mapped weights are read-only');
+    check($g->outputs['z'] instanceof Skein\Tensor && !$g->outputs['z']->getTensor()->buffer->isWritable(), 'mapped weights are read-only fixed numbers');
     // rows, converted (read-only) copies
     save(['m' => F([1, 2, 3, 4, 5, 6], [3, 2]), 'v' => F([0.5, 1.5])], "$dir/c.safetensors");
     $w2 = open("$dir/c.safetensors");

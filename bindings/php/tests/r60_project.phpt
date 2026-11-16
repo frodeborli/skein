@@ -6,7 +6,7 @@ Round 60: the Project is the runtime. Expressions and Graphs are recipes; a proj
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use Skein\{Exp, MatMul, PermuteDims};
+use Skein\{Exp, MatMul, Permute};
 $x23 = fn() => Buffer::fromString(pack('g*', 1, 2, 3, 4, 5, 6))->view(DType::Float32, [2, 3]);
 $X = new Input('x', DType::Float32, [2, 3]);
 $err = function (callable $f) { try { $f(); return 'no exception'; } catch (Throwable $e) { return get_class($e) . ': ' . $e->getMessage(); } };
@@ -34,7 +34,7 @@ foreach (['setBudget' => fn() => Project::default()->setBudget('cpu', '1G'), 'se
 
 /* implicit attach at the first compute; add() over the project's settings; sources */
 $p = new Project(prefer: 'accuracy', backend: 'reference');
-$g2 = new Graph(['y' => new MatMul($X, new PermuteDims($X, [1, 0]))]);
+$g2 = new Graph(['y' => new MatMul($X, new Permute($X, [1, 0]))]);
 echo 'not computed yet, settings: ', json_encode(array_map(fn($s) => $s['source'], array_intersect_key($p->settings($g2), ['prefer' => 1, 'backend' => 1]))), "\n";
 $p->compute($g2, ['x' => $x23()]);
 echo 'attached by compute(): ', str_contains($p->explain($g2), 'attached when first computed') ? 'yes' : 'no', "\n";

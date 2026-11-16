@@ -9,13 +9,13 @@ GGML_VK_FORCE_MAX_ALLOCATION_SIZE=262144
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use Skein\{MatMul, PermuteDims, Silu, Sum};
+use Skein\{MatMul, Permute, Silu, Sum};
 mt_srand(3);
 $w = [];
 for ($i = 0; $i < 6; $i++) $w[] = Buffer::fromString(nop_rand([128, 128], 0.1)->buffer->toString(), false)->view(DType::Float32, [128, 128]);   // read-only: weights
 $x = new Input('x', DType::Float32, [1, 128]);
 $h = $x;
-foreach ($w as $m) $h = new Silu(new MatMul($h, new PermuteDims($m, [1, 0])));
+foreach ($w as $m) $h = new Silu(new MatMul($h, new Permute($m, [1, 0])));
 $in = ['x' => nop_rand([1, 128])];
 $a = new Graph(['y' => $h]);
 $b = new Graph(['y' => $h, 's' => new Sum($h, -1, true)]);

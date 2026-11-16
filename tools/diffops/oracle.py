@@ -22,7 +22,7 @@ FLOATS = set(EPS)
 
 # what the contract allows: exact (bit for bit after rounding once), elem (a few ulp per element), comp (a composite: relative to the largest
 # magnitude), mm (a composite with Float32 products at matmul precision 'high')
-EXACT = {'neg', 'abs', 'maximum', 'minimum', 'less', 'equal', 'where', 'cast', 'max', 'min', 'argmax', 'reshape', 'permute_dims', 'broadcast_to', 'slice', 'pad',
+EXACT = {'neg', 'abs', 'maximum', 'minimum', 'less', 'equal', 'where', 'cast', 'max', 'min', 'argmax', 'reshape', 'permute', 'broadcast_to', 'slice', 'pad',
          'flip', 'update_slice', 'concat', 'contiguous', 'take', 'topk', 'set_rows', 'embedding', 'full', 'arange', 'repeat_interleave',
          'bitwise_and', 'bitwise_or', 'bitwise_xor', 'bitwise_left_shift', 'bitwise_right_shift',
          'greater', 'less_equal', 'greater_equal', 'not_equal', 'logical_and', 'logical_or', 'logical_not', 'isnan', 'isinf', 'isfinite', 'floor', 'ceil',
@@ -109,7 +109,7 @@ def build(op, I, a, dts):
     if op == 'argmax': return [torch.argmax(x, dim=a['axis'])]
     if op == 'matmul': return [torch.matmul(A, B) if A.is_floating_point() else torch.matmul(A.to(torch.int64), B.to(torch.int64))]
     if op == 'reshape': return [x.reshape(a['shape'])]
-    if op == 'permute_dims': return [x.permute(*a['axes'])]
+    if op == 'permute': return [x.permute(*a['axes'])]
     if op == 'broadcast_to': return [torch.broadcast_to(x, a['shape'])]
     if op == 'slice':
         if any(len(r) > 2 and r[2] is not None and r[2] < 0 for r in a['ranges']): return [neg_slice(x, a['ranges'])]

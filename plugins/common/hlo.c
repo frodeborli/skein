@@ -227,6 +227,7 @@ static V sel(T *c, V p, V a, V b)
 	return r;
 }
 
+static V cmpz(T *c, V x, const char *dir);
 static V convert(T *c, V x, int dt)
 {
 	V r;
@@ -242,7 +243,36 @@ static V convert(T *c, V x, int dt)
 		return convert(c, wide, dt);
 	}
 	if (dt == SK_BOOL) return cmp(c, "NE", x, fillv(c, &x, 0, 0));   /* nonzero (NaN too) is true */
-	if (is_float(x.dt) && is_int(dt) && dt != SK_INT64) x = convert(c, x, SK_INT64);   /* through Int64, so that the result wraps like the reference backend's (XLA saturates) */
+	if (is_float(x.dt) && is_int(dt)) {   /* PHP's (int) (ext-buffers' rule; XLA saturates): truncated, NaN and infinities 0, wrapped modulo 2^64, in Float64
+	                                       * (out of range only: exact there), then wrapped to the dtype by an integer convert */
+		V f = x.dt == SK_FLOAT64 ? x : convert(c, x, SK_FLOAT64), fin = nvlike(c, &f, SK_BOOL), fl, t, m, i;
+		E(c, "    %s = stablehlo.is_finite %s : (%s) -> %s\n", fin.n, f.n, TY(&f), TY(&fin));
+		fl = un(c, "floor", un(c, "abs", f));
+		t = sel(c, cmpz(c, f, "LT"), un(c, "negate", fl), fl);
+		t = sel(c, fin, t, fillv(c, &t, 0, 0));
+		m = bin(c, "subtract", t, bin(c, "multiply", un(c, "floor", bin(c, "multiply", t, fillv(c, &t, 0, 0x1p-64))), fillv(c, &t, 0, 0x1p64)));
+		m = sel(c, cmp(c, "GE", m, fillv(c, &m, 0, 0x1p63)), bin(c, "subtract", m, fillv(c, &m, 0, 0x1p64)), m);
+		m = sel(c, cmp(c, "GE", un(c, "abs", t), fillv(c, &t, 0, 0x1p63)), m, t);   /* (only out of range: there t is a multiple of 2^11, so the wrap is exact) */
+		i = nvlike(c, &m, SK_INT64);
+		E(c, "    %s = stablehlo.convert %s : (%s) -> %s\n", i.n, m.n, TY(&m), TY(&i));
+		return convert(c, i, dt);
+	}
+	if (is_int(x.dt) && bits(x.dt) > 24 && dt == SK_BFLOAT16) {   /* rounded once (XLA goes through Float32, rounding twice): the Float32 rounded to odd (the
+	                                                              * nearest, one step toward zero where that was away from x, its last bit set where inexact), then BFloat16 */
+		V f = nvlike(c, &x, SK_FLOAT32), back = nvlike(c, &x, x.dt), fb = nvlike(c, &x, SK_INT32), away, inexact, ob, of;
+		E(c, "    %s = stablehlo.convert %s : (%s) -> %s\n", f.n, x.n, TY(&x), TY(&f));
+		E(c, "    %s = stablehlo.convert %s : (%s) -> %s\n", back.n, f.n, TY(&f), TY(&back));   /* (exact, or saturated at the top: then f is the rounding) */
+		E(c, "    %s = stablehlo.bitcast_convert %s : (%s) -> %s\n", fb.n, f.n, TY(&f), TY(&fb));
+		away = is_uint(x.dt) ? cmp(c, "GT", back, x) : sel(c, cmpz(c, x, "GE"), cmp(c, "GT", back, x), cmp(c, "LT", back, x));
+		inexact = cmp(c, "NE", back, x);
+		ob = sel(c, away, bin(c, "subtract", fb, fillv(c, &fb, 1, 1)), fb);
+		ob = sel(c, inexact, bin(c, "or", ob, fillv(c, &ob, 1, 1)), ob);
+		of = nvlike(c, &x, SK_FLOAT32);
+		E(c, "    %s = stablehlo.bitcast_convert %s : (%s) -> %s\n", of.n, ob.n, TY(&ob), TY(&of));
+		r = nvlike(c, &x, dt);
+		E(c, "    %s = stablehlo.convert %s : (%s) -> %s\n", r.n, of.n, TY(&of), TY(&r));
+		return r;
+	}
 	r = nvlike(c, &x, dt);
 	E(c, "    %s = stablehlo.convert %s : (%s) -> %s\n", r.n, x.n, TY(&x), TY(&r));
 	return r;
@@ -385,11 +415,21 @@ static V num2(T *c, int op, V a, V b)
 	case SKOP_BITWISE_AND: return bin(c, "and", a, b);
 	case SKOP_BITWISE_OR: return bin(c, "or", a, b);
 	case SKOP_BITWISE_XOR: return bin(c, "xor", a, b);
-	/* shifts: StableHLO takes the count as unsigned, so a negative or too large count shifts everything out (0, or -1 for a negative value
-	 * shifted right arithmetically), as the reference backend does */
+	/* shifts: a count of the width or more shifts everything out (0, or -1 for a negative value shifted right arithmetically), as the
+	 * reference backend does; StableHLO takes the count as unsigned (a negative count is a run-time check, binary_step()) */
 	case SKOP_BITWISE_LEFT_SHIFT: return bin(c, "shift_left", a, b);
 	case SKOP_BITWISE_RIGHT_SHIFT: return bin(c, is_sint(a.dt) ? "shift_right_arithmetic" : "shift_right_logical", a, b);
 	case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: return is_float(a.dt) ? fdivmod(c, op, a, b) : idivmod(c, op, a, b);
+	case SKOP_FMOD:   /* StableHLO's remainder is C's (the sign of the dividend); for integers a divisor of 0 is a run-time check and -1 gives 0 (MIN % -1
+	                   * overflows) */
+		if (is_float(a.dt)) return bin(c, "remainder", a, b);
+		{
+			V zero = fillv(c, &b, 0, 0), one = fillv(c, &b, 1, 1.0), bz = cmp(c, "EQ", b, zero);
+			V unsafe = is_uint(a.dt) ? bz : bin(c, "or", bz, cmp(c, "EQ", b, fillv(c, &b, -1, 0)));
+
+			chk_all(c, un(c, "not", bz), SK_MSG_MODULO_BY_ZERO);
+			return sel(c, unsafe, fillv(c, &a, 0, 0), bin(c, "remainder", a, sel(c, unsafe, one, b)));
+		}
 	}
 	fail(c, "operation %d is not an elementwise operation", op);
 	return a;
@@ -405,6 +445,8 @@ static V binary_step(T *c, const sk_step *s, V a, V b)
 	wdt = is_low(cdt) ? SK_FLOAT32 : cdt;
 	ops[0] = convert(c, a, wdt); ops[1] = convert(c, b, wdt);
 	if (!align(c, ops, 2, s->ndim, s->dims)) return a;
+	if ((s->op == SKOP_BITWISE_LEFT_SHIFT || s->op == SKOP_BITWISE_RIGHT_SHIFT) && is_sint(wdt))
+		chk_all(c, cmp(c, "GE", ops[1], fillv(c, &ops[1], 0, 0)), SK_MSG_NEGATIVE_SHIFT);
 	r = num2(c, s->op, ops[0], ops[1]);
 	if (s->op == SKOP_LESS || s->op == SKOP_EQUAL) return r;
 	return round_wide(c, r, s->dtype);
@@ -1622,11 +1664,11 @@ static void step_op(T *c, int slot)
 		if (is_sint(s->dtype)) {   /* an integer to a negative power is an error (the reference backend's); XLA's integer power wraps as the reference does */
 			V e = convert(c, OPV(1), s->dtype);
 
-			chk_all(c, cmp(c, "GE", e, fillv(c, &e, 0, 0)), "Integers to negative integer powers are not allowed");
+			chk_all(c, cmp(c, "GE", e, fillv(c, &e, 0, 0)), SK_MSG_NEGATIVE_POWER);
 		}
 		/* fall through */
 	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_MAXIMUM:
-	case SKOP_DIV: case SKOP_LESS: case SKOP_EQUAL: case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER:
+	case SKOP_DIV: case SKOP_LESS: case SKOP_EQUAL: case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: case SKOP_FMOD:
 	case SKOP_BITWISE_AND: case SKOP_BITWISE_OR: case SKOP_BITWISE_XOR: case SKOP_BITWISE_LEFT_SHIFT: case SKOP_BITWISE_RIGHT_SHIFT:
 		r = binary_step(c, s, OPV(0), OPV(1));
 		break;

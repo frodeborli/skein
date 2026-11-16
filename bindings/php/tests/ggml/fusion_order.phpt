@@ -10,14 +10,14 @@ GGML_VK_PERF_LOGGER_FREQUENCY=1
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use Skein\{Arange, AttentionKv, Cast, PermuteDims, Reshape, RmsNorm, Rope};
+use Skein\{Arange, AttentionKv, Cast, Permute, Reshape, RmsNorm, Rope};
 
 $I = ['q' => new Input('q', DType::Float32, [1, 1, 8, 128]), 'k' => new Input('k', DType::Float32, [1, 1, 2, 128]), 'v' => new Input('v', DType::Float32, [1, 1, 256]),
     'kc' => new Input('kc', DType::Float16, [1, 64, 2, 128]), 'vc' => new Input('vc', DType::Float16, [1, 64, 2, 128]), 'pos' => new Input('pos', DType::Int64, [1])];
 $w = Buffer::fromString(pack('g*', ...array_fill(0, 128, 1.5)))->view(DType::Float32, [128]);
 $positions = new Reshape($I['pos'], [1]) + new Arange(0, 1, 1, DType::Int64);
-$q = new Reshape(new PermuteDims(new Rope(new PermuteDims(new RmsNorm($I['q'], $w, 1e-6), [0, 2, 1, 3]), $positions, 1e6), [0, 2, 1, 3]), [1, 1, 8 * 128]);
-$k = new Reshape(new PermuteDims(new Rope(new PermuteDims(new RmsNorm($I['k'], $w, 1e-6), [0, 2, 1, 3]), $positions, 1e6), [0, 2, 1, 3]), [1, 1, 2 * 128]);
+$q = new Reshape(new Permute(new Rope(new Permute(new RmsNorm($I['q'], $w, 1e-6), [0, 2, 1, 3]), $positions, 1e6), [0, 2, 1, 3]), [1, 1, 8 * 128]);
+$k = new Reshape(new Permute(new Rope(new Permute(new RmsNorm($I['k'], $w, 1e-6), [0, 2, 1, 3]), $positions, 1e6), [0, 2, 1, 3]), [1, 1, 2 * 128]);
 [$a, $kc, $vc] = array_values((new AttentionKv($q, new Cast($k, DType::Float16), new Cast($I['v'], DType::Float16), $I['kc'], $I['vc'], $I['pos'], 8, 2, null, 0, 'positions'))->results);
 $graph = new Graph(['a' => $a, 'out.kc' => $kc, 'out.vc' => $vc]);
 $in = ['q' => nop_rand([1, 1, 8, 128]), 'k' => nop_rand([1, 1, 2, 128]), 'v' => nop_rand([1, 1, 256]), 'kc' => nop_rand([1, 64, 2, 128], 1, DType::Float16),

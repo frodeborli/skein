@@ -7,7 +7,7 @@ ggml: the products of a mixture's chosen experts (matmul of x with the transpose
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use Skein\{Cast, MatMul, PermuteDims, Quantized, Take};
+use Skein\{Cast, MatMul, Permute, Quantized, Take};
 mt_srand(9);
 $E = 6; $N = 64; $K = 128; $k = 3;
 $bytes = '';
@@ -16,7 +16,7 @@ $W = new Quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen
 $ids = new Input('ids', DType::Int64, [$k]);   // (computed in a model: the router's top-k)
 $x1 = new Input('x', DType::Float32, [1, 1, $K]);
 $xk = new Input('x', DType::Float32, [$k, 1, $K]);
-$sel = new PermuteDims(new Cast(new Take($W, $ids, 0), DType::Float32), [0, 2, 1]);
+$sel = new Permute(new Cast(new Take($W, $ids, 0), DType::Float32), [0, 2, 1]);
 foreach (['one activation' => [$x1, [1, 1, $K]], 'one per expert' => [$xk, [$k, 1, $K]]] as $label => [$x, $shape]) {
     $g = new Graph(['y' => new MatMul($x, $sel)]);
     $in = ['x' => nop_rand($shape), 'ids' => Buffer::fromString(pack('q*', 4, 0, 4))->view(DType::Int64, [$k])];

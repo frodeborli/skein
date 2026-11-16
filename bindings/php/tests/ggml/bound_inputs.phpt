@@ -6,13 +6,13 @@ ggml: a plan run with a ggml tensor as its input and then with a host tensor rea
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use Skein\{Adamw, Cast, PermuteDims};
+use Skein\{Adamw, Cast, Permute};
 $a = Buffer::fromString(pack('g*', ...range(1, 12)))->view(DType::Float32, [3, 4]);
 $b = Buffer::fromString(pack('g*', ...range(101, 112)))->view(DType::Float32, [3, 4]);
 $x = new Input('x', DType::Float32, [3, 4]);
 foreach (Skein\backends()['ggml'] as $dev) {
     $made = (new Project(backend: 'ggml', options: ['device' => $dev]))->compute((new Graph(['y' => $x * 1.0])), ['x' => $a])[0];   /* a ggml tensor */
-    $g = new Graph(['t' => new PermuteDims($x, [1, 0])]);
+    $g = new Graph(['t' => new Permute($x, [1, 0])]);
     $pd = new Project(backend: 'ggml', options: ['device' => $dev]);
     $first = $pd->compute($g, ['x' => $made])[0]->to(Buffers\CpuDevice::get())->toArray();
     $second = $pd->compute($g, ['x' => $b])[0]->to(Buffers\CpuDevice::get())->toArray();

@@ -21,10 +21,9 @@ namespace sk {
 constexpr int MAX_NDIM = SK_MAX_NDIM;
 constexpr int64_t DYN = SK_DYN;
 
-/* pseudo-ops beyond the program ops: a captured tensor (a PARAM step), and topk (two nodes) for sk_apply */
+/* the pseudo-op beyond the program ops: a captured tensor (a PARAM step) */
 constexpr int OP_TENSOR = SKOP_COUNT;
-constexpr int OP_TOPK = SKOP_COUNT + 1;
-constexpr int OP_REGISTRY_COUNT = SKOP_COUNT + 2;
+constexpr int OP_REGISTRY_COUNT = SKOP_COUNT + 1;
 extern const char *const op_names[OP_REGISTRY_COUNT];
 
 /* what is known about a value at build time (or exactly, when running) */

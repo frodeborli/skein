@@ -12,6 +12,6 @@ final class CacheSetChunk extends Expression
         $t = $new->shape[$axis];
         $onehot = new Cast(new Equal(new Reshape(new Iota(1, 0, $max), [1, $max]), new Reshape($positions, [$t, 1])), $cache->dtype ?? DType::Float32);   // [T, MAX]
         $covered = new Reshape(new Sum($onehot, 0), [1, 1, $max, 1]);
-        parent::__construct($cache * (1.0 - $covered) + new MatMul(new Reshape(new PermuteDims($onehot, [1, 0]), [1, 1, $max, $t]), $new));
+        parent::__construct($cache * (1.0 - $covered) + new MatMul(new Reshape(new Permute($onehot, [1, 0]), [1, 1, $max, $t]), $new));
     }
 }

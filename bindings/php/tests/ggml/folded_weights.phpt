@@ -6,7 +6,7 @@ ggml: a product's weight made of captured tensors only (an FP8 weight times its 
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use Skein\{Cast, MatMul, PermuteDims, Quantized, Take};
+use Skein\{Cast, MatMul, Permute, Quantized, Take};
 
 $K = 256; $N = 64;
 $f32 = fn(array $s, callable $f) => Buffer::fromString(pack('g*', ...array_map($f, range(0, array_product($s) - 1))))->view(DType::Float32, $s);
@@ -27,7 +27,7 @@ foreach (Skein\backends()['ggml'] as $dev) {
     if (str_starts_with($dev, 'ggml-rpc')) continue;
     $cpu = str_contains($dev, 'cpu');
     foreach (['fp8 per channel' => $perChannel, 'fp8 blocks' => $blockScaled, 'nvfp4 / global' => $nv] as $name => $w) {
-        $g = new Graph(['y' => new MatMul($x, new PermuteDims($w, [1, 0]))]);
+        $g = new Graph(['y' => new MatMul($x, new Permute($w, [1, 0]))]);
         $want = $flat($one((new Project(backend: 'reference'))->compute($g, $xs)));
         $gp = new Project(backend: 'ggml', options: ['device' => $dev], matmulPrecision: $cpu ? null : 'high');
         $got = $flat($one($gp->compute($g, $xs)));

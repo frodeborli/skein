@@ -54,7 +54,7 @@ function E(callable $f): string
     }
 }
 
-function shape(Buffers\TensorInterface $x): string
+function shape(Buffers\TensorAggregate $x): string
 {
     $o = [];
     foreach ($x->shape as $d) $o[] = is_int($d) ? $d : '?';

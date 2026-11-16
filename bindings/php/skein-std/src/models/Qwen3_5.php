@@ -2,7 +2,7 @@
 namespace Skein\models;
 
 use Buffers\{DType, Tensor};
-use Skein\{AddRmsNorm, Arange, Argmax, Attention, AttentionKv, Cast, CausalConv1d, Checkpoint, Concat, Equal, Exp, Expression, Full, GatedDeltaRule, Graph, Input, Iota, Less, MatMul, Neg, PermuteDims, Reshape, RmsNorm, Rope, SetRows, Sigmoid, Silu, Slice, Softplus, Take, TopkIndices, TopkValues, Where};
+use Skein\{AddRmsNorm, Arange, Argmax, Attention, AttentionKv, Cast, CausalConv1d, Checkpoint, Concat, Equal, Exp, Expression, Full, GatedDeltaRule, Graph, Input, Iota, Less, MatMul, Neg, Permute, Reshape, RmsNorm, Rope, SetRows, Sigmoid, Silu, Slice, Softplus, Take, Topk, Where};
 
 /**
  * Qwen3.5 (text): a hybrid of gated delta-rule linear attention layers (a short causal convolution and a recurrent matrix state per layer) and full attention layers (grouped query
@@ -140,7 +140,7 @@ final class Qwen3_5 extends CausalLM
             $k = new Concat(array_fill(0, intdiv($hv, $hk), $k), 2);
         }
         if ($defer !== null) {   // speculative: the state after the accepted tokens is made once their number is known (see speculative())
-            $window = new Concat([$state["conv.$l"], new PermuteDims($mixed, [0, 2, 1])], 2);    // [1,convDim,K-1+T]
+            $window = new Concat([$state["conv.$l"], new Permute($mixed, [0, 2, 1])], 2);    // [1,convDim,K-1+T]
             $defer = ['q' => $q, 'k' => $k, 'v' => $v, 'g' => $g, 'beta' => $beta, 'window' => $window];
         }
         $core = new GatedDeltaRule($q, $k, $v, $g, $beta, $this->stateOf($state, "ssm.$l"));          // the key heads grouped over the value heads
@@ -164,16 +164,16 @@ final class Qwen3_5 extends CausalLM
         $qg = new Reshape($this->linear($x, $p . 'q_proj'), [$nb, $t, $h, 2 * $d]);
         $q = new Slice($qg, [[null, null], [null, null], [null, null], [0, $d]]);
         $gate = new Reshape(new Slice($qg, [[null, null], [null, null], [null, null], [$d, null]]), [$nb, $t, $h * $d]);
-        $q = new PermuteDims($this->norm($q, $p . 'q_norm.weight'), [0, 2, 1, 3]);
-        $k = new PermuteDims($this->norm(new Reshape($this->linear($x, $p . 'k_proj'), [$nb, $t, $hk, $d]), $p . 'k_norm.weight'), [0, 2, 1, 3]);
+        $q = new Permute($this->norm($q, $p . 'q_norm.weight'), [0, 2, 1, 3]);
+        $k = new Permute($this->norm(new Reshape($this->linear($x, $p . 'k_proj'), [$nb, $t, $hk, $d]), $p . 'k_norm.weight'), [0, 2, 1, 3]);
         $v = $this->linear($x, $p . 'v_proj');
         if ($position === null) {   // (forward(): the T tokens attend to each other only)
-            $vh = new PermuteDims(new Reshape($v, [$nb, $t, $hk, $d]), [0, 2, 1, 3]);
-            $a = new Reshape(new PermuteDims(new Attention(new Rope($q, $positions, $theta, $rd), new Rope($k, $positions, $theta, $rd), $vh, null, null, true), [0, 2, 1, 3]), [$nb, $t, $h * $d]);
+            $vh = new Permute(new Reshape($v, [$nb, $t, $hk, $d]), [0, 2, 1, 3]);
+            $a = new Reshape(new Permute(new Attention(new Rope($q, $positions, $theta, $rd), new Rope($k, $positions, $theta, $rd), $vh, null, null, true), [0, 2, 1, 3]), [$nb, $t, $h * $d]);
             $kc = $vc = null;
         } else {
-            $q = new Reshape(new PermuteDims(new Rope($q, $positions, $theta, $rd), [0, 2, 1, 3]), [$nb, $t, $h * $d]);
-            $k = new Reshape(new PermuteDims(new Rope($k, $positions, $theta, $rd), [0, 2, 1, 3]), [$nb, $t, $hk * $d]);
+            $q = new Reshape(new Permute(new Rope($q, $positions, $theta, $rd), [0, 2, 1, 3]), [$nb, $t, $h * $d]);
+            $k = new Reshape(new Permute(new Rope($k, $positions, $theta, $rd), [0, 2, 1, 3]), [$nb, $t, $hk * $d]);
             $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$ck"], $state["v.$ck"], $position, $h, $hk, null, 0, $this->cacheLayout, $this->slotsIn);
             [$kc, $vc] = [$a->kCache, $a->vCache];
         }
@@ -225,7 +225,7 @@ final class Qwen3_5 extends CausalLM
             $state[$name] = new Input($name, $dt, $shape);
         }
         $embT = $this->weights->converted($this->embeddingName(), $this->dtype);
-        $headW = new PermuteDims($this->weights->converted($this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName(), $this->dtype), [1, 0]);
+        $headW = new Permute($this->weights->converted($this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName(), $this->dtype), [1, 0]);
         [$d, $rd, $theta] = $this->rope();
         $rope = fn($pos, int $n) => new Reshape($pos, [1]) + new Iota(1, 0, $n);   // n positions from $pos
 
@@ -254,7 +254,7 @@ final class Qwen3_5 extends CausalLM
         }
         $hidden = $this->norm($x, 'norm.weight');                                                 // [1, T, H]: the input of the head, and of the MTP layer
         // the greedy token: the top 1 is argmax with the same ties (the lower index wins), (ggml finds it with its argmax)
-        $greedy = fn($logits) => new TopkIndices($logits, 1, -1);
+        $greedy = fn($logits) => (new Topk($logits, 1, -1))->indices;
         $p = new Reshape($greedy(new MatMul($hidden, $headW)), [$t]);                                    // the prediction after each token
 
         // how many drafts are accepted: the longest prefix of d_1..d_k equal to p_0..p_{k-1}; or `fixed`
@@ -407,10 +407,10 @@ final class Qwen3_5 extends CausalLM
         $x = \Skein\tap($x, 'norm');
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
         $headW = $this->weights->converted($headName, $this->dtype);
-        $logits = \Skein\tap(new Cast(new Reshape(new MatMul($this->act($x, $headName), new PermuteDims($headW, [1, 0])), [$t, $this->vocabSize()]), DType::Float32), 'logits');   // (a GGUF's quantised head: the model's numerics)
+        $logits = \Skein\tap(new Cast(new Reshape(new MatMul($this->act($x, $headName), new Permute($headW, [1, 0])), [$t, $this->vocabSize()]), DType::Float32), 'logits');   // (a GGUF's quantised head: the model's numerics)
         $extra = [];
         if ($sampleK > 0) {
-            $extra = ['top.values' => new TopkValues($logits, $sampleK, -1), 'top.indices' => new TopkIndices($logits, $sampleK, -1)];
+            $extra = ['top.values' => $top = new Topk($logits, $sampleK, -1), 'top.indices' => $top->indices];
         }
         return $this->describe(new Graph(['logits' => $logits, 'next' => new Argmax($logits, -1)] + $extra + $out));
     }

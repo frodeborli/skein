@@ -2,7 +2,7 @@
 /* The cases of the differential op tests: diffops_build() makes an operation's results from Inputs (oracle.py computes the same in torch, by the
  * same key), diffops_cases() lists the cases (dtypes, shapes from rank 0 to 6, size-0 and size-1 axes, broadcasting, strided inputs). */
 use Buffers\DType;
-use Skein\{Arange, Argmax, Argmin, Argsort, Attention, BroadcastTo, Cast, Clamp, Concat, Contiguous, CrossEntropy, Div, Einsum, Flip, Full, Gelu, L2Normalize, LayerNorm, LogSoftmax, MatMul, Minimum, Norm, OneHot, Pad, PermuteDims, RepeatInterleave, Reshape, RmsNorm, Rope, ScatterAdd, SetRows, Slice, Softmax, Sort, Sum, Take, TakeAlongAxis, UpdateSlice, Where};
+use Skein\{Arange, Argmax, Argmin, Argsort, Attention, BroadcastTo, Cast, Clamp, Concat, Contiguous, CrossEntropy, Div, Einsum, Flip, Full, Gelu, L2Normalize, LayerNorm, LogSoftmax, MatMul, Minimum, Norm, OneHot, Pad, Permute, RepeatInterleave, Reshape, RmsNorm, Rope, ScatterAdd, SetRows, Slice, Softmax, Sort, Sum, Take, TakeAlongAxis, UpdateSlice, Where};
 use Skein\nn\functional\{BinaryCrossEntropyWithLogits, Conv1d, Conv2d, Embedding, HuberLoss, KlDiv, NllLoss};
 use Skein\linalg\{Cholesky, Eigh, Eye, Lu, MatrixTranspose, Pinv, Qr, Slogdet, Svd, TriangularSolve};
 use Skein\fft\{Irfft, Irfftn, Rfft, Rfftn};
@@ -27,7 +27,7 @@ function diffops_build(string $op, array $I, array $a): array
         'argmax' => [new Argmax($I['x'], $a['axis'])],
         'matmul' => [new MatMul($I['a'], $I['b'])],
         'reshape' => [new Reshape($I['x'], $a['shape'])],
-        'permute_dims' => [new PermuteDims($I['x'], $a['axes'])],
+        'permute' => [new Permute($I['x'], $a['axes'])],
         'broadcast_to' => [new BroadcastTo($I['x'], $a['shape'])],
         'slice' => [new Slice($I['x'], $a['ranges'])],
         'pad' => [new Pad($I['x'], $a['widths'], $a['value'])],
@@ -37,7 +37,7 @@ function diffops_build(string $op, array $I, array $a): array
         'contiguous' => [new Contiguous($I['x'])],
         'take' => [new Take($I['x'], $I['i'], $a['axis'])],
         'scatter_add' => [new ScatterAdd($I['x'], $I['i'], $I['u'], $a['axis'])],
-        'topk' => [new Skein\TopkValues($I['x'], $a['k'], $a['axis'], $a['largest']), new Skein\TopkIndices($I['x'], $a['k'], $a['axis'], $a['largest'])],
+        'topk' => (fn($t) => [$t, $t->indices])(new Skein\Topk($I['x'], $a['k'], $a['axis'], $a['largest'])),
         'set_rows' => [new SetRows($I['x'], $I['i'], $I['u'])],
         'full' => [new Full($a['shape'], $a['value'], constant(DType::class . '::' . $a['dtype']))],
         'arange' => [new Arange($a['start'], $a['stop'], $a['step'], constant(DType::class . '::' . $a['dtype']))],
@@ -198,7 +198,7 @@ function diffops_cases(): array
     /* movement */
     foreach ([[[2, 3, 4], [6, 4]], [[2, 3, 4], [4, -1]], [[], [1, 1]], [[6], [1, 2, 1, 3, 1, 1]], [[0, 4], [2, 0]]] as [$s, $to]) $add('reshape', ['x' => $in('Float32', $s)], ['shape' => $to]);
     $add('reshape', ['x' => $in('Float32', [3, 4], 'n', 't')], ['shape' => [12]]);
-    foreach ([[[2, 3, 4], [2, 0, 1]], [[2, 3, 4, 5, 1, 2], [5, 3, 1, 0, 4, 2]], [[3], [0]], [[0, 2], [1, 0]]] as [$s, $ax]) $add('permute_dims', ['x' => $in('Float32', $s)], ['axes' => $ax]);
+    foreach ([[[2, 3, 4], [2, 0, 1]], [[2, 3, 4, 5, 1, 2], [5, 3, 1, 0, 4, 2]], [[3], [0]], [[0, 2], [1, 0]]] as [$s, $ax]) $add('permute', ['x' => $in('Float32', $s)], ['axes' => $ax]);
     foreach ([[[3, 1], [3, 4]], [[], [2, 3]], [[1, 4], [2, 3, 4]], [[2, 1, 3], [2, 0, 3]]] as [$s, $to]) $add('broadcast_to', ['x' => $in('Float32', $s)], ['shape' => $to]);
     foreach ([[[5, 6], [[1, 4], [0, 6, 2]]], [[5, 6], [[4, 0, -1], [-2, null]]], [[7], [[null, null, -3]]], [[3, 4], [[2, 2], [0, 4]]], [[2, 3, 4, 5], [[1, 2], [0, 3, 2], [3, 0, -2], [null, null]]]] as [$s, $r])
         $add('slice', ['x' => $in('Float32', $s)], ['ranges' => $r]);

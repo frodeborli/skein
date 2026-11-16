@@ -2,7 +2,7 @@
 namespace Skein\models;
 
 use Buffers\DType;
-use Skein\{Arange, Argmax, AttentionKv, Cast, Gelu, Graph, Input, MatMul, PermuteDims, Reshape, RmsNorm, Rope, Take, TopkIndices, TopkValues};
+use Skein\{Arange, Argmax, AttentionKv, Cast, Gelu, Graph, Input, MatMul, Permute, Reshape, RmsNorm, Rope, Take, Topk};
 
 /**
  * Gemma 3 (text): the embeddings scaled by sqrt(hidden), RMSNorm before and after both the attention and the MLP (four norms a layer), a
@@ -85,8 +85,8 @@ class Gemma3 extends CausalLM
             $q = new RmsNorm(new Reshape($this->linear($n, $p . 'self_attn.q_proj'), [$b, $t, $h, $d]), $this->w($p . 'self_attn.q_norm.weight'), $eps, $off);
             $k = new RmsNorm(new Reshape($this->linear($n, $p . 'self_attn.k_proj'), [$b, $t, $hk, $d]), $this->w($p . 'self_attn.k_norm.weight'), $eps, $off);
             $v = $this->linear($n, $p . 'self_attn.v_proj');
-            $q = new Reshape(new PermuteDims(new Rope(new PermuteDims($q, [0, 2, 1, 3]), $positions, $theta), [0, 2, 1, 3]), [$b, $t, $h * $d]);
-            $k = new Reshape(new PermuteDims(new Rope(new PermuteDims($k, [0, 2, 1, 3]), $positions, $theta), [0, 2, 1, 3]), [$b, $t, $hk * $d]);
+            $q = new Reshape(new Permute(new Rope(new Permute($q, [0, 2, 1, 3]), $positions, $theta), [0, 2, 1, 3]), [$b, $t, $h * $d]);
+            $k = new Reshape(new Permute(new Rope(new Permute($k, [0, 2, 1, 3]), $positions, $theta), [0, 2, 1, 3]), [$b, $t, $hk * $d]);
             $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk,
                 (float)$this->cfg('query_pre_attn_scalar', $d) ** -0.5, $global ? 0 : $window, $this->cacheLayout, $slotsIn);
             [$out["out.k.$l"], $out["out.v.$l"]] = [$a->kCache, $a->vCache];
@@ -100,9 +100,9 @@ class Gemma3 extends CausalLM
         $x = \Skein\tap($norm($x, 'norm.weight'), 'norm');
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
         $headW = $this->weights->converted($headName, $this->dtype);
-        $logits = \Skein\tap(new Cast(new Reshape(new MatMul($this->act($x, $headName), new PermuteDims($headW, [1, 0])), [$t, $this->vocabSize()]), DType::Float32), 'logits');
+        $logits = \Skein\tap(new Cast(new Reshape(new MatMul($this->act($x, $headName), new Permute($headW, [1, 0])), [$t, $this->vocabSize()]), DType::Float32), 'logits');
         $extra = [];
-        if ($sampleK > 0) $extra = ['top.values' => new TopkValues($logits, $sampleK, -1), 'top.indices' => new TopkIndices($logits, $sampleK, -1)];
+        if ($sampleK > 0) $extra = ['top.values' => $top = new Topk($logits, $sampleK, -1), 'top.indices' => $top->indices];
         return $this->describe(new Graph(['logits' => $logits, 'next' => new Argmax($logits, -1)] + $extra + $out));
     }
 }

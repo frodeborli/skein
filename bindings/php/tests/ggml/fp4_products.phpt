@@ -7,7 +7,7 @@ ggml: MXFP4 and NVFP4 weights (quantized(), as load() converts gpt-oss / compres
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use Skein\{Cast, MatMul, PermuteDims, Quantized};
+use Skein\{Cast, MatMul, Permute, Quantized};
 
 $K = 256; $N = 32;
 foreach (['mxfp4' => [32, 17], 'nvfp4' => [64, 36]] as $f => [$bs, $bb]) {
@@ -23,7 +23,7 @@ foreach (['mxfp4' => [32, 17], 'nvfp4' => [64, 36]] as $f => [$bs, $bb]) {
     $w = new Quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), $f, [$N, $K]);
     foreach ([1, 5] as $T) {
         $x = nop_rand([$T, $K], 2);
-        $g = new Graph(['y' => new MatMul(new Input('x', DType::Float32, [$T, $K]), new PermuteDims(new Cast($w, DType::Float32), [1, 0]))]);
+        $g = new Graph(['y' => new MatMul(new Input('x', DType::Float32, [$T, $K]), new Permute(new Cast($w, DType::Float32), [1, 0]))]);
         $want = nop_flat((new Project(backend: 'reference'))->compute($g, ['x' => $x])[0]);
         $got = nop_flat((new Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']))->compute($g, ['x' => $x])[0]);
         $m = max(array_map('abs', $want));

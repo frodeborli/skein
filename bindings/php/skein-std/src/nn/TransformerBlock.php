@@ -2,7 +2,7 @@
 namespace Skein\nn;
 
 use Buffers\Tensor;
-use Skein\{Attention, Expression, Gelu, Maximum, Parameter, PermuteDims, Reshape, Silu, Slice};
+use Skein\{Attention, Expression, Gelu, Maximum, Parameter, Permute, Reshape, Silu, Slice};
 use Skein\train\Rng;
 
 /**
@@ -27,8 +27,8 @@ final class TransformerBlock extends Expression
         /* (the starting values drawn in functional\TransformerBlock's order of the old layer: ln1, attn, proj, ln2, fc1, fc2) */
         $this->ln1 = new LayerNorm($dim, $input, name: $n('ln1'));
         $this->attn = new Linear($dim, 3 * $dim, $this->ln1, rng: $rng, name: $n('attn'));
-        $part = fn(int $k) => new PermuteDims(new Reshape(new Slice($this->attn, [[null, null], [null, null], [$k * $d, ($k + 1) * $d]]), [$b, $t, $heads, $hd]), [0, 2, 1, 3]);
-        $a = new Reshape(new PermuteDims(new Attention($part(0), $part(1), $part(2), $masked, null, $causal), [0, 2, 1, 3]), [$b, $t, $d]);
+        $part = fn(int $k) => new Permute(new Reshape(new Slice($this->attn, [[null, null], [null, null], [$k * $d, ($k + 1) * $d]]), [$b, $t, $heads, $hd]), [0, 2, 1, 3]);
+        $a = new Reshape(new Permute(new Attention($part(0), $part(1), $part(2), $masked, null, $causal), [0, 2, 1, 3]), [$b, $t, $d]);
         $this->proj = new Linear($dim, $dim, $a, rng: $rng, name: $n('proj'));
         $a = $dropout > 0 ? new functional\Dropout($this->proj, $dropout, $rng, internal\training()) : $this->proj;
         $x = $input + $a;

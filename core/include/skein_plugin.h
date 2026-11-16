@@ -17,7 +17,8 @@
 extern "C" {
 #endif
 
-#define SKEIN_PLUGIN_ABI_VERSION 5
+#define SKEIN_PLUGIN_ABI_VERSION 6
+
 
 /* ---- programs: what a backend compiles ----
  *
@@ -67,7 +68,7 @@ extern "C" {
 typedef enum sk_program_op {
 	SKOP_RESHAPE, SKOP_PERMUTE_DIMS, SKOP_BROADCAST_TO, SKOP_SLICE, SKOP_PAD, SKOP_FLIP, SKOP_UPDATE_SLICE,
 	SKOP_NEG, SKOP_EXP, SKOP_LOG, SKOP_SQRT, SKOP_SIN, SKOP_RECIPROCAL,
-	SKOP_ADD, SKOP_SUB, SKOP_MUL, SKOP_DIV, SKOP_POW, SKOP_MAXIMUM, SKOP_LESS, SKOP_EQUAL, SKOP_FLOOR_DIVIDE, SKOP_REMAINDER,
+	SKOP_ADD, SKOP_SUB, SKOP_MUL, SKOP_DIV, SKOP_POW, SKOP_MAXIMUM, SKOP_LESS, SKOP_EQUAL, SKOP_FLOOR_DIVIDE, SKOP_REMAINDER, SKOP_FMOD,
 	SKOP_BITWISE_AND, SKOP_BITWISE_OR, SKOP_BITWISE_XOR, SKOP_BITWISE_LEFT_SHIFT, SKOP_BITWISE_RIGHT_SHIFT,
 	SKOP_WHERE, SKOP_CAST, SKOP_SUM, SKOP_MAX, SKOP_PROD, SKOP_MATMUL, SKOP_TAKE, SKOP_FULL, SKOP_ARANGE, SKOP_CONTIGUOUS,
 	SKOP_SCATTER_ADD, SKOP_SHAPE_OF, SKOP_CONCAT, SKOP_COS, SKOP_TANH, SKOP_ERF, SKOP_SIGMOID,
@@ -89,13 +90,14 @@ typedef enum sk_program_op {
 	SKOP_CLAMP,                           /* x limited to [min, max] (attributes; NaN stays NaN): where(x < min, min, where(max < x, max, x)) */
 	SKOP_CALLBACK,                        /* the binding's code on real numbers (sk_callback): no decomposition, no backend claims it; libskein runs the graph
 	                                       * in parts around it and calls it between them, on the binding's thread; its results are RESULT steps */
+	SKOP_TOPK,                            /* the k largest (smallest) along an axis and their indices (attributes k, axis, largest): one node of two results;
+	                                       * its decomposition is TOPK_VALUES and TOPK_INDICES over the operand, which a backend computes with one sort */
 	SKOP_COUNT
 } sk_program_op;
 #define SKOP_FIRST_NAMED SKOP_RMS_NORM
 #define SKOP_IS_NAMED(op) ((op) >= SKOP_FIRST_NAMED && (op) < SKOP_COUNT)
 
 #define SK_DYN 1000          /* shape codes <= -SK_DYN: a dynamic dimension, the operand -v - SK_DYN */
-#define SK_MAX_NDIM 8
 
 typedef enum sk_step_kind { SK_STEP_OP, SK_STEP_INPUT, SK_STEP_PARAM } sk_step_kind;
 

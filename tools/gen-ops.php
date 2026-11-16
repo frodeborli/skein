@@ -55,7 +55,7 @@ foreach (Skein\Op::cases() as $case) {
     $holes = 0;
     foreach ($rf->getParameters() as $i => $p) {
         $type = (string)$p->getType();
-        $isOperand = str_contains($type, 'Skein\Expression') && !$p->isVariadic() && !isset($groups[$op]);
+        $isOperand = str_contains($type, 'Buffers\TensorAggregate') && !$p->isVariadic() && !isset($groups[$op]);
         $enum = $enumOf["$op.{$p->getName()}"] ?? null;
         if ($enum) $type = ($p->allowsNull() ? '?' : '') . $enum;
         elseif ($isOperand) {
@@ -131,7 +131,7 @@ foreach ($classes as $c) {
 $h .= "\nconst ps_op_class ps_op_classes[] = {\n";
 foreach ($classes as $c) $h .= sprintf("\t{ \"Skein\\\\%s\", PS_OP_%s, zif_Skein_%s, 0x%xu, class_Skein_%s_methods, %s, %s },\n", $c['class'], $c['case'], $c['op'], $c['holes'], $c['class'],
     $c['results'] ? "ps_results_{$c['class']}" : 'NULL', $c['groups'] ? "ps_groups_{$c['class']}" : 'NULL');
-$h .= "};\nconst size_t ps_nop_classes = " . count($classes) . ";\n\n";
+$h .= "};\nconst size_t ps_nop_classes = sizeof ps_op_classes / sizeof *ps_op_classes;\n\n";
 $h .= "const ps_op_enum ps_op_enums[] = {\n";
 foreach ($enums as $e => $d) $h .= sprintf("\t{ \"Skein\\\\%s\", { %s, NULL }, { %s, NULL } },\n", $e,
     implode(', ', array_map(fn($k) => "\"$k\"", array_keys($d['cases']))), implode(', ', array_map(fn($v) => "\"$v\"", $d['cases'])));

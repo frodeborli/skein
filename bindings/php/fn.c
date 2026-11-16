@@ -8,7 +8,7 @@
 #include "skein_arginfo.h"
 
 #define MAX_OPERANDS 64
-#define MAXD BUFFERS_MAX_NDIM
+#define MAXD SK_MAX_NDIM
 
 sk_expr *ps_apply1(int op, const ps_operand *ops, uint32_t n, const sk_attr *attrs, size_t nattrs)
 {
@@ -58,7 +58,7 @@ static int dtype_of(zval *operand)
 	return ps_type_of(operand, &dt, &nd, NULL) ? dt : -1;
 }
 
-static bool is_tensorish(zval *v) { return Z_TYPE_P(v) == IS_OBJECT && (ps_is_expr(Z_OBJ_P(v)) || buffers_is_tensor(Z_OBJ_P(v))); }
+static bool is_tensorish(zval *v) { return Z_TYPE_P(v) == IS_OBJECT && instanceof_function(Z_OBJCE_P(v), buffers_get_class(BUFFERS_CE_TENSOR_AGGREGATE)); }
 
 /* the expression of a Tensor or Expression zval (new reference) */
 static sk_expr *expr_of(zval *v)
@@ -243,7 +243,7 @@ ZEND_FUNCTION(Skein_matmul)
 	RETURN_EXPR(r);
 }
 
-FN_BINARY(floor_divide, PS_OP_FloorDivide) FN_BINARY(remainder, PS_OP_Remainder)
+FN_BINARY(floor_divide, PS_OP_FloorDivide) FN_BINARY(remainder, PS_OP_Remainder) FN_BINARY(fmod, PS_OP_Fmod)
 FN_BINARY(bitwise_and, PS_OP_BitwiseAnd) FN_BINARY(bitwise_or, PS_OP_BitwiseOr) FN_BINARY(bitwise_xor, PS_OP_BitwiseXor)
 FN_BINARY(bitwise_left_shift, PS_OP_BitwiseLeftShift) FN_BINARY(bitwise_right_shift, PS_OP_BitwiseRightShift)
 
@@ -348,7 +348,7 @@ static void shape_fn(INTERNAL_FUNCTION_PARAMETERS, int op)
 ZEND_FUNCTION(Skein_reshape) { shape_fn(INTERNAL_FUNCTION_PARAM_PASSTHRU, PS_OP_Reshape); }
 ZEND_FUNCTION(Skein_broadcast_to) { shape_fn(INTERNAL_FUNCTION_PARAM_PASSTHRU, PS_OP_BroadcastTo); }
 
-ZEND_FUNCTION(Skein_permute_dims)
+ZEND_FUNCTION(Skein_permute)
 {
 	zval *a;
 	HashTable *axes;
@@ -365,7 +365,7 @@ ZEND_FUNCTION(Skein_permute_dims)
 	nd = ndim_of(a);
 	for (uint32_t i = 0; i < n; i++) if (nd >= 0 && iv[i] < 0 && iv[i] >= -nd) iv[i] += nd;
 	at = a_ints("axes", iv, n);
-	r = ps_apply1(PS_OP_PermuteDims, &o, 1, &at, 1);
+	r = ps_apply1(PS_OP_Permute, &o, 1, &at, 1);
 	ps_operand_release(&o);
 	RETURN_EXPR(r);
 }
@@ -617,32 +617,21 @@ ZEND_FUNCTION(Skein_take)
 	RETURN_EXPR(r);
 }
 
-/* TopkValues and TopkIndices: one of the two results of the operation topk */
-static void topk_part(INTERNAL_FUNCTION_PARAMETERS, int part)
+static void named(zval *return_value, int op, zval **zs, uint32_t nz, const sk_attr *at, size_t nat, uint32_t nout);
+
+/* Topk: the values and the indices, one node of two results */
+ZEND_FUNCTION(Skein_topk)
 {
 	zval *a;
 	zend_long k, axis = -1;
 	bool largest = true;
-	ps_operand o;
-	sk_attr at[3];
-	sk_value v;
-	sk_expr *out[2];
 
 	ZEND_PARSE_PARAMETERS_START(2, 4) Z_PARAM_ZVAL(a) Z_PARAM_LONG(k) Z_PARAM_OPTIONAL Z_PARAM_LONG(axis) Z_PARAM_BOOL(largest) ZEND_PARSE_PARAMETERS_END();
-	if (!ps_operand_from_zval(a, 1, &o)) RETURN_THROWS();
-	if (!norm_axis(a, &axis, 3)) { ps_operand_release(&o); RETURN_THROWS(); }
-	at[0] = a_int("k", k);
-	at[1] = a_int("axis", axis);
-	at[2] = a_bool("largest", largest);
-	v = ps_operand_value(&o);
-	if (sk_apply(ps_ctx(), PSG(ops)[PS_OP_TOPK], &v, 1, at, 3, out, 2) != SK_OK) { ps_operand_release(&o); ps_throw(); RETURN_THROWS(); }
-	ps_operand_release(&o);
-	sk_expr_release(out[1 - part]);
-	RETURN_EXPR(out[part]);
+	if (!norm_axis(a, &axis, 3)) RETURN_THROWS();
+	zval *zs[1] = { a };
+	sk_attr at[3] = { a_int("k", k), a_int("axis", axis), a_bool("largest", largest) };
+	named(return_value, PS_OP_Topk, zs, 1, at, 3, 2);
 }
-
-ZEND_FUNCTION(Skein_topk_values) { topk_part(INTERNAL_FUNCTION_PARAM_PASSTHRU, 0); }
-ZEND_FUNCTION(Skein_topk_indices) { topk_part(INTERNAL_FUNCTION_PARAM_PASSTHRU, 1); }
 
 /* Dim: dimension $axis of $x (negative: from the end) */
 ZEND_FUNCTION(Skein_dim)
@@ -818,30 +807,179 @@ zend_object *ps_index(zend_object *self, zend_long i)
 	return obj;
 }
 
-zend_result ps_operator_handler(uint8_t opcode, zval *result, zval *op1, zval *op2)
+/* ---- PHP's operators (docs/design/semantics.md; the rules of ext-buffers' docs/arithmetic.md, built lazily) ---- */
+
+enum { CLS_NONE, CLS_BOOL, CLS_INT, CLS_FLOAT };
+static int operand_class(int dt)
 {
-	int op;
+	switch (dt) {
+	case BUFFERS_SCALAR_BOOL: case BUFFERS_DT_BOOL: return CLS_BOOL;
+	case BUFFERS_SCALAR_INT: case BUFFERS_DT_INT8: case BUFFERS_DT_INT16: case BUFFERS_DT_INT32: case BUFFERS_DT_INT64:
+	case BUFFERS_DT_UINT8: case BUFFERS_DT_UINT16: case BUFFERS_DT_UINT32: case BUFFERS_DT_UINT64: return CLS_INT;
+	case BUFFERS_SCALAR_FLOAT: case BUFFERS_DT_FLOAT16: case BUFFERS_DT_BFLOAT16: case BUFFERS_DT_FLOAT32: case BUFFERS_DT_FLOAT64: return CLS_FLOAT;
+	}
+	return CLS_NONE;
+}
+static const char *op_symbol(uint8_t op)
+{
+	switch (op) {
+	case ZEND_ADD: return "+"; case ZEND_SUB: return "-"; case ZEND_MUL: return "*"; case ZEND_DIV: return "/"; case ZEND_MOD: return "%";
+	case ZEND_POW: return "**"; case ZEND_SL: return "<<"; case ZEND_SR: return ">>"; case ZEND_BW_AND: return "&"; case ZEND_BW_OR: return "|";
+	case ZEND_BW_XOR: return "^"; case ZEND_BW_NOT: return "~";
+	}
+	return "?";
+}
+static const char *operand_name(int dt)
+{
+	switch (dt) {
+	case BUFFERS_SCALAR_INT: return "int";
+	case BUFFERS_SCALAR_FLOAT: return "float";
+	case BUFFERS_SCALAR_BOOL: return "bool";
+	}
+	return buffers_dtype_describe(dt) ? buffers_dtype_describe(dt)->name : sk_dtype_name((sk_dtype)dt);
+}
+/* why buffers_dtype_promote() said no: ext-buffers' TypeError, word for word */
+static void promote_error(uint8_t op, int a, int b)
+{
+	int ca = operand_class(a), cb = op == ZEND_BW_NOT ? ca : operand_class(b);
+	const char *sym = op_symbol(op);
+	int bad = ca == CLS_NONE && a >= 0 ? a : cb == CLS_NONE && b >= 0 ? b : -1;
+
+	if (bad >= 0) zend_type_error("Unsupported operand dtype for %s: %s has no arithmetic; convert() it to a numeric dtype first", sym, operand_name(bad));
+	else if (op == ZEND_BW_NOT) zend_type_error("Unsupported operand dtype for ~: %s (integer and Bool tensors only)", operand_name(a));
+	else if ((ca == CLS_BOOL) != (cb == CLS_BOOL)) zend_type_error("Unsupported operand dtypes for %s: %s and %s (Bool combines only with Bool; convert() to an integer dtype)", sym, operand_name(a), operand_name(b));
+	else if (ca == CLS_BOOL) zend_type_error("Unsupported operand dtypes for %s: %s and %s (Bool supports only & | ^ ~; convert() to an integer dtype for arithmetic)", sym, operand_name(a), operand_name(b));
+	else if ((op == ZEND_BW_AND || op == ZEND_BW_OR || op == ZEND_BW_XOR || op == ZEND_SL || op == ZEND_SR) && (ca == CLS_FLOAT || cb == CLS_FLOAT)) zend_type_error("Unsupported operand dtypes for %s: %s and %s (bitwise operators and shifts need integer operands)", sym, operand_name(a), operand_name(b));
+	else zend_type_error("Unsupported operand dtypes for %s: %s and %s have no common dtype; convert() one of them", sym, operand_name(a), operand_name(b));
+}
+static bool int_fits(zend_long v, int dt)
+{
+	switch (dt) {
+	case BUFFERS_DT_INT8: return v >= INT8_MIN && v <= INT8_MAX;
+	case BUFFERS_DT_INT16: return v >= INT16_MIN && v <= INT16_MAX;
+	case BUFFERS_DT_INT32: return v >= INT32_MIN && v <= INT32_MAX;
+	case BUFFERS_DT_UINT8: return v >= 0 && v <= UINT8_MAX;
+	case BUFFERS_DT_UINT16: return v >= 0 && v <= UINT16_MAX;
+	case BUFFERS_DT_UINT32: return v >= 0 && v <= (zend_long)UINT32_MAX;
+	case BUFFERS_DT_UINT64: return v >= 0;
+	}
+	return true;
+}
+static int signed_of(int dt)
+{
+	switch (dt) {
+	case BUFFERS_DT_UINT8: return BUFFERS_DT_INT8;
+	case BUFFERS_DT_UINT16: return BUFFERS_DT_INT16;
+	case BUFFERS_DT_UINT32: return BUFFERS_DT_INT32;
+	case BUFFERS_DT_UINT64: return BUFFERS_DT_INT64;
+	}
+	return dt;
+}
+
+/* the dtype of an operand for buffers_dtype_promote(): BUFFERS_SCALAR_* of a PHP scalar, the node's dtype, or -1 if not declared */
+static int operand_dtype(const ps_operand *o)
+{
+	sk_expr_info info;
+
+	switch (o->kind) {
+	case 1: return BUFFERS_SCALAR_BOOL;
+	case 2: return BUFFERS_SCALAR_INT;
+	case 3: return BUFFERS_SCALAR_FLOAT;
+	}
+	sk_expr_get_info(o->e, &info);
+	return info.dtype < 0 || SK_DTYPE_IS_QUANT(info.dtype) ? -1 : (int)info.dtype;
+}
+
+static sk_expr *cast_to(sk_expr *e, int dt)
+{
+	ps_operand o;
+	sk_attr at = a_dtype("dtype", dt);
+
+	memset(&o, 0, sizeof o);
+	o.e = e;
+	return ps_apply1(PS_OP_Cast, &o, 1, &at, 1);
+}
+
+/* the operation of `op1 opcode op2` (op2 unused for ~); NULL after throwing, or without throwing when an operand is not one Skein takes (PHP's
+ * own TypeError follows). The result has buffers_dtype_promote()'s dtype when the operands' dtypes are declared. */
+static sk_expr *operator_expr(uint8_t opcode, zval *op1, zval *op2)
+{
+	int op, n = opcode == ZEND_BW_NOT ? 1 : 2, dt[2] = { -1, -1 }, rt = -1;
 	ps_operand o[2];
-	sk_expr *r;
+	sk_expr *r = NULL;
 
 	switch (opcode) {
 	case ZEND_ADD: op = PS_OP_Add; break;
 	case ZEND_SUB: op = PS_OP_Sub; break;
 	case ZEND_MUL: op = PS_OP_Mul; break;
 	case ZEND_DIV: op = PS_OP_Div; break;
-	case ZEND_MOD: op = PS_OP_Remainder; break;
+	case ZEND_MOD: op = PS_OP_Fmod; break;
 	case ZEND_POW: op = PS_OP_Pow; break;
-	default: return FAILURE;
+	case ZEND_SL: op = PS_OP_BitwiseLeftShift; break;
+	case ZEND_SR: op = PS_OP_BitwiseRightShift; break;
+	case ZEND_BW_AND: op = PS_OP_BitwiseAnd; break;
+	case ZEND_BW_OR: op = PS_OP_BitwiseOr; break;
+	case ZEND_BW_XOR: op = PS_OP_BitwiseXor; break;
+	case ZEND_BW_NOT: op = PS_OP_BitwiseXor; break;
+	default: return NULL;
 	}
-	if (!ps_operand_from_zval(op1, 0, &o[0])) return FAILURE;
-	if (!ps_operand_from_zval(op2, 0, &o[1])) { release_ops(o, 1); return FAILURE; }
-	if (op == PS_OP_Mul && !o[0].kind && o[1].kind == 2 && o[1].i == -1 && dtype_of(op1) != BUFFERS_DT_BOOL) {
+	if (!ps_operand_from_zval(op1, 0, &o[0])) return NULL;
+	if (n == 2 && !ps_operand_from_zval(op2, 0, &o[1])) { release_ops(o, 1); return NULL; }
+	for (int i = 0; i < n; i++) dt[i] = operand_dtype(&o[i]);
+	if (dt[0] != -1 && (n == 1 || dt[1] != -1)) {
+		rt = buffers_dtype_promote(dt[0], n == 2 ? dt[1] : dt[0], opcode);
+		if (rt < 0) { promote_error(opcode, dt[0], n == 2 ? dt[1] : -1); release_ops(o, n); return NULL; }
+		for (int i = 0; i < n; i++) {
+			if (o[i].kind == 2 && operand_class(rt) == CLS_INT && !int_fits(o[i].i, rt)) {
+				zend_value_error("Operand " ZEND_LONG_FMT " does not fit the dtype %s of the other operand", o[i].i, operand_name(rt));
+				release_ops(o, n);
+				return NULL;
+			}
+		}
+		for (int i = 0; i < n; i++) {   /* a tensor operand in the dtype of the computation (an integer one of `/`: rounded once to the float) */
+			if (!o[i].kind && dt[i] != rt) {
+				sk_expr *c = cast_to(o[i].e, rt);
+				if (!c) { release_ops(o, n); return NULL; }
+				sk_expr_release(o[i].e);
+				o[i].e = c;
+			}
+		}
+	}
+	if (opcode == ZEND_BW_NOT) {   /* ~x: x ^ -1 (an unsigned x through its signed twin, which casts wrap); ~ of a Bool: x ^ true */
+		int st = rt >= 0 ? signed_of(rt) : -1;
+		if (st != rt) {
+			sk_expr *c = cast_to(o[0].e, st);
+			if (!c) { release_ops(o, 1); return NULL; }
+			sk_expr_release(o[0].e);
+			o[0].e = c;
+		}
+		memset(&o[1], 0, sizeof o[1]);
+		if (rt == BUFFERS_DT_BOOL) { o[1].kind = 1; o[1].i = 1; o[1].d = 1; }
+		else { o[1].kind = 2; o[1].i = -1; o[1].d = -1; }
+		r = ps_apply1(op, o, 2, NULL, 0);
+		if (r && st != rt) { sk_expr *c = cast_to(r, rt); sk_expr_release(r); r = c; }
+		release_ops(o, 1);
+		return r;
+	}
+	if (op == PS_OP_Mul && !o[0].kind && o[1].kind == 2 && o[1].i == -1 && dt[0] != BUFFERS_DT_BOOL) {
 		r = ps_apply1(PS_OP_Neg, o, 1, NULL, 0);   /* PHP compiles -$x as $x * -1 */
 	} else {
 		r = ps_apply1(op, o, 2, NULL, 0);
 	}
 	release_ops(o, 2);
-	if (!r) return FAILURE;   /* the exception is pending */
+	return r;
+}
+
+zend_result ps_operator(uint8_t opcode, zval *result, zval *op1, zval *op2)
+{
+	sk_expr *r = operator_expr(opcode, op1, op2);
+
+	if (!r) {
+		/* ext-buffers' convention: a binary operator that threw returns FAILURE (PHP then adds no TypeError of its own; a failed `$a op= ...`
+		 * leaves $a unchanged); the unary ~ returns SUCCESS after throwing (PHP would otherwise add its own error) */
+		if (EG(exception) && opcode == ZEND_BW_NOT) { ZVAL_NULL(result); return SUCCESS; }
+		return FAILURE;
+	}
 	ZVAL_OBJ(result, ps_expr_object_as(r, PS_OP_Add));
 	sk_expr_release(r);
 	return SUCCESS;
@@ -1816,7 +1954,7 @@ ZEND_FUNCTION(Skein_quantize_blocks)
 	buffers_buffer_info bi;
 	sk_dtype_info di;
 	int dt;
-	int64_t last, rows = 1, acc = 1, shape[BUFFERS_MAX_NDIM];
+	int64_t last, rows = 1, acc = 1, shape[SK_MAX_NDIM];
 	uint64_t rb;
 	uint8_t *out;
 
@@ -1827,6 +1965,7 @@ ZEND_FUNCTION(Skein_quantize_blocks)
 	else { zend_argument_value_error(2, "must be \"q8_0\", \"q5_0\" or \"q4_k\""); RETURN_THROWS(); }
 	if (buffers_tensor_get_info(t, &ti) == FAILURE || buffers_buffer_get_info(ti.buffer, &bi) == FAILURE) RETURN_THROWS();
 	if (ti.dtype != BUFFERS_DT_FLOAT32 || !bi.host_accessible || ti.ndim < 1) { zend_argument_type_error(1, "must be a host Float32 Tensor of at least one dimension"); RETURN_THROWS(); }
+	if (ti.ndim > SK_MAX_NDIM) { ps_too_many_dims(ti.ndim); RETURN_THROWS(); }
 	if ((uintptr_t)ti.data % 4) { zend_argument_value_error(1, "must be aligned to 4 bytes (a view at an odd byte offset: pass $t->convert($t->dtype), an aligned copy)"); RETURN_THROWS(); }
 	for (int i = ti.ndim - 1; i >= 0; i--) { if (ti.shape[i] > 1 && ti.strides[i] != acc) { zend_argument_value_error(1, "must be contiguous"); RETURN_THROWS(); } acc *= ti.shape[i]; }
 	if (buffers_buffer_ensure_ready(ti.buffer) == FAILURE) RETURN_THROWS();
@@ -1857,7 +1996,7 @@ ZEND_FUNCTION(Skein_dequantize_blocks)
 	HashTable *shape;
 	buffers_tensor_info ti;
 	buffers_buffer_info bi;
-	int64_t dims[BUFFERS_MAX_NDIM], n = 1, acc = 1;
+	int64_t dims[SK_MAX_NDIM], n = 1, acc = 1;
 	int nd = 0, dt;
 	zval *z;
 	float *out;
@@ -1874,7 +2013,7 @@ ZEND_FUNCTION(Skein_dequantize_blocks)
 	else if (zend_string_equals_literal(fmt, "nvfp4")) dt = SK_NVFP4;
 	else { zend_argument_value_error(2, "must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k, mxfp4, nvfp4"); RETURN_THROWS(); }
 	ZEND_HASH_FOREACH_VAL(shape, z) {
-		if (nd == BUFFERS_MAX_NDIM || Z_TYPE_P(z) != IS_LONG || Z_LVAL_P(z) < 0) { zend_argument_value_error(3, "must be a list of at most %d sizes", BUFFERS_MAX_NDIM); RETURN_THROWS(); }
+		if (nd == SK_MAX_NDIM || Z_TYPE_P(z) != IS_LONG || Z_LVAL_P(z) < 0) { zend_argument_value_error(3, "must be a list of at most %d sizes", SK_MAX_NDIM); RETURN_THROWS(); }
 		dims[nd++] = Z_LVAL_P(z);
 		n *= Z_LVAL_P(z);
 	} ZEND_HASH_FOREACH_END();
@@ -1900,7 +2039,7 @@ ZEND_FUNCTION(Skein_quantized)
 	zend_object *t;
 	zend_string *fmt;
 	HashTable *shape;
-	int64_t dims[BUFFERS_MAX_NDIM];
+	int64_t dims[SK_MAX_NDIM];
 	int nd = 0, dt;
 	zval *z;
 
@@ -1916,7 +2055,7 @@ ZEND_FUNCTION(Skein_quantized)
 	else if (zend_string_equals_literal(fmt, "nvfp4")) dt = SK_NVFP4;
 	else { zend_argument_value_error(2, "must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k, mxfp4, nvfp4"); RETURN_THROWS(); }
 	ZEND_HASH_FOREACH_VAL(shape, z) {
-		if (nd == BUFFERS_MAX_NDIM || Z_TYPE_P(z) != IS_LONG || Z_LVAL_P(z) < 0) { zend_argument_value_error(3, "must be a list of at most %d sizes", BUFFERS_MAX_NDIM); RETURN_THROWS(); }
+		if (nd == SK_MAX_NDIM || Z_TYPE_P(z) != IS_LONG || Z_LVAL_P(z) < 0) { zend_argument_value_error(3, "must be a list of at most %d sizes", SK_MAX_NDIM); RETURN_THROWS(); }
 		dims[nd++] = Z_LVAL_P(z);
 	} ZEND_HASH_FOREACH_END();
 	RETURN_EXPR(ps_quantized_leaf(t, dt, dims, nd));

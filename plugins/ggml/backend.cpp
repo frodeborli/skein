@@ -56,6 +56,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <map>
+#include <array>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -780,7 +781,7 @@ struct Tr {
 	}
 	/* a value of more than 4 dimensions is held as 4, its outermost (all but the last 3) merged (the same memory): only steps that do not tell
 	 * those apart read or make one (reshapes, casts, concat along an inner axis, elementwise operations and broadcasts, their operands broadcast
-	 * to the whole shape first: bcast_nd()), and those that rearrange them themselves (permute_dims: one axis moved at a time; sum, max and prod:
+	 * to the whole shape first: bcast_nd()), and those that rearrange them themselves (permute: one axis moved at a time; sum, max and prod:
 	 * the reduced axes moved innermost; slice and flip: one axis at a time) */
 	bool five_ok(const sk_step &s)
 	{
@@ -811,7 +812,7 @@ struct Tr {
 			}
 			return true;
 		case SKOP_BROADCAST_TO: case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_LESS: case SKOP_EQUAL:
-		case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_COS: case SKOP_RECIPROCAL:
+		case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: case SKOP_FMOD: case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_COS: case SKOP_RECIPROCAL:
 		case SKOP_TANH: case SKOP_ERF: case SKOP_SIGMOID: case SKOP_WHERE:
 			if (s.ndim <= 4) return false;
 			return true;   /* (an operand that does not tile the merged axes: broadcast first, bcast_nd()) */
@@ -1075,6 +1076,7 @@ struct Tr {
 		}
 	}
 	std::set<int32_t> topk_flagged;   /* topk()'s operands whose NaN count is a flag already (its values and indices are two steps) */
+	std::map<std::array<int64_t, 4>, std::pair<ggml_tensor *, ggml_tensor *>> topk_sorted;   /* (operand, k, axis, largest) -> its rows and their argsort: one sort for both parts */
 	/* what step k computes, written out down to its leaves (the program's inputs and captured tensors by their step): two steps of the same key
 	 * hold the same values (a model computes the same positions once per layer) */
 	std::string expr_key(int32_t k, int depth = 0)
@@ -1692,7 +1694,7 @@ bool Tr::step(uint32_t i)
 	bool elementwise = false;
 	if (s.kind == SK_STEP_OP) switch (s.op) {
 	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_LESS: case SKOP_EQUAL: case SKOP_FLOOR_DIVIDE:
-	case SKOP_REMAINDER: case SKOP_WHERE: elementwise = true; break;
+	case SKOP_REMAINDER: case SKOP_FMOD: case SKOP_WHERE: elementwise = true; break;
 	default: break;
 	}
 	if (nd > 4 && elementwise)
@@ -1841,12 +1843,25 @@ bool Tr::step(uint32_t i)
 				int64_t xne[4] = { x->ne[0], x->ne[1], x->ne[2], x->ne[3] };
 				x = select(ggml_add(g, nan01(x), ggml_step(g, ggml_scale_bias(g, ggml_abs(g, x), 1.0f, -FLT_MAX))), filled(xne, 0.0f), x, xne);
 			}
-			if (bits >= 32) { r = as_dt(x, dt); break; }
-			/* 8 and 16 bits: wrapped into the dtype's range, x - M floor((x - lo) / M), in Float32 (exact below 2^24); a float truncated first (out of
-			 * range: unspecified) */
 			if (!from_int && O(0).dt != SK_BOOL) x = ggml_trunc(g, x);
-			float M = (float)(1 << bits), lo = dt == SK_INT8 || dt == SK_INT16 ? -M / 2 : 0.0f;
-			r = as_dt(ggml_sub(g, x, ggml_scale(g, ggml_floor(g, ggml_scale_bias(g, x, 1.0f / M, -lo / M)), M)), dt);
+			if (bits > 32 || dt == SK_UINT32) {   /* (held as I32: a value outside its range cannot be held; an error after the run, as for an input) */
+				int64_t xne[4] = { x->ne[0], x->ne[1], x->ne[2], x->ne[3] };
+				ggml_tensor *hi = ggml_step(g, ggml_scale_bias(g, x, 1.0f / 2147483648.0f, -1.0f + 1.0f / 16777216.0f));   /* x >= 2^31 */
+				ggml_tensor *low = dt == SK_INT64 ? ggml_step(g, ggml_scale_bias(g, x, -1.0f / 2147483648.0f, -1.0f)) : ggml_step(g, ggml_scale(g, x, -1.0f));   /* x < -2^31 (unsigned: x < 0) */
+				bad.push_back({ ggml_sum(g, ggml_add(g, hi, low)), std::string("cast(): a value does not fit ") + sk_dtype_name((sk_dtype)dt) + " as ggml holds it (32 bits)", true });
+				r = as_dt(select(ggml_add(g, hi, low), filled(xne, 0.0f), x, xne), dt);
+				break;
+			}
+			/* wrapped modulo 2^bits (PHP's (int) and then the dtype's width), exactly in Float32: m = x - M floor(x / M) in [0, M) (for 8 and 16 bits exact for
+			 * every x: an integer below 2^24, a multiple of M's divisors above), and for a signed dtype m - M where m >= M / 2 */
+			float M = bits == 32 ? 4294967296.0f : (float)(1 << bits);
+			ggml_tensor *m = ggml_sub(g, x, ggml_scale(g, ggml_floor(g, ggml_scale(g, x, 1.0f / M)), M));
+			if (dt == SK_INT8 || dt == SK_INT16 || dt == SK_INT32) m = ggml_sub(g, m, ggml_scale(g, ggml_floor(g, ggml_scale(g, m, 2.0f / M)), M));
+			if (bits == 32) {   /* (x - 2^32 floor(x / 2^32) is exact only where |x| >= 2^31, x a multiple of 256 there: inside the range x is the value) */
+				int64_t xne[4] = { x->ne[0], x->ne[1], x->ne[2], x->ne[3] };
+				m = select(ggml_step(g, ggml_scale_bias(g, ggml_abs(g, x), 1.0f / 2147483648.0f, -1.0f + 1.0f / 16777216.0f)), m, x, xne);
+			}
+			r = as_dt(m, dt);
 			break;
 		}
 		if (O(0).dt == SK_BOOL) { r = as_dt(f32(O(0).t), dt); break; }
@@ -1916,7 +1931,7 @@ bool Tr::step(uint32_t i)
 			early.insert(r);
 		}
 		break;
-	case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: {   /* q = floor(a / b), corrected so that a - q b has b's sign (and for integers |a - q b| < |b|: the
+	case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: case SKOP_FMOD: {   /* q = floor(a / b), corrected so that a - q b has b's sign (and for integers |a - q b| < |b|: the
 	                                                   * quotient rounded in Float32); the remainder a - q b. Integers in Float32 (exact below 2^24), x / 0 and
 	                                                   * x % 0 of integers 0 (the reference's); of floats as NumPy's (inf, NaN) */
 		ggml_tensor *a = full_f32(O(0).t, ne), *b = full_f32(O(1).t, ne);
@@ -1929,12 +1944,14 @@ bool Tr::step(uint32_t i)
 			q = select(eq0(b), filled(ne, 0.0f), q, ne);
 		}
 		r = s.op == SKOP_FLOOR_DIVIDE ? q : ggml_sub(g, a, ggml_mul(g, q, b));
-		if (ints && s.op == SKOP_REMAINDER) r = select(eq0(b), filled(ne, 0.0f), r, ne);
+		if (s.op == SKOP_FMOD) r = ggml_sub(g, r, ggml_mul(g, ggml_step(g, ggml_neg(g, ggml_mul(g, r, a))), b));   /* (fmod: the dividend's sign; r - b where r and a differ) */
+		if (ints && s.op == SKOP_FMOD && !check) bad.push_back({ ggml_sum(g, eq0(b)), SK_MSG_MODULO_BY_ZERO, true });   /* (an error after the run, ext-buffers' rule) */
+		if (ints && s.op != SKOP_FLOOR_DIVIDE) r = select(eq0(b), filled(ne, 0.0f), r, ne);
 		if (!ints) {   /* (NumPy's divmod where an operand is infinite: x // ±inf is 0, or -1 where the signs differ, and x % ±inf x, or b where they
 		                * differ; ±inf // b and ±inf % b NaN, but for b = 0 (a / 0 as above). NaN stays NaN: 0 x) */
 			ggml_tensor *ib = ggml_step(g, ggml_scale_bias(g, ggml_abs(g, b), 1.0f, -FLT_MAX)), *ia = ggml_step(g, ggml_scale_bias(g, ggml_abs(g, a), 1.0f, -FLT_MAX));
 			ggml_tensor *differ = ggml_step(g, ggml_neg(g, ggml_mul(g, a, b)));   /* (a b < 0; 0 where a is 0 or NaN) */
-			ggml_tensor *at_inf = s.op == SKOP_FLOOR_DIVIDE ? ggml_add(g, ggml_neg(g, differ), ggml_scale(g, a, 0.0f)) : select(differ, b, a, ne);
+			ggml_tensor *at_inf = s.op == SKOP_FLOOR_DIVIDE ? ggml_add(g, ggml_neg(g, differ), ggml_scale(g, a, 0.0f)) : s.op == SKOP_FMOD ? a : select(differ, b, a, ne);   /* (fmod(x, ±inf): x) */
 			r = select(ib, at_inf, r, ne);
 			r = select(ggml_mul(g, ia, ggml_scale_bias(g, eq0(b), -1.0f, 1.0f)), filled(ne, NAN), r, ne);
 		}
@@ -2120,7 +2137,7 @@ bool Tr::step(uint32_t i)
 		ggml_tensor *wt;
 		bool direct = false;   /* the Q8_1 activation's source handed to ggml's integer product, which quantises it itself */
 		int64_t mmq_pad = 0;   /* rows of padding that make a product ggml-cuda's MMQ (Plan::mmq_from) */
-		/* the products of a mixture's chosen experts: matmul(x, permute_dims(cast(take(W, ids, 0)), [0, 2, 1])), W [experts, out, in] (block-quantised
+		/* the products of a mixture's chosen experts: matmul(x, permute(cast(take(W, ids, 0)), [0, 2, 1])), W [experts, out, in] (block-quantised
 		 * on Vulkan, as the product with a dequantised weight below), x [1 or k, 1, in]: ggml_mul_mat_id reads the chosen experts where they are */
 		/* a: the dequantisation of a Q8_1 activation (a model with llama.cpp's numerics). ggml's integer products quantise their activation to Q8_1
 		 * (CUDA, and the CPU's for Q4_0/Q5_0/Q8_0 and Q4_1/Q5_1 weights): of these values that gives back exactly the same q and d, so the weight is
@@ -2151,7 +2168,7 @@ bool Tr::step(uint32_t i)
 				}
 			}
 		}
-		/* b = permute_dims(W, [.., 1, 0]) of a weight (or of its dequantisation): ggml_mul_mat(W, a) reads W as it is */
+		/* b = permute(W, [.., 1, 0]) of a weight (or of its dequantisation): ggml_mul_mat(W, a) reads W as it is */
 		ggml_tensor *post = nullptr;   /* a weight q * g or q / g of a block-quantised q and a scalar g (NVFP4 with its global scale): the product with
 		                                * q, then times or by g (the weight stays in its blocks) */
 		bool post_div = false;
@@ -2494,15 +2511,20 @@ bool Tr::step(uint32_t i)
 		for (int a = 0, j = 0; a < x.ndim; a++) if (a != ax) perm[j++] = a;
 		perm[x.ndim - 1] = ax;
 		for (int a = 0; a < x.ndim; a++) inv[perm[a]] = a;
-		ggml_tensor *xf = f32(cont(O(0).t));
-		if (ax != x.ndim - 1) xf = cont(permute(*this, xf, x.ndim, perm));
+		std::pair<ggml_tensor *, ggml_tensor *> &memo = topk_sorted[{ s.operands[0], k, ax, s.iv[2] }];
+		ggml_tensor *xf = memo.first;
+		if (!xf) {
+			xf = f32(cont(O(0).t));
+			if (ax != x.ndim - 1) xf = cont(permute(*this, xf, x.ndim, perm));
+		}
 		int64_t len = xf->ne[0], rows = ggml_nelements(xf) / len;
 		ggml_tensor *key = ggml_reshape_2d(g, xf, len, rows);
 		if (is_floatish(x.dtype) && !check && topk_flagged.insert(s.operands[0]).second)   /* NaN: the reference orders it the largest, ggml's sort cannot (its
 			* comparisons pass over it); counted in the graph and an error after the run, as an index out of range. (Round 56 put NaN in place with
 			* two selects over the row: 10% of a 27B decode step, whose sampler sorts the vocabulary, round 57) */
 			bad.push_back({ ggml_sum(g, nan01(key)), "topk(): NaN in what it orders (ggml's sort cannot place it; the reference orders it the largest)", true });
-		ggml_tensor *idx = ggml_cont(g, ggml_argsort_top_k(g, s.iv[2] ? key : ggml_neg(g, key), (int)k));   /* I32 [k, rows] */
+		ggml_tensor *idx = memo.second ? memo.second : ggml_cont(g, ggml_argsort_top_k(g, s.iv[2] ? key : ggml_neg(g, key), (int)k));   /* I32 [k, rows] */
+		memo = { xf, idx };
 		r = s.op == SKOP_TOPK_INDICES ? idx : as_dt(ggml_get_rows(g, ggml_reshape_3d(g, xf, 1, len, rows), idx), dt);   /* (per row its own indices: [1, k, rows]) */
 		if (s.op == SKOP_TOPK_INDICES) dt = SK_INT32;
 		if (ax != x.ndim - 1) {
@@ -2897,7 +2919,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		return true;
 	}
 	case SKOP_ROPE: {   /* ggml's ROPE kernel, which computes the angles itself (theta_scale^i, sin and cos in Float32): within rope's contract.
-	                     * rope(permute_dims(X, [0, 2, 1, 3])) whose result only the inverse permutation reads: ROPE of X itself ([D, H, T] in ggml, as it wants) */
+	                     * rope(permute(X, [0, 2, 1, 3])) whose result only the inverse permutation reads: ROPE of X itself ([D, H, T] in ggml, as it wants) */
 		const sk_step &ps = p->steps[s.operands[0]];
 		auto swap12 = [](const sk_step &t) { return t.kind == SK_STEP_OP && t.op == SKOP_PERMUTE_DIMS && t.ndim == 4 && t.iv[0] == 0 && t.iv[1] == 2 && t.iv[2] == 1 && t.iv[3] == 3; };
 		bool perm = swap12(ps) && uses[s.operands[0]] == 1;
@@ -2945,7 +2967,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 	}
 	case SKOP_ROPE_TABLES: {   /* x * cos + rot(x) * sin over the first rotary_dim features, in the dtype of the tables (Float32) */
 		{   /* the whole feature axis: x cos + roll(x) s, s the sin table with rot's signs (the same products, a sign moved; one roll instead of copies and a
-		     * concat). rope(permute_dims(X, [0, 2, 1, 3])) whose result only the inverse permutation reads (the heads of a model): computed in X's layout,
+		     * concat). rope(permute(X, [0, 2, 1, 3])) whose result only the inverse permutation reads (the heads of a model): computed in X's layout,
 		     * the tables broadcast over the heads, so neither permutation copies */
 			int64_t rd0 = attr_i(s, "rotary_dim", 0);
 			bool il = attr_i(s, "interleaved", 0) != 0;
@@ -3330,7 +3352,7 @@ void squeeze(const sk_program *src, Squeezed &q)
 	}
 	auto vec = [&](std::vector<int64_t> v) -> const int64_t * { q.store.push_back(std::move(v)); return q.store.back().data(); };
 	/* a step that cannot be squeezed is left as it is, and so are its operands (it reads their dimensions as its own rank's: round 56, a
-	 * permute_dims of 7 axes read 4 of a squeezed operand and 3 past them): again from the start until none fails */
+	 * permute of 7 axes read 4 of a squeezed operand and 3 past them): again from the start until none fails */
 	for (bool again = true; again;) {
 	again = false;
 	q.steps.assign(src->steps, src->steps + src->nsteps);
@@ -4137,7 +4159,8 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			size_t use = pl->bad_index_what[k].use;
 			double n = 0;
 			for (size_t q = k; q < nb.size() && pl->bad_index_what[q].use == use; q++) n += pl->bad_index_what[q].count ? nb[q] : nb[q] != 0;
-			st = fail(SK_E_VALUE, "%s (%.0f of them); this run's results are not valid", pl->bad_index_msg[use].c_str(), n);
+			if (pl->bad_index_msg[use] == SK_MSG_MODULO_BY_ZERO) st = fail(SK_E_VALUE, "%s", SK_MSG_MODULO_BY_ZERO);   /* (ext-buffers' wording, as every backend) */
+			else st = fail(SK_E_VALUE, "%s (%.0f of them); this run's results are not valid", pl->bad_index_msg[use].c_str(), n);
 			break;
 		}
 	}

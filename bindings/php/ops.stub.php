@@ -41,21 +41,21 @@ enum Reduction: string
  */
 final class Reshape extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x, array $shape) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x, array $shape) {}
 }
 
 /**
- * The operation permute_dims.
+ * The operation permute.
  *
- * One operation: $e->op is Op::PermuteDims; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
+ * One operation: $e->op is Op::Permute; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: exact
  * Gradient: the gradient rearranged back
  * @param array $axes a permutation
  */
-final class PermuteDims extends Operation
+final class Permute extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x, array $axes) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x, array $axes) {}
 }
 
 /**
@@ -69,7 +69,7 @@ final class PermuteDims extends Operation
  */
 final class BroadcastTo extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x, array $shape) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x, array $shape) {}
 }
 
 /**
@@ -82,7 +82,7 @@ final class BroadcastTo extends Operation
  */
 final class Slice extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x, array $ranges) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x, array $ranges) {}
 }
 
 /**
@@ -97,7 +97,7 @@ final class Slice extends Operation
  */
 final class Pad extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x, array $widths, int|float|bool $value = 0) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x, array $widths, int|float|bool $value = 0) {}
 }
 
 /**
@@ -110,7 +110,7 @@ final class Pad extends Operation
  */
 final class Flip extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x, array|int|null $axis = null) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x, array|int|null $axis = null) {}
 }
 
 /**
@@ -124,7 +124,7 @@ final class Flip extends Operation
  */
 final class UpdateSlice extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $values, array $start) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x, \Buffers\TensorAggregate|int|float|bool|string|null $values, array $start) {}
 }
 
 /**
@@ -137,7 +137,7 @@ final class UpdateSlice extends Operation
  */
 final class Neg extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x) {}
 }
 
 /**
@@ -150,7 +150,7 @@ final class Neg extends Operation
  */
 final class Exp extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x) {}
 }
 
 /**
@@ -163,7 +163,7 @@ final class Exp extends Operation
  */
 final class Log extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x) {}
 }
 
 /**
@@ -176,7 +176,7 @@ final class Log extends Operation
  */
 final class Sqrt extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x) {}
 }
 
 /**
@@ -189,7 +189,7 @@ final class Sqrt extends Operation
  */
 final class Sin extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x) {}
 }
 
 /**
@@ -202,7 +202,7 @@ final class Sin extends Operation
  */
 final class Reciprocal extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x) {}
 }
 
 /**
@@ -215,7 +215,7 @@ final class Reciprocal extends Operation
  */
 final class Add extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $a, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $b) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $a, \Buffers\TensorAggregate|int|float|bool|string|null $b) {}
 }
 
 /**
@@ -228,7 +228,7 @@ final class Add extends Operation
  */
 final class Sub extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $a, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $b) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $a, \Buffers\TensorAggregate|int|float|bool|string|null $b) {}
 }
 
 /**
@@ -241,7 +241,7 @@ final class Sub extends Operation
  */
 final class Mul extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $a, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $b) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $a, \Buffers\TensorAggregate|int|float|bool|string|null $b) {}
 }
 
 /**
@@ -254,7 +254,7 @@ final class Mul extends Operation
  */
 final class Div extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $a, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $b) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $a, \Buffers\TensorAggregate|int|float|bool|string|null $b) {}
 }
 
 /**
@@ -267,7 +267,7 @@ final class Div extends Operation
  */
 final class Pow extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $a, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $b) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $a, \Buffers\TensorAggregate|int|float|bool|string|null $b) {}
 }
 
 /**
@@ -280,7 +280,7 @@ final class Pow extends Operation
  */
 final class Maximum extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $a, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $b) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $a, \Buffers\TensorAggregate|int|float|bool|string|null $b) {}
 }
 
 /**
@@ -293,7 +293,7 @@ final class Maximum extends Operation
  */
 final class Less extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $a, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $b) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $a, \Buffers\TensorAggregate|int|float|bool|string|null $b) {}
 }
 
 /**
@@ -306,7 +306,7 @@ final class Less extends Operation
  */
 final class Equal extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $a, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $b) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $a, \Buffers\TensorAggregate|int|float|bool|string|null $b) {}
 }
 
 /**
@@ -319,11 +319,11 @@ final class Equal extends Operation
  */
 final class FloorDivide extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $a, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $b) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $a, \Buffers\TensorAggregate|int|float|bool|string|null $b) {}
 }
 
 /**
- * The result has the sign of the divisor.
+ * The remainder of floor division: the sign of the divisor (Python's %, NumPy's remainder); an integer divisor of 0 gives 0. PHP's % is Fmod.
  *
  * One operation: $e->op is Op::Remainder; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
@@ -332,7 +332,21 @@ final class FloorDivide extends Operation
  */
 final class Remainder extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $a, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $b) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $a, \Buffers\TensorAggregate|int|float|bool|string|null $b) {}
+}
+
+/**
+ * The remainder of truncated division: the sign of the dividend (PHP's %, C's fmod, PyTorch's fmod); exact for floats. An integer divisor of 0
+ * is a DivisionByZeroError ("Modulo by zero") when computed.
+ *
+ * One operation: $e->op is Op::Fmod; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
+ * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
+ * Numerics: exact
+ * Gradient: x: the gradient; y: -gradient * trunc(x / y) (float)
+ */
+final class Fmod extends Operation
+{
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $a, \Buffers\TensorAggregate|int|float|bool|string|null $b) {}
 }
 
 /**
@@ -345,7 +359,7 @@ final class Remainder extends Operation
  */
 final class BitwiseAnd extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $a, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $b) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $a, \Buffers\TensorAggregate|int|float|bool|string|null $b) {}
 }
 
 /**
@@ -358,7 +372,7 @@ final class BitwiseAnd extends Operation
  */
 final class BitwiseOr extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $a, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $b) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $a, \Buffers\TensorAggregate|int|float|bool|string|null $b) {}
 }
 
 /**
@@ -371,7 +385,7 @@ final class BitwiseOr extends Operation
  */
 final class BitwiseXor extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $a, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $b) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $a, \Buffers\TensorAggregate|int|float|bool|string|null $b) {}
 }
 
 /**
@@ -385,7 +399,7 @@ final class BitwiseXor extends Operation
  */
 final class BitwiseLeftShift extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $a, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $b) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $a, \Buffers\TensorAggregate|int|float|bool|string|null $b) {}
 }
 
 /**
@@ -399,7 +413,7 @@ final class BitwiseLeftShift extends Operation
  */
 final class BitwiseRightShift extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $a, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $b) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $a, \Buffers\TensorAggregate|int|float|bool|string|null $b) {}
 }
 
 /**
@@ -412,7 +426,7 @@ final class BitwiseRightShift extends Operation
  */
 final class Where extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $cond, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $a, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $b) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $cond, \Buffers\TensorAggregate|int|float|bool|string|null $a, \Buffers\TensorAggregate|int|float|bool|string|null $b) {}
 }
 
 /**
@@ -431,7 +445,7 @@ final class Where extends Operation
  */
 final class Cast extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x, \Buffers\DType|string $dtype) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x, \Buffers\DType|string $dtype) {}
 }
 
 /**
@@ -444,7 +458,7 @@ final class Cast extends Operation
  */
 final class Sum extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x, array|int|null $axis = null, bool $keepdims = false) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x, array|int|null $axis = null, bool $keepdims = false) {}
 }
 
 /**
@@ -457,7 +471,7 @@ final class Sum extends Operation
  */
 final class Max extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x, array|int|null $axis = null, bool $keepdims = false) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x, array|int|null $axis = null, bool $keepdims = false) {}
 }
 
 /**
@@ -470,7 +484,7 @@ final class Max extends Operation
  */
 final class Prod extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x, array|int|null $axis = null, bool $keepdims = false) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x, array|int|null $axis = null, bool $keepdims = false) {}
 }
 
 /**
@@ -489,7 +503,7 @@ final class Prod extends Operation
  */
 final class MatMul extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $a, \Buffers\Tensor|\Skein\Expression|string|null $b, ?Precision $precision = null) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $a, \Buffers\TensorAggregate|string|null $b, ?Precision $precision = null) {}
 }
 
 /**
@@ -502,7 +516,7 @@ final class MatMul extends Operation
  */
 final class Take extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $indices, int $axis = 0) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x, \Buffers\TensorAggregate|int|float|bool|string|null $indices, int $axis = 0) {}
 }
 
 /**
@@ -529,7 +543,7 @@ final class Full extends Operation
  */
 final class Arange extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|string|null $start, \Buffers\Tensor|\Skein\Expression|int|float|null $stop = null, \Buffers\Tensor|\Skein\Expression|int|float $step = 1, ?\Buffers\DType $dtype = null) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|string|null $start, \Buffers\TensorAggregate|int|float|null $stop = null, \Buffers\TensorAggregate|int|float $step = 1, ?\Buffers\DType $dtype = null) {}
 }
 
 /**
@@ -542,7 +556,7 @@ final class Arange extends Operation
  */
 final class Contiguous extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x) {}
 }
 
 /**
@@ -556,7 +570,7 @@ final class Contiguous extends Operation
  */
 final class ScatterAdd extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $indices, \Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $updates, int $axis = 0) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x, \Buffers\TensorAggregate|int|float|bool|string|null $indices, \Buffers\TensorAggregate|int|float|bool|string|null $updates, int $axis = 0) {}
 }
 
 /**
@@ -569,7 +583,7 @@ final class ScatterAdd extends Operation
  */
 final class ShapeOf extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x) {}
 }
 
 /**
@@ -595,7 +609,7 @@ final class Concat extends Operation
  */
 final class Cos extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x) {}
 }
 
 /**
@@ -608,7 +622,7 @@ final class Cos extends Operation
  */
 final class Tanh extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x) {}
 }
 
 /**
@@ -621,7 +635,7 @@ final class Tanh extends Operation
  */
 final class Erf extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x) {}
 }
 
 /**
@@ -634,7 +648,7 @@ final class Erf extends Operation
  */
 final class Sigmoid extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x) {}
 }
 
 /**
@@ -657,37 +671,7 @@ final class Constant extends Operation
  */
 final class Dim extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $x, int $axis) {}
-}
-
-/**
- * The $k largest ($largest = false: smallest) elements along $axis, in order. Ties are broken by the lower index, as a stable sort does; a NaN
- * counts as greater than every number (the largest are NaNs first, the smallest end with them). Defined for integer and real floating point
- * tensors; $k must not exceed the size of the axis. TopkIndices gives their positions: two operations over the same operand, and a backend
- * that computes both together (ONNX TopK) shares the work.
- *
- * One operation: $e->op is Op::TopkValues; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
- * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
- * Numerics: exact
- * Gradient: scattered to the positions of the k values
- */
-final class TopkValues extends Operation
-{
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x, int $k, int $axis = -1, bool $largest = true) {}
-}
-
-/**
- * The positions (Int64) of the $k largest ($largest = false: smallest) elements along $axis, in the order of TopkValues (ties: the lower index
- * first).
- *
- * One operation: $e->op is Op::TopkIndices; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
- * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
- * Numerics: exact
- * Gradient: none (not differentiable)
- */
-final class TopkIndices extends Operation
-{
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|bool|string|null $x, int $k, int $axis = -1, bool $largest = true) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $x, int $axis) {}
 }
 
 /**
@@ -702,7 +686,7 @@ final class TopkIndices extends Operation
  */
 final class RmsNorm extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $x, \Buffers\Tensor|\Skein\Expression|null $weight = null, float $eps = 1.0E-6, bool $offset = false, bool $castBeforeScale = false) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|null $weight = null, float $eps = 1.0E-6, bool $offset = false, bool $castBeforeScale = false) {}
 }
 
 /**
@@ -715,7 +699,7 @@ final class RmsNorm extends Operation
  */
 final class LayerNorm extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $x, \Buffers\Tensor|\Skein\Expression|null $weight = null, \Buffers\Tensor|\Skein\Expression|null $bias = null, float $eps = 1.0E-5) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|null $weight = null, \Buffers\TensorAggregate|null $bias = null, float $eps = 1.0E-5) {}
 }
 
 /**
@@ -728,7 +712,7 @@ final class LayerNorm extends Operation
  */
 final class Softmax extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $x, int $axis = -1) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $x, int $axis = -1) {}
 }
 
 /**
@@ -741,7 +725,7 @@ final class Softmax extends Operation
  */
 final class Silu extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $x) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $x) {}
 }
 
 /**
@@ -754,7 +738,7 @@ final class Silu extends Operation
  */
 final class Gelu extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $x, bool $approximate = false) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $x, bool $approximate = false) {}
 }
 
 /**
@@ -767,7 +751,7 @@ final class Gelu extends Operation
  */
 final class Softplus extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $x) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $x) {}
 }
 
 /**
@@ -786,7 +770,7 @@ final class Softplus extends Operation
  */
 final class Rope extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $x, \Buffers\Tensor|\Skein\Expression|string|null $positions, float $theta, int $rotaryDim = 0, bool $interleaved = false, array $scaling = array (
+    public function __construct(\Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|string|null $positions, float $theta, int $rotaryDim = 0, bool $interleaved = false, array $scaling = array (
 )) {}
 }
 
@@ -802,7 +786,7 @@ final class Rope extends Operation
  */
 final class RopeTables extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $x, \Buffers\Tensor|\Skein\Expression|string|null $cos, \Buffers\Tensor|\Skein\Expression|string|null $sin, int $rotaryDim = 0, bool $interleaved = false) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|string|null $cos, \Buffers\TensorAggregate|string|null $sin, int $rotaryDim = 0, bool $interleaved = false) {}
 }
 
 /**
@@ -818,7 +802,7 @@ final class RopeTables extends Operation
  */
 final class Attention extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $q, \Buffers\Tensor|\Skein\Expression|string|null $k, \Buffers\Tensor|\Skein\Expression|string|null $v, \Buffers\Tensor|\Skein\Expression|null $masked = null, ?float $scale = null, bool $causal = false) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $q, \Buffers\TensorAggregate|string|null $k, \Buffers\TensorAggregate|string|null $v, \Buffers\TensorAggregate|null $masked = null, ?float $scale = null, bool $causal = false) {}
 }
 
 /**
@@ -840,7 +824,7 @@ final class Attention extends Operation
  */
 final class AttentionKv extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $q, \Buffers\Tensor|\Skein\Expression|string|null $k, \Buffers\Tensor|\Skein\Expression|string|null $v, \Buffers\Tensor|\Skein\Expression|string|null $kCache, \Buffers\Tensor|\Skein\Expression|string|null $vCache, \Buffers\Tensor|\Skein\Expression|string|null $position, int $heads, int $kvHeads, ?float $scale = null, int $window = 0, string $cacheLayout = 'heads', \Buffers\Tensor|\Skein\Expression|null $slots = null) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $q, \Buffers\TensorAggregate|string|null $k, \Buffers\TensorAggregate|string|null $v, \Buffers\TensorAggregate|string|null $kCache, \Buffers\TensorAggregate|string|null $vCache, \Buffers\TensorAggregate|string|null $position, int $heads, int $kvHeads, ?float $scale = null, int $window = 0, string $cacheLayout = 'heads', \Buffers\TensorAggregate|null $slots = null) {}
 }
 
 /**
@@ -859,7 +843,7 @@ final class AttentionKv extends Operation
  */
 final class GatedDeltaRule extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $q, \Buffers\Tensor|\Skein\Expression|string|null $k, \Buffers\Tensor|\Skein\Expression|string|null $v, \Buffers\Tensor|\Skein\Expression|string|null $g, \Buffers\Tensor|\Skein\Expression|string|null $beta, \Buffers\Tensor|\Skein\Expression|string|null $state, ?float $scale = null, bool $l2 = true) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $q, \Buffers\TensorAggregate|string|null $k, \Buffers\TensorAggregate|string|null $v, \Buffers\TensorAggregate|string|null $g, \Buffers\TensorAggregate|string|null $beta, \Buffers\TensorAggregate|string|null $state, ?float $scale = null, bool $l2 = true) {}
 }
 
 /**
@@ -877,7 +861,7 @@ final class GatedDeltaRule extends Operation
  */
 final class CausalConv1d extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $x, \Buffers\Tensor|\Skein\Expression|string|null $state, \Buffers\Tensor|\Skein\Expression|string|null $weight, bool $silu = false) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|string|null $state, \Buffers\TensorAggregate|string|null $weight, bool $silu = false) {}
 }
 
 /**
@@ -891,7 +875,7 @@ final class CausalConv1d extends Operation
  */
 final class MatMulNbits extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $x, \Buffers\Tensor|\Skein\Expression|string|null $b, \Buffers\Tensor|\Skein\Expression|string|null $scales, \Buffers\Tensor|\Skein\Expression|null $zeros, int $n, int $k, int $blockSize = 32) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|string|null $b, \Buffers\TensorAggregate|string|null $scales, \Buffers\TensorAggregate|null $zeros, int $n, int $k, int $blockSize = 32) {}
 }
 
 /**
@@ -912,7 +896,7 @@ final class MatMulNbits extends Operation
  */
 final class AttentionGrad extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $q, \Buffers\Tensor|\Skein\Expression|string|null $k, \Buffers\Tensor|\Skein\Expression|string|null $v, \Buffers\Tensor|\Skein\Expression|string|null $dy, \Buffers\Tensor|\Skein\Expression|null $masked = null, ?float $scale = null, bool $causal = false) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $q, \Buffers\TensorAggregate|string|null $k, \Buffers\TensorAggregate|string|null $v, \Buffers\TensorAggregate|string|null $dy, \Buffers\TensorAggregate|null $masked = null, ?float $scale = null, bool $causal = false) {}
 }
 
 /**
@@ -929,7 +913,7 @@ final class AttentionGrad extends Operation
  */
 final class RmsNormGrad extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $dy, \Buffers\Tensor|\Skein\Expression|string|null $x, \Buffers\Tensor|\Skein\Expression|string|null $weight, float $eps = 1.0E-6, bool $offset = false, bool $castBeforeScale = false) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $dy, \Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|string|null $weight, float $eps = 1.0E-6, bool $offset = false, bool $castBeforeScale = false) {}
 }
 
 /**
@@ -942,7 +926,7 @@ final class RmsNormGrad extends Operation
  */
 final class SoftmaxGrad extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $dy, \Buffers\Tensor|\Skein\Expression|string|null $x, int $axis = -1) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $dy, \Buffers\TensorAggregate|string|null $x, int $axis = -1) {}
 }
 
 /**
@@ -955,7 +939,7 @@ final class SoftmaxGrad extends Operation
  */
 final class SiluGrad extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $dy, \Buffers\Tensor|\Skein\Expression|string|null $x) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $dy, \Buffers\TensorAggregate|string|null $x) {}
 }
 
 /**
@@ -969,7 +953,7 @@ final class SiluGrad extends Operation
  */
 final class RopeGrad extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $dy, \Buffers\Tensor|\Skein\Expression|string|null $x, \Buffers\Tensor|\Skein\Expression|string|null $positions, float $theta, int $rotaryDim = 0, bool $interleaved = false, array $scaling = array (
+    public function __construct(\Buffers\TensorAggregate|string|null $dy, \Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|string|null $positions, float $theta, int $rotaryDim = 0, bool $interleaved = false, array $scaling = array (
 )) {}
 }
 
@@ -987,7 +971,7 @@ final class RopeGrad extends Operation
  */
 final class CrossEntropy extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $input, \Buffers\Tensor|\Skein\Expression|string|null $target, Reduction $reduction = Reduction::Mean, ?int $ignoreIndex = null) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $input, \Buffers\TensorAggregate|string|null $target, Reduction $reduction = Reduction::Mean, ?int $ignoreIndex = null) {}
 }
 
 /**
@@ -1003,7 +987,7 @@ final class CrossEntropy extends Operation
  */
 final class CrossEntropyGrad extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $dy, \Buffers\Tensor|\Skein\Expression|string|null $input, \Buffers\Tensor|\Skein\Expression|string|null $target, Reduction $reduction = Reduction::Mean, ?int $ignoreIndex = null) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $dy, \Buffers\TensorAggregate|string|null $input, \Buffers\TensorAggregate|string|null $target, Reduction $reduction = Reduction::Mean, ?int $ignoreIndex = null) {}
 }
 
 /**
@@ -1021,7 +1005,7 @@ final class CrossEntropyGrad extends Operation
  */
 final class Adamw extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $p, \Buffers\Tensor|\Skein\Expression|string|null $g, \Buffers\Tensor|\Skein\Expression|string|null $m, \Buffers\Tensor|\Skein\Expression|string|null $v, \Buffers\Tensor|\Skein\Expression|string|null $t, \Buffers\Tensor|\Skein\Expression|float $lr = 0.001, \Buffers\Tensor|\Skein\Expression|float $beta1 = 0.9, \Buffers\Tensor|\Skein\Expression|float $beta2 = 0.999, \Buffers\Tensor|\Skein\Expression|float $eps = 1.0E-8, \Buffers\Tensor|\Skein\Expression|float $weightDecay = 0.01) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $p, \Buffers\TensorAggregate|string|null $g, \Buffers\TensorAggregate|string|null $m, \Buffers\TensorAggregate|string|null $v, \Buffers\TensorAggregate|string|null $t, \Buffers\TensorAggregate|float $lr = 0.001, \Buffers\TensorAggregate|float $beta1 = 0.9, \Buffers\TensorAggregate|float $beta2 = 0.999, \Buffers\TensorAggregate|float $eps = 1.0E-8, \Buffers\TensorAggregate|float $weightDecay = 0.01) {}
 }
 
 /**
@@ -1036,7 +1020,7 @@ final class Adamw extends Operation
  */
 final class Shard extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $x, array $axes) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $x, array $axes) {}
 }
 
 /**
@@ -1051,7 +1035,7 @@ final class Shard extends Operation
  */
 final class Philox extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|string|null $seed, \Buffers\Tensor|\Skein\Expression|int|string|null $offset, array $shape) {}
+    public function __construct(\Buffers\TensorAggregate|int|string|null $seed, \Buffers\TensorAggregate|int|string|null $offset, array $shape) {}
 }
 
 /**
@@ -1065,7 +1049,7 @@ final class Philox extends Operation
  */
 final class SetRows extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|string|null $pool, \Buffers\Tensor|\Skein\Expression|string|null $indices, \Buffers\Tensor|\Skein\Expression|string|null $rows) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $pool, \Buffers\TensorAggregate|string|null $indices, \Buffers\TensorAggregate|string|null $rows) {}
 }
 
 /**
@@ -1118,7 +1102,7 @@ final class WhileLoop extends Operation
  */
 final class Cond extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression $pred, callable $true, callable $false, array $operands = array (
+    public function __construct(\Buffers\TensorAggregate $pred, callable $true, callable $false, array $operands = array (
 )) {}
 }
 
@@ -1149,5 +1133,22 @@ final class CustomVjp extends Operation
  */
 final class Clamp extends Operation
 {
-    public function __construct(\Buffers\Tensor|\Skein\Expression|int|float|string|null $x, int|float|null $min = null, int|float|null $max = null) {}
+    public function __construct(\Buffers\TensorAggregate|int|float|string|null $x, int|float|null $min = null, int|float|null $max = null) {}
+}
+
+/**
+ * The k largest (or smallest) along an axis, best first, and their indices (Int64); ties by the lower index; NaN greater than every number.
+ * One node of two results, computed with one sort.
+ *
+ * One operation: $e->op is Op::Topk; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
+ * Its results: ->values, ->indices (each an object of this class; $results has them all by name). The object is the first, ->values.
+ * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
+ * Numerics: exact
+ * Gradient: scattered to the positions of the k values
+ * @property-read Expression $values result 0 ('values' of the operation table)
+ * @property-read Expression $indices result 1 ('indices' of the operation table)
+ */
+final class Topk extends Operation
+{
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x, int $k, int $axis = -1, bool $largest = true) {}
 }

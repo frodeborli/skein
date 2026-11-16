@@ -2,7 +2,7 @@
 use Buffers\{DType, Tensor};
 use Skein\{Graph, Input};
 
-use Skein\{Abs, AddRmsNorm, Argmax, Argmin, Attention, AttentionKv, CacheSet, CacheSetChunk, Cast, CausalConv1d, Cond, CrossEntropy, Cumprod, Cumsum, CustomVjp, Einsum, Elu, Flip, Floor, GatedDeltaRule, Gelu, Iota, L2Normalize, LayerNorm, LeakyRelu, Less, Log1p, LogSoftmax, LogSumExp, LogicalNot, Maximum, Mean, Min, Minimum, PermuteDims, Relu, RepeatInterleave, Reshape, RmsNorm, RopeCosSin, RopeTables, Round, Rsqrt, Silu, Slice, Softmax, Softplus, Sort, Sqrt, StopGradient, Sum, TakeAlongAxis, TrilMask, WhileLoop};
+use Skein\{Abs, AddRmsNorm, Argmax, Argmin, Attention, AttentionKv, CacheSet, CacheSetChunk, Cast, CausalConv1d, Cond, CrossEntropy, Cumprod, Cumsum, CustomVjp, Einsum, Elu, Flip, Floor, GatedDeltaRule, Gelu, Iota, L2Normalize, LayerNorm, LeakyRelu, Less, Log1p, LogSoftmax, LogSumExp, LogicalNot, Maximum, Mean, Min, Minimum, Permute, Relu, RepeatInterleave, Reshape, RmsNorm, RopeCosSin, RopeTables, Round, Rsqrt, Silu, Slice, Softmax, Softplus, Sort, Sqrt, StopGradient, Sum, TakeAlongAxis, TrilMask, WhileLoop};
 use Skein\nn\functional\{Affine, Conv1d, Conv2d, L1Loss, MaxPool2d, MseLoss, NllLoss};
 use Skein\linalg\{Cholesky, Det, Eigvalsh, Svdvals};
 use Skein\fft\{Fft, Irfft, Rfft};
@@ -198,14 +198,14 @@ foreach ([1, 3] as $T) {
         $akv = new AttentionKv($x('q', [1, $T, $H * $D]), $x('k', [1, $T, $Hk * $D]), $x('v', [1, $T, $Hk * $D]), $x('kc', [1, $Hk, $MAX, $D]), $x('vc', [1, $Hk, $MAX, $D]), $x('pos', [1], DType::Int64), $H, $Hk);
         $g = new Graph(['o' => $akv->y, 'kc' => $akv->kCache, 'vc' => $akv->vCache]);
         // the previous formulation: where / one-hot cache writes, attention over the whole cache with a position mask
-        $q4 = new PermuteDims(new Reshape($in['q'], [1, $T, $H, $D]), [0, 2, 1, 3]);
-        $k4 = new PermuteDims(new Reshape($in['k'], [1, $T, $Hk, $D]), [0, 2, 1, 3]);
-        $v4 = new PermuteDims(new Reshape($in['v'], [1, $T, $Hk, $D]), [0, 2, 1, 3]);
+        $q4 = new Permute(new Reshape($in['q'], [1, $T, $H, $D]), [0, 2, 1, 3]);
+        $k4 = new Permute(new Reshape($in['k'], [1, $T, $Hk, $D]), [0, 2, 1, 3]);
+        $v4 = new Permute(new Reshape($in['v'], [1, $T, $Hk, $D]), [0, 2, 1, 3]);
         $positions = new Iota(1, 0, $T) + $pos;
         $kc = $T === 1 ? new CacheSet($in['kc'], $k4, I([$pos])) : new CacheSetChunk($in['kc'], $k4, $positions);
         $vc = $T === 1 ? new CacheSet($in['vc'], $v4, I([$pos])) : new CacheSetChunk($in['vc'], $v4, $positions);
         $mask = new Less(new Reshape($positions, [$T, 1]), new Iota(2, 1, $MAX));   // masked: the keys after each token
-        $want = flat(new Reshape(new PermuteDims(new Attention($q4, $kc, $vc, $mask), [0, 2, 1, 3]), [1, $T, $H * $D]));
+        $want = flat(new Reshape(new Permute(new Attention($q4, $kc, $vc, $mask), [0, 2, 1, 3]), [1, $T, $H * $D]));
         $ref = Skein\internal\reference()->compute($g, $in);
         close(flat($ref[0]), $want, 1e-5, 'output');
         close(flat($ref[1]), flat($kc), 1e-6, 'key cache');

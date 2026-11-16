@@ -7,7 +7,7 @@ if (!in_array('ggml-cuda:0', Skein\backends()['ggml'], true)) die('skip needs gg
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use Skein\{Cast, MatMul, MatMulNbits, PermuteDims};
+use Skein\{Cast, MatMul, MatMulNbits, Permute};
 
 $N = 64; $K = 256; $nb = $K / 32;
 mt_srand(7);
@@ -26,7 +26,7 @@ $x = new Input('x', DType::Float16, ['t', $K]);
 $xq = new Cast(new Cast(new Cast($x, DType::Float32), 'q8_1'), DType::Float16);
 $Bq = Buffer::fromString($qb)->view(DType::UInt4, [$N, $K]);
 $Z = Buffer::fromString($zu4)->view(DType::UInt4, [$N, $nb]);
-$mixed = new Graph(['nbits' => new MatMulNbits($xq, $Bq, $s, $Z, $N, $K, 32), 'loaded' => new MatMul($xq, new PermuteDims(new Cast($W, DType::Float16), [1, 0]))]);
+$mixed = new Graph(['nbits' => new MatMulNbits($xq, $Bq, $s, $Z, $N, $K, 32), 'loaded' => new MatMul($xq, new Permute(new Cast($W, DType::Float16), [1, 0]))]);
 $pm = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0'], numerics: 'mixed');
 foreach ([1, 4, 20] as $T) {
     $xs = []; for ($i = 0; $i < $T * $K; $i++) $xs[] = mt_rand(-1000, 1000) / 250.0;

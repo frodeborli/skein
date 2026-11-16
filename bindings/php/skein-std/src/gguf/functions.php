@@ -3,7 +3,7 @@ namespace Skein\gguf;
 
 use Buffers\{DType, Tensor};
 use Skein\safetensors\Weights as SafetensorsWeights;
-use Skein\{Cast, Contiguous, PermuteDims, Reshape};
+use Skein\{Cast, Contiguous, Permute, Reshape};
 
 /**
  * Writes a GGUF file (version 3, llama.cpp's format). $metadata: key => value, typed as llama.cpp's converter types them: int UINT32 (INT64 if
@@ -131,7 +131,7 @@ function export(SafetensorsWeights $weights, string $dir, string $path, string $
         if ($a === 'llama' && (str_ends_with($g, 'attn_q.weight') || str_ends_with($g, 'attn_k.weight'))) {   /* convert_hf_to_gguf.py's permute: rotate-half pairs to adjacent pairs */
             $n = str_ends_with($g, 'attn_q.weight') ? $heads : $kvHeads;
             [$rows, $cols] = $t->shape->toArray();
-            $t = new Reshape(new PermuteDims(new Reshape($t, [$n, 2, intdiv($rows, 2 * $n), $cols]), [0, 2, 1, 3]), [$rows, $cols]);
+            $t = new Reshape(new Permute(new Reshape($t, [$n, 2, intdiv($rows, 2 * $n), $cols]), [0, 2, 1, 3]), [$rows, $cols]);
         }
         $shape = $t->shape->toArray();
         if (count($shape) === 1) { $tensors[$g] = (new Cast($t, DType::Float32))->compute(); continue; }

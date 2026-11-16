@@ -2,7 +2,7 @@
 namespace Skein\models;
 
 use Buffers\DType;
-use Skein\{BroadcastTo, Cast, Expression, Graph, MatMul, PermuteDims, Reshape, Silu, Softmax, Sum, Take, TopkIndices, TopkValues};
+use Skein\{BroadcastTo, Cast, Expression, Graph, MatMul, Permute, Reshape, Silu, Softmax, Sum, Take, Topk};
 use Buffers\Tensor;
 
 /**
@@ -23,7 +23,7 @@ class Qwen3Moe extends Llama
         $hid = $this->hiddenSize();
         [$b, $t] = [$x->shape[0], $x->shape[1]];   // [B, T, hid]: B and T ints or symbolic (the batch form: B rows of a slot pool)
         $probs = new Softmax(new Cast(new Reshape($this->linear($x, $p . 'gate'), [$b, $t, (int)$c['num_experts']]), DType::Float32), -1);   // [B, T, experts]
-        [$w, $idx] = [new TopkValues($probs, $k, -1), new TopkIndices($probs, $k, -1)];   // [B, T, k]
+        [$w, $idx] = (fn($t) => [$t, $t->indices])(new Topk($probs, $k, -1));   // [B, T, k]
         if ($c['norm_topk_prob'] ?? true) $w = $w / new Sum($w, -1, true);
         $idx = new Reshape($idx, [$b, -1]);
         $e = function (string $n) use ($p, $idx) {   // [B, T * k, out, in]: the chosen experts' rows of the stored tensor (block-quantised or not), then the compute dtype
@@ -32,8 +32,8 @@ class Qwen3Moe extends Llama
         };
         $xb = new Reshape(new BroadcastTo(new Reshape($x, [$b, $t, 1, $hid]), [$b, $t, $k, $hid]), [$b, -1, 1, $hid]);   // each token's activation, once per chosen expert
         $a = fn($v, string $n) => $this->act($v, $this->prefix . $p . "experts.$n.weight");
-        $h = new Silu(new MatMul($a($xb, 'gate_proj'), new PermuteDims($e('gate_proj'), [0, 1, 3, 2]))) * new MatMul($a($xb, 'up_proj'), new PermuteDims($e('up_proj'), [0, 1, 3, 2]));   // [B, T * k, 1, ff]
-        $y = new MatMul($a($h, 'down_proj'), new PermuteDims($e('down_proj'), [0, 1, 3, 2]));   // [B, T * k, 1, hid]
+        $h = new Silu(new MatMul($a($xb, 'gate_proj'), new Permute($e('gate_proj'), [0, 1, 3, 2]))) * new MatMul($a($xb, 'up_proj'), new Permute($e('up_proj'), [0, 1, 3, 2]));   // [B, T * k, 1, ff]
+        $y = new MatMul($a($h, 'down_proj'), new Permute($e('down_proj'), [0, 1, 3, 2]));   // [B, T * k, 1, hid]
         return new Sum(new Reshape($y, [$b, $t, $k, $hid]) * new Reshape(new Cast($w, $this->dtype), [$b, $t, $k, 1]), 2);   // [B, T, hid]
     }
 }

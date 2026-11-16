@@ -7,7 +7,7 @@ Symbolic dimensions, unknown rank and unknown dtype
 require __DIR__ . '/helpers.inc';
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Input, Graph, Op};
-use Skein\{Add, BroadcastTo, Cast, Contiguous, Div, Flip, Less, MatMul, Mul, Neg, Pad, PermuteDims, Reshape, Slice, Sqrt, Sub, Sum, Take, Where};
+use Skein\{Add, BroadcastTo, Cast, Contiguous, Div, Flip, Less, MatMul, Mul, Neg, Pad, Permute, Reshape, Slice, Sqrt, Sub, Sum, Take, Where};
 
 $x = new Input('x', DType::Float32, [null, 3]);
 echo shape($x), $x->ndim, $x->dtype->name, $x->shape->concrete ? ' concrete' : ' symbolic', "\n";
@@ -15,7 +15,7 @@ $d = $x->shape[0];
 echo get_debug_type($d), ' ', $d->op->name, ' ', $d->dtype->name, ' ', $d->ndim, ' ', json_encode($d->attributes), ' ', $d->operands[0] === $x ? 'of x' : '?', ' ', $x->shape[1], "\n";
 echo C($d, ['x' => T(DType::Float32, [5, 3])]), C($x->shape[0], ['x' => T(DType::Float32, [2, 3])]), "\n";
 // unknown dimensions propagate
-echo shape(new Add($x, $x)), shape(new Mul($x, T(DType::Float32, [3]))), shape(new Add($x, T(DType::Float32, [4, 3]))), shape(new Sum($x, 1)), shape(new Sum($x, 0)), shape(new PermuteDims($x, [1, 0])), shape(new MatMul($x, T(DType::Float32, [3, 5]))), shape(new Pad($x, [[1, 1], [0, 0]])), shape(new Flip($x)), shape(new Contiguous($x)), "\n";
+echo shape(new Add($x, $x)), shape(new Mul($x, T(DType::Float32, [3]))), shape(new Add($x, T(DType::Float32, [4, 3]))), shape(new Sum($x, 1)), shape(new Sum($x, 0)), shape(new Permute($x, [1, 0])), shape(new MatMul($x, T(DType::Float32, [3, 5]))), shape(new Pad($x, [[1, 1], [0, 0]])), shape(new Flip($x)), shape(new Contiguous($x)), "\n";
 echo shape(new Slice($x, [[1, 3]])), shape(new Slice($x, [[null, null, 2]])), shape(new Slice($x, [[0, 2], [1, 3]])), shape(new Take($x, T(DType::Int32, [4]), 1)), shape(new Where(T(DType::Bool, [3]), $x, 1.0)), shape(new Cast($x, DType::Int8)), "\n";
 echo shape(new Reshape($x, [-1, 3])), shape(new Reshape($x, [2, 3])), shape(new Reshape($x, [-1])), shape(new Reshape($x, [6, 1])), shape(new BroadcastTo($x, [4, 5, 3])), "\n";
 // the unknown dimension is known when the Input has more information
@@ -39,7 +39,7 @@ echo $z->shape[0]->op->name, ' ', $z->shape[0]->operands[0] === $z ? 'dim of z' 
 $u = new Input('u', DType::Float32);
 echo $u->dtype->name, ' ', E(fn() => $u->ndim), ' | ', E(fn() => $u->shape), "\n";
 echo E(fn() => (new Add($u, 1))->dtype->name), ' ', E(fn() => (new Add($u, $x))->dtype->name), ' ', E(fn() => (new Sum($u))->ndim), ' ', E(fn() => (new Mul($u, $u))->compute(['u' => T(DType::Float32, [2], [3, 4])])), "\n";
-echo E(fn() => new PermuteDims($u, [0])), "\n", E(fn() => new Slice($u, [[0, 1]])), "\n", E(fn() => new Pad($u, [[1, 1]])), "\n", E(fn() => $u[0]), "\n", E(fn() => new Flip($u)), "\n";
+echo E(fn() => new Permute($u, [0])), "\n", E(fn() => new Slice($u, [[0, 1]])), "\n", E(fn() => new Pad($u, [[1, 1]])), "\n", E(fn() => $u[0]), "\n", E(fn() => new Flip($u)), "\n";
 echo E(fn() => (new Sum($u, 0))->compute(['u' => T(DType::Float32, [2, 2], [1, 2, 3, 4])])), E(fn() => (new Reshape($u, [-1, 2]))->ndim), E(fn() => (new MatMul($u, $u))->compute(['u' => T(DType::Float32, [2], [3, 4])])), "\n";
 // an unknown dtype
 $w = new Input('w');
@@ -63,7 +63,7 @@ Int642Int643Int6449
 Dim dim of z Int644
 Float32 Error: The rank of this Expression is unknown | Error: The rank of this Expression is unknown
 "Float32" "Float32" 0 Float32[9.0,16.0]
-ValueError: permute_dims() needs a known rank
+ValueError: permute() needs a known rank
 ValueError: slice() needs a known rank
 ValueError: pad() needs a known rank
 Error: Cannot index an Expression of unknown rank

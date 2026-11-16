@@ -6,7 +6,7 @@ Parameter (numbers training may change; not a hole) and classes that extend Expr
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Expression, Input, Parameter, Graph};
-use Skein\{Add, MatMul, Maximum, PermuteDims};
+use Skein\{Add, MatMul, Maximum, Permute};
 function F(array $v, array $s) { return Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, $s); }
 function J($t) { return json_encode($t->toArray()); }
 /* a layer: x W^T, W ones (or $w); its hole x [any, in] unless given an input (an Expression or the hole's name) */
@@ -17,7 +17,7 @@ final class Lin extends Expression
     {
         $this->weight = new Parameter(F(array_fill(0, $in * $out, $w), [$out, $in]), 'weight');
         $x = $input instanceof Expression ? $input : new Input($input ?? 'x', DType::Float32, [null, $in]);
-        parent::__construct(new MatMul($x, new PermuteDims($this->weight, [1, 0])));
+        parent::__construct(new MatMul($x, new Permute($this->weight, [1, 0])));
     }
 }
 final class Unbuilt extends Expression { public function __construct() {} }
@@ -26,7 +26,7 @@ $h = new Lin(2, 3);
 $h = new Maximum($h, 0.0);           // the first layer is dropped here: its Parameter lives on in the expression
 $y = new Lin(3, 1, $h);
 gc_collect_cycles();
-echo J($y->compute(['x' => F([1, 2], [1, 2])])), ' ', get_class($y), ' ', $y instanceof Buffers\TensorInterface ? 'a TensorInterface' : '?', "\n";
+echo J($y->compute(['x' => F([1, 2], [1, 2])])), ' ', get_class($y), ' ', $y instanceof Buffers\TensorAggregate ? 'a TensorAggregate' : '?', "\n";
 echo get_class($y->operands[0]->operands[0]), ' ', $y->operands[0]->operands[0]->weight->name, "\n";   // walking finds the layer object
 $g = new Graph(['y' => $y]);
 echo json_encode(array_keys($g->inputs)), ' ', json_encode(array_map(fn($p) => $p->name, $g->parameters)), "\n";   // two Parameters named 'weight': no error
@@ -63,7 +63,7 @@ echo memory_get_usage() - $before < 100000 ? "cycles collected\n" : "leaked " . 
 var_dump($y->weight->trainable, $p->update);
 ?>
 --EXPECT--
-[[9]] Lin a TensorInterface
+[[9]] Lin a TensorAggregate
 Lin weight
 ["x"] ["weight","weight"]
 [[18]]

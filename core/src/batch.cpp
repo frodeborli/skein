@@ -99,7 +99,7 @@ struct Walk {
 		};
 		switch (x->op) {
 		case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_RECIPROCAL: case SKOP_COS: case SKOP_TANH: case SKOP_ERF: case SKOP_SIGMOID:
-		case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_LESS: case SKOP_EQUAL: case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER:
+		case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_LESS: case SKOP_EQUAL: case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: case SKOP_FMOD:
 		case SKOP_BITWISE_AND: case SKOP_BITWISE_OR: case SKOP_BITWISE_XOR: case SKOP_BITWISE_LEFT_SHIFT: case SKOP_BITWISE_RIGHT_SHIFT:
 		case SKOP_WHERE: case SKOP_CAST: case SKOP_CONTIGUOUS: case SKOP_SILU: case SKOP_GELU: case SKOP_SOFTPLUS: case SKOP_BROADCAST_TO: {
 			int a = agree(R);
@@ -109,7 +109,7 @@ struct Walk {
 		}
 		case SKOP_PERMUTE_DIMS:
 			for (int k = 0; k < (int)x->iv.size(); k++) if (x->iv[k] == oa[0]) { axis[x] = k; return true; }
-			return refuse(x, "permute_dims loses the batch axis");
+			return refuse(x, "permute loses the batch axis");
 		case SKOP_RESHAPE: {
 			/* rows stay apart when the batch is the leading axis before and after, its size the batch dimension itself (dim(x, axis) of a batched value) */
 			if (oa[0] != 0 || x->iv.empty() || x->iv[0] > -SK_DYN) return refuse(x, "a reshape that does not keep the batch as its leading dimension (dim(x, 0) of the batched value)");
@@ -181,6 +181,13 @@ struct Walk {
 			if (x->iv.size() > 1 && x->iv[1] == oa[0]) return refuse(x, "topk along the batch axis");
 			axis[x] = oa[0];
 			return true;
+		case SKOP_TOPK: {   /* (the named node: its axis an attribute, maybe negative; its results take the axis by SKOP_RESULT) */
+			const sk_attr *at = x->ext ? x->ext->attrs.find("axis") : nullptr;
+			int64_t s = at ? at->u.i : -1, r = x->in[0]->t.ndim;
+			if ((s < 0 ? s + r : s) == oa[0]) return refuse(x, "topk along the batch axis");
+			axis[x] = oa[0];
+			return true;
+		}
 		case SKOP_RMS_NORM: case SKOP_LAYER_NORM: case SKOP_SOFTMAX: case SKOP_MATMUL_NBITS: {
 			int a = oa[0], last = x->in[0]->t.ndim - 1;
 			if (x->op == SKOP_SOFTMAX && x->ext) { const sk_attr *at = x->ext->attrs.find("axis"); int64_t s = at ? at->u.i : -1; last = (int)(s < 0 ? s + x->in[0]->t.ndim : s); }

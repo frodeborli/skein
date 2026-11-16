@@ -7,7 +7,7 @@ cast: integers, floats, bool, complex, low-precision and packed formats
 require __DIR__ . '/helpers.inc';
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Input, Graph};
-use Skein\{Add, Cast, Flip, PermuteDims, Reshape, Slice, Sum};
+use Skein\{Add, Cast, Flip, Permute, Reshape, Slice, Sum};
 
 echo C(new Cast(T(DType::Float32, [4], [1.9, -1.9, 0.5, 300.7]), DType::Int32)), C(new Cast(T(DType::Float64, [3], [255.9, 256.0, -1.0]), DType::UInt8)), C(new Cast(T(DType::Int32, [3], [300, -1, 128]), DType::Int8)), C(new Cast(T(DType::Int8, [2], [-1, 5]), DType::UInt16)), "\n";
 echo C(new Cast(T(DType::Int64, [2], [-1, PHP_INT_MAX]), DType::UInt64)), C(new Cast(T(DType::UInt64, [1], [-1]), DType::Float64)), C(new Cast(T(DType::Int32, [3], [1, 0, -3]), DType::Bool)), C(new Cast(T(DType::Float32, [4], [0.0, -0.0, NAN, 0.1]), DType::Bool)), "\n";
@@ -27,7 +27,7 @@ echo json_encode($r->strides), ' ', $r->buffer->byteLength, "\n";
 // packed inputs
 $buf = Buffer::fromString("\x21\x43\x65\x87");
 $pk = $buf->view(DType::UInt4, [2, 4]);
-echo C($pk), C(new Add($pk, 1)), C(new Reshape($pk, [4, 2])), C(new PermuteDims($pk, [1, 0])), C(new Sum($pk, 1)), C(new Slice($pk, [[1, 2], [1, 3]])), "\n";
+echo C($pk), C(new Add($pk, 1)), C(new Reshape($pk, [4, 2])), C(new Permute($pk, [1, 0])), C(new Sum($pk, 1)), C(new Slice($pk, [[1, 2], [1, 3]])), "\n";
 echo C(new Flip(new Cast($pk, DType::Int4), 1)), "\n";
 // dtype and shape of casts
 $e = new Cast(T(DType::Int8, [2]), DType::Float64);

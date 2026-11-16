@@ -37,8 +37,8 @@ typedef struct {
 	uint64_t *out_res;                 /* per step: the bytes of its results the program returns that are steps of their own (SKOP_RESULT: an optimizer's update, a node of several results) */
 	uint64_t *param_bytes;             /* per param index */
 	uint64_t *param_extra;             /* scratch */
-	bool *folded;                      /* per program step: a constant converted when loading (a cast, reshape or permute_dims of weights; backends fold it) */
-	int32_t *view_of;                  /* per program step: the INPUT step it is a view of (a reshape or permute_dims of an input that no loop or callback
+	bool *folded;                      /* per program step: a constant converted when loading (a cast, reshape or permute of weights; backends fold it) */
+	int32_t *view_of;                  /* per program step: the INPUT step it is a view of (a reshape or permute of an input that no loop or callback
 	                                    * reads: the backend makes a view, no memory of its own; round 58: weights passed as Parameters, inputs of the run,
 	                                    * counted their transposes as activations), else -1. A loop takes its operands into buffers of its own */
 	bool *to_off;                      /* per program step: read by a step of a stage apart (in->off): handed over like a result */
@@ -431,10 +431,10 @@ static void fmt_bytes(char *o, size_t n, uint64_t b)
 /* ---- the plan ---- */
 
 static const char *const op_names[] = {
-	"reshape", "permute_dims", "broadcast_to", "slice", "pad", "flip", "update_slice", "neg", "exp", "log", "sqrt", "sin", "reciprocal", "add", "sub", "mul", "div", "pow", "maximum", "less",
-	"equal", "floor_divide", "remainder", "bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift", "bitwise_right_shift", "where", "cast", "sum", "max", "prod", "matmul", "take",
+	"reshape", "permute", "broadcast_to", "slice", "pad", "flip", "update_slice", "neg", "exp", "log", "sqrt", "sin", "reciprocal", "add", "sub", "mul", "div", "pow", "maximum", "less",
+	"equal", "floor_divide", "remainder", "fmod", "bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift", "bitwise_right_shift", "where", "cast", "sum", "max", "prod", "matmul", "take",
 	"full", "arange", "contiguous", "scatter_add", "shape_of", "concat", "cos", "tanh", "erf", "sigmoid", "external", "result", "input", "constant", "dim", "topk_values", "topk_indices",
-	"rms_norm", "layer_norm", "softmax", "silu", "gelu", "softplus", "rope", "rope_tables", "attention", "attention_kv", "gated_delta_rule", "causal_conv1d", "matmul_nbits", "attention_grad", "rms_norm_grad", "softmax_grad", "silu_grad", "rope_grad", "cross_entropy", "cross_entropy_grad", "adamw", "shard", "philox", "set_rows", "scan", "while_loop", "cond", "custom_vjp", "clamp", "callback"
+	"rms_norm", "layer_norm", "softmax", "silu", "gelu", "softplus", "rope", "rope_tables", "attention", "attention_kv", "gated_delta_rule", "causal_conv1d", "matmul_nbits", "attention_grad", "rms_norm_grad", "softmax_grad", "silu_grad", "rope_grad", "cross_entropy", "cross_entropy_grad", "adamw", "shard", "philox", "set_rows", "scan", "while_loop", "cond", "custom_vjp", "clamp", "callback", "topk"
 };
 _Static_assert(sizeof(op_names) / sizeof(op_names[0]) == SKOP_COUNT, "op_names follows the Op enum");
 

@@ -2,7 +2,7 @@
 namespace Skein\nn;
 
 use Buffers\Tensor;
-use Skein\{Expression, Parameter, MatMul, Add, PermuteDims};
+use Skein\{Expression, Parameter, MatMul, Add, Permute};
 use Skein\train\Rng;
 
 /**
@@ -20,7 +20,7 @@ final class Linear extends Expression
         [$w, $b] = init\linear_weights($in, $out, $rng, $bias);
         $this->weight = new Parameter($w, $name === null ? null : "$name.weight");
         $this->bias = $bias ? new Parameter($b, $name === null ? null : "$name.bias") : null;
-        $chain = [new MatMul(null, new PermuteDims($this->weight, [1, 0]))];
+        $chain = [new MatMul(null, new Permute($this->weight, [1, 0]))];
         if ($bias) $chain[] = new Add(null, $this->bias);
         parent::__construct($input ?? 'x', ...$chain);
     }

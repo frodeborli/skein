@@ -570,7 +570,7 @@ struct Reader {
 				std::vector<int64_t> iv = univs(skj_get(n, "iv") && skj_get(n, "iv")->kind == SKJ_STR ? skj_get(n, "iv")->str : "");
 				skj *fvj = skj_get(n, "fv");
 				double fv = fvj && fvj->kind == SKJ_STR ? unhexf(fvj->str) : 0;
-				if (id == SKOP_INPUT || id == OP_TENSOR || id == SKOP_EXTERNAL || id == SKOP_SCAN || id == OP_TOPK) bad(i, "an operation that is not written this way");
+				if (id == SKOP_INPUT || id == OP_TENSOR || id == SKOP_EXTERNAL || id == SKOP_SCAN) bad(i, "an operation that is not written this way");
 				if (id != SKOP_CONSTANT && id != SKOP_FULL && id != SKOP_ARANGE && id != SKOP_DIM) {   /* the type this libskein infers must be the one written */
 					std::vector<Type> ts;
 					for (sk_expr *e : ops) ts.push_back(e->t);

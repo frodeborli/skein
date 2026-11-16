@@ -458,6 +458,18 @@ PHP_METHOD(Skein_Project, settings)
 	json_out(return_value, json);
 }
 
+PHP_METHOD(Skein_Project, jsonSerialize)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	zend_throw_error(NULL, "a Project is the runtime, not data; explain() describes it");
+}
+
+PHP_METHOD(Skein_Project, __toString)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	zend_call_method_with_0_params(Z_OBJ_P(ZEND_THIS), ps_ce_project, NULL, "explain", return_value);
+}
+
 PHP_METHOD(Skein_Project, explain)
 {
 	zend_object *recipe = NULL;
@@ -657,8 +669,11 @@ void ps_project_minit(void)
 	project_handlers.offset = XtOffsetOf(ps_project, std);
 	project_handlers.free_obj = project_free;
 	project_handlers.clone_obj = NULL;
+	project_handlers.compare = zend_objects_not_comparable;
 	INIT_CLASS_ENTRY(ce, "Skein\\Project", class_Skein_Project_methods);
 	ps_ce_project = zend_register_internal_class_ex(&ce, NULL);
+	ps_ce_project->get_iterator = ps_not_iterable;
+	zend_class_implements(ps_ce_project, 1, php_json_serializable_ce);
 	ps_ce_project->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
 	ps_ce_project->create_object = project_create;
 }

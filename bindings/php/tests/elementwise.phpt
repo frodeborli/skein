@@ -37,7 +37,7 @@ echo C(new Pow(T(DType::UInt8, [1], [2]), T(DType::UInt8, [1], [9]))), "\n";
 $x = T(DType::Int8, [5], [-1, 1, 64, -128, 5]);
 $s = T(DType::Int8, [5], [1, 7, 1, 7, 8]);
 echo C(new BitwiseLeftShift($x, $s)), "\n", C(new BitwiseRightShift($x, $s)), "\n";
-echo C(new BitwiseRightShift(T(DType::Int8, [3], [-128, 64, -1]), T(DType::Int8, [3], [-1, 100, 9]))), "\n";
+echo C(new BitwiseRightShift(T(DType::Int8, [3], [-128, 64, -1]), T(DType::Int8, [3], [0, 100, 9]))), ' ', E(fn() => (new BitwiseLeftShift(T(DType::Int8, [1], [1]), T(DType::Int8, [1], [-1])))->compute()), "\n";
 echo C(new BitwiseLeftShift(T(DType::UInt8, [3], [255, 1, 1]), T(DType::UInt8, [3], [1, 7, 8]))), "\n";
 echo C(new BitwiseAnd(T(DType::UInt8, [2], [12, 10]), T(DType::UInt8, [2], [10, 6]))), C(new BitwiseOr(T(DType::UInt8, [2], [12, 10]), 1)), C(new BitwiseXor(T(DType::Int8, [2], [12, -1]), T(DType::Int8, [2], [10, 5]))), "\n";
 echo C(new BitwiseXor(T(DType::Bool, [4], [true, true, false, false]), T(DType::Bool, [4], [true, false, true, false]))), "\n";
@@ -79,11 +79,11 @@ Int8[-128,127]
 UInt8[144,44]
 Int64[-9223372036854775808]
 Int8[8,-13,-8]
-ValueError: Integers to negative integer powers are not allowed
+ValueError: Negative exponent in an integer power; convert() to a float dtype first
 UInt8[0]
 Int8[-2,-128,-128,0,0]
 Int8[-1,0,32,-1,0]
-Int8[-1,0,-1]
+Int8[-128,0,-1] ArithmeticError: Bit shift by negative number
 UInt8[254,128,0]
 UInt8[8,2]UInt8[13,11]Int8[6,-6]
 Bool[false,true,true,false]

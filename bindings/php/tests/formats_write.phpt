@@ -46,7 +46,7 @@ try { Skein\save(['x' => new Add($x, 1.0)], "$d/bad.safetensors"); } catch (Thro
 /* dtypes safetensors has no name for, stored as bytes with libskein's entry in the metadata (regression: 4-bit dtypes were not restored, their bytes were too few for the shape) */
 Skein\save(['u4' => Buffers\Buffer::fromString("\x21\x43")->view(DType::UInt4, [4]), 'q' => new Quantized(Buffers\Buffer::fromString(str_repeat("\x01", 40))->view(DType::UInt8, [40]), 'q4_1', [2, 32])], "$d/u.safetensors");
 $i = Skein\tensors_info("$d/u.safetensors")['tensors'];
-echo $i['u4']['dtype'], ' ', $i['q']['dtype'], json_encode($i['q']['shape']), ' ', json_encode(Skein\load("$d/u.safetensors")->outputs['u4']->jsonSerialize()), "\n";
+echo $i['u4']['dtype'], ' ', $i['q']['dtype'], json_encode($i['q']['shape']), ' ', json_encode(Skein\load("$d/u.safetensors")->outputs['u4']->getTensor()->jsonSerialize()), "\n";
 
 /* shards of at most 20 kB: three files and the index */
 $big = ['a' => T(DType::Float32, [64, 64]), 'b' => T(DType::Float32, [64, 32]), 'c' => T(DType::Float32, [64, 64], range(1, 4096)), 'd' => T(DType::Int64, [2], [7, 8])];

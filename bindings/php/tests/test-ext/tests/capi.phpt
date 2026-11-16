@@ -22,7 +22,7 @@ echo bgt_promote(DType::Int32, DType::Float32)->name, ' ', bgt_promote(DType::UI
 echo bgt_promote(DType::UInt64, DType::Int8), "\n";
 echo bgt_promote(DType::Float16, DType::BFloat16), "\n";
 --EXPECT--
-83 NULL
+85 NULL
 reshape primitive (x) [shape] 1 Reshape / stablehlo.reshape
 slice primitive (x) [start, stop, step, omit] 1 Slice / stablehlo.slice
 add primitive (a, b) [] 1 Add / stablehlo.add
@@ -32,7 +32,7 @@ scatter_add primitive (x, indices, updates) [axis] 1 ScatterElements add / stabl
 shape_of primitive (x) [] 1 Shape / stablehlo.get_dimension_size
 full primitive () [shape, value, dtype] 1 ConstantOfShape / stablehlo.broadcast_in_dim
 input pseudo () [] 1  / 
-topk primitive (x) [k, axis, largest] 2 TopK / chlo.top_k
+topk named (x) [k, axis, largest] 2 TopK / chlo.top_k
 tensor pseudo () [] 1  / 
 Float32 Int16 Complex128
 Cannot promote UInt64 and Int8: no integer type holds both; cast() both to Float64 (cast($x, DType::Float64)), or one of them to the other's type

@@ -6,7 +6,7 @@ pjrt: the plain StableHLO lowerings that replaced the IREE-era workarounds and r
 <?php
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Graph, Input};
-use Skein\{Arange, Cast, Flip, MatMul, Max, PermuteDims, Pow, Prod, ScatterAdd, ShapeOf, Slice, Sum, Take};
+use Skein\{Arange, Cast, Flip, MatMul, Max, Permute, Pow, Prod, ScatterAdd, ShapeOf, Slice, Sum, Take};
 function T($dt, $shape, $v) { $n = (int)array_product($shape); return Buffer::fromString(pack('e*', ...$v))->view(DType::Float64, [$n])->convert($dt)->buffer->view($dt, $shape); }
 function vals($t) { $t = $t->to(Buffers\CpuDevice::get()); $n = (int)array_product($t->shape->toArray()); return [$t->dtype->name . json_encode($t->shape->toArray()), $n ? array_values(unpack('e*', $t->convert(DType::Float64)->buffer->toString())) : []]; }
 function same($a, $b, $tol) { if (is_nan($a) || is_nan($b)) return is_nan($a) && is_nan($b); if (is_infinite($a) || is_infinite($b)) return $a === $b; return abs($a - $b) <= $tol * \max(1, abs($b)); }
@@ -64,13 +64,13 @@ $bb = $A('b', DType::Float32, [2, 3, 2]); check("matmul of mixed dtypes: matmul 
 // topk: unsigned, narrow integers, long axes (the reductions), NaN and ties
 foreach (['UInt8', 'UInt16', 'UInt32', 'UInt64', 'Int8', 'Int16'] as $d) { $dt = constant(DType::class . "::$d");
   $v = []; for ($i = 0; $i < 600; $i++) $v[] = ($i * 37) % (str_starts_with($d, 'U') ? 251 : 120) - (str_starts_with($d, 'U') ? 0 : 60);
-  foreach ([true, false] as $lg) { $t = (fn($t) => [new Skein\TopkValues($t, 3, -1, $lg), new Skein\TopkIndices($t, 3, -1, $lg)])($A('x', $dt, [2, 300])); check("topk: topk $d long k3 " . ($lg ? 'largest' : 'smallest'), $t, ['x' => T($dt, [2, 300], $v)]);
-    $t = (fn($t) => [new Skein\TopkValues($t, 40, -1, $lg), new Skein\TopkIndices($t, 40, -1, $lg)])($A('x', $dt, [2, 300])); check("topk: topk $d long k40 " . ($lg ? 'largest' : 'smallest'), $t, ['x' => T($dt, [2, 300], $v)]);
-    $t = (fn($t) => [new Skein\TopkValues($t, 5, 0, $lg), new Skein\TopkIndices($t, 5, 0, $lg)])($A('x', $dt, [300, 2])); check("topk: topk $d axis0 k5 " . ($lg ? 'largest' : 'smallest'), $t, ['x' => T($dt, [300, 2], $v)]); } }
+  foreach ([true, false] as $lg) { $t = (fn($t) => (fn($t) => [$t, $t->indices])(new Skein\Topk($t, 3, -1, $lg)))($A('x', $dt, [2, 300])); check("topk: topk $d long k3 " . ($lg ? 'largest' : 'smallest'), $t, ['x' => T($dt, [2, 300], $v)]);
+    $t = (fn($t) => (fn($t) => [$t, $t->indices])(new Skein\Topk($t, 40, -1, $lg)))($A('x', $dt, [2, 300])); check("topk: topk $d long k40 " . ($lg ? 'largest' : 'smallest'), $t, ['x' => T($dt, [2, 300], $v)]);
+    $t = (fn($t) => (fn($t) => [$t, $t->indices])(new Skein\Topk($t, 5, 0, $lg)))($A('x', $dt, [300, 2])); check("topk: topk $d axis0 k5 " . ($lg ? 'largest' : 'smallest'), $t, ['x' => T($dt, [300, 2], $v)]); } }
 foreach (['Float32', 'Float16', 'BFloat16', 'Float64'] as $d) { $dt = constant(DType::class . "::$d");
   $v = []; for ($i = 0; $i < 1000; $i++) $v[] = $i % 97 == 0 ? NAN : ($i % 13 == 0 ? -INF : (($i * 7919) % 50) / 4 - 6);
-  foreach ([true, false] as $lg) { check("topk: topk $d nan long k4 " . ($lg ? 'largest' : 'smallest'), (fn($t) => [new Skein\TopkValues($t, 4, -1, $lg), new Skein\TopkIndices($t, 4, -1, $lg)])($A('x', $dt, [1000])), ['x' => T($dt, [1000], $v)]);
-    check("topk: topk $d nan k20 " . ($lg ? 'largest' : 'smallest'), (fn($t) => [new Skein\TopkValues($t, 20, 1, $lg), new Skein\TopkIndices($t, 20, 1, $lg)])($A('x', $dt, [2, 500])), ['x' => T($dt, [2, 500], $v)]); } }
+  foreach ([true, false] as $lg) { check("topk: topk $d nan long k4 " . ($lg ? 'largest' : 'smallest'), (fn($t) => (fn($t) => [$t, $t->indices])(new Skein\Topk($t, 4, -1, $lg)))($A('x', $dt, [1000])), ['x' => T($dt, [1000], $v)]);
+    check("topk: topk $d nan k20 " . ($lg ? 'largest' : 'smallest'), (fn($t) => (fn($t) => [$t, $t->indices])(new Skein\Topk($t, 20, 1, $lg)))($A('x', $dt, [2, 500])), ['x' => T($dt, [2, 500], $v)]); } }
 // arange in Int32 and Float32 (no 32-bit shortcut)
 check("arange, casts, shape_of: arange", [new Arange(0, 10, 1, DType::Int32), new Arange(-5, 2000000000, 400000000, DType::Int32), new Arange(0, 40000000, 9999999, DType::Float32), new Arange(3, -4, -2, DType::Int64), new Arange(0.5, 3.0, 0.25, DType::Float32)], []);
 // float -> integer casts wrap like the reference
@@ -80,7 +80,7 @@ $z = $A('z', DType::Float32, []);
 check("arange, casts, shape_of: shape_of 0-d", [new ShapeOf($z), new ShapeOf($X)], ['z' => T(DType::Float32, [], [1]), 'x' => $xv]);
 // take and scatter_add along an empty axis (regression: the gather of a slice of 1 from an axis of 0 did not compile)
 $e = $A('e', DType::Float32, [0, 3]); $ev = Buffer::fromString('')->view(DType::Float32, [0, 3]); $ei = $A('n', DType::Int64, [0]);
-check("empty axis: take, scatter_add", [new Take($e, $ei), new ScatterAdd($e, $ei, new Take($e, $ei) + 1.0), new Take(new PermuteDims($e, [1, 0]), $ei, 1)], ['e' => $ev, 'n' => Buffer::fromString('')->view(DType::Int64, [0])]);
+check("empty axis: take, scatter_add", [new Take($e, $ei), new ScatterAdd($e, $ei, new Take($e, $ei) + 1.0), new Take(new Permute($e, [1, 0]), $ei, 1)], ['e' => $ev, 'n' => Buffer::fromString('')->view(DType::Int64, [0])]);
 $ej = $A('j', DType::Int64, [2]);
 check("empty axis: an index", [new Take($e, $ej)], ['e' => $ev, 'j' => T(DType::Int64, [2], [0, 1])]);
 foreach ($groups as $g => $bad) echo $g, ': ', $bad ? implode('; ', $bad) : 'as the reference', "\n";

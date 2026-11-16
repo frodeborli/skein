@@ -36,7 +36,7 @@ struct G : Builder {
 		std::vector<int64_t> p;
 		for (int a = 0; a < nd; a++) p.push_back(a);
 		std::swap(p[(size_t)nd - 1], p[(size_t)nd - 2]);
-		return permute_dims(x, p);
+		return permute(x, p);
 	}
 	/* g summed down to the shape of target (the inverse of broadcasting: leading axes away, axes of 1 kept) */
 	Ref unbroadcast(Ref g, const Ref &target)
@@ -75,6 +75,7 @@ const char *grad_contract(int op)
 	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: return "the partial derivatives, summed over broadcast axes (float)";
 	case SKOP_MAXIMUM: return "to the larger operand, to x on ties";
 	case SKOP_REMAINDER: return "x: the gradient; y: -gradient * floor(x / y) (float)";
+	case SKOP_FMOD: return "x: the gradient; y: -gradient * trunc(x / y) (float)";
 	case SKOP_WHERE: return "a where cond is true, b where false; cond: none";
 	case SKOP_CAST: return "float to float: cast back; to Q8_1: straight-through; from a block-quantised weight: none (frozen); integers, Bool: none";
 	case SKOP_SUM: return "broadcast back";
@@ -120,7 +121,7 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 	case SKOP_PERMUTE_DIMS: {
 		std::vector<int64_t> inv(x->iv.size());
 		for (size_t a = 0; a < x->iv.size(); a++) inv[(size_t)x->iv[a]] = (int64_t)a;
-		if (diff(0)) out[0] = b.permute_dims(g, inv);
+		if (diff(0)) out[0] = b.permute(g, inv);
 		break;
 	}
 	case SKOP_FLIP: {
@@ -205,7 +206,7 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 	case SKOP_TANH: if (diff(0)) out[0] = b.mul(g, b.sub(1.0, b.mul(y, y))); break;
 	case SKOP_SIGMOID: if (diff(0)) out[0] = b.mul(g, b.mul(y, b.sub(1.0, y))); break;
 	case SKOP_ERF: if (diff(0)) out[0] = b.mul(g, b.mul(b.un("exp", b.un("neg", b.mul(in(0), in(0)))), 1.1283791670955126 /* 2 / sqrt(pi) */)); break;
-	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_REMAINDER: {
+	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_REMAINDER: case SKOP_FMOD: {
 		Ref a = in(0), c = in(1), ga, gc;
 		/* (operands of another dtype than the result's: the derivatives in the result's, as the operation computed; pow's c - 1 in a Float16 c
 		 * lost bits) */
@@ -221,6 +222,7 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 		case SKOP_POW: ga = b.mul(g, b.mul(c, b.bin("pow", a, b.sub(c, 1.0)))); gc = b.mul(g, b.mul(y, b.un("log", a))); break;
 		case SKOP_MAXIMUM: { Ref lt = b.less(a, c); ga = b.where(lt, 0.0, g); gc = b.where(lt, g, 0.0); break; }
 		case SKOP_REMAINDER: ga = g; gc = b.un("neg", b.mul(g, b.bin("floor_divide", a, c))); break;
+		case SKOP_FMOD: ga = g; gc = b.un("neg", b.mul(g, b.div(b.sub(a, y), c))); break;   /* trunc(x / y) = (x - fmod(x, y)) / y */
 		}
 		if (diff(0)) out[0] = b.cast(b.unbroadcast(ga, a), grad_dtype(x->in[0]->t.dtype));
 		if (diff(1)) out[1] = b.cast(b.unbroadcast(gc, c), grad_dtype(x->in[1]->t.dtype));
@@ -324,14 +326,14 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 		perm.push_back(ax);
 		for (int a = 0; a < nd; a++) inv[(size_t)perm[(size_t)a]] = a;
 		Ref z = b.zeros(in(0)), ip = idx, gp = g;
-		if (ax != nd - 1) { z = b.permute_dims(z, perm); ip = b.permute_dims(idx, perm); gp = b.permute_dims(g, perm); }
+		if (ax != nd - 1) { z = b.permute(z, perm); ip = b.permute(idx, perm); gp = b.permute(g, perm); }
 		Items zd = b.dims(z);
 		Ref z2 = b.reshape(z, { Item(-1), zd[(size_t)nd - 1] });
 		Items d2 = b.dims(z2);
 		Ref rowoff = b.mul(b.reshape(b.arange(0, d2[0].opd(), 1, SK_INT64), { d2[0], Item(1) }), d2[1].opd());
 		Ref pos = b.reshape(b.add(b.cast(b.reshape(ip, { Item(-1), Item(x->iv[0]) }), SK_INT64), rowoff), { Item(-1) });
 		Ref y2 = b.reshape(b.apply("scatter_add", { b.reshape(z2, { Item(-1) }), pos, b.reshape(gp, { Item(-1) }) }, { Builder::a_int("axis", 0) }), zd);
-		out[0] = ax != nd - 1 ? b.permute_dims(y2, inv) : y2;
+		out[0] = ax != nd - 1 ? b.permute(y2, inv) : y2;
 		break;
 	}
 	default:
@@ -505,7 +507,8 @@ extern "C" SK_API const char *sk_op_gradient(sk_context *ctx, sk_op_id op)
 {
 	(void)ctx;
 	if (op < 0 || op >= OP_REGISTRY_COUNT) return "";
-	if (op >= SKOP_COUNT) return !strcmp(op_names[op], "topk") ? grad_contract(SKOP_TOPK_VALUES) : "none (a constant)";
+	if (op >= SKOP_COUNT) return "none (a constant)";
+	if (op == SKOP_TOPK) return grad_contract(SKOP_TOPK_VALUES);
 	return grad_contract(op);
 }
 

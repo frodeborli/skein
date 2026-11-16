@@ -60,6 +60,7 @@ const NOp &nop(int op)
 		{ "custom_vjp", 0, 1u << 20, 0, { { "nout", SK_ATTR_INT, 0, true } } },   /* (made by sk_custom_vjp) */
 		{ "clamp", 1, 1, 1, { { "min", SK_ATTR_FLOAT, -INFINITY, false }, { "max", SK_ATTR_FLOAT, INFINITY, false } } },
 		{ "callback", 0, 1u << 20, 0, { { "nout", SK_ATTR_INT, 0, true } } },   /* (made by sk_callback) */
+		{ "topk", 1, 1, 2, { { "k", SK_ATTR_INT, 0, true }, { "axis", SK_ATTR_INT, -1, false }, { "largest", SK_ATTR_BOOL, 1, false } } },
 	};
 	return t[op - SKOP_FIRST_NAMED];
 }
@@ -168,6 +169,15 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		return false;
 	}
 	switch (op) {
+	case SKOP_TOPK: {   /* the types of the two primitives it decomposes into */
+		Type v, ix;
+		Err e;
+		const int64_t iv[3] = { attr_i(at, "k"), attr_i(at, "axis"), attr_i(at, "largest") };
+		if (!infer(SKOP_TOPK_VALUES, iv, 3, -1, &x->t, 1, &v, &e) || !infer(SKOP_TOPK_INDICES, iv, 3, -1, &x->t, 1, &ix, &e)) { fail_err(e); return false; }
+		outs.push_back(v);
+		outs.push_back(ix);
+		return true;
+	}
 	case SKOP_CLAMP:
 		if (x->t.dtype >= 0 && x->t.dtype == SK_BOOL) { fail(SK_E_TYPE, "clamp(): x must be numbers, not Bool"); return false; }
 		if (attr_f(at, "min") > attr_f(at, "max")) { fail(SK_E_VALUE, "clamp(): min %g is above max %g", attr_f(at, "min"), attr_f(at, "max")); return false; }
@@ -448,7 +458,7 @@ Ref attention(Dec &b, const Ref &q, const Ref &k, const Ref &v, const Ref *mask,
 	int64_t g = hq / hk;
 	int in = dtype(q);
 	Ref q5 = b.reshape(q, { bb, hk, g, tq, d });
-	Ref k5 = b.permute_dims(b.reshape(k, { bb, hk, 1, s, d }), { 0, 1, 2, 4, 3 });
+	Ref k5 = b.permute(b.reshape(k, { bb, hk, 1, s, d }), { 0, 1, 2, 4, 3 });
 	int c = compute_of(in);
 	Ref sc = b.mul(b.cast(b.matmul(q5, k5), c), scale);
 
@@ -480,24 +490,37 @@ std::vector<Ref> attention_kv_slots(Dec &b, const std::vector<Ref> &o, const Att
 	auto write = [&](const Ref &x, const Ref &pool) {
 		Ref c = b.take(pool, slots, 0);                                                       /* [B, ..]: the rows' caches */
 		Ref g = b.take(b.reshape(x, { bt, hk, d }), src, 0);                                  /* [B, MAX, Hk, D] */
-		if (!bypos) g = b.permute_dims(g, { 0, 2, 1, 3 });
+		if (!bypos) g = b.permute(g, { 0, 2, 1, 3 });
 		Ref m = bypos ? b.reshape(inw, { bb, mx, 1, 1 }) : b.reshape(inw, { bb, 1, mx, 1 });
 		return b.where(m, g, c);
 	};
 	Ref kc = write(k, kp), vc = write(v, vp);
-	Ref kh = bypos ? b.permute_dims(kc, { 0, 2, 1, 3 }) : kc, vh = bypos ? b.permute_dims(vc, { 0, 2, 1, 3 }) : vc;
+	Ref kh = bypos ? b.permute(kc, { 0, 2, 1, 3 }) : kc, vh = bypos ? b.permute(vc, { 0, 2, 1, 3 }) : vc;
 	Ref qp = b.add(b.reshape(p, { bb, 1, 1, 1 }), b.iota(4, 2, t)), km = b.iota(4, 3, mx);
 	Ref mask = b.less(qp, km);                                                               /* [B, 1, T, MAX]: masked, the keys after the token */
 	if (int64_t w = attr_i(at, "window")) mask = b.bin("bitwise_or", mask, b.less(km, b.sub(qp, w - 1)));   /* and those window or more before it */
-	Ref q4 = b.permute_dims(b.reshape(q, { bb, t, h, d }), { 0, 2, 1, 3 });
+	Ref q4 = b.permute(b.reshape(q, { bb, t, h, d }), { 0, 2, 1, 3 });
 	std::vector<sk_attr> sa{ Builder::a_float("scale", attr_f(at, "scale")) };
 	Ref a = b.apply("attention", { q4, kh, vh, mask }, sa);
-	return { b.reshape(b.permute_dims(a, { 0, 2, 1, 3 }), { bb, t, Item(h * d) }), b.apply("set_rows", { kp, slots, kc }), b.apply("set_rows", { vp, slots, vc }) };
+	return { b.reshape(b.permute(a, { 0, 2, 1, 3 }), { bb, t, Item(h * d) }), b.apply("set_rows", { kp, slots, kc }), b.apply("set_rows", { vp, slots, vc }) };
 }
 
 std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const AttrList &at)
 {
 	switch (op) {
+	case SKOP_TOPK: {   /* the two primitives over the operand (the axis made non-negative); a backend computes both with one sort */
+		int nd = ndim(o[0]);
+		int64_t ax = attr_i(at, "axis");
+		if (ax < 0 && nd > 0) ax += nd;
+		const int64_t iv[3] = { attr_i(at, "k"), ax, attr_i(at, "largest") };
+		Operand in;
+		in.e = o[0].p;
+		sk_expr *v = build(b.ctx, SKOP_TOPK_VALUES, &in, 1, iv, 3, 0, -1);
+		if (!v) raise_last();
+		sk_expr *ix = build(b.ctx, SKOP_TOPK_INDICES, &in, 1, iv, 3, 0, -1);
+		if (!ix) { sk_expr_release(v); raise_last(); }
+		return { Ref(v), Ref(ix) };
+	}
 	case SKOP_RMS_NORM: return { rms_norm(b, o[0], o.size() > 1 ? &o[1] : nullptr, attr_f(at, "eps"), attr_i(at, "offset"), attr_i(at, "cast_before_scale")) };
 	case SKOP_LAYER_NORM: {
 		int in = dtype(o[0]), f = compute_of(in);
@@ -633,17 +656,17 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		int64_t h = attr_i(at, "heads"), hk = attr_i(at, "kv_heads"), d = b.known(qd[2], "the feature dimension of q") / h;
 		bool bypos = attr_i(at, "cache_layout") == 1;   /* positions: the caches [B, MAX, Hk, D], a position's keys of all heads together (llama.cpp's) */
 		Item bb = qd[0], t = qd[1], mx = bypos ? cd[1] : cd[2];
-		Ref q4 = b.permute_dims(b.reshape(q, { bb, t, h, d }), { 0, 2, 1, 3 });
+		Ref q4 = b.permute(b.reshape(q, { bb, t, h, d }), { 0, 2, 1, 3 });
 		Ref p = b.reshape(pos, {});
 		Ref kc2, vc2, kh, vh;
 		if (bypos) {
 			kc2 = b.update_slice(kc, b.reshape(k, { bb, t, hk, d }), { 0, Item(p), 0, 0 });
 			vc2 = b.update_slice(vc, b.reshape(v, { bb, t, hk, d }), { 0, Item(p), 0, 0 });
-			kh = b.permute_dims(kc2, { 0, 2, 1, 3 });
-			vh = b.permute_dims(vc2, { 0, 2, 1, 3 });
+			kh = b.permute(kc2, { 0, 2, 1, 3 });
+			vh = b.permute(vc2, { 0, 2, 1, 3 });
 		} else {
-			Ref k4 = b.permute_dims(b.reshape(k, { bb, t, hk, d }), { 0, 2, 1, 3 });
-			Ref v4 = b.permute_dims(b.reshape(v, { bb, t, hk, d }), { 0, 2, 1, 3 });
+			Ref k4 = b.permute(b.reshape(k, { bb, t, hk, d }), { 0, 2, 1, 3 });
+			Ref v4 = b.permute(b.reshape(v, { bb, t, hk, d }), { 0, 2, 1, 3 });
 			kh = kc2 = b.update_slice(kc, k4, { 0, 0, Item(p), 0 });
 			vh = vc2 = b.update_slice(vc, v4, { 0, 0, Item(p), 0 });
 		}
@@ -652,7 +675,7 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		if (int64_t w = attr_i(at, "window")) mask = b.bin("bitwise_or", mask, b.less(km, b.sub(qp, w - 1)));   /* and when p + i - m >= window */
 		std::vector<sk_attr> sa{ Builder::a_float("scale", attr_f(at, "scale")) };
 		Ref a = b.apply("attention", { q4, kh, vh, mask }, sa);
-		return { b.reshape(b.permute_dims(a, { 0, 2, 1, 3 }), { bb, t, Item(h * d) }), kc2, vc2 };
+		return { b.reshape(b.permute(a, { 0, 2, 1, 3 }), { bb, t, Item(h * d) }), kc2, vc2 };
 	}
 	case SKOP_GATED_DELTA_RULE: {
 		Ref q = o[0], k = o[1], v = o[2], g = o[3], beta = o[4], st = o[5];
@@ -685,12 +708,12 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		q = b.cast(q, f);
 		k = b.cast(k, f);
 		if (l2) { q = b.l2(q); k = b.l2(k); }
-		auto to = [&](const Ref &x) { return b.permute_dims(b.cast(x, f), { 0, 2, 1, 3 }); };
+		auto to = [&](const Ref &x) { return b.permute(b.cast(x, f), { 0, 2, 1, 3 }); };
 		q = b.mul(to(q), scale);
 		k = to(k);
 		v = to(v);
-		g = b.permute_dims(b.cast(g, f), { 0, 2, 1 });
-		beta = b.permute_dims(b.cast(beta, f), { 0, 2, 1 });
+		g = b.permute(b.cast(g, f), { 0, 2, 1 });
+		beta = b.permute(b.cast(beta, f), { 0, 2, 1 });
 		Ref vb = b.mul(v, b.reshape(beta, { bb, h, t, 1 }));
 		Ref kb = b.mul(k, b.reshape(beta, { bb, h, t, 1 }));
 		Ref upper = b.reshape(b.cast(b.less(b.iota(2, 0, t), b.add(b.iota(2, 1, t), 1)), f), { 1, 1, t, t });
@@ -699,21 +722,21 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		Ref strict = b.less(b.iota(2, 1, t), b.add(b.iota(2, 0, t), 0));
 		Ref diff = b.sub(b.reshape(gc, { bb, h, t, 1 }), b.reshape(gc, { bb, h, 1, t }));
 		Ref decay = b.ex(b.where(lower, diff, -INFINITY));
-		Ref nil = b.neg(b.where(strict, b.mul(b.matmul(kb, b.permute_dims(k, { 0, 1, 3, 2 })), decay), 0.0));
+		Ref nil = b.neg(b.where(strict, b.mul(b.matmul(kb, b.permute(k, { 0, 1, 3, 2 })), decay), 0.0));
 		Ref eye = b.cast(b.equal(b.iota(2, 0, t), b.iota(2, 1, t)), f);
 		Ref m = b.add(eye, nil), pw = nil;
 		for (int64_t e = 2; e < t; e *= 2) { pw = b.matmul(pw, pw); m = b.matmul(m, b.add(eye, pw)); }
 		Ref value = b.matmul(m, vb);
 		Ref kcum = b.matmul(m, b.mul(kb, b.reshape(b.ex(gc), { bb, h, t, 1 })));
-		Ref attn = b.mul(b.matmul(q, b.permute_dims(k, { 0, 1, 3, 2 })), decay);
+		Ref attn = b.mul(b.matmul(q, b.permute(k, { 0, 1, 3, 2 })), decay);
 		Ref vnew = b.sub(value, b.matmul(kcum, st));
 		Ref out = b.add(b.matmul(b.mul(q, b.reshape(b.ex(gc), { bb, h, t, 1 })), st), b.matmul(attn, vnew));
 		std::vector<Range> lr = b.all(2);
 		lr.push_back(b.rng(-1, bld::Bound()));
 		Ref lastg = b.slice(gc, lr);
 		Ref s = b.add(b.mul(st, b.reshape(b.ex(lastg), { bb, h, 1, 1 })),
-			b.matmul(b.permute_dims(b.mul(k, b.reshape(b.ex(b.sub(lastg, gc)), { bb, h, t, 1 })), { 0, 1, 3, 2 }), vnew));
-		return { b.permute_dims(out, { 0, 2, 1, 3 }), s };
+			b.matmul(b.permute(b.mul(k, b.reshape(b.ex(b.sub(lastg, gc)), { bb, h, t, 1 })), { 0, 1, 3, 2 }), vnew));
+		return { b.permute(out, { 0, 2, 1, 3 }), s };
 	}
 	case SKOP_CAUSAL_CONV1D: {
 		const Ref &x = o[0], &st = o[1], &w = o[2];
@@ -738,7 +761,7 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 			rs.push_back(b.rng(1, kk));
 			return { b.reshape(act ? b.silu(acc) : acc, { bb, 1, c }), b.slice(win, rs) };
 		}
-		Ref win = b.concat({ st, b.permute_dims(x, { 0, 2, 1 }) }, 2);   /* [B, C, K-1+T] */
+		Ref win = b.concat({ st, b.permute(x, { 0, 2, 1 }) }, 2);   /* [B, C, K-1+T] */
 		Ref w3 = b.reshape(w, { 1, c, kk });
 		Ref acc;
 		for (int64_t j = 0; j < kk; j++) {
@@ -750,7 +773,7 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		}
 		std::vector<Range> rs = two;
 		rs.push_back(b.rng(t, plus(kk - 1)));
-		return { b.permute_dims(act ? b.silu(acc) : acc, { 0, 2, 1 }), b.slice(win, rs) };
+		return { b.permute(act ? b.silu(acc) : acc, { 0, 2, 1 }), b.slice(win, rs) };
 	}
 	case SKOP_MATMUL_NBITS: {
 		const Ref &x = o[0], &bw = o[1], &sc = o[2];
@@ -770,7 +793,7 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 			return { b.cast(b.reshape(y, s), xdt) };
 		}
 		Ref wd = b.cast(b.reshape(wq, { n, k }), xdt);
-		return { b.matmul(x, b.permute_dims(wd, { 1, 0 })) };
+		return { b.matmul(x, b.permute(wd, { 1, 0 })) };
 	}
 	case SKOP_RMS_NORM_GRAD: case SKOP_SOFTMAX_GRAD: case SKOP_SILU_GRAD: case SKOP_ROPE_GRAD: case SKOP_CROSS_ENTROPY_GRAD: {
 		/* the gradients of the decomposition of the operation (its operands: o[1..]) for the gradient o[0] of its result; rope: of x only (its frequency

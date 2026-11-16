@@ -53,7 +53,7 @@ modification time, the tensor and the conversion) and mapped read-only from ther
 
 ## Verified
 
-All numbers measured on this machine (2 x 14 core Xeon E5-2697v3, RTX 3090). The rows that name onnxruntime were measured with its plugin, removed in round 37.
+All numbers measured on this machine (2 x 14 core Xeon E5-2697v3, RTX 3090). The rows that name onnxruntime were measured with its plugin, which no longer exists.
 
 | Model | Check | Result |
 |---|---|---|
@@ -63,7 +63,7 @@ All numbers measured on this machine (2 x 14 core Xeon E5-2697v3, RTX 3090). The
 | Qwen3.8-27B AWQ-INT4 (compressed-tensors, group 32), first 4 layers | logits vs transformers on dequantised weights | 1.8e-5 (CPU, Float32, MatMulNBits), 9.6e-3 (GPU, Float16) |
 | Qwen3.8-27B AWQ-INT4, all 64 layers, RTX 3090 | 40 greedy tokens x 3 prompts vs vLLM 0.26 (same checkpoint, float16) | **identical** |
 
-Speed of the 27B on the 3090 (round 37: ggml-cuda, Float16, numerics `auto`: the 4-bit products as the loader's Q4_1 with Q8_1 activations,
+Speed of the 27B on the 3090 (ggml-cuda, Float16, numerics `auto`: the 4-bit products as the loader's Q4_1 with Q8_1 activations,
 `sampleK` 8, `tools/bench-qwen27b.sh`): **35.8 tokens/s** plain greedy, 61.9 with `mtp` 3 (acceptance 70%); first token 8.3 s warm, 54 s with a cold page
 cache. The onnxruntime plugin (removed) did 40.8 and 56 (first token 37.8 s warm). Host memory while the weights are uploaded: one weight at a time is
 made on the host (the plugin repacks each 4-bit weight into its blocks as it uploads it).
@@ -71,9 +71,9 @@ made on the host (the plugin repacks each 4-bit weight into its blocks as it upl
 ### Speculative decoding (`Generator` option `mtp`)
 
 Qwen3.5 checkpoints carry a multi-token-prediction layer (`mtp.*`). `new Generator($model, $maxLen, [..., 'mtp' => $k])` drafts $k tokens with it and verifies them in one pass
-of the model over $k + 1 positions (one graph per round, `Qwen3_5::speculative()`), greedy only. On the 27B (3090, 512 or 4096 tokens of context; measured with onnxruntime before round 37; on ggml k = 3 gives 61.9):
+of the model over $k + 1 positions (one graph per verification step, `Qwen3_5::speculative()`), greedy only. On the 27B (3090, 512 or 4096 tokens of context; measured with onnxruntime; on ggml k = 3 gives 61.9):
 
-| k | tokens/s | drafts accepted | tokens per round |
+| k | tokens/s | drafts accepted | tokens per step |
 |---|---|---|---|
 | 0 (plain greedy) | 31.4 | | 1 |
 | 1 | 40.7 | 87% | 1.87 |

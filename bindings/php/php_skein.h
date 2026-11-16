@@ -21,10 +21,10 @@ ZEND_TSRMLS_CACHE_EXTERN()
 
 /* the operations, in the order of the cases of Skein\Op (the program op codes of skein_plugin.h), then topk */
 #define PS_OPS(X) \
-	X(Reshape, "reshape") X(PermuteDims, "permute_dims") X(BroadcastTo, "broadcast_to") X(Slice, "slice") X(Pad, "pad") X(Flip, "flip") \
+	X(Reshape, "reshape") X(Permute, "permute") X(BroadcastTo, "broadcast_to") X(Slice, "slice") X(Pad, "pad") X(Flip, "flip") \
 	X(UpdateSlice, "update_slice") X(Neg, "neg") X(Exp, "exp") X(Log, "log") X(Sqrt, "sqrt") X(Sin, "sin") X(Reciprocal, "reciprocal") \
 	X(Add, "add") X(Sub, "sub") X(Mul, "mul") X(Div, "div") X(Pow, "pow") X(Maximum, "maximum") X(Less, "less") X(Equal, "equal") \
-	X(FloorDivide, "floor_divide") X(Remainder, "remainder") X(BitwiseAnd, "bitwise_and") X(BitwiseOr, "bitwise_or") X(BitwiseXor, "bitwise_xor") \
+	X(FloorDivide, "floor_divide") X(Remainder, "remainder") X(Fmod, "fmod") X(BitwiseAnd, "bitwise_and") X(BitwiseOr, "bitwise_or") X(BitwiseXor, "bitwise_xor") \
 	X(BitwiseLeftShift, "bitwise_left_shift") X(BitwiseRightShift, "bitwise_right_shift") X(Where, "where") X(Cast, "cast") X(Sum, "sum") \
 	X(Max, "max") X(Prod, "prod") X(Matmul, "matmul") X(Take, "take") X(Full, "full") X(Arange, "arange") X(Contiguous, "contiguous") \
 	X(ScatterAdd, "scatter_add") X(ShapeOf, "shape_of") X(Concat, "concat") X(Cos, "cos") X(Tanh, "tanh") X(Erf, "erf") X(Sigmoid, "sigmoid") \
@@ -33,18 +33,18 @@ ZEND_TSRMLS_CACHE_EXTERN()
 	X(RmsNorm, "rms_norm") X(LayerNorm, "layer_norm") X(Softmax, "softmax") X(Silu, "silu") X(Gelu, "gelu") X(Softplus, "softplus") X(Rope, "rope") X(RopeTables, "rope_tables") \
 	X(Attention, "attention") X(AttentionKv, "attention_kv") X(GatedDeltaRule, "gated_delta_rule") X(CausalConv1d, "causal_conv1d") X(MatmulNbits, "matmul_nbits") X(AttentionGrad, "attention_grad") X(RmsNormGrad, "rms_norm_grad") X(SoftmaxGrad, "softmax_grad") X(SiluGrad, "silu_grad") X(RopeGrad, "rope_grad") \
 	X(CrossEntropy, "cross_entropy") X(CrossEntropyGrad, "cross_entropy_grad") X(Adamw, "adamw") X(Shard, "shard") X(Philox, "philox") X(SetRows, "set_rows") X(Scan, "scan") X(WhileLoop, "while_loop") X(Cond, "cond") X(CustomVjp, "custom_vjp") \
-	X(Clamp, "clamp") X(Callback, "callback") \
+	X(Clamp, "clamp") X(Callback, "callback") X(Topk, "topk") \
 	X(Tensor, "tensor")
 
 enum {
 #define X(c, n) PS_OP_##c,
 	PS_OPS(X)
 #undef X
-	PS_OP_COUNT, PS_OP_TOPK = PS_OP_COUNT, PS_OP_ALL
+	PS_OP_COUNT
 };
 
-extern const char *const ps_op_names[PS_OP_ALL];
-extern zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_parameter, *ps_ce_graph, *ps_ce_op, *ps_ce_operation, *ps_ce_callback, *ps_ce_quantized;
+extern const char *const ps_op_names[PS_OP_COUNT];
+extern zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_parameter, *ps_ce_graph, *ps_ce_op, *ps_ce_operation, *ps_ce_callback, *ps_ce_quantized, *ps_ce_tensor;
 /* the operation classes (ops_gen.h, made by tools/gen-ops.php): per class its op, the function that builds it, the required operands that may be
  * holes (a bit per parameter), its methods; and the enums of settings with fixed values */
 /* results: an operation of several, its results' names (camelCase), NULL-terminated; groups: control flow's, the arrays its builder gives
@@ -83,8 +83,10 @@ bool ps_bindings_with_parameters(sk_graph *g, HashTable *bindings, bool values, 
 typedef void *ps_dl_ptr;   /* (ps_dl *: defined below) */
 ZEND_BEGIN_MODULE_GLOBALS(skein)
 	sk_context *ctx;
-	sk_op_id ops[PS_OP_ALL];
+	sk_op_id ops[PS_OP_COUNT];
 	HashTable leaves;                 /* Tensor object -> the sk_expr that captures it (not counted) */
+	HashTable snapshots;              /* Tensor object -> its latest snapshot (the captured DLPack tensor, which holds the Tensor); the request's */
+	bool snapshots_on;
 	zval waiter;
 	zval default_project;             /* Skein\Project::default()'s object (the request's) */
 	void **in_waiter;                    /* the fibers (or 1: no fiber) whose waiter is running: compute() there blocks; other fibers go async. A set, not a
@@ -118,6 +120,7 @@ ZEND_EXTERN_MODULE_GLOBALS(skein)
 sk_context *ps_ctx(void);
 /* throws the error of the last failed call (unless a PHP exception is pending already: it is the cause) */
 void ps_throw(void);
+zend_object_iterator *ps_not_iterable(zend_class_entry *ce, zval *object, int by_ref);   /* the get_iterator of Expression, Graph, Project: throws */
 void ps_throw_status(sk_status st, const char *msg);
 
 /* expr.c */
@@ -141,10 +144,12 @@ bool ps_operand_from_zval(zval *arg, int argno, ps_operand *out);   /* false aft
 void ps_operand_release(ps_operand *o);
 sk_value ps_operand_value(const ps_operand *o);
 sk_expr *ps_tensor_leaf(zend_object *tensor);                     /* new reference, NULL after throwing */
+void ps_snapshots_rshutdown(void);
 sk_expr *ps_quantized_leaf(zend_object *tensor, int dt, const int64_t *shape, int nd);   /* the same, of a block-quantised dtype over its bytes */
 /* a borrowed DLPack view of a Tensor, for the duration of a call (filled into *m, shape/strides into the arrays) */
-typedef struct { DLManagedTensorVersioned m; int64_t shape[BUFFERS_MAX_NDIM], strides[BUFFERS_MAX_NDIM]; } ps_dl;
+typedef struct { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM], strides[SK_MAX_NDIM]; } ps_dl;
 bool ps_tensor_dlpack(zend_object *tensor, ps_dl *out);           /* false after throwing */
+void ps_too_many_dims(int ndim);                                   /* the ValueError of a tensor of more than SK_MAX_NDIM dimensions */
 /* graph.c: Skein\eager(): the backend spec of eager mode (false: off); an expression's eager value now (NULL: not computable: an input without a
  * value; NULL after throwing when it failed otherwise) */
 bool ps_eager_spec(sk_backend_spec *spec);
@@ -153,11 +158,14 @@ const DLManagedTensorVersioned *ps_eager_value(sk_expr *e, bool quiet);
 DLManagedTensorVersioned *ps_host_copy(const DLManagedTensorVersioned *v);   /* a new host tensor with v's values; NULL after throwing */
 zend_object *ps_tensor_from_dlpack(DLManagedTensorVersioned *m, const char *backend);   /* takes m; NULL after throwing */
 zend_object *ps_leaf_tensor(sk_expr *leaf);                       /* the Tensor of a "tensor" expression, new reference */
+zend_object *ps_leaf_tensor_read_only(sk_expr *leaf);             /* the same as a read-only Tensor (Skein\Tensor::getTensor()); NULL after throwing */
 bool ps_type_of(zval *operand, int *dtype, int *ndim, int64_t *dims);   /* Tensor or Expression */
 
 /* fn.c */
 void ps_fn_minit(void);
-zend_result ps_operator_handler(uint8_t opcode, zval *result, zval *op1, zval *op2);
+zend_result ps_operator(uint8_t opcode, zval *result, zval *op1, zval *op2);   /* PHP's operators on an Expression (its do_operation) */
+bool ps_hole_name_ok(const char *s, size_t len, uint32_t argno);   /* an identifier, else a ValueError (of argument argno when not 0) */
+sk_expr *ps_aggregate_leaf(zend_object *aggregate);              /* a userland TensorAggregate: a hole filled by its getTensor() at each compute; new reference, NULL after throwing */
 zend_object *ps_index(zend_object *self, zend_long i);
 sk_expr *ps_apply1(int op, const ps_operand *ops, uint32_t n, const sk_attr *attrs, size_t nattrs);   /* NULL after throwing */
 

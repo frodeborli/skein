@@ -13,29 +13,53 @@ function fmt($v) { return is_array($v) ? '[' . implode(',', array_map('fmt', $v)
 function run($e) { return fmt((new Skein\Project(backend: 'reference'))->compute((new Graph(['y' => $e])), [])[0]->jsonSerialize()); }
 
 $x = T([3, 1, 4, 1, 5, 9, 2, 6], [2, 4]);
-[$v, $i] = [new Skein\TopkValues($x, 2), new Skein\TopkIndices($x, 2)];
+[$v, $i] = (fn($t) => [$t, $t->indices])(new Skein\Topk($x, 2));
 echo run($v), ' ', run($i), "\n";
-[$v, $i] = [new Skein\TopkValues($x, 2, 1, false), new Skein\TopkIndices($x, 2, 1, false)];                       // the smallest: ties (the two 1s) by the lower index
+[$v, $i] = (fn($t) => [$t, $t->indices])(new Skein\Topk($x, 2, 1, false));                       // the smallest: ties (the two 1s) by the lower index
 echo run($v), ' ', run($i), "\n";
-[$v, $i] = [new Skein\TopkValues($x, 1, 0), new Skein\TopkIndices($x, 1, 0)];                              // along the first axis
+[$v, $i] = (fn($t) => [$t, $t->indices])(new Skein\Topk($x, 1, 0));                              // along the first axis
 echo run($v), ' ', run($i), "\n";
-[$v, $i] = (fn($t) => [new Skein\TopkValues($t, 4), new Skein\TopkIndices($t, 4)])(T([2, 2, 2, 1, 2], [5]));
+[$v, $i] = (fn($t) => (fn($t) => [$t, $t->indices])(new Skein\Topk($t, 4)))(T([2, 2, 2, 1, 2], [5]));
 echo run($v), ' ', run($i), "\n";                       // ties: lower index first
-[$v, $i] = (fn($t) => [new Skein\TopkValues($t, 3), new Skein\TopkIndices($t, 3)])(T([1, NAN, 3, INF, -INF], [5]));     // NaN is the greatest
+[$v, $i] = (fn($t) => (fn($t) => [$t, $t->indices])(new Skein\Topk($t, 3)))(T([1, NAN, 3, INF, -INF], [5]));     // NaN is the greatest
 echo run($v), ' ', run($i), "\n";
-[$v, $i] = (fn($t) => [new Skein\TopkValues($t, 2, -1, false), new Skein\TopkIndices($t, 2, -1, false)])(T([1, NAN, 3, INF, -INF], [5]));
+[$v, $i] = (fn($t) => (fn($t) => [$t, $t->indices])(new Skein\Topk($t, 2, -1, false)))(T([1, NAN, 3, INF, -INF], [5]));
 echo run($v), ' ', run($i), "\n";
-[$v, $i] = (fn($t) => [new Skein\TopkValues($t, 3), new Skein\TopkIndices($t, 3)])(T([5, -7, 5, 100], [4], DType::Int64));
+[$v, $i] = (fn($t) => (fn($t) => [$t, $t->indices])(new Skein\Topk($t, 3)))(T([5, -7, 5, 100], [4], DType::Int64));
 echo run($v), ' ', run($i), ' ', $v->dtype->name, ' ', $i->dtype->name, "\n";
-[$v, $i] = [new Skein\TopkValues($x, 0), new Skein\TopkIndices($x, 0)];
+[$v, $i] = (fn($t) => [$t, $t->indices])(new Skein\Topk($x, 0));
 echo run($v), ' ', json_encode($v->shape->toArray()), "\n";
 $in = new Input('x', DType::Float32, [null, 6]);
-[$v, $i] = [new Skein\TopkValues($in, 3), new Skein\TopkIndices($in, 3)];
+[$v, $i] = (fn($t) => [$t, $t->indices])(new Skein\Topk($in, 3));
 echo $v->ndim, ' ', $v->shape[1], ' ', $v->op->value, ' ', $i->op->value, ' ', $i->dtype->name, "\n";
 echo json_encode($v->attributes), "\n";
-foreach ([fn() => [new Skein\TopkValues($x, 5), new Skein\TopkIndices($x, 5)], fn() => [new Skein\TopkValues($x, -1), new Skein\TopkIndices($x, -1)], fn() => [new Skein\TopkValues($x, 1, 2), new Skein\TopkIndices($x, 1, 2)], fn() => (fn($t) => [new Skein\TopkValues($t, 1), new Skein\TopkIndices($t, 1)])(T([1, 0], [2], DType::Float32)->buffer->view(DType::Bool, [2])), fn() => (fn($t) => [new Skein\TopkValues($t, 1), new Skein\TopkIndices($t, 1)])(new Full([], 1.0))] as $f) {
+foreach ([fn() => (fn($t) => [$t, $t->indices])(new Skein\Topk($x, 5)), fn() => (fn($t) => [$t, $t->indices])(new Skein\Topk($x, -1)), fn() => (fn($t) => [$t, $t->indices])(new Skein\Topk($x, 1, 2)), fn() => (fn($t) => (fn($t) => [$t, $t->indices])(new Skein\Topk($t, 1)))(T([1, 0], [2], DType::Float32)->buffer->view(DType::Bool, [2])), fn() => (fn($t) => (fn($t) => [$t, $t->indices])(new Skein\Topk($t, 1)))(new Full([], 1.0))] as $f) {
     try { $f(); echo "no error\n"; } catch (Throwable $e) { echo get_class($e), "\n"; }
 }
+// one node of two results: the object is the values, ->indices the same object on every read; gradients flow through the values
+$tk = new Skein\Topk($x, 2);
+echo json_encode([$tk->values === $tk, $tk->indices === $tk->indices, $tk->indices->op === Skein\Op::Topk, class_exists('Skein\\TopkValues'), class_exists('Skein\\TopkIndices')]), ' ', array_keys($tk->results) === ['values', 'indices'] ? 'values, indices' : '?', "\n";
+$xi = new Input('xi', DType::Float32, [4]);
+echo fmt(Skein\grad(new Skein\Sum(new Skein\Topk($xi, 2) * 1.0), ['xi' => $xi])['xi']->compute(['xi' => T([3, 1, 2, 5], [4])])->toArray()), "\n";
+// batching: the one node keeps the rows of a batch apart (regression: the named topk was "not known to keep the rows of a batch apart"); along the batch axis it does not
+$xb = new Input('xb', DType::Float32, ['batch', 4]);
+foreach ([new Skein\Topk($xb, 2), (new Skein\Topk($xb, 2))->indices, new Skein\Topk($xb, 1, 0)] as $y) {
+    $gb = new Graph(['y' => $y]);
+    $pb = new Skein\Project(backend: 'reference');
+    $pb->compute($gb, ['xb' => T([1, 2, 3, 4, 5, 6, 7, 8], [2, 4])]);
+    $st = $pb->stats($gb)['batching'];
+    echo json_encode($st['enabled']), ' ', $st['reason'] ?? '', "\n";
+}
+// one sort for both results (the reference backend): the values and the indices together take about the time of the values alone (two sorts: twice)
+$xs = new Input('xs', DType::Float32, [4, 200000]);
+$xsv = T(array_map(fn($i) => sin($i * 1.7), range(0, 799999)), [4, 200000]);
+$ps = new Skein\Project(backend: 'reference');
+$ts = new Skein\Topk($xs, 5);
+[$one, $both] = [new Graph(['v' => $ts]), new Graph(['v' => $ts, 'i' => $ts->indices])];
+$best = function ($g) use ($ps, $xsv) { $b = INF; for ($r = 0; $r < 3; $r++) { $t0 = hrtime(true); $ps->compute($g, ['xs' => $xsv]); $b = min($b, hrtime(true) - $t0); } return $b; };
+$best($one); $best($both);
+$ratio = $best($both) / $best($one);
+echo $ratio < 1.5 ? "one sort\n" : sprintf("values and indices take %.2fx the values alone\n", $ratio);
 ?>
 --EXPECT--
 [[4,3],[9,6]] [[2,0],[1,3]]
@@ -46,10 +70,16 @@ foreach ([fn() => [new Skein\TopkValues($x, 5), new Skein\TopkIndices($x, 5)], f
 [-INF,1] [4,0]
 [100,5,5] [3,0,2] Int64 Int64
 [[],[]] [2,0]
-2 3 topk_values topk_indices Int64
+2 3 topk topk Int64
 {"k":3,"axis":1,"largest":true}
 ValueError
 ValueError
 ValueError
 TypeError
 ValueError
+[true,true,true,false,false] values, indices
+[1,0,0,1]
+true 
+true 
+false topk: topk along the batch axis
+one sort

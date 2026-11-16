@@ -7,7 +7,7 @@ use Buffers\Tensor;
  * Einstein summation (numpy.einsum, torch.einsum) of one or more operands: "ij,jk->ik", "bhqd,bhkd->bhqk", "...ij,...jk->...ik", "ii->i" (a label
  * twice in one operand: its diagonal), "ii" (the trace). "..." stands for the leading axes an operand's labels do not name (right-aligned across
  * operands; size-1 axes broadcast, as in numpy). Without "->" the output is "..." and then the labels that occur once, in alphabetical order. Each
- * pair is a batched matmul (permute_dims, reshape, matmul), operands from left to right; a label of one operand that is not in the output is summed
+ * pair is a batched matmul (permute, reshape, matmul), operands from left to right; a label of one operand that is not in the output is summed
  * first, a diagonal is a product with the identity and a sum.
  */
 final class Einsum extends Expression
@@ -77,14 +77,14 @@ final class Einsum extends Expression
             $am = array_values(array_diff($al, $bl));
             $bn = array_values(array_diff($bl, $al));
             $p = fn(array $ls) => array_product(array_map(fn($c) => $size[$c], $ls));
-            $A = new Reshape(new PermuteDims($acc, array_map(fn($c) => array_search($c, $al, true), [...$batch, ...$am, ...$con])), [$p($batch), $p($am), $p($con)]);
-            $B = new Reshape(new PermuteDims($b, array_map(fn($c) => array_search($c, $bl, true), [...$batch, ...$con, ...$bn])), [$p($batch), $p($con), $p($bn)]);
+            $A = new Reshape(new Permute($acc, array_map(fn($c) => array_search($c, $al, true), [...$batch, ...$am, ...$con])), [$p($batch), $p($am), $p($con)]);
+            $B = new Reshape(new Permute($b, array_map(fn($c) => array_search($c, $bl, true), [...$batch, ...$con, ...$bn])), [$p($batch), $p($con), $p($bn)]);
             $al = [...$batch, ...$am, ...$bn];
             $acc = new Reshape(new MatMul($A, $B), array_map(fn($c) => $size[$c], $al));
         }
         [$acc, $al] = $reduce($acc, $al, $outL);
         if (count($al) !== count($outL) || array_diff($outL, $al)) throw new \ValueError("Einsum: an output label is not in any operand");
         $perm = array_map(fn($c) => array_search($c, $al, true), $outL);
-        parent::__construct($perm === array_keys($perm) ? $acc + 0 : new PermuteDims($acc, $perm));
+        parent::__construct($perm === array_keys($perm) ? $acc + 0 : new Permute($acc, $perm));
     }
 }

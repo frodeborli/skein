@@ -93,7 +93,7 @@ scatter_add, out of range: fails: ValueError: scatter_add(): an index is out of 
 update_slice, in range: as the reference
 update_slice, out of range: fails: ValueError: update_slice(): the region of length 2 does not fit axis 0 (length 5) at its start
 pow, in range: as the reference
-pow, out of range: fails: ValueError: Integers to negative integer powers are not allowed
+pow, out of range: fails: ValueError: Negative exponent in an integer power; convert() to a float dtype first
 scan, in range: as the reference
 scan, out of range: fails: ValueError: take(): an index is out of bounds for axis 0 with size 5
 while, in range: as the reference

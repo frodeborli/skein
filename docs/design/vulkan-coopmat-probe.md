@@ -1,6 +1,6 @@
-# Vulkan cooperative-matrix layout probe (design, round 31)
+# Vulkan cooperative-matrix layout probe (design)
 
-Status: **not built**. This round wrote the design and measured where ggml-vulkan's quantised products fall short on the 3090. The probe lives
+Status: **not built**. The design and the measurements below show where ggml-vulkan's quantised products fall short on the 3090. The probe lives
 in `tools/kbench/` when it is built.
 
 ## What the numbers say (ggml-vulkan at the pin, RTX 3090, `tools/kbench/ggml_mm.cpp`, µs per product)

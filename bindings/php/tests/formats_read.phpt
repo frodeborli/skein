@@ -38,7 +38,7 @@ foreach ($exp as $file => $tensors) {
             $n++;
             $dt = $t->dtype->name;
             if ($dt !== $names[$e['dtype']]) $bad[] = "$p $name: dtype $dt, NumPy's {$e['dtype']}";
-            $shape = $t instanceof Skein\Expression ? $t->shape : $t->shape->toArray();
+            $shape = $t->shape->toArray();
             if ($shape !== $e['shape']) $bad[] = "$p $name: shape " . json_encode($shape);
             $v = values($t);
             if ($v != $e['data']) $bad[] = "$p $name: values " . json_encode(array_slice($v, 0, 4)) . ' expected ' . json_encode(array_slice($e['data'], 0, 4));
@@ -49,7 +49,7 @@ echo "$n tensors: ", $bad ? implode("\n", $bad) : 'all as NumPy and safetensors 
 
 /* mapped: a stored tensor is a read-only view of the file */
 $w = Skein\load("$dir/mixed.safetensors")->outputs['bf16'];
-var_dump($w instanceof Buffers\Tensor, $w->buffer->isWritable());
+var_dump($w instanceof Skein\Tensor, $w->getTensor()->buffer->isWritable());
 
 $i = Skein\tensors_info("$dir/mixed.safetensors");
 echo $i['format'], ' ', json_encode(reset($i['metadata'])), ' ', json_encode(array_intersect_key($i['tensors']['f8'], ['layout' => 1, 'shape' => 1, 'dtype' => 1, 'length' => 1])), "\n";

@@ -9,7 +9,7 @@
 namespace Skein\fft\internal;
 
 use Buffers\{Buffer, DType, Tensor};
-use Skein\{Expression, MatMul, Pad, PermuteDims, Precision, Reshape, Slice};
+use Skein\{Expression, MatMul, Pad, Permute, Precision, Reshape, Slice};
 
 /** a matrix product at full Float32 precision (precision 'highest', whatever the graph's): the algorithms here assume it, as LAPACK does */
 function mm(Tensor|Expression $a, Tensor|Expression $b): Expression
@@ -55,7 +55,7 @@ function swap(Expression $x): Expression
 {
     $p = range(0, $x->ndim - 1);
     [$p[$x->ndim - 2], $p[$x->ndim - 1]] = [$p[$x->ndim - 1], $p[$x->ndim - 2]];
-    return new PermuteDims($x, $p);
+    return new Permute($x, $p);
 }
 
 /** the unscaled transform of length n along the last axis: [re, im] -> [re, im]; sign -1 forward, +1 inverse */
@@ -88,7 +88,7 @@ function to_last(Tensor|Expression $x, int $axis, ?int $n): Expression
     $ax = $axis < 0 ? $axis + $nd : $axis;
     if ($ax < 0 || $ax >= $nd) throw new \ValueError("axis $axis is out of range for $nd axes");
     $perm = [...array_diff(range(0, $nd - 1), [$ax]), $ax];
-    $x = new PermuteDims($x, array_values($perm));
+    $x = new Permute($x, array_values($perm));
     $len = $x->shape[$nd - 1];
     $n ??= $len;
     if ($n < 1) throw new \ValueError("a transform of length $n");
@@ -105,7 +105,7 @@ function from_last(Expression $x, int $axis): Expression
     $ax = $axis < 0 ? $axis + $nd : $axis;
     $perm = [];
     for ($a = 0, $j = 0; $a < $nd; $a++) $perm[] = $a === $ax ? $nd - 1 : $j++;
-    return new PermuteDims($x, $perm);
+    return new Permute($x, $perm);
 }
 
 function scale(int $n, string $norm, bool $inverse): float

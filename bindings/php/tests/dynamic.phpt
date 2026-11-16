@@ -44,13 +44,13 @@ $plan = new UpdateSlice(T(DType::Int32, [6]), $pe = new Input('v', DType::Int32,
 foreach ([0, 2, 4] as $q) echo C($plan, ['v' => T(DType::Int32, [2], [9, 9]), 'p' => T(DType::Int32, [], [$q])]);
 echo "\n";
 --EXPECT--
-[?] ["tensor","pos"] Int32[0,1,2]Int32[1,2]Int32[2]Int32[]Int32[]Int32[]Int32[]Int32[0,1,2]Int32[0,1,2]
+[?] ["Tensor","pos"] Int32[0,1,2]Int32[1,2]Int32[2]Int32[]Int32[]Int32[]Int32[]Int32[0,1,2]Int32[0,1,2]
 Int32[0,1]Int32[2,3]Int32[3,4]Int32[4]Int32[] [?] ["Input","Add",1]
 Int32[[7,8],[11,12]]Int32[[2,3,4],[10,11,12]]
 ValueError: Skein\Slice::__construct(): Argument #2 ($ranges) a dynamic start or stop must be a 0-d tensor
 TypeError: Skein\Slice::__construct(): Argument #2 ($ranges) start and stop must be int, null or a 0-d integer tensor, float given
 [4,2]Float32 Float32[[0.0,0.0],[0.0,0.0],[7.0,8.0],[0.0,0.0]]
-0Skein\Input ["tensor","step","p"]
+0Skein\Input ["Tensor","step","p"]
 Float32[[1.0,10.0],[2.0,20.0],[3.0,30.0],[0.0,0.0]] Float32[[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0]]
 Float32[[1.0,10.0],[2.0,-1.0],[3.0,-2.0],[0.0,0.0]]Float32[[1.0,10.0],[2.0,20.0],[3.0,30.0],[0.0,0.0]]
 ValueError: update_slice(): the region at 4 of length 1 does not fit axis 0 (length 4)

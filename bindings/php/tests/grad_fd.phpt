@@ -6,7 +6,7 @@ grad(): every primitive's and named operation's gradient against central finite 
 <?php
 require __DIR__ . '/grad.inc';
 use Buffers\DType;
-use Skein\{Adamw, Add, Arange, Attention, AttentionKv, BroadcastTo, Cast, CausalConv1d, Concat, Contiguous, Cos, CrossEntropy, Div, Erf, Exp, Flip, GatedDeltaRule, Gelu, LayerNorm, Less, Log, MatMul, MatMulNbits, Max, Maximum, Mul, Neg, Pad, PermuteDims, Pow, Prod, Reciprocal, Remainder, Reshape, RmsNorm, Rope, RopeTables, ScatterAdd, Sigmoid, Silu, Sin, Slice, Softmax, Softplus, Sqrt, Sub, Sum, Take, Tanh, UpdateSlice, Where, Reduction};
+use Skein\{Adamw, Add, Arange, Attention, AttentionKv, BroadcastTo, Cast, CausalConv1d, Concat, Contiguous, Cos, CrossEntropy, Div, Erf, Exp, Flip, GatedDeltaRule, Gelu, LayerNorm, Less, Log, MatMul, MatMulNbits, Max, Maximum, Mul, Neg, Pad, Permute, Pow, Prod, Reciprocal, Remainder, Reshape, RmsNorm, Rope, RopeTables, ScatterAdd, Sigmoid, Silu, Sin, Slice, Softmax, Softplus, Sqrt, Sub, Sum, Take, Tanh, UpdateSlice, Where, Reduction};
 
 $results = [];
 foreach ([5, 6, 7] as $seed) {   /* three draws of the values */
@@ -14,14 +14,14 @@ mt_srand($seed);
 $x = fn($s = [3, 4], $sc = 1.0, $o = 0.0) => gfd_rand($s, $sc, $o);
 $cases = [
     'reshape' => [['a' => $x()], fn($i) => new Reshape($i['a'], [2, 6])],
-    'permute_dims' => [['a' => $x([2, 3, 4])], fn($i) => new PermuteDims($i['a'], [2, 0, 1])],
+    'permute' => [['a' => $x([2, 3, 4])], fn($i) => new Permute($i['a'], [2, 0, 1])],
     'broadcast_to' => [['a' => $x([3, 1])], fn($i) => new BroadcastTo($i['a'], [2, 3, 4])],
     'slice' => [['a' => $x([5, 6])], fn($i) => [new Slice($i['a'], [[1, 4], [null, -2]]), $i['a'][2]]],
     'slice steps' => [['a' => $x([5, 7])], fn($i) => [new Slice($i['a'], [[null, null, 2], [6, 0, -2]]), new Slice($i['a'], [[1, 4], [null, null, -1]]), new Slice($i['a'], [[-1, null, -3], [1, 6, 3]])]],
     'pad' => [['a' => $x()], fn($i) => new Pad($i['a'], [[1, 0], [2, 3]], 7.0)],
     'flip' => [['a' => $x()], fn($i) => new Flip($i['a'], 1)],
     'update_slice' => [['a' => $x([4, 5]), 'v' => $x([2, 3])], fn($i) => new UpdateSlice($i['a'], $i['v'] * $i['v'], [1, 2])],
-    'contiguous' => [['a' => $x()], fn($i) => new Contiguous(new PermuteDims($i['a'], [1, 0]))],
+    'contiguous' => [['a' => $x()], fn($i) => new Contiguous(new Permute($i['a'], [1, 0]))],
     'unary' => [['a' => $x([4, 5]), 'p' => $x([4, 5], 1, 2)], fn($i) => [new Neg($i['a']), new Exp($i['a']), new Log($i['p']), new Sqrt($i['p']), new Sin($i['a']), new Cos($i['a']), new Tanh($i['a']),
         new Erf($i['a']), new Sigmoid($i['a']), new Reciprocal($i['p'])]],
     'binary broadcast' => [['a' => $x([3, 4]), 'b' => $x([4], 1, 2)], fn($i) => [new Add($i['a'], $i['b']), new Sub($i['b'], $i['a']), new Mul($i['a'], $i['b']), new Div($i['a'], $i['b']),
@@ -33,12 +33,12 @@ $cases = [
     'sum' => [['a' => $x([2, 3, 4])], fn($i) => [new Sum($i['a']), new Sum($i['a'], 1), new Sum($i['a'], [0, 2], true)]],
     'max' => [['a' => $x([3, 5])], fn($i) => [new Max($i['a'], 1), new Max($i['a'])]],
     'prod' => [['a' => $x([3, 4], 1, 1.5)], fn($i) => [new Prod($i['a'], 1), new Prod($i['a'], 0, true)]],
-    'matmul' => [['a' => $x([2, 3, 4]), 'b' => $x([4, 5]), 'v' => $x([5])], fn($i) => [new MatMul($i['a'], $i['b']), new MatMul($i['b'], $i['v']), new MatMul($i['v'], new PermuteDims($i['b'], [1, 0]))]],
+    'matmul' => [['a' => $x([2, 3, 4]), 'b' => $x([4, 5]), 'v' => $x([5])], fn($i) => [new MatMul($i['a'], $i['b']), new MatMul($i['b'], $i['v']), new MatMul($i['v'], new Permute($i['b'], [1, 0]))]],
     'matmul batch broadcast' => [['a' => $x([3, 4]), 'b' => $x([2, 4, 5])], fn($i) => new MatMul($i['a'], $i['b'])],
     'take' => [['a' => $x([4, 3])], fn($i) => [new Take($i['a'], gfd_ints([5], [0, 3, 3, 1, 0])), new Take($i['a'], gfd_ints([2, 2], [2, 0, 1, 2]), 1)]],
     'scatter_add' => [['a' => $x([4, 3]), 'u' => $x([5, 3])], fn($i) => new ScatterAdd($i['a'], gfd_ints([5], [0, 3, 3, 1, 0]), $i['u'])],
     'concat' => [['a' => $x([2, 3]), 'b' => $x([4, 3])], fn($i) => new Concat([$i['a'], $i['b'], $i['a']], 0)],
-    'topk values' => [['a' => $x([3, 6]), 'v' => $x([7])], fn($i) => [new Skein\TopkValues($i['a'], 2), new Skein\TopkValues($i['v'], 3, -1, false)]],
+    'topk values' => [['a' => $x([3, 6]), 'v' => $x([7])], fn($i) => [new Skein\Topk($i['a'], 2), new Skein\Topk($i['v'], 3, -1, false)]],
     'reused values' => [['a' => $x([3])], fn($i) => new Mul(new Exp($i['a']), new Sin($i['a'])) + $i['a'] * $i['a'] * $i['a']],
 ];
 /* the named operations: through their decompositions */
@@ -81,7 +81,7 @@ foreach ($cases as $name => $c) {
 echo implode("\n", $results), "\n";
 --EXPECT--
 reshape: ok
-permute_dims: ok
+permute: ok
 broadcast_to: ok
 slice: ok
 slice steps: ok

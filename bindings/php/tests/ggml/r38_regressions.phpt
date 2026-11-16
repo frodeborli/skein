@@ -1,12 +1,12 @@
 --TEST--
-ggml: the defects the differential op tests (tools/diffops) found in round 38, on every ggml device against the reference backend: scatter_add() and take() with negative indices (the gradient of take() was silently wrong), indices of more than one axis, zero-size inputs and results, a product over K = 0 and products of vectors (ggml-cpu aborted), Int32 to Float16 (ggml-cpu aborted), values of more than 4 dimensions (elementwise with broadcasting, permute_dims, sums, slices, flips; were refused, then a result was allocated too small), floating-point arange (rounded once, as the reference), a batch-broadcast product's gradient on ggml-vulkan; equal() of NaN, pad() of more than 4 dimensions and with -inf, an outer product's gradient on ggml-cuda (round 38, part 2: the compositions of skein-std)
+ggml: the defects the differential op tests (tools/diffops) found in round 38, on every ggml device against the reference backend: scatter_add() and take() with negative indices (the gradient of take() was silently wrong), indices of more than one axis, zero-size inputs and results, a product over K = 0 and products of vectors (ggml-cpu aborted), Int32 to Float16 (ggml-cpu aborted), values of more than 4 dimensions (elementwise with broadcasting, permute, sums, slices, flips; were refused, then a result was allocated too small), floating-point arange (rounded once, as the reference), a batch-broadcast product's gradient on ggml-vulkan; equal() of NaN, pad() of more than 4 dimensions and with -inf, an outer product's gradient on ggml-cuda (round 38, part 2: the compositions of skein-std)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
 <?php
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Graph, Input, Project};
-use Skein\{Add, Arange, Cast, Div, Equal, Flip, Less, MatMul, Mul, Neg, Pad, PermuteDims, Reshape, ScatterAdd, Slice, Sum, Take};
+use Skein\{Add, Arange, Cast, Div, Equal, Flip, Less, MatMul, Mul, Neg, Pad, Permute, Reshape, ScatterAdd, Slice, Sum, Take};
 
 function t(array $shape, array $v, DType $dt = DType::Float32): Tensor
 {
@@ -40,7 +40,7 @@ $cases = [
         fn($I) => [new MatMul($I['v'], $I['m']), new MatMul($I['n'], $I['v']), ...Skein\grad(new Sum(new MatMul($I['v'], $I['m'])), [$I['v'], $I['m']])], 2e-3],
     'Int32 to Float16' => [['x' => t([3, 5], [-9, -3, 0, 1, 2, 7, 9, 100, -100, 2047, 2049, -2049, 4, 5, 6], DType::Int32)], fn($I) => [new Cast($I['x'], DType::Float16)], 0],
     'six dimensions: broadcasting operands, permute, sum with keepdims, slices, flip' => [['x' => $x6, 'y' => t([1, 3, 5, 1, 3, 1], seq([1, 3, 5, 1, 3, 1], 0.9))],
-        fn($I) => [new Add(new Slice($I['x'], [[0, 2], [0, 3], [0, 1], [0, 1]]), $I['y']), new PermuteDims($I['x'], [5, 3, 1, 0, 4, 2]), new Sum($I['x'], [1, 3, 5], true),
+        fn($I) => [new Add(new Slice($I['x'], [[0, 2], [0, 3], [0, 1], [0, 1]]), $I['y']), new Permute($I['x'], [5, 3, 1, 0, 4, 2]), new Sum($I['x'], [1, 3, 5], true),
             new Slice($I['x'], [[1, 2], [null, null, -2], [0, 1], [0, 2], [2, 0, -1]]), new Flip($I['x'], [0, 4]),
             ...Skein\grad(new Sum(new Mul(new Add(new Slice($I['x'], [[0, 2], [0, 3], [0, 1], [0, 1]]), $I['y']), 3.0)), [$I['x'], $I['y']])], 1e-6],
     'floating-point arange (rounded once from Float64) and an empty one' => [[], fn($I) => [new Arange(0.1, 2.0, 0.3, DType::Float32), new Arange(0.1, 7.3, 0.7, DType::Float16), new Arange(3.0, 3.0, 1.0, DType::Float32)], 0],

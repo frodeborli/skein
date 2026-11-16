@@ -18,7 +18,7 @@ $x = new Input('x', DType::Float32, [null, 8]);
 $ids = new Input('ids', DType::Int64, [null]);
 $h = new RmsNorm(new Add($x, new Take($w['emb'], $ids, 0)), $w['norm'], 1e-5);
 $y = tap(new Add(new MatMul(new Silu(new MatMul($h, $w['w1'])), $w['w2']), 0.5), 'mlp_out');
-[$vals, $idx] = [new Skein\TopkValues($y, 3), new Skein\TopkIndices($y, 3)];
+[$vals, $idx] = (fn($t) => [$t, $t->indices])(new Skein\Topk($y, 3));
 $q = new Reshape($y, [1, -1, 2, 4]);
 $rows = $rnd([3, 8], 6);
 $sc = new Scan(function (array $c, callable $row) use ($rows, $w) { $r = $row($rows); return [['c' => new Add(new Mul($c['c'], 0.5), $r)], ['y' => new Mul($r, $w['norm'])]]; }, ['c' => $rnd([8], 5)], 3);

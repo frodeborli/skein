@@ -13,7 +13,7 @@
 
 static sk_expr *hole_node(const char *name, int dtype, int ndim, const sk_dim *dims);
 
-zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_parameter, *ps_ce_op, *ps_ce_operation, *ps_ce_callback, *ps_ce_quantized;
+zend_class_entry *ps_ce_expression, *ps_ce_input, *ps_ce_parameter, *ps_ce_op, *ps_ce_operation, *ps_ce_callback, *ps_ce_quantized, *ps_ce_tensor;
 static zend_class_entry *op_ce[PS_OP_COUNT];   /* the class of each operation's nodes (ops_gen.h); NULL: Operation */
 static const ps_op_class *op_row[PS_OP_COUNT];   /* its row of ps_op_classes */
 static uint32_t param_value_slot, param_serial, hole_serial;
@@ -126,15 +126,6 @@ static HashTable *expr_get_gc(zend_object *o, zval **table, int *n)
 
 zval *ps_parameter_value(zend_object *p) { return OBJ_PROP_NUM(p, param_value_slot); }
 
-/* Buffers\TensorInterface admits internal classes only (its properties are internal hooks); a user class that extends Expression (a layer)
- * inherits Expression's hooks, so it is admitted here: the interface's check wrapped, not changed */
-static zend_result (*tensor_if_check)(zend_class_entry *iface, zend_class_entry *ce);
-static zend_result tensor_if_check_layers(zend_class_entry *iface, zend_class_entry *ce)
-{
-	if (ce->type == ZEND_USER_CLASS && ce->parent && instanceof_function(ce->parent, ps_ce_expression)) return SUCCESS;
-	return tensor_if_check ? tensor_if_check(iface, ce) : SUCCESS;
-}
-
 static int op_index(const sk_expr *e)
 {
 	sk_expr_info info;
@@ -166,10 +157,10 @@ zend_object *ps_expr_object_as(sk_expr *e, int op)
 	int k = op == PS_OP_Input ? op : op_index(e);   /* (the class follows the node's operation: instanceof MatMul is the node's op, wherever it was made) */
 	int m = k == PS_OP_Result ? op_index(op_node(e)) : k;   /* (a result of a node of several: that node's class, AttentionKv, Scan, Callback ...) */
 	zend_class_entry *ce = k == PS_OP_Input ? ps_ce_input : m >= 0 && op_ce[m] ? op_ce[m] : ps_ce_operation;
-	if (k == PS_OP_Tensor) {   /* (a captured tensor that is not a Buffers\Tensor: a block-quantised one) */
+	if (k == PS_OP_Tensor) {   /* (a captured tensor: fixed numbers, a Skein\Tensor; a block-quantised one, a Quantized) */
 		sk_expr_info ti;
 		sk_expr_get_info(e, &ti);
-		ce = SK_DTYPE_IS_QUANT(ti.dtype) ? ps_ce_quantized : ps_ce_operation;
+		ce = SK_DTYPE_IS_QUANT(ti.dtype) ? ps_ce_quantized : ps_ce_tensor;
 	}
 	o = expr_create(ce);
 	x = ps_expr_from(o);
@@ -191,14 +182,7 @@ zend_object *ps_expr_object_as(sk_expr *e, int op)
 
 zend_object *ps_expr_object(sk_expr *e) { return ps_expr_object_as(e, -1); }
 
-void ps_expr_to_zval(sk_expr *e, zval *rv)
-{
-	sk_expr_info info;
-
-	sk_expr_get_info(e, &info);
-	if (!strcmp(info.op_name, "tensor") && !SK_DTYPE_IS_QUANT(info.dtype)) ZVAL_OBJ(rv, ps_leaf_tensor(e));   /* a block-quantised one stays an Expression */
-	else ZVAL_OBJ(rv, ps_expr_object(e));
-}
+void ps_expr_to_zval(sk_expr *e, zval *rv) { ZVAL_OBJ(rv, ps_expr_object(e)); }
 
 static sk_expr *self_expr(zval *this_ptr)
 {
@@ -264,30 +248,10 @@ static HashTable *expr_get_debug_info(zend_object *o, int *is_temp)
 	return ht;
 }
 
-static int expr_compare(zval *a, zval *b)
-{
-	if (Z_TYPE_P(a) != IS_OBJECT || Z_TYPE_P(b) != IS_OBJECT) {
-		zval *other = Z_TYPE_P(a) == IS_OBJECT ? b : a;
-
-		zend_throw_error(NULL, "An Expression cannot be compared with %s; comparisons of Expressions are object identity, use Skein\\less() or Skein\\equal() to compare values",
-			zend_zval_type_name(other));
-		return ZEND_UNCOMPARABLE;
-	}
-	ZEND_COMPARE_OBJECTS_FALLBACK(a, b);
-	return Z_OBJ_P(a) == Z_OBJ_P(b) ? 0 : ZEND_UNCOMPARABLE;
-}
-
-/* A cast to bool throws, and then reports SUCCESS with a dummy value: returning FAILURE would make the engine add an error of its own.
- * The engine may ask again while an exception of ours is pending (after a failed operator), then nothing is thrown. */
-static zend_result expr_cast(zend_object *o, zval *ret, int type)
-{
-	if (type == _IS_BOOL) {
-		if (!EG(exception)) zend_throw_error(NULL, "an Expression has no truth value; use Skein\\where()");
-		ZVAL_FALSE(ret);
-		return SUCCESS;
-	}
-	return zend_std_cast_object_tostring(o, ret, type);
-}
+/* like an enum case (and ext-buffers' Tensor): equal only to itself; anything else is uncomparable without a conversion or a notice, so == is
+ * false, <, <=, >, >= are false both ways and <=> gives 1. Never throws: in_array(), switch and `== null` guards work. (== true and == false
+ * compare truthiness, decided by the engine before this: an Expression is truthy like every object.) */
+static int expr_compare(zval *a, zval *b) { return zend_objects_not_comparable(a, b); }
 
 static zend_result expr_do_operation(uint8_t opcode, zval *result, zval *op1, zval *op2)
 {
@@ -299,7 +263,7 @@ static zend_result expr_do_operation(uint8_t opcode, zval *result, zval *op1, zv
 		ZVAL_COPY_VALUE(&copy, op1);
 		op1 = &copy;
 	}
-	r = ps_operator_handler(opcode, result, op1, op2);
+	r = ps_operator(opcode, result, op1, op2);
 	if (alias && r == SUCCESS) zval_ptr_dtor(&copy);
 	return r;
 }
@@ -401,7 +365,7 @@ static ZEND_NAMED_FUNCTION(hook_attributes)
 	array_init(return_value);
 	switch (op) {
 	case PS_OP_Reshape: case PS_OP_BroadcastTo: add_attr(return_value, "shape", e, "shape"); break;
-	case PS_OP_PermuteDims: case PS_OP_Flip: add_attr(return_value, "axes", e, "axes"); break;
+	case PS_OP_Permute: case PS_OP_Flip: add_attr(return_value, "axes", e, "axes"); break;
 	case PS_OP_Slice: {
 		const sk_attr *st = attr(e, "start");
 		sk_attr sta = st ? *st : (sk_attr){0};
@@ -451,7 +415,7 @@ static ZEND_NAMED_FUNCTION(hook_attributes)
 		add_attr(return_value, "keepdims", e, "keepdims");
 		break;
 	case PS_OP_Take: case PS_OP_Dim: case PS_OP_ScatterAdd: add_attr(return_value, "axis", e, "axis"); break;
-	case PS_OP_TopkValues: case PS_OP_TopkIndices:
+	case PS_OP_Topk: case PS_OP_TopkValues: case PS_OP_TopkIndices:
 		add_attr(return_value, "k", e, "k"); add_attr(return_value, "axis", e, "axis"); add_attr(return_value, "largest", e, "largest");
 		break;
 	case PS_OP_Cast: add_attr(return_value, "dtype", e, "dtype"); break;
@@ -530,7 +494,7 @@ static void rank_unknown(void) { zend_throw_error(NULL, "The rank of this Expres
 static ZEND_NAMED_FUNCTION(hook_shape)
 {
 	sk_expr_info info;
-	zval dims[BUFFERS_MAX_NDIM];
+	zval dims[SK_MAX_NDIM];
 	zend_object *s;
 
 	ZEND_PARSE_PARAMETERS_NONE();
@@ -578,6 +542,15 @@ static ZEND_NAMED_FUNCTION(hook_name)
 }
 
 /* ---- methods ---- */
+
+PHP_METHOD(Skein_Expression, getDType) { hook_dtype(INTERNAL_FUNCTION_PARAM_PASSTHRU); }
+PHP_METHOD(Skein_Expression, getShape) { hook_shape(INTERNAL_FUNCTION_PARAM_PASSTHRU); }
+
+PHP_METHOD(Skein_Expression, jsonSerialize)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	zend_throw_error(NULL, "an Expression is a recipe; use json_encode($e->getTensor()->toArray()) for its numbers, or Skein\\save() for the recipe");
+}
 
 PHP_METHOD(Skein_Expression, compute)
 {
@@ -669,7 +642,7 @@ static HashTable *with_bindings(zval *arg)
 		ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(arg), h, k, v) {
 			ZVAL_DEREF(v);
 			if (Z_TYPE_P(v) == IS_STRING) {
-				if (!Z_STRLEN_P(v)) { zend_argument_value_error(1, "renames a hole to an empty name"); zend_array_release(out); return NULL; }
+				if (!ps_hole_name_ok(Z_STRVAL_P(v), Z_STRLEN_P(v), 0)) { zend_array_release(out); return NULL; }
 				sk_expr *hn = hole_node(Z_STRVAL_P(v), SK_DTYPE_UNKNOWN, -1, NULL);
 				if (!hn) { zend_array_release(out); return NULL; }
 				ZVAL_OBJ(&c, ps_expr_object(hn));
@@ -696,9 +669,9 @@ static HashTable *with_bindings(zval *arg)
 		sk_expr_info in;
 		sk_expr_get_info(ps_expr_from(Z_OBJ_P(obj))->e, &in);
 		if (Z_TYPE(info) == IS_STRING) {
-			sk_expr *hn = Z_STRLEN(info) ? hole_node(Z_STRVAL(info), SK_DTYPE_UNKNOWN, -1, NULL) : NULL;
+			sk_expr *hn = ps_hole_name_ok(Z_STRVAL(info), Z_STRLEN(info), 0) ? hole_node(Z_STRVAL(info), SK_DTYPE_UNKNOWN, -1, NULL) : NULL;
 			zval_ptr_dtor(&info);
-			if (!hn) { if (!EG(exception)) zend_argument_value_error(1, "renames a hole to an empty name"); break; }
+			if (!hn) break;
 			ZVAL_OBJ(&info, ps_expr_object(hn));
 			sk_expr_release(hn);
 		}
@@ -802,6 +775,35 @@ static void adopt(zval *this_, zend_object *src)
 }
 
 /* ---- holes ---- */
+
+/* whether s is a hole name: an identifier, [A-Za-z_][A-Za-z0-9_]*, or a dotted path that starts with one (layers.0.weight: the names of weights
+ * and their state, as PyTorch's parameter paths); else a ValueError, of argument argno when not 0 */
+/* an identifier, or a dotted path that starts with one; a later segment is letters, digits and _, or * (a layer of a stack: layers.*.weight) */
+static bool ident(const char *s, size_t len)
+{
+	size_t i = 0;
+
+	if (!len || !(isalpha((unsigned char)s[0]) || s[0] == '_')) return false;
+	while (i < len) {
+		size_t j = i;
+		if (s[j] == '*') j++;
+		else while (j < len && (isalnum((unsigned char)s[j]) || s[j] == '_')) j++;
+		if (j == i || (s[i] == '*' && i == 0)) return false;
+		if (j == len) return true;
+		if (s[j] != '.' || j + 1 == len) return false;
+		i = j + 1;
+	}
+	return false;
+}
+#define HOLE_NAME_RULE "an identifier ([A-Za-z_][A-Za-z0-9_]*) or a dotted path that starts with one (layers.0.weight, layers.*.weight)"
+
+bool ps_hole_name_ok(const char *s, size_t len, uint32_t argno)
+{
+	if (ident(s, len)) return true;
+	if (argno) zend_argument_value_error(argno, "must be a hole name: " HOLE_NAME_RULE "; \"%s\" is not one", s);
+	else zend_value_error("A hole name must be " HOLE_NAME_RULE "; \"%s\" is not one", s);
+	return false;
+}
 
 /* a new hole: an Input node named name, or an unnamed one (internally "#<n>": filled by a chain or withInputs() by object) */
 static sk_expr *hole_node(const char *name, int dtype, int ndim, const sk_dim *dims)
@@ -1167,6 +1169,46 @@ static sk_expr *callback_of_closure(zval *closure, int dtype, int ndim, const sk
 	return r;
 }
 
+/* a userland TensorAggregate (a class without arithmetic of its own: a sensor, a database column): a hole that every compute fills with its
+ * getTensor(), typed at build by its getDType() and getShape() (new reference; NULL after throwing) */
+sk_expr *ps_aggregate_leaf(zend_object *obj)
+{
+	zval dt, sh;
+	const zval *dims;
+	uint32_t nd = 0;
+	sk_dim d[SK_MAX_NDIM];
+	int dtype = SK_DTYPE_UNKNOWN;
+	char sn[32];
+	ps_callback *c;
+	sk_expr *e;
+
+	zend_call_method_with_0_params(obj, obj->ce, NULL, "getdtype", &dt);
+	if (EG(exception)) { zval_ptr_dtor(&dt); return NULL; }
+	if (Z_TYPE(dt) == IS_OBJECT) dtype = buffers_dtype_from_object(Z_OBJ(dt));
+	zval_ptr_dtor(&dt);
+	zend_call_method_with_0_params(obj, obj->ce, NULL, "getshape", &sh);
+	if (EG(exception)) { zval_ptr_dtor(&sh); return NULL; }
+	dims = buffers_shape_dims(Z_OBJ(sh), &nd);
+	if (nd > SK_MAX_NDIM) {
+		zval_ptr_dtor(&sh);
+		zend_value_error("Skein supports up to %d dimensions; reshape first (%s::getShape() has %u)", SK_MAX_NDIM, ZSTR_VAL(obj->ce->name), nd);
+		return NULL;
+	}
+	memset(d, 0, sizeof d);
+	for (uint32_t i = 0; i < nd; i++) d[i].value = Z_TYPE(dims[i]) == IS_LONG ? Z_LVAL(dims[i]) : -1;   /* (a dimension given as a 0-d tensor: known at compute) */
+	zval_ptr_dtor(&sh);
+	c = emalloc(sizeof *c);
+	array_init_size(&c->fn, 2);
+	GC_ADDREF(obj);
+	add_next_index_object(&c->fn, obj);
+	add_next_index_string(&c->fn, "getTensor");
+	c->last = NULL; c->repeat = 0; c->warned = false;
+	snprintf(sn, sizeof sn, "#src%llu", (unsigned long long)++PSG(callback_serial));
+	zend_hash_index_update_ptr(&PSG(callbacks), PSG(callback_serial), c);
+	e = hole_node(sn, dtype, (int)nd, d);
+	return e;
+}
+
 /* ---- the chain: where it starts, then what happens next ---- */
 
 /* the expression a chain starts from (new reference; NULL after throwing) */
@@ -1175,12 +1217,17 @@ static sk_expr *chain_start(zval *start)
 	ps_operand o;
 	if (!start || Z_TYPE_P(start) == IS_NULL) return hole_node(NULL, SK_DTYPE_UNKNOWN, -1, NULL);
 	if (Z_TYPE_P(start) == IS_STRING) {
-		if (!Z_STRLEN_P(start)) { zend_argument_value_error(1, "must be a name, not empty"); return NULL; }
+		if (!ps_hole_name_ok(Z_STRVAL_P(start), Z_STRLEN_P(start), 1)) return NULL;
 		return hole_node(Z_STRVAL_P(start), SK_DTYPE_UNKNOWN, -1, NULL);
 	}
 	if (Z_TYPE_P(start) == IS_OBJECT && Z_OBJCE_P(start) == zend_ce_closure) return callback_of_closure(start, -1, -1, NULL);
 	if (!ps_operand_from_zval(start, 1, &o)) return NULL;
-	if (o.kind != 0) { ps_operand_release(&o); zend_argument_type_error(1, "must be a Closure, an Expression, a Tensor, a name or null"); return NULL; }
+	if (o.kind != 0) {   /* an int, a float or a bool: a constant */
+		sk_value sv = ps_operand_value(&o);
+		sk_expr *c;
+		if (sk_expr_scalar(ps_ctx(), &sv, &c) != SK_OK) { ps_throw(); return NULL; }
+		return c;
+	}
 	return o.e;
 }
 
@@ -1238,6 +1285,60 @@ PHP_METHOD(Skein_Expression, __construct)
 	sk_expr_release(e);
 	adopt(ZEND_THIS, o);
 	OBJ_RELEASE(o);
+}
+
+/* static::operands($a, $b, ...): the caller's parameters, given by reference, as operands in place */
+PHP_METHOD(Skein_Expression, operands)
+{
+	zval *args = NULL;
+	uint32_t n = 0;
+	zend_execute_data *caller = EX(prev_execute_data);
+
+	ZEND_PARSE_PARAMETERS_START(0, -1) Z_PARAM_VARIADIC('*', args, n) ZEND_PARSE_PARAMETERS_END();
+	if (!caller || !caller->func || !ZEND_USER_CODE(caller->func->type)) { zend_throw_error(NULL, "operands() takes the parameters of the method that calls it: call it from a method of yours"); RETURN_THROWS(); }
+	zend_op_array *f = &caller->func->op_array;
+	const char *cls = f->scope ? ZSTR_VAL(f->scope->name) : "", *sep = f->scope ? "::" : "", *fn = f->function_name ? ZSTR_VAL(f->function_name) : "{main}";
+	for (uint32_t k = 0; k < n; k++) {
+		zval *a = &args[k], *v;
+		uint32_t i, np = f->num_args + ((f->fn_flags & ZEND_ACC_VARIADIC) ? 1 : 0);
+		if (Z_TYPE_P(a) != IS_REFERENCE) { zend_throw_error(NULL, "operands(): argument %u is not a variable", k + 1); RETURN_THROWS(); }
+		for (i = 0; i < np; i++) {
+			zval *cv = ZEND_CALL_VAR_NUM(caller, i);
+			if (Z_ISREF_P(cv) && Z_REF_P(cv) == Z_REF_P(a)) break;
+		}
+		if (i == np) { zend_throw_error(NULL, "operands(): argument %u is not a parameter of %s%s%s(): pass the method's parameters themselves", k + 1, cls, sep, fn); RETURN_THROWS(); }
+		const char *pn = ZSTR_VAL(f->vars[i]);
+		if (i == f->num_args) { zend_throw_error(NULL, "operands(): $%s of %s%s%s() is variadic: pass parameters one by one", pn, cls, sep, fn); RETURN_THROWS(); }
+		v = Z_REFVAL_P(a);
+		sk_expr *e = NULL;
+		switch (Z_TYPE_P(v)) {
+		case IS_NULL: e = hole_node(pn, SK_DTYPE_UNKNOWN, -1, NULL); break;
+		case IS_STRING:
+			if (!ident(Z_STRVAL_P(v), Z_STRLEN_P(v))) {
+				zend_value_error("%s%s%s(): Argument #%u ($%s) must be a hole name: " HOLE_NAME_RULE "; \"%s\" is not one", cls, sep, fn, i + 1, pn, Z_STRVAL_P(v));
+				RETURN_THROWS();
+			}
+			e = hole_node(Z_STRVAL_P(v), SK_DTYPE_UNKNOWN, -1, NULL);
+			break;
+		case IS_LONG: case IS_DOUBLE: case IS_TRUE: case IS_FALSE: {
+			ps_operand o;
+			ps_operand_from_zval(v, 0, &o);
+			sk_value sv = ps_operand_value(&o);
+			if (sk_expr_scalar(ps_ctx(), &sv, &e) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+			break;
+		}
+		case IS_ARRAY: zend_type_error("%s%s%s(): Argument #%u ($%s): a PHP array is not a tensor; use Tensor::fromArray()", cls, sep, fn, i + 1, pn); RETURN_THROWS();
+		case IS_OBJECT: if (instanceof_function(Z_OBJCE_P(v), buffers_get_class(BUFFERS_CE_TENSOR_AGGREGATE))) continue;
+			/* fall through */
+		default:
+			zend_type_error("%s%s%s(): Argument #%u ($%s) must be of type Buffers\\TensorAggregate|int|float|bool|string|null, %s given", cls, sep, fn, i + 1, pn, zend_zval_value_name(v));
+			RETURN_THROWS();
+		}
+		if (!e) RETURN_THROWS();
+		zval_ptr_dtor(v);
+		ZVAL_OBJ(v, ps_expr_object(e));
+		sk_expr_release(e);
+	}
 }
 
 /* the same chain outside a class: the Expression it builds */
@@ -1367,7 +1468,7 @@ void ps_op_construct(INTERNAL_FUNCTION_PARAMETERS, size_t cls)
 		ZVAL_DEREF(v);
 		if (i < 32 && (c->holes & (1u << i)) && (Z_TYPE_P(v) == IS_NULL || Z_TYPE_P(v) == IS_STRING)) {
 			const char *nm = Z_TYPE_P(v) == IS_STRING ? Z_STRVAL_P(v) : ((const zend_internal_arg_info *)EX(func)->common.arg_info)[i].name;
-			if (Z_TYPE_P(v) == IS_STRING && !Z_STRLEN_P(v)) { zend_argument_value_error(i + 1, "must be a name, not empty"); RETURN_THROWS(); }
+			if (Z_TYPE_P(v) == IS_STRING && !ps_hole_name_ok(Z_STRVAL_P(v), Z_STRLEN_P(v), i + 1)) RETURN_THROWS();
 			sk_expr *h = hole_node(nm, SK_DTYPE_UNKNOWN, -1, NULL);
 			if (!h) RETURN_THROWS();
 			zval_ptr_dtor(&args[i]);
@@ -1425,7 +1526,6 @@ PHP_METHOD(Skein_Expression, withOperands)
 	sk_expr_release(r);
 }
 
-PHP_METHOD(Skein_Operation, withOperands) { ZEND_MN(Skein_Expression_withOperands)(INTERNAL_FUNCTION_PARAM_PASSTHRU); }
 
 /* new Quantized($bytes, $format, $shape): the block-quantised leaf (fn.c's builder, in this call) */
 ZEND_FUNCTION(Skein_quantized);
@@ -1553,6 +1653,118 @@ static ZEND_NAMED_FUNCTION(hook_results)
 	zend_throw_error(NULL, "This %s has no result %.*s", ZSTR_VAL(self->ce->name), (int)len, fname);
 }
 
+/* ---- Transpose, Squeeze, Unsqueeze: movements built of a Permute or a Reshape ---- */
+
+/* the dimensions of x: ints and 0-d Expressions (symbolic), copied into dims; -1 after throwing */
+static int operand_dims(zval *x, zval *dims)
+{
+	zval sh;
+	uint32_t n;
+	const zval *d;
+
+	zend_call_method_with_0_params(Z_OBJ_P(x), Z_OBJCE_P(x), NULL, "getshape", &sh);
+	if (EG(exception)) { zval_ptr_dtor(&sh); return -1; }
+	d = buffers_shape_dims(Z_OBJ(sh), &n);
+	if (n > SK_MAX_NDIM) { zval_ptr_dtor(&sh); ps_too_many_dims((int)n); return -1; }
+	for (uint32_t i = 0; i < n; i++) ZVAL_COPY(&dims[i], &d[i]);
+	zval_ptr_dtor(&sh);
+	return (int)n;
+}
+
+static void dims_free(zval *dims, int n) { for (int i = 0; i < n; i++) zval_ptr_dtor(&dims[i]); }
+
+/* this becomes new <op's class>(x, list) */
+static void build_into(zval *this_, int op, zval *x, zval *list)
+{
+	zval r;
+
+	object_init_ex(&r, op_ce[op]);
+	zend_call_known_instance_method_with_2_params(op_ce[op]->constructor, Z_OBJ(r), NULL, x, list);
+	if (!EG(exception)) adopt(this_, Z_OBJ(r));
+	zval_ptr_dtor(&r);
+}
+
+static bool axis_in(zend_long *a, int n, uint32_t argno)
+{
+	if (*a < -n || *a >= n) { zend_argument_value_error(argno, "axis " ZEND_LONG_FMT " is out of bounds for %d axes", *a, n); return false; }
+	if (*a < 0) *a += n;
+	return true;
+}
+
+PHP_METHOD(Skein_Transpose, __construct)
+{
+	zval *x, dims[SK_MAX_NDIM], axes;
+	zend_long d0 = -2, d1 = -1;
+	int n;
+
+	ZEND_PARSE_PARAMETERS_START(1, 3) Z_PARAM_OBJECT_OF_CLASS(x, buffers_get_class(BUFFERS_CE_TENSOR_AGGREGATE)) Z_PARAM_OPTIONAL Z_PARAM_LONG(d0) Z_PARAM_LONG(d1) ZEND_PARSE_PARAMETERS_END();
+	if ((n = operand_dims(x, dims)) < 0) RETURN_THROWS();
+	dims_free(dims, n);
+	if (!axis_in(&d0, n, 2) || !axis_in(&d1, n, 3)) RETURN_THROWS();
+	array_init_size(&axes, (uint32_t)n);
+	for (int i = 0; i < n; i++) add_next_index_long(&axes, i == d0 ? d1 : i == d1 ? d0 : i);
+	build_into(ZEND_THIS, PS_OP_Permute, x, &axes);
+	zval_ptr_dtor(&axes);
+}
+
+PHP_METHOD(Skein_Squeeze, __construct)
+{
+	zval *x, dims[SK_MAX_NDIM], shape;
+	zend_long axis;
+	int n;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2) Z_PARAM_OBJECT_OF_CLASS(x, buffers_get_class(BUFFERS_CE_TENSOR_AGGREGATE)) Z_PARAM_LONG(axis) ZEND_PARSE_PARAMETERS_END();
+	if ((n = operand_dims(x, dims)) < 0) RETURN_THROWS();
+	if (!axis_in(&axis, n, 2)) { dims_free(dims, n); RETURN_THROWS(); }
+	if (Z_TYPE(dims[axis]) != IS_LONG || Z_LVAL(dims[axis]) != 1) {
+		if (Z_TYPE(dims[axis]) == IS_LONG) zend_argument_value_error(2, "axis " ZEND_LONG_FMT " has length " ZEND_LONG_FMT ", not 1", axis, Z_LVAL(dims[axis]));
+		else zend_argument_value_error(2, "axis " ZEND_LONG_FMT " has a length that is not known before computing; squeeze an axis of length 1", axis);
+		dims_free(dims, n);
+		RETURN_THROWS();
+	}
+	array_init_size(&shape, (uint32_t)n);
+	for (int i = 0; i < n; i++) { if (i != axis) { Z_TRY_ADDREF(dims[i]); add_next_index_zval(&shape, &dims[i]); } }
+	dims_free(dims, n);
+	build_into(ZEND_THIS, PS_OP_Reshape, x, &shape);
+	zval_ptr_dtor(&shape);
+}
+
+PHP_METHOD(Skein_Unsqueeze, __construct)
+{
+	zval *x, dims[SK_MAX_NDIM], shape;
+	zend_long axis;
+	int n;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2) Z_PARAM_OBJECT_OF_CLASS(x, buffers_get_class(BUFFERS_CE_TENSOR_AGGREGATE)) Z_PARAM_LONG(axis) ZEND_PARSE_PARAMETERS_END();
+	if ((n = operand_dims(x, dims)) < 0) RETURN_THROWS();
+	if (n == SK_MAX_NDIM) { dims_free(dims, n); ps_too_many_dims(n + 1); RETURN_THROWS(); }
+	if (!axis_in(&axis, n + 1, 2)) { dims_free(dims, n); RETURN_THROWS(); }
+	array_init_size(&shape, (uint32_t)n + 1);
+	for (int i = 0; i <= n; i++) {
+		if (i == axis) add_next_index_long(&shape, 1);
+		if (i < n) { Z_TRY_ADDREF(dims[i]); add_next_index_zval(&shape, &dims[i]); }
+	}
+	dims_free(dims, n);
+	build_into(ZEND_THIS, PS_OP_Reshape, x, &shape);
+	zval_ptr_dtor(&shape);
+}
+
+/* ---- Skein\Tensor ---- */
+
+/* new Skein\Tensor($value): fixed numbers, a snapshot of $value (ps_tensor_leaf()) */
+PHP_METHOD(Skein_Tensor, __construct)
+{
+	zend_object *t;
+	ps_expr *x = ps_expr_from(Z_OBJ_P(ZEND_THIS));
+
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_OBJ_OF_CLASS(t, buffers_get_class(BUFFERS_CE_TENSOR)) ZEND_PARSE_PARAMETERS_END();
+	if (x->e) { zend_throw_error(NULL, "This Skein\\Tensor is already built"); RETURN_THROWS(); }
+	sk_expr *e = ps_tensor_leaf(t);
+	if (!e) RETURN_THROWS();
+	x->e = e;
+	sk_expr_set_binding_data(e, Z_OBJ_P(ZEND_THIS));
+}
+
 /* ---- Callback ---- */
 
 PHP_METHOD(Skein_Callback, __construct)
@@ -1560,7 +1772,7 @@ PHP_METHOD(Skein_Callback, __construct)
 	zval *fn, *grad = NULL;
 	zend_object *dt = NULL;
 	HashTable *shape = NULL;
-	sk_dim dims[BUFFERS_MAX_NDIM];
+	sk_dim dims[SK_MAX_NDIM];
 	int ndim = -1;
 
 	ZEND_PARSE_PARAMETERS_START(1, 4)
@@ -1578,7 +1790,7 @@ PHP_METHOD(Skein_Callback, __construct)
 		ndim = 0;
 		ZEND_HASH_FOREACH_VAL(shape, v) {
 			ZVAL_DEREF(v);
-			if (ndim == BUFFERS_MAX_NDIM) { zend_argument_value_error(4, "must have at most %d dimensions", BUFFERS_MAX_NDIM); RETURN_THROWS(); }
+			if (ndim == SK_MAX_NDIM) { zend_argument_value_error(4, "must have at most %d dimensions", SK_MAX_NDIM); RETURN_THROWS(); }
 			if (Z_TYPE_P(v) == IS_NULL) dims[ndim++].value = -1;
 			else if (Z_TYPE_P(v) == IS_LONG && Z_LVAL_P(v) >= 0) dims[ndim++].value = Z_LVAL_P(v);
 			else { zend_argument_value_error(4, "must contain non-negative ints and nulls"); RETURN_THROWS(); }
@@ -1603,6 +1815,15 @@ PHP_METHOD(Skein_Expression, getTensor)
 	ZEND_PARSE_PARAMETERS_NONE();
 	ps_expr *x = ps_expr_from(Z_OBJ_P(ZEND_THIS));
 	if (!self_expr(ZEND_THIS)) RETURN_THROWS();
+	if (op_index(x->e) == PS_OP_Tensor) {   /* fixed numbers: what it holds, without computing */
+		sk_expr_info ti;
+		sk_expr_get_info(x->e, &ti);
+		if (!SK_DTYPE_IS_QUANT(ti.dtype)) {
+			zend_object *t = ps_leaf_tensor_read_only(x->e);
+			if (!t) RETURN_THROWS();
+			RETURN_OBJ(t);
+		}
+	}
 	if (!x->g) {
 		sk_named_expr out = { "result", x->e };
 		if (sk_graph_create(ps_ctx(), &out, 1, NULL, 0, &x->g) != SK_OK) { ps_throw(); RETURN_THROWS(); }
@@ -1633,7 +1854,7 @@ static int declared_shape(HashTable *shape, sk_dim *dims, uint32_t argno)
 	int ndim = 0;
 	ZEND_HASH_FOREACH_VAL(shape, v) {
 		ZVAL_DEREF(v);
-		if (ndim == BUFFERS_MAX_NDIM) { zend_argument_value_error(argno, "must have at most %d dimensions", BUFFERS_MAX_NDIM); return -1; }
+		if (ndim == SK_MAX_NDIM) { zend_argument_value_error(argno, "must have at most %d dimensions", SK_MAX_NDIM); return -1; }
 		if (Z_TYPE_P(v) == IS_NULL) dims[ndim++].value = -1;
 		else if (Z_TYPE_P(v) == IS_LONG && Z_LVAL_P(v) >= 0) dims[ndim++].value = Z_LVAL_P(v);
 		else if (Z_TYPE_P(v) == IS_STRING && Z_STRLEN_P(v)) { dims[ndim].name = Z_STRVAL_P(v); dims[ndim++].value = -1; }
@@ -1651,7 +1872,7 @@ PHP_METHOD(Skein_Parameter, __construct)
 	zend_object *value;
 	bool trainable = true;
 	buffers_tensor_info ti;
-	sk_dim dims[BUFFERS_MAX_NDIM];
+	sk_dim dims[SK_MAX_NDIM];
 	sk_expr *e;
 	char unique[96];
 
@@ -1729,7 +1950,7 @@ PHP_METHOD(Skein_Input, __construct)
 	HashTable *shape = NULL;
 	zval *dflt = NULL;
 	int ndim = -1;
-	sk_dim dims[BUFFERS_MAX_NDIM];
+	sk_dim dims[SK_MAX_NDIM];
 	sk_expr *e;
 
 	ZEND_PARSE_PARAMETERS_START(0, 4)
@@ -1745,7 +1966,7 @@ PHP_METHOD(Skein_Input, __construct)
 		RETURN_THROWS();
 	}
 	if (x->e) { zend_throw_error(NULL, "Input is already constructed"); RETURN_THROWS(); }
-	if (name && (ZSTR_LEN(name) == 0 || ZSTR_VAL(name)[0] == '#')) { zend_argument_value_error(1, "must be a name (not empty, not starting with #) or null"); RETURN_THROWS(); }
+	if (name && !ps_hole_name_ok(ZSTR_VAL(name), ZSTR_LEN(name), 1)) RETURN_THROWS();
 	memset(dims, 0, sizeof dims);
 	if (shape && (ndim = declared_shape(shape, dims, 3)) < 0) RETURN_THROWS();
 	if (!(e = hole_node(name ? ZSTR_VAL(name) : NULL, dt ? (sk_dtype)buffers_dtype_from_object(dt) : SK_DTYPE_UNKNOWN, ndim, dims))) RETURN_THROWS();
@@ -1841,6 +2062,12 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_hook_name, 0, 0, IS_STRING, 1)
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_hook_expr, 0, 0, Skein\\Expression, 0)
 ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_hook_dtype, 0, 0, Buffers\\DType, 1)
+ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_hook_shape, 0, 0, Buffers\\Shape, 0)
+ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_hook_ndim, 0, 0, IS_LONG, 0)
+ZEND_END_ARG_INFO()
 
 static zend_type class_type(const char *name, bool nullable)
 {
@@ -1856,6 +2083,9 @@ void ps_expr_minit(void)
 		{ "operands", (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY), hook_operands, ai_hook_array },
 		{ "attributes", (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY), hook_attributes, ai_hook_array },
 		{ "name", (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING | MAY_BE_NULL), hook_name, ai_hook_name },
+		{ "dtype", class_type("Buffers\\DType", true), hook_dtype, ai_hook_dtype },
+		{ "shape", class_type("Buffers\\Shape", false), hook_shape, ai_hook_shape },
+		{ "ndim", (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_LONG), hook_ndim, ai_hook_ndim },
 	};
 
 	ps_ce_op = zend_register_internal_enum("Skein\\Op", IS_STRING, NULL);
@@ -1869,7 +2099,6 @@ void ps_expr_minit(void)
 	expr_handlers.free_obj = expr_free;
 	expr_handlers.clone_obj = NULL;
 	expr_handlers.compare = expr_compare;
-	expr_handlers.cast_object = expr_cast;
 	expr_handlers.do_operation = expr_do_operation;
 	expr_handlers.get_debug_info = expr_get_debug_info;
 	expr_handlers.get_gc = expr_get_gc;
@@ -1886,13 +2115,9 @@ void ps_expr_minit(void)
 	ps_ce_expression = zend_register_internal_class_ex(&ce, NULL);
 	ps_ce_expression->ce_flags |= ZEND_ACC_EXPLICIT_ABSTRACT_CLASS | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
 	ps_ce_expression->create_object = expr_create;
-	buffers_declare_virtual_props(ps_ce_expression, props, 4);
-	buffers_implement_tensor_interface(ps_ce_expression, hook_dtype, hook_shape, hook_ndim);
-	zend_class_implements(ps_ce_expression, 1, zend_ce_arrayaccess);
-	{
-		zend_class_entry *tif = buffers_get_class(BUFFERS_CE_TENSOR_INTERFACE);
-		if (tif && tif->interface_gets_implemented != tensor_if_check_layers) { tensor_if_check = tif->interface_gets_implemented; tif->interface_gets_implemented = tensor_if_check_layers; }
-	}
+	ps_ce_expression->get_iterator = ps_not_iterable;
+	buffers_declare_virtual_props(ps_ce_expression, props, 7);
+	zend_class_implements(ps_ce_expression, 3, buffers_get_class(BUFFERS_CE_TENSOR_AGGREGATE), zend_ce_arrayaccess, php_json_serializable_ce);
 
 	INIT_CLASS_ENTRY(ce, "Skein\\Operation", class_Skein_Operation_methods);
 	ps_ce_operation = zend_register_internal_class_ex(&ce, ps_ce_expression);
@@ -1934,6 +2159,24 @@ void ps_expr_minit(void)
 	ps_ce_quantized = zend_register_internal_class_ex(&ce, ps_ce_expression);
 	ps_ce_quantized->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
 	ps_ce_quantized->create_object = expr_create;
+
+	INIT_CLASS_ENTRY(ce, "Skein\\Tensor", class_Skein_Tensor_methods);
+	ps_ce_tensor = zend_register_internal_class_ex(&ce, ps_ce_expression);
+	ps_ce_tensor->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
+	ps_ce_tensor->create_object = expr_create;
+	op_ce[PS_OP_Tensor] = ps_ce_tensor;
+
+	{
+		const char *names[3] = { "Skein\\Transpose", "Skein\\Squeeze", "Skein\\Unsqueeze" };
+		const zend_function_entry *methods[3] = { class_Skein_Transpose_methods, class_Skein_Squeeze_methods, class_Skein_Unsqueeze_methods };
+		for (int i = 0; i < 3; i++) {
+			zend_class_entry mc, *c;
+			INIT_CLASS_ENTRY_EX(mc, names[i], strlen(names[i]), methods[i]);
+			c = zend_register_internal_class_ex(&mc, ps_ce_expression);
+			c->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
+			c->create_object = expr_create;
+		}
+	}
 
 	INIT_CLASS_ENTRY(ce, "Skein\\Input", class_Skein_Input_methods);
 	ps_ce_input = zend_register_internal_class_ex(&ce, ps_ce_expression);

@@ -17,8 +17,9 @@ final class Sort extends Expression
     public function __construct(Tensor|Expression $x, int $axis = -1, bool $descending = false)
     {
         $n = $x->shape[$axis < 0 ? $axis + $x->ndim : $axis];
-        parent::__construct(new TopkValues($x, $n, $axis, $descending));
+        $top = new Topk($x, $n, $axis, $descending);
+        parent::__construct($top);
         $this->values = $this;
-        $this->indices = new TopkIndices($x, $n, $axis, $descending);
+        $this->indices = $top->indices;
     }
 }

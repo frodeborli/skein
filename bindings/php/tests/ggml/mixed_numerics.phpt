@@ -7,7 +7,7 @@ ggml-cuda: numerics 'mixed' (what 'auto' resolves to under prefer 'speed' on a d
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use Skein\{Cast, MatMul, PermuteDims, Quantized};
+use Skein\{Cast, MatMul, Permute, Quantized};
 
 $K = 512; $N = 384;
 mt_srand(7);
@@ -16,7 +16,7 @@ $bytes = '';
 for ($i = 0; $i < $nb * 144; $i++) $bytes .= chr(mt_rand(0, 255));
 for ($b = 0; $b < $nb; $b++) foreach ([0, 2] as $o) $bytes[$b * 144 + $o + 1] = chr(mt_rand(0, 255) & 0x2B);   // small finite Float16 d and dmin
 $w = new Quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), 'q4_k', [$N, $K]);
-$wt = new PermuteDims(new Cast($w, DType::Float32), [1, 0]);
+$wt = new Permute(new Cast($w, DType::Float32), [1, 0]);
 $bits = fn($t) => md5(($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get()))->buffer->toString());
 foreach ([1, 2, 3, 8, 32] as $T) {
     $in = new Input('x', DType::Float32, [$T, $K]);

@@ -6,13 +6,13 @@ Errors on the line that builds the expression; closed classes and read-only prop
 <?php
 require __DIR__ . '/helpers.inc';
 use Buffers\{Buffer, DType, Tensor};
-use Skein\{Expression, Input, Graph, Op, Add, BitwiseAnd, BitwiseLeftShift, BroadcastTo, Cast, Exp, Flip, FloorDivide, Less, Log, Maximum, Neg, Pad, PermuteDims, Reshape, Slice, Sqrt, UpdateSlice, Where};
+use Skein\{Expression, Input, Graph, Op, Add, BitwiseAnd, BitwiseLeftShift, BroadcastTo, Cast, Exp, Flip, FloorDivide, Less, Log, Maximum, Neg, Pad, Permute, Reshape, Slice, Sqrt, UpdateSlice, Where};
 
 // errors surface on the line that builds the expression (dtype and shape are inferred immediately)
 $x = T(DType::Float32, [2, 3]);
 $i = T(DType::Int32, [2, 3]);
 echo E(fn() => new Reshape($x, [4])), "\n", E(fn() => new Reshape($x, [-1, -1])), "\n", E(fn() => new Reshape($x, [-1, 4])), "\n", E(fn() => new Reshape($x, [-2])), "\n", E(fn() => new Reshape($x, [1, 2, 3, 1, 1, 1, 1, 1, 1])), "\n", E(fn() => new Reshape($x, ['a'])), "\n";
-echo E(fn() => new PermuteDims($x, [0])), "\n", E(fn() => new PermuteDims($x, [0, 0])), "\n", E(fn() => new PermuteDims($x, [0, 2])), "\n", E(fn() => new PermuteDims($x, [1.5, 0])), "\n";
+echo E(fn() => new Permute($x, [0])), "\n", E(fn() => new Permute($x, [0, 0])), "\n", E(fn() => new Permute($x, [0, 2])), "\n", E(fn() => new Permute($x, [1.5, 0])), "\n";
 echo E(fn() => new BroadcastTo($x, [3])), "\n", E(fn() => new BroadcastTo($x, [4, 3])), "\n", E(fn() => new BroadcastTo($x, [3, 3])), "\n", E(fn() => new BroadcastTo($x, [-1])), "\n";
 echo E(fn() => new Slice($x, [[0, 1], [0, 1], [0, 1]])), "\n", E(fn() => new Slice($x, [[0, 1, 0]])), "\n", E(fn() => new Slice($x, [[0, 'a']])), "\n", E(fn() => new Slice($x, [0])), "\n", E(fn() => new Slice($x, [[0, 1, 2, 3]])), "\n", E(fn() => new Slice($x, [[T(DType::Int32, [2]), 1]])), "\n", E(fn() => new Slice($x, [[T(DType::Float32, []), 1]])), "\n", E(fn() => new Slice($x, [[0, 1, 1.5]])), "\n";
 echo E(fn() => new Pad($x, [[1, 1]])), "\n", E(fn() => new Pad($x, [[1, 1], [-1, 0]])), "\n", E(fn() => new Pad($x, [[1], [1, 1]])), "\n", E(fn() => new Pad($i, [[1, 1], [0, 0]], 1.5)), "\n", E(fn() => new Pad(T(DType::Bool, [1]), [[1, 1]], 1)), "\n";
@@ -39,10 +39,10 @@ ValueError: Cannot reshape a tensor of shape [2, 3] (6 elements) into the reques
 ValueError: Skein\Reshape::__construct(): Argument #2 ($shape) must not contain -2
 ValueError: Skein\Reshape::__construct(): Argument #2 ($shape) must have at most 8 entries
 TypeError: Skein\Reshape::__construct(): Argument #2 ($shape) must be a list of ints and 0-d integer tensors, string given
-ValueError: permute_dims(): 1 axes given for 2 dimensions
-ValueError: permute_dims(): the axes are not a permutation
-ValueError: permute_dims(): the axes are not a permutation
-TypeError: Skein\PermuteDims::__construct(): Argument #2 ($axes) must be a list of ints, float given in $axes
+ValueError: permute(): 1 axes given for 2 dimensions
+ValueError: permute(): the axes are not a permutation
+ValueError: permute(): the axes are not a permutation
+TypeError: Skein\Permute::__construct(): Argument #2 ($axes) must be a list of ints, float given in $axes
 ValueError: Cannot broadcast a tensor of shape [2, 3] to [3]
 ValueError: Cannot broadcast a tensor of shape [2, 3] to [4, 3]
 ValueError: Cannot broadcast a tensor of shape [2, 3] to [3, 3]
@@ -76,8 +76,8 @@ TypeError: log() is not defined for Bool; cast() it to a floating point type fir
 TypeError: sqrt() is not defined for Bool; cast() it to a floating point type first (cast($x, DType::Float32))
 Skein\Add
 Skein\Add
-TypeError: Skein\Add::__construct(): Argument #2 ($b) must be of type Buffers\Tensor|Skein\Expression|string|int|float|bool|null, array given
-TypeError: Skein\Add::__construct(): Argument #2 ($b) must be of type Buffers\Tensor|Skein\Expression|string|int|float|bool|null, stdClass given
+TypeError: Skein\Add::__construct(): Argument #2 ($b) must be of type Buffers\TensorAggregate|string|int|float|bool|null, array given
+TypeError: Skein\Add::__construct(): Argument #2 ($b) must be of type Buffers\TensorAggregate|string|int|float|bool|null, stdClass given
 ArgumentCountError: Skein\Add::__construct() expects exactly 2 arguments, 1 given
 ArgumentCountError: Skein\Neg::__construct() expects exactly 1 argument, 0 given
 ArgumentCountError: Skein\Add::__construct() expects exactly 2 arguments, 3 given
@@ -98,7 +98,7 @@ Error: Cannot instantiate abstract class Skein\Expression
 Error: Trying to clone an uncloneable object of class Skein\Add
 Exception: Serialization of 'Skein\Add' is not allowed
 Error: Cannot create dynamic property Skein\Input::$undefined
-ValueError: Skein\Input::__construct(): Argument #1 ($name) must be a name (not empty, not starting with #) or null
+ValueError: Skein\Input::__construct(): Argument #1 ($name) must be a hole name: an identifier ([A-Za-z_][A-Za-z0-9_]*) or a dotted path that starts with one (layers.0.weight, layers.*.weight); "" is not one
 ValueError: Skein\Input::__construct(): Argument #3 ($shape) must contain non-negative ints, nulls and names (strings) of symbolic dimensions
 ValueError: Skein\Input::__construct(): Argument #3 ($shape) must contain non-negative ints, nulls and names (strings) of symbolic dimensions
 ValueError: Skein\Input::__construct(): Argument #3 ($shape) must have at most 8 dimensions

@@ -1,7 +1,6 @@
 # Project: where you decide which resources a program may use
 
-Status: built (rounds 48 to 60). Written as a design in round 47; the notes "Changed in implementation" and the status notes of section 10
-say what was built differently. Since round 60 the Project is the runtime of every recipe and the one place for devices **and** settings
+Status: built. The notes "As built" say where the implementation differs from the design. The Project is the runtime of every recipe and the one place for devices **and** settings
 (section 1, "Settings"). Code marked *pseudocode* uses models Skein does not have yet.
 
 ## The problem in one paragraph
@@ -59,8 +58,8 @@ $p = new Skein\Project(devices: [
 
 ### Settings
 
-*(Round 60.)* Expressions and Graphs are pure recipes: they say what to compute. The project is the runtime, and the one place where both
-the devices and the settings are given. A recipe has no backend, context or settings of its own any more.
+Expressions and Graphs are pure recipes: they say what to compute. The project is the runtime, and the one place where both
+the devices and the settings are given. A recipe has no backend, context or settings of its own.
 
 ```php
 $p = new Skein\Project('cuda:0=20G, cpu:overflow', prefer: 'speed', maxBatch: 8);   // devices and the settings of everything it runs
@@ -121,7 +120,7 @@ What it means and costs per backend, measured:
   to +87% at 32 on the 3090; docs/design/marlin-q4k.md). Under `'accuracy'` the fused attention is also replaced by its decomposition.
 - **pjrt (XLA).** Training under `'speed'` drifts run to run from about step 8 (operations that accumulate in a run-dependent order: atomics
   such as the embedding gradient's scatter-add, reductions XLA splits across blocks; and each compile picking its own GEMM algorithms:
-  plugins/pjrt/NOTES.md, round 22). `deterministic: true` compiles with XLA's deterministic ops and the decomposed attention (XLA 0.12's cuDNN
+  plugins/pjrt/NOTES.md). `deterministic: true` compiles with XLA's deterministic ops and the decomposed attention (XLA 0.12's cuDNN
   attention backward fails under them): bit-identical runs, at a cost of 10-14% tokens/s (SmolLM2 full fine-tune).
 - **reference.** Always deterministic.
 
@@ -143,7 +142,7 @@ one is a pin (the backend and its device), several a placement over them. The ar
 ### The C API, and PHP as a thin layer
 
 The Project's semantics live in libskein, so the Python, Node and Rust bindings to come get the same behaviour from the core; ext-skein only
-turns named arguments into these calls (core/include/skein.h, "Round 60"):
+turns named arguments into these calls (core/include/skein.h):
 
 - `sk_project_set_setting(p, key, value, source)`: a setting of the project (value `""`: unset); `source` is the words `settings()` shows.
 - `sk_project_set_devices(p, devices, source)`: the devices string.
@@ -196,7 +195,7 @@ given back at its end.
   in place. A soft claim is the thing the project reclaims when another graph needs room.
 - State stays where it is, as a **hard claim** while it is live (a sequence holds a slot; a Trainer has optimizer moments).
 
-> **Changed in implementation (round 48).** The lease is checked *after* the plan is compiled, not before: ggml puts a plan's weights on the
+> **As built.** The lease is checked *after* the plan is compiled, not before: ggml puts a plan's weights on the
 > device when it compiles it, and only then does the backend know what the plan needs. A refused run therefore gives back the weights its
 > compile uploaded (they are dropped, unless another graph shares them; its next run brings them back). A compile that runs out of device
 > memory in a project is turned into the same `DoesNotFitException` with the holders listed. Working memory is counted per device as the
@@ -204,7 +203,7 @@ given back at its end.
 > Weights are counted per weight buffer, so the prefill and decode graphs of one model, which share their weights, count them once; state
 > tensors (a KV cache bound to two graphs) likewise. Leases are counted (running, runs) but never wait (step 6).
 >
-> **Changed in implementation (round 49).** In a project made with `new Project(...)` every run takes a *turn* on each physical device of
+> In a project made with `new Project(...)` every run takes a *turn* on each physical device of
 > its plan: one run at a time per device, granted by rank, then first come first served. (The default project schedules nothing; it
 > only checks budgets once some are set, so code without a Project runs exactly as before.) A run that cannot have its turn or its memory
 > yet becomes a waiting job; in a fiber it suspends through the waiter, without fibers `compute()` blocks. A higher-ranked graph that has
@@ -213,15 +212,14 @@ given back at its end.
 > its previous run ends. A Generator writes its inputs to the device before it asks for its lease, and a write to a device waits,
 > blocking the process, for what runs there; a fiber's run therefore asks for its turn only after the run in flight on that device ends.
 >
-> **Changed in round 50.** That ordering is fixed for models in a project: their Generators keep the token, the position and the next
+> A model's Generators in a project keep the token, the position and the next
 > token in host memory (the run copies them to the device in its turn, on the device's worker thread), and `reset()` zeroes the states
-> with a run of the project instead of a copy. A fiber's run now asks for its turn at once and waits in the queue while another runs.
-> (Generators outside a project are unchanged.)
+> with a run of the project instead of a copy. A fiber's run asks for its turn at once and waits in the queue while another runs.
 >
-> **Changed in round 52: an explicit hold window.** The automatic window depends on timing: how fast the machine gets to the model's next
+> **An explicit hold window.** The automatic window depends on timing: how fast the machine gets to the model's next
 > run. `new Project(holdWindow: s)` / `setHoldWindow(s)` (C: `sk_project_set_hold_window`) sets it: after any model's run the device is
 > kept that long for that model's next run, against models of its rank or lower, and that next run goes before the leases of its rank
-> waiting there. Either way the window is the last model's on that device: another model's lease since ends it. The others wait it out
+> waiting there. Either way the window is the last model's on that device: another model's lease ends it. The others wait it out
 > after the model's last run, so a long window suits models that run in a sequence (a sampler's steps). The tests that check the order of
 > turns (waiting and refusal, priorities) set one, so they assert the order and not the clock.
 
@@ -263,7 +261,7 @@ in order:
 
 When the evicted graph runs again, its lease brings its weights back the same way (rules 1–5 apply to whoever is in the way).
 
-> **Changed in implementation (round 49).** Rules 1–5 are built; rule 6 is step 7. The candidates are the idle graphs with weights on
+> **As built.** Rules 1–5. The candidates are the idle graphs with weights on
 > the device that share none of them with the graph asking; they are ordered by rank, then "dropped or kept in host memory" before "written
 > to the spill directory", then the measured cost to bring them back (bytes, until a restore on that device was timed), then least recently
 > used. Whole models go, per device. **Dropping** frees the weights that ggml reads unchanged from a captured host tensor (the mapped
@@ -272,10 +270,9 @@ When the evicted graph runs again, its lease brings its weights back the same wa
 > budget (`['cpu' => ['budget' => ..., 'role' => 'overflow']]`), or when the device shares its memory with the host. On a device whose
 > memory *is* host memory (the CPU, Apple's unified memory, physical id `host`), moving weights to host memory frees nothing, so there
 > only dropped (or spilled) bytes count as made room, and `explain()` says so. Every move, and every restore with its measured time, is an
-> event in `explain()`. Round 48's `reside('drop')` dropped nothing (it looked at the program's captured tensors after the compile, when
-> they are no longer set); fixed, with a test that a dropped model keeps less than 5% of its weights in host memory.
+> event in `explain()`. A dropped model keeps less than 5% of its weights in host memory.
 >
-> **Changed in round 50 (step 7, rule 6).** Built: when moving weights off is not enough, the state of an idle model of a *lower* rank than
+> **Rule 6.** When moving weights off is not enough, the state of an idle model of a *lower* rank than
 > the one asking (its KV caches, slot pools, recurrent states) moves to host memory, whole per device, and comes back when its next run is
 > granted, bit-identical. ggml moves a state tensor by copying it to host memory and freeing its device buffer; the tensor object stays the
 > same (its DLPack handle points at the plugin's record, not at device memory), and any later use of it, inside or outside a project, brings
@@ -311,7 +308,7 @@ When the evicted graph runs again, its lease brings its weights back the same wa
   evicted: the overflow device is full)."*
 - A waiting lease in a fiber suspends through the existing waiter, so other fibers run meanwhile. Without fibers, `compute()` blocks.
 
-> **Changed in implementation (round 49).** As described, with `leaseTimeout: 0` meaning "never wait: refuse at once". A waiting fiber
+> **As built.** As described, with `leaseTimeout: 0` meaning "never wait: refuse at once". A waiting fiber
 > that is cancelled (the waiter throws) leaves the queue. Dynamic batching: the calls of one graph that queue while its run waits for its
 > turn become one run when the turn comes (one lease, as above); slot pools are state, so they are never moved off (rule 6 is step 7).
 > The refusal names the device and every holder: *"'late' (background) waited 0.001 s for its turn on ggml-cuda:0 (the project's lease
@@ -320,7 +317,7 @@ When the evicted graph runs again, its lease brings its weights back the same wa
 
 ## 3. Placing all graphs of a project together
 
-> **Changed in implementation (round 50), a first version.** Built for the graphs that are placed over several devices
+> **As built (first version).** For the graphs that are placed over several devices
 > (a project of several devices, or the backend `'auto'` with the option `devices`): the project arranges them before each is placed. Models are ordered by how often they
 > run: runs per round where `Project::setRunsPerRound($name, $n)` gives it, else their leases in the last 30 s; a model keeps its place
 > until another runs half as often again (no flapping), then the higher rank, then the one attached first. In that order each model gets
@@ -329,7 +326,7 @@ When the evicted graph runs again, its lease brings its weights back the same wa
 > per model and device (`project_caps`), so a change compiles new plans; the arrangement is kept while the members, the budgets and the
 > order stay the same.
 >
-> **Round 51: the cost model.** A model that does not fit next to the ones before it is placed one of two ways, whichever costs less per
+> **The cost model.** A model that does not fit next to the ones before it is placed one of two ways, whichever costs less per
 > round: on the slower devices (and what is left of the fast one), its runs take longer: its runs per round times the difference between a
 > run placed that way and a run with the fast device's whole budget, both by the placement's own estimate (planned, not compiled; its
 > transfers between stages included); or swapping: it gets the fast device's whole budget, and the eviction moves it and the models in its
@@ -344,7 +341,7 @@ When the evicted graph runs again, its lease brings its weights back the same wa
 > them over their device, the project's other devices and the CPU. Without it they keep their device, swap when they must, and
 > `explain()` says that allowing it would avoid that.
 
-Round 41's planner splits one graph across devices: a minimum cut, store devices for tables that are only looked up, stages in program
+The planner splits one graph across devices: a minimum cut, store devices for tables that are only looked up, stages in program
 order. A project adds one level above it: which graphs get which devices, given how often each one runs.
 
 ### The idea in one example
@@ -405,12 +402,12 @@ Nothing changes the default project: it has no setters (devices, settings, budge
 movable all refuse, naming why). A program that wants other devices or settings makes a Project of its own and runs its recipes there;
 `Project::default()->add($recipe, ...)` gives one recipe settings of its own in the default, as in any project.
 
-> **Changed in implementation (round 48).** The default project has **no budgets**: it only counts its graphs. Today's budget (free memory
+> **As built.** The default project has **no budgets**: it only counts its graphs. The budget (free memory
 > minus the workspace) is what the backend and placement already enforce, and a second check of the same thing could only refuse runs that
-> work today. It schedules nothing (no turns, no arrangement); its listing (`Project::default()->memory()`) is what it adds. The rank of a
+> would work. It schedules nothing (no turns, no arrangement); its listing (`Project::default()->memory()`) is what it adds. The rank of a
 > graph is called **rank** (`'background' | 'normal' | 'interactive'`).
 >
-> **Postponed (round 60).** Configuring the default project from outside (environment variables, php.ini) waits until the API surface is
+> **Not supported yet.** Configuring the default project from outside (environment variables, php.ini) waits until the API surface is
 > complete.
 
 ## 5. Where it lives
@@ -450,10 +447,10 @@ A plugin needs one new capability: to move a resident weight buffer to another p
 compile time). ggml has what it needs (buffers per backend, `ggml_backend_tensor_copy`). A plugin without the capability can still be part
 of a project; its weights are just never evicted (they count as hard claims).
 
-> **As built (round 48).** The ABI is smaller than the sketch above, which stays the target: `sk_project_create/default/retain/release`,
+> **As built.** The ABI is smaller than the sketch above, which stays the target: `sk_project_create/default/retain/release`,
 > `sk_project_set_device(p, target, budget, fraction, reserve, role)` (bytes and a fraction, the smaller wins, never the last `reserve`
 > bytes), `sk_project_attach(p, g, name, rank, &out)` (a new graph, as the other `sk_graph_with_*` calls make; there is no detach: release
-> the graph; round 60 replaced it by `sk_project_add` and `sk_project_graph`, section 1, "The C API"), `sk_project_json()`, plus `sk_graph_memory(g)` (the last run's memory per device by kind) and `sk_graph_reside(g, where)`.
+> the graph; see `sk_project_add` and `sk_project_graph`, section 1, "The C API"), `sk_project_json()`, plus `sk_graph_memory(g)` (the last run's memory per device by kind) and `sk_graph_reside(g, where)`.
 > Leases are taken inside `sk_run()`; there is no public lease call yet. Two plugin entries were added to `sk_backend`:
 > `plan_memory_kinds` (weights and working memory, the weight buffers by id, whether they are on the device) and `plan_reside`
 > (`SK_RESIDE_DEVICE | HOST | DROP`). In ggml a plan's own weight buffer is freed and its tensors placed again on the way back; every
@@ -471,14 +468,13 @@ spoken over a socket (a lease is a request for bytes on a device with a rank and
 
 ## 6. How it relates to what exists
 
-- **Settings** *(round 60)*. The project is the one place for them (section 1, "Settings"), with where a recipe runs (backend, devices,
+- **Settings.** The project is the one place for them (section 1, "Settings"), with where a recipe runs (backend, devices,
   placement): its constructor and `add()`. Recipes carry none.
 - **Graph and Expression.** Recipes. `$p->compute($recipe)` attaches one by itself; `$p->add($recipe, ...)` names, ranks or configures it;
   `$p->load($dir)` loads a model with every graph it makes in the project. Recipes not run in a project of their own use the default project.
 - **placement().** `$p->placement($recipe)`: unchanged for one graph, with one difference: it plans within the budgets the project gives
   the graph, not the device's free memory. `$p->explain()` is the new project-level report (section 8).
-  > **Not yet (round 48).** Placement does not read the project's budgets; a placed graph's lease is checked against them after it is
-  > placed. `memory()` (on a Graph and on a Project) is the report for now; `explain()` comes with joint placement (step 8).
+  > **As built.** Placement plans within the project's budgets: a placed graph's targets are capped by the budget of their physical device, and a budget change compiles a new plan. A placed graph's first plan can exceed the budget when the backend needs more than the placement estimated (a warning says so); the placement learns the difference and its next plan fits.
 - **Generator.** Each token is a run, so each token is a lease. Its states (KV caches, slot pools) are hard claims. A Generator made from a
   model in a project runs in the same project.
 - **Trainer.** Each step is a run. Optimizer moments and Float32 master weights are state. A Trainer takes `project:` (and `settings:`
@@ -637,8 +633,8 @@ What happens:
 
 | Question | Options | Recommendation |
 |---|---|---|
-| How is a graph attached? | (a) a method of the graph, (b) a method of the project, (c) `$p->load($dir)` for models | Decided (round 60): the project's first `compute()` attaches a recipe by itself; `add()` names, ranks or configures it; (c) for models. Recipes have no project methods |
-| Where do the settings live? | a Context bundle / the project | Decided (round 60): the project, the one place for devices and settings; the default project has no setters |
+| How is a graph attached? | (a) a method of the graph, (b) a method of the project, (c) `$p->load($dir)` for models | Decided: the project's first `compute()` attaches a recipe by itself; `add()` names, ranks or configures it; (c) for models. Recipes have no project methods |
+| Where do the settings live? | a Context bundle / the project | Decided: the project, the one place for devices and settings; the default project has no setters |
 | Rank levels | three names / an integer | Decided: three names (`interactive`, `normal`, `background`) |
 | Granularity of eviction | whole model per device / per layer | Whole model per device. Per-layer residency is what pipelines and stores already give inside one graph |
 | Does a lease wait or fail by default? | wait with a timeout / fail at once | Wait, 30 s default, configurable per project (0: fail at once). Waiting is what a user of a busy machine expects |
@@ -654,83 +650,19 @@ What happens:
 Ordered; each step depends on the ones before it unless noted. No step changes behaviour for code that does not use a project, except
 step 3, which is the point.
 
-Status after round 60: the Project is the runtime (section 1, "Settings"). Expressions and Graphs are recipes with no backend, context or
+The Project is the runtime (section 1, "Settings"). Expressions and Graphs are recipes with no backend, context or
 settings of their own; `$project->compute($recipe, $inputs, ...$names)` and `computeInto()` run them, attaching each by itself on its first
 compute; `add()` names, ranks and configures a recipe; `placement()`, `memory()`, `reside()`, `stats()`, `settings()` and `explain()` take
 the recipe first. `Graph::compute()` and `Expression::compute()` are `Project::default()->compute()`, and the default project has no
-setters. The setting `priority` ('fastest' | 'balanced' | 'accurate') is now `prefer` ('speed' | 'balance' | 'accuracy'), because in a
-project "priority" reads as scheduling order, which is the rank. Models take their settings when attached (`load(project:, settings:)`); a
+setters. The setting is `prefer` ('speed' | 'balance' | 'accuracy'), not "priority", which in a project would read as scheduling order,
+which is the rank. Models take their settings when attached (`load(project:, settings:)`); a
 Checkpoint records the training graph's resolved settings and `Trainer::resume()` applies them through `add()`. The core has the calls
 (`sk_project_set_setting`, `_set_devices`, `_add`, `_graph`, `_settings`, `_explain`); ext-skein is a thin layer over them. Configuring
-the default from the environment or php.ini is postponed until the API surface is complete. Found while porting: a weightless graph alone
-in a project got caps of 1 byte from the arrangement (now: one model alone is not arranged, and a model's size is at least 1 byte); a Graph
-made per call in a project compiled every time (the plan-cache trim of section 10, item 9, is now for named models only); a coalesced run that waited for its turn was polled by nobody (its calls poll it now: two fibers on Stable Diffusion's graphs in a
-project waited for ever); a recipe's graph is made again only when what it is made of changes (its own settings, the project's settings, the
+the default from the environment or php.ini is not supported until the API surface is complete. One model alone in a project is not
+arranged, and a model's size is at least 1 byte. A Graph made per call in a project is not kept in the plan cache (the plan-cache trim of item 9 is for named models only). A coalesced run that waited for its turn is polled by its calls. A recipe's graph is made again only when what it is made of changes (its own settings, the project's settings, the
 devices it runs on), not when another recipe is added or a budget set (its batching queue, counters and moved-off memory stay with it).
 
-Status after round 57: skein-std rebuilt on docs/glossary.md (Frode's v3, approved 2026-11-15). Everything computed is an Expression; a
-`Skein\Parameter` is an Input that keeps its numbers; a layer is an Expression built with its own Parameters, on its input (or a hole of its
-own), and there is no `Layer` class (Frode's amendment); its `name:` names its Parameters (PyTorch's state_dict names); `Skein\train\Model`, `Sequential`
-and the callable layer objects are gone. The Trainer takes an Expression, a Graph or a CausalLM and finds the Parameters by walking. The
-families (MLP, CNN, ViT, BERT, LSTM+GRU, UNet, VAE) are one style now and give the same losses as before to the bit on every target. Before
-that, the 27B's decode was back at r55's speed: the index guard of round 56 is skipped where the program shows an index's range, shared
-between readers of one index and cheaper, and `TopkValues` of NaN on ggml is a flag (an error after the run) instead of two selects over the
-vocabulary. Nothing in the project API changed.
-
-Status after round 56: no input may crash the process. tools/fuzz/misuse.sh (README-PHP.md, "Misuse and untrusted input") runs about
-16,000 seeded wrong calls, corrupt files and edge values on every target in child processes; the fast set is in the suites, the full set in
-the gates. What it found was fixed, each with a regression test (bindings/php/tests/r56_misuse.phpt, tests/ggml/r56_misuse.phpt,
-take_out_of_range.phpt, skein-std's FunctionsTest and GgufMisuseTest). Indices computed in the graph are clamped and flagged on ggml (an
-exception after the run, no host round trip per step), and the loaders treat files as untrusted input (checked under AddressSanitizer).
-Nothing in the project API changed.
-
-Status after round 55: the text-to-image model runs on every device there is: ggml-cuda, ggml-vulkan, ggml-cpu and pjrt (XLA's CUDA plugin)
-here, ggml-metal and ggml-cpu on the Mac Mini, each giving diffusers' apple (README-PHP.md, "Text to image", has the table of times and
-differences). Nothing had to change for it. skein-std's StableDiffusionTest generates a 128 x 128, 4-step image on every ggml device
-against stored diffusers output (mean difference < 0.03, largest < 0.5), and the gates run it (runs/r55/gates.sh). README-PHP.md now
-starts with an Install section, checked from zero in a fresh Debian 13 container and in a fresh directory on the Mac.
-
-Status after round 54: explain() says what happened, and the estimates are upper bounds again. A model arranged to be swapped onto a
-device now says what came of it ("So far nothing was moved for it: each time it ran, ggml-cuda:0 had room for it next to the others (it held
-4.81 GB there; the estimates are an upper bound)", or how many times models were moved off for it), and the decision is worded as the
-estimates' ("by the estimates it does not fit ... (it needs up to 6.50 GB there, 4.88 GB is left)"). ggml's plans of one device share one
-working-memory buffer (the largest plan's), and the arrangement now counts it so: a model after the first needs only the working memory it
-has beyond what was given before. ProjectTest checks on every explain() it reads that the count of moves, each swapped model's outcome and
-each "all of it" agree with Events and with what the models hold. The SD VAE (by its estimate 7.2 GB, held 4.8 GB) still is the one swapped
-under an 8 GB budget, and its line now says nothing was moved for it.
-
-The checkpointing shortfall (SmolLM2-135M, 4096 tokens: 6.73 GB estimated, 7.52 GB held) was the backward loop's decomposition: a loop's
-iterations keep their named operations whole, and ggml decomposes the attention's gradient (causal) in each recomputed layer, whose scores
-[heads, T, T] were not counted. decomposition_stats() now adds, for each named operation in a loop that the device's backend does not claim
-(under the program's policy), its own decomposition's peak at the point it runs, with ggml's in-place reuse of an elementwise step's operand
-inside it. Now 9.23 GB estimated against 7.52 GB held; automatic checkpointing under a 10 GB cap still turns on. The memory gate
-(runs/r54/memory.sh) has four checkpointing rows (SmolLM2 at 1024 and 4096 tokens, Qwen3-0.6B at 512 and 2048).
-
-Status after round 53: step 11 with a real model. `Skein\models\StableDiffusion` loads nota-ai/bk-sdm-tiny (an SD 1.x distillation,
-CreativeML OpenRAIL-M; text encoder 492 MB, UNet 1.29 GB, VAE 335 MB as Float32 safetensors) as three graphs and generates on the 3090:
-tokens as diffusers', and with diffusers' starting latents, DDIM 25 steps and guidance 7.5, an image of mean difference 0.016 of diffusers'
-(on the CPU each part alone: 1e-5). As a Project with the old-card scenario simulated (an 8 GB budget on the 3090, and the CPU):
-
-```
-ggml-cuda:0: budget 8.00 GB of 23.55 GB; held now 6.48 GB (weights 1.85 GB, state 4 MB, working memory 4.63 GB), free 1.52 GB
-  'unet' (interactive, 25 runs per round (given)): all of it (2.61 GB) on ggml-cuda:0
-  'text' (normal, 1 run per round (given)): all of it (481 MB) on ggml-cuda:0
-  'vae' (normal, 1 run per round (given)): it does not fit next to the models before it on ggml-cuda:0. On ggml-cpu:0: about 52.1 s more
-   per round (1 run at 52.7 s instead of 587 ms). Swapping: about 1.4 s per round (1 swap of 1.85 GB ...). Chose swapping
-```
-
-The memory estimates are tight now (runs/r53/memory.sh, in the gates): the placement's activations are the most alive while one operation
-runs, plus the largest value, five times the largest value of a weight's size and 24 bytes per operation; on every model family, the UNet
-pipeline and the language models, on the card and the CPU, what ggml holds is 0.52 to 0.99 of the estimate (before: 0.17 to 0.99; the
-pipeline's UNet 145 MB held against 361 MB estimated, now 220 MB). The old margin was three times the largest value, which in a convolution
-graph is the im2col buffer the execution peak already counts. One configuration outside the gate's rows is short: a training step of
-SmolLM2-135M at 4096 tokens with activation checkpointing is estimated at 6.73 GB against 7.52 GB held (it was 8.24 GB); the placement
-measures the difference when it compiles (829 MB, `beyond_estimate`) and plans with it from then on, as it did before for any shortfall. The workspace (the backend's own memory, 544 MB by default on CUDA; measured:
-the CUDA context about 260 MB, and 50 MB more once graphs run) is paid once per device in a project: every model paid it before (the
-text encoder above was 1.00 GB, now 481 MB).
-
-Status after round 52: step 10 (section 7) and step 11's groundwork; the order of turns in tests made deterministic (section 2's round 52
-note). The folder: `Project::open($dir)` / `save(?$dir, copyModels: false)` (C: `sk_project_open` / `sk_project_save`). `project.json` holds
+The project folder: `Project::open($dir)` / `save(?$dir, copyModels: false)` (C: `sk_project_open` / `sk_project_save`). `project.json` holds
 the devices (target, physical id, kind: cpu, gpu or unified, memory; budget in bytes or a fraction, reserve, role), lease timeout, hold
 window, spill directory, the models by path (relative inside the folder; `copyModels` copies them into `models/`), their ranks, runs per
 round and movable models, and the drivers' fingerprint. The folder is the project's cache directory (device profile, learned speeds,
@@ -739,44 +671,7 @@ Opened on other drivers, or with a device in use that the fingerprint does not h
 again; a device that is not here is replaced by one of its family (ggml-cuda), else of its kind, else left out; a byte budget larger than
 the device is cut to it; `explain()` lists all of it under "Opened from". Checkpoints and runs stay with the Trainer; no experiment tracking.
 
-Step 11's groundwork, a pipeline test (`ProjectTest`): the families' text encoder (BERT), UNet (with a DDIM update) and VAE decoder, synthetic
-weights, a 256 x 256 latent, text once, the UNet six times, decode once, in one project over the 3090 and the CPU and on the Mac; it matches
-each model run alone, with no budget and with a card budget that holds the UNet and part of the rest. It found three things, fixed:
-the arrangement sized a model by what it was measured to hold while the placement fits its caps with its own estimate (for this UNet about
-1 GB of activations and workspace against 145 MB held), so the card was given to a model whose placement then did not use it; the
-arrangement now asks the placement what it would put on each device given the room ("its placement does not use it even with the whole
-budget"). The swap cost counted all of a model's memory; a swap moves its weights and state (and those of the models it pushes off), and
-working memory is let go and taken again. `explain()` now says when a placement put a model elsewhere than the room it was given, and on
-unified memory (Apple) that there is nothing to arrange. Not fixed, a finding: the placement's memory estimate for convolutions on ggml-cuda
-is several times what the backend allocates (memory gate: estimate an upper bound, by far here).
-
-Status after round 51: step 8 with its cost model (section 3's note) and step 9 (item 9 of the plan). Tests: `project_arrange.phpt` (a
-simulated workflow; a fast link swaps the rarely-run model onto the card, a slow one runs it on the CPU, with the numbers); `ProjectTest`:
-two models placed over the 3090 and the CPU are arranged with the CPU chosen by measured costs, as in round 50; a model that runs once per
-round with a 512-token prompt is swapped onto the card instead ("Chose swapping"); pinned models arranged with `devices: 'any'` and
-`movable: true`; a project's own cache; models loaded and released in a loop in a project with flat device memory.
-
-Status after round 50: steps 7 and a first version of 8 are built (section 2's rule 6; section 3's note), and a model's runs in a project
-no longer block other fibers while they write their inputs. Tests in `ProjectTest`: a long interactive conversation (qwen3-0.6B, 8192
-positions) pushes an idle background job's KV cache (qwen2.5-0.5B) to host memory after its weights, and the job's next tokens are the
-ones it gives alone; two models placed over the 3090 and the CPU under a 3.2 GB budget are arranged (the interactive one on the card, the
-background one on the CPU), with no model moved between turns and the tokens they give alone; `project_arrange.phpt`: a simulated
-three-graph workflow on a 64 MB card, rearranged by runs per round. Also fixed: a compile of a plan whose weights another plan had moved
-off took a lock that bringing them back takes too, and the process hung (r49).
-
-Status after round 49: steps 5 and 6 are built, the part of step 2 that round 48 left out (placement plans within the project's
-budgets: a placed graph's targets are capped by the budget of their physical device, and a budget change compiles a new plan), and a
-first `Project::explain()` (step 8's): per device the budget and what is held, per model where its weights are, what moved, the measured
-restore rate, and the events. Steps 5 and 6 are tested in `ProjectTest` with tiny models on every ggml device and with real models on the
-3090 (two models over a budget taking turns with the tokens they give alone; a background model's weights going before a normal one's;
-an interactive chat and a background job in fibers: the job's 179 tokens/s fall to 9 while the chat runs and recover to 169). A placed
-graph's first plan can still exceed the budget when the backend needs more than the placement estimated (a warning says so); the
-placement learns the difference and its next plan fits.
-
-Status after round 48: steps 1–4 are built (`Graph::memory()`, `Skein\Project`, `DoesNotFitException` with the holders,
-`Graph::reside()` in ggml), with the differences marked above. Tested in skein-std's `ProjectTest`: the kinds add up to the backend's
-`plan_memory` on every device (a placed graph's per-device numbers also next to its placement's estimate), two real models over a 3090
-budget, and bit-identical results after host and drop round trips on every ggml device, Apple's Metal included.
+`explain()` says what happened: a model arranged to be swapped onto a device says what came of it ("So far nothing was moved for it: each time it ran, ggml-cuda:0 had room for it next to the others (it held 4.81 GB there; the estimates are an upper bound)", or how many times models were moved off for it), and the decision is worded as the estimates' ("by the estimates it does not fit ... (it needs up to 6.50 GB there, 4.88 GB is left)"). ggml's plans of one device share one working-memory buffer (the largest plan's), and the arrangement counts it so: a model after the first needs only the working memory it has beyond what was given before. The workspace (the backend's own memory, 544 MB by default on CUDA) is paid once per device in a project. On unified memory (Apple) `explain()` says there is nothing to arrange.
 
 1. **Memory accounting per graph.** Each plan reports its weights, state and working memory per device as three numbers (the estimate
    exists; the split into the three kinds does not). Tests: the split adds up to today's estimate on every model test.
@@ -795,15 +690,14 @@ budget, and bit-identical results after host and drop round trips on every ggml 
 7. **Moving idle state (rule 6).** KV caches and slot pools of idle, lower-ranked graphs to host RAM and back. Depends on 6.
 8. **Joint placement.** Run counts per graph; the project plan of section 3; `explain()`. Tests: a simulated three-graph workflow
    (simulate: devices you don't have, as placement has today) puts the most-run graph on the fastest device. Depends on 5; easier after 6.
-9. **Shared caches through the project.** *(Round 51: built as follows. `new Project(cache: $dir)`: the device profile is read there first,
+9. **Shared caches through the project.** *(Built as follows. `new Project(cache: $dir)`: the device profile is read there first,
    the placement's learned measurements (device speeds) are read and written there, skein-std keeps the model's tuning in its
    `tune.json` (`CausalLM::tuneFile()`; `autoTune()` writes there by default). Plans: a placed graph's plan is keyed by its project's caps
    and cache, so two projects with other budgets keep plans of their own for one graph; the memory corrections a placement learns live in
    its plan, so they are per project too. When a named model's graph of an explicit project goes, the cached plans no graph uses go with it, so
-   models loaded and released in a loop leave device memory flat. (Round 60: only a named one's; since every recipe runs in a project, a
-   Graph made per call in a project of its own otherwise compiled every time.))* Profile, learned measurements, tune.json, plan cache read and written through it. Independent;
+   models loaded and released in a loop leave device memory flat. Only a named model's graph: since every recipe runs in a project, a
+   Graph made per call in a project of its own would otherwise compile every time.)* Profile, learned measurements, tune.json, plan cache read and written through it. Independent;
    can be done any time after 2.
-10. **Project folder.** `Project::open()` / `save()`. Depends on 8 and 9. *(Round 52: built; see the status notes.)*
+10. **Project folder.** `Project::open()` / `save()`. Depends on 8 and 9. *(Built; see the project folder above.)*
 11. **A real multi-model pipeline as the test.** The first image model Skein gets (a small UNet and VAE, or the existing 'unet' family
-    test model grown into a pipeline) run as section 8 does, on the 3090 and the Mac. Depends on 8. *(Round 52: the families' models as a
-    pipeline with synthetic weights; a real image model is still to come.)*
+    test model grown into a pipeline) run as section 8 does, on the 3090 and the Mac. Depends on 8. *(Built: `Skein\models\StableDiffusion` loads nota-ai/bk-sdm-tiny as three graphs; the families' models also run as a pipeline with synthetic weights.)*

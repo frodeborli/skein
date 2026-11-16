@@ -2,7 +2,7 @@
 namespace Skein\models;
 
 use Buffers\{Buffer, DType, Tensor};
-use Skein\{Cast, Expression, Graph, Input, MatMul, PermuteDims, Reshape, Silu, Slice};
+use Skein\{Cast, Expression, Graph, Input, MatMul, Permute, Reshape, Silu, Slice};
 use Skein\safetensors\Weights;
 
 /**
@@ -38,7 +38,7 @@ abstract class CausalLM
      * forward() with the repeated layers as one loop (Skein\scan over the layers' weights stacked [layers, ...]): the same meaning; a backend that claims
      * the scan (pjrt) compiles one layer instead of every one, forward and backward (the 1B LoRA compiles in a third of the time). Off by default: each
      * iteration's kernels are launched one by one (XLA 0.12 puts a loop with dynamic slices into a CUDA graph only with CUDA 12.9 drivers), so a step
-     * runs 11-20 % slower here (plugins/pjrt/NOTES.md, round 23). It is the development mode: with XLA's autotune cache (on by default) a changed
+     * runs 11-20 % slower here (plugins/pjrt/NOTES.md). It is the development mode: with XLA's autotune cache (on by default) a changed
      * model compiles in seconds. Without it, Parameters are still stacked (one AdamW update per kind of weight).
      */
     public bool $scanLayers = false;
@@ -99,7 +99,7 @@ abstract class CausalLM
      *        dequantised operands. Dense weights (F32, F16, BF16) keep it too, as in llama.cpp.
      */
     /**
-     * The model's runtime is a project (round 60): $project (null: the default project) runs every graph of the model, under $name (in the
+     * The model's runtime is a project: $project (null: the default project) runs every graph of the model, under $name (in the
      * project's messages; default its model type) and $rank ('background', 'normal', 'interactive'). $slots: the sequences a Generator serves at
      * once (an int, or 'auto': as many as fit next to the weights; null: one sequence, no pools). $devices 'any': a Generator made for one device
      * may be placed over the project's devices, so that the project can arrange it. $settings: the settings of the model's graphs in the project,
@@ -467,10 +467,10 @@ abstract class CausalLM
             // ggml's integer product of the weight's blocks (exact numerics there make the weight dense: a 4-bit 27B does not fit on a 24 GB card)
             $y = Quantized::linear($this->weights, $this->prefix . $name, in_array($this->numerics, ['mixed', 'auto'], true) && is_object($x) ? $this->q8($x) : $x, $this->dtype);
         } elseif ($this->weights->has($this->real($this->prefix . $name . '.weight')) && $this->productDtype) {   // (autocast: the operands rounded to it, the result in it)
-            $y = new MatMul(new Cast($x, $this->productDtype), new PermuteDims(new Cast($this->w($name . '.weight'), $this->productDtype), [1, 0]));
+            $y = new MatMul(new Cast($x, $this->productDtype), new Permute(new Cast($this->w($name . '.weight'), $this->productDtype), [1, 0]));
             $y = $this->weights->has($this->real($this->prefix . $name . '.bias')) ? $y + new Cast($this->w($name . '.bias'), $this->productDtype) : $y;
         } elseif ($this->weights->has($this->real($this->prefix . $name . '.weight'))) {
-            $y = new MatMul($this->act($x, $this->prefix . $name . '.weight'), new PermuteDims($this->w($name . '.weight'), [1, 0]));
+            $y = new MatMul($this->act($x, $this->prefix . $name . '.weight'), new Permute($this->w($name . '.weight'), [1, 0]));
             $y = $this->weights->has($this->real($this->prefix . $name . '.bias')) ? $y + $this->w($name . '.bias') : $y;   // (Qwen2's q, k, v biases)
         } else {
             $y = Quantized::linear($this->weights, $this->prefix . $name, $x, $this->dtype);

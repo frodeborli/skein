@@ -57,7 +57,7 @@ std::vector<OpDef> &defs()
 		const char *flt = "float: computed in double precision, rounded once";
 		d = {
 			{ "reshape", SK_OP_PRIMITIVE, "", { P("x") }, { A("shape", SK_ATTR_DIMS, "target shape; one -1 is inferred; symbols are dynamic dimensions") }, { "y" }, exact, "Reshape", "stablehlo.reshape" },
-			{ "permute_dims", SK_OP_PRIMITIVE, "", { P("x") }, { A("axes", SK_ATTR_INTS, "a permutation") }, { "y" }, exact, "Transpose", "stablehlo.transpose" },
+			{ "permute", SK_OP_PRIMITIVE, "", { P("x") }, { A("axes", SK_ATTR_INTS, "a permutation") }, { "y" }, exact, "Transpose", "stablehlo.transpose" },
 			{ "broadcast_to", SK_OP_PRIMITIVE, "", { P("x") }, { A("shape", SK_ATTR_DIMS, "target shape") }, { "y" }, exact, "Expand", "stablehlo.broadcast_in_dim" },
 			{ "slice", SK_OP_PRIMITIVE, "", { P("x") }, { A("start", SK_ATTR_DIMS, "per leading axis; symbols are dynamic"), A("stop", SK_ATTR_DIMS, "per leading axis"), A("step", SK_ATTR_INTS, "per leading axis, not 0"), A("omit", SK_ATTR_INTS, "per axis: bit 0 start is None, bit 1 stop is None", true) }, { "y" }, exact, "Slice", "stablehlo.slice" },
 			{ "pad", SK_OP_PRIMITIVE, "", { P("x") }, { A("widths", SK_ATTR_INTS, "lo0, hi0, lo1, hi1, ..."), A("value", SK_ATTR_FLOAT, "a weak scalar (bool, int or float)", true) }, { "y" }, exact, "Pad", "stablehlo.pad" },
@@ -78,7 +78,8 @@ std::vector<OpDef> &defs()
 			binary("less", "Less", "stablehlo.compare LT", exact),
 			binary("equal", "Equal", "stablehlo.compare EQ", exact),
 			binary("floor_divide", "Div + Floor", "stablehlo.divide + floor", exact),
-			binary("remainder", "Mod", "stablehlo.remainder", exact),
+			binary("remainder", "Mod + sign fix", "stablehlo.remainder + sign fix", exact),
+			binary("fmod", "Mod (fmod=1)", "stablehlo.remainder", exact),
 			binary("bitwise_and", "BitwiseAnd", "stablehlo.and", exact),
 			binary("bitwise_or", "BitwiseOr", "stablehlo.or", exact),
 			binary("bitwise_xor", "BitwiseXor", "stablehlo.xor", exact),
@@ -186,9 +187,9 @@ std::vector<OpDef> &defs()
 				{ P("x", "integer|float") }, { AF("min", "the lower limit (absent: none)", -INFINITY), AF("max", "the upper limit (absent: none)", INFINITY) }, { "y" }, exact, "Clip", "stablehlo.clamp" },
 			{ "callback", SK_OP_NAMED, "the binding's code run on the real numbers of its operands (sk_callback; a Skein\\Callback in PHP): no decomposition and no backend claims it, so libskein runs the graph in parts around it and calls it on the binding's thread between them; gradients stop at it",
 				{ P("operands", "any", true, true) }, { A("nout", SK_ATTR_INT, "results") }, { "results" }, "the binding's code", "", "" },
+			{ "topk", SK_OP_NAMED, "the k largest (or smallest) along an axis, best first, and their indices (Int64); ties by the lower index; NaN greater than every number. One node of two results, computed with one sort",
+				{ P("x", "integer|float") }, { A("k", SK_ATTR_INT, ""), A("axis", SK_ATTR_INT, "", true, -1), A("largest", SK_ATTR_BOOL, "", true, 1) }, { "values", "indices" }, exact, "TopK", "chlo.top_k" },
 			{ "tensor", SK_OP_PSEUDO, "a captured tensor (sk_constant)", {}, {}, { "y" }, "", "", "" },
-			{ "topk", SK_OP_PRIMITIVE, "the k largest (or smallest) along an axis, best first; ties by the lower index; NaN greater than every number", { P("x", "integer|float") },
-				{ A("k", SK_ATTR_INT, ""), A("axis", SK_ATTR_INT, "", true, -1), A("largest", SK_ATTR_BOOL, "", true, 1) }, { "values", "indices" }, exact, "TopK", "chlo.top_k" },
 		};
 	});
 	return d;

@@ -116,9 +116,7 @@ export SKEIN_PLUGIN_PATH=/path/libskein-backend-ggml.so:/path/libskein-backend-p
 | `ggml` | `ggml-cuda:N`, `ggml-vulkan:N`, `ggml-cpu:0`, `ggml-metal:N` (soon) | llama.cpp's kernels; runs GGUF block formats directly |
 | `pjrt` | `pjrt-cuda:N`, `pjrt-cpu:0` | XLA through a PJRT plugin (ini `skein.pjrt_plugin`); training; compiles per shape |
 
-The onnxruntime and IREE plugins were removed in round 37 (their last commit is tagged `pre-ort-iree-removal`): ggml runs what they ran (ONNX
-files through libskein's importer, 4-bit AWQ checkpoints, speculative decoding), pjrt the training. `Skein\iree\compile()` (ahead-of-time IREE
-modules), `Skein\onnx\CudaDevice`, `Skein\onnx\copy_into()` (now `Skein\copy_into()`) and the opaque nodes that only onnxruntime ran went with them.
+There are no onnxruntime or IREE plugins: ggml runs ONNX files (through libskein's importer), 4-bit AWQ checkpoints and speculative decoding, and pjrt does the training. The function for copying into a tensor is `Skein\copy_into()`.
 
 `Skein\backends()` lists backend => devices, and `Skein\devices()` lists the devices with their memory, physical id and host accessibility.
 
@@ -143,7 +141,7 @@ use Skein\{MatMul, Softmax};
 
 $x = new Skein\Input('x', DType::Float32, ['batch', 3]);
 $w = Tensor::fromArray([[1, 0], [0, 1], [1, 1]], DType::Float32);
-$y = new Softmax(new MatMul($x, $w) * 2.0);               // operators + - * / % ** and unary - build expressions too
+$y = new Softmax(new MatMul($x, $w) * 2.0);               // operators + - * / % ** & | ^ ~ << >> and unary - build expressions too; % is Fmod, truncated like PHP's; == is identity, and an Expression is truthy like any object
 $r = $y->compute(['x' => Tensor::fromArray([[1, 2, 3], [4, 5, 6]], DType::Float32)]);
 
 $g = new Skein\Graph(['y' => $y, 'logits' => new MatMul($x, $w)]);   // named outputs; shared nodes run once
@@ -202,8 +200,7 @@ found and the default settings. It has no setters; a program that wants other de
   sequences run between its chunks (calls of other per-row shapes do not coalesce: a chunk runs, then the steps that waited).
 - Every model has the batch form: Qwen3_5, Llama (Llama 2/3, Qwen2/3, Mistral, Phi-3), Gemma3, Qwen3Moe (the chosen experts per row: [B, T * k]).
 - The waiter with fibers: each fiber is marked while its own waiter runs (a compute() there blocks); the marks are a set, so fibers may leave their
-  waiters in any order (round 29: they were saved and restored like a stack, and a fiber that had left could stay marked: its calls then ran
-  synchronously and a server's calls stopped coalescing; ggml/waiter_fibers.phpt).
+  waiters in any order, so a server's calls keep coalescing (ggml/waiter_fibers.phpt).
 - `bindings/php/examples/chat/server.php`: an OpenAI-style `/v1/completions` server on fibers over one such Generator (`load.php` is its load test).
   The 27B at 8 concurrent sequences: docs/benchmarks/qwen38-27b-3090.md.
 
@@ -291,8 +288,7 @@ Each level has its tolerance in `op_schema('matmul')`, and a backend runs a
 product only at a level it meets. ggml measures each GPU's Float32 products (ggml-cuda: TF32, `'high'`; ggml-vulkan and ggml-metal: Float16-staged
 above 8 rows) and meets the levels above them by emulation: `'highest'` on ggml-cuda as three TF32 products of split operands (3xTF32),
 `'high'` and `'highest'` on ggml-vulkan and ggml-metal in parts of 8 rows; the placement counts the emulation's temporaries. ggml-cpu and the
-reference are always Float32. (Round 59: ggml-cuda's probe took an exact small kernel for the class of all its products, so its `'highest'`
-products were TF32; a Float32 model on CUDA under `prefer: 'accuracy'` now agrees with the CPU as PyTorch's CUDA Float32 does.) Other dtypes are not affected.
+reference are always Float32. (A Float32 model on CUDA under `prefer: 'accuracy'` agrees with the CPU as PyTorch's CUDA Float32 does.) Other dtypes are not affected.
 A model whose inputs carry a large offset (features of 100 + N(0, 1): BFloat16 keeps 8 bits of the 100) trains as badly at `'medium'` as under
 bfloat16 autocast; such a model wants `'highest'`, or `prefer: 'accuracy'`.
 
@@ -300,10 +296,10 @@ bfloat16 autocast; such a model wants `'highest'`, or `prefer: 'accuracy'`.
 
 | Group | Primitives |
 |---|---|
-| Shape | `Reshape`, `PermuteDims`, `BroadcastTo`, `Slice`, `Pad`, `Flip`, `UpdateSlice`, `Concat`, `Contiguous`, `ShapeOf` |
-| Elementwise | `Neg`, `Exp`, `Log`, `Sqrt`, `Sin`, `Cos`, `Tanh`, `Erf`, `Sigmoid`, `Reciprocal`, `Add`, `Sub`, `Mul`, `Div`, `Pow`, `Maximum`, `Less`, `Equal`, `FloorDivide`, `Remainder`, `BitwiseAnd`/`Or`/`Xor`/`LeftShift`/`RightShift`, `Where`, `Cast` |
+| Shape | `Reshape`, `Permute`, `Transpose`, `Squeeze`, `Unsqueeze`, `BroadcastTo`, `Slice`, `Pad`, `Flip`, `UpdateSlice`, `Concat`, `Contiguous`, `ShapeOf` |
+| Elementwise | `Neg`, `Exp`, `Log`, `Sqrt`, `Sin`, `Cos`, `Tanh`, `Erf`, `Sigmoid`, `Reciprocal`, `Add`, `Sub`, `Mul`, `Div`, `Pow`, `Maximum`, `Less`, `Equal`, `FloorDivide`, `Remainder` (floor), `Fmod` (truncated; PHP's `%`), `BitwiseAnd`/`Or`/`Xor`/`LeftShift`/`RightShift`, `Where`, `Cast` |
 | Reductions | `Sum`, `Max`, `Prod` |
-| Other | `MatMul`, `Take`, `ScatterAdd`, `TopkValues`/`TopkIndices`, `Full`, `Arange` |
+| Other | `MatMul`, `Take`, `ScatterAdd`, `Topk` (one node: the object is the values, `->indices` the Int64 positions), `Full`, `Arange` |
 
 Each is a class in namespace `Skein` (`new Skein\Reshape($x, [2, 3])`), generated from the operation table (`bindings/php/ops.stub.php`), with the
 constructor's arguments documented there. Semantics follow the Array API / NumPy conventions; the reference backend is fuzzed against NumPy. Scalars
@@ -381,7 +377,7 @@ $loss = new Skein\Sum(new Skein\RmsNorm($x, $w) * 2.0);
 
 - Every primitive has a rule (`Skein\op_schema($op)['gradient']` says which). A named operation is differentiated through its decomposition, which is its definition. Its forward value stays the named node, so a backend's kernel still computes it.
 - Float casts pass the gradient back. Quantising to Q8_1 is straight-through. Block-quantised weights are frozen: asking for their gradient is an error, and the activation's gradient flows through their dequantisation.
-- Integers, Bool values, indices (`Take`'s, `TopkValues`', `Argmax`) and comparisons pass no gradient. A value that `$y` does not depend on gets zeros.
+- Integers, Bool values, indices (`Take`'s, `Topk`'s indices, `Argmax`) and comparisons pass no gradient. A value that `$y` does not depend on gets zeros.
 - Named operations compute in Float64 when given Float64. The gradients are checked against finite differences in Float64 for every primitive and named operation (`tests/grad_fd.phpt`), and against PyTorch (`skein-std/tests/tools/grad_torch.py`).
 
 ### Training a model (skein-std)
@@ -436,7 +432,7 @@ $scores = $net->compute(['images' => $batch['images']]);   // not training (the 
 - Holes are objects: `new Add(new Linear(8, 4), new Linear(8, 4))` has two holes named `x`, an error that says to name them (`new Linear(8, 4, 'left')`); sharing one is passing the same Input (`$x = new Input(...); new Add(new Linear(8, 8, $x), $x)`). The same weights on another input: `$layer->withInputs(['x' => $other])`.
 - Names: Parameters are named by the property paths that hold them, as PyTorch names a module's: `$this->conv1` gives `conv1.weight`, an array `$this->blocks[0]->fc` gives `blocks.0.fc.weight`, so a network built as PyTorch's has PyTorch's `state_dict()` names. A layer's `name:` overrides (`new TransformerBlock(..., name: 'blocks.0')`: `blocks.0.ln1.weight`); a Parameter no property holds is `parameter.<n>`. `Skein\nn\parameters($expression)` finds the Parameters of any Expression by walking it (`trainable: false`: batch norm's running statistics, PyTorch's buffers), `Skein\nn\state_dict($net)` gives their numbers (not an Rng's seed and counter) and `Skein\nn\load_state_dict($net, 'model.safetensors')` loads a checkpoint PyTorch saved for the same network (strict; `strict: false` loads what matches). Two Parameters of one name are an error.
 - Training or not: a Bool Input named `training`, which Dropout and BatchNorm2d read. It is false unless given (an Input with a default: `new Input('training', DType::Bool, [], default: false)`); a Trainer's step fills it with true, and `compute([..., 'training' => true])` does too. Batch norm's running statistics are Parameters that are not trained (`trainable: false`); their `update` is their next value, which the step writes into them.
-- Several outputs: a layer is its first; `outputs()` gives them all (`LSTM`: [outputs, h, c]). A model of several outputs is a Graph: `new Trainer(new Graph(['x' => $vae, 'mu' => $vae->mu]), loss: fn($o, $b) => ...)`.
+- Several outputs: a layer is its main output, the others are properties (`LSTM`: ->output, the object, ->hidden, ->cell). A model of several outputs is a Graph: `new Trainer(new Graph(['x' => $vae, 'mu' => $vae->mu]), loss: fn($o, $b) => ...)`.
 - Random numbers: a layer given no `Skein\train\Rng` draws its starting weights from the library's generator, and a Dropout its masks. `Skein\seed($n)` seeds that generator (as `torch.manual_seed`). An Rng's seed and counter are Parameters of the graph; each training step draws new numbers (the counter's update), the same seed gives the same numbers on every backend.
 - Masks follow PyTorch: `true` means masked, the position is not looked at. `MultiheadAttention`, `TransformerBlock`, `functional\TransformerBlock` and `Skein\Attention` take it as `masked:` (Bool [T, S] or [B, 1, T, S]). A `key_padding_mask` [B, S] is `new Skein\BroadcastTo(new Skein\Reshape($padding, [B, 1, 1, S]), [B, 1, T, S])`; `Skein\LogicalOr` combines it with an attn_mask.
 - A checkpoint (`Trainer::save()`, `Trainer::resume($dir, loss: ..., model: $built_again)`) keeps the Parameters (trained and not), the optimizer's state and the step.
@@ -568,7 +564,7 @@ printf("  its value: %d of %d not finite\n", $r['value']['nonfinite'], $r['value
 first non-finite value: attention in layer.1.attention, after 51 operations
   operand 0: rope [1,4,8,16], range [-4.62e+19, 5.37e+19]
   operand 1: rope [1,2,8,16], range [-4.52e+19, 4.4e+19]
-  operand 2: permute_dims [1,2,8,16], range [-4.9e+19, 4.49e+19]
+  operand 2: permute [1,2,8,16], range [-4.9e+19, 4.49e+19]
   its value: 432 of 512 not finite
 ```
 
@@ -578,7 +574,7 @@ scores. `$g->withTaps(['layer.1.q', 'layer.1.attn_norm'])->compute(...)` then sh
 **Indices out of range.** On ggml, `Take` of indices given as an input in host memory (token ids, say) throws before the run when one is out
 of range, naming the index and the axis. Indices computed in the graph (or already on a device) are checked without a round trip to the host
 per step: each use is clamped into range for ggml's kernel and the ones that were not are flagged in the graph, read back with the outputs (a
-few bytes per use; one guard per index however many operations read it). Indices whose range the program shows (`Arange`, `TopkValues`'s
+few bytes per use; one guard per index however many operations read it). Indices whose range the program shows (`Arange`, `Topk`'s
 indices, constants, and sums, slices and reshapes of those) need no guard when that range fits the axis. A flag above 0 throws a `ValueError` after the run ("Skein\Take: an index computed in the graph is out of range for
 an axis of 12 (3 of them); this run's results are not valid"), and the outputs are not returned. The same holds for the start of a dynamic
 `Slice` / `UpdateSlice`, the rows of `SetRows` and the targets of `CrossEntropy` (`AttentionKv`'s slots and positions are
@@ -604,13 +600,13 @@ What it settled:
 - **Loaders** treat files as untrusted: header lengths, offsets, shapes and dtypes are checked against the file's length and each other (no
   overlap, sizes without integer overflow), a shard index names files inside its directory only, and a model directory needs a valid
   `config.json`. A file rewritten in place is read again (the cache key includes the inode and a hash of its first and last 64 KiB).
-- **NaN** propagates through `Max` and `Maximum`; `Argmax` / `Argmin` give the first NaN (NumPy's, torch's); `TopkValues` and
-  `Sort` order NaN above +inf, except `TopkValues` on ggml, whose sort cannot place NaN: an error after the run there (ordering it as the
+- **NaN** propagates through `Max` and `Maximum`; `Argmax` / `Argmin` give the first NaN (NumPy's, torch's); `Topk` and
+  `Sort` order NaN above +inf, except `Topk` on ggml, whose sort cannot place NaN: an error after the run there (ordering it as the
   reference does cost a 27B's decode 5 to 10%). `Pow`, `FloorDivide` and `Remainder` follow C and NumPy at infinities and NaN (`x // inf` is 0 or -1,
   `x % inf` x or inf, `1 ** nan` 1).
 - **Integers narrower than Int32** wrap in their dtype on every backend (`-UInt8(8)` is 248). ggml holds Int64 as Int32: an Int64 input
   beyond Int32 is refused, and integers computed beyond 2^24 are as exact as Float32.
-- **ggml on GPUs**: the order of equal values' indices in `Sort`, `Argsort` and `TopkValues` is the device's (the values are the same, and so
+- **ggml on GPUs**: the order of equal values' indices in `Sort`, `Argsort` and `Topk` is the device's (the values are the same, and so
   are the elements the indices pick).
 - **Sizes**: a value of more than 2^40 elements is refused on ggml and pjrt (more than any device holds; XLA fused some such broadcasts
   into reductions, and crashed or hung on others), and the reference backend refuses a value larger than the machine's memory before it is
@@ -726,8 +722,7 @@ ggml-cpu): each quantised product runs with the fastest kernel for its weight ty
 the plugin's own (marlin.cu: the activation's source staged as fp16, scaled per row and 256 columns by a power of two, fp32 sums; about 1e-4 of
 sum |w x|) and every other product llama.cpp's (MMVQ, MMQ of the Q8_1 activation): a pass of one or two rows (a decode step of one or two
 sequences) or of more than 32 is llama.cpp's bit for bit, other passes (a short prompt, a step of 3 to 32 sequences) are not, and a sequence's
-tokens can depend on what ran with it. On the 27B Q4_K_M (RTX 3090) this gives +20% decode tok/s at 4 sequences and +16% at 8 (round 34,
-docs/design/marlin-q4k.md); of four chat prompts, three give llama.cpp's greedy tokens for 64 tokens and one differs from token 32 on. `deterministic: true` keeps the choice and
+tokens can depend on what ran with it. On the 27B Q4_K_M (RTX 3090) this gives +20% decode tok/s at 4 sequences and +16% at 8 (docs/design/marlin-q4k.md); of four chat prompts, three give llama.cpp's greedy tokens for 64 tokens and one differs from token 32 on. `deterministic: true` keeps the choice and
 makes the plugin's product add its partial sums in a fixed order (+11 % a product at 1 row to +87 % at 32 on the 3090). `load()` gives `auto`, the
 default: the model's graphs carry the quantisations and the setting `numerics` (above) resolves them per device, so a pipeline over ggml-cuda
 and ggml-vulkan runs mixed numerics on the CUDA stage and exact ones on the Vulkan stage. `$generator->settings()` shows the resolved settings;
@@ -828,7 +823,7 @@ templates (Jinja) are not supported, so the caller formats turns.
 | Phi-3.5 (fused qkv, LongRoPE) | GGUF | llama.cpp |
 | Qwen3-MoE (e.g. 30B-A3B) | GGUF | llama.cpp CUDA/Vulkan |
 | Qwen3.5/3.6 hybrid (gated delta rule), incl. 27B AWQ int4 and MTP speculative decoding | safetensors | transformers, vLLM (identical greedy tokens) |
-| Stable Diffusion 1.x (CLIP text encoder, UNet, VAE decoder; DDIM) | safetensors (diffusers folder) | diffusers: bk-sdm-tiny, each part 1e-5 on the CPU; the 25-step image 0.016 mean difference on the 3090 at the default priority (Float32 products at `'medium'`); at `'accurate'` every ggml device's 4-step images are 2e-5 to 3e-4 from diffusers' CPU image, as PyTorch's own CUDA Float32 (round 59) |
+| Stable Diffusion 1.x (CLIP text encoder, UNet, VAE decoder; DDIM) | safetensors (diffusers folder) | diffusers: bk-sdm-tiny, each part 1e-5 on the CPU; the 25-step image 0.016 mean difference on the 3090 at the default priority (Float32 products at `'medium'`); at `'accurate'` every ggml device's 4-step images are 2e-5 to 3e-4 from diffusers' CPU image, as PyTorch's own CUDA Float32 |
 
 Measured on one RTX 3090, decode tok/s:
 - **Qwen3.8-27B AWQ int4, ggml-cuda:** 35.8 tok/s, and 61.9 with MTP speculative decoding (k = 3); numerics `auto` (the 4-bit products as

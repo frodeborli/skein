@@ -311,8 +311,9 @@ static uint64_t ipow(uint64_t a, uint64_t b)
 	return r;
 }
 
-/* integer kernels on bit patterns. sgn: values are int64; bits: width of the operation's dtype. *bad is set for a negative integer power. */
-static uint64_t ikern(int op, uint64_t a, uint64_t b, bool sgn, int bits, bool *bad)
+/* integer kernels on bit patterns. sgn: values are int64; bits: width of the operation's dtype. *bad is set to the error of a value: 1 a negative
+ * integer power, 2 fmod by zero, 3 a shift by a negative count (PHP's errors, ext-buffers' wording: bad_message()) */
+static uint64_t ikern(int op, uint64_t a, uint64_t b, bool sgn, int bits, int *bad)
 {
 	int64_t sa = (int64_t)a, sb = (int64_t)b;
 
@@ -334,14 +335,21 @@ static uint64_t ikern(int op, uint64_t a, uint64_t b, bool sgn, int bits, bool *
 		if (sb == -1) return 0;
 		{ int64_t r = sa % sb; if (r != 0 && ((r < 0) != (sb < 0))) r += sb; return (uint64_t)r; }
 	case SKOP_POW:
-		if (sgn && sb < 0) { *bad = true; return 0; }
+		if (sgn && sb < 0) { *bad = 1; return 0; }
 		return ipow(a, b);
 	case SKOP_BITWISE_AND: return a & b;
 	case SKOP_BITWISE_OR: return a | b;
 	case SKOP_BITWISE_XOR: return a ^ b;
-	case SKOP_BITWISE_LEFT_SHIFT: return (sgn && sb < 0) || (!sgn && b >= (uint64_t)bits) || (sgn && sb >= bits) ? 0 : a << b;
+	case SKOP_FMOD:   /* C's %: the sign of the dividend */
+		if (b == 0) { *bad = 2; return 0; }
+		if (!sgn) return a % b;
+		return sb == -1 ? 0 : (uint64_t)(sa % sb);
+	case SKOP_BITWISE_LEFT_SHIFT:
+		if (sgn && sb < 0) { *bad = 3; return 0; }
+		return (!sgn && b >= (uint64_t)bits) || (sgn && sb >= bits) ? 0 : a << b;
 	case SKOP_BITWISE_RIGHT_SHIFT:
-		if (sgn) return sb < 0 || sb >= bits ? (uint64_t)(sa < 0 ? -1 : 0) : (uint64_t)(sa >> sb);
+		if (sgn && sb < 0) { *bad = 3; return 0; }
+		if (sgn) return sb >= bits ? (uint64_t)(sa < 0 ? -1 : 0) : (uint64_t)(sa >> sb);
 		return b >= (uint64_t)bits ? 0 : a >> b;
 	}
 	return 0;
@@ -385,6 +393,7 @@ static double fkern(int op, double a, double b)
 	case SKOP_EQUAL: return a == b;
 	case SKOP_FLOOR_DIVIDE: return fdivmod(a, b, &m);
 	case SKOP_REMAINDER: fdivmod(a, b, &m); return m;
+	case SKOP_FMOD: return fmod(a, b);
 	}
 	return 0;
 }
@@ -544,7 +553,8 @@ static rv *do_binary(int op, rv *a, rv *b)
 	Err e;
 	int cdt;
 	int64_t idx[MAX_NDIM] = {0}, off[2] = {0, 0}, st[2][MAX_NDIM];
-	bool bad = false, sgn;
+	int bad = 0;
+	bool sgn;
 	int bits;
 
 	if (!infer_or_throw(op, NULL, 0, -1, ops, 2, &out)) return NULL;
@@ -587,7 +597,7 @@ static rv *do_binary(int op, rv *a, rv *b)
 		}
 		odo(out.ndim, out.dims, idx, 2, st, off);
 	}
-	if (bad) { rv_free(r); r = NULL; fail(SK_E_VALUE, "Integers to negative integer powers are not allowed"); goto done; }
+	if (bad) { rv_free(r); r = NULL; fail(SK_E_VALUE, "%s", bad == 1 ? SK_MSG_NEGATIVE_POWER : bad == 2 ? SK_MSG_MODULO_BY_ZERO : SK_MSG_NEGATIVE_SHIFT); goto done; }
 	rv_quantize(r);
 done:
 	rv_free(ox);
@@ -847,7 +857,8 @@ static void topk_sort(int64_t *idx, int64_t *tmp, int64_t n, const rv *x, int64_
 	}
 }
 
-static rv *do_topk(int op, const sk_step *s, rv *x)
+/* order: the first k positions of every row, [outer * inner * k]; given filled (have), the sort is skipped (topk's two results: one sort) */
+static rv *do_topk(int op, const sk_step *s, rv *x, std::vector<int64_t> *order = nullptr, bool have = false)
 {
 	rv *ops[1] = { x }, *r;
 	Type out;
@@ -863,12 +874,17 @@ static rv *do_topk(int op, const sk_step *s, rv *x)
 	if (!r) return NULL;
 	idx = (int64_t *)malloc((dim ? dim : 1) * sizeof *idx);
 	tmp = (int64_t *)malloc((dim ? dim : 1) * sizeof *tmp);
+	if (order && !have) order->assign((size_t)(outer * inner * k), 0);
 	for (int64_t o = 0; o < outer; o++) {
 		for (int64_t p = 0; p < inner; p++) {
-			int64_t base = o * dim * inner + p;
+			int64_t base = o * dim * inner + p, *row = order ? order->data() + (o * inner + p) * k : nullptr;
 
-			for (int64_t i = 0; i < dim; i++) idx[i] = i;
-			topk_sort(idx, tmp, dim, x, base, inner, largest);
+			if (row && have) memcpy(idx, row, (size_t)k * sizeof *idx);
+			else {
+				for (int64_t i = 0; i < dim; i++) idx[i] = i;
+				topk_sort(idx, tmp, dim, x, base, inner, largest);
+				if (row) memcpy(row, idx, (size_t)k * sizeof *idx);
+			}
 			for (int64_t t = 0; t < k; t++) {
 				int64_t dst = (o * k + t) * inner + p;
 
@@ -1226,7 +1242,7 @@ static rv *do_shape_of(rv *x)
 
 /* ---- the interpreter ---- */
 
-struct RefPlan { const sk_program *p; std::vector<int32_t> last; };
+struct RefPlan { const sk_program *p; std::vector<int32_t> last, twin; };   /* twin: a topk part's other part (one operand, one k, axis and order), or -1 */
 
 rv *eval_step(const sk_step *s, rv **ops, const sk_scalar *scalars)
 {
@@ -1284,6 +1300,19 @@ sk_status ref_compile(void *, const sk_program *p, const char *const *, size_t, 
 	pl->last.assign(p->nsteps, -1);
 	for (uint32_t i = 0; i < p->nsteps; i++) for (uint32_t j = 0; j < p->steps[i].noperands; j++) pl->last[p->steps[i].operands[j]] = (int32_t)i;
 	for (uint32_t i = 0; i < p->noutputs; i++) pl->last[p->outputs[i]] = INT32_MAX;
+	pl->twin.assign(p->nsteps, -1);
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step *a = &p->steps[i];
+		if (a->kind != SK_STEP_OP || (a->op != SKOP_TOPK_VALUES && a->op != SKOP_TOPK_INDICES) || pl->twin[i] >= 0) continue;
+		for (uint32_t j = i + 1; j < p->nsteps; j++) {
+			const sk_step *b = &p->steps[j];
+			if (b->kind == SK_STEP_OP && b->op == (a->op == SKOP_TOPK_VALUES ? SKOP_TOPK_INDICES : SKOP_TOPK_VALUES) && pl->twin[j] < 0 && b->operands[0] == a->operands[0]
+			    && b->niv == a->niv && !memcmp(b->iv, a->iv, a->niv * sizeof *a->iv)) {
+				pl->twin[i] = (int32_t)j; pl->twin[j] = (int32_t)i;
+				break;
+			}
+		}
+	}
 	*plan_out = pl;
 	return SK_OK;
 }
@@ -1296,6 +1325,8 @@ sk_status ref_run(void *, void *plan, const DLManagedTensorVersioned *const *par
 	const sk_program *p = pl->p;
 	std::vector<rv *> slots(p->nsteps, nullptr);
 	std::vector<DLManagedTensorVersioned *> made(p->noutputs, nullptr);
+	std::vector<std::vector<int64_t>> orders;   /* a topk's sorted positions, from its first part to its second */
+	std::vector<int32_t> order_of(p->nsteps, -1);
 	bool ok = true;
 
 	for (uint32_t i = 0; i < p->nsteps && ok; i++) {
@@ -1306,7 +1337,16 @@ sk_status ref_run(void *, void *plan, const DLManagedTensorVersioned *const *par
 		else if (s->kind == SK_STEP_PARAM) slots[i] = rv_from_tensor(params[s->index]);
 		else {
 			for (uint32_t j = 0; j < s->noperands; j++) ops[j] = slots[s->operands[j]];
-			slots[i] = eval_step(s, ops, scalars);
+			int32_t tw = pl->twin[i];
+			if (tw >= 0 && order_of[tw] >= 0) {   /* the second part: the first one's sort */
+				slots[i] = do_topk(s->op, s, ops[0], &orders[order_of[tw]], true);
+				orders[order_of[tw]].clear();
+				orders[order_of[tw]].shrink_to_fit();
+			} else if (tw >= 0) {
+				order_of[i] = (int32_t)orders.size();
+				orders.emplace_back();
+				slots[i] = do_topk(s->op, s, ops[0], &orders.back(), false);
+			} else slots[i] = eval_step(s, ops, scalars);
 		}
 		if (!slots[i]) { ok = false; break; }
 		for (uint32_t j = 0; j < s->noperands; j++) {

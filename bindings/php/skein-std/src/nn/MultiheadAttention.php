@@ -2,7 +2,7 @@
 namespace Skein\nn;
 
 use Buffers\Tensor;
-use Skein\{Attention, Expression, Parameter, PermuteDims, Reshape, Slice};
+use Skein\{Attention, Expression, Parameter, Permute, Reshape, Slice};
 use Skein\train\Rng;
 
 /**
@@ -29,10 +29,10 @@ final class MultiheadAttention extends Expression
         $proj = function (Expression $x, int $i) use ($b, $d, $hd, $heads) {   // the i-th of the three projections, as [B, heads, T, hd]
             $w = new Slice($this->in_proj_weight, [[$i * $d, ($i + 1) * $d]]);
             $bias = new Slice($this->in_proj_bias, [[$i * $d, ($i + 1) * $d]]);
-            return new PermuteDims(new Reshape(new functional\Affine($x, $w, $bias), [$b, $x->shape[1], $heads, $hd]), [0, 2, 1, 3]);
+            return new Permute(new Reshape(new functional\Affine($x, $w, $bias), [$b, $x->shape[1], $heads, $hd]), [0, 2, 1, 3]);
         };
         $a = new Attention($proj($query, 0), $proj($key ?? $query, 1), $proj($value ?? $key ?? $query, 2), $masked, null, $causal);
-        $this->out_proj = new Linear($dim, $dim, new Reshape(new PermuteDims($a, [0, 2, 1, 3]), [$b, $t, $d]), rng: $rng, name: $n('out_proj'));
+        $this->out_proj = new Linear($dim, $dim, new Reshape(new Permute($a, [0, 2, 1, 3]), [$b, $t, $d]), rng: $rng, name: $n('out_proj'));
         $this->out_proj->bias->assign(init\constant([$dim], 0.0));
         parent::__construct($this->out_proj);
     }

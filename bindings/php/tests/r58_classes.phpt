@@ -5,7 +5,7 @@ Round 58: one class per operation (generated from the table), Operation sealed, 
 --FILE--
 <?php
 use Buffers\{Buffer, DType};
-use Skein\{Expression, Operation, Input, Parameter, MatMul, Add, Sum, Clamp, PermuteDims, CrossEntropy, Precision, Reduction, Op};
+use Skein\{Expression, Operation, Input, Parameter, MatMul, Add, Sum, Clamp, Permute, CrossEntropy, Precision, Reduction, Op};
 function F(array $v, array $s) { return Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, $s); }
 function J($t) { return json_encode($t->toArray()); }
 function E(callable $f) { try { $r = $f(); return is_object($r) ? get_class($r) : var_export($r, true); } catch (Throwable $e) { return get_class($e) . ': ' . $e->getMessage(); } }
@@ -56,9 +56,9 @@ a,w [[7,10],[15,22]]
 Error: Call to private Skein\Operation::__construct() from global scope
 Error: Skein\Operation is sealed: Mine cannot extend it (an operation is one node of Skein's; extend Skein\Expression to build your own)
 true final abstract
-TypeError: Skein\MatMul::__construct(): Argument #1 ($a) must be of type Buffers\Tensor|Skein\Expression|string|null, int given
+TypeError: Skein\MatMul::__construct(): Argument #1 ($a) must be of type Buffers\TensorAggregate|string|null, int given
 TypeError: Skein\MatMul::__construct(): Argument #3 ($precision) must be of type ?Skein\Precision, string given
-Skein\BroadcastTo Skein\Cast Skein\Full Skein\Input Skein\MatMul Skein\PermuteDims Skein\Reshape
-Skein\Add Skein\Constant Skein\Input Skein\MatMul Skein\Maximum Skein\Sum none bare
+Skein\BroadcastTo Skein\Cast Skein\Full Skein\Input Skein\MatMul Skein\Permute Skein\Reshape
+Skein\Add Skein\Constant Skein\Input Skein\MatMul Skein\Maximum Skein\Sum Skein\Tensor none bare
 [-1,1,2] ValueError: clamp(): min 2 is above max 1
 clamp callback

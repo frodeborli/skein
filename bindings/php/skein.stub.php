@@ -15,7 +15,7 @@ namespace Skein;
 enum Op: string
 {
     case Reshape = 'reshape';
-    case PermuteDims = 'permute_dims';
+    case Permute = 'permute';
     case BroadcastTo = 'broadcast_to';
     case Slice = 'slice';
     case Pad = 'pad';
@@ -98,7 +98,7 @@ enum Op: string
     case Clamp = 'clamp';
     /** your code on real numbers between the compiled parts (Skein\Callback) */
     case Callback = 'callback';
-    /** a captured tensor that is not a Buffers\Tensor: a block-quantised one (Skein\Quantized) */
+    /** a captured tensor: fixed numbers (Skein\Tensor), or a block-quantised one (Skein\Quantized) */
     case Tensor = 'tensor';
 }
 
@@ -107,66 +107,82 @@ enum Op: string
  * you compute is an Expression). Immutable; built by the classes of the operations (new MatMul($a, $b), new Scan(...): one per operation, see
  * Operation), by operators (+ - * / % ** and unary - on a Tensor or an Expression), by indexing, by `new Input()` and `new Parameter()`, and by
  * classes that extend it (layers such as Skein\nn\Linear: an Expression built with its own
- * Parameters), whose constructor builds an Expression and passes it to parent::__construct(). Nothing runs until compute(). Its properties are read-only and computed when
- * read (the three of TensorInterface, and these):
+ * Parameters), whose constructor builds an Expression and passes it to parent::__construct(). Nothing runs until compute(). Its properties are
+ * read-only and computed when read. Every public method is final: a class of yours adds methods, it does not change what an Expression is
+ * (docs/design/semantics.md).
  *
  * @property-read Op $op
  * @property-read list<Expression|Tensor> $operands (a scalar operand is a Constant expression)
  * @property-read array<string, mixed> $attributes the non-tensor arguments of the primitive ("shape", "axes", "keepdims" ...)
- * @property-read ?DType $dtype (from TensorInterface) null if it depends on an input whose dtype is not declared
- * @property-read Shape $shape (from TensorInterface) each dimension an int, or a 0-d Int64 Expression when it is symbolic;
+ * @property-read ?\Buffers\DType $dtype null if it depends on an input whose dtype is not declared
+ * @property-read \Buffers\Shape $shape each dimension an int, or a 0-d Int64 Expression when it is symbolic;
  *     Error if the rank is unknown
- * @property-read int $ndim (from TensorInterface) Error if the rank is unknown
+ * @property-read int $ndim Error if the rank is unknown
  * @property-read ?string $name set for Input
  *
  * @implements \ArrayAccess<int, Expression>
  */
-abstract class Expression implements \Buffers\TensorInterface, \ArrayAccess
+abstract class Expression implements \Buffers\TensorAggregate, \ArrayAccess, \JsonSerializable
 {
     /**
      * A class of yours becomes what its chain builds (docs/design/expressions.md, section 6): where it starts, then what happens next.
-     * $start: an Expression, a Tensor or another TensorInterface (its holes stay open); null or a string, a hole of that name (null: an
-     * unnamed one); a Closure with parameters, a Callback whose parameters are holes named after them; a Closure without parameters, a
+     * $start: an Expression, a Tensor or another TensorAggregate (its holes stay open); an int, a float or a bool, a constant; null or a
+     * string, a hole (null: an unnamed one; a string: a hole of that name, an identifier: [A-Za-z_][A-Za-z0-9_]*); a Closure with parameters, a Callback whose parameters are holes named after them; a Closure without parameters, a
      * data source called on every compute (never while building: its type and shape are learned at the first compute). Each of $then: a Closure, a Callback of the result before it (real numbers, on every compute);
      * or an Expression with exactly one open hole, a fixed stage: the hole is filled with the result before it. A stage with no or several
-     * open holes is a ValueError naming them; a Closure that takes Expressions is one too ("call it directly instead"). (The TensorInterface
-     * of ext-buffers stands for the design's TensorAggregate until ext-buffers has that interface.)
+     * open holes is a ValueError naming them; a Closure that takes Expressions is one too ("call it directly instead").
      */
-    protected function __construct(\Closure|Expression|\Buffers\TensorInterface|\Buffers\Tensor|string|null $start, \Closure|Expression ...$then) {}
+    protected function __construct(\Closure|\Buffers\TensorAggregate|int|float|bool|string|null $start, \Closure|Expression ...$then) {}
+    /**
+     * Turns parameters of the calling method into operands, in place: pass them by name (static::operands($a, $b), in any order). Each must be a
+     * parameter of the method that calls it (an Error otherwise; a variadic one too). null becomes an Input named after the parameter; a string a
+     * hole of that name (an identifier); an int, a float or a bool a constant; a TensorAggregate (an Expression, a Tensor, a class of yours) stays
+     * as given. A PHP array, or anything else, is a TypeError that names your parameter.
+     */
+    final protected static function operands(mixed &...$args): void {}
     /** The same chain outside a class: the Expression it builds (a Closure start with parameters: a Callback; without: a hole it fills at every compute). */
-    public static function of(\Closure|Expression|\Buffers\TensorInterface|\Buffers\Tensor|string|null $start, \Closure|Expression ...$then): Expression {}
+    final public static function of(\Closure|\Buffers\TensorAggregate|int|float|bool|string|null $start, \Closure|Expression ...$then): Expression {}
     /**
      * Its numbers: compute() with no inputs given. An Expression with open holes (Inputs that are not Parameters) throws a ValueError naming them.
      */
     final public function getTensor(): \Buffers\Tensor {}
+    /** Its dtype, as $dtype: null if it depends on an input whose dtype is not declared. Never computes. */
+    final public function getDType(): ?\Buffers\DType {}
+    /** Its shape, as $shape. Never computes. */
+    final public function getShape(): \Buffers\Shape {}
+    /**
+     * Always throws: an Expression is a recipe, not numbers. json_encode($e->getTensor()->toArray()) gives its numbers, Skein\save() keeps the
+     * recipe.
+     */
+    final public function jsonSerialize(): never {}
     /** Its value in the default project: exactly Project::default()->compute($this, $inputs). */
-    public function compute(array $inputs = []): \Buffers\Tensor {}
+    final public function compute(array $inputs = []): \Buffers\Tensor {}
     /** Project::default()->computeInto($this, $out, $inputs): the result written into $out (see Project::computeInto()). */
-    public function computeInto(\Buffers\Tensor $out, array $inputs = []): void {}
+    final public function computeInto(\Buffers\Tensor $out, array $inputs = []): void {}
     /** its value now (Skein\eager()'s backend, else the reference backend), a host Tensor; null while an input has no value (Skein\eager() binds them) */
-    public function value(): ?\Buffers\Tensor {}
+    final public function value(): ?\Buffers\Tensor {}
     /** the values, when they can be computed (json), else what the expression is */
-    public function __toString(): string {}
+    final public function __toString(): string {}
     /**
      * A new Expression with holes filled by Expressions, Tensors or scalars: keyed by the hole's name (an array), or by the hole itself (an
      * SplObjectStorage of Input => value: unnamed holes). A string as the value renames the hole (['a' => 'x']: a new Input named x).
      */
-    public function withInputs(array|\SplObjectStorage $bindings): Expression {}
+    final public function withInputs(array|\SplObjectStorage $bindings): Expression {}
     /** Whether $offset is an int (it is not checked against the shape). */
-    public function offsetExists(mixed $offset): bool {}
+    final public function offsetExists(mixed $offset): bool {}
     /** A lazy slice along the first axis, like Tensor indexing: the axis is dropped. $offset must be an int in range, like Tensor indexing. */
-    public function offsetGet(mixed $offset): mixed {}
+    final public function offsetGet(mixed $offset): mixed {}
     /** Always throws: an Expression is immutable; use Skein\UpdateSlice. */
-    public function offsetSet(mixed $offset, mixed $value): void {}
+    final public function offsetSet(mixed $offset, mixed $value): void {}
     /** Always throws: an Expression is immutable. */
-    public function offsetUnset(mixed $offset): void {}
+    final public function offsetUnset(mixed $offset): void {}
     /**
      * The same operation with the same settings over other operands (for tools that rewrite recipes): $operands as $this->operands lists them, as
      * many, each an Expression, a Tensor or a scalar; their types are inferred again. The result is an object of the operation's class (for a
      * class of yours that extends Expression: of the class of the operation its chain ends with, as $this->op says). An operation of several
      * results gives the result of the same name. A leaf (an Input, a Parameter, a Quantized tensor: no operands) is returned itself.
      */
-    public function withOperands(array $operands): Expression {}
+    final public function withOperands(array $operands): Expression {}
 }
 
 /**
@@ -186,8 +202,39 @@ abstract class Expression implements \Buffers\TensorInterface, \ArrayAccess
 class Operation extends Expression
 {
     private function __construct() {}
-    /** The same operation with the same settings over other operands (see Expression::withOperands()): an object of this class. */
-    public function withOperands(array $operands): static {}
+}
+
+/**
+ * Fixed numbers (docs/design/semantics.md): an Input is a hole, a Parameter numbers training may change, a Tensor numbers that never change. It
+ * holds a snapshot of $value: host memory that PHP code could write later is copied when it is made, so a later write to $value does not change
+ * it (a read-only mapped file is held as it is: nothing is copied). getTensor() returns its numbers without computing, as a read-only Tensor. Skein's
+ * loaders give objects of it (load()'s outputs, the captured tensors of imported models), and a Buffers\Tensor used as an operand is held the same
+ * way. $op is Op::Tensor.
+ */
+final class Tensor extends Expression
+{
+    public function __construct(\Buffers\Tensor $value) {}
+}
+
+/**
+ * $x with two axes swapped (PyTorch's transpose(); default: the last two). The object is the Permute it builds ($op is Op::Permute). $x must have a
+ * known rank; an axis outside it is a ValueError.
+ */
+final class Transpose extends Expression
+{
+    public function __construct(\Buffers\TensorAggregate $x, int $dim0 = -2, int $dim1 = -1) {}
+}
+
+/** $x without the axis $axis, which must have length 1 (PyTorch's squeeze() with its dim; a ValueError otherwise). A Reshape. */
+final class Squeeze extends Expression
+{
+    public function __construct(\Buffers\TensorAggregate $x, int $axis) {}
+}
+
+/** $x with a new axis of length 1 at $axis (-ndim - 1 .. ndim, PyTorch's unsqueeze()). A Reshape. */
+final class Unsqueeze extends Expression
+{
+    public function __construct(\Buffers\TensorAggregate $x, int $axis) {}
 }
 
 /**
@@ -259,7 +306,7 @@ final class Callback extends Expression
  * @property-read array<string, Expression|Tensor> $outputs in declared order
  * @property-read array<string, array{min: int, opt: int, max: int}> $dimensions the bounds declared with withDimensions()
  */
-final class Graph
+final class Graph implements \JsonSerializable
 {
     /**
      * The inputs are found by walking the outputs (every node once, by object identity; deterministic order: first reached, outputs in the
@@ -299,6 +346,10 @@ final class Graph
      * backends as the option "dimensions" of compile(); a graph without symbolic dimensions ignores them, and without bounds backends plan from the shapes they see.
      */
     public function withDimensions(array $bounds): Graph {}
+    /** A readable description: its inputs and outputs by name, with their dtypes and shapes. Never computes. */
+    public function __toString(): string {}
+    /** Always throws: a Graph is a recipe; compute() gives its numbers, Skein\save() keeps it. */
+    public function jsonSerialize(): never {}
 }
 
 /**
@@ -320,7 +371,7 @@ final class Graph
  * default settings, and nothing changes it (its setters refuse; add() gives a recipe settings there). explain() shows its devices and settings.
  * A program that wants other devices or settings makes a Project of its own.
  */
-final class Project
+final class Project implements \JsonSerializable
 {
     /**
      * $devices: the devices string ("cuda:0=20G, vulkan:1, rpc://host:port, cpu:overflow": target[=budget][:role], budget a size, a share "90%"
@@ -406,6 +457,10 @@ final class Project
      * moved off which device, when, why and at what cost, long waits, refusals). With a recipe, then its name, rank and settings with their sources.
      */
     public function explain(Graph|Expression|null $recipe = null): string {}
+    /** explain(): its devices, settings, budgets and attached recipes. Never computes. */
+    public function __toString(): string {}
+    /** Always throws: a Project is the runtime, not data; explain() describes it. */
+    public function jsonSerialize(): never {}
     /** the hold window (the constructor's $holdWindow): seconds the device is kept for a model after one of its runs, for its next run, against models of its rank or lower; null: automatic (for a model of a higher rank that runs again and again, twice its usual gap, at most 50 ms) */
     public function holdWindow(): ?float {}
     /** sets the hold window (null: automatic). The device is kept for the model that ran there last; the others wait out its window after its last run. Not on the default project */

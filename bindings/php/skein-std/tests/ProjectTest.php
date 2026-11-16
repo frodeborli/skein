@@ -3,7 +3,7 @@ use Buffers\DType;
 use Skein\{Graph, Input, Project};
 use function Skein\models\load;
 use function Skein\text\next_token_batch;
-use Skein\{Cast, Concat, Cos, LayerNorm, MatMul, Maximum, Mean, PermuteDims, Reshape, Silu, Sin, Slice, Sqrt, Take, Tanh};
+use Skein\{Cast, Concat, Cos, LayerNorm, MatMul, Maximum, Mean, Permute, Reshape, Silu, Sin, Slice, Sqrt, Take, Tanh};
 use Skein\nn\functional\{Affine, AvgPool2d, Conv2d, GroupNorm, TransformerBlock, UpsampleNearest2d};
 
 /** the ggml devices worth a test of their own (no RPC) */
@@ -179,12 +179,12 @@ t('project: weights one graph shares with another that also has its own: moved o
     [$w1] = Skein\nn\init\linear_weights(64, 64, $rng, bias: false);
     [$w2] = Skein\nn\init\linear_weights(64, 32, $rng, bias: false);
     $x = new Skein\Input('x', DType::Float32, [4, 64]);
-    $h = new MatMul($x, new PermuteDims($w1, [1, 0]));
+    $h = new MatMul($x, new Permute($w1, [1, 0]));
     $xv = Skein\nn\init\uniform([4, 64], $rng, -1.0, 1.0);
     foreach ($devs as $dev) {
         $pb = project_on('ggml', $dev);
         $g1 = new Graph(['y' => $h]);
-        $g2 = new Graph(['y' => new MatMul($h, new PermuteDims($w2, [1, 0]))]);   // w1 shared with g1, w2 its own
+        $g2 = new Graph(['y' => new MatMul($h, new Permute($w2, [1, 0]))]);   // w1 shared with g1, w2 its own
         $want1 = project_flat($pb->compute($g1, ['x' => $xv])[0]);
         $want2 = project_flat($pb->compute($g2, ['x' => $xv])[0]);
         foreach ([['g2', 'host', 'g1'], ['g2', 'drop', 'g2'], ['g1', 'host', 'g2'], ['g1', 'drop', 'g1'], ['g2', 'host', 'g2']] as [$via, $where, $first]) {

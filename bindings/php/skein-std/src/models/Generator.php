@@ -409,7 +409,7 @@ final class Generator
         return $mem;
     }
 
-    /** the setting slots the pools were made for, and the backend and options to make them again (slots changed: not since round 60, the settings are the model's from its start) */
+    /** the setting slots the pools were made for, and the backend and options to make them again (the settings are the model's from its start) */
     private int|string|null $slotsSetting = null;
     private array $slotArgs = [];
     /** the prompt tokens per run asked for (option prefillChunk) */

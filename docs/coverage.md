@@ -95,7 +95,7 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | not_equal | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · |
 | one_hot | ok 3 | · | ok 3 | · | ok 3 | · | ok 3 | · | ok 3 | · | ok 3 | · | ok 3 | · | ok 3 | · |
 | pad | 4/5 ok, 1 error | ok 3 | 4/5 ok, 1 error | ok 3 | 4/5 ok, 1 error | ok 3 | 4/5 ok, 1 error | ok 3 | 4/5 ok, 1 error | ok 3 | 4/5 ok, 1 error | ok 3 | 4/5 ok, 1 error | ok 3 | 4/5 ok, 1 error | ok 3 |
-| permute_dims | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 |
+| permute | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 |
 | pinv | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
 | pow | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
 | prod | ok 13 | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 |

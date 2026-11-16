@@ -2,7 +2,7 @@
 namespace Skein\models;
 
 use Buffers\DType;
-use Skein\{Arange, Argmax, Attention, AttentionKv, Cast, Expression, Graph, Input, Iota, MatMul, NotEqual, PermuteDims, Reshape, RmsNorm, Rope, Scan, Slice, Take, TopkIndices, TopkValues};
+use Skein\{Arange, Argmax, Attention, AttentionKv, Cast, Expression, Graph, Input, Iota, MatMul, NotEqual, Permute, Reshape, RmsNorm, Rope, Scan, Slice, Take, Topk};
 
 /**
  * The Llama family: RMSNorm, rotary embeddings, grouped-query attention, a gated SiLU MLP (Llama 2/3, SmolLM2, Mistral, Qwen2/3 without the biases and the QK norm...). Weights as in
@@ -153,16 +153,16 @@ class Llama extends CausalLM
                 $q = new RmsNorm($q, $this->w($p . 'self_attn.q_norm.weight'), $eps, castBeforeScale: true);
                 $k = new RmsNorm($k, $this->w($p . 'self_attn.k_norm.weight'), $eps, castBeforeScale: true);
             }
-            $q = new PermuteDims($this->label($q, $l, 'q'), [0, 2, 1, 3]);
-            $k = new PermuteDims($this->label($k, $l, 'k'), [0, 2, 1, 3]);
+            $q = new Permute($this->label($q, $l, 'q'), [0, 2, 1, 3]);
+            $k = new Permute($this->label($k, $l, 'k'), [0, 2, 1, 3]);
             $v = $this->label($vf ?? $this->linear($n, $p . 'self_attn.v_proj'), $l, 'v');
             if ($train) {   // the T tokens attend to each other only: no cache to write or read
-                $vh = new PermuteDims(new Reshape($v, [$b, $t, $hk, $d]), [0, 2, 1, 3]);
+                $vh = new Permute(new Reshape($v, [$b, $t, $hk, $d]), [0, 2, 1, 3]);
                 $a = new Attention(new Rope($q, $positions, $theta, 0, $pairs, $scaling), new Rope($k, $positions, $theta, 0, $pairs, $scaling), $vh, $docMask, null, true);
-                $a = new Reshape(new PermuteDims($a, [0, 2, 1, 3]), [$b, $t, $h * $d]);
+                $a = new Reshape(new Permute($a, [0, 2, 1, 3]), [$b, $t, $h * $d]);
             } else {
-                $q = new Reshape(new PermuteDims(new Rope($q, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [$b, $t, $h * $d]);
-                $k = new Reshape(new PermuteDims(new Rope($k, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [$b, $t, $hk * $d]);
+                $q = new Reshape(new Permute(new Rope($q, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [$b, $t, $h * $d]);
+                $k = new Reshape(new Permute(new Rope($k, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [$b, $t, $hk * $d]);
                 $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk, null, 0, $this->cacheLayout, $slotsIn);   // [B,T,h*d]; the caches are written in place where the backend can
                 [$out["out.k.$l"], $out["out.v.$l"]] = [$a->kCache, $a->vCache];
             }
@@ -197,11 +197,11 @@ class Llama extends CausalLM
         $headW = $this->weights->converted($headName, $this->dtype);
         $lshape = $batch ? [$batch, $t, $this->vocabSize()] : [$t, $this->vocabSize()];
         $logits = $this->productDtype
-            ? new Cast(new Reshape(new MatMul(new Cast($x, $this->productDtype), new PermuteDims(new Cast($headW, $this->productDtype), [1, 0])), $lshape), DType::Float32)
-            : new Cast(new Reshape(new MatMul($this->act($x, $headName), new PermuteDims($headW, [1, 0])), $lshape), DType::Float32);
+            ? new Cast(new Reshape(new MatMul(new Cast($x, $this->productDtype), new Permute(new Cast($headW, $this->productDtype), [1, 0])), $lshape), DType::Float32)
+            : new Cast(new Reshape(new MatMul($this->act($x, $headName), new Permute($headW, [1, 0])), $lshape), DType::Float32);
         $extra = [];
         if ($sampleK > 0) {
-            $extra = ['top.values' => new TopkValues($logits, $sampleK, -1), 'top.indices' => new TopkIndices($logits, $sampleK, -1)];
+            $extra = ['top.values' => $top = new Topk($logits, $sampleK, -1), 'top.indices' => $top->indices];
         }
         $logits = \Skein\tap($logits, 'logits');
         return $this->describe(new Graph(['logits' => $logits, 'next' => new Argmax($logits, -1)] + $extra + $out));

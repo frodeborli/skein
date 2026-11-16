@@ -17,7 +17,7 @@ $tw = T(DType::Float32, [2], [10, 20]);
 $e = new Add(new Mul($x, $w), 1);
 // substitute by a tensor, an expression, a scalar
 $e1 = $e->withInputs(['w' => $tw]);
-echo C($e1, ['x' => $tx]), ' ', json_encode(array_map('nm', $e1->operands[0]->operands)), ' ', $e1->operands[0]->operands[1] === $tw ? 'tensor operand' : '?', "\n";
+echo C($e1, ['x' => $tx]), ' ', json_encode(array_map('nm', $e1->operands[0]->operands)), ' ', get_debug_type($e1->operands[0]->operands[1]), ' ', S($e1->operands[0]->operands[1]->getTensor()) === S($tw) ? 'its numbers' : '?', "\n";
 $e2 = $e->withInputs(['x' => new Sub($w, 1)]);
 echo C($e2, ['w' => $tw]), "\n";
 $e3 = $e->withInputs(['x' => 3]);
@@ -52,14 +52,14 @@ echo E(fn() => $g->withInputs(['q' => 1])), "\n", E(fn() => $g->withInputs(['x' 
 // an output that is an input
 $gi = new Graph(['out' => $x]);
 $gi2 = $gi->withInputs(['x' => $tw]);
-echo $gi2->outputs['out'] === $tw ? 'output is the tensor' : '?', ' ', $gi2->compute([])[0] === $tw ? 'returned as is' : 'copy', ' ', json_encode($gi2->inputs), "\n";
+echo get_debug_type($gi2->outputs['out']), ' ', S($gi2->compute([])[0]) === S($tw) ? 'its numbers' : '?', ' ', json_encode($gi2->inputs), "\n";
 // a Project with a backend
 $pb = new Skein\Project(backend: 'reference');
 echo get_debug_type($g), ' ', implode(',', array_keys($g->inputs)), ' ', json_encode(array_map('S', $pb->compute($g, ['x' => $tx, 'w' => $tw]))), ' ', json_encode(array_keys($g->withInputs(['w' => 2])->inputs)), ' ', json_encode(array_map('S', $pb->compute($g->withInputs(['w' => 2]), ['x' => $tx]))), "\n";
 echo E(fn() => new Skein\Project(backend: 'nope')), "\n", E(fn() => (new Skein\Project(backend: 'reference', options: ['threads' => 4]))->compute($g, ['x' => $tx, 'w' => $tw])[0]), "\n";
 echo json_encode(Skein\backends()['reference']), "\n";
 --EXPECTF--
-Float32[11.0,41.0] ["x","tensor"] tensor operand
+Float32[11.0,41.0] ["x","Tensor"] Skein\Tensor its numbers
 Float32[91.0,381.0]
 Float32[31.0,61.0] Float32
 Float32[3.5,6.0] Float32
@@ -76,9 +76,9 @@ NULL Float32 Int8 Float64
 x,w x ["Float32[11.0,41.0]","Float32[9.0,18.0]"] ["Float32[11.0,41.0]","Float32[9.0,18.0]"]
 []["Float32[11.0,41.0]","Float32[9.0,18.0]"] ["Float32[2.0,5.0]","Float32[0.0,0.0]"]
 ValueError: Unknown input 'q'
-TypeError: An input can be replaced by a Tensor, an Expression, an int, a float or a bool, array given
+TypeError: a PHP array is not a tensor; use Tensor::fromArray()
 [[11,41],[9,18]]
-output is the tensor returned as is []
+Skein\Tensor its numbers []
 Skein\Graph x,w ["Float32[11.0,41.0]","Float32[9.0,18.0]"] ["x"] ["Float32[3.0,5.0]","Float32[1.0,0.0]"]
 ValueError: new Project(): no backend 'nope' (%s)
 Float32[11.0,41.0]

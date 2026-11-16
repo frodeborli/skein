@@ -652,7 +652,7 @@ class Gen:
         return self.mk(self.node("topk_" + which, [n], {"k": k, "axis": axis, "largest": largest}), [v], lambda: op_topk(v, k, axis, largest, which))
 
     def g_movement(self, depth, shape, dts):
-        which = rnd.choice(["reshape", "permute_dims", "broadcast_to", "flip", "contiguous"])
+        which = rnd.choice(["reshape", "permute", "broadcast_to", "flip", "contiguous"])
         n, v = self.gen(depth - 1, shape, dts)
         if v is ERR: return n, ERR
         a = v.a
@@ -667,10 +667,10 @@ class Gen:
                 try: return V(a.reshape(tgt), v.dt)
                 except ValueError: raise Invalid("reshape")
             return self.mk(self.node("reshape", [n], {"shape": self.dyn_shape(tgt)}), [v], f)
-        if which == "permute_dims":
+        if which == "permute":
             axes = list(range(a.ndim)); rnd.shuffle(axes)
             ax2 = [x - a.ndim if rnd.random() < 0.3 else x for x in axes]
-            return self.mk(self.node("permute_dims", [n], {"axes": ax2}), [v], lambda: V(np.transpose(a, axes) if a.ndim else a, v.dt))
+            return self.mk(self.node("permute", [n], {"axes": ax2}), [v], lambda: V(np.transpose(a, axes) if a.ndim else a, v.dt))
         if which == "broadcast_to":
             k = rnd.randint(0, 2)
             tgt = [rnd.choice([1, 2, 3]) for _ in range(k)] + [d if d != 1 else rnd.choice([1, 2, 3]) for d in a.shape]

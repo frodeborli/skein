@@ -1,10 +1,9 @@
-# A Marlin-style Q4_K product for ggml-cuda (design round 31, built round 32)
+# A Marlin-style Q4_K product for ggml-cuda (design and build)
 
-Status: **built** (round 32), **the default for GGUF models under prefer 'speed'** (round 34, Frode's decision: under 'speed' inaccuracy is
+Status: **built**, **the default for GGUF models under prefer 'speed'** (Frode's decision: under 'speed' inaccuracy is
 fine): `plugins/ggml/marlin_q4k.cuh` (kernel), `plugins/ggml/marlin.cu` (the plugin's launcher on ggml-cuda's stream), the prototype and its
 timing `tools/kbench/marlin_q4k.cu`. The plugin runs it for a Q4_K product under numerics 'exact' at matmul precision 'medium', and under
-numerics 'mixed' (what 'auto' resolves to under prefer 'speed' on ggml-cuda) for the Q4_K products of 3 to 32 rows. Under 'llama.cpp' nothing
-changed. See "Round 34" at the end. Nothing goes upstream without Frode's OK.
+numerics 'mixed' (what 'auto' resolves to under prefer 'speed' on ggml-cuda) for the Q4_K products of 3 to 32 rows. Under 'llama.cpp' it does not run. See "Kernels mixed per product and batch size" at the end. Nothing goes upstream without Frode's OK.
 
 ## Why: the headroom on the 27B (RTX 3090, Qwen3.8-27B Q4_K_M)
 
@@ -69,7 +68,7 @@ Skein now offers the crossover itself through the ggml plan option `mmq_from=<ty
 MMQ. autoTune measures it per type. On the 3090 it chose q4_K from 6 rows through Skein's path (the padding and the activation round trip cost
 about 15 µs). 27B decode at B=8: 101.3 -> 124.4 tok/s with `mmq_from=q4_K:4`.
 
-## Round 32: the prototype, the gate, the integration
+## The prototype, the gate, the integration
 
 ### What was built (and how it differs from the design above)
 
@@ -164,7 +163,7 @@ B=1 loses: the graph in 193 parts (a CUDA graph launch each, host-side property 
 happening. Decisions for Frode: (1) whether a numerics mode with Q4_K products under this kernel's contract (and Q8_0 under llama.cpp's)
 should exist; (2) if so, the kernel chosen per B (autoTune, as mmq_from): MMVQ at B=1-2, this kernel from 3 or 4.
 
-## Round 34: kernels mixed per product and batch size (numerics 'mixed')
+## Kernels mixed per product and batch size (numerics 'mixed')
 
 Frode's decision: under prefer 'speed' inaccuracy is fine, and kernels may mix numerics contracts per layer and per batch size.
 
@@ -232,16 +231,16 @@ in the deterministic form (a block over several superblocks) would cut that; not
 ### The 27B (Qwen3.8-27B Q4_K_M, RTX 3090): decode and chat
 
 `tools/benchmarks/qwen38-27b/skein_batch.sh` (B sequences of 128 prompt tokens, 128 new) and the chat server load (`runs/r34/chatwarm.sh`,
-pass 2), aggregate tok/s. Baseline: build/main of round 33 with round 32's tuning (mmq_from q4_K:6), measured again this session
+pass 2), aggregate tok/s. Baseline: the build with the tuned `mmq_from q4_K:6`, measured in the same session
 (`runs/r34/batch-base.out`); now: numerics 'auto' = 'mixed' with the 27B's tuning (`runs/r34/batch-mixed.out`).
 
 | | B=1 | B=2 | B=4 | B=8 | chat 1 user | 2 | 4 | 8 |
 |---|---|---|---|---|---|---|---|---|
-| round 32 "now" row | 35.3 | 59.8 | 82.9 | 124.3 | 33.5 | 52.4 | 72.7 | 106.1 |
-| baseline this session | 35.2 | 60.4 | 83.6 | 124.6 | 33.6 | 52.3 | 72.8 | 106.7 |
-| round 32 scratch (all Q4_K by this kernel) | 33.7 | 59.1 | 99.0 | 143.1 | 32.2 | 55.0 | 87.5 | 121.7 |
-| mixed (round 34) | 35.3 | 59.7 | 100.3 | 144.3 | 33.4 | 52.2 | 90.5 | 127.8 |
-| change against this session's baseline | +0.3% | -1.2% | +20.0% | +15.8% | -0.6% | -0.2% | +24.3% | +19.8% |
+| tuned mmq_from q4_K:6 (earlier run) | 35.3 | 59.8 | 82.9 | 124.3 | 33.5 | 52.4 | 72.7 | 106.1 |
+| baseline (same session) | 35.2 | 60.4 | 83.6 | 124.6 | 33.6 | 52.3 | 72.8 | 106.7 |
+| all Q4_K by this kernel | 33.7 | 59.1 | 99.0 | 143.1 | 32.2 | 55.0 | 87.5 | 121.7 |
+| mixed | 35.3 | 59.7 | 100.3 | 144.3 | 33.4 | 52.2 | 90.5 | 127.8 |
+| change against the same-session baseline | +0.3% | -1.2% | +20.0% | +15.8% | -0.6% | -0.2% | +24.3% | +19.8% |
 
 B=1 and B=2 run the same plans as the baseline (no own nodes; the differences are run-to-run noise). B>=4 matches or beats the scratch build
 without its B=1/2 loss.

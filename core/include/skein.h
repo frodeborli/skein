@@ -243,6 +243,14 @@ typedef enum sk_effect {
  * symbol may be a 0-d integer expression whose value is the dimension at run time (a dynamic dimension); in the attributes that
  * sk_expr_attr() returns it is that operand (borrowed). In sk_expr_get_info() dims symbol is always NULL: sk_expr_dim() makes the 0-d
  * Int64 expression of a dimension (a symbol cached in the expression would be a reference cycle). */
+/* The errors that only the values of a run reveal in integer arithmetic, worded as PHP's (and ext-buffers'): a run fails with SK_E_VALUE and
+ * exactly this message, which bindings may map to their own error classes (PHP: ValueError, DivisionByZeroError, ArithmeticError). */
+#define SK_MSG_NEGATIVE_POWER "Negative exponent in an integer power; convert() to a float dtype first"
+#define SK_MSG_MODULO_BY_ZERO "Modulo by zero"
+#define SK_MSG_NEGATIVE_SHIFT "Bit shift by negative number"
+
+#define SK_MAX_NDIM 8   /* the most dimensions a tensor of libskein has */
+
 typedef struct sk_dim {
 	int64_t value;
 	sk_expr *symbol;                      /* borrowed; NULL when known */

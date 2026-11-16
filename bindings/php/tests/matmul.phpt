@@ -41,6 +41,6 @@ Complex128[[[0.0,4.0]]]
 [2,2][][5,6,4,2]
 ValueError: matmul(): shapes [2, 3] and [2, 3] do not match (3 vs 2)
 ValueError: matmul() does not accept 0-d operands
-TypeError: Skein\MatMul::__construct(): Argument #2 ($b) must be of type Buffers\Tensor|Skein\Expression|string|null, int given
+TypeError: Skein\MatMul::__construct(): Argument #2 ($b) must be of type Buffers\TensorAggregate|string|null, int given
 TypeError: matmul() is not defined for bool tensors; cast() them to a number first (cast($x, DType::Float32))
 ValueError: Shapes [2] and [3] cannot be broadcast together

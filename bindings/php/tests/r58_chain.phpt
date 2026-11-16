@@ -5,7 +5,7 @@ Round 58: the chain (Expression::__construct / Expression::of): the start (an Ex
 --FILE--
 <?php
 use Buffers\{Buffer, DType, Tensor};
-use Skein\{Expression, Input, Parameter, Callback, MatMul, Add, Mul, Sigmoid, Clamp, PermuteDims, Graph};
+use Skein\{Expression, Input, Parameter, Callback, MatMul, Add, Mul, Sigmoid, Clamp, Permute, Graph};
 use Skein\Sum;
 function F(array $v, array $s) { return Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, $s); }
 function J($t) { return json_encode($t->toArray()); }
@@ -21,7 +21,7 @@ final class Lin extends Expression
     {
         $this->weight = new Parameter(F(range(1, $in * $out), [$out, $in]));
         $this->bias = $bias ? new Parameter(F(array_fill(0, $out, 0.5), [$out])) : null;
-        $chain = [new MatMul(null, new PermuteDims($this->weight, [1, 0]))];
+        $chain = [new MatMul(null, new Permute($this->weight, [1, 0]))];
         if ($bias) $chain[] = new Add(null, $this->bias);
         parent::__construct($input ?? 'x', ...$chain);
     }
@@ -118,7 +118,7 @@ ValueError: Stage 1 of the chain has 2 open holes ('p', 'q'): a stage needs exac
 ValueError: Stage 1 of the chain has no open hole: nothing for the result before it to fill (a stage is an Expression of one hole, or a Closure)
 ValueError: This Closure takes an Expression (parameter $e): it builds a recipe, it is not a callback; call it directly instead ($this->f() rather than $this->f(...)), so what it builds becomes a stage of the chain
 TypeError: Skein\Expression::of(): Argument #2 must be a Closure or an Expression, int given
-ValueError: Skein\Expression::of(): Argument #1 ($start) must be a name, not empty
+ValueError: Skein\Expression::of(): Argument #1 ($start) must be a hole name: an identifier ([A-Za-z_][A-Za-z0-9_]*) or a dotted path that starts with one (layers.0.weight, layers.*.weight); "" is not one
 Skein\Callback Callback null [2,4]
 Int64 [7]
 ValueError: Skein\Callback::__construct(): Argument #2 ($gradient) is not yet supported: gradients stop at a callback (round 58)
@@ -138,7 +138,7 @@ ValueError: An unnamed Input is still open at compute: give the Input a name (ne
 ValueError: getTensor(): the Expression has open holes (an unnamed Input: give the Input a name): fill them with compute([...]) or withInputs([...])
 [5] NULL
 named z
-ValueError: Skein\Input::__construct(): Argument #1 ($name) must be a name (not empty, not starting with #) or null
+ValueError: Skein\Input::__construct(): Argument #1 ($name) must be a hole name: an identifier ([A-Za-z_][A-Za-z0-9_]*) or a dotted path that starts with one (layers.0.weight, layers.*.weight); "#x" is not one
 bool(false)
 NULL
 string(9) "fc.weight"

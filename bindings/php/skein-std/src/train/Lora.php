@@ -2,7 +2,7 @@
 namespace Skein\train;
 
 use Buffers\{DType, Tensor};
-use Skein\{Cast, Concat, Contiguous, Expression, Input, MatMul, PermuteDims, Reshape, Slice};
+use Skein\{Cast, Concat, Contiguous, Expression, Input, MatMul, Permute, Reshape, Slice};
 use Skein\safetensors\Weights;
 
 /**
@@ -151,8 +151,8 @@ final class Lora
             if (!isset($this->dims[$module])) return $y;
             [$a, $b] = $this->of($module, $this->inputs);
         }
-        $xa = new MatMul(new Cast($x, DType::Float32), new PermuteDims($a, [1, 0]));
-        $d = new MatMul($xa, new PermuteDims($b, [1, 0])) * ($this->alpha / $this->rank);
+        $xa = new MatMul(new Cast($x, DType::Float32), new Permute($a, [1, 0]));
+        $d = new MatMul($xa, new Permute($b, [1, 0])) * ($this->alpha / $this->rank);
         return $y + new Cast($d, $y->dtype);
     }
 

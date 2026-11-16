@@ -6,7 +6,7 @@ quantized(): GGUF's block formats as tensors of libskein over their bytes; cast(
 <?php
 use Buffers\{Buffer, DType};
 use Skein\Graph;
-use Skein\{Add, Cast, Contiguous, MatMul, PermuteDims, Quantized};
+use Skein\{Add, Cast, Contiguous, MatMul, Permute, Quantized};
 
 $fmts = ['q4_0' => [32, 18, [0]], 'q4_1' => [32, 20, [0, 2]], 'q5_0' => [32, 22, [0]], 'q8_0' => [32, 34, [0]], 'q4_k' => [256, 144, [0, 2]], 'q5_k' => [256, 176, [0, 2]], 'q6_k' => [256, 210, [208]]];
 foreach ($fmts as $f => [$bs, $bb, $scales]) {
@@ -23,7 +23,7 @@ foreach ($fmts as $f => [$bs, $bb, $scales]) {
 $bytes = str_repeat("\x00\x38" . str_repeat("\x98", 16), 2);   // q4_0: d = 0.5 (Float16 0x3800), elements 0-15 the nibble 8: 0, elements 16-31 the nibble 9: 0.5
 $w = new Quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [36]), 'q4_0', [2, 32]);
 $x = Buffer::fromString(pack('g*', ...array_fill(0, 32, 1.0)))->view(DType::Float32, [1, 32]);
-echo json_encode((new Skein\Project(backend: 'reference'))->compute((new Graph(['y' => new MatMul($x, new PermuteDims(new Cast($w, DType::Float32), [1, 0]))])), [])[0]->jsonSerialize()), "\n";
+echo json_encode((new Skein\Project(backend: 'reference'))->compute((new Graph(['y' => new MatMul($x, new Permute(new Cast($w, DType::Float32), [1, 0]))])), [])[0]->jsonSerialize()), "\n";
 foreach ([fn() => new Add($w, 1), fn() => new Cast($w, DType::Int32), fn() => new Quantized(Buffer::fromString($bytes)->view(DType::UInt8, [36]), 'q4_0', [2, 30]), fn() => new Quantized(Buffer::fromString($bytes)->view(DType::UInt8, [36]), 'q9', [2, 32])] as $bad) {
     try { $bad(); echo "no error\n"; } catch (Throwable $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
 }

@@ -9,7 +9,7 @@ require __DIR__ . '/grad.inc';
 use Buffers\{Buffer, DType};
 use Skein\Input;
 use function Skein\{grad, op_schema};
-use Skein\{Cast, Exp, FloorDivide, Less, MatMul, Mul, PermuteDims, Quantized, RmsNorm, Sum, Take, Where};
+use Skein\{Cast, Exp, FloorDivide, Less, MatMul, Mul, Permute, Quantized, RmsNorm, Sum, Take, Where};
 
 function G($e, array $in): string { return S(gfd_compute($e, $in)); }   /* (a gradient need not read every input) */
 $x = new Input('x', DType::Float64, [3]);
@@ -25,7 +25,7 @@ $x32 = new Input('x', DType::Float32, [3]);
 $g = grad(new Sum(new Cast($x32, DType::Float64) * 2.0), [$x32])[0];
 echo $g->dtype->name, ' ', G($g, ['x' => T(DType::Float32, [3], [1, 2, 3])]), "\n";
 // comparisons, integer arithmetic, indices pass no gradient: where's condition, take's indices, topk's indices, floor_divide
-$y = new Sum(new Where(new Less($x, 0.0), 1.0, 2.0)) + new Sum(new Cast(new Skein\TopkIndices($x, 2), DType::Float64)) + new Sum(new Cast(new FloorDivide(new Cast($x, DType::Int64), 2), DType::Float64));
+$y = new Sum(new Where(new Less($x, 0.0), 1.0, 2.0)) + new Sum(new Cast((new Skein\Topk($x, 2))->indices, DType::Float64)) + new Sum(new Cast(new FloorDivide(new Cast($x, DType::Int64), 2), DType::Float64));
 echo G(grad($y, [$x])[0], $xv), "\n";
 echo G(grad(new Sum(new Take($w, new Cast(new Less($x, 1.0), DType::Int64))), [$x])[0], $xv), "\n";
 // with respect to an intermediate value; through a named operation
@@ -39,7 +39,7 @@ $v2 = ['x' => T(DType::Float32, [1, 32], range(1, 32))];
 echo G(grad(new Sum(new Mul($xq, 2.0)), [$x2])[0], $v2), "\n";
 $blk = pack('v', 0x3800) . str_repeat(chr(2), 32);   /* q8_0: a Float16 scale (0.5), then 32 Int8 (2): every value 1.0 */
 $W = new Quantized(Buffer::fromString($blk . $blk)->view(DType::UInt8, [68]), 'q8_0', [2, 32]);
-$y = new Sum(new MatMul($x2, new PermuteDims(new Cast($W, DType::Float32), [1, 0])));
+$y = new Sum(new MatMul($x2, new Permute(new Cast($W, DType::Float32), [1, 0])));
 echo G(grad($y, [$x2])[0], $v2), "\n";
 echo E(fn() => grad($y, [$W])), "\n";
 // errors

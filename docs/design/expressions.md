@@ -1,7 +1,6 @@
-# Skein: what we have landed (2026-11-15, final)
+# Skein: the Expression design (2026-11-15)
 
-A summary of the design discussion, for checking. "Landed" means agreed; "Open" means still yours to decide. Code shapes are
-illustrative; exact names may still change.
+The design as agreed. Code shapes are illustrative.
 
 ---
 
@@ -28,12 +27,13 @@ abstract Expression                 protected __construct(Closure|Expression|Ten
 │   └── MatMul, Add, Sum, Clamp, …  generated from the operation table (Skein's own; sealed: userland can't extend Operation)
 ├── Input       (sealed)            a hole: public __construct(?string $name = null, ?DType $dtype = null, ?array $shape = null)
 ├── Callback    (sealed)            runs your language's code: __construct(Closure $compute, ?Closure $gradient = null, ?DType $dtype = null, ?array $shape = null)
-├── Parameter                       learnable numbers (see section 8: still open)
+├── Parameter   (sealed)            learnable numbers (section 8)
+├── Tensor      (final)             fixed numbers (section 4)
 └── your classes                    Linear, Conv2d, Despeckle, …: recipes you build, optionally with callbacks
 ```
 
 - **Expression is abstract.** You never get a bare one; always an Operation, an Input, a Parameter or a class of yours.
-- **Operation is sealed.** One node. Only Skein defines its subclasses, and it has no public constructor (round 61): you build a node with
+- **Operation is sealed.** One node. Only Skein defines its subclasses, and it has no public constructor: you build a node with
   the class of its operation. The nodes of what has no class (an imported model's opaque operators) are objects of Operation itself.
 - **Input is sealed.** A hole has nothing to customise.
 - **There is no Layer class and no Network class.** "Layer" is a word in the docs (section 7).
@@ -52,7 +52,7 @@ abstract Expression                 protected __construct(Closure|Expression|Ten
 - Every node Skein creates (gradients, ONNX imports, decompositions) is an object of its operation's class, so `instanceof MatMul` is
   reliable. That includes the gradient operations (`SoftmaxGrad`, `AttentionGrad`, ...), the operations of several results and the
   control-flow ones.
-- There are no function shortcuts (round 61; round 58 had `Skein\matmul($a, $b)` returning `new MatMul($a, $b)`): whatever builds a recipe is a
+- There are no function shortcuts (no `Skein\matmul($a, $b)`): whatever builds a recipe is a
   class, and a function remains only where it builds none (`grad()`, `tap()`, `op_schema()`, `load()`, `seed()`, ...). The
   composites (below) are classes too, and PyTorch's `torch.nn.functional` is the namespace `Skein\nn\functional`.
 - A tool that rewrites a recipe uses `$e->withOperands([...])`: the same operation and settings over other operands, in the same class.
@@ -78,7 +78,7 @@ $qr = new Qr($a); $qr->q; $qr->r;   // a composite of several results: the prope
 | a string | a hole with that name (`new MatMul('x', null)`: holes `x` and `b`) |
 | `new Input('x', DType::Float32, [null, 8])` | a hole with that name, plus a declared type and shape (checked) |
 | `new Input()` (no name) | an unnamed hole, for sharing one value in several places; filled by a chain or `withInputs` (by object) |
-| a Tensor, Expression or other TensorAggregate | a filled operand |
+| a Tensor, Expression or other TensorAggregate | a filled operand (a `Buffers\Tensor` is held as a snapshot: copied unless it is a read-only mapped file) |
 
 - **Holes are objects.** Separately created holes are separate, even with the same name.
 - **Sharing a hole is explicit**: create one Input and pass the same object to several places (a residual: `$x` used twice).
@@ -87,6 +87,8 @@ $qr = new Qr($a); $qr->q; $qr->r;   // a composite of several results: the prope
 - **Filling and renaming**: `$e->withInputs(['x' => $data])` fills; `$e->withInputs(['a' => 'x'])` renames a hole.
 - An unnamed hole still open at compute is an error: "give the Input a name".
 - A hole without declared type/shape is fine; mistakes are then reported at compute rather than at build.
+- **Three leaves**: Input = hole, Parameter = learnable, `Skein\Tensor` = fixed numbers (a final class). Loaders (`Skein\load()`) return `Skein\Tensor` objects as Graph outputs.
+- **Operators.** PHP operators on an Expression build nodes, including `& | ^ ~ << >>`. `%` is `Skein\Fmod` (truncated remainder, sign of the dividend, like PHP and C fmod); `Skein\Remainder` is the floor remainder (sign of the divisor). An Expression is truthy like every object, and `==` is identity and never throws.
 
 ---
 
@@ -162,7 +164,7 @@ parent::__construct(new Linear(8, 16), new Relu(null), $this->despeckle(...), ne
 - A Closure that takes Expressions is rejected when you build: "call it directly instead".
 - **`Callback` is language-neutral** (the same node from PHP, Python, Node, Rust; `skein_callback` in the core).
 - **Gradients stop at a callback** unless it has `gradient: fn(Tensor $outputGradient, Tensor ...$inputs): Tensor|array`
-  (in the signature from round 58; implemented when needed, until then it throws "not yet supported").
+  (in the signature; until implemented it throws "not yet supported").
 - Shared value in a stage: `$x = new Input(); new Mul($x, new Sigmoid($x))` is one hole used twice (SiLU).
 - A fixed Tensor never needs a Closure: pass it directly, so Skein can precompute and copy it to the GPU once.
 - A callback's output type and shape default to its first input's; override with `new Callback($fn, dtype: …, shape: …)`. A Closure start
@@ -205,18 +207,17 @@ parent::__construct(new Linear(8, 16), new Relu(null), $this->despeckle(...), ne
 - Reusing the same weights on another input: `$layer->withInputs(['x' => $other])`; same Parameter objects, so training updates
   one shared set.
 - A model is usually your own class extending Expression that keeps its layers as properties (the CNN example).
-- **To fix in round 58**: Parameter names come from the property holding the layer (`$this->conv1` → `conv1.weight`), like
-  PyTorch; `name:` stays as an override. Today, unnamed layers get `weight`, `weight#2`, which is ugly.
+- Parameter names come from the property holding the layer (`$this->conv1` → `conv1.weight`), like
+  PyTorch; `name:` is an override.
 
 ---
 
-## 8. Parameter (Open)
+## 8. Parameter
 
 - What it is: **a named Tensor that training is allowed to change.** It carries its current numbers, so computing needs no filling.
   Training finds all Parameters in a recipe and updates them. Its name (`fc1.weight`) is how it is saved and loaded,
   PyTorch-compatible.
-- Today (round 57) it is implemented as `Parameter extends Input`. My suggestion: its own sealed class, since it is not a hole you
-  must fill. Still yours to decide.
+- It is its own final class extending Expression, not an Input, since it is not a hole you must fill.
 
 ---
 
@@ -224,7 +225,7 @@ parent::__construct(new Linear(8, 16), new Relu(null), $this->despeckle(...), ne
 
 - The Trainer walks the recipe and collects every Parameter; shared weights (`withInputs`) accumulate gradients into one set.
 - Forward, backward and optimizer update are derived once and compiled together; each step only computes.
-- Training mode becomes an ordinary named Input the Trainer fills (round 58).
+- Training mode is an ordinary named Input (`training`) the Trainer fills.
 - **Gradients stop at callbacks.** Put callbacks at the edges (data in, results out). Skein warns when building a Trainer if a
   Parameter can only reach the loss through a callback, since it would silently never learn.
 
@@ -240,9 +241,9 @@ parent::__construct(new Linear(8, 16), new Relu(null), $this->despeckle(...), ne
 
 ---
 
-## 10. TensorAggregate (for the ext-buffers session; not done in Skein)
+## 10. TensorAggregate
 
-- Replace `TensorInterface` with `TensorAggregate`, implementable in plain PHP like `IteratorAggregate`:
+- `Buffers\TensorAggregate` is a PHP interface, implementable in plain userland PHP like `IteratorAggregate`:
   ```php
   interface TensorAggregate {
       public function getTensor(): Tensor;     // the numbers (may compute or load)
@@ -250,14 +251,13 @@ parent::__construct(new Linear(8, 16), new Relu(null), $this->despeckle(...), ne
       public function getShape(): array;       // known now, cheaply; null per dimension not yet known
   }
   ```
-- Expression implements it. Operands become `Tensor|TensorAggregate|int|float`.
+- Every Expression implements it. Operands become `Tensor|TensorAggregate|int|float`.
 - Skein's own Expressions contribute their **recipe** (fusion, gradients). Other aggregates are data: Skein calls `getTensor()` at
   **every compute** (planning with `getDType()`/`getShape()` at build time). No gradient flows into them.
-- Order: the ext-buffers session adds the interface → pin bump → Skein switches its types. No temporary Skein-only interface.
 
 ---
 
-## 11. Project (landed, round 60)
+## 11. Project
 
 - Expressions and Graphs are **pure recipes**; the Project is the **runtime** and the one place for devices **and** settings: budgets,
   compiled plans, ranks, eviction, `prefer`, matmul precision, batching, explain.
@@ -275,18 +275,17 @@ parent::__construct(new Linear(8, 16), new Relu(null), $this->despeckle(...), ne
 
 ---
 
-## 12. Defaults from round 57 (Open: flagged for you)
+## 12. Defaults
 
 - The three "linear"s: `nn\functional\Affine` (the operation, torch's `F.linear`), `Linear` (the layer), `init\linear_weights()` (starting values).
-- A layer with several outputs (LSTM, GRU, BatchNorm2d) is its first output; `outputs()` gives all as an array.
-- Training mode is currently a global switch `Skein\nn\training()`; I'd rather make it an ordinary named Input the Trainer fills.
+- A layer with several outputs is its main output, and the others are read-only properties (LSTM: ->output, the object, ->hidden, ->cell;
+  GRU: ->output, ->hidden), as for an operation of several results (Topk: the object is ->values, ->indices). BatchNorm2d's `outputs()` gives
+  [y, new running mean, new running variance].
+- Training mode is an ordinary named Input the Trainer fills.
 
-## 13. Still open
+## 13. Decisions and limits
 
-1. Parameter: subclass of Input, or its own sealed class (section 8). Round 58 default: its own sealed class.
-2. ~~Project method shapes (section 11)~~: landed in round 60.
-3. The round-57 defaults (section 12).
-4. ~~PHP 8.5 as the minimum~~: decided in round 61 the other way: PHP 8.3 is skein-std's minimum (no property hooks, no asymmetric visibility, no
-   `new C()->m()`); ext-buffers currently needs 8.4.
-5. A `forward()` convenience: later, if wanted.
-6. `Graph::compute()` returns a positional list today; a name-keyed array is the alternative.
+- Parameter is its own final class (section 8).
+- PHP 8.3 is skein-std's minimum (no property hooks, no asymmetric visibility, no `new C()->m()`); ext-buffers currently needs 8.4.
+- No `forward()` convenience.
+- `Graph::compute()` returns a positional list, in the order of the names given.

@@ -4,7 +4,7 @@ use Skein\{Expression, Input, Parameter, Graph};
 use Skein\nn\{Dropout, Conv2d, BatchNorm2d, ReLU, GELU, MaxPool2d, AvgPool2d, Flatten, Linear, Embedding, LSTM, GRU, LayerNorm, MultiheadAttention, GroupNorm};
 use Skein\train\{AdamW, Rng, SGD, Trainer};
 use function Skein\nn\{parameters, state_dict, load_state_dict};
-use Skein\{Add, BroadcastTo, CrossEntropy, LogicalOr, PermuteDims, Reshape, Sub};
+use Skein\{Add, BroadcastTo, CrossEntropy, LogicalOr, Permute, Reshape, Sub};
 use Skein\nn\functional\MseLoss;
 
 /*
@@ -49,13 +49,13 @@ final class SeqNet extends Expression
     public function __construct(?Rng $rng = null)
     {
         $this->emb = new Embedding(10, 8, new Input('tokens', DType::Int64, [2, 5]), rng: $rng);
-        $this->lstm = new LSTM(8, 8, new PermuteDims($this->emb, [1, 0, 2]), rng: $rng);   // (sequence first)
+        $this->lstm = new LSTM(8, 8, new Permute($this->emb, [1, 0, 2]), rng: $rng);   // (sequence first)
         $this->gru = new GRU(8, 8, $this->lstm, rng: $rng);
-        $this->ln = new LayerNorm(8, new PermuteDims($this->gru, [1, 0, 2]));
+        $this->ln = new LayerNorm(8, new Permute($this->gru, [1, 0, 2]));
         $this->attn = new MultiheadAttention(8, 2, $this->ln, rng: $rng);
         $y = $this->ln + $this->attn;
-        $this->gn = new GroupNorm(2, 8, new PermuteDims($y, [0, 2, 1]));
-        $this->head = new Linear(8, 3, new PermuteDims($this->gn, [0, 2, 1]), rng: $rng);
+        $this->gn = new GroupNorm(2, 8, new Permute($y, [0, 2, 1]));
+        $this->head = new Linear(8, 3, new Permute($this->gn, [0, 2, 1]), rng: $rng);
         parent::__construct($this->head);
     }
 }
@@ -210,4 +210,18 @@ t('the glossary\'s rules (docs/glossary.md): a layer is an Expression with its o
     $first = $train->step(['x' => $data, 'y' => $target]);
     for ($k = 0; $k < 30; $k++) $last = $train->step(['x' => $data, 'y' => $target]);
     check($last < 0.5 * $first, "loss $first -> $last");
+});
+
+t('several results are one object: LSTM ->output (the object), ->hidden, ->cell; GRU ->output, ->hidden; the last row of the outputs is the last hidden state', function () {
+    $x = new Input('x', DType::Float32, [5, 2, 3]);
+    $lstm = new LSTM(3, 4, $x, rng: new Rng(seed: 1));
+    $gru = new GRU(4, 4, $lstm, rng: new Rng(seed: 2));
+    check($lstm->output === $lstm && $gru->output === $gru, 'the object is the outputs');
+    check($lstm->hidden->shape->toArray() === [2, 4] && $lstm->cell->shape->toArray() === [2, 4] && $gru->hidden->shape->toArray() === [2, 4], 'the last state [B, H]');
+    check(!method_exists($lstm, 'outputs') && !method_exists($gru, 'outputs'), 'no outputs() beside the properties');
+    $xv = Skein\nn\init\normal([5, 2, 3], new Rng(seed: 3));
+    [$o, $h, $c, $go, $gh] = (new Skein\Graph(['o' => $lstm, 'h' => $lstm->hidden, 'c' => $lstm->cell, 'go' => $gru, 'gh' => $gru->hidden]))->compute(['x' => $xv]);
+    check($o->toArray()[4] === $h->toArray() && $go->toArray()[4] === $gh->toArray(), 'the last step\'s output is the last hidden state');
+    $f = new Skein\nn\functional\LstmCell(new Input('xc', DType::Float32, [2, 3]), new Input('h', DType::Float32, [2, 4]), new Input('c', DType::Float32, [2, 4]), ['weight_ih' => $lstm->weight_ih_l0, 'weight_hh' => $lstm->weight_hh_l0]);
+    check($f->hidden === $f && $f->cell instanceof Expression, 'LstmCell: ->hidden (the object), ->cell');
 });

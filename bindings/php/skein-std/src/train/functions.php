@@ -8,8 +8,8 @@ use Skein\{Cast, Graph, MatMul};
  * gives a wrong result (more than 1% from the Float32 product). n grows from 512 until a Float32 product takes 2 ms or more (up to 2048: a GPU
  * is then measured on its arithmetic, not on the cost of a launch). A product's time is the difference of a run of five and a run of one
  * (what a run costs besides, uploading its input, cancels), the median of $reps of each after two to warm up; Float32's at the default matmul
- * precision, as training computes them (TF32 on ggml-cuda: a 3090's Float16 products are then no faster). Round 63: 512-cube products timed
- * with their upload measured about 1 TFLOP/s on a 3090 and Float16 1.4 times Float32 from the smaller upload alone, which CPU load moved
+ * precision, as training computes them (TF32 on ggml-cuda: a 3090's Float16 products are then no faster). Measured on a 3090: 512-cube products timed
+ * with their upload ran about 1 TFLOP/s on a 3090 and Float16 1.4 times Float32 from the smaller upload alone, which CPU load moved
  * across 1.3 from run to run. Measured, so it holds for any device:
  * an older GPU without BFloat16 or with slow Float16 shows it here, not through its name.
  *
@@ -79,7 +79,7 @@ function product_speeds(string $backend, array $options = [], int $reps = 7): ar
  * Float16 at 1/64 rate, shows as a large factor, never a close one); within half precision BFloat16 (Float32's range, no loss scaler)
  * unless the device runs it far below full speed, under half of Float16's (a Vulkan device's BFloat16 at 1/16), else Float16 with dynamic
  * loss scaling (LossScaler). A first measurement near either line (Float32 1.6 to 2.5 times half precision, BFloat16 0.4 to 0.65 times
- * Float16) is measured again three times as long, and that decides by the same lines. (Round 63: with every CPU core busy a 3090's measured
+ * Float16) is measured again three times as long, and that decides by the same lines. (With every CPU core busy a 3090's measured
  * ratios move by a third, Float16 0.88 to 1.2 times Float32: lines at small factors would follow the load.) Under 'balance' and 'accuracy' the measurement does not decide: they train in Float32
  * (TF32-class products under 'balance', true Float32 under 'accuracy'), per their meanings. The master weights stay Float32 (Parameters):
  * load the model in the dtype returned (models\load($dir, $dtype, weights: $params)).

@@ -1,42 +1,42 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 4bcdd6221a041f2357bd346f83ebcc329c329cd9 */
+ * Stub hash: 149aa5df6f542366da3ce2fff05f633b9cb935c1 */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Reshape___construct, 0, 0, 2)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO(0, shape, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
 
-ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_PermuteDims___construct, 0, 0, 2)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Permute___construct, 0, 0, 2)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO(0, axes, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
 
 #define arginfo_class_Skein_BroadcastTo___construct arginfo_class_Skein_Reshape___construct
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Slice___construct, 0, 0, 2)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO(0, ranges, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Pad___construct, 0, 0, 2)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO(0, widths, IS_ARRAY, 0)
 	ZEND_ARG_TYPE_MASK(0, value, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL, "0")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Flip___construct, 0, 0, 1)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_MASK(0, axis, MAY_BE_ARRAY|MAY_BE_LONG|MAY_BE_NULL, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_UpdateSlice___construct, 0, 0, 3)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, values, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, values, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO(0, start, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Neg___construct, 0, 0, 1)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
 ZEND_END_ARG_INFO()
 
 #define arginfo_class_Skein_Exp___construct arginfo_class_Skein_Neg___construct
@@ -50,8 +50,8 @@ ZEND_END_ARG_INFO()
 #define arginfo_class_Skein_Reciprocal___construct arginfo_class_Skein_Neg___construct
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Add___construct, 0, 0, 2)
-	ZEND_ARG_OBJ_TYPE_MASK(0, a, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, b, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, a, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, b, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
 ZEND_END_ARG_INFO()
 
 #define arginfo_class_Skein_Sub___construct arginfo_class_Skein_Add___construct
@@ -72,6 +72,8 @@ ZEND_END_ARG_INFO()
 
 #define arginfo_class_Skein_Remainder___construct arginfo_class_Skein_Add___construct
 
+#define arginfo_class_Skein_Fmod___construct arginfo_class_Skein_Add___construct
+
 #define arginfo_class_Skein_BitwiseAnd___construct arginfo_class_Skein_Add___construct
 
 #define arginfo_class_Skein_BitwiseOr___construct arginfo_class_Skein_Add___construct
@@ -83,18 +85,18 @@ ZEND_END_ARG_INFO()
 #define arginfo_class_Skein_BitwiseRightShift___construct arginfo_class_Skein_Add___construct
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Where___construct, 0, 0, 3)
-	ZEND_ARG_OBJ_TYPE_MASK(0, cond, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, a, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, b, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, cond, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, a, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, b, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Cast___construct, 0, 0, 2)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_OBJ_TYPE_MASK(0, dtype, Buffers\\DType, MAY_BE_STRING, NULL)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Sum___construct, 0, 0, 1)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_MASK(0, axis, MAY_BE_ARRAY|MAY_BE_LONG|MAY_BE_NULL, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, keepdims, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
@@ -104,14 +106,14 @@ ZEND_END_ARG_INFO()
 #define arginfo_class_Skein_Prod___construct arginfo_class_Skein_Sum___construct
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_MatMul___construct, 0, 0, 2)
-	ZEND_ARG_OBJ_TYPE_MASK(0, a, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, b, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, a, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, b, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, precision, Skein\\Precision, 1, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Take___construct, 0, 0, 2)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, indices, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, indices, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, axis, IS_LONG, 0, "0")
 ZEND_END_ARG_INFO()
 
@@ -122,18 +124,18 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Full___construct, 0, 0, 2)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Arange___construct, 0, 0, 1)
-	ZEND_ARG_OBJ_TYPE_MASK(0, start, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, stop, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_NULL, "null")
-	ZEND_ARG_OBJ_TYPE_MASK(0, step, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE, "1")
+	ZEND_ARG_OBJ_TYPE_MASK(0, start, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, stop, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_NULL, "null")
+	ZEND_ARG_OBJ_TYPE_MASK(0, step, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE, "1")
 	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, dtype, Buffers\\DType, 1, "null")
 ZEND_END_ARG_INFO()
 
 #define arginfo_class_Skein_Contiguous___construct arginfo_class_Skein_Neg___construct
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_ScatterAdd___construct, 0, 0, 3)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, indices, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, updates, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, indices, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, updates, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, axis, IS_LONG, 0, "0")
 ZEND_END_ARG_INFO()
 
@@ -157,53 +159,44 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Constant___construct, 0, 0, 1)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Dim___construct, 0, 0, 2)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO(0, axis, IS_LONG, 0)
 ZEND_END_ARG_INFO()
 
-ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_TopkValues___construct, 0, 0, 2)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_TYPE_INFO(0, k, IS_LONG, 0)
-	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, axis, IS_LONG, 0, "-1")
-	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, largest, _IS_BOOL, 0, "true")
-ZEND_END_ARG_INFO()
-
-#define arginfo_class_Skein_TopkIndices___construct arginfo_class_Skein_TopkValues___construct
-
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_RmsNorm___construct, 0, 0, 1)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, weight, Buffers\\Tensor|Skein\\Expression, MAY_BE_NULL, "null")
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, weight, Buffers\\TensorAggregate, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, eps, IS_DOUBLE, 0, "1.0E-6")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, offset, _IS_BOOL, 0, "false")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, castBeforeScale, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_LayerNorm___construct, 0, 0, 1)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, weight, Buffers\\Tensor|Skein\\Expression, MAY_BE_NULL, "null")
-	ZEND_ARG_OBJ_TYPE_MASK(0, bias, Buffers\\Tensor|Skein\\Expression, MAY_BE_NULL, "null")
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, weight, Buffers\\TensorAggregate, 1, "null")
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, bias, Buffers\\TensorAggregate, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, eps, IS_DOUBLE, 0, "1.0E-5")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Softmax___construct, 0, 0, 1)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, axis, IS_LONG, 0, "-1")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Silu___construct, 0, 0, 1)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Gelu___construct, 0, 0, 1)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, approximate, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
 #define arginfo_class_Skein_Softplus___construct arginfo_class_Skein_Silu___construct
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Rope___construct, 0, 0, 3)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, positions, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, positions, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO(0, theta, IS_DOUBLE, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, rotaryDim, IS_LONG, 0, "0")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, interleaved, _IS_BOOL, 0, "false")
@@ -211,99 +204,99 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Rope___construct, 0, 0, 3)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_RopeTables___construct, 0, 0, 3)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, cos, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, sin, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, cos, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, sin, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, rotaryDim, IS_LONG, 0, "0")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, interleaved, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Attention___construct, 0, 0, 3)
-	ZEND_ARG_OBJ_TYPE_MASK(0, q, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, k, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, v, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, masked, Buffers\\Tensor|Skein\\Expression, MAY_BE_NULL, "null")
+	ZEND_ARG_OBJ_TYPE_MASK(0, q, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, k, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, v, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, masked, Buffers\\TensorAggregate, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, scale, IS_DOUBLE, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, causal, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_AttentionKv___construct, 0, 0, 8)
-	ZEND_ARG_OBJ_TYPE_MASK(0, q, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, k, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, v, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, kCache, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, vCache, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, position, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, q, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, k, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, v, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, kCache, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, vCache, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, position, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO(0, heads, IS_LONG, 0)
 	ZEND_ARG_TYPE_INFO(0, kvHeads, IS_LONG, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, scale, IS_DOUBLE, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, window, IS_LONG, 0, "0")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, cacheLayout, IS_STRING, 0, "\'heads\'")
-	ZEND_ARG_OBJ_TYPE_MASK(0, slots, Buffers\\Tensor|Skein\\Expression, MAY_BE_NULL, "null")
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, slots, Buffers\\TensorAggregate, 1, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_GatedDeltaRule___construct, 0, 0, 6)
-	ZEND_ARG_OBJ_TYPE_MASK(0, q, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, k, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, v, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, g, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, beta, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, state, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, q, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, k, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, v, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, g, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, beta, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, state, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, scale, IS_DOUBLE, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, l2, _IS_BOOL, 0, "true")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_CausalConv1d___construct, 0, 0, 3)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, state, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, weight, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, state, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, weight, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, silu, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_MatMulNbits___construct, 0, 0, 6)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, b, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, scales, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, zeros, Buffers\\Tensor|Skein\\Expression, MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, b, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, scales, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_INFO(0, zeros, Buffers\\TensorAggregate, 1)
 	ZEND_ARG_TYPE_INFO(0, n, IS_LONG, 0)
 	ZEND_ARG_TYPE_INFO(0, k, IS_LONG, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, blockSize, IS_LONG, 0, "32")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_AttentionGrad___construct, 0, 0, 4)
-	ZEND_ARG_OBJ_TYPE_MASK(0, q, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, k, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, v, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, dy, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, masked, Buffers\\Tensor|Skein\\Expression, MAY_BE_NULL, "null")
+	ZEND_ARG_OBJ_TYPE_MASK(0, q, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, k, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, v, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, dy, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, masked, Buffers\\TensorAggregate, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, scale, IS_DOUBLE, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, causal, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_RmsNormGrad___construct, 0, 0, 3)
-	ZEND_ARG_OBJ_TYPE_MASK(0, dy, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, weight, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, dy, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, weight, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, eps, IS_DOUBLE, 0, "1.0E-6")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, offset, _IS_BOOL, 0, "false")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, castBeforeScale, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_SoftmaxGrad___construct, 0, 0, 2)
-	ZEND_ARG_OBJ_TYPE_MASK(0, dy, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, dy, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, axis, IS_LONG, 0, "-1")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_SiluGrad___construct, 0, 0, 2)
-	ZEND_ARG_OBJ_TYPE_MASK(0, dy, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, dy, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_RopeGrad___construct, 0, 0, 4)
-	ZEND_ARG_OBJ_TYPE_MASK(0, dy, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, positions, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, dy, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, positions, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO(0, theta, IS_DOUBLE, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, rotaryDim, IS_LONG, 0, "0")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, interleaved, _IS_BOOL, 0, "false")
@@ -311,48 +304,48 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_RopeGrad___construct, 0, 0, 4)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_CrossEntropy___construct, 0, 0, 2)
-	ZEND_ARG_OBJ_TYPE_MASK(0, input, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, target, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, input, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, target, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, reduction, Skein\\Reduction, 0, "Skein\\Reduction::Mean")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, ignoreIndex, IS_LONG, 1, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_CrossEntropyGrad___construct, 0, 0, 3)
-	ZEND_ARG_OBJ_TYPE_MASK(0, dy, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, input, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, target, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, dy, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, input, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, target, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, reduction, Skein\\Reduction, 0, "Skein\\Reduction::Mean")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, ignoreIndex, IS_LONG, 1, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Adamw___construct, 0, 0, 5)
-	ZEND_ARG_OBJ_TYPE_MASK(0, p, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, g, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, m, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, v, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, t, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, lr, Buffers\\Tensor|Skein\\Expression, MAY_BE_DOUBLE, "0.001")
-	ZEND_ARG_OBJ_TYPE_MASK(0, beta1, Buffers\\Tensor|Skein\\Expression, MAY_BE_DOUBLE, "0.9")
-	ZEND_ARG_OBJ_TYPE_MASK(0, beta2, Buffers\\Tensor|Skein\\Expression, MAY_BE_DOUBLE, "0.999")
-	ZEND_ARG_OBJ_TYPE_MASK(0, eps, Buffers\\Tensor|Skein\\Expression, MAY_BE_DOUBLE, "1.0E-8")
-	ZEND_ARG_OBJ_TYPE_MASK(0, weightDecay, Buffers\\Tensor|Skein\\Expression, MAY_BE_DOUBLE, "0.01")
+	ZEND_ARG_OBJ_TYPE_MASK(0, p, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, g, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, m, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, v, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, t, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, lr, Buffers\\TensorAggregate, MAY_BE_DOUBLE, "0.001")
+	ZEND_ARG_OBJ_TYPE_MASK(0, beta1, Buffers\\TensorAggregate, MAY_BE_DOUBLE, "0.9")
+	ZEND_ARG_OBJ_TYPE_MASK(0, beta2, Buffers\\TensorAggregate, MAY_BE_DOUBLE, "0.999")
+	ZEND_ARG_OBJ_TYPE_MASK(0, eps, Buffers\\TensorAggregate, MAY_BE_DOUBLE, "1.0E-8")
+	ZEND_ARG_OBJ_TYPE_MASK(0, weightDecay, Buffers\\TensorAggregate, MAY_BE_DOUBLE, "0.01")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Shard___construct, 0, 0, 2)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO(0, axes, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Philox___construct, 0, 0, 3)
-	ZEND_ARG_OBJ_TYPE_MASK(0, seed, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, offset, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, seed, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, offset, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO(0, shape, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_SetRows___construct, 0, 0, 3)
-	ZEND_ARG_OBJ_TYPE_MASK(0, pool, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, indices, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
-	ZEND_ARG_OBJ_TYPE_MASK(0, rows, Buffers\\Tensor|Skein\\Expression, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, pool, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, indices, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, rows, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Scan___construct, 0, 0, 3)
@@ -371,7 +364,7 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_WhileLoop___construct, 0, 0, 3)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Cond___construct, 0, 0, 3)
-	ZEND_ARG_OBJ_TYPE_MASK(0, pred, Buffers\\Tensor|Skein\\Expression, 0, NULL)
+	ZEND_ARG_OBJ_INFO(0, pred, Buffers\\TensorAggregate, 0)
 	ZEND_ARG_TYPE_INFO(0, true, IS_CALLABLE, 0)
 	ZEND_ARG_TYPE_INFO(0, false, IS_CALLABLE, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, operands, IS_ARRAY, 0, "array()")
@@ -384,13 +377,20 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_CustomVjp___construct, 0, 0, 3)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Clamp___construct, 0, 0, 1)
-	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\Tensor|Skein\\Expression, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_MASK(0, min, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_NULL, "null")
 	ZEND_ARG_TYPE_MASK(0, max, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_NULL, "null")
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Topk___construct, 0, 0, 2)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_TYPE_INFO(0, k, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, axis, IS_LONG, 0, "-1")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, largest, _IS_BOOL, 0, "true")
+ZEND_END_ARG_INFO()
+
 ZEND_METHOD(Skein_Reshape, __construct);
-ZEND_METHOD(Skein_PermuteDims, __construct);
+ZEND_METHOD(Skein_Permute, __construct);
 ZEND_METHOD(Skein_BroadcastTo, __construct);
 ZEND_METHOD(Skein_Slice, __construct);
 ZEND_METHOD(Skein_Pad, __construct);
@@ -412,6 +412,7 @@ ZEND_METHOD(Skein_Less, __construct);
 ZEND_METHOD(Skein_Equal, __construct);
 ZEND_METHOD(Skein_FloorDivide, __construct);
 ZEND_METHOD(Skein_Remainder, __construct);
+ZEND_METHOD(Skein_Fmod, __construct);
 ZEND_METHOD(Skein_BitwiseAnd, __construct);
 ZEND_METHOD(Skein_BitwiseOr, __construct);
 ZEND_METHOD(Skein_BitwiseXor, __construct);
@@ -436,8 +437,6 @@ ZEND_METHOD(Skein_Erf, __construct);
 ZEND_METHOD(Skein_Sigmoid, __construct);
 ZEND_METHOD(Skein_Constant, __construct);
 ZEND_METHOD(Skein_Dim, __construct);
-ZEND_METHOD(Skein_TopkValues, __construct);
-ZEND_METHOD(Skein_TopkIndices, __construct);
 ZEND_METHOD(Skein_RmsNorm, __construct);
 ZEND_METHOD(Skein_LayerNorm, __construct);
 ZEND_METHOD(Skein_Softmax, __construct);
@@ -467,14 +466,15 @@ ZEND_METHOD(Skein_WhileLoop, __construct);
 ZEND_METHOD(Skein_Cond, __construct);
 ZEND_METHOD(Skein_CustomVjp, __construct);
 ZEND_METHOD(Skein_Clamp, __construct);
+ZEND_METHOD(Skein_Topk, __construct);
 
 static const zend_function_entry class_Skein_Reshape_methods[] = {
 	ZEND_ME(Skein_Reshape, __construct, arginfo_class_Skein_Reshape___construct, ZEND_ACC_PUBLIC)
 	ZEND_FE_END
 };
 
-static const zend_function_entry class_Skein_PermuteDims_methods[] = {
-	ZEND_ME(Skein_PermuteDims, __construct, arginfo_class_Skein_PermuteDims___construct, ZEND_ACC_PUBLIC)
+static const zend_function_entry class_Skein_Permute_methods[] = {
+	ZEND_ME(Skein_Permute, __construct, arginfo_class_Skein_Permute___construct, ZEND_ACC_PUBLIC)
 	ZEND_FE_END
 };
 
@@ -580,6 +580,11 @@ static const zend_function_entry class_Skein_FloorDivide_methods[] = {
 
 static const zend_function_entry class_Skein_Remainder_methods[] = {
 	ZEND_ME(Skein_Remainder, __construct, arginfo_class_Skein_Remainder___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Fmod_methods[] = {
+	ZEND_ME(Skein_Fmod, __construct, arginfo_class_Skein_Fmod___construct, ZEND_ACC_PUBLIC)
 	ZEND_FE_END
 };
 
@@ -700,16 +705,6 @@ static const zend_function_entry class_Skein_Constant_methods[] = {
 
 static const zend_function_entry class_Skein_Dim_methods[] = {
 	ZEND_ME(Skein_Dim, __construct, arginfo_class_Skein_Dim___construct, ZEND_ACC_PUBLIC)
-	ZEND_FE_END
-};
-
-static const zend_function_entry class_Skein_TopkValues_methods[] = {
-	ZEND_ME(Skein_TopkValues, __construct, arginfo_class_Skein_TopkValues___construct, ZEND_ACC_PUBLIC)
-	ZEND_FE_END
-};
-
-static const zend_function_entry class_Skein_TopkIndices_methods[] = {
-	ZEND_ME(Skein_TopkIndices, __construct, arginfo_class_Skein_TopkIndices___construct, ZEND_ACC_PUBLIC)
 	ZEND_FE_END
 };
 
@@ -855,5 +850,10 @@ static const zend_function_entry class_Skein_CustomVjp_methods[] = {
 
 static const zend_function_entry class_Skein_Clamp_methods[] = {
 	ZEND_ME(Skein_Clamp, __construct, arginfo_class_Skein_Clamp___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Topk_methods[] = {
+	ZEND_ME(Skein_Topk, __construct, arginfo_class_Skein_Topk___construct, ZEND_ACC_PUBLIC)
 	ZEND_FE_END
 };

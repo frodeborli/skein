@@ -7,16 +7,16 @@
 namespace sk {
 
 const char *const op_names[OP_REGISTRY_COUNT] = {
-	"reshape", "permute_dims", "broadcast_to", "slice", "pad", "flip", "update_slice",
+	"reshape", "permute", "broadcast_to", "slice", "pad", "flip", "update_slice",
 	"neg", "exp", "log", "sqrt", "sin", "reciprocal",
-	"add", "sub", "mul", "div", "pow", "maximum", "less", "equal", "floor_divide", "remainder",
+	"add", "sub", "mul", "div", "pow", "maximum", "less", "equal", "floor_divide", "remainder", "fmod",
 	"bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift", "bitwise_right_shift",
 	"where", "cast", "sum", "max", "prod", "matmul", "take", "full", "arange", "contiguous",
 	"scatter_add", "shape_of", "concat", "cos", "tanh", "erf", "sigmoid",
 	"external", "result", "input", "constant", "dim", "topk_values", "topk_indices",
 	"rms_norm", "layer_norm", "softmax", "silu", "gelu", "softplus", "rope", "rope_tables",
-	"attention", "attention_kv", "gated_delta_rule", "causal_conv1d", "matmul_nbits", "attention_grad", "rms_norm_grad", "softmax_grad", "silu_grad", "rope_grad", "cross_entropy", "cross_entropy_grad", "adamw", "shard", "philox", "set_rows", "scan", "while_loop", "cond", "custom_vjp", "clamp", "callback",
-	"tensor", "topk",
+	"attention", "attention_kv", "gated_delta_rule", "causal_conv1d", "matmul_nbits", "attention_grad", "rms_norm_grad", "softmax_grad", "silu_grad", "rope_grad", "cross_entropy", "cross_entropy_grad", "adamw", "shard", "philox", "set_rows", "scan", "while_loop", "cond", "custom_vjp", "clamp", "callback", "topk",
+	"tensor",
 };
 
 bool int_fits(int dt, int64_t v)
@@ -248,9 +248,9 @@ static bool infer_binary(int op, const Type *in, Type *out, Err *e)
 	if (c >= 0) {
 		k = kind_of(c);
 		switch (op) {
-		case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_POW: case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER:
+		case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_POW: case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: case SKOP_FMOD:
 			if (k == K_BOOL) { ETYPE(e, "%s() is not defined for bool operands; use bitwise_and()/bitwise_or() for logic, or cast() them to a number first (cast($x, DType::Int64))", op_names[op]); return false; }
-			if (k == K_COMPLEX && (op == SKOP_FLOOR_DIVIDE || op == SKOP_REMAINDER)) { ETYPE(e, "%s() is not defined for complex operands; use div() and the real or imaginary parts instead", op_names[op]); return false; }
+			if (k == K_COMPLEX && (op == SKOP_FLOOR_DIVIDE || op == SKOP_REMAINDER || op == SKOP_FMOD)) { ETYPE(e, "%s() is not defined for complex operands; use div() and the real or imaginary parts instead", op_names[op]); return false; }
 			break;
 		case SKOP_MAXIMUM: case SKOP_LESS:
 			if (k == K_COMPLEX || (k == K_BOOL && op == SKOP_MAXIMUM)) { ETYPE(e, "%s() is not defined for %s operands: they have no order%s", op_names[op], dtname(c), k == K_BOOL ? "; cast() them to Int8 first" : ""); return false; }
@@ -347,12 +347,12 @@ bool infer(int op, const int64_t *iv, uint32_t niv, int adt, const Type *in, uin
 	case SKOP_PERMUTE_DIMS: {
 		bool seen[MAX_NDIM] = {0};
 
-		if (x->ndim < 0) { EVALUE(e, "permute_dims() needs a known rank"); return false; }
-		if ((int)niv != x->ndim) { EVALUE(e, "permute_dims(): %u axes given for %d dimensions", niv, x->ndim); return false; }
+		if (x->ndim < 0) { EVALUE(e, "permute() needs a known rank"); return false; }
+		if ((int)niv != x->ndim) { EVALUE(e, "permute(): %u axes given for %d dimensions", niv, x->ndim); return false; }
 		out->dtype = x->dtype;
 		out->ndim = x->ndim;
 		for (uint32_t k = 0; k < niv; k++) {
-			if (iv[k] < 0 || iv[k] >= x->ndim || seen[iv[k]]) { EVALUE(e, "permute_dims(): the axes are not a permutation"); return false; }
+			if (iv[k] < 0 || iv[k] >= x->ndim || seen[iv[k]]) { EVALUE(e, "permute(): the axes are not a permutation"); return false; }
 			seen[iv[k]] = true;
 			out->dims[k] = x->dims[iv[k]];
 		}
@@ -443,7 +443,7 @@ bool infer(int op, const int64_t *iv, uint32_t niv, int adt, const Type *in, uin
 		out->weak = 0;
 		return true;
 	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM:
-	case SKOP_LESS: case SKOP_EQUAL: case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER:
+	case SKOP_LESS: case SKOP_EQUAL: case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: case SKOP_FMOD:
 	case SKOP_BITWISE_AND: case SKOP_BITWISE_OR: case SKOP_BITWISE_XOR:
 	case SKOP_BITWISE_LEFT_SHIFT: case SKOP_BITWISE_RIGHT_SHIFT:
 		return infer_binary(op, in, out, e);

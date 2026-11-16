@@ -9,11 +9,10 @@
 
 ZEND_DECLARE_MODULE_GLOBALS(skein)
 
-const char *const ps_op_names[PS_OP_ALL] = {
+const char *const ps_op_names[PS_OP_COUNT] = {
 #define X(c, n) n,
 	PS_OPS(X)
 #undef X
-	"topk",
 };
 
 PHP_INI_BEGIN()
@@ -77,7 +76,7 @@ sk_context *ps_ctx(void)
 			zend_error_noreturn(E_CORE_ERROR, "skein: cannot create the libskein context: %s", sk_last_error()->message);
 		}
 		if (copy) efree(copy);
-		for (int i = 0; i < PS_OP_ALL; i++) {
+		for (int i = 0; i < PS_OP_COUNT; i++) {
 			if (sk_op_lookup(PSG(ctx), ps_op_names[i], &PSG(ops)[i]) != SK_OK) PSG(ops)[i] = -1;
 		}
 	}
@@ -112,7 +111,19 @@ void ps_throw_status(sk_status st, const char *msg)
 	case SK_E_BACKEND: case SK_E_DEVICE: case SK_E_IO: case SK_E_OUT_OF_MEMORY: ce = spl_ce_RuntimeException; break;
 	default: ce = zend_ce_error; break;
 	}
+	if (st == SK_E_VALUE && msg && !strcmp(msg, SK_MSG_MODULO_BY_ZERO)) ce = zend_ce_division_by_zero_error;   /* (PHP's classes for its own errors) */
+	if (st == SK_E_VALUE && msg && !strcmp(msg, SK_MSG_NEGATIVE_SHIFT)) ce = zend_ce_arithmetic_error;
 	zend_throw_exception(ce, msg && *msg ? msg : "libskein reported an error", 0);
+}
+
+/* foreach over an Expression, a Graph or a Project: not iterable, the right tool named */
+zend_object_iterator *ps_not_iterable(zend_class_entry *ce, zval *object, int by_ref)
+{
+	(void)object; (void)by_ref;
+	if (instanceof_function(ce, ps_ce_graph)) zend_throw_error(NULL, "A Graph is not iterable: its ->outputs are its results by name");
+	else if (instanceof_function(ce, ps_ce_project)) zend_throw_error(NULL, "A Project is not iterable: explain() describes it");
+	else zend_throw_error(NULL, "An Expression is not iterable: iterate $e->getTensor(), its numbers");
+	return NULL;
 }
 
 void ps_throw(void)
@@ -202,10 +213,6 @@ PHP_MINIT_FUNCTION(skein)
 	ps_project_minit();
 	ps_onnx_minit();
 	ps_ggml_minit();
-	if (buffers_set_operator_handler(ps_operator_handler) == FAILURE) {
-		zend_error(E_CORE_ERROR, "skein: another extension already registered the ext-buffers operator handler");
-		return FAILURE;
-	}
 	return SUCCESS;
 }
 
@@ -225,6 +232,8 @@ PHP_RINIT_FUNCTION(skein)
 	ZEND_TSRMLS_CACHE_UPDATE();
 #endif
 	ps_callbacks_rinit();
+	zend_hash_init(&PSG(snapshots), 8, NULL, NULL, 0);   /* (Tensor -> the DLPack tensor of its latest snapshot's leaf, not counted) */
+	PSG(snapshots_on) = true;
 	return SUCCESS;
 }
 
@@ -236,6 +245,7 @@ PHP_RSHUTDOWN_FUNCTION(skein)
 	ps_eager_rshutdown();
 	if (PSG(ctx)) sk_context_quiesce(PSG(ctx));   /* in-flight work is cancelled and waited for; cached plans (and the tensors they hold) go */
 	ps_callbacks_rshutdown();
+	ps_snapshots_rshutdown();
 	return SUCCESS;
 }
 

@@ -1,10 +1,13 @@
 /* Tensors at the boundary: ext-buffers Tensors as DLPack (captured, or borrowed for a call), DLPack results as Tensors, operands. */
 #include "php_skein.h"
 #include "zend_exceptions.h"
+#include "zend_interfaces.h"
 
 #define PKEY(p) ((zend_ulong)(uintptr_t)(p))
 
 /* ---- a Tensor as DLPack ---- */
+
+void ps_too_many_dims(int ndim) { zend_value_error("Skein supports up to %d dimensions; reshape first (this tensor has %d)", SK_MAX_NDIM, ndim); }
 
 static bool fill_dlpack(zend_object *tensor, DLManagedTensorVersioned *m, int64_t *shape, int64_t *strides, buffers_tensor_info *ti_out, buffers_buffer_info *bi_out)
 {
@@ -13,6 +16,7 @@ static bool fill_dlpack(zend_object *tensor, DLManagedTensorVersioned *m, int64_
 	const buffers_dtype_desc *d;
 
 	if (buffers_tensor_get_info(tensor, &ti) == FAILURE || buffers_buffer_get_info(ti.buffer, &bi) == FAILURE) return false;
+	if (ti.ndim > SK_MAX_NDIM) { ps_too_many_dims(ti.ndim); return false; }
 	if (bi.host_accessible && buffers_buffer_ensure_ready(ti.buffer) == FAILURE) return false;
 	d = buffers_dtype_describe(ti.dtype);
 	if (d->size > 1 && (uintptr_t)ti.data % d->size) {
@@ -56,22 +60,94 @@ bool ps_tensor_dlpack(zend_object *tensor, ps_dl *out)
 /* a captured Tensor: the DLPack tensor holds the object; its deleter (run on this thread when the expression goes) releases it */
 typedef struct {
 	DLManagedTensorVersioned m;
-	int64_t shape[BUFFERS_MAX_NDIM], strides[BUFFERS_MAX_NDIM];
+	int64_t shape[SK_MAX_NDIM], strides[SK_MAX_NDIM];
 	zend_object *tensor;
+	zend_object *origin;   /* a snapshot: the Tensor it was copied from (held: PSG(snapshots) finds the snapshot by it while it lives) */
+	sk_expr *leaf;         /* (not counted) */
 } ps_captured;
 
 static void captured_deleter(DLManagedTensorVersioned *m)
 {
 	ps_captured *c = (ps_captured *)m->manager_ctx;
 
-	zend_hash_index_del(&PSG(leaves), PKEY(c->tensor));
+	if (c->origin) {
+		zval *z = PSG(snapshots_on) ? zend_hash_index_find(&PSG(snapshots), PKEY(c->origin)) : NULL;
+		if (z && Z_PTR_P(z) == m) zend_hash_index_del(&PSG(snapshots), PKEY(c->origin));   /* (if it is still this one: the latest snapshot of the origin) */
+		OBJ_RELEASE(c->origin);
+	} else zend_hash_index_del(&PSG(leaves), PKEY(c->tensor));
 	OBJ_RELEASE(c->tensor);
 	free(c);
 }
 
+void ps_snapshots_rshutdown(void)
+{
+	PSG(snapshots_on) = false;
+	zend_hash_destroy(&PSG(snapshots));
+}
+
+/* whether the numbers of tensor t are those of the snapshot leaf (the same dtype, shape and bytes; t C-contiguous, a dtype of whole bytes) */
+static bool same_numbers(zend_object *t, sk_expr *leaf)
+{
+	sk_expr_info li;
+	buffers_tensor_info ti, si;
+	const buffers_dtype_desc *d;
+	int64_t n = 1, acc = 1;
+
+	sk_expr_get_info(leaf, &li);
+	if (!li.tensor || li.tensor->deleter != captured_deleter) return false;
+	if (buffers_tensor_get_info(t, &ti) == FAILURE) { zend_clear_exception(); return false; }
+	if (buffers_tensor_get_info(((ps_captured *)li.tensor->manager_ctx)->tensor, &si) == FAILURE) { zend_clear_exception(); return false; }
+	d = buffers_dtype_describe(ti.dtype);
+	if (!d->size || ti.dtype != si.dtype || ti.ndim != si.ndim) return false;
+	for (int i = ti.ndim - 1; i >= 0; i--) {
+		if (ti.shape[i] != si.shape[i] || (ti.shape[i] > 1 && ti.strides[i] != acc)) return false;
+		acc *= ti.shape[i];
+		n *= ti.shape[i];
+	}
+	if (buffers_buffer_ensure_ready(ti.buffer) == FAILURE) { zend_clear_exception(); return false; }
+	return !n || !memcmp(ti.data, si.data, (size_t)n * d->size);
+}
+
+static sk_expr *capture(zend_object *tensor, bool share);
+
+/* A Tensor as an operand, or held by a Skein\Tensor: a snapshot (docs/design/semantics.md). Writable host memory is copied now, so a later write to
+ * the Tensor does not change what is computed; read-only memory (ext-buffers' constants) and device memory are held as they are (one node for every
+ * use of the same Tensor object). */
 sk_expr *ps_tensor_leaf(zend_object *tensor)
 {
-	zval *hit = zend_hash_index_find(&PSG(leaves), PKEY(tensor));
+	buffers_tensor_info ti;
+	buffers_buffer_info bi;
+	zval copy;
+	sk_expr *e;
+
+	if (buffers_tensor_get_info(tensor, &ti) == FAILURE || buffers_buffer_get_info(ti.buffer, &bi) == FAILURE) return NULL;
+	/* held as it is: device memory, and read-only memory (ext-buffers' constants: a mapped file, fromString(..., false)); a copy: writable host memory */
+	if (!bi.host_accessible || !bi.writable) return capture(tensor, true);
+	if (PSG(snapshots_on)) {   /* its last snapshot, while the numbers have not changed: one leaf for $t * $t, and grad() with respect to $t finds it */
+		zval *z = zend_hash_index_find(&PSG(snapshots), PKEY(tensor));
+		sk_expr *hit = z ? ((ps_captured *)((DLManagedTensorVersioned *)Z_PTR_P(z))->manager_ctx)->leaf : NULL;
+		if (hit && same_numbers(tensor, hit)) { sk_expr_retain(hit); return hit; }
+	}
+	zend_call_method_with_0_params(tensor, tensor->ce, NULL, "copy", &copy);
+	if (EG(exception)) { zval_ptr_dtor(&copy); return NULL; }
+	e = capture(Z_OBJ(copy), false);
+	zval_ptr_dtor(&copy);
+	if (e && PSG(snapshots_on)) {
+		sk_expr_info li;
+		sk_expr_get_info(e, &li);
+		ps_captured *c = li.tensor->manager_ctx;
+		GC_ADDREF(tensor);
+		c->origin = tensor;
+		c->leaf = e;
+		zend_hash_index_update_ptr(&PSG(snapshots), PKEY(tensor), (void *)li.tensor);
+	}
+	return e;
+}
+
+/* the leaf of a Tensor, held by reference (share: one node per Tensor object) */
+static sk_expr *capture(zend_object *tensor, bool share)
+{
+	zval *hit = share ? zend_hash_index_find(&PSG(leaves), PKEY(tensor)) : NULL;
 	ps_captured *c;
 	buffers_tensor_info ti;
 	buffers_buffer_info bi;
@@ -98,7 +174,7 @@ sk_expr *ps_tensor_leaf(zend_object *tensor)
 	}
 	if (st != SK_OK) { free(c); ps_throw(); return NULL; }
 	GC_ADDREF(tensor);
-	zend_hash_index_add_ptr(&PSG(leaves), PKEY(tensor), e);
+	if (share) zend_hash_index_add_ptr(&PSG(leaves), PKEY(tensor), e);
 	return e;
 }
 
@@ -160,7 +236,7 @@ static void dlpack_buffer_deleter(void *ctx)
 	if (m->deleter) m->deleter(m);
 }
 
-typedef struct { DLManagedTensorVersioned m; int64_t shape[BUFFERS_MAX_NDIM], strides[BUFFERS_MAX_NDIM]; sk_expr *e; } leaf_view;
+typedef struct { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM], strides[SK_MAX_NDIM]; sk_expr *e; } leaf_view;
 
 static void leaf_view_deleter(DLManagedTensorVersioned *m)
 {
@@ -169,6 +245,26 @@ static void leaf_view_deleter(DLManagedTensorVersioned *m)
 	sk_expr_release(v->e);
 	free(v);
 }
+
+/* t itself if it is read-only, else a read-only view of it (new reference; NULL after throwing) */
+static zend_object *read_only(zend_object *t)
+{
+	buffers_tensor_info ti;
+	zval ro;
+	zend_object *v;
+
+	if (buffers_tensor_get_info(t, &ti) == FAILURE) { OBJ_RELEASE(t); return NULL; }
+	if (!ti.writable) return t;
+	zend_call_method_with_0_params(ti.buffer, ti.buffer->ce, NULL, "readonly", &ro);
+	if (EG(exception)) { zval_ptr_dtor(&ro); OBJ_RELEASE(t); return NULL; }
+	v = buffers_tensor_create(Z_OBJ(ro), ti.dtype, ti.ndim, ti.shape, ti.ndim ? ti.strides : NULL, ti.byte_offset);
+	zval_ptr_dtor(&ro);
+	OBJ_RELEASE(t);
+	return v;
+}
+
+/* the numbers of a Skein\Tensor: a read-only Tensor (new reference; NULL after throwing) */
+zend_object *ps_leaf_tensor_read_only(sk_expr *leaf) { return read_only(ps_leaf_tensor(leaf)); }
 
 zend_object *ps_leaf_tensor(sk_expr *leaf)
 {
@@ -211,14 +307,14 @@ zend_object *ps_tensor_from_dlpack(DLManagedTensorVersioned *m, const char *back
 	const DLTensor *t = &m->dl_tensor;
 	int dt = buffers_dtype_from_dlpack(t->dtype.code, t->dtype.bits);
 	const buffers_dtype_desc *d;
-	int64_t lo = 0, hi = 0, shape[BUFFERS_MAX_NDIM], strides[BUFFERS_MAX_NDIM], acc = 1;
+	int64_t lo = 0, hi = 0, shape[SK_MAX_NDIM], strides[SK_MAX_NDIM], acc = 1;
 	size_t length;
 	uint8_t *base;
 	zend_object *buf, *view, *dev = NULL;
 	bool empty = false;
 
 	(void)backend;
-	if (dt < 0 || t->dtype.lanes != 1 || t->ndim > BUFFERS_MAX_NDIM) {
+	if (dt < 0 || t->dtype.lanes != 1 || t->ndim > SK_MAX_NDIM) {
 		if (m->deleter) m->deleter(m);
 		zend_throw_error(NULL, "A result has a dtype or rank that ext-buffers does not support");
 		return NULL;
@@ -279,10 +375,17 @@ bool ps_operand_from_zval(zval *arg, int argno, ps_operand *out)
 			out->e = ps_tensor_leaf(Z_OBJ_P(arg));
 			return out->e != NULL;
 		}
+		if (instanceof_function(Z_OBJCE_P(arg), buffers_get_class(BUFFERS_CE_TENSOR_AGGREGATE))) {
+			out->e = ps_aggregate_leaf(Z_OBJ_P(arg));
+			return out->e != NULL;
+		}
+		break;
+	case IS_ARRAY:
+		if (argno >= 0) { zend_type_error("a PHP array is not a tensor; use Tensor::fromArray()"); return false; }
 		break;
 	default: break;
 	}
-	if (argno > 0) zend_argument_type_error(argno, "must be of type Buffers\\Tensor|Skein\\Expression|int|float|bool, %s given", zend_zval_type_name(arg));
+	if (argno > 0) zend_argument_type_error(argno, "must be of type Buffers\\TensorAggregate|int|float|bool, %s given", zend_zval_type_name(arg));
 	return false;
 }
 
@@ -323,6 +426,7 @@ bool ps_type_of(zval *operand, int *dtype, int *ndim, int64_t *dims)
 		buffers_tensor_info ti;
 
 		if (buffers_tensor_get_info(Z_OBJ_P(operand), &ti) == FAILURE) { zend_clear_exception(); return false; }
+		if (ti.ndim > SK_MAX_NDIM) return false;
 		*dtype = ti.dtype;
 		*ndim = ti.ndim;
 		for (int i = 0; i < ti.ndim && dims; i++) dims[i] = ti.shape[i];

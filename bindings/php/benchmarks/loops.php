@@ -2,7 +2,7 @@
 /* The hot loops of bench.php. They live in a required file because opcache (and so the JIT) never caches the script named on the command line. */
 use Buffers\{DType, Buffer};
 use Skein\{Input, Graph};
-use function Skein\{add, mul, sum, reshape, matmul, where, cast, slice, permute_dims};
+use function Skein\{add, mul, sum, reshape, matmul, where, cast, slice, permute};
 
 function bench_call_add_inputs(int $n, $x, $y): int { $t = hrtime(true); for ($i = 0; $i < $n; $i++) { $e = add($x, $y); } return hrtime(true) - $t; }
 function bench_call_add_scalar(int $n, $x): int { $t = hrtime(true); for ($i = 0; $i < $n; $i++) { $e = add($x, 1); } return hrtime(true) - $t; }

@@ -27,7 +27,7 @@ $X = new Input('x', DType::Float32, [2, 3, 4]);
 foreach ([[0, true], [1, false], [2, true], [-2, true]] as [$ax, $largest]) {
     $axn = $ax < 0 ? $ax + 3 : $ax;
     $kd = [2, 3, 4]; $kd[$axn] = 2;
-    [$vals, $idx] = [new Skein\TopkValues($X, 2, $ax, $largest), new Skein\TopkIndices($X, 2, $ax, $largest)];
+    [$vals, $idx] = (fn($t) => [$t, $t->indices])(new Skein\Topk($X, 2, $ax, $largest));
     [$g] = Skein\grad(new Sum(new Mul($vals, new Reshape(new Arange(1.0, 1.0 + array_product($kd), 1.0, DType::Float32), $kd))), [$X]);
     [$gv, $iv] = [$g->compute(['x' => $x]), $idx->compute(['x' => $x])];
     $want = array_fill(0, 24, 0.0);

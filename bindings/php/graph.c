@@ -292,7 +292,7 @@ const DLManagedTensorVersioned *ps_eager_value(sk_expr *e, bool quiet)
 	return NULL;
 }
 
-typedef struct { DLManagedTensorVersioned m; int64_t shape[BUFFERS_MAX_NDIM]; } host_copy_t;
+typedef struct { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM]; } host_copy_t;
 static void host_copy_free(DLManagedTensorVersioned *m) { efree(m->dl_tensor.data); efree(m->manager_ctx); }
 
 DLManagedTensorVersioned *ps_host_copy(const DLManagedTensorVersioned *v)
@@ -587,6 +587,54 @@ static sk_expr *value_expr(zval *v)
 	return o.e;
 }
 
+PHP_METHOD(Skein_Graph, jsonSerialize)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	zend_throw_error(NULL, "a Graph is a recipe; use $graph->compute() for its numbers, or Skein\\save() for the recipe");
+}
+
+/* "Skein\Graph(x: Float32 [?, 3] -> y: Float32 [?, 3], z: Int64 [])": names, dtypes and shapes; never computes */
+static void describe(smart_str *s, const sk_named_expr *v, size_t n, bool holes)
+{
+	bool first = true;
+
+	for (size_t i = 0; i < n; i++) {
+		sk_expr_info info;
+
+		if (holes && (ps_is_parameter(sk_expr_binding_data(v[i].expr)) || ps_source_input(v[i].name))) continue;
+		sk_expr_get_info(v[i].expr, &info);
+		smart_str_append_printf(s, "%s%s: %s ", first ? "" : ", ", ps_unnamed_input(v[i].name) ? "(unnamed)" : v[i].name,
+			info.dtype < 0 ? "?" : SK_DTYPE_IS_QUANT(info.dtype) ? sk_dtype_name(info.dtype) : buffers_dtype_describe(info.dtype)->name);
+		first = false;
+		if (info.ndim < 0) { smart_str_appends(s, "[unknown rank]"); continue; }
+		smart_str_appendc(s, '[');
+		for (int a = 0; a < info.ndim; a++) {
+			if (a) smart_str_appends(s, ", ");
+			if (info.dims[a].value >= 0) smart_str_append_long(s, info.dims[a].value); else smart_str_appendc(s, '?');
+		}
+		smart_str_appendc(s, ']');
+	}
+}
+
+PHP_METHOD(Skein_Graph, __toString)
+{
+	ps_graph *g = graph_from(Z_OBJ_P(ZEND_THIS));
+	const sk_named_expr *v;
+	size_t n;
+	smart_str s = {0};
+
+	ZEND_PARSE_PARAMETERS_NONE();
+	if (!g->g) { zend_throw_error(NULL, "This Graph was not constructed"); RETURN_THROWS(); }
+	smart_str_appends(&s, "Skein\\Graph(");
+	sk_graph_inputs(g->g, &v, &n);
+	describe(&s, v, n, true);
+	smart_str_appends(&s, " -> ");
+	sk_graph_outputs(g->g, &v, &n);
+	describe(&s, v, n, false);
+	smart_str_appendc(&s, ')');
+	RETURN_STR(smart_str_extract(&s));
+}
+
 PHP_METHOD(Skein_Graph, __construct)
 {
 	ps_graph *g = graph_from(Z_OBJ_P(ZEND_THIS));
@@ -613,8 +661,9 @@ PHP_METHOD(Skein_Graph, __construct)
 		zval z;
 
 		ZVAL_DEREF(v);
-		if (Z_TYPE_P(v) != IS_OBJECT || !(ps_is_expr(Z_OBJ_P(v)) || buffers_is_tensor(Z_OBJ_P(v)))) {
-			zend_type_error("Output '%s' must be a Skein\\Expression or a Buffers\\Tensor, %s given", ZSTR_VAL(name), zend_zval_type_name(v));
+		if (Z_TYPE_P(v) != IS_OBJECT || !instanceof_function(Z_OBJCE_P(v), buffers_get_class(BUFFERS_CE_TENSOR_AGGREGATE))) {
+			if (Z_TYPE_P(v) == IS_ARRAY) zend_type_error("Output '%s': a PHP array is not a tensor; use Tensor::fromArray()", ZSTR_VAL(name));
+			else zend_type_error("Output '%s' must be a Buffers\\TensorAggregate (an Expression, a Tensor), %s given", ZSTR_VAL(name), zend_zval_type_name(v));
 			zend_string_release(name);
 			RETURN_THROWS();
 		}
@@ -1068,8 +1117,11 @@ void ps_graph_minit(void)
 	graph_handlers.offset = XtOffsetOf(ps_graph, std);
 	graph_handlers.free_obj = graph_free;
 	graph_handlers.clone_obj = NULL;
+	graph_handlers.compare = zend_objects_not_comparable;   /* (identity, like an enum case: docs/design/semantics.md) */
 	INIT_CLASS_ENTRY(ce, "Skein\\Graph", class_Skein_Graph_methods);
 	ps_ce_graph = zend_register_internal_class_ex(&ce, NULL);
+	ps_ce_graph->get_iterator = ps_not_iterable;
+	zend_class_implements(ps_ce_graph, 1, php_json_serializable_ce);
 	ps_ce_graph->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
 	ps_ce_graph->create_object = graph_create;
 	buffers_declare_virtual_props(ps_ce_graph, props, 4);

@@ -23,7 +23,7 @@
  * indices compared as the values they pick); inputs on another device are computed by the reference from host copies. */
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Graph, Input};
-use Skein\{Add, Arange, BroadcastTo, Cast, Concat, Cond, CrossEntropy, CustomVjp, Exp, Full, Less, MatMul, MatMulNbits, Maximum, Neg, OneHot, Pad, PermuteDims, Philox, Quantized, RepeatInterleave, Reshape, Rope, Scan, Shard, Slice, Sub, Sum, Take, TakeAlongAxis, UpdateSlice, WhileLoop};
+use Skein\{Add, Arange, BroadcastTo, Cast, Concat, Cond, CrossEntropy, CustomVjp, Exp, Full, Less, MatMul, MatMulNbits, Maximum, Neg, OneHot, Pad, Permute, Philox, Quantized, RepeatInterleave, Reshape, Rope, Scan, Shard, Slice, Sub, Sum, Take, TakeAlongAxis, UpdateSlice, WhileLoop};
 
 require (getenv('SKEIN_STD') ?: __DIR__ . '/../../bindings/php/skein-std') . '/vendor/autoload.php';
 require __DIR__ . '/../diffops/cases.php';
@@ -380,9 +380,9 @@ function misuse_cases(string $set): array
         ['huge', 'pad(x, [[0, 2^40], [0, 0]])', 'throw', fn($t) => $G([new Pad($X(), [[0, 1 << 40], [0, 0]])], $t)->compute(['x' => $x23()])],
         ['huge', 'repeat_interleave(x, 2^40)', 'throw', fn($t) => $G([new RepeatInterleave($X(), 1 << 40, 0)], $t)->compute(['x' => $x23()])],
         ['huge', 'one_hot(i, 2^40)', 'throw', fn($t) => $G([new OneHot(new Input('i', DType::Int64, [2]), 1 << 40, DType::Float32)], $t)->compute(['i' => Buffer::fromString(pack('q*', 0, 1))->view(DType::Int64, [2])])],
-        ['huge', 'topk(x, 2^40)', 'throw', fn($t) => $G((fn($t) => [new Skein\TopkValues($t, 1 << 40), new Skein\TopkIndices($t, 1 << 40)])($X()), $t)->compute(['x' => $x23()])],
-        ['huge', 'topk(x, -1)', 'throw', fn($t) => $G((fn($t) => [new Skein\TopkValues($t, -1), new Skein\TopkIndices($t, -1)])($X()), $t)->compute(['x' => $x23()])],
-        ['huge', 'topk(x, 4) of an axis of 3', 'throw', fn($t) => $G((fn($t) => [new Skein\TopkValues($t, 4), new Skein\TopkIndices($t, 4)])($X()), $t)->compute(['x' => $x23()])],
+        ['huge', 'topk(x, 2^40)', 'throw', fn($t) => $G((fn($t) => (fn($t) => [$t, $t->indices])(new Skein\Topk($t, 1 << 40)))($X()), $t)->compute(['x' => $x23()])],
+        ['huge', 'topk(x, -1)', 'throw', fn($t) => $G((fn($t) => (fn($t) => [$t, $t->indices])(new Skein\Topk($t, -1)))($X()), $t)->compute(['x' => $x23()])],
+        ['huge', 'topk(x, 4) of an axis of 3', 'throw', fn($t) => $G((fn($t) => (fn($t) => [$t, $t->indices])(new Skein\Topk($t, 4)))($X()), $t)->compute(['x' => $x23()])],
         ['huge', 'philox(1, 0, [2^40, 2^10])', 'throw', fn($t) => $G([new Philox(1, 0, [1 << 40, 1 << 10])], $t)->compute([])],
         ['huge', 'philox(1, 0, [-1])', 'throw', fn($t) => $G([new Philox(1, 0, [-1])], $t)->compute([])],
         ['huge', 'matmul [1, 2^20] x [2^20, 2^21] of broadcast values', 'throw', fn($t) => $G([new MatMul(new Full([1, 1 << 20], 1.0, DType::Float32), new Full([1 << 20, 1 << 21], 1.0, DType::Float32))], $t)->compute([])],
@@ -393,8 +393,8 @@ function misuse_cases(string $set): array
         ['shape', 'concat along axis 5 of rank 2', 'throw', fn($t) => $G([new Concat([$X(), $X()], 5)], $t)->compute(['x' => $x23()])],
         ['shape', 'take along axis 9', 'throw', fn($t) => $G([new Take($X(), 0, 9)], $t)->compute(['x' => $x23()])],
         ['shape', 'take with Float32 indices', 'throw', fn($t) => $G([new Take($X(), new Input('i', DType::Float32, [1]), 0)], $t)->compute(['x' => $x23(), 'i' => Buffer::fromString(pack('g', 1))->view(DType::Float32, [1])])],
-        ['shape', 'permute_dims(x, [0, 0])', 'throw', fn($t) => $G([new PermuteDims($X(), [0, 0])], $t)->compute(['x' => $x23()])],
-        ['shape', 'permute_dims(x, [0, 5])', 'throw', fn($t) => $G([new PermuteDims($X(), [0, 5])], $t)->compute(['x' => $x23()])],
+        ['shape', 'permute(x, [0, 0])', 'throw', fn($t) => $G([new Permute($X(), [0, 0])], $t)->compute(['x' => $x23()])],
+        ['shape', 'permute(x, [0, 5])', 'throw', fn($t) => $G([new Permute($X(), [0, 5])], $t)->compute(['x' => $x23()])],
         ['shape', 'slice(x, [[0, 1, 0]]) (a step of 0)', 'throw', fn($t) => $G([new Slice($X(), [[0, 1, 0]])], $t)->compute(['x' => $x23()])],
         ['shape', 'slice(x, [[PHP_INT_MIN, PHP_INT_MAX, PHP_INT_MIN]])', 'value', fn($t) => $G([new Slice($X(), [[PHP_INT_MIN, PHP_INT_MAX, PHP_INT_MIN]])], $t)->compute(['x' => $x23()])],
         ['shape', 'slice(x, three ranges of rank 2)', 'throw', fn($t) => $G([new Slice($X(), [[0, 1], [0, 1], [0, 1]])], $t)->compute(['x' => $x23()])],
@@ -523,8 +523,8 @@ function base_files(): array
     @mkdir("$d/sharded");
     Skein\save(['a' => $a, 'b' => $b, 'c' => $c], "$d/sharded/model.safetensors", ['max_shard_size' => '100']);
     $X = new Input('x', DType::Float32, [2, 6]);
-    Skein\save(new Graph(['y' => new MatMul($X, new PermuteDims($a, [1, 0]))]), "$d/model", ['config' => ['model_type' => 'misuse']]);
-    Skein\onnx\save(new Graph(['y' => new Add(new MatMul($X, new PermuteDims($a, [1, 0])), 1.5)]), "$d/m.onnx");
+    Skein\save(new Graph(['y' => new MatMul($X, new Permute($a, [1, 0]))]), "$d/model", ['config' => ['model_type' => 'misuse']]);
+    Skein\onnx\save(new Graph(['y' => new Add(new MatMul($X, new Permute($a, [1, 0])), 1.5)]), "$d/m.onnx");
     file_put_contents("$d/t.gguf", gguf_bytes());
     $hf = (getenv('SKEIN_STD') ?: __DIR__ . '/../../bindings/php/skein-std') . '/tests/data/llama-tiny';
     @mkdir("$d/hf");

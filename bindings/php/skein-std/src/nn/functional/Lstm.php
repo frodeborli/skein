@@ -1,34 +1,34 @@
 <?php
 namespace Skein\nn\functional;
 
-use Buffers\Tensor;
+use Buffers\TensorAggregate;
 use Skein\{BroadcastTo, Cast, Expression, Scan};
 
 /**
  * An LSTM over a sequence x [T, B, I] (torch.nn.LSTM, one layer, sequence first), from the state h0, c0 ([B, H] each; zeros when null): a Scan
- * of LstmCell over T, so the step is compiled once. The object is the outputs [T, B, H]; ->h and ->c the last state.
+ * of LstmCell over T, so the step is compiled once. The object is the outputs [T, B, H] (->output); ->hidden and ->cell the last state.
  */
 final class Lstm extends Expression
 {
     /** the outputs, h of every step [T, B, H] (this object) */
-    public readonly Expression $y;
+    public readonly Expression $output;
     /** the last hidden state */
-    public readonly Expression $h;
+    public readonly Expression $hidden;
     /** the last cell state */
-    public readonly Expression $c;
+    public readonly Expression $cell;
 
-    public function __construct(Tensor|Expression $x, array $p, Tensor|Expression|null $h0 = null, Tensor|Expression|null $c0 = null)
+    public function __construct(TensorAggregate $x, array $p, ?TensorAggregate $h0 = null, ?TensorAggregate $c0 = null)
     {
-        [$t, $b] = $x->shape->toArray();
+        [$t, $b] = $x->getShape()->toArray();
         $hs = $p['weight_hh']->shape->toArray()[1];
-        $zero = fn() => new BroadcastTo(new Cast(0.0, $x->dtype), [$b, $hs]);
+        $zero = fn() => new BroadcastTo(new Cast(0.0, $x->getDType()), [$b, $hs]);
         $scan = new Scan(function (array $s, callable $row) use ($x, $p) {
             $cell = new LstmCell($row($x), $s['h'], $s['c'], $p);
-            return [['h' => $cell->h, 'c' => $cell->c], ['y' => $cell->h]];
+            return [['h' => $cell->hidden, 'c' => $cell->cell], ['y' => $cell]];
         }, ['h' => $h0 ?? $zero(), 'c' => $c0 ?? $zero()], $t);
         parent::__construct($scan->values['y']);
-        $this->y = $this;
-        $this->h = $scan->carries['h'];
-        $this->c = $scan->carries['c'];
+        $this->output = $this;
+        $this->hidden = $scan->carries['h'];
+        $this->cell = $scan->carries['c'];
     }
 }

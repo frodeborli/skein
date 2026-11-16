@@ -309,6 +309,15 @@ static V tr_arith(T *c, const char *op, V a, V b, int out)
 	return cv(c, mk(n2(c, op, x.name, y.name), w), out);
 }
 
+/* fmod of floats: ONNX's Mod with fmod = 1 (C's fmod, the sign of the dividend); integers are refused (a divisor of 0 must be an error) */
+static V tr_fmod(T *c, V a, V b, int out)
+{
+	int w = wk(out);
+	V x = to_work(c, a, out), y = to_work(c, b, out);
+
+	return cv(c, mk(node(c, "Mod", 2, (const char *[]){ x.name, y.name }, &AI("fmod", 1), 1), w), out);
+}
+
 static V tr_fdr(T *c, int op, V a, V b, int out)
 {
 	int w = wk(out);
@@ -1089,6 +1098,7 @@ static bool tr_step_inner(T *c, int slot, const sk_step *s)
 		break;
 	}
 	case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: r = tr_fdr(c, s->op, OPV(0), OPV(1), out); break;
+	case SKOP_FMOD: r = tr_fmod(c, OPV(0), OPV(1), out); break;
 	case SKOP_BITWISE_AND: case SKOP_BITWISE_OR: case SKOP_BITWISE_XOR: {
 		const char *lo = s->op == SKOP_BITWISE_AND ? "And" : s->op == SKOP_BITWISE_OR ? "Or" : "Xor";
 		const char *bw = s->op == SKOP_BITWISE_AND ? "BitwiseAnd" : s->op == SKOP_BITWISE_OR ? "BitwiseOr" : "BitwiseXor";
@@ -1301,6 +1311,7 @@ bool ow_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen
 	if (s->op == SKOP_BITWISE_LEFT_SHIFT || s->op == SKOP_BITWISE_RIGHT_SHIFT) NO("shifts (ONNX leaves the result for shifts of at least the bit width undefined)");
 	if (s->op == SKOP_ERF && s->dtype == SK_FLOAT64) NO("Erf of Float64 (ONNX Runtime, the common reader, has no double kernel)");
 	if (s->op == SKOP_POW && is_int(s->dtype)) NO("integer pow (a negative exponent must be an error)");
+	if (s->op == SKOP_FMOD && is_int(s->dtype)) NO("integer fmod (a divisor of 0 must be an error)");
 	if (s->op == SKOP_ARANGE && !ow_onnx_type(s->dtype)) NO("arange of this dtype");
 	if (arith) {
 		for (uint32_t j = 0; j < s->noperands; j++) if (p->steps[s->operands[j]].dtype == SK_UINT64) NO("UInt64 arithmetic");

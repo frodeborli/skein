@@ -218,11 +218,11 @@ struct Builder {
 	Ref reshape(const Opd &x, const Items &shape) { std::vector<sk_dim> d = dims_of(shape); return apply("reshape", { x }, { a_dims("shape", d) }); }
 	Ref broadcast_to(const Opd &x, const Items &shape) { std::vector<sk_dim> d = dims_of(shape); return apply("broadcast_to", { x }, { a_dims("shape", d) }); }
 
-	Ref permute_dims(const Ref &x, std::vector<int64_t> axes)
+	Ref permute(const Ref &x, std::vector<int64_t> axes)
 	{
 		int nd = ndim(x);
 		for (int64_t &a : axes) if (nd >= 0 && a < 0 && a >= -nd) a += nd;
-		return apply("permute_dims", { x }, { a_ints("axes", axes) });
+		return apply("permute", { x }, { a_ints("axes", axes) });
 	}
 
 	/* axes: normalised and sorted against the rank, as php-skein does */

@@ -19,7 +19,7 @@ echo "-- no operation functions; the functions that build no recipe stay\n";
 foreach (['matmul', 'add', 'sum', 'cast', 'topk', 'quantize', 'quantized', 'attention_kv', 'adamw', 'scan_loop', 'while_loop_op', 'cond_op', 'custom_vjp_op', 'philox', 'clamp', 'shard'] as $f) if (function_exists("Skein\\$f")) echo "still a function: $f\n";
 foreach (['grad', 'tap', 'op_schema', 'eager', 'load', 'save', 'tensors_info', 'copy_into', 'quantize_blocks', 'dequantize_blocks', 'backends', 'devices', 'devices_fingerprint', 'set_waiter', 'waiter', 'onnx\load', 'onnx\save'] as $f) if (!function_exists("Skein\\$f")) echo "missing: $f\n";
 $ops = array_filter(get_declared_classes(), fn($c) => is_subclass_of($c, Operation::class));
-foreach (Op::cases() as $c) if (!in_array($c, [Op::External, Op::Result, Op::Input, Op::Callback, Op::Tensor], true) && !class_exists('Skein\\' . ($c === Op::Matmul ? 'MatMul' : ($c === Op::MatmulNbits ? 'MatMulNbits' : $c->name)))) echo "no class: {$c->name}\n";
+foreach (Op::cases() as $c) if (!in_array($c, [Op::External, Op::Result, Op::Input, Op::Callback, Op::Tensor, Op::TopkValues, Op::TopkIndices], true) && !class_exists('Skein\\' . ($c === Op::Matmul ? 'MatMul' : ($c === Op::MatmulNbits ? 'MatMulNbits' : $c->name)))) echo "no class: {$c->name}\n";
 echo count($ops), " operation classes\n";
 
 echo "-- Operation has no public constructor and stays sealed\n";
@@ -36,9 +36,9 @@ echo E(fn() => new Scan('nope', [], 1)), "\n";
 echo E(fn() => new Cast(F([2]), 'q4_0')), "\n";
 echo E(fn() => new Quantized(F([2]), 'q9', [32])), "\n";
 
-echo "-- new classes: TopkValues, TopkIndices, Dim, Constant\n";
+echo "-- new classes: Topk, Dim, Constant\n";
 $x = F([2, 3]);
-echo J(new Skein\TopkValues($x, 2)), ' ', J(new Skein\TopkIndices($x, 2, largest: false)), "\n";
+echo J(new Skein\Topk($x, 2)), ' ', J((new Skein\Topk($x, 2, largest: false))->indices), "\n";
 $s = new Input('s', DType::Float32, [null, 3]);
 $d = $s->shape[0];
 echo get_class($d), ' ', $d->op->name, ' ', J((new Skein\Dim($s, 0))->withInputs(['s' => $x])), ' ', get_class((new Skein\Dim($x, -1))), ' ', J(new Skein\Dim($x, -1)), "\n";
@@ -73,7 +73,7 @@ echo get_class($gw['w']), ' ', in_array('RmsNormGrad', classes($gw['w']), true) 
 
 echo "-- every node an ONNX import makes is its operation's class\n";
 $M = __DIR__ . '/onnx/models/ops/';
-foreach (['topk' => ['TopkValues', 'TopkIndices'], 'if_else' => ['Cond'], 'loop_scan_outputs' => ['Scan'], 'matmul_nbits_4' => ['MatMulNbits']] as $f => $want) {
+foreach (['topk' => ['Topk'], 'if_else' => ['Cond'], 'loop_scan_outputs' => ['Scan'], 'matmul_nbits_4' => ['MatMulNbits']] as $f => $want) {
     $cls = [];
     foreach (Skein\onnx\load("$M$f.onnx")->outputs as $o) if ($o instanceof Expression) $cls = array_merge($cls, classes($o));
     echo $f, ': ', implode(' ', array_intersect($want, $cls)), "\n";
@@ -146,14 +146,14 @@ Error: Call to private Skein\Operation::__construct() from global scope
 Error: Skein\Operation is sealed: Skein\Operation@anonymous cannot extend it (an operation is one node of Skein's; extend Skein\Expression to build your own)
 true
 -- argument errors name the class
-TypeError: Skein\MatMul::__construct(): Argument #2 ($b) must be of type Buffers\Tensor|Skein\Expression|string|null, array given
+TypeError: Skein\MatMul::__construct(): Argument #2 ($b) must be of type Buffers\TensorAggregate|string|null, array given
 TypeError: Skein\Sum::__construct(): Argument #2 ($axis) must be of type array|int|null, string given
 ArgumentCountError: Skein\Reshape::__construct() expects exactly 2 arguments, 1 given
 TypeError: Skein\Softmax::__construct(): Argument #2 ($axis) must be of type int, string given
 TypeError: Skein\Scan::__construct(): Argument #1 ($body) must be of type callable, string given
 ValueError: Skein\Cast::__construct(): Argument #2 ($dtype) must be a Buffers\DType or 'q8_1' (the one block format Skein quantises into)
 ValueError: Skein\Quantized::__construct(): Argument #2 ($format) must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k, mxfp4, nvfp4
--- new classes: TopkValues, TopkIndices, Dim, Constant
+-- new classes: Topk, Dim, Constant
 [[0.11999999731779099,0.10999999940395355],[0.15000000596046448,0.14000000059604645]] [[0,1],[0,1]]
 Skein\Dim Dim 2 Skein\Dim 3
 Skein\Constant {"value":1} Skein\Constant [0.25,0.2750000059604645]
@@ -179,7 +179,7 @@ CrossEntropy: CrossEntropyGrad
 Rope: RopeGrad
 Skein\RmsNormGrad dw from RmsNormGrad
 -- every node an ONNX import makes is its operation's class
-topk: TopkValues TopkIndices
+topk: Topk
 if_else: Cond
 loop_scan_outputs: Scan
 matmul_nbits_4: MatMulNbits

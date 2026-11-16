@@ -21,7 +21,7 @@
 namespace Skein\linalg;
 
 use Buffers\Tensor;
-use Skein\{Expression, PermuteDims};
+use Skein\{Expression, Permute};
 
 /** the transpose of the last two axes (torch's x.mT) */
 final class MatrixTranspose extends Expression
@@ -30,6 +30,6 @@ final class MatrixTranspose extends Expression
     {
         $p = range(0, $x->ndim - 1);
         [$p[$x->ndim - 2], $p[$x->ndim - 1]] = [$p[$x->ndim - 1], $p[$x->ndim - 2]];
-        parent::__construct(new PermuteDims($x, $p));
+        parent::__construct(new Permute($x, $p));
     }
 }

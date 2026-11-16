@@ -371,7 +371,7 @@ sk_status apply(Args &A, int op, sk_expr **out, size_t nout)
 		r = build(A.ctx, op, ops.data(), 1, nullptr, 0, 0, -1);
 		break;
 	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_LESS: case SKOP_EQUAL:
-	case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: case SKOP_BITWISE_AND: case SKOP_BITWISE_OR: case SKOP_BITWISE_XOR:
+	case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: case SKOP_FMOD: case SKOP_BITWISE_AND: case SKOP_BITWISE_OR: case SKOP_BITWISE_XOR:
 	case SKOP_BITWISE_LEFT_SHIFT: case SKOP_BITWISE_RIGHT_SHIFT:
 		if (!need(2, 2)) return last_status();
 		r = build(A.ctx, op, ops.data(), 2, nullptr, 0, 0, -1);
@@ -422,7 +422,7 @@ sk_status apply(Args &A, int op, sk_expr **out, size_t nout)
 		int nd;
 
 		if (!need(1, 1) || !A.get_ints("axes", iv, &present, fn)) return last_status();
-		if (!present) return fail(SK_E_INVALID_ARGUMENT, "permute_dims(): attribute 'axes' is required");
+		if (!present) return fail(SK_E_INVALID_ARGUMENT, "permute(): attribute 'axes' is required");
 		nd = ndim_of(ops[0]);
 		for (int64_t &v : iv) if (nd >= 0 && v < 0 && v >= -nd) v += nd;
 		r = build(A.ctx, op, ops.data(), 1, iv.data(), (uint32_t)iv.size(), 0, -1);
@@ -561,29 +561,6 @@ sk_status apply(Args &A, int op, sk_expr **out, size_t nout)
 		iv.push_back(axis);
 		r = build(A.ctx, op, ops.data(), n, iv.data(), 1, 0, -1);
 		break;
-	}
-	case OP_TOPK: {
-		int64_t k, axis;
-		bool largest;
-		int nd;
-		sk_expr *vals, *idx;
-
-		if (!need(1, 1) || !A.get_int("k", -1, &k, fn) || !A.get_int("axis", -1, &axis, fn) || !A.get_bool("largest", true, &largest, fn)) return last_status();
-		if (!A.get("k")) return fail(SK_E_INVALID_ARGUMENT, "topk(): attribute 'k' is required");
-		if (nout < 2) return fail(SK_E_INVALID_ARGUMENT, "topk() has two results");
-		nd = ndim_of(ops[0]);
-		if (nd > 0) {
-			if (axis < -nd || axis >= nd) return fail(SK_E_VALUE, "topk(): axis %" PRId64 " is out of bounds for a tensor of %d dimensions", axis, nd);
-			if (axis < 0) axis += nd;
-		}
-		iv = { k, axis, largest ? 1 : 0 };
-		vals = build(A.ctx, SKOP_TOPK_VALUES, ops.data(), 1, iv.data(), 3, 0, -1);
-		if (!vals) return last_status();
-		idx = build(A.ctx, SKOP_TOPK_INDICES, ops.data(), 1, iv.data(), 3, 0, -1);
-		if (!idx) { release(vals); return last_status(); }
-		out[0] = vals;
-		out[1] = idx;
-		return SK_OK;
 	}
 	case SKOP_FULL: {
 		const sk_attr *dta = A.get("dtype");

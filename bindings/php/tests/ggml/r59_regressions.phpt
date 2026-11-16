@@ -6,7 +6,7 @@ ggml: round 59's defects on every ggml device: (1) a Float32 product of a convol
 <?php
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Graph, Input, Project};
-use Skein\{Add, MatMul, Mul, PermuteDims};
+use Skein\{Add, MatMul, Mul, Permute};
 
 function host(Tensor $t): array { return unpack('g*', ($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get()))->buffer->toString()); }
 mt_srand(59);
@@ -22,7 +22,7 @@ for ($m = 0; $m < $M; $m += 7) for ($n = 0; $n < $N; $n += 11) {   /* (a sample 
     for ($k = 0; $k < $K; $k++) { $p = $af[1 + $m * $K + $k] * $wf[1 + $n * $K + $k]; $s += $p; $sa += abs($p); }
     $want[$m * $N + $n] = $s; $abs[$m * $N + $n] = $sa;
 }
-$e = new MatMul(new Input('a', DType::Float32, [$M, $K]), new PermuteDims($w, [1, 0]));
+$e = new MatMul(new Input('a', DType::Float32, [$M, $K]), new Permute($w, [1, 0]));
 $bad = '';
 foreach (Skein\backends()['ggml'] as $d) {
     if (str_starts_with($d, 'ggml-rpc')) continue;
@@ -34,9 +34,9 @@ foreach (Skein\backends()['ggml'] as $d) {
 }
 echo $bad === '' ? "every ggml device: Float32 at 'highest'\n" : $bad;
 
-// (2) a strided view of a result of one device (a permute_dims of ggml-cpu's) used as a constant on each device
+// (2) a strided view of a result of one device (a permute of ggml-cpu's) used as a constant on each device
 $x = Buffer::fromString(pack('g*', 1, 2, 3, 4, 5, 6))->view(DType::Float32, [2, 3]);
-[$t] = (new Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']))->compute((new Graph(['t' => new PermuteDims(new Add(new Input('x', DType::Float32, [2, 3]), 0.0), [1, 0])])), ['x' => $x], 't');
+[$t] = (new Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']))->compute((new Graph(['t' => new Permute(new Add(new Input('x', DType::Float32, [2, 3]), 0.0), [1, 0])])), ['x' => $x], 't');
 $out = [];
 foreach (Skein\backends()['ggml'] as $d) {
     if (str_starts_with($d, 'ggml-rpc')) continue;

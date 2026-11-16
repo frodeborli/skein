@@ -1,7 +1,7 @@
 <?php
 use Buffers\{DType, Buffer};
 use Skein\{Input, Graph};
-use Skein\{Arange, BroadcastTo, Cast, Concat, Contiguous, Flip, Full, Max, Pad, PermuteDims, Prod, Reshape, ScatterAdd, Slice, Sum, Take, UpdateSlice, Where};
+use Skein\{Arange, BroadcastTo, Cast, Concat, Contiguous, Flip, Full, Max, Pad, Permute, Prod, Reshape, ScatterAdd, Slice, Sum, Take, UpdateSlice, Where};
 /* Helper of numpy_fuzz.py: builds every case's inputs and expression tree from the JSON spec, computes it with the reference backend
  * and prints {dtype, shape, hex} or {error} per case. */
 $cases = json_decode(file_get_contents($argv[1]), true);
@@ -49,7 +49,7 @@ function build(array $n, array $inputs, array &$bind, bool $use_inputs) {
     case 'reshape': return new Reshape($a[0], dyns($at['shape'], $inputs, $bind, $use_inputs));
     case 'index': $ix = $a[0] instanceof Buffers\Tensor ? new Contiguous($a[0]) : $a[0]; return $ix[$at['i']];
     case 'scatter_add': return new ScatterAdd($a[0], $a[1], $a[2], $at['axis']);
-    case 'permute_dims': return new PermuteDims($a[0], $at['axes']);
+    case 'permute': return new Permute($a[0], $at['axes']);
     case 'broadcast_to': return new BroadcastTo($a[0], dyns($at['shape'], $inputs, $bind, $use_inputs));
     case 'slice': return new Slice($a[0], array_map(fn($r) => array_map(fn($x) => is_array($x) ? $a[$x['arg']] : $x, $r), $at['ranges']));
     case 'pad': return new Pad($a[0], $at['widths'], dec($at['value']));
@@ -61,8 +61,8 @@ function build(array $n, array $inputs, array &$bind, bool $use_inputs) {
     case 'max': return new Max($a[0], $at['axis'], $at['keepdims']);
     case 'prod': return new Prod($a[0], $at['axis'], $at['keepdims']);
     case 'take': return new Take($a[0], $a[1], $at['axis']);
-    case 'topk_values': return new Skein\TopkValues($a[0], $at['k'], $at['axis'], $at['largest']);
-    case 'topk_indices': return new Skein\TopkIndices($a[0], $at['k'], $at['axis'], $at['largest']);
+    case 'topk_values': return new Skein\Topk($a[0], $at['k'], $at['axis'], $at['largest']);
+    case 'topk_indices': return (new Skein\Topk($a[0], $at['k'], $at['axis'], $at['largest']))->indices;
     case 'concat': return new Concat($a, $at['axis']);
     case 'full': return new Full(dyns($at['shape'], $inputs, $bind, $use_inputs), dec($at['value']), isset($at['dtype']) ? dt($at['dtype']) : null);
     case 'arange': return new Arange(dyn($at['start'], $inputs, $bind, $use_inputs), isset($at['stop']) ? dyn($at['stop'], $inputs, $bind, $use_inputs) : null, dyn($at['step'], $inputs, $bind, $use_inputs), isset($at['dtype']) ? dt($at['dtype']) : null);

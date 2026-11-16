@@ -39,7 +39,7 @@ check('take() of an axis of 1 at a computed index 3', [new Take(new Input('y', D
  * however many read it; more than 64 indices are counted in the graph, fewer read back as they are */
 check('take() at arange() + 1, out of range', [new Take($X, new Add(new Arange(0, 3, 1, DType::Int64), 1), 1)], ['x' => $x23], $late);
 check('take() at arange() + 0, in range', [new Take($X, new Add(new Arange(0, 3, 1, DType::Int64), 0), 1)], ['x' => $x23]);
-check('take() at topk() indices', [new Take(new Reshape($X, [6]), new Skein\TopkIndices(new Reshape($X, [6]), 2), 0)], ['x' => $x23]);
+check('take() at topk() indices', [new Take(new Reshape($X, [6]), (new Skein\Topk(new Reshape($X, [6]), 2))->indices, 0)], ['x' => $x23]);
 $w = new Input('w', DType::Int64, [100]); $w100 = L(array_map(fn($k) => $k % 3 + ($k % 7 === 0 ? 3 : 0), range(0, 99)), [100]);
 check('take() at 100 computed indices, 15 out of range', [new Take($X, new Add($w, 0), 1)], ['x' => $x23, 'w' => $w100], '/out of range for an axis of 3 \(15 of them\)/');
 check('the same computed indices read twice, one guard', [new Take($X, $s2 = new Add($i2, 2), 1), new Take(new Mul($X, 2.0), $s2, 1)], ['x' => $x23, 'i' => L([0, 1], [2])], '/out of range for an axis of 3 \(1 of them\)/');
@@ -69,8 +69,8 @@ $n = F([1, NAN, 3, INF, -INF, 2], [6]); $N = new Input('n', DType::Float32, [6])
 check('max(), maximum() with NaN', [new Max($N), new Maximum($N, 2.0), new Maximum(2.0, $N)], ['n' => $n]);
 /* topk() of NaN: ggml's sort cannot place it, so an exception after the run (round 57: the two selects that ordered it as the reference does cost
  * the 27B's decode 5% at k=0, 10% at k=3); of infinities, the reference's order */
-check('topk() with NaN', [new Skein\TopkValues($N, 3), new Skein\TopkIndices($N, 3)], ['n' => $n], '/NaN in what it orders.*results are not valid/');
-check('topk() with infinities', [new Skein\TopkValues($N, 3), new Skein\TopkIndices($N, 3)], ['n' => F([1, -INF, 3, INF, -INF, 2], [6])]);
+check('topk() with NaN', (fn($t) => [$t, $t->indices])(new Skein\Topk($N, 3)), ['n' => $n], '/NaN in what it orders.*results are not valid/');
+check('topk() with infinities', (fn($t) => [$t, $t->indices])(new Skein\Topk($N, 3)), ['n' => F([1, -INF, 3, INF, -INF, 2], [6])]);
 check('sin(), cos() of NaN and infinities (ggml-metal gave 0)', [new Sin($N), new Cos($N)], ['n' => $n]);
 /* casts of NaN and infinities: to integers 0 (ggml gave INT_MIN), to BFloat16 NaN (ggml-vulkan rounded the GPU's NaN to -0) */
 check('cast() of NaN and infinities to Int32, Int8, BFloat16', [new Cast($N, DType::Int32), new Cast($N, DType::Int8), new Cast($N, DType::BFloat16), new Cast(new Sqrt(new Neg($N)), DType::BFloat16)], ['n' => $n]);

@@ -7,7 +7,7 @@
  *   php -d extension=buffers.so -d extension=skein.so bin/skein-profile [--thorough] [--json] [--out=FILE] [--no-save] [--backends=ggml,pjrt,reference]
  *
  * quick (the default): run overhead, per-operation latency, memory bandwidth, matmul throughput for f32 / f16 / i8, the host link.
- * --thorough: larger sizes, more repetitions, and per-operation bandwidths (exp, sum, take, permute_dims, cast).
+ * --thorough: larger sizes, more repetitions, and per-operation bandwidths (exp, sum, take, permute, cast).
  * Plugins are found as libskein finds them (SKEIN_PLUGIN_PATH). Every (backend, device) pair is a target, keyed "backend:device" as
  * placement names them: "ggml:ggml-cuda:0", "ggml:ggml-vulkan:0", "pjrt:cuda:0", "reference:cpu".
  *
@@ -19,7 +19,7 @@
 
 use Buffers\{Buffer, CpuDevice, DType, Tensor};
 use Skein\{Graph, Input};
-use Skein\{Cast, Exp, MatMul, MatMulNbits, PermuteDims, RmsNorm, Silu, Sum, Take};
+use Skein\{Cast, Exp, MatMul, MatMulNbits, Permute, RmsNorm, Silu, Sum, Take};
 
 if (!extension_loaded('skein')) { fwrite(STDERR, "skein-profile needs ext-buffers and php-skein, and libskein plugins on SKEIN_PLUGIN_PATH\n"); exit(2); }
 $o = getopt('', ['thorough', 'json', 'out::', 'no-save', 'backends::', 'help', 'overhead-child:']);
@@ -78,7 +78,7 @@ function timeit(callable $f, int $warm, int $reps): ?float
 function decoder_blocks(int $n): array
 {
     $h = new Input('h', DType::Float16, [1, 256]);
-    $w = fn(int $a, int $b) => new PermuteDims(Buffer::fromString(str_repeat("\x00\x1c", $a * $b), false)->view(DType::Float16, [$a, $b]), [1, 0]);
+    $w = fn(int $a, int $b) => new Permute(Buffer::fromString(str_repeat("\x00\x1c", $a * $b), false)->view(DType::Float16, [$a, $b]), [1, 0]);
     $wn = Buffer::fromString(str_repeat(pack('g', 1.0), 256), false)->view(DType::Float32, [256]);
     for ($i = 0; $i < $n; $i++) {
         $x = new RmsNorm($h, $wn, 1e-6);
@@ -210,7 +210,7 @@ function measure(array $t, bool $thorough): array
         $cases = [
             'exp' => [new Graph(['y' => new Exp($v)]), ['v' => filled(DType::Float32, [$nn])], 2 * $nn * 4],
             'sum' => [new Graph(['y' => new Sum($v)]), ['v' => filled(DType::Float32, [$nn])], $nn * 4],
-            'permute_dims' => [new Graph(['y' => new PermuteDims($mat, [1, 0])]), ['q' => filled(DType::Float32, [4096, $cols])], 2 * 4096 * $cols * 4],
+            'permute' => [new Graph(['y' => new Permute($mat, [1, 0])]), ['q' => filled(DType::Float32, [4096, $cols])], 2 * 4096 * $cols * 4],
             'take' => [new Graph(['y' => new Take($mat, $ids, 0)]), ['q' => filled(DType::Float32, [4096, $cols]), 'i' => filled(DType::Int64, [4096])], 2 * 4096 * $cols * 4],
             'cast' => [new Graph(['y' => new Cast($v, DType::Float16)]), ['v' => filled(DType::Float32, [$nn])], $nn * 6],
         ];

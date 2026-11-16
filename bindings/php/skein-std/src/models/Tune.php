@@ -2,7 +2,7 @@
 namespace Skein\models;
 
 use Buffers\{Buffer, DType};
-use Skein\{Cast, Graph, Input, MatMul, PermuteDims};
+use Skein\{Cast, Graph, Input, MatMul, Permute};
 
 /**
  * The tuning cache of CausalLM::autoTune(): one JSON file shared by every model and process on the machine.
@@ -82,7 +82,7 @@ final class Tune
         $w = $m->weights;
         $wq = $w->quantFormat($name) || $w->layout($name) ? new Cast($w->quantized($name), DType::Float32) : new Cast($w->get($name), DType::Float32);
         $k = $w->shape($name)[1];
-        $wt = new PermuteDims($wq, [1, 0]);
+        $wt = new Permute($wq, [1, 0]);
         $time = function (int $r) use ($be, $dev, $b, $k, $wt, $kernel, $w, $name): float {
             $x = new Input('x', DType::Float32, [$b, $k]);
             $y = null;

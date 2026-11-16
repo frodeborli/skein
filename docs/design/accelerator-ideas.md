@@ -1,6 +1,6 @@
 # Two ideas from Frode's accelerator design (not implemented)
 
-Recorded in round 16, after "format conversion at the edges" was adopted (a stream carries its format; casts are absorbed into the operation that
+Recorded after "format conversion at the edges" was adopted (a stream carries its format; casts are absorbed into the operation that
 loads or stores it). These two are for later.
 
 ## 1. Resumable jobs with progress state

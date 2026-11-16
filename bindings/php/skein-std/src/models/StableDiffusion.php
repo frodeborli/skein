@@ -2,7 +2,7 @@
 namespace Skein\models;
 
 use Buffers\{Buffer, DType, Tensor};
-use Skein\{Attention, Concat, Contiguous, Cos, Expression, Gelu, Graph, Input, LayerNorm, MatMul, PermuteDims, Reshape, Sigmoid, Silu, Sin, Slice, Sqrt, Take};
+use Skein\{Attention, Concat, Contiguous, Cos, Expression, Gelu, Graph, Input, LayerNorm, MatMul, Permute, Reshape, Sigmoid, Silu, Sin, Slice, Sqrt, Take};
 use Skein\safetensors\Weights;
 use Skein\tokenizers\ClipTokenizer;
 use Skein\nn\functional\{Conv2d, GroupNorm, UpsampleNearest2d};
@@ -171,13 +171,13 @@ final class StableDiffusion
         [$d, $heads, $eps] = [(int)$c['hidden_size'], (int)$c['num_attention_heads'], (float)($c['layer_norm_eps'] ?? 1e-5)];
         [$b, $len] = $tokens->shape->toArray();   /* ($b: the batch, symbolic) */
         $x = new Take($W('embeddings.token_embedding.weight'), $tokens, 0) + new Slice($W('embeddings.position_embedding.weight'), [[0, $len]]);
-        $lin = fn(Expression $x, string $n) => new MatMul($x, new PermuteDims($W("$n.weight"), [1, 0])) + $W("$n.bias");
-        $split = fn(Expression $y) => new PermuteDims(new Reshape($y, [$b, $len, $heads, intdiv($d, $heads)]), [0, 2, 1, 3]);
+        $lin = fn(Expression $x, string $n) => new MatMul($x, new Permute($W("$n.weight"), [1, 0])) + $W("$n.bias");
+        $split = fn(Expression $y) => new Permute(new Reshape($y, [$b, $len, $heads, intdiv($d, $heads)]), [0, 2, 1, 3]);
         for ($l = 0; $l < (int)$c['num_hidden_layers']; $l++) {
             $q = "encoder.layers.$l.";
             $hN = new LayerNorm($x, $W("{$q}layer_norm1.weight"), $W("{$q}layer_norm1.bias"), $eps);
             $a = new Attention($split($lin($hN, "{$q}self_attn.q_proj")), $split($lin($hN, "{$q}self_attn.k_proj")), $split($lin($hN, "{$q}self_attn.v_proj")), causal: true);
-            $x = $x + $lin(new Reshape(new PermuteDims($a, [0, 2, 1, 3]), [$b, $len, $d]), "{$q}self_attn.out_proj");
+            $x = $x + $lin(new Reshape(new Permute($a, [0, 2, 1, 3]), [$b, $len, $d]), "{$q}self_attn.out_proj");
             $hN = $lin(new LayerNorm($x, $W("{$q}layer_norm2.weight"), $W("{$q}layer_norm2.bias"), $eps), "{$q}mlp.fc1");
             $hN = ($c['hidden_act'] ?? 'quick_gelu') === 'quick_gelu' ? $hN * new Sigmoid($hN * 1.702) : new Gelu($hN);
             $x = $x + $lin($hN, "{$q}mlp.fc2");
@@ -204,7 +204,7 @@ final class StableDiffusion
         $nb0 = $x->shape[0];   /* (the batch: symbolic) */
         $ang = new Reshape($t, [$nb0, 1]) * $freqs;
         $emb = ($c['flip_sin_to_cos'] ?? true) ? new Concat([new Cos($ang), new Sin($ang)], 1) : new Concat([new Sin($ang), new Cos($ang)], 1);
-        $lin = fn(Expression $v, string $n, bool $bias = true) => $bias ? new MatMul($v, new PermuteDims($W("$n.weight"), [1, 0])) + $W("$n.bias") : new MatMul($v, new PermuteDims($W("$n.weight"), [1, 0]));
+        $lin = fn(Expression $v, string $n, bool $bias = true) => $bias ? new MatMul($v, new Permute($W("$n.weight"), [1, 0])) + $W("$n.bias") : new MatMul($v, new Permute($W("$n.weight"), [1, 0]));
         $temb = $lin(new Silu($lin($emb, 'time_embedding.linear_1')), 'time_embedding.linear_2');
         $conv = fn(Expression $v, string $n, int $stride = 1) => new Conv2d($v, $W("$n.weight"), $W("$n.bias"), stride: $stride, padding: intdiv($this->un->shape("$n.weight")[2], 2));
         $resnet = function (Expression $v, string $n) use ($W, $conv, $lin, $temb, $groups, $eps, $nb0) {
@@ -220,10 +220,10 @@ final class StableDiffusion
             $h = new GroupNorm($v, $groups, $W("$n.norm.weight"), $W("$n.norm.bias"), 1e-6);
             $linearProj = count($this->un->shape("$n.proj_in.weight")) === 2;
             if (!$linearProj) $h = $conv($h, "$n.proj_in");
-            $h = new Reshape(new PermuteDims(new Reshape($h, [$b, $cc, $hh * $ww]), [0, 2, 1]), [$b, $hh * $ww, $cc]);
+            $h = new Reshape(new Permute(new Reshape($h, [$b, $cc, $hh * $ww]), [0, 2, 1]), [$b, $hh * $ww, $cc]);
             if ($linearProj) $h = $lin($h, "$n.proj_in");
-            $split = fn(Expression $y, int $len) => new PermuteDims(new Reshape($y, [$b, $len, $heads, intdiv($cc, $heads)]), [0, 2, 1, 3]);
-            $merge = fn(Expression $a, int $len) => new Reshape(new PermuteDims($a, [0, 2, 1, 3]), [$b, $len, $cc]);
+            $split = fn(Expression $y, int $len) => new Permute(new Reshape($y, [$b, $len, $heads, intdiv($cc, $heads)]), [0, 2, 1, 3]);
+            $merge = fn(Expression $a, int $len) => new Reshape(new Permute($a, [0, 2, 1, 3]), [$b, $len, $cc]);
             for ($k = 0; $this->un->has("$n.transformer_blocks.$k.norm1.weight"); $k++) {
                 $q = "$n.transformer_blocks.$k.";
                 $nrm = fn(Expression $y, string $m) => new LayerNorm($y, $W("$q$m.weight"), $W("$q$m.bias"), 1e-5);
@@ -240,7 +240,7 @@ final class StableDiffusion
                 $h = $h + $lin($f, "{$q}ff.net.2");
             }
             if ($linearProj) $h = $lin($h, "$n.proj_out");
-            $h = new Reshape(new PermuteDims($h, [0, 2, 1]), [$b, $cc, $hh, $ww]);
+            $h = new Reshape(new Permute($h, [0, 2, 1]), [$b, $cc, $hh, $ww]);
             if (!$linearProj) $h = $conv($h, "$n.proj_out");
             return $h + $res;
         };
@@ -288,11 +288,11 @@ final class StableDiffusion
             $old = $this->va->has("$n.query.weight");
             $nm = fn(string $new, string $o) => $old ? "$n.$o" : "$n.$new";
             $h = new GroupNorm($v, $groups, $W("$n.group_norm.weight"), $W("$n.group_norm.bias"), 1e-6);
-            $h = new Reshape(new PermuteDims(new Reshape($h, [$b, $c, $hh * $ww]), [0, 2, 1]), [$b, 1, $hh * $ww, $c]);
-            $lin = fn(Expression $y, string $k) => new MatMul($y, new PermuteDims(new Reshape($W("$k.weight"), [$c, $c]), [1, 0])) + $W("$k.bias");
+            $h = new Reshape(new Permute(new Reshape($h, [$b, $c, $hh * $ww]), [0, 2, 1]), [$b, 1, $hh * $ww, $c]);
+            $lin = fn(Expression $y, string $k) => new MatMul($y, new Permute(new Reshape($W("$k.weight"), [$c, $c]), [1, 0])) + $W("$k.bias");
             $a = new Attention($lin($h, $nm('to_q', 'query')), $lin($h, $nm('to_k', 'key')), $lin($h, $nm('to_v', 'value')));
             $o = $lin(new Reshape($a, [$b, $hh * $ww, $c]), $nm('to_out.0', 'proj_attn'));
-            return new Reshape(new PermuteDims($o, [0, 2, 1]), [$b, $c, $hh, $ww]) + $v;
+            return new Reshape(new Permute($o, [0, 2, 1]), [$b, $c, $hh, $ww]) + $v;
         };
         $h = $conv(new Conv2d($z, $W('post_quant_conv.weight'), $W('post_quant_conv.bias')), 'decoder.conv_in');
         $h = $resnet($h, 'decoder.mid_block.resnets.0');

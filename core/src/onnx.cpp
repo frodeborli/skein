@@ -614,7 +614,7 @@ Out RotaryEmbedding(B &b, const In &in, const Attrs &a)
 		x4 = b.reshape(x, { bb, s, heads, head });
 	} else {
 		bb = dims[0]; heads = known(dims[1], "The number of heads"); s = dims[2]; head = known(dims[3], "The head size");
-		x4 = b.permute_dims(x, { 0, 2, 1, 3 });
+		x4 = b.permute(x, { 0, 2, 1, 3 });
 	}
 	if (ndim(pos) == 1) {
 		Item p0 = b.dim(pos, 0);
@@ -629,7 +629,7 @@ Out RotaryEmbedding(B &b, const In &in, const Attrs &a)
 		return b.reshape(b.concat({ t5, t5 }, 4), { bb, s, 1, rot });
 	};
 	Ref y4 = b.apply("rope_tables", { x4, full(cs), full(sn) }, { Builder::a_int("rotary_dim", rot), Builder::a_bool("interleaved", interleaved) });
-	return { three ? b.reshape(y4, { bb, s, heads * head }) : b.permute_dims(y4, { 0, 2, 1, 3 }) };
+	return { three ? b.reshape(y4, { bb, s, heads * head }) : b.permute(y4, { 0, 2, 1, 3 }) };
 }
 
 /* com.microsoft.GroupQueryAttention without rotary embedding inside and without a local window: causal attention over past + new keys.
@@ -652,9 +652,9 @@ Out gqa(B &b, const In &in, const Attrs &a, bool shared)
 	int64_t hidden = qd[2].v, d = hidden / heads;
 	double scale = af(a, "scale", 0.0);
 	if (scale == 0.0) scale = 1.0 / std::sqrt((double)d);
-	Ref q4 = b.permute_dims(b.reshape(q, { bb, s, heads, d }), { 0, 2, 1, 3 });
-	Ref k4 = b.permute_dims(b.reshape(k, { bb, s, kvHeads, d }), { 0, 2, 1, 3 });
-	Ref v4 = b.permute_dims(b.reshape(v, { bb, s, kvHeads, d }), { 0, 2, 1, 3 });
+	Ref q4 = b.permute(b.reshape(q, { bb, s, heads, d }), { 0, 2, 1, 3 });
+	Ref k4 = b.permute(b.reshape(k, { bb, s, kvHeads, d }), { 0, 2, 1, 3 });
+	Ref v4 = b.permute(b.reshape(v, { bb, s, kvHeads, d }), { 0, 2, 1, 3 });
 	Ref presentK, presentV;
 	if (shared) {
 		Ref pos = b.reshape(b.sub(b.add(b.take(b.reshape(b.cast(seqlensK, SK_INT64), { -1 }), b.ints({ 0 }, true), 0), int64_t(1)), s.opd()), {});
@@ -676,10 +676,10 @@ Out gqa(B &b, const In &in, const Attrs &a, bool shared)
 	double softcap = af(a, "softcap", 0.0);
 	if (softcap <= 0.0) {   /* the named attention (grouped heads, a Bool mask) */
 		Ref out = b.apply("attention", { q4, presentK, presentV, b.less(qpos0, kpos0) }, { Builder::a_float("scale", scale) });
-		return { b.reshape(b.permute_dims(out, { 0, 2, 1, 3 }), { bb, s, hidden }), presentK, presentV };
+		return { b.reshape(b.permute(out, { 0, 2, 1, 3 }), { bb, s, hidden }), presentK, presentV };
 	}
 	Ref kk = expand(presentK), vv = expand(presentV);
-	Ref scores = b.mul(b.matmul(q4, b.permute_dims(kk, { 0, 1, 3, 2 })), scale);
+	Ref scores = b.mul(b.matmul(q4, b.permute(kk, { 0, 1, 3, 2 })), scale);
 	if (softcap > 0.0) scores = b.mul(b.un("tanh", b.div(scores, softcap)), softcap);
 	/* query i of batch b is at position seqlens_k[b] + 1 - s + i: it sees the keys at positions up to its own (masked: those after it) */
 	Ref qpos = b.add(b.reshape(b.cast(seqlensK, SK_INT64), { bb, 1, 1, 1 }), b.sub(b.reshape(b.arange(int64_t(0), s.opd(), int64_t(1), SK_INT64), { 1, 1, s, 1 }), b.sub(s.opd(), int64_t(1))));
@@ -689,7 +689,7 @@ Out gqa(B &b, const In &in, const Attrs &a, bool shared)
 	Ref e = b.un("exp", b.sub(scores, m));
 	Ref p = b.div(e, b.sum1(e, 3, true));
 	Ref out = b.matmul(p, vv);
-	return { b.reshape(b.permute_dims(out, { 0, 2, 1, 3 }), { bb, s, hidden }), presentK, presentV };
+	return { b.reshape(b.permute(out, { 0, 2, 1, 3 }), { bb, s, hidden }), presentK, presentV };
 }
 
 Out GroupQueryAttention(B &b, const In &in, const Attrs &a) { return gqa(b, in, a, false); }
@@ -1275,7 +1275,7 @@ struct Importer {
 			const std::vector<int64_t> *p = aints(a, "perm");
 			std::vector<int64_t> perm;
 			if (p) perm = *p; else for (int i = ndim(x) - 1; i >= 0; i--) perm.push_back(i);
-			return one(b.permute_dims(x, perm));
+			return one(b.permute(x, perm));
 		}
 		if (op == "Unsqueeze") { std::vector<int64_t> ax; bool h = axes_arg(in, a, 1, os >= 13, ax); return onev(unsqueeze(in.at(0), h ? &ax : nullptr)); }
 		if (op == "Squeeze") { std::vector<int64_t> ax; bool h = axes_arg(in, a, 1, os >= 13, ax); return onev(squeeze(in.at(0), h ? &ax : nullptr)); }
@@ -1386,7 +1386,7 @@ struct Importer {
 		std::vector<int64_t> p;
 		for (int i = 0; i < r; i++) if (i != axis) p.push_back(i);
 		p.push_back(axis);
-		return b.permute_dims(x, p);
+		return b.permute(x, p);
 	}
 	Ref from_last(const Ref &x, int64_t axis)
 	{
@@ -1394,7 +1394,7 @@ struct Importer {
 		if (axis == r - 1) return x;
 		std::vector<int64_t> p(r);
 		for (int i = 0, k = 0; i < r; i++) p[i] = i == axis ? r - 1 : k++;
-		return b.permute_dims(x, p);
+		return b.permute(x, p);
 	}
 	int64_t axis_of(int64_t axis, const Ref &x) { int r = ndim(x); if (axis < 0) axis += r; if (axis < 0 || axis >= r) raise(SK_E_VALUE, "An axis is out of range"); return axis; }
 
@@ -1602,7 +1602,7 @@ struct Importer {
 			auto perm = [&](const std::string &from, const std::string &to) { std::vector<int64_t> p; for (char c : to) p.push_back((int64_t)from.find(c)); return p; };
 			std::vector<int64_t> d0 = static_dims(x0, "Einsum"), d1 = static_dims(x1, "Einsum");
 			auto size = [&](const std::string &letters, const std::string &from, const std::vector<int64_t> &d) { int64_t z = 1; for (char c : letters) z *= d[from.find(c)]; return z; };
-			Ref a2 = b.permute_dims(x0, perm(s0, batch + a_only + con)), b2 = b.permute_dims(x1, perm(s1, batch + con + b_only));
+			Ref a2 = b.permute(x0, perm(s0, batch + a_only + con)), b2 = b.permute(x1, perm(s1, batch + con + b_only));
 			Items ba, bb;
 			for (char c : batch) { ba.push_back(Item(d0[s0.find(c)])); bb.push_back(Item(d1[s1.find(c)])); }
 			Items sa = ba, sb = bb;
@@ -1624,7 +1624,7 @@ struct Importer {
 		for (char c : out) p.push_back((int64_t)s_.find(c));
 		bool id = true;
 		for (size_t q = 0; q < p.size(); q++) id = id && p[q] == (int64_t)q;
-		return id ? x : b.permute_dims(x, p);
+		return id ? x : b.permute(x, p);
 	}
 
 	bool vision(const NodeD &n, const std::vector<Val> &in, std::vector<Val> &out)
@@ -1911,7 +1911,7 @@ struct Importer {
 				std::vector<Opd> ops{ x, reinterpret(T(in, 1), SK_UINT4, { N, K }), b.cast(b.reshape(T(in, 2), { N, nb }), dtype(x)) };
 				if (has(in, 3)) ops.push_back(reinterpret(T(in, 3), SK_UINT4, { N, nb }));
 				y = b.apply("matmul_nbits", ops, { Builder::a_int("N", N), Builder::a_int("K", K), Builder::a_int("bits", 4), Builder::a_int("block_size", block) });
-			} else y = b.matmul(x, b.permute_dims(b.cast(nbits_dense(in, N, K, bits, block), dtype(x)), { 1, 0 }));
+			} else y = b.matmul(x, b.permute(b.cast(nbits_dense(in, N, K, bits, block), dtype(x)), { 1, 0 }));
 			if (has(in, 5)) y = b.add(y, T(in, 5));
 			out = { Val(y) };
 			return true;
@@ -2038,8 +2038,8 @@ struct Importer {
 	Ref gemm(const std::vector<Val> &in, const Attrs &a)
 	{
 		Ref x = T(in, 0), y = T(in, 1);
-		if (ai(a, "transA", 0)) x = b.permute_dims(x, { 1, 0 });
-		if (ai(a, "transB", 0)) y = b.permute_dims(y, { 1, 0 });
+		if (ai(a, "transA", 0)) x = b.permute(x, { 1, 0 });
+		if (ai(a, "transB", 0)) y = b.permute(y, { 1, 0 });
 		Ref r = b.matmul(x, y);
 		double alpha = af(a, "alpha", 1.0);
 		if (alpha != 1.0) r = b.mul(r, alpha);

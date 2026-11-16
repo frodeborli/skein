@@ -4,7 +4,7 @@ use Skein\{Expression, Graph, Input, Parameter};
 use Skein\nn\{Linear, Conv2d, BatchNorm2d, LayerNorm, GroupNorm, LSTM, GRU, TransformerBlock};
 use Skein\train\{Rng, SGD, Trainer};
 use function Skein\nn\internal\training;
-use Skein\{BroadcastTo, Cast, Concat, Cos, CrossEntropy, Exp, LogSoftmax, Mean, PermuteDims, Relu, Reshape, Silu, Sin, Slice, Sqrt, Sum, Take, TakeAlongAxis, Tanh, Where};
+use Skein\{BroadcastTo, Cast, Concat, Cos, CrossEntropy, Exp, LogSoftmax, Mean, Permute, Relu, Reshape, Silu, Sin, Slice, Sqrt, Sum, Take, TakeAlongAxis, Tanh, Where};
 use Skein\nn\functional\{AvgPool2d, Dropout, MaxPool2d, MseLoss, UpsampleNearest2d};
 
 /*
@@ -81,7 +81,7 @@ final class FamVit extends Expression
     public function __construct(array $b, Rng $r)
     {
         $n = $b['x']->shape[0];
-        $patches = new Reshape(new PermuteDims(new Reshape($b['x'], [$n, 3, 2, 4, 2, 4]), [0, 2, 4, 1, 3, 5]), [$n, 4, 48]);   // 4 patches of 4x4
+        $patches = new Reshape(new Permute(new Reshape($b['x'], [$n, 3, 2, 4, 2, 4]), [0, 2, 4, 1, 3, 5]), [$n, 4, 48]);   // 4 patches of 4x4
         $this->embed = new Linear(48, 16, $patches, rng: $r, name: 'embed');
         $this->cls = fam_param('cls', $r, [1, 1, 16]);
         $this->pos = fam_param('pos', $r, [1, 5, 16]);
@@ -123,7 +123,7 @@ final class FamRnn extends Expression
     {
         $this->lstm = new LSTM(4, 6, $b['x'], rng: $r, name: 'lstm');
         $this->gru = new GRU(6, 6, $this->lstm, rng: $r, name: 'gru');
-        $this->fc = new Linear(6, 2, $this->gru->outputs()[1], rng: $r, name: 'fc');   // the last state
+        $this->fc = new Linear(6, 2, $this->gru->hidden, rng: $r, name: 'fc');   // the last state
         parent::__construct($this->fc);
     }
 }

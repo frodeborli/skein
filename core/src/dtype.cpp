@@ -218,19 +218,23 @@ void load(int dt, const uint8_t *p, int64_t i, wide *w)
 }
 
 /* double -> int64 and uint64: out-of-range values and NaN are unspecified */
-int64_t d2i(double d) { return d >= -9223372036854775808.0 && d < 9223372036854775808.0 ? (int64_t)d : INT64_MIN; }
-uint64_t d2u(double d)
+/* double -> integer bits as PHP's (int) does (ext-buffers' rule): truncated toward zero, NaN and infinities give 0, values outside the 64-bit range
+ * wrap modulo 2^64 */
+int64_t d2i(double d)
 {
-	if (d >= 0 && d < 9223372036854775808.0) return (uint64_t)(int64_t)d;
-	if (d >= 9223372036854775808.0 && d < 18446744073709551616.0) return (uint64_t)(int64_t)(d - 9223372036854775808.0) + (1ull << 63);
-	return (uint64_t)d2i(d);
+	if (!std::isfinite(d)) return 0;
+	d = std::trunc(d);
+	if (d >= -9223372036854775808.0 && d < 9223372036854775808.0) return (int64_t)d;
+	double m = std::fmod(d, 18446744073709551616.0);
+	if (m < 0) m += 18446744073709551616.0;
+	return m >= 9223372036854775808.0 ? (int64_t)(m - 18446744073709551616.0) : (int64_t)m;
 }
 
 uint64_t as_bits(const wide *w)
 {
 	switch (w->cls) {
 	case K_INT: case K_UINT: return (uint64_t)w->i;
-	default: return w->re < 0 ? (uint64_t)d2i(w->re) : d2u(w->re);
+	default: return (uint64_t)d2i(w->re);
 	}
 }
 
@@ -241,6 +245,21 @@ double as_double(const wide *w)
 	case K_UINT: return (double)(uint64_t)w->i;
 	default: return w->re;
 	}
+}
+
+/* an integer as a double rounded to odd at prec bits (the dropped bits ORed into the last kept one): rounding that once more to a format of at most
+ * prec - 2 bits gives the integer rounded once (Int64 -> BFloat16 rounds (1 << 62) + (1 << 54) + 1 up, as the exact value does, not down to 2^62).
+ * prec 53 for the encoders that round from the double; 24 for those that go through a Float32 first (BFloat16, the 8, 6 and 4-bit formats) */
+static double int_to_odd(const wide *w, int prec)
+{
+	bool neg = w->cls == K_INT && w->i < 0;
+	uint64_t m = neg ? 0 - (uint64_t)w->i : (uint64_t)w->i;
+	int s = 0;
+
+	while ((m >> s) >= (1ull << prec)) s++;
+	if (s) m = (m >> s) | (uint64_t)((m & ((1ull << s) - 1)) != 0);
+	double d = ldexp((double)m, s);
+	return neg ? -d : d;
 }
 
 void store(int dt, uint8_t *p, int64_t i, const wide *w)
@@ -255,6 +274,8 @@ void store(int dt, uint8_t *p, int64_t i, const wide *w)
 		return;
 	}
 	if (kind == K_INT || kind == K_UINT) u = as_bits(w);
+	else if ((w->cls == K_INT || w->cls == K_UINT) && dt != SK_FLOAT64 && dt != SK_COMPLEX128)
+		d = int_to_odd(w, dt == SK_FLOAT32 || dt == SK_FLOAT16 || dt == SK_COMPLEX32 || dt == SK_COMPLEX64 ? 53 : 24);
 	else d = as_double(w);
 	switch (dt) {
 	case SK_INT2: case SK_INT4: case SK_UINT2: case SK_UINT4:

@@ -88,8 +88,8 @@ TypeError: An output name must be of type string, int given
 in is the input, const is the tensor, sum is fresh, sums are two tensors
 Input::compute returns the tensor tensor output as is
 fresh new buffer Float32[1.0,2.0]
-TypeError: Output 'x' must be a Skein\Expression or a Buffers\Tensor, int given
-TypeError: Output 'x' must be a Skein\Expression or a Buffers\Tensor, string given
+TypeError: Output 'x' must be a Buffers\TensorAggregate (an Expression, a Tensor), int given
+TypeError: Output 'x' must be a Buffers\TensorAggregate (an Expression, a Tensor), string given
 [0,1] ["Float32[2.0,3.0]","Float32[2.0,4.0]"]["Float32[2.0,4.0]"]ValueError: Unknown output 'x'
 [][][]
 Error: Property Skein\Graph::$inputs is read-only

@@ -34,6 +34,7 @@ function fx($x) {
 /** "Float32[[1.0,2.0]]" */
 function S($t): string
 {
+    if ($t instanceof Skein\Tensor) $t = $t->getTensor();   /* (fixed numbers: what it holds) */
     return $t->dtype->name . json_encode(fx($t->jsonSerialize()), JSON_PRESERVE_ZERO_FRACTION);
 }
 
@@ -54,9 +55,9 @@ function E(callable $f): string
     }
 }
 
-function shape(Buffers\TensorInterface $x): string
+function shape(Buffers\TensorAggregate $x): string
 {
     $o = [];
-    foreach ($x->shape as $d) $o[] = is_int($d) ? $d : '?';
+    foreach ($x->getShape() as $d) $o[] = is_int($d) ? $d : "?";
     return '[' . implode(',', $o) . ']';
 }
