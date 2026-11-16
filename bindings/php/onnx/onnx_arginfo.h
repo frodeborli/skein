@@ -18,10 +18,12 @@ static const zend_function_entry ext_functions[] = {
 #if (PHP_VERSION_ID >= 80400)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein\\onnx", "load"), zif_Skein_onnx_load, arginfo_Skein_onnx_load, 0, NULL, NULL)
 #else
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein\\onnx", "load"), zif_Skein_onnx_load, arginfo_Skein_onnx_load, 0)
 #endif
 #if (PHP_VERSION_ID >= 80400)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein\\onnx", "save"), zif_Skein_onnx_save, arginfo_Skein_onnx_save, 0, NULL, NULL)
 #else
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein\\onnx", "save"), zif_Skein_onnx_save, arginfo_Skein_onnx_save, 0)
 #endif
 	ZEND_FE_END
 };

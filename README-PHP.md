@@ -37,8 +37,8 @@ The words this document and the code use, in short ([docs/glossary.md](docs/glos
 
 ## Install
 
-From source, Linux (Debian 13; any distribution with PHP 8.4 or later) or macOS on Apple Silicon. skein-std needs PHP 8.3 and the extension builds and
-passes on 8.3, but ext-buffers currently needs 8.4, so the installation below is PHP 8.4 until ext-buffers builds on 8.3. Three source trees sit side by side: libskein
+From source, Linux (Debian 13; any distribution with PHP 8.3 or later) or macOS on Apple Silicon. ext-buffers (from v0.1.0), the extension and
+skein-std build and pass their tests on PHP 8.3, 8.4 and 8.5; the commands below use 8.4. Three source trees sit side by side: libskein
 (this repository), ext-buffers at the commit libskein is tested with, and llama.cpp at the commit the ggml plugin is tested with
 (plugins/ggml/NOTES.md). The build writes everything to one directory, `build/` here; nothing is installed system-wide.
 
@@ -69,7 +69,7 @@ export PATH="$PWD/tools/bin:$PATH"
 ```sh
 mkdir skein-src && cd skein-src
 git clone https://github.com/frodeborli/skein.git libskein
-git clone https://github.com/frodeborli/php-ext-buffers.git ext-buffers && git -C ext-buffers checkout 84ec545
+git clone https://github.com/frodeborli/php-ext-buffers.git ext-buffers && git -C ext-buffers checkout v0.1.0   # 150b93b
 git clone https://github.com/ggml-org/llama.cpp.git && git -C llama.cpp checkout 1269cb1ff
 ```
 

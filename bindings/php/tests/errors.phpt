@@ -30,7 +30,7 @@ echo E(fn() => $in->__construct('b')), "\n";
 // read-only properties
 $e = new Add($x, 1);
 foreach (['op', 'operands', 'attributes', 'dtype', 'shape', 'ndim', 'name'] as $p) echo E(function () use ($e, $p) { $e->$p = 1; }), "\n";
-echo E(function () use ($e) { unset($e->op); }), "\n";
+echo str_replace("hooked property", "property", E(function () use ($e) { unset($e->op); })), "\n";   // (PHP 8.3 has no hooks: "Cannot unset property")
 echo E(function () use ($e) { $e[0] = 1; }), "\n", E(function () use ($e) { unset($e[0]); }), "\n", E(function () use ($e) { $e[] = 1; }), "\n", E(fn() => $e['a']), "\n", E(fn() => $e[1.5]), "\n", E(fn() => $e[5]), "\n", E(fn() => $e[-1]), "\n", var_export(isset($e[0]), true), var_export(isset($e['a']), true), "\n";
 --EXPECT--
 ValueError: Cannot reshape a tensor of shape [2, 3] into [4]
@@ -111,7 +111,7 @@ Error: Property Skein\Add::$dtype is read-only
 Error: Property Skein\Add::$shape is read-only
 Error: Property Skein\Add::$ndim is read-only
 Error: Property Skein\Add::$name is read-only
-Error: Cannot unset hooked property Skein\Add::$op
+Error: Cannot unset property Skein\Add::$op
 Error: An Expression is immutable; use Skein\UpdateSlice to build a modified copy
 Error: An Expression is immutable; elements cannot be removed
 Error: An Expression is immutable; use Skein\UpdateSlice to build a modified copy

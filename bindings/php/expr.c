@@ -1764,6 +1764,71 @@ static zend_function *expr_get_constructor(zend_object *o)
 	return zend_std_get_constructor(o);
 }
 
+#if PHP_VERSION_ID < 80400
+/* PHP 8.3 has no property hooks: ext-buffers serves Expression's virtual properties through internal __get, __set, __isset and __unset
+ * methods on the class. A user's subclass that defines its own (a layer with magic properties) would replace them, and $layer->shape would
+ * reach the user's __get. So these handlers answer Expression's own properties first, through Expression's (ext-buffers') magic methods,
+ * and pass every other name to the standard handlers (and so to the user's magic methods). A user's class can extend only Expression
+ * (Operation is sealed, the other classes final), so Expression's properties are all a user's object has. */
+static const char *const expr_own_props[] = { "op", "operands", "attributes", "name", "dtype", "shape", "ndim" };
+
+static bool expr_own_prop(zend_object *o, zend_string *name)
+{
+	if (o->ce->type != ZEND_USER_CLASS) return false;   /* (an internal class's magic methods are ext-buffers' own) */
+	for (size_t i = 0; i < sizeof expr_own_props / sizeof *expr_own_props; i++)
+		if (zend_string_equals_cstr(name, expr_own_props[i], strlen(expr_own_props[i]))) return true;
+	return false;
+}
+
+static zval *expr_read_property(zend_object *o, zend_string *name, int type, void **cache_slot, zval *rv)
+{
+	if (!expr_own_prop(o, name)) return zend_std_read_property(o, name, type, cache_slot, rv);
+	zval zn;
+	ZVAL_STR(&zn, name);
+	ZVAL_UNDEF(rv);
+	zend_call_known_instance_method_with_1_params(ps_ce_expression->__get, o, rv, &zn);
+	if (Z_ISUNDEF_P(rv)) ZVAL_NULL(rv);
+	return rv;
+}
+
+static zval *expr_write_property(zend_object *o, zend_string *name, zval *value, void **cache_slot)
+{
+	if (!expr_own_prop(o, name)) return zend_std_write_property(o, name, value, cache_slot);
+	zend_throw_error(NULL, "Property %s::$%s is read-only", ZSTR_VAL(o->ce->name), ZSTR_VAL(name));
+	return &EG(error_zval);
+}
+
+static int expr_has_property(zend_object *o, zend_string *name, int check_empty, void **cache_slot)
+{
+	if (!expr_own_prop(o, name)) return zend_std_has_property(o, name, check_empty, cache_slot);
+	zval zn, rv;
+	ZVAL_STR(&zn, name);
+	ZVAL_UNDEF(&rv);
+	zend_call_known_instance_method_with_1_params(ps_ce_expression->__isset, o, &rv, &zn);
+	int r = zend_is_true(&rv);
+	zval_ptr_dtor(&rv);
+	if (r && check_empty == ZEND_PROPERTY_NOT_EMPTY) {   /* (empty(): the value's truth) */
+		ZVAL_UNDEF(&rv);
+		zend_call_known_instance_method_with_1_params(ps_ce_expression->__get, o, &rv, &zn);
+		r = zend_is_true(&rv);
+		zval_ptr_dtor(&rv);
+	}
+	return r;
+}
+
+static void expr_unset_property(zend_object *o, zend_string *name, void **cache_slot)
+{
+	if (!expr_own_prop(o, name)) { zend_std_unset_property(o, name, cache_slot); return; }
+	zend_throw_error(NULL, "Cannot unset property %s::$%s", ZSTR_VAL(o->ce->name), ZSTR_VAL(name));
+}
+
+static zval *expr_get_property_ptr_ptr(zend_object *o, zend_string *name, int type, void **cache_slot)
+{
+	if (expr_own_prop(o, name)) return NULL;   /* (no slot: read and write go through the handlers above) */
+	return zend_std_get_property_ptr_ptr(o, name, type, cache_slot);
+}
+#endif
+
 #include "ops_gen.h"
 
 /* ---- registration ---- */
@@ -1809,6 +1874,13 @@ void ps_expr_minit(void)
 	expr_handlers.get_debug_info = expr_get_debug_info;
 	expr_handlers.get_gc = expr_get_gc;
 	expr_handlers.get_constructor = expr_get_constructor;
+#if PHP_VERSION_ID < 80400
+	expr_handlers.read_property = expr_read_property;
+	expr_handlers.write_property = expr_write_property;
+	expr_handlers.has_property = expr_has_property;
+	expr_handlers.unset_property = expr_unset_property;
+	expr_handlers.get_property_ptr_ptr = expr_get_property_ptr_ptr;
+#endif
 
 	INIT_CLASS_ENTRY(ce, "Skein\\Expression", class_Skein_Expression_methods);
 	ps_ce_expression = zend_register_internal_class_ex(&ce, NULL);
