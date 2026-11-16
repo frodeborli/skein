@@ -12,6 +12,13 @@ foreach (Skein\backends()['ggml'] as $d) {
     $x = new Skein\Input('x', Buffers\DType::Float32, [2]);
     try { rules_compute(new Skein\Project(backend: 'ggml', options: ['device' => $d]), new Skein\Cast($x, Buffers\DType::Int64), ['x' => Buffers\Tensor::fromArray([1.5, 1e10], Buffers\DType::Float32)]); echo "Int64 beyond 32 bits: no error\n"; }
     catch (Throwable $e) { echo 'Int64 beyond 32 bits: ', get_class($e), ': ', $e->getMessage(), "\n"; }
+    // Bool -> Int32 converts as it is (0 or 1): no temporaries (regression: the wrap of a float cast made several full-size ones for Any()/All()
+    // over every gradient, 1.5 GB more on a 0.6B model's training step)
+    $pm = new Skein\Project(backend: 'ggml', options: ['device' => $d]);
+    $gb = new Skein\Graph(['y' => new Skein\Cast(new Skein\Cast(new Skein\Input('b', Buffers\DType::Float32, [1 << 20]), Buffers\DType::Bool), Buffers\DType::Int32)]);
+    $yb = $pm->compute($gb, ['b' => Buffers\Tensor::fromArray(array_map(fn($i) => $i % 3 ? 0.0 : -2.5, range(0, (1 << 20) - 1)), Buffers\DType::Float32)])[0]->to(Buffers\CpuDevice::get())->toArray();
+    $w = array_values($pm->memory($gb))[0]['working'];
+    echo 'cast Bool to Int32: ', $yb[0] === 1 && $yb[1] === 0 && array_sum($yb) === 349526 ? 'ok' : 'wrong', ', ', $w <= 2 * 4 * (1 << 20) ? 'no temporaries' : "working memory $w bytes", "\n";
     $out[$d] = ob_get_clean();
 }
 echo count(array_unique($out)) === 1 ? "every device:\n" . reset($out) : print_r($out, true);
@@ -38,3 +45,4 @@ operand read-only: ok
 input transposed: ok
 operand transposed: ok
 Int64 beyond 32 bits: ValueError: cast(): a value does not fit int64 as ggml holds it (32 bits) (1 of them); this run's results are not valid
+cast Bool to Int32: ok, no temporaries

@@ -58,7 +58,7 @@ $vocab = $model->outputs['logits']->shape[2];
 // next token = the first index of the largest logit of the last position, computed on top of the model's output
 $last = new Reshape(new Slice($model->outputs['logits'], [[0, 1], [-1, null], [null, null]]), [$vocab]);
 // topk(.., 1): the first index of the largest logit (the lower index wins ties, as argmax)
-$outputs = ['next' => new Cast(new Reshape(new Skein\TopkIndices($last, 1, 0), []), DType::Int32)];
+$outputs = ['next' => new Cast(new Reshape((new Skein\Topk($last, 1, 0))->indices, []), DType::Int32)];
 for ($l = 0; $l < $layers; $l++) {
     foreach (['key', 'value'] as $kv) {
         $outputs["present.$l.$kv"] = $model->outputs["present.$l.$kv"];

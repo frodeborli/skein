@@ -99,7 +99,7 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | pinv | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
 | pow | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
 | prod | ok 13 | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 |
-| qr | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 5 | ok 6 | ok 5 | ok 6 | ok 5 |
+| qr | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
 | reciprocal | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
 | remainder | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 |
 | repeat_interleave | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |

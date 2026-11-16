@@ -1843,7 +1843,8 @@ bool Tr::step(uint32_t i)
 				int64_t xne[4] = { x->ne[0], x->ne[1], x->ne[2], x->ne[3] };
 				x = select(ggml_add(g, nan01(x), ggml_step(g, ggml_scale_bias(g, ggml_abs(g, x), 1.0f, -FLT_MAX))), filled(xne, 0.0f), x, xne);
 			}
-			if (!from_int && O(0).dt != SK_BOOL) x = ggml_trunc(g, x);
+			if (O(0).dt == SK_BOOL) { r = as_dt(x, dt); break; }   /* (0 or 1: as it is; no temporaries for Any()/All() over every gradient) */
+			if (!from_int) x = ggml_trunc(g, x);
 			if (bits > 32 || dt == SK_UINT32) {   /* (held as I32: a value outside its range cannot be held; an error after the run, as for an input) */
 				int64_t xne[4] = { x->ne[0], x->ne[1], x->ne[2], x->ne[3] };
 				ggml_tensor *hi = ggml_step(g, ggml_scale_bias(g, x, 1.0f / 2147483648.0f, -1.0f + 1.0f / 16777216.0f));   /* x >= 2^31 */
