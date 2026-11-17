@@ -97,6 +97,10 @@ carries the review's flags (`tools/api-inventory-flags.php`), marked **Flag:**. 
 9. The remaining backend strings (eager, findNonFinite, Trainer, the precision tools): take a `Project` instead?
 10. `Expression::value()` beside `compute()`/`getTensor()`, and `Graph::eager()` beside `Skein\eager()`: keep both, or one each?
 11. Magic properties (`Rng`, `CausalLM`, `Generator`): real properties instead?
+12. Round 67: the Generator option `embedInGraph` and `CausalLM::decoder()`'s `$embedInGraph` are superseded for plain tables by libskein's
+    lookup-table rule (a table the graph only looks rows up in stays in host memory, for every graph). They still have one use: a
+    block-quantised table (GGUF), whose rows the rule does not copy yet. Deprecate them once it does, or keep `embeds` as the way to feed
+    embeddings made elsewhere (a vision encoder's)? Nothing is renamed or removed.
 
 <!-- the listing below is written by tools/api-inventory.php -->
 
@@ -2192,7 +2196,7 @@ A decoder-only language model built by hand from its weights: the base of the ar
 | method | `hiddenSize(): int` | — |
 | abstract method | `stateSpec(int $maxLen): array` | — |
 | method | `inPlaceStates(): array` | The states that a step writes over the memory it read them from (the key/value caches: attention_kv updates them in place where the backend can): the other states are written to a second set of tensors, so that the new state does not ove... |
-| abstract method | `decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0, int $slots = 0): Graph` | The model over T new tokens at `position` (T symbolic: 1 .. |
+| abstract method | `decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0, int $slots = 0): Graph` | The model over T new tokens at `position` (T symbolic: 1 .. **Flag:** deprecation candidate (round 67): $embedInGraph false is superseded for plain tables by the lookup-table rule (tables only looked up in stay in host memory); still needed for block-quantised (GGUF) tables. Question 12 |
 | method | `forward(int $seqLen, int $batch = 0): Graph` | The graph of $seqLen tokens from the start with the logits of every one (training, scoring): input `tokens` (Int64 [seqLen]); outputs `logits` (Float32 [seqLen, vocab]) and `next`. |
 | method | `trainable(?Buffers\DType $compute = null, Buffers\DType $master = DType::Float32): static` | A copy of this model whose weights can be trained: the same checkpoint, its weights as values that training updates (parameters()) instead of constants. |
 | method | `parameters(): array` | The trainable weights of a model from trainable(): name => current value (training writes the new values into these tensors). |
@@ -2220,7 +2224,7 @@ Runs a model over one graph, CausalLM::decoder(): the prompt goes through it a c
 | property | `readonly int $maxLen` | — |
 | method | `__get(string $name): int` | — **Flag:** magic properties: not visible to reflection or an IDE |
 | method | `__isset(string $name): bool` | — |
-| method | `__construct(models\CausalLM $model, int $maxLen = 2048, array $options = [])` | The model's runtime is the generator's: its project runs the step graph, under the model's settings (CausalLM::__construct(): name, rank, slots, batching, max_batch, prefer, matmul precision ...). |
+| method | `__construct(models\CausalLM $model, int $maxLen = 2048, array $options = [])` | The model's runtime is the generator's: its project runs the step graph, under the model's settings (CausalLM::__construct(): name, rank, slots, batching, max_batch, prefer, matmul precision ...). **Flag:** deprecation candidate (round 67): the option embedInGraph is superseded for plain tables by the lookup-table rule; still needed for block-quantised (GGUF) tables. Question 12 |
 | method | `graph(): Graph` | the step graph it runs (Graph::memory(), Graph::reside(): its weights are the model's, shared with its other graphs) |
 | method | `stats(): array` | the statistics of the graph it runs (Project::stats(): its plans, dynamic batching) |
 | method | `settings(): array` | The settings this generator runs under, resolved: the model's as its step graph has them in the project (Project::settings(): batching, max_batch, max_batch_tokens, prefer, matmul_precision, deterministic, fused_kernels), with each pipel... |

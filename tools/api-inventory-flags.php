@@ -90,6 +90,8 @@ return [
     'Skein\models\Generator' => 'the class is named Generator and generate() returns PHP\'s \Generator: both in one signature',
     'Skein\models\Generator::__get' => 'magic properties: not visible to reflection or an IDE',
     'Skein\models\Generator::step' => 'bool $logits: a flag argument that changes what is computed',
+    'Skein\models\CausalLM::decoder' => 'deprecation candidate (round 67): $embedInGraph false is superseded for plain tables by the lookup-table rule (tables only looked up in stay in host memory); still needed for block-quantised (GGUF) tables. Question 12',
+    'Skein\models\Generator::__construct' => 'deprecation candidate (round 67): the option embedInGraph is superseded for plain tables by the lookup-table rule; still needed for block-quantised (GGUF) tables. Question 12',
     'Skein\models\CausalLM::__get' => 'magic properties: not visible to reflection or an IDE',
     'Skein\models\CausalLM::$adapter' => 'untyped public property',
     'Skein\models\Qwen3_5' => 'an underscore in a class name (the model_type qwen3_5); the other model classes are final or not without a pattern (Llama, Gemma3, Qwen3Moe open; Qwen3_5 final)',
