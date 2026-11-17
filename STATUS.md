@@ -47,7 +47,7 @@ RTX 3090 (`runs/r67/gates.out.models`):
 
 The README's 35.8 tok/s for the 27B is from round 37. The gates since round 63 measure 33.4 to 34.0. The cause of the difference has not been investigated.
 
-Under the default `prefer: 'speed'`, ggml-cuda's products of GGUF weights are not run-to-run identical; that is their contract, and runs are deterministic only when asked (`deterministic: true`, or `prefer: 'accuracy'`). In round 68's memory gate (`runs/r68/gates.out`), Llama-3.2-1B Q4_K_M produced different greedy tokens in two runs of the same plan. With `deterministic: true`, 18 of 18 runs were identical.
+Under the default `prefer: 'speed'`, ggml-cuda's products of GGUF weights are not run-to-run identical; that is their contract, and runs are deterministic only when asked (`deterministic: true`, or `prefer: 'accuracy'`). In round 68's memory gate (`runs/r68/gates.out`), Llama-3.2-1B Q4_K_M produced different greedy tokens in two runs of the same plan. With `deterministic: true`, every row of the rerun gave identical tokens (`runs/r68/memory-rerun.out`).
 
 Not supported: chat templates, vision towers, WordPiece and Unigram tokenizers ([README-PHP.md, "Known gaps"](README-PHP.md#known-gaps)).
 
