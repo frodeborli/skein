@@ -59,6 +59,12 @@ function run_rules(Skein\Project $p, bool $f64 = true, bool $wide_ints = true): 
         rules_line('cast Float64 to BFloat16 rounds once', rules_compute($p, new Cast($xd, DType::BFloat16), ['d' => Tensor::fromArray($tv, DType::Float64)]),
             [1.0078125, 1.0078125, -1.0078125, -1.0078125, 1.0, 1.015625]);
     }
+    /* max and min of rows that are all -inf, +inf or -FLT_MAX, beside other rows (regression: ggml-cuda's argmax gave index -1 for such a row,
+     * and max/min read another row's value) */
+    $xr = new Input('xr', DType::Float32, [4, 2]);
+    $rows = [[-INF, -INF], [1.5, -2.25], [INF, INF], [-3.4028234663852886e38, -3.4028234663852886e38]];
+    rules_line('max and min of rows of infinities', rules_compute($p, new Concat([new Skein\Max($xr, 1), -new Skein\Max(-$xr, 1)], 0), ['xr' => Tensor::fromArray($rows, DType::Float32)]),
+        [-INF, 1.5, INF, -3.4028234663852886e38, -INF, -2.25, INF, -3.4028234663852886e38]);
     /* a constant (full(), a weak scalar) of Float16 or BFloat16 rounded once from the double, not through the nearest Float32 (regression: ggml rounded twice) */
     $hb = new Input('hb', DType::BFloat16, [2]);
     $hh = new Input('hh', DType::Float16, [2]);

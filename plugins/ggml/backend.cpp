@@ -557,6 +557,14 @@ enum { AUX_ROWS, AUX_MASK, AUX_POS32, AUX_SLOT_ROWS, AUX_SLOT_MASK };   /* (AUX_
 /* attention_kv with slots: a view of a pool at row b's slot, its offset set before each run (slot * stride) */
 struct SlotView { ggml_tensor *view; int32_t slot_step; int64_t b; size_t stride; };
 
+/* ggml_argmax, the index never -1: ggml-cuda starts from -FLT_MAX with -1 and keeps only a larger value, so a row of -inf (or of -FLT_MAX) gave
+ * index -1, and a take at it read the row before (min() of a row of +inf on ggml-cuda: another row's value); every value of such a row is
+ * the largest, the first is index 0 */
+static ggml_tensor *argmax0(ggml_context *g, ggml_tensor *t)
+{
+	return ggml_cast(g, ggml_relu(g, ggml_cast(g, ggml_argmax(g, t), GGML_TYPE_F32)), GGML_TYPE_I32);
+}
+
 /* a constant of dtype dt as the Float32 ggml computes with: rounded once to dt (a Float16 or BFloat16 constant from a double is not rounded
  * through the nearest Float32 first: 1 + 2^-8 + 2^-30 is BFloat16 1 + 2^-7, not 1) */
 static float once(double c, int dt)
@@ -1477,14 +1485,14 @@ bool Tr::argmax(uint32_t i)
 		for (int64_t c = 1024; c >= 64 && !C; c /= 2) if (n % c == 0 && n / c >= 2) C = c;
 		ggml_tensor *base = ggml_scale(g, ggml_arange(g, 0.0f, (float)rows, 1.0f), (float)n);   /* [rows]: each row's first position */
 		if (!C) {
-			ggml_tensor *a = ggml_argmax(g, r);
+			ggml_tensor *a = argmax0(g, r);
 			return { a, ggml_reshape_2d(g, ggml_add(g, base, ggml_cast(g, a, GGML_TYPE_F32)), 1, rows) };
 		}
 		int64_t Rn = n / C;
-		ggml_tensor *a1 = ggml_argmax(g, ggml_reshape_2d(g, r, C, Rn * rows));   /* [Rn * rows] I32: within each part */
+		ggml_tensor *a1 = argmax0(g, ggml_reshape_2d(g, r, C, Rn * rows));   /* [Rn * rows] I32: within each part */
 		ggml_tensor *at_ = ggml_add(g, ggml_scale(g, ggml_arange(g, 0.0f, (float)(Rn * rows), 1.0f), (float)C), ggml_cast(g, a1, GGML_TYPE_F32));   /* their positions, exact in Float32 */
 		ggml_tensor *best = ggml_get_rows(g, ggml_reshape_2d(g, r, 1, n * rows), ggml_cast(g, at_, GGML_TYPE_I32));   /* [1, Rn * rows] */
-		ggml_tensor *a2 = ggml_argmax(g, ggml_reshape_2d(g, best, Rn, rows));   /* [rows]: the part within each row */
+		ggml_tensor *a2 = argmax0(g, ggml_reshape_2d(g, best, Rn, rows));   /* [rows]: the part within each row */
 		if (rows > 1) a2 = ggml_cast(g, ggml_add(g, ggml_cast(g, a2, GGML_TYPE_F32), ggml_scale(g, ggml_arange(g, 0.0f, (float)rows, 1.0f), (float)Rn)), GGML_TYPE_I32);
 		ggml_tensor *pos = ggml_get_rows(g, ggml_reshape_2d(g, at_, 1, Rn * rows), a2);   /* [1, rows] */
 		if (rows == 1) return { ggml_cast(g, ggml_reshape_1d(g, pos, 1), GGML_TYPE_I32), pos };
@@ -2458,7 +2466,7 @@ bool Tr::step(uint32_t i)
 		for (int a = 0; a < xn; a++) if (red[a]) axes[na++] = a;
 		for (int a = 0; a < xn; a++) { if (red[a]) n *= x.dims[a]; else kept *= x.dims[a]; }
 		ggml_tensor *t = ggml_reshape_2d(g, cont(permute(*this, f32(O(0).t), xn, axes, x.dims)), n, kept);
-		ggml_tensor *at_ = ggml_argmax(g, t);   /* [kept] I32 */
+		ggml_tensor *at_ = argmax0(g, t);   /* [kept] I32 */
 		r = ggml_get_rows(g, ggml_reshape_3d(g, t, 1, n, kept), ggml_reshape_2d(g, at_, 1, kept));   /* [1, 1, kept] */
 		{   /* a row with NaN: NaN, as the reference's max (ggml's argmax passes over NaN) */
 			int64_t nk[4] = { 1, kept, 1, 1 };
@@ -2894,7 +2902,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		if (fwd) {
 			ggml_tensor *r = runs(ggml_cross_entropy_loss(g, l, lab));
 			if (!r) {   /* mean(logsumexp(l) - l[target]) with ggml's operations: the row maximum by argmax */
-				ggml_tensor *am = ggml_argmax(g, l);
+				ggml_tensor *am = argmax0(g, l);
 				ggml_tensor *mx = ggml_reshape_2d(g, ggml_get_rows(g, ggml_reshape_3d(g, l, 1, V, N), ggml_reshape_2d(g, am, 1, N)), 1, N);
 				ggml_tensor *lse = ggml_add(g, ggml_log(g, ggml_sum_rows(g, ggml_exp(g, ggml_sub(g, l, rep(mx, l))))), mx);
 				ggml_tensor *pick = ggml_sum_rows(g, ggml_mul(g, l, lab));

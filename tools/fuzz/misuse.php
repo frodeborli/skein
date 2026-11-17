@@ -216,7 +216,8 @@ function misuse_cases(string $set): array
         if ($names) {
             /* wrong dtypes: one input at a time (two dtypes each in the full set) */
             foreach ($names as $j => $nm) foreach (array_slice(array_values(array_filter($dtypes, fn($d) => $d !== $ins[$nm]['dtype'])), ($id + $j) % 7, $full ? 2 : 1) as $d) {
-                $m = $ins; $m[$nm]['dtype'] = $d; $m[$nm]['kind'] = kind_of($d, $ins[$nm]['kind'] ?? 'n'); unset($m[$nm]['values']);
+                $m = $ins; $m[$nm]['dtype'] = $d; $m[$nm]['kind'] = kind_of($d, $ins[$nm]['kind'] ?? 'n');
+                if (!($c['op'] === 'set_rows' && $nm === 'i')) unset($m[$nm]['values']);   /* (set_rows(): its distinct indices kept; a repeated one writes one of its rows, which is not specified) */
                 $add('dtype', "$L | $nm as $d", 'value', fn($t) => op_run($c, $m, $t, $s0));
             }
             /* mismatched shapes: one input's shape changed (an axis longer, one dropped, one added) */
@@ -279,7 +280,8 @@ function misuse_cases(string $set): array
                 $add('index', "$L | $nm all $v ($how)", $exp, fn($t) => op_run($c, $m, $t, $s0, $w));
             }
             $m = $ins; $m[$nm]['kind'] = 'const:-1'; unset($m[$nm]['values']);
-            $add('index', "$L | $nm all -1 (from the end)", $c['op'] === 'set_rows' ? 'value' : 'value', fn($t) => op_run($c, $m, $t, $s0));
+            /* (set_rows(): every row to the last: a repeated index, one of its rows, which one is not specified) */
+            $add('index', "$L | $nm all -1 (from the end)", $c['op'] === 'set_rows' && array_product($s['shape']) > 1 ? 'any' : 'value', fn($t) => op_run($c, $m, $t, $s0));
         }
     }
 

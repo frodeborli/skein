@@ -23,6 +23,7 @@ cast Float32 to Int64: ok
 cast to Float32 rounds once: ok
 cast Int64 to BFloat16 rounds once: ok
 cast Float64 to BFloat16 rounds once: ok
+max and min of rows of infinities: ok
 a BFloat16 and a Float16 constant round once: ok
 float %: ok
 float Remainder: ok

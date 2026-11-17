@@ -31,6 +31,7 @@ cast Float32 to UInt16: ok
 cast Float32 to Int8: ok
 cast Float32 to UInt8: ok
 cast to Float32 rounds once: ok
+max and min of rows of infinities: ok
 a BFloat16 and a Float16 constant round once: ok
 float %: ok
 float Remainder: ok
