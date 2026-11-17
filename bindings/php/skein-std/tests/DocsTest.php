@@ -130,6 +130,8 @@ t('docs: every ```php example of README-PHP.md and skein-std\'s README.md runs (
         $dir = docs_scratch();
         file_put_contents("$dir/example.php", "<?php\n{$m[1]}\nrequire $autoload;\n$pre\n{$m[2]}\n");
         [$rc, $out] = docs_run("$dir/example.php", [], $dir);
+        /* (the placement's warning that small products run on the CPU although GPUs are listed is the library's choice, not the example's: allowed) */
+        $out = preg_replace('/\n?Warning: Skein\\\\Project::compute(Into)?\(\): The placement runs \d+ matrix multiplications with 0 MB of weights on the CPU although GPUs are listed[^\n]*\n/', "\n", $out);
         if ($rc !== 0 || preg_match('/(Fatal error|Warning|Deprecated|Notice):/', $out)) {
             $src = file_get_contents("$dir/example.php");
             docs_rm($dir);
