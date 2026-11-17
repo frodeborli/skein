@@ -1,7 +1,7 @@
 # Skein for PHP
 
 Skein is a tensor compute library: a C++ core with a C ABI (libskein), backend plugins loaded at run time, and bindings. This document covers the PHP
-binding (`ext-skein`, namespace `Skein\`) and the PHP model library on top of it (`skein-std`). Status: pre-release, Linux; macOS (Metal) is being brought up.
+binding (`ext-skein`, namespace `Skein\`) and the PHP model library on top of it (`skein-std`). Status: pre-release, Linux; macOS (Metal) is being brought up. [STATUS.md](STATUS.md) says in one page what works today, measured, and what is missing.
 
 The design in four sentences:
 - You build a lazy **expression graph** from a small set of **primitives**, plus a few **named operations** (attention, rms_norm, rope, ...).
