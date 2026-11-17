@@ -20,9 +20,21 @@ function docs_php(): array
 /** runs $file (with $argv) in $cwd: [exit code, stdout + stderr] */
 function docs_run(string $file, array $argv, string $cwd, int $timeout = 900, ?array $env = null): array
 {
-    $p = proc_open(['timeout', (string)$timeout, ...docs_php(), $file, ...$argv], [1 => ['pipe', 'w'], 2 => ['redirect', 1]], $pipes, $cwd, $env);
-    $out = stream_get_contents($pipes[1]);
-    return [proc_close($p), $out];
+    /* (the time limit kept here: macOS has no timeout(1)) */
+    $p = proc_open([...docs_php(), $file, ...$argv], [1 => ['pipe', 'w'], 2 => ['redirect', 1]], $pipes, $cwd, $env);
+    if (!is_resource($p)) throw new RuntimeException("cannot run $file");
+    stream_set_blocking($pipes[1], false);
+    $out = '';
+    $end = microtime(true) + $timeout;
+    while (true) {
+        $r = [$pipes[1]]; $w = $x = null;
+        if (stream_select($r, $w, $x, 1) > 0) { $chunk = fread($pipes[1], 65536); if ($chunk !== false) $out .= $chunk; }
+        if (feof($pipes[1])) break;
+        if (microtime(true) > $end) { proc_terminate($p, 9); $out .= "\n(killed after $timeout s)"; break; }
+    }
+    fclose($pipes[1]);
+    $rc = proc_close($p);
+    return [$rc, $out];
 }
 
 function docs_scratch(): string
