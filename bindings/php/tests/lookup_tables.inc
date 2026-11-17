@@ -62,3 +62,53 @@ function lt_run(string $backend, array $options, ?string $device): void
         echo get_class($e), ': ', $e->getMessage(), "\n";
     }
 }
+
+/* round 68: a block-quantised table (Q8_0, GGUF's layout) read through its conversion (Cast) and only looked up in: the front copies the
+ * blocks of the rows each run reads and dequantises them on the host, as libskein's conversion does (llama.cpp's values; the reference
+ * backend's), so the device never holds the table. A quantised table also read by a product stays with the work. */
+function lt_q8_table(int $rows, int $cols): Skein\Quantized
+{
+    $b = '';
+    for ($r = 0; $r < $rows; $r++) for ($k = 0; $k < $cols / 32; $k++) {
+        $b .= Buffer::fromString(pack('g', 0.01 + ($r % 7) * 0.003))->view(DType::Float32, [1])->convert(DType::Float16)->buffer->toString();
+        for ($j = 0; $j < 32; $j++) $b .= pack('c', (($r * 31 + $k * 7 + $j * 13) % 255) - 127);
+    }
+    return new Skein\Quantized(Buffer::fromString($b)->view(DType::UInt8, [strlen($b)]), 'q8_0', [$rows, $cols]);
+}
+
+function lt_quant_run(string $backend, array $options, ?string $device, bool $quantProducts = true): void
+{
+    $q = lt_q8_table(1000, 64);
+    $q2 = $quantProducts ? lt_q8_table(50, 64) : lt_table(50, 64, 2.0);   // (a backend without block-quantised products, XLA: a plain tied table)
+    $tok = new Input('tokens', DType::Int64, [4]);
+    $pos = new Input('pos', DType::Int64, [4]);
+    $x = new Take(new Cast($q, DType::Float16), $tok, 0) + new Take(new Cast($q2, DType::Float16), $pos, 0);
+    $g = new Graph(['h' => $x * 2.0, 'y' => new MatMul($x, new Transpose(new Cast($q2, DType::Float16), 0, 1))]);
+    $in = ['tokens' => Buffer::fromString(pack('q*', 3, 999, 0, -1))->view(DType::Int64, [4]), 'pos' => Buffer::fromString(pack('q*', 0, 1, 2, 49))->view(DType::Int64, [4])];
+    $host = fn($t) => $t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get());
+    $ref = (new Project(backend: 'reference'))->compute($g, $in)[0]->buffer->toString();
+    $res = $mem = [];
+    foreach (['host' => [], 'device' => ['lookup_tables' => 'device']] as $mode => $extra) {
+        $p = new Project(backend: $backend, options: $extra + $options);
+        try {
+            for ($r = 0; $r < 3; $r++) $out = $p->compute($g, $in);
+        } catch (Throwable $e) {
+            $res[$mode] = null;
+            echo "quantised, $mode: ", get_class($e), ' (', str_contains($e->getMessage(), 'Q8_0') ? 'the backend has no Q8_0' : $e->getMessage(), ")\n";
+            continue;
+        }
+        $res[$mode] = [$host($out[0])->buffer->toString(), $host($out[1])->buffer->toString()];
+        $mem[$mode] = array_sum(array_column($p->memory($g), 'weights'));
+        if ($mode === 'host') {
+            $st = $p->stats($g)['plans'][0]['lookups'] ?? [];
+            $ex = $p->explain($g);
+            echo 'quantised: ', count($st), " table on the host: {$st[0]['table']}, {$st[0]['bytes']} bytes, {$st[0]['rows_read']} rows read, {$st[0]['bytes_sent']} bytes sent (Float16 rows)\n";
+            echo str_contains($ex, '(50 x 64 ' . ($quantProducts ? 'Q8_0, 3.3 KB' : 'Float32, 12.5 KB') . ') is on ' . $device . ' with the work: the graph also reads it in a') ? "quantised: the table also read by a product stays with the work\n" : "explain MISSING\n$ex\n";
+            echo $res['host'][0] === $ref ? "quantised: as the reference bit for bit\n" : "quantised: DIFFERS from the reference\n";
+        }
+    }
+    if ($res['device'] !== null) {
+        echo $res['host'] === $res['device'] ? "quantised: identical bit for bit with lookup_tables: \"device\"\n" : "quantised: DIFFER with lookup_tables: \"device\"\n";
+        if ($mem['device'] > 0) echo 'quantised: weights on the device: ', $mem['device'] - $mem['host'], " bytes fewer (the table: 68000)\n";
+    }
+}

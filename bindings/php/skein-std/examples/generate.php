@@ -5,8 +5,8 @@
  *   php examples/generate.php <model-dir> "prompt" [--tokens=50] [--dtype=float32|float16|bfloat16] [--device=ggml-cuda:0] [--maxlen=2048]
  *                             [--temperature=0.7 --top-p=0.9 --top-k=40 --seed=1] [--ids] [--embed-on-host] [--chat] [--prefill=16]
  *
- * --device picks the ggml device (default: the first one the ggml plugin has, else the reference backend on the CPU), --embed-on-host looks the
- * embedding rows up in PHP (a plain table stays in host memory without it: libskein's lookup-table rule; this is for block-quantised GGUF tables), --prefill the prompt tokens per run (default 512). Needs ext-buffers, ext-skein and, for speed, libskein's ggml plugin.
+ * --device picks the ggml device (default: the first one the ggml plugin has, else the reference backend on the CPU), --embed-on-host (deprecated:
+ * the Generator's embedInGraph) looks the embedding rows up in PHP; every table only looked up in stays in host memory without it, --prefill the prompt tokens per run (default 512). Needs ext-buffers, ext-skein and, for speed, libskein's ggml plugin.
  */
 require __DIR__ . '/../vendor/autoload.php';
 

@@ -18,7 +18,7 @@
 #include <stdarg.h>
 #include <math.h>
 
-uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *const *params, bool reshaped, bool *take);
+uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *const *params, bool front, bool *take);
 
 /* the bytes of n elements (sub-byte dtypes such as int4 are packed) */
 static uint64_t elems_bytes(uint64_t n, int dt)
@@ -834,33 +834,52 @@ static int32_t lookup_input(const sk_program *p, int32_t i)
 
 /* Round 67 (Frode's rule): the tables the program only looks rows up in. take[i] (nsteps entries) is set for each TAKE step i whose table is
  * a captured tensor in host memory (params NULL: wherever it is) that the program uses for nothing else: every use of it is a take along
- * axis 0 whose indices are a program input (or reshapes of one), and no such take is itself a program output. Graph analysis alone: no
- * names, no sizes, no estimate. A table also read by anything else (tied input and output embeddings: the lm_head's product) is not one.
- * reshaped: indices may be reshapes of an input (a front: the rows are gathered from the input as it is); the planner takes inputs as they are
- * (a reshape would be a step of some stage, its value handed back to the host). Returns the number of such takes. */
-uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *const *params, bool reshaped, bool *take)
+ * axis 0 whose indices are a program input, and no such take is itself a program output. Graph analysis alone: no names, no sizes, no
+ * estimate. A table also read by anything else (tied input and output embeddings: the output's product) is not one.
+ * front (a single backend's front, placement.cpp): the indices may also be reshapes of an input (the rows are gathered from the input as it
+ * is), and the table may be read through a conversion, a cast that only such takes read (round 68: a block-quantised table, GGUF's, is
+ * dequantised that way; the front converts the rows it copies). The planner takes inputs as they are and tables as they are (a reshape or a
+ * cast would be a step of some device stage). Returns the number of such takes. */
+static bool lookup_take(const sk_program *p, const bool *is_out, uint32_t i, int32_t table, bool front)
 {
-	uint8_t *bad = ecalloc(p->nparams + 1, 1), *used = ecalloc(p->nparams + 1, 1);
+	const sk_step *s = &p->steps[i], *t = &p->steps[table];
+	int ax;
+
+	if (s->kind != SK_STEP_OP || s->op != SKOP_TAKE || s->noperands != 2 || s->operands[0] != table || s->operands[1] == table || s->niv < 1 || is_out[i] || t->ndim < 1) return false;
+	ax = (int)s->iv[0];
+	if (ax < 0) ax += t->ndim;
+	return ax == 0 && (front ? lookup_input(p, s->operands[1]) >= 0 : p->steps[s->operands[1]].kind == SK_STEP_INPUT);
+}
+
+uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *const *params, bool front, bool *take)
+{
+	uint8_t *bad = ecalloc(p->nparams + 1, 1), *used = ecalloc(p->nparams + 1, 1), *direct = ecalloc(p->nparams + 1, 1), *cbad = ecalloc(p->nsteps + 1, 1), *cused = ecalloc(p->nsteps + 1, 1);
 	bool *is_out = ecalloc(p->nsteps + 1, 1);
 	uint32_t n = 0;
 
 	for (uint32_t k = 0; k < p->noutputs; k++) is_out[p->outputs[k]] = true;
+	/* the casts of a captured tensor that only lookups read */
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step *s = &p->steps[i];
+		for (uint32_t j = 0; j < s->noperands; j++) {
+			int32_t o = s->operands[j];
+			if (p->steps[o].kind != SK_STEP_OP || p->steps[o].op != SKOP_CAST) continue;
+			cused[o] = 1;
+			if (!(j == 0 && lookup_take(p, is_out, i, o, front))) cbad[o] = 1;
+		}
+	}
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		const sk_step *s = &p->steps[i];
 		take[i] = false;
 		if (s->kind == SK_STEP_PARAM && is_out[i] && s->index >= 0 && (uint32_t)s->index < p->nparams) bad[s->index] = 1;
 		for (uint32_t j = 0; j < s->noperands; j++) {
 			const sk_step *o = &p->steps[s->operands[j]];
-			bool ok;
-			int ax;
 
 			if (o->kind != SK_STEP_PARAM || o->index < 0 || (uint32_t)o->index >= p->nparams) continue;
 			used[o->index] = 1;
-			ax = s->kind == SK_STEP_OP && s->op == SKOP_TAKE && s->niv >= 1 ? (int)s->iv[0] : -1;
-			if (ax < 0 && o->ndim > 0) ax += o->ndim;
-			ok = s->kind == SK_STEP_OP && s->op == SKOP_TAKE && j == 0 && s->noperands == 2 && ax == 0 && o->ndim >= 1 && !is_out[i]
-				&& s->operands[1] != s->operands[0] && (reshaped ? lookup_input(p, s->operands[1]) >= 0 : p->steps[s->operands[1]].kind == SK_STEP_INPUT);
-			if (!ok) bad[o->index] = 1;
+			if (j == 0 && lookup_take(p, is_out, i, s->operands[j], front)) { direct[o->index] = 1; continue; }
+			if (front && s->kind == SK_STEP_OP && s->op == SKOP_CAST && s->noperands == 1 && cused[i] && !cbad[i] && !is_out[i] && s->ndim == o->ndim) continue;
+			bad[o->index] = 1;
 		}
 	}
 	for (uint32_t k = 0; k < p->nparams; k++) {
@@ -870,14 +889,26 @@ uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *con
 
 		if (bad[k] || !used[k]) { bad[k] = 1; continue; }
 		if (params && (!t || !param_on_host(t))) { bad[k] = 1; continue; }
-		/* (whole elements: a row of a packed or block-quantised table is copied with its format's own layout, which this does not do yet) */
-		if (t && (sk_dtype_from_dlpack(t->dl_tensor.dtype, &dt) != SK_OK || sk_dtype_describe(dt, &di) != SK_OK || di.size == 0 || di.block_elems)) bad[k] = 1;
+		if (!t) continue;
+		if (sk_dtype_from_dlpack(t->dl_tensor.dtype, &dt) != SK_OK || sk_dtype_describe(dt, &di) != SK_OK) { bad[k] = 1; continue; }
+		/* rows copied as they are: whole elements; read through a cast, also rows of whole blocks (a block-quantised table, converted per row).
+		 * Packed sub-byte formats (int4 ...) are not copied by row */
+		if (di.size == 0) {
+			int64_t row = 1;
+			for (int a = 1; a < t->dl_tensor.ndim; a++) row *= t->dl_tensor.shape[a];
+			if (direct[k] || !di.block_elems || row % (int64_t)di.block_elems) bad[k] = 1;
+		}
 	}
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		const sk_step *s = &p->steps[i];
-		if (s->kind == SK_STEP_OP && s->op == SKOP_TAKE && s->noperands == 2 && p->steps[s->operands[0]].kind == SK_STEP_PARAM && !bad[p->steps[s->operands[0]].index]) { take[i] = true; n++; }
+		int32_t tb;
+		if (s->kind != SK_STEP_OP || s->op != SKOP_TAKE || s->noperands != 2) continue;
+		tb = s->operands[0];
+		if (front && p->steps[tb].kind == SK_STEP_OP && p->steps[tb].op == SKOP_CAST && cused[tb] && !cbad[tb] && p->steps[tb].noperands == 1) tb = p->steps[tb].operands[0];
+		else if (!lookup_take(p, is_out, i, tb, front)) continue;
+		if (p->steps[tb].kind == SK_STEP_PARAM && !bad[p->steps[tb].index]) { take[i] = true; n++; }
 	}
-	efree(bad); efree(used); efree(is_out);
+	efree(bad); efree(used); efree(direct); efree(cbad); efree(cused); efree(is_out);
 	return n;
 }
 

@@ -7,6 +7,7 @@ pjrt: a table the graph only looks rows up in stays in host memory, a table also
 require __DIR__ . '/../lookup_tables.inc';
 $d = Skein\backends()['pjrt'][0];
 lt_run('pjrt', [], $d);
+lt_quant_run('pjrt', [], $d, false);   // (XLA has no block-quantised dtype: the front makes the quantised lookup runnable there, the table on the device is not)
 ?>
 --EXPECT--
 1 table on the host: 1000 x 64 Float32, 256000 bytes, 3 runs, 12 rows, 3072 bytes sent, for the device
@@ -17,3 +18,7 @@ explain: E3 with the work (computed indices)
 results: identical bit for bit
 weights on the device: the backend does not say its plans' memory
 ValueError: take(): index 1000 is out of bounds for axis 0 with size 1000
+quantised: 1 table on the host: 1000 x 64 Q8_0, 68000 bytes, 12 rows read, 1536 bytes sent (Float16 rows)
+quantised: the table also read by a product stays with the work
+quantised: as the reference bit for bit
+quantised, device: ValueError (the backend has no Q8_0)

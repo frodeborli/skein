@@ -9,8 +9,9 @@ use Skein\{Cast, Contiguous, Full, Graph, Reshape};
  * recurrent states) and the fixed input tensors, and writes every run's new state over the old one with computeInto() (no allocation per token). On a device (ggml) the
  * states and the small inputs live in its memory, and only the next token id (or the K candidates, or the logits) comes back.
  *
- * Options: backend ('ggml' by default when the plugin is there, else 'reference'; 'pjrt'), device ('ggml-cuda:0', 'ggml-vulkan:0': the first ggml device by default), embedInGraph (false: the Generator looks the embedding rows up
- * itself and gives the graph `embeds`; a plain table stays in host memory anyway, libskein's lookup-table rule (round 67): this is for block-quantised tables, GGUF's), sampleK (K > 0: the graph also picks the K highest logits on the device, and greedy and sampled decoding both use them: only K numbers
+ * Options: backend ('ggml' by default when the plugin is there, else 'reference'; 'pjrt'), device ('ggml-cuda:0', 'ggml-vulkan:0': the first ggml device by default), embedInGraph (deprecated since round 68:
+ * false makes the Generator look the embedding rows up itself and give the graph `embeds`; libskein's lookup-table rule keeps every table the graph only looks
+ * rows up in, block-quantised ones too, in host memory without it, with the same tokens. It still works, with an E_USER_DEPRECATED notice), sampleK (K > 0: the graph also picks the K highest logits on the device, and greedy and sampled decoding both use them: only K numbers
  * and K token ids come back per token; sampling is then limited to the K most likely tokens), prefillChunk (the tokens of the prompt per run, default 512, at most maxLen: halved
  * when a chunk does not fit in the device's memory; 1 feeds the prompt token by token, which is never the default), threads, and any other backend option (Project::add()'s options).
  * Chunks and steps run the same graph, so its weights are on the device once. A backend that compiles per shape (pjrt) sees few sizes:
@@ -186,6 +187,9 @@ final class Generator
         else $this->tuneAt[$backend . ':' . ($options['device'] ?? (\Skein\backends()[$backend][0] ?? 'cpu'))] = $options['device'] ?? '0';
         $this->model = $model;
         $this->embedInGraph = $options['embedInGraph'] ?? true;
+        if (!$this->embedInGraph) {
+            trigger_error("The Generator option embedInGraph is deprecated: a table the step graph only looks rows up in stays in host memory without it (libskein's lookup-table rule, block-quantised tables included); leave it out", E_USER_DEPRECATED);
+        }
         if ($backend === 'ggml') {   // the states, the token and the position live on its device
             $this->device = self::deviceOf('ggml', $options['device'] ?? (\Skein\backends()['ggml'][0] ?? throw new \RuntimeException('The ggml plugin has no device')));
         }

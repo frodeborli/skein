@@ -4,7 +4,7 @@
  * numerics 'auto', sampleK 8, as tools/bench-qwen27b.php; MTP=k in the environment: speculative decoding with k drafts, the AWQ checkpoint only):
  *   php skein_gguf.php <file.gguf | model dir> <device> decode <tokens> [maxlen]       greedy decoding of the baseline prompt: tok/s (the last three quarters), first token, ids
  *   php skein_gguf.php <file.gguf> <device> prefill <length> [chunk]       a prompt of <length> tokens fed twice (reset between), then one token: the second run's prompt tok/s and time to first token
- * The embedding row is looked up on the host (embedInGraph false: llama.cpp keeps token_embd off the GPU too; ggml-cuda has no GET_ROWS for Q4_K).
+ * The embedding row is looked up on the host (libskein's lookup-table rule, round 68: llama.cpp keeps token_embd off the GPU too; ggml-cuda has no GET_ROWS for Q4_K).
  */
 require (getenv('SKEIN_STD') ?: __DIR__ . '/../../../bindings/php/skein-std') . '/vendor/autoload.php';
 use Buffers\DType;
@@ -18,7 +18,7 @@ $tok = $awq ? Skein\tokenizers\load($file) : $model->weights->tokenizer();
 $prompt = $tok->encode($base['prompt']);
 $mtp = (int)(getenv('MTP') ?: 0);
 $opts = $awq ? ['backend' => 'ggml', 'device' => $device] + ($mtp > 0 ? ['mtp' => $mtp] : ['sampleK' => 8])
-    : ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false];
+    : ['backend' => 'ggml', 'device' => $device];
 if ($mode === 'decode') {
     $gen = new Skein\models\Generator($model, (int)($argv[5] ?? ($n + 64)), $opts);
     $tLoad = microtime(true) - $t0;

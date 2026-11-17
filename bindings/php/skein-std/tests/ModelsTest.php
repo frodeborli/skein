@@ -320,3 +320,19 @@ t('round 67: a language model\'s token embedding, a table the step graph only lo
         }
     }
 });
+
+t('round 68: the Generator option embedInGraph is deprecated (the lookup-table rule keeps tables only looked up in, block-quantised ones too, in host memory): false still gives the same tokens, with an E_USER_DEPRECATED notice; leaving it out gives none', function () {
+    $m = load(__DIR__ . '/data/qwen3_5-tiny', project: P());
+    $notes = [];
+    set_error_handler(function (int $no, string $msg) use (&$notes) { $notes[] = [$no, $msg]; return true; }, E_USER_DEPRECATED);
+    try {
+        $old = iterator_to_array((new Skein\models\Generator($m, 32, ['backend' => 'reference', 'embedInGraph' => false]))->generate([5, 17, 3], 6), false);
+        $n = count($notes);
+        $new = iterator_to_array((new Skein\models\Generator($m, 32, ['backend' => 'reference']))->generate([5, 17, 3], 6), false);
+    } finally {
+        restore_error_handler();
+    }
+    check($old === $new, 'the same tokens: ' . json_encode($old) . ' ' . json_encode($new));
+    check($n === 1 && $notes[0][0] === E_USER_DEPRECATED && str_contains($notes[0][1], 'embedInGraph is deprecated'), 'one deprecation notice: ' . json_encode($notes));
+    check(count($notes) === 1, 'none without the option: ' . json_encode($notes));
+});

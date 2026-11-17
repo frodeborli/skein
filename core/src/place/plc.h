@@ -166,7 +166,7 @@ typedef struct {
 } pl_plan_out;
 
 bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen);
-uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *const *params, bool reshaped, bool *take);   /* round 67: the takes of tables only looked up in (nsteps entries) */
+uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *const *params, bool front, bool *take);   /* round 67: the takes of tables only looked up in (nsteps entries) */
 void pl_place_free(pl_plan_out *o);
 void pl_place_report(const pl_place_in *in, const pl_plan_out *o, smart_str *s);
 /* the plan in plain words, one line each (what lives where and why), for Graph::placement()['explain'] */

@@ -1325,8 +1325,10 @@ uint64_t dl_bytes(const DLManagedTensorVersioned *t);
 
 /* the rows ix of the table tab (axis 0) in host memory, as a new host tensor of `shape` (nd dimensions; NULL: ix's dimensions, then the row's):
  * the indices are read where they are (moved to host memory when they are on a device). *rows_out: the rows copied */
-sk_status gather_rows(const DLManagedTensorVersioned *tab, const DLManagedTensorVersioned *ix, const int64_t *shape, int nshape, DLManagedTensorVersioned **out, uint64_t *rows_out)
+sk_status gather_rows(const DLManagedTensorVersioned *tab, const DLManagedTensorVersioned *ix, const int64_t *shape, int nshape, DLManagedTensorVersioned **out, uint64_t *rows_out, int to_dtype = -1)
 {
+	/* to_dtype >= 0: each row converted to it as it is copied (round 68: a table read through a cast, a block-quantised one dequantised as
+	 * libskein's conversion does it, llama.cpp's values; the reference backend's cast) */
 	DLManagedTensorVersioned *moved = nullptr;
 	if (!ix) return pfail(SK_E_INTERNAL, "placement: the indices of a host gather are not available");
 	if (!device_is_host(ix->dl_tensor.device)) { if (sk_transfer(nullptr, ix, "cpu", &moved) != SK_OK) return last_status(); ix = moved; }
@@ -1339,7 +1341,10 @@ sk_status gather_rows(const DLManagedTensorVersioned *tab, const DLManagedTensor
 	for (int a = 1; a < tab->dl_tensor.ndim; a++) rowelems *= tab->dl_tensor.shape[a];
 	for (int a = 0; a < ix->dl_tensor.ndim; a++) n *= ix->dl_tensor.shape[a];
 	int nd = shape ? nshape : ix->dl_tensor.ndim + tab->dl_tensor.ndim - 1;
-	if (nd > SK_MAX_NDIM || ti.size == 0) { if (moved) moved->deleter(moved); return pfail(SK_E_VALUE, "placement: a gather of this shape or dtype cannot run in place"); }
+	sk_dtype odt = to_dtype >= 0 ? (sk_dtype)to_dtype : tdt;
+	sk_dtype_info oi;
+	sk_dtype_describe(odt, &oi);
+	if (nd > SK_MAX_NDIM || oi.size == 0 || (ti.size == 0 && (!ti.block_elems || rowelems % ti.block_elems || to_dtype < 0))) { if (moved) moved->deleter(moved); return pfail(SK_E_VALUE, "placement: a gather of this shape or dtype cannot run in place"); }
 	std::vector<int64_t> id((size_t)(n ? n : 1));
 	{   /* the indices, contiguous, as int64 */
 		int64_t idx[SK_MAX_NDIM] = { 0 }, off = 0, acc = 1, strd[SK_MAX_NDIM];
@@ -1353,8 +1358,8 @@ sk_status gather_rows(const DLManagedTensorVersioned *tab, const DLManagedTensor
 		}
 	}
 	HostOut *h = new HostOut();
-	size_t rowbytes = (size_t)rowelems * ti.size;
-	h->mem = (uint8_t *)malloc((size_t)n * rowbytes + 1);
+	size_t rowbytes = (size_t)sk_dtype_bytes(tdt, rowelems), outbytes = (size_t)rowelems * oi.size;
+	h->mem = (uint8_t *)malloc((size_t)n * outbytes + 1);
 	const uint8_t *tb = (const uint8_t *)tab->dl_tensor.data + tab->dl_tensor.byte_offset;
 	for (int64_t k = 0; k < n; k++) {
 		int64_t r = id[k] < 0 ? id[k] + rows : id[k];
@@ -1362,7 +1367,8 @@ sk_status gather_rows(const DLManagedTensorVersioned *tab, const DLManagedTensor
 			free(h->mem); delete h; if (moved) moved->deleter(moved);
 			return pfail(SK_E_VALUE, "take(): index %" PRId64 " is out of bounds for axis 0 with size %" PRId64, id[k], rows);
 		}
-		memcpy(h->mem + (size_t)k * rowbytes, tb + (size_t)r * rowbytes, rowbytes);
+		if (odt == tdt) memcpy(h->mem + (size_t)k * outbytes, tb + (size_t)r * rowbytes, rowbytes);
+		else sk_convert(tdt, tb + (size_t)r * rowbytes, 1, odt, h->mem + (size_t)k * outbytes, 1, rowelems);
 	}
 	if (shape) for (int a = 0; a < nd; a++) h->shape[a] = shape[a];
 	else {
@@ -1374,7 +1380,9 @@ sk_status gather_rows(const DLManagedTensorVersioned *tab, const DLManagedTensor
 	h->m.version.major = DLPACK_MAJOR_VERSION; h->m.version.minor = DLPACK_MINOR_VERSION;
 	h->m.manager_ctx = h; h->m.deleter = host_out_deleter;
 	h->m.dl_tensor.data = h->mem; h->m.dl_tensor.device = { kDLCPU, 0 };
-	h->m.dl_tensor.ndim = nd; h->m.dl_tensor.dtype = tab->dl_tensor.dtype; h->m.dl_tensor.shape = h->shape;
+	h->m.dl_tensor.ndim = nd; h->m.dl_tensor.shape = h->shape;
+	if (odt == tdt) h->m.dl_tensor.dtype = tab->dl_tensor.dtype;
+	else if (sk_dtype_to_dlpack(odt, &h->m.dl_tensor.dtype) != SK_OK) { free(h->mem); delete h; return pfail(SK_E_VALUE, "placement: a gather into a dtype without a DLPack code"); }
 	*out = &h->m;
 	if (rows_out) *rows_out = (uint64_t)n;
 	return SK_OK;
@@ -2127,7 +2135,7 @@ sk_status placement_split(void *plan, const DLManagedTensorVersioned *const *inp
 
 struct LookupFront {
 	SubProg sub;                               /* what the backend compiles */
-	struct Take { int32_t step, param, input; std::vector<int64_t> shape; };   /* per input of sub that is a lookup: the program's take, its table, the input of its indices */
+	struct Take { int32_t step, param, input, dtype = -1; std::vector<int64_t> shape; };   /* dtype >= 0: the rows converted to it (a table read through a cast) */   /* per input of sub that is a lookup: the program's take, its table, the input of its indices */
 	std::vector<int32_t> in_take;              /* per input of sub: an index into takes, or -1 (a program input) */
 	std::vector<int32_t> in_index;             /* per input of sub: the program input (-1: a lookup) */
 	std::vector<Take> takes;
@@ -2202,7 +2210,9 @@ LookupFront *lookup_front_make(BackendRec *be, const sk_program *p, const DLMana
 		if (!take[src]) return nullptr;   /* (only the takes are left out) */
 		LookupFront::Take t;
 		t.step = src;
-		t.param = p->steps[st.operands[0]].index;
+		int32_t tab = st.operands[0];
+		if (p->steps[tab].kind == SK_STEP_OP && p->steps[tab].op == SKOP_CAST) { t.dtype = p->steps[tab].dtype; tab = p->steps[tab].operands[0]; }   /* (read through a cast: the rows converted) */
+		t.param = p->steps[tab].index;
 		int32_t ix = st.operands[1];
 		while (p->steps[ix].kind == SK_STEP_OP && p->steps[ix].op == SKOP_RESHAPE) ix = p->steps[ix].operands[0];
 		t.input = p->steps[ix].index;
@@ -2258,7 +2268,7 @@ sk_status lookup_front_prepare(LookupFront *f, const DLManagedTensorVersioned *c
 		auto t0 = std::chrono::steady_clock::now();
 		DLManagedTensorVersioned *rows = nullptr;
 		uint64_t n = 0;
-		sk_status st = gather_rows(params[tk.param], ins[tk.input], tk.shape.empty() ? nullptr : tk.shape.data(), (int)tk.shape.size(), &rows, &n);
+		sk_status st = gather_rows(params[tk.param], ins[tk.input], tk.shape.empty() ? nullptr : tk.shape.data(), (int)tk.shape.size(), &rows, &n, tk.dtype);
 		if (st != SK_OK) return st;
 		r->rows.push_back(rows);
 		r->ins.push_back(rows);
@@ -2315,8 +2325,11 @@ std::string lookup_kept_words(const sk_program *p, const DLManagedTensorVersione
 	std::set<int32_t> seen;
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		const sk_step &st = p->steps[i];
-		if (st.kind != SK_STEP_OP || st.op != SKOP_TAKE || st.noperands != 2 || p->steps[st.operands[0]].kind != SK_STEP_PARAM) continue;
-		int32_t k = p->steps[st.operands[0]].index;
+		if (st.kind != SK_STEP_OP || st.op != SKOP_TAKE || st.noperands != 2) continue;
+		int32_t tstep = st.operands[0];   /* (the table, or a cast of it: a block-quantised table is read through its dequantisation) */
+		if (p->steps[tstep].kind == SK_STEP_OP && p->steps[tstep].op == SKOP_CAST && p->steps[tstep].noperands == 1) tstep = p->steps[tstep].operands[0];
+		if (p->steps[tstep].kind != SK_STEP_PARAM) continue;
+		int32_t k = p->steps[tstep].index;
 		const DLManagedTensorVersioned *t = params[k];
 		if (!t || !seen.insert(k).second) continue;
 		std::string what = tensor_what(t), why;
@@ -2327,7 +2340,10 @@ std::string lookup_kept_words(const sk_program *p, const DLManagedTensorVersione
 			for (uint32_t j = 0; j < p->nsteps && why.empty(); j++) {
 				const sk_step &u = p->steps[j];
 				for (uint32_t q = 0; q < u.noperands && why.empty(); q++) {
-					if (u.operands[q] != st.operands[0]) continue;
+					int32_t o = u.operands[q];
+					bool via_cast = p->steps[o].kind == SK_STEP_OP && p->steps[o].op == SKOP_CAST && p->steps[o].noperands == 1 && p->steps[o].operands[0] == tstep;
+					if (o != tstep && !via_cast) continue;
+					if (o == tstep && u.kind == SK_STEP_OP && u.op == SKOP_CAST && u.noperands == 1) continue;   /* (its conversion: what reads that counts) */
 					if (u.kind == SK_STEP_OP && u.op == SKOP_TAKE && q == 0) {
 						int32_t ix = u.operands[1];
 						while (p->steps[ix].kind == SK_STEP_OP && p->steps[ix].op == SKOP_RESHAPE) ix = p->steps[ix].operands[0];
@@ -2337,7 +2353,7 @@ std::string lookup_kept_words(const sk_program *p, const DLManagedTensorVersione
 					why = std::string("the graph also reads it in a ") + (u.kind == SK_STEP_OP && u.op == SKOP_EXTERNAL && u.name ? u.name : u.kind == SK_STEP_OP ? pl_op_name(u.op) : "value") + " (a weight used for more than lookups, such as tied input and output embeddings, stays with the work)";
 				}
 			}
-			if (why.empty()) why = device_is_host(t->dl_tensor.device) ? "it is not a table of whole elements in one piece (a packed, block-quantised or strided tensor)" : "it is already in device memory";
+			if (why.empty()) why = device_is_host(t->dl_tensor.device) ? "it is not a table of whole elements or whole blocks per row in one piece (a packed sub-byte, block-quantised but read without a conversion, or strided tensor)" : "it is already in device memory";
 		}
 		s += "A table looked up in (" + what + ", " + lk_bytes((double)dl_bytes(t)) + ") is on " + device + " with the work: " + why + ".\n";
 	}

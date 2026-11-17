@@ -762,7 +762,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		auto it = ctx->plans->m.find(key);
 		if (it != ctx->plans->m.end()) { it->second->hits++; return it->second; }
 	}
-	if (!supports(be, &prog->p, why, sizeof why)) {
+	if (!supports(be, front ? lookup_front_program(front.get()) : &prog->p, why, sizeof why)) {   /* (with a front: what the backend compiles, without the lookups) */
 		for (const sk_step &s : prog->steps) {
 			if (s.kind == SK_STEP_OP && s.op == SKOP_EXTERNAL) {
 				char why[200];
