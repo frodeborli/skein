@@ -20,8 +20,9 @@ function product_speeds(string $backend, array $options = [], int $reps = 7): ar
 {
     $p = new \Skein\Project(backend: $backend, options: $options);
     $median = function (array $v): float { sort($v); return $v[intdiv(count($v), 2)]; };
-    /* ns of one product of n x n in $dt: [ns, the Float32 result of one product] (null: the target cannot) */
-    $time = function (int $n, \Buffers\DType $dt) use ($p, $median, $reps): array {
+    /* ns of one product of n x n in $dt: the time of 1 + $k products less that of 1, over $k: [ns, the Float32 result of one product] (null:
+     * the target cannot) */
+    $time = function (int $n, \Buffers\DType $dt, int $k = 4) use ($p, $median, $reps): array {
         $v = [];
         for ($i = 0; $i < 2 * $n; $i++) $v[] = sin($i * 0.37) * 0.5;
         $row = pack('g*', ...$v);   /* (row i: the values from i on, so no PHP array of n * n numbers: 128 MB at 2048) */
@@ -44,19 +45,23 @@ function product_speeds(string $backend, array $options = [], int $reps = 7): ar
             return [$median($t), $out];
         };
         [$t1, $out] = $run(1);
-        [$t5] = $run(5);
-        return [max(($t5 - $t1) / 4, 1.0), $out];
+        [$tk] = $run(1 + $k);
+        return [max(($tk - $t1) / $k, 1.0), $out];
     };
     $n = 512;
+    $t = 2e6;
     try {
         while (($t = $time($n, \Buffers\DType::Float32)[0]) < 2e6 && $n < 2048) $n *= 2;
     } catch (\Throwable) {
     }
+    /* products enough for 20 ms of difference: a run's own jitter (a busy host: milliseconds) stays small beside it (regression: with every
+     * core busy a 3090's Float16 measured at a quarter of Float32's speed, from the 4 products of under a millisecond each) */
+    $k = (int)min(32, max(4, ceil(2e7 / $t)));
     $want = null;
     $out = [];
     foreach (['Float32', 'Float16', 'BFloat16'] as $name) {
         try {
-            [$ns, $r] = $time($n, constant(\Buffers\DType::class . "::$name"));
+            [$ns, $r] = $time($n, constant(\Buffers\DType::class . "::$name"), $k);
             $host = $r->buffer->device->hostAccessible ? $r : $r->to(\Buffers\CpuDevice::get());
             $all = $host->buffer->toString();
             $vals = [];
