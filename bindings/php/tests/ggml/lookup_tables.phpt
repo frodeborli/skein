@@ -36,12 +36,21 @@ echo 'ggml-cpu:0: ', isset($p->stats($g)['plans'][0]['lookups']) ? 'a front' : '
 $gpus = array_values(array_filter(Skein\backends()['ggml'], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc') && !isset($unified[$d])));
 if ($gpus) {
     $gpu = $gpus[0];
+    // two tables looked up side by side (a token and a position embedding): one host stage before the work, both lookups computed (regression:
+    // consecutive host lookups shared a stage, of which only the last was computed; and a lookup in the middle of the program cut the work
+    // on the GPU into a stage before it and one after it)
     $p = new Skein\Project(backend: 'auto', options: ['devices' => ["ggml:$gpu", 'ggml:ggml-cpu:0']]);
-    $g = new Skein\Graph(['y' => new Skein\MatMul(new Skein\Take($e1, new Skein\Input('t', Buffers\DType::Int64, [2]), 0), lt_table(64, 64, 4.0))]);
-    $p->compute($g, ['t' => Buffers\Buffer::fromString(pack('q*', 1, 2))->view(Buffers\DType::Int64, [2])]);
+    $x = new Skein\Input('x', Buffers\DType::Float32, [2, 64]);
+    $h = new Skein\Tanh($x) + new Skein\Take($e1, new Skein\Input('t', Buffers\DType::Int64, [2]), 0) + new Skein\Take(lt_table(32, 64, 5.0), new Skein\Input('q', Buffers\DType::Int64, [2]), 0);
+    $g = new Skein\Graph(['y' => new Skein\MatMul($h, lt_table(64, 64, 4.0))]);
+    $in = ['t' => Buffers\Buffer::fromString(pack('q*', 1, 2))->view(Buffers\DType::Int64, [2]), 'q' => Buffers\Buffer::fromString(pack('q*', 31, 0))->view(Buffers\DType::Int64, [2]), 'x' => lt_table(2, 64, 6.0)];
+    $ref = (new Skein\Project(backend: 'reference'))->compute($g, $in)[0]->jsonSerialize();
+    for ($r = 0; $r < 2; $r++) $got = @$p->compute($g, $in)[0]->to(Buffers\CpuDevice::get())->jsonSerialize();
+    $d = 0.0; foreach ($ref as $i => $row) foreach ($row as $j => $v) $d = max($d, abs($v - $got[$i][$j]));
     $pl = $p->placement($g);
-    echo 'placed: ', count($pl['lookups']), ' table looked up on the host, ', $pl['lookups'][0]['rows_read'], ' rows read; ', str_contains(implode("\n", $pl['explain']), 'A table only looked up in (250.0 KB) stays in host memory') ? 'explain says why' : 'explain MISSING: ' . implode("\n", $pl['explain']), "\n";
-} else echo "placed: 1 table looked up on the host, 2 rows read; explain says why\n";
+    $host = count(array_filter($pl['stages'], fn($s) => $s['host_in_place']));
+    echo 'placed: ', count($pl['lookups']), ' tables looked up on the host in ', $host, ' stage before ', count($pl['stages']) - $host, ' of the work, ', implode(' and ', array_column($pl['lookups'], 'rows_read')), ' rows read; as the reference: ', $d < 1e-3 ? 'yes' : "NO ($d)", '; ', str_contains(implode("\n", $pl['explain']), 'A table only looked up in (250.0 KB) stays in host memory') ? 'explain says why' : 'explain MISSING: ' . implode("\n", $pl['explain']), "\n";
+} else echo "placed: 2 tables looked up on the host in 1 stage before 1 of the work, 4 and 4 rows read; as the reference: yes; explain says why\n";
 ?>
 --EXPECT--
 1 table on the host: 1000 x 64 Float32, 256000 bytes, 3 runs, 12 rows, 3072 bytes sent, for the device
@@ -54,4 +63,4 @@ weights on the device: 256000 bytes fewer (E1: 256000)
 indices on the device: the same
 ValueError: take(): index 1000 is out of bounds for axis 0 with size 1000
 ggml-cpu:0: no front (host memory)
-placed: 1 table looked up on the host, 2 rows read; explain says why
+placed: 2 tables looked up on the host in 1 stage before 1 of the work, 4 and 4 rows read; as the reference: yes; explain says why

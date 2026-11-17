@@ -18,6 +18,8 @@
 #include <stdarg.h>
 #include <math.h>
 
+uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *const *params, bool reshaped, bool *take);
+
 /* the bytes of n elements (sub-byte dtypes such as int4 are packed) */
 static uint64_t elems_bytes(uint64_t n, int dt)
 {
@@ -155,14 +157,19 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 		}
 		{
 			int32_t *head = emalloc((p->nsteps + 1) * sizeof(int32_t)), *tail = emalloc((p->nsteps + 1) * sizeof(int32_t)), *next = emalloc((p->nsteps + 1) * sizeof(int32_t));
+			/* round 67: the lookups in tables kept in host memory first (they read a captured tensor and an input, nothing computed): one host stage
+			 * before the work, not a stage boundary wherever the program happens to look a table up */
+			bool *lk = ecalloc(p->nsteps + 1, 1);
+			if (in->params && !in->lookups_on_device) pl_lookup_only(p, in->params, false, lk);
 			for (uint32_t i = 0; i < p->nsteps; i++) { head[i] = tail[i] = next[i] = -1; c->step_pos[i] = -1; }
 			for (uint32_t i = 0; i < p->nsteps; i++) if (pulled[i]) { int32_t a = anchor[i]; if (tail[a] < 0) head[a] = (int32_t)i; else next[tail[a]] = (int32_t)i; tail[a] = (int32_t)i; }
+			for (uint32_t i = 0; i < p->nsteps; i++) if (lk[i] && !pulled[i] && op_in_list(&p->steps[i]) && !(in->off && in->off[i])) { c->step_pos[i] = (int32_t)c->n; c->op_step[c->n++] = (int32_t)i; }
 			for (uint32_t i = 0; i < p->nsteps; i++) {
-				if (pulled[i]) continue;
+				if (pulled[i] || c->step_pos[i] >= 0) continue;
 				if (op_in_list(&p->steps[i]) && !(in->off && in->off[i])) { c->step_pos[i] = (int32_t)c->n; c->op_step[c->n++] = (int32_t)i; }
 				for (int32_t x = head[i]; x >= 0; x = next[x]) { c->step_pos[x] = (int32_t)c->n; c->op_step[c->n++] = x; }
 			}
-			efree(head); efree(tail); efree(next);
+			efree(head); efree(tail); efree(next); efree(lk);
 		}
 		efree(readers); efree(pulled_by); efree(anchor); efree(pulled);
 	}
@@ -829,8 +836,9 @@ static int32_t lookup_input(const sk_program *p, int32_t i)
  * a captured tensor in host memory (params NULL: wherever it is) that the program uses for nothing else: every use of it is a take along
  * axis 0 whose indices are a program input (or reshapes of one), and no such take is itself a program output. Graph analysis alone: no
  * names, no sizes, no estimate. A table also read by anything else (tied input and output embeddings: the lm_head's product) is not one.
- * Returns the number of such takes. */
-uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *const *params, bool *take)
+ * reshaped: indices may be reshapes of an input (a front: the rows are gathered from the input as it is); the planner takes inputs as they are
+ * (a reshape would be a step of some stage, its value handed back to the host). Returns the number of such takes. */
+uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *const *params, bool reshaped, bool *take)
 {
 	uint8_t *bad = ecalloc(p->nparams + 1, 1), *used = ecalloc(p->nparams + 1, 1);
 	bool *is_out = ecalloc(p->nsteps + 1, 1);
@@ -851,7 +859,7 @@ uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *con
 			ax = s->kind == SK_STEP_OP && s->op == SKOP_TAKE && s->niv >= 1 ? (int)s->iv[0] : -1;
 			if (ax < 0 && o->ndim > 0) ax += o->ndim;
 			ok = s->kind == SK_STEP_OP && s->op == SKOP_TAKE && j == 0 && s->noperands == 2 && ax == 0 && o->ndim >= 1 && !is_out[i]
-				&& s->operands[1] != s->operands[0] && lookup_input(p, s->operands[1]) >= 0;
+				&& s->operands[1] != s->operands[0] && (reshaped ? lookup_input(p, s->operands[1]) >= 0 : p->steps[s->operands[1]].kind == SK_STEP_INPUT);
 			if (!ok) bad[o->index] = 1;
 		}
 	}
@@ -962,7 +970,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 		/* round 67: a table the program only looks rows up in stays in host memory and is looked up there, whatever its size and whatever
 		 * the devices hold (a rule, not the estimate's choice); the option lookup_tables: "device" keeps such tables with the work */
 		lookup = ecalloc(p->nsteps + 1, 1);
-		if (in->params && !in->lookups_on_device) pl_lookup_only(p, in->params, lookup);
+		if (in->params && !in->lookups_on_device) pl_lookup_only(p, in->params, false, lookup);
 		for (uint32_t q = 0; q < c.n; q++) {
 			const sk_step *s = &p->steps[c.op_step[q]];
 			uint32_t m = all;
@@ -1873,7 +1881,7 @@ void pl_place_explain(const pl_place_in *in, const pl_plan_out *o, smart_str *s)
 	}
 	{   /* tables looked up in place in host memory: the ones only looked up in by the rule (round 67), others because no GPU holds every weight */
 		bool *lk = ecalloc(p->nsteps + 1, 1);
-		if (in->params && !in->lookups_on_device) pl_lookup_only(p, in->params, lk);
+		if (in->params && !in->lookups_on_device) pl_lookup_only(p, in->params, false, lk);
 		for (uint32_t i = 0; o->host_take && i < p->nsteps; i++) {
 			const sk_step *t = &p->steps[i];
 			if (!o->host_take[i] || t->noperands < 1 || p->steps[t->operands[0]].kind != SK_STEP_PARAM) continue;
