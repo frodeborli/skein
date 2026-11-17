@@ -818,6 +818,61 @@ static bool param_on_host(const DLManagedTensorVersioned *t)
 
 #define HOST_TAKE_MIN (16ull << 20)
 
+/* the indices of a lookup: a program input, or reshapes of one (the same elements in the same order); -1: computed from something else */
+static int32_t lookup_input(const sk_program *p, int32_t i)
+{
+	while (p->steps[i].kind == SK_STEP_OP && p->steps[i].op == SKOP_RESHAPE && p->steps[i].noperands >= 1) i = p->steps[i].operands[0];
+	return p->steps[i].kind == SK_STEP_INPUT ? i : -1;
+}
+
+/* Round 67 (Frode's rule): the tables the program only looks rows up in. take[i] (nsteps entries) is set for each TAKE step i whose table is
+ * a captured tensor in host memory (params NULL: wherever it is) that the program uses for nothing else: every use of it is a take along
+ * axis 0 whose indices are a program input (or reshapes of one), and no such take is itself a program output. Graph analysis alone: no
+ * names, no sizes, no estimate. A table also read by anything else (tied input and output embeddings: the lm_head's product) is not one.
+ * Returns the number of such takes. */
+uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *const *params, bool *take)
+{
+	uint8_t *bad = ecalloc(p->nparams + 1, 1), *used = ecalloc(p->nparams + 1, 1);
+	bool *is_out = ecalloc(p->nsteps + 1, 1);
+	uint32_t n = 0;
+
+	for (uint32_t k = 0; k < p->noutputs; k++) is_out[p->outputs[k]] = true;
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step *s = &p->steps[i];
+		take[i] = false;
+		if (s->kind == SK_STEP_PARAM && is_out[i] && s->index >= 0 && (uint32_t)s->index < p->nparams) bad[s->index] = 1;
+		for (uint32_t j = 0; j < s->noperands; j++) {
+			const sk_step *o = &p->steps[s->operands[j]];
+			bool ok;
+			int ax;
+
+			if (o->kind != SK_STEP_PARAM || o->index < 0 || (uint32_t)o->index >= p->nparams) continue;
+			used[o->index] = 1;
+			ax = s->kind == SK_STEP_OP && s->op == SKOP_TAKE && s->niv >= 1 ? (int)s->iv[0] : -1;
+			if (ax < 0 && o->ndim > 0) ax += o->ndim;
+			ok = s->kind == SK_STEP_OP && s->op == SKOP_TAKE && j == 0 && s->noperands == 2 && ax == 0 && o->ndim >= 1 && !is_out[i]
+				&& s->operands[1] != s->operands[0] && lookup_input(p, s->operands[1]) >= 0;
+			if (!ok) bad[o->index] = 1;
+		}
+	}
+	for (uint32_t k = 0; k < p->nparams; k++) {
+		const DLManagedTensorVersioned *t = params ? params[k] : NULL;
+		sk_dtype dt;
+		sk_dtype_info di;
+
+		if (bad[k] || !used[k]) { bad[k] = 1; continue; }
+		if (params && (!t || !param_on_host(t))) { bad[k] = 1; continue; }
+		/* (whole elements: a row of a packed or block-quantised table is copied with its format's own layout, which this does not do yet) */
+		if (t && (sk_dtype_from_dlpack(t->dl_tensor.dtype, &dt) != SK_OK || sk_dtype_describe(dt, &di) != SK_OK || di.size == 0 || di.block_elems)) bad[k] = 1;
+	}
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step *s = &p->steps[i];
+		if (s->kind == SK_STEP_OP && s->op == SKOP_TAKE && s->noperands == 2 && p->steps[s->operands[0]].kind == SK_STEP_PARAM && !bad[p->steps[s->operands[0]].index]) { take[i] = true; n++; }
+	}
+	efree(bad); efree(used); efree(is_out);
+	return n;
+}
+
 /* Plans the placement. false: err says why (a ValueError is thrown by the caller). */
 static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 {
@@ -827,6 +882,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 	pl_prof pr[32], pr_host;
 	uint32_t nd = 0;
 	bool *is_output = ecalloc(p->nsteps + 1, 1), *host_take = ecalloc(p->nsteps + 1, 1);
+	bool *lookup = NULL;
 	int32_t *stage_of_pos = NULL;
 	uint64_t group_cap[32], group_ws[32], usable[32];
 	int group[32];
@@ -903,10 +959,19 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 			for (uint32_t k = 0; k < p->nparams; k++) wall += c.param_bytes[k];
 			for (uint32_t d = 0; d < nd; d++) if (devs[d].dev->kind != PL_CPU && (devs[d].usable == UINT64_MAX || devs[d].usable >= wall + wall / 10)) gpu_holds_all = true;
 		}
+		/* round 67: a table the program only looks rows up in stays in host memory and is looked up there, whatever its size and whatever
+		 * the devices hold (a rule, not the estimate's choice); the option lookup_tables: "device" keeps such tables with the work */
+		lookup = ecalloc(p->nsteps + 1, 1);
+		if (in->params && !in->lookups_on_device) pl_lookup_only(p, in->params, lookup);
 		for (uint32_t q = 0; q < c.n; q++) {
 			const sk_step *s = &p->steps[c.op_step[q]];
 			uint32_t m = all;
 
+			if (lookup[c.op_step[q]]) {
+				host_take[c.op_step[q]] = true;
+				allow[q] = 1u << nd;
+				continue;
+			}
 			if (s->op == SKOP_TAKE && s->noperands >= 1 && p->steps[s->operands[0]].kind == SK_STEP_PARAM && in->params) {
 				const sk_step *tab = &p->steps[s->operands[0]];
 				int ax = (int)s->iv[0];
@@ -1225,6 +1290,7 @@ done:
 	if (bad) efree(bad);
 	if (tp) efree(tp);
 	if (host_take) efree(host_take);
+	if (lookup) efree(lookup);
 	efree(is_output);
 	pctx_free(&c);
 	return ok;
@@ -1805,11 +1871,17 @@ void pl_place_explain(const pl_place_in *in, const pl_plan_out *o, smart_str *s)
 		fmt_time(t1, sizeof t1, o->time_s);
 		if (nd) smart_str_append_printf(s, "The work runs %s%s; estimated %s per run.\n", nd == 1 ? "on " : "mostly on ", dv[best]->name, t1);
 	}
-	for (uint32_t i = 0; o->host_take && i < p->nsteps; i++) {   /* tables looked up in place in host memory */
-		const sk_step *t = &p->steps[i];
-		if (!o->host_take[i] || t->noperands < 1 || p->steps[t->operands[0]].kind != SK_STEP_PARAM) continue;
-		fmt_bytes(b1, sizeof b1, in->params ? tensor_bytes(in->params[p->steps[t->operands[0]].index]) : 0);
-		smart_str_append_printf(s, "An embedding table (%s) stays in host memory and is looked up there, once per token: only the rows it needs move.\n", b1);
+	{   /* tables looked up in place in host memory: the ones only looked up in by the rule (round 67), others because no GPU holds every weight */
+		bool *lk = ecalloc(p->nsteps + 1, 1);
+		if (in->params && !in->lookups_on_device) pl_lookup_only(p, in->params, lk);
+		for (uint32_t i = 0; o->host_take && i < p->nsteps; i++) {
+			const sk_step *t = &p->steps[i];
+			if (!o->host_take[i] || t->noperands < 1 || p->steps[t->operands[0]].kind != SK_STEP_PARAM) continue;
+			fmt_bytes(b1, sizeof b1, in->params ? tensor_bytes(in->params[p->steps[t->operands[0]].index]) : 0);
+			if (lk[i]) smart_str_append_printf(s, "A table only looked up in (%s) stays in host memory and is looked up there: only the rows each run reads go to the device (the graph uses the table for nothing else; the option lookup_tables: \"device\" keeps it with the work).\n", b1);
+			else smart_str_append_printf(s, "A table (%s) stays in host memory and is looked up there, once per token: no GPU holds every weight, and only the rows it needs move.\n", b1);
+		}
+		efree(lk);
 	}
 	for (uint32_t r = 0; r < o->nres; r++) { count[o->res[r].role]++; total[o->res[r].role] += o->res[r].bytes; }
 	for (uint32_t r = 0; r < o->nres; r++) {

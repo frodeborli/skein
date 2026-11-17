@@ -281,3 +281,42 @@ t('generator: a prompt of 400 tokens at prefer \'accuracy\' (exact Float32 produ
         check($got === $want, "$d: " . json_encode($got) . ' want ' . json_encode($want));
     }
 });
+
+t('round 67: a language model\'s token embedding, a table the step graph only looks rows up in (an untied model: qwen3_5-tiny), stays in host memory on every GPU device and on pjrt: the same tokens as with the table on the device (the option lookup_tables: "device"), prefill in chunks and one token at a time, a slot pool too; the device holds the table\'s bytes less, explain() says where it is and how often it is read. A tied model (llama-tiny: the table is also the output\'s product) is as before: the table stays on the device, explain() says why', function () {
+    $targets = [];
+    $unified = [];   // (a device that is host memory, Apple's GPUs: nothing to keep out)
+    foreach (Skein\devices() as $x) if ($x['host_accessible']) $unified[$x['backend'] . ':' . $x['name']] = true;
+    foreach (Skein\backends()['ggml'] ?? [] as $d) if (!str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc') && !isset($unified["ggml:$d"])) $targets[] = ['ggml', $d];
+    if (!empty(Skein\backends()['pjrt'])) $targets[] = ['pjrt', null];
+    if (!$targets) { echo "     (skipped: no device with memory of its own)\n"; return; }
+    foreach (['qwen3_5-tiny' => false, 'llama-tiny' => true] as $name => $tied) {
+        foreach ($targets as [$backend, $dev]) {
+            $at = $dev ?? $backend;
+            $runs = [];
+            foreach (['host' => [], 'device' => ['lookup_tables' => 'device']] as $mode => $extra) {
+                foreach ([null, 2] as $slots) {
+                    $proj = new Skein\Project();
+                    $m = load(__DIR__ . "/data/$name", project: $proj, slots: $slots, settings: ['matmulPrecision' => 'high']);
+                    $g = new Skein\models\Generator($m, 32, $extra + ['backend' => $backend, 'prefillChunk' => 2] + ($dev ? ['device' => $dev] : []));
+                    $runs[$mode][] = iterator_to_array($g->generate([5, 17, 3, 9, 1], 8), false);
+                    if ($slots === null) {
+                        $runs[$mode][] = [$g->step(7), $g->step(11)];
+                        $mem[$mode] = array_sum(array_map(fn($g) => array_sum(array_column($g['memory'], 'weights')), $proj->memory()['graphs']));
+                        $ex[$mode] = $proj->explain();
+                    }
+                }
+            }
+            check($runs['host'] === $runs['device'], "$name on $at: the tokens " . json_encode($runs['host']) . ' with the table in host memory, ' . json_encode($runs['device']) . ' on the device');
+            $bytes = 128 * 64 * 4;
+            if ($tied) {
+                check(!str_contains($ex['host'], 'only looked up in'), "$name on $at: tied, no table in host memory\n" . $ex['host']);
+                check(str_contains($ex['host'], "(128 x 64 Float32, 32.0 KB) is on") && str_contains($ex['host'], 'with the work: the graph also reads it in a'), "$name on $at: explain() says why the tied table stays\n" . $ex['host']);
+                if ($mem['device'] > 0) check($mem['device'] === $mem['host'], "$name on $at: tied, the same weights on the device ({$mem['host']}, {$mem['device']})");
+            } else {
+                check(preg_match('/A table only looked up in \(128 x 64 Float32, 32\.0 KB\) stays in host memory.*Measured over (\d+) runs: ([\d.]+) rows/', $ex['host'], $mm) === 1, "$name on $at: explain() names the table in host memory and its rate\n" . $ex['host']);
+                check(str_contains($ex['device'], '(128 x 64 Float32, 32.0 KB) is on') && str_contains($ex['device'], 'the option lookup_tables: "device" keeps it there'), "$name on $at: lookup_tables: \"device\" in explain()\n" . $ex['device']);
+                if ($mem['device'] > 0) check($mem['device'] - $mem['host'] === $bytes, "$name on $at: the device holds the table's $bytes bytes less: " . ($mem['device'] - $mem['host']));
+            }
+        }
+    }
+});

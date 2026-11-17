@@ -124,6 +124,7 @@ typedef struct {
 	pl_target *(*find)(void *ctx, const char *name);   /* a target by name (pins) */
 	const char *const *input_names;    /* optional, ninputs: the inputs' names (the explanation of the plan names them) */
 	bool no_apart;                     /* program-order stages only: nothing kept apart (the option keep_apart => false) */
+	bool lookups_on_device;            /* the option lookup_tables: "device": tables only looked up in stay with the work (round 67; default: host memory) */
 	const bool *off;                   /* internal (pl_place): nsteps, steps that another stage of the plan computes (the planner leaves them out) */
 	void (*probe)(void *ctx, pl_target *t);
 	void *ctx;
@@ -165,6 +166,7 @@ typedef struct {
 } pl_plan_out;
 
 bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen);
+uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *const *params, bool *take);   /* round 67: the takes of tables only looked up in (nsteps entries) */
 void pl_place_free(pl_plan_out *o);
 void pl_place_report(const pl_place_in *in, const pl_plan_out *o, smart_str *s);
 /* the plan in plain words, one line each (what lives where and why), for Graph::placement()['explain'] */

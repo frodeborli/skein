@@ -32,9 +32,12 @@ struct Prog {
 
 struct StateRef { const void *data; uint64_t bytes; DLDevice device; };   /* a tensor bound to a run, and where it is */
 
+struct LookupFront;
 struct Compiled {
 	BackendRec *be = nullptr;
 	void *plan = nullptr;
+	LookupFront *front = nullptr;              /* round 67: the tables only looked up in kept in host memory (placement.cpp): plan is of its program */
+	std::string lookup_kept;                   /* round 67: the tables looked up in that stay with the work on the device, and why (words, made at compile) */
 	std::shared_ptr<Prog> prog;
 	std::vector<sk_expr *> held;               /* the captured tensors a CONST_PARAMS plan was built from */
 	std::mutex ref_mu;
@@ -218,6 +221,7 @@ struct RunPrep {
 	std::vector<const DLManagedTensorVersioned *> ins;
 	std::vector<const DLManagedTensorVersioned *> params;
 	std::vector<const char *> names;           /* requested output names, for messages (the graph's strings) */
+	std::shared_ptr<struct FrontRun> fr;       /* a run through a lookup front: the backend's arrays and the rows looked up (held until the run completes) */
 };
 const BatchInfo &batch_info(sk_graph *g);
 bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens = nullptr, int stage = 0, const char *device = nullptr);
@@ -268,5 +272,22 @@ bool placement_specialises(const std::vector<std::string> &options);
 std::string placement_backend(const std::vector<std::string> &options);
 sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, const std::vector<std::string> &names, std::string &json);
 std::string profile_fingerprint();
+/* round 67 (placement.cpp): a program's tables only looked up in, kept in host memory for a backend whose device is not (a front: the program
+ * without those lookups, and the rows each run reads); NULL when there is none or the options say lookup_tables: "device" */
+struct FrontRun { std::vector<const DLManagedTensorVersioned *> params, ins; std::vector<sk_scalar> scalars; std::vector<DLManagedTensorVersioned *> rows; ~FrontRun(); };
+LookupFront *lookup_front_make(BackendRec *be, const sk_program *p, const DLManagedTensorVersioned *const *params, const std::vector<std::string> &options);
+void lookup_front_free(LookupFront *f);
+const sk_program *lookup_front_program(LookupFront *f);
+std::string lookup_front_key(const LookupFront *f);
+const DLManagedTensorVersioned *const *lookup_front_params(LookupFront *f);
+const char *const *lookup_front_param_paths(LookupFront *f);
+const uint64_t *lookup_front_param_offsets(LookupFront *f);
+sk_status lookup_front_prepare(LookupFront *f, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *ins, const sk_scalar *scalars, std::shared_ptr<FrontRun> &out);
+std::string lookup_front_words(const LookupFront *f);   /* a line per table: where, why, the reading rate measured */
+std::string lookup_front_json(const LookupFront *f);
+bool lookups_on_device(const std::vector<std::string> &options);
+std::string placement_lookup_words(void *plan);
+const sk_backend_device *backend_device(BackendRec *be, const std::vector<std::string> &options);
+std::string lookup_kept_words(const sk_program *p, const DLManagedTensorVersioned *const *params, const std::string &device, bool option_device);   /* the tables that stay with the work, and why */   /* a placed plan's tables looked up on the host, measured */
 
 } // namespace sk

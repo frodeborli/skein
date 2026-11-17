@@ -72,6 +72,7 @@ struct Dfs {
 Compiled::~Compiled()
 {
 	if (plan) be->b.free_plan(be->b.state, plan);
+	if (front) lookup_front_free(front);   /* (after the plan: it is of the front's program) */
 	for (auto &e : ref_plans) reference_backend.free_plan(nullptr, e.second);
 	for (sk_expr *e : held) release(e);
 }
@@ -748,6 +749,10 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 	key.append(pol.key());   /* (the resolved policy: a context's settings make their own plans) */
 	for (const std::string &o : options) if (o.compare(0, 13, "project_caps=") == 0 || o.compare(0, 14, "project_cache=") == 0) { key.push_back(0); key.append(o); }   /* (a project's budgets and cache: their own placement and plans) */
 	pol.apply(prog->p);
+	/* round 67: the tables the program only looks rows up in stay in host memory (a front: the backend compiles the program without those
+	 * lookups); the decision is part of the plan's key (it follows where the captured tensors are) */
+	std::unique_ptr<LookupFront, void (*)(LookupFront *)> front(be != &placer_rec && be->b.run != reference_backend.run ? lookup_front_make(be, &prog->p, prog->params.data(), options) : nullptr, lookup_front_free);
+	if (front) { key.push_back(0); key.append(lookup_front_key(front.get())); }
 	if (be->b.flags & SK_BACKEND_CONST_PARAMS) {   /* the plan holds the values of these very tensors */
 		key.push_back(0);
 		for (const DLManagedTensorVersioned *t : prog->params) tensor_identity(key, t);
@@ -775,15 +780,19 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		void *plan = nullptr;
 		sk_status st;
 
-		for (const std::string &o : options) opts.push_back(o.c_str());
+		for (const std::string &o : options) if (!front || o.compare(0, 14, "lookup_tables=") != 0) opts.push_back(o.c_str());
+		sk_program *cp = front ? (sk_program *)lookup_front_program(front.get()) : &prog->p;
 		if (be->b.flags & SK_BACKEND_CONST_PARAMS) {   /* only a backend that may bake them sees the captured tensors */
-			prog->p.params = prog->params.data();
-			prog->p.param_paths = prog->param_paths.data();
-			prog->p.param_offsets = prog->param_offsets.data();
+			cp->params = front ? lookup_front_params(front.get()) : prog->params.data();
+			cp->param_paths = front ? lookup_front_param_paths(front.get()) : prog->param_paths.data();
+			cp->param_offsets = front ? lookup_front_param_offsets(front.get()) : prog->param_offsets.data();
 		}
 		clear_error();
 		auto tc = std::chrono::steady_clock::now();
-		st = be->b.compile(be->b.state, &prog->p, opts.data(), opts.size(), &plan);
+		st = be->b.compile(be->b.state, cp, opts.data(), opts.size(), &plan);
+		cp->params = nullptr;
+		cp->param_paths = nullptr;
+		cp->param_offsets = nullptr;
 		if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] libskein: compile of %u steps by %s %.2f s\n", prog->p.nsteps, be->name.c_str(), std::chrono::duration<double>(std::chrono::steady_clock::now() - tc).count());
 		prog->p.params = nullptr;
 		prog->p.param_paths = nullptr;
@@ -798,6 +807,11 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		c->be = be;
 		c->plan = plan;
 		c->prog = prog;
+		c->front = front.release();
+		if (be != &placer_rec && be->b.run != reference_backend.run) {   /* (round 67: for explain(), the tables that stay on the device and why) */
+			const sk_backend_device *bd = backend_device(be, options);
+			if (bd && !bd->host_accessible) c->lookup_kept = lookup_kept_words(&prog->p, prog->params.data(), bd->name, lookups_on_device(options));
+		}
 		/* a CONST_PARAMS plan is shared by the graphs of the same structure and the same captured tensors (the plan cache): it holds those tensors, and
 		 * the expressions its program borrows (Prog::step_expr, read when the placer decomposes and infers sizes: another graph's call of placement()
 		 * after the graph that made the plan is gone read freed expressions) */
@@ -1543,6 +1557,11 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 	if (!nc) return SK_OK;
 	clear_error();
 	auto tr = std::chrono::steady_clock::now();
+	if (c->front) {   /* round 67: the rows the run looks up, from the tables in host memory */
+		if ((st = lookup_front_prepare(c->front, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), rp.fr)) != SK_OK) return st;
+		st = c->be->b.run(c->be->b.state, c->plan, rp.fr->params.data(), rp.fr->ins.data(), rp.fr->scalars.data(), outs);
+		rp.fr.reset();
+	} else
 	st = c->be->b.run(c->be->b.state, c->plan, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), outs);
 	if (st == SK_OK) { c->runs++; c->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tr).count(); }
 	if (st == SK_E_UNSUPPORTED && !builtin) {
@@ -2348,6 +2367,7 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 			runs ? (double)c->run_ns.load() / (double)runs / 1e6 : 0.0);
 		s += buf;
 		if (!c->policy.empty()) { s += ",\"policy\":"; s += c->policy; }
+		if (c->front) { s += ",\"lookups\":"; s += lookup_front_json(c->front); }
 		if (c->be->b.struct_size >= offsetof(sk_backend, plan_info) + sizeof(c->be->b.plan_info) && c->be->b.plan_info) {
 			char info[1024] = "";
 			c->be->b.plan_info(c->be->b.state, c->plan, info, sizeof info);

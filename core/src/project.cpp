@@ -2152,6 +2152,17 @@ SK_API sk_status sk_project_explain(sk_project *p, const sk_graph *recipe, char 
 				s += (parts.empty() ? std::string("nothing kept") : parts) + "; its next run brings them back)";
 			}
 			s += ", state " + gb(st) + (st_off ? " (" + (st_off >= st ? std::string("all of it") : gb(st_off)) + " moved to host memory; its next run brings it back)" : std::string()) + ", working memory " + gb(wk) + "\n";
+			{   /* round 67: its tables only looked up in, kept in host memory, with their reading rate as measured */
+				std::set<const Compiled *> cs;
+				for (auto &e : p->holders) {
+					if (e.second.name != kv.first.first || e.second.rank != kv.first.second) continue;
+					std::shared_ptr<Compiled> c = e.second.c.lock();
+					if (!c || !cs.insert(c.get()).second) continue;
+					std::string w = c->front ? lookup_front_words(c->front) : c->be == &placer_rec ? placement_lookup_words(c->plan) : std::string();
+					w += c->lookup_kept;
+					for (size_t a = 0, b2; a < w.size(); a = b2 + 1) { b2 = w.find('\n', a); if (b2 == std::string::npos) b2 = w.size(); s += "    " + w.substr(a, b2 - a) + "\n"; }
+				}
+			}
 		}
 	}
 	if (!p->arr.empty()) {

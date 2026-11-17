@@ -9,8 +9,8 @@ use Skein\{Cast, Contiguous, Full, Graph, Reshape};
  * recurrent states) and the fixed input tensors, and writes every run's new state over the old one with computeInto() (no allocation per token). On a device (ggml) the
  * states and the small inputs live in its memory, and only the next token id (or the K candidates, or the logits) comes back.
  *
- * Options: backend ('ggml' by default when the plugin is there, else 'reference'; 'pjrt'), device ('ggml-cuda:0', 'ggml-vulkan:0': the first ggml device by default), embedInGraph (false: the embedding rows are looked up on the host and given to the
- * graph, which keeps the embedding table out of GPU memory), sampleK (K > 0: the graph also picks the K highest logits on the device, and greedy and sampled decoding both use them: only K numbers
+ * Options: backend ('ggml' by default when the plugin is there, else 'reference'; 'pjrt'), device ('ggml-cuda:0', 'ggml-vulkan:0': the first ggml device by default), embedInGraph (false: the Generator looks the embedding rows up
+ * itself and gives the graph `embeds`; a plain table stays in host memory anyway, libskein's lookup-table rule (round 67): this is for block-quantised tables, GGUF's), sampleK (K > 0: the graph also picks the K highest logits on the device, and greedy and sampled decoding both use them: only K numbers
  * and K token ids come back per token; sampling is then limited to the K most likely tokens), prefillChunk (the tokens of the prompt per run, default 512, at most maxLen: halved
  * when a chunk does not fit in the device's memory; 1 feeds the prompt token by token, which is never the default), threads, and any other backend option (Project::add()'s options).
  * Chunks and steps run the same graph, so its weights are on the device once. A backend that compiles per shape (pjrt) sees few sizes:
@@ -233,7 +233,7 @@ final class Generator
         }
         $this->io = $model->setting('project') !== null ? null : $this->device;
         $dev = fn(Tensor $t) => $this->io ? $t->to($this->io) : $t;
-        $this->tokenT = $dev(self::scalar(0));
+        $this->tokenT = self::scalar(0);   // (host memory: a table only looked up in stays there, and libskein looks the rows up on the host before the run; a table on the device gets the 8 bytes uploaded with the run)
         $this->positionT = $dev(self::scalar(0));
         $this->nextT = $dev(self::scalar(0));
         if ($this->sampleK > 0) {
@@ -706,11 +706,11 @@ final class Generator
         return $this->run([$token], $logits);
     }
 
-    /** a device (or host) tensor of $n elements at a fixed address for runs of $n tokens */
+    /** a host tensor of $n elements at a fixed address for runs of $n tokens */
     private function tokensOf(int $n): Tensor
     {
         if ($n === 1) return $this->tokenT;
-        return $this->tokensBy[$n] ??= ($this->io ? self::scalar(0, $n)->to($this->io) : self::scalar(0, $n));
+        return $this->tokensBy[$n] ??= self::scalar(0, $n);
     }
 
     private function embedsOf(int $n): Tensor
