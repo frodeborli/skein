@@ -126,7 +126,7 @@ The implementation, and the defaults it chose where the design left a choice (ea
 - **Batching.** `Expression::compute()` from several fibers coalesces calls on the same Expression, or on Expressions built alike, into one
   run along a dimension named `batch` (the same rules as a Graph's dynamic batching).
 - *(default)* **Several outputs:** a layer is its main output; the others are read-only properties: `LSTM` ->output (the object), ->hidden,
-  ->cell; `GRU` ->output, ->hidden. `BatchNorm2d`'s `outputs()` gives [y, new running mean, new running variance].
+  ->cell; `GRU` ->output, ->hidden. `BatchNorm2d` ->output, ->mean, ->var (the new running statistics).
 - *(default)* **Training or not:** one shared Bool Input named `training`, false unless given (an Input may have a default value);
   Dropout and BatchNorm2d read it. A Trainer's step fills it with true. Scalars (`true`, `1`, `0.5`) are accepted as inputs.
 - *(default)* **"linear":** the operation is `Skein\nn\functional\Affine`, the layer `Linear`, the starting values `init\linear_weights()`.

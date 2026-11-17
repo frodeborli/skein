@@ -26,9 +26,9 @@ EXACT = {'neg', 'abs', 'maximum', 'minimum', 'less', 'equal', 'where', 'cast', '
          'flip', 'update_slice', 'concat', 'contiguous', 'take', 'topk', 'set_rows', 'embedding', 'full', 'arange', 'repeat_interleave',
          'bitwise_and', 'bitwise_or', 'bitwise_xor', 'bitwise_left_shift', 'bitwise_right_shift',
          'greater', 'less_equal', 'greater_equal', 'not_equal', 'logical_and', 'logical_or', 'logical_not', 'isnan', 'isinf', 'isfinite', 'floor', 'ceil',
-         'trunc', 'round', 'sign', 'clamp', 'any', 'all', 'argmin', 'cummax', 'cummin', 'sort', 'argsort', 'take_along_axis', 'triu', 'tril', 'one_hot', 'max_pool2d'}
+         'trunc', 'round', 'sign', 'clamp', 'relu', 'any', 'all', 'argmin', 'cummax', 'cummin', 'sort', 'argsort', 'take_along_axis', 'triu', 'tril', 'one_hot', 'max_pool2d'}
 ELEM = {'exp', 'log', 'sqrt', 'sin', 'cos', 'tanh', 'erf', 'sigmoid', 'reciprocal', 'rsqrt', 'log1p', 'silu', 'softplus', 'gelu', 'add', 'sub', 'mul', 'div', 'pow',
-        'floor_divide', 'remainder'}
+        'floor_divide', 'remainder', 'fmod', 'elu', 'leaky_relu'}
 MM = {'matmul', 'attention', 'conv1d', 'conv2d', 'einsum'}
 
 # deliberate refusals: (operation, target pattern, message pattern) -> the reason, listed in the coverage document
@@ -70,15 +70,18 @@ def build(op, I, a, dts):
         return [getattr(torch, op)(x)]
     if op == 'silu': return [F.silu(x)]
     if op == 'softplus': return [torch.log1p(torch.exp(-x.abs())) + torch.clamp(x, min=0)]
+    if op == 'relu': return [F.relu(x)]
+    if op == 'elu': return [F.elu(x)]
+    if op == 'leaky_relu': return [F.leaky_relu(x, 0.01)]
     if op == 'gelu': return [F.gelu(x, approximate='tanh' if a['approximate'] else 'none')]
     A, B = I.get('a'), I.get('b')
     if op == 'floor_divide' and A.is_floating_point() and B.is_floating_point(): return [torch.floor(A / B)]
-    if op in ('add', 'sub', 'mul', 'maximum', 'minimum', 'less', 'equal', 'remainder', 'bitwise_and', 'bitwise_or', 'bitwise_xor', 'bitwise_left_shift', 'bitwise_right_shift', 'floor_divide'):
+    if op in ('add', 'sub', 'mul', 'maximum', 'minimum', 'less', 'equal', 'remainder', 'fmod', 'bitwise_and', 'bitwise_or', 'bitwise_xor', 'bitwise_left_shift', 'bitwise_right_shift', 'floor_divide'):
         A2, B2 = (A, B)
         if A.dtype != B.dtype and not (A.is_floating_point() and B.is_floating_point()):
             ct = torch.promote_types(A.dtype, B.dtype); A2, B2 = A.to(ct), B.to(ct)
         f = {'add': torch.add, 'sub': torch.sub, 'mul': torch.mul, 'maximum': torch.maximum, 'minimum': torch.minimum, 'less': torch.lt, 'equal': torch.eq,
-             'remainder': torch.remainder, 'bitwise_and': torch.bitwise_and, 'bitwise_or': torch.bitwise_or, 'bitwise_xor': torch.bitwise_xor,
+             'remainder': torch.remainder, 'fmod': torch.fmod, 'bitwise_and': torch.bitwise_and, 'bitwise_or': torch.bitwise_or, 'bitwise_xor': torch.bitwise_xor,
              'bitwise_left_shift': torch.bitwise_left_shift, 'bitwise_right_shift': torch.bitwise_right_shift, 'floor_divide': torch.floor_divide}[op]
         return [f(A2, B2)]
     if op == 'div': return [A.double() / B.double()]

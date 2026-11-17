@@ -151,7 +151,7 @@ final class FamUnet extends Expression
     }
 }
 
-/** the VAE: its reconstruction, and its mean and KL term (outputs()); the noise of the reparameterisation $b['eps'] (an Input, or drawn: Rng::normal()) */
+/** the VAE: its reconstruction, and its mean and KL term (->mu, ->kl); the noise of the reparameterisation $b['eps'] (an Input, or drawn: Rng::normal()) */
 final class FamVae extends Expression
 {
     public Linear $enc, $mu, $logvar, $dec, $out;
@@ -168,7 +168,6 @@ final class FamVae extends Expression
         $this->kl = new Mean(new Sum(1.0 + $this->logvar - $this->mu * $this->mu - new Exp($this->logvar), 1) * -0.5);
         parent::__construct($this->out);
     }
-    public function outputs(): array { return [$this, $this->mu, $this->kl]; }
 }
 
 /**

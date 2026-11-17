@@ -8,13 +8,13 @@ use Skein\linalg\{Cholesky, Eigh, Eye, Lu, MatrixTranspose, Pinv, Qr, Slogdet, S
 use Skein\fft\{Irfft, Irfftn, Rfft, Rfftn};
 
 const DIFFOPS_UNARY = ['neg', 'exp', 'log', 'sqrt', 'sin', 'cos', 'tanh', 'erf', 'sigmoid', 'reciprocal'];
-const DIFFOPS_BINARY = ['add', 'sub', 'mul', 'div', 'pow', 'maximum', 'less', 'equal', 'floor_divide', 'remainder'];
+const DIFFOPS_BINARY = ['add', 'sub', 'mul', 'div', 'pow', 'maximum', 'less', 'equal', 'floor_divide', 'remainder', 'fmod'];
 const DIFFOPS_BITWISE = ['bitwise_and', 'bitwise_or', 'bitwise_xor', 'bitwise_left_shift', 'bitwise_right_shift'];
 const DIFFOPS_STD = ['abs', 'rsqrt', 'log1p', 'minimum', 'min', 'mean', 'argmax', 'log_softmax', 'l2_normalize'];
 
 function diffops_build(string $op, array $I, array $a): array
 {
-    if (in_array($op, DIFFOPS_UNARY, true) || in_array($op, ['silu', 'softplus'], true)) return [diffops_new('', $op, $I['x'])];
+    if (in_array($op, DIFFOPS_UNARY, true) || in_array($op, ['silu', 'softplus', 'relu', 'elu', 'leaky_relu'], true)) return [diffops_new('', $op, $I['x'])];
     if (in_array($op, DIFFOPS_BINARY, true) || in_array($op, DIFFOPS_BITWISE, true)) return [diffops_new('', $op, $I['a'], $I['b'])];
     return match ($op) {
         'abs', 'rsqrt', 'log1p' => [diffops_new('', $op, $I['x'])],
@@ -138,7 +138,7 @@ function diffops_cases(): array
     $kinds = ['log' => 'pos', 'sqrt' => 'pos', 'reciprocal' => 'nz', 'rsqrt' => 'pos', 'log1p' => 'pos'];
 
     /* elementwise unary */
-    foreach ([...DIFFOPS_UNARY, 'abs', 'rsqrt', 'log1p', 'silu', 'softplus', 'gelu', 'gelu_tanh'] as $op) {
+    foreach ([...DIFFOPS_UNARY, 'abs', 'rsqrt', 'log1p', 'silu', 'softplus', 'relu', 'elu', 'leaky_relu', 'gelu', 'gelu_tanh'] as $op) {
         $k = $kinds[$op] ?? 'n';
         $o = $op === 'gelu_tanh' ? 'gelu' : $op;
         $at = $o === 'gelu' ? ['approximate' => $op === 'gelu_tanh'] : [];
@@ -153,12 +153,12 @@ function diffops_cases(): array
     $pairs = [[[3, 4], [3, 4]], [[3, 1], [1, 4]], [[2, 1, 3], [3]], [[], [2, 3]], [[0, 3], [1, 3]], [[2, 3, 1, 4, 1, 2], [1, 3, 5, 1, 2, 1]]];
     foreach ([...DIFFOPS_BINARY, 'minimum'] as $op) {
         $ka = $op === 'pow' ? 'pos' : ($op === 'equal' ? 'small' : 'n');
-        $kb = in_array($op, ['div', 'floor_divide', 'remainder'], true) ? 'nz' : ($op === 'equal' ? 'small' : 'n');
+        $kb = in_array($op, ['div', 'floor_divide', 'remainder', 'fmod'], true) ? 'nz' : ($op === 'equal' ? 'small' : 'n');
         foreach ($pairs as [$sa, $sb]) $add($op, ['a' => $in('Float32', $sa, $ka), 'b' => $in('Float32', $sb, $kb)]);
         $add($op, ['a' => $in('Float32', [4, 5], $ka, 't'), 'b' => $in('Float32', [4, 5], $kb, 's')]);
         foreach (['Float16', 'BFloat16'] as $dt) $add($op, ['a' => $in($dt, [3, 5], $ka), 'b' => $in($dt, [1, 5], $kb)]);
         $add($op, ['a' => $in('Float32', [2, 3], $ka), 'b' => $in('Float16', [3], $kb)], [], null);   /* (promotion) */
-        if ($op !== 'pow' && $op !== 'div') foreach (['Int32', 'Int64'] as $dt) $add($op, ['a' => $in($dt, [3, 4], 'int'), 'b' => $in($dt, [1, 4], in_array($op, ['floor_divide', 'remainder'], true) ? 'nzint' : 'int')]);
+        if ($op !== 'pow' && $op !== 'div') foreach (['Int32', 'Int64'] as $dt) $add($op, ['a' => $in($dt, [3, 4], 'int'), 'b' => $in($dt, [1, 4], in_array($op, ['floor_divide', 'remainder', 'fmod'], true) ? 'nzint' : 'int')]);
     }
     $add('div', ['a' => $in('Int32', [3, 4], 'int'), 'b' => $in('Int32', [3, 4], 'nzint')], [], null);
     foreach (DIFFOPS_BITWISE as $op) foreach (['Int32', 'Int64', 'UInt8'] as $dt)

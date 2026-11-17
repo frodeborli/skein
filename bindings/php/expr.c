@@ -763,7 +763,14 @@ static void adopt(zval *this_, zend_object *src)
 	if (x->e) { zend_throw_error(NULL, "This %s is already built", ZSTR_VAL(Z_OBJCE_P(this_)->name)); return; }
 	if (!s->e) { zend_throw_error(NULL, "The %s given was not built (its constructor did not call parent::__construct())", ZSTR_VAL(src->ce->name)); return; }
 	if (instanceof_function(src->ce, ps_ce_input) || op_index(s->e) == PS_OP_Input) {
-		zend_throw_error(NULL, "%s: an Input cannot be a layer's expression itself (a layer computes something of its input)", ZSTR_VAL(Z_OBJCE_P(this_)->name));
+		/* a hole (an Input, a Parameter) keeps its own object, the identity of the hole: this object becomes an identity node over it
+		 * (contiguous: the value as it is), its own node, as Nothing($x) of a layer that changes nothing */
+		sk_value v = { .kind = SK_VALUE_EXPR, .u.expr = s->e };
+		sk_expr *id = NULL;
+		if (sk_apply(ps_ctx(), PSG(ops)[PS_OP_Contiguous], &v, 1, NULL, 0, &id, 1) != SK_OK) { ps_throw(); return; }
+		x->e = id;
+		keep_operands(x, x->e);
+		sk_expr_set_binding_data(x->e, Z_OBJ_P(this_));
 		return;
 	}
 	zend_object *cur = sk_expr_binding_data(s->e);
@@ -1360,12 +1367,14 @@ PHP_METHOD(Skein_Expression, of)
 /* ---- operations ---- */
 
 /* the object takes what its class's builder gave: one Expression (it becomes that node), or the results of an operation of several (it
- * becomes the first and keeps them all: ->kCache, ->carries ... find them; control flow's groups keep the caller's keys) */
+ * becomes the first and keeps them all: ->kCache, ->carries ... find them; control flow's groups keep the caller's keys; a Scan is its first stacked
+ * value when its body gives values, else its first carry) */
 static void take_results(zval *this_, const ps_op_class *c, zval *ret)
 {
 	ps_expr *x = ps_expr_from(Z_OBJ_P(this_));
 	HashTable *layout = NULL;
 	zend_object *first = NULL;
+	bool first_value = false;
 	sk_expr **res;
 	uint32_t n = 0;
 	zend_string *k;
@@ -1384,7 +1393,8 @@ static void take_results(zval *this_, const ps_op_class *c, zval *ret)
 			if (grp && Z_TYPE_P(grp) == IS_ARRAY) ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(grp), i, k, v) {
 				if (Z_TYPE_P(v) != IS_OBJECT || !ps_is_expr(Z_OBJ_P(v))) continue;
 				if (n == cap) res = safe_erealloc(res, cap *= 2, sizeof *res, 0);
-				if (!first) first = Z_OBJ_P(v);
+				if (!first || (!first_value && !strcmp(c->groups[g], "values"))) first = Z_OBJ_P(v);   /* (Scan: the first stacked value, else the first carry) */
+				if (!strcmp(c->groups[g], "values")) first_value = true;
 				res[n] = ps_expr_from(Z_OBJ_P(v))->e;
 				sk_expr_retain(res[n]);
 				if (k) add_assoc_long_ex(&keys, ZSTR_VAL(k), ZSTR_LEN(k), n); else add_index_long(&keys, i, n);
@@ -1790,7 +1800,7 @@ PHP_METHOD(Skein_Callback, __construct)
 		ndim = 0;
 		ZEND_HASH_FOREACH_VAL(shape, v) {
 			ZVAL_DEREF(v);
-			if (ndim == SK_MAX_NDIM) { zend_argument_value_error(4, "must have at most %d dimensions", SK_MAX_NDIM); RETURN_THROWS(); }
+			if (ndim == SK_MAX_NDIM) { zend_argument_value_error(4, "must have at most %d dimensions: Skein supports up to %d dimensions; reshape first", SK_MAX_NDIM, SK_MAX_NDIM); RETURN_THROWS(); }
 			if (Z_TYPE_P(v) == IS_NULL) dims[ndim++].value = -1;
 			else if (Z_TYPE_P(v) == IS_LONG && Z_LVAL_P(v) >= 0) dims[ndim++].value = Z_LVAL_P(v);
 			else { zend_argument_value_error(4, "must contain non-negative ints and nulls"); RETURN_THROWS(); }
@@ -1854,7 +1864,7 @@ static int declared_shape(HashTable *shape, sk_dim *dims, uint32_t argno)
 	int ndim = 0;
 	ZEND_HASH_FOREACH_VAL(shape, v) {
 		ZVAL_DEREF(v);
-		if (ndim == SK_MAX_NDIM) { zend_argument_value_error(argno, "must have at most %d dimensions", SK_MAX_NDIM); return -1; }
+		if (ndim == SK_MAX_NDIM) { zend_argument_value_error(argno, "must have at most %d dimensions: Skein supports up to %d dimensions; reshape first", SK_MAX_NDIM, SK_MAX_NDIM); return -1; }
 		if (Z_TYPE_P(v) == IS_NULL) dims[ndim++].value = -1;
 		else if (Z_TYPE_P(v) == IS_LONG && Z_LVAL_P(v) >= 0) dims[ndim++].value = Z_LVAL_P(v);
 		else if (Z_TYPE_P(v) == IS_STRING && Z_STRLEN_P(v)) { dims[ndim].name = Z_STRVAL_P(v); dims[ndim++].value = -1; }
@@ -1885,6 +1895,7 @@ PHP_METHOD(Skein_Parameter, __construct)
 	if (x->e) { zend_throw_error(NULL, "Parameter is already constructed"); RETURN_THROWS(); }
 	if (name && ZSTR_LEN(name) == 0) { zend_argument_value_error(2, "must be a name or null, not empty"); RETURN_THROWS(); }
 	if (buffers_tensor_get_info(value, &ti) != SUCCESS) RETURN_THROWS();
+	if (ti.ndim > SK_MAX_NDIM) { ps_too_many_dims(ti.ndim); RETURN_THROWS(); }   /* (regression: ext-buffers' tensors of up to 16 axes overran dims) */
 	memset(dims, 0, sizeof dims);
 	for (int i = 0; i < ti.ndim; i++) dims[i].value = ti.shape[i];
 	snprintf(unique, sizeof unique, "%.64s#%u", name ? ZSTR_VAL(name) : "parameter", ++param_serial);   /* (the node's name: unique; the Parameter's is pname) */
@@ -1912,6 +1923,7 @@ PHP_METHOD(Skein_Parameter, assign)
 	zval *cur = ps_parameter_value(Z_OBJ_P(ZEND_THIS));
 	if (Z_TYPE_P(cur) != IS_OBJECT) { zend_throw_error(NULL, "This Parameter has no numbers"); RETURN_THROWS(); }
 	if (buffers_tensor_get_info(t, &have) != SUCCESS || buffers_tensor_get_info(Z_OBJ_P(cur), &want) != SUCCESS) RETURN_THROWS();
+	if (have.ndim > SK_MAX_NDIM) { ps_too_many_dims(have.ndim); RETURN_THROWS(); }
 	bool same = have.ndim == want.ndim;
 	for (int i = 0; same && i < have.ndim; i++) same = have.shape[i] == want.shape[i];
 	if (!same) {
@@ -1966,6 +1978,11 @@ PHP_METHOD(Skein_Input, __construct)
 		RETURN_THROWS();
 	}
 	if (x->e) { zend_throw_error(NULL, "Input is already constructed"); RETURN_THROWS(); }
+	if (dflt && Z_TYPE_P(dflt) == IS_OBJECT) {   /* (its default is checked now, as an operand is) */
+		buffers_tensor_info ti;
+		if (buffers_tensor_get_info(Z_OBJ_P(dflt), &ti) != SUCCESS) RETURN_THROWS();
+		if (ti.ndim > SK_MAX_NDIM) { ps_too_many_dims(ti.ndim); RETURN_THROWS(); }
+	}
 	if (name && !ps_hole_name_ok(ZSTR_VAL(name), ZSTR_LEN(name), 1)) RETURN_THROWS();
 	memset(dims, 0, sizeof dims);
 	if (shape && (ndim = declared_shape(shape, dims, 3)) < 0) RETURN_THROWS();

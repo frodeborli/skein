@@ -73,7 +73,14 @@ echo E(fn() => new Named(5)), "\n";
 // the identity: an Expression that is its operand
 final class Nothing extends Expression { public function __construct(TensorAggregate|int|float|bool|string|null $a = null) { static::operands($a); parent::__construct($a); } }
 $n = new Nothing($y);
-echo get_debug_type($n), ' ', $n->op->name, ' ', C($n, ['x' => $t]), ' ', C(new Nothing(3)), ' ', E(fn() => new Nothing()), "\n";
+echo get_debug_type($n), ' ', $n->op->name, ' ', C($n, ['x' => $t]), ' ', C(new Nothing(3)), "\n";
+// over a leaf (an Input, a Parameter, fixed numbers): its own identity node; the hole stays the Input's object (regression: refused)
+$na = new Nothing();
+$xi = new Input('xi', Buffers\DType::Float32, [2]);
+$nx = new Nothing($xi);
+$pp = new Skein\Parameter(Buffers\Tensor::fromArray([1.5, 2.5], Buffers\DType::Float32), 'pp');
+echo $na->op->name, ' ', json_encode(array_keys((new Skein\Graph(['y' => $na]))->inputs)), ' ', C($na, ['a' => $t]), ' ', var_export($nx !== $xi && $nx->operands[0] === $xi, true), ' ', C($nx * 2.0, ['xi' => Buffers\Tensor::fromArray([1.0, 2.0], Buffers\DType::Float32)]), ' ',
+    C(new Nothing($pp)), ' ', C(new Nothing(new Skein\Tensor(Buffers\Tensor::fromArray([7, 8], Buffers\DType::Int32)))), ' ', C(Skein\grad(new Skein\Sum(new Nothing($xi) * $xi), ['xi' => $xi])['xi'], ['xi' => Buffers\Tensor::fromArray([1.0, 2.0], Buffers\DType::Float32)]), "\n";
 
 // Skein\Tensor: fixed numbers, a snapshot
 $bt = T(DType::Int32, [2], [1, 2]);
@@ -138,7 +145,8 @@ Error: operands(): argument 1 is not a parameter of Copied::__construct(): pass 
 Error: operands(): $xs of Variadic::__construct() is variadic: pass parameters one by one
 Error: Call to protected method Skein\Expression::operands() from global scope
 ValueError: Named::__construct(): Argument #1 ($a) must be a hole name: an identifier ([A-Za-z_][A-Za-z0-9_]*) or a dotted path that starts with one (layers.0.weight, layers.*.weight); "5" is not one
-Nothing Add Int32[2,3] Int643 Error: Nothing: an Input cannot be a layer's expression itself (a layer computes something of its input)
+Nothing Add Int32[2,3] Int643
+Contiguous ["a"] Int32[1,2] true Float32[2.0,4.0] Float32[1.5,2.5] Int32[7,8] Float32[2.0,4.0]
 Int32[1,2] Int32[1,2] Int32[9,2] Tensor an Expression
 Int32[1,2] Error: Cannot write to a read-only Tensor Error: Trying to clone an uncloneable object of class Skein\Tensor
 Skein\Tensor Float32[1.5,2.5] Float32[3.0,5.0]

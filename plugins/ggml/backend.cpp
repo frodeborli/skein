@@ -556,6 +556,19 @@ enum { AUX_ROWS, AUX_MASK, AUX_POS32, AUX_SLOT_ROWS, AUX_SLOT_MASK };   /* (AUX_
                                                                         * AUX_SLOT_*: attention_kv with slots, per row b its slot and position) */
 /* attention_kv with slots: a view of a pool at row b's slot, its offset set before each run (slot * stride) */
 struct SlotView { ggml_tensor *view; int32_t slot_step; int64_t b; size_t stride; };
+
+/* a constant of dtype dt as the Float32 ggml computes with: rounded once to dt (a Float16 or BFloat16 constant from a double is not rounded
+ * through the nearest Float32 first: 1 + 2^-8 + 2^-30 is BFloat16 1 + 2^-7, not 1) */
+static float once(double c, int dt)
+{
+	if (dt != SK_FLOAT16 && dt != SK_BFLOAT16) return (float)c;
+	uint16_t h;
+	double r;
+	sk_convert(SK_FLOAT64, &c, 1, (sk_dtype)dt, &h, 1, 1);
+	sk_convert((sk_dtype)dt, &h, 1, SK_FLOAT64, &r, 1, 1);
+	return (float)r;   /* (exact) */
+}
+
 /* where(equal(x, k) per row, fill, take(pool, slots)) with the pool written back at the same slots (set_rows): the rows whose x equals k are filled in
  * place before the run (a sequence starting in a slot), and the where is the take. x, the slots: inputs read on the host; k, fill: scalars */
 struct SlotReset { ggml_tensor *pool; int32_t slot_step, x_step; int k_scalar, k_dt, fill_scalar, fill_dt; int64_t S; };
@@ -2399,7 +2412,7 @@ bool Tr::step(uint32_t i)
 	case SKOP_FULL: {
 		for (int a = 0; a < nd; a++) if (s.iv[a] < 0) return no("full() of a dynamic shape");
 		double c = is_floatish(dt) || dt == SK_FLOAT64 ? s.fv : (double)s.iv[nd];
-		r = as_dt(filled(ne, (float)c), dt);
+		r = as_dt(filled(ne, once(c, dt)), dt);
 		break;
 	}
 	case SKOP_PAD: {   /* ggml's zero padding, plus the value times the padding (ones padded with zeros, from 1) */
@@ -2423,6 +2436,7 @@ bool Tr::step(uint32_t i)
 		};
 		r = pad(x);
 		double c = is_floatish(dt) ? s.fv : (double)s.iv[2 * nd];
+		c = once(c, dt);
 		if (c != 0) {
 			int64_t xne[4] = { x->ne[0], x->ne[1], x->ne[2], x->ne[3] };
 			ggml_tensor *in_ = pad(filled(xne, 1.0f));
@@ -3577,7 +3591,7 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 
 void scalar_into(ggml_tensor *t, const sk_scalar &sc, int dt, std::pair<int, uint32_t> &held, bool fresh)
 {
-	float f = dt >= 0 && dt != SK_FLOAT32 && dt != SK_FLOAT16 && dt != SK_BFLOAT16 && dt != SK_FLOAT64 ? (float)sc.i : (float)sc.d;
+	float f = dt >= 0 && dt != SK_FLOAT32 && dt != SK_FLOAT16 && dt != SK_BFLOAT16 && dt != SK_FLOAT64 ? (float)sc.i : once(sc.d, dt);
 	uint32_t bits;
 	memcpy(&bits, &f, 4);
 	if (!fresh && bits == held.second) return;
@@ -4111,8 +4125,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 				size_t es = ggml_type_size(rs.pool->type), n = rowb / es;
 				for (size_t q = 0; q < n; q++) {
 					if (rs.pool->type == GGML_TYPE_F32) { float f = (float)fv; memcpy(row.data() + q * 4, &f, 4); }
-					else if (rs.pool->type == GGML_TYPE_F16) { ggml_fp16_t h = ggml_fp32_to_fp16((float)fv); memcpy(row.data() + q * 2, &h, 2); }
-					else { ggml_bf16_t h = ggml_fp32_to_bf16((float)fv); memcpy(row.data() + q * 2, &h, 2); }
+					else sk_convert(SK_FLOAT64, &fv, 1, rs.pool->type == GGML_TYPE_F16 ? SK_FLOAT16 : SK_BFLOAT16, row.data() + q * 2, 1, 1);   /* (rounded once, not through a Float32) */
 				}
 			}
 			ggml_backend_tensor_set(rs.pool, row.data(), (size_t)ss[b] * rowb, rowb);

@@ -101,7 +101,7 @@ Error: Cannot create dynamic property Skein\Input::$undefined
 ValueError: Skein\Input::__construct(): Argument #1 ($name) must be a hole name: an identifier ([A-Za-z_][A-Za-z0-9_]*) or a dotted path that starts with one (layers.0.weight, layers.*.weight); "" is not one
 ValueError: Skein\Input::__construct(): Argument #3 ($shape) must contain non-negative ints, nulls and names (strings) of symbolic dimensions
 ValueError: Skein\Input::__construct(): Argument #3 ($shape) must contain non-negative ints, nulls and names (strings) of symbolic dimensions
-ValueError: Skein\Input::__construct(): Argument #3 ($shape) must have at most 8 dimensions
+ValueError: Skein\Input::__construct(): Argument #3 ($shape) must have at most 8 dimensions: Skein supports up to 8 dimensions; reshape first
 Skein\Input
 Error: Input is already constructed
 Error: Property Skein\Add::$op is read-only

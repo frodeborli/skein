@@ -13,6 +13,8 @@ echo C(new Cast(T(DType::Float32, [4], [1.9, -1.9, 0.5, 300.7]), DType::Int32)),
 echo C(new Cast(T(DType::Int64, [2], [-1, PHP_INT_MAX]), DType::UInt64)), C(new Cast(T(DType::UInt64, [1], [-1]), DType::Float64)), C(new Cast(T(DType::Int32, [3], [1, 0, -3]), DType::Bool)), C(new Cast(T(DType::Float32, [4], [0.0, -0.0, NAN, 0.1]), DType::Bool)), "\n";
 echo C(new Cast(T(DType::Bool, [2], [true, false]), DType::Float32)), C(new Cast(T(DType::Int32, [2], [16777217, -3]), DType::Float32)), C(new Cast(T(DType::Float64, [3], [0.1, 1e10, -2.5]), DType::Float32)), C(new Cast(T(DType::Float64, [3], [0.1, 65519.0, 70000.0]), DType::Float16)), C(new Cast(T(DType::Float32, [2], [1.0, 3.14159]), DType::BFloat16)), "\n";
 echo C(new Cast(T(DType::Float64, [4], [0.5, 448.0, 1000.0, NAN]), DType::Float8E4M3FN)), C(new Cast(T(DType::Float64, [3], [1.0, 1e6, -57344.0]), DType::Float8E5M2)), C(new Cast(T(DType::Float8E4M3FN, [2], [448.0, 0.001953125]), DType::Float64)), "\n";
+// Float64 to the 8-bit floats rounds once: values just above a tie whose nearest Float32 is the tie (rounding twice: down, to even)
+echo C(new Cast(T(DType::Float64, [2], [1 + 2 ** -4 + 2 ** -30, -(1 + 2 ** -4 + 2 ** -30)]), DType::Float8E4M3FN)), C(new Cast(T(DType::Float64, [1], [1 + 2 ** -3 + 2 ** -30]), DType::Float8E5M2)), "\n";
 echo C(new Cast(T(DType::Float32, [2], [1.5, 2.5]), DType::Complex64)), C(new Cast(T(DType::Complex128, [1], [[1.5, 2.5]]), DType::Float32)), C(new Cast(T(DType::Complex64, [2], [[0.0, 0.0], [0.0, 1.0]]), DType::Bool)), C(new Cast(T(DType::Complex128, [1], [[1.0, 2.0]]), DType::Complex32)), C(new Cast(T(DType::Int8, [1], [3]), DType::BComplex32)), "\n";
 // packed formats
 $i = T(DType::Int8, [2, 3], [-1, 7, -8, 1, 2, 3]);
@@ -37,6 +39,7 @@ Int32[1,-1,0,300]UInt8[255,0,255]Int8[44,-1,-128]UInt16[65535,5]
 UInt64[-1,9223372036854775807]Float64[1.8446744073709552e+19]Bool[true,false,true]Bool[false,false,true,true]
 Float32[1.0,0.0]Float32[16777216.0,-3.0]Float32[0.10000000149011612,10000000000.0,-2.5]Float16[0.0999755859375,65504.0,"Inf"]BFloat16[1.0,3.140625]
 Float8E4M3FN[0.5,448.0,"NaN","NaN"]Float8E5M2[1.0,"Inf",-57344.0]Float64[448.0,0.001953125]
+Float8E4M3FN[1.125,-1.125]Float8E5M2[1.25]
 Complex64[[1.5,0.0],[2.5,0.0]]Float32[1.5]Bool[false,true]Complex32[[1.0,2.0]]BComplex32[[3.0,0.0]]
 Int4[2,3] Int8[[-1,7,-8],[1,2,3]]Int8[1,2,3,0]Int16[-7,-1,4]
 Float32[1.0,6.0,0.5,-3.0]Float32[1.0,0.25,7.5,-1.0,7.5]Float32[[1.0,2.0,3.0],[4.0,5.0,6.0],[7.0,0.5,0.25]]

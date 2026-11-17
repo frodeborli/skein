@@ -5,7 +5,7 @@
  * Used by backend_rules.phpt (the reference), ggml/backend_rules.phpt (every ggml device) and pjrt/backend_rules.phpt.
  */
 use Buffers\{Buffer, CpuDevice, DType, Tensor};
-use Skein\{Cast, Fmod, Graph, Input, Remainder};
+use Skein\{Cast, Concat, Fmod, Full, Graph, Input, Remainder};
 
 function rules_compute(Skein\Project $p, Skein\Expression $e, array $in): array
 {
@@ -53,6 +53,19 @@ function run_rules(Skein\Project $p, bool $f64 = true, bool $wide_ints = true): 
         rules_line('cast Int64 to BFloat16 rounds once', rules_compute($p, new Cast($xb, DType::BFloat16), ['i' => Tensor::fromArray([(1 << 62) + (1 << 54) + 1, -((1 << 62) + (1 << 54) + 1)], DType::Int64)]),
             [4.647714815446352e+18, -4.647714815446352e+18]);
     }
+    if ($f64) {   /* Float64 -> BFloat16 rounded once, ties to even: values where the nearest Float32 is a BFloat16 tie (rounding twice: the wrong side) */
+        $tv = [1 + 2 ** -8 + 2 ** -30, 1 + 3 * 2 ** -8 - 2 ** -30, -(1 + 2 ** -8 + 2 ** -30), -(1 + 3 * 2 ** -8 - 2 ** -30), 1 + 2 ** -8, 1 + 3 * 2 ** -8];
+        $xd = new Input('d', DType::Float64, [count($tv)]);
+        rules_line('cast Float64 to BFloat16 rounds once', rules_compute($p, new Cast($xd, DType::BFloat16), ['d' => Tensor::fromArray($tv, DType::Float64)]),
+            [1.0078125, 1.0078125, -1.0078125, -1.0078125, 1.0, 1.015625]);
+    }
+    /* a constant (full(), a weak scalar) of Float16 or BFloat16 rounded once from the double, not through the nearest Float32 (regression: ggml rounded twice) */
+    $hb = new Input('hb', DType::BFloat16, [2]);
+    $hh = new Input('hh', DType::Float16, [2]);
+    rules_line('a BFloat16 and a Float16 constant round once', rules_compute($p, new Concat([new Cast(new Full([2], 1 + 2 ** -8 + 2 ** -30, DType::BFloat16), DType::Float32),
+        new Cast($hb + (1 + 2 ** -8 + 2 ** -30), DType::Float32), new Cast(new Full([2], 1 + 2 ** -11 + 2 ** -40, DType::Float16), DType::Float32),
+        new Cast($hh + (1 + 2 ** -11 + 2 ** -40), DType::Float32)], 0), ['hb' => Tensor::fromArray([0, 0], DType::BFloat16), 'hh' => Tensor::fromArray([0, 0], DType::Float16)]),
+        [1.0078125, 1.0078125, 1.0078125, 1.0078125, 1 + 2 ** -10, 1 + 2 ** -10, 1 + 2 ** -10, 1 + 2 ** -10]);
     // % is Fmod (truncated: the dividend's sign, PHP's fmod and %); Remainder is the floor remainder (the divisor's sign)
     $a = [7.5, -7.5, 7.5, -7.5, 0.0, 5.0]; $b = [2.0, 2.0, -2.0, -2.0, 3.0, INF];
     $fa = new Input('a', DType::Float32, [6]); $fb = new Input('b', DType::Float32, [6]);

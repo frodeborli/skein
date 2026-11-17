@@ -92,16 +92,20 @@ BUF_INLINE uint32_t buf_enc(uint64_t u, int SE, int SM, int SB, int E, int M, in
 	return sgn | (uint32_t)code;
 }
 
-BUF_INLINE uint32_t buf_f32_bits(double d)
+/* d as a Float32 rounded to odd (truncated toward zero, the last bit set where that was inexact): rounding these bits once more to a format of at
+ * most 22 bits of precision gives d rounded once (Float64 -> BFloat16 and the 8-, 6- and 4-bit formats: not twice, through the nearest Float32) */
+BUF_INLINE uint32_t buf_f32_bits_odd(double d)
 {
 	float f = (float)d;
 	uint32_t u;
 	memcpy(&u, &f, 4);
-	return u;
+	if (d != d || (double)f == d || (u & 0x7fffffffu) == 0x7f800000u) return u;   /* (NaN, exact, or beyond Float32: infinite either way) */
+	if (fabs((double)f) > fabs(d)) u--;   /* (rounded away from zero: one step back toward it; the magnitude is the low 31 bits) */
+	return u | 1u;
 }
 
 #define X(id, E, M, B, K) \
-	BUF_INLINE uint8_t buf_enc_##id(double d) { return (uint8_t)buf_enc(buf_f32_bits(d), 8, 23, 127, E, M, B, K); }
+	BUF_INLINE uint8_t buf_enc_##id(double d) { return (uint8_t)buf_enc(buf_f32_bits_odd(d), 8, 23, 127, E, M, B, K); }
 BUF_SMALL(X)
 #undef X
 
@@ -114,7 +118,7 @@ BUF_INLINE uint16_t buf_enc_FLOAT16(double d)
 
 BUF_INLINE uint16_t buf_enc_BFLOAT16(double d)
 {
-	uint32_t u = buf_f32_bits(d);
+	uint32_t u = buf_f32_bits_odd(d);
 	if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)(((u >> 16) & 0x8000u) | 0x7fc0u);
 	u += 0x7fffu + ((u >> 16) & 1u);
 	return (uint16_t)(u >> 16);
@@ -122,7 +126,7 @@ BUF_INLINE uint16_t buf_enc_BFLOAT16(double d)
 
 BUF_INLINE uint8_t buf_enc_F8E8M0FNU(double d)
 {
-	uint32_t u = buf_f32_bits(d), a = u & 0x7fffffffu, se = a >> 23, mant = a & 0x7fffffu;
+	uint32_t u = buf_f32_bits_odd(d), a = u & 0x7fffffffu, se = a >> 23, mant = a & 0x7fffffu;
 	if ((u >> 31) || a == 0 || a >= 0x7f800000u) return 0xff;
 	if (se == 0) return mant > 0x400000u ? 1 : 0;
 	return (uint8_t)(se + (mant >= 0x400000u)); /* rounds half up, 254 + carry = NaN */

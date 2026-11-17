@@ -212,7 +212,7 @@ t('the glossary\'s rules (docs/glossary.md): a layer is an Expression with its o
     check($last < 0.5 * $first, "loss $first -> $last");
 });
 
-t('several results are one object: LSTM ->output (the object), ->hidden, ->cell; GRU ->output, ->hidden; the last row of the outputs is the last hidden state', function () {
+t('several results are one object: LSTM ->output (the object), ->hidden, ->cell; GRU ->output, ->hidden; BatchNorm2d ->output, ->mean, ->var; the last row of the outputs is the last hidden state', function () {
     $x = new Input('x', DType::Float32, [5, 2, 3]);
     $lstm = new LSTM(3, 4, $x, rng: new Rng(seed: 1));
     $gru = new GRU(4, 4, $lstm, rng: new Rng(seed: 2));
@@ -224,4 +224,6 @@ t('several results are one object: LSTM ->output (the object), ->hidden, ->cell;
     check($o->toArray()[4] === $h->toArray() && $go->toArray()[4] === $gh->toArray(), 'the last step\'s output is the last hidden state');
     $f = new Skein\nn\functional\LstmCell(new Input('xc', DType::Float32, [2, 3]), new Input('h', DType::Float32, [2, 4]), new Input('c', DType::Float32, [2, 4]), ['weight_ih' => $lstm->weight_ih_l0, 'weight_hh' => $lstm->weight_hh_l0]);
     check($f->hidden === $f && $f->cell instanceof Expression, 'LstmCell: ->hidden (the object), ->cell');
+    $bn = new BatchNorm2d(3, new Input('img', DType::Float32, [2, 3, 4, 4]));
+    check($bn->output === $bn && $bn->mean === $bn->running_mean->update && $bn->var === $bn->running_var->update && !method_exists($bn, 'outputs'), 'BatchNorm2d: ->output (the object), ->mean and ->var (the new running statistics), no outputs()');
 });

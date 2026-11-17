@@ -57,8 +57,9 @@ This covers every subclass: the operations, `Input`, `Parameter`, `Skein\Tensor`
 
 ## Holes and the start of a chain
 
-- A hole name is an identifier (`[A-Za-z_][A-Za-z0-9_]*`) or a dotted path that starts with one (`layers.0.weight`). Anything else is a
-  `ValueError`, for example `"5"`, `""`, `"my input"`, `"x-y"` or `"#1"`.
+- A hole name is an identifier (`[A-Za-z_][A-Za-z0-9_]*`) or a dotted path that starts with one: each later segment is letters, digits
+  and `_` (`layers.0.weight`), or `*` (`model.layers.*.weight`: one stacked parameter for every layer). Anything else is a `ValueError`,
+  for example `"5"`, `""`, `"my input"`, `"x-y"`, `"#1"`, `"*"`, `"a.*x"`, `"a..b"` or `"a."`.
 - `new Input()` without a name, and a `null` start of a chain, make an unnamed hole. It must be filled before compute: in a chain, or with
   `withInputs()` by the Input itself.
 - A string start is a hole of that name. A PHP scalar start is a constant. A `TensorAggregate` start is used as given.
@@ -82,14 +83,23 @@ defaults and named arguments. Each one becomes:
 
 A value that is not a parameter of the caller is an `Error`. A variadic parameter must be passed element by element, not as a whole.
 
+PHP checks a parameter's declared type before the constructor's body runs, so a parameter typed `TensorAggregate|string|null` that is
+given an array gets PHP's own `TypeError` (`must be of type ..., array given`), not the array message: declare the parameter `mixed`
+when the array message matters.
+
+A subclass constructor may pass a hole to `parent::__construct()` (an `Input`, a `Parameter`): the object then becomes an identity
+node (`Contiguous`) over it, a node of its own, and the hole keeps its object (a hole is the Input object).
+
 ## Skein\Tensor: fixed numbers
 
 `final class Skein\Tensor extends Expression`. Of the three leaf kinds, `Input` is a hole, `Parameter` is learnable and `Skein\Tensor`
 is fixed.
 
 - It holds a snapshot of a `Buffers\Tensor`. Writable host memory is copied at construction. Read-only buffers (a mapped file,
-  `Buffer::fromString($s, false)`: ext-buffers' constants) and device memory are held as they are, without a copy. A `readOnly()` alias of
-  writable memory is read-only too, so it is held as is and sees later writes through the writable original.
+  `Buffer::fromString($s, false)`: ext-buffers' constants) and device memory are held as they are, without a copy.
+- **Known gap:** a `readOnly()` alias of writable memory is read-only too, so it is held as it is, and a later write through the writable
+  original changes what the expression computes. ext-buffers cannot tell such an alias from memory nobody can write; to fix numbers that
+  may still change, pass the writable Tensor (it is copied) or `copy()` it first.
 - Later writes to the original do not change it. Writing through it throws.
 - `getTensor()` returns the held numbers without computing. The result is read-only.
 - Loaders (`Skein\load()`) return `Skein\Tensor` objects as the Graph's outputs.
@@ -107,6 +117,9 @@ One node with several results is one object.
   one sort. Gradients flow through the values.
 - `LSTM`: `->output` (the object), `->hidden`, `->cell`.
 - `GRU`: `->output` (the object), `->hidden`.
+- `BatchNorm2d`: `->output` (the object, y), `->mean` and `->var` (the new running statistics).
+- `Scan`: `->carries` (the last carries, under the keys of `$init`) and `->values` (the values stacked over the iterations, under the keys
+  the body gave them). The object is the first stacked value when the body gives values, else the first carry.
 - `$node->results` lists the results by name.
 
 ## Userland TensorAggregate
@@ -140,6 +153,10 @@ The reference backend, ggml and pjrt compute the same answers, tested by `tests/
   range wraps modulo 2^64; the result is then wrapped to the dtype's width.
 - **Cast from an integer to a float** rounds once, to nearest even, also where the value has more bits than a double: Int64 → BFloat16 rounds
   `(1 << 62) + (1 << 54) + 1` up, as its exact value does.
+- **Float64 to a narrower float** rounds once, to nearest even, on every backend: Float64 → BFloat16 gives `1 + 2^-8 + 2^-30` as
+  `1 + 2^-7` (through the nearest Float32 it would round to 1). Constants of Float16 or BFloat16 (`Full`, a PHP float beside such a
+  tensor) round once from the PHP float too. (The reference backend rounds to odd at Float32 first, which the second rounding keeps
+  exact; XLA's convert rounds once itself.)
 - **`%`** is the truncated remainder and **`Remainder`** the floor remainder, on floats and integers. The reference backend computes floats
   exactly (`tests/arith_exact.phpt`: ext-buffers' bit-exact oracle).
 - **Integer errors** are raised after compute, with ext-buffers' class and wording: `%` by zero, a negative exponent of `**`, a shift by a

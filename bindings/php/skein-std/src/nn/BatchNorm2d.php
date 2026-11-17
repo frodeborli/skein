@@ -7,12 +7,16 @@ use Skein\{Cast, Expression, Parameter, Where};
 /**
  * torch.nn.BatchNorm2d built on $input [N, C, H, W]: normalised per channel; training (the Input 'training' every such layer shares: Dropout's doc): with the batch's statistics, and the running ones
  * moved toward them; not training: with the running ones. Parameters weight, bias [C]; not trained (buffers): running_mean, running_var [C],
- * num_batches_tracked (the steps trained), each with its next value as its update (a Trainer writes them after each step). outputs(): [y, the new
- * running mean, the new running variance]
+ * num_batches_tracked (the steps trained), each with its next value as its update (a Trainer writes them after each step). The object is the
+ * output y (->output); ->mean and ->var are the new running mean and variance (the running statistics' updates)
  */
 final class BatchNorm2d extends Expression   /* (several results: built on its input, the first result as its start) */
 {
     public readonly Parameter $weight, $bias, $running_mean, $running_var, $num_batches_tracked;
+    /** y (this object) */
+    public readonly Expression $output;
+    /** the new running mean and variance [C] */
+    public readonly Expression $mean, $var;
 
     public function __construct(int $channels, Expression $input, float $momentum = 0.1, float $eps = 1e-5, ?string $name = null)
     {
@@ -26,11 +30,8 @@ final class BatchNorm2d extends Expression   /* (several results: built on its i
         $bn = new functional\BatchNorm($input, $this->running_mean, $this->running_var, $this->weight, $this->bias, internal\training(), $momentum, $eps);
         [$this->running_mean->update, $this->running_var->update] = [$bn->mean, $bn->var];
         $this->num_batches_tracked->update = new Where(internal\training(), $this->num_batches_tracked + new Cast(1, DType::Int64), $this->num_batches_tracked);
+        [$this->mean, $this->var] = [$bn->mean, $bn->var];
         parent::__construct($bn);
-    }
-
-    public function outputs(): array
-    {
-        return [$this, $this->running_mean->update, $this->running_var->update];
+        $this->output = $this;
     }
 }

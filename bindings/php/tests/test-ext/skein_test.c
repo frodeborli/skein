@@ -213,6 +213,33 @@ PHP_FUNCTION(bgt_device_tensor)
 	RETURN_OBJ(view);
 }
 
+/* bgt_dlpack_tensor(int $ndim): a host Float32 tensor of ndim axes (each 1 but the last, 2), imported through ext-buffers' buffers_dlpack_import() */
+typedef struct { DLManagedTensorVersioned m; int64_t shape[64], strides[64]; float data[2]; } dl_tensor_t;
+static void dl_tensor_free(DLManagedTensorVersioned *m) { free(m->manager_ctx); }
+PHP_FUNCTION(bgt_dlpack_tensor)
+{
+	zend_long nd;
+	zend_object *t;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_LONG(nd) ZEND_PARSE_PARAMETERS_END();
+	if (nd < 1 || nd > 64) { zend_argument_value_error(1, "must be 1 to 64"); RETURN_THROWS(); }
+	dl_tensor_t *c = calloc(1, sizeof *c);
+	for (zend_long i = 0; i < nd; i++) { c->shape[i] = i == nd - 1 ? 2 : 1; c->strides[i] = i == nd - 1 ? 1 : 2; }
+	c->data[0] = 1.0f; c->data[1] = 2.0f;
+	c->m.version.major = DLPACK_MAJOR_VERSION;
+	c->m.version.minor = DLPACK_MINOR_VERSION;
+	c->m.manager_ctx = c;
+	c->m.deleter = dl_tensor_free;
+	c->m.dl_tensor.data = c->data;
+	c->m.dl_tensor.device.device_type = kDLCPU;
+	c->m.dl_tensor.ndim = (int32_t)nd;
+	c->m.dl_tensor.dtype.code = kDLFloat; c->m.dl_tensor.dtype.bits = 32; c->m.dl_tensor.dtype.lanes = 1;
+	c->m.dl_tensor.shape = c->shape;
+	c->m.dl_tensor.strides = c->strides;
+	if (!(t = buffers_dlpack_import(&c->m))) { free(c); RETURN_THROWS(); }
+	RETURN_OBJ(t);
+}
+
 /* bgt_op_info(string $name): the schema of an operation (sk_op_describe), or null */
 PHP_FUNCTION(bgt_op_info)
 {
@@ -335,6 +362,7 @@ static const zend_function_entry functions[] = {
 	PHP_FE(bgt_set_supports, ai_one)
 	PHP_FE(bgt_set_run_unsupported, ai_one)
 	PHP_FE(bgt_device_tensor, ai_one)
+	PHP_FE(bgt_dlpack_tensor, ai_one)
 	PHP_FE(bgt_op_info, ai_one)
 	PHP_FE(bgt_promote, ai_two)
 	PHP_FE(bgt_external, ai_one_two)

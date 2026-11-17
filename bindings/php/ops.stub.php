@@ -1059,7 +1059,7 @@ final class SetRows extends Operation
  *
  * One operation: $e->op is Op::Scan; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
  * Its results: ->carries, the final carries, under the keys of $init; ->values, the values stacked over the iterations ([$length, ...]), under
- * the keys the body gave them. The object is the first of them.
+ * the keys the body gave them. The object is the first stacked value when the body gives values, else the first carry.
  * Numerics: as its body's operations
  * Gradient: the gradient of its decomposition
  * @param int $length iterations

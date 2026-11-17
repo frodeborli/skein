@@ -83,10 +83,12 @@ echo "-- Scan, WhileLoop, Cond, CustomVjp: the callables' forms; results keyed a
 $wt = D([1, 2, 3, 4, 5, 6], [3, 2]);
 $h0 = D([0.5, -0.25], [2]);
 $sc = new Scan(fn(array $c, callable $row) => [['h' => new Tanh($c['h'] + $row($wt))], ['y' => $c['h'] * 2.0, 'z' => new Sum($c['h'])]], ['h' => $h0], 3);
-echo get_class($sc), ' ', $sc->op->name, ' ', json_encode(array_keys($sc->carries)), ' ', json_encode(array_keys($sc->values)), ' ', var_export($sc === $sc->carries['h'], true), "\n";
-echo J($sc->carries['h']), ' ', J($sc->values['y']), ' ', J($sc->values['z']), ' ', var_export($sc->values['z']->carries['h'] === $sc, true), "\n";
+echo get_class($sc), ' ', $sc->op->name, ' ', json_encode(array_keys($sc->carries)), ' ', json_encode(array_keys($sc->values)), ' ', var_export($sc === $sc->values['y'], true), ' ', var_export($sc === $sc->carries['h'], true), "\n";   /* (the object: the first stacked value) */
+echo J($sc->carries['h']), ' ', J($sc->values['y']), ' ', J($sc->values['z']), ' ', var_export($sc->values['z']->values['y'] === $sc, true), "\n";
+$nv = new Scan(fn(array $c, callable $row) => [['h' => $c['h'] * 2.0], []], ['h' => $h0], 3);   /* (no values: the object is the first carry) */
+echo var_export($nv === $nv->carries['h'], true), ' ', J($nv), "\n";
 $rv = new Scan(fn(array $c, callable $row) => [['h' => $c['h'] * 0.5 + $row($wt)], ['y' => $c['h']]], ['h' => $h0], 3, true);
-echo J($rv), ' ', J($rv->values['y']), ' ', J(grad(new Sum($rv) + new Sum($rv->values['y']), ['h0' => $h0])['h0']), "\n";
+echo J($rv->carries['h']), ' ', J($rv->values['y']), ' ', J(grad(new Sum($rv->carries['h']) + new Sum($rv->values['y']), ['h0' => $h0])['h0']), "\n";
 $kept = null;
 $ks = new Scan(function (array $c, callable $row) use (&$kept) { $kept = $row; return [$c, []]; }, ['h' => $h0], 3);   /* (a row function kept: an error after the body) */
 echo get_class($kept), ' ', E(fn() => $kept($wt)), "\n";
@@ -110,7 +112,7 @@ function rec61(array $a): CustomVjp { return new CustomVjp(fn($a) => $a['x'] * 2
 echo E(fn() => rec61(['x' => $h0])), "\n";
 
 echo "-- regression: the value of a gradient through a reverse scan, and of a Cond, as a string (eager) crashed\n";
-echo (string)grad(new Sum($rv), ['h0' => $h0])['h0'], "\n", (string)$c1, "\n";
+echo (string)grad(new Sum($rv->carries['h']), ['h0' => $h0])['h0'], "\n", (string)$c1, "\n";
 
 echo "-- withOperands(): the same operation and settings over other operands\n";
 $mi = new MatMul(new Input('a', DType::Float32, [2, 3]), new Input('b', DType::Float32, [3, 4]), Skein\Precision::Highest);
@@ -184,8 +186,9 @@ if_else: Cond
 loop_scan_outputs: Scan
 matmul_nbits_4: MatMulNbits
 -- Scan, WhileLoop, Cond, CustomVjp: the callables' forms; results keyed as given
-Skein\Scan Scan ["h"] ["y","z"] true
+Skein\Scan Scan ["h"] ["y","z"] true false
 [0.9999876917092759,0.9999983366043472] [[1.0,-0.5],[1.8102965072897328,1.8827510769945748],[1.9983785064365798,1.9997958198288965]] [0.25,1.8465237921421538,1.9990871631327383] true
+true [4.0,-2.0]
 [3.8125,5.46875] [[5.625,6.9375],[5.25,5.875],[0.5,-0.25]] [1.875,1.875]
 Closure Error: A Scan's row function works while its body is traced, not after
 ValueError: Skein\Scan: a stacked tensor of [3, ...] expected, [2, 1] given

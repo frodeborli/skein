@@ -279,8 +279,8 @@ parent::__construct(new Linear(8, 16), new Relu(null), $this->despeckle(...), ne
 
 - The three "linear"s: `nn\functional\Affine` (the operation, torch's `F.linear`), `Linear` (the layer), `init\linear_weights()` (starting values).
 - A layer with several outputs is its main output, and the others are read-only properties (LSTM: ->output, the object, ->hidden, ->cell;
-  GRU: ->output, ->hidden), as for an operation of several results (Topk: the object is ->values, ->indices). BatchNorm2d's `outputs()` gives
-  [y, new running mean, new running variance].
+  GRU: ->output, ->hidden), as for an operation of several results (Topk: the object is ->values, ->indices). BatchNorm2d: ->output, the object,
+  ->mean and ->var, the new running statistics.
 - Training mode is an ordinary named Input the Trainer fills.
 
 ## 13. Decisions and limits

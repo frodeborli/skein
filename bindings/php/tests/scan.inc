@@ -22,7 +22,7 @@ function scan_cases(): array
             $hp = $c['h'];
             return [['h' => new Tanh(new MatMul($hp, $rw($W)) * $s + $b) + new Reshape(new Take($hp, new Reshape($rw($ix), [1]), 1), [2, 1])], ['y' => new Sum($hp * 2.0, 1)]];
         }, ['h' => $h0], $L, $rev);
-        $r2 = [$sc, $sc->values['y']];
+        $r2 = [$sc->carries['h'], $sc->values['y']];
         $loss = new Sum($r2[0] ** 2) + new Sum($r2[1] * $r2[1] * new Reshape(new Arange(1, $L + 1, 1, DType::Float64), [$L, 1]));
         $h = $h0; $ys = [];
         foreach ($rev ? range($L - 1, 0, -1) : range(0, $L - 1) as $i) {

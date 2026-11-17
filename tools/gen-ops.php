@@ -102,7 +102,7 @@ foreach ($classes as $c) {
     $doc = ucfirst(rtrim(trim($doc), '.')) . '.';
     $lines = [$doc, '', "One operation: \$e->op is Op::{$c['case']}; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class."];
     if ($c['results']) $lines[] = 'Its results: ' . implode(', ', array_map(fn($r) => "->$r", $c['results'])) . " (each an object of this class; \$results has them all by name). The object is the first, ->{$c['results'][0]}.";
-    if ($c['groups']) $lines[] = 'Its results: ' . implode('; ', array_map(fn($g) => "->$g, " . $groupDoc[$g], $c['groups'])) . '. The object is the first of them.';
+    if ($c['groups']) $lines[] = 'Its results: ' . implode('; ', array_map(fn($g) => "->$g, " . $groupDoc[$g], $c['groups'])) . (in_array('values', $c['groups'], true) ? '. The object is the first stacked value when the body gives values, else the first carry.' : '. The object is the first of them.');
     if ($c['holes']) $lines[] = 'An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand\'s own name, ' . implode(', ', array_column(array_filter($c['params'], fn($p) => $p['hole']), 'name')) . ').';
     if (!empty($s['contract'])) $lines[] = "Numerics: {$s['contract']}";
     if (!empty($s['gradient'])) $lines[] = "Gradient: {$s['gradient']}";

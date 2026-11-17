@@ -72,9 +72,13 @@ static int64_t elems(const std::vector<int64_t> &shape) { int64_t n = 1; for (in
 
 /* a file's shape as untrusted input: at most SK_MAX_NDIM dimensions, none negative, and an element count and size (in bytes, of dtype dt when it is
  * known) that fit in 63 bits; "" when it holds, else what is wrong */
+static thread_local bool too_many_dims;   /* (the last problem was a shape of more dimensions than Skein has: a ValueError, not an I/O error) */
 static std::string shape_problem(const std::vector<int64_t> &shape, int dt)
 {
-	if (shape.size() > SK_MAX_NDIM) return "a shape of " + std::to_string(shape.size()) + " dimensions (at most " + std::to_string(SK_MAX_NDIM) + ")";
+	if (shape.size() > SK_MAX_NDIM) {
+		too_many_dims = true;
+		return std::to_string(shape.size()) + " dimensions: Skein supports up to " + std::to_string(SK_MAX_NDIM) + " dimensions; reshape first";
+	}
 	int64_t n = 1;
 	for (int64_t d : shape) {
 		if (d < 0) return "a negative dimension";
@@ -179,7 +183,6 @@ static bool npy_header(const uint8_t *p, size_t len, Rec &r, uint64_t &data_off,
 		q = end;
 		while (q < qe && (*q == 'L')) q++;
 	}
-	if (r.shape.size() > SK_MAX_NDIM) { err = "an .npy array of more dimensions than libskein has"; return false; }
 	std::string sp = shape_problem(r.shape, r.dtype);
 	if (!sp.empty()) { err = "an .npy array of " + sp; return false; }
 	return true;
@@ -1334,8 +1337,9 @@ SK_API sk_status sk_load(sk_context *ctx, const char *path, const char *const *o
 		if (!cfg.empty() && skj_get(j.v, "skein")) return fail(SK_E_VALUE, "load(): '%s/config.json' has a section \"skein\" that is not a saved model's (no graph in it); 'graph' => false loads the weights only", path);
 	}
 	std::string err;
+	tf::too_many_dims = false;
 	auto src = tf::source(path, err);
-	if (!src) return fail(SK_E_IO, "load(): %s", err.c_str());
+	if (!src) return fail(tf::too_many_dims ? SK_E_VALUE : SK_E_IO, "load(): %s", err.c_str());
 	std::vector<std::string> names;
 	bool have_names = o.count("names") > 0;
 	if (have_names) {
@@ -1357,8 +1361,9 @@ SK_API sk_status sk_tensors_info(sk_context *ctx, const char *path, char **json_
 {
 	if (!path || !json_out) return fail(SK_E_INVALID_ARGUMENT, "sk_tensors_info(): NULL argument");
 	std::string err;
+	tf::too_many_dims = false;
 	auto src = tf::source(path, err);
-	if (!src) return fail(SK_E_IO, "tensors_info(): %s", err.c_str());
+	if (!src) return fail(tf::too_many_dims ? SK_E_VALUE : SK_E_IO, "tensors_info(): %s", err.c_str());
 	std::string j = tf::info_json(ctx, *src);
 	*json_out = strdup(j.c_str());
 	return SK_OK;

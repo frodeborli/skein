@@ -50,7 +50,8 @@ echo J($z->getTensor()), "\n";
 try { (new Add(new Lin(2, 1, $x), new Lin(2, 1, $x)))->compute(['x' => F([1, 2], [1, 2]), 'weight' => F([1, 1], [1, 2])]); } catch (ValueError $e) { echo $e->getMessage(), "\n"; }
 /* misuse: a layer that did not build, an Input as a layer's expression, a Parameter of something not a Tensor */
 try { new Add(new Unbuilt(), 1); } catch (Error $e) { echo $e->getMessage(), "\n"; }
-try { new class extends Expression { public function __construct() { parent::__construct(new Input('q')); } }; } catch (Error $e) { echo preg_replace('/^\S*@anonymous\S*:?/', 'class@anonymous:', $e->getMessage()), "\n"; }
+$ql = new class extends Expression { public function __construct() { parent::__construct(new Input('q')); } };   /* (over an Input: an identity node of its own) */
+echo $ql->op->name, ' ', json_encode(array_keys((new Skein\Graph(['y' => $ql]))->inputs)), "\n";
 try { new Parameter(new stdClass()); } catch (TypeError $e) { echo $e->getMessage(), "\n"; }
 $p->value = F([1, 2], [2]);   // another shape: an error that names it, not a crash
 try { ($p * 2)->getTensor(); } catch (ValueError $e) { echo $e->getMessage(), "\n"; }
@@ -75,7 +76,7 @@ Two different inputs are named 'x': name them apart (new Input('left', ...), a l
 [[8]]
 Two Parameters of this graph are named 'weight': give the one to replace by its object (withInputs() of the expression that reads it), or name them apart
 This Unbuilt was not built: its constructor must pass the Expression it built to parent::__construct()
-class@anonymous: an Input cannot be a layer's expression itself (a layer computes something of its input)
+Contiguous ["q"]
 Skein\Parameter::__construct(): Argument #1 ($value) must be of type Buffers\Tensor, stdClass given
 The Parameter 'p' is float32 [1]; its value now is float32 [2] (a Parameter's dtype and shape are fixed: make a new one)
 cycles collected
