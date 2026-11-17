@@ -58,6 +58,9 @@ def wc(k, w=3, t=15, mn=0.1):
     if k < w: return k / max(1, w)
     return max(mn, 0.5 * (1 + math.cos(math.pi * min(1.0, (k - w) / max(1, t - w)))))
 R['sgd_warmup_cosine'] = run('wc', lambda ps: torch.optim.SGD(ps, lr=0.1), sched=lambda o: torch.optim.lr_scheduler.LambdaLR(o, wc))
+R['rmsprop'] = run('rmsprop', lambda ps: torch.optim.RMSprop(ps, lr=1e-2))
+R['rmsprop_centered'] = run('rmsc', lambda ps: torch.optim.RMSprop(ps, lr=5e-3, alpha=0.9, weight_decay=1e-2, momentum=0.8, centered=True))
+R['adagrad'] = run('adagrad', lambda ps: torch.optim.Adagrad(ps, lr=5e-2, lr_decay=0.01, weight_decay=1e-2, initial_accumulator_value=0.1))
 
 # conv1d / conv2d: values and the gradients of sum(y * r) with respect to x, w, b
 c = {}

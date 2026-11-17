@@ -93,6 +93,18 @@ function diffops_build(string $op, array $I, array $a): array
         'fftn', 'ifftn' => diffops_results(diffops_new("fft\\", $op, $I['x'], $I['y'] ?? null, $a['s'], $a['axes'], $a['norm']), 'real', 'imag'),
         'rfftn' => diffops_results(new Rfftn($I['x'], $a['s'], $a['axes'], $a['norm']), 'real', 'imag'),
         'irfftn' => [new Irfftn($I['x'], $I['y'], $a['s'], $a['axes'], $a['norm'])],
+        /* round 66 */
+        'tan', 'atan', 'asin', 'acos', 'sinh', 'cosh', 'expm1', 'log2', 'log10', 'hardsigmoid', 'hardswish', 'mish', 'selu', 'logsigmoid', 'softsign' => [diffops_new('', $op, $I['x'])],
+        'atan2' => [new Skein\Atan2($I['a'], $I['b'])],
+        'hardtanh' => [new Skein\Hardtanh($I['x'], $a['min'], $a['max'])],
+        'glu' => [new Skein\Glu($I['x'], $a['axis'])],
+        'stack' => [new Skein\Stack(array_values(array_filter($I, fn($k) => $k[0] === 'x', ARRAY_FILTER_USE_KEY)), $a['axis'])],
+        'roll' => [new Skein\Roll($I['x'], $a['shifts'], $a['axis'])],
+        'tile' => [new Skein\Tile($I['x'], $a['reps'])],
+        'conv_transpose2d' => [new Skein\nn\functional\ConvTranspose2d($I['x'], $I['w'], $I['b'] ?? null, $a['stride'], $a['padding'], $a['output_padding'], $a['dilation'])],
+        'binary_cross_entropy' => [new Skein\nn\functional\BinaryCrossEntropy($I['x'], $I['y'], $a['reduction'])],
+        'smooth_l1_loss' => [new Skein\nn\functional\SmoothL1Loss($I['x'], $I['y'], $a['reduction'], $a['beta'])],
+        'cosine_similarity' => [new Skein\nn\functional\CosineSimilarity($I['a'], $I['b'], $a['axis'])],
         default => throw new LogicException("no case builder for $op"),
     };
 }
@@ -100,7 +112,7 @@ function diffops_build(string $op, array $I, array $a): array
 /** an operation of a case by its function's name ($op in snake case under the namespace $ns of Skein: floor_divide is Skein\FloorDivide) */
 function diffops_new(string $ns, string $op, mixed ...$args): Skein\Expression
 {
-    $name = ['isnan' => 'IsNan', 'isinf' => 'IsInf', 'isfinite' => 'IsFinite', 'logsumexp' => 'LogSumExp'][$op] ?? str_replace('_', '', ucwords($op, '_'));
+    $name = ['isnan' => 'IsNan', 'isinf' => 'IsInf', 'isfinite' => 'IsFinite', 'logsumexp' => 'LogSumExp', 'logsigmoid' => 'LogSigmoid'][$op] ?? str_replace('_', '', ucwords($op, '_'));
     $class = "Skein\\$ns$name";
     return new $class(...$args);
 }
@@ -324,6 +336,37 @@ function diffops_cases(): array
         $add('nll_loss', ['x' => $in('Float32', [6, 5]), 'i' => $in('Int64', [6], 'idx+:5')], ['reduction' => $r]);
     }
     foreach (['batchmean', 'sum', 'none'] as $r) $add('kl_div', ['x' => $in('Float32', [3, 6]), 'y' => $in('Float32', [3, 6], 'pos')], ['reduction' => $r]);
+    /* round 66: the elementwise functions, activations, shape functions, a layer and losses torch has and Skein lacked */
+    foreach (['tan' => 'unit', 'atan' => 'n', 'asin' => 'unit', 'acos' => 'unit', 'sinh' => 'n', 'cosh' => 'n', 'expm1' => 'n', 'log2' => 'pos', 'log10' => 'pos',
+        'hardsigmoid' => 'n', 'hardswish' => 'n', 'mish' => 'n', 'selu' => 'n', 'logsigmoid' => 'n', 'softsign' => 'n'] as $op => $k) {
+        foreach ([[3, 5], [], [0, 2]] as $s) $add($op, ['x' => $in('Float32', $s, $k)]);
+        $add($op, ['x' => $in('Float32', [4, 6], $k, 't')]);
+        foreach (['Float16', 'BFloat16'] as $dt) $add($op, ['x' => $in($dt, [5, 7], $k)]);
+    }
+    foreach (['atan' => [-1e30, -40, -2.5, -1, -0.3, -1e-6, 0, 1e-6, 0.3, 1, 2.5, 40, 1e30], 'expm1' => [-80, -1, -0.5, -0.49, -1e-3, -1e-7, 0, 1e-7, 1e-3, 0.49, 0.5, 1, 20],
+        'sinh' => [-80, -1, -0.5, -0.49, -1e-3, -1e-7, 0, 1e-7, 1e-3, 0.49, 0.5, 1, 20]] as $op => $v)
+        $add($op, ['x' => ['dtype' => 'Float32', 'shape' => [count($v)], 'values' => $v]], [], "$op at the edges of its ranges");
+    foreach ([[[3, 4], [3, 4]], [[3, 1], [1, 4]], [[2, 3], []]] as [$sa, $sb]) $add('atan2', ['a' => $in('Float32', $sa), 'b' => $in('Float32', $sb, 'nz')]);
+    $add('atan2', ['a' => ['dtype' => 'Float32', 'shape' => [8], 'values' => [1, 1, -1, -1, 0, 2, -2, 0]], 'b' => ['dtype' => 'Float32', 'shape' => [8], 'values' => [1, -1, 1, -1, -1, 0, 0, 1]]], [], 'atan2 in every quadrant and on the axes', false);   /* (on an axis the angle's gradient is a limit) */
+    foreach ([[-1.0, 1.0], [-0.5, 2.0]] as [$lo, $hi]) $add('hardtanh', ['x' => $in('Float32', [4, 5])], ['min' => $lo, 'max' => $hi]);
+    foreach ([[[4, 6], -1], [[6, 3], 0], [[2, 4, 3], 1]] as [$s, $ax]) $add('glu', ['x' => $in('Float32', $s)], ['axis' => $ax]);
+    foreach ([[[[2, 3], [2, 3]], 0], [[[2, 3], [2, 3], [2, 3]], -1], [[[4], [4]], 1], [[[]], 0]] as [$ss, $ax]) {
+        $ins = []; foreach ($ss as $j => $sh) $ins["x$j"] = $in('Float32', $sh);
+        $add('stack', $ins, ['axis' => $ax]);
+    }
+    foreach ([[[5], 2, 0], [[3, 4], [1, -1], [0, 1]], [[2, 3, 4], 7, null], [[3, 4], -2, 1], [[4, 3], 0, 0]] as [$s, $sh, $ax]) $add('roll', ['x' => $in('Float32', $s)], ['shifts' => $sh, 'axis' => $ax]);
+    foreach ([[[2, 3], [2, 1]], [[3], [2, 2]], [[2, 1, 3], [3]], [[2, 3], [1, 1]]] as [$s, $r]) $add('tile', ['x' => $in('Float32', $s)], ['reps' => $r]);
+    foreach ([[[1, 2, 4, 5], [2, 3, 3, 3], 1, 0, 0, 1, true], [[2, 3, 3, 4], [3, 2, 3, 2], 2, 1, 1, 1, false], [[1, 2, 5, 4], [2, 2, 2, 3], [2, 1], [0, 1], [1, 0], [1, 2], true],
+        [[1, 1, 3, 3], [1, 2, 3, 3], 3, 2, 2, 1, true]] as [$sx, $sw, $st, $p, $op_, $d, $b])
+        $add('conv_transpose2d', ['x' => $in('Float32', $sx), 'w' => $in('Float32', $sw)] + ($b ? ['b' => $in('Float32', [$sw[1]])] : []), ['stride' => $st, 'padding' => $p, 'output_padding' => $op_, 'dilation' => $d]);
+    foreach (['mean', 'sum', 'none'] as $r) {
+        $add('binary_cross_entropy', ['x' => $in('Float32', [3, 5], 'prob'), 'y' => $in('Float32', [3, 5], 'prob')], ['reduction' => $r]);
+        $add('smooth_l1_loss', ['x' => $in('Float32', [4, 5]), 'y' => $in('Float32', [4, 5])], ['reduction' => $r, 'beta' => 0.5]);
+    }
+    $add('binary_cross_entropy', ['x' => ['dtype' => 'Float32', 'shape' => [4], 'values' => [0, 1, 0, 1]], 'y' => ['dtype' => 'Float32', 'shape' => [4], 'values' => [0, 1, 1, 0]]], ['reduction' => 'none'], 'binary_cross_entropy at 0 and 1: its logs at least -100', false);   /* (the gradient there: PyTorch's own formula, not the clamped logs') */
+    $add('smooth_l1_loss', ['x' => $in('Float32', [4, 5]), 'y' => $in('Float32', [4, 5])], ['reduction' => 'mean', 'beta' => 0.0]);
+    foreach ([[[3, 4], [3, 4], 1], [[2, 3, 4], [1, 3, 4], 1], [[4, 5], [4, 5], 0]] as [$sa, $sb, $ax]) $add('cosine_similarity', ['a' => $in('Float32', $sa), 'b' => $in('Float32', $sb)], ['axis' => $ax]);
+
     /* round 39: prod with zeros (its gradient), einsum's diagonals and "..." */
     $add('prod', ['x' => ['dtype' => 'Float32', 'shape' => [4, 3], 'values' => [1.5, 0, 2, -1, 0.5, 3, 0, 0, 2, 1.25, -2, 0.5]]], ['axis' => 1, 'keepdims' => false], 'prod with zeros (none, one, two in a row)');
     $add('prod', ['x' => ['dtype' => 'Float32', 'shape' => [2, 3], 'values' => [0, 2, 3, 1, 0, 0]]], ['axis' => null, 'keepdims' => false], 'prod with zeros, all axes');

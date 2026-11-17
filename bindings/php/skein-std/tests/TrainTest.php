@@ -262,9 +262,10 @@ t('train: training_precision() is the same on every run on a machine: the first 
     }
 });
 
-t('train: SGD (momentum, dampening, Nesterov) and Lion run on the ggml devices as on the reference backend (their scalar arithmetic was Float64, which ggml holds only where it is cast: they were refused)', function () {
+t('train: SGD (momentum, dampening, Nesterov), Lion, RMSprop and Adagrad run on the ggml devices as on the reference backend (their scalar arithmetic was Float64, which ggml holds only where it is cast: they were refused)', function () {
     if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml backend)\n"; return; }
-    foreach ([fn() => new SGD(0.3, momentum: 0.9, dampening: 0.1, weightDecay: 1e-4), fn() => new SGD(0.3, momentum: 0.9, nesterov: true), fn() => new Skein\train\Lion(1e-3, weightDecay: 0.1)] as $k => $make) {
+    foreach ([fn() => new SGD(0.3, momentum: 0.9, dampening: 0.1, weightDecay: 1e-4), fn() => new SGD(0.3, momentum: 0.9, nesterov: true), fn() => new Skein\train\Lion(1e-3, weightDecay: 0.1),
+        fn() => new Skein\train\RMSprop(1e-2, weightDecay: 1e-4, momentum: 0.5, centered: true), fn() => new Skein\train\Adagrad(0.1, 0.01, 1e-4, 0.1)] as $k => $make) {
         $want = tiny_train($make(), 5);
         foreach (Skein\backends()['ggml'] as $d) {
             $got = tiny_train($make(), 5, backend: 'ggml', options: ['device' => $d]);

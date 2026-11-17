@@ -75,7 +75,10 @@ for ($s = $start; $s < min($steps, $stop); $s++) {
         Checkpoint::save($values, "$out/checkpoint.safetensors", $s + 1, $state, null, $opt, loader: $prefetch->state(), policy: end($pjrt->stats($trainGraph)['plans'])['policy']);
     }
 }
-if ($s < $steps) { Checkpoint::save($values, "$out/checkpoint.safetensors", $s, $state, null, $opt, loader: $prefetch->state(), policy: end($pjrt->stats($trainGraph)['plans'])['policy']); exit("stopped at step $s: run again to resume\n"); }
+if ($s < $steps) {   /* (stopped early: the checkpoint of the steps run here; none ran: the one there is) */
+    if ($s > $start) Checkpoint::save($values, "$out/checkpoint.safetensors", $s, $state, null, $opt, loader: $prefetch->state(), policy: end($pjrt->stats($trainGraph)['plans'])['policy']);
+    exit("stopped at step $s: run again to resume\n");
+}
 
 /* the adapters merged into the base weights, as GGUF (Q8_0) for llama.cpp; PEFT's adapter file too */
 $host = array_map(fn($t) => $t->to(Buffers\CpuDevice::get()), $values);

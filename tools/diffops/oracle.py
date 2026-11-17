@@ -26,10 +26,11 @@ EXACT = {'neg', 'abs', 'maximum', 'minimum', 'less', 'equal', 'where', 'cast', '
          'flip', 'update_slice', 'concat', 'contiguous', 'take', 'topk', 'set_rows', 'embedding', 'full', 'arange', 'repeat_interleave',
          'bitwise_and', 'bitwise_or', 'bitwise_xor', 'bitwise_left_shift', 'bitwise_right_shift',
          'greater', 'less_equal', 'greater_equal', 'not_equal', 'logical_and', 'logical_or', 'logical_not', 'isnan', 'isinf', 'isfinite', 'floor', 'ceil',
-         'trunc', 'round', 'sign', 'clamp', 'relu', 'any', 'all', 'argmin', 'cummax', 'cummin', 'sort', 'argsort', 'take_along_axis', 'triu', 'tril', 'one_hot', 'max_pool2d'}
+         'trunc', 'round', 'sign', 'clamp', 'relu', 'hardtanh', 'stack', 'roll', 'tile', 'any', 'all', 'argmin', 'cummax', 'cummin', 'sort', 'argsort', 'take_along_axis', 'triu', 'tril', 'one_hot', 'max_pool2d'}
 ELEM = {'exp', 'log', 'sqrt', 'sin', 'cos', 'tanh', 'erf', 'sigmoid', 'reciprocal', 'rsqrt', 'log1p', 'silu', 'softplus', 'gelu', 'add', 'sub', 'mul', 'div', 'pow',
-        'floor_divide', 'remainder', 'fmod', 'elu', 'leaky_relu'}
-MM = {'matmul', 'attention', 'conv1d', 'conv2d', 'einsum'}
+        'floor_divide', 'remainder', 'fmod', 'elu', 'leaky_relu', 'tan', 'atan', 'asin', 'acos', 'atan2', 'sinh', 'cosh', 'expm1', 'log2', 'log10',
+        'hardsigmoid', 'hardswish', 'mish', 'selu', 'logsigmoid', 'softsign', 'glu'}
+MM = {'matmul', 'attention', 'conv1d', 'conv2d', 'einsum', 'conv_transpose2d'}
 
 # deliberate refusals: (operation, target pattern, message pattern) -> the reason, listed in the coverage document
 KNOWN_ERRORS = [
@@ -70,6 +71,10 @@ def build(op, I, a, dts):
         return [getattr(torch, op)(x)]
     if op == 'silu': return [F.silu(x)]
     if op == 'softplus': return [torch.log1p(torch.exp(-x.abs())) + torch.clamp(x, min=0)]
+    if op in ('tan', 'atan', 'asin', 'acos', 'sinh', 'cosh', 'expm1', 'log2', 'log10'): return [getattr(torch, op)(x)]
+    if op in ('hardsigmoid', 'hardswish', 'mish', 'selu', 'logsigmoid', 'softsign'): return [getattr(F, op)(x)]
+    if op == 'hardtanh': return [F.hardtanh(x, a['min'], a['max'])]
+    if op == 'glu': return [F.glu(x, a['axis'])]
     if op == 'relu': return [F.relu(x)]
     if op == 'elu': return [F.elu(x)]
     if op == 'leaky_relu': return [F.leaky_relu(x, 0.01)]
@@ -229,6 +234,14 @@ def build(op, I, a, dts):
         v, i = torch.sort(x, dim=a['axis'], descending=a['descending'], stable=True)
         return [v, i] if op == 'sort' else [i]
     if op in ('mse_loss', 'l1_loss'): return [getattr(F, op)(I['x'], I['y'], reduction=a['reduction'])]
+    if op == 'binary_cross_entropy': return [F.binary_cross_entropy(I['x'], I['y'], reduction=a['reduction'])]
+    if op == 'smooth_l1_loss': return [F.smooth_l1_loss(I['x'], I['y'], reduction=a['reduction'], beta=a['beta'])]
+    if op == 'cosine_similarity': return [F.cosine_similarity(I['a'], I['b'], dim=a['axis'])]
+    if op == 'atan2': return [torch.atan2(I['a'], I['b'])]
+    if op == 'stack': return [torch.stack([I[k] for k in sorted(I) if k[0] == 'x'], a['axis'])]
+    if op == 'roll': return [torch.roll(x, a['shifts'], a['axis'])]
+    if op == 'tile': return [torch.tile(x, a['reps'])]
+    if op == 'conv_transpose2d': return [F.conv_transpose2d(x, I['w'], I.get('b'), a['stride'], a['padding'], a['output_padding'], 1, a['dilation'])]
     if op == 'huber_loss': return [F.huber_loss(I['x'], I['y'], reduction=a['reduction'], delta=a['delta'])]
     if op == 'binary_cross_entropy_with_logits': return [F.binary_cross_entropy_with_logits(I['x'], I['y'], reduction=a['reduction'])]
     if op == 'nll_loss': return [F.nll_loss(F.log_softmax(I['x'], 1), I['i'], reduction=a['reduction'])]
@@ -342,7 +355,7 @@ def magnitude(op, I, a, k, dts):
     """S: the result of the operation on |inputs| (sum, mean, matmul, conv: the bound of the summation error), else |result|"""
     if op == 'det' and k == 0:   # (Hadamard's bound: the product of the rows' norms)
         return I['a'].double().norm(dim=-1).prod(dim=-1).abs()
-    if op in ('sum', 'mean', 'matmul', 'conv1d', 'conv2d', 'scatter_add', 'einsum', 'cumsum', 'avg_pool2d', 'logsumexp'):
+    if op in ('sum', 'mean', 'matmul', 'conv1d', 'conv2d', 'conv_transpose2d', 'scatter_add', 'einsum', 'cumsum', 'avg_pool2d', 'logsumexp'):
         J = {n: (v.abs() if v.is_floating_point() else v) for n, v in I.items()}
         with torch.no_grad():
             return build(op, J, a, dts)[k].double().abs()

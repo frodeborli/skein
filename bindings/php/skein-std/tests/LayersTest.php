@@ -227,3 +227,28 @@ t('several results are one object: LSTM ->output (the object), ->hidden, ->cell;
     $bn = new BatchNorm2d(3, new Input('img', DType::Float32, [2, 3, 4, 4]));
     check($bn->output === $bn && $bn->mean === $bn->running_mean->update && $bn->var === $bn->running_var->update && !method_exists($bn, 'outputs'), 'BatchNorm2d: ->output (the object), ->mean and ->var (the new running statistics), no outputs()');
 });
+
+t('layers (round 66): Conv1d, ConvTranspose2d and RMSNorm: PyTorch\'s parameter names, shapes and starting bounds, and the functional operation over their weights (diffops checks those against torch)', function () {
+    $x1 = new Input('x1', DType::Float32, [2, 3, 9]);
+    $c1 = new Skein\nn\Conv1d(3, 4, 3, $x1, stride: 2, padding: 1, name: 'c1');
+    $x2 = new Input('x2', DType::Float32, [1, 4, 5, 5]);
+    $ct = new Skein\nn\ConvTranspose2d(4, 2, [3, 2], $x2, stride: 2, padding: 1, outputPadding: 1, name: 'ct');
+    $rn = new Skein\nn\RMSNorm(6, new Input('x3', DType::Float32, [2, 6]), name: 'rn');
+    $sd = state_dict(new Graph(['a' => $c1, 'b' => $ct, 'c' => $rn]));
+    $shapes = array_map(fn($t) => $t->shape->toArray(), $sd);
+    ksort($shapes);
+    check($shapes === ['c1.bias' => [4], 'c1.weight' => [4, 3, 3], 'ct.bias' => [2], 'ct.weight' => [4, 2, 3, 2], 'rn.weight' => [6]], 'state_dict names and shapes as PyTorch\'s: ' . json_encode($shapes));
+    $max = function (Tensor $t): float { $a = $t->toArray(); $m = 0.0; array_walk_recursive($a, function ($v) use (&$m) { $m = max($m, abs($v)); }); return $m; };
+    check($max($sd['c1.weight']) <= 1 / sqrt(9) + 1e-6 && $max($sd['c1.bias']) <= 1 / sqrt(9) + 1e-6, 'Conv1d: weight and bias within 1/sqrt(in k)');
+    check($max($sd['ct.weight']) <= 1 / sqrt(12) + 1e-6 && $max($sd['ct.bias']) <= 1 / sqrt(12) + 1e-6, 'ConvTranspose2d: within 1/sqrt(out kh kw) (PyTorch\'s fan_in of its weight)');
+    check($rn->weight->value->toArray() === [1.0, 1.0, 1.0, 1.0, 1.0, 1.0] && $rn->eps === null, 'RMSNorm: weight ones, eps null (the dtype\'s epsilon)');
+    $v1 = Tensor::fromArray(array_map(fn($i) => sin($i), range(1, 54)), DType::Float32)->reshape([2, 3, 9]);
+    $v2 = Tensor::fromArray(array_map(fn($i) => cos($i), range(1, 100)), DType::Float32)->reshape([1, 4, 5, 5]);
+    close($c1->compute(['x1' => $v1])->toArray(), (new Skein\nn\functional\Conv1d($v1, $c1->weight, $c1->bias, 2, 1))->compute()->toArray(), 1e-6, 'Conv1d over its weights');
+    $y = $ct->compute(['x2' => $v2]);
+    check($y->shape->toArray() === [1, 2, 10, 9], 'ConvTranspose2d: (H - 1) s - 2 p + (k - 1) + op + 1: ' . json_encode($y->shape->toArray()));
+    close($y->toArray(), (new Skein\nn\functional\ConvTranspose2d($v2, $ct->weight, $ct->bias, 2, 1, 1))->compute()->toArray(), 1e-6, 'ConvTranspose2d over its weights');
+    $v3 = Tensor::fromArray([[1.0, -2.0, 3.0, 0.5, 0.0, 1.0], [2.0, 2.0, 2.0, 2.0, 2.0, 2.0]], DType::Float32);
+    $ms = (1 + 4 + 9 + 0.25 + 0 + 1) / 6;
+    close($rn->compute(['x3' => $v3])->toArray(), [[1 / sqrt($ms + 1.1920928955078125e-7), -2 / sqrt($ms + 1.1920928955078125e-7), 3 / sqrt($ms + 1.1920928955078125e-7), 0.5 / sqrt($ms + 1.1920928955078125e-7), 0.0, 1 / sqrt($ms + 1.1920928955078125e-7)], array_fill(0, 6, 2 / sqrt(4 + 1.1920928955078125e-7))], 1e-6, 'RMSNorm: x / sqrt(mean(x^2) + eps)');
+});

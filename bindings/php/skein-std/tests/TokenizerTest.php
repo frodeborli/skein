@@ -39,3 +39,9 @@ t('tokenizer: GGUF vocabularies (byte-level BPE: Llama 3, Qwen3; SentencePiece: 
     }
     if (!$n) echo "     (skipped: set SKEIN_GGUF_MODELS to a directory with the files of tests/data/gguf-tokens.json)\n";
 });
+
+t('tokenizer: a model directory without tokenizer.json is a RuntimeException that says so (regression: a warning, then JsonException "Syntax error")', function () {
+    $dir = __DIR__ . '/data/llama-tiny';
+    try { Skein\tokenizers\load($dir); throw new LogicException('no error'); }
+    catch (RuntimeException $e) { check($e->getMessage() === "No tokenizer file '$dir/tokenizer.json': the model directory has no tokenizer.json", $e->getMessage()); }
+});

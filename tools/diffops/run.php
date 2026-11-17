@@ -27,7 +27,7 @@ function cstrides(array $shape): array
     return $s;
 }
 
-/** values of a kind: n (about -2 .. 2), pos (0.1 .. 3), nz (|x| 0.25 .. 2), int (-9 .. 9), nzint (±1 .. ±5), uint (0 .. 15), bool, idx:N (-N .. N-1), distinct (a permutation, scaled), shift (0 .. 7) */
+/** values of a kind: n (about -2 .. 2), pos (0.1 .. 3), unit (-0.95 .. 0.95), prob (0.02 .. 0.98), nz (|x| 0.25 .. 2), int (-9 .. 9), nzint (±1 .. ±5), uint (0 .. 15), bool, idx:N (-N .. N-1), distinct (a permutation, scaled), shift (0 .. 7) */
 function values(string $kind, int $n): array
 {
     $u = fn() => mt_rand() / mt_getrandmax();
@@ -43,6 +43,8 @@ function values(string $kind, int $n): array
         $kind === 'shift' => mt_rand(0, 7),
         $kind === 'nzint' => mt_rand(0, 1) ? mt_rand(1, 5) : -mt_rand(1, 5),
         $kind === 'small' => mt_rand(0, 3) - 1.5,   /* (ties: equal values) */
+        $kind === 'unit' => ($u() - 0.5) * 1.9,   /* (inside (-1, 1): asin, acos) */
+        $kind === 'prob' => 0.02 + $u() * 0.96,
         str_starts_with($kind, 'idx:') => mt_rand(-(int)substr($kind, 4), (int)substr($kind, 4) - 1),
         str_starts_with($kind, 'idx+:') => mt_rand(0, (int)substr($kind, 5) - 1),
     };

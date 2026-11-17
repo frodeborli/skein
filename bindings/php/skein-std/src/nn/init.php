@@ -111,3 +111,21 @@ function batch_norm_weights(int $channels, DType $dtype = DType::Float32): array
 {
     return [constant([$channels], 1.0, $dtype), constant([$channels], 0.0, $dtype), constant([$channels], 0.0, $dtype), constant([$channels], 1.0, $dtype)];
 }
+
+/** torch.nn.Conv1d's start: [weight [out, in, k] (kaiming_uniform, a = sqrt(5)), bias [out] (U(-1/sqrt(in k), 1/sqrt(in k)), or null)] */
+function conv1d_weights(int $in, int $out, int $kernel, ?Rng $rng = null, bool $bias = true, DType $dtype = DType::Float32): array
+{
+    $w = kaiming_uniform([$out, $in, $kernel], $rng, sqrt(5.0), 'fan_in', 'leaky_relu', $dtype);
+    $bound = 1.0 / sqrt($in * $kernel);
+    return [$w, $bias ? uniform([$out], $rng, -$bound, $bound, $dtype) : null];
+}
+
+/** torch.nn.ConvTranspose2d's start: [weight [in, out, kh, kw] (kaiming_uniform, a = sqrt(5): its fan_in is out kh kw, as PyTorch's), bias [out]
+ * (U(-1/sqrt(out kh kw), ...)), or null] */
+function conv_transpose2d_weights(int $in, int $out, array|int $kernel, ?Rng $rng = null, bool $bias = true, DType $dtype = DType::Float32): array
+{
+    [$kh, $kw] = is_array($kernel) ? $kernel : [$kernel, $kernel];
+    $w = kaiming_uniform([$in, $out, $kh, $kw], $rng, sqrt(5.0), 'fan_in', 'leaky_relu', $dtype);
+    $bound = 1.0 / sqrt($out * $kh * $kw);
+    return [$w, $bias ? uniform([$out], $rng, -$bound, $bound, $dtype) : null];
+}

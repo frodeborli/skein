@@ -40,6 +40,7 @@ final class Tokenizer
     /** @param string|array $source a tokenizer.json file, or its contents decoded (fromGguf() makes them from a GGUF file's metadata) */
     public function __construct(string|array $source)
     {
+        if (is_string($source) && !is_file($source)) throw new \RuntimeException("No tokenizer file '$source'" . (str_ends_with($source, '/tokenizer.json') ? ': the model directory has no tokenizer.json' : ''));
         $json = is_array($source) ? $source : json_decode(file_get_contents($source), true, 512, JSON_THROW_ON_ERROR);
         if (($json['model']['type'] ?? '') === 'SPM') {
             $this->vocab = $json['model']['vocab'];

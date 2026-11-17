@@ -1,7 +1,7 @@
 <?php
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
-use Skein\train\{AdamW, Adam, SGD, Lion, Adafactor, Schedule};
+use Skein\train\{AdamW, Adam, SGD, Lion, Adafactor, RMSprop, Adagrad, Schedule};
 use Skein\{Mean, Slice, Sum, Tanh};
 use Skein\nn\functional\{Affine, Conv1d, Conv2d, Dropout, TransformerBlock};
 
@@ -72,6 +72,15 @@ t('toolkit: SGD (plain, momentum with dampening and weight decay, Nesterov), Ada
     toolkit_close('adamw', toolkit_run('adamw', new AdamW(1e-2, weightDecay: 1e-2)), 1e-10);
     toolkit_close('lion', toolkit_run('lion', new Lion(1e-3, weightDecay: 0.1)), 1e-10);
     toolkit_close('adafactor', toolkit_run('adafactor', new Adafactor(1e-2, weightDecay: 1e-2)), 1e-10);
+});
+
+t('toolkit: RMSprop (plain; centered with momentum and weight decay) and Adagrad (lr decay, weight decay, an initial accumulator): PyTorch\'s trajectories (Float64, 15 steps)', function () {
+    toolkit_close('rmsprop', toolkit_run('rmsprop', new RMSprop(1e-2)), 1e-10);
+    toolkit_close('rmsprop_centered', toolkit_run('rmsprop_centered', new RMSprop(5e-3, 0.9, weightDecay: 1e-2, momentum: 0.8, centered: true)), 1e-10);
+    toolkit_close('adagrad', toolkit_run('adagrad', new Adagrad(5e-2, 0.01, 1e-2, 0.1)), 1e-10);
+    $r = Skein\train\Optimizer::fromConfig(RMSprop::class, (new RMSprop(5e-3, momentum: 0.8, centered: true))->config());
+    $a = Skein\train\Optimizer::fromConfig(Adagrad::class, (new Adagrad(5e-2, 0.01, initialAccumulatorValue: 0.1))->config());
+    check($r->centered && $r->momentum == 0.8 && $a->lrDecay == 0.01 && $a->initialAccumulatorValue == 0.1, 'RMSprop and Adagrad from their config (a checkpoint\'s metadata)');
 });
 
 t('toolkit: gradient clipping by the global norm, schedules (linear warmup, cosine, warmup + cosine), gradient accumulation: PyTorch\'s trajectories', function () {

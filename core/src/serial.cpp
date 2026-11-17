@@ -18,6 +18,7 @@
 #include <cmath>
 #include <set>
 #include <sys/stat.h>
+#include <cerrno>
 #include <unordered_map>
 
 namespace sk {
@@ -352,7 +353,13 @@ sk_status model_save(const sk_graph *g, const std::string &dir, const std::map<s
 		return fail(f.st, "%s", f.msg.c_str());
 	}
 	struct stat st;
-	if (stat(dir.c_str(), &st) != 0 && mkdir(dir.c_str(), 0777) != 0) return fail(SK_E_IO, "save(): cannot make the directory '%s'", dir.c_str());
+	if (stat(dir.c_str(), &st) != 0) {   /* (the directory and its missing parents, as mkdir -p and Python's os.makedirs) */
+		for (size_t k = 1; k <= dir.size(); k++) {
+			if (k < dir.size() && dir[k] != '/') continue;
+			std::string part = dir.substr(0, k);
+			if (stat(part.c_str(), &st) != 0 && mkdir(part.c_str(), 0777) != 0 && errno != EEXIST) return fail(SK_E_IO, "save(): cannot make the directory '%s'", part.c_str());
+		}
+	}
 	/* the weights */
 	std::vector<Out> touts;
 	std::vector<DLManagedTensorVersioned *> held;
