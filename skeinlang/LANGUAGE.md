@@ -1,0 +1,396 @@
+# SkeinLang
+
+> **Draft, version 1.** This describes language version 1 (`skein 1;`) as a draft: it may still change, and indexing in particular is not
+> final (see [Indexing](#indexing-draft-not-decided)). No libskein release interprets it yet; the grammar (`skein.cpeg`) and the parsers
+> generated from it are what exists (README.md).
+
+SkeinLang is Skein's small language for two jobs:
+
+- **model recipes** (`model.skein`): how a model family is wired, read by each binding's interpreter to build native objects (real
+  layers, properties, weight names). A new architecture is a new `.skein` file next to the weights: no libskein or binding release.
+- **computations**: tensor expressions that compile together with the rest of a recipe (fusion, gradients, every backend), and, at the
+  kernel level, loops over rows and tiles that compile to GPU code.
+
+It reads like PHP and C: `let`, `foreach`, `yield`, `if`, `=>`, `[k => v]`-style keys. Underneath it is pure: values, never references.
+
+## Values and variables
+
+- Every value is a value: tensors, numbers, strings, arrays and records (`{ m: 1, l: 0 }`). There are no pointers and no aliasing:
+  assigning to one variable never changes another (PHP's copy-on-write arrays, Swift's value types).
+- `let x = …;` declares a variable. Variables may be reassigned (`x = …`, `x += …`, `x = y = 2`); assignment is an expression whose value
+  is the assigned value.
+- A block `{ …; e }` is an expression: its value is its last expression. A script's value is its last expression.
+- Functions: `name(params) => expr;` or `name(params) { block }`. Lambdas: `x => e`, `(a, b) => e`. Lambdas may read outer variables
+  but not assign them.
+- Calls always have parentheses. `x.f(a)` means `f(x, a)` for every function (built-in or yours), named arguments included:
+  `scores.max(axis: -1)` is `max(scores, axis: -1)`. A dot without parentheses is a record field or a tensor property (`s.m`, `x.T`).
+  `r.step(x)` is always the function `step` called with `r` first; to call a function stored in a record field, write `(r.step)(x)`.
+- Statements end with `;`: `let`, assignments and other expression statements, `yield`, `use`, and `name(params) => expr;`. A statement
+  that ends with a block (`if`, `foreach`, `{ … }`, `name(params) { … }`) needs no `;`. `let x = foreach (…) { … };` ends with `;`
+  because it is a `let`.
+- One name, one function: no overloading. Defining a name twice in your own code is an error naming the first definition. Your
+  definitions may shadow standard-library names (with a warning), so new standard-library functions never break existing recipes.
+- A file may start with the language version it was written for: `skein 1;`. The compiler keeps that version's behaviour for it.
+- `if (c) { … } else { … }` is an expression; `c ? a : b` too. An `if` known at build time chooses structure; one known only at run time
+  is evaluated as written: only the taken branch counts. The compiler may compute both branches and select (when that is invisible:
+  reads inside a branch are guarded, so `if (i < n) { x[i] }` never reads out of range) or branch for real; it never assumes it may,
+  for operations that depend on how neighbouring invocations execute (see "Room for graphics"). `explain()` shows which it chose.
+- An assignment is not allowed as a condition (`if (x = y)`) unless wrapped in extra parentheses: `if ((x = y))`. The grammar
+  generalises this: an assignment stands alone as a statement, as a `let`'s value or as the value of another assignment (`x = y = 2`);
+  inside any larger expression it needs parentheses (`f((x = 2))`, `(a = a + 1) > 2`).
+- A closing brace followed by `.`, `[`, `(`, `?` or an operator continues the expression (`foreach (…) { … }.sum(n)`), as in
+  JavaScript. So a statement right after a block statement can't start with `(` or `[`.
+- Strings exist for configuration (`kind == "full_attention"`) and names; they are build-time values.
+- `inf`, `nan`, `pi` and `e` are standard-library constants (shadowable like other standard-library names), not reserved words.
+  Run settings such as `deterministic`, `prefer` and `requireKernels` belong to the Project (the runtime), never to a recipe.
+- Reserved words: `let`, `true`, `false`, `foreach`, `yield`, `if`, `else`, `LAST`. `use` and `skein` are keywords only at the
+  start of a top-level item; `as`, `sequential` and `merge` only inside a `foreach` head.
+
+## Types
+
+Annotations are optional and **only check**; they never convert and never select an overload.
+
+| Annotation | Meaning |
+|---|---|
+| `[n, d]` | any type; two dimensions named n and d |
+| `[..., d]` | any number of leading dimensions, the last named d; `...` may appear once, anywhere (`[b, ..., d]`) |
+| `[8, ?, 16]` | fixed sizes and `?` (any size, unnamed) |
+| `f32` | type only, any shape |
+| `f32[n, d]` | both |
+| `T[n, d], w: T[d]` | type variable: any type, the same for both |
+
+- Equal dimension names must be equal sizes, within one parameter (`x: [n, n]`) or across parameters (`a: [m, k], b: [k, n]`); the
+  check runs when building when sizes are known, otherwise once per run, and the error names the dimension and both sizes.
+- A dimension name is an integer value in the body (`sqrt(d)`, `zeros([64, d])`). When the size is known at build time it is a constant;
+  when it is only known at run time (a sequence length) it is a symbolic size, a run-time integer.
+- Lowercase in the type position must be a known type or family (`f32`, `f16`, `bf16`, `i8`, `u8`, `float`, `int`, `bool`, `any`);
+  Capitalised is a type variable; lowercase names inside `[...]` are sizes. Sizes are integers usable in the body.
+- Functions are generic: one compiled version per dtype and rank combination met. Sizes stay symbolic, so `f32[16, 64]` and
+  `f32[32, 64]` share a version; the compiler may additionally specialise on a size when measuring shows it pays (an optimisation that
+  never changes results). Compile-time values are parameters with defaults (`eps = 1e-6`, `tile = 64`); each distinct value is a version.
+- **Conversion is explicit**: type names are conversion functions: `f32(x)`, `x.f32()`, `i8(round(x * s))`. The rules are ext-buffers':
+  - float to integer: truncate toward zero, as PHP's `(int)`; NaN and infinities become 0; values out of range wrap modulo 2^bits.
+    Rounding is a separate, explicit function: `round` (half to even), `floor`, `ceil`, `trunc`.
+  - integer to float: rounded once, to nearest, ties to even.
+  - float to a narrower float (`f32` to `bf16`, `f16`, an 8-bit format): rounded to nearest, ties to even; overflow gives infinity, or
+    the largest value in formats without infinity; NaN into a format without NaN gives zero of the same sign.
+  - `bitcast(x, u32)` reinterprets bits. An annotation such as `as [x: f32, y: f32]` checks; it is an error if the data is
+  another type, and the message suggests the conversion.
+
+- **Operators broadcast** by NumPy's rule (the rule of ext-buffers and Skein): shapes are compared from the last axis; two sizes fit
+  when equal or when one is 1 (repeated to match); a missing leading axis counts as 1. `[n, d] + [d]` is `[n, d]`; `[n, 1] * [1, m]` is
+  `[n, m]`; `[n, d] + [k]` is an error naming both shapes. A repeated axis costs nothing (a stride of 0). Watch for `[n] + [n, 1]`,
+  which gives `[n, n]`: named dimensions in annotations catch it.
+
+- `c ? a : b` with a Bool tensor condition is element-wise (NumPy's `where`): `a` and `b` are broadcast against `c`.
+
+## Indexing (draft: not decided)
+
+> Frode is letting this mature. Alternative under consideration: brackets only for positions (`x[i]`, `x[i, j]`), everything
+> else named methods (`x.slice(offset, length)`, `x.last(n)`, …), which are views that compose with `foreach` and `&`. `LAST` stays
+> reserved until this is decided. Frode's current preference: `x.first(n)`, `x.last(n)`, `x.from(i)` (chain: `x.from(50).first(10)`),
+> `x.firstElement()`, `x.lastElement()`; all views (a view of a view is one view), first axis by default. Ranges clamp (Frode,
+> 2026-11-16): `x.first(n)` and `x.last(n)` give `min(n, length)` elements, `x.from(i)` past the end is empty; a negative argument is an
+> error, and `firstElement()`/`lastElement()` on an empty tensor is an error (there is no element to return).
+
+Brackets **select** elements; they never compute new ones. Positions start at 0.
+
+| Form | Meaning |
+|---|---|
+| `x[3]` | position 3 |
+| `x[LAST]`, `x[LAST - 1]` | the last position, the one before; `LAST` is reserved and only meaningful inside brackets |
+| `x[1..3]` | positions 1, 2 and 3: both ends inclusive (PHP's `range(1, 3)`) |
+| `x[2..]`, `x[..5]`, `x[LAST - 9 ..]` | open ends: from 2 to the end; up to and including 5; the last ten |
+| `x[i * t ..< (i + 1) * t]` | end exclusive, for ranges computed from a length |
+| `x[.., 0]` | a bare `..` is the whole axis |
+| `x[..., 0]` | `...` stands for any number of axes (once per index) |
+| `x[rows, cols]` | integer tensors as indices select **outer**: every row in `rows` × every column in `cols`; axes are never reordered |
+| `x[zip(rows, cols)]` | **paired**: the elements `x[rows[k], cols[k]]` |
+| `x[v => v > 2]`, `x.rows()[r => sum(r) > 0]` | a predicate (must return Bool): the elements where it holds, in order; size `[≤n]` |
+
+- A negative position, a range outside the tensor, or a range that runs backwards (`x[5..2]`) is an error naming the value. Nothing
+  counts from the end implicitly and nothing is clamped (a sliding window that starts before 0 must fail, not read from the back).
+- A Bool tensor inside brackets is an error suggesting `y.compress(mask)` (select by another tensor's mask) or a predicate.
+- Named forms instead of dense punctuation: `x.head(n)`, `x.tail(n)`, `x.reverse()`, `x.step(k)`, `x.unsqueeze(axis)`,
+  `y.compress(mask)`.
+- **Assigning through brackets** produces the updated value (in place when the old one is dead, like `&`):
+  `x[v => v > limit] = limit;`, `cache[pos] = row;`, `counts[tokens] += 1;`. `x[idx] op= v` is a scatter with that operator: duplicate
+  indices **combine** (the histogram counts twice for a token seen twice: NumPy's `np.add.at`, not its buffered `+=`). Plain
+  `x[idx] = v` with duplicate indices is an error in checked mode and undefined in fast mode.
+
+## foreach
+
+```
+foreach (source as x) { … }
+foreach (source as k => x) { … }          // k: the element's position in the collection
+foreach (source as [a, b]) { … }          // destructuring the element
+foreach (source as &x) { … }              // x is written back into source (a variable, or a view of one)
+foreach (zip(a, b, c) as i => [x, y, z]) { … }
+foreach sequential (source as x) { … }   // in order, element after element
+```
+
+The body is always a block. A `foreach` produces exactly what it yields:
+
+| Body | Result |
+|---|---|
+| `yield v;` | an ordered sequence: 0, 1 or more values per element (map, filter, expand) |
+| `yield k => v;` | values at positions; a reduction combines equal keys: `.sum(n)`, `.max(n)`, `.min(n)`, `.put(n)` (an error on duplicates) |
+| no `yield` | a statement: it changes `&` variables and outer variables; using it as a value is a build-time error naming what it changes |
+
+- `zip(a, b, …)` walks its sources in lockstep and never broadcasts: lengths must be equal, and the error names both lengths and
+  suggests `.broadcastTo()` when stretching is meant. Every pair (an outer product) is two nested loops.
+- `yield` copies the value at that moment (never a view of the source), so `yield w; w = limit;` yields the old value.
+- Unkeyed and keyed yields don't mix in one body. The compiler counts a static bound on yields per element; an unbounded count is an error.
+- `&x` writes back: elements not assigned keep their value; the source variable holds the updated collection afterwards. Other variables
+  holding the old collection still see the old values. Assigning to a loop variable without `&` is an error that explains `&`.
+- With `&`, the source must be a variable or a **view** of one: `x`, `x.rows()`, `x.columns()`, `x.tiles(…)`, a slice `x[a:b]`, a field
+  `s.m`, or a chain of these; writes go to the underlying variable. Any other expression (`f(x)`, `x * 2`) is an error: there is nothing
+  to write back to. Inside the loop the source variable is read-only.
+- A body may both `yield` and update reductions (count what a filter dropped while yielding what it kept).
+- **`foreach` is parallel.** Its elements may run in any order, at the same time. **State** is a variable declared before the loop and
+  assigned in the body; three kinds:
+  - **a reduction**, allowed in a parallel loop: every appearance is `v op= expr` with `op` associative (`+= *= &= |= ^= max= min=`) and
+    `expr` not mentioning `v` (`total += x;`). The operator is its own merge rule: chunks are reduced separately and combined.
+    Floating-point results may differ in the last bits between runs; `deterministic` forces the order.
+  - **mergeable state**, allowed in a parallel loop with an annotation: `merge (s: (a, b) => …)` says how two partial states combine
+    (FlashAttention's online-softmax state, FlashDecoding). Checked mode verifies on sample data that merging gives the in-order result
+    within rounding; a wrong merge rule that passes is the author's responsibility.
+  - **anything else that reads its own previous value** (`h = h + block(h, layer);`, `s += x; yield s;`): each element depends on the
+    one before, so it is an error in a parallel loop, naming the variable: mark the loop `foreach sequential (…)`, make the variable a
+    reduction, or add a `merge`. A variable written but never read is a "last value wins": also sequential only.
+- `foreach sequential (…)` guarantees **the result of running element after element, in the collection's order, bit for bit**; any
+  state is allowed. It fixes the meaning, not the schedule: the compiler may still run it in parallel when that is provably bit-identical
+  (integer `+`, `max`/`min`, bit operations, elements that turn out independent), but never regroups floating-point operations. That is
+  what algorithms relying on exact rounding need, such as compensated (Kahan) summation:
+  ```
+  let s = 0; let c = 0;
+  foreach sequential (xs as x) { let y = x - c; let t = s + y; c = (t - s) - y; s = t; }
+  ```
+- Three levels of exactness for reductions: plain `foreach` may regroup them (last-bit differences between runs); `deterministic` fixes
+  the grouping (the same result every run, still parallel); `sequential` gives exactly the in-order result.
+- Outside reductions in parallel loops, floating-point expressions are evaluated as written: no fast-math regrouping and no fused
+  multiply-add contraction unless the code says `fma(a, b, c)` (the ext-buffers rule).
+- The compiler finds and classifies state from the source text (no aliasing, so this is exact). `explain()` lists each loop's state and
+  how it runs. Where a variable is declared matters: state declared inside an outer loop's body belongs to one outer element; declared
+  outside, it would chain all outer elements together (and the outer loop would then need `sequential`).
+
+```
+let doubled = foreach (xs as x) { yield x * 2; };
+let large   = foreach (xs as x) { if (x > 5) { yield x; } };
+let nibbles = foreach (packed as b) { yield (b & 15) - 8; yield (b >> 4) - 8; };
+let pos     = sum(foreach (xs as x) { if (x > 0) { yield x; } });            // fused: nothing compacted
+let hist    = foreach (tokens as t) { yield t => 1; }.sum(vocab);
+let out     = foreach (zip(tokens, experts, weights) as [tok, e, w]) { yield tok => w * expert(e, x[tok]); }.sum(n);
+let moe     = foreach (zip(choice.indices, choice.values) as tok => [es, ws]) {   // token-major: no scatter
+    yield sum(foreach (zip(es, ws) as [e, w]) { yield w * expert(e, x[tok]); });
+};
+
+foreach (weights as &w) { if (w > limit) { w = limit; } }            // masked update, in place
+foreach (params as i => &p) { p -= lr * grads[i]; }                  // the optimizer step, in place
+
+let total = 0;
+foreach (xs as x) { total += x; }                                    // a reduction: parallel, no marker
+
+let h = embed(tokens);
+foreach sequential (w.layers as layer) { h = h + block(h, layer); }  // a layer stack: in order
+
+let s = 0;
+let running = foreach sequential (xs as x) { s += x; yield s; };     // a scan: s is read, so in order
+
+foreach (x.rows() as &row) { let e = exp(row - max(row)); row = e / sum(e); }   // row-wise softmax in place
+```
+
+FlashAttention: query tiles in parallel, key tiles sequentially with a running state, `merge` for splitting a long context:
+
+```
+flash(q: [n, d], k: [m, d], v: [m, d]) => foreach (q.tiles(64) as i => qt) {
+    let s = { m: -inf, l: 0, acc: zeros([64, d]) };
+    foreach (zip(k.tiles(64), v.tiles(64)) as j => [kt, vt]) merge (s: (a, b) => {
+        let m = max(a.m, b.m);
+        let ca = rescale(a.m, m);
+        let cb = rescale(b.m, m);
+        { m: m, l: a.l * ca + b.l * cb, acc: a.acc * ca + b.acc * cb }
+    }) {
+        if (j <= i) {
+            let scores = causal(qt @ kt.T / sqrt(d), i, j);     // -inf above the diagonal inside the diagonal tile
+            let m = max(s.m, max(scores, axis: -1));
+            let p = exp(scores - m);                            // where m is -inf, every score is -inf: p is 0 (below)
+            let c = rescale(s.m, m);
+            s = { m: m, l: s.l * c + sum(p, axis: -1), acc: s.acc * c + p @ vt };
+        }
+    }
+    yield s.acc / s.l;
+};
+
+// exp(old - new), but 0 when both are -inf: (-inf) - (-inf) is NaN in IEEE arithmetic, and an empty (all-masked) state must merge
+// as the identity, not poison the result
+rescale(old, new) => new == -inf ? 0 : exp(old - new);
+```
+
+A `merge` rule must treat the initial state as an identity: merging it with any state, including another initial state, must give that
+state back. Checked mode tests this alongside the split-versus-in-order comparison. (`exp(scores - m)` needs the same care: the standard
+library's `softmax` and `attention` define it so that a row with only `-inf` scores gives zeros, not NaN.)
+
+## Termination, purity, privacy and errors
+
+These rules come from Markini (`~/dev/markini/docs/SEMANTICS.md`), adapted to a language that has call syntax.
+
+- **Every recipe terminates.** `foreach` is the only loop and walks a finite collection; there is no `while` and no recursion.
+  - The call graph of named functions must be acyclic: `f` calling `g` calling `f` (or `f` calling itself) is a load error naming the
+    cycle.
+  - Function values (lambdas, functions passed as arguments, `(r.step)(x)`) could build recursion without naming it
+    (`g(self, x) => self(self, x)`). Function values are always build-time values, never tensor data, so the builder checks exactly:
+    a definition (a named function or one lambda in the source) that is entered while it is already active is a build error naming
+    the path. The source has finitely many definitions, so call depth is bounded by their number. The rule rejects a few programs
+    that would terminate (`twice(twice(inc))` enters `twice`'s lambda inside itself); the error says so.
+  - `use` cycles are load errors, detected over the import graph before anything is evaluated.
+  - Work that genuinely needs an open-ended loop (generation until an end token, iteration until convergence) belongs to the host:
+    the binding loops and calls the recipe, or uses a `Callback`. A recipe can iterate a bounded number of times
+    (`foreach sequential (range(maxSteps))`).
+- **Everything is pure.** An expression's value depends only on its inputs: no I/O, no clock, no hidden state. Random numbers take an
+  explicit key (Philox), so they are pure too. The compiler may therefore merge equal subexpressions, cache built graphs and reorder
+  independent work freely. The only impure nodes are the binding's `Callback`s: each node records whether it calls one, and those are
+  never merged, cached or reordered relative to each other.
+- **Names starting with `_` are private** to their file: `use` doesn't import them (naming one in `use "f.skein" { _x }` is an error)
+  and bindings don't expose them. Helpers stay out of a recipe's interface.
+- **Errors come in four phases**, each with file, line and column, and a later phase never starts while an earlier one has errors:
+  1. **Parse:** syntax the grammar doesn't accept.
+  2. **Load:** everything decidable from the source text: unreadable or circular `use`, cycles among named functions, undefined or
+     twice-defined names, private names imported, `&` on something that isn't a view, unkeyed and keyed yields mixed, state in a
+     parallel loop that is neither a reduction nor merged, a loop without `yield` used as a value. A bad file never half-builds.
+  3. **Build:** what needs the actual dtypes, shapes and config (when a Project builds the recipe): shape and dimension-name
+     mismatches, annotation types, config values, recursion through function values, the cap on generic versions.
+  4. **Run:** what depends on the data: symbolic sizes that disagree, and in checked mode out-of-range indices, `.put` duplicates
+     and the `merge` identity and split-versus-in-order checks.
+
+  Markini reports evaluation errors only when the faulty part is read; SkeinLang checks every function at load, used or not, so a
+  recipe that loads has no syntax or structure errors waiting in an unused corner.
+
+## Behaviour to know
+
+- **In-place versus training.** `&`, reassignment and in-place reuse write over old values; when gradients need an old value, the compiler
+  keeps a copy instead (correct, but more memory). The memory planner counts it and `explain()` names the variable.
+- **Sizes that depend on data.** A conditional `yield` gives a result of at most n elements: its type is `[≤n]`, sized for the bound and
+  carrying a length. Backends that need static shapes get padding plus a mask.
+- **`.put(n)` duplicates** are detected in checked mode; in fast mode two values for one key are undefined.
+- **Generics** compile one version per type/shape combination met; the number of versions is capped with a clear error rather than
+  slowing down silently.
+
+## How it compiles
+
+- One `foreach` body is one fused kernel by construction. Nesting maps onto the GPU's hierarchy (outer: thread blocks, inner: threads).
+- Conditional yields are a per-element mask: one prefix-sum compaction when materialised (order kept), none when a reduction consumes them.
+- Keyed yields plus a reduction are one fused scatter (atomics or per-block partials).
+- `&` and reassignment reuse memory in place whenever the old value is dead.
+- State is rewritten into loop-carried versions (SSA); reductions become tree reductions; `merge` allows split-and-merge of sequential
+  loops.
+- Code generation for the kernel level: Slang first (CUDA, Vulkan/SPIR-V, Metal, D3D, CPU), matrix units where present (tensor cores,
+  cooperative matrices, simdgroup matrices), plain arithmetic elsewhere; tile sizes measured per device, never hard-coded.
+- Gradients: derived from definitions; gather and scatter are each other's transposes.
+  - A sequential loop's backward pass needs the state entering each step (for a layer stack: the `h` entering each layer). By default it
+    keeps those (one state per step: what ordinary training keeps per layer) and recomputes what happens inside a step. With activation
+    checkpointing it keeps every k-th state and recomputes the steps in between: less memory, more compute; `explain()` shows the choice.
+  - A loop with `merge` differentiates chunk by chunk and combines the chunks' gradients through the derivative of the `merge` rule,
+    derived like any other definition.
+
+## Room for graphics (not part of version 1)
+
+SkeinLang may later describe graphics shaders, compiled through Slang's vertex and fragment entry points. Nothing is added for it now;
+these rules keep the way open:
+
+- **Functions don't know where they run.** An ordinary function can be called from a tensor computation, a kernel loop, or later a shader
+  stage. Running somewhere is metadata on an entry point (a later `vertex`/`fragment` marker), never a different kind of function.
+- **`foreach` is not the only entry point.** A fragment shader is one invocation handed over by the rasterizer: in SkeinLang terms, the
+  body of a `foreach` whose source is the pipeline, not a tensor. Discarding a fragment is not yielding.
+- **The type system leaves room for opaque resources** (textures, samplers, buffers bound by the pipeline): values you can pass and call
+  functions on, never index as tensors.
+- **The kernel compiler keeps control flow.** Its representation keeps branches and loops as regions, not only element-wise selects, and
+  records per operation what it needs from its surroundings (a stage; uniform control flow, as WGSL requires for screen-space derivatives,
+  implicit-level texture sampling and barriers). Such operations are never moved into a select.
+- First graphics targets would be Vulkan (SPIR-V), Metal and WebGPU; WebGL's GLSL ES is not a Slang target and would need its own work.
+
+## Primitives and the standard library
+
+The core hand-writes only what has nothing simpler underneath: element-wise arithmetic, comparisons and select, bit operations, casts and
+bitcast, `sqrt` and `exp2`/`log2`, gather (computed indexing), scatter with a combine rule, `range`, constants, and sorting (`sort`,
+`topk`). Everything else is a SkeinLang definition in the standard library (always available, no import): reductions, scans, matmul,
+convolution, pooling, norms, softmax, attention (flash included), rope, losses, quantisation formats, random numbers (Philox),
+`exp`/`tanh`/`erf`.
+
+- A definition is the meaning, the test oracle and the fallback; backends keep fast kernels by name (matmul, convolution, attention,
+  Marlin) and use them when present. `requireKernels: true` makes a missing fast kernel an error.
+- Mathematical functions carry an accuracy bound in ULPs (a backend's own instruction may be used when it meets it) and a declared
+  derivative (`exp' = exp`), not one derived from their polynomial.
+
+## Files, imports and model recipes
+
+- `use "layers.skein";` or `use "layers.skein" { swiGlu, myNorm };`, relative to the importing file. libskein caches each file's parsed,
+  checked form by path and modification time.
+- A model is `model.skein` + `config.json` + weights + `tokenizer.json`. Recipes use canonical (Hugging Face) weight names and config
+  keys. Mapping other formats (GGUF) onto them is the loader's job, in libskein and shared by every binding, outside the language.
+  Tokenizers (`tokenizer.json`) and chat templates are not part of SkeinLang either: the first is a standard file, the second
+  belongs to userspace.
+- Recipes are safe to download: no files, network or code execution; loops are bounded; memory is limited by the Project's budgets.
+  A recipe may ship a test (input and expected logits) for `skein verify`.
+- Escape hatch for what a recipe can't say (host decisions on data, external libraries): the binding's `Callback`, outside the recipe.
+- Every binding's interpreter passes one conformance suite: recipes with the graph they must build (operations, weight names, shapes),
+  the errors they must report (with line and column), and `skein verify` results. A binding is correct when it passes the suite.
+
+## Future directions (not part of version 1)
+
+Version 1 describes computations and model graphs, nothing else. Skein is a programming language, never a configuration language
+grafted onto one: nothing enters the syntax because one domain needs it (no `tokenizer`, `chat`, `names` or `config` keywords).
+What a domain needs is a library module built from general features. Ideas kept for later:
+
+- **Maps and JSON literals** (from Markini): records with quoted keys are general, insertion-ordered maps
+  (`{ "blk.0.attn_q": 1, rope_theta: 1e6 }`), and any JSON document is a valid Skein expression. With them come `null`, `??` as an
+  ordinary operator (a missing field read through `??` counts as null; read anywhere else it stays an error) and spread
+  (`{ ...base, rope_theta: 1e6 }`, `[...a, ...b]`).
+- **`match` as an expression** (from Charm lang and PHP 8): `match (kind) { "full_attention" => …, _ => error(…) }`. Literal patterns
+  and `_` first; destructuring patterns and guards later. Unmatched without `_` is an error naming the value. Element-wise choice on
+  tensors stays `c ? a : b`.
+- **String interpolation** (from Charm lang): `` `model.layers.${i}.mlp` ``. Taking strings apart (matching `"blk.12.attn_q"` against
+  `"blk.{i}.attn_q"`) is a library function, not syntax.
+- **Native functions.** A standard-library function may have its body in C while the language can't yet express it, provided it is
+  written so that it could one day be written in Skein itself: declared in Skein with a full signature and specified semantics;
+  pure, total and deterministic, with no hidden state; taking and returning only Skein values. The conformance suite tests the
+  declaration, so the C body can later be replaced by Skein without any recipe noticing.
+- **Format mapping as a library**, replacing special syntax: with the features above, a `gguf` module could map GGUF names and
+  config keys onto canonical ones in an ordinary recipe:
+  ```
+  use "gguf";
+  names = gguf.names({
+      "blk.{i}.attn_q": "model.layers.{i}.self_attn.q_proj",
+      "blk.{i}.attn_qkv": h => `model.layers.${h.i - 1}.self_attn.q_proj`,
+  });
+  config = gguf.config({
+      "{arch}.attention.key_length": cfg => cfg.head_dim ?? cfg.hidden_size / cfg.num_attention_heads,
+  });
+  ```
+  Library functions return values (recipes are pure); a binding reads what the recipe exposes.
+- **Slots: one model for call frames and objects** (Frode, 2026-11-17). A call frame is a record made per call; an object is a record
+  made per `new`. Both live in a pool of slots per function or per type, stored as a structure of arrays, so a pool's fields are
+  tensors (`User`'s `userId` field is a column `userId[n]`) and `foreach` over a pool is an ordinary parallel kernel.
+  - **Call slots.** Each function has a pool of frames. Without recursion, a function called from slot k of its caller can use its
+    own slot k: no allocator, a deterministic layout, one slot for sequential code, the loop's concurrency inside a parallel loop. A
+    frame kept after the call returns is what the backward pass needs; activation checkpointing is a policy over which frames to keep.
+  - **Bounded recursion.** With a fixed number of call slots per function, recursion becomes safe: depth is limited per function,
+    and exceeding it is a deterministic error naming the function, the same in every binding (a "hairy" stack: finite like any
+    stack, but the limit is part of the language). Allowed when a recipe is evaluated to build its graph (tree-structured
+    networks); kernels stay recursion-free, and recursion of a depth known at build time is unrolled before it reaches one.
+  - **Objects with identity**, if they ever come (records stay values): a reference is a slot id. The type is not stored, because the
+    compiler knows it; a tag is added only where the static type allows several classes (an interface). A pool starts at a
+    capacity (e.g. 512) and doubles, moving its data: references are numbers, not addresses, so nothing else changes. On a CPU,
+    reserved address space avoids even the move; on a GPU, pools grow between runs, never during a kernel. With reference
+    counting, a live reference keeps its slot, so ids never point to a reused slot (weak references would add a generation number).
+  - **Cycles are known statically.** In the graph of types (an edge from A to B when A holds a reference to a B), only types in a
+    cycle of that graph can form cycles at run time; reference counting frees everything else exactly, and the compiler knows which
+    fields close each loop. (Bacon and Rajan's cycle collector, 2001, skipped classes proven acyclic; here the whole structure is known.)
+  - The sum of the pools is the program's maximum memory, known before it runs, which fits the Project's budgets.
+- Graphics shaders: see "Room for graphics".
+
+## Parsing
+
+`skein.cpeg` (charm/parsing) is the grammar. It uses only portable snippets, so charm/parsing generates identical parsers in PHP, C,
+JavaScript and Python. Every tree node is a map with `kind`, its parts, `line` and `col` (1-based). Bindings parse and interpret recipes
+themselves; libskein keeps the kernel-level compiler.

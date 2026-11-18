@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// RMSNorm: the last expression is the script's value
+rmsNorm(x: [..., d], weight: [d], eps = 1e-6) {
+    let ms = mean(x * x, axis: -1, keepdims: true);
+    x / sqrt(ms + eps) * weight
+}
+swiGlu(x, wGate, wUp, wDown) => (x.linear(wGate).silu() * x.linear(wUp)).linear(wDown);
+
+(x, w) => x.rmsNorm(w.norm).swiGlu(w.gate, w.up, w.down)

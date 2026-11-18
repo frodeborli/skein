@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+skein 1;
+use "transformer.skein";
+
+layer(x, w, cfg, i) {
+    let h = x + x.rmsNorm(w.input_layernorm).attention(w.self_attn, cfg);
+    h + h.rmsNorm(w.post_attention_layernorm).swiGlu(w.mlp.gate_proj, w.mlp.up_proj, w.mlp.down_proj)
+}
+
+(tokens: int[t], w, cfg) => {
+    let x = w.model.embed_tokens[tokens];
+    foreach sequential (w.model.layers as i => lw) { x = layer(x, lw, cfg, i); }
+    x.rmsNorm(w.model.norm) @ w.lm_head.weight.T
+}

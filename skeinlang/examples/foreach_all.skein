@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Every variation of foreach (LANGUAGE.md, "foreach").
+//
+// The head:
+//   foreach (xs as x)                 each element
+//   foreach (xs as i => x)            with its position
+//   foreach (xs as [a, b])            destructured (typed: as [a: f32, b: f32], a check, never a conversion)
+//   foreach (xs as &x)                x is written back into xs (a variable or a view of one)
+//   foreach sequential (xs as x)      the exact in-order result, any state allowed
+//   foreach (…) merge (s: (a, b) => …)  how two partial states of s combine: parallel with state
+//
+// The body is always a block and the loop produces only what it yields:
+//   yield v;                          an ordered sequence (map, filter, expand)
+//   yield k => v;  then .sum(n) etc.  values at positions; the reduction combines equal keys (scatter)
+//   no yield                          a statement: it changes & variables and outer variables
+//
+// State (a variable declared before the loop and assigned in it): a reduction (v op= e) runs in parallel; state with a merge rule
+// runs in parallel; anything else needs `foreach sequential`.
+
+skein 1;
+
+// ---- 1. map ----
+double(xs) => foreach (xs as x) { yield x * 2; };
+
+// ---- 2. map with a block ----
+softmaxRows(x) => foreach (x.rows() as row) {
+    let e = exp(row - max(row));
+    yield e / sum(e);
+};
+
+// ---- 3. the key: position in the collection ----
+positional(xs: [n, d]) => foreach (xs as i => x) { yield x + sin(i / 10000 ** (range(d) / d)); };
+
+// ---- 4. destructuring, with a type check ----
+dotPairs(pairs: [n, 2, d]) => foreach (pairs as [a: f32, b: f32]) { yield sum(a * b); };
+
+// ---- 5. zip: lockstep, equal lengths, never broadcasts ----
+weighted(xs, ws) => foreach (zip(xs, ws) as [x, w]) { yield x * w; };
+
+// ---- 6. filter ----
+large(xs) => foreach (xs as x) {
+    if (x > 5) { yield x; }
+};
+
+// ---- 7. filter and transform in one pass ----
+largeDoubled(xs) => foreach (xs as x) {
+    if (x > 5) { yield x * 2; }
+};
+
+// ---- 8. expand: two results per element ----
+unpack4(packed: u8[n], scale: f32) => foreach (packed as b) {
+    yield (b & 15) - 8;
+    yield (b >> 4) - 8;
+} * scale;
+
+// ---- 9. yield consumed by a reduction: nothing is compacted ----
+sumOfPositives(xs) => sum(foreach (xs as x) { if (x > 0) { yield x; } });
+
+// ---- 10. keyed yield + .sum(n): scatter-add (expert-major MoE combine) ----
+combine(tokens, experts, weights, x, n) => foreach (zip(tokens, experts, weights) as [tok, e, w]) {
+    yield tok => w * expertOutput(e, x[tok]);
+}.sum(n);
+
+// ---- 11. a histogram ----
+histogram(tokens, vocab) => foreach (tokens as t) { yield t => 1; }.sum(vocab);
+
+// ---- 12. keyed yield + .max(n) and .put(n) ----
+bestScore(classes, scores, n) => foreach (zip(classes, scores) as [cls, score]) { yield cls => score; }.max(n);
+invert(perm: int[n]) => foreach (perm as i => p) { yield p => i; }.put(n);     // two values for one key: an error
+
+// ---- 13. a computed key (parenthesised) ----
+interleave(a: [n], b: [n]) => foreach (zip(a, b) as i => [x, y]) {
+    yield (2 * i) => x;
+    yield (2 * i + 1) => y;
+}.put(2 * n);
+
+// ---- 14. token-major MoE: the position is the token, no scatter ----
+route(choice, x) => foreach (zip(choice.indices, choice.values) as tok => [es, ws]) {
+    yield sum(foreach (zip(es, ws) as [e, w]) { yield w * expertOutput(e, x[tok]); });
+};
+
+// ---- 15. & write-back: a masked update in place ----
+clampAbove(weights, limit) {
+    foreach (weights as &w) { if (w > limit) { w = limit; } }
+    weights
+}
+dropNaN(xs) {
+    foreach (xs as &x) { if (isNan(x)) { x = 0; } }
+    xs
+}
+
+// ---- 16. & on a view: rows in place ----
+normaliseRows(x) {
+    foreach (x.rows() as &row) { row = row / sum(row); }
+    x
+}
+
+// ---- 17. the optimizer step, in place ----
+sgd(params, grads, lr) {
+    foreach (params as i => &p) { p -= lr * grads[i]; }
+    params
+}
+
+// ---- 18. one row of a cache: & with the key ----
+writeRow(cache, pos, row) {
+    foreach (cache as p => &r) { if (p == pos) { r = row; } }
+    cache
+}
+
+// ---- 19. a reduction: parallel, no marker ----
+total(xs) {
+    let s = 0;
+    foreach (xs as x) { s += x; }
+    s
+}
+
+// ---- 20. several reductions, and a yield in the same loop ----
+keepPositive(xs) {
+    let dropped = 0;
+    let largest = -inf;
+    let kept = foreach (xs as x) {
+        largest max= x;
+        if (x > 0) { yield x; } else { dropped += 1; }
+    };
+    { kept: kept, dropped: dropped, largest: largest }
+}
+
+// ---- 21. a scan: s is read, so the loop is sequential ----
+cumsum(xs) {
+    let s = 0;
+    foreach sequential (xs as x) { s += x; yield s; }
+}
+
+// ---- 22. Welford's running mean and variance: several state variables, in order ----
+meanVar(xs) {
+    let n = 0; let mean = 0; let m2 = 0;
+    foreach sequential (xs as x) {
+        n += 1;
+        let d = x - mean;
+        mean += d / n;
+        m2 += d * (x - mean);
+    }
+    { n: n, mean: mean, variance: m2 / n }
+}
+
+// ---- 23. Kahan summation: exact in-order rounding is the point ----
+kahan(xs) {
+    let s = 0; let c = 0;
+    foreach sequential (xs as x) { let y = x - c; let t = s + y; c = (t - s) - y; s = t; }
+    s
+}
+
+// ---- 24. a recurrence (RNN / Mamba-style state per step) ----
+recur(xs, a, b) {
+    let h = zeros([16]);
+    foreach sequential (xs as x) { h = a * h + b * x; yield h; }
+}
+
+// ---- 25. a layer stack: the count comes from the config ----
+layers(x, w) {
+    let h = x;
+    foreach sequential (w.layers as layer) {
+        let a = h + h.rmsNorm(layer.attn_norm).attention(layer.attn);
+        h = a + a.rmsNorm(layer.mlp_norm).swiGlu(layer.mlp);
+    }
+    h
+}
+
+// ---- 26. a build-time choice per layer from the config ----
+pattern(cfg) => foreach (cfg.layer_types as i => kind) {
+    yield if (kind == "full_attention") { fullAttention(i) } else { slidingAttention(i, cfg.sliding_window) };
+};
+
+// ---- 27. FlashAttention: query tiles in parallel, key tiles with a running state and a merge rule ----
+flash(q: [n, d], k: [m, d], v: [m, d]) => foreach (q.tiles(64) as i => qt) {
+    let s = { m: -inf, l: 0, acc: zeros([64, d]) };
+    foreach (zip(k.tiles(64), v.tiles(64)) as j => [kt, vt]) merge (s: (a, b) => {
+        let m = max(a.m, b.m);
+        let ca = rescale(a.m, m);
+        let cb = rescale(b.m, m);
+        { m: m, l: a.l * ca + b.l * cb, acc: a.acc * ca + b.acc * cb }
+    }) {
+        if (j <= i) {
+            let scores = causal(qt @ kt.T / sqrt(d), i, j);
+            let m = max(s.m, max(scores, axis: -1));
+            let p = exp(scores - m);
+            let c = rescale(s.m, m);
+            s = { m: m, l: s.l * c + sum(p, axis: -1), acc: s.acc * c + p @ vt };
+        }
+    }
+    yield s.acc / s.l;
+};
+rescale(old, new) => new == -inf ? 0 : exp(old - new);
+
+// ---- 28. 2-D tiles, scaled in place ----
+tiledScale(x, s) {
+    foreach (x.tiles(64, 64) as &t) { t *= s; }
+    x
+}
+
+// ---- 29. range: positions without a collection; an element-wise ternary ----
+causalMask(n) => foreach (range(n) as i) {
+    yield foreach (range(n) as j) { yield j <= i ? 0 : -inf; };
+};
+
+// ---- 30. assignment is an expression ----
+twoZeros() {
+    let a = 0; let b = 0;
+    a = b = 2;
+    if ((a = a + 1) > 2) { a } else { b }
+}
+
+causalMask(8)

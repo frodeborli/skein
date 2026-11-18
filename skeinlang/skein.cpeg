@@ -1,0 +1,253 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# SkeinLang grammar (charm/parsing, string mode)
+#
+# Portable: only charm/parsing's portable snippets (one `return` of an array of literals, labels, $_line, $_column), so the
+# C, JavaScript and Python targets generate parsers that build exactly the same tree as PHP.
+#
+# Every node is a map with "kind" first, then its parts, then "line" and "col" (1-based, bytes) where it starts. Optional parts
+# are present and null when absent. Kinds:
+#
+#   program     version, items, value         version: the integer of `skein 1;` or null; value: the script's last expression or null
+#   use         path, only                    use "file.skein";  use "file.skein" { a, b };     only: list of names or null
+#   func        name, params, body            name(params) => expr;   name(params) { block }
+#   let         name, type, value             let x: f32[n] = expr;   name: a name, or a list of bind nodes ([a, b: f32])
+#   bind        name, type                    one destructured name with an optional type: as [x: f32, y: f32]
+#   lambda      params, body                  (x, y) => expr;  x => expr
+#   param       name, type, default           name: a name, or a list of bind nodes
+#   type        dtype, dims                   f32[n, d] / [..., d] / [8, ?, 16] / T; dims: list of "..." "?" "8" "n", or null
+#   foreach     sequential, source, key, ref, value, merge, body
+#                                             foreach (xs as x) { … };  foreach sequential (xs as i => &x) { … }
+#                                             foreach (xs as x) merge (s: (a, b) => …) { … }
+#                                             sequential: "sequential" or null; key: a name or null; ref: "&" or null;
+#                                             value: a name or a list of bind nodes; merge: list of merge_rule or null
+#   merge_rule  name, rule                    s: (a, b) => …   (the state variable and how two partial states combine)
+#   yield       key, value                    yield e;  yield k => e;   key: null for a plain yield (k is a unary-level expression;
+#                                             parenthesise arithmetic: yield (2 * i) => e;)
+#   assign      op, target, value             x = e;  total += x;  s.m = e;  x = y = 2 (right to left)
+#                                             op: = += -= *= /= %= **= &= |= ^= <<= >>= max= min=; target: a postfix expression
+#                                             (name, field, index), checked by the checker
+#   expr_stmt   expr                          an expression used as a statement: f(x); total += x; foreach (…) { … }
+#   if          cond, then, else              if (c) { … } else { … }; else: block, if or null
+#   block       stmts, value                  stmts: let / yield / expr_stmt; value: the last expression or null
+#   ternary     cond, then, else
+#   binary      op, left, right               op: || && == != < <= > >= | ^ & << >> + - * / % @ **
+#   unary       op, operand                   op: - ! ~
+#   call        callee, args                  args: list of expressions and named arguments, or null
+#   named_arg   name, value                   mean(x, axis: -1)
+#   method      receiver, name, args          x.f(a) means f(x, a)
+#   field       object, name                  x.T, s.m
+#   index       tensor, items                 items: list of at / slice / ellipsis
+#   at          expr        slice  start, stop, step        ellipsis
+#   number      text        string text      bool   value (true/false)        name   name        last   (LAST)
+#   array       items       record fields (list of field_init: name, value)
+#
+# Precedence, loosest first: lambda, ?: (right), ||, &&, comparison, |, ^, &, << >>, + -, * / % @, unary - ! ~,
+# ** (right; -x ** 2 is -(x ** 2)), postfix. Bitwise binds tighter than comparison (as Rust and Go): a & m == 0 is (a & m) == 0.
+# Comparisons parse as a chain; the checker rejects chains. Reserved: let, true, false, foreach, yield, if, else, LAST.
+# `use` is a keyword only at the start of a top-level item followed by a string; `skein` only in
+# `skein 1;` at the start of a file; `sequential`, `as` and `merge` only inside foreach's head.
+#
+# Assignment is an expression (its value is the assigned value) but it sits outside Expr: it is allowed as a statement, as a
+# let's value, as the value of another assignment, and inside parentheses. So `if (x = y)` is a syntax error and
+# `if ((x = y))` is allowed; elsewhere, too, an assignment used inside a larger expression needs parentheses: `f((x = 2))`.
+#
+# Statements: let, yield, and an expression followed by `;`. An if, foreach or block followed by more statements needs no
+# `;`; as the last thing in a block it is the block's value (the checker reports a foreach without yield used as a value).
+# A closing brace followed by `.`, `[`, `(`, `?` or an operator continues the expression, as in JavaScript: a statement after
+# a block statement can't start with one of those (`(r.step)(x);` there calls the loop's value; write `let y = (r.step)(x);`).
+
+Program "a SkeinLang script" = _ version:Version? items:Item* value:Expr? _ $
+    <? return ['kind' => 'program', 'version' => $version, 'items' => $items, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
+
+Version "a language version (skein 1;)" = KW_SKEIN _ v:Integer @ _ SEMI _ <? return $v; ?>
+
+Item "a declaration or statement" = Use _ | Func _ | Stmt
+
+# ---- top-level items ----
+
+Use "a use statement" = KW_USE _ path:String @ only:UseOnly? _ SEMI
+    <? return ['kind' => 'use', 'path' => $path, 'only' => $only, 'line' => $_line, 'col' => $_column]; ?>
+UseOnly "an import list" = _ LC _ IdentList _ RC
+
+Func "a function definition" = name:Ident _ LP _ params:Params? _ RP _ body:FuncBody
+    <? return ['kind' => 'func', 'name' => $name, 'params' => $params, 'body' => $body, 'line' => $_line, 'col' => $_column]; ?>
+FuncBody "a function body (=> expression; or { block })" = ARROW @ _ Expr _ SEMI | Block
+
+Let "a let binding" = KW_LET @ _ name:Binding type:TypeAnn? _ EQ _ value:Assign _ SEMI
+    <? return ['kind' => 'let', 'name' => $name, 'type' => $type, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
+
+# ---- parameters and types ----
+
+Params "parameters" = Param ...(COMMA Param)* COMMA?
+Param "a parameter" = name:Binding type:TypeAnn? default:DefaultAnn?
+    <? return ['kind' => 'param', 'name' => $name, 'type' => $type, 'default' => $default, 'line' => $_line, 'col' => $_column]; ?>
+TypeAnn "a type annotation (: type)" = _ COLON _ Type
+DefaultAnn "a default value (= value)" = _ EQ _ Expr
+Binding "a name or [names]" = Ident | LB _ BindList _ RB
+BindList "names" = Bind ...(COMMA Bind)* COMMA?
+Bind "a name" = name:Ident type:TypeAnn?
+    <? return ['kind' => 'bind', 'name' => $name, 'type' => $type, 'line' => $_line, 'col' => $_column]; ?>
+IdentList "names" = Ident ...(COMMA Ident)* COMMA?
+
+Type "a type" = dtype:Ident dims:Dims?
+        <? return ['kind' => 'type', 'dtype' => $dtype, 'dims' => $dims, 'line' => $_line, 'col' => $_column]; ?>
+    | dims:Dims
+        <? return ['kind' => 'type', 'dtype' => null, 'dims' => $dims, 'line' => $_line, 'col' => $_column]; ?>
+Dims "dimensions" = LB _ Dim ...(COMMA Dim)* _ RB
+Dim "a dimension (n, 8, ? or ...)" = "..." | "?" | Integer | Ident
+
+# ---- expressions ----
+
+Assign "an expression"
+    = target:Postfix _ op:AssignOp @ _ value:Assign
+        <? return ['kind' => 'assign', 'op' => $op, 'target' => $target, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
+    | Expr
+AssignOp "an assignment operator" = "=" !"=" !">" | "+=" | "-=" | "**=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+    | "max=" | "min="
+
+Expr "an expression"
+    = params:LambdaParams _ ARROW @ _ body:Expr                                %prec=1 %assoc=right
+        <? return ['kind' => 'lambda', 'params' => $params, 'body' => $body, 'line' => $_line, 'col' => $_column]; ?>
+    | cond:Expr _ QUESTION @ _ then:Expr _ COLON _ else:Expr                   %prec=2 %assoc=right
+        <? return ['kind' => 'ternary', 'cond' => $cond, 'then' => $then, 'else' => $else, 'line' => $_line, 'col' => $_column]; ?>
+    | left:Expr _ op:"||" @ _ right:Expr                                        %prec=3  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
+    | left:Expr _ op:"&&" @ _ right:Expr                                        %prec=4  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
+    | left:Expr _ op:CmpOp @ _ right:Expr                                       %prec=5 %assoc=none  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
+    | left:Expr _ op:("|" !"|" !"=") @ _ right:Expr                                  %prec=6  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
+    | left:Expr _ op:("^" !"=") @ _ right:Expr                                         %prec=7  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
+    | left:Expr _ op:("&" !"&" !"=") @ _ right:Expr                                  %prec=8  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
+    | left:Expr _ op:(("<<" | ">>") !"=") @ _ right:Expr                               %prec=9  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
+    | left:Expr _ op:(("+" | "-") !"=") @ _ right:Expr                                 %prec=10 <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
+    | left:Expr _ op:(("*" !"*" | "/" | "%" | "@") !"=") @ _ right:Expr                %prec=11 <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
+    | Unary
+
+LambdaParams "lambda parameters" = LP _ Params? _ RP | OneParam
+OneParam "a parameter" = Param ...NONE
+CmpOp "a comparison operator" = "==" | "!=" | "<=" | ">=" | "<" !"<" | ">" !">"
+
+Unary "an expression"
+    = op:"-" _ operand:Unary         <? return ['kind' => 'unary', 'op' => $op, 'operand' => $operand, 'line' => $_line, 'col' => $_column]; ?>
+    | op:("!" !"=") _ operand:Unary  <? return ['kind' => 'unary', 'op' => $op, 'operand' => $operand, 'line' => $_line, 'col' => $_column]; ?>
+    | op:"~" _ operand:Unary         <? return ['kind' => 'unary', 'op' => $op, 'operand' => $operand, 'line' => $_line, 'col' => $_column]; ?>
+    | Power
+
+Power "an expression"
+    = left:Power _ op:("**" !"=") @ _ right:Unary  %assoc=right
+        <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
+    | Postfix
+
+Postfix "an expression"
+    = receiver:Postfix _ DOT _ name:Ident _ LP @ _ args:Args? _ RP
+        <? return ['kind' => 'method', 'receiver' => $receiver, 'name' => $name, 'args' => $args, 'line' => $_line, 'col' => $_column]; ?>
+    | object:Postfix _ DOT @ _ name:Ident
+        <? return ['kind' => 'field', 'object' => $object, 'name' => $name, 'line' => $_line, 'col' => $_column]; ?>
+    | tensor:Postfix _ LB @ _ items:Indices _ RB
+        <? return ['kind' => 'index', 'tensor' => $tensor, 'items' => $items, 'line' => $_line, 'col' => $_column]; ?>
+    | callee:Postfix _ LP @ _ args:Args? _ RP
+        <? return ['kind' => 'call', 'callee' => $callee, 'args' => $args, 'line' => $_line, 'col' => $_column]; ?>
+    | Primary
+
+Args "arguments" = Arg ...(COMMA Arg)* COMMA?
+Arg "an argument"
+    = name:Ident _ COLON @ _ value:Expr
+        <? return ['kind' => 'named_arg', 'name' => $name, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
+    | Expr
+
+Indices "an index" = Index ...(COMMA Index)* COMMA?
+Index "an index or slice"
+    = "..." <? return ['kind' => 'ellipsis', 'line' => $_line, 'col' => $_column]; ?>
+    | start:Expr? _ COLON _ stop:Expr? step:SliceStep?
+        <? return ['kind' => 'slice', 'start' => $start, 'stop' => $stop, 'step' => $step, 'line' => $_line, 'col' => $_column]; ?>
+    | expr:Expr <? return ['kind' => 'at', 'expr' => $expr, 'line' => $_line, 'col' => $_column]; ?>
+SliceStep "a slice step" = _ COLON _ Expr?
+
+Primary "a value"
+    = text:Number      <? return ['kind' => 'number', 'text' => $text, 'line' => $_line, 'col' => $_column]; ?>
+    | text:String      <? return ['kind' => 'string', 'text' => $text, 'line' => $_line, 'col' => $_column]; ?>
+    | KW_TRUE          <? return ['kind' => 'bool', 'value' => true, 'line' => $_line, 'col' => $_column]; ?>
+    | KW_FALSE         <? return ['kind' => 'bool', 'value' => false, 'line' => $_line, 'col' => $_column]; ?>
+    | Foreach
+    | If
+    | LB _ items:Items? _ RB
+        <? return ['kind' => 'array', 'items' => $items, 'line' => $_line, 'col' => $_column]; ?>
+    | Record
+    | Block
+    | LP _ Assign _ RP
+    | KW_LAST          <? return ['kind' => 'last', 'line' => $_line, 'col' => $_column]; ?>
+    | name:Ident       <? return ['kind' => 'name', 'name' => $name, 'line' => $_line, 'col' => $_column]; ?>
+
+Foreach "a foreach" = KW_FOREACH @ _ sequential:Sequential? LP _ source:Expr _ KW_AS _ key:ForKey? ref:Ref? value:Binding _ RP merge:Merge? _ body:Block
+    <? return ['kind' => 'foreach', 'sequential' => $sequential, 'source' => $source, 'key' => $key, 'ref' => $ref, 'value' => $value, 'merge' => $merge, 'body' => $body, 'line' => $_line, 'col' => $_column]; ?>
+Sequential "sequential" = "sequential" !IdentChar _ <? return "sequential"; ?>
+ForKey "a key name (i =>)" = Ident _ ARROW _
+Ref "&" = "&" _ <? return "&"; ?>
+Merge "a merge (s: rule, …)" = _ KW_MERGE @ _ LP _ MergeRule ...(COMMA MergeRule)* COMMA? _ RP
+MergeRule "a merge rule (name: function)" = name:Ident _ COLON @ _ rule:Expr
+    <? return ['kind' => 'merge_rule', 'name' => $name, 'rule' => $rule, 'line' => $_line, 'col' => $_column]; ?>
+
+If "an if" = KW_IF @ _ LP _ cond:Expr _ RP _ then:Block else:Else?
+    <? return ['kind' => 'if', 'cond' => $cond, 'then' => $then, 'else' => $else, 'line' => $_line, 'col' => $_column]; ?>
+Else "an else" = _ KW_ELSE @ _ (If | Block)
+
+Items "array items" = Expr ...(COMMA Expr)* COMMA?
+Record "a record" = LC _ fields:Fields _ RC <? return ['kind' => 'record', 'fields' => $fields, 'line' => $_line, 'col' => $_column]; ?>
+RecordStart = LC _ Ident _ COLON
+# What continues an expression after a closing brace: `foreach (…) { … }.sum(n)`, `{ … } * s`, `if (…) { … } else …`
+Continues = _ (DOT | "[" | "(" | "?" | /[|&=!<>^+\-*\/%@]/)
+Fields "record fields" = Field ...(COMMA Field)* COMMA?
+Field "a record field (name: value)" = name:Ident _ COLON @ _ value:Expr
+    <? return ['kind' => 'field_init', 'name' => $name, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
+
+# A block: statements, then its value. An `if` is a statement when more follows it; at the end it is the value.
+Block "a block" = LC @ _ stmts:Stmt* value:Expr? _ RC
+    <? return ['kind' => 'block', 'stmts' => $stmts, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
+Stmt "a statement" = Let _ | Yield _ | ExprStmt _ | BlockStmt _
+ExprStmt "an expression statement" = expr:Assign _ SEMI
+    <? return ['kind' => 'expr_stmt', 'expr' => $expr, 'line' => $_line, 'col' => $_column]; ?>
+BlockStmt "a statement" = expr:(If | Foreach | !RecordStart Block) !Continues &(_ !RC !$)
+    <? return ['kind' => 'expr_stmt', 'expr' => $expr, 'line' => $_line, 'col' => $_column]; ?>
+Yield "a yield" = KW_YIELD @ _ YieldBody _ SEMI
+YieldBody "a value or key => value"
+    = key:Unary _ ARROW _ value:Expr
+        <? return ['kind' => 'yield', 'key' => $key, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
+    | value:Expr
+        <? return ['kind' => 'yield', 'key' => null, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
+
+# ---- terminals ----
+
+Number "a number" = /0x[0-9a-fA-F_]+|[0-9][0-9_]*(\.[0-9][0-9_]*)?([eE][+-]?[0-9]+)?/ !IdentChar
+Integer "an integer" = /[0-9]+/
+Ident "a name" = !Reserved /[A-Za-z_][A-Za-z0-9_]*/
+Reserved = ("let" | "true" | "false" | "foreach" | "yield" | "if" | "else" | "LAST") !IdentChar
+IdentChar = /[A-Za-z0-9_]/
+String "a string" = QUOTE StringBody QUOTE
+StringBody = /(?:[^"\\]|\\.)*/
+
+KW_USE = "use" !IdentChar %silent
+KW_LET = "let" !IdentChar %silent
+KW_TRUE = "true" !IdentChar %silent
+KW_FALSE = "false" !IdentChar %silent
+KW_FOREACH = "foreach" !IdentChar %silent
+KW_AS = "as" !IdentChar %silent
+KW_MERGE = "merge" !IdentChar %silent
+KW_YIELD = "yield" !IdentChar %silent
+KW_LAST = "LAST" !IdentChar %silent
+KW_SKEIN = "skein" !IdentChar %silent
+KW_IF = "if" !IdentChar %silent
+KW_ELSE = "else" !IdentChar %silent
+LP "\"(\"" = "(" %silent
+RP "\")\"" = ")" %silent
+LB "\"[\"" = "[" %silent
+RB "\"]\"" = "]" %silent
+LC "\"{\"" = "{" %silent
+RC "\"}\"" = "}" %silent
+COMMA "\",\"" = _ "," _ %silent
+COLON "\":\"" = ":" %silent
+SEMI "\";\"" = ";" %silent
+DOT "\".\"" = "." !"." %silent
+EQ "\"=\"" = "=" !"=" !">" %silent
+ARROW "\"=>\"" = "=>" %silent
+QUESTION "\"?\"" = "?" !"?" %silent
+QUOTE "a quote" = "\"" %silent
+NONE = \nothing %silent
+_ = /(?:\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/)*/ %silent

@@ -73,7 +73,7 @@ Not supported: chat templates, vision towers, WordPiece and Unigram tokenizers (
 
 ## Not done yet
 
-- SkeinLang: only a grammar and parsers exist, outside this repository.
+- SkeinLang: the grammar, the examples and the parser gate are in the repository ([skeinlang/](skeinlang/README.md); [LANGUAGE.md](skeinlang/LANGUAGE.md) is a version 1 draft, indexing not final). Nothing interprets or compiles it yet. The C, JavaScript and Python parsers are generated from the grammar (`skeinlang/generate.php`), not committed.
 - The Python binding (and any binding other than PHP).
 - Lookup tables read at a very high rate: moving them to the device, or caching their hot rows there. The reading rate is measured and shown in `explain()` as groundwork.
 - Lookup tables in packed sub-byte formats (int4) stay on the device.
@@ -83,6 +83,16 @@ Not supported: chat templates, vision towers, WordPiece and Unigram tokenizers (
 
 ## Release state
 
-The licence is undecided. The API's open questions (naming, defaults, deprecations) are listed in
+The licence is decided: MIT OR Apache-2.0 (below). The API's open questions (naming, defaults, deprecations) are listed in
 [docs/design/api-inventory.md](docs/design/api-inventory.md#questions-for-frode). Decisions taken are in
 [the feature ledger](bindings/php/skein-std/docs/feature-ledger.md).
+
+## Licence
+
+Dual-licensed under the [MIT licence](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option
+(`SPDX-License-Identifier: MIT OR Apache-2.0`). MIT so that code can move into projects such as llama.cpp and ggml; Apache-2.0 for its
+explicit patent grant (there are no patent plans). Vendored third-party files keep their own licences: `core/include/dlpack.h` and
+`plugins/pjrt/third_party/pjrt_c_api.h` are Apache-2.0.
+
+Unless you state otherwise, a contribution you submit for inclusion is dual-licensed in the same way, without further terms. Sign off
+each commit (`git commit -s`) to certify the [Developer Certificate of Origin](https://developercertificate.org/).
