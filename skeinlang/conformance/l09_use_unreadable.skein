@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a use of a file that is not there
+//! error load 5:1 cannot read "lib/missing.skein"
+skein 1;
+use "lib/missing.skein";
+1

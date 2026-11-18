@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// columns() and 1-d tiles() as collections
+//! input x = np.arange(12.0).reshape(3, 4)
+//! expect = {"colsum": x.sum(axis=0), "tilesum": x.reshape(-1).reshape(3, 4).sum(axis=1)}
+skein 1;
+x => { colsum: foreach (x.columns() as c) { yield sum(c); }, tilesum: foreach (x.tiles(1) as t) { yield sum(t); } }

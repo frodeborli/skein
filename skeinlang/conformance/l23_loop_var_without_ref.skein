@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// assigning to a loop variable without &: an error that explains &
+//! error load 5:29 write it back into the source
+skein 1;
+f(xs) { foreach (xs as x) { x = 0; } xs }
+1

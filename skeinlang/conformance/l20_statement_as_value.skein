@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a foreach without yield used as a value: an error naming what it changes
+//! error load 7:13 yields nothing, so it has no value: it is a statement that changes total
+skein 1;
+f(xs) {
+    let total = 0;
+    let t = foreach (xs as x) { total += x; };
+    total
+}
+1

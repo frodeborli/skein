@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// examples/skip_and_bits.skein (a parser test) uses files that do not exist
+//! run ../examples/skip_and_bits.skein
+//! error load 3:1 cannot read "transformer.skein"

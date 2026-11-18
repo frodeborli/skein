@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 15: & write-back: a masked update in place; the function returns the updated variable
+//! input weights = rng.standard_normal(10)
+//! expect = np.minimum(weights, 0.5)
+skein 1;
+clampAbove(weights, limit) {
+    foreach (weights as &w) { if (w > limit) { w = limit; } }
+    weights
+}
+weights => clampAbove(weights, 0.5)

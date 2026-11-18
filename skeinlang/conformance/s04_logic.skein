@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// && and || on Bools short-circuit; on Bool tensors they are element-wise; ! negates; comparisons
+//! input x = np.array([1.0, 5.0, 3.0, 8.0])
+//! expect = {"and": (x > 2) & (x < 6), "or": (x < 2) | (x > 6), "not": ~(x == 3), "ne": x != 5, "le": x <= 3, "ge": x >= 5, "sc": np.int64(1)}
+skein 1;
+x => { and: x > 2 && x < 6, or: x < 2 || x > 6, not: !(x == 3), ne: x != 5, le: x <= 3, ge: x >= 5,
+       sc: false && (1 / 0 > 0) ? 0 : 1 }

@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a version this interpreter does not know
+//! error load 1:1 language version 2 is not supported
+skein 2;
+1 + 2

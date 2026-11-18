@@ -1,0 +1,3 @@
+output a i64 0 : 12
+output b i64 0 : 7
+output c i64 0 : 30

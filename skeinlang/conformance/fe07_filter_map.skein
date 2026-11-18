@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 7: filter and transform in one pass
+//! input xs = np.array([3.5, 9.0, 5.0, 6.25, -1.0], dtype=np.float64)
+//! expect = xs[xs > 5] * 2
+skein 1;
+largeDoubled(xs) => foreach (xs as x) { if (x > 5) { yield x * 2; } };
+xs => largeDoubled(xs)

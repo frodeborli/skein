@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 5: zip walks its sources in lockstep
+//! input xs = rng.standard_normal(7)
+//! input ws = rng.standard_normal(7)
+//! expect = xs * ws
+skein 1;
+weighted(xs, ws) => foreach (zip(xs, ws) as [x, w]) { yield x * w; };
+(xs, ws) => weighted(xs, ws)

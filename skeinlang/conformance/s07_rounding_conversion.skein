@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// rounding is explicit (round: half to even); float to integer truncates toward zero, NaN and infinities give 0, out of range wraps
+//! input x = np.array([-2.5, -1.5, -0.5, 0.5, 1.5, 2.7, -2.7])
+//! expect = {"round": np.round(x), "floor": np.floor(x), "ceil": np.ceil(x), "trunc": np.trunc(x), "i32": np.trunc(x).astype(np.int32), "q": np.array([0, 0, 0, 44], dtype=np.int8)}
+skein 1;
+x => { round: round(x), floor: floor(x), ceil: ceil(x), trunc: trunc(x), i32: i32(x), q: i8(f64([nan, inf, -inf, 300])) }

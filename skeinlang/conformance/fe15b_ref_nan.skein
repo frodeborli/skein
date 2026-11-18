@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 15: & write-back of NaNs
+//! input xs = np.array([1.0, np.nan, 3.0, np.nan], dtype=np.float32)
+//! expect = np.nan_to_num(xs, nan=0.0)
+skein 1;
+dropNaN(xs) {
+    foreach (xs as &x) { if (isNan(x)) { x = 0; } }
+    xs
+}
+xs => dropNaN(xs)

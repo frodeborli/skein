@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// two results per element with signed nibbles: convert first (conversion is explicit)
+//! input packed = np.array([0x00, 0x1F, 0xA7, 0x88], dtype=np.uint8)
+//! expect = np.stack([(packed & 15).astype(np.int16) - 8, (packed >> 4).astype(np.int16) - 8], axis=1).reshape(-1)
+skein 1;
+packed => foreach (packed as b) { yield i16(b & 15) - 8; yield i16(b >> 4) - 8; }

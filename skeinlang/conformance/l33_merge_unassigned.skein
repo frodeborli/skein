@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a merge rule for a variable the loop does not assign
+//! error load 7:30 merge rule for 's', which the loop does not assign
+skein 1;
+f(xs) {
+    let s = 0; let t = 0;
+    foreach (xs as x) merge (s: (a, b) => a + b) { t += x; }
+    t
+}
+1

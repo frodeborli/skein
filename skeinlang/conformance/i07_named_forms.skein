@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// the named forms: head, tail, reverse, step, unsqueeze, compress; first(n, axis:)
+//! input x = np.arange(12, dtype=np.int32).reshape(3, 4)
+//! input mask = np.array([True, False, True])
+//! expect = {"h": x[:2], "t": x[-1:], "r": x[::-1], "s": x[:, ::2], "u": x[:, None, :], "c": x[mask], "fa": x[:, :2]}
+skein 1;
+(x, mask) => { h: x.head(2), t: x.tail(1), r: x.reverse(), s: x.step(2, axis: 1), u: x.unsqueeze(1), c: x.compress(mask), fa: x.first(2, axis: 1) }

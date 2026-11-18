@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// element-wise functions against NumPy (the reference backend computes in double, rounded once)
+//! input x = rng.random(6).astype(np.float32) + np.float32(0.5)
+//! expect = {"exp": np.exp(x), "log": np.log(x), "sqrt": np.sqrt(x), "sin": np.sin(x), "cos": np.cos(x), "tanh": np.tanh(x), "pow": x ** np.float32(1.5), "abs": np.abs(x - np.float32(1)), "sig": (1 / (1 + np.exp(-x.astype(np.float64)))).astype(np.float32), "mod": np.fmod(x * np.float32(7), np.float32(2))}
+//! tol 2e-7
+skein 1;
+x => { exp: exp(x), log: log(x), sqrt: sqrt(x), sin: sin(x), cos: cos(x), tanh: tanh(x), pow: x ** 1.5, abs: abs(x - 1), sig: sigmoid(x), mod: (x * 7) % 2 }

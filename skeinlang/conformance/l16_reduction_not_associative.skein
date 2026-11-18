@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// -= is not an associative operator: not a reduction
+//! error load 7:25 'p' is state of the parallel foreach
+skein 1;
+f(xs) {
+    let p = 0;
+    foreach (xs as x) { p -= x; }
+    p
+}
+1

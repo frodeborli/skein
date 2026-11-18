@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a block is an expression: its value is its last expression; blocks scope their variables
+//! expect = np.int64(7)
+skein 1;
+f() {
+    let a = { let t = 3; t + 1 };
+    let b = { let t = 2; t + 1 };
+    a + b
+}
+f()

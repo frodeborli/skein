@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// state in a parallel loop that reads its previous value: it needs sequential
+//! error load 7:25 'h' is state of the parallel foreach at 7:5
+skein 1;
+f(xs, ws) {
+    let h = xs;
+    foreach (ws as w) { h = h + w * h; }
+    h
+}
+1

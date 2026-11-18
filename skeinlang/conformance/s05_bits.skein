@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// bit operations bind tighter than comparison: a & m == 0 is (a & m) == 0; ~ and shifts
+//! input a = np.array([1, 2, 3, 4], dtype=np.int32)
+//! expect = {"even": (a & 1) == 0, "inv": ~a, "shl": a << 2, "shr": a >> 1, "xor": a ^ 5, "or": a | 8}
+skein 1;
+a => { even: a & 1 == 0, inv: ~a, shl: a << 2, shr: a >> 1, xor: a ^ 5, or: a | 8 }

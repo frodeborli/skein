@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 29 (also its script value): positions without a collection, nested foreach, an element-wise ternary
+//! expect = np.where(np.arange(8)[None, :] <= np.arange(8)[:, None], 0.0, -np.inf)
+skein 1;
+causalMask(n) => foreach (range(n) as i) {
+    yield foreach (range(n) as j) { yield j <= i ? 0 : -inf; };
+};
+causalMask(8)

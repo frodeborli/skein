@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ... directly: through a variable is not allowed
+//! error load 6:13 keyed yields (yield k => v) must be combined
+skein 1;
+f(xs) {
+    let h = foreach (xs as i => x) { yield i => x; };
+    h.sum(3)
+}
+1

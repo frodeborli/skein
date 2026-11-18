@@ -1,0 +1,7 @@
+input xs i64 1 4 : 3 5 6 12
+output prod i64 0 : 1080
+output and i64 0 : 0
+output or i64 0 : 15
+output xor i64 0 : 12
+output max i64 0 : 12
+output min i64 0 : 3

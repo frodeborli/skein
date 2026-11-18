@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 16: & on a view: rows normalised in place
+//! input x = rng.random((3, 5))
+//! expect = x / x.sum(axis=1, keepdims=True)
+skein 1;
+normaliseRows(x) {
+    foreach (x.rows() as &row) { row = row / sum(row); }
+    x
+}
+x => normaliseRows(x)

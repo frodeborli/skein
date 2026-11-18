@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 17: the optimizer step in place, with the key
+//! input params = rng.standard_normal((4, 3))
+//! input grads = rng.standard_normal((4, 3))
+//! expect = params - 0.1 * grads
+skein 1;
+sgd(params, grads, lr) {
+    foreach (params as i => &p) { p -= lr * grads[i]; }
+    params
+}
+(params, grads) => sgd(params, grads, 0.1)

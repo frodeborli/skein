@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// if is an expression; else if chains; only the taken branch counts
+//! input x = np.array([1.0, 2.0])
+//! expect = {"a": np.int64(2), "b": x * 3}
+skein 1;
+pick(n) => if (n == 0) { 1 } else if (n == 1) { 2 } else { x => 0 };
+x => { a: pick(1), b: if (sum(x) > 1) { x * 3 } else { x[5] } }

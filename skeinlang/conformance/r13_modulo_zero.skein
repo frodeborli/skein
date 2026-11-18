@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// integer modulo by zero through brackets
+//! error run 5:11 Modulo by zero
+skein 1;
+f(x) => { x[0] %= 0; x };
+f(i64([5, 6]))

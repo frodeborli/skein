@@ -1,0 +1,7 @@
+input x f32 1 2 : 1.5 2.5
+input b i8 1 2 : 100 120
+output x f32 1 2 : 4.75 7.25
+output b i8 1 2 : -56 -36
+output i i64 0 : 7
+output f f64 0 : 3.5
+output d f64 0 : 0.5

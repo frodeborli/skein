@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// examples/foreach_all.skein is a catalogue: it calls functions it does not define (expertOutput, rmsNorm, attention, ...), so it fails
+// to load; its first error. Every variation in it runs as its own case (fe01 .. fe30).
+//! run ../examples/foreach_all.skein
+//! error load 61:22 unknown function 'expertOutput'

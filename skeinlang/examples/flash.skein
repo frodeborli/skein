@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // FlashAttention as in LANGUAGE.md, as a script whose value is a lambda
+skein 1;
+// exp(old - new), but 0 when both are -inf (LANGUAGE.md)
+rescale(old, new) => new == -inf ? 0 : exp(old - new);
+
 (q: [n, d], k: [m, d], v: [m, d]) => foreach (q.tiles(64) as i => qt) {
     let s = { m: -inf, l: 0, acc: zeros([64, d]) };
     foreach (zip(k.tiles(64), v.tiles(64)) as j => [kt, vt]) merge (s: (a, b) => {
@@ -7,10 +11,10 @@
         { m: m, l: a.l * rescale(a.m, m) + b.l * rescale(b.m, m), acc: a.acc * rescale(a.m, m) + b.acc * rescale(b.m, m) }
     }) {
         let scores = qt @ kt.T / sqrt(d);
-        let m = max(s.m, max(scores, axis: -1));
+        let m = max(s.m, max(scores, axis: -1, keepdims: true));
         let c = rescale(s.m, m);
         let p = exp(scores - m);
-        s = { m: m, l: s.l * c + sum(p, axis: -1), acc: s.acc * c + p @ vt };
+        s = { m: m, l: s.l * c + sum(p, axis: -1, keepdims: true), acc: s.acc * c + p @ vt };
     }
     yield s.acc / s.l;
 }

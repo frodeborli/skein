@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 27: FlashAttention with a causal mask and a merge rule, against causal attention in float64; the runner's merge check
+// splits the key loop into chunks and checks the identity
+//! input q = rng.standard_normal((8, 4)).astype(np.float32)
+//! input k = rng.standard_normal((8, 4)).astype(np.float32)
+//! input v = rng.standard_normal((8, 4)).astype(np.float32)
+//! expect = causal_attention(q, k, v).reshape(4, 2, 4)
+//! tol 1e-5 1e-6
+skein 1;
+rescale(old, new) => new == -inf ? 0 : exp(old - new);
+// -inf above the diagonal inside the diagonal tile (tiles of 2)
+causal(s, i, j) => i == j ? (range(2).unsqueeze(1) >= range(2).unsqueeze(0) ? s : -inf) : s;
+flash(q: [n, d], k: [m, d], v: [m, d]) => foreach (q.tiles(2) as i => qt) {
+    let s = { m: -inf, l: 0, acc: zeros([2, d]) };
+    foreach (zip(k.tiles(2), v.tiles(2)) as j => [kt, vt]) merge (s: (a, b) => {
+        let m = max(a.m, b.m);
+        let ca = rescale(a.m, m);
+        let cb = rescale(b.m, m);
+        { m: m, l: a.l * ca + b.l * cb, acc: a.acc * ca + b.acc * cb }
+    }) {
+        if (j <= i) {
+            let scores = causal(qt @ kt.T / sqrt(d), i, j);
+            let m = max(s.m, max(scores, axis: -1, keepdims: true));
+            let p = exp(scores - m);
+            let c = rescale(s.m, m);
+            s = { m: m, l: s.l * c + sum(p, axis: -1, keepdims: true), acc: s.acc * c + p @ vt };
+        }
+    }
+    yield s.acc / s.l;
+};
+(q, k, v) => flash(q, k, v)

@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a reduction in an inner loop of a parallel outer loop: state declared inside the outer body belongs to one outer element
+//! input x = rng.standard_normal((4, 5))
+//! expect = np.abs(x).sum(axis=1)
+skein 1;
+x => foreach (x as row) {
+    let t = 0;
+    foreach (row as v) { t += abs(v); }
+    yield t;
+}

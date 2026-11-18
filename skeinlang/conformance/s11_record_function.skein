@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// (r.step)(x) calls a function stored in a record field; r.step(x) is the function step called with r first
+//! expect = {"field": np.int64(10), "method": np.int64(6)}
+skein 1;
+step(r, x) => r.base + x;
+f() {
+    let r = { base: 1, step: x => x * 2 };
+    { field: (r.step)(5), method: r.step(5) }
+}
+f()

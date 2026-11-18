@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// one name, one function: defined twice is an error naming the first definition
+//! error load 6:1 'f' is defined twice (first at 5:1)
+skein 1;
+f(x) => x;
+f(x) => x + 1;
+1

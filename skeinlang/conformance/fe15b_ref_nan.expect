@@ -1,0 +1,2 @@
+input xs f32 1 4 : 1.0 nan 3.0 nan
+output - f32 1 4 : 1.0 0.0 3.0 0.0

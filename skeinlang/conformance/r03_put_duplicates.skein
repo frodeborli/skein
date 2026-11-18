@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// put with two values for one key
+//! error run 5:36 put(3): two values for the key 1
+skein 1;
+f(xs) => foreach (xs as x) { yield x => 1; }.put(3);
+f(i64([1, 2, 1]))

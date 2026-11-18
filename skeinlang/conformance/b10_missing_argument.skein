@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a missing argument
+//! error build 6:1 no value for the parameter 'b'
+skein 1;
+f(a, b) => a + b;
+f(1)

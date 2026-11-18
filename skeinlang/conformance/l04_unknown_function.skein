@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// an undefined function, called as a method
+//! error load 5:9 unknown function 'frobnicate'
+skein 1;
+f(x) => x.frobnicate(2);
+1

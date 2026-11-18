@@ -1,0 +1,4 @@
+output z f32 2 2 3 : 0.0 0.0 0.0 0.0 0.0 0.0
+output zi i8 1 2 : 0 0
+output r i64 1 5 : 0 1 2 3 4
+output b i64 2 2 3 : 0 1 2 0 1 2

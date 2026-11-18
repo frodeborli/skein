@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a function is not a variable
+//! error load 6:11 cannot assign to 'g': it is a function
+skein 1;
+g(x) => x;
+f(x) => { g = 2; };
+1

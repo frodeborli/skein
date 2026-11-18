@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// & over 2-D tiles: only the tiles a condition picks change (tiles in row-major order; the key is the tile's position)
+//! input x = np.arange(24, dtype=np.float32).reshape(4, 6)
+//! expect = np.where((np.arange(4)[:, None] // 2 * 2 + np.arange(6)[None, :] // 3) % 2 == 1, -x, x)
+skein 1;
+x => {
+    foreach (x.tiles(2, 3) as k => &t) { if (k % 2 == 1) { t = -t; } }
+    x
+}

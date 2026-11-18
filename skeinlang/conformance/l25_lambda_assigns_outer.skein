@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// lambdas may read outer variables but not assign them
+//! error load 7:20 a lambda cannot assign 'n'
+skein 1;
+f(x) {
+    let n = 0;
+    let g = y => { n = y; };
+    g(x)
+}
+1

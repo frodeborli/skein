@@ -1,0 +1,7 @@
+input a i32 1 4 : 1 2 3 4
+output even bool 1 4 : 0 1 0 1
+output inv i32 1 4 : -2 -3 -4 -5
+output shl i32 1 4 : 4 8 12 16
+output shr i32 1 4 : 0 1 1 2
+output xor i32 1 4 : 4 7 6 1
+output or i32 1 4 : 9 10 11 12

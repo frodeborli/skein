@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 19: a reduction: parallel, no marker
+//! input xs = np.arange(1, 11, dtype=np.int64)
+//! expect = np.int64(55)
+skein 1;
+total(xs) {
+    let s = 0;
+    foreach (xs as x) { s += x; }
+    s
+}
+xs => total(xs)

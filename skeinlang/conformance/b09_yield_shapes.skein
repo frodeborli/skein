@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// yields of different shapes do not stack
+//! error build 5:9 the loop yields values of different shapes
+skein 1;
+f(n) => foreach (range(n) as i) { yield zeros([i + 1]); };
+f(3)

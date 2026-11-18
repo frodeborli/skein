@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 24: a recurrence, its state per step yielded
+//! input xs = rng.standard_normal((6, 4))
+//! expect = recur(xs, 0.9, 0.5)
+skein 1;
+recur(xs, a, b) {
+    let h = zeros([4], dtype: f64);
+    foreach sequential (xs as x) { h = a * h + b * x; yield h; }
+}
+xs => recur(xs, 0.9, 0.5)

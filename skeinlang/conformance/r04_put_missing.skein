@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// put leaves no position without a value (not specified otherwise)
+//! error run 5:10 put(3): no value for the key 2
+skein 1;
+f(xs) => foreach (xs as x) { yield x => 1; }.put(3);
+f(i64([1, 0]))

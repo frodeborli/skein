@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// the rule also rejects some programs that would end: twice(twice(inc)) enters twice's lambda inside itself
+//! error build 6:20 a definition entered while it is already active
+skein 1;
+inc(x) => x + 1;
+twice(f) => x => f(f(x));
+twice(twice(inc))(0)

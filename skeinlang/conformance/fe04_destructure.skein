@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 4: destructuring each element, with a type check
+//! input pairs = rng.standard_normal((6, 2, 3)).astype(np.float32)
+//! expect = (pairs[:, 0, :] * pairs[:, 1, :]).sum(axis=-1)
+//! tol 1e-6 1e-6
+skein 1;
+dotPairs(pairs: [n, 2, d]) => foreach (pairs as [a: f32, b: f32]) { yield sum(a * b); };
+pairs => dotPairs(pairs)

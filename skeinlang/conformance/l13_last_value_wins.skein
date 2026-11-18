@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a variable only written in a parallel loop: the last value wins, which needs sequential
+//! error load 7:25 'last' is state of the parallel foreach
+skein 1;
+f(xs) {
+    let last = 0;
+    foreach (xs as x) { last = x; }
+    last
+}
+1

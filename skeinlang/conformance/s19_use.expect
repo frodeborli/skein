@@ -1,0 +1,2 @@
+output all i64 0 : 6
+output only i64 0 : 10

@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a predicate selects the elements where it holds, in order; on rows() it selects rows
+//! input v = np.array([1.0, 5.0, 2.0, 7.0, 3.0])
+//! input m = np.array([[1.0, -2.0], [-3.0, 1.0], [2.0, 2.0]])
+//! expect = {"a": v[v > 2], "b": m[m.sum(axis=1) > 0]}
+skein 1;
+(v, m) => { a: v[e => e > 2], b: m.rows()[r => sum(r) > 0] }

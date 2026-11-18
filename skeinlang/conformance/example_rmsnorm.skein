@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// examples/rmsnorm.skein calls linear() and silu(), which the standard library does not have yet
+//! run ../examples/rmsnorm.skein
+//! error load 8:33 unknown function 'linear'

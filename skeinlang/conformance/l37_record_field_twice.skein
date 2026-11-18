@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a record with a field twice
+//! error load 5:9 the field 'a' appears twice
+skein 1;
+{ a: 1, a: 2 }

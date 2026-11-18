@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// first(n) and last(n) give min(n, length) elements, from(i) past the end is empty (Frode, 2026-11-16); chains are one view
+//! input x = np.arange(10, dtype=np.int64)
+//! expect = {"f": x[:3], "fc": x, "l": x[-4:], "lc": x, "fr": x[7:], "fe": x[:0], "ch": x[5:7], "e1": x[0], "e2": x[-1]}
+skein 1;
+x => { f: x.first(3), fc: x.first(50), l: x.last(4), lc: x.last(50), fr: x.from(7), fe: x.from(11), ch: x.from(5).first(2),
+       e1: x.firstElement(), e2: x.lastElement() }

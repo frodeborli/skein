@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// examples/softmax_rows.skein: a map with a block, against NumPy's softmax
+//! run ../examples/softmax_rows.skein
+//! input x = rng.standard_normal((5, 7)).astype(np.float32)
+//! expect = softmax(x.astype(np.float64)).astype(np.float32)

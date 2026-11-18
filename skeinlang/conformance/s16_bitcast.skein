@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// bitcast reinterprets bits; conversion functions convert (also arrays of numbers)
+//! expect = {"bits": np.array([1.0, -2.0], dtype=np.float32).view(np.uint32), "arr": np.array([[1, 2], [3, 4]], dtype=np.int16)}
+skein 1;
+{ bits: bitcast(f32([1, -2]), u32), arr: i16([[1, 2], [3, 4]]) }

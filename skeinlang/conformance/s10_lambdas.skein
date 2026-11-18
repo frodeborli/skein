@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// lambdas: one or several parameters, passed as values, reading outer variables (captured when made)
+//! expect = {"a": np.int64(12), "b": np.int64(7), "c": np.int64(30)}
+skein 1;
+apply(f, x) => f(x);
+compose(f, g) => x => f(g(x));
+main() {
+    let k = 3;
+    let times = x => x * k;
+    let add = (a, b) => a + b;
+    { a: apply(times, 4), b: add(3, 4), c: compose(times, x => x + 6)(4) }
+}
+main()

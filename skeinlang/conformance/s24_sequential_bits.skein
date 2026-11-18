@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach sequential: the exact in-order result; the f32 running sum of these values rounds at each step
+//! input xs = np.array([1e8, 1.0, -1e8, 1.0], dtype=np.float32)
+//! expect = naive_sum(xs)
+//! tol 0 0
+skein 1;
+xs => {
+    let s = 0;
+    foreach sequential (xs as x) { s = s + x; }
+    s
+}

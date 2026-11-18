@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// the script's statements run before its value; inputs are bound to the value's parameters by name
+//! input y = np.array([1.0, 2.0])
+//! input x = np.array([10.0, 20.0])
+//! expect = np.array([10.5, 20.5]) - np.array([1.0, 2.0])
+skein 1;
+let half = 0.5;
+(x, y) => x + half - y

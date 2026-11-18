@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a merge rule on a record state: count and sum together, split however; the merge check runs it in chunks
+//! input xs = rng.standard_normal(10)
+//! expect = {"n": np.int64(10), "mean": xs.mean()}
+skein 1;
+xs => {
+    let s = { n: 0, t: 0 };
+    foreach (xs as x) merge (s: (a, b) => { n: a.n + b.n, t: a.t + b.t }) { s = { n: s.n + 1, t: s.t + x }; }
+    { n: s.n, mean: s.t / s.n }
+}

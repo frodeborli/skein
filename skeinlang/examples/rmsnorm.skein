@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // RMSNorm: the last expression is the script's value
+skein 1;
 rmsNorm(x: [..., d], weight: [d], eps = 1e-6) {
     let ms = mean(x * x, axis: -1, keepdims: true);
     x / sqrt(ms + eps) * weight

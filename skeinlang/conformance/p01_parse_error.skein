@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a syntax error: the parse phase, nothing later runs
+//! error parse 5:5 expected
+skein 1;
+let = 3;

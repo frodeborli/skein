@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a type variable is the same dtype for every parameter that names it
+//! error build 5:15 its annotation says T
+skein 1;
+f(a: T[n], b: T[n]) => a + b;
+f(f32([1, 2]), f64([1, 2]))

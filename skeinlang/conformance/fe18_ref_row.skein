@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 18: one row of a cache: & with the key and a condition
+//! input cache = np.zeros((4, 3), dtype=np.float32)
+//! input row = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+//! expect = np.array([[0, 0, 0], [0, 0, 0], [1, 2, 3], [0, 0, 0]], dtype=np.float32)
+skein 1;
+writeRow(cache, pos, row) {
+    foreach (cache as p => &r) { if (p == pos) { r = row; } }
+    cache
+}
+(cache, row) => writeRow(cache, 2, row)

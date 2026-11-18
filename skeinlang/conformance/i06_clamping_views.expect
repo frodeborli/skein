@@ -1,0 +1,10 @@
+input x i64 1 10 : 0 1 2 3 4 5 6 7 8 9
+output f i64 1 3 : 0 1 2
+output fc i64 1 10 : 0 1 2 3 4 5 6 7 8 9
+output l i64 1 4 : 6 7 8 9
+output lc i64 1 10 : 0 1 2 3 4 5 6 7 8 9
+output fr i64 1 3 : 7 8 9
+output fe i64 1 0 : 
+output ch i64 1 2 : 5 6
+output e1 i64 0 : 0
+output e2 i64 0 : 9

@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 28: 2-D tiles, scaled in place through &
+//! input x = np.arange(24, dtype=np.float32).reshape(4, 6)
+//! expect = x * 3
+skein 1;
+tiledScale(x, s) {
+    foreach (x.tiles(2, 3) as &t) { t *= s; }
+    x
+}
+x => tiledScale(x, 3)

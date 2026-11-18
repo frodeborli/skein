@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// examples/model.skein uses transformer.skein, which does not exist yet
+//! run ../examples/model.skein
+//! error load 3:1 cannot read "transformer.skein"

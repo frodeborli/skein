@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 30: assignment is an expression
+//! expect = np.int64(3)
+skein 1;
+twoZeros() {
+    let a = 0; let b = 0;
+    a = b = 2;
+    if ((a = a + 1) > 2) { a } else { b }
+}
+twoZeros()

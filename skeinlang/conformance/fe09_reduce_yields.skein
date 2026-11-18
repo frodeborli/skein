@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 9: yields consumed by a reduction
+//! input xs = rng.standard_normal(11)
+//! expect = xs[xs > 0].sum()
+skein 1;
+sumOfPositives(xs) => sum(foreach (xs as x) { if (x > 0) { yield x; } });
+xs => sumOfPositives(xs)

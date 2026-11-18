@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// an index outside the tensor is an error naming the value: nothing is clamped
+//! error run 5:11 the position 5 is out of range for an axis of length 3
+skein 1;
+f(x) => x[5];
+f(f32([1, 2, 3]))

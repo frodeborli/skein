@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// use imports a file's own functions, not what that file imports
+//! error load 7:1 unknown function 'twice'
+skein 1;
+use "lib/reexport.skein";
+quad(1) +
+twice(1)

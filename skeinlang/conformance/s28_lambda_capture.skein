@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a lambda reads an outer variable's value when the lambda is made (not specified: values never change under a reader)
+//! expect = {"made": np.int64(1), "now": np.int64(5)}
+skein 1;
+f() {
+    let k = 1;
+    let g = x => x + k;
+    k = 5;
+    { made: g(0), now: k }
+}
+f()

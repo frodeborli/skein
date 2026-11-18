@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+skein 1;
+_helper(x) => x * 2;
+twice(x) => _helper(x);

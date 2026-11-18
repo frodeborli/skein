@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// examples/flash.skein: FlashAttention (query tiles in parallel, key tiles with a running state and a merge rule) against plain
+// attention in float64; the runner's merge check splits the key loop and checks the rule's identity
+//! run ../examples/flash.skein
+//! input q = rng.standard_normal((128, 16)).astype(np.float32)
+//! input k = rng.standard_normal((256, 16)).astype(np.float32)
+//! input v = rng.standard_normal((256, 16)).astype(np.float32)
+//! expect = attention(q, k, v).reshape(2, 64, 16)
+//! tol 1e-5 1e-6

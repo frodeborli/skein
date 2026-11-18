@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// yield copies the value at that moment: yield w; w = limit; yields the old value
+//! input ws = np.array([1.0, 5.0, 2.0, 9.0])
+//! expect = {"yielded": ws, "clamped": np.minimum(ws, 3.0)}
+skein 1;
+f(ws) {
+    let ys = foreach (ws as &w) { yield w; if (w > 3) { w = 3; } };
+    { yielded: ys, clamped: ws }
+}
+ws => f(ws)

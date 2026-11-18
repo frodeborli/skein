@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// the source of a & loop is read-only inside it
+//! error load 5:37 is the source of the & loop
+skein 1;
+f(xs) { foreach (xs as &x) { x = 1; xs = xs * 2; } xs }
+1

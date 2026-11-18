@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// the reduction operators: *= &= |= ^= max= min=
+//! input xs = np.array([3, 5, 6, 12], dtype=np.int64)
+//! expect = {"prod": np.int64(1080), "and": np.int64(0), "or": np.int64(15), "xor": np.int64(12), "max": np.int64(12), "min": np.int64(3)}
+skein 1;
+xs => {
+    let p = 1; let a = -1; let o = 0; let x = 0; let hi = 0; let lo = 100;
+    foreach (xs as v) { p *= v; a &= v; o |= v; x ^= v; hi max= v; lo min= v; }
+    { prod: p, and: a, or: o, xor: x, max: hi, min: lo }
+}

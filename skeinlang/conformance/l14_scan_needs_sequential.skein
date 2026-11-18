@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a scan written as a parallel loop: s is read (yield s), so it is not a reduction
+//! error load 7:25 's' is state of the parallel foreach
+skein 1;
+f(xs) {
+    let s = 0;
+    foreach (xs as x) { s += x; yield s; }
+}
+1

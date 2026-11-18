@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 26: a build-time choice per element from configuration strings
+//! expect = np.array([0, 1, 20, 3], dtype=np.int64)
+skein 1;
+pattern(types) => foreach (types as i => kind) {
+    yield if (kind == "full_attention") { i * 10 } else { i };
+};
+pattern(["full_attention", "sliding", "full_attention", "sliding"])

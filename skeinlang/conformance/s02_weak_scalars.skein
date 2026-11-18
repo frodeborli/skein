@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// numbers are weak: they take the tensor's dtype (f32 stays f32, i8 stays i8 and wraps)
+//! input x = np.array([1.5, 2.5], dtype=np.float32)
+//! input b = np.array([100, 120], dtype=np.int8)
+//! expect = {"x": x * np.float32(2.5) + np.float32(1), "b": (b + np.int8(100)), "i": np.int64(7), "f": np.float64(3.5), "d": np.float64(0.5)}
+skein 1;
+(x, b) => { x: x * 2.5 + 1, b: b + 100, i: 3 + 4, f: 3 + 0.5, d: 1 / 2 }

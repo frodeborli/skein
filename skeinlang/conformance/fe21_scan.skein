@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 21: a scan: s is read, so the loop is sequential
+//! input xs = rng.standard_normal(12)
+//! expect = np.cumsum(xs)
+skein 1;
+cumsum(xs) {
+    let s = 0;
+    foreach sequential (xs as x) { s += x; yield s; }
+}
+xs => cumsum(xs)

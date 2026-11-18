@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// an undefined name, in a function that is never called: every function is checked at load
+//! error load 5:18 unknown name 'y'
+skein 1;
+unused(x) => x + y;
+1

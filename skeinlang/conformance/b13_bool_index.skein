@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a Bool tensor in brackets selects nothing: compress() or a predicate
+//! error build 5:11 use y.compress(mask)
+skein 1;
+f(x) => x[x > 0];
+f(f64([1, -1]))

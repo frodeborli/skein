@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// assignment into a record's field, and through brackets into a field
+//! expect = {"m": np.int64(2), "acc": np.array([0.0, 7.0, 0.0], dtype=np.float32)}
+skein 1;
+f() {
+    let s = { m: 1, acc: zeros([3]) };
+    s.m = s.m + 1;
+    s.acc[1] = 7;
+    s
+}
+f()

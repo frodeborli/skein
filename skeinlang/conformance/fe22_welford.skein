@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 22: Welford's running mean and variance, against NumPy's mean and var
+//! input xs = rng.standard_normal(50) * 3 + 10
+//! expect = welford(xs)
+//! tol 1e-12 1e-12
+skein 1;
+meanVar(xs) {
+    let n = 0; let mean = 0; let m2 = 0;
+    foreach sequential (xs as x) {
+        n += 1;
+        let d = x - mean;
+        mean += d / n;
+        m2 += d * (x - mean);
+    }
+    { n: n, mean: mean, variance: m2 / n }
+}
+xs => meanVar(xs)

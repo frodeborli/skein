@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 2: a map with a block (row-wise softmax), against NumPy
+//! input x = rng.standard_normal((4, 6))
+//! expect = softmax(x)
+skein 1;
+softmaxRows(x) => foreach (x.rows() as row) {
+    let ex = exp(row - max(row));
+    yield ex / sum(ex);
+};
+x => softmaxRows(x)

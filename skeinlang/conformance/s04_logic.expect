@@ -1,0 +1,8 @@
+input x f64 1 4 : 1.0 5.0 3.0 8.0
+output and bool 1 4 : 0 1 1 0
+output or bool 1 4 : 1 0 0 1
+output not bool 1 4 : 1 1 0 1
+output ne bool 1 4 : 1 0 1 1
+output le bool 1 4 : 1 0 1 0
+output ge bool 1 4 : 0 1 0 1
+output sc i64 0 : 1

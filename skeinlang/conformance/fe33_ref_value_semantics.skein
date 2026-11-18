@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// & writes back into the source variable only: another variable holding the old collection still sees the old values
+//! input xs = np.array([1.0, 2.0, 3.0])
+//! expect = {"old": xs, "new": xs * 2}
+skein 1;
+xs => {
+    let old = xs;
+    foreach (xs as &x) { x = x * 2; }
+    { old: old, new: xs }
+}

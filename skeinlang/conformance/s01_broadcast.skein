@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// operators broadcast by NumPy's rule: [n, 1] * [1, m] is [n, m]; [n, d] + [d] is [n, d]
+//! input a = rng.standard_normal((3, 1))
+//! input b = rng.standard_normal((1, 4))
+//! input c = rng.standard_normal(4)
+//! expect = {"outer": a * b, "row": a * b + c}
+skein 1;
+(a, b, c) => { outer: a * b, row: a * b + c }

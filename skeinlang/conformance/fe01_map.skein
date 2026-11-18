@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 1: a map
+//! input xs = rng.standard_normal(9).astype(np.float32)
+//! expect = xs * 2
+skein 1;
+double(xs) => foreach (xs as x) { yield x * 2; };
+xs => double(xs)

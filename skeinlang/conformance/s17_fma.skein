@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// fma(a, b, c) rounds once
+//! input a = np.array([1 + 2.0 ** -23], dtype=np.float32)
+//! expect = {"fma": np.array([2.0 ** -46], dtype=np.float32), "plain": np.array([0.0], dtype=np.float32)}
+skein 1;
+a => { fma: fma(a, a, -(a * a)), plain: a * a - a * a }

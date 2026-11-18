@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// strings are build-time values for configuration: == and != only
+//! expect = {"same": np.True_, "diff": np.True_}
+skein 1;
+{ same: "full" == "full", diff: "a" != "b" }

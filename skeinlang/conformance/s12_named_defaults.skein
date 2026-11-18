@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// named arguments and defaults for your functions; x.f(a) means f(x, a), named arguments included
+//! expect = {"a": np.float64(1.5), "b": np.float64(3.0), "c": np.float64(4.0)}
+skein 1;
+scale(x, by = 1.5, add = 0) => x * by + add;
+f() => { a: scale(1), b: scale(1, add: 1.5), c: 2.0.scale(by: 2) };
+f()

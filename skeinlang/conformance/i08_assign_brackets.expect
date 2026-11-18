@@ -1,0 +1,8 @@
+input x f64 1 4 : 1.0 7.0 3.0 9.0
+input cache f32 2 3 2 : 0.0 0.0 0.0 0.0 0.0 0.0
+input row f32 1 2 : 5.0 6.0
+input tokens i64 1 5 : 1 3 1 1 0
+output clamped f64 1 4 : 1.0 4.0 3.0 4.0
+output cache f32 2 3 2 : 0.0 0.0 5.0 6.0 0.0 0.0
+output counts i64 1 5 : 1 3 0 1 0
+output value f64 0 : 4.0

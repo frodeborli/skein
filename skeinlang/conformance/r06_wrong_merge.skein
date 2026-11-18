@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a merge rule that keeps the identity but is wrong: FlashAttention's state merged without rescaling to the common maximum. In order it
+// never runs; the merge check splits the key loop into chunks and reports the difference
+//! input q = rng.standard_normal((2, 4)).astype(np.float32)
+//! input k = rng.standard_normal((8, 4)).astype(np.float32) * 3
+//! input v = rng.standard_normal((8, 4)).astype(np.float32)
+//! error run 12:5 the merge rule for 's' does not give the in-order result when the loop is split into chunks
+skein 1;
+rescale(old, new) => new == -inf ? 0 : exp(old - new);
+attend(q: [n, d], k: [m, d], v: [m, d]) {
+    let s = { m: -inf, l: 0, acc: zeros([n, d]) };
+    foreach (zip(k.tiles(2), v.tiles(2)) as [kt, vt]) merge (s: (a, b) => { m: max(a.m, b.m), l: a.l + b.l, acc: a.acc + b.acc }) {
+        let scores = q @ kt.T / sqrt(d);
+        let m = max(s.m, max(scores, axis: -1, keepdims: true));
+        let p = exp(scores - m);
+        let c = rescale(s.m, m);
+        s = { m: m, l: s.l * c + sum(p, axis: -1, keepdims: true), acc: s.acc * c + p @ vt };
+    }
+    s.acc / s.l
+}
+(q, k, v) => attend(q, k, v)

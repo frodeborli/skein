@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// f calling g calling f, through a method call
+//! error load 5:1 recursion: f -> g -> f
+skein 1;
+f(x) => g(x);
+g(x) => x.f();
+1

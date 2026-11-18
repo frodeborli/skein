@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a name declared twice in one scope
+//! error load 5:19 'a' is declared twice in one scope (first at 5:8)
+skein 1;
+f(x) { let a = x; let a = 2; a }
+1
