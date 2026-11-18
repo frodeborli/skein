@@ -3,7 +3,7 @@ ONNX without ONNX Runtime: libskein imports a model (Expressions), the reference
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\DType;
 use Skein\{Graph, Input};
 try { new Skein\Project(backend: 'onnxruntime'); echo "no error\n"; } catch (Throwable $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }

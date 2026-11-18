@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* A minimal protobuf reader: enough for the ONNX ModelProto. Input is trusted only as far as its framing: every length is checked. */
 #ifndef SK_PBR_H
 #define SK_PBR_H

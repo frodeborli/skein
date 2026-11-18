@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /* grad(): the gradients against central finite differences, in Float64 on whatever backend computes. Each case: inputs (Tensors), a function of them
  * as Skein\Inputs returning one Expression or a list (non-float results are left out), and a tolerance; the loss is the sum of each float result
  * times a fixed random tensor. Every float input is differentiated; up to 12 of its elements are perturbed by h. */

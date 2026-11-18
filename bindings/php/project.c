@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Skein\Project (docs/design/project.md): a thin layer over libskein's sk_project_* (the runtime of recipes and the one place for devices and
  * settings). Expressions and Graphs are recipes; a project runs them (compute(), computeInto(): sk_project_graph, then the graph's run), new
  * Project(...) gives the settings of everything it runs, add() a recipe's own (sk_project_add). The default project (Project::default(), what

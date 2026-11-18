@@ -1,7 +1,7 @@
 --TEST--
 grad(): defects the differential op tests (tools/diffops) found in round 38: the derivatives of a binary operation whose operands have another dtype than its result are computed in the result's (pow(Float32, Float16) took b - 1 in Float16: 3e-4 off); topk()'s gradient along any axis of any rank (was refused other than along the last axis of at most 2 dimensions)
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\Input;
 use Skein\{Arange, Cast, Mul, Pow, Reshape, Sum};

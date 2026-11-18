@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Inference of a LoRA-trained model: the base weights with a trained adapter merged in (Lora::merged(), in the checkpoint's dtype), greedy decoding of
  * a prompt on a reference (SKEIN_INFER_REFERENCE: "pjrt", XLA's Float32 products at precision 'highest', the default; "reference", the reference backend,

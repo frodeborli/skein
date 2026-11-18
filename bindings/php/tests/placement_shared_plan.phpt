@@ -5,7 +5,7 @@ placement: graphs of the same structure over the same captured tensors share one
 --ENV--
 SKEIN_PROFILE=none
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
 use Skein\{MatMul, Softmax};

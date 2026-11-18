@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Contexts and the operation registry (the schema of every operation). */
 #include "graph.h"
 #include <cstdlib>

@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /* round 58: a chain with a Callback between fixed stages (and a data source), computed on one backend: the values the reference backend gives */
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Input, Parameter, Mul, Clamp, Graph};

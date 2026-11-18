@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Projects (docs/design/project.md): the memory each graph holds per device, by kind (weights, state, working memory), budgets per device, a
  * lease around each run (its turn on each device, by rank; its memory), eviction at safe points (idle models' weights, then lower-ranked
  * models' idle state, to host memory, a file or the spill directory), waiting leases, and the arrangement of placed graphs by how often

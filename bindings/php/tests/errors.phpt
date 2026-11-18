@@ -3,7 +3,7 @@ Errors on the line that builds the expression; closed classes and read-only prop
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip buffers_graph extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/helpers.inc';
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Input, Graph, Op, Add, BitwiseAnd, BitwiseLeftShift, BroadcastTo, Cast, Exp, Flip, FloorDivide, Less, Log, Maximum, Neg, Pad, Permute, Reshape, Slice, Sqrt, UpdateSlice, Where};

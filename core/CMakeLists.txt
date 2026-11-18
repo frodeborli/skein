@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 add_library(skein SHARED
   src/backend.cpp src/batch.cpp src/common.cpp src/context.cpp src/dtype.cpp src/expr.cpp src/graph.cpp src/infer.cpp
   src/onnx.cpp src/ops.cpp src/grad.cpp src/onnxw/node.c src/onnxw/write.c src/place/place.c src/place/profile.c src/placement.cpp src/project.cpp src/specialize.cpp src/reference.cpp src/run.cpp src/scan.cpp src/control.cpp src/eager.cpp src/tensorfile.cpp src/serial.cpp src/zip.cpp)

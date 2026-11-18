@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Tensor files: NumPy .npy and .npz (stored or deflated members), safetensors (one file, a directory, or shards named by
  * model.safetensors.index.json), read and written; and the quantised layouts of safetensors checkpoints on load (AWQ, GPTQ, compressed-tensors,
  * FP8 with block scales, MXFP4, NVFP4, MLX).

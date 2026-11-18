@@ -3,7 +3,7 @@ Round 58: the chain (Expression::__construct / Expression::of): the start (an Ex
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Input, Parameter, Callback, MatMul, Add, Mul, Sigmoid, Clamp, Permute, Graph};
 use Skein\Sum;

@@ -3,7 +3,7 @@ Skein\onnx\save() with no plugin loaded: libskein's own writer; the model loads 
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 $g = Skein\onnx\load(__DIR__ . '/onnx/models/A.onnx');
 $x = Buffers\Buffer::fromString(pack('f*', 1, 2, 3, 4, -1, -2, -3, -4))->view(Buffers\DType::Float32, [2, 4]);
 $path = sys_get_temp_dir() . '/skein-save-' . getmypid() . '.onnx';

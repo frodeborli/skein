@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* The translation of a libskein program to StableHLO (MLIR text), which the pjrt backend (plugins/pjrt) compiles with XLA.
  *
  * The program has static shapes (pjrt declares SK_BACKEND_STATIC_SHAPES: libskein specialises the program to the input shapes of each run), so

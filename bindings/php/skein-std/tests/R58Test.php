@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Input, Parameter, Callback, Clamp, Mul, Graph};
 use Skein\nn\{Linear, Conv2d, BatchNorm2d};

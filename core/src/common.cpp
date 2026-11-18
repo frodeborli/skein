@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Errors, attribute lists, versions. */
 #include "core.h"
 #include <cstdio>

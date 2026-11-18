@@ -3,7 +3,7 @@ operators on Expressions promote dtypes exactly as ext-buffers does: every row o
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\DType;
 use Skein\Input;
 

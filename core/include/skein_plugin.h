@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /*
  * skein_plugin.h — the backend plugin ABI of libskein (version 0.1, 2026-11-04).
  *

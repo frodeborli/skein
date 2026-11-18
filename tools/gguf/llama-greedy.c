@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* llama-greedy <model.gguf> <n> <prompt | ids:1,2,..>: llama.cpp's greedy decoding on the CPU, for comparisons (skein-std tests/GgufTest.php): {"prompt": [ids], "ids": [[best, second, top logit, gap] per step]}.
  * cc -O2 -I $LLAMA/include -I $LLAMA/ggml/include llama-greedy.c $LLAMA_BUILD/bin/libllama.so (.dylib on macOS) -Wl,-rpath,$LLAMA_BUILD/bin -o llama-greedy */
 #include "llama.h"

@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Train a tiny Llama (tests/data/llama-tiny: 2 layers, 64 wide) to repeat a short sequence of tokens.
  *

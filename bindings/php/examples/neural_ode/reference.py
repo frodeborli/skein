@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # The torchdiffeq side of compare.php: the spiral of torchdiffeq's examples/ode_demo.py (dy/dt = y^3 A), an MLP f(y) = tanh(y^3 W1 + b1) W2 + b2
 # trained on it with dopri5 (backpropagation through the solver, odeint; and the adjoint, odeint_adjoint, for comparison), AdamW without weight
 # decay. Writes the data, the initial weights, the batches and torch's results to an .npz that compare.php reads.

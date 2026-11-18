@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /* tools/diffops/run.php <out dir> <target>... : every case of cases.php, forward and gradient, on each target ('reference', 'ggml-cuda:0',
  * 'pjrt' ...), the values written for oracle.py to check (torch, Float64). Per case: case.json (the operation, its attributes, the inputs and
  * cotangents as files of Float64 values, per target its status, the backend each plan ran on, the results' dtypes and shapes) and the values.

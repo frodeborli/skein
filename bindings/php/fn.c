@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* The functions of the Skein namespace: PHP argument parsing (with PHP's argument errors) and sk_apply(). */
 #include "php_skein.h"
 #include "zend_exceptions.h"

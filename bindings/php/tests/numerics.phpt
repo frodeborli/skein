@@ -3,7 +3,7 @@ The setting 'numerics' (activation quantisations: a cast to Q8_1 read back): uns
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
 use Skein\{Cast, MatMul, Mul};

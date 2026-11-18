@@ -3,7 +3,7 @@ Device profile: the fingerprint names the devices and the drivers (the kernel re
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
 

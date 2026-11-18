@@ -3,7 +3,7 @@ pjrt: a CUDA device's physical id is the card's UUID (32 hex digits, through the
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['pjrt']) || !array_filter(Skein\backends()['pjrt'], fn($d) => str_contains($d, 'cuda'))) die('skip no pjrt CUDA device'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 $ids = [];
 foreach (Skein\devices() as $d) $ids[$d['backend']][$d['name']] = $d;
 foreach ($ids['pjrt'] as $name => $d) {

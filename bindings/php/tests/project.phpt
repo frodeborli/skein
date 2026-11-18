@@ -3,7 +3,7 @@ Skein\Project: graphs added, memory by kind, a budget that refuses a run with th
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{DType, Tensor};
 use Skein\{Graph, Input, Project};
 use Skein\Mul;

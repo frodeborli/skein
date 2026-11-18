@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Running: jobs, their completion channel (an eventfd on Linux, a pipe elsewhere), synchronous and asynchronous runs, results.
  *
  * A job's channel and atomic done flag are the only things a backend thread touches (through sk_host_api.complete); results,

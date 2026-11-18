@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Compares two GGUF files with llama.cpp's gguf-py: every metadata key (type and value; keys of only one file are listed, general.* cosmetics
 ignored) and every tensor (type, shape, bytes). Run: PYTHONPATH=<llama.cpp>/gguf-py python gguf_compare.py <a.gguf> <b.gguf> [--tensors-only]"""
 import sys

@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * A first training: a small neural network that tells two interleaving half circles apart (scikit-learn's two moons). The network is layers
  * built on each other: an Expression of the hole 'points' and the layers' Parameters (docs/glossary.md). The Trainer finds the Parameters,

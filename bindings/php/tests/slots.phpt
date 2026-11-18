@@ -3,7 +3,7 @@ slot pools: set_rows(pool, slots, rows) replaces the rows of the slots; attentio
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/slots.inc';
 use Buffers\DType;
 use Skein\{Graph, Input};

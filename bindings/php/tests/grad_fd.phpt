@@ -3,7 +3,7 @@ grad(): every primitive's and named operation's gradient against central finite 
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/grad.inc';
 use Buffers\DType;
 use Skein\{Adamw, Add, Arange, Attention, AttentionKv, BroadcastTo, Cast, CausalConv1d, Concat, Contiguous, Cos, CrossEntropy, Div, Erf, Exp, Flip, GatedDeltaRule, Gelu, LayerNorm, Less, Log, MatMul, MatMulNbits, Max, Maximum, Mul, Neg, Pad, Permute, Pow, Prod, Reciprocal, Remainder, Reshape, RmsNorm, Rope, RopeTables, ScatterAdd, Sigmoid, Silu, Sin, Slice, Softmax, Softplus, Sqrt, Sub, Sum, Take, Tanh, UpdateSlice, Where, Reduction};

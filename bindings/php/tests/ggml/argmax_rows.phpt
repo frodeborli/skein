@@ -3,7 +3,7 @@ ggml: argmax as skein-std writes it over several long rows at once (a batched de
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
 use Skein\{Arange, Cast, Equal, Max, Neg, Reshape, Where};

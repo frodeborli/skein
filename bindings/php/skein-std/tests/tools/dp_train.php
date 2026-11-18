@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Data-parallel training on a mesh of devices (SPMD): the tiny Llama of tests/data (or <model dir>), Parameters + AdamW, a batch of B sequences split over the
  * devices by rows (shard() of the tokens and targets), the parameters whole on every device (XLA's partitioner all-reduces their gradients). Runs the same steps

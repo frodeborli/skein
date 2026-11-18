@@ -3,7 +3,7 @@ Scan: a loop over stacked rows means its unrolling (the reference backend runs t
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/scan.inc';
 use Buffers\DType;
 use Skein\Input;

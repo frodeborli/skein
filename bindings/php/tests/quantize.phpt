@@ -3,7 +3,7 @@ new Cast($x, 'q8_1') is llama.cpp's quantize_row_q8_1_ref bit for bit (the expec
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
 use Skein\Cast;

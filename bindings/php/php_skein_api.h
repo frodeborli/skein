@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* php-skein C API for other PHP extensions (include <ext/skein/php_skein_api.h>): the libskein context of the request's thread and the
  * mapping between PHP values and libskein expressions. Check PHP_SKEIN_API_VERSION against php_skein_api_version() at MINIT. */
 #ifndef PHP_SKEIN_API_H

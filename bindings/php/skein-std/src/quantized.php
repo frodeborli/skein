@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Block-quantised weights: the loaders that bring the layouts of real checkpoints into the operands of the named operation MatMulNbits ("x @ W^T with W stored as
  * 4-bit integers and a scale (and zero point) per block of 32 or more input features"):

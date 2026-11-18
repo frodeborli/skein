@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Load test of an OpenAI-style completion server: <users> concurrent users, each sending <requests> requests one after another (a prompt of about 128
  * tokens, max_tokens 128, temperature 0, ignore_eos). Prints the aggregate completion tokens/s, the mean latency of a request and the tokens per user.

@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * The functions of Skein that are not recipes: the library's random seed, the rotary frequencies as numbers, and the counter blocks random numbers
  * take. Everything that builds a recipe is a class (Skein\Mean, Skein\Relu, Skein\LogSoftmax, ...: one per file, PSR-4).

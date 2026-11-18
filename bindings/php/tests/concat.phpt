@@ -3,7 +3,7 @@ concat: promotion, axes, shapes, symbolic dimensions, errors; cos, tanh, erf and
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip buffers_graph extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/helpers.inc';
 use Buffers\DType;
 use Skein\{Input, Graph};

@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace Skein\models;
 
 /** The shared settings of a model (CausalLM::config()): one object, shared by the model's copies (withNumerics()) and read by its Generators. */

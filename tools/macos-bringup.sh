@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # macOS (Apple Silicon) bring-up of libskein + the ggml plugin on Metal + php-skein, then a token check and a speed comparison against llama.cpp's Metal build.
 #
 # usage: tools/macos-bringup.sh [stage ...]      stages, in order: check brew llama greedy patch core php tests tokens bench   (default: all of them)

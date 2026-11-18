@@ -3,7 +3,7 @@ pjrt: the arithmetic and input rules (docs/design/semantics.md, ../backend_rules
 --SKIPIF--
 <?php if (!extension_loaded('skein') || empty(Skein\backends()['pjrt'])) die('skip no PJRT plugin (SKEIN_PJRT_PLUGIN)'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../backend_rules.inc';
 run_rules(new Skein\Project(backend: 'pjrt'));
 ?>

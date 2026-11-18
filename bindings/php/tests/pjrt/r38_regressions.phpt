@@ -3,7 +3,7 @@ pjrt: tensors with a zero-length dimension and slices with a negative step other
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['pjrt'])) die('skip the pjrt plugin is not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
 use Skein\{Concat, Mul, Neg, Slice, Sum};

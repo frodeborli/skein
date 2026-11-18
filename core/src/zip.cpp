@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* ZIP archives and DEFLATE without zlib (see zip.h). Inflate follows the structure of Mark Adler's puff.c (canonical Huffman codes decoded
  * by counts); the encoder finds matches with hash chains and writes each block as dynamic Huffman codes or stored, whichever is smaller. */
 #include "zip.h"

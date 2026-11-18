@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // ggml_mm: ggml's own product of a block-quantised weight by B activation columns on one device, timed per call.
 //   ggml_mm <device: CUDA0|Vulkan0|...> <type: q4_K|q8_0|...> <K> <N> <B list, e.g. 1,2,4,8,16,32> [iterations 200]
 // Prints one JSON line per B: microseconds per product (the median of the batches of iterations) and the weight bandwidth that is. The kernel

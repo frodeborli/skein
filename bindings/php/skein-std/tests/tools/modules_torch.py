@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """PyTorch models whose state_dicts skein-std's layer objects load (ModulesTest.php): an nn.Sequential CNN (its batch norm trained a few steps,
 so its running statistics and step count are its own) and a sequence model (Embedding, LSTM, GRU, LayerNorm, MultiheadAttention, GroupNorm,
 Linear; its attention also with PyTorch's boolean attn_mask and key_padding_mask). Writes the two state_dicts as safetensors (by hand: no safetensors package needed) and, in a JSON file, the inputs and the outputs of

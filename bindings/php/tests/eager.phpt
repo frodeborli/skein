@@ -3,7 +3,7 @@ Debugging: Skein\eager() (expressions computed as they are made, Graph::compute 
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
 use Skein\{Exp, Log, Sqrt};

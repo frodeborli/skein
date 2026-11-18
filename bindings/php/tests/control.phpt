@@ -3,7 +3,7 @@ WhileLoop, Cond, CustomVjp: values and gradients (grad() against central finite 
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/grad.inc';
 require __DIR__ . '/control.inc';
 use Buffers\{Buffer, DType};

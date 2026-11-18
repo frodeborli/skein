@@ -3,7 +3,7 @@ A tensor viewed at a misaligned byte offset is refused with a clear error; its a
 --EXTENSIONS--
 skein
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType, Tensor};
 $buf = new Buffer(4 * 4 + 1);
 $t = $buf->view(DType::Float32, [4], offset: 1);

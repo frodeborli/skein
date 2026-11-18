@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Tensors at the boundary: ext-buffers Tensors as DLPack (captured, or borrowed for a call), DLPack results as Tensors, operands. */
 #include "php_skein.h"
 #include "zend_exceptions.h"

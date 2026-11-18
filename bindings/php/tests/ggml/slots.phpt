@@ -3,7 +3,7 @@ slot pools on ggml: set_rows and attention_kv with slots equal the reference bac
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip backend not available'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../slots.inc';
 $t = [];
 foreach (Skein\backends()['ggml'] as $dv) $t[$dv] = ['ggml', ['device' => $dv]];

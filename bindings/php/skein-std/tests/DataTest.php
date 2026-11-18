@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\DType;
 use Skein\{Graph, Input};
 use Skein\data\{Loader, Tokens, Prefetch};

@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /* Every named operation on random inputs: a backend's result (its kernel where it claims the operation, else the decomposition it compiles)
  * against the reference backend (the decomposition, the definition), within the operation's numerical contract. Used by ggml/named_ops.phpt.
  * named_ops_check($targets) prints one line per case that is out of tolerance, then a summary. */

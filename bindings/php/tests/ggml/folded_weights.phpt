@@ -3,7 +3,7 @@ ggml: a product's weight made of captured tensors only (an FP8 weight times its 
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
 use Skein\{Cast, MatMul, Permute, Quantized, Take};

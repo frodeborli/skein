@@ -1,7 +1,7 @@
 --TEST--
 Graph::withDimensions(): bounds on named symbolic dimensions (immutable, validated, checked when computing, handed to backends as the option "dimensions")
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/helpers.inc';
 use Buffers\DType;
 use Skein\{Graph, Input};

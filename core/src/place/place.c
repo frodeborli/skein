@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Placement: which device runs which part of a program. A program that does not fit one device is cut along the program order into stages, each on a device, activations move between
  * devices through host memory. The plan is a pure function of the program, the candidate devices with their memory (or the caps the caller gave), their profile (measured, or the defaults by
  * kind), the bounds of the symbolic dimensions (or the shapes of the first inputs) and the pins: the same arguments give the same plan.

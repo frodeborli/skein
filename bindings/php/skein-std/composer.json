@@ -2,7 +2,7 @@
     "name": "frodeborli/skein-std",
     "description": "Building blocks for designing neural networks by hand in PHP on top of ext-buffers and libskein (php-skein): composites (norms, activations, rotary embeddings, attention), safetensors, tokenizers, quantised weights, model builders (Llama, Qwen3.5) and a generation loop.",
     "type": "library",
-    "license": "MIT",
+    "license": "MIT OR Apache-2.0",
     "keywords": [
         "tensor",
         "llm",

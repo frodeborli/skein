@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * A neural ODE trained through an adaptive solver (dopri5.php: Dormand-Prince as one while_loop) against torchdiffeq (reference.py writes the
  * data, the initial weights, the batches and its results):

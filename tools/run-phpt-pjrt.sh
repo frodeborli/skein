@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # usage: tools/run-phpt-pjrt.sh <php binary> <build dir> [run-tests.php flags]
 # The phpt tests of php-skein's pjrt part (bindings/php/tests/pjrt) with the pjrt plugin loaded; SKEIN_PJRT_PLUGIN names the PJRT plugin's file
 # (XLA's CUDA plugin: jax_plugins/xla_cuda12/xla_cuda_plugin.so of the jax-cuda12-pjrt wheel). Without it the tests skip.

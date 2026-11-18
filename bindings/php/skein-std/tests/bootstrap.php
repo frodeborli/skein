@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /** A tiny test harness: t('name', fn() => ...) runs a case, check()/close() assert. Run: php -d extension=... tests/run.php [filter] */
 use Buffers\{Buffer, DType, Tensor};
 use Skein\Contiguous;

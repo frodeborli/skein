@@ -5,7 +5,7 @@ Skein\Project: graphs placed over several devices are arranged together (step 8)
 --ENV--
 SKEIN_PROFILE=none
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 ini_set('memory_limit', '512M');
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};

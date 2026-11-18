@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Greedy text generation with a Hugging Face ONNX export of a Llama-style model (SmolLM2-135M-Instruct, "with past" export), KV cache included.
  *

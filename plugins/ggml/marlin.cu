@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // The plugin's own CUDA kernels on ggml-cuda's stream: the Q4_K product of marlin_q4k.cuh (what backend.cpp calls, extern "C").
 // Built when GGML_LIB_DIR has ggml-cuda (plugins/ggml/CMakeLists.txt), against the same ggml sources: it reads ggml-cuda's backend context.
 #include "marlin_q4k.cuh"

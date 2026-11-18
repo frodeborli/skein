@@ -3,7 +3,7 @@ pjrt: the small ONNX op models (tests/onnx/models/ops) run on XLA and agree with
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['pjrt'])) die('skip the pjrt plugin is not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 $dir = __DIR__ . '/../onnx/models/ops';
 $names = json_decode(file_get_contents("$dir/index.json"), true);

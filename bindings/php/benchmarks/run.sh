@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # usage: benchmarks/run.sh [path/to/buffers.so path/to/buffers_graph.so [path/to/buffers_graph_test.so]] [section]
 # Runs bench.php twice - interpreter and tracing JIT - and prints both side by side.
 # The JIT run is only meaningful if opcache's jit buffer shows that code was compiled (reported at the end).

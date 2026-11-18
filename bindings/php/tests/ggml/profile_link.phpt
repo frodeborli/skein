@@ -8,7 +8,7 @@ if (!array_filter(Skein\devices(), fn($d) => $d['backend'] === 'ggml' && !$d['ho
 --INI--
 memory_limit=-1
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\DType;
 use Skein\{Graph, Input, Project};
 

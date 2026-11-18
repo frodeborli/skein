@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Type promotion and the inference of dtype and shape for every operation. Shared by the builders (build time, with unknowns)
  * and by backends that re-check at run time (exact types). Ported from ext-buffers-graph (infer.c). */
 #include "core.h"

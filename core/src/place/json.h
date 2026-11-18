@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* A small JSON reader for the "key=<json>" options of sk_backend_spec, shared by the plugins (header only, C). Values are a tree of
  * nodes; strings are unescaped (\uXXXX as UTF-8). A bare word that is not JSON is read as a string. */
 #ifndef SKJ_JSON_H

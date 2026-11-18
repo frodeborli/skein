@@ -4,7 +4,7 @@ pending MLP output): the gradients as unrolled. The body's gradient had the carr
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
 use function Skein\grad;

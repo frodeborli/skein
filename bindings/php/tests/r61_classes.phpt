@@ -3,7 +3,7 @@ Round 61: classes only (no operation functions in Skein\); a class for every ope
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Operation, Input, Op, MatMul, Add, Sum, Less, Tanh, Maximum, Scan, WhileLoop, Cond, CustomVjp, AttentionKv, Adamw, Quantized, Cast};
 use function Skein\grad;

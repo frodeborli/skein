@@ -3,7 +3,7 @@ Round 58: one class per operation (generated from the table), Operation sealed, 
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Expression, Operation, Input, Parameter, MatMul, Add, Sum, Clamp, Permute, CrossEntropy, Precision, Reduction, Op};
 function F(array $v, array $s) { return Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, $s); }

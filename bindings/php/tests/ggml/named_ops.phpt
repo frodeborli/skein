@@ -3,7 +3,7 @@ ggml: every named operation that a ggml device runs (its kernels where it claims
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../named_ops.inc';
 $targets = [];
 foreach (Skein\backends()['ggml'] as $d) $targets[$d] = ['ggml', ['device' => $d]];

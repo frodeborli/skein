@@ -6,7 +6,7 @@ ggml-vulkan: the plugin builds its nodes in the shapes and order ggml fuses: a p
 GGML_VK_PERF_LOGGER=1
 GGML_VK_PERF_LOGGER_FREQUENCY=1
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};

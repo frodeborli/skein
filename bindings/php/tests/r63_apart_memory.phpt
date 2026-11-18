@@ -7,7 +7,7 @@ SKEIN_PROFILE=none
 --INI--
 memory_limit=-1
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Adamw, Cast, MatMul, Sum};
 use function Skein\grad;

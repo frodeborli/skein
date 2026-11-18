@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\DType;
 use function Skein\safetensors\{open, load, save};
 use Skein\Sum;

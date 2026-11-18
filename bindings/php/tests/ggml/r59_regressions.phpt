@@ -3,7 +3,7 @@ ggml: round 59's defects on every ggml device: (1) a Float32 product of a convol
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Graph, Input, Project};
 use Skein\{Add, MatMul, Mul, Permute};

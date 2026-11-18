@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Reverse-mode automatic differentiation over expressions (sk_grad).
  *
  * One pass in reverse topological order: each node gives its operands their share of its gradient (the rules below), the shares of a value add up.

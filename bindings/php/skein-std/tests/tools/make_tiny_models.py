@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Writes tiny random models (Qwen3.5 text, Llama) with transformers and the logits transformers gives for a fixed token sequence: the regression data of the model tests.
 Run with a Python that has torch and transformers (>= 5): python make_tiny_models.py <output dir>"""
 import json, sys, os, torch

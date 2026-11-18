@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* The backend registry (the built-in reference backend and the plugins, process-wide), plugin loading, the host API, devices and
  * transfers. */
 #include "graph.h"

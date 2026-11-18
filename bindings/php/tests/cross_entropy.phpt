@@ -3,7 +3,7 @@ cross_entropy(): torch.nn.functional.cross_entropy's values: any leading shape, 
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{CrossEntropy, Reduction};
 $ints = fn(array $s, array $v) => Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, $s);

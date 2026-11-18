@@ -3,7 +3,7 @@ ggml: the defects the differential op tests (tools/diffops) found in round 38, o
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Graph, Input, Project};
 use Skein\{Add, Arange, Cast, Div, Equal, Flip, Less, MatMul, Mul, Neg, Pad, Permute, Reshape, ScatterAdd, Slice, Sum, Take};

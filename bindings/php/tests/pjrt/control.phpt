@@ -3,7 +3,7 @@ pjrt: WhileLoop as stablehlo.while, Cond as stablehlo.if (nested either way), Cu
 --SKIPIF--
 <?php if (!extension_loaded('skein') || empty(Skein\backends()['pjrt'])) die('skip no PJRT plugin (SKEIN_PJRT_PLUGIN)'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../grad.inc';
 require __DIR__ . '/../control.inc';
 ctl_check('pjrt', 1e-5, ['matmul_precision' => 'highest']);

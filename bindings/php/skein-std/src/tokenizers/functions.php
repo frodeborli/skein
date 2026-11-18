@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace Skein\tokenizers;
 
 /** the tokenizer of a tokenizer.json file, of a model directory that has one, or of a GGUF file's metadata */

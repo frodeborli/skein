@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* The ONNX importer: sk_onnx_load() reads a ModelProto (pbr.h: framing-checked, no libprotobuf) and turns its nodes into expressions:
  * one primitive per operator where the primitives can say it, an external node with a decomposition (the original node, which a backend may claim, plus a decomposition into primitives for every other backend) for
  * the operators that are better run whole (LayerNormalization, RotaryEmbedding, GroupQueryAttention ...), and an opaque external node

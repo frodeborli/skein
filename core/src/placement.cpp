@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Placement in libskein: a graph whose backend options list "devices" runs on several targets, (backend, device) pairs of any loaded
  * plugin. The planner (place/place.c) cuts the program into stages along its order; each stage is a program
  * of its own, compiled by its target's backend for its device (the compile option "device") and run with run(). Values that cross a

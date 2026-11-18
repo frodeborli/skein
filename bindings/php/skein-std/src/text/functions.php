@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Helpers for text and other sequences of token ids: the batches a language model trains on.
  */

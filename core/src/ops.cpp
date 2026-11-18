@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* The named operations: operations beyond the primitives that libskein knows by name (SKOP_FIRST_NAMED ..). Each one exists because a
  * compiler could not derive its fast kernel from the primitives (attention with an online softmax, the chunked gated delta rule) or
  * because it is a common named concept across model families (rms_norm, layer_norm, softmax, silu, gelu, softplus, rope). Each one is

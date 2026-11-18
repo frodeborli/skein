@@ -3,7 +3,7 @@ Backends with BUFFERS_GRAPH_BACKEND_CONST_PARAMS: plans are keyed by the capture
 --SKIPIF--
 <?php if (!extension_loaded('skein_test')) die('skip needs the skein_test extension'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../../helpers.inc';
 use Buffers\DType;
 use Skein\{Input, Graph};

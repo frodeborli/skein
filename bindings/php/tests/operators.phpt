@@ -3,7 +3,7 @@ Operators on Expressions: every operator in both positions and as compound assig
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/helpers.inc';
 error_reporting(E_ALL & ~E_DEPRECATED);   /* (PHP converts a float on the left of % to int first, with a deprecation, before an operand is asked) */
 use Buffers\{DType, Tensor, Shape, TensorAggregate};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Debugging: labels, eager execution (one operation at a time) and the NaN/Inf finder.
  *
  * Eager execution computes a graph's values in topological order, each operation as a graph of its own whose operands are Inputs bound to the

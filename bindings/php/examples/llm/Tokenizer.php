@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
  * A byte-level BPE tokenizer (GPT-2 family: SmolLM2, Llama 3, Qwen, ...) read from a Hugging Face tokenizer.json.

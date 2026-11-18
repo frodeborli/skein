@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Tensor files (tensorfile.cpp) and graph serialisation (serial.cpp): internal declarations. */
 #pragma once
 

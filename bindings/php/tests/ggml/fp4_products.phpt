@@ -3,7 +3,7 @@ ggml: MXFP4 and NVFP4 weights (quantized(), as load() converts gpt-oss / compres
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) die('skip needs the ggml plugin with its CPU device'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};

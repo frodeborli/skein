@@ -3,7 +3,7 @@ ggml: placement() of a graph whose argmax only the plugin's pattern runs (the st
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
 use Skein\{Arange, Cast, Equal, MatMul, Max, Neg, Reshape, Where};

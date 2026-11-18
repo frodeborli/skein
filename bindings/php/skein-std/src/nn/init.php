@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Parameter initialisation (torch.nn.init's formulas; the numbers from Philox, Skein\train\Rng: the same tensors on every machine for one seed and
  * offset, not PyTorch's own numbers). Each returns a host Tensor and moves $rng's offset past the numbers it took ($rng null: Rng::default(),

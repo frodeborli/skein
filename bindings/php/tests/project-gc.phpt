@@ -3,7 +3,7 @@ Skein\Project in a reference cycle: the cycle collector frees it without touchin
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Skein\Project;
 final class Holder { public $project; public $self; public $fn; }
 for ($i = 0; $i < 2000; $i++) {

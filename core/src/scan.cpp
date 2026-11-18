@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* scan: a loop over the leading axis of stacked tensors (sk_scan), its decomposition (the unrolled loop), its body as a program for a backend that
  * claims it, and its gradient (a reverse scan).
  *

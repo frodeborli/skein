@@ -1,3 +1,4 @@
+dnl SPDX-License-Identifier: MIT OR Apache-2.0
 PHP_ARG_WITH([skein],
   [for skein support (the PHP binding of libskein)],
   [AS_HELP_STRING([--with-skein=DIR],

@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # usage: tools/gen-arginfo.sh <php-src's build/gen_stub.php>   - writes the *_arginfo.h of every stub of bindings/php (the PHP 8.3 entries too)
 #
 # The stubs say @generate-legacy-arginfo 80300 (PHP 8.3 is supported). php-src's gen_stub.php (seen in 8.5's) writes an empty #else branch

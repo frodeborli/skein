@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Read-only tensors over mapped files or bytes of their own: the constants of the ONNX importer and of the tensor file readers (tensorfile.cpp). */
 #pragma once
 

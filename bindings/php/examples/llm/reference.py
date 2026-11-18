@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # The reference for generate.php: Hugging Face transformers' greedy decoding of the same model (float32), as lists of token ids.
 #   python3 reference.py /path/to/hf-model-dir 50 "prompt one" "prompt two" ...
 # The model directory is the original SmolLM2-135M-Instruct (config.json, model.safetensors, tokenizer.json), not the ONNX export.

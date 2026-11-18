@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """tools/diffops/oracle.py <run dir>[=<machine>]... --doc <coverage.md> [--json <results.json>]
 
 Checks what tools/diffops/run.php wrote (one directory per process: the same seeded cases, each run on some targets) against torch in Float64:

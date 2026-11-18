@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Skein on the 27B, batched decode through slot pools (the protocol of llama.cpp's batched-bench and vllm_bench.py: B sequences of a 128-token prompt,
  * 128 new tokens each): php skein_batch.php <file.gguf | model dir> <ggml device: ggml-cuda:0> <B list, e.g. 1,2,4,8> [new tokens, 128] [prompt tokens, 128]

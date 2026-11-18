@@ -4,7 +4,7 @@ ggml-cuda: under numerics 'mixed' a 4-bit AWQ product (matmul_nbits with zero po
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin');
 if (!in_array('ggml-cuda:0', Skein\backends()['ggml'], true)) die('skip needs ggml-cuda'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
 use Skein\{Cast, MatMul, MatMulNbits, Permute};

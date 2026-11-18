@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Floating point codecs following ml_dtypes 0.5.4 (the reference for every format). Copied from ext-buffers (codec.h).
  *
  * Encoders work on integer bit patterns only (no FP rounding modes involved), so

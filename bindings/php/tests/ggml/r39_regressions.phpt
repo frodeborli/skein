@@ -3,7 +3,7 @@ ggml: defects that round 39's cases (linear algebra in skein-std, ONNX MaxPool i
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Graph, Input, Project};
 use Skein\{Arange, Less, MatMul, Reshape, Sum, Where};

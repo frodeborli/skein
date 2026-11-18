@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * One measurement of the Qwen3.5-27B baseline (docs/baselines/qwen27b-3090.md), in its own process:
  *   php tools/bench-qwen27b.php <model dir> <k> [tokens=256] [maxlen=512] [options json]

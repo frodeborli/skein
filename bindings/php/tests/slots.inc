@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /* slot pools: set_rows and attention_kv with slots on a backend against the reference backend (and attention_kv with slots against the one-sequence
  * attention_kv of each row); slots_check() prints one line per case */
 use Buffers\{Buffer, DType};

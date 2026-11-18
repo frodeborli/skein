@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /* Scan: loops and the same loops unrolled by hand (shared by scan.phpt and pjrt/scan.phpt) */
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};

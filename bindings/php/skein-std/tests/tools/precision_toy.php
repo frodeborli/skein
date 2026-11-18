@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * The precision toys of precision_toy.py on Skein: the same data, init and Adam steps on XLA at matmul precision 'highest', 'high', 'medium' (and the
  * reference backend). Prints the final losses next to PyTorch's (Float32, TF32, bfloat16 autocast).

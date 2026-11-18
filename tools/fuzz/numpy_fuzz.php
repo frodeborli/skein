@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{DType, Buffer};
 use Skein\{Input, Graph};
 use Skein\{Arange, BroadcastTo, Cast, Concat, Contiguous, Flip, Full, Max, Pad, Permute, Prod, Reshape, ScatterAdd, Slice, Sum, Take, UpdateSlice, Where};

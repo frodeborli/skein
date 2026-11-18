@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /* tools/fuzz/misuse.php: the misuse fuzzer. Wrong calls of every operation of tools/diffops/cases.php (each of its cases mutated: wrong dtypes,
  * mismatched shapes, rank 0 and ranks 7 and 9, empty and huge dimensions, NaN and infinities, indices out of range given as inputs and computed in
  * the graph, non-contiguous, offset and misaligned views, inputs on another device), of the PHP entry points (Graph, compute(), computeInto(),

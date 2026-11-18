@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Element types: the table, the codecs of every format and element conversion between any two dtypes. */
 #pragma once
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Skein\Expression, Skein\Input and Skein\Op: PHP objects over libskein expressions. One PHP object per node while it lives (a map
  * from node to object), so identity (===) means the same node. */
 #include "php_skein.h"

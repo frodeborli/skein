@@ -3,7 +3,7 @@ dequantize_blocks(): blocks of every GGUF format back to Float32 on the host equ
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Cast, Quantized};
 mt_srand(7);

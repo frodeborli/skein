@@ -3,7 +3,7 @@ ggml: the shapes of a run that do not fit an operation are an exception, as on t
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
 use Skein\{Add, CrossEntropy};

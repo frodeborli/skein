@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /* One model split over several devices (ggml-cuda, ggml-vulkan and ggml-cpu in one placement): the results equal one device's within the
  * numerics of the devices (bit-identity is expected within one device only), for the forward pass, gradients, training steps, a decode with
  * its KV cache split over the devices, and slot pools batched across them. The splits are forced with pins (each kind of operation on its own

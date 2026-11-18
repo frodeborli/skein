@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 $tBuild = microtime(true);
 /**
  * Full fine-tuning with Skein in BF16 mixed precision: the run of full_torch.py (the same model, tokens and AdamW): Float32 master weights (Parameters),

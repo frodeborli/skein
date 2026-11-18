@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* The translation of a libskein program with static shapes to StableHLO (MLIR text), for the pjrt backend (XLA): hlo.c. What the backend
  * chooses (precision, excess precision, attention as cuDNN's fused kernels, donation, SPMD partitioning) is in hlo_opts. */
 #ifndef SKEIN_HLO_H

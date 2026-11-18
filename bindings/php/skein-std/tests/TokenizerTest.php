@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use function Skein\tokenizers\load;
 
 function tokenizer_corpus(string $dir, string $corpus): void

@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Generates text with a model directory (config.json + safetensors + tokenizer.json): Llama-family and Qwen3.5 models, dense or 4-bit quantised.
  *

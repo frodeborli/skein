@@ -3,7 +3,7 @@ grad(): the contract (keys, seeds, dtypes, what has no gradient, casts, quantise
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/helpers.inc';
 require __DIR__ . '/grad.inc';
 use Buffers\{Buffer, DType};

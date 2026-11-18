@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Differential fuzz of the reference backend against NumPy (+ ml_dtypes).
 
 Random expression trees (every primitive; shapes incl. 0-d, empty and broadcasting; strided and offset input tensors; every

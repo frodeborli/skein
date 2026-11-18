@@ -3,7 +3,7 @@ ggml-cuda and ggml-vulkan on one card: tensors move between the two devices, a p
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml']) || !in_array('ggml-cuda:0', Skein\backends()['ggml'], true) || !in_array('ggml-vulkan:0', Skein\backends()['ggml'], true)) die('skip needs the ggml plugin with ggml-cuda:0 and ggml-vulkan:0'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, CpuDevice, DType};
 use Skein\{Graph, Input, Project};
 use Skein\{Cast, MatMul, RmsNorm, Silu};

@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /* The hot loops of bench.php. They live in a required file because opcache (and so the JIT) never caches the script named on the command line. */
 use Buffers\{DType, Buffer};
 use Skein\{Input, Graph};

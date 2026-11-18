@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Skein\ggml\Device and Skein\pjrt\Device: Buffers\Devices for the memory of a GPU of a backend whose tensors are kDLExtDev (ggml: id 100 + its device
  * index; pjrt: 200 + its device index). One implementation, a class per backend. */
 #include "../php_skein.h"

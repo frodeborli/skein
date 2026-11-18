@@ -1,7 +1,7 @@
 --TEST--
 load() of quantised safetensors checkpoints (tools/formats/make_fixtures.py: made with vLLM's AWQ/GPTQ packers, compressed-tensors' compressors, transformers' gpt-oss MXFP4 conversion; FP8 block scales, ModelOpt NVFP4 and MLX by their formulas): one tensor under the dense name, converted to a block format where that holds the values (exact, or Q4_1 within the Float16 rounding of its minimum), else the dequantisation; 'convert' => false: the dequantisation, equal to the reference (NVFP4: within Float32 rounding of the global scale); FP8 blocks that do not divide the weight (regression: the block size was taken from the scale's shape)
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\DType;
 use Skein\Cast;
 

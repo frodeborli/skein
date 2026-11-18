@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # usage: tools/fuzz/misuse.sh <build dir> <out dir> [fast|full] [target...]
 # The misuse fuzzer (tools/fuzz/misuse.php): its cases on each target (default: the reference backend, each device of the ggml plugin, and pjrt when
 # SKEIN_PJRT_PLUGIN names XLA's plugin), each target in a child process under a memory cap (MEM, default 8G: systemd-run where there is systemd, else its resident size watched, macOS)

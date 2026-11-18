@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace Skein\train;
 
 use Buffers\{Buffer, CpuDevice, Tensor};

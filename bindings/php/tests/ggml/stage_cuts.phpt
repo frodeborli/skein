@@ -5,7 +5,7 @@ ggml: what a placement never hands over between stages, and where it puts a pool
 $d = Skein\backends()['ggml'] ?? [];
 if (count($d) < 2) die('skip needs the ggml plugin with two devices'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
 use Skein\{Add, Less, MatMul, Maximum, Mul, SetRows, Sigmoid, Take, Tanh, Where};

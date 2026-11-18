@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* ZIP archives and DEFLATE (RFC 1951) for .npz files, without zlib: inflate, a deflate encoder (LZ77 with dynamic Huffman blocks), CRC-32,
  * the central directory (ZIP64 included) and a writer. */
 #pragma once

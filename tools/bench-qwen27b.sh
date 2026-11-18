@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # tools/bench-qwen27b.sh <model dir> [build dir] [ks, default "0 1 2 3 4"]
 # Reproduces docs/baselines/qwen27b-3090.md: the first token cold (the model's files evicted from the page cache with posix_fadvise, no root needed)
 # and warm, plain greedy tok/s, MTP k = 1..4. One process per measurement. BUILD: a tools/build.sh build (ext-buffers, php-skein, the ggml plugin

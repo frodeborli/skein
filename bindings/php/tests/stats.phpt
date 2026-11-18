@@ -3,7 +3,7 @@ Project::stats(): the plans a graph compiled (one per set of outputs computed), 
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/helpers.inc';
 use Buffers\DType;
 use Skein\{Graph, Input};

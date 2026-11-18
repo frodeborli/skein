@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: c0ffca7eaef9b35a70d7779d2c752e3d75f7a10a */
+ * Stub hash: 8bc3a1114581761dd214739c13d51d5095b64aaa */
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Skein_onnx_load, 0, 1, Skein\\Graph, 0)
 	ZEND_ARG_TYPE_INFO(0, path, IS_STRING, 0)

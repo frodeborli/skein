@@ -3,7 +3,7 @@ Arithmetic on the reference backend: results are exact, bit for bit, against an 
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); if (PHP_INT_SIZE < 8) die('skip 64-bit only'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Graph, Input, Project};
 

@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Skein on the 27B, one measurement per process, on a ggml device (ggml-cuda:0): the GGUF, or the AWQ checkpoint (a model directory: Float16,
  * numerics 'auto', sampleK 8, as tools/bench-qwen27b.php; MTP=k in the environment: speculative decoding with k drafts, the AWQ checkpoint only):

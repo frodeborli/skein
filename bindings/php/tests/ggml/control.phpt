@@ -3,7 +3,7 @@ ggml: WhileLoop, Cond, CustomVjp and their gradients on every ggml device equal 
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../grad.inc';
 require __DIR__ . '/../control.inc';
 $off = '';

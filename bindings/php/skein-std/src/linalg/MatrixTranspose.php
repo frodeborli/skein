@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Linear algebra (numpy.linalg, torch.linalg, jax.numpy.linalg): compositions of libskein's primitives, so every backend runs them and grad()
  * differentiates them. No new primitive: each factorisation is the textbook algorithm written as a Scan over its columns (or Jacobi rounds),

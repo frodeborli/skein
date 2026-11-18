@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /* GGUF export (Skein\gguf\export(), save()): the tiny Llama written as GGUF and loaded back. The proof against llama.cpp (its converter's
  * metadata and bytes, llama-quantize's blocks, llama.cpp's greedy tokens) is tests/tools/gguf_roundtrip.php and gguf_compare.py: they need the real model. */
 

@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 $tBuild = microtime(true);
 /**
  * LoRA fine-tuning with Skein: the run of lora_torch.py (same model, tokens, initial adapter, AdamW) on a backend, one compiled training-step graph (loss,

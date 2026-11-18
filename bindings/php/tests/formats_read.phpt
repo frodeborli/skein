@@ -1,7 +1,7 @@
 --TEST--
 load() of tensor files written by NumPy and the safetensors library (tools/formats/make_tensor_fixtures.py): .npy (C and Fortran order, big-endian, 0-d, Bool, Complex64), .npz (stored and deflated), safetensors (BFloat16, Float8, Bool, metadata) and a sharded checkpoint by its directory and by its index: every dtype, shape and value as NumPy wrote it; tensors_info() without reading; errors
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/helpers.inc';
 use Buffers\DType;
 use Skein\Cast;

@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * The Parameters of a model by name (PyTorch's state_dict names) and loading their numbers. The layers are classes (Skein\nn\Linear, Conv2d,
  * ...); the layers as plain compositions over given weights are the classes of Skein\nn\functional (torch.nn.functional: functional\Conv2d,

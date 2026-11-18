@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Helpers of the classes of Skein\fft, not part of the API (they may change without notice): the mixed-radix Cooley-Tukey transform and the
  * moves of an axis to the end and back. See fft/Fft.php for what the transforms are.

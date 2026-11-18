@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Fine-tune Llama 3.2 1B with LoRA on databricks-dolly-15k (JSON Lines, CC BY-SA 3.0) on XLA, with a validation split, checkpoints and resume,
  * then export the merged model to GGUF for llama.cpp.

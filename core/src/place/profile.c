@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* The performance profile of the targets: what the placement uses to estimate time. A JSON document written by bin/skein-profile:
  * {"fingerprint": ..., "devices": {"<backend>:<device>": {"bw_gbps", "link_gbps", "op_latency_us", "run_overhead_us", "hop_latency_us",
  * "matmul_gflops": {"f32", "f16", "i8"}, "op_gbps": {...}, "workspace_mb"}}}. Profiles of earlier versions keyed devices by the device

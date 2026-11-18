@@ -3,7 +3,7 @@ Backend registry: selection by priority and a Project's backend
 --SKIPIF--
 <?php if (!extension_loaded('skein_test')) die('skip needs the skein_test extension'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../../helpers.inc';
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Input, Graph, Op};

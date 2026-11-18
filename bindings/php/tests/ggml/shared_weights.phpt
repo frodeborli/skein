@@ -5,7 +5,7 @@ ggml: two plans over the same captured weights use one copy of them on the devic
 --ENV--
 GGML_VK_FORCE_MAX_ALLOCATION_SIZE=262144
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../named_ops.inc';
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};

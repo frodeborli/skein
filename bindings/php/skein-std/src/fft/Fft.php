@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Discrete Fourier transforms (numpy.fft, torch.fft, jax.numpy.fft): compositions of matrix products, reshapes and transposes, so every backend
  * runs them and grad() differentiates them (they are linear).

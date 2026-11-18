@@ -5,7 +5,7 @@ placement: a Q8_1 quantisation and the cast that reads it stay in one stage (the
 --ENV--
 SKEIN_PROFILE=none
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
 use Skein\{Cast, MatMul};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Dynamic batching, part 1: the batch axis of a graph and whether its rows are independent.
  *
  * A graph declares a batch axis by naming a dimension of its inputs "batch" (Input('x', dtype, ['batch', 16])). The axis is then followed through

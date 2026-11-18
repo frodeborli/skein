@@ -3,7 +3,7 @@ Round 63: a user's class extending Expression with its own __get, __set, __isset
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\DType;
 use Skein\{Expression, Graph, Input, Tanh, Op};
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* libskein internals: expressions, inference, programs, plans, backends, jobs. */
 #pragma once
 

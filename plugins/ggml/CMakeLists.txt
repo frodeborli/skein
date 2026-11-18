@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # The ggml backend: links ggml (libggml, libggml-base; its CUDA, Vulkan and HIP backends are whatever that build of ggml has: the plugin enumerates
 # ggml's devices at run time). GGML_LIB_DIR: the directory of libggml (.so, .dylib on macOS) (llama.cpp's build/bin), GGML_INCLUDE_DIR: ggml/include of the same tree. Tested against llama.cpp 1269cb1ff (ggml 0.18.0): plugins/ggml/NOTES.md.
 # With ggml-cuda in GGML_LIB_DIR and a CUDA compiler, the plugin has kernels of its own on ggml-cuda's stream (marlin.cu: the Q4_K product), built

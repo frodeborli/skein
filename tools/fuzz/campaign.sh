@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # usage: tools/fuzz/campaign.sh <build dir> <first seed> <last seed> [cases per seed] - runs the NumPy fuzz for each seed (in parallel, nproc/2 at
 # a time), prints each seed's summary line and the total. Environment variables (FUZZ_INTO, FUZZ_ASYNC, BG_BACKEND, BG_OPTS, ...) pass through.
 b=$1 first=$2 last=$3 n=${4:-2000}

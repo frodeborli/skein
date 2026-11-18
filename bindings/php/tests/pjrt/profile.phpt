@@ -5,7 +5,7 @@ bin/skein-profile measures a pjrt GPU with its inputs in the device's memory (re
 --INI--
 memory_limit=-1
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 // the tool, in a PHP started as this one (its -n and -d extension=... options)
 $args = is_readable('/proc/self/cmdline') ? explode("\0", rtrim((string)file_get_contents('/proc/self/cmdline'), "\0"))
     : preg_split('/\s+/', trim((string)shell_exec('ps -o args= -p ' . getmypid())));   // (no /proc: macOS; paths without spaces)

@@ -3,7 +3,7 @@ Every PHP interaction with an Expression has one meaning (docs/design/semantics.
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/helpers.inc';
 use Buffers\{DType, Tensor, TensorAggregate};
 use Skein\{Expression, Input, Add, Op};

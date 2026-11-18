@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * GGUF export, the proof: a LoRA-trained Llama (lora_train.php's adapter) merged into the base weights and written as GGUF (Skein\gguf\export())
  * in BF16, Q8_0 and Q4_K; then

@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Does data loading stall the training step? Llama 3.2 1B LoRA (BFloat16 base, q_proj/v_proj rank 8, AdamW) on databricks-dolly-15k (JSONL,
  * tokenized, packed rows of 512) on XLA: $steps steps with the batches made between the steps (plain), then $steps with Prefetch (made in the

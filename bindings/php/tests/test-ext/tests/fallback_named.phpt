@@ -3,7 +3,7 @@ A run the backend hands back (SK_E_UNSUPPORTED) runs on the reference backend wi
 --SKIPIF--
 <?php if (!extension_loaded('skein_test')) die('skip needs the skein_test extension'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../../helpers.inc';
 use Buffers\DType;
 use Skein\{Input, Graph};

@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace Skein;
 
 /** torch.stack: the tensors (one shape) joined along a new axis $axis (-(ndim + 1) .. ndim) */

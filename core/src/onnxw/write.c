@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* The translation of a libskein program (or a part of it) to an ONNX model, written with the protobuf writer of pb.h.
  *
  * The semantics are those of the reference backend: where an ONNX operator differs (integer division by zero, floor_divide and remainder of

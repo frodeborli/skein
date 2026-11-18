@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Graphs: program construction from an expression DAG, plan caching, backend selection, substitution (with_inputs, decompositions),
  * synchronous runs and copies. Ported from ext-buffers-graph (graph.c, backend.c). */
 #include "graph.h"

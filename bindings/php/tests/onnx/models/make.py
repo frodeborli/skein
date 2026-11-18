@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Makes the small models of tests/models/ops/ and the results that Python ONNX Runtime computes for them (the oracle of tests/import_ops.phpt).
 #   python3 -m venv venv && venv/bin/pip install onnx onnxruntime numpy && (cd /some/clean/dir && /path/to/venv/bin/python /path/to/tests/models/make.py /path/to/tests/models/ops)
 # Each case is one model (usually one operator) with inputs from a fixed seed. Run it from a directory that holds no stray .py files.

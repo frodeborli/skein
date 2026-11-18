@@ -3,7 +3,7 @@ var_dump() and print_r() of an Expression show a summary, never the whole graph
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip buffers_graph extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\DType;
 use Skein\{Input, Graph};
 use Skein\{Add, Mul};

@@ -1,7 +1,7 @@
 --TEST--
 grad(): the gradient of prod() where the reduced slice has zeros is the product of the others (it was y / x: NaN at a zero, and 0 instead of the product of the others at a single zero)
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\Input;
 use Skein\{Prod, Sum};

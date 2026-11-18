@@ -6,7 +6,7 @@ Device profile: one location, the cache directory's profile.json ($SKEIN_PROFILE
 SKEIN_CACHE_DIR=/tmp/skein-profile-location-cache
 HOME=/tmp/skein-profile-location-home
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\DType;
 use Skein\{Graph, Input};
 

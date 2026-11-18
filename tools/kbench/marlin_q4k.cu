@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // marlin_q4k: a Marlin-style Q4_K product (docs/design/marlin-q4k.md), its reference check and its timing.
 //   marlin_q4k <K> <N> <B list, e.g. 1,2,4,8,16,32> [iterations 200] [config name or "all"] [row groups per block, list (2)]
 // The kernel and the repack are the plugin's (plugins/ggml/marlin_q4k.cuh); configs are its template instances (m tiles a warp, n tiles, warps,

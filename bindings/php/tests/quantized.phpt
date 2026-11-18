@@ -3,7 +3,7 @@ quantized(): GGUF's block formats as tensors of libskein over their bytes; cast(
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\Graph;
 use Skein\{Add, Cast, Contiguous, MatMul, Permute, Quantized};

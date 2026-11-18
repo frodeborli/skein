@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace Skein;
 
 /** an upper-left to lower-right triangle of trues: true where column <= row + $diagonal (a causal mask of $n by $m) */

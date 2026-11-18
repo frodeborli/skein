@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * The same training as examples/train_tiny.php, without the Trainer: every part it chooses for you, written out, with what each one is for.
  *

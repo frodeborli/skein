@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* The ggml backend of libskein: a program becomes one ggml graph per input shape signature (SK_BACKEND_STATIC_SHAPES), run on one ggml device
  * (ggml-vulkan, ggml-cuda, ggml-hip, ggml-metal, ggml-cpu: whatever the ggml build has).
  *

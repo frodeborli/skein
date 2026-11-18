@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # usage: tools/diffops/run.sh <build dir> <out dir> [doc]
 # The differential op tests: tools/diffops/run.php runs every case on the reference backend, each device of the ggml plugin and pjrt (when
 # SKEIN_PJRT_PLUGIN names XLA's plugin; with the CUDA libraries of its venv), tools/diffops/oracle.py checks them against torch (Float64) and

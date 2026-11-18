@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* The placement planner of libskein: which target runs which part of a program. A target is a (backend, device) pair of any loaded
  * plugin. Plain C. */
 #ifndef SK_PLC_H

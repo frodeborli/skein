@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """The reference values of skein-std's model families from PyTorch (FamiliesTest.php): for each family (an MLP, a CNN with batch norm, a small ViT,
 a BERT-style encoder with masked tokens, an LSTM and a GRU, a tiny UNet predicting a diffusion step's noise, a VAE) its initial values, a batch,
 the losses of three SGD steps, the outputs not training after them, and the buffers (batch norm's running statistics). Random numbers that torch

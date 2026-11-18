@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* php-skein: the PHP binding of libskein (namespace Skein). A thin layer over the C ABI of skein.h: PHP objects wrap expressions and
  * graphs, tensors cross as DLPack, errors become exceptions. */
 #ifndef PHP_SKEIN_H

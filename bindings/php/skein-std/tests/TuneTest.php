@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /* CausalLM::autoTune(): the tuning cache (Skein\models\Tune) on the reference backend with the tiny Llama as a Q8_0 GGUF */
 
 use Skein\models\Tune;

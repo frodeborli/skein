@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /* usage: php [-d extension=buffers.so -d extension=buffers_graph.so [-d extension=buffers_graph_test.so]] benchmarks/bench.php [section]
  * sections: build, graph, compute. Prints one TSV line per measurement: name <TAB> ns per operation. run.sh runs it with and without the JIT. */
 use Buffers\{DType, Buffer};

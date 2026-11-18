@@ -3,7 +3,7 @@ pjrt: the plain StableHLO lowerings that replaced the IREE-era workarounds and r
 --SKIPIF--
 <?php if (!extension_loaded('skein') || empty(Skein\backends()['pjrt'])) die('skip no PJRT plugin (SKEIN_PJRT_PLUGIN)'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Graph, Input};
 use Skein\{Arange, Cast, Flip, MatMul, Max, Permute, Pow, Prod, ScatterAdd, ShapeOf, Slice, Sum, Take};

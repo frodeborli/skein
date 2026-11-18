@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """LoRA fine-tuning with PyTorch + PEFT, the reference for lora_train.php (Skein on XLA): the same model, data, initialisation and optimizer.
 Writes into <out>: tokens.bin (the text tokenized, Int32), init/ (the adapter before training, PEFT's format: lora_train.php starts from it),
 torch.json (the loss of every step, tokens/s, peak memory), final/ (the trained adapter).

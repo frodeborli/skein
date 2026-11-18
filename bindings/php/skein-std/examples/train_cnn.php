@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * A small convolutional network that tells images of horizontal stripes from images of vertical stripes, built from layers: each layer is an
  * Expression built with its own Parameters, on the one before (docs/design/expressions.md). The network is itself an Expression, a class that

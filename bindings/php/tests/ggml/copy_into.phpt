@@ -3,7 +3,7 @@ Skein\copy_into(): host to device, device to device and device to host into tens
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType, CpuDevice};
 $dev = new Skein\ggml\Device(Skein\backends()['ggml'][0]);
 $a = Buffer::fromString(pack('q*', 1, 2, 3, 4))->view(DType::Int64, [4]);

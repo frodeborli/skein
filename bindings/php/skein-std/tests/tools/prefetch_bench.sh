@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # prefetch_bench.sh <build dir> <model dir> <dolly .jsonl> [steps]: prefetch_bench.php with nvidia-smi sampling the GPU's utilisation every 50 ms;
 # prints the mean busy fraction between the MARK lines of each mode
 B=$1; shift

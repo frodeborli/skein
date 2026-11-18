@@ -6,7 +6,7 @@ if (!extension_loaded('skein')) die('skip skein extension not loaded');
 if (getenv('USE_ZEND_ALLOC') === '0') die('skip a fatal error leaves memory behind: not a leak');
 ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 class Mine extends Skein\Expression {
     public function __construct() { parent::__construct(new Skein\Add(new Skein\Input('x'), 1)); }
     public function twice(): Skein\Expression { return $this * 2; }

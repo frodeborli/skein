@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Expressions: nodes, the builder (weak scalars, inference), sk_apply() with the attributes of every operation, introspection. */
 #include "core.h"
 #include "mapped.h"

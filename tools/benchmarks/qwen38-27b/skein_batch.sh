@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # skein_batch.sh <build> <out.peak> <args of skein_batch.php...>: as skein_gguf.sh
 B=$1; P=$2; shift 2
 here=$(cd "$(dirname "$0")" && pwd)

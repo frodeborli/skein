@@ -3,7 +3,7 @@ ggml: every device follows the arithmetic and input rules (docs/design/semantics
 --SKIPIF--
 <?php if (!extension_loaded('skein') || empty(Skein\backends()['ggml'])) die('skip no ggml plugin'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../backend_rules.inc';
 $out = [];
 foreach (Skein\backends()['ggml'] as $d) {

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Skein\Graph (a recipe: its outputs, inputs and dimensions; Skein\Project runs it), and running recipes for projects. */
 #include "php_skein.h"
 #include "zend_exceptions.h"

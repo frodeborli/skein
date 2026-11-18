@@ -3,7 +3,7 @@ ggml: a plan run with different cache tensors in turn writes each in place (the 
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, CpuDevice, DType};
 use Skein\{Graph, Input, Project};
 use Skein\{AttentionKv, Contiguous};

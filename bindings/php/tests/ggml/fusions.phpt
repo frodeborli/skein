@@ -3,7 +3,7 @@ ggml: silu(a) * b and gelu(a) * b (tanh and erf), which the plugin fuses into on
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../named_ops.inc';
 use Buffers\DType;
 use Skein\{Graph, Input, Project};

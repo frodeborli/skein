@@ -3,7 +3,7 @@ ggml: a table the graph only looks rows up in (also a block-quantised one read t
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../lookup_tables.inc';
 $ran = 0;
 $unified = [];   // (a device that is host memory, Apple's GPUs: nothing to keep out, as the CPU)

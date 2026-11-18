@@ -3,7 +3,7 @@ pjrt (XLA's CPU plugin, 4 host devices): shard() and the option mesh partition a
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !in_array('pjrt-cpu:3', Skein\backends()['pjrt'] ?? [])) die('skip no PJRT CPU plugin with 4 devices (SKEIN_PJRT_PLUGIN, SKEIN_PJRT_CPU_DEVICES=4)'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
 use function Skein\grad;

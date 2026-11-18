@@ -1,7 +1,7 @@
 --TEST--
 save() of tensors: .npy byte for byte as NumPy writes it (C order, a Fortran-order source written in C order); .npz stored and deflated; safetensors with metadata, the header in the order given and every tensor aligned to its element size; shards with an index; Expressions computed first; dtypes without a safetensors name (4-bit, block formats); 'format' for a path without the extension (regression: such a path was taken for a model directory); errors
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/helpers.inc';
 use Buffers\DType;
 use Skein\Input;

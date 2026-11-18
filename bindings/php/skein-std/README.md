@@ -97,3 +97,13 @@ graph one token at a time unless `prefillChunk` is set (chunked prefill is a sec
 
 `tests/run.sh` (`BUILD`: a build of the three extensions by tools/build.sh, default /tmp/skein-build), with `SMOL_DIR`, `QWEN35_DIR`, `SD_DIR` (bk-sdm-tiny) and `SKEIN_MODELS` (a folder of Hugging Face models, default ~/models) for the tests that use real models. `tests/tools/make_tiny_models.py` regenerates the
 transformers reference data.
+
+## Licence
+
+Dual-licensed under the [MIT licence](../../../LICENSE-MIT) or the [Apache License 2.0](../../../LICENSE-APACHE), at your option
+(`SPDX-License-Identifier: MIT OR Apache-2.0`). MIT so that code can move into projects such as llama.cpp and ggml; Apache-2.0 for its
+explicit patent grant (there are no patent plans). Vendored third-party files keep their own licences: `core/include/dlpack.h` and
+`plugins/pjrt/third_party/pjrt_c_api.h` are Apache-2.0.
+
+Unless you state otherwise, a contribution you submit for inclusion is dual-licensed in the same way, without further terms. Sign off
+each commit (`git commit -s`) to certify the [Developer Certificate of Origin](https://developercertificate.org/).

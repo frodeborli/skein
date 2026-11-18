@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Shared by the contenders' benchmark scripts: the prompts (the 27B gate's chat prompt; prompts of exactly 512 and 4,096 tokens cut from Tiny
 Shakespeare), page-cache eviction (a cold load), and the JSON result line."""
 import json, os, sys

@@ -3,7 +3,7 @@ pjrt: gradients (Skein\grad(): the backward graphs of the primitives and of the 
 --SKIPIF--
 <?php if (!extension_loaded('skein') || empty(Skein\backends()['pjrt'])) die('skip no PJRT plugin (SKEIN_PJRT_PLUGIN)'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../grad.inc';
 $targets = [];
 foreach (Skein\backends()['pjrt'] as $d) { $targets[$d] = ['pjrt', ['device' => $d, 'matmul_precision' => 'highest']]; $targets["$d@high"] = ['pjrt', ['device' => $d, 'matmul_precision' => 'high']]; }

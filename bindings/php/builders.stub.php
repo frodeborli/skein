@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /*
  * The builders of the operation classes (not part of the PHP API: nothing registers these functions). Each declaration is the signature of a

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Compares the gradients grad_dump.php wrote (Skein\\grad()) with PyTorch's autograd: every named operation (Float64: both exact up to rounding),
 the cross-entropy of the tiny Llama and Qwen3.5 for every parameter (against transformers in Float64; transformers in Float32 alongside, for the scale
 of Float32 rounding), and with --train the loss over 50 AdamW steps against torch.optim.AdamW from the same weights on the same data (Float32, CPU).

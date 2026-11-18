@@ -3,7 +3,7 @@ Round 59: a data source (a Closure without parameters starting a chain) is never
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Input, Callback, Operation, MatMul, Add, Mul, Graph};
 use Skein\Where;

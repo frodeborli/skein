@@ -3,7 +3,7 @@ ggml: Float32 products at matmul precision 'highest' on every ggml device (round
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Graph, Input, Project};
 use Skein\{MatMul, Slice};

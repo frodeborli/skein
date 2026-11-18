@@ -5,7 +5,7 @@ ggml: numerics per pipeline stage. A placement over a device with integer produc
 $d = Skein\backends()['ggml'] ?? [];
 if (!array_filter($d, fn($x) => str_contains($x, 'vulkan') || str_contains($x, 'metal')) || !array_filter($d, fn($x) => str_contains($x, 'cuda') || str_contains($x, 'cpu'))) die('skip needs a ggml device with integer products and one without'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
 use Skein\{Add, Cast, MatMul, Maximum, Mul, Sigmoid, Tanh};

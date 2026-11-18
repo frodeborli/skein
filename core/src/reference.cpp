@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* The "reference" backend: a naive interpreter on host memory, one primitive at a time, any strides, every dtype.
  *
  * Every value is held in a contiguous C-order "work" array of one of four classes: int64 (Bool and Int*), uint64 (UInt*),

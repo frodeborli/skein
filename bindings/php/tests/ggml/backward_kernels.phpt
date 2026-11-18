@@ -3,7 +3,7 @@ ggml: the backward and optimizer operations grad() and AdamW write (rms_norm_gra
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../grad.inc';
 use Buffers\DType;
 use Skein\{Graph, Input, Project};

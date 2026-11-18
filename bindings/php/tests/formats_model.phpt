@@ -1,7 +1,7 @@
 --TEST--
 save() of a graph as a model directory and load() of it: model.safetensors holds the weights under the names they had in the checkpoint they were loaded from (regression: views handed back by the binding lost their file, the names became skein.tensor.N), config.json the Hugging Face fields given and the "skein" section (inputs, outputs, nodes: named operations, topk, attention, a scan, a tap's label; settings; metadata); the loaded graph computes the same outputs bit for bit; graph => false gives the weights; errors
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/helpers.inc';
 use Buffers\DType;
 use Skein\{Input, Graph};

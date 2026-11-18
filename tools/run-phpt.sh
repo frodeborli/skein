@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # usage: tools/run-phpt.sh <php binary> <build dir> <test dir> [run-tests.php flags]   (the test dir's *.phpt, onnx/ (libskein's ONNX importer and writer) and test-ext/tests)
 # Runs a phpt directory twice: with ext-buffers and php-skein (tests that need the test extension skip), then with the test extension
 # loaded as well (it is also a libskein plugin: SKEIN_PLUGIN_PATH points at it). Exit status 1 if either run fails.

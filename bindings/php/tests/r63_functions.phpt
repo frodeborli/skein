@@ -3,7 +3,7 @@ Round 63: every function of the stubs exists, on every supported PHP (regression
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 $n = 0;
 foreach ([__DIR__ . '/../skein.stub.php', __DIR__ . '/../onnx/onnx.stub.php'] as $stub) {
     $src = file_get_contents($stub);

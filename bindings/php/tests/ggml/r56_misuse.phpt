@@ -3,7 +3,7 @@ ggml: round 56's misuse findings (tools/fuzz/misuse.php) on every ggml device ag
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType, CpuDevice};
 use Skein\{Graph, Input, Project};
 use Skein\{Add, Arange, BroadcastTo, Cast, Cos, CrossEntropy, Exp, FloorDivide, Full, Max, Maximum, Mul, Neg, Pow, Remainder, Reshape, Sin, Slice, Sqrt, Sub, Sum, Take, UpdateSlice};

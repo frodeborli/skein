@@ -1,5 +1,5 @@
 #!/usr/bin/env php
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * skein-profile: measures every device of every loaded libskein backend and writes the device profile that placement reads
  * (a Project's placement() of its devices).

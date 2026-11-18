@@ -3,7 +3,7 @@ philox(): Philox4x32-10 bits (Random123's known answer for counter 0 and key 0; 
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\Philox;
 $hex = fn($e) => implode(' ', array_map(fn($v) => sprintf('%08x', $v), $e->compute()->toArray()));

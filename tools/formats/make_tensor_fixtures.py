@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Small .npy, .npz and safetensors files written by NumPy and the safetensors library, and what they hold, for bindings/php/tests/formats_*.phpt.
 
 <out>/expected.json: per file, per tensor: dtype (NumPy's name), shape and the values as Float64 (complex: [re, im] pairs).

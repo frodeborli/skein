@@ -3,7 +3,7 @@ ggml: a pipeline of three stages on three devices with limits 16, 2, 32: the thi
 --SKIPIF--
 <?php if (!extension_loaded('skein') || count(array_unique(Skein\backends()['ggml'] ?? [])) < 3) die('skip needs the ggml plugin with three devices'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
 use function Skein\set_waiter;

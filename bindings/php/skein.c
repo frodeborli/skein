@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* The module: INI settings, the libskein context of the thread, errors, backends(). */
 #include "php_skein.h"
 #include "ext/standard/info.h"

@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /* WhileLoop, Cond, CustomVjp: cases shared by control.phpt (gradients against finite differences, Float64, the reference backend)
  * and the backends' tests (the same values and gradients as the reference backend). Each case: inputs, a function of them as Inputs returning a
  * list of results (as grad.inc's gfd_check() takes it). */

@@ -6,7 +6,7 @@ if (!extension_loaded('skein')) die('skip buffers_graph extension not loaded');
 if (getenv('USE_ZEND_ALLOC') === '0') die('skip a fatal error leaves memory behind: not a leak');
 ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 echo (new ReflectionClass('Skein\Input'))->isFinal() ? 'Input final' : 'Input open', ', ', (new ReflectionClass('Skein\Parameter'))->isFinal() ? 'Parameter final' : 'Parameter open', ', ', (new ReflectionClass('Skein\Graph'))->isFinal() ? 'Graph final' : 'Graph open', ', ', (new ReflectionClass('Skein\Expression'))->isFinal() ? 'Expression final' : 'Expression open', ', ', (new ReflectionClass('Skein\Expression'))->isAbstract() ? 'abstract' : 'concrete', ', ', (new ReflectionClass('Skein\Callback'))->isFinal() ? 'Callback final' : 'Callback open', "\n";
 var_dump(new Skein\Parameter(Buffers\Buffer::fromString(pack('g', 1))->view(Buffers\DType::Float32, [1])) instanceof Skein\Input);
 var_dump(new Skein\Input('x') instanceof Skein\Expression, new Skein\Input('x') instanceof Buffers\TensorAggregate, new Skein\Input('x') instanceof ArrayAccess);

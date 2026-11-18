@@ -3,7 +3,7 @@ A long chain of expressions: built, walked, computed and freed without recursion
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip buffers_graph extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{DType, Buffer};
 use Skein\{Input, Graph};
 use Skein\{Add, Mul};

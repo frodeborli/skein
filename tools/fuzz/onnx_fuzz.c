@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Robustness fuzz of libskein's ONNX importer: models are damaged (truncated, bytes flipped, varints and lengths overwritten, spans
  * duplicated or cut) and loaded with sk_onnx_load(); every outcome but a crash, a hang or a sanitizer report is fine (an error, or a graph).
  *

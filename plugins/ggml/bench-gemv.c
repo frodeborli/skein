@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* ggml_gemv <device substring> [runs]: ggml's matrix-vector product (one row of x, Float32) with Q4_1, Q4_K and F16 weights at the 27B's shapes:
  * GB/s of the weight tensor's bytes (blocks with their scales) per graph compute, and the time of a one-operation graph for the per-run cost */
 #include "ggml.h"

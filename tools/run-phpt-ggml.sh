@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # usage: tools/run-phpt-ggml.sh <php binary> <build dir> [run-tests.php flags]
 # The phpt tests of php-skein's ggml part (bindings/php/tests/ggml) with the ggml plugin loaded (a build with -DSKEIN_PLUGIN_GGML=ON); they skip without it.
 php=$1 b=$2; shift 2

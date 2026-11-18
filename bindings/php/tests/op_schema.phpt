@@ -3,7 +3,7 @@ op_schema(): an operation's operands, attributes, outputs and numerical contract
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 $s = Skein\op_schema('attention_kv');
 echo $s['name'], ' named=', var_export($s['named'], true), ' operands=', implode(',', array_column($s['operands'], 'name')), ' attributes=', implode(',', array_column($s['attributes'], 'name')), ' outputs=', implode(',', $s['outputs']), "\n";
 echo 'contract: ', $s['contract'], "\n";

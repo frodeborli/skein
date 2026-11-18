@@ -3,7 +3,7 @@ a graph run again with bindings like the last run's reuses its preparation (Boun
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
 $g = new Graph(['y' => new Input('a', DType::Float32, ['n']) * 2 + new Input('b', DType::Float32, ['n'])]);

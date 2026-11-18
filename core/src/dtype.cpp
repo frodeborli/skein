@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* The dtype table, element conversion and the DLPack mapping. Conversion is the one of ext-buffers (buffers_convert): every element
  * is decoded into a wide value (int64, uint64, double or a pair of doubles), converted to the class of the destination and encoded.
  * A loop with a switch per element: simple and exact, not fast. */

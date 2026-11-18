@@ -3,7 +3,7 @@ External nodes: opaque nodes with several outputs that compose with primitives, 
 --SKIPIF--
 <?php if (!extension_loaded('skein_test')) die('skip needs the skein_test extension'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../../helpers.inc';
 use Buffers\DType;
 use Skein\{Input, Graph, Op};

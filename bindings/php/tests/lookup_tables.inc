@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /* round 67 (Frode's rule): a captured tensor the graph only looks rows up in (every use a take along axis 0 with indices from the inputs)
  * stays in host memory on every backend whose device is not host memory; each run sends only the rows it reads. A hand-built graph, not a
  * language model: E1 is only looked up in (it moves), E2 is looked up in and read by a product (tied input and output embeddings: it stays),

@@ -3,7 +3,7 @@ ggml: a Callback between compiled parts (round 58) on every ggml device: a fixed
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../callback.inc';
 $off = '';
 foreach (Skein\backends()['ggml'] as $d) {

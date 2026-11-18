@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* A minimal protobuf writer: enough for the ONNX ModelProto. */
 #ifndef OW_PB_H
 #define OW_PB_H

@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /*
  * The listing of docs/design/api-inventory.md: every public class, interface, enum, function, method, constant and property of the skein
  * extension and skein-std, by namespace, with its signature (reflection), the first sentence of its docblock (skein-std's sources; the

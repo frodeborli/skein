@@ -5,7 +5,7 @@ placement on a simulated mixed rig (a 24G CUDA card, an 8G Vulkan card, the CPU)
 --ENV--
 SKEIN_PROFILE=none
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
 use Skein\{Cast, MatMul, Take};

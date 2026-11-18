@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /*
  * The documentation runs: every ```php block of README-PHP.md and skein-std's README.md, and every program in skein-std/examples, each in a
  * process of its own in a scratch directory. A README block is a fragment: docs_fixtures() gives each its variables (a small model of

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """vLLM on the 27B AWQ (compressed-tensors int4, group 32): load (cold/warm), TTFT, prefill tok/s at 512 and 4,096 tokens, single-stream greedy decode
 at 128 and 1,024 tokens, batched decode at 4 and 8, the 64 greedy tokens of the gate prompt with the gap of the two best logprobs; optionally MTP.
 Run in ~/vllm-bench/.venv: VLLM_USE_FLASHINFER_SAMPLER=0 python vllm_bench.py <model dir> [--mtp K] [--cold]"""

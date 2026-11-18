@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /* The flags of docs/design/api-inventory.md's listing (tools/api-inventory.php): symbol => what looks inconsistent. Frode decides the API's
  * shape; a flag is a question, not a change. */
 $grad = 'a gradient building block (what grad() makes), public as every operation is; nothing outside a gradient needs it';

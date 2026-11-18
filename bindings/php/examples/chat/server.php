@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * A small completion server on fibers: one Generator with slot pools serves every connection; concurrent requests coalesce into batches.
  *

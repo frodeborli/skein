@@ -3,7 +3,7 @@ pjrt: Scan as one stablehlo.while (forward, and grad()'s reverse scan): the same
 --SKIPIF--
 <?php if (!extension_loaded('skein') || empty(Skein\backends()['pjrt'])) die('skip no PJRT plugin (SKEIN_PJRT_PLUGIN)'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../scan.inc';
 scan_check('pjrt', 1e-12);
 ?>

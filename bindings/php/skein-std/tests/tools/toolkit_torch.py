@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """The reference values of skein-std's training toolkit from PyTorch: optimizer and schedule trajectories on a toy problem (the same initial values and
 data), clipping, and conv1d/conv2d values and gradients. Writes tests/data/toolkit-torch.json, which ToolkitTest.php compares Skein against.
 Run with a Python that has torch: python -I toolkit_torch.py <out.json>"""

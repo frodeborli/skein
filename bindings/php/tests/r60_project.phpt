@@ -3,7 +3,7 @@ Round 60: the Project is the runtime. Expressions and Graphs are recipes; a proj
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
 use Skein\{Exp, MatMul, Permute};

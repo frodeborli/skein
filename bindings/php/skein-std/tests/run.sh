@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # usage: tests/run.sh [filter]    BUILD: a build of ext-buffers, php-skein and the plugins (tools/build.sh, default /tmp/skein-build): the
 # ggml tests skip without its ggml plugin.
 B=${BUILD:-/tmp/skein-build}

@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # skein_gguf.sh <build> <out.peak> <args of skein_gguf.php...>: with the ggml plugin of the build; prints the JSON line and the peak GPU memory (vram.sh)
 B=$1; P=$2; shift 2
 here=$(cd "$(dirname "$0")" && pwd)

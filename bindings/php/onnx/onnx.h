@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* php-skein's ONNX part: Skein\onnx\ (libskein's importer and writer). */
 #ifndef PS_ONNX_H
 #define PS_ONNX_H

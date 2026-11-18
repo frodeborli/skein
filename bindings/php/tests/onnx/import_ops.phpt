@@ -3,7 +3,7 @@ import: small models (one operator each, composites, opaque nodes, every way to 
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/helpers.inc';
 use Buffers\{Buffer, DType};
 use Skein\Graph;

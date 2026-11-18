@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Skein's decoder graph of the AWQ 27B on pjrt (XLA, CUDA): php skein_pjrt_prefill.php <model dir> <length> — one chunk of <length> tokens through
  * Qwen3_5::decoder(), twice; prints the compile-and-run time and the second run's tok/s, or the error (does it fit in 24 GB).

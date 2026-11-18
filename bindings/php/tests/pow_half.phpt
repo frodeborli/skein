@@ -3,7 +3,7 @@ pow(x, 0.5) is pow, not sqrt: pow(-inf, 0.5) = +inf and pow(-0, 0.5) = +0 (NumPy
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip buffers_graph extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/helpers.inc';
 use Buffers\DType;
 use Skein\{Pow, Reciprocal, Sqrt};

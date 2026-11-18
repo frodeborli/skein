@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* The ONNX writer of libskein (sk_onnx_save()): internal declarations. Written in C; its types are sk_onnx_* (below). */
 #ifndef SK_ONNXW_H
 #define SK_ONNXW_H

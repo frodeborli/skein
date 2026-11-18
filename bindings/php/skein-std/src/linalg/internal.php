@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Helpers of the classes of Skein\linalg, not part of the API (they may change without notice): full-precision products, unit vectors, the
  * Jacobi rounds of Eigh and Svd, and the other pieces several of the factorisations share.

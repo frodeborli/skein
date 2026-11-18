@@ -3,7 +3,7 @@ pjrt: a table the graph only looks rows up in stays in host memory, a table also
 --SKIPIF--
 <?php if (!extension_loaded('skein') || empty(Skein\backends()['pjrt'])) die('skip no PJRT plugin (SKEIN_PJRT_PLUGIN)'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../lookup_tables.inc';
 $d = Skein\backends()['pjrt'][0];
 lt_run('pjrt', [], $d);

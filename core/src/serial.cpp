@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* A model directory: the weights as safetensors and config.json, whose "skein" section is the graph (sk_save to a directory, sk_load of one).
  *
  * The graph is written as libskein builds it: a list of nodes in topological order, each the operation's name, its operands (indices of earlier

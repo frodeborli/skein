@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 cmake_minimum_required(VERSION 3.16)
 project(skein VERSION 0.1.0 LANGUAGES C CXX)
 
@@ -24,6 +25,7 @@ set(SKEIN_PLUGIN_DIR "${CMAKE_INSTALL_FULL_LIBDIR}/skein/plugins")
 
 add_subdirectory(core)
 add_subdirectory(plugins)
+install(FILES LICENSE-MIT LICENSE-APACHE DESTINATION ${CMAKE_INSTALL_DOCDIR})   # the licence: MIT OR Apache-2.0, at the user's option
 
 enable_testing()
 add_subdirectory(tests)

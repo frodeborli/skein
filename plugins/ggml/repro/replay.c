@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* replay <graph.skgg> <device> [exact|all]: runs a ggml graph that the skein ggml plugin wrote (SKEIN_GGML_EXPORT; format in backend.cpp,
  * export_graph) with plain ggml on the device, and on the CPU backend, and compares the graph's outputs.
  *   exact: every tensor at the buffer and offset the plugin's run had it (the buffers made anew with those sizes), no allocator

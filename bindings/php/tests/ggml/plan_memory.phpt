@@ -5,7 +5,7 @@ ggml: the plans of a device share one graph memory (a plan run again after anoth
 --INI--
 memory_limit=-1
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
 use Skein\{Add, Equal, MatMul, Mul, Take, Tanh, Where};

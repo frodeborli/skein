@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * An adaptive Runge-Kutta solver (Dormand-Prince 5(4), "dopri5") written as one Skein\while_loop: its steps are iterations of the loop, the number
  * of them depends on the values (the error estimate accepts or rejects each step and chooses the next step size). It follows torchdiffeq's

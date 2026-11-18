@@ -3,7 +3,7 @@ ggml, round 60: a recipe that says where it runs (add(backend:, options: device)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || empty(Skein\backends()['ggml'])) die('skip needs the ggml plugin'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
 use Skein\Exp;

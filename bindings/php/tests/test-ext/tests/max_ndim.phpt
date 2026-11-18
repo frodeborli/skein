@@ -3,7 +3,7 @@ tensors of 9 to 16 axes (ext-buffers allows 16, Skein 8) through every entry poi
 --SKIPIF--
 <?php if (!extension_loaded('skein_test')) die('skip needs the skein_test extension'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Graph, Input, Parameter, Project, Add, Quantized, Expression};
 

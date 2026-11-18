@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /* models from the public GGUF mirrors (SKEIN_GGUF_MODELS: a directory with the files the tests name; each test skips without its file) */
 
 t("gguf: Gemma 3's local layers attend over their sliding window: beyond 512 positions the logits follow llama.cpp's (CPU, SKEIN_LLAMA_GREEDY), without the window they do not", function () {

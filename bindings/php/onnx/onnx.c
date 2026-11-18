@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Skein\onnx\: load() over libskein's ONNX importer (sk_onnx_load) and save() over its writer (sk_onnx_save): ONNX the file format, no ONNX
  * Runtime (the onnxruntime plugin was removed in round 37; its last commit is tagged pre-ort-iree-removal). */
 #include "../php_skein.h"

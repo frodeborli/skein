@@ -5,7 +5,7 @@ ggml-cuda: the weights a plan makes on the host (here the dense Float32 weights 
 if (!in_array('ggml-cuda:0', Skein\backends()['ggml'], true)) die('skip needs ggml-cuda (on ggml-cpu the weights live in host memory by design)');
 if (!is_writable('/proc/self/clear_refs')) die('skip needs /proc/self/clear_refs'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
 use Skein\MatMulNbits;

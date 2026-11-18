@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Control flow: while_loop and cond (JAX's lax.while_loop and lax.cond), and custom_vjp (a function with a gradient of its own).
  *
  * Like a scan (scan.cpp), each node holds its body: expressions over Inputs of its own (the explicit parameters, then the values it reads from

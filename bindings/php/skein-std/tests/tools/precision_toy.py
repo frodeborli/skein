@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """The matmul-precision toys (precision_toy.php runs them on Skein): (1) linear regression on features with a large offset (X = 100 + N(0, 1): BFloat16
 keeps 8 bits of 100, the signal is in the deviations), (2) a tanh MLP 64-64-1 on well-scaled data. Adam (the regression lr 0.1 for 3000 steps, the MLP lr 1e-2 for 500), the same init and data. PyTorch on CUDA in
 Float32, TF32 and bfloat16 autocast: the final losses, and the data for Skein. Run: python -I precision_toy.py <out.json>"""

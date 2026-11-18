@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* A reader for the NodeProto of an ONNX node into a PHP array: Expression::$attributes of an ONNX node shows its operator's attributes. (The importer
  * itself is libskein's sk_onnx_load.) */
 #include "../php_skein.h"

@@ -5,7 +5,7 @@ Backend registry: selection by priority, a Project's backend, device of the inpu
 --INI--
 skein_test.priority=10
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../../helpers.inc';
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Input, Graph, Op, Add, Mul};

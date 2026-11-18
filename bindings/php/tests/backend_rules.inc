@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /*
  * The arithmetic and input rules every backend follows (docs/design/semantics.md), checked on one Project: run_rules($project, $f64) prints one line
  * per rule, "ok" or what differs from PHP's own arithmetic (the oracle). $f64: the backend computes in Float64 (ggml holds Float64 as Float32).

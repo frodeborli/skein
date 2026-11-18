@@ -3,7 +3,7 @@ the reference backend follows the arithmetic and input rules (docs/design/semant
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/backend_rules.inc';
 run_rules(new Skein\Project(backend: 'reference'));
 ?>

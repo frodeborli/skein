@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Small synthetic quantised safetensors checkpoints and their reference dequantisations, for bindings/php/tests/formats.
 
 Made with the reference libraries where they exist (CPU only): vLLM's AWQ/GPTQ packers (quant_utils.awq_pack, gptq_pack, pack_cols) and

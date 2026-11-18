@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """spmd_check.py [--mesh 4|2x2] <module.mlir>...: runs each partitioned StableHLO module that the pjrt backend wrote (SKEIN_PJRT_DUMP_DIR) on XLA's CPU
 client with as many host devices as its mesh has (JAX's: XLA_FLAGS=--xla_force_host_platform_device_count) and the same module with a mesh of one device,
 on the same arguments, and prints the largest difference of the results. The arguments: those of the module's first run when the backend wrote them

@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Helpers of the library's own classes, not part of its API: they may change without notice. (PHP has no private functions; this namespace is
  * where they live.)

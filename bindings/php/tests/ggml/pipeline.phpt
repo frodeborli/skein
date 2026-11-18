@@ -3,7 +3,7 @@ ggml: pipelines (a placement over several devices, each stage a graph with its o
 --SKIPIF--
 <?php if (!extension_loaded('skein') || count(Skein\backends()['ggml'] ?? []) < 2) die('skip needs the ggml plugin with two devices'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
 use function Skein\set_waiter;

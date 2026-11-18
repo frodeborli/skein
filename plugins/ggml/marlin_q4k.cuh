@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // A Marlin-style product of a Q4_K weight by up to 32 activation rows on ggml-cuda (docs/design/marlin-q4k.md): the weight read in ggml's own
 // block_q4_K rows (ORIG, what the plugin uses since round 34) or repacked into the A-fragment order of ggml-cuda/mma.cuh's tile<16,8,half2>
 // (round 32; tools/kbench/marlin_q4k.cu), unpacked in registers, the activation staged as fp16 in shared memory. Needs ggml-cuda's common.cuh

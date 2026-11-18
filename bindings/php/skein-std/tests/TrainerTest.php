@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\DType;
 use Skein\Input;
 use Skein\train\{Adam, AdamW, LossScaler, Lion, Optimizer, Parameters, Schedule, SGD, Trainer};

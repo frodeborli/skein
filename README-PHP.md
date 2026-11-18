@@ -850,3 +850,13 @@ Measured on one RTX 3090, decode tok/s:
 - ggml-cpu with K-quant models in exact numerics.
 - The planner assumes stages run one after another. With a single sequence there is no pipelining across devices yet.
 - Random numbers on ggml are computed on the host where the graph reaches them (ggml has no 32-bit unsigned integers): one wait for the device per draw, and the seed and offset must be below 2^31 there.
+
+## Licence
+
+Dual-licensed under the [MIT licence](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option
+(`SPDX-License-Identifier: MIT OR Apache-2.0`). MIT so that code can move into projects such as llama.cpp and ggml; Apache-2.0 for its
+explicit patent grant (there are no patent plans). Vendored third-party files keep their own licences: `core/include/dlpack.h` and
+`plugins/pjrt/third_party/pjrt_c_api.h` are Apache-2.0.
+
+Unless you state otherwise, a contribution you submit for inclusion is dual-licensed in the same way, without further terms. Sign off
+each commit (`git commit -s`) to certify the [Developer Certificate of Origin](https://developercertificate.org/).

@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * examples/train_cnn.php with nothing hidden: the same network written with Parameters and functions, what the layers do underneath. A Parameter
  * is numbers training may change (docs/design/expressions.md); the network is one Expression of them and of the holes 'images' and 'training'.

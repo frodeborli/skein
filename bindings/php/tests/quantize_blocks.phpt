@@ -3,7 +3,7 @@ quantize_blocks(): Q8_0 and Q4_K blocks as llama.cpp's reference quantisers writ
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Cast, Quantized};
 $f32 = fn(float $v) => unpack('g', pack('g', $v))[1];

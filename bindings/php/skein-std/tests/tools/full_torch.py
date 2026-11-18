@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Full fine-tuning with PyTorch in BF16 mixed precision (torch.autocast, Float32 master weights, AdamW on them): the reference for full_train.php.
 Writes into <out>: tokens.bin (Int32), torch.json (the loss of every step, tokens/s, peak memory).
 Run: python full_torch.py <model dir> <text file> <out dir> [--steps 200] [--seq 512] [--lr 1e-4]"""

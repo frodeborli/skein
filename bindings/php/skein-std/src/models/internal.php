@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /** Helpers of Skein\models and of its tests and tools, not part of its API: they may change without notice */
 
 namespace Skein\models\internal;

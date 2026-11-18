@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Shape specialisation: the dimensions of every step of a program, and the operands of reshape, broadcast_to, full, arange and slice that are shape
  * values, from the shapes of the inputs (and the small integer values that shapes are computed from: dimensions, shape_of, scalar arithmetic).
  * The placement estimates memory with it; a backend that wants static programs (SK_BACKEND_STATIC_SHAPES) gets the program specialised to

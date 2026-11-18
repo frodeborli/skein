@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Programs (a DAG flattened for backends), compiled plans, bound programs (a program with the tensors and scalars of one set of
  * outputs) and graphs. */
 #pragma once

@@ -5,7 +5,7 @@ placement: two targets on one physical device (ggml-cuda:0 and ggml-vulkan:0 on 
 --ENV--
 SKEIN_PROFILE=none
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
 use Skein\MatMul;

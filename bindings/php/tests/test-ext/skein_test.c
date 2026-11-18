@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* skein_test: a tiny backend plugin (skein_plugin.h) and the PHP functions that look into it, in one shared object: loaded by PHP as an
  * extension and by libskein as a plugin (SKEIN_PLUGIN_PATH). It proves the registry (a Project's backend, the backends' priority, the device of
  * the inputs, supports()) and that bound inputs, parameters and options arrive. For every program output it returns a Float64 tensor of

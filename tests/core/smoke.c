@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* A smoke test of the C ABI: build an expression, run it on the reference backend, check the values, errors and the job API. */
 #include "skein.h"
 #include <stdio.h>

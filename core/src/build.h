@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /* Building expressions from C++ with the public API (sk_apply): references, operands and the primitives with the arguments the
  * bindings give them. Errors throw Fail; the entry points (the ONNX importer, the decompositions of the named operations) turn it into
  * the thread's error. Used by onnx.cpp and ops.cpp. */

@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /* GgufFile on untrusted files (round 56, tools/fuzz/misuse.php): truncated files, counts and sizes beyond the file, deep arrays, more than 4
  * dimensions, an alignment that is not a power of two: an exception, not a PHP fatal error or a read past the file */
 t('GgufFile: corrupt and truncated files are refused with an exception', function () {

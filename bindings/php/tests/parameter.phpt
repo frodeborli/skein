@@ -3,7 +3,7 @@ Parameter (numbers training may change; not a hole) and classes that extend Expr
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein not loaded'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Expression, Input, Parameter, Graph};
 use Skein\{Add, MatMul, Maximum, Permute};

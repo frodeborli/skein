@@ -3,7 +3,7 @@ pjrt: attention and its gradients (attention_grad, what grad() writes) as XLA's 
 --SKIPIF--
 <?php if (!extension_loaded('skein') || empty(Skein\backends()['pjrt'])) die('skip no PJRT plugin (SKEIN_PJRT_PLUGIN)'); ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../grad.inc';
 use Buffers\DType;
 use Skein\{Graph, Input};

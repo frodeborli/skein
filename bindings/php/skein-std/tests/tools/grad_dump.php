@@ -1,4 +1,4 @@
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Gradients by Skein\grad() for grad_torch.py to compare with PyTorch's: writes <out>/ops.safetensors (per case its inputs, the random weights of
  * its loss sum(output * R) and the gradients, Float64 on the reference backend) and <out>/<model>.<backend>.safetensors (the cross-entropy of a tiny
