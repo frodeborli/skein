@@ -1137,9 +1137,12 @@ struct Tr {
 			const uint8_t *b = param_bytes(p, k);
 			int64_t n = 1;
 			for (int a = 0; a < x.ndim; a++) n *= x.dims[a] < 0 ? 0 : x.dims[a];
-			bool ok = b != nullptr;
-			for (int64_t q = 0; ok && q < n; q++) { int64_t v = x.dtype == SK_INT64 ? ((const int64_t *)b)[q] : ((const int32_t *)b)[q]; ok = v >= -dim && v < dim; }
+			bool ok = b != nullptr, neg = false;
+			for (int64_t q = 0; ok && q < n; q++) { int64_t v = x.dtype == SK_INT64 ? ((const int64_t *)b)[q] : ((const int32_t *)b)[q]; ok = v >= -dim && v < dim; neg |= v < 0; }
 			host = ok;
+			/* none from the end: the indices as they are (round 72: through Float32, which the wrap below computes in, the element indices of a
+			 * flattened weight past 2^24 were rounded: a checkpoint's embedding row 16384 read [e0, e0, e2, ...]) */
+			if (ok && !neg) return t->type == GGML_TYPE_I32 ? t : ggml_cast(g, t, GGML_TYPE_I32);
 		}   /* (inputs and captured indices: checked on the host before each run, so not guarded: a
 		                                                    * captured weight's take() stays foldable, folded_weights.phpt) */
 		int64_t lo, hi;
@@ -1161,7 +1164,11 @@ struct Tr {
 		if (s.kind == SK_STEP_PARAM) {
 			const uint8_t *b = param_bytes(p, k);
 			if (!b && !check) return "";
-			char key[48]; snprintf(key, sizeof key, "P%d:%p", s.dtype, (const void *)b);
+			char key[48];
+			if (b) snprintf(key, sizeof key, "P%d:%p", s.dtype, (const void *)b);
+			else snprintf(key, sizeof key, "P%d:step%d", s.dtype, (int)k);   /* (checking, without the bytes: the step, not a null pointer that every
+			                                                                    * such weight shares: round 72, the products of a checkpoint's weights
+			                                                                    * read one another's folded weight, a mismatch or ggml's assertion) */
 			return key;
 		}
 		if (s.kind != SK_STEP_OP) return "";
@@ -2149,7 +2156,7 @@ bool Tr::step(uint32_t i)
 			return false;
 		};
 		const int want = a.dtype == SK_FLOAT32 && bs.dtype == SK_FLOAT32 && !widened(s.operands[0]) && !widened(s.operands[1]) ? sk_step_precision(p, &s) : 0;
-		const bool exact = want > prod_prec && (prod_prec == SK_PRECISION_HIGH || (chunk_rows && want >= SK_PRECISION_HIGH));
+		bool exact = want > prod_prec && (prod_prec == SK_PRECISION_HIGH || (chunk_rows && want >= SK_PRECISION_HIGH));
 		if (a.ndim < 2 || bs.ndim < 2) {   /* numpy's vectors: a [K] one row; b [K] one column ([.., K] x [K]: the rows of a against it) */
 			if (bs.ndim > 2 || (bs.ndim == 2 && a.ndim != 1)) return no("a product of a vector and a batch of matrices");
 			ggml_tensor *xa = f32(cont(O(0).t)), *bt = f32(cont(O(1).t));
@@ -2311,7 +2318,7 @@ bool Tr::step(uint32_t i)
 		 * Float32 activation keeps few rows on its own kernels. Not under numerics 'llama.cpp': there a Float16 product stays as llama.cpp's
 		 * kernels take it, one row and several alike, the batch-identity gate's contract) */
 		if (!(xa->type == GGML_TYPE_F16 && wt->type == GGML_TYPE_F16) || (cuda && p->numerics != SK_NUMERICS_LLAMACPP)) xa = f32(xa);
-		if (wt->ne[0] != xa->ne[0]) return no("a product of mismatched shapes");
+		if (wt->ne[0] != xa->ne[0]) return no("a product of mismatched shapes (the weight [%lld, %lld], the activation [%lld, %lld])", (long long)wt->ne[1], (long long)wt->ne[0], (long long)xa->ne[1], (long long)xa->ne[0]);
 		/* (ggml broadcasts the weight's batch only: one activation for a batch of weights, the experts of a mixture; a batch of none is a batch) */
 		auto spans = [](int64_t x, int64_t w) { return w ? x % w == 0 : x == 0; };
 		if (!spans(xa->ne[2], wt->ne[2]) || !spans(xa->ne[3], wt->ne[3])) {
@@ -2340,7 +2347,13 @@ bool Tr::step(uint32_t i)
 			                                                                              * the first and divides by the weight's batch) */
 			int64_t zne[4] = { wt->ne[1], xa->ne[1], xa->ne[2], xa->ne[3] };   /* (the activation's batch is the result's: the weight's spans it) */
 			r = filled(zne, 0.0f);
-		} else if (exact && wt->type == GGML_TYPE_F32 && xa->type == GGML_TYPE_F32) {
+		} else if ((exact || (wt->type == GGML_TYPE_F32 && xa->type == GGML_TYPE_F32 && a.dtype == SK_FLOAT32 && bs.dtype == SK_FLOAT32 && !widened(s.operands[0])
+		           && widened(s.operands[1]) && [&] { int w2 = sk_step_precision(p, &s); return w2 > prod_prec && (prod_prec == SK_PRECISION_HIGH || (chunk_rows && w2 >= SK_PRECISION_HIGH)); }()))
+		           && wt->type == GGML_TYPE_F32 && xa->type == GGML_TYPE_F32) {
+			/* (a weight widened from Float16 or BFloat16 that the plan holds in Float32, folded on the host, times a Float32 activation: a Float32
+			 * product, held to its precision as the one of a Float32 weight; the device's own product of the narrow weight, its contract, is where
+			 * the plan multiplies that weight as it is. Round 72: a SkeinLang recipe's f32(w.q_proj.weight) products, the activation rounded to
+			 * TF32 on ggml-cuda, gave other tokens than the Generator's Float32 weights) */
 			r = mul_mat_exact(wt, xa);
 			if (mmq_pad) r = ggml_cont(g, ggml_view_2d(g, r, r->ne[0], r->ne[1] - mmq_pad, r->nb[1], 0));
 			if (flat || mmq_pad) r = ggml_reshape_4d(g, r, r->ne[0], xne[1], xne[2], xne[3]);
@@ -2424,6 +2437,14 @@ bool Tr::step(uint32_t i)
 	case SKOP_FULL: {
 		for (int a = 0; a < nd; a++) if (s.iv[a] < 0) return no("full() of a dynamic shape");
 		double c = is_floatish(dt) || dt == SK_FLOAT64 ? s.fv : (double)s.iv[nd];
+		if (gtype(dt) == GGML_TYPE_I32 && std::fabs(c) > 16777216.0 && c >= -2147483648.0 && c <= 2147483647.0) {   /* an integer past Float32's (2^24):
+			* made on the host, as Int32 (round 72: full(Int32's largest), a keyed min's identity, computed in Float32 was 2^31, which ggml-cpu's
+			* cast made -2^31) */
+			int32_t iv = (int32_t)s.iv[nd];
+			int64_t n = ne[0] * ne[1] * ne[2] * ne[3];
+			r = host_weight(GGML_TYPE_I32, ne, HostFill([iv, n](uint8_t *d) { for (int64_t q = 0; q < n; q++) ((int32_t *)d)[q] = iv; }));
+			break;
+		}
 		r = as_dt(filled(ne, once(c, dt)), dt);
 		break;
 	}
@@ -2570,6 +2591,20 @@ bool Tr::step(uint32_t i)
 	}
 	case SKOP_TAKE: {
 		const sk_step &x = p->steps[s.operands[0]], &ix = p->steps[s.operands[1]];
+		{   /* an axis past 2^24 (a flattened tensor's elements): ggml computes integers in Float32, its indices (computed in the graph, or an input's
+			 * with the wrap of negative ones) may be rounded; only a captured tensor's, read when the plan is made, are exact (round 72). Decided
+			 * from the step alone, as the placement asks of each step */
+			int64_t ax = s.iv[0] < 0 ? s.iv[0] + x.ndim : s.iv[0];
+			int32_t k = s.operands[1];
+			for (int hop = 0; hop < 8 && p->steps[k].kind == SK_STEP_OP; hop++) {   /* (a captured tensor reshaped or cast between integers: as it is) */
+				const sk_step &q = p->steps[k];
+				int src = p->steps[q.operands[0]].dtype;
+				if (q.op != SKOP_RESHAPE && q.op != SKOP_CONTIGUOUS && q.op != SKOP_BROADCAST_TO && !(q.op == SKOP_CAST && !is_floatish(src) && src != SK_FLOAT64 && src != SK_BOOL)) break;
+				k = q.operands[0];
+			}
+			if (ax >= 0 && ax < x.ndim && x.dims[ax] > (int64_t(1) << 24) && p->steps[k].kind != SK_STEP_PARAM)
+				return no("take() along an axis of %lld at indices other than a captured tensor's (ggml computes integers in Float32: exact to 2^24)", (long long)x.dims[ax]);
+		}
 		if (O(1).t->type == GGML_TYPE_F32 && (O(1).dt == SK_INT32 || O(1).dt == SK_INT64)) O(1).t = ggml_cast(g, O(1).t, GGML_TYPE_I32);   /* (an integer scalar, held in Float32) */
 		if (s.iv[0] >= 0 && s.iv[0] < x.ndim && x.dims[s.iv[0]] == 1 && ix.ndim == 1 && ix.dims[0] == 1 && !SK_DTYPE_IS_QUANT(dt)) {   /* one index along an axis of one: the only valid
 			                                                                                                                         * index is 0, the result x itself (the last token of a decode step) */

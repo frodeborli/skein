@@ -67,6 +67,23 @@ foreach (Skein\backends()['ggml'] as $d) {
         if (!$ok) { $bad++; printf("%s, a view with infinities and NaN: result %d is %s, want %s\n", $d, $k, var_export($got[$k], true), var_export($w, true)); }
     }
 }
+/* a captured BFloat16 weight cast to Float32 (a checkpoint's weight as a SkeinLang recipe's f32(w) gives it, which the plan folds into a Float32
+ * weight) times a Float32 activation of 40 rows: a Float32 product, held to 'highest' (round 72: it was exempt as a product of a narrower
+ * operand, and ggml-cuda's batched product rounded the activation to TF32) */
+$wv = vals(48 * 64, 2, 11);
+$wb = (new Project(backend: 'reference'))->compute(new Graph(['w' => new Skein\Cast(t([48, 64], $wv), DType::BFloat16)]), [])[0];
+$wf = flat((new Project(backend: 'reference'))->compute(new Graph(['w' => new Skein\Cast($wb, DType::Float32)]), [])[0]);
+$x = new Input('x', DType::Float32, [40, 64]);
+$xv = vals(40 * 64, 3, 12);
+$g = new Graph(['p' => new MatMul($x, new Skein\Permute(new Skein\Cast($wb, DType::Float32), [1, 0]), Skein\Precision::Highest)]);
+$wt = []; for ($k = 0; $k < 64; $k++) for ($j = 0; $j < 48; $j++) $wt[] = $wf[$j * 64 + $k];
+[$want, $mag] = product($xv, [40, 64], $wt, [64, 48]);
+foreach (Skein\backends()['ggml'] as $d) {
+    $got = flat((new Project(backend: 'ggml', options: ['device' => $d]))->compute($g, ['x' => t([40, 64], $xv)])[0]);
+    $e = 0.0;
+    foreach ($want as $k => $w) $e = max($e, abs($got[$k] - $w) / $mag[$k]);
+    if (!($e <= 2 ** -21)) { $bad++; printf("%s, a BFloat16 weight cast to Float32: 'highest' off by %.3g of sum |a b|\n", $d, $e); }
+}
 echo $bad ? "$bad defects\n" : "every product within 2^-21 of sum |a b|, infinities and NaN as Float32's\n";
 ?>
 --EXPECT--
