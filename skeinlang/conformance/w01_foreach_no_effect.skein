@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a statement foreach with no effect at all is a warning in the one format (round 77), never a failure: the program runs
+//! warning load 8:5 this foreach has no effect: it yields nothing and changes no variable declared outside it (what it assigns is declared inside it); remove it
+//! warning load 9:5 this foreach has no effect: it yields nothing and changes no variable declared outside it; remove it
+//! expect = np.int64(1)
+skein 1;
+{
+    foreach (0 to 2 as i) { let t = i * 2; t = t + 1; }
+    foreach (0 to 2 as i) { }
+    1
+}

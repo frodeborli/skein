@@ -1,0 +1,4 @@
+output s i64 0 : 3
+output h i64 1 3 : 1 1 1
+output w f32 1 2 : 2.0 2.0
+output y i64 1 3 : 0 1 2

@@ -25,6 +25,7 @@
  *   //! run <path>                            run that file (relative to the case) instead of the case itself
  *   //! input <name> = <NumPy expression>      an input (make.py computes it into <case>.expect)
  *   //! expect [<output>] = <NumPy expression> an expected output: the plain-math or NumPy answer (make.py computes it into <case>.expect)
+ *   //! warning <phase> <line>:<column> <text> a warning the run must give (one directive each; any other warning fails the case)
  *   //! tol <rtol> [<atol>]                   the tolerance for floats (default: relative 1e-12 Float64, 1e-6 Float32, 1e-3 16-bit)
  * <case>.expect (written by make.py, never by hand) holds the inputs and expected outputs as numbers. */
 #include "skein.h"
@@ -159,7 +160,36 @@ void print_outputs(sk_lang_tensor *o, size_t n)
 	}
 }
 
-struct Run { sk_status st = SK_OK; std::string msg; sk_lang_tensor *out = nullptr; size_t nout = 0; bool split = false; };
+/* the warnings in a diagnostics JSON array, each as "<phase> warning: <file>:<line>:<col>: <message>" (round 77) */
+std::vector<std::string> warnings_of(const char *json)
+{
+	std::vector<std::string> w;
+	if (!json) return w;
+	std::string j = json;
+	auto field = [&](size_t from, const char *name, bool str) {
+		std::string key = std::string("\"") + name + "\":";
+		size_t p = j.find(key, from);
+		if (p == std::string::npos) return std::string();
+		p += key.size();
+		if (!str) { size_t e = j.find_first_of(",}", p); return j.substr(p, e - p); }
+		std::string v;
+		for (size_t k = p + 1; k < j.size() && j[k] != '"'; k++) {
+			if (j[k] == '\\' && k + 1 < j.size()) {
+				k++;
+				if (j[k] == 'u' && k + 4 < j.size()) { v += (char)strtol(j.substr(k + 1, 4).c_str(), nullptr, 16); k += 4; }   /* (\u000a: ASCII only) */
+				else v += j[k] == 'n' ? '\n' : j[k] == 't' ? '\t' : j[k];
+			}
+			else v += j[k];
+		}
+		return v;
+	};
+	for (size_t p = 0; (p = j.find("{\"severity\":", p)) != std::string::npos; p++)
+		if (field(p, "severity", true) == "warning")
+			w.push_back(field(p, "phase", true) + " warning: " + field(p, "file", true) + ":" + field(p, "line", false) + ":" + field(p, "column", false) + ": " + field(p, "message", true));
+	return w;
+}
+
+struct Run { sk_status st = SK_OK; std::string msg; sk_lang_tensor *out = nullptr; size_t nout = 0; bool split = false; std::vector<std::string> warnings; };
 Run run_script(const std::string &path, const std::string &src, std::vector<sk_lang_tensor> &in, const std::string &lower)
 {
 	Run r;
@@ -169,6 +199,7 @@ Run run_script(const std::string &path, const std::string &src, std::vector<sk_l
 	char *json = nullptr;
 	r.st = sk_lang_run(path.c_str(), src.data(), src.size(), in.data(), in.size(), opts.data(), opts.size(), &r.out, &r.nout, &json);
 	if (json && strstr(json, "ran partly on reference:cpu")) r.split = true;
+	r.warnings = warnings_of(json);
 	sk_free_string(json);
 	if (r.st != SK_OK) r.msg = sk_last_error()->message ? sk_last_error()->message : "";
 	return r;
@@ -224,6 +255,7 @@ std::string run_case(const std::string &path)
 	int err_line = -1, err_col = -1;
 	double rtol = -1, atol = 0;
 	bool has_expect = false;
+	std::vector<std::string> warns;   /* expected warnings: "<phase> warning: \x01:<line>:<col>: \x02<text>" */
 	while (std::getline(lines, line)) {
 		if (line.compare(0, 4, "//! ") != 0) continue;
 		std::istringstream d(line.substr(4));
@@ -236,6 +268,12 @@ std::string run_case(const std::string &path)
 			std::getline(d, err_text);
 			size_t b = err_text.find_first_not_of(' ');
 			err_text = b == std::string::npos ? "" : err_text.substr(b);
+		} else if (kw == "warning") {   /* //! warning <phase> <line>:<col> <text>: a warning the run gives (round 77); one directive each */
+			std::string ph, pos, text;
+			d >> ph >> pos;
+			std::getline(d, text);
+			size_t b = text.find_first_not_of(' ');
+			warns.push_back(ph + " warning: \x01:" + pos + ": \x02" + (b == std::string::npos ? "" : text.substr(b)));
 		} else if (kw == "run") {
 			std::string p; d >> p; run_path = dir_of(path) + "/" + p;
 		} else if (kw == "tol") {
@@ -283,6 +321,20 @@ std::string run_case(const std::string &path)
 		return why;
 	}
 	for (auto &t : in) t.tensor->deleter(t.tensor);
+	{   /* the warnings: each expected one given (its phase, position and text), no other */
+		std::vector<bool> used(ir.warnings.size(), false);
+		for (const std::string &w : warns) {
+			size_t a = w.find('\x01'), b = w.find('\x02');
+			std::string head = w.substr(0, a), pos = w.substr(a + 1, b - a - 1), text = w.substr(b + 1);
+			bool found = false;
+			for (size_t k = 0; k < ir.warnings.size() && !found; k++) {
+				const std::string &g = ir.warnings[k];
+				if (!used[k] && g.compare(0, head.size(), head) == 0 && g.find(pos) != std::string::npos && g.find(text) != std::string::npos) { used[k] = true; found = true; }
+			}
+			if (!found) { sk_lang_free_outputs(ir.out, ir.nout); return "expected the " + head + "at " + pos.substr(1, pos.size() - 3) + " containing '" + text + "'" + (ir.warnings.empty() ? ", got none" : ", got: " + ir.warnings[0]); }
+		}
+		for (size_t k = 0; k < ir.warnings.size(); k++) if (!used[k]) { sk_lang_free_outputs(ir.out, ir.nout); return "an unexpected " + ir.warnings[k]; }
+	}
 	sk_status st = ir.st;
 	sk_lang_tensor *out = ir.out;
 	size_t nout = ir.nout;
@@ -493,8 +545,9 @@ int skl_main(int argc, char **argv)
 				size_t s0 = p + 12, s1 = j.find('"', s0);
 				std::string sev = j.substr(s0, s1 - s0);
 				size_t m0 = j.find("\"message\":\"", p), m1 = m0 == std::string::npos ? m0 : j.find("\"}", m0);
-				if (sev != "error" && m0 != std::string::npos) fprintf(stderr, "%s: %s\n", sev.c_str(), j.substr(m0 + 11, m1 - m0 - 11).c_str());
+				if (sev != "error" && sev != "warning" && m0 != std::string::npos) fprintf(stderr, "%s: %s\n", sev.c_str(), j.substr(m0 + 11, m1 - m0 - 11).c_str());
 			}
+			for (const std::string &w : warnings_of(json)) fprintf(stderr, "%s\n", w.c_str());   /* (warnings in the one format: located, the source line) */
 		};
 		if (cmd == "run") {
 			sk_lang_tensor *out = nullptr;

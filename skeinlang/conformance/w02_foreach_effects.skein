@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a statement foreach with an effect gives no warning (round 77): a reduction, a write through brackets, & write-back, an assert, yields
+// passed to an enclosing loop
+//! expect = {"s": np.int64(3), "h": np.array([1, 1, 1], dtype=np.int64), "w": np.array([2.0, 2.0], dtype=np.float32), "y": np.arange(3)}
+skein 1;
+{
+    let s = 0;
+    foreach (0 to 2 as i) { s += 1; }
+    let h = zeros([3], i64);
+    foreach (0 to 2 as i) { h[i] += 1; }
+    let w = ones([2], f32);
+    foreach (w as &x) { x = x * 2.0; }
+    foreach (0 to 2 as i) { assert(i >= 0, "a position is never negative"); }
+    let y = foreach (0 to 0 as o) { foreach (0 to 2 as i) { yield i; } };
+    { s: s, h: h, w: w, y: y }
+}

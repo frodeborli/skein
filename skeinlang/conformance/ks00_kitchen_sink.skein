@@ -2,4 +2,5 @@
 // kitchen_sink.skein as a whole: a specification by example that is not a runnable program (it imports layers.skein and rotary.skein,
 // which do not exist next to it); its sections run one by one as ks01 .. ks16. Its first error:
 //! run ../kitchen_sink.skein
+//! warning load 94:1 this foreach has no effect: it yields nothing and changes no variable declared outside it (what it assigns is declared inside it)
 //! error load 19:1 cannot read "layers.skein"

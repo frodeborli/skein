@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // kitchen_sink.skein section 4, scopes and shadowing: a loop body's own variable, a local shadowing a top-level function, std. reaching
-// the standard library even when shadowed
+// the standard library even when shadowed (a statement foreach with no effect: a warning, round 77)
 //! expect = {"some": np.int64(1), "inner": np.int64(12), "m1": np.float32(0)}
+//! warning load 9:1 this foreach has no effect: it yields nothing and changes no variable declared outside it (what it assigns is declared inside it)
 skein 1;
 double(x) => x * 2;
 let some = 1;

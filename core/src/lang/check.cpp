@@ -139,10 +139,10 @@ struct Checker {
 	}
 	static std::string at(const Node *n) { return std::to_string(n->line) + ":" + std::to_string(n->col); }
 	/* an error in the one format: at [col, col + len) of line, that span underlined */
-	void err_span(Node *n, int line, int col, int len, const std::string &msg)
+	void err_span(Node *n, int line, int col, int len, const std::string &msg, const char *sev = "error")
 	{
 		Diag d;
-		d.severity = "error"; d.phase = "load"; d.file = n && n->file ? n->file->path : f ? f->path : "";
+		d.severity = sev; d.phase = "load"; d.file = n && n->file ? n->file->path : f ? f->path : "";
 		d.line = line; d.col = col; d.message = msg + underline(n ? n->file : nullptr, line, col, col + len);
 		m.diags.push_back(d);
 	}
@@ -569,6 +569,7 @@ struct Checker {
 
 	void foreach(Node *n, bool used)
 	{
+		size_t errors_before = errors();   /* (a loop with errors of its own gets no warning about its effect) */
 		ex(n->x, true);
 		for (Node *r : n->v) {
 			ex(r->x, true);
@@ -612,6 +613,12 @@ struct Checker {
 			if (ns->orphan && ns->kind)
 				err(ns->first_yield, "these yields go nowhere: the value of the foreach at " + at(n) + " is not used, and no foreach whose value is used encloses it (a statement foreach passes its yields to the enclosing one); use it as a value (let s = foreach ...) or remove the yields");
 		}
+
+		/* a statement foreach with no effect at all (round 77: a warning, never a failure): it yields nothing, changes nothing declared
+		 * outside it, writes nothing back and asserts nothing */
+		if (!used && n->yields == 0 && changed.empty() && !info.ref_root && !n->ref && !asserts(n->y) && errors() == errors_before)
+			err_span(n, n->line, n->col, 7, "this foreach has no effect: it yields nothing and changes no variable declared outside it" +
+				std::string(assigns(n->y) ? " (what it assigns is declared inside it)" : "") + "; remove it, or assign to a variable declared before it", "warning");
 
 		/* its state */
 		for (Node *r : n->v) {
@@ -746,6 +753,23 @@ struct Checker {
 		lambda--;
 	}
 
+	size_t errors() const { size_t e = 0; for (const Diag &d : m.diags) if (d.severity == "error") e++; return e; }
+	static bool assigns(const Node *x)
+	{
+		if (!x) return false;
+		if (x->k == K::Assign) return true;
+		for (const Node *c : { x->x, x->y, x->z }) if (assigns(c)) return true;
+		for (const Node *c : x->v) if (assigns(c)) return true;
+		return false;
+	}
+	static bool asserts(const Node *x)
+	{
+		if (!x) return false;
+		if (x->k == K::Call && x->x && (x->x->k == K::Std || x->x->k == K::Name) && x->x->s == "assert") return true;
+		for (const Node *c : { x->x, x->y, x->z }) if (asserts(c)) return true;
+		for (const Node *c : x->v) if (asserts(c)) return true;
+		return false;
+	}
 	static bool is_cmp(Node *n) { return n && n->k == K::Binary && (n->s == "<" || n->s == "<=" || n->s == ">" || n->s == ">=" || n->s == "==" || n->s == "!="); }
 
 	void call(Node *n)
