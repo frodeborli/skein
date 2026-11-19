@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// reshape() takes at most one ? (std.skein's definition says so, at the call)
+//! error build 5:1 reshape(x, shape): at most one size is ?
+skein 1;
+reshape(zeros([2, 3], f32), [?, ?])

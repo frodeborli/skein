@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// build-time structural recursion (round 76): a named function sees its own name; each recursive call shrinks a measure known when
+// building (a rank, a list length, a non-negative integer), and the recursion unrolls when the program is built
+//! input x = rng.standard_normal((2, 3, 4)).astype(np.float32)
+//! expect = {"f": x.reshape(-1), "fact": np.int64(3628800), "depth": np.int64(3), "sum": np.float32(x.sum(dtype=np.float32)), "last": np.int64(4)}
+skein 1;
+flat(x) {
+    if (length(x.shape) == 0) { [x] } else if (length(x.shape) == 1) { x } else { foreach (x as sub) { foreach (flat(sub) as v) { yield v; } } }
+}
+fact(n) => if (n == 0) { 1 } else { n * fact(n - 1) };
+depth(x) => if (length(x.shape) == 0) { 0 } else { 1 + depth(x[0]) };
+lastSize(s) => if (length(s) == 1) { s[0] } else { lastSize(s[1 to length(s) - 1]) };
+(x) => { f: flat(x), fact: fact(10), depth: depth(x), sum: sum(flat(x)), last: lastSize(x.shape) }

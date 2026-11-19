@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// recursion through function values: a definition entered while it is already active
-//! error build 5:15 recursion through function values: g -> g
+// a named function entered again through a function value: the same rule as a direct call, a measure known when building must shrink
+//! error build 5:15 g calls itself (a function, 1) without shrinking a measure known when building
 skein 1;
 g(self, x) => self(self, x);
 g(g, 1)

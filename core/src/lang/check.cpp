@@ -4,7 +4,8 @@
  * the lowering see only canonical forms.
  *
  *   - the language version (`skein 1;`) missing or unsupported;
- *   - names, in order: a name is usable only after its declaration (functions included, so no recursion); declared twice in one scope;
+ *   - names, in order: a name is usable only after its declaration (a named function also in its own body: build-time recursion, round 76;
+ *     no mutual recursion); declared twice in one scope;
  *     used in a scope above a later declaration of it there (one meaning per name per scope); unknown; a reserved word; private names
  *     imported; a function's name assigned; a call of a name that a declaration that is not a function shadows;
  *   - assignments: to something that is not a variable, a field of one or brackets of one; to a loop variable without `&`; to the source
@@ -199,9 +200,7 @@ struct Checker {
 		auto rb = sc.read_before.find(name);
 		if (rb != sc.read_before.end()) {
 			const Read &r = rb->second;
-			if (kind == Decl::Func && r.in_func == at)
-				err(r.at, "'" + name + "' calls itself: a function sees only the names declared before it, so a function cannot call itself (no recursion)");
-			else if (kind == Decl::Func)
+			if (kind == Decl::Func)
 				err(r.at, "'" + name + "' is used at " + Checker::at(r.at) + " before its declaration at " + Checker::at(at) + ": a function is usable only after its declaration (no hoisting, so no recursion)");
 			else
 				err(r.at, "'" + name + "' is used at " + Checker::at(r.at) + " above its declaration at " + Checker::at(at) + " in the same scope: a name has one meaning in a scope (declare it first, or use another name)");
@@ -844,10 +843,12 @@ struct Checker {
 			if (it->k == K::Func) {   /* f(a) => e; is let f = (a) => e;, bound once at its declaration */
 				if (it->flag && it->x && it->x->k == K::Block && !it->x->paren)
 					err(it->x, "a named function's block body has no =>: write " + it->s + "(...) { ... } (with =>, braces are a record: " + it->s + "(a) => { m: a })");
+				/* a named function sees its own name (round 76: build-time structural recursion; each recursive call must shrink a
+				 * measure known when building, checked when it is built: Interp::call_def). Not the names after it: no mutual recursion */
+				declare(it, it->s, Decl::Func);
 				funcs_checking.push_back(it);
 				function_body(it);
 				funcs_checking.pop_back();
-				declare(it, it->s, Decl::Func);
 				continue;
 			}
 			stmt(it);

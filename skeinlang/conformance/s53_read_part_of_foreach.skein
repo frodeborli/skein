@@ -12,7 +12,7 @@ skein 1;
     let w = zs * 3;
     let scan = { let s = 0.0; foreach sequential (xs as x) { s = s * 0.5 + x; yield s; } };
     let bad = foreach (ids as i) { yield xs[i]; };
-    let keyed = foreach (xs as i => x) { yield x * i; };
+    let keyed = foreach (xs as i => x) { yield x * f64(i); };
     { a: ys.first(2), b: zs.last(2), c: w.from(4), d: zs[i64([4, 1])], e: ys[3], f: zs[2 to 5 step 2], g: scan.first(3), i: bad.first(2),
       j: keyed.first(3), k: w.slice(1, 2), l: ys.lastElement(), m: keyed[2] }
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // reshape() must keep the number of elements (round 73)
-//! error build 5:1 reshape(): f32[2, 3] has 6 elements, [4, 2] holds 8
+//! error build 5:1 reshape(x, shape): the sizes hold another number of elements than x has
 skein 1;
 reshape(zeros([2, 3], dtype: f32), [4, 2])

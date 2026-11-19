@@ -49,6 +49,8 @@ struct Ten {
 	bool weak = false;                                   /* a number computed in the graph (0-d), a list literal or a range: it takes the dtype of the tensor it meets */
 	bool anykind = false;                                /* (weak) the empty literal []: of no kind yet */
 	std::shared_ptr<const std::vector<uint8_t>> host;    /* lowering: a list literal's values, known when building (sizes, axes, positions) */
+	bool known = false;                                  /* its values are known when building (a literal, a range of known ends, a .shape,
+	                                                        what is computed from them only): its positions and asserts are checked then */
 	Ref mask;                                            /* a selection whose length depends on the data: the elements (first axis) where mask holds */
 	/* lowering: an integer a * i + b of one batched loop's position i (loop: its axis; -1 none; -2: range(n) itself, whose elements in a
 	 * loop over it are its positions): brackets with it are a strided slice */
@@ -276,6 +278,11 @@ struct Interp {
 	uint64_t gen = 0;
 	std::vector<Node *> active;                 /* the definitions being evaluated (recursion through function values) */
 	std::vector<std::string> active_names;
+	/* a named function's calls being built (build-time recursion, round 76): per call its arguments' measures (per argument: its rank and
+	 * its length for a tensor, its length for a list, its value for a non-negative integer known when building; -1 none) and which of
+	 * them have shrunk at every recursive call so far */
+	struct Measured { Node *def; std::vector<int64_t> m; std::vector<bool> cand; };
+	std::vector<Measured> measured;
 	/* a nest's yields: plain (each one value, or, spread[k] > 0, a statement loop's yields passed on: spread[k] values stacked on its first
 	 * axis), their masks, keyed yields */
 	struct Collector { std::vector<Value> plain; std::vector<Ten> masks; std::vector<int64_t> spread; std::vector<Node *> ats; std::vector<KeyedItem> keyed; };
@@ -321,8 +328,18 @@ struct Interp {
 	}
 	~Interp() { release_lowered(); B.reset(); kept.clear(); if (ctx && !shared_ctx) sk_context_release(ctx); }
 
+	/* the calls being built (call_def): an error inside the standard library is reported at the program's call into it (round 76: std.skein
+	 * holds definitions such as reshape, whose asserts are the caller's errors) */
+	std::vector<const Node *> sites;
+	const Node *user_at(const Node *n)
+	{
+		if (!n || !m.std || n->file != m.std) return n;
+		for (size_t i = sites.size(); i-- > 0;) if (sites[i] && sites[i]->file != m.std) return sites[i];
+		return n;
+	}
 	[[noreturn]] void fail(const char *phase, const Node *n, const std::string &msg)
 	{
+		n = user_at(n);
 		Diag d;
 		d.severity = "error"; d.phase = phase; d.file = n && n->file ? n->file->path : (m.main ? m.main->path : "");
 		d.line = n ? n->line : 0; d.col = n ? n->col : 0; d.message = msg;
@@ -401,8 +418,25 @@ struct Interp {
 	}
 
 	/* run one primitive: build(opd...) on the operands, evaluated on the reference backend. All operands weak: the result is weak. */
-	Value prim(const Node *at, const std::vector<Value> &ops, const std::function<Ref(std::vector<Opd> &)> &build, bool ew = true)
+	Value prim(const Node *at, const std::vector<Value> &ops0, const std::function<Ref(std::vector<Opd> &)> &build, bool ew = true)
 	{
+		/* lowering: values known when building (a literal, a .shape, arithmetic of them: Ten::host) are computed now, so sizes made from
+		 * them stay known (round 76: the SkeinLang reshape's sizes) */
+		bool known = lowering, any_host = false;
+		for (const Value &v : ops0) if (v.t == Value::Tensor && (v.ten.sym ? !v.ten.host || !v.ten.batch.empty() || !v.ten.known : true)) known = false; else if (v.t == Value::Tensor) any_host = true;
+		std::vector<Value> hostops;
+		if (known && any_host) {
+			hostops = ops0;
+			for (Value &v : hostops) if (v.t == Value::Tensor) { Ten h = v.ten; h.sym = Ref(); h.buf = v.ten.host; h.host = nullptr; v.ten = h; }
+			lowering = false;
+			Value r;
+			try { r = prim(at, hostops, build, ew); } catch (...) { lowering = true; throw; }
+			lowering = true;
+			if (r.t != Value::Tensor) return r;
+			Ten q = to_sym(r.ten); q.weak = r.ten.weak; q.known = true; q.host = r.ten.buf;
+			return Value::tensor(q);
+		}
+		const std::vector<Value> &ops = ops0;
 		bool all_weak = true, any_sym = false, weak_ten = false;
 		int p = -1;
 		for (const Value &v : ops) {
@@ -425,7 +459,9 @@ struct Interp {
 			try { r = evaluate(e); }
 			catch (Fail &f) { fail("run", at, f.msg); }
 		} catch (Fail &f) { fail("build", at, f.msg); }
-		if (all_weak && !weak_ten && r.shape.empty()) return weaken(r);
+		r.known = true;
+		for (const Value &v : ops) if (v.t == Value::Tensor && !v.ten.known) r.known = false;
+		if (all_weak && r.shape.empty() && (r.known || !weak_ten)) return weaken(r);   /* (known numbers: a number again) */
 		if (all_weak) r.weak = true;   /* (weak tensors and numbers only: still weak) */
 		return Value::tensor(r);
 	}
@@ -578,8 +614,10 @@ struct Interp {
 		} else if (v.t == Value::Tensor && v.ten.sym) {
 			return conform_sym(at, v, dt, shape, what);
 		} else if (v.t == Value::Tensor) {
-			if (v.ten.dt != dt) fail("build", at, what + ": a " + describe(v) + " into " + dt_short(dt) + " elements (conversion is explicit: " + dt_short(dt) + "(...))");
 			t = v.ten;
+			if (v.ten.dt != dt && v.ten.weak && (is_float(dt) || (is_int(dt) && is_int(v.ten.dt)))) {   /* (a weak tensor takes the dtype, as a number does) */
+				Ten c = make(dt, t.shape); sk_convert((sk_dtype)t.dt, t.data(), 1, (sk_dtype)dt, wdata(c), 1, (uint64_t)t.n()); t = c;
+			} else if (v.ten.dt != dt) fail("build", at, what + ": a " + describe(v) + " into " + dt_short(dt) + " elements (conversion is explicit: " + dt_short(dt) + "(...))");
 		} else fail("build", at, what + ": " + kind_name(v) + " is not a tensor");
 		if (t.shape == shape) return t;
 		try {
@@ -754,7 +792,7 @@ struct Interp {
 
 	Value call_def(Node *at, Node *def, const std::map<std::string, Value> *captured, Args &a)
 	{
-		for (size_t i = 0; i < active.size(); i++) {
+		for (size_t i = 0; i < active.size() && def->k != K::Func; i++) {   /* (a named function: its measure below) */
 			if (active[i] != def) continue;
 			std::string path;
 			for (size_t j = i; j < active.size(); j++) path += active_names[j] + " -> ";
@@ -790,13 +828,43 @@ struct Interp {
 			Value r;
 			if (named_op(at, def->s, env, r)) return r;
 		}
+		size_t nmeasured = measured.size();
+		if (def->k == K::Func) {
+			Measured me{ def, {}, {} };
+			for (const Value *g : given) {
+				const Value &v = *g;
+				int64_t rank = -1, len = -1;
+				if (v.t == Value::Tensor && !v.ten.mask) { rank = (int64_t)v.ten.shape.size(); if (rank) len = v.ten.shape[0]; }
+				else if (v.t == Value::Arr) len = (int64_t)v.arr->size();
+				else if (v.t == Value::Num && v.isint && v.i >= 0) len = v.i;
+				me.m.push_back(rank); me.m.push_back(len);
+			}
+			me.cand.assign(me.m.size(), true);
+			for (size_t i = measured.size(); i-- > 0;) {
+				if (measured[i].def != def) continue;
+				const Measured &pr = measured[i];
+				bool any = false;
+				for (size_t k = 0; k < me.m.size(); k++) { me.cand[k] = pr.cand[k] && me.m[k] >= 0 && pr.m[k] >= 0 && me.m[k] < pr.m[k]; any = any || me.cand[k]; }
+				if (!any) {
+					std::string args;
+					for (size_t k = 0; k < given.size(); k++) args += (k ? ", " : "") + describe(*given[k]);
+					fail("build", at, def->s + " calls itself (" + args + ") without shrinking a measure known when building: some argument's rank, list length or non-negative integer must be smaller at every recursive call, so the recursion ends when the program is built");
+				}
+				break;
+			}
+			measured.push_back(me);
+			env.scopes.back().emplace(def->s, [&] { Value v; v.t = Value::Fn; auto c = std::make_shared<Closure>(); c->def = def; if (captured) c->captured = *captured; v.fn = c; return v; }());   /* (it sees its own name, unless a parameter has it) */
+		}
 		active.push_back(def);
 		active_names.push_back(def_name(def));
+		sites.push_back(at);
 		std::vector<Collector *> saved;
 		saved.swap(collectors);   /* a function's own loops collect their own yields */
 		Value r;
 		try { r = eval(def->x, env); }
-		catch (...) { collectors.swap(saved); active.pop_back(); active_names.pop_back(); throw; }
+		catch (...) { collectors.swap(saved); active.pop_back(); active_names.pop_back(); sites.pop_back(); measured.resize(nmeasured); throw; }
+		measured.resize(nmeasured);
+		sites.pop_back();
 		collectors.swap(saved);
 		active.pop_back();
 		active_names.pop_back();
@@ -874,7 +942,7 @@ struct Interp {
 	{
 		if (v.t == Value::Tensor) {   /* (a conversion types a weak tensor: [1, 2].f32() is f32) */
 			Value r = prim(at, { v }, [&](std::vector<Opd> &o) { return B->cast(o[0], dt); });
-			if (r.t == Value::Tensor) { r.ten.weak = false; r.ten.anykind = false; }
+			if (r.t == Value::Tensor) { r.ten.weak = false; r.ten.anykind = false; r.ten.known = v.ten.known && (!lowering || r.ten.host); }
 			return r;
 		}
 		if (v.weak() || v.t == Value::Arr) {
@@ -1230,6 +1298,7 @@ struct Interp {
 			const Value &c = a.pos[0];
 			const std::string &msg = a.pos[1].str;
 			if (c.t == Value::Boolw) { if (!c.b) fail("build", at, msg); return Value(); }
+			if (c.t == Value::Tensor && c.ten.known && c.ten.shape.empty() && (!c.ten.sym || c.ten.host)) { Ten h = c.ten; if (h.sym) h.buf = h.host; if (!geti(h, 0)) fail("build", at, msg); return Value(); }   /* (known when building) */
 			if (c.t != Value::Tensor || c.ten.dt != SK_BOOL || !c.ten.shape.empty()) fail("build", at, "assert(cond, msg): cond is one Bool, got " + describe(c) + " (all() or any() of a Bool tensor)");
 			if (c.ten.sym || !c.ten.batch.empty()) { add_check(at, not_(at, c).ten, Ten(), [msg](int64_t) { return msg; }); return Value(); }
 			if (!condition(at, c)) fail("run", at, msg);
@@ -1398,9 +1467,11 @@ struct Interp {
 	/* ---- a to b step c: the integers a, a + c, ... not past b (b when on the grid); built, never listed when lowering (arange) ---- */
 	Value to_range(Node *n, Env &env)
 	{
+		bool known = true;
 		auto get = [&](Node *e, const char *what) -> int64_t {
 			Value v = eval(e, env);
 			if (v.t == Value::Num && v.isint) return v.i;
+			if (!(v.t == Value::Tensor && v.ten.known)) known = false;
 			if (v.t == Value::Num || (v.t == Value::Tensor && is_float(v.ten.dt))) fail("build", e, std::string("a to b [step c] counts in integers: ") + what + " is " + describe(v) + " (evenly spaced floats: linspace(a, b, count, dtype))");
 			if (v.t == Value::Tensor && v.ten.shape.empty() && is_int(v.ten.dt) && !v.ten.sym) return geti(v.ten, 0);
 			if (v.t == Value::Tensor && v.ten.shape.empty() && is_int(v.ten.dt)) not_lowered(e, std::string("a to b [step c] whose ") + what + " depends on the data (its length must be known when the program is built)");
@@ -1419,6 +1490,7 @@ struct Interp {
 		}
 		r.affine.loop = -2; r.affine.a = c; r.affine.b = a;   /* (in a loop over it, the element is c * i + a; as an index, a slice) */
 		r.weak = !n->flag;   /* a weak int, as the literal [0, 1, 2] (a foreach's own positions, n->flag: i64) */
+		r.known = known;
 		return Value::tensor(r);
 	}
 
@@ -1751,7 +1823,7 @@ struct Interp {
 		if (v.ten.mask) not_lowered(at, "an index that is a conditional yield (its length depends on the data)");
 		if (v.ten.shape.size() > 1)
 			fail("build", at, "brackets take one integer or a 1-axis integer tensor, got " + describe(v) + ": for each row of positions, foreach (idx as row) => x[row]");
-		bool known = v.ten.weak;   /* (a literal, a range, arithmetic of them: known when building) */
+		bool known = v.ten.known;   /* (a literal, a range of known ends, what is computed from them: known when building) */
 		ix.one = v.ten.shape.empty();
 		ix.shape = v.ten.shape;
 		if (v.ten.sym) {
@@ -1832,7 +1904,18 @@ struct Interp {
 		if (!t.sym && !ix.sym.sym) {   /* on the host */
 			Ten r = take_axis(t, ax, ix.pos);
 			r.shape = shape;
+			r.known = t.known && (i.t == Value::Num || (i.t == Value::Tensor && i.ten.known));
+			if (t.weak) { if (shape.empty() && !t.anykind && r.known) return weaken(r); r.weak = true; }   /* (a literal's elements: still known numbers) */
 			return Value::tensor(r);
+		}
+		if (t.known && t.host && !ix.sym.sym && (i.t == Value::Num || (i.t == Value::Tensor && i.ten.known))) {   /* (lowering: a literal's elements, known when building) */
+			Ten h = t; h.sym = Ref(); h.buf = t.host; h.batch.clear();
+			Ten r = take_axis(h, ax, ix.pos);
+			r.shape = shape;
+			if (shape.empty() && t.weak) return weaken(r);
+			r.weak = t.weak;
+			Ten q = to_sym(r); q.weak = t.weak; q.known = true; q.host = r.buf;
+			return Value::tensor(q);
 		}
 		if (t.batch.empty()) {
 			/* an index affine in one loop's position (a * i + b, from a batched foreach): a strided slice of x, not a gather (round 74) */
@@ -2075,7 +2158,7 @@ struct Interp {
 	{
 		if (o.t == Value::Tensor || o.weak()) {   /* .shape and .dtype are a tensor's only properties (round 76: no .T, no .length) */
 			Ten t = o.t == Value::Tensor ? o.ten : materialise(o);
-			if (n->s == "shape") { std::vector<Value> d; for (int64_t k : t.shape) d.push_back(Value::num_i(k)); return Value::array(d); }   /* (an array of sizes) */
+			if (n->s == "shape") { std::vector<Value> d; for (int64_t k : t.shape) d.push_back(Value::num_i(k)); return list_literal(n, d); }   /* (the sizes, as the literal [a, b] is: a weak integer tensor; round 76) */
 			if (n->s == "dtype") { Value d; d.t = Value::DType; d.dt = t.dt; return d; }
 			if (n->s == "T") fail("build", n, "a tensor has no property 'T': write x.transpose() (properties: shape, dtype)");
 			if (n->s == "length") fail("build", n, "a tensor has no property 'length': write length(x), the size of the first axis (properties: shape, dtype)");
@@ -2157,7 +2240,7 @@ struct Interp {
 			for (int64_t i = b; i < e; i++) {
 				env.scopes.emplace_back();
 				std::map<std::string, int> tvars;
-				env.scopes.back()[n->s2] = Value::num_i(i);
+				{ Ten k = make(SK_INT64, {}); memcpy(wdata(k), &i, 8); env.scopes.back()[n->s2] = Value::tensor(k); }   /* (an i64 position, not known when building: as lowered; round 76) */
 				Ten eoff;
 				if (ref_off) eoff = element(*ref_off, i);
 				exec(n->z, env);   /* let v = #s[k] (the checker's one loop form) */
@@ -2518,20 +2601,23 @@ struct Interp {
 		for (size_t k = 0; k < ys.size(); k++) {
 			const Value &y = ys[k];
 			if (y.t == Value::Tensor) {
-				if (dt >= 0 && y.ten.dt != dt) yield_mismatch(n, ats, first, k, std::string("yields of different dtypes, ") + dt_short(dt) + "\x01 and " + dt_short(y.ten.dt) + "\x02");
 				if (have && y.ten.shape != eshape) yield_mismatch(n, ats, first, k, "yields of different shapes, " + shape_str(eshape) + "\x01 and " + shape_str(y.ten.shape) + "\x02");
 				if (!have) first = k;
-				dt = y.ten.dt;
 				eshape = y.ten.shape; have = true;
+				if (y.ten.weak) { weakk = std::max(weakk, y.ten.dt == SK_BOOL ? 1 : is_int(y.ten.dt) ? 2 : 3); continue; }   /* (weak: as a number) */
+				if (dt >= 0 && y.ten.dt != dt) yield_mismatch(n, ats, first, k, std::string("yields of different dtypes, ") + dt_short(dt) + "\x01 and " + dt_short(y.ten.dt) + "\x02");
+				dt = y.ten.dt;
 			} else weakk = std::max(weakk, y.t == Value::Boolw ? 1 : y.isint ? 2 : 3);
 		}
+		bool all_weak = dt < 0;   /* (only numbers and weak tensors: the result is weak too, so the rows of an outer loop unify; round 76) */
 		if (dt < 0) dt = weakk == 1 ? SK_BOOL : weakk == 2 ? SK_INT64 : SK_FLOAT64;
 		if (have && !eshape.empty()) for (size_t k = 0; k < ys.size(); k++) if (ys[k].weak()) yield_mismatch(n, ats, first, k, "yields of different shapes, " + shape_str(eshape) + "\x01 and a number ([])\x02");
 		std::vector<Ten> parts;
 		bool syms = false;
 		for (const Value &y : ys) { parts.push_back(conform(n, y, dt, eshape, "a yielded value")); if (parts.back().sym) syms = true; }
-		if (syms) return Value::tensor(stack_sym(parts, eshape));
-		return Value::tensor(stack(parts, dt, eshape));
+		Ten r = syms ? stack_sym(parts, eshape) : stack(parts, dt, eshape);
+		r.weak = all_weak;
+		return Value::tensor(r);
 	}
 
 	/* ---- statements and expressions ---- */
@@ -2615,7 +2701,7 @@ struct Interp {
 	 * list. [] is an empty weak tensor that takes its dtype from where it is used */
 	Value list_literal(Node *at, const std::vector<Value> &v)
 	{
-		if (v.empty()) { Ten t = make(SK_BOOL, { 0 }); t.weak = true; t.anykind = true; if (lowering) { Ten q = to_sym(t); q.weak = q.anykind = true; q.host = t.buf; t = q; } return Value::tensor(t); }
+		if (v.empty()) { Ten t = make(SK_BOOL, { 0 }); t.weak = true; t.anykind = true; t.known = true; if (lowering) { Ten q = to_sym(t); q.weak = q.anykind = q.known = true; q.host = t.buf; t = q; } return Value::tensor(t); }
 		std::vector<int64_t> shape;
 		int typed = -1, kind = -1;
 		bool first = true;
@@ -2654,9 +2740,11 @@ struct Interp {
 				memcpy(wdata(r) + i * per * esize(dt), e.data(), (size_t)(per * (int64_t)esize(dt)));
 			}
 			r.weak = typed < 0;
+			r.known = true;
+			for (const Value &x : v) if (x.t == Value::Tensor && !x.ten.known) r.known = false;
 			if (!lowering) return Value::tensor(r);
 			Ten q = to_sym(r);
-			q.weak = r.weak; q.host = r.buf;
+			q.weak = r.weak; q.known = r.known; if (r.known) q.host = r.buf;
 			return Value::tensor(q);
 		}
 		std::vector<Value> ops;
@@ -2999,6 +3087,7 @@ struct Interp {
 
 	Diag diag_at(const Node *n, const std::string &phase, const std::string &msg)
 	{
+		n = user_at(n);
 		Diag d;
 		d.severity = "error"; d.phase = phase; d.file = n && n->file ? n->file->path : (m.main ? m.main->path : "");
 		d.line = n ? n->line : 0; d.col = n ? n->col : 0; d.message = msg;
@@ -3754,6 +3843,14 @@ struct Interp {
 		auto num = [](const Value *v, double &d) { if (!v || v->t != Value::Num) return false; d = v->isint ? (double)v->i : v->d; return true; };
 		const Value *x = get("x");
 		double d = 0;
+		if (f == "flatten" || f == "unflatten" || f == "reshape") {   /* (the C reshape; a shape it rejects: the definition, and its error) */
+			const Value *v = f == "unflatten" ? get("v") : x, *s = get("shape");
+			if (!v || v->t != Value::Tensor || v->ten.mask || (f != "flatten" && !s)) return false;
+			Args ra;
+			ra.pos = { *v, f == "flatten" ? Value::array({ Value::num_i(v->ten.n()) }) : *s };
+			try { out = builtin(at, "reshape", ra); } catch (Error &) { return false; }
+			return true;
+		}
 		if (f == "silu") {
 			if (!flt(x)) return false;
 			out = prim(at, { *x }, [&](std::vector<Opd> &o) { return B->apply("silu", { o[0] }); });

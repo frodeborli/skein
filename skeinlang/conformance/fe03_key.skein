@@ -3,5 +3,5 @@
 //! input xs = rng.standard_normal((5, 4))
 //! expect = xs + np.sin(np.arange(5)[:, None] / 10000.0 ** (np.arange(4) / 4))
 skein 1;
-positional(xs: [n, d]) => foreach (xs as i => x) { yield x + sin(i / 10000 ** (range(d) / d)); };
+positional(xs: f64[n, d]) => foreach (xs as i => x) { yield x + sin(f64(i) / 10000 ** (f64(range(d)) / d)); };   // (i is i64: converted)
 xs => positional(xs)

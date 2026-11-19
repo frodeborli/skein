@@ -35,6 +35,43 @@ zerosLike(t) => where((t == t) | (t != t), 0, t);
 full(shape, value, dtype) => zeros(shape, dtype) + value;
 ones(shape, dtype) => full(shape, 1, dtype);
 
+// flatten, unflatten and reshape (round 76), in SkeinLang by build-time recursion; lowered, each is the C reshape (a fast path: the
+// conformance suite runs it against these definitions, interpreted)
+// x's elements in row-major order along one axis (a 0-d x: one element); the recursion shrinks the rank
+flatten(x) {
+    if (length(x.shape) == 0) {
+        [x]
+    } else if (length(x.shape) == 1) {
+        x
+    } else {
+        foreach (x as sub) {
+            foreach (flatten(sub) as v) { yield v; }
+        }
+    }
+}
+// v's elements (one axis) as a tensor of the sizes in shape, row-major; the recursion shrinks the shape's length
+unflatten(v, shape) {
+    if (length(shape) == 0) {
+        v[0]
+    } else if (prod(shape) == 0) {
+        zeros(shape, v.dtype)     // (no elements: no element to build the rows from)
+    } else {
+        let rest = shape[1 to length(shape) - 1];
+        let n = prod(rest);
+        foreach (0 to shape[0] - 1 as i) => unflatten(v[i * n to (i + 1) * n - 1], rest)
+    }
+}
+// x with the sizes in shape, row-major; at most one size is ?, which takes what the others leave
+reshape(x, shape) {
+    let flat = flatten(x);
+    assert(all(shape >= -1), "reshape(x, shape): a size below 0 (only ?, -1, makes the others fit)");
+    assert(sum(i64(shape == ?)) <= 1, "reshape(x, shape): at most one size is ?");
+    let known = prod(where(shape == ?, 1, shape));
+    let sizes = where(shape == ?, known == 0 ? 0 : intdiv(length(flat), known), shape);
+    assert(prod(sizes) == length(flat), "reshape(x, shape): the sizes hold another number of elements than x has");
+    unflatten(flat, sizes)
+}
+
 // x @ w.transpose(): a weight of [out, in] as checkpoints store it (x.transpose(): transpose(x), the last two axes swapped, built in as reshape, permute and
 // concat are)
 linear(x, w) => x @ w.transpose();

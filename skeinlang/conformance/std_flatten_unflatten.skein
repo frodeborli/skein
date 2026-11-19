@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// flatten, unflatten and reshape are SkeinLang definitions in std.skein (round 76, build-time recursion); interpreted they run as written,
+// lowered they are the C reshape: this case checks one against the other (and both against NumPy)
+//! input x = rng.standard_normal((2, 3, 4)).astype(np.float32)
+//! expect = {"f": x.reshape(-1), "u": x.reshape(-1).reshape(4, 6), "r": x.reshape(3, -1), "r0": x.reshape(24), "one": np.float32(x[0, 0, 0]).reshape(1), "back": x.reshape(-1)[0], "rows": x.reshape(2, 12), "s": np.zeros((0, 3), dtype=np.float32)}
+skein 1;
+(x) => { f: flatten(x), u: unflatten(flatten(x), [4, 6]), r: reshape(x, [3, ?]), r0: reshape(x, [?]), one: flatten(x[0][0][0]),
+  back: unflatten(flatten(x)[0 to 0], []), rows: foreach (x as m) => flatten(m), s: reshape(zeros([0], f32), [0, 3]) }
