@@ -9,7 +9,7 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | abs | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 |
 | acos | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
-| add | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 |
+| add | ok 14 | ok 10 | 13/14 ok, 1 error | ok 10 | 13/14 ok, 1 error | ok 10 | 13/14 ok, 1 error | ok 10 | ok 14 | ok 10 | ok 14 | ok 10 | 13/14 ok, 1 error | ok 10 | 13/14 ok, 1 error | ok 10 |
 | all | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · |
 | any | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · |
 | arange | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · |
@@ -44,7 +44,7 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | cross_entropy | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 |
 | cummax | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 |
 | cummin | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 |
-| cumprod | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 |
+| cumprod | ok 9 | ok 8 | 8/9 ok, 1 error | ok 8 | 8/9 ok, 1 error | ok 8 | 8/9 ok, 1 error | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | 8/9 ok, 1 error | ok 8 | 8/9 ok, 1 error | ok 8 |
 | cumsum | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 |
 | det | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
 | div | ok 11 | ok 10 | 10/11 ok, 1 error | ok 10 | 10/11 ok, 1 error | ok 10 | 10/11 ok, 1 error | ok 10 | ok 11 | ok 10 | ok 11 | ok 10 | 10/11 ok, 1 error | ok 10 | 10/11 ok, 1 error | ok 10 |
@@ -108,7 +108,7 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | minimum | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 |
 | mish | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
 | mse_loss | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
-| mul | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 |
+| mul | ok 13 | ok 10 | 12/13 ok, 1 error | ok 10 | 12/13 ok, 1 error | ok 10 | 12/13 ok, 1 error | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | 12/13 ok, 1 error | ok 10 | 12/13 ok, 1 error | ok 10 |
 | neg | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 |
 | nll_loss | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
 | norm | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
@@ -118,7 +118,7 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | permute | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 |
 | pinv | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
 | pow | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
-| prod | ok 13 | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 |
+| prod | ok 13 | ok 12 | 12/13 ok, 1 error | ok 12 | 12/13 ok, 1 error | ok 12 | 12/13 ok, 1 error | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 | 12/13 ok, 1 error | ok 12 | 12/13 ok, 1 error | ok 12 |
 | qr | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
 | reciprocal | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
 | relu | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
@@ -176,6 +176,8 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 - `pad` on every target: negative widths (cropping) are refused, as numpy.pad does: slice() crops
 - `bitwise_.*` on ggml: ggml has no integer bit operations (it holds integers as Int32 and computes in Float32)
 - `div` on ggml: true division of integers is Float64 (numpy's promotion), which ggml does not hold
+- `add|mul` on ggml: an integer input is taken within the largest bound (2^22, 2^20 .. 2^10) that proves ggml's Float32 arithmetic of it exact, and checked when uploaded: past it, an error instead of a rounded result (round 73)
+- `mul|sum|prod|matmul|cumsum|cumprod` on ggml: ggml computes integers in Float32 (exact within 2^24): arithmetic that no bound of its inputs (down to 2^10, checked when uploaded) proves exact runs on another device (round 73)
 
 ## Stated properties
 
@@ -191,4 +193,11 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 - attention on the ggml GPUs (ggml's flash attention, the default under prefer 'speed'): keys and values are stored as
   Float16, so a key or value above 65504 in magnitude becomes infinite (and one below 6e-8 becomes 0). prefer 'accuracy' (no fused
   kernels) or matmul precision 'highest' computes attention from Float32 products instead.
+- scatter_max and scatter_min (torch's scatter_reduce amax/amin with include_self=False): x does not take part at a position an index
+  reaches, so its gradient there is 0; the updates equal to the position's result share its whole gradient evenly. torch counts x among
+  the equal values when x happens to equal the result (x 3 reached by the updates 3 and 2: torch gives the update 3 half the gradient,
+  the other half goes nowhere; Skein gives it all of it). The cases have no such ties; with them the gradients differ by design.
+- ggml computes integers in Float32, exact within 2^24: it runs an integer operation only where libskein's static ranges prove its
+  values within (shapes, captured tensors, dtype bounds; an Int32 or Int64 input or scalar is taken within the largest of 2^22, 2^20 .. 2^10 that proves the step, checked when uploaded, an error
+  past it); the rest runs on another device, or is refused when ggml is the only one (round 73).
 - Not provided: eig (non-symmetric), matrix functions (expm, sqrtm), complex dtypes (complex values are [re, im] pairs in Skein\fft).
