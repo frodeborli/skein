@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// integers next to 2^24 (round 73): ggml computes integers in Float32, exact within 2^24; it runs an integer operation only where libskein's
+// static ranges (shapes, the captured tensors' values, dtype bounds: x is an Int8; a scalar constant counts by its bit length, as the plan
+// serves every value of that length) prove it within, else the placement runs it on the host. Every result is exact on every target: at (up
+// to 2^24, on the device), past (up to 2^24 + 1), prod and total (past 2^24, odd: Float32 would round them)
+//! input x = np.int8(127)
+//! expect at = np.arange(5) + 16777085 + 127
+//! expect past = np.arange(5) + 16777086 + 127
+//! expect prod = np.arange(4) * 132105 * 127
+//! expect total = np.int64(np.sum(np.arange(3) + 5592279 + 127))
+skein 1;
+(x: i8) => {
+    at: i64([16777085, 16777086, 16777087, 16777088, 16777089]) + i64(x),
+    past: i64([16777086, 16777087, 16777088, 16777089, 16777090]) + i64(x),
+    prod: i64([0, 132105, 264210, 396315]) * i64(x),
+    total: sum(i64([5592279, 5592280, 5592281]) + i64(x))
+}

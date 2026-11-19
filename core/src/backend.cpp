@@ -108,10 +108,11 @@ thread_local sk_context *tl_hint_ctx = nullptr;
 void hint(int level, const char *message) { host_log(level, message); }
 
 void complete_from_host(sk_completion *c, sk_status status, const char *message);
+void host_value_ranges(const sk_program *p, int64_t bound, int32_t *has, int64_t *lo, int64_t *hi);
 
 const sk_host_api host_api = {
 	sizeof(sk_host_api), SKEIN_PLUGIN_ABI_VERSION,
-	complete_from_host, host_fail, host_log, host_cache_dir, host_fail_detail,
+	complete_from_host, host_fail, host_log, host_cache_dir, host_fail_detail, host_value_ranges,
 };
 
 void backends_init(const char *const *paths)

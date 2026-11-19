@@ -88,7 +88,43 @@ std::string message_of(const std::vector<Diag> &ds)
 	return "";
 }
 
+bool options_of(const char *const *options, size_t noptions, RunOptions &opt, const char *fn)
+{
+	for (size_t i = 0; i < noptions; i++) {
+		std::string o = options[i] ? options[i] : "";
+		if (o == "merge_check=true" || o == "merge_check=1") opt.merge_check = true;
+		else if (o == "merge_check=false" || o == "merge_check=0") opt.merge_check = false;
+		else if (o.compare(0, 6, "lower=") == 0) opt.lower = o.substr(6);
+		else if (o == "explain=true" || o == "explain=1") opt.explain = true;
+		else if (o.compare(0, 7, "policy.") == 0 && o.find('=') != std::string::npos) opt.policy.push_back(o.substr(7));
+		else if (o.compare(0, 5, "bind.") == 0 && o.find('=') != std::string::npos) opt.binds.push_back({ o.substr(5, o.find('=') - 5), o.substr(o.find('=') + 1) });
+		else { fail(SK_E_INVALID_ARGUMENT, "%s(): unknown option '%s' (merge_check=true|false, lower=<target>, explain=true, policy.<key>=<value>, bind.<input>=<path>)", fn, o.c_str()); return false; }
+	}
+	return true;
+}
+
+bool inputs_of(const sk_lang_tensor *inputs, size_t ninputs, std::vector<std::pair<std::string, HostTensor>> &in, const char *fn)
+{
+	for (size_t i = 0; i < ninputs; i++) {
+		HostTensor h;
+		std::string why;
+		if (!inputs[i].name) { fail(SK_E_INVALID_ARGUMENT, "%s(): an input without a name", fn); return false; }
+		if (!from_dl(inputs[i].tensor, h, why)) { fail(SK_E_INVALID_ARGUMENT, "%s(): the input '%s' is %s", fn, inputs[i].name, why.c_str()); return false; }
+		in.push_back({ inputs[i].name, std::move(h) });
+	}
+	return true;
+}
+
+void outputs_to(const std::vector<std::pair<std::string, HostTensor>> &out, sk_lang_tensor **outputs, size_t *noutputs)
+{
+	sk_lang_tensor *o = (sk_lang_tensor *)calloc(out.size() ? out.size() : 1, sizeof *o);
+	for (size_t i = 0; i < out.size(); i++) { o[i].name = dup(out[i].first); o[i].tensor = to_dl(out[i].second); }
+	*outputs = o; *noutputs = out.size();
+}
+
 } // namespace
+
+struct sk_lang_program { std::shared_ptr<Program> p; };
 
 extern "C" {
 
@@ -116,24 +152,8 @@ SK_API sk_status sk_lang_run(const char *path, const char *source, size_t len, c
 	*outputs = nullptr; *noutputs = 0;
 	if (!source_of(path, source, len, src)) return fail(SK_E_INVALID_ARGUMENT, "sk_lang_run(): cannot read %s", path ? path : "(no path and no source)");
 	RunOptions opt;
-	for (size_t i = 0; i < noptions; i++) {
-		std::string o = options[i] ? options[i] : "";
-		if (o == "merge_check=true" || o == "merge_check=1") opt.merge_check = true;
-		else if (o == "merge_check=false" || o == "merge_check=0") opt.merge_check = false;
-		else if (o.compare(0, 6, "lower=") == 0) opt.lower = o.substr(6);
-		else if (o == "explain=true" || o == "explain=1") opt.explain = true;
-		else if (o.compare(0, 7, "policy.") == 0 && o.find('=') != std::string::npos) opt.policy.push_back(o.substr(7));
-		else if (o.compare(0, 5, "bind.") == 0 && o.find('=') != std::string::npos) opt.binds.push_back({ o.substr(5, o.find('=') - 5), o.substr(o.find('=') + 1) });
-		else return fail(SK_E_INVALID_ARGUMENT, "sk_lang_run(): unknown option '%s' (merge_check=true|false, lower=<target>, explain=true, policy.<key>=<value>, bind.<input>=<path>)", o.c_str());
-	}
 	std::vector<std::pair<std::string, HostTensor>> in;
-	for (size_t i = 0; i < ninputs; i++) {
-		HostTensor h;
-		std::string why;
-		if (!inputs[i].name) return fail(SK_E_INVALID_ARGUMENT, "sk_lang_run(): an input without a name");
-		if (!from_dl(inputs[i].tensor, h, why)) return fail(SK_E_INVALID_ARGUMENT, "sk_lang_run(): the input '%s' is %s", inputs[i].name, why.c_str());
-		in.push_back({ inputs[i].name, std::move(h) });
-	}
+	if (!options_of(options, noptions, opt, "sk_lang_run") || !inputs_of(inputs, ninputs, in, "sk_lang_run")) return SK_E_INVALID_ARGUMENT;
 	std::vector<Diag> diags;
 	try {
 		std::unique_ptr<Module> m = load(path, src.data(), src.size());
@@ -154,6 +174,60 @@ SK_API sk_status sk_lang_run(const char *path, const char *source, size_t len, c
 	for (const Diag &d : diags) if (d.severity == "error") return fail(SK_E_VALUE, "%s", message_of(diags).c_str());
 	return SK_OK;
 }
+
+SK_API sk_status sk_lang_compile(const char *path, const char *source, size_t len, const sk_lang_tensor *inputs, size_t ninputs,
+                                 const char *const *options, size_t noptions, sk_lang_program **out, char **json_out)
+{
+	std::string src;
+	if (json_out) *json_out = nullptr;
+	if (!out || (ninputs && !inputs)) return fail(SK_E_INVALID_ARGUMENT, "sk_lang_compile(): NULL argument");
+	*out = nullptr;
+	if (!source_of(path, source, len, src)) return fail(SK_E_INVALID_ARGUMENT, "sk_lang_compile(): cannot read %s", path ? path : "(no path and no source)");
+	RunOptions opt;
+	std::vector<std::pair<std::string, HostTensor>> in;
+	if (!options_of(options, noptions, opt, "sk_lang_compile") || !inputs_of(inputs, ninputs, in, "sk_lang_compile")) return SK_E_INVALID_ARGUMENT;
+	std::vector<Diag> diags;
+	try {
+		std::unique_ptr<Module> m = load(path, src.data(), src.size());
+		diags = m->diags;
+		if (!m->failed()) {
+			std::shared_ptr<Program> p = compile(std::move(m), in, opt);
+			diags = compile_notes(*p);
+			*out = new sk_lang_program{ p };
+		}
+	} catch (Error &e) {
+		diags.push_back(e.d);
+	} catch (std::exception &e) {
+		return fail(SK_E_INTERNAL, "sk_lang_compile(): %s", e.what());
+	}
+	if (json_out) *json_out = dup(diags_json(diags));
+	for (const Diag &d : diags) if (d.severity == "error") { delete *out; *out = nullptr; return fail(SK_E_VALUE, "%s", message_of(diags).c_str()); }
+	return SK_OK;
+}
+
+SK_API sk_status sk_lang_program_run(sk_lang_program *p, const sk_lang_tensor *inputs, size_t ninputs, sk_lang_tensor **outputs, size_t *noutputs,
+                                     char **json_out)
+{
+	if (json_out) *json_out = nullptr;
+	if (!p || !outputs || !noutputs || (ninputs && !inputs)) return fail(SK_E_INVALID_ARGUMENT, "sk_lang_program_run(): NULL argument");
+	*outputs = nullptr; *noutputs = 0;
+	std::vector<std::pair<std::string, HostTensor>> in;
+	if (!inputs_of(inputs, ninputs, in, "sk_lang_program_run")) return SK_E_INVALID_ARGUMENT;
+	std::vector<Diag> diags;
+	try {
+		std::vector<std::pair<std::string, HostTensor>> out = run(*p->p, in, diags);
+		outputs_to(out, outputs, noutputs);
+	} catch (Error &e) {
+		diags.push_back(e.d);
+	} catch (std::exception &e) {
+		return fail(SK_E_INTERNAL, "sk_lang_program_run(): %s", e.what());
+	}
+	if (json_out) *json_out = dup(diags_json(diags));
+	for (const Diag &d : diags) if (d.severity == "error") { sk_lang_free_outputs(*outputs, *noutputs); *outputs = nullptr; *noutputs = 0; return fail(SK_E_VALUE, "%s", message_of(diags).c_str()); }
+	return SK_OK;
+}
+
+SK_API void sk_lang_program_free(sk_lang_program *p) { delete p; }
 
 SK_API void sk_lang_free_outputs(sk_lang_tensor *outputs, size_t n)
 {

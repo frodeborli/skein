@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // SkeinLang's standard library (always available, no import; a file's own functions and imports shadow these names). Each definition is
 // the meaning and the interpreter's oracle. When a program is lowered onto libskein's graphs, a call that matches one of libskein's named
-// operations becomes that operation (silu, softmax, rms_norm, rope, attention), so a backend's kernel applies; the conformance suite checks
+// operations becomes that operation (silu, softmax, rms_norm, rope, attention, attention_kv), so a backend's kernel applies; the conformance suite checks
 // that the definition and the named operation agree (skeinlang/conformance/std_*.skein, interpreted and lowered).
 skein 1;
 
@@ -19,6 +19,7 @@ rmsNorm(x: [..., d], weight: [d], eps = 1e-6) => x * (1 / sqrt(mean(x * x, axis:
 
 // x @ w.T: a weight of [out, in] as checkpoints store it
 linear(x, w) => x @ w.T;
+transpose(x) => x.T;   // the last two axes swapped (reshape, permute and concat are built in: they need no definition)
 
 // the gated MLP of the Llama family: down(silu(gate(x)) * up(x))
 swiGlu(x, wGate, wUp, wDown) => (silu(x.linear(wGate)) * x.linear(wUp)).linear(wDown);
@@ -41,4 +42,24 @@ attention(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], causal = false) {
         let scores = qh @ k[kh].T * (1.0 / sqrt(d));
         yield softmax(blocked ? -inf : scores) @ v[kh];
     }
+}
+
+// attention of t new tokens at the positions pos .. pos + t - 1 over a key/value cache of a fixed capacity: the caches [cap, hk, d] (the keys
+// of every head of a position together), the new keys and values written at those positions first (one row each: cache[pos] = row), then
+// query i sees the cache's positions m <= pos + i, the others masked, so that shapes stay static whatever pos is. The result and the new
+// caches: { out: [hq, t, dv], k: [cap, hk, d], v: [cap, hk, dv] }
+attentionKv(q: [hq, t, d], k: [hk, t, d], v: [hk, t, dv], kCache: [cap, hk, d], vCache: [cap, hk, dv], pos) {
+    let kc = kCache;
+    let vc = vCache;
+    kc[pos + range(t)] = permute(k, [1, 0, 2]);
+    vc[pos + range(t)] = permute(v, [1, 0, 2]);
+    let ks = permute(kc, [1, 0, 2]);
+    let vs = permute(vc, [1, 0, 2]);
+    let kv = i64(floor(f64(range(hq)) / (hq / hk)));
+    let blocked = (pos + range(t)).unsqueeze(-1) < range(cap);
+    let out = foreach (zip(q, kv) as [qh, kh]) {
+        let scores = qh @ ks[kh].T * (1.0 / sqrt(d));
+        yield softmax(blocked ? -inf : scores) @ vs[kh];
+    };
+    { out: out, k: kc, v: vc }
 }

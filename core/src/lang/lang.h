@@ -125,6 +125,12 @@ struct RunOptions {
 };
 /* throws Error */
 std::vector<std::pair<std::string, HostTensor>> run(Module &m, const std::vector<std::pair<std::string, HostTensor>> &inputs, const RunOptions &opt);
+/* sk_lang_compile: the script lowered (opt.lower) for inputs of these dtypes and shapes (their values are not read), kept; each run binds new
+ * values of the same dtypes and shapes and runs the same graph (placed and planned at the first run) */
+struct Program;
+std::shared_ptr<Program> compile(std::unique_ptr<Module> m, const std::vector<std::pair<std::string, HostTensor>> &inputs, const RunOptions &opt);
+std::vector<std::pair<std::string, HostTensor>> run(Program &p, const std::vector<std::pair<std::string, HostTensor>> &inputs, std::vector<Diag> &diags);
+std::vector<Diag> compile_notes(Program &p);
 
 std::string diags_json(const std::vector<Diag> &d);
 

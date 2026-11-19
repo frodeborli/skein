@@ -651,6 +651,10 @@ bool allow_step(void *ctx, uint32_t step, uint32_t d)
 			std::sort(steps.begin(), steps.end());
 		}
 		build_sub(a->pl->prog, steps, outs, sp);
+		if ((be->b.flags & SK_BACKEND_CONST_PARAMS) && !a->pl->params.empty()) {   /* (the captured tensors, as the stage's compile() gets them: their values may decide) */
+			for (int32_t ps_i : sp.param_src) sp.params.push_back(a->pl->params[ps_i]);
+			sp.p.params = sp.params.data();
+		}
 		if ((be->b.flags & SK_BACKEND_STATIC_SHAPES) && !a->typ.empty())   /* (the sizes the plan assumes) */
 			for (size_t k = 0; k < sp.steps.size(); k++) {
 				sk_step &x = sp.steps[k];
@@ -1043,13 +1047,13 @@ sk_status build_stages(PPlan *pl)
 		char why[300] = "";
 		st->sub.p.matmul_precision = p->matmul_precision; st->sub.p.prefer = p->prefer; st->sub.p.deterministic = p->deterministic; st->sub.p.fused_kernels = p->fused_kernels;   /* (the whole program's resolved policy) */
 		st->sub.p.numerics = keeps_q8_1(p->numerics, p->prefer, st->be, st->t->device) ? (p->numerics == SK_NUMERICS_AUTO ? SK_NUMERICS_MIXED : p->numerics) : SK_NUMERICS_EXACT;
-		if (st->be->b.supports && !st->be->b.supports(st->be->b.state, &st->sub.p, why, sizeof why))
-			return pfail(SK_E_VALUE, "Stage %u of the placement (on %s) cannot run there: %s", si, st->t->name, why[0] ? why : "the backend does not support it");
-		if (st->be->b.flags & SK_BACKEND_CONST_PARAMS) {
+		if (st->be->b.flags & SK_BACKEND_CONST_PARAMS) {   /* (before supports(): a captured tensor's values may decide, as when the placement asked) */
 			st->sub.p.params = st->sub.params.data();
 			st->sub.p.param_paths = st->sub.param_paths.data();
 			st->sub.p.param_offsets = st->sub.param_offsets.data();
 		}
+		if (st->be->b.supports && !st->be->b.supports(st->be->b.state, &st->sub.p, why, sizeof why))
+			return pfail(SK_E_VALUE, "Stage %u of the placement (on %s) cannot run there: %s", si, st->t->name, why[0] ? why : "the backend does not support it");
 		clear_error();
 		auto tc = std::chrono::steady_clock::now();
 		sk_status cst = st->be->b.compile(st->be->b.state, &st->sub.p, ov.data(), ov.size(), &st->plan);

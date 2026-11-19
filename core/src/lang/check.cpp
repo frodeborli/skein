@@ -32,7 +32,7 @@ static const std::set<std::string> &builtins()
 		"zeros", "range", "zip", "bitcast",
 		/* views and selections (first axis by default) */
 		"rows", "columns", "tiles", "first", "last", "from", "firstElement", "lastElement", "reverse", "step", "unsqueeze",
-		"compress", "broadcastTo",
+		"compress", "broadcastTo", "reshape", "permute", "concat",
 		/* constants */
 		"inf", "nan", "pi", "e",
 	};

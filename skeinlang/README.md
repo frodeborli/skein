@@ -129,24 +129,30 @@ Sharing the walk means the lowering reports the interpreter's load and build err
 | standalone filters, predicates in brackets, `compress(mask from data)` | not lowered (length depends on the data) |
 | `bitcast`, `fma` | not lowered (interpreter only, by decision) |
 | functions, lambdas, records, arrays, loops over arrays | inlined / unrolled at build time |
-| `std.skein`'s `silu`, `softmax`, `rmsNorm`, `rope`, `attention` | named operations `silu`, `softmax`, `rms_norm`, `rope`, `attention` |
+| `std.skein`'s `silu`, `softmax`, `rmsNorm`, `rope`, `attention`, `attentionKv` | named operations `silu`, `softmax`, `rms_norm`, `rope`, `attention`, `attention_kv` |
+| `reshape`, `permute`, `concat`, `x.T` | `reshape`, `permute_dims`, `concat` |
+| `x[i] = rows` along the first axis | `update_slice` (one position known when building), `set_rows` (positions from the data) |
 
-On the conformance suite (round 72), every target gives the same picture, the Mac's ggml-metal included:
+On the conformance suite (round 73), every target gives the same picture, the Mac's ggml-metal included:
 
-- 159 of 173 cases lowered and agreeing with the interpreter;
+- 163 of 177 cases lowered and agreeing with the interpreter;
 - 12 not lowered (the decisions above);
 - 2 interpreter only, because their error is the merge check's.
 
-How the 159 cases ran differs by target:
+How the 163 cases ran differs by target:
 
 - reference and pjrt: entirely on the target;
-- ggml-cpu, ggml-cuda, ggml-vulkan and ggml-metal: 44 placed partly on `reference:cpu`, mostly Float64 inputs; FlashAttention
-  (Float32) runs wholly on the device.
+- ggml-cpu, ggml-cuda, ggml-vulkan and ggml-metal: 46 placed partly on `reference:cpu`, mostly Float64 inputs; FlashAttention
+  (Float32) runs wholly on the device. Round 73 moved two more: `fe19_reduction` (a sum of an Int64 input) and the new
+  `l44_int_f32_boundary`, whose integer results past 2^24 ggml can't prove exact (it computes integers in Float32), so they run on the
+  host; its `at` (up to 2^24 exactly) stays on the device.
 
 **Exposure**
 
-- Experimental C entry points in `core/include/skein.h`: `sk_lang_check()` and `sk_lang_run()`. They take named host tensors in and out,
-  and the options:
+- Experimental C entry points in `core/include/skein.h`: `sk_lang_check()` and `sk_lang_run()`, and (round 73) `sk_lang_compile()`,
+  `sk_lang_program_run()`, `sk_lang_program_free()`: a script checked, lowered and its graph made once for inputs of given names, dtypes and
+  shapes, then run any number of times with new values of the same inputs (no new lowering; the first run places and plans, later runs
+  reuse that plan). They take named host tensors in and out, and the options:
   - `merge_check=true`;
   - `lower=<target>`;
   - `bind.<input>=<path>` (round 72): a file bound to a script input. A `.json` file becomes a record of its values (null is left
@@ -160,7 +166,9 @@ How the 159 cases ran differs by target:
     the placement with its operations.
 - A CLI: `tools/skl/skl.cpp`, built as `tests/skl`, with the commands `check`, `run [--merge-check] [--lower <target>] [--bind
   <input>=<file>] [--policy <key>=<value>] [--explain]`, `generate` (greedy decoding: the script gives the next token's id from
-  `tokens`; `--tokens <ids> --steps <n>`) and `test [--lower <target>]`.
+  `tokens`; `--tokens <ids> --steps <n>`; with `--state <name>=<dtype>[<dims>]` and `--position <input>` (round 73): compiled twice with
+  `sk_lang_compile()`, for the prompt and for one token, each state an input of zeros at first and then the previous run's output of that
+  name, the position input the number of tokens before the run's; the loop stays in the host) and `test [--lower <target>]`.
 - There is no PHP API yet.
 
 ## The standard library (`std.skein`)
@@ -171,30 +179,48 @@ what the interpreter runs:
 - `silu(x)`, `softmax(x, axis)`, `rmsNorm(x, weight, eps)`, `linear(x, w)` (`x @ w.T`), `swiGlu(x, wGate, wUp, wDown)`;
 - `rope(x: [..., t, d], positions: [t], theta)`: rotation by halves, as Llama and Qwen have it;
 - `attention(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], causal)`: grouped heads (`hq` a multiple of `hk`), causal from the end
-  (the queries are the last `t` of `s` positions).
+  (the queries are the last `t` of `s` positions);
+- `attentionKv(q: [hq, t, d], k: [hk, t, d], v: [hk, t, dv], kCache: [cap, hk, d], vCache: [cap, hk, dv], pos)` (round 73): `t` new
+  tokens at the positions `pos .. pos + t - 1` over caches of a fixed capacity. The new keys and values are written first, one row a
+  position (`kc[pos + range(t)] = permute(k, [1, 0, 2])`), then query `i` sees the positions `m <= pos + i` and the others are masked, so
+  the shapes stay static whatever `pos` is. It gives `{ out: [hq, t, dv], k, v }`, the new caches. Lowered: libskein's `attention_kv`
+  (the positions layout, `cache_layout` 1);
+- `transpose(x)` (`x.T`). `reshape(x, [sizes])` (one size may be -1), `permute(x, [axes])` and `concat([xs], axis)` (round 73) are
+  built in: they lower to libskein's reshape, permute_dims and concat.
 
-A script's own function of the same name shadows it, with a warning. When lowered, the five that are named operations become those
+A script's own function of the same name shadows it, with a warning. When lowered, the six that are named operations become those
 operations (above), so a backend's kernels apply. The conformance cases `std_*.skein` check both ways against NumPy: interpreted
 they run the definitions, lowered they run the named operations, and both agree with the same expectation (on reference, ggml and pjrt
 in the round-72 gates).
 
 ## A model recipe (`models/qwen3.skein`)
 
-`models/qwen3.skein` is Qwen3 (dense) in SkeinLang: the next token's id after `tokens`, greedy, from the Hugging Face checkpoint and
-`config.json` bound as `w` and `cfg`. It computes in Float32, as skein-std's Generator does by default.
+`models/qwen3.skein` is Qwen3 (dense) in SkeinLang: `t` tokens at the positions `pos .. pos + t - 1` in, the next token's id (greedy)
+and the key/value caches `kc`, `vc` (Float32 `[layers, capacity, key heads, head dim]`) out, from the Hugging Face checkpoint and
+`config.json` bound as `w` and `cfg`. It computes in Float32, as skein-std's Generator does by default. Decoding (round 73): the prompt
+once (prefill, `pos` 0), then one token a run, the caches carried by the host between runs:
 
     skl generate --lower ggml-cuda:0 --policy deterministic=true --explain --bind w=$HOME/models/qwen3-0.6b \
-        --bind cfg=$HOME/models/qwen3-0.6b/config.json --tokens 151644,872,198,3838,374,279,6722,315,9625,30 --steps 8 skeinlang/models/qwen3.skein
+        --bind cfg=$HOME/models/qwen3-0.6b/config.json --state 'kc=f32[28,128,8,128]' --state 'vc=f32[28,128,8,128]' --position pos \
+        --tokens 151644,872,198,3838,374,279,6722,315,9625,30 --steps 64 skeinlang/models/qwen3.skein
 
-`models/generator.php` runs skein-std's Generator the same way (prefer 'accuracy', deterministic, Float32). The round-72 gate
-(`runs/r72/recipe.sh`) compares the two on ggml-cuda, ggml-vulkan and pjrt.
+`models/generator.php` runs skein-std's Generator the same way (prefer 'accuracy', deterministic, Float32). The round-73 gate
+(`runs/r73/recipe.sh`) generates 64 tokens on ggml-cuda, ggml-vulkan and pjrt and compares them with the Generator's: identical on all
+three. Per token after the first (round 73, RTX 3090): ggml-cuda 0.19 s (the Generator 0.10 s), ggml-vulkan 0.081 s (0.025 s), pjrt
+0.12 s (0.34 s). Slower than the Generator on ggml because:
 
-- **Prefill only.** Each step runs the whole sequence again, lowered and planned again. A key/value cache needs things the language
-  and the C entry points don't have yet (questions for Frode, below).
+- the caches are host tensors in and out of every run: 29 MB uploaded and 29 MB read back a token, and copied again through the C entry
+  points and the interpreter's host tensors (about half of the time a token on ggml-cuda is outside the graph's run). The Generator keeps
+  its cache on the device. Keeping a state on the device between runs (an output handed back as the next run's input where it is) is
+  the next step;
+- the graph is the recipe's operations as written (3439 steps: 652 reshapes, 421 permutes, 311 casts of the weights to Float32, the
+  position and mask arithmetic) where the Generator's graph is built for ggml (fused norms, its own cache writes).
+
 - **Llama** shares everything but the queries' and keys' norms and Llama 3's rope scaling (frequency factors). It isn't written yet:
   the recipe would need an optional record field (`if (w has q_norm)`) or two recipes, which is a language question.
-- **Head split and merge without reshape.** The language has no reshape, permute or concat. `heads()` and `merged()` are gathers
-  (`x.T[range(h).unsqueeze(-1) * d + range(d)].T`), which lower to `take`.
+- **Head split and merge** (round 73) are `permute(reshape(x, [t, h, d]), [1, 0, 2])` and its inverse; they were gathers
+  (`x.T[range(h).unsqueeze(-1) * d + range(d)].T`). The speed is the same (decode 0.2007 s a token with gathers, 0.2011 s with
+  reshape and permute on ggml-cuda): ggml makes both views or copies of the same size.
 
 ## The conformance suite (`conformance/`)
 
@@ -254,16 +280,12 @@ Open questions, with the conservative choice made:
    take the range.
 2. **The range desugaring ignores shadowing**: `x[a..b]` means the standard library's `from` and `first` even where a file defines its
    own.
-3. **Decode with a key/value cache** (round 72) is not written: prefill only. Two things are missing, and neither is a small step:
-   - a compiled program that stays: `sk_lang_run()` checks, lowers, places and compiles on every call (8 to 10 s a step for
-     qwen3-0.6b on ggml), so carrying a cache between calls would not make a step cheaper;
-   - the cache's shape in the language: a record per layer of `[h, max, d]` tensors as an input and an output, written with
-     `cache.k[pos] = k` at a position from the data. The bracket write lowers (`set_rows`), but the attention over the first `pos + 1`
-     rows needs a mask or a length from the data, which shapes can't carry.
-   The choice so far: wait for Frode's call on a persistent `sk_lang_compile()` and on masks versus lengths for caches.
+3. **Decode with a key/value cache** (decided, round 73): `sk_lang_compile()` keeps a lowered, planned program; the token loop stays in
+   the host; the caches are an input and an output of a fixed capacity, the position a scalar input; attention over the cache masks by
+   position (`attentionKv`), so shapes stay static. Lowered, `x[i] = v` of rows along the first axis is `update_slice` (one position known
+   when building) or `set_rows` (positions from the data), not a set of the flattened tensor.
 4. **Weight names** (round 72): a checkpoint binds as a record by its own dotted names, with no table. Hugging Face names fit the
    recipe as they are; a GGUF file's (`blk.3.attn_q.weight`) don't. A per-family table (C++ or a companion file next to the recipe)
    would map them; none exists yet.
-5. **Reshape, permute and concat** aren't in the language. The recipe splits and merges heads with gathers. Should the language get
-   `reshape` (or `split(axis, n)` / `merge(axes)`) so recipes read like the math?
+5. **Reshape, permute and concat** (decided, round 73): built in, as above; the names are provisional.
 6. **An optional record field** (Llama has no `q_norm`): no way to test for a field, so one recipe can't cover both families yet.

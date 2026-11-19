@@ -84,6 +84,169 @@ Bound::~Bound()
 	for (sk_expr *e : roots) release(e);
 }
 
+/* ---- the value ranges of integer steps (round 73) ---- */
+
+namespace {
+struct Rng { int64_t lo, hi; };
+bool dtype_bounds(int32_t dt, Rng &r)
+{
+	switch (dt) {
+	case SK_BOOL: r = { 0, 1 }; return true;
+	case SK_INT2: r = { -2, 1 }; return true;
+	case SK_INT4: r = { -8, 7 }; return true;
+	case SK_INT8: r = { INT8_MIN, INT8_MAX }; return true;
+	case SK_INT16: r = { INT16_MIN, INT16_MAX }; return true;
+	case SK_INT32: r = { INT32_MIN, INT32_MAX }; return true;
+	case SK_INT64: case SK_UINT64: r = { INT64_MIN, INT64_MAX }; return true;   /* (UInt64 past 2^63: no bound) */
+	case SK_UINT2: r = { 0, 3 }; return true;
+	case SK_UINT4: r = { 0, 15 }; return true;
+	case SK_UINT8: r = { 0, UINT8_MAX }; return true;
+	case SK_UINT16: r = { 0, UINT16_MAX }; return true;
+	case SK_UINT32: r = { 0, UINT32_MAX }; return true;
+	default: return false;
+	}
+}
+int64_t sat(__int128 v) { return v > INT64_MAX ? INT64_MAX : v < INT64_MIN ? INT64_MIN : (int64_t)v; }
+Rng mul(Rng a, Rng b)
+{
+	__int128 c[4] = { (__int128)a.lo * b.lo, (__int128)a.lo * b.hi, (__int128)a.hi * b.lo, (__int128)a.hi * b.hi };
+	__int128 lo = c[0], hi = c[0];
+	for (__int128 x : c) { lo = x < lo ? x : lo; hi = x > hi ? x : hi; }
+	return { sat(lo), sat(hi) };
+}
+int64_t mag(Rng a) { return std::max(a.lo == INT64_MIN ? INT64_MAX : std::llabs(a.lo), std::llabs(a.hi)); }
+}
+
+/* sk_step.has_range, lo, hi of every integer and Bool step of p: from shapes, literal values and dtype bounds, an integer CONSTANT by its bit length
+ * (scalars: the run's values, which the plan key says by the same buckets: constant_bucket) */
+void value_ranges(sk_step *steps, uint32_t n, const sk_scalar *scalars)
+{
+	for (uint32_t i = 0; i < n; i++) {
+		sk_step &s = steps[i];
+		Rng d, r;
+		if (s.has_range && (s.kind != SK_STEP_OP || (s.op == SKOP_CONSTANT && !scalars))) continue;   /* (a stage's operand from elsewhere, a constant of a stage: as they were) */
+		s.has_range = 0;
+		bool weak_int = s.kind == SK_STEP_OP && s.op == SKOP_CONSTANT && s.dtype < 0 && s.niv >= 2 && s.iv[1] == 1;   /* (a weak integer scalar) */
+		if (weak_int) d = { INT64_MIN, INT64_MAX };
+		else if (!dtype_bounds(s.dtype, d)) continue;
+		r = d;
+		auto R = [&](uint32_t j) -> Rng { const sk_step &o = steps[s.operands[j]]; if (o.has_range == 1) return { o.lo, o.hi }; Rng x; if (!dtype_bounds(o.dtype, x)) x = { INT64_MIN, INT64_MAX }; return x; };
+		auto known = [&](const sk_step &o, int64_t &cnt) { cnt = 1; if (o.ndim < 0) return false; for (int a = 0; a < o.ndim; a++) { if (o.dims[a] < 0) return false; cnt = sat((__int128)cnt * o.dims[a]); } return true; };
+		auto uni = [](Rng a, Rng b) { return Rng{ std::min(a.lo, b.lo), std::max(a.hi, b.hi) }; };
+		if (s.kind == SK_STEP_OP) switch (s.op) {
+		case SKOP_CONSTANT:
+			if (scalars) {
+				int64_t v = scalars[s.index].i;
+				if (s.dtype == SK_BOOL) break;
+				int k = 0;
+				for (uint64_t m = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v; m; m >>= 1) k++;
+				int64_t top = k >= 63 ? INT64_MAX : (((int64_t)1 << k) - 1);
+				r = v < 0 ? Rng{ -top, -1 } : Rng{ 0, top };
+			}
+			break;
+		case SKOP_FULL: if (s.niv > 0) r = { s.iv[s.niv - 1], s.iv[s.niv - 1] }; break;
+		case SKOP_ARANGE:
+			if (s.niv >= 6 && !s.iv[3] && !s.iv[5] && s.iv[4] > 0) { int64_t last = sat((__int128)s.iv[0] + (__int128)(s.iv[4] - 1) * s.iv[2]); r = { std::min(s.iv[0], last), std::max(s.iv[0], last) }; }
+			break;
+		case SKOP_DIM: { const sk_step &o = steps[s.operands[0]]; if (s.niv && s.iv[0] >= 0 && s.iv[0] < o.ndim && o.dims[s.iv[0]] >= 0) r = { o.dims[s.iv[0]], o.dims[s.iv[0]] }; else r = { 0, d.hi }; break; }
+		case SKOP_SHAPE_OF: { const sk_step &o = steps[s.operands[0]]; int64_t c; if (known(o, c) && o.ndim > 0) { r = { INT64_MAX, 0 }; for (int a = 0; a < o.ndim; a++) r = { std::min(r.lo, o.dims[a]), std::max(r.hi, o.dims[a]) }; } else r = { 0, d.hi }; break; }
+		case SKOP_RESHAPE: case SKOP_PERMUTE_DIMS: case SKOP_BROADCAST_TO: case SKOP_SLICE: case SKOP_FLIP: case SKOP_CONTIGUOUS: case SKOP_TAKE:
+		case SKOP_TOPK_VALUES: case SKOP_MAX: case SKOP_SHARD: case SKOP_CLAMP:
+			r = R(0); break;
+		case SKOP_PAD: r = R(0); if (s.niv) r = uni(r, { s.iv[s.niv - 1], s.iv[s.niv - 1] }); break;
+		case SKOP_UPDATE_SLICE: case SKOP_SCATTER_MAX: case SKOP_SCATTER_MIN: r = uni(R(0), R(s.op == SKOP_UPDATE_SLICE ? 1 : 2)); break;
+		case SKOP_SET_ROWS: r = uni(R(0), R(2)); break;
+		case SKOP_CONCAT: r = R(0); for (uint32_t j = 1; j < s.noperands; j++) r = uni(r, R(j)); break;
+		case SKOP_WHERE: {   /* where(a < b, ., .) of a branch that is a or b: that branch's values on its side of the comparison (clamp()'s decomposition) */
+			Rng t = R(1), e = R(2);
+			const sk_step &c = steps[s.operands[0]];
+			Rng cb;
+			if (c.kind == SK_STEP_OP && c.op == SKOP_LESS && c.noperands == 2 && dtype_bounds(steps[c.operands[0]].dtype, cb) && steps[c.operands[0]].dtype != SK_BOOL) {
+				int32_t l = c.operands[0], g = c.operands[1];
+				auto Rs = [&](int32_t k) -> Rng { const sk_step &o = steps[k]; if (o.has_range == 1) return { o.lo, o.hi }; Rng x; if (!dtype_bounds(o.dtype, x)) x = { INT64_MIN, INT64_MAX }; return x; };
+				Rng L = Rs(l), G = Rs(g);
+				if (s.operands[1] == l) t = { t.lo, std::min(t.hi, sat((__int128)G.hi - 1)) };   /* (l < g: l <= g - 1) */
+				if (s.operands[1] == g) t = { std::max(t.lo, sat((__int128)L.lo + 1)), t.hi };
+				if (s.operands[2] == l) e = { std::max(e.lo, G.lo), e.hi };                        /* (l >= g) */
+				if (s.operands[2] == g) e = { e.lo, std::min(e.hi, L.hi) };
+			}
+			r = t.lo > t.hi ? e : e.lo > e.hi ? t : uni(t, e);
+			break;
+		}
+		case SKOP_MAXIMUM: { Rng a = R(0), b = R(1); r = { std::max(a.lo, b.lo), std::max(a.hi, b.hi) }; break; }
+		case SKOP_TOPK_INDICES: { const sk_step &o = steps[s.operands[0]]; if (s.niv >= 2 && s.iv[1] >= 0 && s.iv[1] < o.ndim && o.dims[s.iv[1]] > 0) r = { 0, o.dims[s.iv[1]] - 1 }; break; }
+		case SKOP_CAST: { const sk_step &o = steps[s.operands[0]]; Rng a; if ((o.has_range || dtype_bounds(o.dtype, a)) && o.dtype != SK_FLOAT64) { a = R(0); if (a.lo >= d.lo && a.hi <= d.hi) r = a; } break; }
+		case SKOP_NEG: { Rng a = R(0); r = { sat(-(__int128)a.hi), sat(-(__int128)a.lo) }; break; }
+		case SKOP_ADD: { Rng a = R(0), b = R(1); r = { sat((__int128)a.lo + b.lo), sat((__int128)a.hi + b.hi) }; break; }
+		case SKOP_SUB: { Rng a = R(0), b = R(1); r = { sat((__int128)a.lo - b.hi), sat((__int128)a.hi - b.lo) }; break; }
+		case SKOP_MUL: r = mul(R(0), R(1)); break;
+		case SKOP_SUM: { int64_t c; const sk_step &o = steps[s.operands[0]], &q = s; int64_t co; if (known(o, co) && known(q, c) && c > 0) { Rng a = mul(R(0), { co / c, co / c }); r = { std::min<int64_t>(0, a.lo), std::max<int64_t>(0, a.hi) }; } break; }
+		case SKOP_MATMUL: { const sk_step &o = steps[s.operands[0]]; if (o.ndim >= 1 && o.dims[o.ndim - 1] >= 0) { Rng p = mul(mul(R(0), R(1)), { o.dims[o.ndim - 1], o.dims[o.ndim - 1] }); r = { std::min<int64_t>(0, p.lo), std::max<int64_t>(0, p.hi) }; } break; }
+		case SKOP_FLOOR_DIVIDE: { Rng a = R(0), b = R(1); int64_t m = mag(a); r = a.lo >= 0 && b.lo >= 0 ? Rng{ 0, a.hi } : Rng{ -m, m }; break; }
+		case SKOP_REMAINDER: case SKOP_FMOD: { Rng a = R(0), b = R(1); int64_t m = mag(b); m = m > 0 ? m - 1 : 0; r = a.lo >= 0 && b.lo >= 0 ? Rng{ 0, std::min(m, a.hi) } : Rng{ -m, m }; break; }
+		case SKOP_LESS: case SKOP_EQUAL: r = { 0, 1 }; break;
+		case SKOP_BITWISE_AND: { Rng a = R(0), b = R(1); if (a.lo >= 0 && b.lo >= 0) r = { 0, std::min(a.hi, b.hi) }; else if (a.lo >= 0) r = { 0, a.hi }; else if (b.lo >= 0) r = { 0, b.hi }; break; }
+		case SKOP_BITWISE_OR: case SKOP_BITWISE_XOR: { Rng a = R(0), b = R(1); if (a.lo >= 0 && b.lo >= 0) { uint64_t m = (uint64_t)std::max(a.hi, b.hi), t = 1; while (t <= m && t < ((uint64_t)1 << 62)) t <<= 1; r = { 0, (int64_t)(t - 1) }; if (t >= ((uint64_t)1 << 62)) r = d; } break; }
+		case SKOP_SCATTER_ADD: { Rng x = R(0), u = R(2); int64_t m; if (known(steps[s.operands[2]], m)) { Rng a = mul(u, { m, m }); r = { sat((__int128)x.lo + std::min<int64_t>(0, a.lo)), sat((__int128)x.hi + std::max<int64_t>(0, a.hi)) }; } break; }
+		default: break;
+		}
+		if (r.lo > r.hi) r = d;
+		s.has_range = r.lo < d.lo || r.hi > d.hi ? 2 : 1;   /* (2: past the dtype, the result wraps; lo, hi the arithmetic's own values) */
+		s.lo = r.lo; s.hi = r.hi;
+	}
+}
+
+void host_value_ranges(const sk_program *p, int64_t bound, int32_t *has, int64_t *lo, int64_t *hi)
+{
+	std::vector<sk_step> st(p->steps, p->steps + p->nsteps);
+	for (sk_step &s : st) {
+		if (s.kind == SK_STEP_OP && s.op != SKOP_CONSTANT) { s.has_range = 0; continue; }
+		if (s.kind == SK_STEP_INPUT && s.has_range == 1 && (s.lo <= INT32_MIN || s.hi >= INT32_MAX) && bound > 0) { s.lo = std::max(s.lo, -bound); s.hi = std::min(s.hi, bound); }
+		/* a captured integer tensor in host memory (a backend whose plans are of the captured memory, SK_BACKEND_CONST_PARAMS: p->params): its values */
+		const DLManagedTensorVersioned *t = s.kind == SK_STEP_PARAM && p->params && s.index >= 0 && (uint32_t)s.index < p->nparams ? p->params[s.index] : nullptr;
+		if (t && s.has_range == 1 && (t->dl_tensor.device.device_type == kDLCPU || t->dl_tensor.device.device_type == kDLCUDAHost) && t->dl_tensor.dtype.lanes == 1
+		    && (t->dl_tensor.dtype.code == kDLInt || t->dl_tensor.dtype.code == kDLUInt) && (t->dl_tensor.dtype.bits == 8 || t->dl_tensor.dtype.bits == 16 || t->dl_tensor.dtype.bits == 32 || t->dl_tensor.dtype.bits == 64)) {
+			const DLTensor &d = t->dl_tensor;
+			int64_t n = 1;
+			bool dense = true;
+			for (int a = 0; a < d.ndim; a++) n *= d.shape[a];
+			if (d.strides) for (int a = d.ndim - 1, want = 1; a >= 0; want *= (int)d.shape[a], a--) if (d.shape[a] != 1 && d.strides[a] != want) dense = false;
+			if (dense && n > 0 && n <= ((int64_t)1 << 24)) {
+				const uint8_t *b = (const uint8_t *)d.data + d.byte_offset;
+				bool u = d.dtype.code == kDLUInt;
+				int64_t lo = INT64_MAX, hi = INT64_MIN;
+				for (int64_t q = 0; q < n; q++) {
+					int64_t v;
+					switch (d.dtype.bits) {
+					case 8: v = u ? (int64_t)((const uint8_t *)b)[q] : (int64_t)((const int8_t *)b)[q]; break;
+					case 16: v = u ? (int64_t)((const uint16_t *)b)[q] : (int64_t)((const int16_t *)b)[q]; break;
+					case 32: v = u ? (int64_t)((const uint32_t *)b)[q] : (int64_t)((const int32_t *)b)[q]; break;
+					default: v = u && ((const uint64_t *)b)[q] > (uint64_t)INT64_MAX ? INT64_MAX : ((const int64_t *)b)[q]; break;
+					}
+					lo = std::min(lo, v); hi = std::max(hi, v);
+				}
+				s.lo = lo; s.hi = hi;
+			}
+		}
+	}
+	value_ranges(st.data(), p->nsteps, nullptr);
+	for (uint32_t i = 0; i < p->nsteps; i++) { has[i] = st[i].has_range; lo[i] = st[i].lo; hi[i] = st[i].hi; }
+}
+
+/* the plan key's part of an integer CONSTANT's value: its sign and bit length, which value_ranges() reads */
+static void constant_buckets(const Prog &prog, const std::vector<sk_scalar> &scalars, std::string &key)
+{
+	for (const sk_step &s : prog.steps) {
+		if (s.kind != SK_STEP_OP || s.op != SKOP_CONSTANT || s.dtype == SK_BOOL || (size_t)s.index >= scalars.size()) continue;
+		Rng d;
+		if (s.dtype < 0 ? !(s.niv >= 2 && s.iv[1] == 1) : !dtype_bounds(s.dtype, d)) continue;
+		int64_t v = scalars[s.index].i;
+		int k = 0;
+		for (uint64_t m = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v; m; m >>= 1) k++;
+		key.push_back((char)(k + (v < 0 ? 64 : 0)));
+	}
+}
+
 /* ---- building a program ---- */
 
 Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges)
@@ -216,6 +379,7 @@ Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim
 		}
 	}
 	prog->ranges = ranges;
+	value_ranges(prog->steps.data(), (uint32_t)prog->steps.size(), b->scalars.empty() ? nullptr : b->scalars.data());
 	prog->p.nsteps = (uint32_t)prog->steps.size();
 	prog->p.steps = prog->steps.data();
 	prog->p.nparams = (uint32_t)b->params.size();
@@ -245,6 +409,7 @@ Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim
 	}
 	for (const sk_dim_range &r : prog->ranges) { b->key.append(r.name); b->key.push_back(0); b->key.append((const char *)&r.min, 24); }
 	b->key.append(extkeys);
+	constant_buckets(*prog, b->scalars, b->key);
 	b->prog = prog;
 	return b.release();
 }
@@ -763,7 +928,14 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		auto it = ctx->plans->m.find(key);
 		if (it != ctx->plans->m.end()) { it->second->hits++; return it->second; }
 	}
-	if (!supports(be, front ? lookup_front_program(front.get()) : &prog->p, why, sizeof why)) {   /* (with a front: what the backend compiles, without the lookups) */
+	bool asked;
+	{   /* (a backend that may bake the captured tensors sees them when asked too: their values may decide, e.g. ggml's integer ranges) */
+		sk_program *ap = front ? (sk_program *)lookup_front_program(front.get()) : &prog->p;
+		if (be->b.flags & SK_BACKEND_CONST_PARAMS) ap->params = front ? lookup_front_params(front.get()) : prog->params.data();
+		asked = supports(be, ap, why, sizeof why);
+		ap->params = nullptr;
+	}
+	if (!asked) {   /* (with a front: what the backend compiles, without the lookups) */
 		for (const sk_step &s : prog->steps) {
 			if (s.kind == SK_STEP_OP && s.op == SKOP_EXTERNAL) {
 				char why[200];
@@ -1266,6 +1438,7 @@ static std::shared_ptr<Compiled> specialised(sk_graph *g, Bound *b, BackendRec *
 		}
 		if (!sp->spec_ivs[i].empty()) { s.iv = sp->spec_ivs[i].data(); s.niv = (uint32_t)sp->spec_ivs[i].size(); }
 	}
+	value_ranges(sp->steps.data(), (uint32_t)sp->steps.size(), b->scalars.empty() ? nullptr : b->scalars.data());   /* (the dimensions known now) */
 	sp->p.steps = sp->steps.data();
 	std::vector<std::string> opts = graph_options(g);
 	std::string key = g->opt_key;

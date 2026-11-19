@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// skl generate's compiled decode (round 73: sk_lang_compile, a state carried between runs, the position an input): the tokens written into a
+// cache of 8 rows at pos .. pos + t - 1, the next token their sum. From 1, 2: 3, 6, 12, 24
+skein 1;
+(tokens: i64[t], pos: i64, c: f32[8]) => {
+    let k = c;
+    k[pos + range(t)] = f32(tokens);
+    { next: i64(sum(k)), c: k }
+}

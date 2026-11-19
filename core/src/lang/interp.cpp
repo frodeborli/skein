@@ -260,6 +260,7 @@ struct Interp {
 	/* lowering (RunOptions::lower): the program built as one graph of libskein expressions, then run on a backend */
 	bool lowering = false;
 	std::vector<int64_t> loops;        /* the sizes of the batched loops around the code being built: their axes lead every value inside */
+	bool compile_only = false;         /* sk_lang_compile: the lowered program built, not run */
 	int lb = 0;                        /* prim(): the loop axes in front of its operands, for builds that name axes */
 	std::vector<Ten> path;             /* the conditions of the symbolic ifs around the code being built (each the conjunction so far) */
 	struct Check { Diag d; Ref bad, val; std::function<std::string(int64_t)> msg; };
@@ -274,7 +275,7 @@ struct Interp {
 		if (sk_context_create(nullptr, &ctx) != SK_OK) throw Error{ { "error", "build", "", 0, 0, "cannot create a libskein context" } };
 		B.reset(new Builder(ctx));
 	}
-	~Interp() { B.reset(); if (ctx) sk_context_release(ctx); }
+	~Interp() { release_lowered(); B.reset(); if (ctx) sk_context_release(ctx); }
 
 	[[noreturn]] void fail(const char *phase, const Node *n, const std::string &msg)
 	{
@@ -1085,6 +1086,73 @@ struct Interp {
 			if (r.sym) { std::vector<int64_t> s2 = r.batch; s2.insert(s2.end(), r.shape.begin(), r.shape.end()); r.sym = reshape(r.sym, s2); }
 			return Value::tensor(r);
 		}
+		if (f == "reshape") {   /* reshape(x, [sizes]): row-major, one size may be -1 (what the others leave) */
+			only(at, f, a, 2, 2, {});
+			if (a.pos[0].t != Value::Tensor) fail("build", at, "reshape() needs a tensor, got " + describe(a.pos[0]));
+			const Ten &x = a.pos[0].ten;
+			if (x.mask) not_lowered(at, "reshape() of a conditional yield (its length depends on the data)");
+			std::vector<int64_t> s;
+			const Value &sv = a.pos[1];
+			if (sv.t == Value::Arr) for (const Value &v : *sv.arr) s.push_back(int_arg(at, v, "reshape(shape)"));
+			else fail("build", at, "reshape(x, shape): the shape must be an array of sizes, got " + describe(sv));
+			int64_t known = 1, free_ = -1;
+			for (size_t k = 0; k < s.size(); k++) {
+				if (s[k] == -1 && free_ < 0) { free_ = (int64_t)k; continue; }
+				if (s[k] < 0) fail("build", at, "reshape(): a size " + std::to_string(s[k]) + " (only one size may be -1)");
+				known *= s[k];
+			}
+			if (free_ >= 0) { if (known == 0 || x.n() % known) fail("build", at, "reshape(): " + describe(a.pos[0]) + " has " + std::to_string(x.n()) + " elements, which " + shape_str(s) + " cannot hold"); s[(size_t)free_] = x.n() / known; known *= s[(size_t)free_]; }
+			if (known != x.n()) fail("build", at, "reshape(): " + describe(a.pos[0]) + " has " + std::to_string(x.n()) + " elements, " + shape_str(s) + " holds " + std::to_string(known));
+			Ten r = x;
+			r.shape = s;
+			if (r.sym) r.sym = reshape(r.sym, cat(r.batch, s));
+			return Value::tensor(r);
+		}
+		if (f == "permute") {   /* permute(x, [axes]): axis k of the result is axis axes[k] of x */
+			only(at, f, a, 2, 2, {});
+			if (a.pos[0].t != Value::Tensor) fail("build", at, "permute() needs a tensor, got " + describe(a.pos[0]));
+			size_t nd = a.pos[0].ten.shape.size();
+			std::vector<int64_t> p;
+			if (a.pos[1].t == Value::Arr) for (const Value &v : *a.pos[1].arr) p.push_back(int_arg(at, v, "permute(axes)"));
+			else fail("build", at, "permute(x, axes): the axes must be an array, got " + describe(a.pos[1]));
+			std::vector<bool> seen(nd, false);
+			if (p.size() != nd) fail("build", at, "permute(): " + std::to_string(p.size()) + " axes for " + describe(a.pos[0]));
+			for (int64_t &ax : p) {
+				if (ax < -(int64_t)nd || ax >= (int64_t)nd) fail("build", at, "permute(): axis " + std::to_string(ax) + " is out of range for " + describe(a.pos[0]));
+				if (ax < 0) ax += (int64_t)nd;
+				if (seen[(size_t)ax]) fail("build", at, "permute(): axis " + std::to_string(ax) + " twice");
+				seen[(size_t)ax] = true;
+			}
+			return prim(at, { a.pos[0] }, [&](std::vector<Opd> &op) { std::vector<int64_t> q; for (int i = 0; i < lb; i++) q.push_back(i); for (int64_t x : p) q.push_back(x + lb); return B->permute(op[0].e, q); }, false);
+		}
+		if (f == "concat") {   /* concat([a, b, ...], axis: 0): the tensors joined along an axis; the other sizes equal */
+			only(at, f, a, 1, 1, { "axis" });
+			if (a.pos[0].t != Value::Arr || a.pos[0].arr->empty()) fail("build", at, "concat() takes an array of tensors, got " + describe(a.pos[0]));
+			const std::vector<Value> &xs = *a.pos[0].arr;
+			for (const Value &v : xs) if (v.t != Value::Tensor) fail("build", at, "concat(): an element is " + describe(v) + ", not a tensor");
+			const Ten &x0 = xs[0].ten;
+			int64_t ax = axis_arg(at, a, x0.shape.size(), 0);
+			for (const Value &v : xs) {
+				if (v.ten.mask) not_lowered(at, "concat() of a conditional yield (its length depends on the data)");
+				if (v.ten.dt != x0.dt) fail("build", at, "concat(): " + describe(v) + " and " + describe(xs[0]) + " (conversion is explicit)");
+				bool ok = v.ten.shape.size() == x0.shape.size();
+				for (size_t k = 0; ok && k < x0.shape.size(); k++) if ((int64_t)k != ax && v.ten.shape[k] != x0.shape[k]) ok = false;
+				if (!ok) fail("build", at, "concat() along axis " + std::to_string(ax) + ": " + describe(xs[0]) + " and " + describe(v) + " differ on another axis");
+			}
+			bool sym = false;
+			std::vector<int64_t> bt;
+			for (const Value &v : xs) if (v.ten.sym) { sym = true; bt = batch_of(bt, v.ten.batch); }
+			if (!sym) return prim(at, xs, [&](std::vector<Opd> &op) { std::vector<Ref> r; for (Opd &o : op) r.push_back(o.e); return B->concat(r, ax); }, false);
+			std::vector<Ref> parts;
+			for (const Value &v : xs) {   /* (each with the loops' axes of all: broadcast where it is the same for every element) */
+				Ten t = to_sym(v.ten);
+				std::vector<int64_t> tb = t.batch;
+				tb.resize(bt.size(), 1);
+				Ref e = reshape(expr_of(t), cat(tb, t.shape));
+				parts.push_back(bcast(e, cat(bt, t.shape)));
+			}
+			return Value::tensor(of_expr(B->concat(parts, ax + (int64_t)bt.size()), bt.size()));
+		}
 		if (f == "compress") {
 			only(at, f, a, 2, 2, {});
 			const Value &x = a.pos[0], &mask = a.pos[1];
@@ -1415,6 +1483,48 @@ struct Interp {
 		if (root.t != Value::Tensor) fail("build", t, std::string("cannot assign through brackets into ") + kind_name(root));
 		if (lowering && root.ten.sym && t->k == K::Index && t->x == top && t->v.size() == 1 && t->v[0]->k == K::At && t->v[0]->x->k == K::Lambda)
 			return assign_pred(n, env, p, root.ten, v, op, t->v[0]);
+		/* lowering: x[i] = v of rows along the first axis (a cache's rows: cache[pos + range(t)] = rows): update_slice for one position known
+		 * when building, set_rows for positions; not a set of the flattened x at element offsets (round 73: set_rows of a [layers, cap, hk, d]
+		 * cache at 131072 offsets compares every offset with every element) */
+		if (lowering && op.empty() && t->k == K::Index && t->x == top && t->v.size() == 1 && t->v[0]->k == K::At && axes_of(t->v[0]) == 1 && t->v[0]->x->k != K::Lambda
+		    && root.ten.batch.empty() && !root.ten.shape.empty() && !root.ten.mask && (v.t != Value::Tensor || (v.ten.batch.empty() && !v.ten.mask))) {
+			int64_t len = root.ten.shape[0];
+			last_len.push_back(len);
+			Value pv = eval(t->v[0]->x, env);
+			last_len.pop_back();
+			std::vector<int64_t> rest(root.ten.shape.begin() + 1, root.ten.shape.end());
+			Ten r0 = to_sym(root.ten);
+			if (pv.t == Value::Num && pv.isint && pv.i >= 0 && pv.i < len) {
+				Ten val = to_sym(conform(n, v, root.ten.dt, rest, "the assigned value"));
+				std::vector<bld::Item> st(root.ten.shape.size(), bld::Item((int64_t)0));
+				st[0] = bld::Item(pv.i);
+				Ref nr = B->update_slice(expr_of(r0), reshape(expr_of(val), cat({ 1 }, rest)), st);
+				place_set(n, env, p, Value::tensor(of_expr(nr, 0)));
+				return Value::tensor(val);
+			}
+			if (pv.t == Value::Tensor && is_int(pv.ten.dt) && pv.ten.batch.empty() && !pv.ten.mask && pv.ten.shape.size() == 1) {
+				Ten idx = pv.ten;
+				int64_t m = idx.shape[0];
+				if (idx.sym) {
+					if (idx.dt != SK_INT64) idx = prim(t, { pv }, [&](std::vector<Opd> &o) { return B->cast(o[0], SK_INT64); }).ten;
+					idx.weak = false;
+					check_positions(t->v[0], idx, len);
+					Ref cnt = B->apply("scatter_add", { Opd(B->full({ bld::Item(len) }, Opd((int64_t)0), SK_INT64)), Opd(expr_of(idx)), Opd(B->full({ bld::Item(m) }, Opd((int64_t)1), SK_INT64)) }, { Builder::a_int("axis", 0) });
+					add_check(n, of_expr(B->less(Opd((int64_t)1), Opd(cnt)), 0), Ten(), [](int64_t) { return std::string("x[...] = v selects one position twice: plain assignment needs distinct positions (op= combines duplicates)"); });
+				} else {
+					std::set<int64_t> seen;
+					for (int64_t k = 0; k < m; k++) {
+						int64_t q = geti(idx, k);
+						if (q < 0 || q >= len) { offsets(n, root.ten, t->v, env); break; }   /* (its error) */
+						if (!seen.insert(q).second) fail("run", n, "x[...] = v selects one position twice: plain assignment needs distinct positions (op= combines duplicates)");
+					}
+				}
+				Ten val = to_sym(conform(n, v, root.ten.dt, cat({ m }, rest), "the assigned value"));
+				Ref nr = B->apply("set_rows", { Opd(expr_of(r0)), Opd(expr_of(to_sym(idx))), Opd(expr_of(val)) });
+				place_set(n, env, p, Value::tensor(of_expr(nr, 0)));
+				return Value::tensor(val);
+			}
+		}
 		Ten off = chain_offsets(t, top, root.ten, env);
 		if (lowering && (root.ten.sym || off.sym || (v.t == Value::Tensor && v.ten.sym))) {
 			if (op.empty() && !off.sym) {
@@ -2887,6 +2997,22 @@ struct Interp {
 			auto r4 = [&](const Ten &t) { return reshape(expr_of(t), { 1, t.shape[0], t.shape[1], t.shape[2] }); };
 			Ref a = B->apply("attention", { Opd(r4(x->ten)), Opd(r4(k->ten)), Opd(r4(v->ten)) }, { Builder::a_bool("causal", c->b) });
 			out = Value::tensor(of_expr(reshape(a, { x->ten.shape[0], x->ten.shape[1], v->ten.shape[2] }), 0));
+		} else if (f == "attentionKv") {   /* attention_kv with the positions layout (cache_layout 1): q, k, v as [1, t, heads * d], the caches [1, cap, hk, d] */
+			const Value *k = get("k"), *v = get("v"), *kc = get("kCache"), *vc = get("vCache"), *p = get("pos");
+			if (!flt(x = get("q")) || !flt(k) || !flt(v) || !flt(kc) || !flt(vc) || !p || p->t != Value::Tensor || !is_int(p->ten.dt) || p->ten.mask || p->ten.weak) return false;
+			for (const Value *t : { x, k, v, kc, vc }) if (!t->ten.batch.empty() || t->ten.shape.size() != 3 || t->ten.dt != x->ten.dt) return false;
+			if (!p->ten.batch.empty() || p->ten.n() != 1) return false;
+			int64_t hq = x->ten.shape[0], t = x->ten.shape[1], d = x->ten.shape[2], hk = k->ten.shape[0], dv = v->ten.shape[2], cap = kc->ten.shape[0];
+			if (d != dv || k->ten.shape[2] != d || hq % hk || kc->ten.shape[1] != hk || kc->ten.shape[2] != d || vc->ten.shape != kc->ten.shape || v->ten.shape[0] != hk || k->ten.shape[1] != t || v->ten.shape[1] != t) return false;
+			auto merged = [&](const Ten &a, int64_t h) { return reshape(B->permute(expr_of(a), { 1, 0, 2 }), { 1, t, h * d }); };
+			Ref pos = reshape(expr_of(to_sym(p->ten)), { 1 });
+			if (p->ten.dt != SK_INT64) pos = B->cast(Opd(pos), SK_INT64);
+			std::vector<Ref> r = B->apply_n("attention_kv", { Opd(merged(x->ten, hq)), Opd(merged(k->ten, hk)), Opd(merged(v->ten, hk)), Opd(reshape(expr_of(to_sym(kc->ten)), { 1, cap, hk, d })),
+			                                  Opd(reshape(expr_of(to_sym(vc->ten)), { 1, cap, hk, d })), Opd(pos) },
+			                                { Builder::a_int("heads", hq), Builder::a_int("kv_heads", hk), Builder::a_int("cache_layout", 1) }, 3);
+			Ref o = B->permute(reshape(r[0], { t, hq, d }), { 1, 0, 2 });
+			out = Value::record({ { "out", Value::tensor(of_expr(o, 0)) }, { "k", Value::tensor(of_expr(reshape(r[1], { cap, hk, d }), 0)) },
+			                      { "v", Value::tensor(of_expr(reshape(r[2], { cap, hk, d }), 0)) } });
 		} else return false;
 		named_used[f]++;
 		return true;
@@ -2911,26 +3037,42 @@ struct Interp {
 		return &x->t;
 	}
 
-	std::vector<std::pair<std::string, HostTensor>> run_lowered(Node *at, const std::vector<std::pair<std::string, Ten>> &outs, const std::vector<Ref> &inputs,
-	                                                            const std::vector<std::pair<std::string, HostTensor>> &host)
+	/* ---- the lowered program: built once (prepare_lowered), run with each input binding (run_prepared; sk_lang_compile runs it many times) ---- */
+	struct Lowered {
+		sk_graph *g = nullptr, *gp = nullptr;   /* the graph; the graph on its target, with the policy (made at the first run) */
+		bool split = false;                     /* placed over the ggml device and reference:cpu */
+		std::vector<std::string> names;         /* the outputs, then each run check's two */
+		size_t nout = 0;
+		Node *at = nullptr;
+	} L;
+	void release_lowered() { if (L.gp) sk_graph_release(L.gp); if (L.g) sk_graph_release(L.g); L.gp = L.g = nullptr; }
+
+	void prepare_lowered(Node *at, const std::vector<std::pair<std::string, Ten>> &outs, const std::vector<Ref> &inputs)
 	{
-		std::vector<std::string> names;
 		std::vector<Ref> exprs;
-		for (auto &o : outs) { names.push_back(o.first); exprs.push_back(expr_of(o.second)); }
+		L.at = at; L.nout = outs.size(); L.names.clear();
+		for (auto &o : outs) { L.names.push_back(o.first); exprs.push_back(expr_of(o.second)); }
 		for (size_t k = 0; k < checks.size(); k++) {
-			names.push_back("__check" + std::to_string(k) + "_bad"); exprs.push_back(checks[k].bad);
-			names.push_back("__check" + std::to_string(k) + "_val"); exprs.push_back(checks[k].val);
+			L.names.push_back("__check" + std::to_string(k) + "_bad"); exprs.push_back(checks[k].bad);
+			L.names.push_back("__check" + std::to_string(k) + "_val"); exprs.push_back(checks[k].val);
 		}
 		std::vector<sk_named_expr> ne;
-		for (size_t k = 0; k < names.size(); k++) ne.push_back({ names[k].c_str(), exprs[k].p });
+		for (size_t k = 0; k < L.names.size(); k++) ne.push_back({ L.names[k].c_str(), exprs[k].p });
 		std::vector<sk_expr *> ins;
 		for (const Ref &r : inputs) ins.push_back(r.p);
+		if (sk_graph_create(ctx, ne.data(), ne.size(), ins.data(), ins.size(), &L.g) != SK_OK) {
+			const sk_error *e = sk_last_error();
+			fail("run", at, "the lowered program does not build on " + opt.lower + ": " + (e && e->message ? e->message : "failed"));
+		}
+	}
+
+	std::vector<std::pair<std::string, HostTensor>> run_prepared(const std::vector<std::pair<std::string, HostTensor>> &host)
+	{
+		Node *at = L.at;
 		auto failed = [&](const char *what) {
 			const sk_error *e = sk_last_error();
 			fail("run", at, std::string(what) + " on " + opt.lower + ": " + (e && e->message ? e->message : "failed"));
 		};
-		sk_graph *g = nullptr;
-		if (sk_graph_create(ctx, ne.data(), ne.size(), ins.data(), ins.size(), &g) != SK_OK) failed("the lowered program does not build");
 		/* the target; a ggml device that can't hold a step (Float64, integer bit operations ...) runs the graph placed over it and the host
 		 * (reference:cpu), and the diagnostics say so */
 		auto on = [&](bool split, sk_graph **out) {
@@ -2946,21 +3088,20 @@ struct Interp {
 			std::vector<const char *> pol;
 			for (const std::string &x : pv) pol.push_back(x.c_str());
 			sk_graph *gb = nullptr;
-			bool ok = sk_graph_with_backend(g, &spec, &gb) == SK_OK && sk_graph_with_policy(gb, pol.data(), pol.size(), out) == SK_OK;
+			bool ok = sk_graph_with_backend(L.g, &spec, &gb) == SK_OK && sk_graph_with_policy(gb, pol.data(), pol.size(), out) == SK_OK;
 			if (gb) sk_graph_release(gb);
 			return ok;
 		};
-		sk_graph *gp = nullptr;
-		bool ok = on(false, &gp);
 		std::vector<sk_binding> binds;
 		std::vector<DLManagedTensorVersioned *> held;
+		struct Release { std::vector<DLManagedTensorVersioned *> &h; ~Release() { for (auto *x : h) x->deleter(x); } } rel{ held };   /* (an output may be a view of an input) */
 		for (auto &h : host) {
 			held.push_back(host_dl(h.second));
 			sk_binding b; memset(&b, 0, sizeof b);
 			b.name = h.first.c_str(); b.value.kind = SK_VALUE_TENSOR; b.value.u.tensor = held.back();
 			binds.push_back(b);
 		}
-		std::vector<DLManagedTensorVersioned *> res(names.size(), nullptr);
+		std::vector<DLManagedTensorVersioned *> res(L.names.size(), nullptr);
 		/* explain=true: which standard-library calls became named operations, and the operations of each stage of the placement */
 		auto explain = [&](sk_graph *gx) {
 			if (!opt.explain) return;
@@ -2988,28 +3129,34 @@ struct Interp {
 				}
 			}
 			sk_free_string(pj);
+			char *sj = nullptr;   /* (a graph on one device has no placement: its compiled plans) */
+			if (msg.find("; stage ") == std::string::npos && sk_graph_stats(gx, &sj) == SK_OK && sj) msg += std::string("; the plans: ") + sj;
+			sk_free_string(sj);
 			Diag d = diag_at(at, "run", msg);
 			d.severity = "info";
 			notes.push_back(d);
 		};
-		sk_status st = ok ? sk_run_sync(gp, binds.data(), binds.size(), nullptr, res.data(), res.size()) : SK_E_VALUE;
-		if (st == SK_OK) explain(gp);
-		if (gp) sk_graph_release(gp);
-		gp = nullptr;
-		if (st != SK_OK && opt.lower != "reference" && opt.lower != "pjrt" && strstr(sk_last_error()->message ? sk_last_error()->message : "", "cannot run this graph")) {
-			std::string why = sk_last_error()->message;
-			size_t a = why.find("cannot run this graph: "), b2 = why.find(". To run it anyway");
-			why = a == std::string::npos ? why : why.substr(a + 23, b2 == std::string::npos ? std::string::npos : b2 - a - 23);
-			ok = on(true, &gp);
-			st = ok ? sk_run_sync(gp, binds.data(), binds.size(), nullptr, res.data(), res.size()) : SK_E_VALUE;
-			if (st == SK_OK) explain(gp);
-			if (gp) sk_graph_release(gp);
-			Diag d = diag_at(at, "run", "the lowered program ran partly on reference:cpu: " + opt.lower + " cannot run " + why);
-			d.severity = "warning";
-			notes.push_back(d);
+		sk_status st;
+		if (L.gp) st = sk_run_sync(L.gp, binds.data(), binds.size(), nullptr, res.data(), res.size());
+		else {   /* the first run: the target alone, or, when it can't run the graph, over it and the host */
+			bool ok = on(false, &L.gp);
+			st = ok ? sk_run_sync(L.gp, binds.data(), binds.size(), nullptr, res.data(), res.size()) : SK_E_VALUE;
+			if (st != SK_OK && opt.lower != "reference" && opt.lower != "pjrt" && strstr(sk_last_error()->message ? sk_last_error()->message : "", "cannot run this graph")) {
+				std::string why = sk_last_error()->message;
+				size_t a = why.find("cannot run this graph: "), b2 = why.find(". To run it anyway");
+				why = a == std::string::npos ? why : why.substr(a + 23, b2 == std::string::npos ? std::string::npos : b2 - a - 23);
+				if (L.gp) sk_graph_release(L.gp);
+				L.gp = nullptr;
+				ok = on(true, &L.gp);
+				L.split = true;
+				st = ok ? sk_run_sync(L.gp, binds.data(), binds.size(), nullptr, res.data(), res.size()) : SK_E_VALUE;
+				Diag d = diag_at(at, "run", "the lowered program ran partly on reference:cpu: " + opt.lower + " cannot run " + why);
+				d.severity = "warning";
+				notes.push_back(d);
+			}
+			if (st == SK_OK) explain(L.gp);
+			else if (L.gp) { sk_graph_release(L.gp); L.gp = nullptr; }
 		}
-		sk_graph_release(g);
-		struct Release { std::vector<DLManagedTensorVersioned *> &h; ~Release() { for (auto *x : h) x->deleter(x); } } rel{ held };   /* (an output may be a view of an input) */
 		if (st != SK_OK) failed("the lowered program failed");
 		std::vector<Ten> got;
 		for (DLManagedTensorVersioned *r : res) {
@@ -3022,7 +3169,7 @@ struct Interp {
 		}
 		for (auto *x : res) if (x && x->deleter) x->deleter(x);
 		for (size_t k = 0; k < checks.size(); k++) {
-			const Ten &bad = got[outs.size() + 2 * k], &val = got[outs.size() + 2 * k + 1];
+			const Ten &bad = got[L.nout + 2 * k], &val = got[L.nout + 2 * k + 1];
 			for (int64_t j = 0; j < bad.n(); j++) {
 				if (!bad.data()[j]) continue;
 				Diag d = checks[k].d;
@@ -3031,11 +3178,18 @@ struct Interp {
 			}
 		}
 		std::vector<std::pair<std::string, HostTensor>> out;
-		for (size_t k = 0; k < outs.size(); k++) {
+		for (size_t k = 0; k < L.nout; k++) {
 			HostTensor h; h.dtype = got[k].dt; h.shape = got[k].shape; h.data = *got[k].buf;
-			out.push_back({ outs[k].first, h });
+			out.push_back({ L.names[k], h });
 		}
 		return out;
+	}
+
+	std::vector<std::pair<std::string, HostTensor>> run_lowered(Node *at, const std::vector<std::pair<std::string, Ten>> &outs, const std::vector<Ref> &inputs,
+	                                                            const std::vector<std::pair<std::string, HostTensor>> &host)
+	{
+		prepare_lowered(at, outs, inputs);
+		return run_prepared(host);
 	}
 
 	void flatten_sym(Node *at, const std::string &name, const Value &v, std::vector<std::pair<std::string, Ten>> &out)
@@ -3186,6 +3340,7 @@ struct Interp {
 		if (lowering) {
 			std::vector<std::pair<std::string, Ten>> outs;
 			flatten_sym(p->x, "", v, outs);
+			if (compile_only) { prepare_lowered(p->x, outs, lowered_inputs); return {}; }
 			return run_lowered(p->x, outs, lowered_inputs, inputs);
 		}
 		std::vector<std::pair<std::string, HostTensor>> out;
@@ -3195,6 +3350,43 @@ struct Interp {
 };
 
 } // namespace
+
+struct Program {
+	std::unique_ptr<Module> m;
+	std::unique_ptr<Interp> I;
+	std::vector<std::pair<std::string, std::pair<int, std::vector<int64_t>>>> ins;   /* the inputs' names, dtypes and shapes */
+};
+std::shared_ptr<Program> compile(std::unique_ptr<Module> m, const std::vector<std::pair<std::string, HostTensor>> &inputs, const RunOptions &opt)
+{
+	if (!m->main || m->failed()) throw Error{ { "error", "load", m->main ? m->main->path : "", 0, 0, "the script did not load" } };
+	if (opt.lower.empty()) throw Error{ { "error", "build", m->main->path, 0, 0, "sk_lang_compile() needs lower=<target>: it keeps the lowered program" } };
+	std::shared_ptr<Program> p(new Program);
+	p->m = std::move(m);
+	p->I.reset(new Interp(*p->m, opt));
+	p->I->compile_only = true;
+	p->I->script(inputs);
+	p->I->compile_only = false;
+	for (auto &in : inputs) p->ins.push_back({ in.first, { in.second.dtype, in.second.shape } });
+	return p;
+}
+std::vector<std::pair<std::string, HostTensor>> run(Program &p, const std::vector<std::pair<std::string, HostTensor>> &inputs, std::vector<Diag> &diags)
+{
+	if (inputs.size() != p.ins.size()) throw Error{ { "error", "run", p.m->main->path, 0, 0, "the program takes " + std::to_string(p.ins.size()) + " inputs, got " + std::to_string(inputs.size()) } };
+	std::vector<std::pair<std::string, HostTensor>> in;
+	for (auto &want : p.ins) {   /* (by name, in the order the program was compiled with; the same dtype and shape) */
+		const HostTensor *h = nullptr;
+		for (auto &x : inputs) if (x.first == want.first) h = &x.second;
+		if (!h) throw Error{ { "error", "run", p.m->main->path, 0, 0, "the input '" + want.first + "' is missing" } };
+		if (h->dtype != want.second.first || h->shape != want.second.second)
+			throw Error{ { "error", "run", p.m->main->path, 0, 0, "the input '" + want.first + "' is " + dt_short(h->dtype) + shape_str(h->shape) + "; the program was compiled for " + dt_short(want.second.first) + shape_str(want.second.second) } };
+		in.push_back({ want.first, *h });
+	}
+	size_t before = p.I->notes.size();
+	std::vector<std::pair<std::string, HostTensor>> out = p.I->run_prepared(in);
+	diags.assign(p.I->notes.begin() + (long)before, p.I->notes.end());
+	return out;
+}
+std::vector<Diag> compile_notes(Program &p) { std::vector<Diag> d = p.m->diags; d.insert(d.end(), p.I->notes.begin(), p.I->notes.end()); return d; }
 
 std::vector<std::pair<std::string, HostTensor>> run(Module &m, const std::vector<std::pair<std::string, HostTensor>> &inputs, const RunOptions &opt)
 {

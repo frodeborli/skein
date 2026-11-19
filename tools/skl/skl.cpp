@@ -33,6 +33,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <ctime>
+#include <functional>
 #include <fstream>
 #include <algorithm>
 #include <map>
@@ -327,10 +328,118 @@ std::string run_case(const std::string &path)
 
 } // namespace
 
+double secs(const struct timespec &a, const struct timespec &b) { return (b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) * 1e-9; }
+
+/* skl generate with states (round 73): the script compiled twice with sk_lang_compile, for the prompt (tokens [P], position 0) and for one
+ * token (tokens [1]); each run's outputs named as a state are the next run's inputs (a key/value cache of a fixed capacity), its output
+ * "next" the next token's id. The loop is the host's */
+int decode(const char *path, const std::string &src, const std::vector<const char *> &opts, std::vector<int64_t> tokens, long steps,
+           const std::vector<std::string> &states, const std::string &position, const std::function<void(const char *)> &notes)
+{
+	struct State { std::string name; sk_dtype dt; std::vector<int64_t> shape; DLManagedTensorVersioned *t = nullptr; };
+	std::vector<State> st;
+	for (const std::string &s : states) {   /* name=dtype[d0,d1,...] */
+		size_t eq = s.find('='), lb = s.find('['), rb = s.find(']');
+		if (eq == std::string::npos || lb == std::string::npos || rb == std::string::npos || lb < eq) { fprintf(stderr, "skl generate: --state %s: name=dtype[dims]\n", s.c_str()); return 2; }
+		State x;
+		x.name = s.substr(0, eq);
+		x.dt = dtype_of(s.substr(eq + 1, lb - eq - 1));
+		if (x.dt == SK_DTYPE_UNKNOWN) { fprintf(stderr, "skl generate: --state %s: unknown dtype\n", s.c_str()); return 2; }
+		std::stringstream ss(s.substr(lb + 1, rb - lb - 1));
+		std::string w;
+		int64_t n = 1;
+		while (std::getline(ss, w, ',')) { x.shape.push_back(strtoll(w.c_str(), nullptr, 10)); n *= x.shape.back(); }
+		Tensor z;
+		z.dt = x.dt; z.shape = x.shape;
+		z.v.assign((size_t)n, 0.0); z.raw.assign((size_t)n, "0");
+		x.t = to_dl(z);
+		st.push_back(x);
+	}
+	auto ids = [](const std::vector<int64_t> &v) { Tensor t; t.dt = SK_INT64; t.shape = { (int64_t)v.size() }; for (int64_t id : v) { t.raw.push_back(std::to_string(id)); t.v.push_back((double)id); } return to_dl(t); };
+	auto scalar = [](int64_t v) { Tensor t; t.dt = SK_INT64; t.raw.push_back(std::to_string(v)); t.v.push_back((double)v); return to_dl(t); };
+	auto inputs = [&](DLManagedTensorVersioned *tok, DLManagedTensorVersioned *pos) {
+		std::vector<sk_lang_tensor> in = { { "tokens", tok } };
+		if (!position.empty()) in.push_back({ position.c_str(), pos });
+		for (State &x : st) in.push_back({ x.name.c_str(), x.t });
+		return in;
+	};
+	auto compile = [&](size_t ntok, sk_lang_program **p, double *sec) {
+		DLManagedTensorVersioned *tok = ids(std::vector<int64_t>(ntok, 0)), *pos = scalar(0);
+		std::vector<sk_lang_tensor> in = inputs(tok, pos);
+		char *json = nullptr;
+		struct timespec t0, t1;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		sk_status s = sk_lang_compile(path, src.data(), src.size(), in.data(), in.size(), opts.data(), opts.size(), p, &json);
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		*sec = secs(t0, t1);
+		tok->deleter(tok); pos->deleter(pos);
+		if (s != SK_OK) { fprintf(stderr, "compile: %s\n", sk_last_error()->message); sk_free_string(json); return false; }
+		notes(json);
+		sk_free_string(json);
+		return true;
+	};
+	/* one run: the next id, the states replaced by their outputs */
+	auto run = [&](sk_lang_program *p, const std::vector<int64_t> &tok, int64_t at, int64_t *next, bool show) {
+		DLManagedTensorVersioned *tt = ids(tok), *pp = scalar(at);
+		std::vector<sk_lang_tensor> in = inputs(tt, pp);
+		sk_lang_tensor *out = nullptr;
+		size_t nout = 0;
+		char *json = nullptr;
+		sk_status s = sk_lang_program_run(p, in.data(), in.size(), &out, &nout, &json);
+		tt->deleter(tt); pp->deleter(pp);
+		if (s != SK_OK) { fprintf(stderr, "run: %s\n", sk_last_error()->message); sk_free_string(json); return false; }
+		if (show) notes(json);
+		sk_free_string(json);
+		bool have = false;
+		for (size_t i = 0; i < nout; i++) {
+			std::string n = out[i].name ? out[i].name : "";
+			if (n == "next") { value_at(out[i].tensor, 0, next); have = true; continue; }
+			for (State &x : st) if (x.name == n) { x.t->deleter(x.t); x.t = out[i].tensor; out[i].tensor = nullptr; }
+		}
+		sk_lang_free_outputs(out, nout);
+		if (!have) { fprintf(stderr, "skl generate: the script has no output 'next'\n"); return false; }
+		return true;
+	};
+	sk_lang_program *pre = nullptr, *dec = nullptr;
+	double cp = 0, cd = 0;
+	int rc = 1;
+	std::vector<int64_t> gen;
+	struct timespec t0, t1;
+	int64_t next = 0;
+	if (!compile(tokens.size(), &pre, &cp)) goto done;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	if (!run(pre, tokens, 0, &next, true)) goto done;
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	fprintf(stderr, "prefill: %zu tokens, compiled in %.2f s, ran in %.3f s (the first run: placed and planned)\n", tokens.size(), cp, secs(t0, t1));
+	gen.push_back(next);
+	if (steps > 1) {
+		if (!compile(1, &dec, &cd)) goto done;
+		double first = 0, rest = 0;
+		for (long k = 1; k < steps; k++) {
+			int64_t at = (int64_t)(tokens.size() + gen.size() - 1);
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			if (!run(dec, { gen.back() }, at, &next, k == 1)) goto done;
+			clock_gettime(CLOCK_MONOTONIC, &t1);
+			(k == 1 ? first : rest) += secs(t0, t1);
+			gen.push_back(next);
+		}
+		fprintf(stderr, "decode: compiled in %.2f s; the first step %.3f s (placed and planned), then %.4f s a token (%.1f tokens/s) over %ld steps\n",
+		        cd, first, steps > 2 ? rest / (steps - 2) : 0.0, steps > 2 && rest > 0 ? (steps - 2) / rest : 0.0, steps - 2);
+	}
+	for (size_t i = 0; i < gen.size(); i++) printf("%s%lld", i ? "," : "", (long long)gen[i]);
+	printf("\n");
+	rc = 0;
+done:
+	if (pre) sk_lang_program_free(pre);
+	if (dec) sk_lang_program_free(dec);
+	for (State &x : st) if (x.t) x.t->deleter(x.t);
+	return rc;
+}
+
 int skl_main(int argc, char **argv)
 {
 	if (argc < 3) {
-		fprintf(stderr, "usage: skl check <file> | skl run [--merge-check] [--lower <target>] <file> | skl test [--lower <target>] <dir> [case ...]\n");
+		fprintf(stderr, "usage: skl check <file> | skl run [--merge-check] [--lower <target>] <file> | skl generate [--lower <target>] --tokens <ids> --steps <n> [--state <name>=<dtype>[<dims>] ... --position <input>] <file> | skl test [--lower <target>] <dir> [case ...]\n");
 		return 2;
 	}
 	std::string cmd = argv[1];
@@ -345,6 +454,8 @@ int skl_main(int argc, char **argv)
 	if (cmd == "run" || cmd == "generate") {
 		std::vector<std::string> o;
 		std::vector<int64_t> tokens;
+		std::vector<std::string> states;   /* generate: name=dtype[dims]: an input that starts as zeros and is the output of that name after each run */
+		std::string position;              /* generate: the input that is the number of tokens before this run's (Int64, 0-d) */
 		long steps = 0;
 		int a = 2;
 		for (; a < argc && argv[a][0] == '-'; a++) {
@@ -356,6 +467,8 @@ int skl_main(int argc, char **argv)
 			else if (f == "--explain") o.push_back("explain=true");
 			else if (cmd == "generate" && f == "--tokens" && a + 1 < argc) { std::stringstream ss(argv[++a]); std::string w; while (std::getline(ss, w, ',')) tokens.push_back(strtoll(w.c_str(), nullptr, 10)); }
 			else if (cmd == "generate" && f == "--steps" && a + 1 < argc) steps = strtol(argv[++a], nullptr, 10);
+			else if (cmd == "generate" && f == "--state" && a + 1 < argc) states.push_back(argv[++a]);
+			else if (cmd == "generate" && f == "--position" && a + 1 < argc) position = argv[++a];
 			else { fprintf(stderr, "skl %s: unknown option %s\n", cmd.c_str(), argv[a]); return 2; }
 		}
 		if (a >= argc) { fprintf(stderr, "skl %s: no file\n", cmd.c_str()); return 2; }
@@ -385,6 +498,7 @@ int skl_main(int argc, char **argv)
 		}
 		if (tokens.empty() || steps <= 0) { fprintf(stderr, "skl generate: --tokens and --steps are required\n"); return 2; }
 		std::string src = read_file(argv[a]);
+		if (!states.empty()) return decode(argv[a], src, opts, tokens, steps, states, position, notes);
 		std::vector<int64_t> gen;
 		for (long k = 0; k < steps; k++) {
 			Tensor t;

@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define SKEIN_PLUGIN_ABI_VERSION 6
+#define SKEIN_PLUGIN_ABI_VERSION 7
 
 
 /* ---- programs: what a backend compiles ----
@@ -143,6 +143,13 @@ typedef struct sk_step {
 	 * their dependencies). A backend that schedules may run the steps in this order: it keeps a gradient next to what it reads, and a layer
 	 * computed again for the backward pass (activation checkpointing) next to its use */
 	uint32_t made;
+	/* integer and Bool steps (has_range 1): every value lies in [lo, hi]. libskein's static analysis (value_ranges(), round 73) from the shapes,
+	 * the program's literal values (FULL, ARANGE) and the dtype bounds; an integer CONSTANT (a value passed at run time) counts by its sign and
+	 * magnitude: one plan serves the values of the same bit length (5 and 6, not 9). has_range 2: the arithmetic's own values lie in [lo, hi],
+	 * which leaves the dtype's range (the result wraps: its values are the dtype's). 0: not an integer or Bool step. In a stage's program an
+	 * operand computed elsewhere keeps the range of the step it comes from */
+	int32_t has_range;
+	int64_t lo, hi;
 } sk_step;
 
 typedef struct sk_dim_range { const char *name; int64_t min, typical, max; } sk_dim_range;
@@ -245,6 +252,9 @@ typedef struct sk_host_api {
 	const char *(*cache_dir)(void);       /* where the plugin may keep compiled artefacts (keyed by its own hashes) */
 	/* fail() with a structured detail (JSON, see sk_error.detail) */
 	sk_status (*fail_detail)(sk_status status, const char *message, const char *detail);
+	/* The value ranges of p's steps (sk_step.has_range, lo, hi) computed again with p's integer inputs of no range but their dtype's taken within
+	 * [-input_bound, input_bound] (a backend that checks them when a run uploads them: ggml's Float32 integers); has, lo, hi: nsteps entries */
+	void (*value_ranges)(const sk_program *p, int64_t input_bound, int32_t *has, int64_t *lo, int64_t *hi);
 } sk_host_api;
 
 /* ---- a backend ---- */

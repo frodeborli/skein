@@ -75,6 +75,20 @@ def gqa_attention(q, k, v, causal):
     return np.stack(out).astype(q.dtype)
 
 
+def attention_kv(q, k, v, kc, vc, pos):
+    """q [hq, t, d], k, v [hk, t, d]; the caches [cap, hk, d] with rows pos .. pos + t - 1 set to k, v; query i sees positions m <= pos + i"""
+    hq, t, d = q.shape; hk = k.shape[0]; cap = kc.shape[0]
+    kc = kc.copy(); vc = vc.copy()
+    kc[pos:pos + t] = k.transpose(1, 0, 2); vc[pos:pos + t] = v.transpose(1, 0, 2)
+    out = []
+    for i in range(hq):
+        j = i // (hq // hk)
+        sc = q[i].astype(np.float64) @ kc[:, j].astype(np.float64).T / math.sqrt(d)
+        sc = np.where(np.arange(cap)[None, :] <= pos + np.arange(t)[:, None], sc, -np.inf)
+        out.append(softmax(sc) @ vc[:, j].astype(np.float64))
+    return {"out": np.stack(out).astype(q.dtype), "k": kc, "v": vc}
+
+
 def welford(xs):
     xs = np.asarray(xs, dtype=np.float64)
     return {"n": np.int64(len(xs)), "mean": xs.mean(), "variance": xs.var()}

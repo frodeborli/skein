@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// the standard library's attentionKv (round 73): t new tokens at pos .. pos + t - 1 written into caches of a fixed capacity and attended over
+// with the later positions masked; a prefill (pos 0, 3 tokens) and a decode step (pos 5, 1 token), 4 query heads over 2 key heads. Lowered:
+// libskein's attention_kv (cache_layout 1)
+//! input q3 = rng.standard_normal((4, 3, 8)).astype(np.float32)
+//! input k3 = rng.standard_normal((2, 3, 8)).astype(np.float32)
+//! input v3 = rng.standard_normal((2, 3, 8)).astype(np.float32)
+//! input q1 = rng.standard_normal((4, 1, 8)).astype(np.float32)
+//! input k1 = rng.standard_normal((2, 1, 8)).astype(np.float32)
+//! input v1 = rng.standard_normal((2, 1, 8)).astype(np.float32)
+//! input kc = rng.standard_normal((9, 2, 8)).astype(np.float32)
+//! input vc = rng.standard_normal((9, 2, 8)).astype(np.float32)
+//! input p0 = np.int64(0)
+//! input p5 = np.int64(5)
+//! expect prefill = attention_kv(q3, k3, v3, np.zeros((9, 2, 8), np.float32), np.zeros((9, 2, 8), np.float32), 0)
+//! expect step = attention_kv(q1, k1, v1, kc, vc, 5)
+//! tol 1e-5 1e-6
+skein 1;
+(q3, k3, v3, q1, k1, v1, kc, vc, p0, p5) => {
+    prefill: attentionKv(q3, k3, v3, zeros([9, 2, 8]), zeros([9, 2, 8]), p0),
+    step: attentionKv(q1, k1, v1, kc, vc, p5)
+}

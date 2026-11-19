@@ -858,6 +858,18 @@ SK_API sk_status sk_lang_check(const char *path, const char *source, size_t len,
 SK_API sk_status sk_lang_run(const char *path, const char *source, size_t len, const sk_lang_tensor *inputs, size_t ninputs,
                              const char *const *options, size_t noptions, sk_lang_tensor **outputs, size_t *noutputs, char **json_out);
 SK_API void sk_lang_free_outputs(sk_lang_tensor *outputs, size_t n);
+/* A script lowered once and run many times (round 73): sk_lang_compile() checks, lowers (options as sk_lang_run's; "lower=<target>" is
+ * required) and builds the graph for inputs of these names, dtypes and shapes (their values are not read; bind.<input>=<path> inputs are
+ * bound here, once). sk_lang_program_run() binds new values of the same dtypes and shapes and runs that graph: it is placed and planned at
+ * the first run and reused, so a run costs the run alone (a decode step: the token, its position and the caches as inputs, the next token
+ * and the new caches as outputs; the loop stays in the host). Outputs and json_out as sk_lang_run's (json_out of a run: that run's
+ * diagnostics; of compile: the load's and the build's). sk_lang_program_free releases it. */
+typedef struct sk_lang_program sk_lang_program;
+SK_API sk_status sk_lang_compile(const char *path, const char *source, size_t len, const sk_lang_tensor *inputs, size_t ninputs,
+                                 const char *const *options, size_t noptions, sk_lang_program **out, char **json_out);
+SK_API sk_status sk_lang_program_run(sk_lang_program *p, const sk_lang_tensor *inputs, size_t ninputs, sk_lang_tensor **outputs, size_t *noutputs,
+                                     char **json_out);
+SK_API void sk_lang_program_free(sk_lang_program *p);
 
 #ifdef __cplusplus
 }

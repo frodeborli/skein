@@ -146,6 +146,18 @@ struct Builder {
 		return Ref(out);
 	}
 
+	/* an operation of several results */
+	std::vector<Ref> apply_n(const char *op, const std::vector<Opd> &ops, const std::vector<sk_attr> &attrs, size_t nout)
+	{
+		std::vector<sk_value> v;
+		std::vector<sk_expr *> out(nout, nullptr);
+		for (const Opd &o : ops) v.push_back(o.value());
+		if (sk_apply(ctx, id(op), v.data(), v.size(), attrs.data(), attrs.size(), out.data(), nout) != SK_OK) raise_last();
+		std::vector<Ref> r;
+		for (sk_expr *e : out) r.push_back(Ref(e));
+		return r;
+	}
+
 	static sk_attr a_int(const char *n, int64_t v) { sk_attr a; memset(&a, 0, sizeof a); a.name = n; a.kind = SK_ATTR_INT; a.u.i = v; return a; }
 	static sk_attr a_bool(const char *n, bool v) { sk_attr a; memset(&a, 0, sizeof a); a.name = n; a.kind = SK_ATTR_BOOL; a.u.b = v; return a; }
 	static sk_attr a_float(const char *n, double v) { sk_attr a; memset(&a, 0, sizeof a); a.name = n; a.kind = SK_ATTR_FLOAT; a.u.f = v; return a; }

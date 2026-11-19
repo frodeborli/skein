@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// reshape (row-major, one size -1), permute, transpose and concat (round 73), alone, inside a parallel foreach (loop axes in front) and with a
+// tensor the same for every element concatenated to one that differs
+//! input x = rng.standard_normal((2, 3, 4)).astype(np.float32)
+//! input y = rng.standard_normal((2, 3, 2)).astype(np.float32)
+//! expect r = x.reshape(6, 4)
+//! expect r2 = x.reshape(3, -1)
+//! expect p = x.transpose(2, 0, 1)
+//! expect t = x.transpose(0, 2, 1)
+//! expect c = np.concatenate([x, y], axis=-1)
+//! expect c0 = np.concatenate([x, x], axis=0)
+//! expect rows = np.stack([np.concatenate([x[i].reshape(12), y[i].reshape(6)]) for i in range(2)])
+//! expect perm = np.stack([x[i].T for i in range(2)])
+//! expect mixed = np.stack([np.concatenate([x[i], x[0]], axis=1) for i in range(2)])
+skein 1;
+(x, y) => {
+    r: reshape(x, [6, 4]),
+    r2: x.reshape([3, -1]),
+    p: permute(x, [2, 0, 1]),
+    t: transpose(x),
+    c: concat([x, y], axis: -1),
+    c0: concat([x, x]),
+    rows: foreach (zip(x, y) as [a, b]) { yield concat([reshape(a, [12]), reshape(b, [6])]); },
+    perm: foreach (x as a) { yield permute(a, [1, 0]); },
+    mixed: foreach (x as a) { yield concat([a, x[0]], axis: 1); }
+}

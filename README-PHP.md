@@ -291,6 +291,9 @@ product only at a level it meets. ggml measures each GPU's Float32 products (ggm
 above 8 rows) and meets the levels above them by emulation: `'highest'` on ggml-cuda as three TF32 products of split operands (3xTF32),
 `'high'` and `'highest'` on ggml-vulkan and ggml-metal in parts of 8 rows; the placement counts the emulation's temporaries. ggml-cpu and the
 reference are always Float32. (A Float32 model on CUDA under `prefer: 'accuracy'` agrees with the CPU as PyTorch's CUDA Float32 does.) Other dtypes are not affected.
+The level applies to every Float32 product, wherever its operands became Float32: a BFloat16 or Float16 weight cast to Float32 in the graph
+(`f32(w)` in a SkeinLang recipe, a widened checkpoint) multiplies at the asked level like a Float32 weight, even where a backend folds the cast
+into the weight when it loads it (round 72: ggml had multiplied such a folded weight in Float16 at `'highest'`).
 A model whose inputs carry a large offset (features of 100 + N(0, 1): BFloat16 keeps 8 bits of the 100) trains as badly at `'medium'` as under
 bfloat16 autocast; such a model wants `'highest'`, or `prefer: 'accuracy'`.
 
