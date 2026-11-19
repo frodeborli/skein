@@ -40,7 +40,7 @@ KNOWN_ERRORS = [
     ('pad', '', 'widths must be non-negative', 'negative widths (cropping) are refused, as numpy.pad does: slice() crops'),
     ('bitwise_.*', 'ggml', 'bitwise operations on integers|bitwise_.* is not translated', 'ggml has no integer bit operations (it holds integers as Int32 and computes in Float32)'),
     ('div', 'ggml', 'div of dtype 15', 'true division of integers is Float64 (numpy\'s promotion), which ggml does not hold'),
-    ('add', 'ggml', 'past 2\\^23: its arithmetic runs in Float32', 'an integer input that ggml\'s Float32 arithmetic takes within 2^22 (so that a sum of two is exact) is checked when uploaded: past it, an error instead of a rounded result (round 73)'),
+    ('add', 'ggml', 'past 2\\^22: its arithmetic runs in Float32', 'an integer input that ggml\'s Float32 arithmetic takes within 2^22 (so that a sum of two is exact) is checked when uploaded: past it, an error instead of a rounded result (round 73)'),
     ('mul|sum|prod|matmul|cumsum|cumprod', 'ggml', 'of integers not proven within 2\\^24', 'ggml computes integers in Float32 (exact within 2^24): arithmetic of Int32 and Int64 inputs whose range the static analysis cannot bound (their dtype\'s) runs on another device (round 73); an input is taken within 2^22 (checked when uploaded), so x + 1 and indices stay'),
 ]
 
