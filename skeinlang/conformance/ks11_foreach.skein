@@ -6,7 +6,7 @@
 //! input ys = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float32)
 //! input t4 = rng.standard_normal((2, 3, 4, 5)).astype(np.float32)
 //! input pairs = rng.standard_normal((4, 2, 3)).astype(np.float32)
-//! expect = {"doubled": xs * 2, "doubled2": xs * 2, "withPos": xs + np.arange(6, dtype=np.float32), "pairs": xs * ys, "both": np.stack([xs, -xs], 1).reshape(-1), "counted": np.arange(4) ** 2, "triples": xs * ys + xs, "signs": np.where(xs > 0, 1.0, -1.0), "typed": (pairs[:, 0] * pairs[:, 1]).sum(1), "clipped": np.minimum(xs, 1.0), "params": -0.1 * ys, "normed": np.full((3, 4), 0.25, dtype=np.float32), "tiles1": np.int64(2), "tiles2": np.int64(4), "flat": t4.reshape(6, 4, 5), "nestedRows": t4, "mixed": np.concatenate([np.stack([t4[0, 0, -1], *t4[0, 0]]), np.stack([t4[0, 1, -1], *t4[0, 1]])]), "empty": np.zeros((0, 3), dtype=np.float32), "hist": np.array([1, 1, 0, 2, 0]), "best": np.array([7.0, 0.5, -np.inf, 6.0, -np.inf], dtype=np.float32), "inv": np.array([1, 2, 0]), "low": np.array([7.0, 0.5, np.inf, -2.0, np.inf], dtype=np.float32), "woven": np.array([0.5, 1.0, 6.0, 2.0, -2.0, 3.0], dtype=np.float32)}
+//! expect = {"doubled": xs * 2, "doubled2": xs * 2, "withPos": xs + np.arange(6, dtype=np.float32), "pairs": xs * ys, "both": np.stack([xs, -xs], 1).reshape(-1), "counted": np.arange(4) ** 2, "triples": xs * ys + xs, "signs": np.where(xs > 0, 1.0, -1.0), "typed": (pairs[:, 0] * pairs[:, 1]).sum(1), "clipped": np.minimum(xs, 1.0), "params": -0.1 * ys, "normed": np.full((3, 4), 0.25, dtype=np.float32), "tiles1": np.int64(2), "tiles2": np.int64(4), "flat": t4.reshape(6, 4, 5), "nestedRows": t4, "mixed": np.concatenate([np.stack([t4[0, 0, -1], *t4[0, 0]]), np.stack([t4[0, 1, -1], *t4[0, 1]])]), "empty": np.zeros((0, 3), dtype=np.float32), "hist": np.array([1, 1, 0, 2, 0]), "best": np.array([7.0, 0.5, -np.inf, 6.0, -np.inf], dtype=np.float32), "inv": np.array([1, 2, 0]), "low": np.array([7.0, 0.5, np.inf, -2.0, np.inf], dtype=np.float32), "woven": np.array([0.5, 1.0, 6.0, 2.0, -2.0, 3.0], dtype=np.float32), "again": np.arange(5) * 2}
 skein 1;
 (xs, ys, t4, pairs) => {
     let doubled = foreach (xs as x) { yield x * 2; };
@@ -45,8 +45,9 @@ skein 1;
         yield (2 * i) => x;
         yield (2 * i + 1) => y;
     }.put(6);
+    let again = foreach (foreach (0 to 4 as n) => n as n) => n * 2;
     { doubled: doubled, doubled2: doubled2, withPos: withPos, pairs: prs, both: both, counted: counted, triples: triples,
       signs: signs, typed: typed, clipped: clipped, params: params, normed: normed, tiles1: length(tiles1), tiles2: length(tiles2), flat: flat,
       nestedRows: nestedRows, mixed: mixed, empty: foreach (0 to -1 as i) => zeros([3], f32), hist: hist, best: best, inv: inv, low: low,
-      woven: woven }
+      woven: woven, again: again }
 }

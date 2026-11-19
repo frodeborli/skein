@@ -1,8 +1,0 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// && and || short-circuit on a Bool known when building (round 76): the other side is not built, so has(cfg, k) && cfg[k] ... reads a key
-// only when it is there, and an if built only on its taken branch never reads a missing key
-//! bind cfg lib/boxes.json
-//! expect = {"factor": np.float64(4.0), "theta": np.float64(10000.0), "or": np.bool_(True)}
-skein 1;
-ropeOf(cfg, k) => if (has(cfg["rope"], k) && cfg["rope"][k] is float) { float(cfg["rope"][k]) } else { 10000.0 };
-(cfg) => { factor: ropeOf(cfg, "factor"), theta: ropeOf(cfg, "theta"), or: bool(cfg["flag"]) || int(cfg["half"]) == 3 }

@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a computed string reads no field of a record (a literal string does)
+//! error build 6:13 [] needs an integer position, got "eps": a field is written, r.name or r["name"] with a literal string; a computed string reads no field
+skein 1;
+use "lib/json_cfg.json" as cfg;
+k(s) => cfg[s];
+k("eps")

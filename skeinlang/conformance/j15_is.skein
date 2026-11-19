@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// x is T: the annotation syntax, a Bool decided when building (no narrowing)
+//! expect = {"a": np.bool_(True), "b": np.bool_(False), "c": np.bool_(True), "d": np.bool_(False)}
+skein 1;
+use "lib/json_cfg.json" as cfg;
+{ a: f32([1, 2]) is f32[2], b: f32([1, 2]) is i64[2], c: cfg.dims is i64[3], d: cfg.grid is f64[3, 2] }

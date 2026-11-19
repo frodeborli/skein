@@ -1,6 +1,0 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// keys(m): the map's keys, strings, in insertion order (the file's order, not sorted)
-//! bind cfg lib/config.json
-//! expect = {"n": np.int64(5), "first": np.bool_(True), "last": np.bool_(True), "inner": np.int64(2)}
-skein 1;
-(cfg) => { n: length(keys(cfg)), first: keys(cfg)[0] == "zeta", last: keys(cfg)[4] == "layer_types", inner: length(keys(cfg["rope_scaling"])) }

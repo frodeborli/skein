@@ -4,7 +4,9 @@
 #include "lang.h"
 #include "lang_std.h"
 #include "skl.h"
+#include "../tensorfile.h"
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -86,7 +88,7 @@ struct Conv {
 		};
 		switch (n->k) {
 		case K::Program: n->s2 = str_of(skl_get(v, "version")); n->v = list("items"); n->x = ch("value"); break;
-		case K::Use: n->s = unescape(str_of(skl_get(v, "path"))); n->strs = strs("only", &n->flag); break;
+		case K::Use: n->s = unescape(str_of(skl_get(v, "path"))); n->s2 = str_of(skl_get(v, "as")); n->strs = strs("only", &n->flag); break;
 		case K::Func: { n->s = str_of(skl_get(v, "name")); n->v = list("params"); n->x = ch("body"); const skl_value *a = skl_get(v, "arrow"); n->flag = a && a->num != 0; break; }
 		case K::Let: binding("name"); n->y = ch("type"); n->x = ch("value"); break;
 		case K::Bind: n->s = str_of(skl_get(v, "name")); n->y = ch("type"); break;
@@ -194,6 +196,75 @@ struct Loader {
 		use_nodes(n->x, out); use_nodes(n->y, out); use_nodes(n->z, out);
 		for (Node *c : n->v) use_nodes(c, out);
 	}
+	/* ---- use "config.json" as cfg; (round 76): the document as source, a record literal: `let cfg = { ... };` at the use ---- */
+	Node *mk(File *f, K k, const Node *at)
+	{
+		f->arena.emplace_back(new Node);
+		Node *n = f->arena.back().get();
+		n->k = k; n->file = f; n->line = at->line; n->col = at->col;
+		return n;
+	}
+	/* a JSON value as a literal: numbers as written (weak int or weak float), strings, Bools, arrays (the list-literal rule makes them
+	 * tensors or lists), objects as records (every key, null ones too: reading a null is an error naming the key and the file) */
+	Node *json_node(File *f, const Node *at, const skj *v, const std::string &key, const std::string &file)
+	{
+		Node *n;
+		switch (v->kind) {
+		case SKJ_NUM: {
+			n = mk(f, K::Number, at);
+			char b[64];
+			if (!v->b && v->num == std::floor(v->num) && std::fabs(v->num) < 9007199254740992.0) snprintf(b, sizeof b, "%lld", (long long)v->num);
+			else { snprintf(b, sizeof b, "%.17g", v->num); if (!strpbrk(b, ".en")) strcat(b, ".0"); }
+			n->s = b;
+			if (n->s[0] == '-') {   /* (a negative number: the literal's negation, as the program would write it) */
+				Node *u = mk(f, K::Unary, at); u->s = "-"; n->s.erase(0, 1); u->x = n; return u;
+			}
+			return n;
+		}
+		case SKJ_STR: n = mk(f, K::String, at); n->s = v->str ? v->str : ""; return n;
+		case SKJ_BOOL: n = mk(f, K::Bool, at); n->flag = v->b; return n;
+		case SKJ_ARR: {
+			n = mk(f, K::Array, at);
+			int k = 0;
+			for (const skj *c = v->child; c; c = c->next, k++) {
+				Node *e = json_node(f, at, c, key + "[" + std::to_string(k) + "]", file);
+				if (e->k == K::Std && e->s == "#null") return e;   /* (a list holding a null: reading the list reads the null) */
+				n->v.push_back(e);
+			}
+			return n;
+		}
+		case SKJ_OBJ: {
+			n = mk(f, K::Record, at);
+			for (const skj *c = v->child; c; c = c->next) {
+				Node *fi = mk(f, K::FieldInit, at);
+				fi->s = c->key ? c->key : "";
+				fi->x = json_node(f, at, c, key.empty() ? fi->s : key + "." + fi->s, file);
+				n->v.push_back(fi);
+			}
+			return n;
+		}
+		default:   /* null: std.#null, which says so when read */
+			n = mk(f, K::Std, at); n->s = "#null"; n->s2 = key + " is null in " + file + "; Skein has no null value";
+			return n;
+		}
+	}
+	bool json_use(File *f, Node *it, const std::string &p, const std::string &c, const std::string &src)
+	{
+		bool json = p.size() > 5 && p.compare(p.size() - 5, 5, ".json") == 0;
+		if (!json && it->s2.empty()) return false;
+		if (!json) { m.diags.push_back(diag("load", f, it->line, it->col, "use \"" + it->s + "\" as " + it->s2 + ": only a JSON file is imported as a value (a .skein file's names are imported, use \"f.skein\" a, b;)")); return true; }
+		if (it->s2.empty() || it->flag) { m.diags.push_back(diag("load", f, it->line, it->col, "use \"" + it->s + "\": a JSON file is imported as one value, named: use \"" + it->s + "\" as cfg;")); return true; }
+		tf::Json j;
+		if (!j.parse(src.c_str())) { m.diags.push_back(diag("load", f, it->line, it->col, "use \"" + it->s + "\": not JSON")); return true; }
+		m.files.emplace_back(new File);   /* (one of the build's inputs, as a used .skein file is) */
+		File *g = m.files.back().get();
+		g->path = p; g->dir = dir_of(p); g->src = src;
+		by_path[c] = g;
+		Node *value = json_node(f, it, j.v, "", it->s);
+		it->k = K::Let; it->s = it->s2; it->s2.clear(); it->strs.clear(); it->x = value;   /* let cfg = { ... }; */
+		return true;
+	}
+
 	/* the files f uses, loaded depth first */
 	void uses_of(File *f)
 	{
@@ -208,6 +279,7 @@ struct Loader {
 				f->uses.push_back({ it, nullptr });
 				continue;
 			}
+			if (json_use(f, it, p, c, src)) continue;
 			for (size_t i = 0; i < stack.size(); i++) {
 				if (stack[i] != c) continue;
 				std::string cyc;

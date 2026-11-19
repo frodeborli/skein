@@ -1,0 +1,9 @@
+output h i64 0 : 128
+output eps f32 0 : 9.999999747378752e-06
+output s f32 0 : 3.0
+output theta f64 0 : 10000.0
+output factor i64 0 : 4
+output dims i64 1 3 : 2 3 4
+output grid f64 2 2 2 : 1.5 2.5 3.5 4.5
+output name bool 0 : 1
+output tie bool 0 : 1

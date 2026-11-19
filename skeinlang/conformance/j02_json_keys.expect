@@ -1,0 +1,6 @@
+output two i64 0 : 7
+output yarn bool 0 : 1
+output has bool 0 : 1
+output hasNot bool 0 : 0
+output hasNull bool 0 : 1
+output nested bool 0 : 1

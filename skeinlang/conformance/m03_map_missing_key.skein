@@ -1,6 +1,0 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// a missing key: the key, the lookup's position and the closest key (a map is plain data: it does not know where it came from)
-//! bind cfg lib/config.json
-//! error build 6:25 ["hiden_size"] needs a map with that key, got map { zeta, hidden_size, alpha, ... }: it has no key "hiden_size" (did you mean "hidden_size"?)
-skein 1;
-(cfg) => { let c = cfg; c["hiden_size"] }

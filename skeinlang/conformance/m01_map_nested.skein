@@ -1,8 +1,0 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// a config read from a file is a map of boxes (round 76): keys by brackets; a box holding a map or a list is read by brackets too;
-// int(), float(), bool() and string() take the values out; a box compares with a plain value of its kind
-//! bind cfg lib/config.json
-//! expect = {"h": np.float32(16), "f": np.float32(4), "t": np.bool_(True), "l": np.bool_(True)}
-skein 1;
-(cfg) => { h: f32(cfg["hidden_size"]) * 2, f: f32(cfg["rope_scaling"]["factor"]), t: bool(cfg["alpha"]) && cfg["rope_scaling"]["type"] == "linear",
-  l: cfg["layer_types"][1] == "sliding" }

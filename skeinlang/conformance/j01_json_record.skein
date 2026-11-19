@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// use "f.json" as cfg (round 76): the document is a record literal; numbers weak, int or float as written; nested objects records; an array of one shape a tensor
+//! expect = {"h": np.int64(128), "eps": np.float32(1e-5), "s": np.float32(3.0), "theta": np.float64(10000.0), "factor": np.int64(4), "dims": np.array([2, 3, 4], dtype=np.int64), "grid": np.array([[1.5, 2.5], [3.5, 4.5]], dtype=np.float64), "name": np.bool_(True), "tie": np.bool_(True)}
+skein 1;
+use "lib/json_cfg.json" as cfg;
+{ h: cfg.hidden_size * 2, eps: f32(cfg.eps), s: f32(1) * cfg.scale + 1, theta: cfg.rope.theta, factor: cfg.rope.kind.factor, dims: cfg.dims, grid: cfg.grid,
+  name: cfg.name == "tiny" && cfg.rope.kind.name == "linear", tie: cfg.tie }

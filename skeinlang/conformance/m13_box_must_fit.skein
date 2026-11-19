@@ -1,6 +1,0 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// a dtype function on a box takes the value out exactly, then it must fit: u8 of 300 is an error (on tensors u8() stays the lossy conversion)
-//! bind cfg lib/boxes.json
-//! error build 6:13 u8() needs a value u8 holds, got box(int 300): 300 does not fit u8
-skein 1;
-(cfg) => u8(cfg["big"])

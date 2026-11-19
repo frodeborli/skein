@@ -143,16 +143,16 @@ sameType(x: T[n, d], w: T[d]) => x * w;    // a type variable: any dtype, the sa
 anyFloat(x: float[n]) => x;                // dtype families: float, int
 scale2(x: f32[n], s: f32) => x * s;        // scale2(xs, 2.5): a plain number meeting an annotation becomes f32
 
-// [planned] A config read from a file is a map of boxes: keys are strings, read explicitly; .field is only for records
-// whose fields the program itself wrote. A box holds an int, float, string, bool, list of boxes or map of boxes.
-// int, float, bool and string are weak types and functions: they take a value out of a box exactly, or fail there.
-layerCount(cfg) => int(cfg["num_hidden_layers"]);         // 28 or 28.0 -> 28; 28.5, "28" or true -> error
-epsOf(cfg) => cfg["rms_norm_eps"].float();               // x.f() is f(x); a weak float, adapts like a literal
-ropeFactor(cfg) => if (has(cfg, "rope_scaling") && cfg["rope_scaling"] is map) {
-    float(cfg["rope_scaling"]["factor"])                  // && short-circuits; only the taken branch is built
-} else { 1.0 };
-headsOf(cfg) => i64(cfg["num_attention_heads"]);         // a dtype function on a box: exact, then must fit
-// i64(x) on a tensor stays the lossy conversion; on a box nothing is ever converted.
+// [planned] A JSON file is source: imported, it is a record, as if written as a record literal (TypeScript's
+// resolveJsonModule does the same). Field access is checked at load time; numbers are weak literals; an array of one
+// shape is a tensor, otherwise a list. use "config.json" as cfg; (in a per-model file, next to the checkpoint)
+layerCount(cfg) => cfg.num_hidden_layers;                  // cfg.num_hiden_layers: load error, no such field
+ropeType(cfg) => cfg["rope-type"];                         // a key that isn't a name: a literal string, same check
+ropeFactor(cfg) => if (has(cfg, "rope_scaling")) { cfg.rope_scaling.factor } else { 1.0 };
+// A JSON null: has(cfg, "k") is true (the key is there), but every use of the value (reading, comparing, storing,
+// passing, is) is a load error: Skein has no null value yet, and no null test, so a future null can't change meaning.
+// is: a type test with annotation syntax on its right, always decided at load or build time; no narrowing (yet).
+headDim(cfg, x) => if (x is f32[?, 128]) { 128 } else { cfg.head_dim };
 
 
 // ============================================================================================================
@@ -250,6 +250,9 @@ let ints = [0, 1, 2, 3];                   // [planned] same-shaped elements: a 
 let floats = [0, 1.0, 2, 3];               // a tensor of shape (4), weak float (one float makes them all floats)
 let grid = [[1, 2], [3, 4]];               // a tensor of shape (2, 2)
 let mixedList = [zeros([2], f32), "name"]; // different shapes or kinds: a list
+let byte = "linear"[0];                    // a string is a u8 tensor of its UTF-8 bytes: 108; offsets are byte offsets
+// x[e] always parses (one Index node); its meaning comes from the types at build time: "linear"["factor"] parses,
+// and is an error today (a string's index must be an integer).
 let noType = all([]);                      // [r75] an empty literal takes its dtype from where it is used
 let blk = { let a1 = 1; a1 + 1 };          // a block expression: its last expression is its value
 let ops = { next: (x) => x + 1 };
@@ -260,7 +263,7 @@ let stepped = (ops.next)(3);               // calling a function kept in a recor
 // 10. if                                                                                                [v1]
 // ============================================================================================================
 
-pick(cfg) => if (cfg["kind"] == "full") { 1 } else { 2 };   // known at build time: chooses structure
+pick(cfg) => if (cfg.kind == "full") { 1 } else { 2 };     // known at build time: chooses structure
 let pos = if (z[0][0] > 0) { z } else { zl };   // known only at run time: only the taken branch counts
 // (the compiler may compute both and select). if (z > 0) on a bool tensor is an error: a tensor has no truth
 // value; use all(), any() or the element-wise ?: .
@@ -279,6 +282,8 @@ let mat = zeros([3, 4], f32);
 let doubled = foreach (xs as x) { yield x * 2; };          // map: an expression foreach
 let doubled2 = foreach (xs as x) => x * 2;                 // [planned] one-expression form: { yield x * 2; }
 // A foreach always has a body: foreach (xs as x) alone is an error.
+let again = foreach (foreach (0 to 4 as n) => n as n) => n * 2;   // [planned] [0, 2, 4, 6, 8]: the inner body ends at as
+// as binds a name in a head (foreach, use), never inside an expression; conversions are functions (f32(x)).
 let withPos = foreach (xs as i => x) { yield x + f32(i); };   // the position (i64: convert to mix with f32)
 let pairs = foreach (zip(xs, ys) as [x, y]) { yield x * y; };   // zip: lockstep, equal lengths
 let big = foreach (xs as x) { if (x > 5) { yield x; } };   // filter
@@ -465,6 +470,10 @@ let unused = xs[argmax(xs) + 100];         // a run-time position, never used: n
 // Reading part of a parallel foreach's result computes only that part:
 let firstTwo = (foreach (xs as x) => x * 2).first(2);    // computes 2 values, not 6
 // Open-ended loops (generate until end of text) belong to the host, which calls a compiled program repeatedly.
+// A built program is valid only for the exact bytes of its sources and imports (JSON included): the build cache key is
+// their hash; other bytes mean a new build (or an error when only the built program is available).
+// [planned] Every error has one format: location, source line, the failing operation's operand underlined, and
+// "operation needs X, got Y" with a short preview of the value.
 
 
 // ============================================================================================================
@@ -472,7 +481,11 @@ let firstTwo = (foreach (xs as x) => x * 2).first(2);    // computes 2 values, n
 // ============================================================================================================
 
 // A file ends with an optional expression: the script's value. A top-level lambda is the entry point a host
-// calls with inputs (as the Qwen3 recipe does):
+// calls with run-time inputs (tokens, weights). [planned] A recipe is a function of its config, used by a per-model
+// file next to the checkpoint:
+//     use "../recipes/qwen3.skein" qwen3;
+//     use "config.json" as cfg;
+//     qwen3(cfg)
 (tokens: i64[t], scale: f32) => {
     let pos = 0 to t - 1;
     { next: argmax(f32(tokens) * scale), positions: pos }

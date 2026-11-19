@@ -1,0 +1,4 @@
+{"hidden_size": 64, "eps": 1e-5, "scale": 2.0, "name": "tiny", "tie": true,
+ "rope": {"theta": 10000.0, "kind": {"name": "linear", "factor": 4}},
+ "dims": [2, 3, 4], "grid": [[1.5, 2.5], [3.5, 4.5]], "mixed": [1, "two", true], "ragged": [[1, 2], [3]],
+ "rope-type": "yarn", "2": 7, "unused": null, "holes": [1, null]}

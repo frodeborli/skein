@@ -16,4 +16,6 @@ output layers i64 0 : 28
 output eps f64 0 : 1e-06
 output rope f64 0 : 8.0
 output noRope f64 0 : 1.0
-output heads i64 0 : 16
+output ropeType bool 0 : 1
+output hd i64 0 : 128
+output hd2 i64 0 : 64

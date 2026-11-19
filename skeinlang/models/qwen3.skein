@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Qwen3 (dense; the Llama family with an RMSNorm of each head's queries and keys) in SkeinLang: t tokens at the positions pos .. pos + t - 1
-// in, the next token's id (greedy) and the key/value caches with their rows written out. w: the checkpoint as a record of its tensors by
-// their Hugging Face names (sk_lang_run bind.w=<model dir>; skl --bind w=<dir>), cfg: its config.json, a map of boxes read with int(), float() and bool() (bind.cfg=<dir>/config.json). The
+// in, the next token's id (greedy) and the key/value caches with their rows written out. A library: qwen3(cfg) is the model of a config
+// (round 76), used by a per-model file next to the checkpoint's config.json (qwen3-0.6b/model.skein: use "../qwen3.skein" qwen3;
+// use "config.json" as cfg; qwen3(cfg)), the config a record known when loading. w: the checkpoint as a record of its tensors by
+// their Hugging Face names, a run-time input (sk_lang_run bind.w=<model dir>; skl --bind w=<dir>). The
 // caches kc, vc: Float32 [layers, capacity, key heads, head dim], of a fixed capacity; the host keeps them between runs (a prefill of the
 // prompt at pos 0, then one token at a time: skl generate --state kc=... --state vc=... --position pos). Computes in Float32 (the weights
 // converted), as skein-std's Generator does by default.
@@ -15,12 +17,12 @@ merged(a: [h, t, d]) => reshape(permute(a, [1, 0, 2]), [t, h * d]);
 
 // one decoder layer over the tokens x at positions (pos the first): the new x and the layer's caches with the tokens' rows written
 layer(x: [t, n], lw, kc: [cap, hk, d], vc: [cap, hk, d], positions, pos, cfg) {
-    let eps = float(cfg["rms_norm_eps"]);
+    let eps = cfg.rms_norm_eps;
     let h = x.rmsNorm(f32(lw.input_layernorm.weight), eps: eps);
-    let q = heads(h.linear(f32(lw.self_attn.q_proj.weight)), int(cfg["num_attention_heads"]), d)
-        .rmsNorm(f32(lw.self_attn.q_norm.weight), eps: eps).rope(positions, theta: float(cfg["rope_theta"]));
+    let q = heads(h.linear(f32(lw.self_attn.q_proj.weight)), cfg.num_attention_heads, d)
+        .rmsNorm(f32(lw.self_attn.q_norm.weight), eps: eps).rope(positions, theta: cfg.rope_theta);
     let k = heads(h.linear(f32(lw.self_attn.k_proj.weight)), hk, d)
-        .rmsNorm(f32(lw.self_attn.k_norm.weight), eps: eps).rope(positions, theta: float(cfg["rope_theta"]));
+        .rmsNorm(f32(lw.self_attn.k_norm.weight), eps: eps).rope(positions, theta: cfg.rope_theta);
     let v = heads(h.linear(f32(lw.self_attn.v_proj.weight)), hk, d);
     let a = attentionKv(q, k, v, kc, vc, pos);
     let r = x + merged(a.out).linear(f32(lw.self_attn.o_proj.weight));
@@ -28,7 +30,8 @@ layer(x: [t, n], lw, kc: [cap, hk, d], vc: [cap, hk, d], positions, pos, cfg) {
     { x: r + m.swiGlu(f32(lw.mlp.gate_proj.weight), f32(lw.mlp.up_proj.weight), f32(lw.mlp.down_proj.weight)), k: a.k, v: a.v }
 }
 
-(tokens: i64[t], pos: i64, kc: f32[layers, cap, hk, d], vc: f32[layers, cap, hk, d], w, cfg) => {
+// the model of a config: a function of the tokens, the position, the caches and the checkpoint
+qwen3(cfg) => (tokens: i64[t], pos: i64, kc: f32[layers, cap, hk, d], vc: f32[layers, cap, hk, d], w) => {
     let positions = pos + range(t);
     let x = f32(w.model.embed_tokens.weight[tokens]);
     let keys = kc;
@@ -39,8 +42,8 @@ layer(x: [t, n], lw, kc: [cap, hk, d], vc: [cap, hk, d], positions, pos, cfg) {
         keys[l] = r.k;
         values[l] = r.v;
     }
-    let final = x.lastElement().rmsNorm(f32(w.model.norm.weight), eps: float(cfg["rms_norm_eps"]));
-    let head = if (bool(cfg["tie_word_embeddings"])) { w.model.embed_tokens.weight } else { w.lm_head.weight };
+    let final = x.lastElement().rmsNorm(f32(w.model.norm.weight), eps: cfg.rms_norm_eps);
+    let head = if (cfg.tie_word_embeddings) { w.model.embed_tokens.weight } else { w.lm_head.weight };
     // next: the first position of the largest logit
     { next: argmax(final.linear(f32(head))), kc: keys, vc: values }
-}
+};

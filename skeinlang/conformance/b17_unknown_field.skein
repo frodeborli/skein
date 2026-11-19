@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // a record has only its fields
-//! error build 5:9 the record has no field 'q'
+//! error build 5:9 .q needs a record with that field, got record { p }
 skein 1;
 f(r) => r.q;
 f({ p: 1 })

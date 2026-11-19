@@ -228,12 +228,13 @@ in the round-72 gates).
 
 `models/qwen3.skein` is Qwen3 (dense) in SkeinLang: `t` tokens at the positions `pos .. pos + t - 1` in, the next token's id (greedy)
 and the key/value caches `kc`, `vc` (Float32 `[layers, capacity, key heads, head dim]`) out, from the Hugging Face checkpoint and
-`config.json` bound as `w` and `cfg`. It computes in Float32, as skein-std's Generator does by default. Decoding (round 73): the prompt
+`qwen3(cfg)` a library function of the config, used by a per-model file next to the config (`models/qwen3-0.6b/model.skein`:
+`use "../qwen3.skein" qwen3; use "config.json" as cfg; qwen3(cfg)`, round 76); the checkpoint is bound as `w` when running. It computes in Float32, as skein-std's Generator does by default. Decoding (round 73): the prompt
 once (prefill, `pos` 0), then one token a run, the caches carried by the host between runs:
 
     skl generate --lower ggml-cuda:0 --policy deterministic=true --explain --bind w=$HOME/models/qwen3-0.6b \
-        --bind cfg=$HOME/models/qwen3-0.6b/config.json --state 'kc=f32[28,128,8,128]' --state 'vc=f32[28,128,8,128]' --position pos \
-        --tokens 151644,872,198,3838,374,279,6722,315,9625,30 --steps 64 skeinlang/models/qwen3.skein
+        --state 'kc=f32[28,128,8,128]' --state 'vc=f32[28,128,8,128]' --position pos \
+        --tokens 151644,872,198,3838,374,279,6722,315,9625,30 --steps 64 skeinlang/models/qwen3-0.6b/model.skein
 
 `models/generator.php` runs skein-std's Generator the same way (prefer 'accuracy', deterministic, Float32). The round-73 gate
 (`runs/r73/recipe.sh`) generates 64 tokens on ggml-cuda, ggml-vulkan and pjrt and compares them with the Generator's: identical on all
@@ -319,8 +320,9 @@ Round 76 (Frode, 2026-11-19, `kitchen_sink.skein`: the whole language by example
 conformance cases `ks01` .. `ks16`): explicit imports as declarations and wildcard imports shadowable, `.shape` and `.dtype` the only
 properties, kinds that don't mix and weak numbers that must fit, list literals as tensors, `to` a weak int, one-integer or 1-axis
 brackets with positions known when building checked then, 1-axis `argmax`/`argmin`, `equals`, `assert`, `?`, `linspace` with its
-dtype, maps (configs) of boxes read by string keys beside fixed records (values taken out exactly by `int`, `float`, `bool`,
-`string` and the dtype functions; `has`, `keys`, `is`; `&&`/`||` short-circuiting on known Bools), one error format with the operand
+dtype, JSON imported as source (`use "config.json" as cfg;`: a record checked when loading, weak numbers, `has`, null keys present
+but unusable), `x is T`, strings indexed as their UTF-8 bytes, `&&`/`||` short-circuiting on known Bools, a recipe as a function of its
+config with a per-model file, one error format with the operand
 underlined, `foreach (…) => e`, the yield's shape from building the body, no
 truth value for a tensor, build-time structural recursion, and the standard library in SkeinLang wherever it can be.
 

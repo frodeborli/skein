@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// an array whose elements do not share one shape is a list (the list-literal rule): its elements read by position
+//! expect = {"first": np.int64(1), "two": np.bool_(True), "row": np.array([3], dtype=np.int64), "n": np.int64(3)}
+skein 1;
+use "lib/json_cfg.json" as cfg;
+{ first: cfg.mixed[0], two: cfg.mixed[1] == "two", row: cfg.ragged[1], n: length(cfg.mixed) }

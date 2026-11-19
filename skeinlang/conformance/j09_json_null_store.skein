@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// storing a JSON null reads it: a load error
+//! error load 6:9 unused is null in lib/json_cfg.json; Skein has no null value
+skein 1;
+use "lib/json_cfg.json" as cfg;
+let u = cfg["unused"];
+1

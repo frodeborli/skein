@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a key that is not a name is read with a literal string, r["rope-type"], checked when loading as r.f is; has(r, "k") is a Bool when loading,
+// true for a key whose value is null (the value is never read)
+//! expect = {"two": np.int64(7), "yarn": np.bool_(True), "has": np.bool_(True), "hasNot": np.bool_(False), "hasNull": np.bool_(True), "nested": np.bool_(True)}
+skein 1;
+use "lib/json_cfg.json" as cfg;
+{ two: cfg["2"], yarn: cfg["rope-type"] == "yarn", has: has(cfg, "eps"), hasNot: has(cfg, "eps2"), hasNull: has(cfg, "unused"), nested: has(cfg.rope, "kind") }

@@ -160,13 +160,12 @@ void print_outputs(sk_lang_tensor *o, size_t n)
 }
 
 struct Run { sk_status st = SK_OK; std::string msg; sk_lang_tensor *out = nullptr; size_t nout = 0; bool split = false; };
-Run run_script(const std::string &path, const std::string &src, std::vector<sk_lang_tensor> &in, const std::string &lower, const std::vector<std::string> &binds = {})
+Run run_script(const std::string &path, const std::string &src, std::vector<sk_lang_tensor> &in, const std::string &lower)
 {
 	Run r;
 	std::string lo = "lower=" + lower;
 	std::vector<const char *> opts = { "merge_check=true" };
 	if (!lower.empty()) opts.push_back(lo.c_str());
-	for (const std::string &b : binds) opts.push_back(b.c_str());
 	char *json = nullptr;
 	r.st = sk_lang_run(path.c_str(), src.data(), src.size(), in.data(), in.size(), opts.data(), opts.size(), &r.out, &r.nout, &json);
 	if (json && strstr(json, "ran partly on reference:cpu")) r.split = true;
@@ -225,7 +224,6 @@ std::string run_case(const std::string &path)
 	int err_line = -1, err_col = -1;
 	double rtol = -1, atol = 0;
 	bool has_expect = false;
-	std::vector<std::string> binds;   /* //! bind <name> <file>: an input bound to a file next to the case (a config: a map) */
 	while (std::getline(lines, line)) {
 		if (line.compare(0, 4, "//! ") != 0) continue;
 		std::istringstream d(line.substr(4));
@@ -240,8 +238,6 @@ std::string run_case(const std::string &path)
 			err_text = b == std::string::npos ? "" : err_text.substr(b);
 		} else if (kw == "run") {
 			std::string p; d >> p; run_path = dir_of(path) + "/" + p;
-		} else if (kw == "bind") {
-			std::string n, f; d >> n >> f; binds.push_back("bind." + n + "=" + dir_of(path) + "/" + f);
 		} else if (kw == "tol") {
 			d >> rtol; if (!(d >> atol)) atol = 0;
 		} else if (kw == "expect" || kw == "input") has_expect = true;
@@ -266,9 +262,9 @@ std::string run_case(const std::string &path)
 	for (auto &i : inputs) in.push_back({ i.first.c_str(), to_dl(i.second) });
 	std::string rs = read_file(run_path);
 	if (rs.empty()) return "cannot read " + run_path;
-	Run ir = run_script(run_path, rs, in, "", binds);
+	Run ir = run_script(run_path, rs, in, "");
 	if (!g_lower.empty()) {   /* the lowered program against the interpreter */
-		Run lr = run_script(run_path, rs, in, g_lower, binds);
+		Run lr = run_script(run_path, rs, in, g_lower);
 		for (auto &t : in) t.tensor->deleter(t.tensor);
 		std::string why;
 		size_t nl = lr.msg.find("not lowered yet: ");

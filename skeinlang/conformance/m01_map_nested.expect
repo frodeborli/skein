@@ -1,4 +1,0 @@
-output h f32 0 : 16.0
-output f f32 0 : 4.0
-output t bool 0 : 1
-output l bool 0 : 1

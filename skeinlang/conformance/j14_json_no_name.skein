@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a JSON file is imported as one named value
+//! error load 5:1 use "lib/json_cfg.json": a JSON file is imported as one value, named: use "lib/json_cfg.json" as cfg;
+skein 1;
+use "lib/json_cfg.json";
+1

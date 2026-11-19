@@ -38,7 +38,7 @@ static const std::set<std::string> &builtins()
 		/* reductions (and, with a keyed foreach, its reduction by key) */
 		"sum", "max", "min", "mean", "prod", "put", "argmax", "argmin",
 		/* construction */
-		"zeros", "zip", "bitcast", "#count", "equals", "assert", "keys", "topk", "is", "has", "int", "float", "string",
+		"zeros", "zip", "bitcast", "#count", "equals", "assert", "topk", "has",
 		/* selections and views (along an axis: the first by default) */
 		"take", "scatter", "slice", "length", "transpose", "rows", "columns", "tiles", "first", "last", "from", "firstElement", "lastElement",
 		"reverse", "step", "unsqueeze", "compress", "broadcastTo", "reshape", "permute", "concat",
@@ -72,7 +72,7 @@ const std::map<std::string, std::string> binary_fns = {
 	{ "+", "add" }, { "-", "subtract" }, { "*", "multiply" }, { "/", "divide" }, { "%", "fmod" }, { "**", "pow" }, { "@", "matmul" },
 	{ "==", "equal" }, { "!=", "notEqual" }, { "<", "less" }, { "<=", "lessEqual" }, { ">", "greater" }, { ">=", "greaterEqual" },
 	{ "&", "bitwiseAnd" }, { "|", "bitwiseOr" }, { "^", "bitwiseXor" }, { "<<", "leftShift" }, { ">>", "rightShift" },
-	{ "&&", "logicalAnd" }, { "||", "logicalOr" }, { "\\", "intdiv" }, { "is", "is" },
+	{ "&&", "logicalAnd" }, { "||", "logicalOr" }, { "\\", "intdiv" },
 };
 const std::map<std::string, std::string> unary_fns = { { "-", "negative" }, { "!", "logicalNot" }, { "~", "bitwiseNot" } };
 /* the reductions a state's assignment may be: the operator's canonical function -> the reduction */
@@ -402,8 +402,29 @@ struct Checker {
 		Node *r = record_of(n->x);
 		if (!r) return;
 		std::string have;
-		for (Node *fi : r->v) { if (fi->s == n->s) return; have += (have.empty() ? "" : ", ") + fi->s; }
-		err(n, "the record has no field '" + n->s + "' (its fields: " + (have.empty() ? "none" : have) + ")" + (assigning ? "; assignment does not add fields" : ""));
+		std::string best;
+		size_t bd = SIZE_MAX, n_ = 0;
+		for (Node *fi : r->v) {
+			if (fi->s == n->s) {
+				if (!assigning && fi->x && fi->x->k == K::Std && fi->x->s == "#null") err(n, fi->x->s2);   /* (a JSON null read) */
+				return;
+			}
+			size_t e = edits(n->s, fi->s);
+			if (e < bd) { bd = e; best = fi->s; }
+			if (n_++ < 6) have += (have.empty() ? "" : ", ") + fi->s; else if (n_ == 7) have += ", ...";
+		}
+		std::string hint = !best.empty() && bd < n->s.size() && bd <= std::max<size_t>(1, n->s.size() / 3) ? "did you mean '" + best + "'?" : "its fields: " + (have.empty() ? std::string("none") : have);
+		err(n, "the record has no field '" + n->s + "' (" + hint + ")" + (assigning ? "; assignment does not add fields" : ""));
+	}
+	static size_t edits(const std::string &a, const std::string &b)
+	{
+		std::vector<size_t> d(b.size() + 1);
+		for (size_t j = 0; j <= b.size(); j++) d[j] = j;
+		for (size_t i = 1; i <= a.size(); i++) {
+			size_t prev = d[0]; d[0] = i;
+			for (size_t j = 1; j <= b.size(); j++) { size_t t = d[j]; d[j] = std::min({ d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] != b[j - 1]) }); prev = t; }
+		}
+		return d[b.size()];
 	}
 
 	void assign(Node *n)
@@ -739,6 +760,14 @@ struct Checker {
 			if (a->k == K::NamedArg) ex(a->x, true);
 			else ex(a, true, kc && i == 0);
 		}
+		if (sf == "has" && n->v.size() == 2 && n->v[1]->k == K::String) {   /* has(r, "k") of a record the checker sees: a Bool when loading (true for a null key) */
+			if (Node *r = record_of(n->v[0])) {
+				bool found = false;
+				for (Node *fi : r->v) if (fi->s == n->v[1]->s) found = true;
+				n->k = K::Bool; n->flag = found; n->x = nullptr; n->v.clear();
+				return;
+			}
+		}
 		if (sf == "zeros") {   /* no Float32 default: the dtype is said */
 			bool dt = false;
 			for (Node *a : n->v) if (a->k == K::NamedArg && a->s == "dtype") dt = true;
@@ -755,7 +784,7 @@ struct Checker {
 		switch (n->k) {
 		case K::Number: case K::String: case K::Bool: break;
 		case K::Name: name_read(n); break;
-		case K::Std: if (!in_std(n->s) && !m.std_func(n->s)) err(n, "the standard library has no '" + n->s + "'"); break;
+		case K::Std: if (n->s != "#null" && !in_std(n->s) && !m.std_func(n->s)) err(n, "the standard library has no '" + n->s + "'"); break;   /* (#null: a JSON null, an error when read) */
 		case K::Array: for (Node *i : n->v) ex(i, true); break;
 		case K::Record: {
 			std::set<std::string> seen;
@@ -783,6 +812,7 @@ struct Checker {
 			break;
 		}
 		case K::Binary: {
+			if (n->s == "is") { ex(n->x, true); type(n->y, false); break; }   /* x is f32[n]: decided when loading or building, no narrowing */
 			if (is_cmp(n) && ((is_cmp(n->x) && !n->x->paren) || (is_cmp(n->y) && !n->y->paren)))
 				err(n, "comparisons do not chain: write a < b && b < c");
 			ex(n->x, true); ex(n->y, true);
@@ -797,6 +827,11 @@ struct Checker {
 		case K::Index:
 			if (n->y && n->y->k == K::Lambda) {
 				err(n->y, "brackets take one integer index; a predicate selects nothing (filter with foreach (x as v) { if (...) { yield v; } })");
+				break;
+			}
+			if (n->y && n->y->k == K::String) {   /* r["rope-type"]: a field written as a string (a key that is not a name), checked as r.f is */
+				n->k = K::Field; n->s = n->y->s; n->s2 = "[]"; n->y = nullptr;   /* (s2: written with brackets, for its error) */
+				ex(n->x, true); field_known(n, false);
 				break;
 			}
 			ex(n->x, true); ex(n->y, true);

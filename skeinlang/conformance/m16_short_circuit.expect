@@ -1,3 +1,0 @@
-output factor f64 0 : 4.0
-output theta f64 0 : 10000.0
-output or bool 0 : 1

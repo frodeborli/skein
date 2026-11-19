@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a literal string in brackets reads a record's field (as r.a does; for keys that are not names), checked when loading
+//! expect = {"a": np.int64(1)}
+skein 1;
+{ a: { a: 1 }["a"] }
