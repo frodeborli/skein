@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // a negative position is out of bounds: nothing counts from the end
-//! error run 5:11 position -1 is out of bounds for length 3
+//! error run 6:14 position -1 is out of bounds for length 3
+//! input i = np.int64(-1)
 skein 1;
-f(x) => x[-1];
-f(f32([1, 2, 3]))
+f(x, i) => x[i];
+(i) => f(f32([1, 2, 3]), i)

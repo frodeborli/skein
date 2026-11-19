@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// an index outside the tensor is an error naming the value: nothing is clamped
-//! error run 5:11 position 5 is out of bounds for length 3
+// an index from the data outside the tensor is a run error naming the value: nothing is clamped (known when building: b36)
+//! error run 6:14 position 5 is out of bounds for length 3
+//! input i = np.int64(5)
 skein 1;
-f(x) => x[5];
-f(f32([1, 2, 3]))
+f(x, i) => x[i];
+(i) => f(f32([1, 2, 3]), i)

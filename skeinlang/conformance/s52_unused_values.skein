@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // unused values are not computed and their run errors do not occur: a let none of whose names is used, through a chain of such lets,
-// and an expression statement without an effect (load and build errors are still reported: l64, b26)
+// and an expression statement without an effect (load and build errors are still reported: l64, b26; a position known when building is checked, used or not: b36)
 //! input x = rng.standard_normal(4)
 //! input i = np.array([7], dtype=np.int64)
 //! expect = x.sum() + 1
 skein 1;
 (x, i) => {
-    let bad = x[10];
     let far = x[i];
     let chain = far * 2;
     x[i];

@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// brackets take one integer or a 1-axis integer tensor: a grid of positions is a foreach over its rows
+//! error build 5:16 brackets take one integer or a 1-axis integer tensor, got i64[2, 2]: for each row of positions, foreach (idx as row) => x[row]
+skein 1;
+f32([1, 2, 3])[[[0, 1], [2, 2]]]

@@ -5,5 +5,6 @@
 //! input cols = np.array([1, 5], dtype=np.int32)
 //! input grid = np.array([[0, 1], [4, 4]], dtype=np.int64)
 //! expect = {"rc": x[np.ix_(rows, cols)], "r": x[rows], "c": x[:, cols], "one": x[2, cols], "g": x[grid]}
+// (a 2-axis index is an error, b37: a grid of positions is a foreach over its rows)
 skein 1;
-(x, rows, cols, grid) => { rc: take(x[rows], cols, axis: 1), r: x[rows], c: take(x, cols, axis: 1), one: x[2][cols], g: x[grid] }
+(x, rows, cols, grid) => { rc: take(x[rows], cols, axis: 1), r: x[rows], c: take(x, cols, axis: 1), one: x[2][cols], g: foreach (grid as row) => x[row] }

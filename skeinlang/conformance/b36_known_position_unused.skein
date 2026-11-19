@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a position known when building is checked when building, whether its value is used or not (round 76)
+//! input x = rng.standard_normal(4)
+//! error build 6:22 position 10 is out of bounds for length 4
+skein 1;
+(x) => { let bad = x[10]; let far = x[[1, 9]]; x.sum() }

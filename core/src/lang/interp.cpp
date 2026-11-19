@@ -1730,7 +1730,8 @@ struct Interp {
 	/* ---- selections: take (x[i]), put (x[i] = v), scatter (x[i] op= v), slice, length, transpose, argmax, intdiv ---- */
 
 	static std::string oob_msg(int64_t p, int64_t len) { return "position " + std::to_string(p) + " is out of bounds for length " + std::to_string(len); }
-	void check_pos(const Node *n, int64_t p, int64_t len) { if (p < 0 || p >= len) fail("run", n, oob_msg(p, len)); }
+	/* (known: a position known when building, a number or a literal: checked then, whether its value is used or not; round 76) */
+	void check_pos(const Node *n, int64_t p, int64_t len, bool known = false) { if (p < 0 || p >= len) fail(known ? "build" : "run", n, oob_msg(p, len)); }
 	/* an index: one integer (a number or a 0-d integer tensor) or an integer tensor; on the host its positions, checked; lowered from the
 	 * data, an Int64 expression whose positions are checked when the program runs */
 	struct Index { bool one = false; std::vector<int64_t> shape; std::vector<int64_t> pos; Ten sym; };
@@ -1741,12 +1742,15 @@ struct Interp {
 			fail("build", at, "a Bool inside brackets selects nothing: use y.compress(mask) to select by a mask, or filter with foreach");
 		if (v.t == Value::Num) {
 			if (!v.isint) fail("build", at, "a position must be an integer, got " + describe(v));
-			check_pos(at, v.i, len);
+			check_pos(at, v.i, len, true);
 			ix.one = true; ix.pos = { v.i };
 			return ix;
 		}
 		if (v.t != Value::Tensor || !is_int(v.ten.dt)) fail("build", at, "an index must be an integer or an integer tensor, got " + describe(v));
 		if (v.ten.mask) not_lowered(at, "an index that is a conditional yield (its length depends on the data)");
+		if (v.ten.shape.size() > 1)
+			fail("build", at, "brackets take one integer or a 1-axis integer tensor, got " + describe(v) + ": for each row of positions, foreach (idx as row) => x[row]");
+		bool known = v.ten.weak;   /* (a literal, a range, arithmetic of them: known when building) */
 		ix.one = v.ten.shape.empty();
 		ix.shape = v.ten.shape;
 		if (v.ten.sym) {
@@ -1756,12 +1760,13 @@ struct Interp {
 			idx.affine = v.ten.affine;
 			if (idx.affine.loop == -2 && idx.batch.empty() && idx.shape.size() == 1) {   /* a to b step c: its ends are known now */
 				int64_t cnt = idx.shape[0], lo = idx.affine.b, hi = idx.affine.b + idx.affine.a * (cnt - 1);
-				if (cnt) { check_pos(at, lo, len); check_pos(at, hi, len); }   /* (the others lie between) */
-			} else check_positions(at, idx, len);
+				if (cnt) { check_pos(at, lo, len, known); check_pos(at, hi, len, known); }   /* (the others lie between) */
+			} else if (known && v.ten.host) { Ten h = v.ten; h.buf = h.host; for (int64_t k = 0; k < h.n(); k++) check_pos(at, geti(h, k), len, true); }
+			else idx = check_positions(at, idx, len);
 			ix.sym = idx;
 			return ix;
 		}
-		for (int64_t k = 0; k < v.ten.n(); k++) { int64_t p = geti(v.ten, k); check_pos(at, p, len); ix.pos.push_back(p); }
+		for (int64_t k = 0; k < v.ten.n(); k++) { int64_t p = geti(v.ten, k); check_pos(at, p, len, known); ix.pos.push_back(p); }
 		return ix;
 	}
 	/* the flat positions in x that x taken at ix along axis ax holds (x.shape[:ax] + the index's shape + x.shape[ax + 1:]; loop axes from the
@@ -2969,11 +2974,16 @@ struct Interp {
 		for (int k = 0; k < i.ndim; k++) s2.push_back(i.dims[k].value);
 		checks.push_back({ d, bcast(b, s2), both, msg });
 	}
-	void check_positions(const Node *n, const Ten &idx, int64_t len)
+	/* the positions checked when the program runs; returned with the bad ones 0, so the take itself never reads outside (the check reports
+	 * it: round 76, a backend's own take error came first) */
+	Ten check_positions(const Node *n, const Ten &idx, int64_t len)
 	{
 		Value iv = Value::tensor(idx);
 		Value bad = binop(n, "||", prim2(n, "less", iv, Value::num_i(0)), not_(n, prim2(n, "less", iv, Value::num_i(len))));
 		add_check(n, bad.ten, idx, [len](int64_t p) { return oob_msg(p, len); });
+		Ten safe = prim(n, { bad, iv, Value::num_i(0) }, [&](std::vector<Opd> &o) { return B->where(o[0], o[2], o[1]); }).ten;
+		safe.affine = idx.affine;
+		return safe;
 	}
 	void modulo_check(const Node *at, const Value &a, const Value &b)
 	{
