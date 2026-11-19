@@ -796,7 +796,7 @@ struct Tr {
 	 * their dtype's (a program's Int64 positions, a mask, x + 1) taken within a bound, the largest of 2^22, 2^20 .. 2^10 that proves the step
 	 * (pos + i + accepted: 2^22; the sum of a mask of 19 tokens: 2^18; x * y: 2^12). Such an input or scalar is checked against the smallest
 	 * bound a step needs when a run passes it (InSpec.bound, Plan::small_scalars: an error past it, never a rounded result; an input that
-	 * comes as a ggml tensor on the device is not read on the host: unchecked) */
+	 * comes as a ggml tensor on the device is read back for it) */
 	static constexpr int NLEVELS = 7;   /* the bounds 2^(22 - 2 l) */
 	std::vector<int32_t> rhas[NLEVELS];
 	std::vector<int64_t> rlo[NLEVELS], rhi[NLEVELS];
@@ -4077,6 +4077,17 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			}
 		}
 		if (gt && gt->dev == pl->dev && gt->t->type == leaf->type && ggml_nbytes(gt->t) == ggml_nbytes(leaf)) {   /* used where it is */
+			if (is.bound && gt->t->type == GGML_TYPE_I32) {   /* (exact_ints(): read back to be checked, as a host input is: round 74) */
+				std::vector<int64_t> x = read_i64s(t);
+				for (size_t q = 0; q < x.size(); q++)
+					if (x[q] < -is.bound || x[q] > is.bound) {
+						for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
+						for (auto *m : made) if (m) m->deleter(m);
+						int lg = 63 - __builtin_clzll((uint64_t)is.bound);
+						return fail(SK_E_VALUE, "ggml: an input of %s holds %lld (element %zu), past 2^%d: its arithmetic runs in Float32 here, exact for such inputs only within 2^%d (run it on another device)",
+						            sk_dtype_name((sk_dtype)is.dt), (long long)x[q], q, lg, lg);
+					}
+			}
 			restore.push_back({ leaf, { leaf->data, leaf->buffer } });
 			leaf->data = gt->t->data; leaf->buffer = gt->buf;
 			continue;
@@ -4298,13 +4309,19 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		const std::vector<int64_t> &ss = row_values(c.first);
 		for (size_t b = 0; b < ss.size(); b++) if (ss[b] < -c.second || ss[b] >= c.second) return bad_slot(ss[b], (int64_t)b, c.second);   /* (negative: from the end) */
 	}
-	for (auto &c : pl->index_checks) {   /* take()'s indices in host memory, in range (after the slot pools' checks, which say more) (a device's are not read back for it) */
+	for (auto &c : pl->index_checks) {   /* take()'s indices, in range (after the slot pools' checks, which say more): in host memory, or read back from a
+	                                      * ggml tensor (round 74: a placement uploaded a host input before its run, and index 254 of an axis of 5 read 0) */
 		const sk_step &s = p->steps[c.first];
 		std::vector<int32_t> parts;
 		if (s.kind == SK_STEP_OP && s.op == SKOP_CONCAT) parts.assign(s.operands, s.operands + s.noperands); else parts.push_back(c.first);
 		for (int32_t k : parts) for (InSpec &is : pl->ins) if (is.step == k) {
 			const DLTensor &d = inputs[is.index]->dl_tensor;
-			if (d.device.device_type != kDLCPU || (d.dtype.code != kDLInt && d.dtype.code != kDLUInt) || (d.dtype.bits != 8 && d.dtype.bits != 16 && d.dtype.bits != 32 && d.dtype.bits != 64)) continue;
+			if ((d.dtype.code != kDLInt && d.dtype.code != kDLUInt) || (d.dtype.bits != 8 && d.dtype.bits != 16 && d.dtype.bits != 32 && d.dtype.bits != 64)) continue;
+			if (d.device.device_type != kDLCPU && !gt_of(inputs[is.index])) {
+				for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
+				for (auto *m : made) if (m) m->deleter(m);
+				return fail(SK_E_UNSUPPORTED, "take(): the indices of input %d are in memory ggml cannot read to check them (pass them in host memory)", (int)is.index);
+			}
 			std::vector<int64_t> x = read_i64s(inputs[is.index]);
 			for (size_t q = 0; q < x.size(); q++) if (x[q] < -c.second || x[q] >= c.second) {
 				for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }

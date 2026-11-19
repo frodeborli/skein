@@ -1663,7 +1663,11 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 			pl->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
 			return SK_OK;
 		}
-		clear_error();   /* the general path below: what the backend does not run (empty tensors ...) on the host, a failed device left out */
+		/* the general path below: what the backend does not run (empty tensors ...) on the host, a failed device left out. Not an error of the
+		 * run's values (an index out of range, an integer past what the device computes exactly): the general path ran the stage again with
+		 * its inputs uploaded first, where the backend's checks of host inputs did not see them (round 73: take() of index 254 gave 0) */
+		if (st != SK_E_UNSUPPORTED && st != SK_E_BACKEND && st != SK_E_DEVICE && st != SK_E_OUT_OF_MEMORY) return st;
+		clear_error();
 	}
 	std::vector<bool> done_out(p->noutputs, false);
 	uint64_t moves0 = pl->moves.load(), bytes0 = pl->moved_bytes.load(), ns0 = pl->move_ns.load();
