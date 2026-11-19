@@ -610,7 +610,9 @@ What it settled:
   reference does cost a 27B's decode 5 to 10%). `Pow`, `FloorDivide` and `Remainder` follow C and NumPy at infinities and NaN (`x // inf` is 0 or -1,
   `x % inf` x or inf, `1 ** nan` 1).
 - **Integers narrower than Int32** wrap in their dtype on every backend (`-UInt8(8)` is 248). ggml holds Int64 as Int32: an Int64 input
-  beyond Int32 is refused, and integers computed beyond 2^24 are as exact as Float32.
+  beyond Int32 is refused. ggml computes integers in Float32: it runs integer arithmetic only where libskein's value ranges prove the
+  values within 2^24 (an integer input taken within the largest of 2^22, 2^20 .. 2^10 that proves it, and an error when a run passes one
+  past it); the rest runs on another device, or a ggml-only project refuses it. Nothing is rounded silently.
 - **ggml on GPUs**: the order of equal values' indices in `Sort`, `Argsort` and `Topk` is the device's (the values are the same, and so
   are the elements the indices pick).
 - **Sizes**: a value of more than 2^40 elements is refused on ggml and pjrt (more than any device holds; XLA fused some such broadcasts
