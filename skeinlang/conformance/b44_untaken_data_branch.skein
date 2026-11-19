@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// an if decided by the data builds both branches (round 77): a position known when building is checked in the branch not taken too,
+// interpreted as lowered (here xs[0] is 1, so the then branch is not taken)
+//! input xs = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+//! error build 9:28 position 5 is out of bounds for length 3
+skein 1;
+(xs) => {
+    let y = f32([1, 2, 3]);
+    if (xs[0] > 100.0) { y[5] } else { y[0] }
+}

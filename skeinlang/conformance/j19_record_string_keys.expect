@@ -1,0 +1,4 @@
+output kind bool 0 : 1
+output dim i64 0 : 128
+output same i64 0 : 1
+output both i64 0 : 2

@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// an empty result of [d] yields is [0, d] (round 77): the body built symbolically, both branches of an if on the data
+//! input xs = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+//! expect = {"range": np.zeros((0, 3), dtype=np.float32), "filter": np.zeros((0, 2), dtype=np.float32), "first": np.zeros((0, 2), dtype=np.float32), "two": np.zeros((0, 2), dtype=np.float32)}
+skein 1;
+(xs) => {
+    range: foreach (0 to -1 as i) => zeros([3], f32),
+    filter: foreach (xs as x) { if (x > 100.0) { yield x * ones([2], f32); } },
+    first: foreach (xs.first(0) as x) => x * ones([2], f32),
+    two: foreach (xs as x) { if (x > 100.0) { yield x * ones([2], f32); } else { if (x > 200.0) { yield ones([2], f32); } } }
+}

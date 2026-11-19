@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // an array holding a null: reading the array reads the null, a load error naming the element
-//! error load 6:1 holes[1] is null in lib/json_cfg.json; Skein has no null value
+//! error load 6:5 holes[1] is null in lib/json_cfg.json; Skein has no null value
 skein 1;
 use "lib/json_cfg.json" as cfg;
 cfg.holes

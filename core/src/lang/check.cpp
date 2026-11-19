@@ -138,6 +138,14 @@ struct Checker {
 		m.diags.push_back(d);
 	}
 	static std::string at(const Node *n) { return std::to_string(n->line) + ":" + std::to_string(n->col); }
+	/* an error in the one format: at [col, col + len) of line, that span underlined */
+	void err_span(Node *n, int line, int col, int len, const std::string &msg)
+	{
+		Diag d;
+		d.severity = "error"; d.phase = "load"; d.file = n && n->file ? n->file->path : f ? f->path : "";
+		d.line = line; d.col = col; d.message = msg + underline(n ? n->file : nullptr, line, col, col + len);
+		m.diags.push_back(d);
+	}
 
 	Node *mk(K k, const Node *at)
 	{
@@ -407,7 +415,7 @@ struct Checker {
 		size_t bd = SIZE_MAX, n_ = 0;
 		for (Node *fi : r->v) {
 			if (fi->s == n->s) {
-				if (!assigning && fi->x && fi->x->k == K::Std && fi->x->s == "#null") err(n, fi->x->s2);   /* (a JSON null read) */
+				if (!assigning && fi->x && fi->x->k == K::Std && fi->x->s == "#null") field_err(n, fi->x->s2);   /* (a JSON null read) */
 				return;
 			}
 			size_t e = edits(n->s, fi->s);
@@ -415,7 +423,16 @@ struct Checker {
 			if (n_++ < 6) have += (have.empty() ? "" : ", ") + fi->s; else if (n_ == 7) have += ", ...";
 		}
 		std::string hint = !best.empty() && bd < n->s.size() && bd <= std::max<size_t>(1, n->s.size() / 3) ? "did you mean '" + best + "'?" : "its fields: " + (have.empty() ? std::string("none") : have);
-		err(n, "the record has no field '" + n->s + "' (" + hint + ")" + (assigning ? "; assignment does not add fields" : ""));
+		std::string msg = "the record has no field '" + n->s + "' (" + hint + ")" + (assigning ? "; assignment does not add fields" : "");
+		field_err(n, msg);
+	}
+	/* an error at a field read r.f or r["f"]: the field's name underlined */
+	void field_err(Node *n, const std::string &msg)
+	{
+		bool br = n->s2 == "[]";
+		int line, col;
+		if (after_pos(n->x, br ? "[" : "." + n->s, line, col)) err_span(n, line, br ? col : col + 1, (int)n->s.size() + (br ? 4 : 0), msg);
+		else err(n, msg);
 	}
 	static size_t edits(const std::string &a, const std::string &b)
 	{
@@ -740,9 +757,9 @@ struct Checker {
 			if (d) {
 				c->decl = d->node;
 				for (size_t i = d->depth; i < loops.size(); i++) loops[i].reads[d]++;
-				if (d->notfn)
-					err(c, "'" + c->s + "' is not a function: the declaration at " + at(d->node) + " gives it a value that is not one" +
-						(in_std(c->s) ? std::string(" (it shadows the standard library's " + c->s + "; std." + c->s + "(...) still calls that)") : std::string()));
+				if (d->notfn)   /* (a variable hides the function of that name, as a variable hides a variable: round 77) */
+					err_span(c, c->line, c->col, (int)c->s.size(), c->s + " is not a function here: the variable declared at " + at(d->node) + " hides it" +
+						(in_std(c->s) ? std::string(" (std." + c->s + "(...) still calls the standard library's)") : std::string()));
 			} else if (!in_std(c->s)) {
 				if (!quiet_unknown) pending.push_back({ c, true });
 			}
@@ -779,7 +796,10 @@ struct Checker {
 		case K::Array: for (Node *i : n->v) ex(i, true); break;
 		case K::Record: {
 			std::set<std::string> seen;
-			for (Node *fi : n->v) { if (!seen.insert(fi->s).second) err(fi, "the field '" + fi->s + "' appears twice in the record"); ex(fi->x, true); }
+			for (Node *fi : n->v) {
+				if (!seen.insert(fi->s).second) err_span(fi, fi->line, fi->col, (int)fi->s.size() + (fi->flag ? 2 : 0), "the field '" + fi->s + "' appears twice in the record" + (fi->flag ? " (a string key that is a name is that field: \"" + fi->s + "\" is " + fi->s + ")" : ""));
+				ex(fi->x, true);
+			}
 			break;
 		}
 		case K::Block: block(n, used); break;
@@ -833,6 +853,7 @@ struct Checker {
 		case K::Method: {   /* x.f(a) is f(x, a) */
 			Node *callee = mk(K::Name, n);
 			callee->s = n->s;
+			{ int l, c; if (after_pos(n->x, "." + n->s, l, c)) { callee->line = l; callee->col = c + 1; } }   /* (at the method's name) */
 			std::vector<Node *> args{ n->x };
 			args.insert(args.end(), n->v.begin(), n->v.end());
 			n->k = K::Call; n->x = callee; n->v = args; n->s.clear();

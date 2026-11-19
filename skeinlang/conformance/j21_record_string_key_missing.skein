@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a string key that the record does not have: a load error at the key, underlined
+//! error load 6:7 the record has no field 'rope-typ' (did you mean 'rope-type'?)
+skein 1;
+let hyphen = { "rope-type": "linear", dim: 128 };
+hyphen["rope-typ"]

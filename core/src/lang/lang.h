@@ -43,7 +43,7 @@ struct File;
  *   std        s name (std.name: the standard library's, whatever the program declares)
  *   number     s text                                               string    s text (escapes resolved)
  *   bool       flag                                                 name      s
- *   array      v items                                              record    v field_init      field_init s name, x value
+ *   array      v items                                              record    v field_init      field_init s name, x value, flag: written as a string
  * The checker fills the annotations below. */
 struct Node {
 	K k;
@@ -157,6 +157,15 @@ std::vector<Diag> compile_notes(Program &p);
 void share_states(Program &to, Program &from);
 
 std::string diags_json(const std::vector<Diag> &d);
+
+/* the one error format (round 76): the column after n's text; the start of n's span; the source line with [col, end) underlined; n's
+ * span underlined ("\n  <line>\n  ^^^", appended to a message) */
+int tok_end(const Node *n);
+void span_start(const Node *n, int &line, int &col);
+std::string underline(const File *f, int line, int col, int end);
+std::string excerpt(const Node *n);
+/* where needle first appears after the text of `after` (a method's or field's name after its object) */
+bool after_pos(const Node *after, const std::string &needle, int &line, int &col);
 
 } // namespace lang
 } // namespace sk

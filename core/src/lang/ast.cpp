@@ -123,7 +123,7 @@ struct Conv {
 		case K::Name: n->s = str_of(skl_get(v, "name")); break;
 		case K::Array: n->v = list("items"); break;
 		case K::Record: n->v = list("fields"); break;
-		case K::FieldInit: n->s = str_of(skl_get(v, "name")); n->x = ch("value"); break;
+		case K::FieldInit: n->s = str_of(skl_get(v, "name")); if (skl_get(v, "quoted")) { n->s = unescape(n->s); n->flag = true; }   /* (flag: written as a string) */ n->x = ch("value"); break;
 		}
 		return n;
 	}
@@ -368,6 +368,76 @@ std::string diags_json(const std::vector<Diag> &ds)
 			",\"column\":" + std::to_string(d.col) + ",\"message\":" + jstr(d.message) + "}";
 	}
 	return o + "]";
+}
+
+/* ---- the one error format's excerpt (round 76; shared by the checker and the interpreter, round 77) ---- */
+int tok_end(const Node *n)   /* the column after n's text, on its first line (approximate for strings with escapes) */
+{
+	if (!n) return 0;
+	int c = n->col;
+	int e;
+	switch (n->k) {
+	case K::Name: case K::Number: e = c + (int)n->s.size(); break;
+	case K::String: e = c + (int)n->s.size() + 2; break;
+	case K::Bool: e = c + (n->flag ? 4 : 5); break;
+	case K::Std: e = c + 4 + (int)n->s.size(); break;
+	case K::Index: e = tok_end(n->y) + 1; break;
+	case K::Call: e = n->v.empty() ? tok_end(n->x) + 2 : tok_end(n->v.back()) + 1; break;
+	case K::Field: e = tok_end(n->x) + (n->s2 == "[]" ? 4 : 1) + (int)n->s.size(); break;   /* (r.f, or r["f"]) */
+	case K::Binary: case K::NamedArg: e = tok_end(n->y ? n->y : n->x); break;
+	case K::Unary: e = tok_end(n->x); break;
+	case K::Ternary: e = tok_end(n->z); break;
+	case K::Array: case K::Record: e = n->v.empty() ? c + 2 : tok_end(n->v.back()) + 1; break;
+	case K::FieldInit: e = tok_end(n->x); break;
+	default: e = c + 1; break;
+	}
+	return n->paren ? e + 1 : e;
+}
+void span_start(const Node *n, int &line, int &col)
+{
+	if (!n) return;
+	if (n->line > 0 && (n->line < line || (n->line == line && n->col < col))) { line = n->line; col = n->col; }
+	for (const Node *c : { n->x, n->y, n->z }) if (c && n->k != K::Foreach && n->k != K::Lambda) span_start(c, line, col);
+	if (n->k == K::Call || n->k == K::Array || n->k == K::Record) for (const Node *c : n->v) span_start(c, line, col);
+}
+/* the source line `line` of f with columns [col, end) underlined ("" when the line is not in f) */
+std::string underline(const File *f, int line, int col, int end)
+{
+	if (!f || line <= 0) return "";
+	const std::string &src = f->src;
+	size_t p = 0;
+	for (int l = 1; l < line && p != std::string::npos; l++) { p = src.find('\n', p); if (p != std::string::npos) p++; }
+	if (p == std::string::npos) return "";
+	size_t q = src.find('\n', p);
+	std::string text = src.substr(p, q == std::string::npos ? std::string::npos : q - p);
+	if (end <= col || end > (int)text.size() + 1) end = (int)text.size() + 1;
+	std::string under(col > 1 ? (size_t)(col - 1) : 0, ' ');
+	for (size_t k = 0; k < under.size() && k < text.size(); k++) if (text[k] == '\t') under[k] = '\t';
+	return "\n  " + text + "\n  " + under + std::string((size_t)std::max(1, end - col), '^');
+}
+std::string excerpt(const Node *operand)
+{
+	if (!operand || !operand->file || operand->line <= 0) return "";
+	int line = INT_MAX, col = INT_MAX;
+	span_start(operand, line, col);
+	if (operand->paren && col > 1) col--;
+	return underline(operand->file, line, col, operand->line == line ? tok_end(operand) : INT_MAX / 2);
+}
+
+/* where needle first appears after the text of `after` (a method's or field's name after its object): false when not found */
+bool after_pos(const Node *after, const std::string &needle, int &line, int &col)
+{
+	if (!after || !after->file || after->line <= 0) return false;
+	const std::string &src = after->file->src;
+	size_t p = 0;
+	for (int l = 1; l < after->line && p != std::string::npos; l++) { p = src.find('\n', p); if (p != std::string::npos) p++; }
+	if (p == std::string::npos) return false;
+	size_t q = src.find(needle, p + (size_t)std::max(0, tok_end(after) - 1));
+	if (q == std::string::npos) return false;
+	line = 1; size_t ls = 0;
+	for (size_t k = 0; k < q; k++) if (src[k] == '\n') { line++; ls = k + 1; }
+	col = (int)(q - ls) + 1;
+	return true;
 }
 
 } // namespace lang

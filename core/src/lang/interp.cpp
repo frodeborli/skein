@@ -346,53 +346,6 @@ struct Interp {
 	}
 	/* ---- one error format (round 76): the location, the source line, the failing operation's operand underlined (spans nest: a["x"][0]
 	 * underlines its whole left side), and "op needs X, got Y" with a short preview of the value ---- */
-	static int tok_end(const Node *n)   /* the column after n's text, on its first line (approximate for strings with escapes) */
-	{
-		if (!n) return 0;
-		int c = n->col;
-		int e;
-		switch (n->k) {
-		case K::Name: case K::Number: e = c + (int)n->s.size(); break;
-		case K::String: e = c + (int)n->s.size() + 2; break;
-		case K::Bool: e = c + (n->flag ? 4 : 5); break;
-		case K::Std: e = c + 4 + (int)n->s.size(); break;
-		case K::Index: e = tok_end(n->y) + 1; break;
-		case K::Call: e = n->v.empty() ? tok_end(n->x) + 2 : tok_end(n->v.back()) + 1; break;
-		case K::Field: e = tok_end(n->x) + 1 + (int)n->s.size(); break;
-		case K::Binary: case K::NamedArg: e = tok_end(n->y ? n->y : n->x); break;
-		case K::Unary: e = tok_end(n->x); break;
-		case K::Ternary: e = tok_end(n->z); break;
-		case K::Array: case K::Record: e = n->v.empty() ? c + 2 : tok_end(n->v.back()) + 1; break;
-		case K::FieldInit: e = tok_end(n->x); break;
-		default: e = c + 1; break;
-		}
-		return n->paren ? e + 1 : e;
-	}
-	static void span_start(const Node *n, int &line, int &col)
-	{
-		if (!n) return;
-		if (n->line > 0 && (n->line < line || (n->line == line && n->col < col))) { line = n->line; col = n->col; }
-		for (const Node *c : { n->x, n->y, n->z }) if (c && n->k != K::Foreach && n->k != K::Lambda) span_start(c, line, col);
-		if (n->k == K::Call || n->k == K::Array || n->k == K::Record) for (const Node *c : n->v) span_start(c, line, col);
-	}
-	std::string excerpt(const Node *operand)
-	{
-		if (!operand || !operand->file || operand->line <= 0) return "";
-		int line = INT_MAX, col = INT_MAX;
-		span_start(operand, line, col);
-		if (operand->paren && col > 1) col--;
-		const std::string &src = operand->file->src;
-		size_t p = 0;
-		for (int l = 1; l < line && p != std::string::npos; l++) { p = src.find('\n', p); if (p != std::string::npos) p++; }
-		if (p == std::string::npos) return "";
-		size_t q = src.find('\n', p);
-		std::string text = src.substr(p, q == std::string::npos ? std::string::npos : q - p);
-		int end = operand->line == line ? tok_end(operand) : (int)text.size() + 1;
-		if (end <= col || end > (int)text.size() + 1) end = (int)text.size() + 1;
-		std::string under(col > 1 ? (size_t)(col - 1) : 0, ' ');
-		for (size_t k = 0; k + 1 < under.size() + 1 && k < (size_t)(col - 1) && k < text.size(); k++) if (text[k] == '\t') under[k] = '\t';
-		return "\n  " + text + "\n  " + under + std::string((size_t)std::max(1, end - col), '^');
-	}
 	/* the one function errors go through: op needs X, got Y (located at the operand, its span underlined) */
 	[[noreturn]] void need(const char *phase, const Node *at, const Node *operand, const std::string &op, const std::string &needs, const Value &got, const std::string &hint = "")
 	{
@@ -2186,7 +2139,22 @@ struct Interp {
 	Value get_field(Node *at, const Value &r, const std::string &f)
 	{
 		if (r.t == Value::Rec) {
-			for (auto &kv : *r.rec) if (kv.first == f) { if (kv.second.t == Value::Void && !kv.second.str.empty()) fail("load", at, kv.second.str); return kv.second; }   /* (a JSON null) */
+			for (auto &kv : *r.rec) if (kv.first == f) {
+				if (kv.second.t == Value::Void && !kv.second.str.empty()) {   /* (a JSON null: the field's name underlined, as the checker does) */
+					const Node *u = user_at(at);
+					bool br = u->s2 == "[]";
+					int line, col;
+					if (u == at && u->k == K::Field && after_pos(u->x, br ? "[" : "." + f, line, col)) {
+						if (!br) col++;
+						Diag d;
+						d.severity = "error"; d.phase = "load"; d.file = u->file ? u->file->path : ""; d.line = line; d.col = col;
+						d.message = kv.second.str + underline(u->file, line, col, col + (int)f.size() + (br ? 4 : 0));
+						throw Error{ d };
+					}
+					fail("load", at, kv.second.str);
+				}
+				return kv.second;
+			}
 			need("build", at, at->x, at->s2 == "[]" ? "[\"" + f + "\"]" : "." + f, "a record with that field", r);
 		}
 		if (at->s2 == "[]") need("build", at, at->x, "[\"" + f + "\"]", "a record (a string key reads a record's field; the index of a tensor or a string is an integer)", r);
@@ -2539,7 +2507,7 @@ struct Interp {
 		sequential_check(n, env);
 		if (n->passes) return Value();
 		if (n->yields == 0) return Value();
-		if (out.yields.empty() && src.n == 0) { Value e; if (empty_shape(n, env, srcv, e)) return e; }
+		if (out.yields.empty() && src.n >= 0) { Value e; if (empty_shape(n, env, srcv, e)) return e; }   /* (an empty source, or a filter that kept nothing) */
 		return stack_yields(n, out.yields, srcv, &out.yield_ats);
 	}
 	/* an empty loop's result keeps the yield's shape (round 76): the body built once on an element of zeros (a scratch copy of the
@@ -2559,8 +2527,10 @@ struct Interp {
 		Env saved = env;
 		auto saved_unused = failed_unused;
 		auto saved_checks = checks;
-		bool saved_lowering = lowering;
+		bool saved_lowering = lowering, saved_probing = probing;
+		auto saved_seen = set_seen;
 		lowering = false;   /* (the element is a constant: run on the host, values from the data stay expressions) */
+		probing = true;     /* (both branches of an if on the data yield: the body built symbolically) */
 		LoopOut out;
 		bool ok = true;
 		try {
@@ -2568,7 +2538,7 @@ struct Interp {
 			Source d = source(n->w->x, dummy);
 			out = run_elements(n, env, d, 0, 1, nullptr, nullptr);
 		} catch (Error &f) {
-			env = saved; failed_unused = saved_unused; checks = saved_checks; lowering = saved_lowering;
+			env = saved; failed_unused = saved_unused; checks = saved_checks; lowering = saved_lowering; probing = saved_probing; set_seen = saved_seen;
 			if (f.d.phase != "run") throw;
 			ok = false;
 		}
@@ -2576,6 +2546,8 @@ struct Interp {
 		failed_unused = saved_unused;
 		checks = saved_checks;
 		lowering = saved_lowering;
+		probing = saved_probing;
+		set_seen = saved_seen;
 		if (!ok || out.yields.empty()) return false;
 		Value one = stack_yields(n, out.yields, dummy, &out.yield_ats);
 		if (one.t != Value::Tensor || one.ten.shape.empty()) return false;
@@ -2865,10 +2837,20 @@ struct Interp {
 		case K::Block: return eval_block(n, env);
 		case K::If: {
 			Value c = eval(n->x, env);
+			if (c.t == Value::Tensor && c.ten.sym && c.ten.known && c.ten.host && c.ten.batch.empty() && c.ten.dt == SK_BOOL && c.ten.shape.empty()) {
+				Ten h = c.ten; h.sym = Ref(); h.buf = c.ten.host; c = Value::tensor(h);   /* (lowering: a condition known when building decides as interpreted) */
+			}
 			if (c.t == Value::Tensor && c.ten.sym) return if_sym(n, env, c);
-			if (condition(n->x, c)) return eval_block(n->y, env);
-			if (!n->z) return Value();
-			return n->z->k == K::If ? eval(n->z, env) : eval_block(n->z, env);
+			bool cv = condition(n->x, c);
+			auto branch = [&](Node *b) { return !b ? Value() : b->k == K::If ? eval(b, env) : eval_block(b, env); };
+			if (c.t != Value::Tensor || c.ten.known) return branch(cv ? n->y : n->z);   /* decided when building: only that branch is built */
+			/* decided by the data (round 77): both branches are part of the build, as lowered; the one not taken is built for its build
+			 * errors (then before else, build errors before run errors), its values and effects dropped */
+			if (!cv) { build_untaken(n->y, env); return branch(n->z); }
+			Value r;
+			try { r = branch(n->y); } catch (Error &e) { if (e.d.phase == "run") build_untaken(n->z, env); throw; }
+			build_untaken(n->z, env);
+			return r;
 		}
 		case K::Ternary: {
 			Value c = eval(n->x, env);
@@ -2905,7 +2887,8 @@ struct Interp {
 				return convert(n, a.pos[0], f.dt);
 			}
 			if (f.t != Value::Fn) {
-				if (c->k == K::Name && c->decl) fail("build", c, "'" + c->s + "' is not a function: it is " + describe(f) + " (declared at " + std::to_string(c->decl->line) + ":" + std::to_string(c->decl->col) + ")");
+				if (c->k == K::Name && c->decl)   /* (a variable hides the function of that name: round 77) */
+					need("build", c, c, c->s + "()", "a function", f, "the variable declared at " + std::to_string(c->decl->line) + ":" + std::to_string(c->decl->col) + " hides " + c->s + (is_builtin(c->s) || m.std_func(c->s) ? " (std." + c->s + "(...) still calls the standard library's)" : ""));
 				fail("build", n, std::string("cannot call ") + kind_name(f));
 			}
 			if (opt.pushdown && !f.fn->builtin.empty() && reading_forms().count(f.fn->builtin) && !n->v.empty() && n->v[0]->k != K::NamedArg && could_be_lazy(n->v[0], env)) {
@@ -3259,6 +3242,31 @@ struct Interp {
 		Value r = prim(at, { c, a, b }, [&](std::vector<Opd> &o) { return B->where(o[0], o[1], o[2]); });
 		if (weak && r.ten.shape.empty()) r.ten.weak = true;
 		return r;
+	}
+	/* a branch of an if decided by the data that is not taken, built for its build errors: a scratch copy of the variables, its yields
+	 * dropped (kept while probing an empty loop's yield shape), its run errors meaning nothing (lowered, they are checks under a condition
+	 * that does not hold) */
+	bool probing = false;
+	void build_untaken(Node *b, Env &env)
+	{
+		if (!b) return;
+		Env scratch = env;
+		auto saved_seen = set_seen;
+		auto saved_checks = checks;
+		auto saved_unused = failed_unused;
+		Collector drop;
+		bool own = !probing && !collectors.empty();
+		if (own) collectors.push_back(&drop);
+		try {
+			if (b->k == K::If) eval(b, scratch); else eval_block(b, scratch);
+		} catch (Error &e) {
+			if (own) collectors.pop_back();
+			set_seen = saved_seen; checks = saved_checks; failed_unused = saved_unused;
+			if (e.d.phase != "run") throw;
+			return;
+		}
+		if (own) collectors.pop_back();
+		set_seen = saved_seen; checks = saved_checks; failed_unused = saved_unused;
 	}
 	Value if_sym(Node *n, Env &env, const Value &c)
 	{

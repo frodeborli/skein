@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// an empty result keeps the yield's shape and dtype (round 77): a scalar yield gives [0] of its dtype, from an empty source or a filter
+// that keeps nothing
+//! input xs = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+//! expect = {"none": np.zeros(0, dtype=np.float32), "kept": np.zeros(0, dtype=np.int64)}
+skein 1;
+(xs) => {
+    none: foreach (0 to -1 as i) => f32(i),
+    kept: foreach (xs as x) { if (x > 100.0) { yield i64(x); } }
+}

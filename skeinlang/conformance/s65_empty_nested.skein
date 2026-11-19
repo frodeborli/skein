@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// nested empty results keep every trailing size (round 77): an empty inner loop under a non-empty outer one, and the reverse
+//! input xs = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+//! expect = {"inner": np.zeros((2, 0, 3), dtype=np.float32), "outer": np.zeros((0, 3, 3), dtype=np.float32), "filtered": np.zeros((3, 0, 2), dtype=np.float32)}
+skein 1;
+(xs) => {
+    inner: foreach (0 to 1 as i) => foreach (0 to -1 as j) => zeros([3], f32),
+    outer: foreach (0 to -1 as i) => foreach (0 to 2 as j) => zeros([3], f32),
+    filtered: foreach (xs as x) => foreach (xs as y) { if (y > 100.0) { yield y * ones([2], f32); } }
+}

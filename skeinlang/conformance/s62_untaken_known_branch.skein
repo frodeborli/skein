@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// an if decided when building builds only the branch it takes (round 77): its other branch's build errors do not occur; an if decided by
+// the data drops the run errors of the branch not taken (lowered, they are checks under a condition that does not hold)
+//! input xs = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+//! input i = np.int64(7)
+//! expect = {"lit": np.float32(1), "len": np.float32(1), "data": np.float32(2)}
+skein 1;
+(xs, i) => {
+    let y = f32([1, 2, 3]);
+    let lit = f32([1, 2, 3]);
+    {
+        lit: if (lit[0] > 100.0) { y[5] } else { y[0] },
+        len: if (length(y) > 5) { y[5] } else { y[0] },
+        data: if (xs[0] > 100.0) { y[i] } else { y[1] }
+    }
+}

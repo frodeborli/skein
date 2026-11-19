@@ -98,7 +98,8 @@ foreach (zeros([3], i64) as z) {
 // some is 1 here.
 // Declaring a name twice in one scope is a load error; using a name above a later declaration of it in the same
 // scope is a load error (a name means one thing per scope). Shadowing across scopes, standard-library names
-// included, is free and gives no warning.
+// included, is free and gives no warning. A function is a variable, and x.f(a) is f(x, a) looked up by the same
+// scoping: a local `let rows = ...` hides std rows, so x.rows() in that scope is an error (std.rows(x) still works).
 inner(x) {
     let double = (y) => y * 4;             // shadows the top-level double inside inner only
     double(x)
@@ -257,6 +258,8 @@ let noType = all([]);                      // [r75] an empty literal takes its d
 let blk = { let a1 = 1; a1 + 1 };          // a block expression: its last expression is its value
 let ops = { next: (x) => x + 1 };
 let stepped = (ops.next)(3);               // calling a function kept in a record field
+let hyphen = { "rope-type": "linear", dim: 128 };  // [planned] a key that isn't a name: a literal string, as in JSON
+let ropeKind = hyphen["rope-type"];        // read with the same literal string; hyphen.dim as usual
 
 
 // ============================================================================================================

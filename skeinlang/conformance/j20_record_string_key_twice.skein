@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// one field declared twice, once as a name and once as a string, is a load error
+//! error load 5:11 the field 'dim' appears twice in the record (a string key that is a name is that field: "dim" is dim)
+skein 1;
+{ dim: 1, "dim": 2 }

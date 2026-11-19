@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// record literals take keys that are not names as literal strings (round 77), read with the same literal string and checked as
+// fields are; a string key that is a name is that field: { "dim": 1 }.dim
+//! expect = {"kind": np.bool_(True), "dim": np.int64(128), "same": np.int64(1), "both": np.int64(2)}
+skein 1;
+let hyphen = { "rope-type": "linear", dim: 128 };
+{ kind: hyphen["rope-type"] == "linear", dim: hyphen.dim, same: { "dim": 1 }.dim, both: { "dim": 2 }["dim"] }
