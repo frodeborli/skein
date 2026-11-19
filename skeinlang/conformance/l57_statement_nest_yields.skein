@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// statement foreach loops nested in each other, none of them used as a value: the inner yields pass to the outer one, which passes them
+// nowhere
+//! error load 9:19 these yields go nowhere
+skein 1;
+f(m) {
+    foreach (m.rows() as r) {
+        foreach (r as e) {
+            yield e;
+        }
+    }
+    1
+}
+1

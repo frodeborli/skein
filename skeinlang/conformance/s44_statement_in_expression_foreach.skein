@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// the legal nest: statement foreach loops inside an expression foreach pass their yields outward, flattened, from one level: two
+// statement levels under the expression foreach (2 x 3 x 2 values) give 12; the expression foreach's own body yields nothing directly
+//! input x = np.arange(12.0).reshape(2, 3, 2)
+//! expect = x.reshape(-1) * 10
+skein 1;
+x => foreach (x as m) {
+    foreach (m as r) {
+        foreach (r as v) { yield v * 10; }
+    }
+}

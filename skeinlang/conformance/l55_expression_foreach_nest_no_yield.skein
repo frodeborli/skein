@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// an expression foreach whose whole nest yields nothing (its inner statement foreach yields nothing either): a load error
+//! error load 7:13 this foreach is used as a value but yields nothing
+skein 1;
+f(m) {
+    let s = 0;
+    let t = foreach (m.rows() as r) { foreach (r as e) { s += e; } };
+    s
+}
+1

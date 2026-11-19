@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a statement foreach (its value is not used) that yields, with no expression foreach around it: the yields go nowhere
+//! error load 6:31 these yields go nowhere
+skein 1;
+f(xs) {
+    foreach (xs as x) { yield x * 2; }
+    1
+}
+1

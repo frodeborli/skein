@@ -470,9 +470,9 @@ struct Checker {
 
 		if (ns->root == n) {
 			if (ns->kind == 0 && used)
-				err(n, "this foreach yields nothing, so it has no value: it is a statement" + (names.empty() ? std::string() : " that changes " + names) + "; use it as one, or yield values");
+				err(n, "this foreach is used as a value but yields nothing: it is a statement" + (names.empty() ? std::string() : " that changes " + names) + "; use it as one, or yield values");
 			if (ns->orphan && ns->kind)
-				err(ns->first_yield, "the yields of this loop go nowhere: the foreach at " + at(n) + " is a statement outside any loop (a statement loop passes its yields to the enclosing loop); use its value: let ys = foreach (...) { ... };");
+				err(ns->first_yield, "these yields go nowhere: the value of the foreach at " + at(n) + " is not used, and no foreach whose value is used encloses it (a statement foreach passes its yields to the enclosing one); use it as a value (let s = foreach ...) or remove the yields");
 			if (ns->kind == 2 && !keyed_ok && used)
 				err(n, "keyed yields (yield k => v) must be combined by .sum(n), .max(n), .min(n) or .put(n) applied to the loop");
 		}

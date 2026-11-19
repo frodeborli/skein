@@ -195,16 +195,24 @@ The body is always a block. A `foreach` produces exactly what it yields:
 |---|---|
 | `yield v;` | an ordered sequence: 0, 1 or more values per element (map, filter, expand) |
 | `yield k => v;` | values at positions; a reduction combines equal keys: `.sum(n)`, `.max(n)`, `.min(n)`, `.put(n)` (a run error on duplicates and on positions no key reaches; `.max(n)` and `.min(n)` leave those at their identity: -inf/+inf, or the integer's limits) |
-| no `yield` | a statement: it changes `&` variables and outer variables; using it as a value is a build-time error naming what it changes |
+| no `yield` | a statement: it changes `&` variables and outer variables; using it as a value is a load error naming what it changes |
 
 - `zip(a, b, …)` walks its sources in lockstep and never broadcasts: lengths must be equal, and the error names both lengths and
   suggests `.broadcastTo()` when stretching is meant. Every pair (an outer product) is two nested loops.
 - `yield` copies the value at that moment (never a view of the source), so `yield w; w = limit;` yields the old value.
 - Unkeyed and keyed yields don't mix in one body. The compiler counts a static bound on yields per element; an unbounded count is an error.
-- **Nests** (Frode, 2026-11-19). A `foreach` used as a statement passes its yields on to the enclosing loop, flattened: two statement
-  levels of 2 and 3 elements with `yield x[i][j].last(2);` inside give shape `(6, 2)` at the outer loop. A `foreach` whose value is used
-  (`let y = foreach …`, `yield foreach …`, `foreach (…) { … }.sum(n)`) starts a nest of its own. Within one nest, yields come from one
-  level only; yields at two levels are a load error naming both. Keyed yields pass on the same way.
+- **Two forms** (Frode, 2026-11-19). An **expression foreach** is one whose value is used: `let s = foreach …`, `yield foreach …`, an
+  argument or an operand (`foreach (…) { … }.sum(n)`), a function's or block's value. A **statement foreach** is one whose value is not
+  used.
+  - Every yield must reach an expression foreach. A statement foreach nested inside an expression foreach passes its yields outward to
+    it, flattened: two statement levels of 2 and 3 elements with `yield x[i][j].last(2);` inside give shape `(6, 2)` at the expression
+    foreach. An expression foreach with its statement loops inside is one **nest**; an expression foreach inside another starts a nest of
+    its own.
+  - Within one nest, yields come from one level only; yields at two levels are a load error naming both. Keyed yields pass outward the
+    same way.
+  - An expression foreach whose nest yields nothing is a load error ("this foreach is used as a value but yields nothing").
+  - A statement foreach with no expression foreach around it must not yield, directly or through statement loops inside it: a load
+    error ("these yields go nowhere: … use it as a value (let s = foreach …) or remove the yields").
 - `&x` writes back: elements not assigned keep their value; the source variable holds the updated collection afterwards. Other variables
   holding the old collection still see the old values. Assigning to a loop variable without `&` is an error that explains `&`.
 - With `&`, the source must be a variable or a **view** of one: `x`, `x.rows()`, `x.columns()`, `x.tiles(…)`, `x.slice(a, n)`,
