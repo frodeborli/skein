@@ -133,6 +133,8 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | round | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 |
 | rsqrt | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
 | scatter_add | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
+| scatter_max | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 |
+| scatter_min | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 |
 | selu | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
 | set_rows | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 |
 | sigmoid | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |

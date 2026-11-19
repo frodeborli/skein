@@ -131,17 +131,17 @@ Sharing the walk means the lowering reports the interpreter's load and build err
 | functions, lambdas, records, arrays, loops over arrays | inlined / unrolled at build time |
 | `std.skein`'s `silu`, `softmax`, `rmsNorm`, `rope`, `attention` | named operations `silu`, `softmax`, `rms_norm`, `rope`, `attention` |
 
-On the conformance suite, every target gives the same picture:
+On the conformance suite (round 72), every target gives the same picture, the Mac's ggml-metal included:
 
-- 150 of 165 cases lowered and agreeing with the interpreter;
-- 13 not lowered yet;
+- 159 of 173 cases lowered and agreeing with the interpreter;
+- 12 not lowered (the decisions above);
 - 2 interpreter only, because their error is the merge check's.
 
-How the 150 cases ran differs by target:
+How the 159 cases ran differs by target:
 
 - reference and pjrt: entirely on the target;
-- ggml-cpu, ggml-cuda and ggml-vulkan: 42 placed partly on `reference:cpu`, mostly Float64 inputs; FlashAttention (Float32) runs
-  wholly on the device.
+- ggml-cpu, ggml-cuda, ggml-vulkan and ggml-metal: 44 placed partly on `reference:cpu`, mostly Float64 inputs; FlashAttention
+  (Float32) runs wholly on the device.
 
 **Exposure**
 
@@ -254,3 +254,16 @@ Open questions, with the conservative choice made:
    take the range.
 2. **The range desugaring ignores shadowing**: `x[a..b]` means the standard library's `from` and `first` even where a file defines its
    own.
+3. **Decode with a key/value cache** (round 72) is not written: prefill only. Two things are missing, and neither is a small step:
+   - a compiled program that stays: `sk_lang_run()` checks, lowers, places and compiles on every call (8 to 10 s a step for
+     qwen3-0.6b on ggml), so carrying a cache between calls would not make a step cheaper;
+   - the cache's shape in the language: a record per layer of `[h, max, d]` tensors as an input and an output, written with
+     `cache.k[pos] = k` at a position from the data. The bracket write lowers (`set_rows`), but the attention over the first `pos + 1`
+     rows needs a mask or a length from the data, which shapes can't carry.
+   The choice so far: wait for Frode's call on a persistent `sk_lang_compile()` and on masks versus lengths for caches.
+4. **Weight names** (round 72): a checkpoint binds as a record by its own dotted names, with no table. Hugging Face names fit the
+   recipe as they are; a GGUF file's (`blk.3.attn_q.weight`) don't. A per-family table (C++ or a companion file next to the recipe)
+   would map them; none exists yet.
+5. **Reshape, permute and concat** aren't in the language. The recipe splits and merges heads with gathers. Should the language get
+   `reshape` (or `split(axis, n)` / `merge(axes)`) so recipes read like the math?
+6. **An optional record field** (Llama has no `q_norm`): no way to test for a field, so one recipe can't cover both families yet.
