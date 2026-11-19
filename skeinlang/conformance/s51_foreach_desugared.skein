@@ -10,8 +10,8 @@ skein 1;
 (xs, ys, m) => {
     let map = foreach (xs as x) { yield x * 2; };
     let map_ = { let s = xs; foreach (0 to length(s) - 1 as i) { let x = s[i]; yield x * 2; } };
-    let key = foreach (xs as i => x) { yield x * i; };
-    let key_ = { let s = xs; foreach (0 to length(s) - 1 as i) { let x = s[i]; yield x * i; } };
+    let key = foreach (xs as i => x) { yield x * f64(i); };
+    let key_ = { let s = xs; foreach (0 to length(s) - 1 as i) { let x = s[i]; yield x * f64(i); } };
     let zipped = foreach (zip(xs, ys) as [x, y]) { yield x * y; };
     let zipped_ = { let s = xs; let t = ys; foreach (0 to length(s) - 1 as i) { let [x, y] = [s[i], t[i]]; yield x * y; } };
     let rows = foreach (m as r) { yield r.sum(); };

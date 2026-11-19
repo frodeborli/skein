@@ -29,7 +29,7 @@ softmaxRows(x) => foreach (x.rows() as row) {
 };
 
 // ---- 3. the key: position in the collection ----
-positional(xs: [n, d]) => foreach (xs as i => x) { yield x + sin(i / 10000 ** (range(d) / d)); };
+positional(xs: f32[n, d]) => foreach (xs as i => x) { yield x + sin(f32(i) / 10000 ** (f32(range(d)) / d)); };   // (i is i64: converted)
 
 // ---- 4. destructuring, with a type check ----
 dotPairs(pairs: [n, 2, d]) => foreach (pairs as [a: f32, b: f32]) { yield sum(a * b); };

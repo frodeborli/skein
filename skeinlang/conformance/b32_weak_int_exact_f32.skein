@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a weak int must fit its dtype exactly: 16777217 is not exactly an f32
+//! error build 5:1 16777217 is not exactly a f32
+skein 1;
+16777217 * f32([1, 2])

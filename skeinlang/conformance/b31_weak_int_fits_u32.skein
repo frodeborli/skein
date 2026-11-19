@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a weak int must fit its dtype exactly: -1 with u32
+//! error build 5:1 -1 does not fit u32
+skein 1;
+-1 * u32([1, 2])

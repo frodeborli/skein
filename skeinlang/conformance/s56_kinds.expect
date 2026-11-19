@@ -1,0 +1,6 @@
+output i i8 1 2 : 3 4
+output f f32 1 2 : 0.5 1.0
+output h f16 1 2 : 0.0999755859375 0.199951171875
+output n f64 0 : 2.5
+output u u64 1 2 : 1 2
+output c f64 1 2 : 1.5 2.5

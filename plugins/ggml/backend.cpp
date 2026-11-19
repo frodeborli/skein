@@ -1511,6 +1511,7 @@ struct Tr {
 		const uint8_t *b = param_bytes(p, k);
 		if (!b && !check) { no("a weight of dtype %d that is not in host memory", s.dtype); return {}; }
 		ggml_type gt_ = gtype(to);
+		if (gt_ == GGML_TYPE_COUNT) { no("a weight of dtype %d (ggml holds no %s)", s.dtype, sk_dtype_name((sk_dtype)to)); return {}; }   /* (round 76: UInt64 asserted in ggml) */
 		int64_t n = ne[0] * ne[1] * ne[2] * ne[3];
 		char key[64]; snprintf(key, sizeof key, "cv%d:%p", to, (const void *)b);
 		bool made = have_weight(gt_, ne, key);

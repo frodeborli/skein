@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kinds do not mix: a weak float meets only float tensors (0.5 * i64(x) is an error, not a Float64)
+//! error build 5:1 0.5 does not mix with i64[3]
+skein 1;
+0.5 * i64([1, 2, 3])

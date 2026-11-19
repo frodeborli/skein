@@ -5,7 +5,7 @@
 //! input x = rng.standard_normal((3, 4))
 //! expect = np.array([sum(w[t, j] * x[t] * (idx[t, j] + 1) for j in range(2)) for t in range(3)])
 skein 1;
-expertOutput(e, xt) => xt * (e + 1);
+expertOutput(e, xt) => xt * f64(e + 1);   // (e is i64: kinds and dtypes are converted explicitly)
 route(choice, x) => foreach (zip(choice.indices, choice.values) as tok => [es, ws]) {
     yield sum(foreach (zip(es, ws) as [e, w]) { yield w * expertOutput(e, x[tok]); }, axis: 0);
 };

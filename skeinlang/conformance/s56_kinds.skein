@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// what kinds allow: a weak int meets int and float tensors, a weak float float tensors (it may round: 0.1 in f16), weak numbers of int and
+// float mix, an integer literal above i64 meets u64 tensors, and a conversion makes any kind meet any other
+//! expect = {"i": np.array([3, 4], dtype=np.int8), "f": np.array([0.5, 1.0], dtype=np.float32), "h": (np.array([1, 2], dtype=np.float16) * np.float16(0.1)), "n": np.float64(2.5), "u": np.array([1, 2], dtype=np.uint64), "c": np.array([1.5, 2.5])}
+skein 1;
+{ i: i8([1, 2]) + 2, f: f32([1, 2]) * 0.5, h: f16([1, 2]) * 0.1, n: 2 + 0.5, u: u64([1, 2]) & 0xFFFFFFFFFFFFFFFF, c: f64(i64([1, 2])) + 0.5 }

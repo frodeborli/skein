@@ -183,6 +183,7 @@ struct Lazy;
 struct Value {
 	enum T { Void, Num, Boolw, Tensor, Str, Arr, Rec, Fn, Keyed, Zip, DType, Later } t = Void;
 	bool isint = false;
+	bool big = false;           /* an integer literal above i64 (i holds its 64 bits): it meets only u64 */
 	int64_t i = 0;
 	double d = 0;
 	bool b = false;
@@ -1034,6 +1035,71 @@ struct Interp {
 		return Value::tensor(take_axis_any(t, ax, pos));
 	}
 
+	/* ---- kinds don't mix (round 76) ----
+	 * A plain number is weak, of a kind: bool, int or float. Two typed tensors mix only of one dtype; a weak int meets int and float tensors
+	 * and must fit the dtype exactly; a weak float meets float tensors and may round but not overflow; a weak bool meets only Bools; weak
+	 * numbers of different kinds mix only int with float */
+	static int kind_of_dt(int dt) { return dt == SK_BOOL ? 0 : is_int(dt) ? 1 : 2; }
+	static const char *kind_word(int k) { return k == 0 ? "a Bool" : k == 1 ? "an integer" : "a float"; }
+	/* whether the weak number v (kind 1 or 2) is held by dt exactly (an integer) or without overflowing (a float) */
+	bool weak_fits(const Value &v, int dt, std::string &why)
+	{
+		char b[96];
+		if (v.isint) {
+			if (v.big) { if (dt == SK_UINT64) return true; snprintf(b, sizeof b, "%llu", (unsigned long long)v.i); why = std::string(b) + " is above i64: only u64 holds it"; return false; }
+			if (is_int(dt)) {
+				int bits = (int)esize(dt) * 8;
+				bool ok = is_uint(dt) ? v.i >= 0 && (bits == 64 || v.i < ((int64_t)1 << bits)) : (bits == 64 || (v.i >= -((int64_t)1 << (bits - 1)) && v.i < ((int64_t)1 << (bits - 1))));
+				if (!ok) { snprintf(b, sizeof b, "%lld", (long long)v.i); why = std::string(b) + " does not fit " + dt_short(dt); }
+				return ok;
+			}
+			double d = (double)v.i, r = d;
+			bool exact = d < 9223372036854775807.0 && d >= -9223372036854775808.0 && (int64_t)d == v.i;
+			if (exact) { std::vector<uint8_t> tmp(esize(dt)); sk_convert(SK_FLOAT64, &d, 1, (sk_dtype)dt, tmp.data(), 1, 1); sk_convert((sk_dtype)dt, tmp.data(), 1, SK_FLOAT64, &r, 1, 1); exact = r == d; }
+			if (!exact) { snprintf(b, sizeof b, "%lld", (long long)v.i); why = std::string(b) + " is not exactly a " + dt_short(dt) + " (convert it: " + dt_short(dt) + "(...))"; }
+			return exact;
+		}
+		if (!std::isfinite(v.d) || dt == SK_FLOAT64) return true;
+		double d = v.d, r = 0;
+		std::vector<uint8_t> tmp(esize(dt));
+		sk_convert(SK_FLOAT64, &d, 1, (sk_dtype)dt, tmp.data(), 1, 1);
+		sk_convert((sk_dtype)dt, tmp.data(), 1, SK_FLOAT64, &r, 1, 1);
+		if (std::isfinite(r)) return true;
+		snprintf(b, sizeof b, "%.17g", v.d);
+		why = std::string(b) + " overflows " + dt_short(dt);
+		return false;
+	}
+	void kinds(const Node *at, const std::vector<const Value *> &vs)
+	{
+		int typed = -1, wkind = -1;
+		const Value *tv = nullptr;
+		for (const Value *v : vs) {
+			if (v->t == Value::Tensor && !v->ten.weak) {
+				if (typed >= 0 && typed != v->ten.dt) fail("build", at, std::string(dt_short(typed)) + " and " + dt_short(v->ten.dt) + " do not mix: two tensors of different dtypes never do (convert one: " + dt_short(typed) + "(x))");
+				typed = v->ten.dt; tv = v;
+			}
+		}
+		for (const Value *v : vs) {
+			int k;
+			if (v->t == Value::Boolw) k = 0;
+			else if (v->t == Value::Num) k = v->isint ? 1 : 2;
+			else if (v->t == Value::Tensor && v->ten.weak) k = kind_of_dt(v->ten.dt);
+			else continue;
+			if (typed >= 0) {
+				int tk = kind_of_dt(typed);
+				bool ok = k == 0 ? tk == 0 : k == 1 ? tk != 0 : tk == 2;
+				if (!ok) fail("build", at, (v->t == Value::Tensor ? std::string(kind_word(k)) + " value" : describe(*v)) + " does not mix with " + describe(*tv) + ": kinds don't mix (" +
+					(k == 0 ? "a Bool meets only Bools" : k == 1 ? "an integer meets integer and float tensors" : "a float meets only float tensors") + "; convert: " + dt_short(typed) + "(...))");
+				std::string why;
+				if (v->t == Value::Num && !weak_fits(*v, typed, why)) fail("build", at, why);
+			} else {
+				if (wkind >= 0 && (wkind == 0) != (k == 0)) fail("build", at, std::string(kind_word(wkind)) + " and " + kind_word(k) + " do not mix: kinds don't mix (true + 1 is an error; convert: i64(b))");
+				if (v->t == Value::Num && v->big) fail("build", at, "an integer above i64 meets only u64 tensors");
+				wkind = wkind < 0 ? k : std::max(wkind, k);
+			}
+		}
+	}
+
 	Value builtin(Node *at, const std::string &f, Args &a)
 	{
 		/* the operators' canonical forms */
@@ -1043,9 +1109,15 @@ struct Interp {
 			{ "bitwiseAnd", "&" }, { "bitwiseOr", "|" }, { "bitwiseXor", "^" }, { "leftShift", "<<" }, { "rightShift", ">>" },
 		};
 		auto op = ops.find(f);
-		if (op != ops.end()) { only(at, f, a, 2, 2, {}); return binop(at, op->second, a.pos[0], a.pos[1]); }
+		if (op != ops.end()) {
+			only(at, f, a, 2, 2, {});
+			kinds(at, { &a.pos[0], &a.pos[1] });
+			for (Value &v : a.pos) if (v.t == Value::Num && v.big) { Ten u = make(SK_UINT64, {}); memcpy(wdata(u), &v.i, 8); v = Value::tensor(u); }   /* (it met u64: its 64 bits) */
+			return binop(at, op->second, a.pos[0], a.pos[1]);
+		}
 		if (f == "logicalAnd" || f == "logicalOr") {
 			only(at, f, a, 2, 2, {});
+			kinds(at, { &a.pos[0], &a.pos[1] });
 			const Value &x = a.pos[0], &y = a.pos[1];
 			if (x.t == Value::Boolw && y.t == Value::Boolw) return Value::boolean(f == "logicalAnd" ? x.b && y.b : x.b || y.b);
 			return binop(at, f == "logicalAnd" ? "&&" : "||", x, y);
@@ -1063,6 +1135,7 @@ struct Interp {
 			const Value &c = a.pos[0];
 			if (c.t == Value::Boolw) return c.b ? a.pos[1] : a.pos[2];
 			if (c.t != Value::Tensor || c.ten.dt != SK_BOOL) fail("build", at, "where(c, a, b): the condition must be a Bool or a Bool tensor, got " + describe(c));
+			kinds(at, { &a.pos[1], &a.pos[2] });
 			return prim(at, { c, a.pos[1], a.pos[2] }, [&](std::vector<Opd> &o) { return B->where(o[0], o[1], o[2]); });
 		}
 		if (f == "intdiv") { only(at, f, a, 2, 2, {}); return intdiv(at, a.pos[0], a.pos[1]); }
@@ -1111,7 +1184,7 @@ struct Interp {
 			if (s.weak()) return weaken(r);
 			return Value::tensor(r);
 		}
-		if (f == "maximum" || f == "minimum") { only(at, f, a, 2, 2, {}); return binop(at, f == "maximum" ? "max" : "min", a.pos[0], a.pos[1]); }
+		if (f == "maximum" || f == "minimum") { only(at, f, a, 2, 2, {}); kinds(at, { &a.pos[0], &a.pos[1] }); return binop(at, f == "maximum" ? "max" : "min", a.pos[0], a.pos[1]); }
 		if (f == "sum" || f == "max" || f == "min" || f == "mean" || f == "put" || f == "prod") {
 			if (a.pos.empty()) fail("build", at, f + "() needs an argument");
 			return reduce(at, f, a);
@@ -2480,8 +2553,10 @@ struct Interp {
 		if (!hex && t.find_first_of(".eE") != std::string::npos) return Value::num_d(strtod(t.c_str(), nullptr));
 		errno = 0;
 		unsigned long long u = strtoull(t.c_str(), nullptr, hex ? 16 : 10);
-		if (errno == ERANGE || u > (unsigned long long)INT64_MAX) fail("build", n, "the integer " + n->s + " does not fit in 64 bits");
-		return Value::num_i((int64_t)u);
+		if (errno == ERANGE) fail("build", n, "the integer " + n->s + " does not fit in 64 bits");
+		Value v = Value::num_i((int64_t)u);
+		v.big = u > (unsigned long long)INT64_MAX;   /* (it works until it meets its dtype: only u64 holds it) */
+		return v;
 	}
 
 	Value eval(Node *n, Env &env)

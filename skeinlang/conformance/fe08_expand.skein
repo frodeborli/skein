@@ -8,5 +8,5 @@ skein 1;
 unpack4(packed: u8[n], scale: f32) => foreach (packed as b) {
     yield (b & 15) - 8;
     yield (b >> 4) - 8;
-} * scale;
+}.f32() * scale;
 (packed, scale) => unpack4(packed, scale)

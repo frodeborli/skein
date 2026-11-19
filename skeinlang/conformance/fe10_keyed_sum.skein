@@ -6,7 +6,7 @@
 //! input x = rng.standard_normal((4, 3))
 //! expect = moe_expert_major(tokens, experts, weights, x, 4)
 skein 1;
-expertOutput(e, xt) => xt * (e + 1);
+expertOutput(e, xt) => xt * f64(e + 1);   // (e is i64: kinds and dtypes are converted explicitly)
 combine(tokens, experts, weights, x, n) => foreach (zip(tokens, experts, weights) as [tok, e, w]) {
     yield tok => w * expertOutput(e, x[tok]);
 }.sum(n);
