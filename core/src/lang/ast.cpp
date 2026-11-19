@@ -34,7 +34,7 @@ const std::map<std::string, K> &kinds()
 	static const std::map<std::string, K> m = {
 		{ "program", K::Program }, { "use", K::Use }, { "func", K::Func }, { "let", K::Let }, { "bind", K::Bind }, { "lambda", K::Lambda },
 		{ "param", K::Param }, { "type", K::Type }, { "foreach", K::Foreach }, { "merge_rule", K::MergeRule }, { "yield", K::Yield },
-		{ "assign", K::Assign }, { "expr_stmt", K::ExprStmt }, { "if", K::If }, { "block", K::Block }, { "ternary", K::Ternary },
+		{ "assign", K::Assign }, { "expr_stmt", K::ExprStmt }, { "if", K::If }, { "block", K::Block }, { "ternary", K::Ternary }, { "to", K::To },
 		{ "binary", K::Binary }, { "unary", K::Unary }, { "call", K::Call }, { "named_arg", K::NamedArg }, { "method", K::Method },
 		{ "field", K::Field }, { "index", K::Index }, { "std", K::Std },
 		{ "number", K::Number }, { "string", K::String }, { "bool", K::Bool }, { "name", K::Name },
@@ -105,6 +105,7 @@ struct Conv {
 		case K::Assign: n->s = str_of(skl_get(v, "op")); n->x = ch("target"); n->y = ch("value"); break;
 		case K::ExprStmt: n->x = ch("expr"); break;
 		case K::If: case K::Ternary: n->x = ch("cond"); n->y = ch("then"); n->z = ch("else"); break;
+		case K::To: n->x = ch("from"); n->y = ch("to"); n->z = ch("step"); break;
 		case K::Block: n->v = list("stmts"); n->x = ch("value"); break;
 		case K::Binary: n->s = str_of(skl_get(v, "op")); n->x = ch("left"); n->y = ch("right"); break;
 		case K::Unary: n->s = str_of(skl_get(v, "op")); n->x = ch("operand"); break;

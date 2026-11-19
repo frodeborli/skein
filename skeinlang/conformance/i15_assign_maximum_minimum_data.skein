@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// x[i] = maximum(x[i], v) and x[i] = minimum(v, x[i]) at positions from the data, with a position twice: a scatter, every value takes
-// part, x's own too (round 72: lowered as scatter_max, scatter_min and the element-wise maximum, minimum with x)
+// x[k] = maximum(x[k], w) and x[k] = minimum(w, x[k]) in a parallel foreach at positions from the data, with a position twice: a reduction
+// into the position, every value takes part, x's own too (round 72: lowered as scatter_max, scatter_min and the element-wise maximum, minimum
+// with x)
 //! input x = np.array([1.0, 5.0, -2.0, 0.0], dtype=np.float32)
 //! input idx = np.array([2, 0, 2, 3], dtype=np.int64)
 //! input v = np.array([4.0, -1.0, 7.0, -3.0], dtype=np.float32)
@@ -9,8 +10,8 @@
 skein 1;
 (x, idx, v) => {
     let hi = x;
-    hi[idx] = maximum(hi[idx], v);
+    foreach (zip(idx, v) as [k, w]) { hi[k] = maximum(hi[k], w); }
     let lo = x;
-    lo[idx] = minimum(v, lo[idx]);
+    foreach (zip(idx, v) as [k, w]) { lo[k] = minimum(w, lo[k]); }
     { hi: hi, lo: lo }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// assigning through brackets produces the updated value: at a position, and op= as a scatter whose duplicates combine
+// assigning through brackets produces the updated value: at a position; op= in a parallel foreach is a reduction into the position,
+// duplicates combined (a histogram)
 //! input x = np.array([1.0, 7.0, 3.0, 9.0])
 //! input cache = np.zeros((3, 2), dtype=np.float32)
 //! input row = np.array([5.0, 6.0], dtype=np.float32)
@@ -11,6 +12,6 @@ skein 1;
     foreach (x as &e) { if (e > limit) { e = limit; } }
     cache[1] = row;
     let counts = zeros([5], dtype: i64);
-    counts[tokens] += 1;
+    foreach (tokens as t) { counts[t] += 1; }
     { clamped: x, cache: cache, counts: counts, value: x[1] }
 }

@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a to b [step c] counts in integers: a float literal is a load error that points to linspace
+//! error load 5:13 a to b [step c] counts in integers: 0.5 is not one (evenly spaced floats: linspace(a, b, count))
+skein 1;
+0 to 3 step 0.5

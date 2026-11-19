@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// step 0 has no grid: a load error when written, a build error when computed
+//! error load 5:13 step 0
+skein 1;
+0 to 3 step 0

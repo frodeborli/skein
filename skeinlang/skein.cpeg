@@ -30,7 +30,8 @@
 #   if          cond, then, else              if (c) { … } else { … }; else: block, if or null
 #   block       stmts, value                  stmts: let / yield / expr_stmt; value: the last expression or null
 #   ternary     cond, then, else
-#   binary      op, left, right               op: || && == != < <= > >= | ^ & << >> + - * / % @ **
+#   binary      op, left, right               op: || && == != < <= > >= | ^ & << >> + - * / % @ \ **
+#   to          from, to, step                a to b [step c]: the integers from a, step c (default 1), up to b inclusive if on the grid
 #   unary       op, operand                   op: - ! ~
 #   call        callee, args                  args: list of expressions and named arguments, or null
 #   named_arg   name, value                   mean(x, axis: -1)
@@ -42,12 +43,13 @@
 #   number      text        string text      bool   value (true/false)        name   name
 #   array       items       record fields (list of field_init: name, value)
 #
-# Precedence, loosest first: lambda, ?: (right), ||, &&, comparison, |, ^, &, << >>, + -, * / % @, unary - ! ~,
+# Precedence, loosest first: lambda, ?: (right), ||, &&, comparison, a to b [step c], |, ^, &, << >>, + -, * / % @ \, unary - ! ~,
 # ** (right; -x ** 2 is -(x ** 2)), postfix. Bitwise binds tighter than comparison (as Rust and Go): a & m == 0 is (a & m) == 0.
 # Comparisons parse as a chain; the checker rejects chains. Keywords: let, true, false, foreach, yield, if, else, use, std (never names).
 # Reserved for later (names the checker refuses): this, interface, is, return, match, enum, const, null, extends, class, struct, new,
-# break, continue. Every word, keywords included, is a record field after `.` and a record literal's key (cfg.class, { type: 1 }).
-# `skein` is a keyword only in `skein 1;` at the start of a file; `sequential`, `as` and `merge` only inside foreach's head.
+# break, continue, for. Every word, keywords included, is a record field after `.` and a record literal's key (cfg.class, { type: 1 }).
+# `skein` is a keyword only in `skein 1;` at the start of a file; `sequential`, `as` and `merge` only inside foreach's head; `to`
+# and `step` only after an operand (a to b step c), so `x.step(2)` and a variable `step` stay names.
 #
 # Assignment is an expression (its value is the assigned value) but it sits outside Expr: it is allowed as a statement, as a
 # let's value, as the value of another assignment, and inside parentheses. So `if (x = y)` is a syntax error and
@@ -72,9 +74,9 @@ Use "a use statement" = KW_USE @ _ path:String only:UseOnly? _ SEMI
 UseOnly "an import list" = _ IdentList
 
 Func "a function definition"
-    = name:Ident _ LP _ params:Params? _ RP _ ARROW @ _ body:Expr _ SEMI
+    = name:FuncName _ LP _ params:Params? _ RP _ ARROW @ _ body:Expr _ SEMI
         <? return ['kind' => 'func', 'name' => $name, 'params' => $params, 'body' => $body, 'arrow' => true, 'line' => $_line, 'col' => $_column]; ?>
-    | name:Ident _ LP _ params:Params? _ RP _ body:Block
+    | name:FuncName _ LP _ params:Params? _ RP _ body:Block
         <? return ['kind' => 'func', 'name' => $name, 'params' => $params, 'body' => $body, 'arrow' => false, 'line' => $_line, 'col' => $_column]; ?>
 
 Let "a let binding" = KW_LET @ _ name:Binding type:TypeAnn? _ EQ _ value:Assign _ SEMI
@@ -87,11 +89,11 @@ Param "a parameter" = name:Binding type:TypeAnn? default:DefaultAnn?
     <? return ['kind' => 'param', 'name' => $name, 'type' => $type, 'default' => $default, 'line' => $_line, 'col' => $_column]; ?>
 TypeAnn "a type annotation (: type)" = _ COLON _ Type
 DefaultAnn "a default value (= value)" = _ EQ _ Expr
-Binding "a name or [names]" = Ident | LB _ BindList _ RB
+Binding "a name or [names]" = DeclName | LB _ BindList _ RB
 BindList "names" = Bind ...(COMMA Bind)* COMMA?
-Bind "a name" = name:Ident type:TypeAnn?
+Bind "a name" = name:DeclName type:TypeAnn?
     <? return ['kind' => 'bind', 'name' => $name, 'type' => $type, 'line' => $_line, 'col' => $_column]; ?>
-IdentList "names" = Ident ...(COMMA Ident)* COMMA?
+IdentList "names" = DeclName ...(COMMA DeclName)* COMMA?
 
 Type "a type" = dtype:Ident dims:Dims?
         <? return ['kind' => 'type', 'dtype' => $dtype, 'dims' => $dims, 'line' => $_line, 'col' => $_column]; ?>
@@ -116,12 +118,16 @@ Expr "an expression"
     | left:Expr _ op:"||" @ _ right:Expr                                        %prec=3  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
     | left:Expr _ op:"&&" @ _ right:Expr                                        %prec=4  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
     | left:Expr _ op:CmpOp @ _ right:Expr                                       %prec=5 %assoc=none  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
-    | left:Expr _ op:("|" !"|" !"=") @ _ right:Expr                                  %prec=6  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
-    | left:Expr _ op:("^" !"=") @ _ right:Expr                                         %prec=7  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
-    | left:Expr _ op:("&" !"&" !"=") @ _ right:Expr                                  %prec=8  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
-    | left:Expr _ op:(("<<" | ">>") !"=") @ _ right:Expr                               %prec=9  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
-    | left:Expr _ op:(("+" | "-") !"=") @ _ right:Expr                                 %prec=10 <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
-    | left:Expr _ op:(("*" !"*" | "/" | "%" | "@") !"=") @ _ right:Expr                %prec=11 <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
+    | from:Expr _ KW_TO _ to:Expr _ KW_STEP @ _ step:Expr                      %prec=6 %assoc=none
+        <? return ['kind' => 'to', 'from' => $from, 'to' => $to, 'step' => $step, 'line' => $_line, 'col' => $_column]; ?>
+    | from:Expr _ KW_TO @ _ to:Expr                                             %prec=6 %assoc=none
+        <? return ['kind' => 'to', 'from' => $from, 'to' => $to, 'step' => null, 'line' => $_line, 'col' => $_column]; ?>
+    | left:Expr _ op:("|" !"|" !"=") @ _ right:Expr                                  %prec=7  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
+    | left:Expr _ op:("^" !"=") @ _ right:Expr                                         %prec=8  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
+    | left:Expr _ op:("&" !"&" !"=") @ _ right:Expr                                  %prec=9  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
+    | left:Expr _ op:(("<<" | ">>") !"=") @ _ right:Expr                               %prec=10 <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
+    | left:Expr _ op:(("+" | "-") !"=") @ _ right:Expr                                 %prec=11 <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
+    | left:Expr _ op:(("*" !"*" | "/" | "%" | "@" | "\\") !"=") @ _ right:Expr                %prec=12 <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
     | Unary
 
 LambdaParams "lambda parameters" = LP _ Params? _ RP | OneParam
@@ -190,7 +196,7 @@ Items "array items" = Expr ...(COMMA Expr)* COMMA?
 Record "a record" = LC _ fields:Fields _ RC <? return ['kind' => 'record', 'fields' => $fields, 'line' => $_line, 'col' => $_column]; ?>
 RecordStart = LC _ FieldName _ COLON
 # What continues an expression after a closing brace: `foreach (…) { … }.sum(n)`, `{ … } * s`, `if (…) { … } else …`
-Continues = _ (DOT | "[" | "(" | "?" | /[|&=!<>^+\-*\/%@]/)
+Continues = _ (DOT | "[" | "(" | "?" | /[|&=!<>^+\-*\/%@\\]/)
 Fields "record fields" = Field ...(COMMA Field)* COMMA?
 Field "a record field (name: value)" = name:FieldName _ COLON @ _ value:Expr
     <? return ['kind' => 'field_init', 'name' => $name, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
@@ -216,6 +222,11 @@ Number "a number" = /0x[0-9a-fA-F_]+|[0-9][0-9_]*(\.[0-9][0-9_]*)?([eE][+-]?[0-9
 Integer "an integer" = /[0-9]+/
 Ident "a name" = !Reserved /[A-Za-z_][A-Za-z0-9_]*/
 FieldName "a field name" = /[A-Za-z_][A-Za-z0-9_]*/
+# A name being declared (let, parameters, a foreach's binding, a use list, a function): any word, so that a reserved word there is the
+# checker's clear error ("`if` is a reserved word") rather than a syntax error; a function's name is not `if` or `foreach` (their
+# statements look like a function with a block body)
+DeclName "a name" = /[A-Za-z_][A-Za-z0-9_]*/
+FuncName "a function name" = !(KW_IF | KW_FOREACH) DeclName
 Reserved = ("let" | "true" | "false" | "foreach" | "yield" | "if" | "else" | "use" | "std") !IdentChar
 IdentChar = /[A-Za-z0-9_]/
 String "a string" = QUOTE StringBody QUOTE
@@ -230,6 +241,8 @@ KW_AS = "as" !IdentChar %silent
 KW_MERGE = "merge" !IdentChar %silent
 KW_YIELD = "yield" !IdentChar %silent
 KW_STD = "std" !IdentChar %silent
+KW_TO = "to" !IdentChar %silent
+KW_STEP = "step" !IdentChar %silent
 KW_SKEIN = "skein" !IdentChar %silent
 KW_IF = "if" !IdentChar %silent
 KW_ELSE = "else" !IdentChar %silent

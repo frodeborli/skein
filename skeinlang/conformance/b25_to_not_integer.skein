@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// the ends and the step of a to b are integers known when the program is built: a tensor of several is not one
+//! error build 5:1 a to b [step c]: the start must be an integer, got i64[2]
+skein 1;
+i64([1, 2]) to 3

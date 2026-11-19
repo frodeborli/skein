@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a keyword (if, foreach, let, std ...) or for (reserved: there is no for loop) where a name is declared is a clear error, not a syntax error
+//! error load 5:3 'if' is a reserved word
+skein 1;
+f(if) => 1;
+g(for) => 1;
+1

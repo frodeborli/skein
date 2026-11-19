@@ -1,0 +1,5 @@
+input a i64 1 5 : 7 -7 7 -7 0
+input b i64 1 5 : 2 2 -2 -2 3
+output op i64 1 5 : 3 -3 -3 3 0
+output fn i64 1 5 : 3 -3 -3 3 0
+output prec i64 0 : 10

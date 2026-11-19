@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a to b [step c]: the integers a, a + c, ... not past b, b included only on the grid; step 1 by default; the step's sign alone gives the
+// direction (an end behind the start is empty, never counted down); below arithmetic and above comparison; to and step stay names elsewhere
+//! expect = {"a": np.arange(0, 5), "b": np.arange(1, 11, 3), "c": np.arange(10, 0, -3), "d": np.arange(5, 5), "e": np.arange(0, 0), "f": np.arange(3, 7), "g": np.array([True, True, False, False]), "h": np.arange(2, 9, 2), "step": np.int64(2), "to": np.int64(9), "big": np.int64(999999999)}
+skein 1;
+let n = 0;
+let step = 2;
+let to = 9;
+{ a: 0 to 4, b: 1 to 10 step 3, c: 10 to 1 step -3, d: 5 to 4, e: 0 to n - 1, f: 1 + 2 to 3 * 2, g: 0 to 3 < 2, h: step to 8 step step,
+  step: step, to: to, big: (0 to 1000000000)[999999999] }

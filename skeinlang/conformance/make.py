@@ -154,6 +154,11 @@ def keyed_sum(keys, vals, n):
     return r
 
 
+def keyed_max(keys, vals, n):
+    r = np.full(n, -np.inf, dtype=vals.dtype); np.maximum.at(r, keys, vals)
+    return r
+
+
 def fmt(a):
     a = np.asarray(a)
     if a.dtype not in DTYPES:

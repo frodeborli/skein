@@ -18,6 +18,16 @@ softmax(x, axis = x.shape.length - 1) {
 // the root mean square norm over the last axis, times the weight
 rmsNorm(x: [..., d], weight: [d], eps = 1e-6) => x * (1 / sqrt(mean(x * x, axis: x.shape.length - 1, keepdims: true) + eps)) * weight;
 
+// the integers 0 .. n - 1 (empty for n <= 0)
+range(n) => 0 to n - 1;
+
+// count evenly spaced Float64 values from a to b, both included (one: a)
+linspace(a, b, count) => f64(a) + f64(0 to count - 1) * ((f64(b) - a) / maximum(count - 1, 1));
+
+// whether every element (along the axes; all by default) is true, and whether any is: all of nothing is true, any of nothing false
+all(x, axis = 0 to x.shape.length - 1) => sum(i64(!x), axis: axis) == 0;
+any(x, axis = 0 to x.shape.length - 1) => sum(i64(x), axis: axis) > 0;
+
 // zeros of t's shape and dtype (the condition holds everywhere, NaN included: 0 takes t's dtype)
 zerosLike(t) => where((t == t) | (t != t), 0, t);
 

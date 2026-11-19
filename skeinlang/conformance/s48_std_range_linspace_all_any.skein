@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// std.skein: range(n) is 0 to n - 1; linspace(a, b, count); all and any of booleans (all of nothing true, any of nothing false); prod;
+// argmin beside argmax (the first position; along the last axis by default)
+//! input x = rng.standard_normal((3, 4))
+//! expect = {"r": np.arange(4), "r0": np.arange(0), "l": np.linspace(0.0, 1.0, 5), "l1": np.linspace(2.0, 3.0, 1), "all": np.all(x > -10), "any": np.any(x > 10), "all0": np.bool_(True), "any0": np.bool_(False), "rows": np.all(x > 0, axis=1), "cols": np.any(x > 0, axis=0), "p": np.prod(x), "p1": np.prod(x, axis=1), "amin": np.argmin(x, axis=1), "amax": np.argmax(x, axis=1), "ties": np.int64(1)}
+skein 1;
+(x) => {
+    r: range(4), r0: range(0), l: linspace(0, 1, 5), l1: linspace(2, 3, 1), all: all(x > -10), any: any(x > 10),
+    all0: all(x.first(0) > 0), any0: any(x.first(0) > 0), rows: all(x > 0, axis: 1), cols: any(x > 0, axis: 0),
+    p: prod(x), p1: prod(x, axis: 1), amin: argmin(x), amax: argmax(x), ties: argmin(i64([4, 1, 7, 1]))
+}

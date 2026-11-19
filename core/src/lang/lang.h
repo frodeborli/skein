@@ -21,7 +21,7 @@ namespace lang {
 
 enum class K {
 	Program, Use, Func, Let, Bind, Lambda, Param, Type, Foreach, MergeRule, Yield, Assign, ExprStmt, If, Block, Ternary, Binary,
-	Unary, Call, NamedArg, Method, Field, Index, Std, Number, String, Bool, Name, Array, Record, FieldInit
+	Unary, Call, NamedArg, Method, Field, Index, Std, Number, String, Bool, Name, Array, Record, FieldInit, To
 };
 
 struct File;
@@ -39,6 +39,7 @@ struct File;
  *   unary      s op, x operand                                      call      x callee, v args
  *   named_arg  s name, x value                                      method    x receiver, s name, v args
  *   field      x object, s name                                     index     x tensor, y the index
+ *   to         x from, y to, z step (null: 1): a to b step c, a primitive (iota), not a std call
  *   std        s name (std.name: the standard library's, whatever the program declares)
  *   number     s text                                               string    s text (escapes resolved)
  *   bool       flag                                                 name      s
@@ -52,6 +53,7 @@ struct Node {
 	bool flag = false, ref = false;
 	bool paren = false;             /* written in parentheses: (a < b) < c is not a chain */
 	Node *x = nullptr, *y = nullptr, *z = nullptr;
+	Node *w = nullptr;               /* foreach after the checker: the let of its hidden source (see Checker::desugar_foreach) */
 	std::vector<Node *> v;
 	std::vector<Node *> binds;      /* a destructuring list (let, param, foreach value); empty: the name in s */
 	std::vector<std::string> strs;

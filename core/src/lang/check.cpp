@@ -35,9 +35,9 @@ static const std::set<std::string> &builtins()
 		"add", "subtract", "multiply", "divide", "fmod", "pow", "matmul", "equal", "notEqual", "less", "lessEqual", "greater", "greaterEqual",
 		"bitwiseAnd", "bitwiseOr", "bitwiseXor", "leftShift", "rightShift", "logicalAnd", "logicalOr", "negative", "logicalNot", "bitwiseNot",
 		/* reductions (and, with a keyed foreach, its reduction by key) */
-		"sum", "max", "min", "mean", "put", "argmax",
+		"sum", "max", "min", "mean", "prod", "put", "argmax", "argmin",
 		/* construction */
-		"zeros", "range", "zip", "bitcast",
+		"zeros", "zip", "bitcast", "#count",
 		/* selections and views (along an axis: the first by default) */
 		"take", "scatter", "slice", "length", "transpose", "rows", "columns", "tiles", "first", "last", "from", "firstElement", "lastElement",
 		"reverse", "step", "unsqueeze", "compress", "broadcastTo", "reshape", "permute", "concat",
@@ -57,8 +57,8 @@ bool is_dtype_name(const std::string &n) { return dtype_names().count(n) != 0; }
 bool is_builtin(const std::string &n) { return builtins().count(n) != 0 || is_dtype_name(n); }
 bool is_reserved(const std::string &n)
 {
-	static const std::set<std::string> r = { "this", "interface", "is", "return", "match", "enum", "const", "null", "extends", "class", "struct",
-		"new", "break", "continue" };
+	static const std::set<std::string> r = { "let", "true", "false", "foreach", "yield", "if", "else", "use", "std",   /* (with a meaning) */
+		"this", "interface", "is", "return", "match", "enum", "const", "null", "extends", "class", "struct", "new", "break", "continue", "for" };
 	return r.count(n) != 0;
 }
 
@@ -71,7 +71,7 @@ const std::map<std::string, std::string> binary_fns = {
 	{ "+", "add" }, { "-", "subtract" }, { "*", "multiply" }, { "/", "divide" }, { "%", "fmod" }, { "**", "pow" }, { "@", "matmul" },
 	{ "==", "equal" }, { "!=", "notEqual" }, { "<", "less" }, { "<=", "lessEqual" }, { ">", "greater" }, { ">=", "greaterEqual" },
 	{ "&", "bitwiseAnd" }, { "|", "bitwiseOr" }, { "^", "bitwiseXor" }, { "<<", "leftShift" }, { ">>", "rightShift" },
-	{ "&&", "logicalAnd" }, { "||", "logicalOr" },
+	{ "&&", "logicalAnd" }, { "||", "logicalOr" }, { "\\", "intdiv" },
 };
 const std::map<std::string, std::string> unary_fns = { { "-", "negative" }, { "!", "logicalNot" }, { "~", "bitwiseNot" } };
 /* the reductions a state's assignment may be: the operator's canonical function -> the reduction */
@@ -151,7 +151,7 @@ struct Checker {
 		if (!x) return nullptr;
 		x->file->arena.emplace_back(new Node(*x));
 		Node *n = x->file->arena.back().get();
-		n->x = clone(x->x); n->y = clone(x->y); n->z = clone(x->z);
+		n->x = clone(x->x); n->y = clone(x->y); n->z = clone(x->z); n->w = clone(x->w);
 		for (Node *&c : n->v) c = clone(c);
 		for (Node *&c : n->binds) c = clone(c);
 		return n;
@@ -211,8 +211,8 @@ struct Checker {
 	void type(Node *t, bool declare_dims)
 	{
 		if (!t) return;
-		if (!t->s.empty() && islower((unsigned char)t->s[0]) && !is_dtype_name(t->s) && t->s != "float" && t->s != "int" && t->s != "any")
-			err(t, "unknown type '" + t->s + "': a lowercase type must be a dtype (bool, i8 .. i64, u8 .. u64, f16, f32, f64, bf16) or a family (float, int, any); a capitalised name is a type variable");
+		if (!t->s.empty() && islower((unsigned char)t->s[0]) && !is_dtype_name(t->s) && t->s != "float" && t->s != "int")
+			err(t, "unknown type '" + t->s + "': a lowercase type must be a dtype (bool, i8 .. i64, u8 .. u64, f16, f32, f64, bf16) or a family (float, int); a capitalised name is a type variable; no dtype at all means any");
 		int dots = 0;
 		for (const std::string &d : t->strs) {
 			if (d == "...") { if (++dots == 2) err(t, "'...' may appear once in a shape"); continue; }
@@ -285,32 +285,68 @@ struct Checker {
 
 	/* ---- assignments ---- */
 
-	/* x[i] = v is x = std.put(x, i, v), x[i] op= v is x = std.scatter(x, i, v, "op"), s op= e is s = std.op(s, e) (a field likewise) */
+	/* x[k] op= v, x[k] = x[k] op v (either order) and x[k] = maximum(x[k], v) (minimum): the reduction op ("+", "max" ...), the value v
+	 * (null: another form) */
+	Node *index_reduction(Node *n, std::string &op)
+	{
+		Node *t = n->x;
+		std::string o = n->s.substr(0, n->s.size() - 1);
+		static const std::set<std::string> comm = { "+", "*", "&", "|", "^" };
+		if (!o.empty()) { if (!comm.count(o)) return nullptr; op = o; return n->y; }
+		Node *y = n->y, *a = nullptr, *b = nullptr;
+		if (y->k == K::Binary && !y->paren && comm.count(y->s)) { a = y->x; b = y->y; o = y->s; }
+		else if (y->k == K::Call && y->v.size() == 2 && ((y->x->k == K::Std) || (y->x->k == K::Name && !lookup(y->x->s, nullptr)))
+		         && (y->x->s == "maximum" || y->x->s == "minimum")) { a = y->v[0]; b = y->v[1]; o = y->x->s == "maximum" ? "max" : "min"; }
+		if (!a || !b || a->k == K::NamedArg || b->k == K::NamedArg) return nullptr;
+		if (same_expr(a, t) && !same_expr(b, t)) { op = o; return b; }
+		if (same_expr(b, t) && !same_expr(a, t)) { op = o; return a; }
+		return nullptr;
+	}
+
+	/* inside a parallel foreach, x[k] op= v (and the shapes index_reduction knows) of a variable declared outside the loop is a reduction
+	 * into position k: duplicates combine, as keyed yields do. It becomes the hidden call std.#scatter("x", k, v, "op"), whose callee's decl is
+	 * the loop after which the contributions are combined into x (the outermost of the parallel loops around it inside x's scope) */
+	bool keyed_reduction(Node *n)
+	{
+		Node *t = n->x;
+		if (t->k != K::Index || t->x->k != K::Name || t->x->paren || loops.empty()) return false;
+		std::string op;
+		Node *v = index_reduction(n, op);
+		if (!v) return false;
+		Decl *d = lookup(t->x->s, nullptr);
+		if (!d || (d->kind != Decl::Local && d->kind != Decl::Param) || d->depth >= loops.size() || loops.back().n->flag) return false;
+		size_t target = loops.size() - 1;
+		while (target > d->depth && !loops[target - 1].n->flag) target--;
+		Node *key = t->y;
+		ex(key, true); ex(v, true);
+		t->x->decl = d->node;
+		Node *callee = mk(K::Std, n); callee->s = "#scatter"; callee->decl = loops[target].n;
+		Node *nm = mk(K::String, t->x); nm->s = t->x->s;
+		Node *o = mk(K::String, n); o->s = op;
+		n->k = K::Call; n->x = callee; n->y = nullptr; n->z = nullptr; n->v = { nm, key, v, o }; n->s.clear();
+		for (size_t i = d->depth; i < loops.size(); i++) {
+			if (i >= target) { loops[i].assigns.push_back({ d, n, "[" + op }); loops[i].reads[d]++; }
+			else loops[i].assigns.push_back({ d, n, "" });
+		}
+		return true;
+	}
+
+	/* x[i] = v is x = std.put(x, i, v) and x[i] op= v is x = std.put(x, i, std.op(x[i], v)) (outside a parallel loop's reduction: duplicate
+	 * positions are put's run error); s op= e is s = std.op(s, e) (a field likewise) */
 	void desugar_assign(Node *n)
 	{
 		std::string op = n->s.substr(0, n->s.size() - 1);   /* "+=" -> "+", "=" -> "" */
 		Node *t = n->x;
-		if (t->k == K::Index && op.empty()) {
-			/* x[i] = x[i] + v, x[i] = maximum(x[i], v) ... (either order): a scatter, duplicates of i combine (x[i] op= v) */
-			Node *y = n->y, *a = nullptr, *b = nullptr;
-			std::string o;
-			static const std::set<std::string> comm = { "+", "*", "&", "|", "^" };
-			if (y->k == K::Binary && !y->paren && comm.count(y->s)) { a = y->x; b = y->y; o = y->s; }
-			else if (y->k == K::Call && y->v.size() == 2 && ((y->x->k == K::Std) || (y->x->k == K::Name && !lookup(y->x->s, nullptr)))
-			         && (y->x->s == "maximum" || y->x->s == "minimum")) { a = y->v[0]; b = y->v[1]; o = y->x->s == "maximum" ? "max" : "min"; }
-			if (a && b && a->k != K::NamedArg && b->k != K::NamedArg) {
-				if (same_expr(a, t) && !same_expr(b, t)) { op = o; n->y = b; }
-				else if (same_expr(b, t) && !same_expr(a, t)) { op = o; n->y = a; }
-			}
-		}
 		if (t->k == K::Index) {
-			Node *v = mk(K::Call, t->y);   /* (its errors at the index) */
+			Node *v = n->y;
 			if (!op.empty()) {
-				Node *ops = mk(K::String, n); ops->s = op;
-				v->x = std_ref("scatter", t); v->v = { clone(t->x), t->y, n->y, ops };
-			} else { v->x = std_ref("put", t); v->v = { clone(t->x), t->y, n->y }; }
-			for (t = t->x; t->k == K::Index; t = t->x) {   /* x[i][j] = v is x = std.put(x, i, std.put(x[i], j, v)) */
-				Node *put = mk(K::Call, t->y);
+				auto fn = binary_fns.find(op);
+				if (fn == binary_fns.end()) { err(n, "there is no operator " + op + "="); return; }
+				v = mk(K::Call, n);
+				v->x = std_ref(fn->second, n); v->v = { clone(t), n->y };
+			}
+			for (; t->k == K::Index; t = t->x) {   /* x[i][j] = v is x = std.put(x, i, std.put(x[i], j, v)) */
+				Node *put = mk(K::Call, t->y);   /* (its errors at the index) */
 				put->x = std_ref("put", t); put->v = { clone(t->x), t->y, v };
 				v = put;
 			}
@@ -340,6 +376,7 @@ struct Checker {
 
 	void assign(Node *n)
 	{
+		if (keyed_reduction(n)) return;
 		desugar_assign(n);
 		ex(n->y, true);
 		bool plain;
@@ -429,6 +466,33 @@ struct Checker {
 		return ns;
 	}
 
+	/* foreach (src as [k =>] [&]v) body is, after the checks, the one loop form the interpreter and the lowering see:
+	 *     let #s = src;                                    (n->w: evaluated once, before the loop; for & also the place written back)
+	 *     foreach (0 to std.#count(#s) - 1 as k) {         (n->x; k is "#i" without a key; #count is the length, an error for a 0-d tensor)
+	 *         let v = #s[k];                               (n->z; v a name or a destructuring list; a zip's element is the array of its parts')
+	 *         body                                         (n->y; with &, v is written back to #s's place at position k after it)
+	 *     }
+	 * The # names cannot be written in a program, so they never collide with the user's. */
+	int hidden = 0;
+	void desugar_foreach(Node *n)
+	{
+		std::string id = std::to_string(++hidden), sn = "#s" + id, kn = n->s2.empty() ? "#i" + id : n->s2;
+		Node *let = mk(K::Let, n->x);
+		let->s = sn; let->x = n->x;
+		auto name = [&](const std::string &nm, Node *decl) { Node *r = mk(K::Name, n->x); r->s = nm; r->decl = decl; return r; };
+		Node *cnt = mk(K::Call, n->x);
+		cnt->x = std_ref("#count", n->x); cnt->v = { name(sn, let) };
+		Node *one = mk(K::Number, n->x); one->s = "1";
+		Node *hi = mk(K::Call, n->x); hi->x = std_ref("subtract", n->x); hi->v = { cnt, one };
+		Node *zero = mk(K::Number, n->x); zero->s = "0";
+		Node *to = mk(K::To, n->x); to->x = zero; to->y = hi;
+		Node *el = mk(K::Let, n);
+		el->s = n->s; el->binds = n->binds;
+		Node *ix = mk(K::Call, n->x); ix->x = std_ref("take", n->x); ix->v = { name(sn, let), name(kn, n) };
+		el->x = ix;
+		n->w = let; n->x = to; n->z = el; n->s2 = kn;
+	}
+
 	void foreach(Node *n, bool used, bool keyed_ok)
 	{
 		ex(n->x, true);
@@ -503,6 +567,7 @@ struct Checker {
 			if ((rd != info.reads.end() ? rd->second : 0) != count) reduction = false;
 			if (!reduction) red.clear();
 			if (red != "&" && red != "|" && red != "^") all_bits = false;
+			if (reduction && red[0] == '[') continue;   /* (x[k] op= v: combined after the loop from its contributions, not state) */
 			n->state.push_back({ d->name, red });
 			if (reduction || n->flag) continue;
 			err(first->at, "'" + d->name + "' is state of the parallel foreach at " + at(n) + ": each element would depend on the one before; mark the loop `foreach sequential`, "
@@ -514,6 +579,7 @@ struct Checker {
 			else if (changed.empty()) err(n, "`sequential` has no effect here: this loop has no state, and its yields are always in source order (sequential is only about state); remove it");
 			else if (all_bits) err(n, "`sequential` has no effect here: the loop's only state is reductions by & | ^, which the order cannot change; remove it");
 		}
+		desugar_foreach(n);
 	}
 	/* ---- statements, blocks, expressions ---- */
 
@@ -646,6 +712,16 @@ struct Checker {
 			if (!used) if_reduction(n);
 			break;
 		case K::Ternary: ex(n->x, true); ex(n->y, true); ex(n->z, true); break;
+		case K::To: {   /* a to b step c: integers known when building (a float literal: linspace; step 0: no grid) */
+			ex(n->x, true); ex(n->y, true); ex(n->z, true);
+			for (Node *p : { n->x, n->y, n->z }) {
+				const Node *q = p && p->k == K::Unary && p->s == "-" ? p->x : p;
+				if (q && q->k == K::Number && q->s.find_first_of(".eE") != std::string::npos && q->s.compare(0, 2, "0x") != 0)
+					err(p, "a to b [step c] counts in integers: " + q->s + " is not one (evenly spaced floats: linspace(a, b, count))");
+			}
+			if (n->z && n->z->k == K::Number && n->z->s.find_first_not_of("0_") == std::string::npos) err(n->z, "step 0: a to b step c needs a step that is not 0");
+			break;
+		}
 		case K::Binary: {
 			if (is_cmp(n) && ((is_cmp(n->x) && !n->x->paren) || (is_cmp(n->y) && !n->y->paren)))
 				err(n, "comparisons do not chain: write a < b && b < c");
