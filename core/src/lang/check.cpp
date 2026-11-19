@@ -494,7 +494,7 @@ struct Checker {
 		Node *one = mk(K::Number, n->x); one->s = "1";
 		Node *hi = mk(K::Call, n->x); hi->x = std_ref("subtract", n->x); hi->v = { cnt, one };
 		Node *zero = mk(K::Number, n->x); zero->s = "0";
-		Node *to = mk(K::To, n->x); to->x = zero; to->y = hi;
+		Node *to = mk(K::To, n->x); to->x = zero; to->y = hi; to->flag = true;   /* (positions: i64, not weak) */
 		Node *el = mk(K::Let, n);
 		el->s = n->s; el->binds = n->binds;
 		Node *ix = mk(K::Call, n->x); ix->x = std_ref("take", n->x); ix->v = { name(sn, let), name(kn, n) };

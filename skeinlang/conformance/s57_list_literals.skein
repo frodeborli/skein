@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// list literals (round 76): same-shaped elements make a tensor, plain numbers unifying as a weak int or a weak float (they take the dtype
+// of the tensor they meet); typed tensors of one dtype stack; anything else is a list; [] takes its dtype from its use; to is a weak int
+//! expect = {"f": np.array([1.0, 2.5]), "i": np.array([[1, 2], [3, 4]]), "m": np.array([2, 4], dtype=np.float32), "s": np.array([[1, 2], [3, 4]], dtype=np.float32), "e": np.array([1, 2], dtype=np.int8), "r": np.array([0.0, 0.5, 1.0]), "n": np.int64(2), "c": np.array([1.0, 2.0, 3.0], dtype=np.float32)}
+skein 1;
+{ f: [1, 2.5], i: [[1, 2], [3, 4]], m: f32([1, 2]) + [1, 2], s: [f32([1, 2]), f32([3, 4])], e: concat([i8([1]), i8([2]), i8([])]),
+  r: (0 to 2) * 0.5, n: length([1, "a"]), c: concat([f32([1]), f32([2, 3])]) }

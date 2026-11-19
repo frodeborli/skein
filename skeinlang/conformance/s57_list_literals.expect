@@ -1,0 +1,8 @@
+output f f64 1 2 : 1.0 2.5
+output i i64 2 2 2 : 1 2 3 4
+output m f32 1 2 : 2.0 4.0
+output s f32 2 2 2 : 1.0 2.0 3.0 4.0
+output e i8 1 2 : 1 2
+output r f64 1 3 : 0.0 0.5 1.0
+output n i64 0 : 2
+output c f32 1 3 : 1.0 2.0 3.0
