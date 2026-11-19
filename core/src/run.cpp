@@ -1594,7 +1594,8 @@ SK_API sk_status sk_run_sync(sk_graph *g, const sk_binding *inputs, size_t ninpu
 	o.async_min_ns = INT64_MAX;
 	if ((st = sk_run(g, inputs, ninputs, &o, &j)) != SK_OK) return st;
 	st = sk_job_wait(j, -1, &s);
-	if (st == SK_OK && j->into.empty()) st = sk_job_results(j, results, nresults);
+	/* (the results of the outputs without a destination; those written into theirs are NULL) */
+	if (st == SK_OK && (j->into.empty() || std::find(j->into.begin(), j->into.end(), nullptr) != j->into.end())) st = sk_job_results(j, results, nresults);
 	sk_job_release(j);
 	return st;
 }

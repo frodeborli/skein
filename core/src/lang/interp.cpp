@@ -21,6 +21,7 @@
 #include <cinttypes>
 #include <cstring>
 #include <functional>
+#include <mutex>
 
 namespace sk {
 namespace lang {
@@ -272,13 +273,32 @@ struct Interp {
 	std::vector<Ref> lowered_inputs;
 	std::vector<Diag> notes;           /* warnings of the run (a lowered program placed partly on the host) */
 
+	std::shared_ptr<sk_context> shared_ctx;   /* (programs with states: one context for all, so that their device tensors pass between them) */
+	/* a state kept on the device between runs (RunOptions::states), shared by programs that share states */
+	struct Held { DLManagedTensorVersioned *t = nullptr; ~Held() { if (t && t->deleter) t->deleter(t); } };
+	std::map<std::string, std::shared_ptr<Held>> kept;
+
+	static std::shared_ptr<sk_context> states_context()
+	{
+		static std::mutex mu;
+		static std::weak_ptr<sk_context> w;
+		std::lock_guard<std::mutex> g(mu);
+		std::shared_ptr<sk_context> c = w.lock();
+		if (c) return c;
+		sk_context *x = nullptr;
+		if (sk_context_create(nullptr, &x) != SK_OK) throw Error{ { "error", "build", "", 0, 0, "cannot create a libskein context" } };
+		c.reset(x, [](sk_context *y) { sk_context_release(y); });
+		w = c;
+		return c;
+	}
 	Interp(Module &mm, const RunOptions &o) : m(mm), opt(o)
 	{
 		lowering = !o.lower.empty();
-		if (sk_context_create(nullptr, &ctx) != SK_OK) throw Error{ { "error", "build", "", 0, 0, "cannot create a libskein context" } };
+		if (!o.states.empty()) { shared_ctx = states_context(); ctx = shared_ctx.get(); }
+		else if (sk_context_create(nullptr, &ctx) != SK_OK) throw Error{ { "error", "build", "", 0, 0, "cannot create a libskein context" } };
 		B.reset(new Builder(ctx));
 	}
-	~Interp() { release_lowered(); B.reset(); if (ctx) sk_context_release(ctx); }
+	~Interp() { release_lowered(); B.reset(); kept.clear(); if (ctx && !shared_ctx) sk_context_release(ctx); }
 
 	[[noreturn]] void fail(const char *phase, const Node *n, const std::string &msg)
 	{
@@ -3157,6 +3177,34 @@ struct Interp {
 			b.name = h.first.c_str(); b.value.kind = SK_VALUE_TENSOR; b.value.u.tensor = held.back();
 			binds.push_back(b);
 		}
+		/* the states: a run without the input reads the kept value and writes the output into it (in place); with the input (the first run, or
+		 * a new value from the host), the output becomes the kept value. Either way it is not returned */
+		std::vector<DLManagedTensorVersioned *> into(L.names.size(), nullptr);
+		std::vector<bool> is_state(L.names.size(), false);
+		bool any_into = false;
+		for (const std::string &s : opt.states) {
+			size_t k = 0;
+			while (k < L.nout && L.names[k] != s) k++;
+			if (k == L.nout) fail("run", at, "the state '" + s + "' is not an output of the script");
+			is_state[k] = true;
+			bool given = false;
+			for (auto &h : host) if (h.first == s) given = true;
+			if (given) continue;
+			auto it = kept.find(s);
+			if (it == kept.end() || !it->second->t) fail("run", at, "the state '" + s + "' has no value yet: give it as an input in the first run");
+			sk_binding b; memset(&b, 0, sizeof b);
+			b.name = s.c_str(); b.value.kind = SK_VALUE_TENSOR; b.value.u.tensor = it->second->t;
+			binds.push_back(b);
+			into[k] = it->second->t;
+			any_into = true;
+		}
+		std::vector<const char *> onames;
+		for (const std::string &nm : L.names) onames.push_back(nm.c_str());
+		sk_run_options ro;
+		memset(&ro, 0, sizeof ro);
+		ro.struct_size = sizeof ro; ro.outputs = onames.data(); ro.noutputs = onames.size(); ro.async_min_ns = -1;
+		if (any_into) { ro.into = into.data(); ro.ninto = into.size(); }
+		const sk_run_options *rop = opt.states.empty() ? nullptr : &ro;
 		std::vector<DLManagedTensorVersioned *> res(L.names.size(), nullptr);
 		/* explain=true: which standard-library calls became named operations, and the operations of each stage of the placement */
 		auto explain = [&](sk_graph *gx) {
@@ -3165,6 +3213,10 @@ struct Interp {
 			if (named_used.empty()) msg += " none";
 			for (auto &kv : named_used) msg += " " + kv.first + " " + std::to_string(kv.second);
 			msg += "; brackets in batched loops: " + std::to_string(affine_slices) + " strided slices (affine indices), " + std::to_string(gathers) + " gathers";
+			if (!opt.states.empty()) {
+				msg += "; states kept on the device:";
+				for (size_t k = 0; k < L.nout; k++) if (is_state[k]) msg += " " + L.names[k] + (into[k] ? " (read there, written into it in place)" : " (from the host this run, kept there after)");
+			}
 			char *pj = nullptr;
 			if (sk_graph_placement(gx, binds.data(), binds.size(), &pj) == SK_OK && pj) {
 				tf::Json j;
@@ -3194,10 +3246,10 @@ struct Interp {
 			notes.push_back(d);
 		};
 		sk_status st;
-		if (L.gp) st = sk_run_sync(L.gp, binds.data(), binds.size(), nullptr, res.data(), res.size());
+		if (L.gp) st = sk_run_sync(L.gp, binds.data(), binds.size(), rop, res.data(), res.size());
 		else {   /* the first run: the target alone, or, when it can't run the graph, over it and the host */
 			bool ok = on(false, &L.gp);
-			st = ok ? sk_run_sync(L.gp, binds.data(), binds.size(), nullptr, res.data(), res.size()) : SK_E_VALUE;
+			st = ok ? sk_run_sync(L.gp, binds.data(), binds.size(), rop, res.data(), res.size()) : SK_E_VALUE;
 			if (st != SK_OK && opt.lower != "reference" && opt.lower != "pjrt" && strstr(sk_last_error()->message ? sk_last_error()->message : "", "cannot run this graph")) {
 				std::string why = sk_last_error()->message;
 				size_t a = why.find("cannot run this graph: "), b2 = why.find(". To run it anyway");
@@ -3206,7 +3258,7 @@ struct Interp {
 				L.gp = nullptr;
 				ok = on(true, &L.gp);
 				L.split = true;
-				st = ok ? sk_run_sync(L.gp, binds.data(), binds.size(), nullptr, res.data(), res.size()) : SK_E_VALUE;
+				st = ok ? sk_run_sync(L.gp, binds.data(), binds.size(), rop, res.data(), res.size()) : SK_E_VALUE;
 				Diag d = diag_at(at, "run", "the lowered program ran partly on reference:cpu: " + opt.lower + " cannot run " + why);
 				d.severity = "warning";
 				notes.push_back(d);
@@ -3216,7 +3268,13 @@ struct Interp {
 		}
 		if (st != SK_OK) failed("the lowered program failed");
 		std::vector<Ten> got;
-		for (DLManagedTensorVersioned *r : res) {
+		for (size_t k = 0; k < res.size(); k++) {
+			DLManagedTensorVersioned *r = res[k];
+			if (k < L.nout && is_state[k]) {   /* kept where it is */
+				if (r) { auto x = std::make_shared<Held>(); x->t = r; res[k] = nullptr; auto it = kept.find(L.names[k]); if (it != kept.end()) std::swap(it->second->t, x->t); else kept[L.names[k]] = x; }
+				got.push_back(Ten());
+				continue;
+			}
 			DLManagedTensorVersioned *h = r;
 			if (r->dl_tensor.device.device_type != kDLCPU && r->dl_tensor.device.device_type != kDLCUDAHost) {
 				if (sk_transfer(ctx, r, "cpu", &h) != SK_OK) { for (auto *x : res) if (x && x->deleter) x->deleter(x); failed("reading a result"); }
@@ -3236,6 +3294,7 @@ struct Interp {
 		}
 		std::vector<std::pair<std::string, HostTensor>> out;
 		for (size_t k = 0; k < L.nout; k++) {
+			if (is_state[k]) continue;
 			HostTensor h; h.dtype = got[k].dt; h.shape = got[k].shape; h.data = *got[k].buf;
 			out.push_back({ L.names[k], h });
 		}
@@ -3428,11 +3487,12 @@ std::shared_ptr<Program> compile(std::unique_ptr<Module> m, const std::vector<st
 }
 std::vector<std::pair<std::string, HostTensor>> run(Program &p, const std::vector<std::pair<std::string, HostTensor>> &inputs, std::vector<Diag> &diags)
 {
-	if (inputs.size() != p.ins.size()) throw Error{ { "error", "run", p.m->main->path, 0, 0, "the program takes " + std::to_string(p.ins.size()) + " inputs, got " + std::to_string(inputs.size()) } };
+	if (inputs.size() > p.ins.size()) throw Error{ { "error", "run", p.m->main->path, 0, 0, "the program takes " + std::to_string(p.ins.size()) + " inputs, got " + std::to_string(inputs.size()) } };
 	std::vector<std::pair<std::string, HostTensor>> in;
 	for (auto &want : p.ins) {   /* (by name, in the order the program was compiled with; the same dtype and shape) */
 		const HostTensor *h = nullptr;
 		for (auto &x : inputs) if (x.first == want.first) h = &x.second;
+		if (!h && std::find(p.I->opt.states.begin(), p.I->opt.states.end(), want.first) != p.I->opt.states.end()) continue;   /* (the kept value) */
 		if (!h) throw Error{ { "error", "run", p.m->main->path, 0, 0, "the input '" + want.first + "' is missing" } };
 		if (h->dtype != want.second.first || h->shape != want.second.second)
 			throw Error{ { "error", "run", p.m->main->path, 0, 0, "the input '" + want.first + "' is " + dt_short(h->dtype) + shape_str(h->shape) + "; the program was compiled for " + dt_short(want.second.first) + shape_str(want.second.second) } };
@@ -3442,6 +3502,14 @@ std::vector<std::pair<std::string, HostTensor>> run(Program &p, const std::vecto
 	std::vector<std::pair<std::string, HostTensor>> out = p.I->run_prepared(in);
 	diags.assign(p.I->notes.begin() + (long)before, p.I->notes.end());
 	return out;
+}
+void share_states(Program &to, Program &from)
+{
+	if (to.I->ctx != from.I->ctx) throw Error{ { "error", "run", "", 0, 0, "sk_lang_program_share_states(): both programs need states (state=<name>)" } };
+	for (const std::string &s : to.I->opt.states) {
+		auto it = from.I->kept.find(s);
+		if (it != from.I->kept.end()) to.I->kept[s] = it->second;
+	}
 }
 std::vector<Diag> compile_notes(Program &p) { std::vector<Diag> d = p.m->diags; d.insert(d.end(), p.I->notes.begin(), p.I->notes.end()); return d; }
 

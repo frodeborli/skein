@@ -82,6 +82,19 @@ int main(void)
 			res[0]->deleter(res[0]);
 			res[1]->deleter(res[1]);
 		}
+		{   /* a destination for y only: s comes back as a result, y is written into its destination (round 74: sk_run_sync left the results
+			 * unset when any output had a destination) */
+			DLManagedTensorVersioned *yd = tensor(2, 2, 0), *into[2] = { yd, NULL };
+			const char *names[2] = { "y", "s" };
+			sk_run_options o = { sizeof o, names, 2, into, 2, -1 };
+			res[0] = res[1] = NULL;
+			CHECK(sk_run_sync(g, &b, 1, &o, res, 2) == SK_OK);
+			CHECK(res[0] == NULL && res[1] != NULL);
+			if (res[1]) { CHECK(((const double *)res[1]->dl_tensor.data)[0] == 125); res[1]->deleter(res[1]); }
+			const double *yv = (const double *)yd->dl_tensor.data;
+			CHECK(yv[0] == 14 && yv[1] == 17 && yv[2] == 41 && yv[3] == 53);
+			yd->deleter(yd);
+		}
 		{   /* missing input */
 			CHECK(sk_run_sync(g, NULL, 0, NULL, res, 2) == SK_E_VALUE);
 			CHECK(strstr(sk_last_error()->message, "Missing input 'x'") != NULL);
@@ -93,7 +106,7 @@ int main(void)
 	sk_expr_release(y);
 	sk_expr_release(s);
 	sk_expr_release(w);
-	CHECK(freed == 2);
+	CHECK(freed == 3);
 	sk_context_release(ctx);
 	if (failures) { fprintf(stderr, "%d failures\n", failures); return 1; }
 	printf("smoke: ok\n");

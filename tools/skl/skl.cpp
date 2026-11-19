@@ -332,9 +332,11 @@ double secs(const struct timespec &a, const struct timespec &b) { return (b.tv_s
 
 /* skl generate with states (round 73): the script compiled twice with sk_lang_compile, for the prompt (tokens [P], position 0) and for one
  * token (tokens [1]); each run's outputs named as a state are the next run's inputs (a key/value cache of a fixed capacity), its output
- * "next" the next token's id. The loop is the host's */
+ * "next" the next token's id. The loop is the host's. Round 74: the states stay on the device (compile option state=<name>): the prefill
+ * takes them as zeros from the host, the decode program shares them (sk_lang_program_share_states) and its runs update them in place;
+ * --host-state passes them through the host every run instead (round 73's way, for comparison) */
 int decode(const char *path, const std::string &src, const std::vector<const char *> &opts, std::vector<int64_t> tokens, long steps,
-           const std::vector<std::string> &states, const std::string &position, const std::function<void(const char *)> &notes)
+           const std::vector<std::string> &states, const std::string &position, const std::function<void(const char *)> &notes, bool host_state)
 {
 	struct State { std::string name; sk_dtype dt; std::vector<int64_t> shape; DLManagedTensorVersioned *t = nullptr; };
 	std::vector<State> st;
@@ -357,19 +359,23 @@ int decode(const char *path, const std::string &src, const std::vector<const cha
 	}
 	auto ids = [](const std::vector<int64_t> &v) { Tensor t; t.dt = SK_INT64; t.shape = { (int64_t)v.size() }; for (int64_t id : v) { t.raw.push_back(std::to_string(id)); t.v.push_back((double)id); } return to_dl(t); };
 	auto scalar = [](int64_t v) { Tensor t; t.dt = SK_INT64; t.raw.push_back(std::to_string(v)); t.v.push_back((double)v); return to_dl(t); };
-	auto inputs = [&](DLManagedTensorVersioned *tok, DLManagedTensorVersioned *pos) {
+	auto inputs = [&](DLManagedTensorVersioned *tok, DLManagedTensorVersioned *pos, bool with_states) {
 		std::vector<sk_lang_tensor> in = { { "tokens", tok } };
 		if (!position.empty()) in.push_back({ position.c_str(), pos });
-		for (State &x : st) in.push_back({ x.name.c_str(), x.t });
+		if (with_states) for (State &x : st) in.push_back({ x.name.c_str(), x.t });
 		return in;
 	};
+	std::vector<std::string> sopt;
+	std::vector<const char *> copts = opts;
+	if (!host_state) for (State &x : st) sopt.push_back("state=" + x.name);
+	for (const std::string &o : sopt) copts.push_back(o.c_str());
 	auto compile = [&](size_t ntok, sk_lang_program **p, double *sec) {
 		DLManagedTensorVersioned *tok = ids(std::vector<int64_t>(ntok, 0)), *pos = scalar(0);
-		std::vector<sk_lang_tensor> in = inputs(tok, pos);
+		std::vector<sk_lang_tensor> in = inputs(tok, pos, true);
 		char *json = nullptr;
 		struct timespec t0, t1;
 		clock_gettime(CLOCK_MONOTONIC, &t0);
-		sk_status s = sk_lang_compile(path, src.data(), src.size(), in.data(), in.size(), opts.data(), opts.size(), p, &json);
+		sk_status s = sk_lang_compile(path, src.data(), src.size(), in.data(), in.size(), copts.data(), copts.size(), p, &json);
 		clock_gettime(CLOCK_MONOTONIC, &t1);
 		*sec = secs(t0, t1);
 		tok->deleter(tok); pos->deleter(pos);
@@ -378,10 +384,11 @@ int decode(const char *path, const std::string &src, const std::vector<const cha
 		sk_free_string(json);
 		return true;
 	};
+	sk_lang_program *pre = nullptr, *dec = nullptr;
 	/* one run: the next id, the states replaced by their outputs */
 	auto run = [&](sk_lang_program *p, const std::vector<int64_t> &tok, int64_t at, int64_t *next, bool show) {
 		DLManagedTensorVersioned *tt = ids(tok), *pp = scalar(at);
-		std::vector<sk_lang_tensor> in = inputs(tt, pp);
+		std::vector<sk_lang_tensor> in = inputs(tt, pp, host_state || p == pre);
 		sk_lang_tensor *out = nullptr;
 		size_t nout = 0;
 		char *json = nullptr;
@@ -400,7 +407,6 @@ int decode(const char *path, const std::string &src, const std::vector<const cha
 		if (!have) { fprintf(stderr, "skl generate: the script has no output 'next'\n"); return false; }
 		return true;
 	};
-	sk_lang_program *pre = nullptr, *dec = nullptr;
 	double cp = 0, cd = 0;
 	int rc = 1;
 	std::vector<int64_t> gen;
@@ -414,6 +420,7 @@ int decode(const char *path, const std::string &src, const std::vector<const cha
 	gen.push_back(next);
 	if (steps > 1) {
 		if (!compile(1, &dec, &cd)) goto done;
+		if (!host_state && sk_lang_program_share_states(dec, pre) != SK_OK) { fprintf(stderr, "skl generate: %s\n", sk_last_error()->message); goto done; }
 		double first = 0, rest = 0;
 		for (long k = 1; k < steps; k++) {
 			int64_t at = (int64_t)(tokens.size() + gen.size() - 1);
@@ -439,7 +446,7 @@ done:
 int skl_main(int argc, char **argv)
 {
 	if (argc < 3) {
-		fprintf(stderr, "usage: skl check <file> | skl run [--merge-check] [--lower <target>] <file> | skl generate [--lower <target>] --tokens <ids> --steps <n> [--state <name>=<dtype>[<dims>] ... --position <input>] <file> | skl test [--lower <target>] <dir> [case ...]\n");
+		fprintf(stderr, "usage: skl check <file> | skl run [--merge-check] [--lower <target>] <file> | skl generate [--lower <target>] --tokens <ids> --steps <n> [--state <name>=<dtype>[<dims>] ... --position <input> [--host-state]] <file> | skl test [--lower <target>] <dir> [case ...]\n");
 		return 2;
 	}
 	std::string cmd = argv[1];
@@ -454,6 +461,7 @@ int skl_main(int argc, char **argv)
 	if (cmd == "run" || cmd == "generate") {
 		std::vector<std::string> o;
 		std::vector<int64_t> tokens;
+		bool host_state = false;   /* generate: the states through the host every run (round 73's way) */
 		std::vector<std::string> states;   /* generate: name=dtype[dims]: an input that starts as zeros and is the output of that name after each run */
 		std::string position;              /* generate: the input that is the number of tokens before this run's (Int64, 0-d) */
 		long steps = 0;
@@ -469,6 +477,7 @@ int skl_main(int argc, char **argv)
 			else if (cmd == "generate" && f == "--steps" && a + 1 < argc) steps = strtol(argv[++a], nullptr, 10);
 			else if (cmd == "generate" && f == "--state" && a + 1 < argc) states.push_back(argv[++a]);
 			else if (cmd == "generate" && f == "--position" && a + 1 < argc) position = argv[++a];
+			else if (cmd == "generate" && f == "--host-state") host_state = true;
 			else { fprintf(stderr, "skl %s: unknown option %s\n", cmd.c_str(), argv[a]); return 2; }
 		}
 		if (a >= argc) { fprintf(stderr, "skl %s: no file\n", cmd.c_str()); return 2; }
@@ -498,7 +507,7 @@ int skl_main(int argc, char **argv)
 		}
 		if (tokens.empty() || steps <= 0) { fprintf(stderr, "skl generate: --tokens and --steps are required\n"); return 2; }
 		std::string src = read_file(argv[a]);
-		if (!states.empty()) return decode(argv[a], src, opts, tokens, steps, states, position, notes);
+		if (!states.empty()) return decode(argv[a], src, opts, tokens, steps, states, position, notes, host_state);
 		std::vector<int64_t> gen;
 		for (long k = 0; k < steps; k++) {
 			Tensor t;

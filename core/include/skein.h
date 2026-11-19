@@ -704,7 +704,8 @@ SK_API void sk_job_cancel(sk_job *job);
  * keeps everything the job touches alive until the backend has completed. */
 SK_API void sk_job_release(sk_job *job);
 
-/* Convenience: run and wait (pumping host work on this thread). */
+/* Convenience: run and wait (pumping host work on this thread). With destinations (opts->into), results holds the outputs that have none
+ * and NULL for those written into theirs (round 74: it was left unset when any output had a destination). */
 SK_API sk_status sk_run_sync(sk_graph *g, const sk_binding *inputs, size_t ninputs, const sk_run_options *opts,
                              DLManagedTensorVersioned **results, size_t nresults);
 
@@ -869,6 +870,12 @@ SK_API sk_status sk_lang_compile(const char *path, const char *source, size_t le
                                  const char *const *options, size_t noptions, sk_lang_program **out, char **json_out);
 SK_API sk_status sk_lang_program_run(sk_lang_program *p, const sk_lang_tensor *inputs, size_t ninputs, sk_lang_tensor **outputs, size_t *noutputs,
                                      char **json_out);
+/* States kept on the device (round 74): with the compile option "state=<name>" (repeatable), the input <name> is also the output <name> of
+ * the script (a key/value cache). The first run takes it as an input (host memory); its output stays on the target's device and is not
+ * returned. A later run without that input reads the kept value and writes the output into it, in place, with no copy through the host;
+ * a run with it replaces the kept value. Programs with states share one context; sk_lang_program_share_states makes `to` read and update
+ * the states of `from` (a prefill program, then a decode program: the same device memory). */
+SK_API sk_status sk_lang_program_share_states(sk_lang_program *to, sk_lang_program *from);
 SK_API void sk_lang_program_free(sk_lang_program *p);
 
 #ifdef __cplusplus

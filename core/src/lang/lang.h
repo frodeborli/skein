@@ -129,6 +129,9 @@ struct RunOptions {
 	 * dotted names ("model.layers.3.mlp.up_proj.weight" is w.model.layers[3].mlp.up_proj.weight; numeric parts index arrays). Lowered,
 	 * the tensors are the graph's constants (views of the mapped file); interpreted, they are read */
 	std::vector<std::pair<std::string, std::string>> binds;
+	/* sk_lang_compile: inputs that are also outputs of the same name (a key/value cache), kept on the target's device between runs and
+	 * updated there in place: a run without that input uses the kept value, and the output is not returned (round 74) */
+	std::vector<std::string> states;
 };
 /* throws Error */
 std::vector<std::pair<std::string, HostTensor>> run(Module &m, const std::vector<std::pair<std::string, HostTensor>> &inputs, const RunOptions &opt);
@@ -138,6 +141,8 @@ struct Program;
 std::shared_ptr<Program> compile(std::unique_ptr<Module> m, const std::vector<std::pair<std::string, HostTensor>> &inputs, const RunOptions &opt);
 std::vector<std::pair<std::string, HostTensor>> run(Program &p, const std::vector<std::pair<std::string, HostTensor>> &inputs, std::vector<Diag> &diags);
 std::vector<Diag> compile_notes(Program &p);
+/* the states of `from` (RunOptions::states) shared with `to`: its runs read and update the same device memory */
+void share_states(Program &to, Program &from);
 
 std::string diags_json(const std::vector<Diag> &d);
 
