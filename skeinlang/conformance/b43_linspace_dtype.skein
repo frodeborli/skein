@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// linspace(a, b, count, dtype) requires the dtype (round 76), as every creation function does
+//! error build 5:1 linspace: no value for the parameter 'dtype'
+skein 1;
+linspace(0.0, 1.0, 3)

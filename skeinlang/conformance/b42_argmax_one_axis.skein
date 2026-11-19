@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// argmax and argmin take a 1-axis tensor (round 76): per row is a foreach
+//! error build 5:1 argmax() takes a 1-axis tensor, got f32[2, 2]: per row, foreach (x as row) => row.argmax()
+skein 1;
+argmax(zeros([2, 2], f32))

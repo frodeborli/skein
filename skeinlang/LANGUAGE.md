@@ -14,21 +14,32 @@ It reads like PHP and C: `let`, `foreach`, `yield`, `if`, `=>`, `[k => v]`-style
 
 ## Values and variables
 
-- Every value is a value: tensors, numbers, strings, arrays and records (`{ m: 1, l: 0 }`). There are no pointers and no aliasing:
-  assigning to one variable never changes another (PHP's copy-on-write arrays, Swift's value types).
+- Every value is a value: tensors, numbers, strings, lists, records (`{ m: 1, l: 0 }`), maps and functions. There are no pointers and
+  no aliasing: assigning to one variable never changes another (PHP's copy-on-write arrays, Swift's value types).
+- **Records and maps are different kinds** (Frode, 2026-11-19).
+  - A record is a fixed-shape anonymous struct: its fields come from its literal and are read with a dot (`s.m`). A field the
+    checker can see is missing (of a literal, of a `let` of one, of such a record's field) is a load error, read or assigned;
+    otherwise a build error. Assignment never adds a field.
+  - A map has string keys in insertion order and values of any kind: a JSON object bound to an input (a config) is one, nested
+    objects nested maps. It is read with brackets, `cfg["num_hidden_layers"]`, `cfg["rope_scaling"]["factor"]`, and `keys(m)` lists
+    its keys in order; that is all of its interface (for now: maps are build-time values, and their inside may become buffer-backed).
+    A missing key is a build error at the lookup naming the key and the closest key ("did you mean …") or a few of the keys; a dot
+    on a map is an error pointing to brackets. A map is plain data: it does not know where it came from (a host that bound a file
+    names the file when it reports the error). The weights stay records (their loader shape is pending).
 - `let x = …;` declares a variable, and a `let` variable may be reassigned (`x = …`, `x += …`, `x = y = 2`); assignment is an expression
   whose value is the assigned value. There is no `var`, and no `++` or `--` (Frode, 2026-11-19).
 - A block `{ …; e }` is an expression: its value is its last expression. A script's value is its last expression.
 - **Functions.** `f(a) => e;` and `f(a) { block }` declare a named function. It is sugar for an immutable binding
-  `let f = (a) => …;` made at the declaration: it is bound only from there on, it is not hoisted, and it does not see itself (so there
-  is no recursion: a call of `f` inside `f`, or of a function declared further down, is a load error). Named functions are declared
+  `let f = (a) => …;` made at the declaration: it is bound only from there on and it is not hoisted (a call of a function declared
+  further down is a load error). The one difference: a named function sees its own name, for build-time recursion only (see
+  "Termination"). Named functions are declared
   at the top level of a file only; inside a block, write `let g = (a) => …;`. Assigning to a function's name is a load error.
   `f(a) => { … }` with statements in the braces is a load error with a hint (write `f(a) { … }`); `f(a) => { m: a }` is a record and
   stays legal. Lambdas keep `=>` in both forms: `x => e`, `(a, b) => e`, `(a) => { …; e }`.
 - **Capture.** Every function and lambda captures the values of the outer names it uses at the moment it is made: a later
   reassignment of such a name does not change what the function sees, and is not an error. There is no capture list. A function or
   lambda may not assign an outer variable (a load error).
-- Parameter defaults may read the parameters before them: `softmax(x, axis = x.shape.length - 1)`.
+- Parameter defaults may read the parameters before them: `softmax(x, axis = length(x.shape) - 1)`.
 - **Scopes.** The file, a block, a function body and a `foreach` body are scopes.
   - Declaring a name twice in one scope is a load error naming the first declaration (functions, `let`s and `use`d names alike).
   - Using a name above a later declaration of it in the same scope is a load error naming both positions: a name has one meaning in
@@ -39,9 +50,10 @@ It reads like PHP and C: `let`, `foreach`, `yield`, `if`, `=>`, `[k => v]`-style
   - Calling a name that a non-function shadows is an error naming the shadowing declaration: at load time when the declaration is
     obviously not a function (a number, a string, an array, a record, a loop's value), otherwise when building.
 - Calls always have parentheses. `x.f(a)` means `f(x, a)` for whatever `f` is in scope (built-in, standard library or yours), named
-  arguments included: `scores.max(axis: 1)` is `max(scores, axis: 1)`. A dot without parentheses is a record field or a tensor
-  property (`s.m`, `x.T`, `x.length`, `x.shape`). `r.step(x)` is always the function `step` called with `r` first; to call a function
-  stored in a record field, write `(r.step)(x)`.
+  arguments included: `scores.max(axis: 1)` is `max(scores, axis: 1)`. A dot without parentheses is a record field or one of the two
+  tensor properties, `x.shape` (the sizes, a weak integer tensor as the literal `[5, 4, 3]` is) and `x.dtype` (round 76: there is no
+  `.length` and no `.T`; write `length(x)`, which is `x.shape[0]`, and `x.transpose()`; both are errors with that hint). `r.step(x)` is
+  always the function `step` called with `r` first; to call a function stored in a record field, write `(r.step)(x)`.
 - Statements end with `;`: `let`, assignments and other expression statements, `yield`, `use`, and `name(params) => expr;`. A statement
   that ends with a block (`if`, `foreach`, `{ … }`, `name(params) { … }`) needs no `;`. `let x = foreach (…) { … };` ends with `;`
   because it is a `let`.
@@ -50,7 +62,8 @@ It reads like PHP and C: `let`, `foreach`, `yield`, `if`, `=>`, `[k => v]`-style
   compiler doesn't know, is a load error. The compiler keeps that version's behaviour for the file.
 - `if (c) { … } else { … }` is an expression; `c ? a : b` too. An `if` without `else` is a statement: using it as a value is a load
   error (it has no value when the condition is false). An `if` known at build time chooses structure; one known only at run time
-  is evaluated as written: only the taken branch counts. The compiler may compute both branches and select (when that is invisible:
+  is evaluated as written: only the taken branch counts. A Bool tensor as the condition is a build error: "a tensor has no truth
+  value: use all(), any() or ?:" (a 0-d one from the data is a run-time condition). The compiler may compute both branches and select (when that is invisible:
   reads inside a branch are guarded, so `if (i < n) { x[i] }` never reads out of bounds) or branch for real; it never assumes it may,
   for operations that depend on how neighbouring invocations execute (see "Room for graphics"). `explain()` shows which it chose.
 - An assignment is not allowed as a condition (`if (x = y)`) unless wrapped in extra parentheses: `if ((x = y))`. The grammar
@@ -70,8 +83,8 @@ It reads like PHP and C: `let`, `foreach`, `yield`, `if`, `=>`, `[k => v]`-style
   line; `to` and `step` only after an operand (`a to b step c`), so a variable `step` and the method `x.step(2)` keep working.
 - **Nothing is negative where a position or an axis is meant** (Frode, 2026-11-19): positions start at 0 and axes run 0 .. rank - 1;
   nothing counts from the end. A position or an axis outside its range is one error kind, "out of bounds" ("position 7 is out of
-  bounds for length 5", "axis 3 is out of bounds for a tensor of rank 3 (axes 0..2)"). The last axis is `x.shape.length - 1`, the
-  last position `x.length - 1`.
+  bounds for length 5", "axis 3 is out of bounds for a tensor of rank 3 (axes 0..2)"). The last axis is `length(x.shape) - 1`, the
+  last position `length(x) - 1`.
 
 ## Syntax and its canonical forms
 
@@ -94,22 +107,34 @@ program declares (`std.max(x)` beside a `let max`).
 | `x[i] = v` | `x = std.put(x, i, v)` (`x[i][j] = v` is `x = std.put(x, i, std.put(x[i], j, v))`) |
 | `x[i] op= v` | `x = std.put(x, i, std.op(x[i], v))`: a position twice in `i` is `put`'s run error; nothing is combined |
 | `x[k] op= v`, `x[k] = x[k] op v`, `x[k] = maximum(x[k], v)` (either order) in a parallel `foreach`, `x` from outside it | a reduction into position `k` (see "Assigning through brackets"): duplicates combine, as keyed yields do |
-| `foreach (src as k => v) body` | `{ let s = src; foreach (0 to s.length - 1 as k) { let v = s[k]; body } }` (see "foreach") |
+| `foreach (src as k => v) body` | `{ let s = src; foreach (0 to length(s) - 1 as k) { let v = s[k]; body } }` (see "foreach") |
+| `foreach (…) => e` | `foreach (…) { yield e; }` |
 | `s op= e` | `s = std.op(s, e)` (`+=` is `s = std.add(s, e)`) |
 | `x.f(a)` | `f(x, a)`: the `f` in scope |
-| `x.T`, `x.length`, `x.shape` | `std.transpose(x)`, `std.length(x)`, `x`'s sizes as an array |
+| `x.shape`, `x.dtype` | `x`'s sizes (a weak integer tensor), `x`'s dtype: the only properties |
+| `?` | `std.?`, the constant -1: meaningful only as the one free size of a `reshape` |
 | `f32(x)` (a dtype name called) | the conversion to that dtype |
 
 The conformance suite has a case per form against its canonical form (`s34`, `s35`, `s36`, `s49` for `\`, `s51` for `foreach`).
 
 ## Types
 
-- **Numbers are weak.** A number literal (and `true`, `false`) has no dtype of its own: it takes the dtype of the tensor it meets
-  (`x * 2.5` stays `f32` for an `f32` x; `b + 100` with `b: i8` is `i8` arithmetic and wraps). An integer meeting a Bool tensor makes it
-  `i64`; a float meeting an integer tensor makes the result a float (`f64`). Numbers combined only with numbers stay numbers; where a
-  number must become a tensor on its own it is `i64` (integers), `f64` (floats) or `bool`. Creation functions say their dtype:
-  `zeros(shape, dtype: f32)`; there is no default (`zeros([3, 4, 5])` is a load error naming the missing dtype), and `zerosLike(t)` takes
-  `t`'s shape and dtype. `a to b` and `range(n)` are `i64`.
+- **Numbers are weak, of a kind** (round 76): a number literal is a weak int, a weak float or (`true`, `false`) a weak Bool. It has no
+  dtype of its own: it takes the dtype of the tensor it meets (`x * 2.5` stays `f32` for an `f32` x; `b + 100` with `b: i8` is `i8`
+  arithmetic and wraps). **Kinds don't mix**: a weak int meets integer and float tensors, a weak float only float tensors, a weak Bool
+  only Bools: `0.5 * i64(x)` and `true + 1` are build errors (convert: `f64(i64(x))`). Weak numbers of int and float kind mix with each
+  other (`2 + 0.5`). **A weak number must fit**: a weak int must be exactly a value of the dtype it meets (`300 * u8(x)`, `-1 * u32(x)`,
+  `16777217 * f32(x)` are build errors); a weak float may round but not overflow (`0.1 * f16(x)` is fine, `1e10 * f16(x)` an error). An
+  integer literal above i64 works until it meets its dtype: only `u64` holds it. Where nothing gives a dtype: `i64`, `f64`, `bool`.
+- **Two typed tensors of different dtypes never mix**: `f32(a) + f64(b)` is a build error; convert one.
+- **List literals** (round 76): `[a, b, …]` whose elements have one shape is a tensor: plain numbers unify as a weak int or a weak float
+  (`[0, 1.0, 2]` is a weak float tensor), Bools as a weak Bool, typed tensors of one dtype stack (`[f32(a), f32(b)]`); a weak tensor
+  takes the dtype of the typed one it meets and each of its numbers must fit it. Anything else (records, strings, different shapes,
+  dtypes or kinds) is a list. The empty literal `[]` takes its dtype from its use (`all([])` is true). `a to b` is a weak int too.
+- **Creation functions say their dtype**, by position or by name: `zeros(shape, f32)`, `zeros(shape, dtype: f32)`, `ones(shape, i64)`,
+  `full(shape, 7.5, f32)`, `linspace(a, b, count, f32)`; there is no default (`zeros([3, 4, 5])` is a load error naming the missing
+  dtype), and `zerosLike(t)` takes `t`'s shape and dtype. A foreach's positions are `i64` (convert them to mix with a float:
+  `x + f32(i)`).
 - **`a \ b`** (`intdiv(a, b)`) divides integers, truncated toward zero (PHP's `intdiv`); by zero it is a run error.
 - **`%` is truncated** (C's `fmod`, PHP's `%`): the result has the sign of the left operand (`-7 % 3` is `-1`). Integer `%` by zero
   is a run error.
@@ -157,37 +182,44 @@ A number meets an annotation as it meets a tensor: `scale: f32` accepts a number
 
 `a to b step c` is a primitive of the language (Frode, 2026-11-19), not sugar: no standard-library function stands behind it.
 
-- Its value is the `i64` tensor `a + k * c` for k = 0, 1, … while not past `b`: `b` is included only when it is exactly on the grid
+- Its value is the weak integer tensor `a + k * c` for k = 0, 1, … while not past `b` (weak as the literal `[0, 1, 2]`: it takes the
+  dtype it meets; a foreach's own positions are `i64`): `b` is included only when it is exactly on the grid
   (`1 to 10 step 3` is `[1, 4, 7, 10]`, `0 to 9 step 4` is `[0, 4, 8]`). The step is 1 by default.
 - **The sign of the step alone gives the direction**: there is no automatic -1. An end behind the start is empty (`5 to 4`, and
   `0 to n - 1` for n = 0); `10 to 1 step -3` is `[10, 7, 4, 1]`.
-- `a`, `b` and `c` are integers known when the program is built. A float literal is a load error pointing to `linspace(a, b, count)`;
-  `step 0` is a load error when written, a build error when computed; an end that depends on the data is not lowered yet.
+- `a`, `b` and `c` are integers known when the program is built. A float literal is a load error pointing to
+  `linspace(a, b, count, dtype)`; `step 0` is a load error when written, a build error when computed; an end that depends on the data
+  is not lowered yet. `a to b to c` is a load error ("ranges do not chain").
 - **Precedence**: below arithmetic and shifts, above the bitwise operators and comparison: `0 to n - 1` is `0 to (n - 1)` and
   `0 to 3 < 2` is `(0 to 3) < 2`. `to` and `step` are contextual (above, "Reserved words").
 - Lowered, it is recognised symbolically as an iota (`arange`): it is never listed, so `(0 to 1000000000)[5]` builds no list. As an
   index, `x[a to b step c]` with `c > 0` is a view of `x` (a strided slice), not a gather; a negative step gathers. A loop over it
   (`foreach (0 to n - 1 as i) { yield x[2 * i + 1]; }`) is batched, and an affine index of its element is a strided slice (round 74).
-- The standard library builds on it: `range(n) => 0 to n - 1;` and `linspace(a, b, count)` (evenly spaced `f64`, both ends included).
+- The standard library builds on it: `range(n) => 0 to n - 1;` and `linspace(a, b, count, dtype)` (evenly spaced, both ends included,
+  computed in `f64` and converted to the dtype, which is required).
 
 ## Indexing
 
 Brackets **select** along the first axis; they never compute new elements (Frode, 2026-11-19, superseding ranges, `...`, comma
-indexing, predicates in brackets and `LAST`). A bracket takes exactly one integer index: a number, a 0-d integer tensor, or an integer
-tensor of any shape.
+indexing, predicates in brackets and `LAST`). A bracket takes a single integer (a number or a 0-d integer tensor) or a 1-axis integer
+tensor (round 76): a 2-axis index tensor is a build error with the hint `foreach (idx as row) => x[row]`. An index never broadcasts: it
+gathers. A string in brackets reads a map.
 
 | Form | Meaning |
 |---|---|
 | `x[3]` | position 3 of the first axis (`x[3][4]`: then position 4 of what that gives) |
-| `x[x.length - 1]` | the last position; `x.length` is the size of the first axis |
+| `x[length(x) - 1]` | the last position; `length(x)` is the size of the first axis |
 | `x[2 to 8 step 3]` | the positions of a range: a view (`x[8 to 2 step -2]`, a negative step, gathers) |
-| `x[rows]` | an integer tensor: those positions, in the index's shape (`x[[[0, 1], [4, 4]]]` is `[2, 2, …]`): a gather |
+| `x[rows]` | a 1-axis integer tensor: those positions, in order, repeats allowed (`x[[4, 0, 0]]`): a gather |
 | `take(x, i, axis: 1)` | the same along another axis; `x[i]` is `take(x, i)` |
 | `x.slice(start, count, axis: 0)` | `count` elements from `start`: `x.from(start).first(count)` |
 | `foreach (zip(rows, cols) as [r, c]) { yield x[r][c]; }` | paired positions, one element each |
 | `x.compress(mask)`, `foreach (x as v) { if (v > 2) { yield v; } }` | the elements where a condition holds |
 
-- **Positions are checked**: a negative position, or one past the end, is a run error, "position 7 is out of bounds for length 5".
+- **Positions are checked**: a negative position, or one past the end, is an error, "position 7 is out of bounds for length 5". A
+  position known when the program is built (a number, a literal, a range of known ends, what is computed from them only: not a
+  foreach's position) is checked when building, a build error whether its value is used or not; a position from the data is checked
+  when the program runs (lowered: the bad positions are read as 0 and the check reports them).
 - **Views clamp** (Frode, 2026-11-16): `x.first(n)` and `x.last(n)` give `min(n, length)` elements and `x.from(i)` past the end is
   empty, so a slice past the end is shorter (`x.slice(8, 12)` of ten elements is two). A negative count is a run error, and a negative
   start is out of bounds. `x.firstElement()` and `x.lastElement()` of an empty axis are run errors (there is no element to return).
@@ -225,18 +257,19 @@ There is no `for` (it is reserved): every `foreach` is iteration over an index r
 rewrites each one, hygienically, into the one loop form the interpreter and the lowering see:
 
 ```
-foreach (src as k => v) body     is     { let #s = src; foreach (0 to #s.length - 1 as k) { let v = #s[k]; body } }
+foreach (src as k => v) body     is     { let #s = src; foreach (0 to length(#s) - 1 as k) { let v = #s[k]; body } }
 ```
 
 - `#s` and, without a key, `k` are names a program cannot write: they never collide with the program's names. `src` is evaluated once.
 - A `zip(a, b, …)` source is one collection whose element is the array of its parts' elements (`let [x, y] = #s[k]`); its lengths
   were checked by `zip`. An array source indexes the array (the loop is then unrolled when lowered). A 0-d tensor source is an error.
 - With `&`, `v` is written back to `#s`'s place in the source variable at position `k` after the body.
-- An empty source gives an empty result of the source's dtype.
+- An empty source gives an empty result that keeps the yield's shape (below).
 - The conformance case `s51` puts each form (map, key, zip, rows, `&`, a reduction, nesting) beside its desugared form, written with
   ordinary names.
 
-The body is always a block. A `foreach` produces exactly what it yields:
+A `foreach` always has a body: a block, or `=> e`, which is sugar for `{ yield e; }` (round 76: `foreach (xs as x) => x * 2`; nested,
+`foreach (foreach (range(5) as n) => n as n) => n * 2` is `[0, 2, 4, 6, 8]`). A `foreach` produces exactly what it yields:
 
 | Body | Result |
 |---|---|
@@ -276,14 +309,16 @@ The body is always a block. A `foreach` produces exactly what it yields:
 - `x.rows()` and `x.columns()` are the rows and columns of a 2-d tensor (an error for other ranks). `x.tiles(t)` cuts the first axis
   into tiles of `t`, `x.tiles(a, b)` the first two into `a × b` tiles, in row-major order (the key of a tile is its position in that
   order); a length that is not a multiple of the tile is a build error (no partial tiles).
-- A loop that yields nothing for every element gives an empty tensor: shape `[0]` and the source's dtype (the element's shape is not
-  known from no elements).
+- **The yield's shape comes from building the body once** (round 76, replacing round 70's "an empty result is `[0]`"): a loop over no
+  elements keeps its trailing sizes, `foreach (0 to -1 as i) => zeros([3], f32)` is `(0, 3)`. (Interpreted, the body is built on an
+  element of zeros; a filter whose condition rejects that element still gives `[0]`.)
 - A body may both `yield` and update reductions (count what a filter dropped while yielding what it kept).
 - **Reading part of a parallel foreach's result computes only that part.** A cost guarantee (Frode, 2026-11-19): `xs.first(2)` of
   `let ys = foreach (xs as x) { yield f(x); };` computes `f` of two elements, whatever the length of `xs`. It holds for every reading
   form: views (`first`, `last`, `from`, `slice`, `x[i]`, `x[a to b]`, `firstElement`, `lastElement`) and gathers (`x[ids]`), through
   chains of stateless loops (`foreach` over such a result) and element-wise operations with scalars (`ys * 3`); a scan (`foreach
-  sequential` whose state is a block's own: `{ let s = 0; foreach sequential (…) { s = …; yield s; } }`) computes its first k steps;
+  sequential` whose state is a block's own: `{ let s = 0; foreach sequential (…) { s = …; yield s; } }`, or whose state is `let`s of
+  the block nothing reads after the loop: round 76, `s60`) computes its first k steps;
   a filter's `first(k)` computes the condition only up to the k-th match (interpreted; lowered, a filter's length depends on the data
   and its `first` is not lowered yet). The rows not read are not computed, so their run errors do not occur (`s53`, `s54`). A loop
   that reads its element's position (`as i =>`) is pushed down for a prefix only; anything else (a loop with state, a reduction of the
@@ -368,7 +403,7 @@ flash(q: [n, d], k: [m, d], v: [m, d]) => foreach (q.tiles(64) as i => qt) {
         { m: m, l: a.l * ca + b.l * cb, acc: a.acc * ca + b.acc * cb }
     }) {
         if (j <= i) {
-            let scores = causal(qt @ kt.T / sqrt(d), i, j);     // -inf above the diagonal inside the diagonal tile
+            let scores = causal(qt @ kt.transpose() / sqrt(d), i, j);     // -inf above the diagonal inside the diagonal tile
             let m = maximum(s.m, max(scores, axis: 1, keepdims: true));
             let p = exp(scores - m);                            // where m is -inf, every score is -inf: p is 0 (below)
             let c = rescale(s.m, m);
@@ -387,13 +422,23 @@ library's `softmax` and `attention` define it so that a row with only `-inf` sco
 
 These rules come from Markini (`~/dev/markini/docs/SEMANTICS.md`), adapted to a language that has call syntax.
 
-- **Every recipe terminates.** `foreach` is the only loop and walks a finite collection; there is no `while` and no recursion.
-  - A named function is bound at its declaration and sees only names declared before it, so it cannot call itself or a function
-    declared after it: both are load errors (named functions cannot recurse).
+- **Every recipe terminates.** `foreach` is the only loop and walks a finite collection; there is no `while`, and recursion is
+  structural and happens when the program is built.
+  - **Build-time structural recursion** (round 76). A named function sees its own name (not the names declared after it: no mutual
+    recursion). Every recursive call must shrink a measure known when building, one that shrinks at every call of the chain: an
+    argument's rank, a list's (or a 1-axis literal's) length, or a non-negative integer known when building. It is checked as each
+    call is built ("f calls itself (…) without shrinking a measure known when building"), and the recursion unrolls in the compiler:
+    kernels never recurse.
+    ```
+    flatten(x) {
+        if (length(x.shape) == 0) { [x] } else if (length(x.shape) == 1) { x }
+        else { foreach (x as sub) { foreach (flatten(sub) as v) { yield v; } } }
+    }
+    ```
   - Function values (lambdas, functions passed as arguments, `(r.step)(x)`) could build recursion without naming it
     (`g(self, x) => self(self, x)`). Function values are always build-time values, never tensor data, so the builder checks exactly:
-    a definition (a named function or one lambda in the source) that is entered while it is already active is a build error naming
-    the path. The source has finitely many definitions, so call depth is bounded by their number. The rule rejects a few programs
+    a lambda that is entered while it is already active is a build error naming the path, and a named function entered again
+    follows the measure rule above (`b04`). The source has finitely many definitions, so call depth is bounded by their number. The rule rejects a few programs
     that would terminate (`twice(twice(inc))` enters `twice`'s lambda inside itself); the error says so.
   - `use` cycles are load errors, detected over the import graph before anything is evaluated.
   - Work that genuinely needs an open-ended loop (generation until an end token, iteration until convergence) belongs to the host:
@@ -412,8 +457,10 @@ These rules come from Markini (`~/dev/markini/docs/SEMANTICS.md`), adapted to a 
      twice in a scope, unknown names, reserved words as names, `zeros()` without a dtype, a `sequential` without effect, private names imported, `&` on something that isn't a view, unkeyed and keyed yields mixed, state in a
      parallel loop that is neither a reduction nor merged, a loop without `yield` used as a value. A bad file never half-builds.
   3. **Build:** what needs the actual dtypes, shapes and config (when a Project builds the recipe): shape and dimension-name
-     mismatches, annotation types, config values, recursion through function values, the cap on generic versions.
-  4. **Run:** what depends on the data: symbolic sizes that disagree, and in checked mode positions out of bounds, `.put` duplicates
+     mismatches, annotation types, kinds and dtypes that don't mix, weak numbers that don't fit, config values and missing map keys,
+     positions known when building, `assert`s known when building, recursion that does not shrink a measure, the cap on generic
+     versions. An error inside the standard library is reported at the program's call into it.
+  4. **Run:** what depends on the data: symbolic sizes that disagree, positions out of bounds, `assert`s of data, `.put` duplicates
      and the `merge` identity and split-versus-in-order checks.
 
   Markini reports evaluation errors only when the faulty part is read; SkeinLang checks every function at load, used or not, so a
@@ -473,11 +520,20 @@ these rules keep the way open:
 Reductions keep their names: `sum(x)`, `max(x, axis: 1)`, `min(x)`, `mean(x)` reduce, and so do the keyed `.sum(n)`, `.max(n)`,
 `.min(n)`, `.put(n)`. The element-wise maximum and minimum of two values are `maximum(a, b)` and `minimum(a, b)` (NumPy's names; NaN
 propagates); `max(a, b)` of two values is a build error pointing at `maximum`. `sum` has no element-wise form (`+` is one).
-`argmax(x, axis:)` is the first position of the largest along an axis (the last axis by default), `i64`; a NaN counts as the largest
-(NumPy's). `argmin(x, axis:)` is the first position of the smallest (a NaN first too). `prod(x, axis:)` multiplies. `all(x, axis:)` and
-`any(x, axis:)` of a Bool tensor are standard-library definitions (`all(x) => sum(i64(!x)) == 0`, `any(x) => sum(i64(x)) > 0`, over all
-axes by default: `axis: 0 to x.shape.length - 1`; a reduction's `axis:` takes an array of axes or such an integer range): all of nothing
-is true, any of nothing false (`s48`).
+`argmax(x)` is the first position of the largest of a 1-axis tensor, `i64`; a NaN counts as the largest (NumPy's). `argmin(x)` is the
+first position of the smallest (a NaN first too). They take no `axis:` (round 76): per row is `foreach (m as row) => row.argmax()`.
+`prod(x, axis:)` multiplies. `all(x, axis:)` and `any(x, axis:)` of a Bool tensor are standard-library definitions, over all axes by
+default (`axis: 0 to length(x.shape) - 1`; a reduction's `axis:` takes a list of axes or such an integer range): all of nothing is true,
+any of nothing false (`s48`). Value reductions (`sum`, `max`, `min`, `mean`, `prod`, `all`, `any`) keep `axis:`.
+
+- `equals(a, b)` is one Bool: the same shape and the same values (a NaN is never equal).
+- `assert(cond, msg)`: a build error with `msg` when `cond` is known when building, a run error otherwise; never unused.
+- `topk(x, k, largest: true)` of a 1-axis tensor is `{ values, indices }`, best first; `sort(x)` (ascending, NaN last) is defined over it.
+- `?` is the constant -1, meaningful only as the one free size of `reshape(x, [?, 3])`.
+- **The standard library is written in SkeinLang wherever the language can express it** (Frode, 2026-11-19); C keeps primitives and
+  verified fast paths. `ones`, `full`, `sort`, `linspace`, `all`, `any`, `flatten`, `unflatten` and the rank-generic `reshape` are
+  `std.skein` definitions; lowered, `flatten`, `unflatten` and `reshape` are the C reshape, and the conformance suite runs that fast
+  path against the definition, which is its oracle (`std_flatten_unflatten`).
 
 The core hand-writes only what has nothing simpler underneath: element-wise arithmetic, comparisons and select, bit operations, casts and
 bitcast, `sqrt` and `exp2`/`log2`, gather (computed indexing), scatter with a combine rule, ranges (`a to b`), constants, and sorting (`sort`,
@@ -492,8 +548,10 @@ convolution, pooling, norms, softmax, attention (flash included), rope, losses, 
 
 ## Files, imports and model recipes
 
-- `use "layers.skein";` or `use "layers.skein" swiGlu, myNorm;`, relative to the using file, at any scope level: the names it brings
-  are declarations of that scope (a `use` inside a function is seen only there). A `use` imports the file's named functions (not its
+- `use "layers.skein";` or `use "layers.skein" swiGlu, myNorm;`, relative to the using file, at any scope level (a `use` inside a
+  function is seen only there). An explicitly imported name is a declaration in the scope of the use: declaring it again there is a
+  duplicate (`l65`). Names from a wildcard import sit in a scope just outside: a local declaration shadows them, so a library that
+  grows a new name never breaks a file that already uses that name (`s55`; round 76). A `use` imports the file's named functions (not its
   private ones, not its `let`s, and not what that file uses itself). There is no `use name;`. libskein caches each file's parsed, checked
   form by path and modification time.
 - A model is `model.skein` + `config.json` + weights + `tokenizer.json`. Recipes use canonical (Hugging Face) weight names and config
@@ -512,8 +570,8 @@ Version 1 describes computations and model graphs, nothing else. Skein is a prog
 grafted onto one: nothing enters the syntax because one domain needs it (no `tokenizer`, `chat`, `names` or `config` keywords).
 What a domain needs is a library module built from general features. Ideas kept for later:
 
-- **Maps and JSON literals** (from Markini): records with quoted keys are general, insertion-ordered maps
-  (`{ "blk.0.attn_q": 1, rope_theta: 1e6 }`), and any JSON document is a valid Skein expression. With them come `null`, `??` as an
+- **Map and JSON literals** (from Markini): maps exist (read from files, round 76); a literal for them
+  (`{ "blk.0.attn_q": 1, rope_theta: 1e6 }`), so that any JSON document is a valid Skein expression, does not yet. With them come `null`, `??` as an
   ordinary operator (a missing field read through `??` counts as null; read anywhere else it stays an error) and spread
   (`{ ...base, rope_theta: 1e6 }`, `[...a, ...b]`).
 - **`match` as an expression** (from Charm lang and PHP 8): `match (kind) { "full_attention" => …, _ => error(…) }`. Literal patterns

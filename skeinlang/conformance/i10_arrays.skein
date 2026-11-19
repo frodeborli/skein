@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// arrays: a position in brackets, .length, and an array of records as a foreach source
+// lists: a position in brackets, length(), and an array of records as a foreach source
 //! expect = {"second": np.int64(20), "last": np.int64(30), "scaled": np.array([2.0, 6.0])}
 skein 1;
 f() {

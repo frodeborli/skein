@@ -38,7 +38,7 @@ The interpreter is slow and plain, meant to be obviously correct: it is the orac
   casts and so on.
 - The language itself is interpreted directly: foreach, yields, keyed yields and their `.sum/.max/.min/.put(n)`, reductions, `&`
   write-back through views, `sequential`, `merge`, broadcasting, `zip`, records, function values, and `if` expressions.
-- The checker desugars every `foreach` into its index form (round 75: `let #s = src; foreach (0 to #s.length - 1 as k) { let v = #s[k];
+- The checker desugars every `foreach` into its index form (round 75: `let #s = src; foreach (0 to length(#s) - 1 as k) { let v = #s[k];
   body }`, LANGUAGE.md "foreach"), and the interpreter runs that form: the element is `#s[k]` for the integer `k`.
 - Unused values (round 75): the checker marks lets and expression statements whose value nothing uses; the interpreter computes them
   but drops their run errors (a name an unused value failed to compute is a run error only for other unused values).
@@ -132,7 +132,7 @@ Sharing the walk means the lowering reports the interpreter's load and build err
 
 | Construct | Lowered to |
 |---|---|
-| operators, broadcasting, `@`, `.T`, casts, math functions, `maximum`/`minimum` | primitives (`floor`, `ceil`, `round`, `trunc` from `floor_divide`) |
+| operators, broadcasting, `@`, `transpose()`, casts, math functions, `maximum`/`minimum` | primitives (`floor`, `ceil`, `round`, `trunc` from `floor_divide`) |
 | reductions `sum`/`max`/`min`/`mean` (axis, keepdims) | `sum`, `max` (and negation for `min`) |
 | views: `first`, `last`, `from`, `slice`, `reverse`, `step`, `unsqueeze`, `rows`, `columns`, `tiles`, `firstElement`/`lastElement` | `take`/`reshape`/`permute` at positions known at build time |
 | `x[i]`, `take(x, i, axis:)` (`i` a number or integer tensor, known or from data) | `take` along the axis; run checks |
@@ -150,7 +150,7 @@ Sharing the walk means the lowering reports the interpreter's load and build err
 | `bitcast`, `fma` | not lowered (interpreter only, by decision) |
 | functions, lambdas, records, arrays, loops over arrays | inlined / unrolled at build time |
 | `std.skein`'s `silu`, `softmax`, `rmsNorm`, `rope`, `attention`, `attentionKv` | named operations `silu`, `softmax`, `rms_norm`, `rope`, `attention`, `attention_kv` |
-| `reshape`, `permute`, `concat`, `x.T` | `reshape`, `permute_dims`, `concat` |
+| `reshape` (and `flatten`, `unflatten`), `permute`, `concat`, `transpose(x)` | `reshape`, `permute_dims`, `concat` |
 | `argmax`, `intdiv` | skein-std's argmax pattern (ggml's `argmax`), `floor_divide` of `a - fmod(a, b)` |
 | a statement `foreach`'s yields | stacked and passed to the enclosing loop (keyed: the loop axes merged) |
 | `x[i] = rows` along the first axis | `update_slice` (one position known when building), `set_rows` (positions from the data) |
@@ -198,7 +198,7 @@ How the 163 cases ran differs by target:
 `skeinlang/std.skein` is part of every program, compiled into libskein. Its functions are written in SkeinLang, and that definition is
 what the interpreter runs:
 
-- `silu(x)`, `softmax(x, axis)` (the last axis by default: `axis = x.shape.length - 1`), `rmsNorm(x, weight, eps)`, `linear(x, w)` (`x @ w.T`), `swiGlu(x, wGate, wUp, wDown)`;
+- `silu(x)`, `softmax(x, axis)` (the last axis by default: `axis = length(x.shape) - 1`), `rmsNorm(x, weight, eps)`, `linear(x, w)` (`x @ w.transpose()`), `swiGlu(x, wGate, wUp, wDown)`;
 - `rope(x: [..., t, d], positions: [t], theta)`: rotation by halves, as Llama and Qwen have it;
 - `attention(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], causal)`: grouped heads (`hq` a multiple of `hk`), causal from the end
   (the queries are the last `t` of `s` positions);
@@ -208,12 +208,16 @@ what the interpreter runs:
   the shapes stay static whatever `pos` is. It gives `{ out: [hq, t, dv], k, v }`, the new caches. Lowered: libskein's `attention_kv`
   (the positions layout, `cache_layout` 1);
 - `zerosLike(t)` (round 74): zeros of `t`'s shape and dtype.
-- `range(n) => 0 to n - 1;` (round 75: no longer built in), `linspace(a, b, count)`, `all(x, axis:)` and `any(x, axis:)` of Bool
+- `range(n) => 0 to n - 1;` (round 75: no longer built in), `linspace(a, b, count, dtype)`, `all(x, axis:)` and `any(x, axis:)` of Bool
   tensors (all axes by default; all of nothing is true, any of nothing false).
-- Built in (C++, not definitions): `transpose(x)` (`x.T`), `length(x)` (`x.length`), `take`, `put`, `scatter`, `slice`, `argmax`,
-  `argmin`, `prod` (round 75), `intdiv` (`a \ b`), and the operators' canonical forms (`add`, `subtract`, … : LANGUAGE.md, "Syntax and its canonical forms"). `reshape(x,
-  [sizes])` (one size may be -1), `permute(x, [axes])` and `concat([xs], axis)` (round 73) lower to libskein's reshape, permute_dims and
-  concat.
+- Round 76: `full(shape, value, dtype)`, `ones(shape, dtype)`, `sort(x)` (over the built-in `topk`), and `flatten(x)`,
+  `unflatten(v, shape)` and the rank-generic `reshape(x, shape)` (at most one size `?`) by build-time recursion. Lowered, `flatten`,
+  `unflatten` and `reshape` are libskein's reshape (a fast path the conformance case `std_flatten_unflatten` runs against the
+  definitions).
+- Built in (C++, not definitions): `transpose(x)`, `length(x)`, `take`, `put`, `scatter`, `slice`, `argmax`, `argmin` (1-axis),
+  `prod` (round 75), `intdiv` (`a \ b`), `equals`, `assert`, `topk`, `keys` (round 76), and the operators' canonical forms (`add`,
+  `subtract`, … : LANGUAGE.md, "Syntax and its canonical forms"). `permute(x, [axes])` and `concat([xs], axis)` (round 73) lower to
+  libskein's permute_dims and concat.
 
 A program's own declaration of the same name shadows it (no warning); `std.name` still reaches it. When lowered, the six that are named operations become those
 operations (above), so a backend's kernels apply. The conformance cases `std_*.skein` check both ways against NumPy: interpreted
@@ -310,6 +314,13 @@ Round 75 (Frode, 2026-11-19): `a to b [step c]` as a primitive (an iota, never l
 for `intdiv`, no `for` (reserved) and every `foreach` desugared to iteration over `0 to n - 1` plus indexing, bracket assignment outside
 a parallel loop by its canonical form and inside one as a reduction into the position, `all`, `any`, `prod` and `argmin`, no `any` dtype
 word, the cost guarantee "reading part of a parallel foreach's result computes only that part", and unused values not computed.
+
+Round 76 (Frode, 2026-11-19, `kitchen_sink.skein`: the whole language by example, with status tags; its sections run as the
+conformance cases `ks01` .. `ks16`): explicit imports as declarations and wildcard imports shadowable, `.shape` and `.dtype` the only
+properties, kinds that don't mix and weak numbers that must fit, list literals as tensors, `to` a weak int, one-integer or 1-axis
+brackets with positions known when building checked then, 1-axis `argmax`/`argmin`, `equals`, `assert`, `?`, `linspace` with its
+dtype, maps (configs) read by string keys beside fixed records, `foreach (…) => e`, the yield's shape from building the body, no
+truth value for a tensor, build-time structural recursion, and the standard library in SkeinLang wherever it can be.
 
 Open questions, with the conservative choice made:
 

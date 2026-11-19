@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// there is no .T (round 76): x.transpose() swaps the last two axes; .shape and .dtype are the only properties
+//! error build 5:1 a tensor has no property 'T': write x.transpose() (properties: shape, dtype)
+skein 1;
+zeros([2, 3], f32).T

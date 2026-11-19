@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // brackets, assignments and properties as std. calls: x[i] is std.take(x, i), x[i] = v is x = std.put(x, i, v), x[i] += v is
-// x = std.put(x, i, std.add(x[i], v)) (outside a parallel foreach: i's positions distinct), s += e is s = std.add(s, e), x.f(a) is f(x, a), x.transpose() std.transpose(x), length(x) std.length(x)
+// x = std.put(x, i, std.add(x[i], v)) (outside a parallel foreach: i's positions distinct), s += e is s = std.add(s, e), x.f(a) is f(x, a), transpose(x) is std.transpose(x), length(x) std.length(x) (round 76: no .T, no .length)
 //! input x = rng.standard_normal((4, 3))
 //! input i = np.array([3, 0, 2], dtype=np.int64)
 //! input v = np.array([1.0, 2.0, 3.0])

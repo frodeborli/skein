@@ -1,0 +1,5 @@
+output n i64 1 5 : 0 2 4 6 8
+output q i64 0 : -1
+output e1 bool 0 : 1
+output e2 bool 0 : 0
+output e3 bool 0 : 0

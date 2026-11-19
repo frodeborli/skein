@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach (…) => e is foreach (…) { yield e; } (round 76), also as the source of another foreach; ? is the constant -1; equals is one
+// Bool (false for different shapes)
+//! expect = {"n": np.array([0, 2, 4, 6, 8]), "q": np.int64(-1), "e1": np.bool_(True), "e2": np.bool_(False), "e3": np.bool_(False)}
+skein 1;
+{ n: foreach (foreach (range(5) as n) => n as n) => n * 2, q: ?, e1: equals([1, 2], [1, 2]), e2: equals([1, 2], [1, 2, 3]), e3: [1.0, nan].equals([1.0, nan]) }
