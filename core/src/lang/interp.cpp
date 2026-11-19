@@ -194,6 +194,7 @@ struct Value {
 	std::shared_ptr<const Closure> fn;
 	std::shared_ptr<const std::vector<KeyedItem>> keyed;
 	std::shared_ptr<Lazy> lazy;                                                  /* Later: a value not built yet (Interp::eval_lazy) */
+	std::shared_ptr<const std::string> map;                                      /* Rec: a map read from this file (a config): keys by brackets */
 
 	static Value num_i(int64_t v) { Value x; x.t = Num; x.isint = true; x.i = v; x.d = (double)v; return x; }
 	static Value num_d(double v) { Value x; x.t = Num; x.d = v; return x; }
@@ -1709,6 +1710,12 @@ struct Interp {
 	}
 	Value take(Node *at, const Value &x, const Value &i, Args &a)
 	{
+		if (x.t == Value::Rec && x.map) {   /* m["key"] of a map (a config) */
+			if (i.t != Value::Str) fail("build", at, "a map read from " + *x.map + " is read by a string key, got " + describe(i));
+			for (auto &kv : *x.rec) if (kv.first == i.str) return kv.second;
+			fail("build", at, "the key \"" + i.str + "\" is missing in " + *x.map);
+		}
+		if (i.t == Value::Str) fail("build", at, std::string("a string key reads a map (a config read from a file); this is ") + kind_name(x) + (x.t == Value::Rec ? " (a record's fields are read with .)" : ""));
 		if (x.t == Value::Zip) {   /* (a foreach's element of zip(...): the array of the parts' elements) */
 			std::vector<Value> e;
 			for (const Value &c : *x.arr) e.push_back(take(at, c, i, a));
@@ -1925,6 +1932,7 @@ struct Interp {
 
 	Value get_field(Node *at, const Value &r, const std::string &f)
 	{
+		if (r.t == Value::Rec && r.map) fail("build", at, "a map read from " + *r.map + " has keys, not fields: read it with brackets, [\"" + f + "\"]");
 		if (r.t == Value::Rec) { for (auto &kv : *r.rec) if (kv.first == f) return kv.second; fail("build", at, "the record has no field '" + f + "'"); }
 		fail("build", at, std::string("cannot read the field '") + f + "' of " + kind_name(r));
 	}
@@ -3822,14 +3830,20 @@ struct Interp {
 
 	/* ---- inputs bound to files (RunOptions::binds) ---- */
 
-	Value json_value(const skj *v)
+	Value json_value(const skj *v, const std::shared_ptr<const std::string> &file)
 	{
 		switch (v->kind) {
 		case SKJ_BOOL: return Value::boolean(v->b);
 		case SKJ_NUM: return v->num == std::floor(v->num) && std::fabs(v->num) < 9007199254740992.0 ? Value::num_i((int64_t)v->num) : Value::num_d(v->num);
 		case SKJ_STR: { Value x; x.t = Value::Str; x.str = v->str ? v->str : ""; return x; }
-		case SKJ_ARR: { std::vector<Value> a; for (const skj *c = v->child; c; c = c->next) if (c->kind != SKJ_NULL) a.push_back(json_value(c)); return Value::array(a); }
-		case SKJ_OBJ: { std::vector<std::pair<std::string, Value>> r; for (const skj *c = v->child; c; c = c->next) if (c->kind != SKJ_NULL && c->key) r.push_back({ c->key, json_value(c) }); return Value::record(r); }
+		case SKJ_ARR: { std::vector<Value> a; for (const skj *c = v->child; c; c = c->next) if (c->kind != SKJ_NULL) a.push_back(json_value(c, file)); return Value::array(a); }
+		case SKJ_OBJ: {   /* a map: its keys read by brackets, cfg["num_hidden_layers"] (round 76) */
+			std::vector<std::pair<std::string, Value>> r;
+			for (const skj *c = v->child; c; c = c->next) if (c->kind != SKJ_NULL && c->key) r.push_back({ c->key, json_value(c, file) });
+			Value m = Value::record(r);
+			m.map = file;
+			return m;
+		}
 		default: return Value();
 		}
 	}
@@ -3860,7 +3874,7 @@ struct Interp {
 			if (!tf::read_file(path, text)) bad("cannot read it");
 			tf::Json j;
 			if (!j.parse(text.c_str())) bad("not JSON");
-			return json_value(j.v);
+			return json_value(j.v, std::make_shared<const std::string>(path));
 		}
 		sk_graph *g = nullptr;
 		if (sk_load(ctx, path.c_str(), nullptr, 0, &g) != SK_OK) bad(sk_last_error()->message ? sk_last_error()->message : "cannot load it");

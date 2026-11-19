@@ -15,12 +15,12 @@ merged(a: [h, t, d]) => reshape(permute(a, [1, 0, 2]), [t, h * d]);
 
 // one decoder layer over the tokens x at positions (pos the first): the new x and the layer's caches with the tokens' rows written
 layer(x: [t, n], lw, kc: [cap, hk, d], vc: [cap, hk, d], positions, pos, cfg) {
-    let eps = cfg.rms_norm_eps;
+    let eps = cfg["rms_norm_eps"];
     let h = x.rmsNorm(f32(lw.input_layernorm.weight), eps: eps);
-    let q = heads(h.linear(f32(lw.self_attn.q_proj.weight)), cfg.num_attention_heads, d)
-        .rmsNorm(f32(lw.self_attn.q_norm.weight), eps: eps).rope(positions, theta: cfg.rope_theta);
+    let q = heads(h.linear(f32(lw.self_attn.q_proj.weight)), cfg["num_attention_heads"], d)
+        .rmsNorm(f32(lw.self_attn.q_norm.weight), eps: eps).rope(positions, theta: cfg["rope_theta"]);
     let k = heads(h.linear(f32(lw.self_attn.k_proj.weight)), hk, d)
-        .rmsNorm(f32(lw.self_attn.k_norm.weight), eps: eps).rope(positions, theta: cfg.rope_theta);
+        .rmsNorm(f32(lw.self_attn.k_norm.weight), eps: eps).rope(positions, theta: cfg["rope_theta"]);
     let v = heads(h.linear(f32(lw.self_attn.v_proj.weight)), hk, d);
     let a = attentionKv(q, k, v, kc, vc, pos);
     let r = x + merged(a.out).linear(f32(lw.self_attn.o_proj.weight));
@@ -39,8 +39,8 @@ layer(x: [t, n], lw, kc: [cap, hk, d], vc: [cap, hk, d], positions, pos, cfg) {
         keys[l] = r.k;
         values[l] = r.v;
     }
-    let final = x.lastElement().rmsNorm(f32(w.model.norm.weight), eps: cfg.rms_norm_eps);
-    let head = if (cfg.tie_word_embeddings) { w.model.embed_tokens.weight } else { w.lm_head.weight };
+    let final = x.lastElement().rmsNorm(f32(w.model.norm.weight), eps: cfg["rms_norm_eps"]);
+    let head = if (cfg["tie_word_embeddings"]) { w.model.embed_tokens.weight } else { w.lm_head.weight };
     // next: the first position of the largest logit
     { next: argmax(final.linear(f32(head))), kc: keys, vc: values }
 }
