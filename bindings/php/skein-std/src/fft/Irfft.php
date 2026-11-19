@@ -2,7 +2,7 @@
 namespace Skein\fft;
 
 use Buffers\Tensor;
-use Skein\{Concat, Expression, Flip, Slice};
+use Skein\{BroadcastTo, Concat, Expression, Flip, Slice};
 use function Skein\fft\internal\{dft, from_last, scale, to_last};
 
 /**
@@ -13,6 +13,13 @@ final class Irfft extends Expression
 {
     public function __construct(Tensor|Expression $re, Tensor|Expression|null $im = null, ?int $n = null, int $axis = -1, string $norm = 'backward')
     {
+        if ($im !== null && $im->shape->toArray() !== $re->shape->toArray()) {   /* (one complex operand, as torch.complex(re, im) makes: its shape the
+            * broadcast of both whether or not the frequencies read come from im; round 74: n 1 reads no imaginary part, and an im broadcast to 2^41
+            * elements gave an x-shaped result where torch fails) */
+            $shape = \Skein\linalg\internal\broadcast_shape($re->shape->toArray(), $im->shape->toArray());
+            $re = new BroadcastTo($re, $shape);
+            $im = new BroadcastTo($im, $shape);
+        }
         $nd = $re->ndim;
         $m = $re->shape[$axis < 0 ? $axis + $nd : $axis];
         $n ??= 2 * ($m - 1);

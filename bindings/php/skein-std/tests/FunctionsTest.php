@@ -340,3 +340,15 @@ t('all() and any() of more than 2^24 elements run on ggml alone (round 73: their
     check(flat($r[0]) == [0.0] && flat($r[1]) == [1.0], 'one -inf among them: all false, any true; got ' . json_encode([flat($r[0]), flat($r[1])]));
     check(flat(new Skein\All(F([], [0]))) == [true] && flat(new Skein\Any(F([], [0]))) == [false], 'empty reductions: all true, any false');
 });
+
+t('irfft of re and im of different shapes takes their broadcast shape, whatever frequencies it reads (round 74: n 1 reads no imaginary part, and an im broadcast to 2^41 elements gave an re-shaped result where torch.complex(re, im) fails)', function () {
+    $re = F([1.0, 2.0], [2, 1]);
+    $im = F([5.0, 6.0, 7.0], [3, 1, 1]);
+    $y = new Skein\fft\Irfft($re, $im, 1);
+    check($y->shape->toArray() === [3, 2, 1], 'the shape: ' . json_encode($y->shape->toArray()));
+    close(flat($y), [1, 2, 1, 2, 1, 2]);
+    $huge = new Skein\fft\Irfft($re, new Skein\BroadcastTo($im, [1 << 20, 1 << 21, 3, 1, 1]), 1);
+    $threw = false;
+    try { P()->compute($huge); } catch (Throwable $e) { $threw = true; }
+    check($threw, 'an im broadcast to 2^41 times its size: an error');
+});
