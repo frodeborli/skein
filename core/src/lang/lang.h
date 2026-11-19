@@ -32,7 +32,7 @@ struct File;
  *   bind       s name, y type                                       lambda    v params, x body
  *   param      s name or binds, y type, z default                   type      s dtype ("" none), strs dims, flag: has dims
  *   foreach    flag sequential, s2 key ("" none), ref, s value name or binds, x source, v merge rules, y body
- *   merge_rule s name, x rule                                       yield     y key (null: unkeyed), x value
+ *   merge_rule s name, x rule                                       yield     x value
  *   assign     s op, x target, y value                              expr_stmt x expression
  *   if         x cond, y then, z else                               block     v statements, x value
  *   ternary    x cond, y then, z else                               binary    s op, x left, y right
@@ -65,11 +65,11 @@ struct Node {
 	bool pure = false;              /* foreach: changes nothing outside it (no state, no &, yields its own); block: only lets without effects, its value
 	                                   a foreach whose state is those lets */
 	bool filter = false;            /* foreach: its body only `if (c) { yield v; }` (no else) */
-	bool one_yield = false;         /* foreach: exactly one unkeyed yield per element (a direct statement of its body): result row k is element k's */
+	bool one_yield = false;         /* foreach: exactly one yield per element (a direct statement of its body): result row k is element k's */
 	bool lazy_let = false;          /* let of one name, no type, never assigned: may hold its value unbuilt until read */
 	bool state_dead = false;        /* foreach with state, the value of a let: its state is lets of the same block that nothing reads after it, so
 	                                   reading part of its result may build only its first steps (round 76) */
-	int yields = 0;                 /* foreach: 0 no yield, 1 unkeyed, 2 keyed (its own, or, for a loop that passes them on, those it passes) */
+	int yields = 0;                 /* foreach: 0 no yield, 1 yields (its own, or, for a loop that passes them on, those it passes) */
 	bool passes = false;            /* foreach: a statement whose yields go to the enclosing loop (flattened into its result) */
 	/* foreach: its state (variables declared before it and assigned in it). op: a reduction ("+" "*" "&" "|" "^", "max" "min": s = max(s, e),
 	 * "if>" "if>=" "if<" "if<=": if (e > s) { s = e; }), "merge" (a merge rule), "" (anything else: a sequential loop's) */

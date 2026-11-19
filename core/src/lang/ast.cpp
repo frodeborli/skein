@@ -103,7 +103,7 @@ struct Conv {
 			n->x = ch("source"); n->v = list("merge"); n->y = ch("body");
 			break;
 		case K::MergeRule: n->s = str_of(skl_get(v, "name")); n->x = ch("rule"); break;
-		case K::Yield: n->y = ch("key"); n->x = ch("value"); break;
+		case K::Yield: n->y = ch("key"); n->x = ch("value"); break;   /* (y: a keyed yield, removed in round 77: a parse error, see removed()) */
 		case K::Assign: n->s = str_of(skl_get(v, "op")); n->x = ch("target"); n->y = ch("value"); break;
 		case K::ExprStmt: n->x = ch("expr"); break;
 		case K::If: case K::Ternary: n->x = ch("cond"); n->y = ch("then"); n->z = ch("else"); break;
@@ -185,7 +185,21 @@ struct Loader {
 		f->prog = c.node(skl_result_value(r));
 		skl_result_free(r);
 		if (!f->prog || f->prog->k != K::Program) { m.diags.push_back(diag("parse", f, 1, 1, "the parser returned no program")); return nullptr; }
-		return f;
+		size_t before = m.diags.size();
+		removed(f, f->prog);
+		return m.diags.size() == before ? f : nullptr;
+	}
+	/* syntax that is recognised only to say it is gone: yield k => v (keyed yields, removed in round 77) */
+	void removed(File *f, Node *n)
+	{
+		if (!n) return;
+		if (n->k == K::Yield && n->y) {
+			m.diags.push_back(diag("parse", f, n->line, n->col, "yield k => v: keyed yields were removed (round 77); write positions through brackets: "
+				"x[k] += v (or x[k] = v, x[k] = maximum(x[k], v)) inside a parallel foreach, x declared before the loop with its size and starting values"));
+			return;
+		}
+		removed(f, n->x); removed(f, n->y); removed(f, n->z);
+		for (Node *c : n->v) removed(f, c);
 	}
 
 	/* the use statements of a tree, at any scope level, in source order */

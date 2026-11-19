@@ -12,8 +12,7 @@
  *     of a `&` loop inside it; to an outer variable from a function or lambda;
  *   - foreach: state in a parallel loop that is neither a reduction (recognised from its shape: s op= e, s = s op e, s = maximum(s, e),
  *     s = maximum(s, e), if (e > s) { s = e; } ..., e not reading s and s read nowhere else in the loop) nor named in a merge rule; `sequential` that
- *     certainly has no effect; unkeyed and keyed yields mixed in one nest; keyed yields not consumed by
- *     .sum/.max/.min/.put(n); a loop without yield used as a value; yields that go nowhere; `yield` outside a foreach body; `&` on
+ *     certainly has no effect; a loop without yield used as a value; yields that go nowhere; `yield` outside a foreach body; `&` on
  *     something that is not a variable or a view of one;
  *   - expressions: comparison chains; a predicate in brackets; an `if` without `else` used as a value; unknown dtypes in annotations;
  *     a named function's block body after `=>`.
@@ -35,7 +34,7 @@ static const std::set<std::string> &builtins()
 		/* the operators' canonical forms (LANGUAGE.md, "Syntax and its canonical forms") */
 		"add", "subtract", "multiply", "divide", "fmod", "pow", "matmul", "equal", "notEqual", "less", "lessEqual", "greater", "greaterEqual",
 		"bitwiseAnd", "bitwiseOr", "bitwiseXor", "leftShift", "rightShift", "logicalAnd", "logicalOr", "negative", "logicalNot", "bitwiseNot",
-		/* reductions (and, with a keyed foreach, its reduction by key) */
+		/* reductions */
 		"sum", "max", "min", "mean", "prod", "put", "argmax", "argmin",
 		/* construction */
 		"zeros", "zip", "bitcast", "#count", "equals", "assert", "topk", "has",
@@ -66,7 +65,6 @@ bool is_reserved(const std::string &n)
 namespace {
 
 const std::set<std::string> view_fns = { "rows", "columns", "tiles", "first", "last", "from", "reverse", "step", "slice", "take", "compress" };
-const std::set<std::string> keyed_consumers = { "sum", "max", "min", "put" };
 /* the canonical forms of the operators */
 const std::map<std::string, std::string> binary_fns = {
 	{ "+", "add" }, { "-", "subtract" }, { "*", "multiply" }, { "/", "divide" }, { "%", "fmod" }, { "**", "pow" }, { "@", "matmul" },
@@ -302,16 +300,19 @@ struct Checker {
 		if (y->k == K::Binary && !y->paren && comm.count(y->s)) { a = y->x; b = y->y; o = y->s; }
 		else if (y->k == K::Call && y->v.size() == 2 && ((y->x->k == K::Std) || (y->x->k == K::Name && !lookup(y->x->s, nullptr)))
 		         && (y->x->s == "maximum" || y->x->s == "minimum")) { a = y->v[0]; b = y->v[1]; o = y->x->s == "maximum" ? "max" : "min"; }
-		if (!a || !b || a->k == K::NamedArg || b->k == K::NamedArg) return nullptr;
-		if (same_expr(a, t) && !same_expr(b, t)) { op = o; return b; }
-		if (same_expr(b, t) && !same_expr(a, t)) { op = o; return a; }
-		return nullptr;
+		if (a && b && a->k != K::NamedArg && b->k != K::NamedArg) {
+			if (same_expr(a, t) && !same_expr(b, t)) { op = o; return b; }
+			if (same_expr(b, t) && !same_expr(a, t)) { op = o; return a; }
+		}
+		op = "=";   /* x[k] = v: a write into position k; a position written twice is a run error (round 77) */
+		return n->y;
 	}
 
 	/* inside a parallel foreach, x[k] op= v (and the shapes index_reduction knows) of a variable declared outside the loop is a reduction
-	 * into position k: duplicates combine, as keyed yields do. It becomes the hidden call std.#scatter("x", k, v, "op"), whose callee's decl is
+	 * into position k: duplicates combine (x[k] = v: a position written twice is a run error). Its canonical form is x = std.scatter(x, k, v, "op") over every
+	 * iteration's k and v, once after the loop; here it becomes the call std.scatter("x", k, v, "op") whose callee's decl is
 	 * the loop after which the contributions are combined into x (the outermost of the parallel loops around it inside x's scope) */
-	bool keyed_reduction(Node *n)
+	bool bracket_reduction(Node *n)
 	{
 		Node *t = n->x;
 		if (t->k != K::Index || t->x->k != K::Name || t->x->paren || loops.empty()) return false;
@@ -326,7 +327,7 @@ struct Checker {
 		ex(key, true); ex(v, true);
 		t->x->decl = d->node;
 		assigned_decls.insert(d->node);
-		Node *callee = mk(K::Std, n); callee->s = "#scatter"; callee->decl = loops[target].n;
+		Node *callee = mk(K::Std, n); callee->s = "scatter"; callee->decl = loops[target].n;
 		Node *nm = mk(K::String, t->x); nm->s = t->x->s;
 		Node *o = mk(K::String, n); o->s = op;
 		n->k = K::Call; n->x = callee; n->y = nullptr; n->z = nullptr; n->v = { nm, key, v, o }; n->s.clear();
@@ -429,7 +430,7 @@ struct Checker {
 
 	void assign(Node *n)
 	{
-		if (keyed_reduction(n)) return;
+		if (bracket_reduction(n)) return;
 		desugar_assign(n);
 		ex(n->y, true);
 		for (Node *t = n->x; t && (t->k == K::Field || t->k == K::Index); t = t->x) if (t->k == K::Field) { field_known(t, true); break; }
@@ -549,7 +550,7 @@ struct Checker {
 		n->w = let; n->x = to; n->z = el; n->s2 = kn;
 	}
 
-	void foreach(Node *n, bool used, bool keyed_ok)
+	void foreach(Node *n, bool used)
 	{
 		ex(n->x, true);
 		for (Node *r : n->v) {
@@ -593,8 +594,6 @@ struct Checker {
 				err(n, "this foreach is used as a value but yields nothing: it is a statement" + (names.empty() ? std::string() : " that changes " + names) + "; use it as one, or yield values");
 			if (ns->orphan && ns->kind)
 				err(ns->first_yield, "these yields go nowhere: the value of the foreach at " + at(n) + " is not used, and no foreach whose value is used encloses it (a statement foreach passes its yields to the enclosing one); use it as a value (let s = foreach ...) or remove the yields");
-			if (ns->kind == 2 && !keyed_ok && used)
-				err(n, "keyed yields (yield k => v) must be combined by .sum(n), .max(n), .min(n) or .put(n) applied to the loop");
 		}
 
 		/* its state */
@@ -704,15 +703,12 @@ struct Checker {
 		case K::Func: err(s, "named functions are declared at the top level; inside a block, let " + s->s + " = (...) => ... (a lambda)"); break;
 		case K::Yield: {
 			Nest *t = nests.empty() ? nullptr : nests.back();
-			if (s->y) ex(s->y, true);
 			ex(s->x, true);
 			if (!t) { err(s, "yield outside a foreach body"); break; }
-			int kind = s->y ? 2 : 1;
 			Node *here = t->chain.back();
 			/* (yields at several levels of a nest interleave in program order; their one shape is checked when building) */
-			if (!t->level) { t->level = here; t->kind = kind; t->first_yield = s; }
-			else if (t->kind != kind) err(s, "unkeyed and keyed yields are mixed in one loop nest (the loop at " + at(t->root) + ")");
-			for (Node *l : t->chain) l->yields = kind;
+			if (!t->level) { t->level = here; t->kind = 1; t->first_yield = s; }
+			for (Node *l : t->chain) l->yields = 1;
 			break;
 		}
 		case K::ExprStmt: ex(s->x, false); break;
@@ -735,7 +731,7 @@ struct Checker {
 
 	static bool is_cmp(Node *n) { return n && n->k == K::Binary && (n->s == "<" || n->s == "<=" || n->s == ">" || n->s == ">=" || n->s == "==" || n->s == "!="); }
 
-	void call(Node *n, bool keyed_arg0)
+	void call(Node *n)
 	{
 		Node *c = n->x;
 		if (c->k == K::Name) {
@@ -754,12 +750,7 @@ struct Checker {
 			ex(c, true);
 		} else ex(c, true);
 		std::string sf = std_callee(c);
-		bool kc = keyed_arg0 || (keyed_consumers.count(sf) && n->v.size() == 2);
-		for (size_t i = 0; i < n->v.size(); i++) {
-			Node *a = n->v[i];
-			if (a->k == K::NamedArg) ex(a->x, true);
-			else ex(a, true, kc && i == 0);
-		}
+		for (Node *a : n->v) ex(a->k == K::NamedArg ? a->x : a, true);
 		if (sf == "has" && n->v.size() == 2 && n->v[1]->k == K::String) {   /* has(r, "k") of a record the checker sees: a Bool when loading (true for a null key) */
 			if (Node *r = record_of(n->v[0])) {
 				bool found = false;
@@ -774,11 +765,11 @@ struct Checker {
 			if (n->v.size() >= 2 && n->v[1]->k != K::NamedArg) dt = true;   /* (by position: zeros([3], f32)) */
 			if (!dt) err(n, "zeros() needs its dtype: zeros(shape, f32) (there is no default; zerosLike(t) takes t's)");
 		}
-		if (sf == "put" && n->v.size() == 2 && (n->v[0]->k != K::Foreach || n->v[0]->yields != 2))
-			err(n, "put(n) combines the keyed yields of a foreach (foreach (...) { yield k => v; }.put(n)); put(x, i, v) writes v at i");
+		if (sf == "put" && n->v.size() == 2)
+			err(n, "put(x, i, v) writes v at i (x[i] = v); a reduction into positions is x[k] += v in a parallel foreach");
 	}
 
-	void ex(Node *n, bool used, bool keyed_ok = false)
+	void ex(Node *n, bool used)
 	{
 		if (!n) return;
 		switch (n->k) {
@@ -822,7 +813,7 @@ struct Checker {
 		case K::Unary: ex(n->x, true); to_std_call(n, unary_fns.at(n->s), { n->x }); break;
 		case K::Assign: assign(n); break;
 		case K::Lambda: function_body(n); break;
-		case K::Foreach: foreach(n, used, keyed_ok); break;
+		case K::Foreach: foreach(n, used); break;
 		case K::Field: ex(n->x, true); field_known(n, false); break;
 		case K::Index:
 			if (n->y && n->y->k == K::Lambda) {
@@ -838,14 +829,14 @@ struct Checker {
 			n->line = n->y->line; n->col = n->y->col;   /* (its errors at the index, in the brackets) */
 			to_std_call(n, "take", { n->x, n->y });
 			break;
-		case K::Call: call(n, false); break;
+		case K::Call: call(n); break;
 		case K::Method: {   /* x.f(a) is f(x, a) */
 			Node *callee = mk(K::Name, n);
 			callee->s = n->s;
 			std::vector<Node *> args{ n->x };
 			args.insert(args.end(), n->v.begin(), n->v.end());
 			n->k = K::Call; n->x = callee; n->v = args; n->s.clear();
-			call(n, false);
+			call(n);
 			break;
 		}
 		case K::NamedArg: ex(n->x, true); break;
@@ -902,7 +893,7 @@ struct Checker {
 		if (!x) return;
 		if (x->k == K::Name && x->decl) out.insert(x->decl);
 		if (x->k == K::Call && x->x && x->x->decl && x->x->k == K::Name) out.insert(x->x->decl);
-		if (x->k == K::Assign || x->k == K::Yield || (x->k == K::Foreach && x->ref) || (x->k == K::Call && x->x && x->x->k == K::Std && x->x->s == "#scatter")) effect = true;
+		if (x->k == K::Assign || x->k == K::Yield || (x->k == K::Foreach && x->ref) || (x->k == K::Call && x->x && x->x->k == K::Std && x->x->s == "scatter" && x->x->decl)) effect = true;
 		if (x->k == K::Call && x->x && (x->x->k == K::Std || (x->x->k == K::Name && !x->x->decl)) && x->x->s == "assert") effect = true;   /* (an assertion is never unused) */
 		for (const Node *c : { x->x, x->y, x->z, x->w }) reads_of(c, out, effect);
 		for (const Node *c : x->v) reads_of(c, out, effect);
@@ -911,7 +902,7 @@ struct Checker {
 	static void has_scatter(const Node *x, bool &out)
 	{
 		if (!x) return;
-		if (x->k == K::Call && x->x && x->x->k == K::Std && x->x->s == "#scatter") out = true;
+		if (x->k == K::Call && x->x && x->x->k == K::Std && x->x->s == "scatter" && x->x->decl) out = true;
 		for (const Node *c : { x->x, x->y, x->z, x->w }) has_scatter(c, out);
 		for (const Node *c : x->v) has_scatter(c, out);
 	}

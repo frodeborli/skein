@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 13: computed positions: interleave two vectors (two writes per element, distinct positions)
+//! input a = np.arange(5, dtype=np.int32)
+//! input b = np.arange(10, 15, dtype=np.int32)
+//! expect = np.stack([a, b], axis=1).reshape(-1)
+skein 1;
+interleave(a: i32[n], b: i32[n]) {
+    let out = zeros([2 * n], i32);
+    foreach (zip(a, b) as i => [x, y]) {
+        out[2 * i] = x;
+        out[2 * i + 1] = y;
+    }
+    out
+}
+(a, b) => interleave(a, b)

@@ -1,7 +1,0 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// foreach_all 12: .put(n): the inverse of a permutation
-//! input perm = rng.permutation(9)
-//! expect = np.argsort(perm).astype(np.int64)
-skein 1;
-invert(perm: int[n]) => foreach (perm as i => p) { yield p => i; }.put(n);
-perm => invert(perm)

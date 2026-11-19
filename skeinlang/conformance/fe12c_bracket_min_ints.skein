@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// minimum and maximum into positions, of integers, of rows and of Bools (| and & as reductions): a position no element reaches keeps its
+// starting value; a condition around the write (round 72: lowered as scatter_min and scatter_max)
+//! input keys = np.array([3, 0, 3, 1, 0, 3], dtype=np.int64)
+//! input vals = np.array([5, -2, 9, 4, 7, -6], dtype=np.int32)
+//! input rows = np.arange(12, dtype=np.float32).reshape(6, 2) * np.array([1, -1], dtype=np.float32)
+//! expect lo = np.array([-2, 4, np.iinfo(np.int32).max, -6, np.iinfo(np.int32).max], dtype=np.int32)
+//! expect hi = np.array([7, 4, np.iinfo(np.int32).min, 9, np.iinfo(np.int32).min], dtype=np.int32)
+//! expect best = np.array([[8, -9], [6, -7], [-np.inf, -np.inf], [10, -5]], dtype=np.float32)
+//! expect anyIn = np.array([True, True, False, True])
+//! expect allIn = np.array([False, True, True, False])
+skein 1;
+(keys, vals, rows) => {
+    let lo = full([5], 2147483647, i32);
+    let hi = full([5], -2147483648, i32);
+    let best = full([4, 2], -inf, f32);
+    let anyIn = zeros([4], bool);
+    let allIn = full([4], true, bool);
+    foreach (zip(keys, vals) as [k, v]) {
+        lo[k] = minimum(lo[k], v);
+        hi[k] = maximum(v, hi[k]);
+    }
+    foreach (zip(keys, rows) as [k, r]) { if (r[0] > 2) { best[k] = maximum(best[k], r); } }
+    foreach (zip(keys, vals) as [k, v]) {
+        anyIn[k] |= v > 3 && v < 8;
+        allIn[k] &= v > 3 && v < 8;
+    }
+    { lo: lo, hi: hi, best: best, anyIn: anyIn, allIn: allIn }
+}

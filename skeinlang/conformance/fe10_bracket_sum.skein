@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// foreach_all 10: keyed yields and .sum(n): a scatter-add (expert-major MoE combine), duplicate keys combine
+// foreach_all 10: x[k] += v in a parallel foreach: a scatter-add (expert-major MoE combine), repeated positions combine
 //! input tokens = np.array([0, 2, 2, 1, 0, 3], dtype=np.int64)
 //! input experts = np.array([1, 0, 2, 1, 3, 0], dtype=np.int64)
 //! input weights = rng.random(6)
@@ -7,7 +7,9 @@
 //! expect = moe_expert_major(tokens, experts, weights, x, 4)
 skein 1;
 expertOutput(e, xt) => xt * f64(e + 1);   // (e is i64: kinds and dtypes are converted explicitly)
-combine(tokens, experts, weights, x, n) => foreach (zip(tokens, experts, weights) as [tok, e, w]) {
-    yield tok => w * expertOutput(e, x[tok]);
-}.sum(n);
-(tokens, experts, weights, x) => combine(tokens, experts, weights, x, 4)
+combine(tokens, experts, weights, x: [n, d]) {
+    let out = zeros([n, d], f64);
+    foreach (zip(tokens, experts, weights) as [tok, e, w]) { out[tok] += w * expertOutput(e, x[tok]); }
+    out
+}
+(tokens, experts, weights, x) => combine(tokens, experts, weights, x)

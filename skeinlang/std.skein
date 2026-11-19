@@ -32,7 +32,7 @@ any(x, axis = 0 to length(x.shape) - 1) => sum(i64(x), axis: axis) > 0;
 // zeros of t's shape and dtype (the condition holds everywhere, NaN included: 0 takes t's dtype)
 zerosLike(t) => where((t == t) | (t != t), 0, t);
 // creation: the dtype is always said (by position or by name); written in SkeinLang over zeros, the primitive
-full(shape, value, dtype) => zeros(shape, dtype) + value;
+full(shape, value, dtype) => where(zeros(shape, bool), zeros(shape, dtype), value);   // (where, not +: a Bool full too)
 ones(shape, dtype) => full(shape, 1, dtype);
 
 // x (1-axis) in ascending order (NaN last), over the primitive topk

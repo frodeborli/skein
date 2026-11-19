@@ -1,6 +1,0 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// put(n) combines keyed yields only
-//! error load 5:10 put(n) combines the keyed yields of a foreach
-skein 1;
-f(xs) => foreach (xs as x) { yield x; }.put(3);
-1

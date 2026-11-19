@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// x[k] = v in a parallel foreach writing one position twice (from two iterations): a run error, interpreted and lowered
+//! error run 7:30 inv[k] = v in a parallel foreach writes one position twice: positions written in a parallel loop must be distinct (to combine them: inv[k] += v, or inv[k] = maximum(inv[k], v))
+skein 1;
+f(ps) {
+    let inv = zeros([3], i64);
+    foreach (ps as i => p) { inv[p] = i; }
+    inv
+}
+f(i64([1, 2, 1]))

@@ -1,6 +1,0 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// unkeyed and keyed yields do not mix in one body
-//! error load 5:50 unkeyed and keyed yields are mixed
-skein 1;
-f(xs) => foreach (xs as i => x) { yield x; yield i => x; }.sum(3);
-1

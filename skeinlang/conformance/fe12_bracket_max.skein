@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 12: x[k] = maximum(x[k], v): the best score per class (a class without a score keeps its starting -inf)
+//! input classes = np.array([2, 0, 2, 1, 0], dtype=np.int64)
+//! input scores = np.array([0.5, -1.0, 3.0, 2.0, 7.0])
+//! expect = np.array([7.0, 2.0, 3.0, -np.inf])
+skein 1;
+bestScore(classes, scores, n) {
+    let best = full([n], -inf, f64);
+    foreach (zip(classes, scores) as [cls, score]) { best[cls] = maximum(best[cls], score); }
+    best
+}
+(classes, scores) => bestScore(classes, scores, 4)

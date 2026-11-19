@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// foreach_all 11: a histogram: a token seen twice counts twice
+// foreach_all 11: a histogram: a token seen twice counts twice (x[k] += 1 in a parallel foreach)
 //! input tokens = rng.integers(0, 6, 40)
 //! expect = np.bincount(tokens, minlength=8).astype(np.int64)
 skein 1;
-histogram(tokens, vocab) => foreach (tokens as t) { yield t => 1; }.sum(vocab);
+histogram(tokens, vocab) {
+    let h = zeros([vocab], i64);
+    foreach (tokens as t) { h[t] += 1; }
+    h
+}
 tokens => histogram(tokens, 8)

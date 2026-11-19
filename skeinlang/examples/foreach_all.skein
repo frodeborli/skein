@@ -9,15 +9,22 @@
 //   foreach sequential (xs as x)      the exact in-order result, any state allowed
 //   foreach (…) merge (s: (a, b) => …)  how two partial states of s combine: parallel with state
 //
-// The body is always a block and the loop produces only what it yields:
+// The body is a block (or => e, one yield) and the loop produces only what it yields:
 //   yield v;                          an ordered sequence (map, filter, expand)
-//   yield k => v;  then .sum(n) etc.  values at positions; the reduction combines equal keys (scatter)
 //   no yield                          a statement: it changes & variables and outer variables
+// Positions are written through brackets (keyed yields were removed in round 77): x[k] += v in a parallel loop is a reduction into
+// position k (repeated positions combine: a scatter); x[k] = v writes distinct positions (one written twice is a run error).
 //
 // State (a variable declared before the loop and assigned in it): a reduction (v op= e) runs in parallel; state with a merge rule
-// runs in parallel; anything else needs `foreach sequential`.
+// runs in parallel; anything else needs `foreach sequential`. Every name is declared before it is used: the stand-ins for a model's
+// parts (expertOutput, fullAttention, slidingAttention) are declared first.
 
 skein 1;
+
+// stand-ins for a model's parts
+expertOutput(e, xt) => xt * f32(e + 1);
+fullAttention(i) => i;
+slidingAttention(i, window) => i + window;
 
 // ---- 1. map ----
 double(xs) => foreach (xs as x) { yield x * 2; };
@@ -56,23 +63,41 @@ unpack4(packed: u8[n], scale: f32) => foreach (packed as b) {
 // ---- 9. yield consumed by a reduction: nothing is compacted ----
 sumOfPositives(xs) => sum(foreach (xs as x) { if (x > 0) { yield x; } });
 
-// ---- 10. keyed yield + .sum(n): scatter-add (expert-major MoE combine) ----
-combine(tokens, experts, weights, x, n) => foreach (zip(tokens, experts, weights) as [tok, e, w]) {
-    yield tok => w * expertOutput(e, x[tok]);
-}.sum(n);
+// ---- 10. x[k] += v: scatter-add (expert-major MoE combine) ----
+combine(tokens, experts, weights, x: f32[n, d]) {
+    let out = zeros([n, d], f32);
+    foreach (zip(tokens, experts, weights) as [tok, e, w]) { out[tok] += w * expertOutput(e, x[tok]); }
+    out
+}
 
 // ---- 11. a histogram ----
-histogram(tokens, vocab) => foreach (tokens as t) { yield t => 1; }.sum(vocab);
+histogram(tokens, vocab) {
+    let h = zeros([vocab], i64);
+    foreach (tokens as t) { h[t] += 1; }
+    h
+}
 
-// ---- 12. keyed yield + .max(n) and .put(n) ----
-bestScore(classes, scores, n) => foreach (zip(classes, scores) as [cls, score]) { yield cls => score; }.max(n);
-invert(perm: int[n]) => foreach (perm as i => p) { yield p => i; }.put(n);     // two values for one key: an error
+// ---- 12. x[k] = maximum(x[k], v), and x[k] = v ----
+bestScore(classes, scores: f32[m], n) {
+    let best = full([n], -inf, f32);
+    foreach (zip(classes, scores) as [cls, score]) { best[cls] = maximum(best[cls], score); }
+    best
+}
+invert(perm: i64[n]) {
+    let inv = zeros([n], i64);
+    foreach (perm as i => p) { inv[p] = i; }    // one position written twice: a run error
+    inv
+}
 
-// ---- 13. a computed key (parenthesised) ----
-interleave(a: [n], b: [n]) => foreach (zip(a, b) as i => [x, y]) {
-    yield (2 * i) => x;
-    yield (2 * i + 1) => y;
-}.put(2 * n);
+// ---- 13. computed positions ----
+interleave(a: f32[n], b: f32[n]) {
+    let out = zeros([2 * n], f32);
+    foreach (zip(a, b) as i => [x, y]) {
+        out[2 * i] = x;
+        out[2 * i + 1] = y;
+    }
+    out
+}
 
 // ---- 14. token-major MoE: the position is the token, no scatter ----
 route(choice, x) => foreach (zip(choice.indices, choice.values) as tok => [es, ws]) {
@@ -172,27 +197,41 @@ pattern(cfg) => foreach (cfg.layer_types as i => kind) {
 };
 
 // exp(old - cur), but 0 when both are -inf (declared before the functions that use it)
-rescale(old, cur) => cur == -inf ? 0 : exp(old - cur);
+rescale(old, cur) => cur == -inf ? 0.0 : exp(old - cur);
 
-// ---- 27. FlashAttention: query tiles in parallel, key tiles with a running state and a merge rule ----
-flash(q: [n, d], k: [m, d], v: [m, d]) => foreach (q.tiles(64) as i => qt) {
-    let s = { m: -inf, l: 0, acc: zeros([64, d], dtype: f32) };
-    foreach (zip(k.tiles(64), v.tiles(64)) as j => [kt, vt]) merge (s: (a, b) => {
-        let m = maximum(a.m, b.m);
-        let ca = rescale(a.m, m);
-        let cb = rescale(b.m, m);
-        { m: m, l: a.l * ca + b.l * cb, acc: a.acc * ca + b.acc * cb }
-    }) {
-        if (j <= i) {
-            let scores = causal(qt @ kt.transpose() / sqrt(d), i, j);
-            let m = maximum(s.m, max(scores, axis: length(scores.shape) - 1, keepdims: true));
-            let p = exp(scores - m);
-            let c = rescale(s.m, m);
-            s = { m: m, l: s.l * c + sum(p, axis: length(p.shape) - 1, keepdims: true), acc: s.acc * c + p @ vt };
+// two partial FlashAttention states combined (the merge rule: associative, the starting state its identity)
+mergeState(x, y) {
+    let mx = maximum(x.m, y.m);
+    let cx = rescale(x.m, mx);
+    let cy = rescale(y.m, mx);
+    { m: mx, l: x.l * cx + y.l * cy, acc: x.acc * cx + y.acc * cy }
+}
+
+// the causal mask of tile (i, j): keys after the query are -inf
+causalTile(scores, i, j, tile) {
+    let qpos = i * tile + (0 to tile - 1);
+    let kpos = j * tile + (0 to tile - 1);
+    kpos > qpos.unsqueeze(1) ? -inf : scores
+}
+
+// ---- 27. FlashAttention: query tiles in parallel, key tiles with a running state and a merge rule; tiles past the query skipped ----
+flash(q: f32[n, d], k: f32[m, d], v: f32[m, d], tile = 64) {
+    let scale = 1.0 / sqrt(f32(d));
+    let out = foreach (q.tiles(tile) as i => qt) {
+        let s = { m: full([tile, 1], -inf, f32), l: zeros([tile, 1], f32), acc: zeros([tile, d], f32) };
+        foreach (zip(k.tiles(tile), v.tiles(tile)) as j => [kt, vt]) merge (s: mergeState) {
+            if (j <= i) {
+                let scores = causalTile((qt @ kt.transpose()) * scale, i, j, tile);
+                let mx = maximum(s.m, max(scores, axis: 1, keepdims: true));
+                let p = exp(scores - mx);
+                let c = rescale(s.m, mx);
+                s = { m: mx, l: s.l * c + sum(p, axis: 1, keepdims: true), acc: s.acc * c + p @ vt };
+            }
         }
-    }
-    yield s.acc / s.l;
-};
+        yield s.acc / s.l;
+    };
+    reshape(out, [n, d])
+}
 
 // ---- 28. 2-D tiles, scaled in place ----
 tiledScale(x, s) {

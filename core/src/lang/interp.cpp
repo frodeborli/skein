@@ -3,7 +3,7 @@
  *
  * It walks the checked tree over host tensors. The primitive computations (arithmetic, comparisons, exp, matmul, reductions, casts ...) are
  * libskein's reference backend, one operation at a time (an expression of constants evaluated eagerly). What is new is the language: foreach
- * (yield, keyed yields and their reductions, state, `&` write-back, sequential, merge), broadcasting, zip, records, function values and
+ * (yield, state, `&` write-back, sequential, merge), broadcasting, zip, records, function values and
  * `if` expressions. Data movement (elements, views, brackets, stacking yields, scatters) is plain C++ over bytes. Combining values by key
  * and through brackets (`x[i] += v`) is element by element in order, each operation computed in double (or 64-bit integers) and rounded
  * once to the dtype: the in-order result.
@@ -182,11 +182,10 @@ int dt_of_name(const std::string &n)
 
 struct Value;
 struct Closure;
-struct KeyedItem;
 struct Lazy;
 
 struct Value {
-	enum T { Void, Num, Boolw, Tensor, Str, Arr, Rec, Fn, Keyed, Zip, DType, Later } t = Void;
+	enum T { Void, Num, Boolw, Tensor, Str, Arr, Rec, Fn, Zip, DType, Later } t = Void;
 	bool isint = false;
 	bool big = false;           /* an integer literal above i64 (i holds its 64 bits): it meets only u64 */
 	int64_t i = 0;
@@ -198,7 +197,6 @@ struct Value {
 	std::shared_ptr<const std::vector<Value>> arr;                               /* Arr, Zip */
 	std::shared_ptr<const std::vector<std::pair<std::string, Value>>> rec;       /* Rec */
 	std::shared_ptr<const Closure> fn;
-	std::shared_ptr<const std::vector<KeyedItem>> keyed;
 	std::shared_ptr<Lazy> lazy;                                                  /* Later: a value not built yet (Interp::eval_lazy) */
 
 	static Value num_i(int64_t v) { Value x; x.t = Num; x.isint = true; x.i = v; x.d = (double)v; return x; }
@@ -210,7 +208,6 @@ struct Value {
 	bool weak() const { return t == Num || t == Boolw; }
 };
 
-struct KeyedItem { int64_t key; Value v; Node *at; Value kv; Ten mask; };   /* lowering: kv the key as a value, mask (sym or none) */
 
 struct Closure {
 	Node *def = nullptr;          /* a func or lambda node */
@@ -223,7 +220,7 @@ const char *kind_name(const Value &v)
 	switch (v.t) {
 	case Value::Void: return "no value"; case Value::Num: return "a number"; case Value::Boolw: return "a bool"; case Value::Tensor: return "a tensor";
 	case Value::Str: return "a string"; case Value::Arr: return "an array"; case Value::Rec: return "a record"; case Value::Fn: return "a function";
-	case Value::Keyed: return "keyed yields"; case Value::Zip: return "a zip"; case Value::DType: return "a dtype"; case Value::Later: return "a value";
+	case Value::Zip: return "a zip"; case Value::DType: return "a dtype"; case Value::Later: return "a value";
 	}
 	return "?";
 }
@@ -294,8 +291,8 @@ struct Interp {
 	struct Measured { Node *def; std::vector<int64_t> m; std::vector<bool> cand; };
 	std::vector<Measured> measured;
 	/* a nest's yields: plain (each one value, or, spread[k] > 0, a statement loop's yields passed on: spread[k] values stacked on its first
-	 * axis), their masks, keyed yields */
-	struct Collector { std::vector<Value> plain; std::vector<Ten> masks; std::vector<int64_t> spread; std::vector<Node *> ats; std::vector<KeyedItem> keyed; };
+	 * axis), their masks */
+	struct Collector { std::vector<Value> plain; std::vector<Ten> masks; std::vector<int64_t> spread; std::vector<Node *> ats; };
 	std::vector<Collector *> collectors;
 
 	/* lowering (RunOptions::lower): the program built as one graph of libskein expressions, then run on a backend */
@@ -649,7 +646,7 @@ struct Interp {
 		fail("build", at, "unknown operator " + op);
 	}
 
-	/* ---- scalar combining (keyed reductions, x[i] op= v): in double or 64-bit integers, rounded once ---- */
+	/* ---- scalar combining (x[i] op= v): in double or 64-bit integers, rounded once ---- */
 
 	void combine(const Node *at, Ten &t, int64_t k, const std::string &op, const Ten &v, int64_t vk)
 	{
@@ -1048,8 +1045,6 @@ struct Interp {
 	Value reduce(Node *at, const std::string &f, Args &a)
 	{
 		Value x = a.pos[0];
-		if (x.t == Value::Keyed) return keyed_reduce(at, f, x, a);
-		if (f == "put") fail("build", at, "put(n) combines keyed yields (foreach (...) { yield k => v; }.put(n))");
 		only(at, f, a, 1, 2, { "axis", "keepdims" });
 		if (a.pos.size() == 2) {
 			if (f == "max" || f == "min") fail("build", at, f + "() is a reduction of one tensor (and axis:, keepdims:); the element-wise " + f + " of two values is " + (f == "max" ? "maximum" : "minimum") + "(a, b)");
@@ -1091,53 +1086,6 @@ struct Interp {
 		}
 		if (weak && r.t == Value::Tensor && r.ten.shape.empty()) return weaken(r.ten);
 		return r;
-	}
-
-	Value keyed_reduce(Node *at, const std::string &f, const Value &x, Args &a)
-	{
-		only(at, f, a, 2, 2, {});
-		int64_t n = int_arg(at, a.pos[1], f + "(n)");
-		if (n < 0) fail("run", at, f + "(n) with a negative n " + std::to_string(n));
-		if (lowering) return keyed_reduce_sym(at, f, x, n);
-		const std::vector<KeyedItem> &items = *x.keyed;
-		/* the values' dtype and shape */
-		int dt = -1;
-		std::vector<int64_t> eshape;
-		bool have_shape = false;
-		int weakk = 0;
-		for (const KeyedItem &it : items) {
-			if (it.v.t == Value::Tensor) {
-				if (dt >= 0 && dt != it.v.ten.dt) fail("build", it.at, std::string("keyed yields of different dtypes: ") + dt_short(dt) + " and " + dt_short(it.v.ten.dt));
-				dt = it.v.ten.dt;
-				if (have_shape && eshape != it.v.ten.shape) fail("build", it.at, "keyed yields of different shapes: " + shape_str(eshape) + " and " + shape_str(it.v.ten.shape));
-				eshape = it.v.ten.shape; have_shape = true;
-			} else if (it.v.weak()) weakk = std::max(weakk, it.v.t == Value::Boolw ? 1 : it.v.isint ? 2 : 3);
-			else fail("build", it.at, std::string("a keyed yield of ") + kind_name(it.v) + ": only numbers and tensors are combined");
-		}
-		if (dt < 0) dt = weakk == 1 ? SK_BOOL : weakk == 3 ? SK_FLOAT64 : weakk == 2 ? SK_INT64 : SK_FLOAT64;
-		std::vector<int64_t> shape{ n };
-		shape.insert(shape.end(), eshape.begin(), eshape.end());
-		Ten r = make(dt, shape);
-		int64_t per = numel(eshape);
-		if (f == "max" || f == "min") {
-			for (int64_t k = 0; k < r.n(); k++) {
-				if (is_float(dt)) setd(r, k, f == "max" ? -INFINITY : INFINITY);
-				else if (dt == SK_BOOL) seti(r, k, f == "max" ? 0 : 1);
-				else if (is_uint(dt)) seti(r, k, f == "max" ? 0 : -1);
-				else { int bits = (int)info(dt).bits; int64_t lo = bits >= 64 ? INT64_MIN : -(int64_t(1) << (bits - 1)); seti(r, k, f == "max" ? lo : ~lo); }
-			}
-		}
-		std::vector<char> seen((size_t)n, 0);
-		for (const KeyedItem &it : items) {
-			if (it.key < 0 || it.key >= n) fail("run", it.at, "key " + std::to_string(it.key) + " is out of bounds for " + f + "(" + std::to_string(n) + ")");
-			if (f == "put" && seen[(size_t)it.key]) fail("run", it.at, "put(" + std::to_string(n) + "): two values for the key " + std::to_string(it.key));
-			seen[(size_t)it.key] = 1;
-			Ten v = conform(it.at, it.v, dt, eshape, "a keyed yield");
-			std::string op = f == "sum" ? "+" : f == "put" ? "=" : f;
-			for (int64_t e = 0; e < per; e++) combine(it.at, r, it.key * per + e, op, v, e);
-		}
-		if (f == "put") for (int64_t k = 0; k < n; k++) if (!seen[(size_t)k]) fail("run", at, "put(" + std::to_string(n) + "): no value for the key " + std::to_string(k) + " (every position needs exactly one)");
-		return Value::tensor(r);
 	}
 
 	/* views and selections along an axis */
@@ -1306,7 +1254,7 @@ struct Interp {
 		if (f == "scatter") {
 			only(at, f, a, 4, 4, {});
 			if (a.pos[3].t != Value::Str) fail("build", at, "scatter(x, i, v, op): op is a string such as \"+\"");
-			return put(at, a.pos[0], a.pos[1], a.pos[2], a.pos[3].str);
+			return put(at, a.pos[0], a.pos[1], a.pos[2], a.pos[3].str == "=" ? "" : a.pos[3].str);   /* ("=": set, a position twice is a run error) */
 		}
 		if (f == "slice") { only(at, f, a, 3, 3, { "axis" }); return slice(at, a); }
 		if (f == "length") { only(at, f, a, 1, 1, {}); return length(at, a.pos[0]); }
@@ -1589,11 +1537,17 @@ struct Interp {
 		return Value::tensor(r);
 	}
 
-	/* x[k] op= v in a parallel foreach on a variable from outside it (the checker's std.#scatter("x", k, v, "op"); its callee's decl the
+	/* x[k] op= v in a parallel foreach on a variable from outside it (the checker's std.scatter("x", k, v, "op"), its callee's decl the loop; its callee's decl the
 	 * outermost parallel loop of the reduction): a reduction into position k, duplicates combined. Run element by element, x is updated in
 	 * place (the ops are commutative); built, each contribution is kept with its condition (over the loop axes from that loop's in) and
 	 * all are scattered into x once that loop is built (scatter_pending), those under a false condition into a spare slot */
-	struct Contrib { Node *at; std::string op; Ref k, m, v; };   /* k, m [O, P] (O: the loops outside, P: the contributions), v [O, P, R] */
+	struct Contrib { Node *at; std::string op; Ref k, m, v; };
+	std::map<const Node *, std::map<std::string, std::set<int64_t>>> set_seen;   /* x[k] = v in a parallel foreach, run element by element: the positions written */
+	static int64_t len_of(const Value &x) { return x.t == Value::Tensor && !x.ten.shape.empty() ? x.ten.shape[0] : 0; }
+	static std::string twice_msg(const std::string &name)
+	{
+		return name + "[k] = v in a parallel foreach writes one position twice: positions written in a parallel loop must be distinct (to combine them: " + name + "[k] += v, or " + name + "[k] = maximum(" + name + "[k], v))";
+	}   /* k, m [O, P] (O: the loops outside, P: the contributions), v [O, P, R] */
 	std::map<const Node *, std::map<std::string, std::vector<Contrib>>> pending;
 	Value loop_scatter(Node *n, Env &env)
 	{
@@ -1603,7 +1557,19 @@ struct Interp {
 		if (x->t != Value::Tensor || x->ten.shape.empty()) fail("build", n, "brackets need a tensor of at least one dimension, got " + describe(*x));
 		Value k = eval(n->v[1], env), v = eval(n->v[2], env);
 		auto ax = loop_axis.find(n->x->decl);
-		if (!lowering || ax == loop_axis.end()) { *x = put(n, *x, k, v, op); return Value(); }
+		if (!lowering || ax == loop_axis.end()) {
+			(void)index_of(n->v[1], k, len_of(*x));   /* (out of bounds: reported at the position, as the lowered check does) */
+			if (op == "=") {   /* (a position written by two iterations: a run error, as the lowered check reports) */
+				if (x->ten.sym) fail("build", n, "internal: x[k] = v of a built tensor element by element");
+				Ten off = take_offsets(x->ten, 0, index_of(n->v[1], k, len_of(*x)));
+				std::set<int64_t> &seen = set_seen[n->x->decl][name];
+				for (int64_t q = 0; q < off.n(); q++) if (!seen.insert(((const int64_t *)off.data())[q]).second) fail("run", n, twice_msg(name));
+				*x = put(n, *x, k, v, "");
+				return Value();
+			}
+			*x = put(n, *x, k, v, op);
+			return Value();
+		}
 		size_t D = ax->second, L = loops.size();
 		const Ten &root = x->ten;
 		int64_t len = root.shape[0];
@@ -1631,6 +1597,7 @@ struct Interp {
 	/* the loop n built: its pending contributions scattered into their variables (now outside it) */
 	void scatter_pending(const Node *n, Env &env)
 	{
+		set_seen.erase(n);
 		auto it = pending.find(n);
 		if (it == pending.end()) return;
 		std::map<std::string, std::vector<Contrib>> all = std::move(it->second);
@@ -1656,7 +1623,17 @@ struct Interp {
 			slot = reshape(B->add(Opd(reshape(slot, { O, P, 1 })), Opd(constant(rr))), { O * P * R });
 			Ref rf = reshape(bcast(lifted(root, D, root.shape.size()), cat(outer, root.shape)), { O * len * R });
 			rf = B->concat({ rf, expr_of(make(root.dt, { R })) }, 0);   /* (the spare row) */
-			Ten nr = scatter_into(cs[0].at, of_expr(rf, 0), of_expr(slot, 0), of_expr(reshape(v, { O * P * R }), 0), cs[0].op);
+			std::string op = cs[0].op;
+			for (const Contrib &c : cs) if (c.op != op) fail("build", c.at, "'" + kv.first + "' is written into by different operations in one parallel foreach (" + (op == "=" ? "=" : op + "=") + " and " + (c.op == "=" ? "=" : c.op + "=") + ")");
+			if (op == "=") {   /* distinct positions (the spare slot apart): checked when the program runs */
+				Ref cnt = B->apply("scatter_add", { Opd(B->full({ bld::Item(O * len * R + R) }, Opd((int64_t)0), SK_INT64)), Opd(slot), Opd(B->full({ bld::Item(O * P * R) }, Opd((int64_t)1), SK_INT64)) }, { Builder::a_int("axis", 0) });
+				std::vector<bld::Range> cr(1);
+				cr[0].start = bld::Bound((int64_t)0); cr[0].stop = bld::Bound(O * len * R);
+				std::string name = kv.first;
+				add_check(cs[0].at, of_expr(B->less(Opd((int64_t)1), Opd(B->slice(cnt, cr))), 0), Ten(), [name](int64_t) { return twice_msg(name); });
+				op = "=!";
+			}
+			Ten nr = scatter_into(cs[0].at, of_expr(rf, 0), of_expr(slot, 0), of_expr(reshape(v, { O * P * R }), 0), op);
 			std::vector<bld::Range> rs(1);
 			rs[0].start = bld::Bound((int64_t)0); rs[0].stop = bld::Bound(O * len * R);
 			*x = Value::tensor(of_expr(reshape(B->slice(expr_of(nr), rs), cat(outer, root.shape)), D));
@@ -1664,7 +1641,7 @@ struct Interp {
 	}
 
 	/* ---- reading part of a foreach's result computes only that part (pushdown) ----
-	 * A let of a pure foreach (no state, no &, one unkeyed yield per element, or a filter), of a pure block ending in one (a scan whose state
+	 * A let of a pure foreach (no state, no &, one yield per element, or a filter), of a pure block ending in one (a scan whose state
 	 * is the block's own), or of an element-wise function of such values holds it unbuilt (Value::Later). first, last, from, slice, x[i],
 	 * x[a to b], x[ids], firstElement and lastElement of it build the loop over only the elements they read (row k of such a result is
 	 * element k's), through chains of such loops and element-wise calls; a scan only its first k steps, a filter (interpreted) only up to
@@ -2079,10 +2056,10 @@ struct Interp {
 				if (ix.sym.sym) {
 					idx = ix.sym;
 					Ref cnt = B->apply("scatter_add", { Opd(B->full({ bld::Item(len) }, Opd((int64_t)0), SK_INT64)), Opd(expr_of(idx)), Opd(B->full({ bld::Item(m) }, Opd((int64_t)1), SK_INT64)) }, { Builder::a_int("axis", 0) });
-					add_check(at, of_expr(B->less(Opd((int64_t)1), Opd(cnt)), 0), Ten(), [](int64_t) { return std::string("x[i] = v selects one position twice: brackets outside a parallel foreach need distinct positions (duplicates combine only in a reduction in a parallel foreach, foreach (i as k) { x[k] += v; }, or in keyed yields)"); });
+					add_check(at, of_expr(B->less(Opd((int64_t)1), Opd(cnt)), 0), Ten(), [](int64_t) { return std::string("x[i] = v selects one position twice: brackets outside a parallel foreach need distinct positions (duplicates combine only in a reduction in a parallel foreach: foreach (i as k) { x[k] += v; })"); });
 				} else {
 					std::set<int64_t> seen;
-					for (int64_t q : ix.pos) if (!seen.insert(q).second) fail("run", at, "x[i] = v selects one position twice: brackets outside a parallel foreach need distinct positions (duplicates combine only in a reduction in a parallel foreach, foreach (i as k) { x[k] += v; }, or in keyed yields)");
+					for (int64_t q : ix.pos) if (!seen.insert(q).second) fail("run", at, "x[i] = v selects one position twice: brackets outside a parallel foreach need distinct positions (duplicates combine only in a reduction in a parallel foreach: foreach (i as k) { x[k] += v; })");
 					idx = tuple_tensor(ix.pos, { m });
 				}
 				Ten val = to_sym(conform(at, v, root.dt, cat({ m }, rest), "the assigned value"));
@@ -2093,14 +2070,14 @@ struct Interp {
 		if (lowering && (root.sym || off.sym || (v.t == Value::Tensor && v.ten.sym))) {
 			if (op.empty() && !off.sym) {
 				std::set<int64_t> seen;
-				for (int64_t k = 0; k < off.n(); k++) if (!seen.insert(((const int64_t *)off.data())[k]).second) fail("run", at, "x[i] = v selects one position twice: brackets outside a parallel foreach need distinct positions (duplicates combine only in a reduction in a parallel foreach, foreach (i as k) { x[k] += v; }, or in keyed yields)");
+				for (int64_t k = 0; k < off.n(); k++) if (!seen.insert(((const int64_t *)off.data())[k]).second) fail("run", at, "x[i] = v selects one position twice: brackets outside a parallel foreach need distinct positions (duplicates combine only in a reduction in a parallel foreach: foreach (i as k) { x[k] += v; })");
 			}
 			return Value::tensor(scatter_into(at, root, off, conform(at, v, root.dt, off.shape, "the assigned value"), op));
 		}
 		const int64_t *o = (const int64_t *)off.data();
 		if (op.empty()) {
 			std::set<int64_t> seen;
-			for (int64_t k = 0; k < off.n(); k++) if (!seen.insert(o[k]).second) fail("run", at, "x[i] = v selects one position twice: brackets outside a parallel foreach need distinct positions (duplicates combine only in a reduction in a parallel foreach, foreach (i as k) { x[k] += v; }, or in keyed yields)");
+			for (int64_t k = 0; k < off.n(); k++) if (!seen.insert(o[k]).second) fail("run", at, "x[i] = v selects one position twice: brackets outside a parallel foreach need distinct positions (duplicates combine only in a reduction in a parallel foreach: foreach (i as k) { x[k] += v; })");
 		}
 		Ten val = conform(at, v, root.dt, off.shape, "the assigned value");
 		Ten r = root;
@@ -2324,7 +2301,6 @@ struct Interp {
 	struct LoopOut {
 		std::vector<Value> yields;
 		std::vector<Node *> yield_ats;   /* (each yield's statement) */
-		std::vector<KeyedItem> keyed;
 		Ten written;                   /* & loops over a tensor view: the source's root after the write-backs */
 		std::vector<Value> arr_written;   /* & loops over an array: its elements after the loop */
 		std::vector<Value> state;      /* the state variables after the loop (Node::state order) */
@@ -2359,8 +2335,6 @@ struct Interp {
 		} catch (...) { if (own) collectors.pop_back(); throw; }
 		if (own) collectors.pop_back();
 		for (const Ten &mk : col.masks) if (mk.sym) not_lowered(n, "a conditional yield in a loop over an array (its length depends on the data)");
-		for (const KeyedItem &it : col.keyed) out.keyed.push_back(it);
-		col.keyed.clear();
 		for (size_t k = 0; k < col.plain.size(); k++) {   /* (a statement loop's yields passed on: one value each) */
 			if (!col.spread[k]) { out.yields.push_back(col.plain[k]); out.yield_ats.push_back(col.ats[k]); continue; }
 			for (int64_t i = 0; i < col.spread[k]; i++) { out.yields.push_back(Value::tensor(element_any(col.plain[k].ten, i))); out.yield_ats.push_back(col.ats[k]); }
@@ -2478,7 +2452,6 @@ struct Interp {
 		for (auto &sizes : splits) {
 			std::vector<Value> acc;
 			std::vector<Value> ys;
-			std::vector<KeyedItem> ks;
 			int64_t b = 0;
 			for (size_t c = 0; c < sizes.size(); c++) {
 				std::vector<Value> start;
@@ -2487,7 +2460,6 @@ struct Interp {
 				LoopOut o = run_elements(n, env, src, b, b + sizes[c], ref_off, ref_root);
 				b += sizes[c];
 				ys.insert(ys.end(), o.yields.begin(), o.yields.end());
-				ks.insert(ks.end(), o.keyed.begin(), o.keyed.end());
 				if (c == 0) {
 					acc = o.state;
 					for (size_t s = 0; s < n->state.size(); s++)
@@ -2566,7 +2538,6 @@ struct Interp {
 		}
 		sequential_check(n, env);
 		if (n->passes) return Value();
-		if (n->yields == 2) { Value k; k.t = Value::Keyed; k.keyed = std::make_shared<const std::vector<KeyedItem>>(out.keyed); return k; }
 		if (n->yields == 0) return Value();
 		if (out.yields.empty() && src.n == 0) { Value e; if (empty_shape(n, env, srcv, e)) return e; }
 		return stack_yields(n, out.yields, srcv, &out.yield_ats);
@@ -2630,27 +2601,6 @@ struct Interp {
 	void pass_on(Node *n, Collector &col, size_t D, int64_t N, const Value &srcv)
 	{
 		Collector *out = collectors.back();
-		if (n->yields == 2) {   /* keyed: the loop's axis merged into the enclosing loop's (a keyed reduction does not depend on the order) */
-			if (D == 0) not_lowered(n, "keyed yields passed on to a sequential loop");
-			std::vector<int64_t> bt(loops.begin(), loops.begin() + (long)D);
-			bt.push_back(N);
-			std::vector<int64_t> merged(bt.begin(), bt.end() - 2);
-			merged.push_back(bt[D - 1] * N);
-			auto flat = [&](const Ten &t) {
-				if (!t.sym) return t;
-				Ref e = reshape(bcast(lifted(t, D + 1, t.shape.size()), cat(bt, t.shape)), cat(merged, t.shape));
-				Ten r = of_expr(e, D);
-				r.weak = t.weak;
-				return r;
-			};
-			for (KeyedItem it : col.keyed) {
-				if (it.v.t == Value::Tensor) it.v.ten = flat(it.v.ten);
-				if (it.kv.t == Value::Tensor) it.kv.ten = flat(it.kv.ten);
-				if (it.mask.sym) it.mask = flat(it.mask);
-				out->keyed.push_back(it);
-			}
-			return;
-		}
 		if (n->yields == 0 || col.plain.empty()) return;
 		Value st = stack_loop(n, col.plain, col.masks, col.spread, D, N, srcv, &col.ats);
 		Ten mk;
@@ -2765,15 +2715,7 @@ struct Interp {
 			if (collectors.empty()) fail("build", s, "yield outside a foreach body");
 			Value v = eval(s->x, env);
 			Ten mask = path.empty() ? Ten() : path.back();
-			if (s->y) {
-				Value k = eval(s->y, env);
-				int64_t key = 0;
-				if (k.t == Value::Num && k.isint) key = k.i;
-				else if (k.t == Value::Tensor && k.ten.shape.empty() && is_int(k.ten.dt) && k.ten.sym) {}
-				else if (k.t == Value::Tensor && k.ten.shape.empty() && is_int(k.ten.dt)) key = geti(k.ten, 0);
-				else fail("build", s->y, "a key must be an integer, got " + describe(k));
-				collectors.back()->keyed.push_back({ key, v, s, k, mask });
-			} else { collectors.back()->plain.push_back(v); collectors.back()->masks.push_back(mask); collectors.back()->spread.push_back(0); collectors.back()->ats.push_back(s); }
+			collectors.back()->plain.push_back(v); collectors.back()->masks.push_back(mask); collectors.back()->spread.push_back(0); collectors.back()->ats.push_back(s);
 			break;
 		}
 		case K::ExprStmt: eval(s->x, env); break;
@@ -2945,7 +2887,7 @@ struct Interp {
 		case K::Call: {
 			Node *c = n->x;
 			Value f;
-			if (c->k == K::Std && c->s == "#scatter") return loop_scatter(n, env);
+			if (c->k == K::Std && c->s == "scatter" && c->decl) return loop_scatter(n, env);   /* (the loop form: its decl the loop) */
 			if (c->k == K::Std && (c->s == "logicalAnd" || c->s == "logicalOr") && n->v.size() == 2 && n->v[0]->k != K::NamedArg) {
 				/* && and || short-circuit on a Bool known when building: the other side is not built (round 76) */
 				Value l = eval(n->v[0], env);
@@ -3174,12 +3116,14 @@ struct Interp {
 		Ref vf = reshape(bcast(lifted(val, nb, off.shape.size()), cat(bt, off.shape)), { Bt * M });
 		Ref nr;
 		try {
-			if (op.empty()) {
-				if (off.sym) {   /* distinct positions: checked when the program runs */
+			if (op.empty() || op == "=!") {   /* (=!: distinct positions already checked by the caller) */
+				if (off.sym && op.empty()) {   /* distinct positions: checked when the program runs */
 					Ref cnt = B->apply("scatter_add", { Opd(B->full({ bld::Item(Bt * N) }, Opd((int64_t)0), SK_INT64)), Opd(idx), Opd(B->full({ bld::Item(Bt * M) }, Opd((int64_t)1), SK_INT64)) }, { Builder::a_int("axis", 0) });
-					add_check(at, of_expr(B->less(Opd((int64_t)1), Opd(cnt)), 0), Ten(), [](int64_t) { return std::string("x[...] = v selects one position twice: brackets outside a parallel foreach need distinct positions (duplicates combine only in a reduction in a parallel foreach, foreach (i as k) { x[k] += v; }, or in keyed yields)"); });
+					add_check(at, of_expr(B->less(Opd((int64_t)1), Opd(cnt)), 0), Ten(), [](int64_t) { return std::string("x[...] = v selects one position twice: brackets outside a parallel foreach need distinct positions (duplicates combine only in a reduction in a parallel foreach: foreach (i as k) { x[k] += v; })"); });
 				}
 				nr = B->apply("set_rows", { Opd(rf), Opd(idx), Opd(vf) });
+			} else if (root.dt == SK_BOOL && (op == "|" || op == "&")) {   /* (on Bools: | is max, & is min) */
+				return scatter_into(at, root, off, val, op == "|" ? "max" : "min");
 			} else if (op == "+" || op == "-") {
 				nr = B->apply("scatter_add", { Opd(rf), Opd(idx), Opd(op == "-" ? B->un("neg", Opd(vf)) : vf) }, { Builder::a_int("axis", 0) });
 			} else if (op == "max" || op == "min") {   /* x's own value takes part: the reduction of the updates (duplicates too), then with x */
@@ -3289,7 +3233,6 @@ struct Interp {
 			for (size_t i = 0; i < a.rec->size(); i++) if ((*a.rec)[i].first != (*b.rec)[i].first || !same((*a.rec)[i].second, (*b.rec)[i].second)) return false;
 			return true;
 		case Value::Fn: return a.fn == b.fn;
-		case Value::Keyed: return a.keyed == b.keyed;
 		}
 		return false;
 	}
@@ -3575,7 +3518,6 @@ struct Interp {
 		}
 		if (by_ref) write_back(n, rp, ref_root, ref_off, written, D, env);
 		if (n->passes) { pass_on(n, col, D, N, srcv); return Value(); }
-		if (n->yields == 2) { Value k; k.t = Value::Keyed; k.keyed = std::make_shared<const std::vector<KeyedItem>>(col.keyed); return k; }
 		if (n->yields == 0) return Value();
 		return stack_loop(n, col.plain, col.masks, col.spread, D, N, srcv, &col.ats);
 	}
@@ -3644,7 +3586,6 @@ struct Interp {
 		std::vector<std::string> carries;
 		for (const std::string &nm : names) if (env.find(nm) && !(by_ref && nm == rp.var)) carries.push_back(nm);
 		if (N == 0) {
-			if (n->yields == 2) { Value k; k.t = Value::Keyed; k.keyed = std::make_shared<const std::vector<KeyedItem>>(); return k; }
 			return n->yields == 0 ? Value() : Value::tensor(to_sym(make(source_dt(srcv), { 0 })));
 		}
 		auto element_at = [&](int64_t i) {
@@ -3667,9 +3608,9 @@ struct Interp {
 		env.scopes.pop_back(); collectors.pop_back();
 		std::vector<Value> c0;
 		for (const std::string &nm : carries) c0.push_back(*env.find(nm));
-		/* per yield statement: its values over the iterations; and masks, keys */
-		size_t ny = col0.plain.size(), nk = col0.keyed.size();
-		std::vector<Ten> yv(ny), ym(ny), kk(nk), kv(nk), km(nk);
+		/* per yield statement: its values over the iterations, and masks */
+		size_t ny = col0.plain.size();
+		std::vector<Ten> yv(ny), ym(ny);
 		bool body_masked = false;
 		Ten wv;
 		auto first_row = [&](const Ten &t) { Ten u = to_sym(t); return of_expr(reshape(full_batch(u), cat(cat(loops, { 1 }), u.shape)), D); };   /* [loops.., 1, element] */
@@ -3684,13 +3625,6 @@ struct Interp {
 			(void)k;
 		};
 		for (size_t k = 0; k < ny; k++) { Ten t = y_type(k, col0.plain[k]); ydt[k] = t.dt; yshape[k] = t.shape; yv[k] = first_row(t); ym[k] = first_row(col0.masks[k].sym ? col0.masks[k] : bool_true()); }
-		for (size_t k = 0; k < nk; k++) {
-			const KeyedItem &it = col0.keyed[k];
-			kk[k] = first_row(it.kv.t == Value::Tensor ? (it.kv.ten.dt == SK_INT64 ? it.kv.ten : of_expr(B->cast(Opd(to_sym(it.kv.ten).sym), SK_INT64), it.kv.ten.batch.size())) : materialise(Value::num_i(it.key)));
-			Ten v = y_type(k, it.v);
-			kv[k] = first_row(v);
-			km[k] = first_row(it.mask.sym ? it.mask : bool_true());
-		}
 		if (by_ref) {
 			std::vector<int64_t> es(ref_off.shape.begin() + 1, ref_off.shape.end());
 			wv = first_row(conform(n, w0, ref_root.dt, es, "the element written back to '" + n->s + "'"));
@@ -3771,7 +3705,7 @@ struct Interp {
 				if (t.dt != l0[i].dt || t.shape != l0[i].shape) not_lowered(n, std::string("a state value that changes from ") + dt_short(l0[i].dt) + shape_str(l0[i].shape) + " to " + dt_short(t.dt) + shape_str(t.shape) + " from one iteration to the next");
 				body.push_back(full_batch(t));
 			}
-			if (col.plain.size() != ny || col.keyed.size() != nk) not_lowered(n, "a loop whose first iteration yields a different number of times than the others");
+			if (col.plain.size() != ny) not_lowered(n, "a loop whose first iteration yields a different number of times than the others");
 			for (const Ten &mk : col.masks) if (mk.sym) body_masked = true;
 			auto as_type = [&](const Value &v, int dt, const std::vector<int64_t> &shape, const char *what) {
 				Ten t = conform(n, v.weak() ? v : (v.t == Value::Tensor && v.ten.weak ? v : v), dt, shape, what);
@@ -3780,14 +3714,6 @@ struct Interp {
 			for (size_t k = 0; k < ny; k++) {
 				body.push_back(as_type(col.plain[k], ydt[k], yshape[k], "a yielded value"));
 				body.push_back(full_batch(col.masks[k].sym ? col.masks[k] : bool_true()));
-			}
-			for (size_t k = 0; k < nk; k++) {
-				const KeyedItem &it = col.keyed[k];
-				Value key = it.kv.t == Value::Tensor ? it.kv : Value::num_i(it.key);
-				body.push_back(full_batch(key.t == Value::Tensor ? (key.ten.dt == SK_INT64 ? key.ten : of_expr(B->cast(Opd(to_sym(key.ten).sym), SK_INT64), key.ten.batch.size())) : to_sym(materialise(key))));
-				Ten v0 = y_type(k, col0.keyed[k].v);
-				body.push_back(as_type(it.v, v0.dt, v0.shape, "a keyed yield"));
-				body.push_back(full_batch(it.mask.sym ? it.mask : bool_true()));
 			}
 			if (by_ref) {
 				std::vector<int64_t> es(ref_off.shape.begin() + 1, ref_off.shape.end());
@@ -3826,7 +3752,6 @@ struct Interp {
 				return of_expr(B->concat({ first.sym, B->permute(st, perm) }, (int64_t)D), D);
 			};
 			for (size_t k = 0; k < ny; k++) { yv[k] = rows_after(yv[k], res[q++]); ym[k] = rows_after(ym[k], res[q++]); }
-			for (size_t k = 0; k < nk; k++) { kk[k] = rows_after(kk[k], res[q++]); kv[k] = rows_after(kv[k], res[q++]); km[k] = rows_after(km[k], res[q++]); }
 			if (by_ref) wv = rows_after(wv, res[q++]);
 			for (Check ch : body_checks) { ch.bad = res[q++]; ch.val = res[q++]; checks.push_back(ch); }
 		}
@@ -3836,13 +3761,6 @@ struct Interp {
 			Ten w = as_loop(wv);
 			write_back(n, rp, ref_root, ref_off, Value::tensor(w), D, env);
 		}
-		if (n->yields == 2) {
-			std::vector<KeyedItem> items;
-			for (size_t k = 0; k < nk; k++) items.push_back({ 0, Value::tensor(as_loop(kv[k])), col0.keyed[k].at, Value::tensor(as_loop(kk[k])), as_loop(km[k]) });
-			if (n->passes) { Collector c; c.keyed = items; pass_on(n, c, D, N, srcv); return Value(); }
-			Value r; r.t = Value::Keyed; r.keyed = std::make_shared<const std::vector<KeyedItem>>(items);
-			return r;
-		}
 		if (n->yields == 0) return Value();
 		Collector col;
 		bool any_mask = body_masked;
@@ -3850,94 +3768,6 @@ struct Interp {
 		for (size_t k = 0; k < ny; k++) { col.plain.push_back(Value::tensor(as_loop(yv[k]))); col.masks.push_back(any_mask ? as_loop(ym[k]) : Ten()); col.spread.push_back(col0.spread[k]); col.ats.push_back(col0.ats[k]); }
 		if (n->passes) { pass_on(n, col, D, N, srcv); return Value(); }
 		return stack_loop(n, col.plain, col.masks, col.spread, D, N, srcv, &col.ats);
-	}
-
-	/* ---- keyed yields: .sum(n) scatter_add, .max(n), .min(n) scatter_max, scatter_min into their identity, .put(n) set_rows (checked) ---- */
-	Value keyed_reduce_sym(Node *at, const std::string &f, const Value &x, int64_t n)
-	{
-		const std::vector<KeyedItem> &items = *x.keyed;
-		int dt = -1, weakk = 0;
-		std::vector<int64_t> eshape;
-		bool have_shape = false;
-		for (const KeyedItem &it : items) {
-			if (it.v.t == Value::Tensor && !it.v.ten.weak) {
-				if (dt >= 0 && dt != it.v.ten.dt) fail("build", it.at, std::string("keyed yields of different dtypes: ") + dt_short(dt) + " and " + dt_short(it.v.ten.dt));
-				dt = it.v.ten.dt;
-				if (have_shape && eshape != it.v.ten.shape) fail("build", it.at, "keyed yields of different shapes: " + shape_str(eshape) + " and " + shape_str(it.v.ten.shape));
-				eshape = it.v.ten.shape; have_shape = true;
-			} else if (it.v.t == Value::Tensor) weakk = std::max(weakk, it.v.ten.dt == SK_BOOL ? 1 : is_int(it.v.ten.dt) ? 2 : 3);
-			else if (it.v.weak()) weakk = std::max(weakk, it.v.t == Value::Boolw ? 1 : it.v.isint ? 2 : 3);
-			else fail("build", it.at, std::string("a keyed yield of ") + kind_name(it.v) + ": only numbers and tensors are combined");
-		}
-		if (dt < 0) dt = weakk == 1 ? SK_BOOL : weakk == 3 ? SK_FLOAT64 : weakk == 2 ? SK_INT64 : SK_FLOAT64;
-		size_t D = loops.size();
-		int64_t E = numel(eshape);
-		std::vector<int64_t> bo(loops.begin(), loops.end());
-		int64_t O = numel(bo);
-		std::vector<Ref> K, V, M;
-		for (const KeyedItem &it : items) {
-			Ten kt = it.kv.t == Value::Tensor ? it.kv.ten : materialise(Value::num_i(it.key));
-			kt = to_sym(kt);
-			if (kt.dt != SK_INT64) kt = of_expr(B->cast(Opd(kt.sym), SK_INT64), kt.batch.size());
-			Ten vt = conform(it.at, it.v, dt, eshape, "a keyed yield");
-			Ten mt = it.mask.sym ? it.mask : to_sym(materialise(Value::boolean(true)));
-			int64_t Ni = 1;
-			for (const Ten *t : { &kt, &vt, &mt }) if (t->batch.size() > D) Ni = std::max(Ni, t->batch[D]);
-			std::vector<int64_t> bi = cat(bo, { Ni });
-			K.push_back(reshape(bcast(lifted(kt, D + 1, 0), bi), { O, Ni }));
-			V.push_back(reshape(bcast(lifted(to_sym(vt), D + 1, eshape.size()), cat(bi, eshape)), { O, Ni, E }));
-			M.push_back(reshape(bcast(lifted(mt, D + 1, 0), bi), { O, Ni }));
-		}
-		std::vector<int64_t> rs = cat(cat(bo, { n }), eshape);
-		if (items.empty()) {
-			if (f == "put" && n > 0) fail("run", at, "put(" + std::to_string(n) + "): no value for the key 0 (every position needs exactly one)");
-			return Value::tensor(to_sym(make(dt, rs)));
-		}
-		Ref k = K.size() == 1 ? K[0] : B->concat(K, 1), v = V.size() == 1 ? V[0] : B->concat(V, 1), mk = M.size() == 1 ? M[0] : B->concat(M, 1);
-		sk_expr_info ki; sk_expr_get_info(k.p, &ki);
-		int64_t Mn = ki.dims[1].value;
-		Ten keys = of_expr(k, 0), mask = of_expr(mk, 0);
-		Value kvv = Value::tensor(keys);
-		Value bad = binop(at, "&&", Value::tensor(mask), binop(at, "||", prim2(at, "less", kvv, Value::num_i(0)), not_(at, prim2(at, "less", kvv, Value::num_i(n)))));
-		const KeyedItem &first = items[0];
-		add_check(first.at, bad.ten, keys, [f, n](int64_t key) { return "key " + std::to_string(key) + " is out of bounds for " + f + "(" + std::to_string(n) + ")"; });
-		/* the flat slot of each value: its loop position * n + its key; masked out or out of range: a spare slot O * n */
-		Ref slot = B->add(Opd(k), Opd(constant(base_offsets({ O }, 1, n))));
-		Ref ok = B->bin("bitwise_and", Opd(mk), Opd(B->equal(Opd(bad.ten.sym), Opd(false))));
-		slot = reshape(B->where(Opd(ok), Opd(slot), Opd(O * n)), { O * Mn });
-		Ref vals = reshape(v, { O * Mn, E });
-		Ref r;
-		try {
-			if (f == "sum") {
-				r = B->apply("scatter_add", { Opd(B->full({ bld::Item(O * n + 1), bld::Item(E) }, Opd((int64_t)0), dt)), Opd(slot), Opd(vals) }, { Builder::a_int("axis", 0) });
-			} else if (f == "max" || f == "min") {   /* the positions no key reaches: the identity (-inf/+inf, the integer's limits; Bool false/true) */
-				bool mx = f == "max";
-				int wdt = dt == SK_BOOL ? SK_INT8 : dt;
-				Opd id = Opd((int64_t)0);
-				if (is_float(wdt)) id = Opd(mx ? -INFINITY : INFINITY);
-				else if (dt == SK_BOOL) id = Opd((int64_t)(mx ? 0 : 1));
-				else if (is_uint(wdt)) {
-					int bits = (int)info(wdt).bits;
-					if (!mx && bits >= 64) not_lowered(at, "keyed .min(n) of UInt64 (its identity, 2^64 - 1, is no Int64)");
-					id = Opd((int64_t)(mx ? 0 : (int64_t)((uint64_t(1) << bits) - 1)));
-				} else { int bits = (int)info(wdt).bits; int64_t lo = bits >= 64 ? INT64_MIN : -(int64_t(1) << (bits - 1)); id = Opd(mx ? lo : ~lo); }
-				Ref v2 = dt == SK_BOOL ? B->cast(Opd(vals), SK_INT8) : vals;
-				r = B->apply(mx ? "scatter_max" : "scatter_min", { Opd(B->full({ bld::Item(O * n + 1), bld::Item(E) }, id, wdt)), Opd(slot), Opd(v2) }, { Builder::a_int("axis", 0) });
-				if (dt == SK_BOOL) r = B->cast(Opd(r), SK_BOOL);
-			} else {
-				Ref cnt = B->apply("scatter_add", { Opd(B->full({ bld::Item(O * n + 1) }, Opd((int64_t)0), SK_INT64)), Opd(slot), Opd(B->full({ bld::Item(O * Mn) }, Opd((int64_t)1), SK_INT64)) }, { Builder::a_int("axis", 0) });
-				bld::Range r0; r0.start = bld::Bound((int64_t)0); r0.stop = bld::Bound(O * n);
-				Ten c = of_expr(B->slice(cnt, { r0 }), 0);
-				Ten pos = to_sym(iota({ O * n }));
-				std::string fs = "put(" + std::to_string(n) + ")";
-				add_check(first.at, prim2(at, "less", Value::num_i(1), Value::tensor(c)).ten, pos, [fs, n](int64_t p) { return fs + ": two values for the key " + std::to_string(p % n); });
-				add_check(at, prim2(at, "equal", Value::tensor(c), Value::num_i(0)).ten, pos, [fs, n](int64_t p) { return fs + ": no value for the key " + std::to_string(p % n) + " (every position needs exactly one)"; });
-				r = B->apply("set_rows", { Opd(B->full({ bld::Item(O * n + 1), bld::Item(E) }, Opd((int64_t)0), dt)), Opd(slot), Opd(vals) });
-			}
-			bld::Range r0; r0.start = bld::Bound((int64_t)0); r0.stop = bld::Bound(O * n);
-			r = reshape(B->slice(r, { r0 }), rs);
-		} catch (Fail &e) { fail("build", at, e.msg); }
-		return Value::tensor(of_expr(r, D));
 	}
 
 	/* the yields of an unrolled loop (an array source) stacked: [k, element] after the loop axes */

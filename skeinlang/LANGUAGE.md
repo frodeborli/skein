@@ -116,7 +116,7 @@ program declares (`std.max(x)` beside a `let max`).
 | `x[i]` | `std.take(x, i)` |
 | `x[i] = v` | `x = std.put(x, i, v)` (`x[i][j] = v` is `x = std.put(x, i, std.put(x[i], j, v))`) |
 | `x[i] op= v` | `x = std.put(x, i, std.op(x[i], v))`: a position twice in `i` is `put`'s run error; nothing is combined |
-| `x[k] op= v`, `x[k] = x[k] op v`, `x[k] = maximum(x[k], v)` (either order) in a parallel `foreach`, `x` from outside it | a reduction into position `k` (see "Assigning through brackets"): duplicates combine, as keyed yields do |
+| `x[k] op= v`, `x[k] = x[k] op v`, `x[k] = maximum(x[k], v)` (either order), `x[k] = v` in a parallel `foreach`, `x` from outside it | `x = std.scatter(x, ks, vs, "op")` once after the loop, `ks` and `vs` every iteration's `k` and `v` (see "Assigning through brackets"): repeated positions combine by `op` (`"+"`, `"*"`, `"&"`, `"\|"`, `"^"`, `"max"`, `"min"`); `"="` sets, a position written twice is a run error |
 | `foreach (src as k => v) body` | `{ let s = src; foreach (0 to length(s) - 1 as k) { let v = s[k]; body } }` (see "foreach") |
 | `foreach (…) => e` | `foreach (…) { yield e; }` |
 | `s op= e` | `s = std.op(s, e)` (`+=` is `s = std.add(s, e)`) |
@@ -244,10 +244,15 @@ gathers. A literal string in brackets reads a record's field (see Values); a str
     so a position twice in `i` is a run error, as with `put` and plain `x[i] = v`; nothing is combined (`r16`).
   - **Inside a parallel `foreach`**, `x[k] op= v` on a variable declared outside the loop, with `op` one of `+ * & | ^`, and the
     reduction shapes `x[k] = x[k] op v`, `x[k] = maximum(x[k], v)`, `x[k] = minimum(v, x[k])` (either order), is **a reduction into
-    position `k`**: contributions to one position combine, as keyed yields do (a histogram: `foreach (tokens as t) { counts[t] += 1; }`
+    position `k`**: contributions to one position combine (a histogram: `foreach (tokens as t) { counts[t] += 1; }`
     counts a token seen twice twice, NumPy's `np.add.at`). Conditions and nested parallel loops take part; nothing else in the loop
     may read `x`. Lowered, the contributions of all iterations are one scatter after the loop (`s50`, `i08`, `i15`). In a
-    `foreach sequential`, `x[k] op= v` is ordinary state, in order.
+    `foreach sequential`, `x[k] op= v` is ordinary state, in order. Its canonical form is `std.scatter` (round 77, replacing keyed
+    yields: Frode, "there are more direct ways to do things"): `x = std.scatter(x, ks, vs, "op")` after the loop. Lowered, `+` is a
+    `scatter_add`, `max`/`min` (and `|`/`&` on Bools) `scatter_max`/`scatter_min`, `=` a `set_rows` with a run check that no position
+    is written twice.
+  - **`x[k] = v` inside a parallel `foreach`** (round 77) writes position `k`: every iteration's write lands, and a position written
+    twice (by two iterations, or twice in one) is a run error (`r03`). The inverse of a permutation: `foreach (perm as i => p) { inv[p] = i; }`.
   Assignment never adds record fields.
 - Lowering: an index that is an affine function `a * i + b` of a batched loop's position (`foreach (0 to n - 1 as i) { yield x[2 * i + 1]; }`)
   becomes a strided slice of `x`, not a gather (round 74); other indices are gathers.
@@ -284,13 +289,13 @@ A `foreach` always has a body: a block, or `=> e`, which is sugar for `{ yield e
 | Body | Result |
 |---|---|
 | `yield v;` | an ordered sequence: 0, 1 or more values per element (map, filter, expand) |
-| `yield k => v;` | values at positions; a reduction combines equal keys: `.sum(n)`, `.max(n)`, `.min(n)`, `.put(n)` (a run error on duplicates and on positions no key reaches; `.max(n)` and `.min(n)` leave those at their identity: -inf/+inf, or the integer's limits) |
 | no `yield` | a statement: it changes `&` variables and outer variables; using it as a value is a load error naming what it changes |
 
 - `zip(a, b, …)` walks its sources in lockstep and never broadcasts: lengths must be equal, and the error names both lengths and
   suggests `.broadcastTo()` when stretching is meant. Every pair (an outer product) is two nested loops.
 - `yield` copies the value at that moment (never a view of the source), so `yield w; w = limit;` yields the old value.
-- Unkeyed and keyed yields don't mix in one body. The compiler counts a static bound on yields per element; an unbounded count is an error.
+- There are no keyed yields (removed in round 77: `yield k => v;` is a parse error pointing to brackets, `x[k] += v`). The compiler
+  counts a static bound on yields per element; an unbounded count is an error.
 - **Two forms** (Frode, 2026-11-19). An **expression foreach** is one whose value is used: `let s = foreach …`, `yield foreach …`, an
   argument or an operand (`foreach (…) { … }.sum(n)`), a function's or block's value. A **statement foreach** is one whose value is not
   used.
@@ -305,7 +310,6 @@ A `foreach` always has a body: a block, or `=> e`, which is sugar for `{ yield e
   - The result is in **program order**: yields from different levels interleave as they run, as a generator's do. For a `(2, 2, 5)`
     tensor, `let s = foreach (t as l1) { yield l1.lastElement(); foreach (l1 as l2) { yield l2; } };` is `(6, 5)`: per `l1`, its last row,
     then its rows. Lowered, each outer element's yields are concatenated in program order, then reshaped.
-  - Keyed yields pass outward the same way; unkeyed and keyed yields in one nest are a load error.
   - An expression foreach whose nest yields nothing is a load error ("this foreach is used as a value but yields nothing").
   - A statement foreach with no expression foreach around it must not yield, directly or through statement loops inside it: a load
     error ("these yields go nowhere: … use it as a value (let s = foreach …) or remove the yields").
@@ -477,7 +481,7 @@ These rules come from Markini (`~/dev/markini/docs/SEMANTICS.md`), adapted to a 
   1. **Parse:** syntax the grammar doesn't accept.
   2. **Load:** everything decidable from the source text: unreadable or circular `use`, a name used above its declaration or declared
      twice in a scope, unknown names, reserved words as names, fields an imported JSON document or a visible record literal lacks, a JSON
-     null's value used, `zeros()` without a dtype, a `sequential` without effect, private names imported, `&` on something that isn't a view, unkeyed and keyed yields mixed, state in a
+     null's value used, `zeros()` without a dtype, a `sequential` without effect, private names imported, `&` on something that isn't a view, state in a
      parallel loop that is neither a reduction nor merged, a loop without `yield` used as a value. A bad file never half-builds.
   3. **Build:** what needs the actual dtypes, shapes and config (when a Project builds the recipe): shape and dimension-name
      mismatches, annotation types, kinds and dtypes that don't mix, weak numbers that don't fit, 
@@ -501,7 +505,7 @@ These rules come from Markini (`~/dev/markini/docs/SEMANTICS.md`), adapted to a 
   keeps a copy instead (correct, but more memory). The memory planner counts it and `explain()` names the variable.
 - **Sizes that depend on data.** A conditional `yield` gives a result of at most n elements: its type is `[≤n]`, sized for the bound and
   carrying a length. Backends that need static shapes get padding plus a mask.
-- **`.put(n)` duplicates** are detected in checked mode; in fast mode two values for one key are undefined.
+- **`x[k] = v` duplicates in a parallel loop** are detected in checked mode; in fast mode two writes to one position are undefined.
 - **Generics** compile one version per type/shape combination met; the number of versions is capped with a clear error rather than
   slowing down silently.
 
@@ -509,7 +513,7 @@ These rules come from Markini (`~/dev/markini/docs/SEMANTICS.md`), adapted to a 
 
 - One `foreach` body is one fused kernel by construction. Nesting maps onto the GPU's hierarchy (outer: thread blocks, inner: threads).
 - Conditional yields are a per-element mask: one prefix-sum compaction when materialised (order kept), none when a reduction consumes them.
-- Keyed yields plus a reduction are one fused scatter (atomics or per-block partials).
+- A reduction into positions (`x[k] += v` in a parallel loop) is one fused scatter (atomics or per-block partials).
 - `&` and reassignment reuse memory in place whenever the old value is dead.
 - State is rewritten into loop-carried versions (SSA); reductions become tree reductions; `merge` allows split-and-merge of sequential
   loops.
@@ -540,8 +544,7 @@ these rules keep the way open:
 
 ## Primitives and the standard library
 
-Reductions keep their names: `sum(x)`, `max(x, axis: 1)`, `min(x)`, `mean(x)` reduce, and so do the keyed `.sum(n)`, `.max(n)`,
-`.min(n)`, `.put(n)`. The element-wise maximum and minimum of two values are `maximum(a, b)` and `minimum(a, b)` (NumPy's names; NaN
+Reductions keep their names: `sum(x)`, `max(x, axis: 1)`, `min(x)`, `mean(x)` reduce. The element-wise maximum and minimum of two values are `maximum(a, b)` and `minimum(a, b)` (NumPy's names; NaN
 propagates); `max(a, b)` of two values is a build error pointing at `maximum`. `sum` has no element-wise form (`+` is one).
 `argmax(x)` is the first position of the largest of a 1-axis tensor, `i64`; a NaN counts as the largest (NumPy's). `argmin(x)` is the
 first position of the smallest (a NaN first too). They take no `axis:` (round 76): per row is `foreach (m as row) => row.argmax()`.

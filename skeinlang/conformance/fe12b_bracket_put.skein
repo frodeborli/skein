@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach_all 12: x[k] = v in a parallel foreach (distinct positions): the inverse of a permutation
+//! input perm = rng.permutation(9)
+//! expect = np.argsort(perm).astype(np.int64)
+skein 1;
+invert(perm: int[n]) {
+    let inv = zeros([n], i64);
+    foreach (perm as i => p) { inv[p] = i; }
+    inv
+}
+perm => invert(perm)

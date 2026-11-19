@@ -36,7 +36,7 @@ The interpreter is slow and plain, meant to be obviously correct: it is the orac
 - It walks the tree over host tensors.
 - Primitive computations go to libskein's reference backend, one operation at a time: arithmetic, comparisons, exp, matmul, reductions,
   casts and so on.
-- The language itself is interpreted directly: foreach, yields, keyed yields and their `.sum/.max/.min/.put(n)`, reductions, `&`
+- The language itself is interpreted directly: foreach, yields, reductions (into variables and into positions, `x[k] += v`), `&`
   write-back through views, `sequential`, `merge`, broadcasting, `zip`, records, function values, and `if` expressions.
 - The checker desugars every `foreach` into its index form (round 75: `let #s = src; foreach (0 to length(#s) - 1 as k) { let v = #s[k];
   body }`, LANGUAGE.md "foreach"), and the interpreter runs that form: the element is `#s[k]` for the integer `k`.
@@ -70,11 +70,10 @@ Sharing the walk means the lowering reports the interpreter's load and build err
   - Merge loops run in order, which is correct by definition; splitting by the merge rule is an optimisation for later.
   - The first iteration is built as the interpreter runs it, which fixes the types of the state (weak numbers included).
   - The rest is one scan over the remaining rows. Its carries are the variables the body assigns.
-- **Keyed yields**:
-  - `.sum(n)` is a `scatter_add`.
-  - `.put(n)` is `set_rows`, checked for duplicate and missing keys.
-  - `.max(n)` and `.min(n)` are `scatter_max` / `scatter_min` (core primitives since round 72) into the identity: ±inf for floats, the
-    type's limits for integers, `false`/`true` for Bools.
+- **Reductions into positions** (`x[k] op= v` in a parallel loop, `std.scatter`; keyed yields were removed in round 77): every
+  iteration's positions and values, under their conditions, are one scatter after the loop: `+` a `scatter_add`, `max`/`min` (and `|`/`&`
+  on Bools) `scatter_max` / `scatter_min` (core primitives since round 72), `x[k] = v` a `set_rows` with a run check that no position is
+  written twice.
 - **`&` write-back** is a functional update (`set_rows` at the view's positions); the variable holds the new tensor.
 - **Bracket assignment**:
   - `=` is `set_rows`.
@@ -128,7 +127,7 @@ Sharing the walk means the lowering reports the interpreter's load and build err
   | conditional yields in loops over arrays | waits | loops over arrays are unrolled; a mask per unrolled element is possible but no case needs it yet |
   | `zip` of an array and a tensor | waits | the same unrolling question |
   | `x[i] op= v` with an `op` other than `+`, `-`, `max`, `min`, positions from the data or repeating | waits | needs a scatter per operator (`*=`: `scatter_mul`), not in core |
-  | keyed `.max(n)` / `.min(n)`, `x[i] = maximum(x[i], v)` / `minimum` | **lowered** (round 72) | `scatter_max` / `scatter_min`: core primitives that meet the bar (ONNX `ScatterElements` max/min, `stablehlo.scatter` with max/min) |
+  | `x[i] = maximum(x[i], v)` / `minimum` | **lowered** (round 72) | `scatter_max` / `scatter_min`: core primitives that meet the bar (ONNX `ScatterElements` max/min, `stablehlo.scatter` with max/min) |
 
 | Construct | Lowered to |
 |---|---|
@@ -141,8 +140,7 @@ Sharing the walk means the lowering reports the interpreter's load and build err
 | parallel `foreach` (map, expand, zip, keys, destructuring, nested) | batched (an axis per loop) |
 | reductions in loops (`+= *= &= \|= ^=`, `s = s op e`, `maximum`/`minimum`, `if (e > s) { s = e; }`) | reduce over the loop axis |
 | `foreach sequential`, `merge` loops | `sk_scan` (first iteration peeled) |
-| keyed `.sum(n)` / `.put(n)` | `scatter_add` / `set_rows` (+ checks) |
-| keyed `.max(n)` / `.min(n)` | `scatter_max` / `scatter_min` into the identity |
+| `x[k] += v`, `x[k] = v` in a parallel loop | `scatter_add`, `set_rows` (+ a check: no position twice) after the loop |
 | `&` write-back, `x[i] = v`, `x[i] += v`, `x[i] = maximum(x[i], v)` / `minimum` | `set_rows`, `scatter_add`, `scatter_max` / `scatter_min` |
 | `if` and `?:` on data | both branches, `where` |
 | conditional yields consumed by `sum`/`max`/`min`/`mean` | masks |
@@ -152,7 +150,7 @@ Sharing the walk means the lowering reports the interpreter's load and build err
 | `std.skein`'s `silu`, `softmax`, `rmsNorm`, `rope`, `attention`, `attentionKv` | named operations `silu`, `softmax`, `rms_norm`, `rope`, `attention`, `attention_kv` |
 | `reshape` (and `flatten`, `unflatten`), `permute`, `concat`, `transpose(x)` | `reshape`, `permute_dims`, `concat` |
 | `argmax`, `intdiv` | skein-std's argmax pattern (ggml's `argmax`), `floor_divide` of `a - fmod(a, b)` |
-| a statement `foreach`'s yields | stacked and passed to the enclosing loop (keyed: the loop axes merged) |
+| a statement `foreach`'s yields | stacked and passed to the enclosing loop |
 | `x[i] = rows` along the first axis | `update_slice` (one position known when building), `set_rows` (positions from the data) |
 
 On the conformance suite (round 73), every target gives the same picture, the Mac's ggml-metal included:

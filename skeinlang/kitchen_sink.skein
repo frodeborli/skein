@@ -94,7 +94,7 @@ let some = 1;
 foreach (zeros([3], i64) as z) {
     let some = 6;                          // a new variable in the loop body's scope
     some = some + 1;
-}                                          // [pending] a statement foreach with no effect at all: an error?
+}                                          // [planned] a statement foreach with no effect at all: a warning
 // some is 1 here.
 // Declaring a name twice in one scope is a load error; using a name above a later declaration of it in the same
 // scope is a load error (a name means one thing per scope). Shadowing across scopes, standard-library names
@@ -107,7 +107,7 @@ let m1 = std.max(zeros([3], f32));         // std. always reaches the standard l
 
 
 // ============================================================================================================
-// 5. Types, dtypes and annotations                                                       [v1] [planned] [pending]
+// 5. Types, dtypes and annotations                                                       [v1] [planned]          
 // ============================================================================================================
 
 // dtypes: bool i8 i16 i32 i64 u8 u16 u32 u64 f16 bf16 f32 f64 (plus the quantised storage types of checkpoints)
@@ -195,18 +195,18 @@ let lin = linspace(0.0, 1.0, 11, f32);     // floats: you state the count and, a
 
 
 // ============================================================================================================
-// 8. Indexing and views                                                             [v1] [r75] [planned] [pending]
+// 8. Indexing and views                                                             [v1] [r75] [planned]          
 // ============================================================================================================
 
 let t = zeros([5, 4, 3], f32);
 let row = t[0];                            // one integer index along the first axis: shape (4, 3)
 let el = t[0][1][2];                       // one bracket per axis
-let rows = t[0 to 2];                      // an integer tensor as index: rows 0, 1, 2 (a view: affine)
+let topRows = t[0 to 2];                      // an integer tensor as index: rows 0, 1, 2 (a view: affine)
 let picks = t[[4, 0, 0]];                  // any rows, any order, repeats: a gather, shape (3, 4, 3)
 // A bracket takes a single integer or a 1-axis integer tensor ([planned]: a 2-axis index tensor is an error;
 // a batched lookup is foreach (ids as row) => table[row]). An index never broadcasts: it gathers.
 t[0] = zeros([4, 3], f32);                 // writing through a bracket: t = std.put(t, 0, ...)
-t[0 to 4 step 2] = 1.0;                    // [pending] assignment broadcasting the value to the selection
+t[0 to 4 step 2] = 1.0;                    // [planned] assignment broadcasts the value to the selection
 // Offsets start at 0 and count forward: a negative position or axis is out of bounds (t[-1], t.from(-1),
 // axis: -1 all fail). Counting from the end is arithmetic: t[length(t) - 1] or t.lastElement().
 
@@ -272,7 +272,7 @@ if (count > 3) { count = 0; }
 
 
 // ============================================================================================================
-// 11. foreach                                                                      [v1] [r75] [planned] [pending]
+// 11. foreach                                                                      [v1] [r75] [planned]          
 // ============================================================================================================
 
 let xs = zeros([6], f32);
@@ -326,19 +326,19 @@ let mixed = foreach (zeros([2, 2, 5], f32) as l1) {        // per l1: its last r
 // zeros' size isn't known at build time, since i is a run-time value inside a parallel body), and every yield into
 // one expression foreach has the same shape and dtype ("can't yield tensors of different shapes").
 
-// Keyed yields: the key chooses the slot; a reduction combines equal keys.
+// [planned] No keyed yields (removed for now): positions are written through brackets. Inside a parallel foreach,
+// x[k] op= v (and the other reduction shapes) reduces into position k and repeated positions combine; x[k] = v with a
+// repeated position is a run error. The target's size and starting values are written out.
 let tokens = i64([1, 3, 3, 0]);
-let hist = foreach (tokens as tok) { yield tok => 1; }.sum(5);       // scatter-add: [1, 1, 0, 2, 0]
-let best = foreach (zip(tokens, xs.first(4)) as [cls, v]) { yield cls => v; }.max(5);
-let inv = foreach (i64([2, 0, 1]) as i => p) { yield p => i; }.put(3);   // inverse permutation: [1, 2, 0]
-// .put: two values for one key, or a slot no key reaches, is a run error.
-let low = foreach (zip(tokens, xs.first(4)) as [cls, v]) { yield cls => v; }.min(5);
-let woven = foreach (zip(xs.first(3), ys.first(3)) as i => [x, y]) {   // computed keys, parenthesised
-    yield (2 * i) => x;
-    yield (2 * i + 1) => y;
-}.put(6);
-// [pending] renamed .scatterSum(n) .scatterMax(n) .scatterMin(n) .scatter(n), so they stop sharing names
-// with the ordinary reductions.
+let hist = zeros([5], i64);
+foreach (tokens as tok) { hist[tok] += 1; }                  // a histogram: [1, 1, 0, 2, 0]
+let inv = zeros([3], i64);
+foreach (i64([2, 0, 1]) as i => p) { inv[p] = i; }           // inverse permutation: [1, 2, 0]
+let woven = zeros([6], f32);
+foreach (zip(xs.first(3), ys.first(3)) as i => [x, y]) {     // computed positions
+    woven[2 * i] = x;
+    woven[2 * i + 1] = y;
+}
 
 
 // ============================================================================================================
@@ -354,10 +354,8 @@ foreach (xs as x) { if (x < smallest) { smallest = x; } }  // the if form: a red
 // Recognised shapes: s op= e, s = s op e, s = e op s (op: + * & | ^), s = maximum/minimum(s, e) in either order,
 // if (e > s) { s = e; } with > >= < <=; s appears once, e doesn't read s, nothing else in the loop reads s.
 // Names never matter: only the shape of the code.
-let counts = zeros([5], i64);
-foreach (tokens as tok) { counts[tok] += 1; }             // a reduction into position tok: duplicates combine
 let peak = full([5], -inf, f32);
-foreach (zip(tokens, xs.first(4)) as [tok, v]) { peak[tok] = maximum(peak[tok], v); }
+foreach (zip(tokens, xs.first(4)) as [tok, v]) { peak[tok] = maximum(peak[tok], v); }   // per-position maximum
 let dropped = 0;
 let kept = foreach (xs as x) { if (x > 0) { yield x; } else { dropped += 1; } };   // yields and a reduction
 

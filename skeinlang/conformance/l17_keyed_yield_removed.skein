@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// keyed yields were removed (round 77): yield k => v is a parse error pointing to brackets
+//! error parse 5:41 yield k => v: keyed yields were removed (round 77); write positions through brackets: x[k] += v (or x[k] = v, x[k] = maximum(x[k], v)) inside a parallel foreach, x declared before the loop with its size and starting values
+skein 1;
+f(xs) => foreach (xs as i => x) { yield i => x; }.sum(3);
+1

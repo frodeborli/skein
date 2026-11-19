@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// examples/foreach_all.skein is a catalogue: it calls functions it does not define (expertOutput, rmsNorm, attention, ...), so it fails
-// to load; its first error. Every variation in it runs as its own case (fe01 .. fe30).
+// examples/foreach_all.skein, a catalogue of foreach (round 77: in the current language, every name declared before its use, no keyed
+// yields): it loads and runs; its value is causalMask(8). Every variation in it runs as its own case (fe01 .. fe30; FlashAttention: fl01).
 //! run ../examples/foreach_all.skein
-//! error load 61:22 unknown function 'expertOutput'
+//! expect = np.where(np.arange(8)[None, :] <= np.arange(8)[:, None], 0.0, -np.inf)

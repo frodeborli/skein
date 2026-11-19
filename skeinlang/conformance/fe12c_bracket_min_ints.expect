@@ -4,5 +4,5 @@ input rows f32 2 6 2 : 0.0 -1.0 2.0 -3.0 4.0 -5.0 6.0 -7.0 8.0 -9.0 10.0 -11.0
 output lo i32 1 5 : -2 4 2147483647 -6 2147483647
 output hi i32 1 5 : 7 4 -2147483648 9 -2147483648
 output best f32 2 4 2 : 8.0 -9.0 6.0 -7.0 -inf -inf 10.0 -5.0
-output any bool 1 4 : 1 1 0 1
-output all bool 1 4 : 0 1 1 0
+output anyIn bool 1 4 : 1 1 0 1
+output allIn bool 1 4 : 0 1 1 0

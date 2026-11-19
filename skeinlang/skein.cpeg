@@ -21,8 +21,8 @@
 #                                             sequential: "sequential" or null; key: a name or null; ref: "&" or null;
 #                                             value: a name or a list of bind nodes; merge: list of merge_rule or null
 #   merge_rule  name, rule                    s: (a, b) => …   (the state variable and how two partial states combine)
-#   yield       key, value                    yield e;  yield k => e;   key: null for a plain yield (k is a unary-level expression;
-#                                             parenthesise arithmetic: yield (2 * i) => e;)
+#   yield       key, value                    yield e;   (yield k => e; parses only to be reported: keyed yields were removed in
+#                                             round 77, the loader's parse error points to brackets, x[k] += v)
 #   assign      op, target, value             x = e;  total += x;  s.m = e;  x = y = 2 (right to left)
 #                                             op: = += -= *= /= %= **= &= |= ^= <<= >>=; target: a postfix expression
 #                                             (name, field, index), checked by the checker
