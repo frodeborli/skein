@@ -1592,6 +1592,10 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 	rp.params.clear();
 	for (sk_expr *p : b->params) rp.params.push_back(p->tensor);
 	if (placement_requested(g->options)) {
+		/* a host callback: the placer's stages cannot run it; the graph runs in parts around it (control.cpp), each part placed (round 77:
+		 * SkeinLang's host steps on a ggml device that needs reference:cpu as well failed here with "callback() has no decomposition") */
+		for (uint32_t i = 0; i < b->prog->p.nsteps; i++)
+			if (b->prog->p.steps[i].op == SKOP_CALLBACK) { tl_ctl_unclaimed = true; return fail(SK_E_UNSUPPORTED, "callback(): the placer runs the graph in parts around it"); }
 		be = &placer_rec;   /* several targets: the placer runs the stages (and decomposes per stage) */
 		/* placed for each shape (placement_specialises()), on devices of one backend: the named operations that backend does not claim decomposed for
 		 * these shapes first, as for one device (a stage decomposes from the program's expressions, which keep the symbolic sizes) */

@@ -375,6 +375,14 @@ struct Interp {
 
 	Ref constant(const Ten &t)
 	{
+		DLManagedTensorVersioned *dl = dl_of(t);
+		sk_expr *e = nullptr;
+		if (sk_constant(ctx, dl, &e) != SK_OK) { dl->deleter(dl); bld::raise_last(); }
+		return Ref(e);
+	}
+	/* a host tensor as a DLPack tensor (read only; its deleter frees it) */
+	DLManagedTensorVersioned *dl_of(const Ten &t)
+	{
 		DLHold *h = new DLHold;
 		memset(&h->t, 0, sizeof h->t);
 		h->shape = t.shape;
@@ -387,8 +395,39 @@ struct Interp {
 		h->t.dl_tensor.ndim = (int32_t)t.shape.size();
 		sk_dtype_to_dlpack((sk_dtype)t.dt, &h->t.dl_tensor.dtype);
 		h->t.dl_tensor.shape = h->shape.empty() ? nullptr : h->shape.data();
+		return &h->t;
+	}
+
+	/* ---- host steps (round 77): an operation no backend has (bitcast, fma in one rounding, a filter's rows compacted) runs on the host
+	 * inside the lowered graph as a callback (sk_callback: the graph runs in parts around it), exactly as interpreted ---- */
+	struct HostFn { std::function<Ten(const std::vector<Ten> &)> f; Interp *self; };
+	static sk_status host_cb(void *ud, const DLManagedTensorVersioned *const *in, size_t n, DLManagedTensorVersioned **out, size_t nout)
+	{
+		HostFn *h = (HostFn *)ud;
+		try {
+			std::vector<Ten> ts;
+			for (size_t k = 0; k < n; k++) ts.push_back(h->self->copy_out(in[k]));
+			out[0] = h->self->dl_of(h->f(ts));
+		} catch (...) { return SK_E_INTERNAL; }
+		(void)nout;
+		return SK_OK;
+	}
+	/* the step's one result: dtype dt, rank ndim (-1: the first operand's shape) of the sizes dims (-1: known only when it runs) */
+	Ref host_step(const std::vector<Ref> &ops, int dt, int ndim, const std::vector<int64_t> &dims, const std::function<Ten(const std::vector<Ten> &)> &f)
+	{
+		sk_callback_def d;
+		memset(&d, 0, sizeof d);
+		d.fn = host_cb; d.user_data = new HostFn{ f, this }; d.free_user_data = [](void *u) { delete (HostFn *)u; }; d.noutputs = 1;
+		sk_dtype odt = (sk_dtype)dt;
+		int32_t nd = ndim;
+		std::vector<sk_dim> sd(dims.size());
+		for (size_t k = 0; k < dims.size(); k++) { sd[k].value = dims[k]; sd[k].symbol = nullptr; sd[k].name = nullptr; }
+		const sk_dim *pd = sd.data();
+		d.output_dtypes = &odt; d.output_ndims = &nd; d.output_dims = ndim >= 0 ? &pd : nullptr;
+		std::vector<sk_value> v(ops.size());
+		for (size_t k = 0; k < ops.size(); k++) { v[k].kind = SK_VALUE_EXPR; v[k].u.expr = ops[k].p; }
 		sk_expr *e = nullptr;
-		if (sk_constant(ctx, &h->t, &e) != SK_OK) { dl_delete(&h->t); bld::raise_last(); }
+		if (sk_callback(ctx, &d, v.data(), v.size(), &e, 1) != SK_OK) { delete (HostFn *)d.user_data; bld::raise_last(); }
 		return Ref(e);
 	}
 
@@ -1247,7 +1286,31 @@ struct Interp {
 		if (f == "isInf") { only(at, f, a, 1, 1, {}); Value x = floatish(a.pos[0]); return prim(at, { x }, [&](std::vector<Opd> &o) { return B->equal(B->where(B->less(o[0], Opd(0.0)), B->un("neg", o[0]), o[0]), Opd(INFINITY)); }); }
 		if (f == "fma") {
 			only(at, f, a, 3, 3, {});
-			for (const Value &v : a.pos) if (v.t == Value::Tensor && v.ten.sym) not_lowered(at, "fma(): libskein's core has no fused multiply-add (one rounding)");
+			bool sym = false;
+			for (const Value &v : a.pos) if (v.t == Value::Tensor && v.ten.sym) sym = true;
+			if (sym) {   /* (no backend has a one-rounding fma: a host step on the operands in their common dtype and shape) */
+				return prim(at, { a.pos[0], a.pos[1], a.pos[2] }, [&](std::vector<Opd> &o) {
+					Ref s = B->add(B->add(o[0], o[1]), o[2]);
+					sk_expr_info si; sk_expr_get_info(s.p, &si);
+					int dt = (int)si.dtype;
+					if (!is_float(dt)) fail("build", at, std::string("fma() needs floats, got ") + dt_short(dt));
+					std::vector<int64_t> dims;
+					for (int k = 0; k < si.ndim; k++) dims.push_back(si.dims[k].value);
+					std::vector<Ref> xs;
+					for (Opd &op : o) {
+						if (op.e.p) { Ref c = B->cast(op, (sk_dtype)dt); xs.push_back(bcast(c, dims)); }
+						else { bld::Items it; for (int64_t d : dims) it.push_back(bld::Item(d)); xs.push_back(B->full(it, op, (sk_dtype)dt)); }
+					}
+					return host_step(xs, dt, -1, {}, [dt](const std::vector<Ten> &in) {
+						Ten r = make(dt, in[0].shape);
+						for (int64_t k = 0; k < r.n(); k++) {
+							if (dt == SK_FLOAT32) setd(r, k, std::fmaf((float)getd(in[0], k), (float)getd(in[1], k), (float)getd(in[2], k)));
+							else setd(r, k, std::fma(getd(in[0], k), getd(in[1], k), getd(in[2], k)));
+						}
+						return r;
+					});
+				});
+			}
 			/* in one rounding: the common dtype and shape first (by the reference's own promotion and broadcasting), then fma per element */
 			Value s = prim(at, { a.pos[0], a.pos[1], a.pos[2] }, [&](std::vector<Opd> &o) { return B->add(B->add(o[0], o[1]), o[2]); });
 			Ten shape = s.t == Value::Tensor ? s.ten : materialise(s);
@@ -1312,8 +1375,11 @@ struct Interp {
 			const Ten &t = a.pos[0].ten;
 			int dt = a.pos[1].dt;
 			if (esize(dt) != esize(t.dt)) fail("build", at, std::string("bitcast() between dtypes of different sizes: ") + dt_short(t.dt) + " and " + dt_short(dt));
-			if (t.sym) not_lowered(at, "bitcast(): libskein's core has no bitcast operation");
 			Ten r = t; r.dt = dt; r.affine = Ten::Affine();
+			if (t.sym) {   /* (libskein's core has no bitcast: a host step, the bytes kept) */
+				r.sym = host_step({ t.sym }, dt, -1, {}, [dt](const std::vector<Ten> &in) { Ten o = in[0]; o.dt = dt; return o; });
+				r.host = nullptr; r.known = false;
+			}
 			return Value::tensor(r);
 		}
 		if (int dt = dt_of_name(f); dt >= 0) { only(at, f, a, 1, 1, {}); return convert(at, a.pos[0], dt); }
@@ -1444,7 +1510,13 @@ struct Interp {
 			if (x.t != Value::Tensor || x.ten.shape.empty()) fail("build", at, "compress() needs a tensor of at least one dimension");
 			if (mask.t != Value::Tensor || mask.ten.dt != SK_BOOL || mask.ten.shape.size() != 1 || mask.ten.shape[0] != x.ten.shape[0])
 				fail("build", at, "compress(mask) needs a 1-d Bool mask as long as the first axis (" + std::to_string(x.ten.shape[0]) + "), got " + describe(mask));
-			if (mask.ten.sym) not_lowered(at, "compress() by a mask computed from the data (its length depends on the data)");
+			if (mask.ten.sym) {   /* (round 77: its rows under a mask, as a filter's result is: reductions read the mask, a result is compacted after the run) */
+				if (!x.ten.batch.empty() || !mask.ten.batch.empty() || x.ten.mask) not_lowered(at, "compress() by a mask from the data inside a loop or of a filtered tensor");
+				Ten r = to_sym(x.ten);
+				r.mask = to_sym(mask.ten).sym;
+				r.affine = Ten::Affine(); r.known = false; r.host = nullptr;
+				return Value::tensor(r);
+			}
 			std::vector<int64_t> pos;
 			for (int64_t i = 0; i < x.ten.shape[0]; i++) if (mask.ten.data()[i]) pos.push_back(i);
 			return Value::tensor(take_axis_any(x.ten, 0, pos));
@@ -4076,8 +4148,16 @@ struct Interp {
 		}
 		std::vector<std::pair<std::string, HostTensor>> out;
 		for (size_t k = 0; k < L.nout; k++) {
-			if (is_state[k]) continue;
+			if (is_state[k] || L.names[k].compare(0, 6, "#mask:") == 0) continue;
 			HostTensor h; h.dtype = got[k].dt; h.shape = got[k].shape; h.data = *got[k].buf;
+			if (k + 1 < L.nout && L.names[k + 1] == "#mask:" + L.names[k]) {   /* a filter's result: the rows where its mask holds, in order */
+				const Ten &m = got[k + 1];
+				int64_t rows = h.shape.empty() ? 0 : h.shape[0];
+				size_t rb = rows ? h.data.size() / (size_t)rows : 0, q = 0;
+				for (int64_t r = 0; r < rows && r < m.n(); r++) if (m.data()[r]) { memmove(h.data.data() + q * rb, h.data.data() + (size_t)r * rb, rb); q++; }
+				h.data.resize(q * rb);
+				h.shape[0] = (int64_t)q;
+			}
 			out.push_back({ L.names[k], h });
 		}
 		return out;
@@ -4093,7 +4173,17 @@ struct Interp {
 	void flatten_sym(Node *at, const std::string &name, const Value &v, std::vector<std::pair<std::string, Ten>> &out)
 	{
 		switch (v.t) {
-		case Value::Tensor: if (v.ten.mask) not_lowered(at, "a conditional yield as a result (a filter: its length depends on the data)"); out.push_back({ name, v.ten }); return;
+		case Value::Tensor: {
+			if (!v.ten.mask) { out.push_back({ name, v.ten }); return; }
+			/* a filter as a result (round 77): its rows and the mask, an output of its own; the rows where it holds are compacted in order on
+			 * the host after the run (the result's length depends on the data) */
+			if (!v.ten.batch.empty()) not_lowered(at, "a conditional yield as a result inside a loop");
+			Ten c = v.ten;
+			c.mask = Ref();
+			out.push_back({ name, c });
+			out.push_back({ "#mask:" + name, of_expr(v.ten.mask, 0) });
+			return;
+		}
 		case Value::Num: case Value::Boolw: out.push_back({ name, materialise(v) }); return;
 		case Value::Rec: for (auto &kv : *v.rec) flatten_sym(at, name.empty() ? kv.first : name + "." + kv.first, kv.second, out); return;
 		case Value::Arr: for (size_t i = 0; i < v.arr->size(); i++) flatten_sym(at, name.empty() ? std::to_string(i) : name + "." + std::to_string(i), (*v.arr)[i], out); return;

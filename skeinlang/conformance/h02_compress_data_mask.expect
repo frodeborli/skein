@@ -1,0 +1,4 @@
+input p f32 1 4 : 0.0 2.0 -1.0 5.0
+output c f32 1 2 : 2.0 5.0
+output s f32 0 : 7.0
+output m f32 0 : 5.0

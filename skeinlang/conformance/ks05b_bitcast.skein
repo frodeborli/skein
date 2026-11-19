@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// kitchen_sink.skein section 5: bitcast reinterprets the bits (same size), no conversion (not lowered yet: libskein has no bitcast)
+// kitchen_sink.skein section 5: bitcast reinterprets the bits (same size), no conversion (round 77: lowered as a host step, libskein having no bitcast)
 //! expect = np.array([1065353216], dtype=np.uint32)
 skein 1;
 bitcast(f32([1]), u32)

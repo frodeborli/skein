@@ -21,6 +21,10 @@ It reads like PHP and C: `let`, `foreach`, `yield`, `if`, `=>`, `[k => v]`-style
   see is missing (of a literal, of a `let` of one, of such a record's field, of an imported JSON document) is a load error, read or
   assigned, with the closest field ("did you mean …") or a few of them; otherwise a build error. Assignment never adds a field. A
   computed string in brackets reads no field (an error). `has(r, "k")` is a Bool, known when loading for a record the checker sees.
+  **A record literal takes keys that are not names** as literal strings (round 77): `{ "rope-type": "linear", dim: 128 }`, read with
+  the same literal string (`r["rope-type"]`) under the same load-time checks as imported JSON. A string key that is a name is that
+  field (`{ "dim": 1 }.dim` is 1); one field declared twice (`{ dim: 1, "dim": 2 }`) is a load error (`j19`, `j20`, `j21`). A field
+  read error points at the field's name, underlined.
 - **A JSON file is source** (Frode, 2026-11-19, replacing the maps and boxes of earlier that day): `use "config.json" as cfg;` makes
   the document a record named `cfg`, as if written as a record literal at the `use` (TypeScript's `resolveJsonModule`). Numbers are
   weak literals, an int or a float as written (`28`, `28.0`, `1e-6`); strings, `true`/`false` and nested objects are strings, Bools
@@ -54,8 +58,12 @@ It reads like PHP and C: `let`, `foreach`, `yield`, `if`, `=>`, `[k => v]`-style
   - A name may be declared in an inner scope that an outer scope already has: it shadows it until the scope ends, with no warning,
     standard-library names included (`let max = 3;` is fine; `std.max(x)` still reduces). New standard-library functions therefore
     never break existing recipes.
-  - Calling a name that a non-function shadows is an error naming the shadowing declaration: at load time when the declaration is
-    obviously not a function (a number, a string, an array, a record, a loop's value), otherwise when building.
+  - **A function is a variable** (Frode, round 77: "A variable can hide a variable in an enclosing scope, and a function is a
+    variable"). Calling a name that a non-function hides is an error naming the hiding declaration, in the one format: "rows is not a
+    function here: the variable declared at 6:1 hides it", at load time when the declaration is obviously not a function (a number, a
+    string, an array, a record, a loop's value), otherwise when building. `x.f(a)` looks `f` up the same way: a local `let rows = …`
+    makes `x.rows()` in its scope that error, and `std.rows(x)` still calls the standard library's (`l67`, `l68`, `l69`; this settles
+    the r75 `step` question the same way).
 - Calls always have parentheses. `x.f(a)` means `f(x, a)` for whatever `f` is in scope (built-in, standard library or yours), named
   arguments included: `scores.max(axis: 1)` is `max(scores, axis: 1)`. A dot without parentheses is a record field or one of the two
   tensor properties, `x.shape` (the sizes, a weak integer tensor as the literal `[5, 4, 3]` is) and `x.dtype` (round 76: there is no
@@ -68,8 +76,10 @@ It reads like PHP and C: `let`, `foreach`, `yield`, `if`, `=>`, `[k => v]`-style
 - **A file starts with the language version it was written for: `skein 1;`.** It is required: a file without it, or with a version the
   compiler doesn't know, is a load error. The compiler keeps that version's behaviour for the file.
 - `if (c) { … } else { … }` is an expression; `c ? a : b` too. An `if` without `else` is a statement: using it as a value is a load
-  error (it has no value when the condition is false). An `if` known at build time chooses structure; one known only at run time
-  is evaluated as written: only the taken branch counts. A Bool tensor as the condition is a build error: "a tensor has no truth
+  error (it has no value when the condition is false). An `if` known at build time chooses structure: only the branch it takes is
+  built (`s62`). One decided by the data has **both branches in the build** (round 77): a position known at build time is checked in
+  either branch, taken or not, and the interpreter reports the same build error as the lowered build (`b44`); at run time only the
+  taken branch counts (the other's run errors never happen). A Bool tensor as the condition is a build error: "a tensor has no truth
   value: use all(), any() or ?:" (a 0-d one from the data is a run-time condition). The compiler may compute both branches and select (when that is invisible:
   reads inside a branch are guarded, so `if (i < n) { x[i] }` never reads out of bounds) or branch for real; it never assumes it may,
   for operations that depend on how neighbouring invocations execute (see "Room for graphics"). `explain()` shows which it chose.
@@ -324,8 +334,10 @@ A `foreach` always has a body: a block, or `=> e`, which is sugar for `{ yield e
   into tiles of `t`, `x.tiles(a, b)` the first two into `a × b` tiles, in row-major order (the key of a tile is its position in that
   order); a length that is not a multiple of the tile is a build error (no partial tiles).
 - **The yield's shape comes from building the body once** (round 76, replacing round 70's "an empty result is `[0]`"): a loop over no
-  elements keeps its trailing sizes, `foreach (0 to -1 as i) => zeros([3], f32)` is `(0, 3)`. (Interpreted, the body is built on an
-  element of zeros; a filter whose condition rejects that element still gives `[0]`.)
+  elements keeps its trailing sizes, `foreach (0 to -1 as i) => zeros([3], f32)` is `(0, 3)`. Round 77: so does a filter that keeps
+  nothing, of the yield's dtype: the body is built symbolically (both branches of an `if` on the data yield), the result is
+  `[0, ...the yielded element's shape]`: a scalar yield gives `[0]`, a `[d]` yield `[0, d]`, nested empty results keep every trailing
+  size (`[2, 0, 3]`, `[0, 3, 3]`) (`s63`, `s64`, `s65`).
 - A body may both `yield` and update reductions (count what a filter dropped while yielding what it kept).
 - **Reading part of a parallel foreach's result computes only that part.** A cost guarantee (Frode, 2026-11-19): `xs.first(2)` of
   `let ys = foreach (xs as x) { yield f(x); };` computes `f` of two elements, whatever the length of `xs`. It holds for every reading
@@ -472,10 +484,14 @@ These rules come from Markini (`~/dev/markini/docs/SEMANTICS.md`), adapted to a 
                 ^
   ```
   No per-case message composition and no provenance tracing. Errors move to it as they are touched (round 76: indexing, field reads
-  of a value that is not a record with that field, `has`, operands that don't mix).
+  of a value that is not a record with that field, `has`, operands that don't mix; round 77: load-time field reads, a name a variable
+  hides, a field declared twice, warnings).
 - **A built program is valid only for the exact bytes of its sources and imports**, JSON included: a build cache's key is their
   hash; other bytes mean a new build (or an error when only the built program is available). (No SkeinLang build cache exists yet:
   every load reads the files.)
+- **Warnings** (round 77) are diagnostics in the same format (location, source line, the construct underlined) that never fail a
+  build: `load warning: f.skein:8:5: this foreach has no effect: …`. The first: a statement `foreach` with no effect at all (it yields
+  nothing, changes no variable declared outside it, writes nothing back and asserts nothing) (`w01`, `w02`).
 - **Errors come in four phases**, each with file, line and column (of the construct that fails: a call's or method's name, an
   operator, a bracket, a loop's `foreach`; a `yield`'s value or key), and a later phase never starts while an earlier one has errors:
   1. **Parse:** syntax the grammar doesn't accept.

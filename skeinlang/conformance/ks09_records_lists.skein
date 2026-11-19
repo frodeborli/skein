@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // kitchen_sink.skein section 9, records and lists: fields, a list of strings, records holding lists, list literals that are tensors
-// (weak int, weak float, 2-axis) or lists (different shapes or kinds), all([]), a block expression, a function kept in a record
-//! expect = {"lm": np.float64(-np.inf), "n1": np.bool_(True), "w0": np.zeros(2, dtype=np.float32), "ints": np.arange(4), "floats": np.arange(4.0), "grid": np.array([[1, 2], [3, 4]]), "nm": np.int64(2), "noType": np.bool_(True), "blk": np.int64(2), "stepped": np.int64(4), "byte": np.uint8(108), "bytes": np.array([105, 110, 101], dtype=np.uint8)}
+// (weak int, weak float, 2-axis) or lists (different shapes or kinds), all([]), a block expression, a function kept in a record; a key that is not a name (round 77)
+//! expect = {"lm": np.float64(-np.inf), "n1": np.bool_(True), "w0": np.zeros(2, dtype=np.float32), "ints": np.arange(4), "floats": np.arange(4.0), "grid": np.array([[1, 2], [3, 4]]), "nm": np.int64(2), "noType": np.bool_(True), "blk": np.int64(2), "stepped": np.int64(4), "byte": np.uint8(108), "bytes": np.array([105, 110, 101], dtype=np.uint8), "ropeKind": np.bool_(True), "dim": np.int64(128)}
 skein 1;
 let state = { m: -inf, l: 0.0, acc: zeros([4], f32) };
 let names = ["full_attention", "sliding_attention"];
 let nested = { layers: [{ w: zeros([2], f32) }, { w: ones([2], f32) }] };
 let mixedList = [zeros([2], f32), "name"];
 let byte = "linear"[0];
+let hyphen = { "rope-type": "linear", dim: 128 };
+let ropeKind = hyphen["rope-type"];
 let ops = { next: (x) => x + 1 };
 { lm: state.m, n1: names[1] == "sliding_attention", w0: nested.layers[0].w, ints: [0, 1, 2, 3], floats: [0, 1.0, 2, 3], grid: [[1, 2], [3, 4]],
-  nm: length(mixedList), noType: all([]), blk: { let a1 = 1; a1 + 1 }, stepped: (ops.next)(3), byte: byte, bytes: "linear"[1 to 3] }
+  nm: length(mixedList), noType: all([]), blk: { let a1 = 1; a1 + 1 }, stepped: (ops.next)(3), byte: byte, bytes: "linear"[1 to 3], ropeKind: ropeKind == "linear", dim: hyphen.dim }

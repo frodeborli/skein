@@ -84,9 +84,9 @@ Sharing the walk means the lowering reports the interpreter's load and build err
   that its condition never holds when the program runs: `if (i < n) { x[i] }` is safe.
 - **Conditional yields** carry a mask. `sum`, `max`, `min` and `mean` consume them: masked-out elements are the reduction's identity,
   and nothing is compacted.
-  - A **standalone filter**, whose length depends on the data, is not lowered. That was the choice between a host round-trip and an
-    error; the error is clear (`not lowered yet: a conditional yield as a result ...`).
-  - The same holds for `compress` by a mask computed from the data.
+  - A **filter as a result** (round 77; before, an error): its rows and its mask are outputs of the graph, and the rows where the mask
+    holds are compacted in order on the host after the run. `compress` by a mask from the data is the same masked value. A filter
+    whose length the rest of the graph needs (indexing it, a filter inside a loop's yields) is still not lowered.
 - **Function values, lambdas, records, arrays, strings** are build-time values; calls are inlined. Loops over arrays are unrolled at
   build time.
 - **The standard library's named operations** (below): a call of `silu`, `softmax`, `rmsNorm`, `rope` or `attention` from `std.skein`
@@ -118,12 +118,12 @@ Sharing the walk means the lowering reports the interpreter's load and build err
 
   | Case | Decision | Why |
   |---|---|---|
-  | standalone filters, `compress` by a mask from the data, indexing a conditional yield | an error, by design | the length depends on the data, and shapes are static |
+  | indexing a conditional yield, a filter yielded by a loop | an error, by design | the length depends on the data, and shapes are static (a filter or `compress` as a result is lowered since round 77: compacted after the run) |
   | sizes, counts, slice bounds and `from` from the data, `zeros` of a data size | an error, by design | the same: a shape from the data |
   | an `if` on data choosing between functions, strings or records of different fields | an error, by design | a graph value has one type; build-time values can't be selected by run-time data |
   | `&` over a view chosen by the data | an error, by design | the view's shape would depend on the data |
-  | `bitcast` | stays in the interpreter | it doesn't meet the feature ledger's bar for a primitive: ONNX has no bitcast (a byte-level `Cast` doesn't exist), and no composition is exact |
-  | `fma` | stays in the interpreter | no ONNX operator; `a * b + c` rounds twice, so a composition would give other values than the definition |
+  | `bitcast` | **a host step** (round 77) | still no core primitive (ONNX has no bitcast, and no composition is exact): an `sk_callback` in the graph, which runs in parts around it |
+  | `fma` | **a host step** (round 77) | still no core primitive (no ONNX operator; `a * b + c` rounds twice, and Float32 through Float64 rounds twice too): an `sk_callback` computing `fmaf`/`fma` |
   | conditional yields in loops over arrays | waits | loops over arrays are unrolled; a mask per unrolled element is possible but no case needs it yet |
   | `zip` of an array and a tensor | waits | the same unrolling question |
   | `x[i] op= v` with an `op` other than `+`, `-`, `max`, `min`, positions from the data or repeating | waits | needs a scatter per operator (`*=`: `scatter_mul`), not in core |
@@ -144,8 +144,8 @@ Sharing the walk means the lowering reports the interpreter's load and build err
 | `&` write-back, `x[i] = v`, `x[i] += v`, `x[i] = maximum(x[i], v)` / `minimum` | `set_rows`, `scatter_add`, `scatter_max` / `scatter_min` |
 | `if` and `?:` on data | both branches, `where` |
 | conditional yields consumed by `sum`/`max`/`min`/`mean` | masks |
-| standalone filters, `compress(mask from data)` | not lowered (length depends on the data) |
-| `bitcast`, `fma` | not lowered (interpreter only, by decision) |
+| a filter (conditional yields) or `compress(mask from data)` as a result | the rows and the mask as outputs; the rows where it holds compacted on the host after the run (round 77) |
+| `bitcast`, `fma` | a host step in the graph (`sk_callback`: the graph runs in parts around it; exact: no backend has a bitcast or a one-rounding fma) (round 77) |
 | functions, lambdas, records, arrays, loops over arrays | inlined / unrolled at build time |
 | `std.skein`'s `silu`, `softmax`, `rmsNorm`, `rope`, `attention`, `attentionKv` | named operations `silu`, `softmax`, `rms_norm`, `rope`, `attention`, `attention_kv` |
 | `reshape` (and `flatten`, `unflatten`), `permute`, `concat`, `transpose(x)` | `reshape`, `permute_dims`, `concat` |

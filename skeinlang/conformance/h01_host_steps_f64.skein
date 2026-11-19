@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// fma and bitcast lowered as host steps (round 77: no backend has a one-rounding fma or a bitcast), of Float64, which a ggml device
+// cannot hold (the graph placed over it and the host as well)
+//! input x = np.array([1.5, -2.25, 3.0])
+//! expect = {"a": np.array([3.25, 6.0625, 10.0]), "b": np.array([1.5, -2.25, 3.0]).view(np.int64)}
+skein 1;
+(x: f64[n]) => { a: fma(x, x, 1.0), b: bitcast(x, i64) }

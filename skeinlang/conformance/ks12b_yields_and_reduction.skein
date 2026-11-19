@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// kitchen_sink.skein section 12: yields and a reduction in one loop (not lowered yet: the yields are a filter)
+// kitchen_sink.skein section 12: yields and a reduction in one loop (round 77: lowered, the filter compacted after the run)
 //! input xs = np.array([0.5, 6.0, -2.0, 7.0, 1.5, 3.0], dtype=np.float32)
 //! expect = {"dropped": np.int64(1), "kept": xs[xs > 0]}
 skein 1;

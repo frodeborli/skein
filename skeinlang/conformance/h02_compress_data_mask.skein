@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// compress by a mask from the data (round 77): lowered as a filter's result is (its rows under the mask; reductions read the mask, the result
+// compacted after the run)
+//! input p = np.array([0.0, 2.0, -1.0, 5.0], dtype=np.float32)
+//! expect = {"c": np.array([2.0, 5.0], dtype=np.float32), "s": np.float32(7), "m": np.float32(5)}
+skein 1;
+(p: f32[n]) => { c: p.compress(p > 0), s: sum(p.compress(p > 0)), m: max(p.compress(p > 0)) }

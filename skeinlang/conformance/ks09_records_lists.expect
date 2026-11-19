@@ -10,3 +10,5 @@ output blk i64 0 : 2
 output stepped i64 0 : 4
 output byte u8 0 : 108
 output bytes u8 1 3 : 105 110 101
+output ropeKind bool 0 : 1
+output dim i64 0 : 128
