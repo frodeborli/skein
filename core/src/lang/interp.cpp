@@ -2793,8 +2793,8 @@ struct Interp {
 	bool same(const Value &a, const Value &b)
 	{
 		if (a.t != b.t) return false;
-		if (a.t == Value::Later) return a.lazy == b.lazy;
 		switch (a.t) {
+		case Value::Later: return a.lazy == b.lazy;
 		case Value::Void: return true;
 		case Value::Num: return a.isint == b.isint && (a.isint ? a.i == b.i : (a.d == b.d || (std::isnan(a.d) && std::isnan(b.d))));
 		case Value::Boolw: return a.b == b.b;
