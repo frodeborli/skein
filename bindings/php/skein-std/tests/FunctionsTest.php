@@ -327,3 +327,16 @@ t('round 56 misuse (tools/fuzz/misuse.php): take_along_axis() out of range, abs(
     close(flat(new Argmin($n)), [1]);
     close(flat(new Argmax(F([1, 3, 3, -2]))), [1]);
 });
+
+t('all() and any() of more than 2^24 elements run on ggml alone (round 73: their Int32 counts could not be proven within 2^24 there, so a Float16 training step, which asks whether 28M gradients are all finite, had no target)', function () {
+    if (!isset(Skein\backends()['ggml'])) return;
+    $n = (1 << 24) + 8;   /* (made in the graph: 2^24 floats in PHP are past the test's memory limit) */
+    $x = new Skein\Concat([new Skein\BroadcastTo(new Input('a', DType::Float32, [1]), [$n - 1]), new Input('b', DType::Float32, [1])], 0);
+    $g = new Graph(['all' => new Cast(new Skein\All(new Skein\IsFinite($x)), DType::Float32), 'any' => new Cast(new Skein\Any(new Skein\Less($x, 0.0)), DType::Float32)]);
+    $p = new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']);
+    $r = array_map(fn($t) => $t->to(Buffers\CpuDevice::get()), $p->compute($g, ['a' => F([1.0], [1]), 'b' => F([1.0], [1])]));
+    check(flat($r[0]) == [1.0] && flat($r[1]) == [0.0], 'all of 2^24 + 8 ones: true, any negative: false; got ' . json_encode([flat($r[0]), flat($r[1])]));
+    $r = array_map(fn($t) => $t->to(Buffers\CpuDevice::get()), $p->compute($g, ['a' => F([1.0], [1]), 'b' => F([-INF], [1])]));
+    check(flat($r[0]) == [0.0] && flat($r[1]) == [1.0], 'one -inf among them: all false, any true; got ' . json_encode([flat($r[0]), flat($r[1])]));
+    check(flat(new Skein\All(F([], [0]))) == [true] && flat(new Skein\Any(F([], [0]))) == [false], 'empty reductions: all true, any false');
+});
