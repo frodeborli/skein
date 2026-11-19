@@ -178,9 +178,10 @@ int dt_of_name(const std::string &n)
 struct Value;
 struct Closure;
 struct KeyedItem;
+struct Lazy;
 
 struct Value {
-	enum T { Void, Num, Boolw, Tensor, Str, Arr, Rec, Fn, Keyed, Zip, DType } t = Void;
+	enum T { Void, Num, Boolw, Tensor, Str, Arr, Rec, Fn, Keyed, Zip, DType, Later } t = Void;
 	bool isint = false;
 	int64_t i = 0;
 	double d = 0;
@@ -192,6 +193,7 @@ struct Value {
 	std::shared_ptr<const std::vector<std::pair<std::string, Value>>> rec;       /* Rec */
 	std::shared_ptr<const Closure> fn;
 	std::shared_ptr<const std::vector<KeyedItem>> keyed;
+	std::shared_ptr<Lazy> lazy;                                                  /* Later: a value not built yet (Interp::eval_lazy) */
 
 	static Value num_i(int64_t v) { Value x; x.t = Num; x.isint = true; x.i = v; x.d = (double)v; return x; }
 	static Value num_d(double v) { Value x; x.t = Num; x.d = v; return x; }
@@ -215,7 +217,7 @@ const char *kind_name(const Value &v)
 	switch (v.t) {
 	case Value::Void: return "no value"; case Value::Num: return "a number"; case Value::Boolw: return "a bool"; case Value::Tensor: return "a tensor";
 	case Value::Str: return "a string"; case Value::Arr: return "an array"; case Value::Rec: return "a record"; case Value::Fn: return "a function";
-	case Value::Keyed: return "keyed yields"; case Value::Zip: return "a zip"; case Value::DType: return "a dtype";
+	case Value::Keyed: return "keyed yields"; case Value::Zip: return "a zip"; case Value::DType: return "a dtype"; case Value::Later: return "a value";
 	}
 	return "?";
 }
@@ -239,6 +241,21 @@ struct Env {
 		for (size_t i = scopes.size(); i-- > 0;) { auto it = scopes[i].find(n); if (it != scopes[i].end()) return &it->second; }
 		return nullptr;
 	}
+};
+
+/* a foreach's result (or a pure block ending in one, or an element-wise function of such) not built yet: reading part of it builds only
+ * that part (Interp::restrict); anything else builds all of it once (Interp::force). It keeps the variables and the loop context of where
+ * it was written */
+struct Lazy {
+	int kind = 0;                       /* 0 a foreach, 1 a block ending in one, 2 an element-wise call */
+	Node *n = nullptr;
+	Env env;
+	std::vector<int64_t> loops;
+	std::vector<Ten> path;
+	int lb = 0;
+	Value f;                            /* 2: the function and its arguments (some of them Later) */
+	std::vector<Value> args;
+	std::shared_ptr<Value> full;        /* built: the whole value */
 };
 
 struct DLHold {
@@ -603,9 +620,11 @@ struct Interp {
 		if (is_builtin(s)) { out = builtin_value(s); return true; }
 		return false;
 	}
+	std::set<std::string> failed_unused;   /* names of unused lets whose value failed to compute (see exec) */
 	Value name(Node *n, Env &env)
 	{
-		if (Value *v = env.find(n->s)) return *v;
+		if (Value *v = env.find(n->s)) return v->t == Value::Later ? force(*v) : *v;
+		if (failed_unused.count(n->s)) fail("run", n, "'" + n->s + "' is an unused value that failed to compute");
 		Value r;
 		if (std_value(n->s, r)) return r;
 		fail("build", n, "unknown name '" + n->s + "'");
@@ -1009,6 +1028,7 @@ struct Interp {
 			if (k == 0) fail("run", at, "step(0): the step must be at least 1");
 			for (int64_t i = 0; i < len; i += k) pos.push_back(i);
 		}
+		if (t.mask) not_lowered(at, f + "() of a conditional yield (its length depends on the data)");   /* (was an uncaught builder error: round 75) */
 		return Value::tensor(take_axis_any(t, ax, pos));
 	}
 
@@ -1355,6 +1375,238 @@ struct Interp {
 			rs[0].start = bld::Bound((int64_t)0); rs[0].stop = bld::Bound(O * len * R);
 			*x = Value::tensor(of_expr(reshape(B->slice(expr_of(nr), rs), cat(outer, root.shape)), D));
 		}
+	}
+
+	/* ---- reading part of a foreach's result computes only that part (pushdown) ----
+	 * A let of a pure foreach (no state, no &, one unkeyed yield per element, or a filter), of a pure block ending in one (a scan whose state
+	 * is the block's own), or of an element-wise function of such values holds it unbuilt (Value::Later). first, last, from, slice, x[i],
+	 * x[a to b], x[ids], firstElement and lastElement of it build the loop over only the elements they read (row k of such a result is
+	 * element k's), through chains of such loops and element-wise calls; a scan only its first k steps, a filter (interpreted) only up to
+	 * its k-th match. Anything else builds the whole value, once */
+	static const std::set<std::string> &reading_forms()
+	{
+		static const std::set<std::string> r = { "first", "last", "from", "slice", "take", "firstElement", "lastElement" };
+		return r;
+	}
+	static const std::set<std::string> &elementwise_fns()
+	{
+		static const std::set<std::string> r = { "add", "subtract", "multiply", "divide", "pow", "fmod", "intdiv", "maximum", "minimum", "exp", "log",
+			"sqrt", "sin", "cos", "tanh", "erf", "sigmoid", "abs", "negative", "logicalNot", "bitwiseNot", "equal", "notEqual", "less", "lessEqual",
+			"greater", "greaterEqual", "logicalAnd", "logicalOr", "bitwiseAnd", "bitwiseOr", "bitwiseXor", "floor", "ceil", "round", "trunc", "where",
+			"isNan", "isInf", "silu" };
+		return r;
+	}
+	bool lazy_loop(const Node *n) { return n->k == K::Foreach && n->pure && !n->flag && (n->one_yield || n->filter); }
+	bool lazy_block(const Node *n) { return n->k == K::Block && n->pure && n->x->one_yield; }
+	/* the element-wise function a call names (its callee a std name or an unshadowed one), or "" */
+	std::string elementwise_callee(Node *n, Env &env)
+	{
+		if (n->k != K::Call) return "";
+		Node *c = n->x;
+		std::string nm;
+		if (c->k == K::Std) nm = c->s;
+		else if (c->k == K::Name && !env.find(c->s) && !(m.std && m.std->funcs.count(c->s))) nm = c->s;
+		if (is_dtype_name(nm)) return nm;
+		return elementwise_fns().count(nm) ? nm : "";
+	}
+	bool could_be_lazy(Node *n, Env &env)
+	{
+		if (n->k == K::Name) { Value *v = env.find(n->s); return v && v->t == Value::Later; }
+		if (lazy_loop(n) || lazy_block(n)) return true;
+		if (!elementwise_callee(n, env).empty()) for (Node *a : n->v) if (a->k != K::NamedArg && could_be_lazy(a, env)) return true;
+		return false;
+	}
+	Value later(int kind, Node *n, Env &env)
+	{
+		auto L = std::make_shared<Lazy>();
+		L->kind = kind; L->n = n; L->env = env; L->loops = loops; L->path = path; L->lb = lb;
+		Value v; v.t = Value::Later; v.lazy = L;
+		return v;
+	}
+	Value eval_lazy(Node *n, Env &env)
+	{
+		if (!opt.pushdown) return eval(n, env);
+		if (n->k == K::Name) { Value *v = env.find(n->s); if (v && v->t == Value::Later) return *v; return eval(n, env); }
+		if (lazy_loop(n)) return later(0, n, env);
+		if (lazy_block(n)) return later(1, n, env);
+		std::string fn = elementwise_callee(n, env);
+		if (fn.empty() || !could_be_lazy(n, env)) return eval(n, env);
+		std::vector<Value> av;
+		bool ok = true;
+		for (Node *a : n->v) {
+			if (a->k == K::NamedArg) { ok = false; break; }
+			av.push_back(eval_lazy(a, env));
+			const Value &v = av.back();
+			if (v.t != Value::Later && !v.weak() && !(v.t == Value::Tensor && v.ten.shape.empty() && v.ten.batch.empty())) ok = false;   /* (only scalars beside) */
+		}
+		Value f;
+		if (is_dtype_name(fn)) { f.t = Value::DType; f.dt = dt_of_name(fn); } else f = builtin_value(fn);
+		if (!ok || n->v.empty()) {
+			for (Value &v : av) if (v.t == Value::Later) v = force(v);
+			return apply_fn(n, f, av);
+		}
+		Value v = later(2, n, env);
+		v.lazy->f = f; v.lazy->args = av;
+		return v;
+	}
+	Value apply_fn(Node *n, const Value &f, std::vector<Value> av)
+	{
+		Args a; a.pos = std::move(av);
+		if (f.t == Value::DType) { only(n, dt_short(f.dt), a, 1, 1, {}); return convert(n, a.pos[0], f.dt); }
+		return call_value(n, f, a);
+	}
+	/* run f in the loop context the value was written in */
+	template <class F> Value in_context(Lazy &L, F f)
+	{
+		std::swap(loops, L.loops); std::swap(path, L.path); std::swap(lb, L.lb);
+		auto back = [&]() { std::swap(loops, L.loops); std::swap(path, L.path); std::swap(lb, L.lb); };
+		try { Value r = f(); back(); return r; } catch (...) { back(); throw; }
+	}
+	Value force(const Value &v)
+	{
+		if (v.t != Value::Later) return v;
+		Lazy &L = *v.lazy;
+		if (L.full) return *L.full;
+		Value r = in_context(L, [&]() {
+			if (L.kind == 2) {
+				std::vector<Value> av;
+				for (const Value &a : L.args) av.push_back(force(a));
+				return apply_fn(L.n, L.f, av);
+			}
+			Env e = L.env;
+			return eval(L.n, e);
+		});
+		L.full = std::make_shared<Value>(r);
+		return r;
+	}
+	/* the rows a reading form takes: a range (start, count, step > 0) or the positions in idx (1-d) */
+	struct Sel { bool range = true; int64_t start = 0, count = 0, step = 1; Value idx; };
+	int64_t later_length(Node *at, const Value &v)
+	{
+		Lazy &L = *v.lazy;
+		if (L.full) return length_of(at, *L.full);
+		if (L.kind == 2) { for (const Value &a : L.args) if (a.t == Value::Later) return later_length(at, a); }
+		Node *loop = L.kind == 0 ? L.n : L.n->x;
+		if (loop->filter) return -1;   /* (its length depends on the data) */
+		return in_context(L, [&]() {
+			Env e = L.env;
+			if (L.kind == 1) { e.scopes.emplace_back(); for (Node *st : L.n->v) exec(st, e); }
+			Value src = eval_lazy(loop->w->x, e);
+			return Value::num_i(src.t == Value::Later ? later_length(at, src) : source(loop->w->x, src).n);
+		}).i;
+	}
+	bool sel_ok(const Value &v, const Sel &s)
+	{
+		Lazy &L = *v.lazy;
+		if (L.full) return true;
+		bool prefix = s.range && s.start == 0 && s.step == 1;
+		if (L.kind == 2) { for (const Value &a : L.args) if (a.t == Value::Later && !sel_ok(a, s)) return false; return true; }
+		Node *loop = L.kind == 0 ? L.n : L.n->x;
+		if (loop->filter) return prefix && !lowering;
+		if ((loop->flag || !loop->state.empty()) && !prefix) return false;   /* (a scan: its first steps) */
+		if (loop->s2.empty() || loop->s2[0] != '#') return prefix;           /* (the element's position read: the same only for a prefix) */
+		return true;
+	}
+	/* the selected rows of a built collection */
+	Value select_rows(Node *at, const Value &v, const Sel &s)
+	{
+		if (v.t == Value::Zip) {
+			std::vector<Value> parts;
+			for (const Value &c : *v.arr) parts.push_back(select_rows(at, c, s));
+			Value z; z.t = Value::Zip; z.arr = std::make_shared<const std::vector<Value>>(parts);
+			return z;
+		}
+		if (v.t == Value::Arr) {
+			std::vector<Value> e;
+			if (s.range) for (int64_t k = 0; k < s.count; k++) e.push_back((*v.arr)[(size_t)(s.start + s.step * k)]);
+			else { Ten ix = materialise(s.idx); for (int64_t k = 0; k < ix.n(); k++) e.push_back((*v.arr)[(size_t)geti(ix, k)]); }
+			return Value::array(e);
+		}
+		Args none;
+		return take(at, v, s.range ? range_value(s.start, s.count, s.step) : s.idx, none);
+	}
+	Value range_value(int64_t a, int64_t cnt, int64_t c)
+	{
+		Ten r;
+		r.dt = SK_INT64; r.shape = { cnt };
+		if (lowering) r.sym = cnt ? B->arange(Opd(a), Opd(a + c * cnt), Opd(c), SK_INT64) : expr_of(make(SK_INT64, { 0 }));
+		else { r = make(SK_INT64, { cnt }); for (int64_t i = 0; i < cnt; i++) ((int64_t *)wdata(r))[i] = a + c * i; }
+		r.affine.loop = -2; r.affine.a = c; r.affine.b = a;
+		return Value::tensor(r);
+	}
+	std::vector<std::string> pushed;   /* explain: the parts read */
+	Value restrict(Node *at, const Value &v, const Sel &s)
+	{
+		Lazy &L = *v.lazy;
+		if (L.full) return select_rows(at, *L.full, s);
+		return in_context(L, [&]() {
+			if (L.kind == 2) {
+				std::vector<Value> av;
+				for (const Value &a : L.args) av.push_back(a.t == Value::Later ? restrict(at, a, s) : a);
+				return apply_fn(L.n, L.f, av);
+			}
+			Env e = L.env;
+			Node *loop = L.n;
+			if (L.kind == 1) { e.scopes.emplace_back(); for (Node *st : L.n->v) exec(st, e); loop = L.n->x; }
+			if (loop->filter) return first_matches(loop, e, s.count);
+			Value src = eval_lazy(loop->w->x, e);
+			Value part = src.t == Value::Later ? restrict(at, src, s) : select_rows(at, src, s);
+			return foreach(loop, e, &part);
+		});
+	}
+	/* a filter's first k matches (interpreted): its elements in order until k of them yielded */
+	Value first_matches(Node *n, Env &env, int64_t k)
+	{
+		Value srcv = eval(n->w->x, env);
+		env.scopes.emplace_back();
+		env.scopes.back()[n->w->s] = srcv;
+		Source src = source(n->w->x, srcv);
+		std::vector<Value> ys;
+		std::vector<Node *> ats;
+		try {
+			for (int64_t i = 0; i < src.n && (int64_t)ys.size() < k; i++) {
+				LoopOut o = run_elements(n, env, src, i, i + 1, nullptr, nullptr);
+				for (size_t j = 0; j < o.yields.size() && (int64_t)ys.size() < k; j++) { ys.push_back(o.yields[j]); ats.push_back(o.yield_ats[j]); }
+			}
+		} catch (...) { env.scopes.pop_back(); throw; }
+		env.scopes.pop_back();
+		return stack_yields(n, ys, srcv, &ats);
+	}
+	/* a reading form f(x, ...) of a Later x: the part built (true), or false (then the whole is built and read as usual) */
+	bool read_part(Node *at, const std::string &f, Args &a, Value &out)
+	{
+		if (!a.named.empty()) return false;
+		const Value &x = a.pos[0];
+		int64_t N = later_length(at, x);
+		auto num = [&](size_t k, int64_t &r) { if (a.pos.size() <= k) return false; const Value &v = a.pos[k]; if (v.t == Value::Num && v.isint) { r = v.i; return true; } if (v.t == Value::Tensor && v.ten.shape.empty() && is_int(v.ten.dt) && !v.ten.sym && v.ten.batch.empty()) { r = geti(v.ten, 0); return true; } return false; };
+		Sel s;
+		bool element = false;
+		int64_t k = 0, c = 0;
+		if (f == "first" && a.pos.size() == 2 && num(1, k) && k >= 0) { if (N >= 0) k = std::min(k, N); s.start = 0; s.count = k; }
+		else if (N < 0) return false;
+		else if (f == "first") return false;
+		else if (f == "last" && a.pos.size() == 2 && num(1, k) && k >= 0) { k = std::min(k, N); s.start = N - k; s.count = k; }
+		else if (f == "from" && a.pos.size() == 2 && num(1, k) && k >= 0) { k = std::min(k, N); s.start = k; s.count = N - k; }
+		else if (f == "slice" && a.pos.size() == 3 && num(1, k) && num(2, c) && k >= 0 && c >= 0) { k = std::min(k, N); s.start = k; s.count = std::min(c, N - k); }
+		else if ((f == "firstElement" || f == "lastElement") && a.pos.size() == 1 && N > 0) { s.start = f == "firstElement" ? 0 : N - 1; s.count = 1; element = true; }
+		else if (f == "take" && a.pos.size() == 2) {
+			const Value &i = a.pos[1];
+			if (num(1, k)) { if (k < 0 || k >= N) return false; s.start = k; s.count = 1; element = true; }
+			else if (i.t == Value::Tensor && i.ten.affine.loop == -2 && i.ten.shape.size() == 1 && i.ten.batch.empty() && i.ten.affine.a > 0) {
+				int64_t cnt = i.ten.shape[0], lo = i.ten.affine.b, hi = lo + i.ten.affine.a * (cnt - 1);
+				if (cnt && (lo < 0 || hi >= N)) return false;
+				s.start = lo; s.count = cnt; s.step = i.ten.affine.a;
+			} else if (i.t == Value::Tensor && i.ten.shape.size() == 1 && is_int(i.ten.dt) && i.ten.batch.empty() && !i.ten.mask) { s.range = false; s.idx = i; s.count = i.ten.shape[0]; }
+			else return false;
+		} else return false;
+		if (!sel_ok(x, s)) return false;
+		Value r = restrict(at, x, s);
+		if (element) { Args none; r = take(at, r, Value::num_i(0), none); }
+		Node *loop = x.lazy->kind == 0 ? x.lazy->n : x.lazy->kind == 1 ? x.lazy->n->x : x.lazy->n;
+		pushed.push_back(f + " at " + std::to_string(at->line) + ":" + std::to_string(at->col) + " built " + (s.range ? std::to_string(s.count) : std::to_string(s.count) + " gathered") +
+			" of " + (N >= 0 ? std::to_string(N) : std::string("?")) + " rows of the " + (x.lazy->kind == 2 ? "element-wise value" : "foreach") + " at " + std::to_string(loop->line) + ":" + std::to_string(loop->col));
+		out = r;
+		return true;
 	}
 
 	/* ---- selections: take (x[i]), put (x[i] = v), scatter (x[i] op= v), slice, length, transpose, argmax, intdiv ---- */
@@ -1943,12 +2195,12 @@ struct Interp {
 		set_state(inorder.state);
 	}
 
-	Value foreach(Node *n, Env &env)
+	Value foreach(Node *n, Env &env, const Value *given = nullptr)
 	{
 		env.scopes.emplace_back();   /* (the hidden source #s, n->w) */
-		try { Value r = foreach_in(n, env); env.scopes.pop_back(); return r; } catch (...) { env.scopes.pop_back(); throw; }
+		try { Value r = foreach_in(n, env, given); env.scopes.pop_back(); return r; } catch (...) { env.scopes.pop_back(); throw; }
 	}
-	Value foreach_in(Node *n, Env &env)
+	Value foreach_in(Node *n, Env &env, const Value *given)
 	{
 		Node *orig = n->w->x;   /* the source as written */
 		Source src;
@@ -1970,7 +2222,7 @@ struct Interp {
 			} else if (root.t == Value::Arr && top == orig) {
 				srcv = root;
 			} else fail("build", orig, std::string("& needs a tensor or an array variable, got ") + kind_name(root));
-		} else srcv = eval(orig, env);
+		} else srcv = given ? *given : eval(orig, env);
 		env.scopes.back()[n->w->s] = srcv;
 		src = source(orig, srcv);
 		if (lowering) {
@@ -2125,9 +2377,25 @@ struct Interp {
 
 	void exec(Node *s, Env &env)
 	{
+		if (s->dead) {   /* nothing uses its value: its run errors do not occur (lowered, nothing reads it: not computed) */
+			size_t nc = checks.size();
+			try { exec_live(s, env); } catch (Error &e) {
+				if (e.d.phase != "run") throw;
+				if (s->k == K::Let) {   /* (its names: read only by other unused values, which then fail too) */
+					if (s->binds.empty()) failed_unused.insert(s->s);
+					for (Node *b : s->binds) failed_unused.insert(b->s);
+				}
+			}
+			checks.resize(nc);
+			return;
+		}
+		exec_live(s, env);
+	}
+	void exec_live(Node *s, Env &env)
+	{
 		switch (s->k) {
 		case K::Let: {
-			Value v = eval(s->x, env);
+			Value v = s->lazy_let ? eval_lazy(s->x, env) : eval(s->x, env);
 			std::map<std::string, int> tvars;
 			bind(s, s->y, v, env, tvars, "the variable");
 			break;
@@ -2226,6 +2494,17 @@ struct Interp {
 			if (f.t != Value::Fn) {
 				if (c->k == K::Name && c->decl) fail("build", c, "'" + c->s + "' is not a function: it is " + describe(f) + " (declared at " + std::to_string(c->decl->line) + ":" + std::to_string(c->decl->col) + ")");
 				fail("build", n, std::string("cannot call ") + kind_name(f));
+			}
+			if (opt.pushdown && !f.fn->builtin.empty() && reading_forms().count(f.fn->builtin) && !n->v.empty() && n->v[0]->k != K::NamedArg && could_be_lazy(n->v[0], env)) {
+				Value x = eval_lazy(n->v[0], env);
+				std::vector<Node *> rest(n->v.begin() + 1, n->v.end());
+				Args a = args(n, env, rest, &x);
+				if (x.t == Value::Later) {
+					Value r;
+					if (read_part(n, f.fn->builtin, a, r)) return r;
+					a.pos[0] = force(x);
+				}
+				return call_value(n, f, a);
 			}
 			Args a = args(n, env, n->v);
 			return call_value(n, f, a);
@@ -2514,6 +2793,7 @@ struct Interp {
 	bool same(const Value &a, const Value &b)
 	{
 		if (a.t != b.t) return false;
+		if (a.t == Value::Later) return a.lazy == b.lazy;
 		switch (a.t) {
 		case Value::Void: return true;
 		case Value::Num: return a.isint == b.isint && (a.isint ? a.i == b.i : (a.d == b.d || (std::isnan(a.d) && std::isnan(b.d))));
@@ -3278,6 +3558,7 @@ struct Interp {
 		std::vector<std::string> names;         /* the outputs, then each run check's two */
 		size_t nout = 0;
 		Node *at = nullptr;
+		std::set<std::string> unread;           /* inputs only unused values read: not the graph's, not bound */
 	} L;
 	void release_lowered() { if (L.gp) sk_graph_release(L.gp); if (L.g) sk_graph_release(L.g); L.gp = L.g = nullptr; }
 
@@ -3292,8 +3573,24 @@ struct Interp {
 		}
 		std::vector<sk_named_expr> ne;
 		for (size_t k = 0; k < L.names.size(); k++) ne.push_back({ L.names[k].c_str(), exprs[k].p });
+		/* the inputs the outputs read (an input only an unused value read is not one of the graph's) */
+		std::set<const sk_expr *> seen, reached;
+		std::vector<const sk_expr *> todo;
+		for (const Ref &r : exprs) todo.push_back(r.p);
+		while (!todo.empty()) {
+			const sk_expr *e = todo.back(); todo.pop_back();
+			if (!seen.insert(e).second) continue;
+			reached.insert(e);
+			sk_expr_info info; sk_expr_get_info(e, &info);
+			for (size_t k = 0; k < info.noperands; k++) { sk_value v; if (sk_expr_operand(e, k, &v) == SK_OK && v.kind == SK_VALUE_EXPR) todo.push_back(v.u.expr); }
+		}
 		std::vector<sk_expr *> ins;
-		for (const Ref &r : inputs) ins.push_back(r.p);
+		L.unread.clear();
+		for (const Ref &r : inputs) {
+			if (reached.count(r.p)) { ins.push_back(r.p); continue; }
+			sk_expr_info info; sk_expr_get_info(r.p, &info);
+			L.unread.insert(info.name ? info.name : "");
+		}
 		if (sk_graph_create(ctx, ne.data(), ne.size(), ins.data(), ins.size(), &L.g) != SK_OK) {
 			const sk_error *e = sk_last_error();
 			fail("run", at, "the lowered program does not build on " + opt.lower + ": " + (e && e->message ? e->message : "failed"));
@@ -3330,6 +3627,7 @@ struct Interp {
 		std::vector<DLManagedTensorVersioned *> held;
 		struct Release { std::vector<DLManagedTensorVersioned *> &h; ~Release() { for (auto *x : h) x->deleter(x); } } rel{ held };   /* (an output may be a view of an input) */
 		for (auto &h : host) {
+			if (L.unread.count(h.first)) continue;   /* (read only by unused values) */
 			held.push_back(host_dl(h.second));
 			sk_binding b; memset(&b, 0, sizeof b);
 			b.name = h.first.c_str(); b.value.kind = SK_VALUE_TENSOR; b.value.u.tensor = held.back();
@@ -3371,6 +3669,9 @@ struct Interp {
 			if (named_used.empty()) msg += " none";
 			for (auto &kv : named_used) msg += " " + kv.first + " " + std::to_string(kv.second);
 			msg += "; brackets in batched loops: " + std::to_string(affine_slices) + " strided slices (affine indices), " + std::to_string(gathers) + " gathers";
+			msg += "; reading part of a foreach's result:";
+			if (pushed.empty()) msg += " none";
+			for (size_t k = 0; k < pushed.size(); k++) msg += (k ? ", " : " ") + pushed[k];
 			if (!opt.states.empty()) {
 				msg += "; states kept on the device:";
 				for (size_t k = 0; k < L.nout; k++) if (is_state[k]) msg += " " + L.names[k] + (into[k] ? " (read there, written into it in place)" : " (from the host this run, kept there after)");

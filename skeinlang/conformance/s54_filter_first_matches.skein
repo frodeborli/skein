@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// the first k matches of a filter compute its condition only up to the k-th match: later elements are not computed (xs[99] below would be
+// a run error). Lowered, first() of a conditional yield is not lowered yet (its length depends on the data; round 75: it was an abort)
+//! input xs = rng.standard_normal(4)
+//! input ids = np.array([0, -1, 2, 99], dtype=np.int64)
+//! expect = xs[[0, 2]]
+skein 1;
+(xs, ids) => foreach (ids as i) { if (i >= 0) { yield xs[i]; } }.first(2)

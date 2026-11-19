@@ -2,6 +2,7 @@
 /* SkeinLang's experimental C ABI (skein.h): check a source, run a script with named tensor inputs. */
 #include "lang.h"
 #include "../core.h"
+#include "../build.h"
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -96,10 +97,11 @@ bool options_of(const char *const *options, size_t noptions, RunOptions &opt, co
 		else if (o == "merge_check=false" || o == "merge_check=0") opt.merge_check = false;
 		else if (o.compare(0, 6, "lower=") == 0) opt.lower = o.substr(6);
 		else if (o == "explain=true" || o == "explain=1") opt.explain = true;
+		else if (o == "pushdown=false" || o == "pushdown=0") opt.pushdown = false;
 		else if (o.compare(0, 7, "policy.") == 0 && o.find('=') != std::string::npos) opt.policy.push_back(o.substr(7));
 		else if (o.compare(0, 5, "bind.") == 0 && o.find('=') != std::string::npos) opt.binds.push_back({ o.substr(5, o.find('=') - 5), o.substr(o.find('=') + 1) });
 		else if (o.compare(0, 6, "state=") == 0 && o.size() > 6 && !strcmp(fn, "sk_lang_compile")) opt.states.push_back(o.substr(6));
-		else { fail(SK_E_INVALID_ARGUMENT, "%s(): unknown option '%s' (merge_check=true|false, lower=<target>, explain=true, policy.<key>=<value>, bind.<input>=<path>%s)", fn, o.c_str(), strcmp(fn, "sk_lang_compile") ? "" : ", state=<name>"); return false; }
+		else { fail(SK_E_INVALID_ARGUMENT, "%s(): unknown option '%s' (merge_check=true|false, lower=<target>, explain=true, pushdown=false, policy.<key>=<value>, bind.<input>=<path>%s)", fn, o.c_str(), strcmp(fn, "sk_lang_compile") ? "" : ", state=<name>"); return false; }
 	}
 	return true;
 }
@@ -170,6 +172,8 @@ SK_API sk_status sk_lang_run(const char *path, const char *source, size_t len, c
 		diags.push_back(e.d);
 	} catch (std::exception &e) {
 		return fail(SK_E_INTERNAL, "sk_lang_run(): %s", e.what());
+	} catch (bld::Fail &e) {   /* (a builder error the interpreter did not turn into a diagnostic: an internal error) */
+		return fail(SK_E_INTERNAL, "sk_lang_run(): %s", e.msg.c_str());
 	}
 	if (json_out) *json_out = dup(diags_json(diags));
 	for (const Diag &d : diags) if (d.severity == "error") return fail(SK_E_VALUE, "%s", message_of(diags).c_str());
@@ -200,6 +204,8 @@ SK_API sk_status sk_lang_compile(const char *path, const char *source, size_t le
 		diags.push_back(e.d);
 	} catch (std::exception &e) {
 		return fail(SK_E_INTERNAL, "sk_lang_compile(): %s", e.what());
+	} catch (bld::Fail &e) {   /* (a builder error the interpreter did not turn into a diagnostic: an internal error) */
+		return fail(SK_E_INTERNAL, "sk_lang_compile(): %s", e.msg.c_str());
 	}
 	if (json_out) *json_out = dup(diags_json(diags));
 	for (const Diag &d : diags) if (d.severity == "error") { delete *out; *out = nullptr; return fail(SK_E_VALUE, "%s", message_of(diags).c_str()); }
@@ -222,6 +228,8 @@ SK_API sk_status sk_lang_program_run(sk_lang_program *p, const sk_lang_tensor *i
 		diags.push_back(e.d);
 	} catch (std::exception &e) {
 		return fail(SK_E_INTERNAL, "sk_lang_program_run(): %s", e.what());
+	} catch (bld::Fail &e) {   /* (a builder error the interpreter did not turn into a diagnostic: an internal error) */
+		return fail(SK_E_INTERNAL, "sk_lang_program_run(): %s", e.msg.c_str());
 	}
 	if (json_out) *json_out = dup(diags_json(diags));
 	for (const Diag &d : diags) if (d.severity == "error") { sk_lang_free_outputs(*outputs, *noutputs); *outputs = nullptr; *noutputs = 0; return fail(SK_E_VALUE, "%s", message_of(diags).c_str()); }

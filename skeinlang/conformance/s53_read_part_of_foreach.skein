@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// reading part of a parallel foreach's result computes only that part: first, last, from, slice, x[i], x[a to b], x[ids], through chains of
+// foreach and element-wise calls, a scan's first steps; the rows not read are not computed, so their run errors (ids[2] = 99 below) do not
+// occur. A loop that reads its element's position (i =>) is computed whole when the part is not a prefix
+//! input xs = rng.standard_normal(8)
+//! input ids = np.array([1, 4, 99], dtype=np.int64)
+//! expect = {"a": (np.exp(xs) * 2 + 1)[:2], "b": ((np.exp(xs) * 2 + 1) ** 2)[-2:], "c": (((np.exp(xs) * 2 + 1) ** 2) * 3)[4:], "d": ((np.exp(xs) * 2 + 1) ** 2)[[4, 1]], "e": (np.exp(xs) * 2 + 1)[3], "f": ((np.exp(xs) * 2 + 1) ** 2)[2:6:2], "g": scan_half(xs)[:3], "i": xs[ids[:2]], "j": (xs * np.arange(8))[:3], "k": (((np.exp(xs) * 2 + 1) ** 2) * 3)[1:3], "l": (np.exp(xs) * 2 + 1)[-1], "m": xs[2] * 2.0}
+skein 1;
+(xs, ids) => {
+    let ys = foreach (xs as x) { yield exp(x) * 2 + 1; };
+    let zs = foreach (ys as y) { yield y * y; };
+    let w = zs * 3;
+    let scan = { let s = 0.0; foreach sequential (xs as x) { s = s * 0.5 + x; yield s; } };
+    let bad = foreach (ids as i) { yield xs[i]; };
+    let keyed = foreach (xs as i => x) { yield x * i; };
+    { a: ys.first(2), b: zs.last(2), c: w.from(4), d: zs[i64([4, 1])], e: ys[3], f: zs[2 to 5 step 2], g: scan.first(3), i: bad.first(2),
+      j: keyed.first(3), k: w.slice(1, 2), l: ys.lastElement(), m: keyed[2] }
+}

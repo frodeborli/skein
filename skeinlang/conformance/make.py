@@ -154,6 +154,13 @@ def keyed_sum(keys, vals, n):
     return r
 
 
+def scan_half(xs):
+    r, s = [], 0.0
+    for x in xs:
+        s = s * 0.5 + x; r.append(s)
+    return np.array(r)
+
+
 def keyed_max(keys, vals, n):
     r = np.full(n, -np.inf, dtype=vals.dtype); np.maximum.at(r, keys, vals)
     return r

@@ -562,6 +562,16 @@ struct SlotView { ggml_tensor *view; int32_t slot_step; int64_t b; size_t stride
 /* ggml_argmax, the index never -1: ggml-cuda starts from -FLT_MAX with -1 and keeps only a larger value, so a row of -inf (or of -FLT_MAX) gave
  * index -1, and a take at it read the row before (min() of a row of +inf on ggml-cuda: another row's value); every value of such a row is
  * the largest, the first is index 0 */
+
+/* ggml_get_rows of operands that start at the beginning of their buffer: Vulkan's get_rows asserts that neither its table nor its indices is a
+ * view at an offset (round 75: the indices of a scan's step taken from a range, a slice of an arange) */
+static ggml_tensor *get_rows(ggml_context *g, ggml_tensor *a, ggml_tensor *b)
+{
+	if (a->view_src && a->view_offs) a = ggml_cont(g, a);
+	if (b->view_src && b->view_offs) b = ggml_cont(g, b);
+	return ggml_get_rows(g, a, b);
+}
+
 static ggml_tensor *argmax0(ggml_context *g, ggml_tensor *t)
 {
 	return ggml_cast(g, ggml_relu(g, ggml_cast(g, ggml_argmax(g, t), GGML_TYPE_F32)), GGML_TYPE_I32);
@@ -990,7 +1000,7 @@ struct Tr {
 		                                                               * copy from a block type is a slow generic kernel (3.7 ms for 512 x 17408), its get_rows a fast one */
 			int64_t rows = ggml_nelements(t) / t->ne[0];
 			ggml_tensor *ix = runs(ggml_cast(g, ggml_arange(g, 0.0f, (float)rows, 1.0f), GGML_TYPE_I32));
-			if (ggml_tensor *r = ix ? runs(ggml_get_rows(g, ggml_reshape_2d(g, t, t->ne[0], rows), ix)) : nullptr)
+			if (ggml_tensor *r = ix ? runs(get_rows(g, ggml_reshape_2d(g, t, t->ne[0], rows), ix)) : nullptr)
 				return c = ggml_reshape_4d(g, r, t->ne[0], t->ne[1], t->ne[2], t->ne[3]);
 		}
 		return c = ggml_cast(g, t, GGML_TYPE_F32);
@@ -1068,7 +1078,7 @@ struct Tr {
 		for (int q = j; q < 4; q++) cne[q] = ne[q];
 		ggml_tensor *pairs = ggml_concat(g, ggml_reshape_3d(g, full_f32(a, ne), len, 1, rows), ggml_reshape_3d(g, full_f32(b, ne), len, 1, rows), 1);   /* [len, 2, rows] */
 		ggml_tensor *idx = ggml_cast(g, ggml_reshape_2d(g, ggml_scale_bias(g, full_f32(c, cne), -1.0f, 1.0f), 1, rows), GGML_TYPE_I32);   /* [1, rows] */
-		return ggml_reshape_4d(g, ggml_get_rows(g, pairs, idx), ne[0], ne[1], ne[2], ne[3]);
+		return ggml_reshape_4d(g, get_rows(g, pairs, idx), ne[0], ne[1], ne[2], ne[3]);
 	}
 	/* A Float32 product at matmul precision 'highest' on a device whose batched Float32 products are 'high' (ggml-cuda, ggml-vulkan: they round
 	 * their inputs to TF32, 11 significant bits, and add in Float32). Each operand is split into a high part of 11 bits and the rest (Veltkamp:
@@ -1593,15 +1603,15 @@ bool Tr::argmax(uint32_t i)
 		int64_t Rn = n / C;
 		ggml_tensor *a1 = argmax0(g, ggml_reshape_2d(g, r, C, Rn * rows));   /* [Rn * rows] I32: within each part */
 		ggml_tensor *at_ = ggml_add(g, ggml_scale(g, ggml_arange(g, 0.0f, (float)(Rn * rows), 1.0f), (float)C), ggml_cast(g, a1, GGML_TYPE_F32));   /* their positions, exact in Float32 */
-		ggml_tensor *best = ggml_get_rows(g, ggml_reshape_2d(g, r, 1, n * rows), ggml_cast(g, at_, GGML_TYPE_I32));   /* [1, Rn * rows] */
+		ggml_tensor *best = get_rows(g, ggml_reshape_2d(g, r, 1, n * rows), ggml_cast(g, at_, GGML_TYPE_I32));   /* [1, Rn * rows] */
 		ggml_tensor *a2 = argmax0(g, ggml_reshape_2d(g, best, Rn, rows));   /* [rows]: the part within each row */
 		if (rows > 1) a2 = ggml_cast(g, ggml_add(g, ggml_cast(g, a2, GGML_TYPE_F32), ggml_scale(g, ggml_arange(g, 0.0f, (float)rows, 1.0f), (float)Rn)), GGML_TYPE_I32);
-		ggml_tensor *pos = ggml_get_rows(g, ggml_reshape_2d(g, at_, 1, Rn * rows), a2);   /* [1, rows] */
+		ggml_tensor *pos = get_rows(g, ggml_reshape_2d(g, at_, 1, Rn * rows), a2);   /* [1, rows] */
 		if (rows == 1) return { ggml_cast(g, ggml_reshape_1d(g, pos, 1), GGML_TYPE_I32), pos };
 		return { ggml_cast(g, ggml_sub(g, ggml_reshape_1d(g, pos, rows), base), GGML_TYPE_I32), pos };
 	};
 	ggml_tensor *a = amax(t).second;   /* [1, rows] */
-	ggml_tensor *m = ggml_get_rows(g, ggml_reshape_2d(g, t, 1, n * rows), ggml_cast(g, ggml_reshape_1d(g, a, rows), GGML_TYPE_I32));   /* [1, rows]: x at it */
+	ggml_tensor *m = get_rows(g, ggml_reshape_2d(g, t, 1, n * rows), ggml_cast(g, ggml_reshape_1d(g, a, rows), GGML_TYPE_I32));   /* [1, rows]: x at it */
 	ggml_tensor *hit = ggml_sgn(g, ggml_abs(g, ggml_sub(g, t, rep(m, t))));   /* 0 where x == m, else 1 */
 	ggml_tensor *rank = ggml_scale_bias(g, ggml_arange(g, 0.0f, (float)n, 1.0f), -1.0f, (float)n);   /* n - iota */
 	if (rows > 1) rank = rep(ggml_reshape_2d(g, rank, n, 1), t);
@@ -1687,7 +1697,7 @@ bool Tr::moe_router(uint32_t i)
 	probs = ggml_reshape_2d(g, probs, E, T);                                       /* (rows of any rank: [E, T, B] in the batch form) */
 	ggml_tensor *probs3 = ggml_reshape_3d(g, probs, 1, E, T);
 	ggml_tensor *sel = ggml_argsort_top_k(g, probs, (int)k);                    /* [k, T] I32 (a view of the sort for T > 1) */
-	ggml_tensor *w = ggml_reshape_2d(g, ggml_get_rows(g, probs3, sel), k, T);   /* [k, T] */
+	ggml_tensor *w = ggml_reshape_2d(g, get_rows(g, probs3, sel), k, T);   /* [k, T] */
 	ggml_tensor *ws = ggml_sum_rows(g, w);
 	ggml_tensor *wd = ggml_div(g, w, ggml_clamp(g, ws, 6.103515625e-5f, INFINITY));
 	ggml_tensor *w3 = ggml_reshape_3d(g, wd, 1, k, T);
@@ -1873,7 +1883,7 @@ bool Tr::step(uint32_t i)
 				else {
 					int64_t nek[4];
 					ggml_tensor *idx = ggml_cast(g, ggml_scale_bias(g, ggml_arange(g, 0.0f, (float)L, 1.0f), (float)step, (float)start), GGML_TYPE_I32);
-					t = as_dt(outer_back(ggml_get_rows(g, outer(f32(t3), 1, nek), idx), 1, nek), O(0).dt);
+					t = as_dt(outer_back(get_rows(g, outer(f32(t3), 1, nek), idx), 1, nek), O(0).dt);
 				}
 				cur[(size_t)a] = L;
 			}
@@ -1889,7 +1899,7 @@ bool Tr::step(uint32_t i)
 			int k = nd - 1 - dyn;
 			int64_t nek[4];
 			ggml_tensor *m = outer(f32(O(0).t), k, nek);
-			r = outer_back(ggml_get_rows(g, m, run_of(O((uint32_t)(s.iv[4 * dyn + 3] >> 8 & 0xff)).t, s.dims[dyn], x.dims[dyn], true, "slice")), k, nek);
+			r = outer_back(get_rows(g, m, run_of(O((uint32_t)(s.iv[4 * dyn + 3] >> 8 & 0xff)).t, s.dims[dyn], x.dims[dyn], true, "slice")), k, nek);
 			r = as_dt(r, O(0).dt);
 			dt = O(0).dt;
 			break;
@@ -1907,7 +1917,7 @@ bool Tr::step(uint32_t i)
 			int k = nd - 1 - (int)a;
 			int64_t nek[4];
 			ggml_tensor *idx = ggml_cast(g, ggml_scale_bias(g, ggml_arange(g, 0.0f, (float)s.dims[a], 1.0f), (float)step, (float)start), GGML_TYPE_I32);
-			src = outer_back(ggml_get_rows(g, outer(f32(src), k, nek), idx), k, nek);
+			src = outer_back(get_rows(g, outer(f32(src), k, nek), idx), k, nek);
 			if (O(0).dt != SK_FLOAT32) src = as_dt(src, O(0).dt);
 			taken[a] = true;
 		}
@@ -1930,7 +1940,7 @@ bool Tr::step(uint32_t i)
 			ggml_tensor *w_ = ggml_cont(g, ggml_view_4d(g, src, span, ne[1], ne[2], ne[3], nb[1], nb[2], nb[3], off));
 			ggml_tensor *m = outer(f32(w_), 0, nek);
 			ggml_tensor *idx = ggml_cast(g, ggml_scale(g, ggml_arange(g, 0.0f, (float)ne[0], 1.0f), (float)st), GGML_TYPE_I32);
-			v[i] = { as_dt(outer_back(ggml_get_rows(g, m, idx), 0, nek), O(0).dt), O(0).dt };
+			v[i] = { as_dt(outer_back(get_rows(g, m, idx), 0, nek), O(0).dt), O(0).dt };
 			return true;
 		}
 		r = ggml_view_4d(g, src, ne[0], ne[1], ne[2], ne[3], nb[1], nb[2], nb[3], off);   /* a view: its readers copy it where they need it contiguous */
@@ -2121,7 +2131,7 @@ bool Tr::step(uint32_t i)
 				for (int q = 0; q < a; q++) before *= s.dims[q];
 				for (int q = (int)a + 1; q < nd; q++) after *= s.dims[q];
 				ggml_tensor *idx = ggml_cast(g, ggml_scale_bias(g, ggml_arange(g, 0.0f, (float)s.dims[a], 1.0f), -1.0f, (float)(s.dims[a] - 1)), GGML_TYPE_I32);
-				r = outer_back(ggml_get_rows(g, outer(ggml_reshape_3d(g, cont(r), after, s.dims[a], before), 1, nek), idx), 1, nek);
+				r = outer_back(get_rows(g, outer(ggml_reshape_3d(g, cont(r), after, s.dims[a], before), 1, nek), idx), 1, nek);
 			}
 			r = as_dt(shaped(cont(r), ne), dt);
 			break;
@@ -2133,7 +2143,7 @@ bool Tr::step(uint32_t i)
 			int kk = nd - 1 - (int)a;
 			int64_t nek[4];
 			ggml_tensor *idx = ggml_cast(g, ggml_scale_bias(g, ggml_arange(g, 0.0f, (float)s.dims[a], 1.0f), -1.0f, (float)(s.dims[a] - 1)), GGML_TYPE_I32);
-			r = outer_back(ggml_get_rows(g, outer(r, kk, nek), idx), kk, nek);
+			r = outer_back(get_rows(g, outer(r, kk, nek), idx), kk, nek);
 		}
 		r = as_dt(shaped(cont(r), ne), dt);
 		break;
@@ -2587,7 +2597,7 @@ bool Tr::step(uint32_t i)
 		for (int a = 0; a < xn; a++) { if (red[a]) n *= x.dims[a]; else kept *= x.dims[a]; }
 		ggml_tensor *t = ggml_reshape_2d(g, cont(permute(*this, f32(O(0).t), xn, axes, x.dims)), n, kept);
 		ggml_tensor *at_ = argmax0(g, t);   /* [kept] I32 */
-		r = ggml_get_rows(g, ggml_reshape_3d(g, t, 1, n, kept), ggml_reshape_2d(g, at_, 1, kept));   /* [1, 1, kept] */
+		r = get_rows(g, ggml_reshape_3d(g, t, 1, n, kept), ggml_reshape_2d(g, at_, 1, kept));   /* [1, 1, kept] */
 		{   /* a row with NaN: NaN, as the reference's max (ggml's argmax passes over NaN) */
 			int64_t nk[4] = { 1, kept, 1, 1 };
 			r = select(ggml_step(g, ggml_sum_rows(g, nan01(t))), filled(nk, NAN), ggml_reshape_2d(g, r, 1, kept), nk);
@@ -2675,7 +2685,7 @@ bool Tr::step(uint32_t i)
 			bad.push_back({ ggml_sum(g, nan01(key)), "topk(): NaN in what it orders (ggml's sort cannot place it; the reference orders it the largest)", true });
 		ggml_tensor *idx = memo.second ? memo.second : ggml_cont(g, ggml_argsort_top_k(g, s.iv[2] ? key : ggml_neg(g, key), (int)k));   /* I32 [k, rows] */
 		memo = { xf, idx };
-		r = s.op == SKOP_TOPK_INDICES ? idx : as_dt(ggml_get_rows(g, ggml_reshape_3d(g, xf, 1, len, rows), idx), dt);   /* (per row its own indices: [1, k, rows]) */
+		r = s.op == SKOP_TOPK_INDICES ? idx : as_dt(get_rows(g, ggml_reshape_3d(g, xf, 1, len, rows), idx), dt);   /* (per row its own indices: [1, k, rows]) */
 		if (s.op == SKOP_TOPK_INDICES) dt = SK_INT32;
 		if (ax != x.ndim - 1) {
 			int64_t pne[4] = { k, 1, 1, 1 };
@@ -2713,7 +2723,7 @@ bool Tr::step(uint32_t i)
 			int k = x.ndim - 1 - (int)s.iv[0];
 			int64_t nek[4];
 			ggml_tensor *m = outer(f32(O(0).t), k, nek);
-			r = as_dt(shaped(outer_back(ggml_get_rows(g, m, rows_index(s.operands[1], O(1).t, x.dims[s.iv[0]])), k, nek), ne), dt);
+			r = as_dt(shaped(outer_back(get_rows(g, m, rows_index(s.operands[1], O(1).t, x.dims[s.iv[0]])), k, nek), ne), dt);
 			break;
 		}
 		if (s.iv[0] != 0 || x.ndim < 2 || ix.ndim > 2) return no("take() other than along the first axis");
@@ -2728,7 +2738,7 @@ bool Tr::step(uint32_t i)
 			if (B == 1) r = row(0, ggml_view_4d(g, src, ne[0], ne[1], ne[2], ne[3], (size_t)ne[0] * es, (size_t)(ne[0] * ne[1]) * es, (size_t)(ne[0] * ne[1] * ne[2]) * es, 0));
 			else {   /* B rows: one get_rows of whole rows (ggml-cuda's vectorised kernel copies them at the memory's speed; a concat per row copied B^2 / 2 rows) */
 				ggml_tensor *ix = O(1).t->type == GGML_TYPE_I32 ? cont(O(1).t) : ggml_cast(g, O(1).t, GGML_TYPE_I32);
-				r = runs(ggml_get_rows(g, ggml_reshape_2d(g, src, rowlen, x.dims[0]), rows_index(s.operands[1], ix, x.dims[0])));   /* (negative: from the end) */
+				r = runs(get_rows(g, ggml_reshape_2d(g, src, rowlen, x.dims[0]), rows_index(s.operands[1], ix, x.dims[0])));   /* (negative: from the end) */
 				if (!r) return no("take(): ggml's GET_ROWS does not run rows of %s here", ggml_type_name(src->type));
 				pl->slot_checks.push_back({ s.operands[1], x.dims[0] });
 			}
@@ -2740,7 +2750,7 @@ bool Tr::step(uint32_t i)
 		if (idx->type != GGML_TYPE_I32) return no("take() with indices of type %s", ggml_type_name(idx->type));
 		int64_t rowlen = ggml_nelements(src) / x.dims[0];
 		ggml_tensor *src2 = src->ne[1] == x.dims[0] && x.ndim == 2 ? src : ggml_reshape_2d(g, src, rowlen, x.dims[0]);   /* whole rows (of blocks, for a block-quantised one: a mixture's experts) */
-		r = ggml_get_rows(g, src2, rows_index(s.operands[1], idx, x.dims[0]));
+		r = get_rows(g, src2, rows_index(s.operands[1], idx, x.dims[0]));
 		if (SK_DTYPE_IS_QUANT(dt)) { v[i] = { shaped(r, ne), SK_FLOAT32 }; return true; }   /* ggml dequantises the rows (to_float): the cast that reads them is then an ordinary one */
 		r = as_dt(shaped(r, ne), dt);
 		break;
@@ -3046,7 +3056,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			ggml_tensor *r = runs(ggml_cross_entropy_loss(g, l, lab));
 			if (!r) {   /* mean(logsumexp(l) - l[target]) with ggml's operations: the row maximum by argmax */
 				ggml_tensor *am = argmax0(g, l);
-				ggml_tensor *mx = ggml_reshape_2d(g, ggml_get_rows(g, ggml_reshape_3d(g, l, 1, V, N), ggml_reshape_2d(g, am, 1, N)), 1, N);
+				ggml_tensor *mx = ggml_reshape_2d(g, get_rows(g, ggml_reshape_3d(g, l, 1, V, N), ggml_reshape_2d(g, am, 1, N)), 1, N);
 				ggml_tensor *lse = ggml_add(g, ggml_log(g, ggml_sum_rows(g, ggml_exp(g, ggml_sub(g, l, rep(mx, l))))), mx);
 				ggml_tensor *pick = ggml_sum_rows(g, ggml_mul(g, l, lab));
 				r = ggml_scale(g, ggml_sum(g, ggml_sub(g, lse, pick)), 1.0f / (float)N);

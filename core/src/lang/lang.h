@@ -60,6 +60,13 @@ struct Node {
 
 	/* checker annotations */
 	Node *decl = nullptr;           /* name: the node that declares it (let, param, func, use, foreach ...); null: the standard library's */
+	bool dead = false;              /* a let or expression statement whose value nothing uses (and with no effect): not computed, its run errors do not occur */
+	/* reading part of a value computes only that part (pushdown): */
+	bool pure = false;              /* foreach: changes nothing outside it (no state, no &, yields its own); block: only lets without effects, its value
+	                                   a foreach whose state is those lets */
+	bool filter = false;            /* foreach: its body only `if (c) { yield v; }` (no else) */
+	bool one_yield = false;         /* foreach: exactly one unkeyed yield per element (a direct statement of its body): result row k is element k's */
+	bool lazy_let = false;          /* let of one name, no type, never assigned: may hold its value unbuilt until read */
 	int yields = 0;                 /* foreach: 0 no yield, 1 unkeyed, 2 keyed (its own, or, for a loop that passes them on, those it passes) */
 	bool passes = false;            /* foreach: a statement whose yields go to the enclosing loop (flattened into its result) */
 	/* foreach: its state (variables declared before it and assigned in it). op: a reduction ("+" "*" "&" "|" "^", "max" "min": s = max(s, e),
@@ -125,6 +132,7 @@ struct RunOptions {
 	bool merge_check = false;       /* run every loop with a merge rule also split into chunks, and check the identity */
 	std::string lower;              /* not empty: lower the program onto libskein's graphs and run it there ("reference", "pjrt", a ggml device) */
 	std::vector<std::string> policy;   /* the lowered graph's policy keys after prefer=accuracy, matmul_precision=highest ("deterministic=true") */
+	bool pushdown = true;           /* reading part of a foreach's result computes only that part (false: everything, to compare) */
 	bool explain = false;           /* a diagnostic (severity "info") of the named operations used and the placement's operations per stage */
 	/* script inputs bound to files: name -> path. A .json file becomes a record of its values (numbers, strings, Bools, arrays, records;
 	 * null left out); anything else is a tensor file or checkpoint (sk_load: safetensors, .npz ...): a record of its tensors by their

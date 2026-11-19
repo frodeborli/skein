@@ -320,6 +320,7 @@ struct Checker {
 		Node *key = t->y;
 		ex(key, true); ex(v, true);
 		t->x->decl = d->node;
+		assigned_decls.insert(d->node);
 		Node *callee = mk(K::Std, n); callee->s = "#scatter"; callee->decl = loops[target].n;
 		Node *nm = mk(K::String, t->x); nm->s = t->x->s;
 		Node *o = mk(K::String, n); o->s = op;
@@ -390,6 +391,7 @@ struct Checker {
 			return;
 		}
 		b->decl = d->node;
+		assigned_decls.insert(d->node);
 		switch (d->kind) {
 		case Decl::LoopValue:
 			err(b, "cannot assign to the loop variable '" + b->s + "': it is a copy of the element; write `as &" + b->s + "` to write it back into the source");
@@ -451,6 +453,7 @@ struct Checker {
 		}
 		Decl *d = lookup(x->s, nullptr);
 		if (!d) return nullptr;   /* reported as unknown */
+		assigned_decls.insert(d->node);
 		if (d->kind == Decl::LoopValue || d->kind == Decl::LoopKey || d->kind == Decl::Dim || d->kind == Decl::Func || d->kind == Decl::Import) {
 			err(x, "& writes back into '" + x->s + "', which is not a variable that can be assigned");
 			return nullptr;
@@ -579,8 +582,27 @@ struct Checker {
 			else if (changed.empty()) err(n, "`sequential` has no effect here: this loop has no state, and its yields are always in source order (sequential is only about state); remove it");
 			else if (all_bits) err(n, "`sequential` has no effect here: the loop's only state is reductions by & | ^, which the order cannot change; remove it");
 		}
+		n->pure = !n->passes && !n->ref && changed.empty();
+		Node *only = nullptr;
+		int ny = n->passes ? 0 : count_yields(n->y, only);
+		n->one_yield = ny == 1 && only->y == nullptr && std::find(n->y->v.begin(), n->y->v.end(), only) != n->y->v.end();
+		if (ny == 1 && only->y == nullptr) {   /* foreach (...) { if (c) { yield v; } }: a filter */
+			Node *iff = n->y->v.size() == 1 && !n->y->x && n->y->v[0]->k == K::ExprStmt ? n->y->v[0]->x : n->y->v.empty() ? n->y->x : nullptr;
+			n->filter = iff && iff->k == K::If && !iff->z && iff->y && iff->y->v.size() == 1 && iff->y->v[0] == only && !iff->y->x;
+		}
 		desugar_foreach(n);
 	}
+	/* the yields that reach a loop from its body (not those of expression loops inside it, which are their own) */
+	static int count_yields(const Node *x, Node *&only)
+	{
+		if (!x || x->k == K::Lambda || x->k == K::Func || (x->k == K::Foreach && !x->passes)) return 0;
+		int c = 0;
+		if (x->k == K::Yield) { only = (Node *)x; c = 1; }
+		for (const Node *k : { x->x, x->y, x->z, x->w }) c += count_yields(k, only);
+		for (const Node *k : x->v) c += count_yields(k, only);
+		return c;
+	}
+	std::set<const Node *> assigned_decls;   /* variables some assignment, & loop or bracket reduction writes */
 	/* ---- statements, blocks, expressions ---- */
 
 	void block(Node *b, bool used)
@@ -794,6 +816,74 @@ struct Checker {
 		if (p->x) ex(p->x, true);
 		for (auto &p : pending) err(p.first, std::string(p.second ? "unknown function '" : "unknown name '") + p.first->s + "'");
 		pending.clear();
+		liveness(p);
+	}
+
+	/* ---- unused values: a let none of whose names a used statement or the block's value reads, and an expression statement, are dead
+	 * unless they have an effect (an assignment, a yield, a & loop, a bracket reduction); a dead one is not computed and its run errors
+	 * do not occur (load and build errors are still reported) ---- */
+	static void reads_of(const Node *x, std::set<const Node *> &out, bool &effect)
+	{
+		if (!x) return;
+		if (x->k == K::Name && x->decl) out.insert(x->decl);
+		if (x->k == K::Call && x->x && x->x->decl && x->x->k == K::Name) out.insert(x->x->decl);
+		if (x->k == K::Assign || x->k == K::Yield || (x->k == K::Foreach && x->ref) || (x->k == K::Call && x->x && x->x->k == K::Std && x->x->s == "#scatter")) effect = true;
+		for (const Node *c : { x->x, x->y, x->z, x->w }) reads_of(c, out, effect);
+		for (const Node *c : x->v) reads_of(c, out, effect);
+		for (const Node *c : x->binds) reads_of(c, out, effect);
+	}
+	static void has_scatter(const Node *x, bool &out)
+	{
+		if (!x) return;
+		if (x->k == K::Call && x->x && x->x->k == K::Std && x->x->s == "#scatter") out = true;
+		for (const Node *c : { x->x, x->y, x->z, x->w }) has_scatter(c, out);
+		for (const Node *c : x->v) has_scatter(c, out);
+	}
+	static void live_list(std::vector<Node *> &stmts, const Node *value)
+	{
+		std::set<const Node *> live;
+		bool e = false;
+		reads_of(value, live, e);
+		for (size_t i = stmts.size(); i-- > 0;) {
+			Node *s = stmts[i];
+			std::set<const Node *> r;
+			bool eff = false;
+			reads_of(s, r, eff);
+			bool keep = true;
+			if (s->k == K::Let) {
+				keep = eff;
+				if (s->binds.empty()) keep = keep || live.count(s);
+				for (const Node *b : s->binds) keep = keep || live.count(b);
+			} else if (s->k == K::ExprStmt) keep = eff;
+			if (keep) live.insert(r.begin(), r.end());
+			else s->dead = true;
+		}
+	}
+	void liveness(Node *x)
+	{
+		if (!x) return;
+		if (x->k == K::Program || x->k == K::Block) live_list(x->v, x->x);
+		if (x->k == K::Let && x->binds.empty() && !x->y && !assigned_decls.count(x)) x->lazy_let = true;
+		if (x->k == K::Block && x->x && x->x->k == K::Foreach && !x->x->ref && !x->x->passes) {   /* { let s = 0; foreach sequential (...) { s += ...; yield s; } } */
+			std::set<std::string> lets;
+			bool ok = true;
+			for (Node *st : x->v) {
+				std::set<const Node *> r;
+				bool eff = false;
+				reads_of(st, r, eff);
+				if (st->k != K::Let || !st->binds.empty() || eff) ok = false;
+				else lets.insert(st->s);
+			}
+			for (auto &stv : x->x->state) if (!lets.count(stv.name) || stv.op == "merge") ok = false;
+			std::set<const Node *> r;
+			bool eff = false;
+			reads_of(x->x->y, r, eff);
+			bool scat = false;
+			has_scatter(x->x->y, scat);
+			x->pure = ok && !scat;
+		}
+		for (Node *c : { x->x, x->y, x->z, x->w }) liveness(c);
+		for (Node *c : x->v) liveness(c);
 	}
 };
 
