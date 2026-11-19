@@ -1587,7 +1587,7 @@ struct Interp {
 			"isNan", "isInf", "silu" };
 		return r;
 	}
-	bool lazy_loop(const Node *n) { return n->k == K::Foreach && n->pure && !n->flag && (n->one_yield || n->filter); }
+	bool lazy_loop(const Node *n) { return n->k == K::Foreach && ((n->pure && !n->flag) || n->state_dead) && (n->one_yield || n->filter); }
 	bool lazy_block(const Node *n) { return n->k == K::Block && n->pure && n->x->one_yield; }
 	/* the element-wise function a call names (its callee a std name or an unshadowed one), or "" */
 	std::string elementwise_callee(Node *n, Env &env)

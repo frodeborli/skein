@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a scan whose state nothing reads after it (round 76): reading part of its result builds only its first steps, as for a scan that is
+// a block's value (s53 g); the steps not built do not run, so the run error at xs[ids[3]] (99) does not occur
+//! input xs = rng.standard_normal(8)
+//! input ids = np.array([1, 4, 0, 99], dtype=np.int64)
+//! expect = {"a": np.cumsum(xs[ids[:2]]), "b": np.float64(xs.sum()) + 1}
+skein 1;
+(xs, ids) => {
+    let s = 0.0;
+    let c = foreach sequential (ids as i) { s += xs[i]; yield s; };
+    let t = 1.0;
+    let whole = foreach sequential (xs as x) { t += x; yield t; };
+    { a: c.first(2), b: whole.last(1)[0] }
+}

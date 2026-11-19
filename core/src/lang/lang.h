@@ -67,6 +67,8 @@ struct Node {
 	bool filter = false;            /* foreach: its body only `if (c) { yield v; }` (no else) */
 	bool one_yield = false;         /* foreach: exactly one unkeyed yield per element (a direct statement of its body): result row k is element k's */
 	bool lazy_let = false;          /* let of one name, no type, never assigned: may hold its value unbuilt until read */
+	bool state_dead = false;        /* foreach with state, the value of a let: its state is lets of the same block that nothing reads after it, so
+	                                   reading part of its result may build only its first steps (round 76) */
 	int yields = 0;                 /* foreach: 0 no yield, 1 unkeyed, 2 keyed (its own, or, for a loop that passes them on, those it passes) */
 	bool passes = false;            /* foreach: a statement whose yields go to the enclosing loop (flattened into its result) */
 	/* foreach: its state (variables declared before it and assigned in it). op: a reduction ("+" "*" "&" "|" "^", "max" "min": s = max(s, e),

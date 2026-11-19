@@ -899,6 +899,26 @@ struct Checker {
 			if (keep) live.insert(r.begin(), r.end());
 			else s->dead = true;
 		}
+		/* a scan whose state nothing reads after it: let s = 0; let c = foreach sequential (...) { s += x; yield s; }; ... (no s) */
+		for (size_t i = 0; i < stmts.size(); i++) {
+			Node *s = stmts[i];
+			if (s->k != K::Let || !s->binds.empty() || !s->x || s->x->k != K::Foreach) continue;
+			Node *f = s->x;
+			if (f->state.empty() || f->ref || f->passes) continue;
+			bool ok = true;
+			for (auto &st : f->state) {
+				if (st.op == "merge") { ok = false; break; }
+				const Node *decl = nullptr;
+				for (size_t j = 0; j < i; j++) if (stmts[j]->k == K::Let && stmts[j]->binds.empty() && stmts[j]->s == st.name) decl = stmts[j];
+				if (!decl) { ok = false; break; }
+				std::set<const Node *> r;
+				bool e = false;
+				for (size_t j = i + 1; j < stmts.size(); j++) reads_of(stmts[j], r, e);
+				reads_of(value, r, e);
+				if (r.count(decl)) { ok = false; break; }
+			}
+			f->state_dead = ok;
+		}
 	}
 	void liveness(Node *x)
 	{
