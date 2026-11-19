@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// an empty foreach keeps its yield's shape (round 76): the body is built once to know it, so no rows of [3] are (0, 3); this replaces
+// round 70's "an empty unkeyed result is [0]". A filter that yields nothing for an element of zeros falls back to [0] (the interpreter)
+//! input x = rng.standard_normal((2, 3)).astype(np.float32)
+//! expect = {"z": np.zeros((0, 3), dtype=np.float32), "p": np.zeros((0, 2), dtype=np.float32), "r": np.zeros((0, 3), dtype=np.float32), "n": np.zeros((0, 2, 3), dtype=np.float32), "o": np.zeros((0,), dtype=np.int64)}
+skein 1;
+(x) => { z: foreach (0 to -1 as i) => zeros([3], f32), p: foreach (zip(f32([]), i64([])) as [a, b]) => [a, f32(b)],
+  r: foreach (x[0 to -1] as row) => row * 2, n: foreach (0 to -1 as i) => foreach (x as row) => row, o: foreach (0 to -1 as i) => i }

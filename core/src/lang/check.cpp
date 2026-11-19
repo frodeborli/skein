@@ -743,7 +743,8 @@ struct Checker {
 		if (sf == "zeros") {   /* no Float32 default: the dtype is said */
 			bool dt = false;
 			for (Node *a : n->v) if (a->k == K::NamedArg && a->s == "dtype") dt = true;
-			if (!dt) err(n, "zeros() needs its dtype: zeros(shape, dtype: f32) (there is no default; zerosLike(t) takes t's)");
+			if (n->v.size() >= 2 && n->v[1]->k != K::NamedArg) dt = true;   /* (by position: zeros([3], f32)) */
+			if (!dt) err(n, "zeros() needs its dtype: zeros(shape, f32) (there is no default; zerosLike(t) takes t's)");
 		}
 		if (sf == "put" && n->v.size() == 2 && (n->v[0]->k != K::Foreach || n->v[0]->yields != 2))
 			err(n, "put(n) combines the keyed yields of a foreach (foreach (...) { yield k => v; }.put(n)); put(x, i, v) writes v at i");

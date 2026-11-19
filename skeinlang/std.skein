@@ -31,6 +31,9 @@ any(x, axis = 0 to length(x.shape) - 1) => sum(i64(x), axis: axis) > 0;
 
 // zeros of t's shape and dtype (the condition holds everywhere, NaN included: 0 takes t's dtype)
 zerosLike(t) => where((t == t) | (t != t), 0, t);
+// creation: the dtype is always said (by position or by name); written in SkeinLang over zeros, the primitive
+full(shape, value, dtype) => zeros(shape, dtype) + value;
+ones(shape, dtype) => full(shape, 1, dtype);
 
 // x @ w.transpose(): a weight of [out, in] as checkpoints store it (x.transpose(): transpose(x), the last two axes swapped, built in as reshape, permute and
 // concat are)

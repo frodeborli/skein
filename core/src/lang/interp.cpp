@@ -1205,9 +1205,10 @@ struct Interp {
 			return reduce(at, f, a);
 		}
 		if (f == "zeros") {
-			only(at, f, a, 1, 1, { "dtype" });
-			const Value *d = named(a, "dtype");
-			if (!d) fail("build", at, "zeros() needs its dtype: zeros(shape, dtype: f32) (there is no default; zerosLike(t) takes t's)");
+			only(at, f, a, 1, 2, { "dtype" });
+			const Value *d = a.pos.size() == 2 ? &a.pos[1] : named(a, "dtype");
+			if (a.pos.size() == 2 && named(a, "dtype")) fail("build", at, "zeros(): the dtype twice");
+			if (!d) fail("build", at, "zeros() needs its dtype: zeros(shape, f32) (there is no default; zerosLike(t) takes t's)");
 			if (d->t != Value::DType) fail("build", at, "zeros(dtype: ...) needs a dtype such as f32");
 			int dt = d->dt;
 			Ten z = make(dt, shape_arg(at, a.pos[0], "zeros()"));
@@ -2356,6 +2357,7 @@ struct Interp {
 		if (lowering) {
 			bool arrays = true, tensors = true;
 			for (const Value &c : src.parts) { if (c.t == Value::Tensor) arrays = false; else tensors = false; }
+			if (tensors && src.n == 0 && n->yields == 1 && !n->ref) { Value e; if (empty_shape(n, env, srcv, e)) { e.ten = to_sym(e.ten); return e; } }
 			if (tensors) {
 				bool seq = n->flag;
 				for (auto &st : n->state) if (st.op == "merge") seq = true;
@@ -2381,7 +2383,50 @@ struct Interp {
 		if (n->passes) return Value();
 		if (n->yields == 2) { Value k; k.t = Value::Keyed; k.keyed = std::make_shared<const std::vector<KeyedItem>>(out.keyed); return k; }
 		if (n->yields == 0) return Value();
+		if (out.yields.empty() && src.n == 0) { Value e; if (empty_shape(n, env, srcv, e)) return e; }
 		return stack_yields(n, out.yields, srcv, &out.yield_ats);
+	}
+	/* an empty loop's result keeps the yield's shape (round 76): the body built once on an element of zeros (a scratch copy of the
+	 * variables; its run errors mean nothing: the element is not real), its yields' shape and dtype with 0 rows in front. Not known (an
+	 * array source, a run error, no yield reached): false */
+	bool empty_shape(Node *n, Env &env, const Value &srcv, Value &res)
+	{
+		std::vector<Value> parts = srcv.t == Value::Zip ? *srcv.arr : std::vector<Value>{ srcv };
+		for (Value &c : parts) {
+			if (c.t != Value::Tensor || c.ten.shape.empty() || !c.ten.batch.empty() || c.ten.mask) return false;
+			Ten z = make(c.ten.dt, cat({ 1 }, std::vector<int64_t>(c.ten.shape.begin() + 1, c.ten.shape.end())));
+			z.weak = c.ten.weak;
+			c = Value::tensor(z);
+		}
+		Value dummy = parts[0];
+		if (srcv.t == Value::Zip) { dummy.t = Value::Zip; dummy.arr = std::make_shared<const std::vector<Value>>(parts); }
+		Env saved = env;
+		auto saved_unused = failed_unused;
+		auto saved_checks = checks;
+		bool saved_lowering = lowering;
+		lowering = false;   /* (the element is a constant: run on the host, values from the data stay expressions) */
+		LoopOut out;
+		bool ok = true;
+		try {
+			env.scopes.back()[n->w->s] = dummy;
+			Source d = source(n->w->x, dummy);
+			out = run_elements(n, env, d, 0, 1, nullptr, nullptr);
+		} catch (Error &f) {
+			env = saved; failed_unused = saved_unused; checks = saved_checks; lowering = saved_lowering;
+			if (f.d.phase != "run") throw;
+			ok = false;
+		}
+		env = saved;
+		failed_unused = saved_unused;
+		checks = saved_checks;
+		lowering = saved_lowering;
+		if (!ok || out.yields.empty()) return false;
+		Value one = stack_yields(n, out.yields, dummy, &out.yield_ats);
+		if (one.t != Value::Tensor || one.ten.shape.empty()) return false;
+		Ten e = make(one.ten.dt, cat({ 0 }, std::vector<int64_t>(one.ten.shape.begin() + 1, one.ten.shape.end())));
+		e.weak = one.ten.weak;
+		res = Value::tensor(e);
+		return true;
 	}
 
 	/* `sequential` with only integer reductions as state: exact in any order, so it has no effect (a build error: the dtypes are known now) */
