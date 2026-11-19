@@ -6,7 +6,8 @@
  *                                                           --bind <input>=<file> (a checkpoint or tensor file as a record of tensors, a .json
  *                                                           file as a record), --policy <key>=<value>, --explain (the named operations and the
  *                                                           placement of the lowered program, on stderr), --no-pushdown (compute
- *                                                           a foreach's whole result even where only part is read: to compare)
+ *                                                           a foreach's whole result even where only part is read: to compare),
+ *                                                           --no-prune (build both branches of an if on a loop's position: to compare)
  *   skl generate [options] --tokens <id,id,...> --steps <n> <file.skein>
  *                                                           greedy decoding: the script's value is a function of `tokens` (Int64 [t]) giving the
  *                                                           next token's id (the argmax of the last token's logits); each step runs it on the
@@ -528,6 +529,7 @@ int skl_main(int argc, char **argv)
 			else if (f == "--policy" && a + 1 < argc) o.push_back(std::string("policy.") + argv[++a]);
 			else if (f == "--explain") o.push_back("explain=true");
 			else if (f == "--no-pushdown") o.push_back("pushdown=false");
+			else if (f == "--no-prune") o.push_back("prune=false");
 			else if (cmd == "generate" && f == "--tokens" && a + 1 < argc) { std::stringstream ss(argv[++a]); std::string w; while (std::getline(ss, w, ',')) tokens.push_back(strtoll(w.c_str(), nullptr, 10)); }
 			else if (cmd == "generate" && f == "--steps" && a + 1 < argc) steps = strtol(argv[++a], nullptr, 10);
 			else if (cmd == "generate" && f == "--state" && a + 1 < argc) states.push_back(argv[++a]);

@@ -134,6 +134,7 @@ struct RunOptions {
 	bool merge_check = false;       /* run every loop with a merge rule also split into chunks, and check the identity */
 	std::string lower;              /* not empty: lower the program onto libskein's graphs and run it there ("reference", "pjrt", a ggml device) */
 	std::vector<std::string> policy;   /* the lowered graph's policy keys after prefer=accuracy, matmul_precision=highest ("deterministic=true") */
+	bool prune = true;              /* an if on a loop's position builds only its rows; a loop with state and such an if runs element by element (round 78; false: as before, to compare) */
 	bool pushdown = true;           /* reading part of a foreach's result computes only that part (false: everything, to compare) */
 	bool explain = false;           /* a diagnostic (severity "info") of the named operations used and the placement's operations per stage */
 	/* script inputs bound to files: name -> path. A .json file becomes a record of its values (numbers, strings, Bools, arrays, records;

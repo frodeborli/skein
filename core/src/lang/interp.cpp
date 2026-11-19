@@ -2358,7 +2358,7 @@ struct Interp {
 			for (int64_t i = b; i < e; i++) {
 				env.scopes.emplace_back();
 				std::map<std::string, int> tvars;
-				{ Ten k = make(SK_INT64, {}); memcpy(wdata(k), &i, 8); env.scopes.back()[n->s2] = Value::tensor(k); }   /* (an i64 position, not known when building: as lowered; round 76) */
+				{ Ten k = make(SK_INT64, {}); memcpy(wdata(k), &i, 8); k.known = known_positions == n; env.scopes.back()[n->s2] = Value::tensor(k); }   /* (an i64 position, not known when building: as lowered, round 76; known in a loop run element by element to decide its ifs, round 78) */
 				Ten eoff;
 				if (ref_off) eoff = element(*ref_off, i);
 				exec(n->z, env);   /* let v = #s[k] (the checker's one loop form) */
@@ -2551,23 +2551,32 @@ struct Interp {
 		} else srcv = given ? *given : eval(orig, env);
 		env.scopes.back()[n->w->s] = srcv;
 		src = source(orig, srcv);
+		bool unrolled = false;   /* (round 78: a loop with state run element by element to decide its ifs on positions) */
 		if (lowering) {
 			bool arrays = true, tensors = true;
 			for (const Value &c : src.parts) { if (c.t == Value::Tensor) arrays = false; else tensors = false; }
 			if (tensors && src.n == 0 && n->yields == 1 && !n->ref) { Value e; if (empty_shape(n, env, srcv, e)) { e.ten = to_sym(e.ten); return e; } }
-			if (tensors) {
-				bool seq = n->flag;
-				for (auto &st : n->state) if (st.op == "merge") seq = true;
+			bool seq = n->flag;
+			for (auto &st : n->state) if (st.op == "merge") seq = true;
+			/* round 78: a loop with state whose body has an if on its position (FlashAttention's j <= i) runs element by element, its
+			 * positions known when building, so that the if is decided per element and the tiles it does not take are not built
+			 * (if_rows); otherwise one scan */
+			unrolled = tensors && seq && opt.prune && src.n > 1 && src.n <= 4096 && !n->ref && position_if(n->y, n->s2);
+			if (tensors && !unrolled) {
 				Value r = seq ? loop_scan(n, env, src, srcv, by_offsets, ref_off, ref_root, rp) : loop_batched(n, env, src, srcv, by_offsets, ref_off, ref_root, rp);
 				sequential_check(n, env);
 				return r;
 			}
-			if (!arrays) not_lowered(orig, "zip() of an array and a tensor");
+			if (!arrays && !unrolled) not_lowered(orig, "zip() of an array and a tensor");
 		}
 
 		std::vector<Value> initial;
 		for (auto &s : n->state) { Value *v = env.find(s.name); initial.push_back(v ? *v : Value()); }
-		LoopOut out = run_elements(n, env, src, 0, src.n, by_offsets ? &ref_off : nullptr, by_offsets ? &ref_root : nullptr);
+		const Node *saved_known = known_positions;
+		if (unrolled) known_positions = n;
+		LoopOut out;
+		try { out = run_elements(n, env, src, 0, src.n, by_offsets ? &ref_off : nullptr, by_offsets ? &ref_root : nullptr); } catch (...) { known_positions = saved_known; throw; }
+		known_positions = saved_known;
 		bool merged = false;
 		for (auto &s : n->state) if (s.op == "merge") merged = true;
 		if (opt.merge_check && merged && !n->flag && !lowering) merge_check(n, env, src, out, initial, by_offsets ? &ref_off : nullptr, by_offsets ? &ref_root : nullptr);
@@ -3340,8 +3349,182 @@ struct Interp {
 		if (own) collectors.pop_back();
 		set_seen = saved_seen; checks = saved_checks; failed_unused = saved_unused;
 	}
+	/* ---- ifs on loop positions (round 78): an if whose condition compares a batched loop's position with a value known when building holds
+	 * on a range of that loop's positions; only those rows are built (the branch on the rows sliced out, then put back), the rest is not
+	 * computed. FlashAttention's tiles past the query are skipped this way ---- */
+	const Node *known_positions = nullptr;   /* the loop whose positions are known when building (run element by element) */
+	int prunes = 0;                          /* (explain: ifs on positions built only on their rows) */
+	/* the body has an if whose condition reads the loop's position (key) */
+	static bool position_if(const Node *b, const std::string &key)
+	{
+		if (!b || key.empty()) return false;
+		if (b->k == K::If && reads_name(b->x, key)) return true;
+		for (const Node *c : { b->x, b->y, b->z }) if (c && c->k != K::Lambda && c->k != K::Func && position_if(c, key)) return true;
+		for (const Node *c : b->v) if (position_if(c, key)) return true;
+		return false;
+	}
+	static bool reads_name(const Node *e, const std::string &key)
+	{
+		if (!e) return false;
+		if (e->k == K::Name && e->s == key) return true;
+		for (const Node *c : { e->x, e->y, e->z }) if (reads_name(c, key)) return true;
+		for (const Node *c : e->v) if (reads_name(c, key)) return true;
+		return false;
+	}
+	/* the positions [lo, hi) of the batched loop axis A where the condition c (a comparison of an affine position and a known integer) holds */
+	bool position_range(Node *cond, Env &env, size_t &A, int64_t &lo, int64_t &hi)
+	{
+		if (cond->k != K::Call || !cond->x || cond->x->k != K::Std || cond->v.size() != 2 || cond->v[0]->k == K::NamedArg || cond->v[1]->k == K::NamedArg) return false;
+		const std::string &op = cond->x->s;
+		if (op != "less" && op != "lessEqual" && op != "greater" && op != "greaterEqual" && op != "equal" && op != "notEqual") return false;
+		Value a = eval(cond->v[0], env), b = eval(cond->v[1], env);
+		auto known_int = [](const Value &v, int64_t &k) {
+			if (v.t == Value::Num && v.isint) { k = v.i; return true; }
+			if (v.t == Value::Tensor && v.ten.shape.empty() && is_int(v.ten.dt) && v.ten.batch.empty() && v.ten.known) {
+				if (!v.ten.sym && v.ten.buf) { k = geti(v.ten, 0); return true; }
+				if (v.ten.sym && v.ten.host) { Ten h = v.ten; h.buf = v.ten.host; k = geti(h, 0); return true; }
+			}
+			return false;
+		};
+		auto pos = [&](const Value &v) { return v.t == Value::Tensor && v.ten.sym && v.ten.affine.loop >= 0 && v.ten.affine.a != 0 && v.ten.shape.empty() && !v.ten.mask; };
+		int64_t k = 0;
+		bool left;
+		const Value *p;
+		if (pos(a) && known_int(b, k)) { left = true; p = &a; }
+		else if (pos(b) && known_int(a, k)) { left = false; p = &b; }
+		else return false;
+		A = (size_t)p->ten.affine.loop;
+		if (A >= loops.size()) return false;
+		int64_t L = loops[A], ca = p->ten.affine.a, cb = p->ten.affine.b;
+		lo = -1; hi = -1;
+		for (int64_t q = 0; q < L; q++) {
+			int64_t v = ca * q + cb, x = left ? v : k, y = left ? k : v;
+			bool t = op == "less" ? x < y : op == "lessEqual" ? x <= y : op == "greater" ? x > y : op == "greaterEqual" ? x >= y : op == "equal" ? x == y : x != y;
+			if (t) { if (lo < 0) lo = q; else if (hi >= 0) return false; }   /* (not one range: not handled) */
+			else if (lo >= 0 && hi < 0) hi = q;
+		}
+		if (lo < 0) { lo = hi = 0; return true; }
+		if (hi < 0) hi = L;
+		return true;
+	}
+	/* v with its rows [lo, hi) of loop axis A (values that do not vary along it unchanged); false: a value it cannot slice */
+	bool slice_rows(Value &v, size_t A, int64_t lo, int64_t hi, int64_t L)
+	{
+		if (v.t == Value::Tensor) {
+			if (!v.ten.sym || v.ten.batch.size() <= A || v.ten.batch[A] == 1) return true;
+			if (v.ten.mask || v.ten.batch[A] != L) return false;
+			std::vector<bld::Range> rs(A + 1);
+			rs[A].start = bld::Bound(lo); rs[A].stop = bld::Bound(hi);
+			Ten t = of_expr(B->slice(v.ten.sym, rs), v.ten.batch.size(), v.ten.weak);
+			t.anykind = v.ten.anykind;
+			if (v.ten.affine.loop == (int)A) { t.affine = v.ten.affine; t.affine.b += t.affine.a * lo; }   /* (the position, on the rows from lo) */
+			v = Value::tensor(t);
+			return true;
+		}
+		if (v.t == Value::Rec || v.t == Value::Arr || v.t == Value::Zip) {
+			auto &src = v.t == Value::Rec ? *v.rec : std::vector<std::pair<std::string, Value>>();
+			if (v.t == Value::Rec) {
+				auto r = std::make_shared<std::vector<std::pair<std::string, Value>>>(src);
+				for (auto &kv : *r) if (!slice_rows(kv.second, A, lo, hi, L)) return false;
+				v.rec = r;
+			} else {
+				auto r = std::make_shared<std::vector<Value>>(*v.arr);
+				for (Value &x : *r) if (!slice_rows(x, A, lo, hi, L)) return false;
+				v.arr = r;
+			}
+			return true;
+		}
+		return true;
+	}
+	/* old (all L rows of axis A) with its rows [lo, hi) replaced by nv's; false: values that cannot be put together */
+	bool merge_rows(const Value &old, const Value &nv, size_t A, int64_t lo, int64_t hi, int64_t L, Value &out)
+	{
+		if (old.t == Value::Rec && nv.t == Value::Rec) {
+			if (old.rec->size() != nv.rec->size()) return false;
+			auto r = std::make_shared<std::vector<std::pair<std::string, Value>>>();
+			for (size_t k = 0; k < old.rec->size(); k++) {
+				if ((*old.rec)[k].first != (*nv.rec)[k].first) return false;
+				Value m;
+				if (!merge_rows((*old.rec)[k].second, (*nv.rec)[k].second, A, lo, hi, L, m)) return false;
+				r->push_back({ (*old.rec)[k].first, m });
+			}
+			out = old; out.rec = r;
+			return true;
+		}
+		if ((old.t != Value::Tensor && !old.weak()) || (nv.t != Value::Tensor && !nv.weak())) { if (same(old, nv)) { out = old; return true; } return false; }
+		Ten o = old.t == Value::Tensor ? to_sym(old.ten) : to_sym(materialise(old)), w = nv.t == Value::Tensor ? to_sym(nv.ten) : to_sym(materialise(nv));
+		if (old.t != Value::Tensor) o.weak = true;   /* (a number: weak, as it was) */
+		if (nv.t != Value::Tensor) w.weak = true;
+		if (o.mask || w.mask) return false;
+		if (w.dt != o.dt && o.weak && !w.weak) o = of_expr(B->cast(Opd(o.sym), w.dt), o.batch.size());
+		else if (w.dt != o.dt) { if (!w.weak) return false; w = of_expr(B->cast(Opd(w.sym), o.dt), w.batch.size()); }
+		if (w.shape != o.shape) return false;
+		std::vector<int64_t> tb = batch_of(o.batch, w.batch);
+		if (tb.size() <= A) tb.resize(A + 1, 1);
+		std::vector<int64_t> to = tb, tw = tb;
+		to[A] = L; tw[A] = hi - lo;
+		Ref of = bcast(lifted(o, tb.size(), o.shape.size()), cat(to, o.shape));
+		Ref wf = bcast(lifted(w, tb.size(), w.shape.size()), cat(tw, w.shape));
+		std::vector<Ref> parts;
+		auto piece = [&](int64_t a, int64_t b) { std::vector<bld::Range> rs(A + 1); rs[A].start = bld::Bound(a); rs[A].stop = bld::Bound(b); return B->slice(of, rs); };
+		if (lo > 0) parts.push_back(piece(0, lo));
+		parts.push_back(wf);
+		if (hi < L) parts.push_back(piece(hi, L));
+		Ten t = of_expr(parts.size() == 1 ? parts[0] : B->concat(parts, (int64_t)A), tb.size(), o.weak && w.weak);
+		out = Value::tensor(t);
+		return true;
+	}
+	static bool has_yield_or_scatter(const Node *b)
+	{
+		if (!b) return false;
+		if (b->k == K::Yield || (b->k == K::Foreach && b->ref)) return true;
+		if (b->k == K::Call && b->x && b->x->k == K::Std && b->x->s == "scatter" && b->x->decl) return true;
+		for (const Node *c : { b->x, b->y, b->z }) if (has_yield_or_scatter(c)) return true;
+		for (const Node *c : b->v) if (has_yield_or_scatter(c)) return true;
+		return false;
+	}
+	/* the if n on the rows [lo, hi) of loop axis A only: true when done (its effects in env), false when it cannot (nothing changed) */
+	bool if_rows(Node *n, Env &env, size_t A, int64_t lo, int64_t hi, Value &res)
+	{
+		int64_t L = loops[A];
+		Node *body = n->y;
+		if (lo == 0 && hi == L) { res = body->k == K::If ? eval(body, env) : eval_block(body, env); return true; }   /* (taken by every row) */
+		if (lo >= hi) {   /* taken by none: the else, by every row */
+			res = !n->z ? Value() : n->z->k == K::If ? eval(n->z, env) : eval_block(n->z, env);
+			return true;
+		}
+		if (n->z || has_yield_or_scatter(body)) return false;
+		auto snap = env.scopes;
+		std::vector<std::map<std::string, Value>> sliced = env.scopes;
+		for (auto &sc : sliced) for (auto &kv : sc) if (!slice_rows(kv.second, A, lo, hi, L)) return false;
+		std::vector<Ten> spath = path;
+		for (Ten &t : path) { Value pv = Value::tensor(t); if (!slice_rows(pv, A, lo, hi, L)) { path = spath; return false; } t = pv.ten; }
+		std::vector<int64_t> sloops = loops;
+		env.scopes = sliced;
+		loops[A] = hi - lo;
+		try { if (body->k == K::If) eval(body, env); else eval_block(body, env); }
+		catch (...) { env.scopes = snap; loops = sloops; path = spath; throw; }
+		loops = sloops; path = spath;
+		auto after = env.scopes;
+		env.scopes = snap;
+		for (size_t s = 0; s < snap.size() && s < after.size(); s++)
+			for (auto &kv : snap[s]) {
+				auto it = after[s].find(kv.first);
+				if (it == after[s].end() || same(it->second, sliced[s][kv.first])) continue;
+				Value m;
+				if (!merge_rows(kv.second, it->second, A, lo, hi, L, m)) { env.scopes = snap; return false; }
+				env.scopes[s][kv.first] = m;
+			}
+		return true;
+	}
+
 	Value if_sym(Node *n, Env &env, const Value &c)
 	{
+		if (opt.prune) {   /* (an if on a loop's position: only the rows that take it are built) */
+			size_t A; int64_t lo, hi;
+			Value res;
+			if (position_range(n->x, env, A, lo, hi) && if_rows(n, env, A, lo, hi, res)) { prunes++; return res; }
+		}
 		if (c.ten.dt != SK_BOOL || !c.ten.shape.empty()) condition(n->x, c);   /* (its error) */
 		Value notc = not_(n->x, c);
 		Ten gthen = path.empty() ? c.ten : binop(n, "&&", Value::tensor(path.back()), c).ten;
@@ -4067,6 +4250,7 @@ struct Interp {
 			msg += "; reading part of a foreach's result:";
 			if (pushed.empty()) msg += " none";
 			for (size_t k = 0; k < pushed.size(); k++) msg += (k ? ", " : " ") + pushed[k];
+			msg += "; ifs on a loop's position built only on their rows: " + std::to_string(prunes);
 			if (!opt.states.empty()) {
 				msg += "; states kept on the device:";
 				for (size_t k = 0; k < L.nout; k++) if (is_state[k]) msg += " " + L.names[k] + (into[k] ? " (read there, written into it in place)" : " (from the host this run, kept there after)");

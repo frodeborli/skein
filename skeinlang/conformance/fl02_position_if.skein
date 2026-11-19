@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 78: an if on a loop's position (and a value known when building) is built only on the positions that take it: here a range
+// at the start (i < 3), in the middle (2 * i + 1 >= 5 and i <= 5 nested), all (i >= 0), none (i > 100), one changing a record; an if
+// with an else and one on positions that are not one range (i != 2) build both branches as before. The results are the same either way
+//! input xs = rng.standard_normal((8, 3)).astype(np.float32)
+//! expect = (lambda r, w: np.stack([np.where(r < 3, w * 2, w), np.where((r >= 2) & (r <= 5), w + 10, w), w + 1, w, np.where(r < 4, w - 1, w + 1), np.where(r != 2, w * 3, w), np.broadcast_to(np.where(r < 3, w.sum(1, keepdims=True) + 1, 0), w.shape)]))(np.arange(8)[:, None], xs)
+skein 1;
+positions(xs) {
+    let out = foreach (xs as i => x) {
+        let a = x;
+        if (i < 3) { a = a * 2.0; }
+        let b = x;
+        if (2 * i + 1 >= 5) { if (i <= 5) { b = b + 10.0; } }
+        let c = x;
+        if (i >= 0) { c = c + 1.0; }
+        let d = x;
+        if (i > 100) { d = d - 1.0; }
+        let e = x;
+        if (i < 4) { e = e - 1.0; } else { e = e + 1.0; }
+        let f = x;
+        if (i != 2) { f = f * 3.0; }
+        let r = { s: zeros([3], f32), n: 0.0 };
+        if (i < 3) { r = { s: r.s + sum(x), n: r.n + 1.0 }; }
+        yield [a, b, c, d, e, f, r.s + r.n];
+    };
+    permute(out, [1, 0, 2])
+}
+xs => positions(xs)
