@@ -1,0 +1,472 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// SkeinLang, the kitchen sink: every construct of the language as decided up to 2026-11-19, in one file.
+//
+// Status tags on each section:
+//   [v1]       implemented and gated (rounds 70-74)
+//   [r75]      being implemented in round 75
+//   [planned]  decided, scheduled for the round after 75
+//   [pending]  proposed, waiting for Frode's decision
+//
+// This file is a specification by example, not yet a runnable program: it uses [r75], [planned] and [pending] features.
+
+skein 1;                                   // [v1] required first line: the language version this file was written for
+
+
+// ============================================================================================================
+// 1. Imports                                                                             [v1] [r75] [planned]
+// ============================================================================================================
+
+use "layers.skein";                        // every public name of layers.skein
+use "rotary.skein" ropeScaled, ropeFactors;   // only these names
+// Names starting with _ are private to their file: use "f.skein" _helper; is an error.
+// [planned] An explicitly imported name (use "f.skein" a, b;) is a declaration in the scope of the use: declaring
+// the same name again in that scope is an error, as for any duplicate. Names from a wildcard import (use "f.skein";)
+// sit in a scope just outside it: a local declaration shadows them, so a library that grows a new name never breaks
+// a file that already uses that name.
+
+
+// ============================================================================================================
+// 2. Values, let and assignment                                                                         [v1]
+// ============================================================================================================
+
+let eps = 1e-6;                            // a binding; let is reassignable
+let count = 0;
+count = count + 1;                         // assignment; there is no ++ or --
+count += 1;                                // compound assignment: += -= *= /= %= &= |= ^= <<= >>=
+let a = 0;
+let b = 0;
+a = b = 2;                                 // assignment is an expression; a chain is fine
+let c = (a = a + 1) > 2;                   // inside a larger expression an assignment needs parentheses
+
+// Every value is a value: tensors, numbers, strings, lists, records, functions. No pointers, no aliasing:
+let r1 = { m: 1, l: 0 };
+let rCopy = r1;
+rCopy.m = 5;                               // r1.m is still 1
+
+// Reserved words (keywords even where unused yet), usable as record field names after . and as record keys:
+//   let true false foreach yield if else use std
+//   this interface is return match enum const null extends class struct new break continue for
+// Contextual (keywords only in their position): as, sequential, merge, skein, to, step
+let config = { class: "decoder", type: 1 };   // reserved words as field names are fine
+let k = config.class;
+
+
+// ============================================================================================================
+// 3. Functions                                                                                      [v1] [r75]
+// ============================================================================================================
+
+double(x) => x * 2;                        // expression body: =>
+scaled(x, factor = 2.0) {                  // block body: no =>; a default parameter
+    let y = x * factor;
+    y                                      // the last expression is the value
+}
+softmaxLast(x, axis = length(x.shape) - 1) => softmax(x, axis: axis);   // a default may read earlier parameters
+// f(x) => { ... } with a block is a load error ("drop the => before a block body"); f(x) => { m: x } is a record.
+
+let triple = (x) => x * 3;                 // a lambda; lambdas keep => for both body forms
+let clampTo = (x, hi) => {
+    let y = minimum(x, hi);
+    y
+};
+
+// A named function is sugar for an immutable let-bound lambda, bound where it is declared:
+//   double(x) => x * 2;    is    let double = (x) => x * 2;   (and double can never be reassigned)
+// The one difference: a named function sees its own name, for build-time recursion only (section 14).
+// No hoisting: a name is usable only below its declaration. Named-function syntax is top-level only.
+
+// Capture by value, automatically, for every function: the value a name had where the function appears.
+let base = 10;
+addBase(x) => x + base;
+base = 20;                                 // addBase still adds 10
+// A lambda may not assign an outer variable (functions are pure).
+
+// Calls: x.f(a) is f(x, a) for every function; named arguments; parentheses always.
+let s1 = double(3);
+let s2 = 3.double();
+let s3 = softmax(zeros([4], f32), axis: 0);
+
+
+// ============================================================================================================
+// 4. Scopes and shadowing                                                                               [v1]
+// ============================================================================================================
+
+let some = 1;
+foreach (zeros([3], i64) as z) {
+    let some = 6;                          // a new variable in the loop body's scope
+    some = some + 1;
+}                                          // [pending] a statement foreach with no effect at all: an error?
+// some is 1 here.
+// Declaring a name twice in one scope is a load error; using a name above a later declaration of it in the same
+// scope is a load error (a name means one thing per scope). Shadowing across scopes, standard-library names
+// included, is free and gives no warning.
+inner(x) {
+    let double = (y) => y * 4;             // shadows the top-level double inside inner only
+    double(x)
+}
+let m1 = std.max(zeros([3], f32));         // std. always reaches the standard library, even when shadowed
+
+
+// ============================================================================================================
+// 5. Types, dtypes and annotations                                                       [v1] [planned] [pending]
+// ============================================================================================================
+
+// dtypes: bool i8 i16 i32 i64 u8 u16 u32 u64 f16 bf16 f32 f64 (plus the quantised storage types of checkpoints)
+let z = zeros([2, 3], f32);                // creation functions require a dtype: zeros, ones, full, linspace
+let zn = zeros([2, 3], dtype: f32);       // the dtype by position or by name
+let o = ones([4], i64);
+let f = full([2, 2], 7.5, f32);
+let zl = zerosLike(z);                     // shape and dtype from z
+
+// Plain numbers are weak, with a kind: weak int, weak float, weak bool. They take the dtype of the tensor they meet.
+let w = 2 * z;                             // f32: a weak int adapts to integer and float tensors
+let wf = 0.5 * z;                          // f32: a weak float adapts to float tensors
+// [planned] a weak int must fit its dtype exactly (300 * u8(x), -1 * u32(x), 16777217 * f32(x) are build errors);
+// a weak float may round but not overflow (0.1 * f16(x) is fine, 1e10 * f16(x) is a build error).
+// [planned] kinds don't mix: 0.5 * i64(x) and true + 1 are errors (today: Float64, and 2); a weak float meets only
+// float tensors, a weak bool only bool tensors. (May be relaxed later, e.g. a stronger float.)
+// Defaults when nothing gives a dtype: i64, f64, bool.
+
+// Conversions are explicit: a function per dtype, also as a method. Two typed tensors of different dtypes never mix.
+let zi = i64(z);
+let half = f16(z);
+let half2 = z.f16();
+let tenth = 0.1.f16();                     // a number literal takes methods too: 0.1 rounded to f16
+let bitsOf = bitcast(z, u32);              // reinterprets the bits (same size), no conversion
+
+// Annotations: a dtype and a shape, sizes as names (bound from the value) or numbers; ? is any size there.
+dot(a: f32[n], b: f32[n]) => sum(a * b);   // n binds; a and b must agree
+firstRows(x: [r, d], k) => x.first(k);     // dtype omitted: any dtype
+anyMiddle(x: f32[8, ?, 16]) => x;          // ? in an annotation: any size
+lastDim(x: [..., d]) => d;                 // ... : any number of leading axes, once per annotation
+batchLast(x: f32[b, ..., d]) => x;
+sameType(x: T[n, d], w: T[d]) => x * w;    // a type variable: any dtype, the same for both
+anyFloat(x: float[n]) => x;                // dtype families: float, int
+scale2(x: f32[n], s: f32) => x * s;        // scale2(xs, 2.5): a plain number meeting an annotation becomes f32
+
+// [planned] A config read from a file is a map: its keys are strings, read explicitly; .field is only for records
+// whose fields the program itself wrote. A missing key is an error naming the key and the file.
+layerCount(cfg) => cfg["num_hidden_layers"];
+
+
+// ============================================================================================================
+// 6. Numbers and operators                                                                    [v1] [r75] [planned]
+// ============================================================================================================
+
+let ar = 7 + 2 * 3 - 1;                    // + - * / (true division) % (truncated: sign of the left operand) **
+let iq = 7 \ 2;                            // [r75] integer division: sugar for std.intdiv(7, 2) = 3
+let bits = (12 & 10) | (1 << 3) ^ 5;       // & | ^ ~ on integers and bools; << >> on integers
+let flip = ~i64([1, 2]);
+let pw = 2 ** 10;
+let md = -7 % 3;                           // -1: % takes the sign of the left operand
+let hex = 0xff;
+let million = 1_000_000;                   // _ separates digits
+let neg = -z;
+let mm = ones([2, 3], f32) @ ones([3, 4], f32);   // matrix product
+let cmp = z == 0;                          // comparisons are element-wise: a bool tensor (== != < <= > >=)
+let logic = !(z > 1) && (z != 0) || z < -1;   // && || ! on bools, element-wise on bool tensors
+let tern = z > 0 ? z : 0.0;                // element-wise choice on tensors (std.where)
+let inf1 = -inf;                           // inf, nan, pi, e: standard-library constants (shadowable)
+let q = ?;                                 // [planned] the constant -1; meaningful only as a reshape target size
+// Every operator is sugar for a std. call: a + b is std.add(a, b), so shadowing add never changes +.
+// (a < b) < c is allowed; a < b < c is a load error (no comparison chains).
+
+
+// ============================================================================================================
+// 7. Ranges: the bottom turtle                                                                [r75] [planned]
+// ============================================================================================================
+
+let r0 = 0 to 10;                          // [0, 1, ..., 10]: 11 values, the end included
+let r2 = 0 to 10 step 2;                   // [0, 2, 4, 6, 8, 10]
+let r3 = 10 to 1 step -3;                  // [10, 7, 4, 1]: the step's sign alone gives the direction
+let r4 = 10 to 1;                          // empty: the end lies behind the start (no automatic step -1)
+let r5 = 0 to 3 - 1;                       // [0, 1, 2]: to binds below arithmetic
+// Integers known at build time only (sizes taken from shapes are build-time values: 0 to t - 1 for x: [t, d] is fine);
+// step 0 is an error; floats are an error pointing to linspace. The result is weak int, like the literal [0, 1, 2].
+// The end is included only if it lies exactly on the grid: 0 to 10 step 3 is [0, 3, 6, 9].
+range(n) => 0 to n - 1;                    // a library function in std.skein
+let lin = linspace(0.0, 1.0, 11, f32);     // floats: you state the count and, as with every creation function, the dtype
+
+
+// ============================================================================================================
+// 8. Indexing and views                                                             [v1] [r75] [planned] [pending]
+// ============================================================================================================
+
+let t = zeros([5, 4, 3], f32);
+let row = t[0];                            // one integer index along the first axis: shape (4, 3)
+let el = t[0][1][2];                       // one bracket per axis
+let rows = t[0 to 2];                      // an integer tensor as index: rows 0, 1, 2 (a view: affine)
+let picks = t[[4, 0, 0]];                  // any rows, any order, repeats: a gather, shape (3, 4, 3)
+// A bracket takes a single integer or a 1-axis integer tensor ([planned]: a 2-axis index tensor is an error;
+// a batched lookup is foreach (ids as row) => table[row]). An index never broadcasts: it gathers.
+t[0] = zeros([4, 3], f32);                 // writing through a bracket: t = std.put(t, 0, ...)
+t[0 to 4 step 2] = 1.0;                    // [pending] assignment broadcasting the value to the selection
+// Offsets start at 0 and count forward: a negative position or axis is out of bounds (t[-1], t.from(-1),
+// axis: -1 all fail). Counting from the end is arithmetic: t[length(t) - 1] or t.lastElement().
+
+let v1 = t.first(2);                       // views clamp at the far end: first(99) is the whole tensor
+let v2 = t.last(2);
+let v3 = t.from(3);                        // from(99) is empty
+let v4 = t.slice(1, 2);                    // start 1, count 2
+let v5 = t.step(2);                        // every second row
+let v6 = t.take(1, axis: 2);               // other axes through methods with axis:
+let v7 = t.slice(0, 2, axis: 1);
+let fe = t.firstElement();                 // of an empty tensor: a run error
+let le = t.lastElement();
+let shp = t.shape;                         // the sizes: [5, 4, 3]
+let dt = t.dtype;                          // f32; .shape and .dtype are the only properties
+let rank = length(t.shape);                // length(x) is x.shape[0]; for t.shape it is the rank, 3
+let tt = zeros([2, 3], f32).transpose();   // the last two axes swapped: (3, 2); there is no .T property
+let rs = reshape(t, [?, 3]);               // [planned] ? is the size that makes the elements fit: (20, 3)
+let pm = permute(t, [2, 0, 1]);
+let ct = concat([zeros([2, 3], f32), ones([1, 3], f32)], axis: 0);
+let rv = t.reverse();
+let win = t.from(1).first(3);              // views compose: rows 1, 2, 3
+let posOnly = zeros([6], f32).compress(zeros([6], f32) > 0);   // the elements where a mask holds
+let col = zeros([6], f32).unsqueeze(1);    // a new axis of size 1: (6, 1)
+let bc = zeros([6], f32).broadcastTo([3, 6]);   // stretching is always explicit or through arithmetic
+let lastCol = t.lastElement(axis: 2);      // (5, 4): firstElement/lastElement remove that axis
+let g = zeros([3, 4], f32);
+g[1][2] = 5.0;                             // writing one element through two brackets
+// Outside a loop, x[ids] = v with a position repeated in ids is a run error (x = std.put(x, ids, v)): nothing combines.
+
+
+// ============================================================================================================
+// 9. Records and lists                                                                      [v1] [r75] [planned]
+// ============================================================================================================
+
+let state = { m: -inf, l: 0.0, acc: zeros([4], f32) };
+let lm = state.m;
+let names = ["full_attention", "sliding_attention"];   // a list: build-time, any values
+let nested = { layers: [{ w: zeros([2], f32) }, { w: ones([2], f32) }] };
+let w0 = nested.layers[0].w;
+let ints = [0, 1, 2, 3];                   // [planned] same-shaped elements: a tensor of shape (4), weak int
+let floats = [0, 1.0, 2, 3];               // a tensor of shape (4), weak float (one float makes them all floats)
+let grid = [[1, 2], [3, 4]];               // a tensor of shape (2, 2)
+let mixedList = [zeros([2], f32), "name"]; // different shapes or kinds: a list
+let noType = all([]);                      // [r75] an empty literal takes its dtype from where it is used
+let blk = { let a1 = 1; a1 + 1 };          // a block expression: its last expression is its value
+let ops = { next: (x) => x + 1 };
+let stepped = (ops.next)(3);               // calling a function kept in a record field
+
+
+// ============================================================================================================
+// 10. if                                                                                                [v1]
+// ============================================================================================================
+
+pick(cfg) => if (cfg["kind"] == "full") { 1 } else { 2 };   // known at build time: chooses structure
+let pos = if (z[0][0] > 0) { z } else { zl };   // known only at run time: only the taken branch counts
+// (the compiler may compute both and select). if (z > 0) on a bool tensor is an error: a tensor has no truth
+// value; use all(), any() or the element-wise ?: .
+// An if without else is a statement; using it as a value is a load error.
+if (count > 3) { count = 0; }
+
+
+// ============================================================================================================
+// 11. foreach                                                                      [v1] [r75] [planned] [pending]
+// ============================================================================================================
+
+let xs = zeros([6], f32);
+let ys = ones([6], f32);
+let mat = zeros([3, 4], f32);
+
+let doubled = foreach (xs as x) { yield x * 2; };          // map: an expression foreach
+let doubled2 = foreach (xs as x) => x * 2;                 // [planned] one-expression form: { yield x * 2; }
+// A foreach always has a body: foreach (xs as x) alone is an error.
+let withPos = foreach (xs as i => x) { yield x + f32(i); };   // the position (i64: convert to mix with f32)
+let pairs = foreach (zip(xs, ys) as [x, y]) { yield x * y; };   // zip: lockstep, equal lengths
+let big = foreach (xs as x) { if (x > 5) { yield x; } };   // filter
+let both = foreach (xs as x) { yield x; yield -x; };       // two yields per element: (12)
+let counted = foreach (0 to 3 as i) { yield i * i; };      // over a range
+let triples = foreach (zip(xs, ys, xs) as i => [x, y, u]) => x * y + u;   // zip of three, with the position
+let signs = foreach (xs as x) => if (x > 0) { 1.0 } else { -1.0 };        // yield an if
+let typed = foreach (zeros([4, 2, 3], f32) as [p1: f32, p2: f32]) => sum(p1 * p2);   // destructure with a check
+
+// & writes each element back into its source variable (a functional update of that variable):
+let clipped = xs;
+foreach (clipped as &x) { if (x > 1.0) { x = 1.0; } }
+// Assigning to a loop variable without & is a load error ("it is a copy of the element").
+let params = zeros([6], f32);
+foreach (params as i => &p) { p -= 0.1 * ys[i]; }         // & with the position: an optimizer step
+let normed = ones([3, 4], f32);
+foreach (normed.rows() as &rw) { rw = rw / sum(rw); }      // & on a view: rows(), columns(), tiles(), slice()
+let tiles1 = zeros([128, 64], f32).tiles(64);              // 2 tiles of (64, 64) along the first axis
+let tiles2 = zeros([128, 128], f32).tiles(64, 64);         // 4 tiles of (64, 64), row-major
+
+// Statement foreach: its value is unused, so it must not yield at top level; it changes & variables and state.
+// Expression foreach: its value is used, so its nest must yield. Yields of statement foreaches nested inside an
+// expression foreach flow outward (flattening):
+let tensor4 = zeros([2, 3, 4, 5], f32);
+let flat = foreach (tensor4 as l1) {       // (6, 4, 5): the inner yields flow up
+    foreach (l1 as l2) { yield l2; }
+};
+let nestedRows = foreach (tensor4 as l1) { // (2, 3, 4, 5): yield foreach keeps the structure
+    yield foreach (l1 as l2) { yield l2; };
+};
+// Every yield reaching one expression foreach has the same shape and dtype; order is source order (positions,
+// then program order within an iteration), however the iterations execute:
+let mixed = foreach (zeros([2, 2, 5], f32) as l1) {        // per l1: its last row, then its rows: (6, 5)
+    yield l1.lastElement();
+    foreach (l1 as l2) { yield l2; }
+};
+// [planned] the yield shape comes from building the body once symbolically, so an empty result keeps its
+// trailing dimensions: foreach (0 to -1 as i) => zeros([3], f32) is (0, 3), not (0).
+// Two general shape rules: shapes are build-time values (foreach (0 to 3 as i) => zeros([i], f32) is an error:
+// zeros' size isn't known at build time, since i is a run-time value inside a parallel body), and every yield into
+// one expression foreach has the same shape and dtype ("can't yield tensors of different shapes").
+
+// Keyed yields: the key chooses the slot; a reduction combines equal keys.
+let tokens = i64([1, 3, 3, 0]);
+let hist = foreach (tokens as tok) { yield tok => 1; }.sum(5);       // scatter-add: [1, 1, 0, 2, 0]
+let best = foreach (zip(tokens, xs.first(4)) as [cls, v]) { yield cls => v; }.max(5);
+let inv = foreach (i64([2, 0, 1]) as i => p) { yield p => i; }.put(3);   // inverse permutation: [1, 2, 0]
+// .put: two values for one key, or a slot no key reaches, is a run error.
+let low = foreach (zip(tokens, xs.first(4)) as [cls, v]) { yield cls => v; }.min(5);
+let woven = foreach (zip(xs.first(3), ys.first(3)) as i => [x, y]) {   // computed keys, parenthesised
+    yield (2 * i) => x;
+    yield (2 * i + 1) => y;
+}.put(6);
+// [pending] renamed .scatterSum(n) .scatterMax(n) .scatterMin(n) .scatter(n), so they stop sharing names
+// with the ordinary reductions.
+
+
+// ============================================================================================================
+// 12. Loop state: reductions, merge and sequential                                                 [v1] [r75]
+// ============================================================================================================
+
+let total = 0.0;
+foreach (xs as x) { total += x; }          // a reduction: parallel, recognised by its shape
+let largest = -inf;
+foreach (xs as x) { largest = maximum(largest, x); }       // s = maximum(s, e): a reduction
+let smallest = inf;
+foreach (xs as x) { if (x < smallest) { smallest = x; } }  // the if form: a reduction (with its own NaN meaning)
+// Recognised shapes: s op= e, s = s op e, s = e op s (op: + * & | ^), s = maximum/minimum(s, e) in either order,
+// if (e > s) { s = e; } with > >= < <=; s appears once, e doesn't read s, nothing else in the loop reads s.
+// Names never matter: only the shape of the code.
+let counts = zeros([5], i64);
+foreach (tokens as tok) { counts[tok] += 1; }             // a reduction into position tok: duplicates combine
+let peak = full([5], -inf, f32);
+foreach (zip(tokens, xs.first(4)) as [tok, v]) { peak[tok] = maximum(peak[tok], v); }
+let dropped = 0;
+let kept = foreach (xs as x) { if (x > 0) { yield x; } else { dropped += 1; } };   // yields and a reduction
+
+let running = 0.0;
+let cumsum = foreach sequential (xs as x) { running += x; yield running; };   // reads the state: in order
+
+let h = zeros([4], f32);
+foreach sequential (zeros([10, 4], f32) as x) { h = h * 0.9 + x; }          // order-dependent: sequential
+let hid = zeros([2], f32);
+foreach sequential (nested.layers as layer) { hid = (hid + 1.0) * layer.w; }   // a layer stack over a list
+let ksum = 0.0;
+let kcomp = 0.0;
+foreach sequential (xs as x) {             // Kahan summation: the in-order rounding is the point
+    let y = x - kcomp;
+    let tk = ksum + y;
+    kcomp = (tk - ksum) - y;
+    ksum = tk;
+}
+
+// sequential that certainly has no effect is an error: no state or a merge rule (load error), only integer/bool
+// reductions (build error, since dtypes are known then). Floating-point reductions may keep it (it fixes the
+// rounding order). Yields are never state.
+let intSum = 0;
+// foreach sequential (i64([1, 2, 3]) as x) { intSum += x; }   // build error: an integer reduction, exact in any order
+
+// merge: how two partial states combine, so state that isn't a plain reduction can still run in parallel:
+rescale(old, cur) => cur == -inf ? 0.0 : exp(old - cur);   // declared above its use: no hoisting
+flashRow(q: [d], k: [m, d], v: [m, d]) {
+    let s = { m: -inf, l: 0.0, acc: zeros([d], f32) };
+    foreach (zip(k, v) as [kr, vr]) merge (s: (a, b) => {
+        let mx = maximum(a.m, b.m);
+        let ca = rescale(a.m, mx);
+        let cb = rescale(b.m, mx);
+        { m: mx, l: a.l * ca + b.l * cb, acc: a.acc * ca + b.acc * cb }
+    }) {
+        let score = sum(q * kr) / sqrt(d);
+        let mx = maximum(s.m, score);
+        let c = rescale(s.m, mx);
+        let p = exp(score - mx);
+        s = { m: mx, l: s.l * c + p, acc: s.acc * c + p * vr };
+    }
+    s.acc / s.l
+}
+
+
+// ============================================================================================================
+// 13. Reductions and the standard library                                                   [v1] [r75] [planned]
+// ============================================================================================================
+
+let sm = sum(mat, axis: 0);                // reductions take axis:; no axis reduces everything
+let mx = max(mat);                         // max/min: single-tensor reductions
+let mn = mean(mat, axis: 1);
+let pr = prod(i64([1, 2, 3]));             // [r75]
+let am = argmax(xs);                       // the position of the largest: 1-axis tensors only
+let ai = argmin(xs);                       // [r75] 1-axis tensors only
+let perRow = foreach (mat as row) => row.argmax();          // [planned] per row: (3)
+let perCol = foreach (mat.transpose() as col) => col.argmax();   // per column: (4)
+// Value reductions (sum, max, min, mean, prod, all, any) keep axis:, since their answer doesn't depend on layout.
+let el1 = maximum(xs, ys);                 // element-wise two-argument forms
+let al = all(xs > 0);                      // [r75] all of nothing is true, any of nothing is false
+let an = any(xs > 0);
+let same = equals(xs, ys);                 // [planned] one bool: same shape and values; also xs.equals(ys)
+assert(length(xs.shape) == 1, "xs must be 1-d");   // [planned] a build or run error with this message
+let ks = xs.sum(axis: 0);                  // x.f(a) is f(x, a)
+let tot = sum(mat, axis: [0, 1]);          // several axes at once
+let rd = round(xs) + floor(xs) + ceil(xs) + trunc(xs);
+let fm = fma(xs, ys, xs);                  // a fused multiply-add only where written
+let srt = sort(xs);
+let top = topk(xs, 2);                     // { values, indices }
+// max(a, b) with two values is an error pointing to maximum(a, b).
+withRotary(x) {
+    use "rotary.skein" ropeFactors;        // use inside a function: the names exist in this body only
+    x * ropeFactors(x)
+}
+
+// The standard library is written in SkeinLang wherever the language can express it; C implements primitives
+// and optional fast paths (named operations), each verified against its SkeinLang definition:
+silu2(x) => x * sigmoid(x);
+rmsNorm2(x: [n, d], weight: [d], eps = 1e-6) =>
+    x * (1 / sqrt(mean(x * x, axis: 1, keepdims: true) + eps)) * weight;
+
+
+// ============================================================================================================
+// 14. Build-time recursion                                                                          [planned]
+// ============================================================================================================
+
+// Allowed only when every recursive call shrinks a build-time measure (a rank, a list length, a non-negative
+// build-time integer); the recursion unrolls in the compiler, kernels never recurse. A function sees its own name.
+flatten(x) {
+    if (length(x.shape) == 0) {
+        [x]
+    } else if (length(x.shape) == 1) {
+        x
+    } else {
+        foreach (x as sub) {
+            foreach (flatten(sub) as v) { yield v; }
+        }
+    }
+}
+
+
+// ============================================================================================================
+// 15. Evaluation and cost                                                                           [r75]
+// ============================================================================================================
+
+// Everything is pure and terminates: when a value is computed is unobservable.
+// Unused values are not computed, and their run errors do not occur (load and build errors always do).
+let unused = xs[argmax(xs) + 100];         // a run-time position, never used: not computed, no run error
+// xs[100] is different: a position known at build time is checked at build time, an error whether used or not.
+// Reading part of a parallel foreach's result computes only that part:
+let firstTwo = (foreach (xs as x) => x * 2).first(2);    // computes 2 values, not 6
+// Open-ended loops (generate until end of text) belong to the host, which calls a compiled program repeatedly.
+
+
+// ============================================================================================================
+// 16. The script's value                                                                                [v1]
+// ============================================================================================================
+
+// A file ends with an optional expression: the script's value. A top-level lambda is the entry point a host
+// calls with inputs (as the Qwen3 recipe does):
+(tokens: i64[t], scale: f32) => {
+    let pos = 0 to t - 1;
+    { next: argmax(f32(tokens) * scale), positions: pos }
+}
