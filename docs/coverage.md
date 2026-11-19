@@ -23,6 +23,7 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | avg_pool2d | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
 | binary_cross_entropy | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 |
 | binary_cross_entropy_with_logits | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
+| bitcast | ok 8 | ok 2 | 0/8 ok, 8 error | ok 2 | 0/8 ok, 8 error | ok 2 | 0/8 ok, 8 error | ok 2 | ok 8 | ok 2 | ok 8 | ok 2 | 0/8 ok, 8 error | ok 2 | 0/8 ok, 8 error | ok 2 |
 | bitwise_and | ok 4 | · | 1/4 ok, 3 error | · | 1/4 ok, 3 error | · | 1/4 ok, 3 error | · | ok 4 | · | ok 4 | · | 1/4 ok, 3 error | · | 1/4 ok, 3 error | · |
 | bitwise_left_shift | ok 3 | · | 0/3 ok, 3 error | · | 0/3 ok, 3 error | · | 0/3 ok, 3 error | · | ok 3 | · | ok 3 | · | 0/3 ok, 3 error | · | 0/3 ok, 3 error | · |
 | bitwise_or | ok 4 | · | 1/4 ok, 3 error | · | 1/4 ok, 3 error | · | 1/4 ok, 3 error | · | ok 4 | · | ok 4 | · | 1/4 ok, 3 error | · | 1/4 ok, 3 error | · |
@@ -175,6 +176,7 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 
 - `pad` on every target: negative widths (cropping) are refused, as numpy.pad does: slice() crops
 - `bitwise_.*` on ggml: ggml has no integer bit operations (it holds integers as Int32 and computes in Float32)
+- `bitcast` on ggml: ggml has no view that reads a tensor as another type (its views keep the type): on a ggml device, placement runs a bitcast on reference:cpu
 - `div` on ggml: true division of integers is Float64 (numpy's promotion), which ggml does not hold
 - `add|mul` on ggml: an integer input is taken within the largest bound (2^22, 2^20 .. 2^10) that proves ggml's Float32 arithmetic of it exact, and checked when uploaded: past it, an error instead of a rounded result (round 73)
 - `mul|sum|prod|matmul|cumsum|cumprod` on ggml: ggml computes integers in Float32 (exact within 2^24): arithmetic that no bound of its inputs (down to 2^10, checked when uploaded) proves exact runs on another device (round 73)
