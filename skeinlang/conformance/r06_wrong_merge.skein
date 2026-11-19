@@ -6,7 +6,7 @@
 //! input v = rng.standard_normal((8, 4)).astype(np.float32)
 //! error run 12:5 the merge rule for 's' does not give the in-order result when the loop is split into chunks
 skein 1;
-rescale(old, new) => new == -inf ? 0 : exp(old - new);
+rescale(old, cur) => cur == -inf ? 0 : exp(old - cur);
 attend(q: [n, d], k: [m, d], v: [m, d]) {
     let s = { m: -inf, l: 0, acc: zeros([n, d]) };
     foreach (zip(k.tiles(2), v.tiles(2)) as [kt, vt]) merge (s: (a, b) => { m: maximum(a.m, b.m), l: a.l + b.l, acc: a.acc + b.acc }) {

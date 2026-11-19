@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // FlashAttention as in LANGUAGE.md, as a script whose value is a lambda
 skein 1;
-// exp(old - new), but 0 when both are -inf (LANGUAGE.md)
-rescale(old, new) => new == -inf ? 0 : exp(old - new);
+// exp(old - cur), but 0 when both are -inf (LANGUAGE.md)
+rescale(old, cur) => cur == -inf ? 0 : exp(old - cur);
 
 (q: [n, d], k: [m, d], v: [m, d]) => foreach (q.tiles(64) as i => qt) {
     let s = { m: -inf, l: 0, acc: zeros([64, d]) };

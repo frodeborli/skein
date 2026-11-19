@@ -21,14 +21,14 @@ namespace lang {
 
 enum class K {
 	Program, Use, Func, Let, Bind, Lambda, Param, Type, Foreach, MergeRule, Yield, Assign, ExprStmt, If, Block, Ternary, Binary,
-	Unary, Call, NamedArg, Method, Field, Index, At, Range, Ellipsis, Number, String, Bool, Name, Last, Array, Record, FieldInit
+	Unary, Call, NamedArg, Method, Field, Index, Std, Number, String, Bool, Name, Array, Record, FieldInit
 };
 
 struct File;
 
 /* One tree node. The parts by kind (children that are absent are null):
  *   program    s2 version text ("" none), v items, x value          use       s path, strs names of { a, b }, flag: has the list
- *   func       s name, v params, x body                            let       s name or binds, y type, x value
+ *   func       s name, v params, x body, flag: => (not a block)     let       s name or binds, y type, x value
  *   bind       s name, y type                                       lambda    v params, x body
  *   param      s name or binds, y type, z default                   type      s dtype ("" none), strs dims, flag: has dims
  *   foreach    flag sequential, s2 key ("" none), ref, s value name or binds, x source, v merge rules, y body
@@ -38,8 +38,8 @@ struct File;
  *   ternary    x cond, y then, z else                               binary    s op, x left, y right
  *   unary      s op, x operand                                      call      x callee, v args
  *   named_arg  s name, x value                                      method    x receiver, s name, v args
- *   field      x object, s name                                     index     x tensor, v items
- *   at         x expr                                               slice     x start, y stop, z step
+ *   field      x object, s name                                     index     x tensor, y the index
+ *   std        s name (std.name: the standard library's, whatever the program declares)
  *   number     s text                                               string    s text (escapes resolved)
  *   bool       flag                                                 name      s
  *   array      v items                                              record    v field_init      field_init s name, x value
@@ -57,9 +57,13 @@ struct Node {
 	std::vector<std::string> strs;
 
 	/* checker annotations */
-	int yields = 0;                 /* foreach: 0 no yield, 1 unkeyed, 2 keyed */
-	struct State { std::string name; std::string op; };   /* op: the reduction operator ("+=", "max=" ...) or "merge" */
-	std::vector<State> state;       /* foreach: its state variables (parallel loops) */
+	Node *decl = nullptr;           /* name: the node that declares it (let, param, func, use, foreach ...); null: the standard library's */
+	int yields = 0;                 /* foreach: 0 no yield, 1 unkeyed, 2 keyed (its own, or, for a loop that passes them on, those it passes) */
+	bool passes = false;            /* foreach: a statement whose yields go to the enclosing loop (flattened into its result) */
+	/* foreach: its state (variables declared before it and assigned in it). op: a reduction ("+" "*" "&" "|" "^", "max" "min": s = max(s, e),
+	 * "if>" "if>=" "if<" "if<=": if (e > s) { s = e; }), "merge" (a merge rule), "" (anything else: a sequential loop's) */
+	struct State { std::string name; std::string op; };
+	std::vector<State> state;
 };
 
 struct File {
@@ -68,9 +72,9 @@ struct File {
 	std::string src;
 	std::vector<std::unique_ptr<Node>> arena;
 	Node *prog = nullptr;
-	std::map<std::string, Node *> funcs;            /* the file's named functions */
-	std::vector<std::pair<Node *, File *>> uses;    /* each use statement and the file it reads */
-	std::map<std::string, std::pair<Node *, File *>> imported;   /* name -> its function and the file that defines it */
+	std::map<std::string, Node *> funcs;            /* the file's named functions (what a use of it imports, but its private _names) */
+	std::vector<std::pair<Node *, File *>> uses;    /* each use statement (at any scope level) and the file it reads (null: unreadable) */
+	File *used(const Node *u) const { for (auto &p : uses) if (p.first == u) return p.second; return nullptr; }
 };
 
 struct Diag {
@@ -95,8 +99,11 @@ struct Module {
 	bool failed() const { for (const Diag &d : diags) if (d.severity == "error") return true; return false; }
 };
 
-/* the built-in names (always available, shadowable); the standard library's SkeinLang functions: Module::std_func */
+/* the built-in names (the standard library's functions written in C++: always available, shadowable, and std.name whatever the program
+ * declares); the standard library's SkeinLang functions: Module::std_func */
 bool is_builtin(const std::string &name);
+/* words reserved for later: a load error as a name (they stay field names and record keys) */
+bool is_reserved(const std::string &name);
 bool is_dtype_name(const std::string &name);
 
 /* parse and load (the files `use`d), then check: diagnostics in m->diags. path: NULL for a source without a file. */

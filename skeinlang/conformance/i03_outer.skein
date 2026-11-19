@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// integer tensors select outer: every row in rows x every column in cols; axes never reordered
+// an integer tensor in brackets selects along the first axis, in its shape: x[rows] are rows; take(x, cols, axis: 1) columns
 //! input x = rng.standard_normal((5, 6))
 //! input rows = np.array([4, 0, 4], dtype=np.int64)
 //! input cols = np.array([1, 5], dtype=np.int32)
-//! expect = {"rc": x[np.ix_(rows, cols)], "r": x[rows], "c": x[:, cols], "one": x[2, cols]}
+//! input grid = np.array([[0, 1], [4, 4]], dtype=np.int64)
+//! expect = {"rc": x[np.ix_(rows, cols)], "r": x[rows], "c": x[:, cols], "one": x[2, cols], "g": x[grid]}
 skein 1;
-(x, rows, cols) => { rc: x[rows, cols], r: x[rows], c: x[..., cols], one: x[2, cols] }
+(x, rows, cols, grid) => { rc: take(x[rows], cols, axis: 1), r: x[rows], c: take(x, cols, axis: 1), one: x[2][cols], g: x[grid] }

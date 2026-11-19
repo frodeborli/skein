@@ -1,8 +1,0 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// a named function sees its parameters, functions, imports and the standard library, not the script's top-level lets (not specified:
-// the conservative reading)
-//! error load 7:13 unknown name 'scale'
-skein 1;
-let scale = 2;
-f(x) => x * scale;
-f(3)

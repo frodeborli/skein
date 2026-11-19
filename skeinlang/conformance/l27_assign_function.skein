@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// a function is not a variable
-//! error load 6:11 cannot assign to 'g': it is a function
+// a named function is bound once: assigning to its name is an error
+//! error load 6:8 cannot assign to 'g': it names a function (declared at 5:1), bound once
 skein 1;
 g(x) => x;
-f(x) => { g = 2; };
+f(x) { g = 2; }
 1

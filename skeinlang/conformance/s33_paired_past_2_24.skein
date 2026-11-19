@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// paired positions from the data into a matrix of more than 2^24 elements, one element per pair (round 72: lowered as a take of the
+// flattened matrix at offsets computed in Float32 by ggml, rounded past 2^24: x[16384, 1] read x[16384, 0])
+//! input i = np.array([16384, 16383, 16384], dtype=np.int64)
+//! input j = np.array([1, 2, 1023], dtype=np.int64)
+//! expect = np.array([1, 2, 1023], dtype=np.float32)
+skein 1;
+(i, j) => {
+    let m = f32(range(1024)) + zeros([16385, 1]);
+    foreach (zip(i, j) as [a, b]) { yield m[a][b]; }
+}

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// use: a file's functions (not its private ones), relative to the importing file; one name list (regression: imports were resolved before the imported file had registered its functions)
-//! expect = {"all": np.int64(6), "only": np.int64(10)}
+// use: a file's functions (not its private ones), relative to the using file; one name list (regression: imports were resolved before
+// the used file had registered its functions); use inside a function is scoped to it
+//! expect = {"all": np.int64(6), "only": np.int64(10), "inner": np.int64(9)}
 skein 1;
 use "lib/helpers.skein";
-use "lib/more.skein" { triple };
-{ all: twice(3), only: triple(3) + 1 }
+use "lib/more.skein" triple;
+inner(x) { use "lib/more.skein" triple; triple(x) }
+{ all: twice(3), only: triple(3) + 1, inner: inner(3) }

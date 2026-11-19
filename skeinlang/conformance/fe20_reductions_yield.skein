@@ -7,7 +7,7 @@ keepPositive(xs) {
     let dropped = 0;
     let largest = -inf;
     let kept = foreach (xs as x) {
-        largest max= x;
+        largest = maximum(largest, x);
         if (x > 0) { yield x; } else { dropped += 1; }
     };
     { kept: kept, dropped: dropped, largest: largest }

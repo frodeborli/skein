@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a named function captures the values of the names it uses when it is declared: a later reassignment does not change it
+//! expect = {"before": np.int64(6), "after": np.int64(15)}
+skein 1;
+let scale = 2;
+f(x) => x * scale;
+scale = 5;
+let g = x => x * scale;
+{ before: f(3), after: g(3) }

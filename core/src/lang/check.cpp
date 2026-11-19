@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/* SkeinLang's checker: every load-phase error of LANGUAGE.md, found from the source text alone, in every function (used or not).
+/* SkeinLang's checker: every load-phase error of LANGUAGE.md, found from the source text alone, in every function (used or not), and the
+ * desugaring of every piece of syntax into its canonical form (LANGUAGE.md, "Syntax and its canonical forms"), so that the interpreter and
+ * the lowering see only canonical forms.
  *
  *   - the language version (`skein 1;`) missing or unsupported;
- *   - names: undefined, defined twice, private names imported, a variable shadowing a variable or one of your functions (standard-library
- *     names may be shadowed, with a warning);
- *   - recursion among named functions, direct or indirect (the cycles of the call graph);
- *   - assignments: to something that is not a variable, a `&` binding or a view; to a loop variable without `&`; to the source of a `&`
- *     loop inside it; to an outer variable from a lambda;
- *   - foreach: state in a parallel loop that is neither a reduction (`v op= e`, op associative, e not mentioning v, v read nowhere else in
- *     the loop) nor named in a merge rule; unkeyed and keyed yields mixed; keyed yields not consumed by .sum/.max/.min/.put(n); a loop
- *     without yield used as a value; `yield` outside a foreach body; `&` on something that is not a variable or a view of one;
- *   - expressions: comparison chains; LAST outside brackets; ranges among other indices; an `if` without `else` used
- *     as a value; unknown dtypes in annotations.
- * It annotates each foreach with what it yields and its state (the interpreter's merge check uses it). */
+ *   - names, in order: a name is usable only after its declaration (functions included, so no recursion); declared twice in one scope;
+ *     used in a scope above a later declaration of it there (one meaning per name per scope); unknown; a reserved word; private names
+ *     imported; a function's name assigned; a call of a name that a declaration that is not a function shadows;
+ *   - assignments: to something that is not a variable, a field of one or brackets of one; to a loop variable without `&`; to the source
+ *     of a `&` loop inside it; to an outer variable from a function or lambda;
+ *   - foreach: state in a parallel loop that is neither a reduction (recognised from its shape: s op= e, s = s op e, s = maximum(s, e),
+ *     s = maximum(s, e), if (e > s) { s = e; } ..., e not reading s and s read nowhere else in the loop) nor named in a merge rule; `sequential` that
+ *     certainly has no effect; yields at two levels of one nest, unkeyed and keyed yields mixed; keyed yields not consumed by
+ *     .sum/.max/.min/.put(n); a loop without yield used as a value; yields that go nowhere; `yield` outside a foreach body; `&` on
+ *     something that is not a variable or a view of one;
+ *   - expressions: comparison chains; a predicate in brackets; an `if` without `else` used as a value; unknown dtypes in annotations;
+ *     a named function's block body after `=>`.
+ * It annotates names with their declarations and each foreach with what it yields, whether it passes its yields on, and its state. */
 #include "lang.h"
 #include <algorithm>
 #include <cstring>
@@ -26,13 +30,17 @@ static const std::set<std::string> &builtins()
 	static const std::set<std::string> b = {
 		/* element-wise */
 		"exp", "log", "sqrt", "sin", "cos", "tanh", "erf", "sigmoid", "abs", "floor", "ceil", "round", "trunc", "isNan", "isInf", "fma",
+		"maximum", "minimum", "intdiv", "where",
+		/* the operators' canonical forms (LANGUAGE.md, "Syntax and its canonical forms") */
+		"add", "subtract", "multiply", "divide", "fmod", "pow", "matmul", "equal", "notEqual", "less", "lessEqual", "greater", "greaterEqual",
+		"bitwiseAnd", "bitwiseOr", "bitwiseXor", "leftShift", "rightShift", "logicalAnd", "logicalOr", "negative", "logicalNot", "bitwiseNot",
 		/* reductions (and, with a keyed foreach, its reduction by key) */
-		"sum", "max", "min", "mean", "put", "maximum", "minimum",
+		"sum", "max", "min", "mean", "put", "argmax",
 		/* construction */
 		"zeros", "range", "zip", "bitcast",
-		/* views and selections (first axis by default) */
-		"rows", "columns", "tiles", "first", "last", "from", "firstElement", "lastElement", "reverse", "step", "unsqueeze",
-		"compress", "broadcastTo", "reshape", "permute", "concat",
+		/* selections and views (along an axis: the first by default) */
+		"take", "scatter", "slice", "length", "transpose", "rows", "columns", "tiles", "first", "last", "from", "firstElement", "lastElement",
+		"reverse", "step", "unsqueeze", "compress", "broadcastTo", "reshape", "permute", "concat",
 		/* constants */
 		"inf", "nan", "pi", "e",
 	};
@@ -47,22 +55,48 @@ static const std::set<std::string> &dtype_names()
 
 bool is_dtype_name(const std::string &n) { return dtype_names().count(n) != 0; }
 bool is_builtin(const std::string &n) { return builtins().count(n) != 0 || is_dtype_name(n); }
+bool is_reserved(const std::string &n)
+{
+	static const std::set<std::string> r = { "this", "interface", "is", "return", "match", "enum", "const", "null", "extends", "class", "struct",
+		"new", "break", "continue" };
+	return r.count(n) != 0;
+}
 
 namespace {
 
-const std::set<std::string> view_methods = { "rows", "columns", "tiles", "first", "last", "from", "reverse", "step", "compress" };
-const std::set<std::string> reduction_ops = { "+=", "*=", "&=", "|=", "^=", "max=", "min=" };
+const std::set<std::string> view_fns = { "rows", "columns", "tiles", "first", "last", "from", "reverse", "step", "slice", "take", "compress" };
 const std::set<std::string> keyed_consumers = { "sum", "max", "min", "put" };
+/* the canonical forms of the operators */
+const std::map<std::string, std::string> binary_fns = {
+	{ "+", "add" }, { "-", "subtract" }, { "*", "multiply" }, { "/", "divide" }, { "%", "fmod" }, { "**", "pow" }, { "@", "matmul" },
+	{ "==", "equal" }, { "!=", "notEqual" }, { "<", "less" }, { "<=", "lessEqual" }, { ">", "greater" }, { ">=", "greaterEqual" },
+	{ "&", "bitwiseAnd" }, { "|", "bitwiseOr" }, { "^", "bitwiseXor" }, { "<<", "leftShift" }, { ">>", "rightShift" },
+	{ "&&", "logicalAnd" }, { "||", "logicalOr" },
+};
+const std::map<std::string, std::string> unary_fns = { { "-", "negative" }, { "!", "logicalNot" }, { "~", "bitwiseNot" } };
+/* the reductions a state's assignment may be: the operator's canonical function -> the reduction */
+const std::map<std::string, std::string> reduction_fns = {
+	{ "add", "+" }, { "multiply", "*" }, { "bitwiseAnd", "&" }, { "bitwiseOr", "|" }, { "bitwiseXor", "^" },
+	{ "maximum", "max" }, { "minimum", "min" },
+};
 
 struct Decl {
-	enum Kind { Local, Param, LoopValue, LoopRef, LoopKey, Dim } kind;
+	enum Kind { Local, Param, LoopValue, LoopRef, LoopKey, Dim, Func, Import } kind;
 	std::string name;
 	Node *node;
 	size_t depth;     /* the number of enclosing foreach loops where it is declared: outside loops[depth..] */
-	int lambda;       /* the lambda nesting where it is declared */
+	int lambda;       /* the function nesting where it is declared */
+	bool notfn;       /* certainly not a function (a number, a string, an array, a record, a loop's result, an operator's) */
 };
 
-struct Event { Decl *d; Node *at; std::string op; bool plain; };   /* an assignment: op, and whether the target is the bare name */
+struct Read { Node *at; Node *in_func; };   /* a read of a name not (yet) declared in a scope, and the named function being checked then */
+
+struct Scope {
+	std::map<std::string, Decl *> names;
+	std::map<std::string, Read> read_before;   /* names read in this scope before any declaration of them here */
+};
+
+struct Event { Decl *d; Node *at; std::string red; };   /* an assignment of a state variable, and the reduction its shape is ("": none) */
 
 struct LoopInfo {
 	Node *n;
@@ -71,19 +105,28 @@ struct LoopInfo {
 	Decl *ref_root = nullptr;    /* the variable a & loop writes back to */
 };
 
+/* a loop nest: a foreach whose value is used and the statement loops inside it that pass their yields to it */
+struct Nest {
+	Node *root;
+	bool orphan = false;          /* a statement loop with no loop around it: its yields would go nowhere */
+	Node *level = nullptr;        /* the loop where the nest's yields are */
+	Node *first_yield = nullptr;
+	int kind = 0;
+	std::vector<Node *> chain;    /* the loops of the nest around the code being checked, outermost first */
+};
+
 struct Checker {
 	Module &m;
 	File *f = nullptr;
 	bool quiet_unknown = false;   /* a use of this file failed: unknown names would only repeat it */
 	std::vector<std::unique_ptr<Decl>> decls;
-	std::vector<std::map<std::string, Decl *>> scopes;
+	std::vector<Scope> scopes;
 	std::vector<LoopInfo> loops;
-	std::vector<Node *> yield_target;   /* the foreach a yield belongs to; null: none (a function or lambda body) */
+	std::vector<std::unique_ptr<Nest>> nest_arena;
+	std::vector<Nest *> nests;    /* the nest a yield belongs to; null: none (a function or lambda body, the script) */
 	int lambda = 0;
-	int index_depth = 0;
-	Node *cur_func = nullptr;
-	std::map<Node *, std::set<Node *>> calls;   /* named function -> named functions it calls */
-	std::set<Node *> consumed;                  /* keyed foreach loops consumed by .sum/.max/.min/.put */
+	std::vector<Node *> funcs_checking;
+	std::vector<std::pair<Node *, bool>> pending;  /* names read (true: called) and not found: unknown unless a later declaration explains them */
 
 	explicit Checker(Module &mm) : m(mm) {}
 
@@ -94,45 +137,74 @@ struct Checker {
 		d.line = n ? n->line : 0; d.col = n ? n->col : 0; d.message = msg;
 		m.diags.push_back(d);
 	}
-	static std::string at(Node *n) { return std::to_string(n->line) + ":" + std::to_string(n->col); }
+	static std::string at(const Node *n) { return std::to_string(n->line) + ":" + std::to_string(n->col); }
 
-	Decl *lookup(const std::string &name)
+	Node *mk(K k, const Node *at)
+	{
+		at->file->arena.emplace_back(new Node);
+		Node *n = at->file->arena.back().get();
+		n->k = k; n->file = at->file; n->line = at->line; n->col = at->col;
+		return n;
+	}
+	Node *clone(const Node *x)
+	{
+		if (!x) return nullptr;
+		x->file->arena.emplace_back(new Node(*x));
+		Node *n = x->file->arena.back().get();
+		n->x = clone(x->x); n->y = clone(x->y); n->z = clone(x->z);
+		for (Node *&c : n->v) c = clone(c);
+		for (Node *&c : n->binds) c = clone(c);
+		return n;
+	}
+	Node *std_ref(const std::string &name, const Node *at) { Node *s = mk(K::Std, at); s->s = name; return s; }
+	/* n becomes the call std.fn(args) in place (its parents keep pointing at it) */
+	void to_std_call(Node *n, const std::string &fn, std::vector<Node *> args)
+	{
+		Node *callee = std_ref(fn, n);
+		n->k = K::Call; n->x = callee; n->y = nullptr; n->z = nullptr; n->v = std::move(args); n->s.clear();
+	}
+
+	/* ---- names ---- */
+
+	/* a name of the standard library: a built-in, or one of std.skein's functions */
+	bool in_std(const std::string &name) { return is_builtin(name) || (f != m.std && m.std_func(name)); }
+
+	/* the declaration a name has here; a read (at) not found in a scope is remembered there */
+	Decl *lookup(const std::string &name, Node *readat)
 	{
 		for (size_t i = scopes.size(); i-- > 0;) {
-			auto it = scopes[i].find(name);
-			if (it != scopes[i].end()) return it->second;
+			auto it = scopes[i].names.find(name);
+			if (it != scopes[i].names.end()) return it->second;
+			if (readat && !scopes[i].read_before.count(name)) scopes[i].read_before[name] = { readat, funcs_checking.empty() ? nullptr : funcs_checking.back() };
 		}
 		return nullptr;
 	}
-	/* a named function visible in f: its own or imported */
-	Node *func(const std::string &name)
-	{
-		auto it = f->funcs.find(name);
-		if (it != f->funcs.end()) return it->second;
-		auto im = f->imported.find(name);
-		return im != f->imported.end() ? im->second.first : nullptr;
-	}
-	/* a name of the standard library: a built-in, or one of std.skein's functions */
-	bool builtin(const std::string &name) { return is_builtin(name) || (f != m.std && m.std_func(name)); }
 
-	Decl *declare(Node *at, const std::string &name, Decl::Kind kind)
+	Decl *declare(Node *at, const std::string &name, Decl::Kind kind, bool notfn = false)
 	{
 		if (name.empty()) return nullptr;
-		auto here = scopes.back().find(name);
-		if (here != scopes.back().end()) {
-			Decl *old = here->second;
-			err(at, "'" + name + "' is declared twice in one scope (first at " + std::to_string(old->node->line) + ":" + std::to_string(old->node->col) + ")");
-		} else if (lookup(name)) {
-			/* an inner scope may shadow an outer variable (LANGUAGE.md's own FlashAttention declares `let m` inside a function whose
-			 * annotation names the dimension m) */
-		} else if (Node *fn = func(name)) {
-			err(at, "'" + name + "' is the name of a function (" + fn->file->path + " " + Checker::at(fn) + "): choose another name for the variable");
-		} else if (builtin(name)) {
-			err(at, "'" + name + "' shadows the standard library's " + name, "warning");
+		if (is_reserved(name)) err(at, "'" + name + "' is a reserved word: choose another name");
+		Scope &sc = scopes.back();
+		auto here = sc.names.find(name);
+		if (here != sc.names.end()) {
+			err(at, "'" + name + "' is declared twice in one scope (first at " + Checker::at(here->second->node) + ")");
+			return here->second;
 		}
-		decls.emplace_back(new Decl{ kind, name, at, loops.size(), lambda });
+		auto rb = sc.read_before.find(name);
+		if (rb != sc.read_before.end()) {
+			const Read &r = rb->second;
+			if (kind == Decl::Func && r.in_func == at)
+				err(r.at, "'" + name + "' calls itself: a function sees only the names declared before it, so a function cannot call itself (no recursion)");
+			else if (kind == Decl::Func)
+				err(r.at, "'" + name + "' is used at " + Checker::at(r.at) + " before its declaration at " + Checker::at(at) + ": a function is usable only after its declaration (no hoisting, so no recursion)");
+			else
+				err(r.at, "'" + name + "' is used at " + Checker::at(r.at) + " above its declaration at " + Checker::at(at) + " in the same scope: a name has one meaning in a scope (declare it first, or use another name)");
+			pending.erase(std::remove_if(pending.begin(), pending.end(), [&](const std::pair<Node *, bool> &p) { return p.first->s == name; }), pending.end());
+			sc.read_before.erase(rb);
+		}
+		decls.emplace_back(new Decl{ kind, name, at, loops.size(), lambda, notfn });
 		Decl *d = decls.back().get();
-		scopes.back()[name] = d;
+		sc.names[name] = d;
 		return d;
 	}
 
@@ -145,49 +217,122 @@ struct Checker {
 		for (const std::string &d : t->strs) {
 			if (d == "...") { if (++dots == 2) err(t, "'...' may appear once in a shape"); continue; }
 			if (d == "?" || isdigit((unsigned char)d[0])) continue;
-			if (declare_dims && !lookup(d)) declare(t, d, Decl::Dim);
+			if (declare_dims && !lookup(d, nullptr)) declare(t, d, Decl::Dim, true);
 		}
 	}
 
 	/* a binding: a name or a destructuring list */
-	void bind(Node *n, Node *ty, Decl::Kind kind)
+	void bind(Node *n, Node *ty, Decl::Kind kind, bool notfn = false)
 	{
-		if (n->binds.empty()) { type(ty, true); declare(n, n->s, kind); return; }
-		for (Node *b : n->binds) { type(b->y, true); declare(b, b->s, kind); }
+		if (n->binds.empty()) { type(ty, true); declare(n, n->s, kind, notfn); return; }
+		for (Node *b : n->binds) { type(b->y, true); declare(b, b->s, kind, notfn); }
 	}
-
-	/* ---- names ---- */
 
 	void name_read(Node *n)
 	{
 		const std::string &nm = n->s;
-		if (Decl *d = lookup(nm)) {
+		if (is_reserved(nm)) { err(n, "'" + nm + "' is a reserved word, not a name"); return; }
+		if (Decl *d = lookup(nm, n)) {
+			n->decl = d->node;
 			for (size_t i = d->depth; i < loops.size(); i++) loops[i].reads[d]++;
 			return;
 		}
-		if (func(nm) || builtin(nm)) return;
-		if (!quiet_unknown) err(n, "unknown name '" + nm + "'");
+		n->decl = nullptr;
+		if (in_std(nm)) return;
+		if (!quiet_unknown) pending.push_back({ n, false });
 	}
 
-	void call_edge(Node *callee)
+	/* ---- the shapes of reductions ---- */
+
+	/* the standard-library function a callee names (std.f, or a name no declaration shadows), or "" */
+	static std::string std_callee(const Node *c)
 	{
-		if (cur_func && callee) calls[cur_func].insert(callee);
+		if (!c) return "";
+		if (c->k == K::Std) return c->s;
+		if (c->k == K::Name && !c->decl) return c->s;
+		return "";
+	}
+	static bool is_var(const Node *x, const Decl *d) { return x && x->k == K::Name && x->decl == d->node && !x->paren; }
+	static bool reads(const Node *x, const Decl *d)
+	{
+		if (!x) return false;
+		if (x->k == K::Name && x->decl == d->node) return true;
+		if (reads(x->x, d) || reads(x->y, d) || reads(x->z, d)) return true;
+		for (const Node *c : x->v) if (reads(c, d)) return true;
+		return false;
+	}
+	static bool same_expr(const Node *a, const Node *b)
+	{
+		if (!a || !b) return a == b;
+		if (a->k != b->k || a->s != b->s || a->s2 != b->s2 || a->flag != b->flag || a->decl != b->decl || a->v.size() != b->v.size()) return false;
+		if (a->k == K::Lambda || a->k == K::Foreach || a->k == K::Block) return false;
+		if (!same_expr(a->x, b->x) || !same_expr(a->y, b->y) || !same_expr(a->z, b->z)) return false;
+		for (size_t i = 0; i < a->v.size(); i++) if (!same_expr(a->v[i], b->v[i])) return false;
+		return true;
+	}
+	/* s = std.op(s, e) / std.op(e, s) / maximum(s, e) ...: the reduction ("" if the value is not of that shape) */
+	static std::string reduction_of(const Decl *d, const Node *value)
+	{
+		if (!value || value->k != K::Call || value->v.size() != 2) return "";
+		auto r = reduction_fns.find(std_callee(value->x));
+		if (r == reduction_fns.end()) return "";
+		const Node *a = value->v[0], *b = value->v[1];
+		if (a->k == K::NamedArg || b->k == K::NamedArg) return "";
+		if (is_var(a, d) && !reads(b, d)) return r->second;
+		if (is_var(b, d) && !reads(a, d)) return r->second;
+		return "";
 	}
 
 	/* ---- assignments ---- */
 
-	/* the base name of a target (name, field and index chains), or null with an error */
+	/* x[i] = v is x = std.put(x, i, v), x[i] op= v is x = std.scatter(x, i, v, "op"), s op= e is s = std.op(s, e) (a field likewise) */
+	void desugar_assign(Node *n)
+	{
+		std::string op = n->s.substr(0, n->s.size() - 1);   /* "+=" -> "+", "=" -> "" */
+		Node *t = n->x;
+		if (t->k == K::Index && op.empty()) {
+			/* x[i] = x[i] + v, x[i] = maximum(x[i], v) ... (either order): a scatter, duplicates of i combine (x[i] op= v) */
+			Node *y = n->y, *a = nullptr, *b = nullptr;
+			std::string o;
+			static const std::set<std::string> comm = { "+", "*", "&", "|", "^" };
+			if (y->k == K::Binary && !y->paren && comm.count(y->s)) { a = y->x; b = y->y; o = y->s; }
+			else if (y->k == K::Call && y->v.size() == 2 && ((y->x->k == K::Std) || (y->x->k == K::Name && !lookup(y->x->s, nullptr)))
+			         && (y->x->s == "maximum" || y->x->s == "minimum")) { a = y->v[0]; b = y->v[1]; o = y->x->s == "maximum" ? "max" : "min"; }
+			if (a && b && a->k != K::NamedArg && b->k != K::NamedArg) {
+				if (same_expr(a, t) && !same_expr(b, t)) { op = o; n->y = b; }
+				else if (same_expr(b, t) && !same_expr(a, t)) { op = o; n->y = a; }
+			}
+		}
+		if (t->k == K::Index) {
+			Node *v = mk(K::Call, t->y);   /* (its errors at the index) */
+			if (!op.empty()) {
+				Node *ops = mk(K::String, n); ops->s = op;
+				v->x = std_ref("scatter", t); v->v = { clone(t->x), t->y, n->y, ops };
+			} else { v->x = std_ref("put", t); v->v = { clone(t->x), t->y, n->y }; }
+			for (t = t->x; t->k == K::Index; t = t->x) {   /* x[i][j] = v is x = std.put(x, i, std.put(x[i], j, v)) */
+				Node *put = mk(K::Call, t->y);
+				put->x = std_ref("put", t); put->v = { clone(t->x), t->y, v };
+				v = put;
+			}
+			n->x = t; n->y = v; n->s = "=";
+			return;
+		}
+		if (op.empty()) return;
+		auto fn = binary_fns.find(op);
+		if (fn == binary_fns.end()) return;
+		Node *v = mk(K::Call, n);
+		v->x = std_ref(fn->second, n); v->v = { clone(t), n->y };
+		n->y = v; n->s = "=";
+	}
+
+	/* the base name of a target (field chains), or null with an error */
 	Node *target_base(Node *t, bool &plain)
 	{
 		plain = t->k == K::Name;
 		Node *x = t;
-		while (x->k == K::Field || x->k == K::Index || (x->k == K::Method && x->s2 == "range")) {   /* x[a..b] is a view, as brackets are */
-			if (x->k == K::Index) for (Node *it : x->v) item(it);
-			if (x->k == K::Method) { index_depth++; args(x); index_depth--; }
-			x = x->x;
-		}
-		if (x->k != K::Name) {
-			err(t, "cannot assign to this expression: only a variable, a & binding, a field of one or a selection by brackets of one can be assigned");
+		while (x->k == K::Field) x = x->x;
+		if (x->k != K::Name || x->paren) {
+			err(t, "cannot assign to this expression: only a variable, a & binding, a field of one or brackets of one (x[i] = v) can be assigned");
 			return nullptr;
 		}
 		return x;
@@ -195,55 +340,93 @@ struct Checker {
 
 	void assign(Node *n)
 	{
+		desugar_assign(n);
 		ex(n->y, true);
 		bool plain;
 		Node *b = target_base(n->x, plain);
 		if (!b) return;
-		Decl *d = lookup(b->s);
+		if (is_reserved(b->s)) { err(b, "'" + b->s + "' is a reserved word, not a name"); return; }
+		Decl *d = lookup(b->s, nullptr);
 		if (!d) {
-			if (func(b->s)) err(b, "cannot assign to '" + b->s + "': it is a function, not a variable");
-			else if (builtin(b->s)) err(b, "cannot assign to '" + b->s + "': it is a standard-library name, not a variable (declare one with let)");
+			if (in_std(b->s)) err(b, "cannot assign to '" + b->s + "': it is a standard-library name, not a variable (declare one with let)");
 			else if (!quiet_unknown) err(b, "unknown name '" + b->s + "' (declare variables with let)");
 			return;
 		}
+		b->decl = d->node;
 		switch (d->kind) {
 		case Decl::LoopValue:
 			err(b, "cannot assign to the loop variable '" + b->s + "': it is a copy of the element; write `as &" + b->s + "` to write it back into the source");
 			return;
 		case Decl::LoopKey: err(b, "cannot assign to '" + b->s + "': it is the element's position"); return;
 		case Decl::Dim: err(b, "cannot assign to '" + b->s + "': it is a dimension size"); return;
+		case Decl::Func: case Decl::Import: err(b, "cannot assign to '" + b->s + "': it names a function (declared at " + at(d->node) + "), bound once"); return;
 		default: break;
 		}
-		if (d->lambda < lambda) { err(b, "a lambda cannot assign '" + b->s + "', a variable outside it (lambdas may only read outer variables)"); return; }
+		if (d->lambda < lambda) { err(b, "a function or lambda cannot assign '" + b->s + "', a variable outside it (it captured its value when it was made)"); return; }
 		for (size_t i = 0; i < loops.size(); i++) {
 			if (loops[i].ref_root == d) { err(b, "'" + b->s + "' is the source of the & loop at " + at(loops[i].n) + ": it is read-only inside that loop"); return; }
 		}
 		if (!plain) for (size_t i = d->depth; i < loops.size(); i++) loops[i].reads[d]++;   /* s.m = e: the rest of s is kept */
-		for (size_t i = d->depth; i < loops.size(); i++) loops[i].assigns.push_back({ d, n, n->s, plain });
+		std::string red = plain ? reduction_of(d, n->y) : "";
+		for (size_t i = d->depth; i < loops.size(); i++) loops[i].assigns.push_back({ d, n, red });
+	}
+
+	/* if (e > s) { s = e; } (> >= < <=, either side): a reduction of s; marks the assignment's events */
+	void if_reduction(Node *n)
+	{
+		if (n->z || !n->y || n->y->x || n->y->v.size() != 1) return;
+		Node *st = n->y->v[0];
+		Node *as = st->k == K::ExprStmt ? st->x : st;
+		if (!as || as->k != K::Assign || as->s != "=" || as->x->k != K::Name || !as->x->decl) return;
+		Node *c = n->x;
+		std::string fn = c && c->k == K::Call ? std_callee(c->x) : "";
+		static const std::map<std::string, std::pair<std::string, std::string>> forms = {   /* e op s, s op e */
+			{ "greater", { "if>", "if<" } }, { "greaterEqual", { "if>=", "if<=" } }, { "less", { "if<", "if>" } }, { "lessEqual", { "if<=", "if>=" } },
+		};
+		auto fm = forms.find(fn);
+		if (fm == forms.end() || c->v.size() != 2) return;
+		Decl *d = nullptr;
+		for (auto &dd : decls) if (dd->node == as->x->decl) d = dd.get();
+		if (!d) return;
+		const Node *e;
+		std::string red;
+		if (is_var(c->v[1], d)) { e = c->v[0]; red = fm->second.first; }
+		else if (is_var(c->v[0], d)) { e = c->v[1]; red = fm->second.second; }
+		else return;
+		if (reads(e, d) || !same_expr(e, as->y)) return;
+		for (LoopInfo &li : loops) for (Event &ev : li.assigns) if (ev.at == as) ev.red = red;
 	}
 
 	/* ---- foreach ---- */
 
-	/* the variable a & source writes back to: names, fields, brackets and view methods only */
+	/* the variable a & source writes back to: names, fields and views (brackets, rows(), first() ...) only */
 	Decl *ref_source(Node *s)
 	{
 		Node *x = s;
 		for (;;) {
-			if (x->k == K::Field || x->k == K::Index) { x = x->x; continue; }
-			if (x->k == K::Method && view_methods.count(x->s)) { x = x->x; continue; }
+			if (x->k == K::Field) { x = x->x; continue; }
+			if (x->k == K::Call && !x->v.empty() && x->v[0]->k != K::NamedArg && view_fns.count(std_callee(x->x))) { x = x->v[0]; continue; }
 			break;
 		}
 		if (x->k != K::Name) {
-			err(s, "& needs a variable or a view of one (rows(), columns(), tiles(), first(), last(), from(), a field, brackets) as the source: there is nothing to write back to");
+			err(s, "& needs a variable or a view of one (brackets, rows(), columns(), tiles(), first(), last(), from(), slice(), a field) as the source: there is nothing to write back to");
 			return nullptr;
 		}
-		Decl *d = lookup(x->s);
+		Decl *d = lookup(x->s, nullptr);
 		if (!d) return nullptr;   /* reported as unknown */
-		if (d->kind == Decl::LoopValue || d->kind == Decl::LoopKey || d->kind == Decl::Dim) {
+		if (d->kind == Decl::LoopValue || d->kind == Decl::LoopKey || d->kind == Decl::Dim || d->kind == Decl::Func || d->kind == Decl::Import) {
 			err(x, "& writes back into '" + x->s + "', which is not a variable that can be assigned");
 			return nullptr;
 		}
 		return d;
+	}
+
+	Nest *new_nest(Node *root, bool orphan)
+	{
+		nest_arena.emplace_back(new Nest);
+		Nest *ns = nest_arena.back().get();
+		ns->root = root; ns->orphan = orphan;
+		return ns;
 	}
 
 	void foreach(Node *n, bool used, bool keyed_ok)
@@ -251,7 +434,7 @@ struct Checker {
 		ex(n->x, true);
 		for (Node *r : n->v) {
 			ex(r->x, true);
-			Decl *d = lookup(r->s);
+			Decl *d = lookup(r->s, nullptr);
 			if (!d) { if (!quiet_unknown) err(r, "merge rule for '" + r->s + "', which is not a variable declared before the loop"); }
 		}
 		LoopInfo li;
@@ -260,16 +443,23 @@ struct Checker {
 			if (!n->binds.empty()) err(n, "& with a destructuring list is not specified (LANGUAGE.md): write back a whole element (as &x)");
 			li.ref_root = ref_source(n->x);
 		}
+		/* the nest: a loop whose value is used starts one; a statement loop passes its yields to the enclosing loop's */
+		Nest *outer = nests.empty() ? nullptr : nests.back();
+		bool starts = used || !outer;
+		Nest *ns = starts ? new_nest(n, !used) : outer;
+		n->passes = !starts;
+		ns->chain.push_back(n);
+		nests.push_back(ns);
 		loops.push_back(li);
 		scopes.emplace_back();
-		if (!n->s2.empty()) declare(n, n->s2, Decl::LoopKey);
+		if (!n->s2.empty()) declare(n, n->s2, Decl::LoopKey, true);
 		bind(n, nullptr, n->ref ? Decl::LoopRef : Decl::LoopValue);
-		yield_target.push_back(n);
 		block(n->y, false);
-		yield_target.pop_back();
 		scopes.pop_back();
 		LoopInfo info = loops.back();
 		loops.pop_back();
+		nests.pop_back();
+		ns->chain.pop_back();
 
 		/* the variables this loop changes (declared outside it) */
 		std::vector<Decl *> changed;
@@ -278,39 +468,53 @@ struct Checker {
 		for (Decl *d : changed) names += (names.empty() ? "" : ", ") + d->name;
 		if (info.ref_root) names += (names.empty() ? "" : ", ") + info.ref_root->name + " (&)";
 
-		if (n->yields == 0 && used)
-			err(n, "this foreach yields nothing, so it has no value: it is a statement" + (names.empty() ? std::string() : " that changes " + names) + "; use it as one, or yield values");
-		if (n->yields == 2 && !keyed_ok)
-			err(n, "keyed yields (yield k => v) must be combined by .sum(n), .max(n), .min(n) or .put(n) applied to the loop");
+		if (ns->root == n) {
+			if (ns->kind == 0 && used)
+				err(n, "this foreach yields nothing, so it has no value: it is a statement" + (names.empty() ? std::string() : " that changes " + names) + "; use it as one, or yield values");
+			if (ns->orphan && ns->kind)
+				err(ns->first_yield, "the yields of this loop go nowhere: the foreach at " + at(n) + " is a statement outside any loop (a statement loop passes its yields to the enclosing loop); use its value: let ys = foreach (...) { ... };");
+			if (ns->kind == 2 && !keyed_ok && used)
+				err(n, "keyed yields (yield k => v) must be combined by .sum(n), .max(n), .min(n) or .put(n) applied to the loop");
+		}
 
-		/* state of a parallel loop */
+		/* its state */
 		for (Node *r : n->v) {
-			Decl *d = lookup(r->s);
+			Decl *d = lookup(r->s, nullptr);
 			if (d && std::find(changed.begin(), changed.end(), d) == changed.end())
 				err(r, "merge rule for '" + r->s + "', which the loop does not assign");
 		}
-		if (n->flag) return;
+		bool all_bits = !changed.empty();
 		for (Decl *d : changed) {
 			bool merged = false;
 			for (Node *r : n->v) if (r->s == d->name) merged = true;
-			if (merged) { n->state.push_back({ d->name, "merge" }); continue; }
-			std::string op;
+			if (merged) { n->state.push_back({ d->name, "merge" }); all_bits = false; continue; }
+			std::string red;
 			bool reduction = true;
 			const Event *first = nullptr;
+			int count = 0;
 			for (const Event &e : info.assigns) {
 				if (e.d != d) continue;
 				if (!first) first = &e;
-				if (!e.plain || !reduction_ops.count(e.op) || (!op.empty() && op != e.op)) reduction = false;
-				op = e.op;
+				count++;
+				if (e.red.empty() || (!red.empty() && red != e.red)) reduction = false;
+				red = e.red;
 			}
 			auto rd = info.reads.find(d);
-			if (rd != info.reads.end() && rd->second > 0) reduction = false;
-			if (reduction) { n->state.push_back({ d->name, op }); continue; }
+			if ((rd != info.reads.end() ? rd->second : 0) != count) reduction = false;
+			if (!reduction) red.clear();
+			if (red != "&" && red != "|" && red != "^") all_bits = false;
+			n->state.push_back({ d->name, red });
+			if (reduction || n->flag) continue;
 			err(first->at, "'" + d->name + "' is state of the parallel foreach at " + at(n) + ": each element would depend on the one before; mark the loop `foreach sequential`, "
-				"make '" + d->name + "' a reduction (" + d->name + " op= e with op one of += *= &= |= ^= max= min= and e not mentioning it, and no other use in the loop), or add `merge (" + d->name + ": (a, b) => ...)`");
+				"make '" + d->name + "' a reduction (" + d->name + " op= e or " + d->name + " = " + d->name + " op e with op one of + * & | ^, " + d->name + " = maximum(" + d->name + ", e), "
+				"if (e > " + d->name + ") { " + d->name + " = e; }; e not reading it, and no other use of it in the loop), or add `merge (" + d->name + ": (a, b) => ...)`");
+		}
+		if (n->flag) {
+			if (!n->v.empty()) err(n, "`sequential` has no effect on a loop with a merge rule: the rule already says how its parts combine (remove one of them)");
+			else if (changed.empty()) err(n, "`sequential` has no effect here: the loop has no state (its elements are independent, and yields keep their order anyway); remove it");
+			else if (all_bits) err(n, "`sequential` has no effect here: the loop's only state is reductions by & | ^, which the order cannot change; remove it");
 		}
 	}
-
 	/* ---- statements, blocks, expressions ---- */
 
 	void block(Node *b, bool used)
@@ -322,23 +526,48 @@ struct Checker {
 		scopes.pop_back();
 	}
 
+	void use(Node *u)
+	{
+		File *g = f->used(u);
+		if (!g) return;   /* (unreadable or a cycle: reported by the loader) */
+		if (u->flag) {
+			for (const std::string &nm : u->strs) {
+				if (!nm.empty() && nm[0] == '_') { err(u, "'" + nm + "' is private to \"" + u->s + "\" (names starting with _ are not imported)"); continue; }
+				auto it = g->funcs.find(nm);
+				if (it == g->funcs.end()) { err(u, "\"" + u->s + "\" defines no function '" + nm + "'"); continue; }
+				declare(u, nm, Decl::Import);
+			}
+		} else {
+			for (auto &kv : g->funcs) if (kv.first[0] != '_') declare(u, kv.first, Decl::Import);
+		}
+	}
+
 	void stmt(Node *s)
 	{
 		switch (s->k) {
-		case K::Let:
+		case K::Let: {
 			type(s->y, false);
 			ex(s->x, true);
-			if (s->binds.empty()) { type(s->y, true); declare(s, s->s, Decl::Local); }
+			Node *v = s->x;
+			bool notfn = v && (v->k == K::Number || v->k == K::String || v->k == K::Bool || v->k == K::Array || v->k == K::Record || v->k == K::Foreach
+				|| (v->k == K::Call && v->x && v->x->k == K::Std));
+			if (s->binds.empty()) { type(s->y, true); declare(s, s->s, Decl::Local, notfn); }
 			else for (Node *b : s->binds) { type(b->y, true); declare(b, b->s, Decl::Local); }
 			break;
+		}
+		case K::Use: use(s); break;
 		case K::Yield: {
-			Node *t = yield_target.empty() ? nullptr : yield_target.back();
+			Nest *t = nests.empty() ? nullptr : nests.back();
 			if (s->y) ex(s->y, true);
 			ex(s->x, true);
 			if (!t) { err(s, "yield outside a foreach body"); break; }
 			int kind = s->y ? 2 : 1;
-			if (t->yields && t->yields != kind) err(s, "unkeyed and keyed yields are mixed in one foreach body (the loop at " + at(t) + ")");
-			else t->yields = kind;
+			Node *here = t->chain.back();
+			if (!t->level) { t->level = here; t->kind = kind; t->first_yield = s; }
+			else if (t->level != here)
+				err(s, "yields at two levels of one loop nest: in the loop at " + at(t->level) + " and in the loop at " + at(here) + " (a foreach used as a statement passes its yields to the enclosing loop, flattened; yield at one level, or use the inner loop's value)");
+			else if (t->kind != kind) err(s, "unkeyed and keyed yields are mixed in one loop nest (the loop at " + at(t->root) + ")");
+			for (Node *l : t->chain) l->yields = kind;
 			break;
 		}
 		case K::ExprStmt: ex(s->x, false); break;
@@ -346,42 +575,58 @@ struct Checker {
 		}
 	}
 
-	void lambda_(Node *n)
+	/* a function's or lambda's parameters and body, in a scope of its own; its yields are its own */
+	void function_body(Node *n)
 	{
 		lambda++;
 		scopes.emplace_back();
-		yield_target.push_back(nullptr);
+		nests.push_back(nullptr);
 		for (Node *p : n->v) { if (p->z) ex(p->z, true); }
 		for (Node *p : n->v) bind(p, p->y, Decl::Param);
 		ex(n->x, true);
-		yield_target.pop_back();
+		nests.pop_back();
 		scopes.pop_back();
 		lambda--;
 	}
 
-	void item(Node *it)
-	{
-		if (it->k == K::Range) {
-			err(it, "a range must be the only index in brackets (x[a..b] is x.from(a).first(b - a)); with other indices, select first, then take the range");
-			index_depth++;
-			ex(it->x, true); ex(it->y, true);
-			index_depth--;
-			return;
-		}
-		if (it->k == K::At) { index_depth++; ex(it->x, true); index_depth--; }
-	}
-
 	static bool is_cmp(Node *n) { return n && n->k == K::Binary && (n->s == "<" || n->s == "<=" || n->s == ">" || n->s == ">=" || n->s == "==" || n->s == "!="); }
 
-	void args(Node *n) { for (Node *a : n->v) ex(a->k == K::NamedArg ? a->x : a, true); }
+	void call(Node *n, bool keyed_arg0)
+	{
+		Node *c = n->x;
+		if (c->k == K::Name) {
+			if (is_reserved(c->s)) { err(c, "'" + c->s + "' is a reserved word, not a name"); return; }
+			Decl *d = lookup(c->s, c);
+			if (d) {
+				c->decl = d->node;
+				for (size_t i = d->depth; i < loops.size(); i++) loops[i].reads[d]++;
+				if (d->notfn)
+					err(c, "'" + c->s + "' is not a function: the declaration at " + at(d->node) + " gives it a value that is not one" +
+						(in_std(c->s) ? std::string(" (it shadows the standard library's " + c->s + "; std." + c->s + "(...) still calls that)") : std::string()));
+			} else if (!in_std(c->s)) {
+				if (!quiet_unknown) pending.push_back({ c, true });
+			}
+		} else if (c->k == K::Std) {
+			ex(c, true);
+		} else ex(c, true);
+		std::string sf = std_callee(c);
+		bool kc = keyed_arg0 || (keyed_consumers.count(sf) && n->v.size() == 2);
+		for (size_t i = 0; i < n->v.size(); i++) {
+			Node *a = n->v[i];
+			if (a->k == K::NamedArg) ex(a->x, true);
+			else ex(a, true, kc && i == 0);
+		}
+		if (sf == "put" && n->v.size() == 2 && (n->v[0]->k != K::Foreach || n->v[0]->yields != 2))
+			err(n, "put(n) combines the keyed yields of a foreach (foreach (...) { yield k => v; }.put(n)); put(x, i, v) writes v at i");
+	}
 
 	void ex(Node *n, bool used, bool keyed_ok = false)
 	{
 		if (!n) return;
 		switch (n->k) {
-		case K::Number: case K::String: case K::Bool: case K::Ellipsis: break;
-		case K::Last: if (!index_depth) err(n, "LAST is only meaningful inside brackets (x[LAST])"); break;
+		case K::Number: case K::String: case K::Bool: break;
 		case K::Name: name_read(n); break;
+		case K::Std: if (!in_std(n->s) && !m.std_func(n->s)) err(n, "the standard library has no '" + n->s + "'"); break;
 		case K::Array: for (Node *i : n->v) ex(i, true); break;
 		case K::Record: {
 			std::set<std::string> seen;
@@ -394,53 +639,38 @@ struct Checker {
 			block(n->y, used);
 			if (n->z) { if (n->z->k == K::If) ex(n->z, used); else block(n->z, used); }
 			else if (used) err(n, "an if without else used as a value: it has no value when the condition is false (add an else)");
+			if (!used) if_reduction(n);
 			break;
 		case K::Ternary: ex(n->x, true); ex(n->y, true); ex(n->z, true); break;
-		case K::Binary:
+		case K::Binary: {
 			if (is_cmp(n) && ((is_cmp(n->x) && !n->x->paren) || (is_cmp(n->y) && !n->y->paren)))
 				err(n, "comparisons do not chain: write a < b && b < c");
 			ex(n->x, true); ex(n->y, true);
-			break;
-		case K::Unary: ex(n->x, true); break;
-		case K::Assign: assign(n); break;
-		case K::Lambda: lambda_(n); break;
-		case K::Foreach: foreach(n, used, keyed_ok); break;
-		case K::Field: ex(n->x, true); break;
-		case K::Index: ex(n->x, true); for (Node *it : n->v) item(it); break;
-		case K::Call: {
-			Node *c = n->x;
-			if (c->k == K::Name) {
-				Decl *d = lookup(c->s);
-				if (d) name_read(c);
-				else if (Node *fn = func(c->s)) call_edge(fn);
-				else if (!builtin(c->s)) { if (!quiet_unknown) err(c, "unknown function '" + c->s + "'"); }
-				bool kc = !d && !func(c->s) && keyed_consumers.count(c->s);
-				for (size_t i = 0; i < n->v.size(); i++) {
-					Node *a = n->v[i];
-					if (a->k == K::NamedArg) ex(a->x, true);
-					else ex(a, true, kc && i == 0);
-				}
-				if (c->s == "put" && !d && !func(c->s) && (n->v.empty() || n->v[0]->k != K::Foreach || n->v[0]->yields != 2))
-					err(n, "put(n) combines the keyed yields of a foreach (foreach (...) { yield k => v; }.put(n))");
-			} else {
-				ex(c, true);
-				args(n);
-			}
+			to_std_call(n, binary_fns.at(n->s), { n->x, n->y });
 			break;
 		}
-		case K::Method: {
-			if (n->s2 == "range") {   /* x[a..b], desugared: the standard library's from and first, LAST is x's last position */
-				ex(n->x, true);
-				index_depth++; args(n); index_depth--;
+		case K::Unary: ex(n->x, true); to_std_call(n, unary_fns.at(n->s), { n->x }); break;
+		case K::Assign: assign(n); break;
+		case K::Lambda: function_body(n); break;
+		case K::Foreach: foreach(n, used, keyed_ok); break;
+		case K::Field: ex(n->x, true); break;
+		case K::Index:
+			if (n->y && n->y->k == K::Lambda) {
+				err(n->y, "brackets take one integer index; a predicate selects nothing (filter with foreach (x as v) { if (...) { yield v; } })");
 				break;
 			}
-			if (Node *fn = func(n->s)) call_edge(fn);
-			else if (!builtin(n->s)) { if (!quiet_unknown) err(n, "unknown function '" + n->s + "' (x." + n->s + "(...) means " + n->s + "(x, ...))"); }
-			bool kc = !func(n->s) && keyed_consumers.count(n->s);
-			ex(n->x, true, kc);
-			args(n);
-			if (n->s == "put" && !func(n->s) && (n->x->k != K::Foreach || n->x->yields != 2))
-				err(n, "put(n) combines the keyed yields of a foreach (foreach (...) { yield k => v; }.put(n))");
+			ex(n->x, true); ex(n->y, true);
+			n->line = n->y->line; n->col = n->y->col;   /* (its errors at the index, in the brackets) */
+			to_std_call(n, "take", { n->x, n->y });
+			break;
+		case K::Call: call(n, false); break;
+		case K::Method: {   /* x.f(a) is f(x, a) */
+			Node *callee = mk(K::Name, n);
+			callee->s = n->s;
+			std::vector<Node *> args{ n->x };
+			args.insert(args.end(), n->v.begin(), n->v.end());
+			n->k = K::Call; n->x = callee; n->v = args; n->s.clear();
+			call(n, false);
 			break;
 		}
 		case K::NamedArg: ex(n->x, true); break;
@@ -450,6 +680,12 @@ struct Checker {
 
 	/* ---- files ---- */
 
+	/* a file's named functions, what a use of it imports (before any file is checked) */
+	void functions(File *ff)
+	{
+		for (Node *it : ff->prog->v) if (it->k == K::Func && !ff->funcs.count(it->s)) ff->funcs[it->s] = it;
+	}
+
 	void file(File *ff)
 	{
 		f = ff;
@@ -458,102 +694,26 @@ struct Checker {
 		Node *p = f->prog;
 		if (p->s2.empty()) err(p, "the file does not say its language version: start it with `skein 1;`");
 		else if (p->s2 != "1") err(p, "language version " + p->s2 + " is not supported (this interpreter knows version 1)");
-
-	}
-
-	/* the named functions of a file (before any file's imports read them) */
-	void functions(File *ff)
-	{
-		f = ff;
-		for (Node *it : f->prog->v) {
-			if (it->k != K::Func) continue;
-			auto old = f->funcs.find(it->s);
-			if (old != f->funcs.end()) { err(it, "'" + it->s + "' is defined twice (first at " + at(old->second) + ")"); continue; }
-			if (builtin(it->s)) err(it, "'" + it->s + "' shadows the standard library's " + it->s, "warning");
-			f->funcs[it->s] = it;
-		}
-	}
-
-	/* the names a file imports */
-	void imports(File *ff)
-	{
-		f = ff;
-		for (auto &u : f->uses) {
-			if (!u.second) continue;
-			Node *un = u.first;
-			File *g = u.second;
-			auto import = [&](const std::string &name, Node *fn) {
-				auto mine = f->funcs.find(name);
-				if (mine != f->funcs.end()) { err(un, "'" + name + "' from \"" + un->s + "\" collides with the function defined at " + at(mine->second)); return; }
-				auto other = f->imported.find(name);
-				if (other != f->imported.end() && other->second.first != fn) { err(un, "'" + name + "' is imported twice (also from " + other->second.second->path + ")"); return; }
-				f->imported[name] = { fn, g };
-			};
-			if (un->flag) {
-				for (const std::string &nm : un->strs) {
-					if (!nm.empty() && nm[0] == '_') { err(un, "'" + nm + "' is private to \"" + un->s + "\" (names starting with _ are not imported)"); continue; }
-					auto it = g->funcs.find(nm);
-					if (it == g->funcs.end()) { err(un, "\"" + un->s + "\" defines no function '" + nm + "'"); continue; }
-					import(nm, it->second);
-				}
-			} else {
-				for (auto &kv : g->funcs) if (kv.first[0] != '_') import(kv.first, kv.second);
-			}
-		}
-	}
-
-	void bodies(File *ff)
-	{
-		f = ff;
-		quiet_unknown = false;
-		for (auto &u : f->uses) if (!u.second) quiet_unknown = true;
-		Node *p = f->prog;
-		for (Node *it : p->v) {
-			if (it->k != K::Func) continue;
-			cur_func = it;
-			scopes.clear();
-			scopes.emplace_back();
-			yield_target.clear();
-			yield_target.push_back(nullptr);
-			for (Node *prm : it->v) if (prm->z) ex(prm->z, true);
-			for (Node *prm : it->v) bind(prm, prm->y, Decl::Param);
-			ex(it->x, true);
-			cur_func = nullptr;
-		}
-		/* the script: its statements and its value */
 		scopes.clear();
 		scopes.emplace_back();
-		yield_target.clear();
-		yield_target.push_back(nullptr);
-		for (Node *it : p->v) if (it->k != K::Func && it->k != K::Use) stmt(it);
-		if (p->x) ex(p->x, true);
-	}
-
-	/* cycles among named functions (all files) */
-	void recursion()
-	{
-		std::map<Node *, int> state;   /* 0 new, 1 on the stack, 2 done */
-		std::vector<Node *> st;
-		std::set<std::set<Node *>> reported;
-		std::function<void(Node *)> dfs = [&](Node *fn) {
-			state[fn] = 1;
-			st.push_back(fn);
-			for (Node *g : calls[fn]) {
-				if (state[g] == 1) {
-					auto it = std::find(st.begin(), st.end(), g);
-					std::set<Node *> cyc(it, st.end());
-					if (reported.insert(cyc).second) {
-						std::string path;
-						for (auto j = it; j != st.end(); ++j) path += (*j)->s + " -> ";
-						path += g->s;
-						err(g, "recursion: " + path + " (the call graph of named functions must be acyclic; every recipe terminates)");
-					}
-				} else if (state[g] == 0) dfs(g);
+		nests.clear();
+		nests.push_back(nullptr);
+		pending.clear();
+		for (Node *it : p->v) {
+			if (it->k == K::Func) {   /* f(a) => e; is let f = (a) => e;, bound once at its declaration */
+				if (it->flag && it->x && it->x->k == K::Block && !it->x->paren)
+					err(it->x, "a named function's block body has no =>: write " + it->s + "(...) { ... } (with =>, braces are a record: " + it->s + "(a) => { m: a })");
+				funcs_checking.push_back(it);
+				function_body(it);
+				funcs_checking.pop_back();
+				declare(it, it->s, Decl::Func);
+				continue;
 			}
-			st.pop_back();
-			state[fn] = 2;
-		};
-		for (auto &file : m.files) for (auto &kv : file->funcs) if (state[kv.second] == 0) dfs(kv.second);
+			stmt(it);
+		}
+		if (p->x) ex(p->x, true);
+		for (auto &p : pending) err(p.first, std::string(p.second ? "unknown function '" : "unknown name '") + p.first->s + "'");
+		pending.clear();
 	}
 };
 
@@ -562,11 +722,8 @@ struct Checker {
 void check(Module &m)
 {
 	Checker c(m);
-	for (auto &f : m.files) if (f->prog) c.file(f.get());
 	for (auto &f : m.files) if (f->prog) c.functions(f.get());
-	for (auto &f : m.files) if (f->prog) c.imports(f.get());
-	for (auto &f : m.files) if (f->prog) c.bodies(f.get());
-	c.recursion();
+	for (auto &f : m.files) if (f->prog) c.file(f.get());
 }
 
 } // namespace lang

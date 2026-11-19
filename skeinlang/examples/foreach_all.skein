@@ -119,7 +119,7 @@ keepPositive(xs) {
     let dropped = 0;
     let largest = -inf;
     let kept = foreach (xs as x) {
-        largest max= x;
+        largest = maximum(largest, x);
         if (x > 0) { yield x; } else { dropped += 1; }
     };
     { kept: kept, dropped: dropped, largest: largest }
@@ -171,6 +171,9 @@ pattern(cfg) => foreach (cfg.layer_types as i => kind) {
     yield if (kind == "full_attention") { fullAttention(i) } else { slidingAttention(i, cfg.sliding_window) };
 };
 
+// exp(old - cur), but 0 when both are -inf (declared before the functions that use it)
+rescale(old, cur) => cur == -inf ? 0 : exp(old - cur);
+
 // ---- 27. FlashAttention: query tiles in parallel, key tiles with a running state and a merge rule ----
 flash(q: [n, d], k: [m, d], v: [m, d]) => foreach (q.tiles(64) as i => qt) {
     let s = { m: -inf, l: 0, acc: zeros([64, d]) };
@@ -190,7 +193,6 @@ flash(q: [n, d], k: [m, d], v: [m, d]) => foreach (q.tiles(64) as i => qt) {
     }
     yield s.acc / s.l;
 };
-rescale(old, new) => new == -inf ? 0 : exp(old - new);
 
 // ---- 28. 2-D tiles, scaled in place ----
 tiledScale(x, s) {

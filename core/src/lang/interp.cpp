@@ -47,6 +47,8 @@ struct Ten {
 	std::vector<int64_t> batch;                          /* the axes of the batched loops around it, in front of shape (1: the same for every element) */
 	bool weak = false;                                   /* a number computed in the graph (0-d): it takes the dtype of the tensor it meets */
 	Ref mask;                                            /* a selection whose length depends on the data: the elements (first axis) where mask holds */
+	/* lowering: an integer a * i + b of one batched loop's position i (loop: its axis; -1 none): brackets with it are a strided slice */
+	struct Affine { int loop = -1; int64_t a = 1, b = 0; } affine;
 	int64_t n() const { return numel(shape); }
 	const uint8_t *data() const { return buf->data(); }
 };
@@ -252,9 +254,9 @@ struct Interp {
 	uint64_t gen = 0;
 	std::vector<Node *> active;                 /* the definitions being evaluated (recursion through function values) */
 	std::vector<std::string> active_names;
-	std::vector<int64_t> last_len;              /* LAST: the length of the axis being indexed */
-	std::vector<int64_t> range_len;             /* x[a..b]: the length of x's first axis, from x.from(a) to its .first(b - a) */
-	struct Collector { std::vector<Value> plain; std::vector<Ten> masks; std::vector<KeyedItem> keyed; };
+	/* a nest's yields: plain (each one value, or, spread[k] > 0, a statement loop's yields passed on: spread[k] values stacked on its first
+	 * axis), their masks, keyed yields */
+	struct Collector { std::vector<Value> plain; std::vector<Ten> masks; std::vector<int64_t> spread; std::vector<KeyedItem> keyed; };
 	std::vector<Collector *> collectors;
 
 	/* lowering (RunOptions::lower): the program built as one graph of libskein expressions, then run on a backend */
@@ -453,7 +455,19 @@ struct Interp {
 			if (op == "@" && (a.t != Value::Tensor || b.t != Value::Tensor)) fail("build", at, "@ needs two tensors, got " + describe(a) + " @ " + describe(b));
 			if (op == "@" && (a.ten.sym || b.ten.sym)) return matmul_sym(at, a, b);
 			if (op == "%" && lowering) modulo_check(at, a, b);
-			return prim2(at, it->second, a, b);
+			Value r = prim2(at, it->second, a, b);
+			/* an affine function of a loop's position stays one: i + b, i - b, b + i, a * i, i * a (b, a built-time integers) */
+			if (lowering && r.t == Value::Tensor && (op == "+" || op == "-" || op == "*")) {
+				const Value *t = a.t == Value::Tensor ? &a : &b, *k = a.t == Value::Tensor ? &b : &a;
+				if (t->t == Value::Tensor && t->ten.affine.loop >= 0 && k->t == Value::Num && k->isint) {
+					Ten::Affine af = t->ten.affine;
+					if (op == "+") af.b += k->i;
+					else if (op == "-") { if (t == &a) af.b -= k->i; else { af.a = -af.a; af.b = k->i - af.b; } }
+					else { af.a *= k->i; af.b *= k->i; }
+					r.ten.affine = af;
+				}
+			}
+			return r;
 		}
 		if (op == "!=") return not_(at, prim2(at, "equal", a, b));
 		if (op == "<") return prim2(at, "less", a, b);
@@ -527,32 +541,52 @@ struct Interp {
 		}
 	}
 
-	/* ---- names ---- */
+	/* ---- names: the scopes, then the standard library ---- */
 
-	Node *user_func(File *f, const std::string &name)
-	{
-		auto it = f->funcs.find(name);
-		if (it != f->funcs.end()) return it->second;
-		auto im = f->imported.find(name);
-		if (im != f->imported.end()) return im->second.first;
-		return f == m.std ? nullptr : m.std_func(name);   /* (the standard library's SkeinLang functions) */
-	}
-
-	Value fn_value(Node *def) { Value v; v.t = Value::Fn; auto c = std::make_shared<Closure>(); c->def = def; v.fn = c; return v; }
 	Value builtin_value(const std::string &name) { Value v; v.t = Value::Fn; auto c = std::make_shared<Closure>(); c->builtin = name; v.fn = c; return v; }
-
+	/* a function (named or lambda) made here: it captures the values of the names it sees now */
+	Value closure(Node *def, Env &env)
+	{
+		Value v; v.t = Value::Fn;
+		auto c = std::make_shared<Closure>();
+		c->def = def;
+		for (auto &sc : env.scopes) for (auto &kv : sc) c->captured[kv.first] = kv.second;
+		v.fn = c;
+		return v;
+	}
+	std::map<File *, std::shared_ptr<std::map<std::string, Value>>> modules;
+	/* a used file's top level, run once: its named functions as values (what a use imports) */
+	const std::map<std::string, Value> &module(File *g)
+	{
+		auto it = modules.find(g);
+		if (it != modules.end()) return *it->second;
+		Env env;
+		env.file = g;
+		env.scopes.emplace_back();
+		for (Node *x : g->prog->v) exec(x, env);
+		auto r = std::make_shared<std::map<std::string, Value>>();
+		for (auto &kv : g->funcs) { auto f = env.scopes[0].find(kv.first); if (f != env.scopes[0].end()) (*r)[kv.first] = f->second; }
+		modules[g] = r;
+		return *r;
+	}
+	/* a name of the standard library: a function of std.skein, a built-in, a constant or a dtype */
+	bool std_value(const std::string &s, Value &out)
+	{
+		if (m.std && m.std->funcs.count(s)) { const auto &mod = module(m.std); auto f = mod.find(s); if (f != mod.end()) { out = f->second; return true; } }
+		if (s == "inf") { out = Value::num_d(INFINITY); return true; }
+		if (s == "nan") { out = Value::num_d(NAN); return true; }
+		if (s == "pi") { out = Value::num_d(M_PI); return true; }
+		if (s == "e") { out = Value::num_d(M_E); return true; }
+		if (is_dtype_name(s)) { out.t = Value::DType; out.dt = dt_of_name(s); return true; }
+		if (is_builtin(s)) { out = builtin_value(s); return true; }
+		return false;
+	}
 	Value name(Node *n, Env &env)
 	{
 		if (Value *v = env.find(n->s)) return *v;
-		if (Node *fn = user_func(env.file, n->s)) return fn_value(fn);
-		const std::string &s = n->s;
-		if (s == "inf") return Value::num_d(INFINITY);
-		if (s == "nan") return Value::num_d(NAN);
-		if (s == "pi") return Value::num_d(M_PI);
-		if (s == "e") return Value::num_d(M_E);
-		if (is_dtype_name(s)) { Value v; v.t = Value::DType; v.dt = dt_of_name(s); return v; }
-		if (is_builtin(s)) return builtin_value(s);
-		fail("build", n, "unknown name '" + s + "'");
+		Value r;
+		if (std_value(n->s, r)) return r;
+		fail("build", n, "unknown name '" + n->s + "'");
 	}
 
 	/* ---- annotations: they only check ---- */
@@ -696,6 +730,7 @@ struct Interp {
 				if (!params[i]->z) fail("build", at, def_name(def) + ": no value for the parameter '" + (params[i]->binds.empty() ? params[i]->s : std::string("[...]")) + "'");
 				Env denv;
 				denv.file = def->file;
+				if (captured && !captured->empty()) denv.scopes.push_back(*captured);
 				denv.scopes.emplace_back();
 				defaults[i] = eval(params[i]->z, denv);
 				given[i] = &defaults[i];
@@ -718,30 +753,6 @@ struct Interp {
 		active_names.pop_back();
 		return r;
 	}
-
-	Value call_named(Node *at, Env &env, const std::string &fname, Args &a)
-	{
-		if (Node *fn = user_func(env.file, fname)) return call_def(at, fn, nullptr, a);
-		if (is_builtin(fname)) return builtin(at, fname, a);
-		fail("build", at, "unknown function '" + fname + "'");
-	}
-
-	/* a method's arguments; x[a..b] (desugared into from and first, marked "range"): LAST in a and b is x's last position */
-	Args method_args(Node *n, Env &env, const Value &recv)
-	{
-		if (n->s2 != "range") return args(n, env, n->v, &recv);
-		int64_t len;
-		if (n->s == "from") {
-			len = recv.t == Value::Tensor && !recv.ten.shape.empty() ? recv.ten.shape[0] : 0;
-			range_len.push_back(len);
-		} else { len = range_len.back(); range_len.pop_back(); }
-		last_len.push_back(len);
-		Args a;
-		try { a = args(n, env, n->v, &recv); } catch (...) { last_len.pop_back(); throw; }
-		last_len.pop_back();
-		return a;
-	}
-	Value method(Node *n, Env &env, Args &a) { return n->s2 == "range" ? builtin(n, n->s, a) : call_named(n, env, n->s, a); }
 
 	/* ---- the standard library ---- */
 
@@ -940,10 +951,14 @@ struct Interp {
 			if (n < 0) fail("run", at, f + "(" + what + ") with a negative argument " + std::to_string(n));
 			return n;
 		};
-		if (f == "firstElement" || f == "lastElement") {
-			only(at, f, a, 1, 1, {});
-			if (t.shape[0] == 0) fail("run", at, f + "() of an empty tensor: there is no element");
-			return Value::tensor(element_any(t, f == "firstElement" ? 0 : t.shape[0] - 1));
+		if (f == "firstElement" || f == "lastElement") {   /* (the axis removed) */
+			only(at, f, a, 1, 1, { "axis" });
+			size_t ax = (size_t)axis_arg(at, a, t.shape.size(), 0);
+			if (t.shape[ax] == 0) fail("run", at, f + "() of an empty axis: there is no element");
+			Ten r = take_axis_any(t, ax, { f == "firstElement" ? 0 : t.shape[ax] - 1 });
+			r.shape.erase(r.shape.begin() + (long)ax);
+			if (r.sym) r.sym = reshape(r.sym, cat(r.batch, r.shape));
+			return Value::tensor(r);
 		}
 		only(at, f, a, 1, 2, { "axis" });
 		size_t ax = (size_t)axis_arg(at, a, t.shape.size(), 0);
@@ -968,6 +983,47 @@ struct Interp {
 
 	Value builtin(Node *at, const std::string &f, Args &a)
 	{
+		/* the operators' canonical forms */
+		static const std::map<std::string, const char *> ops = {
+			{ "add", "+" }, { "subtract", "-" }, { "multiply", "*" }, { "divide", "/" }, { "fmod", "%" }, { "pow", "**" }, { "matmul", "@" },
+			{ "equal", "==" }, { "notEqual", "!=" }, { "less", "<" }, { "lessEqual", "<=" }, { "greater", ">" }, { "greaterEqual", ">=" },
+			{ "bitwiseAnd", "&" }, { "bitwiseOr", "|" }, { "bitwiseXor", "^" }, { "leftShift", "<<" }, { "rightShift", ">>" },
+		};
+		auto op = ops.find(f);
+		if (op != ops.end()) { only(at, f, a, 2, 2, {}); return binop(at, op->second, a.pos[0], a.pos[1]); }
+		if (f == "logicalAnd" || f == "logicalOr") {
+			only(at, f, a, 2, 2, {});
+			const Value &x = a.pos[0], &y = a.pos[1];
+			if (x.t == Value::Boolw && y.t == Value::Boolw) return Value::boolean(f == "logicalAnd" ? x.b && y.b : x.b || y.b);
+			return binop(at, f == "logicalAnd" ? "&&" : "||", x, y);
+		}
+		if (f == "negative") {
+			only(at, f, a, 1, 1, {});
+			const Value &x = a.pos[0];
+			if (x.t == Value::Num) return x.isint ? Value::num_i((int64_t)(0 - (uint64_t)x.i)) : Value::num_d(-x.d);
+			return prim1(at, "neg", x);
+		}
+		if (f == "logicalNot") { only(at, f, a, 1, 1, {}); return not_(at, a.pos[0]); }
+		if (f == "bitwiseNot") { only(at, f, a, 1, 1, {}); return bitnot(at, a.pos[0]); }
+		if (f == "where") {
+			only(at, f, a, 3, 3, {});
+			const Value &c = a.pos[0];
+			if (c.t == Value::Boolw) return c.b ? a.pos[1] : a.pos[2];
+			if (c.t != Value::Tensor || c.ten.dt != SK_BOOL) fail("build", at, "where(c, a, b): the condition must be a Bool or a Bool tensor, got " + describe(c));
+			return prim(at, { c, a.pos[1], a.pos[2] }, [&](std::vector<Opd> &o) { return B->where(o[0], o[1], o[2]); });
+		}
+		if (f == "intdiv") { only(at, f, a, 2, 2, {}); return intdiv(at, a.pos[0], a.pos[1]); }
+		if (f == "argmax") { only(at, f, a, 1, 1, { "axis" }); return argmax(at, a); }
+		if (f == "take") { only(at, f, a, 2, 2, { "axis" }); return take(at, a.pos[0], a.pos[1], a); }
+		if (f == "put" && a.pos.size() == 3) { only(at, f, a, 3, 3, {}); return put(at, a.pos[0], a.pos[1], a.pos[2], ""); }
+		if (f == "scatter") {
+			only(at, f, a, 4, 4, {});
+			if (a.pos[3].t != Value::Str) fail("build", at, "scatter(x, i, v, op): op is a string such as \"+\"");
+			return put(at, a.pos[0], a.pos[1], a.pos[2], a.pos[3].str);
+		}
+		if (f == "slice") { only(at, f, a, 3, 3, { "axis" }); return slice(at, a); }
+		if (f == "length") { only(at, f, a, 1, 1, {}); return length(at, a.pos[0]); }
+		if (f == "transpose") { only(at, f, a, 1, 1, {}); return transpose(at, a.pos[0]); }
 		static const std::map<std::string, const char *> unary = {
 			{ "exp", "exp" }, { "log", "log" }, { "sqrt", "sqrt" }, { "sin", "sin" }, { "cos", "cos" }, { "tanh", "tanh" }, { "erf", "erf" }, { "sigmoid", "sigmoid" },
 		};
@@ -1175,216 +1231,269 @@ struct Interp {
 		fail("build", at, "unknown function '" + f + "'");
 	}
 
-	/* ---- brackets ---- */
+	/* ---- selections: take (x[i]), put (x[i] = v), scatter (x[i] op= v), slice, length, transpose, argmax, intdiv ---- */
 
-	/* the number of axes an index item takes: zip(a, b, ...) as many as its collections, ... the rest, others one */
-	static size_t axes_of(const Node *it)
+	static std::string negative_msg(int64_t p) { return "the position " + std::to_string(p) + " is negative (nothing counts from the end: use x.length - " + std::to_string(-p) + ")"; }
+	void check_pos(const Node *n, int64_t p, int64_t len)
 	{
-		if (it->k == K::Ellipsis) return 0;
-		if (it->k == K::At && it->x->k == K::Call && it->x->x->k == K::Name && it->x->x->s == "zip") return it->x->v.size();
-		return 1;
+		if (p < 0) fail("run", n, negative_msg(p));
+		if (p >= len) fail("run", n, "the position " + std::to_string(p) + " is out of range for an axis of length " + std::to_string(len) + " (nothing is clamped)");
 	}
-
-	/* the flat positions x[items] selects (Int64, the result's shape) */
-	Ten offsets(Node *at, const Ten &x, const std::vector<Node *> &items, Env &env)
+	/* an index: one integer (a number or a 0-d integer tensor) or an integer tensor; on the host its positions, checked; lowered from the
+	 * data, an Int64 expression whose positions are checked when the program runs */
+	struct Index { bool one = false; std::vector<int64_t> shape; std::vector<int64_t> pos; Ten sym; };
+	Index index_of(const Node *at, const Value &v, int64_t len)
 	{
-		size_t nd = x.shape.size(), used = 0, nell = 0;
-		for (Node *it : items) { used += axes_of(it); if (it->k == K::Ellipsis) nell++; }
-		if (nell > 1) fail("build", at, "'...' may appear once in brackets");
-		if (used > nd) fail("build", at, "too many indices (" + std::to_string(used) + ") for " + std::string(dt_short(x.dt)) + shape_str(x.shape));
-		struct Group { std::vector<size_t> axes; std::vector<int64_t> dims; std::vector<std::vector<int64_t>> tuples; std::vector<Ten> sym; };   /* sym: lowering, positions from the data (per axis) */
-		std::vector<Group> groups;
-		size_t axis = 0;
-		auto full = [&](size_t a) {
-			Group g; g.axes = { a }; g.dims = { x.shape[a] };
-			for (int64_t i = 0; i < x.shape[a]; i++) g.tuples.push_back({ i });
-			groups.push_back(g);
-		};
-		auto check_pos = [&](Node *n, int64_t p, int64_t len) {
-			if (p < 0) fail("run", n, "the position " + std::to_string(p) + " is negative (nothing counts from the end: use " + (p == -1 ? std::string("LAST") : "LAST - " + std::to_string(-p - 1)) + ")");
-			if (p >= len) fail("run", n, "the position " + std::to_string(p) + " is out of range for an axis of length " + std::to_string(len) + " (nothing is clamped)");
-		};
-		auto positions = [&](Node *n, const Value &v, int64_t len, std::vector<int64_t> &dims, std::vector<int64_t> &out) {
-			if (v.t == Value::Num) { if (!v.isint) fail("build", n, "a position must be an integer, got " + describe(v)); check_pos(n, v.i, len); out.push_back(v.i); return; }
-			if (v.t == Value::Boolw || (v.t == Value::Tensor && v.ten.dt == SK_BOOL))
-				fail("build", n, "a Bool inside brackets selects nothing: use y.compress(mask) to select by a mask, or a predicate x[v => ...]");
-			if (v.t != Value::Tensor || !is_int(v.ten.dt)) fail("build", n, "an index must be an integer, an integer tensor, zip(...) or a predicate, got " + describe(v));
-			dims = v.ten.shape;
-			if (v.ten.sym) return;
-			for (int64_t k = 0; k < v.ten.n(); k++) { int64_t p = geti(v.ten, k); check_pos(n, p, len); out.push_back(p); }
-		};
-		bool any_sym = false;
-		auto sympos = [&](Node *n, const Value &v, int64_t len, Group &g) {   /* lowering: positions computed in the graph, checked when it runs */
-			if (!(v.t == Value::Tensor && v.ten.sym)) { g.sym.push_back(Ten()); return; }
-			if (v.ten.mask) not_lowered(n, "an index that is a conditional yield (its length depends on the data)");
-			any_sym = true;
+		Index ix;
+		if (v.t == Value::Boolw || (v.t == Value::Tensor && v.ten.dt == SK_BOOL))
+			fail("build", at, "a Bool inside brackets selects nothing: use y.compress(mask) to select by a mask, or filter with foreach");
+		if (v.t == Value::Num) {
+			if (!v.isint) fail("build", at, "a position must be an integer, got " + describe(v));
+			check_pos(at, v.i, len);
+			ix.one = true; ix.pos = { v.i };
+			return ix;
+		}
+		if (v.t != Value::Tensor || !is_int(v.ten.dt)) fail("build", at, "an index must be an integer or an integer tensor, got " + describe(v));
+		if (v.ten.mask) not_lowered(at, "an index that is a conditional yield (its length depends on the data)");
+		ix.one = v.ten.shape.empty();
+		ix.shape = v.ten.shape;
+		if (v.ten.sym) {
 			Ten idx = v.ten;
-			if (idx.dt != SK_INT64) idx = prim(n, { v }, [&](std::vector<Opd> &o) { return B->cast(o[0], SK_INT64); }).ten;
+			if (idx.dt != SK_INT64) idx = prim(at, { v }, [&](std::vector<Opd> &o) { return B->cast(o[0], SK_INT64); }).ten;
 			idx.weak = false;
-			check_positions(n, idx, len);
-			g.sym.push_back(idx);
-		};
-		for (size_t q = 0; q < items.size(); q++) {
-			Node *it = items[q];
-			if (it->k == K::Ellipsis) { size_t rest = nd - used; for (size_t r = 0; r < rest; r++) { full(axis++); groups.back().sym.push_back(Ten()); } continue; }
-			if (it->k != K::At) fail("build", it, "a range must be the only index in brackets");
-			size_t k = axes_of(it);
-			if (k > 1) {   /* zip: paired */
-				std::vector<Value> src;
-				for (Node *e : it->x->v) {
-					if (e->k == K::NamedArg) fail("build", e, "zip() takes no named arguments");
-					last_len.push_back(x.shape[axis + src.size()]);
-					src.push_back(eval(e, env));
-					last_len.pop_back();
-				}
-				Group g;
-				std::vector<std::vector<int64_t>> cols;
-				for (size_t s = 0; s < src.size(); s++) {
-					std::vector<int64_t> dims, pos;
-					positions(it, src[s], x.shape[axis + s], dims, pos);
-					sympos(it, src[s], x.shape[axis + s], g);
-					if (s == 0) g.dims = dims;
-					else if (dims != g.dims) fail("build", it, "zip() inside brackets pairs indices of equal shapes, got " + shape_str(g.dims) + " and " + shape_str(dims));
-					cols.push_back(pos);
-					g.axes.push_back(axis + s);
-				}
-				if (any_sym) for (size_t s2 = 0; s2 < src.size(); s2++) if (!g.sym[s2].sym) g.sym[s2] = to_sym(tuple_tensor(cols[s2], g.dims));
-				for (size_t e = 0; e < cols[0].size(); e++) { std::vector<int64_t> t; for (auto &c : cols) t.push_back(c[e]); g.tuples.push_back(t); }
-				groups.push_back(g);
-				axis += k;
-				continue;
-			}
-			int64_t len = x.shape[axis];
-			if (it->x->k == K::Lambda) {   /* a predicate over the elements along this axis */
-				if (items.size() != 1) fail("build", it, "a predicate must be the only index (x[v => ...])");
-				if (x.sym) not_lowered(it, "a predicate in brackets selects a number of elements that depends on the data (assigning through it is lowered: x[v => ...] = e)");
-				Value pred = eval(it->x, env);
-				Group g; g.axes = { axis };
-				for (int64_t i = 0; i < len; i++) {
-					Args aa; aa.pos.push_back(Value::tensor(element(x, i)));
-					Value r = call_value(it, pred, aa);
-					bool keep;
-					if (r.t == Value::Boolw) keep = r.b;
-					else if (r.t == Value::Tensor && r.ten.dt == SK_BOOL && r.ten.shape.empty()) keep = r.ten.data()[0] != 0;
-					else fail("build", it, "a predicate must return a Bool, got " + describe(r));
-					if (keep) g.tuples.push_back({ i });
-				}
-				g.dims = { (int64_t)g.tuples.size() };
-				groups.push_back(g);
-				axis++;
-				continue;
-			}
-			last_len.push_back(len);
-			Value v = eval(it->x, env);
-			last_len.pop_back();
-			if (v.t == Value::Zip) fail("build", it, "zip(...) inside brackets must be written there (x[zip(rows, cols)])");
-			Group g; g.axes = { axis };
-			std::vector<int64_t> pos;
-			positions(it, v, len, g.dims, pos);
-			sympos(it, v, len, g);
-			for (int64_t p : pos) g.tuples.push_back({ p });
-			groups.push_back(g);
-			axis++;
+			idx.affine = v.ten.affine;
+			check_positions(at, idx, len);
+			ix.sym = idx;
+			return ix;
 		}
-		while (axis < nd) { full(axis++); groups.back().sym.push_back(Ten()); }
-		for (auto &g : groups) if (g.sym.empty()) g.sym.push_back(Ten());
-		std::vector<int64_t> shape;
-		for (auto &g : groups) shape.insert(shape.end(), g.dims.begin(), g.dims.end());
-		std::vector<int64_t> st = strides_of(x.shape);
-		if (any_sym) {   /* lowering: the flat positions as an expression, a sum of one term per axis (each in its group's place) */
-			size_t nb = 0, before = 0;
-			for (auto &g : groups) for (auto &t : g.sym) if (t.sym) nb = std::max(nb, t.batch.size());
-			Ref acc;
-			for (auto &g : groups) {
-				for (size_t j = 0; j < g.axes.size(); j++) {
-					Ten t = g.sym[j].sym ? g.sym[j] : to_sym(tuple_tensor([&] { std::vector<int64_t> c; for (auto &tu : g.tuples) c.push_back(tu[j]); return c; }(), g.dims));
-					std::vector<int64_t> s2 = t.batch;
-					s2.resize(nb, 1);
-					for (size_t k = 0; k < before; k++) s2.push_back(1);
-					s2.insert(s2.end(), g.dims.begin(), g.dims.end());
-					for (size_t k = before + g.dims.size(); k < shape.size(); k++) s2.push_back(1);
-					Ref term = B->mul(Opd(reshape(t.sym, s2)), Opd(st[g.axes[j]]));
-					acc = acc ? B->add(Opd(acc), Opd(term)) : term;
-				}
-				before += g.dims.size();
-			}
-			if (!acc) return make(SK_INT64, {});
-			std::vector<int64_t> fs;
-			{ Ten a0 = of_expr(acc, nb); fs = a0.batch; }
-			fs.insert(fs.end(), shape.begin(), shape.end());
-			return of_expr(bcast(acc, fs), nb);
-		}
-		Ten off = make(SK_INT64, shape);
-		std::vector<size_t> sel(groups.size(), 0);
-		for (int64_t q = 0; q < off.n(); q++) {
-			int64_t o = 0;
-			for (size_t g = 0; g < groups.size(); g++) for (size_t j = 0; j < groups[g].axes.size(); j++) o += groups[g].tuples[sel[g]][j] * st[groups[g].axes[j]];
-			((int64_t *)wdata(off))[q] = o;
-			for (size_t g = groups.size(); g-- > 0;) { if (++sel[g] < groups[g].tuples.size()) break; sel[g] = 0; }
-		}
-		return off;
+		for (int64_t k = 0; k < v.ten.n(); k++) { int64_t p = geti(v.ten, k); check_pos(at, p, len); ix.pos.push_back(p); }
+		return ix;
 	}
-
-	Value index(Node *n, Env &env)
+	/* the flat positions in x that x taken at ix along axis ax holds (x.shape[:ax] + the index's shape + x.shape[ax + 1:]; loop axes from the
+	 * index in front) */
+	Ten take_offsets(const Ten &x, size_t ax, const Index &ix)
 	{
-		Value x = eval(n->x, env);
-		if (x.t == Value::Arr) {
-			if (n->v.size() != 1 || n->v[0]->k != K::At) fail("build", n, "an array takes one position in brackets");
-			last_len.push_back((int64_t)x.arr->size());
-			Value p = eval(n->v[0]->x, env);
-			last_len.pop_back();
-			int64_t i = int_arg(n, p, "a position");
-			if (i < 0 || i >= (int64_t)x.arr->size()) fail("run", n->v[0], "the position " + std::to_string(i) + " is out of range for an array of " + std::to_string(x.arr->size()));
-			return (*x.arr)[(size_t)i];
+		std::vector<int64_t> pre(x.shape.begin(), x.shape.begin() + (long)ax), post(x.shape.begin() + (long)ax + 1, x.shape.end());
+		std::vector<int64_t> st = strides_of(x.shape), shape = cat(cat(pre, ix.shape), post);
+		int64_t np = numel(pre), nq = numel(post);
+		/* the offsets of the other axes: [pre, 1 (per index axis), post] */
+		std::vector<int64_t> cs = pre;
+		for (size_t k = 0; k < ix.shape.size(); k++) cs.push_back(1);
+		cs.insert(cs.end(), post.begin(), post.end());
+		Ten c = make(SK_INT64, cs);
+		for (int64_t p = 0; p < np; p++) for (int64_t q = 0; q < nq; q++) {
+			int64_t o = 0, r = p;
+			for (size_t k = pre.size(); k-- > 0;) { o += (r % pre[k]) * st[k]; r /= pre[k]; }
+			r = q;
+			for (size_t k = post.size(); k-- > 0;) { o += (r % post[k]) * st[ax + 1 + k]; r /= post[k]; }
+			((int64_t *)wdata(c))[p * nq + q] = o;
 		}
-		if (x.t != Value::Tensor) fail("build", n, std::string("cannot index ") + kind_name(x));
-		if (x.ten.mask) not_lowered(n, "indexing a conditional yield (its length depends on the data)");
-		/* lowering: x[i] of positions along the first axis (an embedding's rows at the tokens): take() along that axis, not a gather of the
-		 * flattened x at element offsets (round 72: a backend that computes integers in Float32, ggml, rounded those offsets past 2^24, and
-		 * flattening a weight copies it) */
-		if (x.ten.sym && x.ten.batch.empty() && !x.ten.shape.empty() && n->v.size() == 1 && n->v[0]->k == K::At && axes_of(n->v[0]) == 1 && n->v[0]->x->k != K::Lambda) {
-			int64_t len = x.ten.shape[0];
-			last_len.push_back(len);
-			Value p = eval(n->v[0]->x, env);
-			last_len.pop_back();
-			Ten idx;
-			bool one = false;
-			if (p.t == Value::Num && p.isint) {
-				if (p.i < 0 || p.i >= len) offsets(n, x.ten, n->v, env);   /* (its error) */
-				idx = make(SK_INT64, { 1 });
-				((int64_t *)wdata(idx))[0] = p.i;
-				one = true;
-			} else if (p.t == Value::Tensor && is_int(p.ten.dt) && p.ten.batch.empty() && !p.ten.mask) {
-				idx = p.ten;
-				if (idx.sym) {
-					if (idx.dt != SK_INT64) idx = prim(n, { p }, [&](std::vector<Opd> &o) { return B->cast(o[0], SK_INT64); }).ten;
-					idx.weak = false;
-					check_positions(n->v[0], idx, len);
-				} else {
-					for (int64_t k = 0; k < idx.n(); k++) if (geti(idx, k) < 0 || geti(idx, k) >= len) offsets(n, x.ten, n->v, env);   /* (its error) */
-				}
+		if (!ix.sym.sym) {
+			Ten off = make(SK_INT64, shape);
+			int64_t ni = (int64_t)ix.pos.size();
+			for (int64_t p = 0; p < np; p++) for (int64_t i = 0; i < ni; i++) for (int64_t q = 0; q < nq; q++)
+				((int64_t *)wdata(off))[(p * ni + i) * nq + q] = ((const int64_t *)c.data())[p * nq + q] + ix.pos[(size_t)i] * st[ax];
+			return off;
+		}
+		const Ten &idx = ix.sym;
+		size_t nb = idx.batch.size();
+		std::vector<int64_t> is = idx.batch;
+		for (size_t k = 0; k < pre.size(); k++) is.push_back(1);
+		is.insert(is.end(), ix.shape.begin(), ix.shape.end());
+		for (size_t k = 0; k < post.size(); k++) is.push_back(1);
+		std::vector<int64_t> cb(nb, 1);
+		Ref sum = B->add(Opd(B->mul(Opd(reshape(idx.sym, is)), Opd(st[ax]))), Opd(reshape(constant(c), cat(cb, cs))));
+		return of_expr(bcast(sum, cat(idx.batch, shape)), nb);
+	}
+	Value take(Node *at, const Value &x, const Value &i, Args &a)
+	{
+		if (x.t == Value::Arr) {
+			if (named(a, "axis")) fail("build", at, "take() of an array takes no axis");
+			int64_t k = int_arg(at, i, "a position");
+			check_pos(at, k, (int64_t)x.arr->size());
+			return (*x.arr)[(size_t)k];
+		}
+		if (x.t != Value::Tensor) fail("build", at, std::string("cannot index ") + kind_name(x));
+		const Ten &t = x.ten;
+		if (t.mask) not_lowered(at, "indexing a conditional yield (its length depends on the data)");
+		if (t.shape.empty()) fail("build", at, "brackets need a tensor of at least one dimension, got " + describe(x));
+		size_t ax = (size_t)axis_arg(at, a, t.shape.size(), 0);
+		Index ix = index_of(at, i, t.shape[ax]);
+		std::vector<int64_t> pre(t.shape.begin(), t.shape.begin() + (long)ax), post(t.shape.begin() + (long)ax + 1, t.shape.end());
+		std::vector<int64_t> shape = cat(cat(pre, ix.shape), post);
+		if (!t.sym && !ix.sym.sym) {   /* on the host */
+			Ten r = take_axis(t, ax, ix.pos);
+			r.shape = shape;
+			return Value::tensor(r);
+		}
+		if (t.batch.empty()) {
+			/* an index affine in one loop's position (a * i + b, from a batched foreach): a strided slice of x, not a gather (round 74) */
+			const Ten::Affine &af = ix.sym.affine;
+			int64_t N = af.loop >= 0 && (size_t)af.loop < ix.sym.batch.size() ? ix.sym.batch[(size_t)af.loop] : 0;
+			if (ix.sym.sym && af.loop >= 0 && ix.shape.empty() && af.a > 0 && N > 0 && af.b >= 0 && af.b + af.a * (N - 1) < t.shape[ax]) {
+				bld::Range r; r.start = bld::Bound(af.b); r.stop = bld::Bound(af.b + af.a * (N - 1) + 1); r.step = af.a;
+				std::vector<bld::Range> rs(t.shape.size());
+				for (size_t k = 0; k < rs.size(); k++) if (k != ax) { rs[k].start = bld::Bound((int64_t)0); rs[k].stop = bld::Bound(t.shape[k]); }
+				rs[ax] = r;
+				Ref e = B->slice(expr_of(to_sym(t)), rs);   /* [pre, N, post] */
+				std::vector<int64_t> perm{ (int64_t)ax };
+				for (size_t k = 0; k < t.shape.size(); k++) if (k != ax) perm.push_back((int64_t)k);
+				if (ax) e = B->permute(e, perm);
+				std::vector<int64_t> bt(ix.sym.batch.size(), 1);
+				bt[(size_t)af.loop] = N;
+				affine_slices++;
+				return Value::tensor(of_expr(reshape(e, cat(bt, shape)), bt.size()));
 			}
-			if (idx.buf || idx.sym) {
-				std::vector<int64_t> shape = one ? std::vector<int64_t>{} : idx.shape;
-				shape.insert(shape.end(), x.ten.shape.begin() + 1, x.ten.shape.end());
-				Ten is = to_sym(idx);
-				Ref e = B->take(x.ten.sym, Opd(reshape(is.sym, { is.n() })), 0);
+			if (ix.sym.batch.empty()) {   /* take() along the axis, not a gather of the flattened x (round 72: offsets past 2^24 in Float32) */
+				Ten is = ix.sym.sym ? ix.sym : to_sym(tuple_tensor(ix.pos, { (int64_t)ix.pos.size() }));
+				Ref e = B->take(expr_of(to_sym(t)), Opd(reshape(is.sym, { is.n() })), (int64_t)ax);
 				return Value::tensor(of_expr(reshape(e, shape), 0));
 			}
 		}
-		return Value::tensor(gather_any(x.ten, offsets(n, x.ten, n->v, env)));
+		gathers++;
+		return Value::tensor(gather_any(t, take_offsets(t, ax, ix)));
+	}
+	int affine_slices = 0, gathers = 0;   /* (explain: the brackets lowered as slices, and as gathers) */
+	/* x with v put at the positions i of its first axis (op ""), or combined with what is there (op "+" ...: duplicates combine in order) */
+	Value put(Node *at, const Value &x, const Value &i, const Value &v, const std::string &op)
+	{
+		if (x.t != Value::Tensor) fail("build", at, std::string("cannot assign through brackets into ") + kind_name(x));
+		const Ten &root = x.ten;
+		if (root.shape.empty()) fail("build", at, "brackets need a tensor of at least one dimension, got " + describe(x));
+		int64_t len = root.shape[0];
+		std::vector<int64_t> rest(root.shape.begin() + 1, root.shape.end());
+		Index ix = index_of(at, i, len);
+		/* lowering: rows along the first axis (a cache's rows: cache[pos + range(t)] = rows): update_slice for one position known when building,
+		 * set_rows for positions; not a set of the flattened x at element offsets (round 73: set_rows of a [layers, cap, hk, d] cache at
+		 * 131072 offsets compares every offset with every element) */
+		if (lowering && op.empty() && root.batch.empty() && !root.mask && (v.t != Value::Tensor || (v.ten.batch.empty() && !v.ten.mask))
+		    && (!ix.sym.sym || ix.sym.batch.empty()) && ix.shape.size() <= 1) {
+			Ten r0 = to_sym(root);
+			if (!ix.sym.sym && ix.one) {
+				Ten val = to_sym(conform(at, v, root.dt, rest, "the assigned value"));
+				std::vector<bld::Item> st(root.shape.size(), bld::Item((int64_t)0));
+				st[0] = bld::Item(ix.pos[0]);
+				return Value::tensor(of_expr(B->update_slice(expr_of(r0), reshape(expr_of(val), cat({ 1 }, rest)), st), 0));
+			}
+			if (!ix.one) {
+				int64_t m = ix.shape[0];
+				Ten idx;
+				if (ix.sym.sym) {
+					idx = ix.sym;
+					Ref cnt = B->apply("scatter_add", { Opd(B->full({ bld::Item(len) }, Opd((int64_t)0), SK_INT64)), Opd(expr_of(idx)), Opd(B->full({ bld::Item(m) }, Opd((int64_t)1), SK_INT64)) }, { Builder::a_int("axis", 0) });
+					add_check(at, of_expr(B->less(Opd((int64_t)1), Opd(cnt)), 0), Ten(), [](int64_t) { return std::string("x[i] = v selects one position twice: plain assignment needs distinct positions (op= combines duplicates)"); });
+				} else {
+					std::set<int64_t> seen;
+					for (int64_t q : ix.pos) if (!seen.insert(q).second) fail("run", at, "x[i] = v selects one position twice: plain assignment needs distinct positions (op= combines duplicates)");
+					idx = tuple_tensor(ix.pos, { m });
+				}
+				Ten val = to_sym(conform(at, v, root.dt, cat({ m }, rest), "the assigned value"));
+				return Value::tensor(of_expr(B->apply("set_rows", { Opd(expr_of(r0)), Opd(expr_of(to_sym(idx))), Opd(expr_of(val)) }), 0));
+			}
+		}
+		Ten off = take_offsets(root, 0, ix);
+		if (lowering && (root.sym || off.sym || (v.t == Value::Tensor && v.ten.sym))) {
+			if (op.empty() && !off.sym) {
+				std::set<int64_t> seen;
+				for (int64_t k = 0; k < off.n(); k++) if (!seen.insert(((const int64_t *)off.data())[k]).second) fail("run", at, "x[i] = v selects one position twice: plain assignment needs distinct positions (op= combines duplicates)");
+			}
+			return Value::tensor(scatter_into(at, root, off, conform(at, v, root.dt, off.shape, "the assigned value"), op));
+		}
+		const int64_t *o = (const int64_t *)off.data();
+		if (op.empty()) {
+			std::set<int64_t> seen;
+			for (int64_t k = 0; k < off.n(); k++) if (!seen.insert(o[k]).second) fail("run", at, "x[i] = v selects one position twice: plain assignment needs distinct positions (op= combines duplicates)");
+		}
+		Ten val = conform(at, v, root.dt, off.shape, "the assigned value");
+		Ten r = root;
+		r.buf = std::make_shared<std::vector<uint8_t>>(*root.buf);
+		for (int64_t k = 0; k < off.n(); k++) combine(at, r, o[k], op.empty() ? "=" : op, val, k);
+		return Value::tensor(r);
+	}
+	/* slice(x, start, count, axis: 0): count elements from start (clamped as from and first are) */
+	Value slice(Node *at, Args &a)
+	{
+		Args f; f.pos = { a.pos[0], a.pos[1] }; f.named = a.named;
+		Value from = select(at, "from", f);
+		Args g; g.pos = { from, a.pos[2] }; g.named = a.named;
+		return select(at, "first", g);
+	}
+	Value length(Node *at, const Value &x)
+	{
+		if (x.t == Value::Arr) return Value::num_i((int64_t)x.arr->size());
+		if (x.t != Value::Tensor || x.ten.shape.empty()) fail("build", at, "x.length is the size of the first axis: " + describe(x) + " has none");
+		if (x.ten.mask) not_lowered(at, "the length of a conditional yield (it depends on the data)");
+		return Value::num_i(x.ten.shape[0]);
+	}
+	Value transpose(Node *at, const Value &o)
+	{
+		if (o.t != Value::Tensor || o.ten.shape.size() < 2) fail("build", at, "x.T swaps the last two axes; " + describe(o) + " has fewer than two");
+		std::vector<int64_t> p;
+		for (size_t i = 0; i < o.ten.shape.size(); i++) p.push_back((int64_t)i);
+		std::swap(p[p.size() - 1], p[p.size() - 2]);
+		return prim(at, { o }, [&](std::vector<Opd> &op) { std::vector<int64_t> q; for (int i = 0; i < lb; i++) q.push_back(i); for (int64_t x : p) q.push_back(x + lb); return B->permute(op[0].e, q); }, false);
+	}
+	/* the first position of the largest along an axis (the last by default), Int64; a NaN: the first NaN (NumPy's). Written as skein-std's
+	 * Argmax, the pattern a backend runs as its argmax (ggml_argmax) */
+	Value argmax(Node *at, Args &a)
+	{
+		const Value &x = a.pos[0];
+		if (x.t != Value::Tensor || x.ten.shape.empty()) fail("build", at, "argmax() needs a tensor of at least one dimension, got " + describe(x));
+		if (x.ten.mask) not_lowered(at, "argmax() of a conditional yield");
+		int64_t nd = (int64_t)x.ten.shape.size(), ax = axis_arg(at, a, (size_t)nd, -1), n = x.ten.shape[(size_t)ax];
+		if (n == 0) fail("run", at, "argmax() of no elements");
+		std::vector<int64_t> is((size_t)nd, 1);
+		is[(size_t)ax] = n;
+		Ten io = make(SK_INT32, { n });
+		for (int64_t k = 0; k < n; k++) ((int32_t *)wdata(io))[k] = (int32_t)k;
+		auto first = [&](const Value &v) {   /* cast(min(where(v == max(v), iota, n))) */
+			return prim(at, { v }, [&](std::vector<Opd> &o) {
+				Ref idx = reshape(constant(io), cat(std::vector<int64_t>((size_t)lb, 1), is));
+				std::vector<int64_t> a1{ ax + lb };
+				Ref w = B->where(B->equal(o[0], Opd(B->reduce("max", o[0].e, &a1, true))), Opd(idx), Opd((int64_t)n));
+				return B->cast(Opd(B->un("neg", Opd(B->reduce("max", B->un("neg", Opd(w)), &a1, false)))), SK_INT64);
+			}, false);
+		};
+		Value r = first(x);
+		if (!is_float(x.ten.dt)) return r;
+		Value nanf = prim(at, { x }, [&](std::vector<Opd> &o) { return B->cast(Opd(B->bin("bitwise_xor", B->equal(o[0], o[0]), Opd(true))), SK_FLOAT32); });
+		Value cond = prim2(at, "equal", r, Value::num_i(n));
+		Value rn = first(nanf);
+		return prim(at, { cond, rn, r }, [&](std::vector<Opd> &o) { return B->where(o[0], o[1], o[2]); });
+	}
+	/* a / b of integers, truncated toward zero (PHP's intdiv); by zero a run error */
+	Value intdiv(Node *at, const Value &a, const Value &b)
+	{
+		auto integral = [](const Value &v) { return (v.t == Value::Num && v.isint) || (v.t == Value::Tensor && is_int(v.ten.dt)); };
+		if (!integral(a) || !integral(b)) fail("build", at, "intdiv(a, b) divides integers, got " + describe(a) + " and " + describe(b));
+		if (a.t == Value::Num && b.t == Value::Num) {
+			if (b.i == 0) fail("run", at, "intdiv() by zero");
+			if (b.i == -1) return Value::num_i((int64_t)(0 - (uint64_t)a.i));
+			return Value::num_i(a.i / b.i);
+		}
+		if (lowering) modulo_check(at, a, b);
+		/* (a - fmod(a, b)) is a multiple of b: its floor division is exact */
+		return prim(at, { a, b }, [&](std::vector<Opd> &o) { return B->bin("floor_divide", Opd(B->sub(o[0], Opd(B->bin("fmod", o[0], o[1])))), o[1]); });
 	}
 
 	/* ---- places: what assignments and & loops write to ---- */
 
 	struct Place { std::string var; std::vector<std::string> fields; Node *chain_start = nullptr; };
 
-	/* the variable and fields at the start of a chain, and the chain's outermost field node */
+	/* a view of its first argument: a call of the standard library's take, rows, first ... (std.f, or the name no declaration shadows) */
+	static bool view_call(const Node *x)
+	{
+		static const std::set<std::string> views = { "rows", "columns", "tiles", "first", "last", "from", "reverse", "step", "slice", "take", "compress" };
+		if (x->k != K::Call || x->v.empty() || x->v[0]->k == K::NamedArg) return false;
+		const Node *c = x->x;
+		return (c->k == K::Std || (c->k == K::Name && !c->decl)) && views.count(c->s);
+	}
+	/* the variable and fields at the start of a chain (fields, then views), and the chain's outermost field node */
 	Node *place_of(Node *t, Place &p)
 	{
 		std::vector<Node *> chain;
 		Node *x = t;
-		while (x->k == K::Field || x->k == K::Index || x->k == K::Method) { chain.push_back(x); x = x->x; }
+		while (x->k == K::Field || view_call(x)) { chain.push_back(x); x = x->k == K::Field ? x->x : x->v[0]; }
 		p.var = x->s;
 		Node *top = x;
 		for (size_t i = chain.size(); i-- > 0;) {
@@ -1423,129 +1532,43 @@ struct Interp {
 		*v = with_field(at, *v, p.fields, 0, nv);
 	}
 
-	/* the flat positions in the root tensor that a chain of brackets and view methods selects: the chain applied to the data (a predicate
-	 * reads it) and, step for step, to the positions (an Int64 tensor of the root's shape holding 0, 1, 2 ...) */
+	/* the flat positions in the root tensor that a chain of views selects: the chain applied, step for step, to the positions (an Int64 tensor
+	 * of the root's shape holding 0, 1, 2 ...) */
 	Ten chain_offsets(Node *n, Node *top, const Ten &root, Env &env)
 	{
-		Value data = Value::tensor(root), off = Value::tensor(iota(root.shape));
+		Value off = Value::tensor(iota(root.shape));
 		std::vector<Node *> steps;
-		for (Node *x = n; x != top; x = x->x) steps.push_back(x);
+		for (Node *x = n; x != top; x = x->k == K::Field ? x->x : x->v[0]) steps.push_back(x);
 		for (size_t i = steps.size(); i-- > 0;) {
 			Node *st = steps[i];
-			if (st->k == K::Index) {
-				Ten o = offsets(st, data.ten, st->v, env);
-				data = Value::tensor(gather_any(data.ten, o));
-				off = Value::tensor(gather_any(off.ten, o));
-			} else if (st->k == K::Method) {
-				Args a = method_args(st, env, data);
-				Args b = a;
-				b.pos[0] = off;
-				data = builtin(st, st->s, a);
-				off = builtin(st, st->s, b);
-			} else fail("build", st, "a field after a view: assign or write back through fields first, then views");
-			if (data.t != Value::Tensor || off.t != Value::Tensor) fail("build", st, "a view must be a tensor");
+			if (st->k != K::Call) fail("build", st, "a field after a view: write back through fields first, then views");
+			std::vector<Node *> rest(st->v.begin() + 1, st->v.end());
+			Args a = args(st, env, rest, &off);
+			off = builtin(st, st->x->s, a);
+			if (off.t != Value::Tensor) fail("build", st, "a view must be a tensor");
 		}
 		return off.ten;
 	}
 
 	Value field(Node *n, const Value &o)
 	{
-		if (o.t == Value::Tensor) {
-			if (n->s == "T") {
-				if (o.ten.shape.size() < 2) fail("build", n, "x.T swaps the last two axes; " + describe(o) + " has fewer than two");
-				std::vector<int64_t> p;
-				for (size_t i = 0; i < o.ten.shape.size(); i++) p.push_back((int64_t)i);
-				std::swap(p[p.size() - 1], p[p.size() - 2]);
-				return prim(n, { o }, [&](std::vector<Opd> &op) { std::vector<int64_t> q; for (int i = 0; i < lb; i++) q.push_back(i); for (int64_t x : p) q.push_back(x + lb); return B->permute(op[0].e, q); }, false);
-			}
-			fail("build", n, "a tensor has no property '" + n->s + "' (properties: T)");
+		if (o.t == Value::Tensor) {   /* x.T is std.transpose(x), x.length std.length(x) */
+			if (n->s == "T") return transpose(n, o);
+			if (n->s == "length") return length(n, o);
+			fail("build", n, "a tensor has no property '" + n->s + "' (properties: T, length)");
 		}
+		if (o.t == Value::Arr && n->s == "length") return length(n, o);
 		return get_field(n, o, n->s);
 	}
 
+	/* target = v: a variable or a field of one (brackets and op= are put, scatter and the operators' functions by now) */
 	Value assign(Node *n, Env &env)
 	{
 		Value v = eval(n->y, env);
-		std::string op = n->s.substr(0, n->s.size() - 1);   /* "+=" -> "+", "=" -> "" */
-		Node *t = n->x;
-		if (t->k == K::Name || t->k == K::Field) {
-			Place p;
-			place_of(t, p);
-			Value nv = v;
-			if (!op.empty()) nv = binop(n, op, place_value(n, env, p), v);
-			place_set(n, env, p, nv);
-			return nv;
-		}
-		/* brackets: x[...] = v, x[...] op= v (a scatter: duplicate positions combine in order; plain = with duplicates is an error) */
 		Place p;
-		Node *top = place_of(t, p);
-		Value root = place_value(n, env, p);
-		if (root.t != Value::Tensor) fail("build", t, std::string("cannot assign through brackets into ") + kind_name(root));
-		if (lowering && root.ten.sym && t->k == K::Index && t->x == top && t->v.size() == 1 && t->v[0]->k == K::At && t->v[0]->x->k == K::Lambda)
-			return assign_pred(n, env, p, root.ten, v, op, t->v[0]);
-		/* lowering: x[i] = v of rows along the first axis (a cache's rows: cache[pos + range(t)] = rows): update_slice for one position known
-		 * when building, set_rows for positions; not a set of the flattened x at element offsets (round 73: set_rows of a [layers, cap, hk, d]
-		 * cache at 131072 offsets compares every offset with every element) */
-		if (lowering && op.empty() && t->k == K::Index && t->x == top && t->v.size() == 1 && t->v[0]->k == K::At && axes_of(t->v[0]) == 1 && t->v[0]->x->k != K::Lambda
-		    && root.ten.batch.empty() && !root.ten.shape.empty() && !root.ten.mask && (v.t != Value::Tensor || (v.ten.batch.empty() && !v.ten.mask))) {
-			int64_t len = root.ten.shape[0];
-			last_len.push_back(len);
-			Value pv = eval(t->v[0]->x, env);
-			last_len.pop_back();
-			std::vector<int64_t> rest(root.ten.shape.begin() + 1, root.ten.shape.end());
-			Ten r0 = to_sym(root.ten);
-			if (pv.t == Value::Num && pv.isint && pv.i >= 0 && pv.i < len) {
-				Ten val = to_sym(conform(n, v, root.ten.dt, rest, "the assigned value"));
-				std::vector<bld::Item> st(root.ten.shape.size(), bld::Item((int64_t)0));
-				st[0] = bld::Item(pv.i);
-				Ref nr = B->update_slice(expr_of(r0), reshape(expr_of(val), cat({ 1 }, rest)), st);
-				place_set(n, env, p, Value::tensor(of_expr(nr, 0)));
-				return Value::tensor(val);
-			}
-			if (pv.t == Value::Tensor && is_int(pv.ten.dt) && pv.ten.batch.empty() && !pv.ten.mask && pv.ten.shape.size() == 1) {
-				Ten idx = pv.ten;
-				int64_t m = idx.shape[0];
-				if (idx.sym) {
-					if (idx.dt != SK_INT64) idx = prim(t, { pv }, [&](std::vector<Opd> &o) { return B->cast(o[0], SK_INT64); }).ten;
-					idx.weak = false;
-					check_positions(t->v[0], idx, len);
-					Ref cnt = B->apply("scatter_add", { Opd(B->full({ bld::Item(len) }, Opd((int64_t)0), SK_INT64)), Opd(expr_of(idx)), Opd(B->full({ bld::Item(m) }, Opd((int64_t)1), SK_INT64)) }, { Builder::a_int("axis", 0) });
-					add_check(n, of_expr(B->less(Opd((int64_t)1), Opd(cnt)), 0), Ten(), [](int64_t) { return std::string("x[...] = v selects one position twice: plain assignment needs distinct positions (op= combines duplicates)"); });
-				} else {
-					std::set<int64_t> seen;
-					for (int64_t k = 0; k < m; k++) {
-						int64_t q = geti(idx, k);
-						if (q < 0 || q >= len) { offsets(n, root.ten, t->v, env); break; }   /* (its error) */
-						if (!seen.insert(q).second) fail("run", n, "x[...] = v selects one position twice: plain assignment needs distinct positions (op= combines duplicates)");
-					}
-				}
-				Ten val = to_sym(conform(n, v, root.ten.dt, cat({ m }, rest), "the assigned value"));
-				Ref nr = B->apply("set_rows", { Opd(expr_of(r0)), Opd(expr_of(to_sym(idx))), Opd(expr_of(val)) });
-				place_set(n, env, p, Value::tensor(of_expr(nr, 0)));
-				return Value::tensor(val);
-			}
-		}
-		Ten off = chain_offsets(t, top, root.ten, env);
-		if (lowering && (root.ten.sym || off.sym || (v.t == Value::Tensor && v.ten.sym))) {
-			if (op.empty() && !off.sym) {
-				std::set<int64_t> seen;
-				for (int64_t k = 0; k < off.n(); k++) if (!seen.insert(((const int64_t *)off.data())[k]).second) fail("run", n, "x[...] = v selects one position twice: plain assignment needs distinct positions (op= combines duplicates)");
-			}
-			Ten nr = scatter_into(n, root.ten, off, conform(n, v, root.ten.dt, off.shape, "the assigned value"), op);
-			place_set(n, env, p, Value::tensor(nr));
-			return Value::tensor(gather_any(nr, off));
-		}
-		const int64_t *o = (const int64_t *)off.data();
-		if (op.empty()) {
-			std::set<int64_t> seen;
-			for (int64_t k = 0; k < off.n(); k++) if (!seen.insert(o[k]).second) fail("run", n, "x[...] = v selects one position twice: plain assignment needs distinct positions (op= combines duplicates)");
-		}
-		Ten val = conform(n, v, root.ten.dt, off.shape, "the assigned value");
-		Ten r = root.ten;
-		r.buf = std::make_shared<std::vector<uint8_t>>(*root.ten.buf);
-		for (int64_t k = 0; k < off.n(); k++) combine(n, r, o[k], op.empty() ? "=" : op, val, k);
-		place_set(n, env, p, Value::tensor(r));
-		return Value::tensor(gather(r, off));
+		place_of(n->x, p);
+		place_set(n, env, p, v);
+		return v;
 	}
 
 	/* ---- foreach ---- */
@@ -1602,7 +1625,8 @@ struct Interp {
 	{
 		LoopOut out;
 		Collector col;
-		collectors.push_back(&col);
+		bool own = !n->passes;   /* (a statement loop's yields go to the enclosing loop's collector) */
+		if (own) collectors.push_back(&col);
 		if (ref_root) { out.written = *ref_root; out.written.buf = std::make_shared<std::vector<uint8_t>>(*ref_root->buf); }
 		try {
 			for (int64_t i = b; i < e; i++) {
@@ -1624,25 +1648,38 @@ struct Interp {
 				if (n->ref && !ref_off) out.arr_written.push_back(env.scopes.back()[n->s]);
 				env.scopes.pop_back();
 			}
-		} catch (...) { collectors.pop_back(); throw; }
-		collectors.pop_back();
+		} catch (...) { if (own) collectors.pop_back(); throw; }
+		if (own) collectors.pop_back();
 		for (const Ten &mk : col.masks) if (mk.sym) not_lowered(n, "a conditional yield in a loop over an array (its length depends on the data)");
 		for (const KeyedItem &it : col.keyed) out.keyed.push_back(it);
 		col.keyed.clear();
-		out.yields = col.plain;
+		for (size_t k = 0; k < col.plain.size(); k++) {   /* (a statement loop's yields passed on: one value each) */
+			if (!col.spread[k]) { out.yields.push_back(col.plain[k]); continue; }
+			for (int64_t i = 0; i < col.spread[k]; i++) out.yields.push_back(Value::tensor(element_any(col.plain[k].ten, i)));
+		}
 		for (auto &s : n->state) { Value *v = env.find(s.name); out.state.push_back(v ? *v : Value()); }
 		return out;
 	}
 
+	/* a reduction's identity (Node::State op) */
 	Value identity_of(const std::string &op, const Value &like)
 	{
 		bool b = like.t == Value::Boolw || (like.t == Value::Tensor && like.ten.dt == SK_BOOL);
-		if (op == "+=" || op == "|=" || op == "^=") return b ? Value::boolean(false) : Value::num_i(0);
-		if (op == "*=") return Value::num_i(1);
-		if (op == "&=") return b ? Value::boolean(true) : Value::num_i(-1);
+		if (op == "+" || op == "|" || op == "^") return b ? Value::boolean(false) : Value::num_i(0);
+		if (op == "*") return Value::num_i(1);
+		if (op == "&") return b ? Value::boolean(true) : Value::num_i(-1);
 		bool flt = (like.t == Value::Num && !like.isint) || (like.t == Value::Tensor && is_float(like.ten.dt));
-		if (op == "max=") return flt ? Value::num_d(-INFINITY) : Value::num_i(INT64_MIN);
+		if (op == "max" || op == "if>" || op == "if>=") return flt ? Value::num_d(-INFINITY) : Value::num_i(INT64_MIN);
 		return flt ? Value::num_d(INFINITY) : Value::num_i(INT64_MAX);
+	}
+	/* two partial values of a reduction combined (a before b): the operator, or for if (e > s) { s = e; } b where b > a, else a (NaN never
+	 * wins: it compares false) */
+	Value combine_state(Node *at, const std::string &op, const Value &a, const Value &b)
+	{
+		if (op.compare(0, 2, "if") != 0) return binop(at, op, a, b);
+		Value c = binop(at, op.substr(2), b, a);
+		if (c.t == Value::Boolw) return c.b ? b : a;
+		return prim(at, { c, b, a }, [&](std::vector<Opd> &o) { return B->where(o[0], o[1], o[2]); });
 	}
 
 	/* the first difference between two values (within rounding: floats relative to the dtype), or "" */
@@ -1746,12 +1783,12 @@ struct Interp {
 				if (c == 0) {
 					acc = o.state;
 					for (size_t s = 0; s < n->state.size(); s++)
-						if (n->state[s].op != "merge") { std::string op = n->state[s].op.substr(0, n->state[s].op.size() - 1); acc[s] = binop(n, op == "max" || op == "min" ? op : op, initial[s], o.state[s]); }
+						if (n->state[s].op != "merge") acc[s] = combine_state(n, n->state[s].op, initial[s], o.state[s]);
 					continue;
 				}
 				for (size_t s = 0; s < n->state.size(); s++) {
 					if (n->state[s].op == "merge") acc[s] = merge(s, acc[s], o.state[s]);
-					else { std::string op = n->state[s].op.substr(0, n->state[s].op.size() - 1); acc[s] = binop(n, op, acc[s], o.state[s]); }
+					else acc[s] = combine_state(n, n->state[s].op, acc[s], o.state[s]);
 				}
 			}
 			for (size_t s = 0; s < n->state.size(); s++) {
@@ -1793,7 +1830,9 @@ struct Interp {
 			if (tensors) {
 				bool seq = n->flag;
 				for (auto &st : n->state) if (st.op == "merge") seq = true;
-				return seq ? loop_scan(n, env, src, srcv, by_offsets, ref_off, ref_root, rp) : loop_batched(n, env, src, srcv, by_offsets, ref_off, ref_root, rp);
+				Value r = seq ? loop_scan(n, env, src, srcv, by_offsets, ref_off, ref_root, rp) : loop_batched(n, env, src, srcv, by_offsets, ref_off, ref_root, rp);
+				sequential_check(n, env);
+				return r;
 			}
 			if (!arrays) not_lowered(n->x, "zip() of an array and a tensor");
 		}
@@ -1809,9 +1848,37 @@ struct Interp {
 			if (by_offsets) place_set(n, env, rp, Value::tensor(out.written));
 			else place_set(n, env, rp, Value::array(out.arr_written));
 		}
+		sequential_check(n, env);
+		if (n->passes) return Value();
 		if (n->yields == 2) { Value k; k.t = Value::Keyed; k.keyed = std::make_shared<const std::vector<KeyedItem>>(out.keyed); return k; }
 		if (n->yields == 0) return Value();
 		return stack_yields(n, out.yields, srcv);
+	}
+
+	/* `sequential` with only integer reductions as state: exact in any order, so it has no effect (a build error: the dtypes are known now) */
+	void sequential_check(Node *n, Env &env)
+	{
+		if (!n->flag || n->state.empty()) return;
+		for (auto &st : n->state) {
+			if (st.op.empty() || st.op == "merge") return;
+			Value *v = env.find(st.name);
+			bool integral = v && (v->t == Value::Boolw || (v->t == Value::Num && v->isint) || (v->t == Value::Tensor && (is_int(v->ten.dt) || v->ten.dt == SK_BOOL)));
+			if (!integral) return;
+		}
+		fail("build", n, "`sequential` has no effect here: the loop's only state is reductions of integers, exact in any order; remove it");
+	}
+	/* a statement loop's yields (lowered: stacked, with the loop's axis) passed on to the enclosing loop's collector */
+	void pass_on(Node *n, Collector &col, size_t D, int64_t N, const Value &srcv)
+	{
+		Collector *out = collectors.back();
+		if (n->yields == 2) { out->keyed.insert(out->keyed.end(), col.keyed.begin(), col.keyed.end()); return; }
+		if (n->yields == 0 || col.plain.empty()) return;
+		Value st = stack_loop(n, col.plain, col.masks, col.spread, D, N, srcv);
+		Ten mk;
+		if (st.ten.mask) { mk = of_expr(st.ten.mask, D); st.ten.mask = Ref(); }
+		out->plain.push_back(st);
+		out->masks.push_back(mk);
+		out->spread.push_back(st.ten.shape[0]);
 	}
 
 	Value stack_yields(Node *n, const std::vector<Value> &ys, const Value &srcv)
@@ -1881,10 +1948,19 @@ struct Interp {
 				else if (k.t == Value::Tensor && k.ten.shape.empty() && is_int(k.ten.dt)) key = geti(k.ten, 0);
 				else fail("build", s->y, "a key must be an integer, got " + describe(k));
 				collectors.back()->keyed.push_back({ key, v, s, k, mask });
-			} else { collectors.back()->plain.push_back(v); collectors.back()->masks.push_back(mask); }
+			} else { collectors.back()->plain.push_back(v); collectors.back()->masks.push_back(mask); collectors.back()->spread.push_back(0); }
 			break;
 		}
 		case K::ExprStmt: eval(s->x, env); break;
+		case K::Func: env.scopes.back()[s->s] = closure(s, env); break;   /* let f = (a) => ...: bound once, after it is made (no recursion) */
+		case K::Use: {
+			File *g = env.file ? env.file->used(s) : nullptr;
+			if (!g) fail("load", s, "cannot use \"" + s->s + "\"");
+			const std::map<std::string, Value> &mod = module(g);
+			if (s->flag) { for (const std::string &nm : s->strs) { auto it = mod.find(nm); if (it != mod.end()) env.scopes.back()[nm] = it->second; } }
+			else for (auto &kv : mod) if (kv.first[0] != '_') env.scopes.back()[kv.first] = kv.second;
+			break;
+		}
 		default: eval(s, env); break;
 		}
 	}
@@ -1915,10 +1991,7 @@ struct Interp {
 		case K::String: { Value v; v.t = Value::Str; v.str = n->s; return v; }
 		case K::Bool: return Value::boolean(n->flag);
 		case K::Name: return name(n, env);
-		case K::Last:
-			if (last_len.empty()) fail("build", n, "LAST outside brackets");
-			if (last_len.back() == 0) fail("run", n, "LAST of an empty axis: there is no last position");
-			return Value::num_i(last_len.back() - 1);
+		case K::Std: { Value r; if (!std_value(n->s, r)) fail("build", n, "the standard library has no '" + n->s + "'"); return r; }
 		case K::Array: { std::vector<Value> v; for (Node *i : n->v) v.push_back(eval(i, env)); return Value::array(v); }
 		case K::Record: { std::vector<std::pair<std::string, Value>> f; for (Node *fi : n->v) f.push_back({ fi->s, eval(fi->x, env) }); return Value::record(f); }
 		case K::Block: return eval_block(n, env);
@@ -1938,49 +2011,26 @@ struct Interp {
 			}
 			fail("build", n->x, "the condition of ?: must be a Bool or a Bool tensor, got " + describe(c));
 		}
-		case K::Binary: {
-			if (n->s == "&&" || n->s == "||") {
-				Value a = eval(n->x, env);
-				if (a.t == Value::Boolw && (n->s == "&&" ? !a.b : a.b)) return a;
-				Value b = eval(n->y, env);
-				if (a.t == Value::Boolw && b.t == Value::Boolw) return b;
-				return binop(n, n->s, a, b);
-			}
-			Value a = eval(n->x, env), b = eval(n->y, env);
-			return binop(n, n->s, a, b);
-		}
-		case K::Unary: {
-			Value a = eval(n->x, env);
-			if (n->s == "-") {
-				if (a.t == Value::Num) return a.isint ? Value::num_i((int64_t)(0 - (uint64_t)a.i)) : Value::num_d(-a.d);
-				return prim1(n, "neg", a);
-			}
-			if (n->s == "!") return not_(n, a);
-			return bitnot(n, a);
-		}
 		case K::Assign: return assign(n, env);
-		case K::Lambda: {
-			Value v; v.t = Value::Fn;
-			auto c = std::make_shared<Closure>();
-			c->def = n;
-			for (auto &sc : env.scopes) for (auto &kv : sc) c->captured[kv.first] = kv.second;
-			v.fn = c;
-			return v;
-		}
+		case K::Lambda: return closure(n, env);
 		case K::Foreach: return foreach(n, env);
 		case K::Field: return field(n, eval(n->x, env));
-		case K::Index: return index(n, env);
 		case K::Call: {
 			Node *c = n->x;
-			if (c->k == K::Name && !env.find(c->s)) { Args a = args(n, env, n->v); return call_named(n, env, c->s, a); }
-			Value f = eval(c, env);
+			Value f;
+			if (c->k == K::Std) { if (!std_value(c->s, f)) fail("build", c, "the standard library has no '" + c->s + "'"); }
+			else f = eval(c, env);
+			if (f.t == Value::DType) {   /* f32(x): a conversion */
+				Args a = args(n, env, n->v);
+				only(n, dt_short(f.dt), a, 1, 1, {});
+				return convert(n, a.pos[0], f.dt);
+			}
+			if (f.t != Value::Fn) {
+				if (c->k == K::Name && c->decl) fail("build", c, "'" + c->s + "' is not a function: it is " + describe(f) + " (declared at " + std::to_string(c->decl->line) + ":" + std::to_string(c->decl->col) + ")");
+				fail("build", n, std::string("cannot call ") + kind_name(f));
+			}
 			Args a = args(n, env, n->v);
 			return call_value(n, f, a);
-		}
-		case K::Method: {
-			Value r = eval(n->x, env);
-			Args a = method_args(n, env, r);
-			return method(n, env, a);
 		}
 		default: fail("build", n, "unexpected syntax here");
 		}
@@ -2236,7 +2286,7 @@ struct Interp {
 		Value iv = Value::tensor(idx);
 		Value bad = binop(n, "||", prim2(n, "less", iv, Value::num_i(0)), not_(n, prim2(n, "less", iv, Value::num_i(len))));
 		add_check(n, bad.ten, idx, [len](int64_t p) {
-			if (p < 0) return "the position " + std::to_string(p) + " is negative (nothing counts from the end: use " + (p == -1 ? std::string("LAST") : "LAST - " + std::to_string(-p - 1)) + ")";
+			if (p < 0) return negative_msg(p);
 			return "the position " + std::to_string(p) + " is out of range for an axis of length " + std::to_string(len) + " (nothing is clamped)";
 		});
 	}
@@ -2358,37 +2408,6 @@ struct Interp {
 		return choose(n, c, t.v, f.v);
 	}
 
-	/* ---- assignment through a predicate: x[v => ...] = e ---- */
-	Value assign_pred(Node *n, Env &env, const Place &p, const Ten &root, const Value &v, const std::string &op, Node *it)
-	{
-		if (root.shape.empty()) fail("build", it, "a predicate needs a tensor of at least one dimension");
-		size_t D = loops.size();
-		int64_t len = root.shape[0];
-		Value pred = eval(it->x, env);
-		Ten el = of_expr(lifted(root, D, root.shape.size()), D + 1);
-		loops.push_back(len);
-		Args aa; aa.pos.push_back(Value::tensor(el));
-		Value r;
-		try { r = call_value(it, pred, aa); } catch (...) { loops.pop_back(); throw; }
-		loops.pop_back();
-		if (!(r.t == Value::Tensor && r.ten.dt == SK_BOOL && r.ten.shape.empty()) && r.t != Value::Boolw) fail("build", it, "a predicate must return a Bool, got " + describe(r));
-		Ten mk = r.t == Value::Boolw ? to_sym(materialise(r)) : r.ten;
-		std::vector<int64_t> ms = mk.batch;
-		ms.resize(D + 1, 1);
-		ms[D] = len;
-		for (size_t k = 1; k < root.shape.size(); k++) ms.push_back(1);
-		Ten m = of_expr(reshape(bcast(lifted(mk, D + 1, 0), std::vector<int64_t>(ms.begin(), ms.begin() + D + 1)), ms), D);
-		Value cur = Value::tensor(root);
-		std::vector<int64_t> rest(root.shape.begin() + 1, root.shape.end());
-		Value nv = op.empty() ? Value::tensor(conform(n, v, root.dt, rest, "the assigned value")) : binop(n, op, cur, v);
-		Value r2 = prim(n, { Value::tensor(m), nv, cur }, [&](std::vector<Opd> &o) { return B->where(o[0], o[1], o[2]); });
-		Ten nr = conform(n, r2, root.dt, root.shape, "the assigned value");
-		place_set(n, env, p, Value::tensor(nr));
-		Ten sel = nr;
-		sel.mask = reshape(m.sym, cat(m.batch, { len }));
-		return Value::tensor(sel);
-	}
-
 	/* ---- a filter consumed by a reduction: masked out elements as the reduction's identity ---- */
 	Value unmask_for_reduce(Node *at, const std::string &f, const Value &x, Args &a)
 	{
@@ -2435,7 +2454,8 @@ struct Interp {
 	/* v (with loop axes up to D + 1, the last of size N or 1) as the loop axis D: the reduction of a state's contributions */
 	Value reduce_loop(Node *at, const std::string &op, const Value &c, size_t D, int64_t N)
 	{
-		std::string o = op.substr(0, op.size() - 1);
+		/* (if (e > s) { s = e; }: a NaN or a smaller e left s at the identity, so the largest of the contributions) */
+		std::string o = op == "if>" || op == "if>=" ? "max" : op == "if<" || op == "if<=" ? "min" : op;
 		if (c.weak()) {   /* the same contribution from every element */
 			Value acc = identity_of(op, c);
 			for (int64_t k = 0; k < N; k++) acc = binop(at, o, acc, c);
@@ -2492,7 +2512,9 @@ struct Interp {
 	{
 		std::vector<int64_t> s2(D, 1);
 		s2.push_back(N);
-		return Value::tensor(of_expr(reshape(constant(iota({ N })), s2), D + 1, true));
+		Ten k = of_expr(reshape(constant(iota({ N })), s2), D + 1, true);
+		k.affine.loop = (int)D;
+		return Value::tensor(k);
 	}
 	int source_dt(const Value &srcv)
 	{
@@ -2503,18 +2525,21 @@ struct Interp {
 
 	/* the yields of a loop: per statement k (in order) a value with the loop axis D (size N) or the loop axes of the scan, stacked into
 	 * [.., N * k, element] (the element's yields next to each other); masks make it a selection whose length depends on the data */
-	Value stack_loop(Node *n, const std::vector<Value> &ys, const std::vector<Ten> &masks, size_t D, int64_t N, const Value &srcv)
+	Value stack_loop(Node *n, const std::vector<Value> &ys, const std::vector<Ten> &masks, const std::vector<int64_t> &spread, size_t D, int64_t N, const Value &srcv)
 	{
 		if (N == 0 || ys.empty()) return Value::tensor(to_sym(make(source_dt(srcv), { 0 })));
 		int dt = -1, weakk = 0;
 		std::vector<int64_t> eshape;
 		bool have = false;
-		for (const Value &y : ys) {
+		auto sp = [&](size_t k) { return k < spread.size() ? spread[k] : 0; };   /* (a statement loop's yields: [count, element]) */
+		for (size_t k = 0; k < ys.size(); k++) {
+			const Value &y = ys[k];
 			if (y.t == Value::Tensor && !y.ten.weak) {
 				if (dt >= 0 && y.ten.dt != dt) fail("build", n, std::string("the loop yields values of different dtypes: ") + dt_short(dt) + " and " + dt_short(y.ten.dt));
 				dt = y.ten.dt;
-				if (have && y.ten.shape != eshape) fail("build", n, "the loop yields values of different shapes: " + shape_str(eshape) + " and " + shape_str(y.ten.shape));
-				eshape = y.ten.shape; have = true;
+				std::vector<int64_t> es = sp(k) ? std::vector<int64_t>(y.ten.shape.begin() + 1, y.ten.shape.end()) : y.ten.shape;
+				if (have && es != eshape) fail("build", n, "the loop yields values of different shapes: " + shape_str(eshape) + " and " + shape_str(es));
+				eshape = es; have = true;
 			} else if (y.t == Value::Tensor) weakk = std::max(weakk, y.ten.dt == SK_BOOL ? 1 : is_int(y.ten.dt) ? 2 : 3);
 			else if (y.weak()) weakk = std::max(weakk, y.t == Value::Boolw ? 1 : y.isint ? 2 : 3);
 			else not_lowered(n, std::string("a loop over a tensor that yields ") + kind_name(y) + "s");
@@ -2525,15 +2550,22 @@ struct Interp {
 		bt[D] = N;
 		std::vector<Ref> vals, mks;
 		bool any_mask = false;
+		int64_t per = 0;
 		for (size_t k = 0; k < ys.size(); k++) {
-			Ten t = conform(n, ys[k], dt, eshape, "a yielded value");
-			vals.push_back(reshape(bcast(lifted(t, D + 1, eshape.size()), cat(bt, eshape)), cat(cat(bt, { 1 }), eshape)));
+			int64_t c = sp(k) ? sp(k) : 1;
+			std::vector<int64_t> es = sp(k) ? cat({ c }, eshape) : eshape;
+			Ten t = conform(n, ys[k], dt, es, "a yielded value");
+			vals.push_back(reshape(bcast(lifted(t, D + 1, es.size()), cat(bt, es)), cat(cat(bt, { c }), eshape)));
 			if (masks[k].sym) any_mask = true;
+			per += c;
 		}
-		for (size_t k = 0; k < ys.size(); k++)
-			mks.push_back(masks[k].sym ? reshape(bcast(lifted(masks[k], D + 1, 0), bt), cat(bt, { 1 })) : B->full([&] { bld::Items it; for (int64_t d : cat(bt, { 1 })) it.push_back(bld::Item(d)); return it; }(), Opd(true), SK_BOOL));
+		for (size_t k = 0; k < ys.size(); k++) {
+			int64_t c = sp(k) ? sp(k) : 1;
+			mks.push_back(masks[k].sym ? reshape(bcast(lifted(masks[k], D + 1, masks[k].shape.size()), cat(bt, sp(k) ? std::vector<int64_t>{ c } : std::vector<int64_t>{})), cat(bt, { c }))
+			                           : B->full([&] { bld::Items it; for (int64_t d : cat(bt, { c })) it.push_back(bld::Item(d)); return it; }(), Opd(true), SK_BOOL));
+		}
 		std::vector<int64_t> out(bt.begin(), bt.begin() + (long)D);
-		out.push_back(N * (int64_t)ys.size());
+		out.push_back(N * per);
 		Ref data = reshape(vals.size() == 1 ? vals[0] : B->concat(vals, (int64_t)D + 1), cat(out, eshape));
 		Ten r = of_expr(data, D);
 		if (any_mask) r.mask = reshape(mks.size() == 1 ? mks[0] : B->concat(mks, (int64_t)D + 1), out);
@@ -2581,13 +2613,13 @@ struct Interp {
 			if (!v) continue;
 			Value c = *v;
 			if (same(c, ident[i])) { *v = initial[i]; continue; }
-			std::string op = n->state[i].op.substr(0, n->state[i].op.size() - 1);
-			*v = binop(n, op, initial[i], reduce_loop(n, n->state[i].op, c, D, N));
+			*v = combine_state(n, n->state[i].op, initial[i], reduce_loop(n, n->state[i].op, c, D, N));
 		}
 		if (by_ref) write_back(n, rp, ref_root, ref_off, written, D, env);
+		if (n->passes) { pass_on(n, col, D, N, srcv); return Value(); }
 		if (n->yields == 2) { Value k; k.t = Value::Keyed; k.keyed = std::make_shared<const std::vector<KeyedItem>>(col.keyed); return k; }
 		if (n->yields == 0) return Value();
-		return stack_loop(n, col.plain, col.masks, D, N, srcv);
+		return stack_loop(n, col.plain, col.masks, col.spread, D, N, srcv);
 	}
 
 	/* the variables a body assigns (its targets' names; & sources) */
@@ -2849,16 +2881,17 @@ struct Interp {
 		if (n->yields == 2) {
 			std::vector<KeyedItem> items;
 			for (size_t k = 0; k < nk; k++) items.push_back({ 0, Value::tensor(as_loop(kv[k])), col0.keyed[k].at, Value::tensor(as_loop(kk[k])), as_loop(km[k]) });
+			if (n->passes) { collectors.back()->keyed.insert(collectors.back()->keyed.end(), items.begin(), items.end()); return Value(); }
 			Value r; r.t = Value::Keyed; r.keyed = std::make_shared<const std::vector<KeyedItem>>(items);
 			return r;
 		}
 		if (n->yields == 0) return Value();
-		std::vector<Value> ys;
-		std::vector<Ten> ms;
+		Collector col;
 		bool any_mask = body_masked;
 		for (size_t k = 0; k < ny; k++) if (col0.masks[k].sym) any_mask = true;
-		for (size_t k = 0; k < ny; k++) { ys.push_back(Value::tensor(as_loop(yv[k]))); ms.push_back(any_mask ? as_loop(ym[k]) : Ten()); }
-		return stack_loop(n, ys, ms, D, N, srcv);
+		for (size_t k = 0; k < ny; k++) { col.plain.push_back(Value::tensor(as_loop(yv[k]))); col.masks.push_back(any_mask ? as_loop(ym[k]) : Ten()); col.spread.push_back(col0.spread[k]); }
+		if (n->passes) { pass_on(n, col, D, N, srcv); return Value(); }
+		return stack_loop(n, col.plain, col.masks, col.spread, D, N, srcv);
 	}
 
 	/* ---- keyed yields: .sum(n) scatter_add, .max(n), .min(n) scatter_max, scatter_min into their identity, .put(n) set_rows (checked) ---- */
@@ -3306,7 +3339,7 @@ struct Interp {
 		Env env;
 		env.file = f;
 		env.scopes.emplace_back();
-		for (Node *it : p->v) if (it->k != K::Func && it->k != K::Use) exec(it, env);
+		for (Node *it : p->v) exec(it, env);
 		if (!p->x) fail("build", p, "the script has no value (its last item is not an expression)");
 		Value v = eval(p->x, env);
 		if (v.t == Value::Fn && v.fn->def && (!inputs.empty() || !opt.binds.empty())) {

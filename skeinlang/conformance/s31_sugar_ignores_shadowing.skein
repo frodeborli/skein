@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// syntax means the standard library's functions even where a program declares its own of that name: + is std.add, x.first(2) a call of
+// whatever first is in scope, std.first the standard library's
+//! input x = np.arange(5.0)
+//! expect = {"plus": x + 1, "mine": np.float64(7.0), "theirs": x[:2], "both": x[1:3] + 1}
+skein 1;
+add(a, b) => 7.0;
+first(x, n) => 7.0;
+x => { plus: x + 1, mine: x.first(2) + add(x, 1) - 7.0, theirs: std.first(x, 2), both: std.add(std.slice(x, 1, 2), 1) }

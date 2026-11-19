@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// slice with a negative count is the error of first with a negative argument
+//! error run 5:9 first(n) with a negative argument -3
+skein 1;
+f(x) => x.slice(5, -3);
+f(f32([1, 2, 3, 4, 5, 6]))

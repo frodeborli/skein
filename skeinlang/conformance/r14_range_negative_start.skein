@@ -1,6 +1,0 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// a negative start is the error of from with a negative argument
-//! error run 5:11 from(i) with a negative argument -1
-skein 1;
-f(x) => x[-1..2];
-f(f32([1, 2, 3]))

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// arrays: a position in brackets, LAST, and an array of records as a foreach source
+// arrays: a position in brackets, .length, and an array of records as a foreach source
 //! expect = {"second": np.int64(20), "last": np.int64(30), "scaled": np.array([2.0, 6.0])}
 skein 1;
 f() {
     let a = [10, 20, 30];
     let layers = [{ w: 1, b: 1 }, { w: 2, b: 2 }];
-    { second: a[1], last: a[LAST], scaled: foreach (layers as l) { yield f64(l.w) * (l.b + 1); } }
+    { second: a[1], last: a[a.length - 1], scaled: foreach (layers as l) { yield f64(l.w) * (l.b + 1); } }
 }
 f()

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// a function calling itself: every recipe terminates
-//! error load 5:1 recursion: f -> f
+// a function calling itself: a named function is bound after it is made, so it does not see itself (every recipe terminates)
+//! error load 5:9 'f' calls itself: a function sees only the names declared before it
 skein 1;
 f(x) => f(x - 1);
 1

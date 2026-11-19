@@ -1,6 +1,0 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// a range that runs backwards is the error of first with a negative count, at the range
-//! error run 5:11 first(n) with a negative argument -3
-skein 1;
-f(x) => x[5..2];
-f(f32([1, 2, 3, 4, 5, 6]))

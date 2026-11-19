@@ -36,8 +36,8 @@ const std::map<std::string, K> &kinds()
 		{ "param", K::Param }, { "type", K::Type }, { "foreach", K::Foreach }, { "merge_rule", K::MergeRule }, { "yield", K::Yield },
 		{ "assign", K::Assign }, { "expr_stmt", K::ExprStmt }, { "if", K::If }, { "block", K::Block }, { "ternary", K::Ternary },
 		{ "binary", K::Binary }, { "unary", K::Unary }, { "call", K::Call }, { "named_arg", K::NamedArg }, { "method", K::Method },
-		{ "field", K::Field }, { "index", K::Index }, { "at", K::At }, { "range", K::Range }, { "ellipsis", K::Ellipsis },
-		{ "number", K::Number }, { "string", K::String }, { "bool", K::Bool }, { "name", K::Name }, { "last", K::Last },
+		{ "field", K::Field }, { "index", K::Index }, { "std", K::Std },
+		{ "number", K::Number }, { "string", K::String }, { "bool", K::Bool }, { "name", K::Name },
 		{ "array", K::Array }, { "record", K::Record }, { "field_init", K::FieldInit },
 	};
 	return m;
@@ -87,7 +87,7 @@ struct Conv {
 		switch (n->k) {
 		case K::Program: n->s2 = str_of(skl_get(v, "version")); n->v = list("items"); n->x = ch("value"); break;
 		case K::Use: n->s = unescape(str_of(skl_get(v, "path"))); n->strs = strs("only", &n->flag); break;
-		case K::Func: n->s = str_of(skl_get(v, "name")); n->v = list("params"); n->x = ch("body"); break;
+		case K::Func: { n->s = str_of(skl_get(v, "name")); n->v = list("params"); n->x = ch("body"); const skl_value *a = skl_get(v, "arrow"); n->flag = a && a->num != 0; break; }
 		case K::Let: binding("name"); n->y = ch("type"); n->x = ch("value"); break;
 		case K::Bind: n->s = str_of(skl_get(v, "name")); n->y = ch("type"); break;
 		case K::Lambda: n->v = list("params"); n->x = ch("body"); break;
@@ -112,12 +112,8 @@ struct Conv {
 		case K::NamedArg: n->s = str_of(skl_get(v, "name")); n->x = ch("value"); break;
 		case K::Method: n->x = ch("receiver"); n->s = str_of(skl_get(v, "name")); n->v = list("args"); break;
 		case K::Field: n->x = ch("object"); n->s = str_of(skl_get(v, "name")); break;
-		case K::Index:
-			n->x = ch("tensor"); n->v = list("items");
-			if (n->v.size() == 1 && n->v[0]->k == K::Range) return range(n, n->v[0]);
-			break;
-		case K::At: n->x = ch("expr"); break;
-		case K::Range: n->x = ch("start"); n->y = ch("stop"); break;
+		case K::Index: n->x = ch("tensor"); n->y = ch("index"); break;
+		case K::Std: n->s = str_of(skl_get(v, "name")); break;
 		case K::Number: n->s = str_of(skl_get(v, "text")); break;
 		case K::String: n->s = unescape(str_of(skl_get(v, "text"))); break;
 		case K::Bool: { const skl_value *b = skl_get(v, "value"); n->flag = b && b->num != 0; break; }
@@ -125,41 +121,8 @@ struct Conv {
 		case K::Array: n->v = list("items"); break;
 		case K::Record: n->v = list("fields"); break;
 		case K::FieldInit: n->s = str_of(skl_get(v, "name")); n->x = ch("value"); break;
-		case K::Ellipsis: case K::Last: break;
 		}
 		return n;
-	}
-
-	Node *make(K k, const Node *at)
-	{
-		f->arena.emplace_back(new Node);
-		Node *n = f->arena.back().get();
-		n->k = k; n->file = f; n->line = at->line; n->col = at->col;
-		return n;
-	}
-	Node *clone(const Node *x)
-	{
-		if (!x) return nullptr;
-		f->arena.emplace_back(new Node(*x));
-		Node *n = f->arena.back().get();
-		n->x = clone(x->x); n->y = clone(x->y); n->z = clone(x->z);
-		for (Node *&c : n->v) c = clone(c);
-		for (Node *&c : n->binds) c = clone(c);
-		return n;
-	}
-
-	/* x[a..b] is x.from(a).first(b - a) (LANGUAGE.md): two method nodes at the range's position, marked (s2 "range") so that LAST inside a
-	 * and b means the last position of x's first axis */
-	Node *range(Node *index, Node *r)
-	{
-		Node *from = make(K::Method, r);
-		from->s = "from"; from->s2 = "range"; from->x = index->x; from->v = { r->x };
-		Node *len = make(K::Binary, r);
-		len->s = "-"; len->x = r->y; len->y = clone(r->x); len->paren = true;
-		Node *first = make(K::Method, r);
-		first->s = "first"; first->s2 = "range"; first->x = from; first->v = { len };
-		first->paren = index->paren;
-		return first;
 	}
 };
 
@@ -222,11 +185,20 @@ struct Loader {
 		return f;
 	}
 
+	/* the use statements of a tree, at any scope level, in source order */
+	static void use_nodes(Node *n, std::vector<Node *> &out)
+	{
+		if (!n) return;
+		if (n->k == K::Use) { out.push_back(n); return; }
+		use_nodes(n->x, out); use_nodes(n->y, out); use_nodes(n->z, out);
+		for (Node *c : n->v) use_nodes(c, out);
+	}
 	/* the files f uses, loaded depth first */
 	void uses_of(File *f)
 	{
-		for (Node *it : f->prog->v) {
-			if (it->k != K::Use) continue;
+		std::vector<Node *> all;
+		use_nodes(f->prog, all);
+		for (Node *it : all) {
 			std::string p = it->s.empty() || it->s[0] == '/' ? it->s : f->dir + "/" + it->s;
 			std::string c = canonical(p);
 			std::string src;

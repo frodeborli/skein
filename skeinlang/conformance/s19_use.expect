@@ -1,2 +1,3 @@
 output all i64 0 : 6
 output only i64 0 : 10
+output inner i64 0 : 9

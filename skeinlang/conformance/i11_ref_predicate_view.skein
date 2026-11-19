@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// & through a predicate view (and a predicate assignment target): the predicate reads the data, not the positions (regression: the predicate was applied to the positions, not the data)
+// & through compress(mask), a view: the mask reads the data, the writes go back to the kept positions (regression, round 61: a predicate
+// view applied the predicate to the positions, not the data)
 //! input x = np.array([3.0, -1.0, 4.0, -5.0, 0.5])
 //! expect = {"a": np.where(x > 1, x * 10, x), "b": np.where(x < 0, 0.0, x)}
 skein 1;
 (x) => {
     let a = x;
-    foreach (a[v => v > 1] as &y) { y = y * 10; }
-    let b = x;
-    b[v => v < 0] = 0;
+    foreach (a.compress(a > 1) as &y) { y = y * 10; }
+    let b = where(x < 0, 0, x);
     { a: a, b: b }
 }

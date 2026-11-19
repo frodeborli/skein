@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// zip in brackets pairs: the elements x[rows[k], cols[k]]
+// paired positions: foreach over zip, one element each (brackets take one index)
 //! input x = rng.standard_normal((5, 6, 2))
 //! input rows = np.array([4, 0, 4, 1], dtype=np.int64)
 //! input cols = np.array([1, 5, 1, 0], dtype=np.int64)
 //! expect = {"p": x[rows, cols], "q": x[rows, cols, 1]}
 skein 1;
-(x, rows, cols) => { p: x[zip(rows, cols)], q: x[zip(rows, cols), 1] }
+(x, rows, cols) => {
+    p: foreach (zip(rows, cols) as [r, c]) { yield x[r][c]; },
+    q: foreach (zip(rows, cols) as [r, c]) { yield x[r][c][1]; }
+}

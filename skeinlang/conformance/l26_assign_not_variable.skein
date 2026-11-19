@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// assignment to something that is not a variable, a & binding or a view
-//! error load 5:12 cannot assign to this expression
+// assignment to something that is not a variable, a & binding or brackets of one
+//! error load 5:9 cannot assign to this expression
 skein 1;
-f(x) => { (x + 1) = 2; };
+f(x) { (x + 1) = 2; }
 1

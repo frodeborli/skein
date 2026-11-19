@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a variable may shadow a function in an inner scope; calling it then is an error naming the shadowing declaration
+//! error load 6:19 'g' is not a function: the declaration at 6:8
+skein 1;
+g(x) => x;
+f(x) { let g = 2; g(x) }
+1

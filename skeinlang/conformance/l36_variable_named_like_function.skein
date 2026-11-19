@@ -1,7 +1,0 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// a variable may not take the name of one of your functions
-//! error load 6:8 'g' is the name of a function
-skein 1;
-g(x) => x;
-f(x) { let g = 2; g }
-1

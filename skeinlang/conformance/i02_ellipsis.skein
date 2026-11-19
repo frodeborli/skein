@@ -1,6 +1,0 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// ... stands for any number of axes
-//! input x = rng.standard_normal((2, 3, 4))
-//! expect = {"a": x[..., 0], "b": x[1, ..., 2], "c": x[..., 1, 2]}
-skein 1;
-x => { a: x[..., 0], b: x[1, ..., 2], c: x[..., 1, 2] }

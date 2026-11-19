@@ -13,33 +13,34 @@ heads(x: [t, n], h, d) => permute(reshape(x, [t, h, d]), [1, 0, 2]);
 // [h, t, d] -> [t, h * d]
 merged(a: [h, t, d]) => reshape(permute(a, [1, 0, 2]), [t, h * d]);
 
-(tokens: i64[t], pos: i64, kc: f32[layers, cap, hk, d], vc: f32[layers, cap, hk, d], w, cfg) => {
+// one decoder layer over the tokens x at positions (pos the first): the new x and the layer's caches with the tokens' rows written
+layer(x: [t, n], lw, kc: [cap, hk, d], vc: [cap, hk, d], positions, pos, cfg) {
     let eps = cfg.rms_norm_eps;
+    let h = x.rmsNorm(f32(lw.input_layernorm.weight), eps: eps);
+    let q = heads(h.linear(f32(lw.self_attn.q_proj.weight)), cfg.num_attention_heads, d)
+        .rmsNorm(f32(lw.self_attn.q_norm.weight), eps: eps).rope(positions, theta: cfg.rope_theta);
+    let k = heads(h.linear(f32(lw.self_attn.k_proj.weight)), hk, d)
+        .rmsNorm(f32(lw.self_attn.k_norm.weight), eps: eps).rope(positions, theta: cfg.rope_theta);
+    let v = heads(h.linear(f32(lw.self_attn.v_proj.weight)), hk, d);
+    let a = attentionKv(q, k, v, kc, vc, pos);
+    let r = x + merged(a.out).linear(f32(lw.self_attn.o_proj.weight));
+    let m = r.rmsNorm(f32(lw.post_attention_layernorm.weight), eps: eps);
+    { x: r + m.swiGlu(f32(lw.mlp.gate_proj.weight), f32(lw.mlp.up_proj.weight), f32(lw.mlp.down_proj.weight)), k: a.k, v: a.v }
+}
+
+(tokens: i64[t], pos: i64, kc: f32[layers, cap, hk, d], vc: f32[layers, cap, hk, d], w, cfg) => {
     let positions = pos + range(t);
     let x = f32(w.model.embed_tokens.weight[tokens]);
     let keys = kc;
     let values = vc;
-    let l = 0;
-    foreach sequential (w.model.layers as lw) {
-        let n = x.rmsNorm(f32(lw.input_layernorm.weight), eps: eps);
-        let q = heads(n.linear(f32(lw.self_attn.q_proj.weight)), cfg.num_attention_heads, d)
-            .rmsNorm(f32(lw.self_attn.q_norm.weight), eps: eps).rope(positions, theta: cfg.rope_theta);
-        let k = heads(n.linear(f32(lw.self_attn.k_proj.weight)), hk, d)
-            .rmsNorm(f32(lw.self_attn.k_norm.weight), eps: eps).rope(positions, theta: cfg.rope_theta);
-        let v = heads(n.linear(f32(lw.self_attn.v_proj.weight)), hk, d);
-        let a = attentionKv(q, k, v, keys[l], values[l], pos);
-        keys[l] = a.k;
-        values[l] = a.v;
-        let h = x + merged(a.out).linear(f32(lw.self_attn.o_proj.weight));
-        let m = h.rmsNorm(f32(lw.post_attention_layernorm.weight), eps: eps);
-        x = h + m.swiGlu(f32(lw.mlp.gate_proj.weight), f32(lw.mlp.up_proj.weight), f32(lw.mlp.down_proj.weight));
-        l = l + 1;
+    foreach sequential (w.model.layers as l => lw) {
+        let r = layer(x, lw, keys[l], values[l], positions, pos, cfg);
+        x = r.x;
+        keys[l] = r.k;
+        values[l] = r.v;
     }
-    let final = x[LAST].rmsNorm(f32(w.model.norm.weight), eps: eps);
+    let final = x.lastElement().rmsNorm(f32(w.model.norm.weight), eps: cfg.rms_norm_eps);
     let head = if (cfg.tie_word_embeddings) { w.model.embed_tokens.weight } else { w.lm_head.weight };
-    let logits = final.linear(f32(head));
-    let best = max(logits);
-    // next: the first position of the largest logit (a min of Float32 positions, exact below 2^24: a min of integers is a max of their
-    // complements, bit operations that ggml has not)
-    { next: i64(min(logits == best ? f32(range(cfg.vocab_size)) : f32(cfg.vocab_size))), kc: keys, vc: values }
+    // next: the first position of the largest logit
+    { next: argmax(final.linear(f32(head))), kc: keys, vc: values }
 }
