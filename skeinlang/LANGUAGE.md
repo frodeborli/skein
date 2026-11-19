@@ -392,8 +392,10 @@ let doubled = foreach (xs as x) { yield x * 2; };
 let large   = foreach (xs as x) { if (x > 5) { yield x; } };
 let nibbles = foreach (packed as b) { yield i8(b & 15) - 8; yield i8(b >> 4) - 8; };   // i8 first: u8 - 8 would wrap
 let pos     = sum(foreach (xs as x) { if (x > 0) { yield x; } });            // fused: nothing compacted
-let hist    = foreach (tokens as t) { yield t => 1; }.sum(vocab);
-let out     = foreach (zip(tokens, experts, weights) as [tok, e, w]) { yield tok => w * expert(e, x[tok]); }.sum(n);
+let hist    = zeros([vocab], i64);
+foreach (tokens as t) { hist[t] += 1; }                                 // a reduction into positions: a scatter-add
+let out     = zeros([n, d], f32);
+foreach (zip(tokens, experts, weights) as [tok, e, w]) { out[tok] += w * expert(e, x[tok]); }
 let moe     = foreach (zip(choice.indices, choice.values) as tok => [es, ws]) {   // token-major: no scatter
     yield sum(foreach (zip(es, ws) as [e, w]) { yield w * expert(e, x[tok]); });
 };
