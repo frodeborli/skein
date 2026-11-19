@@ -142,7 +142,7 @@ echo get_class($qz), ' ', $qz->op->name, ' ', var_export($qz->dtype, true), ' ',
 ?>
 --EXPECT--
 -- no operation functions; the functions that build no recipe stay
-78 operation classes
+80 operation classes
 -- Operation has no public constructor and stays sealed
 Error: Call to private Skein\Operation::__construct() from global scope
 Error: Skein\Operation is sealed: Skein\Operation@anonymous cannot extend it (an operation is one node of Skein's; extend Skein\Expression to build your own)
