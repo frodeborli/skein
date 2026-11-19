@@ -1,1 +1,1 @@
-{"num_hidden_layers": 28, "kind": "full"}
+{"num_hidden_layers": 28, "kind": "full", "rms_norm_eps": 1e-6, "num_attention_heads": 16, "rope_scaling": {"factor": 8.0}}

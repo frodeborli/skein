@@ -38,7 +38,7 @@ static const std::set<std::string> &builtins()
 		/* reductions (and, with a keyed foreach, its reduction by key) */
 		"sum", "max", "min", "mean", "prod", "put", "argmax", "argmin",
 		/* construction */
-		"zeros", "zip", "bitcast", "#count", "equals", "assert", "keys", "topk",
+		"zeros", "zip", "bitcast", "#count", "equals", "assert", "keys", "topk", "is", "has", "int", "float", "string",
 		/* selections and views (along an axis: the first by default) */
 		"take", "scatter", "slice", "length", "transpose", "rows", "columns", "tiles", "first", "last", "from", "firstElement", "lastElement",
 		"reverse", "step", "unsqueeze", "compress", "broadcastTo", "reshape", "permute", "concat",
@@ -72,7 +72,7 @@ const std::map<std::string, std::string> binary_fns = {
 	{ "+", "add" }, { "-", "subtract" }, { "*", "multiply" }, { "/", "divide" }, { "%", "fmod" }, { "**", "pow" }, { "@", "matmul" },
 	{ "==", "equal" }, { "!=", "notEqual" }, { "<", "less" }, { "<=", "lessEqual" }, { ">", "greater" }, { ">=", "greaterEqual" },
 	{ "&", "bitwiseAnd" }, { "|", "bitwiseOr" }, { "^", "bitwiseXor" }, { "<<", "leftShift" }, { ">>", "rightShift" },
-	{ "&&", "logicalAnd" }, { "||", "logicalOr" }, { "\\", "intdiv" },
+	{ "&&", "logicalAnd" }, { "||", "logicalOr" }, { "\\", "intdiv" }, { "is", "is" },
 };
 const std::map<std::string, std::string> unary_fns = { { "-", "negative" }, { "!", "logicalNot" }, { "~", "bitwiseNot" } };
 /* the reductions a state's assignment may be: the operator's canonical function -> the reduction */

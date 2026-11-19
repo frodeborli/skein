@@ -118,6 +118,7 @@ Expr "an expression"
     | left:Expr _ op:"||" @ _ right:Expr                                        %prec=3  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
     | left:Expr _ op:"&&" @ _ right:Expr                                        %prec=4  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
     | left:Expr _ op:CmpOp @ _ right:Expr                                       %prec=5 %assoc=none  <? return ['kind' => 'binary', 'op' => $op, 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
+    | left:Expr _ op:KW_IS @ _ right:IsKind                                     %prec=5 %assoc=none  <? return ['kind' => 'binary', 'op' => 'is', 'left' => $left, 'right' => $right, 'line' => $_line, 'col' => $_column]; ?>
     | from:Expr _ KW_TO _ to:Expr _ KW_STEP @ _ step:Expr                      %prec=6 %assoc=none
         <? return ['kind' => 'to', 'from' => $from, 'to' => $to, 'step' => $step, 'line' => $_line, 'col' => $_column]; ?>
     | from:Expr _ KW_TO @ _ to:Expr                                             %prec=6 %assoc=none
@@ -132,6 +133,10 @@ Expr "an expression"
 
 LambdaParams "lambda parameters" = LP _ Params? _ RP | OneParam
 OneParam "a parameter" = Param ...NONE
+# x is map: a box's kind (round 76), tested without failing: int, float, string, bool, list, map, null
+IsKind "a kind (int, float, string, bool, list, map or null)"
+    = text:(("int" | "float" | "string" | "bool" | "list" | "map" | "null") !IdentChar)
+        <? return ['kind' => 'string', 'text' => $text, 'line' => $_line, 'col' => $_column]; ?>
 CmpOp "a comparison operator" = "==" | "!=" | "<=" | ">=" | "<" !"<" | ">" !">"
 
 Unary "an expression"
@@ -249,6 +254,7 @@ KW_MERGE = "merge" !IdentChar %silent
 KW_YIELD = "yield" !IdentChar %silent
 KW_STD = "std" !IdentChar %silent
 KW_TO = "to" !IdentChar %silent
+KW_IS = "is" !IdentChar
 KW_STEP = "step" !IdentChar %silent
 KW_SKEIN = "skein" !IdentChar %silent
 KW_IF = "if" !IdentChar %silent

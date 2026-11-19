@@ -2,4 +2,4 @@
 // A config read from a file is a map (round 76): its keys are read by brackets; a missing key is an error naming the key and the closest keys
 // (tests/CMakeLists.txt: skeinlang_config_missing_key, skeinlang_config_field)
 skein 1;
-(cfg, field) => field ? cfg.scale : cfg["num_hidden_layers"]
+(cfg, field) => bool(field) ? cfg.scale : cfg["num_hidden_layers"]

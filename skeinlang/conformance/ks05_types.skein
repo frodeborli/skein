@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // kitchen_sink.skein section 5, types, dtypes and annotations: creation functions with their dtype, weak numbers taking the tensor's
 // dtype, explicit conversions (also as methods, also of a number literal), bitcast, annotations (sizes binding, ?, ..., type
-// variables, families), a config read from a file as a map (round 76)
+// variables, families), a config read from a file as a map of boxes taken out exactly by int(), float(), i64() (round 76), && short-
+// circuiting so that a key is read only when has() says it is there
 //! bind cfg lib/model_config.json
-//! expect = {"z": np.zeros((2, 3), dtype=np.float32), "o": np.ones(4, dtype=np.int64), "f": np.full((2, 2), 7.5, dtype=np.float32), "zl": np.zeros((2, 3), dtype=np.float32), "w": np.zeros((2, 3), dtype=np.float32), "wf": np.zeros((2, 3), dtype=np.float32), "zi": np.zeros((2, 3), dtype=np.int64), "half": np.zeros((2, 3), dtype=np.float16), "tenth": np.float16(0.1), "dot": np.float32(11), "fr": np.ones((1, 2), dtype=np.float32), "ld": np.int64(3), "st": np.array([[2, 6], [4, 12]], dtype=np.float32), "s2": np.array([2.5, 5.0], dtype=np.float32), "layers": np.int64(28)}
+//! expect = {"z": np.zeros((2, 3), dtype=np.float32), "o": np.ones(4, dtype=np.int64), "f": np.full((2, 2), 7.5, dtype=np.float32), "zl": np.zeros((2, 3), dtype=np.float32), "w": np.zeros((2, 3), dtype=np.float32), "wf": np.zeros((2, 3), dtype=np.float32), "zi": np.zeros((2, 3), dtype=np.int64), "half": np.zeros((2, 3), dtype=np.float16), "tenth": np.float16(0.1), "dot": np.float32(11), "fr": np.ones((1, 2), dtype=np.float32), "ld": np.int64(3), "st": np.array([[2, 6], [4, 12]], dtype=np.float32), "s2": np.array([2.5, 5.0], dtype=np.float32), "layers": np.int64(28), "eps": np.float64(1e-6), "rope": np.float64(8.0), "noRope": np.float64(1.0), "heads": np.int64(16)}
 skein 1;
 dot(a: f32[n], b: f32[n]) => sum(a * b);
 firstRows(x: [r, d], k) => x.first(k);
@@ -13,7 +14,12 @@ batchLast(x: f32[b, ..., d]) => x;
 sameType(x: T[n, d], w: T[d]) => x * w;
 anyFloat(x: float[n]) => x;
 scale2(x: f32[n], s: f32) => x * s;
-layerCount(cfg) => cfg["num_hidden_layers"];
+layerCount(cfg) => int(cfg["num_hidden_layers"]);
+epsOf(cfg) => cfg["rms_norm_eps"].float();
+ropeFactor(cfg) => if (has(cfg, "rope_scaling") && cfg["rope_scaling"] is map) {
+    float(cfg["rope_scaling"]["factor"])
+} else { 1.0 };
+headsOf(cfg) => i64(cfg["num_attention_heads"]);
 (cfg) => {
     let z = zeros([2, 3], f32);
     let zn = zeros([2, 3], dtype: f32);
@@ -28,5 +34,5 @@ layerCount(cfg) => cfg["num_hidden_layers"];
     let tenth = 0.1.f16();
     { z: z, o: o, f: f, zl: zl, w: w, wf: wf, zi: zi, half: half2, tenth: tenth, dot: dot(f32([1, 2]), f32([3, 4])),
       fr: firstRows(ones([3, 2], f32), 1), ld: lastDim(zeros([2, 2, 3], f32)), st: sameType(f32([[1, 2], [2, 4]]), f32([2, 3])),
-      s2: scale2(f32([1, 2]), 2.5), layers: layerCount(cfg) }
+      s2: scale2(f32([1, 2]), 2.5), layers: layerCount(cfg), eps: epsOf(cfg), rope: ropeFactor(cfg), noRope: ropeFactor(cfg["rope_scaling"]), heads: headsOf(cfg) }
 }

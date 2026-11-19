@@ -13,7 +13,7 @@ typedef enum { SKJ_NULL, SKJ_BOOL, SKJ_NUM, SKJ_STR, SKJ_ARR, SKJ_OBJ } skj_kind
 
 typedef struct skj {
 	skj_kind kind;
-	bool b;
+	bool b;                    /* SKJ_BOOL: its value; SKJ_NUM: written as a float (a point or an exponent) */
 	double num;
 	char *str;                 /* SKJ_STR */
 	char *key;                 /* the member name when inside an object */
@@ -114,7 +114,11 @@ static inline skj *skj_value(const char **p, int depth)
 	{
 		char *end;
 		double d = strtod(*p, &end);
-		if (end != *p) { v->kind = SKJ_NUM; v->num = d; *p = end; return v; }
+		if (end != *p) {   /* (b: written as a float, with a point or an exponent: 28.0 is a float, 28 an integer) */
+			v->kind = SKJ_NUM; v->num = d;
+			for (const char *q = *p; q < end; q++) if (*q == '.' || *q == 'e' || *q == 'E') v->b = true;
+			*p = end; return v;
+		}
 	}
 bad:
 	skj_free(v);

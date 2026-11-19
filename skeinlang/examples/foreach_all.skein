@@ -168,7 +168,7 @@ layers(x, w) {
 
 // ---- 26. a build-time choice per layer from the config ----
 pattern(cfg) => foreach (cfg["layer_types"] as i => kind) {
-    yield if (kind == "full_attention") { fullAttention(i) } else { slidingAttention(i, cfg["sliding_window"]) };
+    yield if (kind == "full_attention") { fullAttention(i) } else { slidingAttention(i, int(cfg["sliding_window"])) };
 };
 
 // exp(old - cur), but 0 when both are -inf (declared before the functions that use it)

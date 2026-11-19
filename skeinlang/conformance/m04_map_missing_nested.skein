@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // a missing key of a nested map, no key close to it: a few of its keys
 //! bind cfg lib/config.json
-//! error build 6:30 the map has no key "theta" (its keys: "factor", "type")
+//! error build 6:10 ["theta"] needs a map with that key, got map { factor, type }: it has no key "theta" (its keys: "factor", "type")
 skein 1;
 (cfg) => cfg["rope_scaling"]["theta"]

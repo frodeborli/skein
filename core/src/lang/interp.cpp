@@ -12,6 +12,7 @@
  * Bool Bool. Errors are build errors (what dtypes, shapes and the arguments decide) or run errors (what the data decides), with the file,
  * line and column of the node. */
 #include "lang.h"
+#include <climits>
 #include "../build.h"
 #include "../core.h"
 #include "../tensorfile.h"
@@ -185,7 +186,7 @@ struct KeyedItem;
 struct Lazy;
 
 struct Value {
-	enum T { Void, Num, Boolw, Tensor, Str, Arr, Rec, Fn, Keyed, Zip, DType, Later, Map } t = Void;
+	enum T { Void, Num, Boolw, Tensor, Str, Arr, Rec, Fn, Keyed, Zip, DType, Later, Map, Box } t = Void;
 	bool isint = false;
 	bool big = false;           /* an integer literal above i64 (i holds its 64 bits): it meets only u64 */
 	int64_t i = 0;
@@ -199,6 +200,8 @@ struct Value {
 	std::shared_ptr<const Closure> fn;
 	std::shared_ptr<const std::vector<KeyedItem>> keyed;
 	std::shared_ptr<Lazy> lazy;                                                  /* Later: a value not built yet (Interp::eval_lazy) */
+	std::shared_ptr<const Value> boxed;                                          /* Box: what it holds (a number, string, Bool, list of boxes, map of
+	                                                                                boxes, or Void: JSON null); taken out only exactly (round 76) */
 
 	static Value num_i(int64_t v) { Value x; x.t = Num; x.isint = true; x.i = v; x.d = (double)v; return x; }
 	static Value num_d(double v) { Value x; x.t = Num; x.d = v; return x; }
@@ -222,15 +225,34 @@ const char *kind_name(const Value &v)
 	switch (v.t) {
 	case Value::Void: return "no value"; case Value::Num: return "a number"; case Value::Boolw: return "a bool"; case Value::Tensor: return "a tensor";
 	case Value::Str: return "a string"; case Value::Arr: return "an array"; case Value::Rec: return "a record"; case Value::Fn: return "a function";
-	case Value::Keyed: return "keyed yields"; case Value::Zip: return "a zip"; case Value::DType: return "a dtype"; case Value::Later: return "a value"; case Value::Map: return "a map";
+	case Value::Keyed: return "keyed yields"; case Value::Zip: return "a zip"; case Value::DType: return "a dtype"; case Value::Later: return "a value"; case Value::Map: return "a map"; case Value::Box: return "a box";
 	}
 	return "?";
 }
 
+/* a box's kind: int, float, string, bool, list, map, null */
+const char *box_kind(const Value &in)
+{
+	switch (in.t) {
+	case Value::Num: return in.isint ? "int" : "float";
+	case Value::Str: return "string"; case Value::Boolw: return "bool"; case Value::Arr: return "list"; case Value::Map: return "map";
+	default: return "null";
+	}
+}
 std::string describe(const Value &v)
 {
 	if (v.t == Value::Tensor) return std::string(dt_short(v.ten.dt)) + shape_str(v.ten.shape);
 	if (v.t == Value::Num) { char b[64]; if (v.isint) snprintf(b, sizeof b, "%" PRId64, v.i); else snprintf(b, sizeof b, "%.17g", v.d); return b; }
+	if (v.t == Value::Str) { std::string t = v.str.size() > 24 ? v.str.substr(0, 21) + "..." : v.str; return "\"" + t + "\""; }
+	if (v.t == Value::Boolw) return v.b ? "true" : "false";
+	if (v.t == Value::Map || (v.t == Value::Rec && v.rec)) {   /* (a short preview: its first keys) */
+		std::string r = v.t == Value::Map ? "map {" : "record {";
+		size_t n = 0;
+		for (auto &kv : *v.rec) { if (n == 3) { r += ", ..."; break; } r += (n++ ? ", " : " ") + kv.first; }
+		return r + (n ? " }" : "}");
+	}
+	if (v.t == Value::Arr) return "list of " + std::to_string(v.arr->size());
+	if (v.t == Value::Box) { const Value &in = *v.boxed; return std::string("box(") + box_kind(in) + (in.t == Value::Void ? "" : " " + describe(in)) + ")"; }
 	return kind_name(v);
 }
 
@@ -337,6 +359,71 @@ struct Interp {
 		for (size_t i = sites.size(); i-- > 0;) if (sites[i] && sites[i]->file != m.std) return sites[i];
 		return n;
 	}
+	/* ---- one error format (round 76): the location, the source line, the failing operation's operand underlined (spans nest: a["x"][0]
+	 * underlines its whole left side), and "op needs X, got Y" with a short preview of the value ---- */
+	static int tok_end(const Node *n)   /* the column after n's text, on its first line (approximate for strings with escapes) */
+	{
+		if (!n) return 0;
+		int c = n->col;
+		int e;
+		switch (n->k) {
+		case K::Name: case K::Number: e = c + (int)n->s.size(); break;
+		case K::String: e = c + (int)n->s.size() + 2; break;
+		case K::Bool: e = c + (n->flag ? 4 : 5); break;
+		case K::Std: e = c + 4 + (int)n->s.size(); break;
+		case K::Index: e = tok_end(n->y) + 1; break;
+		case K::Call: e = n->v.empty() ? tok_end(n->x) + 2 : tok_end(n->v.back()) + 1; break;
+		case K::Field: e = tok_end(n->x) + 1 + (int)n->s.size(); break;
+		case K::Binary: case K::NamedArg: e = tok_end(n->y ? n->y : n->x); break;
+		case K::Unary: e = tok_end(n->x); break;
+		case K::Ternary: e = tok_end(n->z); break;
+		case K::Array: case K::Record: e = n->v.empty() ? c + 2 : tok_end(n->v.back()) + 1; break;
+		case K::FieldInit: e = tok_end(n->x); break;
+		default: e = c + 1; break;
+		}
+		return n->paren ? e + 1 : e;
+	}
+	static void span_start(const Node *n, int &line, int &col)
+	{
+		if (!n) return;
+		if (n->line > 0 && (n->line < line || (n->line == line && n->col < col))) { line = n->line; col = n->col; }
+		for (const Node *c : { n->x, n->y, n->z }) if (c && n->k != K::Foreach && n->k != K::Lambda) span_start(c, line, col);
+		if (n->k == K::Call || n->k == K::Array || n->k == K::Record) for (const Node *c : n->v) span_start(c, line, col);
+	}
+	std::string excerpt(const Node *operand)
+	{
+		if (!operand || !operand->file || operand->line <= 0) return "";
+		int line = INT_MAX, col = INT_MAX;
+		span_start(operand, line, col);
+		if (operand->paren && col > 1) col--;
+		const std::string &src = operand->file->src;
+		size_t p = 0;
+		for (int l = 1; l < line && p != std::string::npos; l++) { p = src.find('\n', p); if (p != std::string::npos) p++; }
+		if (p == std::string::npos) return "";
+		size_t q = src.find('\n', p);
+		std::string text = src.substr(p, q == std::string::npos ? std::string::npos : q - p);
+		int end = operand->line == line ? tok_end(operand) : (int)text.size() + 1;
+		if (end <= col || end > (int)text.size() + 1) end = (int)text.size() + 1;
+		std::string under(col > 1 ? (size_t)(col - 1) : 0, ' ');
+		for (size_t k = 0; k + 1 < under.size() + 1 && k < (size_t)(col - 1) && k < text.size(); k++) if (text[k] == '\t') under[k] = '\t';
+		return "\n  " + text + "\n  " + under + std::string((size_t)std::max(1, end - col), '^');
+	}
+	/* the one function errors go through: op needs X, got Y (located at the operand, its span underlined) */
+	[[noreturn]] void need(const char *phase, const Node *at, const Node *operand, const std::string &op, const std::string &needs, const Value &got, const std::string &hint = "")
+	{
+		const Node *o = user_at(operand ? operand : at);
+		if (o != (operand ? operand : at)) operand = nullptr;   /* (inside the standard library: the call site, as other errors) */
+		std::string msg = op + " needs " + needs + ", got " + describe(got) + (hint.empty() ? "" : ": " + hint);
+		Diag d;
+		d.severity = "error"; d.phase = phase;
+		const Node *n = operand ? operand : o;
+		int line = n ? n->line : 0, col = n ? n->col : 0;
+		if (operand) { line = INT_MAX; col = INT_MAX; span_start(operand, line, col); if (operand->paren && col > 1) col--; }
+		d.file = n && n->file ? n->file->path : (m.main ? m.main->path : "");
+		d.line = line; d.col = col; d.message = msg + (operand ? excerpt(operand) : "");
+		throw Error{ d };
+	}
+
 	[[noreturn]] void fail(const char *phase, const Node *n, const std::string &msg)
 	{
 		n = user_at(n);
@@ -422,6 +509,11 @@ struct Interp {
 	{
 		/* lowering: values known when building (a literal, a .shape, arithmetic of them: Ten::host) are computed now, so sizes made from
 		 * them stay known (round 76: the SkeinLang reshape's sizes) */
+		for (size_t k = 0; k < ops0.size(); k++) if (ops0[k].t == Value::Box) {
+			const Node *o = at && at->k == K::Call && k < at->v.size() ? at->v[k] : nullptr;
+			std::string op = at && at->k == K::Call && at->x && (at->x->k == K::Std || at->x->k == K::Name) ? at->x->s + "()" : "this operation";
+			need("build", at, o, op, "a number or a tensor", ops0[k], "take the value out first: int(x), float(x), bool(x) or a dtype such as f32(x)");
+		}
 		bool known = lowering, any_host = false;
 		for (const Value &v : ops0) if (v.t == Value::Tensor && (v.ten.sym ? !v.ten.host || !v.ten.batch.empty() || !v.ten.known : true)) known = false; else if (v.t == Value::Tensor) any_host = true;
 		std::vector<Value> hostops;
@@ -524,6 +616,17 @@ struct Interp {
 
 	Value binop(const Node *at, const std::string &op, const Value &a, const Value &b)
 	{
+		if ((a.t == Value::Box || b.t == Value::Box) && (op == "==" || op == "!=")) {   /* a box compared with a plain value of its kind: exact, no conversion */
+			const Value &bx = a.t == Value::Box ? a : b, &o = a.t == Value::Box ? b : a;
+			const Value &in = *bx.boxed;
+			auto plain = [](const Value &v) { return v.t == Value::Num || v.t == Value::Str || v.t == Value::Boolw; };
+			if (plain(in) && plain(o) && (in.t == o.t)) {
+				bool eq = in.t == Value::Str ? in.str == o.str : in.t == Value::Boolw ? in.b == o.b : (in.isint && o.isint ? in.i == o.i : (in.isint ? (double)in.i : in.d) == (o.isint ? (double)o.i : o.d));
+				return Value::boolean(eq == (op == "=="));
+			}
+			need("build", at, argn(at, a.t == Value::Box ? 0 : 1), op, std::string("a box holding ") + (o.t == Value::Str ? "a string" : o.t == Value::Boolw ? "a Bool" : o.t == Value::Num ? "a number" : "a plain value") + " beside " + describe(o), bx,
+				"take the value out first: int(x), float(x), bool(x) or string(x)");
+		}
 		if (a.t == Value::Str || b.t == Value::Str) {
 			if (a.t == Value::Str && b.t == Value::Str && (op == "==" || op == "!=")) return Value::boolean((a.str == b.str) == (op == "=="));
 			fail("build", at, "strings support only == and !=, got " + describe(a) + " " + op + " " + describe(b));
@@ -940,6 +1043,15 @@ struct Interp {
 
 	Value convert(Node *at, const Value &v, int dt)
 	{
+		if (v.t == Value::Box || (dt == SK_BOOL && (v.t == Value::Str))) {   /* a dtype function on a box: taken out exactly, then it must fit (round 76) */
+			Value x = unbox(at, dt == SK_BOOL ? "bool" : is_float(dt) ? "float" : "int", v);
+			if (dt == SK_BOOL) return x;   /* (bool is also the weak function: bool(box) is a weak Bool) */
+			std::string why;
+			if (x.t == Value::Num && !weak_fits(x, dt, why)) need("build", at, argn(at, 0), std::string(dt_short(dt)) + "()", std::string("a value ") + dt_short(dt) + " holds", v, why);
+			Value r = convert(at, x, dt);
+			if (r.t == Value::Tensor) r.ten.known = true;
+			return r;
+		}
 		if (v.t == Value::Tensor) {   /* (a conversion types a weak tensor: [1, 2].f32() is f32) */
 			Value r = prim(at, { v }, [&](std::vector<Opd> &o) { return B->cast(o[0], dt); });
 			if (r.t == Value::Tensor) { r.ten.weak = false; r.ten.anykind = false; r.ten.known = v.ten.known && (!lowering || r.ten.host); }
@@ -1236,6 +1348,16 @@ struct Interp {
 		if (f == "slice") { only(at, f, a, 3, 3, { "axis" }); return slice(at, a); }
 		if (f == "length") { only(at, f, a, 1, 1, {}); return length(at, a.pos[0]); }
 		if (f == "keys") { only(at, f, a, 1, 1, {}); return map_keys(at, a.pos[0]); }
+		if (f == "has") {   /* has(m, k): whether the map (or a box holding one) has the key */
+			only(at, f, a, 2, 2, {});
+			const Value &m = a.pos[0].t == Value::Box && a.pos[0].boxed->t == Value::Map ? *a.pos[0].boxed : a.pos[0];
+			if (m.t != Value::Map) need("build", at, argn(at, 0), "has()", "a map", a.pos[0]);
+			if (a.pos[1].t != Value::Str) need("build", at, argn(at, 1), "has()", "a string key", a.pos[1]);
+			for (auto &kv : *m.rec) if (kv.first == a.pos[1].str) return Value::boolean(true);
+			return Value::boolean(false);
+		}
+		if (f == "int" || f == "float" || f == "string") { only(at, f, a, 1, 1, {}); return unbox(at, f, a.pos[0]); }
+		if (f == "is") { only(at, f, a, 2, 2, {}); return is_kind(at, a.pos[0], a.pos[1]); }
 		if (f == "topk") {   /* topk(x, k, largest: true): the k largest (smallest) of a 1-axis tensor, best first, and their positions: { values, indices } */
 			only(at, f, a, 2, 2, { "largest" });
 			const Value &x = a.pos[0];
@@ -1895,6 +2017,7 @@ struct Interp {
 	Value take(Node *at, const Value &x, const Value &i, Args &a)
 	{
 		if (x.t == Value::Map) return map_get(at, x, i);
+		if (x.t == Value::Box) return box_get(at, x, i);
 		if (i.t == Value::Str) fail("build", at, std::string("a string key reads a map (a config read from a file); this is ") + kind_name(x) + (x.t == Value::Rec ? " (a record's fields are read with .)" : ""));
 		if (x.t == Value::Zip) {   /* (a foreach's element of zip(...): the array of the parts' elements) */
 			std::vector<Value> e;
@@ -2123,7 +2246,7 @@ struct Interp {
 
 	Value get_field(Node *at, const Value &r, const std::string &f)
 	{
-		if (r.t == Value::Map) fail("build", at, "a map has keys, not fields: read it with brackets, [\"" + f + "\"]");
+		if (r.t == Value::Map || r.t == Value::Box) need("build", at, at->x, "." + f, "a record", r, "a map has keys, not fields: read it with brackets, [\"" + f + "\"]");
 		if (r.t == Value::Rec) { for (auto &kv : *r.rec) if (kv.first == f) return kv.second; fail("build", at, "the record has no field '" + f + "'"); }
 		fail("build", at, std::string("cannot read the field '") + f + "' of " + kind_name(r));
 	}
@@ -2200,7 +2323,7 @@ struct Interp {
 		bool zip = false;
 		Value at(int64_t i) const
 		{
-			auto one = [&](const Value &c) -> Value { return c.t == Value::Arr ? (*c.arr)[(size_t)i] : Value::tensor(element(c.ten, i)); };
+			auto one = [&](const Value &c) -> Value { return c.t == Value::Arr ? (*c.arr)[(size_t)i] : c.t == Value::Box ? (*c.boxed->arr)[(size_t)i] : Value::tensor(element(c.ten, i)); };
 			if (!zip) return one(parts[0]);
 			std::vector<Value> e;
 			for (const Value &c : parts) e.push_back(one(c));
@@ -2211,6 +2334,7 @@ struct Interp {
 	int64_t length_of(Node *at, const Value &c)
 	{
 		if (c.t == Value::Arr) return (int64_t)c.arr->size();
+		if (c.t == Value::Box && c.boxed->t == Value::Arr) return (int64_t)c.boxed->arr->size();   /* (a box holding a list: its boxes) */
 		if (c.t == Value::Tensor) { if (c.ten.shape.empty()) fail("build", at, "foreach over a 0-d tensor: it has no elements"); return c.ten.shape[0]; }
 		fail("build", at, std::string("foreach needs a tensor, an array or zip(...), got ") + kind_name(c));
 	}
@@ -2707,6 +2831,7 @@ struct Interp {
 		if (c.t == Value::Boolw) return c.b;
 		if (c.t == Value::Tensor && c.ten.dt == SK_BOOL && c.ten.shape.empty()) return c.ten.data()[0] != 0;
 		if (c.t == Value::Tensor && c.ten.dt == SK_BOOL) fail("build", at, "a tensor has no truth value: use all(), any() or ?: (the condition is " + describe(c) + ")");
+		if (c.t == Value::Box) need("build", at, at, "a condition", "a Bool", c, "take the value out: bool(x)");
 		fail("build", at, "a condition must be a Bool (a 0-d Bool tensor or true/false), got " + describe(c));
 	}
 
@@ -2847,6 +2972,16 @@ struct Interp {
 			Node *c = n->x;
 			Value f;
 			if (c->k == K::Std && c->s == "#scatter") return loop_scatter(n, env);
+			if (c->k == K::Std && (c->s == "logicalAnd" || c->s == "logicalOr") && n->v.size() == 2 && n->v[0]->k != K::NamedArg) {
+				/* && and || short-circuit on a Bool known when building: the other side is not built (round 76) */
+				Value l = eval(n->v[0], env);
+				if (l.t == Value::Boolw && l.b == (c->s == "logicalOr")) return l;
+				if (l.t == Value::Box) need("build", n, n->v[0], c->s == "logicalAnd" ? "&&" : "||", "a Bool or a Bool tensor", l, "take the value out: bool(x)");
+				Value r = eval(n->v[1], env);
+				if (l.t == Value::Boolw && r.t == Value::Boolw) return r;
+				Args a; a.pos = { l, r };
+				return builtin(n, c->s, a);
+			}
 			if (c->k == K::Std) { if (!std_value(c->s, f)) fail("build", c, "the standard library has no '" + c->s + "'"); }
 			else f = eval(c, env);
 			if (f.t == Value::DType) {   /* f32(x): a conversion */
@@ -3182,6 +3317,7 @@ struct Interp {
 			return true;
 		case Value::Fn: return a.fn == b.fn;
 		case Value::Keyed: return a.keyed == b.keyed;
+		case Value::Box: return a.boxed == b.boxed || same(*a.boxed, *b.boxed);
 		}
 		return false;
 	}
@@ -4184,9 +4320,11 @@ struct Interp {
 		}
 		return d[b.size()];
 	}
+	const Node *argn(const Node *at, size_t k) { return at && at->k == K::Call && k < at->v.size() && at->v[k]->k != K::NamedArg ? at->v[k] : nullptr; }
+	/* m[k] of a map (its values boxes when it was read from a file) */
 	Value map_get(const Node *at, const Value &m, const Value &k)
 	{
-		if (k.t != Value::Str) fail("build", at, "a map is read by a string key, got " + describe(k));
+		if (k.t != Value::Str) need("build", at, argn(at, 1), "a map's []", "a string key", k);
 		for (auto &kv : *m.rec) if (kv.first == k.str) return kv.second;
 		std::string best; size_t bd = SIZE_MAX;
 		for (auto &kv : *m.rec) { size_t e = edits(k.str, kv.first); if (e < bd) { bd = e; best = kv.first; } }
@@ -4194,32 +4332,76 @@ struct Interp {
 		if (!best.empty() && bd <= std::max<size_t>(2, k.str.size() / 3)) hint = " (did you mean \"" + best + "\"?)";
 		else if (m.rec->empty()) hint = " (it has no keys)";
 		else { hint = " (its keys: "; size_t n = 0; for (auto &kv : *m.rec) { if (n == 5) { hint += ", ..."; break; } hint += (n++ ? ", \"" : "\"") + kv.first + "\""; } hint += ")"; }
-		fail("build", at, "the map has no key \"" + k.str + "\"" + hint);
+		need("build", at, argn(at, 0), "[\"" + k.str + "\"]", "a map with that key", m, "it has no key \"" + k.str + "\"" + hint + " (has(m, k) tests for one)");
 	}
-	Value map_keys(const Node *at, const Value &m)
+	Value map_keys(const Node *at, const Value &m0)
 	{
-		if (m.t != Value::Map) fail("build", at, "keys() takes a map, got " + describe(m) + (m.t == Value::Rec ? " (a record's fields are fixed by its literal)" : ""));
+		const Value &m = m0.t == Value::Box && m0.boxed->t == Value::Map ? *m0.boxed : m0;
+		if (m.t != Value::Map) need("build", at, argn(at, 0), "keys()", "a map", m0, m.t == Value::Rec ? "a record's fields are fixed by its literal" : "");
 		std::vector<Value> ks;
 		for (auto &kv : *m.rec) { Value s; s.t = Value::Str; s.str = kv.first; ks.push_back(s); }
 		return Value::array(ks);
 	}
 
-	Value json_value(const skj *v)
+	/* ---- boxes (round 76): a config's values. A box holds an int, float, string, bool, list of boxes, map of boxes or null; int(), float(),
+	 * bool() and string() take the value out exactly or fail; [] reads the map or list it holds; x is map tests its kind ---- */
+	static Value box(const Value &in) { Value b; b.t = Value::Box; b.boxed = std::make_shared<const Value>(in); return b; }
+	/* a JSON value as a box (top: a JSON object is a map of boxes, not a box) */
+	Value json_value(const skj *v, bool top = false)
 	{
+		Value in;
 		switch (v->kind) {
-		case SKJ_BOOL: return Value::boolean(v->b);
-		case SKJ_NUM: return v->num == std::floor(v->num) && std::fabs(v->num) < 9007199254740992.0 ? Value::num_i((int64_t)v->num) : Value::num_d(v->num);
-		case SKJ_STR: { Value x; x.t = Value::Str; x.str = v->str ? v->str : ""; return x; }
-		case SKJ_ARR: { std::vector<Value> a; for (const skj *c = v->child; c; c = c->next) if (c->kind != SKJ_NULL) a.push_back(json_value(c)); return Value::array(a); }
-		case SKJ_OBJ: {   /* a map: its keys read by brackets, cfg["num_hidden_layers"] (round 76) */
+		case SKJ_BOOL: in = Value::boolean(v->b); break;
+		case SKJ_NUM: in = !v->b && v->num == std::floor(v->num) && std::fabs(v->num) < 9007199254740992.0 ? Value::num_i((int64_t)v->num) : Value::num_d(v->num); break;   /* (28.0: a float) */
+		case SKJ_STR: in.t = Value::Str; in.str = v->str ? v->str : ""; break;
+		case SKJ_ARR: { std::vector<Value> a; for (const skj *c = v->child; c; c = c->next) a.push_back(json_value(c)); in = Value::array(a); break; }
+		case SKJ_OBJ: {
 			std::vector<std::pair<std::string, Value>> r;
-			for (const skj *c = v->child; c; c = c->next) if (c->kind != SKJ_NULL && c->key) r.push_back({ c->key, json_value(c) });
-			Value m = Value::record(r);
-			m.t = Value::Map;
-			return m;
+			for (const skj *c = v->child; c; c = c->next) if (c->key) r.push_back({ c->key, json_value(c) });
+			in = Value::record(r);
+			in.t = Value::Map;
+			if (top) return in;
+			break;
 		}
-		default: return Value();
+		default: break;   /* null: Void */
 		}
+		return box(in);
+	}
+	Value box_get(const Node *at, const Value &b, const Value &k)
+	{
+		const Value &in = *b.boxed;
+		if (in.t == Value::Map) return map_get(at, in, k);
+		if (in.t == Value::Arr) {
+			if (k.t != Value::Num || !k.isint) need("build", at, argn(at, 1), "a list's []", "an integer position", k);
+			if (k.i < 0 || k.i >= (int64_t)in.arr->size()) need("build", at, argn(at, 1), "[" + std::to_string(k.i) + "]", "a position in 0 .. " + std::to_string((int64_t)in.arr->size() - 1), b);
+			return (*in.arr)[(size_t)k.i];
+		}
+		need("build", at, argn(at, 0), k.t == Value::Str ? "[\"" + k.str + "\"]" : "[]", "a box holding a map or a list", b);
+	}
+	/* int(), float(), bool(), string(): the value out of a box (or a plain value), exactly; weak results */
+	Value unbox(const Node *at, const std::string &f, const Value &v)
+	{
+		const Value &in = v.t == Value::Box ? *v.boxed : v;
+		const Node *o = argn(at, 0);
+		if (f == "int") {
+			if (in.t == Value::Num && in.isint) { Value r = in; r.big = false; return r; }
+			if (in.t == Value::Num && std::isfinite(in.d) && in.d == std::floor(in.d) && std::fabs(in.d) < 9223372036854775808.0) return Value::num_i((int64_t)in.d);
+			need("build", at, o, "int()", "an integer (or a float with no fraction)", v, in.t == Value::Tensor ? "a tensor converts with i64(x)" : "");
+		}
+		if (f == "float") {
+			if (in.t == Value::Num) return Value::num_d(in.isint ? (double)in.i : in.d);
+			need("build", at, o, "float()", "a number", v, in.t == Value::Tensor ? "a tensor converts with f64(x)" : "");
+		}
+		if (f == "bool") { if (in.t == Value::Boolw) return in; need("build", at, o, "bool()", "a Bool", v); }
+		if (in.t == Value::Str) return in;
+		need("build", at, o, "string()", "a string", v);
+	}
+	Value is_kind(const Node *at, const Value &v, const Value &k)
+	{
+		if (k.t != Value::Str) need("build", at, argn(at, 1), "is", "a kind", k);
+		const Value &in = v.t == Value::Box ? *v.boxed : v;
+		const char *have = in.t == Value::Num || in.t == Value::Str || in.t == Value::Boolw || in.t == Value::Arr || in.t == Value::Map || in.t == Value::Void ? box_kind(in) : "";
+		return Value::boolean(k.str == have);
 	}
 	/* the tensors by dotted names as nested records; parts that are all numbers 0 .. n-1 make an array */
 	struct Tree { Ten t; bool leaf = false; std::vector<std::pair<std::string, Tree>> kids; };
@@ -4248,7 +4430,7 @@ struct Interp {
 			if (!tf::read_file(path, text)) bad("cannot read it");
 			tf::Json j;
 			if (!j.parse(text.c_str())) bad("not JSON");
-			return json_value(j.v);
+			return json_value(j.v, true);
 		}
 		sk_graph *g = nullptr;
 		if (sk_load(ctx, path.c_str(), nullptr, 0, &g) != SK_OK) bad(sk_last_error()->message ? sk_last_error()->message : "cannot load it");

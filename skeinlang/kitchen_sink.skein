@@ -143,9 +143,16 @@ sameType(x: T[n, d], w: T[d]) => x * w;    // a type variable: any dtype, the sa
 anyFloat(x: float[n]) => x;                // dtype families: float, int
 scale2(x: f32[n], s: f32) => x * s;        // scale2(xs, 2.5): a plain number meeting an annotation becomes f32
 
-// [planned] A config read from a file is a map: its keys are strings, read explicitly; .field is only for records
-// whose fields the program itself wrote. A missing key is an error naming the key and the file.
-layerCount(cfg) => cfg["num_hidden_layers"];
+// [planned] A config read from a file is a map of boxes: keys are strings, read explicitly; .field is only for records
+// whose fields the program itself wrote. A box holds an int, float, string, bool, list of boxes or map of boxes.
+// int, float, bool and string are weak types and functions: they take a value out of a box exactly, or fail there.
+layerCount(cfg) => int(cfg["num_hidden_layers"]);         // 28 or 28.0 -> 28; 28.5, "28" or true -> error
+epsOf(cfg) => cfg["rms_norm_eps"].float();               // x.f() is f(x); a weak float, adapts like a literal
+ropeFactor(cfg) => if (has(cfg, "rope_scaling") && cfg["rope_scaling"] is map) {
+    float(cfg["rope_scaling"]["factor"])                  // && short-circuits; only the taken branch is built
+} else { 1.0 };
+headsOf(cfg) => i64(cfg["num_attention_heads"]);         // a dtype function on a box: exact, then must fit
+// i64(x) on a tensor stays the lossy conversion; on a box nothing is ever converted.
 
 
 // ============================================================================================================

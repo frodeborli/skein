@@ -20,12 +20,22 @@ It reads like PHP and C: `let`, `foreach`, `yield`, `if`, `=>`, `[k => v]`-style
   - A record is a fixed-shape anonymous struct: its fields come from its literal and are read with a dot (`s.m`). A field the
     checker can see is missing (of a literal, of a `let` of one, of such a record's field) is a load error, read or assigned;
     otherwise a build error. Assignment never adds a field.
-  - A map has string keys in insertion order and values of any kind: a JSON object bound to an input (a config) is one, nested
-    objects nested maps. It is read with brackets, `cfg["num_hidden_layers"]`, `cfg["rope_scaling"]["factor"]`, and `keys(m)` lists
-    its keys in order; that is all of its interface (for now: maps are build-time values, and their inside may become buffer-backed).
-    A missing key is a build error at the lookup naming the key and the closest key ("did you mean …") or a few of the keys; a dot
-    on a map is an error pointing to brackets. A map is plain data: it does not know where it came from (a host that bound a file
-    names the file when it reports the error). The weights stay records (their loader shape is pending).
+  - A map has string keys in insertion order. A JSON object bound to an input (config.json; GGUF metadata later) is a **map of
+    boxes**. It is read with brackets, `cfg["num_hidden_layers"]`, which gives a box; `has(m, k)` is a Bool; `keys(m)` lists the keys
+    in order. That is all of its interface (for now: maps are build-time values, and their inside may become buffer-backed). A missing
+    key is a build error at the lookup naming the key and the closest key ("did you mean …") or a few of the keys; a dot on a map is
+    an error pointing to brackets. A map is plain data: it does not know where it came from (a host that bound a file names the file
+    when it reports the error). The weights stay records (their loader shape is pending).
+  - **A box** holds an int, a float, a string, a Bool, a list of boxes, a map of boxes, or nothing (JSON `null`: kind `null`); a JSON
+    number written with a point or an exponent (`28.0`, `1e-6`) is a float, one without an integer. `[]` on a box reads the map or
+    list it holds, checked. The values come out only **exactly**, through the weak types `int`, `float`, `bool` and `string`, which
+    are functions too (`x.int()` is `int(x)`): `int(box)` of 28 or 28.0 is 28, of 28.5, "28" or `true` an error at that line (`int(2.5)`
+    too); `float(box)` accepts integers; `bool(box)` only a Bool; `string(box)` only a string. The results are weak values and adapt
+    like literals (`int(cfg["n"]) * f32(x)` is `f32`). A dtype function on a box takes the value out by the same rule and then it must
+    fit: `i64(box)` is `i64(int(box))`, `u8(box holding 300)` is an error (on tensors the dtype functions stay the lossy conversions).
+    `box is map` tests a kind without failing (`int`, `float`, `string`, `bool`, `list`, `map`, `null`; `is` is the reserved word). A
+    box compares with `==` and `!=` to a plain value of its kind (`cfg["kind"] == "full"`); arithmetic or a tensor operation on a box is
+    an error: take the value out first. A `foreach` over a box holding a list walks its boxes.
 - `let x = …;` declares a variable, and a `let` variable may be reassigned (`x = …`, `x += …`, `x = y = 2`); assignment is an expression
   whose value is the assigned value. There is no `var`, and no `++` or `--` (Frode, 2026-11-19).
 - A block `{ …; e }` is an expression: its value is its last expression. A script's value is its last expression.
@@ -66,6 +76,8 @@ It reads like PHP and C: `let`, `foreach`, `yield`, `if`, `=>`, `[k => v]`-style
   value: use all(), any() or ?:" (a 0-d one from the data is a run-time condition). The compiler may compute both branches and select (when that is invisible:
   reads inside a branch are guarded, so `if (i < n) { x[i] }` never reads out of bounds) or branch for real; it never assumes it may,
   for operations that depend on how neighbouring invocations execute (see "Room for graphics"). `explain()` shows which it chose.
+- **`&&` and `||` short-circuit** on a Bool known when building: the other side is not built (`has(cfg, "rope_scaling") &&
+  cfg["rope_scaling"] is map` never reads a missing key). On Bool tensors they are element-wise and both sides are built.
 - An assignment is not allowed as a condition (`if (x = y)`) unless wrapped in extra parentheses: `if ((x = y))`. The grammar
   generalises this: an assignment stands alone as a statement, as a `let`'s value or as the value of another assignment (`x = y = 2`);
   inside any larger expression it needs parentheses (`f((x = 2))`, `(a = a + 1) > 2`).
@@ -98,7 +110,8 @@ program declares (`std.max(x)` beside a `let max`).
 | `a + b`, `a - b`, `a * b`, `a / b`, `a % b`, `a ** b`, `a @ b` | `std.add(a, b)`, `std.subtract`, `std.multiply`, `std.divide`, `std.fmod`, `std.pow`, `std.matmul` |
 | `a == b`, `a != b`, `a < b`, `a <= b`, `a > b`, `a >= b` | `std.equal(a, b)`, `std.notEqual`, `std.less`, `std.lessEqual`, `std.greater`, `std.greaterEqual` |
 | `a & b`, `a \| b`, `a ^ b`, `a << b`, `a >> b` | `std.bitwiseAnd(a, b)`, `std.bitwiseOr`, `std.bitwiseXor`, `std.leftShift`, `std.rightShift` |
-| `a && b`, `a \|\| b` | `std.logicalAnd(a, b)`, `std.logicalOr(a, b)` |
+| `a && b`, `a \|\| b` | `std.logicalAnd(a, b)`, `std.logicalOr(a, b)` (short-circuit on Bools known when building) |
+| `x is map` | `std.is(x, "map")`: a box's (or value's) kind, `int float string bool list map null` |
 | `-a`, `!a`, `~a` | `std.negative(a)`, `std.logicalNot(a)`, `std.bitwiseNot(a)` |
 | `c ? a : b` (a tensor condition) | `std.where(c, a, b)` |
 | `a \ b` | `std.intdiv(a, b)` (on the level of `*` and `/`) |
@@ -450,6 +463,15 @@ These rules come from Markini (`~/dev/markini/docs/SEMANTICS.md`), adapted to a 
   never merged, cached or reordered relative to each other.
 - **Names starting with `_` are private** to their file: `use` doesn't import them (naming one in `use "f.skein" _x;` is an error)
   and bindings don't expose them. Helpers stay out of a recipe's interface.
+- **One error format** (round 76), produced by one function: the location, the source line, the failing operation's operand
+  underlined (spans nest: `a["x"][0]` underlines its whole left side), and "operation needs X, got Y" with a short preview of the value:
+  ```
+  build error: model.skein:18:15: int() needs an integer (or a float with no fraction), got box(float 28.5)
+    let n = int(cfg["half"]);
+                ^^^^^^^^^^^
+  ```
+  No per-case message composition and no provenance tracing. The box and map errors, arithmetic on a box, and a box as a condition
+  use it so far; the other errors move to it as they are touched.
 - **Errors come in four phases**, each with file, line and column (of the construct that fails: a call's or method's name, an
   operator, a bracket, a loop's `foreach`; a `yield`'s value or key), and a later phase never starts while an earlier one has errors:
   1. **Parse:** syntax the grammar doesn't accept.

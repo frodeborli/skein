@@ -319,7 +319,9 @@ Round 76 (Frode, 2026-11-19, `kitchen_sink.skein`: the whole language by example
 conformance cases `ks01` .. `ks16`): explicit imports as declarations and wildcard imports shadowable, `.shape` and `.dtype` the only
 properties, kinds that don't mix and weak numbers that must fit, list literals as tensors, `to` a weak int, one-integer or 1-axis
 brackets with positions known when building checked then, 1-axis `argmax`/`argmin`, `equals`, `assert`, `?`, `linspace` with its
-dtype, maps (configs) read by string keys beside fixed records, `foreach (…) => e`, the yield's shape from building the body, no
+dtype, maps (configs) of boxes read by string keys beside fixed records (values taken out exactly by `int`, `float`, `bool`,
+`string` and the dtype functions; `has`, `keys`, `is`; `&&`/`||` short-circuiting on known Bools), one error format with the operand
+underlined, `foreach (…) => e`, the yield's shape from building the body, no
 truth value for a tensor, build-time structural recursion, and the standard library in SkeinLang wherever it can be.
 
 Open questions, with the conservative choice made:

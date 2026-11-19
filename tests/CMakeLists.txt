@@ -12,11 +12,11 @@ set(skl_bind --bind w=${PROJECT_SOURCE_DIR}/tests/skeinlang/two_layers.safetenso
 add_test(NAME skeinlang_bind_checkpoint COMMAND skl run ${skl_bind})
 add_test(NAME skeinlang_bind_checkpoint_lowered COMMAND skl run --lower reference ${skl_bind})
 set_tests_properties(skeinlang_bind_checkpoint skeinlang_bind_checkpoint_lowered PROPERTIES PASS_REGULAR_EXPRESSION "f32 \\[4\\]: 5.3125 5.3125 5.3125 0\n" FAIL_REGULAR_EXPRESSION "GGML_ASSERT|Assertion|Sanitizer|terminate called")   # (a pass expression makes ctest ignore the exit status: an abort at exit is matched)
-# a config is a map read by string keys (round 76): a missing key names the key and the map's keys; .field on it says to use brackets
+# a config is a map of boxes read by string keys (round 76): a missing key names the key and the map's keys; .field on it says to use brackets
 add_test(NAME skeinlang_config_missing_key COMMAND skl run --bind cfg=${PROJECT_SOURCE_DIR}/tests/skeinlang/two_layers.json --bind field=${PROJECT_SOURCE_DIR}/tests/skeinlang/false.json ${PROJECT_SOURCE_DIR}/tests/skeinlang/config_keys.skein)
-set_tests_properties(skeinlang_config_missing_key PROPERTIES PASS_REGULAR_EXPRESSION "config_keys.skein:5:41: the map has no key \"num_hidden_layers\" [(]its keys: \"scale\", \"layers\", \"tie\", \"name\"[)]" FAIL_REGULAR_EXPRESSION "Assertion|Sanitizer|terminate called")
+set_tests_properties(skeinlang_config_missing_key PROPERTIES PASS_REGULAR_EXPRESSION "config_keys.skein:5:43: [[]\"num_hidden_layers\"[]] needs a map with that key, got map [{] scale, layers, tie, ... [}]: it has no key \"num_hidden_layers\" [(]its keys: \"scale\", \"layers\", \"tie\", \"unused\", \"name\"[)]" FAIL_REGULAR_EXPRESSION "Assertion|Sanitizer|terminate called")
 add_test(NAME skeinlang_config_field COMMAND skl run --bind cfg=${PROJECT_SOURCE_DIR}/tests/skeinlang/two_layers.json --bind field=${PROJECT_SOURCE_DIR}/tests/skeinlang/true.json ${PROJECT_SOURCE_DIR}/tests/skeinlang/config_keys.skein)
-set_tests_properties(skeinlang_config_field PROPERTIES PASS_REGULAR_EXPRESSION "config_keys.skein:5:25: a map has keys, not fields: read it with brackets, [[]\"scale\"[]]" FAIL_REGULAR_EXPRESSION "Assertion|Sanitizer|terminate called")
+set_tests_properties(skeinlang_config_field PROPERTIES PASS_REGULAR_EXPRESSION "config_keys.skein:5:31: .scale needs a record, got map [{] scale, layers, tie, ... [}]: a map has keys, not fields: read it with brackets, [[]\"scale\"[]]" FAIL_REGULAR_EXPRESSION "Assertion|Sanitizer|terminate called")
 # a compiled decode (round 73: sk_lang_compile / sk_lang_program_run through skl generate --state --position): a state carried between runs
 set(skl_decode --state c=f32[8] --position pos --tokens 1,2 --steps 4 ${PROJECT_SOURCE_DIR}/tests/skeinlang/running_sum.skein)
 add_test(NAME skeinlang_compiled_decode COMMAND skl generate --lower reference ${skl_decode})

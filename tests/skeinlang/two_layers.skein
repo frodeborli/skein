@@ -2,10 +2,10 @@
 // A checkpoint bound as a record (skl run --bind w=two_layers.safetensors --bind cfg=two_layers.json): two layers, each a product with a BFloat16 weight [3, 4] and one with a
 // weight [4, 3]. Round 72: ggml's plan, checking the graph before the weights' bytes were read, took every such weight for the first one (their
 // fold keys shared a null address): "a product of mismatched shapes" or ggml's GGML_ASSERT in ggml_reshape_4d. The result, as NumPy gives it
-// (exact in BFloat16 and Float32): [10.625, 10.625, 10.625, 0] times cfg["scale"], 0.5 (two_layers.json, bound as a map: keys by brackets, round 76) (tests/CMakeLists.txt: skeinlang_bind_checkpoint_*).
+// (exact in BFloat16 and Float32): [10.625, 10.625, 10.625, 0] times cfg["scale"], 0.5 (two_layers.json, bound as a map of boxes: keys by brackets, values taken out by bool(), int(), float(), round 76) (tests/CMakeLists.txt: skeinlang_bind_checkpoint_*).
 skein 1;
 (w, cfg) => {
     let x = f32(range(4)) + 1;
     foreach sequential (w.model.layers as l) { x = x.linear(f32(l.up.weight)).linear(f32(l.down.weight)); }
-    cfg["tie"] && cfg["layers"] == 2 && cfg["name"] == "two layers" ? x * cfg["scale"] : x
+    bool(cfg["tie"]) && int(cfg["layers"]) == 2 && cfg["name"] == "two layers" ? x * float(cfg["scale"]) : x
 }

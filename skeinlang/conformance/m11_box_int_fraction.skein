@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// int() takes a value out exactly: 28.5 has a fraction, an error at that line (round 76)
+//! bind cfg lib/boxes.json
+//! error build 6:14 int() needs an integer (or a float with no fraction), got box(float 28.5)
+skein 1;
+(cfg) => int(cfg["half"])
