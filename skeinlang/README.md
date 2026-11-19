@@ -38,6 +38,12 @@ The interpreter is slow and plain, meant to be obviously correct: it is the orac
   casts and so on.
 - The language itself is interpreted directly: foreach, yields, keyed yields and their `.sum/.max/.min/.put(n)`, reductions, `&`
   write-back through views, `sequential`, `merge`, broadcasting, `zip`, records, function values, and `if` expressions.
+- The checker desugars every `foreach` into its index form (round 75: `let #s = src; foreach (0 to #s.length - 1 as k) { let v = #s[k];
+  body }`, LANGUAGE.md "foreach"), and the interpreter runs that form: the element is `#s[k]` for the integer `k`.
+- Unused values (round 75): the checker marks lets and expression statements whose value nothing uses; the interpreter computes them
+  but drops their run errors (a name an unused value failed to compute is a run error only for other unused values).
+- Reading part of a foreach's result (round 75): a `let` of a pure loop holds it unbuilt; a reading form builds the loop over the rows it
+  reads (below, "Pushdown"); a filter's `first(k)` runs its elements in order until the k-th match.
 - Errors carry the phase (parse, load, build, run), the file, the line, the column and one sentence.
 
 **Merge check.** With `merge_check=true`:
@@ -90,6 +96,20 @@ Sharing the walk means the lowering reports the interpreter's load and build err
 - **`x[i]` and `take(x, i, axis:)`** (positions known or from the data) are a `take` along that axis. In a batched loop, an index
   that is an affine function `a * i + b` (a > 0) of the loop's position is a strided slice instead (round 74; `explain` counts both);
   other indices in batched loops gather the flattened tensor at element offsets.
+- **`a to b step c`** (round 75) is libskein's `arange`, never a constant list; as an index with `c > 0` it is a strided slice. A loop over
+  it is batched, the element an affine function of the loop's position.
+- **Bracket reductions** (round 75): `x[k] op= v` in a parallel loop on a variable from outside it keeps each contribution (key, value,
+  the condition of the ifs around it) and scatters them all into `x` once the outermost parallel loop of the reduction is built
+  (`scatter_add`, `scatter_max`, `scatter_min`, the masked contributions into a spare row).
+- **Pushdown** (round 75): reading part of a foreach's result builds only that part. A `let` of a pure foreach (no state, no `&`, one
+  unkeyed yield per element), of a block ending in a scan whose state is the block's, or of an element-wise call of such values is kept
+  unbuilt; `first`, `last`, `from`, `slice`, `x[i]`, `x[a to b]`, `x[ids]`, `firstElement` and `lastElement` of it build the loop over
+  the source's rows they read (a slice or a gather of the source), through chains; a scan its first k steps. `explain` lists each
+  ("first at 5:5 built 2 of 67108864 rows of the foreach at 4:14"); `pushdown=false` (`skl run --no-pushdown`) builds everything.
+  Measured (round 75, `runs/r75/pushdown/`): `exp(sin(x)) * sqrt(abs(x)) + tanh(x)` over 67108864 Float32, `first(2)`: a whole
+  `skl run` (load, build, run) takes about 1.0 s with pushdown and 1.9 s without on ggml-cuda, 0.9 to 1.2 s and 1.8 to 2.0 s on pjrt.
+- **Unused values** (round 75) are not outputs, so the graph does not compute them; their run checks are dropped, and an input only they
+  read is left out of the graph (it was a build failure).
 - **Run checks**: positions from the data, keys, `.put`'s duplicates and missing keys, and integer `%` by zero. These are extra outputs
   of the graph, read after the run; the first element that fails gives the interpreter's error, at its position.
 - **ggml placement**: a ggml device that can't run a step runs the graph placed over the device and the host (`reference:cpu`), with a
@@ -188,8 +208,10 @@ what the interpreter runs:
   the shapes stay static whatever `pos` is. It gives `{ out: [hq, t, dv], k, v }`, the new caches. Lowered: libskein's `attention_kv`
   (the positions layout, `cache_layout` 1);
 - `zerosLike(t)` (round 74): zeros of `t`'s shape and dtype.
+- `range(n) => 0 to n - 1;` (round 75: no longer built in), `linspace(a, b, count)`, `all(x, axis:)` and `any(x, axis:)` of Bool
+  tensors (all axes by default; all of nothing is true, any of nothing false).
 - Built in (C++, not definitions): `transpose(x)` (`x.T`), `length(x)` (`x.length`), `take`, `put`, `scatter`, `slice`, `argmax`,
-  `intdiv`, and the operators' canonical forms (`add`, `subtract`, … : LANGUAGE.md, "Syntax and its canonical forms"). `reshape(x,
+  `argmin`, `prod` (round 75), `intdiv` (`a \ b`), and the operators' canonical forms (`add`, `subtract`, … : LANGUAGE.md, "Syntax and its canonical forms"). `reshape(x,
   [sizes])` (one size may be -1), `permute(x, [axes])` and `concat([xs], axis)` (round 73) lower to libskein's reshape, permute_dims and
   concat.
 
@@ -284,11 +306,16 @@ indexing (one integer index along the first axis; `take`, `slice`, `.length`, `a
 yields passed on by statement loops, `argmax` and `intdiv`, no negative positions or axes, and creation functions with an explicit
 dtype. LANGUAGE.md has each.
 
+Round 75 (Frode, 2026-11-19): `a to b [step c]` as a primitive (an iota, never listed; `range` and `linspace` defined with it), `a \ b`
+for `intdiv`, no `for` (reserved) and every `foreach` desugared to iteration over `0 to n - 1` plus indexing, bracket assignment outside
+a parallel loop by its canonical form and inside one as a reduction into the position, `all`, `any`, `prod` and `argmin`, no `any` dtype
+word, the cost guarantee "reading part of a parallel foreach's result computes only that part", and unused values not computed.
+
 Open questions, with the conservative choice made:
 
 1. (Ranges among other indices, and the range desugaring under shadowing: gone with ranges.)
-2. **Reserved words with a meaning as `let` names** (`let std = 1;`, `let if = 1;`) are parse errors, not load errors; the other reserved
-   words are load errors.
+2. **Reserved words with a meaning as `let` names** (decided, round 75): a load error naming the word ("'if' is a reserved word"), as for
+   the other reserved words, wherever a name is declared.
 3. **Decode with a key/value cache** (decided, round 73): `sk_lang_compile()` keeps a lowered, planned program; the token loop stays in
    the host; the caches are an input and an output of a fixed capacity, the position a scalar input; attention over the cache masks by
    position (`attentionKv`), so shapes stay static. Lowered, `x[i] = v` of rows along the first axis is `update_slice` (one position known

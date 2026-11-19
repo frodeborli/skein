@@ -62,9 +62,12 @@ It reads like PHP and C: `let`, `foreach`, `yield`, `if`, `=>`, `[k => v]`-style
 - `inf`, `nan`, `pi` and `e` are standard-library constants (shadowable like other standard-library names), not reserved words.
   Run settings such as `deterministic`, `prefer` and `requireKernels` belong to the Project (the runtime), never to a recipe.
 - **Reserved words:** `let`, `true`, `false`, `foreach`, `yield`, `if`, `else`, `use`, `std`, which have a meaning, and `this`,
-  `interface`, `is`, `return`, `match`, `enum`, `const`, `null`, `extends`, `class`, `struct`, `new`, `break`, `continue`, kept for
-  later: using one of those as a name is a load error. Reserved words stay usable as field names after `.` and as record-literal keys
-  (`{ new: 1 }.new`). `as`, `sequential`, `merge` and `skein` are contextual: keywords only in a `foreach` head and in the version line.
+  `interface`, `is`, `return`, `match`, `enum`, `const`, `null`, `extends`, `class`, `struct`, `new`, `break`, `continue`, `for`, kept
+  for later (there is no `for` loop: `foreach (0 to n - 1 as i)` is the counting loop). Declaring one as a name (a `let`, a parameter, a
+  `foreach` binding, a function, a `use` list) is a load error that names it: "'if' is a reserved word: choose another name" (round 75:
+  the keywords were a syntax error there). Reserved words stay usable as field names after `.` and as record-literal keys
+  (`{ new: 1 }.new`). `as`, `sequential`, `merge` and `skein` are contextual: keywords only in a `foreach` head and in the version
+  line; `to` and `step` only after an operand (`a to b step c`), so a variable `step` and the method `x.step(2)` keep working.
 - **Nothing is negative where a position or an axis is meant** (Frode, 2026-11-19): positions start at 0 and axes run 0 .. rank - 1;
   nothing counts from the end. A position or an axis outside its range is one error kind, "out of bounds" ("position 7 is out of
   bounds for length 5", "axis 3 is out of bounds for a tensor of rank 3 (axes 0..2)"). The last axis is `x.shape.length - 1`, the
@@ -85,15 +88,19 @@ program declares (`std.max(x)` beside a `let max`).
 | `a && b`, `a \|\| b` | `std.logicalAnd(a, b)`, `std.logicalOr(a, b)` |
 | `-a`, `!a`, `~a` | `std.negative(a)`, `std.logicalNot(a)`, `std.bitwiseNot(a)` |
 | `c ? a : b` (a tensor condition) | `std.where(c, a, b)` |
+| `a \ b` | `std.intdiv(a, b)` (on the level of `*` and `/`) |
+| `a to b`, `a to b step c` | none: a primitive of the language, the integers from `a` (see "Ranges"); no function stands behind it |
 | `x[i]` | `std.take(x, i)` |
 | `x[i] = v` | `x = std.put(x, i, v)` (`x[i][j] = v` is `x = std.put(x, i, std.put(x[i], j, v))`) |
-| `x[i] op= v`, and `x[i] = x[i] op v`, `x[i] = maximum(x[i], v)` (either order) | `x = std.scatter(x, i, v, "op")`: duplicates of `i` combine |
+| `x[i] op= v` | `x = std.put(x, i, std.op(x[i], v))`: a position twice in `i` is `put`'s run error; nothing is combined |
+| `x[k] op= v`, `x[k] = x[k] op v`, `x[k] = maximum(x[k], v)` (either order) in a parallel `foreach`, `x` from outside it | a reduction into position `k` (see "Assigning through brackets"): duplicates combine, as keyed yields do |
+| `foreach (src as k => v) body` | `{ let s = src; foreach (0 to s.length - 1 as k) { let v = s[k]; body } }` (see "foreach") |
 | `s op= e` | `s = std.op(s, e)` (`+=` is `s = std.add(s, e)`) |
 | `x.f(a)` | `f(x, a)`: the `f` in scope |
 | `x.T`, `x.length`, `x.shape` | `std.transpose(x)`, `std.length(x)`, `x`'s sizes as an array |
 | `f32(x)` (a dtype name called) | the conversion to that dtype |
 
-The conformance suite has a case per form against its canonical form (`s34`, `s35`, `s36`).
+The conformance suite has a case per form against its canonical form (`s34`, `s35`, `s36`, `s49` for `\`, `s51` for `foreach`).
 
 ## Types
 
@@ -102,8 +109,8 @@ The conformance suite has a case per form against its canonical form (`s34`, `s3
   `i64`; a float meeting an integer tensor makes the result a float (`f64`). Numbers combined only with numbers stay numbers; where a
   number must become a tensor on its own it is `i64` (integers), `f64` (floats) or `bool`. Creation functions say their dtype:
   `zeros(shape, dtype: f32)`; there is no default (`zeros([3, 4, 5])` is a load error naming the missing dtype), and `zerosLike(t)` takes
-  `t`'s shape and dtype. `range(n)` is `i64`.
-- **`intdiv(a, b)`** divides integers, truncated toward zero (PHP's `intdiv`); by zero it is a run error.
+  `t`'s shape and dtype. `a to b` and `range(n)` are `i64`.
+- **`a \ b`** (`intdiv(a, b)`) divides integers, truncated toward zero (PHP's `intdiv`); by zero it is a run error.
 - **`%` is truncated** (C's `fmod`, PHP's `%`): the result has the sign of the left operand (`-7 % 3` is `-1`). Integer `%` by zero
   is a run error.
 
@@ -124,7 +131,8 @@ A number meets an annotation as it meets a tensor: `scale: f32` accepts a number
   check runs when building when sizes are known, otherwise once per run, and the error names the dimension and both sizes.
 - A dimension name is an integer value in the body (`sqrt(d)`, `zeros([64, d], dtype: f32)`). When the size is known at build time it is a constant;
   when it is only known at run time (a sequence length) it is a symbolic size, a run-time integer.
-- Lowercase in the type position must be a known type or family (`f32`, `f16`, `bf16`, `i8`, `u8`, `float`, `int`, `bool`, `any`);
+- Lowercase in the type position must be a known type or family (`f32`, `f16`, `bf16`, `i8`, `u8`, `float`, `int`, `bool`); no dtype at
+  all means any (`any` is not a dtype word: round 75);
   Capitalised is a type variable; lowercase names inside `[...]` are sizes. Sizes are integers usable in the body.
 - Functions are generic: one compiled version per dtype and rank combination met. Sizes stay symbolic, so `f32[16, 64]` and
   `f32[32, 64]` share a version; the compiler may additionally specialise on a size when measuring shows it pays (an optimisation that
@@ -145,6 +153,23 @@ A number meets an annotation as it meets a tensor: `scale: f32` accepts a number
 
 - `c ? a : b` with a Bool tensor condition is element-wise (NumPy's `where`): `a` and `b` are broadcast against `c`.
 
+## Ranges: a to b [step c]
+
+`a to b step c` is a primitive of the language (Frode, 2026-11-19), not sugar: no standard-library function stands behind it.
+
+- Its value is the `i64` tensor `a + k * c` for k = 0, 1, … while not past `b`: `b` is included only when it is exactly on the grid
+  (`1 to 10 step 3` is `[1, 4, 7, 10]`, `0 to 9 step 4` is `[0, 4, 8]`). The step is 1 by default.
+- **The sign of the step alone gives the direction**: there is no automatic -1. An end behind the start is empty (`5 to 4`, and
+  `0 to n - 1` for n = 0); `10 to 1 step -3` is `[10, 7, 4, 1]`.
+- `a`, `b` and `c` are integers known when the program is built. A float literal is a load error pointing to `linspace(a, b, count)`;
+  `step 0` is a load error when written, a build error when computed; an end that depends on the data is not lowered yet.
+- **Precedence**: below arithmetic and shifts, above the bitwise operators and comparison: `0 to n - 1` is `0 to (n - 1)` and
+  `0 to 3 < 2` is `(0 to 3) < 2`. `to` and `step` are contextual (above, "Reserved words").
+- Lowered, it is recognised symbolically as an iota (`arange`): it is never listed, so `(0 to 1000000000)[5]` builds no list. As an
+  index, `x[a to b step c]` with `c > 0` is a view of `x` (a strided slice), not a gather; a negative step gathers. A loop over it
+  (`foreach (0 to n - 1 as i) { yield x[2 * i + 1]; }`) is batched, and an affine index of its element is a strided slice (round 74).
+- The standard library builds on it: `range(n) => 0 to n - 1;` and `linspace(a, b, count)` (evenly spaced `f64`, both ends included).
+
 ## Indexing
 
 Brackets **select** along the first axis; they never compute new elements (Frode, 2026-11-19, superseding ranges, `...`, comma
@@ -155,6 +180,7 @@ tensor of any shape.
 |---|---|
 | `x[3]` | position 3 of the first axis (`x[3][4]`: then position 4 of what that gives) |
 | `x[x.length - 1]` | the last position; `x.length` is the size of the first axis |
+| `x[2 to 8 step 3]` | the positions of a range: a view (`x[8 to 2 step -2]`, a negative step, gathers) |
 | `x[rows]` | an integer tensor: those positions, in the index's shape (`x[[[0, 1], [4, 4]]]` is `[2, 2, …]`): a gather |
 | `take(x, i, axis: 1)` | the same along another axis; `x[i]` is `take(x, i)` |
 | `x.slice(start, count, axis: 0)` | `count` elements from `start`: `x.from(start).first(count)` |
@@ -171,11 +197,17 @@ tensor of any shape.
   `x.columns()`, `x.tiles(t)`.
 - A Bool inside brackets is an error suggesting `y.compress(mask)` or a filtering `foreach`; a predicate in brackets is a load error.
 - **Assigning through brackets** produces the updated value (in place when the old one is dead, like `&`): `cache[pos] = row;`,
-  `counts[tokens] += 1;`, `x[2 + range(2)] = 0;`. `x[idx] op= v` is a scatter with that operator, and so are `x[idx] = x[idx] op v` and
-  `x[idx] = maximum(x[idx], v)` (`minimum`, either order): duplicate indices **combine** (the histogram counts twice for a token seen
-  twice: NumPy's `np.add.at`, not its buffered `+=`). Plain `x[idx] = v` with duplicate indices is a run error in checked mode and
-  undefined in fast mode. Assignment never adds record fields.
-- Lowering: an index that is an affine function `a * i + b` of a batched loop's position (`foreach (range(n) as i) { yield x[2 * i + 1]; }`)
+  `x[2 + range(2)] = 0;`. Two rules (Frode, 2026-11-19):
+  - **Outside a parallel `foreach`**, a bracket assignment follows its canonical form: `x[i] op= v` is `x = std.put(x, i, std.op(x[i], v))`,
+    so a position twice in `i` is a run error, as with `put` and plain `x[i] = v`; nothing is combined (`r16`).
+  - **Inside a parallel `foreach`**, `x[k] op= v` on a variable declared outside the loop, with `op` one of `+ * & | ^`, and the
+    reduction shapes `x[k] = x[k] op v`, `x[k] = maximum(x[k], v)`, `x[k] = minimum(v, x[k])` (either order), is **a reduction into
+    position `k`**: contributions to one position combine, as keyed yields do (a histogram: `foreach (tokens as t) { counts[t] += 1; }`
+    counts a token seen twice twice, NumPy's `np.add.at`). Conditions and nested parallel loops take part; nothing else in the loop
+    may read `x`. Lowered, the contributions of all iterations are one scatter after the loop (`s50`, `i08`, `i15`). In a
+    `foreach sequential`, `x[k] op= v` is ordinary state, in order.
+  Assignment never adds record fields.
+- Lowering: an index that is an affine function `a * i + b` of a batched loop's position (`foreach (0 to n - 1 as i) { yield x[2 * i + 1]; }`)
   becomes a strided slice of `x`, not a gather (round 74); other indices are gathers.
 
 ## foreach
@@ -188,6 +220,21 @@ foreach (source as &x) { … }              // x is written back into source (a 
 foreach (zip(a, b, c) as i => [x, y, z]) { … }
 foreach sequential (source as x) { … }   // in order, element after element
 ```
+
+There is no `for` (it is reserved): every `foreach` is iteration over an index range plus indexing (Frode, 2026-11-19). The checker
+rewrites each one, hygienically, into the one loop form the interpreter and the lowering see:
+
+```
+foreach (src as k => v) body     is     { let #s = src; foreach (0 to #s.length - 1 as k) { let v = #s[k]; body } }
+```
+
+- `#s` and, without a key, `k` are names a program cannot write: they never collide with the program's names. `src` is evaluated once.
+- A `zip(a, b, …)` source is one collection whose element is the array of its parts' elements (`let [x, y] = #s[k]`); its lengths
+  were checked by `zip`. An array source indexes the array (the loop is then unrolled when lowered). A 0-d tensor source is an error.
+- With `&`, `v` is written back to `#s`'s place in the source variable at position `k` after the body.
+- An empty source gives an empty result of the source's dtype.
+- The conformance case `s51` puts each form (map, key, zip, rows, `&`, a reduction, nesting) beside its desugared form, written with
+  ordinary names.
 
 The body is always a block. A `foreach` produces exactly what it yields:
 
@@ -232,6 +279,16 @@ The body is always a block. A `foreach` produces exactly what it yields:
 - A loop that yields nothing for every element gives an empty tensor: shape `[0]` and the source's dtype (the element's shape is not
   known from no elements).
 - A body may both `yield` and update reductions (count what a filter dropped while yielding what it kept).
+- **Reading part of a parallel foreach's result computes only that part.** A cost guarantee (Frode, 2026-11-19): `xs.first(2)` of
+  `let ys = foreach (xs as x) { yield f(x); };` computes `f` of two elements, whatever the length of `xs`. It holds for every reading
+  form: views (`first`, `last`, `from`, `slice`, `x[i]`, `x[a to b]`, `firstElement`, `lastElement`) and gathers (`x[ids]`), through
+  chains of stateless loops (`foreach` over such a result) and element-wise operations with scalars (`ys * 3`); a scan (`foreach
+  sequential` whose state is a block's own: `{ let s = 0; foreach sequential (…) { s = …; yield s; } }`) computes its first k steps;
+  a filter's `first(k)` computes the condition only up to the k-th match (interpreted; lowered, a filter's length depends on the data
+  and its `first` is not lowered yet). The rows not read are not computed, so their run errors do not occur (`s53`, `s54`). A loop
+  that reads its element's position (`as i =>`) is pushed down for a prefix only; anything else (a loop with state, a reduction of the
+  whole, a second use) computes the whole result once. `explain()` lists each part read ("first at 5:5 built 2 of 67108864 rows of
+  the foreach at 4:14").
 - **`foreach` is parallel.** Its elements may run in any order, at the same time. **State** is a variable declared before the loop and
   assigned in the body; three kinds:
   - **a reduction**, allowed in a parallel loop, recognised from its shape alone (Frode, 2026-11-19; there is no `max=` or `min=`):
@@ -341,7 +398,7 @@ These rules come from Markini (`~/dev/markini/docs/SEMANTICS.md`), adapted to a 
   - `use` cycles are load errors, detected over the import graph before anything is evaluated.
   - Work that genuinely needs an open-ended loop (generation until an end token, iteration until convergence) belongs to the host:
     the binding loops and calls the recipe, or uses a `Callback`. A recipe can iterate a bounded number of times
-    (`foreach sequential (range(maxSteps))`).
+    (`foreach sequential (0 to maxSteps - 1 as step)`).
 - **Everything is pure.** An expression's value depends only on its inputs: no I/O, no clock, no hidden state. Random numbers take an
   explicit key (Philox), so they are pure too. The compiler may therefore merge equal subexpressions, cache built graphs and reorder
   independent work freely. The only impure nodes are the binding's `Callback`s: each node records whether it calls one, and those are
@@ -361,6 +418,12 @@ These rules come from Markini (`~/dev/markini/docs/SEMANTICS.md`), adapted to a 
 
   Markini reports evaluation errors only when the faulty part is read; SkeinLang checks every function at load, used or not, so a
   recipe that loads has no syntax or structure errors waiting in an unused corner.
+- **Unused values are not computed, and their run errors do not occur** (Frode, 2026-11-19); load and build errors are always reported.
+  A `let` none of whose names is read by something used (the block's value, or a statement that is used, through any chain of such
+  lets) and an expression statement without an effect are unused. Statements with an effect (an assignment, a `yield`, a `&` loop, a
+  bracket reduction) are used. `let bad = x[10];` beside `x.sum()` is no error (`s52`); `let bad = nowhere;` still is (`l64`), and so
+  is a shape mismatch (`b26`). Lowered, an unused value is not an output, so the graph does not compute it, and an input that only
+  unused values read is not one of the graph's inputs.
 
 ## Behaviour to know
 
@@ -411,10 +474,13 @@ Reductions keep their names: `sum(x)`, `max(x, axis: 1)`, `min(x)`, `mean(x)` re
 `.min(n)`, `.put(n)`. The element-wise maximum and minimum of two values are `maximum(a, b)` and `minimum(a, b)` (NumPy's names; NaN
 propagates); `max(a, b)` of two values is a build error pointing at `maximum`. `sum` has no element-wise form (`+` is one).
 `argmax(x, axis:)` is the first position of the largest along an axis (the last axis by default), `i64`; a NaN counts as the largest
-(NumPy's).
+(NumPy's). `argmin(x, axis:)` is the first position of the smallest (a NaN first too). `prod(x, axis:)` multiplies. `all(x, axis:)` and
+`any(x, axis:)` of a Bool tensor are standard-library definitions (`all(x) => sum(i64(!x)) == 0`, `any(x) => sum(i64(x)) > 0`, over all
+axes by default: `axis: 0 to x.shape.length - 1`; a reduction's `axis:` takes an array of axes or such an integer range): all of nothing
+is true, any of nothing false (`s48`).
 
 The core hand-writes only what has nothing simpler underneath: element-wise arithmetic, comparisons and select, bit operations, casts and
-bitcast, `sqrt` and `exp2`/`log2`, gather (computed indexing), scatter with a combine rule, `range`, constants, and sorting (`sort`,
+bitcast, `sqrt` and `exp2`/`log2`, gather (computed indexing), scatter with a combine rule, ranges (`a to b`), constants, and sorting (`sort`,
 `topk`). Everything else is a SkeinLang definition in the standard library (always available, no import): reductions, scans, matmul,
 convolution, pooling, norms, softmax, attention (flash included), rope, losses, quantisation formats, random numbers (Philox),
 `exp`/`tanh`/`erf`.
