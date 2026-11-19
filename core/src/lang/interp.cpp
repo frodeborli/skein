@@ -183,7 +183,7 @@ struct KeyedItem;
 struct Lazy;
 
 struct Value {
-	enum T { Void, Num, Boolw, Tensor, Str, Arr, Rec, Fn, Keyed, Zip, DType, Later } t = Void;
+	enum T { Void, Num, Boolw, Tensor, Str, Arr, Rec, Fn, Keyed, Zip, DType, Later, Map } t = Void;
 	bool isint = false;
 	bool big = false;           /* an integer literal above i64 (i holds its 64 bits): it meets only u64 */
 	int64_t i = 0;
@@ -193,11 +193,10 @@ struct Value {
 	std::string str;
 	int dt = -1;
 	std::shared_ptr<const std::vector<Value>> arr;                               /* Arr, Zip */
-	std::shared_ptr<const std::vector<std::pair<std::string, Value>>> rec;       /* Rec */
+	std::shared_ptr<const std::vector<std::pair<std::string, Value>>> rec;       /* Rec; Map: its entries, in insertion order (read only by Interp::map_get, map_keys) */
 	std::shared_ptr<const Closure> fn;
 	std::shared_ptr<const std::vector<KeyedItem>> keyed;
 	std::shared_ptr<Lazy> lazy;                                                  /* Later: a value not built yet (Interp::eval_lazy) */
-	std::shared_ptr<const std::string> map;                                      /* Rec: a map read from this file (a config): keys by brackets */
 
 	static Value num_i(int64_t v) { Value x; x.t = Num; x.isint = true; x.i = v; x.d = (double)v; return x; }
 	static Value num_d(double v) { Value x; x.t = Num; x.d = v; return x; }
@@ -221,7 +220,7 @@ const char *kind_name(const Value &v)
 	switch (v.t) {
 	case Value::Void: return "no value"; case Value::Num: return "a number"; case Value::Boolw: return "a bool"; case Value::Tensor: return "a tensor";
 	case Value::Str: return "a string"; case Value::Arr: return "an array"; case Value::Rec: return "a record"; case Value::Fn: return "a function";
-	case Value::Keyed: return "keyed yields"; case Value::Zip: return "a zip"; case Value::DType: return "a dtype"; case Value::Later: return "a value";
+	case Value::Keyed: return "keyed yields"; case Value::Zip: return "a zip"; case Value::DType: return "a dtype"; case Value::Later: return "a value"; case Value::Map: return "a map";
 	}
 	return "?";
 }
@@ -1168,6 +1167,7 @@ struct Interp {
 		}
 		if (f == "slice") { only(at, f, a, 3, 3, { "axis" }); return slice(at, a); }
 		if (f == "length") { only(at, f, a, 1, 1, {}); return length(at, a.pos[0]); }
+		if (f == "keys") { only(at, f, a, 1, 1, {}); return map_keys(at, a.pos[0]); }
 		if (f == "transpose") { only(at, f, a, 1, 1, {}); return transpose(at, a.pos[0]); }
 		static const std::map<std::string, const char *> unary = {
 			{ "exp", "exp" }, { "log", "log" }, { "sqrt", "sqrt" }, { "sin", "sin" }, { "cos", "cos" }, { "tanh", "tanh" }, { "erf", "erf" }, { "sigmoid", "sigmoid" },
@@ -1802,11 +1802,7 @@ struct Interp {
 	}
 	Value take(Node *at, const Value &x, const Value &i, Args &a)
 	{
-		if (x.t == Value::Rec && x.map) {   /* m["key"] of a map (a config) */
-			if (i.t != Value::Str) fail("build", at, "a map read from " + *x.map + " is read by a string key, got " + describe(i));
-			for (auto &kv : *x.rec) if (kv.first == i.str) return kv.second;
-			fail("build", at, "the key \"" + i.str + "\" is missing in " + *x.map);
-		}
+		if (x.t == Value::Map) return map_get(at, x, i);
 		if (i.t == Value::Str) fail("build", at, std::string("a string key reads a map (a config read from a file); this is ") + kind_name(x) + (x.t == Value::Rec ? " (a record's fields are read with .)" : ""));
 		if (x.t == Value::Zip) {   /* (a foreach's element of zip(...): the array of the parts' elements) */
 			std::vector<Value> e;
@@ -2024,7 +2020,7 @@ struct Interp {
 
 	Value get_field(Node *at, const Value &r, const std::string &f)
 	{
-		if (r.t == Value::Rec && r.map) fail("build", at, "a map read from " + *r.map + " has keys, not fields: read it with brackets, [\"" + f + "\"]");
+		if (r.t == Value::Map) fail("build", at, "a map has keys, not fields: read it with brackets, [\"" + f + "\"]");
 		if (r.t == Value::Rec) { for (auto &kv : *r.rec) if (kv.first == f) return kv.second; fail("build", at, "the record has no field '" + f + "'"); }
 		fail("build", at, std::string("cannot read the field '") + f + "' of " + kind_name(r));
 	}
@@ -3021,7 +3017,7 @@ struct Interp {
 			if (a.arr->size() != b.arr->size()) return false;
 			for (size_t i = 0; i < a.arr->size(); i++) if (!same((*a.arr)[i], (*b.arr)[i])) return false;
 			return true;
-		case Value::Rec:
+		case Value::Map: case Value::Rec:
 			if (a.rec == b.rec) return true;
 			if (a.rec->size() != b.rec->size()) return false;
 			for (size_t i = 0; i < a.rec->size(); i++) if ((*a.rec)[i].first != (*b.rec)[i].first || !same((*a.rec)[i].second, (*b.rec)[i].second)) return false;
@@ -4009,18 +4005,51 @@ struct Interp {
 
 	/* ---- inputs bound to files (RunOptions::binds) ---- */
 
-	Value json_value(const skj *v, const std::shared_ptr<const std::string> &file)
+	/* ---- maps (round 76): string keys in insertion order, values of any kind; built when the program is (a config read from a file). The
+	 * interface is narrow, m["key"] and keys(m), so the inside can become buffer-backed. A map is plain data: it does not know where it
+	 * came from (a host that bound a file names it when it reports the error) ---- */
+	static size_t edits(const std::string &a, const std::string &b)
+	{
+		std::vector<size_t> d(b.size() + 1);
+		for (size_t j = 0; j <= b.size(); j++) d[j] = j;
+		for (size_t i = 1; i <= a.size(); i++) {
+			size_t prev = d[0]; d[0] = i;
+			for (size_t j = 1; j <= b.size(); j++) { size_t t = d[j]; d[j] = std::min({ d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] != b[j - 1]) }); prev = t; }
+		}
+		return d[b.size()];
+	}
+	Value map_get(const Node *at, const Value &m, const Value &k)
+	{
+		if (k.t != Value::Str) fail("build", at, "a map is read by a string key, got " + describe(k));
+		for (auto &kv : *m.rec) if (kv.first == k.str) return kv.second;
+		std::string best; size_t bd = SIZE_MAX;
+		for (auto &kv : *m.rec) { size_t e = edits(k.str, kv.first); if (e < bd) { bd = e; best = kv.first; } }
+		std::string hint;
+		if (!best.empty() && bd <= std::max<size_t>(2, k.str.size() / 3)) hint = " (did you mean \"" + best + "\"?)";
+		else if (m.rec->empty()) hint = " (it has no keys)";
+		else { hint = " (its keys: "; size_t n = 0; for (auto &kv : *m.rec) { if (n == 5) { hint += ", ..."; break; } hint += (n++ ? ", \"" : "\"") + kv.first + "\""; } hint += ")"; }
+		fail("build", at, "the map has no key \"" + k.str + "\"" + hint);
+	}
+	Value map_keys(const Node *at, const Value &m)
+	{
+		if (m.t != Value::Map) fail("build", at, "keys() takes a map, got " + describe(m) + (m.t == Value::Rec ? " (a record's fields are fixed by its literal)" : ""));
+		std::vector<Value> ks;
+		for (auto &kv : *m.rec) { Value s; s.t = Value::Str; s.str = kv.first; ks.push_back(s); }
+		return Value::array(ks);
+	}
+
+	Value json_value(const skj *v)
 	{
 		switch (v->kind) {
 		case SKJ_BOOL: return Value::boolean(v->b);
 		case SKJ_NUM: return v->num == std::floor(v->num) && std::fabs(v->num) < 9007199254740992.0 ? Value::num_i((int64_t)v->num) : Value::num_d(v->num);
 		case SKJ_STR: { Value x; x.t = Value::Str; x.str = v->str ? v->str : ""; return x; }
-		case SKJ_ARR: { std::vector<Value> a; for (const skj *c = v->child; c; c = c->next) if (c->kind != SKJ_NULL) a.push_back(json_value(c, file)); return Value::array(a); }
+		case SKJ_ARR: { std::vector<Value> a; for (const skj *c = v->child; c; c = c->next) if (c->kind != SKJ_NULL) a.push_back(json_value(c)); return Value::array(a); }
 		case SKJ_OBJ: {   /* a map: its keys read by brackets, cfg["num_hidden_layers"] (round 76) */
 			std::vector<std::pair<std::string, Value>> r;
-			for (const skj *c = v->child; c; c = c->next) if (c->kind != SKJ_NULL && c->key) r.push_back({ c->key, json_value(c, file) });
+			for (const skj *c = v->child; c; c = c->next) if (c->kind != SKJ_NULL && c->key) r.push_back({ c->key, json_value(c) });
 			Value m = Value::record(r);
-			m.map = file;
+			m.t = Value::Map;
 			return m;
 		}
 		default: return Value();
@@ -4053,7 +4082,7 @@ struct Interp {
 			if (!tf::read_file(path, text)) bad("cannot read it");
 			tf::Json j;
 			if (!j.parse(text.c_str())) bad("not JSON");
-			return json_value(j.v, std::make_shared<const std::string>(path));
+			return json_value(j.v);
 		}
 		sk_graph *g = nullptr;
 		if (sk_load(ctx, path.c_str(), nullptr, 0, &g) != SK_OK) bad(sk_last_error()->message ? sk_last_error()->message : "cannot load it");

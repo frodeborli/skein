@@ -1,0 +1,1 @@
+{"zeta": 1, "hidden_size": 8, "alpha": true, "rope_scaling": {"factor": 4.0, "type": "linear"}, "layer_types": ["full", "sliding"]}

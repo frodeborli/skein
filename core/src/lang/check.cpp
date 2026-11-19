@@ -37,7 +37,7 @@ static const std::set<std::string> &builtins()
 		/* reductions (and, with a keyed foreach, its reduction by key) */
 		"sum", "max", "min", "mean", "prod", "put", "argmax", "argmin",
 		/* construction */
-		"zeros", "zip", "bitcast", "#count", "equals", "assert",
+		"zeros", "zip", "bitcast", "#count", "equals", "assert", "keys",
 		/* selections and views (along an axis: the first by default) */
 		"take", "scatter", "slice", "length", "transpose", "rows", "columns", "tiles", "first", "last", "from", "firstElement", "lastElement",
 		"reverse", "step", "unsqueeze", "compress", "broadcastTo", "reshape", "permute", "concat",
@@ -381,11 +381,38 @@ struct Checker {
 		return x;
 	}
 
+	/* a record's fields where the checker knows them (round 76): a record literal, a let of one (or of a known record's field), a known
+	 * record's field; records have the fields of their literal, so x.f of another field is a load error (null: not known here) */
+	Node *record_of(Node *e, int depth = 0)
+	{
+		if (!e || depth > 16) return nullptr;
+		if (e->k == K::Record) return e;
+		if (e->k == K::Name) {
+			Decl *d = lookup(e->s, nullptr);
+			if (!d || d->kind != Decl::Local || !d->node || d->node->k != K::Let || !d->node->binds.empty()) return nullptr;
+			return record_of(d->node->x, depth + 1);
+		}
+		if (e->k == K::Field) {
+			Node *r = record_of(e->x, depth + 1);
+			if (r) for (Node *fi : r->v) if (fi->s == e->s) return record_of(fi->x, depth + 1);
+		}
+		return nullptr;
+	}
+	void field_known(Node *n, bool assigning)
+	{
+		Node *r = record_of(n->x);
+		if (!r) return;
+		std::string have;
+		for (Node *fi : r->v) { if (fi->s == n->s) return; have += (have.empty() ? "" : ", ") + fi->s; }
+		err(n, "the record has no field '" + n->s + "' (its fields: " + (have.empty() ? "none" : have) + ")" + (assigning ? "; assignment does not add fields" : ""));
+	}
+
 	void assign(Node *n)
 	{
 		if (keyed_reduction(n)) return;
 		desugar_assign(n);
 		ex(n->y, true);
+		for (Node *t = n->x; t && (t->k == K::Field || t->k == K::Index); t = t->x) if (t->k == K::Field) { field_known(t, true); break; }
 		bool plain;
 		Node *b = target_base(n->x, plain);
 		if (!b) return;
@@ -766,7 +793,7 @@ struct Checker {
 		case K::Assign: assign(n); break;
 		case K::Lambda: function_body(n); break;
 		case K::Foreach: foreach(n, used, keyed_ok); break;
-		case K::Field: ex(n->x, true); break;
+		case K::Field: ex(n->x, true); field_known(n, false); break;
 		case K::Index:
 			if (n->y && n->y->k == K::Lambda) {
 				err(n->y, "brackets take one integer index; a predicate selects nothing (filter with foreach (x as v) { if (...) { yield v; } })");

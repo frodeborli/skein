@@ -1,0 +1,4 @@
+output n i64 0 : 5
+output first bool 0 : 1
+output last bool 0 : 1
+output inner i64 0 : 2

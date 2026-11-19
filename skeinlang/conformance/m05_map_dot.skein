@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a dot on a map is an error: maps have keys, not fields
+//! bind cfg lib/config.json
+//! error build 6:10 a map has keys, not fields: read it with brackets, ["zeta"]
+skein 1;
+(cfg) => cfg.zeta

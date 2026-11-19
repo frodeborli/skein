@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a record is read by its fields, not by string keys
+//! error build 5:10 a string key reads a map
+skein 1;
+{ a: 1 }["a"]

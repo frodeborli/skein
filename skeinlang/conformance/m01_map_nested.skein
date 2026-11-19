@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a config read from a file is a map (round 76): keys by brackets; nested JSON gives nested maps; lists stay lists
+//! bind cfg lib/config.json
+//! expect = {"h": np.float32(16), "f": np.float32(4), "t": np.bool_(True), "l": np.bool_(True)}
+skein 1;
+(cfg) => { h: f32(cfg["hidden_size"]) * 2, f: f32(cfg["rope_scaling"]["factor"]), t: cfg["alpha"] && cfg["rope_scaling"]["type"] == "linear",
+  l: cfg["layer_types"][1] == "sliding" }
