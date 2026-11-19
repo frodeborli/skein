@@ -831,8 +831,8 @@ SK_API sk_status sk_node_register(sk_context *ctx, const char *address, const ch
 SK_API sk_status sk_node_unregister(sk_context *ctx, const char *address);   /* not implemented in 0.1 */
 
 /* ===================================================================================================================
- * SkeinLang: EXPERIMENTAL. The reference interpreter of skeinlang/LANGUAGE.md (version 1, a draft): slow, plain, the oracle for a
- * later lowering. These entry points may change or go away; the API the bindings get is not decided yet.
+ * SkeinLang: EXPERIMENTAL. The reference interpreter of skeinlang/LANGUAGE.md (version 1, a draft): slow, plain, the oracle; and a
+ * first lowering onto libskein's expression graphs. These entry points may change or go away; the API the bindings get is not decided yet.
  * =================================================================================================================== */
 
 typedef struct sk_lang_tensor {
@@ -849,7 +849,11 @@ SK_API sk_status sk_lang_check(const char *path, const char *source, size_t len,
  * name. The outputs are the value's tensors (allocated; sk_lang_free_outputs): "" for a single value, the field names of a record ("a",
  * "a.b"), "0", "1" ... for an array's elements; numbers and bools become 0-d tensors (Int64, Float64, Bool). options: "merge_check=true"
  * also runs every parallel loop with a merge rule split into chunks and checks the result against the in-order one, and the initial state
- * as the rule's identity. On an error (phase parse, load, build or run, with its file, line and column): SK_E_VALUE, the diagnostics in
+ * as the rule's identity. "lower=<target>" lowers the program onto libskein's expressions instead (a parallel foreach batched, a sequential
+ * one or one with a merge rule an sk_scan, ifs on data selected) and runs it as one graph on the target: "reference", "pjrt" or a ggml
+ * device ("ggml-cuda:0" ...; when that device can't run every step, the graph is placed over it and reference:cpu, and json_out has a
+ * warning that says so); its checks of the data (positions, keys, put) run with it. What can't be lowered yet is a build error that
+ * starts "not lowered yet". On an error (phase parse, load, build or run, with its file, line and column): SK_E_VALUE, the diagnostics in
  * json_out as for sk_lang_check. */
 SK_API sk_status sk_lang_run(const char *path, const char *source, size_t len, const sk_lang_tensor *inputs, size_t ninputs,
                              const char *const *options, size_t noptions, sk_lang_tensor **outputs, size_t *noutputs, char **json_out);

@@ -112,6 +112,7 @@ struct HostTensor {
 };
 struct RunOptions {
 	bool merge_check = false;       /* run every loop with a merge rule also split into chunks, and check the identity */
+	std::string lower;              /* not empty: lower the program onto libskein's graphs and run it there ("reference", "pjrt", a ggml device) */
 };
 /* throws Error */
 std::vector<std::pair<std::string, HostTensor>> run(Module &m, const std::vector<std::pair<std::string, HostTensor>> &inputs, const RunOptions &opt);

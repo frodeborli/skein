@@ -120,7 +120,8 @@ SK_API sk_status sk_lang_run(const char *path, const char *source, size_t len, c
 		std::string o = options[i] ? options[i] : "";
 		if (o == "merge_check=true" || o == "merge_check=1") opt.merge_check = true;
 		else if (o == "merge_check=false" || o == "merge_check=0") opt.merge_check = false;
-		else return fail(SK_E_INVALID_ARGUMENT, "sk_lang_run(): unknown option '%s' (merge_check=true|false)", o.c_str());
+		else if (o.compare(0, 6, "lower=") == 0) opt.lower = o.substr(6);
+		else return fail(SK_E_INVALID_ARGUMENT, "sk_lang_run(): unknown option '%s' (merge_check=true|false, lower=<target>)", o.c_str());
 	}
 	std::vector<std::pair<std::string, HostTensor>> in;
 	for (size_t i = 0; i < ninputs; i++) {
@@ -136,6 +137,7 @@ SK_API sk_status sk_lang_run(const char *path, const char *source, size_t len, c
 		diags = m->diags;
 		if (!m->failed()) {
 			std::vector<std::pair<std::string, HostTensor>> out = run(*m, in, opt);
+			diags = m->diags;
 			sk_lang_tensor *o = (sk_lang_tensor *)calloc(out.size() ? out.size() : 1, sizeof *o);
 			for (size_t i = 0; i < out.size(); i++) { o[i].name = dup(out[i].first); o[i].tensor = to_dl(out[i].second); }
 			*outputs = o; *noutputs = out.size();

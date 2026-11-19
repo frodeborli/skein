@@ -3,7 +3,7 @@
 # usage: tools/asan.sh [build dir (default $BUILD-asan, /tmp/skein-build-asan)] [test dir]   - builds everything with AddressSanitizer/UBSan (libskein, plugins, ext-buffers, php-skein, the
 # test extension) and runs the phpt suite with libasan preloaded into an uninstrumented PHP (USE_ZEND_ALLOC=0: every allocation is a malloc,
 # so LeakSanitizer sees it). Reports go to <build dir>/asan/; any report that names skein code fails. Also runs the C smoke test and SkeinLang's
-# conformance suite (tools/skl).
+# conformance suite (tools/skl), interpreted and lowered onto the reference backend.
 # RUNNER=run-phpt-ggml.sh runs the ggml plugin's suite instead of the core one (CMAKE_ARGS selects the plugins to build).
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -17,6 +17,8 @@ export LSAN_OPTIONS="suppressions=$here/tools/lsan.supp"
 "$b/cmake/tests/core_smoke"
 "$b/cmake/tests/skl" test "$here/skeinlang/conformance" >"$b/skl-conformance.out" || { grep -v "^ok" "$b/skl-conformance.out"; exit 1; }
 tail -1 "$b/skl-conformance.out"
+"$b/cmake/tests/skl" test --lower reference "$here/skeinlang/conformance" >"$b/skl-lowered.out" || { grep "^FAIL" "$b/skl-lowered.out"; exit 1; }
+tail -10 "$b/skl-lowered.out" | grep "^lowered"
 export USE_ZEND_ALLOC=0 ZEND_DONT_UNLOAD_MODULES=1
 export LD_PRELOAD="$(gcc -print-file-name=libasan.so) $(gcc -print-file-name=libubsan.so)"
 status=0

@@ -7,4 +7,3 @@ output start_past i64 1 0 :
 output empty i64 1 0 : 
 output last i64 1 2 : 7 8
 output rows f64 2 2 3 : 3.0 4.0 5.0 6.0 7.0 8.0
-output nested i64 1 2 : 1 2

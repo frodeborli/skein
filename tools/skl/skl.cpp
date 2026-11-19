@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/* skl: SkeinLang's reference interpreter from the command line (libskein's experimental sk_lang_* entry points).
+/* skl: SkeinLang's reference interpreter and its lowering from the command line (libskein's experimental sk_lang_* entry points).
  *
- *   skl check <file.skein>                 parse and load-phase diagnostics; exit 1 on an error
- *   skl run [--merge-check] <file.skein>   run a script without inputs and print its outputs
- *   skl test <dir> [name ...]              the conformance suite (skeinlang/conformance): every case, the merge check on
+ *   skl check <file.skein>                                  parse and load-phase diagnostics; exit 1 on an error
+ *   skl run [--merge-check] [--lower <target>] <file.skein> run a script without inputs and print its outputs
+ *   skl test [--lower <target>] <dir> [name ...]            the conformance suite (skeinlang/conformance): every case, the merge check on
+ *
+ * A target is "reference", "pjrt" or a ggml device ("ggml-cpu:0", "ggml-cuda:0", "ggml-vulkan:0", "ggml-metal:0"). With --lower, each case
+ * also runs lowered onto libskein's graphs on that target and is compared with the interpreter (the oracle): the same outputs (floats
+ * within the merge check's tolerance: relative 1e-9 Float64, 1e-4 Float32, 1e-2 16-bit, of the larger value plus the largest magnitude;
+ * integers and Bools exactly), or an error of the same phase at the same position. A case the lowering can't build yet ("not lowered
+ * yet: ..." build errors) is counted per construct, not failed; so are the cases whose error is the merge check's (the interpreter's
+ * checked mode: the lowering runs a merge loop in order).
  *
  * A conformance case is a .skein file with directives in comments that start with //!:
  *   //! error <phase> <line>:<column> <text>   the case must fail in that phase, at that position, with a message containing the text
@@ -142,6 +149,61 @@ void print_outputs(sk_lang_tensor *o, size_t n)
 	}
 }
 
+struct Run { sk_status st = SK_OK; std::string msg; sk_lang_tensor *out = nullptr; size_t nout = 0; bool split = false; };
+Run run_script(const std::string &path, const std::string &src, std::vector<sk_lang_tensor> &in, const std::string &lower)
+{
+	Run r;
+	std::string lo = "lower=" + lower;
+	const char *opts[] = { "merge_check=true", lo.c_str() };
+	char *json = nullptr;
+	r.st = sk_lang_run(path.c_str(), src.data(), src.size(), in.data(), in.size(), opts, lower.empty() ? 1 : 2, &r.out, &r.nout, &json);
+	if (json && strstr(json, "ran partly on reference:cpu")) r.split = true;
+	sk_free_string(json);
+	if (r.st != SK_OK) r.msg = sk_last_error()->message ? sk_last_error()->message : "";
+	return r;
+}
+
+/* the lowered run against the interpreter's */
+std::string compare(const Run &want, const Run &got)
+{
+	if (want.st != SK_OK) {
+		if (got.st == SK_OK) return "the interpreter fails (" + want.msg + "), the lowered program runs";
+		/* "<phase> error: <file>:<line>:<col>: ": the same phase and position */
+		size_t a = want.msg.find(": ", want.msg.find(" error: ") + 8), b = got.msg.find(": ", got.msg.find(" error: ") + 8);
+		std::string wp = want.msg.substr(0, want.msg.find(' ')), gp = got.msg.substr(0, got.msg.find(' '));
+		auto pos = [](const std::string &m, size_t end) { size_t c = m.rfind(':', end - 1); c = m.rfind(':', c - 1); return m.substr(c, end - c); };
+		if (wp != gp || a == std::string::npos || b == std::string::npos || pos(want.msg, a) != pos(got.msg, b))
+			return "the interpreter: " + want.msg + "; lowered: " + got.msg;
+		return "";
+	}
+	if (got.st != SK_OK) return "lowered: " + got.msg;
+	if (want.nout != got.nout) return "the interpreter gives " + std::to_string(want.nout) + " outputs, the lowered program " + std::to_string(got.nout);
+	for (size_t i = 0; i < want.nout; i++) {
+		const DLTensor &x = want.out[i].tensor->dl_tensor, &y = got.out[i].tensor->dl_tensor;
+		std::string nm = *want.out[i].name ? std::string("'") + want.out[i].name + "'" : "the value";
+		if (strcmp(want.out[i].name, got.out[i].name)) return std::string("output ") + want.out[i].name + " is " + got.out[i].name + " lowered";
+		sk_dtype dx, dy;
+		sk_dtype_from_dlpack(x.dtype, &dx); sk_dtype_from_dlpack(y.dtype, &dy);
+		if (dx != dy) return nm + " is " + dtype_name(dx) + ", lowered " + dtype_name(dy);
+		if (x.ndim != y.ndim || !std::equal(x.shape, x.shape + x.ndim, y.shape)) return nm + ": the lowered shape differs";
+		int64_t n = 1;
+		for (int k = 0; k < x.ndim; k++) n *= x.shape[k];
+		double rt = dx == SK_FLOAT64 ? 1e-9 : dx == SK_FLOAT32 ? 1e-4 : 1e-2, big = 0;
+		if (is_float(dx)) for (int64_t k = 0; k < n; k++) { double v = std::fabs(value_at(want.out[i].tensor, k, nullptr)); if (std::isfinite(v)) big = std::max(big, v); }
+		for (int64_t k = 0; k < n; k++) {
+			int64_t iu, iw;
+			double u = value_at(want.out[i].tensor, k, &iu), w = value_at(got.out[i].tensor, k, &iw);
+			bool ok = is_float(dx) ? (std::isnan(u) && std::isnan(w)) || u == w || std::fabs(u - w) <= rt * (std::max(std::fabs(u), std::fabs(w)) + big) : iu == iw;
+			if (!ok) { char b[200]; snprintf(b, sizeof b, "%s element %lld is %.17g, lowered %.17g", nm.c_str(), (long long)k, u, w); return b; }
+		}
+	}
+	return "";
+}
+
+std::string g_lower;
+std::map<std::string, int> g_not_lowered;
+int g_interp_only = 0, g_not_lowered_cases = 0, g_split = 0;
+
 /* one conformance case: "" when it passes, else why not */
 std::string run_case(const std::string &path)
 {
@@ -187,21 +249,36 @@ std::string run_case(const std::string &path)
 	}
 	std::vector<sk_lang_tensor> in;
 	for (auto &i : inputs) in.push_back({ i.first.c_str(), to_dl(i.second) });
-	const char *opts[] = { "merge_check=true" };
-	sk_lang_tensor *out = nullptr;
-	size_t nout = 0;
-	char *json = nullptr;
 	std::string rs = read_file(run_path);
 	if (rs.empty()) return "cannot read " + run_path;
-	sk_status st = sk_lang_run(run_path.c_str(), rs.data(), rs.size(), in.data(), in.size(), opts, 1, &out, &nout, &json);
+	Run ir = run_script(run_path, rs, in, "");
+	if (!g_lower.empty()) {   /* the lowered program against the interpreter */
+		Run lr = run_script(run_path, rs, in, g_lower);
+		for (auto &t : in) t.tensor->deleter(t.tensor);
+		std::string why;
+		size_t nl = lr.msg.find("not lowered yet: ");
+		if (ir.st != SK_OK && ir.msg.find("the merge rule for") != std::string::npos) { g_interp_only++; why = "~interpreter only (the merge check)"; }
+		else if (lr.st != SK_OK && nl != std::string::npos) {
+			std::string what = lr.msg.substr(nl + 17);
+			size_t cut = what.find_first_of("(:");
+			what = what.substr(0, cut == std::string::npos ? what.size() : cut);
+			while (!what.empty() && what.back() == ' ') what.pop_back();
+			g_not_lowered[what]++; g_not_lowered_cases++;
+			why = "~" + lr.msg.substr(nl);
+		} else why = compare(ir, lr);
+		if (why.empty() && lr.split) { g_split++; why = "~ok, placed partly on reference:cpu (the target can't run every step)"; }
+		sk_lang_free_outputs(ir.out, ir.nout);
+		sk_lang_free_outputs(lr.out, lr.nout);
+		return why;
+	}
 	for (auto &t : in) t.tensor->deleter(t.tensor);
-	std::string diag = json ? json : "";
-	sk_free_string(json);
+	sk_status st = ir.st;
+	sk_lang_tensor *out = ir.out;
+	size_t nout = ir.nout;
 	std::string why;
 	if (!err_phase.empty()) {
 		if (st == SK_OK) { sk_lang_free_outputs(out, nout); return "expected a " + err_phase + " error, but it ran"; }
-		const sk_error *e = sk_last_error();
-		std::string msg = e->message ? e->message : "";
+		std::string msg = ir.msg;
 		char want[64];
 		snprintf(want, sizeof want, "%s error: ", err_phase.c_str());
 		char pos[64];
@@ -210,7 +287,7 @@ std::string run_case(const std::string &path)
 			return "expected " + err_phase + " error at " + std::to_string(err_line) + ":" + std::to_string(err_col) + " containing '" + err_text + "', got: " + msg;
 		return "";
 	}
-	if (st != SK_OK) return std::string("failed: ") + (sk_last_error()->message ? sk_last_error()->message : "");
+	if (st != SK_OK) return "failed: " + ir.msg;
 	if (!has_expect) { sk_lang_free_outputs(out, nout); return "no expectation (//! expect or //! error)"; }
 	std::map<std::string, sk_lang_tensor *> got;
 	for (size_t i = 0; i < nout; i++) got[out[i].name] = &out[i];
@@ -245,7 +322,7 @@ std::string run_case(const std::string &path)
 int main(int argc, char **argv)
 {
 	if (argc < 3) {
-		fprintf(stderr, "usage: skl check <file> | skl run [--merge-check] <file> | skl test <dir> [case ...]\n");
+		fprintf(stderr, "usage: skl check <file> | skl run [--merge-check] [--lower <target>] <file> | skl test [--lower <target>] <dir> [case ...]\n");
 		return 2;
 	}
 	std::string cmd = argv[1];
@@ -258,15 +335,20 @@ int main(int argc, char **argv)
 		return st == SK_OK ? 0 : 1;
 	}
 	if (cmd == "run") {
-		bool mc = false;
+		std::vector<std::string> o;
 		int a = 2;
-		if (std::string(argv[a]) == "--merge-check") { mc = true; a++; }
+		for (; a < argc && argv[a][0] == '-'; a++) {
+			if (std::string(argv[a]) == "--merge-check") o.push_back("merge_check=true");
+			else if (std::string(argv[a]) == "--lower" && a + 1 < argc) o.push_back(std::string("lower=") + argv[++a]);
+			else { fprintf(stderr, "skl run: unknown option %s\n", argv[a]); return 2; }
+		}
 		if (a >= argc) { fprintf(stderr, "skl run: no file\n"); return 2; }
-		const char *opts[] = { "merge_check=true" };
+		std::vector<const char *> opts;
+		for (auto &x : o) opts.push_back(x.c_str());
 		sk_lang_tensor *out = nullptr;
 		size_t nout = 0;
 		char *json = nullptr;
-		sk_status st = sk_lang_run(argv[a], nullptr, 0, nullptr, 0, opts, mc ? 1 : 0, &out, &nout, &json);
+		sk_status st = sk_lang_run(argv[a], nullptr, 0, nullptr, 0, opts.data(), opts.size(), &out, &nout, &json);
 		if (st != SK_OK) { fprintf(stderr, "%s\n", sk_last_error()->message); sk_free_string(json); return 1; }
 		sk_free_string(json);
 		print_outputs(out, nout);
@@ -274,9 +356,11 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	if (cmd == "test") {
-		std::string dir = argv[2];
+		int a = 2;
+		if (std::string(argv[a]) == "--lower" && a + 2 < argc) { g_lower = argv[a + 1]; a += 2; }
+		std::string dir = argv[a];
 		std::vector<std::string> cases;
-		if (argc > 3) for (int i = 3; i < argc; i++) cases.push_back(argv[i]);
+		if (argc > a + 1) for (int i = a + 1; i < argc; i++) cases.push_back(argv[i]);
 		else {
 			DIR *d = opendir(dir.c_str());
 			if (!d) { fprintf(stderr, "skl test: cannot open %s\n", dir.c_str()); return 2; }
@@ -290,10 +374,15 @@ int main(int argc, char **argv)
 		int bad = 0;
 		for (const std::string &c : cases) {
 			std::string why = run_case(dir + "/" + c);
-			printf("%s %s%s%s\n", why.empty() ? "ok  " : "FAIL", c.c_str(), why.empty() ? "" : ": ", why.c_str());
-			if (!why.empty()) bad++;
+			bool note = !why.empty() && why[0] == '~';
+			printf("%s %s%s%s\n", why.empty() ? "ok  " : note ? "--  " : "FAIL", c.c_str(), why.empty() ? "" : ": ", note ? why.c_str() + 1 : why.c_str());
+			if (!why.empty() && !note) bad++;
 		}
-		printf("%zu cases, %d failed\n", cases.size(), bad);
+		if (!g_lower.empty()) {
+			printf("lowered on %s: %zu cases, %zu lowered and agreeing with the interpreter (%d of them placed partly on reference:cpu), %d not lowered yet, %d interpreter only (the merge check), %d failed\n",
+			       g_lower.c_str(), cases.size(), cases.size() - (size_t)bad - (size_t)g_not_lowered_cases - (size_t)g_interp_only, g_split, g_not_lowered_cases, g_interp_only, bad);
+			for (auto &kv : g_not_lowered) printf("  not lowered yet (%d): %s\n", kv.second, kv.first.c_str());
+		} else printf("%zu cases, %d failed\n", cases.size(), bad);
 		return bad ? 1 : 0;
 	}
 	fprintf(stderr, "skl: unknown command '%s'\n", cmd.c_str());

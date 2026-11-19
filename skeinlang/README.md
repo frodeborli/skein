@@ -26,7 +26,7 @@ charm/parsing's output exception says its generated parsers may be used under an
 
 ## The reference interpreter (libskein, `core/src/lang/`)
 
-The interpreter is slow and plain, meant to be obviously correct: it is the oracle that the later lowering will be compared against.
+The interpreter is slow and plain, meant to be obviously correct: it is the oracle the lowering is compared against.
 
 **What it does**
 
@@ -40,32 +40,104 @@ The interpreter is slow and plain, meant to be obviously correct: it is the orac
   write-back through views, `sequential`, `merge`, broadcasting, `zip`, records, function values, and `if` expressions.
 - Errors carry the phase (parse, load, build, run), the file, the line, the column and one sentence.
 
-**What it does not do yet**
-
-- There is no lowering to ggml or XLA (the next round).
-- It has no gradients and no kernel-level code generation.
-- Several standard-library functions are missing: `softmax`, `attention`, `rmsNorm`, `linear`, `silu`, `sort`, `topk`, Philox random
-  numbers, convolution, `reshape`.
-- It cannot read `model.skein` + `config.json` + weights.
-- It has no `skein verify`.
-- Checked mode is always on: there is no fast mode.
-- The cap on generic versions is not checked: the interpreter compiles nothing, so there are no versions to count.
-
-**Exposure**
-
-- Experimental C entry points in `core/include/skein.h`: `sk_lang_check()` and `sk_lang_run()` (named host tensors in and out, with option
-  `merge_check=true`).
-- A CLI: `tools/skl/skl.cpp`, built as `tests/skl`, with the commands `check`, `run` and `test`.
-- There is no PHP API yet.
-
 **Merge check.** With `merge_check=true`:
 
 - Every parallel `foreach` with a `merge` rule also runs split into chunks. The splits are every element alone, halves, 1 + the rest,
   the rest + 1, chunks of 2 and chunks of 3.
 - The chunks' states are combined by the rule, and reductions by their operators. The result is compared with the in-order result,
-  within a tolerance relative to the dtype.
+  within the tolerance LANGUAGE.md gives.
 - The check also tests that the initial state is the rule's identity: `merge(initial, s)`, `merge(s, initial)` and
   `merge(initial, initial)`.
+
+## The lowering (`core/src/lang/interp.cpp`, `lower=<target>`)
+
+The same walk over the checked tree, building one graph of libskein expressions (`sk_expr`) instead of computing. The graph then runs
+as one program on a target: `reference`, `pjrt`, or a ggml device (`ggml-cpu:0`, `ggml-cuda:0`, `ggml-vulkan:0`, `ggml-metal:0`).
+Sharing the walk means the lowering reports the interpreter's load and build errors, with the same positions and messages.
+
+- **Parallel `foreach`** is batched (vmap): its body is built once. Every value that depends on the element carries the loop's axis in
+  front (one axis per enclosing parallel loop, size 1 where a value is the same for every element). Nested loops nest the axes.
+- **Reductions** (`s op= e` in a parallel loop) are the body's contributions reduced over the loop axis: `sum`, `prod`, `max`, a
+  max of negations for `min`. For `&`, `|` and `^`: on Bools, max, min and a sum mod 2; on integers, a fold over the axis (libskein has
+  no bitwise reduction).
+- **`foreach sequential`, and loops with a `merge` rule**, are `sk_scan`.
+  - Merge loops run in order, which is correct by definition; splitting by the merge rule is an optimisation for later.
+  - The first iteration is built as the interpreter runs it, which fixes the types of the state (weak numbers included).
+  - The rest is one scan over the remaining rows. Its carries are the variables the body assigns.
+- **Keyed yields**:
+  - `.sum(n)` is a `scatter_add`.
+  - `.put(n)` is `set_rows`, checked for duplicate and missing keys.
+  - `.max(n)` and `.min(n)` are not lowered: libskein's core has no scatter-max or scatter-min.
+- **`&` write-back** is a functional update (`set_rows` at the view's positions); the variable holds the new tensor.
+- **Bracket assignment**:
+  - `=` is `set_rows`.
+  - `+=` and `-=` are `scatter_add`, so duplicates combine.
+  - Other `op=` are a gather, the operator and `set_rows`, for positions known at build time and distinct.
+  - `x[v => ...] = e` is a `where` over the predicate.
+- **`if` on data** builds both branches and selects (`where`), field by field. A branch that always fails (a run error) becomes a check
+  that its condition never holds when the program runs: `if (i < n) { x[i] }` is safe.
+- **Conditional yields** carry a mask. `sum`, `max`, `min` and `mean` consume them: masked-out elements are the reduction's identity,
+  and nothing is compacted.
+  - A **standalone filter**, whose length depends on the data, is not lowered. That was the choice between a host round-trip and an
+    error; the error is clear (`not lowered yet: a conditional yield as a result ...`).
+  - The same holds for a predicate in brackets, and for `compress` by a mask computed from the data.
+- **Function values, lambdas, records, arrays, strings** are build-time values; calls are inlined. Loops over arrays are unrolled at
+  build time.
+- **Run checks**: positions from the data, keys, `.put`'s duplicates and missing keys, and integer `%` by zero. These are extra outputs
+  of the graph, read after the run; the first element that fails gives the interpreter's error, at its position.
+- **ggml placement**: a ggml device that can't run a step runs the graph placed over the device and the host (`reference:cpu`), with a
+  warning in the diagnostics. ggml holds no Float64 and no integer bit operations.
+- The merge check stays the interpreter's (checked mode): the lowering doesn't use the merge rule.
+- **Not lowered yet**, each a build error that starts `not lowered yet:`:
+  - standalone filters (above);
+  - keyed `.max(n)` and `.min(n)`;
+  - `bitcast` (no core operation);
+  - `fma` (no fused multiply-add in core);
+  - sizes, counts and range ends that depend on the data (shapes are static);
+  - conditional yields in loops over arrays;
+  - an `if` on data that chooses between functions, strings or records of different fields;
+  - `x[i] op= v` with an `op` other than `+` and `-`, when positions come from the data or repeat;
+  - `&` over a view chosen by the data;
+  - `zip` of an array and a tensor.
+
+| Construct | Lowered to |
+|---|---|
+| operators, broadcasting, `@`, `.T`, casts, math functions, `maximum`/`minimum` | primitives (`floor`, `ceil`, `round`, `trunc` from `floor_divide`) |
+| reductions `sum`/`max`/`min`/`mean` (axis, keepdims) | `sum`, `max` (and negation for `min`) |
+| views: `first`, `last`, `from`, ranges, `reverse`, `step`, `unsqueeze`, `rows`, `columns`, `tiles`, `firstElement`/`lastElement` | `take`/`reshape`/`permute` at positions known at build time |
+| brackets: positions, `LAST`, `...`, outer, `zip` paired; positions from data | `take` of flat positions; run checks |
+| parallel `foreach` (map, expand, zip, keys, destructuring, nested) | batched (an axis per loop) |
+| reductions in loops `+= *= max= min= &= \|= ^=` | reduce over the loop axis |
+| `foreach sequential`, `merge` loops | `sk_scan` (first iteration peeled) |
+| keyed `.sum(n)` / `.put(n)` | `scatter_add` / `set_rows` (+ checks) |
+| keyed `.max(n)` / `.min(n)` | not lowered (no scatter-max/min in core) |
+| `&` write-back, `x[...] = v`, `x[...] += v` | `set_rows`, `scatter_add` |
+| `x[v => ...] = e` | `where` |
+| `if` and `?:` on data | both branches, `where` |
+| conditional yields consumed by `sum`/`max`/`min`/`mean` | masks |
+| standalone filters, predicates in brackets, `compress(mask from data)` | not lowered (length depends on the data) |
+| `bitcast`, `fma` | not lowered (no core operation) |
+| functions, lambdas, records, arrays, loops over arrays | inlined / unrolled at build time |
+
+On the conformance suite, every target gives the same picture:
+
+- 150 of 165 cases lowered and agreeing with the interpreter;
+- 13 not lowered yet;
+- 2 interpreter only, because their error is the merge check's.
+
+How the 150 cases ran differs by target:
+
+- reference and pjrt: entirely on the target;
+- ggml-cpu, ggml-cuda and ggml-vulkan: 42 placed partly on `reference:cpu`, mostly Float64 inputs; FlashAttention (Float32) runs
+  wholly on the device.
+
+**Exposure**
+
+- Experimental C entry points in `core/include/skein.h`: `sk_lang_check()` and `sk_lang_run()`. They take named host tensors in and out,
+  and the options `merge_check=true` and `lower=<target>`.
+- A CLI: `tools/skl/skl.cpp`, built as `tests/skl`, with the commands `check`, `run [--merge-check] [--lower <target>]` and
+  `test [--lower <target>]`.
+- There is no PHP API yet.
 
 ## The conformance suite (`conformance/`)
 
@@ -89,64 +161,39 @@ Coverage:
 
 The other four examples call functions or read files that do not exist yet.
 
-    build/tests/skl test skeinlang/conformance      # ctest: skeinlang_conformance; tools/asan.sh runs it under ASan/UBSan
+    build/tests/skl test skeinlang/conformance                    # ctest: skeinlang_conformance; tools/asan.sh runs it under ASan/UBSan
+    build/tests/skl test --lower <target> skeinlang/conformance   # the lowering against the interpreter (ctest: skeinlang_lowered, reference)
     python3 skeinlang/conformance/make.py [--check]
 
-## Questions about the draft
+## Decisions (2026-11-19)
 
-Where the draft is silent or ambiguous, the interpreter picks the most conservative behaviour, usually an error. Each question below
-says what was chosen.
+The questions of the first interpreter were decided; LANGUAGE.md now says each:
 
-1. **The version line.** LANGUAGE.md says a file *may* start with `skein 1;`.
-   - Chosen: a missing version is a load error.
-   - The examples now start with `skein 1;`.
-2. **Bracket ranges cannot be written.** The draft's ranges (`x[1..3]`, `x[2..]`, `x[.., 0]`) are not in the grammar. The grammar's
-   `a:b:c` slices are not in the draft, although the `&` section names `x[a:b]` as a view.
-   - Chosen: slices are a load error.
-   - What works: positions, `LAST`, `...`, integer tensors (outer), `zip(...)` (paired), predicates, and the named views.
-3. **Two families of named views.** The bracket section has `head`, `tail`, `reverse`, `step`, `unsqueeze` and `compress`, and "nothing is
-   clamped". Frode's preference has `first`, `last`, `from`, `firstElement` and `lastElement`, with clamping.
-   - Chosen: both. `head(n)`/`tail(n)` past the end is a run error; `first(n)`/`last(n)` clamp; `from(i)` past the end is empty.
-   - Which family stays?
-4. **FlashAttention does not broadcast as written.** `max(scores, axis: -1)` is `[64]`.
-   - `s.acc * c` (`[64, d] * [64]`) is an error under NumPy's rule.
-   - `exp(scores - m)` subtracts along the wrong axis, silently, because the tile is square.
-   - `keepdims: true` fixes both. `examples/flash.skein` and `foreach_all.skein` #27 now use it; LANGUAGE.md is unchanged.
-5. **Shadowing.** The draft's FlashAttention declares `let m` inside a function whose annotation names the dimension `m`.
-   - Chosen: an inner scope may shadow an outer variable.
-   - Declaring a name twice in one scope is an error.
-   - A variable may not take the name of one of your functions.
-   - Standard-library names may be shadowed, with a warning.
-6. **Default dtypes.** Numbers are weak scalars. Alone, they become Int64, Float64 or Bool (libskein's rule).
-   - Chosen: `zeros(shape)` is Float32 unless `dtype:` is given; `range(n)` is Int64.
-7. **unpack4 does not give signed nibbles.** In `(b & 15) - 8` with `b: u8`, the 8 takes the dtype u8 and the result wraps.
-   - `conformance/fe08` pins what the rules give, and `fe08b` shows the conversion that gives signed nibbles.
-8. **`max`, `min` and `sum` are overloaded.** Each is three functions: a reduction (`max(x, axis: ...)`), an element-wise function
-   (`max(a, b)` in FlashAttention's merge rule) and a keyed reduction (`.max(n)`). This conflicts with "one name, one function".
-   - Chosen: decided by the arguments.
-9. **`.put(n)` with a position no key reaches** is not specified.
-   - Chosen: a run error.
-   - `.max(n)` and `.min(n)` leave such positions at their identity (∓inf, or the integer limits).
-10. **An empty unkeyed result** has no known element shape.
-    - Chosen: shape `[0]` with the source's dtype.
-11. **An `if` without `else` used as a value.**
-    - Chosen: a load error.
-12. **`rows()`, `columns()` and `tiles()`.**
-    - `rows()` and `columns()` are defined for 2-d tensors only.
-    - `tiles(t)` of a length that is not a multiple of `t` is a build error (partial tiles are not specified).
-    - `tiles(a, b)` is a collection of tiles in row-major order, keyed by the tile's position in that order.
-13. **What named functions and `use` see.**
-    - Chosen: named functions do not see the script's top-level `let`s.
-    - `use` imports functions only, and imports are not transitive.
-14. **When lambdas read outer variables.**
-    - Chosen: their values when the lambda is made.
-15. **Comparison chains.** The tree does not keep parentheses, so `(a < b) < c` is rejected like `a < b < c`.
-16. **Annotations on numbers.** `scale: f32` accepts a number, `i8` an integer number.
-17. **Other `&` cases.**
-    - `&` with a destructuring list (`as &[a, b]`) is a load error.
-    - `&` over a view that holds one position twice is a run error.
-    - Assignment does not add record fields.
-18. **"Within rounding" for the merge check.**
-    - Chosen: relative 1e-4 (f32), 1e-9 (f64) and 1e-2 (16-bit), of the larger value plus the tensor's largest magnitude.
-19. **`%`.** Chosen: C's `fmod` (PHP's and php-skein's `%`), not Python's floor modulo.
-20. **Positions of `yield`.** The tree places a `yield` at its value (or key), not at the keyword, so its errors point there.
+- `skein 1;` is required.
+- Ranges: `x[a..b]` is `x.from(a).first(b - a)` (half-open, clamped). The grammar's `a:b` slices are gone; open-ended ranges may come
+  later.
+- One view family: `first`, `last`, `from` (clamping). `head` and `tail` are gone.
+- `max`, `min` and `sum` reduce; the element-wise forms are `maximum(a, b)` and `minimum(a, b)`.
+- Shadowing in inner scopes is allowed; the same scope twice is an error.
+- FlashAttention uses `keepdims: true`, and `unpack4` converts to `i8` before `- 8`.
+- Parenthesised comparisons are kept in the tree, so `(a < b) < c` is not a chain.
+- Spec text was written for the rest:
+  - weak scalars and default dtypes;
+  - `.put` with a missing key is a run error;
+  - empty results;
+  - an `if` without `else` as a value is a load error;
+  - `rows`, `columns` and `tiles`;
+  - what named functions and `use` see;
+  - capture by value;
+  - annotations on numbers;
+  - the `&` rules;
+  - the merge-check tolerance;
+  - truncated `%`;
+  - error positions.
+
+Open questions, with the conservative choice made:
+
+1. **A range among other indices** (`x[1..3, 0]`) is a load error: the desugaring is defined for the first axis. Select first, then
+   take the range.
+2. **The range desugaring ignores shadowing**: `x[a..b]` means the standard library's `from` and `first` even where a file defines its
+   own.
