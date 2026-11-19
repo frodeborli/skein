@@ -548,7 +548,7 @@ std::map<int, std::weak_ptr<SharedAlloc>> shared_allocs;   /* device -> its memo
 alignas(256) char lazy_mark[256];
 
 struct InSpec { int32_t step; int index; ggml_tensor *leaf = nullptr; int dt = -1; bool alias_target = false; int layout = 0;
-                bool small = false; };   /* small: integer arithmetic here takes its values within 2^22 (exact_ints()): checked when uploaded */
+                int64_t bound = 0; };   /* bound: integer arithmetic here takes its values within it (exact_ints()): checked when uploaded; 0: none */
 
 /* host-made inputs (positions, masks) computed from a program input before each run */
 int64_t attr_i(const sk_step &s, const char *n, int64_t d);
@@ -618,7 +618,7 @@ struct Plan {
 	bool placed_known = false;
 	std::vector<InSpec> ins;
 	std::vector<std::pair<int, ggml_tensor *>> scalars;   /* scalar index, leaf (Float32 [1]) */
-	std::set<int> small_scalars;   /* the scalars integer arithmetic here takes within 2^22 (exact_ints()): checked when a run passes them */
+	std::map<int, int64_t> small_scalars;   /* scalar index -> the bound integer arithmetic here takes it within (exact_ints()): checked when a run passes it */
 	std::vector<std::pair<int, uint32_t>> scalar_held;     /* per scalar: its step's dtype (-2: not looked up yet), the bits of the value its leaf holds
 	                                                        * (uploaded when it changes: a slot pool's step has hundreds of constants, each upload a sync) */
 	std::vector<OutSpec> outs;
@@ -792,25 +792,27 @@ struct Tr {
 	}
 
 	/* the integer values a step computes in Float32 within 2^24 in magnitude; true for a step that computes none. The ranges: libskein's static
-	 * analysis (sk_step.has_range: shapes, literal values, dtype bounds), computed again with an integer input of no range but its dtype's (a
-	 * program's Int64 positions) taken within 2^22, so that a sum of a few stays within 2^24 (pos + i + accepted, a speculative step's): such an input that a step needs within it
-	 * is checked when a run uploads it (InSpec.small: an error past it, never a rounded result; an input that comes as a ggml tensor on the
-	 * device is not read on the host: unchecked) */
-	std::vector<int32_t> rhas;
-	std::vector<int64_t> rlo, rhi;
-	/* step k's values are integers Float32 holds exactly: a constant it holds, or selections and negations of such values (and of values
-	 * within 2^24 by the ranges) */
-	bool exact_val(int32_t k, int depth)
+	 * analysis (sk_step.has_range: shapes, literal values, dtype bounds), computed again with the integer inputs and scalars of no range but
+	 * their dtype's (a program's Int64 positions, a mask, x + 1) taken within a bound, the largest of 2^22, 2^20 .. 2^10 that proves the step
+	 * (pos + i + accepted: 2^22; the sum of a mask of 19 tokens: 2^18; x * y: 2^12). Such an input or scalar is checked against the smallest
+	 * bound a step needs when a run passes it (InSpec.bound, Plan::small_scalars: an error past it, never a rounded result; an input that
+	 * comes as a ggml tensor on the device is not read on the host: unchecked) */
+	static constexpr int NLEVELS = 7;   /* the bounds 2^(22 - 2 l) */
+	std::vector<int32_t> rhas[NLEVELS];
+	std::vector<int64_t> rlo[NLEVELS], rhi[NLEVELS];
+	/* step k's values (at bound level l) are integers Float32 holds exactly: within 2^24 by the ranges, a constant it holds, or selections and
+	 * negations of such values */
+	bool exact_val(int l, int32_t k, int depth)
 	{
 		const sk_step &x = p->steps[k];
-		if (rhas[k] == 1 && rlo[k] >= -((int64_t)1 << 24) && rhi[k] <= ((int64_t)1 << 24)) return true;
+		if (rhas[l][k] == 1 && rlo[l][k] >= -((int64_t)1 << 24) && rhi[l][k] <= ((int64_t)1 << 24)) return true;
 		if (x.kind != SK_STEP_OP || depth > 16) return false;
 		switch (x.op) {
 		case SKOP_FULL: return x.niv > 0 && (double)(float)x.iv[x.niv - 1] == (double)x.iv[x.niv - 1];
 		case SKOP_RESHAPE: case SKOP_BROADCAST_TO: case SKOP_CONTIGUOUS: case SKOP_PERMUTE_DIMS: case SKOP_SLICE: case SKOP_FLIP: case SKOP_NEG: case SKOP_MAX:
-		case SKOP_CLAMP: case SKOP_TAKE: return exact_val(x.operands[0], depth + 1);
-		case SKOP_WHERE: return exact_val(x.operands[1], depth + 1) && exact_val(x.operands[2], depth + 1);
-		case SKOP_MAXIMUM: return exact_val(x.operands[0], depth + 1) && exact_val(x.operands[1], depth + 1);
+		case SKOP_CLAMP: case SKOP_TAKE: return exact_val(l, x.operands[0], depth + 1);
+		case SKOP_WHERE: return exact_val(l, x.operands[1], depth + 1) && exact_val(l, x.operands[2], depth + 1);
+		case SKOP_MAXIMUM: return exact_val(l, x.operands[0], depth + 1) && exact_val(l, x.operands[1], depth + 1);
 		default: return false;
 		}
 	}
@@ -840,35 +842,42 @@ struct Tr {
 		default: break;
 		}
 		if (need.empty()) return true;
-		if (rhas.empty()) {
-			rhas.resize(p->nsteps); rlo.resize(p->nsteps); rhi.resize(p->nsteps);
-			if (host->struct_size >= offsetof(sk_host_api, value_ranges) + sizeof host->value_ranges && host->value_ranges) host->value_ranges(p, (int64_t)1 << 22, rhas.data(), rlo.data(), rhi.data());
-		}
-		bool assumed = false;
-		for (int32_t k : need) {
-			bool own = k == i;
-			const sk_step &x = p->steps[k];
-			/* (an operand that wrapped: its dtype's values, within 2^24 for the narrow integers) */
-			bool narrow = x.dtype == SK_INT8 || x.dtype == SK_UINT8 || x.dtype == SK_INT16 || x.dtype == SK_UINT16 || x.dtype == SK_INT4 || x.dtype == SK_UINT4 || x.dtype == SK_INT2 || x.dtype == SK_UINT2;
-			if (!own && rhas[k] == 2 && narrow) continue;
-			if (!own && exact_val(k, 0)) continue;   /* (values Float32 holds exactly however large: the sentinel -2^31 of an argmax, its negation) */
-			if (!(rhas[k] == 1 || (own && rhas[k] == 2)) || rlo[k] < -lim || rhi[k] > lim) return false;
-			if (!((x.has_range == 1 || (own && x.has_range == 2)) && x.lo >= -lim && x.hi <= lim)) assumed = true;
-		}
-		if (assumed && pl) {   /* the inputs it needs within 2^22: the integer inputs of no range it reads, through integer steps */
-			std::vector<int32_t> todo(need.begin(), need.end());
-			std::set<int32_t> seen;
-			while (!todo.empty()) {
-				int32_t k = todo.back(); todo.pop_back();
-				if (!seen.insert(k).second) continue;
-				const sk_step &x = p->steps[k];
-				if (x.kind == SK_STEP_INPUT) { if (x.has_range == 1 && (x.lo <= INT32_MIN || x.hi >= INT32_MAX)) for (InSpec &is : pl->ins) if (is.step == k) is.small = true; continue; }
-				if (x.kind == SK_STEP_OP && x.op == SKOP_CONSTANT) { if (x.has_range == 1 && (x.lo <= INT32_MIN || x.hi >= INT32_MAX)) pl->small_scalars.insert(x.index); continue; }
-				if (x.kind != SK_STEP_OP) continue;
-				for (uint32_t j = 0; j < x.noperands; j++) if (ints(p->steps[x.operands[j]].dtype) || p->steps[x.operands[j]].dtype == SK_BOOL) todo.push_back(x.operands[j]);
+		bool have = host->struct_size >= offsetof(sk_host_api, value_ranges) + sizeof host->value_ranges && host->value_ranges;
+		for (int l = 0; l < NLEVELS; l++) {
+			int64_t bound = (int64_t)1 << (22 - 2 * l);
+			if (rhas[l].empty()) {
+				rhas[l].resize(p->nsteps); rlo[l].resize(p->nsteps); rhi[l].resize(p->nsteps);
+				if (have) host->value_ranges(p, bound, rhas[l].data(), rlo[l].data(), rhi[l].data());
 			}
+			bool ok = true, assumed = false;
+			for (int32_t k : need) {
+				bool own = k == i;
+				const sk_step &x = p->steps[k];
+				/* (an operand that wrapped: its dtype's values, within 2^24 for the narrow integers) */
+				bool narrow = x.dtype == SK_INT8 || x.dtype == SK_UINT8 || x.dtype == SK_INT16 || x.dtype == SK_UINT16 || x.dtype == SK_INT4 || x.dtype == SK_UINT4 || x.dtype == SK_INT2 || x.dtype == SK_UINT2;
+				if (!own && rhas[l][k] == 2 && narrow) continue;
+				if (!own && exact_val(l, k, 0)) { assumed = true; continue; }   /* (values Float32 holds exactly however large: an argmax's sentinel -2^31, its negation) */
+				if (!(rhas[l][k] == 1 || (own && rhas[l][k] == 2)) || rlo[l][k] < -lim || rhi[l][k] > lim) { ok = false; break; }
+				if (!((x.has_range == 1 || (own && x.has_range == 2)) && x.lo >= -lim && x.hi <= lim)) assumed = true;
+			}
+			if (!ok) continue;
+			if (assumed && pl) {   /* the inputs and scalars of no range it reads, through integer steps: checked against this bound */
+				std::vector<int32_t> todo(need.begin(), need.end());
+				std::set<int32_t> seen;
+				while (!todo.empty()) {
+					int32_t k = todo.back(); todo.pop_back();
+					if (!seen.insert(k).second) continue;
+					const sk_step &x = p->steps[k];
+					bool open = x.has_range == 1 && (x.lo <= INT32_MIN || x.hi >= INT32_MAX);
+					if (x.kind == SK_STEP_INPUT) { if (open) for (InSpec &is : pl->ins) if (is.step == k && (!is.bound || bound < is.bound)) is.bound = bound; continue; }
+					if (x.kind == SK_STEP_OP && x.op == SKOP_CONSTANT) { if (open) { auto it = pl->small_scalars.find(x.index); if (it == pl->small_scalars.end() || bound < it->second) pl->small_scalars[x.index] = bound; } continue; }
+					if (x.kind != SK_STEP_OP) continue;
+					for (uint32_t j = 0; j < x.noperands; j++) if (ints(p->steps[x.operands[j]].dtype) || p->steps[x.operands[j]].dtype == SK_BOOL) todo.push_back(x.operands[j]);
+				}
+			}
+			return true;
 		}
-		return true;
+		return false;
 	}
 
 	bool no(const char *fmt, ...) __attribute__((format(printf, 2, 3)))
@@ -2814,6 +2823,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		if (!(x.dims[0] == 1 && ps.ndim == 1 && ps.dims[0] == x.dims[2]) && !(ps.ndim == 3 && ps.dims[0] == x.dims[0] && ps.dims[1] == 1 && ps.dims[2] == x.dims[2]))
 			NOC("rope: positions [T] (one sequence) or [B, 1, T]");
 		if (!is_floatish(s.dtype)) NOC("rope of an integer");
+		if (x.dims[3] % 2) NOC("rope: an odd feature dimension (ggml's kernels take pairs of features: ggml-cuda aborted, ggml-cpu differed, round 73)");
 		return true;
 	}
 	case SKOP_SILU: case SKOP_GELU: case SKOP_ROPE_TABLES:
@@ -2877,6 +2887,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		if (x.ndim != 4 || x.dims[0] != 1) NOC("rope_grad: x [1, H, T, D]");
 		for (int a = 1; a < 4; a++) if (x.dims[a] < 0) NOC("rope_grad: unknown dimensions");
 		if (ps.ndim != 1 || ps.dims[0] != x.dims[2]) NOC("rope_grad: positions [T]");
+		if (x.dims[3] % 2) NOC("rope_grad: an odd feature dimension (ggml's kernels take pairs of features)");
 		if (x.dtype != SK_FLOAT32 || p->steps[s.operands[0]].dtype != SK_FLOAT32) NOC("rope_grad: Float32 only");
 		return true;
 	}
@@ -3748,7 +3759,14 @@ std::vector<int64_t> read_i64s(const DLManagedTensorVersioned *t)
 	std::vector<int64_t> v((size_t)n);
 	if (d.device.device_type == kDLCPU) {
 		const uint8_t *p = (const uint8_t *)d.data + d.byte_offset;
-		for (int64_t k = 0; k < n; k++) { if (d.dtype.bits == 64) memcpy(&v[k], p + 8 * k, 8); else { int32_t x; memcpy(&x, p + 4 * k, 4); v[k] = x; } }
+		bool u = d.dtype.code == kDLUInt;
+		for (int64_t k = 0; k < n; k++)
+			switch (d.dtype.bits) {   /* (the narrow integers too: round 73, a UInt8 index of 254 was not checked and ggml-cpu aborted) */
+			case 64: memcpy(&v[k], p + 8 * k, 8); break;
+			case 32: { int32_t x; memcpy(&x, p + 4 * k, 4); v[k] = u ? (int64_t)(uint32_t)x : x; break; }
+			case 16: { int16_t x; memcpy(&x, p + 2 * k, 2); v[k] = u ? (int64_t)(uint16_t)x : x; break; }
+			default: v[k] = u ? (int64_t)p[k] : (int64_t)(int8_t)p[k]; break;
+			}
 	} else if (GT *gt = gt_of(t)) {
 		std::vector<int32_t> x((size_t)n);
 		ggml_backend_tensor_get(gt->t, x.data(), 0, (size_t)n * 4);
@@ -4016,9 +4034,10 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	/* (the leaves bound to this run's memory unbound whichever way it returns: round 56, a run refused after a host input was bound where it is
 	 * left the leaf on the caller's memory, and the next run wrote its input into it, freed by then) */
 	struct RestoreLeaves { decltype(restore) &r; ~RestoreLeaves() { for (auto &e : r) { e.first->data = e.second.first; e.first->buffer = e.second.second; } } } restore_leaves{ restore };
-	for (int k : pl->small_scalars)   /* (exact_ints(): its arithmetic in Float32 took the scalar within 2^22) */
-		if (scalars && (scalars[k].i < -(int64_t(1) << 22) || scalars[k].i > (int64_t(1) << 22)))
-			return fail(SK_E_VALUE, "ggml: a scalar of the graph is %lld, past 2^22: its arithmetic runs in Float32 here, exact for such values only within 2^22 (run it on another device)", (long long)scalars[k].i);
+	for (auto &e : pl->small_scalars)   /* (exact_ints(): its arithmetic in Float32 took the scalar within this bound) */
+		if (scalars && (scalars[e.first].i < -e.second || scalars[e.first].i > e.second))
+			return fail(SK_E_VALUE, "ggml: a scalar of the graph is %lld, past 2^%d: its arithmetic runs in Float32 here, exact for such values only within 2^%d (run it on another device)",
+			            (long long)scalars[e.first].i, 63 - __builtin_clzll((uint64_t)e.second), 63 - __builtin_clzll((uint64_t)e.second));
 	std::unordered_set<ggml_tensor *> uploaded;
 	struct Borrowed { std::vector<ggml_backend_buffer_t> b; ~Borrowed() { for (ggml_backend_buffer_t x : b) ggml_backend_buffer_free(x); } } borrowed;   /* (host inputs read where they are) */
 	/* inputs */
@@ -4065,15 +4084,16 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		if (ggml_nbytes(leaf) == 0) continue;   /* (no elements: nothing to upload, and ggml gives such a leaf no memory) */
 		if (t->dl_tensor.device.device_type != kDLCPU || !contiguous(t->dl_tensor)) return fail(SK_E_UNSUPPORTED, "ggml: an input in memory it cannot read (a contiguous host or ggml tensor)");
 		uint8_t *at = (uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset;
-		if (is.small && (is.dt == SK_INT64 || is.dt == SK_UINT64 || is.dt == SK_INT32 || is.dt == SK_UINT32)) {   /* (exact_ints(): its arithmetic in Float32 took it within 2^22) */
+		if (is.bound && (is.dt == SK_INT64 || is.dt == SK_UINT64 || is.dt == SK_INT32 || is.dt == SK_UINT32)) {   /* (exact_ints(): its arithmetic in Float32 took it within is.bound) */
 			int64_t n = ggml_nelements(leaf);
 			for (int64_t q = 0; q < n; q++) {
 				int64_t x = is.dt == SK_INT32 ? ((const int32_t *)at)[q] : is.dt == SK_UINT32 ? (int64_t)((const uint32_t *)at)[q] : ((const int64_t *)at)[q];
-				if ((x < -(int64_t(1) << 22) || x > (int64_t(1) << 22)) && x >= INT32_MIN && x <= INT32_MAX) {   /* (past Int32: the error below) */
+				if ((x < -is.bound || x > is.bound) && x >= INT32_MIN && x <= INT32_MAX) {   /* (past Int32: the error below) */
 					for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 					for (auto *m : made) if (m) m->deleter(m);
-					return fail(SK_E_VALUE, "ggml: an input of %s holds %lld (element %lld), past 2^22: its arithmetic runs in Float32 here, exact for such inputs only within 2^22 (run it on another device)",
-					            sk_dtype_name((sk_dtype)is.dt), (long long)x, (long long)q);
+					int lg = 63 - __builtin_clzll((uint64_t)is.bound);
+					return fail(SK_E_VALUE, "ggml: an input of %s holds %lld (element %lld), past 2^%d: its arithmetic runs in Float32 here, exact for such inputs only within 2^%d (run it on another device)",
+					            sk_dtype_name((sk_dtype)is.dt), (long long)x, (long long)q, lg, lg);
 				}
 			}
 		}
@@ -4284,7 +4304,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		if (s.kind == SK_STEP_OP && s.op == SKOP_CONCAT) parts.assign(s.operands, s.operands + s.noperands); else parts.push_back(c.first);
 		for (int32_t k : parts) for (InSpec &is : pl->ins) if (is.step == k) {
 			const DLTensor &d = inputs[is.index]->dl_tensor;
-			if (d.device.device_type != kDLCPU || (d.dtype.code != kDLInt && d.dtype.code != kDLUInt) || (d.dtype.bits != 32 && d.dtype.bits != 64)) continue;
+			if (d.device.device_type != kDLCPU || (d.dtype.code != kDLInt && d.dtype.code != kDLUInt) || (d.dtype.bits != 8 && d.dtype.bits != 16 && d.dtype.bits != 32 && d.dtype.bits != 64)) continue;
 			std::vector<int64_t> x = read_i64s(inputs[is.index]);
 			for (size_t q = 0; q < x.size(); q++) if (x[q] < -c.second || x[q] >= c.second) {
 				for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }

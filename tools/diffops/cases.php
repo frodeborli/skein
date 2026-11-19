@@ -175,8 +175,8 @@ function diffops_cases(): array
         if ($op !== 'pow' && $op !== 'div') foreach (['Int32', 'Int64'] as $dt) $add($op, ['a' => $in($dt, [3, 4], 'int'), 'b' => $in($dt, [1, 4], in_array($op, ['floor_divide', 'remainder', 'fmod'], true) ? 'nzint' : 'int')]);
     }
     $add('div', ['a' => $in('Int32', [3, 4], 'int'), 'b' => $in('Int32', [3, 4], 'nzint')], [], null);
-    /* integers next to ggml's bounds (round 73: it computes integers in Float32, exact within 2^24, and takes an integer input within 2^22):
-     * a sum at the bound runs there; an input past 2^22 is an error when uploaded; a product past 2^24 is refused; exact elsewhere */
+    /* integers next to ggml's bounds (round 73: it computes integers in Float32, exact within 2^24, and takes an integer input within the largest bound that proves it, 2^22 for a sum):
+     * a sum at the bound runs there; an input past 2^22 is an error when uploaded; a product with it needs both within 2^12, an error; exact elsewhere */
     $add('add', ['a' => $in('Int32', [3, 4], 'b22'), 'b' => $in('Int32', [1, 4], 'int')], [], 'add a:Int32[3,4] b:Int32[1,4] (a at 2^22)');
     $add('add', ['a' => $in('Int64', [3, 4], 'b24'), 'b' => $in('Int64', [1, 4], 'int')], [], 'add a:Int64[3,4] b:Int64[1,4] (a next to 2^24)');
     $add('mul', ['a' => $in('Int32', [3, 4], 'b22'), 'b' => $in('Int32', [1, 4], 'nzint')], [], 'mul a:Int32[3,4] b:Int32[1,4] (a at 2^22)');
