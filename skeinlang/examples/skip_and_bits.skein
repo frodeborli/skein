@@ -8,5 +8,5 @@ unpack(packed: u8[n], s: f32) => foreach (packed as b) { yield i8(b & 15) - 8; y
 (x: f32[8, ?, 16], idx: int[m]) => {
     let picked = x[idx[0]].slice(1, 2).step(2, axis: 1);
     let flag = picked & 0x0F == 0 && !(x[0] < 1) || -x ** 2 >= ~x;
-    flag ? picked : x.lastElement(axis: x.shape.length - 1)
+    flag ? picked : x.lastElement(axis: length(x.shape) - 1)
 }

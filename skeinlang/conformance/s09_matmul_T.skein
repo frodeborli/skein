@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// @ is matmul; x.T swaps the last two axes
+// @ is matmul; x.transpose() swaps the last two axes
 //! input a = rng.standard_normal((3, 4))
 //! input b = rng.standard_normal((5, 4))
-//! expect = a @ b.T
+//! expect = a @ b.transpose()
 skein 1;
-(a, b) => a @ b.T
+(a, b) => a @ b.transpose()

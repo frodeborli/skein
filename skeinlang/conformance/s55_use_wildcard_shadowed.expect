@@ -1,0 +1,2 @@
+output own i64 0 : 30
+output lib i64 0 : 6

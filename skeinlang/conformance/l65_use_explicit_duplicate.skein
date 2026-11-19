@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a name imported explicitly (use "f.skein" a;) is a declaration in the use's scope: declaring it again there is a duplicate
+//! error load 6:1 'twice' is declared twice in one scope
+skein 1;
+use "lib/helpers.skein" twice;
+twice(x) => x * 2;
+1

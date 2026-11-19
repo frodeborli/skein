@@ -37,12 +37,12 @@ static const std::set<std::string> &builtins()
 		/* reductions (and, with a keyed foreach, its reduction by key) */
 		"sum", "max", "min", "mean", "prod", "put", "argmax", "argmin",
 		/* construction */
-		"zeros", "zip", "bitcast", "#count",
+		"zeros", "zip", "bitcast", "#count", "equals", "assert",
 		/* selections and views (along an axis: the first by default) */
 		"take", "scatter", "slice", "length", "transpose", "rows", "columns", "tiles", "first", "last", "from", "firstElement", "lastElement",
 		"reverse", "step", "unsqueeze", "compress", "broadcastTo", "reshape", "permute", "concat",
 		/* constants */
-		"inf", "nan", "pi", "e",
+		"inf", "nan", "pi", "e", "?",
 	};
 	return b;
 }
@@ -93,6 +93,7 @@ struct Read { Node *at; Node *in_func; };   /* a read of a name not (yet) declar
 
 struct Scope {
 	std::map<std::string, Decl *> names;
+	std::map<std::string, Decl *> wild;        /* names from wildcard imports (use "f.skein";): just outside the scope, shadowed by its own */
 	std::map<std::string, Read> read_before;   /* names read in this scope before any declaration of them here */
 };
 
@@ -175,6 +176,11 @@ struct Checker {
 		for (size_t i = scopes.size(); i-- > 0;) {
 			auto it = scopes[i].names.find(name);
 			if (it != scopes[i].names.end()) return it->second;
+			auto w = scopes[i].wild.find(name);
+			if (w != scopes[i].wild.end()) {
+				if (readat && !scopes[i].read_before.count(name)) scopes[i].read_before[name] = { readat, funcs_checking.empty() ? nullptr : funcs_checking.back() };
+				return w->second;
+			}
 			if (readat && !scopes[i].read_before.count(name)) scopes[i].read_before[name] = { readat, funcs_checking.empty() ? nullptr : funcs_checking.back() };
 		}
 		return nullptr;
@@ -626,7 +632,11 @@ struct Checker {
 				declare(u, nm, Decl::Import);
 			}
 		} else {
-			for (auto &kv : g->funcs) if (kv.first[0] != '_') declare(u, kv.first, Decl::Import);
+			for (auto &kv : g->funcs) {   /* (in the scope's wildcard layer: a declaration of the scope shadows them) */
+				if (kv.first[0] == '_' || scopes.back().names.count(kv.first) || scopes.back().wild.count(kv.first)) continue;
+				decls.emplace_back(new Decl{ Decl::Import, kv.first, u, loops.size(), lambda, false });
+				scopes.back().wild[kv.first] = decls.back().get();
+			}
 		}
 	}
 
@@ -735,11 +745,12 @@ struct Checker {
 			break;
 		case K::Ternary: ex(n->x, true); ex(n->y, true); ex(n->z, true); break;
 		case K::To: {   /* a to b step c: integers known when building (a float literal: linspace; step 0: no grid) */
+			if ((n->x->k == K::To && !n->x->paren) || (n->y->k == K::To && !n->y->paren)) { err(n, "ranges do not chain: a to b to c has no meaning (a step is a to b step c)"); break; }
 			ex(n->x, true); ex(n->y, true); ex(n->z, true);
 			for (Node *p : { n->x, n->y, n->z }) {
 				const Node *q = p && p->k == K::Unary && p->s == "-" ? p->x : p;
 				if (q && q->k == K::Number && q->s.find_first_of(".eE") != std::string::npos && q->s.compare(0, 2, "0x") != 0)
-					err(p, "a to b [step c] counts in integers: " + q->s + " is not one (evenly spaced floats: linspace(a, b, count))");
+					err(p, "a to b [step c] counts in integers: " + q->s + " is not one (evenly spaced floats: linspace(a, b, count, dtype))");
 			}
 			if (n->z && n->z->k == K::Number && n->z->s.find_first_not_of("0_") == std::string::npos) err(n->z, "step 0: a to b step c needs a step that is not 0");
 			break;
@@ -828,6 +839,7 @@ struct Checker {
 		if (x->k == K::Name && x->decl) out.insert(x->decl);
 		if (x->k == K::Call && x->x && x->x->decl && x->x->k == K::Name) out.insert(x->x->decl);
 		if (x->k == K::Assign || x->k == K::Yield || (x->k == K::Foreach && x->ref) || (x->k == K::Call && x->x && x->x->k == K::Std && x->x->s == "#scatter")) effect = true;
+		if (x->k == K::Call && x->x && (x->x->k == K::Std || (x->x->k == K::Name && !x->x->decl)) && x->x->s == "assert") effect = true;   /* (an assertion is never unused) */
 		for (const Node *c : { x->x, x->y, x->z, x->w }) reads_of(c, out, effect);
 		for (const Node *c : x->v) reads_of(c, out, effect);
 		for (const Node *c : x->binds) reads_of(c, out, effect);

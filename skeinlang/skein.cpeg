@@ -177,10 +177,17 @@ Primary "a value"
         <? return ['kind' => 'paren', 'expr' => $expr, 'line' => $_line, 'col' => $_column]; ?>
     | KW_STD _ DOT @ _ name:FieldName
         <? return ['kind' => 'std', 'name' => $name, 'line' => $_line, 'col' => $_column]; ?>
+    | "?" !"?"
+        <? return ['kind' => 'std', 'name' => '?', 'line' => $_line, 'col' => $_column]; ?>
     | name:Ident       <? return ['kind' => 'name', 'name' => $name, 'line' => $_line, 'col' => $_column]; ?>
 
-Foreach "a foreach" = KW_FOREACH @ _ sequential:Sequential? LP _ source:Expr _ KW_AS _ key:ForKey? ref:Ref? value:Binding _ RP merge:Merge? _ body:Block
+Foreach "a foreach" = KW_FOREACH @ _ sequential:Sequential? LP _ source:Expr _ KW_AS _ key:ForKey? ref:Ref? value:Binding _ RP merge:Merge? _ body:ForBody
     <? return ['kind' => 'foreach', 'sequential' => $sequential, 'source' => $source, 'key' => $key, 'ref' => $ref, 'value' => $value, 'merge' => $merge, 'body' => $body, 'line' => $_line, 'col' => $_column]; ?>
+# foreach (…) => e is foreach (…) { yield e; } (a foreach always has a body)
+ForBody "a body ({ … } or => value)"
+    = Block
+    | ARROW @ _ value:Expr
+        <? return ['kind' => 'block', 'stmts' => [['kind' => 'yield', 'key' => null, 'value' => $value, 'line' => $_line, 'col' => $_column]], 'value' => null, 'line' => $_line, 'col' => $_column]; ?>
 Sequential "sequential" = "sequential" !IdentChar _ <? return "sequential"; ?>
 ForKey "a key name (i =>)" = Ident _ ARROW _
 Ref "&" = "&" _ <? return "&"; ?>

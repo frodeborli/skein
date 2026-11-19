@@ -613,6 +613,7 @@ struct Interp {
 	{
 		if (m.std && m.std->funcs.count(s)) { const auto &mod = module(m.std); auto f = mod.find(s); if (f != mod.end()) { out = f->second; return true; } }
 		if (s == "inf") { out = Value::num_d(INFINITY); return true; }
+		if (s == "?") { out = Value::num_i(-1); return true; }   /* (the size that makes a reshape fit; -1 anywhere else) */
 		if (s == "nan") { out = Value::num_d(NAN); return true; }
 		if (s == "pi") { out = Value::num_d(M_PI); return true; }
 		if (s == "e") { out = Value::num_d(M_E); return true; }
@@ -1064,8 +1065,11 @@ struct Interp {
 			return prim(at, { c, a.pos[1], a.pos[2] }, [&](std::vector<Opd> &o) { return B->where(o[0], o[1], o[2]); });
 		}
 		if (f == "intdiv") { only(at, f, a, 2, 2, {}); return intdiv(at, a.pos[0], a.pos[1]); }
-		if (f == "argmax") { only(at, f, a, 1, 1, { "axis" }); return argmax(at, a, false); }
-		if (f == "argmin") { only(at, f, a, 1, 1, { "axis" }); return argmax(at, a, true); }
+		if (f == "argmax" || f == "argmin") {   /* (1-axis tensors only, round 76: per row is foreach (x as row) => row.argmax()) */
+			if (named(a, "axis")) fail("build", at, f + "() takes a 1-axis tensor and no axis: per row, foreach (x as row) => row." + f + "()");
+			only(at, f, a, 1, 1, {});
+			return argmax(at, a, f == "argmin");
+		}
 		if (f == "take") { only(at, f, a, 2, 2, { "axis" }); return take(at, a.pos[0], a.pos[1], a); }
 		if (f == "put" && a.pos.size() == 3) { only(at, f, a, 3, 3, {}); return put(at, a.pos[0], a.pos[1], a.pos[2], ""); }
 		if (f == "scatter") {
@@ -1119,6 +1123,27 @@ struct Interp {
 			int dt = d->dt;
 			Ten z = make(dt, shape_arg(at, a.pos[0], "zeros()"));
 			return Value::tensor(lowering ? to_sym(z) : z);
+		}
+		if (f == "equals") {   /* one Bool: the same shape and the same values (element-wise ==, so a NaN is never equal) */
+			only(at, f, a, 2, 2, {});
+			auto shape_of = [&](const Value &v) -> std::vector<int64_t> { if (v.t == Value::Tensor) return v.ten.shape; if (v.weak()) return {}; fail("build", at, "equals() compares tensors and numbers, got " + describe(v)); };
+			if (shape_of(a.pos[0]) != shape_of(a.pos[1])) return Value::boolean(false);
+			Value eq = prim2(at, "equal", a.pos[0], a.pos[1]);
+			Value all;
+			std_value("all", all);
+			Args aa; aa.pos = { eq };
+			return call_value(at, all, aa);
+		}
+		if (f == "assert") {   /* assert(cond, msg): false known when building, a build error; from the data, a run error */
+			only(at, f, a, 2, 2, {});
+			if (a.pos[1].t != Value::Str) fail("build", at, "assert(cond, msg): msg is a string");
+			const Value &c = a.pos[0];
+			const std::string &msg = a.pos[1].str;
+			if (c.t == Value::Boolw) { if (!c.b) fail("build", at, msg); return Value(); }
+			if (c.t != Value::Tensor || c.ten.dt != SK_BOOL || !c.ten.shape.empty()) fail("build", at, "assert(cond, msg): cond is one Bool, got " + describe(c) + " (all() or any() of a Bool tensor)");
+			if (c.ten.sym || !c.ten.batch.empty()) { add_check(at, not_(at, c).ten, Ten(), [msg](int64_t) { return msg; }); return Value(); }
+			if (!condition(at, c)) fail("run", at, msg);
+			return Value();
 		}
 		if (f == "#count") return Value::num_i(source(at, a.pos[0]).n);   /* (a foreach's length: the checker's one loop form) */
 		if (f == "zip") {
@@ -1283,7 +1308,7 @@ struct Interp {
 		auto get = [&](Node *e, const char *what) -> int64_t {
 			Value v = eval(e, env);
 			if (v.t == Value::Num && v.isint) return v.i;
-			if (v.t == Value::Num || (v.t == Value::Tensor && is_float(v.ten.dt))) fail("build", e, std::string("a to b [step c] counts in integers: ") + what + " is " + describe(v) + " (evenly spaced floats: linspace(a, b, count))");
+			if (v.t == Value::Num || (v.t == Value::Tensor && is_float(v.ten.dt))) fail("build", e, std::string("a to b [step c] counts in integers: ") + what + " is " + describe(v) + " (evenly spaced floats: linspace(a, b, count, dtype))");
 			if (v.t == Value::Tensor && v.ten.shape.empty() && is_int(v.ten.dt) && !v.ten.sym) return geti(v.ten, 0);
 			if (v.t == Value::Tensor && v.ten.shape.empty() && is_int(v.ten.dt)) not_lowered(e, std::string("a to b [step c] whose ") + what + " depends on the data (its length must be known when the program is built)");
 			fail("build", e, std::string("a to b [step c]: ") + what + " must be an integer, got " + describe(v));
@@ -1829,7 +1854,7 @@ struct Interp {
 	{
 		std::string fn = smallest ? "argmin" : "argmax";
 		Value x = a.pos[0];
-		if (x.t != Value::Tensor || x.ten.shape.empty()) fail("build", at, fn + "() needs a tensor of at least one dimension, got " + describe(x));
+		if (x.t != Value::Tensor || x.ten.shape.size() != 1) fail("build", at, fn + "() takes a 1-axis tensor, got " + describe(x) + (x.t == Value::Tensor && x.ten.shape.size() > 1 ? ": per row, foreach (x as row) => row." + fn + "()" : ""));
 		if (x.ten.mask) not_lowered(at, fn + "() of a conditional yield");
 		int64_t nd = (int64_t)x.ten.shape.size(), ax = axis_arg(at, a, (size_t)nd, -1), n = x.ten.shape[(size_t)ax];
 		if (n == 0) fail("run", at, fn + "() of no elements");
@@ -1946,13 +1971,15 @@ struct Interp {
 
 	Value field(Node *n, const Value &o)
 	{
-		if (o.t == Value::Tensor) {   /* x.T is std.transpose(x), x.length std.length(x) */
-			if (n->s == "T") return transpose(n, o);
-			if (n->s == "length") return length(n, o);
-			if (n->s == "shape") { std::vector<Value> d; for (int64_t k : o.ten.shape) d.push_back(Value::num_i(k)); return Value::array(d); }   /* (an array of sizes) */
-			fail("build", n, "a tensor has no property '" + n->s + "' (properties: T, length, shape)");
+		if (o.t == Value::Tensor || o.weak()) {   /* .shape and .dtype are a tensor's only properties (round 76: no .T, no .length) */
+			Ten t = o.t == Value::Tensor ? o.ten : materialise(o);
+			if (n->s == "shape") { std::vector<Value> d; for (int64_t k : t.shape) d.push_back(Value::num_i(k)); return Value::array(d); }   /* (an array of sizes) */
+			if (n->s == "dtype") { Value d; d.t = Value::DType; d.dt = t.dt; return d; }
+			if (n->s == "T") fail("build", n, "a tensor has no property 'T': write x.transpose() (properties: shape, dtype)");
+			if (n->s == "length") fail("build", n, "a tensor has no property 'length': write length(x), the size of the first axis (properties: shape, dtype)");
+			fail("build", n, "a tensor has no property '" + n->s + "' (properties: shape, dtype)");
 		}
-		if (o.t == Value::Arr && n->s == "length") return length(n, o);
+		if (o.t == Value::Arr && n->s == "length") fail("build", n, "a list has no property 'length': write length(x)");
 		return get_field(n, o, n->s);
 	}
 
@@ -2422,7 +2449,7 @@ struct Interp {
 			if (!g) fail("load", s, "cannot use \"" + s->s + "\"");
 			const std::map<std::string, Value> &mod = module(g);
 			if (s->flag) { for (const std::string &nm : s->strs) { auto it = mod.find(nm); if (it != mod.end()) env.scopes.back()[nm] = it->second; } }
-			else for (auto &kv : mod) if (kv.first[0] != '_') env.scopes.back()[kv.first] = kv.second;
+			else for (auto &kv : mod) if (kv.first[0] != '_' && !env.scopes.back().count(kv.first)) env.scopes.back()[kv.first] = kv.second;   /* (the scope's own names win) */
 			break;
 		}
 		default: eval(s, env); break;
@@ -2433,7 +2460,8 @@ struct Interp {
 	{
 		if (c.t == Value::Boolw) return c.b;
 		if (c.t == Value::Tensor && c.ten.dt == SK_BOOL && c.ten.shape.empty()) return c.ten.data()[0] != 0;
-		fail("build", at, "a condition must be a Bool (a 0-d Bool tensor or true/false), got " + describe(c) + (c.t == Value::Tensor && c.ten.dt == SK_BOOL ? " (element-wise choice: c ? a : b)" : ""));
+		if (c.t == Value::Tensor && c.ten.dt == SK_BOOL) fail("build", at, "a tensor has no truth value: use all(), any() or ?: (the condition is " + describe(c) + ")");
+		fail("build", at, "a condition must be a Bool (a 0-d Bool tensor or true/false), got " + describe(c));
 	}
 
 	Value number(Node *n)

@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// names from a wildcard import (use "f.skein";) sit in a scope just outside: a declaration of the scope shadows them, so a library that
+// grows a new name never breaks a file that already has that name; the library's other names stay visible
+//! expect = {"own": np.int64(30), "lib": np.int64(6)}
+skein 1;
+use "lib/helpers.skein";
+twice(x) => x * 10;
+{ own: twice(3), lib: thrice(2) }

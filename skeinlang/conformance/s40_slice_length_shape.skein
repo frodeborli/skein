@@ -3,5 +3,5 @@
 //! input x = np.arange(24.0).reshape(2, 3, 4)
 //! expect = {"s": x[:, :, 1:3], "len": np.int64(2), "rank": np.int64(3), "last": np.int64(4), "z": np.zeros((2, 3, 4)), "zi": np.zeros(3, dtype=np.int32)}
 skein 1;
-x => { s: x.slice(1, 2, axis: x.shape.length - 1), len: x.length, rank: x.shape.length, last: x.shape[x.shape.length - 1], z: zerosLike(x),
+x => { s: x.slice(1, 2, axis: length(x.shape) - 1), len: length(x), rank: length(x.shape), last: x.shape[length(x.shape) - 1], z: zerosLike(x),
        zi: zerosLike(i32([1, 2, 3])) }

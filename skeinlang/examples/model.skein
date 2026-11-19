@@ -10,5 +10,5 @@ layer(x, w, cfg, i) {
 (tokens: int[t], w, cfg) => {
     let x = w.model.embed_tokens[tokens];
     foreach sequential (w.model.layers as i => lw) { x = layer(x, lw, cfg, i); }
-    x.rmsNorm(w.model.norm) @ w.lm_head.weight.T
+    x.rmsNorm(w.model.norm) @ w.lm_head.weight.transpose()
 }

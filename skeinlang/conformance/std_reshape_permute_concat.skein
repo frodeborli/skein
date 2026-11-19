@@ -10,7 +10,7 @@
 //! expect c = np.concatenate([x, y], axis=-1)
 //! expect c0 = np.concatenate([x, x], axis=0)
 //! expect rows = np.stack([np.concatenate([x[i].reshape(12), y[i].reshape(6)]) for i in range(2)])
-//! expect perm = np.stack([x[i].T for i in range(2)])
+//! expect perm = np.stack([x[i].transpose() for i in range(2)])
 //! expect mixed = np.stack([np.concatenate([x[i], x[0]], axis=1) for i in range(2)])
 skein 1;
 (x, y) => {
@@ -18,7 +18,7 @@ skein 1;
     r2: x.reshape([3, -1]),
     p: permute(x, [2, 0, 1]),
     t: transpose(x),
-    c: concat([x, y], axis: x.shape.length - 1),
+    c: concat([x, y], axis: length(x.shape) - 1),
     c0: concat([x, x]),
     rows: foreach (zip(x, y) as [a, b]) { yield concat([reshape(a, [12]), reshape(b, [6])]); },
     perm: foreach (x as a) { yield permute(a, [1, 0]); },

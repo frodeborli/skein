@@ -10,11 +10,11 @@ rescale(old, cur) => cur == -inf ? 0 : exp(old - cur);
         let m = maximum(a.m, b.m);
         { m: m, l: a.l * rescale(a.m, m) + b.l * rescale(b.m, m), acc: a.acc * rescale(a.m, m) + b.acc * rescale(b.m, m) }
     }) {
-        let scores = qt @ kt.T / sqrt(d);
-        let m = maximum(s.m, max(scores, axis: scores.shape.length - 1, keepdims: true));
+        let scores = qt @ kt.transpose() / sqrt(d);
+        let m = maximum(s.m, max(scores, axis: length(scores.shape) - 1, keepdims: true));
         let c = rescale(s.m, m);
         let p = exp(scores - m);
-        s = { m: m, l: s.l * c + sum(p, axis: p.shape.length - 1, keepdims: true), acc: s.acc * c + p @ vt };
+        s = { m: m, l: s.l * c + sum(p, axis: length(p.shape) - 1, keepdims: true), acc: s.acc * c + p @ vt };
     }
     yield s.acc / s.l;
 }

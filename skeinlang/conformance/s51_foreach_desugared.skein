@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // every foreach is iteration over the index range 0 to n - 1 plus indexing: foreach (src as [k =>] v) body is
-// { let s = src; foreach (0 to s.length - 1 as k) { let v = s[k]; body } } with s and k names the program cannot write (src evaluated once);
+// { let s = src; foreach (0 to length(s) - 1 as k) { let v = s[k]; body } } with s and k names the program cannot write (src evaluated once);
 // zip's element is the array of its parts' elements; & writes v back to its position. Each form beside its desugared form
 //! input xs = rng.standard_normal(6)
 //! input ys = rng.standard_normal(6)
@@ -9,23 +9,23 @@
 skein 1;
 (xs, ys, m) => {
     let map = foreach (xs as x) { yield x * 2; };
-    let map_ = { let s = xs; foreach (0 to s.length - 1 as i) { let x = s[i]; yield x * 2; } };
+    let map_ = { let s = xs; foreach (0 to length(s) - 1 as i) { let x = s[i]; yield x * 2; } };
     let key = foreach (xs as i => x) { yield x * i; };
-    let key_ = { let s = xs; foreach (0 to s.length - 1 as i) { let x = s[i]; yield x * i; } };
+    let key_ = { let s = xs; foreach (0 to length(s) - 1 as i) { let x = s[i]; yield x * i; } };
     let zipped = foreach (zip(xs, ys) as [x, y]) { yield x * y; };
-    let zipped_ = { let s = xs; let t = ys; foreach (0 to s.length - 1 as i) { let [x, y] = [s[i], t[i]]; yield x * y; } };
+    let zipped_ = { let s = xs; let t = ys; foreach (0 to length(s) - 1 as i) { let [x, y] = [s[i], t[i]]; yield x * y; } };
     let rows = foreach (m as r) { yield r.sum(); };
-    let rows_ = { let s = m; foreach (0 to s.length - 1 as i) { let r = s[i]; yield r.sum(); } };
+    let rows_ = { let s = m; foreach (0 to length(s) - 1 as i) { let r = s[i]; yield r.sum(); } };
     let ref = xs;
     foreach (ref as &e) { e = e * 2; }
     let ref_ = xs;
-    ref_ = { let s = ref_; foreach (0 to s.length - 1 as i) { let e = s[i]; e = e * 2; yield e; } };
+    ref_ = { let s = ref_; foreach (0 to length(s) - 1 as i) { let e = s[i]; e = e * 2; yield e; } };
     let total = 0.0;
     foreach (xs as x) { total += x; }
     let total_ = 0.0;
-    { let s = xs; foreach (0 to s.length - 1 as i) { let x = s[i]; total_ += x; } }
+    { let s = xs; foreach (0 to length(s) - 1 as i) { let x = s[i]; total_ += x; } }
     let nest = foreach (m as r) { let t = r.sum(); yield foreach (xs as x) { yield t + x; }; };
-    let nest_ = { let s = m; foreach (0 to s.length - 1 as i) { let r = s[i]; let t = r.sum(); yield { let u = xs; foreach (0 to u.length - 1 as j) { let x = u[j]; yield t + x; } }; } };
+    let nest_ = { let s = m; foreach (0 to length(s) - 1 as i) { let r = s[i]; let t = r.sum(); yield { let u = xs; foreach (0 to length(u) - 1 as j) { let x = u[j]; yield t + x; } }; } };
     { map: map, map_: map_, key: key, key_: key_, zip: zipped, zip_: zipped_, rows: rows, rows_: rows_, ref: ref, ref_: ref_, sum: total, sum_: total_,
       nest: nest, nest_: nest_ }
 }

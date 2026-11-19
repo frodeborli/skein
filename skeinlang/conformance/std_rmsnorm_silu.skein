@@ -8,7 +8,7 @@
 //! expect norm = rms_norm(x, w)
 //! expect norm5 = rms_norm(x, w, 1e-5)
 //! expect act = silu(x)
-//! expect mlp = ((silu((x.astype(np.float64) @ g.T.astype(np.float64))) * (x.astype(np.float64) @ u.T.astype(np.float64))) @ dn.T.astype(np.float64)).astype(np.float32)
+//! expect mlp = ((silu((x.astype(np.float64) @ g.transpose().astype(np.float64))) * (x.astype(np.float64) @ u.transpose().astype(np.float64))) @ dn.transpose().astype(np.float64)).astype(np.float32)
 //! tol 1e-5 1e-6
 skein 1;
 (x, w, g, u, dn) => { norm: x.rmsNorm(w), norm5: rmsNorm(x, w, eps: 1e-5), act: silu(x), mlp: x.swiGlu(g, u, dn) }

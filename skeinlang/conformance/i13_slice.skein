@@ -5,4 +5,4 @@
 //! expect = {"r": x[2:5], "same": x[2:5], "past": x[8:10], "start_past": x[:0], "empty": x[:0], "last": x[8:10], "rows": m[1:3], "cols": m[:, 1:3]}
 skein 1;
 (x, m) => { r: x.slice(2, 3), same: x.from(2).first(3), past: x.slice(8, 12), start_past: x.slice(12, 3), empty: x.slice(4, 0),
-            last: x.slice(x.length - 2, 2), rows: m.slice(1, 2), cols: m.slice(1, 2, axis: 1) }
+            last: x.slice(length(x) - 2, 2), rows: m.slice(1, 2), cols: m.slice(1, 2, axis: 1) }

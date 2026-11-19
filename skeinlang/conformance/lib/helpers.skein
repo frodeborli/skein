@@ -2,3 +2,4 @@
 skein 1;
 _helper(x) => x * 2;
 twice(x) => _helper(x);
+thrice(x) => x * 3;

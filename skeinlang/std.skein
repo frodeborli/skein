@@ -10,30 +10,31 @@ skein 1;
 silu(x) => x * sigmoid(x);
 
 // along an axis: exp(x - max) / sum
-softmax(x, axis = x.shape.length - 1) {
+softmax(x, axis = length(x.shape) - 1) {
     let ex = exp(x - max(x, axis: axis, keepdims: true));
     ex / sum(ex, axis: axis, keepdims: true)
 }
 
 // the root mean square norm over the last axis, times the weight
-rmsNorm(x: [..., d], weight: [d], eps = 1e-6) => x * (1 / sqrt(mean(x * x, axis: x.shape.length - 1, keepdims: true) + eps)) * weight;
+rmsNorm(x: [..., d], weight: [d], eps = 1e-6) => x * (1 / sqrt(mean(x * x, axis: length(x.shape) - 1, keepdims: true) + eps)) * weight;
 
 // the integers 0 .. n - 1 (empty for n <= 0)
 range(n) => 0 to n - 1;
 
-// count evenly spaced Float64 values from a to b, both included (one: a)
-linspace(a, b, count) => f64(a) + f64(0 to count - 1) * ((f64(b) - a) / maximum(count - 1, 1));
+// count evenly spaced values from a to b, both included (one: a), of the dtype given (a creation function: the dtype is required);
+// computed in f64, then converted
+linspace(a, b, count, dtype) => dtype(f64(a) + f64(0 to count - 1) * ((f64(b) - a) / maximum(count - 1, 1)));
 
 // whether every element (along the axes; all by default) is true, and whether any is: all of nothing is true, any of nothing false
-all(x, axis = 0 to x.shape.length - 1) => sum(i64(!x), axis: axis) == 0;
-any(x, axis = 0 to x.shape.length - 1) => sum(i64(x), axis: axis) > 0;
+all(x, axis = 0 to length(x.shape) - 1) => sum(i64(!x), axis: axis) == 0;
+any(x, axis = 0 to length(x.shape) - 1) => sum(i64(x), axis: axis) > 0;
 
 // zeros of t's shape and dtype (the condition holds everywhere, NaN included: 0 takes t's dtype)
 zerosLike(t) => where((t == t) | (t != t), 0, t);
 
-// x @ w.T: a weight of [out, in] as checkpoints store it (x.T: transpose(x), the last two axes swapped, built in as reshape, permute and
+// x @ w.transpose(): a weight of [out, in] as checkpoints store it (x.transpose(): transpose(x), the last two axes swapped, built in as reshape, permute and
 // concat are)
-linear(x, w) => x @ w.T;
+linear(x, w) => x @ w.transpose();
 
 // the gated MLP of the Llama family: down(silu(gate(x)) * up(x))
 swiGlu(x, wGate, wUp, wDown) => (silu(x.linear(wGate)) * x.linear(wUp)).linear(wDown);
@@ -44,7 +45,7 @@ rope(x: [..., t, d], positions: [t], theta = 10000.0) {
     let half = intdiv(d, 2);
     let j = range(d);
     let angles = f32(positions).unsqueeze(1) * f32(1.0 / theta ** (f64(j % half * 2) / d));
-    x * cos(angles) + take(x, (j + half) % d, axis: x.shape.length - 1) * f32(j < half ? -1.0 : 1.0) * sin(angles)
+    x * cos(angles) + take(x, (j + half) % d, axis: length(x.shape) - 1) * f32(j < half ? -1.0 : 1.0) * sin(angles)
 }
 
 // scaled dot-product attention of q [hq, t, d] over k [hk, s, d], v [hk, s, dv] (hq a multiple of hk: grouped query heads), scores scaled
@@ -52,7 +53,7 @@ rope(x: [..., t, d], positions: [t], theta = 10000.0) {
 attention(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], causal = false) {
     let kv = intdiv(range(hq), intdiv(hq, hk));
     foreach (zip(q, kv) as [qh, kh]) {
-        let scores = qh @ k[kh].T * (1.0 / sqrt(d));
+        let scores = qh @ k[kh].transpose() * (1.0 / sqrt(d));
         yield softmax(causal ? ((range(t) + (s - t)).unsqueeze(1) < range(s) ? -inf : scores) : scores) @ v[kh];
     }
 }
@@ -71,7 +72,7 @@ attentionKv(q: [hq, t, d], k: [hk, t, d], v: [hk, t, dv], kCache: [cap, hk, d], 
     let kv = intdiv(range(hq), intdiv(hq, hk));
     let blocked = (pos + range(t)).unsqueeze(1) < range(cap);
     let out = foreach (zip(q, kv) as [qh, kh]) {
-        let scores = qh @ ks[kh].T * (1.0 / sqrt(d));
+        let scores = qh @ ks[kh].transpose() * (1.0 / sqrt(d));
         yield softmax(blocked ? -inf : scores) @ vs[kh];
     };
     { out: out, k: kc, v: vc }

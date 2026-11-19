@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// argmax: the first position of the largest along an axis (the last by default), Int64, a NaN the first NaN (NumPy's); intdiv(a, b):
+// argmax: the first position of the largest of a 1-axis tensor (per row: foreach (m as r) => r.argmax()), Int64, a NaN the first NaN (NumPy's); intdiv(a, b):
 // integer division truncated toward zero
 //! input x = np.array([1.0, 5.0, 2.0, 5.0])
 //! input y = np.array([1.0, np.nan, 2.0, np.nan])
@@ -8,4 +8,4 @@
 //! input b = np.array([2, 2, -2, -2, 3], dtype=np.int64)
 //! expect = {"x": np.int64(1), "nan": np.int64(1), "rows": np.argmax(m, axis=1), "cols": np.argmax(m, axis=0), "q": np.trunc(a / b).astype(np.int64), "n": np.int64(-3), "i32": np.array([3, -3], dtype=np.int32)}
 skein 1;
-(x, y, m, a, b) => { x: argmax(x), nan: argmax(y), rows: argmax(m), cols: argmax(m, axis: 0), q: intdiv(a, b), n: intdiv(-7, 2), i32: intdiv(i32([7, -7]), i32(2)) }
+(x, y, m, a, b) => { x: argmax(x), nan: argmax(y), rows: foreach (m as r) => r.argmax(), cols: foreach (m.transpose() as c) => c.argmax(), q: intdiv(a, b), n: intdiv(-7, 2), i32: intdiv(i32([7, -7]), i32(2)) }

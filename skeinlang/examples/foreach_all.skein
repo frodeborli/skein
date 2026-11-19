@@ -184,11 +184,11 @@ flash(q: [n, d], k: [m, d], v: [m, d]) => foreach (q.tiles(64) as i => qt) {
         { m: m, l: a.l * ca + b.l * cb, acc: a.acc * ca + b.acc * cb }
     }) {
         if (j <= i) {
-            let scores = causal(qt @ kt.T / sqrt(d), i, j);
-            let m = maximum(s.m, max(scores, axis: scores.shape.length - 1, keepdims: true));
+            let scores = causal(qt @ kt.transpose() / sqrt(d), i, j);
+            let m = maximum(s.m, max(scores, axis: length(scores.shape) - 1, keepdims: true));
             let p = exp(scores - m);
             let c = rescale(s.m, m);
-            s = { m: m, l: s.l * c + sum(p, axis: p.shape.length - 1, keepdims: true), acc: s.acc * c + p @ vt };
+            s = { m: m, l: s.l * c + sum(p, axis: length(p.shape) - 1, keepdims: true), acc: s.acc * c + p @ vt };
         }
     }
     yield s.acc / s.l;
