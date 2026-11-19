@@ -441,7 +441,7 @@ static void fmt_bytes(char *o, size_t n, uint64_t b)
 static const char *const op_names[] = {
 	"reshape", "permute", "broadcast_to", "slice", "pad", "flip", "update_slice", "neg", "exp", "log", "sqrt", "sin", "reciprocal", "add", "sub", "mul", "div", "pow", "maximum", "less",
 	"equal", "floor_divide", "remainder", "fmod", "bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift", "bitwise_right_shift", "where", "cast", "sum", "max", "prod", "matmul", "take",
-	"full", "arange", "contiguous", "scatter_add", "shape_of", "concat", "cos", "tanh", "erf", "sigmoid", "external", "result", "input", "constant", "dim", "topk_values", "topk_indices",
+	"full", "arange", "contiguous", "scatter_add", "shape_of", "concat", "cos", "tanh", "erf", "sigmoid", "external", "result", "input", "constant", "dim", "topk_values", "topk_indices", "scatter_max", "scatter_min",
 	"rms_norm", "layer_norm", "softmax", "silu", "gelu", "softplus", "rope", "rope_tables", "attention", "attention_kv", "gated_delta_rule", "causal_conv1d", "matmul_nbits", "attention_grad", "rms_norm_grad", "softmax_grad", "silu_grad", "rope_grad", "cross_entropy", "cross_entropy_grad", "adamw", "shard", "philox", "set_rows", "scan", "while_loop", "cond", "custom_vjp", "clamp", "callback", "topk"
 };
 _Static_assert(sizeof(op_names) / sizeof(op_names[0]) == SKOP_COUNT, "op_names follows the Op enum");
@@ -1354,7 +1354,7 @@ static bool light_op(int op)
 {
 	if (op == SKOP_ADAMW) return true;
 	if (op < 0 || op >= SKOP_FIRST_NAMED) return false;
-	return op != SKOP_MATMUL && op != SKOP_EXTERNAL && op != SKOP_RESULT && op != SKOP_INPUT && op != SKOP_CONSTANT && op != SKOP_SCATTER_ADD;
+	return op != SKOP_MATMUL && op != SKOP_EXTERNAL && op != SKOP_RESULT && op != SKOP_INPUT && op != SKOP_CONSTANT && op != SKOP_SCATTER_ADD && op != SKOP_SCATTER_MAX && op != SKOP_SCATTER_MIN;
 }
 
 /* the time of the operation at position q on a device of profile pf at the typical sizes (place_main's roofline, without decompositions) */

@@ -549,7 +549,7 @@ sk_status apply(Args &A, int op, sk_expr **out, size_t nout)
 		r = build(A.ctx, op, ops.data(), 1, iv.data(), (uint32_t)iv.size(), 0, -1);
 		break;
 	}
-	case SKOP_TAKE: case SKOP_SCATTER_ADD: {
+	case SKOP_TAKE: case SKOP_SCATTER_ADD: case SKOP_SCATTER_MAX: case SKOP_SCATTER_MIN: {
 		int64_t axis;
 		int nd;
 
@@ -962,7 +962,7 @@ AttrList *make_attrs(const sk_expr *x)
 		if (!iv[1]) add_ints(*l, "axes", iv + 2, niv - 2);
 		add_bool(*l, "keepdims", iv[0] != 0);
 		break;
-	case SKOP_TAKE: case SKOP_DIM: case SKOP_SCATTER_ADD: case SKOP_CONCAT: add_int(*l, "axis", iv[0]); break;
+	case SKOP_TAKE: case SKOP_DIM: case SKOP_SCATTER_ADD: case SKOP_SCATTER_MAX: case SKOP_SCATTER_MIN: case SKOP_CONCAT: add_int(*l, "axis", iv[0]); break;
 	case SKOP_TOPK_VALUES: case SKOP_TOPK_INDICES:
 		add_int(*l, "k", iv[0]); add_int(*l, "axis", iv[1]); add_bool(*l, "largest", iv[2] != 0);
 		break;
@@ -1001,7 +1001,7 @@ size_t attr_count(const sk_expr *x)
 	case SKOP_PAD: case SKOP_FULL: return 2;
 	case SKOP_SUM: case SKOP_MAX: case SKOP_PROD: return x->iv[1] ? 1 : 2;
 	case SKOP_RESHAPE: case SKOP_BROADCAST_TO: case SKOP_PERMUTE_DIMS: case SKOP_FLIP: case SKOP_UPDATE_SLICE: case SKOP_TAKE: case SKOP_DIM:
-	case SKOP_SCATTER_ADD: case SKOP_CONCAT: case SKOP_CAST: case SKOP_CONSTANT: case SKOP_RESULT: return 1;
+	case SKOP_SCATTER_ADD: case SKOP_SCATTER_MAX: case SKOP_SCATTER_MIN: case SKOP_CONCAT: case SKOP_CAST: case SKOP_CONSTANT: case SKOP_RESULT: return 1;
 	}
 	return x->ext ? x->ext->attrs.v.size() : 0;
 }

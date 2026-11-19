@@ -14,6 +14,8 @@ import json, math, os, re, sys
 import numpy as np
 import torch
 import torch.nn.functional as F
+import warnings
+warnings.filterwarnings('ignore', message='index_reduce')   # (torch: "index_reduce() is in beta"; the oracle of scatter_max/min)
 
 torch.set_default_dtype(torch.float64)
 TD = {'Float64': torch.float64, 'Float32': torch.float32, 'Float16': torch.float16, 'BFloat16': torch.bfloat16, 'Int64': torch.int64, 'Int32': torch.int32,
@@ -149,6 +151,10 @@ def build(op, I, a, dts):
         ax = a['axis'] % x.dim(); i = neg_idx(I['i'].to(torch.int64), x.shape[ax])
         u = I['u'].reshape(list(x.shape[:ax]) + [i.numel()] + list(x.shape[ax + 1:]))
         return [torch.index_add(x, ax, i.reshape(-1), u)]
+    if op in ('scatter_max', 'scatter_min'):
+        ax = a['axis'] % x.dim(); i = neg_idx(I['i'].to(torch.int64), x.shape[ax])
+        u = I['u'].reshape(list(x.shape[:ax]) + [i.numel()] + list(x.shape[ax + 1:]))
+        return [torch.index_reduce(x, ax, i.reshape(-1), u, 'amax' if op == 'scatter_max' else 'amin', include_self=False)]
     if op == 'topk':
         xx = x if x.is_floating_point() else x.to(torch.int64)
         v, i = torch.sort(xx, dim=a['axis'], descending=a['largest'], stable=True)
@@ -390,7 +396,9 @@ def compare(op, got, want, dt, S, cls, scale=1.0):
         tol = 8 * e * w.abs() + 4 * e * (max(m, 1.0) if op in ('sin', 'cos') else m)
     elif cls == 'mm':
         s = S[~wn][~wi] if S is not None else torch.full_like(w, m)
-        tol = (2.0 ** -10 + 64 * e) * (s if S is not None else torch.full_like(w, m) * 8) + 8 * e * w.abs()
+        # (TF32 keeps 10 bits of each Float32 input and may truncate them, as XLA's GPU dot does: a product is off by up to 2^-9 of its magnitude,
+        # round 72, an einsum on pjrt at 2^-9.9)
+        tol = (2.0 ** -9 + 64 * e) * (s if S is not None else torch.full_like(w, m) * 8) + 8 * e * w.abs()
     else:
         s = S[~wn][~wi] if S is not None else None
         tol = (64 * e * s + 8 * e * w.abs()) if s is not None else (64 * e * m + 8 * e * w.abs())

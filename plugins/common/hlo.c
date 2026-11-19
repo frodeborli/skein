@@ -641,27 +641,42 @@ static V take_step(T *c, const sk_step *s, V x, V idx)
 }
 
 /* scatter_add(x, idx, upd, axis): x with upd added at the positions idx along the axis (duplicates accumulate). upd has the shape of take(x, idx,
- * axis): its window dimensions are x's other axes, in their places around idx's. Float16/BFloat16 accumulate in Float32 */
+ * axis): its window dimensions are x's other axes, in their places around idx's. Float16/BFloat16 accumulate in Float32. scatter_max, scatter_min:
+ * the reached positions first set to one of their updates (a scatter that keeps the update), then the largest (smallest) combined into them: x's own
+ * value does not take part (include_self=False); exact in every dtype */
+static V scatter_one(T *c, V xx, V ix, V uu, const char *win, int ax, int in, const char *comb)
+{
+	int wd = xx.dt;
+	V r = nvlike(c, &xx, xx.dt);
+	unsigned u = c->uniq++;
+
+	if (comb) E(c, "    %s = \"stablehlo.scatter\"(%s, %s, %s) <{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [%s], inserted_window_dims = [%d], scatter_dims_to_operand_dims = [%d], index_vector_dim = %d>, indices_are_sorted = false, unique_indices = false}> ({\n"
+		"      ^bb0(%%a%u: %s, %%b%u: %s):\n        %%s%u = stablehlo.%s %%a%u, %%b%u : %s\n        stablehlo.return %%s%u : %s\n    }) : (%s, %s, %s) -> %s\n",
+		r.n, xx.n, ix.n, uu.n, win, ax, ax, in, u, TYS(wd), u, TYS(wd), u, comb, u, u, TYS(wd), u, TYS(wd), TY(&xx), TY(&ix), TY(&uu), TY(&r));
+	else E(c, "    %s = \"stablehlo.scatter\"(%s, %s, %s) <{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [%s], inserted_window_dims = [%d], scatter_dims_to_operand_dims = [%d], index_vector_dim = %d>, indices_are_sorted = false, unique_indices = false}> ({\n"
+		"      ^bb0(%%a%u: %s, %%b%u: %s):\n        stablehlo.return %%b%u : %s\n    }) : (%s, %s, %s) -> %s\n",
+		r.n, xx.n, ix.n, uu.n, win, ax, ax, in, u, TYS(wd), u, TYS(wd), u, TYS(wd), TY(&xx), TY(&ix), TY(&uu), TY(&r));
+	return r;
+}
+
 static V scatter_step(T *c, const sk_step *s, V x, V idx, V upd)
 {
-	int ax = (int)s->iv[0], xn = x.nd, in = idx.nd, wd = is_low(x.dt) ? SK_FLOAT32 : x.dt, nw = 0;
+	bool add = s->op == SKOP_SCATTER_ADD;
+	const char *fn = add ? "scatter_add" : s->op == SKOP_SCATTER_MAX ? "scatter_max" : "scatter_min";
+	int ax = (int)s->iv[0], xn = x.nd, in = idx.nd, wd = add && is_low(x.dt) ? SK_FLOAT32 : x.dt, nw = 0;
 	V xx = convert(c, x, wd), uu = convert(c, upd, wd), ix, r;
 	int64_t d2[ND];
 	char win[64] = "";
 	size_t p = 0;
-	unsigned u;
 
 	if (ax < 0) ax += xn;
 	for (int k = 0; k < in; k++) d2[k] = idx.d[k];
 	d2[in] = 1;
-	ix = reshape_to(c, wrap_index(c, convert(c, idx, SK_INT64), x.d[ax], "scatter_add", ax), in + 1, d2);
+	ix = reshape_to(c, wrap_index(c, convert(c, idx, SK_INT64), x.d[ax], fn, ax), in + 1, d2);
 	if (x.d[ax] == 0) return convert(c, x, s->dtype);   /* (an empty axis: no index is in range, so there are none) */
 	for (int a = 0; a < xn; a++) if (a != ax) p += snprintf(win + p, sizeof win - p, "%s%d", nw++ ? ", " : "", a < ax ? a : a - 1 + in);
-	r = nvlike(c, &xx, xx.dt);
-	u = c->uniq++;
-	E(c, "    %s = \"stablehlo.scatter\"(%s, %s, %s) <{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [%s], inserted_window_dims = [%d], scatter_dims_to_operand_dims = [%d], index_vector_dim = %d>, indices_are_sorted = false, unique_indices = false}> ({\n"
-		"      ^bb0(%%a%u: %s, %%b%u: %s):\n        %%s%u = stablehlo.add %%a%u, %%b%u : %s\n        stablehlo.return %%s%u : %s\n    }) : (%s, %s, %s) -> %s\n",
-		r.n, xx.n, ix.n, uu.n, win, ax, ax, in, u, TYS(wd), u, TYS(wd), u, u, u, TYS(wd), u, TYS(wd), TY(&xx), TY(&ix), TY(&uu), TY(&r));
+	if (add) r = scatter_one(c, xx, ix, uu, win, ax, in, "add");
+	else r = scatter_one(c, scatter_one(c, xx, ix, uu, win, ax, in, NULL), ix, uu, win, ax, in, s->op == SKOP_SCATTER_MAX ? "maximum" : "minimum");
 	return convert(c, r, s->dtype);
 }
 
@@ -1685,7 +1700,7 @@ static void step_op(T *c, int slot)
 	case SKOP_SUM: case SKOP_MAX: case SKOP_PROD: r = reduce_step(c, s, OPV(0)); break;
 	case SKOP_MATMUL: r = matmul_step(c, s, OPV(0), OPV(1)); break;
 	case SKOP_TAKE: r = take_step(c, s, OPV(0), OPV(1)); break;
-	case SKOP_SCATTER_ADD: r = scatter_step(c, s, OPV(0), OPV(1), OPV(2)); break;
+	case SKOP_SCATTER_ADD: case SKOP_SCATTER_MAX: case SKOP_SCATTER_MIN: r = scatter_step(c, s, OPV(0), OPV(1), OPV(2)); break;
 	case SKOP_TOPK_VALUES: case SKOP_TOPK_INDICES: r = topk_step(c, s, OPV(0)); break;
 	case SKOP_FULL: r = full_step(c, s); break;
 	case SKOP_ARANGE: r = arange_step(c, s); break;

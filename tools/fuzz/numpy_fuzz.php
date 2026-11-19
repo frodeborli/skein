@@ -1,7 +1,7 @@
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{DType, Buffer};
 use Skein\{Input, Graph};
-use Skein\{Arange, BroadcastTo, Cast, Concat, Contiguous, Flip, Full, Max, Pad, Permute, Prod, Reshape, ScatterAdd, Slice, Sum, Take, UpdateSlice, Where};
+use Skein\{Arange, BroadcastTo, Cast, Concat, Contiguous, Flip, Full, Max, Pad, Permute, Prod, Reshape, ScatterAdd, ScatterMax, ScatterMin, Slice, Sum, Take, UpdateSlice, Where};
 /* Helper of numpy_fuzz.py: builds every case's inputs and expression tree from the JSON spec, computes it with the reference backend
  * and prints {dtype, shape, hex} or {error} per case. */
 $cases = json_decode(file_get_contents($argv[1]), true);
@@ -49,6 +49,8 @@ function build(array $n, array $inputs, array &$bind, bool $use_inputs) {
     case 'reshape': return new Reshape($a[0], dyns($at['shape'], $inputs, $bind, $use_inputs));
     case 'index': $ix = $a[0] instanceof Buffers\Tensor ? new Contiguous($a[0]) : $a[0]; return $ix[$at['i']];
     case 'scatter_add': return new ScatterAdd($a[0], $a[1], $a[2], $at['axis']);
+    case 'scatter_max': return new ScatterMax($a[0], $a[1], $a[2], $at['axis']);
+    case 'scatter_min': return new ScatterMin($a[0], $a[1], $a[2], $at['axis']);
     case 'permute': return new Permute($a[0], $at['axes']);
     case 'broadcast_to': return new BroadcastTo($a[0], dyns($at['shape'], $inputs, $bind, $use_inputs));
     case 'slice': return new Slice($a[0], array_map(fn($r) => array_map(fn($x) => is_array($x) ? $a[$x['arg']] : $x, $r), $at['ranges']));

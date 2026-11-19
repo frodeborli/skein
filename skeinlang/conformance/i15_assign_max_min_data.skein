@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// x[i] max= v and x[i] min= v at positions from the data, with a position twice: every value takes part, x's own too (round 72: lowered as
+// scatter_max, scatter_min and the element-wise maximum, minimum with x)
+//! input x = np.array([1.0, 5.0, -2.0, 0.0], dtype=np.float32)
+//! input idx = np.array([2, 0, 2, 3], dtype=np.int64)
+//! input v = np.array([4.0, -1.0, 7.0, -3.0], dtype=np.float32)
+//! expect hi = np.array([1.0, 5.0, 7.0, 0.0], dtype=np.float32)
+//! expect lo = np.array([-1.0, 5.0, -2.0, -3.0], dtype=np.float32)
+skein 1;
+(x, idx, v) => {
+    let hi = x;
+    hi[idx] max= v;
+    let lo = x;
+    lo[idx] min= v;
+    { hi: hi, lo: lo }
+}

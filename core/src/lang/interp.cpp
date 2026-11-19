@@ -2035,6 +2035,14 @@ struct Interp {
 				nr = B->apply("set_rows", { Opd(rf), Opd(idx), Opd(vf) });
 			} else if (op == "+" || op == "-") {
 				nr = B->apply("scatter_add", { Opd(rf), Opd(idx), Opd(op == "-" ? B->un("neg", Opd(vf)) : vf) }, { Builder::a_int("axis", 0) });
+			} else if (op == "max" || op == "min") {   /* x's own value takes part: the reduction of the updates (duplicates too), then with x */
+				bool b8 = root.dt == SK_BOOL;
+				Ref r8 = b8 ? B->cast(Opd(rf), SK_INT8) : rf, v8 = b8 ? B->cast(Opd(vf), SK_INT8) : vf;
+				Ref sc = B->apply(op == "max" ? "scatter_max" : "scatter_min", { Opd(r8), Opd(idx), Opd(v8) }, { Builder::a_int("axis", 0) });
+				if (op == "max") nr = B->maximum(Opd(r8), Opd(sc));
+				else if (is_float(root.dt)) nr = B->un("neg", Opd(B->maximum(Opd(B->un("neg", Opd(r8))), Opd(B->un("neg", Opd(sc))))));   /* (NaN wins, as in maximum) */
+				else nr = B->where(Opd(B->less(Opd(sc), Opd(r8))), Opd(sc), Opd(r8));
+				if (b8) nr = B->cast(Opd(nr), SK_BOOL);
 			} else {
 				if (off.sym) not_lowered(at, "x[i] " + op + "= v with positions from the data (libskein's core scatters by adding or setting)");
 				std::set<int64_t> seen;
@@ -2704,11 +2712,10 @@ struct Interp {
 		return stack_loop(n, ys, ms, D, N, srcv);
 	}
 
-	/* ---- keyed yields: .sum(n) a scatter-add, .put(n) set_rows (both checked); .max(n), .min(n) not lowered ---- */
+	/* ---- keyed yields: .sum(n) scatter_add, .max(n), .min(n) scatter_max, scatter_min into their identity, .put(n) set_rows (checked) ---- */
 	Value keyed_reduce_sym(Node *at, const std::string &f, const Value &x, int64_t n)
 	{
 		const std::vector<KeyedItem> &items = *x.keyed;
-		if (f == "max" || f == "min") not_lowered(at, "keyed ." + f + "(n): libskein's core has scatter_add and set_rows, no scatter-" + f);
 		int dt = -1, weakk = 0;
 		std::vector<int64_t> eshape;
 		bool have_shape = false;
@@ -2763,6 +2770,20 @@ struct Interp {
 		try {
 			if (f == "sum") {
 				r = B->apply("scatter_add", { Opd(B->full({ bld::Item(O * n + 1), bld::Item(E) }, Opd((int64_t)0), dt)), Opd(slot), Opd(vals) }, { Builder::a_int("axis", 0) });
+			} else if (f == "max" || f == "min") {   /* the positions no key reaches: the identity (-inf/+inf, the integer's limits; Bool false/true) */
+				bool mx = f == "max";
+				int wdt = dt == SK_BOOL ? SK_INT8 : dt;
+				Opd id = Opd((int64_t)0);
+				if (is_float(wdt)) id = Opd(mx ? -INFINITY : INFINITY);
+				else if (dt == SK_BOOL) id = Opd((int64_t)(mx ? 0 : 1));
+				else if (is_uint(wdt)) {
+					int bits = (int)info(wdt).bits;
+					if (!mx && bits >= 64) not_lowered(at, "keyed .min(n) of UInt64 (its identity, 2^64 - 1, is no Int64)");
+					id = Opd((int64_t)(mx ? 0 : (int64_t)((uint64_t(1) << bits) - 1)));
+				} else { int bits = (int)info(wdt).bits; int64_t lo = bits >= 64 ? INT64_MIN : -(int64_t(1) << (bits - 1)); id = Opd(mx ? lo : ~lo); }
+				Ref v2 = dt == SK_BOOL ? B->cast(Opd(vals), SK_INT8) : vals;
+				r = B->apply(mx ? "scatter_max" : "scatter_min", { Opd(B->full({ bld::Item(O * n + 1), bld::Item(E) }, id, wdt)), Opd(slot), Opd(v2) }, { Builder::a_int("axis", 0) });
+				if (dt == SK_BOOL) r = B->cast(Opd(r), SK_BOOL);
 			} else {
 				Ref cnt = B->apply("scatter_add", { Opd(B->full({ bld::Item(O * n + 1) }, Opd((int64_t)0), SK_INT64)), Opd(slot), Opd(B->full({ bld::Item(O * Mn) }, Opd((int64_t)1), SK_INT64)) }, { Builder::a_int("axis", 0) });
 				bld::Range r0; r0.start = bld::Bound((int64_t)0); r0.stop = bld::Bound(O * n);

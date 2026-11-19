@@ -707,6 +707,9 @@ char philox_own;
 /* the own operation of scatter_add on a device without GET_ROWS_BACK (its userdata): srcs m [R, M] (rows of R values), u [R, N], indices [N] (I32,
  * not negative): m + the rows of u summed into rows indices[i], each sum from zero in the indices' order (ggml-cpu's and ggml-cuda's GET_ROWS_BACK) */
 char scatter_add_own;
+/* the own operations of scatter_max and scatter_min (ggml has neither): srcs m [R, M], u [R, N], indices [N] as scatter_add_own's; the rows indices[i]
+ * take the largest (smallest) of their updates, NaN winning; the other rows m's (x's own value does not take part) */
+char scatter_max_own, scatter_min_own;
 
 /* Philox4x32-10 (core's decomposition of philox, ops.cpp): the 4 words of counter block j from the offset are elements 4j .. 4j+3 */
 void philox_words(uint64_t seed, uint64_t offset, uint32_t *out, int64_t n)
@@ -1660,7 +1663,7 @@ bool Tr::step(uint32_t i)
 		int64_t n = 1;
 		for (int a = 0; a < s.ndim; a++) { if (s.dims[a] < 0) known = false; else if (__builtin_mul_overflow(n, s.dims[a], &n)) over = true; }
 		if (known && (over || n > ((int64_t)1 << 40))) return no("a value of more than 2^40 elements (more than any device holds)");
-		if ((s.op == SKOP_TAKE || s.op == SKOP_SCATTER_ADD) && s.noperands >= 2 && s.niv >= 1) {   /* (indices into an axis of 0: every one out of range, as the
+		if ((s.op == SKOP_TAKE || s.op == SKOP_SCATTER_ADD || s.op == SKOP_SCATTER_MAX || s.op == SKOP_SCATTER_MIN) && s.noperands >= 2 && s.niv >= 1) {   /* (indices into an axis of 0: every one out of range, as the
 			                                                                                       * reference says; a division by 0 in take(), round 56) */
 			const sk_step &x = p->steps[s.operands[0]], &ix = p->steps[s.operands[1]];
 			int64_t ni = 1;
@@ -2503,19 +2506,26 @@ bool Tr::step(uint32_t i)
 		r = as_dt(r, dt);
 		break;
 	}
-	case SKOP_SCATTER_ADD: {   /* x plus get_rows_back of the updates (along the axis, as the outermost of matrices [rest, M]); the indices flattened */
+	case SKOP_SCATTER_ADD: case SKOP_SCATTER_MAX: case SKOP_SCATTER_MIN: {   /* add: x plus get_rows_back of the updates (along the axis, as the outermost of
+		                                                                          * matrices [rest, M]); the indices flattened. max, min: the plugin's own */
 		const sk_step &ix = p->steps[s.operands[1]], &xs = p->steps[s.operands[0]];
-		if (O(1).t->type != GGML_TYPE_I32) return no("scatter_add() with indices other than I32");
-		if (nd > 4) return no("scatter_add() of more than 4 dimensions");
+		if (O(1).t->type != GGML_TYPE_I32) return no("%s() with indices other than I32", s.op_name);
+		if (nd > 4) return no("%s() of more than 4 dimensions", s.op_name);
+		bool iq = s.op != SKOP_SCATTER_ADD && held(dt) == SK_INT32;   /* (max, min of integers: on their held Int32, exact) */
+		if (s.op != SKOP_SCATTER_ADD && (dt == SK_INT64 || dt == SK_UINT64 || dt == SK_UINT32)) return no("%s() of %s (held as Int32: not exact)", s.op_name, sk_dtype_name((sk_dtype)dt));
 		int k = nd - 1 - (int)s.iv[0];
 		int64_t nek[4], neu[4], nu[4] = { 1, 1, 1, 1 }, nidx = 1;
 		for (int a = 0; a < ix.ndim; a++) nidx *= ix.dims[a];
 		for (int a = 0; a < nd; a++) nu[nd - 1 - a] = a == s.iv[0] ? nidx : xs.dims[a];   /* (the updates with the indices' axes as one) */
-		ggml_tensor *u = ggml_reshape_4d(g, cont(f32(O(2).t)), nu[0], nu[1], nu[2], nu[3]);
-		ggml_tensor *m = outer(f32(O(0).t), k, nek), *um = outer(u, k, neu);
-		ggml_tensor *ri = rows_index(s.operands[1], O(1).t, p->steps[s.operands[0]].dims[s.iv[0]], "scatter_add");   /* (negative indices count from the end) */
+		ggml_tensor *u = ggml_reshape_4d(g, cont(iq ? O(2).t : f32(O(2).t)), nu[0], nu[1], nu[2], nu[3]);
+		ggml_tensor *m = outer(iq ? O(0).t : f32(O(0).t), k, nek), *um = outer(u, k, neu);
+		ggml_tensor *ri = rows_index(s.operands[1], O(1).t, p->steps[s.operands[0]].dims[s.iv[0]], s.op_name);   /* (negative indices count from the end) */
 		ggml_tensor *sum;
-		if (ggml_tensor *gb = runs(ggml_get_rows_back(g, um, ri, m))) sum = ggml_add(g, m, gb);
+		if (s.op != SKOP_SCATTER_ADD) {
+			ggml_tensor *args[3] = { m, cont(um), cont(ri) };
+			pl->own_ops = true;
+			sum = ggml_custom_4d(g, iq ? GGML_TYPE_I32 : GGML_TYPE_F32, m->ne[0], m->ne[1], 1, 1, args, 3, own_op_cpu, 1, s.op == SKOP_SCATTER_MAX ? &scatter_max_own : &scatter_min_own);
+		} else if (ggml_tensor *gb = runs(ggml_get_rows_back(g, um, ri, m))) sum = ggml_add(g, m, gb);
 		else {   /* a device without GET_ROWS_BACK (ggml-metal): the plugin sums the rows itself, on the host, as ggml-cpu's kernel does (scatter_add_own) */
 			ggml_tensor *args[3] = { m, cont(um), cont(ri) };
 			pl->own_ops = true;
@@ -3811,6 +3821,34 @@ ggml_status compute_own_ops(Plan *pl)
 			std::vector<float> f(n);
 			for (int64_t e = 0; e < n; e++) f[e] = (float)(shift >= 32 ? 0u : bits[e] >> shift);
 			ggml_backend_tensor_set(t, f.data(), 0, n * sizeof(float));
+			continue;
+		}
+		if (((const ggml_custom_op_params *)t->op_params)->userdata == &scatter_max_own || ((const ggml_custom_op_params *)t->op_params)->userdata == &scatter_min_own) {
+			bool mx = ((const ggml_custom_op_params *)t->op_params)->userdata == &scatter_max_own;
+			ggml_backend_synchronize(pl->be);
+			const ggml_tensor *u = t->src[1], *ix = t->src[2];
+			int64_t R = x->ne[0], M = x->ne[1], N = ix->ne[0];
+			auto combine = [&](auto zero) -> bool {   /* (float or int32_t, as the tensors hold them) */
+				using E = decltype(zero);
+				std::vector<E> mv(R * M), uv(R * N);
+				std::vector<int32_t> iv(N);
+				std::vector<uint8_t> seen(M, 0);
+				ggml_backend_tensor_get(x, mv.data(), 0, mv.size() * sizeof(E));
+				ggml_backend_tensor_get(u, uv.data(), 0, uv.size() * sizeof(E));
+				ggml_backend_tensor_get(ix, iv.data(), 0, iv.size() * sizeof(int32_t));
+				for (int64_t i = 0; i < N; i++) {
+					if (iv[i] < 0 || iv[i] >= M) return false;   /* (out of range: the plan's index checks say so before) */
+					E *d = &mv[(size_t)iv[i] * R];
+					const E *src = &uv[(size_t)i * R];
+					bool first = !seen[iv[i]];
+					seen[iv[i]] = 1;
+					for (int64_t e = 0; e < R; e++)
+						if (first || src[e] != src[e] || (d[e] == d[e] && (mx ? src[e] > d[e] : src[e] < d[e]))) d[e] = src[e];   /* (NaN wins) */
+				}
+				ggml_backend_tensor_set(t, mv.data(), 0, mv.size() * sizeof(E));
+				return true;
+			};
+			if (!(t->type == GGML_TYPE_I32 ? combine((int32_t)0) : combine(0.0f))) return GGML_STATUS_FAILED;
 			continue;
 		}
 		if (((const ggml_custom_op_params *)t->op_params)->userdata == &scatter_add_own) {

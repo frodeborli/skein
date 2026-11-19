@@ -2,7 +2,7 @@
 /* The cases of the differential op tests: diffops_build() makes an operation's results from Inputs (oracle.py computes the same in torch, by the
  * same key), diffops_cases() lists the cases (dtypes, shapes from rank 0 to 6, size-0 and size-1 axes, broadcasting, strided inputs). */
 use Buffers\DType;
-use Skein\{Arange, Argmax, Argmin, Argsort, Attention, BroadcastTo, Cast, Clamp, Concat, Contiguous, CrossEntropy, Div, Einsum, Flip, Full, Gelu, L2Normalize, LayerNorm, LogSoftmax, MatMul, Minimum, Norm, OneHot, Pad, Permute, RepeatInterleave, Reshape, RmsNorm, Rope, ScatterAdd, SetRows, Slice, Softmax, Sort, Sum, Take, TakeAlongAxis, UpdateSlice, Where};
+use Skein\{Arange, Argmax, Argmin, Argsort, Attention, BroadcastTo, Cast, Clamp, Concat, Contiguous, CrossEntropy, Div, Einsum, Flip, Full, Gelu, L2Normalize, LayerNorm, LogSoftmax, MatMul, Minimum, Norm, OneHot, Pad, Permute, RepeatInterleave, Reshape, RmsNorm, Rope, ScatterAdd, ScatterMax, ScatterMin, SetRows, Slice, Softmax, Sort, Sum, Take, TakeAlongAxis, UpdateSlice, Where};
 use Skein\nn\functional\{BinaryCrossEntropyWithLogits, Conv1d, Conv2d, Embedding, HuberLoss, KlDiv, NllLoss};
 use Skein\linalg\{Cholesky, Eigh, Eye, Lu, MatrixTranspose, Pinv, Qr, Slogdet, Svd, TriangularSolve};
 use Skein\fft\{Irfft, Irfftn, Rfft, Rfftn};
@@ -37,6 +37,8 @@ function diffops_build(string $op, array $I, array $a): array
         'contiguous' => [new Contiguous($I['x'])],
         'take' => [new Take($I['x'], $I['i'], $a['axis'])],
         'scatter_add' => [new ScatterAdd($I['x'], $I['i'], $I['u'], $a['axis'])],
+        'scatter_max' => [new ScatterMax($I['x'], $I['i'], $I['u'], $a['axis'])],
+        'scatter_min' => [new ScatterMin($I['x'], $I['i'], $I['u'], $a['axis'])],
         'topk' => (fn($t) => [$t, $t->indices])(new Skein\Topk($I['x'], $a['k'], $a['axis'], $a['largest'])),
         'set_rows' => [new SetRows($I['x'], $I['i'], $I['u'])],
         'full' => [new Full($a['shape'], $a['value'], constant(DType::class . '::' . $a['dtype']))],
@@ -235,6 +237,16 @@ function diffops_cases(): array
     foreach ([[[5, 3], [7], 0, 'idx:5'], [[4, 6], [3], 1, 'idx+:6'], [[3, 4, 2], [2, 2], 1, 'idx+:4']] as [$s, $is, $ax, $k]) {
         $us = $s; array_splice($us, $ax < 0 ? count($s) + $ax : $ax, 1, $is);
         $add('scatter_add', ['x' => $in('Float32', $s), 'i' => $in('Int64', $is, $k), 'u' => $in('Float32', $us)], ['axis' => $ax]);
+    }
+    /* scatter_max, scatter_min (torch's index_reduce amax/amin, include_self=False: the positions no index reaches keep x; distinct random values,
+     * so that no update ties with x, where torch's gradient counts x among the maxima although it does not take part) */
+    foreach (['scatter_max', 'scatter_min'] as $op) {
+        foreach ([[[5, 3], [7], 0, 'idx:5'], [[4, 6], [3], 1, 'idx+:6'], [[3, 4, 2], [2, 2], 1, 'idx+:4']] as [$s, $is, $ax, $k]) {
+            $us = $s; array_splice($us, $ax < 0 ? count($s) + $ax : $ax, 1, $is);
+            $add($op, ['x' => $in('Float32', $s), 'i' => $in('Int64', $is, $k), 'u' => $in('Float32', $us)], ['axis' => $ax]);
+        }
+        $add($op, ['x' => $in('Float16', [6, 4]), 'i' => $in('Int64', [9], 'idx:6'), 'u' => $in('Float16', [9, 4])], ['axis' => 0]);
+        $add($op, ['x' => $in('Int32', [6, 4], 'int'), 'i' => $in('Int64', [9], 'idx:6'), 'u' => $in('Int32', [9, 4], 'int')], ['axis' => 0]);
     }
     foreach ([[[4, 9], 3, -1, true], [[4, 9], 9, -1, false], [[6, 3], 2, 0, true], [[17], 5, 0, true], [[2, 3, 33], 4, -1, false]] as [$s, $k, $ax, $lg])
         $add('topk', ['x' => $in('Float32', $s, 'distinct')], ['k' => $k, 'axis' => $ax, 'largest' => $lg]);

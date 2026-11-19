@@ -1147,7 +1147,8 @@ static bool tr_step_inner(T *c, int slot, const sk_step *s)
 		r.name = n2a(c, "Gather", OPV(0).name, idx.name, AI("axis", s->iv[0]));
 		break;
 	}
-	case SKOP_SCATTER_ADD: {
+	case SKOP_SCATTER_ADD: case SKOP_SCATTER_MAX: case SKOP_SCATTER_MIN: {   /* max, min: the reached positions first set to one of their updates
+		                                                                          * (reduction none), then reduced into (x's own value does not take part) */
 		V x = OPV(0), idx = cv(c, OPV(1), SK_INT64), upd = OPV(2);
 		int64_t ax = s->iv[0];
 		int nd = c->p->steps[s->operands[0]].ndim, rid = c->p->steps[s->operands[1]].ndim;
@@ -1171,9 +1172,11 @@ static bool tr_step_inner(T *c, int slot, const sk_step *s)
 		ir = n2(c, "Reshape", iflat, node(c, "Concat", 3, parts, &AI("axis", 0), 1));
 		ie = n2(c, "Expand", ir, shape_of(c, uflat));
 		{
-			A at[2] = { AI("axis", ax), AS("reduction", "add") };
+			A at[2] = { AI("axis", ax), AS("reduction", s->op == SKOP_SCATTER_ADD ? "add" : s->op == SKOP_SCATTER_MAX ? "max" : "min") };
+			const char *base = xw.name;
 
-			r = cv(c, mk(node(c, "ScatterElements", 3, (const char *[]){ xw.name, ie, uflat }, at, 2), w), out);
+			if (s->op != SKOP_SCATTER_ADD) base = node(c, "ScatterElements", 3, (const char *[]){ xw.name, ie, uflat }, &AI("axis", ax), 1);
+			r = cv(c, mk(node(c, "ScatterElements", 3, (const char *[]){ base, ie, uflat }, at, 2), w), out);
 		}
 		break;
 	}
@@ -1305,7 +1308,7 @@ bool ow_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen
 	switch (s->op) {
 	case SKOP_RESHAPE: case SKOP_PERMUTE_DIMS: case SKOP_BROADCAST_TO: case SKOP_SLICE: case SKOP_PAD: case SKOP_FLIP:
 	case SKOP_UPDATE_SLICE: case SKOP_CONTIGUOUS: case SKOP_TAKE: case SKOP_FULL: case SKOP_SHAPE_OF: case SKOP_DIM:
-	case SKOP_CAST: case SKOP_SCATTER_ADD: case SKOP_WHERE:
+	case SKOP_CAST: case SKOP_SCATTER_ADD: case SKOP_SCATTER_MAX: case SKOP_SCATTER_MIN: case SKOP_WHERE:
 		arith = false;
 		break;
 	}
@@ -1318,7 +1321,8 @@ bool ow_step_supported(const sk_program *p, uint32_t i, char *why, size_t whylen
 		for (uint32_t j = 0; j < s->noperands; j++) if (p->steps[s->operands[j]].dtype == SK_UINT64) NO("UInt64 arithmetic");
 		if (s->dtype == SK_UINT64 && s->op != SKOP_SUM && s->op != SKOP_PROD && s->op != SKOP_ARANGE) NO("UInt64 arithmetic");
 	}
-	if (s->op == SKOP_SCATTER_ADD && (p->steps[s->operands[0]].ndim < 0 || p->steps[s->operands[1]].ndim < 0)) NO("scatter_add of tensors of unknown rank");
+	if ((s->op == SKOP_SCATTER_ADD || s->op == SKOP_SCATTER_MAX || s->op == SKOP_SCATTER_MIN) && (p->steps[s->operands[0]].ndim < 0 || p->steps[s->operands[1]].ndim < 0)) NO("%s of tensors of unknown rank", s->op_name);
+	if ((s->op == SKOP_SCATTER_MAX || s->op == SKOP_SCATTER_MIN) && s->dtype == SK_UINT64) NO("%s of UInt64 (computed as Int64, the order would change)", s->op_name);
 	if (s->op == SKOP_SLICE) {
 		for (uint32_t i = 0; i < s->niv / 4; i++) {
 			int64_t flags = s->iv[4 * i + 3];

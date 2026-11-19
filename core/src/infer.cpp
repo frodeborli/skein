@@ -14,7 +14,7 @@ const char *const op_names[OP_REGISTRY_COUNT] = {
 	"bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift", "bitwise_right_shift",
 	"where", "cast", "sum", "max", "prod", "matmul", "take", "full", "arange", "contiguous",
 	"scatter_add", "shape_of", "concat", "cos", "tanh", "erf", "sigmoid",
-	"external", "result", "input", "constant", "dim", "topk_values", "topk_indices",
+	"external", "result", "input", "constant", "dim", "topk_values", "topk_indices", "scatter_max", "scatter_min",
 	"rms_norm", "layer_norm", "softmax", "silu", "gelu", "softplus", "rope", "rope_tables",
 	"attention", "attention_kv", "gated_delta_rule", "causal_conv1d", "matmul_nbits", "attention_grad", "rms_norm_grad", "softmax_grad", "silu_grad", "rope_grad", "cross_entropy", "cross_entropy_grad", "adamw", "shard", "philox", "set_rows", "scan", "while_loop", "cond", "custom_vjp", "clamp", "callback", "topk",
 	"tensor",
@@ -558,28 +558,30 @@ bool infer(int op, const int64_t *iv, uint32_t niv, int adt, const Type *in, uin
 		out->ndim = 1;
 		out->dims[0] = x->ndim;
 		return true;
-	case SKOP_SCATTER_ADD: {
+	case SKOP_SCATTER_ADD: case SKOP_SCATTER_MAX: case SKOP_SCATTER_MIN: {
+		const char *fn = op == SKOP_SCATTER_ADD ? "scatter_add" : op == SKOP_SCATTER_MAX ? "scatter_max" : "scatter_min";
 		const Type *idx = &in[1], *upd = &in[2];
 		int64_t ax = iv[0];
 		Type tk;
 		int c;
 
 		if (idx->dtype >= 0 && kind_of(idx->dtype) != K_INT && kind_of(idx->dtype) != K_UINT) {
-			ETYPE(e, "scatter_add(): the indices must be integers, got %s; cast() them to Int64 (cast($i, DType::Int64))", dtname(idx->dtype));
+			ETYPE(e, "%s(): the indices must be integers, got %s; cast() them to Int64 (cast($i, DType::Int64))", fn, dtname(idx->dtype));
 			return false;
 		}
-		if (x->dtype >= 0 && kind_of(x->dtype) == K_BOOL) { ETYPE(e, "scatter_add() is not defined for bool tensors; cast() them to a number first (cast($x, DType::Int32))"); return false; }
+		if (x->dtype >= 0 && kind_of(x->dtype) == K_BOOL) { ETYPE(e, "%s() is not defined for bool tensors; cast() them to a number first (cast($x, DType::Int32))", fn); return false; }
+		if (op != SKOP_SCATTER_ADD && x->dtype >= 0 && kind_of(x->dtype) == K_COMPLEX) { ETYPE(e, "%s() is not defined for complex tensors (they have no order)", fn); return false; }
 		c = x->dtype >= 0 && !upd->weak && upd->dtype >= 0 ? promote(x->dtype, upd->dtype, e) : -1;
 		if (c == -2) return false;
 		if (c >= 0 && c != x->dtype) {
-			ETYPE(e, "scatter_add(): the updates are %s but the tensor is %s; cast() the updates to %s (cast($u, DType::%s))", dtname(upd->dtype), dtname(x->dtype), dtname(x->dtype), dtname(x->dtype));
+			ETYPE(e, "%s(): the updates are %s but the tensor is %s; cast() the updates to %s (cast($u, DType::%s))", fn, dtname(upd->dtype), dtname(x->dtype), dtname(x->dtype), dtname(x->dtype));
 			return false;
 		}
-		if (x->ndim == 0) { EVALUE(e, "scatter_add() does not accept a 0-d tensor"); return false; }
+		if (x->ndim == 0) { EVALUE(e, "%s() does not accept a 0-d tensor", fn); return false; }
 		*out = *x;
 		out->weak = 0;
 		if (x->ndim < 0 || idx->ndim < 0 || upd->ndim < 0) return true;
-		if (ax < -x->ndim || ax >= x->ndim) { EVALUE(e, "scatter_add(): axis %" PRId64 " is out of bounds for a tensor of %d dimensions", ax, x->ndim); return false; }
+		if (ax < -x->ndim || ax >= x->ndim) { EVALUE(e, "%s(): axis %" PRId64 " is out of bounds for a tensor of %d dimensions", fn, ax, x->ndim); return false; }
 		if (ax < 0) ax += x->ndim;
 		{
 			int64_t tiv[1] = { ax };
@@ -595,7 +597,7 @@ bool infer(int op, const int64_t *iv, uint32_t niv, int adt, const Type *in, uin
 	bad_updates:
 		shape_fmt(sa, sizeof sa, upd->dims, upd->ndim);
 		shape_fmt(sb, sizeof sb, tk.dims, tk.ndim);
-		EVALUE(e, "scatter_add(): the updates have shape %s but take(x, indices, axis) has shape %s", sa, sb);
+		EVALUE(e, "%s(): the updates have shape %s but take(x, indices, axis) has shape %s", fn, sa, sb);
 		return false;
 	}
 	case SKOP_DIM:

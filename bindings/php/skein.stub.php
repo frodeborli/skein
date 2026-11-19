@@ -66,6 +66,8 @@ enum Op: string
     case Dim = 'dim';
     case TopkValues = 'topk_values';
     case TopkIndices = 'topk_indices';
+    case ScatterMax = 'scatter_max';
+    case ScatterMin = 'scatter_min';
     case RmsNorm = 'rms_norm';
     case LayerNorm = 'layer_norm';
     case Softmax = 'softmax';

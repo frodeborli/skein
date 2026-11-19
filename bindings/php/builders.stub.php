@@ -91,6 +91,10 @@ function topk(\Buffers\TensorAggregate|int|float|bool $x, int $k, int $axis = -1
 
 /** $x with $updates added at the positions $indices along $axis (functional; duplicate indices accumulate; negative indices count from the end). $updates has the shape of new Take($x, $indices, $axis). The gradient of Take. */
 function scatter_add(\Buffers\TensorAggregate|int|float|bool $x, \Buffers\TensorAggregate|int|float|bool $indices, \Buffers\TensorAggregate|int|float|bool $updates, int $axis = 0): Expression {}
+/** $x with each position that $indices reach along $axis set to the largest of the $updates there ($x's own value does not take part, as torch's scatter_reduce amax with include_self=False; NaN wins); the other positions as in $x. $updates has the shape of new Take($x, $indices, $axis). */
+function scatter_max(\Buffers\TensorAggregate|int|float|bool $x, \Buffers\TensorAggregate|int|float|bool $indices, \Buffers\TensorAggregate|int|float|bool $updates, int $axis = 0): Expression {}
+/** $x with each position that $indices reach along $axis set to the smallest of the $updates there ($x's own value does not take part, as torch's scatter_reduce amin with include_self=False; NaN wins); the other positions as in $x. $updates has the shape of new Take($x, $indices, $axis). */
+function scatter_min(\Buffers\TensorAggregate|int|float|bool $x, \Buffers\TensorAggregate|int|float|bool $indices, \Buffers\TensorAggregate|int|float|bool $updates, int $axis = 0): Expression {}
 /** The dimensions of $x as a 1-D Int64 Expression (the rank must be known). */
 function shape_of(\Buffers\TensorAggregate|int|float|bool $x): Expression {}
 /** dimension $axis of $x as a 0-d Int64 Expression: its size when it is known, else resolved when computing (a symbolic dimension: $x->shape[$axis] gives one) */

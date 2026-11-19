@@ -675,6 +675,36 @@ final class Dim extends Operation
 }
 
 /**
+ * X with each position that an index reaches (along the axis) the largest of the updates there (x's own value does not take part:
+ * include_self=False); the other positions as in x. NaN wins.
+ *
+ * One operation: $e->op is Op::ScatterMax; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
+ * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x, indices, updates).
+ * Numerics: exact
+ * Gradient: x: the gradient where no index reaches, else 0; updates: the gradient of their position, split evenly over the updates equal to
+ * its result (the indices: none)
+ */
+final class ScatterMax extends Operation
+{
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x, \Buffers\TensorAggregate|int|float|bool|string|null $indices, \Buffers\TensorAggregate|int|float|bool|string|null $updates, int $axis = 0) {}
+}
+
+/**
+ * X with each position that an index reaches (along the axis) the smallest of the updates there (x's own value does not take part:
+ * include_self=False); the other positions as in x. NaN wins.
+ *
+ * One operation: $e->op is Op::ScatterMin; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
+ * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x, indices, updates).
+ * Numerics: exact
+ * Gradient: x: the gradient where no index reaches, else 0; updates: the gradient of their position, split evenly over the updates equal to
+ * its result (the indices: none)
+ */
+final class ScatterMin extends Operation
+{
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x, \Buffers\TensorAggregate|int|float|bool|string|null $indices, \Buffers\TensorAggregate|int|float|bool|string|null $updates, int $axis = 0) {}
+}
+
+/**
  * X * rsqrt(mean(x^2, last axis) + eps) * w (offset: 1 + w), the statistics in Float32 (Float64 for Float64), the result in the dtype of x;
  * cast_before_scale: rounded to that dtype before the weight (Llama).
  *

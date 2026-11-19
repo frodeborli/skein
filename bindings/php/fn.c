@@ -761,7 +761,7 @@ fail:
 	RETURN_THROWS();
 }
 
-ZEND_FUNCTION(Skein_scatter_add)
+static void scatter(INTERNAL_FUNCTION_PARAMETERS, int op)
 {
 	zval *a, *b, *c;
 	zend_long axis = 0;
@@ -775,10 +775,13 @@ ZEND_FUNCTION(Skein_scatter_add)
 	if (!ps_operand_from_zval(c, 3, &o[2])) { release_ops(o, 2); RETURN_THROWS(); }
 	if (!norm_axis(a, &axis, 4)) { release_ops(o, 3); RETURN_THROWS(); }
 	at = a_int("axis", axis);
-	r = ps_apply1(PS_OP_ScatterAdd, o, 3, &at, 1);
+	r = ps_apply1(op, o, 3, &at, 1);
 	release_ops(o, 3);
 	RETURN_EXPR(r);
 }
+ZEND_FUNCTION(Skein_scatter_add) { scatter(INTERNAL_FUNCTION_PARAM_PASSTHRU, PS_OP_ScatterAdd); }
+ZEND_FUNCTION(Skein_scatter_max) { scatter(INTERNAL_FUNCTION_PARAM_PASSTHRU, PS_OP_ScatterMax); }
+ZEND_FUNCTION(Skein_scatter_min) { scatter(INTERNAL_FUNCTION_PARAM_PASSTHRU, PS_OP_ScatterMin); }
 
 /* ---- indexing and operators ---- */
 

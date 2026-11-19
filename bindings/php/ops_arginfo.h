@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: b1709c863e6c81a39a4f5d93c6a4ed0f14608654 */
+ * Stub hash: 1d18c232e122b1c9b36606cc709363b2366675f2 */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Reshape___construct, 0, 0, 2)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
@@ -162,6 +162,10 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Dim___construct, 0, 0, 2)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO(0, axis, IS_LONG, 0)
 ZEND_END_ARG_INFO()
+
+#define arginfo_class_Skein_ScatterMax___construct arginfo_class_Skein_ScatterAdd___construct
+
+#define arginfo_class_Skein_ScatterMin___construct arginfo_class_Skein_ScatterAdd___construct
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_RmsNorm___construct, 0, 0, 1)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
@@ -437,6 +441,8 @@ ZEND_METHOD(Skein_Erf, __construct);
 ZEND_METHOD(Skein_Sigmoid, __construct);
 ZEND_METHOD(Skein_Constant, __construct);
 ZEND_METHOD(Skein_Dim, __construct);
+ZEND_METHOD(Skein_ScatterMax, __construct);
+ZEND_METHOD(Skein_ScatterMin, __construct);
 ZEND_METHOD(Skein_RmsNorm, __construct);
 ZEND_METHOD(Skein_LayerNorm, __construct);
 ZEND_METHOD(Skein_Softmax, __construct);
@@ -705,6 +711,16 @@ static const zend_function_entry class_Skein_Constant_methods[] = {
 
 static const zend_function_entry class_Skein_Dim_methods[] = {
 	ZEND_ME(Skein_Dim, __construct, arginfo_class_Skein_Dim___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_ScatterMax_methods[] = {
+	ZEND_ME(Skein_ScatterMax, __construct, arginfo_class_Skein_ScatterMax___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_ScatterMin_methods[] = {
+	ZEND_ME(Skein_ScatterMin, __construct, arginfo_class_Skein_ScatterMin___construct, ZEND_ACC_PUBLIC)
 	ZEND_FE_END
 };
 

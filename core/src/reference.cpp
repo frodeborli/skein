@@ -1141,8 +1141,13 @@ static rv *do_arange(const sk_step *s, rv **ops)
 	return r;
 }
 
+/* scatter_add, scatter_max, scatter_min: x with the updates combined into the positions the indices reach (max, min: the reached positions take the
+ * largest (smallest) update, x's value not taking part; NaN wins) */
 static rv *do_scatter_add(const sk_step *s, rv *x, rv *idx, rv *upd)
 {
+	const char *fn = s->op == SKOP_SCATTER_ADD ? "scatter_add" : s->op == SKOP_SCATTER_MAX ? "scatter_max" : "scatter_min";
+	bool add = s->op == SKOP_SCATTER_ADD, mx = s->op == SKOP_SCATTER_MAX;
+	std::vector<uint8_t> seen;
 	rv *ops[3] = { x, idx, upd }, *r, *u, *ou = NULL;
 	Type out;
 	int64_t ax = s->iv[0], outer = 1, inner = 1, dim;
@@ -1150,12 +1155,12 @@ static rv *do_scatter_add(const sk_step *s, rv *x, rv *idx, rv *upd)
 	if (x->ndim > 0 && ax < 0) ax += x->ndim;
 	{
 		int64_t iv[1] = { ax };
-		if (!infer_or_throw(SKOP_SCATTER_ADD, iv, 1, -1, ops, 3, &out)) return NULL;
+		if (!infer_or_throw(s->op, iv, 1, -1, ops, 3, &out)) return NULL;
 	}
 	for (int i = 0; i < ax; i++) outer *= x->shape[i];
 	for (int i = (int)ax + 1; i < x->ndim; i++) inner *= x->shape[i];
 	dim = x->shape[ax];
-	if (!check_indices(idx, dim, ax, "scatter_add")) return NULL;
+	if (!check_indices(idx, dim, ax, fn)) return NULL;
 	u = rv_as(upd, x->dt, &ou);
 	if (!u) return NULL;
 	{
@@ -1170,6 +1175,7 @@ static rv *do_scatter_add(const sk_step *s, rv *x, rv *idx, rv *upd)
 	}
 	r = do_copy(x, x->shape, x->ndim);
 	if (!r) { rv_free(ou); return NULL; }
+	if (!add) seen.assign((size_t)r->n, 0);
 	for (int64_t o = 0; o < outer; o++) {
 		for (int64_t t = 0; t < idx->n; t++) {
 			int64_t i = ((int64_t *)idx->data)[t];
@@ -1177,13 +1183,23 @@ static rv *do_scatter_add(const sk_step *s, rv *x, rv *idx, rv *upd)
 			if (idx->cls == W_U && (uint64_t)i > (uint64_t)INT64_MAX) i = INT64_MAX;
 			if (i < -dim || i >= dim) {
 				rv_free(r); rv_free(ou);
-				fail(SK_E_VALUE, "scatter_add(): index %" PRId64 " is out of bounds for axis %" PRId64 " with size %" PRId64, i, ax, dim);
+				fail(SK_E_VALUE, "%s(): index %" PRId64 " is out of bounds for axis %" PRId64 " with size %" PRId64, fn, i, ax, dim);
 				return NULL;
 			}
 			if (i < 0) i += dim;
 			for (int64_t p = 0; p < inner; p++) {
 				int64_t dst = (o * dim + i) * inner + p, src = (o * idx->n + t) * inner + p;
 
+				if (!add) {   /* the first update replaces x's value, the others combine with it */
+					bool first = !seen[dst];
+					seen[dst] = 1;
+					switch (r->cls) {
+					case W_I: { int64_t *d = (int64_t *)r->data, v = ((int64_t *)u->data)[src]; if (first || (mx ? v > d[dst] : v < d[dst])) d[dst] = v; break; }
+					case W_U: { uint64_t *d = (uint64_t *)r->data, v = ((uint64_t *)u->data)[src]; if (first || (mx ? v > d[dst] : v < d[dst])) d[dst] = v; break; }
+					case W_F: { double *d = (double *)r->data, v = ((double *)u->data)[src]; if (first || std::isnan(v) || (!std::isnan(d[dst]) && (mx ? v > d[dst] : v < d[dst]))) d[dst] = v; break; }
+					}
+					continue;
+				}
 				switch (r->cls) {
 				case W_I: case W_U: ((uint64_t *)r->data)[dst] += ((uint64_t *)u->data)[src]; break;
 				case W_F: ((double *)r->data)[dst] += ((double *)u->data)[src]; break;
@@ -1197,7 +1213,7 @@ static rv *do_scatter_add(const sk_step *s, rv *x, rv *idx, rv *upd)
 	return r;
 bad:
 	rv_free(ou);
-	fail(SK_E_VALUE, "scatter_add(): the updates do not have the shape of take(x, indices, axis)");
+	fail(SK_E_VALUE, "%s(): the updates do not have the shape of take(x, indices, axis)", fn);
 	return NULL;
 }
 
@@ -1258,7 +1274,7 @@ rv *eval_step(const sk_step *s, rv **ops, const sk_scalar *scalars)
 	}
 	case SKOP_PERMUTE_DIMS: case SKOP_FLIP: case SKOP_CONTIGUOUS:
 		return do_movement(s->op, s, ops[0]);
-	case SKOP_SCATTER_ADD: return do_scatter_add(s, ops[0], ops[1], ops[2]);
+	case SKOP_SCATTER_ADD: case SKOP_SCATTER_MAX: case SKOP_SCATTER_MIN: return do_scatter_add(s, ops[0], ops[1], ops[2]);
 	case SKOP_SHAPE_OF: return do_shape_of(ops[0]);
 	case SKOP_SLICE: return do_slice(s, ops, s->noperands);
 	case SKOP_PAD: return do_pad(s, ops[0]);

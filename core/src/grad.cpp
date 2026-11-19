@@ -85,6 +85,7 @@ const char *grad_contract(int op)
 	case SKOP_MATMUL: return "g b^T and a^T g, summed over broadcast batch axes";
 	case SKOP_TAKE: return "x: scatter_add into zeros (the indices: none)";
 	case SKOP_SCATTER_ADD: return "x: the gradient; updates: a take of it (the indices: none)";
+	case SKOP_SCATTER_MAX: case SKOP_SCATTER_MIN: return "x: the gradient where no index reaches, else 0; updates: the gradient of their position, split evenly over the updates equal to its result (the indices: none)";
 	case SKOP_CONCAT: return "the slices of the gradient";
 	case SKOP_TOPK_VALUES: return "scattered to the positions of the k values";
 	case SKOP_LESS: case SKOP_EQUAL: case SKOP_FLOOR_DIVIDE: case SKOP_BITWISE_AND: case SKOP_BITWISE_OR: case SKOP_BITWISE_XOR: case SKOP_BITWISE_LEFT_SHIFT:
@@ -297,6 +298,16 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 		if (diff(0)) out[0] = g;
 		if (diff(2)) out[2] = b.take(g, in(1), x->iv[0]);
 		break;
+	case SKOP_SCATTER_MAX: case SKOP_SCATTER_MIN: {   /* (torch's scatter_reduce amax/amin, include_self=False) */
+		Ref y = Ref::borrow(x), u = in(2), idx = in(1), zg = b.zeros(g);
+		std::vector<sk_attr> ax = { Builder::a_int("axis", x->iv[0]) };
+		Ref hit = b.cast(b.equal(u, b.take(y, idx, x->iv[0])), dtype(g));   /* the updates that are their position's result */
+		Ref cnt = b.apply("scatter_add", { zg, idx, hit }, ax);   /* per position: how many */
+		Ref reached = b.less(0.0, b.apply("scatter_add", { zg, idx, b.full(b.dims(u), 1.0, dtype(g)) }, ax));
+		if (diff(0)) out[0] = b.where(reached, b.zeros(g), g);
+		if (diff(2)) out[2] = b.mul(hit, b.take(b.div(g, b.maximum(cnt, 1.0)), idx, x->iv[0]));
+		break;
+	}
 	case SKOP_CONCAT: {
 		int64_t ax = x->iv[0], off = 0;
 		for (uint32_t k = 0; k < x->n; k++) {

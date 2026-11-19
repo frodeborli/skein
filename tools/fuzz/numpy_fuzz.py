@@ -473,7 +473,7 @@ class Gen:
         if depth == 0 or rnd.random() < 0.15:
             return self.leaf(shape, dts)
         op = rnd.choice(["unary", "binary", "binary", "binary", "where", "cast", "reduce", "matmul", "take", "movement", "pad", "update_slice", "slice",
-                         "full_arange", "binary_op", "scatter_add", "index", "shape_of", "concat", "topk"])
+                         "full_arange", "binary_op", "scatter_add", "scatter_max", "scatter_min", "index", "shape_of", "concat", "topk"])
         g = getattr
         return getattr(self, "g_" + op)(depth, shape, dts)
 
@@ -531,7 +531,10 @@ class Gen:
             return V(np.array(v.a[i]), v.dt)
         return self.mk(self.node("index", [n], {"i": i}), [v], f)
 
-    def g_scatter_add(self, depth, shape, dts):
+    def g_scatter_max(self, depth, shape, dts): return self.g_scatter_add(depth, shape, dts, "scatter_max")
+    def g_scatter_min(self, depth, shape, dts): return self.g_scatter_add(depth, shape, dts, "scatter_min")
+
+    def g_scatter_add(self, depth, shape, dts, op="scatter_add"):
         xs = shape if len(shape) else (rnd.randint(1, 4),)
         n, v = self.gen(depth - 1, xs, [d for d in dts if d != "Bool"] or ["Float32"])
         if v is ERR: return n, ERR
@@ -556,10 +559,16 @@ class Gen:
             k = kind(v.dt)
             out = work(v, v.dt).copy()
             upd = work(uv, v.dt)
-            try: np.add.at(out, (slice(None),) * ax + (vals.astype(np.int64),), upd)
+            at = (slice(None),) * ax + (vals.astype(np.int64),)
+            if op != "scatter_add" and k == "c": raise Invalid("complex")
+            try:
+                if op == "scatter_add": np.add.at(out, at, upd)
+                else:   # (the reached positions first one of their updates: x's value does not take part; then the largest/smallest, NaN winning)
+                    out[at] = upd
+                    (np.maximum if op == "scatter_max" else np.minimum).at(out, at, upd)
             except IndexError: raise Invalid("scatter oob")
             return finish(out, v.dt)
-        return self.mk(self.node("scatter_add", [n, inn, un], {"axis": axis}), [v, uv], f)
+        return self.mk(self.node(op, [n, inn, un], {"axis": axis}), [v, uv], f)
 
     def g_concat(self, depth, shape, dts):
         if len(shape) == 0: shape = (rnd.randint(1, 3),)
