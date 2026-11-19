@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// yields are never state, those passed up by nested statement loops included: a `foreach sequential` that only yields has no effect
+// (yields are in source order whatever the schedule), a load error that says why
+//! error load 6:29 `sequential` has no effect here: this loop has no state, and its yields are always in source order
+skein 1;
+f(x) => foreach (x as l1) { foreach sequential (l1 as l2) { foreach (l2 as v) { yield v; } } };
+f(zeros([2, 2, 3], dtype: f32))

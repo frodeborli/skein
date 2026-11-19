@@ -248,8 +248,11 @@ The body is always a block. A `foreach` produces exactly what it yields:
   - **anything else that reads its own previous value** (`h = h + block(h, layer);`, `s += x; yield s;`): each element depends on the
     one before, so it is an error in a parallel loop, naming the variable: mark the loop `foreach sequential (…)`, make the variable a
     reduction, or add a `merge`. A variable written but never read is a "last value wins": also sequential only.
+- A foreach's yields are ordered by source order (the elements' positions, then program order within an iteration); how iterations
+  execute is the compiler's choice and never changes the result; `sequential` is only about state. Yields, including those passed up
+  by nested statement loops, are never state.
 - `foreach sequential (…)` guarantees **the result of running element after element, in the collection's order, bit for bit**; any
-  state is allowed. A `sequential` that certainly has no effect is an error: a loop without state (load), one with a `merge` rule
+  state is allowed. A `sequential` that certainly has no effect is an error: a loop without state, such as one that only yields (load), one with a `merge` rule
   (load), or one whose only state is reductions of integers or Bools, which are exact in any order (build, once the dtypes are known).
   Floating-point reductions may keep it. It fixes the meaning, not the schedule: the compiler may still run it in parallel when that is provably bit-identical
   (integer `+`, `max`/`min`, bit operations, elements that turn out independent), but never regroups floating-point operations. That is

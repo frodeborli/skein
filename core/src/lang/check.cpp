@@ -511,7 +511,7 @@ struct Checker {
 		}
 		if (n->flag) {
 			if (!n->v.empty()) err(n, "`sequential` has no effect on a loop with a merge rule: the rule already says how its parts combine (remove one of them)");
-			else if (changed.empty()) err(n, "`sequential` has no effect here: the loop has no state (its elements are independent, and yields keep their order anyway); remove it");
+			else if (changed.empty()) err(n, "`sequential` has no effect here: this loop has no state, and its yields are always in source order (sequential is only about state); remove it");
 			else if (all_bits) err(n, "`sequential` has no effect here: the loop's only state is reductions by & | ^, which the order cannot change; remove it");
 		}
 	}
