@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// the standard library's attention (a definition; lowered: the named operation attention): grouped query heads (4 over 2), causal over
+// more keys than queries, and not causal
+//! input q = rng.standard_normal((4, 3, 8)).astype(np.float32)
+//! input k = rng.standard_normal((2, 5, 8)).astype(np.float32)
+//! input v = rng.standard_normal((2, 5, 6)).astype(np.float32)
+//! expect causal = gqa_attention(q, k, v, True)
+//! expect full = gqa_attention(q, k, v, False)
+//! tol 1e-5 1e-6
+skein 1;
+(q, k, v) => { causal: attention(q, k, v, causal: true), full: q.attention(k, v) }

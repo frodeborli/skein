@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// the standard library's rmsNorm, silu and swiGlu (definitions; lowered: rms_norm, silu and the products)
+//! input x = rng.standard_normal((4, 8)).astype(np.float32)
+//! input w = rng.standard_normal(8).astype(np.float32)
+//! input g = rng.standard_normal((6, 8)).astype(np.float32) / 3
+//! input u = rng.standard_normal((6, 8)).astype(np.float32) / 3
+//! input dn = rng.standard_normal((8, 6)).astype(np.float32) / 3
+//! expect norm = rms_norm(x, w)
+//! expect norm5 = rms_norm(x, w, 1e-5)
+//! expect act = silu(x)
+//! expect mlp = ((silu((x.astype(np.float64) @ g.T.astype(np.float64))) * (x.astype(np.float64) @ u.T.astype(np.float64))) @ dn.T.astype(np.float64)).astype(np.float32)
+//! tol 1e-5 1e-6
+skein 1;
+(x, w, g, u, dn) => { norm: x.rmsNorm(w), norm5: rmsNorm(x, w, eps: 1e-5), act: silu(x), mlp: x.swiGlu(g, u, dn) }

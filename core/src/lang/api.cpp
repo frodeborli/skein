@@ -121,7 +121,10 @@ SK_API sk_status sk_lang_run(const char *path, const char *source, size_t len, c
 		if (o == "merge_check=true" || o == "merge_check=1") opt.merge_check = true;
 		else if (o == "merge_check=false" || o == "merge_check=0") opt.merge_check = false;
 		else if (o.compare(0, 6, "lower=") == 0) opt.lower = o.substr(6);
-		else return fail(SK_E_INVALID_ARGUMENT, "sk_lang_run(): unknown option '%s' (merge_check=true|false, lower=<target>)", o.c_str());
+		else if (o == "explain=true" || o == "explain=1") opt.explain = true;
+		else if (o.compare(0, 7, "policy.") == 0 && o.find('=') != std::string::npos) opt.policy.push_back(o.substr(7));
+		else if (o.compare(0, 5, "bind.") == 0 && o.find('=') != std::string::npos) opt.binds.push_back({ o.substr(5, o.find('=') - 5), o.substr(o.find('=') + 1) });
+		else return fail(SK_E_INVALID_ARGUMENT, "sk_lang_run(): unknown option '%s' (merge_check=true|false, lower=<target>, explain=true, policy.<key>=<value>, bind.<input>=<path>)", o.c_str());
 	}
 	std::vector<std::pair<std::string, HostTensor>> in;
 	for (size_t i = 0; i < ninputs; i++) {

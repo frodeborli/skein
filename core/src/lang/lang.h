@@ -74,7 +74,7 @@ struct File {
 };
 
 struct Diag {
-	std::string severity;           /* "error" or "warning" */
+	std::string severity;           /* "error", "warning" or "info" (sk_lang_run explain=true) */
 	std::string phase;              /* "parse", "load", "build", "run" */
 	std::string file;
 	int line = 0, col = 0;
@@ -89,11 +89,13 @@ struct Error {
 struct Module {
 	std::vector<std::unique_ptr<File>> files;
 	File *main = nullptr;
+	File *std = nullptr;            /* the standard library (skeinlang/std.skein): its functions are visible in every file after the file's own and imports */
+	Node *std_func(const std::string &name) const;   /* a standard-library function of that name, or null */
 	std::vector<Diag> diags;
 	bool failed() const { for (const Diag &d : diags) if (d.severity == "error") return true; return false; }
 };
 
-/* the standard library: names always available (shadowable) */
+/* the built-in names (always available, shadowable); the standard library's SkeinLang functions: Module::std_func */
 bool is_builtin(const std::string &name);
 bool is_dtype_name(const std::string &name);
 
@@ -113,6 +115,13 @@ struct HostTensor {
 struct RunOptions {
 	bool merge_check = false;       /* run every loop with a merge rule also split into chunks, and check the identity */
 	std::string lower;              /* not empty: lower the program onto libskein's graphs and run it there ("reference", "pjrt", a ggml device) */
+	std::vector<std::string> policy;   /* the lowered graph's policy keys after prefer=accuracy, matmul_precision=highest ("deterministic=true") */
+	bool explain = false;           /* a diagnostic (severity "info") of the named operations used and the placement's operations per stage */
+	/* script inputs bound to files: name -> path. A .json file becomes a record of its values (numbers, strings, Bools, arrays, records;
+	 * null left out); anything else is a tensor file or checkpoint (sk_load: safetensors, .npz ...): a record of its tensors by their
+	 * dotted names ("model.layers.3.mlp.up_proj.weight" is w.model.layers[3].mlp.up_proj.weight; numeric parts index arrays). Lowered,
+	 * the tensors are the graph's constants (views of the mapped file); interpreted, they are read */
+	std::vector<std::pair<std::string, std::string>> binds;
 };
 /* throws Error */
 std::vector<std::pair<std::string, HostTensor>> run(Module &m, const std::vector<std::pair<std::string, HostTensor>> &inputs, const RunOptions &opt);

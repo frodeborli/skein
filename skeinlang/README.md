@@ -67,11 +67,13 @@ Sharing the walk means the lowering reports the interpreter's load and build err
 - **Keyed yields**:
   - `.sum(n)` is a `scatter_add`.
   - `.put(n)` is `set_rows`, checked for duplicate and missing keys.
-  - `.max(n)` and `.min(n)` are not lowered: libskein's core has no scatter-max or scatter-min.
+  - `.max(n)` and `.min(n)` are `scatter_max` / `scatter_min` (core primitives since round 72) into the identity: ±inf for floats, the
+    type's limits for integers, `false`/`true` for Bools.
 - **`&` write-back** is a functional update (`set_rows` at the view's positions); the variable holds the new tensor.
 - **Bracket assignment**:
   - `=` is `set_rows`.
   - `+=` and `-=` are `scatter_add`, so duplicates combine.
+  - `max=` and `min=` are `scatter_max` / `scatter_min`, combined with the old values, so duplicates combine too.
   - Other `op=` are a gather, the operator and `set_rows`, for positions known at build time and distinct.
   - `x[v => ...] = e` is a `where` over the predicate.
 - **`if` on data** builds both branches and selects (`where`), field by field. A branch that always fails (a run error) becomes a check
@@ -83,41 +85,51 @@ Sharing the walk means the lowering reports the interpreter's load and build err
   - The same holds for a predicate in brackets, and for `compress` by a mask computed from the data.
 - **Function values, lambdas, records, arrays, strings** are build-time values; calls are inlined. Loops over arrays are unrolled at
   build time.
+- **The standard library's named operations** (below): a call of `silu`, `softmax`, `rmsNorm`, `rope` or `attention` from `std.skein`
+  lowers to libskein's named operation (`silu`, `softmax`, `rms_norm`, `rope`, `attention`) when its arguments are ones the operation
+  takes: Float32 or Float64 tensors, and for `attention` no loop axes. Otherwise the definition is inlined like any function.
+- **`x[i]` along the first axis** (positions known or from the data) is a `take` along that axis. Other bracket forms gather the
+  flattened tensor at element offsets.
 - **Run checks**: positions from the data, keys, `.put`'s duplicates and missing keys, and integer `%` by zero. These are extra outputs
   of the graph, read after the run; the first element that fails gives the interpreter's error, at its position.
 - **ggml placement**: a ggml device that can't run a step runs the graph placed over the device and the host (`reference:cpu`), with a
   warning in the diagnostics. ggml holds no Float64 and no integer bit operations.
 - The merge check stays the interpreter's (checked mode): the lowering doesn't use the merge rule.
-- **Not lowered yet**, each a build error that starts `not lowered yet:`:
-  - standalone filters (above);
-  - keyed `.max(n)` and `.min(n)`;
-  - `bitcast` (no core operation);
-  - `fma` (no fused multiply-add in core);
-  - sizes, counts and range ends that depend on the data (shapes are static);
-  - conditional yields in loops over arrays;
-  - an `if` on data that chooses between functions, strings or records of different fields;
-  - `x[i] op= v` with an `op` other than `+` and `-`, when positions come from the data or repeat;
-  - `&` over a view chosen by the data;
-  - `zip` of an array and a tensor.
+- **Not lowered**, each a build error that starts `not lowered yet:`. Round 72 decided each case:
+
+  | Case | Decision | Why |
+  |---|---|---|
+  | standalone filters, a predicate in brackets, `compress` by a mask from the data, indexing a conditional yield | an error, by design | the length depends on the data, and shapes are static |
+  | sizes, counts, range ends and `from` from the data, `zeros` of a data size | an error, by design | the same: a shape from the data |
+  | an `if` on data choosing between functions, strings or records of different fields | an error, by design | a graph value has one type; build-time values can't be selected by run-time data |
+  | `&` over a view chosen by the data | an error, by design | the view's shape would depend on the data |
+  | `bitcast` | stays in the interpreter | it doesn't meet the feature ledger's bar for a primitive: ONNX has no bitcast (a byte-level `Cast` doesn't exist), and no composition is exact |
+  | `fma` | stays in the interpreter | no ONNX operator; `a * b + c` rounds twice, so a composition would give other values than the definition |
+  | conditional yields in loops over arrays | waits | loops over arrays are unrolled; a mask per unrolled element is possible but no case needs it yet |
+  | `zip` of an array and a tensor | waits | the same unrolling question |
+  | `x[i] op= v` with an `op` other than `+`, `-`, `max`, `min`, positions from the data or repeating | waits | needs a scatter per operator (`*=`: `scatter_mul`), not in core |
+  | keyed `.max(n)` / `.min(n)`, `x[i] max=` / `min=` | **lowered** (round 72) | `scatter_max` / `scatter_min`: core primitives that meet the bar (ONNX `ScatterElements` max/min, `stablehlo.scatter` with max/min) |
 
 | Construct | Lowered to |
 |---|---|
 | operators, broadcasting, `@`, `.T`, casts, math functions, `maximum`/`minimum` | primitives (`floor`, `ceil`, `round`, `trunc` from `floor_divide`) |
 | reductions `sum`/`max`/`min`/`mean` (axis, keepdims) | `sum`, `max` (and negation for `min`) |
 | views: `first`, `last`, `from`, ranges, `reverse`, `step`, `unsqueeze`, `rows`, `columns`, `tiles`, `firstElement`/`lastElement` | `take`/`reshape`/`permute` at positions known at build time |
+| `x[i]` along the first axis (`i` a number or integer tensor, known or from data) | `take` along the axis; run checks |
 | brackets: positions, `LAST`, `...`, outer, `zip` paired; positions from data | `take` of flat positions; run checks |
 | parallel `foreach` (map, expand, zip, keys, destructuring, nested) | batched (an axis per loop) |
 | reductions in loops `+= *= max= min= &= \|= ^=` | reduce over the loop axis |
 | `foreach sequential`, `merge` loops | `sk_scan` (first iteration peeled) |
 | keyed `.sum(n)` / `.put(n)` | `scatter_add` / `set_rows` (+ checks) |
-| keyed `.max(n)` / `.min(n)` | not lowered (no scatter-max/min in core) |
-| `&` write-back, `x[...] = v`, `x[...] += v` | `set_rows`, `scatter_add` |
+| keyed `.max(n)` / `.min(n)` | `scatter_max` / `scatter_min` into the identity |
+| `&` write-back, `x[...] = v`, `x[...] += v`, `x[...] max= v` / `min= v` | `set_rows`, `scatter_add`, `scatter_max` / `scatter_min` |
 | `x[v => ...] = e` | `where` |
 | `if` and `?:` on data | both branches, `where` |
 | conditional yields consumed by `sum`/`max`/`min`/`mean` | masks |
 | standalone filters, predicates in brackets, `compress(mask from data)` | not lowered (length depends on the data) |
-| `bitcast`, `fma` | not lowered (no core operation) |
+| `bitcast`, `fma` | not lowered (interpreter only, by decision) |
 | functions, lambdas, records, arrays, loops over arrays | inlined / unrolled at build time |
+| `std.skein`'s `silu`, `softmax`, `rmsNorm`, `rope`, `attention` | named operations `silu`, `softmax`, `rms_norm`, `rope`, `attention` |
 
 On the conformance suite, every target gives the same picture:
 
@@ -134,10 +146,55 @@ How the 150 cases ran differs by target:
 **Exposure**
 
 - Experimental C entry points in `core/include/skein.h`: `sk_lang_check()` and `sk_lang_run()`. They take named host tensors in and out,
-  and the options `merge_check=true` and `lower=<target>`.
-- A CLI: `tools/skl/skl.cpp`, built as `tests/skl`, with the commands `check`, `run [--merge-check] [--lower <target>]` and
-  `test [--lower <target>]`.
+  and the options:
+  - `merge_check=true`;
+  - `lower=<target>`;
+  - `bind.<input>=<path>` (round 72): a file bound to a script input. A `.json` file becomes a record of its values (null is left
+    out). Anything else is a tensor file or checkpoint read by `sk_load` (safetensors, sharded or not, `.npz`, ...): a record of its
+    tensors by their dotted names, where numeric parts make arrays, so `model.layers.3.mlp.up_proj.weight` is
+    `w.model.layers[3].mlp.up_proj.weight`. Lowered, the tensors are graph constants that are views of the mapped file (no copy).
+    Interpreted, they are read once. The names stay the checkpoint's: there are no names in the language and no table of them;
+  - `policy.<key>=<value>` (round 72): the lowered graph's policy after `prefer=accuracy`, `matmul_precision=highest`
+    (`policy.deterministic=true`);
+  - `explain=true` (round 72): an `info` diagnostic naming the standard-library calls that became named operations, and each stage of
+    the placement with its operations.
+- A CLI: `tools/skl/skl.cpp`, built as `tests/skl`, with the commands `check`, `run [--merge-check] [--lower <target>] [--bind
+  <input>=<file>] [--policy <key>=<value>] [--explain]`, `generate` (greedy decoding: the script gives the next token's id from
+  `tokens`; `--tokens <ids> --steps <n>`) and `test [--lower <target>]`.
 - There is no PHP API yet.
+
+## The standard library (`std.skein`)
+
+`skeinlang/std.skein` is part of every program, compiled into libskein. Its functions are written in SkeinLang, and that definition is
+what the interpreter runs:
+
+- `silu(x)`, `softmax(x, axis)`, `rmsNorm(x, weight, eps)`, `linear(x, w)` (`x @ w.T`), `swiGlu(x, wGate, wUp, wDown)`;
+- `rope(x: [..., t, d], positions: [t], theta)`: rotation by halves, as Llama and Qwen have it;
+- `attention(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], causal)`: grouped heads (`hq` a multiple of `hk`), causal from the end
+  (the queries are the last `t` of `s` positions).
+
+A script's own function of the same name shadows it, with a warning. When lowered, the five that are named operations become those
+operations (above), so a backend's kernels apply. The conformance cases `std_*.skein` check both ways against NumPy: interpreted
+they run the definitions, lowered they run the named operations, and both agree with the same expectation (on reference, ggml and pjrt
+in the round-72 gates).
+
+## A model recipe (`models/qwen3.skein`)
+
+`models/qwen3.skein` is Qwen3 (dense) in SkeinLang: the next token's id after `tokens`, greedy, from the Hugging Face checkpoint and
+`config.json` bound as `w` and `cfg`. It computes in Float32, as skein-std's Generator does by default.
+
+    skl generate --lower ggml-cuda:0 --policy deterministic=true --explain --bind w=$HOME/models/qwen3-0.6b \
+        --bind cfg=$HOME/models/qwen3-0.6b/config.json --tokens 151644,872,198,3838,374,279,6722,315,9625,30 --steps 8 skeinlang/models/qwen3.skein
+
+`models/generator.php` runs skein-std's Generator the same way (prefer 'accuracy', deterministic, Float32). The round-72 gate
+(`runs/r72/recipe.sh`) compares the two on ggml-cuda, ggml-vulkan and pjrt.
+
+- **Prefill only.** Each step runs the whole sequence again, lowered and planned again. A key/value cache needs things the language
+  and the C entry points don't have yet (questions for Frode, below).
+- **Llama** shares everything but the queries' and keys' norms and Llama 3's rope scaling (frequency factors). It isn't written yet:
+  the recipe would need an optional record field (`if (w has q_norm)`) or two recipes, which is a language question.
+- **Head split and merge without reshape.** The language has no reshape, permute or concat. `heads()` and `merged()` are gathers
+  (`x.T[range(h).unsqueeze(-1) * d + range(d)].T`), which lower to `take`.
 
 ## The conformance suite (`conformance/`)
 

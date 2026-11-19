@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// the standard library's rope (rotate_half; a definition; lowered: the named operation rope) over heads [h, t, d], positions from 5
+//! input x = rng.standard_normal((2, 3, 8)).astype(np.float32)
+//! input pos = np.arange(5, 8, dtype=np.int64)
+//! expect = rope(x, pos, 10000.0)
+//! tol 1e-5 1e-6
+skein 1;
+(x, pos) => rope(x, pos, theta: 10000.0)

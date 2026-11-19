@@ -14,6 +14,7 @@
 #include "lang.h"
 #include "../build.h"
 #include "../core.h"
+#include "../tensorfile.h"
 #include <cerrno>
 #include <cfenv>
 #include <cmath>
@@ -532,7 +533,8 @@ struct Interp {
 		auto it = f->funcs.find(name);
 		if (it != f->funcs.end()) return it->second;
 		auto im = f->imported.find(name);
-		return im != f->imported.end() ? im->second.first : nullptr;
+		if (im != f->imported.end()) return im->second.first;
+		return f == m.std ? nullptr : m.std_func(name);   /* (the standard library's SkeinLang functions) */
 	}
 
 	Value fn_value(Node *def) { Value v; v.t = Value::Fn; auto c = std::make_shared<Closure>(); c->def = def; v.fn = c; return v; }
@@ -698,6 +700,10 @@ struct Interp {
 				given[i] = &defaults[i];
 			}
 			bind(params[i], params[i]->y, *given[i], env, tvars, "the argument");
+		}
+		if (lowering && def->file == m.std) {   /* a standard-library function that is one of libskein's named operations: that operation */
+			Value r;
+			if (named_op(at, def->s, env, r)) return r;
 		}
 		active.push_back(def);
 		active_names.push_back(def_name(def));
@@ -1265,6 +1271,39 @@ struct Interp {
 		}
 		if (x.t != Value::Tensor) fail("build", n, std::string("cannot index ") + kind_name(x));
 		if (x.ten.mask) not_lowered(n, "indexing a conditional yield (its length depends on the data)");
+		/* lowering: x[i] of positions along the first axis (an embedding's rows at the tokens): take() along that axis, not a gather of the
+		 * flattened x at element offsets (round 72: a backend that computes integers in Float32, ggml, rounded those offsets past 2^24, and
+		 * flattening a weight copies it) */
+		if (x.ten.sym && x.ten.batch.empty() && !x.ten.shape.empty() && n->v.size() == 1 && n->v[0]->k == K::At && axes_of(n->v[0]) == 1 && n->v[0]->x->k != K::Lambda) {
+			int64_t len = x.ten.shape[0];
+			last_len.push_back(len);
+			Value p = eval(n->v[0]->x, env);
+			last_len.pop_back();
+			Ten idx;
+			bool one = false;
+			if (p.t == Value::Num && p.isint) {
+				if (p.i < 0 || p.i >= len) offsets(n, x.ten, n->v, env);   /* (its error) */
+				idx = make(SK_INT64, { 1 });
+				((int64_t *)wdata(idx))[0] = p.i;
+				one = true;
+			} else if (p.t == Value::Tensor && is_int(p.ten.dt) && p.ten.batch.empty() && !p.ten.mask) {
+				idx = p.ten;
+				if (idx.sym) {
+					if (idx.dt != SK_INT64) idx = prim(n, { p }, [&](std::vector<Opd> &o) { return B->cast(o[0], SK_INT64); }).ten;
+					idx.weak = false;
+					check_positions(n->v[0], idx, len);
+				} else {
+					for (int64_t k = 0; k < idx.n(); k++) if (geti(idx, k) < 0 || geti(idx, k) >= len) offsets(n, x.ten, n->v, env);   /* (its error) */
+				}
+			}
+			if (idx.buf || idx.sym) {
+				std::vector<int64_t> shape = one ? std::vector<int64_t>{} : idx.shape;
+				shape.insert(shape.end(), x.ten.shape.begin() + 1, x.ten.shape.end());
+				Ten is = to_sym(idx);
+				Ref e = B->take(x.ten.sym, Opd(reshape(is.sym, { is.n() })), 0);
+				return Value::tensor(of_expr(reshape(e, shape), 0));
+			}
+		}
 		return Value::tensor(gather_any(x.ten, offsets(n, x.ten, n->v, env)));
 	}
 
@@ -2812,6 +2851,47 @@ struct Interp {
 		return of_expr(B->concat(rs, (int64_t)nb), nb);
 	}
 
+	/* ---- the standard library's named operations ---- */
+
+	/* when lowering, a call of std.skein's silu, softmax, rmsNorm, rope or attention whose arguments the named operation takes (Float32 or
+	 * Float64 tensors, attention without loop axes): libskein's named operation, so that a backend's kernel applies (the definition is its
+	 * meaning; conformance std_*.skein checks that they agree); otherwise the definition */
+	std::map<std::string, int> named_used;   /* (explain) */
+	bool named_op(Node *at, const std::string &f, Env &env, Value &out)
+	{
+		auto get = [&](const char *n) -> const Value * { auto it = env.scopes.back().find(n); return it == env.scopes.back().end() ? nullptr : &it->second; };
+		auto flt = [](const Value *v) { return v && v->t == Value::Tensor && !v->ten.mask && !v->ten.weak && (v->ten.dt == SK_FLOAT32 || v->ten.dt == SK_FLOAT64); };
+		auto num = [](const Value *v, double &d) { if (!v || v->t != Value::Num) return false; d = v->isint ? (double)v->i : v->d; return true; };
+		const Value *x = get("x");
+		double d = 0;
+		if (f == "silu") {
+			if (!flt(x)) return false;
+			out = prim(at, { *x }, [&](std::vector<Opd> &o) { return B->apply("silu", { o[0] }); });
+		} else if (f == "softmax") {
+			if (!flt(x) || !num(get("axis"), d) || x->ten.shape.empty()) return false;
+			int64_t ax = (int64_t)d, nd = (int64_t)x->ten.shape.size();
+			if (ax < -nd || ax >= nd) return false;   /* (the definition's error) */
+			out = prim(at, { *x }, [&](std::vector<Opd> &o) { return B->apply("softmax", { o[0] }, { Builder::a_int("axis", ax < 0 ? ax : ax + lb) }); }, false);
+		} else if (f == "rmsNorm") {
+			const Value *w = get("weight");
+			if (!flt(x) || !flt(w) || w->ten.dt != x->ten.dt || !w->ten.batch.empty() || !num(get("eps"), d)) return false;
+			out = prim(at, { *x, *w }, [&](std::vector<Opd> &o) { return B->apply("rms_norm", { o[0], o[1] }, { Builder::a_float("eps", d) }); });
+		} else if (f == "rope") {
+			const Value *p = get("positions");
+			if (!flt(x) || !p || p->t != Value::Tensor || p->ten.weak || !is_int(p->ten.dt) || !p->ten.batch.empty() || p->ten.mask || !num(get("theta"), d)) return false;
+			out = prim(at, { *x, *p }, [&](std::vector<Opd> &o) { return B->apply("rope", { o[0], o[1] }, { Builder::a_float("theta", d) }); }, false);
+		} else if (f == "attention") {
+			const Value *k = get("k"), *v = get("v"), *c = get("causal");
+			if (!flt(x = get("q")) || !flt(k) || !flt(v) || !c || c->t != Value::Boolw) return false;
+			for (const Value *t : { x, k, v }) if (!t->ten.batch.empty() || t->ten.shape.size() != 3 || t->ten.dt != x->ten.dt) return false;
+			auto r4 = [&](const Ten &t) { return reshape(expr_of(t), { 1, t.shape[0], t.shape[1], t.shape[2] }); };
+			Ref a = B->apply("attention", { Opd(r4(x->ten)), Opd(r4(k->ten)), Opd(r4(v->ten)) }, { Builder::a_bool("causal", c->b) });
+			out = Value::tensor(of_expr(reshape(a, { x->ten.shape[0], x->ten.shape[1], v->ten.shape[2] }), 0));
+		} else return false;
+		named_used[f]++;
+		return true;
+	}
+
 	/* ---- running the lowered program ---- */
 
 	DLManagedTensorVersioned *host_dl(const HostTensor &h)
@@ -2861,9 +2941,12 @@ struct Interp {
 			memset(&spec, 0, sizeof spec);
 			spec.struct_size = sizeof spec; spec.backend = be.c_str();
 			if (!dev.empty()) { spec.options = optv; spec.noptions = 1; }
-			const char *pol[2] = { "prefer=accuracy", "matmul_precision=highest" };
+			std::vector<std::string> pv = { "prefer=accuracy", "matmul_precision=highest" };
+			pv.insert(pv.end(), opt.policy.begin(), opt.policy.end());   /* (later keys replace earlier ones) */
+			std::vector<const char *> pol;
+			for (const std::string &x : pv) pol.push_back(x.c_str());
 			sk_graph *gb = nullptr;
-			bool ok = sk_graph_with_backend(g, &spec, &gb) == SK_OK && sk_graph_with_policy(gb, pol, 2, out) == SK_OK;
+			bool ok = sk_graph_with_backend(g, &spec, &gb) == SK_OK && sk_graph_with_policy(gb, pol.data(), pol.size(), out) == SK_OK;
 			if (gb) sk_graph_release(gb);
 			return ok;
 		};
@@ -2878,7 +2961,39 @@ struct Interp {
 			binds.push_back(b);
 		}
 		std::vector<DLManagedTensorVersioned *> res(names.size(), nullptr);
+		/* explain=true: which standard-library calls became named operations, and the operations of each stage of the placement */
+		auto explain = [&](sk_graph *gx) {
+			if (!opt.explain) return;
+			std::string msg = "lowered onto " + opt.lower + "; the standard library's calls that became libskein's named operations:";
+			if (named_used.empty()) msg += " none";
+			for (auto &kv : named_used) msg += " " + kv.first + " " + std::to_string(kv.second);
+			char *pj = nullptr;
+			if (sk_graph_placement(gx, binds.data(), binds.size(), &pj) == SK_OK && pj) {
+				tf::Json j;
+				if (j.parse(pj)) {
+					for (skj *m = j.v->child; m; m = m->next) {
+						if (!m->key || strcmp(m->key, "stages") != 0) continue;
+						int si = 0;
+						for (skj *st = m->child; st; st = st->next, si++) {
+							std::string be, dev, ops;
+							for (skj *f = st->child; f; f = f->next) {
+								if (!f->key) continue;
+								if (!strcmp(f->key, "backend") && f->str) be = f->str;
+								if (!strcmp(f->key, "device") && f->str) dev = f->str;
+								if (!strcmp(f->key, "op_counts")) for (skj *o = f->child; o; o = o->next) ops += std::string(ops.empty() ? "" : ", ") + o->key + " " + std::to_string((long long)o->num);
+							}
+							msg += "; stage " + std::to_string(si) + " (" + be + (dev.empty() ? "" : " " + dev) + "): " + ops;
+						}
+					}
+				}
+			}
+			sk_free_string(pj);
+			Diag d = diag_at(at, "run", msg);
+			d.severity = "info";
+			notes.push_back(d);
+		};
 		sk_status st = ok ? sk_run_sync(gp, binds.data(), binds.size(), nullptr, res.data(), res.size()) : SK_E_VALUE;
+		if (st == SK_OK) explain(gp);
 		if (gp) sk_graph_release(gp);
 		gp = nullptr;
 		if (st != SK_OK && opt.lower != "reference" && opt.lower != "pjrt" && strstr(sk_last_error()->message ? sk_last_error()->message : "", "cannot run this graph")) {
@@ -2887,6 +3002,7 @@ struct Interp {
 			why = a == std::string::npos ? why : why.substr(a + 23, b2 == std::string::npos ? std::string::npos : b2 - a - 23);
 			ok = on(true, &gp);
 			st = ok ? sk_run_sync(gp, binds.data(), binds.size(), nullptr, res.data(), res.size()) : SK_E_VALUE;
+			if (st == SK_OK) explain(gp);
 			if (gp) sk_graph_release(gp);
 			Diag d = diag_at(at, "run", "the lowered program ran partly on reference:cpu: " + opt.lower + " cannot run " + why);
 			d.severity = "warning";
@@ -2947,6 +3063,88 @@ struct Interp {
 		}
 	}
 
+	/* ---- inputs bound to files (RunOptions::binds) ---- */
+
+	Value json_value(const skj *v)
+	{
+		switch (v->kind) {
+		case SKJ_BOOL: return Value::boolean(v->b);
+		case SKJ_NUM: return v->num == std::floor(v->num) && std::fabs(v->num) < 9007199254740992.0 ? Value::num_i((int64_t)v->num) : Value::num_d(v->num);
+		case SKJ_STR: { Value x; x.t = Value::Str; x.str = v->str ? v->str : ""; return x; }
+		case SKJ_ARR: { std::vector<Value> a; for (const skj *c = v->child; c; c = c->next) if (c->kind != SKJ_NULL) a.push_back(json_value(c)); return Value::array(a); }
+		case SKJ_OBJ: { std::vector<std::pair<std::string, Value>> r; for (const skj *c = v->child; c; c = c->next) if (c->kind != SKJ_NULL && c->key) r.push_back({ c->key, json_value(c) }); return Value::record(r); }
+		default: return Value();
+		}
+	}
+	/* the tensors by dotted names as nested records; parts that are all numbers 0 .. n-1 make an array */
+	struct Tree { Ten t; bool leaf = false; std::vector<std::pair<std::string, Tree>> kids; };
+	Value tree_value(const Tree &n)
+	{
+		if (n.leaf) return Value::tensor(n.t);
+		bool arr = !n.kids.empty();
+		for (size_t i = 0; i < n.kids.size() && arr; i++) {
+			const std::string &k = n.kids[i].first;
+			arr = !k.empty() && k.find_first_not_of("0123456789") == std::string::npos;
+		}
+		if (arr) {
+			std::vector<const Tree *> by(n.kids.size(), nullptr);
+			for (auto &kv : n.kids) { size_t i = (size_t)std::stoull(kv.first); if (i >= by.size() || by[i]) { arr = false; break; } by[i] = &kv.second; }
+			if (arr) { std::vector<Value> a; for (const Tree *t : by) a.push_back(tree_value(*t)); return Value::array(a); }
+		}
+		std::vector<std::pair<std::string, Value>> r;
+		for (auto &kv : n.kids) r.push_back({ kv.first, tree_value(kv.second) });
+		return Value::record(r);
+	}
+	Value bind_value(Node *at, const std::string &name, const std::string &path)
+	{
+		auto bad = [&](const std::string &why) { fail("build", at, "the input '" + name + "' bound to " + path + ": " + why); };
+		if (path.size() > 5 && path.compare(path.size() - 5, 5, ".json") == 0) {
+			std::string text;
+			if (!tf::read_file(path, text)) bad("cannot read it");
+			tf::Json j;
+			if (!j.parse(text.c_str())) bad("not JSON");
+			return json_value(j.v);
+		}
+		sk_graph *g = nullptr;
+		if (sk_load(ctx, path.c_str(), nullptr, 0, &g) != SK_OK) bad(sk_last_error()->message ? sk_last_error()->message : "cannot load it");
+		const sk_named_expr *outs = nullptr;
+		size_t n = 0;
+		sk_graph_outputs(g, &outs, &n);
+		std::vector<Ten> vals(n);
+		if (lowering) {
+			for (size_t i = 0; i < n; i++) vals[i] = of_expr(Ref::borrow(outs[i].expr), 0);   /* (the file's mapped tensors: constants of the graph) */
+		} else {   /* read: the reference backend computes the outputs (views of the file; conversions of quantised layouts) */
+			sk_backend_spec spec;
+			memset(&spec, 0, sizeof spec);
+			spec.struct_size = sizeof spec; spec.backend = "reference";
+			sk_graph *gr = nullptr;
+			std::vector<DLManagedTensorVersioned *> res(n, nullptr);
+			if (sk_graph_with_backend(g, &spec, &gr) != SK_OK || sk_run_sync(gr, nullptr, 0, nullptr, res.data(), n) != SK_OK) { if (gr) sk_graph_release(gr); sk_graph_release(g); bad(sk_last_error()->message ? sk_last_error()->message : "cannot read it"); }
+			sk_graph_release(gr);
+			for (size_t i = 0; i < n; i++) { vals[i] = copy_out(res[i]); res[i]->deleter(res[i]); }
+		}
+		Tree root;
+		for (size_t i = 0; i < n; i++) {
+			Tree *cur = &root;
+			std::string nm = outs[i].name;
+			size_t st = 0;
+			while (true) {
+				size_t dot = nm.find('.', st);
+				std::string part = nm.substr(st, dot == std::string::npos ? std::string::npos : dot - st);
+				Tree *next = nullptr;
+				for (auto &kv : cur->kids) if (kv.first == part) next = &kv.second;
+				if (!next) { cur->kids.push_back({ part, Tree() }); next = &cur->kids.back().second; }
+				cur = next;
+				if (dot == std::string::npos) break;
+				st = dot + 1;
+			}
+			if (cur->leaf || !cur->kids.empty()) { sk_graph_release(g); bad("the name '" + nm + "' is also a group of others"); }
+			cur->leaf = true; cur->t = vals[i];
+		}
+		sk_graph_release(g);
+		return tree_value(root);
+	}
+
 	std::vector<std::pair<std::string, HostTensor>> script(const std::vector<std::pair<std::string, HostTensor>> &inputs)
 	{
 		File *f = m.main;
@@ -2957,8 +3155,9 @@ struct Interp {
 		for (Node *it : p->v) if (it->k != K::Func && it->k != K::Use) exec(it, env);
 		if (!p->x) fail("build", p, "the script has no value (its last item is not an expression)");
 		Value v = eval(p->x, env);
-		if (v.t == Value::Fn && v.fn->def && !inputs.empty()) {
+		if (v.t == Value::Fn && v.fn->def && (!inputs.empty() || !opt.binds.empty())) {
 			Args a;
+			for (auto &b : opt.binds) a.named.push_back({ b.first, bind_value(p->x, b.first, b.second) });
 			for (auto &in : inputs) {
 				Ten t = make(in.second.dtype, in.second.shape);
 				if (t.buf->size() != in.second.data.size()) fail("build", p->x, "the input '" + in.first + "' has " + std::to_string(in.second.data.size()) + " bytes, its shape and dtype need " + std::to_string(t.buf->size()));
@@ -2975,7 +3174,7 @@ struct Interp {
 				a.named.push_back({ in.first, Value::tensor(t) });
 			}
 			v = call_value(p->x, v, a);
-		} else if (!inputs.empty()) {
+		} else if (!inputs.empty() || !opt.binds.empty()) {
 			fail("build", p->x, "inputs were given, but the script's value is " + std::string(kind_name(v)) + ", not a function of them");
 		} else if (v.t == Value::Fn && v.fn->def) {
 			bool needs = false;

@@ -112,6 +112,8 @@ struct Checker {
 		auto im = f->imported.find(name);
 		return im != f->imported.end() ? im->second.first : nullptr;
 	}
+	/* a name of the standard library: a built-in, or one of std.skein's functions */
+	bool builtin(const std::string &name) { return is_builtin(name) || (f != m.std && m.std_func(name)); }
 
 	Decl *declare(Node *at, const std::string &name, Decl::Kind kind)
 	{
@@ -125,7 +127,7 @@ struct Checker {
 			 * annotation names the dimension m) */
 		} else if (Node *fn = func(name)) {
 			err(at, "'" + name + "' is the name of a function (" + fn->file->path + " " + Checker::at(fn) + "): choose another name for the variable");
-		} else if (is_builtin(name)) {
+		} else if (builtin(name)) {
 			err(at, "'" + name + "' shadows the standard library's " + name, "warning");
 		}
 		decls.emplace_back(new Decl{ kind, name, at, loops.size(), lambda });
@@ -163,7 +165,7 @@ struct Checker {
 			for (size_t i = d->depth; i < loops.size(); i++) loops[i].reads[d]++;
 			return;
 		}
-		if (func(nm) || is_builtin(nm)) return;
+		if (func(nm) || builtin(nm)) return;
 		if (!quiet_unknown) err(n, "unknown name '" + nm + "'");
 	}
 
@@ -200,7 +202,7 @@ struct Checker {
 		Decl *d = lookup(b->s);
 		if (!d) {
 			if (func(b->s)) err(b, "cannot assign to '" + b->s + "': it is a function, not a variable");
-			else if (is_builtin(b->s)) err(b, "cannot assign to '" + b->s + "': it is a standard-library name, not a variable (declare one with let)");
+			else if (builtin(b->s)) err(b, "cannot assign to '" + b->s + "': it is a standard-library name, not a variable (declare one with let)");
 			else if (!quiet_unknown) err(b, "unknown name '" + b->s + "' (declare variables with let)");
 			return;
 		}
@@ -411,7 +413,7 @@ struct Checker {
 				Decl *d = lookup(c->s);
 				if (d) name_read(c);
 				else if (Node *fn = func(c->s)) call_edge(fn);
-				else if (!is_builtin(c->s)) { if (!quiet_unknown) err(c, "unknown function '" + c->s + "'"); }
+				else if (!builtin(c->s)) { if (!quiet_unknown) err(c, "unknown function '" + c->s + "'"); }
 				bool kc = !d && !func(c->s) && keyed_consumers.count(c->s);
 				for (size_t i = 0; i < n->v.size(); i++) {
 					Node *a = n->v[i];
@@ -433,7 +435,7 @@ struct Checker {
 				break;
 			}
 			if (Node *fn = func(n->s)) call_edge(fn);
-			else if (!is_builtin(n->s)) { if (!quiet_unknown) err(n, "unknown function '" + n->s + "' (x." + n->s + "(...) means " + n->s + "(x, ...))"); }
+			else if (!builtin(n->s)) { if (!quiet_unknown) err(n, "unknown function '" + n->s + "' (x." + n->s + "(...) means " + n->s + "(x, ...))"); }
 			bool kc = !func(n->s) && keyed_consumers.count(n->s);
 			ex(n->x, true, kc);
 			args(n);
@@ -467,7 +469,7 @@ struct Checker {
 			if (it->k != K::Func) continue;
 			auto old = f->funcs.find(it->s);
 			if (old != f->funcs.end()) { err(it, "'" + it->s + "' is defined twice (first at " + at(old->second) + ")"); continue; }
-			if (is_builtin(it->s)) err(it, "'" + it->s + "' shadows the standard library's " + it->s, "warning");
+			if (builtin(it->s)) err(it, "'" + it->s + "' shadows the standard library's " + it->s, "warning");
 			f->funcs[it->s] = it;
 		}
 	}

@@ -2,6 +2,7 @@
 /* SkeinLang: the generated parser's tree as Nodes, and the loader (`use`: files relative to the importing file, read once each, cycles
  * found over the import graph before anything is evaluated). */
 #include "lang.h"
+#include "lang_std.h"
 #include "skl.h"
 #include <climits>
 #include <cstdio>
@@ -261,10 +262,18 @@ struct Loader {
 
 } // namespace
 
+Node *Module::std_func(const std::string &name) const
+{
+	if (!std) return nullptr;
+	auto it = std->funcs.find(name);
+	return it == std->funcs.end() ? nullptr : it->second;
+}
+
 std::unique_ptr<Module> load(const char *path, const char *src, size_t len)
 {
 	std::unique_ptr<Module> m(new Module);
 	Loader L{ *m, {}, {}, {} };
+	m->std = L.parse("<std>", std::string(SKL_STD_SOURCE, sizeof SKL_STD_SOURCE - 1));
 	std::string p = path ? path : "<input>";
 	File *f = L.parse(p, std::string(src, len));
 	m->main = f;

@@ -2,7 +2,14 @@
 /* skl: SkeinLang's reference interpreter and its lowering from the command line (libskein's experimental sk_lang_* entry points).
  *
  *   skl check <file.skein>                                  parse and load-phase diagnostics; exit 1 on an error
- *   skl run [--merge-check] [--lower <target>] <file.skein> run a script without inputs and print its outputs
+ *   skl run [options] <file.skein>                          run a script and print its outputs; options: --merge-check, --lower <target>,
+ *                                                           --bind <input>=<file> (a checkpoint or tensor file as a record of tensors, a .json
+ *                                                           file as a record), --policy <key>=<value>, --explain (the named operations and the
+ *                                                           placement of the lowered program, on stderr)
+ *   skl generate [options] --tokens <id,id,...> --steps <n> <file.skein>
+ *                                                           greedy decoding: the script's value is a function of `tokens` (Int64 [t]) giving the
+ *                                                           next token's id (the argmax of the last token's logits); each step runs it on the
+ *                                                           sequence so far; prints the ids and the time per step
  *   skl test [--lower <target>] <dir> [name ...]            the conformance suite (skeinlang/conformance): every case, the merge check on
  *
  * A target is "reference", "pjrt" or a ggml device ("ggml-cpu:0", "ggml-cuda:0", "ggml-vulkan:0", "ggml-metal:0"). With --lower, each case
@@ -25,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <ctime>
 #include <fstream>
 #include <algorithm>
 #include <map>
@@ -334,25 +342,77 @@ int skl_main(int argc, char **argv)
 		if (st != SK_OK && !json) fprintf(stderr, "%s\n", sk_last_error()->message);
 		return st == SK_OK ? 0 : 1;
 	}
-	if (cmd == "run") {
+	if (cmd == "run" || cmd == "generate") {
 		std::vector<std::string> o;
+		std::vector<int64_t> tokens;
+		long steps = 0;
 		int a = 2;
 		for (; a < argc && argv[a][0] == '-'; a++) {
-			if (std::string(argv[a]) == "--merge-check") o.push_back("merge_check=true");
-			else if (std::string(argv[a]) == "--lower" && a + 1 < argc) o.push_back(std::string("lower=") + argv[++a]);
-			else { fprintf(stderr, "skl run: unknown option %s\n", argv[a]); return 2; }
+			std::string f = argv[a];
+			if (f == "--merge-check") o.push_back("merge_check=true");
+			else if (f == "--lower" && a + 1 < argc) o.push_back(std::string("lower=") + argv[++a]);
+			else if (f == "--bind" && a + 1 < argc) o.push_back(std::string("bind.") + argv[++a]);
+			else if (f == "--policy" && a + 1 < argc) o.push_back(std::string("policy.") + argv[++a]);
+			else if (f == "--explain") o.push_back("explain=true");
+			else if (cmd == "generate" && f == "--tokens" && a + 1 < argc) { std::stringstream ss(argv[++a]); std::string w; while (std::getline(ss, w, ',')) tokens.push_back(strtoll(w.c_str(), nullptr, 10)); }
+			else if (cmd == "generate" && f == "--steps" && a + 1 < argc) steps = strtol(argv[++a], nullptr, 10);
+			else { fprintf(stderr, "skl %s: unknown option %s\n", cmd.c_str(), argv[a]); return 2; }
 		}
-		if (a >= argc) { fprintf(stderr, "skl run: no file\n"); return 2; }
+		if (a >= argc) { fprintf(stderr, "skl %s: no file\n", cmd.c_str()); return 2; }
 		std::vector<const char *> opts;
 		for (auto &x : o) opts.push_back(x.c_str());
-		sk_lang_tensor *out = nullptr;
-		size_t nout = 0;
-		char *json = nullptr;
-		sk_status st = sk_lang_run(argv[a], nullptr, 0, nullptr, 0, opts.data(), opts.size(), &out, &nout, &json);
-		if (st != SK_OK) { fprintf(stderr, "%s\n", sk_last_error()->message); sk_free_string(json); return 1; }
-		sk_free_string(json);
-		print_outputs(out, nout);
-		sk_lang_free_outputs(out, nout);
+		auto notes = [](const char *json) {   /* the diagnostics that are not errors (explain=true, placement warnings), on stderr */
+			if (!json) return;
+			std::string j = json;
+			for (size_t p = 0; (p = j.find("\"severity\":\"", p)) != std::string::npos; p++) {
+				size_t s0 = p + 12, s1 = j.find('"', s0);
+				std::string sev = j.substr(s0, s1 - s0);
+				size_t m0 = j.find("\"message\":\"", p), m1 = m0 == std::string::npos ? m0 : j.find("\"}", m0);
+				if (sev != "error" && m0 != std::string::npos) fprintf(stderr, "%s: %s\n", sev.c_str(), j.substr(m0 + 11, m1 - m0 - 11).c_str());
+			}
+		};
+		if (cmd == "run") {
+			sk_lang_tensor *out = nullptr;
+			size_t nout = 0;
+			char *json = nullptr;
+			sk_status st = sk_lang_run(argv[a], nullptr, 0, nullptr, 0, opts.data(), opts.size(), &out, &nout, &json);
+			if (st != SK_OK) { fprintf(stderr, "%s\n", sk_last_error()->message); sk_free_string(json); return 1; }
+			notes(json);
+			sk_free_string(json);
+			print_outputs(out, nout);
+			sk_lang_free_outputs(out, nout);
+			return 0;
+		}
+		if (tokens.empty() || steps <= 0) { fprintf(stderr, "skl generate: --tokens and --steps are required\n"); return 2; }
+		std::string src = read_file(argv[a]);
+		std::vector<int64_t> gen;
+		for (long k = 0; k < steps; k++) {
+			Tensor t;
+			t.dt = SK_INT64;
+			t.shape = { (int64_t)tokens.size() };
+			for (int64_t id : tokens) { t.raw.push_back(std::to_string(id)); t.v.push_back((double)id); }
+			std::vector<sk_lang_tensor> in = { { "tokens", to_dl(t) } };
+			sk_lang_tensor *out = nullptr;
+			size_t nout = 0;
+			char *json = nullptr;
+			struct timespec t0, t1;
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			sk_status st = sk_lang_run(argv[a], src.data(), src.size(), in.data(), in.size(), opts.data(), opts.size(), &out, &nout, &json);
+			clock_gettime(CLOCK_MONOTONIC, &t1);
+			in[0].tensor->deleter(in[0].tensor);
+			if (st != SK_OK) { fprintf(stderr, "step %ld: %s\n", k, sk_last_error()->message); sk_free_string(json); return 1; }
+			if (k == 0) notes(json);
+			sk_free_string(json);
+			if (nout != 1) { fprintf(stderr, "skl generate: the script gives %zu outputs, not the next token's id\n", nout); sk_lang_free_outputs(out, nout); return 1; }
+			int64_t id;
+			value_at(out[0].tensor, 0, &id);
+			sk_lang_free_outputs(out, nout);
+			tokens.push_back(id);
+			gen.push_back(id);
+			fprintf(stderr, "step %ld: %lld (%.3f s)\n", k, (long long)id, (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) * 1e-9);
+		}
+		for (size_t i = 0; i < gen.size(); i++) printf("%s%lld", i ? "," : "", (long long)gen[i]);
+		printf("\n");
 		return 0;
 	}
 	if (cmd == "test") {

@@ -43,6 +43,38 @@ def causal_attention(q, k, v):
     return (softmax(s) @ v.astype(np.float64)).astype(q.dtype)
 
 
+def rms_norm(x, w, eps=1e-6):
+    x64 = x.astype(np.float64)
+    return (x64 / np.sqrt((x64 * x64).mean(axis=-1, keepdims=True) + eps) * w.astype(np.float64)).astype(x.dtype)
+
+
+def silu(x):
+    return (x.astype(np.float64) / (1 + np.exp(-x.astype(np.float64)))).astype(x.dtype)
+
+
+def rope(x, pos, theta):
+    """rotate_half: the frequencies 1 / theta^(2i / d) and the angles in float64"""
+    d = x.shape[-1]; h = d // 2
+    inv = 1.0 / theta ** (np.arange(h, dtype=np.float64) * 2 / d)
+    a = pos.astype(np.float64)[:, None] * np.concatenate([inv, inv])
+    x64 = x.astype(np.float64)
+    rot = np.concatenate([-x64[..., h:], x64[..., :h]], axis=-1)
+    return (x64 * np.cos(a) + rot * np.sin(a)).astype(x.dtype)
+
+
+def gqa_attention(q, k, v, causal):
+    """q [hq, t, d], k [hk, s, d], v [hk, s, dv]; scores / sqrt(d); causal: query i sees the keys j <= i + s - t"""
+    hq, t, d = q.shape; hk, s_, _ = k.shape
+    out = []
+    for i in range(hq):
+        j = i // (hq // hk)
+        sc = q[i].astype(np.float64) @ k[j].astype(np.float64).T / math.sqrt(d)
+        if causal:
+            sc = np.where(np.arange(s_)[None, :] <= np.arange(t)[:, None] + (s_ - t), sc, -np.inf)
+        out.append(softmax(sc) @ v[j].astype(np.float64))
+    return np.stack(out).astype(q.dtype)
+
+
 def welford(xs):
     xs = np.asarray(xs, dtype=np.float64)
     return {"n": np.int64(len(xs)), "mean": xs.mean(), "variance": xs.var()}

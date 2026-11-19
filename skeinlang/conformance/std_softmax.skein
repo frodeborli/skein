@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// the standard library's softmax (a SkeinLang definition; lowered: libskein's named operation softmax): the last axis and the first
+//! input x = rng.standard_normal((3, 5, 7)).astype(np.float32) * 3
+//! expect last = softmax(x.astype(np.float64)).astype(np.float32)
+//! expect first = softmax(x.astype(np.float64), axis=0).astype(np.float32)
+//! tol 1e-6 1e-7
+skein 1;
+x => { last: softmax(x), first: x.softmax(axis: 0) }

@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Qwen3 (dense; the Llama family with an RMSNorm of each head's queries and keys) in SkeinLang: the next token's id after `tokens`, greedy.
+// w: the checkpoint as a record of its tensors by their Hugging Face names (sk_lang_run bind.w=<model dir>; skl --bind w=<dir>), cfg: its
+// config.json (bind.cfg=<dir>/config.json). Computes in Float32 (the weights converted), as skein-std's Generator does by default.
+// Prefill only: every step runs the whole sequence (no key/value cache; see skeinlang/README.md, "Decode").
+skein 1;
+
+// [t, h * d] -> [h, t, d]: each head's columns
+heads(x: [t, n], h, d) => x.T[range(h).unsqueeze(-1) * d + range(d)].T;
+
+// [h, t, d] -> [t, h * d] (the head of column j is j / d, exact in Float32 for the sizes of a model; truncated, as i64() does)
+merged(a: [h, t, d]) {
+    let j = range(h * d);
+    a.T[zip(i64(f32(j) / f32(d)), j % d)].T
+}
+
+layer(x, w, cfg, positions) {
+    let eps = cfg.rms_norm_eps;
+    let d = cfg.head_dim;
+    let n = x.rmsNorm(f32(w.input_layernorm.weight), eps: eps);
+    let q = heads(n.linear(f32(w.self_attn.q_proj.weight)), cfg.num_attention_heads, d)
+        .rmsNorm(f32(w.self_attn.q_norm.weight), eps: eps).rope(positions, theta: cfg.rope_theta);
+    let k = heads(n.linear(f32(w.self_attn.k_proj.weight)), cfg.num_key_value_heads, d)
+        .rmsNorm(f32(w.self_attn.k_norm.weight), eps: eps).rope(positions, theta: cfg.rope_theta);
+    let v = heads(n.linear(f32(w.self_attn.v_proj.weight)), cfg.num_key_value_heads, d);
+    let h = x + merged(attention(q, k, v, causal: true)).linear(f32(w.self_attn.o_proj.weight));
+    let m = h.rmsNorm(f32(w.post_attention_layernorm.weight), eps: eps);
+    h + m.swiGlu(f32(w.mlp.gate_proj.weight), f32(w.mlp.up_proj.weight), f32(w.mlp.down_proj.weight))
+}
+
+(tokens: i64[t], w, cfg) => {
+    let positions = range(t);
+    let x = f32(w.model.embed_tokens.weight[tokens]);
+    foreach sequential (w.model.layers as lw) { x = layer(x, lw, cfg, positions); }
+    let final = x[LAST].rmsNorm(f32(w.model.norm.weight), eps: cfg.rms_norm_eps);
+    let head = if (cfg.tie_word_embeddings) { w.model.embed_tokens.weight } else { w.lm_head.weight };
+    let logits = final.linear(f32(head));
+    let best = max(logits);
+    min(logits == best ? range(cfg.vocab_size) : cfg.vocab_size)   // the first position of the largest logit
+}

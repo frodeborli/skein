@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// SkeinLang's standard library (always available, no import; a file's own functions and imports shadow these names). Each definition is
+// the meaning and the interpreter's oracle. When a program is lowered onto libskein's graphs, a call that matches one of libskein's named
+// operations becomes that operation (silu, softmax, rms_norm, rope, attention), so a backend's kernel applies; the conformance suite checks
+// that the definition and the named operation agree (skeinlang/conformance/std_*.skein, interpreted and lowered).
+skein 1;
+
+// x * sigmoid(x)
+silu(x) => x * sigmoid(x);
+
+// along an axis: exp(x - max) / sum
+softmax(x, axis = -1) {
+    let ex = exp(x - max(x, axis: axis, keepdims: true));
+    ex / sum(ex, axis: axis, keepdims: true)
+}
+
+// the root mean square norm over the last axis, times the weight
+rmsNorm(x: [..., d], weight: [d], eps = 1e-6) => x * (1 / sqrt(mean(x * x, axis: -1, keepdims: true) + eps)) * weight;
+
+// x @ w.T: a weight of [out, in] as checkpoints store it
+linear(x, w) => x @ w.T;
+
+// the gated MLP of the Llama family: down(silu(gate(x)) * up(x))
+swiGlu(x, wGate, wUp, wDown) => (silu(x.linear(wGate)) * x.linear(wUp)).linear(wDown);
+
+// rotary position embedding, the halves rotated (rotate_half): the frequencies 1 / theta^(2i / d) in Float64 rounded once to Float32, the
+// angles position * frequency in Float32, then x * cos + [-x2, x1] * sin (x of Float32 or Float64)
+rope(x: [..., t, d], positions: [t], theta = 10000.0) {
+    let half = i64(d / 2);
+    let j = range(d);
+    let angles = f32(positions).unsqueeze(-1) * f32(1.0 / theta ** (f64(j % half * 2) / d));
+    x * cos(angles) + x[..., (j + half) % d] * f32(j < half ? -1.0 : 1.0) * sin(angles)
+}
+
+// scaled dot-product attention of q [hq, t, d] over k [hk, s, d], v [hk, s, dv] (hq a multiple of hk: grouped query heads), scores scaled
+// by 1 / sqrt(d); causal: query i (the last t of the s positions) sees the keys j <= i + s - t
+attention(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], causal = false) {
+    let kv = i64(floor(f64(range(hq)) / (hq / hk)));
+    let blocked = causal ? (range(t) + (s - t)).unsqueeze(-1) < range(s) : range(t).unsqueeze(-1) < 0;
+    foreach (zip(q, kv) as [qh, kh]) {
+        let scores = qh @ k[kh].T * (1.0 / sqrt(d));
+        yield softmax(blocked ? -inf : scores) @ v[kh];
+    }
+}
