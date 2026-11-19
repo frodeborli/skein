@@ -83,6 +83,9 @@ It reads like PHP and C: `let`, `foreach`, `yield`, `if`, `=>`, `[k => v]`-style
   value: use all(), any() or ?:" (a 0-d one from the data is a run-time condition). The compiler may compute both branches and select (when that is invisible:
   reads inside a branch are guarded, so `if (i < n) { x[i] }` never reads out of bounds) or branch for real; it never assumes it may,
   for operations that depend on how neighbouring invocations execute (see "Room for graphics"). `explain()` shows which it chose.
+  A condition on a loop's position alone (the position, an affine function of it, against a value known when building: `j <= i` in
+  FlashAttention) is not data: the positions that take the branch are known when building, and only those are computed; a branch a
+  position skips costs nothing (round 78, `fl01`, `fl02`).
 - **`&&` and `||` short-circuit** on a Bool known when building: the other side is not built (`has(cfg, "rope_scaling") &&
   cfg.rope_scaling.factor > 1` never reads a missing field). On Bool tensors they are element-wise and both sides are built.
 - An assignment is not allowed as a condition (`if (x = y)`) unless wrapped in extra parentheses: `if ((x = y))`. The grammar

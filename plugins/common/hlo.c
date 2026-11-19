@@ -1697,6 +1697,13 @@ static void step_op(T *c, int slot)
 		break;
 	}
 	case SKOP_CAST: r = convert(c, OPV(0), s->dtype); break;
+	case SKOP_BITCAST: {
+		V x = OPV(0);
+
+		r = nvlike(c, &x, s->dtype);
+		E(c, "    %s = stablehlo.bitcast_convert %s : (%s) -> %s\n", r.n, x.n, TY(&x), TY(&r));
+		break;
+	}
 	case SKOP_SUM: case SKOP_MAX: case SKOP_PROD: r = reduce_step(c, s, OPV(0)); break;
 	case SKOP_MATMUL: r = matmul_step(c, s, OPV(0), OPV(1)); break;
 	case SKOP_TAKE: r = take_step(c, s, OPV(0), OPV(1)); break;

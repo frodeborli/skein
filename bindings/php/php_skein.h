@@ -30,7 +30,7 @@ ZEND_TSRMLS_CACHE_EXTERN()
 	X(Max, "max") X(Prod, "prod") X(Matmul, "matmul") X(Take, "take") X(Full, "full") X(Arange, "arange") X(Contiguous, "contiguous") \
 	X(ScatterAdd, "scatter_add") X(ShapeOf, "shape_of") X(Concat, "concat") X(Cos, "cos") X(Tanh, "tanh") X(Erf, "erf") X(Sigmoid, "sigmoid") \
 	X(External, "external") X(Result, "result") X(Input, "input") X(Constant, "constant") X(Dim, "dim") \
-	X(TopkValues, "topk_values") X(TopkIndices, "topk_indices") X(ScatterMax, "scatter_max") X(ScatterMin, "scatter_min") \
+	X(TopkValues, "topk_values") X(TopkIndices, "topk_indices") X(ScatterMax, "scatter_max") X(ScatterMin, "scatter_min") X(Bitcast, "bitcast") \
 	X(RmsNorm, "rms_norm") X(LayerNorm, "layer_norm") X(Softmax, "softmax") X(Silu, "silu") X(Gelu, "gelu") X(Softplus, "softplus") X(Rope, "rope") X(RopeTables, "rope_tables") \
 	X(Attention, "attention") X(AttentionKv, "attention_kv") X(GatedDeltaRule, "gated_delta_rule") X(CausalConv1d, "causal_conv1d") X(MatmulNbits, "matmul_nbits") X(AttentionGrad, "attention_grad") X(RmsNormGrad, "rms_norm_grad") X(SoftmaxGrad, "softmax_grad") X(SiluGrad, "silu_grad") X(RopeGrad, "rope_grad") \
 	X(CrossEntropy, "cross_entropy") X(CrossEntropyGrad, "cross_entropy_grad") X(Adamw, "adamw") X(Shard, "shard") X(Philox, "philox") X(SetRows, "set_rows") X(Scan, "scan") X(WhileLoop, "while_loop") X(Cond, "cond") X(CustomVjp, "custom_vjp") \

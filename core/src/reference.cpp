@@ -94,6 +94,22 @@ static rv *rv_convert(const rv *x, int dt)
 	return r;
 }
 
+/* x's bytes (in its dtype) read as dtype dt, of the same size (bitcast) */
+static rv *rv_bitcast(const rv *x, int dt)
+{
+	rv *r = rv_new(dt, x->ndim, x->shape);
+	uint8_t tmp[CHUNK * 16];
+
+	if (!r) return NULL;
+	for (int64_t off = 0; off < x->n; off += CHUNK) {
+		int64_t m = x->n - off < CHUNK ? x->n - off : CHUNK;
+
+		convert(wdt[x->cls], (const uint8_t *)x->data + off * wsz[x->cls], 1, x->dt, tmp, 1, m);
+		convert(dt, tmp, 1, wdt[r->cls], (uint8_t *)r->data + off * wsz[r->cls], 1, m);
+	}
+	return r;
+}
+
 /* rounds the values to what dtype r->dt can hold (in place) */
 static void rv_quantize(rv *r)
 {
@@ -1285,6 +1301,7 @@ rv *eval_step(const sk_step *s, rv **ops, const sk_scalar *scalars)
 	case SKOP_CONCAT: return do_concat(s, ops, s->noperands);
 	case SKOP_WHERE: return do_where(ops[0], ops[1], ops[2]);
 	case SKOP_CAST: return ops[0]->dt == s->dtype && !ops[0]->weak ? do_copy(ops[0], ops[0]->shape, ops[0]->ndim) : rv_convert(ops[0], s->dtype);
+	case SKOP_BITCAST: return rv_bitcast(ops[0], s->dtype);
 	case SKOP_SUM: case SKOP_MAX: case SKOP_PROD: return do_reduce(s->op, s, ops[0]);
 	case SKOP_MATMUL: return do_matmul(ops[0], ops[1]);
 	case SKOP_TAKE: return do_take(s, ops[0], ops[1]);

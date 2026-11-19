@@ -25,7 +25,7 @@ FLOATS = set(EPS)
 
 # what the contract allows: exact (bit for bit after rounding once), elem (a few ulp per element), comp (a composite: relative to the largest
 # magnitude), mm (a composite with Float32 products at matmul precision 'high')
-EXACT = {'neg', 'abs', 'maximum', 'minimum', 'less', 'equal', 'where', 'cast', 'max', 'min', 'argmax', 'reshape', 'permute', 'broadcast_to', 'slice', 'pad',
+EXACT = {'neg', 'abs', 'maximum', 'minimum', 'less', 'equal', 'where', 'cast', 'bitcast', 'max', 'min', 'argmax', 'reshape', 'permute', 'broadcast_to', 'slice', 'pad',
          'flip', 'update_slice', 'concat', 'contiguous', 'take', 'topk', 'set_rows', 'embedding', 'full', 'arange', 'repeat_interleave',
          'bitwise_and', 'bitwise_or', 'bitwise_xor', 'bitwise_left_shift', 'bitwise_right_shift',
          'greater', 'less_equal', 'greater_equal', 'not_equal', 'logical_and', 'logical_or', 'logical_not', 'isnan', 'isinf', 'isfinite', 'floor', 'ceil',
@@ -39,6 +39,7 @@ MM = {'matmul', 'attention', 'conv1d', 'conv2d', 'einsum', 'conv_transpose2d'}
 KNOWN_ERRORS = [
     ('pad', '', 'widths must be non-negative', 'negative widths (cropping) are refused, as numpy.pad does: slice() crops'),
     ('bitwise_.*', 'ggml', 'bitwise operations on integers|bitwise_.* is not translated', 'ggml has no integer bit operations (it holds integers as Int32 and computes in Float32)'),
+    ('bitcast', 'ggml', 'bitcast is not translated|bitcast of dtype 15|a Float64 input that is not only cast', 'ggml has no view that reads a tensor as another type (its views keep the type): on a ggml device, placement runs a bitcast on reference:cpu'),
     ('div', 'ggml', 'div of dtype 15', 'true division of integers is Float64 (numpy\'s promotion), which ggml does not hold'),
     ('add|mul', 'ggml', 'past 2\\^[0-9]+: its arithmetic runs in Float32', 'an integer input is taken within the largest bound (2^22, 2^20 .. 2^10) that proves ggml\'s Float32 arithmetic of it exact, and checked when uploaded: past it, an error instead of a rounded result (round 73)'),
     ('mul|sum|prod|matmul|cumsum|cumprod', 'ggml', 'of integers not proven within 2\\^24', 'ggml computes integers in Float32 (exact within 2^24): arithmetic that no bound of its inputs (down to 2^10, checked when uploaded) proves exact runs on another device (round 73)'),
@@ -98,6 +99,7 @@ def build(op, I, a, dts):
     if op == 'floor_divide' and A.is_floating_point() and B.is_floating_point(): return [torch.floor(A / B)]
     if op == 'pow': return [torch.pow(A, B)]
     if op == 'where': return [torch.where(I['c'], I['a'], I['b'])]
+    if op == 'bitcast': return [x.detach().to(TD[dts['x']]).view(TD[a['to']])]   # (x is held in Float64 here: its own dtype first; no gradient)
     if op == 'cast':
         to = a['to']
         if to in FLOATS: return [x.double() if x.dtype != torch.bool else x.double()]
@@ -432,7 +434,7 @@ def check_case(d, case):
             loss = loss + (want[int(k)].double() * tens(load(d, c), 'Float64')).sum()
         fl = [n for n, t in I.items() if t.is_floating_point()]
         try:
-            gs = torch.autograd.grad(loss, [I[n] for n in fl], allow_unused=True)
+            gs = torch.autograd.grad(loss, [I[n] for n in fl], allow_unused=True) if loss.requires_grad else [None] * len(fl)   # (none: bitcast)
         except Exception as ex:
             return {t: {'fwd': ('oracle', repr(ex)), 'grad': None} for t in case['targets']}
         gw = {n: (g if g is not None else torch.zeros_like(I[n])).detach() for n, g in zip(fl, gs)}

@@ -584,7 +584,7 @@ struct Reader {
 					for (sk_expr *e : ops) ts.push_back(e->t);
 					Type got;
 					Err err;
-					if (!infer(id, iv.data(), (uint32_t)iv.size(), id == SKOP_CAST ? t.dtype : -1, ts.data(), (uint32_t)ts.size(), &got, &err))
+					if (!infer(id, iv.data(), (uint32_t)iv.size(), id == SKOP_CAST || id == SKOP_BITCAST ? t.dtype : -1, ts.data(), (uint32_t)ts.size(), &got, &err))
 						bld::raise(SK_E_VALUE, "load(): node %zu (%s) does not type-check: %s", i, o.c_str(), err.msg);
 					if (!same(got, t)) bld::raise(SK_E_VALUE, "load(): node %zu (%s) has another type than the graph says", i, o.c_str());
 				}

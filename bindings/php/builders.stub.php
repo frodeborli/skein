@@ -67,6 +67,9 @@ function where(\Buffers\TensorAggregate|int|float|bool $cond, \Buffers\TensorAgg
  */
 function cast(\Buffers\TensorAggregate|int|float|bool $x, \Buffers\DType|string $dtype): Expression {}
 
+/** $x's bytes read as $dtype, of the same size: the bits kept, not the value (integers and floating point of whole bytes; not Bool, complex or packed dtypes). */
+function bitcast(\Buffers\TensorAggregate|int|float|bool $x, \Buffers\DType $dtype): Expression {}
+
 /** $axis: an int, a list of ints, or null for all axes. Integer and Bool sums accumulate in Int64 (UInt64 for unsigned types). */
 function sum(\Buffers\TensorAggregate|int|float|bool $x, int|array|null $axis = null, bool $keepdims = false): Expression {}
 function max(\Buffers\TensorAggregate|int|float|bool $x, int|array|null $axis = null, bool $keepdims = false): Expression {}

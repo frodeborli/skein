@@ -285,6 +285,25 @@ ZEND_FUNCTION(Skein_cast)
 	RETURN_EXPR(r);
 }
 
+ZEND_FUNCTION(Skein_bitcast)
+{
+	zval *a;
+	zend_object *dt;
+	ps_operand o;
+	sk_attr at;
+	sk_expr *r;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2)
+		Z_PARAM_ZVAL(a)
+		Z_PARAM_OBJ_OF_CLASS(dt, buffers_get_class(BUFFERS_CE_DTYPE))
+	ZEND_PARSE_PARAMETERS_END();
+	if (!ps_operand_from_zval(a, 1, &o)) RETURN_THROWS();
+	at = a_dtype("dtype", buffers_dtype_from_object(dt));
+	r = ps_apply1(PS_OP_Bitcast, &o, 1, &at, 1);
+	ps_operand_release(&o);
+	RETURN_EXPR(r);
+}
+
 /* ---- movement ---- */
 
 ZEND_FUNCTION(Skein_concat)

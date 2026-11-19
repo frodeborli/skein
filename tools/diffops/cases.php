@@ -2,7 +2,7 @@
 /* The cases of the differential op tests: diffops_build() makes an operation's results from Inputs (oracle.py computes the same in torch, by the
  * same key), diffops_cases() lists the cases (dtypes, shapes from rank 0 to 6, size-0 and size-1 axes, broadcasting, strided inputs). */
 use Buffers\DType;
-use Skein\{Arange, Argmax, Argmin, Argsort, Attention, BroadcastTo, Cast, Clamp, Concat, Contiguous, CrossEntropy, Div, Einsum, Flip, Full, Gelu, L2Normalize, LayerNorm, LogSoftmax, MatMul, Minimum, Norm, OneHot, Pad, Permute, RepeatInterleave, Reshape, RmsNorm, Rope, ScatterAdd, ScatterMax, ScatterMin, SetRows, Slice, Softmax, Sort, Sum, Take, TakeAlongAxis, UpdateSlice, Where};
+use Skein\{Arange, Argmax, Bitcast, Argmin, Argsort, Attention, BroadcastTo, Cast, Clamp, Concat, Contiguous, CrossEntropy, Div, Einsum, Flip, Full, Gelu, L2Normalize, LayerNorm, LogSoftmax, MatMul, Minimum, Norm, OneHot, Pad, Permute, RepeatInterleave, Reshape, RmsNorm, Rope, ScatterAdd, ScatterMax, ScatterMin, SetRows, Slice, Softmax, Sort, Sum, Take, TakeAlongAxis, UpdateSlice, Where};
 use Skein\nn\functional\{BinaryCrossEntropyWithLogits, Conv1d, Conv2d, Embedding, HuberLoss, KlDiv, NllLoss};
 use Skein\linalg\{Cholesky, Eigh, Eye, Lu, MatrixTranspose, Pinv, Qr, Slogdet, Svd, TriangularSolve};
 use Skein\fft\{Irfft, Irfftn, Rfft, Rfftn};
@@ -22,6 +22,7 @@ function diffops_build(string $op, array $I, array $a): array
         'gelu' => [new Gelu($I['x'], $a['approximate'])],
         'where' => [new Where($I['c'], $I['a'], $I['b'])],
         'cast' => [new Cast($I['x'], constant(DType::class . '::' . $a['to']))],
+        'bitcast' => [new Bitcast($I['x'], constant(DType::class . '::' . $a['to']))],
         'sum', 'max', 'prod' => [diffops_new('', $op, $I['x'], $a['axis'], $a['keepdims'])],
         'min', 'mean' => [diffops_new('', $op, $I['x'], $a['axis'], $a['keepdims'])],
         'argmax' => [new Argmax($I['x'], $a['axis'])],
@@ -444,5 +445,11 @@ function diffops_cases(): array
     }
     foreach ([[[4, 5], [4, 8], null], [[3, 2, 4], null, [1, 2]]] as [$sh, $sz, $axes])
         $add('irfftn', ['x' => $in('Float32', $sh), 'y' => $in('Float32', $sh)], ['s' => $sz, 'axes' => $axes, 'norm' => 'backward', 'tol' => 4]);
+
+    /* bitcast (round 78): the bytes read as a dtype of the same size (torch's Tensor.view(dtype)); integers read as floating point are small,
+     * subnormal, so that every target keeps them (no flush to zero in a bitcast). Last, so that the cases before keep their inputs */
+    foreach ([['Float32', 'Int32', 'n'], ['Int32', 'Float32', 'int'], ['Float16', 'BFloat16', 'n'], ['BFloat16', 'Float16', 'n'], ['Float16', 'Int16', 'n'],
+        ['Float64', 'Int64', 'n'], ['Int64', 'Float64', 'int'], ['UInt8', 'Int8', 'int']] as [$f, $t, $k])
+        $add('bitcast', ['x' => $in($f, [3, 5], $k)], ['to' => $t]);
     return $c;
 }

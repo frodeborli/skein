@@ -472,7 +472,7 @@ class Gen:
         if shape is None: shape = rand_shape()
         if depth == 0 or rnd.random() < 0.15:
             return self.leaf(shape, dts)
-        op = rnd.choice(["unary", "binary", "binary", "binary", "where", "cast", "reduce", "matmul", "take", "movement", "pad", "update_slice", "slice",
+        op = rnd.choice(["unary", "binary", "binary", "binary", "where", "cast", "bitcast", "reduce", "matmul", "take", "movement", "pad", "update_slice", "slice",
                          "full_arange", "binary_op", "scatter_add", "scatter_max", "scatter_min", "index", "shape_of", "concat", "topk"])
         g = getattr
         return getattr(self, "g_" + op)(depth, shape, dts)
@@ -598,6 +598,12 @@ class Gen:
         n, v = self.gen(depth - 1, shape, dts)
         tgt = rnd.choice(ALL)
         return self.mk(self.node("cast", [n], {"dtype": tgt}), [v], lambda: conv(v, tgt))
+
+    def g_bitcast(self, depth, shape, dts):   # (the bytes read as another dtype of the same size: not Bool or complex)
+        n, v = self.gen(depth - 1, shape, dts)
+        if v is ERR or v.dt == "Bool" or v.dt in COMPLEX: return self.mk(self.node("bitcast", [n], {"dtype": "Int32"}), [ERR], lambda: None)
+        tgt = rnd.choice([d for d in ALL if d != "Bool" and d not in COMPLEX and NP[d]().itemsize == NP[v.dt]().itemsize])
+        return self.mk(self.node("bitcast", [n], {"dtype": tgt}), [v], lambda: V(np.ascontiguousarray(np.asarray(v.a).astype(NP[v.dt])).view(NP[tgt]), tgt))
 
     def g_reduce(self, depth, shape, dts):
         op = rnd.choice(["sum", "max", "prod"])

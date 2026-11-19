@@ -68,6 +68,7 @@ enum Op: string
     case TopkIndices = 'topk_indices';
     case ScatterMax = 'scatter_max';
     case ScatterMin = 'scatter_min';
+    case Bitcast = 'bitcast';
     case RmsNorm = 'rms_norm';
     case LayerNorm = 'layer_norm';
     case Softmax = 'softmax';

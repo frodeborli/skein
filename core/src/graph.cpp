@@ -449,7 +449,7 @@ static sk_expr *rebuild(sk_context *ctx, const sk_expr *x, std::vector<sk_expr *
 	}
 	std::vector<Operand> o(ops.size());
 	for (size_t j = 0; j < ops.size(); j++) o[j].e = ops[j];
-	return build(ctx, x->op, o.data(), (uint32_t)o.size(), x->iv.data(), (uint32_t)x->iv.size(), x->fv, x->op == SKOP_CAST ? x->t.dtype : -1);
+	return build(ctx, x->op, o.data(), (uint32_t)o.size(), x->iv.data(), (uint32_t)x->iv.size(), x->fv, x->op == SKOP_CAST || x->op == SKOP_BITCAST ? x->t.dtype : -1);
 }
 
 bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const std::vector<sk_expr *> &roots, std::vector<sk_expr *> &results,

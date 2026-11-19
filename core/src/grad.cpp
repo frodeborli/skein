@@ -89,7 +89,7 @@ const char *grad_contract(int op)
 	case SKOP_CONCAT: return "the slices of the gradient";
 	case SKOP_TOPK_VALUES: return "scattered to the positions of the k values";
 	case SKOP_LESS: case SKOP_EQUAL: case SKOP_FLOOR_DIVIDE: case SKOP_BITWISE_AND: case SKOP_BITWISE_OR: case SKOP_BITWISE_XOR: case SKOP_BITWISE_LEFT_SHIFT:
-	case SKOP_BITWISE_RIGHT_SHIFT: case SKOP_TOPK_INDICES: case SKOP_FULL: case SKOP_ARANGE: case SKOP_SHAPE_OF: case SKOP_DIM:
+	case SKOP_BITWISE_RIGHT_SHIFT: case SKOP_TOPK_INDICES: case SKOP_BITCAST: case SKOP_FULL: case SKOP_ARANGE: case SKOP_SHAPE_OF: case SKOP_DIM:
 		return "none (not differentiable)";
 	case SKOP_EXTERNAL: return "none (opaque)";
 	default:

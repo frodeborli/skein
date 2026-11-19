@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 1d18c232e122b1c9b36606cc709363b2366675f2 */
+ * Stub hash: aef5937cc07188f15269c636e5a92c0b8a46ac82 */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Reshape___construct, 0, 0, 2)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
@@ -166,6 +166,11 @@ ZEND_END_ARG_INFO()
 #define arginfo_class_Skein_ScatterMax___construct arginfo_class_Skein_ScatterAdd___construct
 
 #define arginfo_class_Skein_ScatterMin___construct arginfo_class_Skein_ScatterAdd___construct
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Bitcast___construct, 0, 0, 2)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_INFO(0, dtype, Buffers\\DType, 0)
+ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_RmsNorm___construct, 0, 0, 1)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
@@ -443,6 +448,7 @@ ZEND_METHOD(Skein_Constant, __construct);
 ZEND_METHOD(Skein_Dim, __construct);
 ZEND_METHOD(Skein_ScatterMax, __construct);
 ZEND_METHOD(Skein_ScatterMin, __construct);
+ZEND_METHOD(Skein_Bitcast, __construct);
 ZEND_METHOD(Skein_RmsNorm, __construct);
 ZEND_METHOD(Skein_LayerNorm, __construct);
 ZEND_METHOD(Skein_Softmax, __construct);
@@ -721,6 +727,11 @@ static const zend_function_entry class_Skein_ScatterMax_methods[] = {
 
 static const zend_function_entry class_Skein_ScatterMin_methods[] = {
 	ZEND_ME(Skein_ScatterMin, __construct, arginfo_class_Skein_ScatterMin___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Bitcast_methods[] = {
+	ZEND_ME(Skein_Bitcast, __construct, arginfo_class_Skein_Bitcast___construct, ZEND_ACC_PUBLIC)
 	ZEND_FE_END
 };
 

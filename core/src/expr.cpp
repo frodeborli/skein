@@ -394,11 +394,11 @@ sk_status apply(Args &A, int op, sk_expr **out, size_t nout)
 		if (!need(3, 3)) return last_status();
 		r = build(A.ctx, op, ops.data(), 3, nullptr, 0, 0, -1);
 		break;
-	case SKOP_CAST: {
+	case SKOP_CAST: case SKOP_BITCAST: {
 		const sk_attr *a = A.get("dtype");
 
 		if (!need(1, 1)) return last_status();
-		if (!a || a->kind != SK_ATTR_DTYPE || a->u.dtype < 0 || a->u.dtype >= SK_DTYPE_COUNT) return fail(SK_E_INVALID_ARGUMENT, "cast(): attribute 'dtype' (a dtype) is required");
+		if (!a || a->kind != SK_ATTR_DTYPE || a->u.dtype < 0 || a->u.dtype >= SK_DTYPE_COUNT) return fail(SK_E_INVALID_ARGUMENT, "%s(): attribute 'dtype' (a dtype) is required", op == SKOP_CAST ? "cast" : "bitcast");
 		r = build(A.ctx, op, ops.data(), 1, nullptr, 0, 0, a->u.dtype);
 		break;
 	}
@@ -966,7 +966,7 @@ AttrList *make_attrs(const sk_expr *x)
 	case SKOP_TOPK_VALUES: case SKOP_TOPK_INDICES:
 		add_int(*l, "k", iv[0]); add_int(*l, "axis", iv[1]); add_bool(*l, "largest", iv[2] != 0);
 		break;
-	case SKOP_CAST: { sk_attr a{}; a.name = "dtype"; a.kind = SK_ATTR_DTYPE; a.u.dtype = (sk_dtype)x->t.dtype; l->add(a); break; }
+	case SKOP_CAST: case SKOP_BITCAST: { sk_attr a{}; a.name = "dtype"; a.kind = SK_ATTR_DTYPE; a.u.dtype = (sk_dtype)x->t.dtype; l->add(a); break; }
 	case SKOP_FULL:
 		for (uint32_t i = 0; i + 1 < niv; i++) d.push_back(dim_of_code(x, iv[i]));
 		add_dims(*l, "shape", d);
@@ -1001,7 +1001,7 @@ size_t attr_count(const sk_expr *x)
 	case SKOP_PAD: case SKOP_FULL: return 2;
 	case SKOP_SUM: case SKOP_MAX: case SKOP_PROD: return x->iv[1] ? 1 : 2;
 	case SKOP_RESHAPE: case SKOP_BROADCAST_TO: case SKOP_PERMUTE_DIMS: case SKOP_FLIP: case SKOP_UPDATE_SLICE: case SKOP_TAKE: case SKOP_DIM:
-	case SKOP_SCATTER_ADD: case SKOP_SCATTER_MAX: case SKOP_SCATTER_MIN: case SKOP_CONCAT: case SKOP_CAST: case SKOP_CONSTANT: case SKOP_RESULT: return 1;
+	case SKOP_SCATTER_ADD: case SKOP_SCATTER_MAX: case SKOP_SCATTER_MIN: case SKOP_CONCAT: case SKOP_CAST: case SKOP_BITCAST: case SKOP_CONSTANT: case SKOP_RESULT: return 1;
 	}
 	return x->ext ? x->ext->attrs.v.size() : 0;
 }

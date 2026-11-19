@@ -398,7 +398,7 @@ struct Interp {
 		return &h->t;
 	}
 
-	/* ---- host steps (round 77): an operation no backend has (bitcast, fma in one rounding, a filter's rows compacted) runs on the host
+	/* ---- host steps (round 77): an operation no backend has (fma in one rounding, a Bool's bitcast, a filter's rows compacted) runs on the host
 	 * inside the lowered graph as a callback (sk_callback: the graph runs in parts around it), exactly as interpreted ---- */
 	struct HostFn { std::function<Ten(const std::vector<Ten> &)> f; Interp *self; };
 	static sk_status host_cb(void *ud, const DLManagedTensorVersioned *const *in, size_t n, DLManagedTensorVersioned **out, size_t nout)
@@ -1376,9 +1376,10 @@ struct Interp {
 			int dt = a.pos[1].dt;
 			if (esize(dt) != esize(t.dt)) fail("build", at, std::string("bitcast() between dtypes of different sizes: ") + dt_short(t.dt) + " and " + dt_short(dt));
 			Ten r = t; r.dt = dt; r.affine = Ten::Affine();
-			if (t.sym) {   /* (libskein's core has no bitcast: a host step, the bytes kept) */
-				r.sym = host_step({ t.sym }, dt, -1, {}, [dt](const std::vector<Ten> &in) { Ten o = in[0]; o.dt = dt; return o; });
-				r.host = nullptr; r.known = false;
+			if (t.sym) {   /* (libskein's bitcast primitive, round 78; a Bool's bytes: a host step) */
+				if (t.dt == SK_BOOL || dt == SK_BOOL) r.sym = host_step({ t.sym }, dt, -1, {}, [dt](const std::vector<Ten> &in) { Ten o = in[0]; o.dt = dt; return o; });
+				else r.sym = B->apply("bitcast", { Opd(t.sym) }, { bld::Builder::a_dtype("dtype", dt) });
+				r.host = nullptr; r.known = false; r.mask = t.mask;
 			}
 			return Value::tensor(r);
 		}

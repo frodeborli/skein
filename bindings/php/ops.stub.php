@@ -705,6 +705,20 @@ final class ScatterMin extends Operation
 }
 
 /**
+ * X's bytes read as the dtype, of the same size (integers and floating point of whole bytes: the bits kept, not the value).
+ *
+ * One operation: $e->op is Op::Bitcast; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
+ * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
+ * Numerics: exact
+ * Gradient: none (not differentiable)
+ * @param \Buffers\DType $dtype the dtype to read the bytes as
+ */
+final class Bitcast extends Operation
+{
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x, \Buffers\DType $dtype) {}
+}
+
+/**
  * X * rsqrt(mean(x^2, last axis) + eps) * w (offset: 1 + w), the statistics in Float32 (Float64 for Float64), the result in the dtype of x;
  * cast_before_scale: rounded to that dtype before the weight (Llama).
  *

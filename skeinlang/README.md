@@ -122,7 +122,7 @@ Sharing the walk means the lowering reports the interpreter's load and build err
   | sizes, counts, slice bounds and `from` from the data, `zeros` of a data size | an error, by design | the same: a shape from the data |
   | an `if` on data choosing between functions, strings or records of different fields | an error, by design | a graph value has one type; build-time values can't be selected by run-time data |
   | `&` over a view chosen by the data | an error, by design | the view's shape would depend on the data |
-  | `bitcast` | **a host step** (round 77) | still no core primitive (ONNX has no bitcast, and no composition is exact): an `sk_callback` in the graph, which runs in parts around it |
+  | `bitcast` | **lowered** (round 78) | the core primitive `bitcast` (a pure reinterpretation): `stablehlo.bitcast_convert` on pjrt; ggml has no view that changes a tensor's type, so on a ggml device placement runs it on reference:cpu; ONNX has none (the writer refuses it). A Bool's bytes stay a host step |
   | `fma` | **a host step** (round 77) | still no core primitive (no ONNX operator; `a * b + c` rounds twice, and Float32 through Float64 rounds twice too): an `sk_callback` computing `fmaf`/`fma` |
   | conditional yields in loops over arrays | waits | loops over arrays are unrolled; a mask per unrolled element is possible but no case needs it yet |
   | `zip` of an array and a tensor | waits | the same unrolling question |
@@ -143,9 +143,11 @@ Sharing the walk means the lowering reports the interpreter's load and build err
 | `x[k] += v`, `x[k] = v` in a parallel loop | `scatter_add`, `set_rows` (+ a check: no position twice) after the loop |
 | `&` write-back, `x[i] = v`, `x[i] += v`, `x[i] = maximum(x[i], v)` / `minimum` | `set_rows`, `scatter_add`, `scatter_max` / `scatter_min` |
 | `if` and `?:` on data | both branches, `where` |
+| `if` on a loop's position (`i < k`, `j <= i`: an affine position against a value known when building) | only the positions that take it built (the rows sliced out and put back); a `merge` or sequential loop with such an `if` in its body runs element by element when lowering, its position known, so a tile it skips is not computed (FlashAttention's tiles past the query: a triangular loop) (round 78; `--no-prune` builds both branches, to compare) |
 | conditional yields consumed by `sum`/`max`/`min`/`mean` | masks |
 | a filter (conditional yields) or `compress(mask from data)` as a result | the rows and the mask as outputs; the rows where it holds compacted on the host after the run (round 77) |
-| `bitcast`, `fma` | a host step in the graph (`sk_callback`: the graph runs in parts around it; exact: no backend has a bitcast or a one-rounding fma) (round 77) |
+| `bitcast` | the core primitive `bitcast` (round 78) |
+| `fma` | a host step in the graph (`sk_callback`: the graph runs in parts around it; exact: no backend has a one-rounding fma) (round 77) |
 | functions, lambdas, records, arrays, loops over arrays | inlined / unrolled at build time |
 | `std.skein`'s `silu`, `softmax`, `rmsNorm`, `rope`, `attention`, `attentionKv` | named operations `silu`, `softmax`, `rms_norm`, `rope`, `attention`, `attention_kv` |
 | `reshape` (and `flatten`, `unflatten`), `permute`, `concat`, `transpose(x)` | `reshape`, `permute_dims`, `concat` |

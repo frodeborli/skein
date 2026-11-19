@@ -14,7 +14,7 @@ const char *const op_names[OP_REGISTRY_COUNT] = {
 	"bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift", "bitwise_right_shift",
 	"where", "cast", "sum", "max", "prod", "matmul", "take", "full", "arange", "contiguous",
 	"scatter_add", "shape_of", "concat", "cos", "tanh", "erf", "sigmoid",
-	"external", "result", "input", "constant", "dim", "topk_values", "topk_indices", "scatter_max", "scatter_min",
+	"external", "result", "input", "constant", "dim", "topk_values", "topk_indices", "scatter_max", "scatter_min", "bitcast",
 	"rms_norm", "layer_norm", "softmax", "silu", "gelu", "softplus", "rope", "rope_tables",
 	"attention", "attention_kv", "gated_delta_rule", "causal_conv1d", "matmul_nbits", "attention_grad", "rms_norm_grad", "softmax_grad", "silu_grad", "rope_grad", "cross_entropy", "cross_entropy_grad", "adamw", "shard", "philox", "set_rows", "scan", "while_loop", "cond", "custom_vjp", "clamp", "callback", "topk",
 	"tensor",
@@ -471,6 +471,17 @@ bool infer(int op, const int64_t *iv, uint32_t niv, int adt, const Type *in, uin
 			if (x->ndim == 0 || (x->ndim > 0 && x->dims[x->ndim - 1] >= 0 && x->dims[x->ndim - 1] % 32)) { ETYPE(e, "cast() to Q8_1 needs a last dimension of whole blocks of 32"); return false; }
 		}
 		if (x->dtype >= 0 && is_quant(x->dtype) && adt >= 0 && !is_float(adt)) { ETYPE(e, "a %s tensor dequantises to a floating point dtype, not %s", dtname(x->dtype), dtname(adt)); return false; }
+		*out = *x;
+		out->weak = 0;
+		out->dtype = adt;
+		return true;
+	case SKOP_BITCAST:   /* (the bytes of x as adt: one size, no Bool, no complex, no packed or block-quantised dtype) */
+		if (adt < 0) { ETYPE(e, "bitcast() needs a dtype"); return false; }
+		if (x->dtype >= 0) {
+			auto ok = [](int d) { return !is_quant(d) && kind_of(d) != K_BOOL && kind_of(d) != K_COMPLEX && sk_dtype_bytes((sk_dtype)d, 8) == 8 * sk_dtype_bytes((sk_dtype)d, 1); };
+			if (!ok(x->dtype) || !ok(adt)) { ETYPE(e, "bitcast() reads the bytes of a whole-byte integer or floating point dtype, not %s to %s", dtname(x->dtype), dtname(adt)); return false; }
+			if (sk_dtype_bytes((sk_dtype)x->dtype, 1) != sk_dtype_bytes((sk_dtype)adt, 1)) { ETYPE(e, "bitcast() between dtypes of different sizes: %s and %s", dtname(x->dtype), dtname(adt)); return false; }
+		}
 		*out = *x;
 		out->weak = 0;
 		out->dtype = adt;
