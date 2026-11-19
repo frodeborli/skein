@@ -17,6 +17,6 @@
 //! tol 1e-5 1e-6
 skein 1;
 (q3, k3, v3, q1, k1, v1, kc, vc, p0, p5) => {
-    prefill: attentionKv(q3, k3, v3, zeros([9, 2, 8]), zeros([9, 2, 8]), p0),
+    prefill: attentionKv(q3, k3, v3, zeros([9, 2, 8], dtype: f32), zeros([9, 2, 8], dtype: f32), p0),
     step: attentionKv(q1, k1, v1, kc, vc, p5)
 }

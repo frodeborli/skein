@@ -2,4 +2,4 @@
 // zeros, range and broadcastTo
 //! expect = {"z": np.zeros((2, 3), dtype=np.float32), "zi": np.zeros(2, dtype=np.int8), "r": np.arange(5), "b": np.broadcast_to(np.arange(3), (2, 3))}
 skein 1;
-{ z: zeros([2, 3]), zi: zeros([2], dtype: i8), r: range(5), b: range(3).broadcastTo([2, 3]) }
+{ z: zeros([2, 3], dtype: f32), zi: zeros([2], dtype: i8), r: range(5), b: range(3).broadcastTo([2, 3]) }

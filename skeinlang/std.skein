@@ -10,13 +10,13 @@ skein 1;
 silu(x) => x * sigmoid(x);
 
 // along an axis: exp(x - max) / sum
-softmax(x, axis = -1) {
+softmax(x, axis = x.shape.length - 1) {
     let ex = exp(x - max(x, axis: axis, keepdims: true));
     ex / sum(ex, axis: axis, keepdims: true)
 }
 
 // the root mean square norm over the last axis, times the weight
-rmsNorm(x: [..., d], weight: [d], eps = 1e-6) => x * (1 / sqrt(mean(x * x, axis: -1, keepdims: true) + eps)) * weight;
+rmsNorm(x: [..., d], weight: [d], eps = 1e-6) => x * (1 / sqrt(mean(x * x, axis: x.shape.length - 1, keepdims: true) + eps)) * weight;
 
 // zeros of t's shape and dtype (the condition holds everywhere, NaN included: 0 takes t's dtype)
 zerosLike(t) => where((t == t) | (t != t), 0, t);
@@ -33,8 +33,8 @@ swiGlu(x, wGate, wUp, wDown) => (silu(x.linear(wGate)) * x.linear(wUp)).linear(w
 rope(x: [..., t, d], positions: [t], theta = 10000.0) {
     let half = intdiv(d, 2);
     let j = range(d);
-    let angles = f32(positions).unsqueeze(-1) * f32(1.0 / theta ** (f64(j % half * 2) / d));
-    x * cos(angles) + take(x, (j + half) % d, axis: -1) * f32(j < half ? -1.0 : 1.0) * sin(angles)
+    let angles = f32(positions).unsqueeze(1) * f32(1.0 / theta ** (f64(j % half * 2) / d));
+    x * cos(angles) + take(x, (j + half) % d, axis: x.shape.length - 1) * f32(j < half ? -1.0 : 1.0) * sin(angles)
 }
 
 // scaled dot-product attention of q [hq, t, d] over k [hk, s, d], v [hk, s, dv] (hq a multiple of hk: grouped query heads), scores scaled
@@ -43,7 +43,7 @@ attention(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], causal = false) {
     let kv = intdiv(range(hq), intdiv(hq, hk));
     foreach (zip(q, kv) as [qh, kh]) {
         let scores = qh @ k[kh].T * (1.0 / sqrt(d));
-        yield softmax(causal ? ((range(t) + (s - t)).unsqueeze(-1) < range(s) ? -inf : scores) : scores) @ v[kh];
+        yield softmax(causal ? ((range(t) + (s - t)).unsqueeze(1) < range(s) ? -inf : scores) : scores) @ v[kh];
     }
 }
 
@@ -59,7 +59,7 @@ attentionKv(q: [hq, t, d], k: [hk, t, d], v: [hk, t, dv], kCache: [cap, hk, d], 
     let ks = permute(kc, [1, 0, 2]);
     let vs = permute(vc, [1, 0, 2]);
     let kv = intdiv(range(hq), intdiv(hq, hk));
-    let blocked = (pos + range(t)).unsqueeze(-1) < range(cap);
+    let blocked = (pos + range(t)).unsqueeze(1) < range(cap);
     let out = foreach (zip(q, kv) as [qh, kh]) {
         let scores = qh @ ks[kh].T * (1.0 / sqrt(d));
         yield softmax(blocked ? -inf : scores) @ vs[kh];

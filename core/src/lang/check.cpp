@@ -556,6 +556,7 @@ struct Checker {
 			break;
 		}
 		case K::Use: use(s); break;
+		case K::Func: err(s, "named functions are declared at the top level; inside a block, let " + s->s + " = (...) => ... (a lambda)"); break;
 		case K::Yield: {
 			Nest *t = nests.empty() ? nullptr : nests.back();
 			if (s->y) ex(s->y, true);
@@ -581,8 +582,7 @@ struct Checker {
 		lambda++;
 		scopes.emplace_back();
 		nests.push_back(nullptr);
-		for (Node *p : n->v) { if (p->z) ex(p->z, true); }
-		for (Node *p : n->v) bind(p, p->y, Decl::Param);
+		for (Node *p : n->v) { if (p->z) ex(p->z, true); bind(p, p->y, Decl::Param); }   /* (a default sees the parameters before it) */
 		ex(n->x, true);
 		nests.pop_back();
 		scopes.pop_back();
@@ -615,6 +615,11 @@ struct Checker {
 			Node *a = n->v[i];
 			if (a->k == K::NamedArg) ex(a->x, true);
 			else ex(a, true, kc && i == 0);
+		}
+		if (sf == "zeros") {   /* no Float32 default: the dtype is said */
+			bool dt = false;
+			for (Node *a : n->v) if (a->k == K::NamedArg && a->s == "dtype") dt = true;
+			if (!dt) err(n, "zeros() needs its dtype: zeros(shape, dtype: f32) (there is no default; zerosLike(t) takes t's)");
 		}
 		if (sf == "put" && n->v.size() == 2 && (n->v[0]->k != K::Foreach || n->v[0]->yields != 2))
 			err(n, "put(n) combines the keyed yields of a foreach (foreach (...) { yield k => v; }.put(n)); put(x, i, v) writes v at i");

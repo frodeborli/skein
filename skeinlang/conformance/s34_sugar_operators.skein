@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// every binary operator is a call of the standard library through std.: each form gives what its canonical call gives
+//! input a = np.array([7, -3, 12, 5], dtype=np.int64)
+//! input b = np.array([2, 5, -4, 5], dtype=np.int64)
+//! input x = np.array([1.5, -2.0, 3.0, 0.5])
+//! input y = np.array([0.5, 4.0, -1.5, 2.0])
+//! input m = rng.standard_normal((2, 3))
+//! input n = rng.standard_normal((3, 2))
+//! expect = {"add": a + b, "add_": a + b, "sub": a - b, "sub_": a - b, "mul": a * b, "mul_": a * b, "div": x / y, "div_": x / y, "mod": np.fmod(x, y), "mod_": np.fmod(x, y), "pow": x ** 2, "pow_": x ** 2, "mm": m @ n, "mm_": m @ n, "eq": a == b, "eq_": a == b, "ne": a != b, "ne_": a != b, "lt": a < b, "lt_": a < b, "le": a <= b, "le_": a <= b, "gt": a > b, "gt_": a > b, "ge": a >= b, "ge_": a >= b, "and": a & b, "and_": a & b, "or": a | b, "or_": a | b, "xor": a ^ b, "xor_": a ^ b, "shl": a << 2, "shl_": a << 2, "shr": a >> 1, "shr_": a >> 1}
+skein 1;
+(a, b, x, y, m, n) => {
+    add: a + b, add_: std.add(a, b), sub: a - b, sub_: std.subtract(a, b), mul: a * b, mul_: std.multiply(a, b),
+    div: x / y, div_: std.divide(x, y), mod: x % y, mod_: std.fmod(x, y), pow: x ** 2, pow_: std.pow(x, 2), mm: m @ n, mm_: std.matmul(m, n),
+    eq: a == b, eq_: std.equal(a, b), ne: a != b, ne_: std.notEqual(a, b), lt: a < b, lt_: std.less(a, b), le: a <= b, le_: std.lessEqual(a, b),
+    gt: a > b, gt_: std.greater(a, b), ge: a >= b, ge_: std.greaterEqual(a, b), and: a & b, and_: std.bitwiseAnd(a, b),
+    or: a | b, or_: std.bitwiseOr(a, b), xor: a ^ b, xor_: std.bitwiseXor(a, b), shl: a << 2, shl_: std.leftShift(a, 2), shr: a >> 1, shr_: std.rightShift(a, 1)
+}

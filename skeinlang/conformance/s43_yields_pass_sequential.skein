@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// yields passed on across sequential loops: a parallel statement loop inside a sequential one (its yields read the state at its step),
+// and a sequential statement loop inside a parallel one
+//! input x = np.arange(24.0, dtype=np.float32).reshape(2, 3, 4)
+//! expect y = np.concatenate([x[0, :, 2:] * 1.5, x[1, :, 2:] * 16.5])
+//! expect s = np.float32(16.5)
+//! expect t = np.array([0, 4, 16, 12, 40, 100], dtype=np.float32)
+skein 1;
+x => {
+    let s = 0.5;
+    let y = foreach sequential (range(2) as i) { s = s * 3.0 + x[i][0][0]; foreach (range(3) as j) { yield x[i][j].last(2) * s; } };
+    let t = foreach (range(2) as i) { let u = 0.0; foreach sequential (range(3) as j) { u = u * 2.0 + x[i][j][0]; yield u; } };
+    { y: y, s: s, t: t }
+}

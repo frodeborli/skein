@@ -3,5 +3,5 @@
 //! input x = rng.standard_normal((3, 4))
 //! expect = {"sum": x.sum(), "sum1": x.sum(axis=1), "keep": x.max(axis=-1, keepdims=True), "mean": x.mean(axis=0), "min": x.min(), "minax": x.min(axis=1), "imin": np.int64(-7), "bmax": np.True_, "bmin": np.False_}
 skein 1;
-x => { sum: sum(x), sum1: sum(x, axis: 1), keep: max(x, axis: -1, keepdims: true), mean: mean(x, axis: 0), min: min(x), minax: x.min(axis: 1),
+x => { sum: sum(x), sum1: sum(x, axis: 1), keep: max(x, axis: x.shape.length - 1, keepdims: true), mean: mean(x, axis: 0), min: min(x), minax: x.min(axis: 1),
        imin: min(i64([3, -7, 2])), bmax: max(x > 0), bmin: min(x > 0) }

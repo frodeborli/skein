@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// shadowing a standard-library name is allowed (no warning); std.name is still the standard library's
+//! input x = np.array([1.0, 4.0, 2.0])
+//! expect = {"mine": np.float64(3.0), "std": np.float64(4.0), "inner": np.float64(12.0)}
+skein 1;
+f(x) { let max = 3.0; max * std.max(x) }
+x => { let max = 3.0; { mine: max, std: std.max(x), inner: f(x) } }

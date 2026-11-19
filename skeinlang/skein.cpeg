@@ -196,7 +196,7 @@ Field "a record field (name: value)" = name:FieldName _ COLON @ _ value:Expr
     <? return ['kind' => 'field_init', 'name' => $name, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
 
 # A block: statements, then its value. An `if` is a statement when more follows it; at the end it is the value.
-Block "a block" = LC @ _ stmts:Stmt* value:Expr? _ RC
+Block "a block" = LC @ _ stmts:Item* value:Expr? _ RC
     <? return ['kind' => 'block', 'stmts' => $stmts, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
 Stmt "a statement" = Use _ | Let _ | Yield _ | ExprStmt _ | BlockStmt _
 ExprStmt "an expression statement" = expr:Assign _ SEMI

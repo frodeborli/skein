@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// an index affine in a batched loop's position (x[2 * i + 1], x[i + 3]): lowered as a strided slice (round 74); interpreted the same
+//! input x = np.arange(20.0).reshape(10, 2)
+//! expect = {"odd": x[1:8:2], "shift": x[3:8], "back": x[4::-1]}
+skein 1;
+x => {
+    odd: foreach (range(4) as i) { yield x[2 * i + 1]; },
+    shift: foreach (range(5) as i) { yield x[i + 3]; },
+    back: foreach (range(5) as i) { yield x[4 - i]; }
+}

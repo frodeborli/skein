@@ -18,7 +18,7 @@ skein 1;
     r2: x.reshape([3, -1]),
     p: permute(x, [2, 0, 1]),
     t: transpose(x),
-    c: concat([x, y], axis: -1),
+    c: concat([x, y], axis: x.shape.length - 1),
     c0: concat([x, x]),
     rows: foreach (zip(x, y) as [a, b]) { yield concat([reshape(a, [12]), reshape(b, [6])]); },
     perm: foreach (x as a) { yield permute(a, [1, 0]); },

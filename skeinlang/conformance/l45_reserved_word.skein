@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a reserved word without a meaning yet (class, struct, new, match ...) is not a name; after . and as a record key it is a field name
+//! error load 5:1 'class' is a reserved word
+skein 1;
+let class = 1;
+{ new: 1 }.new

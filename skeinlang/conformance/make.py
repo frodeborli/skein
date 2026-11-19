@@ -139,6 +139,21 @@ def moe_expert_major(tokens, experts, weights, x, n):
 
 # ---- the .expect files ----
 
+def put_rows(x, i, v):
+    r = x.copy(); r[i] = v
+    return r
+
+
+def scatter_add_rows(x, i, v):
+    r = x.copy(); np.add.at(r, i, v)
+    return r
+
+
+def keyed_sum(keys, vals, n):
+    r = np.zeros(n, dtype=vals.dtype); np.add.at(r, keys, vals)
+    return r
+
+
 def fmt(a):
     a = np.asarray(a)
     if a.dtype not in DTYPES:

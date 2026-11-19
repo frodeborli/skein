@@ -47,7 +47,8 @@ struct Ten {
 	std::vector<int64_t> batch;                          /* the axes of the batched loops around it, in front of shape (1: the same for every element) */
 	bool weak = false;                                   /* a number computed in the graph (0-d): it takes the dtype of the tensor it meets */
 	Ref mask;                                            /* a selection whose length depends on the data: the elements (first axis) where mask holds */
-	/* lowering: an integer a * i + b of one batched loop's position i (loop: its axis; -1 none): brackets with it are a strided slice */
+	/* lowering: an integer a * i + b of one batched loop's position i (loop: its axis; -1 none; -2: range(n) itself, whose elements in a
+	 * loop over it are its positions): brackets with it are a strided slice */
 	struct Affine { int loop = -1; int64_t a = 1, b = 0; } affine;
 	int64_t n() const { return numel(shape); }
 	const uint8_t *data() const { return buf->data(); }
@@ -728,11 +729,7 @@ struct Interp {
 		for (size_t i = 0; i < params.size(); i++) {
 			if (!given[i]) {
 				if (!params[i]->z) fail("build", at, def_name(def) + ": no value for the parameter '" + (params[i]->binds.empty() ? params[i]->s : std::string("[...]")) + "'");
-				Env denv;
-				denv.file = def->file;
-				if (captured && !captured->empty()) denv.scopes.push_back(*captured);
-				denv.scopes.emplace_back();
-				defaults[i] = eval(params[i]->z, denv);
+				defaults[i] = eval(params[i]->z, env);   /* (it sees the parameters before it: softmax(x, axis = x.shape.length - 1)) */
 				given[i] = &defaults[i];
 			}
 			bind(params[i], params[i]->y, *given[i], env, tvars, "the argument");
@@ -788,12 +785,21 @@ struct Interp {
 		for (int64_t d : s) if (d < 0) fail("build", at, what + ": a negative size " + std::to_string(d));
 		return s;
 	}
+	/* an axis: 0 .. rank - 1 (nothing counts from the end) */
+	void check_axis(Node *at, int64_t ax, size_t rank, const std::string &what = "a tensor")
+	{
+		if (ax < 0 || ax >= (int64_t)rank)
+			fail("build", at, "axis " + std::to_string(ax) + " is out of bounds for " + what + " of rank " + std::to_string(rank) +
+			     (rank ? " (axes 0.." + std::to_string(rank - 1) + ")" : " (it has no axes)"));
+	}
+	/* axis: (def: the axis without one; -1 the last) */
 	int64_t axis_arg(Node *at, Args &a, size_t ndim, int64_t def)
 	{
 		const Value *v = named(a, "axis");
-		int64_t ax = v ? int_arg(at, *v, "axis") : def;
-		if (ax < -(int64_t)ndim || ax >= (int64_t)ndim) fail("build", at, "axis " + std::to_string(ax) + " is out of range for a tensor of " + std::to_string(ndim) + " dimensions");
-		return ax < 0 ? ax + (int64_t)ndim : ax;
+		if (!v) return def < 0 ? (int64_t)ndim - 1 : def;
+		int64_t ax = int_arg(at, *v, "axis");
+		check_axis(at, ax, ndim);
+		return ax;
 	}
 	Ten ten_arg(Node *at, const Value &v, const std::string &f)
 	{
@@ -862,10 +868,7 @@ struct Interp {
 		if (av) {
 			if (av->t == Value::Arr) for (const Value &e : *av->arr) axes.push_back(int_arg(at, e, "axis"));
 			else axes.push_back(int_arg(at, *av, "axis"));
-			for (int64_t &ax : axes) {
-				if (ax < -(int64_t)t.shape.size() || ax >= (int64_t)t.shape.size()) fail("build", at, "axis " + std::to_string(ax) + " is out of range for " + describe(x));
-				if (ax < 0) ax += (int64_t)t.shape.size();
-			}
+			for (int64_t &ax : axes) check_axis(at, ax, t.shape.size());
 		} else for (size_t i = 0; i < t.shape.size(); i++) axes.push_back((int64_t)i);
 		const Value *kv = named(a, "keepdims");
 		bool keep = false;
@@ -927,7 +930,7 @@ struct Interp {
 		}
 		std::vector<char> seen((size_t)n, 0);
 		for (const KeyedItem &it : items) {
-			if (it.key < 0 || it.key >= n) fail("run", it.at, "the key " + std::to_string(it.key) + " is out of range for " + f + "(" + std::to_string(n) + ")");
+			if (it.key < 0 || it.key >= n) fail("run", it.at, "key " + std::to_string(it.key) + " is out of bounds for " + f + "(" + std::to_string(n) + ")");
 			if (f == "put" && seen[(size_t)it.key]) fail("run", it.at, "put(" + std::to_string(n) + "): two values for the key " + std::to_string(it.key));
 			seen[(size_t)it.key] = 1;
 			Ten v = conform(it.at, it.v, dt, eshape, "a keyed yield");
@@ -968,7 +971,9 @@ struct Interp {
 			int64_t n = std::min(count_arg("n"), len);
 			for (int64_t i = 0; i < n; i++) pos.push_back(f == "first" ? i : len - n + i);
 		} else if (f == "from") {
-			int64_t i0 = count_arg("i");
+			if (a.pos.size() != 2) fail("build", at, "from(i) takes one argument");
+			int64_t i0 = int_arg(at, a.pos[1], "from(i)");
+			if (i0 < 0) fail("run", at, "position " + std::to_string(i0) + " is out of bounds for from() (positions start at 0; past the end, from() is empty)");
 			for (int64_t i = i0; i < len; i++) pos.push_back(i);
 		} else if (f == "reverse") {
 			only(at, f, a, 1, 1, { "axis" });
@@ -1062,8 +1067,9 @@ struct Interp {
 		if (f == "zeros") {
 			only(at, f, a, 1, 1, { "dtype" });
 			const Value *d = named(a, "dtype");
-			int dt = SK_FLOAT32;
-			if (d) { if (d->t != Value::DType) fail("build", at, "zeros(dtype: ...) needs a dtype such as f32"); dt = d->dt; }
+			if (!d) fail("build", at, "zeros() needs its dtype: zeros(shape, dtype: f32) (there is no default; zerosLike(t) takes t's)");
+			if (d->t != Value::DType) fail("build", at, "zeros(dtype: ...) needs a dtype such as f32");
+			int dt = d->dt;
 			Ten z = make(dt, shape_arg(at, a.pos[0], "zeros()"));
 			return Value::tensor(lowering ? to_sym(z) : z);
 		}
@@ -1073,7 +1079,9 @@ struct Interp {
 			if (n < 0) fail("run", at, "range(" + std::to_string(n) + "): a negative length");
 			Ten r = make(SK_INT64, { n });
 			for (int64_t i = 0; i < n; i++) ((int64_t *)wdata(r))[i] = i;
-			return Value::tensor(lowering ? to_sym(r) : r);
+			Value v = Value::tensor(lowering ? to_sym(r) : r);
+			v.ten.affine.loop = -2;
+			return v;
 		}
 		if (f == "zip") {
 			if (a.pos.size() < 2 || !a.named.empty()) fail("build", at, "zip() takes two or more collections");
@@ -1087,7 +1095,7 @@ struct Interp {
 			int dt = a.pos[1].dt;
 			if (esize(dt) != esize(t.dt)) fail("build", at, std::string("bitcast() between dtypes of different sizes: ") + dt_short(t.dt) + " and " + dt_short(dt));
 			if (t.sym) not_lowered(at, "bitcast(): libskein's core has no bitcast operation");
-			Ten r = t; r.dt = dt;
+			Ten r = t; r.dt = dt; r.affine = Ten::Affine();
 			return Value::tensor(r);
 		}
 		if (int dt = dt_of_name(f); dt >= 0) { only(at, f, a, 1, 1, {}); return convert(at, a.pos[0], dt); }
@@ -1135,9 +1143,9 @@ struct Interp {
 			const Value &x = a.pos[0];
 			if (x.t != Value::Tensor) fail("build", at, "unsqueeze() needs a tensor");
 			int64_t ax = int_arg(at, a.pos[1], "unsqueeze(axis)"), nd = (int64_t)x.ten.shape.size() + 1;
-			if (ax < -nd || ax >= nd) fail("build", at, "unsqueeze(" + std::to_string(ax) + ") is out of range for " + describe(x));
-			if (ax < 0) ax += nd;
+			check_axis(at, ax, (size_t)nd, "the result");
 			Ten r = x.ten;
+			r.affine = Ten::Affine();
 			r.shape.insert(r.shape.begin() + ax, 1);
 			if (r.sym) { std::vector<int64_t> s2 = r.batch; s2.insert(s2.end(), r.shape.begin(), r.shape.end()); r.sym = reshape(r.sym, s2); }
 			return Value::tensor(r);
@@ -1160,6 +1168,7 @@ struct Interp {
 			if (free_ >= 0) { if (known == 0 || x.n() % known) fail("build", at, "reshape(): " + describe(a.pos[0]) + " has " + std::to_string(x.n()) + " elements, which " + shape_str(s) + " cannot hold"); s[(size_t)free_] = x.n() / known; known *= s[(size_t)free_]; }
 			if (known != x.n()) fail("build", at, "reshape(): " + describe(a.pos[0]) + " has " + std::to_string(x.n()) + " elements, " + shape_str(s) + " holds " + std::to_string(known));
 			Ten r = x;
+			r.affine = Ten::Affine();
 			r.shape = s;
 			if (r.sym) r.sym = reshape(r.sym, cat(r.batch, s));
 			return Value::tensor(r);
@@ -1174,8 +1183,7 @@ struct Interp {
 			std::vector<bool> seen(nd, false);
 			if (p.size() != nd) fail("build", at, "permute(): " + std::to_string(p.size()) + " axes for " + describe(a.pos[0]));
 			for (int64_t &ax : p) {
-				if (ax < -(int64_t)nd || ax >= (int64_t)nd) fail("build", at, "permute(): axis " + std::to_string(ax) + " is out of range for " + describe(a.pos[0]));
-				if (ax < 0) ax += (int64_t)nd;
+				check_axis(at, ax, nd);
 				if (seen[(size_t)ax]) fail("build", at, "permute(): axis " + std::to_string(ax) + " twice");
 				seen[(size_t)ax] = true;
 			}
@@ -1233,12 +1241,8 @@ struct Interp {
 
 	/* ---- selections: take (x[i]), put (x[i] = v), scatter (x[i] op= v), slice, length, transpose, argmax, intdiv ---- */
 
-	static std::string negative_msg(int64_t p) { return "the position " + std::to_string(p) + " is negative (nothing counts from the end: use x.length - " + std::to_string(-p) + ")"; }
-	void check_pos(const Node *n, int64_t p, int64_t len)
-	{
-		if (p < 0) fail("run", n, negative_msg(p));
-		if (p >= len) fail("run", n, "the position " + std::to_string(p) + " is out of range for an axis of length " + std::to_string(len) + " (nothing is clamped)");
-	}
+	static std::string oob_msg(int64_t p, int64_t len) { return "position " + std::to_string(p) + " is out of bounds for length " + std::to_string(len); }
+	void check_pos(const Node *n, int64_t p, int64_t len) { if (p < 0 || p >= len) fail("run", n, oob_msg(p, len)); }
 	/* an index: one integer (a number or a 0-d integer tensor) or an integer tensor; on the host its positions, checked; lowered from the
 	 * data, an Int64 expression whose positions are checked when the program runs */
 	struct Index { bool one = false; std::vector<int64_t> shape; std::vector<int64_t> pos; Ten sym; };
@@ -1555,7 +1559,8 @@ struct Interp {
 		if (o.t == Value::Tensor) {   /* x.T is std.transpose(x), x.length std.length(x) */
 			if (n->s == "T") return transpose(n, o);
 			if (n->s == "length") return length(n, o);
-			fail("build", n, "a tensor has no property '" + n->s + "' (properties: T, length)");
+			if (n->s == "shape") { std::vector<Value> d; for (int64_t k : o.ten.shape) d.push_back(Value::num_i(k)); return Value::array(d); }   /* (an array of sizes) */
+			fail("build", n, "a tensor has no property '" + n->s + "' (properties: T, length, shape)");
 		}
 		if (o.t == Value::Arr && n->s == "length") return length(n, o);
 		return get_field(n, o, n->s);
@@ -1871,7 +1876,27 @@ struct Interp {
 	void pass_on(Node *n, Collector &col, size_t D, int64_t N, const Value &srcv)
 	{
 		Collector *out = collectors.back();
-		if (n->yields == 2) { out->keyed.insert(out->keyed.end(), col.keyed.begin(), col.keyed.end()); return; }
+		if (n->yields == 2) {   /* keyed: the loop's axis merged into the enclosing loop's (a keyed reduction does not depend on the order) */
+			if (D == 0) not_lowered(n, "keyed yields passed on to a sequential loop");
+			std::vector<int64_t> bt(loops.begin(), loops.begin() + (long)D);
+			bt.push_back(N);
+			std::vector<int64_t> merged(bt.begin(), bt.end() - 2);
+			merged.push_back(bt[D - 1] * N);
+			auto flat = [&](const Ten &t) {
+				if (!t.sym) return t;
+				Ref e = reshape(bcast(lifted(t, D + 1, t.shape.size()), cat(bt, t.shape)), cat(merged, t.shape));
+				Ten r = of_expr(e, D);
+				r.weak = t.weak;
+				return r;
+			};
+			for (KeyedItem it : col.keyed) {
+				if (it.v.t == Value::Tensor) it.v.ten = flat(it.v.ten);
+				if (it.kv.t == Value::Tensor) it.kv.ten = flat(it.kv.ten);
+				if (it.mask.sym) it.mask = flat(it.mask);
+				out->keyed.push_back(it);
+			}
+			return;
+		}
 		if (n->yields == 0 || col.plain.empty()) return;
 		Value st = stack_loop(n, col.plain, col.masks, col.spread, D, N, srcv);
 		Ten mk;
@@ -2285,10 +2310,7 @@ struct Interp {
 	{
 		Value iv = Value::tensor(idx);
 		Value bad = binop(n, "||", prim2(n, "less", iv, Value::num_i(0)), not_(n, prim2(n, "less", iv, Value::num_i(len))));
-		add_check(n, bad.ten, idx, [len](int64_t p) {
-			if (p < 0) return negative_msg(p);
-			return "the position " + std::to_string(p) + " is out of range for an axis of length " + std::to_string(len) + " (nothing is clamped)";
-		});
+		add_check(n, bad.ten, idx, [len](int64_t p) { return oob_msg(p, len); });
 	}
 	void modulo_check(const Node *at, const Value &a, const Value &b)
 	{
@@ -2591,6 +2613,7 @@ struct Interp {
 		std::vector<Value> initial, ident;
 		for (auto &st : n->state) { Value *v = env.find(st.name); initial.push_back(v ? *v : Value()); ident.push_back(identity_of(st.op, initial.back())); if (v) *v = ident.back(); }
 		Value el = batched_element(src, D);
+		if (srcv.t == Value::Tensor && srcv.ten.affine.loop == -2 && el.t == Value::Tensor && el.ten.shape.empty()) el.ten.affine = { (int)D, 1, 0 };   /* (foreach (range(n) as i)) */
 		Collector col;
 		collectors.push_back(&col);
 		loops.push_back(N);
@@ -2881,7 +2904,7 @@ struct Interp {
 		if (n->yields == 2) {
 			std::vector<KeyedItem> items;
 			for (size_t k = 0; k < nk; k++) items.push_back({ 0, Value::tensor(as_loop(kv[k])), col0.keyed[k].at, Value::tensor(as_loop(kk[k])), as_loop(km[k]) });
-			if (n->passes) { collectors.back()->keyed.insert(collectors.back()->keyed.end(), items.begin(), items.end()); return Value(); }
+			if (n->passes) { Collector c; c.keyed = items; pass_on(n, c, D, N, srcv); return Value(); }
 			Value r; r.t = Value::Keyed; r.keyed = std::make_shared<const std::vector<KeyedItem>>(items);
 			return r;
 		}
@@ -2942,7 +2965,7 @@ struct Interp {
 		Value kvv = Value::tensor(keys);
 		Value bad = binop(at, "&&", Value::tensor(mask), binop(at, "||", prim2(at, "less", kvv, Value::num_i(0)), not_(at, prim2(at, "less", kvv, Value::num_i(n)))));
 		const KeyedItem &first = items[0];
-		add_check(first.at, bad.ten, keys, [f, n](int64_t key) { return "the key " + std::to_string(key) + " is out of range for " + f + "(" + std::to_string(n) + ")"; });
+		add_check(first.at, bad.ten, keys, [f, n](int64_t key) { return "key " + std::to_string(key) + " is out of bounds for " + f + "(" + std::to_string(n) + ")"; });
 		/* the flat slot of each value: its loop position * n + its key; masked out or out of range: a spare slot O * n */
 		Ref slot = B->add(Opd(k), Opd(constant(base_offsets({ O }, 1, n))));
 		Ref ok = B->bin("bitwise_and", Opd(mk), Opd(B->equal(Opd(bad.ten.sym), Opd(false))));
@@ -3141,6 +3164,7 @@ struct Interp {
 			std::string msg = "lowered onto " + opt.lower + "; the standard library's calls that became libskein's named operations:";
 			if (named_used.empty()) msg += " none";
 			for (auto &kv : named_used) msg += " " + kv.first + " " + std::to_string(kv.second);
+			msg += "; brackets in batched loops: " + std::to_string(affine_slices) + " strided slices (affine indices), " + std::to_string(gathers) + " gathers";
 			char *pj = nullptr;
 			if (sk_graph_placement(gx, binds.data(), binds.size(), &pj) == SK_OK && pj) {
 				tf::Json j;

@@ -1,0 +1,12 @@
+input x f64 1 4 : 1.0 5.0 2.0 5.0
+input y f64 1 4 : 1.0 nan 2.0 nan
+input m f64 2 2 3 : 1.0 3.0 3.0 4.0 0.0 9.0
+input a i64 1 5 : 7 -7 7 -7 6
+input b i64 1 5 : 2 2 -2 -2 3
+output x i64 0 : 1
+output nan i64 0 : 1
+output rows i64 1 2 : 1 2
+output cols i64 1 3 : 1 0 1
+output q i64 1 5 : 3 -3 -3 3 2
+output n i64 0 : -3
+output i32 i32 1 2 : 3 -3

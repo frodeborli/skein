@@ -11,7 +11,7 @@ rescale(old, cur) => cur == -inf ? 0 : exp(old - cur);
 // -inf above the diagonal inside the diagonal tile (tiles of 2)
 causal(s, i, j) => i == j ? (range(2).unsqueeze(1) >= range(2).unsqueeze(0) ? s : -inf) : s;
 flash(q: [n, d], k: [m, d], v: [m, d]) => foreach (q.tiles(2) as i => qt) {
-    let s = { m: -inf, l: 0, acc: zeros([2, d]) };
+    let s = { m: -inf, l: 0, acc: zeros([2, d], dtype: f32) };
     foreach (zip(k.tiles(2), v.tiles(2)) as j => [kt, vt]) merge (s: (a, b) => {
         let m = maximum(a.m, b.m);
         let ca = rescale(a.m, m);
@@ -20,10 +20,10 @@ flash(q: [n, d], k: [m, d], v: [m, d]) => foreach (q.tiles(2) as i => qt) {
     }) {
         if (j <= i) {
             let scores = causal(qt @ kt.T / sqrt(d), i, j);
-            let m = maximum(s.m, max(scores, axis: -1, keepdims: true));
+            let m = maximum(s.m, max(scores, axis: scores.shape.length - 1, keepdims: true));
             let p = exp(scores - m);
             let c = rescale(s.m, m);
-            s = { m: m, l: s.l * c + sum(p, axis: -1, keepdims: true), acc: s.acc * c + p @ vt };
+            s = { m: m, l: s.l * c + sum(p, axis: p.shape.length - 1, keepdims: true), acc: s.acc * c + p @ vt };
         }
     }
     yield s.acc / s.l;

@@ -57,7 +57,7 @@ Sharing the walk means the lowering reports the interpreter's load and build err
 
 - **Parallel `foreach`** is batched (vmap): its body is built once. Every value that depends on the element carries the loop's axis in
   front (one axis per enclosing parallel loop, size 1 where a value is the same for every element). Nested loops nest the axes.
-- **Reductions** (`s op= e` in a parallel loop) are the body's contributions reduced over the loop axis: `sum`, `prod`, `max`, a
+- **Reductions** (in a parallel loop, recognised by shape: `s op= e`, `s = s op e`, `s = maximum(s, e)`, `if (e > s) { s = e; }`) are the body's contributions reduced over the loop axis: `sum`, `prod`, `max`, a
   max of negations for `min`. For `&`, `|` and `^`: on Bools, max, min and a sum mod 2; on integers, a fold over the axis (libskein has
   no bitwise reduction).
 - **`foreach sequential`, and loops with a `merge` rule**, are `sk_scan`.
@@ -73,23 +73,23 @@ Sharing the walk means the lowering reports the interpreter's load and build err
 - **Bracket assignment**:
   - `=` is `set_rows`.
   - `+=` and `-=` are `scatter_add`, so duplicates combine.
-  - `max=` and `min=` are `scatter_max` / `scatter_min`, combined with the old values, so duplicates combine too.
+  - `x[i] = maximum(x[i], v)` and `minimum` are `scatter_max` / `scatter_min`, combined with the old values, so duplicates combine too.
   - Other `op=` are a gather, the operator and `set_rows`, for positions known at build time and distinct.
-  - `x[v => ...] = e` is a `where` over the predicate.
 - **`if` on data** builds both branches and selects (`where`), field by field. A branch that always fails (a run error) becomes a check
   that its condition never holds when the program runs: `if (i < n) { x[i] }` is safe.
 - **Conditional yields** carry a mask. `sum`, `max`, `min` and `mean` consume them: masked-out elements are the reduction's identity,
   and nothing is compacted.
   - A **standalone filter**, whose length depends on the data, is not lowered. That was the choice between a host round-trip and an
     error; the error is clear (`not lowered yet: a conditional yield as a result ...`).
-  - The same holds for a predicate in brackets, and for `compress` by a mask computed from the data.
+  - The same holds for `compress` by a mask computed from the data.
 - **Function values, lambdas, records, arrays, strings** are build-time values; calls are inlined. Loops over arrays are unrolled at
   build time.
 - **The standard library's named operations** (below): a call of `silu`, `softmax`, `rmsNorm`, `rope` or `attention` from `std.skein`
   lowers to libskein's named operation (`silu`, `softmax`, `rms_norm`, `rope`, `attention`) when its arguments are ones the operation
   takes: Float32 or Float64 tensors, and for `attention` no loop axes. Otherwise the definition is inlined like any function.
-- **`x[i]` along the first axis** (positions known or from the data) is a `take` along that axis. Other bracket forms gather the
-  flattened tensor at element offsets.
+- **`x[i]` and `take(x, i, axis:)`** (positions known or from the data) are a `take` along that axis. In a batched loop, an index
+  that is an affine function `a * i + b` (a > 0) of the loop's position is a strided slice instead (round 74; `explain` counts both);
+  other indices in batched loops gather the flattened tensor at element offsets.
 - **Run checks**: positions from the data, keys, `.put`'s duplicates and missing keys, and integer `%` by zero. These are extra outputs
   of the graph, read after the run; the first element that fails gives the interpreter's error, at its position.
 - **ggml placement**: a ggml device that can't run a step runs the graph placed over the device and the host (`reference:cpu`), with a
@@ -99,8 +99,8 @@ Sharing the walk means the lowering reports the interpreter's load and build err
 
   | Case | Decision | Why |
   |---|---|---|
-  | standalone filters, a predicate in brackets, `compress` by a mask from the data, indexing a conditional yield | an error, by design | the length depends on the data, and shapes are static |
-  | sizes, counts, range ends and `from` from the data, `zeros` of a data size | an error, by design | the same: a shape from the data |
+  | standalone filters, `compress` by a mask from the data, indexing a conditional yield | an error, by design | the length depends on the data, and shapes are static |
+  | sizes, counts, slice bounds and `from` from the data, `zeros` of a data size | an error, by design | the same: a shape from the data |
   | an `if` on data choosing between functions, strings or records of different fields | an error, by design | a graph value has one type; build-time values can't be selected by run-time data |
   | `&` over a view chosen by the data | an error, by design | the view's shape would depend on the data |
   | `bitcast` | stays in the interpreter | it doesn't meet the feature ledger's bar for a primitive: ONNX has no bitcast (a byte-level `Cast` doesn't exist), and no composition is exact |
@@ -108,29 +108,31 @@ Sharing the walk means the lowering reports the interpreter's load and build err
   | conditional yields in loops over arrays | waits | loops over arrays are unrolled; a mask per unrolled element is possible but no case needs it yet |
   | `zip` of an array and a tensor | waits | the same unrolling question |
   | `x[i] op= v` with an `op` other than `+`, `-`, `max`, `min`, positions from the data or repeating | waits | needs a scatter per operator (`*=`: `scatter_mul`), not in core |
-  | keyed `.max(n)` / `.min(n)`, `x[i] max=` / `min=` | **lowered** (round 72) | `scatter_max` / `scatter_min`: core primitives that meet the bar (ONNX `ScatterElements` max/min, `stablehlo.scatter` with max/min) |
+  | keyed `.max(n)` / `.min(n)`, `x[i] = maximum(x[i], v)` / `minimum` | **lowered** (round 72) | `scatter_max` / `scatter_min`: core primitives that meet the bar (ONNX `ScatterElements` max/min, `stablehlo.scatter` with max/min) |
 
 | Construct | Lowered to |
 |---|---|
 | operators, broadcasting, `@`, `.T`, casts, math functions, `maximum`/`minimum` | primitives (`floor`, `ceil`, `round`, `trunc` from `floor_divide`) |
 | reductions `sum`/`max`/`min`/`mean` (axis, keepdims) | `sum`, `max` (and negation for `min`) |
-| views: `first`, `last`, `from`, ranges, `reverse`, `step`, `unsqueeze`, `rows`, `columns`, `tiles`, `firstElement`/`lastElement` | `take`/`reshape`/`permute` at positions known at build time |
-| `x[i]` along the first axis (`i` a number or integer tensor, known or from data) | `take` along the axis; run checks |
-| brackets: positions, `LAST`, `...`, outer, `zip` paired; positions from data | `take` of flat positions; run checks |
+| views: `first`, `last`, `from`, `slice`, `reverse`, `step`, `unsqueeze`, `rows`, `columns`, `tiles`, `firstElement`/`lastElement` | `take`/`reshape`/`permute` at positions known at build time |
+| `x[i]`, `take(x, i, axis:)` (`i` a number or integer tensor, known or from data) | `take` along the axis; run checks |
+| `x[a * i + b]` in a batched loop over `i` | a strided `slice` |
+| brackets in batched loops otherwise | `take` of flat positions; run checks |
 | parallel `foreach` (map, expand, zip, keys, destructuring, nested) | batched (an axis per loop) |
-| reductions in loops `+= *= max= min= &= \|= ^=` | reduce over the loop axis |
+| reductions in loops (`+= *= &= \|= ^=`, `s = s op e`, `maximum`/`minimum`, `if (e > s) { s = e; }`) | reduce over the loop axis |
 | `foreach sequential`, `merge` loops | `sk_scan` (first iteration peeled) |
 | keyed `.sum(n)` / `.put(n)` | `scatter_add` / `set_rows` (+ checks) |
 | keyed `.max(n)` / `.min(n)` | `scatter_max` / `scatter_min` into the identity |
-| `&` write-back, `x[...] = v`, `x[...] += v`, `x[...] max= v` / `min= v` | `set_rows`, `scatter_add`, `scatter_max` / `scatter_min` |
-| `x[v => ...] = e` | `where` |
+| `&` write-back, `x[i] = v`, `x[i] += v`, `x[i] = maximum(x[i], v)` / `minimum` | `set_rows`, `scatter_add`, `scatter_max` / `scatter_min` |
 | `if` and `?:` on data | both branches, `where` |
 | conditional yields consumed by `sum`/`max`/`min`/`mean` | masks |
-| standalone filters, predicates in brackets, `compress(mask from data)` | not lowered (length depends on the data) |
+| standalone filters, `compress(mask from data)` | not lowered (length depends on the data) |
 | `bitcast`, `fma` | not lowered (interpreter only, by decision) |
 | functions, lambdas, records, arrays, loops over arrays | inlined / unrolled at build time |
 | `std.skein`'s `silu`, `softmax`, `rmsNorm`, `rope`, `attention`, `attentionKv` | named operations `silu`, `softmax`, `rms_norm`, `rope`, `attention`, `attention_kv` |
 | `reshape`, `permute`, `concat`, `x.T` | `reshape`, `permute_dims`, `concat` |
+| `argmax`, `intdiv` | skein-std's argmax pattern (ggml's `argmax`), `floor_divide` of `a - fmod(a, b)` |
+| a statement `foreach`'s yields | stacked and passed to the enclosing loop (keyed: the loop axes merged) |
 | `x[i] = rows` along the first axis | `update_slice` (one position known when building), `set_rows` (positions from the data) |
 
 On the conformance suite (round 73), every target gives the same picture, the Mac's ggml-metal included:
@@ -176,7 +178,7 @@ How the 163 cases ran differs by target:
 `skeinlang/std.skein` is part of every program, compiled into libskein. Its functions are written in SkeinLang, and that definition is
 what the interpreter runs:
 
-- `silu(x)`, `softmax(x, axis)`, `rmsNorm(x, weight, eps)`, `linear(x, w)` (`x @ w.T`), `swiGlu(x, wGate, wUp, wDown)`;
+- `silu(x)`, `softmax(x, axis)` (the last axis by default: `axis = x.shape.length - 1`), `rmsNorm(x, weight, eps)`, `linear(x, w)` (`x @ w.T`), `swiGlu(x, wGate, wUp, wDown)`;
 - `rope(x: [..., t, d], positions: [t], theta)`: rotation by halves, as Llama and Qwen have it;
 - `attention(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], causal)`: grouped heads (`hq` a multiple of `hk`), causal from the end
   (the queries are the last `t` of `s` positions);
@@ -185,10 +187,13 @@ what the interpreter runs:
   position (`kc[pos + range(t)] = permute(k, [1, 0, 2])`), then query `i` sees the positions `m <= pos + i` and the others are masked, so
   the shapes stay static whatever `pos` is. It gives `{ out: [hq, t, dv], k, v }`, the new caches. Lowered: libskein's `attention_kv`
   (the positions layout, `cache_layout` 1);
-- `transpose(x)` (`x.T`). `reshape(x, [sizes])` (one size may be -1), `permute(x, [axes])` and `concat([xs], axis)` (round 73) are
-  built in: they lower to libskein's reshape, permute_dims and concat.
+- `zerosLike(t)` (round 74): zeros of `t`'s shape and dtype.
+- Built in (C++, not definitions): `transpose(x)` (`x.T`), `length(x)` (`x.length`), `take`, `put`, `scatter`, `slice`, `argmax`,
+  `intdiv`, and the operators' canonical forms (`add`, `subtract`, … : LANGUAGE.md, "Syntax and its canonical forms"). `reshape(x,
+  [sizes])` (one size may be -1), `permute(x, [axes])` and `concat([xs], axis)` (round 73) lower to libskein's reshape, permute_dims and
+  concat.
 
-A script's own function of the same name shadows it, with a warning. When lowered, the six that are named operations become those
+A program's own declaration of the same name shadows it (no warning); `std.name` still reaches it. When lowered, the six that are named operations become those
 operations (above), so a backend's kernels apply. The conformance cases `std_*.skein` check both ways against NumPy: interpreted
 they run the definitions, lowered they run the named operations, and both agree with the same expectation (on reference, ggml and pjrt
 in the round-72 gates).
@@ -253,8 +258,7 @@ The other four examples call functions or read files that do not exist yet.
 The questions of the first interpreter were decided; LANGUAGE.md now says each:
 
 - `skein 1;` is required.
-- Ranges: `x[a..b]` is `x.from(a).first(b - a)` (half-open, clamped). The grammar's `a:b` slices are gone; open-ended ranges may come
-  later.
+- Ranges: `x[a..b]` was `x.from(a).first(b - a)`; superseded the same day by one-index brackets and `slice()` (below).
 - One view family: `first`, `last`, `from` (clamping). `head` and `tail` are gone.
 - `max`, `min` and `sum` reduce; the element-wise forms are `maximum(a, b)` and `minimum(a, b)`.
 - Shadowing in inner scopes is allowed; the same scope twice is an error.
@@ -274,12 +278,17 @@ The questions of the first interpreter were decided; LANGUAGE.md now says each:
   - truncated `%`;
   - error positions.
 
+Later the same day (round 74), Frode decided names and scope (`let` reassignable, named functions as immutable bindings at their
+declaration, no hoisting or recursion, capture of values, shadowing across scopes, reserved words, every syntax a `std.` call),
+indexing (one integer index along the first axis; `take`, `slice`, `.length`, `axis:`), reductions recognised by shape (no `max=`),
+yields passed on by statement loops, `argmax` and `intdiv`, no negative positions or axes, and creation functions with an explicit
+dtype. LANGUAGE.md has each.
+
 Open questions, with the conservative choice made:
 
-1. **A range among other indices** (`x[1..3, 0]`) is a load error: the desugaring is defined for the first axis. Select first, then
-   take the range.
-2. **The range desugaring ignores shadowing**: `x[a..b]` means the standard library's `from` and `first` even where a file defines its
-   own.
+1. (Ranges among other indices, and the range desugaring under shadowing: gone with ranges.)
+2. **Reserved words with a meaning as `let` names** (`let std = 1;`, `let if = 1;`) are parse errors, not load errors; the other reserved
+   words are load errors.
 3. **Decode with a key/value cache** (decided, round 73): `sk_lang_compile()` keeps a lowered, planned program; the token loop stays in
    the host; the caches are an input and an output of a fixed capacity, the position a scalar input; attention over the cache masks by
    position (`attentionKv`), so shapes stay static. Lowered, `x[i] = v` of rows along the first axis is `update_slice` (one position known

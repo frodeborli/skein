@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// brackets, assignments and properties as std. calls: x[i] is std.take(x, i), x[i] = v is x = std.put(x, i, v), x[i] += v is
+// x = std.scatter(x, i, v, "+"), s += e is s = std.add(s, e), x.f(a) is f(x, a), x.T std.transpose(x), x.length std.length(x)
+//! input x = rng.standard_normal((4, 3))
+//! input i = np.array([3, 0, 3], dtype=np.int64)
+//! input v = np.array([1.0, 2.0, 3.0])
+//! expect = {"take": x[i], "take_": x[i], "put": put_rows(x, 1, v), "put_": put_rows(x, 1, v), "sc": scatter_add_rows(x, i, v), "sc_": scatter_add_rows(x, i, v), "acc": x.sum(axis=0) + 1, "acc_": x.sum(axis=0) + 1, "meth": x[:2], "meth_": x[:2], "t": x.T, "t_": x.T, "len": np.int64(4), "len_": np.int64(4)}
+skein 1;
+(x, i, v) => {
+    let p = x; p[1] = v;
+    let q = x; q = std.put(q, 1, v);
+    let s = x; s[i] += v;
+    let t = x; t = std.scatter(t, i, v, "+");
+    let a = x[0] + 1; a += x[1]; a += x[2]; a += x[3];
+    let b = x[0] + 1; b = std.add(b, x[1]); b = std.add(b, x[2]); b = std.add(b, x[3]);
+    { take: x[i], take_: std.take(x, i), put: p, put_: q, sc: s, sc_: t, acc: a, acc_: b, meth: x.first(2), meth_: std.first(x, 2),
+      t: x.T, t_: std.transpose(x), len: x.length, len_: std.length(x) }
+}

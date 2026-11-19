@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// named functions are declared at the top level only; inside a function, let g = (a) => ...
+//! error load 6:5 named functions are declared at the top level
+skein 1;
+f(x) {
+    g(y) => y + 1;
+    g(x)
+}
+f(1)

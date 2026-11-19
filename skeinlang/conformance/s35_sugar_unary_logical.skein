@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// unary operators and && || as std. calls: -x is std.negative(x), !c std.logicalNot(c), ~a std.bitwiseNot(a), && and || logicalAnd and
+// logicalOr; c ? a : b is std.where(c, a, b)
+//! input a = np.array([7, -3, 12, 5], dtype=np.int64)
+//! input x = np.array([1.5, -2.0, 3.0, 0.5])
+//! input c = np.array([True, False, True, False])
+//! input d = np.array([True, True, False, False])
+//! expect = {"neg": -x, "neg_": -x, "not": ~c, "not_": ~c, "inv": ~a, "inv_": ~a, "land": c & d, "land_": c & d, "lor": c | d, "lor_": c | d, "sel": np.where(c, x, 0.0), "sel_": np.where(c, x, 0.0)}
+skein 1;
+(a, x, c, d) => {
+    neg: -x, neg_: std.negative(x), not: !c, not_: std.logicalNot(c), inv: ~a, inv_: std.bitwiseNot(a),
+    land: c && d, land_: std.logicalAnd(c, d), lor: c || d, lor_: std.logicalOr(c, d), sel: c ? x : 0.0, sel_: std.where(c, x, 0.0)
+}

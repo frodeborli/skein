@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// one name, one declaration per scope: let twice is an error naming the first; reassignment needs no let
+//! error load 6:1 'a' is declared twice in one scope (first at 5:1)
+skein 1;
+let a = 1;
+let a = 2;
+a

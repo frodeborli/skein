@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// std is reserved: std.name is always the standard library's; it is not a name of its own
+//! error parse 5:8 expected
+skein 1;
+let std = 1;
+1

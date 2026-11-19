@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// an axis is 0 .. rank - 1: nothing counts from the end, -1 is out of bounds
+//! error build 5:9 axis -1 is out of bounds for a tensor of rank 2 (axes 0..1)
+skein 1;
+f(x) => sum(x, axis: -1);
+f(zeros([2, 3], dtype: f32))

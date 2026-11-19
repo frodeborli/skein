@@ -6,6 +6,6 @@
 //! expect = np.array([1, 2, 1023], dtype=np.float32)
 skein 1;
 (i, j) => {
-    let m = f32(range(1024)) + zeros([16385, 1]);
+    let m = f32(range(1024)) + zeros([16385, 1], dtype: f32);
     foreach (zip(i, j) as [a, b]) { yield m[a][b]; }
 }

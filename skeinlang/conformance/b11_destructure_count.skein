@@ -3,4 +3,4 @@
 //! error build 5:9 cannot destructure 3 values
 skein 1;
 f(x) => foreach (x as [a, b]) { yield a + b; };
-f(zeros([2, 3]))
+f(zeros([2, 3], dtype: f32))

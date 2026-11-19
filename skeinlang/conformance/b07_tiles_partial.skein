@@ -3,4 +3,4 @@
 //! error build 5:18 is not a multiple of 4 (partial tiles are not specified)
 skein 1;
 f(x) => foreach (x.tiles(4) as t) { yield sum(t); };
-f(zeros([10]))
+f(zeros([10], dtype: f32))

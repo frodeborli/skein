@@ -6,5 +6,5 @@
 //! expect one = np.float32(1)
 //! expect last = np.float32(1023)
 skein 1;
-let x = f32(range(1024)) + zeros([16385, 1]);
+let x = f32(range(1024)) + zeros([16385, 1], dtype: f32);
 { row: x[16384].first(6), one: x[16384][1], last: x[16384][1023] }

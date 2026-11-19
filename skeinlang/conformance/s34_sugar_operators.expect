@@ -1,0 +1,42 @@
+input a i64 1 4 : 7 -3 12 5
+input b i64 1 4 : 2 5 -4 5
+input x f64 1 4 : 1.5 -2.0 3.0 0.5
+input y f64 1 4 : 0.5 4.0 -1.5 2.0
+input m f64 2 2 3 : 0.1257302210933933 -0.1321048632913019 0.6404226504432821 0.10490011715303971 -0.535669373161111 0.36159505490948474
+input n f64 2 3 2 : 1.3040000451301372 0.9470809631292422 -0.7037352358069926 -1.2654214710460525 -0.6232744625373522 0.0413259793472436
+output add i64 1 4 : 9 2 8 10
+output add_ i64 1 4 : 9 2 8 10
+output sub i64 1 4 : 5 -8 16 0
+output sub_ i64 1 4 : 5 -8 16 0
+output mul i64 1 4 : 14 -15 -48 25
+output mul_ i64 1 4 : 14 -15 -48 25
+output div f64 1 4 : 3.0 -0.5 -2.0 0.25
+output div_ f64 1 4 : 3.0 -0.5 -2.0 0.25
+output mod f64 1 4 : 0.0 -2.0 0.0 0.5
+output mod_ f64 1 4 : 0.0 -2.0 0.0 0.5
+output pow f64 1 4 : 2.25 4.0 9.0 0.25
+output pow_ f64 1 4 : 2.25 4.0 9.0 0.25
+output mm f64 2 2 2 : -0.1422400221522214 0.31271112255172645 0.2883862066329653 0.7921396999367759
+output mm_ f64 2 2 2 : -0.1422400221522214 0.31271112255172645 0.2883862066329653 0.7921396999367759
+output eq bool 1 4 : 0 0 0 1
+output eq_ bool 1 4 : 0 0 0 1
+output ne bool 1 4 : 1 1 1 0
+output ne_ bool 1 4 : 1 1 1 0
+output lt bool 1 4 : 0 1 0 0
+output lt_ bool 1 4 : 0 1 0 0
+output le bool 1 4 : 0 1 0 1
+output le_ bool 1 4 : 0 1 0 1
+output gt bool 1 4 : 1 0 1 0
+output gt_ bool 1 4 : 1 0 1 0
+output ge bool 1 4 : 1 0 1 1
+output ge_ bool 1 4 : 1 0 1 1
+output and i64 1 4 : 2 5 12 5
+output and_ i64 1 4 : 2 5 12 5
+output or i64 1 4 : 7 -3 -4 5
+output or_ i64 1 4 : 7 -3 -4 5
+output xor i64 1 4 : 5 -8 -16 0
+output xor_ i64 1 4 : 5 -8 -16 0
+output shl i64 1 4 : 28 -12 48 20
+output shl_ i64 1 4 : 28 -12 48 20
+output shr i64 1 4 : 3 -2 6 2
+output shr_ i64 1 4 : 3 -2 6 2

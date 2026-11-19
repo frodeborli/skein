@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// use inside a block is scoped to it: its names are not seen outside, and the outer name of that name is seen again after
+//! expect = {"inner": np.int64(9), "outer": np.int64(5)}
+skein 1;
+triple(x) => x + 2;
+g(x) { use "lib/more.skein" triple; triple(x) }
+{ inner: g(3), outer: triple(3) }

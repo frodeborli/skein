@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// reductions are recognised by their shape: s = s + e, s = e * s, s = maximum(s, e), s = minimum(e, s), and if (e > s) { s = e; } (> >=
+// < <=), which keeps its own NaN meaning: a NaN compares false and is never taken, where maximum() gives NaN
+//! input xs = np.array([3.0, np.nan, 7.0, -2.0, 5.0])
+//! input ys = np.array([3.0, 1.5, 7.0, -2.0, 5.0])
+//! expect = {"sum": np.float64(14.5), "prod": np.float64(-315.0), "hi": np.float64(7.0), "lo": np.float64(-2.0), "nanhi": np.float64(np.nan), "ifhi": np.float64(7.0), "iflo": np.float64(-2.0), "ifge": np.float64(7.0), "ifle": np.float64(-2.0)}
+skein 1;
+(xs, ys) => {
+    let s = 0.0; let p = 1.0; let hi = -inf; let lo = inf;
+    foreach (ys as y) { s = s + y; p = y * p; hi = maximum(hi, y); lo = minimum(y, lo); }
+    let nh = -inf; let a = -inf; let b = inf; let c = -inf; let d = inf;
+    foreach (xs as x) {
+        nh = maximum(nh, x);
+        if (x > a) { a = x; }
+        if (b > x) { b = x; }
+        if (x >= c) { c = x; }
+        if (x <= d) { d = x; }
+    }
+    { sum: s, prod: p, hi: hi, lo: lo, nanhi: nh, ifhi: a, iflo: b, ifge: c, ifle: d }
+}

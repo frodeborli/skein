@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a name used above a later declaration of it in the same scope: an error naming both positions (the outer x would be read here, and
+// the inner one below: one name, two meanings in one scope)
+//! error load 8:13 'x' is used at 8:13 above its declaration at 9:5
+skein 1;
+let x = 1;
+f(a) {
+    let y = x + a;
+    let x = 2;
+    y + x
+}
+f(1)

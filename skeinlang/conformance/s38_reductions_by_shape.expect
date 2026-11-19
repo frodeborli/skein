@@ -1,0 +1,11 @@
+input xs f64 1 5 : 3.0 nan 7.0 -2.0 5.0
+input ys f64 1 5 : 3.0 1.5 7.0 -2.0 5.0
+output sum f64 0 : 14.5
+output prod f64 0 : -315.0
+output hi f64 0 : 7.0
+output lo f64 0 : -2.0
+output nanhi f64 0 : nan
+output ifhi f64 0 : 7.0
+output iflo f64 0 : -2.0
+output ifge f64 0 : 7.0
+output ifle f64 0 : -2.0

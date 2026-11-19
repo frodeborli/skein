@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// zeros() has no default dtype: the dtype is said (zerosLike(t) takes t's)
+//! error load 5:1 zeros() needs its dtype
+skein 1;
+zeros([3, 4, 5])

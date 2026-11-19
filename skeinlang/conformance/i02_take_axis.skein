@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// take(x, i, axis:) selects along any axis (negative axes count from the end); x[i] is take(x, i)
+// take(x, i, axis:) selects along any axis (0 .. rank - 1: x.shape.length - 1 is the last); x[i] is take(x, i)
 //! input x = rng.standard_normal((2, 3, 4))
 //! expect = {"a": x[..., 0], "b": x[1, ..., 2], "c": x[..., 1, 2], "d": x[1]}
 skein 1;
-x => { a: take(x, 0, axis: -1), b: take(x[1], 2, axis: -1), c: take(take(x, 1, axis: 1), 2, axis: -1), d: take(x, 1) }
+x => { a: take(x, 0, axis: x.shape.length - 1), b: take(x[1], 2, axis: 1), c: take(take(x, 1, axis: 1), 2, axis: 1), d: take(x, 1) }

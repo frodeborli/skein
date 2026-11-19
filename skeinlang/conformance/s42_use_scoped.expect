@@ -1,0 +1,2 @@
+output inner i64 0 : 9
+output outer i64 0 : 5

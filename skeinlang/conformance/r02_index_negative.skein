@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// a negative position is an error: nothing counts from the end (regression: the hint said "LAST - 0" for -1)
-//! error run 5:11 the position -1 is negative (nothing counts from the end: use x.length - 1)
+// a negative position is out of bounds: nothing counts from the end
+//! error run 5:11 position -1 is out of bounds for length 3
 skein 1;
 f(x) => x[-1];
 f(f32([1, 2, 3]))

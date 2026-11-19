@@ -3,4 +3,4 @@
 //! error build 5:12 Shapes [2, 3] and [4] cannot be broadcast together
 skein 1;
 f(a, b) => a + b;
-f(zeros([2, 3]), zeros([4]))
+f(zeros([2, 3], dtype: f32), zeros([4], dtype: f32))

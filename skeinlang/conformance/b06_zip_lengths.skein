@@ -3,4 +3,4 @@
 //! error build 5:21 zip() of collections of lengths 3 and 2: zip never broadcasts (use .broadcastTo()
 skein 1;
 f(a, b) => foreach (zip(a, b) as [x, y]) { yield x + y; };
-f(zeros([3]), zeros([2]))
+f(zeros([3], dtype: f32), zeros([2], dtype: f32))
