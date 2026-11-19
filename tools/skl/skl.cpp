@@ -319,7 +319,7 @@ std::string run_case(const std::string &path)
 
 } // namespace
 
-int main(int argc, char **argv)
+int skl_main(int argc, char **argv)
 {
 	if (argc < 3) {
 		fprintf(stderr, "usage: skl check <file> | skl run [--merge-check] [--lower <target>] <file> | skl test [--lower <target>] <dir> [case ...]\n");
@@ -387,4 +387,13 @@ int main(int argc, char **argv)
 	}
 	fprintf(stderr, "skl: unknown command '%s'\n", cmd.c_str());
 	return 2;
+}
+
+/* sk_shutdown() at the end: the backends release their devices while the process still can (ggml's pooled Metal buffers otherwise
+ * outlive the device: GGML_ASSERT in ggml-metal-device.m at exit, round 71) */
+int main(int argc, char **argv)
+{
+	int r = skl_main(argc, argv);
+	sk_shutdown();
+	return r;
 }
