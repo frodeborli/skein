@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// parentheses are kept: (a < b) < c compares a Bool with c, a < b < c is a chain (an error, l28)
+//! expect = {"p": np.True_, "q": np.False_}
+skein 1;
+f(a, b, c) => { p: (a < b) == true, q: (a < b) == (b < c) };
+f(1, 2, 0)

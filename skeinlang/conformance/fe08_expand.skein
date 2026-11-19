@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// foreach_all 8: two results per element, in order. b is u8, so (b & 15) - 8 is u8 arithmetic and wraps (the weak 8 takes u8):
-// the draft's unpack4 does not give signed nibbles as written (a spec question); this case pins what the rules give
+// two results per element, in order, without the conversion foreach_all 8 has: b is u8, so (b & 15) - 8 is u8 arithmetic and wraps
+// (the weak 8 takes u8); fe08b is foreach_all 8 itself, which converts to i8 first
 //! input packed = np.array([0x00, 0x1F, 0xA7, 0x88], dtype=np.uint8)
 //! input scale = np.float32(0.5)
 //! expect = np.stack([(packed & 15) - np.uint8(8), (packed >> 4) - np.uint8(8)], axis=1).reshape(-1).astype(np.float32) * np.float32(0.5)

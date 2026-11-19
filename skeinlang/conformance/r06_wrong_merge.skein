@@ -9,9 +9,9 @@ skein 1;
 rescale(old, new) => new == -inf ? 0 : exp(old - new);
 attend(q: [n, d], k: [m, d], v: [m, d]) {
     let s = { m: -inf, l: 0, acc: zeros([n, d]) };
-    foreach (zip(k.tiles(2), v.tiles(2)) as [kt, vt]) merge (s: (a, b) => { m: max(a.m, b.m), l: a.l + b.l, acc: a.acc + b.acc }) {
+    foreach (zip(k.tiles(2), v.tiles(2)) as [kt, vt]) merge (s: (a, b) => { m: maximum(a.m, b.m), l: a.l + b.l, acc: a.acc + b.acc }) {
         let scores = q @ kt.T / sqrt(d);
-        let m = max(s.m, max(scores, axis: -1, keepdims: true));
+        let m = maximum(s.m, max(scores, axis: -1, keepdims: true));
         let p = exp(scores - m);
         let c = rescale(s.m, m);
         s = { m: m, l: s.l * c + sum(p, axis: -1, keepdims: true), acc: s.acc * c + p @ vt };

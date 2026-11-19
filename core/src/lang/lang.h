@@ -21,7 +21,7 @@ namespace lang {
 
 enum class K {
 	Program, Use, Func, Let, Bind, Lambda, Param, Type, Foreach, MergeRule, Yield, Assign, ExprStmt, If, Block, Ternary, Binary,
-	Unary, Call, NamedArg, Method, Field, Index, At, Slice, Ellipsis, Number, String, Bool, Name, Last, Array, Record, FieldInit
+	Unary, Call, NamedArg, Method, Field, Index, At, Range, Ellipsis, Number, String, Bool, Name, Last, Array, Record, FieldInit
 };
 
 struct File;
@@ -50,6 +50,7 @@ struct Node {
 	File *file = nullptr;
 	std::string s, s2;
 	bool flag = false, ref = false;
+	bool paren = false;             /* written in parentheses: (a < b) < c is not a chain */
 	Node *x = nullptr, *y = nullptr, *z = nullptr;
 	std::vector<Node *> v;
 	std::vector<Node *> binds;      /* a destructuring list (let, param, foreach value); empty: the name in s */

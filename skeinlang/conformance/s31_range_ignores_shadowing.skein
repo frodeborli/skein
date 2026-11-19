@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// x[a..b] means the standard library's from and first even where the file defines its own (a shadowing definition, with a warning)
+//! input x = np.arange(5.0)
+//! expect = {"r": x[1:3], "mine": np.float64(7.0)}
+skein 1;
+first(x, n) => 7.0;
+x => { r: x[1..3], mine: x.first(2) }

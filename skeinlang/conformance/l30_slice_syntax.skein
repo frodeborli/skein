@@ -1,6 +1,0 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// the grammar's a:b slices are not part of the indexing draft
-//! error load 5:11 a slice (a:b) is not part of the indexing draft
-skein 1;
-f(x) => x[1:3];
-1

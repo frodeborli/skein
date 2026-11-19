@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// two results per element with signed nibbles: convert first (conversion is explicit)
+// foreach_all 8: two results per element, in order, signed nibbles (converted to i8 before - 8: conversion is explicit)
 //! input packed = np.array([0x00, 0x1F, 0xA7, 0x88], dtype=np.uint8)
-//! expect = np.stack([(packed & 15).astype(np.int16) - 8, (packed >> 4).astype(np.int16) - 8], axis=1).reshape(-1)
+//! input scale = np.float32(0.5)
+//! expect = np.stack([(packed & 15).astype(np.int8) - np.int8(8), (packed >> 4).astype(np.int8) - np.int8(8)], axis=1).reshape(-1).astype(np.float32) * np.float32(0.5)
 skein 1;
-packed => foreach (packed as b) { yield i16(b & 15) - 8; yield i16(b >> 4) - 8; }
+unpack4(packed: u8[n], scale: f32) => foreach (packed as b) {
+    yield i8(b & 15) - 8;
+    yield i8(b >> 4) - 8;
+} * scale;
+(packed, scale) => unpack4(packed, scale)

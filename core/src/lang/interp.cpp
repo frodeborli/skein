@@ -247,6 +247,7 @@ struct Interp {
 	std::vector<Node *> active;                 /* the definitions being evaluated (recursion through function values) */
 	std::vector<std::string> active_names;
 	std::vector<int64_t> last_len;              /* LAST: the length of the axis being indexed */
+	std::vector<int64_t> range_len;             /* x[a..b]: the length of x's first axis, from x.from(a) to its .first(b - a) */
 	struct Collector { std::vector<Value> plain; std::vector<KeyedItem> keyed; };
 	std::vector<Collector *> collectors;
 
@@ -691,6 +692,23 @@ struct Interp {
 		fail("build", at, "unknown function '" + fname + "'");
 	}
 
+	/* a method's arguments; x[a..b] (desugared into from and first, marked "range"): LAST in a and b is x's last position */
+	Args method_args(Node *n, Env &env, const Value &recv)
+	{
+		if (n->s2 != "range") return args(n, env, n->v, &recv);
+		int64_t len;
+		if (n->s == "from") {
+			len = recv.t == Value::Tensor && !recv.ten.shape.empty() ? recv.ten.shape[0] : 0;
+			range_len.push_back(len);
+		} else { len = range_len.back(); range_len.pop_back(); }
+		last_len.push_back(len);
+		Args a;
+		try { a = args(n, env, n->v, &recv); } catch (...) { last_len.pop_back(); throw; }
+		last_len.pop_back();
+		return a;
+	}
+	Value method(Node *n, Env &env, Args &a) { return n->s2 == "range" ? builtin(n, n->s, a) : call_named(n, env, n->s, a); }
+
 	/* ---- the standard library ---- */
 
 	const Value *named(Args &a, const char *n)
@@ -785,8 +803,8 @@ struct Interp {
 		if (x.t == Value::Keyed) return keyed_reduce(at, f, x, a);
 		if (f == "put") fail("build", at, "put(n) combines keyed yields (foreach (...) { yield k => v; }.put(n))");
 		only(at, f, a, 1, 2, { "axis", "keepdims" });
-		if (a.pos.size() == 2) {   /* max(a, b), min(a, b): element-wise */
-			if (f == "max" || f == "min") { if (named(a, "axis") || named(a, "keepdims")) fail("build", at, f + "(a, b) is element-wise: it takes no axis"); return binop(at, f, a.pos[0], a.pos[1]); }
+		if (a.pos.size() == 2) {
+			if (f == "max" || f == "min") fail("build", at, f + "() is a reduction of one tensor (and axis:, keepdims:); the element-wise " + f + " of two values is " + (f == "max" ? "maximum" : "minimum") + "(a, b)");
 			fail("build", at, f + "() takes one tensor (and axis:, keepdims:)");
 		}
 		bool weak = x.weak();
@@ -892,11 +910,9 @@ struct Interp {
 		size_t ax = (size_t)axis_arg(at, a, t.shape.size(), 0);
 		int64_t len = t.shape[ax];
 		std::vector<int64_t> pos;
-		if (f == "first" || f == "last" || f == "head" || f == "tail") {
-			int64_t n = count_arg("n");
-			if (f == "head" || f == "tail") { if (n > len) fail("run", at, f + "(" + std::to_string(n) + ") of an axis of length " + std::to_string(len) + " (head and tail do not clamp; first and last do)"); }
-			else n = std::min(n, len);
-			for (int64_t i = 0; i < n; i++) pos.push_back(f == "first" || f == "head" ? i : len - n + i);
+		if (f == "first" || f == "last") {
+			int64_t n = std::min(count_arg("n"), len);
+			for (int64_t i = 0; i < n; i++) pos.push_back(f == "first" ? i : len - n + i);
 		} else if (f == "from") {
 			int64_t i0 = count_arg("i");
 			for (int64_t i = i0; i < len; i++) pos.push_back(i);
@@ -942,6 +958,7 @@ struct Interp {
 			if (s.weak()) return weaken(r);
 			return Value::tensor(r);
 		}
+		if (f == "maximum" || f == "minimum") { only(at, f, a, 2, 2, {}); return binop(at, f == "maximum" ? "max" : "min", a.pos[0], a.pos[1]); }
 		if (f == "sum" || f == "max" || f == "min" || f == "mean" || f == "put") {
 			if (a.pos.empty()) fail("build", at, f + "() needs an argument");
 			return reduce(at, f, a);
@@ -1011,7 +1028,7 @@ struct Interp {
 			}
 			return Value::tensor(gather(t, off));
 		}
-		if (f == "first" || f == "last" || f == "from" || f == "head" || f == "tail" || f == "reverse" || f == "step" || f == "firstElement" || f == "lastElement") {
+		if (f == "first" || f == "last" || f == "from" || f == "reverse" || f == "step" || f == "firstElement" || f == "lastElement") {
 			if (a.pos.empty()) fail("build", at, f + "() needs a tensor");
 			return select(at, f, a);
 		}
@@ -1087,7 +1104,7 @@ struct Interp {
 		for (size_t q = 0; q < items.size(); q++) {
 			Node *it = items[q];
 			if (it->k == K::Ellipsis) { size_t rest = nd - used; for (size_t r = 0; r < rest; r++) full(axis++); continue; }
-			if (it->k != K::At) fail("build", it, "a slice is not part of the indexing draft");
+			if (it->k != K::At) fail("build", it, "a range must be the only index in brackets");
 			size_t k = axes_of(it);
 			if (k > 1) {   /* zip: paired */
 				std::vector<Value> src;
@@ -1235,7 +1252,7 @@ struct Interp {
 				data = Value::tensor(gather(data.ten, o));
 				off = Value::tensor(gather(off.ten, o));
 			} else if (st->k == K::Method) {
-				Args a = args(st, env, st->v, &data);
+				Args a = method_args(st, env, data);
 				Args b = a;
 				b.pos[0] = off;
 				data = builtin(st, st->s, a);
@@ -1705,8 +1722,8 @@ struct Interp {
 		}
 		case K::Method: {
 			Value r = eval(n->x, env);
-			Args a = args(n, env, n->v, &r);
-			return call_named(n, env, n->s, a);
+			Args a = method_args(n, env, r);
+			return method(n, env, a);
 		}
 		default: fail("build", n, "unexpected syntax here");
 		}

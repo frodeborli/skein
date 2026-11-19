@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// max is a reduction; the element-wise max of two values is maximum(a, b) (and min, minimum)
+//! error build 5:12 the element-wise max of two values is maximum(a, b)
+skein 1;
+f(a, b) => max(a, b);
+f(f32([1, 5]), f32([4, 2]))

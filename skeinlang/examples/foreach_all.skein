@@ -49,8 +49,8 @@ largeDoubled(xs) => foreach (xs as x) {
 
 // ---- 8. expand: two results per element ----
 unpack4(packed: u8[n], scale: f32) => foreach (packed as b) {
-    yield (b & 15) - 8;
-    yield (b >> 4) - 8;
+    yield i8(b & 15) - 8;
+    yield i8(b >> 4) - 8;
 } * scale;
 
 // ---- 9. yield consumed by a reduction: nothing is compacted ----
@@ -175,14 +175,14 @@ pattern(cfg) => foreach (cfg.layer_types as i => kind) {
 flash(q: [n, d], k: [m, d], v: [m, d]) => foreach (q.tiles(64) as i => qt) {
     let s = { m: -inf, l: 0, acc: zeros([64, d]) };
     foreach (zip(k.tiles(64), v.tiles(64)) as j => [kt, vt]) merge (s: (a, b) => {
-        let m = max(a.m, b.m);
+        let m = maximum(a.m, b.m);
         let ca = rescale(a.m, m);
         let cb = rescale(b.m, m);
         { m: m, l: a.l * ca + b.l * cb, acc: a.acc * ca + b.acc * cb }
     }) {
         if (j <= i) {
             let scores = causal(qt @ kt.T / sqrt(d), i, j);
-            let m = max(s.m, max(scores, axis: -1, keepdims: true));
+            let m = maximum(s.m, max(scores, axis: -1, keepdims: true));
             let p = exp(scores - m);
             let c = rescale(s.m, m);
             s = { m: m, l: s.l * c + sum(p, axis: -1, keepdims: true), acc: s.acc * c + p @ vt };

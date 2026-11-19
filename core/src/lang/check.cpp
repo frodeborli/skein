@@ -10,7 +10,7 @@
  *   - foreach: state in a parallel loop that is neither a reduction (`v op= e`, op associative, e not mentioning v, v read nowhere else in
  *     the loop) nor named in a merge rule; unkeyed and keyed yields mixed; keyed yields not consumed by .sum/.max/.min/.put(n); a loop
  *     without yield used as a value; `yield` outside a foreach body; `&` on something that is not a variable or a view of one;
- *   - expressions: comparison chains; LAST outside brackets; slices (`a:b`, not part of the indexing draft); an `if` without `else` used
+ *   - expressions: comparison chains; LAST outside brackets; ranges among other indices; an `if` without `else` used
  *     as a value; unknown dtypes in annotations.
  * It annotates each foreach with what it yields and its state (the interpreter's merge check uses it). */
 #include "lang.h"
@@ -27,11 +27,11 @@ static const std::set<std::string> &builtins()
 		/* element-wise */
 		"exp", "log", "sqrt", "sin", "cos", "tanh", "erf", "sigmoid", "abs", "floor", "ceil", "round", "trunc", "isNan", "isInf", "fma",
 		/* reductions (and, with a keyed foreach, its reduction by key) */
-		"sum", "max", "min", "mean", "put",
+		"sum", "max", "min", "mean", "put", "maximum", "minimum",
 		/* construction */
 		"zeros", "range", "zip", "bitcast",
 		/* views and selections (first axis by default) */
-		"rows", "columns", "tiles", "first", "last", "from", "firstElement", "lastElement", "head", "tail", "reverse", "step", "unsqueeze",
+		"rows", "columns", "tiles", "first", "last", "from", "firstElement", "lastElement", "reverse", "step", "unsqueeze",
 		"compress", "broadcastTo",
 		/* constants */
 		"inf", "nan", "pi", "e",
@@ -50,7 +50,7 @@ bool is_builtin(const std::string &n) { return builtins().count(n) != 0 || is_dt
 
 namespace {
 
-const std::set<std::string> view_methods = { "rows", "columns", "tiles", "first", "last", "from", "head", "tail", "reverse", "step", "compress" };
+const std::set<std::string> view_methods = { "rows", "columns", "tiles", "first", "last", "from", "reverse", "step", "compress" };
 const std::set<std::string> reduction_ops = { "+=", "*=", "&=", "|=", "^=", "max=", "min=" };
 const std::set<std::string> keyed_consumers = { "sum", "max", "min", "put" };
 
@@ -179,8 +179,9 @@ struct Checker {
 	{
 		plain = t->k == K::Name;
 		Node *x = t;
-		while (x->k == K::Field || x->k == K::Index) {
+		while (x->k == K::Field || x->k == K::Index || (x->k == K::Method && x->s2 == "range")) {   /* x[a..b] is a view, as brackets are */
 			if (x->k == K::Index) for (Node *it : x->v) item(it);
+			if (x->k == K::Method) { index_depth++; args(x); index_depth--; }
 			x = x->x;
 		}
 		if (x->k != K::Name) {
@@ -358,12 +359,10 @@ struct Checker {
 
 	void item(Node *it)
 	{
-		if (it->k == K::Slice) {
-			err(it, "a slice (a:b) is not part of the indexing draft (LANGUAGE.md, Indexing): select positions, integer tensors, zip(...) or a predicate in brackets, or use x.from(i), x.first(n), x.last(n)");
+		if (it->k == K::Range) {
+			err(it, "a range must be the only index in brackets (x[a..b] is x.from(a).first(b - a)); with other indices, select first, then take the range");
 			index_depth++;
-			if (it->x) ex(it->x, true);
-			if (it->y) ex(it->y, true);
-			if (it->z) ex(it->z, true);
+			ex(it->x, true); ex(it->y, true);
 			index_depth--;
 			return;
 		}
@@ -396,7 +395,7 @@ struct Checker {
 			break;
 		case K::Ternary: ex(n->x, true); ex(n->y, true); ex(n->z, true); break;
 		case K::Binary:
-			if (is_cmp(n) && (is_cmp(n->x) || is_cmp(n->y)))
+			if (is_cmp(n) && ((is_cmp(n->x) && !n->x->paren) || (is_cmp(n->y) && !n->y->paren)))
 				err(n, "comparisons do not chain: write a < b && b < c");
 			ex(n->x, true); ex(n->y, true);
 			break;
@@ -428,6 +427,11 @@ struct Checker {
 			break;
 		}
 		case K::Method: {
+			if (n->s2 == "range") {   /* x[a..b], desugared: the standard library's from and first, LAST is x's last position */
+				ex(n->x, true);
+				index_depth++; args(n); index_depth--;
+				break;
+			}
 			if (Node *fn = func(n->s)) call_edge(fn);
 			else if (!is_builtin(n->s)) { if (!quiet_unknown) err(n, "unknown function '" + n->s + "' (x." + n->s + "(...) means " + n->s + "(x, ...))"); }
 			bool kc = !func(n->s) && keyed_consumers.count(n->s);

@@ -13,14 +13,14 @@ causal(s, i, j) => i == j ? (range(2).unsqueeze(1) >= range(2).unsqueeze(0) ? s 
 flash(q: [n, d], k: [m, d], v: [m, d]) => foreach (q.tiles(2) as i => qt) {
     let s = { m: -inf, l: 0, acc: zeros([2, d]) };
     foreach (zip(k.tiles(2), v.tiles(2)) as j => [kt, vt]) merge (s: (a, b) => {
-        let m = max(a.m, b.m);
+        let m = maximum(a.m, b.m);
         let ca = rescale(a.m, m);
         let cb = rescale(b.m, m);
         { m: m, l: a.l * ca + b.l * cb, acc: a.acc * ca + b.acc * cb }
     }) {
         if (j <= i) {
             let scores = causal(qt @ kt.T / sqrt(d), i, j);
-            let m = max(s.m, max(scores, axis: -1, keepdims: true));
+            let m = maximum(s.m, max(scores, axis: -1, keepdims: true));
             let p = exp(scores - m);
             let c = rescale(s.m, m);
             s = { m: m, l: s.l * c + sum(p, axis: -1, keepdims: true), acc: s.acc * c + p @ vt };

@@ -36,8 +36,9 @@
 #   named_arg   name, value                   mean(x, axis: -1)
 #   method      receiver, name, args          x.f(a) means f(x, a)
 #   field       object, name                  x.T, s.m
-#   index       tensor, items                 items: list of at / slice / ellipsis
-#   at          expr        slice  start, stop, step        ellipsis
+#   index       tensor, items                 items: list of at / range / ellipsis
+#   at          expr        range  start, stop (a..b: half-open, b excluded)        ellipsis
+#   paren       expr                          ( e ): kept so that (a < b) < c is not a chain
 #   number      text        string text      bool   value (true/false)        name   name        last   (LAST)
 #   array       items       record fields (list of field_init: name, value)
 #
@@ -154,12 +155,11 @@ Arg "an argument"
     | Expr
 
 Indices "an index" = Index ...(COMMA Index)* COMMA?
-Index "an index or slice"
+Index "an index or range"
     = "..." <? return ['kind' => 'ellipsis', 'line' => $_line, 'col' => $_column]; ?>
-    | start:Expr? _ COLON _ stop:Expr? step:SliceStep?
-        <? return ['kind' => 'slice', 'start' => $start, 'stop' => $stop, 'step' => $step, 'line' => $_line, 'col' => $_column]; ?>
+    | start:Expr _ ".." !"." @ _ stop:Expr
+        <? return ['kind' => 'range', 'start' => $start, 'stop' => $stop, 'line' => $_line, 'col' => $_column]; ?>
     | expr:Expr <? return ['kind' => 'at', 'expr' => $expr, 'line' => $_line, 'col' => $_column]; ?>
-SliceStep "a slice step" = _ COLON _ Expr?
 
 Primary "a value"
     = text:Number      <? return ['kind' => 'number', 'text' => $text, 'line' => $_line, 'col' => $_column]; ?>
@@ -172,7 +172,8 @@ Primary "a value"
         <? return ['kind' => 'array', 'items' => $items, 'line' => $_line, 'col' => $_column]; ?>
     | Record
     | Block
-    | LP _ Assign _ RP
+    | LP _ expr:Assign _ RP
+        <? return ['kind' => 'paren', 'expr' => $expr, 'line' => $_line, 'col' => $_column]; ?>
     | KW_LAST          <? return ['kind' => 'last', 'line' => $_line, 'col' => $_column]; ?>
     | name:Ident       <? return ['kind' => 'name', 'name' => $name, 'line' => $_line, 'col' => $_column]; ?>
 

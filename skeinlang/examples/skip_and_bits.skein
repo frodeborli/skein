@@ -4,9 +4,9 @@ use "transformer.skein";
 use "layers.skein" { swiGlu, myNorm };
 let scale = 0.5;
 choose(data) => foreach (data as x) { if (x > 5) { yield x * 2; } };
-unpack(packed: u8[n], s: f32) => foreach (packed as b) { yield (b & 15) - 8; yield (b >> 4) - 8; } * s;
+unpack(packed: u8[n], s: f32) => foreach (packed as b) { yield i8(b & 15) - 8; yield i8(b >> 4) - 8; } * s;
 (x: f32[8, ?, 16], idx: int[m]) => {
-    let picked = x[idx[0], 1:3, ::2, ...];
+    let picked = x[idx[0]][1..3].step(2, axis: 1);
     let flag = picked & 0x0F == 0 && !(x[0] < 1) || -x ** 2 >= ~x;
-    flag ? picked : x[:, -1]
+    flag ? picked : x[..., LAST]
 }

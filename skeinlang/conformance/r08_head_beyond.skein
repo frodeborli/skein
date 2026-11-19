@@ -1,6 +1,0 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// head(n) beyond the length is an error (head and tail do not clamp; first and last do)
-//! error run 5:9 head(5) of an axis of length 3
-skein 1;
-f(x) => x.head(5);
-f(f32([1, 2, 3]))
