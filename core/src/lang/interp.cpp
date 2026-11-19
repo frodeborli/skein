@@ -258,7 +258,7 @@ struct Interp {
 	std::vector<std::string> active_names;
 	/* a nest's yields: plain (each one value, or, spread[k] > 0, a statement loop's yields passed on: spread[k] values stacked on its first
 	 * axis), their masks, keyed yields */
-	struct Collector { std::vector<Value> plain; std::vector<Ten> masks; std::vector<int64_t> spread; std::vector<KeyedItem> keyed; };
+	struct Collector { std::vector<Value> plain; std::vector<Ten> masks; std::vector<int64_t> spread; std::vector<Node *> ats; std::vector<KeyedItem> keyed; };
 	std::vector<Collector *> collectors;
 
 	/* lowering (RunOptions::lower): the program built as one graph of libskein expressions, then run on a backend */
@@ -1639,6 +1639,7 @@ struct Interp {
 
 	struct LoopOut {
 		std::vector<Value> yields;
+		std::vector<Node *> yield_ats;   /* (each yield's statement) */
 		std::vector<KeyedItem> keyed;
 		Ten written;                   /* & loops over a tensor view: the source's root after the write-backs */
 		std::vector<Value> arr_written;   /* & loops over an array: its elements after the loop */
@@ -1679,8 +1680,8 @@ struct Interp {
 		for (const KeyedItem &it : col.keyed) out.keyed.push_back(it);
 		col.keyed.clear();
 		for (size_t k = 0; k < col.plain.size(); k++) {   /* (a statement loop's yields passed on: one value each) */
-			if (!col.spread[k]) { out.yields.push_back(col.plain[k]); continue; }
-			for (int64_t i = 0; i < col.spread[k]; i++) out.yields.push_back(Value::tensor(element_any(col.plain[k].ten, i)));
+			if (!col.spread[k]) { out.yields.push_back(col.plain[k]); out.yield_ats.push_back(col.ats[k]); continue; }
+			for (int64_t i = 0; i < col.spread[k]; i++) { out.yields.push_back(Value::tensor(element_any(col.plain[k].ten, i))); out.yield_ats.push_back(col.ats[k]); }
 		}
 		for (auto &s : n->state) { Value *v = env.find(s.name); out.state.push_back(v ? *v : Value()); }
 		return out;
@@ -1877,7 +1878,7 @@ struct Interp {
 		if (n->passes) return Value();
 		if (n->yields == 2) { Value k; k.t = Value::Keyed; k.keyed = std::make_shared<const std::vector<KeyedItem>>(out.keyed); return k; }
 		if (n->yields == 0) return Value();
-		return stack_yields(n, out.yields, srcv);
+		return stack_yields(n, out.yields, srcv, &out.yield_ats);
 	}
 
 	/* `sequential` with only integer reductions as state: exact in any order, so it has no effect (a build error: the dtypes are known now) */
@@ -1918,15 +1919,32 @@ struct Interp {
 			return;
 		}
 		if (n->yields == 0 || col.plain.empty()) return;
-		Value st = stack_loop(n, col.plain, col.masks, col.spread, D, N, srcv);
+		Value st = stack_loop(n, col.plain, col.masks, col.spread, D, N, srcv, &col.ats);
 		Ten mk;
 		if (st.ten.mask) { mk = of_expr(st.ten.mask, D); st.ten.mask = Ref(); }
 		out->plain.push_back(st);
 		out->masks.push_back(mk);
 		out->spread.push_back(st.ten.shape[0]);
+		out->ats.push_back(col.ats.empty() ? n : col.ats[0]);
 	}
 
-	Value stack_yields(Node *n, const std::vector<Value> &ys, const Value &srcv)
+	/* two yields that do not fit one shape (one yield shape per expression foreach: its own and those its statement loops pass on) */
+	[[noreturn]] void yield_mismatch(Node *n, const std::vector<Node *> *ats, size_t a, size_t b, const std::string &what)
+	{
+		std::string pa, pb;
+		if (ats && a < ats->size() && b < ats->size() && (*ats)[a] && (*ats)[b]) { pa = " (the yield at " + std::to_string((*ats)[a]->line) + ":" + std::to_string((*ats)[a]->col) + ")"; pb = " (the yield at " + std::to_string((*ats)[b]->line) + ":" + std::to_string((*ats)[b]->col) + ")"; }
+		std::string m = what;
+		size_t q = m.find('\x01'); if (q != std::string::npos) m.replace(q, 1, pa);
+		q = m.find('\x02'); if (q != std::string::npos) m.replace(q, 1, pb);
+		fail("build", ats && b < ats->size() && (*ats)[b] ? (*ats)[b] : n, m + "; every yield that reaches one foreach has one shape and dtype");
+	}
+	static std::string rec_shape(const Value &v)
+	{
+		std::string r = "{";
+		for (auto &f : *v.rec) r += (r.size() > 1 ? ", " : " ") + f.first + ": " + (f.second.t == Value::Tensor ? std::string(dt_short(f.second.ten.dt)) + shape_str(f.second.ten.shape) : kind_name(f.second));
+		return r + " }";
+	}
+	Value stack_yields(Node *n, const std::vector<Value> &ys, const Value &srcv, const std::vector<Node *> *ats = nullptr)
 	{
 		if (ys.empty()) {   /* nothing yielded: an empty tensor (shape [0], the source's dtype; the element's shape is not known) */
 			int dt = srcv.t == Value::Tensor ? srcv.ten.dt : SK_FLOAT64;
@@ -1935,22 +1953,32 @@ struct Interp {
 		bool tensors = true;
 		for (const Value &y : ys) if (y.t != Value::Tensor && !y.weak()) tensors = false;
 		if (!tensors) {
-			for (const Value &y : ys) if (y.t == Value::Tensor || y.weak()) fail("build", n, "the loop yields both tensors and " + std::string(kind_name(y.t == Value::Tensor || y.weak() ? ys[0] : y)) + "s");
+			for (size_t k = 0; k < ys.size(); k++) if (ys[k].t == Value::Tensor || ys[k].weak()) {
+				size_t o = 0; while (o < ys.size() && (ys[o].t == Value::Tensor || ys[o].weak())) o++;
+				yield_mismatch(n, ats, o, k, std::string(kind_name(ys[o])) + "\x01 and a tensor\x02 yielded into one foreach");
+			}
+			for (size_t k = 1; k < ys.size(); k++) {   /* records: the same fields, each of one shape and dtype */
+				if (ys[k].t != ys[0].t) yield_mismatch(n, ats, 0, k, std::string(kind_name(ys[0])) + "\x01 and " + kind_name(ys[k]) + "\x02 yielded into one foreach");
+				if (ys[k].t == Value::Rec && rec_shape(ys[k]) != rec_shape(ys[0])) yield_mismatch(n, ats, 0, k, "records of different fields or shapes, " + rec_shape(ys[0]) + "\x01 and " + rec_shape(ys[k]) + "\x02, yielded into one foreach");
+			}
 			return Value::array(ys);
 		}
 		int dt = -1, weakk = 0;
 		std::vector<int64_t> eshape;
 		bool have = false;
-		for (const Value &y : ys) {
+		size_t first = 0;
+		for (size_t k = 0; k < ys.size(); k++) {
+			const Value &y = ys[k];
 			if (y.t == Value::Tensor) {
-				if (dt >= 0 && y.ten.dt != dt) fail("build", n, std::string("the loop yields values of different dtypes: ") + dt_short(dt) + " and " + dt_short(y.ten.dt));
+				if (dt >= 0 && y.ten.dt != dt) yield_mismatch(n, ats, first, k, std::string("yields of different dtypes, ") + dt_short(dt) + "\x01 and " + dt_short(y.ten.dt) + "\x02");
+				if (have && y.ten.shape != eshape) yield_mismatch(n, ats, first, k, "yields of different shapes, " + shape_str(eshape) + "\x01 and " + shape_str(y.ten.shape) + "\x02");
+				if (!have) first = k;
 				dt = y.ten.dt;
-				if (have && y.ten.shape != eshape) fail("build", n, "the loop yields values of different shapes: " + shape_str(eshape) + " and " + shape_str(y.ten.shape));
 				eshape = y.ten.shape; have = true;
 			} else weakk = std::max(weakk, y.t == Value::Boolw ? 1 : y.isint ? 2 : 3);
 		}
 		if (dt < 0) dt = weakk == 1 ? SK_BOOL : weakk == 2 ? SK_INT64 : SK_FLOAT64;
-		if (have && !eshape.empty()) for (const Value &y : ys) if (y.weak()) fail("build", n, "the loop yields numbers and tensors of shape " + shape_str(eshape));
+		if (have && !eshape.empty()) for (size_t k = 0; k < ys.size(); k++) if (ys[k].weak()) yield_mismatch(n, ats, first, k, "yields of different shapes, " + shape_str(eshape) + "\x01 and a number ([])\x02");
 		std::vector<Ten> parts;
 		bool syms = false;
 		for (const Value &y : ys) { parts.push_back(conform(n, y, dt, eshape, "a yielded value")); if (parts.back().sym) syms = true; }
@@ -1993,7 +2021,7 @@ struct Interp {
 				else if (k.t == Value::Tensor && k.ten.shape.empty() && is_int(k.ten.dt)) key = geti(k.ten, 0);
 				else fail("build", s->y, "a key must be an integer, got " + describe(k));
 				collectors.back()->keyed.push_back({ key, v, s, k, mask });
-			} else { collectors.back()->plain.push_back(v); collectors.back()->masks.push_back(mask); collectors.back()->spread.push_back(0); }
+			} else { collectors.back()->plain.push_back(v); collectors.back()->masks.push_back(mask); collectors.back()->spread.push_back(0); collectors.back()->ats.push_back(s); }
 			break;
 		}
 		case K::ExprStmt: eval(s->x, env); break;
@@ -2567,24 +2595,27 @@ struct Interp {
 
 	/* the yields of a loop: per statement k (in order) a value with the loop axis D (size N) or the loop axes of the scan, stacked into
 	 * [.., N * k, element] (the element's yields next to each other); masks make it a selection whose length depends on the data */
-	Value stack_loop(Node *n, const std::vector<Value> &ys, const std::vector<Ten> &masks, const std::vector<int64_t> &spread, size_t D, int64_t N, const Value &srcv)
+	Value stack_loop(Node *n, const std::vector<Value> &ys, const std::vector<Ten> &masks, const std::vector<int64_t> &spread, size_t D, int64_t N, const Value &srcv,
+	                 const std::vector<Node *> *ats = nullptr)
 	{
 		if (N == 0 || ys.empty()) return Value::tensor(to_sym(make(source_dt(srcv), { 0 })));
 		int dt = -1, weakk = 0;
 		std::vector<int64_t> eshape;
 		bool have = false;
 		auto sp = [&](size_t k) { return k < spread.size() ? spread[k] : 0; };   /* (a statement loop's yields: [count, element]) */
+		size_t first = 0;
 		for (size_t k = 0; k < ys.size(); k++) {
 			const Value &y = ys[k];
 			if (y.t == Value::Tensor && !y.ten.weak) {
-				if (dt >= 0 && y.ten.dt != dt) fail("build", n, std::string("the loop yields values of different dtypes: ") + dt_short(dt) + " and " + dt_short(y.ten.dt));
-				dt = y.ten.dt;
+				if (dt >= 0 && y.ten.dt != dt) yield_mismatch(n, ats, first, k, std::string("yields of different dtypes, ") + dt_short(dt) + "\x01 and " + dt_short(y.ten.dt) + "\x02");
 				std::vector<int64_t> es = sp(k) ? std::vector<int64_t>(y.ten.shape.begin() + 1, y.ten.shape.end()) : y.ten.shape;
-				if (have && es != eshape) fail("build", n, "the loop yields values of different shapes: " + shape_str(eshape) + " and " + shape_str(es));
+				if (have && es != eshape) yield_mismatch(n, ats, first, k, "yields of different shapes, " + shape_str(eshape) + "\x01 and " + shape_str(es) + "\x02");
+				if (!have) first = k;
+				dt = y.ten.dt;
 				eshape = es; have = true;
 			} else if (y.t == Value::Tensor) weakk = std::max(weakk, y.ten.dt == SK_BOOL ? 1 : is_int(y.ten.dt) ? 2 : 3);
 			else if (y.weak()) weakk = std::max(weakk, y.t == Value::Boolw ? 1 : y.isint ? 2 : 3);
-			else not_lowered(n, std::string("a loop over a tensor that yields ") + kind_name(y) + "s");
+			else not_lowered(n, std::string("a loop over a tensor that yields ") + kind_name(y));
 		}
 		if (dt < 0) dt = weakk == 1 ? SK_BOOL : weakk == 2 ? SK_INT64 : SK_FLOAT64;
 		std::vector<int64_t> bt(D + 1, 1);
@@ -2662,7 +2693,7 @@ struct Interp {
 		if (n->passes) { pass_on(n, col, D, N, srcv); return Value(); }
 		if (n->yields == 2) { Value k; k.t = Value::Keyed; k.keyed = std::make_shared<const std::vector<KeyedItem>>(col.keyed); return k; }
 		if (n->yields == 0) return Value();
-		return stack_loop(n, col.plain, col.masks, col.spread, D, N, srcv);
+		return stack_loop(n, col.plain, col.masks, col.spread, D, N, srcv, &col.ats);
 	}
 
 	/* the variables a body assigns (its targets' names; & sources) */
@@ -2765,7 +2796,7 @@ struct Interp {
 			if (v.t == Value::Tensor && !v.ten.weak) return v.ten;
 			if (v.weak()) return to_sym(materialise(v));
 			if (v.t == Value::Tensor) return v.ten;
-			not_lowered(n, std::string("a loop over a tensor that yields ") + kind_name(v) + "s");
+			not_lowered(n, std::string("a loop over a tensor that yields ") + kind_name(v));
 			(void)k;
 		};
 		for (size_t k = 0; k < ny; k++) { Ten t = y_type(k, col0.plain[k]); ydt[k] = t.dt; yshape[k] = t.shape; yv[k] = first_row(t); ym[k] = first_row(col0.masks[k].sym ? col0.masks[k] : bool_true()); }
@@ -2932,9 +2963,9 @@ struct Interp {
 		Collector col;
 		bool any_mask = body_masked;
 		for (size_t k = 0; k < ny; k++) if (col0.masks[k].sym) any_mask = true;
-		for (size_t k = 0; k < ny; k++) { col.plain.push_back(Value::tensor(as_loop(yv[k]))); col.masks.push_back(any_mask ? as_loop(ym[k]) : Ten()); col.spread.push_back(col0.spread[k]); }
+		for (size_t k = 0; k < ny; k++) { col.plain.push_back(Value::tensor(as_loop(yv[k]))); col.masks.push_back(any_mask ? as_loop(ym[k]) : Ten()); col.spread.push_back(col0.spread[k]); col.ats.push_back(col0.ats[k]); }
 		if (n->passes) { pass_on(n, col, D, N, srcv); return Value(); }
-		return stack_loop(n, col.plain, col.masks, col.spread, D, N, srcv);
+		return stack_loop(n, col.plain, col.masks, col.spread, D, N, srcv, &col.ats);
 	}
 
 	/* ---- keyed yields: .sum(n) scatter_add, .max(n), .min(n) scatter_max, scatter_min into their identity, .put(n) set_rows (checked) ---- */

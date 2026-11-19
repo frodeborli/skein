@@ -11,7 +11,7 @@
  *     of a `&` loop inside it; to an outer variable from a function or lambda;
  *   - foreach: state in a parallel loop that is neither a reduction (recognised from its shape: s op= e, s = s op e, s = maximum(s, e),
  *     s = maximum(s, e), if (e > s) { s = e; } ..., e not reading s and s read nowhere else in the loop) nor named in a merge rule; `sequential` that
- *     certainly has no effect; yields at two levels of one nest, unkeyed and keyed yields mixed; keyed yields not consumed by
+ *     certainly has no effect; unkeyed and keyed yields mixed in one nest; keyed yields not consumed by
  *     .sum/.max/.min/.put(n); a loop without yield used as a value; yields that go nowhere; `yield` outside a foreach body; `&` on
  *     something that is not a variable or a view of one;
  *   - expressions: comparison chains; a predicate in brackets; an `if` without `else` used as a value; unknown dtypes in annotations;
@@ -109,7 +109,7 @@ struct LoopInfo {
 struct Nest {
 	Node *root;
 	bool orphan = false;          /* a statement loop with no loop around it: its yields would go nowhere */
-	Node *level = nullptr;        /* the loop where the nest's yields are */
+	Node *level = nullptr;        /* the loop of the nest's first yield */
 	Node *first_yield = nullptr;
 	int kind = 0;
 	std::vector<Node *> chain;    /* the loops of the nest around the code being checked, outermost first */
@@ -564,9 +564,8 @@ struct Checker {
 			if (!t) { err(s, "yield outside a foreach body"); break; }
 			int kind = s->y ? 2 : 1;
 			Node *here = t->chain.back();
+			/* (yields at several levels of a nest interleave in program order; their one shape is checked when building) */
 			if (!t->level) { t->level = here; t->kind = kind; t->first_yield = s; }
-			else if (t->level != here)
-				err(s, "yields at two levels of one loop nest: in the loop at " + at(t->level) + " and in the loop at " + at(here) + " (a foreach used as a statement passes its yields to the enclosing loop, flattened; yield at one level, or use the inner loop's value)");
 			else if (t->kind != kind) err(s, "unkeyed and keyed yields are mixed in one loop nest (the loop at " + at(t->root) + ")");
 			for (Node *l : t->chain) l->yields = kind;
 			break;

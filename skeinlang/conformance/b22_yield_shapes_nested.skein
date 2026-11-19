@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a yield of the expression foreach and one a statement loop passes on, of different shapes: an error naming both
+//! error build 6:62 yields of different shapes, [2, 5] (the yield at 6:31) and [5] (the yield at 6:62)
+skein 1;
+f(x) {
+    foreach (x as l1) { yield l1; foreach (l1 as l2) { yield l2; } }
+}
+f(zeros([2, 2, 5], dtype: f32))

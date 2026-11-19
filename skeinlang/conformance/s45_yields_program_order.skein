@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// one yield shape per expression foreach: its own yields and those its statement loops pass on interleave in program order, as a
+// generator's do. For a (2, 2, 5) tensor: per l1, its last row, then its rows: (6, 5). Numbers yield as shape [] beside 0-d values
+//! input x = np.arange(20.0, dtype=np.float32).reshape(2, 2, 5)
+//! expect s = np.concatenate([np.stack([l1[-1], *l1]) for l1 in x])
+//! expect n = np.concatenate([np.concatenate([[1.0], l1.reshape(-1), [2.0]]) for l1 in x]).astype(np.float32)
+skein 1;
+x => {
+    let s = foreach (x as l1) { yield l1.lastElement(); foreach (l1 as l2) { yield l2; } };
+    let n = foreach (x as l1) { yield 1; foreach (l1 as l2) { foreach (l2 as v) { yield v; } } yield 2; };
+    { s: s, n: n }
+}

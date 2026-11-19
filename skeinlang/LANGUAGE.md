@@ -208,8 +208,14 @@ The body is always a block. A `foreach` produces exactly what it yields:
     it, flattened: two statement levels of 2 and 3 elements with `yield x[i][j].last(2);` inside give shape `(6, 2)` at the expression
     foreach. An expression foreach with its statement loops inside is one **nest**; an expression foreach inside another starts a nest of
     its own.
-  - Within one nest, yields come from one level only; yields at two levels are a load error naming both. Keyed yields pass outward the
-    same way.
+  - **One yield shape per expression foreach.** Every yield that reaches it, from its own body or passed up by statement loops at any
+    depth, gives a value of one shape and dtype (records: the same fields, each of one shape and dtype). Plain numbers count as shape `[]`
+    and take their dtype from the other yields, as weak numbers do elsewhere. A mismatch is an error naming two of the yields, with
+    their positions and shapes.
+  - The result is in **program order**: yields from different levels interleave as they run, as a generator's do. For a `(2, 2, 5)`
+    tensor, `let s = foreach (t as l1) { yield l1.lastElement(); foreach (l1 as l2) { yield l2; } };` is `(6, 5)`: per `l1`, its last row,
+    then its rows. Lowered, each outer element's yields are concatenated in program order, then reshaped.
+  - Keyed yields pass outward the same way; unkeyed and keyed yields in one nest are a load error.
   - An expression foreach whose nest yields nothing is a load error ("this foreach is used as a value but yields nothing").
   - A statement foreach with no expression foreach around it must not yield, directly or through statement loops inside it: a load
     error ("these yields go nowhere: … use it as a value (let s = foreach …) or remove the yields").
