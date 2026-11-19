@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kitchen_sink.skein section 7, ranges: the end included when on the grid, the step's sign alone gives the direction, to below arithmetic,
+// range(n) from std.skein, linspace with its count and dtype
+//! expect = {"r0": np.arange(11), "r2": np.arange(0, 11, 2), "r3": np.array([10, 7, 4, 1]), "r4": np.zeros(0, dtype=np.int64), "r5": np.arange(3), "r6": np.array([0, 3, 6, 9]), "rg": np.arange(4), "lin": np.linspace(0.0, 1.0, 11).astype(np.float32)}
+skein 1;
+{ r0: 0 to 10, r2: 0 to 10 step 2, r3: 10 to 1 step -3, r4: 10 to 1, r5: 0 to 3 - 1, r6: 0 to 10 step 3, rg: range(4), lin: linspace(0.0, 1.0, 11, f32) }

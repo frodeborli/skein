@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kitchen_sink.skein section 8, indexing and views: one integer per bracket, an integer tensor (a range: a view; a list: a gather),
+// writing through brackets, the reading forms (clamping at the far end), .shape and .dtype, length(), transpose(), reshape with ?,
+// permute, concat, reverse, compress, unsqueeze, broadcastTo, lastElement(axis:), two-bracket writes. (t[0 to 4 step 2] = 1.0, an
+// assignment broadcasting to a selection, is pending)
+//! input t = rng.standard_normal((5, 4, 3)).astype(np.float32)
+//! expect = {"row": t[0], "el": t[0, 1, 2], "rows": t[0:3], "picks": t[[4, 0, 0]], "w0": np.zeros((4, 3), dtype=np.float32), "v1": t[:2], "v2": t[-2:], "v3": t[3:], "v4": t[1:3], "v5": t[::2], "v6": t[:, :, 1], "v7": t[:, 0:2], "f99": t, "e99": t[5:], "fe": t[0], "le": t[-1], "shp": np.array([5, 4, 3]), "isf32": np.bool_(True), "rank": np.int64(3), "tt": np.zeros((3, 2), dtype=np.float32), "rs": t.reshape(20, 3), "pm": np.transpose(t, (2, 0, 1)), "ct": np.concatenate([np.zeros((2, 3), dtype=np.float32), np.ones((1, 3), dtype=np.float32)]), "rv": t[::-1], "win": t[1:4], "col": np.zeros((6, 1), dtype=np.float32), "bc": np.zeros((3, 6), dtype=np.float32), "lastCol": t[:, :, -1], "g": np.where(np.arange(12).reshape(3, 4) == 6, 5.0, 0.0).astype(np.float32)}
+skein 1;
+(t) => {
+    let row = t[0];
+    let el = t[0][1][2];
+    let rows = t[0 to 2];
+    let picks = t[[4, 0, 0]];
+    let w = t;
+    w[0] = zeros([4, 3], f32);
+    let g = zeros([3, 4], f32);
+    g[1][2] = 5.0;
+    { row: row, el: el, rows: rows, picks: picks, w0: w[0], v1: t.first(2), v2: t.last(2), v3: t.from(3), v4: t.slice(1, 2), v5: t.step(2),
+      v6: t.take(1, axis: 2), v7: t.slice(0, 2, axis: 1), f99: t.first(99), e99: t.from(99), fe: t.firstElement(), le: t.lastElement(),
+      shp: t.shape, isf32: t.dtype == f32, rank: length(t.shape), tt: zeros([2, 3], f32).transpose(), rs: reshape(t, [?, 3]),
+      pm: permute(t, [2, 0, 1]), ct: concat([zeros([2, 3], f32), ones([1, 3], f32)], axis: 0), rv: t.reverse(), win: t.from(1).first(3),
+      col: zeros([6], f32).unsqueeze(1), bc: zeros([6], f32).broadcastTo([3, 6]), lastCol: t.lastElement(axis: 2), g: g }
+}

@@ -1,0 +1,8 @@
+output s1 i64 0 : 6
+output s2 i64 0 : 6
+output s3 f32 1 4 : 0.25 0.25 0.25 0.25
+output sc f64 0 : 5.0
+output sl f64 1 2 : 0.5 0.5
+output t i64 0 : 9
+output cl i64 0 : 4
+output ab i64 0 : 11

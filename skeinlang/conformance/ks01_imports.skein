@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kitchen_sink.skein section 1, imports: a wildcard use (its names sit just outside the file's scope: a local declaration shadows them),
+// an explicit use (its names are declarations here: l65), private names (l10, l11)
+//! expect = {"n": np.array([0.25, 0.75]), "r": np.array([4.0, 8.0], dtype=np.float32), "own": np.int64(7)}
+skein 1;
+use "lib/layers.skein";
+use "lib/rotary.skein" ropeScaled, ropeFactors;
+{ n: normalised([1.0, 3.0]), r: ropeScaled(f32([1, 2]), 2.0), own: { let normalised = 7; normalised } }   // (a local declaration shadows the wildcard's)

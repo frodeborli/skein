@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kitchen_sink.skein's rotary.skein (ks01, ks13): names imported one by one
+skein 1;
+ropeFactors(x) => zerosLike(x) + 2;
+ropeScaled(x, s) => x * ropeFactors(x) * s;
+ropeOther(x) => x;

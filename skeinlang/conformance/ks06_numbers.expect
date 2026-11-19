@@ -1,0 +1,14 @@
+output ar i64 0 : 12
+output iq i64 0 : 3
+output bits i64 0 : 13
+output flip i64 1 2 : -2 -3
+output pw i64 0 : 1024
+output md i64 0 : -1
+output hex i64 0 : 255
+output million i64 0 : 1000000
+output mm f32 2 2 4 : 3.0 3.0 3.0 3.0 3.0 3.0 3.0 3.0
+output cmp bool 1 3 : 1 0 0
+output logic bool 1 3 : 0 0 1
+output tern f32 1 3 : 0.0 2.0 0.0
+output inf1 f64 0 : -inf
+output q i64 0 : -1

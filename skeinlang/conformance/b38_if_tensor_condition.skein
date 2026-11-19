@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a Bool tensor as the condition of if is an error: a tensor has no truth value (round 76)
+//! error build 5:5 a tensor has no truth value: use all(), any() or ?:
+skein 1;
+if (f32([1, 2]) > 0) { 1 } else { 2 }

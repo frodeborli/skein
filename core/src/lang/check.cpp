@@ -38,7 +38,7 @@ static const std::set<std::string> &builtins()
 		/* reductions (and, with a keyed foreach, its reduction by key) */
 		"sum", "max", "min", "mean", "prod", "put", "argmax", "argmin",
 		/* construction */
-		"zeros", "zip", "bitcast", "#count", "equals", "assert", "keys",
+		"zeros", "zip", "bitcast", "#count", "equals", "assert", "keys", "topk",
 		/* selections and views (along an axis: the first by default) */
 		"take", "scatter", "slice", "length", "transpose", "rows", "columns", "tiles", "first", "last", "from", "firstElement", "lastElement",
 		"reverse", "step", "unsqueeze", "compress", "broadcastTo", "reshape", "permute", "concat",

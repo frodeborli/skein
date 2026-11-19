@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kitchen_sink.skein section 14, build-time recursion: flatten as the kitchen sink writes it (a function sees its own name; each call
+// shrinks the rank)
+//! input x = rng.standard_normal((2, 3, 4)).astype(np.float32)
+//! expect = {"f": x.reshape(-1), "one": x[0, 0, :1]}
+skein 1;
+flatten(x) {
+    if (length(x.shape) == 0) {
+        [x]
+    } else if (length(x.shape) == 1) {
+        x
+    } else {
+        foreach (x as sub) {
+            foreach (flatten(sub) as v) { yield v; }
+        }
+    }
+}
+(x) => { f: flatten(x), one: flatten(x[0][0][0]) }

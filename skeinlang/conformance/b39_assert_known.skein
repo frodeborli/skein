@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// assert(cond, msg) with a condition known when building fails when building (round 76)
+//! error build 5:1 xs must be 1-d
+skein 1;
+assert(length(zeros([2, 2], f32).shape) == 1, "xs must be 1-d")

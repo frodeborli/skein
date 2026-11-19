@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kitchen_sink.skein section 13, reductions and the standard library: axis: (one, several, none), prod, argmax/argmin of 1-axis tensors
+// (per row by a foreach), maximum, all/any (of nothing too), equals, assert, rounding, fma, sort, topk, use inside a function, SkeinLang
+// definitions beside the named operations
+//! input xs = np.array([0.5, 6.0, -2.0, 7.0, 1.5, 3.0], dtype=np.float32)
+//! input mat = rng.standard_normal((3, 4)).astype(np.float32)
+//! expect = {"sm": mat.sum(0), "mx": mat.max(), "mn": mat.mean(1), "pr": np.int64(6), "am": np.int64(3), "ai": np.int64(2), "perRow": mat.argmax(1), "perCol": mat.argmax(0), "el1": np.maximum(xs, 1).astype(np.float32), "al": np.bool_(False), "an": np.bool_(True), "allNone": np.bool_(True), "anyNone": np.bool_(False), "same": np.bool_(True), "differ": np.bool_(False), "ks": np.float32(xs.sum(dtype=np.float32)), "tot": np.float32(mat.sum(dtype=np.float32)), "rd": (np.round(xs) + np.floor(xs) + np.ceil(xs) + np.trunc(xs)).astype(np.float32), "srt": np.sort(xs), "topv": np.array([7.0, 6.0], dtype=np.float32), "topi": np.array([3, 1]), "rot": (xs * 2).astype(np.float32), "silu": (xs / (1 + np.exp(-xs.astype(np.float64)))).astype(np.float32), "rms": (mat / np.sqrt((mat.astype(np.float64) ** 2).mean(1, keepdims=True) + 1e-6)).astype(np.float32)}
+//! tol 1e-5
+skein 1;
+withRotary(x) {
+    use "lib/rotary.skein" ropeFactors;
+    x * ropeFactors(x)
+}
+silu2(x) => x * sigmoid(x);
+rmsNorm2(x: [n, d], weight: [d], eps = 1e-6) =>
+    x * (1 / sqrt(mean(x * x, axis: 1, keepdims: true) + eps)) * weight;
+(xs, mat) => {
+    assert(length(xs.shape) == 1, "xs must be 1-d");
+    let top = topk(xs, 2);
+    { sm: sum(mat, axis: 0), mx: max(mat), mn: mean(mat, axis: 1), pr: prod(i64([1, 2, 3])), am: argmax(xs), ai: argmin(xs),
+      perRow: foreach (mat as row) => row.argmax(), perCol: foreach (mat.transpose() as col) => col.argmax(), el1: maximum(xs, f32(ones([6], f32))),
+      al: all(xs > 0), an: any(xs > 0), allNone: all([]), anyNone: any([]), same: equals(xs, xs), differ: xs.equals(xs + 1),
+      ks: xs.sum(axis: 0), tot: sum(mat, axis: [0, 1]), rd: round(xs) + floor(xs) + ceil(xs) + trunc(xs), srt: sort(xs),
+      topv: top.values, topi: top.indices, rot: withRotary(xs), silu: silu2(xs), rms: rmsNorm2(mat, ones([4], f32)) }
+}

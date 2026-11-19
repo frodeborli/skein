@@ -35,6 +35,9 @@ zerosLike(t) => where((t == t) | (t != t), 0, t);
 full(shape, value, dtype) => zeros(shape, dtype) + value;
 ones(shape, dtype) => full(shape, 1, dtype);
 
+// x (1-axis) in ascending order (NaN last), over the primitive topk
+sort(x) => topk(x, length(x), largest: false).values;
+
 // flatten, unflatten and reshape (round 76), in SkeinLang by build-time recursion; lowered, each is the C reshape (a fast path: the
 // conformance suite runs it against these definitions, interpreted)
 // x's elements in row-major order along one axis (a 0-d x: one element); the recursion shrinks the rank

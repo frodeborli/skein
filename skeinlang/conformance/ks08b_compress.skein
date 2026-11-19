@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kitchen_sink.skein section 8: compress, the elements where a mask holds (not lowered yet when the mask comes from the data)
+//! input p = np.array([0.0, 2.0, -1.0], dtype=np.float32)
+//! expect = np.array([2.0], dtype=np.float32)
+skein 1;
+(p) => p.compress(p > 0)

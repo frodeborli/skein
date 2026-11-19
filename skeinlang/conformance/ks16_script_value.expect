@@ -1,0 +1,4 @@
+input tokens i64 1 4 : 3 1 4 1
+input scale f32 0 : 0.5
+output next i64 0 : 2
+output positions i64 1 4 : 0 1 2 3

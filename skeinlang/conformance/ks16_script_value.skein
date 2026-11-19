@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kitchen_sink.skein section 16, the script's value: a top-level lambda is the entry point, its inputs named and annotated
+//! input tokens = np.array([3, 1, 4, 1], dtype=np.int64)
+//! input scale = np.float32(0.5)
+//! expect = {"next": np.int64(2), "positions": np.arange(4)}
+skein 1;
+(tokens: i64[t], scale: f32) => {
+    let pos = 0 to t - 1;
+    { next: argmax(f32(tokens) * scale), positions: pos }
+}

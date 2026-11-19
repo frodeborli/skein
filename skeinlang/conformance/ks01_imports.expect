@@ -1,0 +1,3 @@
+output n f64 1 2 : 0.25 0.75
+output r f32 1 2 : 4.0 8.0
+output own i64 0 : 7

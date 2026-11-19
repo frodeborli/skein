@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kitchen_sink.skein section 2, values, let and assignment: compound and chained assignment, assignment as an expression, records copied
+// by value, reserved words as field names
+//! expect = {"count": np.int64(2), "a": np.int64(3), "b": np.int64(2), "c": np.bool_(True), "m": np.int64(1), "mc": np.int64(5), "k": np.bool_(True)}
+skein 1;
+let eps = 1e-6;
+let count = 0;
+count = count + 1;
+count += 1;
+let a = 0;
+let b = 0;
+a = b = 2;
+let c = (a = a + 1) > 2;
+let r1 = { m: 1, l: 0 };
+let rCopy = r1;
+rCopy.m = 5;
+let config = { class: "decoder", type: 1 };
+let k = config.class;
+{ count: count, a: a, b: b, c: c, m: r1.m, mc: rCopy.m, k: k == "decoder" }

@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kitchen_sink.skein section 6, numbers and operators: precedence, integer division (\), bit operators, ** , % with the sign of the left
+// operand, hex and _ in literals, @, element-wise comparisons and logic, ?: on tensors, the constants (? is -1)
+//! expect = {"ar": np.int64(12), "iq": np.int64(3), "bits": np.int64((12 & 10) | ((1 << 3) ^ 5)), "flip": np.array([-2, -3]), "pw": np.int64(1024), "md": np.int64(-1), "hex": np.int64(255), "million": np.int64(1000000), "mm": np.full((2, 4), 3, dtype=np.float32), "cmp": np.array([True, False, False]), "logic": np.array([False, False, True]), "tern": np.array([0, 2, 0], dtype=np.float32), "inf1": np.float64(-np.inf), "q": np.int64(-1)}
+skein 1;
+let z = f32([0, 2, -3]);
+{ ar: 7 + 2 * 3 - 1, iq: 7 \ 2, bits: (12 & 10) | (1 << 3) ^ 5, flip: ~i64([1, 2]), pw: 2 ** 10, md: -7 % 3, hex: 0xff, million: 1_000_000,
+  mm: ones([2, 3], f32) @ ones([3, 4], f32), cmp: z == 0, logic: !(z > 1) && (z != 0) || z < -1, tern: z > 0 ? z : 0.0, inf1: -inf, q: ? }

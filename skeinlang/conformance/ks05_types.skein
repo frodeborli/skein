@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kitchen_sink.skein section 5, types, dtypes and annotations: creation functions with their dtype, weak numbers taking the tensor's
+// dtype, explicit conversions (also as methods, also of a number literal), bitcast, annotations (sizes binding, ?, ..., type
+// variables, families), a config read from a file as a map (round 76)
+//! bind cfg lib/model_config.json
+//! expect = {"z": np.zeros((2, 3), dtype=np.float32), "o": np.ones(4, dtype=np.int64), "f": np.full((2, 2), 7.5, dtype=np.float32), "zl": np.zeros((2, 3), dtype=np.float32), "w": np.zeros((2, 3), dtype=np.float32), "wf": np.zeros((2, 3), dtype=np.float32), "zi": np.zeros((2, 3), dtype=np.int64), "half": np.zeros((2, 3), dtype=np.float16), "tenth": np.float16(0.1), "dot": np.float32(11), "fr": np.ones((1, 2), dtype=np.float32), "ld": np.int64(3), "st": np.array([[2, 6], [4, 12]], dtype=np.float32), "s2": np.array([2.5, 5.0], dtype=np.float32), "layers": np.int64(28)}
+skein 1;
+dot(a: f32[n], b: f32[n]) => sum(a * b);
+firstRows(x: [r, d], k) => x.first(k);
+anyMiddle(x: f32[8, ?, 16]) => x;
+lastDim(x: [..., d]) => d;
+batchLast(x: f32[b, ..., d]) => x;
+sameType(x: T[n, d], w: T[d]) => x * w;
+anyFloat(x: float[n]) => x;
+scale2(x: f32[n], s: f32) => x * s;
+layerCount(cfg) => cfg["num_hidden_layers"];
+(cfg) => {
+    let z = zeros([2, 3], f32);
+    let zn = zeros([2, 3], dtype: f32);
+    let o = ones([4], i64);
+    let f = full([2, 2], 7.5, f32);
+    let zl = zerosLike(z);
+    let w = 2 * z;
+    let wf = 0.5 * z;
+    let zi = i64(z);
+    let half = f16(z);
+    let half2 = z.f16();
+    let tenth = 0.1.f16();
+    { z: z, o: o, f: f, zl: zl, w: w, wf: wf, zi: zi, half: half2, tenth: tenth, dot: dot(f32([1, 2]), f32([3, 4])),
+      fr: firstRows(ones([3, 2], f32), 1), ld: lastDim(zeros([2, 2, 3], f32)), st: sameType(f32([[1, 2], [2, 4]]), f32([2, 3])),
+      s2: scale2(f32([1, 2]), 2.5), layers: layerCount(cfg) }
+}

@@ -1236,6 +1236,20 @@ struct Interp {
 		if (f == "slice") { only(at, f, a, 3, 3, { "axis" }); return slice(at, a); }
 		if (f == "length") { only(at, f, a, 1, 1, {}); return length(at, a.pos[0]); }
 		if (f == "keys") { only(at, f, a, 1, 1, {}); return map_keys(at, a.pos[0]); }
+		if (f == "topk") {   /* topk(x, k, largest: true): the k largest (smallest) of a 1-axis tensor, best first, and their positions: { values, indices } */
+			only(at, f, a, 2, 2, { "largest" });
+			const Value &x = a.pos[0];
+			if (x.t != Value::Tensor || x.ten.shape.size() != 1 || x.ten.mask) fail("build", at, "topk(x, k) takes a 1-axis tensor, got " + describe(x) + " (per row: foreach (x as row) => row.topk(k))");
+			int64_t k = int_arg(at, a.pos[1], "topk(x, k): k");
+			if (k < 0 || k > x.ten.shape[0]) fail("build", at, "topk(x, k): k is " + std::to_string(k) + ", x has " + std::to_string(x.ten.shape[0]) + " elements");
+			const Value *lg = named(a, "largest");
+			if (lg && lg->t != Value::Boolw) fail("build", at, "topk(largest: ...) is a Bool known when building");
+			bool largest = lg ? lg->b : true;
+			auto part = [&](size_t which) { return prim(at, { x }, [&](std::vector<Opd> &o) { return B->apply_n("topk", { o[0] }, { Builder::a_int("k", k), Builder::a_int("axis", lb), Builder::a_bool("largest", largest) }, 2)[which]; }, false); };
+			Value v = part(0), ix = part(1);
+			if (v.t == Value::Tensor) v.ten.known = false;
+			return Value::record({ { "values", v }, { "indices", ix } });
+		}
 		if (f == "transpose") { only(at, f, a, 1, 1, {}); return transpose(at, a.pos[0]); }
 		static const std::map<std::string, const char *> unary = {
 			{ "exp", "exp" }, { "log", "log" }, { "sqrt", "sqrt" }, { "sin", "sin" }, { "cos", "cos" }, { "tanh", "tanh" }, { "erf", "erf" }, { "sigmoid", "sigmoid" },

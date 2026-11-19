@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kitchen_sink.skein's layers.skein (ks01): a library imported whole
+skein 1;
+_norm(x) => x / sum(x);
+normalised(x) => _norm(x);

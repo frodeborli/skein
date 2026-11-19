@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// kitchen_sink.skein section 4, scopes and shadowing: a loop body's own variable, a local shadowing a top-level function, std. reaching
+// the standard library even when shadowed
+//! expect = {"some": np.int64(1), "inner": np.int64(12), "m1": np.float32(0)}
+skein 1;
+double(x) => x * 2;
+let some = 1;
+foreach (zeros([3], i64) as z) {
+    let some = 6;
+    some = some + 1;
+}
+inner(x) {
+    let double = (y) => y * 4;
+    double(x)
+}
+let max = 3;
+let m1 = std.max(zeros([3], f32));
+{ some: some, inner: inner(3), m1: m1 }

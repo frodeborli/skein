@@ -1,0 +1,10 @@
+output lm f64 0 : -inf
+output n1 bool 0 : 1
+output w0 f32 1 2 : 0.0 0.0
+output ints i64 1 4 : 0 1 2 3
+output floats f64 1 4 : 0.0 1.0 2.0 3.0
+output grid i64 2 2 2 : 1 2 3 4
+output nm i64 0 : 2
+output noType bool 0 : 1
+output blk i64 0 : 2
+output stepped i64 0 : 4
