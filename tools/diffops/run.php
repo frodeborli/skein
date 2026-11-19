@@ -27,7 +27,7 @@ function cstrides(array $shape): array
     return $s;
 }
 
-/** values of a kind: n (about -2 .. 2), pos (0.1 .. 3), unit (-0.95 .. 0.95), prob (0.02 .. 0.98), nz (|x| 0.25 .. 2), int (-9 .. 9), nzint (±1 .. ±5), b23 (2^23 - 6 .. 2^23), b24 (odd, 2^24 - 5 .. 2^24 + 7), uint (0 .. 15), bool, idx:N (-N .. N-1), distinct (a permutation, scaled), shift (0 .. 7) */
+/** values of a kind: n (about -2 .. 2), pos (0.1 .. 3), unit (-0.95 .. 0.95), prob (0.02 .. 0.98), nz (|x| 0.25 .. 2), int (-9 .. 9), nzint (±1 .. ±5), b22 (2^22 - 6 .. 2^22), b24 (odd, 2^24 - 5 .. 2^24 + 7), uint (0 .. 15), bool, idx:N (-N .. N-1), distinct (a permutation, scaled), shift (0 .. 7) */
 function values(string $kind, int $n): array
 {
     $u = fn() => mt_rand() / mt_getrandmax();
@@ -42,7 +42,7 @@ function values(string $kind, int $n): array
         $kind === 'bool' => mt_rand(0, 1),
         $kind === 'shift' => mt_rand(0, 7),
         $kind === 'nzint' => mt_rand(0, 1) ? mt_rand(1, 5) : -mt_rand(1, 5),
-        $kind === 'b23' => 8388608 - mt_rand(0, 6),   /* (an integer input at ggml's bound: 2^23 - 6 .. 2^23) */
+        $kind === 'b22' => 4194304 - mt_rand(0, 6),   /* (an integer input at ggml's bound: 2^22 - 6 .. 2^22) */
         $kind === 'b24' => 16777216 + 2 * mt_rand(-3, 3) + 1,   /* (odd integers next to 2^24: Float32 rounds those past it) */
         $kind === 'small' => mt_rand(0, 3) - 1.5,   /* (ties: equal values) */
         $kind === 'unit' => ($u() - 0.5) * 1.9,   /* (inside (-1, 1): asin, acos) */

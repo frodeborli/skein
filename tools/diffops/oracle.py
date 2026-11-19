@@ -40,8 +40,8 @@ KNOWN_ERRORS = [
     ('pad', '', 'widths must be non-negative', 'negative widths (cropping) are refused, as numpy.pad does: slice() crops'),
     ('bitwise_.*', 'ggml', 'bitwise operations on integers|bitwise_.* is not translated', 'ggml has no integer bit operations (it holds integers as Int32 and computes in Float32)'),
     ('div', 'ggml', 'div of dtype 15', 'true division of integers is Float64 (numpy\'s promotion), which ggml does not hold'),
-    ('add', 'ggml', 'past 2\\^23: its arithmetic runs in Float32', 'an integer input that ggml\'s Float32 arithmetic takes within 2^23 (so that a sum of two is exact) is checked when uploaded: past it, an error instead of a rounded result (round 73)'),
-    ('mul|sum|prod|matmul|cumsum|cumprod', 'ggml', 'of integers not proven within 2\\^24', 'ggml computes integers in Float32 (exact within 2^24): arithmetic of Int32 and Int64 inputs whose range the static analysis cannot bound (their dtype\'s) runs on another device (round 73); an input is taken within 2^23 (checked when uploaded), so x + 1 and indices stay'),
+    ('add', 'ggml', 'past 2\\^23: its arithmetic runs in Float32', 'an integer input that ggml\'s Float32 arithmetic takes within 2^22 (so that a sum of two is exact) is checked when uploaded: past it, an error instead of a rounded result (round 73)'),
+    ('mul|sum|prod|matmul|cumsum|cumprod', 'ggml', 'of integers not proven within 2\\^24', 'ggml computes integers in Float32 (exact within 2^24): arithmetic of Int32 and Int64 inputs whose range the static analysis cannot bound (their dtype\'s) runs on another device (round 73); an input is taken within 2^22 (checked when uploaded), so x + 1 and indices stay'),
 ]
 
 
@@ -591,7 +591,7 @@ def write_doc(path, targets, matrix, cases):
             '  the equal values when x happens to equal the result (x 3 reached by the updates 3 and 2: torch gives the update 3 half the gradient,',
             '  the other half goes nowhere; Skein gives it all of it). The cases have no such ties; with them the gradients differ by design.',
             '- ggml computes integers in Float32, exact within 2^24: it runs an integer operation only where libskein\'s static ranges prove its',
-            '  values within (shapes, captured tensors, dtype bounds; an Int32 or Int64 input is taken within 2^23 and checked when uploaded, an error',
+            '  values within (shapes, captured tensors, dtype bounds; an Int32 or Int64 input is taken within 2^22 and checked when uploaded, an error',
             '  past it); the rest runs on another device, or is refused when ggml is the only one (round 73).',
             '- Not provided: eig (non-symmetric), matrix functions (expm, sqrtm), complex dtypes (complex values are [re, im] pairs in Skein\\fft).']
     open(path, 'w').write('\n'.join(out) + '\n')

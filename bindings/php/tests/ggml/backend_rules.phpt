@@ -37,6 +37,7 @@ float %: ok
 float Remainder: ok
 int %: ok
 int Remainder: ok
+int % past 2^22: ValueError, past 2^22
 int % 0: DivisionByZeroError: Modulo by zero
 int ** -1: ValueError: Backend 'ggml' cannot run this graph: step 5 (pow): pow() of integers. To run it anyway, list several devices (a project's devices, or the backend option devices of backend 'auto'): each part then runs on a device that can run it; or use another backend, or change what the message names (for example a dtype this backend holds)
 int << -1: ValueError: Backend 'ggml' cannot run this graph: step 5 (bitwise_left_shift): bitwise_left_shift is not translated. To run it anyway, list several devices (a project's devices, or the backend option devices of backend 'auto'): each part then runs on a device that can run it; or use another backend, or change what the message names (for example a dtype this backend holds)

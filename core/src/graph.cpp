@@ -117,14 +117,18 @@ Rng mul(Rng a, Rng b)
 int64_t mag(Rng a) { return std::max(a.lo == INT64_MIN ? INT64_MAX : std::llabs(a.lo), std::llabs(a.hi)); }
 }
 
-/* sk_step.has_range, lo, hi of every integer and Bool step of p: from shapes, literal values and dtype bounds, an integer CONSTANT by its bit length
- * (scalars: the run's values, which the plan key says by the same buckets: constant_bucket) */
+int bit_length(int64_t v) { int k = 0; for (uint64_t m = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v; m; m >>= 1) k++; return k; }
+
+/* sk_step.has_range, lo, hi of every integer and Bool step of p: from shapes, literal values (FULL, ARANGE) and dtype bounds; an integer
+ * CONSTANT (scalars: the values of this program's) by its sign and bit length, which the plan key of a backend that reads the ranges says
+ * (constant_buckets(): those whose plans are of the captured memory, SK_BACKEND_CONST_PARAMS, ggml and the placement; others share one plan
+ * for every value) */
 void value_ranges(sk_step *steps, uint32_t n, const sk_scalar *scalars)
 {
 	for (uint32_t i = 0; i < n; i++) {
 		sk_step &s = steps[i];
 		Rng d, r;
-		if (s.has_range && (s.kind != SK_STEP_OP || (s.op == SKOP_CONSTANT && !scalars))) continue;   /* (a stage's operand from elsewhere, a constant of a stage: as they were) */
+		if (s.has_range && s.kind != SK_STEP_OP) continue;   /* (a stage's operand from elsewhere: as it was) */
 		s.has_range = 0;
 		bool weak_int = s.kind == SK_STEP_OP && s.op == SKOP_CONSTANT && s.dtype < 0 && s.niv >= 2 && s.iv[1] == 1;   /* (a weak integer scalar) */
 		if (weak_int) d = { INT64_MIN, INT64_MAX };
@@ -135,11 +139,9 @@ void value_ranges(sk_step *steps, uint32_t n, const sk_scalar *scalars)
 		auto uni = [](Rng a, Rng b) { return Rng{ std::min(a.lo, b.lo), std::max(a.hi, b.hi) }; };
 		if (s.kind == SK_STEP_OP) switch (s.op) {
 		case SKOP_CONSTANT:
-			if (scalars) {
+			if (scalars && s.dtype != SK_BOOL) {
 				int64_t v = scalars[s.index].i;
-				if (s.dtype == SK_BOOL) break;
-				int k = 0;
-				for (uint64_t m = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v; m; m >>= 1) k++;
+				int k = bit_length(v);
 				int64_t top = k >= 63 ? INT64_MAX : (((int64_t)1 << k) - 1);
 				r = v < 0 ? Rng{ -top, -1 } : Rng{ 0, top };
 			}
@@ -147,6 +149,13 @@ void value_ranges(sk_step *steps, uint32_t n, const sk_scalar *scalars)
 		case SKOP_FULL: if (s.niv > 0) r = { s.iv[s.niv - 1], s.iv[s.niv - 1] }; break;
 		case SKOP_ARANGE:
 			if (s.niv >= 6 && !s.iv[3] && !s.iv[5] && s.iv[4] > 0) { int64_t last = sat((__int128)s.iv[0] + (__int128)(s.iv[4] - 1) * s.iv[2]); r = { std::min(s.iv[0], last), std::max(s.iv[0], last) }; }
+			else if (s.niv >= 6 && !s.iv[3] && !(s.iv[5] & 4)) {   /* (dynamic bounds, a fixed step: the values lie between start and stop) */
+				uint32_t k = 0;
+				Rng a = { s.iv[0], s.iv[0] }, b = { s.iv[1], s.iv[1] };
+				if (s.iv[5] & 1) a = R(k++);
+				if (s.iv[5] & 2) b = R(k++);
+				r = uni(a, b);
+			}
 			break;
 		case SKOP_DIM: { const sk_step &o = steps[s.operands[0]]; if (s.niv && s.iv[0] >= 0 && s.iv[0] < o.ndim && o.dims[s.iv[0]] >= 0) r = { o.dims[s.iv[0]], o.dims[s.iv[0]] }; else r = { 0, d.hi }; break; }
 		case SKOP_SHAPE_OF: { const sk_step &o = steps[s.operands[0]]; int64_t c; if (known(o, c) && o.ndim > 0) { r = { INT64_MAX, 0 }; for (int a = 0; a < o.ndim; a++) r = { std::min(r.lo, o.dims[a]), std::max(r.hi, o.dims[a]) }; } else r = { 0, d.hi }; break; }
@@ -201,7 +210,7 @@ void host_value_ranges(const sk_program *p, int64_t bound, int32_t *has, int64_t
 	std::vector<sk_step> st(p->steps, p->steps + p->nsteps);
 	for (sk_step &s : st) {
 		if (s.kind == SK_STEP_OP && s.op != SKOP_CONSTANT) { s.has_range = 0; continue; }
-		if (s.kind == SK_STEP_INPUT && s.has_range == 1 && (s.lo <= INT32_MIN || s.hi >= INT32_MAX) && bound > 0) { s.lo = std::max(s.lo, -bound); s.hi = std::min(s.hi, bound); }
+		if ((s.kind == SK_STEP_INPUT || (s.kind == SK_STEP_OP && s.op == SKOP_CONSTANT)) && s.has_range == 1 && (s.lo <= INT32_MIN || s.hi >= INT32_MAX) && bound > 0) { s.lo = std::max(s.lo, -bound); s.hi = std::min(s.hi, bound); }
 		/* a captured integer tensor in host memory (a backend whose plans are of the captured memory, SK_BACKEND_CONST_PARAMS: p->params): its values */
 		const DLManagedTensorVersioned *t = s.kind == SK_STEP_PARAM && p->params && s.index >= 0 && (uint32_t)s.index < p->nparams ? p->params[s.index] : nullptr;
 		if (t && s.has_range == 1 && (t->dl_tensor.device.device_type == kDLCPU || t->dl_tensor.device.device_type == kDLCUDAHost) && t->dl_tensor.dtype.lanes == 1
@@ -229,11 +238,12 @@ void host_value_ranges(const sk_program *p, int64_t bound, int32_t *has, int64_t
 			}
 		}
 	}
+	for (sk_step &s : st) if (s.kind == SK_STEP_OP && s.op == SKOP_CONSTANT) s.kind = SK_STEP_PARAM;   /* (kept as narrowed: value_ranges() keeps leaves) */
 	value_ranges(st.data(), p->nsteps, nullptr);
 	for (uint32_t i = 0; i < p->nsteps; i++) { has[i] = st[i].has_range; lo[i] = st[i].lo; hi[i] = st[i].hi; }
 }
 
-/* the plan key's part of an integer CONSTANT's value: its sign and bit length, which value_ranges() reads */
+/* the plan key's part of the integer CONSTANTs' values: their signs and bit lengths, which value_ranges() reads */
 static void constant_buckets(const Prog &prog, const std::vector<sk_scalar> &scalars, std::string &key)
 {
 	for (const sk_step &s : prog.steps) {
@@ -241,9 +251,7 @@ static void constant_buckets(const Prog &prog, const std::vector<sk_scalar> &sca
 		Rng d;
 		if (s.dtype < 0 ? !(s.niv >= 2 && s.iv[1] == 1) : !dtype_bounds(s.dtype, d)) continue;
 		int64_t v = scalars[s.index].i;
-		int k = 0;
-		for (uint64_t m = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v; m; m >>= 1) k++;
-		key.push_back((char)(k + (v < 0 ? 64 : 0)));
+		key.push_back((char)(bit_length(v) + (v < 0 ? 64 : 0)));
 	}
 }
 
@@ -409,7 +417,6 @@ Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim
 	}
 	for (const sk_dim_range &r : prog->ranges) { b->key.append(r.name); b->key.push_back(0); b->key.append((const char *)&r.min, 24); }
 	b->key.append(extkeys);
-	constant_buckets(*prog, b->scalars, b->key);
 	b->prog = prog;
 	return b.release();
 }
@@ -919,9 +926,11 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 	 * lookups); the decision is part of the plan's key (it follows where the captured tensors are) */
 	std::unique_ptr<LookupFront, void (*)(LookupFront *)> front(be != &placer_rec && be->b.run != reference_backend.run ? lookup_front_make(be, &prog->p, prog->params.data(), options) : nullptr, lookup_front_free);
 	if (front) { key.push_back(0); key.append(lookup_front_key(front.get())); }
-	if (be->b.flags & SK_BACKEND_CONST_PARAMS) {   /* the plan holds the values of these very tensors */
+	if (be->b.flags & SK_BACKEND_CONST_PARAMS) {   /* the plan holds the values of these very tensors, and may rely on its integer scalars' ranges */
 		key.push_back(0);
 		for (const DLManagedTensorVersioned *t : prog->params) tensor_identity(key, t);
+		key.push_back(0);
+		constant_buckets(*prog, b->scalars, key);
 	}
 	{
 		std::lock_guard<std::mutex> g(ctx->plans->mu);

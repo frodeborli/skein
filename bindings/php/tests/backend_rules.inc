@@ -78,11 +78,16 @@ function run_rules(Skein\Project $p, bool $f64 = true, bool $wide_ints = true): 
     $in = ['a' => Tensor::fromArray($a, DType::Float32), 'b' => Tensor::fromArray($b, DType::Float32)];
     rules_line('float %', rules_compute($p, $fa % $fb, $in), array_map(fn($x, $y) => fmod($x, $y), $a, $b));
     rules_line('float Remainder', rules_compute($p, new Remainder($fa, $fb), $in), array_map(fn($x, $y) => is_infinite($y) ? ($x == 0 || ($x > 0) === ($y > 0) ? $x : $y) : $x - $y * floor($x / $y), $a, $b));
-    $ia = [7, -7, 7, -7, 0, PHP_INT_MIN >> 33]; $ib = [2, 2, -2, -2, 3, -1];
+    /* (not wide: ggml computes integers in Float32 and takes an input within 2^22, an error past it, round 73) */
+    $ia = [7, -7, 7, -7, 0, $wide_ints ? PHP_INT_MIN >> 33 : -(1 << 22)]; $ib = [2, 2, -2, -2, 3, -1];
     $na = new Input('a', DType::Int32, [6]); $nb = new Input('b', DType::Int32, [6]);
     $in = ['a' => Tensor::fromArray($ia, DType::Int32), 'b' => Tensor::fromArray($ib, DType::Int32)];
     rules_line('int %', rules_compute($p, $na % $nb, $in), array_map(fn($x, $y) => $x % $y, $ia, $ib));
     rules_line('int Remainder', rules_compute($p, new Remainder($na, $nb), $in), array_map(function ($x, $y) { $r = $x % $y; return $r !== 0 && ($r < 0) !== ($y < 0) ? $r + $y : $r; }, $ia, $ib));
+    if (!$wide_ints) {
+        try { rules_compute($p, $na % $nb, ['a' => Tensor::fromArray([7, PHP_INT_MIN >> 33, 0, 0, 0, 0], DType::Int32), 'b' => $in['b']]); echo "int % past 2^22: no error\n"; }
+        catch (Throwable $e) { echo 'int % past 2^22: ', get_class($e), str_contains($e->getMessage(), 'past 2^22') ? ', past 2^22' : ': ' . $e->getMessage(), "\n"; }
+    }
     // integer errors after compute, with ext-buffers' class and wording
     foreach (['% 0' => fn($x) => $x % new Cast(new Input('z', DType::Int32, [6]), DType::Int32), '** -1' => fn($x) => $x ** (new Cast(new Input('z', DType::Int32, [6]), DType::Int32) - 1), '<< -1' => fn($x) => $x << new Cast(new Input('z', DType::Int32, [6]), DType::Int32) - 1] as $what => $f) {
         try { rules_compute($p, $f($na), ['a' => $in['a'], 'z' => Tensor::fromArray([0, 0, 0, 0, 0, 0], DType::Int32)]); echo "int $what: no error\n"; }

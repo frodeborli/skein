@@ -144,8 +144,9 @@ typedef struct sk_step {
 	 * computed again for the backward pass (activation checkpointing) next to its use */
 	uint32_t made;
 	/* integer and Bool steps (has_range 1): every value lies in [lo, hi]. libskein's static analysis (value_ranges(), round 73) from the shapes,
-	 * the program's literal values (FULL, ARANGE) and the dtype bounds; an integer CONSTANT (a value passed at run time) counts by its sign and
-	 * magnitude: one plan serves the values of the same bit length (5 and 6, not 9). has_range 2: the arithmetic's own values lie in [lo, hi],
+	 * the program's literal values (FULL, ARANGE) and the dtype bounds; an integer CONSTANT (a value passed at run time) by its sign and bit
+	 * length, which the plan key says for a backend with SK_BACKEND_CONST_PARAMS (its plan serves 5 and 6, not 9; another backend's plan
+	 * serves every value and must not rely on a CONSTANT's range). has_range 2: the arithmetic's own values lie in [lo, hi],
 	 * which leaves the dtype's range (the result wraps: its values are the dtype's). 0: not an integer or Bool step. In a stage's program an
 	 * operand computed elsewhere keeps the range of the step it comes from */
 	int32_t has_range;
@@ -252,8 +253,9 @@ typedef struct sk_host_api {
 	const char *(*cache_dir)(void);       /* where the plugin may keep compiled artefacts (keyed by its own hashes) */
 	/* fail() with a structured detail (JSON, see sk_error.detail) */
 	sk_status (*fail_detail)(sk_status status, const char *message, const char *detail);
-	/* The value ranges of p's steps (sk_step.has_range, lo, hi) computed again with p's integer inputs of no range but their dtype's taken within
-	 * [-input_bound, input_bound] (a backend that checks them when a run uploads them: ggml's Float32 integers); has, lo, hi: nsteps entries */
+	/* The value ranges of p's steps (sk_step.has_range, lo, hi) computed again with p's integer inputs and CONSTANT scalars of no range but
+	 * their dtype's taken within [-input_bound, input_bound] (a backend that checks them when a run passes them: ggml's Float32 integers), and
+	 * captured integer tensors in host memory by their values (p->params); has, lo, hi: nsteps entries */
 	void (*value_ranges)(const sk_program *p, int64_t input_bound, int32_t *has, int64_t *lo, int64_t *hi);
 } sk_host_api;
 

@@ -175,11 +175,11 @@ function diffops_cases(): array
         if ($op !== 'pow' && $op !== 'div') foreach (['Int32', 'Int64'] as $dt) $add($op, ['a' => $in($dt, [3, 4], 'int'), 'b' => $in($dt, [1, 4], in_array($op, ['floor_divide', 'remainder', 'fmod'], true) ? 'nzint' : 'int')]);
     }
     $add('div', ['a' => $in('Int32', [3, 4], 'int'), 'b' => $in('Int32', [3, 4], 'nzint')], [], null);
-    /* integers next to ggml's bounds (round 73: it computes integers in Float32, exact within 2^24, and takes an integer input within 2^23):
-     * a sum at the bound runs there; an input past 2^23 is an error when uploaded; a product past 2^24 is refused; exact elsewhere */
-    $add('add', ['a' => $in('Int32', [3, 4], 'b23'), 'b' => $in('Int32', [1, 4], 'int')], [], 'add a:Int32[3,4] b:Int32[1,4] (a at 2^23)');
+    /* integers next to ggml's bounds (round 73: it computes integers in Float32, exact within 2^24, and takes an integer input within 2^22):
+     * a sum at the bound runs there; an input past 2^22 is an error when uploaded; a product past 2^24 is refused; exact elsewhere */
+    $add('add', ['a' => $in('Int32', [3, 4], 'b22'), 'b' => $in('Int32', [1, 4], 'int')], [], 'add a:Int32[3,4] b:Int32[1,4] (a at 2^22)');
     $add('add', ['a' => $in('Int64', [3, 4], 'b24'), 'b' => $in('Int64', [1, 4], 'int')], [], 'add a:Int64[3,4] b:Int64[1,4] (a next to 2^24)');
-    $add('mul', ['a' => $in('Int32', [3, 4], 'b23'), 'b' => $in('Int32', [1, 4], 'nzint')], [], 'mul a:Int32[3,4] b:Int32[1,4] (a at 2^23)');
+    $add('mul', ['a' => $in('Int32', [3, 4], 'b22'), 'b' => $in('Int32', [1, 4], 'nzint')], [], 'mul a:Int32[3,4] b:Int32[1,4] (a at 2^22)');
     foreach (DIFFOPS_BITWISE as $op) foreach (['Int32', 'Int64', 'UInt8'] as $dt)
         $add($op, ['a' => $in($dt, [3, 4], $dt === 'UInt8' ? 'uint' : 'int'), 'b' => $in($dt, [1, 4], str_contains($op, 'shift') ? 'shift' : ($dt === 'UInt8' ? 'uint' : 'int'))]);
     foreach (['bitwise_and', 'bitwise_or', 'bitwise_xor'] as $op) $add($op, ['a' => $in('Bool', [3, 4], 'bool'), 'b' => $in('Bool', [3, 4], 'bool')]);
