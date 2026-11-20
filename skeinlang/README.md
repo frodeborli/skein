@@ -143,7 +143,7 @@ Sharing the walk means the lowering reports the interpreter's load and build err
 | `x[k] += v`, `x[k] = v` in a parallel loop | `scatter_add`, `set_rows` (+ a check: no position twice) after the loop |
 | `&` write-back, `x[i] = v`, `x[i] += v`, `x[i] = maximum(x[i], v)` / `minimum` | `set_rows`, `scatter_add`, `scatter_max` / `scatter_min` |
 | `if` and `?:` on data | both branches, `where` |
-| `if` on a loop's position (`i < k`, `j <= i`: an affine position against a value known when building) | only the positions that take it built (the rows sliced out and put back); a `merge` or sequential loop with such an `if` in its body runs element by element when lowering, its position known, so a tile it skips is not computed (FlashAttention's tiles past the query: a triangular loop) (round 78; `--no-prune` builds both branches, to compare) |
+| `if` on a loop's position (`i < k`, `j <= i`: an affine position against a value known when building) | only the positions that take it built (the rows sliced out and put back); a `merge` or sequential loop with such an `if` in its body runs element by element when lowering on ggml and reference, its position known, so a tile it skips is not computed (FlashAttention's tiles past the query: a triangular loop) (round 78); on pjrt it stays one scan, both branches selected, which XLA runs faster (round 79); at most 4096 elements; `--explain` says which (`--no-prune` builds both branches everywhere, to compare) |
 | conditional yields consumed by `sum`/`max`/`min`/`mean` | masks |
 | a filter (conditional yields) or `compress(mask from data)` as a result | the rows and the mask as outputs; the rows where it holds compacted on the host after the run (round 77) |
 | `bitcast` | the core primitive `bitcast` (round 78) |

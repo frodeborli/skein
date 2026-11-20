@@ -2561,8 +2561,14 @@ struct Interp {
 			for (auto &st : n->state) if (st.op == "merge") seq = true;
 			/* round 78: a loop with state whose body has an if on its position (FlashAttention's j <= i) runs element by element, its
 			 * positions known when building, so that the if is decided per element and the tiles it does not take are not built
-			 * (if_rows); otherwise one scan */
-			unrolled = tensors && seq && opt.prune && src.n > 1 && src.n <= 4096 && !n->ref && position_if(n->y, n->s2);
+			 * (if_rows); otherwise one scan. Round 79: per target, by what it does well: pjrt keeps such a loop one scan (XLA runs the
+			 * unrolled loop slower than the scan computing every tile: runs/r78/flashbench, r79/flashbench); at most 4096 elements */
+			if (tensors && seq && opt.prune && src.n > 1 && !n->ref && position_if(n->y, n->s2)) {
+				std::string at = std::to_string(n->line) + ":" + std::to_string(n->col);
+				if (opt.lower.rfind("pjrt", 0) == 0) unroll_notes.push_back("the loop at " + at + " kept one scan (pjrt)");
+				else if (src.n > 4096) unroll_notes.push_back("the loop at " + at + " kept one scan (" + std::to_string(src.n) + " elements, past the cap of 4096)");
+				else { unrolled = true; unroll_notes.push_back("the loop at " + at + " run element by element (" + std::to_string(src.n) + ")"); }
+			}
 			if (tensors && !unrolled) {
 				Value r = seq ? loop_scan(n, env, src, srcv, by_offsets, ref_off, ref_root, rp) : loop_batched(n, env, src, srcv, by_offsets, ref_off, ref_root, rp);
 				sequential_check(n, env);
@@ -3355,6 +3361,7 @@ struct Interp {
 	 * computed. FlashAttention's tiles past the query are skipped this way ---- */
 	const Node *known_positions = nullptr;   /* the loop whose positions are known when building (run element by element) */
 	int prunes = 0;                          /* (explain: ifs on positions built only on their rows) */
+	std::vector<std::string> unroll_notes;   /* (explain: loops with state and an if on their position: unrolled or kept a scan, and why) */
 	/* the body has an if whose condition reads the loop's position (key) */
 	static bool position_if(const Node *b, const std::string &key)
 	{
@@ -4252,6 +4259,7 @@ struct Interp {
 			if (pushed.empty()) msg += " none";
 			for (size_t k = 0; k < pushed.size(); k++) msg += (k ? ", " : " ") + pushed[k];
 			msg += "; ifs on a loop's position built only on their rows: " + std::to_string(prunes);
+			for (size_t k = 0; k < unroll_notes.size(); k++) msg += (k ? ", " : "; loops with state and an if on their position: ") + unroll_notes[k];
 			if (!opt.states.empty()) {
 				msg += "; states kept on the device:";
 				for (size_t k = 0; k < L.nout; k++) if (is_state[k]) msg += " " + L.names[k] + (into[k] ? " (read there, written into it in place)" : " (from the host this run, kept there after)");

@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 79: a merge loop with an if on its position runs element by element when lowered (ggml, reference) up to 4096 elements; past
+// that it stays one scan, and --explain says so (tests/CMakeLists.txt checks the note); the sum of the first three: 0 + 1 + 2 = 3
+skein 1;
+add(a, b) => a + b;
+firstThree() {
+    let s = 0.0;
+    foreach (f32(0 to 4096) as j => x) merge (s: add) {
+        if (j < 3) { s = s + x; }
+    }
+    s
+}
+() => firstThree()
