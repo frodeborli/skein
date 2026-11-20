@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 82: ${} takes a string: a literal, a variable, a parameter, a template (nested), a string from concat
+//! expect = (lambda b: {"lit": b("a-b-c"), "var": b("model.layers.3.w"), "nested": b("[in(-2)]"), "deep": b("1(2(3))"), "joined": b("xy!")})(lambda s: np.frombuffer(s.encode(), dtype=np.uint8).copy())
+skein 1;
+key(i, rest) => `model.layers.${i}.${rest}`;
+let r = "b";
+{ lit: `a-${r}-${"c"}`, var: key(3, "w"), nested: `[${ `in(${-2})` }]`, deep: `1(${`2(${`${3}`})`})`,
+  joined: `${concat(["x", "y"])}!` }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// round 80: digits() of a number that is not an integer is a build error (it gave the digit of its rounded sum)
-//! error build 5:7 digits() takes an integer
+// round 80 (a template literal since round 82): ${} of a number that is not an integer is a build error (it gave the digit of its rounded sum)
+//! error build 5:10 ${} takes a string or an integer known when building, not a float
 skein 1;
-() => digits(2.5)
+() => `${2.5}`

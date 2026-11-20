@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 82: a } inside ${ } belongs to the expression: a record literal, a block, a lambda with a block body, a nested template's ${}
+//! expect = (lambda b: {"rec": b("r1."), "block": b("b5."), "lam": b("l9."), "nest": b("{n2}")})(lambda s: np.frombuffer(s.encode(), dtype=np.uint8).copy())
+skein 1;
+{ rec: `r${ { x: 1, y: { z: 2 } }.x }.`, block: `b${ { let a = 2; a + 3 } }.`, lam: `l${ ((v) => { v * 3 })(3) }.`,
+  nest: `{n${ `${ { k: 2 }.k }` }}` }

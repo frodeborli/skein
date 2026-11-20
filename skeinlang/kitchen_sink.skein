@@ -159,9 +159,10 @@ headDim(cfg, x) => if (x is f32[?, 128]) { 128 } else { cfg.head_dim };
 // tensor's literal name in the file; the dots mean nothing. Names and shapes are known when building, so a key computed
 // from build-time values is allowed and checked like a literal one (a missing name is a build error with "did you mean").
 // One recipe file per format: safetensors names here, GGUF's own names (blk.3.attn_q.weight) in a GGUF recipe.
-// A string is a u8 tensor, so + adds bytes; strings join with concat, and digits(i) is the decimal text of an integer
-// (both [planned], names provisional).
-layerKey(i, rest) => concat(["model.layers.", digits(i), ".", rest]);
+// A string is a u8 tensor, so + adds bytes. Strings are built with JS-style template literals [planned]:
+// `text ${expr} text` is a u8 string; ${} takes a string or an integer known when building (its decimal digits);
+// anything else (a float, a run-time value) is an error for now. concat([...]) still joins 1-axis tensors.
+layerKey(i, rest) => `model.layers.${i}.${rest}`;
 qProj(w, i) => w[layerKey(i, "self_attn.q_proj.weight")];
 qNorm(w, i, x) => if (has(w, layerKey(i, "self_attn.q_norm.weight"))) {
     x.rmsNorm(w[layerKey(i, "self_attn.q_norm.weight")])

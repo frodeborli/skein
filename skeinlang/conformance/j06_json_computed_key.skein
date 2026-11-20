@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // round 80: a key computed from build-time values reads a record's field (it was an error): a string passed in, a key joined with
-// concat and digits, and has() of a computed key; a JSON number is weak (f64 here)
+// concat and template literals, and has() of a computed key; a JSON number is weak (f64 here)
 //! expect = {"eps": np.float64(1e-5), "two": np.int64(7), "joined": np.float64(10000.0), "hasRope": np.bool_(True), "hasNot": np.bool_(False)}
 skein 1;
 use "lib/json_cfg.json" as cfg;
 k(s) => cfg[s];
-{ eps: f64(k("eps")), two: i64(cfg[digits(2)]), joined: f64(cfg[concat(["ro", "pe"])].theta), hasRope: has(cfg, concat(["rope", "-type"])), hasNot: has(cfg, concat(["rope", digits(10)])) }
+{ eps: f64(k("eps")), two: i64(cfg[`${2}`]), joined: f64(cfg[concat(["ro", "pe"])].theta), hasRope: has(cfg, concat(["rope", "-type"])), hasNot: has(cfg, `rope${10}`) }

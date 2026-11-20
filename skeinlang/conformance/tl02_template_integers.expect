@@ -1,0 +1,6 @@
+output zero u8 1 2 : 110 48
+output neg u8 1 5 : 110 45 51 48 53
+output many u8 1 13 : 49 50 51 52 53 54 55 56 57 48 49 50 51
+output size u8 1 6 : 108 101 110 61 52 59
+output sum u8 1 1 : 55
+output loop u8 1 6 : 48 44 49 44 50 44

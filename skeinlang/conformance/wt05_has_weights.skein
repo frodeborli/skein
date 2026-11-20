@@ -4,7 +4,7 @@
 //! bind w=lib/flat_weights.safetensors
 //! expect = np.array([1 * 1 + 0, 2 * 2 + 0, 3 * 3 + 0], np.float32) * 1 + np.array([1, 2, 3], np.float32) * 2
 skein 1;
-layerKey(i, rest) => concat(["model.layers.", digits(i), ".", rest]);
+layerKey(i, rest) => `model.layers.${i}.${rest}`;
 qNorm(w, i, x) => if (has(w, layerKey(i, "q_norm.weight"))) { x * w[layerKey(i, "q_norm.weight")] } else { x };
 main(w) {
     let x = f32([1, 2, 3]);

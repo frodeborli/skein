@@ -3,7 +3,7 @@ skein 1;
 use "transformer.skein";
 
 // the weights: a record keyed by each tensor's literal name (round 80)
-layerKey(i, rest) => concat(["model.layers.", digits(i), ".", rest]);
+layerKey(i, rest) => `model.layers.${i}.${rest}`;
 
 layer(x, w, cfg, i) {
     let lw = (rest) => w[layerKey(i, rest)];

@@ -182,7 +182,7 @@ How the 163 cases ran differs by target:
   - `bind.<input>=<path>` (round 72): a file bound to a script input. A `.json` file becomes a record of its values (null is left
     out). Anything else is a tensor file or checkpoint read by `sk_load` (safetensors, sharded or not, `.npz`, ...): a record keyed by
     each tensor's literal name, the dots meaning nothing (round 80; round 72 nested it at the dots): `w["model.layers.3.mlp.up_proj.weight"]`,
-    or a key built when building, `w[concat(["model.layers.", digits(i), ".mlp.up_proj.weight"])]`. Lowered, the tensors are graph constants that are views of the mapped file (no copy).
+    or a key built when building with a template literal, `` w[`model.layers.${i}.mlp.up_proj.weight`] ``. Lowered, the tensors are graph constants that are views of the mapped file (no copy).
     Interpreted, they are read once. The names stay the checkpoint's: there are no names in the language and no table of them;
   - `policy.<key>=<value>` (round 72): the lowered graph's policy after `prefer=accuracy`, `matmul_precision=highest`
     (`policy.deterministic=true`);
@@ -338,7 +338,7 @@ Open questions, with the conservative choice made:
    position (`attentionKv`), so shapes stay static. Lowered, `x[i] = v` of rows along the first axis is `update_slice` (one position known
    when building) or `set_rows` (positions from the data), not a set of the flattened tensor.
 4. **Weight names** (decided, round 80): a checkpoint binds as a flat record keyed by each tensor's literal name; the dots mean nothing.
-   Keys computed when building (`concat`, `digits`) are checked like literal ones (did you mean); `qwen3.skein` builds them with
+   Keys computed when building (template literals, `` `model.layers.${i}.${rest}` ``, round 82; `concat`) are checked like literal ones (did you mean); `qwen3.skein` builds them with
    `layerKey(i, rest)` in a layer loop over `0 to cfg.num_hidden_layers - 1`, which runs element by element when building, so the
    lowered graph is the same as round 79's. One recipe per naming: a GGUF recipe uses GGUF's own names (`blk.3.attn_q.weight`), no table.
 5. **Reshape, permute and concat** (decided, round 73): built in, as above; the names are provisional.

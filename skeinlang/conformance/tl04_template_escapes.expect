@@ -1,0 +1,6 @@
+output tick u8 1 3 : 97 96 98
+output dollar u8 1 4 : 36 123 120 125
+output slash u8 1 3 : 97 92 98
+output nl u8 1 5 : 49 10 50 9 51
+output u u8 1 10 : 72 195 166 226 130 172 240 159 152 128
+output bad u8 1 6 : 239 191 189 239 191 189

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // round 80: a key built from a parallel loop's position (lowered: batched, so per element; it said "cannot index a record") runs the
-// loop element by element, positions known, interpreted and lowered alike; digits of a converted integer (i64(42), u8(200): known
+// loop element by element, positions known, interpreted and lowered alike; ${} of a converted integer (i64(42), u8(200): known
 // when building; it failed the recursion's measure) and of a non-integer (an error, wt09)
 //! expect = {"map": np.array([1.5, 2.5]), "sum": np.float64(4.0), "i64": np.frombuffer(b"42", dtype=np.uint8).copy(), "u8": np.frombuffer(b"200", dtype=np.uint8).copy()}
 skein 1;
-pick(r) => foreach (0 to 1 as i) => r[concat(["k", digits(i)])];
-total(r) { let s = 0.0; foreach (0 to 1 as i) { s += r[concat(["k", digits(i)])]; } s }
-() => { map: pick({ k0: 1.5, k1: 2.5 }), sum: total({ k0: 1.5, k1: 2.5 }), i64: digits(i64(42)), u8: digits(u8(200)) }
+pick(r) => foreach (0 to 1 as i) => r[`k${i}`];
+total(r) { let s = 0.0; foreach (0 to 1 as i) { s += r[`k${i}`]; } s }
+() => { map: pick({ k0: 1.5, k1: 2.5 }), sum: total({ k0: 1.5, k1: 2.5 }), i64: `${i64(42)}`, u8: `${u8(200)}` }

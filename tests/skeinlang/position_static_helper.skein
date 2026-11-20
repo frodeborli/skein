@@ -2,7 +2,7 @@
 // round 81: a loop whose position reaches a record key only through a helper function (and a lambda) runs element by element: the
 // static check follows the call (tests/CMakeLists.txt checks the note); 1.5 + 2.5 = 4
 skein 1;
-key(i) => concat(["k", digits(i)]);
+key(i) => `k${i}`;
 pick(r, i) => r[key(i)];
 f(r) { let s = 0.0; let get = (i) => pick(r, i); foreach sequential (0 to 1 as l) { s = s + get(l); } s }
 () => f({ k0: 1.5, k1: 2.5 })

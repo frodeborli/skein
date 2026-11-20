@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 82: escapes as in JS: \` \$ \\ \n \t \u{...} (UTF-8; U+FFFD past U+10FFFF or for a surrogate); \${ is text, not an expression
+//! expect = (lambda b: {"tick": b("a`b"), "dollar": b("${x}"), "slash": b("a\\b"), "nl": b("1\n2\t3"), "u": b("H\u00e6\u20ac\U0001F600"), "bad": b("\ufffd\ufffd")})(lambda s: np.frombuffer(s.encode(), dtype=np.uint8).copy())
+skein 1;
+{ tick: concat([`a\`b`]), dollar: concat([`\${x}`]), slash: concat([`a\\b`]), nl: concat([`1\n2\t${3}`]), u: concat([`\u{48}\u{e6}\u{20ac}\u{1F600}`]),
+  bad: concat([`\u{110000}\u{D800}`]) }

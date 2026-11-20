@@ -41,6 +41,7 @@
 #   std         name                          std.max: the standard library's max, whatever the program declares
 #   paren       expr                          ( e ): kept so that (a < b) < c is not a chain
 #   number      text        string text      bool   value (true/false)        name   name
+#   template    parts                         `a ${e} b`: parts are string nodes (raw text) and expressions; desugared to concat by the loader
 #   array       items       record fields (list of field_init: name, value)
 #
 # Precedence, loosest first: lambda, ?: (right), ||, &&, comparison, a to b [step c], |, ^, &, << >>, + -, * / % @ \, unary - ! ~,
@@ -168,6 +169,7 @@ Arg "an argument"
 Primary "a value"
     = text:Number      <? return ['kind' => 'number', 'text' => $text, 'line' => $_line, 'col' => $_column]; ?>
     | text:String      <? return ['kind' => 'string', 'text' => $text, 'line' => $_line, 'col' => $_column]; ?>
+    | Template
     | KW_TRUE          <? return ['kind' => 'bool', 'value' => true, 'line' => $_line, 'col' => $_column]; ?>
     | KW_FALSE         <? return ['kind' => 'bool', 'value' => false, 'line' => $_line, 'col' => $_column]; ?>
     | Foreach
@@ -244,6 +246,15 @@ Reserved = ("let" | "true" | "false" | "foreach" | "yield" | "if" | "else" | "us
 IdentChar = /[A-Za-z0-9_]/
 String "a string" = QUOTE StringBody QUOTE
 StringBody = /(?:[^"\\]|\\.)*/
+# `text ${expr} text`: parts are string nodes (raw text, escapes kept) and the expressions of ${ }; the loader desugars it to
+# concat (a `}` inside ${ } belongs to the expression: records and blocks nest). A text part may start with a $ that does not
+# open ${ (the ${ alternative is tried first).
+Template "a template literal" = BACKTICK @ parts:TemplatePart* TICK_END
+    <? return ['kind' => 'template', 'parts' => $parts, 'line' => $_line, 'col' => $_column]; ?>
+TemplatePart "a template literal's text or ${expression}"
+    = DOLLAR_LC @ _ expr:Expr _ RC_TEMPLATE <? return $expr; ?>
+    | text:TemplateText <? return ['kind' => 'string', 'text' => $text, 'line' => $_line, 'col' => $_column]; ?>
+TemplateText = /(?:[^`\\$]|\\[\s\S]|\$)(?:[^`\\$]|\\[\s\S])*/
 
 KW_USE = "use" !IdentChar %silent
 KW_LET = "let" !IdentChar %silent
@@ -274,5 +285,9 @@ EQ "\"=\"" = "=" !"=" !">" %silent
 ARROW "\"=>\"" = "=>" %silent
 QUESTION "\"?\"" = "?" !"?" %silent
 QUOTE "a quote" = "\"" %silent
+BACKTICK "a backtick" = "`" %silent
+TICK_END "the closing ` of the template literal" = "`" %silent
+DOLLAR_LC "\"${\"" = "${" %silent
+RC_TEMPLATE "the } that closes ${" = "}" %silent
 NONE = \nothing %silent
 _ = /(?:\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/)*/ %silent

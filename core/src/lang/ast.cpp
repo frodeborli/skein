@@ -26,6 +26,18 @@ std::string unescape(const std::string &t)
 	for (size_t i = 0; i < t.size(); i++) {
 		if (t[i] != '\\' || i + 1 == t.size()) { o += t[i]; continue; }
 		char c = t[++i];
+		size_t e;
+		if (c == 'u' && i + 1 < t.size() && t[i + 1] == '{' && (e = t.find('}', i + 2)) != std::string::npos && e > i + 2 && e - i - 2 <= 6
+			&& t.find_first_not_of("0123456789abcdefABCDEF", i + 2) == e) {   /* \u{hex}: the code point as UTF-8 (round 82) */
+			unsigned long cp = std::stoul(t.substr(i + 2, e - i - 2), nullptr, 16);
+			if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;   /* (not a code point UTF-8 can carry: U+FFFD, the replacement character) */
+			if (cp < 0x80) o += (char)cp;
+			else if (cp < 0x800) { o += (char)(0xC0 | cp >> 6); o += (char)(0x80 | (cp & 63)); }
+			else if (cp < 0x10000) { o += (char)(0xE0 | cp >> 12); o += (char)(0x80 | (cp >> 6 & 63)); o += (char)(0x80 | (cp & 63)); }
+			else { o += (char)(0xF0 | cp >> 18); o += (char)(0x80 | (cp >> 12 & 63)); o += (char)(0x80 | (cp >> 6 & 63)); o += (char)(0x80 | (cp & 63)); }
+			i = e;
+			continue;
+		}
 		o += c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c;
 	}
 	return o;
@@ -56,6 +68,39 @@ struct Conv {
 			Node *e = node(skl_get(v, "expr"));
 			if (e) e->paren = true;
 			return e;
+		}
+		if (kind == "template") {   /* `a ${e} b` (round 82): concat(["a", std.__text(e), " b"]); without ${ }, the string itself */
+			const skl_value *l = skl_get(v, "line"), *c = skl_get(v, "col"), *ps = skl_get(v, "parts");
+			Node at; at.line = l && l->kind == SKL_INT ? (int)l->num : 0; at.col = c && c->kind == SKL_INT ? (int)c->num : 0;
+			auto mk = [&](K k, const Node *pos) {
+				f->arena.emplace_back(new Node);
+				Node *n = f->arena.back().get();
+				n->k = k; n->file = f; n->line = pos->line; n->col = pos->col;
+				return n;
+			};
+			std::vector<Node *> parts;
+			bool exprs = false;
+			if (ps && ps->kind == SKL_LIST) for (size_t i = 0; i < ps->len; i++) {
+				const skl_value *p = ps->items[i];
+				Node *e = node(p);
+				if (!e) continue;
+				if (e->k == K::String && !parts.empty() && parts.back()->k == K::String) { parts.back()->s += e->s; continue; }
+				if (e->k != K::String) {
+					Node *call = mk(K::Call, e), *callee = mk(K::Std, e);
+					callee->s = "__text"; call->x = callee; call->v = { e };
+					e = call;
+					exprs = true;
+				}
+				parts.push_back(e);
+			}
+			if (!exprs) {
+				Node *s = mk(K::String, &at);
+				for (Node *p : parts) s->s += p->s;
+				return s;
+			}
+			Node *arr = mk(K::Array, &at), *call = mk(K::Call, &at), *callee = mk(K::Std, &at);
+			arr->v = parts; callee->s = "concat"; call->x = callee; call->v = { arr };
+			return call;
 		}
 		auto it = kinds().find(kind);
 		if (it == kinds().end()) return nullptr;

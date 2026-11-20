@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 82: ${} of a float is a build error (no number formatting yet)
+//! error build 6:5 ${} takes a string or an integer known when building, not a float
+skein 1;
+let x = 0.5;
+`k${x * 3}`

@@ -29,12 +29,13 @@ linspace(a, b, count, dtype) => dtype(f64(a) + f64(0 to count - 1) * ((f64(b) - 
 all(x, axis = 0 to length(x.shape) - 1) => sum(i64(!x), axis: axis) == 0;
 any(x, axis = 0 to length(x.shape) - 1) => sum(i64(x), axis: axis) > 0;
 
-// the decimal text of an integer known when building, as UTF-8 bytes (a u8 tensor: a string), "-" first when negative; with concat it
-// builds a record's key (concat(["model.layers.", digits(i), ".mlp"])) (round 80; the name is provisional)
-digitsOf(n) => if (n < 10) { u8([48 + n]) } else { concat([digitsOf(n \ 10), u8([48 + n % 10])]) };
-digits(i) {
-    assert(i % 1 == 0, "digits() takes an integer");
-    if (i < 0) { concat(["-", digitsOf(-i)]) } else { digitsOf(i) }
+// a template literal's ${x} (round 82; internal, the loader writes the calls): a string as it is; an integer known when building as its
+// decimal digits in UTF-8 ("-" first when negative). This definition is the integer case's meaning; the interpreter computes it directly
+// and makes anything else (a float, a run-time value, a record) a build error.
+__digitsOf(n) => if (n < 10) { u8([48 + n]) } else { concat([__digitsOf(n \ 10), u8([48 + n % 10])]) };
+__text(x) {
+    assert(x % 1 == 0, "${} takes a string or an integer known when building");
+    if (x < 0) { concat(["-", __digitsOf(-x)]) } else { __digitsOf(x) }
 }
 
 // zeros of t's shape and dtype (the condition holds everywhere, NaN included: 0 takes t's dtype)

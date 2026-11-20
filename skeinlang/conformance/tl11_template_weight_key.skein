@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 82: a weight key computed through a template literal, in a layer loop (positions known when building) and from a helper
+//! bind w=lib/flat_weights.safetensors
+//! expect = {"sum": np.full(3, 3, np.float32), "ten": np.full(3, 10, np.float32), "q": np.array([1, 2, 3], np.float32)}
+skein 1;
+main(w) {
+    let lw = (i, rest) => w[`model.layers.${i}.${rest}`];
+    let s = zeros([3], f32);
+    foreach sequential (0 to 1 as i) { s = s + lw(i, "w"); }
+    { sum: s, ten: lw(5 + 5, "w"), q: w[`model.layers.${0}.q_norm.${"weight"}`] }
+}
+(w) => main(w)

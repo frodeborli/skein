@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 82: ${} of a tensor of more than one element that is not a string is a build error (a u8 of one axis is a string)
+//! error build 5:5 ${} takes a string or an integer known when building, not a tensor of shape [2] (only a u8 string of one axis or one integer)
+skein 1;
+`v${i32([1, 2])}`

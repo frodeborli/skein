@@ -17,7 +17,7 @@ heads(x: [t, n], h, d) => permute(reshape(x, [t, h, d]), [1, 0, 2]);
 merged(a: [h, t, d]) => reshape(permute(a, [1, 0, 2]), [t, h * d]);
 
 // the name of layer i's tensor rest: model.layers.<i>.<rest>
-layerKey(i, rest) => concat(["model.layers.", digits(i), ".", rest]);
+layerKey(i, rest) => `model.layers.${i}.${rest}`;
 
 // one decoder layer over the tokens x at positions (pos the first): the new x and the layer's caches with the tokens' rows written
 layer(x: [t, n], w, i, kc: [cap, hk, d], vc: [cap, hk, d], positions, pos, cfg) {

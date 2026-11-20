@@ -5,7 +5,7 @@
 // (exact in BFloat16 and Float32): [10.625, 10.625, 10.625, 0] times cfg.scale, 0.5 (use "two_layers.json" as cfg: a record, as if written in the program, round 76; its "unused" key is null) (tests/CMakeLists.txt: skeinlang_bind_checkpoint_*).
 skein 1;
 // (round 80: the weights a flat record by the tensors' literal names, read with keys built when building)
-layerKey(i, rest) => concat(["model.layers.", digits(i), ".", rest]);
+layerKey(i, rest) => `model.layers.${i}.${rest}`;
 use "two_layers.json" as cfg;
 (w) => {
     let x = f32(range(4)) + 1;

@@ -37,6 +37,15 @@ It reads like PHP and C: `let`, `foreach`, `yield`, `if`, `=>`, `[k => v]`-style
 - **Strings are bytes**: a string is a `u8` tensor of its UTF-8 bytes when indexed (`"linear"[0]` is 108; positions are byte
   offsets). `x[e]` always parses as one index; its meaning comes from the types when building (`"linear"["factor"]` is an error: a
   string's index is an integer).
+- **Template literals** build strings (round 82, Frode's decision: JS-style). `` `text ${e} text` `` is a string, a `u8` tensor of its
+  UTF-8 bytes. `${e}` takes a string (a `u8` tensor of one axis) or an integer known when building, written as its decimal digits (`0`,
+  `-305`, past 2^32); anything else is a build error, "${} takes a string or an integer known when building, not …": a float (no number
+  formatting yet), a run-time value, a tensor of more than one element that is not a string, a record, a Bool (`tl06`–`tl09`). Escapes as
+  in JS: `` \` `` `\$` `\\` `\n` `\t` `\u{...}` (a code point as UTF-8, U+FFFD past U+10FFFF or for a surrogate; `\u{...}` works in `"..."` strings too); `\${` is text. A `$` not
+  followed by `{` is text. `${ }` holds any expression, a `}` inside it belongs to the expression (a record, a block, a nested template:
+  `tl05`). A literal without `${}` is a plain string (`tl01`). An unterminated literal is a parse error at the end of the input, "expected
+  the closing ` of the template literal" (`tl10`). The loader desugars it to `concat(["text", std.__text(e), " text"])`; `__text` is
+  internal (`std.skein`). `concat` (a list of 1-axis tensors joined; strings join as their bytes) stays public.
 - `let x = …;` declares a variable, and a `let` variable may be reassigned (`x = …`, `x += …`, `x = y = 2`); assignment is an expression
   whose value is the assigned value. There is no `var`, and no `++` or `--` (Frode, 2026-11-19).
 - A block `{ …; e }` is an expression: its value is its last expression. A script's value is its last expression.
@@ -606,10 +615,9 @@ convolution, pooling, norms, softmax, attention (flash included), rope, losses, 
   round 80, Frode's decision: round 72's records nested at the dots are gone, and `w.model` is an error that says so, `wt07`). Names and
   shapes are known when building, so **a key computed from build-time values** is allowed on any record, bound weights and imported JSON
   alike, and checked like a literal one: a missing name is a build error with "did you mean" (`wt02`, `wt03`, `j06`); a key from run-time
-  data is an error (`wt04`). Keys are built with `concat` (a list of 1-axis tensors joined; strings are u8 tensors, so it joins them) and
-  `digits(i)` (the decimal text of an integer known when building, as u8; written in `std.skein`), both names provisional (`wt06`):
-  `layerKey(i, rest) => concat(["model.layers.", digits(i), ".", rest])`. A loop whose body uses its position (or anything computed from it)
-  where a value known when building is required (`digits`, `has`'s key, a size), directly or through the functions and lambdas it
+  data is an error (`wt04`). Keys are built with template literals (round 82; round 80's provisional `digits(i)` is gone):
+  `` layerKey(i, rest) => `model.layers.${i}.${rest}`; `` (`wt02`, `tl11`). A loop whose body uses its position (or anything computed
+  from it) where a value known when building is required (a template's `${}`, `has`'s key, a size), directly or through the functions and lambdas it
   calls, runs element by element with its positions known when building (the layer loop); every other loop is a scan or batched. The
   compiler decides it from the program's text, before building (round 81). `has(w, key)` is a Bool known when building, so one recipe covers an optional tensor
   such as Llama's missing `q_norm` (`wt05`). One recipe file per naming: Hugging Face (safetensors) names here; a GGUF recipe uses GGUF's
@@ -635,8 +643,8 @@ What a domain needs is a library module built from general features. Ideas kept 
 - **`match` as an expression** (from Charm lang and PHP 8): `match (kind) { "full_attention" => …, _ => error(…) }`. Literal patterns
   and `_` first; destructuring patterns and guards later. Unmatched without `_` is an error naming the value. Element-wise choice on
   tensors stays `c ? a : b`.
-- **String interpolation** (from Charm lang): `` `model.layers.${i}.mlp` ``. Taking strings apart (matching `"blk.12.attn_q"` against
-  `"blk.{i}.attn_q"`) is a library function, not syntax.
+- **String interpolation**: done in round 82 as template literals (see Values). Taking strings apart (matching `"blk.12.attn_q"` against
+  `"blk.{i}.attn_q"`) is a library function, not syntax. Formatting floats in `${}` is open.
 - **Native functions.** A standard-library function may have its body in C while the language can't yet express it, provided it is
   written so that it could one day be written in Skein itself: declared in Skein with a full signature and specified semantics;
   pure, total and deterministic, with no hidden state; taking and returning only Skein values. The conformance suite tests the

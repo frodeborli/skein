@@ -888,9 +888,24 @@ struct Interp {
 			}
 			bind(params[i], params[i]->y, *given[i], env, tvars, "the argument");
 		}
-		if (def->file == m.std && def->s == "digits" && given.size() == 1) {   /* (digits of a known integer: computed here, as its definition gives it;
-			* the definition stays the meaning and the fallback: round 81, the recipe's 308 keys took 0.14 s through the recursion) */
+		if (def->file == m.std && def->s == "__text" && given.size() == 1) {   /* a template literal's ${x} (round 82): a string as it is, an integer
+			* known when building as its digits (computed here, as the definition gives it: round 81, 308 keys took 0.14 s through the
+			* recursion), anything else a build error */
 			const Value &v = *given[0];
+			auto no = [&](const std::string &what) {
+				fail("build", at, "${} takes a string or an integer known when building, not " + what);
+			};
+			if (v.t == Value::Str) return v;   /* (concat takes it as u8) */
+			if (v.t == Value::Tensor && v.ten.dt == SK_UINT8 && v.ten.shape.size() == 1 && v.ten.batch.empty()) return v;
+			if (v.t == Value::Num && !v.isint) no("a float");
+			if (v.t == Value::Rec) no("a record");
+			if (v.t == Value::Boolw || (v.t == Value::Tensor && v.ten.dt == SK_BOOL)) no("a Bool");
+			if (v.t != Value::Num && v.t != Value::Tensor) no("this value (" + std::string(v.t == Value::Arr ? "a list" : v.t == Value::Fn ? "a function" : "not a tensor") + ")");
+			if (v.t == Value::Tensor) {
+				if (!v.ten.shape.empty() || !v.ten.batch.empty()) no("a tensor of shape " + shape_str(v.ten.shape) + " (only a u8 string of one axis or one integer)");
+				if (!is_int(v.ten.dt)) no(std::string("a float (") + dt_short(v.ten.dt) + ")");
+				if (!v.ten.known || (v.ten.sym ? !v.ten.host : !v.ten.buf)) no("a run-time value (it is known only when the program runs)");
+			}
 			bool ok = false; int64_t k = 0;
 			if (v.t == Value::Num && v.isint) { ok = true; k = v.i; }
 			else if (v.t == Value::Tensor && v.ten.shape.empty() && v.ten.batch.empty() && is_int(v.ten.dt) && v.ten.known && (!v.ten.sym ? v.ten.buf : v.ten.host)) {
@@ -2075,7 +2090,7 @@ struct Interp {
 			std::string nm = e->k == K::Method ? e->s : cal && (cal->k == K::Std || cal->k == K::Name) ? cal->s : "";
 			std::vector<const Node *> args(e->v.begin(), e->v.end());
 			bool user = cal && cal->k == K::Name && cal->decl;
-			if (nm == "digits") for (const Node *a : args) if (reads_any(a, d)) return true;
+			if (nm == "__text") for (const Node *a : args) if (reads_any(a, d)) return true;
 			if (nm == "has" && args.size() == 2 && reads_any(args[1], d)) return true;
 			if (sizes.count(nm)) {   /* (the sizes only: zeros, ones, full take the shape first; reshape(x, s), first(x, n) ...: after x) */
 				size_t from = e->k == K::Method || nm == "zeros" || nm == "ones" || nm == "full" ? 0 : 1;

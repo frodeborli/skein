@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 82: an unterminated template literal is a parse error at the end of the input naming the closing backtick
+//! error parse 7:1 expected the closing ` of the template literal or a template literal's text or ${expression}, found end of input
+skein 1;
+let k = `model.layers.${1}.w;
+k

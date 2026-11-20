@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 82: ${} takes an integer known when building, written as its decimal digits: 0, negative, several digits, past 2^32, one computed
+// when building (a size, a sum of known values, a loop's position)
+//! expect = (lambda b: {"zero": b("n0"), "neg": b("n-305"), "many": b("1234567890123"), "size": b("len=4;"), "sum": b("7"), "loop": b("0,1,2,")})(lambda s: np.frombuffer(s.encode(), dtype=np.uint8).copy())
+skein 1;
+f(x) => `len=${x.shape[0]};`;
+g(n) {
+    let s = ``;
+    foreach sequential (0 to n - 1 as i) { s = concat([s, `${i},`]); }
+    s
+}
+{ zero: `n${0}`, neg: `n${-305}`, many: `${1234567890123}`, size: f(zeros([4], f32)), sum: `${3 + 4}`, loop: g(3) }
