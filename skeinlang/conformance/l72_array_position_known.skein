@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 79: a position out of an array's bounds is a build error (an array is a build-time value; it was a run error, where a tensor's
+// known position was already a build error): here the array of records a loop yields, interpreted and lowered alike
+//! error build 6:69 position 1 is out of bounds for length 1
+skein 1;
+f(xs) { let r = foreach (xs as i => x) { yield { v: x, i: i }; }; r[1].v }
+() => f(zeros([1], f32))

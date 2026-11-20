@@ -1987,7 +1987,7 @@ struct Interp {
 		if (x.t == Value::Arr) {
 			if (named(a, "axis")) fail("build", at, "take() of an array takes no axis");
 			int64_t k = int_arg(at, i, "a position");
-			check_pos(at, k, (int64_t)x.arr->size());
+			check_pos(at, k, (int64_t)x.arr->size(), true);   /* (an array is a build-time value: its positions are known when building; round 79) */
 			return (*x.arr)[(size_t)k];
 		}
 		if (x.t == Value::Str) {   /* a string is a UInt8 tensor of its UTF-8 bytes (positions are byte offsets, round 76) */
