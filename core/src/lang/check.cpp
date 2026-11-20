@@ -649,6 +649,20 @@ struct Checker {
 			if (reduction && red[0] == '[') continue;   /* (x[k] op= v: combined after the loop from its contributions, not state) */
 			n->state.push_back({ d->name, red });
 			if (reduction || n->flag) continue;
+			{   /* (round 79) x[k] op= v with an op that does not combine in any order (-=, /=, ...): say so, not "make it a reduction" */
+				Node *a = first->at;
+				/* (x[k] op= v outside the combining ops is x = std.put(x, k, x[k] op v) by now) */
+				const Node *y = a && a->k == K::Assign && a->s == "=" && a->x && a->x->k == K::Name ? a->y : nullptr;
+				const Node *c = y && y->k == K::Call && y->x && y->x->k == K::Std && y->x->s == "put" && y->v.size() == 3 ? y->v[2] : nullptr;
+				std::string o = !c ? "" : c->k == K::Binary ? c->s : c->k == K::Call && c->x && c->x->k == K::Std ? c->x->s : "";
+				for (auto &f : binary_fns) if (c && c->k == K::Call && f.second == o) o = f.first;   /* (the operator of x[k] op= v) */
+				if (!o.empty() && o.size() <= 2 && !isalpha((unsigned char)o[0])) {
+					err(a, d->name + "[k] " + o + "= v (or " + d->name + "[k] = " + d->name + "[k] " + o + " v) in the parallel foreach at " + at(n) + ": " + o + " does not combine in any order, so the positions it "
+						"writes would depend on the order of the elements; only + * & | ^ (and maximum, minimum) combine into positions (" +
+						(o == "-" ? d->name + "[k] += -v" : o == "/" ? d->name + "[k] *= 1 / v" : std::string("a combining op")) + "), or mark the loop `foreach sequential`");
+					continue;
+				}
+			}
 			err(first->at, "'" + d->name + "' is state of the parallel foreach at " + at(n) + ": each element would depend on the one before; mark the loop `foreach sequential`, "
 				"make '" + d->name + "' a reduction (" + d->name + " op= e or " + d->name + " = " + d->name + " op e with op one of + * & | ^, " + d->name + " = maximum(" + d->name + ", e), "
 				"if (e > " + d->name + ") { " + d->name + " = e; }; e not reading it, and no other use of it in the loop), or add `merge (" + d->name + ": (a, b) => ...)`");

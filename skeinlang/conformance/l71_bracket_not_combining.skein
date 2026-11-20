@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 79: x[k] -= v in a parallel foreach (an operator that does not combine in any order) says so and how to write it, not "make
+// 'h' a reduction"
+//! error load 6:54 h[k] -= v (or h[k] = h[k] - v) in the parallel foreach at 6:34: - does not combine in any order, so the positions it writes would depend on the order of the elements; only + * & | ^ (and maximum, minimum) combine into positions (h[k] += -v), or mark the loop `foreach sequential`
+skein 1;
+f(ks) { let h = zeros([3], f32); foreach (ks as k) { h[k] -= 2.0; } h }
+() => f(i64([0, 0, 2]))
