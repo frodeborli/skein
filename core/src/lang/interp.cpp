@@ -1038,7 +1038,10 @@ struct Interp {
 					memcpy(wdata(r) + k * esize(dt), c.ten.data(), esize(dt));
 				}
 			}
-			return Value::tensor(lowering ? to_sym(r) : r);
+			r.known = true;   /* (numbers and literals converted: known when building, round 80: i64(42) as digits' argument) */
+			if (!lowering) return Value::tensor(r);
+			Ten q = to_sym(r); q.known = true; q.host = r.buf;
+			return Value::tensor(q);
 		}
 		fail("build", at, std::string("cannot convert ") + kind_name(v) + " to " + dt_short(dt));
 	}
@@ -2009,7 +2012,8 @@ struct Interp {
 	static int key_of(const Value &k, std::string &out)
 	{
 		if (k.t == Value::Str) { out = k.str; return 1; }
-		if (k.t != Value::Tensor || k.ten.dt != SK_UINT8 || k.ten.shape.size() != 1 || !k.ten.batch.empty()) return 0;
+		if (k.t != Value::Tensor || k.ten.dt != SK_UINT8 || k.ten.shape.size() != 1) return 0;
+		if (!k.ten.batch.empty()) return 2;   /* (one per element of a batched loop: from its position, not known when building) */
 		std::shared_ptr<const std::vector<uint8_t>> b = !k.ten.sym ? k.ten.buf : k.ten.host;
 		if (!b || k.ten.mask || !k.ten.known) return 2;   /* (interpreted, data is a tensor with its values too: known says which) */
 		out.assign((const char *)b->data(), (size_t)k.ten.shape[0]);
