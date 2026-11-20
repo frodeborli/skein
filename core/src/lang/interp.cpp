@@ -2774,6 +2774,7 @@ struct Interp {
 		case K::Yield: {
 			if (collectors.empty()) fail("build", s, "yield outside a foreach body");
 			Value v = eval(s->x, env);
+			if (v.t == Value::Void && v.str.empty()) fail("build", s->x, "nothing to yield: this has no value");   /* (round 79: was an array of no values, which lowering refused) */
 			Ten mask = path.empty() ? Ten() : path.back();
 			collectors.back()->plain.push_back(v); collectors.back()->masks.push_back(mask); collectors.back()->spread.push_back(0); collectors.back()->ats.push_back(s);
 			break;
@@ -3695,6 +3696,42 @@ struct Interp {
 	                 const std::vector<Node *> *ats = nullptr)
 	{
 		if (N == 0 || ys.empty()) return Value::tensor(to_sym(make(source_dt(srcv), { 0 })));
+		bool recs = false;
+		for (const Value &y : ys) if (y.t == Value::Rec) recs = true;
+		if (recs) {   /* (round 79) records yielded: as interpreted, an array of records, the same fields each of one shape and dtype; each field
+		               * stacked as a yield of its own, then a record per row (a loop not nested in another, no conditional yields) */
+			for (size_t k = 0; k < ys.size(); k++) if (ys[k].t == Value::Tensor || ys[k].weak()) {
+				size_t o = 0; while (o < ys.size() && (ys[o].t == Value::Tensor || ys[o].weak())) o++;
+				yield_mismatch(n, ats, o, k, std::string(kind_name(ys[o])) + "\x01 and a tensor\x02 yielded into one foreach");
+			}
+			for (size_t k = 1; k < ys.size(); k++) {
+				if (ys[k].t != ys[0].t) yield_mismatch(n, ats, 0, k, std::string(kind_name(ys[0])) + "\x01 and " + kind_name(ys[k]) + "\x02 yielded into one foreach");
+				if (rec_shape(ys[k]) != rec_shape(ys[0])) yield_mismatch(n, ats, 0, k, "records of different fields or shapes, " + rec_shape(ys[0]) + "\x01 and " + rec_shape(ys[k]) + "\x02, yielded into one foreach");
+			}
+			bool masked = false;
+			for (const Ten &m : masks) if (m.sym) masked = true;
+			if (D > 0) not_lowered(n, "a loop over a tensor that yields a record, inside another loop");
+			if (masked) not_lowered(n, "a loop over a tensor that yields a record conditionally (its length depends on the data)");
+			std::vector<std::pair<std::string, Value>> cols;
+			for (size_t f = 0; f < ys[0].rec->size(); f++) {
+				std::vector<Value> fv;
+				for (const Value &y : ys) {
+					const Value &x = (*y.rec)[f].second;
+					if (x.t != Value::Tensor && !x.weak()) not_lowered(n, std::string("a loop over a tensor that yields a record holding ") + kind_name(x));
+					fv.push_back(x);
+				}
+				cols.push_back({ (*ys[0].rec)[f].first, stack_loop(n, fv, masks, spread, D, N, srcv, ats) });
+			}
+			int64_t rows = 0;
+			for (size_t k = 0; k < ys.size(); k++) rows += N * (k < spread.size() && spread[k] ? spread[k] : 1);
+			std::vector<Value> out;
+			for (int64_t r = 0; r < rows; r++) {
+				std::vector<std::pair<std::string, Value>> rec;
+				for (auto &c : cols) { Args none; rec.push_back({ c.first, take(n, c.second, Value::num_i(r), none) }); }
+				out.push_back(Value::record(rec));
+			}
+			return Value::array(out);
+		}
 		int dt = -1, weakk = 0;
 		std::vector<int64_t> eshape;
 		bool have = false;

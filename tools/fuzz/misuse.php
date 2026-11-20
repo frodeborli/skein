@@ -23,7 +23,7 @@
  * indices compared as the values they pick); inputs on another device are computed by the reference from host copies. */
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Graph, Input};
-use Skein\{Add, Arange, BroadcastTo, Cast, Concat, Cond, CrossEntropy, CustomVjp, Exp, Full, Less, MatMul, MatMulNbits, Maximum, Neg, OneHot, Pad, Permute, Philox, Quantized, RepeatInterleave, Reshape, Rope, Scan, Shard, Slice, Sub, Sum, Take, TakeAlongAxis, UpdateSlice, WhileLoop};
+use Skein\{Add, Arange, Bitcast, BroadcastTo, Cast, Concat, Cond, CrossEntropy, CustomVjp, Exp, Full, Less, MatMul, MatMulNbits, Maximum, Neg, OneHot, Pad, Permute, Philox, Quantized, RepeatInterleave, Reshape, Rope, Scan, Shard, Slice, Sub, Sum, Take, TakeAlongAxis, UpdateSlice, WhileLoop};
 
 require (getenv('SKEIN_STD') ?: __DIR__ . '/../../bindings/php/skein-std') . '/vendor/autoload.php';
 require __DIR__ . '/../diffops/cases.php';
@@ -437,6 +437,14 @@ function misuse_cases(string $set): array
         ['quant', "quantize_blocks() of NaN", 'any', fn($t) => Skein\quantize_blocks(Buffer::fromString(pack('g*', ...array_fill(0, 32, NAN)))->view(DType::Float32, [32]), 'q8_0')],
         ['quant', "dequantize_blocks() of the wrong length", 'throw', fn($t) => Skein\dequantize_blocks(Buffer::fromString(str_repeat("\1", 5))->view(DType::UInt8, [5]), 'q8_0', [32])],
         ['quant', "new Cast(x, 'nope')", 'throw', fn($t) => new Cast($X(), 'nope')],
+        /* bitcast (round 79): only whole-byte integer and floating point dtypes of one size */
+        ['dtype', 'new Bitcast(Float32, Float16) (sizes differ)', 'throw', fn($t) => $G([new Bitcast($X(), DType::Float16)], $t)->compute(['x' => $x23()])],
+        ['dtype', 'new Bitcast(Float32, Bool)', 'throw', fn($t) => $G([new Bitcast($X(), DType::Bool)], $t)->compute(['x' => $x23()])],
+        ['dtype', 'new Bitcast(Float32, Complex64) (sizes differ)', 'throw', fn($t) => $G([new Bitcast($X(), DType::Complex64)], $t)->compute(['x' => $x23()])],
+        ['dtype', 'new Bitcast(Float64 x, Complex64)', 'throw', fn($t) => $G([new Bitcast(new Input('x', DType::Float64, [2]), DType::Complex64)], $t)->compute(['x' => Buffer::fromString(pack('e*', 1, 2))->view(DType::Float64, [2])])],
+        ['dtype', 'new Bitcast(x, Int4) (packed)', 'throw', fn($t) => $G([new Bitcast($X(), DType::Int4)], $t)->compute(['x' => $x23()])],
+        ['dtype', 'new Bitcast(x, Int32) of a [0] input', 'value', fn($t) => $G([new Bitcast(new Input('x', DType::Float32, [0]), DType::Int32)], $t)->compute(['x' => Buffer::fromString('')->view(DType::Float32, [0])])],
+        ['dtype', 'new Bitcast(x, Int32) of a [1, 1] input', 'value', fn($t) => $G([new Bitcast(new Input('x', DType::Float32, [1, 1]), DType::Int32)], $t)->compute(['x' => Buffer::fromString(pack('g', 1.5))->view(DType::Float32, [1, 1])])],
         ['quant', 'matmul_nbits() with n = 0, k = -1', 'throw', fn($t) => $G([new MatMulNbits($X(), Buffer::fromString(str_repeat("\1", 16))->view(DType::UInt8, [16]), Buffer::fromString(pack('g', 1))->view(DType::Float32, [1]), null, 0, -1)], $t)->compute(['x' => $x23()])],
         ['quant', 'matmul_nbits() with n, k larger than the weights', 'throw', fn($t) => $G([new MatMulNbits($X(), Buffer::fromString(str_repeat("\1", 16))->view(DType::UInt8, [16]), Buffer::fromString(pack('g', 1))->view(DType::Float32, [1]), null, 1 << 20, 3)], $t)->compute(['x' => $x23()])],
         ['quant', 'copy_into() of a different shape', 'throw', fn($t) => Skein\copy_into(Buffer::fromString(str_repeat("\0", 16))->view(DType::Float32, [4]), $x23())],

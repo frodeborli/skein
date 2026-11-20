@@ -451,5 +451,6 @@ function diffops_cases(): array
     foreach ([['Float32', 'Int32', 'n'], ['Int32', 'Float32', 'int'], ['Float16', 'BFloat16', 'n'], ['BFloat16', 'Float16', 'n'], ['Float16', 'Int16', 'n'],
         ['Float64', 'Int64', 'n'], ['Int64', 'Float64', 'int'], ['UInt8', 'Int8', 'int']] as [$f, $t, $k])
         $add('bitcast', ['x' => $in($f, [3, 5], $k)], ['to' => $t]);
+    foreach ([[0, 3], [1, 1], []] as $sh) $add('bitcast', ['x' => $in('Float32', $sh)], ['to' => 'Int32']);   /* (round 79: empty, size-1, 0-d) */
     return $c;
 }

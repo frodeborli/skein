@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 79: a loop over a tensor that yields records is lowered: an array of records as interpreted (each field stacked over the loop,
+// then a record per row): two yields per element, fields of several shapes and dtypes, a number field, and the
+// array read back (length, a row, a field summed over the rows)
+//! input xs = rng.standard_normal((3, 2)).astype(np.float32)
+//! expect = {"n": np.int64(6), "row": {"s": xs[1].sum(), "v": xs[1] * 2, "k": np.int64(1), "c": np.float64(2.5)}, "total": np.float32(3 * xs.sum())}
+skein 1;
+pairs(xs) {
+    let rows = foreach (xs as i => x) { yield { s: sum(x), v: x * 2.0, k: i, c: 2.5 }; yield { s: sum(x) * 2.0, v: x, k: i * 10, c: 0.5 }; };
+    let total = 0.0;
+    foreach (rows as r) { total += r.s; }
+    { n: length(rows), row: rows[2], total: total }
+}
+xs => pairs(xs)
