@@ -2,13 +2,17 @@
 skein 1;
 use "transformer.skein";
 
+// the weights: a record keyed by each tensor's literal name (round 80)
+layerKey(i, rest) => concat(["model.layers.", digits(i), ".", rest]);
+
 layer(x, w, cfg, i) {
-    let h = x + x.rmsNorm(w.input_layernorm).attention(w.self_attn, cfg);
-    h + h.rmsNorm(w.post_attention_layernorm).swiGlu(w.mlp.gate_proj, w.mlp.up_proj, w.mlp.down_proj)
+    let lw = (rest) => w[layerKey(i, rest)];
+    let h = x + x.rmsNorm(lw("input_layernorm.weight")).attention(w, i, cfg);
+    h + h.rmsNorm(lw("post_attention_layernorm.weight")).swiGlu(lw("mlp.gate_proj.weight"), lw("mlp.up_proj.weight"), lw("mlp.down_proj.weight"))
 }
 
 (tokens: int[t], w, cfg) => {
-    let x = w.model.embed_tokens[tokens];
-    foreach sequential (w.model.layers as i => lw) { x = layer(x, lw, cfg, i); }
-    x.rmsNorm(w.model.norm) @ w.lm_head.weight.transpose()
+    let x = w["model.embed_tokens.weight"][tokens];
+    foreach sequential (0 to cfg.num_hidden_layers - 1 as i) { x = layer(x, w, cfg, i); }
+    x.rmsNorm(w["model.norm.weight"]) @ w["lm_head.weight"].transpose()
 }
