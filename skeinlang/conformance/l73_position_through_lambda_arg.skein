@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 82 (found probing round 81's static check): a loop's position given to a function next to a lambda that turns it into a key,
+// apply((j) => r[`k${j}`], i), made the key a run-time value: the check did not see that the callee gives the lambda the position.
+// A lambda given beside a value computed from the position now counts as receiving it; interpreted and lowered alike
+//! expect = {"sum": np.array(7.0), "named": np.array(7.0)}
+skein 1;
+apply(f, x) => f(x);
+applyNamed(x, f) => f(x);
+let r = { k0: 1.0, k1: 2.0, k2: 4.0 };
+() => { sum: foreach (0 to 2 as i) { yield apply((j) => r[`k${j}`], i); }.sum(),
+        named: foreach (0 to 2 as i) { yield applyNamed(i + 0, f: (j) => r[`k${j}`]); }.sum() }

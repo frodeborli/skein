@@ -1,0 +1,2 @@
+output sum f64 0 : 7.0
+output named f64 0 : 7.0

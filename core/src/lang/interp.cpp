@@ -904,7 +904,7 @@ struct Interp {
 			if (v.t == Value::Tensor) {
 				if (!v.ten.shape.empty() || !v.ten.batch.empty()) no("a tensor of shape " + shape_str(v.ten.shape) + " (only a u8 string of one axis or one integer)");
 				if (!is_int(v.ten.dt)) no(std::string("a float (") + dt_short(v.ten.dt) + ")");
-				if (!v.ten.known || (v.ten.sym ? !v.ten.host : !v.ten.buf)) no("a run-time value (it is known only when the program runs)");
+				if (!v.ten.known || (v.ten.sym ? !v.ten.host : !v.ten.buf)) no("a run-time value (known only when the program runs: an input, data computed from one, or the position of a loop of more than 4096 elements)");
 			}
 			bool ok = false; int64_t k = 0;
 			if (v.t == Value::Num && v.isint) { ok = true; k = v.i; }
@@ -2111,6 +2111,17 @@ struct Interp {
 						if (needs_known(def->x, pd, depth + 1)) return true;
 					}
 				}
+			}
+			bool fed = false;   /* (round 82: a lambda given as an argument next to a value computed from d, apply((j) => r[`k${j}`], i): the
+				* callee may give it that value, so its parameters count as computed from d) */
+			for (const Node *a : args) if (reads_any(a->k == K::NamedArg ? a->x : a, d)) { fed = true; break; }
+			if (fed) for (const Node *a : args) {
+				const Node *l = a->k == K::NamedArg ? a->x : a;
+				if (!l || l->k != K::Lambda) continue;
+				std::set<std::string> pd = d;
+				for (const Node *p : l->v) { if (!p->s.empty()) pd.insert(p->s); for (const Node *b : p->binds) pd.insert(b->s); }
+				derive(l->x, pd);
+				if (needs_known(l->x, pd, depth + 1)) return true;
 			}
 		}
 		for (const Node *c : { e->x, e->y, e->z }) if (c && c->k != K::Func && needs_known(c, d, depth)) return true;

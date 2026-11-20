@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 82: a loop's position in ${} is known when building only in a loop of at most 4096 elements; past the cap the error says so
+// (it said "known only when the program runs" alone, which read wrong for a position)
+//! error build 7:45 ${} takes a string or an integer known when building, not a run-time value (known only when the program runs: an input, data computed from one, or the position of a loop of more than 4096 elements)
+skein 1;
+let r = { k0: 1.0 };
+foreach (0 to 4096 as i) { yield has(r, `k${i}`) ? 1.0 : 0.0; }.sum()
