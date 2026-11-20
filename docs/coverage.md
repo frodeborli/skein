@@ -23,7 +23,7 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | avg_pool2d | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
 | binary_cross_entropy | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 |
 | binary_cross_entropy_with_logits | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
-| bitcast | ok 8 | ok 2 | 0/8 ok, 8 error | ok 2 | 0/8 ok, 8 error | ok 2 | 0/8 ok, 8 error | ok 2 | ok 8 | ok 2 | ok 8 | ok 2 | 0/8 ok, 8 error | ok 2 | 0/8 ok, 8 error | ok 2 |
+| bitcast | ok 11 | ok 2 | 1/11 ok, 10 error | ok 2 | 1/11 ok, 10 error | ok 2 | 1/11 ok, 10 error | ok 2 | ok 11 | ok 2 | ok 11 | ok 2 | 1/11 ok, 10 error | ok 2 | 1/11 ok, 10 error | ok 2 |
 | bitwise_and | ok 4 | · | 1/4 ok, 3 error | · | 1/4 ok, 3 error | · | 1/4 ok, 3 error | · | ok 4 | · | ok 4 | · | 1/4 ok, 3 error | · | 1/4 ok, 3 error | · |
 | bitwise_left_shift | ok 3 | · | 0/3 ok, 3 error | · | 0/3 ok, 3 error | · | 0/3 ok, 3 error | · | ok 3 | · | ok 3 | · | 0/3 ok, 3 error | · | 0/3 ok, 3 error | · |
 | bitwise_or | ok 4 | · | 1/4 ok, 3 error | · | 1/4 ok, 3 error | · | 1/4 ok, 3 error | · | ok 4 | · | ok 4 | · | 1/4 ok, 3 error | · | 1/4 ok, 3 error | · |
