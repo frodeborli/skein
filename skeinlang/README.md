@@ -126,6 +126,7 @@ Sharing the walk means the lowering reports the interpreter's load and build err
   | `fma` | **a host step** (round 77) | still no core primitive (no ONNX operator; `a * b + c` rounds twice, and Float32 through Float64 rounds twice too): an `sk_callback` computing `fmaf`/`fma` |
   | conditional yields in loops over arrays | waits | loops over arrays are unrolled; a mask per unrolled element is possible but no case needs it yet |
   | `zip` of an array and a tensor | waits | the same unrolling question |
+  | a filter yielded by a loop (`foreach (xs as x) => foreach (ys as y) { if (…) { yield … } }`) | waits | interpreted, it is a tensor only when every inner filter has the same length (else a build error); lowered, the lengths are known only after the run. It fits as rows and a mask per outer element compacted after the run with a run check of equal lengths, but that is a mask along the second axis, which every consumer of masks would have to know |
   | `x[i] op= v` with an `op` other than `+`, `-`, `max`, `min`, positions from the data or repeating | waits | needs a scatter per operator (`*=`: `scatter_mul`), not in core |
   | `x[i] = maximum(x[i], v)` / `minimum` | **lowered** (round 72) | `scatter_max` / `scatter_min`: core primitives that meet the bar (ONNX `ScatterElements` max/min, `stablehlo.scatter` with max/min) |
 
@@ -149,6 +150,7 @@ Sharing the walk means the lowering reports the interpreter's load and build err
 | `bitcast` | the core primitive `bitcast` (round 78) |
 | `fma` | a host step in the graph (`sk_callback`: the graph runs in parts around it; exact: no backend has a one-rounding fma) (round 77) |
 | functions, lambdas, records, arrays, loops over arrays | inlined / unrolled at build time |
+| a loop over a tensor that yields records (not inside another loop, not conditionally) | each field stacked over the loop, then an array of records by row, as interpreted (round 79) |
 | `std.skein`'s `silu`, `softmax`, `rmsNorm`, `rope`, `attention`, `attentionKv` | named operations `silu`, `softmax`, `rms_norm`, `rope`, `attention`, `attention_kv` |
 | `reshape` (and `flatten`, `unflatten`), `permute`, `concat`, `transpose(x)` | `reshape`, `permute_dims`, `concat` |
 | `argmax`, `intdiv` | skein-std's argmax pattern (ggml's `argmax`), `floor_divide` of `a - fmod(a, b)` |
