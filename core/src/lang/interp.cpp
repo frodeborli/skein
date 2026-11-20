@@ -888,6 +888,22 @@ struct Interp {
 			}
 			bind(params[i], params[i]->y, *given[i], env, tvars, "the argument");
 		}
+		if (def->file == m.std && def->s == "digits" && given.size() == 1) {   /* (digits of a known integer: computed here, as its definition gives it;
+			* the definition stays the meaning and the fallback: round 81, the recipe's 308 keys took 0.14 s through the recursion) */
+			const Value &v = *given[0];
+			bool ok = false; int64_t k = 0;
+			if (v.t == Value::Num && v.isint) { ok = true; k = v.i; }
+			else if (v.t == Value::Tensor && v.ten.shape.empty() && v.ten.batch.empty() && is_int(v.ten.dt) && v.ten.known && (!v.ten.sym ? v.ten.buf : v.ten.host)) {
+				Ten h = v.ten; if (h.sym) h.buf = h.host;
+				ok = true; k = geti(h, 0);
+			}
+			if (ok) {
+				Ten t = str_tensor(std::to_string(k));
+				if (!lowering) return Value::tensor(t);
+				Ten q = to_sym(t); q.known = true; q.host = t.buf;
+				return Value::tensor(q);
+			}
+		}
 		if (lowering && def->file == m.std) {   /* a standard-library function that is one of libskein's named operations: that operation */
 			Value r;
 			if (named_op(at, def->s, env, r)) return r;
@@ -2019,6 +2035,89 @@ struct Interp {
 		out.assign((const char *)b->data(), (size_t)k.ten.shape[0]);
 		return 1;
 	}
+	/* ---- round 81: whether a loop's body uses its position (or anything computed from it) where a value known when building is required:
+	 * digits(), has()'s key, a size (zeros, ones, full, reshape, first, last, from, tiles), directly or through the functions it calls (their
+	 * parameters given such values) and the lambdas it makes. Such a loop runs element by element, its positions known (a layer loop
+	 * building weight names); every other loop is a scan or batched. Static, so nothing is built twice ---- */
+	std::map<const Node *, bool> position_memo;
+	static bool reads_any(const Node *e, const std::set<std::string> &d)
+	{
+		if (!e) return false;
+		if (e->k == K::Name && d.count(e->s)) return true;
+		for (const Node *c : { e->x, e->y, e->z }) if (reads_any(c, d)) return true;
+		for (const Node *c : e->v) if (reads_any(c, d)) return true;
+		return false;
+	}
+	static void derive(const Node *e, std::set<std::string> &d)   /* (names bound to values computed from d, to a fixpoint; scopes ignored) */
+	{
+		for (bool grew = true; grew;) {
+			grew = false;
+			std::function<void(const Node *)> walk = [&](const Node *n) {
+				if (!n) return;
+				if ((n->k == K::Let || n->k == K::Assign) && n->y && reads_any(n->y, d)) {
+					const Node *t = n->k == K::Let ? n : n->x;
+					if (t && !t->s.empty() && d.insert(t->s).second) grew = true;
+					for (const Node *b : n->binds) if (d.insert(b->s).second) grew = true;
+				}
+				if (n->k == K::Let && n->x && n->x != n->y && reads_any(n->x, d) && !n->s.empty() && d.insert(n->s).second) grew = true;
+				for (const Node *c : { n->x, n->y, n->z }) walk(c);
+				for (const Node *c : n->v) walk(c);
+			};
+			walk(e);
+		}
+	}
+	bool needs_known(const Node *e, const std::set<std::string> &d, int depth)
+	{
+		if (!e || depth > 8) return false;
+		static const std::set<std::string> sizes = { "zeros", "ones", "full", "reshape", "first", "last", "from", "tiles" };
+		if (e->k == K::Call || e->k == K::Method) {
+			const Node *cal = e->k == K::Call ? e->x : nullptr;
+			std::string nm = e->k == K::Method ? e->s : cal && (cal->k == K::Std || cal->k == K::Name) ? cal->s : "";
+			std::vector<const Node *> args(e->v.begin(), e->v.end());
+			bool user = cal && cal->k == K::Name && cal->decl;
+			if (nm == "digits") for (const Node *a : args) if (reads_any(a, d)) return true;
+			if (nm == "has" && args.size() == 2 && reads_any(args[1], d)) return true;
+			if (sizes.count(nm)) {   /* (the sizes only: zeros, ones, full take the shape first; reshape(x, s), first(x, n) ...: after x) */
+				size_t from = e->k == K::Method || nm == "zeros" || nm == "ones" || nm == "full" ? 0 : 1;
+				size_t to = nm == "zeros" || nm == "ones" || nm == "full" ? 1 : args.size();
+				for (size_t k = from; k < to && k < args.size(); k++) if (args[k]->k != K::NamedArg && reads_any(args[k], d)) return true;
+			}
+			if (user) {   /* (a function or a lambda: its parameters given values computed from d) */
+				const Node *def = cal->decl;
+				if (def->k == K::Let && def->x && def->x->k == K::Lambda) def = def->x;
+				if (def->k == K::Func || def->k == K::Lambda) {
+					std::set<std::string> pd;   /* (a function sees its parameters; a lambda also the names around it) */
+					if (def->k == K::Lambda) pd = d;
+					bool any = false;
+					for (size_t k = 0; k < def->v.size() && k < args.size(); k++) if (args[k]->k != K::NamedArg && reads_any(args[k], d)) { pd.insert(def->v[k]->s); any = true; }
+					for (const Node *a : args) if (a->k == K::NamedArg && reads_any(a->x, d)) { pd.insert(a->s); any = true; }
+					if (any || (def->k == K::Lambda && !pd.empty())) {
+						derive(def->x, pd);
+						if (needs_known(def->x, pd, depth + 1)) return true;
+					}
+				}
+			}
+		}
+		for (const Node *c : { e->x, e->y, e->z }) if (c && c->k != K::Func && needs_known(c, d, depth)) return true;
+		for (const Node *c : e->v) if (needs_known(c, d, depth)) return true;
+		return false;
+	}
+	bool position_needed(const Node *n)
+	{
+		auto it = position_memo.find(n);
+		if (it != position_memo.end()) return it->second;
+		std::set<std::string> d;
+		if (!n->s2.empty()) d.insert(n->s2);
+		if (n->z && n->z->k == K::Let) {   /* (the element: let v = #s[k]; a range's element is its position) */
+			if (!n->z->s.empty()) d.insert(n->z->s);
+			for (const Node *b : n->z->binds) d.insert(b->s);
+		}
+		derive(n->y, d);
+		bool r = needs_known(n->y, d, 0);
+		position_memo[n] = r;
+		return r;
+	}
+
 	/* a key computed from run-time data: an error, which a loop whose position makes the key catches to run element by element with its
 	 * positions known when building (round 80: a layer loop building weight names), then raised as it is if the key is still not known */
 	struct NeedsKnown : Error {};
@@ -2661,18 +2760,14 @@ struct Interp {
 				else if (src.n > 4096) unroll_notes.push_back("the loop at " + at + " kept one scan (" + std::to_string(src.n) + " elements, past the cap of 4096)");
 				else { unrolled = true; unroll_notes.push_back("the loop at " + at + " run element by element (" + std::to_string(src.n) + ")"); }
 			}
+			if (tensors && !unrolled && src.n <= 4096 && position_needed(n)) {   /* (round 81: decided statically, round 80 tried the scan first) */
+				unrolled = true;
+				unroll_notes.push_back("the loop at " + std::to_string(n->line) + ":" + std::to_string(n->col) + " run element by element (" + std::to_string(src.n) + "): its position is used where a value known when building is required");
+			}
 			if (tensors && !unrolled) {
-				auto scopes = env.scopes; auto sloops = loops; auto spath = path; size_t ncol = collectors.size(), nchk = checks.size(); auto sseen = set_seen;
-				try {
-					Value r = seq ? loop_scan(n, env, src, srcv, by_offsets, ref_off, ref_root, rp) : loop_batched(n, env, src, srcv, by_offsets, ref_off, ref_root, rp);
-					sequential_check(n, env);
-					return r;
-				} catch (NeedsKnown &e) {   /* (round 80: the position makes a record's key: element by element, positions known) */
-					if (src.n > 4096 || known_positions == n) throw;
-					env.scopes = scopes; loops = sloops; path = spath; collectors.resize(ncol); checks.resize(nchk); set_seen = sseen;   /* (the scan's run checks dropped) */
-					unrolled = true;
-					unroll_notes.push_back("the loop at " + std::to_string(n->line) + ":" + std::to_string(n->col) + " run element by element (" + std::to_string(src.n) + "): its position makes a record's key");
-				}
+				Value r = seq ? loop_scan(n, env, src, srcv, by_offsets, ref_off, ref_root, rp) : loop_batched(n, env, src, srcv, by_offsets, ref_off, ref_root, rp);
+				sequential_check(n, env);
+				return r;
 			}
 			if (!arrays && !unrolled) not_lowered(orig, "zip() of an array and a tensor");
 		}
@@ -2682,14 +2777,8 @@ struct Interp {
 		const Node *saved_known = known_positions;
 		if (unrolled) known_positions = n;
 		LoopOut out;
-		auto scopes0 = env.scopes; size_t ncol0 = collectors.size(), nchk0 = checks.size(); auto sseen0 = set_seen;
+		if (!lowering && src.n <= 4096 && position_needed(n)) known_positions = n;   /* (interpreted: the same rule as lowered) */
 		try { out = run_elements(n, env, src, 0, src.n, by_offsets ? &ref_off : nullptr, by_offsets ? &ref_root : nullptr); }
-		catch (NeedsKnown &) {   /* (interpreted: the same rule as lowered, round 80) */
-			if (known_positions == n || lowering || src.n > 4096) { known_positions = saved_known; throw; }
-			env.scopes = scopes0; collectors.resize(ncol0); checks.resize(nchk0); set_seen = sseen0;
-			known_positions = n;
-			try { out = run_elements(n, env, src, 0, src.n, by_offsets ? &ref_off : nullptr, by_offsets ? &ref_root : nullptr); } catch (...) { known_positions = saved_known; throw; }
-		}
 		catch (...) { known_positions = saved_known; throw; }
 		known_positions = saved_known;
 		bool merged = false;

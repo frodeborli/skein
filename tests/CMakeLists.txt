@@ -17,6 +17,12 @@ add_test(NAME skeinlang_position_loop_unrolled COMMAND skl run --lower reference
 add_test(NAME skeinlang_position_loop_cap COMMAND skl run --lower reference --explain ${PROJECT_SOURCE_DIR}/tests/skeinlang/position_cap_4097.skein)
 set_tests_properties(skeinlang_position_loop_unrolled PROPERTIES PASS_REGULAR_EXPRESSION "run element by element \\(4096\\)[^\n]*\n(.*\n)*- f32 \\[\\]: 3\n" FAIL_REGULAR_EXPRESSION "GGML_ASSERT|Assertion|Sanitizer|terminate called")
 set_tests_properties(skeinlang_position_loop_cap PROPERTIES PASS_REGULAR_EXPRESSION "kept one scan \\(4097 elements, past the cap of 4096\\)[^\n]*\n(.*\n)*- f32 \\[\\]: 3\n" FAIL_REGULAR_EXPRESSION "GGML_ASSERT|Assertion|Sanitizer|terminate called")
+# round 81: whether a loop runs element by element is decided statically: not when its position is used only in data, yes when it reaches
+# a record key through a helper function and a lambda
+add_test(NAME skeinlang_position_static_no COMMAND skl run --lower reference --explain ${PROJECT_SOURCE_DIR}/tests/skeinlang/position_static_no.skein)
+add_test(NAME skeinlang_position_static_helper COMMAND skl run --lower reference --explain ${PROJECT_SOURCE_DIR}/tests/skeinlang/position_static_helper.skein)
+set_tests_properties(skeinlang_position_static_no PROPERTIES PASS_REGULAR_EXPRESSION "- f32 \\[\\]: 86\n" FAIL_REGULAR_EXPRESSION "run element by element|GGML_ASSERT|Assertion|Sanitizer|terminate called")
+set_tests_properties(skeinlang_position_static_helper PROPERTIES PASS_REGULAR_EXPRESSION "run element by element \\(2\\): its position is used[^\n]*\n(.*\n)*- f64 \\[\\]: 4\n" FAIL_REGULAR_EXPRESSION "GGML_ASSERT|Assertion|Sanitizer|terminate called")
 # a compiled decode (round 73: sk_lang_compile / sk_lang_program_run through skl generate --state --position): a state carried between runs
 set(skl_decode --state c=f32[8] --position pos --tokens 1,2 --steps 4 ${PROJECT_SOURCE_DIR}/tests/skeinlang/running_sum.skein)
 add_test(NAME skeinlang_compiled_decode COMMAND skl generate --lower reference ${skl_decode})

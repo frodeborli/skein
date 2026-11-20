@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 81: a loop's position reaching a record key only through a helper and a lambda (the static check follows the calls; the
+// ctest skeinlang_position_static_helper checks that it runs element by element), interpreted and lowered alike
+//! expect = np.float64(4.0)
+skein 1;
+key(i) => concat(["k", digits(i)]);
+pick(r, i) => r[key(i)];
+f(r) { let s = 0.0; let get = (i) => pick(r, i); foreach sequential (0 to 1 as l) { s = s + get(l); } s }
+() => f({ k0: 1.5, k1: 2.5 })

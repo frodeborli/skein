@@ -608,8 +608,10 @@ convolution, pooling, norms, softmax, attention (flash included), rope, losses, 
   alike, and checked like a literal one: a missing name is a build error with "did you mean" (`wt02`, `wt03`, `j06`); a key from run-time
   data is an error (`wt04`). Keys are built with `concat` (a list of 1-axis tensors joined; strings are u8 tensors, so it joins them) and
   `digits(i)` (the decimal text of an integer known when building, as u8; written in `std.skein`), both names provisional (`wt06`):
-  `layerKey(i, rest) => concat(["model.layers.", digits(i), ".", rest])`. A loop whose position makes a key runs element by element, its
-  positions known when building (the layer loop). `has(w, key)` is a Bool known when building, so one recipe covers an optional tensor
+  `layerKey(i, rest) => concat(["model.layers.", digits(i), ".", rest])`. A loop whose body uses its position (or anything computed from it)
+  where a value known when building is required (`digits`, `has`'s key, a size), directly or through the functions and lambdas it
+  calls, runs element by element with its positions known when building (the layer loop); every other loop is a scan or batched. The
+  compiler decides it from the program's text, before building (round 81). `has(w, key)` is a Bool known when building, so one recipe covers an optional tensor
   such as Llama's missing `q_norm` (`wt05`). One recipe file per naming: Hugging Face (safetensors) names here; a GGUF recipe uses GGUF's
   own names (`blk.3.attn_q.weight`).
   Tokenizers (`tokenizer.json`) and chat templates are not part of SkeinLang either: the first is a standard file, the second

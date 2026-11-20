@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 81: a loop whose position is used only in data (an index into a tensor, arithmetic) is a scan, not run element by element:
+// the static check says no (tests/CMakeLists.txt: no unrolling note): 0 + 20 + 60 and 0 + 2 + 4, 86
+skein 1;
+f(xs) { let s = 0.0; foreach sequential (0 to 2 as i) { let j = i * 2; s = s + xs[i] * f32(i) + f32(j); } s }
+() => f(f32([10, 20, 30]))
