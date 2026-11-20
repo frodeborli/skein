@@ -180,9 +180,9 @@ How the 163 cases ran differs by target:
   - `merge_check=true`;
   - `lower=<target>`;
   - `bind.<input>=<path>` (round 72): a file bound to a script input. A `.json` file becomes a record of its values (null is left
-    out). Anything else is a tensor file or checkpoint read by `sk_load` (safetensors, sharded or not, `.npz`, ...): a record of its
-    tensors by their dotted names, where numeric parts make arrays, so `model.layers.3.mlp.up_proj.weight` is
-    `w.model.layers[3].mlp.up_proj.weight`. Lowered, the tensors are graph constants that are views of the mapped file (no copy).
+    out). Anything else is a tensor file or checkpoint read by `sk_load` (safetensors, sharded or not, `.npz`, ...): a record keyed by
+    each tensor's literal name, the dots meaning nothing (round 80; round 72 nested it at the dots): `w["model.layers.3.mlp.up_proj.weight"]`,
+    or a key built when building, `w[concat(["model.layers.", digits(i), ".mlp.up_proj.weight"])]`. Lowered, the tensors are graph constants that are views of the mapped file (no copy).
     Interpreted, they are read once. The names stay the checkpoint's: there are no names in the language and no table of them;
   - `policy.<key>=<value>` (round 72): the lowered graph's policy after `prefer=accuracy`, `matmul_precision=highest`
     (`policy.deterministic=true`);
@@ -251,7 +251,7 @@ three. Per token after the first (round 73, RTX 3090): ggml-cuda 0.19 s (the Gen
   position and mask arithmetic) where the Generator's graph is built for ggml (fused norms, its own cache writes).
 
 - **Llama** shares everything but the queries' and keys' norms and Llama 3's rope scaling (frequency factors). It isn't written yet:
-  the recipe would need an optional record field (`if (w has q_norm)`) or two recipes, which is a language question.
+  the recipe can now test for a tensor (`has(w, layerKey(i, "self_attn.q_norm.weight"))`, round 80); it isn't written yet.
 - **Head split and merge** (round 73) are `permute(reshape(x, [t, h, d]), [1, 0, 2])` and its inverse; they were gathers
   (`x.T[range(h).unsqueeze(-1) * d + range(d)].T`). The speed is the same (decode 0.2007 s a token with gathers, 0.2011 s with
   reshape and permute on ggml-cuda): ggml makes both views or copies of the same size.
@@ -337,8 +337,10 @@ Open questions, with the conservative choice made:
    the host; the caches are an input and an output of a fixed capacity, the position a scalar input; attention over the cache masks by
    position (`attentionKv`), so shapes stay static. Lowered, `x[i] = v` of rows along the first axis is `update_slice` (one position known
    when building) or `set_rows` (positions from the data), not a set of the flattened tensor.
-4. **Weight names** (round 72): a checkpoint binds as a record by its own dotted names, with no table. Hugging Face names fit the
-   recipe as they are; a GGUF file's (`blk.3.attn_q.weight`) don't. A per-family table (C++ or a companion file next to the recipe)
-   would map them; none exists yet.
+4. **Weight names** (decided, round 80): a checkpoint binds as a flat record keyed by each tensor's literal name; the dots mean nothing.
+   Keys computed when building (`concat`, `digits`) are checked like literal ones (did you mean); `qwen3.skein` builds them with
+   `layerKey(i, rest)` in a layer loop over `0 to cfg.num_hidden_layers - 1`, which runs element by element when building, so the
+   lowered graph is the same as round 79's. One recipe per naming: a GGUF recipe uses GGUF's own names (`blk.3.attn_q.weight`), no table.
 5. **Reshape, permute and concat** (decided, round 73): built in, as above; the names are provisional.
-6. **An optional record field** (Llama has no `q_norm`): no way to test for a field, so one recipe can't cover both families yet.
+6. **An optional record field** (solved, round 80): `has(w, key)` on bound weights is a Bool known when building, so one recipe covers
+   an optional tensor such as Llama's missing `q_norm`.

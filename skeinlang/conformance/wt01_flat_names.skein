@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 80: a checkpoint bound to an input is a record keyed by each tensor's literal name; the dots mean nothing (lib/flat_weights:
+// model.embed.weight [2, 3] = 0 .. 5, model.layers.<i>.w = i (i = 0, 1, 10), model.layers.0.q_norm.weight, lm_head.weight)
+//! bind w=lib/flat_weights.safetensors
+//! expect = {"embed": np.arange(6, dtype=np.float32).reshape(2, 3), "ten": np.full(3, 10, np.float32), "head": np.array([[1, 0, 0], [0, 1, 0]], np.float32), "has": np.bool_(True)}
+skein 1;
+(w) => { embed: w["model.embed.weight"], ten: w["model.layers.10.w"], head: w["lm_head.weight"], has: has(w, "model.layers.1.w") }

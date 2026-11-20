@@ -27,6 +27,7 @@
  *   //! input <name> = <NumPy expression>      an input (make.py computes it into <case>.expect)
  *   //! expect [<output>] = <NumPy expression> an expected output: the plain-math or NumPy answer (make.py computes it into <case>.expect)
  *   //! warning <phase> <line>:<column> <text> a warning the run must give (one directive each; any other warning fails the case)
+ *   //! bind <input>=<file>                   the input bound to a checkpoint or tensor file, relative to the case (round 80)
  *   //! tol <rtol> [<atol>]                   the tolerance for floats (default: relative 1e-12 Float64, 1e-6 Float32, 1e-3 16-bit)
  * <case>.expect (written by make.py, never by hand) holds the inputs and expected outputs as numbers. */
 #include "skein.h"
@@ -191,12 +192,13 @@ std::vector<std::string> warnings_of(const char *json)
 }
 
 struct Run { sk_status st = SK_OK; std::string msg; sk_lang_tensor *out = nullptr; size_t nout = 0; bool split = false; std::vector<std::string> warnings; };
-Run run_script(const std::string &path, const std::string &src, std::vector<sk_lang_tensor> &in, const std::string &lower)
+Run run_script(const std::string &path, const std::string &src, std::vector<sk_lang_tensor> &in, const std::string &lower, const std::vector<std::string> &binds = {})
 {
 	Run r;
 	std::string lo = "lower=" + lower;
 	std::vector<const char *> opts = { "merge_check=true" };
 	if (!lower.empty()) opts.push_back(lo.c_str());
+	for (const std::string &b : binds) opts.push_back(b.c_str());
 	char *json = nullptr;
 	r.st = sk_lang_run(path.c_str(), src.data(), src.size(), in.data(), in.size(), opts.data(), opts.size(), &r.out, &r.nout, &json);
 	if (json && strstr(json, "ran partly on reference:cpu")) r.split = true;
@@ -256,6 +258,7 @@ std::string run_case(const std::string &path)
 	int err_line = -1, err_col = -1;
 	double rtol = -1, atol = 0;
 	bool has_expect = false;
+	std::vector<std::string> binds;
 	std::vector<std::string> warns;   /* expected warnings: "<phase> warning: \x01:<line>:<col>: \x02<text>" */
 	while (std::getline(lines, line)) {
 		if (line.compare(0, 4, "//! ") != 0) continue;
@@ -277,6 +280,11 @@ std::string run_case(const std::string &path)
 			warns.push_back(ph + " warning: \x01:" + pos + ": \x02" + (b == std::string::npos ? "" : text.substr(b)));
 		} else if (kw == "run") {
 			std::string p; d >> p; run_path = dir_of(path) + "/" + p;
+		} else if (kw == "bind") {   /* //! bind <input>=<file>: the input bound to a checkpoint or tensor file next to the case (round 80) */
+			std::string b; d >> b;
+			size_t eq = b.find('=');
+			if (eq == std::string::npos) return "bad directive: " + line;
+			binds.push_back("bind." + b.substr(0, eq + 1) + dir_of(path) + "/" + b.substr(eq + 1));
 		} else if (kw == "tol") {
 			d >> rtol; if (!(d >> atol)) atol = 0;
 		} else if (kw == "expect" || kw == "input") has_expect = true;
@@ -301,9 +309,9 @@ std::string run_case(const std::string &path)
 	for (auto &i : inputs) in.push_back({ i.first.c_str(), to_dl(i.second) });
 	std::string rs = read_file(run_path);
 	if (rs.empty()) return "cannot read " + run_path;
-	Run ir = run_script(run_path, rs, in, "");
+	Run ir = run_script(run_path, rs, in, "", binds);
 	if (!g_lower.empty()) {   /* the lowered program against the interpreter */
-		Run lr = run_script(run_path, rs, in, g_lower);
+		Run lr = run_script(run_path, rs, in, g_lower, binds);
 		for (auto &t : in) t.tensor->deleter(t.tensor);
 		std::string why;
 		size_t nl = lr.msg.find("not lowered yet: ");

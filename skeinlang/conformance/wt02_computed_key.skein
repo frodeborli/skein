@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 80: a key computed from build-time values reads a weight, checked like a literal one: a layer loop building names with concat
+// and digits (the loop runs element by element, its positions known when building, since they make the keys), and a multi-digit key
+//! bind w=lib/flat_weights.safetensors
+//! expect = {"sum": np.full(3, 3, np.float32), "ten": np.full(3, 10, np.float32)}
+skein 1;
+layerKey(i, rest) => concat(["model.layers.", digits(i), ".", rest]);
+main(w) {
+    let s = zeros([3], f32);
+    foreach sequential (0 to 1 as i) { s = s + w[layerKey(i, "w")]; }
+    { sum: s, ten: w[layerKey(5 + 5, "w")] }
+}
+(w) => main(w)

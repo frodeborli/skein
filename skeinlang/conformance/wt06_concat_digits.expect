@@ -1,0 +1,6 @@
+output zero u8 1 1 : 48
+output seven u8 1 1 : 55
+output many u8 1 13 : 49 50 51 52 53 54 55 56 57 48 49 50 51
+output neg u8 1 4 : 45 51 48 53
+output joined u8 1 19 : 109 111 100 101 108 46 108 97 121 101 114 115 46 49 50 46 109 108 112
+output ints i32 1 5 : 1 2 3 4 5

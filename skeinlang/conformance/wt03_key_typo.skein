@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 80: a computed key that names no tensor is a build error with "did you mean", as a literal one is
+//! bind w=lib/flat_weights.safetensors
+//! error build 7:10 the record has no field 'model.layers.1.ww' (did you mean 'model.layers.1.w'?)
+skein 1;
+layerKey(i, rest) => concat(["model.layers.", digits(i), ".", rest]);
+(w) => w[layerKey(1, "ww")]

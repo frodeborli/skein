@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// a computed string reads no field of a record (a literal string does)
-//! error build 6:13 [] needs an integer position, got "eps": a field is written, r.name or r["name"] with a literal string; a computed string reads no field
+// round 80: a key computed from build-time values reads a record's field (it was an error): a string passed in, a key joined with
+// concat and digits, and has() of a computed key; a JSON number is weak (f64 here)
+//! expect = {"eps": np.float64(1e-5), "two": np.int64(7), "joined": np.float64(10000.0), "hasRope": np.bool_(True), "hasNot": np.bool_(False)}
 skein 1;
 use "lib/json_cfg.json" as cfg;
 k(s) => cfg[s];
-k("eps")
+{ eps: f64(k("eps")), two: i64(cfg[digits(2)]), joined: f64(cfg[concat(["ro", "pe"])].theta), hasRope: has(cfg, concat(["rope", "-type"])), hasNot: has(cfg, concat(["rope", digits(10)])) }

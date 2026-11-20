@@ -62,6 +62,18 @@ bool is_reserved(const std::string &n)
 	return r.count(n) != 0;
 }
 
+/* the edit distance of two names (did you mean) */
+size_t edit_distance(const std::string &a, const std::string &b)
+{
+	std::vector<size_t> d(b.size() + 1);
+	for (size_t j = 0; j <= b.size(); j++) d[j] = j;
+	for (size_t i = 1; i <= a.size(); i++) {
+		size_t prev = d[0]; d[0] = i;
+		for (size_t j = 1; j <= b.size(); j++) { size_t t = d[j]; d[j] = std::min({ d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] != b[j - 1]) }); prev = t; }
+	}
+	return d[b.size()];
+}
+
 namespace {
 
 const std::set<std::string> view_fns = { "rows", "columns", "tiles", "first", "last", "from", "reverse", "step", "slice", "take", "compress" };
@@ -418,7 +430,7 @@ struct Checker {
 				if (!assigning && fi->x && fi->x->k == K::Std && fi->x->s == "#null") field_err(n, fi->x->s2);   /* (a JSON null read) */
 				return;
 			}
-			size_t e = edits(n->s, fi->s);
+			size_t e = edit_distance(n->s, fi->s);
 			if (e < bd) { bd = e; best = fi->s; }
 			if (n_++ < 6) have += (have.empty() ? "" : ", ") + fi->s; else if (n_ == 7) have += ", ...";
 		}
@@ -433,16 +445,6 @@ struct Checker {
 		int line, col;
 		if (after_pos(n->x, br ? "[" : "." + n->s, line, col)) err_span(n, line, br ? col : col + 1, (int)n->s.size() + (br ? 4 : 0), msg);
 		else err(n, msg);
-	}
-	static size_t edits(const std::string &a, const std::string &b)
-	{
-		std::vector<size_t> d(b.size() + 1);
-		for (size_t j = 0; j <= b.size(); j++) d[j] = j;
-		for (size_t i = 1; i <= a.size(); i++) {
-			size_t prev = d[0]; d[0] = i;
-			for (size_t j = 1; j <= b.size(); j++) { size_t t = d[j]; d[j] = std::min({ d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] != b[j - 1]) }); prev = t; }
-		}
-		return d[b.size()];
 	}
 
 	void assign(Node *n)

@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 80: has() on bound weights is a Bool known when building, so one recipe covers an optional tensor (Llama has no q_norm; here
+// only layer 0 has one): the layer loop applies it where it exists
+//! bind w=lib/flat_weights.safetensors
+//! expect = np.array([1 * 1 + 0, 2 * 2 + 0, 3 * 3 + 0], np.float32) * 1 + np.array([1, 2, 3], np.float32) * 2
+skein 1;
+layerKey(i, rest) => concat(["model.layers.", digits(i), ".", rest]);
+qNorm(w, i, x) => if (has(w, layerKey(i, "q_norm.weight"))) { x * w[layerKey(i, "q_norm.weight")] } else { x };
+main(w) {
+    let x = f32([1, 2, 3]);
+    let s = zeros([3], f32);
+    foreach sequential (0 to 1 as i) { s = s + qNorm(w, i, x) * w[layerKey(i, "w")]; }
+    s
+}
+(w) => main(w)

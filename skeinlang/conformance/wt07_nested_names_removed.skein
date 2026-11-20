@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 80: round 72's nested form (the names split at their dots into records) is gone: w.model is an error that says how to read
+// the tensor by its whole name
+//! bind w=lib/flat_weights.safetensors
+//! error build 7:8 the record has no field 'model' (its keys are whole names such as 'model.embed.weight', and the dots mean nothing
+skein 1;
+(w) => w.model.layers

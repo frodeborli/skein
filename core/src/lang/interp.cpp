@@ -898,7 +898,13 @@ struct Interp {
 			for (const Value *g : given) {
 				const Value &v = *g;
 				int64_t rank = -1, len = -1;
-				if (v.t == Value::Tensor && !v.ten.mask) { rank = (int64_t)v.ten.shape.size(); if (rank) len = v.ten.shape[0]; }
+				if (v.t == Value::Tensor && !v.ten.mask) {
+					rank = (int64_t)v.ten.shape.size(); if (rank) len = v.ten.shape[0];
+					else if (is_int(v.ten.dt) && v.ten.batch.empty() && (!v.ten.sym ? v.ten.buf : v.ten.host)) {   /* (a known 0-d integer: its value, round 80) */
+						Ten h = v.ten; if (h.sym) h.buf = h.host;
+						int64_t x = geti(h, 0); if (x >= 0) len = x;
+					}
+				}
 				else if (v.t == Value::Arr) len = (int64_t)v.arr->size();
 				else if (v.t == Value::Num && v.isint && v.i >= 0) len = v.i;
 				me.m.push_back(rank); me.m.push_back(len);
@@ -912,7 +918,10 @@ struct Interp {
 				if (!any) {
 					std::string args;
 					for (size_t k = 0; k < given.size(); k++) args += (k ? ", " : "") + describe(*given[k]);
-					fail("build", at, def->s + " calls itself (" + args + ") without shrinking a measure known when building: some argument's rank, list length or non-negative integer must be smaller at every recursive call, so the recursion ends when the program is built");
+					std::string msg = def->s + " calls itself (" + args + ") without shrinking a measure known when building: some argument's rank, list length or non-negative integer must be smaller at every recursive call, so the recursion ends when the program is built";
+					for (const Value *g : given)   /* (an integer from run-time data: a loop whose position it is runs element by element, its positions known; round 80) */
+						if (g->t == Value::Tensor && g->ten.shape.empty() && is_int(g->ten.dt) && (g->ten.sym ? !g->ten.host : !g->ten.known)) { NeedsKnown nk; nk.d.severity = "error"; nk.d.phase = "build"; try { fail("build", at, msg); } catch (Error &e) { nk.d = e.d; } throw nk; }
+					fail("build", at, msg);
 				}
 				break;
 			}
@@ -1253,8 +1262,11 @@ struct Interp {
 		if (f == "has") {   /* has(r, "k"): whether the record has the field (a null one too); the checker decides it when it sees the record */
 			only(at, f, a, 2, 2, {});
 			if (a.pos[0].t != Value::Rec) need("build", at, argn(at, 0), "has()", "a record", a.pos[0]);
-			if (a.pos[1].t != Value::Str) need("build", at, argn(at, 1), "has()", "a field name, a string", a.pos[1]);
-			for (auto &kv : *a.pos[0].rec) if (kv.first == a.pos[1].str) return Value::boolean(true);
+			std::string key;
+			int k = key_of(a.pos[1], key);
+			if (k == 0) need("build", at, argn(at, 1), "has()", "a field name, a string", a.pos[1]);
+			if (k == 2) unknown_key(at, argn(at, 1), "has()", a.pos[1]);
+			for (auto &kv : *a.pos[0].rec) if (kv.first == key) return Value::boolean(true);
 			return Value::boolean(false);
 		}
 		if (f == "topk") {   /* topk(x, k, largest: true): the k largest (smallest) of a 1-axis tensor, best first, and their positions: { values, indices } */
@@ -1480,7 +1492,9 @@ struct Interp {
 				a.pos[0] = Value::array(rows);
 			}
 			if (a.pos[0].t != Value::Arr || a.pos[0].arr->empty()) fail("build", at, "concat() takes a list of tensors, got " + describe(a.pos[0]));
-			const std::vector<Value> &xs = *a.pos[0].arr;
+			std::vector<Value> xs_ = *a.pos[0].arr;
+			for (Value &v : xs_) if (v.t == Value::Str) v = Value::tensor(str_tensor(v.str));   /* (a string is a UInt8 tensor: strings join; round 80) */
+			const std::vector<Value> &xs = xs_;
 			for (const Value &v : xs) if (v.t != Value::Tensor) fail("build", at, "concat(): an element is " + describe(v) + ", not a tensor");
 			const Ten &x0 = xs[0].ten;
 			int64_t ax = axis_arg(at, a, x0.shape.size(), 0);
@@ -1490,6 +1504,19 @@ struct Interp {
 				bool ok = v.ten.shape.size() == x0.shape.size();
 				for (size_t k = 0; ok && k < x0.shape.size(); k++) if ((int64_t)k != ax && v.ten.shape[k] != x0.shape[k]) ok = false;
 				if (!ok) fail("build", at, "concat() along axis " + std::to_string(ax) + ": " + describe(xs[0]) + " and " + describe(v) + " differ on another axis");
+			}
+			bool all_known = lowering;   /* (lowering, parts known when building: joined now, the result known: a key; round 80) */
+			for (const Value &v : xs) if (!(v.ten.sym ? v.ten.host && v.ten.known && v.ten.batch.empty() : true)) all_known = false;
+			if (all_known) {
+				std::vector<Value> hs;
+				for (const Value &v : xs) { Ten h = v.ten; if (h.sym) { h.sym = Ref(); h.buf = v.ten.host; h.host = nullptr; } hs.push_back(Value::tensor(h)); }
+				Args ha; ha.pos.push_back(Value::array(hs)); ha.named = a.named;
+				lowering = false;
+				Value r;
+				try { r = builtin(at, "concat", ha); } catch (...) { lowering = true; throw; }
+				lowering = true;
+				Ten q = to_sym(r.ten); q.known = true; q.host = r.ten.buf;
+				return Value::tensor(q);
 			}
 			bool sym = false;
 			std::vector<int64_t> bt;
@@ -1976,9 +2003,74 @@ struct Interp {
 		Ref sum = B->add(Opd(B->mul(Opd(reshape(idx.sym, is)), Opd(st[ax]))), Opd(reshape(constant(c), cat(cb, cs))));
 		return of_expr(bcast(sum, cat(idx.batch, shape)), nb);
 	}
+	/* ---- record keys (round 80): a string, or a 1-axis UInt8 tensor known when building (concat, digits); 0: not a key, 1: a key, 2: computed
+	 * from run-time data ---- */
+	static Ten str_tensor(const std::string &s) { Ten b = make(SK_UINT8, { (int64_t)s.size() }); memcpy(wdata(b), s.data(), s.size()); b.known = true; return b; }
+	static int key_of(const Value &k, std::string &out)
+	{
+		if (k.t == Value::Str) { out = k.str; return 1; }
+		if (k.t != Value::Tensor || k.ten.dt != SK_UINT8 || k.ten.shape.size() != 1 || !k.ten.batch.empty()) return 0;
+		std::shared_ptr<const std::vector<uint8_t>> b = !k.ten.sym ? k.ten.buf : k.ten.host;
+		if (!b || k.ten.mask || !k.ten.known) return 2;   /* (interpreted, data is a tensor with its values too: known says which) */
+		out.assign((const char *)b->data(), (size_t)k.ten.shape[0]);
+		return 1;
+	}
+	/* a key computed from run-time data: an error, which a loop whose position makes the key catches to run element by element with its
+	 * positions known when building (round 80: a layer loop building weight names), then raised as it is if the key is still not known */
+	struct NeedsKnown : Error {};
+	[[noreturn]] void unknown_key(Node *at, const Node *operand, const std::string &op, const Value &k)
+	{
+		try { need("build", at, operand, op, "a key known when building", k, "a record's fields are known when building, so a key computed from run-time data reads none"); }
+		catch (Error &e) { NeedsKnown nk; nk.d = e.d; throw nk; }
+	}
+	/* the record r's field named key, read at `at`; missing: a build error naming the closest key (did you mean) */
+	Value keyed(Node *at, const Value &r, const std::string &key)
+	{
+		for (auto &kv : *r.rec) if (kv.first == key) return kv.second;
+		fail("build", at, "the record has no field '" + key + "' (" + key_hint(r, key) + ")");
+	}
+	static std::string key_hint(const Value &r, const std::string &key)
+	{
+		std::string best, have;
+		size_t bd = SIZE_MAX, n = 0;
+		for (auto &kv : *r.rec) {
+			size_t e = edit_distance(key, kv.first);
+			if (e < bd) { bd = e; best = kv.first; }
+			if (n++ < 6) have += (have.empty() ? "" : ", ") + kv.first; else if (n == 7) have += ", ...";
+		}
+		if (!best.empty() && bd < key.size() && bd <= std::max<size_t>(1, key.size() / 3)) return "did you mean '" + best + "'?";
+		for (auto &kv : *r.rec) if (kv.first.compare(0, key.size() + 1, key + ".") == 0)   /* (a dotted name read as nested records: round 72's form) */
+			return "its keys are whole names such as '" + kv.first + "', and the dots mean nothing: write r[\"" + kv.first + "\"] (round 80)";
+		return "its fields: " + (have.empty() ? std::string("none") : have);
+	}
 	Value take(Node *at, const Value &x, const Value &i, Args &a)
 	{
-		if (i.t == Value::Str) need("build", at, argn(at, 1), "[]", "an integer position", i, x.t == Value::Rec ? "a field is written, r.name or r[\"name\"] with a literal string; a computed string reads no field" : "");
+		if (x.t == Value::Rec) {   /* r[key]: a key known when building (round 80: computed ones too) */
+			std::string key;
+			int k = key_of(i, key);
+			if (k == 1) { if (named(a, "axis")) fail("build", at, "a record's field is read without an axis"); return keyed(at, x, key); }
+			if (k == 2) unknown_key(at, argn(at, 1), "[]", i);
+		}
+		if (i.t == Value::Str) need("build", at, argn(at, 1), "[]", "an integer position", i);
+		if (lowering && x.t == Value::Tensor && x.ten.sym && x.ten.affine.loop == -2 && x.ten.shape.size() == 1 && x.ten.batch.empty() && a.named.empty()
+		    && ((i.t == Value::Num && i.isint) || (i.t == Value::Tensor && !i.ten.sym && i.ten.known && i.ten.shape.empty() && i.ten.batch.empty() && is_int(i.ten.dt)))) {
+			int64_t k = i.t == Value::Num ? i.i : geti(i.ten, 0);   /* (an element of a range at a known position: known, round 80) */
+			check_pos(at, k, x.ten.shape[0], true);
+			Ten h = make(SK_INT64, {}); int64_t v = x.ten.affine.b + x.ten.affine.a * k; memcpy(wdata(h), &v, 8); h.known = true;
+			return Value::tensor(h);   /* (a constant, as the element's position is) */
+		}
+		if (lowering && x.t == Value::Tensor && x.ten.sym && x.ten.host && x.ten.known && x.ten.batch.empty() && !x.ten.mask && a.named.empty()
+		    && (i.t == Value::Num || (i.t == Value::Tensor && !i.ten.sym && i.ten.known && i.ten.batch.empty()))) {   /* (a known value at a known position:
+			* known, round 80: the elements of a range in a loop run element by element, so that a key or a recursion can use them) */
+			Ten h = x.ten; h.sym = Ref(); h.buf = x.ten.host; h.host = nullptr;
+			lowering = false;
+			Value r;
+			try { r = take(at, Value::tensor(h), i, a); } catch (...) { lowering = true; throw; }
+			lowering = true;
+			if (r.t != Value::Tensor) return r;
+			Ten q = to_sym(r.ten); q.weak = r.ten.weak; q.known = true; q.host = r.ten.buf;
+			return Value::tensor(q);
+		}
 		if (x.t == Value::Zip) {   /* (a foreach's element of zip(...): the array of the parts' elements) */
 			std::vector<Value> e;
 			for (const Value &c : *x.arr) e.push_back(take(at, c, i, a));
@@ -1990,11 +2082,7 @@ struct Interp {
 			check_pos(at, k, (int64_t)x.arr->size(), true);   /* (an array is a build-time value: its positions are known when building; round 79) */
 			return (*x.arr)[(size_t)k];
 		}
-		if (x.t == Value::Str) {   /* a string is a UInt8 tensor of its UTF-8 bytes (positions are byte offsets, round 76) */
-			Ten b = make(SK_UINT8, { (int64_t)x.str.size() });
-			memcpy(wdata(b), x.str.data(), x.str.size());
-			return take(at, Value::tensor(b), i, a);
-		}
+		if (x.t == Value::Str) return take(at, Value::tensor(str_tensor(x.str)), i, a);   /* a string is a UInt8 tensor of its UTF-8 bytes (positions are byte offsets, round 76) */
 		if (x.t != Value::Tensor) fail("build", at, std::string("cannot index ") + kind_name(x));
 		const Ten &t = x.ten;
 		if (t.mask) not_lowered(at, "indexing a conditional yield (its length depends on the data)");
@@ -2228,7 +2316,7 @@ struct Interp {
 				}
 				return kv.second;
 			}
-			need("build", at, at->x, at->s2 == "[]" ? "[\"" + f + "\"]" : "." + f, "a record with that field", r);
+			fail("build", at, "the record has no field '" + f + "' (" + key_hint(r, f) + ")");
 		}
 		if (at->s2 == "[]") need("build", at, at->x, "[\"" + f + "\"]", "a record (a string key reads a record's field; the index of a tensor or a string is an integer)", r);
 		fail("build", at, std::string("cannot read the field '") + f + "' of " + kind_name(r));
@@ -2570,9 +2658,17 @@ struct Interp {
 				else { unrolled = true; unroll_notes.push_back("the loop at " + at + " run element by element (" + std::to_string(src.n) + ")"); }
 			}
 			if (tensors && !unrolled) {
-				Value r = seq ? loop_scan(n, env, src, srcv, by_offsets, ref_off, ref_root, rp) : loop_batched(n, env, src, srcv, by_offsets, ref_off, ref_root, rp);
-				sequential_check(n, env);
-				return r;
+				auto scopes = env.scopes; auto sloops = loops; auto spath = path; size_t ncol = collectors.size(), nchk = checks.size(); auto sseen = set_seen;
+				try {
+					Value r = seq ? loop_scan(n, env, src, srcv, by_offsets, ref_off, ref_root, rp) : loop_batched(n, env, src, srcv, by_offsets, ref_off, ref_root, rp);
+					sequential_check(n, env);
+					return r;
+				} catch (NeedsKnown &e) {   /* (round 80: the position makes a record's key: element by element, positions known) */
+					if (src.n > 4096 || known_positions == n) throw;
+					env.scopes = scopes; loops = sloops; path = spath; collectors.resize(ncol); checks.resize(nchk); set_seen = sseen;   /* (the scan's run checks dropped) */
+					unrolled = true;
+					unroll_notes.push_back("the loop at " + std::to_string(n->line) + ":" + std::to_string(n->col) + " run element by element (" + std::to_string(src.n) + "): its position makes a record's key");
+				}
 			}
 			if (!arrays && !unrolled) not_lowered(orig, "zip() of an array and a tensor");
 		}
@@ -2582,7 +2678,15 @@ struct Interp {
 		const Node *saved_known = known_positions;
 		if (unrolled) known_positions = n;
 		LoopOut out;
-		try { out = run_elements(n, env, src, 0, src.n, by_offsets ? &ref_off : nullptr, by_offsets ? &ref_root : nullptr); } catch (...) { known_positions = saved_known; throw; }
+		auto scopes0 = env.scopes; size_t ncol0 = collectors.size(), nchk0 = checks.size(); auto sseen0 = set_seen;
+		try { out = run_elements(n, env, src, 0, src.n, by_offsets ? &ref_off : nullptr, by_offsets ? &ref_root : nullptr); }
+		catch (NeedsKnown &) {   /* (interpreted: the same rule as lowered, round 80) */
+			if (known_positions == n || lowering || src.n > 4096) { known_positions = saved_known; throw; }
+			env.scopes = scopes0; collectors.resize(ncol0); checks.resize(nchk0); set_seen = sseen0;
+			known_positions = n;
+			try { out = run_elements(n, env, src, 0, src.n, by_offsets ? &ref_off : nullptr, by_offsets ? &ref_root : nullptr); } catch (...) { known_positions = saved_known; throw; }
+		}
+		catch (...) { known_positions = saved_known; throw; }
 		known_positions = saved_known;
 		bool merged = false;
 		for (auto &s : n->state) if (s.op == "merge") merged = true;
@@ -4296,7 +4400,7 @@ struct Interp {
 			if (pushed.empty()) msg += " none";
 			for (size_t k = 0; k < pushed.size(); k++) msg += (k ? ", " : " ") + pushed[k];
 			msg += "; ifs on a loop's position built only on their rows: " + std::to_string(prunes);
-			for (size_t k = 0; k < unroll_notes.size(); k++) msg += (k ? ", " : "; loops with state and an if on their position: ") + unroll_notes[k];
+			for (size_t k = 0; k < unroll_notes.size(); k++) msg += (k ? ", " : "; loops run element by element or kept one scan: ") + unroll_notes[k];
 			if (!opt.states.empty()) {
 				msg += "; states kept on the device:";
 				for (size_t k = 0; k < L.nout; k++) if (is_state[k]) msg += " " + L.names[k] + (into[k] ? " (read there, written into it in place)" : " (from the host this run, kept there after)");
@@ -4439,25 +4543,6 @@ struct Interp {
 
 	const Node *argn(const Node *at, size_t k) { return at && at->k == K::Call && k < at->v.size() && at->v[k]->k != K::NamedArg ? at->v[k] : nullptr; }
 
-	/* the tensors by dotted names as nested records; parts that are all numbers 0 .. n-1 make an array */
-	struct Tree { Ten t; bool leaf = false; std::vector<std::pair<std::string, Tree>> kids; };
-	Value tree_value(const Tree &n)
-	{
-		if (n.leaf) return Value::tensor(n.t);
-		bool arr = !n.kids.empty();
-		for (size_t i = 0; i < n.kids.size() && arr; i++) {
-			const std::string &k = n.kids[i].first;
-			arr = !k.empty() && k.find_first_not_of("0123456789") == std::string::npos;
-		}
-		if (arr) {
-			std::vector<const Tree *> by(n.kids.size(), nullptr);
-			for (auto &kv : n.kids) { size_t i = (size_t)std::stoull(kv.first); if (i >= by.size() || by[i]) { arr = false; break; } by[i] = &kv.second; }
-			if (arr) { std::vector<Value> a; for (const Tree *t : by) a.push_back(tree_value(*t)); return Value::array(a); }
-		}
-		std::vector<std::pair<std::string, Value>> r;
-		for (auto &kv : n.kids) r.push_back({ kv.first, tree_value(kv.second) });
-		return Value::record(r);
-	}
 	Value bind_value(Node *at, const std::string &name, const std::string &path)
 	{
 		auto bad = [&](const std::string &why) { fail("build", at, "the input '" + name + "' bound to " + path + ": " + why); };
@@ -4480,26 +4565,11 @@ struct Interp {
 			sk_graph_release(gr);
 			for (size_t i = 0; i < n; i++) { vals[i] = copy_out(res[i]); res[i]->deleter(res[i]); }
 		}
-		Tree root;
-		for (size_t i = 0; i < n; i++) {
-			Tree *cur = &root;
-			std::string nm = outs[i].name;
-			size_t st = 0;
-			while (true) {
-				size_t dot = nm.find('.', st);
-				std::string part = nm.substr(st, dot == std::string::npos ? std::string::npos : dot - st);
-				Tree *next = nullptr;
-				for (auto &kv : cur->kids) if (kv.first == part) next = &kv.second;
-				if (!next) { cur->kids.push_back({ part, Tree() }); next = &cur->kids.back().second; }
-				cur = next;
-				if (dot == std::string::npos) break;
-				st = dot + 1;
-			}
-			if (cur->leaf || !cur->kids.empty()) { sk_graph_release(g); bad("the name '" + nm + "' is also a group of others"); }
-			cur->leaf = true; cur->t = vals[i];
-		}
+		/* a record keyed by each tensor's literal name in the file; the dots mean nothing (round 80: no longer nested records by the dots) */
+		std::vector<std::pair<std::string, Value>> r;
+		for (size_t i = 0; i < n; i++) r.push_back({ outs[i].name, Value::tensor(vals[i]) });
 		sk_graph_release(g);
-		return tree_value(root);
+		return Value::record(r);
 	}
 
 	std::vector<std::pair<std::string, HostTensor>> script(const std::vector<std::pair<std::string, HostTensor>> &inputs)

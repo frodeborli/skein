@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 80: a key computed from run-time data is an error: a record's fields are known when building
+//! bind w=lib/flat_weights.safetensors
+//! input k = np.frombuffer(b"lm_head.weight", dtype=np.uint8).copy()
+//! error build 7:13 [] needs a key known when building
+skein 1;
+(w, k) => w[k]

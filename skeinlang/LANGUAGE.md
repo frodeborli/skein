@@ -601,8 +601,17 @@ convolution, pooling, norms, softmax, attention (flash included), rope, losses, 
   grows a new name never breaks a file that already uses that name (`s55`; round 76). A `use` imports the file's named functions (not its
   private ones, not its `let`s, and not what that file uses itself). There is no `use name;`. libskein caches each file's parsed, checked
   form by path and modification time.
-- A model is `model.skein` + `config.json` + weights + `tokenizer.json`. Recipes use canonical (Hugging Face) weight names and config
-  keys. Mapping other formats (GGUF) onto them is the loader's job, in libskein and shared by every binding, outside the language.
+- A model is `model.skein` + `config.json` + weights + `tokenizer.json`. **Weights** are a run-time input bound by the host (`--bind
+  w=<checkpoint>`): a record keyed by each tensor's literal name in the file, the dots meaning nothing (`w["model.layers.3.mlp.up_proj.weight"]`;
+  round 80, Frode's decision: round 72's records nested at the dots are gone, and `w.model` is an error that says so, `wt07`). Names and
+  shapes are known when building, so **a key computed from build-time values** is allowed on any record, bound weights and imported JSON
+  alike, and checked like a literal one: a missing name is a build error with "did you mean" (`wt02`, `wt03`, `j06`); a key from run-time
+  data is an error (`wt04`). Keys are built with `concat` (a list of 1-axis tensors joined; strings are u8 tensors, so it joins them) and
+  `digits(i)` (the decimal text of an integer known when building, as u8; written in `std.skein`), both names provisional (`wt06`):
+  `layerKey(i, rest) => concat(["model.layers.", digits(i), ".", rest])`. A loop whose position makes a key runs element by element, its
+  positions known when building (the layer loop). `has(w, key)` is a Bool known when building, so one recipe covers an optional tensor
+  such as Llama's missing `q_norm` (`wt05`). One recipe file per naming: Hugging Face (safetensors) names here; a GGUF recipe uses GGUF's
+  own names (`blk.3.attn_q.weight`).
   Tokenizers (`tokenizer.json`) and chat templates are not part of SkeinLang either: the first is a standard file, the second
   belongs to userspace.
 - Recipes are safe to download: no files, network or code execution; loops are bounded; memory is limited by the Project's budgets.

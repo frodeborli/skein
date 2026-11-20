@@ -1,0 +1,5 @@
+output eps f64 0 : 1e-05
+output two i64 0 : 7
+output joined f64 0 : 10000.0
+output hasRope bool 0 : 1
+output hasNot bool 0 : 0

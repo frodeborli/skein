@@ -19,6 +19,8 @@
 namespace sk {
 namespace lang {
 
+size_t edit_distance(const std::string &a, const std::string &b);   /* (check.cpp: did you mean) */
+
 enum class K {
 	Program, Use, Func, Let, Bind, Lambda, Param, Type, Foreach, MergeRule, Yield, Assign, ExprStmt, If, Block, Ternary, Binary,
 	Unary, Call, NamedArg, Method, Field, Index, Std, Number, String, Bool, Name, Array, Record, FieldInit, To

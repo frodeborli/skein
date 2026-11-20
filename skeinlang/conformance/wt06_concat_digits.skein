@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 80: digits(i), the decimal text of an integer known when building as UTF-8 bytes (u8), and concat of a list of 1-axis tensors
+// (strings are u8 tensors, so it joins them); digits(0), one digit, several, negative, past 2^32; both names provisional
+//! expect = (lambda b: {"zero": b("0"), "seven": b("7"), "many": b("1234567890123"), "neg": b("-305"), "joined": b("model.layers.12.mlp"), "ints": np.array([1, 2, 3, 4, 5], np.int32)})(lambda s: np.frombuffer(s.encode(), dtype=np.uint8).copy())
+skein 1;
+{ zero: digits(0), seven: digits(7), many: digits(1234567890123), neg: digits(-305), joined: concat(["model.layers.", digits(12), ".mlp"]),
+  ints: concat([i32([1, 2]), i32([3]), i32([4, 5])]) }

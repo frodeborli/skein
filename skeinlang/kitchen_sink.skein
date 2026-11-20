@@ -155,6 +155,18 @@ ropeFactor(cfg) => if (has(cfg, "rope_scaling")) { cfg.rope_scaling.factor } els
 // is: a type test with annotation syntax on its right, always decided at load or build time; no narrowing (yet).
 headDim(cfg, x) => if (x is f32[?, 128]) { 128 } else { cfg.head_dim };
 
+// [planned] Weights are a run-time input bound by the host (skl generate --bind w=<checkpoint>): a record keyed by each
+// tensor's literal name in the file; the dots mean nothing. Names and shapes are known when building, so a key computed
+// from build-time values is allowed and checked like a literal one (a missing name is a build error with "did you mean").
+// One recipe file per format: safetensors names here, GGUF's own names (blk.3.attn_q.weight) in a GGUF recipe.
+// A string is a u8 tensor, so + adds bytes; strings join with concat, and digits(i) is the decimal text of an integer
+// (both [planned], names provisional).
+layerKey(i, rest) => concat(["model.layers.", digits(i), ".", rest]);
+qProj(w, i) => w[layerKey(i, "self_attn.q_proj.weight")];
+qNorm(w, i, x) => if (has(w, layerKey(i, "self_attn.q_norm.weight"))) {
+    x.rmsNorm(w[layerKey(i, "self_attn.q_norm.weight")])
+} else { x };                                              // Llama has no q_norm: one recipe covers both
+
 
 // ============================================================================================================
 // 6. Numbers and operators                                                                    [v1] [r75] [planned]
