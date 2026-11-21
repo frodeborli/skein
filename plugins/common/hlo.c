@@ -504,15 +504,15 @@ static V reduce_step(T *c, const sk_step *s, V x)
 /* NumPy's matmul as one dot_general: a vector operand becomes a matrix of one row or column (that dimension is removed from the result again);
  * [..., m, k] x [k, n] contracts with a's leading dimensions as free dimensions, otherwise both operands are broadcast to the common batch shape
  * (batching_dims). Float16/BFloat16 products accumulate in Float32 */
-static V matmul_step(T *c, const sk_step *s, V a, V b)
+static V matmul_step(T *c, const sk_step *s, V a, V b, int in)
 {
-	int out = s->dtype, accdt = is_low(out) ? SK_FLOAT32 : out;
+	int out = s->dtype, accdt = is_low(out) || is_low(in) ? SK_FLOAT32 : out;
 	bool a1 = a.nd == 1, b1 = b.nd == 1;
 	int64_t rd[ND];
 	int rn = 0;
 	V r;
 
-	a = convert(c, a, out); b = convert(c, b, out);
+	a = convert(c, a, in); b = convert(c, b, in);
 	if (a1) a = reshape_to(c, a, 2, (int64_t[]){ 1, a.d[0] });
 	if (b1) b = reshape_to(c, b, 2, (int64_t[]){ b.d[0], 1 });
 	if (b.nd == 2) {
@@ -1705,7 +1705,34 @@ static void step_op(T *c, int slot)
 		break;
 	}
 	case SKOP_SUM: case SKOP_MAX: case SKOP_PROD: r = reduce_step(c, s, OPV(0)); break;
-	case SKOP_MATMUL: r = matmul_step(c, s, OPV(0), OPV(1)); break;
+	case SKOP_MATMUL: {
+		/* (round 83) a Float32 product with a weight widened from Float16 or BFloat16 (cast(w), or a transpose of it: a model holding its weights
+		 * narrow and computing in Float32): the product of the narrow weight as it is and the activation rounded to its dtype, accumulated in
+		 * Float32, so that XLA never widens the weight (a copy of every weight in Float32 at every run); where the product's precision allows
+		 * the rounding (Float16: high, BFloat16: medium; under 'highest' the product stays exact) */
+		int k = -1, low = 0;
+		for (int j = 1; j >= 0 && s->dtype == SK_FLOAT32 && k < 0; j--) {
+			const sk_step *o = &c->p->steps[s->operands[j]];
+			if (o->kind == SK_STEP_OP && o->op == SKOP_PERMUTE_DIMS) o = &c->p->steps[o->operands[0]];
+			int ld = o->kind == SK_STEP_OP && o->op == SKOP_CAST && o->dtype == SK_FLOAT32 ? c->p->steps[o->operands[0]].dtype : 0;
+			if (is_low(ld) && c->p->steps[o->operands[0]].kind != SK_STEP_OP
+				&& sk_step_precision(c->p, s) <= (ld == SK_FLOAT16 ? SK_PRECISION_HIGH : SK_PRECISION_MEDIUM)) { k = j; low = ld; }
+		}
+		if (k < 0) { r = matmul_step(c, s, OPV(0), OPV(1), s->dtype); break; }
+		const sk_step *w = &c->p->steps[s->operands[k]];
+		V nw;
+		if (w->op == SKOP_PERMUTE_DIMS) {
+			V x = getv(c, c->p->steps[w->operands[0]].operands[0]);
+			char pd[64] = "";
+			size_t o = 0;
+
+			nw = nv(c, x.dt, w->ndim, w->dims);
+			for (uint32_t i = 0; i < w->niv; i++) o += snprintf(pd + o, sizeof pd - o, "%s%" PRId64, i ? ", " : "", w->iv[i]);
+			E(c, "    %s = stablehlo.transpose %s, dims = [%s] : (%s) -> %s\n", nw.n, x.n, pd, TY(&x), TY(&nw));
+		} else nw = getv(c, w->operands[0]);
+		r = k == 1 ? matmul_step(c, s, OPV(0), nw, low) : matmul_step(c, s, nw, OPV(1), low);
+		break;
+	}
 	case SKOP_TAKE: r = take_step(c, s, OPV(0), OPV(1)); break;
 	case SKOP_SCATTER_ADD: case SKOP_SCATTER_MAX: case SKOP_SCATTER_MIN: r = scatter_step(c, s, OPV(0), OPV(1), OPV(2)); break;
 	case SKOP_TOPK_VALUES: case SKOP_TOPK_INDICES: r = topk_step(c, s, OPV(0)); break;

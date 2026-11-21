@@ -95,11 +95,11 @@ class Llama extends CausalLM
         if ($embedInGraph && $slots) {
             $token = new Input('tokens', DType::Int64, ['batch', 'seq']);
             [$b, $t] = [$token->shape[0], $token->shape[1]];
-            $x = \Skein\tap(new Take($this->weights->converted($this->embeddingName(), $this->dtype), $token, 0), 'embed');   // [B, T, hidden]
+            $x = \Skein\tap($this->widen(new Take($this->weights->converted($this->embeddingName(), $this->weightDtype), $token, 0)), 'embed');   // [B, T, hidden]
         } elseif ($embedInGraph) {
             $token = new Input('tokens', DType::Int64, $batch ? [$batch, $t ?? 'seq'] : [$t ?? 'seq']);
             if ($sym) $t = $token->shape[0];
-            $x = \Skein\tap(new Reshape(new Take($this->weights->converted($this->embeddingName(), $this->dtype), $batch ? new Reshape($token, [$b * $t]) : $token, 0), [$b, $t, $this->hiddenSize()]), 'embed');
+            $x = \Skein\tap(new Reshape($this->widen(new Take($this->weights->converted($this->embeddingName(), $this->weightDtype), $batch ? new Reshape($token, [$b * $t]) : $token, 0)), [$b, $t, $this->hiddenSize()]), 'embed');
         } else {
             $x = new Input('embeds', $this->dtype, [$slots ? 'batch' : 1, $t ?? 'seq', $this->hiddenSize()]);
             if ($slots) $b = $x->shape[0];
@@ -194,7 +194,7 @@ class Llama extends CausalLM
         }
         $x = \Skein\tap(new RmsNorm($x, $this->w('norm.weight'), $eps, castBeforeScale: true), 'norm');
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
-        $headW = $this->weights->converted($headName, $this->dtype);
+        $headW = $this->held($headName);
         $lshape = $batch ? [$batch, $t, $this->vocabSize()] : [$t, $this->vocabSize()];
         $logits = $this->productDtype
             ? new Cast(new Reshape(new MatMul(new Cast($x, $this->productDtype), new Permute(new Cast($headW, $this->productDtype), [1, 0])), $lshape), DType::Float32)

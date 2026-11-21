@@ -20,8 +20,9 @@ function qwen3_5(Weights $weights, array $config, DType $dtype = DType::Float32)
  * The model of a model directory (config.json and safetensors), or of a GGUF file (llama, qwen2, qwen3, qwen3moe, gemma3, qwen35: Skein\gguf\Weights): dispatches on "model_type". Text only:
  * the vision tower of a multimodal checkpoint is ignored.
  *
- * @param DType $dtype the compute dtype: weights of other dtypes are cast (and the cast folded away by the backend where it can). A GGUF model keeps its key/value caches in
- *        Float16 whatever the compute dtype (llama.cpp's definition: Float32 activations, the default, and Float16 caches)
+ * @param DType $dtype the dtype the dense weights are held in (a checkpoint's other dtypes converted once) and of the key/value caches; the activations are
+ *        Float32 whatever it is (round 83, llama.cpp's definition of an F16 model: the products read the narrow weights as they are). A GGUF model keeps
+ *        its key/value caches in Float16 (llama.cpp's). A model being trained (weights: Skein\train\Parameters) computes in $dtype
  * @param string $numerics a GGUF model's products: "auto" (the default: per device: llama.cpp's under prefer 'speed' where the device has integer products of quantised activations, else exact),
  *        "exact" (the activation as it is) or "llama.cpp" (quantised to Q8_1 as llama.cpp's integer products do: CausalLM::__construct). Safetensors
  *        models: "exact", "mixed" or "auto": their 4-bit (compressed-tensors) products take a Q8_1 activation under 'mixed', which ggml-cuda and
@@ -34,13 +35,17 @@ function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'au
     string $rank = 'normal', int|string|null $slots = null, ?string $devices = null, array $settings = []): CausalLM
 {
     $rt = ['numerics' => $numerics, 'project' => $project, 'name' => $name, 'rank' => $rank, 'slots' => $slots, 'devices' => $devices, 'settings' => $settings];
+    /* (round 83) the dense weights held in $dtype, the activations in Float32 (llama.cpp's F16 model): a product reads the narrow weight as it is,
+     * no cast of an activation around every operation. A model being trained (its weights Skein\train\Parameters) computes in $dtype, as before */
+    $compute = $weights instanceof \Skein\train\Parameters ? $dtype : DType::Float32;
+    $rt += ['weightDtype' => $dtype];
     if (is_file($dir) && str_ends_with(strtolower($dir), '.gguf')) {   /* a GGUF file: its tensors under the Hugging Face names, its metadata as the configuration */
         $weights = new \Skein\gguf\Weights($dir);
         $m = match ($weights->arch) {
-            'gemma3' => new Gemma3($weights, $weights->config(), $dtype, ...['cacheDtype' => DType::Float16] + $rt),
-            'qwen3moe' => new Qwen3Moe($weights, $weights->config(), $dtype, ...['cacheDtype' => DType::Float16] + $rt),
-            'qwen35' => new Qwen3_5($weights, $weights->config(), $dtype, 'model.', ...['cacheDtype' => DType::Float16] + $rt),
-            default => new Llama($weights, $weights->config(), $dtype, ...['cacheDtype' => DType::Float16] + $rt),
+            'gemma3' => new Gemma3($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
+            'qwen3moe' => new Qwen3Moe($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
+            'qwen35' => new Qwen3_5($weights, $weights->config(), $compute, 'model.', ...['cacheDtype' => DType::Float16] + $rt),
+            default => new Llama($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
         };
         $m->cacheLayout = 'positions';   // llama.cpp's layout of the caches (ggml fuses the rope with the cache write)
         return $m;
@@ -50,8 +55,8 @@ function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'au
     $weights ??= new Weights($dir);
     $type = $config['model_type'] ?? '';
     $m = match (true) {
-        in_array($type, ['qwen3_5', 'qwen3_5_text'], true) => new Qwen3_5($weights, $config, $dtype, $weights->has('model.language_model.embed_tokens.weight') ? 'model.language_model.' : 'model.', ...$rt),
-        in_array($type, ['llama', 'mistral', 'qwen2', 'qwen3', 'smollm3'], true) => new Llama($weights, $config, $dtype, ...$rt),
+        in_array($type, ['qwen3_5', 'qwen3_5_text'], true) => new Qwen3_5($weights, $config, $compute, $weights->has('model.language_model.embed_tokens.weight') ? 'model.language_model.' : 'model.', ...['cacheDtype' => $dtype] + $rt),
+        in_array($type, ['llama', 'mistral', 'qwen2', 'qwen3', 'smollm3'], true) => new Llama($weights, $config, $compute, ...['cacheDtype' => $dtype] + $rt),
         default => throw new \RuntimeException("No model builder for the model_type '$type'"),
     };
     $m->source = $dir;

@@ -23,9 +23,9 @@ final class Qwen3_5 extends CausalLM
      */
     public function __construct(\Skein\safetensors\Weights $weights, array $config, DType $dtype = DType::Float32, string $prefix = 'model.language_model.',
         ?DType $cacheDtype = null, string $numerics = 'exact', ?\Skein\Project $project = null, ?string $name = null, string $rank = 'normal',
-        int|string|null $slots = null, ?string $devices = null, array $settings = [])
+        int|string|null $slots = null, ?string $devices = null, array $settings = [], ?DType $weightDtype = null)
     {
-        parent::__construct($weights, $config, $dtype, $prefix, $cacheDtype, $numerics, $project, $name, $rank, $slots, $devices, $settings);
+        parent::__construct($weights, $config, $dtype, $prefix, $cacheDtype, $numerics, $project, $name, $rank, $slots, $devices, $settings, $weightDtype);
         if (!($config['attn_output_gate'] ?? true)) {
             throw new \RuntimeException('Qwen3.5 without the attention output gate (attn_output_gate: false) is not implemented');
         }
@@ -224,13 +224,13 @@ final class Qwen3_5 extends CausalLM
         foreach ($this->speculativeStateSpec($maxLen) as $name => [$dt, $shape]) {
             $state[$name] = new Input($name, $dt, $shape);
         }
-        $embT = $this->weights->converted($this->embeddingName(), $this->dtype);
-        $headW = new Permute($this->weights->converted($this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName(), $this->dtype), [1, 0]);
+        $embT = $this->weights->converted($this->embeddingName(), $this->weightDtype);
+        $headW = new Permute($this->held($this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName()), [1, 0]);
         [$d, $rd, $theta] = $this->rope();
         $rope = fn($pos, int $n) => new Reshape($pos, [1]) + new Iota(1, 0, $n);   // n positions from $pos
 
         // the target model over the k + 1 tokens
-        $x = new Reshape(new Take($embT, $tokens, 0), [1, $t, $hid]);
+        $x = new Reshape($this->widen(new Take($embT, $tokens, 0)), [1, $t, $hid]);
         $positions = $rope($position, $t);
         $out = [];
         $defer = [];
@@ -282,7 +282,7 @@ final class Qwen3_5 extends CausalLM
         $mtp = function ($tok, $hiddenIn, $pos, int $n) use ($embT, $hid, $rope, $state, &$out) {
             $saved = $this->prefix;
             $this->prefix = '';
-            $e = $this->norm(new Reshape(new Take($embT, $tok, 0), [1, $n, $hid]), 'mtp.pre_fc_norm_embedding.weight');
+            $e = $this->norm(new Reshape($this->widen(new Take($embT, $tok, 0)), [1, $n, $hid]), 'mtp.pre_fc_norm_embedding.weight');
             $h = $this->norm($hiddenIn, 'mtp.pre_fc_norm_hidden.weight');
             $x = $this->linear(new Concat([$e, $h], 2), 'mtp.fc');
             $st = ['k.mtp' => $out['out.k.mtp'] ?? $state['k.mtp'], 'v.mtp' => $out['out.v.mtp'] ?? $state['v.mtp']];
@@ -349,10 +349,10 @@ final class Qwen3_5 extends CausalLM
             if ($slots) {
                 $this->rows = $token->shape[0];
                 $t = $token->shape[1];
-                $x = new Take($this->weights->converted($this->embeddingName(), $this->dtype), $token, 0);    // [B, T, hidden]
+                $x = $this->widen(new Take($this->weights->converted($this->embeddingName(), $this->weightDtype), $token, 0));    // [B, T, hidden]
             } else {
                 if ($sym) $t = $token->shape[0];
-                $x = new Reshape(new Take($this->weights->converted($this->embeddingName(), $this->dtype), $token, 0), [1, $t, $this->hiddenSize()]);
+                $x = new Reshape($this->widen(new Take($this->weights->converted($this->embeddingName(), $this->weightDtype), $token, 0)), [1, $t, $this->hiddenSize()]);
             }
         } else {
             $x = new Input('embeds', $this->dtype, [$slots ? 'batch' : 1, $t ?? 'seq', $this->hiddenSize()]);
@@ -406,7 +406,7 @@ final class Qwen3_5 extends CausalLM
         [$x] = $this->addNorm($x, $pending, 'norm.weight');
         $x = \Skein\tap($x, 'norm');
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
-        $headW = $this->weights->converted($headName, $this->dtype);
+        $headW = $this->held($headName);
         $logits = \Skein\tap(new Cast(new Reshape(new MatMul($this->act($x, $headName), new Permute($headW, [1, 0])), [$t, $this->vocabSize()]), DType::Float32), 'logits');   // (a GGUF's quantised head: the model's numerics)
         $extra = [];
         if ($sampleK > 0) {

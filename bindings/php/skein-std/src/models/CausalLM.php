@@ -23,6 +23,13 @@ abstract class CausalLM
     /** the dtype of the key/value caches: the compute dtype unless the model's definition has another (GGUF files: Float16, as llama.cpp keeps them) */
     public readonly DType $cacheDtype;
 
+    /**
+     * The dtype the dense weights are held in (round 83): $dtype is the compute dtype, the activations between operations; a product reads its
+     * weight as held, widened to $dtype (libskein's backends take the narrow weight as it is: ggml's products of a Float16 weight and a Float32
+     * activation). Skein\models\load() holds the weights in the dtype asked for and computes in Float32 (llama.cpp's definition of an F16 model)
+     */
+    public readonly DType $weightDtype;
+
     /** the key/value caches by "heads" ([1, Hk, MAX, D]) or by "positions" ([1, MAX, Hk, D], llama.cpp's: GGUF models): a layout of the state, attention_kv's cacheLayout */
     public string $cacheLayout = 'heads';
 
@@ -109,10 +116,11 @@ abstract class CausalLM
      */
     public function __construct(public readonly Weights $weights, array $config, public readonly DType $dtype = DType::Float32, protected string $prefix = 'model.', ?DType $cacheDtype = null,
         string $numerics = 'exact', ?\Skein\Project $project = null, ?string $name = null, string $rank = 'normal', int|string|null $slots = null, ?string $devices = null,
-        array $settings = [])
+        array $settings = [], ?DType $weightDtype = null)
     {
         $this->config = $config;
         $this->cacheDtype = $cacheDtype ?? $dtype;
+        $this->weightDtype = $weightDtype ?? $dtype;
         if (!in_array($numerics, ['exact', 'llama.cpp', 'mixed', 'auto'], true)) throw new \ValueError("numerics must be 'exact', 'llama.cpp', 'mixed' or 'auto', not '$numerics'");
         if ($slots !== null && $slots !== 'auto' && !(is_int($slots) && $slots >= 0)) throw new \ValueError("slots is a number of sequences, or 'auto', not " . json_encode($slots));
         if (!in_array($rank, ['background', 'normal', 'interactive'], true)) throw new \ValueError("rank must be 'background', 'normal' or 'interactive', not " . json_encode($rank));
@@ -186,7 +194,7 @@ abstract class CausalLM
     protected function describe(Graph $g): Graph
     {
         $name = $this->settings->values['name'] ?? (string)($this->config['model_type'] ?? static::class);
-        return $g->withMetadata(['model_type' => (string)($this->config['model_type'] ?? static::class), 'model' => $name, 'dtype' => $this->dtype->name, 'numerics' => $this->numerics]);
+        return $g->withMetadata(['model_type' => (string)($this->config['model_type'] ?? static::class), 'model' => $name, 'dtype' => $this->dtype->name, 'weights' => $this->weightDtype->name, 'numerics' => $this->numerics]);
     }
 
     /**
@@ -288,7 +296,7 @@ abstract class CausalLM
     private function tuneKey(): string
     {
         $p = $this->weights->path;
-        return static::class . '|' . basename($p) . '|' . (is_file($p) ? filesize($p) : 0) . '|' . $this->dtype->name;
+        return static::class . '|' . basename($p) . '|' . (is_file($p) ? filesize($p) : 0) . '|' . $this->dtype->name . ($this->weightDtype === $this->dtype ? '' : '|' . $this->weightDtype->name);
     }
 
     /** this model with its numerics set (a copy: the weights are shared) */
@@ -442,8 +450,20 @@ abstract class CausalLM
     /** a weight in the compute dtype (a cast of the mapped tensor when the file has another dtype: folded by the backend, or computed on the fly) */
     protected function w(string $name): Tensor|Expression
     {
-        if (str_contains($name, 'layers.*.')) return ($this->row)($this->stackedWeight($this->prefix . $name, $this->dtype, (int)$this->config['num_hidden_layers']));   // (in the scan's body: this iteration's row)
-        return $this->weights->converted($this->prefix . $name, $this->dtype);
+        if (str_contains($name, 'layers.*.')) return $this->widen(($this->row)($this->stackedWeight($this->prefix . $name, $this->weightDtype, (int)$this->config['num_hidden_layers'])));   // (in the scan's body: this iteration's row)
+        return $this->held($this->prefix . $name);
+    }
+
+    /** the weight $fullName as held ($weightDtype), widened to the compute dtype */
+    protected function held(string $fullName): Tensor|Expression
+    {
+        return $this->widen($this->weights->converted($fullName, $this->weightDtype));
+    }
+
+    /** x (read from a held weight: a row of the embedding table) in the compute dtype */
+    protected function widen(Tensor|Expression $x): Tensor|Expression
+    {
+        return $this->weightDtype === $this->dtype ? $x : new Cast($x, $this->dtype);
     }
 
     /** x @ W^T for a weight W of shape [out, in] (a dense weight, or a quantised one: see QuantizedLinear) */
@@ -465,7 +485,7 @@ abstract class CausalLM
         if (Quantized::isQuantized($this->weights, $this->prefix . $name)) {   // compressed-tensors 4-bit: matmul_nbits (a fused kernel where a backend has one); the other layouts are weights libskein converts
             // under 'mixed' (and 'auto', which resolves to it under prefer 'speed' on ggml-cuda and ggml-cpu) with llama.cpp's Q8_1 activation:
             // ggml's integer product of the weight's blocks (exact numerics there make the weight dense: a 4-bit 27B does not fit on a 24 GB card)
-            $y = Quantized::linear($this->weights, $this->prefix . $name, in_array($this->numerics, ['mixed', 'auto'], true) && is_object($x) ? $this->q8($x) : $x, $this->dtype);
+            $y = Quantized::linear($this->weights, $this->prefix . $name, in_array($this->numerics, ['mixed', 'auto'], true) && is_object($x) ? $this->q8($x) : $x, $this->weightDtype);   // (the scales as held: a product of a Float32 activation)
         } elseif ($this->weights->has($this->real($this->prefix . $name . '.weight')) && $this->productDtype) {   // (autocast: the operands rounded to it, the result in it)
             $y = new MatMul(new Cast($x, $this->productDtype), new Permute(new Cast($this->w($name . '.weight'), $this->productDtype), [1, 0]));
             $y = $this->weights->has($this->real($this->prefix . $name . '.bias')) ? $y + new Cast($this->w($name . '.bias'), $this->productDtype) : $y;
@@ -473,7 +493,7 @@ abstract class CausalLM
             $y = new MatMul($this->act($x, $this->prefix . $name . '.weight'), new Permute($this->w($name . '.weight'), [1, 0]));
             $y = $this->weights->has($this->real($this->prefix . $name . '.bias')) ? $y + $this->w($name . '.bias') : $y;   // (Qwen2's q, k, v biases)
         } else {
-            $y = Quantized::linear($this->weights, $this->prefix . $name, $x, $this->dtype);
+            $y = Quantized::linear($this->weights, $this->prefix . $name, $x, $this->weightDtype);
         }
         return $this->adapter ? ($this->adapter)($x, $this->prefix . $name, $y, $this->row) : $y;
     }

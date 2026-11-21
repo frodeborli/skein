@@ -17,6 +17,11 @@ foreach ($gen->generate($tok->encode($prompt), 100, ['temperature' => 0.7, 'top_
 }
 ```
 
+The dtype given to `load()` is the dtype the weights are held in (and the key/value caches); the activations are Float32 whatever it is
+(round 83, llama.cpp's definition of an F16 model): a product reads the narrow weight as it is, ggml's Float16 weight times Float32
+activation, XLA's dot of the weight and the activation rounded to its dtype where the matmul precision allows it. A model being trained
+(`trainable()`, the Trainer) computes in its dtype.
+
 `php examples/generate.php <model-dir> "prompt" [--dtype=float16 --cuda --graph --embed-on-host (deprecated) --tokens=N --temperature=T --chat]`.
 
 The model's graphs run in a Project (README-PHP.md, "Settings: the Project"): the default project above; a project of your own, with its

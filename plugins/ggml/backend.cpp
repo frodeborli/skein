@@ -2324,7 +2324,17 @@ bool Tr::step(uint32_t i)
 			wt = v[wk].t;
 			const sk_step &src = p->steps[wk];
 			bool qc = src.kind == SK_STEP_OP && src.op == SKOP_CAST && v[src.operands[0]].t && ggml_is_quantized(v[src.operands[0]].t->type);
-			if (!qc && src.kind == SK_STEP_OP)   /* a weight made of captured tensors (FP8 times its scales): once, when the plan is made */
+			/* (round 83) a Float16 or BFloat16 weight widened to Float32 for a Float32 activation (a model holding its weights narrow, computing in
+			 * Float32): the product reads the narrow weight as it is (ggml's products of a narrow weight and a Float32 activation, accumulated in
+			 * Float32; the weight's values are exact in either dtype), not a Float32 copy of it. One row (a decode step's mat-vec) is exact; several
+			 * rows may take the activation rounded to the weight's dtype on the tensor cores, which the product's precision must allow (Float16: high,
+			 * BFloat16: medium; 'highest' keeps the Float32 weight for them). Not on ggml-cpu, which would round the activation to the weight's dtype
+			 * for every product: there the Float32 weight, once */
+			ggml_tensor *nw = src.kind == SK_STEP_OP && src.op == SKOP_CAST && src.dtype == SK_FLOAT32 && !cpu ? v[src.operands[0]].t : nullptr;
+			const int ndt = nw ? p->steps[src.operands[0]].dtype : 0;
+			if (nw && ((nw->type == GGML_TYPE_F16 && ndt == SK_FLOAT16) || (nw->type == GGML_TYPE_BF16 && ndt == SK_BFLOAT16))
+				&& (ggml_nelements(O(0).t) == O(0).t->ne[0] || sk_step_precision(p, &s) <= (ndt == SK_FLOAT16 ? SK_PRECISION_HIGH : SK_PRECISION_MEDIUM))) wt = nw;
+			else if (!qc && src.kind == SK_STEP_OP)   /* a weight made of captured tensors (FP8 times its scales): once, when the plan is made */
 				if (ggml_tensor *fw = folded(wk)) wt = fw;
 			if (!wt) return no("a product whose weight is not made");
 			if (qc) {

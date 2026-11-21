@@ -36,6 +36,23 @@ foreach (['reference', 'ggml'] as $backend) {
     }
 }
 
+t('models: load($dir, Float16) holds the weights in Float16 and computes in Float32 (round 83): greedy tokens as the Float32 model, logits within the weights\' rounding; a model being trained computes in its dtype', function () {
+    foreach (['llama-tiny', 'qwen3_5-tiny'] as $name) {
+        $dir = __DIR__ . "/data/$name";
+        $exp = json_decode(file_get_contents("$dir/expected.json"), true);
+        $m = load($dir, DType::Float16, project: P());
+        check($m->dtype === DType::Float32 && $m->weightDtype === DType::Float16 && $m->cacheDtype === DType::Float16, "$name: compute {$m->dtype->name}, weights {$m->weightDtype->name}, caches {$m->cacheDtype->name}");
+        $g = new Skein\models\Generator($m, 16, ['backend' => 'reference']);
+        $greedy = [];
+        foreach ($exp['tokens'] as $i => $t) {
+            if ($i === count($exp['tokens']) - 1) $g->step($t, true); else $greedy[] = $g->step($t);
+        }
+        close(flat($g->logits()), $exp['last_logits'], 2e-2, "$name last logits (Float16 weights)");
+        check($greedy === array_slice($exp['argmax'], 0, count($greedy)), "$name greedy: " . json_encode($greedy));
+    }
+    check(load(__DIR__ . '/data/llama-tiny', DType::Float16, weights: new Skein\train\Parameters(__DIR__ . '/data/llama-tiny'))->dtype === DType::Float16, 'a trained model computes in its dtype');
+});
+
 t('models: load() dispatches on model_type; unknown types are an error', function () {
     check(load(__DIR__ . '/data/llama-tiny') instanceof Skein\models\Llama);
     check(load(__DIR__ . '/data/qwen3_5-tiny') instanceof Skein\models\Qwen3_5);

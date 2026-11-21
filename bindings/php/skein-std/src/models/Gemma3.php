@@ -57,11 +57,11 @@ class Gemma3 extends CausalLM
         if ($embedInGraph && $slots) {
             $token = new Input('tokens', DType::Int64, ['batch', 'seq']);
             [$b, $t] = [$token->shape[0], $token->shape[1]];
-            $x = new Take($this->weights->converted($this->embeddingName(), $this->dtype), $token, 0);   // [B, T, hidden]
+            $x = $this->widen(new Take($this->weights->converted($this->embeddingName(), $this->weightDtype), $token, 0));   // [B, T, hidden]
         } elseif ($embedInGraph) {
             $token = new Input('tokens', DType::Int64, ['seq']);
             $t = $token->shape[0];
-            $x = new Reshape(new Take($this->weights->converted($this->embeddingName(), $this->dtype), $token, 0), [1, $t, $hid]);
+            $x = new Reshape($this->widen(new Take($this->weights->converted($this->embeddingName(), $this->weightDtype), $token, 0)), [1, $t, $hid]);
         } else {
             $x = new Input('embeds', $this->dtype, [$slots ? 'batch' : 1, 'seq', $hid]);
             if ($slots) $b = $x->shape[0];
@@ -99,7 +99,7 @@ class Gemma3 extends CausalLM
         $t = $b;
         $x = \Skein\tap($norm($x, 'norm.weight'), 'norm');
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
-        $headW = $this->weights->converted($headName, $this->dtype);
+        $headW = $this->held($headName);
         $logits = \Skein\tap(new Cast(new Reshape(new MatMul($this->act($x, $headName), new Permute($headW, [1, 0])), [$t, $this->vocabSize()]), DType::Float32), 'logits');
         $extra = [];
         if ($sampleK > 0) $extra = ['top.values' => $top = new Topk($logits, $sampleK, -1), 'top.indices' => $top->indices];
