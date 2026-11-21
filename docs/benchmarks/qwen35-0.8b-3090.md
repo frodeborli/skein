@@ -30,6 +30,26 @@ node 0 2,586-2,602 and node 1 2,577-2,598 (three runs each, after it). From roun
 --membind=0` (the GPU's node: best for each), each figure the median of five runs with the range beside it. Skein does not choose a node
 itself: it gains nothing measurable here, and a node is a deployment's choice (the same command line pins it).
 
+## Round 87 (2026-11-21, one session, GPU lock, every contender on NUMA node 0)
+
+Five runs of each batched contender, interleaved (`runs/r87/tables.sh`, `runs/r87/tables/`): the median, the range in brackets.
+Single stream (greedy): Skein `Generator` without slots 303.1 / 304.8 tok/s; llama-cli 270.8 / 271.5.
+
+| B | Skein | llama.cpp TG | vLLM | Skein, round 86 |
+|---|---|---|---|---|
+| 1 | 256.0 (254.8-258.0) | 313.6 (312.4-314.6) | 339.4 (320.1-363.0) | 260.0 |
+| 2 | 510.2 (504.1-511.5) | 559.6 (556.0-560.5) | 647.2 (645.0-693.4) | 503.9 |
+| 4 | 886.4 (882.0-893.7) | 901.2 (894.0-902.7) | 1,247.0 (1,211.7-1,340.3) | 895.2 |
+| 8 | 1,382.3 (1,374.9-1,395.4) | 1,407.9 (1,401.5-1,410.2) | 2,361.2 (2,317.5-2,490.5) | 1,399.3 |
+| 16 | 1,858.0 (1,846.2-1,869.7) | 1,924.6 (1,917.2-1,927.9) | 4,356.2 (4,202.2-4,387.6) | 1,869.3 |
+| 32 | 2,599.4 (2,594.1-2,601.1) | 2,465.5 (2,453.4-2,469.9) | 6,822.5 (6,720.8-6,967.0) | 1,944.9 |
+
+llama.cpp pinned is steady (a range of 0.7% at B = 32) and well above round 86's unpinned figures (1,281 at B = 32). Skein's change at
+B = 32: batched passes of at most 16 rows, the rows ggml-cuda's Float16 products take in one part, so that the calls of one pass take their
+results while the other runs (STATUS.md, "the B = 32 gap to vLLM"). The rest of the gap to vLLM is GPU time a step (11.0 ms of kernels
+for 32 rows against 4.6 ms: products, flash attention, copies) and the host's per-call work, about 0.2 ms a call, which the two passes
+hide.
+
 ## Round 86 (2026-11-21, one session, GPU lock)
 
 Single stream (greedy): Skein `Generator` without slots 304.5 / 302.7 tok/s; llama-cli 264.0 / 264.8; llama-bench tg50 / tg256 311.8 / 318.2.
