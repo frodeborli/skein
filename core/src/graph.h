@@ -37,6 +37,7 @@ struct LookupFront;
 struct Compiled {
 	BackendRec *be = nullptr;
 	void *plan = nullptr;
+	std::atomic<int64_t> pass_rows{ -1 };       /* (round 87) the rows of a batched pass its backend prefers (plan_info's "pass_rows"; 0: none; -1: not asked yet) */
 	LookupFront *front = nullptr;              /* round 67: the tables only looked up in kept in host memory (placement.cpp): plan is of its program */
 	std::string lookup_kept;                   /* round 67: the tables looked up in that stay with the work on the device, and why (words, made at compile) */
 	std::shared_ptr<Prog> prog;

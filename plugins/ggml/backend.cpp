@@ -679,6 +679,7 @@ struct Plan {
 	                                         * or more (up to ggml's own MMVQ limit, 8) runs as MMQ (the activation padded to 9 rows); CausalLM::autoTune()
 	                                         * measures where MMQ wins (a 3090, Q4_K: from 4 rows) */
 	bool q4k_mma = true;                    /* option q4k_mma=off: no Q4_K product of the plugin's own (marlin.cu) */
+	int64_t pass_rows = 0;                  /* (round 87) its products of Float16 weights go in parts of this many rows past it (g_plan_info) */
 	bool gdn_slots = true;                  /* option gdn_slots=off: a slot pool's gated delta states gathered and written back (no gdn_slots.cu) */
 	int64_t mma_from = 3, mma_to = 32;      /* option q4k_mma_rows=<from>:<to>: under numerics 'mixed', the activation rows for which a Q4_K product is
 	                                         * the plugin's own (else ggml's MMVQ/MMQ of the Q8_1 activation). CausalLM::autoTune() measures it per device;
@@ -1151,6 +1152,8 @@ struct Tr {
 	ggml_tensor *mul_mat_f32(ggml_tensor *wt, ggml_tensor *xa, bool *in_parts = nullptr)
 	{
 		const int64_t parts = (xa->ne[1] + 15) / 16, ts = (int64_t)ggml_type_size(wt->type);
+		if (cuda && (wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16) && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->type == GGML_TYPE_F32) pl->pass_rows = 16;   /* (round 87:
+			* more rows go in parts of 16: a batched pass of 16 rows is as cheap per row, g_plan_info's pass_rows) */
 		if (cuda && (wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16) && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->type == GGML_TYPE_F32
 			&& xa->ne[2] == 1 && xa->ne[3] == 1 && parts > 1 && parts * ts < ts + 8 && ggml_is_contiguous(xa)) {
 			std::vector<ggml_tensor *> ps;
@@ -5424,7 +5427,7 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d}", nodes, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined);
+	snprintf(buf, n, "{\"nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"pass_rows\":%lld}", nodes, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, (long long)pl->pass_rows);
 }
 
 void g_free(void *, void *plan) { DevLock dl(((Plan *)plan)->dev); std::lock_guard<std::recursive_mutex> lk(g_mu); delete (Plan *)plan; }

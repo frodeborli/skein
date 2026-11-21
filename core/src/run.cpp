@@ -1464,6 +1464,22 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 				if (!g->batcher) g->batcher = std::make_shared<Batcher>();
 				hold = g->batcher;
 			}
+			int64_t pr = j->rp.c->pass_rows.load();   /* (round 87) a pass no larger than the rows its backend's products take in one part: a larger
+			                                           * pass costs as much as two (ggml-cuda: Float16 weights in parts of 16 rows), and two passes let the
+			                                           * calls of one take their results while the other runs (Qwen3.5-0.8B at 32 sequences: 1,890 -> 2,606
+			                                           * tok/s) */
+			if (pr < 0) {
+				pr = 0;
+				Compiled *c = j->rp.c.get();
+				if (c->be->b.struct_size >= offsetof(sk_backend, plan_info) + sizeof(c->be->b.plan_info) && c->be->b.plan_info) {
+					char info[1024] = "";
+					c->be->b.plan_info(c->be->b.state, c->plan, info, sizeof info);
+					const char *at = strstr(info, "\"pass_rows\":");
+					if (at) pr = std::max<int64_t>(0, atoll(at + 12));
+				}
+				j->rp.c->pass_rows.store(pr);
+			}
+			if (pr > 0 && pr < max_rows) max_rows = pr;
 			std::lock_guard<std::recursive_mutex> bl(hold->mu);
 			hold->max_rows = max_rows;
 			hold->max_tokens = max_tokens;
