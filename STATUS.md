@@ -96,6 +96,10 @@ Design for a later round: Generator overlap, single stream (expected: the host g
 - The next token fed on the device: the top-k index (or argmax) output bound to the next run's token input; the embedding table on the device where the memory budget allows (a general rule from the budget: the 27B keeps its host table).
 - Sampling on the device as well: from the top-k candidates with a counter-based generator (Philox, the sequence's seed and its position), so temperature above 0 keeps the overlap. Not bit-equal to today's host sampler; a fixed seed gives the same tokens on every run.
 - Greedy results the same tokens as today (top-k index 0 is argmax's first index).
+- Measured ceiling (round 86, Qwen3.5-0.8B F16 on the 3090, GPU lock): a token is 3.36 ms (the plugin's run 3.28 ms, 0.08 ms between runs), of it 3.13 ms the GPU's
+  compute with its launch; perfect overlap saves at most 0.23 ms a token, about 7% (297 -> about 319 tok/s).
+- Stop tokens: a run queued past a stop token has already advanced the recurrent states (gated delta, convolution) and written its cache rows, so the
+  overlap needs double-buffered states (the Generator's spare states, on every backend) or a rollback of that last run.
 
 ## Training
 
