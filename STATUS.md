@@ -69,9 +69,14 @@ The 27B with MTP at k = 3 went from 62.8 to 57.0 tok/s, with acceptance from 0.6
 - Throughput per accepted draft is unchanged: 93.8 against 91.0. The MTP head accepts fewer drafts on the new continuation.
 - With `SKEIN_GGML_NO_JOIN=1`, the old numbers come back exactly.
 
-Open after round 83:
-- **pjrt decode is bound by the host.** q08 runs at about 8–10 tok/s: each run uploads about 22 MB, and device time per run is either about 95 ms or about 155 ms.
-- **Plans of one SkeinLang program don't share weights.** The recipe's prefill and decode plans each hold their own 2273 MiB of weights; they should share one copy of each weight. This was so before round 83 too.
+Round 84 (decode host time and copies, Qwen3.5-0.8B F16 on the 3090, the same session as llama-bench; load about 3):
+- q08 decode: cuda 264.7 -> 292-298 tok/s, vulkan 215 -> 238-250; llama-bench tg50 312.8, tg256 320.0. GPU kernels busy 2968 us a token against llama.cpp's 2983; what remains is host time, about 300 us a token against llama.cpp's 135.
+- Per token: 7 copies and 2 synchronizes (were 10 and 11); one CUDA graph launch, the graph reused. A run's copies are queued in the backend's order with one wait; the Generator's small inputs and outputs are in host memory.
+- A state updated in place is ggml's copy into the input's memory. ggml-cuda fuses it into gated_delta_net: 18 x 1 MB device copies a token fewer.
+- Found on the way: a plan that laid the graph's memory out again after another plan's run cleared the binding of results computed in their destinations. Round 83's in-place states became copies after every such switch, and in the copy form their memory was reused (other logits on ggml-vulkan, SplitTest). Fixed.
+- pjrt: the Generator's states live on the pjrt device. q08 9.1 -> 155.3 tok/s, nothing uploaded per step.
+- SkeinLang: plans of programs bound to the same checkpoint share its weights (one mapping per file). The recipe's decode plan holds 0 MiB of its own; its first step 7.1 -> 0.39 s.
+- Stable Diffusion: no regression since round 82. The gate's single time varies by about 1 s with host load; the test now prints a second image's time apart from the first.
 
 ## Training
 
