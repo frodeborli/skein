@@ -5,13 +5,19 @@
 #include "core.h"
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <tuple>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace sk {
 
 /* the live mappings by address: a tensor whose memory lies in one has that file as its origin (sk_constant, a view handed back by a binding) */
-struct MapRegistry { std::mutex mu; std::map<uintptr_t, std::pair<size_t, std::string>> m; };
+struct FileMap;
+/* (round 84) and the live mappings by file (device, inode, size, modification time): a file loaded again while a load of it lives is the
+ * same memory, so the plans of its tensors share what they keep of them (SkeinLang's prefill and decode programs each mapped the
+ * checkpoint: two copies of its 2273 MiB of weights on the device) */
+struct MapKey { uint64_t dev, ino, size; int64_t mtime, mtime_ns; bool operator<(const MapKey &o) const { return std::tie(dev, ino, size, mtime, mtime_ns) < std::tie(o.dev, o.ino, o.size, o.mtime, o.mtime_ns); } };
+struct MapRegistry { std::mutex mu; std::map<uintptr_t, std::pair<size_t, std::string>> m; std::map<MapKey, FileMap *> files; };
 inline MapRegistry &map_registry() { static MapRegistry r; return r; }
 /* the file and offset of memory at p, if it lies in a mapping made here */
 inline bool mapped_origin(const void *p, std::string &path, uint64_t &off)
@@ -33,10 +39,15 @@ struct FileMap {
 	uint8_t *base = nullptr;
 	size_t len = 0;
 	std::string path;
+	MapKey key{};
 	~FileMap()
 	{
 		if (!base || !len) return;
-		{ MapRegistry &r = map_registry(); std::lock_guard<std::mutex> g(r.mu); r.m.erase((uintptr_t)base); }
+		{
+			MapRegistry &r = map_registry(); std::lock_guard<std::mutex> g(r.mu); r.m.erase((uintptr_t)base);
+			auto it = r.files.find(key);
+			if (it != r.files.end() && it->second == this) r.files.erase(it);
+		}
 		munmap(base, len);
 	}
 };
@@ -49,6 +60,17 @@ inline FileMap *map_file(const std::string &path)
 
 	if (fd < 0) return nullptr;
 	if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return nullptr; }
+	MapKey key{ (uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_size, (int64_t)st.st_mtim.tv_sec, (int64_t)st.st_mtim.tv_nsec };
+	MapRegistry &r = map_registry();
+	{   /* a live mapping of the same file: shared (one whose last holder is letting it go is not: rc 0) */
+		std::lock_guard<std::mutex> g(r.mu);
+		auto it = r.files.find(key);
+		if (it != r.files.end()) {
+			int c = it->second->rc.load();
+			while (c > 0 && !it->second->rc.compare_exchange_weak(c, c + 1)) {}
+			if (c > 0) { close(fd); return it->second; }
+		}
+	}
 	p = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
 	close(fd);
 	if (p == MAP_FAILED) return nullptr;
@@ -56,7 +78,8 @@ inline FileMap *map_file(const std::string &path)
 	m->base = (uint8_t *)p;
 	m->len = (size_t)st.st_size;
 	m->path = path;
-	{ MapRegistry &r = map_registry(); std::lock_guard<std::mutex> g(r.mu); r.m[(uintptr_t)p] = { m->len, path }; }
+	m->key = key;
+	{ std::lock_guard<std::mutex> g(r.mu); r.m[(uintptr_t)p] = { m->len, path }; r.files[key] = m; }
 	return m;
 }
 
