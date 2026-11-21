@@ -167,10 +167,31 @@ static bool chan_open(sk_job *j)
 	return chan_open_own(j);
 }
 
+#ifdef __linux__
+/* (round 86) eventfds of finished jobs, drained, for the next jobs: a batched decode made and closed one per call (two system calls a row) */
+static std::mutex chan_pool_mu;
+static std::vector<int> chan_pool;
+static pid_t chan_pool_pid = 0;
+static pid_t my_pid();
+static void chan_give_back(int fd)
+{
+	uint64_t v;
+	while (read(fd, &v, sizeof v) > 0) {}
+	std::lock_guard<std::mutex> l(chan_pool_mu);
+	if (chan_pool_pid != my_pid()) { chan_pool.clear(); chan_pool_pid = my_pid(); }   /* (a forked child: the parent's are not its to reuse) */
+	if (chan_pool.size() < 256) chan_pool.push_back(fd); else close(fd);
+}
+#endif
+
 static bool chan_open_own(sk_job *j)
 {
 #ifdef __linux__
-	int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	int fd = -1;
+	{
+		std::lock_guard<std::mutex> l(chan_pool_mu);
+		if (chan_pool_pid == my_pid() && !chan_pool.empty()) { fd = chan_pool.back(); chan_pool.pop_back(); }
+	}
+	if (fd < 0) fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 	if (fd < 0) return false;
 	j->rfd = j->wfd = fd;
 	j->one_fd = true;
@@ -382,6 +403,10 @@ static void job_free(sk_job *j)
 	if (j->lease.p) lease_end(j->lease, j->graph);
 	for (DLManagedTensorVersioned *o : j->outs) if (o && o->deleter) o->deleter(o);
 	if (!j->results_taken) for (DLManagedTensorVersioned *r : j->results) if (r && r->deleter) r->deleter(r);
+#ifdef __linux__
+	if (j->rfd >= 0 && !j->borrowed_chan && j->one_fd) chan_give_back(j->rfd);
+	else
+#endif
 	if (j->rfd >= 0 && !j->borrowed_chan) close(j->rfd);
 	if (!j->one_fd && j->wfd >= 0 && !j->borrowed_chan) close(j->wfd);
 	if (j->async && j->ctx && j->ctx->jobs) {
@@ -1370,10 +1395,24 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			return ctl_run(g, inputs, ninputs, req, &o, out);
 		}
 	}
+	bool direct = false;   /* (round 86) a call of a pipeline of one stage, the graph itself, that fits its limits: queued in the graph's own batcher as a
+	                        * piece of it would be, without the pipeline's call and piece (a second sk_run, names and bindings copied again) */
+	const char *direct_dev = nullptr;
 	if (!tl_bat && !tl_call) {   /* a call of the caller's: through the graph's pipeline when its rows are batched */
 		int64_t mr = 0, mt = 0;
 		bool off = false;
-		if (batching_on(g, req, into, &mr, &mt, &off, 0, nullptr)) return pipe_start(g, inputs, ninputs, req, into, min_ns, out);
+		if (batching_on(g, req, into, &mr, &mt, &off, 0, nullptr)) {
+			std::shared_ptr<Pipeline> pl = pipeline_of(g, inputs, ninputs);
+			if (!pl) return last_status();
+			if (pl->st.size() == 1 && pl->st[0].g == g) {
+				std::vector<sk_binding> bs(inputs, inputs + ninputs);
+				int64_t rows = call_rows(g, bs), cap = mr;
+				if (rows > 0 && mt > 0) cap = std::min(cap, std::max<int64_t>(1, mt / std::max<int64_t>(1, call_tokens(g, bs, rows) / rows)));
+				direct = rows > 0 && rows <= std::max<int64_t>(1, cap);
+				direct_dev = pl->st[0].device.empty() ? nullptr : pl->st[0].device.c_str();
+			}
+			if (!direct) return pipe_start(g, inputs, ninputs, req, into, min_ns, out);
+		}
 	}
 	j = new sk_job;
 	j->call = tl_call;
@@ -1419,7 +1458,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	{
 		int64_t max_rows = 0, max_tokens = 0;
 		bool off = false;
-		if (!j->bat && tl_call && batching_on(g, req, into, &max_rows, &max_tokens, &off, tl_stage, tl_device)) {   /* a piece of a pipeline call, in its stage */
+		if (!j->bat && (tl_call || direct) && batching_on(g, req, into, &max_rows, &max_tokens, &off, direct ? 0 : tl_stage, direct ? direct_dev : tl_device)) {   /* a piece of a pipeline call, in its stage (or a direct call) */
 			{
 				std::lock_guard<std::recursive_mutex> gl(g->mu);
 				if (!g->batcher) g->batcher = std::make_shared<Batcher>();

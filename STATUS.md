@@ -86,6 +86,8 @@ Round 85 (performance, Qwen3.5-0.8B F16 on the 3090; the numbers in docs/benchma
 
 Design for a later round: the batched per-call host path (round 85 measured about 127 us a call in pipe_start at B = 32, a fiber per sequence). The user model stays one fiber per sequence: the per-call work cut to what a row needs.
 - The policy, the composition and the name map resolved once per plan or queue head, not per call (round 85 did batch_policy and the name map).
+- Round 86: a call of a one-stage pipeline (the graph itself) that fits its limits goes straight to the graph's batcher (no pipeline call, piece and
+  second sk_run), and eventfds are pooled. Open: the extension's PHP stream per call, the bindings' names copied per call, the Generator's per-call arrays.
 - The pipeline's job, piece and member job collapsed for a single-stage pipeline into one queued call that keeps the lease semantics (one lease per coalesced run, waiting for its lease as now).
 - Completion channels pooled (eventfds reused, drained on reuse), and the extension's PHP stream for a call's channel reused instead of made per call.
 - Binding names borrowed from the caller for the call's life instead of copied twice.
