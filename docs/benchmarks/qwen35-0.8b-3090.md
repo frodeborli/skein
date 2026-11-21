@@ -11,6 +11,25 @@ Round 85, 2026-11-21, all in one session, each run under a lock that kept other 
 
 Every run was under `systemd-run --user --scope -p MemoryMax=40G -p MemorySwapMax=0` (round 84: 30G).
 
+## How the figures are measured (round 87): pinned to the GPU's NUMA node, five runs
+
+This machine has two sockets (Xeon E5-2697 v3, NUMA nodes 0: CPUs 0-13,28-41 and 1: CPUs 14-27,42-55); the RTX 3090 hangs off node 0
+(`nvidia-smi topo -m`). llama-batched-bench's spread at B = 32 (2,443, 1,925, 1,589, 1,281 in earlier rounds) was where the scheduler put it,
+not the clocks (P0, 1,980 MHz throughout) or the load (1.4):
+
+| llama-batched-bench, B = 32, TG tok/s | five runs |
+|---|---|
+| unpinned (default threads) | 2,401, 1,529, 1,251, 1,308, 2,432 |
+| unpinned, `-t 8` | 1,247, 1,272, 1,300, 1,255, 1,247 |
+| `numactl --cpunodebind=0 --membind=0` | 2,430, 2,427, 2,428, 2,432, 2,432 |
+| `numactl --cpunodebind=1 --membind=1` | 1,269, 1,295, 1,290 (three runs) |
+
+llama.cpp's host thread on the far node halves its batched decode (its host work at B = 32 sits between the steps: every launch and
+synchronization crosses the socket link). Skein is not sensitive to it: B = 32 unpinned 1,897-1,950 (five runs, before round 87's pass cap),
+node 0 2,586-2,602 and node 1 2,577-2,598 (three runs each, after it). From round 87 every contender runs under `numactl --cpunodebind=0
+--membind=0` (the GPU's node: best for each), each figure the median of five runs with the range beside it. Skein does not choose a node
+itself: it gains nothing measurable here, and a node is a deployment's choice (the same command line pins it).
+
 ## Round 86 (2026-11-21, one session, GPU lock)
 
 Single stream (greedy): Skein `Generator` without slots 304.5 / 302.7 tok/s; llama-cli 264.0 / 264.8; llama-bench tg50 / tg256 311.8 / 318.2.
@@ -151,7 +170,7 @@ What remains, B = 32:
 ```
 # Skein (B list, new tokens, prompt tokens)
 tools/benchmarks/qwen38-27b/skein_batch.sh $B out.peak ~/models/qwen35-0.8b-bf16 ggml-cuda:0 1,2,4,8,16,32
-# llama.cpp
+# llama.cpp (from round 87 every contender under numactl --cpunodebind=0 --membind=0, the GPU's NUMA node; five runs each)
 llama-batched-bench -m qwen35-0.8b-f16.gguf -ngl 99 -c 8448 -b 2048 -ub 512 -npp 128 -ntg 128 -npl 1,2,4,8,16,32
 # vLLM (~/vllm-env)
 VLLM_USE_FLASHINFER_SAMPLER=0 python tools/benchmarks/qwen35-0.8b/vllm_batch.py ~/models/qwen35-0.8b-bf16 1,2,4,8,16,32
