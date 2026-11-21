@@ -103,6 +103,19 @@ static bool param_sized(const pctx *c, const sk_step *s)
 	return bsearch(&n, c->pel, c->npel, sizeof(uint64_t), cmp_u64) != NULL;
 }
 
+
+/* whether step i is a product of an activation with a constant weight (x @ W^T: W a param, maybe cast, permuted [1, 0]) */
+static bool const_product(const sk_program *p, int32_t i)
+{
+	const sk_step *s = &p->steps[i], *w;
+	if (s->kind != SK_STEP_OP || s->op != SKOP_MATMUL || s->noperands < 2) return false;
+	w = &p->steps[s->operands[1]];
+	if (w->kind != SK_STEP_OP || w->op != SKOP_PERMUTE_DIMS || w->noperands < 1) return false;
+	w = &p->steps[w->operands[0]];
+	if (w->kind == SK_STEP_OP && w->op == SKOP_CAST && w->noperands >= 1) w = &p->steps[w->operands[0]];
+	return w->kind == SK_STEP_PARAM;
+}
+
 static void pctx_init(pctx *c, const pl_place_in *in)
 {
 	const sk_program *p = in->p;
@@ -264,14 +277,33 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 				if (po >= 0 && !c->folded[o] && c->view_of[o] < 0 && last[o] < (int32_t)q) last[o] = (int32_t)q;   /* a folded constant is a weight of the stage that uses it, not an activation */
 			}
 		}
+		/* (round 83) products of one activation with constant weights (x @ W1^T, x @ W2^T: a weight a param, maybe cast, permuted): a backend may
+		 * compute them as one product (the ggml plugin joins them), whose result is there from the first of them until the last of them is read.
+		 * Each counted so */
+		int32_t *born = emalloc((p->nsteps + 1) * sizeof(int32_t));
+		for (uint32_t q = 0; q < c->n; q++) born[c->op_step[q]] = (int32_t)q;
 		for (uint32_t q = 0; q < c->n; q++) {
-			int32_t slot = c->op_step[q];
+			int32_t a = c->op_step[q], g0 = -1, gl = -1;
+			if (!const_product(p, a)) continue;
+			for (uint32_t r = 0; r < c->n; r++) {   /* (the products of its activation: few per activation) */
+				int32_t b = c->op_step[r];
+				if (b == a || !const_product(p, b) || p->steps[b].operands[0] != p->steps[a].operands[0]) continue;
+				if (g0 < 0 || (int32_t)r < g0) g0 = (int32_t)r;
+				if (last[b] > gl) gl = last[b];
+			}
+			if (g0 < 0) continue;
+			if (g0 < born[a]) born[a] = g0;
+			if (gl > last[a]) last[a] = gl;
+		}
+		for (uint32_t q = 0; q < c->n; q++) {
+			int32_t slot = c->op_step[q], b0 = born[slot];
 
-			if (last[slot] > (int32_t)q) {   /* alive across the cuts q+1 .. last */
-				dt[q + 1] += (int64_t)c->bytes_typ[q]; dt[last[slot] + 1] -= (int64_t)c->bytes_typ[q];
-				dm[q + 1] += (int64_t)c->bytes_max[q]; dm[last[slot] + 1] -= (int64_t)c->bytes_max[q];
+			if (last[slot] > b0) {   /* alive across the cuts born+1 .. last */
+				dt[b0 + 1] += (int64_t)c->bytes_typ[q]; dt[last[slot] + 1] -= (int64_t)c->bytes_typ[q];
+				dm[b0 + 1] += (int64_t)c->bytes_max[q]; dm[last[slot] + 1] -= (int64_t)c->bytes_max[q];
 			}
 		}
+		efree(born);
 		{
 			int64_t at = 0, am = 0;
 
