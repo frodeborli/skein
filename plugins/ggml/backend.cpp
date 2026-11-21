@@ -783,6 +783,7 @@ extern "C" {
 bool skein_q4k_mma_in_range(const void *w, int64_t K, int64_t R0, int64_t R1);
 bool skein_q4k_mma_available(ggml_backend_t be);
 int skein_q4k_mma_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B, bool det);
+int skein_argmax(ggml_backend_t be, const float *x, float *out, int64_t n, int64_t rows);
 int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, float *pool, const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B);
 }
 #endif
@@ -801,6 +802,8 @@ char scatter_max_own, scatter_min_own;
 /* the own operation of the gated delta rule of several rows whose states sit in a slot pool (gdn_slots.cu, ggml-cuda): srcs q, k, v, g, beta, the
  * pool ([dk, dv, H, S], ggml's order), the rows' slots (I32 [B]); the result the rule's output [dv, H, T, B], the states advanced in the pool */
 char gdn_slots_own;
+/* the own operation of argmax (gdn_slots.cu, skein_argmax): src x [n, rows] (Float32, contiguous); the result [rows, 3] (Tr::argmax) */
+char argmax_own_op;
 
 /* Philox4x32-10 (core's decomposition of philox, ops.cpp): the 4 words of counter block j from the offset are elements 4j .. 4j+3 */
 void philox_words(uint64_t seed, uint64_t offset, uint32_t *out, int64_t n)
@@ -858,6 +861,7 @@ struct Tr {
 	bool metal;
 	int prod_prec;    /* (Dev::precision, Dev::chunk_rows: product_class()) */
 	int chunk_rows;
+	std::map<int32_t, ggml_tensor *> argmax_own;   /* (round 85) per step x, the own argmax pass over it */
 	std::set<int32_t> gdn_in_place;   /* (round 85) set_rows steps whose rows the gated delta rule advanced in the pool itself */
 
 	/* (round 83) products of one activation with constant weights joined: x @ W1^T, x @ W2^T, ... (a linear attention's in_proj_qkv, z, b and a;
@@ -1708,6 +1712,45 @@ bool Tr::argmax(uint32_t i)
 	int64_t rows = ggml_nelements(t) / n;
 	if ((double)n * (double)rows >= (double)(1 << 24)) return false;   /* (positions held in Float32: exact below 2^24) */
 	t = ggml_reshape_2d(g, t, n, rows);
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	if (cuda && !check) {
+		/* (round 85) ggml-cuda: one pass of the plugin's own kernel (gdn_slots.cu, skein_argmax) per row gives the first largest (n for a row with a
+		 * NaN), the first NaN and the first value that is not NaN. Argmax's NaN rows (skein-std: the first index of cast(isnan(x)) == k, isnan as
+		 * equal(cast(equal(x, x), Bool), k)) take theirs from the same pass: x's kernel result, with k read at run time */
+		int32_t base = x, kst = -1;
+		if (is(x, SKOP_CAST) && is(at(x).operands[0], SKOP_EQUAL)) {
+			const sk_step &e1 = at(at(x).operands[0]);
+			int32_t c1 = e1.operands[0], k1 = e1.operands[1];
+			if (is(c1, SKOP_CAST) && is(at(c1).operands[0], SKOP_EQUAL) && is(k1, SKOP_CONSTANT) && at(k1).ndim == 0 && v[k1].t) {
+				const sk_step &e0 = at(at(c1).operands[0]);
+				int32_t y = e0.operands[0];
+				if (e0.operands[1] == y && v[y].t && is_floatish(at(y).dtype) && at(y).ndim == xs.ndim) {
+					bool same = true;
+					for (int d = 0; d < xs.ndim; d++) same = same && at(y).dims[d] == xs.dims[d];
+					if (same) { base = y; kst = k1; }
+				}
+			}
+		}
+		ggml_tensor *&res3 = argmax_own[base];
+		if (!res3) {
+			ggml_tensor *tb = base == x ? t : ggml_reshape_2d(g, f32(cont(v[base].t)), n, rows);
+			ggml_tensor *args[1] = { tb };
+			res3 = ggml_custom_4d(g, GGML_TYPE_F32, rows, 3, 1, 1, args, 1, own_op_cpu, 1, &argmax_own_op);
+			pl->own_ops = true;
+		}
+		auto plane = [&](int j) { return ggml_view_1d(g, res3, rows, (size_t)j * rows * 4); };
+		ggml_tensor *a;
+		if (kst < 0) a = plane(0);
+		else {   /* k ? the first value that is not NaN : the first NaN (k a Bool, 0 or 1) */
+			ggml_tensor *k = ggml_reshape_1d(g, f32(cont(v[kst].t)), 1);
+			a = ggml_add(g, plane(1), ggml_mul(g, ggml_sub(g, plane(2), plane(1)), k));
+		}
+		int64_t ne[4];
+		if (!ne_of(c, ne)) return false;
+		v[i] = { shaped(ggml_cast(g, ggml_cont(g, a), GGML_TYPE_I32), ne), SK_INT32 };
+		return true;
+	}
+#endif
 	/* an index of a largest value of each long row in two passes (ggml's argmax runs a row in one workgroup: 250 us for a vocabulary of 128k on
 	 * the 3090): the rows of C values (C a power of two dividing n), then the best of their bests (a unique largest stays itself). Every row of a
 	 * batch at once (a batched step's logits: the decomposition's select over [B, vocabulary] took 2.4 ms on the 27B at B = 8).
@@ -4280,6 +4323,14 @@ ggml_status compute_own_ops(Plan *pl)
 		i0 = k + 1;
 		if (k == n) break;
 		ggml_tensor *t = ggml_graph_node(gf, k), *x = t->src[0], *w = t->src[1];
+		if (((const ggml_custom_op_params *)t->op_params)->userdata == &argmax_own_op) {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+			if (skein_argmax(pl->be, (const float *)t->src[0]->data, (float *)t->data, t->src[0]->ne[0], t->ne[0]) != 0) return GGML_STATUS_FAILED;
+			continue;
+#else
+			return GGML_STATUS_FAILED;
+#endif
+		}
 		if (((const ggml_custom_op_params *)t->op_params)->userdata == &gdn_slots_own) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			const ggml_tensor *pool = t->src[5];

@@ -130,6 +130,19 @@ t('round 84: argmax over several long rows on every ggml device, with NaN and in
             $got = (new Skein\Project(backend: 'ggml', options: ['device' => $d]))->compute($g, ['x' => $x])[0]->to(Buffers\CpuDevice::get())->jsonSerialize();
             check($got === $want, "$d, $n: " . json_encode($got) . ' want ' . json_encode($want));
         }
+        // (round 85: ggml-cuda finds these in the same pass as x's argmax, the Bool constant read at run time) the first value that is not NaN, and
+        // the first NaN, as argmax of cast(equal(cast(equal(x, x), Bool), k)); 0 where there is none
+        foreach ([true => 'not NaN', false => 'NaN'] as $k => $what) {
+            $wk = [];
+            foreach ($rows as $r) { $i = 0; foreach ($r as $j => $v) if (!is_nan($v) === (bool)$k) { $i = $j; break; } $wk[] = $i; }
+            $xi = new Input('x', DType::Float32, [count($rows), $n]);
+            $gk = new Graph(['i' => new Argmax(new Cast(new Skein\Equal(new Cast(new Skein\Equal($xi, $xi), DType::Bool), (bool)$k), DType::Float32))]);
+            foreach (Skein\backends()['ggml'] as $d) {
+                if (str_starts_with($d, 'ggml-rpc')) continue;
+                $got = (new Skein\Project(backend: 'ggml', options: ['device' => $d]))->compute($gk, ['x' => $x])[0]->to(Buffers\CpuDevice::get())->jsonSerialize();
+                check($got === $wk, "$d, $n, the first $what: " . json_encode($got) . ' want ' . json_encode($wk));
+            }
+        }
     }
 });
 

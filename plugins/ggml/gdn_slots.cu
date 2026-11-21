@@ -80,3 +80,54 @@ int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const flo
 }
 
 }
+
+// argmax as skein-std writes it, over rows of n values (round 85: about 24 passes over a batched step's logits before): one block per row, one pass.
+// out [3, rows] as three planes of rows: the first index of the largest (n where the row has a NaN), the first NaN's index (0: none), the first
+// index that is not NaN (0: none). Float32, exact below 2^24
+__global__ void skein_argmax_kernel(const float *x, float *out, int64_t n, int64_t rows)
+{
+	const int64_t row = blockIdx.x;
+	const float *xr = x + row * n;
+	float best = -INFINITY;
+	int64_t bi = INT64_MAX, fnan = INT64_MAX, fnum = INT64_MAX;
+	for (int64_t j = threadIdx.x; j < n; j += blockDim.x) {
+		const float v = xr[j];
+		if (v != v) { if (j < fnan) fnan = j; continue; }
+		if (j < fnum) fnum = j;
+		if (v > best || (v == best && j < bi)) { best = v; bi = j; }
+	}
+	__shared__ float sb[32];
+	__shared__ int64_t si[32], sn[32], sf[32];
+	const int lane = threadIdx.x % 32, w = threadIdx.x / 32;
+	for (int o = 16; o > 0; o >>= 1) {
+		const float b2 = __shfl_xor_sync(0xffffffff, best, o);
+		const int64_t i2 = __shfl_xor_sync(0xffffffff, bi, o), n2 = __shfl_xor_sync(0xffffffff, fnan, o), f2 = __shfl_xor_sync(0xffffffff, fnum, o);
+		if (b2 > best || (b2 == best && i2 < bi)) { best = b2; bi = i2; }
+		fnan = min(fnan, n2); fnum = min(fnum, f2);
+	}
+	if (lane == 0) { sb[w] = best; si[w] = bi; sn[w] = fnan; sf[w] = fnum; }
+	__syncthreads();
+	if (w == 0) {
+		const int nw = blockDim.x / 32;
+		best = lane < nw ? sb[lane] : -INFINITY; bi = lane < nw ? si[lane] : INT64_MAX; fnan = lane < nw ? sn[lane] : INT64_MAX; fnum = lane < nw ? sf[lane] : INT64_MAX;
+		for (int o = 16; o > 0; o >>= 1) {
+			const float b2 = __shfl_xor_sync(0xffffffff, best, o);
+			const int64_t i2 = __shfl_xor_sync(0xffffffff, bi, o), n2 = __shfl_xor_sync(0xffffffff, fnan, o), f2 = __shfl_xor_sync(0xffffffff, fnum, o);
+			if (b2 > best || (b2 == best && i2 < bi)) { best = b2; bi = i2; }
+			fnan = min(fnan, n2); fnum = min(fnum, f2);
+		}
+		if (lane == 0) {
+			out[row] = (float)(fnan != INT64_MAX ? n : bi);
+			out[rows + row] = (float)(fnan != INT64_MAX ? fnan : 0);
+			out[2 * rows + row] = (float)(fnum != INT64_MAX ? fnum : 0);
+		}
+	}
+}
+
+extern "C" int skein_argmax(ggml_backend_t be, const float *x, float *out, int64_t n, int64_t rows)
+{
+	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
+	ggml_cuda_set_device(ctx->device);
+	skein_argmax_kernel<<<(unsigned)rows, 1024, 0, ctx->stream()>>>(x, out, n, rows);
+	return cudaGetLastError() == cudaSuccess ? 0 : 1;
+}
