@@ -276,6 +276,13 @@ struct DLHold {
 	std::vector<uint8_t> data;
 };
 void dl_delete(DLManagedTensorVersioned *t) { delete (DLHold *)t->manager_ctx; }
+bool dl_contiguous(const DLTensor &t)   /* (row-major, or no strides) */
+{
+	if (!t.strides) return true;
+	int64_t want = 1;
+	for (int a = t.ndim - 1; a >= 0; a--) { if (t.shape[a] != 1 && t.strides[a] != want) return false; want *= t.shape[a]; }
+	return true;
+}
 
 struct Interp {
 	Module &m;
@@ -4585,6 +4592,28 @@ struct Interp {
 					DLManagedTensorVersioned *d = nullptr;
 					if (sk_transfer(ctx, r, opt.lower.c_str(), &d) == SK_OK && d && d->dl_tensor.device.device_type != kDLCPU) { if (r->deleter) r->deleter(r); r = d; }
 					else { if (d && d->deleter) d->deleter(d); sk::clear_error(); }   /* (a target in host memory: kept as it is) */
+				}
+				if (r && from_host[k] && (r->dl_tensor.device.device_type == kDLCPU || r->dl_tensor.device.device_type == kDLCUDAHost) && dl_contiguous(r->dl_tensor)) {
+					/* (round 87) kept in host memory: a copy of its own. The result of `{ q: q }` is the run's input, whose memory (`held`) goes when the run
+					 * ends: the next run read freed memory (lower=reference: a segmentation fault from 16384 keys of 8 heads on; ggml-cuda before round
+					 * 86 moved the state: cuMemcpyHtoDAsync in Xfer::set; smaller: stale values) */
+					const DLTensor &t = r->dl_tensor;
+					DLHold *x = new DLHold;
+					memset(&x->t, 0, sizeof x->t);
+					x->shape.assign(t.shape, t.shape + t.ndim);
+					size_t n = (size_t)((t.dtype.bits * t.dtype.lanes + 7) / 8);
+					for (int a = 0; a < t.ndim; a++) n *= (size_t)t.shape[a];
+					x->data.assign((const uint8_t *)t.data + t.byte_offset, (const uint8_t *)t.data + t.byte_offset + n);
+					if (x->data.empty()) x->data.resize(1);
+					x->t.version.major = DLPACK_MAJOR_VERSION; x->t.version.minor = DLPACK_MINOR_VERSION;
+					x->t.manager_ctx = x; x->t.deleter = dl_delete;
+					x->t.dl_tensor.data = x->data.data();
+					x->t.dl_tensor.device.device_type = kDLCPU;
+					x->t.dl_tensor.ndim = t.ndim;
+					x->t.dl_tensor.dtype = t.dtype;
+					x->t.dl_tensor.shape = x->shape.empty() ? nullptr : x->shape.data();
+					if (r->deleter) r->deleter(r);
+					r = &x->t;
 				}
 				if (r) { auto x = std::make_shared<Held>(); x->t = r; res[k] = nullptr; auto it = kept.find(L.names[k]); if (it != kept.end()) std::swap(it->second->t, x->t); else kept[L.names[k]] = x; }
 				if (opt.explain) {   /* (every run: where the state is kept, host memory or the device's) */
