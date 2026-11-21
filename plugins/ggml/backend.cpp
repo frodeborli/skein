@@ -481,6 +481,65 @@ void get_held(ggml_tensor *t, int dt, void *dst, int64_t row)
 }
 int64_t last_dim(const DLTensor &t) { return t.ndim ? t.shape[t.ndim - 1] : 1; }
 
+/* (round 84) a run's copies between the host and the device queued on the device's backend, each without waiting: ggml orders a backend's
+ * asynchronous copies and computations (its scheduler relies on it), so the uploads go before the graph and the reads after it, and one
+ * synchronize() ends them. Before, every copy waited for the device: Qwen3.5-0.8B's decode step made ten copies of 4 to 512 bytes, each
+ * with its synchronize. Bytes it makes stay until the run's end (ggml-vulkan copies a host source into its staging memory when it submits);
+ * a read into the host is done (converted from the type ggml holds it in, put in the host's order) at finish(). A tensor in memory of another
+ * type than the backend's own (a host buffer) is copied as before */
+struct Xfer {
+	ggml_backend_t be;
+	ggml_backend_buffer_type_t own;
+	std::vector<std::vector<uint8_t>> keep;
+	struct Read { ggml_tensor *t; int dt; void *dst; int64_t row; bool heads_t; size_t k; };   /* k: its bytes in keep, or SIZE_MAX: read into dst */
+	std::vector<Read> reads;
+	bool pending = false;
+	explicit Xfer(ggml_backend_t b) : be(b), own(ggml_backend_get_default_buffer_type(b)) {}
+	bool async(const ggml_tensor *t) const { const ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer; return buf && buf->buft == own; }
+	void set(ggml_tensor *t, const void *src, size_t off, size_t n)   /* src valid until the run ends (a caller's input) */
+	{
+		if (!async(t)) { ggml_backend_tensor_set(t, src, off, n); return; }
+		ggml_backend_tensor_set_async(be, t, src, off, n);
+		pending = true;
+	}
+	void set_bytes(ggml_tensor *t, std::vector<uint8_t> &&b, size_t off = 0)   /* bytes made here */
+	{
+		keep.push_back(std::move(b));
+		set(t, keep.back().data(), off, keep.back().size());
+	}
+	template <class T> void set_vec(ggml_tensor *t, const std::vector<T> &v) { std::vector<uint8_t> b(v.size() * sizeof(T)); memcpy(b.data(), v.data(), b.size()); set_bytes(t, std::move(b)); }
+	void set_held(ggml_tensor *t, int dt, const void *src, int64_t row)
+	{
+		if (held(dt) == dt) { set(t, src, 0, ggml_nbytes(t)); return; }
+		std::vector<uint8_t> b(ggml_nbytes(t));
+		to_held(dt, src, b.data(), ggml_nelements(t), row);
+		set_bytes(t, std::move(b));
+	}
+	void get_held(ggml_tensor *t, int dt, void *dst, int64_t row, bool heads_t)
+	{
+		if (!async(t)) { ::get_held(t, dt, dst, row); if (heads_t) heads_transpose_host((float *)dst, t->ne[0], ggml_nelements(t) / (t->ne[0] * t->ne[0])); return; }
+		if (held(dt) == dt) { ggml_backend_tensor_get_async(be, t, dst, 0, ggml_nbytes(t)); reads.push_back({ t, dt, dst, row, heads_t, SIZE_MAX }); }
+		else { keep.emplace_back(ggml_nbytes(t)); ggml_backend_tensor_get_async(be, t, keep.back().data(), 0, ggml_nbytes(t)); reads.push_back({ t, dt, dst, row, heads_t, keep.size() - 1 }); }
+		pending = true;
+	}
+	void copy(ggml_tensor *src, ggml_tensor *dst)   /* a result into a tensor of its own on the device */
+	{
+		if (src->type == dst->type && ggml_are_same_shape(src, dst) && ggml_are_same_stride(src, dst) && async(src) && async(dst)) { ggml_backend_tensor_copy_async(be, be, src, dst); pending = true; return; }
+		finish();
+		copy_any_layout(src, dst);
+	}
+	void finish()
+	{
+		if (pending) ggml_backend_synchronize(be);
+		pending = false;
+		for (const Read &r : reads) {
+			if (r.k != SIZE_MAX) from_held(r.dt, keep[r.k].data(), r.dst, ggml_nelements(r.t), r.row);
+			if (r.heads_t) heads_transpose_host((float *)r.dst, r.t->ne[0], ggml_nelements(r.t) / (r.t->ne[0] * r.t->ne[0]));
+		}
+		reads.clear();
+	}
+};
+
 bool contiguous(const DLTensor &t)
 {
 	int64_t acc = 1;
@@ -637,6 +696,11 @@ struct Plan {
 	 * the state as its own destination). Its node comes after every read of that input (writes_after_reads()), so that a run whose destination
 	 * is that input's memory computes the result there: no copy after the run. ok: the order holds (no reader of the input downstream of it) */
 	struct StatePair { ggml_tensor *out; ggml_tensor *in; bool ok; };
+	/* (round 84) what a run's binding looks at that the plan fixes, found once: per input, whether a result is it or a view of it; per result,
+	 * whether another result is its node; per tensor, the graph's views of it (a run binding it elsewhere moves them along) */
+	std::vector<char> in_viewed, out_twice;
+	std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>> views_of;
+	int views_nodes = -1;
 	std::vector<StatePair> state_pairs;
 	std::vector<Aux> aux;
 	std::vector<SlotView> slot_views;
@@ -4213,6 +4277,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			            (long long)scalars[e.first].i, 63 - __builtin_clzll((uint64_t)e.second), 63 - __builtin_clzll((uint64_t)e.second));
 	std::unordered_set<ggml_tensor *> uploaded;
 	struct Borrowed { std::vector<ggml_backend_buffer_t> b; ~Borrowed() { for (ggml_backend_buffer_t x : b) ggml_backend_buffer_free(x); } } borrowed;   /* (host inputs read where they are) */
+	struct XferRun : Xfer { using Xfer::Xfer; ~XferRun() { if (pending) ggml_backend_synchronize(be); } } xf(pl->be);   /* (the run's copies; ended before what they read goes) */
 	/* inputs */
 	for (size_t q = 0; q < pl->ins.size(); q++) {
 		InSpec &is = pl->ins[q];
@@ -4310,10 +4375,12 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 				}
 			}
 		}
-		if (held(is.dt) != is.dt) set_held(leaf, is.dt, src, last_dim(t->dl_tensor));   /* (Int64 positions and token ids as Int32, ...) */
+		if (held(is.dt) != is.dt) xf.set_held(leaf, is.dt, src, last_dim(t->dl_tensor));   /* (Int64 positions and token ids as Int32, ...) */
+		else if (is.layout != LAYOUT_HEADS_T) xf.set(leaf, src, 0, ggml_nbytes(leaf));
 		else {
+			xf.finish();
 			ggml_backend_tensor_set(leaf, src, 0, ggml_nbytes(leaf));
-			if (is.layout == LAYOUT_HEADS_T) heads_transpose(leaf, pl->dev);   /* from the host: into ggml's order */
+			heads_transpose(leaf, pl->dev);   /* from the host: into ggml's order */
 		}
 	}
 	if (!uploaded.empty())   /* (the views of the inputs that got memory of their own) */
@@ -4358,14 +4425,14 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 				std::vector<int64_t> r((size_t)(a.B * a.T * a.hk));
 				for (int64_t b = 0; b < a.B; b++) for (int64_t t = 0; t < a.T; t++) for (int64_t h = 0; h < a.hk; h++)
 					r[(size_t)((b * a.T + t) * a.hk + h)] = a.bypos ? ss[b] * a.MAX + ps[b] + t : (ss[b] * a.hk + h) * a.MAX + ps[b] + t;
-				ggml_backend_tensor_set(a.t, r.data(), 0, r.size() * 8);
+				xf.set_vec(a.t, r);
 			} else {
 				std::vector<ggml_fp16_t> m((size_t)(a.MAX * a.T));
 				ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
 				int64_t b = a.row;
 				for (int64_t r = 0; r < a.T; r++) for (int64_t c = 0; c < a.MAX; c++)
 					m[(size_t)(r * a.MAX + c)] = c <= ps[b] + r && (!a.window || ps[b] + r - c < a.window) ? zero : ninf;
-				ggml_backend_tensor_set(a.t, m.data(), 0, m.size() * 2);
+				xf.set_vec(a.t, m);
 			}
 			continue;
 		}
@@ -4379,34 +4446,42 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		if (a.kind == AUX_ROWS) {
 			std::vector<int64_t> r((size_t)a.T);
 			for (int64_t k = 0; k < a.T; k++) r[k] = pos + k;
-			ggml_backend_tensor_set(a.t, r.data(), 0, r.size() * 8);
+			xf.set_vec(a.t, r);
 		} else if (a.kind == AUX_POS32) {
 			std::vector<int32_t> r((size_t)a.T);
 			for (int64_t k = 0; k < a.T; k++) r[k] = (int32_t)(pos + k);
-			ggml_backend_tensor_set(a.t, r.data(), 0, r.size() * 4);
+			xf.set_vec(a.t, r);
 		} else {
 			std::vector<ggml_fp16_t> m((size_t)(a.MAX * a.pad));
 			ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
 			for (int64_t r = 0; r < a.pad; r++) for (int64_t c = 0; c < a.MAX; c++) m[(size_t)(r * a.MAX + c)] = r < a.T && c <= pos + r && (!a.window || pos + r - c < a.window) ? zero : ninf;
-			ggml_backend_tensor_set(a.t, m.data(), 0, m.size() * 2);
+			xf.set_vec(a.t, m);
 		}
 	}
 	/* (round 83) states updated in place: a result whose destination is exactly the memory of an input of the run (computeInto() with a state as
 	 * its own destination). The pairs of this run's binding; when they change (once, for a Generator), the result's node is put after every read of
 	 * that input (writes_after_reads()) and the graph's memory laid out again. Only the pairs the binding makes: a pair of every result and input
 	 * of the same size (another layer's state) reordered the whole graph and lost ggml-cuda's fusions */
+	if (pl->in_viewed.size() != pl->ins.size()) {   /* (once: a result that is a view of the old state is copied out after the run, when the state holds the new value) */
+		pl->in_viewed.assign(pl->ins.size(), 0);
+		for (size_t q = 0; q < pl->ins.size(); q++) for (const OutSpec &o2 : pl->outs) pl->in_viewed[q] |= pl->ins[q].leaf && (o2.t == pl->ins[q].leaf || o2.t->view_src == pl->ins[q].leaf);
+		pl->out_twice.assign(pl->outs.size(), 0);
+		for (size_t k = 0; k < pl->outs.size(); k++) for (size_t j = 0; j < pl->outs.size(); j++) pl->out_twice[k] |= j != k && pl->outs[j].t == pl->outs[k].t;
+	}
+	std::vector<GT *> in_gt(pl->ins.size()), out_gt(pl->outs.size());   /* (each input's and destination's device tensor, looked up once) */
+	for (size_t q = 0; q < pl->ins.size(); q++) in_gt[q] = gt_of(inputs[pl->ins[q].index]);
+	for (size_t k = 0; k < pl->outs.size(); k++) out_gt[k] = pl->outs[k].alias_input < 0 ? gt_of(outputs[k]) : nullptr;
 	{
 		std::vector<Plan::StatePair> want;
 		for (size_t k = 0; k < pl->outs.size(); k++) {
 			OutSpec &o = pl->outs[k];
-			GT *dg = o.alias_input < 0 ? gt_of(outputs[k]) : nullptr;
+			GT *dg = out_gt[k];
 			if (!dg || dg->dev != pl->dev || ggml_nbytes(dg->t) != ggml_nbytes(o.t) || o.t->view_src || o.t->op == GGML_OP_NONE || !ggml_is_contiguous(o.t)) continue;
-			for (const InSpec &is : pl->ins) {
-				GT *ig = is.alias_target || !is.leaf ? nullptr : gt_of(inputs[is.index]);
+			for (size_t q = 0; q < pl->ins.size(); q++) {
+				const InSpec &is = pl->ins[q];
+				GT *ig = is.alias_target || !is.leaf ? nullptr : in_gt[q];
 				if (!ig || ig->buf != dg->buf || ig->t->data != dg->t->data || ggml_nbytes(ig->t) != ggml_nbytes(dg->t) || is.leaf->type != o.t->type) continue;
-				bool viewed = false;   /* (a result that is a view of the old state: copied out after the run, when the state holds the new value) */
-				for (const OutSpec &o2 : pl->outs) viewed |= o2.t == is.leaf || o2.t->view_src == is.leaf;
-				if (!viewed) want.push_back({ o.t, is.leaf, false });
+				if (!pl->in_viewed[q]) want.push_back({ o.t, is.leaf, false });
 			}
 		}
 		bool same_pairs = want.size() == pl->state_pairs.size();
@@ -4420,17 +4495,18 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	/* results into their destinations in our memory: the node computes there (no copy after the run) */
 	for (size_t k = 0; k < pl->outs.size(); k++) {
 		OutSpec &o = pl->outs[k];
-		GT *dg = o.alias_input < 0 ? gt_of(outputs[k]) : nullptr;
+		GT *dg = out_gt[k];
 		if (!dg || dg->dev != pl->dev || ggml_nbytes(dg->t) != ggml_nbytes(o.t) || o.t->view_src || o.t->op == GGML_OP_NONE || !ggml_is_contiguous(o.t)) continue;
-		bool twice = false;   /* a node that is two results, or a destination given twice: copied as before */
-		for (size_t j = 0; j < pl->outs.size(); j++) if (j != k && (pl->outs[j].t == o.t || outputs[j] == outputs[k])) twice = true;
+		bool twice = pl->out_twice[k];   /* a node that is two results, or a destination given twice: copied as before */
+		for (size_t j = 0; j < pl->outs.size() && !twice; j++) twice = j != k && outputs[j] == outputs[k];
 		/* a destination that is an input's memory too (computeInto() with a state as its own destination): copied after the run, as the
 		 * node computing there would overwrite the input while other nodes still read it (round 46: a Qwen3.5 prefill of 3 tokens wrote a
 		 * convolution state, the last 3 rows of [old; x], before the convolution read the old one; which came first was the order ggml's
 		 * allocator found smallest, another on Apple's Metal than on the CUDA, Vulkan and x86 CPU devices) */
 		const uint8_t *d0 = (const uint8_t *)dg->t->data, *d1 = d0 + ggml_nbytes(dg->t);
-		for (const InSpec &is : pl->ins) {
-			GT *ig = gt_of(inputs[is.index]);
+		for (size_t q = 0; q < pl->ins.size(); q++) {
+			const InSpec &is = pl->ins[q];
+			GT *ig = in_gt[q];
 			if (!ig || ig->buf != dg->buf) continue;
 			const uint8_t *i0 = (const uint8_t *)ig->t->data, *i1 = i0 + ggml_nbytes(ig->t);
 			if (!(i0 < d1 && d0 < i1)) continue;
@@ -4448,13 +4524,17 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	 * views of a leaf bound last run but not this one (round 24: a ggml tensor as the input once, a host tensor the next time: the views still read
 	 * the old memory) */
 	if (!restore.empty() || !pl->last_bound.empty()) {
-		std::set<ggml_tensor *> bound;
-		for (auto &r : restore) bound.insert(r.first);
-		for (ggml_tensor *t : pl->last_bound) bound.insert(t);
-		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {
-			ggml_tensor *t = ggml_graph_node(pl->gf, k);
-			if (t->view_src && bound.count(t->view_src)) { t->data = (char *)t->view_src->data + t->view_offs; t->buffer = t->view_src->buffer; }
+		if (pl->views_nodes != ggml_graph_n_nodes(pl->gf)) {   /* (the graph's views by what they view: found when the graph is made or changes) */
+			pl->views_of.clear();
+			for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) { ggml_tensor *t = ggml_graph_node(pl->gf, k); if (t->view_src) pl->views_of[t->view_src].push_back(t); }
+			pl->views_nodes = ggml_graph_n_nodes(pl->gf);
 		}
+		auto follow = [&](ggml_tensor *b) {
+			auto it = pl->views_of.find(b);
+			if (it != pl->views_of.end()) for (ggml_tensor *t : it->second) { t->data = (char *)b->data + t->view_offs; t->buffer = b->buffer; }
+		};
+		for (auto &r : restore) follow(r.first);
+		for (ggml_tensor *t : pl->last_bound) follow(t);
 	}
 	if (getenv("SKEIN_GGML_BINDTRACE") && ggml_graph_n_nodes(pl->gf) > 500) { fprintf(stderr, "bind:"); for (auto &r : restore) fprintf(stderr, " %s=%p", r.first->name, r.first->data); fprintf(stderr, "\n"); }   /* TEMP */
 	auto tr1 = std::chrono::steady_clock::now();
@@ -4575,7 +4655,12 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		if (set_threads) set_threads(pl->be, pl->threads);
 	}
 	g_mu.unlock();   /* (the device's lock is held: other devices' runs compute meanwhile) */
-	ggml_status gs = pl->own_ops ? compute_own_ops(pl) : ggml_backend_graph_compute(pl->be, pl->gf);
+	ggml_status gs;
+	if (pl->own_ops) { xf.finish(); gs = compute_own_ops(pl); }
+	else { gs = ggml_backend_graph_compute_async(pl->be, pl->gf); xf.pending = true; }   /* (after the uploads, before the reads: in the backend's order) */
+	std::vector<float> nb;   /* the indices out of range, read with the run's wait */
+	if (pl->bad_index && gs == GGML_STATUS_SUCCESS) { nb.resize((size_t)ggml_nelements(pl->bad_index)); xf.get_held(pl->bad_index, SK_FLOAT32, nb.data(), 1, false); }
+	xf.finish();   /* the run's wait, with the device's lock free */
 	g_mu.lock();
 	static bool once = false;
 	if (tm && !once && ggml_graph_n_nodes(pl->gf) > 300) {
@@ -4591,8 +4676,6 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	if (tm) fprintf(stderr, "ggml compute %.3f ms (%d nodes)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), ggml_graph_n_nodes(pl->gf));
 	sk_status st = gs == GGML_STATUS_SUCCESS ? SK_OK : fail(SK_E_BACKEND, "ggml: the graph failed (%d)", (int)gs);
 	if (st == SK_OK && pl->bad_index) {   /* indices out of range (clamped for the kernels): an error, the results not given */
-		std::vector<float> nb((size_t)ggml_nelements(pl->bad_index));
-		ggml_backend_tensor_get(pl->bad_index, nb.data(), 0, nb.size() * 4);
 		for (size_t k = 0; k < nb.size(); k++) if (nb[k] != 0) {
 			size_t use = pl->bad_index_what[k].use;
 			double n = 0;
@@ -4625,8 +4708,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 				GT *mg = gt_of(made[k]);
 				if (dst->dl_tensor.device.device_type != kDLCPU || !contiguous(dst->dl_tensor)) { st = fail(SK_E_UNSUPPORTED, "ggml: a destination in memory it cannot write"); break; }
 				uint8_t *d = (uint8_t *)dst->dl_tensor.data + dst->dl_tensor.byte_offset;
-				get_held(mg->t, s.dtype, d, s.ndim ? s.dims[s.ndim - 1] : 1);
-				if (mg->layout == LAYOUT_HEADS_T) heads_transpose_host((float *)d, mg->t->ne[0], ggml_nelements(mg->t) / (mg->t->ne[0] * mg->t->ne[0]));
+				xf.get_held(mg->t, s.dtype, d, s.ndim ? s.dims[s.ndim - 1] : 1, mg->layout == LAYOUT_HEADS_T);
 				continue;   /* (made[k] freed below) */
 			}
 			if (made[k]) { outputs[k] = made[k]; made[k] = nullptr; }
@@ -4634,14 +4716,13 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		}
 		GT *dg = gt_of(dst);
 		if (dg && dg->dev == pl->dev && ggml_nbytes(dg->t) == ggml_nbytes(o.t)) {
-			if (!same_memory(dg->t, o.t)) copy_any_layout(o.t, dg->t);
+			if (!same_memory(dg->t, o.t)) xf.copy(o.t, dg->t);
 			dg->layout = o.layout;
 			continue;
 		}
 		if (dst && dst->dl_tensor.device.device_type == kDLCPU && contiguous(dst->dl_tensor)) {
 			uint8_t *d = (uint8_t *)dst->dl_tensor.data + dst->dl_tensor.byte_offset;
-			get_held(o.t, s.dtype, d, s.ndim ? s.dims[s.ndim - 1] : 1);
-			if (o.layout == LAYOUT_HEADS_T) heads_transpose_host((float *)d, o.t->ne[0], ggml_nelements(o.t) / (o.t->ne[0] * o.t->ne[0]));
+			xf.get_held(o.t, s.dtype, d, s.ndim ? s.dims[s.ndim - 1] : 1, o.layout == LAYOUT_HEADS_T);
 			continue;
 		}
 		if (dst) { st = fail(SK_E_UNSUPPORTED, "ggml: a destination in memory it cannot write"); break; }
@@ -4651,8 +4732,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			int64_t n = 1;
 			for (int a = 0; a < s.ndim; a++) { h->shape[a] = s.dims[a]; n *= s.dims[a]; }
 			h->mem = malloc(std::max(ggml_nbytes(o.t), (size_t)sk_dtype_bytes((sk_dtype)s.dtype, n)) + 1);
-			get_held(o.t, s.dtype, h->mem, s.ndim ? s.dims[s.ndim - 1] : 1);
-			if (o.layout == LAYOUT_HEADS_T) heads_transpose_host((float *)h->mem, o.t->ne[0], ggml_nelements(o.t) / (o.t->ne[0] * o.t->ne[0]));
+			xf.get_held(o.t, s.dtype, h->mem, s.ndim ? s.dims[s.ndim - 1] : 1, o.layout == LAYOUT_HEADS_T);
 			sk_dtype_to_dlpack((sk_dtype)s.dtype, &h->m.dl_tensor.dtype);
 			h->m.version.major = DLPACK_MAJOR_VERSION;
 			h->m.version.minor = DLPACK_MINOR_VERSION;
@@ -4667,10 +4747,11 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		}
 		GT *n = gt_new(pl->dev, s.dtype, s.ndim, s.dims);
 		if (!n) { st = fail(SK_E_OUT_OF_MEMORY, "ggml: no memory for a result"); break; }
-		copy_any_layout(o.t, n->t);
+		xf.copy(o.t, n->t);
 		n->layout = o.layout;
 		outputs[k] = &n->m;
 	}
+	xf.finish();   /* (the results' copies done: before the tensors they read from go) */
 	for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 	for (auto *m : made) if (m) m->deleter(m);
 	if (tm) last_end = std::chrono::steady_clock::now();

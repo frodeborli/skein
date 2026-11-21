@@ -60,8 +60,10 @@ final class Generator
     private ?Tensor $topV = null;
     private ?Tensor $topI = null;
     private ?object $device = null;
-    /** the device of the small inputs and outputs (token, position, next token): the states' device, but host memory for a model in a project,
-     * whose run copies them to the device in its turn (a write to a device waits, blocking every fiber, for the run in flight there) */
+    /** the device of the small inputs and outputs (token, position, next token, the top candidates): host memory (null). The run uploads them
+     * and writes its small results there with the run's one wait (round 84: on the device, each was a copy of its own that waited for the device,
+     * and the position read back to build the attention mask: ten copies a decode step, each with a synchronize). A model in a project: also so
+     * that a write does not wait, blocking every fiber, for the run in flight there */
     private ?object $io = null;
     private ?Graph $zeroGraph = null;
     /** runs after which a placement's plan is checked for the devices of the states */
@@ -235,7 +237,7 @@ final class Generator
             }
             $stateDev[$k] = $d;
         }
-        $this->io = $model->setting('project') !== null ? null : $this->device;
+        $this->io = null;
         $dev = fn(Tensor $t) => $this->io ? $t->to($this->io) : $t;
         $this->tokenT = self::scalar(0);   // (host memory: a table only looked up in stays there, and libskein looks the rows up on the host before the run; a table on the device gets the 8 bytes uploaded with the run)
         $this->positionT = $dev(self::scalar(0));
