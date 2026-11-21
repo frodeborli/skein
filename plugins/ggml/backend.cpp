@@ -625,8 +625,8 @@ struct InSpec { int32_t step; int index; ggml_tensor *leaf = nullptr; int dt = -
 /* host-made inputs (positions, masks) computed from a program input before each run */
 int64_t attr_i(const sk_step &s, const char *n, int64_t d);
 
-struct Aux { int kind; int32_t pos_step; ggml_tensor *t = nullptr; int64_t T = 0, MAX = 0, pad = 0, window = 0; int32_t slot_step = -1; int64_t B = 1, hk = 1, row = -1; bool bypos = false; };
-enum { AUX_ROWS, AUX_MASK, AUX_POS32, AUX_SLOT_ROWS, AUX_SLOT_MASK, AUX_SLOT_IDX };   /* (AUX_POS32: positions p .. p + T - 1 as an I32 leaf, what ggml's ROPE and its fusions want;
+struct Aux { int kind; int32_t pos_step; bool filled = false; ggml_tensor *t = nullptr; int64_t T = 0, MAX = 0, pad = 0, window = 0; int32_t slot_step = -1; int64_t B = 1, hk = 1, row = -1; bool bypos = false; };
+enum { AUX_ROWS, AUX_MASK, AUX_POS32, AUX_SLOT_ROWS, AUX_SLOT_MASK, AUX_SLOT_IDX, AUX_CAUSAL };   /* (AUX_CAUSAL: attention's causal mask, filled once) */   /* (AUX_POS32: positions p .. p + T - 1 as an I32 leaf, what ggml's ROPE and its fusions want;
                                                                         * AUX_SLOT_*: attention_kv with slots, per row b its slot and position) */
 /* attention_kv with slots: a view of a pool at row b's slot, its offset set before each run (slot * stride) */
 struct SlotView { ggml_tensor *view; int32_t slot_step; int64_t b; size_t stride; };
@@ -3170,8 +3170,16 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		return true;
 	}
 	case SKOP_ATTENTION:
-		if (s.noperands > 3) NOC("attention with a mask: ggml takes an additive Float16 mask, not the boolean one");
-		if (attr_i(s, "causal", 0)) NOC("causal attention: ggml takes an additive Float16 mask (the decomposition runs)");
+		if (s.noperands > 3) {   /* (round 86) a boolean mask, made additive (0 or -inf) and Float16 in the graph: numpy's broadcasting to [B, H, Tq, S] */
+			const sk_step &m = p->steps[s.operands[3]];
+			if (m.ndim < 0 || m.ndim > 4) NOC("attention: a mask of %d dimensions", m.ndim);
+			for (int a = 0; a < m.ndim; a++) if (m.dims[a] < 0) NOC("attention: a mask of unknown dimensions");
+			for (int a = 0; a < m.ndim; a++) {
+				int64_t want = dim(s.operands[a >= m.ndim - 1 ? 1 : 0], a + 4 - m.ndim);
+				if (a == m.ndim - 1) want = dim(s.operands[1], 2);   /* (its last axis: the keys) */
+				if (m.dims[a] != 1 && m.dims[a] != want) NOC("attention: a mask whose axis %d (%lld) does not broadcast to %lld", a, (long long)m.dims[a], (long long)want);
+			}
+		}
 		for (int j = 0; j < 3; j++) for (int a = 0; a < 4; a++) if (dim(s.operands[j], a) < 0) NOC("attention: unknown dimensions");
 		if (!fa_head(dim(s.operands[1], 3))) NOC("attention: a head dimension of %lld (ggml-cuda's flash attention has 40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512, 576)", (long long)dim(s.operands[1], 3));
 		return true;
@@ -3529,17 +3537,45 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		int dt = qs.dtype;
 		float scale = (float)attr_f(s, "scale", 1.0 / std::sqrt((double)qs.dims[3]));
 		ggml_tensor *q = f32(cont(O(0).t)), *k = cont(O(1).t), *vv = cont(O(2).t);
-		ggml_tensor *o = ggml_flash_attn_ext(g, q, k, vv, nullptr, scale, 0.0f, 0.0f);
+		/* (round 86) the mask, additive Float16 [S, Tq, H or 1, B or 1]: causal (query i sees the keys j <= i + S - Tq), a leaf made once per plan and
+		 * shape; a boolean mask operand log(1 - m) (0 or -inf) in the graph; both: their sum */
+		const int64_t S = st(1).dims[2];
+		ggml_tensor *mask = nullptr, *mf = nullptr;
+		if (attr_i(s, "causal", 0)) {
+			for (Aux &x : pl->aux) if (x.kind == AUX_CAUSAL && x.T == T && x.MAX == S) mask = x.t;
+			if (!mask) {
+				mask = ggml_new_tensor_2d(in, GGML_TYPE_F16, S, T);
+				ggml_set_input(mask);
+				Aux a; a.kind = AUX_CAUSAL; a.pos_step = -1; a.t = mask; a.T = T; a.MAX = S;
+				pl->aux.push_back(a);
+			}
+		}
+		if (s.noperands > 3) {
+			const sk_step &ms = st(3);
+			int64_t md[4] = { 1, 1, 1, 1 };   /* ours [B, H, Tq, S] */
+			for (int a = 0; a < ms.ndim; a++) md[a + 4 - ms.ndim] = ms.dims[a];
+			ggml_tensor *m = ggml_reshape_4d(g, f32(cont(O(3).t)), md[3], md[2], md[1], md[0]);
+			m = ggml_log(g, ggml_scale_bias(g, m, -1.0f, 1.0f));   /* (true: masked, -inf) */
+			if (md[3] != S || md[2] != T) m = ggml_repeat(g, m, ggml_new_tensor_4d(g, GGML_TYPE_F32, S, T, md[1], md[0]));
+			if (mask) m = ggml_add(g, m, ggml_cast(g, mask, GGML_TYPE_F32));
+			mf = m;
+			mask = ggml_cast(g, m, GGML_TYPE_F16);
+		} else if (mask && S < T) mf = ggml_cast(g, mask, GGML_TYPE_F32);   /* (causal with fewer keys than queries: the first rows see none) */
+		/* a row that sees no key: NaN, as the reference's softmax of nothing (flash attention gives 0 there): log(the keys it sees) * 0, -inf * 0 */
+		ggml_tensor *nan_rows = mf ? ggml_scale(g, ggml_log(g, ggml_sum_rows(g, ggml_exp(g, mf))), 0.0f) : nullptr;   /* [1, T, H or 1, B or 1]: 0, or NaN */
+		ggml_tensor *o = ggml_flash_attn_ext(g, q, k, vv, mask, scale, 0.0f, 0.0f);
 		ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
 		if (!ggml_backend_supports_op(backend_of(pl->dev), o)) {   /* not on this device (ggml-cuda: a head dimension of 512 with Float32 keys, as an SD VAE's
 			                                                         * one-head attention): the scores, their softmax and the product with v, in Float32 */
-			ggml_tensor *kq = ggml_soft_max_ext(g, ggml_mul_mat(g, f32(k), q), nullptr, scale, 0.0f);   /* [S, T, H, B] */
+			ggml_tensor *kq = ggml_soft_max_ext(g, ggml_mul_mat(g, f32(k), q), mask, scale, 0.0f);   /* [S, T, H, B] */
 			ggml_tensor *r = ggml_mul_mat(g, ggml_cont(g, ggml_transpose(g, f32(vv))), kq);   /* [Dv, T, H, B]: ours [B, H, T, Dv] */
+			if (nan_rows) r = ggml_add(g, r, nan_rows);
 			v[i] = { as_dt(r, dt), dt };
 			return true;
 		}
 		/* o: [Dv, H, T, B] -> ours [B, H, T, Dv] */
 		o = ggml_cont(g, ggml_permute(g, o, 0, 2, 1, 3));
+		if (nan_rows) o = ggml_add(g, o, nan_rows);
 		v[i] = { as_dt(ggml_reshape_4d(g, o, Dv, T, H, B), dt), dt };
 		return true;
 	}
@@ -4596,6 +4632,15 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		return r;
 	};
 	for (Aux &a : pl->aux) {
+		if (a.kind == AUX_CAUSAL) {   /* (the same every run: once) */
+			if (a.filled) continue;
+			std::vector<ggml_fp16_t> m((size_t)(a.MAX * a.T));
+			ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
+			for (int64_t r = 0; r < a.T; r++) for (int64_t c = 0; c < a.MAX; c++) m[(size_t)(r * a.MAX + c)] = c <= r + a.MAX - a.T ? zero : ninf;
+			xf.set_vec(a.t, m);
+			a.filled = true;
+			continue;
+		}
 		if (a.kind == AUX_SLOT_ROWS || a.kind == AUX_SLOT_MASK || a.kind == AUX_SLOT_IDX) {
 			const std::vector<int64_t> &ps = row_values(a.pos_step), &ss = row_values(a.slot_step);
 			if ((int64_t)ps.size() < a.B || (int64_t)ss.size() < a.B) return fail(SK_E_VALUE, "ggml: attention_kv: %lld rows, %zu positions, %zu slots", (long long)a.B, ps.size(), ss.size());
