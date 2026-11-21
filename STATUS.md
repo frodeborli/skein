@@ -96,8 +96,30 @@ Round 85 (performance, Qwen3.5-0.8B F16 on the 3090; the numbers in docs/benchma
     to ggml), or own operations that do not split it.
   - The convolution states in place, as gdn_slots does: the same split cost (18 more parts a pass) against about 0.6 ms; not done.
   - Flash attention over the slots' used length rather than the cache's (vLLM splits the keys).
-  - The host's per-call work (a PHP stream per call, binding names copied per call, the Generator's per-call arrays) is now hidden by the
-    second pass: at most the 0.2-0.35 ms between passes.
+  - The host's per-call work (a PHP stream per call, binding names copied per call, the Generator's per-call arrays) is hidden by the
+    second pass, not gone: in one pass of 32 rows the next run starts 6.4 ms after the last (SKEIN_GGML_TRACE), about 0.2 ms a call
+    (the host sampler: of the PHP thread's busy time about a fifth in libskein, sk_run 9%, sk_job_poll 5%, member_pump 3% of all samples;
+    the rest PHP: fibers, the Generator, streams). With f16_gemm_rows one pass of 32 computes in 8.6 ms against two passes of 16 at 5.5 ms
+    each, but loses the overlap: 8.6 + 6.4 ms a step (2,094 tok/s) against 11.0 + 0.5 (2,600). Cutting the per-call work is what lets
+    the faster product show: at 0.05 ms a call one pass would be about 10.2 ms a step (about 3,100 tok/s).
+
+Design for the next round (main candidate): one CUDA graph for a whole run. Every own kernel costs a cut in ggml's graph (gdn_slots, argmax,
+gemm_f16, a convolution in place, the kernel compiler's kernels later), so the cost is solved once, not kernel by kernel.
+- Measured (round 87, SKEIN_GGML_TRACE's "parts launched by ggml"): a 16-row pass of Qwen3.5-0.8B has 20 parts, 0.30 ms of the host's time
+  in ggml's launches of them (15 us a part) in 5.5 ms of compute; with gemm_f16 a 32-row pass has 116 parts, 1.35-1.53 ms (12-13 us a part)
+  in 8.6 ms. The GPU stays busy across the cuts at these sizes (nsys: 8.65 ms of kernels in the 8.6 ms run), so a whole-run graph saves the
+  host's launch time (0.3-1.5 ms a run: the thread that runs the plan is blocked for the run either way) rather than GPU time; it matters
+  where the host is on the critical path (one pass, single-stream decode: round 86's 0.08 ms between runs of 3.28 ms).
+- The way: a stream capture around the entire run (ggml's parts and ours launch on one stream) replayed as one graph. Needs ggml-cuda's own
+  capture per part off (GGML_CUDA_DISABLE_GRAPHS, or a nested capture where that is legal); no host syncs or host-read values inside the run
+  (the philox scalars are read on the host today; set_rows index checks already run before it); stable addresses between replays, with
+  cudaGraphExecUpdate or a re-capture when the bound inputs or outputs move.
+
+Upstream note (for Frode; llama.cpp takes no AI-written pull requests): ggml_cuda_mul_mat_cublas (ggml-cuda.cu, 1269cb1ff) with
+GGML_PREC_F32 on a Float16 weight converts the whole weight to Float32 and calls cublasSgemm; cublasGemmEx with Float16 inputs (the
+activation converted to Float16, as it already does for Float16 compute) and CUBLAS_COMPUTE_32F would give the same Float32 summation on
+the tensor cores without the conversion. Without PREC_F32 on Ampere it sums in Float16 (CUBLAS_COMPUTE_16F; prefer_f32_output is only
+for Volta, RDNA4 and CDNA).
 
 Design for a later round: the batched per-call host path (round 85 measured about 127 us a call in pipe_start at B = 32, a fiber per sequence). The user model stays one fiber per sequence: the per-call work cut to what a row needs.
 - The policy, the composition and the name map resolved once per plan or queue head, not per call (round 85 did batch_policy and the name map).

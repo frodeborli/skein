@@ -681,6 +681,7 @@ struct Plan {
 	bool q4k_mma = true;                    /* option q4k_mma=off: no Q4_K product of the plugin's own (marlin.cu) */
 	int64_t f16_gemm_rows = 0;              /* option f16_gemm_rows=<n>: ggml-cuda, a Float16 weight times n rows or more as one cuBLAS product of the activation
 	                                         * rounded to Float16, summed in Float32 (gemm_f16.cu), where the product's precision allows it ('high'); 0: never */
+	int64_t part_ns = 0, part_n = 0;        /* (round 87, SKEIN_GGML_TRACE) the host's time in ggml's compute of the parts between own operations, and their number, a run */
 	int64_t pass_rows = 0;                  /* (round 87) its products of Float16 weights go in parts of this many rows past it (g_plan_info) */
 	bool gdn_slots = true;                  /* option gdn_slots=off: a slot pool's gated delta states gathered and written back (no gdn_slots.cu) */
 	int64_t mma_from = 3, mma_to = 32;      /* option q4k_mma_rows=<from>:<to>: under numerics 'mixed', the activation rows for which a Q4_K product is
@@ -4395,7 +4396,10 @@ ggml_status compute_own_ops(Plan *pl)
 		for (int j = i0; j < k && !work; j++) work = !no_op(ggml_graph_node(gf, j));
 		if (work) {
 			ggml_cgraph part = ggml_graph_view(gf, i0, k);
+			auto p0 = std::chrono::steady_clock::now();
 			ggml_status st = ggml_backend_graph_compute_async(pl->be, &part);
+			pl->part_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - p0).count();
+			pl->part_n++;
 			if (st != GGML_STATUS_SUCCESS) return st;
 		}
 		i0 = k + 1;
@@ -4991,7 +4995,9 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		for (auto &e : cp) fprintf(stderr, "copy %5d %s\n", e.second, e.first.c_str());
 	}
 	if (tm) for (OutSpec &o : pl->outs) if (o.t->type == GGML_TYPE_I32 && ggml_nelements(o.t) == 1) { int32_t v = 0; ggml_backend_tensor_get(o.t, &v, 0, 4); fprintf(stderr, "ggml output (step %d): %d\n", o.step, v); }
-	if (tm) fprintf(stderr, "ggml compute %.3f ms (%d nodes)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), ggml_graph_n_nodes(pl->gf));
+	if (tm) fprintf(stderr, "ggml compute %.3f ms (%d nodes; %lld parts launched by ggml, %.3f ms of the host's time in them)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), ggml_graph_n_nodes(pl->gf),
+	                (long long)pl->part_n, pl->part_ns / 1e6);
+	pl->part_n = pl->part_ns = 0;
 	sk_status st = gs == GGML_STATUS_SUCCESS ? SK_OK : fail(SK_E_BACKEND, "ggml: the graph failed (%d)", (int)gs);
 	if (st == SK_OK && pl->bad_index) {   /* indices out of range (clamped for the kernels): an error, the results not given */
 		for (size_t k = 0; k < nb.size(); k++) if (nb[k] != 0) {
