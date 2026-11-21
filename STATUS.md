@@ -52,6 +52,27 @@ Under the default `prefer: 'speed'`, ggml-cuda's products of GGUF weights are no
 
 Not supported: chat templates, vision towers, WordPiece and Unigram tokenizers ([README-PHP.md, "Known gaps"](README-PHP.md#known-gaps)).
 
+### Decode speed (round 83)
+
+Round 83 made three general changes, each with tests and without rules for one model or device. The measurements are from one RTX 3090 (`runs/r83/`). Qwen3.5-0.8B BFloat16 decode ("q08") went from 201 to 264 tok/s on ggml-cuda and from 128 to 236 tok/s on ggml-vulkan. llama.cpp's `llama-bench` on the same model in F16 runs at 310 tok/s (tg50) and 320 tok/s (tg256).
+
+1. **Compute dtype separate from weight dtype.** `models\load($dir, Float16)` now keeps the weights and caches in Float16 and computes in Float32 between operations; `CausalLM::$weightDtype` is the storage dtype. Matmuls read a narrow weight as it is where the matmul precision allows the rounding, and always accumulate in Float32. 'highest' stays exact, holding the weights in Float32. Weights held under the default policy: q08 1434 MiB in F16, one copy; the 27B 14481 MiB in Q4_1 plus 2530 MiB in F16. Under 'highest', q08 holds 2870 MiB in F32, plus 485 MiB in F16 for the tied embedding table's lookups (the one weight held in two forms).
+2. **States updated in place.** A run whose destination is its input's memory computes the new state there. Per q08 token: memcpys 108 → 72, syncs 47 → 11. One row is a mat-vec, which multiplies in Float32 on every ggml device, so it no longer gets the three-product exact form. Before this, the recipe gate's Float32 Qwen3-0.6B Generator ran at 9.7 tok/s on ggml-cuda against 40 on Vulkan; it now runs at 83 and 50.
+3. **Products of one activation joined into one product.** The weights are joined once when the plan is made. A GLU's gate and up are left to ggml-cuda's fused kernel. This joins q08's linear-attention projections (18 × 4) and attention q/k/v (6 × 3), the 27B's linear-attention b and a (48 × 2), and Qwen3-0.6B's q/k/v (28 × 3). Per q08 token: mat-vecs 163 → 97, kernels 532 → 466 (llama.cpp: 467), GPU busy 3.71 → 3.54 ms (3.46 ms).
+
+Prefill of 1000 tokens did not get slower: 86 and 82 ms on ggml-cuda and ggml-vulkan, against 96 and 103 ms before. The 27B went to 37.0 tok/s at k = 0 (from 33.5).
+
+The 27B with MTP at k = 3 went from 62.8 to 57.0 tok/s, with acceptance from 0.69 to 0.61. This is a rounding difference, not a slowdown:
+- The joined b/a product is a different cuBLAS shape: 96 rows against two of 48.
+- That shape rounds a near-tie at token 83 the other way. Greedy decoding still agrees with the baseline.
+- k = 3's tokens now equal plain greedy decoding (k = 0) up to token 220, where before they parted at token 83.
+- Throughput per accepted draft is unchanged: 93.8 against 91.0. The MTP head accepts fewer drafts on the new continuation.
+- With `SKEIN_GGML_NO_JOIN=1`, the old numbers come back exactly.
+
+Open after round 83:
+- **pjrt decode is bound by the host.** q08 runs at about 8–10 tok/s: each run uploads about 22 MB, and device time per run is either about 95 ms or about 155 ms.
+- **Plans of one SkeinLang program don't share weights.** The recipe's prefill and decode plans each hold their own 2273 MiB of weights; they should share one copy of each weight. This was so before round 83 too.
+
 ## Training
 
 [README-PHP.md, "Gradients and training"](README-PHP.md#gradients-and-training) covers training.
