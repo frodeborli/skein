@@ -4483,6 +4483,7 @@ struct Interp {
 		 * a new value from the host), the output becomes the kept value. Either way it is not returned */
 		std::vector<DLManagedTensorVersioned *> into(L.names.size(), nullptr);
 		std::vector<bool> is_state(L.names.size(), false);
+		std::vector<bool> from_host(L.names.size(), false);   /* (a state given from the host this run) */
 		bool any_into = false;
 		for (const std::string &s : opt.states) {
 			size_t k = 0;
@@ -4491,7 +4492,7 @@ struct Interp {
 			is_state[k] = true;
 			bool given = false;
 			for (auto &h : host) if (h.first == s) given = true;
-			if (given) continue;
+			if (given) { from_host[k] = true; continue; }
 			auto it = kept.find(s);
 			if (it == kept.end() || !it->second->t) fail("run", at, "the state '" + s + "' has no value yet: give it as an input in the first run");
 			sk_binding b; memset(&b, 0, sizeof b);
@@ -4578,7 +4579,21 @@ struct Interp {
 		for (size_t k = 0; k < res.size(); k++) {
 			DLManagedTensorVersioned *r = res[k];
 			if (k < L.nout && is_state[k]) {   /* kept where it is */
+				if (r && from_host[k] && (r->dl_tensor.device.device_type == kDLCPU || r->dl_tensor.device.device_type == kDLCUDAHost) && !L.split && opt.lower != "reference") {
+					/* (round 86) a state given from the host that the run returned in host memory (an output that is its input, as `{ q: q }`): moved
+					 * to the target's memory, where it is kept; else every run uploaded it again (kflash: q, k and v, 12.6 MB a run) */
+					DLManagedTensorVersioned *d = nullptr;
+					if (sk_transfer(ctx, r, opt.lower.c_str(), &d) == SK_OK && d && d->dl_tensor.device.device_type != kDLCPU) { if (r->deleter) r->deleter(r); r = d; }
+					else { if (d && d->deleter) d->deleter(d); sk::clear_error(); }   /* (a target in host memory: kept as it is) */
+				}
 				if (r) { auto x = std::make_shared<Held>(); x->t = r; res[k] = nullptr; auto it = kept.find(L.names[k]); if (it != kept.end()) std::swap(it->second->t, x->t); else kept[L.names[k]] = x; }
+				if (opt.explain) {   /* (every run: where the state is kept, host memory or the device's) */
+					auto it = kept.find(L.names[k]);
+					bool hostmem = it != kept.end() && it->second->t && (it->second->t->dl_tensor.device.device_type == kDLCPU || it->second->t->dl_tensor.device.device_type == kDLCUDAHost);
+					Diag d = diag_at(at, "run", "the state '" + L.names[k] + "' is kept in " + (hostmem ? "host memory" : "device memory"));
+					d.severity = "info";
+					notes.push_back(d);
+				}
 				got.push_back(Ten());
 				continue;
 			}

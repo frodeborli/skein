@@ -6,6 +6,8 @@ add_executable(mapped_share core/mapped_share.cpp)   # (round 84) a file mapped 
 target_include_directories(mapped_share PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
 target_link_libraries(mapped_share skein)
 add_test(NAME mapped_share COMMAND mapped_share)
+add_executable(lang_states core/lang_states.cpp)   # (round 86) a SkeinLang state equal to its input kept in the target's memory
+target_link_libraries(lang_states skein)
 add_test(NAME asan_count COMMAND sh ${PROJECT_SOURCE_DIR}/tests/asan_count.sh)   # (round 84) the ASan gate's count of report lines naming skein code
 # SkeinLang: the reference interpreter's CLI (tools/skl) and the conformance suite (skeinlang/conformance)
 add_executable(skl ${PROJECT_SOURCE_DIR}/tools/skl/skl.cpp)
@@ -43,6 +45,8 @@ if(SKEIN_PLUGIN_GGML)
   set_tests_properties(skeinlang_lowered_ggml_exit PROPERTIES ENVIRONMENT "SKEIN_PLUGIN_PATH=$<TARGET_FILE:skein-backend-ggml>;SKEIN_PROFILE=none" FAIL_REGULAR_EXPRESSION "GGML_ASSERT|Assertion|Sanitizer|terminate called")
   # (round 72: ggml's plan took a checkpoint's second weight for its first when checking the graph: "a product of mismatched shapes")
   add_test(NAME skeinlang_bind_checkpoint_ggml COMMAND skl run --lower ${skl_ggml_device} ${skl_bind})
+  add_test(NAME lang_states COMMAND lang_states)   # (on the first ggml device not in host memory; skipped without one)
+  set_tests_properties(lang_states PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "SKEIN_PLUGIN_PATH=$<TARGET_FILE:skein-backend-ggml>;SKEIN_PROFILE=none")
   add_test(NAME skeinlang_compiled_decode_ggml COMMAND skl generate --lower ${skl_ggml_device} ${skl_decode})
   set_tests_properties(skeinlang_compiled_decode_ggml PROPERTIES ENVIRONMENT "SKEIN_PLUGIN_PATH=$<TARGET_FILE:skein-backend-ggml>;SKEIN_PROFILE=none" PASS_REGULAR_EXPRESSION "(^|\n)3,6,12,24\n" FAIL_REGULAR_EXPRESSION "GGML_ASSERT|Assertion|Sanitizer|terminate called")
   set_tests_properties(skeinlang_bind_checkpoint_ggml PROPERTIES ENVIRONMENT "SKEIN_PLUGIN_PATH=$<TARGET_FILE:skein-backend-ggml>;SKEIN_PROFILE=none" PASS_REGULAR_EXPRESSION "f32 \\[4\\]: 5.3125 5.3125 5.3125 0\n" FAIL_REGULAR_EXPRESSION "GGML_ASSERT|Assertion|Sanitizer|terminate called")   # (a pass expression makes ctest ignore the exit status: an abort at exit is matched)
