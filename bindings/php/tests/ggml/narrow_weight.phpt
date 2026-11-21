@@ -1,5 +1,5 @@
 --TEST--
-ggml: a Float32 product with a Float16 or BFloat16 weight widened to Float32 (a model holding its weights narrow and computing in Float32, round 83) reads the narrow weight as it is on GPU devices: always for one row (a mat-vec: exact), for several rows where the precision allows the activation rounded to the weight's dtype (Float16: high, BFloat16: medium); under 'highest' with several rows, and on ggml-cpu, the plan holds the Float32 weight. Every case equals the reference backend within its precision
+ggml: a Float32 product with a Float16 or BFloat16 weight widened to Float32 (a model holding its weights narrow and computing in Float32, round 83) reads the narrow weight as it is on GPU devices where the precision allows the activation rounded to the weight's dtype (Float16: high, BFloat16: medium); under a higher precision, and on ggml-cpu, the plan holds the Float32 weight only (one copy, for one row and several). Every case equals the reference backend within its precision (one row exactly)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
@@ -15,7 +15,7 @@ $flat = function ($t) { if (!$t->buffer->device->hostAccessible) $t = $t->to(Buf
 $w = $f32([$N, $K], fn($i) => sin($i * 0.37) * 0.05);
 $narrow = ['f16' => $one((new Project(backend: 'reference'))->compute(new Graph(['w' => new Cast($w, DType::Float16)]), [])),
     'bf16' => $one((new Project(backend: 'reference'))->compute(new Graph(['w' => new Cast($w, DType::BFloat16)]), []))];
-$cases = [['f16', 1, 'highest', 'narrow'], ['f16', 32, 'high', 'narrow'], ['f16', 32, 'highest', 'f32'], ['bf16', 1, 'highest', 'narrow'],
+$cases = [['f16', 1, 'high', 'narrow'], ['f16', 1, 'highest', 'f32'], ['f16', 32, 'high', 'narrow'], ['f16', 32, 'highest', 'f32'], ['bf16', 1, 'medium', 'narrow'], ['bf16', 1, 'high', 'f32'],
     ['bf16', 32, 'medium', 'narrow'], ['bf16', 32, 'high', 'f32']];
 foreach (Skein\backends()['ggml'] as $dev) {
     if (str_starts_with($dev, 'ggml-rpc')) continue;

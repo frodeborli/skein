@@ -632,6 +632,11 @@ struct Plan {
 	std::vector<std::pair<int, uint32_t>> scalar_held;     /* per scalar: its step's dtype (-2: not looked up yet), the bits of the value its leaf holds
 	                                                        * (uploaded when it changes: a slot pool's step has hundreds of constants, each upload a sync) */
 	std::vector<OutSpec> outs;
+	/* (round 83) a result that may be written into the memory of an input of the same size: a state a run updates in place (computeInto() with
+	 * the state as its own destination). Its node comes after every read of that input (writes_after_reads()), so that a run whose destination
+	 * is that input's memory computes the result there: no copy after the run. ok: the order holds (no reader of the input downstream of it) */
+	struct StatePair { ggml_tensor *out; ggml_tensor *in; bool ok; };
+	std::vector<StatePair> state_pairs;
 	std::vector<Aux> aux;
 	std::vector<SlotView> slot_views;
 	/* views made of a slot view (a reshape, a permute ...): ggml fixed their offset when they were made; per run the slot view's offset plus theirs within it */
@@ -779,6 +784,7 @@ struct Tr {
 	bool metal;
 	int prod_prec;    /* (Dev::precision, Dev::chunk_rows: product_class()) */
 	int chunk_rows;
+
 
 	/* guard(): per index use, what it is and, as a 1-d Float32, either its indices minus their clamped values (a few indices: nonzero where one
 	 * is out of range) or the count of those out of range (many: one value) */
@@ -2262,7 +2268,10 @@ bool Tr::step(uint32_t i)
 			return false;
 		};
 		const int want = a.dtype == SK_FLOAT32 && bs.dtype == SK_FLOAT32 && !widened(s.operands[0]) && !widened(s.operands[1]) ? sk_step_precision(p, &s) : 0;
-		bool exact = want > prod_prec && (prod_prec == SK_PRECISION_HIGH || (chunk_rows && want >= SK_PRECISION_HIGH));
+		/* (round 83) one row: a mat-vec, whose kernels multiply in Float32 on every ggml device (no TF32): exact as it is, no split into parts.
+		 * The recipe gate's Float32 Generator decoded at 9.7 tok/s on ggml-cuda (three products and the splits a step) against 40 on Vulkan */
+		const bool one_row = O(0).t && ggml_nelements(O(0).t) == O(0).t->ne[0];
+		bool exact = !one_row && want > prod_prec && (prod_prec == SK_PRECISION_HIGH || (chunk_rows && want >= SK_PRECISION_HIGH));
 		if (a.ndim < 2 || bs.ndim < 2) {   /* numpy's vectors: a [K] one row; b [K] one column ([.., K] x [K]: the rows of a against it) */
 			if (bs.ndim > 2 || (bs.ndim == 2 && a.ndim != 1)) return no("a product of a vector and a batch of matrices");
 			ggml_tensor *xa = f32(cont(O(0).t)), *bt = f32(cont(O(1).t));
@@ -2326,14 +2335,15 @@ bool Tr::step(uint32_t i)
 			bool qc = src.kind == SK_STEP_OP && src.op == SKOP_CAST && v[src.operands[0]].t && ggml_is_quantized(v[src.operands[0]].t->type);
 			/* (round 83) a Float16 or BFloat16 weight widened to Float32 for a Float32 activation (a model holding its weights narrow, computing in
 			 * Float32): the product reads the narrow weight as it is (ggml's products of a narrow weight and a Float32 activation, accumulated in
-			 * Float32; the weight's values are exact in either dtype), not a Float32 copy of it. One row (a decode step's mat-vec) is exact; several
-			 * rows may take the activation rounded to the weight's dtype on the tensor cores, which the product's precision must allow (Float16: high,
-			 * BFloat16: medium; 'highest' keeps the Float32 weight for them). Not on ggml-cpu, which would round the activation to the weight's dtype
-			 * for every product: there the Float32 weight, once */
+			 * Float32; the weight's values are exact in either dtype), not a Float32 copy of it. Several rows may take the activation rounded to the
+			 * weight's dtype on the tensor cores, which the product's precision must allow (Float16: high, BFloat16: medium); under a higher one the
+			 * Float32 weight, for one row too, so that a model's plans hold one copy of it (a decode step's narrow weight next to a prefill's
+			 * Float32 one held both). Not on ggml-cpu, which would round the activation to the weight's dtype for every product: there the Float32
+			 * weight, once */
 			ggml_tensor *nw = src.kind == SK_STEP_OP && src.op == SKOP_CAST && src.dtype == SK_FLOAT32 && !cpu ? v[src.operands[0]].t : nullptr;
 			const int ndt = nw ? p->steps[src.operands[0]].dtype : 0;
 			if (nw && ((nw->type == GGML_TYPE_F16 && ndt == SK_FLOAT16) || (nw->type == GGML_TYPE_BF16 && ndt == SK_BFLOAT16))
-				&& (ggml_nelements(O(0).t) == O(0).t->ne[0] || sk_step_precision(p, &s) <= (ndt == SK_FLOAT16 ? SK_PRECISION_HIGH : SK_PRECISION_MEDIUM))) wt = nw;
+				&& sk_step_precision(p, &s) <= (ndt == SK_FLOAT16 ? SK_PRECISION_HIGH : SK_PRECISION_MEDIUM)) wt = nw;
 			else if (!qc && src.kind == SK_STEP_OP)   /* a weight made of captured tensors (FP8 times its scales): once, when the plan is made */
 				if (ggml_tensor *fw = folded(wk)) wt = fw;
 			if (!wt) return no("a product whose weight is not made");
@@ -2463,7 +2473,7 @@ bool Tr::step(uint32_t i)
 			                                                                              * the first and divides by the weight's batch) */
 			int64_t zne[4] = { wt->ne[1], xa->ne[1], xa->ne[2], xa->ne[3] };   /* (the activation's batch is the result's: the weight's spans it) */
 			r = filled(zne, 0.0f);
-		} else if ((exact || (wt->type == GGML_TYPE_F32 && xa->type == GGML_TYPE_F32 && a.dtype == SK_FLOAT32 && bs.dtype == SK_FLOAT32 && !widened(s.operands[0])
+		} else if ((exact || (!one_row && wt->type == GGML_TYPE_F32 && xa->type == GGML_TYPE_F32 && a.dtype == SK_FLOAT32 && bs.dtype == SK_FLOAT32 && !widened(s.operands[0])
 		           && widened(s.operands[1]) && [&] { int w2 = sk_step_precision(p, &s); return w2 > prod_prec && (prod_prec == SK_PRECISION_HIGH || (chunk_rows && w2 >= SK_PRECISION_HIGH)); }()))
 		           && wt->type == GGML_TYPE_F32 && xa->type == GGML_TYPE_F32) {
 			/* (a weight widened from Float16 or BFloat16 that the plan holds in Float32, folded on the host, times a Float32 activation: a Float32
@@ -3875,7 +3885,7 @@ bool no_op(const ggml_tensor *t) { return t->op == GGML_OP_NONE || t->op == GGML
  * layer's convolution state (new = the last 3 rows of [old; x]: x alone, so the old state, read by the convolution, is not upstream of the
  * write) before the convolution read the old one, on the Mac, where the allocator measured another order smallest. The nodes are put in a
  * stable topological order (the order they had, where the edges allow) with an edge from each such read to the write */
-void writes_after_reads(ggml_cgraph *gf)
+void writes_after_reads(ggml_cgraph *gf, std::vector<Plan::StatePair> *pairs)
 {
 	const int n = ggml_graph_n_nodes(gf);
 	std::unordered_map<const ggml_tensor *, int> at;
@@ -3883,6 +3893,16 @@ void writes_after_reads(ggml_cgraph *gf)
 	auto mem = [](const ggml_tensor *t) { return t->view_src ? t->view_src : t; };
 	std::unordered_map<const ggml_tensor *, std::vector<int>> writers;   /* memory -> the nodes that write into it */
 	for (int k = 0; k < n; k++) { ggml_tensor *t = ggml_graph_node(gf, k); if (t->view_src && !no_op(t)) writers[t->view_src].push_back(k); }
+	if (pairs) for (Plan::StatePair &sp : *pairs) {   /* (a result that may compute into an input's memory: a writer of it, unless it reads it itself) */
+		sp.ok = false;
+		auto it = at.find(sp.out);
+		if (it == at.end()) continue;
+		bool reads = false;
+		for (int j = 0; j < GGML_MAX_SRC && !reads; j++) reads = sp.out->src[j] && mem(sp.out->src[j]) == sp.in;
+		if (reads) continue;
+		writers[sp.in].push_back(it->second);
+		sp.ok = true;
+	}
 	if (writers.empty()) return;
 	std::vector<std::vector<int>> next(n);   /* data edges and the added ones */
 	std::vector<int> need(n, 0);
@@ -3895,12 +3915,15 @@ void writes_after_reads(ggml_cgraph *gf)
 		std::vector<char> down(n, 0);   /* the nodes downstream of the write: they read what it wrote */
 		std::vector<int> stk{ w };
 		while (!stk.empty()) { int x = stk.back(); stk.pop_back(); for (int y : next[x]) if (!down[y]) { down[y] = 1; stk.push_back(y); } }
+		Plan::StatePair *sp = nullptr;
+		if (pairs) for (Plan::StatePair &q : *pairs) if (q.ok && q.in == m && at.count(q.out) && at[q.out] == w) sp = &q;
 		for (int k = 0; k < n; k++) {
 			ggml_tensor *t = ggml_graph_node(gf, k);
-			if (k == w || down[k] || no_op(t)) continue;
+			if (k == w || no_op(t)) continue;
 			bool reads = false;
 			for (int j = 0; j < GGML_MAX_SRC && !reads; j++) reads = t->src[j] && t->src[j] != t && mem(t->src[j]) == m;
-			if (reads) { next[k].push_back(w); need[w]++; added = true; }
+			if (reads && down[k] && sp) sp->ok = false;   /* (the input read after the result is made, from it: not in place) */
+			if (reads && !down[k]) { next[k].push_back(w); need[w]++; added = true; }
 		}
 	}
 	if (!added) return;
@@ -3908,7 +3931,10 @@ void writes_after_reads(ggml_cgraph *gf)
 	for (int k = 0; k < n; k++) if (!need[k]) ready.push(k);
 	std::vector<ggml_tensor *> order;
 	while (!ready.empty()) { int k = ready.top(); ready.pop(); order.push_back(ggml_graph_node(gf, k)); for (int y : next[k]) if (!--need[y]) ready.push(y); }
-	if ((int)order.size() != n) return;   /* (a cycle: a read downstream of another write of the same memory; left as it is) */
+	if ((int)order.size() != n) {   /* (a cycle: a read downstream of another write of the same memory; left as it is) */
+		if (pairs) for (Plan::StatePair &q : *pairs) q.ok = false;
+		return;
+	}
 	for (int k = 0; k < n; k++) gf->nodes[k] = order[k];
 }
 
@@ -4239,6 +4265,32 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			ggml_backend_tensor_set(a.t, m.data(), 0, m.size() * 2);
 		}
 	}
+	/* (round 83) states updated in place: a result whose destination is exactly the memory of an input of the run (computeInto() with a state as
+	 * its own destination). The pairs of this run's binding; when they change (once, for a Generator), the result's node is put after every read of
+	 * that input (writes_after_reads()) and the graph's memory laid out again. Only the pairs the binding makes: a pair of every result and input
+	 * of the same size (another layer's state) reordered the whole graph and lost ggml-cuda's fusions */
+	{
+		std::vector<Plan::StatePair> want;
+		for (size_t k = 0; k < pl->outs.size(); k++) {
+			OutSpec &o = pl->outs[k];
+			GT *dg = o.alias_input < 0 ? gt_of(outputs[k]) : nullptr;
+			if (!dg || dg->dev != pl->dev || ggml_nbytes(dg->t) != ggml_nbytes(o.t) || o.t->view_src || o.t->op == GGML_OP_NONE || !ggml_is_contiguous(o.t)) continue;
+			for (const InSpec &is : pl->ins) {
+				GT *ig = is.alias_target || !is.leaf ? nullptr : gt_of(inputs[is.index]);
+				if (!ig || ig->buf != dg->buf || ig->t->data != dg->t->data || ggml_nbytes(ig->t) != ggml_nbytes(dg->t) || is.leaf->type != o.t->type) continue;
+				bool viewed = false;   /* (a result that is a view of the old state: copied out after the run, when the state holds the new value) */
+				for (const OutSpec &o2 : pl->outs) viewed |= o2.t == is.leaf || o2.t->view_src == is.leaf;
+				if (!viewed) want.push_back({ o.t, is.leaf, false });
+			}
+		}
+		bool same_pairs = want.size() == pl->state_pairs.size();
+		for (size_t q = 0; q < want.size() && same_pairs; q++) same_pairs = want[q].out == pl->state_pairs[q].out && want[q].in == pl->state_pairs[q].in;
+		if (!same_pairs) {
+			pl->state_pairs = want;
+			writes_after_reads(pl->gf, &pl->state_pairs);
+			pl->allocated = false;
+		}
+	}
 	/* results into their destinations in our memory: the node computes there (no copy after the run) */
 	for (size_t k = 0; k < pl->outs.size(); k++) {
 		OutSpec &o = pl->outs[k];
@@ -4255,7 +4307,12 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			GT *ig = gt_of(inputs[is.index]);
 			if (!ig || ig->buf != dg->buf) continue;
 			const uint8_t *i0 = (const uint8_t *)ig->t->data, *i1 = i0 + ggml_nbytes(ig->t);
-			if (i0 < d1 && d0 < i1) twice = true;
+			if (!(i0 < d1 && d0 < i1)) continue;
+			/* (round 83) the destination is exactly that input's memory, and the result's node comes after every read of the input: a state
+			 * updated in place, computed there */
+			bool in_place = i0 == d0 && i1 == d1 && ig->layout == o.layout;
+			if (in_place) { in_place = false; for (const Plan::StatePair &sp : pl->state_pairs) if (sp.ok && sp.out == o.t && sp.in == is.leaf) in_place = true; }
+			if (!in_place) twice = true;
 		}
 		if (twice) continue;
 		restore.push_back({ o.t, { o.t->data, o.t->buffer } });
@@ -4420,8 +4477,18 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		}
 	}
 	auto tr2 = std::chrono::steady_clock::now();
-	/* results */
-	for (size_t k = 0; k < pl->outs.size() && st == SK_OK; k++) {
+	/* results. Those that are views of an input first (round 83: a row of the old state read as a result, copied out after another result,
+	 * the new state, had been copied into the same memory: it gave the new state's row) */
+	std::vector<size_t> order;
+	for (int pass = 0; pass < 2; pass++)
+		for (size_t k = 0; k < pl->outs.size(); k++) {
+			const ggml_tensor *r = pl->outs[k].t->view_src ? pl->outs[k].t->view_src : pl->outs[k].t;
+			bool of_input = false;
+			for (const InSpec &is : pl->ins) of_input |= is.leaf == r;
+			if (of_input == (pass == 0)) order.push_back(k);
+		}
+	for (size_t kk = 0; kk < order.size() && st == SK_OK; kk++) {
+		const size_t k = order[kk];
 		OutSpec &o = pl->outs[k];
 		const sk_step &s = p->steps[o.step];
 		DLManagedTensorVersioned *dst = outputs[k];
@@ -4573,7 +4640,7 @@ bool order_for_memory(Plan *pl)
 		for (ggml_tensor *t : order) ggml_build_forward_expand(gf, t);
 		if (pl->be->iface.graph_optimize) pl->be->iface.graph_optimize(pl->be, gf);   /* (as compile() does to the first order) */
 		if (pl->own_ops) group_own_ops(gf);
-		writes_after_reads(gf);
+		writes_after_reads(gf, &pl->state_pairs);
 	};
 	auto real = [](const ggml_tensor *t, int j) { return t->src[j] && t->src[j] != t; };   /* (ggml_cast() names its result as its own second source) */
 	std::unordered_map<const ggml_tensor *, int> depth;   /* the longest chain of nodes behind each */
@@ -4685,7 +4752,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	static_assert(sizeof(((ggml_backend_i *)nullptr)->graph_optimize) == sizeof(void (*)(ggml_backend_t, ggml_cgraph *)), "ggml_backend_i.graph_optimize");
 	if (pl->be->iface.graph_optimize) pl->be->iface.graph_optimize(pl->be, pl->gf);
 	if (pl->own_ops) group_own_ops(pl->gf);
-	writes_after_reads(pl->gf);
+	writes_after_reads(pl->gf, &pl->state_pairs);
 
 
 	/* weights the graph does not read are not uploaded: a block-quantised weight replaced by its dequantisation
