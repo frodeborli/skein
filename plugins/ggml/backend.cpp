@@ -666,6 +666,7 @@ struct Plan {
 	                                         * or more (up to ggml's own MMVQ limit, 8) runs as MMQ (the activation padded to 9 rows); CausalLM::autoTune()
 	                                         * measures where MMQ wins (a 3090, Q4_K: from 4 rows) */
 	bool q4k_mma = true;                    /* option q4k_mma=off: no Q4_K product of the plugin's own (marlin.cu) */
+	bool gdn_slots = true;                  /* option gdn_slots=off: a slot pool's gated delta states gathered and written back (no gdn_slots.cu) */
 	int64_t mma_from = 3, mma_to = 32;      /* option q4k_mma_rows=<from>:<to>: under numerics 'mixed', the activation rows for which a Q4_K product is
 	                                         * the plugin's own (else ggml's MMVQ/MMQ of the Q8_1 activation). CausalLM::autoTune() measures it per device;
 	                                         * the default from the 3090's (docs/design/marlin-q4k.md, round 34): at 1 and 2 rows ggml's MMVQ is as fast
@@ -3744,7 +3745,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		}
 		if (sin) sin->layout = LAYOUT_HEADS_T;
 #ifdef SKEIN_GGML_CUDA_KERNELS
-		if (pooled && B > 1 && cuda && pool_tk >= 0 && (dk == 16 || dk == 32 || dk == 64 || dk == 128)) {
+		if (pooled && B > 1 && cuda && pl->gdn_slots && pool_tk >= 0 && (dk == 16 || dk == 32 || dk == 64 || dk == 128)) {
 			/* (round 85) several rows of a slot pool: the rows' states advanced where they sit (gdn_slots_own), no gather and no write-back
 			 * (round 84: 1.5 ms each of a 32-row step of Qwen3.5-0.8B). The set_rows that wrote the new states back is then the pool itself */
 			const sk_step &tks = p->steps[pool_tk];
@@ -5135,6 +5136,11 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	pl->dev = dev;
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "threads=", 8)) pl->threads = atoi(options[i] + 8);
 	for (size_t i = 0; i < n; i++) if (!strcmp(options[i], "host_results=true") || !strcmp(options[i], "host_results=1")) pl->host_results = true;
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "gdn_slots=", 10)) {
+		std::string v = options[i] + 10;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		pl->gdn_slots = !(v == "off" || v == "false" || v == "0");
+	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "q4k_mma=", 8)) {
 		std::string v = options[i] + 8;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);

@@ -27,6 +27,8 @@ target_include_directories(skein-backend-ggml PRIVATE ${GGML_INCLUDE_DIR} ${GGML
 target_link_libraries(skein-backend-ggml PRIVATE skein ${GGML_LIB_DIR}/libggml${CMAKE_SHARED_LIBRARY_SUFFIX} ${GGML_LIB_DIR}/libggml-base${CMAKE_SHARED_LIBRARY_SUFFIX} dl pthread m)
 if(skein_ggml_cuda)
   target_sources(skein-backend-ggml PRIVATE marlin.cu gdn_slots.cu)
+  # (gdn_slots.cu: ggml-cuda's kernels with its own flags, so that its arithmetic is ggml's to the bit: -use_fast_math, as ggml/src/ggml-cuda/CMakeLists.txt)
+  set_source_files_properties(gdn_slots.cu PROPERTIES COMPILE_OPTIONS "-use_fast_math")
   target_compile_definitions(skein-backend-ggml PRIVATE SKEIN_GGML_CUDA_KERNELS=1)
   target_include_directories(skein-backend-ggml PRIVATE ${GGML_INCLUDE_DIR}/../src/ggml-cuda)
   target_compile_options(skein-backend-ggml PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)

@@ -143,6 +143,23 @@ t('round 84: argmax over several long rows on every ggml device, with NaN and in
                 check($got === $wk, "$d, $n, the first $what: " . json_encode($got) . ' want ' . json_encode($wk));
             }
         }
+        // near misses the ggml-cuda kernel must not claim (round 85): equal(x, y) of another tensor, and k an input rather than a constant; the
+        // decomposition's answer (the reference backend's) on every device
+        $yv = $rows; $yv[0][3] = NAN; $yv[2] = $yv[1];
+        $y = F(array_merge(...$yv), [count($rows), $n]);
+        $xi = new Input('x', DType::Float32, [count($rows), $n]); $yi = new Input('y', DType::Float32, [count($rows), $n]); $ki = new Input('k', DType::Bool, []);
+        $near = [
+            'equal(x, y)' => [new Graph(['i' => new Argmax(new Cast(new Skein\Equal(new Cast(new Skein\Equal($xi, $yi), DType::Bool), false), DType::Float32))]), ['x' => $x, 'y' => $y]],
+            'k an input' => [new Graph(['i' => new Argmax(new Cast(new Skein\Equal(new Cast(new Skein\Equal($xi, $xi), DType::Bool), $ki), DType::Float32))]), ['x' => $x, 'k' => Buffers\Buffer::fromString("\0")->view(DType::Bool, [])]],
+        ];
+        foreach ($near as $what => [$gn, $inn]) {
+            $want2 = (new Skein\Project(backend: 'reference'))->compute($gn, $inn)[0]->to(Buffers\CpuDevice::get())->jsonSerialize();
+            foreach (Skein\backends()['ggml'] as $d) {
+                if (str_starts_with($d, 'ggml-rpc')) continue;
+                $got = (new Skein\Project(backend: 'ggml', options: ['device' => $d]))->compute($gn, $inn)[0]->to(Buffers\CpuDevice::get())->jsonSerialize();
+                check($got === $want2, "$d, $n, near miss $what: " . json_encode($got) . ' want ' . json_encode($want2));
+            }
+        }
     }
 });
 
