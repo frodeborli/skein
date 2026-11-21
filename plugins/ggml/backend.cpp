@@ -709,6 +709,7 @@ struct Plan {
 	/* views made of a slot view (a reshape, a permute ...): ggml fixed their offset when they were made; per run the slot view's offset plus theirs within it */
 	struct SlotDep { ggml_tensor *t; size_t sv; size_t delta; };
 	std::vector<SlotDep> slot_deps;
+	std::vector<std::pair<int32_t, int64_t>> set_rows_checks;   /* set_rows(pool, idx) with idx read on the host: the idx step, the pool's rows (0 .. rows - 1, before each run) */
 	std::vector<std::pair<int32_t, int64_t>> slot_checks;   /* take(pool, slots) as one get_rows: the slots step, the pool's rows (checked before each run) */
 	ggml_tensor *bad_index = nullptr;           /* per guarded index use (Tr::guard()), its indices minus their clamped values, or its count out of range (Tr::Bad): read back with the results */
 	struct BadAt { size_t use; bool count; };
@@ -862,6 +863,8 @@ struct Tr {
 	bool metal;
 	int prod_prec;    /* (Dev::precision, Dev::chunk_rows: product_class()) */
 	int chunk_rows;
+	std::set<std::string> guarded_one;   /* (round 85) indices of take() along an axis of 1 already guarded */
+	std::map<int32_t, ggml_tensor *> setrows_ix;   /* (round 85) host-readable set_rows indices as Int32, once per step */
 	std::map<int32_t, ggml_tensor *> argmax_own;   /* (round 85) per step x, the own argmax pass over it */
 	std::set<int32_t> gdn_in_place;   /* (round 85) set_rows steps whose rows the gated delta rule advanced in the pool itself */
 
@@ -3018,7 +3021,9 @@ bool Tr::step(uint32_t i)
 		if (O(1).t->type == GGML_TYPE_F32 && (O(1).dt == SK_INT32 || O(1).dt == SK_INT64)) O(1).t = ggml_cast(g, O(1).t, GGML_TYPE_I32);   /* (an integer scalar, held in Float32) */
 		if (s.iv[0] >= 0 && s.iv[0] < x.ndim && x.dims[s.iv[0]] == 1 && ix.ndim == 1 && ix.dims[0] == 1 && !SK_DTYPE_IS_QUANT(dt)) {   /* one index along an axis of one: the only valid
 			                                                                                                                         * index is 0, the result x itself (the last token of a decode step) */
-			if (!(p->steps[s.operands[1]].kind == SK_STEP_OP && p->steps[s.operands[1]].op == SKOP_TOPK_INDICES)) guard(f32(cont(O(1).t)), -1.0, 0.0, "take(): an index computed in the graph is out of range for an axis of 1");   /* (0 or -1: else an error after the run) */
+			if (!(p->steps[s.operands[1]].kind == SK_STEP_OP && p->steps[s.operands[1]].op == SKOP_TOPK_INDICES) && guarded_one.insert(expr_key(s.operands[1])).second)   /* (once per index: round 85,
+				                                                                                                                                    * 37 of the same a slot decode step) */
+				guard(f32(cont(O(1).t)), -1.0, 0.0, "take(): an index computed in the graph is out of range for an axis of 1");   /* (0 or -1: else an error after the run) */
 			r = as_dt(shaped(cont(O(0).t), ne), dt);
 			break;
 		}
@@ -3675,6 +3680,12 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		ggml_tensor *pool = O(0).t, *ix = cont(O(1).t);
 		int64_t S = ps.dims[0], R = ggml_nelements(pool) / S, B = st(2).dims[0];
 		ggml_tensor *a = ggml_reshape_2d(g, pool, R, S), *rows = ggml_reshape_2d(g, cont(O(2).t), R, B);
+		if (host_readable(p, s.operands[1])) {   /* (round 85) indices read on the host (a Generator's slots): checked there before each run, one Int32
+			                                       * copy for every set_rows of them (each guarded on the device was 6 kernels: 36 a step of a slot decode) */
+			ggml_tensor *&m = setrows_ix[s.operands[1]];
+			if (!m) { m = ix->type == GGML_TYPE_I32 ? ix : ggml_cast(g, ix, GGML_TYPE_I32); pl->set_rows_checks.push_back({ s.operands[1], S }); }
+			ix = m;
+		} else
 		ix = ggml_cast(g, guard(f32(ix), 0.0, (double)(S - 1), "set_rows(): a row index computed in the graph is not a row of the pool (0 .. " + std::to_string(S - 1) + ")"), GGML_TYPE_I32);
 		ggml_tensor *r = runs(ggml_set_rows(g, a, rows->type == a->type || rows->type == GGML_TYPE_F32 ? rows : f32(rows), ix));
 		if (!r) r = runs(ggml_set_rows(g, a, f32(rows), ix));
@@ -4805,6 +4816,14 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	for (auto &c : pl->slot_checks) {   /* take(pool, slots) as one get_rows */
 		const std::vector<int64_t> &ss = row_values(c.first);
 		for (size_t b = 0; b < ss.size(); b++) if (ss[b] < -c.second || ss[b] >= c.second) return bad_slot(ss[b], (int64_t)b, c.second);   /* (negative: from the end) */
+	}
+	for (auto &c : pl->set_rows_checks) {
+		const std::vector<int64_t> &ss = row_values(c.first);
+		for (size_t b = 0; b < ss.size(); b++) if (ss[b] < 0 || ss[b] >= c.second) {
+			for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
+			for (auto *m : made) if (m) m->deleter(m);
+			return fail(SK_E_VALUE, "set_rows(): row index %lld (at %zu) is not a row of the pool (0 .. %lld)", (long long)ss[b], b, (long long)(c.second - 1));
+		}
 	}
 	for (auto &c : pl->index_checks) {   /* take()'s indices, in range (after the slot pools' checks, which say more): in host memory, or read back from a
 	                                      * ggml tensor (round 74: a placement uploaded a host input before its run, and index 254 of an axis of 5 read 0) */
