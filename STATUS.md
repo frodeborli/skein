@@ -83,6 +83,21 @@ Round 84 (decode host time and copies, Qwen3.5-0.8B F16 on the 3090, the same se
 Round 85 (performance, Qwen3.5-0.8B F16 on the 3090; the numbers in docs/benchmarks/qwen35-0.8b-3090.md):
 - Batched gated-delta states advance where they sit in the slot pool (plugins/ggml/gdn_slots.cu: ggml-cuda's kernel with the slots as indices, built with its -use_fast_math; bit-equal to the gather/set_rows path, tests/ggml/gdn_slots.phpt). Argmax in one pass of an own kernel on ggml-cuda, its NaN rows from the same pass (skein-std's IsNan form recognised; near misses tested). Host-read set_rows indices checked on the host; batch_policy() resolved once per set of options; a queued call's name map reused.
 - Open: Argmax as a named operation of libskein (instead of the recognised std spelling); the convolution states of a slot pool are still gathered and written back.
+- Round 87, the B = 32 gap to vLLM (Qwen3.5-0.8B F16, the 3090, GPU lock, node 0): vLLM's step is 4.6 ms of GPU work with no host gap
+  (nsys over its CUDA graphs); ours was 11.0 ms of GPU work in a 13.6 ms step (one pass of 32 rows). By kernel, per 32 rows: products 5.0 ms
+  (ggml's mul_mat_f in parts of 16 rows; vLLM's tensor-core GEMMs 2.4 ms), the gated delta rule 1.5 ms (vLLM 1.43), flash attention 0.89 ms
+  (vLLM's split-KV 0.2 ms), copies and concats about 1.2 ms, the convolution states' gather, window and write-back about 0.6 ms. Batched
+  passes are now at most the rows a backend's products take in one part (ggml-cuda: 16): two passes of 16 each run 5.6 ms of compute
+  with 0.2-0.35 ms between them (SKEIN_GGML_TRACE), so the host is no longer what limits B = 32 (2,600 tok/s). What remains is GPU time:
+  - Products: a tensor-core GEMM of Float16 weights summed in Float32 (gemm_f16.cu, option f16_gemm_rows) takes a 32-row step's GPU work
+    from 11.0 to 8.6 ms, but every own operation cuts ggml's graph into one more part, and the parts' launches cost more than it saves
+    (2,094 tok/s against 2,600). ggml-cuda (1269cb1ff) has no Float16 x Float16 product summed in Float32 inside its graph on Ampere
+    (Float32 precision converts the weight to Float32; Float16 precision sums in Float16). Open: such a product in ggml's graph (a patch
+    to ggml), or own operations that do not split it.
+  - The convolution states in place, as gdn_slots does: the same split cost (18 more parts a pass) against about 0.6 ms; not done.
+  - Flash attention over the slots' used length rather than the cache's (vLLM splits the keys).
+  - The host's per-call work (a PHP stream per call, binding names copied per call, the Generator's per-call arrays) is now hidden by the
+    second pass: at most the 0.2-0.35 ms between passes.
 
 Design for a later round: the batched per-call host path (round 85 measured about 127 us a call in pipe_start at B = 32, a fiber per sequence). The user model stays one fiber per sequence: the per-call work cut to what a row needs.
 - The policy, the composition and the name map resolved once per plan or queue head, not per call (round 85 did batch_policy and the name map).
