@@ -783,6 +783,7 @@ extern "C" {
 bool skein_q4k_mma_in_range(const void *w, int64_t K, int64_t R0, int64_t R1);
 bool skein_q4k_mma_available(ggml_backend_t be);
 int skein_q4k_mma_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B, bool det);
+int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, float *pool, const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B);
 }
 #endif
 /* a node of the graph that the plugin runs itself (a ggml_custom_4d placeholder: ggml-cuda has no custom operations): run() computes the graph up to
@@ -797,6 +798,9 @@ char scatter_add_own;
 /* the own operations of scatter_max and scatter_min (ggml has neither): srcs m [R, M], u [R, N], indices [N] as scatter_add_own's; the rows indices[i]
  * take the largest (smallest) of their updates, NaN winning; the other rows m's (x's own value does not take part) */
 char scatter_max_own, scatter_min_own;
+/* the own operation of the gated delta rule of several rows whose states sit in a slot pool (gdn_slots.cu, ggml-cuda): srcs q, k, v, g, beta, the
+ * pool ([dk, dv, H, S], ggml's order), the rows' slots (I32 [B]); the result the rule's output [dv, H, T, B], the states advanced in the pool */
+char gdn_slots_own;
 
 /* Philox4x32-10 (core's decomposition of philox, ops.cpp): the 4 words of counter block j from the offset are elements 4j .. 4j+3 */
 void philox_words(uint64_t seed, uint64_t offset, uint32_t *out, int64_t n)
@@ -854,6 +858,7 @@ struct Tr {
 	bool metal;
 	int prod_prec;    /* (Dev::precision, Dev::chunk_rows: product_class()) */
 	int chunk_rows;
+	std::set<int32_t> gdn_in_place;   /* (round 85) set_rows steps whose rows the gated delta rule advanced in the pool itself */
 
 	/* (round 83) products of one activation with constant weights joined: x @ W1^T, x @ W2^T, ... (a linear attention's in_proj_qkv, z, b and a;
 	 * an attention's q, k and v) as one product with the weights' rows one after another, joined once when the plan is made (the plan holds the
@@ -3616,6 +3621,13 @@ bool Tr::named(uint32_t i, const sk_step &s)
 	}
 	case SKOP_SET_ROWS: {   /* rows [B, ...] at rows idx of the pool [S, ...] (an input, written in place: its result is a view of the bound memory) */
 		const sk_step &ps = st(0);
+		if (gdn_in_place.count((int32_t)i)) {   /* (the rows' states were advanced in the pool: gdn_slots_own) the pool, after the rule */
+			ggml_tensor *pool = O(0).t;
+			v[i] = { ggml_reshape_4d(g, pool, pool->ne[0], pool->ne[1], pool->ne[2], pool->ne[3]), ps.dtype };
+			if (pool_heads_t.count((int32_t)i)) heads_t.insert(v[i].t);
+			for (InSpec &is : pl->ins) if (is.step == s.operands[0]) is.alias_target = true;
+			return true;
+		}
 		ggml_tensor *pool = O(0).t, *ix = cont(O(1).t);
 		int64_t S = ps.dims[0], R = ggml_nelements(pool) / S, B = st(2).dims[0];
 		ggml_tensor *a = ggml_reshape_2d(g, pool, R, S), *rows = ggml_reshape_2d(g, cont(O(2).t), R, B);
@@ -3665,6 +3677,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		/* a slot pool of states: the state take(pool, slots) (or where(c, x, it), c per row, x a scalar), the new state written back only by
 		 * set_rows(pool, slots, it), a result of the program; the pool's memory then holds ggml's order (no transposes in and out at every step) */
 		bool pooled = false;   /* (the new state goes only into set_rows: read where ggml made it, no copy of its own) */
+		int32_t pool_tk = -1, pool_set_rows = -1;   /* (pooled: the take of the pool, the set_rows that writes it back) */
 		if (!sin && dk == dv && !check) {
 			int32_t k5 = s.operands[5], tk = k5;
 			const sk_step &w5 = p->steps[k5];
@@ -3683,10 +3696,28 @@ bool Tr::named(uint32_t i, const sk_step &s)
 						for (uint32_t o = 0; o < p->noutputs; o++) if (p->outputs[o] == (int32_t)q) sr = (int32_t)q;
 					}
 				}
-				if (sr >= 0) for (InSpec &is : pl->ins) if (is.step == pool) { is.layout = LAYOUT_HEADS_T; pool_heads_t.insert(sr); sin = &is; pooled = true; }
+				if (sr >= 0) for (InSpec &is : pl->ins) if (is.step == pool) { is.layout = LAYOUT_HEADS_T; pool_heads_t.insert(sr); sin = &is; pooled = true; pool_tk = tk; pool_set_rows = sr; }
 			}
 		}
 		if (sin) sin->layout = LAYOUT_HEADS_T;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (pooled && B > 1 && cuda && pool_tk >= 0 && (dk == 16 || dk == 32 || dk == 64 || dk == 128)) {
+			/* (round 85) several rows of a slot pool: the rows' states advanced where they sit (gdn_slots_own), no gather and no write-back
+			 * (round 84: 1.5 ms each of a 32-row step of Qwen3.5-0.8B). The set_rows that wrote the new states back is then the pool itself */
+			const sk_step &tks = p->steps[pool_tk];
+			ggml_tensor *pool_t = v[tks.operands[0]].t, *ixs = v[tks.operands[1]].t;
+			if (pool_t && ixs && pool_t->type == GGML_TYPE_F32 && ggml_is_contiguous(pool_t) && !pool_t->view_src) {
+				ggml_tensor *ix = ixs->type == GGML_TYPE_I32 ? cont(ixs) : ggml_cast(g, ixs, GGML_TYPE_I32);
+				ggml_tensor *args[7] = { cont(q), cont(k), vv, cont(gg), cont(bb), pool_t, ix };
+				ggml_tensor *o = ggml_custom_4d(g, GGML_TYPE_F32, dv, Hv, T, B, args, 7, own_op_cpu, 1, &gdn_slots_own);
+				pl->own_ops = true;
+				pl->slot_checks.push_back({ tks.operands[1], p->steps[tks.operands[0]].dims[0] });
+				gdn_in_place.insert(pool_set_rows);
+				res[i] = { { o, SK_FLOAT32 }, { o, SK_FLOAT32 } };   /* (the new state: nothing reads it but the set_rows, which is the pool) */
+				return true;
+			}
+		}
+#endif
 		ggml_tensor *s0 = sin ? f32(cont(O(5).t)) : ggml_cont(g, ggml_transpose(g, ggml_reshape_4d(g, f32(cont(O(5).t)), dv, dk, Hv, B)));
 		ggml_tensor *r = runs(ggml_gated_delta_net(g, q, k, vv, gg, bb, s0, 1));
 		if (!r) return no("gated_delta_rule: ggml's GATED_DELTA_NET does not run these shapes here");
@@ -4249,6 +4280,18 @@ ggml_status compute_own_ops(Plan *pl)
 		i0 = k + 1;
 		if (k == n) break;
 		ggml_tensor *t = ggml_graph_node(gf, k), *x = t->src[0], *w = t->src[1];
+		if (((const ggml_custom_op_params *)t->op_params)->userdata == &gdn_slots_own) {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+			const ggml_tensor *pool = t->src[5];
+			if (skein_gdn_slots(pl->be, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (const float *)t->src[3]->data,
+			                    (const float *)t->src[4]->data, (float *)pool->data, (const int32_t *)t->src[6]->data, (float *)t->data, t->ne[0], t->ne[1], t->ne[2], t->ne[3]) != 0)
+				return GGML_STATUS_FAILED;
+			(void)pool;
+			continue;
+#else
+			return GGML_STATUS_FAILED;
+#endif
+		}
 		if (((const ggml_custom_op_params *)t->op_params)->userdata == &philox_own) {   /* float(philox(seed, offset) >> shift): the scalars read when they are computed */
 			ggml_backend_synchronize(pl->be);
 			auto scalar = [](const ggml_tensor *s) {
