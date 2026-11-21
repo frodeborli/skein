@@ -1,0 +1,108 @@
+{
+ "version": 1,
+ "created": "2026-11-21T00:00:00+00:00",
+ "mode": "quick",
+ "comment": "round 86: a profile that makes the GPUs look fast and the host slow (from a quick profile of an RTX 3090 host); the gate lowers the conformance suite with it: a profile changes speed, never results",
+ "fingerprint": "",
+ "devices": {
+  "pjrt:pjrt-cuda:0": {
+   "kind": "pjrt-cuda",
+   "label": "pjrt pjrt-cuda:0",
+   "memory_bytes": 25287458816,
+   "unified": false,
+   "run_overhead_us": 147.9,
+   "op_latency_us": 1.03,
+   "bw_gbps": 831.4,
+   "matmul_gflops": {
+    "f32": 37085,
+    "f16": 47198.6,
+    "i8": 2686.5
+   },
+   "op_gbps": {
+    "matmul_nbits": 99.6
+   },
+   "link_gbps": 1.62,
+   "link_up_gbps": 5.76,
+   "link_down_gbps": 0.94,
+   "hop_latency_us": 132.2,
+   "workspace_mb": 550
+  },
+  "ggml:ggml-cuda:0": {
+   "kind": "ggml-cuda",
+   "label": "ggml ggml-cuda:0",
+   "memory_bytes": 25287458816,
+   "unified": false,
+   "run_overhead_us": 35.6,
+   "op_latency_us": 1.9,
+   "bw_gbps": 842.2,
+   "matmul_gflops": {
+    "f32": 25632.9,
+    "f16": 23502.4,
+    "i8": 22745.8
+   },
+   "op_gbps": {
+    "matmul_nbits": 126.9
+   },
+   "link_gbps": 2.19,
+   "link_up_gbps": 9.42,
+   "link_down_gbps": 1.24,
+   "hop_latency_us": 8.7,
+   "workspace_mb": 587
+  },
+  "ggml:ggml-vulkan:0": {
+   "kind": "ggml-vulkan",
+   "label": "ggml ggml-vulkan:0",
+   "memory_bytes": 26027753472,
+   "unified": false,
+   "run_overhead_us": 95.8,
+   "op_latency_us": 4.96,
+   "bw_gbps": 840.1,
+   "matmul_gflops": {
+    "f32": 19319.2,
+    "f16": 13348.5,
+    "i8": 17610.1
+   },
+   "op_gbps": {
+    "matmul_nbits": 584.1
+   },
+   "link_gbps": 1.44,
+   "link_up_gbps": 2.32,
+   "link_down_gbps": 1.04,
+   "hop_latency_us": 22.9,
+   "workspace_mb": 585
+  },
+  "ggml:ggml-cpu:0": {
+   "kind": "ggml-cpu",
+   "label": "ggml ggml-cpu:0",
+   "memory_bytes": 67420831744,
+   "unified": true,
+   "run_overhead_us": 40,
+   "op_latency_us": 9.02,
+   "bw_gbps": 4.2,
+   "matmul_gflops": {
+    "f32": 480.2,
+    "f16": 409.8,
+    "i8": 408.4
+   },
+   "op_gbps": {
+    "matmul_nbits": 4.4
+   },
+   "link_gbps": 0
+  },
+  "reference:cpu": {
+   "kind": "cpu",
+   "label": "reference cpu",
+   "memory_bytes": 0,
+   "unified": true,
+   "run_overhead_us": 3,
+   "op_latency_us": 821.68,
+   "bw_gbps": 0.2,
+   "matmul_gflops": {
+    "f32": 0.8,
+    "f16": 0.8,
+    "i8": 0.8
+   },
+   "link_gbps": 0
+  }
+ }
+}

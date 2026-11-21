@@ -85,6 +85,19 @@ struct DevLock {
 	~DevLock() { if (b >= 0) dev_mu[b].unlock(); if (a >= 0) dev_mu[a].unlock(); }
 };
 
+/* SK_E_VALUE for values this device cannot run that another can (the detail {"elsewhere":true}): a placement runs that stage on the host instead
+ * (round 86); alone, the error is the caller's */
+static sk_status fail_elsewhere(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static sk_status fail_elsewhere(const char *fmt, ...)
+{
+	char buf[600];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof buf, fmt, ap);
+	va_end(ap);
+	host->fail_detail(SK_E_VALUE, buf, "{\"elsewhere\":true}");
+	return SK_E_VALUE;
+}
 sk_status fail(sk_status st, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 sk_status fail(sk_status st, const char *fmt, ...)
 {
@@ -4443,7 +4456,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	struct RestoreLeaves { decltype(restore) &r; ~RestoreLeaves() { for (auto &e : r) { e.first->data = e.second.first; e.first->buffer = e.second.second; } } } restore_leaves{ restore };
 	for (auto &e : pl->small_scalars)   /* (exact_ints(): its arithmetic in Float32 took the scalar within this bound) */
 		if (scalars && (scalars[e.first].i < -e.second || scalars[e.first].i > e.second))
-			return fail(SK_E_VALUE, "ggml: a scalar of the graph is %lld, past 2^%d: its arithmetic runs in Float32 here, exact for such values only within 2^%d (run it on another device)",
+			return fail_elsewhere( "ggml: a scalar of the graph is %lld, past 2^%d: its arithmetic runs in Float32 here, exact for such values only within 2^%d (run it on another device)",
 			            (long long)scalars[e.first].i, 63 - __builtin_clzll((uint64_t)e.second), 63 - __builtin_clzll((uint64_t)e.second));
 	std::unordered_set<ggml_tensor *> uploaded;
 	struct Borrowed { std::vector<ggml_backend_buffer_t> b; ~Borrowed() { for (ggml_backend_buffer_t x : b) ggml_backend_buffer_free(x); } } borrowed;   /* (host inputs read where they are) */
@@ -4492,7 +4505,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 						for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 						for (auto *m : made) if (m) m->deleter(m);
 						int lg = 63 - __builtin_clzll((uint64_t)is.bound);
-						return fail(SK_E_VALUE, "ggml: an input of %s holds %lld (element %zu), past 2^%d: its arithmetic runs in Float32 here, exact for such inputs only within 2^%d (run it on another device)",
+						return fail_elsewhere( "ggml: an input of %s holds %lld (element %zu), past 2^%d: its arithmetic runs in Float32 here, exact for such inputs only within 2^%d (run it on another device)",
 						            sk_dtype_name((sk_dtype)is.dt), (long long)x[q], q, lg, lg);
 					}
 			}
@@ -4511,7 +4524,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 					for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 					for (auto *m : made) if (m) m->deleter(m);
 					int lg = 63 - __builtin_clzll((uint64_t)is.bound);
-					return fail(SK_E_VALUE, "ggml: an input of %s holds %lld (element %lld), past 2^%d: its arithmetic runs in Float32 here, exact for such inputs only within 2^%d (run it on another device)",
+					return fail_elsewhere( "ggml: an input of %s holds %lld (element %lld), past 2^%d: its arithmetic runs in Float32 here, exact for such inputs only within 2^%d (run it on another device)",
 					            sk_dtype_name((sk_dtype)is.dt), (long long)x, (long long)q, lg, lg);
 				}
 			}

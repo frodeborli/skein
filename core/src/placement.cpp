@@ -257,6 +257,8 @@ struct PPlan {
 	std::vector<std::vector<std::unique_ptr<Stage>>> retired;   /* stages of earlier placements: a run may still use them */
 	std::vector<int32_t> last_use;             /* per step: the last stage that reads it (program outputs: past the end) */
 	std::map<std::pair<BackendRec *, uint32_t>, bool> allow_cache;
+	BackendRec *refused_be = nullptr;          /* build_stages(): the backend that refused a stage it was given (supports()), and the stage's steps */
+	std::vector<int32_t> refused_steps;
 	std::vector<int32_t> unit_of;              /* per step: the group it stays with (units of the targets' backends, Q8_1 pairs), -1 none */
 	bool require_kernels = false;              /* the decomposition of a named operation is an error */
 	bool keep_apart = true;                    /* option keep_apart: weights, tables and state may live on another device than the main work */
@@ -601,7 +603,8 @@ bool allow_step(void *ctx, uint32_t step, uint32_t d)
 	if (it != a->pl->allow_cache.end()) return it->second;
 	const sk_step &s = a->pl->prog->steps[step];
 	bool ok;
-	if (s.kind == SK_STEP_OP && s.decomposable) ok = true;   /* a named operation (or an ONNX node): claimed, or decomposed for the stage */
+	if (s.kind == SK_STEP_OP && s.decomposable) ok = true;   /* a named operation (or an ONNX node): claimed, or decomposed for the stage (a stage whose
+	                                                         * decomposition its backend refuses: placed again without it there, make_placement()) */
 	else if (s.kind == SK_STEP_OP && s.op == SKOP_EXTERNAL) ok = backend_claims(be, a->pl->prog, step, nullptr, 0);   /* an opaque external node: only where it is claimed */
 	else if (!be->b.supports) ok = true;
 	else {
@@ -1052,8 +1055,12 @@ sk_status build_stages(PPlan *pl)
 			st->sub.p.param_paths = st->sub.param_paths.data();
 			st->sub.p.param_offsets = st->sub.param_offsets.data();
 		}
-		if (st->be->b.supports && !st->be->b.supports(st->be->b.state, &st->sub.p, why, sizeof why))
+		if (st->be->b.supports && !st->be->b.supports(st->be->b.state, &st->sub.p, why, sizeof why)) {
+			/* (round 86) what the steps one by one were allowed, the stage as a whole is not (an integer sum of a value computed in the stage, which the
+			 * step alone read as an input checked at run time): make_placement() places again without the stage's steps on that backend */
+			pl->failed_stage = (int32_t)si; pl->refused_be = st->be; pl->refused_steps = set;
 			return pfail(SK_E_VALUE, "Stage %u of the placement (on %s) cannot run there: %s", si, st->t->name, why[0] ? why : "the backend does not support it");
+		}
 		clear_error();
 		auto tc = std::chrono::steady_clock::now();
 		sk_status cst = st->be->b.compile(st->be->b.state, &st->sub.p, ov.data(), ov.size(), &st->plan);
@@ -1237,7 +1244,7 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		pl->planned_extent = in.extent;
 		pl->placed = true;
 		pl->stages.clear(); pl->retired.clear();   /* (the old stages' memory given back before the new ones are made; runs hold no stage between calls) */
-		pl->failed_stage = -1;
+		pl->failed_stage = -1; pl->refused_be = nullptr; pl->refused_steps.clear();
 		st = build_stages(pl);
 		std::map<pl_target *, uint64_t> more;
 		if (st == SK_OK) {   /* per device: what its stages hold each (their weights, inputs and results), and the largest of what they share */
@@ -1254,6 +1261,12 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 				if (sh > shared[ps.dev]) shared[ps.dev] = sh;
 			}
 			for (auto &e : est) if (held[e.first] + shared[e.first] > e.second) more[e.first] = held[e.first] + shared[e.first] - e.second;
+		} else if (pl->refused_be && attempt < 64) {   /* a stage its backend refuses: its steps elsewhere */
+			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s refused stage %d (%s); placed again without its %zu steps there\n", pl->refused_be->name.c_str(), pl->failed_stage, last_error()->message, pl->refused_steps.size());
+			for (int32_t i : pl->refused_steps) pl->allow_cache[std::make_pair(pl->refused_be, (uint32_t)i)] = false;
+			pl->refused_be = nullptr; pl->refused_steps.clear();
+			clear_error();
+			continue;
 		} else if (last_status() == SK_E_OUT_OF_MEMORY && pl->failed_stage >= 0 && (uint32_t)pl->failed_stage < pl->out.n) {
 			const pl_stage &ps = pl->out.st[pl->failed_stage];
 			const sk_error *e = last_error();
@@ -1551,7 +1564,9 @@ sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, 
 		rs = st->be->b.run(st->be->b.state, st->plan, ps.data(), ins.data(), sc.data(), outs.data());
 		bool named = false;   /* the reference backend runs no named operation: a stage with one keeps its backend's error */
 		for (uint32_t i = 0; i < sp.p.nsteps && !named; i++) named = sp.p.steps[i].kind == SK_STEP_OP && SKOP_IS_NAMED(sp.p.steps[i].op);
-		if (rs == SK_E_UNSUPPORTED && st->be->b.run != reference_backend.run && !named) {   /* the reference backend defines this run (empty tensors ...): on the host */
+		const bool elsewhere = rs == SK_E_VALUE && last_error()->detail && strstr(last_error()->detail, "\"elsewhere\"");   /* (round 86: values the device cannot
+		                                                                                                                  * run, another can: ggml's integers past 2^22) */
+		if ((rs == SK_E_UNSUPPORTED || elsewhere) && st->be->b.run != reference_backend.run && !named) {   /* the reference backend defines this run (empty tensors ...): on the host */
 			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s: %s; on the host instead\n", si, st->t->name, last_error()->message);
 			for (size_t k = 0; k < outs.size(); k++) outs[k] = direct[k] >= 0 ? outputs[direct[k]] : nullptr;
 			clear_error();
