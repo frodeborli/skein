@@ -654,6 +654,7 @@ struct Plan {
 	std::vector<std::pair<int32_t, HostFill>> wdata;   /* weights made on the host: written and uploaded one at a time after allocation */
 	std::vector<std::pair<int32_t, ggml_tensor *>> wparams;        /* params uploaded as they are */
 	std::map<ggml_tensor *, std::string> wkey;   /* weights that other plans may have made already: what they are made of (a captured tensor, how) */
+	std::map<ggml_tensor *, std::vector<int32_t>> wjoined;   /* weights that are captured tensors (their slots) as they are, one after another (Tr::join_products()) */
 	std::vector<std::shared_ptr<struct WBuf>> held;   /* the weight memory of the plans whose weights this one uses, and its own */
 	std::mutex run_mu;
 	~Plan()
@@ -687,8 +688,9 @@ struct WBuf {
 	std::atomic<int> where{0};            /* SK_RESIDE_DEVICE, SK_RESIDE_HOST, SK_RESIDE_DROP (read without g_mu: g_plan_memory_kinds) */
 	std::vector<std::vector<uint8_t>> saved;   /* per tensor while away: its bytes (empty under SK_RESIDE_DROP: read from its captured tensor again) */
 	uint64_t droppable = 0;               /* bytes of its tensors that are a captured host tensor as they are (a mapped file): read from it again */
-	std::vector<const uint8_t *> src;     /* per tensor: that captured tensor's bytes, or NULL (recorded at compile: the program's captured tensors are
-	                                       * only given to compile(); they live as long as the compiled plan, which holds their expressions) */
+	/* per tensor: the bytes of the captured tensors it is, one after another (one, or a joined weight's), or none (recorded at compile: the
+	 * program's captured tensors are only given to compile(); they live as long as the compiled plan, which holds their expressions) */
+	std::vector<std::vector<std::pair<const uint8_t *, size_t>>> src;
 	std::string spill;                    /* SK_RESIDE_SPILL: the file the saved bytes are in (in order; per tensor saved_len of them) */
 	std::vector<uint64_t> saved_len;
 	uint64_t host_bytes() const { uint64_t n = 0; for (auto &v : saved) n += v.size(); return n; }
@@ -708,6 +710,7 @@ bool wbuf_restore(WBuf *h);
 /* ---- the translation ---- */
 
 const uint8_t *param_bytes(const sk_program *p, int32_t slot);
+bool measure_values(ggml_gallocr_t ga, ggml_cgraph *gf, const int *nodes, const int *leafs, size_t *sizes);
 
 #ifdef SKEIN_GGML_CUDA_KERNELS   /* the plugin's own kernels on ggml-cuda's stream (marlin.cu) */
 extern "C" {
@@ -2358,6 +2361,9 @@ bool Tr::step(uint32_t i)
 					}
 				};
 				ggml_tensor *W = host_weight(J.type, wne, std::move(f), key);
+				bool same = true;   /* (the captured tensors as they are: 'drop' reads them again) */
+				for (const Part &pt : parts) same = same && (J.type != GGML_TYPE_F32 || pt.dt == SK_FLOAT32);
+				if (same && !check) { auto &sl = pl->wjoined[W]; for (int32_t q : J.params) sl.push_back(p->steps[q].index); }   /* (their slots) */
 				ggml_tensor *xa = f32(cont(x));
 				xa = ggml_reshape_2d(g, xa, J.K, ggml_nelements(xa) / J.K);
 				/* (exact where the separate products would be: Float32 weights, several rows, a precision above the device's batched products') */
@@ -3788,7 +3794,8 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 	for (uint32_t i = 0; i < p->nsteps; i++) for (uint32_t j = 0; j < p->steps[i].noperands; j++) if (p->steps[i].operands[j] >= 0) tr.uses[p->steps[i].operands[j]]++;
 	for (uint32_t k = 0; k < p->noutputs; k++) tr.uses[p->outputs[k]]++;
 	tr.res.resize(p->nsteps);
-	if (!getenv("SKEIN_GGML_NO_JOIN")) tr.join_products();
+	if (!getenv("SKEIN_GGML_NO_JOIN") && !(pl->dev >= 0 && devs[pl->dev].unified)) tr.join_products();   /* (not where the weights are the host's: read
+	                                                                                                       * where they are, a joined weight would be a copy) */
 	std::map<std::string, size_t> per_op;
 	std::map<ggml_tensor *, uint32_t> made_by;
 	ggml_tensor *last_seen = nullptr;
@@ -4388,6 +4395,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	 * its own destination). The pairs of this run's binding; when they change (once, for a Generator), the result's node is put after every read of
 	 * that input (writes_after_reads()) and the graph's memory laid out again. Only the pairs the binding makes: a pair of every result and input
 	 * of the same size (another layer's state) reordered the whole graph and lost ggml-cuda's fusions */
+	bool remeasure = false;
 	{
 		std::vector<Plan::StatePair> want;
 		for (size_t k = 0; k < pl->outs.size(); k++) {
@@ -4408,6 +4416,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			pl->state_pairs = want;
 			writes_after_reads(pl->gf, &pl->state_pairs);
 			pl->allocated = false;
+			remeasure = true;
 		}
 	}
 	/* results into their destinations in our memory: the node computes there (no copy after the run) */
@@ -4470,6 +4479,11 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		}
 		pl->placed_known = true;
 	} else if (!same) for (ggml_tensor *t : pl->placed) { t->data = nullptr; t->buffer = nullptr; }
+	if (remeasure) {   /* (the graph's values as they are laid out now, the results computed in their inputs' memory not among them: what
+	                    * the plan reports it needs (plan_need()), as it holds) */
+		size_t b = 0;
+		if (measure_values(pl->alloc->ga, pl->gf, nullptr, nullptr, &b)) pl->compute_bytes = b;
+	}
 	if (!same && !ggml_gallocr_alloc_graph(pl->alloc->ga, pl->gf)) {
 		pl->alloc->last = nullptr;
 		for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
@@ -4735,8 +4749,6 @@ bool g_supports(void *, const sk_program *p, char *why, size_t whylen)
 	return ok;
 }
 
-bool measure_values(ggml_gallocr_t ga, ggml_cgraph *gf, const int *nodes, const int *leafs, size_t *sizes);
-
 /* the graph's nodes in the order of four that needs the least memory (ggml's allocator measures each; the graph keeps its nodes):
  * - as built: the program's results expanded one after another, ggml ordering the nodes depth first from each. A training step's first result
  *   (a weight of the first layer, updated) pulls in the whole backward pass, and every other gradient waits, alive, until its own update comes;
@@ -4967,13 +4979,20 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 			for (auto &wp : pl->wparams) { auto it = at.find(wp.second); if (it != at.end()) own->param_of[it->second] = wp.first; }
 			for (auto &kv : pl->wkey) { auto it = at.find(kv.first); if (it != at.end() && !shared.count(kv.first)) own->wkeys.push_back({ kv.second, it->second }); }
 		}
-		own->src.assign(own_t.size(), nullptr);
-		for (size_t i = 0; i < own_t.size(); i++)
-			if (rereadable(pl.get(), own->param_of[i])) {
-				const DLManagedTensorVersioned *t = p->params[own->param_of[i]];
-				own->src[i] = (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset;
-				own->droppable += ggml_nbytes(own_t[i]);
+		own->src.assign(own_t.size(), {});
+		for (size_t i = 0; i < own_t.size(); i++) {
+			auto jt = pl->wjoined.find(own_t[i]);
+			std::vector<int32_t> from = jt != pl->wjoined.end() ? jt->second : std::vector<int32_t>{ own->param_of[i] };
+			bool ok = true;
+			for (int32_t q : from) ok = ok && rereadable(pl.get(), q);
+			if (!ok) continue;
+			for (int32_t q : from) {
+				const DLManagedTensorVersioned *t = p->params[q];
+				size_t nb = from.size() == 1 ? ggml_nbytes(own_t[i]) : (size_t)numel(t->dl_tensor) * t->dl_tensor.dtype.bits / 8;   /* (a joined one's: Float32/16 weights) */
+				own->src[i].push_back({ (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset, nb });
 			}
+			own->droppable += ggml_nbytes(own_t[i]);
+		}
 		pl->held.push_back(own);
 		std::lock_guard<std::mutex> lk(wcache_mu);
 		for (auto &kv : pl->wkey) if (!shared.count(kv.first)) { wcache[kv.second] = { own, kv.first->buffer, kv.first->data }; }
@@ -5315,7 +5334,7 @@ bool wbuf_evict(WBuf *h, int where, const char *spill_dir)
 	h->saved.assign(h->tensors.size(), {});
 	for (size_t i = 0; i < h->tensors.size(); i++) {
 		ggml_tensor *t = h->tensors[i];
-		if (where == SK_RESIDE_DROP && h->src[i]) continue;
+		if (where == SK_RESIDE_DROP && !h->src[i].empty()) continue;
 		h->saved[i].resize(ggml_nbytes(t));
 		ggml_backend_tensor_get(t, h->saved[i].data(), 0, ggml_nbytes(t));
 	}
@@ -5365,7 +5384,8 @@ bool wbuf_restore(WBuf *h)
 			continue;
 		}
 		if (!h->saved[i].empty()) { ggml_backend_tensor_set(t, h->saved[i].data(), 0, ggml_nbytes(t)); continue; }
-		ggml_backend_tensor_set(t, h->src[i], 0, ggml_nbytes(t));
+		size_t off = 0;
+		for (auto &part : h->src[i]) { ggml_backend_tensor_set(t, part.first, off, part.second); off += part.second; }
 	}
 	for (WBuf::Ref &r : h->refs) { r.t->data = (char *)h->tensors[r.ti]->data + r.off; r.t->buffer = h->tensors[r.ti]->buffer; }
 	{

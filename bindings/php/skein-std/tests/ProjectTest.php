@@ -279,7 +279,10 @@ t('project: eviction on every ggml device: two models that do not fit a budget t
         project_tokens($b, [5, 17, 3], 6);
         $target = "ggml:$dev";
         $ha = project_held($p, 'llama-tiny', $target); $hb = project_held($p, 'qwen3_5-tiny', $target);
-        $p->setBudget($dev, (string)(max($ha, $hb) + (min($ha, $hb) >> 2)));   // one at a time, with room to spare, not both
+        // one at a time, not both: a quarter of the smaller one short of the two. (Not the larger one and a quarter: what a model holds is its
+        // last plan's, the decode step's; since round 83 its one row is exact as it is, without the three products and temporaries of the
+        // prefill at 'accuracy', so the prefill needs more than the model holds after decoding)
+        $p->setBudget($dev, (string)($ha + $hb - (min($ha, $hb) >> 2)));
         foreach ([1, 2, 3] as $round) {
             check(project_tokens($a, [5, 17, 3], 6) === $alone['llama-tiny'], "llama-tiny on $dev, round $round: other tokens");
             check(project_tokens($b, [5, 17, 3], 6) === $alone['qwen3_5-tiny'], "qwen3_5-tiny on $dev, round $round: other tokens");
@@ -873,7 +876,7 @@ t('project: eviction writes weights with nowhere else to go to the spill directo
             $b = project_tiny($p, 'llama-tiny', 'normal', $opts);
             project_tokens($a, [5, 17, 3], 6); project_tokens($b, [5, 17, 3], 6);
             $ha = project_held($p, 'qwen3_5-tiny', "ggml:$dev"); $hb = project_held($p, 'llama-tiny', "ggml:$dev");
-            $p->setBudget($dev, (string)(max($ha, $hb) + (min($ha, $hb) >> 2)));
+            $p->setBudget($dev, (string)($ha + $hb - (min($ha, $hb) >> 2)));   // (one at a time, not both: see the test of eviction on every ggml device)
             project_tokens($b, [5, 17, 3], 6);   // qwen3_5-tiny goes: its transformed weights cannot stay in 1 KB of host memory
             check(str_contains($p->explain(), 'written to the spill directory'), "$dev: nothing spilled:\n" . $p->explain());
             check(project_tokens($a, [5, 17, 3], 6) === $alone, "$dev: other tokens after the spill directory");
