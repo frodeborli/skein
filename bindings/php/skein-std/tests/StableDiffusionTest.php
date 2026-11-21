@@ -45,13 +45,20 @@ t('models: Stable Diffusion (bk-sdm-tiny) generates diffusers\' image (128 x 128
     foreach ($devs as $dev) {
         $t0 = microtime(true);
         $sd = new StableDiffusion($d, project: P(), settings: ['backend' => 'ggml', 'options' => ['device' => $dev]]);
-        $img = $sd->generate('a red apple on a wooden table, studio photo', 4, 7.5, $ref->get('lat0'), height: 128, width: 128);
-        $t = $img->buffer->device->hostAccessible ? $img : $img->to(Buffers\CpuDevice::get());
-        $got = unpack('g*', $t->buffer->toString());
+        $run = function () use ($sd, $ref) {
+            $img = $sd->generate('a red apple on a wooden table, studio photo', 4, 7.5, $ref->get('lat0'), height: 128, width: 128);
+            $t = $img->buffer->device->hostAccessible ? $img : $img->to(Buffers\CpuDevice::get());
+            return unpack('g*', $t->buffer->toString());
+        };
+        $got = $run();
+        $t1 = microtime(true);
+        $again = $run();   // (round 84: the time of a second image, compiled and on the device: the first's varies by a second from run to run)
+        $t2 = microtime(true);
+        check($again === $got, "$dev: a second image of the same latents differs from the first");
         $mx = 0; $sum = 0;
         foreach ($want as $i => $w) { $e = abs($got[$i] - $w); $mx = max($mx, $e); $sum += $e; }
         $mean = $sum / count($want);
-        printf("     %s: %.1f s, largest difference %.3g, mean %.3g\n", $dev, microtime(true) - $t0, $mx, $mean);
+        printf("     %s: %.1f s, again %.2f s, largest difference %.3g, mean %.3g\n", $dev, $t1 - $t0, $t2 - $t1, $mx, $mean);
         check(count($got) === count($want) && $mean < 1e-3 && $mx < 0.01, "$dev: the image differs from diffusers' (largest $mx, mean $mean)");
     }
 });
