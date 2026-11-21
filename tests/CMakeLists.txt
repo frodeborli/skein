@@ -6,6 +6,7 @@ add_executable(mapped_share core/mapped_share.cpp)   # (round 84) a file mapped 
 target_include_directories(mapped_share PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
 target_link_libraries(mapped_share skein)
 add_test(NAME mapped_share COMMAND mapped_share)
+add_test(NAME asan_count COMMAND sh ${PROJECT_SOURCE_DIR}/tests/asan_count.sh)   # (round 84) the ASan gate's count of report lines naming skein code
 # SkeinLang: the reference interpreter's CLI (tools/skl) and the conformance suite (skeinlang/conformance)
 add_executable(skl ${PROJECT_SOURCE_DIR}/tools/skl/skl.cpp)
 target_link_libraries(skl skein)

@@ -147,7 +147,7 @@ Ten stack(const std::vector<Ten> &parts, int dt, const std::vector<int64_t> &esh
 	shape.insert(shape.end(), eshape.begin(), eshape.end());
 	Ten r = make(dt, shape);
 	size_t bytes = (size_t)numel(eshape) * esize(dt);
-	for (size_t k = 0; k < parts.size(); k++) memcpy(wdata(r) + k * bytes, parts[k].data(), bytes);
+	if (bytes) for (size_t k = 0; k < parts.size(); k++) memcpy(wdata(r) + k * bytes, parts[k].data(), bytes);   /* (round 84: parts of no elements have no data, and memcpy(nullptr, nullptr, 0) is undefined; UBSan) */
 	return r;
 }
 
@@ -2039,7 +2039,7 @@ struct Interp {
 	}
 	/* ---- record keys (round 80): a string, or a 1-axis UInt8 tensor known when building (concat, digits); 0: not a key, 1: a key, 2: computed
 	 * from run-time data ---- */
-	static Ten str_tensor(const std::string &s) { Ten b = make(SK_UINT8, { (int64_t)s.size() }); memcpy(wdata(b), s.data(), s.size()); b.known = true; return b; }
+	static Ten str_tensor(const std::string &s) { Ten b = make(SK_UINT8, { (int64_t)s.size() }); if (!s.empty()) memcpy(wdata(b), s.data(), s.size()); b.known = true; return b; }   /* (round 84: the empty key's tensor has no data; UBSan) */
 	static int key_of(const Value &k, std::string &out)
 	{
 		if (k.t == Value::Str) { out = k.str; return 1; }

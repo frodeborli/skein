@@ -14,17 +14,18 @@ rm -rf "$b/asan" && mkdir -p "$b/asan"
 export ASAN_OPTIONS="detect_leaks=1:log_path=$b/asan/report:halt_on_error=0:detect_odr_violation=0:protect_shadow_gap=0"   # protect_shadow_gap=0: the CUDA driver maps memory where the shadow gap would be
 export UBSAN_OPTIONS="print_stacktrace=1:log_path=$b/asan/ubsan"
 export LSAN_OPTIONS="suppressions=$here/tools/lsan.supp"
-"$b/cmake/tests/core_smoke"
-"$b/cmake/tests/skl" test "$here/skeinlang/conformance" >"$b/skl-conformance.out" || { grep -v "^ok" "$b/skl-conformance.out"; exit 1; }
+# (the stderr of the programs outside PHP into the reports too: UBSan's runtime errors went there, not to log_path; round 84)
+"$b/cmake/tests/core_smoke" 2>>"$b/asan/stderr.log"
+"$b/cmake/tests/skl" test "$here/skeinlang/conformance" >"$b/skl-conformance.out" 2>>"$b/asan/stderr.log" || { grep -v "^ok" "$b/skl-conformance.out"; exit 1; }
 tail -1 "$b/skl-conformance.out"
-"$b/cmake/tests/skl" test --lower reference "$here/skeinlang/conformance" >"$b/skl-lowered.out" || { grep "^FAIL" "$b/skl-lowered.out"; exit 1; }
+"$b/cmake/tests/skl" test --lower reference "$here/skeinlang/conformance" >"$b/skl-lowered.out" 2>>"$b/asan/stderr.log" || { grep "^FAIL" "$b/skl-lowered.out"; exit 1; }
 tail -10 "$b/skl-lowered.out" | grep "^lowered"
 export USE_ZEND_ALLOC=0 ZEND_DONT_UNLOAD_MODULES=1
 export LD_PRELOAD="$(gcc -print-file-name=libasan.so) $(gcc -print-file-name=libubsan.so)"
 status=0
 if [ -n "$RUNNER" ]; then "$here/tools/$RUNNER" /usr/bin/php "$b" || status=1; else "$here/tools/run-phpt.sh" /usr/bin/php "$b" "$t" || status=1; fi
 unset LD_PRELOAD
-n=$(cat "$b"/asan/* 2>/dev/null | grep -cE "skein|libskein|ps_|sk_" || true)
+n=$("$here/tools/asan-count.sh" "$b/asan")
 echo "sanitizer reports: $(ls "$b/asan" | wc -l) files, $n lines naming skein code"
-[ "$n" = 0 ] || { grep -lE "skein|ps_|sk_" "$b"/asan/* | head; status=1; }
+[ "$n" = 0 ] || { grep -hE "skein|ps_|sk_" "$b"/asan/* | sort | uniq -c | sort -rn | head; status=1; }
 exit $status
