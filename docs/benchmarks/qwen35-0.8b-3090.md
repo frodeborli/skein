@@ -11,7 +11,30 @@ Round 85, 2026-11-21, all in one session, each run under a lock that kept other 
 
 Every run was under `systemd-run --user --scope -p MemoryMax=40G -p MemorySwapMax=0` (round 84: 30G).
 
-## Single stream (tokens/s, greedy)
+## Round 86 (2026-11-21, one session, GPU lock)
+
+Single stream (greedy): Skein `Generator` without slots 304.5 / 302.7 tok/s; llama-cli 264.0 / 264.8; llama-bench tg50 / tg256 311.8 / 318.2.
+
+| B | Skein | llama.cpp TG | vLLM | Skein, round 85 |
+|---|---|---|---|---|
+| 1 | 260.0 | 310.1 | 344.5 | 254.6 |
+| 2 | 503.9 | 532.2 | 636.3 | 493.4 |
+| 4 | 895.2 | 741.1 | 1,231.2 | 831.9 |
+| 8 | 1,399.3 | 966.5 | 2,272.1 | 1,276.4 |
+| 16 | 1,869.3 | 1,136.5 | 4,217.0 | 1,515.6 |
+| 32 | 1,944.9 | 1,281.0 | 6,896.2 | 1,600.2 |
+
+The Skein and llama.cpp columns are the second pass of the session (`runs/r86/tables/again.out`): in the first, another agent's runs shared the card
+(Skein B = 1 118.8, llama-cli 134 t/s). llama-batched-bench's TG figures move a lot from run to run with the same binary and command: at B = 32
+1,925 (round 85), 1,589 and 1,281 (round 86's two passes); at B = 8 957, 1,226 and 966.
+
+Round 86's change behind the Skein column: a batched call of a model on one device goes straight to the graph's coalescing queue (before: a
+pipeline call, a piece and a second `sk_run` per row), and completion eventfds are reused. What remains per row is mostly PHP's: a stream per
+call for the waiter, the bindings (about 50 of a slot pool's states) converted per call, and the Generator's arrays (STATUS.md).
+
+## Round 85
+
+### Single stream (tokens/s, greedy)
 
 | Contender | tokens/s |
 |---|---|
