@@ -4395,7 +4395,6 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	 * its own destination). The pairs of this run's binding; when they change (once, for a Generator), the result's node is put after every read of
 	 * that input (writes_after_reads()) and the graph's memory laid out again. Only the pairs the binding makes: a pair of every result and input
 	 * of the same size (another layer's state) reordered the whole graph and lost ggml-cuda's fusions */
-	bool remeasure = false;
 	{
 		std::vector<Plan::StatePair> want;
 		for (size_t k = 0; k < pl->outs.size(); k++) {
@@ -4416,7 +4415,6 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			pl->state_pairs = want;
 			writes_after_reads(pl->gf, &pl->state_pairs);
 			pl->allocated = false;
-			remeasure = true;
 		}
 	}
 	/* results into their destinations in our memory: the node computes there (no copy after the run) */
@@ -4479,11 +4477,6 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		}
 		pl->placed_known = true;
 	} else if (!same) for (ggml_tensor *t : pl->placed) { t->data = nullptr; t->buffer = nullptr; }
-	if (remeasure) {   /* (the graph's values as they are laid out now, the results computed in their inputs' memory not among them: what
-	                    * the plan reports it needs (plan_need()), as it holds) */
-		size_t b = 0;
-		if (measure_values(pl->alloc->ga, pl->gf, nullptr, nullptr, &b)) pl->compute_bytes = b;
-	}
 	if (!same && !ggml_gallocr_alloc_graph(pl->alloc->ga, pl->gf)) {
 		pl->alloc->last = nullptr;
 		for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
