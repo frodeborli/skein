@@ -192,11 +192,11 @@ final class Generator
         if (!$this->embedInGraph) {
             trigger_error("The Generator option embedInGraph is deprecated: a table the step graph only looks rows up in stays in host memory without it (libskein's lookup-table rule, block-quantised tables included); leave it out", E_USER_DEPRECATED);
         }
-        if ($backend === 'ggml') {   // the states, the token and the position live on its device
-            $this->device = self::deviceOf('ggml', $options['device'] ?? (\Skein\backends()['ggml'][0] ?? throw new \RuntimeException('The ggml plugin has no device')));
+        if ($backend === 'ggml' || $backend === 'pjrt') {   // the states live on its device (round 84, pjrt: in host memory, about 22 MB went up and down at every step of Qwen3.5-0.8B)
+            $this->device = self::deviceOf($backend, $options['device'] ?? (\Skein\backends()[$backend][0] ?? throw new \RuntimeException("The $backend plugin has no device")));
         }
         $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1]);
-        if ($backend === 'ggml' && !isset($opts['devices'])) $opts['device'] = $this->device->name;   // (the device the states are on: the graph's too)
+        if (($backend === 'ggml' || $backend === 'pjrt') && !isset($opts['devices'])) $opts['device'] = $this->device->name;   // (the device the states are on: the graph's too)
         if ($backend === 'ggml' && !isset($opts['mmq_from']) && ($mf = $model->tuned()[array_key_first($this->tuneAt)]['mmq_from'] ?? [])) {   // (the tuning's kernel choice: plan options)
             $opts['mmq_from'] = implode(',', array_map(fn($t, $b) => Tune::ggmlType($t) . ":$b", array_keys($mf), $mf));
         }
@@ -260,6 +260,9 @@ final class Generator
     {
         if ($backend === 'ggml') {
             return new \Skein\ggml\Device($device);
+        }
+        if ($backend === 'pjrt') {
+            return new \Skein\pjrt\Device($device);
         }
         return null;
     }
@@ -679,7 +682,7 @@ final class Generator
             // a model in a project: the states are zeroed by a run of the project, in its turn (a copy to the device would wait, blocking
             // every fiber, for the run in flight there)
             $this->zeroGraph ??= $this->model->addTo(new Graph(array_map(fn(Tensor $t) => new Full($t->shape->toArray(), 0, $t->dtype), $this->state)),
-                ['backend' => 'ggml', 'options' => ['device' => $this->device->name]]);
+                ['backend' => $this->device instanceof \Skein\pjrt\Device ? 'pjrt' : 'ggml', 'options' => ['device' => $this->device->name]]);
             $this->project->computeInto($this->zeroGraph, $this->state, []);
             return;
         }

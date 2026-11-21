@@ -299,6 +299,23 @@ t('generator: a prompt of 400 tokens at prefer \'accuracy\' (exact Float32 produ
     }
 });
 
+t('round 84: the Generator on pjrt keeps its states on the device (in host memory, Qwen3.5-0.8B sent about 22 MB up and down at every step: 9 tokens/s, then 155): qwen3_5-tiny and llama-tiny give the reference\'s tokens, prefill in chunks and one token at a time, and their states are on a pjrt device', function () {
+    if (empty(Skein\backends()['pjrt'])) { echo "     (skipped: no pjrt backend)\n"; return; }
+    foreach (['qwen3_5-tiny', 'llama-tiny'] as $name) {
+        $tok = [];
+        foreach (['reference', 'pjrt'] as $backend) {
+            $m = load(__DIR__ . "/data/$name", project: new Skein\Project(), settings: ['matmulPrecision' => 'high']);
+            $g = new Skein\models\Generator($m, 32, ['backend' => $backend, 'prefillChunk' => 2]);
+            $tok[$backend] = iterator_to_array($g->generate([5, 17, 3, 9, 1], 8), false);
+            if ($backend === 'pjrt') {
+                $st = (new ReflectionProperty($g, 'state'))->getValue($g);
+                foreach ($st as $k => $t) check($t->buffer->device instanceof Skein\pjrt\Device, "$name: the state $k is on " . get_class($t->buffer->device) . ', not a pjrt device');
+            }
+        }
+        check($tok['pjrt'] === $tok['reference'], "$name on pjrt: the tokens " . json_encode($tok['pjrt']) . ', the reference\'s ' . json_encode($tok['reference']));
+    }
+});
+
 t('round 67: a language model\'s token embedding, a table the step graph only looks rows up in (an untied model: qwen3_5-tiny), stays in host memory on every GPU device and on pjrt: the same tokens as with the table on the device (the option lookup_tables: "device"), prefill in chunks and one token at a time, a slot pool too; the device holds the table\'s bytes less, explain() says where it is and how often it is read. A tied model (llama-tiny: the table is also the output\'s product) is as before: the table stays on the device, explain() says why', function () {
     $targets = [];
     $unified = [];   // (a device that is host memory, Apple's GPUs: nothing to keep out)
