@@ -5,6 +5,7 @@
  * copies into destinations and every release happen on the thread that polls, waits for or releases the job. */
 #include "graph.h"
 #include <cerrno>
+#include <atomic>
 #include <chrono>
 #include <algorithm>
 #include <unordered_map>
@@ -98,6 +99,9 @@ struct sk_job {
 	std::vector<int> bix;              /* per input of the graph: its place in binds, or -1 (made once: a launch looks up every input of every call) */
 	int64_t rows = 0;
 	int64_t tokens = 0;                /* rows times the sizes of its batched inputs' other symbolic dimensions (max_batch_tokens) */
+	uint64_t serial = 0;               /* (unique per waiting call: compat_with names the call it was found compatible with, or not) */
+	uint64_t compat_with = 0;
+	bool compat_ok = false;
 	sk_job *parent = nullptr;          /* the coalesced run this call is part of */
 	size_t member = 0;                 /* its place in it */
 	std::vector<sk_job *> members;     /* a coalesced run: its calls */
@@ -638,7 +642,14 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	int64_t total = 0, tokens = 0;
 	bool full = false;
 	for (sk_job *c : b->q) {   /* first come, first served: the batch ends at the first call that does not fit */
-		if (!ms.empty() && (total + c->rows > b->max_rows || (b->max_tokens > 0 && tokens + c->tokens > b->max_tokens) || !compatible(g, ms[0], c))) { full = true; break; }
+		if (!ms.empty() && (total + c->rows > b->max_rows || (b->max_tokens > 0 && tokens + c->tokens > b->max_tokens))) { full = true; break; }
+		if (!ms.empty() && c->compat_with != ms[0]->serial) {   /* (once per head: every poll of a waiting call comes here, and the calls of a step
+			                                                     * arrive one at a time; compatible() compares every input. Round 84: at 32 calls a step
+			                                                     * that was a third of the host's time) */
+			c->compat_ok = compatible(g, ms[0], c);
+			c->compat_with = ms[0]->serial;
+		}
+		if (!ms.empty() && !c->compat_ok) { full = true; break; }
 		ms.push_back(c); rows.push_back(c->rows); total += c->rows; tokens += c->tokens;
 	}
 	if (b->owed > 0 && !full && total < b->max_rows && !(b->max_tokens > 0 && tokens >= b->max_tokens)) return;   /* (owed calls are coming: a full pass need not wait for them) */
@@ -1420,6 +1431,8 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			if (hold->busy || !hold->q.empty() || hold->owed > 0 || tl_queue) {   /* the device is taken (or a group of pieces): this call waits for the next batch */
 				if (rows >= 0 && (min_ns != INT64_MAX || tl_queue)) {
 					if (!chan_open(j)) { job_free(j); return fail(SK_E_IO, "Cannot create the completion channel of a job"); }
+					static std::atomic<uint64_t> serials{ 0 };
+					j->serial = ++serials;
 					j->queued = true;
 					j->async = true;
 					j->bat = hold;

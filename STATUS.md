@@ -77,6 +77,8 @@ Round 84 (decode host time and copies, Qwen3.5-0.8B F16 on the 3090, the same se
 - pjrt: the Generator's states live on the pjrt device. q08 9.1 -> 155.3 tok/s, nothing uploaded per step.
 - SkeinLang: plans of programs bound to the same checkpoint share its weights (one mapping per file). The recipe's decode plan holds 0 MiB of its own; its first step 7.1 -> 0.39 s.
 - Stable Diffusion: no regression since round 82. The gate's single time varies by about 1 s with host load; the test now prints a second image's time apart from the first.
+- Where llama.cpp is faster on ggml: the GPU work is the same; the host time is about 350 us a token against llama-bench's 216. llama-bench samples nothing; llama.cpp's own greedy generation (llama-cli --temp 0, 271 tok/s) is slower than Skein's 302, because it reads 993 KB of logits a token and samples on the CPU (826 us). The remaining lever is overlap: queue token n+1 while token n runs (the next token fed on the device), a Generator design change.
+- Batched decode through fibers (docs/benchmarks/qwen35-0.8b-3090.md): q08 at B = 32 797 -> 1,250 tok/s (llama.cpp TG 2,443, vLLM 6,531); 27B Q4_K_M at B = 8 123.8 (round 31) -> 157.3 (llama.cpp now 222.1). Products of 17 to 64 rows of Float16 weights in parts of 16 on ggml-cuda, one flash attention over gathered slots, cheaper argmax and IsNan, REPEAT for a concat of one operand, and the batcher's compatibility check made once per call. Open: about 260 us of host time a row a step (two sk_runs a call through the project pipeline, an eventfd a call), and the gated-delta states' gather and write-back.
 
 ## Training
 

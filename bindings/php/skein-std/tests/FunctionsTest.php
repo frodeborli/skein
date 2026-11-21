@@ -101,6 +101,38 @@ t('softmax, log_softmax, argmax', function () {
     check(flat(new Argmax(F([5, 5, 1]))) === [0]);
 });
 
+t('round 84: argmax over several long rows on every ggml device, with NaN and infinities (the plugin finds the first largest in two passes, the NaN rows through IsNan; round 84 made both cheaper): the first NaN of a row with one, the first of tied infinities, 0 for a row of -inf or of NaN, the reference backend\'s indices', function () {
+    if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml backend)\n"; return; }
+    foreach ([4096, 1000] as $n) {   // (4096: in parts of 1024; 1000: one pass)
+        mt_srand(3);
+        $rnd = function () use ($n) { $v = []; for ($k = 0; $k < $n; $k++) $v[] = mt_rand() / mt_getrandmax(); return $v; };
+        $rows = [];
+        $v = $rnd(); $v[10] = 5.0; $v[700] = NAN; $rows[] = $v;               // NaN after the largest: the NaN
+        $v = $rnd(); $v[5] = NAN; $v[900] = 5.0; $v[950] = NAN; $rows[] = $v;  // the first NaN
+        $v = $rnd(); $v[300] = INF; $v[20] = -INF; $v[800] = INF; $rows[] = $v; // tied +inf: the first
+        $rows[] = array_fill(0, $n, -INF);                                      // every value the largest: 0
+        $v = array_fill(0, $n, -INF); $v[$n - 1] = -3.0; $rows[] = $v;          // the one finite value
+        $rows[] = array_fill(0, $n, NAN);                                       // NaN everywhere: 0
+        $v = $rnd(); $v[123] = 2.0; $v[$n - 2] = 2.0; $rows[] = $v;             // a tie: the first
+        $rows[] = $rnd();
+        $want = [];
+        foreach ($rows as $r) {
+            $i = -1; foreach ($r as $k => $x) if (is_nan($x)) { $i = $k; break; }
+            if ($i < 0) { $m = max($r); $i = array_search($m, $r, true); }
+            $want[] = $i;
+        }
+        $x = F(array_merge(...$rows), [count($rows), $n]);
+        $g = new Graph(['i' => new Argmax(new Input('x', DType::Float32, [count($rows), $n]))]);
+        $ref = (new Skein\Project(backend: 'reference'))->compute($g, ['x' => $x])[0]->to(Buffers\CpuDevice::get())->jsonSerialize();
+        check($ref === $want, "reference, $n: " . json_encode($ref) . ' want ' . json_encode($want));
+        foreach (Skein\backends()['ggml'] as $d) {
+            if (str_starts_with($d, 'ggml-rpc')) continue;
+            $got = (new Skein\Project(backend: 'ggml', options: ['device' => $d]))->compute($g, ['x' => $x])[0]->to(Buffers\CpuDevice::get())->jsonSerialize();
+            check($got === $want, "$d, $n: " . json_encode($got) . ' want ' . json_encode($want));
+        }
+    }
+});
+
 t('repeat_interleave, tril_mask', function () {
     $x = F([1, 2, 3, 4, 5, 6], [2, 3]);
     close(flat(new RepeatInterleave($x, 2, 0)), [1, 2, 3, 1, 2, 3, 4, 5, 6, 4, 5, 6]);

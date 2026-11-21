@@ -613,7 +613,7 @@ struct InSpec { int32_t step; int index; ggml_tensor *leaf = nullptr; int dt = -
 int64_t attr_i(const sk_step &s, const char *n, int64_t d);
 
 struct Aux { int kind; int32_t pos_step; ggml_tensor *t = nullptr; int64_t T = 0, MAX = 0, pad = 0, window = 0; int32_t slot_step = -1; int64_t B = 1, hk = 1, row = -1; bool bypos = false; };
-enum { AUX_ROWS, AUX_MASK, AUX_POS32, AUX_SLOT_ROWS, AUX_SLOT_MASK };   /* (AUX_POS32: positions p .. p + T - 1 as an I32 leaf, what ggml's ROPE and its fusions want;
+enum { AUX_ROWS, AUX_MASK, AUX_POS32, AUX_SLOT_ROWS, AUX_SLOT_MASK, AUX_SLOT_IDX };   /* (AUX_POS32: positions p .. p + T - 1 as an I32 leaf, what ggml's ROPE and its fusions want;
                                                                         * AUX_SLOT_*: attention_kv with slots, per row b its slot and position) */
 /* attention_kv with slots: a view of a pool at row b's slot, its offset set before each run (slot * stride) */
 struct SlotView { ggml_tensor *view; int32_t slot_step; int64_t b; size_t stride; };
@@ -1117,6 +1117,34 @@ struct Tr {
 		return t->type == gt_ ? t : ggml_cast(g, t, gt_);
 	}
 	ggml_tensor *cont(ggml_tensor *t) { return ggml_is_contiguous(t) ? t : ggml_cont(g, t); }
+	/* wt @ xa at Float32 precision; on ggml-cuda, more than 16 rows of a Float16 or BFloat16 weight [K, N] in parts of 16 rows (*in_parts set).
+	 * ggml-cuda gives such a product to cuBLAS, which at Float32 precision first converts the whole weight to Float32 (its bytes read, 4
+	 * written and read again) at every run; each part of 16 rows, its own kernels' limit (mmf.cu), reads the weight as it is: while the parts
+	 * read fewer bytes than the conversion moves (parts * size < size + 8). The parts' numerics are those of 16 rows and fewer. Round 84: a
+	 * batched decode step of Qwen3.5-0.8B at 32 sequences spent 7 of its 27 ms converting */
+	ggml_tensor *mul_mat_f32(ggml_tensor *wt, ggml_tensor *xa, bool *in_parts = nullptr)
+	{
+		const int64_t parts = (xa->ne[1] + 15) / 16, ts = (int64_t)ggml_type_size(wt->type);
+		if (cuda && (wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16) && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->type == GGML_TYPE_F32
+			&& xa->ne[2] == 1 && xa->ne[3] == 1 && parts > 1 && parts * ts < ts + 8 && ggml_is_contiguous(xa)) {
+			std::vector<ggml_tensor *> ps;
+			for (int64_t c0 = 0; c0 < xa->ne[1]; c0 += 16) {
+				ggml_tensor *pr = ggml_mul_mat(g, wt, ggml_view_2d(g, xa, xa->ne[0], std::min<int64_t>(16, xa->ne[1] - c0), xa->nb[1], (size_t)c0 * xa->nb[1]));
+				ggml_mul_mat_set_prec(pr, GGML_PREC_F32);
+				ps.push_back(pr);
+			}
+			while (ps.size() > 1) {
+				std::vector<ggml_tensor *> next;
+				for (size_t q = 0; q < ps.size(); q += 2) next.push_back(q + 1 < ps.size() ? ggml_concat(g, ps[q], ps[q + 1], 1) : ps[q]);
+				ps.swap(next);
+			}
+			if (in_parts) *in_parts = true;
+			return ps[0];
+		}
+		ggml_tensor *r = ggml_mul_mat(g, wt, xa);
+		ggml_mul_mat_set_prec(r, GGML_PREC_F32);
+		return r;
+	}
 	/* 1 where x (Float32) is NaN, else 0: 1 - step(|x| + 1) (|NaN| + 1 is NaN, and step(NaN) is 0) */
 	ggml_tensor *nan01(ggml_tensor *x) { return ggml_scale_bias(g, ggml_step(g, ggml_scale_bias(g, ggml_abs(g, x), 1.0f, 1.0f)), -1.0f, 1.0f); }
 	/* x == 0 as Float32 1 and 0 (NaN: 0): 1 - step(|x|) where x is ordered (|x| + 1 > 0: not NaN) */
@@ -1699,15 +1727,18 @@ bool Tr::argmax(uint32_t i)
 	};
 	ggml_tensor *a = amax(t).second;   /* [1, rows] */
 	ggml_tensor *m = get_rows(g, ggml_reshape_2d(g, t, 1, n * rows), ggml_cast(g, ggml_reshape_1d(g, a, rows), GGML_TYPE_I32));   /* [1, rows]: x at it */
-	ggml_tensor *hit = ggml_sgn(g, ggml_abs(g, ggml_sub(g, t, rep(m, t))));   /* 0 where x == m, else 1 */
-	ggml_tensor *rank = ggml_scale_bias(g, ggml_arange(g, 0.0f, (float)n, 1.0f), -1.0f, (float)n);   /* n - iota */
-	if (rows > 1) rank = rep(ggml_reshape_2d(g, rank, n, 1), t);
-	ggml_tensor *score = ggml_sub(g, rank, ggml_mul(g, hit, rank));   /* (x == m) * (n - iota) */
+	/* (x == m) * (n - iota): x - m is 0 where x == m and negative elsewhere (m is the largest; x = m = ±inf gives NaN, and sgn(NaN) is 0: equal),
+	 * so 1 + sgn(x - m) is 1 and 0. m and n - iota broadcast over the rows (round 84: their copies, and |.|, were 3 more passes over the logits) */
+	ggml_tensor *rank = ggml_reshape_2d(g, ggml_scale_bias(g, ggml_arange(g, 0.0f, (float)n, 1.0f), -1.0f, (float)n), n, 1);   /* n - iota */
+	ggml_tensor *sg = ggml_sgn(g, ggml_sub(g, t, ggml_reshape_2d(g, m, 1, rows)));
+	ggml_tensor *score = ggml_add(g, ggml_mul(g, sg, rank), rank);
 	int64_t ne[4];
 	if (!ne_of(c, ne)) return false;
 	/* a row with NaN: n, as the decomposition gives (max() is NaN there, and nothing equals it) */
 	int64_t nr[4] = { 1, rows, 1, 1 };
-	ggml_tensor *nix = select(ggml_step(g, ggml_sum_rows(g, nan01(t))), filled(nr, (float)n), ggml_reshape_2d(g, ggml_cast(g, amax(score).first, GGML_TYPE_F32), 1, rows), nr);
+	/* (NaN in the row: fewer than n of step(|x| + 1), each 1 where x is not NaN; the count is exact below 2^24) */
+	ggml_tensor *has_nan = ggml_step(g, ggml_scale_bias(g, ggml_sum_rows(g, ggml_step(g, ggml_scale_bias(g, ggml_abs(g, t), 1.0f, 1.0f))), -1.0f, (float)n - 0.5f));
+	ggml_tensor *nix = select(has_nan, filled(nr, (float)n), ggml_reshape_2d(g, ggml_cast(g, amax(score).first, GGML_TYPE_F32), 1, rows), nr);
 	v[i] = { shaped(ggml_cast(g, nix, GGML_TYPE_I32), ne), SK_INT32 };
 	return true;
 }
@@ -2097,6 +2128,15 @@ bool Tr::step(uint32_t i)
 		int k = nd - 1 - (int)s.iv[0];
 		bool same = true;   /* operands of the result's type: concatenated as they are (no casts) */
 		for (uint32_t j = 0; j < s.noperands; j++) same = same && O(j).t->type == gtype(dt) && (dt == SK_FLOAT16 || dt == SK_FLOAT32);
+		bool tile = s.noperands > 1;   /* one operand again and again: its tiles, one REPEAT. Round 84: a linear attention's q and k heads repeated for its
+		                                * value heads were 2 concats each, and ggml-cuda runs a concat of a batch one kernel per row (1,536 a decode step
+		                                * of the 27B at 8 sequences, 3.7 ms) */
+		for (uint32_t j = 1; j < s.noperands; j++) tile = tile && s.operands[j] == s.operands[0];
+		if (tile && same && ne_of(s, ne)) {
+			r = runs(ggml_repeat(g, unit_stride(O(0).t), shape_tmpl(ne)));
+			if (r) r = as_dt(r, dt);
+			if (r) break;
+		}
 		if (same) {
 			r = O(0).t;
 			for (uint32_t j = 1; j < s.noperands && r; j++) r = runs(ggml_concat(g, r, O(j).t, k));
@@ -2435,7 +2475,7 @@ bool Tr::step(uint32_t i)
 				/* (exact where the separate products would be: Float32 weights, several rows, a precision above the device's batched products') */
 				const bool ex = J.type == GGML_TYPE_F32 && xa->ne[1] > 1 && J.prec > prod_prec && (prod_prec == SK_PRECISION_HIGH || (chunk_rows && J.prec >= SK_PRECISION_HIGH));
 				if (ex) J.r = mul_mat_exact(W, xa);
-				else { J.r = ggml_mul_mat(g, bindable(W), bindable(xa)); ggml_mul_mat_set_prec(J.r, GGML_PREC_F32); }
+				else J.r = mul_mat_f32(bindable(W), bindable(xa));
 			}
 			size_t m = 0;
 			while (J.steps[m] != i) m++;
@@ -2685,7 +2725,9 @@ bool Tr::step(uint32_t i)
 			r = ggml_mul_mat(g, wt, f32(xa));
 			ggml_mul_mat_set_prec(r, GGML_PREC_F32);
 		}
-		if (cuda && (wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16) && wt->ne[2] == 1 && wt->ne[3] == 1 && ggml_nrows(xa) > 16
+		bool in_parts = false;
+		if (r->op == GGML_OP_MUL_MAT && r->src[0] == wt && r->src[1] == xa) r = mul_mat_f32(wt, xa, &in_parts);   /* (the product as it is, in parts where that is cheaper) */
+		if (!in_parts && cuda && (wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16) && wt->ne[2] == 1 && wt->ne[3] == 1 && ggml_nrows(xa) > 16
 			&& (size_t)ggml_nelements(wt) * 4 > split_bytes) {
 			/* more rows than ggml-cuda's own Float16 kernels take: cuBLAS, which copies the weight to Float32 first (a 248k-row head: 5 GB next to the
 			 * weights). The product in parts of the weight's rows (split_bytes as Float32 each), joined along the result's first axis */
@@ -2711,6 +2753,9 @@ bool Tr::step(uint32_t i)
 	}
 	case SKOP_LESS: case SKOP_EQUAL:   /* Bool as Float32 0 and 1: a < b is step(b - a) (0 for NaN; integers in Float32: exact below 2^24) */
 		if (s.op == SKOP_LESS) r = ggml_step(g, binop(SKOP_SUB, O(1).t, O(0).t, ne));
+		else if (s.operands[0] == s.operands[1] && is_floatish(O(0).dt))   /* x == x: x is not NaN, step(|x| + 1) (IsNan's NotEqual(x, x); round 84: 12 passes over
+			                                                                   * a batched step's logits for an Argmax) */
+			r = full_f32(ggml_step(g, ggml_scale_bias(g, ggml_abs(g, f32(O(0).t)), 1.0f, 1.0f)), ne);
 		else {   /* a == b is 1 - step(|a - b|), and neither NaN for floats (that is 1 for NaN; step(|x| + 1) is 0 for NaN only) */
 			r = ggml_scale_bias(g, ggml_step(g, ggml_abs(g, binop(SKOP_SUB, O(0).t, O(1).t, ne))), -1.0f, 1.0f);
 			for (int j = 0; j < 2; j++) if (is_floatish(O(j).dt)) r = binop(SKOP_MUL, r, ggml_step(g, ggml_scale_bias(g, ggml_abs(g, f32(O(j).t)), 1.0f, 1.0f)), ne);
@@ -3449,7 +3494,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		int64_t window = attr_i(s, "window", 0);
 		auto aux_of = [&](int kind, int64_t row) -> ggml_tensor * {   /* (the rows: one tensor; the masks: one per row, each a tensor of its own (aligned for every device)) */
 			for (Aux &x : pl->aux) if (x.kind == kind && x.pos_step == s.operands[5] && x.slot_step == s.operands[6] && x.T == T && x.MAX == MAX && x.B == B && x.hk == (bypos ? 1 : Hk) && x.row == row && x.window == (kind == AUX_SLOT_MASK ? window : 0)) return x.t;
-			ggml_tensor *t = kind == AUX_SLOT_ROWS ? ggml_new_tensor_1d(in, GGML_TYPE_I64, B * T * (bypos ? 1 : Hk)) : ggml_new_tensor_2d(in, GGML_TYPE_F16, MAX, T);
+			ggml_tensor *t = kind == AUX_SLOT_ROWS ? ggml_new_tensor_1d(in, GGML_TYPE_I64, B * T * (bypos ? 1 : Hk))
+			               : kind == AUX_SLOT_IDX ? ggml_new_tensor_1d(in, GGML_TYPE_I32, B)
+			               : row < 0 ? ggml_new_tensor_4d(in, GGML_TYPE_F16, MAX, T, 1, B) : ggml_new_tensor_2d(in, GGML_TYPE_F16, MAX, T);   /* (row -1: every row's mask) */
 			ggml_set_input(t);
 			Aux a; a.kind = kind; a.pos_step = s.operands[5]; a.slot_step = s.operands[6]; a.t = t; a.T = T; a.MAX = MAX; a.B = B; a.hk = bypos ? 1 : Hk; a.bypos = bypos; a.window = kind == AUX_SLOT_MASK ? window : 0; a.pad = T; a.row = row;
 			pl->aux.push_back(a);
@@ -3475,7 +3522,20 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		};
 		ggml_tensor *q4 = ggml_reshape_4d(g, cont(O(0).t), D, H, T, B), *o = nullptr;
 		float scale = (float)attr_f(s, "scale", 1.0 / std::sqrt((double)D));
-		for (int64_t b = 0; b < B; b++) {
+		if (B > 1) {   /* several rows: their slots gathered ([D, MAX, Hk, B], Float32) and one flash attention over them, each row with its own mask.
+			            * Round 84: per row, a decode step of 32 sequences of Qwen3.5-0.8B ran 192 flash attentions, 4.6 of its 21 ms on ggml-cuda */
+			const int64_t se = D * MAX * Hk;
+			ggml_tensor *ix = aux_of(AUX_SLOT_IDX, -1);
+			auto gather = [&](ggml_tensor *c) {
+				ggml_tensor *r = ggml_get_rows(g, ggml_reshape_2d(g, c, se, S), ix);   /* [D * MAX * Hk, B] */
+				return bypos ? ggml_view_4d(g, r, D, MAX, Hk, B, (size_t)(D * Hk) * r->nb[0], (size_t)D * r->nb[0], r->nb[1], 0) : ggml_reshape_4d(g, r, D, MAX, Hk, B);
+			};
+			ggml_tensor *ob = ggml_flash_attn_ext(g, f32(ggml_permute(g, q4, 0, 2, 1, 3)), gather(kc), gather(vc), aux_of(AUX_SLOT_MASK, -1), scale, 0.0f, 0.0f);
+			ggml_flash_attn_ext_set_prec(ob, GGML_PREC_F32);   /* [D, H, T, B] */
+			if (ggml_backend_supports_op(backend_of(pl->dev), ob)) o = ob;
+		}
+		const bool batched = o != nullptr;
+		for (int64_t b = 0; b < B && !batched; b++) {
 			ggml_tensor *qb = ggml_permute(g, ggml_view_4d(g, q4, D, H, T, 1, q4->nb[1], q4->nb[2], q4->nb[3], (size_t)b * q4->nb[3]), 0, 2, 1, 3);   /* [D, T, H, 1] */
 			ggml_tensor *mb = aux_of(AUX_SLOT_MASK, b);
 			ggml_tensor *ob = ggml_flash_attn_ext(g, as_dt(qb, SK_FLOAT32), slot_view(kc, b), slot_view(vc, b), mb, scale, 0.0f, 0.0f);
@@ -4417,7 +4477,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		return r;
 	};
 	for (Aux &a : pl->aux) {
-		if (a.kind == AUX_SLOT_ROWS || a.kind == AUX_SLOT_MASK) {
+		if (a.kind == AUX_SLOT_ROWS || a.kind == AUX_SLOT_MASK || a.kind == AUX_SLOT_IDX) {
 			const std::vector<int64_t> &ps = row_values(a.pos_step), &ss = row_values(a.slot_step);
 			if ((int64_t)ps.size() < a.B || (int64_t)ss.size() < a.B) return fail(SK_E_VALUE, "ggml: attention_kv: %lld rows, %zu positions, %zu slots", (long long)a.B, ps.size(), ss.size());
 			for (int64_t b = 0; b < a.B; b++) if (ps[b] < 0 || ps[b] > a.MAX - a.T || ss[b] < 0) {   /* (set_rows would write outside the slot, or the pool) */
@@ -4430,12 +4490,17 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 				for (int64_t b = 0; b < a.B; b++) for (int64_t t = 0; t < a.T; t++) for (int64_t h = 0; h < a.hk; h++)
 					r[(size_t)((b * a.T + t) * a.hk + h)] = a.bypos ? ss[b] * a.MAX + ps[b] + t : (ss[b] * a.hk + h) * a.MAX + ps[b] + t;
 				xf.set_vec(a.t, r);
-			} else {
-				std::vector<ggml_fp16_t> m((size_t)(a.MAX * a.T));
+			} else if (a.kind == AUX_SLOT_IDX) {
+				std::vector<int32_t> r((size_t)a.B);
+				for (int64_t b = 0; b < a.B; b++) r[(size_t)b] = (int32_t)ss[b];
+				xf.set_vec(a.t, r);
+			} else {   /* (row -1: every row's, one after another) */
+				const int64_t b0 = a.row < 0 ? 0 : a.row, b1 = a.row < 0 ? a.B : a.row + 1;
+				std::vector<ggml_fp16_t> m((size_t)(a.MAX * a.T * (b1 - b0)));
 				ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
-				int64_t b = a.row;
-				for (int64_t r = 0; r < a.T; r++) for (int64_t c = 0; c < a.MAX; c++)
-					m[(size_t)(r * a.MAX + c)] = c <= ps[b] + r && (!a.window || ps[b] + r - c < a.window) ? zero : ninf;
+				for (int64_t b = b0; b < b1; b++)
+					for (int64_t r = 0; r < a.T; r++) for (int64_t c = 0; c < a.MAX; c++)
+						m[(size_t)(((b - b0) * a.T + r) * a.MAX + c)] = c <= ps[b] + r && (!a.window || ps[b] + r - c < a.window) ? zero : ninf;
 				xf.set_vec(a.t, m);
 			}
 			continue;
