@@ -1,6 +1,7 @@
 # Qwen3.5-0.8B (Float16) on one RTX 3090: batched decode, Skein against llama.cpp and vLLM
 
-Round 84, 2026-11-21, all in one session. RTX 3090 24 GB, driver 580.196.07.
+Round 85, 2026-11-21, all in one session, each run under a lock that kept other GPU work off the card (round 84's tables are kept below). RTX 3090
+24 GB, driver 580.196.07.
 
 | Contender | Weights | Path |
 |---|---|---|
@@ -8,9 +9,52 @@ Round 84, 2026-11-21, all in one session. RTX 3090 24 GB, driver 580.196.07.
 | llama.cpp `29b52d3` (scratch clone) | the same checkpoint as F16 GGUF | `llama-batched-bench -ngl 99 -c 8448 -b 2048 -ub 512 -npp 128 -ntg 128 -npl 1,2,4,8,16,32`, TG phase. Its prompts are its own, not the ids above |
 | vLLM 0.26.0 (torch 2.11.0+cu128) | the same HF checkpoint, `dtype float16` | `tools/benchmarks/qwen35-0.8b/vllm_batch.py`: offline `LLM.generate` of B prompts (the same ids), `max_tokens` 128, temperature 0, CUDA graphs on, `VLLM_USE_FLASHINFER_SAMPLER=0` (its sampler does not JIT-compile here) |
 
-Every run was under `systemd-run --user --scope -p MemoryMax=30G -p MemorySwapMax=0`.
+Every run was under `systemd-run --user --scope -p MemoryMax=40G -p MemorySwapMax=0` (round 84: 30G).
 
-## Aggregate decode tokens/s
+## Single stream (tokens/s, greedy)
+
+| Contender | tokens/s |
+|---|---|
+| Skein `Generator` without slots (sampleK 8, 200 new tokens; two runs) | 301.6, 304.0 |
+| llama-cli `-n 200 --temp 0 --ignore-eos` (two runs) | 264.5, 270.2 |
+| llama-bench tg50 / tg256 | 307.5 / 317.9 |
+
+## Aggregate decode tokens/s (round 85)
+
+Decode is counted from the moment every sequence has its first token, as llama.cpp's TG phase counts it. For vLLM it is B * 127 / (the time of
+128 tokens - the time of 1 token).
+
+| B | Skein | llama.cpp TG | vLLM | Skein, round 84 |
+|---|---|---|---|---|
+| 1 | 254.6 | 303.7 | 324.0 | 242.9 |
+| 2 | 493.4 | 521.2 | 635.9 | 410.0 |
+| 4 | 831.9 | 729.8 | 1,226.6 | 675.6 |
+| 8 | 1,276.4 | 957.1 | 2,320.6 | 946.7 |
+| 16 | 1,515.6 | 1,247.9 | 4,234.0 | 1,192.7 |
+| 32 | 1,600.2 | 1,925.2 | 6,945.7 | 1,249.6 |
+
+End to end, prompts included (Skein; vLLM): B = 1 233.5; 286.7, 2 461.0; 500.2, 4 761.4; 972.9, 8 1,150.5; 1,848.5, 16 1,361.0; 3,413.0,
+32 1,435.8; 5,434.2. Per sequence (Skein): 254.6 / 246.7 / 208.0 / 159.5 / 94.7 / 50.0 tok/s.
+
+llama.cpp's batched figures in this session are below its round 84 ones at B = 2..16 (521 against 560 at B = 2, 957 against 1,405 at B = 8)
+with the same binary and command; its B = 1 and B = 32 agree. Files: `runs/r85/tables/` (`all.out`, `q08-skein.jsonl`, `q08-llama.txt`,
+`q08-vllm.jsonl`).
+
+Round 85's changes behind the Skein column (by general rules, each with a test):
+1. **Gated-delta states in place** (plugins/ggml/gdn_slots.cu): the states of a batched run advance where they sit in the slot pool, by
+   ggml-cuda's kernel with the slots as indices, instead of get_rows, gated_delta_net and set_rows (about 3 ms a step at B = 32). Built with
+   ggml-cuda's `-use_fast_math`, it is bit-equal to the path it replaces (tests/ggml/gdn_slots.phpt, 16 heads of 128).
+2. **Argmax in one pass** on ggml-cuda (one block a row; the NaN rows of skein-std's Argmax from the same pass): 2.5 ms a step at B = 32 before.
+3. **Host-read set_rows indices checked on the host**, and an index of take() along an axis of 1 guarded once: 220 small kernels a slot step.
+4. **Host time a call**: the batch policy is resolved once per set of options, and a queued call reuses the name map of the last one (host time
+   between runs at B = 32: 9.8 to 7.1 ms).
+
+What remains: the host path is still per row (one fiber, one call, one eventfd and one PHP stream a sequence: STATUS.md has the design of a
+fast path), and the single stream does not yet overlap its runs (STATUS.md: the Generator overlap design).
+
+## Round 84
+
+### Aggregate decode tokens/s
 
 Decode is counted from the moment every sequence has its first token, as llama.cpp's TG phase counts it. For vLLM it is B * 127 / (the time of
 128 tokens - the time of 1 token).
