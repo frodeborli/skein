@@ -679,6 +679,8 @@ struct Plan {
 	                                         * or more (up to ggml's own MMVQ limit, 8) runs as MMQ (the activation padded to 9 rows); CausalLM::autoTune()
 	                                         * measures where MMQ wins (a 3090, Q4_K: from 4 rows) */
 	bool q4k_mma = true;                    /* option q4k_mma=off: no Q4_K product of the plugin's own (marlin.cu) */
+	int64_t f16_gemm_rows = 0;              /* option f16_gemm_rows=<n>: ggml-cuda, a Float16 weight times n rows or more as one cuBLAS product of the activation
+	                                         * rounded to Float16, summed in Float32 (gemm_f16.cu), where the product's precision allows it ('high'); 0: never */
 	int64_t pass_rows = 0;                  /* (round 87) its products of Float16 weights go in parts of this many rows past it (g_plan_info) */
 	bool gdn_slots = true;                  /* option gdn_slots=off: a slot pool's gated delta states gathered and written back (no gdn_slots.cu) */
 	int64_t mma_from = 3, mma_to = 32;      /* option q4k_mma_rows=<from>:<to>: under numerics 'mixed', the activation rows for which a Q4_K product is
@@ -799,6 +801,7 @@ extern "C" {
 bool skein_q4k_mma_in_range(const void *w, int64_t K, int64_t R0, int64_t R1);
 bool skein_q4k_mma_available(ggml_backend_t be);
 int skein_q4k_mma_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B, bool det);
+int skein_gemm_f16(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t M);
 int skein_argmax(ggml_backend_t be, const float *x, float *out, int64_t n, int64_t rows);
 int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, float *pool, const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B);
 }
@@ -820,6 +823,7 @@ char scatter_max_own, scatter_min_own;
 char gdn_slots_own;
 /* the own operation of argmax (gdn_slots.cu, skein_argmax): src x [n, rows] (Float32, contiguous); the result [rows, 3] (Tr::argmax) */
 char argmax_own_op;
+char gemm_f16_own;   /* (round 87) a Float16 weight times many rows as one tensor-core product, summed in Float32 (gemm_f16.cu) */
 
 /* Philox4x32-10 (core's decomposition of philox, ops.cpp): the 4 words of counter block j from the offset are elements 4j .. 4j+3 */
 void philox_words(uint64_t seed, uint64_t offset, uint32_t *out, int64_t n)
@@ -1149,10 +1153,20 @@ struct Tr {
 	 * written and read again) at every run; each part of 16 rows, its own kernels' limit (mmf.cu), reads the weight as it is: while the parts
 	 * read fewer bytes than the conversion moves (parts * size < size + 8). The parts' numerics are those of 16 rows and fewer. Round 84: a
 	 * batched decode step of Qwen3.5-0.8B at 32 sequences spent 7 of its 27 ms converting */
-	ggml_tensor *mul_mat_f32(ggml_tensor *wt, ggml_tensor *xa, bool *in_parts = nullptr)
+	ggml_tensor *mul_mat_f32(ggml_tensor *wt, ggml_tensor *xa, bool *in_parts = nullptr, bool f16_ok = false)
 	{
 		const int64_t parts = (xa->ne[1] + 15) / 16, ts = (int64_t)ggml_type_size(wt->type);
-		if (cuda && (wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16) && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->type == GGML_TYPE_F32) pl->pass_rows = 16;   /* (round 87:
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (cuda && f16_ok && pl->f16_gemm_rows > 0 && wt->type == GGML_TYPE_F16 && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->type == GGML_TYPE_F32
+			&& xa->ne[2] == 1 && xa->ne[3] == 1 && xa->ne[1] >= pl->f16_gemm_rows && ggml_is_contiguous(xa) && ggml_is_contiguous(wt)) {
+			ggml_tensor *args[2] = { xa, wt };
+			pl->own_ops = true;
+			if (in_parts) *in_parts = true;
+			return ggml_custom_4d(g, GGML_TYPE_F32, wt->ne[1], xa->ne[1], 1, 1, args, 2, own_op_cpu, 1, &gemm_f16_own);
+		}
+#endif
+		if (cuda && (wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16) && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->type == GGML_TYPE_F32
+			&& !(f16_ok && pl->f16_gemm_rows > 0 && wt->type == GGML_TYPE_F16)) pl->pass_rows = 16;   /* (round 87:
 			* more rows go in parts of 16: a batched pass of 16 rows is as cheap per row, g_plan_info's pass_rows) */
 		if (cuda && (wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16) && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->type == GGML_TYPE_F32
 			&& xa->ne[2] == 1 && xa->ne[3] == 1 && parts > 1 && parts * ts < ts + 8 && ggml_is_contiguous(xa)) {
@@ -2543,7 +2557,7 @@ bool Tr::step(uint32_t i)
 				/* (exact where the separate products would be: Float32 weights, several rows, a precision above the device's batched products') */
 				const bool ex = J.type == GGML_TYPE_F32 && xa->ne[1] > 1 && J.prec > prod_prec && (prod_prec == SK_PRECISION_HIGH || (chunk_rows && J.prec >= SK_PRECISION_HIGH));
 				if (ex) J.r = mul_mat_exact(W, xa);
-				else J.r = mul_mat_f32(bindable(W), bindable(xa));
+				else J.r = mul_mat_f32(bindable(W), bindable(xa), nullptr, J.prec <= SK_PRECISION_HIGH);
 			}
 			size_t m = 0;
 			while (J.steps[m] != i) m++;
@@ -2794,7 +2808,7 @@ bool Tr::step(uint32_t i)
 			ggml_mul_mat_set_prec(r, GGML_PREC_F32);
 		}
 		bool in_parts = false;
-		if (r->op == GGML_OP_MUL_MAT && r->src[0] == wt && r->src[1] == xa) r = mul_mat_f32(wt, xa, &in_parts);   /* (the product as it is, in parts where that is cheaper) */
+		if (r->op == GGML_OP_MUL_MAT && r->src[0] == wt && r->src[1] == xa) r = mul_mat_f32(wt, xa, &in_parts, sk_step_precision(p, &s) <= SK_PRECISION_HIGH);   /* (the product as it is, in parts where that is cheaper) */
 		if (!in_parts && cuda && (wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16) && wt->ne[2] == 1 && wt->ne[3] == 1 && ggml_nrows(xa) > 16
 			&& (size_t)ggml_nelements(wt) * 4 > split_bytes) {
 			/* more rows than ggml-cuda's own Float16 kernels take: cuBLAS, which copies the weight to Float32 first (a 248k-row head: 5 GB next to the
@@ -4395,6 +4409,14 @@ ggml_status compute_own_ops(Plan *pl)
 			return GGML_STATUS_FAILED;
 #endif
 		}
+		if (((const ggml_custom_op_params *)t->op_params)->userdata == &gemm_f16_own) {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+			if (skein_gemm_f16(pl->be, w->data, (const float *)x->data, (float *)t->data, x->ne[0], t->ne[0], t->ne[1]) != 0) return GGML_STATUS_FAILED;
+			continue;
+#else
+			return GGML_STATUS_FAILED;
+#endif
+		}
 		if (((const ggml_custom_op_params *)t->op_params)->userdata == &gdn_slots_own) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			const ggml_tensor *pool = t->src[5];
@@ -5234,6 +5256,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		else if (v == "none" || v == "off") { pl->mma_from = 1; pl->mma_to = 0; }
 		else return fail(SK_E_VALUE, "ggml: q4k_mma_rows is <from>:<to> or none, not '%s'", v.c_str());
 	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "f16_gemm_rows=", 14)) pl->f16_gemm_rows = std::max(0LL, atoll(options[i] + 14 + (options[i][14] == '"')));
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "mmq_from=", 9)) {
 		std::string v = options[i] + 9;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
