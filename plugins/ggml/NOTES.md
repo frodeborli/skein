@@ -69,6 +69,8 @@ commit, its src/, common/ and tools/server/ carry local changes that are not Ske
 * The process exits through ggml's registry unloading its backend libraries under the threads of the NVIDIA driver; the plugin pins them
   (RTLD_NODELETE) at initialisation.
 * `SKEIN_GGML_TRACE=1`: the dispatched nodes of each large plan per skein operation, and the time of each run.
+* `SKEIN_GGML_NO_JOIN=1`: products of one activation are not joined (round 83, `Tr::join_products()`); for comparing with and without the
+  join (the test `ggml/joined_products.phpt`). `SKEIN_GGML_TRACE` prints the joins of each plan, and backend_info counts them (`joined_products`).
 
 ## The split (round 10, step 4): onnxruntime-cuda + ggml-vulkan on the one RTX 3090
 

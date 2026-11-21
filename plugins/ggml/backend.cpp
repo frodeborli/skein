@@ -600,6 +600,7 @@ void plan_gone(Plan *pl);   /* (the weight memory it reads forgets it) */
 
 struct Plan {
 	int dev = -1;
+	int joined = 0;                         /* products joined into others' (Tr::join_products()): backend_info's joined_products */
 	int threads = 0;                        /* ggml-cpu: the threads of a run (option threads=N; default: half the hardware threads) */
 	bool host_results = false;              /* option host_results: results without a destination in host memory (a pipeline stage's hand-overs) */
 	std::map<int, int64_t> mmq_from;        /* option mmq_from=<type>:<rows>,...: ggml-cuda, a product of that weight type with that many activation rows
@@ -785,6 +786,16 @@ struct Tr {
 	int prod_prec;    /* (Dev::precision, Dev::chunk_rows: product_class()) */
 	int chunk_rows;
 
+	/* (round 83) products of one activation with constant weights joined: x @ W1^T, x @ W2^T, ... (a linear attention's in_proj_qkv, z, b and a;
+	 * an attention's q, k and v) as one product with the weights' rows one after another, joined once when the plan is made (the plan holds the
+	 * joined weight, not the separate ones), each product a view of its rows. Weights read by nothing else, as the product would read them,
+	 * of one dtype: Float16/BFloat16 ones widened to Float32 narrow where the precision allows it (see the product), else in Float32, and
+	 * Float32 ones; the joined product exact where theirs would be (mul_mat_exact()). Whatever the rows, so that a model's plans (one row, a
+	 * prefill's) hold the same joined weight. Not a GLU's gate and up (ggml-cuda fuses those two products with their GLU in one kernel) */
+	struct Join { std::vector<uint32_t> steps; std::vector<int32_t> params; std::vector<int64_t> off; int64_t N = 0, K = 0; ggml_type type = GGML_TYPE_F32; int prec = 0; ggml_tensor *r = nullptr; };
+	std::vector<Join> joins;
+	std::map<uint32_t, size_t> join_of;   /* product step -> its join */
+	void join_products();
 
 	/* guard(): per index use, what it is and, as a 1-d Float32, either its indices minus their clamped values (a few indices: nonzero where one
 	 * is out of range) or the count of those out of range (many: one value) */
@@ -1717,6 +1728,65 @@ bool Tr::moe_router(uint32_t i)
 	return true;
 }
 
+void Tr::join_products()
+{
+	pl->joined = 0;
+	auto is_op = [&](int32_t k, int op) { return k >= 0 && p->steps[k].kind == SK_STEP_OP && p->steps[k].op == op; };
+	/* the gate and up products of a GLU: left as they are */
+	std::set<uint32_t> glu;
+	for (uint32_t m = 0; m < p->nsteps; m++) {
+		if (!is_op((int32_t)m, SKOP_MUL)) continue;
+		const sk_step &mu = p->steps[m];
+		for (int j = 0; j < 2; j++) {
+			int32_t sl = mu.operands[j], other = mu.operands[1 - j];
+			if (!(is_op(sl, SKOP_SILU) || is_op(sl, SKOP_GELU)) || uses[sl] != 1) continue;
+			int32_t gate = p->steps[sl].operands[0];
+			if (is_op(gate, SKOP_MATMUL) && is_op(other, SKOP_MATMUL) && p->steps[gate].operands[0] == p->steps[other].operands[0]) { glu.insert((uint32_t)gate); glu.insert((uint32_t)other); }
+		}
+	}
+	struct Key { int32_t x; int stored; int type; int64_t K; int prec; bool operator<(const Key &o) const { return std::tie(x, stored, type, K, prec) < std::tie(o.x, o.stored, o.type, o.K, o.prec); } };
+	std::map<Key, Join> by;
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step &s = p->steps[i];
+		if (s.kind != SK_STEP_OP || s.op != SKOP_MATMUL || s.dtype != SK_FLOAT32 || glu.count(i)) continue;
+		const sk_step &a = p->steps[s.operands[0]], &bs = p->steps[s.operands[1]];
+		if (a.dtype != SK_FLOAT32 || a.ndim < 2 || !is_op(s.operands[1], SKOP_PERMUTE_DIMS) || bs.ndim != 2 || bs.iv[0] != 1 || bs.iv[1] != 0 || uses[s.operands[1]] != 1) continue;
+		int32_t w = bs.operands[0], param = -1;
+		const int prec = sk_step_precision(p, &s);
+		ggml_type type = GGML_TYPE_COUNT;
+		if (is_op(w, SKOP_CAST) && p->steps[w].dtype == SK_FLOAT32 && uses[w] == 1) {   /* (a narrow weight widened: as the product reads it) */
+			int32_t q = p->steps[w].operands[0];
+			int d = p->steps[q].dtype;
+			if (p->steps[q].kind == SK_STEP_PARAM && uses[q] == 1 && (d == SK_FLOAT16 || d == SK_BFLOAT16)) {
+				param = q;
+				type = !cpu && prec <= (d == SK_FLOAT16 ? SK_PRECISION_HIGH : SK_PRECISION_MEDIUM) ? (d == SK_FLOAT16 ? GGML_TYPE_F16 : GGML_TYPE_BF16) : GGML_TYPE_F32;
+			}
+		} else if (p->steps[w].kind == SK_STEP_PARAM && p->steps[w].dtype == SK_FLOAT32 && uses[w] == 1) {
+			param = w; type = GGML_TYPE_F32;
+		}
+		if (param < 0 || p->steps[param].ndim != 2 || p->steps[param].dims[1] != a.dims[a.ndim - 1]) continue;
+		Join &J = by[{ s.operands[0], p->steps[param].dtype, (int)type, a.dims[a.ndim - 1], prec }];   /* (weights stored in one dtype, read in one) */
+		J.type = type; J.K = a.dims[a.ndim - 1]; J.prec = prec;
+		J.steps.push_back(i); J.params.push_back(param); J.off.push_back(J.N);
+		J.N += p->steps[param].dims[0];
+	}
+	for (auto &kv : by) {
+		if (kv.second.steps.size() < 2) continue;
+		pl->joined += (int)kv.second.steps.size();
+		for (uint32_t st : kv.second.steps) join_of[st] = joins.size();
+		joins.push_back(kv.second);
+	}
+	if (getenv("SKEIN_GGML_TRACE") && !check && !joins.empty()) {   /* stderr: the joins, by the number of products and their rows */
+		std::map<std::string, int> c;
+		for (const Join &J : joins) {
+			std::string k = std::to_string(J.steps.size()) + " products (" + ggml_type_name(J.type) + ", K " + std::to_string(J.K) + ", rows";
+			for (int32_t q : J.params) k += " " + std::to_string(p->steps[q].dims[0]);
+			c[k + ")"]++;
+		}
+		for (auto &e : c) fprintf(stderr, "joined %3d x %s\n", e.second, e.first.c_str());
+	}
+}
+
 bool Tr::step(uint32_t i)
 {
 	const sk_step &s = p->steps[i];
@@ -2061,6 +2131,14 @@ bool Tr::step(uint32_t i)
 				                                                                                                * their own results, which ggml-cuda fuses into them */
 				if ((r = runs(glu(a->src[0], b->src[0])))) { r = shaped(r, ne); break; }
 			}
+			if (a->op == GGML_OP_MUL_MAT && b->op == GGML_OP_MUL_MAT && a->src[1] == b->src[1] && a->ne[1] == 1 && !check) {
+				/* (round 83) the gate and up products of one row: ggml-cuda runs them with their GLU as one kernel, unless the GLU's result lies
+				 * in memory that held the products' activation (a fused kernel may not write what it reads). Where ggml's allocator put the
+				 * result there (after the join of other products changed the layout: 24 of q08's MLPs), the three kernels ran: the
+				 * activation kept for the whole graph (a row) */
+				ggml_tensor *x = a->src[1];
+				ggml_set_output(x->view_src ? x->view_src : x);
+			}
 			if (a->type == gtype(dt) && b->type == gtype(dt)) r = runs(glu(cont(a), cont(b)));
 			if (!r) r = as_dt(glu(f32(cont(a)), f32(cont(b))), dt);
 			break;
@@ -2254,6 +2332,46 @@ bool Tr::step(uint32_t i)
 		break;
 	}
 	case SKOP_MATMUL: {
+		if (auto jt = join_of.find(i); jt != join_of.end()) {   /* one of joined products: its rows of the one product */
+			Join &J = joins[jt->second];
+			ggml_tensor *x = O(0).t;
+			if (!x) return no("a joined product's activation is not made");
+			if (!J.r) {
+				struct Part { const uint8_t *b; int64_t n; int dt; };   /* (a weight's bytes, its elements, its dtype: Float32, or narrow widened when joined) */
+				std::vector<Part> parts;
+				for (int32_t q : J.params) parts.push_back({ check ? nullptr : param_bytes(p, q), J.K * p->steps[q].dims[0], p->steps[q].dtype });
+				if (!check) for (auto &pt : parts) if (!pt.b) return no("a joined product's weight is not in host memory");
+				int64_t wne[4] = { J.K, J.N, 1, 1 };
+				std::string key = std::string("join:") + ggml_type_name(J.type);
+				for (auto &pt : parts) { char b[24]; snprintf(b, sizeof b, ":%p", (const void *)pt.b); key += b; }
+				HostFill f;
+				if (!check && !have_weight(J.type, wne, key)) f = [parts, type = J.type](uint8_t *d) {
+					size_t o = 0;
+					for (const Part &pt : parts) {
+						if (type != GGML_TYPE_F32 || pt.dt == SK_FLOAT32) { size_t nb = (size_t)pt.n * ggml_type_size(type); memcpy(d + o, pt.b, nb); o += nb; continue; }
+						float *y = (float *)(d + o);
+						par_for(pt.n, 4096, [&](int64_t lo, int64_t hi) {
+							if (pt.dt == SK_FLOAT16) ggml_fp16_to_fp32_row((const ggml_fp16_t *)pt.b + lo, y + lo, hi - lo);
+							else ggml_bf16_to_fp32_row((const ggml_bf16_t *)pt.b + lo, y + lo, hi - lo);
+						});
+						o += (size_t)pt.n * 4;
+					}
+				};
+				ggml_tensor *W = host_weight(J.type, wne, std::move(f), key);
+				ggml_tensor *xa = f32(cont(x));
+				xa = ggml_reshape_2d(g, xa, J.K, ggml_nelements(xa) / J.K);
+				/* (exact where the separate products would be: Float32 weights, several rows, a precision above the device's batched products') */
+				const bool ex = J.type == GGML_TYPE_F32 && xa->ne[1] > 1 && J.prec > prod_prec && (prod_prec == SK_PRECISION_HIGH || (chunk_rows && J.prec >= SK_PRECISION_HIGH));
+				if (ex) J.r = mul_mat_exact(W, xa);
+				else { J.r = ggml_mul_mat(g, bindable(W), bindable(xa)); ggml_mul_mat_set_prec(J.r, GGML_PREC_F32); }
+			}
+			size_t m = 0;
+			while (J.steps[m] != i) m++;
+			const int64_t n = p->steps[J.params[m]].dims[0];
+			ggml_tensor *view = ggml_view_2d(g, J.r, n, J.r->ne[1], J.r->nb[1], (size_t)J.off[m] * ggml_element_size(J.r));
+			r = as_dt(shaped(view, ne), dt);
+			break;
+		}
 		const sk_step &a = p->steps[s.operands[0]], &bs = p->steps[s.operands[1]];
 		/* Float32 products at a precision above the device's batched products' (product_class()): 'highest' where those are 'high' by three
 		 * products (mul_mat_exact()); 'high' and 'highest' where they are less, in parts of the rows its Float32 kernels take (mul_mat_rows()) */
@@ -3670,6 +3788,7 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 	for (uint32_t i = 0; i < p->nsteps; i++) for (uint32_t j = 0; j < p->steps[i].noperands; j++) if (p->steps[i].operands[j] >= 0) tr.uses[p->steps[i].operands[j]]++;
 	for (uint32_t k = 0; k < p->noutputs; k++) tr.uses[p->outputs[k]]++;
 	tr.res.resize(p->nsteps);
+	if (!getenv("SKEIN_GGML_NO_JOIN")) tr.join_products();
 	std::map<std::string, size_t> per_op;
 	std::map<ggml_tensor *, uint32_t> made_by;
 	ggml_tensor *last_seen = nullptr;
@@ -4914,7 +5033,7 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 "}", nodes, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes);
+	snprintf(buf, n, "{\"nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d}", nodes, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined);
 }
 
 void g_free(void *, void *plan) { DevLock dl(((Plan *)plan)->dev); std::lock_guard<std::recursive_mutex> lk(g_mu); delete (Plan *)plan; }
