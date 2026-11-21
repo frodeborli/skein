@@ -4491,16 +4491,15 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		bool same_pairs = want.size() == pl->state_pairs.size();
 		for (size_t q = 0; q < want.size() && same_pairs; q++) same_pairs = want[q].out == pl->state_pairs[q].out && want[q].in == pl->state_pairs[q].in;
 		if (!same_pairs) {
-			for (OutSpec &o : pl->outs) if (o.into && o.t->op == GGML_OP_CPY && o.t->src[1] == o.into) { o.t->op = GGML_OP_CONT; o.t->src[1] = nullptr; o.t->flags = o.into_flags; }
+			for (OutSpec &o : pl->outs) if (o.into && o.t->src[1] == o.into) { o.t->op = GGML_OP_CONT; o.t->src[1] = nullptr; o.t->flags = o.into_flags; }
 			pl->state_pairs = want;
 			writes_after_reads(pl->gf, &pl->state_pairs);
-			/* (round 84) a state of gated_delta_net computed in place by a contiguous copy: ggml's copy into a view of the input's memory, the
-			 * same work, the form ggml-cuda fuses into the gated_delta_net that makes the state (it writes it there itself; the copy was a 1 MB
+			/* (round 84) a state computed in place by a contiguous copy: ggml's copy into a view of the input's memory, the same work, the
+			 * form a backend fuses into the node that makes the state (ggml-cuda's gated_delta_net writes it there itself; the copy was a 1 MB
 			 * memcpy per layer of Qwen3.5-0.8B, 18 of them per token). Its view follows the node's memory at every run */
 			if (!pl->own_ops) for (const Plan::StatePair &sp : pl->state_pairs) {
 				if (!sp.ok || sp.out->op != GGML_OP_CONT || !ggml_is_contiguous(sp.out)) continue;
 				ggml_tensor *src = sp.out->src[0], *prod = src->view_src ? src->view_src : src;
-				if (prod->op != GGML_OP_GATED_DELTA_NET) continue;   /* (the copy ggml-cuda fuses; as a copy of other states, a KV cache, ggml-vulkan computed other logits in skein-std's SplitTest: open) */
 				bool conv = false;
 				for (OutSpec &o : pl->outs) {
 					if (o.t != sp.out || o.no_into) continue;
@@ -4604,7 +4603,13 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			}
 		}
 		pl->placed_known = true;
-	} else if (!same) for (ggml_tensor *t : pl->placed) { t->data = nullptr; t->buffer = nullptr; }
+	} else if (!same) {
+		/* (round 84) not a tensor bound to memory of its own this run (a result computed in its destination, a state in place): cleared, it
+		 * was placed in the graph's memory again and computed there, its binding lost (copied out after the run while it stayed an output of
+		 * the graph; as ggml's copy into the input's memory, not an output, its memory was reused first: other logits on ggml-vulkan) */
+		std::unordered_set<const ggml_tensor *> kept(bound.begin(), bound.end());
+		for (ggml_tensor *t : pl->placed) if (!kept.count(t)) { t->data = nullptr; t->buffer = nullptr; }
+	}
 	if (!same && !ggml_gallocr_alloc_graph(pl->alloc->ga, pl->gf)) {
 		pl->alloc->last = nullptr;
 		for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
