@@ -191,6 +191,10 @@ struct sk_graph {
 	std::vector<std::string> last_placed_names;
 	std::shared_ptr<sk::BatchInfo> batch;      /* batch_info(): computed on first use */
 	std::shared_ptr<sk::Batcher> batcher;      /* run.cpp: dynamic batching of concurrent runs */
+	std::mutex bp_mu;                          /* (round 85) batch_policy()'s last answer, by the options it was resolved from */
+	std::string bp_key;
+	int64_t bp_rows = 0, bp_tokens = 0;
+	bool bp_on = false;
 	std::shared_ptr<sk::Pipeline> pipeline;    /* run.cpp: the stages its batched calls go through (made at the first) */
 	bool batch_member = false;                 /* a graph that runs coalesced calls (it is not batched again) */
 	std::shared_ptr<sk::GraphConfig> config = std::make_shared<sk::GraphConfig>();   /* sk_graph_config(): shared with the graphs it runs internally */

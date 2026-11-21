@@ -80,6 +80,23 @@ Round 84 (decode host time and copies, Qwen3.5-0.8B F16 on the 3090, the same se
 - Where llama.cpp is faster on ggml: the GPU work is the same; the host time is about 350 us a token against llama-bench's 216. llama-bench samples nothing; llama.cpp's own greedy generation (llama-cli --temp 0, 271 tok/s) is slower than Skein's 302, because it reads 993 KB of logits a token and samples on the CPU (826 us). The remaining lever is overlap: queue token n+1 while token n runs (the next token fed on the device), a Generator design change.
 - Batched decode through fibers (docs/benchmarks/qwen35-0.8b-3090.md): q08 at B = 32 797 -> 1,250 tok/s (llama.cpp TG 2,443, vLLM 6,531); 27B Q4_K_M at B = 8 123.8 (round 31) -> 157.3 (llama.cpp now 222.1). Products of 17 to 64 rows of Float16 weights in parts of 16 on ggml-cuda, one flash attention over gathered slots, cheaper argmax and IsNan, REPEAT for a concat of one operand, and the batcher's compatibility check made once per call. Open: about 260 us of host time a row a step (two sk_runs a call through the project pipeline, an eventfd a call), and the gated-delta states' gather and write-back.
 
+Round 85 (performance, Qwen3.5-0.8B F16 on the 3090; the numbers in docs/benchmarks/qwen35-0.8b-3090.md):
+- Batched gated-delta states advance where they sit in the slot pool (plugins/ggml/gdn_slots.cu: ggml-cuda's kernel with the slots as indices, built with its -use_fast_math; bit-equal to the gather/set_rows path, tests/ggml/gdn_slots.phpt). Argmax in one pass of an own kernel on ggml-cuda, its NaN rows from the same pass (skein-std's IsNan form recognised; near misses tested). Host-read set_rows indices checked on the host; batch_policy() resolved once per set of options; a queued call's name map reused.
+- Open: Argmax as a named operation of libskein (instead of the recognised std spelling); the convolution states of a slot pool are still gathered and written back.
+
+Design for a later round: the batched per-call host path (round 85 measured about 127 us a call in pipe_start at B = 32, a fiber per sequence). The user model stays one fiber per sequence: the per-call work cut to what a row needs.
+- The policy, the composition and the name map resolved once per plan or queue head, not per call (round 85 did batch_policy and the name map).
+- The pipeline's job, piece and member job collapsed for a single-stage pipeline into one queued call that keeps the lease semantics (one lease per coalesced run, waiting for its lease as now).
+- Completion channels pooled (eventfds reused, drained on reuse), and the extension's PHP stream for a call's channel reused instead of made per call.
+- Binding names borrowed from the caller for the call's life instead of copied twice.
+
+Design for a later round: Generator overlap, single stream (expected: the host gap per token, about 0.35 of 3.3 ms).
+- The plugin's run_plan split into an enqueue half (bind, upload on the stream, launch, queue the result copies, record an event) and a finish half (wait on the event, hand over the results); the worker runs enqueue(n + 1) before finish(n). A job state between enqueued and finished in the core.
+- Outputs double-buffered (the top-k host buffers of run n stay bound until finish(n)).
+- The next token fed on the device: the top-k index (or argmax) output bound to the next run's token input; the embedding table on the device where the memory budget allows (a general rule from the budget: the 27B keeps its host table).
+- Sampling on the device as well: from the top-k candidates with a counter-based generator (Philox, the sequence's seed and its position), so temperature above 0 keeps the overlap. Not bit-equal to today's host sampler; a fixed seed gives the same tokens on every run.
+- Greedy results the same tokens as today (top-k index 0 is argmax's first index).
+
 ## Training
 
 [README-PHP.md, "Gradients and training"](README-PHP.md#gradients-and-training) covers training.

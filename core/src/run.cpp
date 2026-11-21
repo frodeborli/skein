@@ -130,6 +130,8 @@ struct Batcher {
 	std::map<std::string, sk_graph *> graphs;   /* per composition (outputs, rows per call): the graph that runs the calls as one (held) */
 	int64_t max_rows = 8;              /* rows per run (policy max_batch) */
 	int64_t max_tokens = 0;            /* tokens per run (policy max_batch_tokens; 0: no cap) */
+	std::vector<std::string> bix_names;   /* (round 85) the last queued call's binding names, and its bix */
+	std::vector<int> bix;
 	uint64_t runs = 0, calls = 0;      /* coalesced runs and the calls they ran (stats) */
 	uint64_t passes = 0, rows_run = 0; /* every run of the graph's batched calls (coalesced or alone) and their rows (stats: a pipeline stage's passes) */
 	int64_t owed = 0;                  /* calls of runs whose callers have not taken their results: no run starts until they have (a caller that takes
@@ -1441,11 +1443,13 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 					j->tokens = call_tokens(g, bs, rows);
 					j->bnames.reserve(ninputs);
 					for (size_t i = 0; i < ninputs; i++) { j->bnames.push_back(inputs[i].name); j->binds.push_back(inputs[i]); j->binds.back().name = j->bnames.back().c_str(); }
-					{
+					if (hold->bix_names == j->bnames) j->bix = hold->bix;   /* (round 85: the same bindings as the last call, as a Generator's are: its map again) */
+					else {
 						std::unordered_map<std::string_view, int> at;
 						for (size_t i = 0; i < j->bnames.size(); i++) at.emplace(j->bnames[i], (int)i);
 						j->bix.assign(g->ins.size(), -1);
 						for (size_t i = 0; i < g->ins.size(); i++) { auto it = at.find(g->in_names[i]); if (it != at.end()) j->bix[i] = it->second; }
+						hold->bix_names = j->bnames; hold->bix = j->bix;
 					}
 					register_job(g->ctx, j);
 					hold->q.push_back(j);

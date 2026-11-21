@@ -786,11 +786,20 @@ std::vector<std::string> graph_options(const sk_graph *g)
 bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens, int stage, const char *device)
 {
 	std::vector<std::string> po = graph_options(g);   /* (with its stage's settings) */
+	std::string key;   /* (round 85: resolved once per set of options, not at every call; stage and device are not read: graph_options() has them) */
+	for (const std::string &o : po) { key += o; key += '\n'; }
+	{
+		std::lock_guard<std::mutex> l(g->bp_mu);
+		if (!g->bp_key.empty() && g->bp_key == key) { *max_rows = g->bp_rows; if (max_tokens) *max_tokens = g->bp_tokens; return g->bp_on; }
+	}
 	Policy pol;
 	if (!resolve_policy(g->ctx, po, pol)) { clear_error(); return false; }
 	*max_rows = pol.max_batch;
 	if (max_tokens) *max_tokens = pol.max_batch_tokens;
-	return pol.batching == 0 && !pol.det;
+	const bool on = pol.batching == 0 && !pol.det;
+	std::lock_guard<std::mutex> l(g->bp_mu);
+	g->bp_key = key.empty() ? std::string("\n") : key; g->bp_rows = pol.max_batch; g->bp_tokens = pol.max_batch_tokens; g->bp_on = on;
+	return on;
 }
 
 static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol, const ShapeCtx *sc = nullptr);
