@@ -60,7 +60,12 @@ inline FileMap *map_file(const std::string &path)
 
 	if (fd < 0) return nullptr;
 	if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return nullptr; }
-	MapKey key{ (uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_size, (int64_t)st.st_mtim.tv_sec, (int64_t)st.st_mtim.tv_nsec };
+#ifdef __APPLE__
+	const struct timespec mt = st.st_mtimespec;
+#else
+	const struct timespec mt = st.st_mtim;
+#endif
+	MapKey key{ (uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_size, (int64_t)mt.tv_sec, (int64_t)mt.tv_nsec };
 	MapRegistry &r = map_registry();
 	{   /* a live mapping of the same file: shared (one whose last holder is letting it go is not: rc 0) */
 		std::lock_guard<std::mutex> g(r.mu);
