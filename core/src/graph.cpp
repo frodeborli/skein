@@ -783,8 +783,23 @@ std::vector<std::string> graph_options(const sk_graph *g)
 
 /* how sk_run batches g's runs: coalescing on (batching 'dynamic' and not deterministic: a run's numerics would depend on its company), rows and tokens
  * per run: the graph's settings, then what is configured for its stage `stage` (its index, or its device) */
+std::atomic<uint64_t> settings_gen{1};
+
+/* (round 88) the generation of the settings a graph's options are made of, 0 when they are not only those (a placed graph's options carry its
+ * project's budgets) */
+static uint64_t options_gen(const sk_graph *g)
+{
+	int st = g->stage >= 0 ? g->stage : placement_requested(g->options) ? -1 : 0;
+	return st < 0 ? 0 : settings_gen.load() * 1000003u + selection_gen.load() + 1;
+}
+
 bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens, int stage, const char *device)
 {
+	const uint64_t gen = options_gen(g);
+	if (gen) {
+		std::lock_guard<std::mutex> l(g->bp_mu);
+		if (g->bp_gen == gen) { *max_rows = g->bp_rows; if (max_tokens) *max_tokens = g->bp_tokens; return g->bp_on; }
+	}
 	std::vector<std::string> po = graph_options(g);   /* (with its stage's settings) */
 	std::string key;   /* (round 85: resolved once per set of options, not at every call; stage and device are not read: graph_options() has them) */
 	for (const std::string &o : po) { key += o; key += '\n'; }
@@ -798,7 +813,7 @@ bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens, int stage
 	if (max_tokens) *max_tokens = pol.max_batch_tokens;
 	const bool on = pol.batching == 0 && !pol.det;
 	std::lock_guard<std::mutex> l(g->bp_mu);
-	g->bp_key = key.empty() ? std::string("\n") : key; g->bp_rows = pol.max_batch; g->bp_tokens = pol.max_batch_tokens; g->bp_on = on;
+	g->bp_key = key.empty() ? std::string("\n") : key; g->bp_rows = pol.max_batch; g->bp_tokens = pol.max_batch_tokens; g->bp_on = on; g->bp_gen = gen;
 	return on;
 }
 
@@ -1481,11 +1496,14 @@ static void memo_key(const std::vector<const DLManagedTensorVersioned *> &ins, s
 
 static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bindings, size_t nb, RunPrep &rp);
 
-static std::string policy_key_of(sk_graph *g, bool *ok)
+static std::string policy_key_of(sk_graph *g, bool *ok)   /* (g->mu held) */
 {
+	const uint64_t gen = options_gen(g);
+	if (gen && g->pk_gen == gen) { *ok = true; return g->pk; }
 	std::vector<std::string> po = graph_options(g);
 	Policy pol;
 	*ok = resolve_policy(g->ctx, po, pol);
+	if (*ok && gen) { g->pk = pol.key(); g->pk_gen = gen; }
 	return *ok ? pol.key() : std::string();
 }
 
@@ -2422,6 +2440,7 @@ SK_API sk_status sk_graph_config(sk_graph *g, const char *const *kv, size_t n)
 		if (!it.val.empty() && it.val != "default") v.push_back(it.key + "=" + it.val);
 		if (!it.stage.empty() && v.empty()) g->config->stage.erase(it.stage);
 	}
+	sk::settings_gen++;
 	return SK_OK;
 }
 

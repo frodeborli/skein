@@ -94,6 +94,7 @@ ZEND_BEGIN_MODULE_GLOBALS(skein)
 	                                      * stack: fibers enter and leave their waiters in any order (a saved-and-restored pointer left a fiber marked that had
 	                                      * left; a later fiber at its address then ran every compute() synchronously: the chat server's calls stopped coalescing) */
 	uint32_t n_in_waiter, cap_in_waiter;
+	HashTable *job_streams;              /* (round 88, Linux) a PHP stream per job waitable (libskein's eventfds stay open, numbers name the same one): fd -> stream */
 	bool ready;
 	/* Skein\eager(): the backend (NULL: off) and its options; the inputs' values (an array of Tensors) and their bindings; the generation */
 	zend_string *eager_backend;

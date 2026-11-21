@@ -589,7 +589,7 @@ final class Generator
         try {
             // a sequence's own inputs and outputs are small and stay in host memory: reading a device tensor would wait for the run in flight (another
             // sequence's), and the sequences would take turns instead of coalescing
-            $seq = (object)['position' => 0, 'slotT' => self::scalar($slot), 'posT' => self::scalar(0), 'nextT' => self::scalar(0), 'topV' => null, 'topI' => null, 'logitsT' => null];
+            $seq = (object)['position' => 0, 'slotT' => self::scalar($slot), 'posT' => self::scalar(0), 'nextT' => self::scalar(0), 'topV' => null, 'topI' => null, 'logitsT' => null, 'into' => []];
             if ($this->sampleK > 0) {
                 $seq->topV = (new Buffer(4 * $this->sampleK))->view(DType::Float32, [1, $this->sampleK]);
                 $seq->topI = (new Buffer(8 * $this->sampleK))->view(DType::Int64, [1, $this->sampleK]);
@@ -636,28 +636,44 @@ final class Generator
         if ($seq->position + $n > $this->maxLen) {
             throw new \OverflowException("The context of {$this->maxLen} tokens is full: reset() the Generator, or make it with a larger maxLen (its second argument)");
         }
-        $seq->posT = self::scalar($seq->position);
-        $inputs = ['positions' => $seq->posT, 'slots' => $seq->slotT] + $this->state;
-        if ($this->embedInGraph) {
-            $inputs['tokens'] = Buffer::fromString(pack('q*', ...$tokens))->view(DType::Int64, [1, $n]);
+        // (round 88) a sequence's inputs and destinations are made once and its scalars written in place: per call only what a row needs (a batched decode
+        // built two arrays of about 50 states and three tensors per token)
+        $seq->posT[0] = $seq->position;
+        if ($this->embedInGraph && $n === 1) {
+            if (!isset($seq->ins)) {
+                $tok = new Buffer(8);
+                $seq->tokFlat = $tok->view(DType::Int64, [1]);
+                $seq->ins = ['positions' => $seq->posT, 'slots' => $seq->slotT, 'tokens' => $tok->view(DType::Int64, [1, 1])] + $this->state;
+            }
+            $seq->tokFlat[0] = $tokens[0];
+            $inputs = $seq->ins;
         } else {
-            $rows = $this->model->weights->rows($this->model->embeddingTable(), $tokens, [1, $n, $this->model->hiddenSize()]);
-            if ($rows->dtype !== $this->model->dtype) $rows = \Skein\internal\reference()->compute(new Graph(['e' => new Cast($rows, $this->model->dtype)]))[0];
-            $inputs['embeds'] = $rows;
+            $inputs = ['positions' => $seq->posT, 'slots' => $seq->slotT] + $this->state;
+            if ($this->embedInGraph) {
+                $inputs['tokens'] = Buffer::fromString(pack('q*', ...$tokens))->view(DType::Int64, [1, $n]);
+            } else {
+                $rows = $this->model->weights->rows($this->model->embeddingTable(), $tokens, [1, $n, $this->model->hiddenSize()]);
+                if ($rows->dtype !== $this->model->dtype) $rows = \Skein\internal\reference()->compute(new Graph(['e' => new Cast($rows, $this->model->dtype)]))[0];
+                $inputs['embeds'] = $rows;
+            }
         }
-        $into = [];
-        foreach ($this->state as $k => $t) {
-            $into["out.$k"] = $t;   // (the pools are written in place: every sequence's runs write into the same tensors)
+        if (!isset($seq->into[$want])) {
+            $into = [];
+            foreach ($this->state as $k => $t) {
+                $into["out.$k"] = $t;   // (the pools are written in place: every sequence's runs write into the same tensors)
+            }
+            if ($want === 'top') {
+                $into['top.values'] = $seq->topV;
+                $into['top.indices'] = $seq->topI;
+            } elseif ($want === 'logits') {
+                $seq->logitsT ??= (new Buffer(4 * $this->model->vocabSize()))->view(DType::Float32, [1, $this->model->vocabSize()]);
+                $into['logits'] = $seq->logitsT;
+            } else {
+                $into['next'] = $seq->nextT;
+            }
+            $seq->into[$want] = $into;
         }
-        if ($want === 'top') {
-            $into['top.values'] = $seq->topV;
-            $into['top.indices'] = $seq->topI;
-        } elseif ($want === 'logits') {
-            $seq->logitsT ??= (new Buffer(4 * $this->model->vocabSize()))->view(DType::Float32, [1, $this->model->vocabSize()]);
-            $into['logits'] = $seq->logitsT;
-        } else {
-            $into['next'] = $seq->nextT;
-        }
+        $into = $seq->into[$want];
         $this->project->computeInto($this->graph, $into, $inputs);
         $seq->position += $n;
         return $want === 'next' ? (int)$seq->nextT[0] : 0;

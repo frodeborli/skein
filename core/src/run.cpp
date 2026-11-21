@@ -94,6 +94,7 @@ struct sk_job {
 	bool queued = false;               /* a call that waits to run with others (its results come from `parent`) */
 	bool owes = false;                 /* a call of a run of a batcher whose results its caller has not taken yet (Batcher::owed) */
 	std::vector<uint32_t> req;
+	std::string bname_buf;             /* (round 88) a queued call's binding names, each ended by a NUL (binds[i].name points into it) */
 	std::vector<std::string> bnames;   /* its bindings (the tensors are the caller's, borrowed until the job ends) */
 	std::vector<sk_binding> binds;
 	std::vector<int> bix;              /* per input of the graph: its place in binds, or -1 (made once: a launch looks up every input of every call) */
@@ -130,7 +131,9 @@ struct Batcher {
 	std::map<std::string, sk_graph *> graphs;   /* per composition (outputs, rows per call): the graph that runs the calls as one (held) */
 	int64_t max_rows = 8;              /* rows per run (policy max_batch) */
 	int64_t max_tokens = 0;            /* tokens per run (policy max_batch_tokens; 0: no cap) */
-	std::vector<std::string> bix_names;   /* (round 85) the last queued call's binding names, and its bix */
+	std::vector<std::deque<std::string>> renamed;   /* (round 88) per input of the graph, its name in a composed run per call: "<name>#<m>" (a deque: the
+	                                                 * names of runs in flight stay where they are) */
+	std::string bix_buf;               /* (round 85, 88) the last queued call's binding names (bname_buf), and its bix */
 	std::vector<int> bix;
 	uint64_t runs = 0, calls = 0;      /* coalesced runs and the calls they ran (stats) */
 	uint64_t passes = 0, rows_run = 0; /* every run of the graph's batched calls (coalesced or alone) and their rows (stats: a pipeline stage's passes) */
@@ -179,7 +182,8 @@ static void chan_give_back(int fd)
 	while (read(fd, &v, sizeof v) > 0) {}
 	std::lock_guard<std::mutex> l(chan_pool_mu);
 	if (chan_pool_pid != my_pid()) { chan_pool.clear(); chan_pool_pid = my_pid(); }   /* (a forked child: the parent's are not its to reuse) */
-	if (chan_pool.size() < 256) chan_pool.push_back(fd); else close(fd);
+	chan_pool.push_back(fd);   /* (round 88: never closed, so that a handle number names the same eventfd for the life of the process: skein.h, sk_job_waitable;
+	                            * the pool is as large as the most jobs at once) */
 }
 #endif
 
@@ -689,9 +693,7 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	}
 	/* the bindings: per call its batched inputs (renamed), the shared ones of the first call */
 	const BatchInfo &bi = batch_info(g);
-	std::vector<std::string> nm;
 	std::vector<sk_binding> binds;
-	nm.reserve(g->ins.size() * ms.size());
 	if (ms.size() == 1) binds = ms[0]->binds;
 	else for (size_t i = 0; i < g->ins.size(); i++) {
 		if (bi.in_axis[i] < 0) {
@@ -699,11 +701,13 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 			if (x) binds.push_back(*x);
 			continue;
 		}
+		if (b->renamed.size() < g->ins.size()) b->renamed.resize(g->ins.size());
+		std::deque<std::string> &rn = b->renamed[i];
+		while (rn.size() < ms.size()) rn.push_back(g->in_names[i] + "#" + std::to_string(rn.size()));   /* (round 88: made once, not per launch) */
 		for (size_t m = 0; m < ms.size(); m++) {
 			const sk_binding *x = job_binding(ms[m], i);
-			nm.push_back(g->in_names[i] + "#" + std::to_string(m));
 			sk_binding bd = *x;
-			bd.name = nm.back().c_str();
+			bd.name = rn[m].c_str();
 			binds.push_back(bd);
 		}
 	}
@@ -1366,10 +1370,13 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	*out = nullptr;
 	HintScope hs(g->ctx);
 	if (opts && opts->noutputs) {
+		std::lock_guard<std::mutex> l(g->out_ix_mu);
+		if (g->out_ix.empty()) for (uint32_t k = g->out_names.size(); k-- > 0;) g->out_ix[g->out_names[k]] = k;   /* (the first of a name, as the search found) */
+		req.reserve(opts->noutputs);
 		for (size_t i = 0; i < opts->noutputs; i++) {
-			bool found = false;
-			for (uint32_t k = 0; k < g->out_names.size(); k++) if (g->out_names[k] == opts->outputs[i]) { req.push_back(k); found = true; break; }
-			if (!found) return fail(SK_E_VALUE, "Unknown output '%s'", opts->outputs[i]);
+			auto it = opts->outputs[i] ? g->out_ix.find(opts->outputs[i]) : g->out_ix.end();
+			if (it == g->out_ix.end()) return fail(SK_E_VALUE, "Unknown output '%s'", opts->outputs[i] ? opts->outputs[i] : "(null)");
+			req.push_back(it->second);
 		}
 	} else {
 		for (uint32_t k = 0; k < g->outs.size(); k++) req.push_back(k);
@@ -1496,24 +1503,30 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 					j->req = req;
 					j->rows = rows;
 					j->tokens = call_tokens(g, bs, rows);
-					j->bnames.reserve(ninputs);
-					for (size_t i = 0; i < ninputs; i++) { j->bnames.push_back(inputs[i].name); j->binds.push_back(inputs[i]); j->binds.back().name = j->bnames.back().c_str(); }
-					if (hold->bix_names == j->bnames) j->bix = hold->bix;   /* (round 85: the same bindings as the last call, as a Generator's are: its map again) */
+					/* (round 88) the names in one buffer of the job's, NUL after each: one allocation a call, not one a name (about 50 of a slot decode's) */
+					size_t nb = 0;
+					for (size_t i = 0; i < ninputs; i++) nb += strlen(inputs[i].name) + 1;
+					j->bname_buf.reserve(nb);
+					for (size_t i = 0; i < ninputs; i++) j->bname_buf.append(inputs[i].name, strlen(inputs[i].name) + 1);
+					j->binds.assign(inputs, inputs + ninputs);
+					for (size_t i = 0, at = 0; i < ninputs; i++) { j->binds[i].name = j->bname_buf.data() + at; at += strlen(j->binds[i].name) + 1; }
+					if (hold->bix_buf == j->bname_buf) j->bix = hold->bix;   /* (round 85: the same bindings as the last call, as a Generator's are: its map again) */
 					else {
 						std::unordered_map<std::string_view, int> at;
-						for (size_t i = 0; i < j->bnames.size(); i++) at.emplace(j->bnames[i], (int)i);
+						for (size_t i = 0; i < ninputs; i++) at.emplace(j->binds[i].name, (int)i);
 						j->bix.assign(g->ins.size(), -1);
 						for (size_t i = 0; i < g->ins.size(); i++) { auto it = at.find(g->in_names[i]); if (it != at.end()) j->bix[i] = it->second; }
-						hold->bix_names = j->bnames; hold->bix = j->bix;
+						hold->bix_buf = j->bname_buf; hold->bix = j->bix;
 					}
 					register_job(g->ctx, j);
 					hold->q.push_back(j);
-					if (!hold->busy && hold->owed > 0) {   /* (owed calls hold the device back: a full pass goes all the same, from its first caller's poll) */
+					*out = j;
+					if (!hold->busy && hold->owed > 0) {   /* (owed calls hold the device back: a full pass goes all the same) */
 						int64_t n = 0;
 						for (sk_job *q : hold->q) n += q->rows;
-						if (n >= hold->max_rows) chan_signal(hold->q.front());
+						if (n >= hold->max_rows) launch(g, hold);   /* (round 88: from the call that fills it, here; before, its first caller's poll started it, a turn of
+						                                            * the caller's event loop later) */
 					}
-					*out = j;
 					return SK_OK;
 				}
 			}

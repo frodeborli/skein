@@ -8,6 +8,7 @@
 #include <map>
 #include <functional>
 #include <unordered_map>
+#include <string_view>
 
 namespace sk {
 
@@ -196,6 +197,11 @@ struct sk_graph {
 	std::string bp_key;
 	int64_t bp_rows = 0, bp_tokens = 0;
 	bool bp_on = false;
+	uint64_t bp_gen = 0, pk_gen = 0;           /* (round 88) the settings generation of bp_* and pk (settings_gen + selection_gen; 0: none): a graph that is not
+	                                            * placed reads them without making its options again (two vectors of strings a call) */
+	std::string pk;                            /* its policy's key (graph.cpp: policy_key_of) */
+	std::mutex out_ix_mu;                      /* (round 88) out_names by name (sk_run: the outputs asked for, found without comparing every name) */
+	std::unordered_map<std::string_view, uint32_t> out_ix;
 	std::shared_ptr<sk::Pipeline> pipeline;    /* run.cpp: the stages its batched calls go through (made at the first) */
 	bool batch_member = false;                 /* a graph that runs coalesced calls (it is not batched again) */
 	std::shared_ptr<sk::GraphConfig> config = std::make_shared<sk::GraphConfig>();   /* sk_graph_config(): shared with the graphs it runs internally */
@@ -259,6 +265,8 @@ bool project_make_room(sk_graph *g);       /* a compile ran out of device memory
 std::string project_caps(const sk_graph *g);
 std::string project_cache(const sk_graph *g);   /* an explicit project's own cache directory ("": none) */
 std::vector<std::string> project_policy(const sk_graph *g);
+/* (round 88) bumped by every change of a project's or a graph's settings (sk_project_set_setting, sk_graph_config) */
+extern std::atomic<uint64_t> settings_gen;
 void devices_rpc_env();                   /* SKEIN_DEVICES' rpc:// servers into SKEIN_GGML_RPC, before the plugins load */   /* the policy settings of the project g runs in, "key=value" (round 60) */
 
 /* placement (placement.cpp) */

@@ -1640,6 +1640,7 @@ static sk_status set_setting(sk_project *p, const std::string &k, const std::str
 	if (canon.empty()) p->settings.erase(k); else p->settings[k] = { canon, source };
 	p->policy.clear();
 	for (auto &e : p->settings) if (is_policy_setting(e.first)) p->policy.push_back(e.first + "=" + e.second.value);
+	sk::settings_gen++;
 	return SK_OK;
 }
 

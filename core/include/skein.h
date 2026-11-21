@@ -686,6 +686,9 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 
 typedef enum sk_job_state { SK_JOB_RUNNING, SK_JOB_NEEDS_HOST, SK_JOB_DONE, SK_JOB_FAILED, SK_JOB_CANCELLED } sk_job_state;
 
+/* The job's waitable: readable when it wants attention. On Linux it is an eventfd that libskein keeps open for the life of the process (reused,
+ * drained, by later jobs): a handle number names the same eventfd every time it is given, so a binding may keep its own handle over it (the PHP
+ * extension keeps one stream per number). Elsewhere it is a pipe of the job's own, closed with the job. */
 SK_API sk_status sk_job_waitable(sk_job *job, sk_waitable *out);
 /* Pump: on the binding's thread, run pending host work (callbacks), drain the waitable, return the state. Never blocks. */
 SK_API sk_status sk_job_poll(sk_job *job, sk_job_state *state);

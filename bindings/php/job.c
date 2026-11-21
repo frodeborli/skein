@@ -44,19 +44,16 @@ void ps_job_rshutdown(void)
 {
 	zval_ptr_dtor(&PSG(waiter));
 	ZVAL_UNDEF(&PSG(waiter));
+	if (PSG(job_streams)) { zend_hash_destroy(PSG(job_streams)); FREE_HASHTABLE(PSG(job_streams)); PSG(job_streams) = NULL; }
 	if (PSG(in_waiter)) efree(PSG(in_waiter));
 	PSG(in_waiter) = NULL;
 	PSG(n_in_waiter) = PSG(cap_in_waiter) = 0;
 }
 
-static php_stream *job_stream(sk_job *job)
+static php_stream *job_stream_new(int handle)
 {
-	sk_waitable w;
 	php_stream *s;
-	int d;
-
-	if (sk_job_waitable(job, &w) != SK_OK) return NULL;
-	d = dup((int)w.handle);
+	int d = dup(handle);
 	if (d < 0) return NULL;
 	fcntl(d, F_SETFD, FD_CLOEXEC);
 	s = php_stream_fopen_from_fd(d, "r", NULL);
@@ -65,19 +62,41 @@ static php_stream *job_stream(sk_job *job)
 	return s;
 }
 
+/* the job's stream into *out (a new reference); false when there is none. On Linux one per eventfd for the request (round 88: a stream made and
+ * closed per call was dup, fcntl, fstat and close a row of a batched decode); a stream its waiter closed is made anew */
+static bool job_stream(sk_job *job, zval *out)
+{
+	sk_waitable w;
+	php_stream *s;
+
+	if (sk_job_waitable(job, &w) != SK_OK) return false;
+#ifdef __linux__
+	if (!PSG(job_streams)) { ALLOC_HASHTABLE(PSG(job_streams)); zend_hash_init(PSG(job_streams), 16, NULL, ZVAL_PTR_DTOR, 0); }
+	zval *z = zend_hash_index_find(PSG(job_streams), (zend_ulong)w.handle);
+	if (z && Z_TYPE_P(z) == IS_RESOURCE && Z_RES_P(z)->type == php_file_le_stream() && Z_RES_P(z)->ptr) { ZVAL_COPY(out, z); return true; }
+	if (!(s = job_stream_new((int)w.handle))) return false;
+	php_stream_to_zval(s, out);
+	Z_ADDREF_P(out);
+	zend_hash_index_update(PSG(job_streams), (zend_ulong)w.handle, out);
+	return true;
+#else
+	if (!(s = job_stream_new((int)w.handle))) return false;
+	php_stream_to_zval(s, out);
+	return true;
+#endif
+}
+
 /* If the waiter throws (a cancelled fiber, a fiber destroyed while suspended) the job is cancelled and waited for, and false is returned with
  * the exception pending. */
 bool ps_job_wait_with(sk_job *job, zval *waiter)
 {
 	zval ret, stream;
 	sk_job_state state;
-	php_stream *s;
 	bool ok = true;
 
 	if (sk_job_poll(job, &state) != SK_OK && state == SK_JOB_RUNNING) { ps_throw(); return false; }
 	if (state != SK_JOB_RUNNING) return true;   /* finished before anyone could wait */
-	if (!(s = job_stream(job))) { zend_throw_exception(zend_ce_exception, "Cannot make the stream of a job", 0); return false; }
-	php_stream_to_zval(s, &stream);
+	if (!job_stream(job, &stream)) { zend_throw_exception(zend_ce_exception, "Cannot make the stream of a job", 0); return false; }
 	while (state == SK_JOB_RUNNING) {
 		void *me = EG(active_fiber) ? (void *)EG(active_fiber) : (void *)1;
 		if (PSG(n_in_waiter) == PSG(cap_in_waiter)) { PSG(cap_in_waiter) = PSG(cap_in_waiter) ? 2 * PSG(cap_in_waiter) : 8; PSG(in_waiter) = erealloc(PSG(in_waiter), PSG(cap_in_waiter) * sizeof(void *)); }
