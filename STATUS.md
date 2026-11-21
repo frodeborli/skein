@@ -139,6 +139,16 @@ The licence is decided: MIT OR Apache-2.0 (below). The API's open questions (nam
 [docs/design/api-inventory.md](docs/design/api-inventory.md#questions-for-frode). Decisions taken are in
 [the feature ledger](bindings/php/skein-std/docs/feature-ledger.md).
 
+Wrong results fixed in round 87 (820ca08): a SkeinLang state (`state=<name>`, sk_lang_compile) whose output is its input unchanged (`{ q: q }`),
+kept in host memory, pointed into the first run's input copy, which is freed when that run ends. Every later run read freed memory: stale
+values while the allocator kept it mapped, a segmentation fault once it did not (64 MB states). Introduced with the states themselves in
+c389ff5 (round 74, 2026-11-19), on main through c90ec9a; no release tag contains it. Affected: such states on lower=reference (and any
+target that hands the input back in host memory), and on GPU targets before round 86's 3396312, which moves such a state to the device
+during the first run, while its input is still alive (before it, every run uploaded it from the freed copy: the kernels branch's
+cuMemcpyHtoDAsync fault). States the program updates (a decode's key/value caches) are the backend's own outputs and were not
+affected. ASan missed it because no ASan path ran a compiled program with states twice; `lang_states reference` now runs in tools/asan.sh
+(the unfixed code gives a heap-use-after-free there).
+
 ## Licence
 
 Dual-licensed under the [MIT licence](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option

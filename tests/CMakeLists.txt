@@ -8,6 +8,7 @@ target_link_libraries(mapped_share skein)
 add_test(NAME mapped_share COMMAND mapped_share)
 add_executable(lang_states core/lang_states.cpp)   # (round 86) a SkeinLang state equal to its input kept in the target's memory
 target_link_libraries(lang_states skein)
+add_test(NAME lang_states_reference COMMAND lang_states reference)   # (round 87) its reference part alone, in every build (tools/asan.sh runs it too)
 add_test(NAME asan_count COMMAND sh ${PROJECT_SOURCE_DIR}/tests/asan_count.sh)   # (round 84) the ASan gate's count of report lines naming skein code
 # SkeinLang: the reference interpreter's CLI (tools/skl) and the conformance suite (skeinlang/conformance)
 add_executable(skl ${PROJECT_SOURCE_DIR}/tools/skl/skl.cpp)

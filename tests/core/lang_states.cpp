@@ -13,14 +13,14 @@
 
 static void no_delete(DLManagedTensorVersioned *) {}
 
-static int big_on_reference()
+static int on_reference(int64_t keys)
 {
-	const int64_t n = 16384LL * 8 * 128;
+	const int64_t n = keys * 8 * 128;
 	std::vector<float> data((size_t)n);
 	for (int64_t i = 0; i < n; i++) data[(size_t)i] = (float)(i % 7) - 3.0f;   /* (sum 0 per 7: exact in Float32 partial sums) */
 	double want = 0;
 	for (int64_t i = 0; i < n; i++) want += data[(size_t)i];
-	int64_t shape[3] = { 8, 16384, 128 };
+	int64_t shape[3] = { 8, keys, 128 };
 	DLManagedTensorVersioned t;
 	memset(&t, 0, sizeof t);
 	t.version.major = DLPACK_MAJOR_VERSION; t.version.minor = DLPACK_MINOR_VERSION; t.deleter = no_delete;
@@ -41,7 +41,7 @@ static int big_on_reference()
 		if (sk_lang_program_run(prog, in, r == 0 ? 1 : 0, &out, &nout, &json) != SK_OK) { printf("run %d: %s\n", r, sk_last_error()->message); return 1; }
 		if (r == 0) for (float &x : data) x = 99.0f;   /* (the caller's own memory changes after the first run: the kept state is not it) */
 		float s = nout ? *(const float *)out[0].tensor->dl_tensor.data : -1;
-		printf("reference, a state of 64 MB, run %d: sum %g (want %g)\n", r, s, want);
+		printf("reference, a state of %lld x 8 x 128, run %d: sum %g (want %g)\n", (long long)keys, r, s, want);
 		if (s != (float)want) bad++;
 		sk_free_string(json);
 		sk_lang_free_outputs(out, nout);
@@ -50,9 +50,11 @@ static int big_on_reference()
 	return bad;
 }
 
-int main()
+int main(int argc, char **argv)
 {
-	if (big_on_reference()) return 1;
+	/* (a small state too: freed memory that stays mapped, the stale values the big one did not show; ASan's gate runs `lang_states reference`) */
+	if (on_reference(4) || on_reference(16384)) return 1;
+	if (argc > 1 && !strcmp(argv[1], "reference")) return 0;
 	const char *target = nullptr;
 	const sk_device_info *info = nullptr;
 	size_t n = 0;

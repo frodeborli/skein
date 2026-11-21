@@ -16,6 +16,7 @@ export UBSAN_OPTIONS="print_stacktrace=1:log_path=$b/asan/ubsan"
 export LSAN_OPTIONS="suppressions=$here/tools/lsan.supp"
 # (the stderr of the programs outside PHP into the reports too: UBSan's runtime errors went there, not to log_path; round 84)
 "$b/cmake/tests/core_smoke" 2>>"$b/asan/stderr.log"
+"$b/cmake/tests/lang_states" reference >/dev/null 2>>"$b/asan/stderr.log"   # (round 87: SkeinLang's states over several runs; a read of freed memory was in no ASan path)
 "$b/cmake/tests/skl" test "$here/skeinlang/conformance" >"$b/skl-conformance.out" 2>>"$b/asan/stderr.log" || { grep -v "^ok" "$b/skl-conformance.out"; exit 1; }
 tail -1 "$b/skl-conformance.out"
 "$b/cmake/tests/skl" test --lower reference "$here/skeinlang/conformance" >"$b/skl-lowered.out" 2>>"$b/asan/stderr.log" || { grep "^FAIL" "$b/skl-lowered.out"; exit 1; }
