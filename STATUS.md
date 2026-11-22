@@ -103,6 +103,31 @@ Round 85 (performance, Qwen3.5-0.8B F16 on the 3090; the numbers in docs/benchma
     each, but loses the overlap: 8.6 + 6.4 ms a step (2,094 tok/s) against 11.0 + 0.5 (2,600). Cutting the per-call work is what lets
     the faster product show: at 0.05 ms a call one pass would be about 10.2 ms a step (about 3,100 tok/s).
 
+Round 88 (2026-11-22), the pair above, as far as it went:
+- Per-call host work (1ad0d6f): the gap between the runs of one 32-row pass 6.55 -> 3.2-3.5 ms (about 0.1 ms a call, not the 0.05
+  aimed at). The PHP thread is idle (select) about 80% of a step at B = 32; its own work is about 70 us a call; the rest of the gap is the
+  wake-up chain (each call's fiber woken through its own eventfd, then its next call queued). Open: one wake per coalesced run (one eventfd a
+  run or a queue, the waiter resuming every fiber whose call finished in one turn of the event loop).
+- One CUDA graph a run (run_graph.cu), behind SKEIN_GGML_RUN_GRAPHS=1 at the plugin's start, off by default: ggml's own graphs are then
+  off (GGML_CUDA_DISABLE_GRAPHS, read once by ggml, process-wide); every ggml-cuda plan is captured whole (ggml's parts and the own kernels)
+  at its second run of a key and replayed while the key is the same. The key: per node its operation, type, data, shape, strides and
+  operation parameters, its sources' data and strides. Per-run uploads stay outside the capture (they go to the plan's own input tensors,
+  before it). Not captured, and then run without any CUDA graph: MUL_MAT_ID where ggml-cuda synchronizes (its own rule,
+  get_mmvq_mmid_max_batch), philox and the host scatters (they read on the host); a capture that fails falls back to the direct run for
+  good. The own kernels' staging buffers are never freed now (a graph may hold them). Measured (Qwen3.5-0.8B, node 0, GPU lock): a 32-row
+  pass with f16_gemm_rows computes in 8.37 ms against 8.68 ms (its 116 parts' launches, 0.3 ms); a 16-row pass 5.75 against 5.72 (bound
+  by the GPU); B = 32 decode 2,566 (one pass of 32 with the GEMM) and 2,531-2,539 (passes of 16) against 2,499 and 2,539 without: the pass
+  cap and f16_gemm_rows measure the same within noise, so the cap stays (and the GEMM off) until the wake chain is shorter. Qwen3-30B-A3B
+  (MoE, Q4_K_M, MUL_MAT_ID captured at these sizes): B = 1 139.8 -> 142.6, B = 4 289.5 -> 291.8 tok/s. Training graphs with dropout
+  (philox) would lose ggml's graphs under the option: not measured.
+- Checks: tests/ggml/run_graphs.phpt (inputs changing between replays, a device input at another address, two sizes of a symbolic
+  dimension in turn: right at every run, captured and replayed); the ggml phpt, ctest and cmp.php's batched tokens with the option on;
+  compute-sanitizer memcheck, racecheck and synccheck clean on that test's captured plan. A decode under synccheck fails with or without
+  the option: ggml's own flash_attn_ext_f16<256, 256, 8, 1> reports divergent threads at a barrier (768 errors) and the run then aborts
+  (unspecified launch failure); a ggml finding, not looked into further.
+- Not done: the conv states in place (graph parts are cheap now only under the option), and round 88's tables (the round ran out of time:
+  round 87's stand).
+
 Design for the next round (main candidate): one CUDA graph for a whole run. Every own kernel costs a cut in ggml's graph (gdn_slots, argmax,
 gemm_f16, a convolution in place, the kernel compiler's kernels later), so the cost is solved once, not kernel by kernel.
 - Measured (round 87, SKEIN_GGML_TRACE's "parts launched by ggml"): a 16-row pass of Qwen3.5-0.8B has 20 parts, 0.30 ms of the host's time

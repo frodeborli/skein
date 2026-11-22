@@ -4,6 +4,8 @@
 // plugin splits the rows into parts of 16 for its own kernels), at Float16 precision cuBLAS sums in Float16. Round 87.
 #include "common.cuh"
 #include "ggml-backend-impl.h"
+#include <vector>
+#include <algorithm>
 #include <map>
 #include <mutex>
 
@@ -31,10 +33,13 @@ extern "C" int skein_gemm_f16(ggml_backend_t be, const void *w, const float *x, 
 		std::lock_guard<std::mutex> lk(mu);
 		auto &e = stage[ctx->device];
 		if (e.second < (size_t)n * 2) {
-			if (e.first) { cudaStreamSynchronize(st); cudaFree(e.first); }
+			/* (round 88) the old buffer is kept, not freed: a CUDA graph of a whole run (run_graph.cu) may have it in its kernels' arguments */
+			static std::vector<void *> retired;
+			if (e.first) retired.push_back(e.first);
+			const size_t grown = std::max<size_t>((size_t)n * 2, 2 * e.second);
 			e = { nullptr, 0 };
-			if (cudaMalloc(&e.first, (size_t)n * 2) != cudaSuccess) { cudaGetLastError(); return 1; }
-			e.second = (size_t)n * 2;
+			if (cudaMalloc(&e.first, grown) != cudaSuccess) { cudaGetLastError(); return 1; }
+			e.second = grown;
 		}
 		xh = (half *)e.first;
 		cublasHandle_t &hd = handles[ctx->device];

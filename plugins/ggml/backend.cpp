@@ -670,6 +670,9 @@ struct Weight { ggml_tensor *t; };
 struct Plan;
 void plan_gone(Plan *pl);   /* (the weight memory it reads forgets it) */
 
+#ifdef SKEIN_GGML_CUDA_KERNELS
+extern "C" void skein_graph_free(void *exec);   /* (run_graph.cu) */
+#endif
 struct Plan {
 	int dev = -1;
 	int joined = 0;                         /* products joined into others' (Tr::join_products()): backend_info's joined_products */
@@ -681,6 +684,10 @@ struct Plan {
 	bool q4k_mma = true;                    /* option q4k_mma=off: no Q4_K product of the plugin's own (marlin.cu) */
 	int64_t f16_gemm_rows = 0;              /* option f16_gemm_rows=<n>: ggml-cuda, a Float16 weight times n rows or more as one cuBLAS product of the activation
 	                                         * rounded to Float16, summed in Float32 (gemm_f16.cu), where the product's precision allows it ('high'); 0: never */
+	void *rg_exec = nullptr;                /* (round 88, SKEIN_GGML_RUN_GRAPHS=1) the run as one CUDA graph (run_graph.cu), made for the run whose key is rg_key */
+	uint64_t rg_key = 0, rg_seen = 0;       /* (rg_seen: the key of the last run computed directly: a run of the same key again is captured) */
+	int rg_ok = -1;                         /* whether the plan can be captured (-1: not decided yet; 0 after a capture that failed) */
+	int64_t rg_captures = 0, rg_replays = 0;
 	int64_t part_ns = 0, part_n = 0;        /* (round 87, SKEIN_GGML_TRACE) the host's time in ggml's compute of the parts between own operations, and their number, a run */
 	int64_t pass_rows = 0;                  /* (round 87) its products of Float16 weights go in parts of this many rows past it (g_plan_info) */
 	bool gdn_slots = true;                  /* option gdn_slots=off: a slot pool's gated delta states gathered and written back (no gdn_slots.cu) */
@@ -744,6 +751,9 @@ struct Plan {
 	~Plan()
 	{
 		plan_gone(this);
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		skein_graph_free(rg_exec);
+#endif
 		if (alloc && alloc->last == this) alloc->last = nullptr;   /* (a later plan at this address is not this one) */
 		if (ibuf) ggml_backend_buffer_free(ibuf);
 		if (gctx) ggml_free(gctx);
@@ -803,6 +813,12 @@ bool skein_q4k_mma_in_range(const void *w, int64_t K, int64_t R0, int64_t R1);
 bool skein_q4k_mma_available(ggml_backend_t be);
 int skein_q4k_mma_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B, bool det);
 int skein_gemm_f16(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t M);
+bool skein_mmid_capturable(const ggml_tensor *node, int device);
+int skein_backend_device(ggml_backend_t be);
+int skein_capture_begin(ggml_backend_t be);
+int skein_capture_end(ggml_backend_t be, bool ok, void **exec);
+int skein_graph_launch(ggml_backend_t be, void *exec);
+void skein_graph_free(void *exec);
 int skein_argmax(ggml_backend_t be, const float *x, float *out, int64_t n, int64_t rows);
 int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, float *pool, const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B);
 }
@@ -810,6 +826,7 @@ int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const flo
 /* a node of the graph that the plugin runs itself (a ggml_custom_4d placeholder: ggml-cuda has no custom operations): run() computes the graph up to
  * it, launches it on the backend's stream, and goes on */
 void own_op_cpu(ggml_tensor *, int, int, void *) { fprintf(stderr, "ggml plugin: an own operation reached ggml\n"); abort(); }
+extern bool g_run_graphs;
 bool own_op(const ggml_tensor *t) { return t->op == GGML_OP_CUSTOM && ((const ggml_custom_op_params *)t->op_params)->fun == own_op_cpu; }
 /* the own operation of random numbers (its userdata): float(philox(seed, offset) >> shift), srcs seed, offset, shift (scalars) */
 char philox_own;
@@ -4386,7 +4403,46 @@ void group_own_ops(ggml_cgraph *gf)
 /* the graph of a plan with nodes of the plugin's own (own_op): the parts between them computed by ggml, each own node launched on the backend's
  * stream in its place, nothing waited for until the end (ggml-cuda keeps a CUDA graph per part: they are keyed by their first node). A part of
  * views alone computes nothing: not given to ggml */
-ggml_status compute_own_ops(Plan *pl)
+bool g_run_graphs = false;   /* (round 88) SKEIN_GGML_RUN_GRAPHS=1 at the plugin's start: ggml-cuda runs as one CUDA graph a run (run_graph.cu), ggml's own off */
+
+/* the key of a run's CUDA graph: per node its operation, data, shape, strides and operation parameters, its sources' data (what ggml's own graphs
+ * compare): a replay is the same kernels on the same memory with the same sizes */
+uint64_t run_key(const ggml_cgraph *gf)
+{
+	uint64_t h = 1469598103934665603ull;
+	auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; h ^= h >> 29; };
+	const int n = ggml_graph_n_nodes(const_cast<ggml_cgraph *>(gf));
+	mix((uint64_t)n);
+	for (int k = 0; k < n; k++) {
+		const ggml_tensor *t = ggml_graph_node(const_cast<ggml_cgraph *>(gf), k);
+		mix((uint64_t)t->op); mix((uint64_t)(uintptr_t)t->data); mix((uint64_t)t->type);
+		for (int a = 0; a < 4; a++) { mix((uint64_t)t->ne[a]); mix((uint64_t)t->nb[a]); }
+		const uint64_t *op = (const uint64_t *)t->op_params;
+		for (size_t q = 0; q < GGML_MAX_OP_PARAMS / 8; q++) mix(op[q]);
+		for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j]) { mix((uint64_t)(uintptr_t)t->src[j]->data); for (int a = 0; a < 4; a++) mix((uint64_t)t->src[j]->nb[a]); }
+	}
+	return h ? h : 1;
+}
+
+#ifdef SKEIN_GGML_CUDA_KERNELS
+/* whether a plan's runs can be captured: no operation that synchronizes or reads on the host inside the run (ggml-cuda's MUL_MAT_ID by its own
+ * rule; the plugin's host operations: philox's scalars, the scatters') */
+bool run_capturable(Plan *pl)
+{
+	const int n = ggml_graph_n_nodes(pl->gf), dev = skein_backend_device(pl->be);
+	for (int k = 0; k < n; k++) {
+		const ggml_tensor *t = ggml_graph_node(pl->gf, k);
+		if (t->op == GGML_OP_MUL_MAT_ID && !skein_mmid_capturable(t, dev)) return false;
+		if (own_op(t)) {
+			const void *u = ((const ggml_custom_op_params *)t->op_params)->userdata;
+			if (u == &philox_own || u == &scatter_add_own || u == &scatter_max_own || u == &scatter_min_own) return false;
+		}
+	}
+	return true;
+}
+#endif
+
+ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: inside a capture of the whole run, not waited for) */
 {
 	ggml_cgraph *gf = pl->gf;
 	const int n = ggml_graph_n_nodes(gf);
@@ -4502,7 +4558,7 @@ ggml_status compute_own_ops(Plan *pl)
 		return GGML_STATUS_FAILED;
 #endif
 	}
-	ggml_backend_synchronize(pl->be);
+	if (!capturing) ggml_backend_synchronize(pl->be);
 	return GGML_STATUS_SUCCESS;
 }
 
@@ -4974,12 +5030,30 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		if (set_threads) set_threads(pl->be, pl->threads);
 	}
 	g_mu.unlock();   /* (the device's lock is held: other devices' runs compute meanwhile) */
-	ggml_status gs;
-	if (pl->own_ops) { xf.finish(); gs = compute_own_ops(pl); }
-	else {
-		for (OutSpec &o : pl->outs) if (o.into && o.t->src[1] == o.into) { o.into->data = o.t->data; o.into->buffer = o.t->buffer; }   /* (the copy's view: where the node computes this run) */
-		gs = ggml_backend_graph_compute_async(pl->be, pl->gf); xf.pending = true;
-	}   /* (after the uploads, before the reads: in the backend's order) */
+	ggml_status gs = GGML_STATUS_SUCCESS;
+	if (pl->own_ops) xf.finish();
+	else for (OutSpec &o : pl->outs) if (o.into && o.t->src[1] == o.into) { o.into->data = o.t->data; o.into->buffer = o.t->buffer; }   /* (the copy's view: where the node computes this run) */
+	auto compute = [&](bool capturing) { return pl->own_ops ? compute_own_ops(pl, capturing) : ggml_backend_graph_compute_async(pl->be, pl->gf); };
+	bool done = false;   /* (after the uploads, before the reads: in the backend's order) */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	if (g_run_graphs && devs[pl->dev].cuda) {   /* (round 88) the run as one CUDA graph: replayed while its key is the same; a run of a new key computed
+		                                       * directly, then captured the next time (ggml's pools warm, as ggml's own warm-up) */
+		if (pl->rg_ok < 0) pl->rg_ok = run_capturable(pl);
+		if (pl->rg_ok) {
+			const uint64_t key = run_key(pl->gf);
+			if (pl->rg_exec && pl->rg_key == key) {
+				done = skein_graph_launch(pl->be, pl->rg_exec) == 0;
+				if (done) pl->rg_replays++;
+			} else if (pl->rg_seen == key && skein_capture_begin(pl->be) == 0) {
+				ggml_status cs = compute(true);
+				if (skein_capture_end(pl->be, cs == GGML_STATUS_SUCCESS, &pl->rg_exec) == 0 && skein_graph_launch(pl->be, pl->rg_exec) == 0) { pl->rg_key = key; pl->rg_captures++; done = true; }
+				else { pl->rg_ok = 0; pl->rg_key = 0; }   /* (computed directly below, from now on) */
+			} else pl->rg_seen = key;
+		}
+	}
+#endif
+	if (!done) gs = compute(false);
+	xf.pending = true;
 	std::vector<float> nb;   /* the indices out of range, read with the run's wait */
 	if (pl->bad_index && gs == GGML_STATUS_SUCCESS) { nb.resize((size_t)ggml_nelements(pl->bad_index)); xf.get_held(pl->bad_index, SK_FLOAT32, nb.data(), 1, false); }
 	xf.finish();   /* the run's wait, with the device's lock free */
@@ -5456,7 +5530,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"pass_rows\":%lld}", nodes, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, (long long)pl->pass_rows);
+	snprintf(buf, n, "{\"nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld}", nodes, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, (long long)pl->pass_rows,
+		(long long)pl->rg_captures, (long long)pl->rg_replays);
 }
 
 void g_free(void *, void *plan) { DevLock dl(((Plan *)plan)->dev); std::lock_guard<std::recursive_mutex> lk(g_mu); delete (Plan *)plan; }
@@ -5923,6 +5998,14 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	host = h;
 	if (h->abi_version != SKEIN_PLUGIN_ABI_VERSION) return SK_E_UNSUPPORTED;
 	setenv("GGML_VK_DISABLE_MMVQ", "1", 0);
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	{   /* (round 88) SKEIN_GGML_RUN_GRAPHS=1: a run of a ggml-cuda plan as one CUDA graph (run_graph.cu); ggml's own graphs, one a part, off: they cannot
+		 * be captured inside it, and ggml reads its switch once, process-wide. Unset or 0: ggml's own graphs, as before */
+		const char *rg = getenv("SKEIN_GGML_RUN_GRAPHS");
+		g_run_graphs = rg && *rg && strcmp(rg, "0") != 0;
+		if (g_run_graphs) setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
+	}
+#endif
 	/* an abort in ggml (a GGML_ASSERT) prints its message and ends the process at once: ggml's default forks gdb to print a backtrace, which can
 	 * hang for minutes (round 53: 8 minutes, a get_rows out of range on ggml-cpu); GGML_BACKTRACE=1 keeps ggml's. Also for ggml's std::terminate
 	 * handler (GGML_NO_BACKTRACE) */

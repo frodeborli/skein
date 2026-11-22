@@ -3,6 +3,8 @@
 // Built when GGML_LIB_DIR has ggml-cuda (plugins/ggml/CMakeLists.txt), against the same ggml sources: it reads ggml-cuda's backend context.
 #include "marlin_q4k.cuh"
 #include "ggml-backend-impl.h"
+#include <vector>
+#include <algorithm>
 #include <map>
 #include <mutex>
 
@@ -54,10 +56,13 @@ int skein_q4k_mma_mul(ggml_backend_t be, const void *w, const float *x, float *y
 		std::lock_guard<std::mutex> lk(mu);
 		auto &e = stage[ctx->device];
 		if (e.second < need) {
-			if (e.first) { cudaStreamSynchronize(st); cudaFree(e.first); }
+			/* (round 88) the old buffer is kept, not freed: a CUDA graph of a whole run (run_graph.cu) may have it in its kernels' arguments */
+			static std::vector<void *> retired;
+			if (e.first) retired.push_back(e.first);
+			const size_t grown = std::max<size_t>(need, 2 * e.second);
 			e = { nullptr, 0 };
-			if (cudaMalloc(&e.first, need) != cudaSuccess) { cudaGetLastError(); return 1; }
-			e.second = need;
+			if (cudaMalloc(&e.first, grown) != cudaSuccess) { cudaGetLastError(); return 1; }
+			e.second = grown;
 		}
 		buf = e.first;
 	}
