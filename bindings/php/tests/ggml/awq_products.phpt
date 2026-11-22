@@ -1,5 +1,5 @@
 --TEST--
-ggml-cuda: under numerics 'mixed' a 4-bit AWQ product (matmul_nbits with zero points, Float16 scales) of a Q8_1 activation is ggml's integer product of the weight as libskein's loader converts it (Q4_1: d = s, m = -z s rounded to Float16): bit for bit the product with Skein\load()'s tensor of the same compressed-tensors checkpoint, for 1, 4 and 20 rows (MMVQ of the activation's source; MMQ).
+ggml-cuda, with the plugin's own AWQ product off (option awq_kernel=off; round 91: tests/ggml/awq_kernel.phpt has the own one): under numerics 'mixed' a 4-bit AWQ product (matmul_nbits with zero points, Float16 scales) of a Q8_1 activation is ggml's integer product of the weight as libskein's loader converts it (Q4_1: d = s, m = -z s rounded to Float16): bit for bit the product with Skein\load()'s tensor of the same compressed-tensors checkpoint, for 1, 4 and 20 rows (MMVQ of the activation's source; MMQ).
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin');
 if (!in_array('ggml-cuda:0', Skein\backends()['ggml'], true)) die('skip needs ggml-cuda'); ?>
@@ -27,7 +27,7 @@ $xq = new Cast(new Cast(new Cast($x, DType::Float32), 'q8_1'), DType::Float16);
 $Bq = Buffer::fromString($qb)->view(DType::UInt4, [$N, $K]);
 $Z = Buffer::fromString($zu4)->view(DType::UInt4, [$N, $nb]);
 $mixed = new Graph(['nbits' => new MatMulNbits($xq, $Bq, $s, $Z, $N, $K, 32), 'loaded' => new MatMul($xq, new Permute(new Cast($W, DType::Float16), [1, 0]))]);
-$pm = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0'], numerics: 'mixed');
+$pm = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0', 'awq_kernel' => 'off'], numerics: 'mixed');
 foreach ([1, 4, 20] as $T) {
     $xs = []; for ($i = 0; $i < $T * $K; $i++) $xs[] = mt_rand(-1000, 1000) / 250.0;
     $xt = Buffer::fromString(pack('g*', ...$xs))->view(DType::Float32, [$T, $K])->convert(DType::Float16);

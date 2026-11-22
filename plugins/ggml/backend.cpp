@@ -682,6 +682,9 @@ struct Plan {
 	                                         * or more (up to ggml's own MMVQ limit, 8) runs as MMQ (the activation padded to 9 rows); CausalLM::autoTune()
 	                                         * measures where MMQ wins (a 3090, Q4_K: from 4 rows) */
 	bool q4k_mma = true;                    /* option q4k_mma=off: no Q4_K product of the plugin's own (marlin.cu) */
+	bool awq_kernel = true;                 /* (round 91) option awq_kernel=off: a 4-bit AWQ product as ggml's Q4_1/Q5_0 (or dense) product, not the plugin's own */
+	int awq_mv_rows = 1;                    /* option awq_mv_rows=<n> (0..4): an AWQ product of up to n activation rows by the mat-vec, more by the tensor cores
+	                                         * (docs/design/quant-matvec.md: the round-91 kernel tables; the tensor cores win from 2 rows on the 27B's shapes) */
 	int64_t f16_gemm_rows = 0;              /* option f16_gemm_rows=<n>: ggml-cuda, a Float16 weight times n rows or more as one cuBLAS product of the activation
 	                                         * rounded to Float16, summed in Float32 (gemm_f16.cu), where the product's precision allows it ('high'); 0: never */
 	void *rg_exec = nullptr;                /* (round 88, SKEIN_GGML_RUN_GRAPHS=1) the run as one CUDA graph (run_graph.cu), made for the run whose key is rg_key */
@@ -813,6 +816,10 @@ bool skein_q4k_mma_in_range(const void *w, int64_t K, int64_t R0, int64_t R1);
 bool skein_q4k_mma_available(ggml_backend_t be);
 int skein_q4k_mma_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B, bool det);
 int skein_gemm_f16(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t M);
+size_t skein_awq_bytes(int64_t K, int64_t N);
+int64_t skein_awq_rows(int64_t K, int64_t N);
+void skein_awq_repack(const uint8_t *qb, const uint16_t *sb, const uint8_t *zb, uint8_t *dst, int64_t K, int64_t N, int64_t r0, int64_t r1);
+int skein_awq_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B, bool det, int mv_rows);
 bool skein_mmid_capturable(const ggml_tensor *node, int device);
 int skein_backend_device(ggml_backend_t be);
 int skein_capture_begin(ggml_backend_t be);
@@ -842,6 +849,9 @@ char gdn_slots_own;
 /* the own operation of argmax (gdn_slots.cu, skein_argmax): src x [n, rows] (Float32, contiguous); the result [rows, 3] (Tr::argmax) */
 char argmax_own_op;
 char gemm_f16_own;   /* (round 87) a Float16 weight times many rows as one tensor-core product, summed in Float32 (gemm_f16.cu) */
+/* (round 91) the own operation of a 4-bit AWQ product (awq.cu, qmv_awq.cuh): srcs x [K, rows] (Float32), the weight's device copy (I8, its layout);
+ * userdata &awq_own[det][mv_rows]: the tensor-core kernel's K slices added in order, the rows up to which the mat-vec runs */
+char awq_own[2][5];
 
 /* Philox4x32-10 (core's decomposition of philox, ops.cpp): the 4 words of counter block j from the offset are elements 4j .. 4j+3 */
 void philox_words(uint64_t seed, uint64_t offset, uint32_t *out, int64_t n)
@@ -3886,6 +3896,34 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		const sk_step &xs = p->steps[s.operands[0]];
 		const bool aq = !float_qmm && sdt == SK_FLOAT16 && p->numerics == SK_NUMERICS_MIXED && xs.kind == SK_STEP_OP && xs.op == SKOP_CAST
 			&& p->steps[xs.operands[0]].kind == SK_STEP_OP && p->steps[xs.operands[0]].op == SKOP_CAST && p->steps[xs.operands[0]].dtype == SK_Q8_1;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* (round 91) ggml-cuda: the plugin's own product (awq.cu: docs/design/quant-matvec.md), of the AWQ weight's own 4-bit values repacked into its device
+		 * copy (4.625 bits a weight; the Q4_1 of 'mixed' was 5, the Q5_0 5.5): q - z exact, each group's sum in Float32 times s. The activation as it is
+		 * for the mat-vec (Float32), rounded to Float16 (scaled per row and slice by a power of two) for the tensor cores: where the matmul precision
+		 * allows that ('mixed', or below 'highest'); at 'highest' only up to 4 rows, all by the mat-vec. Under 'mixed' the Q8_1 cast's source. */
+		if (cuda && pl->awq_kernel && sdt == SK_FLOAT16 && K % 32 == 0 && N > 0 && q4k_mma_dev()) {
+			const int64_t rows = ggml_nelements(O(0).t) / K;
+			const bool highest = !aq && sk_step_precision(p, &s) >= SK_PRECISION_HIGHEST;
+			if (!highest || rows <= 4) {
+				const int mvr = highest ? 4 : std::min(4, pl->awq_mv_rows);
+				const int64_t Np = skein_awq_rows(K, N);
+				HostFill wf;
+				if (!check) wf = [K, N, Np, qb, sb, zb](uint8_t *d) { par_for(Np, 1, [&](int64_t lo, int64_t hi) { skein_awq_repack(qb, (const uint16_t *)sb, zb, d, K, N, lo, hi); }); };
+				int64_t wne[4] = { (int64_t)skein_awq_bytes(K, N), 1, 1, 1 };
+				char key[96]; snprintf(key, sizeof key, "awq:%p:%p:%p", (const void *)qb, (const void *)sb, (const void *)zb);
+				ggml_tensor *wt = host_weight(GGML_TYPE_I8, wne, std::move(wf), key);
+				ggml_tensor *xa = cont(f32(aq ? v[p->steps[xs.operands[0]].operands[0]].t : O(0).t));
+				xa = ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K);
+				ggml_tensor *args[2] = { xa, wt };
+				pl->own_ops = true;
+				ggml_tensor *y = ggml_custom_4d(g, GGML_TYPE_F32, N, xa->ne[1], 1, 1, args, 2, own_op_cpu, 1, &awq_own[p->deterministic > 0 ? 1 : 0][mvr]);
+				int64_t ne[4];
+				if (!ne_of(s, ne)) return false;
+				v[i] = { as_dt(shaped(y, ne), x.dtype), x.dtype };
+				return true;
+			}
+		}
+#endif
 		if ((!float_qmm && !aq) || sdt != SK_FLOAT16) {   /* (q - z) s in Float32 (the decomposition's weight, exactly) as a dense Float32 weight: ggml-cuda and ggml-cpu quantise the activation of a Q4_0 product, and Q4_0's scale is Float16 */
 			HostFill wf;
 			if (!check) wf = [N, K, nb, qb, sb, zb, sdt](uint8_t *d) { par_for(N * K, K, [&](int64_t lo, int64_t hi) { for (int64_t n = lo / K; n < hi / K; n++) for (int64_t kk = 0; kk < K; kk++) {
@@ -4474,6 +4512,18 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 #else
 			return GGML_STATUS_FAILED;
 #endif
+		}
+		{
+			const char *ud = (const char *)((const ggml_custom_op_params *)t->op_params)->userdata;
+			if (ud >= &awq_own[0][0] && ud < &awq_own[0][0] + sizeof awq_own) {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+				const int o = (int)(ud - &awq_own[0][0]);
+				if (skein_awq_mul(pl->be, w->data, (const float *)x->data, (float *)t->data, x->ne[0], t->ne[0], t->ne[1], o / 5 != 0, o % 5) != 0) return GGML_STATUS_FAILED;
+				continue;
+#else
+				return GGML_STATUS_FAILED;
+#endif
+			}
 		}
 		if (((const ggml_custom_op_params *)t->op_params)->userdata == &gemm_f16_own) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
@@ -5333,6 +5383,19 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		std::string v = options[i] + 8;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
 		pl->q4k_mma = !(v == "off" || v == "false" || v == "0");
+	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "awq_kernel=", 11)) {
+		std::string v = options[i] + 11;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		pl->awq_kernel = !(v == "off" || v == "false" || v == "0");
+	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "awq_mv_rows=", 12)) {
+		std::string v = options[i] + 12;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		char *end = nullptr;
+		long r = strtol(v.c_str(), &end, 10);
+		if (!end || *end || r < 0 || r > 4) return fail(SK_E_VALUE, "ggml: awq_mv_rows is 0 to 4, not '%s'", v.c_str());
+		pl->awq_mv_rows = (int)r;
 	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "q4k_mma_rows=", 13)) {
 		std::string v = options[i] + 13;

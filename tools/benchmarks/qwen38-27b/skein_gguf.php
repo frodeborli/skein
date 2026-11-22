@@ -19,6 +19,7 @@ $prompt = $tok->encode($base['prompt']);
 $mtp = (int)(getenv('MTP') ?: 0);
 $opts = $awq ? ['backend' => 'ggml', 'device' => $device] + ($mtp > 0 ? ['mtp' => $mtp] : ['sampleK' => 8])
     : ['backend' => 'ggml', 'device' => $device];
+if ($po = getenv('PLAN_OPTS')) $opts = json_decode($po, true, 4, JSON_THROW_ON_ERROR) + $opts;   // plan options, e.g. PLAN_OPTS='{"awq_kernel":"off"}'
 if ($mode === 'decode') {
     $gen = new Skein\models\Generator($model, (int)($argv[5] ?? ($n + 64)), $opts);
     $tLoad = microtime(true) - $t0;
