@@ -128,6 +128,29 @@ Round 88 (2026-11-22), the pair above, as far as it went:
 - Not done: the conv states in place (graph parts are cheap now only under the option), and round 88's tables (the round ran out of time:
   round 87's stand).
 
+Round 89 (2026-11-22), Qwen3.5-0.8B F16 on the 3090, node 0, GPU lock:
+- One wake per coalesced run: not done; measured, the wake is not what is slow. In one 32-row pass the 32 calls are taken one after
+  another over about 4.4 ms after the run completes, about 0.1 ms a call, all CPU work on the PHP thread (a temporary trace, removed):
+  48 us from taking a result to the next sk_run (the extension returning, the Generator, computeInto converting about 106 bindings), 38 us
+  in sk_run until the call is queued (batching_on and the pipeline 15, prepare's memo 15, the destinations' type checks 10, queueing 8),
+  25 us from queued to the next fiber taking its result (one poll and eventfd read, a fiber switch). One wake a run saves at most a few us
+  of the 25. Rows and tokens found once per call and a faster name match changed nothing measurable (3.35 ms) and were left out. Open,
+  the structural lever: bindings a sequence keeps between calls (its ~52 pool states do not change), so a call does not rebuild ~100
+  DLPack wrappers and memo keys.
+- The pass cap against one 32-row pass with f16_gemm_rows, with and without SKEIN_GGML_RUN_GRAPHS (B = 32 decode tok/s, three runs):
+  cap 2,628 / 2,630 / 2,639; one pass 2,561 / 2,593 / 2,611; cap with run graphs 2,603 / 2,613 / 2,607; one pass with run graphs 2,720 /
+  2,594 / 2,672. The best is 1.6% ahead, inside its spread: the defaults stay (the cap on, f16_gemm_rows and run graphs off). At B <= 16
+  the two are the same run.
+- Attention at 32 rows (3ae682f): a pass's flash attention was a GET_ROWS of each row's slot into Float32 (0.36 ms a 32-row step), the
+  kernel converting K and V back to Float16 (0.33 ms), and ggml's MMA kernel without its grouped-query path (0.79 ms; vLLM's split-KV
+  0.2). ggml-cuda (fattn.cu) takes the grouped-query and vector paths only for a key length that is a multiple of FATTN_KQ_STRIDE (256),
+  and the benchmark's context of 264 was not. Fixed: the slots gathered in Float16 on ggml-cuda (a 16-row pass 5.78 -> 5.41 ms), and the
+  Generator holds a context of 256 positions or more on ggml in caches of a multiple of 256 (maxLen still bounds a sequence; llama.cpp
+  pads the same way): a pass 5.13 ms (caches of 512), B = 32 decode 2,630 -> 2,790 tok/s (2,871 at a context of exactly 256). Open: the
+  mask per row is still the whole cache's length; a split-KV kernel over each row's used length (vLLM's way) is the next step, an own
+  kernel and one more cut in ggml's graph (cheap only under SKEIN_GGML_RUN_GRAPHS).
+- Not done: the conv states in place (the cut it adds still costs a part's launch outside the option; not measured as a gain).
+
 Design for the next round (main candidate): one CUDA graph for a whole run. Every own kernel costs a cut in ggml's graph (gdn_slots, argmax,
 gemm_f16, a convolution in place, the kernel compiler's kernels later), so the cost is solved once, not kernel by kernel.
 - Measured (round 87, SKEIN_GGML_TRACE's "parts launched by ggml"): a 16-row pass of Qwen3.5-0.8B has 20 parts, 0.30 ms of the host's time

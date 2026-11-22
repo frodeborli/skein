@@ -30,6 +30,25 @@ node 0 2,586-2,602 and node 1 2,577-2,598 (three runs each, after it). From roun
 --membind=0` (the GPU's node: best for each), each figure the median of five runs with the range beside it. Skein does not choose a node
 itself: it gains nothing measurable here, and a node is a deployment's choice (the same command line pins it).
 
+## Round 89 (2026-11-22, GPU lock, NUMA node 0, Skein only)
+
+Skein five runs (`runs/r89/tables.sh`, `runs/r89/tables/`): the median, the range in brackets. llama.cpp and vLLM are round 87's (the same
+binaries, below). Single stream (greedy, maxLen 256): 304.4 / 303.5 tok/s.
+
+| B | Skein | llama.cpp TG (round 87) | vLLM (round 87) | Skein, round 87 |
+|---|---|---|---|---|
+| 1 | 266.5 (262.7-273.0; one run 128.3) | 313.6 | 339.4 | 256.0 |
+| 2 | 539.0 (525.2-539.6) | 559.6 | 647.2 | 510.2 |
+| 4 | 971.3 (889.4-972.6) | 901.2 | 1,247.0 | 886.4 |
+| 8 | 1,603.2 (1,417.2-1,609.7) | 1,407.9 | 2,361.2 | 1,382.3 |
+| 16 | 2,314.7 (2,279.6-2,324.9) | 1,924.6 | 4,356.2 | 1,858.0 |
+| 32 | 2,894.5 (2,792.8-2,906.4) | 2,465.5 | 6,822.5 | 2,599.4 |
+
+The change is the batched attention (STATUS.md, round 89): the slots gathered in Float16 on ggml-cuda, and the Generator's caches a
+multiple of 256 positions on ggml (the benchmark's maxLen 264 is held in caches of 512), so that ggml's flash attention takes its
+grouped-query and vector paths. Skein is now ahead of llama.cpp's TG from B = 4 on. One B = 1 run of five measured 128.3 (the others
+262.7-273.0): one slow run, not repeated in the 25 others.
+
 ## Round 87 (2026-11-21, one session, GPU lock, every contender on NUMA node 0)
 
 Five runs of each batched contender, interleaved (`runs/r87/tables.sh`, `runs/r87/tables/`): the median, the range in brackets.
