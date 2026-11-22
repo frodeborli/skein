@@ -237,6 +237,22 @@ t('generator on every ggml device, its states on the device and each its own des
     }
 });
 
+t('round 89: on ggml a context of 256 or more is held in caches of a multiple of 256 positions (ggml flash attention\'s stride), and maxLen still bounds a sequence: a context of 260 takes 260 positions and refuses the 261st, with and without slots; the tokens are the reference backend\'s', function () {
+    if (!isset(Skein\backends()['ggml'])) return;
+    $dir = __DIR__ . '/data/qwen3_5-tiny';
+    $ref = new Skein\models\Generator(mload($dir, 'reference'), 260, ['backend' => 'reference']);
+    $want = iterator_to_array($ref->generate([1, 5, 9, 3], 8), false);
+    foreach ([null, 2] as $slots) {
+        $g = new Skein\models\Generator(mload($dir, 'ggml', slots: $slots), 260, ['backend' => 'ggml']);
+        check(iterator_to_array($g->generate([1, 5, 9, 3], 8), false) === $want, 'the reference\'s tokens, slots ' . var_export($slots, true));
+        $g2 = new Skein\models\Generator(mload($dir, 'ggml', slots: $slots), 260, ['backend' => 'ggml']);
+        $caught = false;
+        $long = array_map(fn($i) => 1 + $i % 7, range(1, 250));
+        try { foreach ($g2->generate($long, 12) as $_) {} } catch (OverflowException) { $caught = true; }   // (250 + 11 positions)
+        check($caught, 'the 261st position refused, slots ' . var_export($slots, true));
+    }
+});
+
 t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent sequences over 3 slots all complete, take their slots first come first served, and equal their runs alone; a pool of no slot fails at once; a model loaded with other slots makes a generator of that many', function () {
     $backend = isset(Skein\backends()['ggml']) ? 'ggml' : 'reference';   // (ggml: its batch form permutes 5 dimensions, round 38)
     $m = mload(__DIR__ . '/data/qwen3_5-tiny', $backend);

@@ -3666,6 +3666,12 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			ggml_tensor *ix = aux_of(AUX_SLOT_IDX, -1);
 			auto gather = [&](ggml_tensor *c) {
 				ggml_tensor *r = ggml_get_rows(g, ggml_reshape_2d(g, c, se, S), ix);   /* [D * MAX * Hk, B] */
+				if (cuda && c->type == GGML_TYPE_F16) {   /* (round 89) gathered as the pool holds them: ggml's GET_ROWS makes Float32, which flash attention then
+					                                     * converted back to Float16 (Qwen3.5-0.8B at 32 rows: 0.36 ms of gathering and 0.33 ms of conversion a step);
+					                                     * ggml-cuda's kernel writes Float16 as well */
+					r->type = GGML_TYPE_F16;
+					r->nb[0] = 2; r->nb[1] = r->nb[0] * (size_t)r->ne[0]; r->nb[2] = r->nb[1] * (size_t)r->ne[1]; r->nb[3] = r->nb[2] * (size_t)r->ne[2];
+				}
 				return bypos ? ggml_view_4d(g, r, D, MAX, Hk, B, (size_t)(D * Hk) * r->nb[0], (size_t)D * r->nb[0], r->nb[1], 0) : ggml_reshape_4d(g, r, D, MAX, Hk, B);
 			};
 			ggml_tensor *ob = ggml_flash_attn_ext(g, f32(ggml_permute(g, q4, 0, 2, 1, 3)), gather(kc), gather(vc), aux_of(AUX_SLOT_MASK, -1), scale, 0.0f, 0.0f);

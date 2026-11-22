@@ -72,6 +72,7 @@ final class Generator
     private ?Graph $embedGraph = null;
     /** the prompt goes through decoder() this many tokens at a time (the remainder in one run, or, $bucketed, in runs of powers of two) */
     private int $chunk = 512;
+    private int $cacheLen;   /* the positions the caches hold: maxLen, on ggml from 256 on rounded up to a multiple of 256 */
     /** the backend compiles per shape (pjrt): T only from a few sizes (the chunk, powers of two, 1) */
     private bool $bucketed = false;
     /** per T > 1: the tokens (or embeds) tensor of that size at a fixed address */
@@ -173,6 +174,11 @@ final class Generator
         $this->source = $model;
         $this->project = $model->project();
         $backend = $options['backend'] ?? (isset(\Skein\backends()['ggml']) ? 'ggml' : 'reference');
+        // (round 89) on ggml a context of 256 positions or more is held in caches of a multiple of 256 (maxLen still bounds the sequence): ggml's
+        // flash attention takes its fast paths only for a key length that is a multiple of its 256-key stride (llama.cpp pads its context the same
+        // way). Qwen3.5-0.8B at 32 sequences, maxLen 264: 2,671 tok/s; caches of 512: 2,802; of 256: 2,871. Shorter contexts stay as asked (their
+        // caches would grow by more than their size)
+        $this->cacheLen = $maxLen >= 256 && ($backend === 'ggml' || ($backend === 'auto' && isset(\Skein\backends()['ggml']))) ? intdiv($maxLen + 255, 256) * 256 : $maxLen;
         if ($backend === 'ggml' && !isset($options['devices']) && ($p = $model->setting('project')) !== null && ($model->setting('devices') === 'any' || $p->movable())) {
             // a model the project may move: placed over its device and the project's other devices (the CPU last), so that the project can arrange it
             $one = 'ggml:' . ($options['device'] ?? (\Skein\backends()['ggml'][0] ?? 'ggml-cpu:0'));
@@ -216,8 +222,8 @@ final class Generator
         $stateDev = [];   // per state: the device it lives on (null: host memory)
         if (isset($opts['devices'])) {
             // placement: every state lives on the device of the stage that reads it and is updated in place there (no state crosses between host and device per step)
-            $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($maxLen, $this->embedInGraph, $this->sampleK), $options['backend'] ?? 'auto', $opts);
-            $this->state = $model->newState($maxLen);   // the plan for the tensors the runs will take
+            $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($this->cacheLen, $this->embedInGraph, $this->sampleK), $options['backend'] ?? 'auto', $opts);
+            $this->state = $model->newState($this->cacheLen);   // the plan for the tensors the runs will take
             $planInputs = ['position' => self::scalar(0)] + $this->state + ($this->embedInGraph ? ['tokens' => self::scalar(0)] : []);
             $plan = $this->project->placement($this->graph, $planInputs);
             $at = fn(array $i) => self::deviceOf($i['backend'], $i['device']);
@@ -227,9 +233,9 @@ final class Generator
             $one = count($plan['stages']) === 1 ? $at($plan['stages'][0]) : null;
             $this->device = $one;   // the small inputs and outputs: on the device of a one-stage plan, else in host memory
         } else {
-            $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($maxLen, $this->embedInGraph, $this->sampleK), $backend, $opts);
+            $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($this->cacheLen, $this->embedInGraph, $this->sampleK), $backend, $opts);
         }
-        $this->state ??= $model->newState($maxLen);
+        $this->state ??= $model->newState($this->cacheLen);
         foreach ($this->state as $k => $t) {
             $d = array_key_exists($k, $stateDev) ? $stateDev[$k] : $this->device;
             if ($d) {
@@ -285,10 +291,10 @@ final class Generator
         }
         $this->mtpK = $k;
         $this->embedInGraph = true;
-        $this->graph = $this->made(fn(CausalLM $m) => $m->speculative($this->maxLen, $k), $backend, $opts);
-        $spec = $this->model->speculativeStateSpec($this->maxLen);
+        $this->graph = $this->made(fn(CausalLM $m) => $m->speculative($this->cacheLen, $k), $backend, $opts);
+        $spec = $this->model->speculativeStateSpec($this->cacheLen);
         $dev = fn(Tensor $t) => $this->device ? $t->to($this->device) : $t;
-        $this->state = array_map($dev, $this->model->newState($this->maxLen, $spec));
+        $this->state = array_map($dev, $this->model->newState($this->cacheLen, $spec));
         $this->tokenT = $dev(self::scalar(0, $k + 1));
         $this->positionT = $dev(self::scalar(0));
         $this->fixedT = $dev(self::scalar(0));
@@ -401,7 +407,7 @@ final class Generator
     private function slotBytes(): int
     {
         $n = 0;
-        foreach ($this->model->stateSpec($this->maxLen) as [$dt, $shape]) $n += (int)array_product($shape) * $dt->byteSize();
+        foreach ($this->model->stateSpec($this->cacheLen) as [$dt, $shape]) $n += (int)array_product($shape) * $dt->byteSize();
         return $n;
     }
 
@@ -434,7 +440,7 @@ final class Generator
             // a pipeline (placement over several devices): each stage holds the pools of its own layers on its device; a sequence takes a slot in every
             // stage, so the slots are as many as the stage with the least room has (the per-stage count's minimum). The stages are planned for one row of
             // one token (libskein plans a pipeline so), and so are they here: the plan says where each pool lives
-            $plan = (new \Skein\Project(backend: $backend, options: $opts))->placement($this->model->decoder($this->maxLen, $this->embedInGraph, $this->sampleK, 1), $this->slotPlanInputs(1));
+            $plan = (new \Skein\Project(backend: $backend, options: $opts))->placement($this->model->decoder($this->cacheLen, $this->embedInGraph, $this->sampleK, 1), $this->slotPlanInputs(1));
             $avail = [];
             foreach ($plan['stages'] as $st) {
                 if (!empty($st['host_in_place'])) continue;   // (a gather on the host: part of the pipeline stage after it)
@@ -483,9 +489,9 @@ final class Generator
                 $this->defaults['max_batch_tokens'] = $tokens;
             }
         }
-        $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($this->maxLen, $this->embedInGraph, $this->sampleK, $this->slots), $backend, $opts);
+        $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($this->cacheLen, $this->embedInGraph, $this->sampleK, $this->slots), $backend, $opts);
         $spec = [];
-        foreach ($this->model->stateSpec($this->maxLen) as $name => [$dt, $shape]) {
+        foreach ($this->model->stateSpec($this->cacheLen) as $name => [$dt, $shape]) {
             $shape[0] = $slots;
             $spec[$name] = [$dt, $shape];
         }
@@ -495,7 +501,7 @@ final class Generator
             foreach (array_keys($spec) as $k) $stateDev[$k] = isset($plan['inputs'][$k]) ? self::deviceOf($plan['inputs'][$k]['backend'], $plan['inputs'][$k]['device']) : null;
         }
         $this->state = [];
-        foreach ($this->model->newState($this->maxLen, $spec) as $k => $t) {
+        foreach ($this->model->newState($this->cacheLen, $spec) as $k => $t) {
             $d = array_key_exists($k, $stateDev) ? $stateDev[$k] : $this->device;
             $this->state[$k] = $d ? $t->to($d) : $t;
         }
@@ -508,7 +514,7 @@ final class Generator
         $in = ['positions' => self::scalar(0), 'slots' => self::scalar(0)];
         if ($this->embedInGraph) $in['tokens'] = self::scalar(0)->buffer->view(DType::Int64, [1, 1]);
         else $in['embeds'] = (new Buffer($this->model->hiddenSize() * $this->model->dtype->byteSize()))->view($this->model->dtype, [1, 1, $this->model->hiddenSize()]);
-        $spec = $this->model->stateSpec($this->maxLen);
+        $spec = $this->model->stateSpec($this->cacheLen);
         $big = 1;
         foreach ($spec as [$dt, $shape]) { $shape[0] = $slots; $big = max($big, (int)array_product($shape) * $dt->byteSize()); }
         $buf = new Buffer($big);   // (one buffer, viewed: only the sizes count)
@@ -702,7 +708,7 @@ final class Generator
             $this->project->computeInto($this->zeroGraph, $this->state, []);
             return;
         }
-        foreach ($this->model->newState($this->maxLen) as $k => $fresh) {
+        foreach ($this->model->newState($this->cacheLen) as $k => $fresh) {
             \Skein\copy_into($this->state[$k], $fresh);
         }
     }
