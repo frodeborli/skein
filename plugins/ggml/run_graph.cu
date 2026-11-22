@@ -14,6 +14,19 @@ extern "C" bool skein_mmid_capturable(const ggml_tensor *node, int device)
 	return ggml_is_quantized(node->src[0]->type) && node->ne[2] <= get_mmvq_mmid_max_batch(node->src[0]->type, cc);
 }
 
+/* (round 91) ggml-cuda's own CUDA graph of the part whose first node is key on (off false) or off, for a plan whose whole run is captured while ggml's
+ * graphs are on for the others: a part cannot be captured inside the run's capture. ggml keeps the flag per part (disable_due_to_gpu_arch, which
+ * nothing clears); an entry ggml evicts after 10 s unused comes back with it clear, so it is set before every compute of the part */
+extern "C" void skein_ggml_graph_off(ggml_backend_t be, const void *key, bool off)
+{
+#ifdef USE_CUDA_GRAPH
+	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
+	ctx->cuda_graph(key)->disable_due_to_gpu_arch = off;
+#else
+	(void)be; (void)key; (void)off;
+#endif
+}
+
 extern "C" int skein_backend_device(ggml_backend_t be) { return ((ggml_backend_cuda_context *)be->context)->device; }
 
 /* the stream captured from here on (relaxed: ggml's pools may allocate meanwhile, as in ggml's own capture). 0 on success */

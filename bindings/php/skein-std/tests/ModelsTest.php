@@ -253,6 +253,18 @@ t('round 89: on ggml a context of 256 or more is held in caches of a multiple of
     }
 });
 
+t('round 91: on ggml flash attention reads the positions in use rounded up to 256, not the whole cache (option attention_length): a context of 600 (caches of 768) gives the reference backend\'s tokens across positions 256 and 512, one sequence and in slots, and the same with attention_length full', function () {
+    if (!isset(Skein\backends()['ggml'])) return;
+    $dir = __DIR__ . '/data/qwen3_5-tiny';
+    $prompt = array_map(fn($i) => 1 + ($i * 7) % 13, range(1, 250));
+    $ref = new Skein\models\Generator(mload($dir, 'reference'), 600, ['backend' => 'reference']);
+    $want = iterator_to_array($ref->generate($prompt, 270), false);   // (to position 520)
+    foreach ([[null, []], [2, []], [null, ['attention_length' => 'full']]] as [$slots, $o]) {
+        $g = new Skein\models\Generator(mload($dir, 'ggml', slots: $slots), 600, ['backend' => 'ggml'] + $o);
+        check(iterator_to_array($g->generate($prompt, 270), false) === $want, 'the reference\'s tokens, slots ' . var_export($slots, true) . ' ' . json_encode($o));
+    }
+});
+
 t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent sequences over 3 slots all complete, take their slots first come first served, and equal their runs alone; a pool of no slot fails at once; a model loaded with other slots makes a generator of that many', function () {
     $backend = isset(Skein\backends()['ggml']) ? 'ggml' : 'reference';   // (ggml: its batch form permutes 5 dimensions, round 38)
     $m = mload(__DIR__ . '/data/qwen3_5-tiny', $backend);

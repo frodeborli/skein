@@ -6,7 +6,7 @@ if (!in_array('ggml-cuda:0', Skein\backends()['ggml'], true)) die('skip needs gg
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input, Project, MatMulNbits};
+use Skein\{Graph, Input, Project, MatMulNbits, Cast};
 
 $N = 61; $K = 448; $nb = $K / 32;
 mt_srand(11);
@@ -62,6 +62,26 @@ echo $own($pt, $g) >= 1 ? "8 rows: the plugin's own node\n" : "8 rows: no own no
 $po = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0', 'awq_kernel' => 'off'], numerics: 'exact');
 $po->compute($g, ['x' => Buffer::fromString(str_repeat("\0", 8 * $K * 2))->view(DType::Float16, [8, $K])]);
 echo $own($po, $g) === 0 ? "awq_kernel=off: no own node\n" : "awq_kernel=off: an own node\n";
+// numerics 'mixed', many rows (prefill): from awq_mmq_from rows ggml's MMQ of an exact Q5_0 copy, the activation rounded to Q8_1 by it; fewer by the
+// plugin's kernels in passes of 16. Both within Q8_1's rounding of the reference
+$s = $scales(false);
+$xq = new Cast(new Cast(new Cast($x, DType::Float32), 'q8_1'), DType::Float16);   // (the activation quantisation of a model under 'mixed', CausalLM::q8())
+$g = new Graph(['y' => new MatMulNbits($xq, $Bq, $s, $Z, $N, $K, 32)]);
+$bad = []; $res = []; $in = [];
+foreach ([64, 77, 130] as $T) { $xs = []; for ($i = 0; $i < $T * $K; $i++) $xs[] = mt_rand(-4000, 4000) / 1000.0; $in[$T] = Buffer::fromString(pack('g*', ...$xs))->view(DType::Float32, [$T, $K])->convert(DType::Float16); }
+foreach (['64' => 'MMQ', '0' => 'passes of 16'] as $from => $what) {
+    $pm = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0', 'awq_mmq_from' => $from], numerics: 'mixed');
+    foreach ($in as $T => $xt) {
+        $wv = $host($ref->compute($g, ['x' => $xt])[0])->convert(DType::Float32)->toArray();
+        $gv = $host($pm->compute($g, ['x' => $xt])[0])->convert(DType::Float32)->toArray();
+        $m = 0.0; $e = 0.0;
+        foreach ($wv as $r => $row) foreach ($row as $n => $w) { $m = max($m, abs($w)); $e = max($e, abs($gv[$r][$n] - $w)); }
+        if ($e > 1e-2 * $m) $bad[] = "$what, T=$T: off by $e of $m";
+        $res[$from][$T] = $gv;
+    }
+}
+if ($res['64'][64] === $res['0'][64]) $bad[] = 'MMQ gave the bits of the passes of 16 (not taken?)';
+echo $bad ? implode("\n", $bad) . "\n" : "mixed, 64 to 130 rows, by MMQ and in passes of 16: within Q8_1's rounding\n";
 ?>
 --EXPECT--
 every row count, both kernels, deterministic or not: the reference's bits on exact inputs, within rounding on random ones
@@ -69,3 +89,4 @@ highest: the reference's bits at 1, 3 and 4 rows
 highest: the plugin's own node
 8 rows: the plugin's own node
 awq_kernel=off: no own node
+mixed, 64 to 130 rows, by MMQ and in passes of 16: within Q8_1's rounding

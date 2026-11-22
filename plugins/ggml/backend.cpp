@@ -11,9 +11,11 @@
  * product is the plugin's own (marlin.cu: fp16 values, fp32 sums; option q4k_mma=off: the dense matrix). Numerics 'mixed' (a Q8_1 activation,
  * what 'auto' is under prefer 'speed' on CUDA and the CPU): llama.cpp's integer products, except a Q4_K product of q4k_mma_rows rows on CUDA: the
  * plugin's own of the activation's source. The
- * 4-bit AWQ product (matmul_nbits, group 32) multiplies the exact weights (q - z) s: with zero points they are Q5_0 blocks (d = s, the 5-bit
- * value q - z + 16), without them Q4_0 (q - 8); on CUDA (and for Float32 scales) a dense Float32 matrix (NOTES.md), except under numerics 'mixed'
- * with a Q8_1 activation: ggml's integer product of the weight as libskein's loader converts it (Q4_1, d = s, m = -z s in Float16).
+ * 4-bit AWQ product (matmul_nbits, group 32) on CUDA (round 91) is the plugin's own (awq.cu, docs/design/quant-matvec.md: the weight's own 4-bit
+ * values, q - z exact, each group's sum in Float32 times s; option awq_kernel=off for what follows). Elsewhere it multiplies the exact weights
+ * (q - z) s: with zero points they are Q5_0 blocks (d = s, the 5-bit value q - z + 16), without them Q4_0 (q - 8); on ggml-cpu (and for Float32
+ * scales) a dense Float32 matrix (NOTES.md), except under numerics 'mixed' with a Q8_1 activation: ggml's integer product of the weight as
+ * libskein's loader converts it (Q4_1, d = s, m = -z s rounded to Float16: the weight is not exact where z s has more than 11 significant bits).
  * argmax as skein_std writes it (the first index of the largest) is found exactly with ggml_argmax (Tr::argmax).
  *
  * Claims: rms_norm, silu, gelu, softmax (last axis), softplus (ggml's, else its decomposition in ggml's operations), rope, attention without a mask (ggml's
@@ -630,6 +632,10 @@ enum { AUX_ROWS, AUX_MASK, AUX_POS32, AUX_SLOT_ROWS, AUX_SLOT_MASK, AUX_SLOT_IDX
                                                                         * AUX_SLOT_*: attention_kv with slots, per row b its slot and position) */
 /* attention_kv with slots: a view of a pool at row b's slot, its offset set before each run (slot * stride) */
 struct SlotView { ggml_tensor *view; int32_t slot_step; int64_t b; size_t stride; };
+/* (round 91) attention_kv's keys, values and mask as flash attention reads them, cut to the positions in use: before each run ne[axis] is set to the
+ * filled length rounded up to 256 (ggml-cuda's key stride: its fast paths want a multiple), at most MAX. pos_step: the position (one sequence) or the
+ * rows' positions (slots: the largest) */
+struct LenView { ggml_tensor *t; int axis; int32_t pos_step; bool rows; int64_t T, MAX; };
 
 /* ggml_argmax, the index never -1: ggml-cuda starts from -FLT_MAX with -1 and keeps only a larger value, so a row of -inf (or of -FLT_MAX) gave
  * index -1, and a take at it read the row before (min() of a row of +inf on ggml-cuda: another row's value); every value of such a row is
@@ -683,6 +689,10 @@ struct Plan {
 	                                         * measures where MMQ wins (a 3090, Q4_K: from 4 rows) */
 	bool q4k_mma = true;                    /* option q4k_mma=off: no Q4_K product of the plugin's own (marlin.cu) */
 	bool awq_kernel = true;                 /* (round 91) option awq_kernel=off: a 4-bit AWQ product as ggml's Q4_1/Q5_0 (or dense) product, not the plugin's own */
+	int64_t awq_mmq_from = 128;             /* (round 91) option awq_mmq_from=<rows> (0: never): under numerics 'mixed' an AWQ product of that many rows or more by
+	                                         * ggml's MMQ (an exact Q5_0 copy written per product, the activation in Q8_1), fewer by the plugin's kernels in passes of 16.
+	                                         * 128 from the 27B's prefill (3090): MMQ 355 against 512 tok/s in chunks of 64, 1055 against 540 in whole prompts of 1024;
+	                                         * a fixed cost a product (the copy) of about 0.34 ms and 2.4 against 5.3 us a row */
 	int awq_mv_rows = 1;                    /* option awq_mv_rows=<n> (0..4): an AWQ product of up to n activation rows by the mat-vec, more by the tensor cores
 	                                         * (docs/design/quant-matvec.md: the round-91 kernel tables; the tensor cores win from 2 rows on the 27B's shapes) */
 	int64_t f16_gemm_rows = 0;              /* option f16_gemm_rows=<n>: ggml-cuda, a Float16 weight times n rows or more as one cuBLAS product of the activation
@@ -690,6 +700,9 @@ struct Plan {
 	void *rg_exec = nullptr;                /* (round 88, SKEIN_GGML_RUN_GRAPHS=1) the run as one CUDA graph (run_graph.cu), made for the run whose key is rg_key */
 	uint64_t rg_key = 0, rg_seen = 0;       /* (rg_seen: the key of the last run computed directly: a run of the same key again is captured) */
 	int rg_ok = -1;                         /* whether the plan can be captured (-1: not decided yet; 0 after a capture that failed) */
+	bool run_graph = true;                  /* (round 91) option run_graph=off: a plan with own nodes on ggml-cuda is not captured whole (without
+	                                         * SKEIN_GGML_RUN_GRAPHS=1, which captures every plan); on: its run is one CUDA graph, ggml's own graphs off for its parts */
+	bool ggml_graphs_off = false;           /* (round 91) ggml-cuda's own graphs are off for this plan's parts (its whole run is captured) */
 	int64_t rg_captures = 0, rg_replays = 0;
 	int64_t part_ns = 0, part_n = 0;        /* (round 87, SKEIN_GGML_TRACE) the host's time in ggml's compute of the parts between own operations, and their number, a run */
 	int64_t pass_rows = 0;                  /* (round 87) its products of Float16 weights go in parts of this many rows past it (g_plan_info) */
@@ -733,6 +746,8 @@ struct Plan {
 	std::vector<StatePair> state_pairs;
 	std::vector<Aux> aux;
 	std::vector<SlotView> slot_views;
+	std::vector<LenView> len_views;
+	bool attn_len = true;   /* (round 91) option attention_length=full: flash attention over the whole cache, not the positions in use */
 	/* views made of a slot view (a reshape, a permute ...): ggml fixed their offset when they were made; per run the slot view's offset plus theirs within it */
 	struct SlotDep { ggml_tensor *t; size_t sv; size_t delta; };
 	std::vector<SlotDep> slot_deps;
@@ -819,9 +834,10 @@ int skein_gemm_f16(ggml_backend_t be, const void *w, const float *x, float *y, i
 size_t skein_awq_bytes(int64_t K, int64_t N);
 int64_t skein_awq_rows(int64_t K, int64_t N);
 void skein_awq_repack(const uint8_t *qb, const uint16_t *sb, const uint8_t *zb, uint8_t *dst, int64_t K, int64_t N, int64_t r0, int64_t r1);
-int skein_awq_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B, bool det, int mv_rows);
+int skein_awq_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B, bool det, int mv_rows, int64_t mmq_from);
 bool skein_mmid_capturable(const ggml_tensor *node, int device);
 int skein_backend_device(ggml_backend_t be);
+void skein_ggml_graph_off(ggml_backend_t be, const void *key, bool off);
 int skein_capture_begin(ggml_backend_t be);
 int skein_capture_end(ggml_backend_t be, bool ok, void **exec);
 int skein_graph_launch(ggml_backend_t be, void *exec);
@@ -850,8 +866,9 @@ char gdn_slots_own;
 char argmax_own_op;
 char gemm_f16_own;   /* (round 87) a Float16 weight times many rows as one tensor-core product, summed in Float32 (gemm_f16.cu) */
 /* (round 91) the own operation of a 4-bit AWQ product (awq.cu, qmv_awq.cuh): srcs x [K, rows] (Float32), the weight's device copy (I8, its layout);
- * userdata &awq_own[det][mv_rows]: the tensor-core kernel's K slices added in order, the rows up to which the mat-vec runs */
-char awq_own[2][5];
+ * userdata &awq_own[det][mv_rows][q8]: the tensor-core kernel's K slices added in order, the rows up to which the mat-vec runs, whether the
+ * activation may be rounded to Q8_1 (numerics 'mixed': from the plan's awq_mmq_from rows ggml's MMQ of an exact Q5_0 copy, awq.cu) */
+char awq_own[2][5][2];
 
 /* Philox4x32-10 (core's decomposition of philox, ops.cpp): the 4 words of counter block j from the offset are elements 4j .. 4j+3 */
 void philox_words(uint64_t seed, uint64_t offset, uint32_t *out, int64_t n)
@@ -3684,7 +3701,15 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				}
 				return bypos ? ggml_view_4d(g, r, D, MAX, Hk, B, (size_t)(D * Hk) * r->nb[0], (size_t)D * r->nb[0], r->nb[1], 0) : ggml_reshape_4d(g, r, D, MAX, Hk, B);
 			};
-			ggml_tensor *ob = ggml_flash_attn_ext(g, f32(ggml_permute(g, q4, 0, 2, 1, 3)), gather(kc), gather(vc), aux_of(AUX_SLOT_MASK, -1), scale, 0.0f, 0.0f);
+			ggml_tensor *gk = gather(kc), *gv = gather(vc), *gm = aux_of(AUX_SLOT_MASK, -1);
+			if (pl->attn_len && MAX > 256) {   /* (round 91) the keys in use: up to the furthest row's (LenView) */
+				gk = ggml_view_4d(g, gk, gk->ne[0], gk->ne[1], gk->ne[2], gk->ne[3], gk->nb[1], gk->nb[2], gk->nb[3], 0);
+				gv = ggml_view_4d(g, gv, gv->ne[0], gv->ne[1], gv->ne[2], gv->ne[3], gv->nb[1], gv->nb[2], gv->nb[3], 0);
+				gm = ggml_view_4d(g, gm, gm->ne[0], gm->ne[1], gm->ne[2], gm->ne[3], gm->nb[1], gm->nb[2], gm->nb[3], 0);
+				for (ggml_tensor *t : { gk, gv }) pl->len_views.push_back(LenView{ t, 1, s.operands[5], true, T, MAX });
+				pl->len_views.push_back(LenView{ gm, 0, s.operands[5], true, T, MAX });
+			}
+			ggml_tensor *ob = ggml_flash_attn_ext(g, f32(ggml_permute(g, q4, 0, 2, 1, 3)), gk, gv, gm, scale, 0.0f, 0.0f);
 			ggml_flash_attn_ext_set_prec(ob, GGML_PREC_F32);   /* [D, H, T, B] */
 			if (ggml_backend_supports_op(backend_of(pl->dev), ob)) o = ob;
 		}
@@ -3760,6 +3785,13 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		/* the mask: key m visible to the query at p + i when m <= p + i (and p + i - m < window with one; Float16, rows padded as the kernels want) */
 		int64_t pad = T;   /* no padding of the rows in this ggml */
 		ggml_tensor *mask = aux_of(AUX_MASK, pad);
+		if (pl->attn_len && MAX > 256) {   /* (round 91) the keys in use (LenView), the views made whole and cut before each run */
+			kf = ggml_view_4d(g, kf, kf->ne[0], kf->ne[1], kf->ne[2], kf->ne[3], kf->nb[1], kf->nb[2], kf->nb[3], 0);
+			vf = ggml_view_4d(g, vf, vf->ne[0], vf->ne[1], vf->ne[2], vf->ne[3], vf->nb[1], vf->nb[2], vf->nb[3], 0);
+			mask = ggml_view_2d(g, mask, mask->ne[0], mask->ne[1], mask->nb[1], 0);
+			for (ggml_tensor *t : { kf, vf }) pl->len_views.push_back(LenView{ t, 1, s.operands[5], false, T, MAX });
+			pl->len_views.push_back(LenView{ mask, 0, s.operands[5], false, T, MAX });
+		}
 		ggml_tensor *q = ggml_permute(g, ggml_reshape_4d(g, cont(O(0).t), D, H, T, B), 0, 2, 1, 3);   /* [D, T, H, B]: flash attention reads q through its strides */
 		ggml_tensor *o = ggml_flash_attn_ext(g, as_dt(q, SK_FLOAT32), kf, vf, mask, (float)attr_f(s, "scale", 1.0 / std::sqrt((double)D)), 0.0f, 0.0f);
 		ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
@@ -3916,7 +3948,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				xa = ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K);
 				ggml_tensor *args[2] = { xa, wt };
 				pl->own_ops = true;
-				ggml_tensor *y = ggml_custom_4d(g, GGML_TYPE_F32, N, xa->ne[1], 1, 1, args, 2, own_op_cpu, 1, &awq_own[p->deterministic > 0 ? 1 : 0][mvr]);
+				ggml_tensor *y = ggml_custom_4d(g, GGML_TYPE_F32, N, xa->ne[1], 1, 1, args, 2, own_op_cpu, 1, &awq_own[p->deterministic > 0 ? 1 : 0][mvr][aq ? 1 : 0]);
 				int64_t ne[4];
 				if (!ne_of(s, ne)) return false;
 				v[i] = { as_dt(shaped(y, ne), x.dtype), x.dtype };
@@ -4447,6 +4479,7 @@ void group_own_ops(ggml_cgraph *gf)
 /* the graph of a plan with nodes of the plugin's own (own_op): the parts between them computed by ggml, each own node launched on the backend's
  * stream in its place, nothing waited for until the end (ggml-cuda keeps a CUDA graph per part: they are keyed by their first node). A part of
  * views alone computes nothing: not given to ggml */
+bool g_no_run_graphs = false;   /* (round 91) SKEIN_GGML_RUN_GRAPHS=0: no plan's run captured whole (not even a plan with own nodes, option run_graph) */
 bool g_run_graphs = false;   /* (round 88) SKEIN_GGML_RUN_GRAPHS=1 at the plugin's start: ggml-cuda runs as one CUDA graph a run (run_graph.cu), ggml's own off */
 
 /* the key of a run's CUDA graph: per node its operation, data, shape, strides and operation parameters, its sources' data (what ggml's own graphs
@@ -4496,6 +4529,9 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 		for (int j = i0; j < k && !work; j++) work = !no_op(ggml_graph_node(gf, j));
 		if (work) {
 			ggml_cgraph part = ggml_graph_view(gf, i0, k);
+#ifdef SKEIN_GGML_CUDA_KERNELS
+			if (!g_run_graphs && pl->run_graph && !g_no_run_graphs && devs[pl->dev].cuda) skein_ggml_graph_off(pl->be, part.nodes[0], pl->ggml_graphs_off);
+#endif
 			auto p0 = std::chrono::steady_clock::now();
 			ggml_status st = ggml_backend_graph_compute_async(pl->be, &part);
 			pl->part_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - p0).count();
@@ -4515,10 +4551,10 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 		}
 		{
 			const char *ud = (const char *)((const ggml_custom_op_params *)t->op_params)->userdata;
-			if (ud >= &awq_own[0][0] && ud < &awq_own[0][0] + sizeof awq_own) {
+			if (ud >= &awq_own[0][0][0] && ud < &awq_own[0][0][0] + sizeof awq_own) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
-				const int o = (int)(ud - &awq_own[0][0]);
-				if (skein_awq_mul(pl->be, w->data, (const float *)x->data, (float *)t->data, x->ne[0], t->ne[0], t->ne[1], o / 5 != 0, o % 5) != 0) return GGML_STATUS_FAILED;
+				const int o = (int)(ud - &awq_own[0][0][0]);
+				if (skein_awq_mul(pl->be, w->data, (const float *)x->data, (float *)t->data, x->ne[0], t->ne[0], t->ne[1], o / 10 != 0, (o / 2) % 5, o % 2 ? pl->awq_mmq_from : 0) != 0) return GGML_STATUS_FAILED;
 				continue;
 #else
 				return GGML_STATUS_FAILED;
@@ -4772,6 +4808,15 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		for (int32_t k : parts) for (InSpec &is : pl->ins) if (is.step == k) { std::vector<int64_t> x = read_i64s(inputs[is.index]); r.insert(r.end(), x.begin(), x.end()); }
 		return r;
 	};
+	for (LenView &lv : pl->len_views) {   /* (round 91) flash attention over the positions in use, rounded up to 256 (the checks of the positions: below) */
+		int64_t end = 0;
+		if (lv.rows) { for (int64_t q : row_values(lv.pos_step)) end = std::max(end, q + lv.T); }
+		else {
+			if (!posv.count(lv.pos_step)) for (InSpec &is : pl->ins) if (is.step == lv.pos_step) posv[lv.pos_step] = read_i64(inputs[is.index]);
+			end = posv[lv.pos_step] + lv.T;
+		}
+		lv.t->ne[lv.axis] = std::min(lv.MAX, std::max<int64_t>(256, (end + 255) / 256 * 256));
+	}
 	for (Aux &a : pl->aux) {
 		if (a.kind == AUX_CAUSAL) {   /* (the same every run: once) */
 			if (a.filled) continue;
@@ -5092,9 +5137,12 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	auto compute = [&](bool capturing) { return pl->own_ops ? compute_own_ops(pl, capturing) : ggml_backend_graph_compute_async(pl->be, pl->gf); };
 	bool done = false;   /* (after the uploads, before the reads: in the backend's order) */
 #ifdef SKEIN_GGML_CUDA_KERNELS
-	if (g_run_graphs && devs[pl->dev].cuda) {   /* (round 88) the run as one CUDA graph: replayed while its key is the same; a run of a new key computed
-		                                       * directly, then captured the next time (ggml's pools warm, as ggml's own warm-up) */
+	if ((g_run_graphs || (pl->own_ops && pl->run_graph && !g_no_run_graphs)) && devs[pl->dev].cuda) {   /* (round 88) the run as one CUDA graph: replayed while its key is the same; a run
+		                                       * of a new key computed directly, then captured the next time (ggml's pools warm, as ggml's own warm-up). (round 91) Also,
+		                                       * without SKEIN_GGML_RUN_GRAPHS, a plan with own nodes (each cuts ggml's graph into one more part, a launch each), ggml's own
+		                                       * graphs off for its parts only */
 		if (pl->rg_ok < 0) pl->rg_ok = run_capturable(pl);
+		pl->ggml_graphs_off = pl->rg_ok != 0;
 		if (pl->rg_ok) {
 			const uint64_t key = run_key(pl->gf);
 			if (pl->rg_exec && pl->rg_key == key) {
@@ -5103,7 +5151,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			} else if (pl->rg_seen == key && skein_capture_begin(pl->be) == 0) {
 				ggml_status cs = compute(true);
 				if (skein_capture_end(pl->be, cs == GGML_STATUS_SUCCESS, &pl->rg_exec) == 0 && skein_graph_launch(pl->be, pl->rg_exec) == 0) { pl->rg_key = key; pl->rg_captures++; done = true; }
-				else { pl->rg_ok = 0; pl->rg_key = 0; }   /* (computed directly below, from now on) */
+				else { pl->rg_ok = 0; pl->rg_key = 0; pl->ggml_graphs_off = false; }   /* (computed directly below, from now on, with ggml's graphs) */
 			} else pl->rg_seen = key;
 		}
 	}
@@ -5374,6 +5422,12 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	pl->dev = dev;
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "threads=", 8)) pl->threads = atoi(options[i] + 8);
 	for (size_t i = 0; i < n; i++) if (!strcmp(options[i], "host_results=true") || !strcmp(options[i], "host_results=1")) pl->host_results = true;
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "attention_length=", 17)) {
+		std::string v = options[i] + 17;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		if (v != "used" && v != "full") return fail(SK_E_VALUE, "ggml: attention_length is used or full, not '%s'", v.c_str());
+		pl->attn_len = v == "used";
+	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "gdn_slots=", 10)) {
 		std::string v = options[i] + 10;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
@@ -5384,10 +5438,23 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
 		pl->q4k_mma = !(v == "off" || v == "false" || v == "0");
 	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "run_graph=", 10)) {
+		std::string v = options[i] + 10;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		pl->run_graph = !(v == "off" || v == "false" || v == "0");
+	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "awq_kernel=", 11)) {
 		std::string v = options[i] + 11;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
 		pl->awq_kernel = !(v == "off" || v == "false" || v == "0");
+	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "awq_mmq_from=", 13)) {
+		std::string v = options[i] + 13;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		char *end = nullptr;
+		long long r = strtoll(v.c_str(), &end, 10);
+		if (!end || *end || r < 0) return fail(SK_E_VALUE, "ggml: awq_mmq_from is a row count (0: never), not '%s'", v.c_str());
+		pl->awq_mmq_from = r;
 	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "awq_mv_rows=", 12)) {
 		std::string v = options[i] + 12;
@@ -6069,9 +6136,11 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	setenv("GGML_VK_DISABLE_MMVQ", "1", 0);
 #ifdef SKEIN_GGML_CUDA_KERNELS
 	{   /* (round 88) SKEIN_GGML_RUN_GRAPHS=1: a run of a ggml-cuda plan as one CUDA graph (run_graph.cu); ggml's own graphs, one a part, off: they cannot
-		 * be captured inside it, and ggml reads its switch once, process-wide. Unset or 0: ggml's own graphs, as before */
+		 * be captured inside it, and ggml reads its switch once, process-wide. Unset: ggml's own graphs, and (round 91) a plan with own nodes captured
+		 * whole by itself (option run_graph); 0: no plan captured whole */
 		const char *rg = getenv("SKEIN_GGML_RUN_GRAPHS");
 		g_run_graphs = rg && *rg && strcmp(rg, "0") != 0;
+		g_no_run_graphs = rg && strcmp(rg, "0") == 0;
 		if (g_run_graphs) setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
 	}
 #endif

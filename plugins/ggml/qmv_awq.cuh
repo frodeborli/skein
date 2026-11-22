@@ -67,6 +67,39 @@ static inline void awq_repack(const awq_layout &l, const uint8_t *qb, const uint
 	}
 }
 
+// ---- many rows (prefill): the weight as ggml's Q5_0 blocks, for ggml's MMQ -----------------------------------------------------------------------
+// The device copy's group b of row n as a Q5_0 block (22 bytes: d, qh, qs; ggml-common.h) in dst [N][K/32]: d = s, the 5-bit value q - z + 16 in
+// [1, 31], so d (value - 16) = (q - z) s exactly. Value j of the group: low nibble of qs[j] (j < 16; else the high nibble of qs[j - 16]), fifth
+// bit at bit j of qh. One thread a block; blocks are 2-byte aligned, written in 16-bit words.
+static __global__ void awq_to_q5_0(const uint8_t *__restrict__ w, uint8_t *__restrict__ dst, const int K, const int N, const int C, const int Np)
+{
+	const int nb = K / 32;
+	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+	if (i >= (int64_t)N * nb) return;
+	const int n = (int)(i / nb), b = (int)(i % nb), c = b / 4, G = b % 4;
+	const uint8_t *qd = w + ((size_t)n * C + c) * 64;
+	const uint16_t s = ((const uint16_t *)(w + (size_t)Np * C * 64))[((size_t)n * C + c) * 4 + G];
+	const int z = (((const uint16_t *)(w + (size_t)Np * C * 72))[(size_t)n * C + c] >> (4 * G)) & 15;
+	uint8_t e[32];
+#pragma unroll
+	for (int t = 0; t < 4; t++) {
+		const uint32_t wd = *(const uint32_t *)(qd + 16 * t + 4 * G);
+#pragma unroll
+		for (int v = 0; v < 8; v++) e[8 * t + v] = (uint8_t)((int)((wd >> (4 * (v / 2) + 16 * (v % 2))) & 15) - z + 16);
+	}
+	uint32_t qh = 0;
+	uint16_t out[11];
+	out[0] = s;
+#pragma unroll
+	for (int j = 0; j < 32; j++) qh |= (uint32_t)(e[j] >> 4) << j;
+	out[1] = (uint16_t)qh; out[2] = (uint16_t)(qh >> 16);
+#pragma unroll
+	for (int j = 0; j < 8; j++) out[3 + j] = (uint16_t)(((e[2 * j] & 15) | ((e[2 * j + 16] & 15) << 4)) | (((e[2 * j + 1] & 15) | ((e[2 * j + 17] & 15) << 4)) << 8));
+	uint16_t *o = (uint16_t *)(dst + (size_t)i * 22);
+#pragma unroll
+	for (int j = 0; j < 11; j++) o[j] = out[j];
+}
+
 // ---- the mat-vec (CUDA cores), NB activation rows (1..4) -------------------------------------------------------------------------------------
 // A block: KS warps on R (2, 4 or 8, dividing 16) consecutive output rows, splitting K: quad qi = warp * 8 + lane / 4 takes chunks qi, qi + 8 KS, ...; lane t of a quad
 // reads its 16 bytes of each row's chunk (evict-first: the weights are read once) and the activation values of those columns (Float32, through

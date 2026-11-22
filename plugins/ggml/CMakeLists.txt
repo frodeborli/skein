@@ -30,6 +30,13 @@ if(skein_ggml_cuda)
   # (gdn_slots.cu: ggml-cuda's kernels with its own flags, so that its arithmetic is ggml's to the bit: -use_fast_math, as ggml/src/ggml-cuda/CMakeLists.txt)
   set_source_files_properties(gdn_slots.cu PROPERTIES COMPILE_OPTIONS "-use_fast_math")
   target_compile_definitions(skein-backend-ggml PRIVATE SKEIN_GGML_CUDA_KERNELS=1)
+  # (round 91) ggml-cuda's own layout of its backend context: with its CUDA graphs, as ggml builds it by default (GGML_CUDA_GRAPHS=ON); without
+  # this the plugin's view of ggml_backend_cuda_context and ggml_cuda_graph differed from the library's. SKEIN_GGML_CUDA_GRAPHS=OFF for a ggml
+  # built with GGML_CUDA_GRAPHS=OFF
+  option(SKEIN_GGML_CUDA_GRAPHS "the ggml build has ggml-cuda's CUDA graphs (GGML_CUDA_GRAPHS, ggml's default)" ON)
+  if(SKEIN_GGML_CUDA_GRAPHS)
+    target_compile_definitions(skein-backend-ggml PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:GGML_CUDA_USE_GRAPHS>)
+  endif()
   target_include_directories(skein-backend-ggml PRIVATE ${GGML_INCLUDE_DIR}/../src/ggml-cuda)
   target_compile_options(skein-backend-ggml PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
   target_link_libraries(skein-backend-ggml PRIVATE ${ggml_cuda_lib} CUDA::cudart CUDA::cublas)

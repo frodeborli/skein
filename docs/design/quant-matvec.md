@@ -1,6 +1,7 @@
 # Skein's own quantised products for 1 to 16 rows (design)
 
-Status: design (round 91), built format by format: AWQ first, then Q4_K (folding in `marlin_q4k.cuh`), then Q8_0, Q5_K, Q4_0/Q4_1/Q5_0.
+Status: round 91 built AWQ (`plugins/ggml/qmv_awq.cuh`, `awq.cu`); Q4_K (folding in `marlin_q4k.cuh`), Q8_0, Q5_K, Q4_0/Q4_1/Q5_0 follow in
+this structure. What was built differs from the design below where marked "Built:".
 Skein's own code under MIT OR Apache-2.0, written from the Marlin paper (Frantar et al., "MARLIN: Mixed-Precision Auto-Regressive Parallel
 Inference on Large Language Models"), the published int4 -> fp16 bit tricks (OR into the mantissa of 1024.0), NVIDIA's documented `mma.sync`
 fragment layouts (as ggml's `mma.cuh` names them) and Skein's `docs/design/marlin-q4k.md`. No Marlin, vLLM or ExLlama kernel source was read.
@@ -67,11 +68,22 @@ compute exactly this; they differ in who multiplies q by x.
   times `a` (and `b` times the group sum of x): two FMAs per accumulator element per group.
 - More than 16 rows (prefill): the weight dequantised to Float16 in a scratch buffer and the dense product of gemm_f16.cu (cuBLAS,
   Float32 compute), so every row count reads the one device copy.
+  Built: not that. On the 3090 Float16 tensor cores summing in Float32 run at half the rate of the integer ones, so cuBLAS would be no
+  faster than passes of 16 of the tensor-core kernel (about 5.3 us a row on 5120 -> 17408 either way). Under numerics 'mixed' (the
+  activation may be rounded to Q8_1) a product of `awq_mmq_from` rows or more (default 128) writes the device copy out as ggml's Q5_0
+  blocks (`awq_to_q5_0`: d = s, the value q - z + 16, exact) into a scratch buffer and calls ggml's MMQ (about 2.4 us a row plus 0.34 ms
+  a product for the copy): the 27B AWQ's prompt of 1024 tokens at 1055 tok/s against 540 in passes of 16 and 1136 by the old Q4_1 copy.
+  Under 'exact', passes of 16.
 
 ### Where one gives way to the other
 
 Measured, not tabled: the plan option `qmv_rows=<to>` (the mat-vec up to that many rows, the tensor cores above, to 16) with a default backed
 by this round's kernel tables, and autoTune measuring the crossover per device and format as it measures `q4k_mma_rows` today.
+
+Built: option `awq_mv_rows` (default 1): the tensor-core kernel was faster from 2 rows on every 27B shape (5120 -> 17408: 67.5 us at 2 rows
+against the mat-vec's 84). The mat-vec's K split (warps a block) is a rule of the shape and the SM count: about four 128-value chunks a
+quad, at least 16 warps an SM, and odd from 3 (even splits from 4 put a block's quads a power-of-two number of KB apart and were 8-11%
+slower on 17408 -> 5120 and 13824 -> 5120: DRAM channel interleaving). Not in autoTune yet.
 
 ## Repacking at upload
 
@@ -90,6 +102,9 @@ The device copy is separate from the host bytes (which stay zero-copy, read from
 - An own node per product (ggml-cuda has no custom ops). Every own node cuts ggml's graph into one more part, and each part costs a CUDA graph
   launch and host checks (round 32: 193 parts made the 27B 4.5% slower at one row). So a plan with own nodes on ggml-cuda runs as one CUDA
   graph of the whole run (run_graph.cu, round 88), per plan: ggml's own graphs are switched off only for that plan's parts, not process-wide.
+  Built (option `run_graph`, default on; `SKEIN_GGML_RUN_GRAPHS=0` turns it off process-wide): ggml-cuda keeps a disable flag per part's
+  CUDA graph (`disable_due_to_gpu_arch`), set before each part of a captured plan. Faster or equal at every B on the 27B (AWQ: B = 1
+  37.9 -> 38.5, 8 232 -> 242, 16 352 -> 366 tok/s; Q4_K_M: equal at 1 and 2, +1-2% from 4).
 - Numerics: the kernel is exact for the weights and keeps a Float16 activation as it is, so it serves 'exact' and 'mixed' alike (under
   'mixed' the product takes the Q8_1 cast's source, as the Q4_1 path does at up to 8 rows).
 - Off switch: plan option `awq_kernel=off` (ggml's Q4_1/Q5_0 path as before).
