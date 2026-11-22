@@ -30,6 +30,27 @@ node 0 2,586-2,602 and node 1 2,577-2,598 (three runs each, after it). From roun
 --membind=0` (the GPU's node: best for each), each figure the median of five runs with the range beside it. Skein does not choose a node
 itself: it gains nothing measurable here, and a node is a deployment's choice (the same command line pins it).
 
+## Round 90: pjrt (2026-11-22, GPU lock, NUMA node 0)
+
+Skein on pjrt (the XLA CUDA plugin of the jax venv, `runs/r90/pjrt.sh`: `skein_batch.php` with the device `pjrt`), three runs (median, range);
+ggml-cuda is round 89's, vLLM round 87's.
+
+| B | Skein pjrt | Skein ggml-cuda (round 89) | vLLM (round 87) |
+|---|---|---|---|
+| 1 | 129.1 (122.6-131.4) | 266.5 | 339.4 |
+| 2 | 228.3 (218.6-239.8) | 539.0 | 647.2 |
+| 4 | 384.7 (370.9-430.2) | 971.3 | 1,247.0 |
+| 8 | 550.0 (527.4-600.5) | 1,603.2 | 2,361.2 |
+| 16 | 817.7 (796.7-923.2) | 2,314.7 | 4,356.2 |
+| 32 | 1,078.4 (1,056.0-1,164.5) | 2,894.5 | 6,822.5 |
+
+pjrt's single stream moves a lot between processes: 150.5, 129.1, 122.6, 131.4, 104.8 and 60.3 tok/s in this session's runs. XLA's command
+buffers: the plugin passes no command-buffer option, so XLA's defaults apply. One run each with `XLA_FLAGS=--xla_gpu_enable_command_buffer=`
+(off) gave 96.9 and with `--xla_gpu_graph_min_graph_size=1` 104.4, against 60.3 with the defaults in the same series: inside the spread, so
+there is no conclusion yet. The nsys trace of a run (`-t cuda`) held the compilation and autotuning (1,888 RedzoneAllocator kernels,
+1,009 cuMemHostRegister calls, 0.54 s, and 2,337 cuEventCreate, 1.6 s) but no kernels of the decode steps and no cuGraphLaunch, so where a
+step's ~7 ms go is still open (STATUS.md, round 90).
+
 ## Round 89 (2026-11-22, GPU lock, NUMA node 0, Skein only)
 
 Skein five runs (`runs/r89/tables.sh`, `runs/r89/tables/`): the median, the range in brackets. llama.cpp and vLLM are round 87's (the same

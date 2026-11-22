@@ -151,6 +151,28 @@ Round 89 (2026-11-22), Qwen3.5-0.8B F16 on the 3090, node 0, GPU lock:
   kernel and one more cut in ggml's graph (cheap only under SKEIN_GGML_RUN_GRAPHS).
 - Not done: the conv states in place (the cut it adds still costs a part's launch outside the option; not measured as a gain).
 
+Round 90 (2026-11-22):
+- Weights::byteLength() of a compressed-tensors (AWQ) weight was null (a TypeError): a Generator with slots over the 27B AWQ checkpoint did
+  not start. Fixed (059694f, its stored parts' bytes), so the AWQ checkpoint now runs batched (docs/benchmarks/qwen38-27b-3090.md).
+- Per-step host design (not built; the measurements it rests on):
+  - Rows gathered a pass, B = 32 (PHP 8.5, node 1, 100,000 passes): each row's token written into a reused extension tensor
+    (offsetSet) 410 ns a pass under the tracing JIT (553 without); a reused packed PHP array alone 261 ns (524), and with a tensor made from it
+    a pass (Tensor::fromArray, one allocation) 1,112 ns (1,195). Both are under 1 us against the ~110 us a call costs now (round 89), so the
+    choice is the one without an allocation: rows written into a reused extension buffer, the pass's tokens and positions tensors bound once.
+  - Persistent per-sequence bindings: a sequence binds its slot's pool states (inputs and destinations, ~104 of a Qwen3.5-0.8B step) and its
+    plan once (an object of the extension holding the DLPack wrappers and the memo key, sk_run's prepare() result); a step passes only the
+    token and the position, which the object writes into its own two scalars. This removes the per-call conversion (48 us) and most of
+    sk_run's 38 us (batching_on, pipeline_of, prepare and the destination checks are the same every step).
+  - An engine loop behind the fibers: each fiber's generate() writes its row (token, position) into the pass's reused buffers and suspends;
+    one extension call runs the pass and resumes the fibers whose rows finished, in one turn of the event loop. This replaces 32 queued
+    sk_run calls, 32 eventfd wakes and 32 result takes a pass with one call and one wake.
+  - Order: the bindings object first (it is the per-call cost, and the engine loop needs it), then the loop.
+- pjrt single stream (docs/benchmarks/qwen35-0.8b-3090.md, round 90): 60-150 tok/s from process to process; the command-buffer flags measured
+  inside that spread, and the nsys trace (`-t cuda`) held only the compilation and autotuning, no decode-step kernels and no
+  cuGraphLaunch. Open: a trace with `--cuda-graph-trace=node` of the steady state only (nsys's capture range around the decode), then the
+  spread's cause before the flags; the plugin sets no command-buffer option (XLA's defaults).
+- The 27B quantised table has three runs a contender, not five (the first script ran out of time; vLLM needed GPU_UTIL=0.95).
+
 Design for the next round (main candidate): one CUDA graph for a whole run. Every own kernel costs a cut in ggml's graph (gdn_slots, argmax,
 gemm_f16, a convolution in place, the kernel compiler's kernels later), so the cost is solved once, not kernel by kernel.
 - Measured (round 87, SKEIN_GGML_TRACE's "parts launched by ggml"): a 16-row pass of Qwen3.5-0.8B has 20 parts, 0.30 ms of the host's time
