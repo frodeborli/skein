@@ -57,3 +57,12 @@ foreach ([['reference', null], ['ggml', null]] as [$backend]) {
         array_map('unlink', glob("$dir/*")); rmdir($dir);
     });
 }
+
+t('round 90: byteLength() of a compressed-tensors weight is its stored parts\' bytes (it was null, a TypeError: an AWQ checkpoint with slots: \'auto\' or the Generator\'s batch budget failed to start)', function () {
+    $dir = sys_get_temp_dir() . '/bl' . getmypid(); @mkdir($dir);
+    [, $path] = make_pack_quantized($dir, 'layer.fc', 16, 128, 32, true, 5);
+    $w = new Weights($path);
+    // packed 16 x 16 Int32, scales 16 x 4 Float32, shape 2 Int64, zero points 2 x 4 Int32
+    check($w->byteLength('layer.fc.weight') === 16 * 16 * 4 + 16 * 4 * 4 + 2 * 8 + 2 * 4 * 4, 'bytes: ' . var_export($w->byteLength('layer.fc.weight'), true));
+    array_map('unlink', glob("$dir/*")); rmdir($dir);
+});

@@ -40,7 +40,10 @@ class Weights
         }
         foreach ($info['tensors'] as $name => $t) {
             if ($t['layout'] !== 'dense') {
-                $this->entries[$name] = ['dtype' => null, 'shape' => $t['shape'], 'dtypeName' => $t['layout'], 'layout' => $t['layout']];
+                // (round 90) its bytes: its stored parts' (byteLength() of an AWQ checkpoint failed, and with it slots: 'auto' and the Generator's batch budget)
+                $len = 0;
+                foreach ($t['parts'] ?? [] as $part) $len += $info['stored'][$part]['length'] ?? 0;
+                $this->entries[$name] = ['dtype' => null, 'shape' => $t['shape'], 'dtypeName' => $t['layout'], 'layout' => $t['layout'], 'length' => $len];
             }
         }
         $this->names = array_keys($info['tensors']);

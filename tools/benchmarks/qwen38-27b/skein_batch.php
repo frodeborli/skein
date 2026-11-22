@@ -21,7 +21,7 @@ for ($k = 0; $k < max($bs); $k++) {   // distinct prompts of $plen tokens: the b
     $r = array_merge(array_slice($ids, $k * 7 % count($ids)), $ids);
     $prompts[] = array_slice($r, 0, $plen);
 }
-$opts = ['backend' => 'ggml', 'device' => $device];
+$opts = $device === 'pjrt' ? ['backend' => 'pjrt'] : ['backend' => 'ggml', 'device' => $device];   // (device pjrt: the pjrt backend, SKEIN_PLUGIN_PATH its plugin)
 if ($mf = getenv('MMQ_FROM')) $opts['mmq_from'] = $mf;   // ggml-cuda: products of these weight types with this many rows or more as MMQ, e.g. MMQ_FROM=q4_K:4
 if ($devs = getenv('DEVICES')) $opts = ['backend' => 'auto', 'devices' => json_decode($devs, true, 4, JSON_THROW_ON_ERROR), 'placement' => 'pipeline'];   // a pipeline: DEVICES='{"ggml:ggml-cuda:0":"20G",...}'
 $gen = new Skein\models\Generator($model, $plen + $new + 8, $opts);
