@@ -173,6 +173,80 @@ Round 90 (2026-11-22):
   spread's cause before the flags; the plugin sets no command-buffer option (XLA's defaults).
 - The 27B quantised table has three runs a contender, not five (the first script ran out of time; vLLM needed GPU_UTIL=0.95).
 
+Round 91 (2026-11-22), Skein's own quantised product for 1 to 16 rows (docs/design/quant-matvec.md), the 27B on the 3090, node 0, GPU lock
+(`runs/r91/`):
+- Pushdown gate: runs/rNN/pushdown/ was not set up from round 85 on, so the gate passed without measuring. pushdown.sh now makes its own
+  program and data and fails loudly on an empty or failed run (checked with the tool replaced by `false`).
+- Profile of one decode token (nsys; `runs/r91/prof/`, tok.py, ew.py). At one row every runtime's quantised product runs at 787-842 GB/s
+  (Skein AWQ as Q4_1 822 GB/s on 15,204 MB; vLLM's Marlin 787 on 14,109; Q4_K_M 814-830 on 18,667 for Skein and llama.cpp alike); a plain
+  read of 51.5 MB runs at about 860. The Q4_K_M file has Q4_K for the feed-forward weights only and Q8_0 for every attention weight and
+  the output head (no Q6_K, no Q5_0).
+- Correction: pass 1 traced Skein with GGML_CUDA_DISABLE_GRAPHS=1 and llama.cpp and vLLM with their CUDA graphs; small kernels launched
+  one by one measure longer. Traced the same way (graphs on, `--cuda-graph-trace=node`), Q4_K_M is 25,708 us of GPU work a token against
+  llama.cpp's 25,736, 3,243 against 3,062 us outside the products, with the same kernels in the same counts (305 quantize_q8_1, 129
+  rms_norm, 16 flash attention a token: there is no extra cast, unfused norm or per-product quantisation to remove). The real
+  differences: flash attention 466 against 188 us (another kernel shape for Skein's cache layout: grid 72 against 16), rms_norm 5.0
+  against 3.3 us a call (llama.cpp's newer ggml), l2_norm and a broadcast where llama.cpp has rms_norm and get_rows (297 us). The B = 1
+  gap to llama.cpp on Q4_K_M is the host's: a step spans 26.5 ms against 25.7 busy, then about 1.1 ms to the next (llama.cpp 0.55).
+- The AWQ product (f0dc465, `plugins/ggml/qmv_awq.cuh`, `awq.cu`): the weight's own 4-bit values repacked at upload into one device copy
+  of 4.625 bits a weight (Q4_1 was 5.0); a mat-vec on the CUDA cores for 1 row, the tensor cores (m16n8k16, Float16 q - z by the activation
+  scaled to Float16 per row and K slice, each group's sum in Float32 times s) for 2 to 16, passes of 16 above, and under 'mixed' from 128
+  rows ggml's MMQ of an exact Q5_0 copy written per product. q - z is exact and no dequantised weight is rounded; the Float16 or Float32
+  activation goes in as it is, so the Q8_1 quantisation of those products' inputs is gone (part of the AWQ gain: 959 us a token at B = 1).
+  Options: awq_kernel=off, awq_mv_rows (default 1), awq_mmq_from (default 128, 0 never).
+  Kernel times, 5120 -> 17408 (51.5 MB; the plain read 60 us): 1 row 63.9 us, 2 67.5, 4 68.0, 8 69.6, 16 83.9 (ggml: MMVQ of the Q4_1
+  copy 65.7 us at 1 row, MMQ about 115 at 8; round 32). All the AWQ products of a decode step, us (GB/s on the format's bytes):
+
+  | B | Skein own | ggml, Q4_1 copy | vLLM Marlin |
+  |---|---|---|---|
+  | 1 | 17,821 (792) | 18,484 (823) | 17,252 (818) |
+  | 2 | 17,994 (784) | 18,362 (828) | 17,321 (815) |
+  | 4 | 18,185 (776) | 19,708 (771) | 18,205 (775) |
+  | 8 | 18,646 (757) | 28,019 (543) | 18,194 (775) |
+  | 16 | 21,937 (643) | 27,117 (561) | 18,155 (777) |
+
+  (`runs/r91/prof/ktable.txt`; 16 rows before the row-group rule below.) Up to 8 rows the products are within 3% of Marlin; at 16 Marlin
+  stays at the floor and Skein's tensor-core kernel does not (85 us against about 64). What separates Skein from vLLM now is the rest of
+  the step: at B = 8 12.4 ms of GPU work outside the AWQ products against vLLM's 2.8 (gated delta 3.0 ms against 1.3, norms and
+  elementwise 2.3, the Float16 head and small products 3.6, copies 1.35, attention 1.25, the activation staging 0.84).
+  Tests: tests/ggml/awq_kernel.phpt (the reference backend's bits on exact inputs at 1 to 20 rows, both kernels, deterministic or not,
+  N 61, K with a part chunk, zero points or none; random inputs; 'highest' up to 4 rows; 'mixed' at 64 to 130 rows by MMQ and by passes),
+  tools/kbench/awq_qmv.cu (bit-exact and Float64 checks, timing); compute-sanitizer memcheck, racecheck and synccheck clean.
+- Numerics of the Q4_1 conversion: under 'mixed' the AWQ checkpoint was held as Q4_1 (d = s, m = -z s rounded to Float16) with a Q8_1
+  activation, and its greedy tokens differed from the AWQ baseline from token 83; the own kernel keeps the weights exact and the
+  activation unquantised, and its 128 tokens equal the baseline. Both differences were removed at once, so token 83 is not attributed to
+  one of them. m = -z s is exact only where z times s's significand fits Float16's 11 bits (scales with trailing zero bits, small z); for
+  scales that use all their bits it is rounded, up to half a Float16 ulp of m (2^-12 of it) on every weight of the group. The Q4_1 conversion is still what 'mixed' uses where the own kernel
+  does not run: awq_kernel=off, ggml devices other than CUDA (Vulkan, the CPU), GPUs without the tensor-core path (q4k_mma_dev), and K not
+  a multiple of 32. Products past 16 rows no longer use it (passes of 16, or MMQ on exact Q5_0).
+- One CUDA graph a run for a plan with own nodes (option run_graph, default on; SKEIN_GGML_RUN_GRAPHS=0 off process-wide): ggml-cuda's
+  own graphs are off for that plan's parts only (a flag of ggml's per part, set before each), other plans keep ggml's graphs. Decode
+  tok/s, two runs each, on against off: AWQ 38.5/72.3/136.3/242.4/365.9 against 37.9/70.5/131.8/232.4/352.1 at B = 1/2/4/8/16;
+  Q4_K_M 36.3/68.6/128.9/212.1/330.8 against 36.3/68.5/127.1/209.6/326.8. Faster or equal everywhere, so it is the default for every plan
+  it can capture. Round 88's checks: tests/ggml/run_graph_plan.phpt (replays with changing host and device inputs, two sizes of a symbolic
+  dimension, captures and replays counted, a plan without own nodes and run_graph=off not captured), the ggml phpt suite, ctest and
+  cmp.php in the gates; compute-sanitizer memcheck and synccheck clean, racecheck reports only ggml's own mul_mat_f (64 warnings).
+- The plugin's CUDA sources are built with GGML_CUDA_USE_GRAPHS (as libggml-cuda is): without it their view of
+  ggml_backend_cuda_context and ggml_cuda_graph had another layout than the library's (found by the run_graph flag write).
+- attention_kv: flash attention reads the keys, values and mask up to the filled length rounded up to 256 (ggml-cuda's key stride), not
+  the whole cache, for one sequence and slots alike (option attention_length=full for the old way); ModelsTest 'round 91' (a context of
+  600 across positions 256 and 512, the reference's tokens). It does not change this benchmark (its context is under 512) but grows
+  with the context.
+- The mat-vec's K split is a rule of the shape and the SM count, odd from 3 (even splits from 4 were 8-11% slower on 17408 -> 5120 and
+  13824 -> 5120: a power-of-two stride in KB, DRAM channel interleaving); 9 to 16 rows use 4 row groups a block where the grid keeps 8
+  blocks an SM (5-12% on the large shapes; fewer blocks, as 1024 rows, lost). B = 1 AWQ 38.5 -> 39.2 tok/s.
+- Prefill of the AWQ 27B, 1024 tokens: 1136 tok/s by the Q4_1 copy, 536 in passes of 16 of the own kernel, 1055 with MMQ from 128 rows.
+- The 27B table, five runs each (docs/benchmarks/qwen38-27b-3090.md, round 91), decode tok/s at B = 1/2/4/8/16: Skein AWQ
+  38.9/72.7/135.8/239.4/363.3 (round 90: 37.7/73.1/128.5/184.0/306.7), Skein Q4_K_M 36.6/68.3/128.9/212.0/331.3, llama.cpp Q4_K_M
+  38.4/71.9/126.5/221.8/354.1, vLLM AWQ 43.7/80.4/159.0/304.7/297.3. Skein AWQ MTP k = 3: 66.5 tok/s (58.3), acceptance 0.683, the
+  tokens identical to plain greedy decoding over 256.
+- Next, by size of the gap: the step outside the products (B = 8: 12.4 ms against vLLM's 2.8: gated delta, norms and elementwise, the
+  Float16 head, copies including 48 set_rows of 322 us a token on the AWQ path, flash attention's kernel shape); then Q8_0 and Q4_K in
+  this kernel structure for the GGUF; the tensor-core kernel at 9 to 16 rows (85 us against a 60 us floor).
+- Not done: Q4_K folded into the structure and Q8_0 (every attention weight and the head of the Q4_K_M file: the B = 4..16 gain for
+  GGUF is there), and per-shape kernel tables against MMVQ/MMQ and Marlin (shapes differ between the runtimes: vLLM joins gate and up and
+  q, k, v; the table above compares whole steps of the same weights).
+
 Design for the next round (main candidate): one CUDA graph for a whole run. Every own kernel costs a cut in ggml's graph (gdn_slots, argmax,
 gemm_f16, a convolution in place, the kernel compiler's kernels later), so the cost is solved once, not kernel by kernel.
 - Measured (round 87, SKEIN_GGML_TRACE's "parts launched by ggml"): a 16-row pass of Qwen3.5-0.8B has 20 parts, 0.30 ms of the host's time
