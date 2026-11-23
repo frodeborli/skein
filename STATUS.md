@@ -94,7 +94,7 @@ Round 85 (performance, Qwen3.5-0.8B F16 on the 3090; the numbers in docs/benchma
     (2,094 tok/s against 2,600). ggml-cuda (1269cb1ff) has no Float16 x Float16 product summed in Float32 inside its graph on Ampere
     (Float32 precision converts the weight to Float32; Float16 precision sums in Float16). Open: such a product in ggml's graph (a patch
     to ggml), or own operations that do not split it.
-  - The convolution states in place, as gdn_slots does: the same split cost (18 more parts a pass) against about 0.6 ms; not done.
+  - The convolution states in place, as gdn_slots does: the same split cost (18 more parts a pass) against about 0.6 ms; done in round 92 (conv_slots), after the whole-run graph.
   - Flash attention over the slots' used length rather than the cache's (vLLM splits the keys).
   - The host's per-call work (a PHP stream per call, binding names copied per call, the Generator's per-call arrays) is hidden by the
     second pass, not gone: in one pass of 32 rows the next run starts 6.4 ms after the last (SKEIN_GGML_TRACE), about 0.2 ms a call
@@ -246,6 +246,64 @@ Round 91 (2026-11-22), Skein's own quantised product for 1 to 16 rows (docs/desi
 - Not done: Q4_K folded into the structure and Q8_0 (every attention weight and the head of the Q4_K_M file: the B = 4..16 gain for
   GGUF is there), and per-shape kernel tables against MMVQ/MMQ and Marlin (shapes differ between the runtimes: vLLM joins gate and up and
   q, k, v; the table above compares whole steps of the same weights).
+
+Round 92 (2026-11-23), the batched decode step outside the 4-bit products, the 27B AWQ at 8 rows on the 3090 (`runs/r92/`):
+- Profile of one B = 8 step on both sides, CUDA graphs traced per node (`runs/r92/prof/groups.py`, groups-b8.txt; vLLM's trace is round 91's).
+  GPU time by kernel group, us (kernels a step):
+
+  | Group | Skein r91 | Skein r92 | vLLM |
+  |---|---|---|---|
+  | 4-bit products | 18644 (399) | 18616 (399) | 18201 (255) |
+  | output head (Float16, 248320 x 5120) | 2912 (1) | 2912 (1) | 2898 (1) |
+  | gated delta rule | 2969 (48) | 2907 (48) | 2086 (48) |
+  | attention, its caches and rope | 1619 (144) | 1663 (144) | 372 (64) |
+  | norms | 983 (305) | 997 (305) | 434 (128) |
+  | elementwise (adds, gates, activations) | 1125 (672) | 989 (572) | 587 (330) |
+  | activation staging for the 4-bit products | 835 (399) | 830 (399) | none |
+  | small Float16 products | 723 (49) | 724 (49) | 390 (97) |
+  | other copies | 155 (107) | 153 (105) | 11 (3) |
+  | convolution and its state | 993 (240) | 149 (48) | 139 (48) |
+  | argmax / sampling | 105 (1) | 107 (1) | 14 (1) |
+  | all | 31074 (2365) | 30040 (2071) | 25222 (975) |
+
+- Correction to round 91's "12.4 ms against vLLM's 2.8": vLLM's figure left out its output head (vtok.py cut the steps at the head). Counted
+  alike, outside the 4-bit products Skein had 12.4 ms and vLLM has 7.0; the gap of a whole step was 5.85 ms and is 4.82 now.
+- The output head is not a gap: 2912 us against vLLM's 2898 (cuBLAS, Float16 tensor cores). Both read the 2.54 GB weight at about 875 GB/s,
+  the memory's speed. f16_gemm_rows=8 (gemm_f16.cu for the head and the small products): 248.9 tok/s against 248.4, no gain; left off.
+- The gated delta rule is not a kernel gap either: gdn_slots reads each state once and writes it once, 50.3 MB of Float32 states a call at
+  8 rows in 61 us, 825 GB/s. vLLM's kernel takes 43 us for the same states: less than Float32 states can be read and written in, so its
+  states must be narrower (Float16, not verified from its source: clean room). A Float16 state would be a change of the numerical contract
+  (a recurrent value rounded every token); not done, and not proposed without a decision.
+- Convolution states in place (f1fb529, skein_conv_slots in gdn_slots.cu, option conv_slots, default on): one token of several rows of a
+  slot pool, state = take(pool, slots) or slot_reset's where, the new state only into set_rows(pool, slots): one kernel reads each window
+  where it sits, sums the taps as ggml's ssm_conv (through its silu) and writes the window moved on. It replaces get_rows, concat, a cast,
+  ssm_conv, a strided copy and set_rows per layer: 993 -> 149 us and 192 kernels fewer a step (vLLM 139). Runs where ggml-cuda's ssm_conv
+  runs (channels a multiple of 128; 3, 4, 5, 9 or 15 taps), x and the pool in one dtype (Float16 or Float32), so that it is bit-equal to
+  conv_slots=off: tests/ggml/conv_slots.phpt (48 cases: both dtypes, 3 to 5 taps, silu or not, slots permuted, with gaps, every slot, rows
+  that start in their slot, 200 channels by the old path). compute-sanitizer memcheck, racecheck, synccheck clean
+  (`runs/r92/sanitize-conv-slots.txt`). B = 8: 240.2, 240.2 tok/s off against 248.4, 247.5 on.
+- gdn_slots reads the key heads by index (4994fa1): q and k stay [dk, Hk, T, B], value head h reads key head h / (Hv / Hk); the two
+  repeats a layer are gone (96 kernels, about 155 us a step). Bit-equal to gdn_slots=off (tests/ggml/gdn_slots.phpt, now also 4 key heads
+  for 16 value heads); the three sanitizer tools clean (`runs/r92/sanitize-gdn-slots.txt`).
+- The 27B table, five runs each (docs/benchmarks/qwen38-27b-3090.md, round 92), decode tok/s at B = 1/2/4/8/16: Skein AWQ 39.0/74.6/140.1/248.3/380.0 (round 91: 38.9/72.7/135.8/239.4/363.3), Skein Q4_K_M 36.3/69.6/132.2/218.4/341.5 (36.6/68.3/128.9/212.0/331.3; B = 1 runs neither change: 36.2-36.4 against 36.2-36.6, the sessions' spread). vLLM AWQ (round 91, not re-run: its software is unchanged) 43.7/80.4/159.0/304.7/297.3: at B = 8 vLLM leads by 23% (27% before).
+- Looked at and not done:
+  - One staging per activation shared by the products that read it (gate and up; qkv, z, b, a): the staging kernel also zeroes its
+    product's output and the staging buffer is one per device, so sharing saves nothing without a zeroing kernel of its own. Folding the
+    staging into the product kernel's blocks would have every block repeat it; not measured.
+  - An own decode attention: see below; it does not fit a round with its tests.
+- What is left of the 4.8 ms, by size:
+  1. Attention, 1.29 ms: ggml's flash attention takes 76 us a call at 8 rows (about 9.5 us a row over 256 keys, linear in the rows) and
+     the caches' slots are gathered whole before it (233 us: the copy grows with the cache's size, not its filled length); vLLM 21 us a
+     call over the filled length. Needs an own kernel that reads each row's keys and values in its slot up to its length. The graph is
+     static, so the kernel cannot hand long contexts back to ggml's: it has to be good at every length (tensor cores for long ones).
+  2. The gated delta states' width, 0.82 ms: a decision on the contract, above.
+  3. The 4-bit products' staging, 0.83 ms (2.1 us a product, at a kernel's floor), and the products themselves, 0.42 ms.
+  4. Norms and elementwise, 0.97 ms together: the residual add before each rms_norm is a kernel of its own (128 of 2.1 us; ggml fuses the
+     weight and an add after the norm, not one before; vLLM has one kernel for add and norm), two l2_norm a linear layer, and about seven
+     one-block kernels a linear layer for the gates (softplus, exp, sigmoid, their adds and products). A general rule would be elementwise
+     chains compiled into one kernel; an add-and-norm kernel needs an own operation with two results.
+  5. The small Float16 products (5120 -> 96, 48 a step), 0.33 ms: 13.4 us each by ggml's mul_mat_f against 6.3 for cuBLAS with split K.
+  6. argmax, 0.09 ms: one block a row reads 8 MB on 8 of the 82 SMs.
 
 Design for the next round (main candidate): one CUDA graph for a whole run. Every own kernel costs a cut in ggml's graph (gdn_slots, argmax,
 gemm_f16, a convolution in place, the kernel compiler's kernels later), so the cost is solved once, not kernel by kernel.
