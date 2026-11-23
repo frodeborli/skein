@@ -873,7 +873,8 @@ final class AttentionKv extends Operation
 
 /**
  * The gated delta rule (Gated DeltaNet) over T tokens: q, k [B, T, Hk, dk] (l2: l2-normalised, eps 1e-6; q times scale), v [B, T, Hv, dv], g
- * (log decay), beta [B, T, Hv], the state [B, Hv, dk, dv]; results: o [B, T, Hv, dv] and the new state, Float32 (Float64 when q is).
+ * (log decay), beta [B, T, Hv], the state [B, Hv, dk, dv]; results: o [B, T, Hv, dv] and the new state, Float32 (Float64 when q is; a Float16
+ * state is read as Float32 and the new one stored rounded to Float16).
  *
  * One operation: $e->op is Op::GatedDeltaRule; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this
  * class.
