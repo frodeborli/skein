@@ -167,8 +167,14 @@ std::vector<Diag> compile_notes(Program &p);
 /* (round 94) sk_lang_build: the script built into the caller's context with the caller's expressions as its arguments */
 struct BuildArg { std::string name, key; sk_expr *expr; sk_expr *(*resolve)(void *, const char *, const char *) = nullptr; void *ctx = nullptr; };
 struct BuiltCheck { Diag d; bld::Ref bad, val; std::string msg; };
-struct Built { std::vector<std::pair<std::string, bld::Ref>> outs; std::vector<BuiltCheck> checks; std::vector<Diag> notes; };
+/* (round 95) a choice made when building, in the order made (build_dims compares them): an if or ?: whose condition is known then (v: 0
+ * or 1), or a loop run element by element (loop, v: its length) */
+struct Decision { const Node *at; int64_t v; bool loop = false; };
+struct Built { std::vector<std::pair<std::string, bld::Ref>> outs; std::vector<BuiltCheck> checks; std::vector<Diag> notes; std::vector<Decision> decisions; };
 Built build(Module &m, sk_context *ctx, const std::vector<BuildArg> &args, const RunOptions &opt);
+/* (round 95) the same for arguments with symbolic dimensions (dims.cpp): three builds at probe sizes, one graph whose sizes are expressions of
+ * the arguments' dimensions; build() itself when no argument has one */
+Built build_dims(Module &m, sk_context *ctx, const std::vector<BuildArg> &args, const RunOptions &opt);
 /* the states of `from` (RunOptions::states) shared with `to`: its runs read and update the same device memory */
 void share_states(Program &to, Program &from);
 

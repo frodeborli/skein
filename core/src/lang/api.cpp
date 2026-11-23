@@ -288,7 +288,7 @@ SK_API sk_status sk_lang_build(sk_context *ctx, const char *path, const char *so
 		std::unique_ptr<Module> m = load(path, src.data(), src.size());
 		diags = m->diags;
 		if (!m->failed()) {
-			Built b = build(*m, ctx, in, opt);
+			Built b = build_dims(*m, ctx, in, opt);
 			diags = m->diags;
 			sk_named_expr *o = (sk_named_expr *)calloc(b.outs.size() ? b.outs.size() : 1, sizeof *o);
 			for (size_t i = 0; i < b.outs.size(); i++) { o[i].name = dup(b.outs[i].first); o[i].expr = b.outs[i].second.p; sk_expr_retain(o[i].expr); }

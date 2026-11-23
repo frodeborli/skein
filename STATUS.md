@@ -424,6 +424,57 @@ Round 94 (2026-11-23), the model library as SkeinLang recipes ([docs/design/mode
      values).
   7. **Not ported this round**: MTP (the draft head; its speculative rounds are the Generator's, so it waits for item 1), and the 'heads' cache layout (the recipe has 'positions' only).
 
+Round 95 (2026-11-23), removing what kept the recipes from replacing the PHP model classes:
+- **Run-time sizes** (pass 1, [LANGUAGE.md "Run-time sizes"](skeinlang/LANGUAGE.md)): a recipe built for Inputs with symbolic dimensions
+  (`'batch'`, `'seq'`) is one graph for every size, its sizes expressions of the Inputs' dimensions. The contract: the program's structure
+  does not depend on a run-time size; each violation is a build error at its line (a choice made on a size, a loop run element by element
+  over one, an integer attribute, a float made from a size). The implementation (`core/src/lang/dims.cpp`): three builds at prime probe
+  sizes walked together, sizes decoded as `c * m + o`; the interpreter records its build-time choices (ifs, `?:`, unrolled loops) and the
+  probes and a check build with every size 1 must agree. Not caught: a threshold above the largest probe (2357). A checker carrying sizes
+  as symbols is the intended replacement. Build time of the facade's step: 27B Q4_K_M 0.5 s concrete, 0.8 s symbolic; 27B AWQ 0.5 s /
+  0.9 s.
+- **The Generator on the facade**: `CausalLM::withRecipe()` (default the facade of the class's name) makes the model's `decoder()` and
+  `stateSpec()` the recipe's: prefill chunks, decoding with slots, dynamic batching through fibers. Rows coalesce as with the class: the
+  batch is read only as itself (a row's embedding is `foreach (tokens as row) => take(embed, row, axis: 0)`, GGUF's tiled heads a
+  `broadcastTo`).
+- **The packed 4-bit product** (pass 2): std `linear4(x, q, scales, zeros)` (its definition dequantises) lowers to `matmul_nbits` for UInt4
+  q and zero points, with the Q8_1 activation under numerics auto; `Skein\Recipe` gives a compressed-tensors weight as `weight_packed`,
+  `weight_scale` and `weight_zero_point` (bug found: Weights names such a weight only as `.weight`, its dequantisation, so the record held
+  the dense form: the build took 6 minutes and ggml refused the product; regression test in QuantizedTest).
+- **Per-layer records** (pass 3): `{}` is the empty record and `r[key] = v` adds a field, so `states()` returns a state per layer
+  (`conv.<l>`, `ssm.<l>`, `k.<l>`, `v.<l>`, the class's names). Of round 94's limit 6, float-to-int of build-time numbers, loops over known
+  values and arrays indexed by a loop position already worked; `from`, `last` and `slice` of a known value now keep it known.
+- **The 0.8B gap** (pass 5): `slice()` was `from()` then `first()`, two slices that ggml copied (136 slice operations against the class's 66); now
+  one. The rest was argmax: the interpreter wrote a float argmax's NaN mask as `bitwise_xor(x == x, true)`, which ggml-cuda's argmax kernel
+  does not recognise, so every step ran a second argmax pass and its elementwise chain (nsys: 274 against 137 argmax kernels, 4% of a step
+  at 8 rows); now skein-std's isnan form. rms_norm's weight is no longer lifted to x's rank (ggml folds 1 + w once). Regression tests for each.
+- **Gate** (skein-std's Generator, `runs/r95/gen-gate.php`: concurrent sequences in fibers, greedy, 128 new tokens (27B: 64), ggml-cuda on
+  the 3090, pinned to node 0, GPU lock; class and recipe interleaved; decode tok/s, medians of 3 (0.8B) and means of 2 (27B) after the fixes; the five-run gate is runs/r95/gen-gates.sh, its figures in the
+  round's report):
+
+  | model | B | tokens | class | recipe |
+  |---|---|---|---|---|
+  | 0.8B (BF16 checkpoint) | 1 | identical | 282.7 | 283.2 |
+  | 0.8B | 8 | identical | 1805.2 | 1797.6 |
+  | 0.8B | 16 | identical | 2716.0 | 2699.4 |
+  | 27B Q4_K_M (numerics auto) | 1 | identical | 36.5 | 36.6 |
+  | 27B Q4_K_M | 8 | (see below) | 232.2 | 231.2 |
+  | 27B Q4_K_M | 16 | (see below) | 386.9 | 378.4 |
+  | 27B AWQ | 1 | identical | 40.1 | 40.0 |
+  | 27B AWQ | 8 | identical | 265.2 | 264.5 |
+  | 27B AWQ | 16 | identical | 420.8 | 419.9 |
+
+  The 27B Q4_K_M's batched tokens depend on which sequences a run coalesces under numerics auto (the class's own runs differ from each
+  other; its speed at B = 16 was 381.6 and 392.1 in two runs, so the 2% there is within its spread); under numerics llama.cpp with at most 8 rows a run both sides are deterministic and
+  identical at B = 8 and 16.
+- **MTP in the recipe** (pass 4): not ported this round. The design: a recipe function `speculative(cfg, k)` (one row, k + 1 tokens in,
+  `fixed` as the class takes it) that runs the target over the k + 1 tokens, counts the accepted drafts m (the longest prefix of
+  d_1..d_k equal to p_0..p_{k-1}), takes the linear-attention states after m + 1 tokens by rerunning `gatedDeltaRule` with g and beta
+  masked past m + 1 and the convolution window from m + 1 (as `Qwen3_5::speculative()` does), then the MTP layer (`mtp.fc` of the
+  embedding and hidden norms, one gated-attention layer with its own `k.mtp`/`v.mtp` caches, `mtp.norm`) over the k + 1 rows and k - 1
+  single-token drafts; plus `speculativeStates()` (the states and `k.mtp`, `v.mtp`). m is data, so the masks and the takes at m are
+  where/take on it (no choice made when building). The gate: the 27B AWQ at k = 3, acceptance and tokens as the PHP path.
+
 Design for the next round (main candidate): one CUDA graph for a whole run. Every own kernel costs a cut in ggml's graph (gdn_slots, argmax,
 gemm_f16, a convolution in place, the kernel compiler's kernels later), so the cost is solved once, not kernel by kernel.
 - Measured (round 87, SKEIN_GGML_TRACE's "parts launched by ggml"): a 16-row pass of Qwen3.5-0.8B has 20 parts, 0.30 ms of the host's time

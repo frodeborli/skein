@@ -34,6 +34,15 @@ abstract class Recipe
     public function __construct(public readonly Weights $weights, public readonly array $config, public readonly DType $weightDtype = DType::Float32)
     {
         foreach ($weights->names() as $n) {
+            if (str_ends_with($n, '.weight') && \Skein\models\Quantized::isQuantized($weights, $base = substr($n, 0, -7))) {
+                // (round 95) a compressed-tensors 4-bit weight (Weights names it by its dequantisation, base.weight) as std's linear4 takes it:
+                // base.weight_packed, the packed integers as a UInt4 [n, k] view; base.weight_scale as held; base.weight_zero_point repacked to
+                // UInt4 [n, g] (the host's part of the format: model-library.md)
+                foreach (['packed', 'scale', 'zero_point'] as $i => $f) if ($i < 2 || $weights->has("$base.weight_zero_point")) {
+                    $this->w["$base.weight_$f"] = fn() => \Skein\models\Quantized::operands($weights, $base, $weightDtype)[$i];
+                }
+                continue;
+            }
             // (vectors and block-quantised matrices in Float32, the compute dtype: a quantised weight is then its dequantisation read by the
             // product, cast(quantized, Float32), the form a backend fuses; other matrices as held)
             $dt = count($weights->shape($n)) <= 1 || $weights->quantFormat($n) !== null ? DType::Float32 : $weightDtype;

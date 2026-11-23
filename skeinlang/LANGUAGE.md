@@ -606,6 +606,13 @@ any of nothing false (`s48`). Value reductions (`sum`, `max`, `min`, `mean`, `pr
 - Round 94: views in arithmetic progression (`first`, `last`, `from`, `slice`, `step`) are lowered as strided slices, not gathers.
   Values known when building stay known through a loop over an array (`sum(foreach (cfg.layer_types as ty) => ty == "linear_attention" ?
   1 : 0)` can size a tensor), and through `i64(...)` of a number, which a size or a named operation's attribute accepts.
+- Round 95: `linear4(x, q, scales, zeros)` is the product of a weight of 4-bit integers in groups (compressed-tensors' AWQ and GPTQ
+  layouts): `q` [n, k], `scales` and `zeros` [n, g], the weight `(q - zeros) * scales` per group of k / g features. The definition
+  dequantises; with UInt4 `q` and `zeros` (a host's views of the packed checkpoint) it lowers to `matmul_nbits`, and under numerics
+  'auto' / 'mixed' the activation goes through Q8_1 as skein-std's classes do. `{}` as a value is the empty record, and `r[key] = v` adds a
+  field a record lacks, so a recipe builds a record of computed keys from nothing (a state per layer: `` s[`conv.${l}`] = ... ``).
+  `slice(x, start, n)` is one slice (it was `from` then `first`). Values known when building stay known through `from`, `last`, `slice`
+  and the other selections (`zeros(x.shape.from(1), f32)`).
 
 The core hand-writes only what has nothing simpler underneath: element-wise arithmetic, comparisons and select, bit operations, casts and
 bitcast, `sqrt` and `exp2`/`log2`, gather (computed indexing), scatter with a combine rule, ranges (`a to b`), constants, and sorting (`sort`,
@@ -683,6 +690,41 @@ differentiates and trains them as its own. This is the one mechanism for trainin
 - Measured: a two-layer perceptron and a transformer block (rmsNorm, causal attention, SwiGLU) in SkeinLang train with the same losses
   step by step as their twins built in PHP, from scratch, fine-tuned from a saved checkpoint, and with LoRA adapters
   (`bindings/php/skein-std/tests/LangTest.php`).
+
+## Run-time sizes (round 95)
+
+A host's graph has dimensions bound when it is computed: a Graph's Inputs name them (`new Input('tokens', Int64, ['batch', 'seq'])`) and
+`withDimensions()` bounds them. A recipe built for such arguments (`sk_lang_build`) is **one graph for every size**: a Generator runs the
+same decoder for prompts of any chunk length and any number of rows, as it runs skein-std's own model classes.
+
+- **In the language nothing changes.** A shape name in a parameter's annotation (`tokens: i64[b, t]`) is bound to the argument's
+  dimension as always; when that dimension is symbolic, the name stands for a size known only when the graph runs. Arithmetic on sizes
+  (`b * t`, `t - 1`), `zeros([b, t], f32)`, `range(t)`, `x.slice(t - 1, 1, axis: 1)`, `reshape(x, [b, t, h, d])` and a row's lookup
+  (`foreach (tokens as row) => take(embed, row, axis: 0)`) all work, and become expressions of the dimensions (`dim(tokens, 1) - 1`).
+- **The contract** (the language's, whatever the implementation): a program built for run-time sizes is one graph whose structure does
+  not depend on them. A size may flow into shapes, reshapes, ranges, slices' starts and lengths and integer arithmetic on tensors; it
+  may not decide the program: a choice made when building (`if (t > 1)` choosing a prefill path, `t == 1 ? a : b`), a loop run
+  element by element over a size, an integer attribute (an axis, top-k's k, a scan's length), a floating point value made from a size,
+  a tensor computed when building from a size (an index list made on the host). Each is a build error at its line ("this condition
+  depends on a run-time size ('batch', 'seq')"). To choose by size, choose with data (`where`), or build one program per case.
+- **The implementation** (round 95, `core/src/lang/dims.cpp`; it may change without changing the contract): the interpreter computes
+  with known sizes, so the recipe is built three times, its run-time dimensions set to probe sizes (distinct primes from 1009 to 2357,
+  per probe and per dimension), and the three graphs are walked together. Nodes that are the same object in every build are kept; where
+  they differ the operation, its operand count, rank and dtype must agree, and a value that differs must be of the form `c * m + o`,
+  `m` one dimension or a product of two, `c` and `o` integers: two probes give `c` and `o`, the third checks. It becomes that expression
+  of the arguments' dimensions where libskein takes one (a dimension of a reshape, full, broadcast or slice, a scalar operand such as
+  arange's ends); a slice at a run-time start keeps its known length (a take of `start + 0 .. n - 1`). Zeros of a run-time shape are
+  `full`, a range is `arange`. The interpreter records every choice made when building (an if or `?:` decided then, a loop run element
+  by element and its length) with its place; the probes' records must be equal, and a fourth build with every run-time size 1 must make
+  the same choices (the probes are large, so `t > 1` decides alike at all three). What this does not prove: a threshold above the
+  largest probe (`if (t > 4096)`) decides alike in all four builds and is not caught. A checker that carries sizes as symbols (each
+  size-derived number marked, a condition reading one refused) would prove the contract in one build; it is the intended replacement.
+  An error raised at a probe size says so and gives the probe sizes.
+- The batch axis stays the batch: a run-time `b` is read only as itself (a reshape's leading dimension, a broadcast along it), so
+  libskein's dynamic batching coalesces concurrent calls of the recipe's graph as it does the model classes' (`b * t` flattens rows and
+  tokens together, which a batch cannot be split from: write a row's lookup as a `foreach` over the rows).
+- Measured (round 95): skein-std's Generator runs `Skein\Llm\Qwen3_5` (`CausalLM::withRecipe()`): prefill chunks, decoding with slots,
+  dynamic batching through fibers, from 1 to 16 rows, with the class's tokens (STATUS round 95).
 
 ## Future directions (not part of version 1)
 

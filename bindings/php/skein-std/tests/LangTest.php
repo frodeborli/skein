@@ -135,7 +135,7 @@ t('round 94: Skein\lang\build: a record argument is the recipe\'s w[...] by lite
     check($b['checks'][0]['value']->compute(['i' => $in['i']])->toArray()[2] === 7, 'the value its message names');
 });
 
-t('round 94: Skein\lang\build: a record field given as a Closure is called when the recipe first reads it, and only then (a checkpoint\'s tensors converted on demand); an exception it throws is the build\'s; r[key] = v replaces a field of a record (a key known when building, computed too), a field it lacks is an error', function () {
+t('round 94: Skein\lang\build: a record field given as a Closure is called when the recipe first reads it, and only then (a checkpoint\'s tensors converted on demand); an exception it throws is the build\'s; r[key] = v replaces a field of a record (a key known when building, computed too); round 95: a field it lacks is added, after the others', function () {
     $called = [];
     $w = ['a' => function () use (&$called) { $called[] = 'a'; return lang_rand([3], 1); }, 'b' => function () use (&$called) { $called[] = 'b'; return lang_rand([3], 2); }];
     $b = Skein\lang\build(__DIR__ . '/x.skein', ['w' => $w], 'skein 1; (w) => { y: w["a"] * 2.0 }');
@@ -149,9 +149,8 @@ t('round 94: Skein\lang\build: a record field given as a Closure is called when 
         'skein 1; (s) => { let r = s; foreach sequential (range(2) as l) { r[`p.${l}`] = r[`p.${l}`] + 1.0; } { out: r } }');
     check(array_keys($b['outputs']) === ['out.p.0', 'out.p.1'], 'the record\'s fields as outputs: ' . implode(',', array_keys($b['outputs'])));
     check(abs($b['outputs']['out.p.1']->compute()->toArray()[0] - (lang_rand([2], 4)->toArray()[0] + 1.0)) < 1e-6, 'the field replaced');
-    $e = null;
-    try { Skein\lang\build(__DIR__ . '/x.skein', ['s' => ['a' => lang_rand([2], 3)]], 'skein 1; (s) => { let r = s; r["b"] = 1.0; { out: r } }'); } catch (\Throwable $t) { $e = $t->getMessage(); }
-    check($e !== null && str_contains($e, "no field 'b'"), 'a field it lacks: ' . $e);
+    $b = Skein\lang\build(__DIR__ . '/x.skein', ['s' => ['a' => lang_rand([2], 3)]], 'skein 1; (s) => { let r = s; r["b"] = f32(1); { out: r } }');
+    check(array_keys($b['outputs']) === ['out.a', 'out.b'], 'a field added: ' . implode(',', array_keys($b['outputs'])));
 });
 
 t('round 94: what a recipe lowers to stays what a backend recognises: values known when building stay known through a foreach over a list (zeros() of a size from it), a conversion to the dtype a value has adds no cast, x[a to b] with a step is a slice; explain names the named operations; checks => false leaves positions unchecked', function () {
@@ -235,4 +234,95 @@ t('round 94: Qwen3.5 as a recipe (models/llm/qwen3_5.skein through the generated
         $seq[] = $out;
     }
     check($seq[0] === $seq[1], 'class ' . json_encode($seq[0]) . ' recipe ' . json_encode($seq[1]));
+});
+
+t('round 95: run-time sizes: a recipe built for Inputs with symbolic dimensions (\'batch\', \'seq\') is one graph for every size, bound when it is computed: reshapes, zeros, ranges, a slice at t - 1 and a row\'s embedding become expressions of the dimensions, the results as a build at those sizes gives; a loop over a run-time size and a size in an integer attribute are build errors that say so', function () {
+    $x = new Input('x', DType::Float32, ['batch', 'seq', 4]);
+    $p = new Input('p', DType::Int64, ['batch']);
+    $tok = new Input('tok', DType::Int64, ['batch', 'seq']);
+    $src = 'skein 1; (x: f32[b, t, d], p: i64[b], tok: i64[b, t], emb) => { y: reshape(x, [b * t, d]), last: reshape(x.slice(t - 1, 1, axis: 1), [b, d]), z: zeros([b, t], f32) + 1.0, pos: reshape(p, [b, 1]) + range(t), e: foreach (tok as r) => take(emb, r, axis: 0), s: sum(x) }';
+    $emb = lang_rand([7, 3], 41);
+    $g = new Skein\Graph(Skein\lang\build(__DIR__ . '/x.skein', ['x' => $x, 'p' => $p, 'tok' => $tok, 'emb' => $emb], $src)['outputs']);
+    foreach ([[2, 3], [1, 5], [3, 1]] as [$b, $t]) {
+        $xv = lang_rand([$b, $t, 4], 40 + $b);
+        $pv = Buffer::fromString(pack('q*', ...range(5, 4 + $b)))->view(DType::Int64, [$b]);
+        $tv = Buffer::fromString(pack('q*', ...array_map(fn($i) => $i % 7, range(0, $b * $t - 1))))->view(DType::Int64, [$b, $t]);
+        $got = $g->compute(['x' => $xv, 'p' => $pv, 'tok' => $tv]);
+        $want = (new Skein\Graph(Skein\lang\build(__DIR__ . '/x.skein', ['x' => $xv, 'p' => $pv, 'tok' => $tv, 'emb' => $emb], $src)['outputs']))->compute([]);
+        foreach ($got as $k => $v) check(json_encode($v->toArray()) === json_encode($want[$k]->toArray()), "b $b, t $t, output $k: " . json_encode($v->toArray()) . ' against ' . json_encode($want[$k]->toArray()));
+    }
+    $e = null;
+    try { Skein\lang\build(__DIR__ . '/x.skein', ['x' => $x], 'skein 1; (x: f32[b, t, d]) => { let s = zeros([d], f32); foreach sequential (range(t) as i) { s = s * 2.0 + 1.0; } { y: s } }'); } catch (\Throwable $th) { $e = $th->getMessage(); }
+    check($e !== null && str_contains($e, 'run-time size'), 'a loop over a run-time size: ' . $e);
+    $e = null;
+    try { Skein\lang\build(__DIR__ . '/x.skein', ['x' => $x], 'skein 1; (x: f32[b, t, d]) => { y: softmax(x, axis: t - 1) }'); } catch (\Throwable $th) { $e = $th->getMessage(); }
+    check($e !== null && str_contains($e, 'run-time size'), 'a size in an integer attribute: ' . $e);
+});
+
+t('round 95: run-time sizes: a choice made on a size when building (if (t > 1): a prefill path; t == 1 ? ...) is refused at its line, also when only size 1 decides it otherwise (the probe sizes are large), and a loop over a size names its line', function () {
+    $x = new Input('x', DType::Float32, ['batch', 'seq', 4]);
+    $cases = [
+        "skein 1;\n(x: f32[b, t, d]) => {\n    if (t > 1) { { y: x * 2.0 } } else { { y: x } }\n}" => '3:5',
+        "skein 1;\n(x: f32[b, t, d]) => {\n    { y: t == 1 ? x : x * 2.0 }\n}" => '3:10',
+        "skein 1;\n(x: f32[b, t, d]) => {\n    if (t > 1200) { { y: x * 2.0 } } else { { y: x } }\n}" => '3:5',
+    ];
+    foreach ($cases as $src => $at) {
+        $e = null;
+        try { Skein\lang\build(__DIR__ . '/x.skein', ['x' => $x], $src); } catch (\Throwable $th) { $e = $th->getMessage(); }
+        check($e !== null && str_contains($e, 'depends on a run-time size') && str_contains($e, "x.skein:$at"), "$at: " . $e);
+    }
+    // a choice on a size known when building is not one: d is 4 in every build
+    $ok = Skein\lang\build(__DIR__ . '/x.skein', ['x' => $x], "skein 1;\n(x: f32[b, t, d]) => { y: d > 1 ? x * 2.0 : x }")['outputs']['y'];
+    check($ok->op === Skein\Op::Mul, 'a known size decides: ' . $ok->op->value);
+});
+
+t('round 95: slice(x, start, n) is one slice (it was from() then first(): two, which a backend copied twice: Qwen3.5\'s split of the convolution\'s output)', function () {
+    $x = new Skein\Input('x', DType::Float32, [2, 10]);
+    $y = Skein\lang\build(__DIR__ . '/x.skein', ['x' => $x], 'skein 1; (x) => { y: x.slice(3, 4, axis: 1) }')['outputs']['y'];
+    check($y->op === Skein\Op::Slice && $y->operands[0]->op !== Skein\Op::Slice, 'one slice of x: ' . $y->op->value . ' of ' . $y->operands[0]->op->value);
+    $v = Skein\lang\build(__DIR__ . '/x.skein', ['x' => lang_rand([2, 10], 3, 1.0)], 'skein 1; (x) => { y: x.slice(8, 4, axis: 1) }')['outputs']['y'];
+    check(json_encode($v->shape) === '[2,2]', 'clipped at the end: ' . json_encode($v->shape));
+});
+
+t('round 95: from(), last() and slice() of a value known when building stay known when lowering (zeros(x.shape.from(1)) was "depends on the data")', function () {
+    $x = new Skein\Input('x', DType::Float32, [3, 4, 5]);
+    foreach (['x.shape.from(1)' => [4, 5], 'x.shape.last(2)' => [4, 5], 'x.shape.slice(1, 1)' => [4]] as $e => $want) {
+        $y = Skein\lang\build(__DIR__ . '/x.skein', ['x' => $x], "skein 1; (x) => { y: zeros($e, f32) }")['outputs']['y'];
+        check(json_encode($y->shape) === json_encode($want), "$e: " . json_encode($y->shape));
+    }
+});
+
+t('round 95: a float argmax lowers its NaN rows with isnan as skein-std writes it (equal(cast(x == x, Bool), false)), not bitwise_xor: ggml-cuda then runs one argmax pass, not two (the recipe was 4% slower at 8 rows)', function () {
+    $x = new Input('x', DType::Float32, [3, 5]);
+    $y = Skein\lang\build(__DIR__ . '/x.skein', ['x' => $x], 'skein 1; (x) => { y: foreach (x as row) => argmax(row) }')['outputs']['y'];
+    $ops = []; $seen = new SplObjectStorage; $st = [$y];
+    while ($st) { $e = array_pop($st); if (!($e instanceof Skein\Expression) || isset($seen[$e])) continue; $seen[$e] = true; $ops[$e->op->value] = 1; foreach ($e->operands as $o) $st[] = $o; }
+    check(!isset($ops['bitwise_xor']), 'no bitwise_xor: ' . implode(' ', array_keys($ops)));
+    $v = Buffer::fromString(pack('g*', 1, 3, 2, 0, 3, NAN, 1, NAN, 0, 0, 2, 2, 1, 2, 0))->view(DType::Float32, [3, 5]);
+    $got = Skein\lang\build(__DIR__ . '/x.skein', ['x' => $v], 'skein 1; (x) => { y: foreach (x as row) => argmax(row) }')['outputs']['y']->compute()->toArray();
+    check($got === [1, 0, 0], 'first largest, first NaN: ' . json_encode($got));
+});
+
+t('round 95: std linear4 (a weight of 4-bit integers in groups: AWQ, GPTQ) lowers to matmul_nbits for UInt4 q and zero points, its activation Q8_1 under numerics auto (as skein-std\'s model classes), and computes what the definition computes', function () {
+    $n = 4; $k = 64; $g = 2;
+    mt_srand(5);
+    $qv = array_map(fn() => mt_rand(0, 15), range(1, $n * $k));
+    $zv = array_map(fn() => mt_rand(0, 15), range(1, $n * $g));
+    $pack = fn(array $v) => Buffer::fromString(implode('', array_map(fn($i) => chr($v[2 * $i] | ($v[2 * $i + 1] << 4)), range(0, intdiv(count($v), 2) - 1))));
+    $q4 = $pack($qv)->view(DType::UInt4, [$n, $k]);
+    $z4 = $pack($zv)->view(DType::UInt4, [$n, $g]);
+    $sc = lang_rand([$n, $g], 7, 0.1);
+    $x = lang_rand([3, $k], 8, 1.0);
+    $src = 'skein 1; (x, q, scales, zeros) => { y: linear4(x, q, scales, zeros) }';
+    $b = Skein\lang\build(__DIR__ . '/x.skein', ['x' => $x, 'q' => $q4, 'scales' => $sc, 'zeros' => $z4], $src);
+    check($b['outputs']['y']->op === Skein\Op::MatmulNbits, 'matmul_nbits: ' . $b['outputs']['y']->op->value);
+    $q8 = Buffer::fromString(pack('C*', ...$qv))->view(DType::UInt8, [$n, $k]);
+    $z8 = Buffer::fromString(pack('C*', ...$zv))->view(DType::UInt8, [$n, $g]);
+    $d = Skein\lang\build(__DIR__ . '/x.skein', ['x' => $x, 'q' => $q8, 'scales' => $sc, 'zeros' => $z8], $src)['outputs']['y'];
+    check($d->op !== Skein\Op::MatmulNbits, 'UInt8: the definition');
+    $a = $b['outputs']['y']->compute()->toArray(); $w = $d->compute()->toArray();
+    $err = 0.0; foreach ($a as $i => $row) foreach ($row as $j => $v) $err = max($err, abs($v - $w[$i][$j]));
+    check($err < 1e-4, 'matmul_nbits against the definition: ' . $err);
+    $act = Skein\lang\build(__DIR__ . '/x.skein', ['x' => $x, 'q' => $q4, 'scales' => $sc, 'zeros' => $z4], $src, ['numerics' => 'auto'])['outputs']['y']->operands[0];
+    check($act->op === Skein\Op::Cast, 'numerics auto: the activation through Q8_1');
 });

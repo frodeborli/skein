@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 95: the standard library's linear4, a product with a weight of 4-bit integers in groups (AWQ and GPTQ in compressed-tensors' form;
+// definition: here with UInt8 q and zero points, which stay the definition; lowered with UInt4 ones: matmul_nbits)
+//! input x = rng.standard_normal((3, 64)).astype(np.float32)
+//! input q = rng.integers(0, 16, (5, 64)).astype(np.uint8)
+//! input scales = (rng.standard_normal((5, 2)) / 8).astype(np.float32)
+//! input zeros = rng.integers(0, 16, (5, 2)).astype(np.uint8)
+//! expect y = linear4(x, q, scales, zeros)
+//! tol 1e-5 1e-5
+skein 1;
+(x, q, scales, zeros) => { y: linear4(x, q, scales, zeros) }

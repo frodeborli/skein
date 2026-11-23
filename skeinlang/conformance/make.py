@@ -94,6 +94,13 @@ def rms_norm_offset(x, w, eps=1e-6):
     return rms_norm(x, (w.astype(np.float64) + 1), eps).astype(x.dtype)
 
 
+def linear4(x, q, scales, zeros):
+    """(round 95) x @ w^T, w[i, j] = (q[i, j] - zeros[i, j // b]) * scales[i, j // b], b = k / g"""
+    k, g = q.shape[1], scales.shape[1]
+    grp = np.arange(k) // (k // g)
+    w = (q.astype(np.float32) - zeros[:, grp].astype(np.float32)) * scales[:, grp].astype(np.float32)
+    return (x.astype(np.float32) @ w.T).astype(np.float32)
+
 def softplus(x):
     x64 = x.astype(np.float64)
     return np.log1p(np.exp(x64)).astype(x.dtype)

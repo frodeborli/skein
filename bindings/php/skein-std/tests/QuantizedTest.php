@@ -66,3 +66,21 @@ t('round 90: byteLength() of a compressed-tensors weight is its stored parts\' b
     check($w->byteLength('layer.fc.weight') === 16 * 16 * 4 + 16 * 4 * 4 + 2 * 8 + 2 * 4 * 4, 'bytes: ' . var_export($w->byteLength('layer.fc.weight'), true));
     array_map('unlink', glob("$dir/*")); rmdir($dir);
 });
+
+t('round 95: a recipe\'s record w holds a compressed-tensors weight as base.weight_packed, _scale and _zero_point (Weights names it base.weight, its dequantisation: the 27B AWQ recipe multiplied a dense weight the ggml backend could not read)', function () {
+    $dir = sys_get_temp_dir() . '/rq' . getmypid(); @mkdir($dir);
+    [$wd, $path] = make_pack_quantized($dir, 'layer.fc', 16, 128, 32, true, 6);
+    file_put_contents("$dir/probe.skein", "skein 1;\nprobe(cfg) => (x, w) => { y: linear4(x, w[\"layer.fc.weight_packed\"], w[\"layer.fc.weight_scale\"], w[\"layer.fc.weight_zero_point\"]) };\n");
+    $r = new class(new Weights($path), [], DType::Float32) extends Skein\Recipe {
+        public const RECIPE = 'probe.skein';
+        public function go(array $t): array { return $this->call('probe', [], $t); }
+    };
+    $old = Skein\Recipe::$root; Skein\Recipe::$root = $dir;
+    try { $o = $r->go(['x' => new Input('x', DType::Float32, [1, 128])])['outputs']; } finally { Skein\Recipe::$root = $old; }
+    check($o['y']->op === Skein\Op::MatmulNbits, 'matmul_nbits: ' . $o['y']->op->value);
+    $xv = []; for ($i = 0; $i < 128; $i++) $xv[] = sin($i) + 0.5;
+    $got = flat((new Skein\Project(prefer: 'accuracy', backend: 'reference'))->compute(new Graph(['y' => $o['y']]), ['x' => F($xv, [1, 128])])[0]);
+    $want = []; for ($row = 0; $row < 16; $row++) { $s = 0.0; for ($c = 0; $c < 128; $c++) $s += $wd[$row][$c] * $xv[$c]; $want[] = $s; }
+    close($got, $want, 1e-4, 'linear4 of the record');
+    array_map('unlink', glob("$dir/*")); rmdir($dir);
+});

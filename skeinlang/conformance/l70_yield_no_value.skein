@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // round 79: yielding something with no value (an empty block) is a build error at the yield, interpreted and lowered alike (it was an
-// array of no values when interpreted, and "not lowered yet" when lowered)
-//! error build 6:32 nothing to yield: this has no value
+// array of no values when interpreted, and "not lowered yet" when lowered). Round 95: `{}` as a value is the empty record, so the block
+// here has a statement and no value
+//! error build 7:32 nothing to yield: this has no value
 skein 1;
-() => foreach (0 to 2 as x) => {}
+() => foreach (0 to 2 as x) => { let a = x; }

@@ -88,13 +88,13 @@ A model file exports **named functions of its config**. Each returns the functio
 // Qwen3.5 / 3.6 (text): ...                                   (the comment above a function is its documentation)
 decoder(cfg) => (tokens: i64[b, t], positions: i64[b], slots: i64[b], w, state) => { logits: ..., next: ..., out: { "conv.0": ..., ... } };
 forward(cfg) => (tokens: i64[t], w) => { logits: ... };        // training: every position's logits, no caches
-states(cfg, cap: int, pool: int, kvDtype, stateDtype) { { conv: zeros([layers, pool, c, k - 1], f32), ... } }  // per kind, stacked
+states(cfg, cap: int, pool: int, kvDtype, stateDtype) { let s = {}; ...; s }  // one pool per layer: conv.<l>, ssm.<l>, k.<l>, v.<l>
 ```
 
 `states()` replaces the PHP `stateSpec()`. The host reads the dtypes and shapes of the returned expressions without computing
-them, so cache and state shapes are defined once, in the recipe, for every language. It returns each kind stacked over its layers (a
-record cannot be built field by field: STATUS round 94); the host splits them into one pool per layer, `<kind>.<i>`, which is what the
-decoder's `state` takes and `out` returns: separate tensors a backend updates in place.
+them, so cache and state shapes are defined once, in the recipe, for every language. Since round 95 it returns one pool per layer by
+the layer's index (`conv.<l>`, `k.<l>`: the names of skein-std's classes), built field by field (``let s = {}; s[`k.${l}`] = ...``):
+separate tensors a backend updates in place.
 
 The weights `w` and the states `state` are record arguments. With `sk_lang_build` the host gives each field as a tensor or an
 expression, so a field can be:
@@ -151,9 +151,10 @@ The class names keep each model's own capitalisation (`Qwen3_5`, `UNet2D`, `ViT`
 - **Quantised weights** stay out of the recipe's maths:
   - GGUF blocks are given as expressions that dequantise. libskein fuses them with the product that reads them, as the PHP classes
     rely on today.
-  - Compressed-tensors 4-bit (AWQ/GPTQ) needs `matmul_nbits` with a packed UInt4 operand. The recipe calls `linear(x, w, name)`,
-    and a std function picks the 4-bit product when `has(w, name + ".weight_packed")`. That needs a UInt4 view and the named
-    operation from the language (see STATUS round 94, "SkeinLang limits").
+  - Compressed-tensors 4-bit (AWQ/GPTQ, round 95): the host gives `name.weight_packed` as a UInt4 [n, k] view of the packed integers and
+    `name.weight_zero_point` repacked to UInt4 [n, g] (the format's host part, like GGUF's blocks); the recipe's `_lin(x, w, name)` calls
+    std's `linear4(x, q, scales, zeros)` when `has(w, name + ".weight_packed")`. Its definition dequantises; lowered with UInt4 operands it
+    is libskein's `matmul_nbits` (Skein's own AWQ kernels on ggml-cuda), its activation Q8_1 where the build's numerics say so.
 
 ## What stays in each language
 
@@ -166,22 +167,22 @@ Recipes are pure graphs. Each binding keeps, as a small shared library (not per 
   - tokenizers and chat templates (LANGUAGE.md: they are not part of the language).
 - **Running:**
   - Project, placement, devices and memory budgets;
-  - compiling a built graph once per shape;
+  - compiling a built graph once (since round 95 one graph for every size: a recipe built for symbolic dimensions);
   - the async integration (phasync in PHP, asyncio in Python, promises in Node).
 - **The decode loop:**
   - feeding tokens, scheduling the slot pool, continuous batching, stopping;
   - choosing the state dtype (the round-93 F16 rule);
-  - speculative rounds (MTP).
+  - speculative rounds (MTP). The draft head's graph (`speculative(cfg, k)`) belongs in the recipe; not ported yet (STATUS round 95).
 
   The loop runs the recipe's decoder graph many times; the graph itself is the recipe's.
 - **The sampler loop:** temperature, top-k/top-p, repetition penalties, and grammar constraints that read host data. The recipe can
   return top-k values and indices, as the PHP decoder's `sampleK` does today.
 - **Diffusion schedules:** the scheduler step is a recipe; the loop over steps and classifier-free guidance batching stay in the host.
 
-The PHP `Generator` and `Sampler` are this host library already. A facade that implements `CausalLM`'s graph methods by building
-its recipe is meant to plug into them unchanged. Round 94's `Skein\Llm\Qwen3_5` gives the class's tokens at the class's speed (STATUS
-round 94), but the Generator runs one graph symbolic in rows and tokens, and a build has every size known: it waits for run-time sizes in
-SkeinLang (STATUS round 94, limit 1).
+The PHP `Generator` and `Sampler` are this host library already. Since round 95 a model runs its batch decoder from its recipe with
+`$model->withRecipe()` (`CausalLM`: the facade of the class's name, `Skein\Llm\Qwen3_5`): the recipe is built once for run-time sizes
+(`'batch'`, `'seq'`; LANGUAGE.md, "Run-time sizes") and the Generator runs it unchanged, prefill chunks, slots and dynamic batching
+included (STATUS round 95).
 
 ## Order of work (proposed)
 

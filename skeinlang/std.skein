@@ -24,6 +24,17 @@ rmsNorm(x: [..., d], weight: [d], eps = 1e-6, offset = false) {
     (x.dtype)(h * (1 / sqrt(mean(h * h, axis: length(x.shape) - 1, keepdims: true) + eps)) * (offset ? w + 1 : w))
 }
 
+// x @ w^T for a weight of 4-bit integers in groups of its input features (AWQ and GPTQ checkpoints in compressed-tensors' pack-quantized
+// form, as the host gives them: q a UInt4 [n, k] view of the packed integers, zeros the zero points as UInt4 [n, g]): q [n, k] (0 .. 15),
+// and per group of k / g input features the scales [n, g] and zero points [n, g]: w[i, j] = (q[i, j] - zeros[i, j \ (k / g)]) *
+// scales[i, j \ (k / g)]. Lowered (q and zeros UInt4): libskein's matmul_nbits, Skein's own 4-bit kernels on ggml-cuda, its activation as
+// the build's numerics have it (round 95)
+linear4(x: [..., k], q: [n, k], scales: [n, g], zeros: [n, g]) {
+    let group = (0 to k - 1) \ intdiv(k, g);
+    let w = (f32(q) - f32(take(zeros, group, axis: 1))) * f32(take(scales, group, axis: 1));
+    f32(x) @ w.transpose()
+}
+
 // log(1 + exp(x)), stable for large |x|: max(x, 0) + log(1 + exp(-|x|)) (round 94)
 softplus(x) => maximum(x, 0) + log(1 + exp(-maximum(x, -x)));
 

@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 95: `{}` as a value is the empty record, and r[key] = v adds a field a record lacks (after the others): a record built field by field,
+// as a model's states per layer are (models/llm/qwen3_5.skein's states())
+//! expect a = np.float32(1.0)
+//! expect n = np.int64(3)
+//! expect s1 = np.zeros(2, np.float32)
+//! expect s2 = np.ones(3, np.float32)
+skein 1;
+() => {
+    let r = {};
+    let n = has(r, "a") ? 1 : 0;
+    r["a"] = f32(1);
+    foreach sequential (1 to 2 as l) {
+        if (l == 1) { r[`s${l}`] = zeros([2], f32); } else { r[`s${l}`] = zeros([3], f32) + 1; }
+    }
+    { a: r.a, n: n + (has(r, "s1") ? 1 : 0) + (has(r, "s2") ? 2 : 0), s1: r.s1, s2: r.s2 }
+}

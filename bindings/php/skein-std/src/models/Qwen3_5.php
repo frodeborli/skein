@@ -85,6 +85,7 @@ final class Qwen3_5 extends CausalLM
 
     public function stateSpec(int $maxLen): array
     {
+        if ($this->recipe) return $this->recipeStateSpec($maxLen, $this->stateDtype);
         $c = $this->config;
         ['hv' => $hv, 'hk' => $hk, 'dk' => $dk, 'dv' => $dv, 'ck' => $ck] = $this->dims();
         [$d] = $this->rope();
@@ -334,6 +335,7 @@ final class Qwen3_5 extends CausalLM
 
     public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0, int $slots = 0): Graph
     {
+        if ($this->recipe) return $this->recipeDecoder($maxLen, $embedInGraph, $sampleK, $slots, $this->stateDtype);
         if ($slots <= 0) return $this->build($maxLen, null, $embedInGraph, true, $sampleK);
         try {
             return $this->build($maxLen, null, $embedInGraph, true, $sampleK, false, $slots);

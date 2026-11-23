@@ -342,6 +342,52 @@ abstract class CausalLM
     /** @return array<string, array{DType, list<int>}> the state tensors a step takes and returns: name => [dtype, shape] */
     abstract public function stateSpec(int $maxLen): array;
 
+    /** (round 95) the recipe that builds this model's batch decoder and states, or null: the class's own graphs (withRecipe()) */
+    protected ?\Skein\Llm\CausalRecipe $recipe = null;
+
+    /**
+     * (round 95) This model with its batch decoder (decoder() with slots) and its states built by a SkeinLang recipe (models/llm/*.skein through its
+     * generated facade, Skein\Llm\<Class>; null: the one of this class's name) instead of this class's PHP graph: the same inputs and outputs, so a
+     * Generator runs it unchanged (one graph of run-time sizes: rows and tokens bound at each run). A copy; the weights are shared.
+     */
+    public function withRecipe(?\Skein\Llm\CausalRecipe $recipe = null): static
+    {
+        if ($recipe === null) {
+            $facade = 'Skein\\Llm\\' . (new \ReflectionClass($this))->getShortName();
+            if (!class_exists($facade)) throw new \LogicException(static::class . '::withRecipe(): no recipe facade ' . $facade);
+            $recipe = new $facade($this->weights, $this->config, $this->weightDtype, $this->cacheDtype, $this->numerics);
+        }
+        $c = clone $this;
+        $c->recipe = $recipe;
+        return $c;
+    }
+
+    /** the recipe (withRecipe()), or null */
+    public function recipe(): ?\Skein\Llm\CausalRecipe
+    {
+        return $this->recipe;
+    }
+
+    /** decoder() of a model with a recipe: its batch form built by the recipe (stateDtype: the recurrent states' dtype) */
+    protected function recipeDecoder(int $maxLen, bool $embedInGraph, int $sampleK, int $slots, DType $stateDtype): Graph
+    {
+        if ($slots <= 0 || !$embedInGraph) throw new \LogicException(static::class . '::decoder(): a recipe builds the batch form (the Generator\'s slots), with the tokens in the graph');
+        $r = $this->recipe;
+        $r->stateDtype = $stateDtype;
+        $r->numerics = $this->numerics;
+        $out = $r->step('batch', 'seq', $maxLen, $slots)->outputs;
+        $extra = [];
+        if ($sampleK > 0) $extra = ['top.values' => $top = new \Skein\Topk($out['logits'], $sampleK, -1), 'top.indices' => $top->indices];
+        return $this->describe(new Graph(['logits' => $out['logits'], 'next' => $out['next']] + $extra + array_diff_key($out, ['logits' => 1, 'next' => 1])));
+    }
+
+    /** stateSpec() of a model with a recipe: the recipe's states for one sequence */
+    protected function recipeStateSpec(int $maxLen, DType $stateDtype): array
+    {
+        $this->recipe->stateDtype = $stateDtype;
+        return $this->recipe->stateSpec($maxLen, 1);
+    }
+
     /**
      * The states that a step writes over the memory it read them from (the key/value caches: attention_kv updates them in place where the backend can): the other states are written
      * to a second set of tensors, so that the new state does not overwrite the old one while it is read.

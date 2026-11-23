@@ -9,8 +9,8 @@ namespace Skein\Llm;
  * multi-token-prediction head are not used.
  *
  * decoder(cfg) is the step of continuous batching: b rows, each a sequence in a slot of the state pools, t new tokens per row at
- * positions[r] ..; a row at position 0 starts its recurrent states from zero. The pools are one per layer, in the record `state`: conv.<i>
- * and ssm.<i> of the i-th linear attention layer, k.<i> and v.<i> of the i-th full attention layer (states() gives them stacked per kind).
+ * positions[r] ..; a row at position 0 starts its recurrent states from zero. The pools are one per layer, in the record `state` (states()):
+ * conv.<l> and ssm.<l> of linear attention layer l, k.<l> and v.<l> of full attention layer l.
  * w: the checkpoint's tensors by their Hugging Face names (model.language_model.* or model.*); the host gives vectors (norms, A_log,
  * dt_bias) in Float32 and matrices in the dtype it holds them in. Computes in Float32.
  *
@@ -21,8 +21,8 @@ final class Qwen3_5 extends \Skein\Llm\CausalRecipe
     public const RECIPE = 'llm/qwen3_5.skein';
 
     /**
-     * the state pools of pool sequences of up to cap positions, per kind stacked over the layers of that kind ([layers, pool, ...]: the
-     * decoder's state record holds layer i's as <kind>.<i>): their dtypes and shapes (zeros)
+     * the state pools of pool sequences of up to cap positions, one per layer by its index: conv.<l> and ssm.<l> of a linear attention layer,
+     * k.<l> and v.<l> of a full attention layer (zeros: their dtypes and shapes)
      *
      * @param int $cap (int, known when building)
      * @param int $pool (int, known when building)

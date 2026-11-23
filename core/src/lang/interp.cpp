@@ -1404,7 +1404,13 @@ struct Interp {
 			if (!d) fail("build", at, "zeros() needs its dtype: zeros(shape, f32) (there is no default; zerosLike(t) takes t's)");
 			if (d->t != Value::DType) fail("build", at, "zeros(dtype: ...) needs a dtype such as f32");
 			int dt = d->dt;
-			Ten z = make(dt, shape_arg(at, a.pos[0], "zeros()"));
+			std::vector<int64_t> zs = shape_arg(at, a.pos[0], "zeros()");
+			if (lowering && numel(zs) > 4096) {   /* (round 95) a large one as full(): no host buffer of it (a pending [b, t, hidden] at build-time probe sizes) */
+				bld::Items it; for (int64_t q : zs) it.push_back(bld::Item(q));
+				Ten z = of_expr(B->full(it, dt == SK_BOOL ? Opd(false) : is_float(dt) ? Opd(0.0) : Opd((int64_t)0), dt), 0);
+				return Value::tensor(z);
+			}
+			Ten z = make(dt, zs);
 			return Value::tensor(lowering ? to_sym(z) : z);
 		}
 		if (f == "equals") {   /* one Bool: the same shape and the same values (element-wise ==, so a NaN is never equal) */
@@ -2294,6 +2300,11 @@ struct Interp {
 				affine_slices++;
 				return Value::tensor(of_expr(B->slice(expr_of(to_sym(t)), rs), 0));
 			}
+			if (ax == 0 && ix.sym.sym && !ix.sym.batch.empty() && !ix.sym.mask) {   /* (round 95) rows of x at positions of a batched loop (an embedding of tokens [b, t]):
+				 * one take with the index as it is, [batch..., idx..., post], not a gather of flattened offsets (a batch axis read only as itself) */
+				Ref e = B->take(expr_of(to_sym(t)), Opd(ix.sym.sym), 0);
+				return Value::tensor(of_expr(e, ix.sym.batch.size()));
+			}
 			if (ix.sym.batch.empty()) {   /* take() along the axis, not a gather of the flattened x (round 72: offsets past 2^24 in Float32) */
 				Ten is = ix.sym.sym ? ix.sym : to_sym(tuple_tensor(ix.pos, { (int64_t)ix.pos.size() }));
 				Ref e = B->take(expr_of(to_sym(t)), Opd(reshape(is.sym, { is.n() })), (int64_t)ax);
@@ -2328,6 +2339,11 @@ struct Interp {
 			e = v.u.expr;
 		}
 		if (!quant) return x;
+		return q8(x);
+	}
+	/* x quantised to Q8_1 and read back in its dtype, once per x */
+	Ref q8(const Ref &x)
+	{
 		for (auto &m : q8_made) if (m.first.p == x.p) return m.second;
 		sk_expr_info xi; sk_expr_get_info(x.p, &xi);
 		Ref f = xi.dtype == SK_FLOAT32 ? x : B->cast(Opd(x), SK_FLOAT32);
@@ -2345,7 +2361,8 @@ struct Interp {
 			if (k == 1) {
 				std::vector<std::pair<std::string, Value>> fs = *x.rec;
 				for (auto &kv : fs) if (kv.first == key) { kv.second = v; return Value::record(fs); }
-				fail("build", at, "the record has no field '" + key + "' (assignment does not add fields; " + key_hint(x, key) + ")");
+				fs.push_back({ key, v });   /* (round 95) a new field, after the others: a record built field by field (a model's states per layer) */
+				return Value::record(fs);
 			}
 		}
 		if (x.t != Value::Tensor) fail("build", at, std::string("cannot assign through brackets into ") + kind_name(x));
@@ -2405,6 +2422,18 @@ struct Interp {
 	/* slice(x, start, count, axis: 0): count elements from start (clamped as from and first are) */
 	Value slice(Node *at, Args &a)
 	{
+		/* (round 95) a tensor: one selection of the positions start .. start + n, not from() then first(), whose two slices a backend copies
+		 * twice (Qwen3.5's split of the convolution's output); a negative start or n: from()'s and first()'s errors */
+		const Value &x = a.pos[0];
+		if (x.t == Value::Tensor && !x.ten.shape.empty() && !x.ten.mask) {
+			size_t ax = (size_t)axis_arg(at, a, x.ten.shape.size(), 0);
+			int64_t len = x.ten.shape[ax], i0 = int_arg(at, a.pos[1], "slice(x, start, n): start"), n = int_arg(at, a.pos[2], "slice(x, start, n): n");
+			if (i0 >= 0 && n >= 0) {
+				std::vector<int64_t> pos;
+				for (int64_t i = i0; i < len && i < i0 + n; i++) pos.push_back(i);
+				return Value::tensor(take_axis_any(x.ten, ax, pos));
+			}
+		}
 		Args f; f.pos = { a.pos[0], a.pos[1] }; f.named = a.named;
 		Value from = select(at, "from", f);
 		Args g; g.pos = { from, a.pos[2] }; g.named = a.named;
@@ -2453,7 +2482,9 @@ struct Interp {
 		};
 		Value r = first(x);
 		if (!is_float(x.ten.dt)) return r;
-		Value nanf = prim(at, { x }, [&](std::vector<Opd> &o) { return B->cast(Opd(B->bin("bitwise_xor", B->equal(o[0], o[0]), Opd(true))), SK_FLOAT32); });
+		/* (round 95) isnan as skein-std's IsNan writes it, equal(cast(equal(x, x), Bool), false): ggml-cuda's argmax kernel then gives the
+		 * NaN rows' position from its one pass over x (bitwise_xor(x == x, true) ran a second argmax: 4% of a 0.8B decode step at 8 rows) */
+		Value nanf = prim(at, { x }, [&](std::vector<Opd> &o) { return B->cast(Opd(B->equal(Opd(B->cast(B->equal(o[0], o[0]), SK_BOOL)), Opd(false))), SK_FLOAT32); });
 		Value cond = prim2(at, "equal", r, Value::num_i(n));
 		Value rn = first(nanf);
 		return prim(at, { cond, rn, r }, [&](std::vector<Opd> &o) { return B->where(o[0], o[1], o[2]); });
@@ -2865,6 +2896,7 @@ struct Interp {
 				unrolled = true;
 				unroll_notes.push_back("the loop at " + std::to_string(n->line) + ":" + std::to_string(n->col) + " run element by element (" + std::to_string(src.n) + "): its position is used where a value known when building is required");
 			}
+			if (unrolled) decided.push_back({ n, src.n, true });
 			if (tensors && !unrolled) {
 				Value r = seq ? loop_scan(n, env, src, srcv, by_offsets, ref_off, ref_root, rp) : loop_batched(n, env, src, srcv, by_offsets, ref_off, ref_root, rp);
 				sequential_check(n, env);
@@ -3234,7 +3266,7 @@ struct Interp {
 		}
 		case K::Array: { std::vector<Value> v; for (Node *i : n->v) v.push_back(eval(i, env)); return list_literal(n, v); }
 		case K::Record: { std::vector<std::pair<std::string, Value>> f; for (Node *fi : n->v) f.push_back({ fi->s, eval(fi->x, env) }); return Value::record(f); }
-		case K::Block: return eval_block(n, env);
+		case K::Block: if (n->v.empty() && !n->x) return Value::record({}); return eval_block(n, env);   /* (round 95: `{}` as a value is the empty record) */
 		case K::If: {
 			Value c = eval(n->x, env);
 			if (c.t == Value::Tensor && c.ten.sym && c.ten.known && c.ten.host && c.ten.batch.empty() && c.ten.dt == SK_BOOL && c.ten.shape.empty()) {
@@ -3243,7 +3275,7 @@ struct Interp {
 			if (c.t == Value::Tensor && c.ten.sym) return if_sym(n, env, c);
 			bool cv = condition(n->x, c);
 			auto branch = [&](Node *b) { return !b ? Value() : b->k == K::If ? eval(b, env) : eval_block(b, env); };
-			if (c.t != Value::Tensor || c.ten.known) return branch(cv ? n->y : n->z);   /* decided when building: only that branch is built */
+			if (c.t != Value::Tensor || c.ten.known) { decided.push_back({ n, cv }); return branch(cv ? n->y : n->z); }   /* decided when building: only that branch is built */
 			/* decided by the data (round 77): both branches are part of the build, as lowered; the one not taken is built for its build
 			 * errors (then before else, build errors before run errors), its values and effects dropped */
 			if (!cv) { build_untaken(n->y, env); return branch(n->z); }
@@ -3254,7 +3286,7 @@ struct Interp {
 		}
 		case K::Ternary: {
 			Value c = eval(n->x, env);
-			if (c.t == Value::Boolw) return eval(c.b ? n->y : n->z, env);
+			if (c.t == Value::Boolw) { decided.push_back({ n, c.b }); return eval(c.b ? n->y : n->z, env); }
 			if (c.t == Value::Tensor && c.ten.dt == SK_BOOL) {
 				Value a = eval(n->y, env), b = eval(n->z, env);
 				return prim(n, { c, a, b }, [&](std::vector<Opd> &o) { return B->where(o[0], o[1], o[2]); });
@@ -3470,6 +3502,12 @@ struct Interp {
 	{
 		if (!t.sym) return take_axis(t, axis, pos);
 		if (t.mask) bld::raise(SK_E_VALUE, "a conditional yield (its length depends on the data)");
+		if (t.known && t.host && t.batch.empty() && t.n() <= 4096) {   /* (round 95) lowering, small values known when building stay known (x.shape.from(1) as a shape) */
+			Ten h = t; h.sym = Ref(); h.buf = t.host;
+			Ten r = take_axis(h, axis, pos);
+			Ten q = to_sym(r); q.weak = t.weak; q.anykind = t.anykind; q.known = true; q.host = r.buf;
+			return q;
+		}
 		size_t nb = t.batch.size();
 		/* (round 94) positions in arithmetic progression (first, from, slice, last, step: views in the language) are a strided slice, not a
 		 * gather of a constant index list: the backends' views and their fusions apply (a gather copies) */
@@ -4431,6 +4469,7 @@ struct Interp {
 	 * Float64 tensors, attention without loop axes): libskein's named operation, so that a backend's kernel applies (the definition is its
 	 * meaning; conformance std_*.skein checks that they agree); otherwise the definition */
 	std::map<std::string, int> named_used;   /* (explain) */
+	std::vector<Decision> decided;   /* (round 95) the choices made when building (build_dims) */
 	bool named_op(Node *at, const std::string &f, Env &env, Value &out)
 	{
 		auto get = [&](const char *n) -> const Value * { auto it = env.scopes.back().find(n); return it == env.scopes.back().end() ? nullptr : &it->second; };
@@ -4472,9 +4511,22 @@ struct Interp {
 			bool off = false;
 			if (!anyf(x) || !anyf(w) || !w->ten.batch.empty() || !num(get("eps"), d) || !boolv(get("offset"), off)) return false;
 			if (w->ten.dt != x->ten.dt && !(x->ten.dt != SK_FLOAT64 && w->ten.dt != SK_FLOAT64)) return false;   /* (Float64 against another width: the definition) */
-			Value r = prim(at, { *x, *w }, [&](std::vector<Opd> &o) { return B->apply("rms_norm", { o[0], o[1] }, { Builder::a_float("eps", d), Builder::a_bool("offset", off) }); });
+			/* (round 95: not elementwise: the weight as it is, not lifted to x's rank, so a backend reads the captured tensor (ggml folds 1 + w once)) */
+			Value r = prim(at, { *x, *w }, [&](std::vector<Opd> &o) { return B->apply("rms_norm", { o[0], o[1] }, { Builder::a_float("eps", d), Builder::a_bool("offset", off) }); }, false);
 			r.ten.dt = x->ten.dt;   /* (prim promotes the operands' dtypes; rms_norm's result is x's) */
 			out = r;
+		} else if (f == "linear4") {   /* (round 95) matmul_nbits: q and zeros UInt4 (the host's views of a compressed-tensors checkpoint), block k / g */
+			const Value *q = get("q"), *sc = get("scales"), *z = get("zeros");
+			if (!anyf(x) || !anyf(sc) || !q || !z || q->t != Value::Tensor || z->t != Value::Tensor || q->ten.dt != SK_UINT4 || z->ten.dt != SK_UINT4) return false;
+			if (!x->ten.batch.empty() || !q->ten.batch.empty() || !z->ten.batch.empty() || !sc->ten.batch.empty() || q->ten.shape.size() != 2 || sc->ten.shape.size() != 2) return false;
+			int64_t N = q->ten.shape[0], K = q->ten.shape[1], G = sc->ten.shape[1];
+			if (!G || K % G || z->ten.shape != sc->ten.shape || sc->ten.shape[0] != N) return false;
+			Ref xa = expr_of(to_sym(x->ten));
+			if (x->ten.dt != SK_FLOAT32) xa = B->cast(Opd(xa), SK_FLOAT32);
+			if (opt.numerics == "mixed" || opt.numerics == "auto") xa = q8(xa);   /* (skein-std's model classes: llama.cpp's Q8_1 activation where 'mixed' resolves it) */
+			Ref r = B->apply("matmul_nbits", { Opd(xa), Opd(expr_of(q->ten)), Opd(expr_of(to_sym(sc->ten))), Opd(expr_of(z->ten)) },
+				{ Builder::a_int("N", N), Builder::a_int("K", K), Builder::a_int("bits", 4), Builder::a_int("block_size", K / G) });
+			out = Value::tensor(of_expr(r, 0));
 		} else if (f == "softplus") {
 			if (!anyf(x)) return false;
 			out = prim(at, { *x }, [&](std::vector<Opd> &o) { return B->apply("softplus", { o[0] }); });
@@ -5062,6 +5114,7 @@ Built build(Module &m, sk_context *ctx, const std::vector<BuildArg> &args, const
 	if (o.lower.empty()) o.lower = "build";
 	Interp I(m, o, ctx);
 	Built b = I.build_script(args);
+	b.decisions = std::move(I.decided);
 	m.diags.insert(m.diags.end(), I.notes.begin(), I.notes.end());
 	return b;
 }
