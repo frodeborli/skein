@@ -628,13 +628,15 @@ struct InSpec { int32_t step; int index; ggml_tensor *leaf = nullptr; int dt = -
 int64_t attr_i(const sk_step &s, const char *n, int64_t d);
 
 struct Aux { int kind; int32_t pos_step; bool filled = false; ggml_tensor *t = nullptr; int64_t T = 0, MAX = 0, pad = 0, window = 0; int32_t slot_step = -1; int64_t B = 1, hk = 1, row = -1; bool bypos = false; };
-enum { AUX_ROWS, AUX_MASK, AUX_POS32, AUX_SLOT_ROWS, AUX_SLOT_MASK, AUX_SLOT_IDX, AUX_CAUSAL };   /* (AUX_CAUSAL: attention's causal mask, filled once) */   /* (AUX_POS32: positions p .. p + T - 1 as an I32 leaf, what ggml's ROPE and its fusions want;
+enum { AUX_ROWS, AUX_MASK, AUX_POS32, AUX_SLOT_ROWS, AUX_SLOT_MASK, AUX_SLOT_IDX, AUX_CAUSAL, AUX_SLOT_POS };   /* (AUX_SLOT_POS: I32 [B][2], slot and position a row: the own decode attention) */   /* (AUX_CAUSAL: attention's causal mask, filled once) */   /* (AUX_POS32: positions p .. p + T - 1 as an I32 leaf, what ggml's ROPE and its fusions want;
                                                                         * AUX_SLOT_*: attention_kv with slots, per row b its slot and position) */
 /* attention_kv with slots: a view of a pool at row b's slot, its offset set before each run (slot * stride) */
 struct SlotView { ggml_tensor *view; int32_t slot_step; int64_t b; size_t stride; };
 /* (round 91) attention_kv's keys, values and mask as flash attention reads them, cut to the positions in use: before each run ne[axis] is set to the
  * filled length rounded up to 256 (ggml-cuda's key stride: its fast paths want a multiple), at most MAX. pos_step: the position (one sequence) or the
  * rows' positions (slots: the largest) */
+/* (round 93) the plugin's decode attention over slot pools (attn_decode.cu): its shape, the custom node's userdata (Plan::ad_ops) */
+struct AdOp { int D, H, Hk, T, window; int64_t MAX, s_slot, s_pos, s_head; float scale; bool f16; };
 struct LenView { ggml_tensor *t; int axis; int32_t pos_step; bool rows; int64_t T, MAX; };
 
 /* ggml_argmax, the index never -1: ggml-cuda starts from -FLT_MAX with -1 and keeps only a larger value, so a row of -inf (or of -FLT_MAX) gave
@@ -706,6 +708,9 @@ struct Plan {
 	int64_t rg_captures = 0, rg_replays = 0;
 	int64_t part_ns = 0, part_n = 0;        /* (round 87, SKEIN_GGML_TRACE) the host's time in ggml's compute of the parts between own operations, and their number, a run */
 	int64_t pass_rows = 0;                  /* (round 87) its products of Float16 weights go in parts of this many rows past it (g_plan_info) */
+	bool attn_decode = true;                /* (round 93) option attn_decode=off: attention_kv over slot pools by the slots' gather and ggml's flash attention, not the
+	                                         * plugin's own decode attention (attn_decode.cu: each row's slot read where it is, up to its filled length) */
+	std::deque<AdOp> ad_ops;
 	bool conv_slots = true;                 /* option conv_slots=off: a slot pool's convolution states gathered, windowed and written back (no skein_conv_slots) */
 	bool gdn_slots = true;                  /* option gdn_slots=off: a slot pool's gated delta states gathered and written back (no gdn_slots.cu) */
 	int64_t mma_from = 3, mma_to = 32;      /* option q4k_mma_rows=<from>:<to>: under numerics 'mixed', the activation rows for which a Q4_K product is
@@ -844,6 +849,8 @@ int skein_capture_end(ggml_backend_t be, bool ok, void **exec);
 int skein_graph_launch(ggml_backend_t be, void *exec);
 void skein_graph_free(void *exec);
 int skein_argmax(ggml_backend_t be, const float *x, float *out, int64_t n, int64_t rows);
+int skein_attn_decode(ggml_backend_t be, const float *q, const void *k, const void *v, const int32_t *sp, float *out, int B, int T, int H, int Hk, int D,
+                      int64_t MAX, int64_t s_slot, int64_t s_pos, int64_t s_head, bool f16, float scale, int window);
 int skein_conv_slots(ggml_backend_t be, const void *x, void *pool, const int32_t *slots, const float *w, float *dst, int f16, int silu, int64_t C, int64_t K, int64_t B);
 int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, float *pool, const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B, int64_t Hk);
 }
@@ -3701,6 +3708,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			for (Aux &x : pl->aux) if (x.kind == kind && x.pos_step == s.operands[5] && x.slot_step == s.operands[6] && x.T == T && x.MAX == MAX && x.B == B && x.hk == (bypos ? 1 : Hk) && x.row == row && x.window == (kind == AUX_SLOT_MASK ? window : 0)) return x.t;
 			ggml_tensor *t = kind == AUX_SLOT_ROWS ? ggml_new_tensor_1d(in, GGML_TYPE_I64, B * T * (bypos ? 1 : Hk))
 			               : kind == AUX_SLOT_IDX ? ggml_new_tensor_1d(in, GGML_TYPE_I32, B)
+			               : kind == AUX_SLOT_POS ? ggml_new_tensor_1d(in, GGML_TYPE_I32, 2 * B)
 			               : row < 0 ? ggml_new_tensor_4d(in, GGML_TYPE_F16, MAX, T, 1, B) : ggml_new_tensor_2d(in, GGML_TYPE_F16, MAX, T);   /* (row -1: every row's mask) */
 			ggml_set_input(t);
 			Aux a; a.kind = kind; a.pos_step = s.operands[5]; a.slot_step = s.operands[6]; a.t = t; a.T = T; a.MAX = MAX; a.B = B; a.hk = bypos ? 1 : Hk; a.bypos = bypos; a.window = kind == AUX_SLOT_MASK ? window : 0; a.pad = T; a.row = row;
@@ -3727,7 +3735,22 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		};
 		ggml_tensor *q4 = ggml_reshape_4d(g, cont(O(0).t), D, H, T, B), *o = nullptr;
 		float scale = (float)attr_f(s, "scale", 1.0 / std::sqrt((double)D));
-		if (B > 1) {   /* several rows: their slots gathered ([D, MAX, Hk, B], Float32) and one flash attention over them, each row with its own mask.
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (cuda && pl->attn_decode && T <= 16 && (D == 64 || D == 128 || D == 256) && H % Hk == 0 && kc->type == vc->type && (kc->type == GGML_TYPE_F16 || kc->type == GGML_TYPE_F32)
+			&& MAX < (1LL << 30) / std::max<int64_t>(1, Hk * D)) {
+			/* (round 93) the plugin's own decode attention (attn_decode.cu): each row's keys and values read in its slot up to its filled length, no gather;
+			 * the key head read once for its query heads; split-KV with a fold. The set_rows results (kc, vc) as its sources: after the new rows */
+			AdOp op;
+			op.D = (int)D; op.H = (int)H; op.Hk = (int)Hk; op.T = (int)T; op.window = (int)window; op.MAX = MAX; op.scale = scale; op.f16 = kc->type == GGML_TYPE_F16;
+			op.s_slot = MAX * Hk * D; op.s_pos = bypos ? Hk * D : D; op.s_head = bypos ? D : MAX * D;
+			pl->ad_ops.push_back(op);
+			ggml_tensor *qa = ggml_reshape_3d(g, f32(q4), D * H, T, B);
+			ggml_tensor *args[4] = { qa, kc, vc, aux_of(AUX_SLOT_POS, -1) };
+			o = ggml_custom_4d(g, GGML_TYPE_F32, D * H, T, B, 1, args, 4, own_op_cpu, 1, &pl->ad_ops.back());
+			pl->own_ops = true;
+		}
+#endif
+		if (B > 1 && !o) {   /* several rows: their slots gathered ([D, MAX, Hk, B], Float32) and one flash attention over them, each row with its own mask.
 			            * Round 84: per row, a decode step of 32 sequences of Qwen3.5-0.8B ran 192 flash attentions, 4.6 of its 21 ms on ggml-cuda */
 			const int64_t se = D * MAX * Hk;
 			ggml_tensor *ix = aux_of(AUX_SLOT_IDX, -1);
@@ -3753,7 +3776,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			ggml_flash_attn_ext_set_prec(ob, GGML_PREC_F32);   /* [D, H, T, B] */
 			if (ggml_backend_supports_op(backend_of(pl->dev), ob)) o = ob;
 		}
-		const bool batched = o != nullptr;
+		const bool batched = o != nullptr;   /* (or the own decode attention's) */
 		for (int64_t b = 0; b < B && !batched; b++) {
 			ggml_tensor *qb = ggml_permute(g, ggml_view_4d(g, q4, D, H, T, 1, q4->nb[1], q4->nb[2], q4->nb[3], (size_t)b * q4->nb[3]), 0, 2, 1, 3);   /* [D, T, H, 1] */
 			ggml_tensor *mb = aux_of(AUX_SLOT_MASK, b);
@@ -4610,6 +4633,20 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			return GGML_STATUS_FAILED;
 #endif
 		}
+		if (const void *ud = ((const ggml_custom_op_params *)t->op_params)->userdata; !pl->ad_ops.empty()) {
+			const AdOp *op = nullptr;
+			for (const AdOp &x : pl->ad_ops) if ((const void *)&x == ud) op = &x;
+			if (op) {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+				const int64_t B = t->ne[2];
+				if (skein_attn_decode(pl->be, (const float *)t->src[0]->data, t->src[1]->data, t->src[2]->data, (const int32_t *)t->src[3]->data, (float *)t->data, (int)B, op->T,
+				                      op->H, op->Hk, op->D, op->MAX, op->s_slot, op->s_pos, op->s_head, op->f16, op->scale, op->window) != 0) return GGML_STATUS_FAILED;
+				continue;
+#else
+				return GGML_STATUS_FAILED;
+#endif
+			}
+		}
 		if (const void *ud = ((const ggml_custom_op_params *)t->op_params)->userdata; ud == &conv_slots_own[0] || ud == &conv_slots_own[1]) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			if (skein_conv_slots(pl->be, t->src[0]->data, t->src[1]->data, (const int32_t *)t->src[2]->data, (const float *)t->src[3]->data, (float *)t->data,
@@ -4877,7 +4914,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			a.filled = true;
 			continue;
 		}
-		if (a.kind == AUX_SLOT_ROWS || a.kind == AUX_SLOT_MASK || a.kind == AUX_SLOT_IDX) {
+		if (a.kind == AUX_SLOT_ROWS || a.kind == AUX_SLOT_MASK || a.kind == AUX_SLOT_IDX || a.kind == AUX_SLOT_POS) {
 			const std::vector<int64_t> &ps = row_values(a.pos_step), &ss = row_values(a.slot_step);
 			if ((int64_t)ps.size() < a.B || (int64_t)ss.size() < a.B) return fail(SK_E_VALUE, "ggml: attention_kv: %lld rows, %zu positions, %zu slots", (long long)a.B, ps.size(), ss.size());
 			for (int64_t b = 0; b < a.B; b++) if (ps[b] < 0 || ps[b] > a.MAX - a.T || ss[b] < 0) {   /* (set_rows would write outside the slot, or the pool) */
@@ -4889,6 +4926,10 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 				std::vector<int64_t> r((size_t)(a.B * a.T * a.hk));
 				for (int64_t b = 0; b < a.B; b++) for (int64_t t = 0; t < a.T; t++) for (int64_t h = 0; h < a.hk; h++)
 					r[(size_t)((b * a.T + t) * a.hk + h)] = a.bypos ? ss[b] * a.MAX + ps[b] + t : (ss[b] * a.hk + h) * a.MAX + ps[b] + t;
+				xf.set_vec(a.t, r);
+			} else if (a.kind == AUX_SLOT_POS) {
+				std::vector<int32_t> r((size_t)(2 * a.B));
+				for (int64_t b = 0; b < a.B; b++) { r[(size_t)(2 * b)] = (int32_t)ss[b]; r[(size_t)(2 * b + 1)] = (int32_t)ps[b]; }
 				xf.set_vec(a.t, r);
 			} else if (a.kind == AUX_SLOT_IDX) {
 				std::vector<int32_t> r((size_t)a.B);
@@ -5477,6 +5518,11 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
 		if (v != "used" && v != "full") return fail(SK_E_VALUE, "ggml: attention_length is used or full, not '%s'", v.c_str());
 		pl->attn_len = v == "used";
+	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "attn_decode=", 12)) {
+		std::string v = options[i] + 12;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		pl->attn_decode = !(v == "off" || v == "false" || v == "0");
 	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "conv_slots=", 11)) {
 		std::string v = options[i] + 11;
