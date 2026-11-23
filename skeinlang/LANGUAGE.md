@@ -591,6 +591,22 @@ any of nothing false (`s48`). Value reductions (`sum`, `max`, `min`, `mean`, `pr
   `std.skein` definitions; lowered, `flatten`, `unflatten` and `reshape` are the C reshape, and the conformance suite runs that fast
   path against the definition, which is its oracle (`std_flatten_unflatten`).
 
+- **Round 94: the standard library for model recipes.** Each is a `std.skein` definition that lowers to libskein's named operation when
+  its arguments fit (the conformance suite checks the two agree, `std_*`):
+  - `rmsNorm(x, weight, eps, offset: false)` computes in at least Float32 and rounds once to x's dtype. `offset: true` multiplies by
+    1 + weight (Gemma and Qwen3.5 checkpoints). The weight may be of another float dtype (a Float32 norm in a half-precision model).
+  - `softplus(x)`.
+  - `rope(x, positions, theta, rotaryDim: d)`: partial rotary embeddings; positions may have leading axes that broadcast against x's.
+  - `causalConv1d(x, state, weight, silu: false)` gives `{ y, state }`: the short convolution of Mamba and gated delta rule layers.
+  - `gatedDeltaRule(q, k, v, g, beta, state, scale, l2: true)` gives `{ y, state }`. The definition goes token by token; the operation is
+    chunked over several tokens. A Float16 state is computed in Float32.
+  - `l2Normalize(x)`.
+  - `attentionSlots(q, k, v, kPool, vPool, positions, slots)` gives `{ out, k, v }`: attention over key/value caches in pools of slots,
+    one row per sequence (continuous batching). Lowered, it is `attention_kv` with its slots operand.
+- Round 94: views in arithmetic progression (`first`, `last`, `from`, `slice`, `step`) are lowered as strided slices, not gathers.
+  Values known when building stay known through a loop over an array (`sum(foreach (cfg.layer_types as ty) => ty == "linear_attention" ?
+  1 : 0)` can size a tensor), and through `i64(...)` of a number, which a size or a named operation's attribute accepts.
+
 The core hand-writes only what has nothing simpler underneath: element-wise arithmetic, comparisons and select, bit operations, casts and
 bitcast, `sqrt` and `exp2`/`log2`, gather (computed indexing), scatter with a combine rule, ranges (`a to b`), constants, and sorting (`sort`,
 `topk`). Everything else is a SkeinLang definition in the standard library (always available, no import): reductions, scans, matmul,
@@ -647,9 +663,23 @@ differentiates and trains them as its own. This is the one mechanism for trainin
   writes in place).
 - **LoRA and other adapters**: a field given as an expression, `W + B A * alpha / r` with W the frozen tensor and A, B Parameters. The
   recipe is unchanged; only A and B train.
+- **Lazy fields.** A record argument's field may be given lazily: in PHP, as a Closure that is called the first time the recipe reads the
+  field (C: `sk_lang_arg.resolve`). A checkpoint's tensors are given this way, so only the tensors a model reads are converted or mapped.
 - **Run checks** (a position out of bounds, a key written twice) cannot stop the host's graph: `sk_lang_build` returns each as a Bool
   expression that must be false everywhere, the value its message names, and the message with `{value}` in its place, for the host to
   compute with its outputs or to leave out where its own inputs are already checked (a Generator's token ids).
+- **Options for a host's decode loop** (`sk_lang_build` only): `checks=false` uses positions read from data (token ids, slots) as they
+  are, with no run checks and no clamped copy of the index, so a backend sees the program's own reads and writes of a slot pool (an
+  out-of-bounds position is then undefined: the host vouches for them). `numerics=llama.cpp|auto|mixed` makes a product whose weight is
+  read from Q8_0, Q4_K, Q5_K or Q6_K blocks (through casts, transposes and reshapes) read its activation quantised to Q8_1 and back, as
+  skein-std's model classes do under those numerics; the graph's setting `numerics` then resolves it per device. `explain=true` returns,
+  among the notes, the standard-library calls that became named operations and the loops run element by element.
+- **Records are values, replaced field by field**: `r[key] = v` (a key known when building, a computed one too) gives `r` a new value of
+  the field it already has; it never adds one. A loop over layers writes its states this way (``st[`conv.${i}`] = ...``), and a record
+  result comes back as one output per field, `out.conv.0`.
+- What the lowering keeps recognisable to a backend (round 94): a conversion to the dtype a value already has is the value (no cast), a
+  reshape to the shape it has is the value, a product without loop axes takes its operands as they are (a weight read through its
+  transpose stays a view), `x[a to b step c]` is a strided slice, `argmax` reads `arange(0, n)` as skein-std's `Argmax` does.
 - Measured: a two-layer perceptron and a transformer block (rmsNorm, causal attention, SwiGLU) in SkeinLang train with the same losses
   step by step as their twins built in PHP, from scratch, fine-tuned from a saved checkpoint, and with LoRA adapters
   (`bindings/php/skein-std/tests/LangTest.php`).

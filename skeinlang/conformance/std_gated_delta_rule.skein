@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 94: the standard library's gatedDeltaRule: 4 tokens and 1 token, 2 key heads under 4 value heads, from a state (a definition, token by
+// token; lowered: gated_delta_rule, whose chunked form for several tokens agrees within the tolerance)
+//! input q = rng.standard_normal((1, 4, 2, 8)).astype(np.float32)
+//! input k = rng.standard_normal((1, 4, 2, 8)).astype(np.float32)
+//! input v = rng.standard_normal((1, 4, 4, 6)).astype(np.float32)
+//! input g = -np.abs(rng.standard_normal((1, 4, 4))).astype(np.float32)
+//! input beta = (1 / (1 + np.exp(-rng.standard_normal((1, 4, 4))))).astype(np.float32)
+//! input st = rng.standard_normal((1, 4, 8, 6)).astype(np.float32) / 4
+//! expect many = gated_delta_rule(q, k, v, g, beta, st)
+//! expect one = gated_delta_rule(q[:, :1], k[:, :1], v[:, :1], g[:, :1], beta[:, :1], st)
+//! tol 1e-4 1e-5
+skein 1;
+(q, k, v, g, beta, st) => {
+    many: gatedDeltaRule(q, k, v, g, beta, st),
+    one: gatedDeltaRule(take(q, [0], axis: 1), take(k, [0], axis: 1), take(v, [0], axis: 1), take(g, [0], axis: 1), take(beta, [0], axis: 1), st)
+}

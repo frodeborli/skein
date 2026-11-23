@@ -415,6 +415,71 @@ std::string diags_json(const std::vector<Diag> &ds)
 	return o + "]";
 }
 
+/* (round 94) the main file's named functions as JSON, for the generators of typed facades: name, the comment lines right above it, the
+ * parameters (name, the declared type as written, whether it has a default) and, for a function whose body is a lambda (a model of a config:
+ * decoder(cfg) => (tokens: i64[b, t], ...) => ...), the lambda's parameters; "doc" at the top: the file's leading comment after the licence line */
+static std::string type_text(const Node *t)
+{
+	if (!t) return "";
+	std::string o = t->s;
+	if (t->flag) { o += "["; for (size_t i = 0; i < t->strs.size(); i++) o += (i ? ", " : "") + t->strs[i]; o += "]"; }
+	return o;
+}
+static std::vector<std::string> lines_of(const std::string &src)
+{
+	std::vector<std::string> v;
+	size_t a = 0;
+	while (a <= src.size()) { size_t e = src.find('\n', a); if (e == std::string::npos) e = src.size(); v.push_back(src.substr(a, e - a)); a = e + 1; }
+	return v;
+}
+static std::string comment_above(const std::vector<std::string> &ls, int line)
+{
+	std::vector<std::string> got;
+	for (int i = line - 2; i >= 0 && i < (int)ls.size(); i--) {
+		size_t k = ls[(size_t)i].find_first_not_of(" \t");
+		if (k == std::string::npos || ls[(size_t)i].compare(k, 2, "//") != 0) break;
+		std::string c = ls[(size_t)i].substr(k + 2);
+		if (!c.empty() && c[0] == ' ') c.erase(0, 1);
+		got.insert(got.begin(), c);
+	}
+	std::string o;
+	for (size_t i = 0; i < got.size(); i++) o += (i ? "\n" : "") + got[i];
+	return o;
+}
+static std::string params_json(const std::vector<Node *> &ps)
+{
+	std::string o = "[";
+	for (size_t i = 0; i < ps.size(); i++) {
+		const Node *p = ps[i];
+		o += (i ? "," : "") + std::string("{\"name\":") + jstr(p->s) + ",\"type\":" + jstr(type_text(p->y)) + ",\"default\":" + (p->z ? "true" : "false") + "}";
+	}
+	return o + "]";
+}
+std::string signatures_json(const Module &m)
+{
+	const File *f = m.main;
+	std::vector<std::string> ls = lines_of(f->src);
+	std::string doc;
+	{
+		std::vector<std::string> got;
+		size_t i = 0;
+		if (i < ls.size() && ls[i].find("SPDX") != std::string::npos) i++;
+		for (; i < ls.size() && ls[i].compare(0, 2, "//") == 0; i++) { std::string c = ls[i].substr(2); if (!c.empty() && c[0] == ' ') c.erase(0, 1); got.push_back(c); }
+		for (size_t k = 0; k < got.size(); k++) doc += (k ? "\n" : "") + got[k];
+	}
+	std::string o = "{\"doc\":" + jstr(doc) + ",\"functions\":[";
+	bool first = true;
+	for (const Node *it : f->prog->v) {
+		if (it->k != K::Func || it->s.empty() || it->s[0] == '_') continue;
+		o += (first ? "" : ",") + std::string("{\"name\":") + jstr(it->s) + ",\"line\":" + std::to_string(it->line) + ",\"doc\":" + jstr(comment_above(ls, it->line)) +
+			",\"params\":" + params_json(it->v);
+		if (it->x && it->x->k == K::Lambda) o += ",\"returns\":{\"params\":" + params_json(it->x->v) + "}";
+		o += "}";
+		first = false;
+	}
+	return o + "]}";
+}
+
 /* ---- the one error format's excerpt (round 76; shared by the checker and the interpreter, round 77) ---- */
 int tok_end(const Node *n)   /* the column after n's text, on its first line (approximate for strings with escapes) */
 {

@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 94: the standard library's rmsNorm with offset (x * (1 + w): Gemma's and Qwen3.5's checkpoints) and softplus (definitions; lowered:
+// rms_norm with its offset, softplus)
+//! input x = rng.standard_normal((4, 8)).astype(np.float32)
+//! input w = rng.standard_normal(8).astype(np.float32) / 4
+//! input big = (rng.standard_normal((3, 5)) * 30).astype(np.float32)
+//! expect norm = rms_norm_offset(x, w)
+//! expect plain = rms_norm(x, w)
+//! expect soft = softplus(x)
+//! expect softBig = softplus(big)
+//! tol 1e-5 1e-6
+skein 1;
+(x, w, big) => { norm: rmsNorm(x, w, offset: true), plain: rmsNorm(x, w, offset: false), soft: softplus(x), softBig: softplus(big) }

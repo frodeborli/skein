@@ -99,10 +99,13 @@ bool options_of(const char *const *options, size_t noptions, RunOptions &opt, co
 		else if (o == "explain=true" || o == "explain=1") opt.explain = true;
 		else if (o == "pushdown=false" || o == "pushdown=0") opt.pushdown = false;
 		else if (o == "prune=false" || o == "prune=0") opt.prune = false;
+		else if ((o == "checks=false" || o == "checks=0") && !strcmp(fn, "sk_lang_build")) opt.checks = false;
+		else if ((o == "checks=true" || o == "checks=1") && !strcmp(fn, "sk_lang_build")) opt.checks = true;
+		else if ((o == "numerics=exact" || o == "numerics=llama.cpp" || o == "numerics=auto" || o == "numerics=mixed") && !strcmp(fn, "sk_lang_build")) opt.numerics = o.substr(9);
 		else if (o.compare(0, 7, "policy.") == 0 && o.find('=') != std::string::npos) opt.policy.push_back(o.substr(7));
 		else if (o.compare(0, 5, "bind.") == 0 && o.find('=') != std::string::npos) opt.binds.push_back({ o.substr(5, o.find('=') - 5), o.substr(o.find('=') + 1) });
 		else if (o.compare(0, 6, "state=") == 0 && o.size() > 6 && !strcmp(fn, "sk_lang_compile")) opt.states.push_back(o.substr(6));
-		else { fail(SK_E_INVALID_ARGUMENT, "%s(): unknown option '%s' (merge_check=true|false, lower=<target>, explain=true, pushdown=false, prune=false, policy.<key>=<value>, bind.<input>=<path>%s)", fn, o.c_str(), strcmp(fn, "sk_lang_compile") ? "" : ", state=<name>"); return false; }
+		else { fail(SK_E_INVALID_ARGUMENT, "%s(): unknown option '%s' (merge_check=true|false, lower=<target>, explain=true, pushdown=false, prune=false, policy.<key>=<value>, bind.<input>=<path>%s)", fn, o.c_str(), !strcmp(fn, "sk_lang_compile") ? ", state=<name>" : !strcmp(fn, "sk_lang_build") ? ", checks=false, numerics=exact|llama.cpp|auto|mixed" : ""); return false; }
 	}
 	return true;
 }
@@ -143,6 +146,22 @@ SK_API sk_status sk_lang_check(const char *path, const char *source, size_t len,
 		if (m->failed()) return fail(SK_E_VALUE, "%s", message_of(m->diags).c_str());
 	} catch (std::exception &e) {
 		return fail(SK_E_INTERNAL, "sk_lang_check(): %s", e.what());
+	}
+	return SK_OK;
+}
+
+SK_API sk_status sk_lang_signatures(const char *path, const char *source, size_t len, char **json_out)
+{
+	std::string src;
+	if (!json_out) return fail(SK_E_INVALID_ARGUMENT, "sk_lang_signatures(): NULL argument");
+	*json_out = nullptr;
+	if (!source_of(path, source, len, src)) return fail(SK_E_INVALID_ARGUMENT, "sk_lang_signatures(): cannot read %s", path ? path : "(no path and no source)");
+	try {
+		std::unique_ptr<Module> m = load(path, src.data(), src.size());
+		if (m->failed()) { *json_out = dup(diags_json(m->diags)); return fail(SK_E_VALUE, "%s", message_of(m->diags).c_str()); }
+		*json_out = dup(signatures_json(*m));
+	} catch (std::exception &e) {
+		return fail(SK_E_INTERNAL, "sk_lang_signatures(): %s", e.what());
 	}
 	return SK_OK;
 }
@@ -261,8 +280,8 @@ SK_API sk_status sk_lang_build(sk_context *ctx, const char *path, const char *so
 	if (!opt.lower.empty() || !opt.states.empty() || !opt.binds.empty()) return fail(SK_E_INVALID_ARGUMENT, "sk_lang_build(): lower=, state= and bind. do not apply: the caller places, keeps and binds");
 	std::vector<BuildArg> in;
 	for (size_t i = 0; i < nargs; i++) {
-		if (!args[i].name || !args[i].expr) return fail(SK_E_INVALID_ARGUMENT, "sk_lang_build(): argument %zu has no name or no expression", i);
-		in.push_back({ args[i].name, args[i].key ? args[i].key : "", args[i].expr });
+		if (!args[i].name || (!args[i].expr && !(args[i].key && args[i].resolve))) return fail(SK_E_INVALID_ARGUMENT, "sk_lang_build(): argument %zu has no name, or no expression (only a field may be resolved later)", i);
+		in.push_back({ args[i].name, args[i].key ? args[i].key : "", args[i].expr, args[i].resolve, args[i].ctx });
 	}
 	std::vector<Diag> diags;
 	try {

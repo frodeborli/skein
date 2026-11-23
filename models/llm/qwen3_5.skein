@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Qwen3.5 / 3.6 (text; round 94): a hybrid of gated delta rule layers (a short causal convolution and a recurrent matrix state per layer)
+// and full attention layers (grouped query heads with an output gate, QK norm, partial rotary embeddings), each followed by a SwiGLU MLP;
+// RMSNorm with the (1 + weight) convention (cfg.norm_offset false: a GGUF file's norms already hold 1 + w). The vision tower and the
+// multi-token-prediction head are not used.
+//
+// decoder(cfg) is the step of continuous batching: b rows, each a sequence in a slot of the state pools, t new tokens per row at
+// positions[r] ..; a row at position 0 starts its recurrent states from zero. The pools are one per layer, in the record `state`: conv.<i>
+// and ssm.<i> of the i-th linear attention layer, k.<i> and v.<i> of the i-th full attention layer (states() gives them stacked per kind).
+// w: the checkpoint's tensors by their Hugging Face names (model.language_model.* or model.*); the host gives vectors (norms, A_log,
+// dt_bias) in Float32 and matrices in the dtype it holds them in. Computes in Float32.
+skein 1;
+
+// the layer types' counts and dimensions of a config
+_dims(cfg) {
+    let types = cfg.layer_types;
+    let nLinear = sum(foreach (types as ty) => ty == "linear_attention" ? 1 : 0);
+    let d = has(cfg, "head_dim") ? cfg.head_dim : intdiv(cfg.hidden_size, cfg.num_attention_heads);
+    // (a rope setting: in rope_parameters (Hugging Face's newer configs) or at the top level; `{}` is an empty block, not a record: STATUS round 94)
+    let rope = (key, otherwise) => has(cfg, "rope_parameters") && has(cfg.rope_parameters, key) ? cfg.rope_parameters[key] : has(cfg, key) ? cfg[key] : otherwise;
+    let factor = rope("partial_rotary_factor", 1.0);
+    {
+        layers: length(types), linear: nLinear, full: length(types) - nLinear,
+        hk: cfg.linear_num_key_heads, hv: cfg.linear_num_value_heads, dk: cfg.linear_key_head_dim, dv: cfg.linear_value_head_dim,
+        ck: cfg.linear_conv_kernel_dim, conv: 2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim + cfg.linear_num_value_heads * cfg.linear_value_head_dim,
+        h: cfg.num_attention_heads, kvh: cfg.num_key_value_heads, d: d, rd: i64(trunc(d * factor)),
+        theta: rope("rope_theta", 10000.0),
+        eps: has(cfg, "rms_norm_eps") ? cfg.rms_norm_eps : 1e-6,
+        offset: has(cfg, "norm_offset") ? cfg.norm_offset : true
+    }
+}
+
+// the state pools of pool sequences of up to cap positions, per kind stacked over the layers of that kind ([layers, pool, ...]: the
+// decoder's state record holds layer i's as <kind>.<i>): their dtypes and shapes (zeros)
+states(cfg, cap: int, pool: int, kvDtype, stateDtype) {
+    let m = _dims(cfg);
+    {
+        conv: zeros([m.linear, pool, m.conv, m.ck - 1], f32), ssm: zeros([m.linear, pool, m.hv, m.dk, m.dv], stateDtype),
+        k: zeros([m.full, pool, cap, m.kvh, m.d], kvDtype), v: zeros([m.full, pool, cap, m.kvh, m.d], kvDtype)
+    }
+}
+
+// x [b, t, in] times the weight [out, in] (held in any dtype, read in Float32)
+_linear(x, weight) => x @ f32(weight).transpose();
+
+// the model of a config: b rows of t tokens (rows[r] at positions[r] .., in slot slots[r] of the pools; the slots differ) through every layer;
+// the logits of each row's last token [b, vocab], its greedy next token, and the pools with the rows' states written
+decoder(cfg) => (tokens: i64[b, t], positions: i64[b], slots: i64[b], w, state) => {
+    let m = _dims(cfg);
+    let p = has(w, "model.language_model.embed_tokens.weight") ? "model.language_model." : "model.";
+    let lw = (l, rest) => w[`${p}layers.${l}.${rest}`];
+    let norm = (x, weight) => rmsNorm(x, f32(weight), eps: m.eps, offset: m.offset);
+    let fresh = positions == 0;
+    let embed = w[`${p}embed_tokens.weight`];
+    let x = f32(reshape(take(embed, reshape(tokens, [b * t]), axis: 0), [b, t, cfg.hidden_size]));
+    let pos = reshape(reshape(positions, [b, 1]) + range(t), [b, 1, t]);
+    let st = state;
+    let li = 0;
+    let fi = 0;
+    let pending = zeros([b, t, cfg.hidden_size], f32);
+    foreach sequential (0 to m.layers - 1 as l) {
+        if (l > 0) { x = x + pending; }
+        let h = norm(x, lw(l, "input_layernorm.weight"));
+        if (cfg.layer_types[l] == "linear_attention") {
+            let a = (rest) => lw(l, `linear_attn.${rest}`);
+            let cname = `conv.${li}`;
+            let sname = `ssm.${li}`;
+            let mixed = h._linear(a("in_proj_qkv.weight"));
+            let z = reshape(h._linear(a("in_proj_z.weight")), [b, t, m.hv, m.dv]);
+            let beta = sigmoid(reshape(h._linear(a("in_proj_b.weight")), [b, t, m.hv]));
+            let alpha = reshape(h._linear(a("in_proj_a.weight")), [b, t, m.hv]);
+            let rows = (pool) => where(reshape(fresh, length(pool.shape) == 3 ? [b, 1, 1] : [b, 1, 1, 1]), 0, pool[slots]);
+            let c = causalConv1d(mixed, rows(st[cname]), reshape(f32(a("conv1d.weight")), [m.conv, m.ck]), silu: true);
+            let keyDim = m.hk * m.dk;
+            let q = reshape(c.y.slice(0, keyDim, axis: 2), [b, t, m.hk, m.dk]);
+            let k = reshape(c.y.slice(keyDim, keyDim, axis: 2), [b, t, m.hk, m.dk]);
+            let v = reshape(c.y.slice(2 * keyDim, m.hv * m.dv, axis: 2), [b, t, m.hv, m.dv]);
+            let decay = has(w, `${p}layers.${l}.linear_attn.A`) ? f32(a("A")) : -exp(f32(a("A_log")));
+            let g = decay * softplus(alpha + f32(a("dt_bias")));
+            // a GGUF file's value heads in tiled order (cfg.linear_value_order "tiled": value head j reads key head j mod hk): the key heads repeated
+            let tile = (x) => if (has(cfg, "linear_value_order") && cfg.linear_value_order == "tiled" && m.hv != m.hk) {
+                reshape(permute(foreach (range(intdiv(m.hv, m.hk)) as _) => x, [1, 2, 0, 3, 4]), [b, t, m.hv, m.dk])
+            } else { x };
+            let r = gatedDeltaRule(tile(q), tile(k), v, g, beta, rows(st[sname]));
+            let o = reshape(rmsNorm(r.y, f32(a("norm.weight")), eps: m.eps) * silu(f32(z)), [b, t, m.hv * m.dv]);
+            let cp = st[cname];
+            cp[slots] = c.state;
+            st[cname] = cp;
+            let sp = st[sname];
+            sp[slots] = r.state;
+            st[sname] = sp;
+            x = x + o._linear(a("out_proj.weight"));
+            li = li + 1;
+        } else {
+            let s = (rest) => lw(l, `self_attn.${rest}`);
+            let qg = reshape(h._linear(s("q_proj.weight")), [b, t, m.h, 2 * m.d]);
+            let gate = reshape(qg.slice(m.d, m.d, axis: 3), [b, t, m.h * m.d]);
+            let q = permute(norm(qg.slice(0, m.d, axis: 3), s("q_norm.weight")), [0, 2, 1, 3]);
+            let k = permute(norm(reshape(h._linear(s("k_proj.weight")), [b, t, m.kvh, m.d]), s("k_norm.weight")), [0, 2, 1, 3]);
+            let v = reshape(h._linear(s("v_proj.weight")), [b, t, m.kvh, m.d]);
+            let qr = permute(rope(q, pos, theta: m.theta, rotaryDim: m.rd), [0, 2, 1, 3]);
+            let kr = permute(rope(k, pos, theta: m.theta, rotaryDim: m.rd), [0, 2, 1, 3]);
+            let a = attentionSlots(qr, kr, v, st[`k.${fi}`], st[`v.${fi}`], positions, slots);
+            st[`k.${fi}`] = a.k;
+            st[`v.${fi}`] = a.v;
+            x = x + (reshape(a.out, [b, t, m.h * m.d]) * sigmoid(gate))._linear(s("o_proj.weight"));
+            fi = fi + 1;
+        }
+        let mh = norm(x, lw(l, "post_attention_layernorm.weight"));
+        pending = (silu(mh._linear(lw(l, "mlp.gate_proj.weight"))) * mh._linear(lw(l, "mlp.up_proj.weight")))._linear(lw(l, "mlp.down_proj.weight"));
+    }
+    let last = (y) => reshape(y.slice(t - 1, 1, axis: 1), [b, cfg.hidden_size]);
+    let final = norm(last(x) + last(pending), w[`${p}norm.weight`]);
+    let head = has(w, "lm_head.weight") ? w["lm_head.weight"] : embed;
+    let logits = final._linear(head);
+    {
+        logits: logits, next: foreach (logits as row) => argmax(row), out: st
+    }
+};

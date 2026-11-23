@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 94: the standard library's rope over the first rotaryDim features only (partial rotary embeddings: Qwen3.5 rotates a quarter of
+// each head), positions per row ([b, 1, t] against x [b, h, t, d]) (a definition; lowered: rope with rotary_dim)
+//! input x = rng.standard_normal((2, 2, 3, 8)).astype(np.float32)
+//! input pos = np.array([[[0, 1, 2]], [[7, 8, 9]]], dtype=np.int64)
+//! input p1 = np.arange(4, 7, dtype=np.int64)
+//! expect part = rope_partial(x, pos, 1e6, 4)
+//! expect whole = rope_partial(x, p1, 10000.0, 8)
+//! tol 1e-5 1e-6
+skein 1;
+(x, pos, p1) => { part: rope(x, pos, theta: 1e6, rotaryDim: 4), whole: rope(x, p1) }

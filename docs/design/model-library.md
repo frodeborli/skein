@@ -1,7 +1,7 @@
-# The model library as SkeinLang recipes (proposal, round 94)
+# The model library as SkeinLang recipes (round 94)
 
-Status: **a proposal for Frode to decide.** The decisions asked for are marked **Decide:**. Nothing here is published yet. Splitting the
-packages under the `skein/` Composer vendor is not this round's work.
+Status: **decided by Frode (2026-11-23)**; the decisions are marked **Decided:**. Nothing here is published yet. Splitting the packages under
+the `skein/` Composer vendor is not this round's work.
 
 ## What changes
 
@@ -63,11 +63,22 @@ computation.
 Llama, Mistral, Qwen2, Qwen3 and Phi-3 really are one structure; they differ only in names and config. That is why they share
 `llm/llama.skein`, just as the PHP `Llama` class covers them today.
 
-**Decide:**
-- `models/` at the top of the repository, rather than `skeinlang/models/`, which today holds only qwen3 as an example.
-- The domain set: `blocks llm diffusion text vision audio formats`.
-- Whether MoE is a file in `llm/` or a block plus a variant of `llama.skein`. I propose `blocks/moe.skein`, used by a short
-  `llm/moe.skein`.
+**Decided:**
+- `models/` at the top of the repository (not `skeinlang/models/`, which holds only qwen3 as an example).
+- The domains `blocks llm diffusion text vision audio formats`. Segmentation and classification go under `vision/`; embedding models under
+  `text/` and `vision/`.
+- MoE is `blocks/moe.skein`, used by a short `llm/moe.skein`.
+
+## The rule for named operations
+
+A model never calls a fused kernel. Where a backend has a fast kernel for a concept (rms_norm, rope, the gated delta rule, attention over a
+slot pool, the causal convolution), the concept is a **standard-library function written in SkeinLang** (`skeinlang/std.skein`): its body is
+the definition, runs interpreted and on every target, and is the conformance reference. When the program is lowered, the call becomes
+libskein's **named operation** of that name (`Interp::named_op`), which a backend claims and runs with its fused kernel (ggml-cuda's
+`skein_gdn_slots`, `attn_decode`, `skein_conv_slots`), or libskein substitutes the decomposition. Round 94 added `rmsNorm`'s offset,
+`softplus`, `rope`'s partial rotation, `causalConv1d`, `l2Normalize`, `gatedDeltaRule` and `attentionSlots` this way, each with a
+conformance case against NumPy. Every library model follows this pattern; a recipe that needs a kernel no std function names gets a new std
+function with a definition first, never a host-side special case.
 
 ## A recipe's entry points
 
@@ -75,13 +86,15 @@ A model file exports **named functions of its config**. Each returns the functio
 
 ```
 // Qwen3.5 / 3.6 (text): ...                                   (the comment above a function is its documentation)
-decoder(cfg) => (tokens: i64[b, t], positions: i64[b], slots: i64[b], w, state) => { logits: ..., next: ..., state: { ... } };
+decoder(cfg) => (tokens: i64[b, t], positions: i64[b], slots: i64[b], w, state) => { logits: ..., next: ..., out: { "conv.0": ..., ... } };
 forward(cfg) => (tokens: i64[t], w) => { logits: ... };        // training: every position's logits, no caches
-states(cfg, cap: int, pool: int) => { "conv.0": zeros([pool, c, k - 1], f32), ... };  // the state tensors' dtypes and shapes
+states(cfg, cap: int, pool: int, kvDtype, stateDtype) { { conv: zeros([layers, pool, c, k - 1], f32), ... } }  // per kind, stacked
 ```
 
 `states()` replaces the PHP `stateSpec()`. The host reads the dtypes and shapes of the returned expressions without computing
-them, so cache and state shapes are defined once, in the recipe, for every language.
+them, so cache and state shapes are defined once, in the recipe, for every language. It returns each kind stacked over its layers (a
+record cannot be built field by field: STATUS round 94); the host splits them into one pool per layer, `<kind>.<i>`, which is what the
+decoder's `state` takes and `out` returns: separate tensors a backend updates in place.
 
 The weights `w` and the states `state` are record arguments. With `sk_lang_build` the host gives each field as a tensor or an
 expression, so a field can be:
@@ -94,8 +107,8 @@ The recipe can't tell which one it got.
 
 ## The facades and their generator
 
-`tools/gen-facades.php` reads each model file through `sk_lang_check`, which already parses and type-checks a file. It needs one
-addition: **the exported functions' signatures** in its JSON (name, parameter names, declared types and shapes, the comment above).
+`tools/gen-facades.php` reads each model file's signatures through `sk_lang_signatures` (round 94; PHP `Skein\lang\signatures()`):
+the top-level functions with their names, parameters, declared types and shapes, the returned lambda's parameters and the comment above.
 Per model it writes:
 
 | PHP | Python | Node |
@@ -109,7 +122,7 @@ Each facade is a class with:
 - one typed method per entry point. Parameter types and docblocks come from the recipe; tensor shapes go in the docblock, as the
   stub generator already writes them for operations.
 
-The method body is one call: build the recipe (`Skein\lang\build`, with the source `skein 1; use "<recipe>" m; use "<dir>/config.json" as cfg; m.decoder(cfg)`) with the checkpoint's tensors as `w`.
+The method body is one call: build the recipe (`Skein\lang\build`, with the source `skein 1; use "<recipe>" decoder; use "<dir>/config.json" as cfg; decoder(cfg)`: SkeinLang imports functions by name and has no module aliases) with the checkpoint's tensors as `w`.
 
 The generated files are committed. A test fails when a recipe changes and its facade was not regenerated, as `ops.stub.php` already
 has. Only the generator is hand-written. The facades never hold maths; anything a facade would need beyond that one call belongs
@@ -117,11 +130,11 @@ in the shared host library (next sections).
 
 The class names keep each model's own capitalisation (`Qwen3_5`, `UNet2D`, `ViT`). The namespaces are the domain directories.
 
-**Decide:**
-- The vendor-level namespaces: `Skein\Llm\...` rather than `Skein\models\...`. The existing `Skein\models\load()` would stay
-  as the loader that picks a facade by config.json's `model_type`.
-- Whether facades also exist for blocks (`Skein\Blocks\Attention`, for people composing their own models). I propose not yet: blocks
-  are reached through recipes.
+**Decided:**
+- The namespaces are `Skein\Llm\...`, `Skein\Diffusion\...` and so on, not `Skein\models\...`. `Skein\models\load()` stays as the loader
+  that picks the facade from config.json's `model_type`.
+- The large reusable architectures are models in their own right, with facades, so that they compose: `UNet2D`, `AutoencoderKL`, the CLIP
+  text encoder, `ViT` and the text encoders. Facades for small blocks (attention, the ResNet block) wait; those are reached through recipes.
 
 ## Names: Hugging Face, GGUF and quantised formats
 
@@ -166,7 +179,9 @@ Recipes are pure graphs. Each binding keeps, as a small shared library (not per 
 - **Diffusion schedules:** the scheduler step is a recipe; the loop over steps and classifier-free guidance batching stay in the host.
 
 The PHP `Generator` and `Sampler` are this host library already. A facade that implements `CausalLM`'s graph methods by building
-its recipe plugs into them unchanged. Round 94 does this for Qwen3.5 (`Skein\Llm\Qwen3_5`, see STATUS).
+its recipe is meant to plug into them unchanged. Round 94's `Skein\Llm\Qwen3_5` gives the class's tokens at the class's speed (STATUS
+round 94), but the Generator runs one graph symbolic in rows and tokens, and a build has every size known: it waits for run-time sizes in
+SkeinLang (STATUS round 94, limit 1).
 
 ## Order of work (proposed)
 

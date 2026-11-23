@@ -134,3 +134,105 @@ t('round 94: Skein\lang\build: a record argument is the recipe\'s w[...] by lite
     check($bad === [false, false, true], 'bad where the position is out of bounds: ' . json_encode($bad));
     check($b['checks'][0]['value']->compute(['i' => $in['i']])->toArray()[2] === 7, 'the value its message names');
 });
+
+t('round 94: Skein\lang\build: a record field given as a Closure is called when the recipe first reads it, and only then (a checkpoint\'s tensors converted on demand); an exception it throws is the build\'s; r[key] = v replaces a field of a record (a key known when building, computed too), a field it lacks is an error', function () {
+    $called = [];
+    $w = ['a' => function () use (&$called) { $called[] = 'a'; return lang_rand([3], 1); }, 'b' => function () use (&$called) { $called[] = 'b'; return lang_rand([3], 2); }];
+    $b = Skein\lang\build(__DIR__ . '/x.skein', ['w' => $w], 'skein 1; (w) => { y: w["a"] * 2.0 }');
+    check($called === ['a'], 'only the field read: ' . json_encode($called));
+    check(json_encode($b['outputs']['y']->compute()->toArray()) === json_encode(array_map(fn($v) => $v * 2, lang_rand([3], 1)->toArray())), 'its value');
+    $e = null;
+    try { Skein\lang\build(__DIR__ . '/x.skein', ['w' => ['a' => fn() => throw new \RuntimeException('no such file')]], 'skein 1; (w) => { y: w.a }'); } catch (\Throwable $t) { $e = $t; }
+    check($e instanceof \RuntimeException && $e->getMessage() === 'no such file', 'the Closure\'s exception: ' . ($e ? get_class($e) . ' ' . $e->getMessage() : 'none'));
+    // (regression: a lazy field read through brackets, keyed(), gave no value)
+    $b = Skein\lang\build(__DIR__ . '/x.skein', ['s' => ['p.0' => fn() => lang_rand([2], 3), 'p.1' => fn() => lang_rand([2], 4)]],
+        'skein 1; (s) => { let r = s; foreach sequential (range(2) as l) { r[`p.${l}`] = r[`p.${l}`] + 1.0; } { out: r } }');
+    check(array_keys($b['outputs']) === ['out.p.0', 'out.p.1'], 'the record\'s fields as outputs: ' . implode(',', array_keys($b['outputs'])));
+    check(abs($b['outputs']['out.p.1']->compute()->toArray()[0] - (lang_rand([2], 4)->toArray()[0] + 1.0)) < 1e-6, 'the field replaced');
+    $e = null;
+    try { Skein\lang\build(__DIR__ . '/x.skein', ['s' => ['a' => lang_rand([2], 3)]], 'skein 1; (s) => { let r = s; r["b"] = 1.0; { out: r } }'); } catch (\Throwable $t) { $e = $t->getMessage(); }
+    check($e !== null && str_contains($e, "no field 'b'"), 'a field it lacks: ' . $e);
+});
+
+t('round 94: what a recipe lowers to stays what a backend recognises: values known when building stay known through a foreach over a list (zeros() of a size from it), a conversion to the dtype a value has adds no cast, x[a to b] with a step is a slice; explain names the named operations; checks => false leaves positions unchecked', function () {
+    $b = Skein\lang\build(__DIR__ . '/x.skein', ['x' => new Input('x', DType::Float32, [4])],
+        'skein 1; (x: f32[n]) => { let sizes = foreach (["a", "b", "a"] as s) => s == "a" ? 1 : 4; { y: zeros([sum(sizes)], f32), z: f32(x), v: x[1 to 3] } }');
+    check($b['outputs']['y']->shape->toArray() === [6], 'zeros of a known size: ' . json_encode($b['outputs']['y']->shape->toArray()));
+    check($b['outputs']['z']->op !== Skein\Op::Cast, 'f32 of Float32: ' . $b['outputs']['z']->op->value);
+    check($b['outputs']['v']->op === Skein\Op::Slice, 'a range: ' . $b['outputs']['v']->op->value);
+    $b = Skein\lang\build(__DIR__ . '/x.skein', ['x' => new Input('x', DType::Float32, [2, 8]), 'w' => new Input('w', DType::Float32, [8])], 'skein 1; (x: f32[r, d], w: f32[d]) => { y: rmsNorm(x, w, 1e-6) }', ['explain' => true]);
+    check($b['outputs']['y']->op === Skein\Op::RmsNorm, 'rmsNorm lowered: ' . $b['outputs']['y']->op->value);
+    check(str_contains(json_encode($b['notes']), 'rmsNorm 1'), 'explain: ' . json_encode($b['notes']));
+    // (regressions, the recipe's 10x slower decode: a product lifted to [1, in, out] copied its weight at every run; argmax's positions as a constant hid it from ggml-cuda's argmax)
+    $b = Skein\lang\build(__DIR__ . '/x.skein', ['x' => new Input('x', DType::Float32, [2, 8]), 'w' => new Input('w', DType::Float32, [4, 8])], 'skein 1; (x: f32[r, d], w: f32[o, d]) => { y: x @ w.transpose(), a: foreach (x as row) => argmax(row) }');
+    $y = $b['outputs']['y'];
+    check($y->op === Skein\Op::Matmul && $y->operands[1]->op === Skein\Op::Permute && $y->operands[1]->operands[0] instanceof Input, 'x @ w.transpose(): ' . $y->op->value . '(' . implode(', ', array_map(fn($o) => $o instanceof Input ? 'input' : $o->op->value, $y->operands)) . ')');
+    $ops = []; $walk = function ($e) use (&$walk, &$ops) { if (!($e instanceof Skein\Expression) || $e instanceof Input) return; $ops[] = $e->op; foreach ($e->operands as $o) $walk($o); };
+    $walk($b['outputs']['a']);
+    check(in_array(Skein\Op::Arange, $ops, true), 'argmax reads arange(0, n)');
+    $src = 'skein 1; (x: f32[n], i: i64[m]) => { y: x[i] }';
+    $in = ['x' => new Input('x', DType::Float32, [5]), 'i' => new Input('i', DType::Int64, [3])];
+    check(count(Skein\lang\build(__DIR__ . '/x.skein', $in, $src)['checks']) === 1 && count(Skein\lang\build(__DIR__ . '/x.skein', $in, $src, ['checks' => false])['checks']) === 0, 'checks => false: no run checks');
+});
+
+t('round 94: Skein\lang\signatures() gives a recipe\'s top-level functions (doc, parameters, the returned lambda\'s parameters); tools/gen-facades.php --check passes (the committed facades are what the recipes generate)', function () {
+    $root = dirname(__DIR__, 4);
+    $s = Skein\lang\signatures($root . '/models/llm/qwen3_5.skein');
+    $names = array_column($s['functions'] ?? $s, 'name');
+    check(in_array('decoder', $names, true) && in_array('states', $names, true), 'the functions: ' . json_encode($names));
+    $argv = ['gen-facades.php', '--check'];
+    ob_start();
+    $stale = include $root . '/tools/gen-facades.php';
+    $out = ob_get_clean();
+    check($stale === 0, 'gen-facades --check: ' . $out);
+});
+
+t('round 94: Skein\lang\build numerics => llama.cpp: a product whose weight is read from Q4_K blocks (through its cast and transpose) reads its activation quantised to Q8_1 and back, once for the products that share it, as skein-std\'s model classes write it; numerics exact (the default) and a Float32 weight leave it as it is', function () {
+    $q = new Skein\Quantized(Buffer::fromString(str_repeat("\0", 144 * 2))->view(DType::UInt8, [288]), 'q4_k', [2, 256]);
+    $w = ['a' => new Skein\Cast($q, DType::Float32), 'b' => new Skein\Cast($q, DType::Float32), 'f' => lang_rand([2, 256], 3)];
+    $x = new Input('x', DType::Float32, [1, 256]);
+    $src = 'skein 1; (x: f32[r, d], w) => { a: x @ w.a.transpose(), b: x @ w.b.transpose(), f: x @ w.f.transpose() }';
+    $act = fn($e) => $e->operands[0];
+    $o = Skein\lang\build(__DIR__ . '/x.skein', ['x' => $x, 'w' => $w], $src, ['numerics' => 'llama.cpp'])['outputs'];
+    check($act($o['a'])->op === Skein\Op::Cast && $act($o['a'])->operands[0]->op === Skein\Op::Cast && $act($o['a'])->operands[0]->operands[0] === $x, 'cast(cast(x, q8_1), f32)');
+    check($act($o['a']) === $act($o['b']), 'one quantisation for both products');
+    check($act($o['f']) === $x, 'a Float32 weight: x as it is');
+    $o = Skein\lang\build(__DIR__ . '/x.skein', ['x' => $x, 'w' => $w], $src)['outputs'];
+    check($act($o['a']) === $x, 'numerics exact: x as it is');
+});
+
+t('round 94: Qwen3.5 as a recipe (models/llm/qwen3_5.skein through the generated Skein\Llm\Qwen3_5) gives the class\'s greedy tokens: 2 rows in slots of the pools, a prompt at position 0, then single-token steps, on the reference backend (QWEN35_DIR; runs/r94/qwen-recipe.php gates the 0.8B and the 27B Q4_K_M on ggml-cuda)', function () {
+    $d = getenv('QWEN35_DIR') ?: '';
+    if (!is_file("$d/config.json")) { echo "     (skipped: set QWEN35_DIR)\n"; return; }
+    ini_set('memory_limit', '-1');
+    $proj = new Skein\Project(prefer: 'accuracy');
+    $model = Skein\models\load($d, DType::Float32, project: $proj);
+    $model->cacheLayout = 'positions';
+    $llm = new Skein\Llm\Qwen3_5($model->weights, $model->config, $model->weightDtype, $model->cacheDtype);
+    [$b, $t, $cap, $steps] = [2, 3, 16, 3];
+    $I = fn(array $v, array $s) => Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, $s);
+    $tok = [9419, 3841, 315, 760, 6412, 1061];
+    $slots = $I([1, 0], [$b]);
+    $gP = $model->decoder($cap, true, 0, $b);
+    $pin = [];
+    foreach ($model->stateSpec($cap) as $k => [$sdt, $shape]) { $shape[0] = $b; $pin[$k] = (new Skein\Full($shape, 0.0, $sdt))->compute(); }
+    $g = [$t => $llm->step($b, $t, $cap, $b), 1 => $llm->step($b, 1, $cap, $b)];
+    $rin = $llm->newState($cap, $b);
+    foreach ([$gP, ...$g] as $x) $proj->add($x, backend: 'reference');
+    $run = function (bool $recipe, array $tokens, int $tt, int $pos) use ($proj, $gP, $g, &$pin, &$rin, $slots, $I, $b) {
+        $in = ['tokens' => $I($tokens, [$b, $tt]), 'positions' => $I([$pos, $pos], [$b]), 'slots' => $slots];
+        $next = (new Buffer(8 * $b))->view(DType::Int64, [$b]);
+        $into = ['next' => $next];
+        foreach ($recipe ? $rin : $pin as $k => $v) $into["out.$k"] = $v;
+        $proj->computeInto($recipe ? $g[$tt] : $gP, $into, $in + ($recipe ? $rin : $pin));
+        return $next->toArray();
+    };
+    $seq = [];
+    foreach ([false, true] as $recipe) {
+        $out = [];
+        $next = $run($recipe, $tok, $t, 0);
+        for ($s = 0; $s < $steps; $s++) { $out[] = $next; $next = $run($recipe, $next, 1, $t + $s); }
+        $seq[] = $out;
+    }
+    check($seq[0] === $seq[1], 'class ' . json_encode($seq[0]) . ' recipe ' . json_encode($seq[1]));
+});

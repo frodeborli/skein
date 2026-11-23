@@ -4,14 +4,48 @@
 #include "lang.h"
 #include "zend_exceptions.h"
 #include "zend_smart_str.h"
+#include "zend_closures.h"
+#include "ext/json/php_json.h"
 #include "lang_arginfo.h"
 
-/* one argument: a plain tensor (key NULL) or a field of a record */
-typedef struct { zend_string *name, *key; ps_operand op; } lang_arg;
+/* one argument: a plain tensor (key NULL) or a field of a record; a field may be a Closure, called when the script first reads it (fn) */
+typedef struct { zend_string *name, *key; ps_operand op; zval fn; } lang_arg;
+
+/* a field given as a Closure: its value (Tensor or Expression) as a new reference; NULL with a PHP exception pending (the build fails there and
+ * the exception is what the caller sees) */
+static sk_expr *resolve_field(void *ctx, const char *name, const char *key)
+{
+	lang_arg *a = ctx;
+	zval rv;
+	ZVAL_UNDEF(&rv);
+	if (call_user_function(NULL, NULL, &a->fn, &rv, 0, NULL) != SUCCESS || EG(exception)) { zval_ptr_dtor(&rv); return NULL; }
+	ps_operand o;
+	if (!ps_operand_from_zval(&rv, 2, &o)) { zval_ptr_dtor(&rv); return NULL; }
+	if (!o.e) {
+		zval_ptr_dtor(&rv);
+		zend_type_error("Skein\\lang\\build(): the Closure of %s[\"%s\"] must return a Skein\\Expression or a Buffers\\Tensor", name, key);
+		return NULL;
+	}
+	sk_expr *e = o.e;
+	sk_expr_retain(e);
+	ps_operand_release(&o);
+	zval_ptr_dtor(&rv);
+	return e;
+}
 
 static bool add_arg(lang_arg **v, uint32_t *n, uint32_t *cap, zend_string *name, zend_string *key, zval *val)
 {
 	ps_operand o;
+	if (key && Z_TYPE_P(val) == IS_OBJECT && Z_OBJCE_P(val) == zend_ce_closure) {
+		if (*n == *cap) *v = erealloc(*v, (*cap = *cap ? 2 * *cap : 8) * sizeof **v);
+		lang_arg *a = &(*v)[*n];
+		memset(a, 0, sizeof *a);
+		a->name = zend_string_copy(name);
+		a->key = zend_string_copy(key);
+		ZVAL_COPY(&a->fn, val);
+		(*n)++;
+		return true;
+	}
 	if (!ps_operand_from_zval(val, 2, &o)) return false;
 	if (!o.e) {
 		zend_argument_type_error(2, "must hold Skein\\Expression or Buffers\\Tensor values (or arrays of them: records), '%s'%s%s%s is %s", ZSTR_VAL(name),
@@ -22,13 +56,18 @@ static bool add_arg(lang_arg **v, uint32_t *n, uint32_t *cap, zend_string *name,
 	(*v)[*n].name = zend_string_copy(name);
 	(*v)[*n].key = key ? zend_string_copy(key) : NULL;
 	(*v)[*n].op = o;
+	ZVAL_UNDEF(&(*v)[*n].fn);
 	(*n)++;
 	return true;
 }
 
 static void args_free(lang_arg *v, uint32_t n)
 {
-	for (uint32_t i = 0; i < n; i++) { zend_string_release(v[i].name); if (v[i].key) zend_string_release(v[i].key); ps_operand_release(&v[i].op); }
+	for (uint32_t i = 0; i < n; i++) {
+		zend_string_release(v[i].name);
+		if (v[i].key) zend_string_release(v[i].key);
+		if (Z_TYPE(v[i].fn) != IS_UNDEF) zval_ptr_dtor(&v[i].fn); else ps_operand_release(&v[i].op);
+	}
 	efree(v);
 }
 
@@ -91,9 +130,19 @@ ZEND_FUNCTION(Skein_lang_build)
 				} ZEND_HASH_FOREACH_END();
 				continue;
 			}
+			if (key && zend_string_equals_literal(key, "numerics")) {   /* (a string: exact, llama.cpp, auto, mixed) */
+				zend_string *s = zval_get_string(z);
+				smart_str_appends(&opts[no], "numerics=");
+				smart_str_append(&opts[no], s);
+				zend_string_release(s);
+				smart_str_0(&opts[no]);
+				optv[no] = ZSTR_VAL(opts[no].s);
+				no++;
+				continue;
+			}
 			if (!key || !(zend_string_equals_literal(key, "merge_check") || zend_string_equals_literal(key, "explain") || zend_string_equals_literal(key, "pushdown")
-				|| zend_string_equals_literal(key, "prune"))) {
-				zend_argument_value_error(4, "has an option %s%s%s: they are 'merge_check', 'explain', 'pushdown', 'prune' and 'policy'", key ? "'" : "", key ? ZSTR_VAL(key) : "without a name", key ? "'" : "");
+				|| zend_string_equals_literal(key, "prune") || zend_string_equals_literal(key, "checks"))) {
+				zend_argument_value_error(4, "has an option %s%s%s: they are 'merge_check', 'explain', 'pushdown', 'prune', 'checks', 'numerics' and 'policy'", key ? "'" : "", key ? ZSTR_VAL(key) : "without a name", key ? "'" : "");
 				goto done;
 			}
 			smart_str_append(&opts[no], key);
@@ -106,11 +155,14 @@ ZEND_FUNCTION(Skein_lang_build)
 
 	{
 		sk_lang_arg *ca = ecalloc(na ? na : 1, sizeof *ca);
-		for (uint32_t i = 0; i < na; i++) { ca[i].name = ZSTR_VAL(av[i].name); ca[i].key = av[i].key ? ZSTR_VAL(av[i].key) : NULL; ca[i].expr = av[i].op.e; }
+		for (uint32_t i = 0; i < na; i++) {
+			ca[i].name = ZSTR_VAL(av[i].name); ca[i].key = av[i].key ? ZSTR_VAL(av[i].key) : NULL;
+			if (Z_TYPE(av[i].fn) != IS_UNDEF) { ca[i].resolve = resolve_field; ca[i].ctx = &av[i]; } else ca[i].expr = av[i].op.e;
+		}
 		sk_status st = sk_lang_build(ps_ctx(), ZSTR_VAL(path), source ? ZSTR_VAL(source) : NULL, source ? ZSTR_LEN(source) : 0, ca, na, optv, no, &outs, &nout,
 			&checks, &nchk, &json);
 		efree(ca);
-		if (st != SK_OK) { ps_throw(); goto done; }
+		if (st != SK_OK) { if (!EG(exception)) ps_throw(); goto done; }
 	}
 
 	{
@@ -136,6 +188,11 @@ ZEND_FUNCTION(Skein_lang_build)
 		}
 		add_assoc_zval(return_value, "outputs", &o);
 		add_assoc_zval(return_value, "checks", &c);
+		if (json) {   /* (the build's notes: 'explain' => true says which calls became named operations) */
+			zval nt;
+			php_json_decode_ex(&nt, json, strlen(json), PHP_JSON_OBJECT_AS_ARRAY, 64);
+			if (Z_TYPE(nt) == IS_ARRAY) add_assoc_zval(return_value, "notes", &nt); else zval_ptr_dtor(&nt);
+		}
 		ok = true;
 	}
 
@@ -145,6 +202,21 @@ done:
 	if (av) args_free(av, na);
 	if (opts) { for (uint32_t i = 0; i <= no; i++) smart_str_free(&opts[i]); efree(opts); efree(optv); }
 	if (!ok) RETURN_THROWS();
+}
+
+ZEND_FUNCTION(Skein_lang_signatures)
+{
+	zend_string *path, *source = NULL;
+	char *json = NULL;
+
+	ZEND_PARSE_PARAMETERS_START(1, 2)
+		Z_PARAM_PATH_STR(path)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_STR_OR_NULL(source)
+	ZEND_PARSE_PARAMETERS_END();
+	if (sk_lang_signatures(ZSTR_VAL(path), source ? ZSTR_VAL(source) : NULL, source ? ZSTR_LEN(source) : 0, &json) != SK_OK) { sk_free_string(json); ps_throw(); RETURN_THROWS(); }
+	php_json_decode_ex(return_value, json, strlen(json), PHP_JSON_OBJECT_AS_ARRAY, 64);
+	sk_free_string(json);
 }
 
 void ps_lang_minit(void) { zend_register_functions(NULL, ext_functions, NULL, MODULE_PERSISTENT); }

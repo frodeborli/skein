@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 94: the standard library's causalConv1d: 3 inputs after a state of the last 3, 4 taps per channel, plain and through silu, and one
+// step (a definition; lowered: causal_conv1d)
+//! input x = rng.standard_normal((2, 3, 5)).astype(np.float32)
+//! input st = rng.standard_normal((2, 5, 3)).astype(np.float32)
+//! input w = rng.standard_normal((5, 4)).astype(np.float32) / 2
+//! input x1 = rng.standard_normal((2, 1, 5)).astype(np.float32)
+//! expect plain = causal_conv1d(x, st, w, False)
+//! expect act = causal_conv1d(x, st, w, True)
+//! expect step = causal_conv1d(x1, st, w, True)
+//! tol 1e-5 1e-6
+skein 1;
+(x, st, w, x1) => { plain: causalConv1d(x, st, w), act: causalConv1d(x, st, w, silu: true), step: causalConv1d(x1, st, w, silu: true) }

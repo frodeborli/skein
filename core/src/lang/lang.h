@@ -122,6 +122,7 @@ bool is_dtype_name(const std::string &name);
 
 /* parse and load (the files `use`d), then check: diagnostics in m->diags. path: NULL for a source without a file. */
 std::unique_ptr<Module> load(const char *path, const char *src, size_t len);
+std::string signatures_json(const Module &m);   /* (round 94) sk_lang_signatures */
 
 /* the checker (called by load when parsing and loading found no error) */
 void check(Module &m);
@@ -140,6 +141,12 @@ struct RunOptions {
 	bool prune = true;              /* an if on a loop's position builds only its rows; a loop with state and such an if runs element by element (round 78; false: as before, to compare) */
 	bool pushdown = true;           /* reading part of a foreach's result computes only that part (false: everything, to compare) */
 	bool explain = false;           /* a diagnostic (severity "info") of the named operations used and the placement's operations per stage */
+	/* (round 94, sk_lang_build only) false: positions read from data are not checked (no run checks, no clamped copy of the index): the host
+	 * vouches for them (a Generator's slots and token ids); an out-of-bounds position is then undefined */
+	bool checks = true;
+	/* (round 94, sk_lang_build only) "llama.cpp", "auto" or "mixed": a product with a weight read from Q8_0, Q4_K, Q5_K or Q6_K blocks reads its
+	 * activation quantised to Q8_1 (Interp::activation), as skein-std's model classes do under those numerics; "exact": as it is */
+	std::string numerics = "exact";
 	/* script inputs bound to files: name -> path. A .json file becomes a record of its values (numbers, strings, Bools, arrays, records;
 	 * null left out); anything else is a tensor file or checkpoint (sk_load: safetensors, .npz ...): a record of its tensors by their
 	 * dotted names ("model.layers.3.mlp.up_proj.weight" is w.model.layers[3].mlp.up_proj.weight; numeric parts index arrays). Lowered,
@@ -158,7 +165,7 @@ std::shared_ptr<Program> compile(std::unique_ptr<Module> m, const std::vector<st
 std::vector<std::pair<std::string, HostTensor>> run(Program &p, const std::vector<std::pair<std::string, HostTensor>> &inputs, std::vector<Diag> &diags);
 std::vector<Diag> compile_notes(Program &p);
 /* (round 94) sk_lang_build: the script built into the caller's context with the caller's expressions as its arguments */
-struct BuildArg { std::string name, key; sk_expr *expr; };
+struct BuildArg { std::string name, key; sk_expr *expr; sk_expr *(*resolve)(void *, const char *, const char *) = nullptr; void *ctx = nullptr; };
 struct BuiltCheck { Diag d; bld::Ref bad, val; std::string msg; };
 struct Built { std::vector<std::pair<std::string, bld::Ref>> outs; std::vector<BuiltCheck> checks; std::vector<Diag> notes; };
 Built build(Module &m, sk_context *ctx, const std::vector<BuildArg> &args, const RunOptions &opt);

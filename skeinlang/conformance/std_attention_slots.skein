@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// round 94: the standard library's attentionSlots: two rows of 2 tokens in slots 2 and 0 of pools of 3, at positions 0 and 4, 4 query heads
+// over 2 key heads (a definition, row by row over attentionKv; lowered: attention_kv with its slots operand, cache_layout 1)
+//! input q = rng.standard_normal((2, 2, 4, 8)).astype(np.float32)
+//! input k = rng.standard_normal((2, 2, 2, 8)).astype(np.float32)
+//! input v = rng.standard_normal((2, 2, 2, 8)).astype(np.float32)
+//! input kp = rng.standard_normal((3, 9, 2, 8)).astype(np.float32)
+//! input vp = rng.standard_normal((3, 9, 2, 8)).astype(np.float32)
+//! input pos = np.array([0, 4], dtype=np.int64)
+//! input slots = np.array([2, 0], dtype=np.int64)
+//! expect = attention_slots(q, k, v, kp, vp, pos, slots)
+//! tol 1e-5 1e-6
+skein 1;
+(q, k, v, kp, vp, pos, slots) => attentionSlots(q, k, v, kp, vp, pos, slots)

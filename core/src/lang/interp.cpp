@@ -198,6 +198,9 @@ struct Value {
 	std::shared_ptr<const std::vector<std::pair<std::string, Value>>> rec;       /* Rec */
 	std::shared_ptr<const Closure> fn;
 	std::shared_ptr<Lazy> lazy;                                                  /* Later: a value not built yet (Interp::eval_lazy) */
+	/* (round 94) a record field of sk_lang_build given by a resolver: made the first time it is read (get_field); Void until then */
+	struct Field { std::function<sk_expr *()> make; std::shared_ptr<Value> made; };
+	std::shared_ptr<Field> field;
 
 	static Value num_i(int64_t v) { Value x; x.t = Num; x.isint = true; x.i = v; x.d = (double)v; return x; }
 	static Value num_d(double v) { Value x; x.t = Num; x.d = v; return x; }
@@ -1010,6 +1013,7 @@ struct Interp {
 	int64_t int_arg(Node *at, const Value &v, const std::string &what)
 	{
 		if (v.t == Value::Num && v.isint) return v.i;
+		if (v.t == Value::Tensor && v.ten.sym && v.ten.known && v.ten.host && v.ten.shape.empty() && is_int(v.ten.dt)) { Ten h = v.ten; h.buf = v.ten.host; return geti(h, 0); }   /* (round 94: i64(...) of a number known when building) */
 		if (v.t == Value::Tensor && v.ten.sym && v.ten.shape.empty() && is_int(v.ten.dt)) not_lowered(at, what + " that depends on the data (sizes, counts and positions in an array must be known when the program is built)");
 		if (v.t == Value::Tensor && v.ten.shape.empty() && is_int(v.ten.dt)) return geti(v.ten, 0);
 		fail("build", at, what + " must be an integer, got " + describe(v));
@@ -1060,7 +1064,8 @@ struct Interp {
 	Value convert(Node *at, const Value &v, int dt)
 	{
 		if (v.t == Value::Tensor) {   /* (a conversion types a weak tensor: [1, 2].f32() is f32) */
-			Value r = prim(at, { v }, [&](std::vector<Opd> &o) { return B->cast(o[0], dt); });
+			/* (round 94) to the dtype it has: itself, no cast step (a backend's patterns read a weight as it is: ggml's joined products) */
+			Value r = prim(at, { v }, [&](std::vector<Opd> &o) { if (v.ten.dt == dt && o[0].e.p) return o[0].e; return B->cast(o[0], dt); });
 			if (r.t == Value::Tensor) { r.ten.weak = false; r.ten.anykind = false; r.ten.known = v.ten.known && (!lowering || r.ten.host); }
 			return r;
 		}
@@ -2009,7 +2014,7 @@ struct Interp {
 				int64_t cnt = idx.shape[0], lo = idx.affine.b, hi = idx.affine.b + idx.affine.a * (cnt - 1);
 				if (cnt) { check_pos(at, lo, len, known); check_pos(at, hi, len, known); }   /* (the others lie between) */
 			} else if (known && v.ten.host) { Ten h = v.ten; h.buf = h.host; for (int64_t k = 0; k < h.n(); k++) check_pos(at, geti(h, k), len, true); }
-			else idx = check_positions(at, idx, len);
+			else if (opt.checks) idx = check_positions(at, idx, len);   /* (round 94: checks=false, the host vouches for its positions) */
 			ix.sym = idx;
 			return ix;
 		}
@@ -2168,9 +2173,21 @@ struct Interp {
 		catch (Error &e) { NeedsKnown nk; nk.d = e.d; throw nk; }
 	}
 	/* the record r's field named key, read at `at`; missing: a build error naming the closest key (did you mean) */
+	/* a record field's value: as stored, or (round 94) one of sk_lang_build given by a resolver, made the first time it is read */
+	Value resolved(Node *at, const Value &v, const std::string &key)
+	{
+		if (!v.field) return v;
+		Value::Field &lf = *v.field;
+		if (!lf.made) {
+			sk_expr *e = lf.make();
+			if (!e) fail("build", at, "the field '" + key + "' could not be made" + (sk_last_error()->message ? std::string(": ") + sk_last_error()->message : std::string()));
+			lf.made = std::make_shared<Value>(Value::tensor(of_expr(Ref(e), 0)));
+		}
+		return *lf.made;
+	}
 	Value keyed(Node *at, const Value &r, const std::string &key)
 	{
-		for (auto &kv : *r.rec) if (kv.first == key) return kv.second;
+		for (auto &kv : *r.rec) if (kv.first == key) return resolved(at, kv.second, key);
 		fail("build", at, "the record has no field '" + key + "' (" + key_hint(r, key) + ")");
 	}
 	static std::string key_hint(const Value &r, const std::string &key)
@@ -2287,9 +2304,50 @@ struct Interp {
 		return Value::tensor(gather_any(t, take_offsets(t, ax, ix)));
 	}
 	int affine_slices = 0, gathers = 0;   /* (explain: the brackets lowered as slices, and as gathers) */
+	/* (round 94, sk_lang_build's numerics=llama.cpp|auto|mixed) the activation x of x @ w as llama.cpp's integer products read it where w is
+	 * read from a block-quantised tensor of Q8_0, Q4_K, Q5_K or Q6_K (through casts, transposes and reshapes): x quantised to Q8_1 and read back,
+	 * cast(cast(f32(x), Q8_1), x.dtype), as skein-std's model classes write it; the graph's setting 'numerics' resolves it per device (libskein
+	 * drops it where that is 'exact'). One quantisation per activation that several products read (q, k and v) */
+	std::vector<std::pair<Ref, Ref>> q8_made;
+	Ref activation(const Ref &x, const Ref &w)
+	{
+		if (opt.numerics == "exact" || !ctx) return x;
+		static const char *through[] = { "cast", "permute", "reshape", "contiguous" };
+		sk_op_id ids[4];
+		for (int k = 0; k < 4; k++) if (sk_op_lookup(ctx, through[k], &ids[k]) != SK_OK) ids[k] = -1;
+		const sk_expr *e = w.p;
+		bool quant = false;
+		for (int depth = 0; e && depth < 8 && !quant; depth++) {
+			sk_expr_info i;
+			if (sk_expr_get_info(e, &i) != SK_OK) break;
+			quant = i.dtype == SK_Q8_0 || i.dtype == SK_Q4_K || i.dtype == SK_Q5_K || i.dtype == SK_Q6_K;
+			bool on = false;
+			for (int k = 0; k < 4; k++) on = on || (ids[k] >= 0 && i.op == ids[k]);
+			sk_value v;
+			if (!on || sk_expr_operand(e, 0, &v) != SK_OK || v.kind != SK_VALUE_EXPR) break;
+			e = v.u.expr;
+		}
+		if (!quant) return x;
+		for (auto &m : q8_made) if (m.first.p == x.p) return m.second;
+		sk_expr_info xi; sk_expr_get_info(x.p, &xi);
+		Ref f = xi.dtype == SK_FLOAT32 ? x : B->cast(Opd(x), SK_FLOAT32);
+		Ref q = B->cast(Opd(B->cast(Opd(f), SK_Q8_1)), (int)xi.dtype);
+		q8_made.push_back({ x, q });
+		return q;
+	}
 	/* x with v put at the positions i of its first axis (op ""), or combined with what is there (op "+" ...: duplicates combine in order) */
 	Value put(Node *at, const Value &x, const Value &i, const Value &v, const std::string &op)
 	{
+		if (x.t == Value::Rec && op.empty()) {   /* (round 94) r[key] = v: a field the record has, its key known when building (a computed one too, as reading takes) */
+			std::string key;
+			int k = key_of(i, key);
+			if (k == 2) unknown_key(at, argn(at, 1), "[]", i);
+			if (k == 1) {
+				std::vector<std::pair<std::string, Value>> fs = *x.rec;
+				for (auto &kv : fs) if (kv.first == key) { kv.second = v; return Value::record(fs); }
+				fail("build", at, "the record has no field '" + key + "' (assignment does not add fields; " + key_hint(x, key) + ")");
+			}
+		}
 		if (x.t != Value::Tensor) fail("build", at, std::string("cannot assign through brackets into ") + kind_name(x));
 		const Ten &root = x.ten;
 		if (root.shape.empty()) fail("build", at, "brackets need a tensor of at least one dimension, got " + describe(x));
@@ -2311,7 +2369,8 @@ struct Interp {
 			if (!ix.one) {
 				int64_t m = ix.shape[0];
 				Ten idx;
-				if (ix.sym.sym) {
+				if (ix.sym.sym && !opt.checks) idx = ix.sym;   /* (round 94: checks=false, distinct positions vouched for by the host) */
+				else if (ix.sym.sym) {
 					idx = ix.sym;
 					Ref cnt = B->apply("scatter_add", { Opd(B->full({ bld::Item(len) }, Opd((int64_t)0), SK_INT64)), Opd(expr_of(idx)), Opd(B->full({ bld::Item(m) }, Opd((int64_t)1), SK_INT64)) }, { Builder::a_int("axis", 0) });
 					add_check(at, of_expr(B->less(Opd((int64_t)1), Opd(cnt)), 0), Ten(), [](int64_t) { return std::string("x[i] = v selects one position twice: brackets outside a parallel foreach need distinct positions (duplicates combine only in a reduction in a parallel foreach: foreach (i as k) { x[k] += v; })"); });
@@ -2385,7 +2444,8 @@ struct Interp {
 		for (int64_t k = 0; k < n; k++) ((int32_t *)wdata(io))[k] = (int32_t)k;
 		auto first = [&](const Value &v) {   /* cast(min(where(v == max(v), iota, n))) */
 			return prim(at, { v }, [&](std::vector<Opd> &o) {
-				Ref idx = reshape(constant(io), cat(std::vector<int64_t>((size_t)lb, 1), is));
+				/* (round 94) the positions as arange(0, n), as skein-std's Argmax writes them: ggml-cuda's argmax kernel claims that form */
+				Ref idx = reshape(lowering ? B->arange(Opd((int64_t)0), Opd(n), Opd((int64_t)1), SK_INT32) : constant(io), cat(std::vector<int64_t>((size_t)lb, 1), is));
 				std::vector<int64_t> a1{ ax + lb };
 				Ref w = B->where(B->equal(o[0], Opd(B->reduce("max", o[0].e, &a1, true))), Opd(idx), Opd((int64_t)n));
 				return B->cast(Opd(B->un("neg", Opd(B->reduce("max", B->un("neg", Opd(w)), &a1, false)))), SK_INT64);
@@ -2458,7 +2518,7 @@ struct Interp {
 					}
 					fail("load", at, kv.second.str);
 				}
-				return kv.second;
+				return resolved(at, kv.second, f);
 			}
 			fail("build", at, "the record has no field '" + f + "' (" + key_hint(r, f) + ")");
 		}
@@ -2964,6 +3024,19 @@ struct Interp {
 		if (have && !eshape.empty()) for (size_t k = 0; k < ys.size(); k++) if (ys[k].weak()) yield_mismatch(n, ats, first, k, "yields of different shapes, " + shape_str(eshape) + "\x01 and a number ([])\x02");
 		std::vector<Ten> parts;
 		bool syms = false;
+		/* (round 94) yields all known when building (a count over a config's layer types): stacked on the host, the result known too */
+		bool known = lowering;
+		for (const Value &y : ys) if (!(y.weak() || (y.t == Value::Tensor && !y.ten.mask && y.ten.batch.empty() && (y.ten.sym ? y.ten.known && y.ten.host : (bool)y.ten.buf)))) known = false;
+		if (known) {
+			std::vector<Value> hy;
+			for (const Value &y : ys) { Value h = y; if (h.t == Value::Tensor && h.ten.sym) { h.ten.buf = y.ten.host; h.ten.sym = Ref(); h.ten.host = nullptr; } hy.push_back(h); }
+			lowering = false;
+			Ten h;
+			try { for (const Value &y : hy) parts.push_back(conform(n, y, dt, eshape, "a yielded value")); h = stack(parts, dt, eshape); } catch (...) { lowering = true; throw; }
+			lowering = true;
+			Ten q = to_sym(h); q.known = true; q.host = h.buf; q.weak = all_weak;
+			return Value::tensor(q);
+		}
 		for (const Value &y : ys) { parts.push_back(conform(n, y, dt, eshape, "a yielded value")); if (parts.back().sym) syms = true; }
 		Ten r = syms ? stack_sym(parts, eshape) : stack(parts, dt, eshape);
 		r.weak = all_weak;
@@ -3249,7 +3322,14 @@ struct Interp {
 	[[noreturn]] void not_lowered(const Node *at, const std::string &what) { fail("build", at, "not lowered yet: " + what); }
 
 	std::vector<int64_t> dims_of(const Ten &t) { std::vector<int64_t> s2 = t.batch; s2.insert(s2.end(), t.shape.begin(), t.shape.end()); return s2; }
-	Ref reshape(const Ref &e, const std::vector<int64_t> &s2) { bld::Items it; for (int64_t d : s2) it.push_back(bld::Item(d)); return B->reshape(Opd(e), it); }
+	Ref reshape(const Ref &e, const std::vector<int64_t> &s2)
+	{
+		sk_expr_info i; sk_expr_get_info(e.p, &i);   /* (round 94) to the shape it has: e itself (a backend's patterns read the operand, not a reshape of it) */
+		bool same = i.ndim == (int)s2.size();
+		for (int d = 0; same && d < i.ndim; d++) same = i.dims[d].value >= 0 && i.dims[d].value == s2[(size_t)d];
+		if (same) return e;
+		bld::Items it; for (int64_t d : s2) it.push_back(bld::Item(d)); return B->reshape(Opd(e), it);
+	}
 	Ref bcast(const Ref &e, const std::vector<int64_t> &s2)
 	{
 		sk_expr_info i; sk_expr_get_info(e.p, &i);
@@ -3355,6 +3435,9 @@ struct Interp {
 		size_t r = std::max(x.shape.size(), y.shape.size());
 		Value m = prim(at, { Value::tensor(x), Value::tensor(y) }, [&](std::vector<Opd> &o) {
 			size_t nb = (size_t)lb;
+			/* (round 94) without loop axes the operands as they are: libskein's matmul broadcasts the leading axes itself, and a weight [in, out]
+			 * read through its transpose stays a view a backend reads as it is (lifted to [1, in, out] it was copied at every run) */
+			if (nb == 0) return B->matmul(Opd(activation(o[0].e, o[1].e)), o[1]);
 			Ref e = B->matmul(Opd(lifted(of_expr(o[0].e, nb), nb, r)), Opd(lifted(of_expr(o[1].e, nb), nb, r)));
 			return e;
 		}, false);
@@ -3388,6 +3471,20 @@ struct Interp {
 		if (!t.sym) return take_axis(t, axis, pos);
 		if (t.mask) bld::raise(SK_E_VALUE, "a conditional yield (its length depends on the data)");
 		size_t nb = t.batch.size();
+		/* (round 94) positions in arithmetic progression (first, from, slice, last, step: views in the language) are a strided slice, not a
+		 * gather of a constant index list: the backends' views and their fusions apply (a gather copies) */
+		int64_t len = axis < t.shape.size() ? t.shape[axis] : -1, st = pos.size() > 1 ? pos[1] - pos[0] : 1;
+		bool run = !pos.empty() && st > 0 && pos[0] >= 0 && len >= 0 && pos.back() < len;
+		for (size_t i = 1; run && i < pos.size(); i++) run = pos[i] - pos[i - 1] == st;
+		if (run) {
+			std::vector<bld::Range> rs;
+			for (size_t k = 0; k < nb + t.shape.size(); k++) {
+				bld::Range r;
+				if (k == nb + axis) { r.start = bld::Bound(pos[0]); r.stop = bld::Bound(pos.back() + 1); r.step = st; }
+				rs.push_back(r);
+			}
+			return of_expr(B->slice(t.sym, rs), nb);
+		}
 		return of_expr(B->take(t.sym, Opd(constant(tuple_tensor(pos, { (int64_t)pos.size() }))), (int64_t)(nb + axis)), nb);
 	}
 	Ten element_any(const Ten &t, int64_t i)
@@ -4338,7 +4435,20 @@ struct Interp {
 	{
 		auto get = [&](const char *n) -> const Value * { auto it = env.scopes.back().find(n); return it == env.scopes.back().end() ? nullptr : &it->second; };
 		auto flt = [](const Value *v) { return v && v->t == Value::Tensor && !v->ten.mask && !v->ten.weak && (v->ten.dt == SK_FLOAT32 || v->ten.dt == SK_FLOAT64); };
-		auto num = [](const Value *v, double &d) { if (!v || v->t != Value::Num) return false; d = v->isint ? (double)v->i : v->d; return true; };
+		/* (round 94) a floating point tensor of any width: the named operations that compute half precision in Float32 and round once, as their definitions do */
+		auto anyf = [](const Value *v) { return v && v->t == Value::Tensor && !v->ten.mask && !v->ten.weak && is_float(v->ten.dt); };
+		auto plain = [](const Value *v) { return v->ten.batch.empty() && !v->ten.mask; };   /* no loop axes in front */
+		auto boolv = [](const Value *v, bool &b) { if (!v || v->t != Value::Boolw) return false; b = v->b; return true; };
+		auto num = [&](const Value *v, double &d) {
+			if (v && v->t == Value::Tensor && v->ten.shape.empty() && v->ten.known && (v->ten.host || !v->ten.sym) && !v->ten.mask) {   /* (round 94) a 0-d tensor known when building: i64(trunc(d * factor)) */
+				Ten h = v->ten; if (h.sym) h.buf = v->ten.host;
+				d = is_float(h.dt) ? getd(h, 0) : (double)geti(h, 0);
+				return true;
+			}
+			if (!v || v->t != Value::Num) return false;
+			d = v->isint ? (double)v->i : v->d;
+			return true;
+		};
 		const Value *x = get("x");
 		double d = 0;
 		if (f == "flatten" || f == "unflatten" || f == "reshape") {   /* (the C reshape; a shape it rejects: the definition, and its error) */
@@ -4357,14 +4467,60 @@ struct Interp {
 			int64_t ax = (int64_t)d, nd = (int64_t)x->ten.shape.size();
 			if (ax < -nd || ax >= nd) return false;   /* (the definition's error) */
 			out = prim(at, { *x }, [&](std::vector<Opd> &o) { return B->apply("softmax", { o[0] }, { Builder::a_int("axis", ax < 0 ? ax : ax + lb) }); }, false);
-		} else if (f == "rmsNorm") {
+		} else if (f == "rmsNorm") {   /* (round 94: offset; a weight of another float dtype, x of any float dtype: rms_norm converts and rounds as the definition) */
 			const Value *w = get("weight");
-			if (!flt(x) || !flt(w) || w->ten.dt != x->ten.dt || !w->ten.batch.empty() || !num(get("eps"), d)) return false;
-			out = prim(at, { *x, *w }, [&](std::vector<Opd> &o) { return B->apply("rms_norm", { o[0], o[1] }, { Builder::a_float("eps", d) }); });
-		} else if (f == "rope") {
+			bool off = false;
+			if (!anyf(x) || !anyf(w) || !w->ten.batch.empty() || !num(get("eps"), d) || !boolv(get("offset"), off)) return false;
+			if (w->ten.dt != x->ten.dt && !(x->ten.dt != SK_FLOAT64 && w->ten.dt != SK_FLOAT64)) return false;   /* (Float64 against another width: the definition) */
+			Value r = prim(at, { *x, *w }, [&](std::vector<Opd> &o) { return B->apply("rms_norm", { o[0], o[1] }, { Builder::a_float("eps", d), Builder::a_bool("offset", off) }); });
+			r.ten.dt = x->ten.dt;   /* (prim promotes the operands' dtypes; rms_norm's result is x's) */
+			out = r;
+		} else if (f == "softplus") {
+			if (!anyf(x)) return false;
+			out = prim(at, { *x }, [&](std::vector<Opd> &o) { return B->apply("softplus", { o[0] }); });
+		} else if (f == "rope") {   /* (round 94: rotaryDim, positions with leading axes, half-precision x) */
 			const Value *p = get("positions");
-			if (!flt(x) || !p || p->t != Value::Tensor || p->ten.weak || !is_int(p->ten.dt) || !p->ten.batch.empty() || p->ten.mask || !num(get("theta"), d)) return false;
-			out = prim(at, { *x, *p }, [&](std::vector<Opd> &o) { return B->apply("rope", { o[0], o[1] }, { Builder::a_float("theta", d) }); }, false);
+			double rdv = 0;
+			if (!anyf(x) || !p || p->t != Value::Tensor || p->ten.weak || !is_int(p->ten.dt) || !p->ten.batch.empty() || p->ten.mask || !num(get("theta"), d) || !num(get("rotaryDim"), rdv)) return false;
+			int64_t dd = x->ten.shape.empty() ? -1 : x->ten.shape.back(), rd = (int64_t)rdv;
+			if (dd < 0 || rd <= 0 || rd > dd || rd % 2 || p->ten.shape.size() > x->ten.shape.size() - 1) return false;
+			out = prim(at, { *x, *p }, [&](std::vector<Opd> &o) { return B->apply("rope", { o[0], o[1] }, { Builder::a_float("theta", d), Builder::a_int("rotary_dim", rd == dd ? 0 : rd) }); }, false);
+			out.ten.dt = x->ten.dt;
+		} else if (f == "attentionSlots") {   /* (round 94) attention_kv over pools with its slots operand (cache_layout 1): q, k, v merged to [b, t, heads * d] */
+			const Value *q = get("q"), *k = get("k"), *v = get("v"), *kp = get("kPool"), *vp = get("vPool"), *p = get("positions"), *sl = get("slots");
+			if (!anyf(q) || !anyf(k) || !anyf(v) || !anyf(kp) || !anyf(vp)) return false;
+			for (const Value *t : { q, k, v, kp, vp }) if (!plain(t) || t->ten.shape.size() != 4) return false;
+			for (const Value *t : { p, sl }) if (!t || t->t != Value::Tensor || t->ten.weak || !is_int(t->ten.dt) || !plain(t) || t->ten.shape.size() != 1) return false;
+			if (k->ten.dt != v->ten.dt || vp->ten.dt != kp->ten.dt) return false;
+			int64_t b = q->ten.shape[0], t = q->ten.shape[1], hq = q->ten.shape[2], dd = q->ten.shape[3], hk = k->ten.shape[2], dv = v->ten.shape[3];
+			if (dv != dd || kp->ten.shape[2] != hk || kp->ten.shape[3] != dd || vp->ten.shape != kp->ten.shape || hk <= 0 || hq % hk) return false;
+			auto merged = [&](const Value *x, int64_t h) { return reshape(expr_of(x->ten), { b, t, h * dd }); };
+			auto i64 = [&](const Value *x) { Ref e = expr_of(to_sym(x->ten)); return x->ten.dt == SK_INT64 ? e : B->cast(Opd(e), SK_INT64); };
+			Ref kn = expr_of(k->ten), vn = expr_of(v->ten);
+			if (k->ten.dt != kp->ten.dt) { kn = B->cast(Opd(kn), kp->ten.dt); vn = B->cast(Opd(vn), kp->ten.dt); }   /* (written in the pools' dtype, as the definition) */
+			std::vector<Ref> r = B->apply_n("attention_kv", { Opd(merged(q, hq)), Opd(reshape(kn, { b, t, hk * dd })), Opd(reshape(vn, { b, t, hk * dd })), Opd(expr_of(kp->ten)), Opd(expr_of(vp->ten)),
+			                                  Opd(i64(p)), Opd(i64(sl)) },
+			                                { Builder::a_int("heads", hq), Builder::a_int("kv_heads", hk), Builder::a_int("cache_layout", 1) }, 3);
+			out = Value::record({ { "out", Value::tensor(of_expr(reshape(r[0], { b, t, hq, dd }), 0)) }, { "k", Value::tensor(of_expr(r[1], 0)) }, { "v", Value::tensor(of_expr(r[2], 0)) } });
+		} else if (f == "causalConv1d") {   /* (round 94) causal_conv1d: { y, state } */
+			const Value *st = get("state"), *w = get("weight");
+			bool act = false;
+			if (!anyf(x) || !anyf(st) || !anyf(w) || !plain(x) || !plain(st) || !plain(w) || st->ten.dt != x->ten.dt || w->ten.dt != x->ten.dt || !boolv(get("silu"), act)) return false;
+			if (x->ten.shape.size() != 3 || st->ten.shape.size() != 3 || w->ten.shape.size() != 2) return false;
+			std::vector<Ref> r = B->apply_n("causal_conv1d", { Opd(expr_of(x->ten)), Opd(expr_of(st->ten)), Opd(expr_of(w->ten)) }, { Builder::a_bool("silu", act) }, 2);
+			out = Value::record({ { "y", Value::tensor(of_expr(r[0], 0)) }, { "state", Value::tensor(of_expr(r[1], 0)) } });
+		} else if (f == "gatedDeltaRule") {   /* (round 94) gated_delta_rule: { y, state } */
+			const Value *q = get("q"), *k = get("k"), *v = get("v"), *g = get("g"), *bt = get("beta"), *st = get("state");
+			bool l2 = true;
+			if (!anyf(q) || !anyf(k) || !anyf(v) || !anyf(g) || !anyf(bt) || !anyf(st) || !num(get("scale"), d) || !boolv(get("l2"), l2)) return false;
+			for (const Value *t : { q, k, v, g, bt, st }) if (!plain(t)) return false;
+			int c = q->ten.dt == SK_FLOAT64 ? SK_FLOAT64 : SK_FLOAT32;
+			if (k->ten.dt != q->ten.dt || v->ten.dt != q->ten.dt || !(st->ten.dt == c || (c == SK_FLOAT32 && st->ten.dt == SK_FLOAT16))) return false;
+			std::vector<Ref> r = B->apply_n("gated_delta_rule", { Opd(expr_of(q->ten)), Opd(expr_of(k->ten)), Opd(expr_of(v->ten)), Opd(expr_of(g->ten)), Opd(expr_of(bt->ten)), Opd(expr_of(st->ten)) },
+			                                { Builder::a_float("scale", d), Builder::a_bool("l2", l2) }, 2);
+			Ref y = r[0];
+			if (bld::Info(y).i.dtype != c) y = B->cast(Opd(y), c);   /* (the definition's y is in the compute dtype) */
+			out = Value::record({ { "y", Value::tensor(of_expr(y, 0)) }, { "state", Value::tensor(of_expr(r[1], 0)) } });
 		} else if (f == "attention") {
 			const Value *k = get("k"), *v = get("v"), *c = get("causal");
 			if (!flt(x = get("q")) || !flt(k) || !flt(v) || !c || c->t != Value::Boolw) return false;
@@ -4761,7 +4917,13 @@ struct Interp {
 			Args a;
 			std::vector<std::pair<std::string, std::vector<std::pair<std::string, Value>>>> recs;
 			for (const BuildArg &x : args) {
-				Value t = Value::tensor(of_expr(Ref::borrow(x.expr), 0));
+				Value t;
+				if (x.expr) t = Value::tensor(of_expr(Ref::borrow(x.expr), 0));
+				else {
+					t.field = std::make_shared<Value::Field>();
+					auto res = x.resolve; void *c = x.ctx; std::string nm = x.name, ky = x.key;
+					t.field->make = [res, c, nm, ky]() { return res(c, nm.c_str(), ky.c_str()); };
+				}
 				if (x.key.empty()) { a.named.push_back({ x.name, t }); continue; }
 				size_t k = 0;
 				while (k < recs.size() && recs[k].first != x.name) k++;
@@ -4783,6 +4945,15 @@ struct Interp {
 			size_t at = msg.find(num);
 			if (at != std::string::npos) msg.replace(at, num.size(), "{value}");
 			b.checks.push_back({ c.d, c.bad, c.val, msg });
+		}
+		if (opt.explain) {   /* (round 94) which standard-library calls became named operations, and the loops run element by element */
+			Diag d;
+			d.severity = "info"; d.phase = "build"; d.file = m.main->path;
+			d.message = "built; the standard library's calls that became libskein's named operations:";
+			if (named_used.empty()) d.message += " none";
+			for (auto &kv : named_used) d.message += " " + kv.first + " " + std::to_string(kv.second);
+			for (const std::string &u : unroll_notes) d.message += "; " + u;
+			notes.push_back(d);
 		}
 		b.notes = notes;
 		return b;

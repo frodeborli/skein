@@ -371,6 +371,59 @@ staging (`runs/r93/`):
   (0.75 ms, 144 more kernels than vLLM's fused ones), the small Float16 products (0.34 ms), the staging (0.63 ms), copies (0.14 ms) and
   argmax (0.09 ms); and the host between steps (the step's 27.6 ms of GPU time against 30.3 ms a token at B = 8).
 
+Round 94 (2026-11-23), the model library as SkeinLang recipes ([docs/design/model-library.md](docs/design/model-library.md), decided by Frode):
+- **Training recipes** (pass 1): `sk_lang_build` / `Skein\lang\build()` builds a recipe into the host's graph; Parameters, `grad()`, the
+  Trainer and LoRA work unchanged. A two-layer perceptron and a transformer block train with the same losses step by step as their PHP twins
+  (LangTest). [LANGUAGE.md, "Recipes inside a host's graph"](skeinlang/LANGUAGE.md).
+- **The layout** (pass 2): `models/<domain>/*.skein`, generated facades `Skein\<Domain>\<Name>`, the named-operation rule (a std function in
+  SkeinLang lowered to libskein's named operation). `sk_lang_signatures` and `tools/gen-facades.php` (`--check` runs in LangTest).
+- **Qwen3.5 as a recipe** (pass 3): `models/llm/qwen3_5.skein` (GDN, gated attention over slot pools, partial rope, norm offset, A or A_log,
+  GGUF's tiled value order), the generated `Skein\Llm\Qwen3_5` on `Skein\Llm\CausalRecipe` (`stateSpec`, `newState`, `step`) and `Skein\Recipe`.
+  New std functions, each a definition with a NumPy conformance case and lowered to its named operation: `rmsNorm(offset)`, `softplus`,
+  `rope(rotaryDim)`, `causalConv1d`, `l2Normalize`, `gatedDeltaRule`, `attentionSlots`.
+- **Gate** (`runs/r94/qwen-recipe.php`: the class's batch decoder against the recipe's step graphs, the same prompts and slots, each side's
+  states on the device, 48 greedy steps, median ms a step after warm-up; ggml-cuda, 3090, GPU lock):
+
+  | model | rows | tokens | class ms | recipe ms |
+  |---|---|---|---|---|
+  | 0.8B BF16 as Float32 | 1 | identical | 5.02 | 5.06 |
+  | 0.8B | 8 | identical | 5.53 | 5.85 |
+  | 0.8B | 16 | identical | 11.03 | 6.69 |
+  | 27B Q4_K_M (numerics auto, f16 caches) | 1 | identical | 27.41 | 27.12 |
+  | 27B Q4_K_M | 8 | identical | 60.44 | 36.08 |
+  | 27B Q4_K_M | 16 | identical | 120.99 | 45.44 |
+
+  The class's 8 and 16 row figures here are its symbolic batch graph run directly by `computeInto()`, without the Generator's tuning; the
+  recipe's match the Generator's published figures (round 91: Q4_K_M 212.0 / 331.3 tok/s at 8 / 16 rows, 37.7 / 48.3 ms a step). The 0.8B at
+  8 rows is about 6% slower: 110 slices made contiguous against the class's 12 (the qkv split and the gate split read through views in the
+  class), and the norm offset computed per step (the class folds 1 + w at load).
+- **Bugs found and fixed on the way** (each with a regression test in LangTest): the recipe started 10x slower. A product without loop axes
+  was lifted to [1, in, out], copying the weight at every run; a conversion and a reshape to what a value already is added steps that hid
+  the weight from ggml's joined products; positions read from data got a clamped copy, which hid the slot pools from the in-place kernels
+  (`checks => false` for a host that vouches for them); argmax's positions as a constant hid it from ggml-cuda's argmax kernel; a lazy field
+  read through brackets gave no value; a foreach over a list of strings lost its build-time knownness. GGUF configs' `rope_parameters: null`
+  is now left out of the recipe's config (`has()` false).
+- **SkeinLang limits found, each with a proposed fix** (none worked around in the model):
+  1. **Run-time sizes.** A build has every size known, so each (rows, tokens) is its own graph and skein-std's Generator, which runs one
+     graph symbolic in rows and tokens, cannot run the facade yet. Fix: let a lambda's shape names stay symbolic when the host's inputs have
+     symbolic dims (a size used only in shapes stays a libskein dim expression; zeros/reshape take dim expressions); a build error names the
+     first use that needs a number.
+  2. **No per-layer heterogeneous results.** A foreach yields one shape and records cannot grow, so a recipe cannot build `{conv.0, ...,
+     k.5}` from nothing; `states()` returns pools stacked per kind and the host splits them. Fix: map literals with computed keys and spread
+     (``{ ...r, [`conv.${i}`]: z }``), already on the future-directions list.
+  3. **`{}` is an empty block, not an empty record** (a default for an absent config section). Fix: `{}` in expression position is the
+     empty record (a block with no value has no use there).
+  4. **4-bit compressed-tensors (AWQ) weights.** `@` cannot take a packed UInt4 operand, so the 27B AWQ is not gated. Fix: `@` with a block-
+     or group-quantised operand lowers to `matmul_nbits` (the record's `weight_packed`, `weight_scale`, `weight_zero_point` read by a std
+     function `linear(x, w, name)` whose definition dequantises), the numerics policy choosing the activation.
+  5. **Activation quantisation is the host's choice today**: done this round as the build option `numerics` (the lowering inserts the Q8_1
+     activation before a product whose weight is Q8_0/Q4_K/Q5_K/Q6_K). Proposed next: libskein inserts it per the graph's numerics setting,
+     so neither recipes nor skein-std's classes write it.
+  6. **Float to integer of build-time numbers** needs `i64(trunc(x))`; a loop over a known tensor and `.from` on shapes lose knownness; an
+     array indexed by a loop position in a batched loop is "not lowered". Fix: keep knownness through those paths (the interpreter has the
+     values).
+  7. **Not ported this round**: MTP (the draft head; its speculative rounds are the Generator's, so it waits for item 1), and the 'heads' cache layout (the recipe has 'positions' only).
+
 Design for the next round (main candidate): one CUDA graph for a whole run. Every own kernel costs a cut in ggml's graph (gdn_slots, argmax,
 gemm_f16, a convolution in place, the kernel compiler's kernels later), so the cost is solved once, not kernel by kernel.
 - Measured (round 87, SKEIN_GGML_TRACE's "parts launched by ggml"): a 16-row pass of Qwen3.5-0.8B has 20 parts, 0.30 ms of the host's time

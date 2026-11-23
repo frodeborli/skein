@@ -15,8 +15,17 @@ softmax(x, axis = length(x.shape) - 1) {
     ex / sum(ex, axis: axis, keepdims: true)
 }
 
-// the root mean square norm over the last axis, times the weight
-rmsNorm(x: [..., d], weight: [d], eps = 1e-6) => x * (1 / sqrt(mean(x * x, axis: length(x.shape) - 1, keepdims: true) + eps)) * weight;
+// the root mean square norm over the last axis, times the weight (offset: times 1 + weight, the convention of Gemma and Qwen3.5 checkpoints).
+// Computed in at least Float32 (a Float16 or BFloat16 x in Float32; the weight converted to that dtype), the result rounded once to x's dtype
+// (round 94: libskein's rms_norm, which a Float32 weight of a half-precision model needs)
+rmsNorm(x: [..., d], weight: [d], eps = 1e-6, offset = false) {
+    let h = x * f32(1);
+    let w = (h.dtype)(weight);
+    (x.dtype)(h * (1 / sqrt(mean(h * h, axis: length(x.shape) - 1, keepdims: true) + eps)) * (offset ? w + 1 : w))
+}
+
+// log(1 + exp(x)), stable for large |x|: max(x, 0) + log(1 + exp(-|x|)) (round 94)
+softplus(x) => maximum(x, 0) + log(1 + exp(-maximum(x, -x)));
 
 // the integers 0 .. n - 1 (empty for n <= 0)
 range(n) => 0 to n - 1;
@@ -91,13 +100,18 @@ linear(x, w) => x @ w.transpose();
 // the gated MLP of the Llama family: down(silu(gate(x)) * up(x))
 swiGlu(x, wGate, wUp, wDown) => (silu(x.linear(wGate)) * x.linear(wUp)).linear(wDown);
 
-// rotary position embedding, the halves rotated (rotate_half): the frequencies 1 / theta^(2i / d) in Float64 rounded once to Float32, the
-// angles position * frequency in Float32, then x * cos + [-x2, x1] * sin (x of Float32 or Float64)
-rope(x: [..., t, d], positions: [t], theta = 10000.0) {
-    let half = intdiv(d, 2);
+// rotary position embedding, the halves rotated (rotate_half): the frequencies 1 / theta^(2i / rotaryDim) in Float64 rounded once to Float32,
+// the angles position * frequency in Float32, then x * cos + [-x2, x1] * sin over the first rotaryDim features (the others as they are:
+// partial rotary embeddings, round 94); positions [t], or with leading axes that broadcast against x's ([b, 1, t] for x [b, h, t, d]). A
+// half-precision x is rotated in Float32 and rounded once
+rope(x: [..., t, d], positions: [..., t], theta = 10000.0, rotaryDim = d) {
+    let half = intdiv(rotaryDim, 2);
     let j = range(d);
-    let angles = f32(positions).unsqueeze(1) * f32(1.0 / theta ** (f64(j % half * 2) / d));
-    x * cos(angles) + take(x, (j + half) % d, axis: length(x.shape) - 1) * f32(j < half ? -1.0 : 1.0) * sin(angles)
+    let rotated = j < rotaryDim;
+    let angles = f32(positions).unsqueeze(length(positions.shape)) * f32(1.0 / theta ** (f64(j % half * 2) / rotaryDim));
+    let h = x * f32(1);
+    let partner = rotated ? (j + half) % rotaryDim : j;
+    (x.dtype)(rotated ? h * cos(angles) + take(h, partner, axis: length(x.shape) - 1) * f32(j < half ? -1.0 : 1.0) * sin(angles) : h)
 }
 
 // scaled dot-product attention of q [hq, t, d] over k [hk, s, d], v [hk, s, dv] (hq a multiple of hk: grouped query heads), scores scaled
@@ -108,6 +122,45 @@ attention(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], causal = false) {
         let scores = qh @ k[kh].transpose() * (1.0 / sqrt(d));
         yield softmax(causal ? ((range(t) + (s - t)).unsqueeze(1) < range(s) ? -inf : scores) : scores) @ v[kh];
     }
+}
+
+// a causal depthwise convolution over time (round 94; the short convolution of Mamba and gated delta rule layers): x [b, t, c] after the
+// k - 1 inputs the state holds ([b, c, k - 1]), each channel with its own k taps (weight [c, k]); y[i] = sum_j window[i + j] * weight[j],
+// through silu when asked. The result and the state after the t inputs: { y: [b, t, c], state: [b, c, k - 1] }
+causalConv1d(x: [b, t, c], state: [b, c, s], weight: [c, k], silu = false) {
+    assert(s == k - 1, "causalConv1d(): the state holds the last k - 1 inputs");
+    let window = concat([state, permute(x, [0, 2, 1])], axis: 2);
+    let acc = take(window, range(t), axis: 2) * take(weight, [0], axis: 1);
+    foreach sequential (1 to k - 1 as j) {
+        acc = acc + take(window, j + range(t), axis: 2) * take(weight, [j], axis: 1);
+    }
+    { y: permute(silu ? std.silu(acc) : acc, [0, 2, 1]), state: take(window, t + range(s), axis: 2) }
+}
+
+// x / sqrt(sum(x^2) + 1e-6) over the last axis
+l2Normalize(x) => x * (1 / sqrt(sum(x * x, axis: length(x.shape) - 1, keepdims: true) + 1e-6));
+
+// the gated delta rule (round 94; Yang et al., the linear attention of Qwen3.5's hybrid layers), token by token: with the decay g and the
+// writing strength beta of each value head, S = S * exp(g); S = S + k (x) ((v - S^T k) * beta); o = S^T q. q and k [b, t, hk, dk] (l2: each
+// normalised first; q times scale), v [b, t, hv, dv], g and beta [b, t, hv]; value head j reads key head j / (hv / hk). The state [b, hv, dk,
+// dv] is computed in at least Float32 (a Float16 state is read into Float32 and the new one rounded to Float16). { y: [b, t, hv, dv] (in at
+// least Float32), state }
+gatedDeltaRule(q: [b, t, hk, dk], k: [b, t, hk, dk], v: [b, t, hv, dv], g: [b, t, hv], beta: [b, t, hv], state: [b, hv, dk, dv], scale = 1 / sqrt(dk), l2 = true) {
+    let group = intdiv(range(hv), intdiv(hv, hk));
+    let qf = take(q * f32(1), group, axis: 2);
+    let kf = take(k * f32(1), group, axis: 2);
+    let qn = (l2 ? l2Normalize(qf) : qf) * scale;
+    let kn = l2 ? l2Normalize(kf) : kf;
+    let s = state * f32(1);
+    let ys = foreach sequential (range(t) as i) {
+        let ki = reshape(take(kn, [i], axis: 1), [b, hv, dk, 1]);
+        s = s * reshape(exp(take(g, [i], axis: 1) * f32(1)), [b, hv, 1, 1]);
+        let mem = sum(s * ki, axis: 2);
+        let delta = (reshape(take(v, [i], axis: 1), [b, hv, dv]) * f32(1) - mem) * reshape(take(beta, [i], axis: 1) * f32(1), [b, hv, 1]);
+        s = s + ki * reshape(delta, [b, hv, 1, dv]);
+        yield sum(s * reshape(take(qn, [i], axis: 1), [b, hv, dk, 1]), axis: 2);
+    };
+    { y: permute(ys, [1, 0, 2, 3]), state: (state.dtype == f16 ? f16 : s.dtype)(s) }
 }
 
 // attention of t new tokens at the positions pos .. pos + t - 1 over a key/value cache of a fixed capacity: the caches [cap, hk, d] (the keys
@@ -128,4 +181,24 @@ attentionKv(q: [hq, t, d], k: [hk, t, d], v: [hk, t, dv], kCache: [cap, hk, d], 
         yield softmax(blocked ? -inf : scores) @ vs[kh];
     };
     { out: out, k: kc, v: vc }
+}
+
+// attention over key/value caches held in pools of slots (round 94; continuous batching): row r of the batch is the sequence in slot slots[r]
+// of the pools [n, cap, hk, d] (a position's keys of every head together), its t new tokens at positions[r] .. positions[r] + t - 1. Each row's
+// new keys and values are written into its slot first, then its token i attends over the slot's positions m <= positions[r] + i (scores
+// scaled by 1 / sqrt(d), query head j over key head j / (hq / hk)). q [b, t, hq, d], k [b, t, hk, d], v [b, t, hk, dv]; the new keys and
+// values are rounded to the pools' dtype when written (Float16 caches of a Float32 model), the attention is in q's. The rows' slots must
+// differ. { out: [b, t, hq, dv], k: kPool, v: vPool } (the pools with the rows written)
+attentionSlots(q: [b, t, hq, d], k: [b, t, hk, d], v: [b, t, hk, dv], kPool: [n, cap, hk, d], vPool: [n, cap, hk, dv], positions: [b], slots: [b]) {
+    let kp = kPool;
+    let vp = vPool;
+    let wide = (x) => (q.dtype)(x);
+    let out = foreach sequential (range(b) as r) {
+        let a = attentionKv(permute(q[r], [1, 0, 2]), wide(permute((kPool.dtype)(k[r]), [1, 0, 2])), wide(permute((vPool.dtype)(v[r]), [1, 0, 2])),
+                            wide(kp[slots[r]]), wide(vp[slots[r]]), positions[r]);
+        kp[slots[r]] = (kPool.dtype)(a.k);
+        vp[slots[r]] = (vPool.dtype)(a.v);
+        yield permute(a.out, [1, 0, 2]);
+    };
+    { out: out, k: kp, v: vp }
 }

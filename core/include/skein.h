@@ -859,6 +859,11 @@ SK_API sk_status sk_lang_check(const char *path, const char *source, size_t len,
  * warning that says so); its checks of the data (positions, keys, put) run with it. What can't be lowered yet is a build error that
  * starts "not lowered yet". On an error (phase parse, load, build or run, with its file, line and column): SK_E_VALUE, the diagnostics in
  * json_out as for sk_lang_check. */
+/* (round 94) The main file's named functions (not the _private ones) as JSON, for generators of typed facades:
+ * {"doc": the file's leading comment, "functions": [{"name", "line", "doc": the comment lines above it, "params": [{"name", "type" (as
+ * written: "i64[b, t]", "" none), "default": bool}], "returns": {"params": [...]} when its body is a lambda (a model of a config)}]}.
+ * On a load error: SK_E_VALUE with the diagnostics in json_out. Free json_out with sk_free_string. */
+SK_API sk_status sk_lang_signatures(const char *path, const char *source, size_t len, char **json_out);
 SK_API sk_status sk_lang_run(const char *path, const char *source, size_t len, const sk_lang_tensor *inputs, size_t ninputs,
                              const char *const *options, size_t noptions, sk_lang_tensor **outputs, size_t *noutputs, char **json_out);
 SK_API void sk_lang_free_outputs(sk_lang_tensor *outputs, size_t n);
@@ -892,7 +897,11 @@ SK_API void sk_lang_program_free(sk_lang_program *p);
 typedef struct sk_lang_arg {
 	const char *name;
 	const char *key;      /* NULL: a plain argument; otherwise a field of the record `name` */
-	sk_expr *expr;
+	sk_expr *expr;        /* borrowed; NULL for a field given by resolve */
+	/* (a field only) when expr is NULL: called the first time the program reads the field, with ctx, name and key; returns a new reference (NULL
+	 * with sk_last_error() set: the build fails there). A checkpoint's tensors are given this way, so only those the program reads are made */
+	sk_expr *(*resolve)(void *ctx, const char *name, const char *key);
+	void *ctx;
 } sk_lang_arg;
 typedef struct sk_lang_run_check {
 	sk_expr *bad;

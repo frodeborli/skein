@@ -89,6 +89,70 @@ def attention_kv(q, k, v, kc, vc, pos):
     return {"out": np.stack(out).astype(q.dtype), "k": kc, "v": vc}
 
 
+def rms_norm_offset(x, w, eps=1e-6):
+    """round 94: x * (1 + w), the result in x's dtype"""
+    return rms_norm(x, (w.astype(np.float64) + 1), eps).astype(x.dtype)
+
+
+def softplus(x):
+    x64 = x.astype(np.float64)
+    return np.log1p(np.exp(x64)).astype(x.dtype)
+
+
+def rope_partial(x, pos, theta, rd):
+    """round 94: the first rd features rotated (rotate_half within them), the others as they are; pos [..., t] broadcast against x [..., t, d]"""
+    h = rd // 2
+    inv = 1.0 / theta ** (np.arange(h, dtype=np.float64) * 2 / rd)
+    a = pos.astype(np.float64)[..., None] * np.concatenate([inv, inv])
+    x64 = x.astype(np.float64)
+    xr = x64[..., :rd]
+    rot = np.concatenate([-xr[..., h:], xr[..., :h]], axis=-1)
+    return np.concatenate([xr * np.cos(a) + rot * np.sin(a), x64[..., rd:]], axis=-1).astype(x.dtype)
+
+
+def causal_conv1d(x, state, w, act):
+    """x [b, t, c] after the state [b, c, k - 1]; weight [c, k]: y[i] = sum_j window[i + j] w[j] (silu when act); the last k - 1 inputs"""
+    b, t, c = x.shape; k = w.shape[1]
+    win = np.concatenate([state.astype(np.float64), x.astype(np.float64).transpose(0, 2, 1)], axis=2)
+    y = sum(win[:, :, j:j + t] * w[None, :, j:j + 1].astype(np.float64) for j in range(k))
+    if act:
+        y = y / (1 + np.exp(-y))
+    return {"y": y.transpose(0, 2, 1).astype(x.dtype), "state": win[:, :, t:].astype(state.dtype)}
+
+
+def gated_delta_rule(q, k, v, g, beta, state, scale=None, l2=True):
+    """token by token in float64: S = S exp(g); S += k (x) ((v - S^T k) beta); o = S^T q (q, k l2-normalised, q times scale)"""
+    b, t, hk, dk = q.shape; hv, dv = v.shape[2], v.shape[3]
+    scale = 1 / math.sqrt(dk) if scale is None else scale
+    rep = lambda a: np.repeat(a.astype(np.float64), hv // hk, axis=2)
+    qf, kf = rep(q), rep(k)
+    if l2:
+        qf = qf / np.sqrt((qf * qf).sum(-1, keepdims=True) + 1e-6)
+        kf = kf / np.sqrt((kf * kf).sum(-1, keepdims=True) + 1e-6)
+    qf = qf * scale
+    s = state.astype(np.float64).copy()
+    ys = []
+    for i in range(t):
+        s = s * np.exp(g[:, i].astype(np.float64))[:, :, None, None]
+        ki = kf[:, i][:, :, :, None]
+        mem = (s * ki).sum(2)
+        delta = (v[:, i].astype(np.float64) - mem) * beta[:, i].astype(np.float64)[:, :, None]
+        s = s + ki * delta[:, :, None, :]
+        ys.append((s * qf[:, i][:, :, :, None]).sum(2))
+    f = np.float32 if q.dtype != np.float64 else np.float64
+    return {"y": np.stack(ys, axis=1).astype(f), "state": s.astype(state.dtype)}
+
+
+def attention_slots(q, k, v, kp, vp, pos, slots):
+    """round 94: q [b, t, hq, d], k, v [b, t, hk, d]; pools [n, cap, hk, d]; row r: attention_kv in slot slots[r] at pos[r]"""
+    kp = kp.copy(); vp = vp.copy(); outs = []
+    for r in range(q.shape[0]):
+        a = attention_kv(q[r].transpose(1, 0, 2), k[r].transpose(1, 0, 2), v[r].transpose(1, 0, 2), kp[slots[r]], vp[slots[r]], int(pos[r]))
+        kp[slots[r]] = a["k"]; vp[slots[r]] = a["v"]
+        outs.append(a["out"].transpose(1, 0, 2))
+    return {"out": np.stack(outs), "k": kp, "v": vp}
+
+
 def welford(xs):
     xs = np.asarray(xs, dtype=np.float64)
     return {"n": np.int64(len(xs)), "mean": xs.mean(), "variance": xs.var()}
