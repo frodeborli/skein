@@ -843,7 +843,8 @@ int skein_gemm_f16(ggml_backend_t be, const void *w, const float *x, float *y, i
 size_t skein_awq_bytes(int64_t K, int64_t N);
 int64_t skein_awq_rows(int64_t K, int64_t N);
 void skein_awq_repack(const uint8_t *qb, const uint16_t *sb, const uint8_t *zb, uint8_t *dst, int64_t K, int64_t N, int64_t r0, int64_t r1);
-int skein_awq_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B, bool det, int mv_rows, int64_t mmq_from);
+int skein_awq_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B, bool det, int mv_rows, int64_t mmq_from,
+                  bool staged, float *const *more_y, const int64_t *more_n, int more);
 bool skein_mmid_capturable(const ggml_tensor *node, int device);
 int skein_backend_device(ggml_backend_t be);
 void skein_ggml_graph_off(ggml_backend_t be, const void *key, bool off);
@@ -4592,6 +4593,8 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 {
 	ggml_cgraph *gf = pl->gf;
 	const int n = ggml_graph_n_nodes(gf);
+	const ggml_tensor *awq_staged = nullptr;   /* (the activation whose staging the next awq_left products of it read: set by the first of a run of them) */
+	int awq_left = 0;
 	for (int k = 0, i0 = 0; k <= n; k++) {
 		if (k < n && !own_op(ggml_graph_node(gf, k))) continue;
 		bool work = false;
@@ -4623,7 +4626,23 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			if (ud >= &awq_own[0][0][0] && ud < &awq_own[0][0][0] + sizeof awq_own) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 				const int o = (int)(ud - &awq_own[0][0][0]);
-				if (skein_awq_mul(pl->be, w->data, (const float *)x->data, (float *)t->data, x->ne[0], t->ne[0], t->ne[1], o / 10 != 0, (o / 2) % 5, o % 2 ? pl->awq_mmq_from : 0) != 0) return GGML_STATUS_FAILED;
+				/* (round 93) the products of one activation that follow this one (only views between them: their outputs' memory is no other
+				 * tensor's yet) stage it once: this one zeroes their outputs too, they skip the staging (awq.cu) */
+				/* (each product reads its own view of the activation: the same memory, nothing computed between) */
+				auto same_x = [&](const ggml_tensor *u) { return u->data == x->data && u->ne[0] == x->ne[0] && u->ne[1] == x->ne[1] && u->type == x->type; };
+				const bool staged = awq_staged && same_x(awq_staged) && awq_left > 0;
+				float *more_y[3]; int64_t more_n[3]; int more = 0;
+				if (!staged)
+					for (int j = k + 1; j < n && more < 3; j++) {
+						const ggml_tensor *u = ggml_graph_node(gf, j);
+						if (no_op(u)) continue;
+						if (!own_op(u) || ((const ggml_custom_op_params *)u->op_params)->userdata != (const void *)ud || !same_x(u->src[0])) break;
+						more_y[more] = (float *)u->data; more_n[more] = u->ne[0]; more++;
+					}
+				if (staged) awq_left--;
+				else { awq_staged = more ? x : nullptr; awq_left = more; }
+				if (skein_awq_mul(pl->be, w->data, (const float *)x->data, (float *)t->data, x->ne[0], t->ne[0], t->ne[1], o / 10 != 0, (o / 2) % 5, o % 2 ? pl->awq_mmq_from : 0,
+				                  staged, more_y, more_n, more) != 0) return GGML_STATUS_FAILED;
 				continue;
 #else
 				return GGML_STATUS_FAILED;

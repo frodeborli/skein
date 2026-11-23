@@ -178,12 +178,17 @@ template <int NB, int R = 4> static __global__ void __launch_bounds__(256) awq_m
 // ---- the tensor-core kernel, up to 8 NT activation rows ---------------------------------------------------------------------------------------
 // The activation x[B][K] (Float32) for awq_mma_kernel: per row and K slice of SL chunks the exponent e of its largest magnitude (xe[B][S], clamped to
 // [-126, 126]) and the values times 2^-e in Float16 (xh[B][128 C], zero beyond K); y[B][N] zeroed. Grid (S, B), a block of 32 SL threads (4 values each).
-static __global__ void awq_stage_x(const float *__restrict__ x, half *__restrict__ xh, int *__restrict__ xe, float *__restrict__ y, const int K, const int N,
+// (round 93) the outputs a staging zeroes: its own product's and those of the products after it that read the same staged activation
+struct awq_outs { float *y[4]; int N[4]; int n; };
+
+static __global__ void awq_stage_x(const float *__restrict__ x, half *__restrict__ xh, int *__restrict__ xe, const awq_outs ys, const int K,
                                    const int C, const int SL)
 {
 	const int S = gridDim.x, slice = blockIdx.x, row = blockIdx.y, tid = threadIdx.x, nt = blockDim.x;
-	const int per = (N + S - 1) / S;
-	for (int n = slice * per + tid; n < min(N, (slice + 1) * per); n += nt) y[(size_t)row * N + n] = 0.0f;
+	for (int j = 0; j < ys.n; j++) {
+		const int N = ys.N[j], per = (N + S - 1) / S;
+		for (int n = slice * per + tid; n < min(N, (slice + 1) * per); n += nt) ys.y[j][(size_t)row * N + n] = 0.0f;
+	}
 	const int k0 = slice * SL * 128 + 4 * tid;
 	float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 	if (k0 < K) a = *(const float4 *)(x + (size_t)row * K + k0);   // (K is a multiple of 32)

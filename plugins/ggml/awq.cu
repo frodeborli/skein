@@ -28,8 +28,12 @@ int64_t skein_awq_rows(int64_t K, int64_t N) { return awq_layout_of(K, N).Np; }
  * tensor-core kernel's K slices added in order (the mat-vec is always deterministic). mmq_from > 0: from that many rows (prefill) the weight is
  * written out as ggml's Q5_0 blocks (exact: awq_to_q5_0) and multiplied by ggml's MMQ, the activation quantised to Q8_1 by it (what numerics
  * 'mixed' allows; ggml's integer tensor cores, about twice the Float16 ones). The staged activation, the slices' sums and the Q5_0 copy: buffers
- * per device, grown as needed and never freed (a CUDA graph of the run may hold them). */
-int skein_awq_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B, bool det, int mv_rows, int64_t mmq_from)
+ * per device, grown as needed and never freed (a CUDA graph of the run may hold them). (Round 93) Products of one activation: the first stages it
+ * once and zeroes the outputs of the `more` products after it (more_y, more_n: theirs, up to 3); those come with staged (the staging there, their
+ * outputs zero). Only the tensor-core path of a single group of up to 16 rows stages; the others ignore both (the same for every product of one
+ * activation: they have the same rows and options). */
+int skein_awq_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B, bool det, int mv_rows, int64_t mmq_from,
+                  bool staged, float *const *more_y, const int64_t *more_n, int more)
 {
 	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
 	ggml_cuda_set_device(ctx->device);
@@ -41,7 +45,10 @@ int skein_awq_mul(ggml_backend_t be, const void *w, const float *x, float *y, in
 	const int SL = 2, W = 4, S = (int)((L.C + SL - 1) / SL);
 	const int64_t rows = std::min<int64_t>(B, 16);
 	const size_t xh_bytes = ((size_t)(rows * L.C * 128) * 2 + 255) / 256 * 256, xe_bytes = ((size_t)(rows * S) * 4 + 255) / 256 * 256;
-	const size_t need = xh_bytes + xe_bytes + (det ? (size_t)S * rows * N * 4 : 0);
+	int64_t Nmax = N;   /* (the slices' sums of the products after this one go in the same buffer: room for the widest, so that it is not
+	                     * moved, and the staging with it, between them) */
+	for (int j = 0; j < more && j < 3; j++) Nmax = std::max(Nmax, more_n[j]);
+	const size_t need = xh_bytes + xe_bytes + (det ? (size_t)S * rows * Nmax * 4 : 0);
 	void *buf;
 	int nsm;
 	{
@@ -54,6 +61,7 @@ int skein_awq_mul(ggml_backend_t be, const void *w, const float *x, float *y, in
 			e = { nullptr, 0 };
 			if (cudaMalloc(&e.first, grown) != cudaSuccess) { cudaGetLastError(); return 1; }
 			e.second = grown;
+			staged = false;   /* (a new buffer: the staging is not in it; staged again, the output zeroed again) */
 		}
 		buf = e.first;
 		auto it = sms.find(ctx->device);
@@ -124,7 +132,13 @@ int skein_awq_mul(ggml_backend_t be, const void *w, const float *x, float *y, in
 		 * shapes at 16 rows; fewer blocks (1024 rows) lost: round 91's sweep) */
 		const int64_t tiles = L.Np / 16;
 		const int rpt = n > 8 && (int64_t)S * ((tiles + 4 * W - 1) / (4 * W)) >= 8 * (int64_t)nsm ? 4 : 2;
-		awq_stage_x<<<dim3(S, n), 32 * SL, 0, st>>>(xb, xh, xe, yb, (int)K, (int)N, (int)L.C, SL);
+		const bool share = B <= 16;
+		if (!(share && staged)) {
+			awq_outs ys{};
+			ys.y[0] = yb; ys.N[0] = (int)N; ys.n = 1;
+			for (int j = 0; share && j < more && j < 3; j++) { ys.y[ys.n] = more_y[j]; ys.N[ys.n] = (int)more_n[j]; ys.n++; }
+			awq_stage_x<<<dim3(S, n), 32 * SL, 0, st>>>(xb, xh, xe, ys, (int)K, (int)L.C, SL);
+		}
 		dim3 grid(S, (unsigned)((L.Np / 16 + W * rpt - 1) / (W * rpt))), blk(32, W);
 		if (n <= 8) awq_mma_kernel<1, 4><<<grid, blk, awq_mma_smem(1, SL), st>>>(wd, xh, xe, yb, (int)K, (int)N, (int)L.C, (int)L.Np, n, SL, rpt, part);
 		else awq_mma_kernel<2, 4><<<grid, blk, awq_mma_smem(2, SL), st>>>(wd, xh, xe, yb, (int)K, (int)N, (int)L.C, (int)L.Np, n, SL, rpt, part);

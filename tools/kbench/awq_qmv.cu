@@ -120,7 +120,7 @@ int main(int argc, char **argv)
 				const int S = (int)((L.C + SL - 1) / SL), NT = B <= 8 ? 1 : 2, W = 4;
 				const size_t smem = awq_mma_smem(NT, SL);
 				auto launch = [&]() {
-					awq_stage_x<<<dim3(S, B), 32 * SL>>>(dx, dxh, dxe, dy, (int)K, (int)N, (int)L.C, SL);
+					{ awq_outs ys{}; ys.y[0] = dy; ys.N[0] = (int)N; ys.n = 1; awq_stage_x<<<dim3(S, B), 32 * SL>>>(dx, dxh, dxe, ys, (int)K, (int)L.C, SL); }
 					dim3 grid(S, (unsigned)((L.Np / 16 + W * rpt - 1) / (W * rpt))), blk(32, W);
 					if (NT == 1) awq_mma_kernel<1, 4><<<grid, blk, smem>>>(dw, dxh, dxe, dy, (int)K, (int)N, (int)L.C, (int)L.Np, B, SL, rpt, det ? dpart : nullptr);
 					else awq_mma_kernel<2, 4><<<grid, blk, smem>>>(dw, dxh, dxe, dy, (int)K, (int)N, (int)L.C, (int)L.Np, B, SL, rpt, det ? dpart : nullptr);
