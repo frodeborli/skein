@@ -706,6 +706,7 @@ struct Plan {
 	int64_t rg_captures = 0, rg_replays = 0;
 	int64_t part_ns = 0, part_n = 0;        /* (round 87, SKEIN_GGML_TRACE) the host's time in ggml's compute of the parts between own operations, and their number, a run */
 	int64_t pass_rows = 0;                  /* (round 87) its products of Float16 weights go in parts of this many rows past it (g_plan_info) */
+	bool conv_slots = true;                 /* option conv_slots=off: a slot pool's convolution states gathered, windowed and written back (no skein_conv_slots) */
 	bool gdn_slots = true;                  /* option gdn_slots=off: a slot pool's gated delta states gathered and written back (no gdn_slots.cu) */
 	int64_t mma_from = 3, mma_to = 32;      /* option q4k_mma_rows=<from>:<to>: under numerics 'mixed', the activation rows for which a Q4_K product is
 	                                         * the plugin's own (else ggml's MMVQ/MMQ of the Q8_1 activation). CausalLM::autoTune() measures it per device;
@@ -843,6 +844,7 @@ int skein_capture_end(ggml_backend_t be, bool ok, void **exec);
 int skein_graph_launch(ggml_backend_t be, void *exec);
 void skein_graph_free(void *exec);
 int skein_argmax(ggml_backend_t be, const float *x, float *out, int64_t n, int64_t rows);
+int skein_conv_slots(ggml_backend_t be, const void *x, void *pool, const int32_t *slots, const float *w, float *dst, int f16, int silu, int64_t C, int64_t K, int64_t B);
 int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, float *pool, const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B);
 }
 #endif
@@ -862,6 +864,10 @@ char scatter_max_own, scatter_min_own;
 /* the own operation of the gated delta rule of several rows whose states sit in a slot pool (gdn_slots.cu, ggml-cuda): srcs q, k, v, g, beta, the
  * pool ([dk, dv, H, S], ggml's order), the rows' slots (I32 [B]); the result the rule's output [dv, H, T, B], the states advanced in the pool */
 char gdn_slots_own;
+/* (round 92) the own operation of one token's causal convolution of several rows whose states sit in a slot pool (gdn_slots.cu, skein_conv_slots):
+ * srcs x [C, 1, B] and the pool ([K - 1, C, S], ggml's order) in one dtype (Float16 or Float32), the rows' slots (I32 [B]), w [K, C] (Float32); the
+ * result y [C, 1, B] (Float32, ggml's ssm_conv sum, through silu or not), each row's window moved on by its token in the pool */
+char conv_slots_own[2];   /* (userdata &conv_slots_own[silu]: y through ggml's silu) */
 /* the own operation of argmax (gdn_slots.cu, skein_argmax): src x [n, rows] (Float32, contiguous); the result [rows, 3] (Tr::argmax) */
 char argmax_own_op;
 char gemm_f16_own;   /* (round 87) a Float16 weight times many rows as one tensor-core product, summed in Float32 (gemm_f16.cu) */
@@ -3358,7 +3364,41 @@ bool Tr::named(uint32_t i, const sk_step &s)
 	case SKOP_CAUSAL_CONV1D: {   /* x [B, T, C], state [B, C, K-1], w [C, K] -> y [B, T, C], the new state [B, C, K-1] */
 		const sk_step &xs = st(0), &ss = st(1);
 		int64_t T = xs.dims[1], C = xs.dims[2], B = xs.dims[0], K1 = ss.dims[2];
-		ggml_tensor *x0 = cont(O(0).t), *s0 = cont(O(1).t), *win = nullptr, *win_own = nullptr;
+		ggml_tensor *x0 = cont(O(0).t), *s0 = cont(O(1).t), *win = nullptr, *win_own = nullptr, *wf = f32(cont(O(2).t));
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (cuda && pl->conv_slots && T == 1 && B > 1 && C % 128 == 0 && !check && (x0->type == GGML_TYPE_F16 || x0->type == GGML_TYPE_F32)) {   /* (C, K: where ggml-cuda's ssm_conv runs, whose sum this is) */
+			/* (round 92) one token of several rows of a slot pool: state = take(pool, slots) (or the where of slot_reset, which is the take), the new
+			 * state written back only by set_rows(pool, slots, it), a result of the program. The window is read and moved on where it sits
+			 * (conv_slots_own): no gather, concat, strided copy and write-back per layer (about 20 us of a 27B decode step's layer at 8 rows) */
+			int32_t k1 = s.operands[1], tk = k1, sr = -1;
+			const sk_step &w1 = p->steps[k1];
+			if (w1.kind == SK_STEP_OP && w1.op == SKOP_WHERE && uses[k1] == 1 && v[k1].t == v[w1.operands[2]].t) tk = w1.operands[2];
+			const sk_step &t = p->steps[tk];
+			int32_t pool = t.kind == SK_STEP_OP && t.op == SKOP_TAKE && t.iv[0] == 0 && uses[tk] == 1 ? t.operands[0] : -1;
+			if (pool >= 0 && p->steps[pool].kind == SK_STEP_INPUT && p->steps[pool].ndim == 3 && uses[pool] == 2)
+				for (uint32_t j = i + 1; j < p->nsteps && sr < 0; j++) {
+					const sk_step &rs = p->steps[j];
+					if (rs.kind != SK_STEP_OP || rs.op != SKOP_RESULT || rs.operands[0] != (int32_t)i || rs.iv[0] != 1 || uses[j] != 1) continue;
+					for (uint32_t q = j + 1; q < p->nsteps && sr < 0; q++) {
+						const sk_step &w = p->steps[q];
+						if (w.kind != SK_STEP_OP || w.op != SKOP_SET_ROWS || w.operands[0] != pool || w.operands[1] != t.operands[1] || w.operands[2] != (int32_t)j || uses[q] != 1) continue;
+						for (uint32_t o = 0; o < p->noutputs; o++) if (p->outputs[o] == (int32_t)q) sr = (int32_t)q;
+					}
+				}
+			ggml_tensor *pool_t = sr >= 0 ? v[pool].t : nullptr, *ixs = sr >= 0 ? v[t.operands[1]].t : nullptr;
+			int64_t K = K1 + 1;
+			if (pool_t && ixs && pool_t->type == x0->type && ggml_is_contiguous(pool_t) && !pool_t->view_src && wf->ne[0] == K && (K == 3 || K == 4 || K == 5 || K == 9 || K == 15)) {
+				ggml_tensor *ix = ixs->type == GGML_TYPE_I32 ? cont(ixs) : ggml_cast(g, ixs, GGML_TYPE_I32);
+				ggml_tensor *args[4] = { x0, pool_t, ix, wf };
+				ggml_tensor *o = ggml_custom_4d(g, GGML_TYPE_F32, C, T, B, 1, args, 4, own_op_cpu, 1, &conv_slots_own[attr_i(s, "silu", 0) ? 1 : 0]);
+				pl->own_ops = true;
+				pl->slot_checks.push_back({ t.operands[1], p->steps[pool].dims[0] });
+				gdn_in_place.insert(sr);
+				res[i] = { { as_dt(o, xs.dtype), xs.dtype }, { o, SK_FLOAT32 } };   /* (the new state: read by the set_rows only, which is the pool) */
+				return true;
+			}
+		}
+#endif
 		if (x0->type == s0->type && x0->type == GGML_TYPE_F16) {   /* the window in the dtype of x and the state: the new state is a part of it, exactly */
 			ggml_tensor *xt16 = ggml_cont(g, ggml_transpose(g, ggml_reshape_3d(g, x0, C, T, B)));
 			win_own = runs(ggml_concat(g, s0, xt16, 0));
@@ -3368,7 +3408,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			ggml_tensor *xt = ggml_cont(g, ggml_transpose(g, ggml_reshape_3d(g, f32(x0), C, T, B)));   /* [T, C, B] in ggml's order: ours [B, C, T] */
 			win = ggml_concat(g, f32(s0), xt, 0);   /* [K-1+T, C, B] */
 		}
-		ggml_tensor *wf = f32(cont(O(2).t)), *y = runs(ggml_ssm_conv(g, win, wf));   /* [C, T, B] */
+		ggml_tensor *y = runs(ggml_ssm_conv(g, win, wf));   /* [C, T, B] */
 		if (!y) {   /* (ggml-cuda's kernel takes other shapes): the taps as products and sums, in Float32 */
 			int64_t K = wf->ne[0];
 			for (int64_t j = 0; j < K; j++) {
@@ -4569,6 +4609,15 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			return GGML_STATUS_FAILED;
 #endif
 		}
+		if (const void *ud = ((const ggml_custom_op_params *)t->op_params)->userdata; ud == &conv_slots_own[0] || ud == &conv_slots_own[1]) {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+			if (skein_conv_slots(pl->be, t->src[0]->data, t->src[1]->data, (const int32_t *)t->src[2]->data, (const float *)t->src[3]->data, (float *)t->data,
+			                     t->src[0]->type == GGML_TYPE_F16, ud == &conv_slots_own[1], t->ne[0], t->src[3]->ne[0], t->ne[2]) != 0) return GGML_STATUS_FAILED;
+			continue;
+#else
+			return GGML_STATUS_FAILED;
+#endif
+		}
 		if (((const ggml_custom_op_params *)t->op_params)->userdata == &gdn_slots_own) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			const ggml_tensor *pool = t->src[5];
@@ -5427,6 +5476,11 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
 		if (v != "used" && v != "full") return fail(SK_E_VALUE, "ggml: attention_length is used or full, not '%s'", v.c_str());
 		pl->attn_len = v == "used";
+	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "conv_slots=", 11)) {
+		std::string v = options[i] + 11;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		pl->conv_slots = !(v == "off" || v == "false" || v == "0");
 	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "gdn_slots=", 10)) {
 		std::string v = options[i] + 10;

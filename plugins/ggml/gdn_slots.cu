@@ -6,6 +6,7 @@
 // order as ggml's kernel.
 #include "common.cuh"
 #include "ggml-backend-impl.h"
+#include "unary.cuh"
 
 template <int S_v>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
@@ -79,6 +80,52 @@ int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const flo
 	return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 
+}
+
+// (round 92) One token's causal convolution of several rows whose windows live in a slot pool (ggml's ssm_conv over concat(state, x), the new state
+// the window's last K - 1 values, written back with set_rows before): one thread per channel and row reads its K - 1 state values at
+// pool + (slots[row] * C + c) * (K - 1) and its token's value, sums the taps in Float32 in ggml's order (ssm-conv.cu), and writes the window moved on
+// by one where it sits. No other thread touches that channel of that slot. x and the pool in one dtype T (the state is exactly the inputs). silu:
+// ggml's own (unary.cuh), as its ssm_conv applies it.
+static __device__ __forceinline__ float conv_slots_f(float a) { return a; }
+static __device__ __forceinline__ float conv_slots_f(half a) { return __half2float(a); }
+template <typename T, int K, bool silu>
+__global__ void skein_conv_slots_kernel(const T *x, T *pool, const int32_t *slots, const float *w, float *dst, int64_t C)
+{
+	const int64_t c = (int64_t)blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+	if (c >= C) return;
+	T *s = pool + ((int64_t)slots[row] * C + c) * (K - 1);
+	const float *wc = w + c * K;
+	T win[K];
+#pragma unroll
+	for (int j = 0; j < K - 1; j++) win[j] = s[j];
+	win[K - 1] = x[row * C + c];
+	float sumf = 0.0f;
+#pragma unroll
+	for (int j = 0; j < K; j++) sumf += conv_slots_f(win[j]) * wc[j];
+	dst[row * C + c] = silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+#pragma unroll
+	for (int j = 0; j < K - 1; j++) s[j] = win[j + 1];
+}
+
+/* dst [C, 1, B] (Float32), through silu or not; x [C, 1, B] and pool [K - 1, C, S] Float16 (f16) or Float32; w [K, C]; on be's stream, not waited for. 0 on success */
+extern "C" int skein_conv_slots(ggml_backend_t be, const void *x, void *pool, const int32_t *slots, const float *w, float *dst, int f16, int silu, int64_t C, int64_t K, int64_t B)
+{
+	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
+	ggml_cuda_set_device(ctx->device);
+	cudaStream_t st = ctx->stream();
+	const dim3 grid((unsigned)((C + 127) / 128), (unsigned)B);
+#define SKEIN_CONV_SLOTS_T(T, k, sl) skein_conv_slots_kernel<T, k, sl><<<grid, 128, 0, st>>>((const T *)x, (T *)pool, slots, w, dst, C)
+#define SKEIN_CONV_SLOTS(k) case k: \
+		if (f16) { if (silu) SKEIN_CONV_SLOTS_T(half, k, true); else SKEIN_CONV_SLOTS_T(half, k, false); } \
+		else { if (silu) SKEIN_CONV_SLOTS_T(float, k, true); else SKEIN_CONV_SLOTS_T(float, k, false); } break;
+	switch (K) {
+	SKEIN_CONV_SLOTS(3) SKEIN_CONV_SLOTS(4) SKEIN_CONV_SLOTS(5) SKEIN_CONV_SLOTS(9) SKEIN_CONV_SLOTS(15)
+	default: return 2;
+	}
+#undef SKEIN_CONV_SLOTS
+#undef SKEIN_CONV_SLOTS_T
+	return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 
 // argmax as skein-std writes it, over rows of n values (round 85: about 24 passes over a batched step's logits before): one block per row, one pass.
