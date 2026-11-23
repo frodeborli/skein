@@ -224,6 +224,48 @@ t('slot pools in host memory written in place (computeInto() with each pool as i
     }
 });
 
+t('round 93: the recurrent states of slot pools in Float16 (Qwen3_5::withStateDtype(), read into Float32, advanced in Float32, stored rounded): the step graph on every ggml device in place gives the reference backend\'s tokens over the same Float16 states; the Generator holds them in Float16 for slot pools on ggml-cuda, in Float32 under numerics \'exact\', with gdn_state \'f32\', and without slots', function () {
+    if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml backend)\n"; return; }
+    $m = mload(__DIR__ . '/data/qwen3_5-tiny', 'ggml')->withStateDtype(DType::Float16);
+    $spec = $m->stateSpec(32);
+    check($spec['ssm.0'][0] === DType::Float16, 'the spec: ' . $spec['ssm.0'][0]->name);
+    $run = function (string $backend, array $opts) use ($m, $spec) {
+        $g = $m->decoder(32, true, 0, 1);
+        $pb = new Skein\Project(prefer: 'accuracy', matmulPrecision: 'high', backend: $backend, options: $opts);
+        $st = [];
+        foreach ($spec as $n => [$dt, $shape]) { $shape[0] = 1; $st[$n] = (new Buffers\Buffer(max(1, array_product($shape)) * $dt->byteSize()))->view($dt, $shape); }
+        $pos = 0; $tok = [3, 11, 11]; $seq = [];
+        for ($s = 0; $s < 6; $s++) {
+            $in = ['positions' => Buffers\Buffer::fromString(pack('q', $pos))->view(DType::Int64, [1]), 'slots' => Buffers\Buffer::fromString(pack('q', 0))->view(DType::Int64, [1]),
+                'tokens' => Buffers\Buffer::fromString(pack('q*', ...$tok))->view(DType::Int64, [1, count($tok)])] + $st;
+            $into = $s ? ['next' => (new Buffers\Buffer(8))->view(DType::Int64, [1])] : [];
+            foreach ($st as $k => $t) $into["out.$k"] = $t;
+            $pb->computeInto($g, $into, $in);
+            if (!$s) { $pos = 3; $tok = [7]; continue; }
+            $next = flat($into['next'])[0];
+            $seq[] = (int)$next; $pos += count($tok); $tok = [(int)$next];
+        }
+        return $seq;
+    };
+    $want = $run('reference', []);
+    foreach (Skein\devices() as $d) {
+        if ($d['backend'] !== 'ggml') continue;
+        $got = $run('ggml', ['device' => $d['name']]);
+        check($got === $want, "{$d['name']}: " . json_encode($got) . ' want ' . json_encode($want));
+    }
+    $cuda = array_values(array_filter(Skein\backends()['ggml'], fn($d) => str_starts_with($d, 'ggml-cuda')));
+    if (!$cuda) { echo "     (the Generator's choice: skipped, no ggml-cuda device)\n"; return; }
+    $dir = __DIR__ . '/data/qwen3_5-tiny';
+    $dt = fn($m, $o = []) => (new Skein\models\Generator($m, 64, ['backend' => 'ggml', 'device' => $cuda[0]] + $o))->model->stateDtype()->name;
+    check($dt(mload($dir, 'ggml', slots: 2)) === 'Float16', 'slots on ggml-cuda: Float16');
+    check($dt(mload($dir, 'ggml', slots: 2)->withNumerics('exact')) === 'Float32', "numerics 'exact': Float32");
+    check($dt(mload($dir, 'ggml', slots: 2), ['gdn_state' => 'f32']) === 'Float32', "gdn_state 'f32': Float32");
+    check($dt(mload($dir, 'ggml')) === 'Float32', 'no slots: Float32');
+    $threw = false;
+    try { $dt(mload($dir, 'ggml', slots: 2), ['gdn_state' => 'bf16']); } catch (\ValueError) { $threw = true; }
+    check($threw, "gdn_state 'bf16': a ValueError");
+});
+
 t('generator on every ggml device, its states on the device and each its own destination: a prefill of 3 tokens and steps as on the reference backend, with a context of 32 and of 128 (round 46: a state result computed straight into its destination, the input it was made from, overwrote it before every node had read it; seen on Apple Metal at 128)', function () {
     if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml backend)\n"; return; }
     $m = mload(__DIR__ . '/data/qwen3_5-tiny', 'ggml');

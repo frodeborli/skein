@@ -237,13 +237,16 @@ template <class F> void par_for(int64_t n, int64_t grain, F f)
 	for (std::thread &t : ts) t.join();
 }
 
-/* the same on the host: m matrices of d x d Float32 */
-void heads_transpose_host(float *x, int64_t d, int64_t m)
+/* the same on the host: m matrices of d x d values of es bytes (Float32; round 93: Float16 states too) */
+void heads_transpose_host(void *x, int64_t d, int64_t m, size_t es)
 {
-	for (int64_t h = 0; h < m; h++) {
-		float *a = x + h * d * d;
-		for (int64_t i = 0; i < d; i++) for (int64_t j = i + 1; j < d; j++) std::swap(a[i * d + j], a[j * d + i]);
-	}
+	auto go = [&](auto *p) {
+		for (int64_t h = 0; h < m; h++) {
+			auto *a = p + h * d * d;
+			for (int64_t i = 0; i < d; i++) for (int64_t j = i + 1; j < d; j++) std::swap(a[i * d + j], a[j * d + i]);
+		}
+	};
+	if (es == 2) go((uint16_t *)x); else go((float *)x);
 }
 
 /* every trailing d x d matrix of t (Float32, [d, d, ...] in ggml's order, in device memory) transposed in place: the layout of a delta-rule
@@ -532,7 +535,7 @@ struct Xfer {
 	}
 	void get_held(ggml_tensor *t, int dt, void *dst, int64_t row, bool heads_t)
 	{
-		if (!async(t)) { ::get_held(t, dt, dst, row); if (heads_t) heads_transpose_host((float *)dst, t->ne[0], ggml_nelements(t) / (t->ne[0] * t->ne[0])); return; }
+		if (!async(t)) { ::get_held(t, dt, dst, row); if (heads_t) heads_transpose_host(dst, t->ne[0], ggml_nelements(t) / (t->ne[0] * t->ne[0]), dt == SK_FLOAT16 ? 2 : 4); return; }
 		if (held(dt) == dt) { ggml_backend_tensor_get_async(be, t, dst, 0, ggml_nbytes(t)); reads.push_back({ t, dt, dst, row, heads_t, SIZE_MAX }); }
 		else { keep.emplace_back(ggml_nbytes(t)); ggml_backend_tensor_get_async(be, t, keep.back().data(), 0, ggml_nbytes(t)); reads.push_back({ t, dt, dst, row, heads_t, keep.size() - 1 }); }
 		pending = true;
@@ -549,7 +552,7 @@ struct Xfer {
 		pending = false;
 		for (const Read &r : reads) {
 			if (r.k != SIZE_MAX) from_held(r.dt, keep[r.k].data(), r.dst, ggml_nelements(r.t), r.row);
-			if (r.heads_t) heads_transpose_host((float *)r.dst, r.t->ne[0], ggml_nelements(r.t) / (r.t->ne[0] * r.t->ne[0]));
+			if (r.heads_t) heads_transpose_host(r.dst, r.t->ne[0], ggml_nelements(r.t) / (r.t->ne[0] * r.t->ne[0]), r.dt == SK_FLOAT16 ? 2 : 4);
 		}
 		reads.clear();
 	}
@@ -852,7 +855,7 @@ int skein_argmax(ggml_backend_t be, const float *x, float *out, int64_t n, int64
 int skein_attn_decode(ggml_backend_t be, const float *q, const void *k, const void *v, const int32_t *sp, float *out, int B, int T, int H, int Hk, int D,
                       int64_t MAX, int64_t s_slot, int64_t s_pos, int64_t s_head, bool f16, float scale, int window);
 int skein_conv_slots(ggml_backend_t be, const void *x, void *pool, const int32_t *slots, const float *w, float *dst, int f16, int silu, int64_t C, int64_t K, int64_t B);
-int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, float *pool, const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B, int64_t Hk);
+int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, void *pool, bool f16, const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B, int64_t Hk);
 }
 #endif
 /* a node of the graph that the plugin runs itself (a ggml_custom_4d placeholder: ggml-cuda has no custom operations): run() computes the graph up to
@@ -3936,7 +3939,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			if (w5.kind == SK_STEP_OP && w5.op == SKOP_WHERE && uses[k5] == 1 && ones(p->steps[w5.operands[0]], 1) && ones(p->steps[w5.operands[1]], 0)) tk = w5.operands[2];
 			const sk_step &t = p->steps[tk];
 			int32_t pool = t.kind == SK_STEP_OP && t.op == SKOP_TAKE && t.iv[0] == 0 && uses[tk] == 1 ? t.operands[0] : -1;
-			if (pool >= 0 && p->steps[pool].kind == SK_STEP_INPUT && p->steps[pool].dtype == SK_FLOAT32 && uses[pool] == 2) {
+			if (pool >= 0 && p->steps[pool].kind == SK_STEP_INPUT && (p->steps[pool].dtype == SK_FLOAT32 || p->steps[pool].dtype == SK_FLOAT16) && uses[pool] == 2) {
 				int32_t sr = -1;
 				for (uint32_t j = i + 1; j < p->nsteps && sr < 0; j++) {
 					const sk_step &rs = p->steps[j];
@@ -3952,23 +3955,24 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		}
 		if (sin) sin->layout = LAYOUT_HEADS_T;
 #ifdef SKEIN_GGML_CUDA_KERNELS
-		if (pooled && B > 1 && cuda && pl->gdn_slots && pool_tk >= 0 && (dk == 16 || dk == 32 || dk == 64 || dk == 128)) {
-			/* (round 85) several rows of a slot pool: the rows' states advanced where they sit (gdn_slots_own), no gather and no write-back
+		if (pooled && (B > 1 || st(5).dtype == SK_FLOAT16) && cuda && pl->gdn_slots && pool_tk >= 0 && (dk == 16 || dk == 32 || dk == 64 || dk == 128)) {
+			/* (round 85) several rows of a slot pool (round 93: or one of a Float16 pool, which ggml's path would cast in and out): the rows' states advanced where they sit (gdn_slots_own), no gather and no write-back
 			 * (round 84: 1.5 ms each of a 32-row step of Qwen3.5-0.8B). The set_rows that wrote the new states back is then the pool itself */
 			const sk_step &tks = p->steps[pool_tk];
 			ggml_tensor *pool_t = v[tks.operands[0]].t, *ixs = v[tks.operands[1]].t;
-			if (pool_t && ixs && pool_t->type == GGML_TYPE_F32 && ggml_is_contiguous(pool_t) && !pool_t->view_src) {
+			if (pool_t && ixs && (pool_t->type == GGML_TYPE_F32 || pool_t->type == GGML_TYPE_F16) && ggml_is_contiguous(pool_t) && !pool_t->view_src) {
 				ggml_tensor *ix = ixs->type == GGML_TYPE_I32 ? cont(ixs) : ggml_cast(g, ixs, GGML_TYPE_I32);
 				ggml_tensor *args[7] = { cont(q_hk), cont(k_hk), vv, cont(gg), cont(bb), pool_t, ix };
 				ggml_tensor *o = ggml_custom_4d(g, GGML_TYPE_F32, dv, Hv, T, B, args, 7, own_op_cpu, 1, &gdn_slots_own);
 				pl->own_ops = true;
 				pl->slot_checks.push_back({ tks.operands[1], p->steps[tks.operands[0]].dims[0] });
 				gdn_in_place.insert(pool_set_rows);
-				res[i] = { { o, SK_FLOAT32 }, { o, SK_FLOAT32 } };   /* (the new state: nothing reads it but the set_rows, which is the pool) */
+				res[i] = { { o, SK_FLOAT32 }, { o, ss.dtype } };   /* (the new state: nothing reads it but the set_rows, which is the pool) */
 				return true;
 			}
 		}
 #endif
+		const int st_dt = ss.dtype == SK_FLOAT16 ? SK_FLOAT16 : SK_FLOAT32;
 		ggml_tensor *s0 = sin ? f32(cont(O(5).t)) : ggml_cont(g, ggml_transpose(g, ggml_reshape_4d(g, f32(cont(O(5).t)), dv, dk, Hv, B)));
 		ggml_tensor *r = runs(ggml_gated_delta_net(g, q, k, vv, gg, bb, s0, 1));
 		if (!r) return no("gated_delta_rule: ggml's GATED_DELTA_NET does not run these shapes here");
@@ -3976,7 +3980,8 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		ggml_tensor *sn = ggml_view_4d(g, r, dk, dv, Hv, B, dk * 4, dk * dv * 4, dk * dv * Hv * 4, (size_t)dv * Hv * T * B * 4);
 		ggml_tensor *sout = pooled ? sn : sin ? ggml_cont(g, sn) : ggml_cont(g, ggml_transpose(g, sn));   /* (back to dv fastest) */
 		if (sin) heads_t.insert(sout);
-		res[i] = { { ggml_is_contiguous(o) ? o : ggml_cont(g, o), SK_FLOAT32 }, { sout, SK_FLOAT32 } };   /* (the output: a view of the first part) */
+		res[i] = { { ggml_is_contiguous(o) ? o : ggml_cont(g, o), SK_FLOAT32 }, { as_dt(sout, st_dt), st_dt } };   /* (the output: a view of the first part; round 93: a Float16
+		                                                                                                                 * state's new value rounded to Float16) */
 		return true;
 	}
 	case SKOP_MATMUL_NBITS: {
@@ -4660,7 +4665,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			const ggml_tensor *pool = t->src[5];
 			if (skein_gdn_slots(pl->be, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (const float *)t->src[3]->data,
-			                    (const float *)t->src[4]->data, (float *)pool->data, (const int32_t *)t->src[6]->data, (float *)t->data, t->ne[0], t->ne[1], t->ne[2], t->ne[3], t->src[0]->ne[1]) != 0)
+			                    (const float *)t->src[4]->data, pool->data, pool->type == GGML_TYPE_F16, (const int32_t *)t->src[6]->data, (float *)t->data, t->ne[0], t->ne[1], t->ne[2], t->ne[3], t->src[0]->ne[1]) != 0)
 				return GGML_STATUS_FAILED;
 			(void)pool;
 			continue;

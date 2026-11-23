@@ -251,7 +251,7 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		if (std::isnan(attr_f(at, "scale")) && dk > 0) set_f(at, "scale", 1.0 / std::sqrt((double)dk));
 		int f = in[0]->t.dtype == SK_FLOAT64 ? SK_FLOAT64 : SK_FLOAT32;   /* (Float64 stays Float64) */
 		outs.push_back(like(x->t, f, { dim(in[2], 0), dim(in[2], 1), hv, dim(in[2], 3) }));
-		Type s = in[5]->t; s.dtype = f;
+		Type s = in[5]->t; s.dtype = in[5]->t.dtype == SK_FLOAT16 && f == SK_FLOAT32 ? SK_FLOAT16 : f;   /* (round 93) a Float16 state: read as Float32, the new one rounded to Float16 */
 		outs.push_back(s);
 		return true;
 	}
@@ -680,6 +680,7 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 	}
 	case SKOP_GATED_DELTA_RULE: {
 		Ref q = o[0], k = o[1], v = o[2], g = o[3], beta = o[4], st = o[5];
+		const bool st16 = dtype(st) == SK_FLOAT16 && compute_of(dtype(q)) == SK_FLOAT32;   /* (round 93) a Float16 state: computed in Float32, stored rounded */
 		Items qd = b.dims(q), vd = b.dims(v);
 		int64_t t = b.known(qd[1], "the number of tokens of gated_delta_rule()"), hk = b.known(qd[2], "the key heads"), hv = b.known(vd[2], "the value heads");
 		int64_t dk = b.known(qd[3], "dk"), dv = b.known(vd[3], "dv");
@@ -687,6 +688,7 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		double scale = attr_f(at, "scale");
 		bool l2 = attr_i(at, "l2");
 		int f = compute_of(dtype(q));
+		if (st16) st = b.cast(st, f);
 		if (hv != hk) { q = b.repeat_interleave(q, hv / hk, 2); k = b.repeat_interleave(k, hv / hk, 2); }
 		if (t == 1) {   /* the recurrent form: S' = S * exp(g); d = (v - sum_k(S' * k)) * beta; S'' = S' + k (x) d; o = sum_k(S'' * q) */
 			int64_t h = hv;
@@ -701,7 +703,7 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 			Ref delta = b.mul(b.sub(b.cast(b.reshape(v, { bb, h, dv }), f), mem), b.reshape(b.cast(b.reshape(beta, { bb, h }), f), { bb, h, 1 }));
 			s = b.add(s, b.mul(kv, b.reshape(delta, { bb, h, 1, dv })));
 			Ref out = b.sum1(b.mul(s, b.reshape(q, { bb, h, dk, 1 })), 2, false);
-			return { b.reshape(out, { bb, 1, h, dv }), s };
+			return { b.reshape(out, { bb, 1, h, dv }), st16 ? b.cast(s, SK_FLOAT16) : s };
 		}
 		/* T tokens: the chunked form of the FLA kernels (cumulative decays as a product with a triangular matrix, the dependence of each token
 		 * on the earlier ones of the chunk as the Neumann series of a nilpotent matrix: ceil(log2 T) squarings) */
@@ -737,7 +739,7 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		Ref lastg = b.slice(gc, lr);
 		Ref s = b.add(b.mul(st, b.reshape(b.ex(lastg), { bb, h, 1, 1 })),
 			b.matmul(b.permute(b.mul(k, b.reshape(b.ex(b.sub(lastg, gc)), { bb, h, t, 1 })), { 0, 1, 3, 2 }), vnew));
-		return { b.permute(out, { 0, 2, 1, 3 }), s };
+		return { b.permute(out, { 0, 2, 1, 3 }), st16 ? b.cast(s, SK_FLOAT16) : s };
 	}
 	case SKOP_CAUSAL_CONV1D: {
 		const Ref &x = o[0], &st = o[1], &w = o[2];

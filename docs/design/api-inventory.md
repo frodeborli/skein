@@ -277,6 +277,14 @@ One layer's causal attention over a key/value cache [B, Hk, MAX, D] with the new
 | property | `virtual Expression $vCache` | — |
 | method | `__construct(Buffers\TensorAggregate\|string\|null $q, Buffers\TensorAggregate\|string\|null $k, Buffers\TensorAggregate\|string\|null $v, Buffers\TensorAggregate\|string\|null $kCache, Buffers\TensorAggregate\|string\|null $vCache, Buffers\TensorAggregate\|string\|null $position, int $heads, int $kvHeads, ?float $scale = null, int $window = 0, string $cacheLayout = 'heads', ?Buffers\TensorAggregate $slots = null)` | (the class) |
 
+### final class `Bitcast` extends `Operation`
+
+X's bytes read as the dtype, of the same size (integers and floating point of whole bytes: the bits kept, not the value). *(ext)*
+
+| kind | member | what it does |
+|---|---|---|
+| method | `__construct(Buffers\TensorAggregate\|string\|int\|float\|bool\|null $x, Buffers\DType $dtype)` | (the class) |
+
 ### final class `BitwiseAnd` extends `Operation`
 
 The operation bitwise_and. *(ext)*
@@ -1057,6 +1065,9 @@ The primitive operations of an Expression, plus Input (a named placeholder), Con
 | case | `Dim = 'dim'` | — |
 | case | `TopkValues = 'topk_values'` | — |
 | case | `TopkIndices = 'topk_indices'` | — |
+| case | `ScatterMax = 'scatter_max'` | — |
+| case | `ScatterMin = 'scatter_min'` | — |
+| case | `Bitcast = 'bitcast'` | — |
 | case | `RmsNorm = 'rms_norm'` | — |
 | case | `LayerNorm = 'layer_norm'` | — |
 | case | `Softmax = 'softmax'` | — |
@@ -1369,6 +1380,22 @@ A loop over the leading axis of stacked tensors (JAX's lax.scan), made by sk_sca
 ### final class `ScatterAdd` extends `Operation`
 
 $x with $updates added at the positions $indices along $axis (functional; duplicate indices accumulate; negative indices count from the end). *(ext)*
+
+| kind | member | what it does |
+|---|---|---|
+| method | `__construct(Buffers\TensorAggregate\|string\|int\|float\|bool\|null $x, Buffers\TensorAggregate\|string\|int\|float\|bool\|null $indices, Buffers\TensorAggregate\|string\|int\|float\|bool\|null $updates, int $axis = 0)` | (the class) |
+
+### final class `ScatterMax` extends `Operation`
+
+X with each position that an index reaches (along the axis) the largest of the updates there (x's own value does not take part: include_self=False); the other positions as in x. *(ext)*
+
+| kind | member | what it does |
+|---|---|---|
+| method | `__construct(Buffers\TensorAggregate\|string\|int\|float\|bool\|null $x, Buffers\TensorAggregate\|string\|int\|float\|bool\|null $indices, Buffers\TensorAggregate\|string\|int\|float\|bool\|null $updates, int $axis = 0)` | (the class) |
+
+### final class `ScatterMin` extends `Operation`
+
+X with each position that an index reaches (along the axis) the smallest of the updates there (x's own value does not take part: include_self=False); the other positions as in x. *(ext)*
 
 | kind | member | what it does |
 |---|---|---|
@@ -2170,6 +2197,7 @@ A decoder-only language model built by hand from its weights: the base of the ar
 |---|---|---|
 | property | `readonly array $config` | — |
 | property | `readonly Buffers\DType $cacheDtype` | the dtype of the key/value caches: the compute dtype unless the model's definition has another (GGUF files: Float16, as llama.cpp keeps them) |
+| property | `readonly Buffers\DType $weightDtype` | The dtype the dense weights are held in (round 83): $dtype is the compute dtype, the activations between operations; a product reads its weight as held, widened to $dtype (libskein's backends take the narrow weight as it is: ggml's produ... |
 | property | `string $cacheLayout` | the key/value caches by "heads" ([1, Hk, MAX, D]) or by "positions" ([1, MAX, Hk, D], llama.cpp's: GGUF models): a layout of the state, attention_kv's cacheLayout |
 | property | `bool $scanLayers` | forward() with the repeated layers as one loop (Skein\scan over the layers' weights stacked [layers, ...]): the same meaning; a backend that claims the scan (pjrt) compiles one layer instead of every one, forward and backward (the 1B LoR... |
 | property | `bool $checkpointLayers` | activation checkpointing in forward(): each layer keeps only its input for the backward pass and computes the rest again there (less memory, about a third more work). |
@@ -2180,7 +2208,7 @@ A decoder-only language model built by hand from its weights: the base of the ar
 | property | `?Buffers\DType $productDtype` | Mixed precision as torch.autocast does it (training with Float32 master weights): the products of the linear layers (the head too) take their operands rounded to this dtype (BFloat16) and give their result in it (accumulated in Float32);... |
 | property | ` $adapter` | — **Flag:** untyped public property |
 | method | `checkpointable(): bool` | whether $checkpointLayers changes this model's training graph |
-| method | `__construct(safetensors\Weights $weights, array $config, Buffers\DType $dtype = DType::Float32, string $prefix = 'model.', ?Buffers\DType $cacheDtype = null, string $numerics = 'exact', ?Project $project = null, ?string $name = null, string $rank = 'normal', string\|int\|null $slots = null, ?string $devices = null, array $settings = [])` | The model's runtime is a project: $project (null: the default project) runs every graph of the model, under $name (in the project's messages; default its model type) and $rank ('background', 'normal', 'interactive'). |
+| method | `__construct(safetensors\Weights $weights, array $config, Buffers\DType $dtype = DType::Float32, string $prefix = 'model.', ?Buffers\DType $cacheDtype = null, string $numerics = 'exact', ?Project $project = null, ?string $name = null, string $rank = 'normal', string\|int\|null $slots = null, ?string $devices = null, array $settings = [], ?Buffers\DType $weightDtype = null)` | The model's runtime is a project: $project (null: the default project) runs every graph of the model, under $name (in the project's messages; default its model type) and $rank ('background', 'normal', 'interactive'). |
 | method | `__get(string $name): string` | $numerics, read-only outside the class (withNumerics() gives a copy with other numerics) **Flag:** magic properties: not visible to reflection or an IDE |
 | method | `__isset(string $name): bool` | — |
 | method | `project(): Project` | the project the model's graphs run in (the constructor's, else the default) |
@@ -2262,7 +2290,9 @@ Qwen3.5 (text): a hybrid of gated delta-rule linear attention layers (a short ca
 
 | kind | member | what it does |
 |---|---|---|
-| method | `__construct(safetensors\Weights $weights, array $config, Buffers\DType $dtype = DType::Float32, string $prefix = 'model.language_model.', ?Buffers\DType $cacheDtype = null, string $numerics = 'exact', ?Project $project = null, ?string $name = null, string $rank = 'normal', string\|int\|null $slots = null, ?string $devices = null, array $settings = [])` | The configuration may also say how llama.cpp's GGUF files hold the weights (Skein\gguf\Weights::config()): norm_offset false (the norms hold 1 + w), linear_value_order "tiled" (value head j reads key head j mod Hk, instead of j / (Hv / H... |
+| method | `__construct(safetensors\Weights $weights, array $config, Buffers\DType $dtype = DType::Float32, string $prefix = 'model.language_model.', ?Buffers\DType $cacheDtype = null, string $numerics = 'exact', ?Project $project = null, ?string $name = null, string $rank = 'normal', string\|int\|null $slots = null, ?string $devices = null, array $settings = [], ?Buffers\DType $weightDtype = null)` | The configuration may also say how llama.cpp's GGUF files hold the weights (Skein\gguf\Weights::config()): norm_offset false (the norms hold 1 + w), linear_value_order "tiled" (value head j reads key head j mod Hk, instead of j / (Hv / H... |
+| method | `stateDtype(): Buffers\DType` | the dtype of the recurrent states (Float32 unless withStateDtype() made this copy) |
+| method | `withStateDtype(Buffers\DType $dt): static` | a copy whose recurrent states are held in $dt (Float32 or Float16) |
 | method | `layerTypes(): array` | — |
 | method | `stateSpec(int $maxLen): array` | — |
 | method | `hasMtp(): bool` | whether the checkpoint has the multi-token-prediction head (mtp.*): speculative() drafts with it |
