@@ -101,6 +101,13 @@ backend and device, which may change in later versions as faster methods appear.
 Not implied by prefer: `batching` (`'dynamic'`), `max_batch` (8), `max_batch_tokens` (0: no cap), `numerics` (as written), `require_kernels`
 (off). Each implied value can be set on its own.
 
+**Recurrent states in Float16 (round 93).** skein-std's Generator holds a gated delta rule model's recurrent states (Qwen3.5) in Float16
+for slot pools on ggml-cuda, unless the model's numerics are `'exact'` (option `gdn_state: 'f32'` keeps Float32; `'f16'` asks for Float16
+anywhere; one sequence without slots stays Float32). `gated_delta_rule` with a Float16 state reads it into Float32, computes in Float32 and
+stores the new state rounded to Float16: one rounding of the state a run. vLLM makes the same choice. Measured on the 27B (STATUS.md, round
+93): Float16 states first differ from Float32 at tokens 792 to 2110 of 2304 (one of four sequences not at all), inside the spread of two
+Float32 runs of the batched path (727, 792, none, none); MTP acceptance unchanged (0.683).
+
 **deterministic.** `deterministic: true` asks that a recipe's results repeat bit for bit, run after run, on the same machine, build and
 settings. It costs speed, so it is off by default and only some runs need it. Turn it on for:
 

@@ -305,6 +305,72 @@ Round 92 (2026-11-23), the batched decode step outside the 4-bit products, the 2
   5. The small Float16 products (5120 -> 96, 48 a step), 0.33 ms: 13.4 us each by ggml's mul_mat_f against 6.3 for cuBLAS with split K.
   6. argmax, 0.09 ms: one block a row reads 8 MB on 8 of the 82 SMs.
 
+Round 93 (2026-11-23), following vLLM's lead on the batched decode step: an own decode attention, Float16 recurrent states, shared
+staging (`runs/r93/`):
+- **Decode attention over slot pools** (8d624d3, plugins/ggml/attn_decode.cuh, attn_decode.cu; option attn_decode, default on): attention_kv
+  with slots on ggml-cuda, T up to 16, head dimension 64, 128 or 256. Each row's keys and values are read where they sit in its slot, up to
+  its filled length (the gather of whole slots is gone). A block takes one row, one key head and up to 16 of its query heads x tokens, so a
+  key row is read once for its group (GQA). The key range is split across blocks (about 1.5 blocks an SM over all of them, at least 128 keys
+  a stretch: a formula of the SM count, measured), a second kernel folds the stretches. Float16 pools on the tensor cores (mma.sync
+  m16n8k16, the softmax online in Float32), Float32 pools on the CUDA cores. Clean room: from the attention definition and the
+  online-softmax rescaling, no FlashAttention, FlashInfer or vLLM source. Folding in the last block of a group (a counter, no second
+  kernel) was slower and is not kept.
+  - Kernel against ggml's flash_attn_ext on contiguous keys (its gather not counted: its best case), 27B shape (24 heads, 4 key heads,
+    D 256), us at 256 / 2k / 8k / 32k filled positions (`runs/r93/kbench/table.md`): B = 1 14.8 / 27.1 / 69.4 / 190.6 (ggml 9.3 / 19.8 /
+    49.3 / 163.9); B = 2 15.1 / 33.8 / 80.4 / 288.4 (11.1 / 31.5 / 88.9 / 316.5); B = 8 20.2 / 96.0 / 326 / 1239 (22.1 / 91.3 / 320 /
+    1227); B = 16 33.8 / 171.5 / 629 / 2453 (27.7 / 162.3 / 618 / 2438). From B = 2 at 8k both run at 830-930 GB/s, the memory's
+    speed. Open: a single short row (B = 1, 256 to 2k) is 5-7 us behind ggml's kernel, the fixed cost of the split and the fold.
+  - In the model (27B AWQ, B = 8 step): attention, its caches and rope 1663 -> 432 us (vLLM 372); decode 249 -> 255 tok/s at B = 8,
+    381 -> 395 at B = 16; B = 1 unchanged.
+  - Tests: tests/ggml/attn_decode.phpt (uneven lengths, a row of length 1, GQA 6:1 and 4:1, D 256/128/64, T 1 and 4, Float16 and Float32
+    pools, both layouts, a window: within 1e-3 of the reference and of attn_decode=off), slots.phpt; tools/kbench/attn_decode.cu against
+    a Float64 reference; compute-sanitizer memcheck, racecheck, synccheck clean (`runs/r93/sanitize-attn-decode.txt`).
+- **Float16 recurrent states** (d0ed461), Frode's decision, as vLLM: a numerics setting, stated. gated_delta_rule with a Float16 state
+  reads it into Float32, computes in Float32 and stores the new state rounded to Float16 (core's result type and decomposition; the
+  reference backend runs it so). gdn_slots.cu loads Float16, computes Float32, stores Float16, in place. The Generator holds the states
+  in Float16 for slot pools on ggml-cuda unless the numerics are 'exact'; its option gdn_state 'f32' keeps Float32 ('f16' asks for it
+  anywhere); one sequence without slots stays Float32 (there ggml's path casts: MTP k = 3 65.3 against 66.5 tok/s). Qwen3_5::withStateDtype().
+  - Speed, 27B AWQ, B = 1/8/16: Float16 40.1-40.2 / 265.5-266.1 / 421.1-422.6 tok/s, Float32 39.3 / 254.4-254.5 / 393.2-394.0. The
+    gated delta group at B = 8: 2907 -> 1564 us (vLLM 2086).
+  - Drift (`runs/r93/drift/`, drift.py): four concurrent sequences of 2304 greedy tokens from long-form prompts. Float16 against Float32:
+    first difference at tokens 1145, 792, 2110 and none. Two Float32 runs differ from each other at 727, 792, none and none (the batched
+    products' split-K sums are added in no fixed order), so the state's rounding stays inside the batched path's own run-to-run spread.
+    MTP k = 3 with Float16 states (single stream, forced): acceptance 0.683 as with Float32, tokens identical to the baseline's 256.
+  - Tests: tests/ggml/gdn_slots.phpt (Float16 pools: bit-equal to gdn_slots=off, within 1e-3 of the reference), ModelsTest 'round 93'
+    (every ggml device in place gives the reference's tokens over Float16 states; the Generator's choice); sanitizers clean
+    (`runs/r93/sanitize-gdn-f16.txt`).
+- **Shared activation staging** (62285c2): products of one activation that follow each other (gate/up, qkv/z, q/k/v) stage it once; the
+  first zeroes the others' outputs in its staging kernel. B = 8: 399 -> 255 staging kernels, 830 -> 630 us; tok/s within the runs' spread.
+  A bug of the first version (in deterministic mode a later, wider product grew the buffer and moved the staging away) was caught by the new
+  tests/ggml/awq_shared_staging.phpt (192 products, the reference's bits); sanitizers clean (`runs/r93/sanitize-awq-share.txt`).
+- One B = 8 step, GPU time by kernel group, us (kernels) (`runs/r93/prof/groups-b8.txt`; vLLM's trace is round 91's):
+
+  | Group | Skein r92 | Skein r93 | vLLM |
+  |---|---|---|---|
+  | 4-bit products | 18616 (399) | 18951 (399) | 18201 (255) |
+  | output head | 2912 (1) | 2912 (1) | 2903 (1) |
+  | gated delta rule | 2907 (48) | 1564 (48) | 2086 (48) |
+  | norms | 997 (305) | 989 (305) | 434 (128) |
+  | elementwise | 989 (572) | 981 (572) | 587 (330) |
+  | small Float16 products | 724 (49) | 725 (49) | 390 (97) |
+  | activation staging | 830 (399) | 630 (255) | none |
+  | attention, its caches and rope | 1663 (144) | 432 (112) | 372 (64) |
+  | other copies | 153 (105) | 152 (105) | 11 (3) |
+  | convolution and its state | 149 (48) | 150 (48) | 139 (48) |
+  | argmax / sampling | 107 (1) | 107 (1) | 14 (1) |
+  | all | 30040 (2071) | 27588 (1895) | 25222 (975) |
+
+  The gap of a step is 2.37 ms (4.82 in round 92). The 4-bit products read 335 us more than in round 92's trace with the same kernel and
+  shapes (18934 already before the shared staging): not explained; the traces are of different sessions.
+- The 27B table, five runs each, all four re-run in this session, interleaved (`runs/r93/tables.sh`, tables-sum.txt), decode tok/s at
+  B = 1/2/4/8/16: Skein AWQ 39.6/75.9/144.6/264.0/417.8 (round 92: 39.0/74.6/140.1/248.3/380.0), Skein Q4_K_M 37.0/70.4/136.4/230.0/375.9
+  (36.3/69.6/132.2/218.4/341.5), llama.cpp Q4_K_M 38.4/71.9/126.5/221.8/354.2, vLLM AWQ 43.8/83.6/159.1/306.4/295.9. At B = 8 vLLM leads
+  by 16% (23%); from B = 4 Skein Q4_K_M is ahead of llama.cpp, and at B = 16 both Skein rows lead every contender. MTP k = 3 single stream:
+  66.4 tok/s, acceptance 0.683, the baseline's tokens.
+- What is left, by size: norms and elementwise (0.95 ms: an add-and-norm kernel, elementwise chains in one kernel), the 4-bit products
+  (0.75 ms, 144 more kernels than vLLM's fused ones), the small Float16 products (0.34 ms), the staging (0.63 ms), copies (0.14 ms) and
+  argmax (0.09 ms); and the host between steps (the step's 27.6 ms of GPU time against 30.3 ms a token at B = 8).
+
 Design for the next round (main candidate): one CUDA graph for a whole run. Every own kernel costs a cut in ggml's graph (gdn_slots, argmax,
 gemm_f16, a convolution in place, the kernel compiler's kernels later), so the cost is solved once, not kernel by kernel.
 - Measured (round 87, SKEIN_GGML_TRACE's "parts launched by ggml"): a 16-row pass of Qwen3.5-0.8B has 20 parts, 0.30 ms of the host's time
