@@ -1,0 +1,178 @@
+# The model library as SkeinLang recipes (proposal, round 94)
+
+Status: **a proposal for Frode to decide.** The decisions asked for are marked **Decide:**. Nothing here is published yet. Splitting the
+packages under the `skein/` Composer vendor is not this round's work.
+
+## What changes
+
+Today the models are PHP classes in `bindings/php/skein-std/src/models/`: `Llama`, `Qwen3_5`, `Gemma3`, `Qwen3Moe` and `StableDiffusion`.
+Each class builds its graph out of `Skein\` operations. Python and Node would each need to write those classes again.
+
+Under the plan, a model's graph is a `.skein` recipe. Every binding loads it at run time through libskein, so PHP, Python and Node all
+build the same graph from one implementation. Each language keeps two things:
+
+- a thin facade that is **generated** from the recipe's signatures;
+- the host work no recipe can do (see "What stays in each language" below).
+
+Round 94 provides the mechanism that lets the host build a recipe into its own graph: `sk_lang_build`, and in PHP
+`Skein\lang\build()`. With it, recipes can be trained, fine-tuned and adapted with LoRA by each binding's existing trainer, with no
+training code in the language (LANGUAGE.md, "Recipes inside a host's graph").
+
+## Layout
+
+```
+models/                         one directory in the repository; one package later (skein/models), the facades generated per language
+  blocks/                       pieces whose maths is the same wherever they are used
+    attention.skein             grouped-query attention: projections, QK norm (optional by has()), rotary, causal mask, cache write
+    mlp.skein                   swiGlu (gated), gelu MLP (plain)
+    norm.skein                  rmsNorm with offset (1 + w) and without; layerNorm; groupNorm
+    embedding.skein             token embedding, tied head, sinusoidal / learned positions
+    resnet.skein                the ResNet block (conv, groupNorm, silu, time embedding added), up / down sampling
+    cross_attention.skein       attention of x over a context (UNet transformer block, T5 decoder, Whisper decoder)
+    dit.skein                   the DiT block (adaLN-zero modulation)
+    deltanet.skein              the gated delta rule layer (causal conv1d + recurrent state): Qwen3.5 today, other hybrids later
+    moe.skein                   top-k routed experts
+  llm/                          decoders: one file per family whose structure differs
+    llama.skein                 Llama 2/3, Mistral, Qwen2, Qwen3, Phi-3 (dense: the same structure; names and config differ)
+    qwen3_5.skein               Qwen3.5 / 3.6: hybrid delta-rule + gated attention, MTP head
+    gemma3.skein                local/global layers, pre and post norms, scaled embedding
+    moe.skein                   Qwen3-MoE, Mixtral (llama.skein's layer with blocks/moe.skein's MLP)
+  diffusion/
+    unet2d.skein                SD 1.x/2.x UNet
+    autoencoder_kl.skein        the VAE encoder and decoder
+    dit.skein                   DiT / PixArt-style transformers
+    schedulers/                 ddim.skein, euler.skein, dpm_solver.skein: one step each, as maths on tensors (the loop stays in the host)
+  text/                         encoders
+    bert.skein  t5.skein  clip_text.skein
+  vision/
+    vit.skein  resnet.skein  segformer.skein
+  audio/
+    whisper.skein               encoder (log-mel input) + decoder with cross-attention and its caches
+  formats/
+    gguf.skein                  GGUF names and config keys onto the Hugging Face ones (see "Names" below)
+```
+
+**What gets shared and what doesn't.** A block is shared only where its maths really is the same. Values that differ go in as
+arguments: eps, theta, head counts, the rotary fraction, whether a q_norm exists (`has(w, key)`). Differences in structure become
+separate functions. Gemma's four norms per layer and Qwen3.5's attention output gate are structure, so they stay in those families'
+own files. They don't become flags on a shared layer. A "universal decoder" with a dozen booleans is ruled out.
+
+Rule of thumb: add a parameter to a block only if every caller passes it as data, never because one caller wants a different shape of
+computation.
+
+Llama, Mistral, Qwen2, Qwen3 and Phi-3 really are one structure; they differ only in names and config. That is why they share
+`llm/llama.skein`, just as the PHP `Llama` class covers them today.
+
+**Decide:**
+- `models/` at the top of the repository, rather than `skeinlang/models/`, which today holds only qwen3 as an example.
+- The domain set: `blocks llm diffusion text vision audio formats`.
+- Whether MoE is a file in `llm/` or a block plus a variant of `llama.skein`. I propose `blocks/moe.skein`, used by a short
+  `llm/moe.skein`.
+
+## A recipe's entry points
+
+A model file exports **named functions of its config**. Each returns the function the host builds:
+
+```
+// Qwen3.5 / 3.6 (text): ...                                   (the comment above a function is its documentation)
+decoder(cfg) => (tokens: i64[b, t], positions: i64[b], slots: i64[b], w, state) => { logits: ..., next: ..., state: { ... } };
+forward(cfg) => (tokens: i64[t], w) => { logits: ... };        // training: every position's logits, no caches
+states(cfg, cap: int, pool: int) => { "conv.0": zeros([pool, c, k - 1], f32), ... };  // the state tensors' dtypes and shapes
+```
+
+`states()` replaces the PHP `stateSpec()`. The host reads the dtypes and shapes of the returned expressions without computing
+them, so cache and state shapes are defined once, in the recipe, for every language.
+
+The weights `w` and the states `state` are record arguments. With `sk_lang_build` the host gives each field as a tensor or an
+expression, so a field can be:
+- a mapped checkpoint tensor;
+- a dequantising expression (GGUF);
+- a Parameter (training);
+- `W + B·A·α/r` (LoRA).
+
+The recipe can't tell which one it got.
+
+## The facades and their generator
+
+`tools/gen-facades.php` reads each model file through `sk_lang_check`, which already parses and type-checks a file. It needs one
+addition: **the exported functions' signatures** in its JSON (name, parameter names, declared types and shapes, the comment above).
+Per model it writes:
+
+| PHP | Python | Node |
+|---|---|---|
+| `Skein\Llm\Qwen3_5` | `skein.llm.Qwen3_5` | `import { Qwen3_5 } from 'skein/llm'` |
+| `Skein\Diffusion\UNet2D` | `skein.diffusion.UNet2D` | `skein/diffusion` |
+| `Skein\Text\Bert`, `Skein\Vision\ViT`, `Skein\Audio\Whisper` | likewise | likewise |
+
+Each facade is a class with:
+- a constructor or loader from a checkpoint directory or a `.gguf` file;
+- one typed method per entry point. Parameter types and docblocks come from the recipe; tensor shapes go in the docblock, as the
+  stub generator already writes them for operations.
+
+The method body is one call: build the recipe (`Skein\lang\build`, with the source `skein 1; use "<recipe>" m; use "<dir>/config.json" as cfg; m.decoder(cfg)`) with the checkpoint's tensors as `w`.
+
+The generated files are committed. A test fails when a recipe changes and its facade was not regenerated, as `ops.stub.php` already
+has. Only the generator is hand-written. The facades never hold maths; anything a facade would need beyond that one call belongs
+in the shared host library (next sections).
+
+The class names keep each model's own capitalisation (`Qwen3_5`, `UNet2D`, `ViT`). The namespaces are the domain directories.
+
+**Decide:**
+- The vendor-level namespaces: `Skein\Llm\...` rather than `Skein\models\...`. The existing `Skein\models\load()` would stay
+  as the loader that picks a facade by config.json's `model_type`.
+- Whether facades also exist for blocks (`Skein\Blocks\Attention`, for people composing their own models). I propose not yet: blocks
+  are reached through recipes.
+
+## Names: Hugging Face, GGUF and quantised formats
+
+- Recipes read **Hugging Face names** (`model.layers.3.self_attn.q_proj.weight`). That is the naming most checkpoints use, and it is
+  the naming the PHP classes read today.
+- **GGUF** (`blk.3.attn_q.weight`): `formats/gguf.skein` maps names and config keys onto the Hugging Face ones. LANGUAGE.md
+  plans this as a library module ("Format mapping as a library"). It needs the map literals of the future-directions list, which
+  don't exist yet.
+  - Until they do, the tables move out of `Skein\gguf\Weights` (PHP) into **one JSON file**, `models/formats/gguf.json`: names per
+    architecture, config keys, and per-architecture conventions such as `norm_offset` and `linear_value_order`. Every binding reads
+    that file, so no table is written three times.
+  - The conversions llama.cpp's converter applied (`ssm_a` = -exp(A_log); norms stored as 1 + w) are handled by the recipe:
+    `has(w, "...A") ? w["...A"] : -exp(w["...A_log"])`, and `cfg.norm_offset`.
+- **Quantised weights** stay out of the recipe's maths:
+  - GGUF blocks are given as expressions that dequantise. libskein fuses them with the product that reads them, as the PHP classes
+    rely on today.
+  - Compressed-tensors 4-bit (AWQ/GPTQ) needs `matmul_nbits` with a packed UInt4 operand. The recipe calls `linear(x, w, name)`,
+    and a std function picks the 4-bit product when `has(w, name + ".weight_packed")`. That needs a UInt4 view and the named
+    operation from the language (see STATUS round 94, "SkeinLang limits").
+
+## What stays in each language
+
+Recipes are pure graphs. Each binding keeps, as a small shared library (not per model):
+
+- **I/O:**
+  - reading safetensors and GGUF headers and mapping their bytes, or calling libskein's `sk_load`;
+  - converting weight dtypes and caching the result (`Weights::converted`);
+  - repacking zero points;
+  - tokenizers and chat templates (LANGUAGE.md: they are not part of the language).
+- **Running:**
+  - Project, placement, devices and memory budgets;
+  - compiling a built graph once per shape;
+  - the async integration (phasync in PHP, asyncio in Python, promises in Node).
+- **The decode loop:**
+  - feeding tokens, scheduling the slot pool, continuous batching, stopping;
+  - choosing the state dtype (the round-93 F16 rule);
+  - speculative rounds (MTP).
+
+  The loop runs the recipe's decoder graph many times; the graph itself is the recipe's.
+- **The sampler loop:** temperature, top-k/top-p, repetition penalties, and grammar constraints that read host data. The recipe can
+  return top-k values and indices, as the PHP decoder's `sampleK` does today.
+- **Diffusion schedules:** the scheduler step is a recipe; the loop over steps and classifier-free guidance batching stay in the host.
+
+The PHP `Generator` and `Sampler` are this host library already. A facade that implements `CausalLM`'s graph methods by building
+its recipe plugs into them unchanged. Round 94 does this for Qwen3.5 (`Skein\Llm\Qwen3_5`, see STATUS).
+
+## Order of work (proposed)
+
+1. Qwen3.5 as a recipe, gated token for token against the PHP class (round 94). This shows the decoder interface, the facade and the
+   host library together.
+2. `blocks/` drawn out of the Qwen3.5 recipe and `llm/llama.skein`; Llama, Qwen3 and Gemma 3 move over, each gated against its PHP class.
+3. The facade generator for PHP, then Python and Node, from the same signatures.
+4. Diffusion, text, vision and audio; after that, the PHP model classes are removed.
+5. The package split under `skein/`.
