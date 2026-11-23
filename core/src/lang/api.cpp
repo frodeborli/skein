@@ -247,6 +247,65 @@ SK_API sk_status sk_lang_program_share_states(sk_lang_program *to, sk_lang_progr
 
 SK_API void sk_lang_program_free(sk_lang_program *p) { delete p; }
 
+SK_API sk_status sk_lang_build(sk_context *ctx, const char *path, const char *source, size_t len, const sk_lang_arg *args, size_t nargs,
+                               const char *const *options, size_t noptions, sk_named_expr **outputs, size_t *noutputs, sk_lang_run_check **checks,
+                               size_t *nchecks, char **json_out)
+{
+	std::string src;
+	if (json_out) *json_out = nullptr;
+	if (!ctx || !outputs || !noutputs || !checks || !nchecks || (nargs && !args)) return fail(SK_E_INVALID_ARGUMENT, "sk_lang_build(): NULL argument");
+	*outputs = nullptr; *noutputs = 0; *checks = nullptr; *nchecks = 0;
+	if (!source_of(path, source, len, src)) return fail(SK_E_INVALID_ARGUMENT, "sk_lang_build(): cannot read %s", path ? path : "(no path and no source)");
+	RunOptions opt;
+	if (!options_of(options, noptions, opt, "sk_lang_build")) return SK_E_INVALID_ARGUMENT;
+	if (!opt.lower.empty() || !opt.states.empty() || !opt.binds.empty()) return fail(SK_E_INVALID_ARGUMENT, "sk_lang_build(): lower=, state= and bind. do not apply: the caller places, keeps and binds");
+	std::vector<BuildArg> in;
+	for (size_t i = 0; i < nargs; i++) {
+		if (!args[i].name || !args[i].expr) return fail(SK_E_INVALID_ARGUMENT, "sk_lang_build(): argument %zu has no name or no expression", i);
+		in.push_back({ args[i].name, args[i].key ? args[i].key : "", args[i].expr });
+	}
+	std::vector<Diag> diags;
+	try {
+		std::unique_ptr<Module> m = load(path, src.data(), src.size());
+		diags = m->diags;
+		if (!m->failed()) {
+			Built b = build(*m, ctx, in, opt);
+			diags = m->diags;
+			sk_named_expr *o = (sk_named_expr *)calloc(b.outs.size() ? b.outs.size() : 1, sizeof *o);
+			for (size_t i = 0; i < b.outs.size(); i++) { o[i].name = dup(b.outs[i].first); o[i].expr = b.outs[i].second.p; sk_expr_retain(o[i].expr); }
+			sk_lang_run_check *c = (sk_lang_run_check *)calloc(b.checks.size() ? b.checks.size() : 1, sizeof *c);
+			for (size_t i = 0; i < b.checks.size(); i++) {
+				c[i].bad = b.checks[i].bad.p; sk_expr_retain(c[i].bad);
+				c[i].value = b.checks[i].val.p; sk_expr_retain(c[i].value);
+				c[i].message = dup(b.checks[i].msg); c[i].file = dup(b.checks[i].d.file);
+				c[i].line = b.checks[i].d.line; c[i].column = b.checks[i].d.col;
+			}
+			*outputs = o; *noutputs = b.outs.size(); *checks = c; *nchecks = b.checks.size();
+		}
+	} catch (Error &e) {
+		diags.push_back(e.d);
+	} catch (std::exception &e) {
+		return fail(SK_E_INTERNAL, "sk_lang_build(): %s", e.what());
+	} catch (bld::Fail &e) {
+		return fail(SK_E_INTERNAL, "sk_lang_build(): %s", e.msg.c_str());
+	}
+	if (json_out) *json_out = dup(diags_json(diags));
+	for (const Diag &d : diags) if (d.severity == "error") { sk_lang_free_built(*outputs, *noutputs, *checks, *nchecks); *outputs = nullptr; *noutputs = 0; *checks = nullptr; *nchecks = 0; return fail(SK_E_VALUE, "%s", message_of(diags).c_str()); }
+	return SK_OK;
+}
+
+SK_API void sk_lang_free_built(sk_named_expr *outputs, size_t noutputs, sk_lang_run_check *checks, size_t nchecks)
+{
+	for (size_t i = 0; outputs && i < noutputs; i++) { free((void *)outputs[i].name); if (outputs[i].expr) sk_expr_release(outputs[i].expr); }
+	free(outputs);
+	for (size_t i = 0; checks && i < nchecks; i++) {
+		if (checks[i].bad) sk_expr_release(checks[i].bad);
+		if (checks[i].value) sk_expr_release(checks[i].value);
+		free(checks[i].message); free(checks[i].file);
+	}
+	free(checks);
+}
+
 SK_API void sk_lang_free_outputs(sk_lang_tensor *outputs, size_t n)
 {
 	if (!outputs) return;

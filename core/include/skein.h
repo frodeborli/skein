@@ -880,6 +880,31 @@ SK_API sk_status sk_lang_program_run(sk_lang_program *p, const sk_lang_tensor *i
  * the states of `from` (a prefill program, then a decode program: the same device memory). */
 SK_API sk_status sk_lang_program_share_states(sk_lang_program *to, sk_lang_program *from);
 SK_API void sk_lang_program_free(sk_lang_program *p);
+/* A script built into the caller's graph (round 94): the script's value is called with expressions of ctx as its arguments, and the tensors of
+ * its result are returned as expressions of ctx (outputs: allocated, each expression retained; sk_lang_free_built), named as sk_lang_run names
+ * outputs. Nothing runs and nothing is placed: the caller computes, differentiates or trains the expressions as any others (a weight given as a
+ * trainable parameter of the caller stays one). args: a plain argument (key NULL) is a tensor parameter of that name; arguments with a key are
+ * the fields of one record of that name (a checkpoint's tensors by their literal names: w["model.layers.0.mlp.up_proj.weight"]). Options as
+ * sk_lang_run's except lower= and state=. The program's run checks (a position out of bounds, a key written twice ...) cannot fail inside the
+ * caller's graph: they come back as checks, each a Bool expression that must be false everywhere and the Int64 value its message names at the
+ * first true element; message holds "{value}" where that value goes, file, line and column where the program fails. On an error: SK_E_VALUE,
+ * the diagnostics in json_out as for sk_lang_check. */
+typedef struct sk_lang_arg {
+	const char *name;
+	const char *key;      /* NULL: a plain argument; otherwise a field of the record `name` */
+	sk_expr *expr;
+} sk_lang_arg;
+typedef struct sk_lang_run_check {
+	sk_expr *bad;
+	sk_expr *value;
+	char *message;
+	char *file;
+	int32_t line, column;
+} sk_lang_run_check;
+SK_API sk_status sk_lang_build(sk_context *ctx, const char *path, const char *source, size_t len, const sk_lang_arg *args, size_t nargs,
+                               const char *const *options, size_t noptions, sk_named_expr **outputs, size_t *noutputs, sk_lang_run_check **checks,
+                               size_t *nchecks, char **json_out);
+SK_API void sk_lang_free_built(sk_named_expr *outputs, size_t noutputs, sk_lang_run_check *checks, size_t nchecks);
 
 #ifdef __cplusplus
 }

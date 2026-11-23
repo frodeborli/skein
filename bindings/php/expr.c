@@ -1905,7 +1905,10 @@ PHP_METHOD(Skein_Parameter, __construct)
 	x->pname = name ? zend_string_copy(name) : NULL;
 	sk_expr_set_binding_data(e, Z_OBJ_P(ZEND_THIS));
 	zval z;
-	ZVAL_OBJ_COPY(&z, value);
+	if (!ti.writable) {   /* (round 94) read-only numbers (a mapped checkpoint's tensors): a copy, as training writes them in place */
+		zend_call_method_with_0_params(value, value->ce, NULL, "copy", &z);
+		if (EG(exception)) { zval_ptr_dtor(&z); RETURN_THROWS(); }
+	} else ZVAL_OBJ_COPY(&z, value);
 	zend_update_property_ex(ps_ce_parameter, Z_OBJ_P(ZEND_THIS), ZSTR_KNOWN(ZEND_STR_VALUE), &z);
 	zval_ptr_dtor(&z);
 	ZVAL_BOOL(&z, trainable);
@@ -1948,6 +1951,9 @@ PHP_METHOD(Skein_Parameter, assign)
 		buffers_dtype_to_zval(want.dtype, &dt);
 		zend_call_method_with_1_params(t, t->ce, NULL, "convert", &z, &dt);
 		zval_ptr_dtor(&dt);
+		if (EG(exception)) { zval_ptr_dtor(&z); RETURN_THROWS(); }
+	} else if (!have.writable) {   /* (read-only numbers: a copy, as in the constructor) */
+		zend_call_method_with_0_params(t, t->ce, NULL, "copy", &z);
 		if (EG(exception)) { zval_ptr_dtor(&z); RETURN_THROWS(); }
 	} else ZVAL_OBJ_COPY(&z, t);
 	zend_update_property_ex(ps_ce_parameter, Z_OBJ_P(ZEND_THIS), ZSTR_KNOWN(ZEND_STR_VALUE), &z);

@@ -340,7 +340,15 @@ struct Interp {
 		else if (sk_context_create(nullptr, &ctx) != SK_OK) throw Error{ { "error", "build", "", 0, 0, "cannot create a libskein context" } };
 		B.reset(new Builder(ctx));
 	}
-	~Interp() { release_lowered(); B.reset(); kept.clear(); if (ctx && !shared_ctx) sk_context_release(ctx); }
+	/* (round 94, sk_lang_build) built into the caller's context: the expressions are the caller's, nothing runs here */
+	bool external_ctx = false;
+	Interp(Module &mm, const RunOptions &o, sk_context *external) : m(mm), opt(o), external_ctx(true)
+	{
+		lowering = true;
+		ctx = external;
+		B.reset(new Builder(ctx));
+	}
+	~Interp() { release_lowered(); B.reset(); kept.clear(); if (ctx && !shared_ctx && !external_ctx) sk_context_release(ctx); }
 
 	/* the calls being built (call_def): an error inside the standard library is reported at the program's call into it (round 76: std.skein
 	 * holds definitions such as reshape, whose asserts are the caller's errors) */
@@ -4735,6 +4743,51 @@ struct Interp {
 		return Value::record(r);
 	}
 
+	/* (round 94) sk_lang_build: the script's value called with the caller's expressions (a plain argument: a tensor; arguments with a key: the
+	 * fields of one record, a checkpoint's tensors by name) and its result's tensors returned as expressions of the caller's context, with the
+	 * run checks the program carries (each a Bool expression that must be false everywhere, the value its message names, the message with
+	 * "{value}" where that value goes) */
+	Built build_script(const std::vector<BuildArg> &args)
+	{
+		File *f = m.main;
+		Node *p = f->prog;
+		Env env;
+		env.file = f;
+		env.scopes.emplace_back();
+		for (Node *it : p->v) exec(it, env);
+		if (!p->x) fail("build", p, "the script has no value (its last item is not an expression)");
+		Value v = eval(p->x, env);
+		if (v.t == Value::Fn && v.fn->def) {
+			Args a;
+			std::vector<std::pair<std::string, std::vector<std::pair<std::string, Value>>>> recs;
+			for (const BuildArg &x : args) {
+				Value t = Value::tensor(of_expr(Ref::borrow(x.expr), 0));
+				if (x.key.empty()) { a.named.push_back({ x.name, t }); continue; }
+				size_t k = 0;
+				while (k < recs.size() && recs[k].first != x.name) k++;
+				if (k == recs.size()) recs.push_back({ x.name, {} });
+				recs[k].second.push_back({ x.key, t });
+			}
+			for (auto &r : recs) a.named.push_back({ r.first, Value::record(r.second) });
+			v = call_value(p->x, v, a);
+		} else if (!args.empty()) {
+			fail("build", p->x, "arguments were given, but the script's value is " + std::string(kind_name(v)) + ", not a function of them");
+		}
+		std::vector<std::pair<std::string, Ten>> outs;
+		flatten_sym(p->x, "", v, outs);
+		Built b;
+		for (auto &o : outs) b.outs.push_back({ o.first, expr_of(o.second) });
+		for (Check &c : checks) {
+			const int64_t mark = INT64_MIN;
+			std::string msg = c.msg(mark), num = std::to_string(mark);
+			size_t at = msg.find(num);
+			if (at != std::string::npos) msg.replace(at, num.size(), "{value}");
+			b.checks.push_back({ c.d, c.bad, c.val, msg });
+		}
+		b.notes = notes;
+		return b;
+	}
+
 	std::vector<std::pair<std::string, HostTensor>> script(const std::vector<std::pair<std::string, HostTensor>> &inputs)
 	{
 		File *f = m.main;
@@ -4830,6 +4883,16 @@ void share_states(Program &to, Program &from)
 		auto it = from.I->kept.find(s);
 		if (it != from.I->kept.end()) to.I->kept[s] = it->second;
 	}
+}
+Built build(Module &m, sk_context *ctx, const std::vector<BuildArg> &args, const RunOptions &opt)
+{
+	if (!m.main || m.failed()) throw Error{ { "error", "load", m.main ? m.main->path : "", 0, 0, "the script did not load" } };
+	RunOptions o = opt;
+	if (o.lower.empty()) o.lower = "build";
+	Interp I(m, o, ctx);
+	Built b = I.build_script(args);
+	m.diags.insert(m.diags.end(), I.notes.begin(), I.notes.end());
+	return b;
 }
 std::vector<Diag> compile_notes(Program &p) { std::vector<Diag> d = p.m->diags; d.insert(d.end(), p.I->notes.begin(), p.I->notes.end()); return d; }
 

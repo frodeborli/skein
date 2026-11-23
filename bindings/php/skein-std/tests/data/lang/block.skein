@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// A pre-norm transformer block (round 94's training test, LangTest.php): causal self-attention of cfg.heads heads, then the SwiGLU MLP, each
+// added to its input. block(cfg) is the block of a config; w: attn_norm, wq, wk, wv, wo, mlp_norm, w_gate, w_up, w_down ([out, in] like a checkpoint).
+skein 1;
+
+heads(x: [t, n], h, d) => permute(reshape(x, [t, h, d]), [1, 0, 2]);
+merged(a: [h, t, d]) => reshape(permute(a, [1, 0, 2]), [t, h * d]);
+
+block(cfg) => (x: f32[t, n], w) => {
+    let d = intdiv(n, cfg.heads);
+    let a = x.rmsNorm(w["attn_norm"], eps: cfg.eps);
+    let q = heads(a.linear(w["wq"]), cfg.heads, d);
+    let k = heads(a.linear(w["wk"]), cfg.heads, d);
+    let v = heads(a.linear(w["wv"]), cfg.heads, d);
+    let r = x + merged(attention(q, k, v, causal: true)).linear(w["wo"]);
+    { y: r + r.rmsNorm(w["mlp_norm"], eps: cfg.eps).swiGlu(w["w_gate"], w["w_up"], w["w_down"]) }
+};

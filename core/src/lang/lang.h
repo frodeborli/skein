@@ -15,6 +15,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "../build.h"
 
 namespace sk {
 namespace lang {
@@ -156,6 +157,11 @@ struct Program;
 std::shared_ptr<Program> compile(std::unique_ptr<Module> m, const std::vector<std::pair<std::string, HostTensor>> &inputs, const RunOptions &opt);
 std::vector<std::pair<std::string, HostTensor>> run(Program &p, const std::vector<std::pair<std::string, HostTensor>> &inputs, std::vector<Diag> &diags);
 std::vector<Diag> compile_notes(Program &p);
+/* (round 94) sk_lang_build: the script built into the caller's context with the caller's expressions as its arguments */
+struct BuildArg { std::string name, key; sk_expr *expr; };
+struct BuiltCheck { Diag d; bld::Ref bad, val; std::string msg; };
+struct Built { std::vector<std::pair<std::string, bld::Ref>> outs; std::vector<BuiltCheck> checks; std::vector<Diag> notes; };
+Built build(Module &m, sk_context *ctx, const std::vector<BuildArg> &args, const RunOptions &opt);
 /* the states of `from` (RunOptions::states) shared with `to`: its runs read and update the same device memory */
 void share_states(Program &to, Program &from);
 

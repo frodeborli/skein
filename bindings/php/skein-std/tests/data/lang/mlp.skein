@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// A two-layer perceptron (round 94's training test, LangTest.php): w holds the checkpoint-style tensors fc1/fc2 .weight [out, in] and .bias.
+skein 1;
+(x: f32[n, d], w) => {
+    let h = maximum(x.linear(w["fc1.weight"]) + w["fc1.bias"], 0);
+    { y: h.linear(w["fc2.weight"]) + w["fc2.bias"] }
+}

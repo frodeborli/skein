@@ -261,7 +261,8 @@ final class Input extends Expression
  * Numbers training may change (docs/glossary.md): a weight. Not a hole: computing reads its current value. A Trainer finds the Parameters
  * of an Expression by walking it and updates the trainable ones after each step. Its name, for people and files, is optional: skein-std's
  * parameters() names it by the property path that holds it (conv1.weight, like PyTorch); $name overrides that. In the graph its input is
- * named "<name>#<n>" (or "parameter#<n>"); compute(['<name>' => $t]) and withInputs(['<name>' => ...]) replace a named one.
+ * named "<name>#<n>" (or "parameter#<n>"); compute(['<name>' => $t]) and withInputs(['<name>' => ...]) replace a named one. Training writes its
+ * numbers in place: numbers that are read-only (a mapped checkpoint's tensors) are copied, here and by assign().
  */
 final class Parameter extends Expression
 {

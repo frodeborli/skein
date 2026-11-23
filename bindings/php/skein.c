@@ -7,6 +7,7 @@
 #include "ext/json/php_json.h"
 #include "skein_arginfo.h"
 #include "onnx/onnx.h"
+#include "lang/lang.h"
 
 ZEND_DECLARE_MODULE_GLOBALS(skein)
 
@@ -213,6 +214,7 @@ PHP_MINIT_FUNCTION(skein)
 	ps_graph_minit();
 	ps_project_minit();
 	ps_onnx_minit();
+	ps_lang_minit();
 	ps_ggml_minit();
 	return SUCCESS;
 }
@@ -223,6 +225,7 @@ PHP_MSHUTDOWN_FUNCTION(skein)
 	if (PSG(ctx)) { sk_context_release(PSG(ctx)); PSG(ctx) = NULL; }
 	sk_shutdown();
 	ps_onnx_mshutdown();
+	ps_lang_mshutdown();
 	UNREGISTER_INI_ENTRIES();
 	return SUCCESS;
 }

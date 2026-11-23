@@ -630,6 +630,30 @@ convolution, pooling, norms, softmax, attention (flash included), rope, losses, 
 - Every binding's interpreter passes one conformance suite: recipes with the graph they must build (operations, weight names, shapes),
   the errors they must report (with line and column), and `skein verify` results. A binding is correct when it passes the suite.
 
+## Recipes inside a host's graph: training (round 94)
+
+A recipe can be run on its own (`sk_lang_run`, `sk_lang_compile`: libskein places and runs the lowered graph), or **built into the host's
+graph** (`sk_lang_build`; PHP `Skein\lang\build($path, $args, $source)`): the script's value is called with the host's expressions as its
+arguments and its result comes back as expressions of the host's context. Nothing runs and nothing is placed; the host computes,
+differentiates and trains them as its own. This is the one mechanism for training, so the language needs nothing for it:
+
+- **The weights are the host's.** `w` is a record argument whose fields the host gives one by one (PHP: `'w' => ['fc1.weight' => $p, ...]`).
+  A field may be a fixed tensor, a trainable `Parameter`, or any expression. The recipe reads `w["fc1.weight"]` as always; it cannot tell
+  which it got.
+- **Training from scratch**: the fields are Parameters with starting values. The host's trainer finds them by walking the result (they
+  are the host's own objects: the built expressions keep them as operands) and updates them; `grad()` differentiates by them. The
+  standard library's calls that become named operations (`rmsNorm`, `attention`, `rope`, `softmax` ...) carry their gradients.
+- **Fine-tuning**: the same, the Parameters made from a checkpoint's tensors by name (read-only mapped tensors are copied: training
+  writes in place).
+- **LoRA and other adapters**: a field given as an expression, `W + B A * alpha / r` with W the frozen tensor and A, B Parameters. The
+  recipe is unchanged; only A and B train.
+- **Run checks** (a position out of bounds, a key written twice) cannot stop the host's graph: `sk_lang_build` returns each as a Bool
+  expression that must be false everywhere, the value its message names, and the message with `{value}` in its place, for the host to
+  compute with its outputs or to leave out where its own inputs are already checked (a Generator's token ids).
+- Measured: a two-layer perceptron and a transformer block (rmsNorm, causal attention, SwiGLU) in SkeinLang train with the same losses
+  step by step as their twins built in PHP, from scratch, fine-tuned from a saved checkpoint, and with LoRA adapters
+  (`bindings/php/skein-std/tests/LangTest.php`).
+
 ## Future directions (not part of version 1)
 
 Version 1 describes computations and model graphs, nothing else. Skein is a programming language, never a configuration language
