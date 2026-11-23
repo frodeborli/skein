@@ -845,7 +845,7 @@ int skein_graph_launch(ggml_backend_t be, void *exec);
 void skein_graph_free(void *exec);
 int skein_argmax(ggml_backend_t be, const float *x, float *out, int64_t n, int64_t rows);
 int skein_conv_slots(ggml_backend_t be, const void *x, void *pool, const int32_t *slots, const float *w, float *dst, int f16, int silu, int64_t C, int64_t K, int64_t B);
-int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, float *pool, const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B);
+int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, float *pool, const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B, int64_t Hk);
 }
 #endif
 /* a node of the graph that the plugin runs itself (a ggml_custom_4d placeholder: ggml-cuda has no custom operations): run() computes the graph up to
@@ -861,7 +861,7 @@ char scatter_add_own;
 /* the own operations of scatter_max and scatter_min (ggml has neither): srcs m [R, M], u [R, N], indices [N] as scatter_add_own's; the rows indices[i]
  * take the largest (smallest) of their updates, NaN winning; the other rows m's (x's own value does not take part) */
 char scatter_max_own, scatter_min_own;
-/* the own operation of the gated delta rule of several rows whose states sit in a slot pool (gdn_slots.cu, ggml-cuda): srcs q, k, v, g, beta, the
+/* the own operation of the gated delta rule of several rows whose states sit in a slot pool (gdn_slots.cu, ggml-cuda): srcs q, k ([dk, Hk, T, B]: key head h / (Hv / Hk) for value head h), v, g, beta, the
  * pool ([dk, dv, H, S], ggml's order), the rows' slots (I32 [B]); the result the rule's output [dv, H, T, B], the states advanced in the pool */
 char gdn_slots_own;
 /* (round 92) the own operation of one token's causal convolution of several rows whose states sit in a slot pool (gdn_slots.cu, skein_conv_slots):
@@ -3880,6 +3880,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		if (l2) { q = norm(q); k = norm(k); }
 		double fix = scale * std::sqrt((double)dv);   /* ggml scales the output by 1 / sqrt(dv) */
 		if (std::fabs(fix - 1.0) > 1e-12) q = ggml_scale(g, q, (float)fix);
+		ggml_tensor *q_hk = q, *k_hk = k;   /* ([dk, Hk, T, B]: gdn_slots_own reads the key heads by index) */
 		if (Hv != Hk) {   /* our heads are grouped (key head h / (Hv / Hk)); ggml's would be tiled: repeat each key head in place */
 			int64_t rep = Hv / Hk;
 			ggml_tensor *tq = ggml_new_tensor_4d(g, GGML_TYPE_F32, dk, rep, Hk, T * B);
@@ -3935,7 +3936,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			ggml_tensor *pool_t = v[tks.operands[0]].t, *ixs = v[tks.operands[1]].t;
 			if (pool_t && ixs && pool_t->type == GGML_TYPE_F32 && ggml_is_contiguous(pool_t) && !pool_t->view_src) {
 				ggml_tensor *ix = ixs->type == GGML_TYPE_I32 ? cont(ixs) : ggml_cast(g, ixs, GGML_TYPE_I32);
-				ggml_tensor *args[7] = { cont(q), cont(k), vv, cont(gg), cont(bb), pool_t, ix };
+				ggml_tensor *args[7] = { cont(q_hk), cont(k_hk), vv, cont(gg), cont(bb), pool_t, ix };
 				ggml_tensor *o = ggml_custom_4d(g, GGML_TYPE_F32, dv, Hv, T, B, args, 7, own_op_cpu, 1, &gdn_slots_own);
 				pl->own_ops = true;
 				pl->slot_checks.push_back({ tks.operands[1], p->steps[tks.operands[0]].dims[0] });
@@ -4622,7 +4623,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			const ggml_tensor *pool = t->src[5];
 			if (skein_gdn_slots(pl->be, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (const float *)t->src[3]->data,
-			                    (const float *)t->src[4]->data, (float *)pool->data, (const int32_t *)t->src[6]->data, (float *)t->data, t->ne[0], t->ne[1], t->ne[2], t->ne[3]) != 0)
+			                    (const float *)t->src[4]->data, (float *)pool->data, (const int32_t *)t->src[6]->data, (float *)t->data, t->ne[0], t->ne[1], t->ne[2], t->ne[3], t->src[0]->ne[1]) != 0)
 				return GGML_STATUS_FAILED;
 			(void)pool;
 			continue;

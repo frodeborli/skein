@@ -11,7 +11,7 @@
 template <int S_v>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 skein_gdn_slots_kernel(const float *q, const float *k, const float *v, const float *g, const float *beta, float *pool, const int32_t *slots,
-                       float *dst, int64_t H, int64_t n_tokens, float scale)
+                       float *dst, int64_t H, int64_t n_tokens, float scale, int64_t Hk)
 {
 	const uint32_t h_idx = blockIdx.x;
 	const uint32_t sequence = blockIdx.y;
@@ -26,8 +26,10 @@ skein_gdn_slots_kernel(const float *q, const float *k, const float *v, const flo
 #pragma unroll
 	for (int r = 0; r < rows_per_lane; r++) s_shard[r] = state[r * warp_size + lane];
 	for (int t = 0; t < n_tokens; t++) {
-		const int64_t qo = ((int64_t)sequence * n_tokens * H + (int64_t)t * H + h_idx) * S_v;   /* (q, k, v: [S_v, H, T, B], contiguous) */
-		const float *q_t = q + qo, *k_t = k + qo, *v_t = v + qo;
+		const int64_t qo = ((int64_t)sequence * n_tokens * H + (int64_t)t * H + h_idx) * S_v;   /* (v: [S_v, H, T, B], contiguous) */
+		/* (round 92) q, k: [S_v, Hk, T, B], value head h reads key head h / (H / Hk) (the heads were repeated into [S_v, H, T, B] before, two copies a layer) */
+		const int64_t ko = ((int64_t)sequence * n_tokens * Hk + (int64_t)t * Hk + h_idx / (uint32_t)(H / Hk)) * S_v;
+		const float *q_t = q + ko, *k_t = k + ko, *v_t = v + qo;
 		const int64_t gb = (int64_t)sequence * n_tokens * H + (int64_t)t * H + h_idx;    /* (g, beta: [1, H, T, B]) */
 		const float beta_val = beta[gb];
 		float k_reg[rows_per_lane], q_reg[rows_per_lane];
@@ -59,10 +61,10 @@ skein_gdn_slots_kernel(const float *q, const float *k, const float *v, const flo
 
 extern "C" {
 
-/* dst [S_v, H, T, B] = the rule's output; the states of the B rows at pool[slots[b]] ([S_v, S_v, H] each, ggml's order) advanced in place; on be's
+/* q, k [S_v, Hk, T, B] (Hk divides H), v [S_v, H, T, B]; dst [S_v, H, T, B] = the rule's output; the states of the B rows at pool[slots[b]] ([S_v, S_v, H] each, ggml's order) advanced in place; on be's
  * stream, not waited for. 0 on success */
 int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, float *pool,
-                    const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B)
+                    const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B, int64_t Hk)
 {
 	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
 	ggml_cuda_set_device(ctx->device);
@@ -71,10 +73,10 @@ int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const flo
 	dim3 grid((unsigned)H, (unsigned)B, (unsigned)((S_v + num_warps - 1) / num_warps)), block((unsigned)(warp_size <= S_v ? warp_size : S_v), num_warps, 1);
 	const float scale = 1.0f / sqrtf((float)S_v);
 	switch (S_v) {
-	case 16: skein_gdn_slots_kernel<16><<<grid, block, 0, st>>>(q, k, v, g, beta, pool, slots, dst, H, T, scale); break;
-	case 32: skein_gdn_slots_kernel<32><<<grid, block, 0, st>>>(q, k, v, g, beta, pool, slots, dst, H, T, scale); break;
-	case 64: skein_gdn_slots_kernel<64><<<grid, block, 0, st>>>(q, k, v, g, beta, pool, slots, dst, H, T, scale); break;
-	case 128: skein_gdn_slots_kernel<128><<<grid, block, 0, st>>>(q, k, v, g, beta, pool, slots, dst, H, T, scale); break;
+	case 16: skein_gdn_slots_kernel<16><<<grid, block, 0, st>>>(q, k, v, g, beta, pool, slots, dst, H, T, scale, Hk); break;
+	case 32: skein_gdn_slots_kernel<32><<<grid, block, 0, st>>>(q, k, v, g, beta, pool, slots, dst, H, T, scale, Hk); break;
+	case 64: skein_gdn_slots_kernel<64><<<grid, block, 0, st>>>(q, k, v, g, beta, pool, slots, dst, H, T, scale, Hk); break;
+	case 128: skein_gdn_slots_kernel<128><<<grid, block, 0, st>>>(q, k, v, g, beta, pool, slots, dst, H, T, scale, Hk); break;
 	default: return 2;
 	}
 	return cudaGetLastError() == cudaSuccess ? 0 : 1;
