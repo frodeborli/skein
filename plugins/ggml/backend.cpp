@@ -164,6 +164,7 @@ struct Dev {
 	int chunk_rows = 0;     /* products of at most this many rows are Float32 on a device whose batched ones are below 'high' (product_class()) */
 	bool measured = false;
 	uint64_t total = 0;
+	uint64_t free = 0;      /* free when found (ggml_backend_dev_memory) */
 	sk_backend_device info{};
 };
 std::vector<Dev> devs;
@@ -6717,6 +6718,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		size_t fr = 0, tot = 0;
 		ggml_backend_dev_memory(d, &fr, &tot);
 		x.total = tot;
+		x.free = fr;
 		ggml_backend_dev_props props;
 		ggml_backend_dev_get_props(d, &props);
 		x.phys = x.unified ? "host" : props.device_id ? phys_of(props.device_id) : x.name;   /* (one memory: the planner counts it once) */
@@ -6737,6 +6739,9 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 #endif
 	for (size_t i = 0; i < devs.size(); i++) {
 		sk_backend_device bd{};
+		bd.struct_size = sizeof bd;
+		bd.kind = devs[i].cpu ? SK_DEVICE_KIND_CPU : SK_DEVICE_KIND_GPU;
+		bd.free_memory = devs[i].free;
 		bd.name = devs[i].name.c_str();
 		bd.physical_id = devs[i].phys.c_str();
 		bd.dlpack_device_type = kDLExtDev;

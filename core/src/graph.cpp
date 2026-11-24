@@ -611,7 +611,7 @@ static bool backend_lists(BackendRec *r, const DLDevice *dev)
 	size_t n = 0;
 
 	if (!r->b.devices) return !dev;
-	if (r->b.devices(r->b.state, &ds, &n) != SK_OK) return false;
+	if (backend_devices(r, &ds, &n) != SK_OK) return false;
 	for (size_t i = 0; i < n; i++) {
 		if (!dev ? !strcmp(ds[i].name, "cpu") : (ds[i].dlpack_device_type == dev->device_type && ds[i].dlpack_device_id == dev->device_id)) return true;
 	}
@@ -628,7 +628,7 @@ std::string device_name_of(const DLDevice &d)
 		const sk_backend_device *ds;
 		size_t n = 0;
 
-		if (r->b.devices && r->b.devices(r->b.state, &ds, &n) == SK_OK) {
+		if (r->b.devices && backend_devices(r, &ds, &n) == SK_OK) {
 			for (size_t k = 0; k < n; k++) if (ds[k].dlpack_device_type == d.device_type && ds[k].dlpack_device_id == d.device_id) return ds[k].name;
 		}
 	}
@@ -675,7 +675,7 @@ bool keeps_q8_1(int32_t num, int32_t prio, BackendRec *be, const std::string &de
 	if ((num == SK_NUMERICS_AUTO && prio != SK_PREFER_SPEED) || !be || !be->b.devices) return false;   /* ('mixed': on such a device under any prefer) */
 	const sk_backend_device *ds = nullptr;
 	size_t n = 0;
-	if (be->b.devices(be->b.state, &ds, &n) != SK_OK) { clear_error(); return false; }
+	if (backend_devices(be, &ds, &n) != SK_OK) { clear_error(); return false; }
 	for (size_t i = 0; i < n; i++) if (device.empty() || (ds[i].name && device == ds[i].name)) return (ds[i].flags & SK_DEVICE_Q8_1_PRODUCTS) != 0;
 	return false;
 }

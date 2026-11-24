@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 37209d5dfe895139ee7c4de1f26471bb2ce0e397 */
+ * Stub hash: 44e68e82769165e2d5848636021b101262453ccd */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_setup_async, 0, 1, IS_VOID, 0)
 	ZEND_ARG_OBJ_INFO(0, readableSuspendFn, Closure, 0)

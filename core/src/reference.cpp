@@ -1410,7 +1410,7 @@ sk_status ref_run(void *, void *plan, const DLManagedTensorVersioned *const *par
 	return ok ? SK_OK : last_status();
 }
 
-const sk_backend_device ref_devices[] = { { "cpu", "host", kDLCPU, 0, 0, true } };
+const sk_backend_device ref_devices[] = { { sizeof(sk_backend_device), "cpu", "host", kDLCPU, 0, 0, true, 0, SK_DEVICE_KIND_CPU, 0 } };
 
 sk_status ref_devices_fn(void *, const sk_backend_device **out, size_t *count) { *out = ref_devices; *count = 1; return SK_OK; }
 

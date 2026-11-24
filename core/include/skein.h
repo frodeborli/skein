@@ -204,6 +204,8 @@ typedef struct sk_device_info {
 	uint64_t memory_bytes;                /* usable, from the profile if available */
 	bool host_accessible;                 /* unified / mapped memory */
 	bool remote;
+	const char *kind;                     /* "cpu", "gpu" or "" (not known): what computes there (0.1.0-beta1) */
+	uint64_t free_memory_bytes;           /* free when its backend found it; 0: not known (0.1.0-beta1) */
 } sk_device_info;
 
 SK_API sk_status sk_devices(sk_context *ctx, const sk_device_info **out, size_t *count);   /* valid until the context changes */

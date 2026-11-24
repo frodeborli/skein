@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define SKEIN_PLUGIN_ABI_VERSION 7
+#define SKEIN_PLUGIN_ABI_VERSION 8   /* 8 (0.1.0-beta1): sk_backend_device's struct_size, kind and free_memory */
 
 
 /* ---- programs: what a backend compiles ----
@@ -261,13 +261,22 @@ typedef struct sk_host_api {
 } sk_host_api;
 
 /* ---- a backend ---- */
+typedef enum sk_device_kind { SK_DEVICE_KIND_UNKNOWN = 0, SK_DEVICE_KIND_CPU = 1, SK_DEVICE_KIND_GPU = 2 } sk_device_kind;
+
+/* A backend's device. struct_size: sizeof(sk_backend_device) as the plugin was built (libskein reads the fields the plugin has and takes
+ * the others as 0, so fields can be added at the end). The array a backend's devices() hands out has elements of struct_size bytes. */
 typedef struct sk_backend_device {
+	uint32_t struct_size;
 	const char *name;                     /* "ggml-cuda:0", "ggml-vulkan:0" (unique among the devices of all backends, "cpu" for the host) */
 	const char *physical_id;
 	int32_t dlpack_device_type, dlpack_device_id;
 	uint64_t memory_bytes;
 	bool host_accessible;
 	uint32_t flags;                       /* SK_DEVICE_* */
+	uint32_t kind;                        /* sk_device_kind: what computes there (the DLPack type says whose memory: a plugin's own devices are
+	                                       * kDLExtDev whatever they are). The default project runs a graph that names no device on a GPU, else
+	                                       * on a CPU device of a backend other than the reference backend (round 97) */
+	uint64_t free_memory;                 /* bytes free when the backend found the device (0: not known) */
 } sk_backend_device;
 
 #define SK_DEVICE_EMULATED_F32_PRODUCTS 2u  /* its Float32 products above matmul precision 'medium' are emulated (operands split into parts and several

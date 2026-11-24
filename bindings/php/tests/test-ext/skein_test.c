@@ -16,6 +16,7 @@
 
 static zend_long compiles, runs, frees, last_ninputs, last_nparams, last_nsteps, last_params_seen, payloads_freed;
 static zend_long ini_priority = -1;
+static zend_bool ini_gpus;   /* skein_test.gpus: the test backend lists two GPUs too (the default project's choice by free memory) */
 static bool supports_all = true;
 static bool run_unsupported;   /* bgt_set_run_unsupported(): every run is handed back (SK_E_UNSUPPORTED), as a backend does for what it finds it cannot run */
 static char last_label[128];
@@ -110,11 +111,23 @@ static bool t_claims(void *state, const sk_program *p, uint32_t step, char *why,
 	return false;
 }
 
+/* (kind unknown: a test device is never the default project's choice; free memory reported, as a GPU's would be: devices() shows it) */
 static const sk_backend_device devices[] = {
-	{ "cpu", "host", kDLCPU, 0, 0, true },
-	{ "test:0", "test", kDLExtDev, 0, 0, false },
+	{ sizeof(sk_backend_device), "cpu", "host", kDLCPU, 0, 0, true, 0, SK_DEVICE_KIND_UNKNOWN, 0 },
+	{ sizeof(sk_backend_device), "test:0", "test", kDLExtDev, 0, 0, false, 0, SK_DEVICE_KIND_UNKNOWN, 3u << 20 },
 };
-static sk_status t_devices(void *state, const sk_backend_device **out, size_t *count) { *out = devices; *count = 2; return SK_OK; }
+/* (skein_test.gpus=1: two GPUs, 1 GiB and 3 GiB free, on two cards: the default project takes test-gpu:1) */
+static const sk_backend_device devices_gpus[] = {
+	{ sizeof(sk_backend_device), "cpu", "host", kDLCPU, 0, 0, true, 0, SK_DEVICE_KIND_UNKNOWN, 0 },
+	{ sizeof(sk_backend_device), "test:0", "test", kDLExtDev, 0, 0, false, 0, SK_DEVICE_KIND_UNKNOWN, 3u << 20 },
+	{ sizeof(sk_backend_device), "test-gpu:0", "card-a", kDLExtDev, 1, 4ull << 30, false, 0, SK_DEVICE_KIND_GPU, 1ull << 30 },
+	{ sizeof(sk_backend_device), "test-gpu:1", "card-b", kDLExtDev, 2, 4ull << 30, false, 0, SK_DEVICE_KIND_GPU, 3ull << 30 },
+};
+static sk_status t_devices(void *state, const sk_backend_device **out, size_t *count)
+{
+	if (ini_gpus) { *out = devices_gpus; *count = 4; } else { *out = devices; *count = 2; }
+	return SK_OK;
+}
 
 PHP_SKEIN_API sk_status skein_plugin_init(const sk_host_api *h, sk_register_backend_fn reg)
 {
@@ -374,6 +387,7 @@ static const zend_function_entry functions[] = {
 
 PHP_INI_BEGIN()
 	PHP_INI_ENTRY("skein_test.priority", "-1", PHP_INI_SYSTEM, NULL)
+	PHP_INI_ENTRY("skein_test.gpus", "0", PHP_INI_SYSTEM, NULL)
 PHP_INI_END()
 
 static PHP_MINIT_FUNCTION(skein_test)
@@ -391,6 +405,7 @@ static PHP_MINIT_FUNCTION(skein_test)
 	buffers_register_device_type(ce_device, kDLExtDev);
 	REGISTER_INI_ENTRIES();
 	ini_priority = INI_INT("skein_test.priority");
+	ini_gpus = INI_INT("skein_test.gpus") != 0;
 	return SUCCESS;
 }
 

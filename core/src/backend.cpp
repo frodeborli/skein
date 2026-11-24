@@ -3,6 +3,8 @@
  * transfers. */
 #include "graph.h"
 #include <algorithm>
+#include <cstddef>
+#include <map>
 #include <cstdio>
 #include <cstdlib>
 #include <dirent.h>
@@ -146,6 +148,29 @@ void backends_init(const char *const *paths)
 
 size_t backend_count() { return registry.size(); }
 
+sk_status backend_devices(BackendRec *be, const sk_backend_device **out, size_t *count)
+{
+	const sk_backend_device *ds = nullptr;
+	size_t n = 0;
+	*out = nullptr; *count = 0;
+	if (!be->b.devices) return fail(SK_E_UNSUPPORTED, "The backend '%s' lists no devices", be->name.c_str());
+	sk_status st = be->b.devices(be->b.state, &ds, &n);
+	if (st != SK_OK) return st;
+	if (!n || !ds || ds[0].struct_size == sizeof(sk_backend_device)) { *out = ds; *count = n; return SK_OK; }
+	size_t sz = ds[0].struct_size;
+	if (sz < offsetof(sk_backend_device, flags) + sizeof(uint32_t))
+		return fail(SK_E_UNSUPPORTED, "The backend '%s' gives devices of %zu bytes (struct_size), fewer than libskein reads", be->name.c_str(), sz);
+	thread_local std::map<const BackendRec *, std::vector<sk_backend_device>> copies;
+	std::vector<sk_backend_device> &v = copies[be];
+	v.assign(n, sk_backend_device{});
+	for (size_t i = 0; i < n; i++) {
+		memcpy(&v[i], (const char *)ds + i * sz, std::min(sz, sizeof v[i]));
+		v[i].struct_size = sizeof v[i];
+	}
+	*out = v.data(); *count = n;
+	return SK_OK;
+}
+
 void backends_shutdown()
 {
 	std::lock_guard<std::mutex> g(reg_mu);
@@ -241,11 +266,11 @@ SK_API sk_status sk_devices(sk_context *ctx, const sk_device_info **out, size_t 
 
 		if (!r->b.devices) {
 			sk_device_info d{};
-			d.name = "cpu"; d.backend = r->b.name; d.physical_id = "host"; d.dlpack_device_type = kDLCPU; d.host_accessible = true;
+			d.name = "cpu"; d.backend = r->b.name; d.physical_id = "host"; d.dlpack_device_type = kDLCPU; d.host_accessible = true; d.kind = "";
 			ctx->devinfo.push_back(d);
 			continue;
 		}
-		if (r->b.devices(r->b.state, &ds, &n) != SK_OK) continue;
+		if (backend_devices(r, &ds, &n) != SK_OK) continue;
 		for (size_t k = 0; k < n; k++) {
 			sk_device_info d{};
 			d.name = ds[k].name;
@@ -255,6 +280,8 @@ SK_API sk_status sk_devices(sk_context *ctx, const sk_device_info **out, size_t 
 			d.dlpack_device_id = ds[k].dlpack_device_id;
 			d.memory_bytes = ds[k].memory_bytes;
 			d.host_accessible = ds[k].host_accessible;
+			d.kind = ds[k].kind == SK_DEVICE_KIND_GPU ? "gpu" : ds[k].kind == SK_DEVICE_KIND_CPU ? "cpu" : "";
+			d.free_memory_bytes = ds[k].free_memory;
 			ctx->devinfo.push_back(d);
 		}
 	}
@@ -282,7 +309,7 @@ static BackendRec *owner_of(const char *device)
 		const sk_backend_device *ds;
 		size_t n = 0;
 
-		if (!r->b.devices || r->b.devices(r->b.state, &ds, &n) != SK_OK) continue;
+		if (!r->b.devices || backend_devices(r, &ds, &n) != SK_OK) continue;
 		for (size_t k = 0; k < n; k++) if (!strcmp(ds[k].name, device) && strcmp(device, "cpu")) return r;
 	}
 	return nullptr;

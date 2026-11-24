@@ -583,7 +583,8 @@ function ready(\Buffers\Tensor $t): void {}
 function backends(): array {}
 
 /** The devices of all loaded backends: list of ['backend' => string, 'name' => string, 'physical_id' => string ("" if unknown; equal for two
- *  names on one physical device), 'memory_bytes' => int (0 if unknown), 'host_accessible' => bool]. A placement target is "backend:name". */
+ *  names on one physical device), 'memory_bytes' => int (0 if unknown), 'host_accessible' => bool, 'kind' => 'gpu' | 'cpu' | '' (not known),
+ *  'free_memory' => int (bytes free when its backend found it; 0 if unknown)]. A placement target is "backend:name". */
 function devices(): array {}
 
 /** The identity of the devices of all loaded backends: a device profile (bin/skein-profile) carries it and is stale when it differs. */

@@ -73,7 +73,7 @@ bool find_device(BackendRec *be, const std::string &name, std::string *dev, std:
 	const sk_backend_device *ds = nullptr;
 	size_t n = 0;
 	if (name == "cpu" || name == "host") { *dev = "cpu"; *phys = "host"; *total = host_ram(); return true; }
-	if (!be->b.devices || be->b.devices(be->b.state, &ds, &n) != SK_OK) return false;
+	if (!be->b.devices || backend_devices(be, &ds, &n) != SK_OK) return false;
 	for (int pass = 0; pass < 2; pass++)
 		for (size_t k = 0; k < n; k++) {
 			std::string dn = ds[k].name;
@@ -1621,7 +1621,7 @@ std::string rpc_device(const std::string &target)
 		BackendRec *be = backend_at(i);
 		const sk_backend_device *ds = nullptr;
 		size_t n = 0;
-		if (be == &placer_rec || !be->b.devices || be->b.devices(be->b.state, &ds, &n) != SK_OK) { clear_error(); continue; }
+		if (be == &placer_rec || !be->b.devices || backend_devices(be, &ds, &n) != SK_OK) { clear_error(); continue; }
 		for (size_t k = 0; k < n; k++)
 			if (ds[k].physical_id && !strncmp(ds[k].physical_id, target.c_str(), target.size()) && (!ds[k].physical_id[target.size()] || ds[k].physical_id[target.size()] == '#'))
 				return be->name + ":" + ds[k].name;
@@ -2372,7 +2372,7 @@ std::vector<CurDev> current_devices()
 		if (be == &placer_rec || !be->b.devices) continue;
 		const sk_backend_device *ds = nullptr;
 		size_t n = 0;
-		if (be->b.devices(be->b.state, &ds, &n) != SK_OK) continue;
+		if (backend_devices(be, &ds, &n) != SK_OK) continue;
 		for (size_t k = 0; k < n; k++) {
 			CurDev d;
 			std::string dn = ds[k].name;

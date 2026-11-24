@@ -178,7 +178,15 @@ static bool ensure_client(void)
 					if (!perr(api->PJRT_DeviceDescription_Kind(&dk), eb, sizeof eb)) snprintf(dkind[ndev], sizeof dkind[0], "%.*s", (int)dk.device_kind_size, dk.device_kind);
 				}
 			}
-			bdevs[ndev] = (sk_backend_device){ .name = dnames[ndev], .physical_id = dphys[ndev], .memory_bytes = dmem, .dlpack_device_type = kDLExtDev, .dlpack_device_id = DEV_BASE + (int32_t)ndev, .host_accessible = false };
+			uint64_t dfree = 0;   /* (free: the allocator's limit less what is in use, where the plugin reports both) */
+			if (api->PJRT_Device_MemoryStats) {
+				PJRT_Device_MemoryStats_Args m = { .struct_size = PJRT_Device_MemoryStats_Args_STRUCT_SIZE, .device = pdev[ndev] };
+				if (!perr(api->PJRT_Device_MemoryStats(&m), eb, sizeof eb) && m.bytes_limit_is_set && m.bytes_limit > m.bytes_in_use) dfree = (uint64_t)(m.bytes_limit - m.bytes_in_use);
+			}
+			bool dgpu = !strcmp(platform, "cuda") || !strcmp(platform, "rocm") || !strcmp(platform, "metal");
+			bdevs[ndev] = (sk_backend_device){ .struct_size = sizeof(sk_backend_device), .name = dnames[ndev], .physical_id = dphys[ndev], .memory_bytes = dmem,
+				.dlpack_device_type = kDLExtDev, .dlpack_device_id = DEV_BASE + (int32_t)ndev, .host_accessible = false,
+				.kind = dgpu ? SK_DEVICE_KIND_GPU : !strcmp(platform, "cpu") ? SK_DEVICE_KIND_CPU : SK_DEVICE_KIND_UNKNOWN, .free_memory = dfree };
 			ndev++;
 		}
 out:

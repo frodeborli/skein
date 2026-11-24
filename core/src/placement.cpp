@@ -343,7 +343,7 @@ std::string fingerprint_all()
 		BackendRec *r = backend_at(i);
 		const sk_backend_device *ds;
 		size_t n = 0;
-		if (!r->b.devices || r->b.devices(r->b.state, &ds, &n) != SK_OK) continue;
+		if (!r->b.devices || backend_devices(r, &ds, &n) != SK_OK) continue;
 		for (size_t k = 0; k < n; k++) {
 			char t[400];
 			snprintf(t, sizeof t, "%s:%s|%s|%" PRIu64 ";", r->name.c_str(), ds[k].name, ds[k].physical_id ? ds[k].physical_id : "", ds[k].memory_bytes >> 20);
@@ -464,7 +464,7 @@ sk_status make_target(PPlan *pl, const std::string &spec, std::unique_ptr<pl_tar
 	std::string dev;
 	const sk_backend_device *ds = nullptr;
 	size_t n = 0;
-	if (be->b.devices) be->b.devices(be->b.state, &ds, &n);
+	if (be->b.devices) backend_devices(be, &ds, &n);
 	const sk_backend_device *found = nullptr;
 	if (name == "cpu" || name == "host") dev = "cpu";
 	else {
@@ -2185,7 +2185,7 @@ const sk_backend_device *backend_device(BackendRec *be, const std::vector<std::s
 	for (const std::string &o : options) if (opt_key_of(o) == "device") { dev = opt_val_of(o); if (dev.size() >= 2 && dev.front() == '"') dev = dev.substr(1, dev.size() - 2); }
 	const sk_backend_device *ds = nullptr;
 	size_t nd = 0;
-	if (be->b.devices(be->b.state, &ds, &nd) != SK_OK || !nd) { clear_error(); return nullptr; }
+	if (backend_devices(be, &ds, &nd) != SK_OK || !nd) { clear_error(); return nullptr; }
 	for (size_t i = 0; i < nd; i++) if (dev.empty() ? i == 0 : dev == ds[i].name) return &ds[i];
 	return nullptr;
 }

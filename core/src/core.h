@@ -210,6 +210,9 @@ size_t backend_count();
 void backends_shutdown();
 BackendRec *backend_at(size_t i);         /* by priority, highest first */
 BackendRec *backend_find(const char *name);
+/* be's devices in this libskein's layout of sk_backend_device (its devices() through struct_size: the fields a plugin built before them lacks
+ * are 0); the array is the plugin's, or this thread's copy until the next call for be on this thread */
+sk_status backend_devices(BackendRec *be, const sk_backend_device **out, size_t *count);
 std::string device_name_of(const DLDevice &d);   /* "cpu" for host memory */
 bool device_is_host(const DLDevice &d);
 extern const sk_host_api host_api;
