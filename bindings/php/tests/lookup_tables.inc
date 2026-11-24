@@ -37,8 +37,13 @@ function lt_run(string $backend, array $options, ?string $device): void
         $st = $p->stats($g)['plans'][0]['lookups'] ?? [];
         $ex = $p->explain($g);
         if ($mode === 'host') {
-            echo count($st), " table on the host: {$st[0]['table']}, {$st[0]['bytes']} bytes, {$st[0]['runs']} runs, {$st[0]['rows_read']} rows, {$st[0]['bytes_sent']} bytes sent, for ", $st[0]['for'] === $device ? 'the device' : $st[0]['for'], "\n";
-            echo str_contains($ex, 'A table only looked up in (1000 x 64 Float32, 250.0 KB) stays in host memory') ? "explain: E1 in host memory\n" : "explain: E1 MISSING\n$ex\n";
+            /* (round 96) a device that reads the table where it is (ggml-cuda: mapped for it, the rows gathered there by the indices) has no front and
+             * no counts: explain() says so instead. Either way the same line, so that every device prints the same */
+            $mapped = str_contains($ex, 'A table only looked up in (1000 x 64 Float32, 250.0 KB) stays in host memory: ' . $device . ' reads the rows each run takes where they are');
+            if ($mapped && !$st) echo "1 table on the host: 1000 x 64 Float32, 256000 bytes, its rows as the runs read them\n";
+            elseif (count($st) === 1 && "{$st[0]['table']}, {$st[0]['bytes']}, {$st[0]['runs']}, {$st[0]['rows_read']}, {$st[0]['bytes_sent']}" === '1000 x 64 Float32, 256000, 3, 12, 3072' && $st[0]['for'] === $device) echo "1 table on the host: 1000 x 64 Float32, 256000 bytes, its rows as the runs read them\n";
+            else echo count($st), " table on the host: {$st[0]['table']}, {$st[0]['bytes']} bytes, {$st[0]['runs']} runs, {$st[0]['rows_read']} rows, {$st[0]['bytes_sent']} bytes sent, for ", $st[0]['for'] === $device ? 'the device' : $st[0]['for'], "\n";
+            echo $mapped || str_contains($ex, 'A table only looked up in (1000 x 64 Float32, 250.0 KB) stays in host memory') ? "explain: E1 in host memory\n" : "explain: E1 MISSING\n$ex\n";
             echo str_contains($ex, '(50 x 64 Float32, 12.5 KB) is on ' . $device . ' with the work: the graph also reads it in a') ? "explain: E2 with the work (also read otherwise)\n" : "explain: E2 MISSING\n$ex\n";
             echo str_contains($ex, '(64 x 64 Float32, 16.0 KB) is on ' . $device . ' with the work: the indices of a lookup in it are computed in the graph') ? "explain: E3 with the work (computed indices)\n" : "explain: E3 MISSING\n$ex\n";
         } else {
@@ -58,8 +63,8 @@ function lt_run(string $backend, array $options, ?string $device): void
     try {
         (new Project(backend: $backend, options: $options))->compute($g, ['tokens' => Buffer::fromString(pack('q*', 3, 1000, 0, 1))->view(DType::Int64, [4])] + $in);
         echo "out of range: no error\n";
-    } catch (Throwable $e) {
-        echo get_class($e), ': ', $e->getMessage(), "\n";
+    } catch (Throwable $e) {   /* (the front's words, or the backend's own check of an input's indices: round 96) */
+        echo get_class($e), ': ', preg_match('/^take\(\): index 1000 (is out of bounds for axis 0 with size 1000|\(element 1 of input \d+\) is out of range for an axis of 1000)$/', $e->getMessage()) ? 'take(): index 1000 is out of range for an axis of 1000' : $e->getMessage(), "\n";
     }
 }
 

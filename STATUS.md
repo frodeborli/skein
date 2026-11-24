@@ -475,6 +475,127 @@ Round 95 (2026-11-23), removing what kept the recipes from replacing the PHP mod
   single-token drafts; plus `speculativeStates()` (the states and `k.mtp`, `v.mtp`). m is data, so the masks and the takes at m are
   where/take on it (no choice made when building). The gate: the 27B AWQ at k = 3, acceptance and tokens as the PHP path.
 
+Round 96 (2026-11-23), single-sequence decode speed (Qwen3.8-27B AWQ, B = 1, the 3090):
+- **Where the gap to vLLM is, before any change** (`runs/r96/prof/`: skein_batch.php and vllm_batch.py at B = 1, the same 128-token prompt,
+  128 new tokens, both with CUDA graphs; nsys with the graphs traced per node for the kernels (`groups-b1.py`) and per graph for the host
+  time, which node tracing inflates (Skein 35.9 tok/s traced per node, 39.3 per graph, 40 untraced)). A step: Skein 25.09 ms, vLLM 22.92 ms
+  (39.9 against 43.6 tok/s), a gap of 2.17 ms:
+
+  | Group | Skein, us (kernels) | vLLM, us (kernels) | gap, us |
+  |---|---|---|---|
+  | 4-bit products | 17827 (399) | 17942 (255) | -114 |
+  | output head (Float16, 248320 x 5120) | 2860 (1) | 2859 (1) | +0 |
+  | norms (vLLM: fused with the residual adds and the products' casts) | 773 (209) | 392 (128) | +381 |
+  | elementwise (adds, gates, activations) | 767 (519) | 425 (289) | +342 |
+  | other copies | 166 (102) | 14 (3) | +152 |
+  | argmax | 103 (1) | 9 (1) | +94 |
+  | attention, its caches and rope | 385 (144) | 328 (64) | +57 |
+  | small Float16 products | 280 (49) | 344 (98) | -65 |
+  | gated delta rule with its l2 norms | 420 (144) | 458 (48) | -38 |
+  | convolution and its state | 77 (48) | 107 (48) | -29 |
+  | **kernels, GPU busy** | **23664 (1616)** | **22877 (935)** | **+787** |
+  | idle between the graph's kernels (launch gaps, under 20 us) | 574 | 113 | +461 |
+  | **the graph on the GPU** | **24238** | **22990** | **+1248** |
+  | **the GPU idle between steps (host)** | **about 850** | **0** | **+850** |
+  | step | 25088 | 22921 | +2167 |
+
+  - The host between steps (one step, from the token's read to the next graph's start): about 350 us of PHP (the Generator, the fiber and
+    the waiter, the next call's inputs), six uploads (the embedding row of 10 KB, the position, slot and token scalars), a
+    `cudaStreamSynchronize`, 240 us before `cudaGraphLaunch` and 216 us in it (a graph of 1616 nodes). vLLM enqueues the next step while the
+    current one runs: its GPU is never idle between steps.
+  - The 4-bit products are not where the gap is: Skein's mat-vec is 114 us faster than Marlin at B = 1. Per shape it reaches 817 GB/s on
+    the large products (17408 x 5120 and back, 87% of the 3090's 936 GB/s), 800 on in_proj_qkv and q_proj, but 676-697 GB/s on the 6144 x
+    5120 and 5120 x 6144 ones (in_proj_z, the linear attention's out_proj) and 487 GB/s on k_proj and v_proj (1024 rows).
+  - The rest of the GPU gap is the number of kernels (1616 against 935: 461 us of launch gaps) and what vLLM fuses (the residual add with
+    the norm, the products' input casts into the norms, the gates into one kernel), copies of states and scalars, and argmax: one block
+    for a row of 248320 (99.5 us; vLLM 9 us).
+- **Step 1: argmax in parts, and the decode loop on the device.** The gap table after it, and after step 2 (`runs/r96/pipe/`: b1.php, one
+  `generate()` outside a fiber; the kernels from nsys traced per node, the step untraced; vLLM's column as above):
+
+  | Group | before, us (kernels) | after step 2, us (kernels) | vLLM, us (kernels) | gap now, us |
+  |---|---|---|---|---|
+  | 4-bit products | 17827 (399) | 18020 (399) | 17942 (255) | +79 |
+  | output head | 2860 (1) | 2859 (1) | 2859 (1) | +0 |
+  | norms with the residual adds (Skein: add_norm, rms_norm; vLLM: fused_add_rms_norm) | 773 (209) + adds | 895 (209) | 392 (128) | +503 |
+  | elementwise (adds, gates, activations) | 767 (519) | 544 (384) | 425 (289) | +119 |
+  | other copies | 166 (102) | 169 (97) | 14 (3) | +156 |
+  | argmax | 103 (1) | 10 (2) | 9 (1) | +1 |
+  | attention, its caches and rope | 385 (144) | 398 (144) | 328 (64) | +71 |
+  | small Float16 products | 280 (49) | 287 (49) | 344 (98) | -57 |
+  | gated delta rule with its l2 norms | 420 (144) | 439 (144) | 458 (48) | -20 |
+  | convolution and its state | 77 (48) | 80 (48) | 107 (48) | -26 |
+  | **kernels, GPU busy** | **23664 (1616)** | **23710 (1477)** | **22877 (935)** | **+833** |
+  | launch gaps inside the graph (untraced: step - busy) | 574 | about 330 | 113 | +217 |
+  | **the GPU idle between steps (host)** | **about 850** | **0** | **0** | **0** |
+  | **step, untraced** | **25088 (39.9 tok/s)** | **23920 (41.8 tok/s)** | **22921 (43.6 tok/s)** | **+999** |
+
+  (Per-group times move by 1-2% between traces of the same build; the products' +190 us is that, not a change.)
+  - argmax: a row in parts over about two blocks a multiprocessor (`gdn_slots.cu`, skein_argmax: per part the first largest, first NaN and
+    first number, combined in order: the lowest index on ties, NaN handling as before), 103 -> 9.8 us. Regression test
+    `tests/ggml/argmax_parts.phpt` (rows of 248320: ties across parts, the last place, all equal, NaNs, two rows).
+  - The decode loop (Frode's design): the sampled token stays on the device and is the next step's `tokens` input; the next step is queued
+    while the current one computes; the host reads each token one step behind (a stop token costs the step queued after it). Pieces, each
+    general: (a) `Skein\defer_runs()` / `SK_RUN_DEFER` / the backends' `run_deferred`: a synchronous run whose results all stay on the
+    device returns once its work is queued (ggml-cuda); the device tensors it reads and writes hold its event, and a host read waits for the
+    run that wrote the tensor only, a host write or free for every run that touches it. (b) Lookup-only tables are read where they are in
+    host memory by the device (`SK_DEVICE_MAPPED_LOOKUPS`; the file's pages registered mapped and read-only, the rows gathered on the GPU by
+    the indices wherever they are): the 10 KB embedding row no longer goes through the host, and a device-resident token needs nothing from
+    the host. Block-quantised tables keep libskein's lookup front. (c) A run's output carries what the plan proves of it (libskein's
+    ranges, and the argmax rule: skein-std's `where(r == n, first NaN, r)` is always a valid index), so a later run that takes rows by it
+    does not read it back to check it; a device tensor the host wrote is checked as before. (d) One-element indices computed from shapes,
+    scalars and host inputs (`t - 1` of the last token, a slot) are computed and checked on the host before the run instead of guarded in
+    the graph (a guard's flag is read after the run: a deferred run would wait for it). (e) Two CUDA graphs per plan, so that the loop's two
+    alternating token tensors both replay. The Generator uses it for greedy decoding in slots outside a fiber that waits (`devicePipelined()`);
+    in a fiber with a waiter the calls still coalesce with the other sequences as before (B > 1 unchanged: AWQ B = 8 265.9, B = 16 422.9
+    tok/s, tokens identical). Tests: `tests/ggml/deferred_loop.phpt` (the loop on every device as the host loop, a host-written token checked).
+- **Step 2: the residual add into the norm** (a graph rule in the plugin, `Tr::add_norm()`: any Float32 add of two values of one shape
+  that an rms_norm reads first, every model with the pattern; plan option `add_norm: off`). One own kernel makes the sum (still read by the
+  next layer) and the norm with its weight, with ggml's rms_norm arithmetic in the same order (same block sizes, ggml's block_reduce): the
+  same bits as the two kernels apart under every numerics, so it stays on under `exact` and the max error against the reference backend is
+  unchanged (test `tests/ggml/add_rms_norm.phpt`: bits as apart, rows of 512, 1024 and 5120, weight none/plain/offset). 127 adds gone from a
+  27B step; the fused kernel takes 5.1 us (the add 1.9 + the norm 3.8 before): the gain is the launches, about 0.1 ms.
+- Tokens: AWQ B = 1/8/16 (64 new tokens, gen-gate) identical to round 95 (md5 eb8e99.., d9ebd8.., 5c34c1..); the device loop gives the
+  same tokens as the host loop (0.8B and 27B, 128 new tokens).
+- B = 1: 39.9 -> 41.8 tok/s (27B AWQ, untraced), 0.8B 315 -> 344.
+- **Step 3: sampling on the device, and the loop in fibers** (the coordinator's follow-up).
+  - Sampling: `Sampler::deviceGraph()`, the host Sampler's rule exactly over the whole vocabulary (temperature, the candidates within 20 /
+    temperature, top_k, min_p (new on the host too), then the smallest prefix reaching top_p), the token by the inverse CDF of one uniform
+    number. The number is `Sampler::uniform(seed, position)` (PCG of the two, 24 bits, never 0 or 1), so a seed gives the same tokens through
+    the device loop, a fiber and step by step. Without top_k/top_p there is no sort: the probabilities as [R, 512], the row by the running sum
+    of the row sums, then the place in the row (vector products with the upper triangle, Float32); with them the logits sorted whole (ggml's
+    radix sort costs the same for 256 as for all of them). Every index is a sum of Bool casts whose range libskein proves, so nothing is read
+    back and the runs queue. The Generator samples on ggml-cuda with it (`SKEIN_HOST_SAMPLING=1`: the host Sampler); a greedy or sampled
+    sequence alone takes the device loop. Test `skein-std/tests/DeviceSamplerTest.php` (fixed logits, five settings: no draw differs from
+    the host's inverse CDF outside 1e-5 of a boundary, total variation under 0.06, no token outside the host's set).
+  - Cost: about 180 us of GPU a token without top_k/top_p, 360 us with them (about 110 / 200 kernels of 1-2 us: the scalars' arithmetic;
+    the sort 56 us). 0.8B B = 1 (`runs/r96/pipe/m08.out`): greedy 342.1, sampled (0.8, top_p 0.95, min_p 0.02) on the device 311.6 (-9 %:
+    not within noise there), step by step 235.2, the host Sampler 69.8 tok/s. 27B AWQ (`m27.out`): greedy step by step 41.0, the device loop 41.9, in a phasync fiber 41.8 (same tokens);
+    sampled on the device 41.3 (-1.4 %), in a fiber 41.3 (same tokens for the seed), step by step 38.0 (same tokens), the host Sampler 30.3.
+    The 0.8B gap needs a sampling kernel (a core op: one pass for the maximum and the masked sums, one for the pick); next round.
+  - Plugin rules found on the way (general): `where()` of 65536 values and more is one kernel on ggml-cuda (`select_own`; it was a concat
+    and get_rows over rows of one value, 0.43 ms for 248320); topk()'s values are an own gather (`gather_own`; get_rows of one value a row
+    took 0.9 ms); a value provably without NaN (`where(x == x, x, v)`, fills, their reshapes, slices, max) needs no NaN flag in topk() and no
+    NaN path in max(); take()'s guard uses libskein's ranges (`sk_step.has_range`). Test `tests/ggml/select_gather.phpt` (as the reference,
+    NaN and infinities).
+  - Fibers: `Skein\ready($t)` waits for the deferred runs that write a device tensor; in a fiber with a waiter the fiber waits on a stream
+    (`sk_tensor_ready`, the backends' `tensor_ready`: a pipe the plugin's thread writes when the run's event completes). The Generator counts
+    the sequences generating: one alone runs the device loop in a fiber too; when another arrives it leaves at the next token (its steps then
+    coalesce with the other's) and goes back when alone (`Generator::$deviceSteps`). 0.8B greedy in a phasync fiber
+    (`set_waiter(fn($s) => phasync::readable($s))`): 341.5 against 342.1 outside, same tokens. Tests `tests/ggml/ready.phpt`,
+    `skein-std/tests/DeviceLoopTest.php` (A alone, B joining after 10 tokens and leaving: both as alone, greedy and sampled; A leaves the loop
+    and returns). A static waited on by the ready thread hung the process's exit once; it is never destroyed now.
+  - A sequence counts as generating from its arrival (before its slot and its prompt), so that sequences arriving together coalesce
+    from the start instead of each running alone in turn (the batching test in a project saw 3 coalesced calls in 35 runs).
+  - Fixed on the way (pre-commit suites): the multi-block argmax of step 1 gave 2^31 - 1 for a row of -inf (no part took a value; regression
+    rows of -inf and of NaN added to `argmax_parts.phpt`); the placement estimate counts a margin for add_norm (four times the largest add
+    whose rms_norm a backend may fuse: the fused operation is not made in place, `place.c` `sacc.fused`; qwen3_5-tiny's forward needed 5816
+    bytes more than estimated). Extending the norm's lifetime to the sum's in the cut model as well made a 64-token qwen2.5-0.5b's GPU
+    stage estimate 50 GB (each rule alone was fine): not kept, and worth a look (the estimate jumps with where the cuts fall).
+- Not done this round (next): the norm kernel itself (5.1 us against vLLM's 3 us for add + norm: one block per row; a faster form changes
+  the summation order, so only under `auto`), the q/k l2 norms into the gated delta kernel (96 kernels, 169 us), the elementwise chains
+  of the gates (unary/gated kernels, 324 a step), casts and state copies (97 kernels, 156 us), and item 3 (the 6144 x 5120, 5120 x 6144
+  and 1024-row k/v products).
+
 Design for the next round (main candidate): one CUDA graph for a whole run. Every own kernel costs a cut in ggml's graph (gdn_slots, argmax,
 gemm_f16, a convolution in place, the kernel compiler's kernels later), so the cost is solved once, not kernel by kernel.
 - Measured (round 87, SKEIN_GGML_TRACE's "parts launched by ggml"): a 16-row pass of Qwen3.5-0.8B has 20 parts, 0.30 ms of the host's time

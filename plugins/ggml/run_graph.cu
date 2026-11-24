@@ -68,3 +68,51 @@ extern "C" int skein_graph_launch(ggml_backend_t be, void *exec)
 }
 
 extern "C" void skein_graph_free(void *exec) { if (exec) cudaGraphExecDestroy((cudaGraphExec_t)exec); }
+
+/* (round 96) a table read where it is in host memory: its pages registered with the driver, mapped and read-only, so that the device reads its rows
+ * over the bus (a lookup-only table: the rows a run takes, gathered on the device from the token ids on the device, with no copy through the host).
+ * Counted per page range: a range registered once however many plans read it, released by its last. 0 on success */
+#include <map>
+#include <mutex>
+#include <unistd.h>
+static std::mutex host_map_mu;
+static std::map<uintptr_t, std::pair<size_t, int>> host_maps;   /* page-aligned base -> its bytes, its users */
+static void host_range(const void *p, size_t n, uintptr_t &b, size_t &len)
+{
+	const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
+	b = (uintptr_t)p & ~(pg - 1);
+	len = (((uintptr_t)p + n + pg - 1) & ~(pg - 1)) - b;
+}
+extern "C" int skein_host_map(const void *p, size_t n)
+{
+	uintptr_t b; size_t len;
+	host_range(p, n, b, len);
+	std::lock_guard<std::mutex> lk(host_map_mu);
+	auto it = host_maps.find(b);
+	if (it != host_maps.end() && it->second.first == len) { it->second.second++; return 0; }
+	for (auto &e : host_maps) if (b < e.first + e.second.first && e.first < b + len) return 1;   /* (overlaps another range: not registered twice) */
+	int dev = 0;
+	int ro = 0;
+	cudaGetDevice(&dev);
+	cudaDeviceGetAttribute(&ro, cudaDevAttrHostRegisterReadOnlySupported, dev);
+	if (cudaHostRegister((void *)b, len, cudaHostRegisterMapped | cudaHostRegisterPortable | (ro ? cudaHostRegisterReadOnly : 0)) != cudaSuccess) { cudaGetLastError(); return 1; }
+	void *d = nullptr;
+	if (cudaHostGetDevicePointer(&d, (void *)b, 0) != cudaSuccess || d != (void *)b) {   /* (the device reads it at the host's address: unified addressing) */
+		cudaGetLastError();
+		cudaHostUnregister((void *)b);
+		return 1;
+	}
+	host_maps[b] = { len, 1 };
+	return 0;
+}
+extern "C" void skein_host_unmap(const void *p, size_t n)
+{
+	uintptr_t b; size_t len;
+	host_range(p, n, b, len);
+	std::lock_guard<std::mutex> lk(host_map_mu);
+	auto it = host_maps.find(b);
+	if (it == host_maps.end() || --it->second.second > 0) return;
+	cudaHostUnregister((void *)b);
+	cudaGetLastError();
+	host_maps.erase(it);
+}

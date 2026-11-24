@@ -89,6 +89,7 @@ ZEND_BEGIN_MODULE_GLOBALS(skein)
 	HashTable snapshots;              /* Tensor object -> its latest snapshot (the captured DLPack tensor, which holds the Tensor); the request's */
 	bool snapshots_on;
 	zval waiter;
+	bool defer_runs;                  /* (round 96) Skein\defer_runs() */
 	zval default_project;             /* Skein\Project::default()'s object (the request's) */
 	void **in_waiter;                    /* the fibers (or 1: no fiber) whose waiter is running: compute() there blocks; other fibers go async. A set, not a
 	                                      * stack: fibers enter and leave their waiters in any order (a saved-and-restored pointer left a fiber marked that had

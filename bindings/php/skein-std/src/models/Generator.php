@@ -31,12 +31,13 @@ use Skein\{Cast, Contiguous, Full, Graph, Reshape};
  * @property-read int $accepted the drafts those rounds accepted
  * @property-read int $slots slot pools: the number of slots (0: none)
  * @property-read int $admitted slot pools: the sequences that took a slot
+ * @property-read int $deviceSteps (round 96) slot pools: the decode steps queued on the device by a sequence generating alone (the device-resident loop)
  * @property-read int $maxBatchTokens slot pools: the tokens of a coalesced run at most (0: no cap)
  */
 final class Generator
 {
     /** the counters above, read-only outside the class (the properties are private: written only here) */
-    private const READABLE = ['position', 'chunk', 'rounds', 'accepted', 'slots', 'admitted', 'maxBatchTokens'];
+    private const READABLE = ['position', 'chunk', 'rounds', 'accepted', 'slots', 'admitted', 'maxBatchTokens', 'deviceSteps'];
 
     public function __get(string $name): int
     {
@@ -383,6 +384,9 @@ final class Generator
     private array $slotWaiters = [];
     /** slot pools: the sequences that took a slot, in the order they took it (Generator::$admitted: tests and statistics) */
     private int $admitted = 0;
+    /** (round 96) the sequences generating in slots now: alone, one runs its steps queued on the device (generateInSlot()) */
+    private int $active = 0;
+    private int $deviceSteps = 0;
 
     /** the step graph it runs (Graph::memory(), Graph::reside(): its weights are the model's, shared with its other graphs) */
     public function graph(): Graph
@@ -602,7 +606,15 @@ final class Generator
         if ($n > $this->maxLen) {
             throw new \OverflowException("A prompt of $n tokens in a context of {$this->maxLen}: make the Generator with a larger maxLen (its second argument), or shorten the prompt");
         }
-        [$slot] = $this->acquireSlots(1);
+        // (round 96) counted from its arrival (before its slot and its prompt): a sequence alone runs the device loop, another one waiting for a slot
+        // or in its prompt already makes them coalesce
+        $this->active++;
+        try {
+            [$slot] = $this->acquireSlots(1);
+        } catch (\Throwable $e) {
+            $this->active--;
+            throw $e;
+        }
         try {
             // a sequence's own inputs and outputs are small and stay in host memory: reading a device tensor would wait for the run in flight (another
             // sequence's), and the sequences would take turns instead of coalescing
@@ -618,17 +630,100 @@ final class Generator
                 $this->runInSlot($seq, array_slice($prompt, $i, $t), 'none');
                 $i += $t;
             }
-            $next = $this->nextInSlot($seq, $last, $sampler);
-            for ($i = 0; $i < $maxNew; $i++) {
-                yield $next;
-                if (in_array($next, $stop, true) || $i + 1 === $maxNew) {
-                    return;
+            $feed = $last;   // the token the next step reads (host memory)
+            for ($i = 0; $i < $maxNew;) {
+                if ($this->active === 1 && $this->devicePipelined($sampler)) {
+                    // (round 96) alone: the token stays on the device and feeds the next step, queued while this one computes; the host reads each
+                    // token one step behind (a stop token costs the step queued after it). When another sequence arrives, back to the steps below
+                    // at the next token (they coalesce with its steps); here again when it is alone
+                    $tk = [$this->deviceToken(), $this->deviceToken()];
+                    $this->queueInSlot($seq, Buffer::fromString(pack('q', $feed))->view(DType::Int64, [1, 1]), $tk[0], $sampler);
+                    for ($a = 0;; $a = 1 - $a) {
+                        $more = $i + 1 < $maxNew && $this->active === 1;
+                        if ($more) $this->queueInSlot($seq, $tk[$a]->buffer->view(DType::Int64, [1, 1]), $tk[1 - $a], $sampler);
+                        \Skein\ready($tk[$a]);   // (in a fiber with a waiter: the fiber waits, the thread runs the others)
+                        $next = (int)$tk[$a]->to(\Buffers\CpuDevice::get())[0];
+                        yield $next;
+                        $i++;
+                        if (in_array($next, $stop, true) || $i === $maxNew) return;
+                        if (!$more) break;
+                    }
+                    $feed = $next;
+                    continue;
                 }
-                $next = $this->nextInSlot($seq, $next, $sampler);
+                $next = $this->nextInSlot($seq, $feed, $sampler);
+                yield $next;
+                $i++;
+                if (in_array($next, $stop, true)) return;
+                $feed = $next;
             }
         } finally {
+            $this->active--;
             $this->releaseSlots([$slot]);
         }
+    }
+
+    /** (round 96) a sequence decoded on a ggml-cuda device (greedy, or sampled by the device: samplesOnDevice()) runs its steps queued there, the token
+     *  staying on the device, while it is the only one generating (generateInSlot()) */
+    private function devicePipelined(?Sampler $sampler): bool
+    {
+        return $this->sampleK === 0 && $this->embedInGraph && $this->onCuda() && ($sampler === null || $this->samplesOnDevice($sampler)) && !getenv('SKEIN_NO_PIPELINE');
+    }
+
+    private function onCuda(): bool
+    {
+        return $this->device instanceof \Skein\ggml\Device && str_starts_with($this->device->name, 'ggml-cuda');
+    }
+
+    /** (round 96) temperature, top-k, top-p and min-p on the device (samplerGraph()), its random numbers Philox of the sampler's seed and the position */
+    private function samplesOnDevice(Sampler $sampler): bool
+    {
+        return $this->sampleK === 0 && $this->onCuda() && !getenv('SKEIN_HOST_SAMPLING');
+    }
+
+    /** a token id on the device (Int64 [1]) */
+    private function deviceToken(): Tensor
+    {
+        return self::scalar(0)->to($this->device);
+    }
+
+    /** (round 96) the device's samplers (Sampler::deviceGraph(), sorting or not) in the model's project, where the model runs */
+    private array $samplerGs = [];
+
+    private function samplerGraph(bool $sorted): Graph
+    {
+        return $this->samplerGs[(int)$sorted] ??= $this->model->addTo(Sampler::deviceGraph($this->model->vocabSize(), $sorted), $this->where);
+    }
+
+    /** (round 96) the device sampler's run: the logits of $seq's last step on the device into token $next (host or device memory); its uniform number Sampler::uniform(seed, $counter) */
+    private function sampleOnDevice(object $seq, Sampler $sampler, Tensor $next, int $counter): void
+    {
+        $seq->sampling ??= Buffer::fromString(pack('g*', ...$sampler->params($this->model->vocabSize())))->view(DType::Float32, [4]);
+        $u = Buffer::fromString(pack('g', Sampler::uniform($sampler->seed, $counter)))->view(DType::Float32, [1, 1]);
+        $this->project->computeInto($this->samplerGraph($sampler->sorts()), ['next' => $next], ['logits' => $seq->logitsDev, 'sampling' => $seq->sampling, 'u' => $u]);
+    }
+
+    /** (round 96) one decode step of the sequence queued on the device: its token read from $tok there ([1, 1]), the next one written into $next there ([1]) */
+    private function queueInSlot(object $seq, Tensor $tok, Tensor $next, ?Sampler $sampler = null): void
+    {
+        $this->sync();
+        if ($seq->position + 1 > $this->maxLen) {
+            throw new \OverflowException("The context of {$this->maxLen} tokens is full: reset() the Generator, or make it with a larger maxLen (its second argument)");
+        }
+        $seq->posT[0] = $seq->position;
+        $into = [];
+        foreach ($this->state as $k => $t) $into["out.$k"] = $t;
+        if ($sampler === null) $into['next'] = $next;
+        else $into['logits'] = $seq->logitsDev ??= (new Buffer(4 * $this->model->vocabSize()))->view(DType::Float32, [1, $this->model->vocabSize()])->to($this->device);
+        $was = \Skein\defer_runs(true);
+        try {
+            $this->project->computeInto($this->graph, $into, ['positions' => $seq->posT, 'slots' => $seq->slotT, 'tokens' => $tok] + $this->state);
+            if ($sampler !== null) $this->sampleOnDevice($seq, $sampler, $next, $seq->position);
+        } finally {
+            \Skein\defer_runs($was);
+        }
+        $seq->position++;
+        $this->deviceSteps++;
     }
 
     private function nextInSlot(object $seq, int $token, ?Sampler $sampler): int
@@ -640,6 +735,11 @@ final class Generator
             $this->runInSlot($seq, [$token], 'top');
             [$v, $ix] = [$seq->topV->jsonSerialize()[0], $seq->topI->jsonSerialize()[0]];
             return $sampler === null ? (int)$ix[0] : $sampler->sampleCandidates($v, $ix);
+        }
+        if ($this->samplesOnDevice($sampler)) {   // (round 96) the same sampler as the device loop's: the same tokens for a seed
+            $this->runInSlot($seq, [$token], 'logitsDev');
+            $this->sampleOnDevice($seq, $sampler, $seq->nextT, $seq->position - 1);
+            return (int)$seq->nextT[0];
         }
         $this->runInSlot($seq, [$token], 'logits');
         return $sampler->sample($seq->logitsT);
@@ -682,6 +782,8 @@ final class Generator
             if ($want === 'top') {
                 $into['top.values'] = $seq->topV;
                 $into['top.indices'] = $seq->topI;
+            } elseif ($want === 'logitsDev') {
+                $into['logits'] = $seq->logitsDev ??= (new Buffer(4 * $this->model->vocabSize()))->view(DType::Float32, [1, $this->model->vocabSize()])->to($this->device);
             } elseif ($want === 'logits') {
                 $seq->logitsT ??= (new Buffer(4 * $this->model->vocabSize()))->view(DType::Float32, [1, $this->model->vocabSize()]);
                 $into['logits'] = $seq->logitsT;
@@ -886,7 +988,7 @@ final class Generator
     {
         $temp = (float)($sampling['temperature'] ?? 0.0);
         $stop = $sampling['stop'] ?? [];
-        $sampler = $temp > 0 ? new Sampler($temp, (float)($sampling['top_p'] ?? 1.0), (int)($sampling['top_k'] ?? 0), $sampling['seed'] ?? null) : null;
+        $sampler = $temp > 0 ? new Sampler($temp, (float)($sampling['top_p'] ?? 1.0), (int)($sampling['top_k'] ?? 0), $sampling['seed'] ?? null, (float)($sampling['min_p'] ?? 0.0)) : null;
         if (!$prompt) {
             throw new \InvalidArgumentException('generate(): the prompt is empty: give at least one token (the BOS token, to start from nothing)');
         }

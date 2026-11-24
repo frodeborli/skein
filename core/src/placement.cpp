@@ -2190,6 +2190,16 @@ const sk_backend_device *backend_device(BackendRec *be, const std::vector<std::s
 	return nullptr;
 }
 
+/* (round 96) take step i reads a table that a device with SK_DEVICE_MAPPED_LOOKUPS reads where it is: a matrix of Float32, Float16 or BFloat16 (or
+ * one cast to another of these) */
+static bool mapped_table(const sk_program *p, int32_t i)
+{
+	int32_t tb = p->steps[i].operands[0];
+	if (p->steps[tb].kind == SK_STEP_OP && p->steps[tb].op == SKOP_CAST && p->steps[tb].noperands == 1) tb = p->steps[tb].operands[0];
+	const sk_step &t = p->steps[tb];
+	return t.kind == SK_STEP_PARAM && t.ndim == 2 && (t.dtype == SK_FLOAT32 || t.dtype == SK_FLOAT16 || t.dtype == SK_BFLOAT16);
+}
+
 /* the front of p for backend be (NULL: no table to keep out, or the backend's device is host memory) */
 LookupFront *lookup_front_make(BackendRec *be, const sk_program *p, const DLManagedTensorVersioned *const *params, const std::vector<std::string> &options)
 {
@@ -2198,6 +2208,8 @@ LookupFront *lookup_front_make(BackendRec *be, const sk_program *p, const DLMana
 	if (!d || d->host_accessible) return nullptr;
 	std::vector<uint8_t> take(p->nsteps + 1, 0);
 	if (!pl_lookup_only(p, params, true, (bool *)take.data())) return nullptr;
+	if (d->flags & SK_DEVICE_MAPPED_LOOKUPS)   /* (round 96) the tables the backend reads where they are itself: no front for their takes */
+		for (uint32_t i = 0; i < p->nsteps; i++) if (take[i] && mapped_table(p, (int32_t)i)) take[i] = 0;
 	/* the program without the takes: the steps the outputs need, not through a take */
 	std::vector<bool> live(p->nsteps, false);
 	for (uint32_t k = 0; k < p->noutputs; k++) live[p->outputs[k]] = true;
@@ -2340,7 +2352,7 @@ std::string placement_lookup_words(void *plan)
 /* the tables a program looks rows up in that stay with the work, and why (round 67: explain() says where each table is): a table also read by
  * another operation (tied input and output embeddings: the output's product), indices computed in the graph, a table already on a device, or
  * the option lookup_tables: "device" */
-std::string lookup_kept_words(const sk_program *p, const DLManagedTensorVersioned *const *params, const std::string &device, bool option_device)
+std::string lookup_kept_words(const sk_program *p, const DLManagedTensorVersioned *const *params, const std::string &device, bool option_device, bool mapped)
 {
 	if (!p || !params) return "";
 	std::vector<uint8_t> take(p->nsteps + 1, 0);
@@ -2358,6 +2370,10 @@ std::string lookup_kept_words(const sk_program *p, const DLManagedTensorVersione
 		if (!t || !seen.insert(k).second) continue;
 		std::string what = tensor_what(t), why;
 		if (take[i]) {
+			if (!option_device && mapped && mapped_table(p, (int32_t)i)) {   /* (round 96) no front: the backend reads the table where it is */
+				s += "A table only looked up in (" + what + ", " + lk_bytes((double)dl_bytes(t)) + ") stays in host memory: " + device + " reads the rows each run takes where they are (the table mapped for the device; the indices may be on the device, nothing goes through the host; the option lookup_tables: \"device\" keeps it on the device).\n";
+				continue;
+			}
 			if (!option_device) continue;   /* (kept on the host: the front's words say so) */
 			why = "the option lookup_tables: \"device\" keeps it there";
 		} else {

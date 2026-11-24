@@ -1016,7 +1016,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		c->front = front.release();
 		if (be != &placer_rec && be->b.run != reference_backend.run) {   /* (round 67: for explain(), the tables that stay on the device and why) */
 			const sk_backend_device *bd = backend_device(be, options);
-			if (bd && !bd->host_accessible) c->lookup_kept = lookup_kept_words(&prog->p, prog->params.data(), bd->name, lookups_on_device(options));
+			if (bd && !bd->host_accessible) c->lookup_kept = lookup_kept_words(&prog->p, prog->params.data(), bd->name, lookups_on_device(options), (bd->flags & SK_DEVICE_MAPPED_LOOKUPS) != 0);
 		}
 		/* a CONST_PARAMS plan is shared by the graphs of the same structure and the same captured tensors (the plan cache): it holds those tensors, and
 		 * the expressions its program borrows (Prog::step_expr, read when the placer decomposes and infers sizes: another graph's call of placement()
@@ -1775,9 +1775,11 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 		if ((st = lookup_front_prepare(c->front, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), rp.fr)) != SK_OK) return st;
 		st = c->be->b.run(c->be->b.state, c->plan, rp.fr->params.data(), rp.fr->ins.data(), rp.fr->scalars.data(), outs);
 		rp.fr.reset();
-	} else
+	} else if (rp.defer && c->be->b.struct_size >= offsetof(sk_backend, run_deferred) + sizeof(c->be->b.run_deferred) && c->be->b.run_deferred)
+		st = c->be->b.run_deferred(c->be->b.state, c->plan, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), outs);
+	else
 	st = c->be->b.run(c->be->b.state, c->plan, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), outs);
-	if (st == SK_OK) { c->runs++; c->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tr).count(); }
+	if (st == SK_OK) { c->runs++; if (!rp.defer) c->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tr).count(); }   /* (a deferred run's time is not its work's) */
 	if (st == SK_E_UNSUPPORTED && !builtin) {
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "run: backend '%s' does not run this (%s); the reference backend instead\n", c->be->name.c_str(), last_error()->message);
 		for (uint32_t i = 0; i < nc; i++) outs[i] = nullptr;

@@ -526,6 +526,19 @@ final class Project implements \JsonSerializable
 function set_waiter(?callable $waiter): void {}
 /** the waiter a compute() here would call (null: none, or inside the waiter itself): for code that waits for its own stream the same way (Generator: a free slot) */
 function waiter(): ?callable {}
+/**
+ * Deferred runs (round 96): with $on, a compute() or computeInto() that runs synchronously (outside a fiber with a waiter) and whose results all stay
+ * on a device (destinations there, no host memory written) returns once the device has the run's work queued, on a backend that can (ggml-cuda);
+ * a later read or write of those tensors from the host, or a copy, waits for that run, and the device's next runs are queued behind it. A loop
+ * that feeds a result to its next run on the device (a decode step's token) then has the next run queued while this one computes. Returns the
+ * previous setting; off again at the end of the request.
+ */
+function defer_runs(bool $on): bool {}
+/**
+ * Returns when the deferred runs (defer_runs()) that write $t are done, so that reading it does not wait. In a fiber with a waiter the fiber waits
+ * (the waiter gets a stream that becomes readable then) and the thread runs the other fibers meanwhile. Nothing to wait for: returns at once.
+ */
+function ready(\Buffers\Tensor $t): void {}
 
 /** Registered backends: name => list of the devices it computes on. */
 function backends(): array {}

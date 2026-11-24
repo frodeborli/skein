@@ -135,53 +135,181 @@ extern "C" int skein_conv_slots(ggml_backend_t be, const void *x, void *pool, co
 	return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 
-// argmax as skein-std writes it, over rows of n values (round 85: about 24 passes over a batched step's logits before): one block per row, one pass.
+// argmax as skein-std writes it, over rows of n values (round 85: about 24 passes over a batched step's logits before), one pass.
 // out [3, rows] as three planes of rows: the first index of the largest (n where the row has a NaN), the first NaN's index (0: none), the first
-// index that is not NaN (0: none). Float32, exact below 2^24
-__global__ void skein_argmax_kernel(const float *x, float *out, int64_t n, int64_t rows)
+// index that is not NaN (0: none). Float32, exact below 2^24 (the caller checks n rows < 2^24, so the indices are ints).
+// (round 96) A row is split over P blocks when there are few rows (one block of 1024 threads took 99.5 us for a row of 248320 logits, the decode
+// of one sequence; vLLM's 9 us): each block reduces its part, a second kernel combines the P parts of a row in order. Deterministic either way.
+struct skein_am { float best; int bi, fnan, fnum; };
+static __device__ __forceinline__ void skein_am_add(skein_am &a, const skein_am &b)
 {
-	const int64_t row = blockIdx.x;
-	const float *xr = x + row * n;
-	float best = -INFINITY;
-	int64_t bi = INT64_MAX, fnan = INT64_MAX, fnum = INT64_MAX;
-	for (int64_t j = threadIdx.x; j < n; j += blockDim.x) {
-		const float v = xr[j];
-		if (v != v) { if (j < fnan) fnan = j; continue; }
-		if (j < fnum) fnum = j;
-		if (v > best || (v == best && j < bi)) { best = v; bi = j; }
-	}
-	__shared__ float sb[32];
-	__shared__ int64_t si[32], sn[32], sf[32];
+	if (b.best > a.best || (b.best == a.best && b.bi < a.bi)) { a.best = b.best; a.bi = b.bi; }
+	a.fnan = min(a.fnan, b.fnan); a.fnum = min(a.fnum, b.fnum);
+}
+// the block's reduction of its threads' a (blockDim.x a multiple of 32, at most 1024); the result in thread 0
+static __device__ __forceinline__ skein_am skein_am_block(skein_am a)
+{
+	__shared__ skein_am sh[32];
 	const int lane = threadIdx.x % 32, w = threadIdx.x / 32;
 	for (int o = 16; o > 0; o >>= 1) {
-		const float b2 = __shfl_xor_sync(0xffffffff, best, o);
-		const int64_t i2 = __shfl_xor_sync(0xffffffff, bi, o), n2 = __shfl_xor_sync(0xffffffff, fnan, o), f2 = __shfl_xor_sync(0xffffffff, fnum, o);
-		if (b2 > best || (b2 == best && i2 < bi)) { best = b2; bi = i2; }
-		fnan = min(fnan, n2); fnum = min(fnum, f2);
+		skein_am b{ __shfl_xor_sync(0xffffffff, a.best, o), __shfl_xor_sync(0xffffffff, a.bi, o), __shfl_xor_sync(0xffffffff, a.fnan, o), __shfl_xor_sync(0xffffffff, a.fnum, o) };
+		skein_am_add(a, b);
 	}
-	if (lane == 0) { sb[w] = best; si[w] = bi; sn[w] = fnan; sf[w] = fnum; }
+	if (lane == 0) sh[w] = a;
 	__syncthreads();
 	if (w == 0) {
-		const int nw = blockDim.x / 32;
-		best = lane < nw ? sb[lane] : -INFINITY; bi = lane < nw ? si[lane] : INT64_MAX; fnan = lane < nw ? sn[lane] : INT64_MAX; fnum = lane < nw ? sf[lane] : INT64_MAX;
+		a = lane < (int)blockDim.x / 32 ? sh[lane] : skein_am{ -INFINITY, INT_MAX, INT_MAX, INT_MAX };
 		for (int o = 16; o > 0; o >>= 1) {
-			const float b2 = __shfl_xor_sync(0xffffffff, best, o);
-			const int64_t i2 = __shfl_xor_sync(0xffffffff, bi, o), n2 = __shfl_xor_sync(0xffffffff, fnan, o), f2 = __shfl_xor_sync(0xffffffff, fnum, o);
-			if (b2 > best || (b2 == best && i2 < bi)) { best = b2; bi = i2; }
-			fnan = min(fnan, n2); fnum = min(fnum, f2);
-		}
-		if (lane == 0) {
-			out[row] = (float)(fnan != INT64_MAX ? n : bi);
-			out[rows + row] = (float)(fnan != INT64_MAX ? fnan : 0);
-			out[2 * rows + row] = (float)(fnum != INT64_MAX ? fnum : 0);
+			skein_am b{ __shfl_xor_sync(0xffffffff, a.best, o), __shfl_xor_sync(0xffffffff, a.bi, o), __shfl_xor_sync(0xffffffff, a.fnan, o), __shfl_xor_sync(0xffffffff, a.fnum, o) };
+			skein_am_add(a, b);
 		}
 	}
+	return a;
+}
+static __device__ __forceinline__ void skein_am_write(const skein_am &a, float *out, int n, int rows, int row)
+{
+	out[row] = (float)(a.fnan != INT_MAX ? n : a.bi);
+	out[rows + row] = (float)(a.fnan != INT_MAX ? a.fnan : 0);
+	out[2 * rows + row] = (float)(a.fnum != INT_MAX ? a.fnum : 0);
+}
+// part blockIdx.x of row blockIdx.y: positions [p * per, (p + 1) * per) of the row; P = gridDim.x (1: the result itself, else into part[row][P])
+__global__ void skein_argmax_kernel(const float *x, float *out, skein_am *part, int n, int rows, int per)
+{
+	const int row = blockIdx.y, p = blockIdx.x, j1 = min(n, (p + 1) * per);
+	const float *xr = x + (size_t)row * n;
+	skein_am a{ -INFINITY, INT_MAX, INT_MAX, INT_MAX };
+	for (int j = p * per + threadIdx.x; j < j1; j += blockDim.x) {
+		const float v = xr[j];
+		if (v != v) { if (j < a.fnan) a.fnan = j; continue; }
+		if (j < a.fnum) a.fnum = j;
+		if (v > a.best || a.bi == INT_MAX) { a.best = v; a.bi = j; }   // (a thread's positions rise: the first of equal values is kept; a row of -inf: its first)
+	}
+	a = skein_am_block(a);
+	if (threadIdx.x == 0) {
+		if (gridDim.x == 1) skein_am_write(a, out, n, rows, row);
+		else part[(size_t)row * gridDim.x + p] = a;
+	}
+}
+__global__ void skein_argmax_combine(const skein_am *part, float *out, int n, int rows, int P)
+{
+	const int row = blockIdx.x;
+	skein_am a{ -INFINITY, INT_MAX, INT_MAX, INT_MAX };
+	for (int p = threadIdx.x; p < P; p += blockDim.x) skein_am_add(a, part[(size_t)row * P + p]);
+	a = skein_am_block(a);
+	if (threadIdx.x == 0) skein_am_write(a, out, n, rows, row);
 }
 
 extern "C" int skein_argmax(ggml_backend_t be, const float *x, float *out, int64_t n, int64_t rows)
 {
 	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
 	ggml_cuda_set_device(ctx->device);
-	skein_argmax_kernel<<<(unsigned)rows, 1024, 0, ctx->stream()>>>(x, out, n, rows);
+	// parts of at least 4096 values a row, so that about two blocks per SM run (few rows); many rows: a block per row as before
+	const int sms = ggml_cuda_info().devices[ctx->device].nsm;
+	int P = (int)std::min<int64_t>(std::max<int64_t>(1, 2 * sms / std::max<int64_t>(rows, 1)), std::max<int64_t>(1, n / 4096));
+	const int per = (int)((n + P - 1) / P);
+	if (P == 1) {
+		skein_argmax_kernel<<<dim3(1, (unsigned)rows), 1024, 0, ctx->stream()>>>(x, out, nullptr, (int)n, (int)rows, per);
+	} else {
+		ggml_cuda_pool_alloc<skein_am> part(ctx->pool(), (size_t)(P * rows));
+		skein_argmax_kernel<<<dim3((unsigned)P, (unsigned)rows), 256, 0, ctx->stream()>>>(x, out, part.get(), (int)n, (int)rows, per);
+		skein_argmax_combine<<<(unsigned)rows, 32 * std::min(32, (P + 31) / 32), 0, ctx->stream()>>>(part.get(), out, (int)n, (int)rows, P);
+	}
+	return cudaGetLastError() == cudaSuccess ? 0 : 1;
+}
+
+// (round 96) a residual add and the RMS norm of its sum in one kernel, the sum written too (the next layer's residual): ggml-cuda's rms_norm_f32 (norm.cu)
+// with its weight, the same arithmetic in the same order (the sum as ggml's add makes it, its squares summed per thread over the same columns and
+// reduced by ggml's block_reduce, the same block sizes): the same bits as the add and the norm apart, under every numerics
+template <int block_size>
+static __global__ void skein_add_rms_norm_kernel(const float *a, const float *b, const float *w, float *sum, float *dst, const int ncols, const float eps)
+{
+	const int64_t row = blockIdx.x;
+	const int tid = threadIdx.x;
+	a += row * ncols; b += row * ncols; sum += row * ncols; dst += row * ncols;
+	float tmp = 0.0f;
+	for (int col = tid; col < ncols; col += block_size) {
+		const float xi = a[col] + b[col];
+		sum[col] = xi;
+		tmp += xi * xi;
+	}
+	extern __shared__ float s_sum[];
+	tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+	const float mean = tmp / ncols;
+	const float scale = rsqrtf(mean + eps);
+	for (int col = tid; col < ncols; col += block_size) {
+		if (w) dst[col] = scale * sum[col] * w[col];
+		else dst[col] = scale * sum[col];
+	}
+}
+
+// the same with the row's sums kept in registers (at most per values a thread): the same values in the same order, no second read of the sum
+template <int block_size, int per>
+static __global__ void skein_add_rms_norm_reg(const float *a, const float *b, const float *w, float *sum, float *dst, const int ncols, const float eps)
+{
+	const int64_t row = blockIdx.x;
+	const int tid = threadIdx.x;
+	a += row * ncols; b += row * ncols; sum += row * ncols; dst += row * ncols;
+	float xs[per];
+#pragma unroll
+	for (int q = 0; q < per; q++) { const int col = tid + q * block_size; xs[q] = col < ncols ? a[col] + b[col] : 0.0f; }
+	float tmp = 0.0f;
+#pragma unroll
+	for (int q = 0; q < per; q++) { const int col = tid + q * block_size; if (col < ncols) { sum[col] = xs[q]; tmp += xs[q] * xs[q]; } }
+	extern __shared__ float s_sum[];
+	tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+	const float mean = tmp / ncols;
+	const float scale = rsqrtf(mean + eps);
+#pragma unroll
+	for (int q = 0; q < per; q++) {
+		const int col = tid + q * block_size;
+		if (col < ncols) dst[col] = w ? scale * xs[q] * w[col] : scale * xs[q];
+	}
+}
+
+/* (round 96) dst[r][i] = x[r][idx[r][i]]: topk()'s values (ggml's get_rows over rows of one value: a block of 256 threads per value, 0.9 ms for a
+ * row of 248320) */
+static __global__ void skein_gather_rows_kernel(const float *x, const int32_t *idx, float *dst, const int64_t len, const int64_t k, const int64_t n)
+{
+	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+	if (i >= n) return;
+	const int64_t r = i / k;
+	dst[i] = x[r * len + idx[i]];
+}
+
+extern "C" int skein_gather_rows(ggml_backend_t be, const float *x, const int32_t *idx, float *dst, int64_t len, int64_t k, int64_t rows)
+{
+	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
+	ggml_cuda_set_device(ctx->device);
+	const int64_t n = k * rows;
+	if (n > 0) skein_gather_rows_kernel<<<(unsigned)((n + 255) / 256), 256, 0, ctx->stream()>>>(x, idx, dst, len, k, n);
+	return cudaGetLastError() == cudaSuccess ? 0 : 1;
+}
+
+/* (round 96) dst[i] = c[i] != 0 ? a[i] : b[i], an operand of one value read for every i (where(): ggml has no select; the plugin's pairs and
+ * get_rows read one value a row, 0.43 ms for 248320) */
+static __global__ void skein_select_kernel(const float *c, const float *a, const float *b, float *dst, const int64_t n, const bool c1, const bool a1, const bool b1)
+{
+	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+	if (i >= n) return;
+	dst[i] = c[c1 ? 0 : i] != 0.0f ? a[a1 ? 0 : i] : b[b1 ? 0 : i];
+}
+
+extern "C" int skein_select(ggml_backend_t be, const float *c, const float *a, const float *b, float *dst, int64_t n, int c1, int a1, int b1)
+{
+	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
+	ggml_cuda_set_device(ctx->device);
+	if (n > 0) skein_select_kernel<<<(unsigned)((n + 255) / 256), 256, 0, ctx->stream()>>>(c, a, b, dst, n, c1, a1, b1);
+	return cudaGetLastError() == cudaSuccess ? 0 : 1;
+}
+
+extern "C" int skein_add_rms_norm(ggml_backend_t be, const float *a, const float *b, const float *w, float *sum, float *dst, int64_t ncols, int64_t rows, float eps)
+{
+	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
+	ggml_cuda_set_device(ctx->device);
+	const size_t sh = 32 * sizeof(float);
+	cudaStream_t st = ctx->stream();
+	if (ncols < 1024) skein_add_rms_norm_reg<256, 4><<<(unsigned)rows, 256, sh, st>>>(a, b, w, sum, dst, (int)ncols, eps);   /* (ncols < 1024: at most 4 a thread) */
+	else if (ncols <= 8 * 1024) skein_add_rms_norm_reg<1024, 8><<<(unsigned)rows, 1024, sh, st>>>(a, b, w, sum, dst, (int)ncols, eps);
+	else skein_add_rms_norm_kernel<1024><<<(unsigned)rows, 1024, sh, st>>>(a, b, w, sum, dst, (int)ncols, eps);
 	return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }

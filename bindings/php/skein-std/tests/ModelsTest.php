@@ -417,7 +417,8 @@ t('round 67: a language model\'s token embedding, a table the step graph only lo
                 check(str_contains($ex['host'], "(128 x 64 Float32, 32.0 KB) is on") && str_contains($ex['host'], 'with the work: the graph also reads it in a'), "$name on $at: explain() says why the tied table stays\n" . $ex['host']);
                 if ($mem['device'] > 0) check($mem['device'] === $mem['host'], "$name on $at: tied, the same weights on the device ({$mem['host']}, {$mem['device']})");
             } else {
-                check(preg_match('/A table only looked up in \(128 x 64 Float32, 32\.0 KB\) stays in host memory.*Measured over (\d+) runs: ([\d.]+) rows/', $ex['host'], $mm) === 1, "$name on $at: explain() names the table in host memory and its rate\n" . $ex['host']);
+                // (round 96) a device that reads host memory mapped (ggml-cuda) takes the rows where they are: no lookup on the host, so no rate
+                check(preg_match('/A table only looked up in \(128 x 64 Float32, 32\.0 KB\) stays in host memory(.*Measured over (\d+) runs: ([\d.]+) rows|: \S+ reads the rows each run takes where they are \(the table mapped for the device)/', $ex['host']) === 1, "$name on $at: explain() names the table in host memory, and its rate or that the device reads it mapped\n" . $ex['host']);
                 check(str_contains($ex['device'], '(128 x 64 Float32, 32.0 KB) is on') && str_contains($ex['device'], 'the option lookup_tables: "device" keeps it there'), "$name on $at: lookup_tables: \"device\" in explain()\n" . $ex['device']);
                 if ($mem['device'] > 0) check($mem['device'] - $mem['host'] === $bytes, "$name on $at: the device holds the table's $bytes bytes less: " . ($mem['device'] - $mem['host']));
             }

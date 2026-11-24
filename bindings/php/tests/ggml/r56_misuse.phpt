@@ -34,7 +34,8 @@ $late = '/computed in the graph is out of range.*results are not valid/';
 check('take() at computed indices out of range', [new Take($X, new Add($i2, 5), 1)], ['x' => $x23, 'i' => L([0, 1], [2])], $late);
 check('take() at computed indices below the axis', [new Take($X, new Sub($i2, 9), 1)], ['x' => $x23, 'i' => L([0, 1], [2])], $late);
 check('take() at computed indices in range', [new Take($X, new Add($i2, 1), 1)], ['x' => $x23, 'i' => L([0, 1], [2])]);
-check('take() of an axis of 1 at a computed index 3', [new Take(new Input('y', DType::Float32, [1, 3]), new Add(new Input('j', DType::Int64, [1]), 3), 0)], ['y' => F([1, 2, 3], [1, 3]), 'j' => L([0], [1])], $late);
+// (round 96) one index computed from a host input and a scalar: computed and checked on the host before the run (no guard to read back after it)
+check('take() of an axis of 1 at a computed index 3', [new Take(new Input('y', DType::Float32, [1, 3]), new Add(new Input('j', DType::Int64, [1]), 3), 0)], ['y' => F([1, 2, 3], [1, 3]), 'j' => L([0], [1])], '/computed in the graph is out of range for an axis of 1 \(index 3, computed on the host before the run: nothing ran\)/');
 /* round 57: indices of a known range (arange, topk's, constants and sums of them) are not guarded, unless out of range; one guard per index
  * however many read it; more than 64 indices are counted in the graph, fewer read back as they are */
 check('take() at arange() + 1, out of range', [new Take($X, new Add(new Arange(0, 3, 1, DType::Int64), 1), 1)], ['x' => $x23], $late);

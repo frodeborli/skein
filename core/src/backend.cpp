@@ -319,6 +319,24 @@ SK_API sk_status sk_transfer(sk_context *ctx, const DLManagedTensorVersioned *sr
 	return fail(SK_E_UNSUPPORTED, "No backend can move this tensor (on %s) to the host", device_name_of(src->dl_tensor.device).c_str());
 }
 
+SK_API sk_status sk_tensor_ready(sk_context *ctx, const DLManagedTensorVersioned *t, sk_waitable *out)
+{
+	(void)ctx;
+	if (!t || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_tensor_ready(): NULL argument");
+	out->handle = -1; out->kind = 0;
+	if (device_is_host(t->dl_tensor.device)) return SK_OK;
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *r = backend_at(i);
+		if (r->b.struct_size < offsetof(sk_backend, tensor_ready) + sizeof r->b.tensor_ready || !r->b.tensor_ready) continue;
+		int64_t fd = -1;
+		sk_status st = r->b.tensor_ready(r->b.state, t->dl_tensor.data, &fd);
+		if (st == SK_E_UNSUPPORTED) continue;
+		out->handle = fd;
+		return st;
+	}
+	return SK_OK;
+}
+
 SK_API sk_status sk_copy(sk_context *ctx, DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src)
 {
 	if (!dst || !src) return fail(SK_E_INVALID_ARGUMENT, "sk_copy(): NULL argument");

@@ -328,6 +328,7 @@ typedef struct {
 	                                    * before it hands them over, so they count twice, as state and as values alive until the stage ends */
 	uint32_t nops;                     /* its operations */
 	uint64_t named;                    /* the largest value of a weight's or a training state's size (a training step's gradients and an optimizer's new state; training state: an input given back as an output of its size) */
+	uint64_t fused;                    /* (round 96) four times the largest add whose rms_norm a backend may fuse with it (a margin: sacc_add()) */
 	uint64_t exec;                     /* the most bytes alive while one of its operations runs: what goes into it and is still needed, the result it
 	                                    * makes, and the results made so far */
 	uint64_t acts;                     /* 2 * maxstep + the bytes that cross out of it */
@@ -346,7 +347,7 @@ static void sacc_reset(sacc *a, const sk_program *p)
 {
 	memset(a->param_in, 0, p->nparams + p->nsteps + 1);
 	memset(a->input_in, 0, p->ninputs + 1);
-	a->weights = a->state = a->maxstep = a->acts = a->peak = a->outs = a->exec = a->named = 0;
+	a->weights = a->state = a->maxstep = a->acts = a->peak = a->outs = a->exec = a->named = a->fused = 0;
 	a->nops = 0;
 }
 
@@ -412,7 +413,20 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 			a->state += step_bytes(c, o, true);
 		}
 	}
-	{ uint64_t e = c->cross_max[q] + c->bytes_max[q] + a->outs + bf16_staging(c, s, q); if (e > a->exec) a->exec = e; }
+	{
+		uint64_t e = c->cross_max[q] + c->bytes_max[q] + a->outs + bf16_staging(c, s, q);
+		/* (round 96) an rms_norm of a Float32 add, computed with it in one operation (the ggml plugin's add_norm, not in place: ggml computes an add
+		 * or a norm in its operand's memory, not an own operation): the add's two operands are read then too, besides the sum and the norm */
+		/* (round 96) an rms_norm of a Float32 add, which a backend may compute with it in one operation (the ggml plugin's add_norm): its result
+		 * holds the sum and the norm, twice the add, and is not made in an operand's memory as ggml makes an add or a norm: while it runs, the
+		 * add's two operands, the sum and the norm are held at once (four times the add). The largest such counted as a margin of the stage */
+		if (s->kind == SK_STEP_OP && s->op == SKOP_RMS_NORM && s->noperands >= 1 && s->dtype == SK_FLOAT32) {
+			const sk_step *xs = &p->steps[s->operands[0]];
+			int32_t px = c->step_pos[s->operands[0]];
+			if (xs->kind == SK_STEP_OP && xs->op == SKOP_ADD && xs->dtype == SK_FLOAT32 && px >= 0 && 4 * c->bytes_max[px] > a->fused) a->fused = 4 * c->bytes_max[px];
+		}
+		if (e > a->exec) a->exec = e;
+	}
 	if (c->bytes_max[q] > a->named && param_sized(c, s)) a->named = c->bytes_max[q];
 	if (is_output[slot] || c->to_off[slot]) { a->state += c->bytes_max[q]; a->outs += c->bytes_max[q]; }
 	if (c->out_res) { a->state += c->out_res[slot]; a->outs += c->out_res[slot]; }
@@ -434,7 +448,7 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 static uint64_t sacc_acts(const sacc *a, const pctx *c, uint32_t end_cut)
 {
 	uint64_t live = a->peak > c->cross_max[end_cut] + a->outs ? a->peak : c->cross_max[end_cut] + a->outs;
-	return (a->exec > live ? a->exec : live) + SK_PLACE_MARGIN_LARGEST * a->maxstep + SK_PLACE_MARGIN_PARAM_SIZED * a->named + (uint64_t)SK_PLACE_MARGIN_PER_OP * a->nops;
+	return (a->exec > live ? a->exec : live) + a->fused + SK_PLACE_MARGIN_LARGEST * a->maxstep + SK_PLACE_MARGIN_PARAM_SIZED * a->named + (uint64_t)SK_PLACE_MARGIN_PER_OP * a->nops;
 }
 static uint64_t sacc_total(const sacc *a, const pctx *c, uint32_t end_cut) { return a->weights + a->state + sacc_acts(a, c, end_cut); }
 

@@ -234,6 +234,7 @@ struct RunPrep {
 	std::vector<const DLManagedTensorVersioned *> params;
 	std::vector<const char *> names;           /* requested output names, for messages (the graph's strings) */
 	std::shared_ptr<struct FrontRun> fr;       /* a run through a lookup front: the backend's arrays and the rows looked up (held until the run completes) */
+	bool defer = false;                        /* (round 96) SK_RUN_DEFER: the backend's run_deferred */
 };
 const BatchInfo &batch_info(sk_graph *g);
 bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens = nullptr, int stage = 0, const char *device = nullptr);
@@ -302,6 +303,6 @@ std::string lookup_front_json(const LookupFront *f);
 bool lookups_on_device(const std::vector<std::string> &options);
 std::string placement_lookup_words(void *plan);
 const sk_backend_device *backend_device(BackendRec *be, const std::vector<std::string> &options);
-std::string lookup_kept_words(const sk_program *p, const DLManagedTensorVersioned *const *params, const std::string &device, bool option_device);   /* the tables that stay with the work, and why */   /* a placed plan's tables looked up on the host, measured */
+std::string lookup_kept_words(const sk_program *p, const DLManagedTensorVersioned *const *params, const std::string &device, bool option_device, bool mapped = false);   /* the tables that stay with the work, and why */   /* a placed plan's tables looked up on the host, measured */
 
 } // namespace sk

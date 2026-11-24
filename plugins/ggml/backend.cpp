@@ -59,6 +59,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <map>
+#include <fcntl.h>
 #include <array>
 #include <memory>
 #include <mutex>
@@ -329,7 +330,18 @@ struct GT {
 	int layout = 0;   /* LAYOUT_HEADS_T: a [.., d, d] state held with each d x d matrix transposed (ggml_gated_delta_net's order); 0: as its shape says */
 	bool away = false;              /* moved to host memory (g_tensor_reside(), a project's idle state): its bytes in `kept`, no device buffer; the next */
 	std::vector<uint8_t> kept;      /* use of it (gt_of()) brings it back */
+	/* (round 96) a run whose results all stay on the device returns once its work is queued (run_plan(), defer): the tensors it reads and writes
+	 * hold its event, and whatever touches them outside the device's queue (a read or write from the host, a copy, freeing them) waits for that
+	 * event first (gt_wait()); the device's own later runs are queued after it anyway */
+	std::shared_ptr<struct GEv> ev, ev_r;   /* (the last deferred run that writes it; one that only reads it: a host read waits for the first, a write for both) */
+	/* (round 96) the values a run wrote here lie in [rlo, rhi] (what the plan proves of its output: libskein's ranges, the argmax rule), so that a
+	 * later run that takes rows by them need not read them back to check them (which would wait for the run that writes them) */
+	bool ranged = false;
+	int64_t rlo = 0, rhi = 0;
 };
+struct GEv { ggml_backend_event_t e = nullptr; ~GEv() { if (e) ggml_backend_event_free(e); } };
+void gt_wait_w(GT *g) { if (g && g->ev) { std::shared_ptr<GEv> e = std::move(g->ev); ggml_backend_event_synchronize(e->e); } }   /* (before reading it) */
+void gt_wait(GT *g) { gt_wait_w(g); if (g && g->ev_r) { std::shared_ptr<GEv> e = std::move(g->ev_r); ggml_backend_event_synchronize(e->e); } }   /* (before writing or freeing it) */
 enum { LAYOUT_PLAIN = 0, LAYOUT_HEADS_T = 1 };
 
 /* the live device tensors: a DLPack tensor of ggml memory has the GT as its data pointer (ggml's device addresses are not unique across buffers), so a
@@ -347,6 +359,7 @@ void gt_deleter(DLManagedTensorVersioned *m)
 {
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	GT *g = (GT *)m->manager_ctx;
+	gt_wait(g);   /* (a run in flight reads or writes it) */
 	{
 		std::lock_guard<std::mutex> lk(gt_mu);
 		gt_live.erase(g);
@@ -456,6 +469,39 @@ bool gt_home(GT *g)
 
 /* projects (step 7): a device tensor (its DLPack data pointer: the GT) moved to host memory and its device buffer freed, or brought back.
  * *bytes: what moved. SK_E_UNSUPPORTED: not a device tensor of this plugin, or one whose memory is the host's already */
+/* (round 96) tensor_ready: a pipe written when the run that last wrote the tensor is done (one thread waits for the events, in order) */
+struct ReadyQ { std::mutex mu; std::condition_variable cv; std::deque<std::pair<std::shared_ptr<GEv>, int>> q; bool started = false; };
+ReadyQ &ready_q = *new ReadyQ;   /* (never destroyed: its thread waits on cv until the process ends; a static's destructor at exit hung the exit) */
+sk_status g_tensor_ready(void *, const void *data, int64_t *fd)
+{
+	*fd = -1;
+	{ std::lock_guard<std::mutex> lk(gt_mu); if (!gt_live.count(data)) return SK_E_UNSUPPORTED; }
+	std::shared_ptr<GEv> ev;
+	{ std::lock_guard<std::recursive_mutex> lk(g_mu); ev = ((GT *)data)->ev; }
+	if (!ev) return SK_OK;
+	int pp[2];
+	if (pipe(pp) != 0) return SK_OK;   /* (no waitable: the read waits) */
+	for (int q = 0; q < 2; q++) { fcntl(pp[q], F_SETFL, fcntl(pp[q], F_GETFL) | O_NONBLOCK); fcntl(pp[q], F_SETFD, FD_CLOEXEC); }
+	int e = pp[0], mine = pp[1];
+	std::lock_guard<std::mutex> lk(ready_q.mu);
+	if (!ready_q.started) {
+		ready_q.started = true;
+		std::thread([] {
+			for (;;) {
+				std::pair<std::shared_ptr<GEv>, int> w;
+				{ std::unique_lock<std::mutex> l(ready_q.mu); ready_q.cv.wait(l, [] { return !ready_q.q.empty(); }); w = std::move(ready_q.q.front()); ready_q.q.pop_front(); }
+				ggml_backend_event_synchronize(w.first->e);
+				char one = 'x'; ssize_t r = write(w.second, &one, 1); (void)r;
+				close(w.second);
+			}
+		}).detach();
+	}
+	ready_q.q.push_back({ ev, mine });
+	ready_q.cv.notify_one();
+	*fd = e;
+	return SK_OK;
+}
+
 sk_status g_tensor_reside(void *, const void *data, int where, uint64_t *bytes)
 {
 	if (bytes) *bytes = 0;
@@ -464,6 +510,7 @@ sk_status g_tensor_reside(void *, const void *data, int where, uint64_t *bytes)
 	if (g->dev < 0 || g->dev >= (int)devs.size() || devs[g->dev].unified) return SK_E_UNSUPPORTED;
 	DevLock dl(g->dev);
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
+	gt_wait(g);
 	if (where == SK_RESIDE_DEVICE) {
 		size_t n = g->kept.size();
 		if (!gt_home(g)) return fail(SK_E_OUT_OF_MEMORY, "ggml: no memory on %s to bring a state back (%zu bytes)", devs[g->dev].name.c_str(), n);
@@ -608,7 +655,7 @@ struct Val { ggml_tensor *t = nullptr; int dt = -1; };
 struct Plan;
 
 /* how a result is written: a value of the graph (copied into the destination), or the memory of a bound input that the graph updated in place */
-struct OutSpec { int32_t step; ggml_tensor *t = nullptr; int dt = -1; int alias_input = -1; int layout = 0; ggml_tensor *into = nullptr; int32_t into_flags = 0; bool no_into = false; /* (round 84: a state computed in place as ggml's copy into this view; the node's flags before) */ };
+struct OutSpec { int32_t step; ggml_tensor *t = nullptr; int dt = -1; int alias_input = -1; int layout = 0; ggml_tensor *into = nullptr; int32_t into_flags = 0; bool no_into = false; bool ranged = false; int64_t rlo = 0, rhi = 0; int32_t range_k = -1; /* (round 96: Tr::out_range()) */ /* (round 84: a state computed in place as ggml's copy into this view; the node's flags before) */ };
 
 /* an input leaf bound per run: the program input index, its leaf, how it arrives */
 /* the graphs' own memory (activations), one per device for every plan: the plans run one at a time (g_mu), so they share it, as large as the largest
@@ -629,6 +676,7 @@ struct InSpec { int32_t step; int index; ggml_tensor *leaf = nullptr; int dt = -
 
 /* host-made inputs (positions, masks) computed from a program input before each run */
 int64_t attr_i(const sk_step &s, const char *n, int64_t d);
+double attr_f(const sk_step &s, const char *n, double d);
 
 struct Aux { int kind; int32_t pos_step; bool filled = false; ggml_tensor *t = nullptr; int64_t T = 0, MAX = 0, pad = 0, window = 0; int32_t slot_step = -1; int64_t B = 1, hk = 1, row = -1; bool bypos = false; };
 enum { AUX_ROWS, AUX_MASK, AUX_POS32, AUX_SLOT_ROWS, AUX_SLOT_MASK, AUX_SLOT_IDX, AUX_CAUSAL, AUX_SLOT_POS };   /* (AUX_SLOT_POS: I32 [B][2], slot and position a row: the own decode attention) */   /* (AUX_CAUSAL: attention's causal mask, filled once) */   /* (AUX_POS32: positions p .. p + T - 1 as an I32 leaf, what ggml's ROPE and its fusions want;
@@ -683,6 +731,8 @@ void plan_gone(Plan *pl);   /* (the weight memory it reads forgets it) */
 
 #ifdef SKEIN_GGML_CUDA_KERNELS
 extern "C" void skein_graph_free(void *exec);   /* (run_graph.cu) */
+extern "C" int skein_host_map(const void *p, size_t n);
+extern "C" void skein_host_unmap(const void *p, size_t n);
 #endif
 struct Plan {
 	int dev = -1;
@@ -702,8 +752,10 @@ struct Plan {
 	                                         * (docs/design/quant-matvec.md: the round-91 kernel tables; the tensor cores win from 2 rows on the 27B's shapes) */
 	int64_t f16_gemm_rows = 0;              /* option f16_gemm_rows=<n>: ggml-cuda, a Float16 weight times n rows or more as one cuBLAS product of the activation
 	                                         * rounded to Float16, summed in Float32 (gemm_f16.cu), where the product's precision allows it ('high'); 0: never */
-	void *rg_exec = nullptr;                /* (round 88, SKEIN_GGML_RUN_GRAPHS=1) the run as one CUDA graph (run_graph.cu), made for the run whose key is rg_key */
-	uint64_t rg_key = 0, rg_seen = 0;       /* (rg_seen: the key of the last run computed directly: a run of the same key again is captured) */
+	void *rg_exec[2] = { nullptr, nullptr };   /* (round 88, SKEIN_GGML_RUN_GRAPHS=1) the run as one CUDA graph (run_graph.cu), made for the run whose key is rg_key; (round 96)
+	                                            * two: a decode loop whose token goes from one device tensor to another and back alternates two keys */
+	uint64_t rg_key[2] = { 0, 0 }, rg_seen[2] = { 0, 0 };   /* (rg_seen: the keys of the last runs computed directly: a run of such a key again is captured) */
+	int rg_last = 0;                        /* the graph launched last (the other one is replaced by a new capture) */
 	int rg_ok = -1;                         /* whether the plan can be captured (-1: not decided yet; 0 after a capture that failed) */
 	bool run_graph = true;                  /* (round 91) option run_graph=off: a plan with own nodes on ggml-cuda is not captured whole (without
 	                                         * SKEIN_GGML_RUN_GRAPHS=1, which captures every plan); on: its run is one CUDA graph, ggml's own graphs off for its parts */
@@ -723,6 +775,11 @@ struct Plan {
 	bool own_ops = false;                   /* the graph has nodes the plugin runs itself (own_op) */
 	std::unordered_map<const ggml_tensor *, uint32_t> made;   /* the graph's tensors: the place of the step that made them in the order the program was written (sk_step.made) */
 	bool host_mem = false;                  /* the device computes in host memory (ggml-cpu): it reads a host input where it is */
+	bool add_norm = true;                   /* (round 96) Tr::add_norm(); option add_norm=off: the add and the norm apart */
+	bool map_lookups = false;               /* (round 96) tables only looked up in are read where they are in host memory, mapped for the device (ggml-cuda) */
+	ggml_context *mctx = nullptr;           /* those tables' tensors, their buffers (the host's memory) and the ranges mapped for them */
+	std::vector<ggml_backend_buffer_t> mbufs;
+	std::vector<std::pair<const void *, size_t>> hmaps;
 	bool allocated = false;                 /* the graph's memory as the last run allocated it */
 	std::vector<ggml_tensor *> last_bound;  /* the tensors that run bound to memory of their own */
 	ggml_backend_t be = nullptr;
@@ -769,6 +826,11 @@ struct Plan {
 	std::vector<std::pair<int32_t, int64_t>> index_checks;   /* take()'s indices given as inputs: the step, the axis's length; the ones in host memory are
 	                                                          * checked before each run (ggml's get_rows reads out of range, or aborts the process) */
 	std::vector<SlotReset> slot_resets;
+	/* (round 96) indices of one element computed from shapes, scalars and host inputs only (a decode step's last token, t - 1, with t a run-time size):
+	 * computed on the host and checked before each run, not guarded in the graph (a guard's flag is read back after the run, which a run whose results
+	 * stay on the device would wait for). step, valid range, the operation's name, the axis's length */
+	struct ScalarCheck { int32_t step; int64_t lo, hi; std::string fn; int64_t dim; };
+	std::vector<ScalarCheck> scalar_checks;
 	std::vector<std::pair<int32_t, HostFill>> wdata;   /* weights made on the host: written and uploaded one at a time after allocation */
 	std::vector<std::pair<int32_t, ggml_tensor *>> wparams;        /* params uploaded as they are */
 	std::map<ggml_tensor *, std::string> wkey;   /* weights that other plans may have made already: what they are made of (a captured tensor, how) */
@@ -779,8 +841,11 @@ struct Plan {
 	{
 		plan_gone(this);
 #ifdef SKEIN_GGML_CUDA_KERNELS
-		skein_graph_free(rg_exec);
+		skein_graph_free(rg_exec[0]); skein_graph_free(rg_exec[1]);
+		for (auto &m : hmaps) skein_host_unmap(m.first, m.second);
 #endif
+		for (ggml_backend_buffer_t b : mbufs) ggml_backend_buffer_free(b);
+		if (mctx) ggml_free(mctx);
 		if (alloc && alloc->last == this) alloc->last = nullptr;   /* (a later plan at this address is not this one) */
 		if (ibuf) ggml_backend_buffer_free(ibuf);
 		if (gctx) ggml_free(gctx);
@@ -853,6 +918,9 @@ int skein_capture_end(ggml_backend_t be, bool ok, void **exec);
 int skein_graph_launch(ggml_backend_t be, void *exec);
 void skein_graph_free(void *exec);
 int skein_argmax(ggml_backend_t be, const float *x, float *out, int64_t n, int64_t rows);
+int skein_add_rms_norm(ggml_backend_t be, const float *a, const float *b, const float *w, float *sum, float *dst, int64_t ncols, int64_t rows, float eps);
+int skein_gather_rows(ggml_backend_t be, const float *x, const int32_t *idx, float *dst, int64_t len, int64_t k, int64_t rows);
+int skein_select(ggml_backend_t be, const float *c, const float *a, const float *b, float *dst, int64_t n, int c1, int a1, int b1);
 int skein_attn_decode(ggml_backend_t be, const float *q, const void *k, const void *v, const int32_t *sp, float *out, int B, int T, int H, int Hk, int D,
                       int64_t MAX, int64_t s_slot, int64_t s_pos, int64_t s_head, bool f16, float scale, int window);
 int skein_conv_slots(ggml_backend_t be, const void *x, void *pool, const int32_t *slots, const float *w, float *dst, int f16, int silu, int64_t C, int64_t K, int64_t B);
@@ -881,6 +949,11 @@ char gdn_slots_own;
 char conv_slots_own[2];   /* (userdata &conv_slots_own[silu]: y through ggml's silu) */
 /* the own operation of argmax (gdn_slots.cu, skein_argmax): src x [n, rows] (Float32, contiguous); the result [rows, 3] (Tr::argmax) */
 char argmax_own_op;
+static_assert(sizeof(ggml_custom_op_params) <= 56 && GGML_MAX_OP_PARAMS >= 60, "add_norm_own's eps after ggml's custom parameters");
+char select_own;   /* (round 96) srcs c, a, b (Float32, each n values or one): [n], c != 0 ? a : b (where() on ggml-cuda, from 65536 values) */
+char gather_own;   /* (round 96) srcs x [len, rows] (Float32), idx [k, rows] (Int32): [1, k, rows], x's values at idx per row (topk()'s values on ggml-cuda) */
+char add_norm_own;   /* (round 96) srcs a, b [H, rows] (Float32), the weight [H] or none: [H, rows, 2], the sum a + b and rms_norm(sum) * weight (gdn_slots.cu,
+                      * skein_add_rms_norm); eps at op_params + 56 */
 char gemm_f16_own;   /* (round 87) a Float16 weight times many rows as one tensor-core product, summed in Float32 (gemm_f16.cu) */
 /* (round 91) the own operation of a 4-bit AWQ product (awq.cu, qmv_awq.cuh): srcs x [K, rows] (Float32), the weight's device copy (I8, its layout);
  * userdata &awq_own[det][mv_rows][q8]: the tensor-core kernel's K slices added in order, the rows up to which the mat-vec runs, whether the
@@ -1291,6 +1364,15 @@ struct Tr {
 	ggml_tensor *select(ggml_tensor *c, ggml_tensor *a, ggml_tensor *b, const int64_t ne[4])
 	{
 		int64_t n = ne[0] * ne[1] * ne[2] * ne[3], len = 1;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (cuda && !check && n >= 65536) {   /* (round 96) one kernel: an operand of n values (broadcast ones made so) or of one */
+			auto op = [&](ggml_tensor *x) { ggml_tensor *f = ggml_nelements(x) == 1 ? f32(x) : full_f32(x, ne); return ggml_reshape_1d(g, cont(f), ggml_nelements(f)); };
+			ggml_tensor *args[3] = { op(c), op(a), op(b) };
+			ggml_tensor *f = ggml_custom_4d(g, GGML_TYPE_F32, n, 1, 1, 1, args, 3, own_op_cpu, 1, &select_own);
+			pl->own_ops = true;
+			return ggml_reshape_4d(g, f, ne[0], ne[1], ne[2], ne[3]);
+		}
+#endif
 		int j = 0;
 		while (j < 4 && c->ne[j] == 1) len *= ne[j++];
 		int64_t rows = n / len, cne[4] = { 1, 1, 1, 1 };
@@ -1387,10 +1469,34 @@ struct Tr {
 	 * reference's take; get_rows would read out of bounds), except where they cannot be negative (topk's, an arange from 0 up) */
 	/* the values step k can hold, when the program says (an integer interval): arange, topk's indices (of its axis), a constant, and what passes
 	 * them on (reshapes, casts to an integer, broadcasts, slices, where of two such, + and - of two such). An index from such a source needs no guard */
+	/* (round 96) step k holds no NaN, provably: where(a == a, a, v) (NaN replaced) with v not NaN, a FULL of a value that is not NaN, and their
+	 * reshapes, slices, casts and pads of a value that is not NaN (topk() needs no NaN flag for it: the device sampler's sort) */
+	bool no_nan(int32_t k, int depth = 0)
+	{
+		if (k < 0 || depth > 12) return false;
+		const sk_step &s = p->steps[k];
+		if (s.kind != SK_STEP_OP) return false;
+		switch (s.op) {
+		case SKOP_FULL: return !is_floatish(s.dtype) || !std::isnan(s.fv);
+		case SKOP_PAD: return (!is_floatish(s.dtype) || !std::isnan(s.fv)) && no_nan(s.operands[0], depth + 1);
+		case SKOP_RESHAPE: case SKOP_CONTIGUOUS: case SKOP_BROADCAST_TO: case SKOP_SLICE: case SKOP_PERMUTE_DIMS: case SKOP_FLIP: case SKOP_CAST:
+		case SKOP_MAX: case SKOP_TOPK_VALUES:
+			return !is_floatish(p->steps[s.operands[0]].dtype) || no_nan(s.operands[0], depth + 1);
+		case SKOP_WHERE: {
+			if (no_nan(s.operands[1], depth + 1) && no_nan(s.operands[2], depth + 1)) return true;
+			const sk_step &c = p->steps[s.operands[0]];
+			return c.kind == SK_STEP_OP && c.op == SKOP_EQUAL && c.noperands == 2 && c.operands[0] == c.operands[1] && c.operands[0] == s.operands[1]
+				&& no_nan(s.operands[2], depth + 1);
+		}
+		default: return false;
+		}
+	}
+
 	bool range_of(int32_t k, int64_t &lo, int64_t &hi, int depth = 0)
 	{
 		if (k < 0 || depth > 12) return false;
 		const sk_step &s = p->steps[k];
+		if (s.has_range == 1) { lo = s.lo; hi = s.hi; return true; }   /* (round 96: libskein's analysis, e.g. counts, sums of Bool casts, minimums) */
 		if (s.kind != SK_STEP_OP) return false;
 		int64_t a0, a1, b0, b1;
 		switch (s.op) {
@@ -1419,6 +1525,110 @@ struct Tr {
 			return true;
 		default: return false;
 		}
+	}
+	/* (round 96) tables only looked up in (every reader a take() of rows, the table itself or through one cast to a float dtype): read where they
+	 * are in host memory, mapped for the device, the rows gathered there by the indices, wherever those are (with token ids on the device, a decode
+	 * step needs nothing from the host). Where the device cannot map host memory, or with the option lookup_tables "device": uploaded as before.
+	 * lookup[k]: 1 for such a table, 2 for its cast */
+	std::vector<int8_t> lookup;
+	std::map<int32_t, ggml_tensor *> mapped_tabs;
+	ggml_tensor *mapped(int32_t k)
+	{
+		auto it = mapped_tabs.find(k);
+		if (it != mapped_tabs.end()) return it->second;
+		const sk_step &x = p->steps[k];
+		if (!pl->mctx) { ggml_init_params mp = { 64 * ggml_tensor_overhead(), nullptr, true }; pl->mctx = ggml_init(mp); }
+		ggml_tensor *t = ggml_new_tensor_2d(pl->mctx, gtype(x.dtype), x.dims[1], x.dims[0]);
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (!check) {
+			const uint8_t *b = param_bytes(p, k);
+			const size_t n = ggml_nbytes(t);
+			if (!b || skein_host_map(b, n) != 0) return mapped_tabs[k] = nullptr;   /* (not mapped: uploaded as any weight) */
+			pl->hmaps.push_back({ b, n });
+			const uint8_t *base = (const uint8_t *)((uintptr_t)b & ~(uintptr_t)63);   /* (a buffer starts aligned: the table where it is, inside it) */
+			ggml_backend_buffer_t hb = ggml_backend_cpu_buffer_from_ptr((void *)base, n + (size_t)(b - base));
+			pl->mbufs.push_back(hb);
+			t->data = (void *)b; t->buffer = hb;
+		}
+#endif
+		return mapped_tabs[k] = t;
+	}
+	void find_lookups()
+	{
+		lookup.assign(p->nsteps, 0);
+		if (!pl->map_lookups) return;
+		std::vector<std::vector<std::pair<int32_t, uint32_t>>> rd(p->nsteps);   /* per step: its readers, and the operand it is of each */
+		for (uint32_t i = 0; i < p->nsteps; i++) for (uint32_t j = 0; j < p->steps[i].noperands; j++) if (p->steps[i].operands[j] >= 0) rd[p->steps[i].operands[j]].push_back({ (int32_t)i, j });
+		std::vector<bool> out(p->nsteps, false);
+		for (uint32_t k = 0; k < p->noutputs; k++) out[p->outputs[k]] = true;
+		auto from_input = [&](int32_t q) {   /* (the indices an input's, as libskein's rule for a table kept in host memory has them: placement.cpp) */
+			while (p->steps[q].kind == SK_STEP_OP && p->steps[q].op == SKOP_RESHAPE) q = p->steps[q].operands[0];
+			return p->steps[q].kind == SK_STEP_INPUT;
+		};
+		auto a_take = [&](int32_t r, uint32_t j) { const sk_step &t = p->steps[r]; return t.kind == SK_STEP_OP && t.op == SKOP_TAKE && j == 0 && t.niv >= 1 && t.iv[0] == 0 && from_input(t.operands[1]); };
+		auto rows_only = [&](int32_t x) {
+			if (out[x] || rd[x].empty()) return false;
+			for (auto &r : rd[x]) if (!a_take(r.first, r.second)) return false;
+			return true;
+		};
+		for (uint32_t k = 0; k < p->nsteps; k++) {
+			const sk_step &x = p->steps[k];
+			if (x.kind != SK_STEP_PARAM || x.ndim != 2 || x.dims[0] <= 0 || x.dims[1] <= 0 || (x.dtype != SK_FLOAT32 && x.dtype != SK_FLOAT16 && x.dtype != SK_BFLOAT16)) continue;
+			if (x.dims[0] > (int64_t(1) << 24)) continue;   /* (rows indexed in Float32 by a guard: exact to 2^24) */
+			if (!check && !param_bytes(p, k)) continue;
+			bool ok = !out[k] && !rd[k].empty();
+			std::vector<int32_t> casts;
+			for (auto &r : rd[k]) {
+				const sk_step &t = p->steps[r.first];
+				if (t.kind == SK_STEP_OP && t.op == SKOP_CAST && (t.dtype == SK_FLOAT32 || t.dtype == SK_FLOAT16 || t.dtype == SK_BFLOAT16) && rows_only(r.first)) casts.push_back(r.first);
+				else if (!a_take(r.first, r.second)) ok = false;
+			}
+			if (!ok) continue;
+			lookup[k] = 1;
+			for (int32_t c : casts) lookup[c] = 2;
+		}
+	}
+	/* (round 96) step k is one integer computed on the host from shapes, scalars and host inputs only (Plan::scalar_checks) */
+	bool host_scalar(int32_t k, int depth = 0)
+	{
+		const sk_step &x = p->steps[k];
+		if (depth > 8 || x.ndim < 0 || is_floatish(x.dtype) || x.dtype == SK_FLOAT64 || x.dtype == SK_BOOL) return false;
+		int64_t n = 1;
+		for (int a = 0; a < x.ndim; a++) n *= x.dims[a];
+		if (n != 1) return false;
+		if (x.has_range == 1 && x.lo == x.hi) return true;
+		if (x.kind == SK_STEP_INPUT) return true;
+		if (x.kind != SK_STEP_OP) return false;
+		switch (x.op) {
+		case SKOP_CONSTANT: return x.ndim == 0;
+		case SKOP_RESHAPE: case SKOP_CONTIGUOUS: case SKOP_BROADCAST_TO: case SKOP_CAST: return host_scalar(x.operands[0], depth + 1);
+		case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: return host_scalar(x.operands[0], depth + 1) && host_scalar(x.operands[1], depth + 1);
+		default: return false;
+		}
+	}
+	std::map<int32_t, int64_t> argmax_n;   /* (round 96) steps that are an argmax (argmax()): the length of the rows */
+	int64_t argmax_last_n = 0;
+	/* (round 96) what a run's output k holds, proven: libskein's range of the step, or the rule of an argmax as skein-std writes it (the first
+	 * largest, or for a row with a NaN its first NaN: where(r == n, first NaN, r), always a valid index, [0, n - 1]; scalar *ks: a CONSTANT
+	 * that must be n at the run, or -1) */
+	bool out_range(int32_t k, int64_t &lo, int64_t &hi, int32_t *ks)
+	{
+		*ks = -1;
+		auto at = [&](int32_t q) -> const sk_step & { return p->steps[q]; };
+		auto op = [&](int32_t q, int o) { return at(q).kind == SK_STEP_OP && at(q).op == o; };
+		while (op(k, SKOP_RESHAPE) || (op(k, SKOP_CAST) && !is_floatish(at(k).dtype) && at(k).dtype != SK_FLOAT64 && at(k).dtype != SK_BOOL && !argmax_n.count(k))) k = at(k).operands[0];
+		if (op(k, SKOP_WHERE) && op(at(k).operands[0], SKOP_EQUAL)) {
+			const sk_step &w = at(k), &e = at(w.operands[0]);
+			auto r = argmax_n.find(w.operands[2]), f = argmax_n.find(w.operands[1]);
+			if (r != argmax_n.end() && f != argmax_n.end() && r->second == f->second && e.operands[0] == w.operands[2]) {
+				const int64_t n = r->second;
+				const sk_step &c = at(e.operands[1]);
+				bool fixed = c.has_range == 1 && c.lo == n && c.hi == n;
+				if (fixed || (op(e.operands[1], SKOP_CONSTANT) && c.ndim == 0)) { if (!fixed) *ks = c.index; lo = 0; hi = n - 1; return true; }
+			}
+		}
+		if (at(k).has_range == 1) { lo = at(k).lo; hi = at(k).hi; return true; }
+		return false;
 	}
 	std::set<int32_t> topk_flagged;   /* topk()'s operands whose NaN count is a flag already (its values and indices are two steps) */
 	std::map<std::array<int64_t, 4>, std::pair<ggml_tensor *, ggml_tensor *>> topk_sorted;   /* (operand, k, axis, largest) -> its rows and their argsort: one sort for both parts */
@@ -1469,6 +1679,7 @@ struct Tr {
 		bool known = range_of(k, lo, hi);
 		if (known && lo >= 0 && hi < dim) return t->type == GGML_TYPE_I32 ? t : ggml_cast(g, t, GGML_TYPE_I32);   /* (in range by construction) */
 		if (known && lo >= -dim && hi < dim) host = true;   /* (in range, some from the end: no guard) */
+		if (!host && ggml_nelements(t) == 1 && host_scalar(k)) { pl->scalar_checks.push_back({ k, -dim, dim - 1, fn, dim }); host = true; }   /* (round 96) checked on the host */
 		ggml_tensor *f = host ? f32(t) : guard(f32(t), (double)-dim, (double)(dim - 1), std::string(fn) + "(): an index computed in the graph is out of range for an axis of " + std::to_string(dim));
 		return ggml_cast(g, ggml_add(g, f, ggml_scale(g, ggml_step(g, ggml_neg(g, f)), (float)dim)), GGML_TYPE_I32);
 	}
@@ -1741,6 +1952,31 @@ struct Tr {
 		return c = { host_weight(gt_, ne, std::move(h), key), to == SK_BOOL ? SK_BOOL : held(to) };
 	}
 	bool argmax(uint32_t i);
+	/* (round 96) rms_norm(a + b) * w where the sum is a Float32 add of two values of one shape read nowhere yet: one own kernel makes the sum (still
+	 * read by what follows: a transformer's residual stream) and the norm (Plan::add_norm_own). A rule of the graph, for every model with the pattern */
+	bool add_norm(uint32_t i, const sk_step &s, ggml_tensor *wv)
+	{
+		const int32_t k = s.operands[0];
+		const sk_step &x = p->steps[k];
+		if (!pl->add_norm || x.kind != SK_STEP_OP || x.op != SKOP_ADD || x.dtype != SK_FLOAT32 || s.dtype != SK_FLOAT32 || attr_i(s, "cast_before_scale", 0)) return false;
+		ggml_tensor *ad = v[k].t;
+		if (!ad || ad->op != GGML_OP_ADD || ad->type != GGML_TYPE_F32 || early.count(ad)) return false;
+		for (uint32_t j = (uint32_t)k + 1; j < i; j++) for (uint32_t q = 0; q < p->steps[j].noperands; q++) if (p->steps[j].operands[q] == k) return false;   /* (read already) */
+		ggml_tensor *a = ad->src[0], *b = ad->src[1];
+		if (!a || !b || !ggml_are_same_shape(a, b) || !ggml_are_same_shape(a, ad) || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32) return false;
+		const int64_t H = ad->ne[0], R = ggml_nelements(ad) / H;
+		if (wv && (wv->type != GGML_TYPE_F32 || ggml_nelements(wv) != H || !ggml_is_contiguous(wv))) return false;
+		ggml_tensor *args[3] = { ggml_reshape_2d(g, cont(a), H, R), ggml_reshape_2d(g, cont(b), H, R), wv };
+		ggml_tensor *f = ggml_custom_4d(g, GGML_TYPE_F32, H, R, 2, 1, args, wv ? 3 : 2, own_op_cpu, 1, &add_norm_own);
+		const float eps = (float)attr_f(s, "eps", 1e-6);
+		memcpy((char *)f->op_params + 56, &eps, 4);
+		pl->own_ops = true;
+		int64_t nk[4], ni[4];
+		if (!ne_of(x, nk) || !ne_of(s, ni)) return false;
+		v[k] = { shaped(ggml_view_2d(g, f, H, R, f->nb[1], 0), nk), SK_FLOAT32 };
+		v[i] = { shaped(ggml_view_2d(g, f, H, R, f->nb[1], f->nb[2]), ni), SK_FLOAT32 };
+		return true;
+	}
 	bool slot_reset(uint32_t i);
 	bool moe_router(uint32_t i);
 	ggml_cgraph *gf = nullptr;            /* the plan's graph: some patterns expand their nodes early, in the order ggml's fusions want */
@@ -1804,6 +2040,7 @@ bool Tr::argmax(uint32_t i)
 	while (is(ix, SKOP_RESHAPE)) ix = at(ix).operands[0];
 	if (!is(ix, SKOP_ARANGE) || at(ix).iv[3] || at(ix).iv[5] || at(ix).iv[0] != 0 || at(ix).iv[2] != 1) return false;
 	int64_t n = xs.dims[last];
+	argmax_last_n = n;
 	ggml_tensor *t = f32(cont(v[x].t));
 	int64_t rows = ggml_nelements(t) / n;
 	if ((double)n * (double)rows >= (double)(1 << 24)) return false;   /* (positions held in Float32: exact below 2^24) */
@@ -2102,7 +2339,7 @@ bool Tr::step(uint32_t i)
 		int hd = s.dtype == SK_BOOL ? SK_BOOL : held(s.dtype);
 		if (known && n == 0 && s.dtype >= 0 && gtype(hd == SK_BOOL ? SK_FLOAT32 : hd) != GGML_TYPE_COUNT && ne_of(s, ne)) { v[i] = { as_dt(filled(ne, 0.0f), hd), hd }; return true; }
 	}
-	if (s.op == SKOP_CAST && !is_floatish(s.dtype) && argmax(i)) return true;
+	if (s.op == SKOP_CAST && !is_floatish(s.dtype) && argmax(i)) { argmax_n[(int32_t)i] = argmax_last_n; return true; }
 	if (s.op == SKOP_CAST && p->steps[s.operands[0]].kind == SK_STEP_OP && p->steps[s.operands[0]].op == SKOP_BITWISE_RIGHT_SHIFT) {   /* random numbers (philox_as_floats) */
 		const sk_step &sh = p->steps[s.operands[0]], &ph = p->steps[sh.operands[0]];
 		if (ph.kind == SK_STEP_OP && ph.op == SKOP_PHILOX) {
@@ -2998,7 +3235,7 @@ bool Tr::step(uint32_t i)
 		ggml_tensor *t = ggml_reshape_2d(g, cont(permute(*this, f32(O(0).t), xn, axes, x.dims)), n, kept);
 		ggml_tensor *at_ = argmax0(g, t);   /* [kept] I32 */
 		r = get_rows(g, ggml_reshape_3d(g, t, 1, n, kept), ggml_reshape_2d(g, at_, 1, kept));   /* [1, 1, kept] */
-		{   /* a row with NaN: NaN, as the reference's max (ggml's argmax passes over NaN) */
+		if (!no_nan(s.operands[0])) {   /* a row with NaN: NaN, as the reference's max (ggml's argmax passes over NaN) */
 			int64_t nk[4] = { 1, kept, 1, 1 };
 			r = select(ggml_step(g, ggml_sum_rows(g, nan01(t))), filled(nk, NAN), ggml_reshape_2d(g, r, 1, kept), nk);
 		}
@@ -3079,13 +3316,18 @@ bool Tr::step(uint32_t i)
 		}
 		int64_t len = xf->ne[0], rows = ggml_nelements(xf) / len;
 		ggml_tensor *key = ggml_reshape_2d(g, xf, len, rows);
-		if (is_floatish(x.dtype) && !check && topk_flagged.insert(s.operands[0]).second)   /* NaN: the reference orders it the largest, ggml's sort cannot (its
+		if (is_floatish(x.dtype) && !check && !no_nan(s.operands[0]) && topk_flagged.insert(s.operands[0]).second)   /* NaN: the reference orders it the largest, ggml's sort cannot (its
 			* comparisons pass over it); counted in the graph and an error after the run, as an index out of range. (Round 56 put NaN in place with
 			* two selects over the row: 10% of a 27B decode step, whose sampler sorts the vocabulary, round 57) */
 			bad.push_back({ ggml_sum(g, nan01(key)), "topk(): NaN in what it orders (ggml's sort cannot place it; the reference orders it the largest)", true });
 		ggml_tensor *idx = memo.second ? memo.second : ggml_cont(g, ggml_argsort_top_k(g, s.iv[2] ? key : ggml_neg(g, key), (int)k));   /* I32 [k, rows] */
 		memo = { xf, idx };
-		r = s.op == SKOP_TOPK_INDICES ? idx : as_dt(get_rows(g, ggml_reshape_3d(g, xf, 1, len, rows), idx), dt);   /* (per row its own indices: [1, k, rows]) */
+		if (s.op == SKOP_TOPK_INDICES) r = idx;
+		else if (cuda && !check) {   /* (round 96: an own gather, not get_rows over rows of one value) */
+			ggml_tensor *args[2] = { ggml_reshape_2d(g, xf, len, rows), idx };
+			r = as_dt(ggml_custom_4d(g, GGML_TYPE_F32, 1, k, rows, 1, args, 2, own_op_cpu, 1, &gather_own), dt);
+			pl->own_ops = true;
+		} else r = as_dt(get_rows(g, ggml_reshape_3d(g, xf, 1, len, rows), idx), dt);   /* (per row its own indices: [1, k, rows]) */
 		if (s.op == SKOP_TOPK_INDICES) dt = SK_INT32;
 		if (ax != x.ndim - 1) {
 			int64_t pne[4] = { k, 1, 1, 1 };
@@ -3096,6 +3338,16 @@ bool Tr::step(uint32_t i)
 	}
 	case SKOP_TAKE: {
 		const sk_step &x = p->steps[s.operands[0]], &ix = p->steps[s.operands[1]];
+		if (s.iv[0] == 0 && !lookup.empty() && lookup[s.operands[0]] && ix.ndim >= 1 && ix.ndim <= 3 && !SK_DTYPE_IS_QUANT(dt)) {   /* (round 96) rows of a table read in host memory */
+			const int32_t tk = lookup[s.operands[0]] == 2 ? p->steps[s.operands[0]].operands[0] : s.operands[0];
+			ggml_tensor *tab = mapped(tk);
+			if (tab) {
+				ggml_tensor *ixt = O(1).t;
+				if (ixt->type == GGML_TYPE_F32 && (O(1).dt == SK_INT32 || O(1).dt == SK_INT64)) ixt = ggml_cast(g, ixt, GGML_TYPE_I32);
+				r = as_dt(shaped(ggml_get_rows(g, tab, rows_index(s.operands[1], ixt, p->steps[tk].dims[0])), ne), dt);
+				break;
+			}
+		}
 		{   /* an axis past 2^24 (a flattened tensor's elements): ggml computes integers in Float32, its indices (computed in the graph, or an input's
 			 * with the wrap of negative ones) may be rounded; only a captured tensor's, read when the plan is made, are exact (round 72). Decided
 			 * from the step alone, as the placement asks of each step */
@@ -3113,6 +3365,8 @@ bool Tr::step(uint32_t i)
 		if (O(1).t->type == GGML_TYPE_F32 && (O(1).dt == SK_INT32 || O(1).dt == SK_INT64)) O(1).t = ggml_cast(g, O(1).t, GGML_TYPE_I32);   /* (an integer scalar, held in Float32) */
 		if (s.iv[0] >= 0 && s.iv[0] < x.ndim && x.dims[s.iv[0]] == 1 && ix.ndim == 1 && ix.dims[0] == 1 && !SK_DTYPE_IS_QUANT(dt)) {   /* one index along an axis of one: the only valid
 			                                                                                                                         * index is 0, the result x itself (the last token of a decode step) */
+			if (host_scalar(s.operands[1])) { if (guarded_one.insert(expr_key(s.operands[1])).second) pl->scalar_checks.push_back({ s.operands[1], -1, 0, "take", 1 }); }   /* (round 96: on the host) */
+			else
 			if (!(p->steps[s.operands[1]].kind == SK_STEP_OP && p->steps[s.operands[1]].op == SKOP_TOPK_INDICES) && guarded_one.insert(expr_key(s.operands[1])).second)   /* (once per index: round 85,
 				                                                                                                                                    * 37 of the same a slot decode step) */
 				guard(f32(cont(O(1).t)), -1.0, 0.0, "take(): an index computed in the graph is out of range for an axis of 1");   /* (0 or -1: else an error after the run) */
@@ -3351,10 +3605,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 	case SKOP_RMS_NORM: {
 		const sk_step &x = st(0);
 		int dt = x.dtype;
-		ggml_tensor *h = ggml_rms_norm(g, f32(O(0).t), (float)attr_f(s, "eps", 1e-6));
-		if (attr_i(s, "cast_before_scale", 0) && dt != SK_FLOAT32) h = f32(as_dt(h, dt));
+		ggml_tensor *wv = nullptr;
 		if (s.noperands > 1) {
-			ggml_tensor *wv = O(1).t;
+			wv = O(1).t;
 			int hd = attr_i(s, "cast_before_scale", 0) ? dt : SK_FLOAT32;
 			wv = f32(as_dt(wv, hd));
 			if (attr_i(s, "offset", 0)) {   /* w + 1 in the dtype of the scaling, as the decomposition: once, for a Float32 weight in host memory */
@@ -3367,8 +3620,13 @@ bool Tr::named(uint32_t i, const sk_step &s)
 					wv = host_weight(GGML_TYPE_F32, ne, std::move(b), key);
 				} else wv = f32(as_dt(ggml_scale_bias(g, wv, 1.0f, 1.0f), hd));
 			}
-			h = ggml_mul(g, h, wv);
 		}
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (cuda && !check && add_norm(i, s, wv)) return true;
+#endif
+		ggml_tensor *h = ggml_rms_norm(g, f32(O(0).t), (float)attr_f(s, "eps", 1e-6));
+		if (attr_i(s, "cast_before_scale", 0) && dt != SK_FLOAT32) h = f32(as_dt(h, dt));
+		if (wv) h = ggml_mul(g, h, wv);
 		v[i] = { as_dt(h, dt), dt };
 		return true;
 	}
@@ -4236,6 +4494,7 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 	for (uint32_t i = 0; i < p->nsteps; i++) for (uint32_t j = 0; j < p->steps[i].noperands; j++) if (p->steps[i].operands[j] >= 0) tr.uses[p->steps[i].operands[j]]++;
 	for (uint32_t k = 0; k < p->noutputs; k++) tr.uses[p->outputs[k]]++;
 	tr.res.resize(p->nsteps);
+	tr.find_lookups();
 	if (!getenv("SKEIN_GGML_NO_JOIN") && !(pl->dev >= 0 && devs[pl->dev].unified)) tr.join_products();   /* (not where the weights are the host's: read
 	                                                                                                       * where they are, a joined weight would be a copy) */
 	std::map<std::string, size_t> per_op;
@@ -4285,6 +4544,8 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 		ggml_build_forward_expand(pl->gf, o.t);
 		/* a cache updated in place: its result is a view of the bound input */
 		for (size_t q = 0; q < pl->ins.size(); q++) if (pl->ins[q].alias_target && o.t->view_src == pl->ins[q].leaf) o.alias_input = (int)q;
+		o.ranged = !is_floatish(want) && want != SK_FLOAT64 && tr.out_range(sl, o.rlo, o.rhi, &o.range_k);
+		if (getenv("SKEIN_GGML_GUARDS") && !is_floatish(want)) fprintf(stderr, "ggml output %u (step %d): range %d [%lld, %lld] scalar %d\n", k, sl, (int)o.ranged, (long long)o.rlo, (long long)o.rhi, o.range_k);
 		pl->outs.push_back(o);
 	}
 	if (!tr.bad.empty()) {   /* the guarded index uses' counts, one vector: the run reads it back with the results */
@@ -4293,6 +4554,7 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 		pl->bad_index = b;
 		for (size_t k = 0; k < tr.bad.size(); k++) for (int64_t q = 0; q < ggml_nelements(tr.bad[k].t); q++) pl->bad_index_what.push_back({ k, tr.bad[k].count });
 		for (auto &e : tr.bad) pl->bad_index_msg.push_back(e.what);
+		if (getenv("SKEIN_GGML_GUARDS")) for (auto &e : tr.bad) fprintf(stderr, "ggml guard (%lld nodes): %s\n", (long long)ggml_graph_n_nodes(pl->gf), e.what.c_str());
 		ggml_set_output(b);
 		ggml_build_forward_expand(pl->gf, b);
 	}
@@ -4367,6 +4629,7 @@ std::vector<int64_t> read_i64s(const DLManagedTensorVersioned *t)
 			default: v[k] = u ? (int64_t)p[k] : (int64_t)(int8_t)p[k]; break;
 			}
 	} else if (GT *gt = gt_of(t)) {
+		gt_wait_w(gt);
 		std::vector<int32_t> x((size_t)n);
 		ggml_backend_tensor_get(gt->t, x.data(), 0, (size_t)n * 4);
 		for (int64_t k = 0; k < n; k++) v[k] = x[k];
@@ -4382,6 +4645,7 @@ int64_t read_i64(const DLManagedTensorVersioned *t)
 		const uint8_t *p = (const uint8_t *)d.data + d.byte_offset;
 		if (d.dtype.bits == 64) memcpy(&v, p, 8); else { int32_t x; memcpy(&x, p, 4); v = x; }
 	} else if (GT *gt = gt_of(t)) {
+		gt_wait_w(gt);
 		int32_t x;
 		ggml_backend_tensor_get(gt->t, &x, 0, 4);
 		v = x;
@@ -4613,6 +4877,33 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 		i0 = k + 1;
 		if (k == n) break;
 		ggml_tensor *t = ggml_graph_node(gf, k), *x = t->src[0], *w = t->src[1];
+		if (((const ggml_custom_op_params *)t->op_params)->userdata == &select_own) {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+			if (skein_select(pl->be, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (float *)t->data, t->ne[0],
+			                 ggml_nelements(t->src[0]) == 1, ggml_nelements(t->src[1]) == 1, ggml_nelements(t->src[2]) == 1) != 0) return GGML_STATUS_FAILED;
+			continue;
+#else
+			return GGML_STATUS_FAILED;
+#endif
+		}
+		if (((const ggml_custom_op_params *)t->op_params)->userdata == &gather_own) {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+			if (skein_gather_rows(pl->be, (const float *)t->src[0]->data, (const int32_t *)t->src[1]->data, (float *)t->data, t->src[0]->ne[0], t->src[1]->ne[0], t->src[1]->ne[1]) != 0) return GGML_STATUS_FAILED;
+			continue;
+#else
+			return GGML_STATUS_FAILED;
+#endif
+		}
+		if (((const ggml_custom_op_params *)t->op_params)->userdata == &add_norm_own) {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+			float eps; memcpy(&eps, (const char *)t->op_params + 56, 4);
+			const int64_t H = t->ne[0], R = t->ne[1];
+			if (skein_add_rms_norm(pl->be, (const float *)t->src[0]->data, (const float *)t->src[1]->data, t->src[2] ? (const float *)t->src[2]->data : nullptr, (float *)t->data, (float *)t->data + H * R, H, R, eps) != 0) return GGML_STATUS_FAILED;
+			continue;
+#else
+			return GGML_STATUS_FAILED;
+#endif
+		}
 		if (((const ggml_custom_op_params *)t->op_params)->userdata == &argmax_own_op) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			if (skein_argmax(pl->be, (const float *)t->src[0]->data, (float *)t->data, t->src[0]->ne[0], t->ne[0]) != 0) return GGML_STATUS_FAILED;
@@ -4766,7 +5057,30 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 }
 
 sk_status oom(const Plan *pl, const char *what);
-sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
+/* (round 96) the value of a Tr::host_scalar() step at this run */
+int64_t read_i64(const DLManagedTensorVersioned *t);
+bool scalar_value(const sk_program *p, Plan *pl, int32_t k, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, int64_t &v, int depth = 0)
+{
+	const sk_step &x = p->steps[k];
+	if (depth > 8) return false;
+	if (x.has_range == 1 && x.lo == x.hi) { v = x.lo; return true; }
+	if (x.kind == SK_STEP_INPUT) { for (InSpec &is : pl->ins) if (is.step == k) { v = read_i64(inputs[is.index]); return true; } return false; }
+	if (x.kind != SK_STEP_OP) return false;
+	int64_t a, b;
+	switch (x.op) {
+	case SKOP_CONSTANT: if (!scalars) return false; v = scalars[x.index].i; return true;
+	case SKOP_RESHAPE: case SKOP_CONTIGUOUS: case SKOP_BROADCAST_TO: case SKOP_CAST: return scalar_value(p, pl, x.operands[0], inputs, scalars, v, depth + 1);
+	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL:
+		if (!scalar_value(p, pl, x.operands[0], inputs, scalars, a, depth + 1) || !scalar_value(p, pl, x.operands[1], inputs, scalars, b, depth + 1)) return false;
+		v = x.op == SKOP_ADD ? a + b : x.op == SKOP_SUB ? a - b : a * b;
+		return true;
+	default: return false;
+	}
+}
+
+/* may_defer (round 96): a run whose results all stay on this device (no destination in host memory, no guard's flag to read back, no operation
+ * on the host) returns once its work is queued; the tensors it reads and writes hold its event (GT::ev) */
+sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs, bool may_defer = false)
 {
 	for (auto &h : pl->held) if (h->where && !wbuf_restore(h.get())) return oom(pl, "its weights (brought back to the device)");   /* (moved away: sk_graph_reside) */
 	auto tr0 = std::chrono::steady_clock::now();
@@ -4791,7 +5105,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		const DLManagedTensorVersioned *t = inputs[is.index];
 		GT *gt = gt_of(t);
 		ggml_tensor *leaf = is.leaf;
-		if (gt && gt->layout != is.layout && gt->dev == pl->dev) { heads_transpose(gt->t, gt->dev); gt->layout = is.layout; }   /* (a state crossing into or out of ggml's order: once) */
+		if (gt && gt->layout != is.layout && gt->dev == pl->dev) { gt_wait(gt); heads_transpose(gt->t, gt->dev); gt->layout = is.layout; }   /* (a state crossing into or out of ggml's order: once) */
 		else if (gt && gt->dev != pl->dev && gt->layout != LAYOUT_PLAIN) { heads_transpose(gt->t, gt->dev); gt->layout = LAYOUT_PLAIN; }   /* (another device's: read as it means) */
 		/* a cache updated in place: the output's memory, which holds the input's contents first */
 		if (is.alias_target) {
@@ -4808,7 +5122,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 					dg = n;
 				}
 				if (!same_memory(dg->t, gt ? gt->t : nullptr)) {   /* the input's contents into it */
-					if (gt && gt->dev == pl->dev) ggml_backend_tensor_copy(gt->t, dg->t);
+					if (gt && gt->dev == pl->dev) { gt_wait(gt); gt_wait(dg); ggml_backend_tensor_copy(gt->t, dg->t); }
 					else if (t->dl_tensor.device.device_type == kDLCPU && contiguous(t->dl_tensor)) {
 						ggml_backend_tensor_set(dg->t, (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset, 0, ggml_nbytes(dg->t));
 						if (is.layout == LAYOUT_HEADS_T) heads_transpose(dg->t, pl->dev);   /* (from the host: into ggml's order, as an input's) */
@@ -4822,7 +5136,8 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			}
 		}
 		if (gt && gt->dev == pl->dev && gt->t->type == leaf->type && ggml_nbytes(gt->t) == ggml_nbytes(leaf)) {   /* used where it is */
-			if (is.bound && gt->t->type == GGML_TYPE_I32) {   /* (exact_ints(): read back to be checked, as a host input is: round 74) */
+			if (is.bound && gt->t->type == GGML_TYPE_I32 && !(gt->ranged && gt->rlo >= -is.bound && gt->rhi <= is.bound)) {   /* (exact_ints(): read back to be checked, as a host input is: round 74;
+				                                                                                                       * round 96: not when the run that wrote it proves it) */
 				std::vector<int64_t> x = read_i64s(t);
 				for (size_t q = 0; q < x.size(); q++)
 					if (x[q] < -is.bound || x[q] > is.bound) {
@@ -5192,6 +5507,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		for (int32_t k : parts) for (InSpec &is : pl->ins) if (is.step == k) {
 			const DLTensor &d = inputs[is.index]->dl_tensor;
 			if ((d.dtype.code != kDLInt && d.dtype.code != kDLUInt) || (d.dtype.bits != 8 && d.dtype.bits != 16 && d.dtype.bits != 32 && d.dtype.bits != 64)) continue;
+			if (GT *rg = gt_of(inputs[is.index])) if (rg->ranged && rg->rlo >= -c.second && rg->rhi < c.second) continue;   /* (round 96) proven by the run that wrote them */
 			if (d.device.device_type != kDLCPU && !gt_of(inputs[is.index])) {
 				for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 				for (auto *m : made) if (m) m->deleter(m);
@@ -5204,6 +5520,13 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 				return fail(SK_E_VALUE, "take(): index %lld (element %zu of input %d) is out of range for an axis of %lld", (long long)x[q], q, (int)is.index, (long long)c.second);
 			}
 		}
+	}
+	for (auto &c : pl->scalar_checks) {   /* (round 96) indices computed on the host from shapes, scalars and host inputs */
+		int64_t x = 0;
+		if (!scalar_value(p, pl, c.step, inputs, scalars, x) || (x >= c.lo && x <= c.hi)) continue;
+		for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
+		for (auto *m : made) if (m) m->deleter(m);
+		return fail(SK_E_VALUE, "%s(): an index computed in the graph is out of range for an axis of %lld (index %lld, computed on the host before the run: nothing ran)", c.fn.c_str(), (long long)c.dim, (long long)x);
 	}
 	for (SlotReset &rs : pl->slot_resets) {   /* the rows of sequences that start in their slot this run, filled in place */
 		const std::vector<int64_t> &ss = row_values(rs.slot_step), &xs = row_values(rs.x_step);
@@ -5247,7 +5570,17 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	}
 	g_mu.unlock();   /* (the device's lock is held: other devices' runs compute meanwhile) */
 	ggml_status gs = GGML_STATUS_SUCCESS;
-	if (pl->own_ops) xf.finish();
+	bool host_ops = pl->own_ops;   /* (own operations that read on the host: the uploads done first) */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	if (pl->own_ops && devs[pl->dev].cuda && !g_no_run_graphs) { if (pl->rg_ok < 0) pl->rg_ok = run_capturable(pl); host_ops = !pl->rg_ok; }
+#endif
+	bool defer = may_defer && devs[pl->dev].cuda && !pl->bad_index && !host_ops && borrowed.b.empty() && !pl->host_results;   /* (ggml-cuda: one stream, its events; ggml-vulkan's
+	                                                                                                                * compute keeps state of the graph until its wait) */
+	for (size_t k = 0; k < pl->outs.size() && defer; k++) {
+		GT *dg = outputs[k] ? gt_of(outputs[k]) : nullptr;
+		if (outputs[k] && (!dg || dg->dev != pl->dev || ggml_nbytes(dg->t) != ggml_nbytes(pl->outs[k].t))) defer = false;
+	}
+	if (host_ops) xf.finish();
 	else for (OutSpec &o : pl->outs) if (o.into && o.t->src[1] == o.into) { o.into->data = o.t->data; o.into->buffer = o.t->buffer; }   /* (the copy's view: where the node computes this run) */
 	auto compute = [&](bool capturing) { return pl->own_ops ? compute_own_ops(pl, capturing) : ggml_backend_graph_compute_async(pl->be, pl->gf); };
 	bool done = false;   /* (after the uploads, before the reads: in the backend's order) */
@@ -5260,14 +5593,17 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		pl->ggml_graphs_off = pl->rg_ok != 0;
 		if (pl->rg_ok) {
 			const uint64_t key = run_key(pl->gf);
-			if (pl->rg_exec && pl->rg_key == key) {
-				done = skein_graph_launch(pl->be, pl->rg_exec) == 0;
+			const int hit = pl->rg_exec[0] && pl->rg_key[0] == key ? 0 : pl->rg_exec[1] && pl->rg_key[1] == key ? 1 : -1;
+			if (hit >= 0) {
+				done = skein_graph_launch(pl->be, pl->rg_exec[hit]) == 0;
+				pl->rg_last = hit;
 				if (done) pl->rg_replays++;
-			} else if (pl->rg_seen == key && skein_capture_begin(pl->be) == 0) {
+			} else if ((pl->rg_seen[0] == key || pl->rg_seen[1] == key) && skein_capture_begin(pl->be) == 0) {
+				const int q = !pl->rg_exec[0] ? 0 : !pl->rg_exec[1] ? 1 : 1 - pl->rg_last;
 				ggml_status cs = compute(true);
-				if (skein_capture_end(pl->be, cs == GGML_STATUS_SUCCESS, &pl->rg_exec) == 0 && skein_graph_launch(pl->be, pl->rg_exec) == 0) { pl->rg_key = key; pl->rg_captures++; done = true; }
-				else { pl->rg_ok = 0; pl->rg_key = 0; pl->ggml_graphs_off = false; }   /* (computed directly below, from now on, with ggml's graphs) */
-			} else pl->rg_seen = key;
+				if (skein_capture_end(pl->be, cs == GGML_STATUS_SUCCESS, &pl->rg_exec[q]) == 0 && skein_graph_launch(pl->be, pl->rg_exec[q]) == 0) { pl->rg_key[q] = key; pl->rg_last = q; pl->rg_captures++; done = true; }
+				else { pl->rg_ok = 0; pl->rg_key[0] = pl->rg_key[1] = 0; pl->ggml_graphs_off = false; }   /* (computed directly below, from now on, with ggml's graphs) */
+			} else { pl->rg_seen[1] = pl->rg_seen[0]; pl->rg_seen[0] = key; }
 		}
 	}
 #endif
@@ -5275,7 +5611,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	xf.pending = true;
 	std::vector<float> nb;   /* the indices out of range, read with the run's wait */
 	if (pl->bad_index && gs == GGML_STATUS_SUCCESS) { nb.resize((size_t)ggml_nelements(pl->bad_index)); xf.get_held(pl->bad_index, SK_FLOAT32, nb.data(), 1, false); }
-	xf.finish();   /* the run's wait, with the device's lock free */
+	if (!defer) xf.finish();   /* the run's wait, with the device's lock free (none for a deferred run: no guard to read back) */
 	g_mu.lock();
 	static bool once = false;
 	if (tm && !once && ggml_graph_n_nodes(pl->gf) > 300) {
@@ -5305,6 +5641,12 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	auto tr2 = std::chrono::steady_clock::now();
 	/* results. Those that are views of an input first (round 83: a row of the old state read as a result, copied out after another result,
 	 * the new state, had been copied into the same memory: it gave the new state's row) */
+	size_t cur_k = 0;
+	auto set_range = [&](GT *g) {   /* (round 96) what the plan proves of output cur_k, for a later run that takes rows by it */
+		const OutSpec &o = pl->outs[cur_k];
+		g->ranged = o.ranged && (o.range_k < 0 || (scalars && scalars[o.range_k].i == o.rhi + 1));
+		g->rlo = o.rlo; g->rhi = o.rhi;
+	};
 	std::vector<size_t> order;
 	for (int pass = 0; pass < 2; pass++)
 		for (size_t k = 0; k < pl->outs.size(); k++) {
@@ -5315,6 +5657,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		}
 	for (size_t kk = 0; kk < order.size() && st == SK_OK; kk++) {
 		const size_t k = order[kk];
+		cur_k = k;
 		OutSpec &o = pl->outs[k];
 		const sk_step &s = p->steps[o.step];
 		DLManagedTensorVersioned *dst = outputs[k];
@@ -5335,6 +5678,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		if (dg && dg->dev == pl->dev && ggml_nbytes(dg->t) == ggml_nbytes(o.t)) {
 			if (!same_memory(dg->t, o.t)) xf.copy(o.t, dg->t);
 			dg->layout = o.layout;
+			set_range(dg);
 			continue;
 		}
 		if (dst && dst->dl_tensor.device.device_type == kDLCPU && contiguous(dst->dl_tensor)) {
@@ -5366,7 +5710,20 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		if (!n) { st = fail(SK_E_OUT_OF_MEMORY, "ggml: no memory for a result"); break; }
 		xf.copy(o.t, n->t);
 		n->layout = o.layout;
+		set_range(n);
 		outputs[k] = &n->m;
+	}
+	for (size_t k = 0; k < made.size() && defer; k++) defer = !made[k];
+	if (defer && st == SK_OK) {   /* (round 96) queued: the event of the run on every device tensor it reads or writes, no wait */
+		auto ev = std::make_shared<GEv>();
+		ev->e = ggml_backend_event_new(ggml_backend_get_device(pl->be));
+		if (ev->e) {
+			ggml_backend_event_record(ev->e, pl->be);
+			for (InSpec &is : pl->ins) if (GT *g = gt_of(inputs[is.index])) g->ev_r = ev;
+			for (size_t k = 0; k < pl->outs.size(); k++) if (GT *g = gt_of(outputs[k])) g->ev = ev;
+			xf.pending = false;
+			xf.keep.clear();
+		}
 	}
 	xf.finish();   /* (the results' copies done: before the tensors they read from go) */
 	for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
@@ -5537,6 +5894,10 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	pl->dev = dev;
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "threads=", 8)) pl->threads = atoi(options[i] + 8);
 	for (size_t i = 0; i < n; i++) if (!strcmp(options[i], "host_results=true") || !strcmp(options[i], "host_results=1")) pl->host_results = true;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	pl->map_lookups = devs[dev].cuda && !devs[dev].unified;   /* (round 96) lookup-only tables read in host memory (Tr::lookup), unless the option says "device" */
+	for (size_t i = 0; i < n; i++) if (!strcmp(options[i], "lookup_tables=\"device\"") || !strcmp(options[i], "lookup_tables=device")) pl->map_lookups = false;
+#endif
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "attention_length=", 17)) {
 		std::string v = options[i] + 17;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
@@ -5552,6 +5913,11 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		std::string v = options[i] + 11;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
 		pl->conv_slots = !(v == "off" || v == "false" || v == "0");
+	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "add_norm=", 9)) {
+		std::string v = options[i] + 9;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		pl->add_norm = !(v == "off" || v == "false" || v == "0");
 	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "gdn_slots=", 10)) {
 		std::string v = options[i] + 10;
@@ -5803,6 +6169,12 @@ sk_status g_run(void *, void *plan, const DLManagedTensorVersioned *const *, con
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	return run_plan((Plan *)plan, inputs, scalars, outputs);
 }
+sk_status g_run_deferred(void *, void *plan, const DLManagedTensorVersioned *const *, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
+{
+	DevLock dl(((Plan *)plan)->dev);
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
+	return run_plan((Plan *)plan, inputs, scalars, outputs, true);
+}
 
 /* asynchronous runs: a worker thread per device runs that device's runs in order (a device runs one graph at a time; the devices compute at the same
  * time) and completes them; a run that fails is handed back (SK_E_UNSUPPORTED), and libskein makes it again synchronously, where the error is worded
@@ -5855,6 +6227,8 @@ sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *ds
 	int d = dev_by_name(dst_device);
 	DevLock dl(sg ? sg->dev : -1, d);
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
+	gt_wait_w(sg);
+	if (sg && sg->layout != LAYOUT_PLAIN) gt_wait(sg);   /* (transposed in place to be read) */
 	if (d >= 0) {   /* into ggml memory: from the host or from a ggml device */
 		int dt;
 		sk_dtype sd;
@@ -5918,6 +6292,9 @@ sk_status g_copy(void *, DLManagedTensorVersioned *dst, const DLManagedTensorVer
 	DevLock dl(dg ? dg->dev : -1, sg ? sg->dev : -1);
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	if (!dg && !sg) return SK_E_UNSUPPORTED;
+	gt_wait(dg); gt_wait_w(sg);
+	if (sg && sg->layout != LAYOUT_PLAIN) gt_wait(sg);
+	if (dg) dg->ranged = false;
 	if (dg && sg) { if (ggml_nbytes(dg->t) != ggml_nbytes(sg->t)) return SK_E_UNSUPPORTED; ggml_backend_tensor_copy(sg->t, dg->t); dg->layout = sg->layout; return SK_OK; }
 	if (sg && sg->layout != LAYOUT_PLAIN) { heads_transpose(sg->t, sg->dev); sg->layout = LAYOUT_PLAIN; }
 	if (dg) dg->layout = LAYOUT_PLAIN;
@@ -6341,6 +6718,9 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		bd.memory_bytes = devs[i].total;
 		bd.host_accessible = devs[i].unified;   /* (for the planner: no link cost to the host; the tensors are still the plugin's, kDLExtDev) */
 		bd.flags = devs[i].float_qmm ? 0 : SK_DEVICE_Q8_1_PRODUCTS;   /* (ggml-cuda, ggml-cpu: MMVQ/MMQ, vec_dot) */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (devs[i].cuda && !devs[i].unified) bd.flags |= SK_DEVICE_MAPPED_LOOKUPS;
+#endif
 		if (!devs[i].cpu) bd.flags |= SK_DEVICE_EMULATED_F32_PRODUCTS;   /* (a GPU's Float32 products are TF32 or Float16-staged: 'high' and 'highest' are
 		                                                                   * mul_mat_exact()'s or mul_mat_rows()'s, product_class(); measured lazily, so every GPU says so) */
 		dev_list.push_back(bd);
@@ -6357,6 +6737,8 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.free_plan = g_free;
 	b.run = g_run;
 	b.run_async = g_run_async;
+	b.run_deferred = g_run_deferred;
+	b.tensor_ready = g_tensor_ready;
 	b.transfer = g_transfer;
 	b.copy = g_copy;
 	b.shutdown = g_shutdown;

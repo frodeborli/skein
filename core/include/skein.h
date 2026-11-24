@@ -670,7 +670,15 @@ typedef struct sk_run_options {
 	                                                         outputs: results are written there (computeInto); a
 	                                                         destination may alias an input (in-place update) */
 	int64_t async_min_ns;                                 /* run synchronously below this estimated duration; <0 default (the graph's backend option async_min_ns, else 200 us) */
+	uint32_t flags;                                       /* SK_RUN_* (round 96; a caller of an older struct_size has none) */
 } sk_run_options;
+/* (round 96) a synchronous run (async_min_ns INT64_MAX) whose results all stay on one device may end before its work does: the backend queues it
+ * and returns, and whatever later reads or writes those tensors outside the device's own queue waits for it (a backend's run_deferred; others run
+ * as always). A decode step that feeds its token to the next on the device: the next step is queued while this one computes */
+#define SK_RUN_DEFER 1u
+/* (round 96) a waitable readable once the deferred runs that write t are done (out->handle -1: nothing to wait for; else the caller closes it), so
+ * that a fiber can wait for a device tensor's value without blocking its thread */
+SK_API sk_status sk_tensor_ready(sk_context *ctx, const DLManagedTensorVersioned *t, sk_waitable *out);
 
 /* Start a computation. Always yields a job; inputs (tensors: bindings of kind SK_VALUE_TENSOR) are borrowed until the job finishes.
  * An output that is itself an input or a constant is returned as a view of that tensor (valid while the tensor is); an output

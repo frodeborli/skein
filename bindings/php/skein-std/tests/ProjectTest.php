@@ -470,7 +470,8 @@ t('project: dynamic batching and slot pools in a project: a Generator with slots
     check($got === $want, 'other tokens in the project: ' . json_encode($got) . ' want ' . json_encode($want));
     check($st['coalesced_calls'] > $st['coalesced_runs'], 'not coalesced: ' . json_encode($st));
     $leases = $p->memory()['leases'];
-    check($leases < $st['coalesced_calls'], "a lease per call ($leases leases, {$st['coalesced_calls']} calls in {$st['coalesced_runs']} runs), not per run");
+    // a lease per run, not per call (round 96: a sequence alone runs its steps queued on the device, each a run of one call with its lease)
+    check($leases <= $st['passes'] && $leases < $st['rows'], "a lease per call ($leases leases, {$st['rows']} calls in {$st['passes']} runs, {$st['coalesced_calls']} of them in {$st['coalesced_runs']} coalesced runs), not per run");
 });
 
 t('project: a long interactive conversation pushes an idle background job\'s KV cache off the card to host memory (after its weights), and the job\'s tokens are unchanged when it goes on (real models, step 7)', function () {

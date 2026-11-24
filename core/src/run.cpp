@@ -1436,6 +1436,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	sk_graph_retain(g);
 	while ((st = prepare(g, inputs, ninputs, req, j->rp)) == SK_E_OUT_OF_MEMORY && (plans_trim(g->ctx) || project_make_room(g))) j->rp = RunPrep();   /* (the plans of graphs that are gone freed; then, in a project, an idle model's weights moved off; compiled again) */
 	if (st != SK_OK) { st = project_compile_failed(g, st); j->rp = RunPrep(); job_free(j); return st; }
+	j->rp.defer = min_ns == INT64_MAX && opts && opts->struct_size >= offsetof(sk_run_options, flags) + sizeof(uint32_t) && (opts->flags & SK_RUN_DEFER);
 	j->backend = j->rp.c->be->name;
 	{
 		uint32_t nc = j->rp.c->prog->p.noutputs;

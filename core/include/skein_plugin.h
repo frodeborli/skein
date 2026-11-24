@@ -273,6 +273,8 @@ typedef struct sk_backend_device {
 #define SK_DEVICE_EMULATED_F32_PRODUCTS 2u  /* its Float32 products above matmul precision 'medium' are emulated (operands split into parts and several
                                               products, or products in parts of a few rows): temporaries of the operands' and the result's size that the
                                               placement's estimate counts for each such product (round 59) */
+#define SK_DEVICE_MAPPED_LOOKUPS 4u         /* (round 96) the backend reads a table that a program only looks rows up in where it is in host memory (mapped
+                                              for the device; the rows gathered there by indices on the device): libskein keeps no lookup front for it */
 #define SK_DEVICE_Q8_1_PRODUCTS 1u         /* the device multiplies block-quantised weights by Q8_1-quantised activations with integer kernels, faster
                                               than its exact products: under the prefer 'speed', the numerics 'auto' keep a program's activation
                                               quantisations (sk_program.numerics) on it */
@@ -352,6 +354,15 @@ typedef struct sk_backend {
 	 * (where SK_RESIDE_HOST), or back (SK_RESIDE_DEVICE); *bytes: what moved. Any later use of the tensor brings it back first. SK_E_UNSUPPORTED: not
 	 * one of its device tensors, or one whose memory is the host's. Projects (step 7): the idle state of a lower-ranked graph. */
 	sk_status (*tensor_reside)(void *state, const void *data, int where, uint64_t *bytes);
+	/* Optional (round 96): run, as run(), for a call with SK_RUN_DEFER: when every result stays on a device of this backend, return once the work
+	 * is queued there; the tensors it reads and writes are then the backend's to wait for (a read or write of them from the host, a copy, freeing
+	 * them waits for this run). Otherwise exactly run(). NULL: run() */
+	sk_status (*run_deferred)(void *state, void *plan, const DLManagedTensorVersioned *const *params,
+	                          const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars,
+	                          DLManagedTensorVersioned **outputs);
+	/* Optional (round 96): a waitable that becomes readable when the deferred runs that write the tensor (its DLPack data pointer, as a run was
+	 * given it) are done: *fd an eventfd or pipe end the caller closes, or -1 (nothing pending). SK_E_UNSUPPORTED: not this backend's tensor */
+	sk_status (*tensor_ready)(void *state, const void *data, int64_t *fd);
 } sk_backend;
 
 typedef struct sk_plan_memory {

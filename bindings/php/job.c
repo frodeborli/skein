@@ -9,6 +9,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <errno.h>
+
+static php_stream *job_stream_new(int handle);
 
 PHP_FUNCTION(Skein_set_waiter)
 {
@@ -40,8 +43,58 @@ zval *ps_waiter(void)
 	return &PSG(waiter);
 }
 
+/* Skein\defer_runs() (round 96): runs outside a fiber whose results all stay on a device return once their work is queued there; the previous setting */
+PHP_FUNCTION(Skein_defer_runs)
+{
+	bool on;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_BOOL(on)
+	ZEND_PARSE_PARAMETERS_END();
+	bool was = PSG(defer_runs);
+	PSG(defer_runs) = on;
+	RETURN_BOOL(was);
+}
+
+/* Skein\ready() (round 96): returns when the device work that writes $t is done; in a fiber with a waiter, the fiber waits (the waiter gets a stream
+ * that becomes readable then), so that reading a device tensor of a deferred run does not block the thread */
+PHP_FUNCTION(Skein_ready)
+{
+	zend_object *t;
+	ps_dl dl;
+	sk_waitable w;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_OBJ_OF_CLASS(t, buffers_get_class(BUFFERS_CE_TENSOR))
+	ZEND_PARSE_PARAMETERS_END();
+	if (!ps_tensor_dlpack(t, &dl)) RETURN_THROWS();
+	if (sk_tensor_ready(ps_ctx(), &dl.m, &w) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	if (w.handle < 0) return;
+	int fd = (int)w.handle;
+	zval *waiter = ps_waiter();
+	if (waiter && EG(active_fiber)) {
+		php_stream *s = job_stream_new(fd);
+		if (s) {
+			zval stream, ret;
+			php_stream_to_zval(s, &stream);
+			void *me = (void *)EG(active_fiber);
+			if (PSG(n_in_waiter) == PSG(cap_in_waiter)) { PSG(cap_in_waiter) = PSG(cap_in_waiter) ? 2 * PSG(cap_in_waiter) : 8; PSG(in_waiter) = erealloc(PSG(in_waiter), PSG(cap_in_waiter) * sizeof(void *)); }
+			PSG(in_waiter)[PSG(n_in_waiter)++] = me;
+			ZVAL_UNDEF(&ret);
+			call_user_function(NULL, NULL, waiter, &ret, 1, &stream);
+			for (uint32_t i = 0; i < PSG(n_in_waiter); i++) if (PSG(in_waiter)[i] == me) { PSG(in_waiter)[i] = PSG(in_waiter)[--PSG(n_in_waiter)]; break; }
+			zval_ptr_dtor(&ret);
+			zval_ptr_dtor(&stream);
+		}
+	}
+	struct pollfd pf = { fd, POLLIN, 0 };
+	if (!EG(exception)) while (poll(&pf, 1, -1) < 0 && errno == EINTR) {}   /* (a waiter that returned early, or none: the work is waited for here) */
+	close(fd);
+}
+
 void ps_job_rshutdown(void)
 {
+	PSG(defer_runs) = false;
 	zval_ptr_dtor(&PSG(waiter));
 	ZVAL_UNDEF(&PSG(waiter));
 	if (PSG(job_streams)) { zend_hash_destroy(PSG(job_streams)); FREE_HASHTABLE(PSG(job_streams)); PSG(job_streams) = NULL; }

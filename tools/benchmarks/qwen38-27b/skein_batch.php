@@ -3,7 +3,7 @@
  * Skein on the 27B, batched decode through slot pools (the protocol of llama.cpp's batched-bench and vllm_bench.py: B sequences of a 128-token prompt,
  * 128 new tokens each): php skein_batch.php <file.gguf | model dir> <ggml device: ggml-cuda:0> <B list, e.g. 1,2,4,8> [new tokens, 128] [prompt tokens, 128]
  * One Generator with slots = the largest B; per B a warm-up round (each composition of calls compiles once), then B fibers, each a generate() of its own
- * prompt. Prints per B: the aggregate tokens/s of the decode phase (from the moment every sequence has its first token: llama.cpp's TG phase), end to
+ * prompt (B = 1: one generate() outside a fiber, as one sequence runs; B1_FIBER=1: in a fiber as the others). Prints per B: the aggregate tokens/s of the decode phase (from the moment every sequence has its first token: llama.cpp's TG phase), end to
  * end (prompts included), and per sequence.
  */
 require (getenv('SKEIN_STD') ?: __DIR__ . '/../../../bindings/php/skein-std') . '/vendor/autoload.php';
@@ -31,6 +31,10 @@ Skein\set_waiter(fn($s) => Fiber::suspend($s));
 $round = function (int $b, int $n) use ($gen, $prompts) {
     $fib = $streams = $times = [];
     $t0 = microtime(true);
+    if ($b === 1 && !getenv('B1_FIBER')) {   // (round 96) one sequence as its user runs it, outside a fiber: the token stays on the device, the next step queued while this one computes
+        foreach ($gen->generate($prompts[0], $n) as $_) $times[0][] = microtime(true);
+        return [$t0, $times];
+    }
     for ($k = 0; $k < $b; $k++) {
         $p = $prompts[$k];
         $fib[$k] = new Fiber(function () use ($gen, $p, $n, $k, &$times) { foreach ($gen->generate($p, $n) as $_) $times[$k][] = microtime(true); });

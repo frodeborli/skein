@@ -343,6 +343,7 @@ static void run_graph(sk_graph *g, HashTable *bindings, const char **names, zval
 	o.outputs = names;
 	o.noutputs = nreq;
 	o.async_min_ns = ps_waiter() && EG(active_fiber) ? -1 : INT64_MAX;   /* (-1: the graph's option async_min_ns, else libskein's default) */
+	if (PSG(defer_runs)) { o.async_min_ns = INT64_MAX; o.flags |= SK_RUN_DEFER; }   /* (round 96: queued at once, in a fiber too; the value read later, Skein\ready()) */
 	if (into) {
 		dst = ecalloc(nreq ? nreq : 1, sizeof(ps_dl));
 		dstp = ecalloc(nreq ? nreq : 1, sizeof(DLManagedTensorVersioned *));
