@@ -26,4 +26,10 @@ cat > composer.json <<'JSON'
 JSON
 x composer install --no-interaction --no-progress
 x cp /work/generate.php .
+if [ -n "$HOST_RUN" ]; then
+	# (the device is not reachable in the container: the installed extensions and the app to /work/out, run.sh runs them on the host)
+	e=$(php-config --extension-dir); rm -rf /work/out && mkdir -p /work/out
+	x cp -a "$e/buffers.so" "$e/skein.so" "$e/skein" /app /work/out/ && chmod -R a+rX /work/out
+	exit 0
+fi
 x flock /work/gpu.lock php -d memory_limit=-1 generate.php /model "$dev" 24
