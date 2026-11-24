@@ -22,7 +22,7 @@ apt-get install -y build-essential cmake curl unzip git pkg-config php8.3-cli ph
 
 - **NVIDIA, CUDA**: the CUDA toolkit 12 (`nvcc`): NVIDIA's packages (`cuda-toolkit-12-8`), or a `nvidia/cuda:*-devel` container image.
   Without a GPU visible at build time, pass the architectures to build for: `--with-skein-cuda-architectures="86;89"`.
-- **Any GPU, Vulkan**: `apt-get install -y libvulkan-dev glslc`, plus the GPU's Vulkan driver (NVIDIA's driver brings its own; Mesa:
+- **Any GPU, Vulkan**: `apt-get install -y libvulkan-dev glslc spirv-headers`, plus the GPU's Vulkan driver (NVIDIA's driver brings its own; Mesa:
   `mesa-vulkan-drivers`).
 - **CPU only**: nothing more.
 

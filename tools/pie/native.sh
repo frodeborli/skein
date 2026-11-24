@@ -41,7 +41,9 @@ for d in "${CUDA_HOME:-}" "${CUDA_PATH:-}" /usr/local/cuda /opt/cuda; do [ -z "$
 have_vulkan=no
 vk_missing=
 { pkg-config --exists vulkan 2>/dev/null || [ -f /usr/include/vulkan/vulkan.h ] || [ -f /usr/local/include/vulkan/vulkan.h ] || [ -n "${VULKAN_SDK:-}" ]; } || vk_missing="the Vulkan headers and loader (libvulkan-dev)"
-command -v glslc >/dev/null 2>&1 || vk_missing="${vk_missing:+$vk_missing and }the shader compiler glslc (glslc; or the LunarG Vulkan SDK)"
+command -v glslc >/dev/null 2>&1 || vk_missing="${vk_missing:+$vk_missing, }the shader compiler glslc (glslc; or the LunarG Vulkan SDK)"
+{ [ -f /usr/include/spirv/unified1/spirv.hpp ] || [ -f /usr/local/include/spirv/unified1/spirv.hpp ] || [ -f /opt/homebrew/include/spirv/unified1/spirv.hpp ] || [ -n "${VULKAN_SDK:-}" ]; } ||
+	vk_missing="${vk_missing:+$vk_missing, }the SPIR-V headers (spirv-headers)"
 [ -z "$vk_missing" ] && have_vulkan=yes
 
 case $CUDA in
@@ -50,7 +52,7 @@ no) ;;
 *) if [ -n "$nvcc" ]; then CUDA=yes; else CUDA=no; fi ;;
 esac
 case $VULKAN in
-yes) [ "$have_vulkan" = yes ] || die "Vulkan was asked for (--enable-skein-vulkan) and $vk_missing is missing: $pkg libvulkan-dev glslc" ;;
+yes) [ "$have_vulkan" = yes ] || die "Vulkan was asked for (--enable-skein-vulkan) and $vk_missing is missing: $pkg libvulkan-dev glslc spirv-headers" ;;
 no) ;;
 *) VULKAN=$have_vulkan ;;
 esac
@@ -60,7 +62,7 @@ no) ;;
 *) if [ "$os" = Darwin ]; then METAL=yes; else METAL=no; fi ;;
 esac
 if [ "$gpu_nvidia" = yes ] && [ "$CUDA" = no ] && [ "$VULKAN" = no ] && [ "${SKEIN_CUDA:-auto}" = auto ] && [ "${SKEIN_VULKAN:-auto}" = auto ]; then
-	die "this machine has an NVIDIA GPU, and neither the CUDA toolkit (nvcc) nor the Vulkan SDK ($vk_missing) is installed, so only the CPU backend could be built. Install the CUDA toolkit 12 (https://developer.nvidia.com/cuda-downloads; Debian/Ubuntu: nvidia-cuda-toolkit), or $pkg libvulkan-dev glslc; or build for the CPU only: --disable-skein-cuda --disable-skein-vulkan"
+	die "this machine has an NVIDIA GPU, and neither the CUDA toolkit (nvcc) nor the Vulkan SDK ($vk_missing) is installed, so only the CPU backend could be built. Install the CUDA toolkit 12 (https://developer.nvidia.com/cuda-downloads; Debian/Ubuntu: nvidia-cuda-toolkit), or $pkg libvulkan-dev glslc spirv-headers; or build for the CPU only: --disable-skein-cuda --disable-skein-vulkan"
 fi
 say "backends: CPU yes, CUDA $CUDA${nvcc:+ ($nvcc)}, Vulkan $VULKAN, Metal $METAL"
 

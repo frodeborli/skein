@@ -21,7 +21,7 @@ curl -fsSL -o "$ctx/pie.phar" "$PIE_URL"
 cp "$here/inside.sh" "$here/generate.php" "$ctx/"
 case $kind in
 cuda) image=nvidia/cuda:12.8.0-devel-ubuntu24.04; caps=compute,utility; dev=ggml-cuda:0; extra=; opts= ;;
-vulkan) image=ubuntu:24.04; caps=graphics,compute,utility; dev=ggml-vulkan:0; extra="libvulkan-dev glslc libvulkan1"; opts="--enable-skein-vulkan" ;;
+vulkan) image=ubuntu:24.04; caps=graphics,compute,utility; dev=ggml-vulkan:0; extra="libvulkan-dev glslc libvulkan1 spirv-headers"; opts="--enable-skein-vulkan" ;;
 *) echo "unknown kind $kind"; exit 1 ;;
 esac
 echo "== $kind: $image, skein $(git -C "$root" rev-parse --short HEAD)$( [ -n "$(git -C "$root" status --porcelain)" ] && echo ' (with uncommitted changes)')"
