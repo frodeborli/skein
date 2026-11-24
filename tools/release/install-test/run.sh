@@ -28,6 +28,8 @@ vulkan) image=ubuntu:24.04; caps=graphics,compute,utility; dev=ggml-vulkan:0; ex
 esac
 echo "== $kind: $image, skein $(git -C "$root" rev-parse --short HEAD)$( [ -n "$(git -C "$root" status --porcelain)" ] && echo ' (with uncommitted changes)')"
 [ -n "${BASE_IMAGE:-}" ] && image=$BASE_IMAGE   # (an image with step 1's packages installed already: apt-get install is then a no-op)
+# (Vulkan: the NVIDIA container toolkit brings the driver's libraries but not always its Vulkan ICD file: the host's, read-only)
+icd=; [ "$kind" = vulkan ] && for f in /usr/share/vulkan/icd.d/nvidia_icd.json /etc/vulkan/icd.d/nvidia_icd.json; do [ -f "$f" ] && icd="-v $f:/etc/vulkan/icd.d/nvidia_icd.json:ro" && break; done
 docker run --rm --gpus all -e NVIDIA_DRIVER_CAPABILITIES=$caps -e EXTRA_PACKAGES="$extra" -e PIE_OPTIONS="$opts" --memory=40g --memory-swap=40g \
-	-v "$ctx:/work" -v "$GPU_LOCK:/work/gpu.lock" -v "$QWEN35_DIR:/model:ro" "$image" sh /work/inside.sh "$dev" > "$work/$kind.log" 2>&1
+	-v "$ctx:/work" -v "$GPU_LOCK:/work/gpu.lock" -v "$QWEN35_DIR:/model:ro" $icd "$image" sh /work/inside.sh "$dev" > "$work/$kind.log" 2>&1
 echo "== $kind: exit $?"
