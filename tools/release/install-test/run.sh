@@ -14,7 +14,9 @@ GPU_LOCK=${GPU_LOCK:-/home-lvm/frode/skein/runs/gpu.lock}
 PIE_URL=https://github.com/php/pie/releases/download/1.6.0/pie.phar
 PIE_SHA256=81041b276f4e23dfdfa6dc941e5745f9adec824a1bcf6141e226181ef43f519e
 ctx=$work/$kind
-rm -rf "$ctx" && mkdir -p "$ctx/src/skein"
+# (the previous run's build files are root's, written in the container: removed by root in a container)
+[ -d "$ctx" ] && docker run --rm -v "$work:/w" ubuntu:24.04 rm -rf "/w/$kind"
+mkdir -p "$ctx/src/skein"
 (cd "$root" && git ls-files -co --exclude-standard -z | tar --null -T - -cf -) | tar -x -C "$ctx/src/skein"
 curl -fsSL -o "$ctx/pie.phar" "$PIE_URL"
 [ "$( (sha256sum "$ctx/pie.phar" 2>/dev/null || shasum -a 256 "$ctx/pie.phar") | cut -d' ' -f1)" = "$PIE_SHA256" ] || { echo "pie.phar: wrong sha256"; exit 1; }

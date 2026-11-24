@@ -102,15 +102,19 @@ lib=$OUT/lib
 mkdir -p "$lib/plugins"
 
 # ggml: shared libraries in one directory, each finding the others beside it (macOS: the Metal shaders embedded; no BLAS or Accelerate, so that
-# ggml-cpu sums as on Linux)
+# ggml-cpu sums as on Linux). Configured from llama.cpp's root, as llama.cpp builds it (ggml/ alone is the standalone ggml repository's
+# layout, and llama.cpp's copy lacks its ggml.pc.in), with llama.cpp's own parts off; only the target ggml (and its backends) is built.
 say "building ggml (CUDA takes a while)"
-cmake -S "$src/ggml" -B "$OUT/ggml" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF \
+cmake -S "$src" -B "$OUT/ggml" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF \
+	-DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
+	-DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_OPENSSL=OFF \
 	-DGGML_CUDA=$( [ "$CUDA" = yes ] && echo ON || echo OFF) -DGGML_VULKAN=$( [ "$VULKAN" = yes ] && echo ON || echo OFF) \
 	-DGGML_METAL=$( [ "$METAL" = yes ] && echo ON || echo OFF) ${arch:+"-DCMAKE_CUDA_ARCHITECTURES=$arch"} ${nvcc:+"-DCMAKE_CUDA_COMPILER=$nvcc"} \
 	$( [ "$os" = Darwin ] && echo "-DGGML_METAL_EMBED_LIBRARY=ON -DGGML_BLAS=OFF -DGGML_ACCELERATE=OFF") \
-	-DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$lib" -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$lib" -DCMAKE_BUILD_RPATH="$origin" -DCMAKE_INSTALL_RPATH="$origin" \
+	-DCMAKE_BUILD_RPATH="$origin" -DCMAKE_INSTALL_RPATH="$origin" \
 	>"$OUT/ggml-configure.log" 2>&1 || { tail -40 "$OUT/ggml-configure.log"; die "configuring ggml failed (log: $OUT/ggml-configure.log)"; }
-cmake --build "$OUT/ggml" -j "$jobs" >"$OUT/ggml-build.log" 2>&1 || { tail -40 "$OUT/ggml-build.log"; die "building ggml failed (log: $OUT/ggml-build.log)"; }
+cmake --build "$OUT/ggml" -j "$jobs" --target ggml >"$OUT/ggml-build.log" 2>&1 || { tail -40 "$OUT/ggml-build.log"; die "building ggml failed (log: $OUT/ggml-build.log)"; }
+for f in "$OUT"/ggml/bin/libggml*; do cp -P "$f" "$lib/"; done   # (llama.cpp's root puts every library in bin/)
 
 # libskein and its ggml plugin
 say "building libskein and its ggml plugin"
