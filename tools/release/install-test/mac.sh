@@ -14,6 +14,9 @@ x() { echo "+ $*"; "$@"; }
 eval "$(/opt/homebrew/bin/brew shellenv)"
 mkdir -p "$W/bin" && cd "$W"
 export PATH="$W/bin:$PATH"
+# (PIE's and Composer's state in the work directory, fresh each run: by default PIE keeps it in ~/.pie, Composer in ~/Library/Caches)
+rm -rf "$W/pie-home" "$W/composer-home"
+export PIE_WORKING_DIRECTORY="$W/pie-home" COMPOSER_HOME="$W/composer-home" COMPOSER_CACHE_DIR="$W/composer-home/cache"
 P="$W/php/bin/php"; HP=/opt/homebrew/bin/php; CFG="--with-php-config=$W/php/bin/php-config"
 if [ ! -x "$W/php/bin/php" ]; then
 	x curl -fsSL -o php.tar.xz "https://www.php.net/distributions/php-$PHPV.tar.xz"

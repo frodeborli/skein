@@ -55,6 +55,10 @@ By default each backend is built when its toolkit is found. The build stops with
 when the machine has an NVIDIA GPU but neither the CUDA toolkit nor the Vulkan SDK. `pie install -v` shows the build's output, and the logs
 are in the build directory PIE prints (`native/*.log`).
 
+PIE remembers each package it was asked for, also one whose build failed (in `~/.pie/php<version>_<hash>/pie.json`), and resolves
+them all on every `pie install` for that PHP. After a failed `pie install skein/ext-skein`, fix the cause and install it again; a `pie install`
+of another package fails to resolve until then, or until its line is removed from that pie.json.
+
 **5. The library and a first run:**
 
 ```sh

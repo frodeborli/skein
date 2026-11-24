@@ -70,12 +70,13 @@ void load_plugin(const std::string &path)
 	for (const std::string &p : loaded_paths) if (p == path) return;
 	loaded_paths.push_back(path);
 	dl = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-	if (!dl) { host_log(1, dlerror()); return; }
+	/* (warnings: a plugin that does not load leaves its devices out, and nothing else would say why) */
+	if (!dl) { host_log(SK_HINT_WARNING, (std::string("the plugin ") + path + " does not load: " + dlerror()).c_str()); return; }
 	init = (skein_plugin_init_fn)dlsym(dl, "skein_plugin_init");
-	if (!init) { host_log(1, ("no skein_plugin_init in " + path).c_str()); dlclose(dl); return; }
+	if (!init) { host_log(SK_HINT_WARNING, ("no skein_plugin_init in " + path).c_str()); dlclose(dl); return; }
 	handles.push_back(dl);
 	loading_dl = dl;
-	if (init(&host_api, register_backend) != SK_OK) host_log(1, ("the plugin failed to initialise: " + path + ": " + last_error()->message).c_str());
+	if (init(&host_api, register_backend) != SK_OK) host_log(SK_HINT_WARNING, ("the plugin failed to initialise: " + path + ": " + last_error()->message).c_str());
 	loading_dl = nullptr;
 }
 
@@ -92,7 +93,9 @@ void load_path(const std::string &p)
 		if (!d) return;
 		while ((e = readdir(d))) {
 			std::string n = e->d_name;
-			if (n.size() > 3 && n.compare(n.size() - 3, 3, ".so") == 0 && n.compare(0, 15, "libskein-backend") == 0) files.push_back(p + "/" + n);
+			/* (round 97: the prefix was compared over 15 of its 16 characters, so a directory loaded nothing; only files named directly did) */
+			static const std::string prefix = "libskein-backend";
+			if (n.size() > 3 && n.compare(n.size() - 3, 3, ".so") == 0 && n.compare(0, prefix.size(), prefix) == 0) files.push_back(p + "/" + n);
 		}
 		closedir(d);
 		std::sort(files.begin(), files.end());

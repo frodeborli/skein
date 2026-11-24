@@ -245,7 +245,7 @@ SK_API sk_status sk_context_create(const sk_context_options *o, sk_context **out
 		ctx->hint_user_data = o->hint_user_data;
 		if (o->cache_dir) ctx->cache_dir = o->cache_dir;
 	}
-	backends_init(o ? o->plugin_paths : nullptr);
+	{ HintScope hs(ctx); backends_init(o ? o->plugin_paths : nullptr); }   /* (a plugin that does not load: the caller's hint, a warning) */
 	schemas_init(ctx);
 	*out = ctx;
 	return SK_OK;
