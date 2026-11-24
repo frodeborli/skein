@@ -2197,7 +2197,9 @@ static bool mapped_table(const sk_program *p, int32_t i)
 	int32_t tb = p->steps[i].operands[0];
 	if (p->steps[tb].kind == SK_STEP_OP && p->steps[tb].op == SKOP_CAST && p->steps[tb].noperands == 1) tb = p->steps[tb].operands[0];
 	const sk_step &t = p->steps[tb];
-	return t.kind == SK_STEP_PARAM && t.ndim == 2 && (t.dtype == SK_FLOAT32 || t.dtype == SK_FLOAT16 || t.dtype == SK_BFLOAT16);
+	if (!(t.kind == SK_STEP_PARAM && t.ndim == 2 && (t.dtype == SK_FLOAT32 || t.dtype == SK_FLOAT16 || t.dtype == SK_BFLOAT16))) return false;
+	if (t.dims[0] < 0 || t.dims[1] < 0) return false;
+	return (uint64_t)t.dims[0] * (uint64_t)t.dims[1] * (t.dtype == SK_FLOAT32 ? 4u : 2u) >= SK_MAPPED_LOOKUP_MIN_BYTES;   /* (smaller: the front) */
 }
 
 /* the front of p for backend be (NULL: no table to keep out, or the backend's device is host memory) */

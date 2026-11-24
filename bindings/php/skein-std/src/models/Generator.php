@@ -140,7 +140,7 @@ final class Generator
         if (($num === 'exact') !== ($this->builtNumerics === 'exact') && $this->build !== null) {   // to or from exact: another step graph (the states stay)
             $m = $this->source->withNumerics($num);
             $this->model = $this->model instanceof Qwen3_5 && $m instanceof Qwen3_5 ? $m->withStateDtype($this->model->stateDtype()) : $m;   // (the states stay: their dtype too)
-            $this->graph = $this->made($this->build, $this->where['backend'], $this->where['options']);
+            $this->graph = $this->made($this->build, $this->where['backend'], $this->where['options']); $this->frontless = null;
             $this->seen = $this->source->settingsVersion();
         }
         $user = self::snake($this->source->graphSettings());
@@ -504,7 +504,7 @@ final class Generator
                 $this->defaults['max_batch_tokens'] = $tokens;
             }
         }
-        $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($this->cacheLen, $this->embedInGraph, $this->sampleK, $this->slots), $backend, $opts);
+        $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($this->cacheLen, $this->embedInGraph, $this->sampleK, $this->slots), $backend, $opts); $this->frontless = null;
         $spec = [];
         foreach ($this->model->stateSpec($this->cacheLen) as $name => [$dt, $shape]) {
             $shape[0] = $slots;
@@ -632,7 +632,7 @@ final class Generator
             }
             $feed = $last;   // the token the next step reads (host memory)
             for ($i = 0; $i < $maxNew;) {
-                if ($this->active === 1 && $this->devicePipelined($sampler)) {
+                if ($this->active === 1 && $this->devicePipelined($sampler) && (\Fiber::getCurrent() === null || $this->noHostLookups())) {
                     // (round 96) alone: the token stays on the device and feeds the next step, queued while this one computes; the host reads each
                     // token one step behind (a stop token costs the step queued after it). When another sequence arrives, back to the steps below
                     // at the next token (they coalesce with its steps); here again when it is alone
@@ -668,6 +668,21 @@ final class Generator
     private function devicePipelined(?Sampler $sampler): bool
     {
         return $this->sampleK === 0 && $this->embedInGraph && $this->onCuda() && ($sampler === null || $this->samplesOnDevice($sampler)) && !getenv('SKEIN_NO_PIPELINE');
+    }
+
+    /** (round 96) whether the step plans gather the token's row on the device: a table kept on the host (libskein's lookup front: a block-quantised
+     *  table, one too small to map, or a device that cannot map host memory) is read there by the token id, and with the token on the device each
+     *  queued step would read it back and finish before Skein\ready(): in a fiber it would never wait, and the others would not run until it is done
+     *  (outside a fiber nothing else runs, and the loop is still the faster one). Known once a step plan has run (until then: no) */
+    private ?bool $frontless = null;
+
+    private function noHostLookups(): bool
+    {
+        if ($this->frontless !== null) return $this->frontless;
+        $plans = $this->project->stats($this->graph)['plans'] ?? [];
+        if (!$plans) return false;
+        foreach ($plans as $pl) foreach ($pl['lookups'] ?? [] as $lk) if (($lk['where'] ?? 'host') === 'host') return $this->frontless = false;
+        return $this->frontless = true;
     }
 
     private function onCuda(): bool

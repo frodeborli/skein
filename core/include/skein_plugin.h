@@ -274,7 +274,12 @@ typedef struct sk_backend_device {
                                               products, or products in parts of a few rows): temporaries of the operands' and the result's size that the
                                               placement's estimate counts for each such product (round 59) */
 #define SK_DEVICE_MAPPED_LOOKUPS 4u         /* (round 96) the backend reads a table that a program only looks rows up in where it is in host memory (mapped
-                                              for the device; the rows gathered there by indices on the device): libskein keeps no lookup front for it */
+                                              for the device; the rows gathered there by indices on the device): libskein keeps no lookup front for it,
+                                              for a table of SK_MAPPED_LOOKUP_MIN_BYTES or more */
+#define SK_MAPPED_LOOKUP_MIN_BYTES (64ull << 20)   /* (round 96) the smallest table mapped: registering a table maps whole pages, and a smaller
+                                              one shares its pages with other allocations of the heap (an input that starts in them and ends past
+                                              them makes CUDA's copies of it fail: "invalid argument"); a table this large is in a mapping of its own
+                                              (a file's, or an allocator's mmap). Smaller tables keep libskein's lookup front */
 #define SK_DEVICE_Q8_1_PRODUCTS 1u         /* the device multiplies block-quantised weights by Q8_1-quantised activations with integer kernels, faster
                                               than its exact products: under the prefer 'speed', the numerics 'auto' keep a program's activation
                                               quantisations (sk_program.numerics) on it */

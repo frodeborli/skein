@@ -46,3 +46,41 @@ t('generator: the device loop in fibers, a second sequence joining and leaving; 
         check($g->deviceSteps - $mark['left'] >= 10, "$what: A went back to the device loop when alone (" . ($g->deviceSteps - $mark['left']) . ' steps queued after B)');
     }
 });
+
+/* round 96 (gate failure: every 27B Q4_K_M row of gen-gates missing): a table kept on the host (a lookup front: a block-quantised table, or one under
+ * SK_MAPPED_LOOKUP_MIN_BYTES, as qwen3_5-tiny's) is read by the token id there, and the device loop read each queued step's token back: in a fiber
+ * it never waited, ran its whole generation before the next fiber started, and start() gave the caller no stream (stream_select(): "not a valid
+ * stream resource"). In a fiber such a sequence takes the step-by-step loop (it waits, the others run); outside a fiber it keeps the device loop */
+t('generator: a host lookup table in a fiber: the sequence waits and others run (qwen3_5-tiny, ggml-cuda)', function () {
+    $devs = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($x) => str_starts_with($x, 'ggml-cuda')));
+    if (!$devs) { echo "     (skipped: no ggml-cuda device)\n"; return; }
+    $p = new Skein\Project();
+    $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', DType::Float32, project: $p, slots: 2);
+    $g = new Skein\models\Generator($m, 64, ['backend' => 'ggml', 'device' => $devs[0]]);
+    $pa = [1, 2, 3, 4, 5]; $pb = [9, 8, 7];
+    $aloneA = iterator_to_array($g->generate($pa, 16), false);
+    $aloneB = iterator_to_array($g->generate($pb, 8), false);
+    $front = false;
+    foreach ($p->stats((fn() => $this->graph)->call($g))['plans'] as $pl) foreach ($pl['lookups'] ?? [] as $lk) $front = $front || $lk['where'] === 'host';
+    check($front, 'the step plans keep the table on the host (the case this tests)');
+    check($g->deviceSteps > 0, 'outside a fiber: the device loop (' . $g->deviceSteps . ' steps queued)');
+    Skein\set_waiter(fn($s) => Fiber::suspend($s));
+    try {
+        $got = ['a' => [], 'b' => []]; $order = '';
+        $fa = new Fiber(function () use ($g, $pa, &$got, &$order) { foreach ($g->generate($pa, 16) as $x) { $got['a'][] = $x; $order .= 'a'; } });
+        $fb = new Fiber(function () use ($g, $pb, &$got, &$order) { foreach ($g->generate($pb, 8) as $x) { $got['b'][] = $x; $order .= 'b'; } });
+        $fib = ['a' => $fa]; $streams = ['a' => $fa->start()];   // (B starts once A decodes alone: A's 3rd token)
+        check(is_resource($streams['a']), 'A waits in its fiber (start() gave a stream)');
+        while ($fib) {
+            if (!isset($fib['b']) && !$fb->isStarted() && count($got['a']) >= 3) { $fib['b'] = $fb; $streams['b'] = $fb->start(); }
+            $r = array_filter($streams, 'is_resource'); $w = $e = null;
+            if ($r && !stream_select($r, $w, $e, 300)) throw new RuntimeException('timeout');
+            foreach ($r as $k => $_) { $s = $fib[$k]->resume(); if ($fib[$k]->isTerminated()) unset($fib[$k], $streams[$k]); else $streams[$k] = $s; }
+            foreach ($fib as $k => $f) if ($f->isTerminated()) unset($fib[$k], $streams[$k]);
+        }
+    } finally {
+        Skein\set_waiter(null);
+    }
+    check($got['a'] === $aloneA && $got['b'] === $aloneB, "the tokens are each one's alone");
+    check(str_contains($order, 'b') && strpos($order, 'b') < strrpos($order, 'a'), "B started after A's 3rd token, and its tokens came before A was done ($order)");
+});

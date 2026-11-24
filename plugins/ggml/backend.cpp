@@ -67,6 +67,32 @@
 #include <string>
 #include <vector>
 
+#ifdef SKEIN_GGML_CUDA_KERNELS
+/* (round 96) every copy between host memory and a tensor goes through these: a piece at a time, never across the edge of a registered (mapped)
+ * range (skein_host_cut(), run_graph.cu). ggml's own names are defined to them below */
+extern "C" size_t skein_host_cut(const void *p, size_t n);
+static void sk_tensor_set(ggml_tensor *t, const void *d, size_t off, size_t n)
+{
+	for (size_t k; n; n -= k, d = (const char *)d + k, off += k) ggml_backend_tensor_set(t, d, off, k = skein_host_cut(d, n));
+}
+static void sk_tensor_get(const ggml_tensor *t, void *d, size_t off, size_t n)
+{
+	for (size_t k; n; n -= k, d = (char *)d + k, off += k) ggml_backend_tensor_get(t, d, off, k = skein_host_cut(d, n));
+}
+static void sk_tensor_set_async(ggml_backend_t be, ggml_tensor *t, const void *d, size_t off, size_t n)
+{
+	for (size_t k; n; n -= k, d = (const char *)d + k, off += k) ggml_backend_tensor_set_async(be, t, d, off, k = skein_host_cut(d, n));
+}
+static void sk_tensor_get_async(ggml_backend_t be, const ggml_tensor *t, void *d, size_t off, size_t n)
+{
+	for (size_t k; n; n -= k, d = (char *)d + k, off += k) ggml_backend_tensor_get_async(be, t, d, off, k = skein_host_cut(d, n));
+}
+#define ggml_backend_tensor_set sk_tensor_set
+#define ggml_backend_tensor_get sk_tensor_get
+#define ggml_backend_tensor_set_async sk_tensor_set_async
+#define ggml_backend_tensor_get_async sk_tensor_get_async
+#endif
+
 namespace {
 
 const sk_host_api *host;
@@ -1543,7 +1569,7 @@ struct Tr {
 		if (!check) {
 			const uint8_t *b = param_bytes(p, k);
 			const size_t n = ggml_nbytes(t);
-			if (!b || skein_host_map(b, n) != 0) return mapped_tabs[k] = nullptr;   /* (not mapped: uploaded as any weight) */
+			if (!b || n < SK_MAPPED_LOOKUP_MIN_BYTES || skein_host_map(b, n) != 0) return mapped_tabs[k] = nullptr;   /* (not mapped: uploaded as any weight) */
 			pl->hmaps.push_back({ b, n });
 			const uint8_t *base = (const uint8_t *)((uintptr_t)b & ~(uintptr_t)63);   /* (a buffer starts aligned: the table where it is, inside it) */
 			ggml_backend_buffer_t hb = ggml_backend_cpu_buffer_from_ptr((void *)base, n + (size_t)(b - base));

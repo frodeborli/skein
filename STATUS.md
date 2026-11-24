@@ -596,6 +596,21 @@ Round 96 (2026-11-23), single-sequence decode speed (Qwen3.8-27B AWQ, B = 1, the
     bytes more than estimated). Extending the norm's lifetime to the sum's in the cut model as well made a 64-token qwen2.5-0.5b's GPU
     stage estimate 50 GB (each rule alone was fine): not kept. **Open bug (round 97's list):** the stage estimate
     jumps by orders of magnitude with where the cuts fall; reproduce with that rule back in `place.c` and ProjectTest's budget test.
+  - Fixed after the first gate run (four local failures):
+    - Mapping a table registered the whole pages around it, and a copy that started in a registered range and ended past it failed in
+      CUDA ("invalid argument": `onnx_ops.phpt` about one run in six on a 16 KB rotary cache in the heap; SmolLM2's ONNX initializers, one
+      buffer). The plugin's copies between host memory and tensors now go a piece at a time, never across a registered range's edge
+      (`skein_host_cut()`), and only tables of 64 MiB or more are mapped (`SK_MAPPED_LOOKUP_MIN_BYTES`); smaller ones keep the front.
+      Tests `mapped_tables_heap.phpt` (300 fresh projects of the rotary model) and `mapped_tables_edges.phpt` (a weight and an input
+      that start in a mapped table's last page).
+    - A table kept on the host (a lookup front: block-quantised GGUF tables, small tables) is read by the token id there, so the device
+      loop read each queued step's token back and never waited in `Skein\ready()`. In a fiber the sequence ran its whole generation
+      before the others started; this is why every 27B Q4_K_M row of gen-gates was missing (`start()` gave no stream). In a fiber
+      such a sequence now takes the step-by-step loop; outside a fiber it keeps the device loop. Test in `DeviceLoopTest.php`
+      (qwen3_5-tiny, B joining after A's 3rd token).
+    - The memory gate's lookup row took the table's bytes from the front, which a mapped table no longer has ("0 bytes"). The held
+      memory was right: 2542796800 bytes less, the table's exact size. The gate (`runs/r96/lookups.php`) now takes a mapped table's
+      bytes from its shape.
 - Not done this round (next): the norm kernel itself (5.1 us against vLLM's 3 us for add + norm: one block per row; a faster form changes
   the summation order, so only under `auto`), the q/k l2 norms into the gated delta kernel (96 kernels, 169 us), the elementwise chains
   of the gates (unary/gated kernels, 324 a step), casts and state copies (97 kernels, 156 us), and item 3 (the 6144 x 5120, 5120 x 6144

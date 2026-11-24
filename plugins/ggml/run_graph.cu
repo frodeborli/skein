@@ -105,6 +105,22 @@ extern "C" int skein_host_map(const void *p, size_t n)
 	host_maps[b] = { len, 1 };
 	return 0;
 }
+/* (round 96) how many bytes from p (of n) a copy may take in one piece: up to the first edge of a registered range inside [p, p + n). A copy
+ * from or to host memory that starts in a registered range and ends past it fails (CUDA takes the whole copy for pinned memory: "invalid
+ * argument"), and a registered table's pages hold its neighbours too (other weights of a file, the heap's allocations) */
+extern "C" size_t skein_host_cut(const void *p, size_t n)
+{
+	const uintptr_t a = (uintptr_t)p, e = a + n;
+	uintptr_t cut = e;
+	std::lock_guard<std::mutex> lk(host_map_mu);
+	for (auto &m : host_maps) {
+		const uintptr_t b = m.first, be = m.first + m.second.first;
+		if (b > a && b < cut) cut = b;
+		if (be > a && be < cut) cut = be;
+	}
+	return (size_t)(cut - a);
+}
+
 extern "C" void skein_host_unmap(const void *p, size_t n)
 {
 	uintptr_t b; size_t len;
