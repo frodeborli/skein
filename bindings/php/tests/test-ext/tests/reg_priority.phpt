@@ -32,6 +32,7 @@ echo E(fn() => new Skein\Project(backend: 'nope')), "\n";
 // the device of the inputs decides: a tensor on "test:0" can only be computed by the test backend
 $d = bgt_device_tensor(2);
 echo S((new Add($d, 1))->compute()), ' ', E(fn() => (new Add($d, 1))->withInputs([])->compute()) === S((new Add($d, 1))->compute()) ? 'same' : 'differs', "\n";
+// (round 97) the reference backend reads a device tensor through a copy in host memory; the test backend cannot make one (no transfer)
 echo E(fn() => (new Skein\Project(backend: 'reference'))->compute((new Graph(['y' => new Add($d, 1)])), [])), "\n";
 echo E(fn() => (new Graph(['y' => new Add($x, $d)]))->compute(['x' => $tx])[0]), "\n";
 $d2 = bgt_device_tensor(2);
@@ -53,7 +54,7 @@ Float64[103.0,1.0,1.0] {"compiles":2,"runs":2,"frees":0,"ninputs":1,"nparams":1,
 ["Float64[3.0,1.0,0.0]"]["Float64[4.0,5.0]"]["Float646.0"]
 ValueError: new Project(): no backend 'nope' (%s)
 Float64[1.0,0.0,1.0] same
-Error: The reference backend computes on host memory only; use Tensor::to(CpuDevice::get())
+Error: No backend can move this tensor (on test:0) to the host
 Float64[4.0,1.0,1.0]
 Float64[2.0,0.0,2.0]
 Float64[9.0,12.0] ValueError: Backend 'test' cannot run this graph Error: No backend can compute this graph on the device 'test:0'

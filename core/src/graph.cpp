@@ -1016,6 +1016,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		c->front = front.release();
 		if (be != &placer_rec && be->b.run != reference_backend.run) {   /* (round 67: for explain(), the tables that stay on the device and why) */
 			const sk_backend_device *bd = backend_device(be, options);
+			if (bd) { c->dev_type = bd->dlpack_device_type; c->dev_id = bd->dlpack_device_id; }
 			if (bd && !bd->host_accessible) c->lookup_kept = lookup_kept_words(&prog->p, prog->params.data(), bd->name, lookups_on_device(options), (bd->flags & SK_DEVICE_MAPPED_LOOKUPS) != 0);
 		}
 		/* a CONST_PARAMS plan is shared by the graphs of the same structure and the same captured tensors (the plan cache): it holds those tensors, and
@@ -1770,6 +1771,24 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 	for (uint32_t i = 0; i < nc; i++) outs[i] = *wrote ? dst[i] : nullptr;
 	if (!nc) return SK_OK;
 	clear_error();
+	/* (round 97) an input on a device other than the plan's: copied to host memory for this run (the backend uploads it), as the placement moves
+	 * tensors between devices; counted for explain(). Such a run is not deferred: the copies live until it returns */
+	std::vector<DLManagedTensorVersioned *> moved;
+	struct FreeMoved { std::vector<DLManagedTensorVersioned *> &v; ~FreeMoved() { for (auto *m : v) m->deleter(m); } } free_moved{ moved };
+	if (!builtin && c->dev_type >= 0)
+		for (const DLManagedTensorVersioned *&in : rp.ins) {
+			if (!in || device_is_host(in->dl_tensor.device) || (in->dl_tensor.device.device_type == c->dev_type && in->dl_tensor.device.device_id == c->dev_id)) continue;
+			DLManagedTensorVersioned *h = nullptr;
+			if (sk_transfer(nullptr, in, "cpu", &h) != SK_OK) return last_status();
+			moved.push_back(h);
+			in = h;
+			uint64_t n = 1;
+			for (int d = 0; d < h->dl_tensor.ndim; d++) n *= (uint64_t)h->dl_tensor.shape[d];
+			AutoCopies &a = auto_copies();
+			a.between_devices++;
+			a.between_devices_bytes += n * h->dl_tensor.dtype.bits / 8;
+		}
+	if (!moved.empty()) rp.defer = false;
 	auto tr = std::chrono::steady_clock::now();
 	if (c->front) {   /* round 67: the rows the run looks up, from the tables in host memory */
 		if ((st = lookup_front_prepare(c->front, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), rp.fr)) != SK_OK) return st;

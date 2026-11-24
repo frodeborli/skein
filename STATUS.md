@@ -699,6 +699,9 @@ What changed for the beta:
 - [AGENTS.md](AGENTS.md): a task map of the PHP API with programs that DocsTest runs; [docs/install.md](docs/install.md); issue templates,
   [CONTRIBUTING.md](CONTRIBUTING.md).
 - Install tests: `tools/release/install-test/` (clean containers with CUDA and with Vulkan; the Mac with Metal and its own PHP 8.3).
+- Plugin ABI 8: a device's struct_size, kind (cpu, gpu) and free memory; `Skein\devices()` shows kind and free_memory.
+- Copies made to read inputs: the reference backend reads device tensors through host memory, and a run reads another device's tensor
+  through host memory instead of falling back to the reference backend for the whole run; `explain()` counts them.
 
 Known at the beta:
 - The default project (`$graph->compute()`, models made without a project) runs a graph that names no device on the reference backend.

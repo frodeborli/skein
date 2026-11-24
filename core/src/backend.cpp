@@ -148,6 +148,8 @@ void backends_init(const char *const *paths)
 
 size_t backend_count() { return registry.size(); }
 
+AutoCopies &auto_copies() { static AutoCopies *a = new AutoCopies; return *a; }
+
 sk_status backend_devices(BackendRec *be, const sk_backend_device **out, size_t *count)
 {
 	const sk_backend_device *ds = nullptr;

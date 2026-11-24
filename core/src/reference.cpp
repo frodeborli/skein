@@ -156,9 +156,17 @@ static rv *rv_from_tensor(const DLManagedTensorVersioned *m)
 	const uint8_t *data = (const uint8_t *)t.data + t.byte_offset;
 
 	if (!type_of_tensor(m, &ti)) { fail(SK_E_TYPE, "The reference backend cannot read a tensor of this dtype"); return NULL; }
-	if (!device_is_host(t.device)) {
-		fail(SK_E_UNSUPPORTED, "The reference backend computes on host memory only; use Tensor::to(CpuDevice::get())");
-		return NULL;
+	if (!device_is_host(t.device)) {   /* (round 97) a device tensor: read from a copy in host memory, made by the backend that owns it */
+		DLManagedTensorVersioned *h = nullptr;
+		if (sk_transfer(nullptr, m, "cpu", &h) != SK_OK) return NULL;
+		r = rv_from_tensor(h);
+		if (r) {
+			AutoCopies &a = auto_copies();
+			a.to_host_for_reference++;
+			a.to_host_for_reference_bytes += (uint64_t)r->n * desc(ti.dtype).bits / 8;
+		}
+		h->deleter(h);
+		return r;
 	}
 	const DTypeDesc &d = desc(ti.dtype);
 	{

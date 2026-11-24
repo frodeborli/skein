@@ -210,6 +210,11 @@ size_t backend_count();
 void backends_shutdown();
 BackendRec *backend_at(size_t i);         /* by priority, highest first */
 BackendRec *backend_find(const char *name);
+/* copies libskein makes by itself so that a computation can read its inputs (round 97, Frode's rule: results stay where they were computed,
+ * whatever needs them elsewhere gets a copy): a device tensor read by the reference backend; an input on a device other than its plan's
+ * (through host memory). Counted for explain() (the process's) */
+struct AutoCopies { std::atomic<uint64_t> to_host_for_reference{0}, to_host_for_reference_bytes{0}, between_devices{0}, between_devices_bytes{0}; };
+AutoCopies &auto_copies();
 /* be's devices in this libskein's layout of sk_backend_device (its devices() through struct_size: the fields a plugin built before them lacks
  * are 0); the array is the plugin's, or this thread's copy until the next call for be on this thread */
 sk_status backend_devices(BackendRec *be, const sk_backend_device **out, size_t *count);

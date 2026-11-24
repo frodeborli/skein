@@ -2226,6 +2226,18 @@ SK_API sk_status sk_project_explain(sk_project *p, const sk_graph *recipe, char 
 			s += "  bringing weights back to " + (devname.count(d) ? devname[d] : d) + (kind == "spill" ? " from the spill directory: " : " from host memory or their files: ") + b + "\n";
 		}
 	}
+	{   /* (round 97) the copies libskein made by itself so that a computation could read its inputs */
+		AutoCopies &a = auto_copies();
+		if (a.to_host_for_reference || a.between_devices) s += "\nCopies made to read inputs (this process)\n";
+		if (a.to_host_for_reference) {
+			snprintf(b, sizeof b, "%" PRIu64 " tensors, %.1f MB", a.to_host_for_reference.load(), a.to_host_for_reference_bytes.load() / 1e6);
+			s += "  from devices to host memory for the reference backend: " + std::string(b) + "\n";
+		}
+		if (a.between_devices) {
+			snprintf(b, sizeof b, "%" PRIu64 " tensors, %.1f MB", a.between_devices.load(), a.between_devices_bytes.load() / 1e6);
+			s += "  from one device to another's run, through host memory: " + std::string(b) + "\n";
+		}
+	}
 	s += "\nEvents\n";
 	if (p->events.empty()) s += "  none: nothing was moved, nothing waited long, nothing was refused\n";
 	for (auto &e : p->events) {

@@ -50,6 +50,8 @@ struct Compiled {
 	double compile_ms = 0;                     /* the backend's compile() (sk_graph_stats) */
 	std::string policy;                        /* the resolved policy, JSON (sk_graph_stats: "policy") */
 	std::atomic<uint64_t> hits{0}, runs{0}, run_ns{0};   /* plan cache hits after the first; synchronous runs and their time */
+	int32_t dev_type = -1, dev_id = 0;         /* (round 97) the DLPack device its backend runs it on (-1: not known): an input on another
+	                                            * device is copied to host memory for the run (run_sync), not refused */
 	~Compiled();
 };
 

@@ -165,6 +165,10 @@ $p = new Skein\Project('ggml:ggml-cuda:0', prefer: 'accuracy');   // a runtime o
 found and the default settings. It has no setters; a program that wants other devices or settings makes a Project of its own (below).
 
 **Execution**
+- Results stay where they were computed; a computation that needs one elsewhere gets a copy (0.1.0-beta1): the reference backend reads a
+  device tensor through a copy in host memory, and a run on one device reads another device's tensor through host memory (before, the whole
+  run fell back to the reference backend). `Project::explain()` counts these copies ("Copies made to read inputs"). Reading a device result
+  from PHP (`toArray()`, `$t[i]`) still needs `->to(Buffers\CpuDevice::get())`: ext-buffers reads host memory only.
 - Plans are cached by the structure of the graph (ops, attributes, dtypes, shapes), never by values. A step graph with fixed shapes compiles once and can be replayed.
 - `withInputs()` substitutes inputs. `withDimensions(['batch' => [1, 8, 32]])` gives symbolic dimensions bounds (min, opt, max).
 
