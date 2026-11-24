@@ -435,7 +435,7 @@ t('project: waiting: a run that waits longer than the lease timeout is refused, 
     $want = project_tokens($a, $long, 2);
     $p->setHoldWindow(30.0);   // (the device is kept for 'busy', which ran last)
     $prev = Skein\waiter();
-    Skein\set_waiter(fn($s) => Fiber::suspend($s));
+    Skein\setup_async(fn($s) => Fiber::suspend($s));
     try {
         $fa = new Fiber(fn() => project_tokens($a, $long, 2));
         $fb = new Fiber(function () use ($b) { try { project_tokens($b, [1, 2, 3], 3); } catch (RuntimeException $e) { return $e->getMessage(); } return 'ran'; });
@@ -448,7 +448,7 @@ t('project: waiting: a run that waits longer than the lease timeout is refused, 
         while (!$fa->isTerminated()) { $r = [$sa]; $w = $e = null; stream_select($r, $w, $e, 30); $sa = $fa->resume(); }
         check($fa->getReturn() === $want, 'the other fiber gave other tokens');
     } finally {
-        Skein\set_waiter($prev);
+        Skein\setup_async($prev);
     }
 });
 

@@ -27,7 +27,7 @@ if ($po = getenv('PLAN_OPTS')) $opts = json_decode($po, true, 4, JSON_THROW_ON_E
    // ggml-cuda: products of these weight types with this many rows or more as MMQ, e.g. MMQ_FROM=q4_K:4
 if ($devs = getenv('DEVICES')) $opts = ['backend' => 'auto', 'devices' => json_decode($devs, true, 4, JSON_THROW_ON_ERROR), 'placement' => 'pipeline'];   // a pipeline: DEVICES='{"ggml:ggml-cuda:0":"20G",...}'
 $gen = new Skein\models\Generator($model, $plen + $new + 8, $opts);
-Skein\set_waiter(fn($s) => Fiber::suspend($s));
+Skein\setup_async(fn($s) => Fiber::suspend($s));
 $round = function (int $b, int $n) use ($gen, $prompts) {
     $fib = $streams = $times = [];
     $t0 = microtime(true);

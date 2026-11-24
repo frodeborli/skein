@@ -33,6 +33,7 @@ static PHP_GINIT_FUNCTION(skein)
 	memset(skein_globals, 0, sizeof(*skein_globals));
 	zend_hash_init(&skein_globals->leaves, 64, NULL, ptr_dtor_none, 1);
 	ZVAL_UNDEF(&skein_globals->waiter);
+	ZVAL_UNDEF(&skein_globals->gather);
 	ZVAL_UNDEF(&skein_globals->default_project);
 }
 

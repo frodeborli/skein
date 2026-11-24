@@ -425,7 +425,7 @@ static const zend_module_dep deps[] = {
 zend_module_entry skein_test_module_entry = {
 	STANDARD_MODULE_HEADER_EX, NULL, deps,
 	"skein_test", functions, PHP_MINIT(skein_test), PHP_MSHUTDOWN(skein_test), NULL, PHP_RSHUTDOWN(skein_test), PHP_MINFO(skein_test),
-	"0.1.0", STANDARD_MODULE_PROPERTIES
+	"0.1.0-beta1", STANDARD_MODULE_PROPERTIES
 };
 
 ZEND_GET_MODULE(skein_test)

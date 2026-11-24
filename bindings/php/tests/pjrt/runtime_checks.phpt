@@ -6,7 +6,7 @@ pjrt: errors that only the values of a run reveal (take() and scatter_add() of a
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, CpuDevice, DType};
 use Skein\{Graph, Input};
-use function Skein\set_waiter;
+use function Skein\setup_async;
 use Skein\{Add, Cast, Cond, Less, Pow, Reshape, Scan, ScatterAdd, Sum, Take, UpdateSlice, WhileLoop};
 
 function T(DType $dt, array $shape, array $v) { return Buffer::fromString(pack('e*', ...$v))->view(DType::Float64, [count($v)])->convert($dt)->buffer->view($dt, $shape); }
@@ -74,16 +74,16 @@ $m = new Graph([new Take($t, $i)]);
 $pm = new Skein\Project(backend: 'pjrt', options: ['mesh' => '1']);
 foreach ($ins as $what => $in) { try { $r = json_encode(flat($pm->compute($m, ['t' => $tv, 'i' => $in['i']])[0])); } catch (Throwable $e) { $r = get_class($e) . ': ' . $e->getMessage(); } echo "partitioned, $what: $r\n"; }
 
-/* asynchronously (set_waiter(), a Fiber): the run is made again synchronously and fails with the message */
+/* asynchronously (setup_async(), a Fiber): the run is made again synchronously and fails with the message */
 $a = new Graph([new Take($t, $i)]);
 $pa = new Skein\Project(backend: 'pjrt', options: ['async_min_ns' => 0]);
 $pa->compute($a, ['t' => $tv, 'i' => $ins['in range']['i']]);
 $calls = 0;
-set_waiter(function ($stream) use (&$calls) { $calls++; $r = [$stream]; $w = $e = null; stream_select($r, $w, $e, 5); });
+setup_async(function ($stream) use (&$calls) { $calls++; $r = [$stream]; $w = $e = null; stream_select($r, $w, $e, 5); });
 $f = new Fiber(function () use ($pa, $a, $ins, $tv) { try { $pa->compute($a, ['t' => $tv, 'i' => $ins['out of range']['i']]); return 'no error'; } catch (Throwable $e) { return get_class($e) . ': ' . $e->getMessage(); } });
 $f->start();
 echo 'asynchronously, out of range: ', $f->getReturn(), '; the waiter was called: ', $calls > 0 ? 'yes' : 'no', "\n";
-set_waiter(null);
+setup_async(null);
 ?>
 --EXPECT--
 take, in range: as the reference

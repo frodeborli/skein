@@ -14,7 +14,7 @@
 
 extern zend_module_entry skein_module_entry;
 #define phpext_skein_ptr &skein_module_entry
-#define PHP_SKEIN_VERSION "0.1.0"
+#define PHP_SKEIN_VERSION "0.1.0-beta1"
 
 #if defined(ZTS) && defined(COMPILE_DL_SKEIN)
 ZEND_TSRMLS_CACHE_EXTERN()
@@ -89,6 +89,7 @@ ZEND_BEGIN_MODULE_GLOBALS(skein)
 	HashTable snapshots;              /* Tensor object -> its latest snapshot (the captured DLPack tensor, which holds the Tensor); the request's */
 	bool snapshots_on;
 	zval waiter;
+	zval gather;                      /* (round 97) Skein\setup_async()'s second closure: called before a partial run on an idle device */
 	bool defer_runs;                  /* (round 96) Skein\defer_runs() */
 	zval default_project;             /* Skein\Project::default()'s object (the request's) */
 	void **in_waiter;                    /* the fibers (or 1: no fiber) whose waiter is running: compute() there blocks; other fibers go async. A set, not a
@@ -202,6 +203,10 @@ extern zend_class_entry *ps_ce_graph;
 
 /* waits for a job with the waiter ($waiter($stream)); false with an exception pending */
 bool ps_job_wait_with(sk_job *job, zval *waiter);
+/* (round 97) whether setup_async() has a gather closure; and, for a job queued holding the device (SK_RUN_GATHER), the call of it and the end of
+ * the hold (false with an exception pending) */
+bool ps_gather_set(void);
+bool ps_job_gather(sk_job *job);
 
 /* ggml/ggml.c */
 void ps_ggml_minit(void);

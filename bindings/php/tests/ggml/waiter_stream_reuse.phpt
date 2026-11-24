@@ -19,7 +19,7 @@ $row = Buffer::fromString(pack('f*', ...array_fill(0, $n, 0.5)))->view(DType::Fl
 $J = fn($t) => json_encode($t->to(Buffers\CpuDevice::get())->jsonSerialize());
 $want = $J($pg->compute($g, ['x' => $row])[0]);
 $ids = []; $close = false; $closed = 0;
-Skein\set_waiter(function ($s) use (&$ids, &$close, &$closed) {
+Skein\setup_async(function ($s) use (&$ids, &$close, &$closed) {
     $ids[] = get_resource_id($s);
     $r = Fiber::suspend($s);
     if ($close) { fclose($s); $closed++; $close = false; }

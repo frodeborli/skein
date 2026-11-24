@@ -109,7 +109,7 @@ final class StableDiffusion
      * An image for $prompt: [1, 3, H, W] Float32 (-1 .. 1). $latents: the starting noise [1, 4, H/8, W/8] (null: drawn from $seed with PHP's
      * Mt19937 and Box-Muller: not torch's numbers); $graphs: graphs() made before (kept compiled between images); they run in the model's project
      * (the constructor's). Fibers generating with the same graphs at once share their runs: their text encodings
-     * and their denoising steps coalesce into batches (Skein\\set_waiter(); rows at different steps, prompts, guidance and step counts alike)
+     * and their denoising steps coalesce into batches (Skein\\setup_async(); rows at different steps, prompts, guidance and step counts alike)
      */
     public function generate(string $prompt, int $steps = 25, float $guidance = 7.5, ?Tensor $latents = null, int $seed = 0, int $height = 512, int $width = 512,
         ?array $graphs = null, string $negative = ''): Tensor

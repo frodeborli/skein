@@ -3,7 +3,7 @@ namespace Skein\data;
 
 /**
  * The next batches made while the device computes. step($fn) runs $fn(batch) (a training step: Optimizer::step(), a compute()) inside a Fiber with
- * a Skein\set_waiter() waiter: on a backend that runs asynchronously (pjrt, ggml) compute() gives control to the waiter while the work
+ * a Skein\setup_async() waiter: on a backend that runs asynchronously (pjrt, ggml) compute() gives control to the waiter while the work
  * runs, and the waiter makes the next batches (up to $depth ahead) before it waits for the job. Elsewhere it is a plain call: the batches are made
  * between the steps. The batches and the Loader's position are the same as without it; state() is the position of the next batch step() will use
  * (the batches made ahead are made again after a restore, identically).
@@ -27,7 +27,7 @@ final class Prefetch
         $t = microtime(true);
         [$b] = $this->ahead ? array_shift($this->ahead) : [$this->loader->next()];
         $this->exposed += microtime(true) - $t;
-        \Skein\set_waiter(function ($stream) {
+        \Skein\setup_async(function ($stream) {
             $r = [$stream]; $w = $e = null;
             while (count($this->ahead) < $this->depth && stream_select($r, $w, $e, 0) === 0) {   /* the device still works: one more batch */
                 $t = microtime(true);
@@ -44,7 +44,7 @@ final class Prefetch
             $f->start($b);
             return $f->getReturn();
         } finally {
-            \Skein\set_waiter(null);
+            \Skein\setup_async(null);
         }
     }
 

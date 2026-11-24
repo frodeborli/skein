@@ -4,6 +4,7 @@
  * it parks the fiber meanwhile). */
 #include "php_skein.h"
 #include "zend_exceptions.h"
+#include "zend_closures.h"
 #include "main/php_streams.h"
 #include "skein_arginfo.h"
 #include <unistd.h>
@@ -13,6 +14,36 @@
 
 static php_stream *job_stream_new(int handle);
 
+/* the async setup: the waiter ($readable, called with a stream) and the gather closure (NULL: none). The one place both are set and removed (a
+ * separate reset function would call it with two NULLs) */
+static void async_set(zval *readable, zval *gather)
+{
+	zval_ptr_dtor(&PSG(waiter));
+	zval_ptr_dtor(&PSG(gather));
+	ZVAL_UNDEF(&PSG(waiter));
+	ZVAL_UNDEF(&PSG(gather));
+	if (readable) ZVAL_COPY(&PSG(waiter), readable);
+	if (readable && gather) ZVAL_COPY(&PSG(gather), gather);
+}
+
+/* Skein\setup_async(?Closure $readableSuspendFn, ?Closure $gatherSuspendFn = null) (round 97): null removes the setup */
+PHP_FUNCTION(Skein_setup_async)
+{
+	zend_object *r = NULL, *g = NULL;
+
+	ZEND_PARSE_PARAMETERS_START(1, 2)
+		Z_PARAM_OBJ_OF_CLASS_OR_NULL(r, zend_ce_closure)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_OBJ_OF_CLASS_OR_NULL(g, zend_ce_closure)
+	ZEND_PARSE_PARAMETERS_END();
+	if (!r && g) { zend_argument_value_error(2, "must be null when $readableSuspendFn is null"); RETURN_THROWS(); }
+	zval rz, gz;
+	if (r) ZVAL_OBJ(&rz, r);
+	if (g) ZVAL_OBJ(&gz, g);
+	async_set(r ? &rz : NULL, g ? &gz : NULL);
+}
+
+/* Skein\set_waiter(): deprecated since 0.1.0-beta1 (setup_async()); the deprecation is the function's flag (the stub's @deprecated) */
 PHP_FUNCTION(Skein_set_waiter)
 {
 	zval *w = NULL;
@@ -21,8 +52,28 @@ PHP_FUNCTION(Skein_set_waiter)
 		Z_PARAM_ZVAL(w)
 	ZEND_PARSE_PARAMETERS_END();
 	if (Z_TYPE_P(w) != IS_NULL && !zend_is_callable(w, 0, NULL)) { zend_argument_type_error(1, "must be a valid callback or null"); RETURN_THROWS(); }
-	zval_ptr_dtor(&PSG(waiter));
-	if (Z_TYPE_P(w) == IS_NULL) ZVAL_UNDEF(&PSG(waiter)); else ZVAL_COPY(&PSG(waiter), w);
+	async_set(Z_TYPE_P(w) == IS_NULL ? NULL : w, NULL);
+}
+
+bool ps_gather_set(void) { return Z_TYPE(PSG(gather)) != IS_UNDEF; }
+
+bool ps_job_gather(sk_job *job)
+{
+	if (!sk_job_gathering(job)) return true;
+	if (Z_TYPE(PSG(gather)) != IS_UNDEF) {
+		void *me = EG(active_fiber) ? (void *)EG(active_fiber) : (void *)1;   /* (marked as in a waiter: a compute() inside it runs synchronously) */
+		if (PSG(n_in_waiter) == PSG(cap_in_waiter)) { PSG(cap_in_waiter) = PSG(cap_in_waiter) ? 2 * PSG(cap_in_waiter) : 8; PSG(in_waiter) = erealloc(PSG(in_waiter), PSG(cap_in_waiter) * sizeof(void *)); }
+		PSG(in_waiter)[PSG(n_in_waiter)++] = me;
+		zval ret, fn;
+		ZVAL_UNDEF(&ret);
+		ZVAL_COPY(&fn, &PSG(gather));   /* (held: the closure may remove the setup) */
+		call_user_function(NULL, NULL, &fn, &ret, 0, NULL);
+		zval_ptr_dtor(&fn);
+		for (uint32_t i = 0; i < PSG(n_in_waiter); i++) if (PSG(in_waiter)[i] == me) { PSG(in_waiter)[i] = PSG(in_waiter)[--PSG(n_in_waiter)]; break; }
+		zval_ptr_dtor(&ret);
+	}
+	sk_job_gather_end(job);   /* (after an exception too: the calls queued meanwhile go) */
+	return !EG(exception);
 }
 
 /* Skein\waiter(): the waiter a compute() would call here (null: none, or inside a waiter), for code that waits for its own events the same way */
@@ -97,6 +148,8 @@ void ps_job_rshutdown(void)
 	PSG(defer_runs) = false;
 	zval_ptr_dtor(&PSG(waiter));
 	ZVAL_UNDEF(&PSG(waiter));
+	zval_ptr_dtor(&PSG(gather));
+	ZVAL_UNDEF(&PSG(gather));
 	if (PSG(job_streams)) { zend_hash_destroy(PSG(job_streams)); FREE_HASHTABLE(PSG(job_streams)); PSG(job_streams) = NULL; }
 	if (PSG(in_waiter)) efree(PSG(in_waiter));
 	PSG(in_waiter) = NULL;

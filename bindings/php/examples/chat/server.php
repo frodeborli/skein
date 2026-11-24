@@ -7,7 +7,7 @@
  * GET /stats: the generator's batching counters. POST /v1/completions with {"prompt": "text" (or a list of token ids), "max_tokens": n, "temperature": t} (OpenAI's shape, enough of it for
  * load.php): {"choices": [{"text": ...}], "usage": {"prompt_tokens": p, "completion_tokens": n}}. It generates max_tokens tokens (no stop token: as
  * the load test's ignore_eos). Each connection is a Fiber; a Fiber waits by suspending with the stream it waits for (a socket to read, or a
- * computation's stream through Skein\set_waiter()), and the loop below resumes it when the stream is readable.
+ * computation's stream through Skein\setup_async()), and the loop below resumes it when the stream is readable.
  */
 require (getenv('SKEIN_STD') ?: __DIR__ . '/../../skein-std') . '/vendor/autoload.php';
 use Buffers\DType;
@@ -19,7 +19,7 @@ $model = $project->load($path, name: 'chat', rank: 'interactive', options: [   /
     'slots' => (int)$slots, 'settings' => ['maxBatch' => max(8, (int)$slots)]]);
 $tok = $model->weights instanceof Skein\gguf\Weights ? $model->weights->tokenizer() : Skein\tokenizers\load($path);
 $gen = new Skein\models\Generator($model, (int)$ctx, ['backend' => 'ggml', 'device' => $device, 'embedInGraph' => false]);
-Skein\set_waiter(fn($stream) => Fiber::suspend($stream));
+Skein\setup_async(fn($stream) => Fiber::suspend($stream));
 
 /** one connection: the request, the completion, the response */
 $handle = function ($conn) use ($gen, $tok) {

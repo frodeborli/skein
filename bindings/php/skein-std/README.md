@@ -1,8 +1,8 @@
 # skein-std
 
 Building blocks for designing neural networks **by hand** in PHP, on top of libskein's PHP extension (`../`, namespace `Skein\`) and
-[ext-buffers](../../../../ext-buffers) (beside libskein) (`Buffers\`: tensors and dtypes), with any of libskein's backends underneath (reference,
-ggml, pjrt). Package `frodeborli/skein-std`. What works today, measured, and what is missing: [STATUS.md](../../../STATUS.md). PHP 8.3 or later (the extension builds on 8.3; ext-buffers currently needs 8.4, so a working installation is 8.4 for now); `ext-mbstring` is required.
+[ext-buffers](https://github.com/frodeborli/php-ext-buffers) (`Buffers\`: tensors and dtypes), with any of libskein's backends underneath (reference,
+ggml, pjrt). Package `skein/std` (`composer require skein/std`; the extensions: `pie install frodeborli/ext-buffers`, then `pie install skein/ext-skein`; see [docs/install.md](https://github.com/frodeborli/skein/blob/main/docs/install.md)). What works today, measured, and what is missing: [STATUS.md](https://github.com/frodeborli/skein/blob/main/STATUS.md). PHP 8.3 or later; `ext-mbstring` is required. Licence: MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE).
 
 The goal is not "run this model". It is that the library has what it takes for you to write the model yourself: every layer in `src/models/` is ordinary PHP over the
 primitives (`MatMul`, `Where`, `Sum`, `Take`, ...), and loading a checkpoint is only a consumer that proves the building blocks are complete. What had to exist, and why it is
@@ -105,7 +105,7 @@ transformers reference data.
 
 ## Licence
 
-Dual-licensed under the [MIT licence](../../../LICENSE-MIT) or the [Apache License 2.0](../../../LICENSE-APACHE), at your option
+Dual-licensed under the [MIT licence](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option
 (`SPDX-License-Identifier: MIT OR Apache-2.0`). MIT so that code can move into projects such as llama.cpp and ggml; Apache-2.0 for its
 explicit patent grant (there are no patent plans). Vendored third-party files keep their own licences: `core/include/dlpack.h` and
 `plugins/pjrt/third_party/pjrt_c_api.h` are Apache-2.0.

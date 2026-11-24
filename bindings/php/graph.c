@@ -343,6 +343,7 @@ static void run_graph(sk_graph *g, HashTable *bindings, const char **names, zval
 	o.outputs = names;
 	o.noutputs = nreq;
 	o.async_min_ns = ps_waiter() && EG(active_fiber) ? -1 : INT64_MAX;   /* (-1: the graph's option async_min_ns, else libskein's default) */
+	if (o.async_min_ns == -1 && ps_gather_set()) o.flags |= SK_RUN_GATHER;   /* (round 97: setup_async()'s gather closure) */
 	if (PSG(defer_runs)) { o.async_min_ns = INT64_MAX; o.flags |= SK_RUN_DEFER; }   /* (round 96: queued at once, in a fiber too; the value read later, Skein\ready()) */
 	if (into) {
 		dst = ecalloc(nreq ? nreq : 1, sizeof(ps_dl));
@@ -375,6 +376,7 @@ static void run_graph(sk_graph *g, HashTable *bindings, const char **names, zval
 		bname = es.backend;
 	} else {
 	if (sk_run(g, ri.b, ri.n, &o, &job) != SK_OK) { ps_throw(); goto out; }
+	if (!ps_job_gather(job)) goto out;
 	if (sk_job_poll(job, &state) != SK_OK && state != SK_JOB_RUNNING) { ps_throw(); goto out; }
 	if (state == SK_JOB_RUNNING) {
 		waiter = ps_waiter();

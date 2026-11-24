@@ -114,7 +114,7 @@ extern "C" {
 
 SK_API const sk_error *sk_last_error(void) { return sk::last_error(); }
 SK_API uint32_t sk_abi_version(void) { return SKEIN_ABI_VERSION; }
-SK_API const char *sk_version(void) { return "0.1.0"; }
+SK_API const char *sk_version(void) { return SKEIN_VERSION; }
 
 SK_API sk_status sk_dtype_promote(sk_dtype a, sk_dtype b, sk_dtype *out)
 {

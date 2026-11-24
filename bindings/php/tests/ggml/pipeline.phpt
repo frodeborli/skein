@@ -6,7 +6,7 @@ ggml: pipelines (a placement over several devices, each stage a graph with its o
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\set_waiter;
+use function Skein\setup_async;
 use Skein\{Add, Exp, MatMul, Sigmoid, Tanh};
 
 function F(array $v, array $shape): Buffers\Tensor { return Buffer::fromString(pack('f*', ...$v))->view(DType::Float32, $shape); }

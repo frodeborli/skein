@@ -18,7 +18,7 @@ $pg = new Project(backend: 'ggml', options: ['async_min_ns' => 0, 'device' => Sk
 $row = Buffer::fromString(pack('f*', ...array_fill(0, $n, 0.5)))->view(DType::Float32, [1, $n]);
 $pg->compute($g, ['x' => $row]);
 $waits = [];
-Skein\set_waiter(function ($s) use (&$waits) { $waits[spl_object_id(Fiber::getCurrent())] = true; return Fiber::suspend($s); });
+Skein\setup_async(function ($s) use (&$waits) { $waits[spl_object_id(Fiber::getCurrent())] = true; return Fiber::suspend($s); });
 $calls = $waited = 0;
 $fibers = [];
 for ($k = 0; $k < 2; $k++) $fibers[$k] = new Fiber(function () use ($pg, $g, $row, &$waits, &$calls, &$waited) {

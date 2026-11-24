@@ -564,7 +564,7 @@ final class Generator
         if (count($this->freeSlots) < $n || $this->slotWaiters) {
             $waiter = \Skein\waiter();
             if ($waiter === null || \Fiber::getCurrent() === null) {
-                throw new \LogicException("Every slot is taken: a generate() waits for one only inside a Fiber with a waiter (Skein\\set_waiter())");
+                throw new \LogicException("Every slot is taken: a generate() waits for one only inside a Fiber with a waiter (Skein\\setup_async())");
             }
             $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
             stream_set_blocking($pair[0], false);

@@ -6,7 +6,7 @@ ggml: dynamic batching (asynchronous runs on the plugin's worker): concurrent co
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\set_waiter;
+use function Skein\setup_async;
 use Skein\{Add, MatMul, Sum, Tanh};
 
 function F(array $v, array $shape): Buffers\Tensor { return Buffer::fromString(pack('f*', ...$v))->view(DType::Float32, $shape); }
@@ -32,7 +32,7 @@ function run_fibers(array $fns): array
     ksort($results);
     return [$results, $order];
 }
-set_waiter(fn($stream) => Fiber::suspend($stream));
+setup_async(fn($stream) => Fiber::suspend($stream));
 
 $n = 384;   // (enough work per run that the calls overlap the run in flight)
 $x = new Input('x', DType::Float32, ['batch', $n]);

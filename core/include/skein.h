@@ -86,7 +86,8 @@ SK_API const sk_error *sk_last_error(void);        /* never NULL; status SK_OK i
  *    sk_job_error() returns it at any time, from any thread, as often as needed; when sk_job_poll/wait/results report
  *    the failure, they also copy it into the calling thread's sk_last_error() for convenience. */
 SK_API uint32_t sk_abi_version(void);
-SK_API const char *sk_version(void);                /* e.g. "0.1.0" */
+#define SKEIN_VERSION "0.1.0-beta1"    /* the release (semantic version; sk_version() is the library's at run time) */
+SK_API const char *sk_version(void);                /* SKEIN_VERSION of the library loaded, e.g. "0.1.0-beta1" */
 
 /* ===================================================================================================================
  * Element types (the order and names of ext-buffers' DType; DLPack mapping available)
@@ -676,6 +677,11 @@ typedef struct sk_run_options {
  * and returns, and whatever later reads or writes those tensors outside the device's own queue waits for it (a backend's run_deferred; others run
  * as always). A decode step that feeds its token to the next on the device: the next step is queued while this one computes */
 #define SK_RUN_DEFER 1u
+/* (round 97) a call that would start a run alone on an idle device (dynamic batching; the run would take fewer rows than it may) is queued and
+ * holds the device instead: sk_job_gathering() says so, its caller lets other callers add their calls (a fiber scheduler's turn), then
+ * sk_job_gather_end() runs the queued calls as one. Ignored for runs that do not batch, synchronous runs, pipelines of several stages, and when
+ * the device is busy or others wait already (they coalesce anyway) */
+#define SK_RUN_GATHER 2u
 /* (round 96) a waitable readable once the deferred runs that write t are done (out->handle -1: nothing to wait for; else the caller closes it), so
  * that a fiber can wait for a device tensor's value without blocking its thread */
 SK_API sk_status sk_tensor_ready(sk_context *ctx, const DLManagedTensorVersioned *t, sk_waitable *out);
@@ -711,6 +717,10 @@ SK_API const char *sk_job_backend(const sk_job *job);
 SK_API sk_status sk_job_error(const sk_job *job, sk_error *out);
 /* Best effort; the job still finishes (state CANCELLED) and must still be released. */
 SK_API void sk_job_cancel(sk_job *job);
+/* (round 97) SK_RUN_GATHER: whether the job is queued holding the device (1), and its end: the calls queued meanwhile and it run as one. A job
+ * released while it holds the device lets the others go */
+SK_API int sk_job_gathering(const sk_job *job);
+SK_API sk_status sk_job_gather_end(sk_job *job);
 /* Releasing an unfinished job cancels it if its results are unobservable (no `into`), else lets it finish; libskein
  * keeps everything the job touches alive until the backend has completed. */
 SK_API void sk_job_release(sk_job *job);

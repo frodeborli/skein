@@ -24,7 +24,7 @@ t('generator: the device loop in fibers, a second sequence joining and leaving; 
         $stepA = iterator_to_array($g->generate($pa, 40, $sampling), false);
         putenv('SKEIN_NO_PIPELINE');
         check($stepA === $aloneA, "$what: the device loop's tokens are the step-by-step loop's");
-        Skein\set_waiter(fn($s) => Fiber::suspend($s));
+        Skein\setup_async(fn($s) => Fiber::suspend($s));
         $got = ['a' => [], 'b' => []];
         $fa = new Fiber(function () use ($g, $pa, $sampling, &$got) { foreach ($g->generate($pa, 40, $sampling) as $x) $got['a'][] = $x; });
         $fb = new Fiber(function () use ($g, $pb, $sampling, &$got) { foreach ($g->generate($pb, 12, $sampling + ($sampling ? ['seed' => 8] : [])) as $x) $got['b'][] = $x; });
@@ -38,7 +38,7 @@ t('generator: the device loop in fibers, a second sequence joining and leaving; 
             foreach ($r as $k => $_) { $s = $fib[$k]->resume(); if ($fib[$k]->isTerminated()) unset($fib[$k], $streams[$k]); else $streams[$k] = $s; }
             if (!$r) foreach ($fib as $k => $f) if ($f->isTerminated()) unset($fib[$k], $streams[$k]);
         }
-        Skein\set_waiter(null);
+        Skein\setup_async(null);
         $mark['left'] ??= $g->deviceSteps;
         check($got['a'] === $aloneA, "$what: A's tokens with B joining and leaving are its tokens alone");
         check($got['b'] === $aloneB, "$what: B's tokens beside A are its tokens alone");
@@ -64,7 +64,7 @@ t('generator: a host lookup table in a fiber: the sequence waits and others run 
     foreach ($p->stats((fn() => $this->graph)->call($g))['plans'] as $pl) foreach ($pl['lookups'] ?? [] as $lk) $front = $front || $lk['where'] === 'host';
     check($front, 'the step plans keep the table on the host (the case this tests)');
     check($g->deviceSteps > 0, 'outside a fiber: the device loop (' . $g->deviceSteps . ' steps queued)');
-    Skein\set_waiter(fn($s) => Fiber::suspend($s));
+    Skein\setup_async(fn($s) => Fiber::suspend($s));
     try {
         $got = ['a' => [], 'b' => []]; $order = '';
         $fa = new Fiber(function () use ($g, $pa, &$got, &$order) { foreach ($g->generate($pa, 16) as $x) { $got['a'][] = $x; $order .= 'a'; } });
@@ -79,7 +79,7 @@ t('generator: a host lookup table in a fiber: the sequence waits and others run 
             foreach ($fib as $k => $f) if ($f->isTerminated()) unset($fib[$k], $streams[$k]);
         }
     } finally {
-        Skein\set_waiter(null);
+        Skein\setup_async(null);
     }
     check($got['a'] === $aloneA && $got['b'] === $aloneB, "the tokens are each one's alone");
     check(str_contains($order, 'b') && strpos($order, 'b') < strrpos($order, 'a'), "B started after A's 3rd token, and its tokens came before A was done ($order)");

@@ -383,7 +383,7 @@ Float64 hyperparameter inputs had no ggml type (now held as Float32).
 
 ## Round 27: asynchronous runs
 
-`run_async` runs `pj_run` on a thread of its own (detached, one per run) and completes the job there, so with `Skein\set_waiter()` a
+`run_async` runs `pj_run` on a thread of its own (detached, one per run) and completes the job there, so with `Skein\setup_async()` a
 `compute()`/`computeInto()` inside a Fiber returns control to the caller's other work while XLA computes: a data loader prepares the next batch
 during the training step. Every entry point that touches the plugin's state (compile, free_plan, run, transfer, copy, plan_info) holds one
 recursive lock, so a run on that thread and a call from the binding's thread take turns; the results' deleters only destroy PJRT buffers. A

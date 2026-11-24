@@ -362,7 +362,7 @@ final class Graph implements \JsonSerializable
  * settings of its own. Where a setting comes from, in order: an operation's own (a MatMul's precision) > add() > new Project() > what `prefer`
  * implies. Every run of a recipe in a project takes a lease on the devices of its plan:
  * - its turn: one run per device at a time, granted by rank ('interactive' before 'normal' before 'background'), then first come. A waiting run
- *   inside a Fiber with a waiter (Skein\set_waiter()) suspends that fiber; the others go on;
+ *   inside a Fiber with a waiter (Skein\setup_async()) suspends that fiber; the others go on;
  * - its memory, checked against the project's budget there next to what the project's other recipes hold. When it is short, idle models' weights are
  *   moved off the device, a whole model at a time: the lowest rank first, then the cheapest to bring back, then the least recently used. Weights read
  *   from a model file are dropped (read again when needed), others kept in host memory, or written to the spill directory when host memory is full
@@ -518,13 +518,29 @@ final class Project implements \JsonSerializable
 }
 
 /**
- * Transparent async: with a waiter set, a compute() or computeInto() (Graph or Expression) that runs inside a Fiber on a backend that can run asynchronously starts the work as a job and calls
- * $waiter($job->stream); the waiter returns when the stream is readable (it suspends the fiber), then the results are collected and compute() returns normally. Outside a fiber, without a
- * waiter, for runs that are too small to be worth it (the backend option async_min_ns: new Project(options: ...), add(options: ...); default 200000: the run is timed synchronously the first time) and inside the waiter itself, compute() blocks as it always did.
- * If the waiter throws, the job is cancelled, its native state lives until the work has ended, and the exception propagates. null removes the waiter; it is reset at the end of the request.
+ * Transparent async (round 97). Inside a Fiber, a compute() or computeInto() (Graph or Expression) on a backend that can run asynchronously starts
+ * the work as a job and calls $readableSuspendFn($stream), a PHP stream that becomes readable when the job wants attention; the closure suspends
+ * the fiber until then (phasync: `fn($s) => phasync::readable($s)`; a plain scheduler: `fn($s) => Fiber::suspend($s)` and stream_select() over
+ * the suspended fibers' streams). Then the results are collected and compute() returns normally, while other fibers ran. Skeineady() and a
+ * Generator waiting for a free slot wait the same way.
+ *
+ * $gatherSuspendFn (optional) is called, with no arguments, once before a call would start a partial run on an idle device: the call's graph
+ * batches its rows (dynamic batching), the device runs nothing of it, and the call alone takes fewer rows than a run may. Meanwhile the device
+ * is held: the calls other fibers make queue behind it, and when the closure returns they all run as one (`fn() => phasync::sleep(0.001)`: a
+ * millisecond for the others to come). Without it, the first call starts at once and the others coalesce into the next run.
+ *
+ * Outside a fiber, for runs too small to be worth it (the backend option async_min_ns: new Project(options: ...), add(options: ...); default
+ * 200000 ns, the run timed synchronously the first time) and inside either closure, compute() blocks as before. If a closure throws, the job is
+ * cancelled (its native state lives until the work has ended) and the exception propagates. null removes the setup ($gatherSuspendFn must then
+ * be null too: ValueError); it is reset at the end of the request.
+ */
+function setup_async(?\Closure $readableSuspendFn, ?\Closure $gatherSuspendFn = null): void {}
+/**
+ * The waiter of setup_async() alone (no gather closure); null removes the setup. Deprecated since 0.1.0-beta1: use setup_async().
+ * @deprecated
  */
 function set_waiter(?callable $waiter): void {}
-/** the waiter a compute() here would call (null: none, or inside the waiter itself): for code that waits for its own stream the same way (Generator: a free slot) */
+/** the waiter (setup_async()'s first closure) a compute() here would call (null: none, or inside the waiter itself): for code that waits for its own stream the same way (Generator: a free slot) */
 function waiter(): ?callable {}
 /**
  * Deferred runs (round 96): with $on, a compute() or computeInto() that runs synchronously (outside a fiber with a waiter) and whose results all stay

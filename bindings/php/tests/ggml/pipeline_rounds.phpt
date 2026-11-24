@@ -6,7 +6,7 @@ ggml: a pipeline of two stages and 4 callers that each make one-row calls in a l
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Project};
-use function Skein\set_waiter;
+use function Skein\setup_async;
 use Skein\{Add, MatMul, Sigmoid, Tanh};
 
 function F(array $v, array $shape): Buffers\Tensor { return Buffer::fromString(pack('f*', ...$v))->view(DType::Float32, $shape); }
@@ -29,7 +29,7 @@ $host = fn($t) => $t->to(\Buffers\CpuDevice::get())->jsonSerialize();
 $row = fn(int $k) => F(array_map(fn($i) => cos($i * 0.1 + $k), range(0, $n - 1)), [1, $n]);
 foreach ([1, 2, 4] as $b) $two->compute($g, ['x' => F(array_fill(0, $b * $n, 0.5), [$b, $n])]);   /* (each composition compiles once) */
 
-set_waiter(fn($s) => Fiber::suspend($s));
+setup_async(fn($s) => Fiber::suspend($s));
 $rounds = 12;
 $fibers = $streams = $got = [];
 for ($k = 0; $k < 4; $k++) {

@@ -162,7 +162,7 @@ t('generator: speculative decoding with the model\'s MTP head (mtp => k) gives t
 function run_fibers(array $fns): array
 {
     $prev = Skein\waiter();
-    Skein\set_waiter(fn($stream) => Fiber::suspend($stream));
+    Skein\setup_async(fn($stream) => Fiber::suspend($stream));
     try {
         $fibers = $streams = $results = $order = [];
         foreach ($fns as $k => $fn) {
@@ -182,7 +182,7 @@ function run_fibers(array $fns): array
         ksort($results);
         return [$results, $order];
     } finally {
-        Skein\set_waiter($prev);
+        Skein\setup_async($prev);
     }
 }
 

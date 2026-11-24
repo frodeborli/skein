@@ -1123,7 +1123,7 @@ static sk_status pj_copy(void *state, DLManagedTensorVersioned *dst, const DLMan
 }
 
 /* ---- asynchronous runs (round 27) ----
- * run_async runs pj_run on a thread of its own and completes the job there: with Skein\set_waiter() a compute() inside a Fiber returns to the
+ * run_async runs pj_run on a thread of its own and completes the job there: with Skein\setup_async() a compute() inside a Fiber returns to the
  * caller's other work (the next batch of a data loader) while XLA computes. Every entry point that touches the plugin's state (plans, executables,
  * the upload cache, the scalar buffers) holds one recursive lock, so a run on that thread and a call on the binding's thread take turns; the
  * results' deleters only destroy PJRT buffers (thread safe). A run that fails there completes with SK_E_UNSUPPORTED: libskein makes it again

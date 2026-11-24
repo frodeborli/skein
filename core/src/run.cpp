@@ -104,6 +104,7 @@ struct sk_job {
 	uint64_t compat_with = 0;
 	bool compat_ok = false;
 	sk_job *parent = nullptr;          /* the coalesced run this call is part of */
+	bool gathering = false;            /* (round 97) queued with the device held (SK_RUN_GATHER), until sk_job_gather_end() */
 	size_t member = 0;                 /* its place in it */
 	std::vector<sk_job *> members;     /* a coalesced run: its calls */
 	size_t live = 0;                   /* a coalesced run: the calls that have not taken their results yet */
@@ -127,6 +128,8 @@ namespace sk {
 struct Batcher {
 	std::recursive_mutex mu;
 	bool busy = false;                 /* a run of the graph is on the device */
+	int gathering = 0;                 /* (round 97) calls holding the idle device while their callers gather others (SK_RUN_GATHER): the calls
+	                                    * that come meanwhile wait in q, and sk_job_gather_end() runs them as one */
 	std::deque<sk_job *> q;            /* the calls waiting, first come first */
 	std::map<std::string, sk_graph *> graphs;   /* per composition (outputs, rows per call): the graph that runs the calls as one (held) */
 	int64_t max_rows = 8;              /* rows per run (policy max_batch) */
@@ -667,7 +670,7 @@ static void member_fail(sk_job *m, const char *msg)
 static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 {
 	Batcher *b = bp.get();
-	if (b->busy || b->q.empty()) return;
+	if (b->busy || b->gathering > 0 || b->q.empty()) return;
 	std::vector<sk_job *> ms;
 	std::vector<int64_t> rows;
 	int64_t total = 0, tokens = 0;
@@ -1493,7 +1496,11 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			hold->max_tokens = max_tokens;
 			std::vector<sk_binding> bs(inputs, inputs + ninputs);
 			int64_t rows = call_rows(g, bs);
-			if (hold->busy || !hold->q.empty() || hold->owed > 0 || tl_queue) {   /* the device is taken (or a group of pieces): this call waits for the next batch */
+			/* (round 97) SK_RUN_GATHER: a direct call that finds the device idle and does not fill a run alone is queued, holding the device, while
+			 * its caller lets others add theirs (sk_job_gather_end() runs them) */
+			bool gather = direct && opts && opts->struct_size >= offsetof(sk_run_options, flags) + sizeof(uint32_t) && (opts->flags & SK_RUN_GATHER)
+				&& min_ns != INT64_MAX && rows > 0 && rows < max_rows && !hold->busy && hold->gathering == 0 && hold->q.empty() && hold->owed == 0;
+			if (hold->busy || hold->gathering > 0 || !hold->q.empty() || hold->owed > 0 || tl_queue || gather) {   /* the device is taken (or a group of pieces): this call waits for the next batch */
 				if (rows >= 0 && (min_ns != INT64_MAX || tl_queue)) {
 					if (!chan_open(j)) { job_free(j); return fail(SK_E_IO, "Cannot create the completion channel of a job"); }
 					static std::atomic<uint64_t> serials{ 0 };
@@ -1521,6 +1528,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 					}
 					register_job(g->ctx, j);
 					hold->q.push_back(j);
+					if (gather) { j->gathering = true; hold->gathering++; }
 					*out = j;
 					if (!hold->busy && hold->owed > 0) {   /* (owed calls hold the device back: a full pass goes all the same) */
 						int64_t n = 0;
@@ -1639,6 +1647,21 @@ SK_API sk_status sk_job_error(const sk_job *job, sk_error *out)
 
 SK_API void sk_job_cancel(sk_job *job) { job_cancel(job); }
 
+SK_API int sk_job_gathering(const sk_job *job) { return job && job->gathering ? 1 : 0; }
+
+SK_API sk_status sk_job_gather_end(sk_job *job)
+{
+	if (!job || !job->gathering) return SK_OK;
+	std::shared_ptr<Batcher> b = job->bat;
+	std::lock_guard<std::recursive_mutex> lk(b->mu);
+	job->gathering = false;
+	if (--b->gathering == 0) {
+		launch(job->graph, b);   /* the queued calls as one run (this one first) */
+		for (sk_job *q : b->q) chan_signal(q);   /* (those that did not fit: their waiters poll again) */
+	}
+	return SK_OK;
+}
+
 SK_API void sk_job_release(sk_job *job)
 {
 	if (!job) return;
@@ -1649,6 +1672,11 @@ SK_API void sk_job_release(sk_job *job)
 		if (job->owes) owe_paid(job);
 		job_free(job);
 		return;
+	}
+	if (job->gathering) {   /* released while it held the device (its caller's gather failed): the others go */
+		std::lock_guard<std::recursive_mutex> lk(job->bat->mu);
+		job->gathering = false;
+		if (--job->bat->gathering == 0) for (sk_job *q : job->bat->q) chan_signal(q);
 	}
 	if (job->queued && !job_done(job)) {
 		std::unique_lock<std::recursive_mutex> lk(job->bat->mu);

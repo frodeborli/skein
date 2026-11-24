@@ -1,8 +1,16 @@
 {
-    "name": "frodeborli/skein-std",
+    "name": "skein/std",
     "description": "Building blocks for designing neural networks by hand in PHP on top of ext-buffers and libskein (php-skein): composites (norms, activations, rotary embeddings, attention), safetensors, tokenizers, quantised weights, model builders (Llama, Qwen3.5) and a generation loop.",
     "type": "library",
-    "license": "MIT OR Apache-2.0",
+    "license": [
+        "MIT",
+        "Apache-2.0"
+    ],
+    "homepage": "https://github.com/frodeborli/skein-std",
+    "support": {
+        "issues": "https://github.com/frodeborli/skein/issues",
+        "source": "https://github.com/frodeborli/skein-std"
+    },
     "keywords": [
         "tensor",
         "llm",
@@ -23,20 +31,20 @@
         "ext-mbstring": "*",
         "ext-skein": "*"
     },
-    "suggest": {
-        "ext-skein": "with libskein's ggml plugin: llama.cpp's kernels on CUDA, Vulkan, Metal and the CPU"
-    },
     "autoload": {
         "psr-4": {
             "Skein\\": "src/"
         },
         "files": [
-            "src/functions.php", "src/internal.php",
+            "src/functions.php",
+            "src/internal.php",
             "src/quantized.php",
             "src/safetensors/functions.php",
             "src/tokenizers/functions.php",
-            "src/models/functions.php", "src/models/internal.php",
-            "src/nn/functions.php", "src/nn/internal.php",
+            "src/models/functions.php",
+            "src/models/internal.php",
+            "src/nn/functions.php",
+            "src/nn/internal.php",
             "src/nn/init.php",
             "src/gguf/functions.php",
             "src/data/functions.php",

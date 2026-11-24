@@ -17,7 +17,7 @@ function classes(Expression $e): array { $seen = []; $out = []; $st = [$e]; whil
 
 echo "-- no operation functions; the functions that build no recipe stay\n";
 foreach (['matmul', 'add', 'sum', 'cast', 'topk', 'quantize', 'quantized', 'attention_kv', 'adamw', 'scan_loop', 'while_loop_op', 'cond_op', 'custom_vjp_op', 'philox', 'clamp', 'shard'] as $f) if (function_exists("Skein\\$f")) echo "still a function: $f\n";
-foreach (['grad', 'tap', 'op_schema', 'eager', 'load', 'save', 'tensors_info', 'copy_into', 'quantize_blocks', 'dequantize_blocks', 'backends', 'devices', 'devices_fingerprint', 'set_waiter', 'waiter', 'onnx\load', 'onnx\save'] as $f) if (!function_exists("Skein\\$f")) echo "missing: $f\n";
+foreach (['grad', 'tap', 'op_schema', 'eager', 'load', 'save', 'tensors_info', 'copy_into', 'quantize_blocks', 'dequantize_blocks', 'backends', 'devices', 'devices_fingerprint', 'setup_async', 'waiter', 'onnx\load', 'onnx\save'] as $f) if (!function_exists("Skein\\$f")) echo "missing: $f\n";
 $ops = array_filter(get_declared_classes(), fn($c) => is_subclass_of($c, Operation::class));
 foreach (Op::cases() as $c) if (!in_array($c, [Op::External, Op::Result, Op::Input, Op::Callback, Op::Tensor, Op::TopkValues, Op::TopkIndices], true) && !class_exists('Skein\\' . ($c === Op::Matmul ? 'MatMul' : ($c === Op::MatmulNbits ? 'MatMulNbits' : $c->name)))) echo "no class: {$c->name}\n";
 echo count($ops), " operation classes\n";

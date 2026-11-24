@@ -1,21 +1,21 @@
 --TEST--
-set_waiter(): argument checks; the waiter is only used for backends that run asynchronously (not the reference backend), compute() stays synchronous elsewhere
+setup_async(): argument checks; the waiter is only used for backends that run asynchronously (not the reference backend), compute() stays synchronous elsewhere
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input};
-use function Skein\set_waiter;
+use function Skein\setup_async;
 use Skein\{Add, Mul};
 
 function T(array $v) { return Buffer::fromString(pack('f*', ...$v))->view(DType::Float32, [count($v)]); }
 $x = new Input('x', DType::Float32, [null]);
 $g = new Graph(['y' => new Add(new Mul($x, 2), 1)]);
 
-try { set_waiter('no_such_function'); } catch (TypeError $e) { echo "TypeError\n"; }
+try { setup_async('no_such_function'); } catch (TypeError $e) { echo "TypeError\n"; }
 $calls = 0;
-set_waiter(function ($stream) use (&$calls) { $calls++; });
+setup_async(function ($stream) use (&$calls) { $calls++; });
 
 echo json_encode($g->compute(['x' => T([1, 2])])[0]->jsonSerialize()), "\n";   // not in a fiber
 $f = new Fiber(function () use ($g) {
@@ -27,7 +27,7 @@ $dst = T([0, 0]);
 (new Fiber(fn() => $g->computeInto(['y' => $dst], ['x' => T([1, 2])])))->start();
 echo json_encode($dst->jsonSerialize()), "\n";
 var_dump($calls);
-set_waiter(null);
+setup_async(null);
 echo "ok\n";
 ?>
 --EXPECT--

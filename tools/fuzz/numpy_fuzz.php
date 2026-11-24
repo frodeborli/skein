@@ -88,7 +88,7 @@ function bytes_of(Buffers\Tensor $t): string { return bin2hex((new Contiguous($t
 /* FUZZ_ASYNC: the same expression computed inside a fiber with a waiter set (asynchronously, on a backend that can) must give the bytes compute() gave; with compute() and computeInto() */
 function in_fiber(callable $fn) {
     static $set = false;
-    if (!$set) { Skein\set_waiter(fn($s) => Fiber::suspend($s)); $set = true; }
+    if (!$set) { Skein\setup_async(fn($s) => Fiber::suspend($s)); $set = true; }
     $f = new Fiber($fn);
     $s = $f->start();
     while (!$f->isTerminated()) {
