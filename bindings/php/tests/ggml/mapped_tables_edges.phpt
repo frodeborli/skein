@@ -2,6 +2,8 @@
 ggml (round 96): a table of 64 MiB mapped for the device (looked up in only) whose last page holds the start of another weight of the same buffer (a product's): that weight's upload starts in the registered range and ends past it, which CUDA refused ("invalid argument", SmolLM2's ONNX initializers in one buffer); an input that straddles the table's end, and a second plan's upload of the weight while the first holds the table mapped; the plugin's copies go a piece at a time, never across a registered range's edge. Results as the reference backend's
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !array_filter(Skein\backends()['ggml'] ?? [], fn($d) => str_starts_with($d, 'ggml-cuda'))) die('skip needs ggml-cuda'); ?>
+--INI--
+memory_limit=2G
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
