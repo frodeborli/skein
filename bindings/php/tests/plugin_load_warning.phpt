@@ -5,8 +5,7 @@ skein
 --INI--
 skein.plugins={PWD}/fixtures/broken-plugin
 --FILE--
-<?php
-// SPDX-License-Identifier: MIT OR Apache-2.0
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 print_r(Skein\backends());
 ?>
 --EXPECTF--
