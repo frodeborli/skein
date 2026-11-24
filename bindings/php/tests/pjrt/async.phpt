@@ -40,7 +40,7 @@ $calls = 0;
 setup_async(function ($stream) use (&$calls) { $calls++; $r = [$stream]; $w = $e = null; stream_select($r, $w, $e, 30); });   /* (waits in place: these fibers are not resumed) */
 for ($i = 0; $i < 3; $i++) (new Fiber(fn() => $pu->computeInto($u, ['s' => $st], ['s' => $st])))->start();
 echo json_encode($st->to(CpuDevice::get())->toArray()), '; asynchronous runs: ', $calls, "\n";
-setup_async(null);
+\Skein\reset_async();
 ?>
 --EXPECT--
 async = sync: yes; the waiter was called: yes; the fiber gave the thread back while XLA computed: yes

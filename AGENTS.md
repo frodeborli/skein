@@ -1,0 +1,271 @@
+# AGENTS.md: Skein for coding agents
+
+Skein runs tensor programs from PHP. It has two packages:
+
+- **`skein/ext-skein`** is the PHP extension `skein`. It contains libskein: the compiler, the runtime, placement over devices, dynamic
+  batching and autodiff. The ggml backend runs on CUDA, Vulkan, Metal and the CPU. It needs the extension **`buffers`**
+  (`frodeborli/ext-buffers`), which provides `Buffers\Tensor`, `Buffers\DType` and the devices.
+- **`skein/std`** is the PHP library on top of it: models (Llama, Qwen3.5, Gemma3, Stable Diffusion), tokenizers, safetensors/GGUF loading,
+  a Generator with continuous batching, `nn` layers and training. Its namespaces are `Skein\models`, `Skein\nn`, `Skein\train` and so on.
+
+Every example below is a complete program. `bindings/php/skein-std/tests/DocsTest.php` runs each one, with the model paths pointed at the
+models of the test machine (and at small ones where any model will do). Paths such as `/models/Qwen3.5-0.8B` are Hugging Face model
+directories (`config.json` and safetensors) or GGUF files.
+
+| more | where |
+|---|---|
+| Install (PIE, Composer, from source) | [docs/install.md](docs/install.md) |
+| The extension's API, every class and function | [bindings/php/skein.stub.php](bindings/php/skein.stub.php) (docblocks), [README-PHP.md](README-PHP.md) |
+| skein/std's API | [bindings/php/skein-std/README.md](bindings/php/skein-std/README.md), the docblocks in `bindings/php/skein-std/src/` |
+| What works, measured; open bugs | [STATUS.md](STATUS.md) |
+| Words used in the docs (recipe, plan, placement, slot ...) | [docs/glossary.md](docs/glossary.md) |
+
+## Setup
+
+```sh
+pie install frodeborli/ext-buffers && pie install skein/ext-skein     # builds libskein and ggml with the GPU toolkits it finds
+composer require skein/std
+php -d memory_limit=-1 app.php                                        # models need more than PHP's default 128M
+```
+
+Without PIE (a source build, `tools/build.sh`), load the extensions with `-d extension=buffers.so -d extension=skein.so` and point
+`SKEIN_PLUGIN_PATH` at `libskein-backend-ggml.so`. Check what was found with `php -r 'print_r(Skein\backends());'`, for example
+`['reference' => [...], 'ggml' => ['ggml-cuda:0', 'ggml-cpu:0']]`.
+
+## Compute with tensors
+
+```php
+<?php
+require 'vendor/autoload.php';
+use Buffers\{Tensor, DType};
+use Skein\{Input, MatMul, Softmax, Graph};
+
+$x = new Input('x', DType::Float32, ['batch', 3]);                 // a named input; 'batch' is a symbolic dimension
+$w = Tensor::fromArray([[1, 0], [0, 1], [1, 1]], DType::Float32);
+$g = new Graph(['probs' => new Softmax(new MatMul($x, $w) * 2.0)]);
+[$probs] = $g->compute(['x' => Tensor::fromArray([[1, 2, 3], [4, 5, 6]], DType::Float32)]);   // compiled once per shape, then reused
+print_r($probs->to(Buffers\CpuDevice::get())->toArray());          // results may be on a GPU: move them to the host to read them
+```
+
+Expressions build a program and nothing runs until `compute()`. `$g->compute()` runs on the default project, and there a graph that names
+no device runs on the reference backend: correct, but slow (a trap, below). For speed, run it in a project with a device:
+`(new Skein\Project('ggml:ggml-cuda:0'))->compute($g, $inputs)` (see Placement below).
+
+## Load a model and generate text
+
+```php
+<?php
+require 'vendor/autoload.php';
+use Buffers\DType;
+
+$dir   = '/models/Qwen3.5-0.8B';
+$model = Skein\models\load($dir, DType::Float16);                  // safetensors directory or .gguf; Float32 by default
+$tok   = Skein\tokenizers\load($dir);
+$gen   = new Skein\models\Generator($model, maxLen: 1024);          // on the first ggml device; options: ['device' => 'ggml-cuda:0']
+$ids   = [];
+$prompt = $tok->encode("<|im_start|>user\nName three colours.<|im_end|>\n<|im_start|>assistant\n");   // the chat template written by hand
+foreach ($gen->generate($prompt, 32, ['temperature' => 0.7, 'top_p' => 0.9, 'seed' => 1, 'stop' => [$tok->id('<|im_end|>')]]) as $id) $ids[] = $id;
+echo $tok->decode($ids), "\n";                                      // decode the whole list: one token may be part of a UTF-8 character
+```
+
+`generate()` yields token ids. Sampling (`temperature`, `top_k`, `top_p`, `min_p`, `seed`) runs on the device on CUDA and in PHP elsewhere. Greedy decoding is
+temperature 0, the default. A `seed` gives the same tokens on every run. With one sequence on CUDA the loop queues each step on the device
+while the previous one computes.
+
+## Many requests at once: fibers
+
+The Generator batches the sequences that generate concurrently, at every step (continuous batching). Run each request in a Fiber and
+let Skein suspend the fiber while the device works:
+
+```php
+<?php
+require 'vendor/autoload.php';
+use Buffers\DType;
+
+$dir   = '/models/Qwen3.5-0.8B';
+$model = Skein\models\load($dir, DType::Float16, slots: 4);         // up to 4 sequences in one batch
+$tok   = Skein\tokenizers\load($dir);
+$gen   = new Skein\models\Generator($model, maxLen: 512);
+// waiting: the fiber gives its stream to the loop below; gathering: it gives null, and the loop resumes it after the others had a turn
+Skein\setup_async(fn($stream) => Fiber::suspend($stream), fn() => Fiber::suspend(null));
+$answers = $fibers = $waits = [];
+foreach (['a colour', 'a fruit', 'a city', 'a planet'] as $i => $what) {
+    $fibers[$i] = new Fiber(function () use ($gen, $tok, $what, $i, &$answers) {
+        $ids = [];
+        foreach ($gen->generate($tok->encode("<|im_start|>user\nName $what.<|im_end|>\n<|im_start|>assistant\n"), 12) as $id) $ids[] = $id;
+        $answers[$i] = $tok->decode($ids);
+    });
+    $waits[$i] = $fibers[$i]->start();
+}
+while ($fibers) {
+    foreach ($fibers as $i => $f) if ($f->isTerminated()) unset($fibers[$i], $waits[$i]);
+    foreach (array_keys(array_filter($waits, fn($w) => $w === null)) as $i) $waits[$i] = $fibers[$i]->resume();   // gatherers first
+    $ready = array_filter($waits, 'is_resource');
+    if (!$ready) continue;
+    $w = $e = null;
+    stream_select($ready, $w, $e, 60);
+    foreach (array_keys($ready) as $i) $waits[$i] = $fibers[$i]->resume();
+}
+Skein\reset_async();
+ksort($answers);
+print_r($answers);
+```
+
+With phasync the setup is one line, and phasync's scheduler does the loop:
+`Skein\setup_async(fn($s) => phasync::readable($s), fn() => phasync::sleep(0.001));`.
+
+The second closure is optional. It is called once before a call would start a partial batch on an idle device, and the device is held
+while it runs, so the calls other fibers make meanwhile join that batch. Without it, the first request starts alone and the others join the
+next step. A Generator whose slots are all taken makes a new `generate()` wait in its fiber for a free slot. Outside a fiber that is a
+`LogicException`.
+
+## Embeddings
+
+```php
+<?php
+require 'vendor/autoload.php';
+use Buffers\DType;
+
+$model = Skein\models\load('/models/Qwen3.5-0.8B', DType::Float32);
+$e = $model->embed(42);                                            // the input embedding of token 42: [1, 1, hidden], read from the file
+echo implode('x', $e->shape->toArray()), "\n";
+$logits = $model->forward(4)->compute(['tokens' => Buffers\Tensor::fromArray([1, 2, 3, 4], DType::Int64)]);   // logits of every position
+echo implode('x', $logits[0]->shape->toArray()), "\n";
+```
+
+There is no sentence-embedding model class yet: no pooled last hidden state, and no BERT-style encoders. See Gaps below.
+
+## Images: Stable Diffusion
+
+```php
+<?php
+require 'vendor/autoload.php';
+
+$p   = new Skein\Project('ggml:ggml-cuda:0');                     // where its graphs run (see the trap about the default project)
+$sd  = new Skein\models\StableDiffusion('/models/bk-sdm-tiny', $p);  // a diffusers directory (SD 1.x family)
+$img = $sd->generate('a red apple on a wooden table', steps: 4, height: 128, width: 128, guidance: 7.5, seed: 1);
+Skein\models\StableDiffusion::savePng($img, __DIR__ . '/apple.png');
+echo filesize(__DIR__ . '/apple.png') > 0 ? "saved\n" : "empty\n";
+```
+
+`generate()` returns a host tensor `[3, height, width]` in -1 .. 1. Calls in fibers (with `setup_async`) batch their denoising steps.
+Larger images and the default 25 steps take seconds on a GPU and minutes on a CPU (README-PHP.md: Models).
+
+## Train and fine-tune
+
+```php
+<?php
+require 'vendor/autoload.php';
+use Skein\train\{AdamW, Schedule, Trainer};
+use function Skein\text\next_token_batch;
+
+$model = Skein\models\load('/models/SmolLM2-135M');                 // a safetensors directory: GGUF weights cannot be trained
+$train = new Trainer($model,
+    loss: fn($out, $batch) => new Skein\CrossEntropy($out['logits'], $batch['targets']),
+    optimizer: new AdamW(lr: 1e-3, weightDecay: 1e-2, clipNorm: 1.0),
+    schedule: Schedule::warmupCosine(lr: 1e-3, warmup: 2, steps: 10));
+foreach ([[1, 5, 9, 12, 7, 3, 2], [4, 4, 8, 1, 6, 2, 9]] as $tokens) {
+    $loss = $train->step(next_token_batch($tokens));                // one optimizer step: forward, gradients, update
+    echo 'loss ', $loss, "\n";
+}
+$train->save(__DIR__ . '/ckpt');                                    // Trainer::resume(__DIR__ . '/ckpt', loss: ...) continues it
+```
+
+- LoRA: `new Skein\train\Lora($model->weights, ['q_proj', 'v_proj'], rank: 8, alpha: 16.0)`, then `$model->adapter = $lora`. The full
+  program, with data loading, validation, checkpoints, resume and GGUF export, is
+  `bindings/php/skein-std/examples/finetune_lora.php`.
+- Your own networks: the `Skein\nn` layers (`Linear`, `Conv2d`, `LayerNorm`, `Embedding` ...) build Expressions, and `Trainer` takes an
+  Expression or a Graph too (README-PHP.md: Gradients and training). `Skein\grad($y, [$w])` gives gradients directly.
+
+## Placement and devices
+
+```php
+<?php
+require 'vendor/autoload.php';
+use Buffers\{Tensor, DType};
+use Skein\{Graph, Input, MatMul};
+
+foreach (Skein\devices() as $d) echo $d['backend'], ' ', $d['name'], ' ', round($d['memory_bytes'] / 2**30, 1), " GB\n";
+$p = new Skein\Project('ggml:ggml-cuda:0=4G');                     // one device, at most 4 GB of it; '' = every device found
+$g = new Graph(['y' => new MatMul(new Input('x', DType::Float32, [8, 64]), Tensor::fromArray(array_fill(0, 64, array_fill(0, 32, 0.5)), DType::Float32))]);
+$p->compute($g, ['x' => Tensor::fromArray(array_fill(0, 8, array_fill(0, 64, 1.0)), DType::Float32)]);
+echo $p->explain($g);                                               // where each part runs, memory, why; ->stats($g): plans and timings
+```
+
+- Devices strings: `'ggml:ggml-cuda:0'`, `'cuda:0=20G, vulkan:0=10G'` (a model is split across both), `'cpu:overflow'` (host memory for
+  weights moved off a GPU). README-PHP.md: Backends and placement.
+- Settings per project: `prefer: 'speed' | 'accuracy'`, `maxBatch`, `deterministic`, `matmulPrecision`. `prefer: 'accuracy'` and
+  `deterministic` turn dynamic batching off, because a row's numbers would otherwise depend on the rows it ran with.
+- A model loaded into a project: `Skein\models\load($dir, project: $p)`.
+- `Skein\DoesNotFitException` means the graph does not fit the budgets. Its message says by how much.
+
+## SkeinLang recipes
+
+A recipe is a SkeinLang script whose value is a function. `Skein\lang\build()` turns it into Expressions without running anything:
+
+```php
+<?php
+require 'vendor/autoload.php';
+use Buffers\{Tensor, DType};
+use Skein\Input;
+
+$b = Skein\lang\build(__DIR__ . '/inline.skein', ['x' => new Input('x', DType::Float32, [2, 3]), 'w' => ['a' => Tensor::fromArray([[1, 0, 0], [0, 1, 0]], DType::Float32)]],
+    'skein 1; (x: f32[n, d], w) => { y: x.linear(w["a"]), total: sum(x) }');
+$x = Tensor::fromArray([[1, 2, 3], [4, 5, 6]], DType::Float32);
+echo json_encode($b['outputs']['y']->compute(['x' => $x])->toArray()), ' ', $b['outputs']['total']->compute(['x' => $x])->toArray(), "\n";
+```
+
+The shipped model recipes are in `models/` (`models/llm/qwen3_5.skein`). `$model->withRecipe()` runs a Qwen3.5 model through its recipe
+in the Generator, with the same tokens as the class. The language: [skeinlang/README.md](skeinlang/README.md).
+
+## Debugging
+
+```php
+<?php
+require 'vendor/autoload.php';
+use Buffers\{Tensor, DType};
+use Skein\{Graph, Input, Log, Sqrt};
+
+$x = new Input('x', DType::Float32, [3]);
+$g = new Graph(['y' => new Sqrt(Skein\tap(new Log($x), 'log_x'))]);  // tap(): a name for a value inside the graph
+$in = ['x' => Tensor::fromArray([1.0, 0.5, 0.0], DType::Float32)];
+print_r($g->findNonFinite($in));                                     // the first operation that made a NaN/Inf from finite operands
+print_r($g->withTaps(['log_x'])->compute($in)[1]->toArray());        // a tapped value as one more output
+```
+
+- `Skein\eager('reference', $inputs)` runs one operation at a time on the reference backend, so `echo $expr` prints values.
+  `Skein\eager(false)` turns it off.
+- `$project->explain($graph)` and `$project->stats($graph)`: placement, memory, plans, timings and batching.
+- `$graph->eager($inputs, fn($label, $op, $value) => ...)` sees every value as it is computed.
+- A backend that refuses an operation says which one. `Skein\op_schema('name')` describes an operation.
+
+## Traps
+
+- **The default project computes on the reference backend.** `$graph->compute()`, `$expr->compute()`, and anything built without a
+  project (`StableDiffusion` without `$project`) run on the default project, where a graph that names no
+  device runs on the reference backend: the definition of every operation, single-threaded on the CPU, far slower than ggml. Pass a project
+  with a device, `new Skein\Project('ggml:ggml-cuda:0')`, or load the model into one (`Skein\models\load($dir, project: $p)`). The
+  Generator and the Trainer are the exceptions: they pick the ggml devices themselves.
+- **Read results on the host.** A result can live on a GPU. Call `->to(Buffers\CpuDevice::get())` before `toArray()`, `jsonSerialize()`
+  or indexing.
+- **memory_limit.** Model weights are mapped, but the tokenizer and the plans live in PHP memory: use `-d memory_limit=-1`.
+- **The first call compiles.** A new shape compiles a plan; later calls of that shape reuse it. Benchmark after a warm-up.
+- **Async only in fibers.** Without `setup_async()` or outside a Fiber, `compute()` blocks. A `compute()` inside the readable or gather
+  closure runs synchronously. `Skein\reset_async()` removes the setup. `Skein\set_waiter()` is deprecated: use `setup_async()`.
+- **No chat templates.** `tokenizers\load()` encodes text; the model's chat template is yours to apply (the format is in the model's
+  `chat_template.jinja`).
+- **Decode whole sequences.** A token can be part of a UTF-8 character, so `decode([$id])` alone may print a broken byte.
+- **GGUF is inference only.** `trainable()` (and so `Trainer`) needs a safetensors directory.
+- **Determinism costs batching.** `deterministic` and `prefer: 'accuracy'` stop calls from coalescing.
+- **ggml and random numbers.** Random numbers on ggml are drawn on the host when the graph reaches them (one wait per draw). The seed
+  and offset must be below 2^31 there.
+
+## Gaps (0.1.0-beta1)
+
+- No pooled hidden-state or sentence-embedding API; no encoder models (BERT, CLIP's text encoder outside Stable Diffusion).
+- No vision towers (Qwen3.5's image input, LLaVA); text-only checkpoints of multimodal models load their text part.
+- Tokenizers: BPE (GPT-2 style, SentencePiece-BPE) only, no WordPiece or Unigram; no chat templates.
+- Windows: not supported (PIE builds Linux and macOS).
+- The ggml plugin uses ggml at one pinned llama.cpp commit (built by PIE); another ggml is untested.
+- One sequence is not pipelined across several devices: the stages run one after another.
+- The placement's stage estimate can jump by orders of magnitude depending on where the cuts fall (STATUS.md, open bug from round 96).

@@ -27,7 +27,7 @@
     ],
     "require": {
         "php": ">=8.3",
-        "ext-buffers": "*",
+        "ext-buffers": "^0.2.0-beta1",
         "ext-mbstring": "*",
         "ext-skein": "*"
     },

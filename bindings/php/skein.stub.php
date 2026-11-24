@@ -7,6 +7,15 @@
 
 namespace Skein;
 
+/*
+ * Errors, everywhere in this extension (libskein's status, skein.c ps_throw_status()): ValueError for a value, shape or dtype that does not
+ * fit (an input missing, unknown, or not as declared; a destination of another dtype or shape; an invalid argument), and
+ * Skein\DoesNotFitException (a ValueError) when a plan does not fit a device's budget; TypeError for an operand an operation does not take;
+ * RuntimeException when a backend, a device, a file or memory fails at run time (the message names it); Error for a state that forbids the
+ * call (a read-only destination) and for internal errors (a bug: please report it). A PHP closure that throws (a Callback, a waiter) passes
+ * its exception on.
+ * The docblocks name further cases where they matter.
+ */
 
 /**
  * The primitive operations of an Expression, plus Input (a named placeholder), Constant (a scalar) and Dim (the extraction of
@@ -216,6 +225,7 @@ class Operation extends Expression
  */
 final class Tensor extends Expression
 {
+    /** $value's numbers, held (copied when host memory PHP could write; a read-only or device tensor as it is) */
     public function __construct(\Buffers\Tensor $value) {}
 }
 
@@ -225,18 +235,21 @@ final class Tensor extends Expression
  */
 final class Transpose extends Expression
 {
+    /** $dim0 and $dim1: axes of $x, negative from the end (ValueError outside its rank) */
     public function __construct(\Buffers\TensorAggregate $x, int $dim0 = -2, int $dim1 = -1) {}
 }
 
 /** $x without the axis $axis, which must have length 1 (PyTorch's squeeze() with its dim; a ValueError otherwise). A Reshape. */
 final class Squeeze extends Expression
 {
+    /** $axis: negative from the end; ValueError when it is outside the rank or its length is not 1 */
     public function __construct(\Buffers\TensorAggregate $x, int $axis) {}
 }
 
 /** $x with a new axis of length 1 at $axis (-ndim - 1 .. ndim, PyTorch's unsqueeze()). A Reshape. */
 final class Unsqueeze extends Expression
 {
+    /** $axis: -ndim - 1 .. ndim (negative from the end); ValueError outside */
     public function __construct(\Buffers\TensorAggregate $x, int $axis) {}
 }
 
@@ -273,6 +286,7 @@ final class Parameter extends Expression
     /** a Parameter that is not trained: its next value, computed with each training step and written into it after it (batch norm's running statistics) */
     public ?Expression $update = null;
 
+    /** $value: its first numbers (any dtype and shape; a read-only tensor is copied, training writes in place); $name: see the class; $trainable false: not trained by gradients */
     public function __construct(\Buffers\Tensor $value, ?string $name = null, bool $trainable = true) {}
     /** new numbers of its shape (a ValueError otherwise), converted to its dtype */
     public function assign(\Buffers\Tensor $value): void {}
@@ -287,6 +301,7 @@ final class Parameter extends Expression
  */
 final class Quantized extends Expression
 {
+    /** $bytes: UInt8, contiguous, exactly the blocks of $shape's elements; $format: one of the class's; ValueError for another format, a last dimension not a whole number of blocks, or a byte count that does not match */
     public function __construct(\Buffers\Tensor $bytes, string $format, array $shape) {}
 }
 
@@ -298,6 +313,7 @@ final class Quantized extends Expression
  */
 final class Callback extends Expression
 {
+    /** $compute(Tensor ...$operands): Tensor|Expression, called on each compute; $dtype and $shape: its result's (default: the first operand's). A result of another dtype or shape than declared is a ValueError at run time; what $compute throws propagates */
     public function __construct(\Closure $compute, ?\Closure $gradient = null, ?\Buffers\DType $dtype = null, ?array $shape = null) {}
 }
 
@@ -412,13 +428,16 @@ final class Project implements \JsonSerializable
      * Runs a recipe here. A Graph: its named outputs (all of them, in declared order, if none are named) in one plan, a list of Tensors. An
      * Expression: its value, one Tensor (no names). $inputs maps input names to Tensors. The plan is cached by the structure of the recipe, never by
      * the values of captured Tensors; calls of several fibers on one recipe coalesce into batched runs (dynamic batching). An output that is an
-     * Input or a Tensor operand is that Tensor, otherwise a fresh Tensor (see the aliasing rule in the README).
+     * Input or a Tensor operand is that Tensor, otherwise a fresh Tensor (see the aliasing rule in the README). Results may be in device memory
+     * (Buffers\Tensor::to() moves them). Errors: an input missing, unknown, or of another shape or dtype than declared (ValueError, the message
+     * names it); a plan that does not fit (Skein\DoesNotFitException); the backend failing (RuntimeException).
      */
     public function compute(Graph|Expression $recipe, array $inputs = [], string ...$names): array|\Buffers\Tensor {}
     /**
      * Writes the results instead of returning new tensors: a Graph's $into maps output names to existing Tensors of the outputs' dtype and shape (the
      * other outputs are not computed); an Expression's $into is one Tensor. Writable, strided views allowed; a destination may alias an input (the
      * update of a parameter or a KV cache in place): the results are those of a computation that finished before anything was written.
+     * Errors as compute()'s; a destination of another dtype or shape (ValueError), or read-only (Error: "cannot be written").
      */
     public function computeInto(Graph|Expression $recipe, array|\Buffers\Tensor $into, array $inputs = []): void {}
     /**
@@ -521,7 +540,8 @@ final class Project implements \JsonSerializable
  * Transparent async (round 97). Inside a Fiber, a compute() or computeInto() (Graph or Expression) on a backend that can run asynchronously starts
  * the work as a job and calls $readableSuspendFn($stream), a PHP stream that becomes readable when the job wants attention; the closure suspends
  * the fiber until then (phasync: `fn($s) => phasync::readable($s)`; a plain scheduler: `fn($s) => Fiber::suspend($s)` and stream_select() over
- * the suspended fibers' streams). Then the results are collected and compute() returns normally, while other fibers ran. Skeineady() and a
+ * the suspended fibers' streams). Then the results are collected and compute() returns normally, while other fibers ran. Skein
+eady() and a
  * Generator waiting for a free slot wait the same way.
  *
  * $gatherSuspendFn (optional) is called, with no arguments, once before a call would start a partial run on an idle device: the call's graph
@@ -531,12 +551,15 @@ final class Project implements \JsonSerializable
  *
  * Outside a fiber, for runs too small to be worth it (the backend option async_min_ns: new Project(options: ...), add(options: ...); default
  * 200000 ns, the run timed synchronously the first time) and inside either closure, compute() blocks as before. If a closure throws, the job is
- * cancelled (its native state lives until the work has ended) and the exception propagates. null removes the setup ($gatherSuspendFn must then
- * be null too: ValueError); it is reset at the end of the request.
+ * cancelled (its native state lives until the work has ended) and the exception propagates. A second call replaces the setup; reset_async()
+ * removes it; it is reset at the end of the request.
  */
-function setup_async(?\Closure $readableSuspendFn, ?\Closure $gatherSuspendFn = null): void {}
+function setup_async(\Closure $readableSuspendFn, ?\Closure $gatherSuspendFn = null): void {}
+/** Removes setup_async()'s closures: compute() blocks again, in fibers too. */
+function reset_async(): void {}
 /**
- * The waiter of setup_async() alone (no gather closure); null removes the setup. Deprecated since 0.1.0-beta1: use setup_async().
+ * The waiter of setup_async() alone (no gather closure); null removes the setup (reset_async()). Deprecated since 0.1.0-beta1: use
+ * setup_async() and reset_async().
  * @deprecated
  */
 function set_waiter(?callable $waiter): void {}

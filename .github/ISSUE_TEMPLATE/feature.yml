@@ -1,0 +1,22 @@
+name: Feature request
+description: An operation, model, backend, option or API that is missing
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: want
+    attributes:
+      label: What you want to do
+      description: The task, in your own terms (the model, the data, the device), and what stops you today
+    validations:
+      required: true
+  - type: textarea
+    id: sketch
+    attributes:
+      label: How it could look
+      description: The PHP you would like to write; optional
+      render: php
+  - type: textarea
+    id: around
+    attributes:
+      label: Workarounds and references
+      description: What you do instead now, and how another library (PyTorch, JAX, llama.cpp, ONNX) does it, if it helps

@@ -1,6 +1,6 @@
 # Status of libskein
 
-What libskein can do today and what is missing, as of round 68 (2026-11-17). The project is pre-release. It has one binding (PHP).
+What libskein can do today and what is missing, as of round 97 (2026-11-24, 0.1.0-beta1). It has one binding (PHP).
 Each number below names the gate log or test it comes from. The gate logs are kept outside the repository (`runs/rNN/` on the
 development machine). The tests are in the repository.
 
@@ -684,6 +684,27 @@ Design for a later round: Generator overlap, single stream (expected: the host g
 - Full macOS support, a multi-machine node (skein-node), and generated API documentation per binding.
 
 ## Release state
+
+**0.1.0-beta1** (round 97, 2026-11-24). Three packages:
+- `skein/ext-skein`: the PHP extension. `pie install skein/ext-skein` builds libskein, ggml (at the pinned llama.cpp commit) and the ggml
+  plugin from source, with the CUDA, Vulkan and Metal backends whose toolkits are found (`tools/pie/native.sh`, configure options to force
+  or leave out each). It requires `frodeborli/ext-buffers` ^0.2.0-beta1, which PIE does not install by itself.
+- `skein/std`: the PHP library, split from `bindings/php/skein-std` (`tools/release/split.sh`).
+- `frodeborli/ext-buffers` 0.2.0-beta1.
+
+What changed for the beta:
+- `\Skein\setup_async(Closure $readableSuspendFn, ?Closure $gatherSuspendFn = null)` and `\Skein\reset_async()`. The gather closure is called
+  once before a call would start a partial batch on an idle device, and the core holds the device meanwhile (`SK_RUN_GATHER`,
+  `sk_job_gather_end()`), so calls from other fibers join that batch. `set_waiter()` is deprecated.
+- [AGENTS.md](AGENTS.md): a task map of the PHP API with programs that DocsTest runs; [docs/install.md](docs/install.md); issue templates,
+  [CONTRIBUTING.md](CONTRIBUTING.md).
+- Install tests: `tools/release/install-test/` (clean containers with CUDA and with Vulkan; the Mac with Metal and its own PHP 8.3).
+
+Known at the beta:
+- The default project (`$graph->compute()`, models made without a project) runs a graph that names no device on the reference backend.
+  This is correct but slow: Stable Diffusion's 4 steps at 128 x 128 did not finish in 9 minutes. The Generator and the Trainer choose the
+  ggml devices themselves. Whether the default project should prefer ggml is open.
+- The placement's stage estimate can jump by orders of magnitude with where the cuts fall (round 96; above).
 
 The licence is decided: MIT OR Apache-2.0 (below). The API's open questions (naming, defaults, deprecations) are listed in
 [docs/design/api-inventory.md](docs/design/api-inventory.md#questions-for-frode). Decisions taken are in

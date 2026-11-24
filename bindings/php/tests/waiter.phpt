@@ -27,7 +27,7 @@ $dst = T([0, 0]);
 (new Fiber(fn() => $g->computeInto(['y' => $dst], ['x' => T([1, 2])])))->start();
 echo json_encode($dst->jsonSerialize()), "\n";
 var_dump($calls);
-setup_async(null);
+\Skein\reset_async();
 echo "ok\n";
 ?>
 --EXPECT--

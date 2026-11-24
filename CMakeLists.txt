@@ -21,11 +21,14 @@ if(SKEIN_ASAN)
 endif()
 
 include(GNUInstallDirs)
-set(SKEIN_PLUGIN_DIR "${CMAKE_INSTALL_FULL_LIBDIR}/skein/plugins")
+set(SKEIN_PLUGIN_DIR "${CMAKE_INSTALL_FULL_LIBDIR}/skein/plugins" CACHE PATH "the directory libskein loads its plugins from when SKEIN_PLUGIN_PATH is not set (the PHP extension's build from source: <extension_dir>/skein/plugins)")
 
 add_subdirectory(core)
 add_subdirectory(plugins)
 install(FILES LICENSE-MIT LICENSE-APACHE DESTINATION ${CMAKE_INSTALL_DOCDIR})   # the licence: MIT OR Apache-2.0, at the user's option
 
-enable_testing()
-add_subdirectory(tests)
+option(SKEIN_BUILD_TESTS "Build the C tests and tools (tests/)" ON)
+if(SKEIN_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
+endif()

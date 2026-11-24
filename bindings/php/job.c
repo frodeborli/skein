@@ -14,8 +14,7 @@
 
 static php_stream *job_stream_new(int handle);
 
-/* the async setup: the waiter ($readable, called with a stream) and the gather closure (NULL: none). The one place both are set and removed (a
- * separate reset function would call it with two NULLs) */
+/* the async setup: the waiter ($readable, called with a stream) and the gather closure (NULL: none). The one place both are set and removed */
 static void async_set(zval *readable, zval *gather)
 {
 	zval_ptr_dtor(&PSG(waiter));
@@ -26,21 +25,27 @@ static void async_set(zval *readable, zval *gather)
 	if (readable && gather) ZVAL_COPY(&PSG(gather), gather);
 }
 
-/* Skein\setup_async(?Closure $readableSuspendFn, ?Closure $gatherSuspendFn = null) (round 97): null removes the setup */
+/* Skein\setup_async(Closure $readableSuspendFn, ?Closure $gatherSuspendFn = null) (round 97) */
 PHP_FUNCTION(Skein_setup_async)
 {
 	zend_object *r = NULL, *g = NULL;
 
 	ZEND_PARSE_PARAMETERS_START(1, 2)
-		Z_PARAM_OBJ_OF_CLASS_OR_NULL(r, zend_ce_closure)
+		Z_PARAM_OBJ_OF_CLASS(r, zend_ce_closure)
 		Z_PARAM_OPTIONAL
 		Z_PARAM_OBJ_OF_CLASS_OR_NULL(g, zend_ce_closure)
 	ZEND_PARSE_PARAMETERS_END();
-	if (!r && g) { zend_argument_value_error(2, "must be null when $readableSuspendFn is null"); RETURN_THROWS(); }
 	zval rz, gz;
-	if (r) ZVAL_OBJ(&rz, r);
+	ZVAL_OBJ(&rz, r);
 	if (g) ZVAL_OBJ(&gz, g);
-	async_set(r ? &rz : NULL, g ? &gz : NULL);
+	async_set(&rz, g ? &gz : NULL);
+}
+
+/* Skein\reset_async() (round 97): no async setup */
+PHP_FUNCTION(Skein_reset_async)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	async_set(NULL, NULL);
 }
 
 /* Skein\set_waiter(): deprecated since 0.1.0-beta1 (setup_async()); the deprecation is the function's flag (the stub's @deprecated) */

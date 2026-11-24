@@ -112,6 +112,7 @@ carries the review's flags (`tools/api-inventory-flags.php`), marked **Flag:**. 
 |---|---|---|
 | `Skein\backends(): array` | Registered backends: name => list of the devices it computes on. | ext |
 | `Skein\copy_into(Buffers\Tensor $dst, Buffers\Tensor $src): void` | Copies the elements of $src into $dst (the same shape and dtype; either in host or device memory: an upload, a download or a copy on the device into memory that already exists, as fixed inputs want). | ext |
+| `Skein\defer_runs(bool $on): bool` | Deferred runs (round 96): with $on, a compute() or computeInto() that runs synchronously (outside a fiber with a waiter) and whose results all stay on a device (destinations there, no host memory written) returns once the device has the ... | ext |
 | `Skein\dequantize_blocks(Buffers\Tensor $blocks, string $format, array $shape): Buffers\Tensor` | The blocks of a GGUF format ($blocks: a host UInt8 Tensor, contiguous, the bytes of $shape's elements) as a host Float32 Tensor of $shape: the values new Cast(new Quantized($blocks, $format, $shape), DType::Float32) has, without a graph ... | ext |
 | `Skein\devices(): array` | The devices of all loaded backends: list of ['backend' => string, 'name' => string, 'physical_id' => string ("" if unknown; equal for two names on one physical device), 'memory_bytes' => int (0 if unknown), 'host_accessible' => bool]. | ext |
 | `Skein\devices_fingerprint(): string` | The identity of the devices of all loaded backends: a device profile (bin/skein-profile) carries it and is stale when it differs. | ext |
@@ -121,14 +122,17 @@ carries the review's flags (`tools/api-inventory-flags.php`), marked **Flag:**. 
 | `Skein\op_schema(string $name): array` | An operation's schema: ["name", "doc", "operands" => [["name", "dtype", "optional"]...], "attributes" => [["name", "kind", "doc", "required"]...], "outputs", "contract" (the numerical contract: "exact", or the tolerance a backend's kerne... | ext |
 | `Skein\quantize_blocks(Buffers\Tensor $x, string $format): Buffers\Tensor` | The blocks of $x (a host Float32 Tensor, contiguous, its last dimension whole blocks: 32 for "q8_0" and "q5_0", 256 for "q4_k") in a GGUF format: the bytes llama.cpp's quantize_row_q8_0_ref, quantize_row_q5_0_ref and quantize_row_q4_K_re... | ext |
 | `Skein\random_blocks(array $shape, int $values = 1): int` | the counter blocks (4 words each) that $values values per element of $shape take from the offset | std: src/functions.php |
+| `Skein\ready(Buffers\Tensor $t): void` | Returns when the deferred runs (defer_runs()) that write $t are done, so that reading it does not wait. | ext |
 | `Skein\repack_zero_points(Buffers\Tensor $packed, int $n, int $blocks): Buffers\Tensor` | Zero points of the compressed-tensors "pack-quantized" format (Int32 [N/8, K/block]: eight rows to an integer, row 8i + r in nibble r) as the UInt4 [N, K/block] of MatMulNbits. | std: src/quantized.php |
+| `Skein\reset_async(): void` | Removes setup_async()'s closures: compute() blocks again, in fibers too. | ext |
 | `Skein\rope_inv_freq(int $dim, float $theta = 10000.0): Buffers\Tensor` | inverse frequencies of rotary embeddings: theta^(-2i/dim), i = 0 .. | std: src/functions.php |
 | `Skein\save(Graph\|array $values, string $path, array $options = []): void` | Writes tensors or a model. | ext |
 | `Skein\seed(int $seed): train\Rng` | Seeds the library's generator (Skein\train\Rng::default(), torch.manual_seed's equivalent): the layers made after it without an Rng of their own get the same starting weights for the same seed, and Dropout the same masks. | std: src/functions.php |
-| `Skein\set_waiter(?callable $waiter): void` | Transparent async: with a waiter set, a compute() or computeInto() (Graph or Expression) that runs inside a Fiber on a backend that can run asynchronously starts the work as a job and calls $waiter($job->stream); the waiter returns when ... | ext |
+| `Skein\set_waiter(?callable $waiter): void` | The waiter of setup_async() alone (no gather closure); null removes the setup (reset_async()). | ext |
+| `Skein\setup_async(Closure $readableSuspendFn, ?Closure $gatherSuspendFn = null): void` | Transparent async (round 97). | ext |
 | `Skein\tap(Buffers\Tensor\|Expression $x, string $label): Expression` | $x labelled $label (a name for debugging: Graph::withTaps(), Graph::eager()'s callback, findNonFinite()'s module names); returns $x, the same value | ext |
 | `Skein\tensors_info(string $path): array` | The tensors of a file or checkpoint without reading them: ['format', 'path', 'metadata' => [file => [key => value]], 'tensors' => [name => ['layout', 'shape', 'dtype', 'file', 'offset', 'length', 'mapped' ...]]]: what load() gives (a qua... | ext |
-| `Skein\waiter(): ?callable` | the waiter a compute() here would call (null: none, or inside the waiter itself): for code that waits for its own stream the same way (Generator: a free slot) | ext |
+| `Skein\waiter(): ?callable` | the waiter (setup_async()'s first closure) a compute() here would call (null: none, or inside the waiter itself): for code that waits for its own stream the same way (Generator: a free slot) | ext |
 
 ### final class `Abs` extends `Expression`
 
@@ -355,7 +359,7 @@ Your code on real numbers between the compiled parts (skein_callback in the core
 
 | kind | member | what it does |
 |---|---|---|
-| method | `__construct(Closure $compute, ?Closure $gradient = null, ?Buffers\DType $dtype = null, ?array $shape = null)` | (the class) |
+| method | `__construct(Closure $compute, ?Closure $gradient = null, ?Buffers\DType $dtype = null, ?array $shape = null)` | $compute(Tensor ...$operands): Tensor\|Expression, called on each compute; $dtype and $shape: its result's (default: the first operand's). |
 
 ### final class `Cast` extends `Operation`
 
@@ -1131,7 +1135,7 @@ Numbers training may change (docs/glossary.md): a weight. *(ext)*
 | property | `Buffers\Tensor $value` | its numbers now (the dtype and shape of the first ones: assign() checks the shape) **Flag:** writable beside assign(), which checks the shape and converts |
 | property | `bool $trainable` | false: not trained by gradients (batch norm's running statistics, an Rng's counter) |
 | property | `?Expression $update` | a Parameter that is not trained: its next value, computed with each training step and written into it after it (batch norm's running statistics) **Flag:** writable property that is part of what a step computes |
-| method | `__construct(Buffers\Tensor $value, ?string $name = null, bool $trainable = true)` | (the class) |
+| method | `__construct(Buffers\Tensor $value, ?string $name = null, bool $trainable = true)` | $value: its first numbers (any dtype and shape; a read-only tensor is copied, training writes in place); $name: see the class; $trainable false: not trained by gradients |
 | method | `assign(Buffers\Tensor $value): void` | new numbers of its shape (a ValueError otherwise), converted to its dtype |
 
 ### final class `Permute` extends `Operation`
@@ -1218,7 +1222,7 @@ A block-quantised tensor (GGUF's formats, bit for bit: "q4_0", "q4_1", "q5_0", "
 
 | kind | member | what it does |
 |---|---|---|
-| method | `__construct(Buffers\Tensor $bytes, string $format, array $shape)` | (the class) |
+| method | `__construct(Buffers\Tensor $bytes, string $format, array $shape)` | $bytes: UInt8, contiguous, exactly the blocks of $shape's elements; $format: one of the class's; ValueError for another format, a last dimension not a whole number of blocks, or a byte count that does not match |
 
 ### final class `RandomNormal` extends `Expression`
 
@@ -1235,6 +1239,21 @@ Uniform random numbers in [$lo, $hi) of $shape from Philox bits ($seed, the coun
 | kind | member | what it does |
 |---|---|---|
 | method | `__construct(Buffers\Tensor\|Expression\|int $seed, Buffers\Tensor\|Expression\|int $offset, array $shape, float $lo = 0.0, float $hi = 1.0, Buffers\DType $dtype = DType::Float32)` | (the class) **Flag:** $lo, $hi; nn\init\uniform() says $a, $b; train\Rng::uniform() $lo, $hi |
+
+### abstract class `Recipe`
+
+(round 94) A model written as a SkeinLang recipe (models/<domain>/<name>.skein), built into Expressions through Skein\lang\build(): the base of the generated facades (tools/gen-facades.php writes Skein\Llm\Qwen3_5 ...; docs/design/model-... *(std: src/Recipe.php)*
+
+| kind | member | what it does |
+|---|---|---|
+| const | `RECIPE = ''` | the recipe's path under the models directory ("llm/qwen3_5.skein"): the facade's |
+| static property | `?string $root` | the models directory (null: the repository's models/, next to bindings/) |
+| property | `string $numerics` | the numerics its products are built for (Skein\lang\build()'s 'numerics': 'exact', or 'llama.cpp' / 'auto' / 'mixed', whose Q8_1 activations the graph's setting 'numerics' resolves per device: give the graph that setting when it is added... |
+| property | `readonly safetensors\Weights $weights` | — |
+| property | `readonly array $config` | — |
+| property | `readonly Buffers\DType $weightDtype` | — |
+| method | `__construct(safetensors\Weights $weights, array $config, Buffers\DType $weightDtype = DType::Float32)` | (the class) |
+| static method | `path(): string` | the recipe file |
 
 ### final class `Reciprocal` extends `Operation`
 
@@ -1545,7 +1564,7 @@ $x without the axis $axis, which must have length 1 (PyTorch's squeeze() with it
 
 | kind | member | what it does |
 |---|---|---|
-| method | `__construct(Buffers\TensorAggregate $x, int $axis)` | (the class) |
+| method | `__construct(Buffers\TensorAggregate $x, int $axis)` | $axis: negative from the end; ValueError when it is outside the rank or its length is not 1 |
 
 ### final class `Stack` extends `Expression`
 
@@ -1625,7 +1644,7 @@ Fixed numbers (docs/design/semantics.md): an Input is a hole, a Parameter number
 
 | kind | member | what it does |
 |---|---|---|
-| method | `__construct(Buffers\Tensor $value)` | (the class) |
+| method | `__construct(Buffers\Tensor $value)` | $value's numbers, held (copied when host memory PHP could write; a read-only or device tensor as it is) |
 
 ### final class `Tile` extends `Expression`
 
@@ -1651,7 +1670,7 @@ $x with two axes swapped (PyTorch's transpose(); default: the last two). *(ext)*
 
 | kind | member | what it does |
 |---|---|---|
-| method | `__construct(Buffers\TensorAggregate $x, int $dim0 = -2, int $dim1 = -1)` | (the class) **Flag:** $dim0, $dim1: everywhere else an axis is $axis |
+| method | `__construct(Buffers\TensorAggregate $x, int $dim0 = -2, int $dim1 = -1)` | $dim0 and $dim1: axes of $x, negative from the end (ValueError outside its rank) **Flag:** $dim0, $dim1: everywhere else an axis is $axis |
 
 ### final class `Tril` extends `Expression`
 
@@ -1691,7 +1710,7 @@ $x with a new axis of length 1 at $axis (-ndim - 1 .. *(ext)*
 
 | kind | member | what it does |
 |---|---|---|
-| method | `__construct(Buffers\TensorAggregate $x, int $axis)` | (the class) |
+| method | `__construct(Buffers\TensorAggregate $x, int $axis)` | $axis: -ndim - 1 .. ndim (negative from the end); ValueError outside |
 
 ### final class `UpdateSlice` extends `Operation`
 
@@ -1995,6 +2014,15 @@ The tensors of a GGUF file under the names of the Hugging Face checkpoint that t
 | `Skein\internal\reference(): Project` | a project that runs on the reference backend (small host-side computations of the library: a cast of a row, a table's statistics) | std: src/internal.php |
 | `Skein\internal\scan_shifted(callable $op, Buffers\Tensor\|Expression $x, int $axis): Expression` | a cumulative operation along $axis: log2(n) steps of x op (x shifted by 1, 2, 4 ...), the first k elements kept at step k (Cumsum, Cumprod ...) | std: src/internal.php |
 
+## `Skein\lang`
+
+### Functions
+
+| function | what it does | from |
+|---|---|---|
+| `Skein\lang\build(string $path, array $args = [], ?string $source = null, array $options = []): array` | — | ext |
+| `Skein\lang\signatures(string $path, ?string $source = null): array` | — | ext |
+
 ## `Skein\linalg`
 
 ### final class `Cholesky` extends `Expression`
@@ -2178,6 +2206,32 @@ x with a x = b (left) or x a = b, a triangular (only its triangle is read), b a 
 | `Skein\linalg\internal\svd_jacobi(Buffers\Tensor\|Expression $a): array` | one-sided Jacobi (Hestenes) for m >= n, without the gradient rule: [U [m, n], S [n] descending, V [n, n]] | std: src/linalg/internal.php |
 | `Skein\linalg\internal\unit(int $n, Buffers\Tensor\|Expression $k, Buffers\DType $dt, bool $column): Expression` | the unit vector e_k of length $n as a row [1, n] or a column [n, 1] (k: the scan's 0-d Int64 step) | std: src/linalg/internal.php |
 
+## `Skein\Llm`
+
+### abstract class `CausalRecipe` extends `Recipe`
+
+(round 94) The host side of a language model written as a recipe (models/llm/*.skein), shared by every such facade. *(std: src/Llm/CausalRecipe.php)*
+
+| kind | member | what it does |
+|---|---|---|
+| property | `readonly Buffers\DType $cacheDtype` | the dtype of the key/value caches (null: the weights') and of the recurrent states |
+| property | `Buffers\DType $stateDtype` | — |
+| method | `__construct(safetensors\Weights $weights, array $config, Buffers\DType $weightDtype = DType::Float32, ?Buffers\DType $cacheDtype = null, string $numerics = 'exact')` | $numerics: as skein-std's model classes take it (CausalLM): 'exact', or 'llama.cpp' / 'auto' / 'mixed' (Q8_1 activations of the GGUF products) |
+| abstract method | `states(int $cap, int $pool, mixed $kvDtype, mixed $stateDtype): array` | — |
+| method | `stateSpec(int $cap, int $pool): array` | — |
+| method | `newState(int $cap, int $pool): array` | — |
+| method | `step(string\|int $rows, string\|int $t, int $cap, int $pool): Graph` | The decoder for $rows rows of $t tokens over pools of $pool sequences of $cap positions: inputs tokens Int64 [rows, t], positions and slots Int64 [rows] and the pools by their names (stateSpec()); outputs logits [rows, vocab], next Int64... |
+
+### final class `Qwen3_5` extends `Llm\CausalRecipe`
+
+Qwen3.5 / 3.6 (text; round 94): a hybrid of gated delta rule layers (a short causal convolution and a recurrent matrix state per layer) and full attention layers (grouped query heads with an output gate, QK norm, partial rotary embedding... *(std: src/Llm/Qwen3_5.php)*
+
+| kind | member | what it does |
+|---|---|---|
+| const | `RECIPE = 'llm/qwen3_5.skein'` | — |
+| method | `states(int $cap, int $pool, mixed $kvDtype, mixed $stateDtype): array` | the state pools of pool sequences of up to cap positions, one per layer by its index: conv.<l> and ssm.<l> of a linear attention layer, k.<l> and v.<l> of a full attention layer (zeros: their dtypes and shapes) |
+| method | `decoder(Buffers\Tensor\|Expression $tokens, Buffers\Tensor\|Expression $positions, Buffers\Tensor\|Expression $slots, Buffers\Tensor\|Expression\|array $state): array` | the model of a config: b rows of t tokens (rows[r] at positions[r] .., in slot slots[r] of the pools; the slots differ) through every layer; the logits of each row's last token [b, vocab], its greedy next token, and the pools with the ro... |
+
 ## `Skein\models`
 
 ### Functions
@@ -2223,6 +2277,8 @@ A decoder-only language model built by hand from its weights: the base of the ar
 | method | `vocabSize(): int` | — |
 | method | `hiddenSize(): int` | — |
 | abstract method | `stateSpec(int $maxLen): array` | — |
+| method | `withRecipe(?Llm\CausalRecipe $recipe = null): static` | (round 95) This model with its batch decoder (decoder() with slots) and its states built by a SkeinLang recipe (models/llm/*.skein through its generated facade, Skein\Llm\<Class>; null: the one of this class's name) instead of this class... |
+| method | `recipe(): ?Llm\CausalRecipe` | the recipe (withRecipe()), or null |
 | method | `inPlaceStates(): array` | The states that a step writes over the memory it read them from (the key/value caches: attention_kv updates them in place where the backend can): the other states are written to a second set of tensors, so that the new state does not ove... |
 | abstract method | `decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0, int $slots = 0): Graph` | The model over T new tokens at `position` (T symbolic: 1 .. **Flag:** $embedInGraph false: the graph takes `embeds` (made elsewhere: a vision encoder's); for keeping a table off the device it is not needed since round 68 (the lookup-table rule, block-quantised tables included). Question 12 |
 | method | `forward(int $seqLen, int $batch = 0): Graph` | The graph of $seqLen tokens from the start with the logits of every one (training, scoring): input `tokens` (Int64 [seqLen]); outputs `logits` (Float32 [seqLen, vocab]) and `next`. |
@@ -2312,9 +2368,14 @@ Temperature, top-k and top-p (nucleus) sampling of one logits vector, in PHP: so
 
 | kind | member | what it does |
 |---|---|---|
-| method | `__construct(float $temperature = 1.0, float $topP = 1.0, int $topK = 0, ?int $seed = null)` | (the class) |
+| property | `readonly int $seed` | the seed: of the host's generator, and (round 96) of the device's random numbers when the Generator samples on the device |
+| method | `__construct(float $temperature = 1.0, float $topP = 1.0, int $topK = 0, ?int $seed = null, float $minP = 0.0)` | $minP (round 96): candidates whose probability is below $minP times the most likely one's are dropped |
+| method | `params(int $vocab): array` | (round 96) the device sampler's input (deviceGraph()), computed here: 1 / temperature; the least (v - max) / temperature kept, the larger of -20 (the candidates) and log(min_p); top_k (0: the vocabulary); top_p |
 | method | `sampleCandidates(array $values, array $ids): int` | Samples among candidates the device has chosen: the K highest logits, best first, with their token ids. |
 | method | `sample(Buffers\Tensor $logits): int` | — |
+| method | `sorts(): bool` | (round 96) whether the device sampler sorts: top_k or top_p set (deviceGraph()) |
+| static method | `uniform(int $seed, int $counter): float` | (round 96) the device sampler's uniform number for a step (counter: the position): PCG of (seed, counter), 24 bits, in (0, 1) (never 0 or 1, so that the inverse CDF picks a token of non-zero probability). |
+| static method | `deviceGraph(int $V, bool $sorted = true): Graph` | (round 96) the device's sampler over one row of logits, Sampler::sample()'s rule over the whole vocabulary: z = (v - max) / temperature, the probabilities exp(z) of the tokens whose z is at least params()' cutoff (within 20 / temperature... |
 
 ### final class `Settings`
 

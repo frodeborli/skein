@@ -1,7 +1,11 @@
 # Skein for PHP
 
 Skein is a tensor compute library: a C++ core with a C ABI (libskein), backend plugins loaded at run time, and bindings. This document covers the PHP
-binding (`ext-skein`, namespace `Skein\`) and the PHP model library on top of it (`skein-std`). Status: pre-release, Linux; macOS (Metal) is being brought up. [STATUS.md](STATUS.md) says in one page what works today, measured, and what is missing.
+binding (`ext-skein`, namespace `Skein\`) and the PHP model library on top of it (`skein-std`). Status: 0.1.0-beta1, Linux; macOS on Apple Silicon (Metal) with the gaps listed under Known gaps. [STATUS.md](STATUS.md) says in one page what works today, measured, and what is missing.
+
+**Coding agents (and people in a hurry): start with [AGENTS.md](AGENTS.md)**, a task map of the PHP API (generate, batch with fibers,
+images, training, placement, recipes, debugging), each task with a working program, and the known traps and gaps. Installing with PIE and
+Composer: [docs/install.md](docs/install.md).
 
 The design in four sentences:
 - You build a lazy **expression graph** from a small set of **primitives**, plus a few **named operations** (attention, rms_norm, rope, ...).
@@ -37,7 +41,10 @@ The words this document and the code use, in short ([docs/glossary.md](docs/glos
 
 ## Install
 
-From source, Linux (Debian 13; any distribution with PHP 8.3 or later) or macOS on Apple Silicon. ext-buffers (from v0.1.0), the extension and
+With PIE and Composer (`pie install frodeborli/ext-buffers`, `pie install skein/ext-skein`, `composer require skein/std`): [docs/install.md](docs/install.md).
+The rest of this section builds everything from a checkout instead.
+
+From source, Linux (Debian 13; any distribution with PHP 8.3 or later) or macOS on Apple Silicon. ext-buffers (0.2.0-beta1), the extension and
 skein-std build and pass their tests on PHP 8.3, 8.4 and 8.5; the commands below use 8.4. Three source trees sit side by side: libskein
 (this repository), ext-buffers at the commit libskein is tested with, and llama.cpp at the commit the ggml plugin is tested with
 (plugins/ggml/NOTES.md). The build writes everything to one directory, `build/` here; nothing is installed system-wide.
@@ -69,7 +76,7 @@ export PATH="$PWD/tools/bin:$PATH"
 ```sh
 mkdir skein-src && cd skein-src
 git clone https://github.com/frodeborli/skein.git libskein
-git clone https://github.com/frodeborli/php-ext-buffers.git ext-buffers && git -C ext-buffers checkout v0.1.0   # 150b93b
+git clone https://github.com/frodeborli/php-ext-buffers.git ext-buffers && git -C ext-buffers checkout 0.2.0-beta1
 git clone https://github.com/ggml-org/llama.cpp.git && git -C llama.cpp checkout 1269cb1ff
 ```
 
@@ -162,7 +169,7 @@ found and the default settings. It has no setters; a program that wants other de
 - `withInputs()` substitutes inputs. `withDimensions(['batch' => [1, 8, 32]])` gives symbolic dimensions bounds (min, opt, max).
 
 **Async**
-- `Skein\setup_async(fn($stream) => ..., fn() => ...)` makes `compute()` inside a Fiber non-blocking on backends that can run asynchronously; the optional second closure is called once before a call would start a partial batch on an idle device, so that other fibers' calls join it (`Skein\set_waiter()` is the deprecated form without it).
+- `Skein\setup_async(fn($stream) => ..., fn() => ...)` makes `compute()` inside a Fiber non-blocking on backends that can run asynchronously; the optional second closure is called once before a call would start a partial batch on an idle device, so that other fibers' calls join it `Skein\reset_async()` removes the setup (`Skein\set_waiter()` is the deprecated form without the second closure).
 - The waiter suspends the Fiber until the job's stream is readable.
 - pjrt and ggml run asynchronously; `Skein\data\Prefetch` uses this to make the next batch during a training step.
 - Fibers may call `compute()` on one graph, on different graphs on one device, or drive one `Generator` each, at the same time. Each call is its own job:
@@ -365,7 +372,7 @@ kinds of class:
 
 What stays a function builds no recipe: `grad()` (a transformation of a recipe, like `withInputs()`; the nodes it makes have classes), `tap()` (labels a
 node), `eager()`, `op_schema()`, `load()`, `save()`, `copy_into()`, `tensors_info()`, `quantize_blocks()`, `dequantize_blocks()`, `backends()`, `devices()`,
-`devices_fingerprint()`, `setup_async()`, `waiter()`, `onnx\load()`, `onnx\save()`; in skein-std `seed()`, the starting values of `Skein\nn\init`, and
+`devices_fingerprint()`, `setup_async()`, `reset_async()`, `waiter()`, `onnx\load()`, `onnx\save()`; in skein-std `seed()`, the starting values of `Skein\nn\init`, and
 the loaders and tools (`data\`, `text\`, `train\`, `models\`, `gguf\`, `safetensors\`, `tokenizers\`, `nn\parameters()`, `nn\state_dict()`,
 `nn\load_state_dict()`). A function's own helpers that build recipes are in the `internal` namespaces and are not API.
 
@@ -854,6 +861,9 @@ Measured on one RTX 3090, decode tok/s:
 **Slow paths and limits**
 - ggml-cpu with K-quant models in exact numerics.
 - The planner assumes stages run one after another. With a single sequence there is no pipelining across devices yet.
+- The placement's stage estimate can jump by orders of magnitude depending on where the cuts fall (seen when the norm's lifetime was extended to
+  the sum's in the cut model as well: a 64-token qwen2.5-0.5b's GPU stage estimate became 50 GB). That rule is not in; the cause is open
+  (STATUS.md).
 - Random numbers on ggml are computed on the host where the graph reaches them (ggml has no 32-bit unsigned integers): one wait for the device per draw, and the seed and offset must be below 2^31 there.
 
 ## Licence

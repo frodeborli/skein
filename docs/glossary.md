@@ -150,7 +150,7 @@ The implementation, and the defaults it chose where the design left a choice (ea
   code reads `$qr = new Qr($a); $qr->r`, not destructuring.
 - **Topk** is one class, `new Topk($x, $k, $axis = -1, $largest = true)`: the object is the values (`$topk->values === $topk`) and `$topk->indices` gives the Int64 positions; one node of two results, computed with one sort; `quantize($x)` is `new Cast($x, 'q8_1')`; `quantized(...)` is `new Quantized(...)`, which is also the
   class of every block-quantised tensor leaf Skein makes.
-- **The functions that remain** build no recipe: in the extension `setup_async` (and the deprecated `set_waiter`), `waiter`, `backends`, `devices`, `devices_fingerprint`, `eager`, `tap`,
+- **The functions that remain** build no recipe: in the extension `setup_async`, `reset_async` (and the deprecated `set_waiter`), `waiter`, `backends`, `devices`, `devices_fingerprint`, `eager`, `tap`,
   `op_schema`, `grad`, `load`, `save`, `tensors_info`, `copy_into`, `quantize_blocks`, `dequantize_blocks`, `onnx\load`, `onnx\save`; in skein-std `seed`, `random_blocks`,
   `rope_inv_freq`, `repack_zero_points`, everything in `init\`, `data\`, `text\`, `train\`, `models\`, `gguf\`, `safetensors\`, `tokenizers\`, and
   `nn\parameters`, `state_dict`, `load_state_dict`, `load_into`. `grad()` transforms a recipe, as `withInputs()` does.

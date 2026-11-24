@@ -38,7 +38,7 @@ t('generator: the device loop in fibers, a second sequence joining and leaving; 
             foreach ($r as $k => $_) { $s = $fib[$k]->resume(); if ($fib[$k]->isTerminated()) unset($fib[$k], $streams[$k]); else $streams[$k] = $s; }
             if (!$r) foreach ($fib as $k => $f) if ($f->isTerminated()) unset($fib[$k], $streams[$k]);
         }
-        Skein\setup_async(null);
+        Skein\reset_async();
         $mark['left'] ??= $g->deviceSteps;
         check($got['a'] === $aloneA, "$what: A's tokens with B joining and leaving are its tokens alone");
         check($got['b'] === $aloneB, "$what: B's tokens beside A are its tokens alone");
@@ -79,7 +79,7 @@ t('generator: a host lookup table in a fiber: the sequence waits and others run 
             foreach ($fib as $k => $f) if ($f->isTerminated()) unset($fib[$k], $streams[$k]);
         }
     } finally {
-        Skein\setup_async(null);
+        Skein\reset_async();
     }
     check($got['a'] === $aloneA && $got['b'] === $aloneB, "the tokens are each one's alone");
     check(str_contains($order, 'b') && strpos($order, 'b') < strrpos($order, 'a'), "B started after A's 3rd token, and its tokens came before A was done ($order)");

@@ -35,7 +35,7 @@ foreach (Skein\backends()['ggml'] as $d) {
     $f = new Fiber($run);
     $s = $f->start(); $waits = 0;
     while (!$f->isTerminated()) { $waits++; $r = [$s]; $w = $e = null; stream_select($r, $w, $e, 30); $s = $f->resume(); }
-    Skein\setup_async(null);
+    Skein\reset_async();
     if ($f->getReturn() !== $want) $bad[] = 'in a fiber: the result differs';
     if (str_starts_with($d, 'ggml-cuda') && $waits < 1) $bad[] = 'in a fiber: the fiber did not wait';
     $ok[] = $bad ? "$d: " . implode('; ', $bad) : null;

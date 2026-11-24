@@ -1,0 +1,70 @@
+name: Bug report
+description: Something does not work as documented, crashes, or gives wrong numbers
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. A minimal script that shows the problem is the most useful thing you can give: every fixed bug gets a
+        regression test, and that script is usually where it starts.
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: "`php --ri skein | head -5`, `php --ri buffers | head -3`, and `composer show skein/std | grep versions`"
+      placeholder: "ext-skein 0.1.0-beta1, libskein 0.1.0-beta1, ext-buffers 0.1.0, skein/std 0.1.0-beta1, PHP 8.4.12"
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Backend
+      options: ["ggml", "reference", "pjrt", "auto (placement over several)", "other / not sure"]
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device(s)
+      description: "`php -r 'print_r(Skein\\backends());'` and the GPU model (nvidia-smi, vulkaninfo --summary, or the Mac)"
+      placeholder: "ggml-cuda:0 (RTX 3090, driver 580), ggml-cpu:0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS
+      placeholder: "Ubuntu 24.04 x86_64 / macOS 15 arm64 / Debian 13 in Docker"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How it was installed
+      options: ["pie install (from source)", "tools/build.sh from a checkout", "other"]
+  - type: textarea
+    id: script
+    attributes:
+      label: Minimal script
+      description: The shortest PHP that shows it, with the model or file it needs (a public one, or how to make it)
+      render: php
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual
+      description: Output, exception message and trace; for a crash, the last lines on stderr
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: "`$project->explain($graph)` or `$project->stats($graph)` output helps with placement, memory and speed problems"

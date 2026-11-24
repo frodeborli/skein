@@ -1,0 +1,93 @@
+# Installing Skein for PHP
+
+Skein for PHP is three packages:
+
+| package | what | how |
+|---|---|---|
+| `frodeborli/ext-buffers` (0.2.0-beta1 or later) | the PHP extension `buffers`: `Buffers\Tensor`, `Buffers\DType`, devices | `pie install` |
+| `skein/ext-skein` | the PHP extension `skein`: libskein and its ggml plugin (CUDA, Vulkan, Metal, CPU) | `pie install`, from source |
+| `skein/std` | the PHP library: models, tokenizers, the Generator, training | `composer require` |
+
+PHP 8.3 or later, on Linux (x86_64, arm64) or macOS on Apple Silicon. Windows is not supported.
+
+## Linux
+
+**1. Build tools, PHP and its headers, Composer.** Debian and Ubuntu (24.04 here; any release with PHP 8.3 or later):
+
+```sh
+apt-get install -y build-essential cmake curl unzip git pkg-config php8.3-cli php8.3-dev php8.3-mbstring php8.3-intl composer
+```
+
+**2. A GPU toolkit, if you have the GPU.** PIE builds ggml's backends for the toolkits it finds:
+
+- **NVIDIA, CUDA**: the CUDA toolkit 12 (`nvcc`): NVIDIA's packages (`cuda-toolkit-12-8`), or a `nvidia/cuda:*-devel` container image.
+  Without a GPU visible at build time, pass the architectures to build for: `--with-skein-cuda-architectures="86;89"`.
+- **Any GPU, Vulkan**: `apt-get install -y libvulkan-dev glslc`, plus the GPU's Vulkan driver (NVIDIA's driver brings its own; Mesa:
+  `mesa-vulkan-drivers`).
+- **CPU only**: nothing more.
+
+**3. PIE** ([php/pie](https://github.com/php/pie), 1.6.0 or later):
+
+```sh
+curl -fsSL -o /usr/local/bin/pie https://github.com/php/pie/releases/download/1.6.0/pie.phar && chmod +x /usr/local/bin/pie
+```
+
+**4. The extensions.** ext-buffers first: ext-skein requires it, and PIE does not install a required extension by itself.
+
+```sh
+pie install frodeborli/ext-buffers
+pie install skein/ext-skein
+php --ri skein
+```
+
+`pie install skein/ext-skein` downloads ggml (llama.cpp at the commit the plugin is tested with, 36 MB, checked by its sha256) and builds
+it, libskein and the plugin. That takes a few minutes for the CPU and Vulkan, and 20 to 40 minutes with CUDA (ggml's CUDA kernels). The
+libraries go to `<extension_dir>/skein/`, beside `skein.so`. Options (`pie install skein/ext-skein --enable-skein-vulkan ...`):
+
+| option | |
+|---|---|
+| `--enable-skein-cuda`, `--enable-skein-vulkan`, `--enable-skein-metal` | the backend is required: the build fails, saying what to install, when its toolkit is missing |
+| `--disable-skein-cuda`, `--disable-skein-vulkan`, `--disable-skein-metal` | leave it out |
+| `--with-skein-cuda-architectures=LIST` | CMake's CUDA architectures (default: the GPUs of the machine) |
+| `--with-skein-ggml-source=DIR` | ggml from a local llama.cpp tree at the pinned commit (no download) |
+
+By default each backend is built when its toolkit is found. The build stops with an error, rather than silently building for the CPU only,
+when the machine has an NVIDIA GPU but neither the CUDA toolkit nor the Vulkan SDK. `pie install -v` shows the build's output, and the logs
+are in the build directory PIE prints (`native/*.log`).
+
+**5. The library and a first run:**
+
+```sh
+composer require skein/std
+php -d memory_limit=-1 -r 'require "vendor/autoload.php"; print_r(Skein\backends());'
+```
+
+The programs in [AGENTS.md](../AGENTS.md) are the next step.
+
+## macOS (Apple Silicon)
+
+```sh
+xcode-select --install                                   # the compilers
+brew install cmake autoconf automake libtool php composer
+curl -fsSL -o /opt/homebrew/bin/pie https://github.com/php/pie/releases/download/1.6.0/pie.phar && chmod +x /opt/homebrew/bin/pie
+pie install frodeborli/ext-buffers
+pie install skein/ext-skein                              # Metal and the CPU
+composer require skein/std
+```
+
+## Prebuilt binaries
+
+There are none yet. PIE builds from source. Its `pre-packaged-binary` download method (per PHP version, OS, architecture, libc and
+thread safety) would suit the CPU and Metal builds. A CUDA binary would also have to match the user's driver and the CUDA runtime it links,
+or bundle the runtime: a release decision, not made.
+
+## From a checkout
+
+To build everything from a clone (the tests, other PHP installations, ASan): README-PHP.md, Install (`tools/build.sh`).
+
+## Verified
+
+The commands above, run in clean containers by `tools/release/install-test/run.sh` (the sources from local path repositories instead of
+Packagist, `pie repository:add path ...`; otherwise the same), and on a Mac:
+
+(filled in by the release's install tests)

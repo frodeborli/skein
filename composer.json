@@ -1,0 +1,78 @@
+{
+    "name": "skein/ext-skein",
+    "description": "libskein for PHP: a compiler and runtime for tensor programs (recipes of operations, placement over devices, dynamic batching, training), with the ggml backend on CUDA, Vulkan, Metal and the CPU. The PHP extension 'skein'; the library on top of it is skein/std.",
+    "type": "php-ext",
+    "license": [
+        "MIT",
+        "Apache-2.0"
+    ],
+    "keywords": [
+        "tensor",
+        "machine learning",
+        "llm",
+        "ggml",
+        "cuda",
+        "vulkan",
+        "metal",
+        "extension"
+    ],
+    "homepage": "https://github.com/frodeborli/skein",
+    "support": {
+        "issues": "https://github.com/frodeborli/skein/issues",
+        "source": "https://github.com/frodeborli/skein"
+    },
+    "authors": [
+        {
+            "name": "Frode Børli",
+            "email": "frode@ennerd.com"
+        }
+    ],
+    "require": {
+        "php": ">=8.3",
+        "ext-buffers": "^0.2.0-beta1"
+    },
+    "php-ext": {
+        "extension-name": "skein",
+        "build-path": "bindings/php",
+        "os-families": [
+            "linux",
+            "darwin"
+        ],
+        "configure-options": [
+            {
+                "name": "enable-skein-cuda",
+                "description": "Require the CUDA backend (ggml-cuda); fails with what to install when the CUDA toolkit is missing. Default: built when nvcc is found"
+            },
+            {
+                "name": "disable-skein-cuda",
+                "description": "Leave the CUDA backend out"
+            },
+            {
+                "name": "enable-skein-vulkan",
+                "description": "Require the Vulkan backend (ggml-vulkan); fails with what to install when the Vulkan headers or glslc are missing. Default: built when both are found"
+            },
+            {
+                "name": "disable-skein-vulkan",
+                "description": "Leave the Vulkan backend out"
+            },
+            {
+                "name": "enable-skein-metal",
+                "description": "Require the Metal backend (ggml-metal, macOS). Default: built on macOS"
+            },
+            {
+                "name": "disable-skein-metal",
+                "description": "Leave the Metal backend out"
+            },
+            {
+                "name": "with-skein-cuda-architectures",
+                "description": "CMake's CUDA architectures, e.g. \"86;89\" (default: the GPUs of the build machine)",
+                "needs-value": true
+            },
+            {
+                "name": "with-skein-ggml-source",
+                "description": "Build ggml from this local llama.cpp tree (at the commit tools/pie/native.sh pins) instead of downloading it",
+                "needs-value": true
+            }
+        ]
+    }
+}

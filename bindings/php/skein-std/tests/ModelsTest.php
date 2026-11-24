@@ -182,7 +182,7 @@ function run_fibers(array $fns): array
         ksort($results);
         return [$results, $order];
     } finally {
-        Skein\setup_async($prev);
+        $prev === null ? Skein\reset_async() : Skein\setup_async(\Closure::fromCallable($prev));
     }
 }
 

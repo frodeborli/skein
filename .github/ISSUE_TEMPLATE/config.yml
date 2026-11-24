@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation for coding agents and people
+    url: https://github.com/frodeborli/skein/blob/main/AGENTS.md
+    about: The task map of the PHP API, with working examples, traps and known gaps

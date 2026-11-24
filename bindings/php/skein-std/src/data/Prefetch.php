@@ -44,7 +44,7 @@ final class Prefetch
             $f->start($b);
             return $f->getReturn();
         } finally {
-            \Skein\setup_async(null);
+            \Skein\reset_async();
         }
     }
 

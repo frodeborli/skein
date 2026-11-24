@@ -188,3 +188,42 @@ t('docs: the programs of skein-std/examples run (the training ones as they are; 
     } else $skipped[] = "finetune_lora.php (no $llama, or no pjrt plugin: SKEIN_PJRT_PLUGIN)";
     echo '     (', count($all) - count($skipped), ' programs ran', $skipped ? '; skipped: ' . implode('; ', $skipped) : '', ")\n";
 });
+
+/* round 97: AGENTS.md's examples are whole programs: each runs as it is, its model paths pointed at this machine's models (a small one of
+ * tests/data where any model of the family will do), its devices at this machine's; one whose model is missing is skipped and says so */
+t('docs: every ```php program of AGENTS.md runs (model paths and devices of this machine)', function () {
+    $models = docs_models();
+    $data = dirname(__DIR__) . '/tests/data';
+    $paths = [
+        '/models/Qwen3.5-0.8B' => getenv('QWEN35_DIR') ?: "$models/qwen35-0.8b-bf16",
+        '/models/bk-sdm-tiny' => "$models/bk-sdm-tiny",
+        '/models/SmolLM2-135M' => "$data/llama-tiny",
+    ];
+    $dev = docs_devices();
+    $autoload = var_export(dirname(__DIR__) . '/vendor/autoload.php', true);
+    preg_match_all('/^```php\n(.*?)^```/sm', file_get_contents(dirname(__DIR__, 4) . '/AGENTS.md'), $mm);   // (a list: every program's first line is <?php)
+    $blocks = $mm[1];
+    check(count($blocks) >= 9, 'AGENTS.md has its examples (' . count($blocks) . ')');
+    $ran = $skipped = [];
+    foreach ($blocks as $code) {
+        $first = strtok($code, "\n");
+        if (!str_starts_with($first, '<?php')) throw new RuntimeException("AGENTS.md: an example that is not a whole program (its first line: $first)");
+        if (!str_contains($code, "require 'vendor/autoload.php';")) throw new RuntimeException("AGENTS.md: the example after \"$first\" does not require vendor/autoload.php");
+        $code = str_replace("require 'vendor/autoload.php';", "require $autoload;", $code);
+        $missing = null;
+        foreach ($paths as $from => $to) if (str_contains($code, $from)) { if (!file_exists($to)) $missing = $to; $code = str_replace($from, $to, $code); }
+        preg_match('/autoload\.php\';\n(?:use [^\n]*\n|\n)*([^\n]+)/', $code, $m);
+        $what = substr($m[1] ?? $first, 0, 90);   // (the example's first line after its use statements)
+        if ($missing !== null) { $skipped[] = "$what (no $missing)"; continue; }
+        if (str_contains($code, 'ggml') && $dev['ggml-cuda:0'] === null) { $skipped[] = "$what (no ggml devices)"; continue; }
+        foreach ($dev as $from => $to) if ($to !== null) $code = str_replace($from, $to, $code);
+        $dir = docs_scratch();
+        file_put_contents("$dir/example.php", $code);
+        [$rc, $out] = docs_run("$dir/example.php", [], $dir);
+        $out = preg_replace('/\n?Warning: Skein\\\\Project::compute(Into)?\(\): The placement runs \d+ matrix multiplications with 0 MB of weights on the CPU although GPUs are listed[^\n]*\n/', "\n", $out);
+        docs_rm($dir);
+        if ($rc !== 0 || preg_match('/(Fatal error|Warning|Deprecated|Notice):/', $out)) throw new RuntimeException("AGENTS.md: the example \"$what\" failed (exit $rc):\n$out\n--- the program:\n$code");
+        $ran[] = $what;
+    }
+    echo '     (', count($ran), ' ran', $skipped ? '; skipped: ' . implode('; ', $skipped) : '', ")\n";
+});

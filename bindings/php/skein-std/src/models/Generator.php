@@ -996,7 +996,10 @@ final class Generator
     /**
      * Generates up to $maxNew tokens after $prompt (a list of token ids).
      *
-     * @param array{temperature?: float, top_p?: float, top_k?: int, seed?: int, stop?: list<int>} $sampling temperature 0 (default) is greedy and stays on the device; otherwise the logits come to PHP
+     * @param array{temperature?: float, top_p?: float, top_k?: int, min_p?: float, seed?: int, stop?: list<int>} $sampling temperature 0 (default) is greedy
+     *     and stays on the device; otherwise the token is sampled (temperature, then top_k, top_p, min_p; Sampler) on a ggml-cuda device (round 96;
+     *     SKEIN_HOST_SAMPLING=1: in PHP), in PHP from the logits elsewhere. A seed gives the same tokens on every run (the random number is the
+     *     position's: Sampler::uniform()). Generation stops after a token of `stop` (it is yielded) or after $maxNew tokens
      * @return \Generator<int, int> the new token ids
      */
     public function generate(array $prompt, int $maxNew, array $sampling = []): \Generator

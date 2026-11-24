@@ -1,9 +1,12 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 35b42cc10364ff2f576566e3249329fad23536d1 */
+ * Stub hash: 37209d5dfe895139ee7c4de1f26471bb2ce0e397 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_setup_async, 0, 1, IS_VOID, 0)
-	ZEND_ARG_OBJ_INFO(0, readableSuspendFn, Closure, 1)
+	ZEND_ARG_OBJ_INFO(0, readableSuspendFn, Closure, 0)
 	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, gatherSuspendFn, Closure, 1, "null")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_reset_async, 0, 0, IS_VOID, 0)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_set_waiter, 0, 1, IS_VOID, 0)
@@ -379,6 +382,7 @@ ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Project_load, 0, 1, S
 ZEND_END_ARG_INFO()
 
 ZEND_FUNCTION(Skein_setup_async);
+ZEND_FUNCTION(Skein_reset_async);
 ZEND_FUNCTION(Skein_set_waiter);
 ZEND_FUNCTION(Skein_waiter);
 ZEND_FUNCTION(Skein_defer_runs);
@@ -463,9 +467,11 @@ ZEND_METHOD(Skein_Project, load);
 static const zend_function_entry ext_functions[] = {
 #if (PHP_VERSION_ID >= 80400)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "setup_async"), zif_Skein_setup_async, arginfo_Skein_setup_async, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "reset_async"), zif_Skein_reset_async, arginfo_Skein_reset_async, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "set_waiter"), zif_Skein_set_waiter, arginfo_Skein_set_waiter, ZEND_ACC_DEPRECATED, NULL, NULL)
 #else
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "setup_async"), zif_Skein_setup_async, arginfo_Skein_setup_async, 0)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "reset_async"), zif_Skein_reset_async, arginfo_Skein_reset_async, 0)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "set_waiter"), zif_Skein_set_waiter, arginfo_Skein_set_waiter, ZEND_ACC_DEPRECATED)
 #endif
 #if (PHP_VERSION_ID >= 80400)

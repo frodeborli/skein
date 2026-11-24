@@ -1,5 +1,5 @@
 --TEST--
-ggml (round 97): Skein\setup_async(). Eight fibers each compute() one row of a batched graph on an idle device: with a gather closure the first call holds the device while its closure runs (once), the other seven queue behind it and the eight run as one (one coalesced run of eight calls), each result its run alone; without one, the first call starts at once and the others coalesce after it. setup_async(null) removes the setup; a gather closure without a waiter is refused; a throwing gather closure lets the queued calls go; set_waiter() is deprecated
+ggml (round 97): Skein\setup_async(). Eight fibers each compute() one row of a batched graph on an idle device: with a gather closure the first call holds the device while its closure runs (once), the other seven queue behind it and the eight run as one (one coalesced run of eight calls), each result its run alone; without one, the first call starts at once and the others coalesce after it. \Skein\reset_async() removes the setup (setup_async() takes closures only); a throwing gather closure lets the queued calls go; set_waiter() is deprecated
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin'); ?>
 --FILE--
@@ -47,7 +47,7 @@ foreach (['with a gather closure' => true, 'without' => false] as $what => $gath
     Skein\setup_async(fn($s) => Fiber::suspend($s), $gather ? function () use (&$gathers) { $gathers++; Fiber::suspend('gather'); } : null);
     $before = $p->stats($g)['batching'];
     $res = run_fibers(array_map(fn($k) => fn() => $read($p->compute($g, ['x' => $row($k)])[0]), range(0, 7)));
-    Skein\setup_async(null);
+    Skein\reset_async();
     $st = $p->stats($g)['batching'];
     $same = true;
     foreach ($res as $k => $v) foreach ($v[0] as $j => $yv) if (abs($yv - $solo[$k][0][$j]) > 1e-4) $same = false;
@@ -62,20 +62,20 @@ $res = run_fibers([
     function () use ($p, $g, $row, $read) { try { $p->compute($g, ['x' => $row(0)]); return 'ran'; } catch (RuntimeException $e) { return $e->getMessage(); } },
     fn() => count($read($p->compute($g, ['x' => $row(1)])[0])[0]) === $n ? 'ran' : 'wrong',
 ]);
-Skein\setup_async(null);
+Skein\reset_async();
 echo "throwing gather: ", implode(', ', $res), "\n";
-echo "waiter after setup_async(null): ", var_export(Skein\waiter(), true), "\n";
-try { Skein\setup_async(null, fn() => null); } catch (ValueError $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
+echo "waiter after reset_async(): ", var_export(Skein\waiter(), true), "\n";
+try { Skein\setup_async(null); } catch (TypeError $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
 Skein\set_waiter(fn($s) => Fiber::suspend($s));
 echo "set_waiter still sets the waiter: ", Skein\waiter() !== null ? 'yes' : 'no', "\n";
-Skein\setup_async(null);
+Skein\reset_async();
 ?>
 --EXPECTF--
 with a gather closure: gather closure called 1 time(s); 1 coalesced run(s) of 8 calls; results as alone: yes
 without: gather closure called 0 time(s); %d coalesced run(s) of 7 calls; results as alone: yes
 throwing gather: gather failed, ran
-waiter after setup_async(null): NULL
-ValueError: Skein\setup_async(): Argument #2 ($gatherSuspendFn) must be null when $readableSuspendFn is null
+waiter after reset_async(): NULL
+TypeError: Skein\setup_async(): Argument #1 ($readableSuspendFn) must be of type Closure, null given
 
 Deprecated: Function Skein\set_waiter() is deprecated in %s on line %d
 set_waiter still sets the waiter: yes

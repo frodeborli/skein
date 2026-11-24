@@ -83,7 +83,7 @@ setup_async(function ($stream) use (&$calls) { $calls++; $r = [$stream]; $w = $e
 $f = new Fiber(function () use ($pa, $a, $ins, $tv) { try { $pa->compute($a, ['t' => $tv, 'i' => $ins['out of range']['i']]); return 'no error'; } catch (Throwable $e) { return get_class($e) . ': ' . $e->getMessage(); } });
 $f->start();
 echo 'asynchronously, out of range: ', $f->getReturn(), '; the waiter was called: ', $calls > 0 ? 'yes' : 'no', "\n";
-setup_async(null);
+\Skein\reset_async();
 ?>
 --EXPECT--
 take, in range: as the reference

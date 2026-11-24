@@ -1,20 +1,62 @@
 dnl SPDX-License-Identifier: MIT OR Apache-2.0
+dnl Two ways to build:
+dnl  - against a libskein built already: --with-skein=DIR (its prefix: include/skein/skein.h, lib/libskein), or --with-skein-include and
+dnl    --with-skein-lib (tools/build.sh);
+dnl  - from source (PIE: pie install skein/ext-skein runs ./configure without arguments): libskein, ggml and libskein's ggml plugin are built
+dnl    here (tools/pie/native.sh, CMake) with the GPU backends whose toolkits are installed, and `make install` puts them in
+dnl    <extension_dir>/skein/ beside the extension (Makefile.frag).
 PHP_ARG_WITH([skein],
   [for skein support (the PHP binding of libskein)],
   [AS_HELP_STRING([--with-skein=DIR],
-    [Enable skein; DIR is the libskein prefix (include/skein/skein.h, lib/libskein.so), or use --with-skein-include and --with-skein-lib])],
+    [Enable skein; DIR is the prefix of a libskein built already (include/skein/skein.h, lib/libskein.so), or use --with-skein-include and --with-skein-lib; without DIR libskein and its ggml plugin are built from this source tree])],
   [no])
 PHP_ARG_WITH([skein-include], [for the libskein headers], [AS_HELP_STRING([--with-skein-include=DIR], [directory of skein.h])], [no], [no])
 PHP_ARG_WITH([skein-lib], [for libskein], [AS_HELP_STRING([--with-skein-lib=DIR], [directory of libskein.so])], [no], [no])
+PHP_ARG_ENABLE([skein-cuda], [whether to build the CUDA backend],
+  [AS_HELP_STRING([--enable-skein-cuda], [From source: CUDA (ggml-cuda) is required; --disable-skein-cuda leaves it out (default: when nvcc is found)])], [auto], [no])
+PHP_ARG_ENABLE([skein-vulkan], [whether to build the Vulkan backend],
+  [AS_HELP_STRING([--enable-skein-vulkan], [From source: Vulkan (ggml-vulkan) is required; --disable-skein-vulkan leaves it out (default: when the Vulkan headers and glslc are found)])], [auto], [no])
+PHP_ARG_ENABLE([skein-metal], [whether to build the Metal backend],
+  [AS_HELP_STRING([--enable-skein-metal], [From source: Metal (ggml-metal) is required; --disable-skein-metal leaves it out (default: on macOS)])], [auto], [no])
+PHP_ARG_WITH([skein-cuda-architectures], [for the CUDA architectures],
+  [AS_HELP_STRING([--with-skein-cuda-architectures=LIST], [From source: CMake's CUDA architectures, e.g. "86;89" (default: the GPUs of this machine)])], [no], [no])
+PHP_ARG_WITH([skein-ggml-source], [for a local llama.cpp tree],
+  [AS_HELP_STRING([--with-skein-ggml-source=DIR], [From source: ggml from this llama.cpp tree (at the commit tools/pie/native.sh names) instead of downloading it])], [no], [no])
 
 if test "$PHP_SKEIN" != "no"; then
-  if test "$PHP_SKEIN_INCLUDE" != "no"; then SKEIN_INC=$PHP_SKEIN_INCLUDE; else SKEIN_INC=$PHP_SKEIN/include/skein; fi
-  if test "$PHP_SKEIN_LIB" != "no"; then SKEIN_LIB=$PHP_SKEIN_LIB; else SKEIN_LIB=$PHP_SKEIN/lib; fi
-  if test ! -f "$SKEIN_INC/skein.h"; then
-    AC_MSG_ERROR([skein.h not found in $SKEIN_INC])
+  if test "$PHP_SKEIN_INCLUDE" != "no" || test "$PHP_SKEIN_LIB" != "no" || test "$PHP_SKEIN" != "yes"; then
+    dnl a libskein built already
+    if test "$PHP_SKEIN_INCLUDE" != "no"; then SKEIN_INC=$PHP_SKEIN_INCLUDE; else SKEIN_INC=$PHP_SKEIN/include/skein; fi
+    if test "$PHP_SKEIN_LIB" != "no"; then SKEIN_LIB=$PHP_SKEIN_LIB; else SKEIN_LIB=$PHP_SKEIN/lib; fi
+    if test ! -f "$SKEIN_INC/skein.h"; then
+      AC_MSG_ERROR([skein.h not found in $SKEIN_INC])
+    fi
+    PHP_ADD_INCLUDE($SKEIN_INC)
+    PHP_ADD_LIBRARY_WITH_PATH(skein, $SKEIN_LIB, SKEIN_SHARED_LIBADD)
+  else
+    dnl from source: the native libraries into $abs_builddir/native/lib, installed to <extension_dir>/skein
+    SKEIN_ROOT=`cd "$abs_srcdir/../.." && pwd`
+    test -f "$SKEIN_ROOT/core/include/skein.h" || AC_MSG_ERROR([no libskein source tree at $SKEIN_ROOT (core/include/skein.h)])
+    SKEIN_PHP_INCDIR=`$PHP_CONFIG --include-dir`
+    if test ! -f "$SKEIN_PHP_INCDIR/ext/buffers/php_buffers_api.h"; then
+      AC_MSG_ERROR([ext-buffers is not installed for this PHP ($SKEIN_PHP_INCDIR/ext/buffers/php_buffers_api.h is missing): install it first, pie install frodeborli/ext-buffers])
+    fi
+    SKEIN_EXTDIR=`$PHP_CONFIG --extension-dir`
+    SKEIN_NATIVE=$abs_builddir/native
+    AC_MSG_NOTICE([building libskein, ggml and the ggml plugin (tools/pie/native.sh; logs in $SKEIN_NATIVE)])
+    skein_arch=; test "$PHP_SKEIN_CUDA_ARCHITECTURES" != "no" && skein_arch=$PHP_SKEIN_CUDA_ARCHITECTURES
+    skein_src=; test "$PHP_SKEIN_GGML_SOURCE" != "no" && skein_src=$PHP_SKEIN_GGML_SOURCE
+    ROOT="$SKEIN_ROOT" OUT="$SKEIN_NATIVE" SKEIN_PLUGIN_DIR="$SKEIN_EXTDIR/skein/plugins" \
+      SKEIN_CUDA="$PHP_SKEIN_CUDA" SKEIN_VULKAN="$PHP_SKEIN_VULKAN" SKEIN_METAL="$PHP_SKEIN_METAL" \
+      SKEIN_CUDA_ARCHITECTURES="$skein_arch" SKEIN_GGML_SOURCE="$skein_src" \
+      sh "$SKEIN_ROOT/tools/pie/native.sh" || AC_MSG_ERROR([building libskein failed (the lines above say why)])
+    PHP_ADD_INCLUDE($SKEIN_ROOT/core/include)
+    PHP_ADD_LIBRARY_WITH_PATH(skein, $SKEIN_NATIVE/lib, SKEIN_SHARED_LIBADD)
+    dnl (libskein found where make install puts it, then in the build directory: a module loaded before make install)
+    SKEIN_SHARED_LIBADD="-Wl,-rpath,$SKEIN_EXTDIR/skein $SKEIN_SHARED_LIBADD"
+    PHP_SUBST(SKEIN_NATIVE)
+    PHP_ADD_MAKEFILE_FRAGMENT($abs_srcdir/Makefile.frag)
   fi
-  PHP_ADD_INCLUDE($SKEIN_INC)
-  PHP_ADD_LIBRARY_WITH_PATH(skein, $SKEIN_LIB, SKEIN_SHARED_LIBADD)
   PHP_SUBST(SKEIN_SHARED_LIBADD)
   AC_DEFINE(HAVE_SKEIN, 1, [ Have skein support ])
   PHP_NEW_EXTENSION(skein, skein.c expr.c fn.c graph.c tensor.c job.c project.c onnx/onnx.c onnx/parse.c lang/lang.c ggml/ggml.c, $ext_shared)

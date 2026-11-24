@@ -448,7 +448,7 @@ t('project: waiting: a run that waits longer than the lease timeout is refused, 
         while (!$fa->isTerminated()) { $r = [$sa]; $w = $e = null; stream_select($r, $w, $e, 30); $sa = $fa->resume(); }
         check($fa->getReturn() === $want, 'the other fiber gave other tokens');
     } finally {
-        Skein\setup_async($prev);
+        $prev === null ? Skein\reset_async() : Skein\setup_async(\Closure::fromCallable($prev));
     }
 });
 
