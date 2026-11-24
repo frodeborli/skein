@@ -41,8 +41,9 @@ php --ri skein
 ```
 
 `pie install skein/ext-skein` downloads ggml (llama.cpp at the commit the plugin is tested with, 36 MB, checked by its sha256) and builds
-it, libskein and the plugin. That takes a few minutes for the CPU and Vulkan, and 20 to 40 minutes with CUDA (ggml's CUDA kernels). The
-libraries go to `<extension_dir>/skein/`, beside `skein.so`. Options (`pie install skein/ext-skein --enable-skein-vulkan ...`):
+it, libskein and the plugin. With CUDA most of the time is ggml's CUDA kernels, once per architecture: the whole CUDA install test below
+(both extensions, one architecture, 56 threads) took 5.5 minutes; without a GPU visible, the default list of six architectures takes
+longer. The libraries go to `<extension_dir>/skein/`, beside `skein.so`. Options (`pie install skein/ext-skein --enable-skein-vulkan ...`):
 
 | option | |
 |---|---|
@@ -91,7 +92,24 @@ To build everything from a clone (the tests, other PHP installations, ASan): REA
 
 ## Verified
 
-The commands above, run in clean containers by `tools/release/install-test/run.sh` (the sources from local path repositories instead of
-Packagist, `pie repository:add path ...`; otherwise the same), and on a Mac:
+`tools/release/install-test/` runs the commands above for 0.1.0-beta1 (2026-11-24): ext-buffers 0.2.0-beta1 from Packagist,
+ext-skein and skein/std from the release tree through path repositories (`pie repository:add path <tree>`, then
+`pie install 'skein/ext-skein:*@dev'`; Composer: a `path` repository), otherwise the same. Each run ends with Qwen3.5-0.8B generating 24
+tokens, and all three give the same ids.
 
-(filled in by the release's install tests)
+| where | how | result |
+|---|---|---|
+| clean container `nvidia/cuda:12.8.0-devel-ubuntu24.04`, PHP 8.3.6, an RTX 3090 | `run.sh cuda <work dir>` | `devices: ggml-cuda:0, ggml-cpu:0`, `ggml-cuda:0: 24 tokens in 0.72 s` |
+| clean container `ubuntu:24.04` (`libvulkan-dev glslc libvulkan1 spirv-headers`, no CUDA), `--enable-skein-vulkan` | `run.sh vulkan <work dir>` | `devices: ggml-vulkan:0, ggml-cpu:0`, `ggml-vulkan:0: 24 tokens in 6.48 s` (shaders compiled on first use) |
+| macOS 27.0.1 on an Apple M4, Homebrew, PHP 8.3.37 | `mac.sh <work dir> <tree> <model>` | `devices: ggml-metal:0, ggml-cpu:0`, `ggml-metal:0: 24 tokens in 2.80 s` |
+
+The tokens: `<think>\n\n</think>\n\nThe capital of Norway is Oslo.<|im_end|>...` (ids `248068,271,248069,271,760,6511,314,30466,369,55918,13,...`).
+
+What the runs do not show:
+- In the Vulkan run, the container builds and installs, and the host runs what it installed with the host's PHP 8.3 (same Ubuntu 24.04, glibc and
+  PHP API; `LD_LIBRARY_PATH` to the installed `skein/`, the plugin directory through `SKEIN_PLUGIN_PATH`). NVIDIA's Vulkan driver does not start
+  inside a container on the test machine (its ICD gives no `vkCreateInstance`, with the driver's libraries, the ICD file and
+  `/dev/nvidia-modeset` present), so the GPU was not reachable from inside.
+- On the Mac, PIE and Composer run under Homebrew's PHP and install into a private PHP 8.3.37 (`--with-php-config`), so as not to change the
+  machine's own PHP. Composer is told to ignore the platform requirements `ext-skein` and `ext-buffers`, which Homebrew's PHP does not load.
+- AMD and Intel GPUs (Vulkan) and Linux on arm64 were not tested.
