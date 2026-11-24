@@ -199,8 +199,10 @@ PHP_MINIT_FUNCTION(skein)
 		ZVAL_EMPTY_ARRAY(&empty);
 		zend_declare_typed_property(ps_ce_does_not_fit, zend_string_init_interned("breakdown", sizeof("breakdown") - 1, 1), &empty, ZEND_ACC_PUBLIC, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY));
 	}
-	if (buffers_api_version() != BUFFERS_API_VERSION) {
-		zend_error(E_CORE_ERROR, "skein was built for ext-buffers API %d, found %d", BUFFERS_API_VERSION, buffers_api_version());
+	/* (0.1.0-beta1) ext-buffers' API only grows: a later version keeps every function and meaning of the earlier ones and appends fields; skein
+	 * runs against the API it was built for or any later one */
+	if (buffers_api_version() < BUFFERS_API_VERSION) {
+		zend_error(E_CORE_ERROR, "skein needs ext-buffers API %d or later (it was built for it), found %d: update ext-buffers", BUFFERS_API_VERSION, buffers_api_version());
 		return FAILURE;
 	}
 	if (sk_abi_version() != SKEIN_ABI_VERSION) {

@@ -4,7 +4,8 @@ Skein runs tensor programs from PHP. It has two packages:
 
 - **`skein/ext-skein`** is the PHP extension `skein`. It contains libskein: the compiler, the runtime, placement over devices, dynamic
   batching and autodiff. The ggml backend runs on CUDA, Vulkan, Metal and the CPU. It needs the extension **`buffers`**
-  (`frodeborli/ext-buffers`), which provides `Buffers\Tensor`, `Buffers\DType` and the devices.
+  (`frodeborli/ext-buffers`), which provides `Buffers\Tensor`, `Buffers\DType` and the devices. ext-buffers' C API only grows, so `skein`
+  runs with the ext-buffers it was built against or any later one; an older one stops PHP at startup with "skein needs ext-buffers API n or later".
 - **`skein/std`** is the PHP library on top of it: models (Llama, Qwen3.5, Gemma3, Stable Diffusion), tokenizers, safetensors/GGUF loading,
   a Generator with continuous batching, `nn` layers and training. Its namespaces are `Skein\models`, `Skein\nn`, `Skein\train` and so on.
 

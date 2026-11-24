@@ -700,6 +700,9 @@ What changed for the beta:
   [CONTRIBUTING.md](CONTRIBUTING.md).
 - Install tests: `tools/release/install-test/` (clean containers with CUDA and with Vulkan; the Mac with Metal and its own PHP 8.3).
 - Plugin ABI 8: a device's struct_size, kind (cpu, gpu) and free memory; `Skein\devices()` shows kind and free_memory.
+- ext-buffers' C API only grows: a later API version keeps every function and its meaning and appends fields at the end of its structs.
+  The extension needs the API it was built for or a later one (`buffers_api_version() >= BUFFERS_API_VERSION`; before, exactly that one),
+  so a newer ext-buffers does not stop it from starting.
 - Copies made to read inputs: the reference backend reads device tensors through host memory, and a run reads another device's tensor
   through host memory instead of falling back to the reference backend for the whole run; `explain()` counts them.
 
