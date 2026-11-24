@@ -557,6 +557,10 @@ Round 96 (2026-11-23), single-sequence decode speed (Qwen3.8-27B AWQ, B = 1, the
 - Tokens: AWQ B = 1/8/16 (64 new tokens, gen-gate) identical to round 95 (md5 eb8e99.., d9ebd8.., 5c34c1..); the device loop gives the
   same tokens as the host loop (0.8B and 27B, 128 new tokens).
 - B = 1: 39.9 -> 41.8 tok/s (27B AWQ, untraced), 0.8B 315 -> 344.
+- The round's single benchmark session (frozen copy of 845c73d, `runs/r96/tables-b1.sh`, five interleaved runs; docs/benchmarks/qwen38-27b-3090.md
+  "Round 96"): vLLM 43.7, Skein AWQ 41.8, Skein Q4_K_M 37.8, llama.cpp Q4_K_M 37.3 tok/s; Skein MTP k = 3 66.0 (acceptance 68.3 %). transformers
+  on the 27B AWQ does not load (packed zero points, compressed-tensors 0.20.1 and 0.17.0 with transformers 5.24); on the 0.8B eager 17 / 133 /
+  267 tok/s at B = 1/8/16, torch.compile default 60 / 407 / 817, reduce-overhead dumps core (docs/benchmarks/qwen35-0.8b-3090.md).
 - **Step 3: sampling on the device, and the loop in fibers** (the coordinator's follow-up).
   - Sampling: `Sampler::deviceGraph()`, the host Sampler's rule exactly over the whole vocabulary (temperature, the candidates within 20 /
     temperature, top_k, min_p (new on the host too), then the smallest prefix reaching top_p), the token by the inverse CDF of one uniform
@@ -590,7 +594,8 @@ Round 96 (2026-11-23), single-sequence decode speed (Qwen3.8-27B AWQ, B = 1, the
     rows of -inf and of NaN added to `argmax_parts.phpt`); the placement estimate counts a margin for add_norm (four times the largest add
     whose rms_norm a backend may fuse: the fused operation is not made in place, `place.c` `sacc.fused`; qwen3_5-tiny's forward needed 5816
     bytes more than estimated). Extending the norm's lifetime to the sum's in the cut model as well made a 64-token qwen2.5-0.5b's GPU
-    stage estimate 50 GB (each rule alone was fine): not kept, and worth a look (the estimate jumps with where the cuts fall).
+    stage estimate 50 GB (each rule alone was fine): not kept. **Open bug (round 97's list):** the stage estimate
+    jumps by orders of magnitude with where the cuts fall; reproduce with that rule back in `place.c` and ProjectTest's budget test.
 - Not done this round (next): the norm kernel itself (5.1 us against vLLM's 3 us for add + norm: one block per row; a faster form changes
   the summation order, so only under `auto`), the q/k l2 norms into the gated delta kernel (96 kernels, 169 us), the elementwise chains
   of the gates (unary/gated kernels, 324 a step), casts and state copies (97 kernels, 156 us), and item 3 (the 6144 x 5120, 5120 x 6144

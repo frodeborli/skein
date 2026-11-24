@@ -30,6 +30,36 @@ node 0 2,586-2,602 and node 1 2,577-2,598 (three runs each, after it). From roun
 --membind=0` (the GPU's node: best for each), each figure the median of five runs with the range beside it. Skein does not choose a node
 itself: it gains nothing measurable here, and a node is a deployment's choice (the same command line pins it).
 
+## Round 96: one sequence, and transformers generate() (2026-11-24, GPU lock, NUMA node 0)
+
+These rows come from the frozen copy of commit 845c73d, in the 27B's single session (`runs/r96/tables-b1.sh`, `pipe/matrix.sh`), with 128 new
+tokens. The best of three runs is shown.
+
+| Skein mode, B = 1 | Greedy | Sampled (T 0.8, top_p 0.95, min_p 0.02, seed 42) |
+|---|---|---|
+| step by step (the token read back each step) | 315.7 | 235.9 (on the device) |
+| the device loop | 339.3 | 309.5 |
+| the device loop, inside a phasync fiber | 338.8 | 309.8 |
+| the host Sampler (round 95's path) | | 69.8 |
+
+Sampling on the device costs about 180 us of GPU per token without top_k/top_p, and about 360 us with them: 9 % of a 0.8B step, 1.4 % of a 27B
+step. A fused sampling kernel is planned as a named operation.
+
+**transformers 5.24 generate()** (torch 2.11, Float16, greedy; `tools/benchmarks/qwen35-0.8b/hf_batch.py`, the 27B baseline's prompt, 128
+new tokens; decode tok/s):
+
+| Mode | B = 1 | B = 8 | B = 16 |
+|---|---|---|---|
+| eager (a dynamic cache) | 15.8, 17.1 | 122.6, 133.2 | 244.8, 266.6 |
+| torch.compile, mode default (a static cache, no CUDA graphs) | 60.1, 57.2 | 406.7 | 816.9 |
+| torch.compile, mode reduce-overhead (CUDA graphs) | core dump | core dump | core dump |
+
+- reduce-overhead: inductor skips its CUDA graphs because of mutated inputs (54 instances, `conv_state.copy_` in Qwen3.5's
+  `causal_conv1d_update`), and then the process dumps core. This happened in both runs, during the warm-up at B = 1.
+- mode default: the first run stopped after B = 1 with no message; the second completed all three.
+- The model's linear attention runs on transformers' PyTorch fallback here: no fla/causal-conv1d kernels are installed in its venv, as
+  installed by transformers' own requirements.
+
 ## Round 90: pjrt (2026-11-22, GPU lock, NUMA node 0)
 
 Skein on pjrt (the XLA CUDA plugin of the jax venv, `runs/r90/pjrt.sh`: `skein_batch.php` with the device `pjrt`), three runs (median, range);
