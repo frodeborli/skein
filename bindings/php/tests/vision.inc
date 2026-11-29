@@ -133,7 +133,7 @@ function vis_ln_check(array $targets): void
     mt_srand(37);
     $bad = 0; $n = 0;
     $ref = new Skein\Project(backend: 'reference');
-    $cases = ['[2, 77, 768]' => [[2, 77, 768], true, true, 0.0], '[5, 31]' => [[5, 31], true, true, 0.0], '[4, 3, 33]' => [[4, 3, 33], true, true, 0.0], '[1280]' => [[1280], true, true, 0.0],
+    $cases = ['[2, 77, 768]' => [[2, 77, 768], true, true, 0.0], '[5, 31]' => [[5, 31], true, true, 0.0], '[4, 3, 33]' => [[4, 3, 33], true, true, 0.0], '[1280]' => [[1280], true, true, 0.0], '[3, 1300] (the rows read three times)' => [[3, 1300], true, true, 0.0], '[5, 641]' => [[5, 641], true, false, 0.0],
         '[2, 3, 5, 64]' => [[2, 3, 5, 64], true, false, 0.0], 'no weight' => [[7, 100], false, false, 0.0], 'one value a row' => [[6, 1], true, true, 0.0],
         'a large mean (100 +- 1)' => [[3, 320], true, true, 100.0], '[1030, 40] (rows past a block)' => [[1030, 40], true, true, 0.5]];
     foreach ($cases as $name => [$xs, $w, $b, $off]) foreach ([DType::Float32, DType::Float16] as $dt) {

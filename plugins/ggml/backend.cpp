@@ -2492,7 +2492,24 @@ bool Tr::step(uint32_t i)
 		dt = O(0).dt;
 		break;
 	}
-	case SKOP_PERMUTE_DIMS: r = permute(*this, O(0).t, nd, s.iv, p->steps[s.operands[0]].dims); dt = O(0).dt; break;
+	case SKOP_PERMUTE_DIMS:
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* the permute of the plugin's attention [B, H, T, D], read by nothing else, back to [B, T, H, D] (a model's join of its heads): the kernel
+		 * writes that layout; no copy */
+		if (nd == 4 && s.niv >= 4 && s.iv[0] == 0 && s.iv[1] == 2 && s.iv[2] == 1 && s.iv[3] == 3 && uses[s.operands[0]] == 1 && O(0).t && own_op(O(0).t) && O(0).dt == SK_FLOAT32) {
+			ggml_tensor *at = O(0).t;
+			for (VisOp &ao : pl->vis_ops) if ((const void *)&ao == ((const ggml_custom_op_params *)at->op_params)->userdata && ao.kind == VIS_ATTENTION && !ao.out_rows_first) {
+				VisOp op = ao;
+				op.out_rows_first = true;
+				pl->vis_ops.push_back(op);
+				ggml_tensor *args[3] = { at->src[0], at->src[1], at->src[2] };
+				r = ggml_custom_4d(g, GGML_TYPE_F32, at->ne[0], at->ne[2], at->ne[1], at->ne[3], args, 3, own_op_cpu, 1, &pl->vis_ops.back());
+				break;
+			}
+			if (r) { dt = O(0).dt; break; }
+		}
+#endif
+		r = permute(*this, O(0).t, nd, s.iv, p->steps[s.operands[0]].dims); dt = O(0).dt; break;
 	case SKOP_BROADCAST_TO:   /* (more than 4 dimensions: each run of axes repeated in its place, not the merged axis tiled) */
 		r = nd > 4 ? bcast_nd(f32(O(0).t), s.operands[0], s, ne) : rep(f32(O(0).t), shape_tmpl(ne)); dt = O(0).dt; r = as_dt(r, dt); break;
 	case SKOP_SLICE: {
@@ -2679,6 +2696,49 @@ bool Tr::step(uint32_t i)
 			break;
 		}
 		if (r) break;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* GEGLU of one product of many rows, f = x @ W^T + b read by nothing but its halves, f[..., :D] * gelu(f[..., D:]): one own node
+		 * (vision.cu: the product into scratch memory, one pass makes the result; the 2 D values a row never enter the graph's memory) */
+		if (cuda && pl->vis_linear && dt == SK_FLOAT32) for (int j = 0; j < 2 && !r; j++) {
+			const int32_t gk0 = s.operands[j], ak = s.operands[1 - j];
+			const sk_step &gs = p->steps[gk0], &as = p->steps[ak];
+			if (gs.kind != SK_STEP_OP || gs.op != SKOP_GELU || attr_i(gs, "approximate", 0) || uses[gk0] != 1) continue;
+			const int32_t gk = gs.operands[0];
+			const sk_step &g2 = p->steps[gk];
+			if (g2.kind != SK_STEP_OP || g2.op != SKOP_SLICE || as.kind != SK_STEP_OP || as.op != SKOP_SLICE || g2.operands[0] != as.operands[0] || uses[gk] != 1 || uses[ak] != 1) continue;
+			const int32_t fk = as.operands[0];
+			const sk_step &f = p->steps[fk];
+			if (uses[fk] != 2 || f.kind != SK_STEP_OP || f.op != SKOP_ADD || f.ndim < 1 || f.dtype != SK_FLOAT32 || f.dims[f.ndim - 1] < 2 || f.dims[f.ndim - 1] % 2) continue;
+			const int fn = f.ndim;
+			const int64_t D = f.dims[fn - 1] / 2;
+			auto half = [&](const sk_step &sl, int64_t from) {   /* f's last axis from `from`, D values, step 1; the other axes whole */
+				if (sl.ndim != fn || sl.dims[fn - 1] != D || sl.niv < (uint32_t)(4 * fn)) return false;
+				for (int a = 0; a < fn; a++) {
+					if (sl.iv[4 * a + 2] != 1 || (sl.iv[4 * a + 3] & 0xffff00) || (a + 1 < fn && sl.dims[a] != f.dims[a])) return false;
+				}
+				int64_t st = (sl.iv[4 * (fn - 1) + 3] & 1) ? 0 : sl.iv[4 * (fn - 1)];
+				if (st < 0) st += 2 * D;
+				return st == from;
+			};
+			if (!half(as, 0) || !half(g2, D)) continue;
+			for (int q = 0; q < 2 && !r; q++) {
+				const int32_t mk = f.operands[q], bk = f.operands[1 - q];
+				const sk_step &bst = p->steps[bk];
+				ggml_tensor *lin = v[mk].t, *bt = v[bk].t;
+				while (lin && lin->op == GGML_OP_RESHAPE) lin = lin->src[0];
+				if (!lin || !bt || !own_op(lin) || uses[mk] != 1 || bst.ndim != 1 || bst.dims[0] != 2 * D || !is_floatish(bst.dtype)) continue;
+				for (VisOp &lo : pl->vis_ops) if ((const void *)&lo == ((const ggml_custom_op_params *)lin->op_params)->userdata && lo.kind == VIS_LINEAR && lo.O == 2 * D) {
+					VisOp op;
+					op.kind = VIS_GEGLU; op.N = lo.N; op.C = lo.C; op.O = lo.O; op.wtype = lo.wtype; op.bias = true;
+					pl->vis_ops.push_back(op);
+					ggml_tensor *args[3] = { lin->src[0], lin->src[1], f32(cont(bt)) };
+					r = shaped(ggml_custom_4d(g, GGML_TYPE_F32, D, lo.N, 1, 1, args, 3, own_op_cpu, 1, &pl->vis_ops.back()), ne);
+					break;
+				}
+			}
+		}
+		if (r) break;
+#endif
 		/* silu(a) * b, the silu read by nothing else: one kernel (ggml's GLU), in the dtype of the product (the decomposition
 	                 * rounds silu(a) to it first: within silu's contract) */
 		for (int j = 0; j < 2; j++) {   /* (and gelu(a) * b: ggml's GEGLU, with gelu's own kernel arithmetic; not on the CPU, whose tanh gelu reads a Float16 table) */
@@ -4177,9 +4237,19 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		if (cuda && pl->vis_attn && s.noperands == 3 && !attr_i(s, "causal", 0) && T >= 64 && Dv == qs.dims[3] && skein_vision_attention_has(Dv)) {
 			VisOp op;
 			op.kind = VIS_ATTENTION; op.B = B; op.Hq = H; op.Hk = st(1).dims[1]; op.T = T; op.Sk = st(1).dims[2]; op.D = Dv; op.attn_scale = scale;
+			/* an operand that is the permute of [B, rows, heads, D] to heads first (a model's split into heads): read where it is, no copy */
+			auto rows_first = [&](ggml_tensor *t, bool &flag) {
+				ggml_tensor *c = t->op == GGML_OP_CONT ? t->src[0] : t;
+				if (c->op != GGML_OP_PERMUTE || c->type != GGML_TYPE_F32) return (ggml_tensor *)nullptr;
+				const int32_t *ax = (const int32_t *)c->op_params;
+				if (ax[0] != 0 || ax[1] != 2 || ax[2] != 1 || ax[3] != 3) return (ggml_tensor *)nullptr;
+				flag = true;
+				return cont(c->src[0]);
+			};
+			ggml_tensor *q2 = rows_first(O(0).t, op.q_rows_first), *k2 = rows_first(O(1).t, op.k_rows_first), *v2 = rows_first(O(2).t, op.v_rows_first);
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
-			ggml_tensor *args[3] = { q, f32(k), f32(vv) };
+			ggml_tensor *args[3] = { q2 ? q2 : q, k2 ? k2 : f32(k), v2 ? v2 : f32(vv) };
 			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, Dv, T, H, B, args, 3, own_op_cpu, 1, &pl->vis_ops.back());
 			v[i] = { as_dt(r, dt), dt };
 			return true;

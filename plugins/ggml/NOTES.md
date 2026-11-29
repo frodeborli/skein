@@ -836,16 +836,26 @@ the step's precision, group_norm and layer_norm as their sums. All written from 
   the work. The options force either.
 - **group_norm**, and `silu(group_norm(x))` as one kernel when nothing else reads the norm: three passes (sums, centred sums of squares,
   apply), Float32 within a thread and double across; the same partial order every run.
-- **layer_norm**: a warp per row.
+- **layer_norm**: a warp per row; rows of up to 1280 values are read once and kept in registers.
 - **Nearest upsampling** by an integer (`reshape(broadcast_to(reshape(x)))` read by nothing else): one gather, bit-identical.
 - **Attention of many queries** (no mask, not causal, 64 queries or more, head dimensions 40, 64, 80, 96, 128): keys and values staged in
   shared memory 32 at a time in Float16, the scores an m16n8k16 product, the softmax online (running maximum and sum per query, in base 2),
   the weights the A operand of the product with the values; 64 queries a block. Under `fused_kernels` and not at 'highest', as ggml's
-  flash attention it replaces there.
+  flash attention it replaces there. Operands that are a model's permute of [B, rows, heads, D] to heads first, and a result read only by
+  the permute back, are read and written where they are: the four copies around each attention are gone (560 of them in SDXL's UNet).
+- **A Float16 weight's product of 128 rows or more** (a transformer block's linears over an image's tokens): the rows staged in Float16,
+  cuBLAS's GEMM with a Float32 result written where it belongs. **GEGLU of such a product**, `f[..., :D] * gelu(f[..., D:])` with
+  `f = x @ W^T + b` read by nothing else: the product goes to scratch memory and one pass makes the result, so the 2 D values a row never
+  enter the graph's memory (SDXL's 64 x 64 blocks: 2.4 ms to 1.4 ms).
 
 Options (a Project's backend options): `conv2d_kernel=off|gemm|implicit`, `group_norm_kernel=off` (group_norm and layer_norm),
-`upsample_kernel=off`, `attention_kernel=off`: ggml's operations instead.
+`upsample_kernel=off`, `attention_kernel=off`, `linear_kernel=off` (the products and GEGLU): ggml's operations instead.
 
-Tests: tests/ggml/conv2d.phpt, group_norm.phpt, upsample.phpt, attention_many.phpt (against the reference within each contract; the cases in
+Tests: tests/ggml/conv2d.phpt, group_norm.phpt, upsample.phpt, attention_many.phpt, linear_many.phpt, geglu.phpt (against the reference within each contract; the cases in
 tests/vision.inc). Benchmarks: tools/benchmarks/diffusion (ops.php / ops.py per operation at Stable Diffusion's shapes; sd.php / sd.py a
 UNet step and the VAE decoder; unet_check.php against diffusers' outputs).
+
+Measured and not kept: attention blocks of 128 queries (8 warps; 1.82 ms against 1.68 ms for 2 x 10 heads of 4096 x 4096); layer_norm as a block
+of 4 warps per row (0.23 ms against 0.14 ms for [2, 4096, 640]). cuBLAS's GEMM of 16-bit operands on this card: 56 to 75 TFLOP/s with a
+Float32 or a Float16 result at COMPUTE_32F, 96 to 121 with Float16 sums (COMPUTE_16F: what PyTorch's fp16 uses; not ours, the sums stay
+Float32): the product itself is not what separates a Float16 product here from PyTorch's, the Float32 activations around it are.

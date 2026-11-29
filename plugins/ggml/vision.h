@@ -8,7 +8,7 @@
 struct ggml_backend;
 struct ggml_tensor;
 
-enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6 };
+enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7 };
 enum { VIS_W_F16 = 0, VIS_W_BF16 = 1 };
 
 struct VisOp {
@@ -28,6 +28,7 @@ struct VisOp {
 	bool silu = false, weight = false;
 	/* layer_norm: srcs x [N rows][D] (Float32), weight [D], bias [D] or none (the flags of group_norm's); eps */
 	/* linear: srcs x [N rows][C] (Float32), w [O][C] (wtype); the result [N][O] (Float32) */
+	/* geglu: srcs x [N][C] (Float32), w [O][C] (wtype), bias [O] (Float32) or none; h = x w^T + bias, the result [N][O / 2] = h[:, :O / 2] gelu(h[:, O / 2:]) */
 	/* upsample: src x [N, C, H, W] (Float32); the result [N, C, H scale, W scale], each value repeated */
 	int64_t scale = 1;
 	/* attention of many queries, no mask: srcs q [B, H, T, D], k [B, Hk, S, D], v [B, Hk, S, D] (Float32; H a multiple of Hk); the result
@@ -35,6 +36,9 @@ struct VisOp {
 	 * the product with v (Float16), summed in Float32 */
 	int64_t B = 0, Hq = 0, Hk = 0, T = 0, Sk = 0, D = 0;
 	float attn_scale = 0;
+	/* q, k, v or the result as [B, T, H, D] (the layout a model has them in before its permute to heads first and after its permute back):
+	 * the kernel reads and writes them there, no copy */
+	bool q_rows_first = false, k_rows_first = false, v_rows_first = false, out_rows_first = false;
 };
 
 /* whether the implicit convolution kernel takes this geometry */

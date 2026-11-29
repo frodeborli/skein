@@ -139,6 +139,40 @@ int linear(ggml_backend_cuda_context *ctx, const VisOp &o, const float *x, const
 	return 0;
 }
 
+/* GEGLU of one product: h = x w^T + b [R][2 D]; y [R][D] = h[:, :D] gelu(h[:, D:]) (gelu by erf). The product of a band of rows into scratch
+ * memory (never the graph's: 2 D values a row are made, D kept), then one pass */
+__global__ void vis_geglu(const float *h, const float *b, float *y, int D, int64_t n)
+{
+	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+	if (i >= n) return;
+	const int64_t r = i / D;
+	const int j = (int)(i - r * D);
+	const float a = h[r * 2 * D + j] + (b ? b[j] : 0.0f), v = h[r * 2 * D + D + j] + (b ? b[D + j] : 0.0f);
+	y[i] = a * (0.5f * v * (1.0f + erff(v * 0.70710678118654752f)));
+}
+
+int geglu(ggml_backend_cuda_context *ctx, const VisOp &o, const float *x, const void *w, const float *bias, float *y)
+{
+	cudaStream_t st = ctx->stream();
+	const int64_t R = o.N, K = o.C, D = o.O / 2;
+	const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(R, (int64_t)(STAGE_BYTES / 4) / std::max<int64_t>(1, std::max(K, o.O))));
+	uint16_t *a = (uint16_t *)scratch(ctx->device, 0, (size_t)(K * rows) * 2);
+	float *h = (float *)scratch(ctx->device, 3, (size_t)(o.O * rows) * 4);
+	cublasHandle_t bh = blas(ctx->device);
+	if (!a || !h || !bh || cublasSetStream(bh, st) != CUBLAS_STATUS_SUCCESS) return 1;
+	const cudaDataType wt = o.wtype == VIS_W_BF16 ? CUDA_R_16BF : CUDA_R_16F;
+	const float one = 1.0f, zero = 0.0f;
+	for (int64_t r0 = 0; r0 < R; r0 += rows) {
+		const int64_t Rb = std::min(rows, R - r0), cnt = Rb * K;
+		if (o.wtype == VIS_W_BF16) vis_to16<true><<<blocks(cnt), 256, 0, st>>>(x + r0 * K, a, cnt);
+		else vis_to16<false><<<blocks(cnt), 256, 0, st>>>(x + r0 * K, a, cnt);
+		if (cublasGemmEx(bh, CUBLAS_OP_T, CUBLAS_OP_N, (int)o.O, (int)Rb, (int)K, &one, w, wt, (int)K, a, wt, (int)K, &zero, h, CUDA_R_32F, (int)o.O,
+		                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) return 1;
+		vis_geglu<<<blocks(Rb * D), 256, 0, st>>>(h, bias, y + r0 * D, (int)D, Rb * D);
+	}
+	return 0;
+}
+
 /* ---- conv2d without the staged columns: the implicit product on the tensor cores -----------------------------------------------------------
  * y[o, p] = sum over (channel, tap) of w[o, c, tap] x[c, pixel(p, tap)]. A block computes 32 MO output channels at 8 x 8 or 16 x 16 output positions (its
  * warps: 2 halves of the channels x groups of 4 rows x 8 columns; a warp 16 MO channels x 4 rows of 8 positions: MO x 4 result tiles of an m16n8k16
@@ -385,6 +419,37 @@ __global__ void vis_layer_norm(const float *x, float *y, const float *w, const f
 	}
 }
 
+/* the same for rows of at most 32 NV values: a lane's NV values read once and kept (the row is read from memory once, not three times) */
+template <int NV> __global__ void vis_layer_norm_kept(const float *x, float *y, const float *w, const float *b, int D, int64_t rows, float eps)
+{
+	const int64_t row = (int64_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+	if (row >= rows) return;
+	const int lane = threadIdx.x % 32;
+	const float *xr = x + row * D;
+	float v[NV], acc = 0.0f;
+#pragma unroll
+	for (int j = 0; j < NV; j++) { const int i = lane + 32 * j; v[j] = i < D ? xr[i] : 0.0f; acc += v[j]; }
+	double s = acc;
+	for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+	const float mean = (float)(s / D);
+	acc = 0.0f;
+#pragma unroll
+	for (int j = 0; j < NV; j++) { v[j] -= mean; if (lane + 32 * j < D) acc += v[j] * v[j]; }
+	s = acc;
+	for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+	const float rstd = 1.0f / sqrtf((float)(s / D) + eps);
+	float *yr = y + row * D;
+#pragma unroll
+	for (int j = 0; j < NV; j++) {
+		const int i = lane + 32 * j;
+		if (i >= D) break;
+		float r = v[j] * rstd;
+		if (w) r *= w[i];
+		if (b) r += b[i];
+		yr[i] = r;
+	}
+}
+
 /* y [N][C][H s][W s]: each value of x [N][C][H][W] repeated s times along H and W */
 __global__ void vis_upsample(const float *x, float *y, int64_t W, int s, int64_t n)
 {
@@ -396,7 +461,7 @@ __global__ void vis_upsample(const float *x, float *y, int64_t W, int s, int64_t
 
 
 /* ---- attention of many queries (a UNet's or a DiT's self and cross attention), fused: softmax(q k^T scale) v without the scores in memory ----
- * A block takes 64 queries of one head (a warp 16: the rows of an m16n8k16 product) against every key, 32 keys a tile. A tile's keys and
+ * A block takes 64 queries (128 from 256 queries on) of one head (a warp 16: the rows of an m16n8k16 product) against every key, 32 keys a tile. A tile's keys and
  * values are read once a block (Float32) and staged in shared memory as Float16: K by rows ([key][d]: a B operand's pair of d's is one
  * load), V transposed ([d][key]: a B operand's pair of keys is one load); rows are padded by 8 halves so that a warp's 32 loads fall in 32
  * banks. Per 16 keys a warp computes S = Q K^T (Float32 sums; Q held in registers as Float16, times scale log2(e)), keeps the softmax
@@ -411,18 +476,19 @@ __device__ __forceinline__ void vis_mma(float *d, const uint32_t *a, uint32_t b0
 }
 __device__ __forceinline__ uint32_t vis_h2(float x, float y) { const half2 h = __floats2half2_rn(x, y); return *(const uint32_t *)&h; }
 
-struct AttnArgs { const float *q, *k, *v; float *out; int H, Hk, T, S; float scale_log2; };
+/* (each of q, k, v and the result as [B][H][rows][D], or as [B][rows][H][D], the layout before a model's permute: the element strides of a head and of a row) */
+struct AttnArgs { const float *q, *k, *v; float *out; int H, Hk, T, S; float scale_log2; int64_t qsh, qsr, ksh, ksr, vsh, vsr, osh, osr; };
 
-constexpr int AT_WARPS = 4, AT_KT = 32;
+constexpr int AT_KT = 32;   /* (the warps of a block, 16 queries each: 8 from 256 queries on, a tile of keys staged once per 128 queries; else 4) */
 
-template <int NV> __global__ void __launch_bounds__(AT_WARPS * 32) vis_attention(const AttnArgs a)
+template <int NV, int AT_WARPS> __global__ void __launch_bounds__(AT_WARPS * 32) vis_attention(const AttnArgs a)
 {
 	constexpr int D = 8 * NV, KS = (NV + 1) / 2, KR = 16 * KS + 8, VR = AT_KT + 8;
 	const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
 	const int qblocks = (a.T + 16 * AT_WARPS - 1) / (16 * AT_WARPS);
 	const int qb = blockIdx.x % qblocks, bh = blockIdx.x / qblocks, h = bh % a.H, b = bh / a.H, hk = h / (a.H / a.Hk);
-	const float *q = a.q + ((int64_t)bh * a.T) * D;
-	const float *k = a.k + (((int64_t)b * a.Hk + hk) * a.S) * D, *v = a.v + (((int64_t)b * a.Hk + hk) * a.S) * D;
+	const float *q = a.q + (int64_t)b * a.H * a.T * D + h * a.qsh;
+	const float *k = a.k + (int64_t)b * a.Hk * a.S * D + hk * a.ksh, *v = a.v + (int64_t)b * a.Hk * a.S * D + hk * a.vsh;
 	__shared__ __align__(16) half sk[AT_KT * KR];
 	__shared__ __align__(16) half sv[D * VR];
 	const int r0 = (qb * AT_WARPS + warp) * 16 + g, r1 = r0 + 8;   /* this thread's two query rows */
@@ -434,7 +500,7 @@ template <int NV> __global__ void __launch_bounds__(AT_WARPS * 32) vis_attention
 		for (int e = 0; e < 4; e++) {
 			const int row = e & 1 ? r1 : r0, d = 16 * ks + 2 * t + (e & 2 ? 8 : 0);
 			float x0 = 0.0f, x1 = 0.0f;
-			if (row < a.T && d < D) { const float2 f = *(const float2 *)(q + (int64_t)row * D + d); x0 = f.x * a.scale_log2; x1 = f.y * a.scale_log2; }
+			if (row < a.T && d < D) { const float2 f = *(const float2 *)(q + row * a.qsr + d); x0 = f.x * a.scale_log2; x1 = f.y * a.scale_log2; }
 			qa[ks][e] = vis_h2(x0, x1);
 		}
 	}
@@ -447,7 +513,7 @@ template <int NV> __global__ void __launch_bounds__(AT_WARPS * 32) vis_attention
 		for (int i = threadIdx.x; i < AT_KT * D / 2; i += AT_WARPS * 32) {   /* two values a load; keys past S: zeros */
 			const int key = i / (D / 2), d = (i % (D / 2)) * 2;
 			float2 kv = make_float2(0.0f, 0.0f), vv = make_float2(0.0f, 0.0f);
-			if (kt + key < a.S) { kv = *(const float2 *)(k + (int64_t)(kt + key) * D + d); vv = *(const float2 *)(v + (int64_t)(kt + key) * D + d); }
+			if (kt + key < a.S) { kv = *(const float2 *)(k + (kt + key) * a.ksr + d); vv = *(const float2 *)(v + (kt + key) * a.vsr + d); }
 			*(uint32_t *)&sk[key * KR + d] = vis_h2(kv.x, kv.y);
 			sv[d * VR + key] = __float2half(vv.x); sv[(d + 1) * VR + key] = __float2half(vv.y);
 		}
@@ -491,23 +557,28 @@ template <int NV> __global__ void __launch_bounds__(AT_WARPS * 32) vis_attention
 	}
 	l0 += __shfl_xor_sync(0xffffffffu, l0, 1); l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
 	l1 += __shfl_xor_sync(0xffffffffu, l1, 1); l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
-	float *out = a.out + ((int64_t)bh * a.T) * D;
+	float *out = a.out + (int64_t)b * a.H * a.T * D + h * a.osh;
 #pragma unroll
 	for (int n = 0; n < NV; n++) {
-		if (r0 < a.T) *(float2 *)(out + (int64_t)r0 * D + 8 * n + 2 * t) = make_float2(o[n][0] / l0, o[n][1] / l0);
-		if (r1 < a.T) *(float2 *)(out + (int64_t)r1 * D + 8 * n + 2 * t) = make_float2(o[n][2] / l1, o[n][3] / l1);
+		if (r0 < a.T) *(float2 *)(out + r0 * a.osr + 8 * n + 2 * t) = make_float2(o[n][0] / l0, o[n][1] / l0);
+		if (r1 < a.T) *(float2 *)(out + r1 * a.osr + 8 * n + 2 * t) = make_float2(o[n][2] / l1, o[n][3] / l1);
 	}
 }
 
 template <int NV> void attention_launch(const AttnArgs &a, int64_t B, cudaStream_t st)
 {
-	const int64_t qblocks = (a.T + 16 * AT_WARPS - 1) / (16 * AT_WARPS);
-	vis_attention<NV><<<(unsigned)(B * a.H * qblocks), AT_WARPS * 32, 0, st>>>(a);
+	const int W = 4;   /* (8 warps a block, a tile staged once per 128 queries, measured slower: 1.82 against 1.68 ms for 2 x 10 heads of 4096 x 4096) */
+	const int64_t qblocks = (a.T + 16 * W - 1) / (16 * W);
+	if (W == 8) vis_attention<NV, 8><<<(unsigned)(B * a.H * qblocks), 256, 0, st>>>(a);
+	else vis_attention<NV, 4><<<(unsigned)(B * a.H * qblocks), 128, 0, st>>>(a);
 }
 
 int attention(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, const float *k, const float *v, float *out)
 {
-	AttnArgs a = { q, k, v, out, (int)o.Hq, (int)o.Hk, (int)o.T, (int)o.Sk, o.attn_scale * 1.4426950408889634f };
+	const int64_t D = o.D;
+	AttnArgs a = { q, k, v, out, (int)o.Hq, (int)o.Hk, (int)o.T, (int)o.Sk, o.attn_scale * 1.4426950408889634f,
+		o.q_rows_first ? D : o.T * D, o.q_rows_first ? o.Hq * D : D, o.k_rows_first ? D : o.Sk * D, o.k_rows_first ? o.Hk * D : D,
+		o.v_rows_first ? D : o.Sk * D, o.v_rows_first ? o.Hk * D : D, o.out_rows_first ? D : o.T * D, o.out_rows_first ? o.Hq * D : D };
 	cudaStream_t st = ctx->stream();
 	switch (o.D) {
 	case 32: attention_launch<4>(a, o.B, st); break;
@@ -548,13 +619,22 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		break;
 	case VIS_LAYER_NORM: {
 		const int64_t rows = op->N;
-		vis_layer_norm<<<(unsigned)((rows + 3) / 4), 128, 0, ctx->stream()>>>((const float *)t->src[0]->data, (float *)t->data, op->weight ? (const float *)t->src[1]->data : nullptr,
-			op->bias ? (const float *)t->src[2]->data : nullptr, (int)op->D, rows, op->eps);
+		const float *x = (const float *)t->src[0]->data, *w = op->weight ? (const float *)t->src[1]->data : nullptr, *b = op->bias ? (const float *)t->src[2]->data : nullptr;
+		const unsigned nb = (unsigned)((rows + 3) / 4);
+		float *y = (float *)t->data;
+		const int D = (int)op->D;
+		if (D <= 320) vis_layer_norm_kept<10><<<nb, 128, 0, ctx->stream()>>>(x, y, w, b, D, rows, op->eps);
+		else if (D <= 640) vis_layer_norm_kept<20><<<nb, 128, 0, ctx->stream()>>>(x, y, w, b, D, rows, op->eps);
+		else if (D <= 1280) vis_layer_norm_kept<40><<<nb, 128, 0, ctx->stream()>>>(x, y, w, b, D, rows, op->eps);
+		else vis_layer_norm<<<nb, 128, 0, ctx->stream()>>>(x, y, w, b, D, rows, op->eps);
 		rc = 0;
 		break;
 	}
 	case VIS_ATTENTION:
 		rc = attention(ctx, *op, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (float *)t->data);
+		break;
+	case VIS_GEGLU:
+		rc = geglu(ctx, *op, (const float *)t->src[0]->data, t->src[1]->data, op->bias ? (const float *)t->src[2]->data : nullptr, (float *)t->data);
 		break;
 	case VIS_LINEAR:
 		rc = linear(ctx, *op, (const float *)t->src[0]->data, t->src[1]->data, (float *)t->data);
