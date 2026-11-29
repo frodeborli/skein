@@ -93,6 +93,32 @@ class Weights
     /** @var array<string, Expression> */
     private array $quantized = [];
 
+    /** @var array<string, Tensor> the blocks of asBlocks() */
+    private array $blocks = [];
+
+    /**
+     * (round 98) From here on the dense tensor $name (its last dimension whole blocks: 256 for "q4_k", 32 for "q8_0" and "q5_0") is read as GGUF blocks
+     * of $format, made by Skein\quantize_blocks() (llama.cpp's reference quantisation) and kept in the cache directory: quantFormat($name) is $format,
+     * quantized($name) and converted() read the blocks. For weights whose products may be approximate without changing a result: those of a draft
+     * (Qwen3_5::speculative(): what the multi-token-prediction head drafts is checked by the model).
+     */
+    public function asBlocks(string $name, string $format): void
+    {
+        $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
+        if (isset($e['quant']) || isset($e['layout'])) {
+            return;
+        }
+        $make = fn() => \Skein\quantize_blocks($this->get($name)->convert(DType::Float32), $format)->buffer;
+        $bytes = intdiv(array_product($e['shape']), self::BLOCK[$format][0]) * self::BLOCK[$format][1];
+        $buf = isset($this->replaced[$name]) ? $make()->readOnly() : $this->derived($name, 'blocks-' . $format, $bytes, $make);
+        $this->blocks[$name] = $buf->view(DType::UInt8, [$bytes]);
+        $this->entries[$name]['quant'] = $format;
+        unset($this->converted[$name . '|' . DType::Float32->name], $this->converted[$name . '|' . DType::Float16->name], $this->converted[$name . '|' . DType::BFloat16->name]);
+    }
+
+    /** per GGUF block format that asBlocks() makes: the values and the bytes of a block */
+    private const BLOCK = ['q4_k' => [256, 144], 'q8_0' => [32, 34], 'q5_0' => [32, 22]];
+
     /** a block-quantised tensor as an Expression over its mapped bytes (Skein\Quantized): only cast() reads it; a quantised layout: libskein's Expression of it (Skein\load()) */
     public function quantized(string $name): Expression
     {
@@ -105,6 +131,9 @@ class Weights
         }
         if (!isset($e['quant'])) {
             throw new \LogicException("'$name' is not block-quantised");
+        }
+        if (isset($this->blocks[$name])) {
+            return $this->quantized[$name] ??= new Quantized($this->blocks[$name], $e['quant'], $e['shape']);
         }
         return $this->quantized[$name] ??= new Quantized(Buffer::fromFile($e['file'], $e['offset'], $e['length'])->view(DType::UInt8, [$e['length']]), $e['quant'], $e['shape']);
     }

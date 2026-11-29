@@ -213,7 +213,7 @@ final class Generator
         if ($backend === 'ggml' || $backend === 'pjrt') {   // the states live on its device (round 84, pjrt: in host memory, about 22 MB went up and down at every step of Qwen3.5-0.8B)
             $this->device = self::deviceOf($backend, $options['device'] ?? (\Skein\backends()[$backend][0] ?? throw new \RuntimeException("The $backend plugin has no device")));
         }
-        $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1, 'gdn_state' => 1]);
+        $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1, 'mtpDraft' => 1, 'gdn_state' => 1]);
         if (($backend === 'ggml' || $backend === 'pjrt') && !isset($opts['devices'])) $opts['device'] = $this->device->name;   // (the device the states are on: the graph's too)
         if ($backend === 'ggml' && !isset($opts['mmq_from']) && ($mf = $model->tuned()[array_key_first($this->tuneAt)]['mmq_from'] ?? [])) {   // (the tuning's kernel choice: plan options)
             $opts['mmq_from'] = implode(',', array_map(fn($t, $b) => Tune::ggmlType($t) . ":$b", array_keys($mf), $mf));
@@ -223,6 +223,9 @@ final class Generator
         $this->chunkAsked = (int)($options['prefillChunk'] ?? 512);
         $this->chunk = max(1, min($maxLen, $this->chunkAsked));
         if (($k = (int)($options['mtp'] ?? 0)) > 0) {
+            $d = $options['mtpDraft'] ?? 'q4_k';
+            if (!in_array($d, ['q4_k', 'q8_0', 'dense'], true)) throw new \ValueError("The option mtpDraft is 'q4_k', 'q8_0' or 'dense', not '$d'");
+            $this->mtpDraft = $d === 'dense' ? null : $d;
             $this->initSpeculative($k, $backend, $opts);
             return;
         }
@@ -287,6 +290,8 @@ final class Generator
 
     /** speculative decoding with the model's multi-token-prediction head: the round graph of Qwen3_5::speculative() and its tensors (greedy only) */
     private int $mtpK = 0;
+    /** the option mtpDraft: the block format of the MTP layer's weights ('q4_k', the default; 'q8_0'; 'dense': as the checkpoint has them) */
+    private ?string $mtpDraft = 'q4_k';
     private ?Tensor $fixedT = null;
     private ?Tensor $pmT = null;
     private ?int $fixedNow = null;
@@ -303,7 +308,7 @@ final class Generator
         }
         $this->mtpK = $k;
         $this->embedInGraph = true;
-        $this->graph = $this->made(fn(CausalLM $m) => $m->speculative($this->cacheLen, $k), $backend, $opts);
+        $this->graph = $this->made(fn(CausalLM $m) => $m->speculative($this->cacheLen, $k, $this->mtpDraft), $backend, $opts);
         $spec = $this->model->speculativeStateSpec($this->cacheLen);
         $dev = fn(Tensor $t) => $this->device ? $t->to($this->device) : $t;
         $this->state = array_map($dev, $this->model->newState($this->cacheLen, $spec));

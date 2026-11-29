@@ -158,6 +158,27 @@ t('generator: speculative decoding with the model\'s MTP head (mtp => k) gives t
     check(Skein\models\internal\greedy_agrees($far, $want, $gapsTie, $tops, DType::Float32) === null, 'a near-tie is not');
 });
 
+t('generator: the MTP layer\'s weights read as 4-bit blocks (the option mtpDraft, round 98; numerics mixed) change how many drafts are accepted, never a token: the tokens of mtpDraft dense, and the weights block-quantised (QWEN35_DIR)', function () {
+    $d = getenv('QWEN35_DIR') ?: '';
+    if (!is_file("$d/config.json")) { echo "     (skipped: set QWEN35_DIR)\n"; return; }
+    if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml backend)\n"; return; }
+    ini_set('memory_limit', '-1');
+    $prompt = Skein\tokenizers\load($d)->encode("<|im_start|>user\nName three colours.<|im_end|>\n<|im_start|>assistant\n");
+    $tokens = [];
+    foreach (['dense', 'q4_k', 'q8_0'] as $draft) {   /* (a model each: asBlocks() changes how its Weights read the tensors) */
+        $m = load($d, DType::Float32, 'mixed', project: P(), settings: ['matmulPrecision' => 'high']);
+        if (!$m instanceof Skein\models\Qwen3_5 || !$m->hasMtp()) { echo "     (skipped: no MTP head)\n"; return; }
+        $g = new Skein\models\Generator($m, 128, ['backend' => 'ggml', 'mtp' => 2, 'mtpDraft' => $draft]);
+        $tokens[$draft] = iterator_to_array($g->generate($prompt, 24), false);
+        check($m->weights->quantFormat('mtp.fc.weight') === ($draft === 'dense' ? null : $draft), "mtpDraft $draft: mtp.fc.weight is read as " . json_encode($m->weights->quantFormat('mtp.fc.weight')));
+        check($g->rounds > 0 && $g->accepted > 0, "mtpDraft $draft: {$g->accepted} drafts accepted in {$g->rounds} rounds");
+    }
+    check($tokens['q4_k'] === $tokens['dense'] && $tokens['q8_0'] === $tokens['dense'], 'the tokens differ: ' . json_encode($tokens));
+    $refused = false;
+    try { new Skein\models\Generator($m, 128, ['backend' => 'ggml', 'mtp' => 2, 'mtpDraft' => 'q3']); } catch (\ValueError) { $refused = true; }
+    check($refused, 'mtpDraft q3 is refused');
+});
+
 /** fibers with the waiter set to suspend on the stream; runs until all end. @return array{array, list<int|string>} the results and the order the fibers ended */
 function run_fibers(array $fns): array
 {

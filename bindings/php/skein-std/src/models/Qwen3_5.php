@@ -232,11 +232,22 @@ final class Qwen3_5 extends CausalLM
      * states of the linear attention layers by the same chunk computed with the decay and the update of the tokens after the m + 1st set to none (a token with beta = 0 and
      * g = 0 leaves the state as it is), selected in the graph once m is known. The MTP layer then runs over the k + 1 rows (token i + 1 with the hidden state of token i, which
      * fills its cache for the accepted positions), drafts the first token from row m and the others one at a time from its own hidden state, as vLLM's MTP does.
+     *
+     * $draft: the GGUF block format the MTP layer's dense weights are read in (Weights::asBlocks(); null: as the checkpoint has them) when the model's
+     * numerics let a block-quantised weight's product run on the blocks ('mixed', 'auto').
      */
-    public function speculative(int $maxLen, int $k): Graph
+    public function speculative(int $maxLen, int $k, ?string $draft = 'q4_k'): Graph
     {
         if (!$this->hasMtp()) {
             throw new \RuntimeException('This checkpoint has no multi-token-prediction head (mtp.*)');
+        }
+        // (round 98) the MTP layer's dense weights as 4-bit blocks: its drafts are checked by the model, so they change how many are accepted, never a token
+        if ($draft !== null && in_array($this->numerics, ['mixed', 'auto'], true)) {
+            foreach ($this->weights->names() as $n) {
+                if (str_starts_with($n, 'mtp.') && count($sh = $this->weights->shape($n)) === 2 && end($sh) % 256 === 0 && $sh[0] >= 256) {
+                    $this->weights->asBlocks($n, $draft);
+                }
+            }
         }
         $t = $k + 1;
         $hid = $this->hiddenSize();
