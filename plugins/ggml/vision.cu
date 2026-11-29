@@ -119,35 +119,54 @@ template <bool BF> __global__ void vis_to16(const float *x, uint16_t *a, int64_t
 	if (i < n) a[i] = BF ? to_bf16(x[i]) : __half_as_ushort(__float2half(x[i]));
 }
 
+/* (sums16, option f16_sums: the product summed in Float16, cuBLAS's COMPUTE_16F, about twice the throughput of Float32 sums on tensor cores;
+ * the Float16 result in scratch memory, then converted: a looser contract, see NOTES.md) */
+__global__ void vis_from16(const __half *h, float *y, int64_t n)
+{
+	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+	if (i < n) y[i] = __half2float(h[i]);
+}
+
+/* the product of a band of rows into c (Float32, or Float16 with Float16 sums) */
+static bool vis_gemm_rows(cublasHandle_t h, const VisOp &o, const void *w, const uint16_t *a, int64_t Rb, void *c)
+{
+	const cudaDataType wt = o.wtype == VIS_W_BF16 ? CUDA_R_16BF : CUDA_R_16F;
+	const float one = 1.0f, zero = 0.0f;
+	const __half hone = __float2half(1.0f), hzero = __float2half(0.0f);
+	/* (column-major: w is K x O, the staged rows K x Rb, the result O x Rb) */
+	if (o.sums16) return cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int)o.O, (int)Rb, (int)o.C, &hone, w, wt, (int)o.C, a, wt, (int)o.C, &hzero, c, CUDA_R_16F, (int)o.O,
+	                                  CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
+	return cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int)o.O, (int)Rb, (int)o.C, &one, w, wt, (int)o.C, a, wt, (int)o.C, &zero, c, CUDA_R_32F, (int)o.O,
+	                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
+}
+
 int linear(ggml_backend_cuda_context *ctx, const VisOp &o, const float *x, const void *w, float *y)
 {
 	cudaStream_t st = ctx->stream();
-	const int64_t R = o.N, K = o.C, rows = std::max<int64_t>(1, std::min<int64_t>(R, (int64_t)(STAGE_BYTES / 2) / std::max<int64_t>(1, K)));
+	const int64_t R = o.N, K = o.C, rows = std::max<int64_t>(1, std::min<int64_t>(R, (int64_t)(STAGE_BYTES / 2) / std::max<int64_t>(1, std::max(K, o.O))));
 	uint16_t *a = (uint16_t *)scratch(ctx->device, 0, (size_t)(K * rows) * 2);
+	__half *h16 = o.sums16 ? (__half *)scratch(ctx->device, 3, (size_t)(o.O * rows) * 2) : nullptr;
 	cublasHandle_t h = blas(ctx->device);
-	if (!a || !h || cublasSetStream(h, st) != CUBLAS_STATUS_SUCCESS) return 1;
-	const cudaDataType wt = o.wtype == VIS_W_BF16 ? CUDA_R_16BF : CUDA_R_16F;
-	const float one = 1.0f, zero = 0.0f;
+	if (!a || (o.sums16 && !h16) || !h || cublasSetStream(h, st) != CUBLAS_STATUS_SUCCESS) return 1;
 	for (int64_t r0 = 0; r0 < R; r0 += rows) {
 		const int64_t Rb = std::min(rows, R - r0), cnt = Rb * K;
 		if (o.wtype == VIS_W_BF16) vis_to16<true><<<blocks(cnt), 256, 0, st>>>(x + r0 * K, a, cnt);
 		else vis_to16<false><<<blocks(cnt), 256, 0, st>>>(x + r0 * K, a, cnt);
-		/* (column-major: w is K x O, the staged rows K x Rb, the result O x Rb) */
-		if (cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int)o.O, (int)Rb, (int)K, &one, w, wt, (int)K, a, wt, (int)K, &zero, y + r0 * o.O, CUDA_R_32F, (int)o.O,
-		                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) return 1;
+		if (!vis_gemm_rows(h, o, w, a, Rb, o.sums16 ? (void *)h16 : (void *)(y + r0 * o.O))) return 1;
+		if (o.sums16) vis_from16<<<blocks(Rb * o.O), 256, 0, st>>>(h16, y + r0 * o.O, Rb * o.O);
 	}
 	return 0;
 }
 
 /* GEGLU of one product: h = x w^T + b [R][2 D]; y [R][D] = h[:, :D] gelu(h[:, D:]) (gelu by erf). The product of a band of rows into scratch
  * memory (never the graph's: 2 D values a row are made, D kept), then one pass */
-__global__ void vis_geglu(const float *h, const float *b, float *y, int D, int64_t n)
+template <typename HT> __global__ void vis_geglu(const HT *h, const float *b, float *y, int D, int64_t n)
 {
 	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
 	if (i >= n) return;
 	const int64_t r = i / D;
 	const int j = (int)(i - r * D);
-	const float a = h[r * 2 * D + j] + (b ? b[j] : 0.0f), v = h[r * 2 * D + D + j] + (b ? b[D + j] : 0.0f);
+	const float a = (float)h[r * 2 * D + j] + (b ? b[j] : 0.0f), v = (float)h[r * 2 * D + D + j] + (b ? b[D + j] : 0.0f);
 	y[i] = a * (0.5f * v * (1.0f + erff(v * 0.70710678118654752f)));
 }
 
@@ -160,15 +179,13 @@ int geglu(ggml_backend_cuda_context *ctx, const VisOp &o, const float *x, const 
 	float *h = (float *)scratch(ctx->device, 3, (size_t)(o.O * rows) * 4);
 	cublasHandle_t bh = blas(ctx->device);
 	if (!a || !h || !bh || cublasSetStream(bh, st) != CUBLAS_STATUS_SUCCESS) return 1;
-	const cudaDataType wt = o.wtype == VIS_W_BF16 ? CUDA_R_16BF : CUDA_R_16F;
-	const float one = 1.0f, zero = 0.0f;
 	for (int64_t r0 = 0; r0 < R; r0 += rows) {
 		const int64_t Rb = std::min(rows, R - r0), cnt = Rb * K;
 		if (o.wtype == VIS_W_BF16) vis_to16<true><<<blocks(cnt), 256, 0, st>>>(x + r0 * K, a, cnt);
 		else vis_to16<false><<<blocks(cnt), 256, 0, st>>>(x + r0 * K, a, cnt);
-		if (cublasGemmEx(bh, CUBLAS_OP_T, CUBLAS_OP_N, (int)o.O, (int)Rb, (int)K, &one, w, wt, (int)K, a, wt, (int)K, &zero, h, CUDA_R_32F, (int)o.O,
-		                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) return 1;
-		vis_geglu<<<blocks(Rb * D), 256, 0, st>>>(h, bias, y + r0 * D, (int)D, Rb * D);
+		if (!vis_gemm_rows(bh, o, w, a, Rb, h)) return 1;
+		if (o.sums16) vis_geglu<__half><<<blocks(Rb * D), 256, 0, st>>>((const __half *)h, bias, y + r0 * D, (int)D, Rb * D);
+		else vis_geglu<float><<<blocks(Rb * D), 256, 0, st>>>(h, bias, y + r0 * D, (int)D, Rb * D);
 	}
 	return 0;
 }

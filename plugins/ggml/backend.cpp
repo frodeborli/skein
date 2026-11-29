@@ -72,6 +72,9 @@
 /* a Float16 weight's product of this many rows or more is vision.cu's staged product (Tr::mul_mat_f32()): past the row counts of a batched
  * decode, whose kernels are chosen by measurement (autoTune); option linear_kernel=off */
 constexpr int64_t LINEAR_ROWS = 128;
+/* option f16_sums=on: those products summed in Float16 where a row has at most this many products (the rounding of a Float16 sum grows with its
+ * length; the option is a looser contract the caller asks for, never a default) */
+constexpr int64_t F16_SUMS_K = 8192;
 
 /* (round 96) every copy between host memory and a tensor goes through these: a piece at a time, never across the edge of a registered (mapped)
  * range (skein_host_cut(), run_graph.cu). ggml's own names are defined to them below */
@@ -800,7 +803,8 @@ struct Plan {
 	std::deque<AdOp> ad_ops;
 	std::deque<VisOp> vis_ops;              /* the own conv2d, group_norm and upsampling nodes (vision.cu): each node's userdata */
 	int vis_conv_kind = 0;                  /* option conv2d_kernel=gemm | implicit: the staged columns and cuBLAS's product, or the implicit kernel, whatever the shape */
-	bool vis_conv = true, vis_norm = true, vis_up = true, vis_attn = true, vis_linear = true;  /* options conv2d_kernel=off, group_norm_kernel=off, upsample_kernel=off, attention_kernel=off: ggml's operations instead of the plugin's own (vision.cu) */
+	bool vis_conv = true, vis_norm = true, vis_up = true, vis_attn = true, vis_linear = true;
+	bool f16_sums = false;                  /* option f16_sums=on: the Float16 products of many rows summed in Float16 (vision.cu), not Float32 */  /* options conv2d_kernel=off, group_norm_kernel=off, upsample_kernel=off, attention_kernel=off: ggml's operations instead of the plugin's own (vision.cu) */
 	bool conv_slots = true;                 /* option conv_slots=off: a slot pool's convolution states gathered, windowed and written back (no skein_conv_slots) */
 	bool gdn_slots = true;                  /* option gdn_slots=off: a slot pool's gated delta states gathered and written back (no gdn_slots.cu) */
 	int64_t mma_from = 3, mma_to = 32;      /* option q4k_mma_rows=<from>:<to>: under numerics 'mixed', the activation rows for which a Q4_K product is
@@ -1341,6 +1345,7 @@ struct Tr {
 			&& xa->ne[3] == 1 && xa->ne[1] >= LINEAR_ROWS && wt->ne[0] <= INT32_MAX && wt->ne[1] <= INT32_MAX && ggml_is_contiguous(xa) && ggml_is_contiguous(wt)) {
 			VisOp op;
 			op.kind = VIS_LINEAR; op.N = xa->ne[1]; op.C = xa->ne[0]; op.O = wt->ne[1]; op.wtype = VIS_W_F16;
+			op.sums16 = pl->f16_sums && op.C <= F16_SUMS_K;
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
 			if (in_parts) *in_parts = true;
@@ -2729,7 +2734,7 @@ bool Tr::step(uint32_t i)
 				if (!lin || !bt || !own_op(lin) || uses[mk] != 1 || bst.ndim != 1 || bst.dims[0] != 2 * D || !is_floatish(bst.dtype)) continue;
 				for (VisOp &lo : pl->vis_ops) if ((const void *)&lo == ((const ggml_custom_op_params *)lin->op_params)->userdata && lo.kind == VIS_LINEAR && lo.O == 2 * D) {
 					VisOp op;
-					op.kind = VIS_GEGLU; op.N = lo.N; op.C = lo.C; op.O = lo.O; op.wtype = lo.wtype; op.bias = true;
+					op.kind = VIS_GEGLU; op.N = lo.N; op.C = lo.C; op.O = lo.O; op.wtype = lo.wtype; op.bias = true; op.sums16 = lo.sums16;
 					pl->vis_ops.push_back(op);
 					ggml_tensor *args[3] = { lin->src[0], lin->src[1], f32(cont(bt)) };
 					r = shaped(ggml_custom_4d(g, GGML_TYPE_F32, D, lo.N, 1, 1, args, 3, own_op_cpu, 1, &pl->vis_ops.back()), ne);
@@ -6335,6 +6340,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		else if (v == "none" || v == "off") { pl->mma_from = 1; pl->mma_to = 0; }
 		else return fail(SK_E_VALUE, "ggml: q4k_mma_rows is <from>:<to> or none, not '%s'", v.c_str());
 	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "f16_sums=", 9)) { std::string v = options[i] + 9; if (!v.empty() && v[0] == '"') v = v.substr(1, v.size() > 1 ? v.size() - 2 : 0); pl->f16_sums = v == "on" || v == "true" || v == "1"; }
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "f16_gemm_rows=", 14)) pl->f16_gemm_rows = std::max(0LL, atoll(options[i] + 14 + (options[i][14] == '"')));
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "mmq_from=", 9)) {
 		std::string v = options[i] + 9;

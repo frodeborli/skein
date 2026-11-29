@@ -28,6 +28,7 @@ struct VisOp {
 	bool silu = false, weight = false;
 	/* layer_norm: srcs x [N rows][D] (Float32), weight [D], bias [D] or none (the flags of group_norm's); eps */
 	/* linear: srcs x [N rows][C] (Float32), w [O][C] (wtype); the result [N][O] (Float32) */
+	bool sums16 = false;   /* linear and geglu: the product's sums in Float16 (option f16_sums) */
 	/* geglu: srcs x [N][C] (Float32), w [O][C] (wtype), bias [O] (Float32) or none; h = x w^T + bias, the result [N][O / 2] = h[:, :O / 2] gelu(h[:, O / 2:]) */
 	/* upsample: src x [N, C, H, W] (Float32); the result [N, C, H scale, W scale], each value repeated */
 	int64_t scale = 1;

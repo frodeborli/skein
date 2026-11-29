@@ -688,6 +688,11 @@ Per operation at these models' shapes (`ops.php` / `ops.py`, the same run; ms, S
 - GEGLU [2, 4096, 640 -> 2560] 1.27 / 1.09 (was 3.25); linear [2, 4096, 640 -> 640] 0.26 / 0.18; layer_norm [2, 4096, 640] 0.12 / 0.06;
   nearest upsampling [1, 256, 512, 512] 2.2 / 1.15.
 
+With the plugin option `f16_sums=on` (off by default: Float16 sums in the transformer blocks' products, as PyTorch's fp16 has them; a looser
+contract, [plugins/ggml/NOTES.md](plugins/ggml/NOTES.md)) SDXL's UNet runs 257 ms (1.05 times diffusers') and SD 1.5's 48.2 ms (0.94), development
+runs of the same session. Image gates: SD 1.5's UNet output 0.0036 from diffusers' Float32 at most (mean 0.00023), SDXL's 0.0021 (mean
+0.00022); a 20-step SD 1.5 image 65.2 dB PSNR from the Float32 sums' image.
+
 The products and GEGLU take Float16 weights only: with the default Float32 weights the transformer blocks' products are ggml's as before, and
 the convolution rounds the weights to BFloat16 (7 to 9 times further from the Float32 result than Float16 weights; still within matmul
 precision 'medium').

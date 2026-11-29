@@ -1,5 +1,5 @@
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
-/* sd.php <model dir> [size=512] [runs=3] [device=ggml-cuda:0] [dtype=f32|f16]: the times of a Stable Diffusion pipeline's parts on a device, each
+/* sd.php <model dir> [size=512] [runs=3] [device=ggml-cuda:0] [dtype=f32|f16] [the plugin's options as JSON]: the times of a Stable Diffusion pipeline's parts on a device, each
  * compiled and run once before it is timed: the text encoder of two prompts (1.x), the UNet's noise prediction of a batch of two (what one step of
  * classifier-free guidance costs; XL: with its pooled embedding and time ids), the whole step graph of the pipeline (1.x: the two passes and the
  * DDIM update), the VAE's decoder. Prints the median of the runs in ms and the device memory in use afterwards. dtype: the weights (the
@@ -8,9 +8,9 @@ require getenv('SKEIN_STD') . '/vendor/autoload.php';
 use Buffers\{Buffer, DType};
 use Skein\models\StableDiffusion;
 
-[$dir, $size, $runs, $dev, $dt] = [$argv[1], (int)($argv[2] ?? 512), (int)($argv[3] ?? 3), $argv[4] ?? 'ggml-cuda:0', $argv[5] ?? 'f32'];
+[$dir, $size, $runs, $dev, $dt, $opts] = [$argv[1], (int)($argv[2] ?? 512), (int)($argv[3] ?? 3), $argv[4] ?? 'ggml-cuda:0', $argv[5] ?? 'f32', json_decode($argv[6] ?? '{}', true)];
 $xl = is_dir("$dir/text_encoder_2");
-$p = new Skein\Project("ggml:$dev");
+$p = new Skein\Project(backend: 'ggml', options: ['device' => $dev] + $opts);   // ($opts: the plugin's options as JSON)
 $sd = new StableDiffusion($dir, $p, dtype: $dt === 'f16' ? DType::Float16 : DType::Float32);
 $host = fn($t) => $t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get());
 $time = function (string $what, callable $f) use ($runs, $host) {

@@ -4,9 +4,9 @@
 require getenv('SKEIN_STD') . '/vendor/autoload.php';
 use Buffers\DType;
 
-[$dir, $ref, $size, $dev, $dt, $prefer] = [$argv[1], $argv[2], (int)($argv[3] ?? 512), $argv[4] ?? 'ggml-cuda:0', $argv[5] ?? 'f32', $argv[6] ?? 'speed'];
+[$dir, $ref, $size, $dev, $dt, $prefer, $opts] = [$argv[1], $argv[2], (int)($argv[3] ?? 512), $argv[4] ?? 'ggml-cuda:0', $argv[5] ?? 'f32', $argv[6] ?? 'speed', json_decode($argv[7] ?? '{}', true)];
 $r = new Skein\safetensors\Weights($ref);
-$p = new Skein\Project("ggml:$dev", prefer: $prefer);
+$p = new Skein\Project(backend: 'ggml', options: ['device' => $dev] + $opts, prefer: $prefer);   // ($opts: the plugin's options as JSON, e.g. {"f16_sums":"on"})
 $sd = new Skein\models\StableDiffusion($dir, $p, dtype: $dt === 'f16' ? DType::Float16 : DType::Float32);
 $flat = fn($t) => unpack('g*', ($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get()))->buffer->toString());
 $cmp = function (string $what, array $got, array $want) {

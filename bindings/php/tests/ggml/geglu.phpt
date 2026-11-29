@@ -27,14 +27,14 @@ foreach ($cases as $name => [$xs, $D, $build]) {
     $g = new Graph(['y' => $build($f, count($xs), $D)]);
     $want = vis_flat($ref->compute($g, $in)[0]);
     $scale = max(array_map('abs', $want));
-    foreach (['' => [], ' linear_kernel=off' => ['linear_kernel' => 'off']] as $label => $opts) {
+    foreach (['' => [], ' linear_kernel=off' => ['linear_kernel' => 'off'], ' f16_sums=on' => ['f16_sums' => 'on']] as $label => $opts) {   /* (f16_sums: Float16 sums, 2e-2) */
         $p = new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0'] + $opts);
         $got = vis_flat($p->compute($g, $in)[0]);
         if ($label === '') $own[] = $p->stats($g)['plans'][0]['backend_info']['own_nodes'] ?? 0;
         $n++;
         $d = 0.0;
         foreach ($want as $j => $v) $d = max($d, abs($v - $got[$j]));
-        if (!($d <= 2e-3 * $scale) || count($got) !== count($want)) { $bad++; printf("%s%s: differs by %.3g (largest value %.3g)\n", $name, $label, $d, $scale); }
+        if (!($d <= ($label === ' f16_sums=on' ? 2e-2 : 2e-3) * $scale) || count($got) !== count($want)) { $bad++; printf("%s%s: differs by %.3g (largest value %.3g)\n", $name, $label, $d, $scale); }
     }
 }
 echo $bad ? "$bad of $n cases out of tolerance\n" : "every case within tolerance\n";

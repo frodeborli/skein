@@ -855,6 +855,19 @@ Tests: tests/ggml/conv2d.phpt, group_norm.phpt, upsample.phpt, attention_many.ph
 tests/vision.inc). Benchmarks: tools/benchmarks/diffusion (ops.php / ops.py per operation at Stable Diffusion's shapes; sd.php / sd.py a
 UNet step and the VAE decoder; unet_check.php against diffusers' outputs).
 
+**Float16 sums (option `f16_sums=on`, off by default).** The Float16 products of many rows and GEGLU summed in Float16 (cuBLAS's COMPUTE_16F,
+what PyTorch's fp16 does) for rows of at most 8192 products; the Float16 result goes to scratch memory and is converted (GEGLU reads it
+there). A looser contract, for callers that ask for speed over the default's accuracy: each of a row's K additions rounds to Float16, so
+the error is within (2^-10 + K 2^-11) sum |x w| at worst and far less in practice, and a partial sum past 65504 is INF (nothing checks for
+it: the option is for models whose activations stay in Float16's range, as PyTorch's fp16 assumes). Measured (development runs, the same
+session as the default's): SDXL's UNet at 1024 x 1024 305 ms to 257 ms (diffusers fp16: 244), SD 1.5's 51.6 to 48.2 (51.3), GEGLU
+[2, 4096, 640 -> 2560] 1.27 to 0.84 ms (PyTorch 1.09). Against diffusers in Float32: SD 1.5's UNet output largest difference 0.0036 and mean
+0.00023 (Float32 sums: 0.0015 and 0.00018), SDXL's 0.0021 and 0.00022 (0.0020 and 0.00016); the VAE decoders unchanged (no such products).
+A whole SD 1.5 sampling run of 20 steps at 512 x 512 (`tools/benchmarks/diffusion/sample.php`): the image is 65.2 dB PSNR from the Float32
+sums' image (largest difference 0.05 of a -1 .. 1 range, mean 0.0007). The convolutions keep Float32 sums: cuBLAS's Float16 sums would
+help only the staged kernel, which the implicit one beats where it matters. libskein has no priority above 'speed' yet that this could be
+the meaning of; until it has, the option is the switch (`new Project(backend: 'ggml', options: ['device' => ..., 'f16_sums' => 'on'])`).
+
 Measured and not kept: attention blocks of 128 queries (8 warps; 1.82 ms against 1.68 ms for 2 x 10 heads of 4096 x 4096); layer_norm as a block
 of 4 warps per row (0.23 ms against 0.14 ms for [2, 4096, 640]). cuBLAS's GEMM of 16-bit operands on this card: 56 to 75 TFLOP/s with a
 Float32 or a Float16 result at COMPUTE_32F, 96 to 121 with Float16 sums (COMPUTE_16F: what PyTorch's fp16 uses; not ours, the sums stay

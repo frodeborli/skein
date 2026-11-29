@@ -24,13 +24,17 @@ foreach ($cases as $name => [$xs, $O, $scale]) {
     $gb = new Graph(['y' => new MatMul($abs($x), new Permute($abs(new Skein\Cast($w, DType::Float32)), [1, 0]))]);   /* sum |x w| */
     $want = vis_flat($ref->compute($g, $in)[0]);
     $bound = vis_flat($ref->compute($gb, $in)[0]);
-    foreach (['' => [], ' linear_kernel=off' => ['linear_kernel' => 'off']] as $label => $opts) {
+    /* f16_sums=on: the sums in Float16 too (a looser contract the caller asks for): each of the K additions rounds to Float16, so
+     * |error| <= (2^-10 + K 2^-11) sum |x w|; a sum past Float16's range is INF there, so not the last case */
+    foreach (['' => [], ' linear_kernel=off' => ['linear_kernel' => 'off'], ' f16_sums=on' => ['f16_sums' => 'on']] as $label => $opts) {
+        if ($label === ' f16_sums=on' && $scale > 100) continue;
+        $rel = $label === ' f16_sums=on' ? 2 ** -10 + $K * 2 ** -11 : 2 ** -10;
         $p = new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0'] + $opts);
         $got = vis_flat($p->compute($g, $in)[0]);
         if ($label === '') $own[$name] = $p->stats($g)['plans'][0]['backend_info']['own_nodes'] ?? 0;
         $n++;
         $worst = 0.0;
-        foreach ($want as $j => $v) $worst = max($worst, abs($v - $got[$j]) / (2 ** -10 * $bound[$j] + 1e-30));
+        foreach ($want as $j => $v) $worst = max($worst, abs($v - $got[$j]) / ($rel * $bound[$j] + 1e-30));
         if (!($worst <= 1.0)) { $bad++; printf("%s%s: %.3g times the contract's bound\n", $name, $label, $worst); }
     }
 }
