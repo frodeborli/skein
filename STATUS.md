@@ -664,12 +664,15 @@ Against diffusers 0.43 on PyTorch 2.11 (cu128), the same GPU (RTX 3090) and sess
 (`runs/diffusion/frozen-bench.out`: each number the median of three processes' medians of 5 runs; load 3 to 5). Float16 weights; Skein's
 activations and sums are Float32, PyTorch's fp16 is Float16 throughout. Milliseconds:
 
-| | Skein | diffusers fp16, eager | Skein / diffusers |
-|---|---|---|---|
-| SD 1.5, 512 x 512: UNet noise prediction, batch 2 | 51.6 | 51.3 | 1.01 |
-| SD 1.5, 512 x 512: VAE decode | 76.4 | 61.3 | 1.25 |
-| SDXL, 1024 x 1024: UNet noise prediction, batch 2 | 304.7 | 244.0 | 1.25 |
-| SDXL, 1024 x 1024: VAE decode | 309.7 | 253.7 | 1.22 |
+| | Skein | Skein, `f16_sums=on` (development run) | diffusers fp16, eager | diffusers fp16, torch.compile |
+|---|---|---|---|---|
+| SD 1.5, 512 x 512: UNet noise prediction, batch 2 | 51.6 | 48.2 | 51.3 | 38.4 |
+| SD 1.5, 512 x 512: VAE decode | 76.4 | 75.8 | 61.3 | 47.1 |
+| SDXL, 1024 x 1024: UNet noise prediction, batch 2 | 304.7 | 257.0 | 244.0 | 229.7 |
+| SDXL, 1024 x 1024: VAE decode | 309.7 | 308.2 | 253.7 | 200.2 |
+
+torch.compile took 81 s (SD 1.5's UNet) and 141 s (SDXL's) to compile; Skein's first run of each graph 4 s and 12 s. With Float32 weights
+(diffusers fp32, eager): SD 1.5's UNet 63.7 ms against 116.9 ms, its VAE decoder 76.3 against 108.7, 4169 MiB against a peak of 5065 MiB.
 
 The same day's steps, development runs: SD 1.5's UNet 76.7 ms with the first convolution and norm kernels, SDXL's 537 ms and its VAE 463 ms;
 bk-sdm-tiny's UNet step at 512 x 512 on wip before any of it (6d8f3a7, Float32 weights) 108 ms, and 60 ms with those first kernels.
