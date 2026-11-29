@@ -4234,7 +4234,8 @@ bool Tr::named(uint32_t i, const sk_step &s)
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		/* many queries without a mask (a UNet's or a DiT's attention over an image's positions): the plugin's fused kernel (vision.cu), from a
 		 * block of queries (64) on; fewer, or a mask: ggml's flash attention as before */
-		if (cuda && pl->vis_attn && s.noperands == 3 && !attr_i(s, "causal", 0) && T >= 64 && Dv == qs.dims[3] && skein_vision_attention_has(Dv)) {
+		if (cuda && pl->vis_attn && s.noperands == 3 && !attr_i(s, "causal", 0) && T >= 64 && Dv == qs.dims[3] && skein_vision_attention_has(Dv)
+			&& H * T * Dv <= INT32_MAX && st(1).dims[1] * st(1).dims[2] * Dv <= INT32_MAX) {
 			VisOp op;
 			op.kind = VIS_ATTENTION; op.B = B; op.Hq = H; op.Hk = st(1).dims[1]; op.T = T; op.Sk = st(1).dims[2]; op.D = Dv; op.attn_scale = scale;
 			/* an operand that is the permute of [B, rows, heads, D] to heads first (a model's split into heads): read where it is, no copy */

@@ -477,7 +477,7 @@ __device__ __forceinline__ void vis_mma(float *d, const uint32_t *a, uint32_t b0
 __device__ __forceinline__ uint32_t vis_h2(float x, float y) { const half2 h = __floats2half2_rn(x, y); return *(const uint32_t *)&h; }
 
 /* (each of q, k, v and the result as [B][H][rows][D], or as [B][rows][H][D], the layout before a model's permute: the element strides of a head and of a row) */
-struct AttnArgs { const float *q, *k, *v; float *out; int H, Hk, T, S; float scale_log2; int64_t qsh, qsr, ksh, ksr, vsh, vsr, osh, osr; };
+struct AttnArgs { const float *q, *k, *v; float *out; int H, Hk, T, S; float scale_log2; int qsh, qsr, ksh, ksr, vsh, vsr, osh, osr; };
 
 constexpr int AT_KT = 32;   /* (the warps of a block, 16 queries each: 8 from 256 queries on, a tile of keys staged once per 128 queries; else 4) */
 
@@ -487,8 +487,9 @@ template <int NV, int AT_WARPS> __global__ void __launch_bounds__(AT_WARPS * 32)
 	const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
 	const int qblocks = (a.T + 16 * AT_WARPS - 1) / (16 * AT_WARPS);
 	const int qb = blockIdx.x % qblocks, bh = blockIdx.x / qblocks, h = bh % a.H, b = bh / a.H, hk = h / (a.H / a.Hk);
-	const float *q = a.q + (int64_t)b * a.H * a.T * D + h * a.qsh;
-	const float *k = a.k + (int64_t)b * a.Hk * a.S * D + hk * a.ksh, *v = a.v + (int64_t)b * a.Hk * a.S * D + hk * a.vsh;
+	const float *q = a.q + (int64_t)b * a.H * a.T * D + (int64_t)h * a.qsh;
+	const float *k = a.k + (int64_t)b * a.Hk * a.S * D + (int64_t)hk * a.ksh, *v = a.v + (int64_t)b * a.Hk * a.S * D + (int64_t)hk * a.vsh;
+	const int ksr = a.ksr, vsr = a.vsr;   /* (32-bit row strides: a head's rows are within 2^31 values, checked by the host) */
 	__shared__ __align__(16) half sk[AT_KT * KR];
 	__shared__ __align__(16) half sv[D * VR];
 	const int r0 = (qb * AT_WARPS + warp) * 16 + g, r1 = r0 + 8;   /* this thread's two query rows */
@@ -513,7 +514,7 @@ template <int NV, int AT_WARPS> __global__ void __launch_bounds__(AT_WARPS * 32)
 		for (int i = threadIdx.x; i < AT_KT * D / 2; i += AT_WARPS * 32) {   /* two values a load; keys past S: zeros */
 			const int key = i / (D / 2), d = (i % (D / 2)) * 2;
 			float2 kv = make_float2(0.0f, 0.0f), vv = make_float2(0.0f, 0.0f);
-			if (kt + key < a.S) { kv = *(const float2 *)(k + (kt + key) * a.ksr + d); vv = *(const float2 *)(v + (kt + key) * a.vsr + d); }
+			if (kt + key < a.S) { kv = *(const float2 *)(k + (kt + key) * ksr + d); vv = *(const float2 *)(v + (kt + key) * vsr + d); }
 			*(uint32_t *)&sk[key * KR + d] = vis_h2(kv.x, kv.y);
 			sv[d * VR + key] = __float2half(vv.x); sv[(d + 1) * VR + key] = __float2half(vv.y);
 		}
@@ -557,7 +558,7 @@ template <int NV, int AT_WARPS> __global__ void __launch_bounds__(AT_WARPS * 32)
 	}
 	l0 += __shfl_xor_sync(0xffffffffu, l0, 1); l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
 	l1 += __shfl_xor_sync(0xffffffffu, l1, 1); l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
-	float *out = a.out + (int64_t)b * a.H * a.T * D + h * a.osh;
+	float *out = a.out + (int64_t)b * a.H * a.T * D + (int64_t)h * a.osh;
 #pragma unroll
 	for (int n = 0; n < NV; n++) {
 		if (r0 < a.T) *(float2 *)(out + r0 * a.osr + 8 * n + 2 * t) = make_float2(o[n][0] / l0, o[n][1] / l0);
@@ -577,8 +578,9 @@ int attention(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, co
 {
 	const int64_t D = o.D;
 	AttnArgs a = { q, k, v, out, (int)o.Hq, (int)o.Hk, (int)o.T, (int)o.Sk, o.attn_scale * 1.4426950408889634f,
-		o.q_rows_first ? D : o.T * D, o.q_rows_first ? o.Hq * D : D, o.k_rows_first ? D : o.Sk * D, o.k_rows_first ? o.Hk * D : D,
-		o.v_rows_first ? D : o.Sk * D, o.v_rows_first ? o.Hk * D : D, o.out_rows_first ? D : o.T * D, o.out_rows_first ? o.Hq * D : D };
+		(int)(o.q_rows_first ? D : o.T * D), (int)(o.q_rows_first ? o.Hq * D : D), (int)(o.k_rows_first ? D : o.Sk * D), (int)(o.k_rows_first ? o.Hk * D : D),
+		(int)(o.v_rows_first ? D : o.Sk * D), (int)(o.v_rows_first ? o.Hk * D : D), (int)(o.out_rows_first ? D : o.T * D), (int)(o.out_rows_first ? o.Hq * D : D) };
+	if (o.Hq * o.T * D > INT32_MAX || o.Hk * o.Sk * D > INT32_MAX) return 1;
 	cudaStream_t st = ctx->stream();
 	switch (o.D) {
 	case 32: attention_launch<4>(a, o.B, st); break;
