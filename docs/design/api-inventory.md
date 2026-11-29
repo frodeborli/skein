@@ -114,7 +114,7 @@ carries the review's flags (`tools/api-inventory-flags.php`), marked **Flag:**. 
 | `Skein\copy_into(Buffers\Tensor $dst, Buffers\Tensor $src): void` | Copies the elements of $src into $dst (the same shape and dtype; either in host or device memory: an upload, a download or a copy on the device into memory that already exists, as fixed inputs want). | ext |
 | `Skein\defer_runs(bool $on): bool` | Deferred runs (round 96): with $on, a compute() or computeInto() that runs synchronously (outside a fiber with a waiter) and whose results all stay on a device (destinations there, no host memory written) returns once the device has the ... | ext |
 | `Skein\dequantize_blocks(Buffers\Tensor $blocks, string $format, array $shape): Buffers\Tensor` | The blocks of a GGUF format ($blocks: a host UInt8 Tensor, contiguous, the bytes of $shape's elements) as a host Float32 Tensor of $shape: the values new Cast(new Quantized($blocks, $format, $shape), DType::Float32) has, without a graph ... | ext |
-| `Skein\devices(): array` | The devices of all loaded backends: list of ['backend' => string, 'name' => string, 'physical_id' => string ("" if unknown; equal for two names on one physical device), 'memory_bytes' => int (0 if unknown), 'host_accessible' => bool]. | ext |
+| `Skein\devices(): array` | The devices of all loaded backends: list of ['backend' => string, 'name' => string, 'physical_id' => string ("" if unknown; equal for two names on one physical device), 'memory_bytes' => int (0 if unknown), 'host_accessible' => bool, 'ki... | ext |
 | `Skein\devices_fingerprint(): string` | The identity of the devices of all loaded backends: a device profile (bin/skein-profile) carries it and is stale when it differs. | ext |
 | `Skein\eager(string\|bool\|null $backend = 'reference', array $inputs = [], array $options = []): string\|false` | Eager mode (debugging): Graph::compute() and computeInto() run one operation at a time on $backend (default 'reference'; false: off) with the same meaning, and an expression whose inputs have values ($inputs: name => Tensor; without inpu... **Flag:** see Graph::eager(); string\|bool\|null $backend: three kinds in one parameter; returns string\|false; a backend string and options outside a Project (ledger row 140: the Project is the one place for devices and settings) | ext |
 | `Skein\grad(Buffers\Tensor\|Expression $y, array $wrt, Buffers\Tensor\|Expression\|null $seed = null): array` | Reverse-mode gradients: for each value of $wrt (inputs, tensors or expressions), the gradient of $y (floating point) with respect to it, an Expression over the same inputs and tensors (keys kept). | ext |
@@ -436,6 +436,14 @@ The operation contiguous. *(ext)*
 |---|---|---|
 | method | `__construct(Buffers\TensorAggregate\|string\|int\|float\|bool\|null $x)` | (the class) |
 
+### final class `Conv2d` extends `Operation`
+
+The 2-d convolution (cross-correlation, as torch.nn.functional.conv2d) of x [N, C, H, W] with weight [O, C / groups, KH, KW], plus bias [O]: [N, O, Ho, Wo], Ho = (H + 2 pad_h - dilation_h (KH - 1) - 1) / stride_h + 1; zero padding on bot... *(ext)*
+
+| kind | member | what it does |
+|---|---|---|
+| method | `__construct(Buffers\TensorAggregate\|string\|null $x, Buffers\TensorAggregate\|string\|null $weight, ?Buffers\TensorAggregate $bias = null, array\|int $stride = 1, array\|int $padding = 0, array\|int $dilation = 1, int $groups = 1)` | (the class) |
+
 ### final class `Cos` extends `Operation`
 
 Cos, tanh, erf and sigmoid (1 / (1 + exp(-x))) are defined for real floating point types only. *(ext)*
@@ -721,6 +729,14 @@ a >= b: b <= a (false where either is NaN) *(std: src/GreaterEqual.php)*
 | kind | member | what it does |
 |---|---|---|
 | method | `__construct(Buffers\Tensor\|Expression\|int\|float $a, Buffers\Tensor\|Expression\|int\|float $b)` | (the class) |
+
+### final class `GroupNorm` extends `Operation`
+
+Group normalisation of x [N, C, ...] (torch.nn.functional.group_norm): the channels in groups, each sample's group (x - mean) * rsqrt(var + eps) with its own mean and (biased) variance, times weight [C], plus bias [C]; statistics in Floa... *(ext)*
+
+| kind | member | what it does |
+|---|---|---|
+| method | `__construct(Buffers\TensorAggregate\|string\|null $x, int $groups, ?Buffers\TensorAggregate $weight = null, ?Buffers\TensorAggregate $bias = null, float $eps = 1.0E-5)` | (the class) |
 
 ### final class `Hardsigmoid` extends `Expression`
 
@@ -1103,6 +1119,8 @@ The primitive operations of an Expression, plus Input (a named placeholder), Con
 | case | `Clamp = 'clamp'` | x limited to [min, max] (NaN stays NaN) |
 | case | `Callback = 'callback'` | your code on real numbers between the compiled parts (Skein\Callback) |
 | case | `Topk = 'topk'` | — |
+| case | `Conv2d = 'conv2d'` | — |
+| case | `GroupNorm = 'group_norm'` | — |
 | case | `Tensor = 'tensor'` | a captured tensor: fixed numbers (Skein\Tensor), or a block-quantised one (Skein\Quantized) |
 | property | `readonly string $name` | — |
 | property | `readonly string $value` | — |
@@ -2395,9 +2413,11 @@ A Stable Diffusion 1.x pipeline from a diffusers checkpoint folder (model_index.
 |---|---|---|
 | property | `readonly tokenizers\ClipTokenizer $tokenizer` | — |
 | property | `readonly string $dir` | — |
-| method | `__construct(string $dir, ?Project $project = null, ?string $name = null, string $rank = 'normal', array $settings = [])` | $project: the model's runtime (null: the default project): its graphs run there under $name ('<name>.text', '.unet', '.vae'; default 'stable-diffusion'), $rank, and $settings (Project::add()'s named arguments: devices, backend, options, ... |
+| property | `readonly Buffers\DType $dtype` | — |
+| method | `__construct(string $dir, ?Project $project = null, ?string $name = null, string $rank = 'normal', array $settings = [], Buffers\DType $dtype = DType::Float32)` | $project: the model's runtime (null: the default project): its graphs run there under $name ('<name>.text', '.unet', '.vae'; default 'stable-diffusion'), $rank, and $settings (Project::add()'s named arguments: devices, backend, options, ... |
 | method | `graphs(int $height = 512, int $width = 512): array` | The three graphs for images of $height x $width, each over a batch (a symbolic first dimension named batch: calls from fibers coalesce, Project::compute()'s dynamic batching): 'text' (tokens Int64 [B, 77], a prompt per row -> 'hidden' [B... |
-| method | `noiseGraph(int $height = 512, int $width = 512): Graph` | the UNet's noise prediction alone: x [B, 4, h, w], t Float32 [B], hidden [B, 77, 768] -> 'noise' [B, 4, h, w] (another sampler's step) |
+| method | `vaeGraph(int $height = 512, int $width = 512): Graph` | the VAE's decoder alone: the latent 'x' [1, 4, H/8, W/8] (as the sampler leaves it: divided by the scaling factor here) -> 'image' [1, 3, H, W], -1 .. |
+| method | `noiseGraph(int $height = 512, int $width = 512): Graph` | The UNet's noise prediction alone: x [B, 4, h, w], t Float32 [B], hidden [B, 77, D] (D the UNet's cross_attention_dim) -> 'noise' [B, 4, h, w] (another sampler's step). |
 | method | `schedule(int $steps): array` | the DDIM timesteps for $steps steps and the cumulative alphas: [list of [t, alpha_t, alpha_prev]] (diffusers' DDIMScheduler: "leading" spacing, steps_offset, set_alpha_to_one) |
 | method | `generate(string $prompt, int $steps = 25, float $guidance = 7.5, ?Buffers\Tensor $latents = null, int $seed = 0, int $height = 512, int $width = 512, ?array $graphs = null, string $negative = ''): Buffers\Tensor` | An image for $prompt: [1, 3, H, W] Float32 (-1 .. |
 | static method | `noise(array $shape, int $seed): Buffers\Tensor` | standard normal noise of $shape from $seed (Mt19937, Box-Muller) |
@@ -2722,11 +2742,11 @@ conv1d (torch.nn.functional.conv1d, groups 1): x [N, C, L], w [O, C, K] (+ b [O]
 
 ### final class `Conv2d` extends `Expression`
 
-conv2d (torch.nn.functional.conv2d, groups 1): x [N, C, H, W], w [O, C, KH, KW] (+ b [O]); Conv1d's composition over the KH KW shifted views *(std: src/nn/functional/Conv2d.php)*
+conv2d (torch.nn.functional.conv2d): x [N, C, H, W], w [O, C / groups, KH, KW] (+ b [O]). *(std: src/nn/functional/Conv2d.php)*
 
 | kind | member | what it does |
 |---|---|---|
-| method | `__construct(Buffers\Tensor\|Expression $x, Buffers\Tensor\|Expression $weight, Buffers\Tensor\|Expression\|null $bias = null, array\|int $stride = 1, array\|int $padding = 0, array\|int $dilation = 1)` | (the class) |
+| method | `__construct(Buffers\Tensor\|Expression $x, Buffers\Tensor\|Expression $weight, Buffers\Tensor\|Expression\|null $bias = null, array\|int $stride = 1, array\|int $padding = 0, array\|int $dilation = 1, int $groups = 1)` | (the class) |
 
 ### final class `ConvTranspose2d` extends `Expression`
 
