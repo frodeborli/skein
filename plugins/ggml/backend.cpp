@@ -33,6 +33,7 @@
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "ggml-impl.h"           /* (ggml_graph_view, ggml_custom_op_params) */
 #pragma GCC diagnostic pop
+#include "vision.h"              /* (the own operations of convolutional models: conv2d, the norms, nearest upsampling, attention and products of many rows) */
 
 #include <chrono>
 #include <thread>
@@ -68,6 +69,10 @@
 #include <vector>
 
 #ifdef SKEIN_GGML_CUDA_KERNELS
+/* a Float16 weight's product of this many rows or more is vision.cu's staged product (Tr::mul_mat_f32()): past the row counts of a batched
+ * decode, whose kernels are chosen by measurement (autoTune); option linear_kernel=off */
+constexpr int64_t LINEAR_ROWS = 128;
+
 /* (round 96) every copy between host memory and a tensor goes through these: a piece at a time, never across the edge of a registered (mapped)
  * range (skein_host_cut(), run_graph.cu). ggml's own names are defined to them below */
 extern "C" size_t skein_host_cut(const void *p, size_t n);
@@ -793,6 +798,9 @@ struct Plan {
 	bool attn_decode = true;                /* (round 93) option attn_decode=off: attention_kv over slot pools by the slots' gather and ggml's flash attention, not the
 	                                         * plugin's own decode attention (attn_decode.cu: each row's slot read where it is, up to its filled length) */
 	std::deque<AdOp> ad_ops;
+	std::deque<VisOp> vis_ops;              /* the own conv2d, group_norm and upsampling nodes (vision.cu): each node's userdata */
+	int vis_conv_kind = 0;                  /* option conv2d_kernel=gemm | implicit: the staged columns and cuBLAS's product, or the implicit kernel, whatever the shape */
+	bool vis_conv = true, vis_norm = true, vis_up = true, vis_attn = true, vis_linear = true;  /* options conv2d_kernel=off, group_norm_kernel=off, upsample_kernel=off, attention_kernel=off: ggml's operations instead of the plugin's own (vision.cu) */
 	bool conv_slots = true;                 /* option conv_slots=off: a slot pool's convolution states gathered, windowed and written back (no skein_conv_slots) */
 	bool gdn_slots = true;                  /* option gdn_slots=off: a slot pool's gated delta states gathered and written back (no gdn_slots.cu) */
 	int64_t mma_from = 3, mma_to = 32;      /* option q4k_mma_rows=<from>:<to>: under numerics 'mixed', the activation rows for which a Q4_K product is
@@ -1325,6 +1333,19 @@ struct Tr {
 			pl->own_ops = true;
 			if (in_parts) *in_parts = true;
 			return ggml_custom_4d(g, GGML_TYPE_F32, wt->ne[1], xa->ne[1], 1, 1, args, 2, own_op_cpu, 1, &gemm_f16_own);
+		}
+		/* a Float16 weight times many rows (a transformer's products over an image's tokens, a prompt's): the plugin's staged product
+		 * (vision.cu: cuBLAS with 16-bit operands and a Float32 result). From LINEAR_ROWS rows on: below, the batched decode's kernels and
+		 * ggml's own are measured and chosen (pass_rows, f16_gemm_rows, q4k_mma_rows) */
+		if (cuda && f16_ok && pl->vis_linear && wt->type == GGML_TYPE_F16 && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->type == GGML_TYPE_F32 && xa->ne[2] == 1
+			&& xa->ne[3] == 1 && xa->ne[1] >= LINEAR_ROWS && wt->ne[0] <= INT32_MAX && wt->ne[1] <= INT32_MAX && ggml_is_contiguous(xa) && ggml_is_contiguous(wt)) {
+			VisOp op;
+			op.kind = VIS_LINEAR; op.N = xa->ne[1]; op.C = xa->ne[0]; op.O = wt->ne[1]; op.wtype = VIS_W_F16;
+			pl->vis_ops.push_back(op);
+			pl->own_ops = true;
+			if (in_parts) *in_parts = true;
+			ggml_tensor *args[2] = { xa, wt };
+			return ggml_custom_4d(g, GGML_TYPE_F32, wt->ne[1], xa->ne[1], 1, 1, args, 2, own_op_cpu, 1, &pl->vis_ops.back());
 		}
 #endif
 		if (cuda && (wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16) && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->type == GGML_TYPE_F32
@@ -2438,6 +2459,32 @@ bool Tr::step(uint32_t i)
 	if (s.kind == SK_STEP_OP && !exact_ints((int32_t)i)) return no("%s of integers not proven within 2^24 (ggml computes integers in Float32)", s.op_name);
 	switch (s.op) {
 	case SKOP_RESHAPE: case SKOP_CONTIGUOUS: {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* x [N, C, H, W] with each value repeated k times along H and W, as reshape(broadcast_to(reshape(x, [N, C, H, 1, W, 1]), [N, C, H, k, W, k]),
+		 * [N, C, H k, W k]) read by nothing else (nearest upsampling by an integer): one kernel (vision.cu), not two repeats */
+		if (s.op == SKOP_RESHAPE && cuda && pl->vis_up && s.ndim == 4 && is_floatish(s.dtype) && s.dtype != SK_FLOAT64) {
+			const sk_step &bc = p->steps[s.operands[0]];
+			const sk_step *rs = bc.kind == SK_STEP_OP && bc.op == SKOP_BROADCAST_TO && bc.ndim == 6 && uses[s.operands[0]] == 1 ? &p->steps[bc.operands[0]] : nullptr;
+			if (rs && rs->kind == SK_STEP_OP && rs->op == SKOP_RESHAPE && rs->ndim == 6 && uses[bc.operands[0]] == 1) {
+				const sk_step &xs = p->steps[rs->operands[0]];
+				const int64_t k = bc.dims[3];
+				ggml_tensor *xt = v[rs->operands[0]].t;
+				if (xt && xs.ndim == 4 && k >= 1 && bc.dims[5] == k && rs->dims[3] == 1 && rs->dims[5] == 1 && xs.dims[0] > 0 && xs.dims[1] > 0 && xs.dims[2] > 0 && xs.dims[3] > 0
+					&& rs->dims[0] == xs.dims[0] && rs->dims[1] == xs.dims[1] && rs->dims[2] == xs.dims[2] && rs->dims[4] == xs.dims[3]
+					&& bc.dims[0] == xs.dims[0] && bc.dims[1] == xs.dims[1] && bc.dims[2] == xs.dims[2] && bc.dims[4] == xs.dims[3]
+					&& s.dims[0] == xs.dims[0] && s.dims[1] == xs.dims[1] && s.dims[2] == xs.dims[2] * k && s.dims[3] == xs.dims[3] * k) {
+					VisOp op;
+					op.kind = VIS_UPSAMPLE; op.N = xs.dims[0]; op.C = xs.dims[1]; op.H = xs.dims[2]; op.W = xs.dims[3]; op.scale = k;
+					pl->vis_ops.push_back(op);
+					pl->own_ops = true;
+					ggml_tensor *args[1] = { f32(cont(xt)) };
+					dt = v[rs->operands[0]].dt;
+					r = as_dt(ggml_custom_4d(g, GGML_TYPE_F32, ne[0], ne[1], ne[2], ne[3], args, 1, own_op_cpu, 1, &pl->vis_ops.back()), dt);
+					break;
+				}
+			}
+		}
+#endif
 		ggml_tensor *x0 = O(0).t;
 		bool same = x0->ne[0] == ne[0] && x0->ne[1] == ne[1] && x0->ne[2] == ne[2] && x0->ne[3] == ne[3];
 		r = same && uses[s.operands[0]] == 1 && x0->op == GGML_OP_ADD ? x0 : shaped(x0, ne);   /* (a sum of adds reshaped to its own shape, read only here: no
@@ -3546,6 +3593,33 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 	case SKOP_SOFTPLUS:   /* its decomposition, max(x, 0) + log(1 + exp(-|x|)), as ggml operations in Float32 */
 		if (!is_floatish(s.dtype)) NOC("softplus of an integer");
 		return true;
+	case SKOP_CONV2D: {   /* ggml-cuda: the plugin's own (vision.cu) where the weight and the matmul precision allow; else ggml's im2col and a product */
+		for (uint32_t j = 0; j < s.noperands; j++) for (int a = 0; a < p->steps[s.operands[j]].ndim; a++) if (dim(s.operands[j], a) < 0) NOC("conv2d: unknown dimensions");
+		for (uint32_t j = 0; j < s.noperands; j++) if (!is_floatish(p->steps[s.operands[j]].dtype)) NOC("conv2d of an integer");
+		if (s.dtype == SK_FLOAT64) NOC("conv2d in Float64");
+		if (attr_i(s, "groups", 1) != 1) NOC("conv2d in %lld groups: its decomposition (a product per group)", (long long)attr_i(s, "groups", 1));
+		const int64_t K = dim(s.operands[0], 1) * dim(s.operands[1], 2) * dim(s.operands[1], 3);
+		if (K <= 0 || K > INT32_MAX || s.dims[2] * s.dims[3] > INT32_MAX || dim(s.operands[0], 2) * dim(s.operands[0], 3) > INT32_MAX || s.dims[0] <= 0 || s.dims[1] <= 0 || s.dims[2] * s.dims[3] <= 0)
+			NOC("conv2d: an empty tensor, or sizes above 2^31");
+		for (const char *an : { "stride_h", "stride_w", "pad_h", "pad_w", "dilation_h", "dilation_w" }) if (attr_i(s, an, 1) > INT32_MAX / 4) NOC("conv2d: %s above 2^29", an);
+		return true;
+	}
+	case SKOP_LAYER_NORM: {   /* ggml-cuda: the plugin's own (vision.cu); elsewhere its decomposition in ggml's operations */
+		const sk_step &x = p->steps[s.operands[0]];
+		if (x.ndim < 1 || x.ndim > 4) NOC("layer_norm of %d dimensions (ggml has 4)", x.ndim);
+		for (int a = 0; a < x.ndim; a++) if (x.dims[a] <= 0) NOC("layer_norm: unknown dimensions, or an empty tensor");
+		if (!is_floatish(x.dtype) || x.dtype == SK_FLOAT64) NOC("layer_norm of an integer or in Float64");
+		for (uint32_t j = 1; j < s.noperands; j++) { const sk_step &w = p->steps[s.operands[j]]; if (w.ndim != 1 || w.dims[0] != x.dims[x.ndim - 1] || !is_floatish(w.dtype)) NOC("layer_norm: a weight or bias that is not [D]"); }
+		if (x.dims[x.ndim - 1] > INT32_MAX) NOC("layer_norm: a last dimension above 2^31");
+		return true;
+	}
+	case SKOP_GROUP_NORM: {
+		const sk_step &x = p->steps[s.operands[0]];
+		if (x.ndim < 2 || x.ndim > 4) NOC("group_norm of %d dimensions (ggml has 4)", x.ndim);
+		for (int a = 0; a < x.ndim; a++) if (x.dims[a] <= 0) NOC("group_norm: unknown dimensions, or an empty tensor");
+		if (!is_floatish(x.dtype) || x.dtype == SK_FLOAT64) NOC("group_norm of an integer or in Float64");
+		return true;
+	}
 	case SKOP_ATTENTION_KV: {
 		const sk_step &pos = p->steps[s.operands[5]], &kc = p->steps[s.operands[3]];
 		if (s.noperands > 6 && (!host_readable(p, s.operands[6]) || !host_readable(p, s.operands[5]))) NOC("attention_kv: the positions and the slots must be inputs of the program (they are read on the host)");
@@ -3721,7 +3795,169 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		res[i] = { { as_dt(y, xs.dtype), xs.dtype }, { as_dt(ns, ss.dtype), ss.dtype } };
 		return true;
 	}
+	case SKOP_CONV2D: {
+		const sk_step &xs = st(0), &ws = st(1);
+		const int64_t N = xs.dims[0], C = xs.dims[1], H = xs.dims[2], W = xs.dims[3], Oc = ws.dims[0], KH = ws.dims[2], KW = ws.dims[3], Ho = s.dims[2], Wo = s.dims[3];
+		const int64_t sh = attr_i(s, "stride_h", 1), sw = attr_i(s, "stride_w", 1), ph = attr_i(s, "pad_h", 0), pw = attr_i(s, "pad_w", 0), dh = attr_i(s, "dilation_h", 1), dw = attr_i(s, "dilation_w", 1);
+		const int64_t K = C * KH * KW, M = Ho * Wo;
+		ggml_tensor *x = f32(cont(O(0).t)), *bias = s.noperands > 2 ? f32(cont(O(2).t)) : nullptr;
+		const int prec = sk_step_precision(p, &s);
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (cuda && pl->vis_conv) {
+			/* the weight as the kernel multiplies it: a captured Float16 or BFloat16 tensor as it is (through its widening cast), where the
+			 * precision allows the activation rounded to it (Float16: 'high', BFloat16: 'medium', as the products of such weights); a captured
+			 * Float32 one at 'medium' rounded to BFloat16 once, when the plan is made */
+			int32_t wk = s.operands[1];
+			if (p->steps[wk].kind == SK_STEP_OP && p->steps[wk].op == SKOP_CAST && p->steps[wk].dtype == SK_FLOAT32 && p->steps[p->steps[wk].operands[0]].kind == SK_STEP_PARAM) wk = p->steps[wk].operands[0];
+			const sk_step &src = p->steps[wk];
+			ggml_tensor *w16 = nullptr;
+			int wtype = -1;
+			bool packed = false;
+			if (src.kind == SK_STEP_PARAM) {
+				ggml_tensor *held = v[wk].t;
+				const uint8_t *b = param_bytes(p, wk);
+				if (src.dtype == SK_FLOAT16 && prec <= SK_PRECISION_HIGH && held && held->type == GGML_TYPE_F16) wtype = VIS_W_F16;
+				else if (src.dtype == SK_BFLOAT16 && prec <= SK_PRECISION_MEDIUM && held && held->type == GGML_TYPE_BF16) wtype = VIS_W_BF16;
+				else if (src.dtype == SK_FLOAT32 && prec <= SK_PRECISION_MEDIUM && (b || check)) wtype = VIS_W_BF16;
+				/* which kernel, by the shape: the implicit one (no staged columns) for kernels above 1 x 1 with at least 1024 output positions
+				 * a sample and no more output channels than positions. A 1 x 1 convolution is a product as it is; with few positions, or with a
+				 * weight matrix larger than the columns', the staged product is cuBLAS's on large matrices and the columns a small part of it
+				 * (measured over Stable Diffusion's shapes, plugins/ggml/NOTES.md). Option conv2d_kernel = implicit | gemm says which */
+				packed = wtype >= 0 && (b || check) && skein_vision_conv_implicit(KH, KW, sh, sw, dh, dw) && pl->vis_conv_kind != 1
+					&& (pl->vis_conv_kind == 2 || (M >= 1024 && Oc <= M && KH * KW > 1));
+				if (packed) {
+					const int64_t T = KH * KW, CB = (C + 15) / 16, Op = (Oc + 63) / 64 * 64, ne[4] = { 16, T, CB, Op };
+					const int sdt = src.dtype, wt = wtype;
+					char key[64]; snprintf(key, sizeof key, "cvp%d:%p", wt, (const void *)b);
+					HostFill f;
+					if (!have_weight(GGML_TYPE_I16, ne, key)) f = [=](uint8_t *d) {
+						memset(d, 0, (size_t)(Op * CB * T * 16) * 2);
+						par_for(Oc, 1, [&](int64_t lo, int64_t hi) {
+							for (int64_t o = lo; o < hi; o++) for (int64_t c = 0; c < C; c++) for (int64_t tp = 0; tp < T; tp++) {
+								const uint8_t *sp = b + (size_t)((o * C + c) * T + tp) * (sdt == SK_FLOAT32 ? 4 : 2);
+								uint16_t hv;
+								if (sdt == SK_FLOAT32) { float fv; memcpy(&fv, sp, 4); const ggml_bf16_t bv = ggml_fp32_to_bf16(fv); memcpy(&hv, &bv, 2); }
+								else memcpy(&hv, sp, 2);
+								memcpy(d + (size_t)(((o * CB + c / 16) * T + tp) * 16 + c % 16) * 2, &hv, 2);
+							}
+						});
+					};
+					w16 = host_weight(GGML_TYPE_I16, ne, std::move(f), key);
+				} else if (wtype >= 0 && src.dtype != SK_FLOAT32) w16 = cont(held);   /* (the model's Float16 or BFloat16 weight as it is) */
+				else if (wtype == VIS_W_BF16) {
+					const int64_t n = Oc * K, ne[4] = { KW, KH, C, Oc };
+					char key[48]; snprintf(key, sizeof key, "bf16:%p", (const void *)b);
+					HostFill f;
+					if (!have_weight(GGML_TYPE_BF16, ne, key)) f = [n, b](uint8_t *d) { par_for(n, 4096, [&](int64_t lo, int64_t hi) {
+						for (int64_t q = lo; q < hi; q++) { float fv; memcpy(&fv, b + 4 * q, 4); const ggml_bf16_t hv = ggml_fp32_to_bf16(fv); memcpy(d + 2 * q, &hv, 2); }
+					}); };
+					w16 = host_weight(GGML_TYPE_BF16, ne, std::move(f), key);
+				}
+			}
+			if (w16) {
+				VisOp op;
+				op.kind = VIS_CONV2D; op.N = N; op.C = C; op.H = H; op.W = W; op.O = Oc; op.KH = KH; op.KW = KW; op.sh = sh; op.sw = sw; op.ph = ph; op.pw = pw; op.dh = dh; op.dw = dw;
+				op.Ho = Ho; op.Wo = Wo; op.wtype = wtype; op.bias = bias != nullptr; op.packed = packed;
+				pl->vis_ops.push_back(op);
+				pl->own_ops = true;
+				ggml_tensor *args[3] = { x, w16, bias };
+				ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, Wo, Ho, Oc, N, args, bias ? 3 : 2, own_op_cpu, 1, &pl->vis_ops.back());
+				v[i] = { as_dt(r, s.dtype), s.dtype };
+				return true;
+			}
+		}
+#endif
+		{   /* ggml's operations: the columns (im2col, Float32) times the weight, a Float32 product at the step's precision as matmul's */
+			ggml_tensor *wf = f32(cont(O(1).t));   /* ggml's [KW, KH, C, O] */
+			ggml_tensor *col = runs(ggml_im2col(g, wf, x, (int)sw, (int)sh, (int)pw, (int)ph, (int)dw, (int)dh, true, GGML_TYPE_F32));   /* [K, Wo, Ho, N] */
+			if (!col) return no("conv2d: no im2col on this device");
+			ggml_tensor *x2 = bindable(ggml_reshape_2d(g, col, K, M * N)), *w2 = bindable(ggml_reshape_2d(g, wf, K, Oc));
+			const bool f32s = xs.dtype == SK_FLOAT32 && ws.dtype == SK_FLOAT32;
+			const bool exact = f32s && M * N > 1 && prec > prod_prec && (prod_prec == SK_PRECISION_HIGH || (chunk_rows && prec >= SK_PRECISION_HIGH));
+			ggml_tensor *r;
+			if (exact) r = mul_mat_exact(w2, x2);
+			else { r = ggml_mul_mat(g, w2, x2); ggml_mul_mat_set_prec(r, GGML_PREC_F32); }
+			r = ggml_cont(g, ggml_permute(g, ggml_reshape_4d(g, r, Oc, Wo, Ho, N), 2, 0, 1, 3));   /* [O, Wo, Ho, N] -> [Wo, Ho, O, N] */
+			if (bias) r = ggml_add(g, r, ggml_reshape_4d(g, bias, 1, 1, Oc, 1));
+			v[i] = { as_dt(r, s.dtype), s.dtype };
+			return true;
+		}
+	}
+	case SKOP_LAYER_NORM: {
+		const sk_step &xs = st(0);
+		const int64_t D = xs.dims[xs.ndim - 1];
+		int64_t rows = 1;
+		for (int a = 0; a + 1 < xs.ndim; a++) rows *= xs.dims[a];
+		const float eps = (float)attr_f(s, "eps", 1e-5);
+		ggml_tensor *x = f32(cont(O(0).t));
+		ggml_tensor *wv = s.noperands > 1 ? f32(cont(O(1).t)) : nullptr, *bv = s.noperands > 2 ? f32(cont(O(2).t)) : nullptr;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (cuda && pl->vis_norm) {
+			VisOp op;
+			op.kind = VIS_LAYER_NORM; op.N = rows; op.D = D; op.eps = eps; op.weight = wv != nullptr; op.bias = bv != nullptr;
+			pl->vis_ops.push_back(op);
+			pl->own_ops = true;
+			ggml_tensor *args[3] = { x, wv, bv };
+			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, x->ne[0], x->ne[1], x->ne[2], x->ne[3], args, bv ? 3 : wv ? 2 : 1, own_op_cpu, 1, &pl->vis_ops.back());
+			v[i] = { as_dt(r, s.dtype), s.dtype };
+			return true;
+		}
+#endif
+		{   /* the decomposition in ggml's operations (rows along ggml's first axis) */
+			ggml_tensor *cen = ggml_sub(g, x, ggml_scale(g, ggml_sum_rows(g, x), 1.0f / (float)D));
+			ggml_tensor *var = ggml_scale(g, ggml_sum_rows(g, ggml_sqr(g, cen)), 1.0f / (float)D);
+			ggml_tensor *r = ggml_div(g, cen, ggml_sqrt(g, ggml_scale_bias(g, var, 1.0f, eps)));
+			if (wv) r = ggml_mul(g, r, wv);
+			if (bv) r = ggml_add(g, r, bv);
+			v[i] = { as_dt(r, s.dtype), s.dtype };
+			return true;
+		}
+	}
+	case SKOP_GROUP_NORM: {
+		const sk_step &xs = st(0);
+		const int64_t N = xs.dims[0], C = xs.dims[1], G = attr_i(s, "groups", 1);
+		int64_t S = 1;
+		for (int a = 2; a < xs.ndim; a++) S *= xs.dims[a];
+		const float eps = (float)attr_f(s, "eps", 1e-5);
+		ggml_tensor *x = f32(cont(O(0).t));
+		ggml_tensor *wv = s.noperands > 1 ? f32(cont(O(1).t)) : nullptr, *bv = s.noperands > 2 ? f32(cont(O(2).t)) : nullptr;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (cuda && pl->vis_norm) {
+			VisOp op;
+			op.kind = VIS_GROUP_NORM; op.N = N; op.C = C; op.S = S; op.G = G; op.eps = eps; op.weight = wv != nullptr; op.bias = bv != nullptr;
+			pl->vis_ops.push_back(op);
+			pl->own_ops = true;
+			ggml_tensor *args[3] = { x, wv, bv };
+			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, x->ne[0], x->ne[1], x->ne[2], x->ne[3], args, bv ? 3 : wv ? 2 : 1, own_op_cpu, 1, &pl->vis_ops.back());
+			v[i] = { as_dt(r, s.dtype), s.dtype };
+			return true;
+		}
+#endif
+		{   /* the decomposition in ggml's operations: a group's values as a row (ggml's first axis), its mean, its centred mean of squares */
+			const int64_t per = C / G * S;
+			ggml_tensor *h = ggml_reshape_2d(g, x, per, G * N);
+			ggml_tensor *cen = ggml_sub(g, h, ggml_scale(g, ggml_sum_rows(g, h), 1.0f / (float)per));
+			ggml_tensor *var = ggml_scale(g, ggml_sum_rows(g, ggml_sqr(g, cen)), 1.0f / (float)per);
+			ggml_tensor *r = ggml_div(g, cen, ggml_sqrt(g, ggml_scale_bias(g, var, 1.0f, eps)));
+			r = ggml_reshape_4d(g, r, x->ne[0], x->ne[1], x->ne[2], x->ne[3]);
+			int64_t wne[4] = { 1, 1, 1, 1 };
+			wne[xs.ndim - 2] = C;   /* (the channels: axis 1 of ours, ndim - 2 of ggml's) */
+			if (wv) r = ggml_mul(g, r, ggml_reshape_4d(g, wv, wne[0], wne[1], wne[2], wne[3]));
+			if (bv) r = ggml_add(g, r, ggml_reshape_4d(g, bv, wne[0], wne[1], wne[2], wne[3]));
+			v[i] = { as_dt(r, s.dtype), s.dtype };
+			return true;
+		}
+	}
 	case SKOP_SILU:
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* silu(group_norm(x)) read by nothing else: one kernel (the norm's last pass applies it) */
+		if (st(0).kind == SK_STEP_OP && st(0).op == SKOP_GROUP_NORM && uses[s.operands[0]] == 1 && O(0).t && own_op(O(0).t) && s.dtype == st(0).dtype)
+			for (VisOp &op : pl->vis_ops) if ((const void *)&op == ((const ggml_custom_op_params *)O(0).t->op_params)->userdata && op.kind == VIS_GROUP_NORM && !op.silu) {
+				op.silu = true;
+				v[i] = O(0);
+				return true;
+			}
+#endif
 		v[i] = { un(s.dtype, O(0).t, [&](ggml_tensor *x) { return ggml_silu(g, x); }), s.dtype };
 		return true;
 	case SKOP_GELU: case SKOP_SOFTMAX: {
@@ -3935,6 +4171,20 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		int dt = qs.dtype;
 		float scale = (float)attr_f(s, "scale", 1.0 / std::sqrt((double)qs.dims[3]));
 		ggml_tensor *q = f32(cont(O(0).t)), *k = cont(O(1).t), *vv = cont(O(2).t);
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* many queries without a mask (a UNet's or a DiT's attention over an image's positions): the plugin's fused kernel (vision.cu), from a
+		 * block of queries (64) on; fewer, or a mask: ggml's flash attention as before */
+		if (cuda && pl->vis_attn && s.noperands == 3 && !attr_i(s, "causal", 0) && T >= 64 && Dv == qs.dims[3] && skein_vision_attention_has(Dv)) {
+			VisOp op;
+			op.kind = VIS_ATTENTION; op.B = B; op.Hq = H; op.Hk = st(1).dims[1]; op.T = T; op.Sk = st(1).dims[2]; op.D = Dv; op.attn_scale = scale;
+			pl->vis_ops.push_back(op);
+			pl->own_ops = true;
+			ggml_tensor *args[3] = { q, f32(k), f32(vv) };
+			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, Dv, T, H, B, args, 3, own_op_cpu, 1, &pl->vis_ops.back());
+			v[i] = { as_dt(r, dt), dt };
+			return true;
+		}
+#endif
 		/* (round 86) the mask, additive Float16 [S, Tq, H or 1, B or 1]: causal (query i sees the keys j <= i + S - Tq), a leaf made once per plan and
 		 * shape; a boolean mask operand log(1 - m) (0 or -inf) in the graph; both: their sum */
 		const int64_t S = st(1).dims[2];
@@ -4470,9 +4720,15 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 	if (tr.chunk_rows > 0)   /* exact products in parts of chunk_rows rows (mul_mat_rows()): per part a view, a copy, a product and a join, per matrix of the batch */
 		for (uint32_t i = 0; i < p->nsteps; i++) {
 			const sk_step &s = p->steps[i];
-			if (s.kind != SK_STEP_OP || s.op != SKOP_MATMUL || s.ndim < 2) continue;
-			uint64_t R = s.dims[s.ndim - 2] > 0 ? (uint64_t)s.dims[s.ndim - 2] : 1, B = 1;
-			for (uint32_t d = 0; d + 2 < (uint32_t)s.ndim; d++) B *= s.dims[d] > 0 ? (uint64_t)s.dims[d] : 1;
+			if (s.kind != SK_STEP_OP || s.ndim < 2) continue;
+			uint64_t R, B = 1;
+			if (s.op == SKOP_CONV2D && s.ndim == 4) {   /* (its product where no kernel of the plugin's takes it: one matrix of N Ho Wo rows) */
+				R = 1;
+				for (int d : { 0, 2, 3 }) R *= s.dims[d] > 0 ? (uint64_t)s.dims[d] : 1;
+			} else if (s.op == SKOP_MATMUL) {
+				R = s.dims[s.ndim - 2] > 0 ? (uint64_t)s.dims[s.ndim - 2] : 1;
+				for (uint32_t d = 0; d + 2 < (uint32_t)s.ndim; d++) B *= s.dims[d] > 0 ? (uint64_t)s.dims[d] : 1;
+			} else continue;
 			nt += (size_t)(B * ((R + tr.chunk_rows - 1) / tr.chunk_rows) * 5 + 8);
 		}
 	if (nt > ((size_t)1 << 26)) {   /* (a batch of products beyond any device's memory: ggml_init() of that would fail, and ggml aborts) */
@@ -4961,6 +5217,18 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 				else { awq_staged = more ? x : nullptr; awq_left = more; }
 				if (skein_awq_mul(pl->be, w->data, (const float *)x->data, (float *)t->data, x->ne[0], t->ne[0], t->ne[1], o / 10 != 0, (o / 2) % 5, o % 2 ? pl->awq_mmq_from : 0,
 				                  staged, more_y, more_n, more) != 0) return GGML_STATUS_FAILED;
+				continue;
+#else
+				return GGML_STATUS_FAILED;
+#endif
+			}
+		}
+		if (const void *ud = ((const ggml_custom_op_params *)t->op_params)->userdata; !pl->vis_ops.empty()) {
+			const VisOp *op = nullptr;
+			for (const VisOp &x : pl->vis_ops) if ((const void *)&x == ud) op = &x;
+			if (op) {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+				if (skein_vision_run(pl->be, op, t) != 0) return GGML_STATUS_FAILED;
 				continue;
 #else
 				return GGML_STATUS_FAILED;
@@ -5940,6 +6208,12 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		std::string v = options[i] + 11;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
 		pl->conv_slots = !(v == "off" || v == "false" || v == "0");
+	}
+	for (size_t i = 0; i < n; i++) for (const char *name : { "conv2d_kernel=", "group_norm_kernel=", "upsample_kernel=", "attention_kernel=", "linear_kernel=" }) if (!strncmp(options[i], name, strlen(name))) {
+		std::string v = options[i] + strlen(name);
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		(name[0] == 'c' ? pl->vis_conv : name[0] == 'g' ? pl->vis_norm : name[0] == 'a' ? pl->vis_attn : name[0] == 'l' ? pl->vis_linear : pl->vis_up) = !(v == "off" || v == "false" || v == "0");
+		if (name[0] == 'c') pl->vis_conv_kind = v == "gemm" ? 1 : v == "implicit" ? 2 : 0;
 	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "add_norm=", 9)) {
 		std::string v = options[i] + 9;

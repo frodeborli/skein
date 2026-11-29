@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/* The plugin's own operations of convolutional models on ggml-cuda (vision.cu): what backend.cpp's translation records per node (Plan::vis_ops,
+ * the custom node's userdata) and the one entry that runs a node on the backend's stream. Tensors are in libskein's order ([N, C, H, W]: W
+ * contiguous), which is ggml's ne reversed. */
+#pragma once
+#include <cstdint>
+
+struct ggml_backend;
+struct ggml_tensor;
+
+enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6 };
+enum { VIS_W_F16 = 0, VIS_W_BF16 = 1 };
+
+struct VisOp {
+	int kind = 0;
+	/* conv2d: srcs x [N, C, H, W] (Float32), w [O, C, KH, KW] (Float16 or BFloat16: wtype; the activation is rounded to it, the sums are Float32),
+	 * bias [O] (Float32) or none; the result [N, O, Ho, Wo] (Float32) */
+	int64_t N = 0, C = 0, H = 0, W = 0, O = 0, KH = 0, KW = 0, sh = 1, sw = 1, ph = 0, pw = 0, dh = 1, dw = 1, Ho = 0, Wo = 0;
+	int wtype = VIS_W_F16;
+	bool bias = false;
+	/* packed: w is [O up to a multiple of 64][ceil(C / 16)][KH KW][16] in the 16-bit dtype (the channels in blocks of 16, zeros past C and O): the
+	 * implicit kernel (no staged columns); else w as the model has it, [O][C][KH][KW]: the columns staged, the product cuBLAS's */
+	bool packed = false;
+	/* group_norm: srcs x [N, C, S] (Float32, S the product of the dimensions after C), weight [C], bias [C] (Float32) or none; the result of x's
+	 * shape, through silu when `silu` (the fusion of silu(group_norm(x))) */
+	int64_t S = 0, G = 0;
+	float eps = 0;
+	bool silu = false, weight = false;
+	/* layer_norm: srcs x [N rows][D] (Float32), weight [D], bias [D] or none (the flags of group_norm's); eps */
+	/* linear: srcs x [N rows][C] (Float32), w [O][C] (wtype); the result [N][O] (Float32) */
+	/* upsample: src x [N, C, H, W] (Float32); the result [N, C, H scale, W scale], each value repeated */
+	int64_t scale = 1;
+	/* attention of many queries, no mask: srcs q [B, H, T, D], k [B, Hk, S, D], v [B, Hk, S, D] (Float32; H a multiple of Hk); the result
+	 * [B, H, T, D] (Float32). q and k are rounded to Float16, the scores and the softmax are Float32, the weights rounded to Float16 for
+	 * the product with v (Float16), summed in Float32 */
+	int64_t B = 0, Hq = 0, Hk = 0, T = 0, Sk = 0, D = 0;
+	float attn_scale = 0;
+};
+
+/* whether the implicit convolution kernel takes this geometry */
+extern "C" bool skein_vision_conv_implicit(int64_t KH, int64_t KW, int64_t sh, int64_t sw, int64_t dh, int64_t dw);
+
+/* whether vision.cu has the attention kernel for this head dimension (q, k and v alike) */
+extern "C" bool skein_vision_attention_has(int64_t D);
+
+/* runs node t (its srcs and its result on the device) on the backend's stream, not waited for; 0 on success */
+extern "C" int skein_vision_run(ggml_backend *be, const VisOp *op, const ggml_tensor *t);

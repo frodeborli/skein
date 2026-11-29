@@ -812,3 +812,40 @@ What was wrong:
 - philox (random numbers: dropout, a VAE's noise) had no ggml form: ggml has no 32-bit unsigned integers. The plugin claims philox where its bits
   are only read as random_uniform() reads them (shifted, then a float), and computes those floats itself on the host where the graph reaches them
   (an own operation, as the q4_K kernel is): the same numbers as every other backend. The seed and the offset are held as Int32 there (below 2^31).
+
+## Diffusion and vision kernels on ggml-cuda (vision.cu)
+
+The plugin's own operations for convolutional models, each a custom node the plugin runs on ggml-cuda's stream between the graph's parts (as
+marlin.cu and attn_decode.cu are). Activations are Float32 in the graph; a kernel rounds what it multiplies to 16 bits and sums in Float32.
+Elsewhere (ggml-cpu, ggml-vulkan, Metal) the same named operations run as ggml's operations: conv2d as ggml_im2col (Float32) and a product at
+the step's precision, group_norm and layer_norm as their sums. All written from the definitions; no other project's kernels were read.
+
+- **conv2d** (the named operation, core/src/ops.cpp; groups = 1 here, groups > 1 runs as the decomposition). The weight must be a constant:
+  Float16 at matmul precision up to 'high', BFloat16 up to 'medium', Float32 at 'medium' or lower rounded to BFloat16 once when the plan is
+  made. Otherwise ggml's im2col and a Float32 product (exact in parts at 'high' and 'highest', as matmul). Two kernels:
+  - *staged* (`conv2d_kernel=gemm`): the columns of a band of output rows staged in the weight's 16-bit dtype (at most 128 MiB at a time,
+    so a 1024 x 1024 convolution does not need its 9x copy), then cuBLAS's GEMM with 16-bit operands and a Float32 result, the bias added
+    by the GEMM's beta. The columns are laid out so that neither operand is transposed.
+  - *implicit* (`conv2d_kernel=implicit`): no columns. A block computes 64 output channels at 16 x 16 output positions (8 x 8 for small
+    outputs and for strides whose patch does not fit), 16 input channels at a time: the patch of the input those positions read is staged
+    once in shared memory (each input value converted once per block, not once per tap), the weights come from a copy repacked when the plan
+    is made ([O][C / 16][tap][16]), and each tap is one m16n8k16 product per 16 x 8 results. Kernels up to 9 taps.
+  Which one runs is a rule of the shape, not of the device: the implicit kernel for kernels larger than 1 x 1 with at least 1024 output
+  positions a sample and no more output channels than positions. A 1 x 1 convolution is a product already; with few positions or a weight
+  matrix larger than the columns' the staged product's matrices are large, cuBLAS has the better of it and the columns are a small part of
+  the work. The options force either.
+- **group_norm**, and `silu(group_norm(x))` as one kernel when nothing else reads the norm: three passes (sums, centred sums of squares,
+  apply), Float32 within a thread and double across; the same partial order every run.
+- **layer_norm**: a warp per row.
+- **Nearest upsampling** by an integer (`reshape(broadcast_to(reshape(x)))` read by nothing else): one gather, bit-identical.
+- **Attention of many queries** (no mask, not causal, 64 queries or more, head dimensions 40, 64, 80, 96, 128): keys and values staged in
+  shared memory 32 at a time in Float16, the scores an m16n8k16 product, the softmax online (running maximum and sum per query, in base 2),
+  the weights the A operand of the product with the values; 64 queries a block. Under `fused_kernels` and not at 'highest', as ggml's
+  flash attention it replaces there.
+
+Options (a Project's backend options): `conv2d_kernel=off|gemm|implicit`, `group_norm_kernel=off` (group_norm and layer_norm),
+`upsample_kernel=off`, `attention_kernel=off`: ggml's operations instead.
+
+Tests: tests/ggml/conv2d.phpt, group_norm.phpt, upsample.phpt, attention_many.phpt (against the reference within each contract; the cases in
+tests/vision.inc). Benchmarks: tools/benchmarks/diffusion (ops.php / ops.py per operation at Stable Diffusion's shapes; sd.php / sd.py a
+UNet step and the VAE decoder; unet_check.php against diffusers' outputs).
