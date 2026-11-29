@@ -13,7 +13,9 @@ $new = (int)($argv[4] ?? 128); $plen = (int)($argv[5] ?? 128);
 $bs = array_map('intval', explode(',', $bs));
 $base = json_decode(file_get_contents(__DIR__ . '/../../../docs/baselines/qwen27b-3090.tokens.json'), true, 16, JSON_THROW_ON_ERROR);
 $gguf = str_ends_with(strtolower($file), '.gguf');
-$model = Skein\models\load($file, $gguf ? DType::Float32 : DType::Float16, slots: max($bs), settings: ['maxBatch' => max(8, max($bs))]);   // (a model directory: Float16, its dense weights as they are)
+$mtp = (int)getenv('MTP');   // MTP=k: one sequence by speculative decoding with the model's MTP head (B must be 1; no slots)
+if ($mtp && $bs !== [1]) { fwrite(STDERR, "MTP is one sequence: B = 1\n"); exit(2); }
+$model = Skein\models\load($file, $gguf ? DType::Float32 : DType::Float16, slots: $mtp ? null : max($bs), settings: ['maxBatch' => max(8, max($bs))]);   // (a model directory: Float16, its dense weights as they are)
 $tok = $gguf ? $model->weights->tokenizer() : Skein\tokenizers\load($file);
 $ids = array_map(fn($t) => $t % $model->vocabSize(), [...$tok->encode($base['prompt']), ...$base['tokens']]);   // (another model's vocabulary: ids within it)
 $prompts = [];
@@ -26,7 +28,8 @@ if ($mf = getenv('MMQ_FROM')) $opts['mmq_from'] = $mf;
 if ($po = getenv('PLAN_OPTS')) $opts = json_decode($po, true, 4, JSON_THROW_ON_ERROR) + $opts;   // plan options, e.g. PLAN_OPTS='{"awq_kernel":"off"}'
    // ggml-cuda: products of these weight types with this many rows or more as MMQ, e.g. MMQ_FROM=q4_K:4
 if ($devs = getenv('DEVICES')) $opts = ['backend' => 'auto', 'devices' => json_decode($devs, true, 4, JSON_THROW_ON_ERROR), 'placement' => 'pipeline'];   // a pipeline: DEVICES='{"ggml:ggml-cuda:0":"20G",...}'
-$gen = new Skein\models\Generator($model, $plen + $new + 8, $opts);
+if ($mtp) $opts['mtp'] = $mtp;
+$gen = new Skein\models\Generator($model, $plen + $new + 8 + ($mtp ? 2 * $mtp + 2 : 0), $opts);
 Skein\setup_async(fn($s) => Fiber::suspend($s));
 $round = function (int $b, int $n) use ($gen, $prompts) {
     $fib = $streams = $times = [];
@@ -48,13 +51,16 @@ $round = function (int $b, int $n) use ($gen, $prompts) {
     return [$t0, $times];
 };
 foreach ($bs as $b) {
+    if ($mtp) $gen->reset();
     $round($b, 4);   // warm-up: the prefill and the decode compositions of $b calls compile
+    if ($mtp) $gen->reset();
     [$t0, $times] = $round($b, $new);
     $start = max(array_map(fn($t) => $t[0], $times));
     $end = max(array_map(fn($t) => end($t), $times));
     $dec = 0;
     foreach ($times as $t) foreach ($t as $x) if ($x > $start) $dec++;
     $st = $gen->stats()['batching'];
+    if ($mtp) { echo json_encode(['B' => 1, 'mtp' => $mtp, 'device' => $device, 'decode_tok_s' => round($dec / ($end - $start), 1), 'end_to_end_tok_s' => round($new / ($end - $t0), 1), 'acceptance' => $gen->rounds ? round($gen->accepted / ($gen->rounds * $mtp), 3) : null]), "\n"; continue; }
     echo json_encode(['B' => $b, 'device' => $device, 'decode_tok_s' => round($dec / ($end - $start), 1), 'end_to_end_tok_s' => round($b * $new / ($end - $t0), 1),
         'per_sequence_tok_s' => round($dec / $b / ($end - $start), 1), 'coalesced_runs' => $st['coalesced_runs'], 'coalesced_calls' => $st['coalesced_calls']]
         + (isset($gen->stats()['pipeline']) ? ['stages' => array_map(fn($s) => $s['device'] . ' ' . $s['passes'] . '/' . $s['rows'], $gen->stats()['pipeline']['stages'])] : [])), "\n";
