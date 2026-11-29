@@ -4286,7 +4286,32 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			if (rs.kind != SK_STEP_OP || rs.op != SKOP_RESULT || rs.operands[0] != (int32_t)i || rs.iv[0] != 1 || uses[j] != 1) continue;
 			for (uint32_t k = 0; k < p->noutputs; k++) if (p->outputs[k] == (int32_t)j) out_direct = true;
 		}
-		if (out_direct && ss.kind == SK_STEP_INPUT && uses[s.operands[5]] == 1 && ss.dtype == SK_FLOAT32 && dk == dv)
+		/* (round 98) or read by several gated delta rules of which one gives the new state as a result and the others' new states are read by nothing
+		 * (a speculative round: the rule over the drafts for its outputs, and again with the rejected tokens' updates off for the state): each
+		 * reads the input's memory in ggml's order, no transposes (3 of about 3 MB a layer and round on the 27B) */
+		auto shared_state = [&](int32_t k5) {
+			int direct = 0;
+			for (uint32_t r = 0; r < p->nsteps; r++) {
+				const sk_step &rd = p->steps[r];
+				bool reads = false;
+				for (uint32_t j = 0; j < rd.noperands; j++) if (rd.operands[j] == k5) { if (j != 5) return false; reads = true; }
+				if (!reads) continue;
+				if (rd.kind != SK_STEP_OP || rd.op != SKOP_GATED_DELTA_RULE) return false;
+				bool is_direct = false, read = false;
+				for (uint32_t j = r + 1; j < p->nsteps; j++) {
+					const sk_step &rs = p->steps[j];
+					if (rs.kind != SK_STEP_OP || rs.op != SKOP_RESULT || rs.operands[0] != (int32_t)r || rs.iv[0] != 1) continue;
+					bool out = false;
+					for (uint32_t k = 0; k < p->noutputs; k++) if (p->outputs[k] == (int32_t)j) out = true;
+					if (out && uses[j] == 1) is_direct = true;
+					else if (uses[j] > 0) read = true;
+				}
+				if (read) return false;
+				if (is_direct) direct++;
+			}
+			return direct == 1;
+		};
+		if (ss.kind == SK_STEP_INPUT && ss.dtype == SK_FLOAT32 && dk == dv && ((out_direct && uses[s.operands[5]] == 1) || (!check && shared_state(s.operands[5]))))
 			for (InSpec &is : pl->ins) if (is.step == s.operands[5] && !is.alias_target) sin = &is;
 		/* a slot pool of states: the state take(pool, slots) (or where(c, x, it), c per row, x a scalar), the new state written back only by
 		 * set_rows(pool, slots, it), a result of the program; the pool's memory then holds ggml's order (no transposes in and out at every step) */
