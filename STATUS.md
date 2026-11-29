@@ -1,6 +1,6 @@
 # Status of libskein
 
-What libskein can do today and what is missing, as of round 97 (2026-11-24, 0.1.0-beta1). It has one binding (PHP).
+What libskein can do today and what is missing, as of round 97 (2026-11-24, 0.1.0-beta1), with the diffusion kernels of 2026-11-29. It has one binding (PHP).
 Each number below names the gate log or test it comes from. The gate logs are kept outside the repository (`runs/rNN/` on the
 development machine). The tests are in the repository.
 
@@ -653,6 +653,45 @@ Design for a later round: Generator overlap, single stream (expected: the host g
 - Stop tokens: a run queued past a stop token has already advanced the recurrent states (gated delta, convolution) and written its cache rows, so the
   overlap needs double-buffered states (the Generator's spare states, on every backend) or a rollback of that last run.
 
+### Diffusion and vision kernels (ggml-cuda, 2026-11-29)
+
+conv2d and group_norm are named operations of libskein now (they were compositions of skein-std), and the ggml plugin runs them, layer_norm,
+nearest upsampling, attention over many queries, Float16 products of many rows and GEGLU as its own kernels on ggml-cuda
+([plugins/ggml/NOTES.md, "Diffusion and vision kernels"](plugins/ggml/NOTES.md)). `StableDiffusion` takes `dtype: DType::Float16`, and its
+`noiseGraph()` builds SDXL's UNet.
+
+Against diffusers 0.43 on PyTorch 2.11 (cu128), the same GPU (RTX 3090) and session, a frozen copy of b2b77f6
+(`runs/diffusion/frozen-bench.out`: each number the median of three processes' medians of 5 runs; load 3 to 5). Float16 weights; Skein's
+activations and sums are Float32, PyTorch's fp16 is Float16 throughout. Milliseconds:
+
+| | Skein | diffusers fp16, eager | Skein / diffusers |
+|---|---|---|---|
+| SD 1.5, 512 x 512: UNet noise prediction, batch 2 | 51.6 | 51.3 | 1.01 |
+| SD 1.5, 512 x 512: VAE decode | 76.4 | 61.3 | 1.25 |
+| SDXL, 1024 x 1024: UNet noise prediction, batch 2 | 304.7 | 244.0 | 1.25 |
+| SDXL, 1024 x 1024: VAE decode | 309.7 | 253.7 | 1.22 |
+
+The same day's steps, development runs: SD 1.5's UNet 76.7 ms with the first convolution and norm kernels, SDXL's 537 ms and its VAE 463 ms;
+bk-sdm-tiny's UNet step at 512 x 512 on wip before any of it (6d8f3a7, Float32 weights) 108 ms, and 60 ms with those first kernels.
+
+Device memory of the process: SD 1.5 3373 MiB (PyTorch's peak allocation 2676 MiB), SDXL 8567 MiB (9169 MiB). bk-sdm-tiny's VAE decode at
+512 x 512 went from 598 ms and 6985 MiB to 116 ms and 3229 MiB with the convolution kernel alone (Float32 weights, a development run).
+Against diffusers in Float32 (no TF32): SD 1.5's UNet output largest difference 0.0015 and its image 0.005; SDXL's 0.0020 and 0.0096 (values
+of magnitude 0.6 to 0.8; `tools/benchmarks/diffusion/unet_check.php`).
+
+Per operation at these models' shapes (`ops.php` / `ops.py`, the same run; ms, Skein then PyTorch fp16):
+- conv 3 x 3: [2, 320, 128, 128] 1.49 / 1.13; [2, 640, 64, 64] 1.43 / 1.04; [2, 1280, 32, 32] 1.21 / 1.16; the VAE's [1, 128, 1024, 1024]
+  7.2 / 6.2 and [1, 256, 1024, 1024] 27.9 / 21.0; its last, 128 -> 3 channels at 1024 x 1024, 1.58 / 1.94; 1 x 1 [2, 1920 -> 640, 64, 64] 0.54 / 0.35.
+- group_norm + silu: [2, 320, 128, 128] 0.35 / 0.27; [1, 128, 1024, 1024] 3.3 / 4.1; [1, 256, 1024, 1024] 6.7 / 8.0.
+- Self-attention: SD 1.5's 8 heads of 4096 x 4096 1.08 / 1.16; SDXL's 10 heads of 4096 x 4096 1.70 / 1.24 and 20 heads of 1024 x 1024
+  0.30 / 0.20; cross-attention to 77 tokens 0.14 / 0.10.
+- GEGLU [2, 4096, 640 -> 2560] 1.27 / 1.09 (was 3.25); linear [2, 4096, 640 -> 640] 0.26 / 0.18; layer_norm [2, 4096, 640] 0.12 / 0.06;
+  nearest upsampling [1, 256, 512, 512] 2.2 / 1.15.
+
+The products and GEGLU take Float16 weights only: with the default Float32 weights the transformer blocks' products are ggml's as before, and
+the convolution rounds the weights to BFloat16 (7 to 9 times further from the Float32 result than Float16 weights; still within matmul
+precision 'medium').
+
 ## Training
 
 [README-PHP.md, "Gradients and training"](README-PHP.md#gradients-and-training) covers training.
@@ -681,6 +720,19 @@ Design for a later round: Generator overlap, single stream (expected: the host g
 - Lookup tables in packed sub-byte formats (int4) stay on the device.
 - A trained embedding table's gradient and optimizer state on the host (tried in round 67, not adopted).
 - Pipelining across devices for a single sequence: the planner runs stages one after another.
+- Diffusion on ggml-cuda (see "Diffusion and vision kernels" above), in the order of what they would give:
+  - Float16 activations end to end under the relaxed contract (Float32 sums kept). Today activations are Float32 in the graph and every own
+    kernel rounds what it multiplies: a product's rows are staged in 16 bits first, and layer_norm, the bias and residual adds and the
+    attention's operands move twice the bytes PyTorch's fp16 does. This is most of what is left of the gap to diffusers.
+  - layer_norm fused into the next product's staging pass; a product's bias in its epilogue; the three products of one activation
+    (to_q, to_k, to_v with Float16 weights) joined as Float32 weights' are.
+  - The implicit convolution reading a Float16 copy of its input laid out by pixel (its patch staging is a large part of its time);
+    Conv3d; convolutions with groups (they run as the decomposition); the VAE's attention at 1024 x 1024 (head dimension 512: ggml's).
+  - Which convolution kernel runs is a rule of the shape measured on one card (an RTX 3090). autoTune measures the products of a causal
+    language model only: a measurement per shape class for conv2d, cached as its other conclusions are, is not there.
+  - SDXL's two text encoders and its sampler (the UNet and the VAE decoder run: `noiseGraph()`, `vaeGraph()`).
+- ggml-vulkan, ggml-cpu and Metal run conv2d as ggml_im2col in Float32 and a product: correct, with the columns' memory (9 times the input for
+  a 3 x 3 kernel). The Mac was not run with these commits.
 - Full macOS support, a multi-machine node (skein-node), and generated API documentation per binding.
 
 ## Release state
