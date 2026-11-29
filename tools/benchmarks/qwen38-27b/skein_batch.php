@@ -34,6 +34,10 @@ Skein\setup_async(fn($s) => Fiber::suspend($s));
 $round = function (int $b, int $n) use ($gen, $prompts) {
     $fib = $streams = $times = [];
     $t0 = microtime(true);
+    if (getenv('LOCKSTEP')) {   // (round 98) LOCKSTEP=1: the sequences in step by one generateBatch() (an offline batch: no fibers), as vLLM's LLM.generate() of a list
+        foreach ($gen->generateBatch(array_slice($prompts, 0, $b), $n) as $toks) { $t = microtime(true); foreach ($toks as $k => $_) $times[$k][] = $t; }
+        return [$t0, $times];
+    }
     if ($b === 1 && !getenv('B1_FIBER')) {   // (round 96) one sequence as its user runs it, outside a fiber: the token stays on the device, the next step queued while this one computes
         foreach ($gen->generate($prompts[0], $n) as $_) $times[0][] = microtime(true);
         return [$t0, $times];

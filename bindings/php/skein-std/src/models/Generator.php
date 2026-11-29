@@ -746,6 +746,120 @@ final class Generator
         $this->deviceSteps++;
     }
 
+    /**
+     * (round 98) Greedy generation of several sequences in step: every prompt is known at the start (an offline batch), and each step is one run
+     * of all the rows that are still generating. Yields per step [index of the prompt => its new token]; a sequence that gave one of
+     * $sampling['stop'], or $maxNew tokens, is done. Needs slot pools (a model loaded with slots: at least as many as prompts).
+     *
+     * On ggml-cuda the tokens stay on the device and feed the next step, which is queued while this one computes (as generate() does for one
+     * sequence alone: the host reads each step one behind, and a stop token costs the step queued after it). generate() in fibers coalesces
+     * calls that arrive on their own; this is for when they all start together, without a fiber or a wake-up per sequence and step.
+     *
+     * @param list<list<int>> $prompts
+     * @return \Generator<int, array<int, int>>
+     */
+    public function generateBatch(array $prompts, int $maxNew, array $sampling = []): \Generator
+    {
+        if ($this->slots <= 0) {
+            throw new \LogicException('generateBatch() runs the sequences in slot pools: load the model with slots (slots: ' . max(1, count($prompts)) . ')');
+        }
+        if ((float)($sampling['temperature'] ?? 0.0) > 0) {
+            throw new \LogicException('generateBatch() is greedy: sample with generate(), one sequence a call');
+        }
+        $stop = $sampling['stop'] ?? [];
+        $prompts = array_values($prompts);
+        foreach ($prompts as $k => $p) {
+            if (!$p) throw new \InvalidArgumentException("generateBatch(): prompt $k is empty: give at least one token");
+            if (count($p) > $this->maxLen) throw new \OverflowException("Prompt $k of " . count($p) . " tokens in a context of {$this->maxLen}: make the Generator with a larger maxLen (its second argument), or shorten the prompt");
+        }
+        if (!$prompts || $maxNew < 1) return;
+        $this->active += count($prompts);
+        try {
+            $slots = $this->acquireSlots(count($prompts));
+        } catch (\Throwable $e) {
+            $this->active -= count($prompts);
+            throw $e;
+        }
+        try {
+            $pos = $feed = [];
+            foreach ($prompts as $k => $p) {   // the prompts through their slots, a chunk at a time (no answer wanted), all but the last token
+                $seq = (object)['position' => 0, 'slotT' => self::scalar($slots[$k]), 'posT' => self::scalar(0), 'nextT' => self::scalar(0), 'topV' => null, 'topI' => null, 'logitsT' => null, 'into' => []];
+                $feed[$k] = array_pop($p);
+                for ($i = 0; $i < count($p);) {
+                    $t = min($this->chunk, count($p) - $i);
+                    if ($this->bucketed) $t = 1 << (int)floor(log($t, 2));
+                    $this->runInSlot($seq, array_slice($p, $i, $t), 'none');
+                    $i += $t;
+                }
+                $pos[$k] = $seq->position;
+            }
+            $pipe = $this->devicePipelined(null);
+            $given = 0;
+            while ($feed && $given < $maxNew) {   // the rows still generating: one composition until one of them stops
+                $live = array_keys($feed);
+                $r = count($live);
+                $ints = fn(array $v) => Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, [count($v)]);
+                $slotT = $ints(array_map(fn($k) => $slots[$k], $live));
+                $posT = $ints(array_map(fn($k) => $pos[$k], $live));
+                $tk = [$ints(array_fill(0, $r, 0)), $ints(array_fill(0, $r, 0))];
+                if ($pipe) $tk = [$tk[0]->to($this->device), $tk[1]->to($this->device)];
+                $into = [];
+                foreach ($this->state as $name => $t) $into["out.$name"] = $t;
+                $queue = function (Tensor $tokens, Tensor $next) use (&$pos, $live, $posT, $slotT, $into, $pipe) {
+                    $this->sync();
+                    foreach ($live as $j => $k) {
+                        if ($pos[$k] + 1 > $this->maxLen) throw new \OverflowException("The context of {$this->maxLen} tokens is full: make the Generator with a larger maxLen (its second argument)");
+                        $posT[$j] = $pos[$k]++;
+                    }
+                    $was = \Skein\defer_runs($pipe);
+                    try {
+                        $this->project->computeInto($this->graph, $into + ['next' => $next], ['positions' => $posT, 'slots' => $slotT, 'tokens' => $tokens] + $this->state);
+                    } finally {
+                        \Skein\defer_runs($was);
+                    }
+                    if ($pipe) $this->deviceSteps++;
+                };
+                $queue($ints(array_map(fn($k) => $feed[$k], $live))->buffer->view(DType::Int64, [$r, 1]), $tk[0]);
+                for ($a = 0;; $a = 1 - $a) {
+                    $more = $pipe && $given + 1 < $maxNew;
+                    if ($more) $queue($tk[$a]->buffer->view(DType::Int64, [$r, 1]), $tk[1 - $a]);
+                    if ($pipe) \Skein\ready($tk[$a]);
+                    $got = ($pipe ? $tk[$a]->to(\Buffers\CpuDevice::get()) : $tk[$a])->jsonSerialize();
+                    $out = [];
+                    $stopped = false;
+                    foreach ($live as $j => $k) {
+                        if (!isset($feed[$k])) continue;   // (stopped at the step before: this one was queued with its row)
+                        $out[$k] = $feed[$k] = (int)$got[$j];
+                        if (in_array($out[$k], $stop, true)) { unset($feed[$k]); $stopped = true; }
+                    }
+                    yield $out;
+                    $given++;
+                    if ($given >= $maxNew || !$feed) return;
+                    if (!$more) {
+                        if ($stopped || !$pipe) break;   // (nothing queued: the rows that go on as a composition of their own; without the device loop every step so)
+                        continue;
+                    }
+                    if ($stopped) {   // the step queued with the stopped rows gives the others' next tokens; then the rows that go on
+                        \Skein\ready($tk[1 - $a]);
+                        $got = $tk[1 - $a]->to(\Buffers\CpuDevice::get())->jsonSerialize();
+                        $out = [];
+                        foreach ($live as $j => $k) {
+                            if (!isset($feed[$k])) continue;
+                            $out[$k] = $feed[$k] = (int)$got[$j];
+                            if (in_array($out[$k], $stop, true)) unset($feed[$k]);
+                        }
+                        yield $out;
+                        $given++;
+                        break;
+                    }
+                }
+            }
+        } finally {
+            $this->active -= count($prompts);
+            $this->releaseSlots($slots);
+        }
+    }
+
     private function nextInSlot(object $seq, int $token, ?Sampler $sampler): int
     {
         if ($sampler === null && $this->sampleK === 0) {
