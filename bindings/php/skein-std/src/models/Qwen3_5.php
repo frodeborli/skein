@@ -2,7 +2,7 @@
 namespace Skein\models;
 
 use Buffers\{DType, Tensor};
-use Skein\{AddRmsNorm, Arange, Argmax, Attention, AttentionKv, Cast, CausalConv1d, Checkpoint, Concat, Equal, Exp, Expression, Full, GatedDeltaRule, Graph, Input, Iota, Less, MatMul, Neg, Permute, Reshape, RmsNorm, Rope, SetRows, Sigmoid, Silu, Slice, Softplus, Take, Topk, Where};
+use Skein\{AddRmsNorm, Arange, Argmax, Attention, AttentionKv, Cast, CausalConv1d, Checkpoint, Concat, Equal, Exp, Expression, Full, GatedDeltaRule, Graph, Input, Iota, Less, MatMul, Neg, Permute, Reshape, RmsNorm, Rope, SetRows, Sigmoid, Silu, Slice, Softplus, Sum, Take, Topk, Where};
 
 /**
  * Qwen3.5 (text): a hybrid of gated delta-rule linear attention layers (a short causal convolution and a recurrent matrix state per layer) and full attention layers (grouped query
@@ -17,6 +17,21 @@ use Skein\{AddRmsNorm, Arange, Argmax, Attention, AttentionKv, Cast, CausalConv1
  */
 final class Qwen3_5 extends CausalLM
 {
+    use RoutedExperts;
+
+    /**
+     * Qwen3.5-MoE (a configuration with num_experts: the 35B-A3B): the routed experts (RoutedExperts) plus the shared expert, a SwiGLU MLP of its own
+     * (mlp.shared_expert.*), times the sigmoid of its gate (mlp.shared_expert_gate: one row of [hidden]). Without num_experts the SwiGLU MLP.
+     */
+    protected function mlp(Tensor|Expression $x, string $p): Expression
+    {
+        if (!isset($this->config['num_experts'])) {
+            return parent::mlp($x, $p);
+        }
+        $gate = new Reshape($this->held($this->prefix . $p . 'shared_expert_gate.weight'), [1, 1, $this->hiddenSize()]);
+        return $this->routedExperts($x, $p) + parent::mlp($x, $p . 'shared_expert.') * new Sigmoid(new Sum($x * $gate, -1, true));
+    }
+
     /**
      * The configuration may also say how llama.cpp's GGUF files hold the weights (Skein\gguf\Weights::config()): norm_offset false (the norms hold 1 + w),
      * linear_value_order "tiled" (value head j reads key head j mod Hk, instead of j / (Hv / Hk)), and the decay A itself (linear_attn.A) instead of A_log.

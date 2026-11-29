@@ -34,3 +34,32 @@ t("gguf: Gemma 3's local layers attend over their sliding window: beyond 512 pos
     $mean0 = array_sum(array_map('abs', array_column($without, 0))) / $n;
     check($mean0 > 5 * $mean, sprintf('without the window the logits differ by %.3f on average, with it by %.3f', $mean0, $mean));
 });
+
+t("gguf: Qwen3.6-35B-A3B (architecture qwen35moe: Qwen3.5's layers, routed experts and a shared expert for the MLP) follows llama.cpp's logits (CPU, SKEIN_LLAMA_GREEDY), teacher-forced over 16 tokens", function () {
+    $f = (getenv('SKEIN_GGUF_MODELS') ?: '') . '/Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf';
+    if (!is_file($f) || !getenv('SKEIN_LLAMA_GREEDY')) { echo "     (skipped: set SKEIN_GGUF_MODELS to a directory with Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf, and SKEIN_LLAMA_GREEDY)\n"; return; }
+    $opts = null;
+    foreach (Skein\backends()['ggml'] ?? [] as $d) if (str_starts_with($d, 'ggml-cuda')) { $opts = ['backend' => 'ggml', 'device' => $d]; break; }
+    if ($opts === null) { echo "     (skipped: no ggml-cuda device; the model is 21 GB)\n"; return; }
+    ini_set('memory_limit', '-1');
+    $n = 16;
+    $prompt = 'The history of the Hanseatic League begins in the twelfth century, when merchants from';
+    $o = json_decode(shell_exec('CUDA_VISIBLE_DEVICES= ' . escapeshellarg(getenv('SKEIN_LLAMA_GREEDY')) . " " . escapeshellarg($f) . " $n " . escapeshellarg($prompt) . ' 2>/dev/null'), true);
+    check(is_array($o), 'llama-greedy gave no result');
+    $np = count($o['prompt']);
+    $model = Skein\models\load($f, Buffers\DType::Float32, project: P());
+    check($model instanceof Skein\models\Qwen3_5 && $model->config['num_experts'] === 256, 'the builder is Qwen3_5 with the experts of the configuration');
+    $gen = new Skein\models\Generator($model, $np + $n + 8, $opts);
+    $gen->feed(array_slice($o['prompt'], 0, -1));
+    $seq = array_merge($o['prompt'], array_column($o['ids'], 0));
+    $diff = 0;
+    for ($k = 0; $k < $n; $k++) {   /* per step, our logit of llama.cpp's best token against its top logit, and our best */
+        $gen->step($seq[$np - 1 + $k], true);
+        $l = $gen->logits()->jsonSerialize()[0];
+        $diff += abs($l[$o['ids'][$k][0]] - $o['ids'][$k][2]);
+        $best = array_search(max($l), $l);
+        check($best === $o['ids'][$k][0] || $o['ids'][$k][3] < 0.02 * abs($o['ids'][$k][2]), "step $k: $best, llama.cpp {$o['ids'][$k][0]} by {$o['ids'][$k][3]}");
+    }
+    $top = array_sum(array_map('abs', array_column($o['ids'], 2))) / $n;
+    check($diff / $n < 0.02 * $top, sprintf('the logits differ from llama.cpp\'s by %.3f on average (top logits %.1f)', $diff / $n, $top));
+});
