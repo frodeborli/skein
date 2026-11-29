@@ -26,15 +26,19 @@ namespace {
 constexpr size_t STAGE_BYTES = (size_t)128 << 20;   /* the staged columns of one band, at most (one output row where a row alone is more) */
 
 std::mutex mu;
-/* a buffer per device and purpose, grown as needed and never freed (a CUDA graph of a whole run, run_graph.cu, may have it in its kernels' arguments) */
+std::map<std::pair<int, int>, std::pair<void *, size_t>> bufs;   /* (device, purpose) -> the buffer and its size */
+std::vector<std::pair<int, void *>> retired;                     /* (device, a buffer that was outgrown) */
+std::map<int, cublasHandle_t> handles;
+
+/* a buffer per device and purpose, grown as needed and kept until the plugin shuts down (skein_vision_shutdown()): a CUDA graph of a whole
+ * run (run_graph.cu) may have it in its kernels' arguments, so a buffer that is outgrown is kept too (each growth at least half as much
+ * again: all of them together under three times the largest) */
 void *scratch(int device, int slot, size_t bytes)
 {
-	static std::map<std::pair<int, int>, std::pair<void *, size_t>> bufs;
-	static std::vector<void *> retired;
 	std::lock_guard<std::mutex> lk(mu);
 	auto &e = bufs[{ device, slot }];
 	if (e.second < bytes) {
-		if (e.first) retired.push_back(e.first);
+		if (e.first) retired.push_back({ device, e.first });
 		const size_t grown = std::max(bytes, e.second + e.second / 2);
 		e = { nullptr, 0 };
 		if (cudaMalloc(&e.first, grown) != cudaSuccess) { cudaGetLastError(); return nullptr; }
@@ -45,12 +49,29 @@ void *scratch(int device, int slot, size_t bytes)
 
 cublasHandle_t blas(int device)
 {
-	static std::map<int, cublasHandle_t> handles;
 	std::lock_guard<std::mutex> lk(mu);
 	cublasHandle_t &h = handles[device];
 	if (!h && cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) h = nullptr;
 	return h;
 }
+
+}   // namespace
+
+/* frees the scratch buffers and cuBLAS handles of every device (the plugin's shutdown, before its backends are freed: no run is in flight) */
+extern "C" void skein_vision_shutdown(void)
+{
+	std::lock_guard<std::mutex> lk(mu);
+	int cur = 0;
+	const bool had = cudaGetDevice(&cur) == cudaSuccess;
+	for (auto &e : bufs) if (e.second.first && cudaSetDevice(e.first.first) == cudaSuccess) cudaFree(e.second.first);
+	for (auto &r : retired) if (cudaSetDevice(r.first) == cudaSuccess) cudaFree(r.second);
+	for (auto &h : handles) if (h.second && cudaSetDevice(h.first) == cudaSuccess) cublasDestroy(h.second);
+	bufs.clear(); retired.clear(); handles.clear();
+	if (had) cudaSetDevice(cur);
+	cudaGetLastError();
+}
+
+namespace {
 
 /* Float32 to BFloat16, to nearest (ties to even); a NaN stays a quiet NaN */
 __device__ __forceinline__ uint16_t to_bf16(float f)

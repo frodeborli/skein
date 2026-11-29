@@ -6979,6 +6979,9 @@ void g_shutdown(void *)
 		for (auto &e : pool) ggml_backend_buffer_free(e.second);
 		pool.clear(); pooled = 0;
 	}
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	skein_vision_shutdown();   /* (its scratch buffers and cuBLAS handles, while the devices' contexts are there) */
+#endif
 	for (Dev &d : devs) if (d.be) { ggml_backend_free(d.be); d.be = nullptr; }
 }
 

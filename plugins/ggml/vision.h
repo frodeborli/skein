@@ -48,5 +48,8 @@ extern "C" bool skein_vision_conv_implicit(int64_t KH, int64_t KW, int64_t sh, i
 /* whether vision.cu has the attention kernel for this head dimension (q, k and v alike) */
 extern "C" bool skein_vision_attention_has(int64_t D);
 
+/* frees vision.cu's scratch buffers and cuBLAS handles (the plugin's shutdown) */
+extern "C" void skein_vision_shutdown(void);
+
 /* runs node t (its srcs and its result on the device) on the backend's stream, not waited for; 0 on success */
 extern "C" int skein_vision_run(ggml_backend *be, const VisOp *op, const ggml_tensor *t);
